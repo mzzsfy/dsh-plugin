@@ -1,8 +1,8 @@
-// 升级进度:阶段时间线与 npm 输出尾部,纯函数便于 host/client 文案对拍与单测。
+// 升级进度:宿主安装阶段时间线与 npm 输出尾部。
 
 export const UPGRADE_PHASE_LABELS = Object.freeze({
   accepted: '准备升级',
-  plugins: '升级插件',
+  'pre-switch': '最终核验',
   preparing: '准备安装目录',
   installing: '安装依赖',
   validating: '验证候选版本',
