@@ -3,33 +3,30 @@
 // 错误语义对齐仓内惯例:业务错误中文透传,系统级错误收敛固定文案并落服务端日志。
 // 写方法成功受理即经 notifyChange 发布总线变更(通知面/数据面分离,客户端 refetch 快照)。
 
-import { assertValidSchedule, nextRunAtOf, nextRunsOf, summarizeCron } from './cron.mjs'
+import { assertValidSchedule, normalizeSchedule, nextRunAtOf, nextRunAtOfSchedules, nextRunsOf, nextRunsOfSchedules, splitSchedules, summarizeCron, summarizeSchedules } from './cron.mjs'
 import { DEFAULT_LOG_TAIL_LINES, DEFAULT_MAX_EXPANSION, DEFAULT_TIMEOUT_MS, SESSION_UNAVAILABLE_REASON } from './config.mjs'
 import { maskValue } from './env-text.mjs'
+import { JOB_MESSAGES, JOB_WRITABLE_FIELDS, normalizeJob } from './job-fields.mjs'
 
 const ROUTE_PREFIX = '/api/cron-board'
+// 编辑表单预览的触发点条数(单条表达式与合并计划同口径)
+const PREVIEW_RUNS = 3
 // 写请求体上限:客户端契约里的长 prompt/env 导入都远小于此值,超限即 413(测试引用同一常量)
 export const BODY_MAX_BYTES = 64 * 1024
 
 export const MESSAGES = {
+  ...JOB_MESSAGES,
   notFound: '接口不存在',
   methodNotAllowed: '请求方法不支持',
   badJsonBody: '请求体不是合法 JSON',
   bodyTooLarge: '请求体超过上限',
   bodyAborted: '请求体读取中断',
   nameRequired: '变量名不能为空',
-  jobNameRequired: '任务名称不能为空',
-  commandRequired: '任务命令不能为空',
-  badKind: '任务类型不合法',
-  badSessionMode: '会话模式仅支持 fresh 或 pinned',
-  badAgentPreset: '执行预设 ID 仅限小写字母、数字与连字符',
-  badSessionModel: '模型指定不合法:provider 与 model 必须为非空文本,reasoningEffort 可省略',
   jobNotFound: '任务不存在',
   jobConflict: '任务已被其他操作修改,请关闭后重新打开编辑再保存',
   jobNotTerminated: '任务仍有在途运行未能终止,已取消删除,请稍后重试',
   runNotFound: '运行记录不存在',
   sessionUnavailable: SESSION_UNAVAILABLE_REASON,
-  noFutureTrigger: 'cron 表达式没有可执行的未来触发点,请调整表达式',
   systemError: '操作失败(系统级错误,详见服务端日志)',
 }
 
@@ -275,80 +272,6 @@ export function parseEnvText(text) {
 // 任务字段校验与规范化:非法即业务错误;返回可落库字段集
 
 // 会话任务专有字段(设计 §3.2 job.session 子对象);agentPreset 形态对齐宿主预设目录 id(dsh-im 同款校验)
-const AGENT_PRESET_PATTERN = /^[a-z0-9][a-z0-9-]*$/
-
-// 模型指定归一:provider/model 必填非空文本,reasoningEffort 可省;
-// provider/model 均为空白 = 未指定(返回 undefined,跟随宿主默认);形态残缺即业务错误
-function normalizeSessionModel(raw) {
-  if (raw === undefined) return undefined
-  if (raw === null || typeof raw !== 'object') throw new Error(MESSAGES.badSessionModel)
-  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
-  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
-  if (provider === '' && model === '') return undefined
-  if (provider === '' || model === '') throw new Error(MESSAGES.badSessionModel)
-  const reasoningEffort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim() : ''
-  if (raw.reasoningEffort !== undefined && reasoningEffort === '') throw new Error(MESSAGES.badSessionModel)
-  return reasoningEffort === '' ? { provider, model } : { provider, model, reasoningEffort }
-}
-
-// 会话任务专有字段(设计 §3.2 job.session 子对象)
-function normalizeSession(body) {
-  if (body.kind !== 'session') return undefined
-  const raw = body.session && typeof body.session === 'object' ? body.session : {}
-  if (raw.mode !== undefined && raw.mode !== 'fresh' && raw.mode !== 'pinned') throw new Error(MESSAGES.badSessionMode)
-  const agentPreset = typeof raw.agentPreset === 'string' ? raw.agentPreset.trim() : ''
-  if (agentPreset !== '' && !AGENT_PRESET_PATTERN.test(agentPreset)) throw new Error(MESSAGES.badAgentPreset)
-  const session = {
-    mode: raw.mode === 'pinned' ? 'pinned' : 'fresh',
-    pinnedSessionId: typeof raw.pinnedSessionId === 'string' ? raw.pinnedSessionId.trim() : '',
-    // 空串 = 跟随宿主当前默认(driver 建会话时对空值省略字段)
-    agentPreset,
-  }
-  const model = normalizeSessionModel(raw.model)
-  if (model) session.model = model
-  return session
-}
-
-function normalizeJob(body, { requireFutureTrigger = true } = {}) {
-  const name = typeof body.name === 'string' ? body.name.trim() : ''
-  if (name === '') throw new Error(MESSAGES.jobNameRequired)
-  const kind = body.kind === 'session' ? 'session' : 'shell'
-  if (body.kind !== 'shell' && body.kind !== 'session') throw new Error(MESSAGES.badKind)
-  const command = typeof body.command === 'string' ? body.command.trim() : ''
-  if (kind === 'shell' && command === '') throw new Error(MESSAGES.commandRequired)
-  const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
-  assertValidSchedule(schedule)
-  // 无未来触发点(如 2 月 30 日)的表达式合法但永不执行:新建或改期时拒绝;
-  // 旧数据里的此类表达式仍允许停用/改名等维护性 PATCH,避免任务彻底不可操作
-  const nextAt = nextRunAtOf(schedule)
-  if (requireFutureTrigger && nextAt === null) throw new Error(MESSAGES.noFutureTrigger)
-  const normalized = {
-    name,
-    kind,
-    command,
-    prompt: typeof body.prompt === 'string' ? body.prompt : '',
-    workdir: typeof body.workdir === 'string' ? body.workdir.trim() : '',
-    schedule,
-    enabled: body.enabled !== false,
-    session: normalizeSession(body),
-  }
-  if (normalized.session === undefined) delete normalized.session
-  // 会话任务投递即终态无超时语义,timeoutMs 仅为 shell 真实执行保留
-  if (kind === 'shell') {
-    normalized.timeoutMs = Number.isInteger(body.timeoutMs) && body.timeoutMs > 0 ? body.timeoutMs : DEFAULT_TIMEOUT_MS
-  }
-  // 单次运行:真实运行入队即禁用(executor dispatch 承担),缺省关闭
-  normalized.runOnce = body.runOnce === true
-  // 任务级并发上限:合法正整数才落库,缺省走全局闸门(executor min 规则);
-  // 显式 null = 清空该键(mutate 按 undefined 删键),表达「不限并发」
-  if (body.concurrency === null) normalized.concurrency = undefined
-  else if (Number.isInteger(body.concurrency) && body.concurrency > 0) normalized.concurrency = body.concurrency
-  // nextRunAt:调用方可显式指定(导入任务保留原状态 / 测试注入到期时刻),缺省按 schedule 计算
-  normalized.nextRunAt = typeof body.nextRunAt === 'number' && Number.isFinite(body.nextRunAt)
-    ? body.nextRunAt
-    : nextAt
-  return normalized
-}
 
 // 数据集合损坏时在只读响应中显式告警:空表不得伪装成「没有数据」
 function storageWarning(store) {
@@ -363,12 +286,16 @@ function storageWarning(store) {
   }
 }
 
-export function createApi({ store, logger, executor, scheduler, periodic, reportSessionMissing, readSidebarTab, readShowAutomationTasks, updateUiSettings, getAgentPresets, getSessionController, logSystem, notifyChange }) {
-  // 界面偏好统一读取面:两项均为客户端展示开关,缺失服务时按缺省关闭
+export function createApi({ store, logger, executor, scheduler, periodic, reportSessionMissing, readSidebarTab, readShowAutomationTasks, readToolsAppend, readToolsOverlay, readToolStatus, readToolDiagnostics, updateUiSettings, getAgentPresets, getSessionController, logSystem, notifyChange }) {
   const uiPreferences = () => ({
-    sidebarTab: readSidebarTab ? readSidebarTab() === true : false,
-    showAutomationTasks: readShowAutomationTasks ? readShowAutomationTasks() === true : false,
+    sidebarTab: readSidebarTab?.() === true,
+    showAutomationTasks: readShowAutomationTasks?.() === true,
+    toolsAppend: readToolsAppend?.() === true,
+    toolsOverlay: readToolsOverlay?.() === true,
   })
+
+  const toolStatus = () => readToolStatus?.() ?? { appendActive: false, overlayActive: false }
+  const toolDiagnostics = () => readToolDiagnostics?.() ?? { overlay: null }
 
   // 会话通道就绪按请求时刻判定:服务由宿主异步挂载,晚到即恢复,不做一次性定格
   const sessionAvailable = () => Boolean(typeof getSessionController === 'function' && getSessionController())
@@ -486,41 +413,55 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
           // 宿主进程时区偏移小时数:无后缀任务的展示时区(调度与展示同源,与浏览器无关)
           serverTzOffset: -new Date().getTimezoneOffset() / 60,
           ui: uiPreferences(),
+          toolStatus: toolStatus(),
+          toolDiagnostics: toolDiagnostics(),
         })
       },
     },
     {
-      // 界面偏好写入(sidebarTab / showAutomationTasks):settings.update 服务端持久化,即时生效
+      // 界面偏好与模型工具开关由宿主设置服务持久化
       method: 'POST',
       segments: ['ui-settings'],
       handler: async ({ req, res }) => {
         const body = await readJsonBody(req)
         const patch = {}
-        if (typeof body.sidebarTab === 'boolean') patch.sidebarTab = body.sidebarTab
-        if (typeof body.showAutomationTasks === 'boolean') patch.showAutomationTasks = body.showAutomationTasks
+        for (const key of Object.keys(uiPreferences())) {
+          if (typeof body[key] === 'boolean') patch[key] = body[key]
+        }
         if (!Object.keys(patch).length) return sendJson(res, 400, { error: '无有效字段' })
         if (typeof updateUiSettings !== 'function') return sendJson(res, 200, { ok: false, error: '设置服务不可用' })
         const persisted = await updateUiSettings(patch)
-        sendJson(res, 200, { ok: persisted, ui: uiPreferences() })
+        sendJson(res, 200, { ok: persisted, ui: uiPreferences(), toolStatus: toolStatus() })
       },
     },
     {
-      // 编辑表单实时预览:croner 服务端解析,前端不引解析依赖(定案 §6.2)
+      // 编辑表单实时预览:croner 服务端解析,前端不引解析依赖(定案 §6.2);
+      // 逐条给出摘要与未来触发点,合并摘要/合并触发点供多表达式计划整体展示
       method: 'POST',
       segments: ['cron', 'preview'],
       handler: async ({ req, res }) => {
         const body = await readJsonBody(req)
-        const schedule = typeof body.schedule === 'string' ? body.schedule.trim() : ''
+        const schedule = normalizeSchedule(body.schedule)
         assertValidSchedule(schedule)
-        sendJson(res, 200, { summary: summarizeCron(schedule), nextAt: nextRunsOf(schedule, 3) })
+        const items = splitSchedules(schedule).map((line) => ({
+          schedule: line,
+          summary: summarizeCron(line),
+          nextAt: nextRunsOf(line, PREVIEW_RUNS),
+        }))
+        sendJson(res, 200, {
+          summary: summarizeSchedules(schedule),
+          nextAt: nextRunsOfSchedules(schedule, PREVIEW_RUNS),
+          items,
+        })
       },
     },
     {
       method: 'GET',
       segments: ['agent-presets'],
       handler: async ({ res }) => {
-        // 目录来自宿主 agentPresets 服务(dsh-im 同构);服务缺失或异常回空目录,前端仅展示「跟随宿主默认」
-        const catalog = { defaultId: '', items: [] }
+        // 目录来自宿主 agentPresets 服务(dsh-im 同构);服务缺失或异常回空目录,前端仅展示「跟随宿主默认」。
+        // 只回 id/label:宿主默认 id 前端不消费,多回一个字段等于给出无人遵守的契约
+        const catalog = { items: [] }
         try {
           const service = getAgentPresets ? getAgentPresets() : undefined
           if (service && typeof service.list === 'function') {
@@ -529,13 +470,12 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
             for (const entry of Array.isArray(listed) ? listed : []) {
               const row = typeof entry === 'string' ? { id: entry } : entry
               const id = row && typeof row.id === 'string' ? row.id.trim() : ''
-              if (id === '' || !AGENT_PRESET_PATTERN.test(id) || seen.has(id) || row.broken !== undefined) continue
+              // 预设 id 由宿主定义(只要求非空):目录照实展示,与任务写入口径一致,
+              // 否则形态特殊的预设任务看板下拉里选不回来
+              if (id === '' || seen.has(id) || row.broken !== undefined) continue
               seen.add(id)
               const label = typeof row.name === 'string' && row.name.trim() ? row.name.trim().slice(0, 128) : id
               catalog.items.push({ id, label })
-            }
-            if (typeof service.defaultId === 'string' && AGENT_PRESET_PATTERN.test(service.defaultId.trim())) {
-              catalog.defaultId = service.defaultId.trim()
             }
           }
         } catch { /* 目录降级为空,不阻断任务表单 */ }
@@ -587,8 +527,8 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
       method: 'GET',
       segments: ['jobs'],
       handler: async ({ res }) => {
-        // summary 人话摘要随行返回,前端不引解析依赖
-        const items = store.jobs.list().map((job) => ({ ...job, summary: summarizeCron(job.schedule) }))
+        // summary 人话摘要随行返回,前端不引解析依赖;多条表达式以 · 连接
+        const items = store.jobs.list().map((job) => ({ ...job, summary: summarizeSchedules(job.schedule) }))
         sendJson(res, 200, { items, ...storageWarning(store) })
       },
     },
@@ -611,20 +551,39 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
         const existing = store.jobs.get(params.id)
         if (!existing) throw new Error(MESSAGES.jobNotFound)
         // 全量归一用于校验(未提交字段取服务端当前值),但只把显式提交的配置字段写入:
-        // 旧快照不得回滚运行期已推进的 nextRunAt / 会话绑定等字段
-        const fields = normalizeJob({ ...existing, ...body }, { requireFutureTrigger: body.schedule !== undefined })
+        // 旧快照不得回滚运行期已推进的 nextRunAt / 会话绑定等字段。
+        // 会话子对象按字段合并:未提交的子字段(固定会话、模型)沿用当前值,
+        // 否则整对象替换会把执行链刚自愈写入的绑定回滚成失效会话
+        const merged = body.session !== undefined && body.session !== null && typeof body.session === 'object'
+          ? { ...existing, ...body, session: { ...(existing.session ?? {}), ...body.session } }
+          : { ...existing, ...body }
+        const fields = normalizeJob(merged, { requireFutureTrigger: body.schedule !== undefined, checkName: body.name !== undefined })
         // 只拦「脚本任务改成会话任务」这一引入动作:停用/改名/改期等既有会话任务维护
         // 在服务缺失期照旧可用(否则会把停用开关一起打断)
         if (fields.kind === 'session' && existing.kind !== 'session' && !sessionAvailable()) return rejectSessionUnavailable(res)
         const patch = {}
-        for (const key of ['name', 'kind', 'command', 'prompt', 'workdir', 'schedule', 'enabled', 'timeoutMs', 'runOnce', 'concurrency']) {
+        for (const key of JOB_WRITABLE_FIELDS) {
           if (body[key] !== undefined) patch[key] = fields[key]
         }
         if (body.session !== undefined || body.kind !== undefined) patch.session = fields.session
+        // 用户重新配置投递范围后，创建会话不再拥有模型写权限。
+        // 只认投递范围的实际变化:改任务模型/推理强度不影响投递目标,不收回;
+        // 缺省字段按空串比,避免「未写过的绑定」被当成变化
+        const text = (value) => (typeof value === 'string' ? value : '')
+        const session = fields.session
+        const before = existing.session ?? {}
+        const scopeChanged = existing.createdBySessionId
+          && (fields.kind !== existing.kind
+            || (body.workdir !== undefined && fields.workdir !== existing.workdir)
+            || (body.session !== undefined
+              && (session.mode !== (before.mode ?? 'fresh')
+                || text(session.pinnedSessionId) !== text(before.pinnedSessionId)
+                || text(session.agentPreset) !== text(before.agentPreset))))
+        if (scopeChanged) patch.createdBySessionId = undefined
         // 改期才重算触发点;未携带 schedule 的局部更新(改名/开关/并发)不得推进 nextRunAt,
         // 否则临近的待触发运行被推到下一周期
         if (body.nextRunAt !== undefined) patch.nextRunAt = fields.nextRunAt
-        else if (body.schedule !== undefined) patch.nextRunAt = nextRunAtOf(fields.schedule)
+        else if (body.schedule !== undefined) patch.nextRunAt = nextRunAtOfSchedules(fields.schedule)
         // 乐观锁 CAS:比较与写入在 store 同一临界区,并发 PATCH 只有首个基线命中
         const outcome = await store.jobs.updateIf(params.id, body.updatedAt, patch)
         if (!outcome.ok) {
@@ -640,21 +599,27 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
       handler: async ({ res, params }) => {
         // 删除先清执行面:该任务的排队记录 cancelled、在途运行杀树/终态;
         // 未能在 deadline 内终止时取消删除并显式回报,不能让任务消失后仍有运行投递/写日志
-        const stopped = await executor.stopJob(params.id)
+        let stopped
+        try {
+          stopped = await executor.stopJob(params.id)
+        } catch (error) {
+          // 清场中途抛错(如运行记录集合损坏)同样要解除拒绝态,否则该任务永久「删除中」
+          executor.releaseJob(params.id)
+          throw error
+        }
         if (!stopped.settled) {
           executor.releaseJob(params.id)
           throw businessError(409, MESSAGES.jobNotTerminated)
         }
-        // 持久化删除失败必须解除「删除中」拒绝态:任务仍在(或仍在内存),闩着不放会让
-        // 该任务永久拒绝运行,每次调度 tick 再补一条 fail 记录,除重启无解。
-        // 删除一旦成功(任务行已落盘移除)日志目录清理就只是收尾:失败留痕但不翻案成败
+        // 删除窗口结束即释放拒绝态:失败时任务恢复调度,成功后 id 也不再残留于该集合。
+        // 日志目录清理只是收尾:失败留痕但不翻案成败
+        let removed = false
         try {
-          const removed = await store.jobs.remove(params.id)
-          if (!removed) throw new Error(MESSAGES.jobNotFound)
-        } catch (error) {
+          removed = await store.jobs.remove(params.id)
+        } finally {
           executor.releaseJob(params.id)
-          throw error
         }
+        if (!removed) throw new Error(MESSAGES.jobNotFound)
         try {
           await logger.removeJob(params.id)
         } catch (error) {
@@ -689,7 +654,11 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
       segments: ['runs'],
       handler: async ({ res, url }) => {
         const jobId = url.searchParams.get('jobId')
-        const rows = store.runs.list(jobId).slice().reverse()
+        // 归因摘要由服务端按命中的计划行派生,客户端直接展示;旧记录无 schedules 即为空
+        const rows = store.runs.list(jobId).slice().reverse().map((run) => ({
+          ...run,
+          scheduleSummary: Array.isArray(run.schedules) && run.schedules.length > 0 ? summarizeSchedules(run.schedules.join('\n')) : null,
+        }))
         sendJson(res, 200, { items: rows, ...storageWarning(store) })
       },
     },

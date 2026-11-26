@@ -45,17 +45,57 @@ export function createCatalog({ state, getControl = state.get, router, executor,
     }
     return result
   }
-  function all() {
-    const map = new Map()
-    for (const cache of records('catalog')) for (const s of cache.payload.items) if (securitySchema.safeParse(s).success) map.set(s.id, s)
-    return [...map.values()]
+  // 整表展平与校验按"路由版本 + 缓存版本"记忆化: 一次搜索的 82% 成本是重复 zod 校验与建表,
+  // 目录本身只在 sync 写缓存时变, 缓存版本就是最直接的失效信号
+  let index = null
+  const indexOf = () => {
+    // 版本号是缓存的私有扩展: 传裸 Map 的调用方(基准/夹具)会静默失去失效能力, 宁可早炸
+    if (typeof state.cache.version !== 'number') fail('CACHE_CONTRACT', '目录缓存缺版本号', 500)
+    const version = `${getControl().routingRevision}:${state.cache.version}`
+    if (index?.version === version) return index.value
+    const byId = new Map()
+    // 同 id 后写者胜: 与缓存写入顺序一致, 换主源后新缓存必须盖掉旧的
+    for (const cache of records('catalog')) for (const s of cache.payload.items) byId.set(s.id, s)
+    index = { version, value: { items: [...byId.values()], byId } }
+    return index.value
   }
   function search(q, limit = 20) {
     const query = q.trim().toLowerCase()
     if (!query) return []
     // 代码大小写不敏感: 美股代码全大写, 逐字比较会让本地目录搜不到 aapl/apple
     const score = s => { const code = s.code.toLowerCase(), name = s.officialName.toLowerCase(); return code === query ? 0 : name === query ? 1 : code.startsWith(query) ? 2 : name.includes(query) ? 3 : s.cnspell?.toLowerCase().startsWith(query) ? 4 : 99 }
-    return all().map(s => ({ s, rank: score(s) })).filter(r => r.rank < 99).sort((a, b) => a.rank - b.rank || a.s.id.localeCompare(b.s.id)).slice(0, limit).map(r => r.s)
+    return indexOf().items.map(s => ({ s, rank: score(s) })).filter(r => r.rank < 99).sort((a, b) => a.rank - b.rank || a.s.id.localeCompare(b.s.id)).slice(0, limit).map(r => r.s)
+  }
+  // 目录同步走闭包: 挂在返回对象上时 this.sync 一旦被解构或换绑就丢 this
+  const sync = async (market, capabilities = ['catalog', 'calendar']) => {
+      const config = structuredClone(getControl()), key = `${config.routingRevision}:${market}:${capabilities.join(',')}`
+      if (flights.has(key)) return flights.get(key)
+      const controller = new AbortController(); controllers.add(controller)
+      const job = (async () => {
+        const status = []
+        for (const capability of capabilities) {
+          try {
+            const selected = router.select(capability, market)
+            const today = marketDate(market, now())
+            const request = { market, routingRevision: config.routingRevision, startDate: shiftDate(today, -7), endDate: shiftDate(today, 45) }
+            const batch = await executor.run(selected.instance, capability, request, { signal: controller.signal })
+            if (stopped || config.routingRevision !== getControl().routingRevision) fail('ROUTE_CONFLICT', '来源已变化，旧目录已丢弃', 409)
+            if (!Array.isArray(batch.items) || capability === 'catalog' && batch.items.some(s => !securitySchema.safeParse(s).success || s.exchange !== market) || capability === 'calendar' && batch.items.some(d => !/^\d{4}-\d{2}-\d{2}$/.test(d.date) || typeof d.isOpen !== 'boolean')) fail('BAD_PAYLOAD', '目录来源返回不受支持的证券身份', 502)
+            const items = batch.items
+            await state.cache.put(`${capability}:${selected.instance.id}:${market}`, { kind: capability, source: selected.instance.id, fetchedAt: now(), payload: { routingRevision: config.routingRevision, market, complete: batch.complete ?? true, items } })
+            if (capability === 'calendar') marketStateCache.clear()
+            setBounded(syncAttempts, `${capability}:${market}`, { ok: true, at: now(), revision: config.routingRevision }, SYNC_ATTEMPT_LIMIT)
+            status.push({ capability, ok: true, count: items.length }); changed()
+          } catch (e) {
+            setBounded(syncAttempts, `${capability}:${market}`, { ok: false, at: now(), revision: config.routingRevision, error: { code: e.code, message: e.message } }, SYNC_ATTEMPT_LIMIT)
+            status.push({ capability, ok: false, error: { code: e.code, message: e.message } })
+          }
+        }
+        return status
+      })()
+      flights.set(key, job)
+      job.finally(() => { flights.delete(key); controllers.delete(controller) }).catch(() => {})
+      return job
   }
   return {
     search,
@@ -69,18 +109,18 @@ export function createCatalog({ state, getControl = state.get, router, executor,
         // 只认当前路由版本下的失败: 换过路由还回旧版本的错误, 会把已经修好的市场显示成失败
         const failed = attempt?.ok === false && attempt.revision === revision
         const due = !failed || now() - attempt.at >= AUTO_SYNC_RETRY_MS
-        if (due) this.sync(market, ['catalog']).catch(() => {})
+        if (due) sync(market, ['catalog']).catch(() => {})
         return { syncing: true, syncError: failed ? attempt.error : null, syncAttemptAt: failed ? attempt.at : null, total: 0, items: [] }
       }
       // 已有目录但过期: 先展示旧数据, 同时后台刷新, 下一次浏览/轮询就能拿到新目录
       const newest = Math.max(...cached.map(c => c.fetchedAt))
-      if (now() - newest > CATALOG_TTL) this.sync(market, ['catalog']).catch(() => {})
-      const securities = all().filter(s => s.exchange === market).sort((a, b) => a.code.localeCompare(b.code))
+      if (now() - newest > CATALOG_TTL) sync(market, ['catalog']).catch(() => {})
+      const securities = indexOf().items.filter(s => s.exchange === market).sort((a, b) => a.code.localeCompare(b.code))
       const start = Math.max(0, Math.trunc(Number(offset) || 0)), size = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)))
       return { total: securities.length, items: securities.slice(start, start + size) }
     },
     resolve(id) {
-      const cached = all().find(s => s.id === id)
+      const cached = indexOf().byId.get(id)
       if (cached) return cached
       const candidate = candidates.get(id)
       return candidate && candidate.until > now() && candidate.revision === getControl().routingRevision ? candidate.security : null
@@ -142,39 +182,10 @@ export function createCatalog({ state, getControl = state.get, router, executor,
         const today = marketDate(route.market, now())
         const ttl = route.capability === 'calendar' ? CALENDAR_TTL : CATALOG_TTL
         const missing = !cache || now() - cache.fetchedAt > ttl || route.capability === 'calendar' && !cache.payload.items.some(day => day.date === today)
-        if (missing) await this.sync(route.market, [route.capability])
+        if (missing) await sync(route.market, [route.capability])
       }
     },
-    async sync(market, capabilities = ['catalog', 'calendar']) {
-      const config = structuredClone(getControl()), key = `${config.routingRevision}:${market}:${capabilities.join(',')}`
-      if (flights.has(key)) return flights.get(key)
-      const controller = new AbortController(); controllers.add(controller)
-      const job = (async () => {
-        const status = []
-        for (const capability of capabilities) {
-          try {
-            const selected = router.select(capability, market)
-            const today = marketDate(market, now())
-            const request = { market, routingRevision: config.routingRevision, startDate: shiftDate(today, -7), endDate: shiftDate(today, 45) }
-            const batch = await executor.run(selected.instance, capability, request, { signal: controller.signal })
-            if (stopped || config.routingRevision !== getControl().routingRevision) fail('ROUTE_CONFLICT', '来源已变化，旧目录已丢弃', 409)
-            if (!Array.isArray(batch.items) || capability === 'catalog' && batch.items.some(s => !securitySchema.safeParse(s).success || s.exchange !== market) || capability === 'calendar' && batch.items.some(d => !/^\d{4}-\d{2}-\d{2}$/.test(d.date) || typeof d.isOpen !== 'boolean')) fail('BAD_PAYLOAD', '目录来源返回不受支持的证券身份', 502)
-            const items = batch.items
-            await state.cache.put(`${capability}:${selected.instance.id}:${market}`, { kind: capability, source: selected.instance.id, fetchedAt: now(), payload: { routingRevision: config.routingRevision, market, complete: batch.complete ?? true, items } })
-            if (capability === 'calendar') marketStateCache.clear()
-            setBounded(syncAttempts, `${capability}:${market}`, { ok: true, at: now(), revision: config.routingRevision }, SYNC_ATTEMPT_LIMIT)
-            status.push({ capability, ok: true, count: items.length }); changed()
-          } catch (e) {
-            setBounded(syncAttempts, `${capability}:${market}`, { ok: false, at: now(), revision: config.routingRevision, error: { code: e.code, message: e.message } }, SYNC_ATTEMPT_LIMIT)
-            status.push({ capability, ok: false, error: { code: e.code, message: e.message } })
-          }
-        }
-        return status
-      })()
-      flights.set(key, job)
-      job.finally(() => { flights.delete(key); controllers.delete(controller) }).catch(() => {})
-      return job
-    },
+    sync,
     marketState(market) {
       const at = now(), date = marketDate(market, at), revision = getControl().routingRevision
       const key = `${market}:${date}:${revision}`

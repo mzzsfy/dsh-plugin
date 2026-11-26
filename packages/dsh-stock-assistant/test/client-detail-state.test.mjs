@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
+import { klineQuerySchema } from '../src/schemas.mjs'
 
 async function load() {
   let plugin
@@ -26,6 +27,26 @@ test('灌图计划: 空壳不记 key, 首次进 key 才重置视口', async () =
   assert.deepEqual(planOf('A|1d', 'A|1d', true), { fit: false, next: 'A|1d' })
 })
 
+// K线首屏与右边界: 历史要够久, 但不能把用户留在一片未来空白里
+test('K线首屏只铺最近一段, 右边界由最新一根封住', async () => {
+  const { KLINE_INITIAL_BARS, KLINE_HISTORY_LIMIT, klineViewportOf, applyKlineViewport, chartOptions } = await load()
+  assert.equal(KLINE_HISTORY_LIMIT, 1000)
+  assert.equal(KLINE_INITIAL_BARS, 120)
+  const daily = klineViewportOf({ total: 1000, period: '1d' })
+  assert.deepEqual({ ...daily }, { from: 1000 - KLINE_INITIAL_BARS, to: 999 })
+  assert.equal(klineViewportOf({ total: 1000, period: 'trend' }), null, '分时仍铺满全天')
+  assert.equal(klineViewportOf({ total: 80, period: '1d' }), null, '不足一屏就全铺')
+  const calls = []
+  const scale = { fitContent: () => calls.push('fit'), setVisibleLogicalRange: view => calls.push({ ...view }) }
+  applyKlineViewport(scale, { total: 1000, period: '1d' })
+  applyKlineViewport(scale, { total: 1000, period: 'trend' })
+  assert.deepEqual(calls, [{ from: 880, to: 999 }, 'fit'], '首灌必须真正下发视口, 不能退回 fitContent')
+  const options = chartOptions({ background: '#fff', textColor: '#000', gridLine: '#eee' }, { CrosshairMode: { Normal: 0 } })
+  assert.equal(options.timeScale.fixRightEdge, true, '禁止滚到最新一根右侧')
+  assert.equal(options.timeScale.rightOffset, 0, '最新一根贴右边界')
+  assert.equal(klineQuerySchema.safeParse({ securityId: 'XSHG:equity:600519', period: '1d', limit: String(KLINE_HISTORY_LIMIT) }).success, true, '客户端上限不能超过服务端 schema')
+})
+
 // 拉取、校验、灌图必须共用同一个拼法, 否则校验永远对不上
 test('klineKeyOf 对不同标的与周期给出不同键', async () => {
   const { klineKeyOf } = await load()
@@ -38,8 +59,8 @@ test('klineKeyOf 对不同标的与周期给出不同键', async () => {
 test('换详情时自动回填该标的已保存的别名', async () => {
   const { createPageRuntime } = await load()
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: async () => ({ ok: true, json: async () => ({ ok: true, data: snapshotOf({}) }) }),
@@ -61,8 +82,8 @@ test('换详情时自动回填该标的已保存的别名', async () => {
 const snapshotOf = items => ({ serverEpoch: 'e', snapshotSeq: 1, routingRevision: 0, routeSelections: {}, control: { revision: 1, routingRevision: 0, watchlist: { order: Object.keys(items), items }, preferences: { refreshSeconds: 15, colorMode: 'red-up' } }, quotes: {} })
 const securityOf = (id, code) => ({ id, exchange: id.split(':')[0], code, officialName: code, alias: '', pinned: false, cost: null, tags: [], currency: 'CNY', priceScale: 2 })
 const runtimeOf = (plugin, extra = {}) => plugin.__testing.createPageRuntime({
-  layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel: extra.selectPanel || (() => {}) },
-  bus: { subscribe: () => () => {}, publish() {} },
+  layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel: extra.selectPanel || (() => {}) },
+  bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
   tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
   document: { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' },
   fetch: extra.fetch || (async () => ({ ok: true, json: async () => ({ ok: true, data: snapshotOf({}) }) })),
@@ -72,8 +93,8 @@ const runtimeOf = (plugin, extra = {}) => plugin.__testing.createPageRuntime({
 test('换详情时清空成本与分组草稿, 同一只重复打开不清', async () => {
   const { createPageRuntime } = await load()
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: async () => ({ ok: true, json: async () => ({ ok: true, data: snapshotOf({}) }) }),
@@ -99,8 +120,8 @@ test('openDetail 先切面板再进详情, 且不预载 K 线', async () => {
   const { createPageRuntime } = await load()
   const calls = []
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel: id => calls.push(['selectPanel', id]) },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel: id => calls.push(['selectPanel', id]) },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: async url => { calls.push(['fetch', url.split('?')[0]]); return { ok: true, json: async () => ({ ok: true, data: snapshotOf({}) }) } },
@@ -119,14 +140,31 @@ test('openDetail 先切面板再进详情, 且不预载 K 线', async () => {
   runtime.dispose()
 })
 
+test('K线请求一次取足历史, 不把用户卡在一年窗口', async () => {
+  const { createPageRuntime, KLINE_HISTORY_LIMIT } = await load()
+  const urls = []
+  const runtime = createPageRuntime({
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
+    tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
+    document: { addEventListener() {}, removeEventListener() {} },
+    fetch: async url => { urls.push(String(url)); return { ok: true, json: async () => ({ ok: true, data: { candles: [] } }) } },
+  })
+  await runtime.loadKline('XSHG:equity:600519', '1d')
+  const query = new URL(urls.find(url => url.includes('/kline')), 'http://fixture').searchParams
+  assert.equal(query.get('limit'), String(KLINE_HISTORY_LIMIT))
+  assert.equal(KLINE_HISTORY_LIMIT, 1000)
+  runtime.dispose()
+})
+
 // 请求发出后切走: 旧结果晚到时不能覆盖新标的的数据
 test('标的变化后到达的 K 线结果被丢弃', async () => {
   const { createPageRuntime } = await load()
   let release
   const pending = new Promise(resolve => { release = resolve })
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: () => pending,
@@ -149,8 +187,8 @@ test('标的变化后到达的 K 线失败不清空当前标的的数据', async
   const { createPageRuntime } = await load()
   let pending = 0, rejectA, resolveB
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: () => ++pending === 1 ? new Promise((_, reject) => { rejectA = reject }) : new Promise(resolve => { resolveB = resolve }),
@@ -179,8 +217,8 @@ test('同 key 并发只让最后一次请求的结果落地', async () => {
   let pending = 0
   const releases = []
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: () => { const index = ++pending; return new Promise(resolve => releases.push(() => resolve({ ok: true, json: async () => ({ ok: true, data: { candles: [{ time: '2026-11-06', open: index, high: index, low: index, close: index }] } }) }))) },
@@ -205,8 +243,8 @@ test('同 key 并发: 先发的请求失败时不覆盖后发的成功结果', a
   const { createPageRuntime } = await load()
   const releases = []
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: () => new Promise((resolve, reject) => releases.push({ resolve, reject })),
@@ -230,8 +268,8 @@ test('同 key 并发: 先发的请求失败时不覆盖后发的成功结果', a
 test('服务不可用: 非 JSON 响应翻成可读错误', async () => {
   const { createPageRuntime } = await load()
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: async () => ({ ok: false, status: 404, json: async () => { throw new SyntaxError('Unexpected token \'o\', "not found" is not valid JSON') } }),
@@ -249,8 +287,8 @@ test('中止错误折算为中文取消, 不伪装成服务故障', async () => 
   const { createPageRuntime } = await load()
   const abortError = Object.assign(new Error('This operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' })
   const runtime = createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} }, selectPanel() {} },
-    bus: { subscribe: () => () => {}, publish() {} },
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
     tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
     document: { addEventListener() {}, removeEventListener() {} },
     fetch: async () => ({ ok: false, status: 200, json: async () => { throw abortError } }),

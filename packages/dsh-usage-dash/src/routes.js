@@ -9,22 +9,24 @@
 import { z } from 'zod'
 
 import { withRouteGate } from './route-gate.mjs'
-import { MAX_SLOTS, aggregateRange, attachCosts } from './query.js'
+import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCosts } from './query.js'
 import { CYCLE_DEFAULT, cycleWindowOf } from './cycle.js'
 import { buildBudgetStatus, buildSummary } from './summary.js'
 import { simulateWhatIf } from './whatif.js'
-import { CURRENCIES, CONDITION_KINDS, UNIT_PER_MILLION, isTwoSegmentModel } from './pricing.js'
+import { CURRENCIES, CONDITION_KINDS, GLOBAL_DEFAULT_MODEL, UNIT_PER_MILLION, isTwoSegmentModel } from './pricing.js'
 import { FEATURE_KEYS, normalizeFeatures } from './features.js'
 import {
   GRANULARITY_DAILY,
   GRANULARITY_HOURLY,
   GRANULARITY_MINUTE,
   HOUR_RETENTION_DAYS,
+  WORKSPACE_UNKNOWN,
   MINUTE_BUCKET_SPAN_MINUTES,
   clampMinuteRetentionDays,
   dayKey,
   minuteKey,
 } from './store.js'
+import { isSyntheticWorkspaceId, syntheticWorkspacePath, syntheticWorkspaceTitle } from './workspace-id.js'
 
 const ROUTE_PREFIX = '/api/usage-dash'
 const MS_PER_DAY = 24 * 60 * 60 * 1000
@@ -60,6 +62,7 @@ const MESSAGE_BACKUP_UNAVAILABLE = `${ERROR_PREFIX}backup snapshot unavailable`
 const MESSAGE_METHOD_NOT_ALLOWED = `${ERROR_PREFIX}method not allowed`
 const MESSAGE_RANGE_REQUIRED = `${ERROR_PREFIX}from and to are required`
 const MESSAGE_INVALID_PRICING = `${ERROR_PREFIX}invalid pricing rules`
+const MESSAGE_PRICING_FALLBACK_REQUIRED = `${ERROR_PREFIX}an unconditional */* fallback is required`
 const MESSAGE_INVALID_FEATURES = `${ERROR_PREFIX}invalid feature switches`
 const MESSAGE_FEATURES_UNAVAILABLE = `${ERROR_PREFIX}feature switches unavailable`
 const MESSAGE_INVALID_CYCLE = `${ERROR_PREFIX}invalid billing cycle`
@@ -240,23 +243,31 @@ function requireSlotCount(fromParts, toParts, stepMs, maxSlots, maxDays) {
 // 会话索引窗口策略:天/小时视图按同粒度行取并集;分钟视图没有会话行,
 // 把窗口截到覆盖小时按小时行近似(边界最多外扩一小时)
 const HOUR_KEY_WIDTH = 'YYYY-MM-DDTHH'.length
+const readRows = (store, g, from, to, workspaceId) =>
+  workspaceId ? store.rangeRows(g, from, to, workspaceId) : store.rangeRows(g, from, to)
+const readSessionRows = (store, g, from, to, workspaceId) =>
+  workspaceId ? store.sessionRangeRows(g, from, to, workspaceId) : store.sessionRangeRows(g, from, to)
 const SESSION_WINDOW_QUERIES = {
-  [GRANULARITY_DAILY]: (store, from, to) => store.sessionRangeRows(GRANULARITY_DAILY, from, to),
-  [GRANULARITY_HOURLY]: (store, from, to) => store.sessionRangeRows(GRANULARITY_HOURLY, from, to),
-  [GRANULARITY_MINUTE]: (store, from, to) =>
-    store.sessionRangeRows(GRANULARITY_HOURLY, from.slice(0, HOUR_KEY_WIDTH), to.slice(0, HOUR_KEY_WIDTH)),
+  [GRANULARITY_DAILY]: (store, from, to, workspaceId) => readSessionRows(store, GRANULARITY_DAILY, from, to, workspaceId),
+  [GRANULARITY_HOURLY]: (store, from, to, workspaceId) => readSessionRows(store, GRANULARITY_HOURLY, from, to, workspaceId),
+  [GRANULARITY_MINUTE]: (store, from, to, workspaceId) =>
+    readSessionRows(store, GRANULARITY_HOURLY, from.slice(0, HOUR_KEY_WIDTH), to.slice(0, HOUR_KEY_WIDTH), workspaceId),
 }
+
+const workspaceOfBody = (body) =>
+  typeof body?.workspaceId === 'string' && body.workspaceId !== '' ? body.workspaceId : undefined
 
 // 聚合 + 定价注入:pricing 激活才挂 cost/unpriced,缺省响应形状与现状一致;
 // D 端点费用优先按同窗口 H 行折叠,H 行已过保留期的历史日回落到日桶行计价
-async function aggregateWithPricing(deps, granularity, from, to) {
-  const sessionRows = await SESSION_WINDOW_QUERIES[granularity](deps.store, from, to)
-  const rows = await deps.store.rangeRows(granularity, from, to)
-  let value = aggregateRange(rows, granularity, from, to, sessionRows)
+async function aggregateWithPricing(deps, granularity, from, to, workspaceId) {
+  const sessionRows = await SESSION_WINDOW_QUERIES[granularity](deps.store, from, to, workspaceId)
+  const workspaceSessionCounts = await deps.store.sessionWorkspaceCounts?.()
+  const rows = await readRows(deps.store, granularity, from, to, workspaceId)
+  let value = aggregateRange(rows, granularity, from, to, sessionRows, workspaceSessionCounts)
   const pricing = deps.pricing
   if (pricing?.active) {
     const costRows = granularity === GRANULARITY_DAILY
-      ? await deps.store.rangeRows(GRANULARITY_HOURLY, from, `${to}${LAST_HOUR_OF_DAY}`)
+      ? await readRows(deps.store, GRANULARITY_HOURLY, from, `${to}${LAST_HOUR_OF_DAY}`, workspaceId)
       : rows
     const fallbackRows = granularity === GRANULARITY_DAILY ? rows : []
     value = attachCosts(value, costRows, granularity, pricing.rules(), fallbackRows)
@@ -264,37 +275,40 @@ async function aggregateWithPricing(deps, granularity, from, to) {
   return value
 }
 
-async function respondAggregate(deps, res, granularity, from, to) {
-  const value = await aggregateWithPricing(deps, granularity, from, to)
+async function respondAggregate(deps, res, granularity, from, to, workspaceId) {
+  const value = await aggregateWithPricing(deps, granularity, from, to, workspaceId)
   // 聚合响应对齐的宿主日历随值下发,客户端可据此校正范围时区
   writeJson(res, { ok: true, value: { ...value, timeZone: deps.timeZone } })
 }
 
 const rangeHandler = (deps) => async (req, res) => {
-  const { from, to, fromParts, toParts } = requireBucketRange(await readJsonBody(req), DAY_KEY_PARTS, 'day key')
+  const body = await readJsonBody(req)
+  const { from, to, fromParts, toParts } = requireBucketRange(body, DAY_KEY_PARTS, 'day key')
   const spanDays = (utcDayOf(toParts) - utcDayOf(fromParts)) / MS_PER_DAY + 1
   if (spanDays > MAX_RANGE_SPAN_DAYS) {
     throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}span exceeds ${MAX_RANGE_SPAN_DAYS} days`)
   }
-  await respondAggregate(deps, res, GRANULARITY_DAILY, from, to)
+  await respondAggregate(deps, res, GRANULARITY_DAILY, from, to, workspaceOfBody(body))
 }
 
 const hoursHandler = (deps) => async (req, res) => {
-  const { from, to, fromParts, toParts } = requireBucketRange(await readJsonBody(req), HOUR_KEY_PARTS, 'hour key')
+  const body = await readJsonBody(req)
+  const { from, to, fromParts, toParts } = requireBucketRange(body, HOUR_KEY_PARTS, 'hour key')
   requireSlotCount(fromParts, toParts, MS_PER_HOUR, MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS)
-  await respondAggregate(deps, res, GRANULARITY_HOURLY, from, to)
+  await respondAggregate(deps, res, GRANULARITY_HOURLY, from, to, workspaceOfBody(body))
 }
 
 // 分钟保留窗口(天)换算为起点桶串:起点晚于请求 from 即窗口外已清理,
 // 标注实际可用范围;禁用(0)时恒无数据,covered 标注空串。
 // retentionDays 经 clamp 归一(非法回落默认,超上限截断),与 store.pruneMinutes 同源
 const minuteHandler = (deps) => async (req, res) => {
-  const { from, to, fromParts, toParts } = requireBucketRange(await readJsonBody(req), MINUTE_KEY_PARTS, 'minute key')
+  const body = await readJsonBody(req)
+  const { from, to, fromParts, toParts } = requireBucketRange(body, MINUTE_KEY_PARTS, 'minute key')
   if (fromParts[fromParts.length - 1] % MINUTE_BUCKET_SPAN_MINUTES !== 0) {
     throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}minute key must align to ${MINUTE_BUCKET_SPAN_MINUTES} minutes`)
   }
   requireSlotCount(fromParts, toParts, MS_PER_MINUTE * MINUTE_BUCKET_SPAN_MINUTES, MAX_MINUTE_SLOTS, MAX_MINUTE_SPAN_DAYS)
-  const value = await aggregateWithPricing(deps, GRANULARITY_MINUTE, from, to)
+  const value = await aggregateWithPricing(deps, GRANULARITY_MINUTE, from, to, workspaceOfBody(body))
   const retention = clampMinuteRetentionDays(deps.retentionDays())
   if (retention > 0) {
     const windowStart = minuteKey(deps.now() - retention * MS_PER_DAY)
@@ -305,30 +319,53 @@ const minuteHandler = (deps) => async (req, res) => {
   writeJson(res, { ok: true, value: { ...value, timeZone: deps.timeZone } })
 }
 
-// pricing 端点:GET 回 {revision, rules};POST 整表替换经 zod 校验后写入并回读。
-// settings 未激活时能力缺席,GET 走空值桩,POST 拒 503——能力缺席属服务暂
-// 不可用而非请求状态冲突,不用 409
-const INACTIVE_PRICING = { active: false, rules: () => [], revision: () => 0 }
-
+// 定价域未就绪时区分不可用与正常空表。
 const pricingHandler = (deps) => async (req, res) => {
-  const pricing = deps.pricing ?? INACTIVE_PRICING
+  const pricing = deps.pricing
+  if (!pricing?.active) throw usageError(HTTP_STATUS_UNAVAILABLE, MESSAGE_PRICING_UNAVAILABLE)
   if ((req.method ?? METHOD_GET) === METHOD_GET) {
     writeJson(res, { ok: true, value: { revision: pricing.revision(), rules: pricing.rules() } })
     return
   }
-  if (!pricing.active) throw usageError(HTTP_STATUS_UNAVAILABLE, MESSAGE_PRICING_UNAVAILABLE)
   const parsed = pricingRulesSchema.safeParse((await readJsonBody(req))?.rules)
   if (!parsed.success) throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_INVALID_PRICING)
+  if (parsed.data.length > 0 && !parsed.data.some((rule) => rule.model === GLOBAL_DEFAULT_MODEL && rule.conditions.length === 0)) {
+    throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_PRICING_FALLBACK_REQUIRED)
+  }
   const rules = await pricing.replace(parsed.data)
   writeJson(res, { ok: true, value: { revision: pricing.revision(), rules } })
 }
 
+const workspacesHandler = (deps) => async (req, res) => {
+  const known = deps.workspaces?.() ?? []
+  const knownIds = new Set(known.map((workspace) => workspace.id))
+  const counts = await deps.store.sessionWorkspaceCounts?.() ?? new Map()
+  const synthetic = [...counts]
+    .filter(([id, count]) => isSyntheticWorkspaceId(id) && count > SYNTHETIC_WORKSPACE_MIN_SESSIONS && !knownIds.has(id))
+    .map(([id, count]) => ({
+      id,
+      title: syntheticWorkspaceTitle(id),
+      path: syntheticWorkspacePath(id),
+      sessionCount: count,
+      synthetic: true,
+    }))
+  const storedIds = await deps.store.workspaceIds?.() ?? []
+  const deleted = storedIds
+    .filter((id) => id !== WORKSPACE_UNKNOWN && !isSyntheticWorkspaceId(id) && !knownIds.has(id))
+    .map((id) => ({ id, title: '', path: '', sessionCount: counts.get(id) ?? 0, deleted: true }))
+  writeJson(res, { ok: true, value: { workspaces: [...known, ...synthetic, ...deleted] } })
+}
+
 const statusHandler = (deps) => async (req, res) => {
+  await deps.store.readyPromise?.()
+  const data = deps.store.dataStatus?.() ?? {}
   writeJson(res, {
     ok: true,
     value: {
       ...deps.collector.status(),
       backup: deps.store.backupInfo(),
+      legacyRows: data.legacyRows ?? 0,
+      needsRebuild: (data.legacyRows ?? 0) > 0,
       // 桶键按宿主本地日历聚合;面板必须用同一 IANA 时区生成 from/to,
       // 否则宿主 UTC、浏览器 +8 时日/小时/热力图日界整体平移
       timeZone: deps.timeZone,
@@ -521,6 +558,7 @@ const ENDPOINTS = [
   { path: `${ROUTE_PREFIX}/range`, mount: rangeHandler },
   { path: `${ROUTE_PREFIX}/hours`, mount: hoursHandler },
   { path: `${ROUTE_PREFIX}/minutes`, mount: minuteHandler },
+  { path: `${ROUTE_PREFIX}/workspaces`, mount: workspacesHandler, guards: READ_GUARDS },
   { path: `${ROUTE_PREFIX}/status`, mount: statusHandler },
   { path: `${ROUTE_PREFIX}/reset`, mount: resetHandler },
   { path: `${ROUTE_PREFIX}/restore`, mount: restoreHandler },
@@ -534,10 +572,10 @@ export const HOST_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 export function registerUsageRoutes(
   ctx,
-  { store, collector, retentionDays, now = Date.now, pricing, budget, cycle, sentinel, features, guard, timeZone = HOST_TIME_ZONE },
+  { store, collector, retentionDays, now = Date.now, pricing, budget, cycle, sentinel, features, guard, workspaces, timeZone = HOST_TIME_ZONE },
 ) {
   const deps = {
-    store, collector, retentionDays, now, pricing, budget, cycle, sentinel, features, guard, timeZone,
+    store, collector, retentionDays, now, pricing, budget, cycle, sentinel, features, guard, workspaces, timeZone,
     // 摘要与预算只需要配置只读面,门面对象留给 /cycle 自己用(isActive/replace)
     cycleConfig: () => cycle?.config?.() ?? CYCLE_DEFAULT,
   }

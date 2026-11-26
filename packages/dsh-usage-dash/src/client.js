@@ -18,7 +18,7 @@ const DEFAULT_MINUTE_PRESET = '3h'
 // 天视图渲染上限;时/分上限 = 闭区间桶数(hour N+1 槽,minute N/10+1 槽)
 const DAY_MAX_SLOTS = 180
 const API_PREFIX = '/api/usage-dash/'
-const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', status: 'status', reset: 'reset', restore: 'restore', pricing: 'pricing' }
+const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', reset: 'reset', restore: 'restore', pricing: 'pricing' }
 // 成本控制端点名:四模块共用一张表,各模块只取自己需要的键,避免并行改动同一常量
 const COST_ENDPOINTS = {
   summary: 'summary',
@@ -33,6 +33,8 @@ const COST_ENDPOINTS = {
 // 模型免折叠上限:条目不超它全展示,超过才折叠为 top(上限-1)+Other
 const GROUP_UNFOLDED_MAX = 5
 const OTHER_MODEL = '\u0000other'
+// 与服务端 store.js 的 WORKSPACE_UNKNOWN 同值;客户端不能 import 服务端模块
+const WORKSPACE_UNKNOWN_ID = '(workspace-unknown)'
 
 const PAD_WIDTH = 2
 const MS_PER_HOUR = 60 * 60 * 1000
@@ -792,6 +794,7 @@ const MESSAGES_ZH = {
   viewMinute: '分钟',
   viewGroup: '统计粒度',
   'status.running': '回扫中 {done}/{total}',
+  dataOutdated: '数据版本过旧，工作区统计可能不完整。点击重建后重新统计。',
   rebuild: '重建',
   rebuildConfirm: '确认重建',
   restore: '回退数据',
@@ -883,6 +886,17 @@ const MESSAGES_ZH = {
   requestCurrentTag: '当前',
   settingsSection: '显示与增强',
   settingsSectionDesc: '官方弹窗补全与费用显示开关',
+  workspaceFilter: '工作区',
+  allWorkspaces: '全部工作区',
+  allModels: '全部模型',
+  modelFilter: '模型筛选',
+  workspaceUsage: '工作区用量',
+  workspaceDeleted: '已删除工作区',
+  workspaceUsageHint: '按当前时间范围比较各工作区的 token 用量',
+  workspaceUnknown: '未知工作区',
+  workspaceUsageEmpty: '当前范围内暂无工作区用量。',
+  workspaceUsageEmptyModel: '该模型在当前范围内暂无工作区用量。',
+  workspaceUsageTotal: '合计',
   displayGroup: '显示补全',
   displayGroupDesc: '官方用量与费用显示',
   recentGroup: '最近请求',
@@ -941,6 +955,85 @@ const MESSAGES_ZH = {
   turnTokensUnreported: '该提供商未上报此桶',
   pricing: '定价规则',
   pricingUnavailable: '定价规则不可用',
+  'pricing.retry': '重新加载定价',
+  'pricing.reset': '清空定价',
+  'pricing.confirmReset': '确认永久清空定价',
+  'pricing.views': '定价视图',
+  'pricing.models': '模型',
+  'pricing.rules': '规则',
+  'pricing.tabModels': '模型视图',
+  'pricing.tabRules': '规则视图',
+  'pricing.editRule': '编辑规则',
+  'pricing.createRule': '新增规则',
+  'pricing.backToList': '返回规则列表',
+  'pricing.cancel': '取消',
+  'pricing.now': '此刻',
+  'pricing.snapshot': '所选快照',
+  'pricing.localSnapshot': '估算时点（{zone}）',
+  'pricing.localZone': '本地时间',
+  'pricing.providerSlash': '平台模式不能包含斜杠。请在型号字段输入带斜杠的型号。',
+  'pricing.duplicateDefault': '同一范围只能有一条无条件规则。',
+  'pricing.loading': '正在加载定价规则…',
+  'pricing.backNow': '回到此刻',
+  'pricing.search': '搜索平台或型号',
+  'pricing.noObserved': '当前统计范围内暂无已观察到的模型。',
+  'pricing.noSearchResults': '暂无匹配的已观察模型。',
+  'pricing.previousModels': '上一页型号',
+  'pricing.nextModels': '下一页型号',
+  'pricing.configure': '配置定价',
+  'pricing.modelCount': '{n} 个型号',
+  'pricing.probe': '未观察到的型号 · 试算',
+  'pricing.unpriced': '未定价',
+  'pricing.unpricedCount': '{n} 个已观察到的组合未定价',
+  'pricing.noMatch': '此时点没有规则为该组合计价。',
+  'pricing.active': '生效',
+  'pricing.inactive': '不生效',
+  'pricing.unconditional': '无条件',
+  'pricing.conditions': '生效条件',
+  'pricing.conditionsHint': '所有条件均满足时生效',
+  'pricing.showOthers': '显示其他 {n} 条规则',
+  'pricing.hideOthers': '收起其他规则',
+  'pricing.withStar': '通配规则',
+  'pricing.withoutStar': '精确规则',
+  'pricing.globalFallback': '全局默认价',
+  'pricing.conflict': '同优先级冲突',
+  'pricing.billing': '计费 {n}',
+  'pricing.taken': '被接管 {n}',
+  'pricing.ruleModels': '规则 {rule} 的型号',
+  'pricing.ruleModelsKinds': '型号清单类型',
+  'pricing.no.billing': '此时点没有计费型号。',
+  'pricing.no.taken': '此时点没有被接管的型号。',
+  'pricing.takenBy': '由 {rule} 计费',
+  'pricing.takeoverDetail': '{rule} 接管 {n} 个组合',
+  'pricing.ruleEstimate': '快照估算 {cost} · {tokens} token',
+  'pricing.tree': '看规则树',
+  'pricing.jump': '跳到模型',
+  'pricing.close': '关闭',
+  'pricing.fallbackRequired': '填写无条件的全局默认价（*/*）后再保存。',
+  'pricing.disable': '停用定价',
+  'pricing.disableHint': '停用将清空全部规则，定价不再生效',
+  'pricing.confirmDisable': '确认清空定价草稿',
+  'pricing.invalidResponse': '保存失败，定价响应无效。',
+  'pricing.validationSummary': '请检查标出的定价字段。',
+  'pricing.providerPattern': '平台模式',
+  'pricing.providerPlaceholder': 'gpt-*',
+  'pricing.modelPattern': '型号模式',
+  'pricing.modelPatternPlaceholder': 'gpt-*-sol（最多一个 *）',
+  'pricing.pricePlaceholder': '0',
+  'pricing.monthDayFromPlaceholder': '1',
+  'pricing.monthDayToPlaceholder': '31',
+  'pricing.datePlaceholder': 'YYYY-MM-DD',
+  'pricing.helpLabel': '匹配规则说明',
+  'pricing.help': '先比较平台，再比较型号。每段精确优先，其次是带 * 的模式（更长优先；同长度按前缀、后缀、中缀），最后才是单独的 *。条件必须全部成立，同档条件多者优先，仍并列时按规则编号选择第一条。每段最多一个 *，可匹配零个或多个字符。',
+  'pricing.copyRule': '复制规则',
+  'pricing.moreModels': '更多型号',
+  'pricing.moreModelsHint': '这些型号共用当前价格和条件，只接受不含 * 的「平台/型号」；保存时各生成一条规则。',
+  'pricing.addModel': '添加型号',
+  'pricing.removeModel': '删除此型号',
+  'pricing.extraModelInvalid': '额外型号需为不含 * 的精确「平台/型号」。',
+  'pricing.modelName': '型号',
+  'pricing.extraModelDuplicate': '型号重复。',
+  'pricing.modelPlaceholder': '平台/型号',
   pricingModel: '模型',
   pricingModelPlaceholder: 'provider/model,段可通配如 */*',
   pricingCurrency: '货币',
@@ -1051,6 +1144,7 @@ const MESSAGES_EN = {
   viewMinute: 'Minute',
   viewGroup: 'Granularity',
   'status.running': 'Rescanning {done}/{total}',
+  dataOutdated: 'Usage data is outdated; workspace stats may be incomplete. Rebuild to rescan.',
   rebuild: 'Rebuild',
   rebuildConfirm: 'Confirm rebuild',
   restore: 'Restore data',
@@ -1142,6 +1236,17 @@ const MESSAGES_EN = {
   requestCurrentTag: 'Current',
   settingsSection: 'Display & enhancements',
   settingsSectionDesc: 'Official dialog additions and cost display',
+  workspaceFilter: 'Workspace',
+  allWorkspaces: 'All workspaces',
+  allModels: 'All models',
+  modelFilter: 'Model filter',
+  workspaceUsage: 'Workspace usage',
+  workspaceDeleted: 'Deleted workspace',
+  workspaceUsageHint: 'Compare token usage by workspace in the selected range',
+  workspaceUnknown: 'Unknown workspace',
+  workspaceUsageEmpty: 'No workspace usage in this range.',
+  workspaceUsageEmptyModel: 'No workspace usage for this model in this range.',
+  workspaceUsageTotal: 'Total',
   displayGroup: 'Display additions',
   displayGroupDesc: 'Official usage and cost display',
   recentGroup: 'Recent requests',
@@ -1200,6 +1305,85 @@ const MESSAGES_EN = {
   turnTokensUnreported: 'Not reported by this provider',
   pricing: 'Pricing rules',
   pricingUnavailable: 'Pricing rules unavailable',
+  'pricing.retry': 'Reload pricing',
+  'pricing.reset': 'Clear pricing',
+  'pricing.confirmReset': 'Confirm permanent clearing',
+  'pricing.views': 'Pricing views',
+  'pricing.models': 'Models',
+  'pricing.rules': 'Rules',
+  'pricing.tabModels': 'Model view',
+  'pricing.tabRules': 'Rules view',
+  'pricing.editRule': 'Edit rule',
+  'pricing.createRule': 'New rule',
+  'pricing.backToList': 'Back to rules',
+  'pricing.cancel': 'Cancel',
+  'pricing.now': 'Now',
+  'pricing.snapshot': 'Selected snapshot',
+  'pricing.localSnapshot': 'Estimate at ({zone})',
+  'pricing.localZone': 'local time',
+  'pricing.providerSlash': 'Provider patterns cannot contain a slash. Enter model names containing slashes in the model field.',
+  'pricing.duplicateDefault': 'Only one unconditional rule is allowed per scope.',
+  'pricing.loading': 'Loading pricing rules…',
+  'pricing.backNow': 'Back to now',
+  'pricing.search': 'Find a provider or model',
+  'pricing.noObserved': 'No models were observed in this usage range.',
+  'pricing.noSearchResults': 'No observed models match the search.',
+  'pricing.previousModels': 'Previous models',
+  'pricing.nextModels': 'Next models',
+  'pricing.configure': 'Configure pricing',
+  'pricing.modelCount': '{n} models',
+  'pricing.probe': 'Unobserved model · price check',
+  'pricing.unpriced': 'Unpriced',
+  'pricing.unpricedCount': '{n} observed combinations are unpriced',
+  'pricing.noMatch': 'No rule prices this combination at the selected time.',
+  'pricing.active': 'Active',
+  'pricing.inactive': 'Inactive',
+  'pricing.unconditional': 'Unconditional',
+  'pricing.conditions': 'Conditions',
+  'pricing.conditionsHint': 'All conditions must match',
+  'pricing.showOthers': 'Show {n} other rules',
+  'pricing.hideOthers': 'Hide other rules',
+  'pricing.withStar': 'Wildcard rules',
+  'pricing.withoutStar': 'Exact rules',
+  'pricing.globalFallback': 'Global fallback',
+  'pricing.conflict': 'Equal-priority conflict',
+  'pricing.billing': 'Billing {n}',
+  'pricing.taken': 'Overridden {n}',
+  'pricing.ruleModels': 'Models for rule {rule}',
+  'pricing.ruleModelsKinds': 'Model list types',
+  'pricing.no.billing': 'No models are billed by this rule at the selected time.',
+  'pricing.no.taken': 'No models are overridden at the selected time.',
+  'pricing.takenBy': 'Billed by {rule}',
+  'pricing.takeoverDetail': '{rule} takes over {n} combinations',
+  'pricing.ruleEstimate': 'Snapshot estimate {cost} · {tokens} tokens',
+  'pricing.tree': 'View rule tree',
+  'pricing.jump': 'Go to model',
+  'pricing.close': 'Close',
+  'pricing.fallbackRequired': 'Enter an unconditional global fallback (*/*) before saving.',
+  'pricing.disable': 'Disable pricing',
+  'pricing.disableHint': 'Disabling will clear all rules and turn pricing off',
+  'pricing.confirmDisable': 'Confirm clearing pricing draft',
+  'pricing.invalidResponse': 'Save failed because the pricing response was invalid.',
+  'pricing.validationSummary': 'Review the highlighted pricing fields.',
+  'pricing.providerPattern': 'Provider pattern',
+  'pricing.providerPlaceholder': 'gpt-*',
+  'pricing.modelPattern': 'Model pattern',
+  'pricing.modelPatternPlaceholder': 'gpt-*-sol (max one *)',
+  'pricing.pricePlaceholder': '0',
+  'pricing.monthDayFromPlaceholder': '1',
+  'pricing.monthDayToPlaceholder': '31',
+  'pricing.datePlaceholder': 'YYYY-MM-DD',
+  'pricing.helpLabel': 'Matching syntax and priority',
+  'pricing.help': 'Compare the provider first, then the model. In each segment, exact comes first, then patterns with * (longer first; for equal lengths, prefix, suffix, then infix), then a lone *. All conditions must match. More conditions take priority on a tie. Remaining ties go to the first rule by number. Each segment accepts at most one *, which matches zero or more characters.',
+  'pricing.copyRule': 'Copy rule',
+  'pricing.moreModels': 'More models',
+  'pricing.moreModelsHint': 'These models share the current prices and conditions; enter exact provider/model names without *. Each becomes a rule on save.',
+  'pricing.addModel': 'Add model',
+  'pricing.removeModel': 'Remove this model',
+  'pricing.extraModelInvalid': 'Use an exact provider/model name without *.',
+  'pricing.modelName': 'Model',
+  'pricing.extraModelDuplicate': 'Duplicate model.',
+  'pricing.modelPlaceholder': 'provider/model',
   pricingModel: 'Model',
   pricingModelPlaceholder: 'provider/model, segments may be */*',
   pricingCurrency: 'Currency',
@@ -1426,6 +1610,34 @@ const cardsStatsOf = (view, stats, pointView) => (view === 'day' ? stats : point
 const usageModelsOf = (view, grouped, pointView) => (
   view === 'day' ? grouped?.models ?? null : pointView ? topWithOther(pointView.models) : null
 )
+
+// 工作区对比行:工作区注册表与用量聚合取并集,零用量行不进表;模型筛选按拆分重算
+function workspaceDisplayName(workspace, deletedLabel) {
+  if (workspace?.deleted) return `${deletedLabel || workspace.id} ${String(workspace.id).slice(0, 8)}`
+  return workspace?.title || workspace?.path || workspace?.id || ''
+}
+
+function workspaceUsageRows(byWorkspace, workspaces, model, unknownLabel, deletedLabel) {
+  const usage = Array.isArray(byWorkspace) ? byWorkspace : []
+  const known = Array.isArray(workspaces) ? workspaces : []
+  const byId = new Map(usage.map((item) => [item.workspaceId, item]))
+  const names = new Map(known.map((item) => [item.id, workspaceDisplayName(item, deletedLabel)]))
+  const ids = new Set(known.map((item) => item.id))
+  for (const item of usage) ids.add(item.workspaceId)
+  return [...ids].map((id) => {
+    const item = byId.get(id)
+    const metric = model ? item?.models?.find((entry) => entry.model === model) : item
+    return {
+      id,
+      name: names.get(id) || (id === WORKSPACE_UNKNOWN_ID ? unknownLabel || id : id),
+      tokens: metric?.tokens ?? 0,
+      requests: metric?.requests ?? 0,
+      turns: metric?.turns ?? 0,
+      activeDays: metric?.activeDays ?? item?.activeDays ?? 0,
+    }
+  }).filter((row) => row.tokens > 0 || row.requests > 0 || row.turns > 0)
+    .sort((a, b) => b.tokens - a.tokens || b.requests - a.requests || a.name.localeCompare(b.name))
+}
 
 // 趋势图视口常量
 const CHART_HEIGHT = 220
@@ -2422,9 +2634,11 @@ const TOKENS_PER_MILLION = 1000 * 1000
 const MODEL_WILDCARD = '*'
 const SEGMENT_SEPARATOR = '/'
 const PROVIDER_UNSET = 'default'
-// 档位权重:vendor 段通配 1 档、model 段通配 2 档,和越小越优先(模型名精确档恒优于供应商精确档)
-const VENDOR_WILDCARD_TIER = 1
-const MODEL_WILDCARD_TIER = 2
+const SEGMENT_EXACT = 0
+const SEGMENT_PREFIX = 1
+const SEGMENT_SUFFIX = 2
+const SEGMENT_INFIX = 3
+const SEGMENT_ANY = 4
 const MINUTES_PER_HOUR = 60
 
 const minutesOfDay = (date) => date.getHours() * MINUTES_PER_HOUR + date.getMinutes()
@@ -2480,9 +2694,9 @@ const CONDITION_MATCHERS = {
 
 // 单条件判定;未知 kind、形状残缺或非法 Date 一律不成立
 function conditionMatches(condition, date) {
-  const matcher = condition && CONDITION_MATCHERS[condition.kind]
-  if (!matcher || !(date instanceof Date) || Number.isNaN(date.getTime())) return false
-  return matcher(condition, date)
+  if (!condition || typeof condition.kind !== 'string' || !Object.hasOwn(CONDITION_MATCHERS, condition.kind)
+    || !(date instanceof Date) || Number.isNaN(date.getTime())) return false
+  return CONDITION_MATCHERS[condition.kind](condition, date)
 }
 
 // 形状残缺规则跳过:缺 model/price、unit 非 perMillion、conditions 非数组(缺失视为无条件)
@@ -2493,62 +2707,123 @@ function isRuleShaped(rule) {
     && (rule.conditions === undefined || rule.conditions === null || Array.isArray(rule.conditions))
 }
 
-// 规则模型键必须两段式:首个 / 前 vendor 段、后模型段(允许含 /),首位斜杠或无斜杠均非法
+// 规则以首个斜杠分段,其后的斜杠属于型号。
 function splitRuleSegments(pattern) {
+  if (typeof pattern !== 'string') return null
   const slash = pattern.indexOf(SEGMENT_SEPARATOR)
   return slash > 0 ? [pattern.slice(0, slash), pattern.slice(slash + SEGMENT_SEPARATOR.length)] : null
 }
 
-// 段须非空且不含空白:含空白的模型键永不匹配真实请求
-function isTwoSegmentModel(pattern) {
+const compilePricingSegment = (segment) => {
+  if (segment === '' || /\s/.test(segment)) return null
+  const star = segment.indexOf(MODEL_WILDCARD)
+  if (star < 0) return { kind: SEGMENT_EXACT, head: segment, tail: '', literalLength: segment.length }
+  if (star !== segment.lastIndexOf(MODEL_WILDCARD)) return null
+  const head = segment.slice(0, star)
+  const tail = segment.slice(star + MODEL_WILDCARD.length)
+  const kind = head ? (tail ? SEGMENT_INFIX : SEGMENT_PREFIX) : (tail ? SEGMENT_SUFFIX : SEGMENT_ANY)
+  return { kind, head, tail, literalLength: head.length + tail.length }
+}
+
+const compilePricingModel = (pattern) => {
   const segments = splitRuleSegments(pattern)
-  return segments !== null && segments.every((segment) => /^\S+$/.test(segment))
+  if (!segments) return null
+  const provider = compilePricingSegment(segments[0])
+  const model = compilePricingSegment(segments[1])
+  return provider && model ? { provider, model } : null
 }
 
-// 请求侧模型键按同构规则分段,无 / 或首位斜杠时 vendor 段缺省归 default(与存储行口径一致)
-function splitRequestSegments(model) {
-  return splitRuleSegments(model) ?? [PROVIDER_UNSET, model]
+const isTwoSegmentModel = (pattern) => compilePricingModel(pattern) !== null
+
+// 请求侧无斜杠或首位斜杠时沿用缺省供应商。
+const splitRequestSegments = (model) => splitRuleSegments(model) ?? [PROVIDER_UNSET, model]
+
+// 只缓存规则的模式编译结果,条目随规则引用回收,改写 model 时重新编译。
+const pricingPatternCache = new WeakMap()
+const compiledPricingModel = (rule) => {
+  const source = rule.model
+  const cached = pricingPatternCache.get(rule)
+  if (cached?.source === source) return cached.pattern
+  const pattern = compilePricingModel(source)
+  pricingPatternCache.set(rule, { source, pattern })
+  return pattern
 }
 
-// 段级比对:规则段为通配或与请求段相等;两段全过才成立,通配段按各自档位计权
-function matchTier(ruleSegments, requestSegments) {
-  const [ruleVendor, ruleModel] = ruleSegments
-  const [requestVendor, requestModel] = requestSegments
-  if (ruleVendor !== MODEL_WILDCARD && ruleVendor !== requestVendor) return null
-  if (ruleModel !== MODEL_WILDCARD && ruleModel !== requestModel) return null
-  return (ruleVendor === MODEL_WILDCARD ? VENDOR_WILDCARD_TIER : 0)
-    + (ruleModel === MODEL_WILDCARD ? MODEL_WILDCARD_TIER : 0)
+const pricingSegmentMatches = (segment, value) => {
+  if (segment.kind === SEGMENT_EXACT) return value === segment.head
+  if (segment.kind === SEGMENT_ANY) return true
+  return value.length >= segment.literalLength && value.startsWith(segment.head) && value.endsWith(segment.tail)
 }
+
+const comparePricingSegments = (a, b) => {
+  if (a.kind === SEGMENT_EXACT || b.kind === SEGMENT_EXACT) return a.kind - b.kind
+  return b.literalLength - a.literalLength || a.kind - b.kind
+}
+
+const comparePricingPriority = (a, aCount, b, bCount) =>
+  comparePricingSegments(a.provider, b.provider) || comparePricingSegments(a.model, b.model) || bCount - aCount
 
 const toLocalDate = (timestamp) => {
   const date = timestamp instanceof Date ? timestamp : new Date(timestamp)
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-// 匹配链:全名 > 模型名(vendor 通配)> 供应商(model 通配)> '*/*' 全通;
-// 档位最小者胜,同档按数组序取首个;高档条件不满足自然落低档;无命中为 null(调用方计 unpriced)
-function matchPriceRule(rules, model, timestamp) {
+const pricingConditionsMatch = (conditions, date) => {
+  for (let index = 0; index < conditions.length; index += 1) {
+    if (!conditionMatches(conditions[index], date)) return false
+  }
+  return true
+}
+
+// 热路径单遍择优;解释路径复用相同的匹配和比较,另收集所有候选。
+const selectPricingRule = (rules, model, timestamp, candidates) => {
+  if (!Array.isArray(rules) || rules.length === 0 || typeof model !== 'string') return null
   const date = toLocalDate(timestamp)
-  if (!Array.isArray(rules) || !date || typeof model !== 'string') return null
-  const requestSegments = splitRequestSegments(model)
-  let bestTier = Infinity
-  let bestRule = null
+  if (!date) return null
+  const [requestProvider, requestModel] = splitRequestSegments(model)
+  let winner = null
+  let bestPattern = null
+  let bestCount = 0
   for (const rule of rules) {
     if (!isRuleShaped(rule)) continue
-    const ruleSegments = splitRuleSegments(rule.model)
-    if (!ruleSegments) continue
-    const tier = matchTier(ruleSegments, requestSegments)
-    if (tier === null || tier >= bestTier) continue
-    const conditions = Array.isArray(rule.conditions) ? rule.conditions : []
-    if (!conditions.every((condition) => conditionMatches(condition, date))) continue
-    bestTier = tier
-    bestRule = rule
+    const pattern = compiledPricingModel(rule)
+    if (!pattern || !pricingSegmentMatches(pattern.provider, requestProvider)
+      || !pricingSegmentMatches(pattern.model, requestModel)) continue
+    const conditions = rule.conditions
+    const conditionCount = conditions?.length ?? 0
+    // 只取胜者时,无法超越当前胜者的规则不再评估条件。
+    const isBetter = bestPattern === null || comparePricingPriority(pattern, conditionCount, bestPattern, bestCount) < 0
+    if (!isBetter && !candidates) continue
+    if (conditionCount > 0 && !pricingConditionsMatch(conditions, date)) continue
+    if (candidates) candidates.push({ rule, pattern, conditionCount })
+    if (isBetter) {
+      bestPattern = pattern
+      bestCount = conditionCount
+      winner = rule
+    }
   }
-  return bestRule === null ? null : { rule: bestRule, price: bestRule.price }
+  return winner
+}
+
+const resolvePricingRule = (rules, model, timestamp) => {
+  const ranked = []
+  const winner = selectPricingRule(rules, model, timestamp, ranked)
+  const compare = (a, b) => comparePricingPriority(a.pattern, a.conditionCount, b.pattern, b.conditionCount)
+  // 稳定排序保留同优先级原序,冲突仅含与首条实质并列的规则。
+  ranked.sort(compare)
+  const candidates = ranked.map(({ rule }) => rule)
+  const firstLower = ranked.findIndex((entry) => compare(entry, ranked[0]) !== 0)
+  const topCount = firstLower === -1 ? ranked.length : firstLower
+  return { winner, candidates, conflictRules: topCount > 1 ? candidates.slice(0, topCount) : [] }
+}
+
+function matchPriceRule(rules, model, timestamp) {
+  const rule = selectPricingRule(rules, model, timestamp)
+  return rule === null ? null : { rule, price: rule.price }
 }
 
 function matchPrice(rules, model, timestamp) {
-  return matchPriceRule(rules, model, timestamp)?.price ?? null
+  return selectPricingRule(rules, model, timestamp)?.price ?? null
 }
 
 const BUCKET_PRICE_KEYS = [
@@ -2589,12 +2864,14 @@ const COST_APPROX = '≈'
 const UNIT_PRICE_DECIMALS = 6
 const THOUSANDS_PATTERN = /(\d)(?=(\d{3})+(?!\d))/g
 
-// 千分位 + 至少 decimals 位小数,正值小于 10^-decimals 时小数位 +2;货币空串不加符号,「≈」前缀由调用方拼
+// 千分位 + 至少 decimals 位小数,正值小于 10^-decimals 时小数位 +2;
+// 货币非字符串(存量规则可能缺省或为 null)按无符号处理,「≈」前缀由调用方拼
 function formatCost(value, currency, decimals = COST_DECIMALS) {
+  const symbol = typeof currency === 'string' ? currency : ''
   const microThreshold = 10 ** -decimals
   const used = value > 0 && value < microThreshold ? decimals + (COST_MICRO_DECIMALS - COST_DECIMALS) : decimals
   const [whole, fraction] = value.toFixed(used).split('.')
-  return `${currency}${whole.replace(THOUSANDS_PATTERN, '$1,')}.${fraction}`
+  return `${symbol}${whole.replace(THOUSANDS_PATTERN, '$1,')}.${fraction}`
 }
 
 const COST_CENT_SCALE = 100
@@ -3415,36 +3692,18 @@ function coercePricingRules(rules) {
 // 服务端规则为纯 JSON,编辑副本深拷贝与缓存脱钩
 const copyRules = (rules) => JSON.parse(JSON.stringify(rules))
 
-// 与宿主 pricing.js 同源:同模型保留首条无条件默认价并置组末,条件规则前置;*/* 恒最后。
-// 编辑器加载即归一,存量多条无条件规则不会继续出现「显示价不是生效价」。
+// 只去除同模型后续无条件规则,保留其余原序,避免归一改变不同模式间的平局结果。
 const normalizePricingRules = (rules) => {
   if (!Array.isArray(rules)) return []
-  const groups = new Map()
-  for (const rule of rules) {
-    if (!rule || typeof rule !== 'object') continue
-    const model = typeof rule.model === 'string' ? rule.model : ''
-    if (!groups.has(model)) groups.set(model, [])
-    groups.get(model).push(rule)
-  }
-  const regular = []
-  const global = []
-  for (const [model, group] of groups) {
-    const fallback = group.find((rule) => (rule.conditions ?? []).length === 0)
-    const conditional = group.filter((rule) => (rule.conditions ?? []).length !== 0)
-    const ordered = fallback ? [...conditional, fallback] : conditional
-    if (model === MODEL_UNROUTED) global.push(...ordered)
-    else regular.push(...ordered)
-  }
-  return [...regular, ...global]
-}
-
-// 编辑器展示顺序:全局兜底恒最后,不受规则表首次出现顺序影响
-const displayGroupsOf = (rules) => {
-  const groups = groupRulesOf(rules)
-  return [
-    ...groups.filter((group) => group.model !== MODEL_UNROUTED),
-    ...groups.filter((group) => group.model === MODEL_UNROUTED),
-  ]
+  const seen = new Set()
+  return rules.filter((rule) => {
+    if (!rule || typeof rule !== 'object') return false
+    if (rule.conditions != null && (!Array.isArray(rule.conditions) || rule.conditions.length !== 0)) return true
+    const model = rule.model
+    if (seen.has(model)) return false
+    seen.add(model)
+    return true
+  })
 }
 
 // 货币为编辑器级全局设置:整表统一,规则内 currency 由切换值派生(wire 形态不变)
@@ -3458,12 +3717,6 @@ const defaultPricingRule = (currency = CURRENCIES[0], model = '') => ({
   conditions: [],
 })
 
-// 值全为空/零视为未配置:合成 */* 槽没有填价时不应写入 wire
-const isZeroPricingRule = (rule) => PRICE_KEYS.every((key) => {
-  const value = rule?.price?.[key]
-  return value === '' || value === null || value === undefined || Number(value) === 0
-})
-
 // 编辑器加载:归一后若无 */* 默认价,补一条未配置的全局槽;synthetic 标记供保存时剔除
 const ensureGlobalDefault = (rules, currency) => {
   const hasGlobalFallback = rules.some((rule) => rule.model === MODEL_UNROUTED
@@ -3475,13 +3728,6 @@ const ensureGlobalDefault = (rules, currency) => {
     synthetic: true,
   }
 }
-
-// 保存前草稿:合成全局槽仍全零时剔除,避免把「未配置」落成免费兜底
-const persistablePricingRules = (rules, syntheticGlobal) => syntheticGlobal
-  ? rules.filter((rule) => !(rule.model === MODEL_UNROUTED
-    && (rule.conditions ?? []).length === 0
-    && isZeroPricingRule(rule)))
-  : rules
 
 const patchItemAt = (array, index, patch) => array.map((item, i) => (i === index ? { ...item, ...patch } : item))
 
@@ -3499,9 +3745,12 @@ function groupRulesOf(rules) {
   return [...groups.values()]
 }
 
-// 组内划分:首条无条件规则即该模型的实际默认价(与 matchPrice 同档取首条一致),
-// UI 禁条件/排序/删除;其余为附加计费规则。归一会把默认价移到组末,渲染层仍按此口径取槽,
-// 避免存量数据里「显示末条、实际首条」再次分叉。
+// 组内划分:首条无条件规则即该模型的实际默认价(与匹配器同档取表内首条一致),
+// UI 禁条件/排序/删除;其余为附加计费规则。归一只删除同模式后续无条件副本、不重排,
+// 因此渲染层按「组内首条无条件」取槽,与计费胜者同口径。
+// 草稿行与已发布行的身份键:草稿是副本,统计表按内容而非对象引用对应
+const ruleStatsKey = (rule) => `${rule.model}\u0000${JSON.stringify(rule.conditions ?? [])}`
+
 function partitionGroupOf(group) {
   const fallbackIndex = group.slots.findIndex((slot) => (slot.rule.conditions ?? []).length === 0)
   if (fallbackIndex < 0) return { defaultSlot: null, extras: group.slots }
@@ -3583,10 +3832,26 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     const PRICING_SAVED_NOTICE_MS = 3 * 1000
     let cached = null
     let pricingFlight = null
+    // 最近一次取价失败原因:transport(请求失败或存储降级 503)与 invalid(回包结构非法)后果不同,
+    // 只有后者才值得提供清空自救,前者重载即可,不能让瞬时失败诱导删表
+    let pricingFailure = null
     const pricingListeners = new Set()
-    const validPricing = value => value && Number.isFinite(value.revision) && Array.isArray(value.rules)
+    // 只校验渲染所需的结构。旧规则允许进入编辑页修正其模式、时刻或日期。
+    const validStoredCondition = (condition) => {
+      if (!CONDITION_KINDS.includes(condition?.kind)) return false
+      if (condition.kind === 'weekdays') return Array.isArray(condition.days) && condition.days.every(isValidWeekday)
+      if (condition.kind === 'monthDays') return Number.isInteger(condition.from) && Number.isInteger(condition.to)
+      return typeof condition.from === 'string' && typeof condition.to === 'string'
+    }
+    const validPricing = (value) => value && Number.isFinite(value.revision) && Array.isArray(value.rules)
+      && value.rules.every((rule) => isRuleShaped(rule)
+        && (rule.currency == null || CURRENCIES.includes(rule.currency))
+        && PRICE_KEYS.every((key) => Number.isFinite(rule.price[key]) && rule.price[key] >= 0)
+        && (rule.conditions ?? []).every(validStoredCondition))
     const applyPricingValue = (value, mutation = false) => {
       if (!validPricing(value) || (cached && value.revision < cached.revision)) return cached
+      // 成功写入即恢复健康,后续不可用态不会误沿用旧的失败原因
+      pricingFailure = null
       const refresh = mutation || (cached !== null && value.revision !== cached.revision)
       cached = { revision: value.revision, rules: value.rules, fetchedAt: Date.now() }
       for (const listener of pricingListeners) listener(cached, refresh)
@@ -3609,13 +3874,22 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return parseEnvelope(json)
     }
 
-    // value 缺形状按失败处理:回退旧值,无旧值为 null(费用显示占位)
+    // value 缺形状按失败处理:回退旧值,无旧值为 null(费用显示占位);失败原因留给编辑器区分处理
     const fetchPricing = async (force = false) => {
       if (!force && cached && Date.now() - cached.fetchedAt < PRICING_CACHE_TTL_MS) return cached
       if (!pricingFlight) {
         pricingFlight = (async () => {
           const result = await requestGet(ENDPOINTS.pricing)
-          return validPricing(result.ok ? result.value : null) ? applyPricingValue(result.value) : cached
+          if (!result.ok) {
+            pricingFailure = 'transport'
+            return cached
+          }
+          if (!validPricing(result.value)) {
+            pricingFailure = 'invalid'
+            return cached
+          }
+          pricingFailure = null
+          return applyPricingValue(result.value)
         })().finally(() => { pricingFlight = null })
       }
       return pricingFlight
@@ -3715,10 +3989,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       requests: ['M14 9a2 2 0 0 1-2 2H6l-3 3V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2Z', 'M17 7h2a2 2 0 0 1 2 2v10l-3-3h-5'],
       model: ['M5 5h14v14H5Z', 'M9 9h6v6H9Z', 'M9 2v3', 'M15 2v3', 'M9 19v3', 'M15 19v3', 'M2 9h3', 'M2 15h3', 'M19 9h3', 'M19 15h3'],
       rate: ['M22 12h-4l-3 9L9 3l-3 9H2'],
+      clock: ['M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z', 'M12 7v5l3 2'],
       days: ['M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z', 'M16 3v4', 'M8 3v4', 'M3 11h18'],
       trash: ['M3 6h18', 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6', 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2', 'M10 11v6', 'M14 11v6'],
       close: ['M18 6 6 18', 'M6 6l12 12'],
       chevron: ['m9 18 6-6-6-6'],
+      search: ['M16.5 10.5a6 6 0 1 1-12 0 6 6 0 0 1 12 0Z', 'm15 15 4.5 4.5'],
+      plus: ['M12 5v14', 'M5 12h14'],
+      edit: ['m14 6 4 4', 'm5 15 10-10a2.8 2.8 0 0 1 4 4L9 19l-5 1 1-5Z'],
+      copy: ['M8 8h10v10H8Z', 'M6 16H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2'],
+      rules: ['M8 6h12', 'M8 12h12', 'M8 18h12', 'M4 6h.01', 'M4 12h.01', 'M4 18h.01'],
+      workspace: ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z'],
     }
 
     function Icon({ paths }) {
@@ -3730,7 +4011,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 危险删除按钮:首点进武装态(垃圾桶变"确认删除"文字),再点才执行,超时自动解除
-    function DeleteArmedButton({ labelKey, confirmKey, onConfirm, t = defaultT }) {
+    function DeleteArmedButton({ labelKey, confirmKey, onConfirm, showLabel = false, tone = 'default', t = defaultT }) {
       const [armed, setArmed] = useState(false)
       const armedTimerRef = useRef(null)
       useEffect(() => () => {
@@ -3747,43 +4028,52 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         onConfirm()
       }
       return h('button', {
-        className: cx('ud-btn ud-btn--text', armed && 'ud-delete-armed'), type: 'button', onClick: click,
+        className: cx('ud-btn ud-btn--text', tone === 'danger' && 'ud-btn--danger-text', armed && 'ud-delete-armed'), type: 'button', onClick: click,
         'aria-label': t(labelKey), title: t(labelKey),
-      }, armed ? t(confirmKey) : h(Icon, { paths: ICONS.trash }))
+      }, armed ? t(confirmKey) : showLabel ? t(labelKey) : h(Icon, { paths: ICONS.trash }))
     }
 
     const STYLE_CSS = `
 /* 图表区分色:主色与热力图梯度挂业务蓝派生(brand-primary 在宿主新版主题为单色黑白,不可作数据色);
    speed/ttft 用 success/warn 语义槽,亮暗随宿主别名自动适配 */
-.ud-panel{display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);
+.ud-panel{display:flex;flex-direction:column;gap:12px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);
 --ud-chart-1:var(--dsw-alias-state-business-primary);--ud-chart-2:var(--dsw-alias-state-success-primary);--ud-chart-3:var(--dsw-alias-state-warn-primary);--ud-chart-4:hsl(262 84% 65%);--ud-chart-5:hsl(329 85% 55%);--ud-chart-other:var(--dsw-alias-label-tertiary);
 --ud-heat-0:color-mix(in srgb, var(--dsw-alias-label-tertiary) 12%, transparent);--ud-heat-1:color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent);--ud-heat-2:color-mix(in srgb, var(--dsw-alias-state-business-primary) 36%, transparent);--ud-heat-3:color-mix(in srgb, var(--dsw-alias-state-business-primary) 54%, transparent);--ud-heat-4:color-mix(in srgb, var(--dsw-alias-state-business-primary) 74%, transparent);--ud-heat-5:var(--dsw-alias-state-business-primary);--ud-trend-line:var(--dsw-alias-state-business-primary);--ud-trend-speed:var(--dsw-alias-state-success-primary);--ud-trend-ttft:var(--dsw-alias-state-warn-primary);
 --ud-bg-overlay:var(--dsw-alias-bg-layer-2);--ud-border:var(--dsw-alias-border-l2);--ud-border-strong:var(--dsw-alias-border-l3);--ud-text:var(--dsw-alias-label-primary);--ud-text-sub:var(--dsw-alias-label-secondary);--ud-text-dim:var(--dsw-alias-label-tertiary);--ud-accent:var(--dsw-alias-state-business-primary);--ud-hover-bg:var(--dsw-alias-interactive-bg-hover);--ud-shadow-lv3:var(--dsw-shadow-lv3);--ud-radius-md:var(--dsw-radius-md);--ud-radius-sm:var(--dsw-radius-sm);--ud-card:var(--dsw-alias-bg-layer-1);--ud-card-border:var(--dsw-alias-border-l2)}
-.ud-toolbar{display:flex;align-items:flex-start;gap:12px}
-.ud-toolbar-main{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
-.ud-group{display:flex;align-items:center;gap:2px;padding:4px;border:1px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);background:var(--ud-card)}
+
+.ud-workspace-picker{display:inline-flex;align-items:center;gap:4px;flex:none;min-width:0;height:28px;padding:0 6px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}
+.ud-workspace-icon{display:inline-flex;flex:none}
+.ud-workspace-picker:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.ud-workspace-select{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-primary);width:auto;field-sizing:content;font-size:12px;line-height:18px;max-width:110px;min-width:0;padding:0;cursor:pointer;text-overflow:ellipsis}
+.ud-workspace-select:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+.ud-toolbar{display:flex;align-items:center;gap:8px}
+.ud-toolbar-main{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
+.ud-group{display:flex;align-items:center;gap:2px;padding:3px;border:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform)}
 .ud-seg-item{border:none;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;padding:0 12px;height:28px;border-radius:var(--dsw-radius-sm);cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
+.ud-toolbar .ud-group{padding:2px}
+.ud-toolbar .ud-seg-item{height:26px;padding:0 9px;font-size:12px;line-height:18px}
 .ud-seg-item:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.ud-seg-item--on{background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary);font-weight:600}
+.ud-seg-item--on{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary);font-weight:600}
 .ud-custom-range{display:flex;align-items:center;gap:6px}
 .ud-date-input{border:1px solid var(--ud-border-strong);border-radius:var(--dsw-radius-sm);background:var(--ud-card);color:var(--dsw-alias-label-primary);font-size:13px;padding:0 10px;height:32px;box-sizing:border-box}
 .ud-custom-sep{color:var(--dsw-alias-label-tertiary)}
-.ud-btn{border:1px solid var(--ud-border-strong);background:var(--ud-card);color:var(--dsw-alias-label-secondary);border-radius:var(--dsw-radius-sm);padding:0 12px;height:32px;font-size:13px;line-height:1;cursor:pointer;transition:background .15s,color .15s}
+.ud-btn{border:1px solid var(--ud-border-strong);background:transparent;color:var(--dsw-alias-label-secondary);border-radius:var(--dsw-radius-sm);padding:0 14px;height:32px;font-size:14px;line-height:1;cursor:pointer;transition:background .15s,color .15s}
 .ud-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.ud-btn:disabled{opacity:.5;cursor:default}
-.ud-toolbar-side{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto;align-self:stretch}
+.ud-btn:disabled{opacity:.5;cursor:not-allowed}
+.ud-toolbar-side{display:flex;align-items:center;gap:2px;flex:none;margin-left:auto;align-self:stretch}
 .ud-toolbar-side .ud-btn--text{display:inline-flex;align-items:center;height:100%}
+.ud-toolbar-side .ud-workspace-select{max-width:100px}
 .ud-icon-btn{padding:0 12px}
 .ud-icon{display:inline-flex;align-items:center;justify-content:center}
 .ud-btn--text{border:none;background:transparent;color:var(--dsw-alias-label-tertiary);padding:2px 4px}
-.ud-delete-armed{color:var(--dsw-alias-state-error-primary);font-size:12px;white-space:nowrap}
+.ud-delete-armed,.ud-delete-armed:hover{background:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-bg-base);font-size:12px;white-space:nowrap}
 .ud-error{border:1px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent);color:var(--dsw-alias-state-warn-label);border-radius:var(--dsw-radius-sm);padding:8px 12px;font-size:13px;line-height:20px}
 .ud-loading{display:flex;flex-direction:column;gap:8px;padding:24px 0}
 .ud-loading::before,.ud-loading::after{content:"";display:block;height:14px;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-skeleton)}
 .ud-loading::after{width:60%}.ud-empty{border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-tertiary);text-align:center;padding:24px 16px;font-size:14px;line-height:22px;background:var(--ud-card)}
 .ud-foot{color:var(--dsw-alias-label-tertiary);font-size:11px}
 .ud-status{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:4px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.ud-status-fold{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:100%;min-height:28px;border:none;background:none;padding:0;font:inherit;font-size:12px;line-height:1;color:var(--dsw-alias-label-tertiary);cursor:pointer;border-radius:var(--dsw-radius-sm)}
+.ud-status-fold{position:relative;display:inline-flex;align-items:center;justify-content:center;width:24px;height:100%;min-height:28px;border:none;background:none;padding:0;font:inherit;font-size:12px;line-height:1;color:var(--dsw-alias-label-tertiary);cursor:pointer;border-radius:var(--dsw-radius-sm)}
 .ud-status-fold:hover{color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-interactive-bg-hover)}
 .ud-status-fold-caret{display:block;width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid currentColor;transition:transform .15s ease}
 .ud-status-fold[aria-expanded="true"] .ud-status-fold-caret{transform:rotate(180deg)}
@@ -3791,6 +4081,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-status-track{display:inline-block;width:120px;height:2px;border-radius:999px;background:var(--dsw-alias-border-l1);overflow:hidden}
 .ud-status-fill{display:block;height:100%;background:var(--dsw-alias-state-business-primary)}
 .ud-status-err{color:var(--dsw-alias-state-error-primary)}
+.ud-rebuild-prompt{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 24%,var(--dsw-alias-border-l2));border-radius:var(--dsw-radius-sm);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent);color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}
+.ud-rebuild-prompt-text{flex:1 1 auto;min-width:0}
+.ud-rebuild-prompt .ud-btn--danger-text{height:28px;padding:0 8px;margin-inline-start:auto}
 .ud-detail{width:100%;margin-top:4px;display:flex;flex-direction:column;gap:6px}
 .ud-detail-foot{display:flex;justify-content:flex-end;align-items:center}
 .ud-log{width:100%;border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-sm);background:var(--ud-card);padding:8px 10px;display:flex;flex-direction:column;gap:4px;max-height:200px;overflow-y:auto;font-size:11px;line-height:1.5}
@@ -3882,6 +4175,22 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-donut-center{font-size:18px;font-weight:600;fill:var(--dsw-alias-label-primary)}
 .ud-donut-label{font-size:11px;fill:var(--dsw-alias-label-tertiary)}
 .ud-models{flex:1 1 260px;min-width:240px;display:flex;flex-direction:column}
+.ud-workspace-embedded{display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l1)}
+.ud-workspace-embedded .ud-section{gap:8px}
+.ud-workspace-embedded .ud-section-title{font-size:13px;line-height:20px}
+.ud-workspace-embedded .ud-workspace-usage-list{gap:8px}
+.ud-workspace-embedded .ud-workspace-usage-total{padding:6px 8px}
+.ud-workspace-usage-hint{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+.ud-workspace-usage-total{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:8px 10px;border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-sm);background:var(--ud-card);font-size:12px;color:var(--dsw-alias-label-secondary)}
+.ud-workspace-usage-total strong{color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums}
+.ud-workspace-usage-list{display:flex;flex-direction:column;gap:10px}
+.ud-workspace-usage-row{display:flex;flex-direction:column;gap:4px;min-width:0}
+.ud-workspace-usage-top{display:flex;justify-content:space-between;align-items:baseline;gap:12px;min-width:0}
+.ud-workspace-usage-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
+.ud-workspace-usage-value{flex:none;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.ud-workspace-usage-track{height:6px;border-radius:999px;background:var(--dsw-alias-bg-module-platform);overflow:hidden}
+.ud-workspace-usage-fill{display:block;height:100%;border-radius:inherit;background:var(--dsw-alias-state-business-primary)}
+.ud-workspace-usage-meta{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .ud-model-row{display:flex;align-items:center;gap:8px;min-height:46px;padding:1px 4px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .ud-model-row--expand{cursor:pointer}
 .ud-model-row--expand:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -3910,8 +4219,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-switch input[type="checkbox"]:checked + .ud-switch__track .ud-switch__thumb{transform:translateX(${SWITCH_THUMB_TRAVEL}px)}
 .ud-switch input[type="checkbox"]:focus-visible + .ud-switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
 .ud-switch input[type="checkbox"]:disabled + .ud-switch__track{opacity:.45;cursor:default}
-.ud-settings-stack{display:flex;flex-direction:column;gap:8px}
-.ud-fold{border:1px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);background:var(--ud-card);overflow:hidden}
+.ud-settings-stack{display:flex;flex-direction:column;gap:16px}
+.ud-fold{border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);background:var(--ud-card);overflow:hidden}
 .ud-fold-head{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;box-sizing:border-box;padding:12px 16px;border:0;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;cursor:pointer}
 .ud-fold-head:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .ud-fold-head:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
@@ -3922,8 +4231,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-fold-summary{font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 .ud-fold-caret{display:flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary);transition:transform .15s ease}
 .ud-fold-caret svg{display:block;width:14px;height:14px}
-.ud-fold--open .ud-fold-caret{transform:rotate(90deg)}
-.ud-fold-body{padding:8px 16px 16px;border-top:.5px solid var(--dsw-alias-border-l1)}
+.ud-fold--open>.ud-fold-head .ud-fold-caret{transform:rotate(90deg)}
+.ud-fold-body{padding:12px 16px 16px;border-top:.5px solid var(--dsw-alias-border-l2)}
 .ud-fold-body[hidden]{display:none}
 .ud-pref-group{display:flex;flex-direction:column;gap:4px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);padding:12px 16px}
 .ud-pref-group + .ud-pref-group{margin-top:8px}
@@ -3932,44 +4241,177 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-pref-group-title{font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-secondary)}
 .ud-pref-group-desc{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .ud-pref-group--recent{background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 55%,transparent);border-color:var(--dsw-alias-border-l2)}
-.ud-pref-row{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.ud-pref-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:28px}
 .ud-pref-row--disabled .ud-pref-text{opacity:.55}
 .ud-pref-text{display:flex;flex-direction:column;gap:2px;min-width:0}
 .ud-pref-title{font-size:13px;color:var(--dsw-alias-label-primary)}
 .ud-pref-desc{font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.ud-rule{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);padding:10px 12px}
-.ud-rule-group{display:flex;flex-direction:column;gap:8px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);padding:10px 12px}
-.ud-rule-group-head{display:flex;align-items:flex-end;gap:8px}
-.ud-rule-group-head .ud-field{flex:1}
-.ud-rule-group-slots{display:flex;flex-direction:column;gap:8px}
-.ud-rule-group-slots .ud-rule{background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 40%,transparent)}
-.ud-rule-default{border-style:dashed}
-.ud-slot-head{display:flex;align-items:flex-end;gap:8px}
-.ud-slot-head .ud-price-grid{flex:1}
-.ud-rule-head{display:flex;align-items:flex-end;gap:8px}
-.ud-rule-head .ud-field{flex:1}
-.ud-rule-cond{font-size:11px;color:var(--dsw-alias-label-tertiary)}
-.ud-rule-conds{display:flex;flex-direction:column;gap:6px}
-.ud-cond{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ud-pricing-fields{display:grid;gap:12px}
+.ud-pricing-fieldset{display:grid;gap:8px;min-width:0;padding-top:12px;border-top:.5px solid var(--ud-card-border)}
+.ud-pricing-fieldset h4{margin:0;font-size:14px;line-height:22px;font-weight:600}
+.ud-rule-conds{display:grid;gap:8px;min-width:0}
+.ud-cond{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 0}
+.ud-cond+.ud-cond{border-top:.5px solid var(--ud-card-border);padding-top:12px}
 /* specificity 须高于 .ud-input 的 width:100%,否则类型下拉撑满整行把字段区挤到下一行 */
 .ud-cond .ud-cond-kind{width:auto;min-width:88px;flex:0 0 auto}
 .ud-cond-fields{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1;min-width:0}
 .ud-cond-fields .ud-field{flex-direction:row;align-items:center;gap:4px;flex:0 1 auto}
-.ud-cond-fields .ud-input{width:auto}
-.ud-cond-add{display:flex;gap:6px;flex-wrap:wrap}
+.ud-cond-fields .ud-input{width:auto;max-width:100%}
+.ud-pricing-weekdays{max-width:100%;flex-wrap:wrap}
+.ud-pricing-weekdays .ud-seg-item{min-width:30px;padding:0 6px}
+.ud-cond .ud-pricing-icon{margin-inline-start:auto}
 .ud-field{display:flex;flex-direction:column;gap:4px;min-width:0}
-.ud-field-label{font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.ud-field-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .ud-field-error{font-size:11px;color:var(--dsw-alias-state-error-primary)}
-.ud-input{border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:12px;padding:4px 6px;min-width:0;width:100%;box-sizing:border-box}
+.ud-input{border:1px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:14px;line-height:20px;min-height:36px;padding:4px 8px;min-width:0;width:100%;box-sizing:border-box}
 .ud-price-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
-.ud-price-grid .ud-input{text-align:right}
-.ud-price-input{position:relative;display:block}
-.ud-price-input .ud-input{padding-left:20px}
-.ud-price-currency{position:absolute;left:7px;top:50%;transform:translateY(-50%);font-size:11px;color:var(--dsw-alias-label-tertiary);pointer-events:none}
+.ud-price-grid .ud-input{font-variant-numeric:tabular-nums}
 .ud-unit-note{font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
-.ud-pricing-actions{display:flex;align-items:center;gap:8px}
-.ud-rule-add{border:1px dashed var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);padding:8px;font-size:12px;cursor:pointer}
-.ud-rule-add:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.ud-pricing-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ud-pricing-board,.ud-pricing-stack{display:grid;gap:12px;min-width:0}
+.ud-pricing-board [hidden]{display:none!important}
+.ud-pricing-toolbar,.ud-pricing-line,.ud-pricing-clock{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.ud-pricing-search{display:flex;gap:8px;align-items:end;min-width:0}
+.ud-pricing-search .ud-field{flex:1}
+.ud-pricing-search .ud-pricing-clock-group{margin-block-end:4px}
+.ud-pricing-search-input{position:relative;display:flex;align-items:center;min-width:0}
+.ud-pricing-search-input>svg{position:absolute;inset-inline-start:10px;color:var(--dsw-alias-label-secondary);pointer-events:none}
+.ud-pricing-search-input .ud-input{padding-inline-start:32px;appearance:none}
+.ud-pricing-search-input .ud-input::-webkit-calendar-picker-indicator,
+.ud-pricing-search-input .ud-input::-webkit-list-button{display:none!important}
+.ud-pricing-clock-group{flex:none}
+.ud-pricing-toolbar>.ud-pricing-clock-group{margin-inline-start:auto}
+.ud-pricing-board .ud-pricing-clock-toggle{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:var(--dsw-radius-sm)}
+.ud-pricing-clock-toggle svg{width:15px;height:15px}
+.ud-pricing-board .ud-pricing-clock-toggle:is([aria-expanded=true],.ud-pricing-clock-toggle--active){color:var(--dsw-alias-label-primary);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 10%,transparent)}
+
+.ud-pricing-toolbar>.ud-group{border-radius:var(--dsw-radius-sm)}
+.ud-pricing-toolbar .ud-seg-item{height:30px}
+.ud-pricing-create{display:inline-flex;align-items:center;gap:6px}
+.ud-pricing-clock{padding:0 0 12px;border-bottom:.5px solid var(--ud-card-border);align-items:end}
+.ud-pricing-clock .ud-field{flex:1 1 168px}
+.ud-pricing-clock .ud-input{max-width:100%}
+.ud-pricing-board :is(button,input,select,textarea,summary,[tabindex]):focus-visible,.ud-pricing-dialog :is(button,input,select,textarea,summary,[tabindex]):focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+.ud-pricing-board .ud-input,.ud-pricing-dialog .ud-input{min-height:36px}
+.ud-pricing-pattern{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;flex:1;min-width:0}
+.ud-pricing-combobox{position:relative}
+.ud-pricing-suggestions{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:4;max-height:220px;overflow:auto;margin:0;padding:4px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);box-shadow:var(--dsw-shadow-lv2)}
+.ud-pricing-suggestion{display:block;width:100%;padding:6px 8px;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;text-align:start;cursor:pointer}
+.ud-pricing-suggestion:is(:hover,[aria-selected=true]){background:color-mix(in srgb,var(--dsw-alias-brand-primary) 10%,transparent)}
+.ud-pricing-extra-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end}
+.ud-pricing-extra-row .ud-field-error{grid-column:1/-1}
+.ud-pricing-pattern .ud-field-error{grid-column:1/-1}
+.ud-pricing-board{container:ud-pricing / inline-size}
+.ud-pricing-toolrow{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.ud-pricing-actions{margin-inline-start:auto}
+.ud-pricing-actions>.ud-group,.ud-pricing-weekdays{padding:2px;border-radius:var(--dsw-radius-sm)}
+.ud-pricing-actions>.ud-group{flex:none}
+.ud-pricing-platforms{display:grid;gap:12px;min-width:0}
+.ud-pricing-empty{border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);background:var(--ud-card);min-width:0}
+.ud-pricing-rules{min-width:0;--ud-rule-blue:var(--dsw-alias-state-business-primary);--ud-rule-gutter:calc(60px + var(--ud-rule-index));border-width:1px;border-color:color-mix(in srgb,var(--ud-rule-blue) 18%,var(--ud-card-border));background:var(--ud-card)}
+.ud-pricing-group{--ud-rule-mark:var(--ud-rule-blue);padding:0 12px 8px}
+.ud-pricing-group--wild{--ud-rule-mark:color-mix(in srgb,var(--ud-rule-blue) 65%,var(--ud-card))}
+.ud-pricing-group+.ud-pricing-group{border-top:.5px solid color-mix(in srgb,var(--ud-rule-blue) 10%,var(--ud-card-border))}
+.ud-pricing-group-head{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;padding:14px 8px 4px}
+.ud-pricing-group-head .ud-fold-summary{color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.ud-pricing-rule,.ud-pricing-model{min-width:0}
+.ud-pricing-rule+.ud-pricing-rule,.ud-pricing-model+.ud-pricing-model{border-top:.5px solid var(--ud-card-border)}
+.ud-pricing-rules .ud-pricing-rule+.ud-pricing-rule{border-top-color:color-mix(in srgb,var(--ud-rule-blue) 6%,var(--ud-card-border))}
+.ud-pricing-rule-bar{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 4px;padding-inline-end:4px}
+.ud-pricing-rule--open .ud-pricing-rule-caret{color:var(--dsw-alias-label-secondary)}
+.ud-pricing-row[aria-expanded=true]{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);border-radius:var(--dsw-radius-sm)}
+.ud-pricing-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:24px 12px;text-align:center}
+.ud-pricing-empty-text{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary)}
+.ud-pricing-rule-head,.ud-pricing-row{width:100%;min-width:0;min-height:46px;padding:6px 8px;border:0;background:transparent;color:inherit;font:inherit;text-align:start;cursor:pointer;border-radius:var(--dsw-radius-sm)}
+.ud-pricing-rule-head:hover,.ud-pricing-row:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.ud-pricing-rules .ud-pricing-rule-head:hover{background:color-mix(in srgb,var(--ud-rule-blue) 5%,transparent)}
+.ud-pricing-board .ud-pricing-rule-head:focus-visible{outline-offset:-2px}
+.ud-pricing-rule-no{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums}
+.ud-pricing-row-name{line-height:22px;min-width:0;overflow-wrap:anywhere}
+.ud-pricing-rule-head{display:grid;grid-template-columns:14px 8px var(--ud-rule-index) minmax(0,1fr);column-gap:6px;align-content:center;align-items:baseline}
+.ud-pricing-rule-head .ud-pricing-rule-caret{align-self:start;margin-block-start:4px}
+.ud-pricing-rule-swatch{width:8px;height:8px;border-radius:3px;flex:none;align-self:start;margin-block-start:7px;background:var(--ud-rule-mark)}
+.ud-pricing-rule-head .ud-pricing-rule-no{white-space:nowrap}
+.ud-pricing-row-name>.ud-pricing-note,.ud-pricing-row-name>.ud-pricing-chip{margin-inline-start:8px}
+.ud-pricing-board .ud-model-name{white-space:normal;overflow-wrap:anywhere;line-height:22px}
+.ud-pricing-board .ud-model-provider{white-space:normal;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.ud-pricing-row .ud-model-values{max-width:48%;min-width:0;flex:0 1 auto;text-align:end}
+.ud-pricing-row .ud-model-tokens{overflow-wrap:anywhere}
+.ud-pricing-rule-caret{display:flex;align-items:center;justify-content:center;flex:none;color:var(--dsw-alias-label-tertiary);transition:transform .15s}
+.ud-pricing-rule-caret svg{display:block;width:14px;height:14px}
+.ud-pricing-rule-head[aria-expanded=true] .ud-pricing-rule-caret{transform:rotate(90deg)}
+.ud-btn--danger-text{height:32px;padding:0 8px;color:var(--dsw-alias-state-error-primary)}
+.ud-btn--danger-text:not(:disabled):not(.ud-delete-armed):hover{background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-state-error-primary)}
+.ud-btn--danger-text.ud-delete-armed,.ud-btn--danger-text.ud-delete-armed:hover{background:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-bg-base)}
+.ud-pricing-rule-tags{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-inline-start:auto}
+.ud-pricing-rule-tags .ud-pricing-icon{color:var(--dsw-alias-label-secondary)}
+.ud-pricing-danger-zone{justify-content:space-between;gap:12px;padding:8px 12px 8px 20px;border-top:.5px solid var(--ud-card-border)}
+.ud-pricing-danger-hint{min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.ud-pricing-danger-zone .ud-btn--danger-text{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;margin-inline-start:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:500}
+.ud-pricing-danger-zone .ud-btn--danger-text::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--dsw-alias-state-error-primary);flex:none}
+.ud-pricing-danger-zone .ud-btn--danger-text:not(:disabled):not(.ud-delete-armed):hover{background:var(--dsw-alias-interactive-bg-hover-danger);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 24%,var(--dsw-alias-border-l2));color:var(--dsw-alias-label-primary)}
+.ud-pricing-danger-zone .ud-btn--danger-text.ud-delete-armed,.ud-pricing-danger-zone .ud-btn--danger-text.ud-delete-armed:hover{background:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-bg-base)}
+.ud-pricing-danger-zone .ud-btn--danger-text.ud-delete-armed::before{display:none}
+.ud-pricing-form-head{display:grid;gap:8px;min-width:0}
+.ud-pricing-form-head .ud-btn--text{color:var(--dsw-alias-label-secondary)}
+.ud-pricing-board .ud-pricing-form-head h3{font-size:16px;line-height:24px;font-weight:600}
+.ud-pricing-form-foot>.ud-pricing-line:empty{display:none}
+.ud-pricing-icon{display:inline-grid;place-items:center;width:28px;height:28px;flex:none}
+.ud-pricing-board h3,.ud-pricing-board p,.ud-pricing-dialog h3,.ud-pricing-dialog p{margin:0}
+.ud-pricing-board h3,.ud-pricing-dialog h3{font-size:14px;line-height:22px}
+.ud-pricing-board code,.ud-pricing-dialog code{font-family:var(--ds-font-family-code);overflow-wrap:anywhere;min-width:0}
+.ud-pricing-prices{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:0}
+.ud-pricing-prices dt,.ud-pricing-note{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.ud-pricing-prices dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ud-pricing-row[aria-expanded=true] .ud-pricing-rule-caret{transform:rotate(90deg)}
+.ud-pricing-provider>.ud-fold-head:focus-visible{outline-offset:-2px}
+.ud-pricing-provider>.ud-fold-body{padding:4px 12px 8px}
+.ud-pricing-provider .ud-fold-title{overflow-wrap:anywhere}
+.ud-pricing-pages{justify-content:flex-end;padding-block-start:8px}
+.ud-pricing-chip{display:inline-flex;align-items:center;height:20px;font-weight:500;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary);border-radius:var(--dsw-radius-sm);padding:0 6px;font-size:11px;line-height:18px;white-space:nowrap}
+.ud-pricing-chip--button{display:inline-flex;align-items:center;gap:4px;min-height:28px;height:auto;padding:0 4px;border:1px solid transparent;border-radius:var(--dsw-radius-sm);background:transparent;cursor:pointer;font:inherit;font-size:12px;line-height:18px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ud-pricing-chip-dot{width:5px;height:5px;border-radius:50%;flex:none;background:var(--dsw-alias-label-tertiary)}
+.ud-pricing-chip--billing{color:var(--dsw-alias-label-primary);font-weight:600}
+.ud-pricing-chip--billing .ud-pricing-chip-dot{background:var(--ud-rule-blue)}
+.ud-pricing-chip--taken .ud-pricing-chip-dot{background:var(--dsw-alias-state-warn-primary)}
+.ud-pricing-chip--button:not(:disabled):hover{background:color-mix(in srgb,var(--ud-rule-blue) 8%,transparent);border-color:color-mix(in srgb,var(--ud-rule-blue) 30%,transparent);color:var(--dsw-alias-label-primary)}
+.ud-pricing-chip--taken:not(:disabled):hover{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 8%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 30%,transparent)}
+.ud-pricing-chip--button:disabled{opacity:.5;cursor:not-allowed}
+.ud-pricing-warn{color:var(--dsw-alias-state-warn-primary)}
+.ud-pricing-tree{border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);padding:8px 12px;margin:4px 0}
+.ud-pricing-tree ul,.ud-pricing-dialog-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.ud-pricing-tree-row{display:grid;gap:6px;padding:4px 0}
+.ud-pricing-tree-row+.ud-pricing-tree-row{border-top:.5px solid var(--dsw-alias-border-l2);padding-top:8px}
+.ud-pricing-tree-title{font-size:14px;overflow-wrap:anywhere}
+.ud-pricing-tree-row--winner .ud-pricing-tree-title{font-weight:600}
+.ud-pricing-rule-detail{display:grid;gap:8px;padding:0 4px 12px calc(var(--ud-rule-gutter) - 12px)}
+.ud-pricing-rule-rate{display:grid;gap:8px;padding:12px;border:1px solid color-mix(in srgb,var(--ud-rule-blue) 16%,transparent);border-radius:var(--dsw-radius-sm);background:color-mix(in srgb,var(--ud-rule-blue) 4%,var(--ud-card))}
+.ud-pricing-rule-unit{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.ud-pricing-rule-unit::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ud-rule-mark);flex:none}
+.ud-pricing-rule-meta{display:grid;gap:4px;padding-inline:12px}
+.ud-pricing-rule-meta ul{display:flex;flex-wrap:wrap;gap:4px 12px;list-style:none;margin:0;padding:0}
+.ud-pricing-rule-rate .ud-pricing-prices dd{font-size:20px;line-height:28px;font-weight:600}
+.ud-pricing-prices dd{font-size:13px;font-weight:500;line-height:20px}
+.ud-pricing-dialog{box-sizing:border-box;width:min(480px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto;padding:16px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-shadow-lv3);font-size:14px;line-height:22px}
+.ud-pricing-dialog[open],.ud-pricing-dialog form{display:grid;gap:12px}
+.ud-pricing-dialog::backdrop{background:var(--dsw-alias-bg-mask-1)}
+.ud-pricing-dialog-list li{padding:8px;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1)}
+.ud-pricing-dialog button[aria-pressed=true]{border-color:var(--dsw-alias-brand-primary)}
+.ud-pricing-confirm{justify-content:flex-end}
+.ud-btn--primary{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-bg-base);font-weight:600}
+.ud-btn--primary:not(:disabled):hover{border-color:var(--dsw-alias-button-primary-hover);background:var(--dsw-alias-button-primary-hover);color:var(--dsw-alias-bg-base)}
+.ud-pricing-help{width:fit-content;color:var(--dsw-alias-label-secondary);text-decoration:underline dotted;cursor:help;font-size:12px}
+@container ud-pricing (max-width:440px){
+  .ud-price-grid,.ud-pricing-prices{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ud-cond{display:grid;grid-template-columns:minmax(0,1fr) auto}
+  .ud-cond-kind{justify-self:start}
+  .ud-cond-fields,.ud-cond>.ud-field-error{grid-column:1/-1}
+  .ud-cond .ud-pricing-icon{grid-column:2;grid-row:1}
+}
+@container ud-pricing (max-width:380px){
+  .ud-pricing-rule-bar{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:480px){.ud-pricing-dialog .ud-pricing-prices{grid-template-columns:repeat(2,minmax(0,1fr))}}
 /* dock 内并列条目:官方 pill 满宽不动,空间不足时高收缩因子让自身先收缩(min-width:0 配合 ellipsis),挤压力不转嫁官方 */
 .ud-statsline-root{--ud-dock-gap:0px;text-align:center;max-width:var(--dsh-chat-content-width);box-sizing:border-box;flex:0 999 auto;min-width:0;padding:0;font-size:var(--dsh-content-font-size-secondary);line-height:calc(20px + var(--dsh-content-font-delta-secondary));color:var(--dsw-alias-label-tertiary);white-space:nowrap;text-overflow:ellipsis;margin:0;margin-left:calc(0px - var(--ud-dock-gap));text-indent:var(--ud-dock-gap);display:block;overflow:hidden}
 /* 费用条目可点击:按钮形态复位,只保留官方胶囊的排版与截断 */
@@ -4689,6 +5131,163 @@ ${HUD_CSS}
                 ].filter((section) => section.rows.length > 0),
               })
             : null))
+    }
+
+    // 工作区用量对比:统计卡之外的独立视图,按 token 量排序;
+    // 选中模型时用模型拆分重算,避免把总量误当成模型用量
+    function WorkspaceUsage({ byWorkspace = [], workspaces = [], model = '', t = defaultT }) {
+      const rows = workspaceUsageRows(byWorkspace, workspaces, model, t('workspaceUnknown'), t('workspaceDeleted'))
+      const total = rows.reduce((sum, row) => sum + row.tokens, 0)
+      const max = rows.reduce((value, row) => Math.max(value, row.tokens), 0)
+      return h('div', { className: 'ud-section ud-workspace-usage' },
+        h('div', { className: 'ud-section-head' },
+          h('span', { className: 'ud-section-title' }, t('workspaceUsage')),
+          h('span', { className: 'ud-workspace-usage-hint' }, model ? `${t('workspaceUsageHint')} · ${model}` : t('workspaceUsageHint'))),
+        rows.length > 0
+          ? h('div', { className: 'ud-workspace-usage-total' },
+              h('span', null, t('workspaceUsageTotal')),
+              h('strong', null, `${formatTokensCompact(total)} tok`))
+          : null,
+        rows.length === 0
+          ? h('div', { className: 'ud-empty' }, t(model ? 'workspaceUsageEmptyModel' : 'workspaceUsageEmpty'))
+          : h('div', { className: 'ud-workspace-usage-list' },
+              rows.map((row) => {
+                const percent = total > 0 ? (row.tokens / total) * PERCENT_SCALE : 0
+                const width = max > 0 ? (row.tokens / max) * PERCENT_SCALE : 0
+                return h('div', { className: 'ud-workspace-usage-row', key: row.id },
+                  h('div', { className: 'ud-workspace-usage-top' },
+                    h('span', { className: 'ud-workspace-usage-name', title: row.name }, row.name),
+                    h('span', {
+                      className: 'ud-workspace-usage-value',
+                      title: `${formatTokens(row.tokens)} tok`,
+                    }, `${formatTokensCompact(row.tokens)} (${formatPercent(percent)})`)),
+                  h('div', { className: 'ud-workspace-usage-track', role: 'presentation' },
+                    h('span', { className: 'ud-workspace-usage-fill', style: { width: `${width}%` } })),
+                  h('div', { className: 'ud-workspace-usage-meta' },
+                    `${t('requests')} ${formatTokens(row.requests)} · ${t('activeDays')} ${row.activeDays}`))
+              })))
+    }
+
+    // 工作区用量块:嵌入「用量摘要」,只按日范围比较工作区,不混入统计视图与工作区筛选
+    function WorkspaceUsagePanel({ t = defaultT, embedded = false }) {
+      const [range, setRange] = useState(DEFAULT_RANGE)
+      const [customFrom, setCustomFrom] = useState('')
+      const [customTo, setCustomTo] = useState('')
+      const [stats, setStats] = useState(null)
+      const [workspaces, setWorkspaces] = useState([])
+      const [model, setModel] = useState('')
+      const [loading, setLoading] = useState(true)
+      const [error, setError] = useState('')
+      const [refreshTick, setRefreshTick] = useState(0)
+      const [timeZone, setTimeZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || null)
+      const generationRef = useRef(0)
+
+      useEffect(() => {
+        let alive = true
+        requestGet(ENDPOINTS.workspaces).then((result) => {
+          if (!alive || !result.ok) return
+          setWorkspaces(Array.isArray(result.value?.workspaces) ? result.value.workspaces : [])
+        })
+        return () => { alive = false }
+      }, [])
+
+      const request = range === 'custom'
+        ? { from: customFrom, to: customTo }
+        : resolveDayRange(range, new Date(), timeZone)
+      const ready = !!request?.from && !!request?.to
+
+      useEffect(() => {
+        if (!ready) {
+          generationRef.current += 1
+          setLoading(false)
+          setStats(null)
+          return undefined
+        }
+        const generation = ++generationRef.current
+        setLoading(true)
+        setError('')
+        requestPost(ENDPOINTS.range, request).then((result) => {
+          if (generationRef.current !== generation) return
+          setLoading(false)
+          if (!result.ok) {
+            setError(result.message)
+            return
+          }
+          setStats(result.value)
+          if (result.value?.timeZone && result.value.timeZone !== timeZone) setTimeZone(result.value.timeZone)
+        })
+        return () => { generationRef.current++ }
+      }, [range, customFrom, customTo, refreshTick, timeZone, ready])
+
+      useEffect(() => {
+        if (!model || !stats?.models) return
+        if (!stats.models.some((item) => item.model === model)) setModel('')
+      }, [stats, model])
+
+      const models = stats?.models ?? []
+      const activeModel = model && models.some((item) => item.model === model) ? model : ''
+      const emptyVisible = !!stats && isEmptyRange(stats)
+      const modelPicker = models.length > 0
+        ? h('label', { className: 'ud-workspace-picker', title: t('modelFilter') },
+          h('span', { className: 'ud-workspace-icon' }, h(Icon, { paths: ICONS.model })),
+          h('select', {
+            className: 'ud-workspace-select',
+            'aria-label': t('modelFilter'),
+            value: activeModel,
+            onChange: (event) => setModel(event.target.value),
+          },
+          h('option', { value: '' }, t('allModels')),
+          models.map((item) => h('option', {
+            key: item.model, value: item.model, title: item.model,
+          }, item.model))))
+        : null
+
+      return h('div', { className: cx(embedded ? 'ud-workspace-embedded' : 'ud-panel ud-workspace-panel') },
+        h('div', { className: 'ud-toolbar' },
+          h('div', { className: 'ud-toolbar-main' },
+            h('div', { className: 'ud-group', role: 'group', 'aria-label': t('range') },
+              DAY_PRESETS.map((id) => h('button', {
+                key: id,
+                className: cx('ud-seg-item', range === id && 'ud-seg-item--on'),
+                'aria-pressed': range === id,
+                onClick: () => setRange(id),
+              }, t(`rangePreset.${id}`))),
+              h('button', {
+                className: cx('ud-seg-item', range === 'custom' && 'ud-seg-item--on'),
+                'aria-pressed': range === 'custom',
+                onClick: () => setRange('custom'),
+              }, t('rangeCustom'))),
+            range === 'custom'
+              ? h('div', { className: 'ud-custom-range' },
+                  h('input', {
+                    type: 'date', className: 'ud-date-input', 'aria-label': t('from'),
+                    value: customFrom, max: customTo || undefined,
+                    onChange: (event) => setCustomFrom(event.target.value),
+                  }),
+                  h('span', { className: 'ud-custom-sep' }, '–'),
+                  h('input', {
+                    type: 'date', className: 'ud-date-input', 'aria-label': t('to'),
+                    value: customTo, min: customFrom || undefined, max: dayBucket(new Date(), timeZone),
+                    onChange: (event) => setCustomTo(event.target.value),
+                  }))
+              : null),
+          h('div', { className: 'ud-toolbar-side' },
+            modelPicker,
+            h('button', {
+              className: 'ud-btn ud-btn--text ud-icon-btn', 'aria-label': t('refresh'), title: t('refresh'),
+              disabled: loading, onClick: () => setRefreshTick((tick) => tick + 1),
+            }, h('span', { className: 'ud-icon', dangerouslySetInnerHTML: { __html: REFRESH_ICON_SVG } })))),
+        error ? h('div', { className: 'ud-error' }, error) : null,
+        loading && !stats ? h('div', { className: 'ud-loading', role: 'status', 'aria-busy': 'true', 'aria-label': t('loading') }) : null,
+        !emptyVisible && stats
+          ? h(WorkspaceUsage, {
+              byWorkspace: Array.isArray(stats.byWorkspace) ? stats.byWorkspace : [],
+              workspaces,
+              model: activeModel,
+              t,
+            })
+          : null,
+        emptyVisible ? h('div', { className: 'ud-empty' }, t('workspaceUsageEmpty')) : null)
     }
 
     // 规约形态开关:原生 checkbox 保语义并视觉隐藏,track/thumb 呈现选中态
@@ -5448,9 +6047,9 @@ ${HUD_CSS}
     }
 
     // 设置区折叠容器:标题按钮承担展开/收起语义,body 保留子树状态
-    function SectionFold({ title, description, summary, open, onToggle, children }) {
+    function SectionFold({ title, description, summary, open, onToggle, children, className }) {
       const bodyId = React.useId()
-      return h('section', { className: cx('ud-fold', open && 'ud-fold--open') },
+      return h('section', { className: cx('ud-fold', open && 'ud-fold--open', className) },
         h('button', {
           type: 'button', className: 'ud-fold-head', 'aria-expanded': open, 'aria-controls': bodyId,
           onClick: onToggle,
@@ -5568,13 +6167,14 @@ ${HUD_CSS}
       }
       const priceField = (key, labelKey) => h('label', { key, className: 'ud-field' },
         h('span', { className: 'ud-field-label' }, t(labelKey)),
-        h('span', { className: 'ud-price-input' },
-          h('span', { className: 'ud-price-currency', 'aria-hidden': 'true' }, currency),
+        h('span', { className: 'ud-guard-amount' },
           h('input', {
-            type: 'number', className: 'ud-input', min: 0, step: 'any',
+            type: 'number', className: 'ud-input', min: 0, step: 'any', inputMode: 'decimal',
+            placeholder: t('pricing.pricePlaceholder'),
             value: rule.price?.[key] ?? '',
             onChange: (event) => onPricePatch({ price: { ...rule.price, [key]: event.target.value } }),
-          })),
+          }),
+          h('span', { className: 'ud-guard-unit', 'aria-hidden': 'true' }, currency)),
         errorTextOf(`${pathPrefix}price.${key}`))
       return h('div', { className: 'ud-price-grid' },
         priceField('input', 'priceInput'),
@@ -5583,16 +6183,15 @@ ${HUD_CSS}
         priceField('cacheWrite', 'priceCacheWrite'))
     }
 
-    // 附加计费规则卡:头行 = 价格四桶 + 上移/下移/删除;下方为条件组合区(组内从上到下首个命中者生效)。
-    // 默认价在组内独立成槽,附加规则不再承担兜底语义
-    function PricingExtraRuleCard({ rule, currency, errors, pathPrefix, t, onPatch, onRemove, onMove, canMoveUp, canMoveDown }) {
+    function PricingConditions({ rule, errors, pathPrefix, t, onPatch }) {
       const errorTextOf = (path) => {
         const key = errors.get(path)
         return key ? h('span', { className: 'ud-field-error' }, t(key)) : null
       }
-      const patchConditions = (conditions) => onPatch({ conditions })
-      const patchConditionAt = (conditionIndex, patch) => patchConditions(patchItemAt(rule.conditions, conditionIndex, patch))
-      const removeConditionAt = (conditionIndex) => patchConditions(rule.conditions.filter((_, i) => i !== conditionIndex))
+      const conditions = rule.conditions ?? []
+      const patchConditions = (next) => onPatch({ conditions: next })
+      const patchConditionAt = (index, patch) => patchConditions(patchItemAt(conditions, index, patch))
+      const removeConditionAt = (index) => patchConditions(conditions.filter((_, i) => i !== index))
       const conditionRow = (condition, conditionIndex) => {
         const condPath = `${pathPrefix}conditions.${conditionIndex}`
         const patchCondition = (patch) => patchConditionAt(conditionIndex, patch)
@@ -5600,6 +6199,7 @@ ${HUD_CSS}
           h('span', { className: 'ud-field-label' }, t(labelKey)),
           h('input', {
             type, className: 'ud-input', value: condition[field] ?? '',
+            placeholder: type === 'date' ? t('pricing.datePlaceholder') : undefined,
             onChange: (event) => patchCondition({ [field]: event.target.value }),
           }),
           errorTextOf(`${condPath}.${field}`))
@@ -5620,12 +6220,13 @@ ${HUD_CSS}
           h('input', {
             type: 'number', className: 'ud-input', min: MONTH_DAY_MIN,
             max: MONTH_DAY_MAX, step: 1,
+            placeholder: t(field === 'from' ? 'pricing.monthDayFromPlaceholder' : 'pricing.monthDayToPlaceholder'),
             value: condition[field] ?? '',
-            onChange: (event) => patchCondition({ [field]: event.target.value }),
+            onChange: (event) => patchCondition({ [field]: event.target.value === '' ? '' : Number(event.target.value) }),
           }),
           errorTextOf(`${condPath}.${field}`))
         // 周几 pill 仅 weekdays 条件才构造:其余类型无 days 字段,提前求值会使渲染崩溃白屏
-        const weekdaysPills = () => h('div', { className: 'ud-group', role: 'group', 'aria-label': t('condWeekdays') },
+        const weekdaysPills = () => h('div', { className: 'ud-group ud-pricing-weekdays', role: 'group', 'aria-label': t('condWeekdays') },
           Array.from({ length: WEEKDAY_COUNT }, (_, day) => {
             const active = (condition.days ?? []).includes(day)
             return h('button', {
@@ -5650,99 +6251,637 @@ ${HUD_CSS}
           }, CONDITION_KIND_OPTIONS.map((kind) => h('option', { key: kind, value: kind }, t(CONDITION_KIND_LABEL_KEYS[kind])))),
           h('div', { className: 'ud-cond-fields' }, ...(fields[condition.kind] ?? [])),
           errorTextOf(condPath),
-          (rule.conditions ?? []).length > 1 ? h('button', {
-            className: 'ud-btn ud-btn--text', type: 'button', onClick: () => removeConditionAt(conditionIndex),
+          h('button', {
+            className: 'ud-btn ud-btn--text ud-pricing-icon', type: 'button', onClick: () => removeConditionAt(conditionIndex),
             'aria-label': t('deleteCondition'), title: t('deleteCondition'),
-          }, '×') : null)
+          }, h(Icon, { paths: ICONS.close })))
       }
-      return h('div', { className: 'ud-rule' },
-        h('div', { className: 'ud-slot-head' },
-          h(PricingPriceGrid, {
-            rule, currency, errors, pathPrefix, t,
-            onPricePatch: (part) => onPatch(part),
-          }),
-          canMoveUp ? h('button', {
-            className: 'ud-btn ud-btn--text', type: 'button', onClick: () => onMove(-1),
-            'aria-label': t('moveUp'), title: t('moveUp'),
-          }, '↑') : null,
-          canMoveDown ? h('button', {
-            className: 'ud-btn ud-btn--text', type: 'button', onClick: () => onMove(1),
-            'aria-label': t('moveDown'), title: t('moveDown'),
-          }, '↓') : null,
-          h(DeleteArmedButton, { labelKey: 'deleteRule', confirmKey: 'confirmDelete', onConfirm: onRemove, t })),
-        h('div', { className: 'ud-rule-conds' },
-          (rule.conditions ?? []).map((condition, conditionIndex) => conditionRow(condition, conditionIndex)),
-          h('div', { className: 'ud-cond-add' },
-            h('button', {
-              type: 'button', className: 'ud-btn ud-btn--text',
-              onClick: () => patchConditions([...(rule.conditions ?? []), defaultCondition(CONDITION_KIND_OPTIONS[0])]),
-            }, `+${t('addCondition')}`))))
+      return h('div', { className: 'ud-rule-conds' },
+        conditions.map(conditionRow),
+        h('div', { className: 'ud-pricing-line' },
+          h('span', { className: 'ud-pricing-note' }, t(conditions.length ? 'pricing.conditionsHint' : 'pricing.unconditional')),
+          h('button', {
+            type: 'button', className: 'ud-btn ud-btn--text',
+            onClick: () => patchConditions([...conditions, defaultCondition(CONDITION_KIND_OPTIONS[0])]),
+          }, `+ ${t('addCondition')}`)))
     }
 
-    // 模型组卡:组头 = 模型键输入(整组一次改名)+ 删除整组;组内 = 默认价槽(禁条件/排序/删除,恒兜底)
-    // + 附加计费规则列表(从上到下首个命中生效,全不命中落默认价)。全局 */* 组模型键锁定且不可删除。
-    // 组件 key 由调用方锚定首槽位平面索引,改名引发的重新聚合不会丢焦点
-    function PricingModelGroup({ group, currency, errors, t, onModelChange, onGroupRemove, onSlotPatch, onSlotRemove, onSlotMove, onSlotAdd }) {
-      const modelError = group.slots.map((slot) => errors.get(`${slot.index}.model`)).find(Boolean)
-      const { defaultSlot, extras } = partitionGroupOf(group)
-      const isGlobalDefault = group.model === MODEL_UNROUTED
-      // 新附加规则插到默认价平面位之前(无默认价则组末),保证默认价恒居组末
-      const insertPosition = defaultSlot ? defaultSlot.index - 1 : group.slots[group.slots.length - 1].index
-      return h('div', { className: 'ud-rule-group' },
-        h('div', { className: 'ud-rule-group-head' },
-          h('label', { className: 'ud-field' },
-            h('span', { className: 'ud-field-label' }, t('pricingModel')),
-            h('input', {
-              type: 'text', className: 'ud-input', value: group.model,
-              placeholder: t('pricingModelPlaceholder'), readOnly: isGlobalDefault,
-              onChange: (event) => onModelChange(event.target.value),
+    const PRICING_SUGGESTION_LIMIT = 40
+    function pricingSuggestionsOf(observed = [], rules = []) {
+      const models = new Set()
+      for (const row of observed) {
+        if (typeof row?.model !== 'string' || row.model === MODEL_UNROUTED || row.model === OTHER_MODEL) continue
+        models.add(row.model)
+      }
+      for (const rule of rules) {
+        if (typeof rule?.model !== 'string' || rule.model === MODEL_UNROUTED || rule.model === OTHER_MODEL) continue
+        models.add(rule.model)
+      }
+      const providers = new Set()
+      const modelsByProvider = new Map()
+      for (const model of models) {
+        const segments = splitRuleSegments(model)
+        if (!segments) continue
+        const [provider, name] = segments
+        providers.add(provider)
+        if (!modelsByProvider.has(provider)) modelsByProvider.set(provider, new Set())
+        modelsByProvider.get(provider).add(name)
+      }
+      const sorted = (values) => [...values].sort((a, b) => a.localeCompare(b, 'en'))
+      return {
+        providers: sorted(providers),
+        allModels: sorted(models),
+        modelsByProvider: new Map([...modelsByProvider].map(([provider, names]) => [provider, sorted(names)])),
+      }
+    }
+
+    function PricingSuggestInput({ label, value, options = [], onChange, readOnly, invalid, describedBy, placeholder, inputProps }) {
+      const [open, setOpen] = useState(false)
+      const [active, setActive] = useState(-1)
+      const inputId = React.useId()
+      const listId = `${inputId}-listbox`
+      const query = value.trim().toLowerCase()
+      const filtered = useMemo(() => options
+        .filter((option) => option.toLowerCase().includes(query))
+        .slice(0, PRICING_SUGGESTION_LIMIT), [options, query])
+      const visible = !readOnly && open && filtered.length > 0
+      const selected = visible && active >= 0 && active < filtered.length ? active : -1
+      const choose = (option) => {
+        onChange(option)
+        setOpen(false)
+        setActive(-1)
+      }
+      const keydown = (event) => {
+        if (event.key === 'Escape' && visible) {
+          event.preventDefault()
+          event.stopPropagation()
+          setOpen(false)
+          setActive(-1)
+          return
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          if (!filtered.length) return
+          event.preventDefault()
+          const direction = event.key === 'ArrowDown' ? 1 : -1
+          setOpen(true)
+          setActive((current) => {
+            const next = current < 0 ? (direction > 0 ? 0 : filtered.length - 1) : current + direction
+            return (next + filtered.length) % filtered.length
+          })
+          return
+        }
+        if (event.key === 'Enter' && visible) {
+          event.preventDefault()
+          choose(filtered[selected >= 0 ? selected : 0])
+          return
+        }
+        if (event.key === 'Tab') setOpen(false)
+      }
+      return h('label', {
+        className: 'ud-field ud-pricing-combobox',
+        onBlur: (event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) {
+            setOpen(false)
+            setActive(-1)
+          }
+        },
+      },
+        h('span', { className: 'ud-field-label' }, label),
+        h('input', {
+          id: inputId, type: 'text', className: 'ud-input', value, readOnly, placeholder,
+          role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': visible,
+          'aria-controls': visible ? listId : undefined,
+          'aria-activedescendant': selected >= 0 ? `${listId}-${selected}` : undefined,
+          'aria-invalid': Boolean(invalid), 'aria-describedby': describedBy,
+          spellCheck: false, autoComplete: 'off',
+          ...inputProps,
+          onFocus: () => { if (!readOnly) setOpen(true) },
+          onClick: () => { if (!readOnly) setOpen(true) },
+          onChange: (event) => {
+            onChange(event.target.value)
+            setOpen(true)
+            setActive(-1)
+          },
+          onKeyDown: keydown,
+        }),
+        visible ? h('div', { id: listId, className: 'ud-pricing-suggestions', role: 'listbox' },
+          filtered.map((option, index) => h('button', {
+            key: option, id: `${listId}-${index}`, type: 'button', role: 'option',
+            className: 'ud-pricing-suggestion', 'aria-selected': selected === index,
+            onMouseDown: (event) => event.preventDefault(),
+            onMouseEnter: () => setActive(index),
+            onClick: () => choose(option),
+          }, option))) : null)
+    }
+
+    function PricingExtraModels({ rule, suggestions, t, actions }) {
+      const slot = rule[DRAFT_SLOT]
+      const values = Array.isArray(rule.extraModels) ? rule.extraModels : []
+      const patch = (next) => actions.patch(slot, { extraModels: next })
+      const errorOf = (value, index) => extraModelIssueOf(value, [...values.slice(0, index), rule.model])
+      return h('div', { className: 'ud-pricing-fieldset' },
+        h('h4', null, t('pricing.moreModels')),
+        h('p', { className: 'ud-pricing-note' }, t('pricing.moreModelsHint')),
+        values.map((value, index) => {
+          const error = errorOf(value, index)
+          const errorId = `${slot}-extra-${index}-error`
+          return h('div', { key: index, className: 'ud-pricing-extra-row' },
+            h(PricingSuggestInput, {
+              label: t('pricing.modelName'), value,
+              options: (suggestions?.allModels ?? []).filter((model) => !model.includes(MODEL_WILDCARD)),
+              placeholder: t('pricing.modelPlaceholder'), inputProps: { 'data-ud-extra-model': index },
+              invalid: Boolean(error), describedBy: error ? errorId : undefined,
+              onChange: (next) => patch(values.map((item, i) => (i === index ? next : item))),
             }),
-            modelError ? h('span', { className: 'ud-field-error' }, t(modelError)) : null),
-          isGlobalDefault ? null : h(DeleteArmedButton, {
-            labelKey: 'deleteGroup', confirmKey: 'confirmDelete', onConfirm: onGroupRemove, t,
-          })),
-        h('div', { className: 'ud-rule-group-slots' },
-          defaultSlot ? h('div', { className: 'ud-rule ud-rule-default' },
-            h('div', { className: 'ud-slot-head' },
-              h(PricingPriceGrid, {
-                rule: defaultSlot.rule, currency, errors,
-                pathPrefix: `${defaultSlot.index}.`, t,
-                onPricePatch: (part) => onSlotPatch(defaultSlot.index, part),
-              })),
-            h('span', { className: 'ud-rule-cond' }, t('defaultPriceHint'))) : null,
-          extras.map((slot, position) => h(PricingExtraRuleCard, {
-            key: slot.index,
-            rule: slot.rule,
-            currency,
-            errors,
-            pathPrefix: `${slot.index}.`,
-            t,
-            onPatch: (part) => onSlotPatch(slot.index, part),
-            onRemove: () => onSlotRemove(slot.index),
-            onMove: (delta) => onSlotMove(slot.index, extras[position + delta].index),
-            canMoveUp: position > 0,
-            canMoveDown: position < extras.length - 1,
-          }))),
+            error ? h('span', { id: errorId, className: 'ud-field-error' }, t(error)) : null,
+            h('button', {
+              type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
+              'aria-label': t('pricing.removeModel'), title: t('pricing.removeModel'),
+              onClick: () => patch(values.filter((_, i) => i !== index)),
+            }, h(Icon, { paths: ICONS.close })))
+        }),
         h('button', {
-          className: 'ud-rule-add', type: 'button',
-          onClick: () => onSlotAdd(insertPosition, group.model, !defaultSlot),
-        }, defaultSlot ? t('addRule') : t('addDefaultPrice')))
+          type: 'button', className: 'ud-btn ud-btn--text',
+          onClick: () => patch([...values, '']),
+        }, `+ ${t('pricing.addModel')}`))
     }
 
-    function PricingEditor({ t = defaultT, showTitle = true }) {
+    function PricingRuleFields({ rule, locked, creating, currency, errors, suggestions, t, actions }) {
+      const slot = rule[DRAFT_SLOT]
+      const pathPrefix = `${slot}.`
+      const modelError = errors.get(`${pathPrefix}model`)
+      const errorId = `${slot}-model-error`
+      const [provider, model] = splitRuleSegments(rule.model) ?? ['', rule.model.replace(/^\//, '')]
+      const patternError = rule.invalidProvider !== undefined ? 'pricing.providerSlash' : modelError
+      const providerValue = rule.invalidProvider ?? provider
+      const modelOptions = providerValue ? (suggestions?.modelsByProvider?.get(providerValue) ?? []) : []
+      const patch = (part) => actions.patch(slot, part)
+      return h('div', { className: 'ud-card ud-pricing-fields' },
+        h('div', { className: 'ud-pricing-pattern' },
+          h(PricingSuggestInput, {
+            label: t('pricing.providerPattern'), value: providerValue, options: suggestions?.providers ?? [],
+            placeholder: t('pricing.providerPlaceholder'),
+            readOnly: locked, invalid: Boolean(patternError), describedBy: patternError ? errorId : undefined,
+            onChange: (value) => {
+              if (value.includes(SEGMENT_SEPARATOR)) actions.rename(slot, rule.model, value)
+              else actions.rename(slot, `${value}/${model}`)
+            },
+          }),
+          h(PricingSuggestInput, {
+            label: t('pricing.modelPattern'), value: model, options: modelOptions,
+            placeholder: t('pricing.modelPatternPlaceholder'),
+            readOnly: locked, invalid: Boolean(modelError), describedBy: modelError ? errorId : undefined,
+            onChange: (value) => actions.rename(slot, `${provider}/${value}`),
+          }),
+          patternError ? h('span', { className: 'ud-field-error', id: errorId }, t(patternError)) : null),
+        creating ? h(PricingExtraModels, { rule, suggestions, t, actions }) : null,
+        h('div', { className: 'ud-pricing-fieldset' },
+          h('h4', null, t('pricingUnit')),
+          h(PricingPriceGrid, { rule, currency, errors, pathPrefix, t, onPricePatch: patch })),
+        h('div', { className: 'ud-pricing-fieldset' },
+          h('h4', null, t('pricing.conditions')),
+          locked ? h('span', { className: 'ud-pricing-note' }, t('pricing.globalFallback'))
+            : h(PricingConditions, { rule, errors, pathPrefix, t, onPatch: patch })))
+    }
+
+    const PRICING_TABS = [
+      { id: 'models', labelKey: 'pricing.tabModels' },
+      { id: 'rules', labelKey: 'pricing.tabRules' },
+    ]
+    const EMPTY_PRICING_ROWS = []
+    const PRICING_PRICE_LABELS = { input: 'priceInput', output: 'priceOutput', cacheRead: 'priceCacheRead', cacheWrite: 'priceCacheWrite' }
+    const isPricingFallback = (rule) => rule.model === MODEL_UNROUTED && !rule.conditions?.length
+    const isExactPricingModel = (model) => isTwoSegmentModel(model) && !model.includes(MODEL_WILDCARD)
+    const extraModelIssueOf = (value, taken) => {
+      const model = value.trim()
+      if (!model) return null
+      if (!isExactPricingModel(model)) return 'pricing.extraModelInvalid'
+      return taken.some((item) => item.trim() === model) ? 'pricing.extraModelDuplicate' : null
+    }
+    // 与规则视图同一套标记色:普通规则用主色,含通配符的规则用浅一档
+    const pricingRuleMark = (rule) => rule.model.includes(MODEL_WILDCARD)
+      ? 'color-mix(in srgb,var(--dsw-alias-state-business-primary) 65%,var(--ud-card))'
+      : 'var(--dsw-alias-state-business-primary)'
+    const pricingRuleNumber = (rules, rule) => `#${rules.findIndex(item => item === rule || ruleStatsKey(item) === ruleStatsKey(rule)) + 1}`
+
+    function pricingSnapshotOf(rules, observed, moment) {
+      const ruleStats = new Map(rules.map((rule) => [rule, { billing: [], taken: [], conflict: false }]))
+      const rows = new Map()
+      for (const usage of observed) {
+        if (typeof usage.model !== 'string' || !usage.model || usage.model === MODEL_UNROUTED || usage.model === OTHER_MODEL || rows.has(usage.model)) continue
+        const result = resolvePricingRule(rules, usage.model, moment)
+        const row = {
+          ...result, usage, model: usage.model,
+          cost: result.winner && hasTokenBuckets(usage) ? costOf(result.winner.price, usage) : null,
+        }
+        rows.set(usage.model, row)
+        if (row.winner) ruleStats.get(row.winner).billing.push(row)
+        for (const rule of row.candidates) if (row.winner && rule !== row.winner) ruleStats.get(rule).taken.push(row)
+        for (const rule of row.conflictRules) ruleStats.get(rule).conflict = true
+      }
+      return { rows, ruleStats }
+    }
+
+    function pricingConditionsText(rule, t) {
+      return rule.conditions?.map((cond) => {
+        const value = cond.kind === 'weekdays' ? cond.days.map((day) => t(`weekday.${day}`)).join('、') : `${cond.from}–${cond.to}`
+        return `${t(CONDITION_KIND_LABEL_KEYS[cond.kind])} ${value}`
+      }).join(' · ') || t('pricing.unconditional')
+    }
+
+    function PricingPriceReadout({ rule, t }) {
+      return h('dl', { className: 'ud-pricing-prices' }, PRICE_KEYS.map((key) => h('div', { key },
+        h('dt', null, t(PRICING_PRICE_LABELS[key])),
+        h('dd', null, `${rule.currency ?? ''}${rule.price[key]}`))))
+    }
+
+    function PricingTree({ row, rules, t }) {
+      const [othersOpen, setOthersOpen] = useState(false)
+      const detailsId = React.useId()
+      const others = (row.candidates ?? []).filter((rule) => rule !== row.winner)
+      const entry = (rule) => h('li', { key: pricingRuleNumber(rules, rule), className: cx('ud-pricing-tree-row', rule === row.winner && 'ud-pricing-tree-row--winner') },
+        h('div', { className: 'ud-pricing-line' },
+          h('span', { className: 'ud-pricing-tree-title' }, `${pricingRuleNumber(rules, rule)} ${rule.model}`),
+          h('span', { className: 'ud-pricing-chip' }, t(rule === row.winner ? 'pricing.active' : 'pricing.inactive')),
+          row.conflictRules.includes(rule) ? h('span', { className: 'ud-pricing-chip ud-pricing-warn' }, t('pricing.conflict')) : null),
+        h('span', { className: 'ud-pricing-note' }, pricingConditionsText(rule, t)),
+        h(PricingPriceReadout, { rule, t }))
+      return h('div', { className: 'ud-pricing-tree' },
+        row.winner ? h('ul', null, entry(row.winner)) : h('p', { className: 'ud-pricing-warn' }, t('pricing.noMatch')),
+        others.length ? h('button', {
+          className: 'ud-btn ud-btn--text', type: 'button', 'aria-expanded': othersOpen, 'aria-controls': detailsId,
+          onClick: () => setOthersOpen(!othersOpen),
+        }, t(othersOpen ? 'pricing.hideOthers' : 'pricing.showOthers', { n: others.length })) : null,
+        h('ul', { id: detailsId, hidden: !othersOpen }, othersOpen ? others.map(entry) : null))
+    }
+
+    const PRICING_SEARCH_AUTO_GROUPS = 3
+    const PRICING_MODELS_PER_PAGE = 20
+    const PRICING_SEARCH_SUGGESTIONS = 40
+
+    function PricingModels({ analysis, rules, moment, query, onQuery, selectedModel, onSelect, onEdit, clockToggle, clock, t }) {
+      const listId = React.useId()
+      const [providerOverrides, setProviderOverrides] = useState(() => new Map())
+      const [providerPages, setProviderPages] = useState(() => new Map())
+      const rows = useMemo(() => [...analysis.rows.values()], [analysis])
+      const probeKey = query.trim()
+      const search = probeKey.toLowerCase()
+      const exactObserved = analysis.rows.has(probeKey)
+      const { groups, suggestions } = useMemo(() => {
+        const groups = new Map()
+        const suggestions = []
+        for (const row of rows) {
+          const provider = providerOf(row.model)
+          if (exactObserved ? row.model !== probeKey : search && !row.model.toLowerCase().includes(search) && !provider.toLowerCase().includes(search)) continue
+          if (!groups.has(provider)) groups.set(provider, [])
+          groups.get(provider).push(row)
+          if (suggestions.length < PRICING_SEARCH_SUGGESTIONS) suggestions.push(h('option', { key: row.model, value: row.model }))
+        }
+        return { groups: [...groups].sort(([a], [b]) => a.localeCompare(b, 'en')), suggestions }
+      }, [rows, exactObserved, probeKey, search])
+      const probe = isTwoSegmentModel(probeKey) && !probeKey.includes(MODEL_WILDCARD) && !exactObserved
+        ? { model: probeKey, ...resolvePricingRule(rules, probeKey, moment) } : null
+      const priced = rows.filter((row) => row.winner)
+      const modelToggle = (row, label, detailId) => h('button', {
+        type: 'button', className: 'ud-model-row ud-pricing-row', 'aria-controls': detailId, 'aria-expanded': selectedModel === row.model,
+        'data-ud-price-model': row.model,
+        onClick: () => onSelect(selectedModel === row.model ? null : row.model),
+      },
+        h('i', {
+          className: 'ud-model-swatch', 'aria-hidden': true,
+          style: { background: row.winner ? pricingRuleMark(row.winner) : 'var(--ud-chart-other)' },
+        }),
+        h('span', { className: 'ud-model-id' },
+          h('span', { className: 'ud-model-name' }, label),
+          row.winner && isPricingFallback(row.winner) ? h('span', { className: 'ud-model-provider' }, t('pricing.globalFallback')) : null),
+        h('span', { className: cx('ud-model-values', !row.winner && 'ud-pricing-warn') },
+          h('span', { className: 'ud-model-tokens' }, row.winner
+            ? `${pricingRuleNumber(rules, row.winner)} · ${t('priceInput')} ${row.winner.currency ?? ''}${row.winner.price.input} · ${t('priceOutput')} ${row.winner.currency ?? ''}${row.winner.price.output}`
+            : t('pricing.unpriced'))),
+        h('span', { className: 'ud-pricing-rule-caret', 'aria-hidden': 'true' }, h(Icon, { paths: ICONS.chevron })))
+      const modelDetails = (row, id) => h('div', { id, hidden: selectedModel !== row.model }, selectedModel === row.model
+        ? h(PricingTree, { key: row.model, row, rules, t }) : null)
+      return h('div', { className: 'ud-pricing-stack' },
+        h('div', { className: 'ud-pricing-search' },
+          h('div', { className: 'ud-field' },
+            h('span', { className: 'ud-pricing-search-input' }, h(Icon, { paths: ICONS.search }),
+              h('input', {
+                type: 'search', className: 'ud-input', value: query, list: listId, placeholder: t('pricing.search'),
+                'aria-label': t('pricing.search'),
+                onChange: (event) => {
+                  const value = event.target.value
+                  if (value.trim() !== probeKey) {
+                    setProviderOverrides(new Map())
+                    setProviderPages(new Map())
+                  }
+                  onQuery(value)
+                  onSelect(analysis.rows.has(value.trim()) ? value.trim() : null)
+                },
+              }))),
+          clockToggle),
+        clock,
+        h('datalist', { id: listId }, suggestions),
+        probe ? h('div', { className: 'ud-card' },
+          h('div', { className: 'ud-card-label' }, t('pricing.probe')),
+          modelToggle(probe, probe.model, `${listId}-probe`), modelDetails(probe, `${listId}-probe`)) : null,
+        rows.length > priced.length ? h('p', { className: 'ud-pricing-warn' }, t('pricing.unpricedCount', { n: rows.length - priced.length })) : null,
+        !rules.length ? h('div', { className: 'ud-pricing-empty' },
+          h('p', { className: 'ud-pricing-empty-text' }, t('pricingNotConfigured')),
+          h('button', { className: 'ud-btn ud-btn--primary', type: 'button', onClick: onEdit }, t('pricing.configure'))) : null,
+        groups.length === 0 ? h('div', { className: 'ud-pricing-empty' },
+          h('p', { className: 'ud-pricing-empty-text' }, t(rows.length ? 'pricing.noSearchResults' : 'pricing.noObserved'))) : null,
+        groups.length ? h('div', { className: 'ud-pricing-platforms' }, groups.map(([provider, items], index) => {
+          const open = exactObserved || (providerOverrides.get(provider) ?? index < (search ? PRICING_SEARCH_AUTO_GROUPS : 1))
+          const lastPage = Math.ceil(items.length / PRICING_MODELS_PER_PAGE) - 1
+          const page = Math.min(providerPages.get(provider) ?? 0, lastPage)
+          const start = page * PRICING_MODELS_PER_PAGE
+          const paginate = (next) => setProviderPages((previous) => new Map(previous).set(provider, next))
+          return h(SectionFold, {
+            key: provider, className: 'ud-pricing-provider', title: provider, open,
+            summary: t('pricing.modelCount', { n: items.length }),
+            onToggle: () => setProviderOverrides((previous) => new Map(previous).set(provider, !open)),
+          }, open ? items.slice(start, start + PRICING_MODELS_PER_PAGE).map((row) => {
+            const id = `${listId}-${encodeURIComponent(row.model)}`
+            return h('div', { key: row.model, className: 'ud-pricing-model' }, modelToggle(row, modelNameOf(row.model), id), modelDetails(row, id))
+          }) : null,
+          open && lastPage > 0 ? h('div', { className: 'ud-pricing-line ud-pricing-pages' },
+            h('button', { type: 'button', className: 'ud-btn', disabled: page === 0, onClick: () => paginate(page - 1) }, t('pricing.previousModels')),
+            h('span', { className: 'ud-pricing-note' }, `${page + 1}/${lastPage + 1}`),
+            h('button', { type: 'button', className: 'ud-btn', disabled: page === lastPage, onClick: () => paginate(page + 1) }, t('pricing.nextModels'))) : null)
+        })) : null)
+    }
+
+    function PricingDialog({ title, onClose, children }) {
+      const dialogRef = useRef(null)
+      const closeRef = useRef(onClose)
+      closeRef.current = onClose
+      const titleId = React.useId()
+      useLayoutEffect(() => {
+        const dialog = dialogRef.current
+        if (!dialog) return undefined
+        const owner = dialog.ownerDocument
+        const trigger = owner.activeElement
+        const view = owner.defaultView
+        const onEscape = (event) => {
+          if (event.key !== 'Escape' || !dialog.open || !dialog.contains(event.target)) return
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          if (!event.repeat) closeRef.current()
+        }
+        // 宿主设置也绑定 Escape；先在捕获阶段消费子弹窗内的按键。
+        view.addEventListener('keydown', onEscape, true)
+        dialog.showModal()
+        return () => {
+          view.removeEventListener('keydown', onEscape, true)
+          if (dialog.open) dialog.close()
+          if (trigger?.isConnected) trigger.focus()
+        }
+      }, [])
+      return h('dialog', {
+        className: 'ud-pricing-dialog', ref: dialogRef, 'aria-labelledby': titleId,
+        onCancel: (event) => { event.preventDefault(); onClose() },
+      }, h('h3', { id: titleId }, title), children)
+    }
+
+    function PricingRuleModels({ detail, analysis, rules, onClose, onJump, t }) {
+      const [selected, setSelected] = useState(null)
+      const [kind, setKind] = useState(detail.kind)
+      const stats = detail.stats
+      if (!stats) return null
+      const current = stats[kind]
+      return h(PricingDialog, { title: t('pricing.ruleModels', { rule: pricingRuleNumber(rules, detail.rule) }), onClose },
+        h('div', { className: 'ud-pricing-line', role: 'group', 'aria-label': t('pricing.ruleModelsKinds') },
+          ['billing', 'taken'].map((name) => h('button', {
+            key: name, className: 'ud-btn', type: 'button', 'aria-pressed': kind === name,
+            onClick: () => { setKind(name); setSelected(null) },
+          }, t(`pricing.${name}`, { n: stats[name].length })))),
+        current.length ? h('ul', { className: 'ud-pricing-dialog-list' }, current.map((row) => h('li', { key: row.model },
+          h('div', { className: 'ud-pricing-line' }, h('code', null, row.model),
+            kind === 'taken' ? h('span', { className: 'ud-pricing-note' }, t('pricing.takenBy', { rule: pricingRuleNumber(rules, row.winner) })) : null,
+            h('button', {
+              type: 'button', className: 'ud-btn', 'aria-expanded': selected === row.model,
+              onClick: () => setSelected(selected === row.model ? null : row.model),
+            }, t('pricing.tree')),
+            h('button', { type: 'button', className: 'ud-btn', onClick: () => { onClose(); onJump(row.model) } }, t('pricing.jump'))),
+          selected === row.model ? h(PricingTree, { key: row.model, row, rules, t }) : null)))
+          : h('p', { className: 'ud-pricing-note' }, t(`pricing.no.${kind}`)),
+        h('button', { className: 'ud-btn', type: 'button', onClick: onClose }, t('pricing.close')))
+    }
+
+    function PricingRuleDetails({ rule, stats, rules, t }) {
+      const takeover = new Map()
+      for (const row of stats.taken) takeover.set(row.winner, (takeover.get(row.winner) ?? 0) + 1)
+      const cost = stats.billing.length && stats.billing.every((row) => row.cost !== null)
+        ? formatCost(stats.billing.reduce((sum, row) => sum + row.cost, 0), rule.currency) : TOOLTIP_MISSING
+      const tokens = formatTokens(stats.billing.reduce((sum, row) => sum + (row.usage.tokens ?? 0), 0))
+      return h('div', { className: 'ud-pricing-rule-detail' },
+        h('div', { className: 'ud-pricing-rule-rate' },
+          h('p', { className: 'ud-pricing-rule-unit' }, t('pricingUnit')),
+          h(PricingPriceReadout, { rule, t })),
+        h('div', { className: 'ud-pricing-rule-meta ud-pricing-note' },
+          h('p', null, t('pricing.ruleEstimate', { cost, tokens })),
+          takeover.size ? h('ul', null, [...takeover].map(([winner, n]) => {
+            const number = pricingRuleNumber(rules, winner)
+            return h('li', { key: number }, t('pricing.takeoverDetail', { rule: number, n }))
+          })) : null))
+    }
+
+    function PricingRules({ analysis, rules, onEditRule, onCopyRule, onJump, t, footer }) {
+      const [detail, setDetail] = useState(null)
+      const [expanded, setExpanded] = useState(() => new Set())
+      const listId = React.useId()
+      const labels = [false, true]
+      const items = useMemo(() => rules.map((rule, index) => ({ rule, index, segments: splitRuleSegments(rule.model) ?? ['', rule.model] }))
+        .sort((a, b) => a.segments[0].localeCompare(b.segments[0], 'en') || a.segments[1].localeCompare(b.segments[1], 'en') || a.index - b.index), [rules])
+      const statsByKey = useMemo(() => new Map([...analysis.ruleStats].map(([rule, stats]) => [ruleStatsKey(rule), stats])), [analysis])
+      const badge = (rule, kind, n, stats) => n > 0 ? h('button', {
+        type: 'button', className: cx('ud-pricing-chip ud-pricing-chip--button', `ud-pricing-chip--${kind}`),
+        'aria-haspopup': 'dialog',
+        onClick: (event) => { event?.stopPropagation(); setDetail({ rule, kind, stats }) },
+      }, h('span', { className: 'ud-pricing-chip-dot', 'aria-hidden': 'true' }), t(`pricing.${kind}`, { n })) : null
+      return h(React.Fragment, null, h('div', {
+        className: 'ud-fold ud-pricing-rules', style: { '--ud-rule-index': `${String(rules.length).length + 1}ch` },
+      },
+        labels.map((hasStar) => {
+          const group = items.filter(({ rule }) => rule.model.includes(MODEL_WILDCARD) === hasStar)
+          if (!group.length) return null
+          return h('section', { key: String(hasStar), className: cx('ud-pricing-group', hasStar && 'ud-pricing-group--wild') },
+            h('div', { className: 'ud-pricing-group-head' },
+              h('h3', { className: 'ud-fold-title' }, t(hasStar ? 'pricing.withStar' : 'pricing.withoutStar')),
+              h('span', { className: 'ud-fold-summary' }, t('pricingRuleCount', { n: group.length }))),
+            group.map(({ rule, index }) => {
+              const stats = statsByKey.get(ruleStatsKey(rule)) ?? { billing: [], taken: [], conflict: false }
+              const key = rule[DRAFT_SLOT]
+              const detailId = `${listId}-${key}`
+              const open = expanded.has(key)
+              const toggle = () => setExpanded((previous) => {
+                const next = new Set(previous)
+                if (next.has(key)) next.delete(key)
+                else next.add(key)
+                return next
+              })
+              return h('article', { key, className: cx('ud-pricing-rule', open && 'ud-pricing-rule--open') },
+                h('div', { className: 'ud-pricing-rule-bar' },
+                  h('button', {
+                    type: 'button', className: 'ud-model-row ud-pricing-rule-head', 'aria-expanded': open,
+                    'aria-controls': detailId, onClick: toggle,
+                  },
+                    h('span', { className: 'ud-pricing-rule-caret', 'aria-hidden': 'true' }, h(Icon, { paths: ICONS.chevron })),
+                    h('i', { className: 'ud-pricing-rule-swatch', 'aria-hidden': 'true' }),
+                    h('span', { className: 'ud-pricing-rule-no' }, `#${index + 1}`),
+                    h('span', { className: 'ud-model-id' },
+                      h('span', { className: 'ud-pricing-row-name' },
+                        h('span', { className: 'ud-model-name' }, h('span', { className: 'ud-pricing-rule-model' }, rule.model)),
+                        isPricingFallback(rule) ? h('span', { className: 'ud-pricing-note' }, t('pricing.globalFallback')) : null,
+                        stats.conflict ? h('span', { className: 'ud-pricing-chip ud-pricing-warn' }, t('pricing.conflict')) : null),
+                      rule.conditions?.length ? h('span', { className: 'ud-model-provider' }, pricingConditionsText(rule, t)) : null)),
+                  h('div', { className: 'ud-pricing-rule-tags' },
+                    badge(rule, 'billing', stats.billing.length, stats),
+                    badge(rule, 'taken', stats.taken.length, stats),
+                    h('button', {
+                      type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
+                      'aria-label': `${t('pricing.copyRule')} #${index + 1} ${rule.model}`,
+                      title: t('pricing.copyRule'), onClick: () => onCopyRule?.(index),
+                    }, h(Icon, { paths: ICONS.copy })),
+                    h('button', {
+                      type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
+                      'aria-label': `${t('pricing.editRule')} #${index + 1} ${rule.model}`,
+                      title: t('pricing.editRule'), onClick: () => onEditRule(index),
+                    }, h(Icon, { paths: ICONS.edit })))),
+                h('div', { id: detailId, hidden: !open }, open ? h(PricingRuleDetails, { rule, stats, rules, t }) : null))
+            }))
+        }), footer),
+        detail ? h(PricingRuleModels, { detail, analysis, rules, t, onClose: () => setDetail(null), onJump }) : null)
+    }
+
+    const DRAFT_SLOT = Symbol('pricing draft slot')
+
+    function pricingDraftOf(rules, currency, allocateSlot) {
+      const { rules: draft, synthetic } = ensureGlobalDefault(normalizePricingRules(copyRules(rules)), currency)
+      if (synthetic) draft.at(-1).price = Object.fromEntries(PRICE_KEYS.map((key) => [key, '']))
+      const slots = draft.map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
+      return { draft: slots, synthetic: synthetic ? slots.at(-1)[DRAFT_SLOT] : null }
+    }
+
+    // 匹配器读取 Date 的日历分量；快照按宿主墙钟匹配，不受浏览器夏令时影响。
+    class PricingWallDate extends Date {
+      getFullYear() { return this.getUTCFullYear() }
+      getMonth() { return this.getUTCMonth() }
+      getDate() { return this.getUTCDate() }
+      getDay() { return this.getUTCDay() }
+      getHours() { return this.getUTCHours() }
+      getMinutes() { return this.getUTCMinutes() }
+    }
+
+    // 单规则表单:新增与编辑共用同一视图,只是标题与初始规则不同
+    function PricingRuleForm({ rule, index, creating, locked, currency, errors, suggestions, t, saving, saveError, actions, clockToggle, clock, onBack, onSave }) {
+      const showError = saveError || (errors.size ? t(errors.get('fallback') ?? 'pricing.validationSummary') : '')
+      return h('div', { className: 'ud-pricing-stack' },
+        h('div', { className: 'ud-pricing-form-head' },
+          h('div', { className: 'ud-pricing-toolrow' },
+            h('button', { type: 'button', className: 'ud-btn ud-btn--text', disabled: saving, onClick: onBack }, `← ${t('pricing.backToList')}`),
+            clockToggle),
+          clock,
+          h('div', { className: 'ud-pricing-line' },
+            h('h3', null, t(creating ? 'pricing.createRule' : 'pricing.editRule')),
+            creating ? null : h('span', { className: 'ud-pricing-rule-no' }, `#${index + 1}`),
+            h(HintText, { className: 'ud-pricing-help', text: t('pricing.help'), tabIndex: 0 }, t('pricing.helpLabel')))),
+        showError ? h('div', { className: 'ud-error', role: 'alert' }, showError) : null,
+        h(PricingRuleFields, { rule, locked, creating, currency, errors, suggestions, t, actions }),
+        h('div', { className: 'ud-pricing-toolrow ud-pricing-form-foot' },
+          h('div', { className: 'ud-pricing-line' },
+            creating || locked ? null : h(DeleteArmedButton, {
+              labelKey: 'deleteRule', confirmKey: 'confirmDelete', tone: 'danger', showLabel: true, t,
+              onConfirm: () => { if (!saving) { actions.remove(rule[DRAFT_SLOT]); onBack() } },
+            })),
+          h('div', { className: 'ud-pricing-actions' },
+            h('button', { type: 'button', className: 'ud-btn', disabled: saving, onClick: onBack }, t('pricing.cancel')),
+            h('button', { type: 'button', className: 'ud-btn ud-btn--primary', disabled: saving, onClick: onSave }, t('save')))))
+    }
+
+    function PricingEditor({ t = defaultT, publishedRules, observed = EMPTY_PRICING_ROWS, open = true, timeZone }) {
+      const [tab, setTab] = useState(PRICING_TABS[0].id)
+      const [snapshot, setSnapshot] = useState('')
+      const [clockOpen, setClockOpen] = useState(false)
+      const [now, setNow] = useState(Date.now)
+      const [selectedModel, setSelectedModel] = useState(null)
+      const [query, setQuery] = useState('')
       const [phase, setPhase] = useState(null)
+      const [failure, setFailure] = useState(null)
+      const [loadAttempt, setLoadAttempt] = useState(0)
+      const boardId = React.useId()
+      const boardRef = useRef(null)
+      const pendingModelFocus = useRef(null)
+      useLayoutEffect(() => {
+        if (tab !== 'models' || pendingModelFocus.current === null) return
+        const model = pendingModelFocus.current
+        pendingModelFocus.current = null
+        const target = Array.from(boardRef.current?.querySelectorAll('[data-ud-price-model]') ?? []).find((button) => button.dataset.udPriceModel === model)
+        target?.focus()
+      }, [tab, selectedModel])
+      const tabId = (name) => `${boardId}-tab-${name}`
+      const panelId = (name) => `${boardId}-panel-${name}`
+      const chooseTab = (name, focus = false) => {
+        if (!snapshot) setNow(Date.now())
+        setTab(name)
+        if (focus) boardRef.current?.ownerDocument.getElementById(tabId(name))?.focus()
+      }
+      const onTabKey = (event, index) => {
+        const last = PRICING_TABS.length - 1
+        const offsets = { ArrowLeft: -1, ArrowRight: 1 }
+        const target = event.key === 'Home' ? 0 : event.key === 'End' ? last
+          : offsets[event.key] ? (index + offsets[event.key] + PRICING_TABS.length) % PRICING_TABS.length : -1
+        if (target < 0) return
+        event.preventDefault()
+        chooseTab(PRICING_TABS[target].id, true)
+      }
+      useEffect(() => {
+        if (!open || snapshot) return undefined
+        let timer
+        const refresh = () => {
+          clearTimeout(timer)
+          if (document.visibilityState === 'hidden') return
+          const value = Date.now()
+          setNow(value)
+          timer = setTimeout(refresh, MS_PER_MINUTE - value % MS_PER_MINUTE)
+        }
+        refresh()
+        document.addEventListener?.('visibilitychange', refresh)
+        return () => {
+          clearTimeout(timer)
+          document.removeEventListener?.('visibilitychange', refresh)
+        }
+      }, [open, snapshot])
       const [currency, setCurrency] = useState(CURRENCIES[0])
       const [rules, setRules] = useState(null)
+      const [loadedRules, setLoadedRules] = useState(null)
+      const [ruleEditor, setRuleEditor] = useState(null)
       const [errors, setErrors] = useState(() => new Map())
       const [saveError, setSaveError] = useState('')
       const [saving, setSaving] = useState(false)
       const [saved, setSaved] = useState(false)
       const savedTimerRef = useRef(null)
       const draftVersionRef = useRef(0)
-      const editRules = (updater) => {
+      const nextSlotRef = useRef(0)
+      const allocateSlot = useCallback(() => `slot:${nextSlotRef.current++}`, [])
+      const editRules = useCallback((updater, structural = false) => {
         draftVersionRef.current += 1
         setRules(updater)
-      }
+        if (structural) setErrors((previous) => previous.size ? new Map() : previous)
+      }, [])
+      const actions = useMemo(() => ({
+        rename: (id, model, invalidProvider) => {
+          editRules((previous) => previous.map((rule) => {
+            if (rule[DRAFT_SLOT] !== id) return rule
+            const next = { ...rule, model }
+            if (invalidProvider === undefined) delete next.invalidProvider
+            else next.invalidProvider = invalidProvider
+            return next
+          }), true)
+        },
+        patch: (id, patch) => editRules((previous) => previous.map((rule) => rule[DRAFT_SLOT] === id ? { ...rule, ...patch } : rule), 'conditions' in patch),
+        remove: (id) => editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== id), true),
+      }), [editRules])
       const aliveRef = useRef(false)
       const syntheticGlobalRef = useRef(false)
       useEffect(() => {
@@ -5752,136 +6891,342 @@ ${HUD_CSS}
 
       useEffect(() => {
         let alive = true
-        fetchPricing().then((value) => {
+        fetchPricing(loadAttempt > 0).then((value) => {
           if (!alive) return
           if (!value) {
+            setFailure(pricingFailure ?? 'transport')
             setPhase(PRICING_STATE_UNAVAILABLE)
             return
           }
-          // 打开即归一规则并补全局兜底槽;货币取首个非空,无非空回落首档
-          const loaded = normalizePricingRules(copyRules(value.rules))
-          const unified = aggregateCurrencyOf(loaded) || CURRENCIES[0]
-          const ensured = ensureGlobalDefault(loaded, unified)
-          syntheticGlobalRef.current = ensured.synthetic
+          setFailure(null)
+          setSaveError('')
+          const unified = aggregateCurrencyOf(value.rules) || CURRENCIES[0]
+          const { draft, synthetic } = pricingDraftOf(value.rules, unified, allocateSlot)
+          syntheticGlobalRef.current = synthetic
+          setLoadedRules(value.rules)
           setCurrency(unified)
-          setRules(applyCurrencyToRules(ensured.rules, unified))
+          setRules(applyCurrencyToRules(draft, unified))
           setPhase(PRICING_STATE_READY)
         })
         return () => { alive = false }
-      }, [])
+      }, [loadAttempt])
 
       useEffect(() => () => {
         if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
       }, [])
 
       const save = async () => {
-        const draft = persistablePricingRules(rules, syntheticGlobalRef.current)
-        const found = validatePricingRules(draft)
+        const isEmptySynthetic = (rule) => rule[DRAFT_SLOT] === syntheticGlobalRef.current
+          && PRICE_KEYS.every((key) => rule.price[key] === '')
+        const draft = rules.filter((rule) => !isEmptySynthetic(rule))
+        const extraModelsOf = (rule) => Array.isArray(rule.extraModels)
+          ? rule.extraModels.map((model) => model.trim()).filter(Boolean) : []
+        for (const rule of draft) {
+          const seen = [rule.model.trim()]
+          for (const model of extraModelsOf(rule)) {
+            const issue = extraModelIssueOf(model, seen)
+            if (issue) {
+              setErrors(new Map())
+              setSaved(false)
+              setSaveError(t(issue))
+              return false
+            }
+            seen.push(model)
+          }
+        }
+        const expanded = draft.flatMap((rule) => {
+          const base = { ...rule }
+          delete base.extraModels
+          return [base, ...extraModelsOf(rule).map((model) => ({ ...base, model }))]
+        })
+        const found = new Map([...validatePricingRules(expanded)].map(([path, error]) => {
+          const [index, ...suffix] = path.split('.')
+          return [[expanded[Number(index)][DRAFT_SLOT], ...suffix].join('.'), error]
+        }))
+        const defaults = new Map()
+        for (const rule of expanded) {
+          const modelPath = `${rule[DRAFT_SLOT]}.model`
+          if (rule.invalidProvider !== undefined) found.set(modelPath, 'pricing.providerSlash')
+          if (rule.conditions?.length) continue
+          const firstPath = defaults.get(rule.model)
+          if (firstPath) {
+            if (!found.has(firstPath)) found.set(firstPath, 'pricing.duplicateDefault')
+            if (!found.has(modelPath)) found.set(modelPath, 'pricing.duplicateDefault')
+          } else defaults.set(rule.model, modelPath)
+        }
+        if (expanded.length && !expanded.some(isPricingFallback)) {
+          found.set('fallback', 'pricing.fallbackRequired')
+        }
         setErrors(found)
         setSaved(false)
-        if (found.size > 0) return
+        setSaveError('')
+        if (found.size > 0) return false
         const draftVersion = draftVersionRef.current
         setSaving(true)
-        const result = await requestPost(ENDPOINTS.pricing, { rules: coercePricingRules(draft) })
+        const result = await requestPost(ENDPOINTS.pricing, { rules: coercePricingRules(expanded) })
         // 保存属于共享数据提交,编辑器退出后仍广播;局部状态只由存活实例更新。
         // 定价决定摘要条的币种与金额,写入后立即刷一次,不等节流窗口。
         if (result.ok && validPricing(result.value)) {
           applyPricingValue(result.value, true)
           hudRefresh({ force: true }).catch(() => {})
         }
-        if (!aliveRef.current) return
+        if (!aliveRef.current) return false
         setSaving(false)
         if (!result.ok || !validPricing(result.value)) {
-          setSaveError(result.message || '价格响应无效')
-          return
+          setSaveError(result.message || t('pricing.invalidResponse'))
+          return false
         }
         // 保存期间用户继续编辑时不回写服务器规则,避免覆盖在飞输入;
         // 用户没有新编辑才把编辑副本同步为保存返回的规则
         const editedDuringSave = draftVersionRef.current !== draftVersion
         setSaveError('')
         if (editedDuringSave) {
+          // 服务端已按提交时的额外型号展开;在飞编辑保留为主规则,并把当前额外型号落成独立草稿,避免下次保存重复展开。
+          setRules((previous) => previous.flatMap((rule) => {
+            const extras = Array.isArray(rule.extraModels)
+              ? rule.extraModels.map((model) => model.trim()).filter(Boolean) : []
+            if (!extras.length) return [rule]
+            const base = { ...rule }
+            delete base.extraModels
+            return [base, ...extras.map((model) => ({ ...base, model, [DRAFT_SLOT]: allocateSlot() }))]
+          }))
           setSaved(false)
           if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-          return
+          return true
         }
         // 空表仍保留可见的未配置全局槽。
-        const savedRules = normalizePricingRules(copyRules(result.value.rules))
-        const unified = aggregateCurrencyOf(savedRules) || currency
-        const ensured = ensureGlobalDefault(savedRules, unified)
-        syntheticGlobalRef.current = ensured.synthetic
+        const unified = aggregateCurrencyOf(result.value.rules) || currency
+        const { draft: nextDraft, synthetic } = pricingDraftOf(result.value.rules, unified, allocateSlot)
+        syntheticGlobalRef.current = synthetic
+        setLoadedRules(result.value.rules)
         setErrors(new Map())
         setCurrency(unified)
-        setRules(applyCurrencyToRules(ensured.rules, unified))
+        setRules(applyCurrencyToRules(nextDraft, unified))
         setSaved(true)
         if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
         savedTimerRef.current = setTimeout(() => setSaved(false), PRICING_SAVED_NOTICE_MS)
+        return true
       }
 
-      if (phase === PRICING_STATE_UNAVAILABLE) {
-        return h('div', { className: 'ud-pref-group' },
-          showTitle ? h('span', { className: 'ud-pref-title' }, t('pricing')) : null,
-          h('div', { className: 'ud-empty' }, t('pricingUnavailable')))
+      const currentRules = publishedRules ?? loadedRules ?? EMPTY_PRICING_ROWS
+      const clockValue = formatDateTimeInput(new Date(now), timeZone)
+      const moment = new PricingWallDate(`${snapshot || clockValue}Z`)
+      const openEditRule = (index) => {
+        const target = rules?.[index]
+        if (!target) return
+        setErrors(new Map())
+        setSaveError('')
+        setSaved(false)
+        setRuleEditor({ slotId: target[DRAFT_SLOT], baseline: target, creating: false })
       }
-      if (phase !== PRICING_STATE_READY) return null
-
-      return h('div', { className: 'ud-pref-group' },
-        h('div', { className: 'ud-pref-row' },
-          h('div', { className: 'ud-pref-text' },
-            showTitle ? h('span', { className: 'ud-pref-title' }, t('pricing')) : null,
-            saved ? h('span', { className: 'ud-pref-desc' }, t('saved')) : null),
-          h('div', { className: 'ud-pricing-actions' },
-            h('span', { className: 'ud-unit-note' }, t('pricingUnit')),
-            h('div', { className: 'ud-group', role: 'group', 'aria-label': t('pricingCurrency') },
-              CURRENCIES.map((symbol) => h('button', {
-                key: symbol, type: 'button',
-                className: cx('ud-seg-item', currency === symbol && 'ud-seg-item--on'),
-                'aria-pressed': currency === symbol,
-                onClick: () => {
-                  setCurrency(symbol)
-                  editRules((prev) => applyCurrencyToRules(prev, symbol))
-                },
-              }, symbol))),
-            h('button', { className: 'ud-btn', type: 'button', disabled: saving, onClick: save }, t('save')))),
-        saveError ? h('div', { className: 'ud-error' }, saveError) : null,
-        h('span', { className: 'ud-rule-cond' }, t('ruleOrderHint')),
-        displayGroupsOf(rules).map((group) => h(PricingModelGroup, {
-          // key 锚定首槽位平面索引:改名重聚合不重建组件,输入焦点不丢
-          key: String(group.slots[0].index),
-          group,
-          currency,
-          errors,
-          t,
-          onModelChange: (model) => editRules((prev) => renameRulesAt(prev, group.slots.map((slot) => slot.index), model)),
-          onGroupRemove: () => editRules((prev) => removeRulesAt(prev, group.slots.map((slot) => slot.index))),
-          onSlotPatch: (index, part) => editRules((prev) => patchItemAt(prev, index, part)),
-          onSlotRemove: (index) => editRules((prev) => prev.filter((_, i) => i !== index)),
-          onSlotMove: (fromIndex, toIndex) => editRules((prev) => moveRuleTo(prev, fromIndex, toIndex)),
-          onSlotAdd: (position, model, asDefault) => editRules((prev) => insertRuleAt(prev, position, {
-            ...defaultPricingRule(currency, model),
-            // 默认价槽无条件;附加规则至少带一条条件,防止删光后变成隐藏默认价
-            conditions: asDefault ? [] : [defaultCondition(CONDITION_KIND_OPTIONS[0])],
+      const openCreateRule = () => {
+        const id = allocateSlot()
+        const fresh = { ...defaultPricingRule(currency), extraModels: [], [DRAFT_SLOT]: id }
+        editRules((previous) => [...previous, fresh], true)
+        setErrors(new Map())
+        setSaveError('')
+        setSaved(false)
+        setRuleEditor({ slotId: id, baseline: fresh, creating: true })
+      }
+      const copyRule = (index) => {
+        const source = rules?.[index]
+        if (!source) return
+        const id = allocateSlot()
+        const [provider] = splitRuleSegments(source.model) ?? []
+        const copy = {
+          ...copyRules([source])[0],
+          model: source.model === MODEL_UNROUTED ? '' : provider ? `${provider}/` : '',
+          extraModels: [],
+          [DRAFT_SLOT]: id,
+        }
+        editRules((previous) => [...previous, copy], true)
+        setErrors(new Map())
+        setSaveError('')
+        setSaved(false)
+        setRuleEditor({ slotId: id, baseline: copy, creating: true })
+      }
+      const closeRuleEditor = () => {
+        const editor = ruleEditor
+        if (editor) {
+          if (editor.creating) editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== editor.slotId), true)
+          else editRules((previous) => previous.map((rule) => rule[DRAFT_SLOT] === editor.slotId ? editor.baseline : rule), true)
+        }
+        setRuleEditor(null)
+        setErrors(new Map())
+        setSaveError('')
+      }
+      const activeRuleIndex = ruleEditor && rules ? rules.findIndex((rule) => rule[DRAFT_SLOT] === ruleEditor.slotId) : -1
+      const activeRule = activeRuleIndex >= 0 ? rules[activeRuleIndex] : null
+      const analysis = useMemo(() => open ? pricingSnapshotOf(currentRules, observed, moment) : null, [open, currentRules, observed, moment.getTime()])
+      const suggestions = useMemo(() => pricingSuggestionsOf(observed, rules ?? []), [observed, rules])
+      const status = phase === PRICING_STATE_UNAVAILABLE ? 'pricingUnavailable' : phase !== PRICING_STATE_READY ? 'pricing.loading' : null
+      const tabList = h('div', { className: 'ud-group ud-pricing-tabs', role: 'tablist', 'aria-label': t('pricing.views') },
+        PRICING_TABS.map((entry, index) => h('button', {
+          key: entry.id, id: tabId(entry.id), type: 'button', role: 'tab', tabIndex: tab === entry.id ? 0 : -1,
+          'aria-controls': panelId(entry.id), 'aria-selected': tab === entry.id,
+          className: cx('ud-seg-item', tab === entry.id && 'ud-seg-item--on'),
+          onClick: () => chooseTab(entry.id), onKeyDown: (event) => onTabKey(event, index),
+        }, t(entry.labelKey))))
+      const clock = h('div', { className: 'ud-pricing-clock', id: `${boardId}-clock`, hidden: !clockOpen },
+        h('label', { className: 'ud-field' },
+          h('span', { className: 'ud-field-label' }, t('pricing.localSnapshot', { zone: timeZone || t('pricing.localZone') })),
+          h('input', {
+            type: 'datetime-local', className: 'ud-input', value: snapshot || clockValue,
+            onChange: (event) => { if (!event.target.value) setNow(Date.now()); setSnapshot(event.target.value) },
           })),
-        })),
+        h('button', { type: 'button', className: 'ud-btn', onClick: () => { setSnapshot(''); setNow(Date.now()) } }, t('pricing.backNow')))
+      const clockLabel = snapshot ? `${t('pricing.snapshot')} · ${snapshot.replace('T', ' ')}` : t('pricing.localSnapshot', { zone: timeZone || t('pricing.localZone') })
+      const clockToggle = h('div', { className: 'ud-group ud-pricing-clock-group' },
         h('button', {
-          className: 'ud-rule-add', type: 'button',
-          onClick: () => editRules((prev) => [...prev, defaultPricingRule(currency)]),
-        }, t('addGroup')))
+          type: 'button', className: cx('ud-seg-item ud-pricing-clock-toggle', snapshot && 'ud-pricing-clock-toggle--active'),
+          'aria-label': clockLabel, title: clockLabel,
+          'aria-expanded': clockOpen, 'aria-controls': `${boardId}-clock`,
+          onClick: () => { if (!snapshot) setNow(Date.now()); setClockOpen(!clockOpen) },
+        }, h(Icon, { paths: ICONS.clock })))
+      const currencyPicker = h('div', { className: 'ud-group', role: 'group', 'aria-label': t('pricingCurrency') },
+        CURRENCIES.map((symbol) => h('button', {
+          key: symbol, type: 'button',
+          className: cx('ud-seg-item', currency === symbol && 'ud-seg-item--on'),
+          'aria-pressed': currency === symbol,
+          onClick: () => {
+            setCurrency(symbol)
+            editRules((previous) => applyCurrencyToRules(previous, symbol))
+          },
+        }, symbol)))
+      const saveButton = h('button', { className: 'ud-btn ud-btn--primary', type: 'button', disabled: saving, onClick: save }, t('save'))
+      const createButton = h('button', { type: 'button', className: 'ud-btn ud-pricing-create', onClick: openCreateRule },
+        h(Icon, { paths: ICONS.plus }), t('pricing.createRule'))
+      const controls = h('div', { className: 'ud-pricing-toolbar' },
+        tabList,
+        tab === 'rules' && !ruleEditor && !status ? createButton : null,
+        tab === 'rules' && !ruleEditor && !status
+          ? h('div', { className: 'ud-pricing-actions' },
+            saved ? h('span', { className: 'ud-pref-desc', role: 'status' }, t('saved')) : null,
+            clockToggle, currencyPicker, saveButton)
+          : null)
+      const clearAll = currentRules.length > 0 && rules?.some((rule) => !isPricingFallback(rule) || !syntheticGlobalRef.current)
+        ? h('div', { className: 'ud-pricing-line ud-pricing-danger-zone' },
+          h('span', { className: 'ud-pricing-danger-hint' }, t('pricing.disableHint')),
+          h(DeleteArmedButton, {
+            labelKey: 'pricing.disable', confirmKey: 'pricing.confirmDisable', showLabel: true, tone: 'danger', t,
+            onConfirm: () => {
+              const { draft, synthetic } = pricingDraftOf([], currency, allocateSlot)
+              syntheticGlobalRef.current = synthetic
+              setErrors(new Map())
+              setSaveError('')
+              setSaved(false)
+              editRules(() => draft)
+            },
+          })) : null
+      const listPanel = h('div', { className: 'ud-pricing-stack' },
+        saveError || errors.size ? h('div', { className: 'ud-error', role: 'alert' }, saveError || t(errors.get('fallback') ?? 'pricing.validationSummary')) : null,
+        h(PricingRules, {
+          analysis, rules: rules ?? [], t, onEditRule: openEditRule, onCopyRule: copyRule,
+          onJump: (model) => {
+            pendingModelFocus.current = model
+            setQuery(model)
+            setSelectedModel(model)
+            chooseTab('models')
+          },
+          footer: clearAll,
+        }))
+      const editorPanel = !status && activeRule ? h(PricingRuleForm, {
+        rule: activeRule, index: activeRuleIndex, creating: Boolean(ruleEditor.creating),
+        locked: isPricingFallback(ruleEditor.baseline), currency, errors, suggestions, t, saving, saveError, actions, clockToggle, clock,
+        onBack: closeRuleEditor,
+        onSave: async () => { if (await save()) setRuleEditor(null) },
+      }) : null
+      const views = {
+        models: analysis ? h(PricingModels, {
+          analysis, rules: currentRules, moment, query,
+          onQuery: setQuery, selectedModel, onSelect: setSelectedModel, clockToggle, clock, t,
+          onEdit: () => { if (!activeRule) openCreateRule(); chooseTab('rules', true) },
+        }) : null,
+        rules: analysis ? (editorPanel ?? listPanel) : null,
+      }
+      // 存量规则无法渲染时,重试只会重复失败:另给清空出口,走空表(等价未配置)自救。
+      // 请求失败态不给该出口——那时原表可能完好,误清即不可恢复
+      const resetPricing = async () => {
+        setPhase(null)
+        setSaveError('')
+        const result = await requestPost(ENDPOINTS.pricing, { rules: [] })
+        if (!aliveRef.current) return
+        if (!result.ok || !validPricing(result.value)) {
+          setSaveError(result.message || t('pricing.invalidResponse'))
+          setFailure('transport')
+          setPhase(PRICING_STATE_UNAVAILABLE)
+          return
+        }
+        // 直接用写回的空表进入可用态,不再二次取价
+        const unified = aggregateCurrencyOf(result.value.rules) || CURRENCIES[0]
+        const { draft, synthetic } = pricingDraftOf(result.value.rules, unified, allocateSlot)
+        syntheticGlobalRef.current = synthetic
+        setFailure(null)
+        setLoadedRules(result.value.rules)
+        setCurrency(unified)
+        setRules(applyCurrencyToRules(draft, unified))
+        setErrors(new Map())
+        setPhase(PRICING_STATE_READY)
+        applyPricingValue(result.value, true)
+        hudRefresh({ force: true }).catch(() => {})
+      }
+      return h('div', { className: 'ud-pricing-board', ref: boardRef }, controls,
+        tab === 'rules' && !ruleEditor ? clock : null,
+        PRICING_TABS.map((entry) => h('div', {
+          key: entry.id, id: panelId(entry.id), role: 'tabpanel', 'aria-labelledby': tabId(entry.id), tabIndex: 0, hidden: tab !== entry.id,
+        }, tab !== entry.id ? null : status ? h('div', { className: 'ud-empty' },
+          h('p', { role: 'status' }, t(status)),
+          phase === PRICING_STATE_UNAVAILABLE ? h('div', { className: 'ud-pricing-line' },
+            h('button', {
+              className: 'ud-btn', type: 'button', onClick: () => { setPhase(null); setLoadAttempt((attempt) => attempt + 1) },
+            }, t('pricing.retry')),
+            failure === 'invalid' ? h(DeleteArmedButton, {
+              labelKey: 'pricing.reset', confirmKey: 'pricing.confirmReset', showLabel: true, tone: 'danger', t, onConfirm: resetPricing,
+            }) : null) : null,
+          saveError ? h('p', { className: 'ud-error', role: 'alert' }, saveError) : null) : views[entry.id])))
+    }
+
+    // 规则中能落到具体型号的条目;通配符不是真实型号,只在规则视图展示
+    function pricingRuleModels(rules) {
+      if (!Array.isArray(rules)) return []
+      const seen = new Set()
+      const rows = []
+      for (const rule of rules) {
+        const model = rule?.model
+        if (typeof model !== 'string' || model === MODEL_UNROUTED || model === OTHER_MODEL
+          || model.includes(MODEL_WILDCARD) || !isTwoSegmentModel(model) || seen.has(model)) continue
+        seen.add(model)
+        rows.push({ model })
+      }
+      return rows
+    }
+
+    // 模型视图要覆盖「已配置」和「已观察」两类来源:规则先配好、尚无用量时也要能看价
+    function pricingModelRows(observed, rules) {
+      const rows = Array.isArray(observed) ? [...observed] : []
+      const seen = new Set(rows.map((row) => row.model))
+      for (const row of pricingRuleModels(rules)) {
+        if (!seen.has(row.model)) {
+          seen.add(row.model)
+          rows.push(row)
+        }
+      }
+      return rows
     }
 
     // 定价规则折叠区:编辑器保持挂载以保留草稿,折叠只隐藏 body
-    function PricingSection({ rules = null, t = defaultT }) {
+    function PricingSection({ rules = null, observed, timeZone, t = defaultT }) {
       const [open, setOpen] = useState(false)
-      const groups = Array.isArray(rules) ? displayGroupsOf(rules) : null
-      const summary = groups === null
-        ? undefined
-        : groups.length > 0 ? t('pricingRuleCount', { n: groups.length }) : t('pricingNotConfigured')
+      const summary = !Array.isArray(rules) ? undefined
+        : rules.length > 0 ? t('pricingRuleCount', { n: rules.length }) : t('pricingNotConfigured')
+      const effectiveObserved = pricingModelRows(observed, rules)
       return h(SectionFold, {
         title: t('pricing'),
         description: t('pricingSectionDesc'),
         summary,
         open,
         onToggle: () => setOpen((value) => !value),
-      }, h(PricingEditor, { t, showTitle: false }))
+      }, h(PricingEditor, { t, open, publishedRules: rules, observed: effectiveObserved, timeZone }))
     }
 
     // 扫描异常日志入口:仅箭头标识,明细在展开的日志块中展示;
@@ -5941,7 +7286,7 @@ ${HUD_CSS}
           h(HintText, { className: 'ud-log-detail', text: entry.detail }, entry.detail))))
     }
 
-    function RebuildButton({ machineRef, busy, onError, t = defaultT }) {
+    function RebuildButton({ machineRef, busy, onError, t = defaultT, danger = false }) {
       const [armed, setArmed] = useState(false)
       const armedTimerRef = useRef(null)
 
@@ -5964,8 +7309,20 @@ ${HUD_CSS}
         machineRef.current?.restart()
       }
 
-      return h('button', { className: 'ud-btn ud-btn--text', disabled: busy, onClick: rebuild },
-        armed ? t('rebuildConfirm') : t('rebuild'))
+      return h('button', {
+        className: cx('ud-btn ud-btn--text', danger && 'ud-btn--danger-text'),
+        disabled: busy, onClick: rebuild,
+      }, armed ? t('rebuildConfirm') : t('rebuild'))
+    }
+
+    // 旧版行键没有工作区段:工作区筛选会漏掉历史，明确提示并复用重建确认
+    function RebuildPrompt({ status, machineRef, onError, t = defaultT }) {
+      if (!status?.needsRebuild) return null
+      return h('div', { className: 'ud-rebuild-prompt', role: 'alert' },
+        h('span', { className: 'ud-rebuild-prompt-text' }, t('dataOutdated')),
+        h(RebuildButton, {
+          machineRef, busy: status.running === true, onError, t, danger: true,
+        }))
     }
 
     // 回退按钮:仅当存在重建快照(status.backup.available)时可点;
@@ -6014,6 +7371,9 @@ ${HUD_CSS}
 
     function UsageDashPanel({ t = defaultT }) {
       const [view, setView] = useState('day')
+      // 工作区筛选是整页数据范围,与图表口径开关分离
+      const [workspaceId, setWorkspaceId] = useState('')
+      const [workspaces, setWorkspaces] = useState([])
       // 趋势图金额口径开关:会话态,与视图/挡位同为面板内临时状态
       const [costView, setCostView] = useState(false)
       // 跨组件悬浮联动:图例/模型行/扇区悬停时趋势图同模型柱段保持高亮,其余降透明
@@ -6057,12 +7417,23 @@ ${HUD_CSS}
         setServerTimeZone((previous) => (previous === zone ? previous : zone))
       }
 
+      // 工作区列表:只在面板装载时取一次;宿主没有注册表时保持为空并隐藏筛选
+      useEffect(() => {
+        let alive = true
+        requestGet(ENDPOINTS.workspaces).then((result) => {
+          if (!alive || !result.ok) return
+          setWorkspaces(Array.isArray(result.value?.workspaces) ? result.value.workspaces : [])
+        })
+        return () => { alive = false }
+      }, [])
+
       // 热力图独立请求:范围切换不重取,价格变更重算费用,过期响应丢弃
       useEffect(() => {
         const generation = ++heatGenerationRef.current
         const request = {
           from: localDay(-(HEAT_WINDOW_DAYS - 1), new Date(), serverTimeZone),
           to: localDay(0, new Date(), serverTimeZone),
+          ...(workspaceId ? { workspaceId } : {}),
         }
         requestPost(ENDPOINTS.range, request).then((result) => {
           if (heatGenerationRef.current !== generation || !result.ok) return
@@ -6081,12 +7452,13 @@ ${HUD_CSS}
           }))
         })
         return () => { heatGenerationRef.current++ }
-      }, [pricingTick, heatFetchTick, serverTimeZone])
+      }, [pricingTick, heatFetchTick, serverTimeZone, workspaceId])
 
       const load = useCallback(async () => {
         const request = range === 'custom'
           ? { from: customFrom, to: customTo }
           : resolveDayRange(range, new Date(), serverTimeZone)
+        if (request && workspaceId) request.workspaceId = workspaceId
         // 不完整范围:先取消在飞请求并复位 loading,否则首屏请求的 loading
         // 会被本次提前 return 继承,刷新按钮/骨架永久卡住
         if (!request || !request.from || !request.to) {
@@ -6108,7 +7480,7 @@ ${HUD_CSS}
         adoptValueTimeZone(result.value)
         setError('')
         setStats(result.value)
-      }, [range, customFrom, customTo, pricingTick, serverTimeZone])
+      }, [range, customFrom, customTo, pricingTick, serverTimeZone, workspaceId])
 
       useEffect(() => {
         load()
@@ -6116,8 +7488,11 @@ ${HUD_CSS}
       }, [load])
 
       const rawPreset = view === 'hour' ? hourPreset : view === 'minute' ? minutePreset : null
+      // 工作区对比固定按日范围;时/分视图才走点查询
+      const pointActive = view !== 'day'
       // 自定义挡输入不完整时 query 为 null:不发请求,已取数据留存缓存,输入恢复即按键命中
-      const activeQuery = view === 'day' ? null : resolvePointQuery(view, rawPreset, pointCustomFrom, pointCustomTo, new Date(), serverTimeZone)
+      const activeQuery = pointActive ? resolvePointQuery(view, rawPreset, pointCustomFrom, pointCustomTo, new Date(), serverTimeZone) : null
+      const pointCacheKey = activeQuery && workspaceId ? `${activeQuery.key}|${workspaceId}` : activeQuery?.key
 
       useEffect(() => {
         if (!activeQuery) {
@@ -6126,12 +7501,13 @@ ${HUD_CSS}
           return
         }
         if (
-          pointStatsMatches(pointStats, view, activeQuery.key, activeQuery.timeZone)
+          pointStatsMatches(pointStats, view, pointCacheKey, activeQuery.timeZone)
           && pointStats.pricingTick === pricingTick
         ) return
         const generation = ++pointGenerationRef.current
         setPointStatus('loading')
-        requestPost(view === 'hour' ? ENDPOINTS.hours : ENDPOINTS.minutes, activeQuery.request).then((result) => {
+        const request = workspaceId ? { ...activeQuery.request, workspaceId } : activeQuery.request
+        requestPost(view === 'hour' ? ENDPOINTS.hours : ENDPOINTS.minutes, request).then((result) => {
           if (pointGenerationRef.current !== generation) return
           if (!result.ok) {
             setPointStatus('error')
@@ -6143,14 +7519,14 @@ ${HUD_CSS}
           setPointStatus('ok')
           setPointStats({
             view,
-            preset: activeQuery.key,
+            preset: pointCacheKey,
             timeZone: activeQuery.timeZone,
             pricingTick,
             value: result.value,
           })
         })
         return () => { pointGenerationRef.current++ }
-      }, [view, rawPreset, pointCustomFrom, pointCustomTo, fetchTick, pricingTick, serverTimeZone])
+      }, [view, rawPreset, pointCustomFrom, pointCustomTo, fetchTick, pricingTick, serverTimeZone, workspaceId])
 
       const refreshPoints = useCallback(() => {
         setPointStats(null)
@@ -6291,10 +7667,9 @@ ${HUD_CSS}
       }, [])
 
       const grouped = useMemo(() => (stats ? groupStats(stats) : null), [stats])
-      const pointView = activeQuery && pointStatsMatches(pointStats, view, activeQuery.key, activeQuery.timeZone) ? pointStats.value : null
+      const pointView = activeQuery && pointStatsMatches(pointStats, view, pointCacheKey, activeQuery.timeZone) ? pointStats.value : null
       const pointGrouped = useMemo(() => (pointView ? groupPointSlots(pointView.daily) : null), [pointView])
 
-      const pointActive = view !== 'day'
       const trendSource = pointActive
         ? (pointGrouped ? { slots: pointGrouped.daily, models: pointGrouped.models, value: pointView } : null)
         : (grouped ? { slots: grouped.daily, models: grouped.models, value: stats } : null)
@@ -6313,6 +7688,26 @@ ${HUD_CSS}
       const busy = pointActive ? pointStatus === 'loading' : loading
       const loadingVisible = pointActive ? pointStatus === 'loading' && !pointView : loading && !stats
       const emptyVisible = !error && (pointActive ? pointView && isEmptyRange(pointView) : stats && isEmptyRange(stats))
+
+      const workspacePicker = workspaces.length > 0
+        ? h('label', { className: 'ud-workspace-picker', title: t('workspaceFilter') },
+          h('span', { className: 'ud-workspace-icon' }, h(Icon, { paths: ICONS.workspace })),
+          h('select', {
+            className: 'ud-workspace-select',
+            'aria-label': t('workspaceFilter'),
+            value: workspaceId,
+            onChange: (event) => {
+              setWorkspaceId(event.target.value)
+              setStats(null)
+              setPointStats(null)
+            },
+          },
+          h('option', { value: '' }, t('allWorkspaces')),
+          workspaces.map((workspace) => h('option', {
+            key: workspace.id, value: workspace.id,
+            title: workspaceDisplayName(workspace, t('workspaceDeleted')),
+          }, workspaceDisplayName(workspace, t('workspaceDeleted'))))))
+        : null
 
       return h('div', { className: 'ud-panel' },
         h('div', { className: 'ud-toolbar' },
@@ -6380,12 +7775,14 @@ ${HUD_CSS}
                         }))
                     : null)),
           h('div', { className: 'ud-toolbar-side' },
+            workspacePicker,
             h(AnomalyChip, { open: detailsOpen, news: hasAnomalyNews(status), onToggle: () => setDetailsOpen((v) => !v), t }),
             h('button', {
               className: 'ud-btn ud-btn--text ud-icon-btn', 'aria-label': t('refresh'), title: t('refresh'),
               disabled: busy, onClick: refresh,
             }, h('span', { className: 'ud-icon', dangerouslySetInnerHTML: { __html: REFRESH_ICON_SVG } })))),
         h(StatusRow, { status, t }),
+        h(RebuildPrompt, { status, machineRef: statusMachineRef, onError: setError, t }),
         detailsOpen
           ? h('div', { className: 'ud-detail' },
               h(AnomalyLog, { status, t }),
@@ -6427,7 +7824,7 @@ ${HUD_CSS}
         cardsStats?.to ? h('div', { className: 'ud-foot' }, `${t('asOf')} ${slotLabelFor(view)(cardsStats.to)}`) : null,
         h('div', { className: 'ud-settings-stack' },
           h(StatsLineOptions, { key: 'prefs', t }),
-          h(PricingSection, { key: 'pricing', t, rules: pricingRules }),
+          h(PricingSection, { key: 'pricing', t, rules: pricingRules, observed: cardsStats?.models, timeZone: serverTimeZone }),
           // 成本控制四卡:用量摘要 / 成本护栏 / 异常哨兵 / 省钱沙盘(沙盘用得少,排在最后)
           h(HudSummarySection, { key: 'hud', t }),
           h(GuardSection, { key: 'guard', t }),
@@ -7624,6 +9021,7 @@ ${HUD_CSS}
           card('month', t('hudMonth'), hudCostText(summary.cycle?.cost ?? 0, currency), metaOf(summary.cycle ?? {}), hudCostExact(summary.cycle?.cost ?? 0, currency), t('hudTipMonthDesc')),
           card('rate', t('hudRate'), rateText, Number.isFinite(summary.tokensPerHour) ? `${formatTokensCompact(summary.tokensPerHour)}/h` : null, rateExact, t('hudTipRateDesc')),
           card('cache', t('hudCacheHit'), cacheText, null, null, t('hudTipCacheDesc'))),
+        h(WorkspaceUsagePanel, { key: 'workspace-usage', t, embedded: true }),
         currency === null ? h('p', { className: 'ud-hud-note', key: 'noPricing' }, t('hudNoPricing')) : null,
         budgets.length === 0 || features.guard !== true ? null : h('section', { className: 'ud-hud-section', key: 'budget' },
           h('div', { className: 'ud-hud-section-head' },
@@ -7740,6 +9138,7 @@ ${HUD_CSS}
             { name: 'settings.section', id: 'usage-dash', order: 45, label: () => ctx.locale.bind(LOCALE_NS)('nav'), locale: LOCALE_NS },
             UsageDashPanel,
           ))
+
         // 两段式注册官方 dock 槽增强条目:宿主缺该插槽时注册抛错即禁用本功能;
         // order 2 排官方 activity(0)/usage(1) 之后,append 在官方数据后面
         try {

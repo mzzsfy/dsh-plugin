@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 
 import { MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS, MAX_MINUTE_SPAN_DAYS, MAX_RANGE_SPAN_DAYS, registerUsageRoutes } from '../src/routes.js'
 import { DEFAULT_MINUTE_RETENTION_DAYS, hourKey, minuteKey } from '../src/store.js'
+import { syntheticWorkspaceId } from '../src/workspace-id.js'
 import { CLIENT_BODY } from './client-eval.mjs'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -27,6 +28,7 @@ const ROUTE_PREFIX = '/api/usage-dash'
 const PATH_RANGE = `${ROUTE_PREFIX}/range`
 const PATH_HOURS = `${ROUTE_PREFIX}/hours`
 const PATH_MINUTES = `${ROUTE_PREFIX}/minutes`
+const PATH_WORKSPACES = `${ROUTE_PREFIX}/workspaces`
 const PATH_STATUS = `${ROUTE_PREFIX}/status`
 const PATH_RESET = `${ROUTE_PREFIX}/reset`
 const PATH_RESTORE = `${ROUTE_PREFIX}/restore`
@@ -79,10 +81,13 @@ function makeWebServer() {
   }
 }
 
-function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupAvailable = false } = {}) {
+function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupAvailable = false, legacyRows = 0 } = {}) {
   const calls = { rangeRows: 0, sessionRangeRows: [] }
   return {
     calls,
+    dataStatus() {
+      return { legacyRows }
+    },
     backupInfo() {
       return { available: backupAvailable }
     },
@@ -90,15 +95,15 @@ function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupA
       calls.restoreFromBackup = (calls.restoreFromBackup ?? 0) + 1
       return { takenAt: 0, rows: 0 }
     },
-    async rangeRows(g, from, to) {
+    async rangeRows(g, from, to, workspaceId) {
       calls.rangeRows += 1
       if (fail) throw fail
-      return rows.filter((row) => row.bucket >= from && row.bucket <= to)
+      return rows.filter((row) => row.bucket >= from && row.bucket <= to && (!workspaceId || row.workspaceId === workspaceId))
     },
-    async sessionRangeRows(g, from, to) {
-      calls.sessionRangeRows.push([g, from, to])
+    async sessionRangeRows(g, from, to, workspaceId) {
+      calls.sessionRangeRows.push(workspaceId ? [g, from, to, workspaceId] : [g, from, to])
       if (failSessionRows) throw failSessionRows
-      return sessionRows.filter((row) => row.bucket >= from && row.bucket <= to)
+      return sessionRows.filter((row) => row.bucket >= from && row.bucket <= to && (!workspaceId || row.workspaceId === workspaceId))
     },
   }
 }
@@ -153,7 +158,7 @@ function makePricing({ active = true, rules = [] } = {}) {
   }
 }
 
-function mount({ store, collector, retentionDays, now, pricing, timeZone } = {}) {
+function mount({ store, collector, retentionDays, now, pricing, workspaces, timeZone } = {}) {
   const ctx = makeCtx()
   ctx.webServer = makeWebServer()
   const dispose = registerUsageRoutes(ctx, {
@@ -162,6 +167,7 @@ function mount({ store, collector, retentionDays, now, pricing, timeZone } = {})
     retentionDays: retentionDays ?? (() => DEFAULT_MINUTE_RETENTION_DAYS),
     now: now ?? (() => FIXED_NOW),
     pricing,
+    workspaces,
     timeZone,
   })
   return { routes: ctx.webServer.routes, dispose, ctx }
@@ -450,7 +456,71 @@ test('range 合法请求回 UsageStatsRange 信封', async () => {
     { from: parsed.value.from, to: parsed.value.to, tokens: parsed.value.tokens, daily: parsed.value.daily.map((slot) => slot.day) },
     { from: '2026-02-01', to: '2026-02-02', tokens: 8, daily: ['2026-02-01', '2026-02-02'] },
   )
+  assert.deepEqual(parsed.value.byWorkspace, [{
+    workspaceId: '(workspace-unknown)',
+    tokens: 8,
+    requests: 1,
+    turns: 0,
+    activeDays: 2,
+    models: [{ model: 'deepseek-chat', tokens: 8, requests: 1, turns: 0, activeDays: 2 }],
+  }])
   assert.equal(store.calls.rangeRows, 1)
+})
+
+test('range 带 workspaceId 时只取该工作区的用量与会话行', async () => {
+  const store = makeStore({
+    rows: [
+      makeRow({ bucket: '2026-02-01', workspaceId: 'ws-a', inputTokens: 1 }),
+      makeRow({ bucket: '2026-02-01', workspaceId: 'ws-b', inputTokens: 9 }),
+    ],
+    sessionRows: [
+      { bucket: '2026-02-01', workspaceId: 'ws-a', sessions: ['s1'] },
+      { bucket: '2026-02-01', workspaceId: 'ws-b', sessions: ['s2', 's3'] },
+    ],
+  })
+  const { routes } = mount({ store })
+  const res = await invokeJson(routes, PATH_RANGE, {
+    payload: { from: '2026-02-01', to: '2026-02-01', workspaceId: 'ws-a' },
+  })
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(parsed.value.tokens, 1)
+  assert.equal(parsed.value.sessions, 1)
+  assert.deepEqual(store.calls.sessionRangeRows, [['D', '2026-02-01', '2026-02-01', 'ws-a']])
+})
+
+test('workspaces 返回宿主工作区列表', async () => {
+  const workspaces = [{ id: 'ws-a', title: 'Alpha', path: '/tmp/alpha', sessionCount: 2 }]
+  const { routes } = mount({ workspaces: () => workspaces })
+  const res = await invoke(routes, PATH_WORKSPACES, { method: 'GET' })
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(parsed.value.workspaces, workspaces)
+})
+
+test('workspaces 追加主会话过门槛的合成目录与已删除工作区', async () => {
+  const synthetic = syntheticWorkspaceId('/work/repo')
+  const small = syntheticWorkspaceId('/work/small')
+  const store = {
+    async sessionWorkspaceCounts() {
+      return new Map([[synthetic, 4], [small, 3], ['ws-deleted', 1]])
+    },
+    async workspaceIds() {
+      return [synthetic, small, 'ws-deleted', 'ws-a', '(workspace-unknown)']
+    },
+  }
+  const { routes } = mount({
+    store,
+    workspaces: () => [{ id: 'ws-a', title: 'Alpha', path: '/a', sessionCount: 1 }],
+  })
+  const res = await invoke(routes, PATH_WORKSPACES, { method: 'GET' })
+  const list = JSON.parse(res.body).value.workspaces
+  assert.deepEqual(list.map((item) => [item.id, item.synthetic === true, item.deleted === true]), [
+    ['ws-a', false, false],
+    [synthetic, true, false],
+    ['ws-deleted', false, true],
+  ])
+  assert.equal(list[1].title, 'repo')
 })
 
 test('status 回采集快照并附带回退点元信息与宿主时区', async () => {
@@ -463,7 +533,18 @@ test('status 回采集快照并附带回退点元信息与宿主时区', async (
   assert.equal(res.statusCode, 200)
   assert.equal(parsed.ok, true)
   // 面板用该 IANA 时区生成日/时/分范围,与宿主桶键日历对齐
-  assert.deepEqual(parsed.value, { ...collector.status(), backup: { available: false }, timeZone: 'UTC' })
+  assert.deepEqual(parsed.value, {
+    ...collector.status(), backup: { available: false }, legacyRows: 0, needsRebuild: false, timeZone: 'UTC',
+  })
+})
+
+test('status 发现旧版行键时提示重建', async () => {
+  const { routes } = mount({ store: makeStore({ legacyRows: 3 }) })
+  const res = await invokeJson(routes, PATH_STATUS)
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(parsed.value.legacyRows, 3)
+  assert.equal(parsed.value.needsRebuild, true)
 })
 
 test('minutes 超出保留窗口标注 coveredFrom/coveredTo', async () => {
@@ -548,13 +629,15 @@ const ruleWithInputPrice = (input) => ({
   price: { input, output: 0, cacheRead: 0, cacheWrite: 0 },
   conditions: [],
 })
+const FALLBACK_RULE = { ...ruleWithInputPrice(5), model: '*/*' }
 
-test('pricing GET 默认返回空规则与零 revision 且不要求 content-type', async () => {
-  const { routes } = mount()
-  const res = await invoke(routes, PATH_PRICING, { method: 'GET' })
-  const parsed = JSON.parse(res.body)
-  assert.equal(res.statusCode, 200)
-  assert.deepEqual(parsed, { ok: true, value: { revision: 0, rules: [] } })
+test('pricing GET 区分不可用与未配置，不要求 content-type', async () => {
+  const unavailable = await invoke(mount().routes, PATH_PRICING, { method: 'GET' })
+  assert.equal(unavailable.statusCode, 503)
+  assert.match(JSON.parse(unavailable.body).error.message, /pricing unavailable/)
+  const empty = await invoke(mount({ pricing: makePricing() }).routes, PATH_PRICING, { method: 'GET' })
+  assert.equal(empty.statusCode, 200)
+  assert.deepEqual(JSON.parse(empty.body), { ok: true, value: { revision: 0, rules: [] } })
 })
 
 test('pricing GET 回读能力当前规则', async () => {
@@ -569,12 +652,30 @@ test('pricing GET 回读能力当前规则', async () => {
 test('pricing POST 合法规则写入并回读自增 revision', async () => {
   const pricing = makePricing()
   const { routes } = mount({ pricing })
-  const res = await invokeJson(routes, PATH_PRICING, { payload: { rules: [PRICING_RULE] } })
+  const rules = [PRICING_RULE, FALLBACK_RULE]
+  const res = await invokeJson(routes, PATH_PRICING, { payload: { rules } })
   const parsed = JSON.parse(res.body)
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(parsed, { ok: true, value: { revision: 1, rules: [PRICING_RULE] } })
+  assert.deepEqual(parsed, { ok: true, value: { revision: 1, rules } })
   assert.equal(pricing.calls.replace, 1)
-  assert.deepEqual(pricing.rules(), [PRICING_RULE])
+  assert.deepEqual(pricing.rules(), rules)
+})
+
+test('非空定价表须有无条件全局兜底，空表仍可停用定价', async () => {
+  const fallback = { ...ruleWithInputPrice(5), model: '*/*' }
+  const pricing = makePricing({ rules: [fallback] })
+  const { routes } = mount({ pricing })
+  const post = (rules) => invokeJson(routes, PATH_PRICING, { payload: { rules } })
+  for (const rules of [[PRICING_RULE], [{ ...PRICING_RULE, model: '*/*' }]]) {
+    const res = await post(rules)
+    assert.equal(res.statusCode, 400)
+    assert.match(JSON.parse(res.body).error.message, /^usage stats: an unconditional \*\/\* fallback is required$/)
+  }
+  assert.equal(pricing.calls.replace, 0)
+  assert.deepEqual(pricing.rules(), [fallback])
+  assert.equal((await post([PRICING_RULE, fallback])).statusCode, 200)
+  assert.equal((await post([])).statusCode, 200)
+  assert.deepEqual(pricing.rules(), [])
 })
 
 // U5 回归:pricing 只放宽方法策略,写请求仍须过共享网关注入的 JSON content-type 门
@@ -600,6 +701,9 @@ test('pricing POST 非法规则拒绝 400 且不写入', async () => {
     { rules: [{ ...PRICING_RULE, price: { input: -1, output: 0, cacheRead: 0, cacheWrite: 0 } }] },
     { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'unknown' }] }] },
     { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'weekdays', days: [7] }] }] },
+    // conditions 缺失或 null 即拒:编辑器恒提交数组,写入空值会让匹配器语义不确定
+    { rules: [{ model: 'openai/default', currency: '¥', price: PRICING_RULE.price }] },
+    { rules: [{ ...PRICING_RULE, conditions: null }] },
     { rules: [{ ...PRICING_RULE, currency: '€' }] },
     // F15 表级单币:非空币种混用整表拒绝;null 与单币并存合法
     { rules: [{ ...PRICING_RULE, currency: '¥' }, { ...PRICING_RULE, model: 'openai/gpt-x', currency: '$' }] },
@@ -612,6 +716,16 @@ test('pricing POST 非法规则拒绝 400 且不写入', async () => {
     assert.equal(parsed.error.message, 'usage stats: invalid pricing rules')
   }
   assert.equal(pricing.calls.replace, 0)
+})
+
+test('pricing POST 接受 currency 为 null 的非空表并原样回读', async () => {
+  const pricing = makePricing()
+  const { routes } = mount({ pricing })
+  const rules = [{ ...PRICING_RULE, currency: null }, { ...FALLBACK_RULE, currency: null }]
+  const res = await invokeJson(routes, PATH_PRICING, { payload: { rules } })
+  assert.equal(res.statusCode, 200)
+  const read = await invoke(routes, PATH_PRICING, { method: 'GET' })
+  assert.deepEqual(JSON.parse(read.body).value.rules.map((rule) => rule.currency), [null, null])
 })
 
 test('pricing POST 跨 Origin 拒绝 403', async () => {
@@ -675,9 +789,9 @@ test('改规则重查 range cost 随之变化', async () => {
     return JSON.parse(res.body).value.cost
   }
   assert.equal(await rangeCost(), undefined)
-  await invokeJson(routes, PATH_PRICING, { payload: { rules: [ruleWithInputPrice(1)] } })
+  await invokeJson(routes, PATH_PRICING, { payload: { rules: [ruleWithInputPrice(1), FALLBACK_RULE] } })
   assert.equal(await rangeCost(), 1)
-  await invokeJson(routes, PATH_PRICING, { payload: { rules: [ruleWithInputPrice(3)] } })
+  await invokeJson(routes, PATH_PRICING, { payload: { rules: [ruleWithInputPrice(3), FALLBACK_RULE] } })
   assert.equal(await rangeCost(), 3)
 })
 

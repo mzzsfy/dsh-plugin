@@ -125,6 +125,8 @@ test('鼠标点开下拉并选择: 菜单进 DOM, 选择后写盘且菜单关闭
 })
 
 test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () => {
+  // 不依赖上一条用例把设置弹窗留着: 单跑本用例也要能过
+  if (!(await page.getByRole('dialog').count())) await openPreferences()
   const trigger = page.getByRole('combobox', { name: '刷新间隔' })
   await trigger.focus()
   await page.keyboard.press('Enter')
@@ -378,6 +380,8 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
     const body = await response.json()
     body.data.control.watchlist = { order, items }
     body.data.control.preferences.floatRefreshSeconds = 30
+    body.data.serverEpoch = 1
+    body.data.routingRevision = 1
     await handler.fulfill({ response, json: body })
   })
   await page.route(`${base}refresh`, handler => {
@@ -386,7 +390,15 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
   })
   await page.route(`${base}kline?*`, handler => {
     trends.push(new URL(handler.request().url()).searchParams.get('securityId'))
-    return handler.fulfill({ json: { ok: true, data: { candles: [] } } })
+    const candles = Array.from({ length: 241 }, (_, index) => ({
+      at: 1_700_000_000 + index * 60,
+      open: 10 + index / 100,
+      high: 10.02 + index / 100,
+      low: 9.98 + index / 100,
+      close: 10 + index / 100,
+      volume: 100 + index,
+    }))
+    return handler.fulfill({ json: { ok: true, data: { candles, preClose: 10, routeEpoch: 0, serverEpoch: 1, routingRevision: 1 } } })
   })
   await page.route(`${base}watchlist`, handler => {
     const { action, payload, expectedRevision } = handler.request().postDataJSON()
@@ -409,7 +421,46 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
     await float.getByText('跟随自选页手动排序', { exact: true }).waitFor()
     assert.deepEqual(await float.locator('.ssb-float-picker label').allTextContents(), ['标的2', '标的1', '标的3'])
     await float.getByRole('button', { name: '完成选择' }).click()
-    await Promise.all([page.waitForResponse(`${base}kline?*`), float.getByRole('button', { name: '图', exact: true }).click()])
+    // 列表单选后仍可换选同组另一只，只有再次激活当前行才进入图。
+    const first = float.getByRole('button', { name: /标的1/ })
+    const second = float.getByRole('button', { name: /标的2/ })
+    const listMode = float.getByRole('button', { name: '列表', exact: true })
+    const selectedRow = float.locator('.ssb-float-row-on')
+    await first.click()
+    assert.equal(await listMode.getAttribute('aria-pressed'), 'true')
+    assert.equal(await first.getAttribute('aria-pressed'), 'true')
+    assert.equal(await second.getAttribute('aria-pressed'), 'false')
+    await second.click()
+    assert.equal(await selectedRow.count(), 1)
+    assert.match(await selectedRow.textContent(), /标的2/)
+    assert.equal(await listMode.getAttribute('aria-pressed'), 'true')
+    assert.deepEqual(trends, [], '列表换选不请求分时')
+    await Promise.all([page.waitForResponse(`${base}kline?*`), second.press('Enter')])
+    const spark = float.locator('.ssb-float-spark-wrap')
+    await spark.waitFor()
+    const before = await spark.locator('.ssb-float-line').getAttribute('d')
+    const box = await spark.boundingBox()
+    const plotRatio = 0.7 / (224 / 264)
+    const anchorBefore = Math.round(plotRatio * 240)
+    await page.mouse.move(box.x + box.width * 0.7, box.y + box.height / 2)
+    await page.mouse.wheel(0, -240)
+    await page.waitForTimeout(50)
+    const zoomed = await spark.locator('.ssb-float-line').getAttribute('d')
+    assert.notEqual(zoomed, before, '滚轮要改变时间窗')
+    assert.ok(zoomed.split('L').length < before.split('L').length, '上滚缩小时间窗')
+    const zoomStart = Number(await spark.getAttribute('data-window-start'))
+    const zoomSpan = Number(await spark.getAttribute('data-window-span'))
+    assert.ok(zoomSpan < 241)
+    assert.ok(Math.abs(zoomStart + Math.round(plotRatio * (zoomSpan - 1)) - anchorBefore) <= 1, '缩放锚点停在指针那一分钟')
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2)
+    await page.mouse.up()
+    await page.waitForTimeout(50)
+    assert.ok(Number(await spark.getAttribute('data-window-start')) < zoomStart, '向右拖动查看更早历史')
+    await spark.dblclick()
+    await page.waitForFunction(() => document.querySelector('.ssb-float-spark-wrap')?.getAttribute('data-window-span') === '241')
+    assert.equal(await spark.locator('.ssb-float-line').getAttribute('d'), before, '双击恢复全天')
     await page.locator(`.ssb-row[data-security-id="${a}"]`).dragTo(page.locator(`.ssb-row[data-security-id="${b}"]`), { targetPosition: { x: 28, y: 5 } })
     await page.locator('.ssb-row').first().filter({ hasText: '标的1' }).waitFor()
     assert.equal(await float.locator('.ssb-float-name').textContent(), '标的2', '重排不切换正在看的分时图')
@@ -457,4 +508,405 @@ test('凭据保存失败时在实例卡内提示', async () => {
     await card.locator('[role="status"]', { hasText: '凭据校验失败' }).waitFor({ state: 'visible' })
     assert.equal(errors.length, 0)
   } finally { await page.unroute(route) }
+})
+
+test('悬浮图 3 秒档继续消费报价，首分钟内不重拉分时', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const epoch = 'fixture-minute'
+  const start = Date.parse('2026-11-25T01:53:05Z')
+  const quotes = [], trends = [], errors = [], network = []
+  const cdp = await context.newCDPSession(tab)
+  await cdp.send('Network.enable')
+  cdp.on('Network.requestWillBeSent', ({ request }) => {
+    const url = new URL(request.url)
+    if (url.pathname.startsWith('/api/stock-assistant/')) network.push({ path: url.pathname, method: request.method })
+  })
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: epoch, snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 3 }, routes: [], providers: [] } }
+  const startSeconds = Math.floor(start / 1000)
+  const candle = (offset, time, price) => ({ time, at: startSeconds - offset, open: price, high: price, low: price, close: price })
+  tab.on('pageerror', e => errors.push(e.message))
+  try {
+    await tab.clock.install({ time: start - 1000 })
+    await tab.clock.pauseAt(start)
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, async handler => {
+      const at = await tab.evaluate(() => Date.now())
+      quotes.push({ at, body: handler.request().postDataJSON() })
+      const last = quotes.length === 1 ? '10.30' : '10.40'
+      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last, previousClose: '10.00' }
+      return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
+    })
+    await tab.route(`${path}kline?*`, async handler => {
+      trends.push(await tab.evaluate(() => Date.now()))
+      const data = { securityId: id, serverEpoch: epoch, routingRevision: 1, sessionDate: '2026-11-25', preClose: 10, fetchedAt: start, complete: true, candles: [candle(125, '09:51', 10.1), candle(65, '09:52', 10.2)] }
+      return handler.fulfill({ json: { ok: true, data } })
+    })
+    await tab.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'kline', securityId: sid })), id)
+    await tab.goto(page.url())
+    const price = tab.locator('.ssb-float-price')
+    // 首屏先以真分时或报价出图；按时间推进，网络请求用响应屏障，避免虚拟时间和异步 fetch 串拍。
+    await tab.clock.runFor(2000)
+    await price.filter({ hasText: /10\.(20|30)/ }).waitFor({ timeout: 5000 })
+    const curve = tab.locator('.ssb-float-line')
+    await curve.waitFor({ timeout: 5000 })
+    const initialPath = await curve.getAttribute('d')
+    assert.equal(trends.length, 1)
+    // 先显式复位到全天, 再让报价追加第三根: 全天必须保持哨兵, 不能从第一根漂走
+    await tab.locator('.ssb-float-spark-wrap').dblclick()
+    for (let i = 0; i < 3; i++) {
+      const response = tab.waitForResponse(`${path}refresh`, { timeout: 15000 })
+      await tab.clock.runFor(3 * 1000)
+      await response
+    }
+    await price.filter({ hasText: '10.40' }).waitFor({ timeout: 5000 })
+    const quotedPath = await curve.getAttribute('d')
+    assert.equal(quotedPath.match(/L/g)?.length, 2, '两根真实分时加一根报价点，同分钟多次报价不增加点数')
+    assert.notEqual(quotedPath, initialPath, '报价必须实际改变分时折线')
+    const spark = tab.locator('.ssb-float-spark-wrap')
+    assert.equal(await spark.getAttribute('data-window-start'), '0', '全天不能随着新点丢掉第一根')
+    assert.equal(await spark.getAttribute('data-window-span'), '3', '全天窗口覆盖新增的第三根')
+    assert.equal(trends.length, 1, '报价节拍不能触发新分时')
+    assert.ok(quotes.every(({ body }) => body.automatic === true && body.expectedRoutingRevision === 1))
+    const next = tab.waitForResponse(`${path}kline?*`, { timeout: 5000 })
+    await tab.clock.fastForward(trends[0] + 61 * 1000 - await tab.evaluate(() => Date.now()))
+    await next
+    assert.equal(trends.length, 2)
+    assert.ok(trends[1] - trends[0] >= 60 * 1000)
+    assert.equal(network.filter(({ path, method }) => path.endsWith('/kline') && method === 'GET').length, 2)
+    assert.deepEqual(errors, [])
+  } finally {
+    // 假时钟作用在整个浏览器上下文: 只关标签页不复原, 后续用例页面的定时器会一起冻住;
+    // resume 只恢复定时器, 停在虚拟时间上, 还要把系统时间拨回墙钟
+    await tab.clock.setSystemTime(new Date()).catch(() => {})
+    await tab.clock.resume().catch(() => {})
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await tab.close()
+  }
+})
+
+test('暂停采集后悬浮盯盘停拍, 恢复后继续', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const epoch = 'fixture-pause'
+  const quotes = [], errors = []
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: epoch, snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 3 }, routes: [], providers: [] } }
+  tab.on('pageerror', e => errors.push(e.message))
+  try {
+    // 真时钟: 暂停开关在「更多」菜单里, 假时钟暂停后 React 提交与菜单开合都要靠推进虚拟时间, 交互链更脆
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, async handler => {
+      const at = Date.now()
+      quotes.push(at)
+      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last: '10.30', previousClose: '10.00' }
+      return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
+    })
+    await tab.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list' })), id)
+    await tab.goto(page.url())
+    // 面板默认不激活时夹具只渲染入口按钮: 暂停开关在面板顶栏里, 先把面板打开
+    const entry = tab.getByRole('button', { name: '打开股票' })
+    if (await entry.count()) await entry.click()
+    await tab.locator('.ssb-float-row-price').filter({ hasText: /10.30/ }).waitFor({ timeout: 5000 })
+    const first = quotes.length
+    assert.ok(first >= 1, '首拍已取数')
+    // 暂停后浮窗不应再发自动刷新: 面板暂停的语义是停掉全部自动采集
+    // 勾选后菜单仍开着: 再点「更多」只会把它关掉, 所以先确保菜单是展开态
+    const togglePause = async () => {
+      if (!(await tab.locator('.ssb-menu').count())) await tab.getByRole('button', { name: '更多操作' }).click()
+      await tab.locator('.ssb-menu .ssb-switch input').first().click()
+      await tab.keyboard.press('Escape')
+      await tab.locator('.ssb-menu').waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+    }
+    await togglePause()
+    await tab.getByText('自动采集已暂停', { exact: false }).waitFor({ timeout: 5000 })
+    // 在途的一拍可能在点暂停前已发出: 等它落地再取基线, 否则会假红
+    await tab.waitForTimeout(300)
+    const pausedAt = quotes.length
+    await tab.waitForTimeout(4 * 1000)
+    assert.equal(quotes.length, pausedAt, '暂停后浮窗停拍')
+    await togglePause()
+    await tab.getByText('自动采集已暂停', { exact: false }).waitFor({ state: 'detached', timeout: 5000 })
+    await tab.waitForTimeout(4 * 1000)
+    assert.ok(quotes.length > pausedAt, '恢复采集后浮窗继续取数')
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await tab.unroute(`${path}snapshot`).catch(() => {})
+    await tab.unroute(`${path}refresh`).catch(() => {})
+    await tab.close()
+  }
+})
+
+test('窗口缩小后悬浮盯盘收回视口, 放大回保存位置', async () => {
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600001'
+  // 十只标的让选择器足以长到改变卡片高度, 覆盖尺寸变化路径
+  const order = Array.from({ length: 10 }, (_, index) => `XSHG:equity:${600001 + index}`)
+  const items = Object.fromEntries(order.map((sid, index) => [sid, { id: sid, exchange: 'XSHG', code: sid.split(':').at(-1), officialName: `标的${index + 1}` }]))
+  // 落点在 1280×900 下合法(右/下各留 8px), 且离右边够近: 缩到 700×520 后原坐标必然越界。
+  // y 取 450 而不是更靠下, 让「放大回来」的断言不受卡片高度变化影响
+  const saved = { x: 980, y: 450 }
+  await page.route(`${base}snapshot`, async handler => {
+    const response = await handler.fetch()
+    const body = await response.json()
+    body.data.serverEpoch = 'fixture-resize'
+    body.data.routingRevision = 1
+    body.data.control.watchlist = { order, items }
+    body.data.quotes = { [id]: { health: 'ok', quote: { securityId: id, last: '10.00', previousClose: '9.90', receivedAt: Date.now(), sessionState: 'trading' } } }
+    await handler.fulfill({ response, json: body })
+  })
+  await page.route(`${base}refresh`, handler => handler.fulfill({ json: { ok: true, data: { quotes: {} } } }))
+  // 用户可见契约: 四边至少留 8px; 贴边的一侧必须正好是 8px, 不是"大于 8"
+  const MARGIN = 8
+  const placeOf = async float => {
+    const box = await float.boundingBox(), viewport = page.viewportSize()
+    const gaps = { left: box.x, top: box.y, right: viewport.width - box.x - box.width, bottom: viewport.height - box.y - box.height }
+    return { box, viewport, gaps, inside: Object.values(gaps).every(gap => gap >= MARGIN - 0.5) }
+  }
+  // 视口变化要等 React 提交落地: 后台标签页不跑 rAF, 用条件轮询而不是帧同步或固定 sleep
+  const until = async (float, check, label, timeout = 4000) => {
+    const deadline = Date.now() + timeout
+    let last
+    for (;;) {
+      last = await placeOf(float)
+      if (check(last)) return last
+      if (Date.now() > deadline) assert.fail(`等待超时: ${label} (${JSON.stringify(last)})`)
+      await page.waitForTimeout(50)
+    }
+  }
+  try {
+    await page.bringToFront()
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.evaluate(([sid, at]) => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, mode: 'list', ids: [sid], x: at.x, y: at.y })), [id, saved])
+    await page.reload()
+    const float = page.getByRole('complementary', { name: '悬浮盯盘' })
+    await float.waitFor()
+    // 快照到达前浮窗只有空态: 先等已勾选的行渲染出来, 否则序列器还没把自选交给浮窗
+    await float.locator('.ssb-float-row').first().waitFor()
+    const placed = await until(float, place => Math.round(place.box.x) === saved.x && Math.round(place.box.y) === saved.y, '大视口按保存坐标放置')
+    assert.deepEqual([Math.round(placed.box.x), Math.round(placed.box.y)], [saved.x, saved.y], '大视口按保存坐标放置')
+    await page.setViewportSize({ width: 700, height: 520 })
+    const shrunk = await until(float, place => place.inside, '缩小后收回视口')
+    assert.ok(shrunk.inside, `缩小后整张卡仍在视口内: ${JSON.stringify(shrunk)}`)
+    assert.ok(Math.abs(shrunk.gaps.right - MARGIN) <= 1, `右侧边距正好 8px: ${shrunk.gaps.right}`)
+    await float.getByRole('button', { name: '选择观测目标' }).click()
+    await float.getByText('跟随自选页手动排序', { exact: true }).waitFor()
+    const grown = await until(float, place => place.inside, '卡片长高后仍收在视口内')
+    assert.ok(grown.inside, `卡片长高后仍收在视口内: ${JSON.stringify(grown)}`)
+    await float.getByRole('button', { name: '完成选择' }).click()
+    await page.setViewportSize({ width: 1280, height: 900 })
+    const restored = await until(float, place => Math.round(place.box.x) === saved.x && Math.round(place.box.y) === saved.y, '放大后回到保存位置')
+    assert.deepEqual([Math.round(restored.box.x), Math.round(restored.box.y)], [saved.x, saved.y], '放大后回到保存位置, 尺寸变化不改写偏好')
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).x), saved.x, '保存的坐标不被渲染侧夹取覆盖')
+    assert.deepEqual(errors, [], 'resize/RO 期间不得有页面异常')
+  } finally {
+    await page.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await page.unroute(`${base}snapshot`)
+    await page.unroute(`${base}refresh`)
+    await page.setViewportSize({ width: 1280, height: 900 })
+  }
+})
+
+// 提交计数: 面板与浮窗是两个 React root, 借 devtools hook 数每个 root 的提交次数。
+// 趋势落点只该让浮窗重渲染; 面板跟着重渲染说明还在借 patch({}) 伪造刷新。
+async function countCommits(tab) {
+  await tab.addInitScript(() => {
+    window.__commits = {}
+    const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = window.__REACT_DEVTOOLS_GLOBAL_HOOK__ || { renderers: new Map(), supportsFiber: true, inject() { return 1 }, onCommitFiberRoot() {}, onCommitFiberUnmount() {} }
+    hook.onCommitFiberRoot = (id, root) => {
+      const container = root.containerInfo
+      const key = container?.id || container?.className || 'unknown'
+      window.__commits[key] = (window.__commits[key] || 0) + 1
+    }
+  })
+}
+
+test('浮窗更新不牵动面板重渲染', async () => {
+  const tab = await context.newPage()
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const epoch = 'fixture-commit'
+  const errors = []
+  tab.on('pageerror', e => errors.push(e.message))
+  await countCommits(tab)
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  // 面板档位放到观测窗口外: 观测期内的提交只可能来自浮窗自己
+  const snapshot = { serverEpoch: epoch, snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 3600, floatRefreshSeconds: 3 }, routes: [], providers: [] } }
+  let polls = 0
+  try {
+    await tab.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${base}kline?*`, handler => {
+      const at = Math.floor(Date.now() / 1000)
+      const candles = Array.from({ length: 30 }, (_, i) => ({ at: at - (30 - i) * 60, time: `10:${String(i).padStart(2, '0')}`, open: 10, high: 10.1, low: 9.9, close: 10 }))
+      return handler.fulfill({ json: { ok: true, data: { securityId: id, serverEpoch: epoch, routingRevision: 1, sessionDate: new Date().toISOString().slice(0, 10), preClose: 10, fetchedAt: Date.now(), complete: true, candles } } })
+    })
+    await tab.route(`${base}refresh`, async handler => {
+      // 每次报价都换价: 浮窗每拍必有状态变化, 提交数才是可判定的
+      polls += 1
+      const at = Date.now(), last = polls % 2 ? '10.30' : '10.40'
+      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last, previousClose: '10.00' }
+      return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
+    })
+    await tab.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'kline', securityId: sid })), id)
+    await tab.goto(page.url())
+    const entry = tab.getByRole('button', { name: '打开股票' })
+    if (await entry.count()) await entry.click()
+    const float = tab.getByRole('complementary', { name: '悬浮盯盘' })
+    await float.waitFor()
+    // SVG 折线没有布局盒子, 只等它挂上 DOM
+    await float.locator('.ssb-float-line').first().waitFor({ state: 'attached', timeout: 10000 })
+    await tab.waitForTimeout(500)
+    const baseline = await tab.evaluate(() => ({ ...window.__commits }))
+    assert.ok((baseline['app'] || 0) > 0, '面板 root 容器键必须真的在计数, 否则断言会空转')
+    // 两拍报价窗口: 浮窗每次落值都要提交, 面板一次都不该提交
+    await tab.waitForTimeout(5 * 1000)
+    const after = await tab.evaluate(() => ({ ...window.__commits }))
+    assert.ok(polls >= 2, '观测窗口内必须真的取过报价')
+    assert.equal((after['app'] || 0) - (baseline['app'] || 0), 0, '浮窗更新不得触发面板 root 提交')
+    assert.ok((after['ssb-float-root'] || 0) > (baseline['ssb-float-root'] || 0), '浮窗必须持续更新')
+    assert.equal(await float.locator('.ssb-float-line').count(), 1, '折线仍在')
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    for (const path of [`${base}snapshot`, `${base}kline?*`, `${base}refresh`]) await tab.unroute(path).catch(() => {})
+    await tab.close()
+  }
+})
+
+test('标记保存失败时保留草稿并在原处报错', async () => {
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai', marks: [] }
+  const snapshot = { serverEpoch: 'fixture-marks', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15 }, routes: [], providers: [] } }
+  const errors = []
+  page.on('pageerror', e => errors.push(e.message))
+  try {
+    await page.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await page.route(`${base}watchlist`, handler => handler.fulfill({ status: 500, json: { ok: false, error: { code: 'STORAGE_WRITE_FAILED', message: '写入失败' } } }))
+    await page.reload()
+    await page.locator('.ssb-row').first().click()
+    const form = page.locator('.ssb-overlay .ssb-inline-form').first()
+    await form.locator('.ssb-input-num').fill('1428')
+    await form.getByRole('button', { name: '添加标记' }).click()
+    // 就地提示: 顶部横幅在抽屉之下, 用户看不到
+    const markError = page.locator('.ssb-overlay .ssb-form-error').first()
+    await markError.waitFor({ timeout: 5000 })
+    assert.equal(await form.locator('.ssb-input-num').inputValue(), '1428', '失败必须保留草稿')
+    assert.match(await markError.innerText(), /写入失败|标记保存失败/)
+    // 成功路径必须回到干净状态: 草稿清空, 错误消失
+    // 成功路径: 夹具的真实存储版本与桩快照不同代, 会撞 409, 这里直接给成功响应
+    await page.unroute(`${base}watchlist`)
+    await page.route(`${base}watchlist`, handler => handler.fulfill({ json: { ok: true, data: { revision: 2, unchanged: false } } }))
+    await form.getByRole('button', { name: '添加标记' }).click()
+    await page.waitForFunction(() => document.querySelector('.ssb-overlay .ssb-inline-form .ssb-input-num')?.value === '', null, { timeout: 5000 })
+    assert.equal(await page.locator('.ssb-overlay .ssb-form-error').count(), 0, '成功后错误提示必须消失')
+    // 抽屉里的图表要宿主内置组件, 夹具没有: 只断言与标记无关的异常为零
+    assert.deepEqual(errors.filter(message => !/Unexpected token|图表/.test(message)), [])
+  } finally {
+    await page.unroute(`${base}snapshot`).catch(() => {})
+    await page.unroute(`${base}watchlist`).catch(() => {})
+    await page.reload()
+  }
+})
+
+test('搜索候选预览是按钮: 键盘聚焦后 Enter 进详情', async () => {
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', currency: 'CNY', priceScale: 2, timezone: 'Asia/Shanghai' }
+  // 搜索结果按快照里的路由版本判新旧: 版本对不上客户端会整批丢弃
+  let routingRevision = 0
+  try {
+    await page.route(`${base}snapshot`, async handler => {
+      const response = await handler.fetch(), body = await response.json()
+      routingRevision = body.data.routingRevision
+      await handler.fulfill({ response, json: body })
+    })
+    await page.route(`${base}search*`, handler => handler.fulfill({ json: { ok: true, data: { items: [item], catalogs: [], routingRevision } } }))
+    await page.route(`${base}refresh`, handler => handler.fulfill({ json: { ok: true, data: { quotes: {} } } }))
+    await page.getByRole('button', { name: '搜索' }).first().click()
+    const input = page.locator('.ssb-search-input, input[type="search"]').first()
+    await input.fill('茅台')
+    const peek = page.locator('.ssb-peek').first()
+    await peek.waitFor({ timeout: 5000 })
+    // 元素类型必须是按钮: span + role=button 能进 tab 序但 Enter/Space 什么都不会发生
+    assert.equal(await peek.evaluate(node => node.tagName), 'BUTTON', '预览必须是真按钮')
+    await peek.focus()
+    await page.keyboard.press('Enter')
+    await page.locator('.ssb-overlay').waitFor({ timeout: 5000 })
+    assert.match(await page.locator('.ssb-overlay').innerText(), /茅台/)
+  } finally {
+    for (const path of [`${base}search*`, `${base}refresh`, `${base}snapshot`]) await page.unroute(path).catch(() => {})
+    await page.keyboard.press('Escape').catch(() => {})
+  }
+})
+
+test('页面缩放后悬浮盯盘按视觉尺寸收回视口', async () => {
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600001'
+  const item = { id, exchange: 'XSHG', code: '600001', officialName: '标的1' }
+  const saved = { x: 980, y: 450 }
+  const MARGIN = 8
+  // 独占标签页: 上一个用例会在共享页面上留路由与缩放状态
+  const tab = await context.newPage()
+  const errors = []
+  tab.on('pageerror', e => errors.push(e.message))
+  await tab.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: { serverEpoch: 'fixture-zoom', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15 }, routes: [], providers: [] } } } }))
+  await tab.route(`${base}refresh`, handler => handler.fulfill({ json: { ok: true, data: { quotes: {} } } }))
+  const placeOf = async float => {
+    const box = await float.boundingBox()
+    const viewport = await tab.evaluate(() => ({ width: document.documentElement.clientWidth, height: document.documentElement.clientHeight }))
+    return { box, viewport, right: viewport.width - box.x - box.width, bottom: viewport.height - box.y - box.height }
+  }
+  const until = async (float, check, label, timeout = 5000) => {
+    const deadline = Date.now() + timeout
+    for (;;) {
+      const place = await placeOf(float)
+      if (check(place)) return place
+      if (Date.now() > deadline) assert.fail(`等待超时: ${label} (${JSON.stringify(place)})`)
+      await tab.waitForTimeout(50)
+    }
+  }
+  try {
+    await tab.bringToFront()
+    await tab.setViewportSize({ width: 1280, height: 900 })
+    // 新标签页初始是 opaque origin, 先落到夹具页才能写 localStorage
+    await tab.goto(page.url())
+    await tab.evaluate(([sid, at]) => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, mode: 'list', ids: [sid], x: at.x, y: at.y })), [id, saved])
+    await tab.reload()
+    const float = tab.getByRole('complementary', { name: '悬浮盯盘' })
+    await float.waitFor()
+    await float.locator('.ssb-float-row').first().waitFor()
+    // 缩放不改布局视口, 只放大视觉尺寸: 保存坐标按布局 px 计, 缩放后必然越界
+    await tab.evaluate(() => { document.documentElement.style.zoom = '1.25' })
+    const zoomed = await until(float, place => place.right >= MARGIN * 1.25 - 1 && place.bottom >= MARGIN * 1.25 - 1 && place.box.x >= MARGIN * 1.25 - 1, '缩放后收回视口')
+    assert.ok(zoomed.box.y >= 0, '卡片不得移出顶部')
+    assert.ok(zoomed.right <= MARGIN * 1.25 + 2, '贴边即可, 不能过度收缩')
+    assert.equal(await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).x), saved.x, '夹取不改写保存坐标')
+    // 缩放页里拖动: 指针给的是视觉位移, 偏好存布局坐标, 两者换算错了会跳位并把错坐标写盘
+    // 缩放页里拖动: 指针给的是视觉位移, 偏好存布局坐标, 两者换算错了会跳位并把错坐标写盘。
+    // 卡片此刻贴在右边距上, 只能往左拖
+    const before = await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).x)
+    // 抓手必须落在标题条上: 卡片 padding 区不参与拖动
+    const head = await float.locator('.ssb-float-head').boundingBox()
+    const grabX = head.x + head.width * 0.5, grabY = head.y + head.height / 2
+    await tab.mouse.move(grabX, grabY)
+    await tab.mouse.down()
+    await tab.mouse.move(grabX - 40, grabY, { steps: 4 })
+    await tab.mouse.up()
+    await tab.waitForTimeout(100)
+    const after = await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).x)
+    const moved = await float.boundingBox()
+    // 拖动必须跟手: 旧实现把视觉位移当布局量, 在缩放页里被夹回原地, 一步都不动
+    assert.ok(Math.abs(moved.x - zoomed.box.x + 40) <= 2, `拖动跟手, 实际 ${moved.x - zoomed.box.x}`)
+    // 落盘的是布局坐标: 视觉左缘 / 缩放比
+    assert.ok(Math.abs(after - moved.x / 1.25) <= 2, `落盘坐标必须是布局量, 实际 ${after}`)
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => { document.documentElement.style.zoom = ''; localStorage.removeItem('ssb-floating') }).catch(() => {})
+    await tab.close()
+  }
 })

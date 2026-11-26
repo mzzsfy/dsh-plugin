@@ -72,6 +72,8 @@ test('P3:设置项全部自带中文说明,logKeepPerJob 默认取常量不再�
   assert.equal(schema.dict.logKeepPerJob.meta.default, mod.DEFAULT_LOG_KEEP_PER_JOB)
   assert.equal(schema.dict.tickSeconds.meta.default, DEFAULT_TICK_MS / 1000)
   assert.equal(schema.dict.maxConcurrent.meta.default, DEFAULT_MAX_CONCURRENT)
+  // Then 模型工具默认关闭(追加/覆盖两种模式都需用户显式开启)
+  assert.equal(schema.dict.toolsAppend.meta.default, false)
 })
 
 test('index:apply 注册 prefix 路由且请求走通(列表接口)', async () => {
@@ -140,7 +142,7 @@ test('index:写路由接线 withRouteGate——无 JSON content-type 的 POST �
 })
 
 // 装配桩:webServer + settings + timer + 会话服务,记录注册与 interval 形态
-function makeFullCtx({ timerAvailable = true } = {}) {
+function makeFullCtx({ timerAvailable = true, overlay = null } = {}) {
   const routes = new Map()
   const registered = []
   resetBusStub()
@@ -172,12 +174,16 @@ function makeFullCtx({ timerAvailable = true } = {}) {
     },
   }
   const intervals = []
+  const toolDefs = []
+  // 覆盖模式的 apply 级接线:官方定义表 + 受影响 agent + 事件回调登记
+  const overlayAgents = overlay ? [{}] : []
+  const toolEvents = new Map()
   const ctx = {
     effect(fn) { fn() },
     get(name) {
       if (name === 'settings') return settingsService
       if (name === 'sessionController') return sessionController
-      if (name === 'agents') return { get: (id) => sessions.get(id) }
+      if (name === 'agents') return { get: (id) => sessions.get(id), list: () => overlayAgents }
       if (name === 'workspaceRegistry') return { archivedSessionIds: [] }
       if (name === 'agentPresets') return { defaultId: '', list: async () => [] }
       if (name === 'sessionQuery') {
@@ -204,6 +210,26 @@ function makeFullCtx({ timerAvailable = true } = {}) {
       if (deps[0] === 'settings') {
         fn({ settings: settingsService })
       }
+      if (deps.length === 1 && deps[0] === 'tools') {
+        const tools = {
+          register(definition) {
+            toolDefs.push(definition)
+            return () => {
+              const index = toolDefs.indexOf(definition)
+              if (index >= 0) toolDefs.splice(index, 1)
+            }
+          },
+          ...overlay === null ? {} : { get: (name) => overlay.get(name) },
+        }
+        fn({
+          tools,
+          get: (name) => (name === 'tools' ? tools : undefined),
+          on(event, handler) {
+            toolEvents.set(event, handler)
+            return () => toolEvents.delete(event)
+          },
+        })
+      }
     },
     webServer: {
       register(route) {
@@ -212,7 +238,7 @@ function makeFullCtx({ timerAvailable = true } = {}) {
       },
     },
   }
-  return { ctx, routes, registered, intervals, settingsService, sessions, published }
+  return { ctx, routes, registered, intervals, settingsService, sessions, published, toolDefs, toolEvents, overlayAgents }
 }
 
 test('index:inject 声明 webServer(sessionController 不进 inject,旧宿主不 pending)', async () => {
@@ -331,6 +357,73 @@ test('index:tickSeconds 设置变更经 watch 重建 interval', async () => {
   watchFn()
   // Then interval 重建
   assert.equal(intervals.length, 2)
+})
+
+test('index:toolsOverlay 开关在真实装配下包装并恢复官方定义', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'cron-board-idx-overlay-'))
+  t.after(async () => {
+    process.env.DSH_CRON_BOARD_DATA_DIR = isolatedDataDir
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  })
+  process.env.DSH_CRON_BOARD_DATA_DIR = dir
+  const titles = {
+    schedule_create: 'Create a scheduled task',
+    schedule_list: 'List scheduled tasks',
+    schedule_view: 'View one scheduled task',
+    schedule_edit: 'Update, pause, resume, or delete one scheduled task',
+  }
+  const overlay = new Map()
+  for (const [name, title] of Object.entries(titles)) {
+    overlay.set(name, {
+      name,
+      description: title + '.',
+      parameters: { type: 'object', properties: {} },
+      output: { schema: { type: 'object', additionalProperties: true, properties: {} }, render: () => [] },
+      presentCall: () => ({}),
+      execute: async () => ({ id: 'official' }),
+    })
+  }
+  let watchFn = null
+  const base = makeFullCtx({ overlay })
+  base.settingsService.register = () => ({ get: () => ({ toolsOverlay: base.settingsService.get().toolsOverlay === true }), watch(fn) { watchFn = fn } })
+  base.settingsService.get = () => ({ toolsOverlay: false })
+  apply(base.ctx)
+  const original = new Map([...overlay].map(([name, definition]) => [name, definition.execute]))
+  assert.deepEqual([...overlay.values()].map((definition) => definition.execute === original.get(definition.name)), [true, true, true, true])
+  // When 打开开关并触发设置变更
+  base.settingsService.get = () => ({ toolsOverlay: true })
+  watchFn()
+  // Then 官方定义的执行入口被包装但仍可调用
+  for (const definition of overlay.values()) assert.notEqual(definition.execute, original.get(definition.name))
+  assert.deepEqual(await overlay.get('schedule_create').execute({}, { agent: base.overlayAgents[0] }), { id: 'official' })
+  // When 关闭开关
+  base.settingsService.get = () => ({ toolsOverlay: false })
+  watchFn()
+  // Then 全部恢复原执行入口
+  for (const definition of overlay.values()) assert.equal(definition.execute, original.get(definition.name))
+})
+
+test('index:toolsAppend 开关控制看板工具注册与撤销', async () => {
+  // Given 设置开关打开(legacy settings 形态,watch 回调可触发)
+  let watchFn = null
+  const base = makeFullCtx()
+  base.settingsService.get = () => ({ toolsAppend: true })
+  base.settingsService.register = () => ({ get: () => ({ toolsAppend: true }), watch(fn) { watchFn = fn } })
+  apply(base.ctx)
+  // Then 四个看板工具全部注册
+  assert.deepEqual(base.toolDefs.map((definition) => definition.name).sort(), [
+    'cron_board_create', 'cron_board_edit', 'cron_board_list', 'cron_board_view',
+  ])
+  // When 关闭开关并触发设置变更
+  base.settingsService.get = () => ({ toolsAppend: false })
+  watchFn()
+  // Then 全部撤销,不留残留
+  assert.equal(base.toolDefs.length, 0)
+  // When 再次打开
+  base.settingsService.get = () => ({ toolsAppend: true })
+  watchFn()
+  // Then 重新挂载且不重复
+  assert.equal(base.toolDefs.length, 4)
 })
 
 test('index:写路由成功受理即发布总线变更,失败不发布', async () => {
@@ -460,6 +553,7 @@ function makeRc17Ctx({ configStore = {}, configEditorAvailable = true, configure
   const effects = []
   const listeners = new Map()
   const intervals = []
+  const toolDefs = []
   const ctx = {
     calls,
     fiber: { entry: { options: { id: 'cron-board', name: '@mzzsfy/dsh-cron-board' } } },

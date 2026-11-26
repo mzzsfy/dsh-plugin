@@ -8,11 +8,26 @@ window.__ModuleLoader__.load({
     const MAX_FALLBACKS = 3
     // K线结果的归属键: 拉取、校验、灌图三处必须用同一个拼法, 否则校验形同虚设
     function klineKeyOf(securityId, period) { return `${securityId}|${period}` }
+    const KLINE_HISTORY_LIMIT = 1000, KLINE_INITIAL_BARS = 120, TREND_LIMIT = 250
     // 灌图计划: 空壳只清屏且不记 key(空数据上 fitContent 是 no-op, 记了就再也不会铺满);
     // 首次看到某个 key 才重置视口, 同一 key 下刷新保留用户缩放
     function klineShipPlan(shippedKey, key, hasData) {
       if (!hasData) return { fit: false, next: shippedKey }
       return { fit: shippedKey !== key, next: key }
+    }
+    // 首屏只铺最近一段, 更早的历史靠向右拖出来; 分时不限, 全天一根不少
+    function klineViewportOf({ total, period, bars = KLINE_INITIAL_BARS }) {
+      return period === 'trend' || total <= bars ? null : { from: total - bars, to: total - 1 }
+    }
+    function applyKlineViewport(scale, { total, period }) {
+      const view = klineViewportOf({ total, period })
+      if (view) scale.setVisibleLogicalRange(view)
+      else scale.fitContent()
+      return view
+    }
+    // 右边界由最新一根封住: 否则拖动能滚进一片没有数据的未来; 最新一根贴边, 不留空白右距
+    function chartOptions(theme, LWC = window.LightweightCharts) {
+      return { layout: { background: { color: theme.background }, textColor: theme.textColor }, crosshair: { mode: LWC.CrosshairMode.Normal }, timeScale: { timeVisible: false, borderColor: theme.gridLine, rightOffset: 0, fixRightEdge: true }, rightPriceScale: { borderColor: theme.gridLine }, grid: { vertLines: { color: theme.gridLine }, horzLines: { color: theme.gridLine } }, autoSize: true }
     }
     // 分组 tab 的保留键: 标签名来自用户输入且只校验长度, 用不可见前缀保证不会与真实标签撞键
     const ALL_TAB_KEY = '\u0000all', REST_TAB_KEY = '\u0000rest', TAG_PREFIX = 'tag:', WATCHLIST_PANEL_ID = 'ssb-watchlist-panel'
@@ -96,6 +111,9 @@ window.__ModuleLoader__.load({
       if (Math.abs(amount) >= 1e4) return `${(amount / 1e4).toFixed(0)}万`
       return amount.toFixed(0)
     }
+    // 量比是纯倍率(来源已给 0.86 这种值), 换手率是百分数原值(0.12 表示 0.12%)
+    const ratioText = value => value == null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value).toFixed(2)
+    const percentText = value => ratioText(value) == null ? null : `${ratioText(value)}%`
     // 一键全能力自举: 启用实例的适配器能力声明(capabilities×markets)是唯一事实源, 缺什么补什么
     const CAP_ORDER = ['quotes', 'kline', 'trend', 'catalog', 'search', 'calendar']
     const bootstrapRoutes = ({ adapters, providers, routes }) => {
@@ -135,11 +153,13 @@ window.__ModuleLoader__.load({
     const REQUEST_TIMEOUT_MESSAGE = '请求超时，请重试'
     // 页面重置/换代主动中止在飞请求不是故障: 用可识别的取消错误代替英文 AbortError
     const REQUEST_CANCELLED_MESSAGE = '请求已取消，请重试'
-    const REQUEST_TIMEOUT_MS = 11 * 1000, PROVIDER_CHECK_TIMEOUT_MS = 61 * 1000, CATALOG_SYNC_TIMEOUT_MS = 121 * 1000
+    const ROUTE_TIMEOUT_FALLBACK_MS = 10 * 1000, ROUTE_TIMEOUT_SLACK_MS = 1 * 1000, PROVIDER_CHECK_TIMEOUT_MS = 61 * 1000, CATALOG_SYNC_TIMEOUT_MS = 121 * 1000
     function createPageRuntime({ layout, bus, tools, document: doc = document, fetch: request = fetch }) {
       let disposed = false, generation = 0, demandGeneration = 0, pageId = crypto.randomUUID(), timer, heartbeat, undoTimer, browseTimer, queryGeneration = 0, querying, composing = false
       const subscribers = new Set(), retiredEpochs = new Set(), requests = new Set()
-      let state = { view: { view: 'list', query: '', selectedId: null, detailId: null, sort: 'manual', focusId: null, keyboardNavigating: false, frozenOrder: null, settingsDraft: null, scrollTop: 0, menuId: null, alias: '', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, notice: '', browsePeek: {} }, data: null, paused: false, error: '', errorCode: '', errorKey: '', dataError: '', busy: {}, candidates: [], composing: false, undo: null, peekQuotes: {} }
+      // 表格滚动位置只用于重挂载后恢复, 不进响应式 state: 滚动每帧写 state 会把整面板重渲染一遍
+      let scrollTop = 0
+      let state = { view: { view: 'list', query: '', selectedId: null, detailId: null, sort: 'manual', focusId: null, keyboardNavigating: false, frozenOrder: null, settingsDraft: null, alias: '', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, notice: '', browsePeek: {} }, data: null, paused: false, error: '', errorCode: '', errorKey: '', dataError: '', busy: {}, candidates: [], composing: false, undo: null, peekQuotes: {} }
       function emit() { for (const fn of subscribers) fn() }
       function patch(next) { if (!disposed) { state = { ...state, ...next }; emit() } }
       // 操作错误按产生它的动作记账: 只有同名动作重试或用户关闭才清; 数据面快照刷新不清
@@ -176,7 +196,9 @@ window.__ModuleLoader__.load({
         const controller = new AbortController(); requests.add(controller)
         const abort = () => controller.abort(); signal?.addEventListener('abort', abort, { once: true })
         let timedOut = false
-        const timeoutMs = path === '/provider-check' ? PROVIDER_CHECK_TIMEOUT_MS : path === '/catalog-sync' ? CATALOG_SYNC_TIMEOUT_MS : REQUEST_TIMEOUT_MS
+        // 普通路由的时限跟着服务端算出的预算走: 客户端先超时会把服务端还能等到的结果白白丢掉
+        const routeBudget = state.data?.timeouts?.route
+        const timeoutMs = path === '/provider-check' ? PROVIDER_CHECK_TIMEOUT_MS : path === '/catalog-sync' ? CATALOG_SYNC_TIMEOUT_MS : (Number.isFinite(routeBudget) ? routeBudget : ROUTE_TIMEOUT_FALLBACK_MS) + ROUTE_TIMEOUT_SLACK_MS
         const timeoutError = () => Object.assign(new Error(REQUEST_TIMEOUT_MESSAGE), { code: 'TIMEOUT' })
         const cancelledError = () => Object.assign(new Error(REQUEST_CANCELLED_MESSAGE), { code: 'CANCELLED', cancelled: true })
         const timeout = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
@@ -202,12 +224,22 @@ window.__ModuleLoader__.load({
           return result.data
         } finally { clearTimeout(timeout); requests.delete(controller); signal?.removeEventListener('abort', abort) }
       }
-      const refresher = tools.createSnapshotRefresh(async () => {
+      let snapshotFlight
+      function loadPageSnapshot() {
         const gen = generation
-        try { const data = await api('/snapshot'); if (gen === generation) applySnapshot(data) }
-        // 数据面错误独立记账: 下一次快照成功即自愈, 不与用户操作的错误横幅互相清除
-        catch (e) { if (!disposed && gen === generation && !e.cancelled) patch({ dataError: e.message }) }
-      })
+        if (snapshotFlight?.gen === gen) return snapshotFlight.pending
+        const pending = api('/snapshot').then(data => {
+          if (gen === generation) applySnapshot(data)
+        }).catch(error => {
+          // 快照的读取错误与用户操作的错误横幅分别记账。
+          if (!disposed && gen === generation && !error.cancelled) patch({ dataError: error.message })
+        }).finally(() => {
+          if (snapshotFlight?.pending === pending) snapshotFlight = null
+        })
+        snapshotFlight = { gen, pending }
+        return pending
+      }
+      const refresher = tools.createSnapshotRefresh(loadPageSnapshot)
       // 采集只跟随真正可见的内容: 详情抽屉(可能从浏览/搜索打开)要采集; 设置弹窗压住列表时停止;
       // 浏览/搜索主视图停止, 不能只看 view.view(list 在设置页仍不变)
       function wanted() {
@@ -292,9 +324,169 @@ window.__ModuleLoader__.load({
         const delayTimer = setTimeout(() => { klineRetryTimers.delete(delayTimer); resolve() }, ms)
         klineRetryTimers.set(delayTimer, resolve)
       })
+      // 趋势数据活在闭包里, 不在 state 里: 借 patch({}) 伪造"state 变了"会把整个面板重渲染一遍,
+      // 而真正需要更新的是浮窗折线与详情分时, 所以给它一条独立订阅通道
+      const trendListeners = new Set()
+      let trendRevision = 0
+      const bumpTrend = () => { if (disposed) return; trendRevision += 1; for (const fn of [...trendListeners]) fn() }
+      const trends = new Map()
+      function trendRouteEpoch(securityId) {
+        const [market, instrument] = (securityId || '').split(':')
+        const route = state.data?.control?.routes?.find(r => r.capability === 'trend' && r.market === market && r.instrument === instrument)
+        return state.data?.routeSelections?.[route?.id]?.routeEpoch
+      }
+      function trendContext(securityId) { return JSON.stringify([state.data?.serverEpoch, state.data?.routingRevision, trendRouteEpoch(securityId)]) }
+      function getTrend(securityId) {
+        const entry = trends.get(securityId)
+        return entry?.context === trendContext(securityId) ? entry.view : undefined
+      }
+      function trendDelay(securityId) { return Math.max(0, (trends.get(securityId)?.nextAt ?? 0) - Date.now()) }
+      function updateTrendQuote(securityId, timezone, quoteEntry) {
+        const entry = trends.get(securityId), real = entry?.real, quote = quoteEntry?.quote
+        if (!real?.sessionDate || entry.context !== trendContext(securityId)) return
+        // 报价的 routeEpoch 属于行情路由, 分时的 routeEpoch 属于分时路由: 不是同一维度, 不能直接比较
+        if (quoteEntry?.health !== 'ok' || quote?.securityId !== securityId || quote.routingRevision !== real.routingRevision || quote.timestampKind !== 'trade' || quote.sessionState !== 'trading') return
+        const now = Date.now(), at = timestampOf(quote.quoteAt), receivedAt = timestampOf(quote.receivedAt), close = finiteOr(quote.last)
+        if (!(close > 0 && Number.isFinite(close)) || at == null || receivedAt == null || at > receivedAt || receivedAt > now || now - at >= MINUTE_MS || now - receivedAt >= MINUTE_MS) return
+        const timeZone = timezone || 'Asia/Shanghai'
+        const day = new Intl.DateTimeFormat('en-CA', { timeZone })
+        if (day.format(now) !== real.sessionDate || day.format(at) !== real.sessionDate) return
+        const realAt = timestampOf(real.candles.at(-1)?.at)
+        if (realAt == null || at <= realAt || at <= (entry.lastQuoteAt ?? 0)) return
+        if (!addTrendPoint(entry, at, close)) return
+        entry.lastQuoteAt = at
+        entry.view = { ...entry.view, candles: displayTrendCandles(entry) }
+        bumpTrend()
+      }
+      function addTrendPoint(entry, at, close) {
+        const minute = trendMinute(at)
+        const held = entry.tail.get(minute)
+        if (held && held.at >= at / 1000) return false
+        entry.tail.set(minute, trendPricePoint(at, close))
+        return true
+      }
+      function displayTrendCandles(entry) {
+        const candles = entry.real.candles.slice()
+        const last = candles.at(-1)
+        for (const [minute, point] of [...entry.tail].sort(([a], [b]) => a - b)) {
+          if (last && minute === trendMinute(timestampOf(last.at))) candles[candles.length - 1] = { ...last, at: point.at, close: point.close }
+          else candles.push(point)
+        }
+        return candles
+      }
+      function loadTrend(securityId) {
+        if (!securityId || disposed || !state.data || doc.visibilityState === 'hidden') return Promise.resolve(getTrend(securityId))
+        const entry = trends.get(securityId) || { nextAt: 0, view: null }
+        const context = trendContext(securityId), gen = generation
+        if (entry.context !== context) {
+          entry.real = null
+          entry.view = null
+          // 换源/换代就是新的窗口: 不让上一轮的等待把第一次取数挡在门外
+          entry.nextAt = 0
+          entry.context = context
+          // 旧上下文在飞的请求作废: 它的结果和收尾都不能写回新上下文
+          entry.pending = null
+          entry.pendingToken = null
+        } else if (entry.pending) return entry.pending
+        if (trendDelay(securityId)) return Promise.resolve(getTrend(securityId))
+        const { serverEpoch, routingRevision } = state.data
+        const sameGeneration = () => !disposed && gen === generation && serverEpoch === state.data?.serverEpoch && routingRevision === state.data?.routingRevision
+        const token = Symbol()
+        const isCurrent = () => sameGeneration() && entry.pendingToken === token
+        entry.view = entry.view ? { ...entry.view, loading: !entry.view.candles?.length } : { loading: true }
+        trends.set(securityId, entry)
+        entry.pendingToken = token
+        entry.pending = api(`/kline?${new URLSearchParams({ securityId, period: 'trend', limit: String(TREND_LIMIT) })}`)
+          .then(async result => {
+            if (!isCurrent() || result.serverEpoch !== serverEpoch || result.routingRevision !== routingRevision) return
+            const currentEpoch = trendRouteEpoch(securityId)
+            // 同轮故障切换可能先返回分时，再发布新路由快照。
+            if (currentEpoch != null && result.routeEpoch > currentEpoch) {
+              const alreadyReading = snapshotFlight?.gen === gen
+              await loadPageSnapshot()
+              if (alreadyReading && sameGeneration() && trendRouteEpoch(securityId) < result.routeEpoch) await loadPageSnapshot()
+            }
+            // 等待快照期间可能已经换源并启动了新请求: 旧请求不得再碰 entry
+            if (!isCurrent()) return
+            const confirmedEpoch = trendRouteEpoch(securityId)
+            if (confirmedEpoch != null && result.routeEpoch !== confirmedEpoch) {
+              if (isCurrent()) throw new Error('行情来源已变化，请等待校准')
+              return
+            }
+            const confirmedContext = trendContext(securityId)
+            if (entry.context !== confirmedContext) {
+              entry.context = confirmedContext
+              entry.real = null
+              entry.view = null
+            }
+            const appended = result.offline?.appended || 0
+            const candles = sanitizeCandles(appended ? result.candles.slice(0, -appended) : result.candles)
+            const previous = entry.real, lastAt = timestampOf(candles.at(-1)?.at)
+            const previousAt = timestampOf(previous?.candles.at(-1)?.at)
+            if (previous?.candles.length && (!candles.length || !result.sessionDate || result.sessionDate < previous.sessionDate || (lastAt != null && previousAt != null && lastAt < previousAt))) {
+              entry.view = { ...entry.view, loading: false, error: result.offline?.reason || '分时未返回更新数据', errorCode: '' }
+              return
+            }
+            if (!previous || previous.sessionDate !== result.sessionDate) {
+              entry.tail = new Map()
+              entry.lastQuoteAt = null
+            }
+            if (!previous?.candles.length || !result.offline || previous.sessionDate !== result.sessionDate || lastAt > previousAt) {
+              const last = candles.at(-1), previousLast = previous?.candles.at(-1)
+              const coversLast = last && (!previousLast || ['at', 'open', 'high', 'low', 'close', 'volume', 'avg'].some(key => last[key] !== previousLast[key]))
+              entry.real = { ...result, candles }
+              for (const minute of entry.tail.keys()) {
+                if (minute < trendMinute(lastAt) || (coversLast && minute === trendMinute(lastAt))) entry.tail.delete(minute)
+              }
+            }
+            if (appended && entry.real.candles.length && lastAt != null) {
+              for (const point of result.candles.slice(-appended)) {
+                const at = timestampOf(point.at), close = finiteOr(point.close)
+                if (at == null || trendMinute(at) <= trendMinute(lastAt) || !Number.isFinite(close) || close <= 0) continue
+                addTrendPoint(entry, at, close)
+              }
+            }
+            const display = displayTrendCandles(entry)
+            const offline = result.offline ? { ...result.offline, appended: display.length - entry.real.candles.length } : undefined
+            entry.view = { ...entry.real, candles: display, offline, loading: false, error: offline?.reason || '', errorCode: '' }
+          }).catch(error => {
+            if (!isCurrent()) return
+            entry.nextAt = Math.max(entry.nextAt, Date.now() + (error.retryAfterMs || 0))
+            entry.view = { ...entry.view, loading: false, error: error.message || '分时不可用', errorCode: error.code || '' }
+          }).finally(() => {
+            if (entry.pendingToken === token) {
+              entry.pending = null
+              // 从整轮结束起算下一次校准: 与服务端共享窗口同一口径, 网络慢不会把回源挤到两分钟
+              entry.nextAt = Math.max(entry.nextAt || 0, Date.now() + MINUTE_MS)
+            }
+            if (entry.pendingToken === token && gen !== generation && entry.view?.loading) entry.view = entry.real ? { ...entry.view, loading: false } : null
+            bumpTrend()
+          }).then(() => getTrend(securityId))
+        bumpTrend()
+        return entry.pending
+      }
+      // 错误态的重试是用户明确要求再来一次: 清掉显示错误并立刻取数, 不受本地上一次窗口拦截;
+      // 服务端共享窗口仍在, 真到退避期会以限流文案回来, 不会真的打穿上游
+      function retryTrend(securityId) {
+        const entry = trends.get(securityId)
+        if (entry) {
+          entry.nextAt = 0
+          if (entry.view?.error) entry.view = { ...entry.view, error: '', errorCode: '' }
+          bumpTrend()
+        }
+        return loadTrend(securityId)
+      }
       return {
         getSnapshot: () => state,
+        getScrollTop: () => scrollTop,
+        setScrollTop(value) { scrollTop = value },
         subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn) },
+        // 纯数字快照: 引用恒定, 订阅者只在真的落点或换窗时重渲染
+        subscribeTrend(fn) { trendListeners.add(fn); return () => trendListeners.delete(fn) },
+        trendRevision: () => trendRevision,
+        // 趋势落点的唯一通知入口: 落点由 loadTrend/updateTrendQuote 等内部动作触发
+        bumpTrend,
+        loadTrend, getTrend, trendDelay, trendContext, updateTrendQuote, retryTrend,
         updateView, api, action, applySnapshot,
         // 横幅只能由产生它的动作重试或用户关闭清除, 数据面刷新不得代用户做这个决定
         clearError() { patch({ error: '', errorCode: '', errorKey: '' }) },
@@ -410,6 +602,8 @@ window.__ModuleLoader__.load({
           await action('configuration', async () => {
             let current = routes
             let progress = ''
+            // 同一目标多轮重查会重复出现: 按目标记, 后来验通了就不再算未测
+            const untested = new Set()
             // 推荐配置与一键补全自带体检: 探针不可用的目标先剔除, 保证装上的是立刻能出数的组合。
             // 这只是推荐配置的质量保证, 手动保存路由不走这条路, 也不看探针结果。
             // 体检不探分时: 分时是单源能力, 探针失败也不会被剪掉(剪了没有别的源可回退), 探了只是让一次保存多等十几个探针;
@@ -422,7 +616,13 @@ window.__ModuleLoader__.load({
                 progress = usedCaps.map(c => CAP_LABEL[c]).join('/') + (round ? `（重查第${round + 1}轮）` : '') + '：检查中…'
                 patch({ checkProgress: progress })
                 const check = await api('/provider-check', 'POST', { providers, routes: current, capabilities: usedCaps })
-                denied.push(...check.checks.filter(c => c.status !== 'ready').map(c => c.providerInstanceId + ':' + c.capability + ':' + c.market))
+                // 未执行(skipped)只说明预算用完, 不是目标不可用: 当成 denied 会把好路由剪掉
+                denied.push(...check.checks.filter(c => c.status !== 'ready' && c.status !== 'skipped').map(c => c.providerInstanceId + ':' + c.capability + ':' + c.market))
+                for (const c of check.checks) {
+                  const key = `${c.providerInstanceId}:${c.capability}:${c.market}`
+                  if (c.status === 'skipped') untested.add(key)
+                  else untested.delete(key)
+                }
               }
               if (!denied.length) break
               current = pruneDeniedTargets(current, new Set(denied))
@@ -432,7 +632,8 @@ window.__ModuleLoader__.load({
             const result = await api('/configuration', 'POST', { operationId: crypto.randomUUID(), expectedRevision: state.view.settingsDraft?.expectedRevision ?? state.data.control.revision, providers, routes: current })
             // 推荐配置/一键补全直连 api, 同样要按响应前推本地版本, 否则紧接着的保存会拿旧基线撞 409
             if (state.data?.control && Number.isInteger(result?.revision) && result.revision > state.data.control.revision) patch({ data: { ...state.data, control: { ...state.data.control, revision: result.revision } } })
-            updateView({ view: 'list', settingsDraft: null, notice })
+            // 预算用完的目标没验过: 提示里要交代"装了但没测", 不能只说"已应用"
+            updateView({ view: 'list', settingsDraft: null, notice: untested.size ? `${notice}（${untested.size} 项目标超预算未测）` : notice })
           }).finally(() => patch({ checkProgress: null }))
         },
         // 一键启用: 按当前草稿里已启用的实例补全缺失的市场能力路由
@@ -452,6 +653,7 @@ window.__ModuleLoader__.load({
         // kline 数据流: 详情视图触发;force=true 走 ?force=1 让服务端跳缓存读;结果入 state 供 KlineView 汇合灌入。
         // 复用同一份 state 前要看它有多旧: 只比 securityId|period 会让开着的页面拿昨天的分时当实时。
         loadKline(securityId, period, force = false) {
+          if (period === 'trend') return loadTrend(securityId)
           const key = klineKeyOf(securityId, period)
           const sameKey = state.klineKey === key, held = sameKey ? state.kline : null
           const maxAge = KLINE_MAX_AGE[period] ?? 0
@@ -463,7 +665,7 @@ window.__ModuleLoader__.load({
           const attempt = (delayMs = 0, retried = false) => klineDelay(delayMs).then(() => {
             // 退避期间可能已经来了同 key 的新请求, 等到点了就别再打这一枪
             if (seq !== klineSeq) return undefined
-            return api(`/kline?${new URLSearchParams({ securityId, period, limit: String(250), ...(force ? { force: '1' } : {}) })}`, 'GET')
+            return api(`/kline?${new URLSearchParams({ securityId, period, limit: String(KLINE_HISTORY_LIMIT), ...(force ? { force: '1' } : {}) })}`, 'GET')
           }).then(result => {
             // 等待期间换了标的/周期, 或已有更新的同 key 请求: 丢弃这轮结果, 否则旧数据会盖掉新数据
             if (state.klineKey !== key || seq !== klineSeq) return result
@@ -484,12 +686,15 @@ window.__ModuleLoader__.load({
           return attempt()
         },
         // key 不匹配说明是上标的一轮结果, 交给当前轮的 effect 灌
-        getKlineResult(securityId, period) { return state.klineKey === klineKeyOf(securityId, period) && state.kline?.candles ? state.kline : null },
+        getKlineResult(securityId, period) {
+          if (period === 'trend') return getTrend(securityId)
+          return state.klineKey === klineKeyOf(securityId, period) && state.kline?.candles ? state.kline : null
+        },
         dispose() {
           if (disposed) return
           try { bus.publish({ type: 'watch-demand', pageId, generation: ++demandGeneration, active: false }) } catch {}
           disposed = true; generation++; queryGeneration++; klineSeq++; clearTimeout(timer); clearTimeout(undoTimer); clearTimeout(browseTimer); for (const [delayTimer, resolve] of klineRetryTimers) { clearTimeout(delayTimer); resolve() } klineRetryTimers.clear(); clearInterval(heartbeat); querying?.abort(); for (const c of requests) c.abort(); requests.clear()
-          stopLayout(); stopBus(); doc.removeEventListener('visibilitychange', visible); refresher.dispose(); subscribers.clear()
+          stopLayout(); stopBus(); doc.removeEventListener('visibilitychange', visible); refresher.dispose(); subscribers.clear(); trendListeners.clear()
         },
       }
     }
@@ -574,18 +779,50 @@ window.__ModuleLoader__.load({
       const at = timestampOf(candle?.at)
       return at == null ? '' : new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hourCycle: 'h23' })
     }
-    // 分时纵轴: 1 倍时容纳数据与昨收, 放大后以数据区间为中心——用含昨收的中点会在
-    // 一字板/涨停横盘这类贴边行情把整条曲线挤出窗, 拆开后数据始终绕中心
-    function sparkRangeOf({ values, preClose, zoom = 1 }) {
-      if (!values.length) return { low: 0, high: 1, zoom: 1 }
+    // 分时时间窗: 只维护可见区间, 纵轴随可见数据重算; 指针锚定缩放与拖动都走这些纯函数
+    const SPARK_MIN_BARS = 8, SPARK_DRAG_THRESHOLD = 3, SPARK_RANGE_PAD = 0.02
+    function sparkWindowOf({ total, start = 0, span = 0 }) {
+      const count = Math.max(0, Math.trunc(Number(total)) || 0)
+      if (!count) return { start: 0, span: 0, end: -1 }
+      const width = Math.min(count, Math.max(1, Math.trunc(Number(span)) || count))
+      const left = Math.min(Math.max(0, Math.trunc(Number(start)) || 0), count - width)
+      return { start: left, span: width, end: left + width - 1 }
+    }
+    // span=0 是“全天”的哨兵: 全天不物化成当前根数, 否则新分钟到达后会被当成固定宽度而丢掉第一根
+    function sparkNormalizeOf({ total, start, span }) {
+      const frame = sparkWindowOf({ total, start, span })
+      return frame.span >= total ? { start: 0, span: 0 } : { start: frame.start, span: frame.span }
+    }
+    function sparkZoomOf({ total, start, span, anchor, factor = 1 }) {
+      const view = sparkWindowOf({ total, start, span })
+      if (!view.span) return view
+      const rate = Number(factor) || 1
+      const floor = Math.max(1, Math.min(SPARK_MIN_BARS, view.span))
+      const width = Math.min(total, Math.max(floor, Math.round(view.span * rate)))
+      if (width === view.span) return view
+      const point = Math.min(view.end, Math.max(view.start, Math.round(Number(anchor)) || view.start))
+      const ratio = view.span <= 1 ? 0 : (point - view.start) / (view.span - 1)
+      return sparkWindowOf({ total, start: Math.round(point - ratio * (width - 1)), span: width })
+    }
+    function sparkPanOf({ total, start, span, delta }) {
+      return sparkWindowOf({ total, start: (Number(start) || 0) + (Number(delta) || 0), span })
+    }
+    // 新分钟到达: 全天继续全天, 停在历史就不动, 贴住尾部才滚动跟随
+    function sparkFollowOf({ before, total, start, span }) {
+      const old = sparkWindowOf({ total: before, start, span })
+      if (!before || old.span >= before) return { start: 0, span: 0 }
+      if (old.end < before - 1) return sparkNormalizeOf({ total, start: old.start, span: old.span })
+      return sparkNormalizeOf({ total, start: total - old.span, span: old.span })
+    }
+    // 分时纵轴: 可见区间与昨收一起决定窗口; 一字板/涨停横盘时用数据量级给一个最小跨度, 避免退化成一条线
+    function sparkRangeOf({ values, preClose }) {
+      if (!values.length) return { low: 0, high: 1 }
       const base = finiteOr(preClose)
       const low = Math.min(...values), high = Math.max(...values)
-      const factor = Math.max(1, Math.min(12, Number(zoom) || 1))
-      const all = factor <= 1 && Number.isFinite(base) ? [Math.min(low, base), Math.max(high, base)] : [low, high]
-      // 十字线/一字板: 数据跨度为 0 时给一个极小窗口, 否则缩放后范围退化成一条线
+      const all = Number.isFinite(base) ? [Math.min(low, base), Math.max(high, base)] : [low, high]
       const span = Math.max(all[1] - all[0], Math.max(Math.abs(all[1]), 1) * 0.002)
-      const center = (all[0] + all[1]) / 2, half = span / 2 / factor
-      return { low: center - half, high: center + half, zoom: factor }
+      const center = (all[0] + all[1]) / 2, half = span / 2 + span * SPARK_RANGE_PAD
+      return { low: center - half, high: center + half }
     }
     // 右侧刻度: 间隔取 0.02/0.05/0.1/0.2/0.5/1/2/5/10/50/100/200/500 的整档, 落点按可视最高最低算
     const SPARK_TICK_STEPS = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 50, 100, 200, 500]
@@ -635,10 +872,13 @@ window.__ModuleLoader__.load({
       for (let at = 0; at < (series || []).length; at += 2) rows.push(series.slice(at, at + 2).map(([label, value]) => `${label} ${price(value)}`).join('　'))
       return rows
     }
-    // 时间键归一: 日K的 time 可能是字符串或 BusinessDay, 分时是 Unix 秒, 跨形态比较前先拍平
+    // 时间键归一: 日K的 time 可能是字符串或 BusinessDay, 分时是 Unix 秒, 跨形态比较前先拍平。
+    // BusinessDay 必须补零成 YYYY-MM-DD, 否则与来源的日期串在 1-9 月/日上前缀相同却永不相等
     function timeKeyOf(time) {
       if (typeof time === 'number' || typeof time === 'string') return time
-      return time?.year ? `${time.year}-${time.month}-${time.day}` : ''
+      if (!time?.year) return ''
+      const pad = n => String(n).padStart(2, '0')
+      return `${time.year}-${pad(time.month)}-${pad(time.day)}`
     }
     function crosshairTimeText(time, trend, zone) {
       if (time == null) return ''
@@ -650,13 +890,6 @@ window.__ModuleLoader__.load({
     // 读数浮层贴光标右上, 靠边时翻到内侧: 固定在画布上, 不跟着价格轴漂
     function crosshairTipStyle({ point, width, height }) {
       return { left: Math.max(4, Math.min(point.x + 14, Math.max(4, width - 204))), top: Math.max(4, Math.min(point.y + 14, Math.max(4, height - 160))) }
-    }
-    // 列表悬停浮层: 高度按行数估算, 下方放不下就翻到行上方, 多标记时也不能撞出视口
-    const ROWTIP_LINE = 17.4, ROWTIP_PAD = 12
-    function rowTipPositionOf({ top, bottom, lines, viewportHeight }) {
-      const height = lines * ROWTIP_LINE + ROWTIP_PAD
-      const limit = viewportHeight - height - 8
-      return { height, top: top + height > viewportHeight - 8 ? Math.max(8, Math.min(bottom - height, limit)) : Math.max(8, Math.min(top, limit)) }
     }
     // 标记价提醒: 现价从安全侧越到标记侧才触发一次, 回到安全侧还要再离开一个滞回幅度
     // 才算重新武装, 两次触发之间另有冷却——阈值附近的抖动与来回穿越都不该连续叫人
@@ -736,7 +969,11 @@ window.__ModuleLoader__.load({
     }
     const MARKET_LABEL = { XSHG: '沪', XSHE: '深', XHKG: '港', XNAS: '美', XNYS: '美', XJPX: '日', XKRX: '韩', XLON: '英' }
     // 客户端 K线数据保鲜期, 与服务端 kline-cache 同量级: 分时是实时数据, 日K盘中会动, 周月K一天一换
-    const KLINE_MAX_AGE = { trend: 60 * 1000, '1d': 60 * 60 * 1000, '1w': 24 * 60 * 60 * 1000, '1M': 24 * 60 * 60 * 1000 }
+    const MINUTE_MS = 60 * 1000
+    const trendMinute = stamp => Math.floor(stamp / MINUTE_MS)
+    const trendClock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' })
+    const trendPricePoint = (at, close) => ({ at: at / 1000, time: trendClock.format(at), close, quotePoint: true })
+    const KLINE_MAX_AGE = { '1d': 60 * MINUTE_MS, '1w': 24 * 60 * MINUTE_MS, '1M': 24 * 60 * MINUTE_MS }
     function Button({ children, onClick, primary, danger, className = '', ...props }) { return h('button', { type: 'button', className: `ssb-button${primary ? ' ssb-primary' : ''}${danger ? ' ssb-danger' : ''} ${className}`, onClick, ...props }, children) }
     function Toggle({ label, checked, onChange, disabled = false }) {
       return h('label', { className: 'ssb-switch' }, h('input', { type: 'checkbox', checked, disabled, onChange: e => onChange(e.target.checked) }), h('span', { className: 'ssb-switch__track' }, h('span', { className: 'ssb-switch__thumb' })), h('span', null, label))
@@ -770,7 +1007,9 @@ window.__ModuleLoader__.load({
       // 打开时才量坐标: 设置页有折叠区, 渲染期算出的位置会过期
       const openMenu = React.useCallback(() => {
         if (disabled || !triggerRef.current) return
-        setPlace(dropdownPlacement(triggerRef.current.getBoundingClientRect(), { width: innerWidth, height: innerHeight }, entries.length))
+        // 与悬浮窗夹取同源: 布局视口不含经典滚动条, 菜单右/下边界才不会压到滚动条下面
+        const viewport = viewportOf() || { width: typeof window === 'undefined' ? 0 : window.innerWidth, height: typeof window === 'undefined' ? 0 : window.innerHeight }
+        setPlace(dropdownPlacement(triggerRef.current.getBoundingClientRect(), viewport, entries.length))
         setActive(selectedAt); setOpen(true)
       }, [disabled, entries.length, selectedAt])
       React.useEffect(() => {
@@ -863,9 +1102,9 @@ window.__ModuleLoader__.load({
         if (aa === null || bb === null) return aa === bb ? 0 : aa === null ? 1 : -1
         return view.sort === 'asc' ? aa - bb : bb - aa
       })
-      const order = (view.menuId || view.keyboardNavigating) && view.frozenOrder ? [...view.frozenOrder.filter(id => w.items[id]), ...sortedOrder.filter(id => !view.frozenOrder.includes(id))] : sortedOrder
+      const order = view.keyboardNavigating && view.frozenOrder ? [...view.frozenOrder.filter(id => w.items[id]), ...sortedOrder.filter(id => !view.frozenOrder.includes(id))] : sortedOrder
       // 草稿清理由 updateView 在 detailId 变更处统一处理, 这里再清一遍会把键盘导航到同一只时输了一半的内容抹掉
-      function open(id) { runtime.updateView({ detailId: id, selectedId: id, overlay: 'detail', focusId: id, keyboardNavigating: false, menuId: null }) }
+      function open(id) { runtime.updateView({ detailId: id, selectedId: id, overlay: 'detail', focusId: id, keyboardNavigating: false }) }
       // 概览横幅: 仅异常态显示(健康态运维摘要收进「更多」菜单), Leek-Fund 模式=主页纯列表
       // 概览横幅直指用户请求: 后台探测的失败不是用户动作, 不在横幅上报
       const lastFailure = s => (s.recentRequests || []).find(r => !r.probe)
@@ -918,7 +1157,7 @@ window.__ModuleLoader__.load({
         listBar,
         renameForm,
         !w.order.length ? h('div', { className: 'ssb-empty' }, h('p', null, '添加第一只自选，集中查看价格和来源。'), h(Button, { primary: true, onClick: () => runtime.updateView({ view: 'search' }) }, '添加自选')) :
-          h('div', { className: 'ssb-table-scroll', role: 'tabpanel', id: WATCHLIST_PANEL_ID, 'aria-label': active.label, onScroll: e => runtime.updateView({ scrollTop: e.currentTarget.scrollTop }), ref: node => { if (node && Math.abs(node.scrollTop - (view.scrollTop || 0)) > 1) node.scrollTop = view.scrollTop || 0 } },
+          h('div', { className: 'ssb-table-scroll', role: 'tabpanel', id: WATCHLIST_PANEL_ID, 'aria-label': active.label, onScroll: e => runtime.setScrollTop(e.currentTarget.scrollTop), ref: node => { const saved = runtime.getScrollTop(); if (node && Math.abs(node.scrollTop - saved) > 1) node.scrollTop = saved } },
             // 表头: 让每列含义自解释; 窄容器整体隐藏(降级为行内键值对)
             h('div', { className: 'ssb-row-head', 'aria-hidden': true },
               h('span', { className: 'ssb-grip' }, ''),
@@ -976,7 +1215,7 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'ssb-row-main' },
                       h('span', { className: 'ssb-grip', 'aria-hidden': true, title: canDrag ? '拖动排序' : '切回手动顺序后可拖动' }, '⠿'),
                       h('button', { className: 'ssb-stock-name', 'data-security-id': id, onClick: () => open(id), onFocus: () => { if (view.focusId !== id) runtime.updateView({ focusId: id }) }, onBlur: e => { if (!e.relatedTarget?.closest('.ssb-stock-name')) runtime.updateView({ keyboardNavigating: false, frozenOrder: null }) }, onKeyDown: e => {
-                    if (e.key === 'Escape') { runtime.updateView({ menuId: null, frozenOrder: null, keyboardNavigating: false, view: 'list' }); return }
+                    if (e.key === 'Escape') { runtime.updateView({ frozenOrder: null, keyboardNavigating: false, view: 'list' }); return }
                     if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
                       // 导航序列=实际渲染 DOM 序(tab 过滤后与全量 order 错位), focusId 取目标行 data-security-id 保持状态同步
                       e.preventDefault(); const buttons = [...e.currentTarget.closest('.ssb-rows').querySelectorAll('.ssb-stock-name')]; const at = buttons.indexOf(e.currentTarget), next = e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : Math.max(0, Math.min(buttons.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))
@@ -1007,15 +1246,17 @@ window.__ModuleLoader__.load({
     // ---- KlineView: lightweight-charts 图表视图(设计"client 详情重构"节十步数据流) ----
     const PERIODS = [{ key: 'trend', label: '分时' }, { key: '1d', label: '日K' }, { key: '1w', label: '周K' }, { key: '1M', label: '月K' }]
     const GUIDE_KEY = 'ssb-guides'
-    const GUIDE_DEFAULT = { preClose: true, marks: true, highLow: false, ma: true, ema: false, boll: false, bbi: false }
+    const GUIDE_DEFAULT = { preClose: true, marks: true, highLow: false, ma: true, ema: false, boll: false, bbi: false, mavol: true }
     // horizontal 是横贯全图的参考位(priceLine), indicator 是跟随每根K线的序列(LineSeries)
     const GUIDE_GROUPS = [
       { title: '参考位', items: [['preClose', '昨收'], ['marks', '价格标记'], ['highLow', '区间最高/最低']] },
-      { title: '指标线', items: [['ma', 'MA 均线'], ['ema', 'EMA 指数均线'], ['boll', 'BOLL 布林带'], ['bbi', 'BBI 多空']] },
+      { title: '指标线', items: [['ma', 'MA 均线'], ['ema', 'EMA 指数均线'], ['boll', 'BOLL 布林带'], ['bbi', 'BBI 多空'], ['mavol', '量均线 MAVOL']] },
     ]
     const EMA_WINDOW = 12, BOLL_WINDOW = 20, BOLL_K = 2
     const VENDOR_URL = '/plugins-vendor/dsh-stock-assistant/lightweight-charts.standalone.production.js'
     const MA_WINDOWS = [5, 10, 20, 60]
+    // 量副图上的均量线: 只给短窗, 长窗在千根量柱上几乎一条直线
+    const MAVOL_WINDOWS = [5, 10]
     const LWC_LOAD_TIMEOUT_MS = 10 * 1000
     // ensureLwc: 模块级 promise 单例; 超时/加载后校验失败都要移除脚本并清空单例, 下一次详情才能重建。
     // onload 本身不代表全局可用: vendor 被替换或是别的脚本时, 不能把 undefined 当成功永久缓存。
@@ -1063,7 +1304,7 @@ window.__ModuleLoader__.load({
       const red = varOf('--ssb-danger'), green = varOf('--ssb-ok')
       const [up, down] = colorMode === 'green-up' ? [green, red] : [red, green]
       // 背景取面板底色而不是 transparent: 容器自身没有背景, 交给 canvas 留白的话暗色主题下会露出一块白
-      return { background: varOf('--ssb-bg') || 'transparent', textColor: varOf('--ssb-text-sub'), gridLine: varOf('--ssb-border'), crosshair: varOf('--ssb-text-dim'), up, down, volumeUp: up + '73', volumeDown: down + '73', MA: [varOf('--ssb-chart-ma-fast'), varOf('--ssb-chart-ma-mid'), varOf('--ssb-chart-ma-slow'), varOf('--ssb-chart-ma-long')], EMA: varOf('--ssb-chart-ema'), BOLL: [varOf('--ssb-chart-boll-mid'), varOf('--ssb-chart-boll-rail')], BBI: varOf('--ssb-chart-bbi'), cost: varOf('--ssb-chart-cost'), target: varOf('--ssb-chart-target') }
+      return { background: varOf('--ssb-bg') || 'transparent', textColor: varOf('--ssb-text-sub'), gridLine: varOf('--ssb-border'), crosshair: varOf('--ssb-text-dim'), up, down, volumeUp: up + '73', volumeDown: down + '73', MA: [varOf('--ssb-chart-ma-fast'), varOf('--ssb-chart-ma-mid'), varOf('--ssb-chart-ma-slow'), varOf('--ssb-chart-ma-long')], EMA: varOf('--ssb-chart-ema'), BOLL: [varOf('--ssb-chart-boll-mid'), varOf('--ssb-chart-boll-rail')], BBI: varOf('--ssb-chart-bbi'), MAVOL: [varOf('--ssb-chart-mavol-fast'), varOf('--ssb-chart-mavol-slow')], cost: varOf('--ssb-chart-cost'), target: varOf('--ssb-chart-target') }
     }
     // 以下指标都返回等长数组(前导 null), 因为 BOLL/BBI 要按索引把多条均线对齐
     function seriesMA(candles, n) {
@@ -1095,6 +1336,30 @@ window.__ModuleLoader__.load({
       }
       return [mid, up, low]
     }
+    // 量柱的唯一数据出处: 分时要按 axisTime 对齐横轴, 日K 用业务日期; 缺量的补点记 0 高柱而不是跳过,
+    // 否则本地补点会在量副图上留一段缺口, 看起来像数据丢了
+    function volumeBarPoints(candles, theme, axisTime) {
+      return candles.map((candle, index) => ({
+        time: axisTime ? axisTime(candle, index) : candle.time,
+        value: finiteOr(candle.volume) || 0,
+        color: finiteOr(candle.close) >= finiteOr(candle.open) ? theme.volumeUp : theme.volumeDown,
+      }))
+    }
+    // 分时横轴: 优先来源时刻(at), 缺 at 时退回当天 UTC 零点起算。
+    // base 是当天 UTC 零点, 推到非 UTC 市场会整体偏时区(美股约 11 小时), 所以这只是最后一道兜底
+    function trendAxis(candles) {
+      const base = Math.floor(new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime() / 1000)
+      return (candle, index) => candle.at ?? base + index * 60
+    }
+    // 均量线: 窗口内任一根量缺失就整位留 null, 拿 0 凑均值会把停牌/补点处的量线压出一个假坑
+    function seriesMAVOL(candles, n) {
+      const volumes = candles.map(candle => finiteOr(candle.volume))
+      return candles.map((_, i) => {
+        if (i < n - 1) return null
+        const window = volumes.slice(i - n + 1, i + 1)
+        return window.every(Number.isFinite) ? window.reduce((sum, value) => sum + value, 0) / n : null
+      })
+    }
     function seriesBBI(candles) {
       const m3 = seriesMA(candles, 3), m6 = seriesMA(candles, 6), m12 = seriesMA(candles, 12), m24 = seriesMA(candles, 24)
       return candles.map((_, i) => m3[i] == null || m6[i] == null || m12[i] == null || m24[i] == null ? null : (m3[i] + m6[i] + m12[i] + m24[i]) / 4)
@@ -1107,10 +1372,14 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'ssb-banner ssb-error', role: 'alert' }, message, guide ? h(Button, { onClick: guide.onClick, disabled: busyOneClick }, busyOneClick ? '处理中…' : guide.label) : null, onRetry ? h(Button, { onClick: onRetry }, '重试') : null)
     }
     function KlineView({ runtime, state, item }) {
+      // 分时数据不在 state 里(见 runtime.subscribeTrend): 订阅它才会在落点与换窗时重渲染
+      React.useSyncExternalStore(runtime.subscribeTrend, runtime.trendRevision, runtime.trendRevision)
       const period = state.klinePeriod || '1d'
       // 切标的/周期的当帧 state.kline 还是上一轮的, 只有 key 对上才算这一轮的数据;
       // 否则图例会拼出上一只的涨跌并带上残缺的"最近 ()"
-      const kline = state.klineKey === klineKeyOf(item.id, period) ? state.kline || {} : {}
+      const [chartError, setChartError] = React.useState(null)
+      const data = period === 'trend' ? runtime.getTrend(item.id) : state.klineKey === klineKeyOf(item.id, period) ? state.kline : null
+      const kline = chartError ? { ...data, ...chartError } : data || {}
       const holder = React.useRef(null), chartRef = React.useRef(null), mainRef = React.useRef(null), indicatorRef = React.useRef({}), volRef = React.useRef(null), avgRef = React.useRef(null), shippedKeyRef = React.useRef(null)
       // 数据链与建图链谁先到不确定: 图还没建好时先把结果存下来, 建完再补灌, 否则先到的数据会被丢掉
       const pendingRef = React.useRef(null)
@@ -1128,14 +1397,28 @@ window.__ModuleLoader__.load({
       const [crosshair, setCrosshair] = React.useState(null)
       // 建图失败(vendor 超时/未就绪)后点重试: 递增它让建图 effect 重跑, 否则数据重拉成功也只剩空白图座
       const [chartAttempt, setChartAttempt] = React.useState(0)
+      // 建图失败属于上一只/上一周期: 切走就清错误; 期间没建出图就重新触发建图, 否则新图永远空白。
+      // 首帧 key 已对齐, 不能因此多建一次图
+      const chartKeyRef = React.useRef(`${item.id}|${period}`)
+      React.useEffect(() => {
+        const key = `${item.id}|${period}`
+        if (chartKeyRef.current === key) return
+        chartKeyRef.current = key
+        setChartError(null)
+        if (!chartRef.current) setChartAttempt(n => n + 1)
+      }, [item.id, period])
       function drawMarks(series, palette, list) {
         if (!series) return
-        for (const line of markLinesRef.current) { try { series.removePriceLine(line) } catch { } }
-        markLinesRef.current = (list || []).map(mark => series.createPriceLine({
-          price: mark.price,
-          color: mark.kind === 'cost' ? palette.cost : palette.target,
-          lineStyle: 3, lineWidth: 1, axisLabelVisible: true,
-          title: mark.kind === 'cost' ? '成本' : '卖价',
+        for (const entry of markLinesRef.current) { try { series.removePriceLine(entry.line) } catch { } }
+        // 建线时把种类记下来: 重涂只换颜色, 不能依赖 liveRef 与列表的索引对齐
+        markLinesRef.current = (list || []).map(mark => ({
+          kind: mark.kind,
+          line: series.createPriceLine({
+            price: mark.price,
+            color: mark.kind === 'cost' ? palette.cost : palette.target,
+            lineStyle: 3, lineWidth: 1, axisLabelVisible: true,
+            title: mark.kind === 'cost' ? '成本' : '卖价',
+          }),
         }))
       }
       function drawLine(ref, options) {
@@ -1160,26 +1443,21 @@ window.__ModuleLoader__.load({
       function fillCandleData(result) {
         const theme = themeOf(), candles = result.candles
         mainRef.current.setData(candles.map(c => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })))
-        volRef.current.setData(candles.map(c => ({ time: c.time, value: c.volume ?? 0, color: c.close >= c.open ? theme.volumeUp : theme.volumeDown })))
+        volRef.current?.setData(volumeBarPoints(candles, theme))
         applyIndicators(candles)
       }
-      // 分时: Area 收盘线+均价线+昨收虚线
+      // 分时: Area 收盘线+均价线+昨收虚线+分钟量柱
       function fillTrendData(result) {
+        const theme = themeOf()
         // 横轴优先用来源时刻(at):按索引自造会让时间轴整体平移;缺 at 时退回当天 UTC 零点起算
-        const base = Math.floor(new Date(`${new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime() / 1000)
-        // 行情自带时间戳优先: 没有它才按「区间起点 + 分钟偏移」推。
-        // 注意 base 是当天 UTC 零点, 推到非 UTC 市场会整体偏时区(美股约 11 小时),
-        // 所以这只是最后一道兜底——东财分时恒给 at, 该路径当前不可达
-        const axisTime = (c, i) => c.at ?? base + i * 60
+        const axisTime = trendAxis(result.candles)
         const points = result.candles.map((c, i) => ({ time: axisTime(c, i), value: c.close }))
         mainRef.current.setData(points)
-        avgRef.current.setData(result.candles.map((c, i) => ({ time: axisTime(c, i), value: c.avg ?? c.close })))
+        avgRef.current.setData(result.candles.flatMap((c, i) => c.quotePoint ? [] : [{ time: axisTime(c, i), value: c.avg ?? c.close }]))
+        volRef.current?.setData(volumeBarPoints(result.candles, theme, axisTime))
       }
       // 分时用 Area、K线用 Candlestick, 同一 chart 上换形态就是删旧 series 建新 series;
       // 时间轴允许 Unix 秒与业务日期混用, 所以不必重建整个实例。
-      function chartOptions(theme) {
-        return { layout: { background: { color: theme.background }, textColor: theme.textColor }, crosshair: { mode: window.LightweightCharts.CrosshairMode.Normal }, timeScale: { timeVisible: false, borderColor: theme.gridLine }, rightPriceScale: { borderColor: theme.gridLine }, grid: { vertLines: { color: theme.gridLine }, horzLines: { color: theme.gridLine } }, autoSize: true }
-      }
       const wantTrend = period === 'trend'
       const [guides, setGuides] = usePref(GUIDE_KEY, GUIDE_DEFAULT)
       // 图例: 报价要素一行、指标值一行, 数值全部集中在这里, 图面只留曲线本身
@@ -1187,7 +1465,7 @@ window.__ModuleLoader__.load({
       const indicatorValues = React.useMemo(() => {
         const candles = kline?.candles
         if (!candles?.length || wantTrend) return null
-        return { ma: MA_WINDOWS.map(n => seriesMA(candles, n)), ema: [seriesEMA(candles, EMA_WINDOW)], boll: seriesBoll(candles, BOLL_WINDOW, BOLL_K), bbi: [seriesBBI(candles)] }
+        return { ma: MA_WINDOWS.map(n => seriesMA(candles, n)), ema: [seriesEMA(candles, EMA_WINDOW)], boll: seriesBoll(candles, BOLL_WINDOW, BOLL_K), bbi: [seriesBBI(candles)], mavol: MAVOL_WINDOWS.map(n => seriesMAVOL(candles, n)) }
       }, [kline?.candles, wantTrend])
       // 建图与重涂都在空依赖的回调里跑, 用这份最新值替代首帧闭包
       liveRef.current = { candles: kline?.candles, colorMode: state.data?.control?.preferences?.colorMode, indicators: indicatorValues, period, priceScale: item.priceScale, timezone: item.timezone, preClose: kline?.preClose, guides }
@@ -1201,7 +1479,7 @@ window.__ModuleLoader__.load({
         const pct = Number.isFinite(base) && base && Number.isFinite(finiteOr(last.close)) ? (finiteOr(last.close) - base) / base * 100 : null
         const tone = toneClass(pct)
         const quote = wantTrend
-          ? [['最新', price(last.close)], ['均价', price(last.avg ?? last.close)], ['昨收', price(kline?.preClose)]]
+          ? [['最新', price(last.close)], ['均价', price(last.avg ?? (last.quotePoint ? null : last.close))], ['昨收', price(kline?.preClose)]]
           : [['开', price(last.open)], ['高', price(last.high)], ['低', price(last.low)], ['收', price(last.close)]]
         // 分时的 volume 是每分钟增量(实测末条远小于当日总量), 要累加; 日K 最后一根本身就是当日总量。
         // 一根有效量都没有时留 null 而不是 0, 否则图例会写出一个并不存在的"0"
@@ -1214,6 +1492,7 @@ window.__ModuleLoader__.load({
         if (indicatorValues && guides.ema) series.push([`EMA${EMA_WINDOW}`, indicatorValues.ema[0].at(-1), ' ssb-ema'])
         if (indicatorValues && guides.boll) ['BOLL', 'BOLL上', 'BOLL下'].forEach((name, index) => series.push([name, indicatorValues.boll[index].at(-1), ` ssb-boll-${index}`]))
         if (indicatorValues && guides.bbi) series.push(['BBI', indicatorValues.bbi[0].at(-1), ' ssb-bbi'])
+        if (indicatorValues && guides.mavol) MAVOL_WINDOWS.forEach((window, index) => series.push([`MAVOL${window}`, indicatorValues.mavol[index].at(-1), ` ssb-mavol-${index}`]))
         return {
           quote: [...quote, ['涨跌', pct == null ? null : `${signed(pct.toFixed(2))}%`, tone], ['量', formatAmount(volume, { zeroIsMissing: false })]],
           series: series.filter(([, value]) => value != null && Number.isFinite(Number(value))),
@@ -1243,17 +1522,14 @@ window.__ModuleLoader__.load({
         mainRef.current?.applyOptions(seriesPaintPlan(t, !!avgRef.current))
         // 成交量序列不认系列级配色, 只认每根柱子自带的 color, 所以必须按当前蜡烛重灌一次
         const candles = liveRef.current.candles
-        if (candles?.length) volRef.current?.setData(candles.map(c => ({ time: c.time, value: c.volume ?? 0, color: c.close >= c.open ? t.volumeUp : t.volumeDown })))
+        if (candles?.length) volRef.current?.setData(volumeBarPoints(candles, t, liveRef.current.period === 'trend' ? trendAxis(candles) : null))
         avgRef.current?.applyOptions({ color: t.MA[0] })
-        const palette = { ma: t.MA, ema: t.EMA, boll: t.BOLL, bbi: t.BBI }
+        const palette = { ma: t.MA, ema: t.EMA, boll: t.BOLL, bbi: t.BBI, mavol: t.MAVOL }
         for (const [key, list] of Object.entries(indicatorRef.current)) list.forEach((series, index) => series.applyOptions({ color: Array.isArray(palette[key]) ? palette[key][index] : palette[key] }))
         // 参考线建好后就固定了, 只换颜色; 没有对应的线时 applyOptions 是 no-op
         preCloseLineRef.current?.applyOptions({ color: t.crosshair })
-        // 标记线按种类各一个颜色, 逐条换
-        for (const [index, line] of markLinesRef.current.entries()) {
-          const mark = (liveRef.current.marks || [])[index]
-          line.applyOptions({ color: mark?.kind === 'target' ? t.target : t.cost })
-        }
+        // 标记线按建线时记下的种类换色: 与列表索引无关, 列表晚一拍也不会同色
+        for (const { kind, line } of markLinesRef.current) line.applyOptions({ color: kind === 'target' ? t.target : t.cost })
         highLineRef.current?.applyOptions({ color: t.textColor })
         lowLineRef.current?.applyOptions({ color: t.textColor })
       }
@@ -1268,6 +1544,8 @@ window.__ModuleLoader__.load({
         preCloseLineRef.current = highLineRef.current = lowLineRef.current = null
         markLinesRef.current = []
         const theme = themeOf()
+        // 量副图两种形态都要: 分时的分钟量原先只存在于十字线读数里, 图上没有柱
+        volRef.current = chart.addSeries(LWC.HistogramSeries, { priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false }, 1)
         if (wantTrend) {
           mainRef.current = chart.addSeries(LWC.AreaSeries, { topColor: theme.up + '4d', bottomColor: theme.up + '07', lineColor: theme.up, lineWidth: 1 }, 0)
           avgRef.current = chart.addSeries(LWC.LineSeries, { color: theme.MA[0], lineWidth: 1, priceLineVisible: false, lastValueVisible: false }, 0)
@@ -1279,8 +1557,9 @@ window.__ModuleLoader__.load({
             ema: [line(theme.EMA)],
             boll: [line(theme.BOLL[0]), line(theme.BOLL[1]), line(theme.BOLL[1])],
             bbi: [line(theme.BBI)],
+            // 量均线挂在量副图那一栏, 与量柱同轴
+            mavol: MAVOL_WINDOWS.map((n, i) => chart.addSeries(LWC.LineSeries, { color: theme.MAVOL[i], lineWidth: 1, priceLineVisible: false, lastValueVisible: false }, 1)),
           }
-          volRef.current = chart.addSeries(LWC.HistogramSeries, { priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false }, 1)
         }
       }
       // 数据就绪后灌入; 图表实例由 effect A 创建, series 按形态在此处切换
@@ -1324,7 +1603,10 @@ window.__ModuleLoader__.load({
         drawLine(highLineRef, guides.highLow && highs.length ? { price: Math.max(...highs), color: palette.textColor, lineStyle: 1, lineWidth: 1, title: '区间高' } : null)
         drawLine(lowLineRef, guides.highLow && lows.length ? { price: Math.min(...lows), color: palette.textColor, lineStyle: 1, lineWidth: 1, title: '区间低' } : null)
         // 换周期后时间范围完全不同, 不重置视口会停在上一周期的区间上; 手动刷新保留缩放
-        if (fit) chartRef.current.timeScale().fitContent()
+        if (fit) {
+          const scale = chartRef.current.timeScale()
+          applyKlineViewport(scale, { total: result.candles.length, period })
+        }
       }
       // 建图 effect 是空依赖的, 它拿到的是首帧那份 maybeFill; 转发一次, 让它永远调用最新渲染的版本,
       // 否则建图那几百毫秒里切的周期/开关的辅助线/改的成本都会用旧值
@@ -1345,7 +1627,7 @@ window.__ModuleLoader__.load({
             const candles = info.candles || []
             const at = candles.findIndex(candle => timeKeyOf(candle.time) === timeKeyOf(param.time))
             const base = trend || at <= 0 ? info.preClose : candles[at - 1]?.close
-            // 分时没有独立的成交量序列, 量从匹配到的那根上取; 日K取柱状序列
+            // 量柱序列两种形态都有, 统一从它取当前柱的值; 序列还没建好才退回匹配到那根的量
             const volume = volRef.current ? param.seriesData.get(volRef.current)?.value : (at >= 0 ? candles[at]?.volume : null)
             // 辅助线读数与图上线条同源: 直接用 series 在该时间点的值, 关掉的线没有数据自然不列
             const readings = []
@@ -1356,6 +1638,7 @@ window.__ModuleLoader__.load({
               if (info.guides?.ema) pick(`EMA${EMA_WINDOW}`, refs.ema?.[0])
               if (info.guides?.boll) ['BOLL', 'BOLL上', 'BOLL下'].forEach((label, index) => pick(label, refs.boll?.[index]))
               if (info.guides?.bbi) pick('BBI', refs.bbi?.[0])
+              if (info.guides?.mavol) MAVOL_WINDOWS.forEach((window, index) => pick(`MAVOL${window}`, refs.mavol?.[index]))
             }
             setCrosshair({
               time: crosshairTimeText(param.time, trend, info.timezone),
@@ -1367,7 +1650,8 @@ window.__ModuleLoader__.load({
           const early = pendingRef.current
           pendingRef.current = null
           fillRef.current?.(early || runtime.getKlineResult(item.id, period))
-        }).catch(e => runtime.setKlineError(item.id, liveRef.current.period, e.message, e.code))        // 宿主换主题/切涨跌配色都是给 root 加类或在 body 上打标记, 观察这里重涂。
+        }).catch(error => { if (!dead) setChartError({ error: error.message, errorCode: error.code }) })
+        // 宿主换主题/切涨跌配色都是给 root 加类或在 body 上打标记, 观察这里重涂。
         // 这个 effect 空依赖, 所以主题与数据都从 liveRef 现取; 主序列是蜡烛还是面积由已建序列判断,
         // 用 wantTrend 会读到首帧的值。分时面积序列的键名与蜡烛完全不同, 只按蜡烛键重涂等于没涂
         mo = new MutationObserver(() => repaintChart(readChartTheme(holder.current?.closest('.ssb-root') || document.documentElement, liveRef.current.colorMode)))
@@ -1401,7 +1685,11 @@ window.__ModuleLoader__.load({
       }
       // effect B: 只在标的/周期变化时发起加载; 灌图由下面的数据 effect 统一负责,
       // 否则手动刷新(↻)只改 state 不进图表, 出现图例已更新而蜡烛还是旧的
+      // 面板暂停时详情分时也不自动取数: 恢复后 enabled 变化会让这条 effect 重跑
+      const trendEnabled = wantTrend && !state.paused
+      useTrendPolling({ enabled: trendEnabled, runtime, securityId: item.id, context: trendEnabled ? runtime.trendContext(item.id) : null })
       React.useEffect(() => {
+        if (wantTrend) return
         let dead = false
         runtime.loadKline(item.id, period).catch(e => { if (!dead) runtime.setKlineError(item.id, period, e.message, e.code) })
         return () => { dead = true }
@@ -1411,7 +1699,7 @@ window.__ModuleLoader__.load({
       // Candlestick, vendor 对非法日期字符串是抛错而不是忽略; 空数组同样要灌, 否则换只后旧图残留。
       React.useEffect(() => {
         const key = klineKeyOf(item.id, period)
-        if (state.klineKey !== key) return
+        if (period !== 'trend' && state.klineKey !== key) return
         const plan = klineShipPlan(shippedKeyRef.current, key, !!kline?.candles?.length)
         shippedKeyRef.current = plan.next
         maybeFill({ candles: kline?.candles || [], preClose: kline?.preClose }, plan.fit)
@@ -1447,17 +1735,16 @@ window.__ModuleLoader__.load({
           legend.series.length ? h('div', { className: 'ssb-legend-row' },
             ...legend.series.map(([label, value, tone]) => h('span', { key: label, className: `ssb-legend-item${tone || ''}` }, h('span', { className: 'ssb-legend-label' }, label), Number(value).toFixed(item.priceScale ?? 2)))) : null) : null,
         kline.loading ? h('div', { className: 'ssb-kline-skeleton', role: 'status' }, '加载K线…') : null,
-        kline.error ? h(KlineError, { message: kline.error, busyOneClick: !!state.busy.configuration, onRetry: () => { if (!chartRef.current) setChartAttempt(n => n + 1); quiet(() => runtime.loadKline(item.id, period, true))() }, guide: kline.errorCode === 'NO_ROUTE' ? { label: '一键开启', onClick: () => quiet(async () => { await runtime.oneClickKline(); await runtime.loadKline(item.id, period, true) })() } : kline.errorCode === 'UNSUPPORTED_CAPABILITY' ? { label: '去设置换源', onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) } : null }) : null,
+        kline.error ? h(KlineError, { message: kline.error, busyOneClick: !!state.busy.configuration, onRetry: () => { setChartError(null); if (!chartRef.current) setChartAttempt(n => n + 1); quiet(() => period === 'trend' ? runtime.retryTrend(item.id) : runtime.loadKline(item.id, period, true))() }, guide: kline.errorCode === 'NO_ROUTE' ? { label: '一键开启', onClick: () => quiet(async () => { await runtime.oneClickKline(); await runtime.loadKline(item.id, period, true) })() } : kline.errorCode === 'UNSUPPORTED_CAPABILITY' ? { label: '去设置换源', onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) } : null }) : null,
         !kline.loading && !kline.error && kline.candles && !kline.candles.length ? h('div', { className: 'ssb-empty' }, h('p', null, '暂无K线数据（停牌或已退市）')) : null,
         state.data.vendorAvailable === false ? h('div', { className: 'ssb-banner' }, '图表组件不可用，已降级为数字详情。') : null,
         // 出错时隐藏画布: 图表实例挂在同一个 DOM 节点上, 卸载会丢实例, 只做可见性切换
-        h('div', { className: 'ssb-kline-chart', style: kline.error ? { display: 'none' } : undefined },
+        h('div', { className: 'ssb-kline-chart', style: kline.error && (period !== 'trend' || chartError || !kline.candles?.length) ? { display: 'none' } : undefined },
           h('div', { ref: holder, className: 'ssb-kline-holder' }),
           crosshair ? h('div', { className: 'ssb-kline-tip', style: crosshairTipStyle({ point: crosshair.point, width: holder.current?.clientWidth || 0, height: holder.current?.clientHeight || 340 }) },
             h('div', { className: 'ssb-kline-tip-time' }, crosshair.time),
             ...crosshair.lines.map((line, index) => h('div', { key: index }, line))) : null))
     }
-    // 浮层原语: 遮罩+Esc/遮罩关闭, 抽屉(detail)与模态(settings)共用关闭语义
     // 浮层原语: 遮罩+Esc/遮罩关闭+焦点移入/困住/还原+背景滚动锁定, 抽屉(detail)与模态(settings)共用
     function Overlay({ runtime, state, layout }) {
       const { view } = state
@@ -1517,7 +1804,7 @@ window.__ModuleLoader__.load({
       const marketLabel = MARKET_LABEL[item.exchange] || item.exchange
       // 币种唯一来源是自选条目 currency(watchlist 写入时由 MARKET_META 保证), client 不设回退表
       const currency = item.currency || ''
-      const fields = [['今开', priceTextOf(q?.open, item.priceScale)], ['最高', priceTextOf(q?.high, item.priceScale)], ['最低', priceTextOf(q?.low, item.priceScale)], ['昨收', priceTextOf(q?.previousClose, item.priceScale)], ['涨跌额', q?.change == null ? null : signed(q.change)], ['成交量', q?.volume == null ? null : `${formatAmount(q.volume, { zeroIsMissing: false })}股`], ['成交额', formatAmount(q?.amount)], ['交易时段', ({ trading: '交易中', closed: '休市', break: '午间休市', auction: '集合竞价', preopen: '开市前', unknown: '未知' })[q?.sessionState] || '未知'], ['报价时间', timeText(q?.quoteAt)], ['获取时间', timeText(q?.receivedAt)], ['来源', q?.providerInstanceId], ['延迟', delayText(q)]]
+      const fields = [['今开', priceTextOf(q?.open, item.priceScale)], ['最高', priceTextOf(q?.high, item.priceScale)], ['最低', priceTextOf(q?.low, item.priceScale)], ['昨收', priceTextOf(q?.previousClose, item.priceScale)], ['涨跌额', q?.change == null ? null : signed(q.change)], ['成交量', q?.volume == null ? null : `${formatAmount(q.volume, { zeroIsMissing: false })}股`], ['成交额', formatAmount(q?.amount)], ['量比', ratioText(q?.volumeRatio)], ['换手率', percentText(q?.turnoverRate)], ['交易时段', ({ trading: '交易中', closed: '休市', break: '午间休市', auction: '集合竞价', preopen: '开市前', unknown: '未知' })[q?.sessionState] || '未知'], ['报价时间', timeText(q?.quoteAt)], ['获取时间', timeText(q?.receivedAt)], ['来源', q?.providerInstanceId], ['延迟', delayText(q)]]
       // 非自选详情: 加自选为主操作, 不显示别名/删除等自选管理
       const peekActions = inWatchlist ? null : h('div', { className: 'ssb-toolbar' }, h(Button, { primary: true, disabled: state.busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, '加自选'))
       // 价格标记: 每条带语义(成本/卖价), 各自算盈亏, 图上一条线
@@ -1525,7 +1812,6 @@ window.__ModuleLoader__.load({
       const costBase = costBaseOf(marks)
       const lastN = Number(q?.last)
       const costPl = costPlOf(marks, q?.last)
-      const applyMarks = next => quiet(() => runtime.mutate('marks', { securityId: item.id, marks: next }))
       // 增删都是整组替换: 协议面只有一个操作, 也不会出现半更新的中间态
       // 标记类型是成组分类切换, 用分段控件而不是两个按钮: 选中态不再靠"黑底按钮"承担
       const markKind = view.markDraft?.kind === 'target' ? 'target' : 'cost'
@@ -1537,8 +1823,9 @@ window.__ModuleLoader__.load({
         if (marks.length >= 12) { runtime.updateView({ markError: '最多 12 个标记' }); return }
         const kind = view.markDraft?.kind === 'target' ? 'target' : 'cost'
         if (marks.some(mark => mark.kind === kind && mark.price === price)) { runtime.updateView({ markError: '同类型不能有重复价格' }); return }
-        applyMarks([...marks, { id: crypto.randomUUID().slice(0, 8), price, kind }])()
-        runtime.updateView({ markDraft: null, markError: '' })
+        runtime.mutate('marks', { securityId: item.id, marks: [...marks, { id: crypto.randomUUID().slice(0, 8), price, kind }] })
+          .then(() => runtime.updateView({ markDraft: null, markError: '' }))
+          .catch(e => runtime.updateView({ markError: e?.message || '标记保存失败' }))
       } },
         h('div', { className: 'ssb-seg', role: 'group', 'aria-label': '标记类型' },
           h('button', { type: 'button', className: `ssb-seg-opt${markKind === 'cost' ? ' ssb-seg-on' : ''}`, 'aria-pressed': markKind === 'cost', onClick: () => runtime.updateView({ markDraft: { kind: 'cost', price: view.markDraft?.price ?? '' } }) }, '成本'),
@@ -1554,7 +1841,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'ssb-mark-kind' }, mark.kind === 'cost' ? '成本' : '卖价'),
           h('span', { className: 'ssb-number' }, priceTextOf(mark.price, item.priceScale)),
           h('span', { className: `ssb-mark-pct${toneClass(pct)}` }, pct == null ? '—' : `${signed(pct.toFixed(2))}%`),
-          h(Button, { danger: true, disabled: state.busy.write, onClick: applyMarks(marks.filter(other => other.id !== mark.id)) }, '删除'))
+          h(Button, { danger: true, disabled: state.busy.write, onClick: () => runtime.mutate('marks', { securityId: item.id, marks: marks.filter(other => other.id !== mark.id) }).catch(e => runtime.updateView({ markError: e?.message || '标记删除失败' })) }, '删除'))
       })) : null
       // 分组标签: 一只票可同时属于多个分组, 整组替换提交; 已有标签 pill 一键加入, 新标签走输入框
       const tags = item.tags || []
@@ -1646,66 +1933,117 @@ window.__ModuleLoader__.load({
       return [value, next => { writePref(key, { ...readPref(key, fallback), ...next }) }]
     }
     // ---- FloatingTicker: 悬浮盯盘, portal 到 body 常驻, 不随面板切换卸载 ----
-    // 悬浮窗自己的数据流: 列表模式批量拉勾选标的的报价, 图形模式只拉当前这只的分时
-    function useFloatingPolling({ open, mode, securityId, picked, items, live, floatSeconds, quotes, fetched, revision, setFetched, setTrend, setError }) {
-      // quotes 的每条是 { quote, health }, 交易时段在 quote 里
-      // 时段取最新的一份: 自己拉的和面板的都可能旧, 不能无条件让自己的压过面板的。
-      // 时间戳相同取自己那份——自己那份刚由这一拍的刷新拿到, 而面板可能在本次渲染前就已冻结
-      const stateOf = id => pickNewest(fetched?.[id]?.quote, quotes?.[id]?.quote)?.sessionState
-      // 轮询只关心选中了哪些标的，不因显示顺序变化而重启
-      const requestIds = [...picked].sort()
-      const pickedKey = requestIds.join(','), stateKey = requestIds.map(stateOf).join(',')
+    function useFloatingPolling({ runtime, open, picked, items, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick, setFetched, setError }) {
+      const pickedKey = [...picked].sort().join(',')
+      const lastAttempt = React.useRef(-Infinity)
       React.useEffect(() => {
-        if (!open || !picked.length || live === false) return
-        let dead = false
+        // 面板暂停采集时浮窗同步停拍: 否则「暂停」只停列表, 浮窗仍在消耗来源额度
+        if (!open || !picked.length || live === false || paused) return
+        // 勾选或路由版本变化就是新的一轮观测: 从立即取数开始, 不继承上一轮的等待档与错误
+        lastAttempt.current = -Infinity
         setError('')
-        // 间隔跟随设置页的刷新间隔; 全部收市后降到一分钟一拍
-        // 间隔由 floatPollDelay 统一算, 这里只判断要不要降频
-        // 午休与休市都不产生新数据, 一并归入安静档: 只认 closed 的话, 午休那一个半小时
-        // 图形模式还在按交易频率打分时
-        // 名字不能叫 quiet: 模块里已有一个 quiet() 帮助函数用来包住点击处理
-        const allQuiet = picked.every(id => QUIET_STATES.has(stateOf(id)))
-        // 页面不可见时不拉: 后台标签页继续轮询只会白耗来源额度
-        let tick = 0
-        const pull = () => {
-          if (document.visibilityState !== 'visible') return
-          tick += 1
-          const plan = pollPlan({ mode, quiet: allQuiet, tick })
-          if (plan === 'skip') return
-          const refresh = () => fetch(`${BASE}/refresh`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operationId: crypto.randomUUID(), expectedRevision: revision ?? 0, securities: picked.map(id => ({ id, exchange: items[id].exchange, code: items[id].code })) }),
-          })
-            .then(response => response.json())
-            .then(payload => { if (dead) return; if (payload.ok) { setFetched(payload.data.quotes || {}); setError('') } else setError(payload.error?.message || '行情不可用') })
-            .catch(() => { if (!dead) setError('行情不可用') })
-          if (plan === 'refresh') refresh()
-          else if (plan === 'snapshot') {
-            // 只读快照: 省额度用, 但它不重算交易时段, 单靠它醒不过来
-            fetch(`${BASE}/snapshot`)
-              .then(response => response.json())
-              .then(payload => { if (dead) return; if (payload.ok) setFetched(payload.data.quotes || {}); setError(payload.ok ? '' : payload.error?.message || '行情不可用') })
-              .catch(() => { if (!dead) setError('行情不可用') })
-          } else if (securityId) {
-            fetch(`${BASE}/kline?${new URLSearchParams({ securityId, period: 'trend', limit: '250' })}`)
-              .then(response => response.json())
-              // 悬停读数是按 close 逐个对齐的, 必须先清洗: 坏一根就会让读数与光标错位
-              .then(payload => { if (dead) return; if (payload.ok) { setTrend({ securityId, data: { ...payload.data, candles: sanitizeCandles(payload.data?.candles) } }); setError('') } else setError(payload.error?.message || '行情不可用') })
-              .catch(() => { if (!dead) setError('行情不可用') })
-          }
+        const controller = new AbortController()
+        const securities = picked.map(id => ({ id, exchange: items[id].exchange, code: items[id].code }))
+        const delay = floatPollDelay(floatSeconds, allQuiet)
+        let pending = false
+        const current = () => {
+          const data = runtime.getSnapshot().data
+          return !controller.signal.aborted && data?.serverEpoch === epoch && data?.routingRevision === revision
+        }
+        const pull = async () => {
+          if (document.visibilityState !== 'visible' || pending || Date.now() - lastAttempt.current < delay) return
+          lastAttempt.current = Date.now()
+          pending = true
+          try {
+            const data = await runtime.api('/refresh', 'POST', { automatic: true, expectedRoutingRevision: revision, securities }, controller.signal)
+            if (current() && data.serverEpoch === epoch && data.routingRevision === revision) {
+              setFetched({ epoch, revision, quotes: data.quotes })
+              setError(securities.map(({ id }) => data.quotes?.[id]?.lastError?.message).find(Boolean) || '')
+            }
+          } catch (error) {
+            if (current() && !error.cancelled) setError(error.message || '行情不可用')
+          } finally { pending = false }
         }
         pull()
-        // 休市时不设交易节奏的定时器, 但仍留一拍低频检查, 复盘后自动恢复
-        const timer = setInterval(pull, floatPollDelay(floatSeconds, allQuiet))
-        return () => { dead = true; clearInterval(timer) }
-      }, [open, mode, securityId, pickedKey, live, floatSeconds, stateKey])
+        const timer = setInterval(pull, delay)
+        return () => { controller.abort(); clearInterval(timer) }
+      }, [runtime, open, pickedKey, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick])
+    }
+    function useTrendPolling({ enabled, runtime, securityId, context, trading = false }) {
+      React.useEffect(() => {
+        if (!enabled || !securityId) return
+        let timer, stopped = false, turn = 0
+        const pull = async () => {
+          const seq = ++turn
+          clearTimeout(timer)
+          if (document.visibilityState !== 'visible') return
+          const trend = await runtime.loadTrend(securityId)
+          if (stopped || seq !== turn || document.visibilityState !== 'visible') return
+          const delay = runtime.trendDelay(securityId)
+          if (trading || (!trend && delay)) timer = setTimeout(pull, delay || MINUTE_MS)
+        }
+        pull()
+        document.addEventListener('visibilitychange', pull)
+        return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', pull) }
+      }, [enabled, runtime, securityId, context, trading])
+    }
+    // 视口夹取: 悬浮窗位置存的是绝对坐标, 浏览器窗口缩小或页面缩放后必须按当前视口收回来,
+    // 否则整张卡留在可视区外, 除了清站点数据再没法点开
+    const FLOAT_MARGIN = 8, FLOAT_WIDTH = 288, FLOAT_HEIGHT = 210
+    // 浏览器按设备像素取整, 换算出来的缩放比会有千分位误差
+    const SCALE_EPSILON = 0.01
+    // 页面缩放(CSS zoom / transform)不改布局视口, 只放大视觉尺寸: 两者之比就是缩放比
+    const visualScaleOf = element => {
+      const layout = element?.offsetWidth, visual = element?.getBoundingClientRect?.().width
+      return layout > 0 && visual > 0 ? visual / layout : 1
+    }
+    // 视口取布局视口: innerWidth 含经典滚动条, 而 position:fixed 的 left/top 以布局视口为准,
+    // 混用会把卡片右缘压到滚动条底下。没有布局引擎的环境(SSR/静态渲染)读不到视口, 调用方据此跳过夹取
+    const viewportOf = () => {
+      const root = typeof document === 'undefined' ? null : document.documentElement
+      const width = root?.clientWidth || (typeof window === 'undefined' ? 0 : window.innerWidth)
+      const height = root?.clientHeight || (typeof window === 'undefined' ? 0 : window.innerHeight)
+      return width > 0 && height > 0 ? { width, height } : null
+    }
+    // scale 是视觉缩放比(页面 zoom / transform): 视口与 left/top 是布局 px, 卡片实际占位是视觉 px,
+    // 两者混算时缩放越大越会放行越界, 所以统一换算到视觉空间夹完再换回布局坐标
+    function clampFloatPlacement({ x, y, width, height, viewport, scale = 1 }) {
+      // 退化缩放比(0/NaN)会让坐标变成 Infinity/NaN 而把卡片整个弄丢
+      const s = Number.isFinite(scale) && scale > 0 ? scale : 1
+      const clamp = (value, span) => Math.min(Math.max(FLOAT_MARGIN * s, value), Math.max(FLOAT_MARGIN * s, span))
+      const visualWidth = width * s, visualHeight = height * s
+      return { x: clamp(x * s, viewport.width - visualWidth - FLOAT_MARGIN * s) / s, y: clamp(y * s, viewport.height - visualHeight - FLOAT_MARGIN * s) / s }
+    }
+    // 卡片尺寸与视口都要跟: 换模式/开选择器改变高度, 浏览器缩放改变视口。
+    // 尺寸进 state, 视口不进——渲染时现读, state 只在 resize 后触发重渲染, 避免漏一次事件就整段用旧视口
+    function useFloatBox(ref, enabled) {
+      const [box, setBox] = React.useState(() => ({ width: FLOAT_WIDTH, height: FLOAT_HEIGHT, scale: 1 }))
+      const [, setViewportTick] = React.useState(0)
+      React.useEffect(() => {
+        if (!enabled) return
+        const element = ref.current
+        if (!element) return
+        const measure = () => setBox(current => {
+          const width = element.offsetWidth || FLOAT_WIDTH, height = element.offsetHeight || FLOAT_HEIGHT, scale = visualScaleOf(element)
+          return current.width === width && current.height === height && Math.abs(current.scale - scale) < SCALE_EPSILON ? current : { width, height, scale }
+        })
+        const onViewport = () => { measure(); setViewportTick(tick => tick + 1) }
+        measure()
+        const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
+        observer?.observe(element)
+        // 页面缩放不触发 resize, 只改元素视觉尺寸: 观察根元素才能在缩放后重新夹取
+        observer?.observe(document.documentElement)
+        window.addEventListener('resize', onViewport)
+        return () => { observer?.disconnect(); window.removeEventListener('resize', onViewport) }
+      }, [enabled, ref])
+      return box
     }
     // 拖动: 按住非控件区域移动, 松手时把落点写回偏好
     function useFloatingDrag(onDrop) {
       const dragRef = React.useRef(null)
       const clamp = (x, y, el) => {
-        const width = el?.offsetWidth || 288, height = el?.offsetHeight || 210, margin = 8
-        return { x: Math.min(Math.max(margin, x), Math.max(margin, window.innerWidth - width - margin)), y: Math.min(Math.max(margin, y), Math.max(margin, window.innerHeight - height - margin)) }
+        const viewport = viewportOf()
+        return viewport ? clampFloatPlacement({ x, y, width: el?.offsetWidth || FLOAT_WIDTH, height: el?.offsetHeight || FLOAT_HEIGHT, viewport, scale: visualScaleOf(el) }) : { x, y }
       }
       return {
         onPointerDown: e => {
@@ -1717,7 +2055,9 @@ window.__ModuleLoader__.load({
         },
         onPointerMove: e => {
           if (!dragRef.current) return
-          const { x, y } = clamp(e.clientX - dragRef.current.dx, e.clientY - dragRef.current.dy, e.currentTarget)
+          // 指针事件是视觉坐标, 夹取要布局坐标: 混着传会让缩放页里拖动跳位并把错坐标存下来
+          const scale = visualScaleOf(e.currentTarget)
+          const { x, y } = clamp((e.clientX - dragRef.current.dx) / scale, (e.clientY - dragRef.current.dy) / scale, e.currentTarget)
           e.currentTarget.style.left = `${x}px`
           e.currentTarget.style.top = `${y}px`
           e.currentTarget.style.right = 'auto'
@@ -1727,8 +2067,9 @@ window.__ModuleLoader__.load({
           if (!dragRef.current) return
           dragRef.current = null
           e.currentTarget.releasePointerCapture?.(e.pointerId)
-          const box = e.currentTarget.getBoundingClientRect()
-          onDrop({ x: Math.round(box.left), y: Math.round(box.top) })
+          // 落点是视觉坐标, 偏好里存布局坐标: 缩放状态下直接存会让重开后跳位
+          const box = e.currentTarget.getBoundingClientRect(), scale = visualScaleOf(e.currentTarget)
+          onDrop({ x: Math.round(box.left / scale), y: Math.round(box.top / scale) })
         },
       }
     }
@@ -1750,25 +2091,9 @@ window.__ModuleLoader__.load({
     // 宿主把主题 token 内联写在 body 的 style 上, 同色系两套主题切换时明暗标记并不变,
     // 只盯着那个标记会整次漏掉换肤。取实际色值当签名, 才算判断了「主题真的变了」。
     // background 也在签名里: 画布底色就铺的是它, canvas 不透明, 漏掉它等于背景永远不换
-    const themeSignature = t => [t.background, t.textColor, t.gridLine, t.crosshair, t.up, t.down, t.volumeUp, t.volumeDown, t.cost, t.target, t.EMA, t.BBI, ...t.MA, ...t.BOLL].join('|')
-    // 轮询决策。三件事必须同时成立: 收市后不再打上游、又不能永远停在那儿、还不能每分钟真刷一次。
-    // trend 端点不进缓存, 收市后必须彻底停掉; 而 /snapshot 只读缓存不重算交易时段,
-    // 单靠它永远发现不了开市, 所以每隔几拍要用真刷新把状态翻回来
-    const POLL_EVERY = 10
+    const themeSignature = t => [t.background, t.textColor, t.gridLine, t.crosshair, t.up, t.down, t.volumeUp, t.volumeDown, t.cost, t.target, t.EMA, t.BBI, ...t.MA, ...t.BOLL, ...t.MAVOL].join('|')
     // 午休与收盘都不产生新数据, 归同一个安静档
     const QUIET_STATES = new Set(['closed', 'break'])
-    const pollPlan = ({ mode, quiet, tick }) => {
-      const beat = tick % POLL_EVERY === 0
-      if (mode === 'list') return quiet && !beat ? 'snapshot' : 'refresh'
-      // 整十拍必须真刷新一次, 且不能只在已知安静时才刷: 时段只能由刷新结果更新,
-      // 而面板不活跃时它的报价会冻结在 trading —— 那样 quiet 永远翻不过来, 图形模式就
-      // 会一直按交易频率打 trend(该端点不进缓存, 每拍都是真上游)
-      // 刚切进来先把图画出来: 否则要等一个刷新周期, 图形模式会空白十几秒
-      if (tick === 1) return 'trend'
-      if (beat) return 'refresh'
-      return quiet ? 'skip' : 'trend'
-    }
-    // 全部收市后只读快照: 只为发现迟到的复盘, 不必每分钟真打一次上游
     const FLOAT_KEY = 'ssb-floating'
     // ids 为空时退回自选前几只, 否则第一次打开会是一张空窗
     // ids 为 null 表示"从没勾过"(退回默认前五只), 空数组表示"明确一只都不盯", 两者不能混
@@ -1787,37 +2112,58 @@ window.__ModuleLoader__.load({
     const bellIcon = filled => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
       h('path', { d: 'M8 2.2a4 4 0 0 0-4 4v3.1l-1 2.2h10l-1-2.2V6.2a4 4 0 0 0-4-4z', strokeLinejoin: 'round' }),
       h('path', { d: 'M6.5 13.2a1.5 1.5 0 0 0 3 0', fill: 'none', strokeLinecap: 'round' }))
+    const SPARK_WHEEL_RATE = 0.002, SPARK_WHEEL_LINE = 16, SPARK_WIDTH = 264, SPARK_HEIGHT = 88, SPARK_AXIS = 40
     // 分时曲线自绘: 只要一条折线加填充, 不值得为它再挂一个图表实例
     function Sparkline({ candles, preClose, marks, scale }) {
       const values = (candles || []).map(c => finiteOr(c.close)).filter(Number.isFinite)
       const [hover, setHover] = React.useState(null)
-      const [zoom, setZoom] = React.useState(1)
+      const [view, setView] = React.useState({ start: 0, span: 0 })
       const wrapRef = React.useRef(null)
-      // 滚轮缩放纵向范围: React 的 onWheel 走 passive 监听, 只有挂原生监听才拦得住页面滚动。
-      // 依赖点数而不是空依赖: 首帧没有数据时容器还没挂上, 只挂一次会永远拿不到元素
+      const dragRef = React.useRef(null)
+      const total = values.length
+      const width = SPARK_WIDTH, height = SPARK_HEIGHT, plotWidth = width - SPARK_AXIS
+      // 滚轮以指针为锚缩放时间窗: React 的 onWheel 走 passive 监听, 只有挂原生监听才拦得住页面滚动。
+      // 按像素 delta 连续缩放, 触控板的小步滚动不会被放大成整档跳变
       React.useEffect(() => {
         const element = wrapRef.current
         if (!element) return
         const onWheel = event => {
           event.preventDefault()
-          // Shift+滚轮只给横向 delta: 不是缩放手势, 也不能被当成缩小
-          if (!event.deltaY) return
-          setZoom(value => Math.max(1, Math.min(12, value * (event.deltaY < 0 ? 1.2 : 1 / 1.2))))
+          const delta = event.deltaY * (event.deltaMode === 1 ? SPARK_WHEEL_LINE : event.deltaMode === 2 ? height : 1)
+          if (!delta) return
+          const rect = element.getBoundingClientRect()
+          if (!rect.width) return
+          const plotRatio = Math.min(1, Math.max(0, ((event.clientX - rect.left) / rect.width) / (plotWidth / width)))
+          setView(current => {
+            const frame = sparkWindowOf({ total, start: current.start, span: current.span })
+            const anchor = frame.start + plotRatio * (frame.span - 1)
+            const next = sparkZoomOf({ total, start: frame.start, span: frame.span, anchor, factor: Math.exp(delta * SPARK_WHEEL_RATE) })
+            return sparkNormalizeOf({ total, start: next.start, span: next.span })
+          })
         }
         element.addEventListener('wheel', onWheel, { passive: false })
         return () => element.removeEventListener('wheel', onWheel)
-      }, [values.length])
+      }, [total, plotWidth, width, height])
+      // 新的分钟到达时, 全天继续全天, 看历史不动, 贴住尾部才跟随
+      const previousTotal = React.useRef(total)
+      React.useEffect(() => {
+        const before = previousTotal.current
+        previousTotal.current = total
+        if (before === total) return
+        setView(current => sparkFollowOf({ before, total, start: current.start, span: current.span }))
+      }, [total])
       if (!values.length) return null
-      const width = 264, height = 88, axisWidth = 40
-      const plotWidth = width - axisWidth
+      const frame = sparkWindowOf({ total, start: view.start, span: view.span })
+      const visible = values.slice(frame.start, frame.end + 1)
       const base = finiteOr(preClose)
-      // 纵轴只由价格与昨收决定: 标记不参与缩放, 否则成本价离得远时整条分时会被压成一条线
-      const range = sparkRangeOf({ values, preClose, zoom })
-      const low = range.low, high = range.high, span = high - low || 1
-      const yOf = value => height - ((value - low) / span) * height
-      const xOf = index => (index / Math.max(1, values.length - 1)) * plotWidth
-      const line = values.map((value, index) => `${index ? 'L' : 'M'}${xOf(index).toFixed(1)},${yOf(value).toFixed(1)}`).join('')
-      const picked = hover == null ? null : candles?.[hover]
+      // 纵轴只由可见价格决定; 全天视图额外纳入昨收, 缩放后昨收不挤压可见段
+      const range = sparkRangeOf({ values: visible, preClose: frame.span === total ? preClose : null })
+      const low = range.low, high = range.high, priceSpan = high - low || 1
+      const yOf = value => height - ((value - low) / priceSpan) * height
+      const xOf = index => frame.span <= 1 ? plotWidth / 2 : ((index - frame.start) / (frame.span - 1)) * plotWidth
+      const line = visible.map((value, offset) => `${offset ? 'L' : 'M'}${xOf(frame.start + offset).toFixed(1)},${yOf(value).toFixed(1)}`).join('')
+      const hovered = hover != null && hover >= frame.start && hover <= frame.end ? hover : null
+      const picked = hovered == null ? null : candles?.[hovered]
       const price = picked ? finiteOr(picked.close) : NaN
       const pct = Number.isFinite(price) && Number.isFinite(base) && base ? (price - base) / base * 100 : null
       // 标记线常驻, 但只画落在可视区间里的: 超范围的标记不显示, 也不改缩放
@@ -1826,31 +2172,58 @@ window.__ModuleLoader__.load({
       // 标签精度由步长推: 步长 0.1 却按两位显示会把 10.1 与 10.15 印成同一串
       const tickStep = ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) : 1
       const tickDigits = Math.min(4, tickStep >= 1 ? 0 : Math.ceil(-Math.log10(tickStep)))
-      const move = event => {
+      const hoverAt = event => {
         const rect = event.currentTarget.getBoundingClientRect()
-        if (!rect.width) return
+        if (!rect.width) return null
         const ratio = (event.clientX - rect.left) / rect.width
         // 指针落在右侧刻度区时不算读数: 那里没有曲线
-        if (ratio > plotWidth / width) { setHover(null); return }
-        setHover(sparkIndexAt(ratio * width / plotWidth, values.length))
+        if (ratio > plotWidth / width) return null
+        return frame.start + sparkIndexAt(ratio * width / plotWidth, frame.span)
       }
-      return h('div', { ref: wrapRef, className: 'ssb-float-spark-wrap', onPointerMove: move, onPointerLeave: () => setHover(null) },
+      const down = event => {
+        if (event.button !== 0) return
+        dragRef.current = { x: event.clientX, start: frame.start, span: frame.span, moved: false }
+        event.currentTarget.setPointerCapture?.(event.pointerId)
+      }
+      const move = event => {
+        const drag = dragRef.current
+        if (drag && !(event.buttons & 1)) { dragRef.current = null; return }
+        if (drag) {
+          const dx = event.clientX - drag.x
+          if (Math.abs(dx) >= SPARK_DRAG_THRESHOLD) drag.moved = true
+          if (drag.moved) {
+            const delta = Math.round((-dx / Math.max(1, plotWidth)) * drag.span)
+            const next = sparkPanOf({ total, start: drag.start, span: drag.span, delta })
+            setView(sparkNormalizeOf({ total, start: next.start, span: next.span }))
+            setHover(null)
+            return
+          }
+        }
+        setHover(hoverAt(event))
+      }
+      const up = event => {
+        if (!dragRef.current) return
+        dragRef.current = null
+        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+      }
+      const reset = () => { setView({ start: 0, span: 0 }); setHover(null) }
+      return h('div', { ref: wrapRef, className: 'ssb-float-spark-wrap', title: '滚轮缩放时间，拖动平移，双击复位', 'data-window-start': frame.start, 'data-window-span': frame.span, onPointerDown: down, onPointerMove: move, onPointerUp: up, onPointerCancel: up, onLostPointerCapture: () => { dragRef.current = null }, onPointerLeave: () => setHover(null), onDoubleClick: reset },
         h('svg', { className: 'ssb-float-spark', viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': '分时走势' },
           Number.isFinite(base) ? h('line', { className: 'ssb-float-base', x1: 0, x2: plotWidth, y1: yOf(base), y2: yOf(base) }) : null,
           ...lines.map(entry => h('line', { key: entry.mark.id, className: `ssb-float-markline ssb-float-markline-${entry.mark.kind}`, x1: 0, x2: plotWidth, y1: entry.y, y2: entry.y })),
           h('path', { className: 'ssb-float-area', d: `${line}L${plotWidth},${height}L0,${height}Z` }),
           h('path', { className: 'ssb-float-line', d: line }),
-          hover == null ? null : h('line', { className: 'ssb-float-cursor', x1: xOf(hover), x2: xOf(hover), y1: 0, y2: height }),
-          hover == null || !Number.isFinite(price) ? null : h('circle', { className: 'ssb-float-dot', cx: xOf(hover), cy: yOf(price), r: 2.5 })),
+          hovered == null ? null : h('line', { className: 'ssb-float-cursor', x1: xOf(hovered), x2: xOf(hovered), y1: 0, y2: height }),
+          hovered == null || !Number.isFinite(price) ? null : h('circle', { className: 'ssb-float-dot', cx: xOf(hovered), cy: yOf(price), r: 2.5 })),
         h('div', { className: 'ssb-float-axis', 'aria-hidden': true },
           ...ticks.flatMap(tick => {
-            const top = `${Math.min(96, Math.max(4, ((high - tick) / span) * 100))}%`
+            const top = `${Math.min(96, Math.max(4, ((high - tick) / priceSpan) * 100))}%`
             return [
               h('span', { key: `tick-${tick}`, className: 'ssb-float-tick', style: { top } }),
               h('span', { key: `value-${tick}`, className: 'ssb-float-tick-value', style: { top } }, priceTextOf(tick, tickDigits)),
             ]
           })),
-        hover == null || !picked ? null : h('div', { className: 'ssb-float-hover' },
+        hovered == null || !picked ? null : h('div', { className: 'ssb-float-hover' },
           h('span', null, candleTimeText(picked)),
           h('strong', { className: `ssb-number${toneClass(pct)}` }, Number.isFinite(price) ? priceTextOf(price, scale) : '—'),
           h('span', { className: toneClass(pct).trim() }, pct == null ? '' : `${signed(pct.toFixed(2))}%`)))
@@ -1889,7 +2262,8 @@ window.__ModuleLoader__.load({
         ...(picked.length ? picked.map(id => {
           const item = items[id], quote = entryOf(id)?.quote, change = quote?.changePct
           // 盈亏是单只票的深度读数, 只归图形模式: 列表要保持一只票一行, 不换行塞第二行
-          return h('button', { key: id, type: 'button', className: `ssb-float-row${id === securityId ? ' ssb-float-row-on' : ''}`, onClick: () => onPick(id), onPointerEnter: event => onTip(id, event), onPointerLeave: onLeave },
+          const selected = id === securityId
+          return h('button', { key: id, type: 'button', className: `ssb-float-row${selected ? ' ssb-float-row-on' : ''}`, 'aria-pressed': selected, onClick: () => onPick(id), onPointerEnter: event => onTip(id, event), onPointerLeave: onLeave },
             h('span', { className: 'ssb-float-row-name' }, item.alias || item.officialName),
             h('span', { className: 'ssb-float-code' }, item.code),
             h('span', { className: `ssb-float-row-price ssb-number${toneClass(change)}` }, priceTextOf(quote?.last, item.priceScale)),
@@ -1914,31 +2288,30 @@ window.__ModuleLoader__.load({
           h('span', { className: 'ssb-float-price' }, Number.isFinite(last) ? priceTextOf(last, current.priceScale) : '—'),
           h('span', { className: 'ssb-float-pct' }, pct == null ? '—' : `${signed(pct.toFixed(2))}%`),
           pl ? h('span', { className: `ssb-float-pl ssb-number${toneClass(pl.pct) || ' ssb-muted'}`, title: `成本 ${priceTextOf(pl.base, current.priceScale)} · 每股 ${plAmountOf(pl, current.priceScale)}` }, `盈亏 ${plTextOf(pl)}`) : null),
-        // 有兜底数据就画兜底线: 此时"连接失败"已经不成立, 再报错等于把可用的图盖掉
-        !error || offline
-          ? h('div', { className: `ssb-float-chart${toneClass(pct)}` }, h(Sparkline, { key: securityId, candles, preClose, marks: current.marks, scale: current.priceScale }))
-          : h('p', { className: 'ssb-float-error' }, error),
+        !error || candles?.length ? h('div', { className: `ssb-float-chart${toneClass(pct)}` }, h(Sparkline, { key: securityId, candles, preClose, marks: current.marks, scale: current.priceScale })) : null,
+        error ? h('p', { className: 'ssb-float-error', role: 'status' }, error) : null,
         offline ? h('p', { className: 'ssb-float-offline' }, offlineText(offline)) : null,
         // 标记价常驻一行: 图里画得出的是范围内的横线, 范围外的用这行交代, 不必悬停才知道
         (current.marks || []).length ? h('div', { className: 'ssb-float-marks' }, ...(current.marks || []).map(mark => h('span', { key: mark.id, className: mark.kind === 'cost' ? 'ssb-legend-cost' : 'ssb-legend-target' }, `${mark.kind === 'cost' ? '成本' : '卖价'} ${priceTextOf(mark.price, current.priceScale)}`))) : null)
     }
-    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn, refresh, onBell, onLive, onDetail }) {
+    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn, paused, refresh, onBell, onLive, onDetail }) {
       const stampTitle = stamp == null ? '尚未取到行情' : `${stale ? '行情未更新，' : ''}最近价时刻 ${timeText(stamp)}`
       const stampLabel = stamp == null ? `${picked.length} 只，尚未取到行情` : `${picked.length} 只，最近价时刻 ${timeText(stamp)}${stale ? '，数据已过时' : ''}`
-      const refreshLabel = !picked.length ? '还没有勾选观测目标' : error ? `更新失败：${error}，点击重试` : liveOn ? `行情每 ${refresh} 秒自动刷新，点击暂停` : '自动刷新已暂停，点击恢复'
+      const refreshLabel = !picked.length ? '还没有勾选观测目标' : error ? `更新失败：${error}，点击重试` : paused ? '面板已暂停采集，浮窗同步停拍；在面板「更多」里恢复' : liveOn ? `行情每 ${refresh} 秒自动刷新，点击暂停` : '自动刷新已暂停，点击恢复'
       return h('div', { className: 'ssb-float-foot' },
         h('span', { className: `ssb-float-stamp${stale ? ' ssb-float-stamp-stale' : ''}`, title: stampTitle, 'aria-label': stampLabel },
           `${mode === 'kline' && securityId ? `${picked.indexOf(securityId) + 1}/${picked.length}` : `${picked.length} 只`}${stamp == null ? '' : ` · ${clockText(stamp)}`}`),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-bell${alertOn ? ' on' : ''}`, 'aria-label': alertOn ? '关闭标记价提醒' : '开启标记价提醒', 'aria-pressed': alertOn, title: alertOn ? '标记价提醒已开启：现价穿越成本或卖价时通知' : '标记价提醒已关闭', onClick: onBell }, bellIcon(alertOn)),
-        h('button', { type: 'button', className: `ssb-float-icon ssb-float-live${error ? ' ssb-float-live-error' : ''}`, 'aria-label': !picked.length ? '自动刷新不可用' : error ? '重试自动刷新' : liveOn ? '暂停自动刷新' : '恢复自动刷新', 'aria-pressed': liveOn, title: refreshLabel, disabled: !picked.length, onClick: onLive }, liveOn ? pauseIcon() : playIcon()),
+        h('button', { type: 'button', className: `ssb-float-icon ssb-float-live${error ? ' ssb-float-live-error' : ''}`, 'aria-label': !picked.length ? '自动刷新不可用' : paused ? '面板已暂停采集' : error ? '重试自动刷新' : liveOn ? '暂停自动刷新' : '恢复自动刷新', 'aria-pressed': liveOn, title: refreshLabel, disabled: !picked.length || paused, onClick: onLive }, liveOn ? pauseIcon() : playIcon()),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '打开详情', title: securityId ? `打开 ${current?.alias || current?.officialName} 详情` : '还没有可打开的标的', disabled: !securityId, onClick: onDetail }, '⤢'))
     }
     function FloatingTicker({ runtime }) {
       const state = React.useSyncExternalStore(runtime.subscribe, runtime.getSnapshot, runtime.getSnapshot)
       const [floating, setFloating] = usePref(FLOAT_KEY, FLOAT_DEFAULT)
-      const [fetched, setFetched] = React.useState({})
-      const [trend, setTrend] = React.useState(null)
-      const [error, setError] = React.useState('')
+      const [fetched, setFetched] = React.useState(null)
+      const [quoteError, setQuoteError] = React.useState('')
+      const [retryTick, setRetryTick] = React.useState(0)
+      const epoch = state.data?.serverEpoch, revision = state.data?.routingRevision
       const [picker, setPicker] = React.useState(false)
       const items = state.data?.control?.watchlist?.items || {}
       const order = (state.data?.control?.watchlist?.order || []).filter(id => items[id]).sort((a, b) => pinnedFirst(items, a, b))
@@ -1957,18 +2330,31 @@ window.__ModuleLoader__.load({
         setLastChartId(open && mode === 'kline' ? securityId : null)
       }, [open, mode, securityId])
       const drag = useFloatingDrag(update)
+      // 保存的坐标只在渲染时收敛, 不改写偏好: 窗口放大回原尺寸要回到用户拖到的位置
+      const floatRef = React.useRef(null)
+      const floatBox = useFloatBox(floatRef, open)
       // 悬浮窗节奏取自独立偏好, 列表间隔不再参与
       const floatRefresh = floatIntervalOf(state.data?.control?.preferences?.floatRefreshSeconds)
-      useFloatingPolling({ open, mode, securityId: mode === 'kline' ? securityId : null, picked, items, live: floating.live, floatSeconds: floatRefresh, quotes: state.data?.quotes, fetched, revision: state.data?.control?.revision, setFetched, setTrend, setError })
-      // 面板已经刷过的报价先拿来渲染, 悬浮窗自己的 refresh 结果回来后再按 receivedAt 择优:
-      // 否则首次打开要干等一轮上游请求, 列表是空的
+      // 本地报价只在产生它的宿主和路由代际内参与择优。
+      const ownQuotes = fetched && fetched.epoch === epoch && fetched.revision === revision ? fetched.quotes : null
       const entryOf = id => {
-        const panel = state.data?.quotes?.[id], own = fetched[id]
+        const panel = state.data?.quotes?.[id], own = ownQuotes?.[id]
         if (!panel) return own
         if (!own) return panel
         return pickNewest(own.quote, panel.quote) === own.quote ? own : panel
       }
       const quoteOf = id => entryOf(id)?.quote
+      const allQuiet = picked.every(id => QUIET_STATES.has(quoteOf(id)?.sessionState))
+      useFloatingPolling({ runtime, open, picked, items, live: floating.live, paused: state.paused, floatSeconds: floatRefresh, allQuiet, epoch, revision, retryTick, setFetched, setError: setQuoteError })
+      const trading = TRADING_STATES.includes(quoteOf(securityId)?.sessionState) || !quoteOf(securityId)?.sessionState
+      React.useSyncExternalStore(runtime.subscribeTrend, runtime.trendRevision, runtime.trendRevision)
+      const showTrend = open && mode === 'kline' && !picker && floating.live !== false && !state.paused
+      useTrendPolling({ enabled: showTrend, runtime, securityId, context: showTrend ? runtime.trendContext(securityId) : null, trading })
+      const trendData = mode === 'kline' && securityId ? runtime.getTrend(securityId) : null
+      const trendQuote = entryOf(securityId), timezone = items[securityId]?.timezone
+      React.useEffect(() => {
+        if (showTrend && document.visibilityState === 'visible') runtime.updateTrendQuote(securityId, timezone, trendQuote)
+      }, [runtime, showTrend, securityId, timezone, trendQuote, trendData])
       // 标记价提醒的开关与瞬时高亮都是本组件的常驻状态: 必须在提前 return 之前声明
       const [alert, setAlert] = usePref(ALERT_PREF_KEY, ALERT_PREF_DEFAULT)
       const prefError = usePrefError()
@@ -2012,17 +2398,18 @@ window.__ModuleLoader__.load({
       // 切模式/开关面板时行浮层必须收掉: 列表已经不在, 留着就是一块幽灵卡片
       React.useEffect(() => { setRowTip(null) }, [mode, picker, open])
       if (!open) return null
-      const position = floating.x == null || floating.y == null ? {} : { left: floating.x, top: floating.y, right: 'auto', bottom: 'auto' }
+      // 坐标写坏(NaN/非数值)时退回默认右下角锚定: 拿 NaN 当 left 会让整张卡消失
+      const viewport = viewportOf()
+      const placed = Number.isFinite(floating.x) && Number.isFinite(floating.y) && viewport ? clampFloatPlacement({ x: floating.x, y: floating.y, width: floatBox.width, height: floatBox.height, viewport, scale: floatBox.scale }) : null
+      const position = placed ? { left: placed.x, top: placed.y, right: 'auto', bottom: 'auto' } : {}
       const step = delta => {
         const at = picked.indexOf(securityId)
         const next = picked[(at + delta + picked.length) % picked.length]
-        // 只有一只时 next 就是自己, 清掉 trend 反而让图空一转到下一拍才回来
-        if (next && next !== securityId) { setTrend(null); update({ securityId: next }) }
+        if (next && next !== securityId) update({ securityId: next })
       }
       const current = items[securityId]
-      // 分时数据必须和标的绑在一起: 切标的时新请求还没回来, 直接用旧数据会把上一只的价格当成这一只
-      const trendData = trend?.securityId === securityId ? trend.data : null
       const candles = trendData?.candles
+      const error = trendData?.error || quoteError
       // 卡片上的更新时间: 停在旧价上而不显示时刻, 是"看着像实时"的唯一来源。
       // 列表取全部勾选里最旧的一份——有一只停更就有一只价格不能信; 图形模式认图上最后一根的时间
       const stampIds = mode === 'kline' && securityId ? [securityId] : picked
@@ -2045,20 +2432,27 @@ window.__ModuleLoader__.load({
       const greenUp = state.data?.control?.preferences?.colorMode === 'green-up' ? ' ssb-green-up' : ''
       // 勾选写入一律按自选顺序重排, 否则反复勾选会把 ids 变成点击次序, 列表顺序会跳
       const setPicked = ids => { const set = new Set(ids); update({ ids: order.filter(id => set.has(id)) }) }
-      return h('div', { className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: position, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
+      return h('div', { ref: floatRef, className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: position, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
         prefError ? h('div', { className: 'ssb-banner ssb-error', role: 'alert', style: { margin: '0 12px' } }, prefError, h(Button, { onClick: clearPrefError }, '关闭')) : null,
         h(FloatHeader, { mode, picker, current, picked, onStep: step, onMode: next => update({ mode: next }), onPicker: setPicker, onClose: () => update({ open: false }) }),
         picker
           ? h(FloatPicker, { order, items, picked, onPicked: setPicked })
           : mode === 'list'
-            ? h(FloatList, { picked, items, securityId, entryOf, onPick: id => update({ mode: 'kline', securityId: id }), onTip: showRowTip, onLeave: () => setRowTip(null), onScroll: () => setRowTip(null) })
+            ? h(FloatList, { picked, items, securityId, entryOf, onPick: id => update(id === securityId ? { mode: 'kline', securityId: id } : { securityId: id }), onTip: showRowTip, onLeave: () => setRowTip(null), onScroll: () => setRowTip(null) })
             : !current ? h('p', { className: 'ssb-muted' }, '未选择标的') : h(FloatChart, { securityId, current, candles, preClose: base, error, last, pct, offline: trendData?.offline }),
         h(FloatFoot, {
-          mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn: floating.live !== false, refresh: floatRefresh,
+          mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
           onBell: () => { const next = !alertOn; alertStates.current = {}; setAlert({ on: next }); if (next) requestAlertPermission() },
           onLive: () => {
             if (!picked.length) return
+            // 错误态下的按钮就是重试: 重新拉报价, 图形模式同时重校准分时
+            if (error) {
+              update({ live: true })
+              setRetryTick(n => n + 1)
+              if (mode === 'kline' && securityId && trendData?.error) runtime.retryTrend(securityId)
+              return
+            }
             const liveOn = floating.live !== false
             update({ live: !liveOn })
             tools.toast?.show(liveOn ? '已暂停自动刷新，价格不会自己更新' : '已恢复自动刷新')
@@ -2112,7 +2506,7 @@ window.__ModuleLoader__.load({
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const index = e.key === 'ArrowDown' ? Math.min(visible.length - 1, at + 1) : Math.max(0, at - 1); if (visible[index]) choose(visible[index]) }
           if (e.key === 'Escape') runtime.updateView({ view: 'list' })
         } }))),
-        h('div', { role: 'listbox', 'aria-label': '证券搜索结果', className: 'ssb-results' }, ...visible.map(item => h('div', { role: 'option', 'aria-selected': view.selectedId === item.id, key: item.id, className: `ssb-candidate${view.selectedId === item.id ? ' ssb-selected' : ''}`, onClick: () => choose(item) }, h('span', { className: 'ssb-peek', role: 'button', tabIndex: 0, onClick: e => { e.stopPropagation(); runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}${item.currency ? ` · ${item.currency}` : ''}`)), h(Button, { disabled: !!data?.control?.watchlist?.items?.[item.id] || state.busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, data?.control?.watchlist?.items?.[item.id] ? '已在自选' : '加自选')))),
+        h('div', { role: 'listbox', 'aria-label': '证券搜索结果', className: 'ssb-results' }, ...visible.map(item => h('div', { role: 'option', 'aria-selected': view.selectedId === item.id, key: item.id, className: `ssb-candidate${view.selectedId === item.id ? ' ssb-selected' : ''}`, onClick: () => choose(item) }, h('button', { type: 'button', className: 'ssb-peek', onClick: e => { e.stopPropagation(); runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}${item.currency ? ` · ${item.currency}` : ''}`)), h(Button, { disabled: !!data?.control?.watchlist?.items?.[item.id] || state.busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, data?.control?.watchlist?.items?.[item.id] ? '已在自选' : '加自选')))),
         !visible.length ? h('p', { className: 'ssb-muted', style: { margin: 0 } }, view.query ? '暂无匹配。目录未同步时，请先到设置配置并同步目录。' : '输入关键词开始搜索，例如代码、名称或拼音首字母。') : null,
         state.errorCode === 'CATALOG_NOT_READY' ? h('div', { className: 'ssb-banner', style: { margin: 0 } }, '目录未就绪。可以直接浏览市场添加自选。', h(Button, { onClick: () => runtime.updateView({ view: 'browse' }) }, '前往浏览市场')) : null,
         h('div', { className: 'ssb-toolbar', style: { margin: 0 } }, h(Button, { primary: true, disabled: !view.selectedId || !!data?.control?.watchlist?.items?.[view.selectedId] || state.busy.write, onClick: quiet(async () => { await runtime.mutate('add', { securityId: view.selectedId }); runtime.updateView({ view: 'list', selectedId: null }) }) }, data?.control?.watchlist?.items?.[view.selectedId] ? '已在自选' : '确认添加'))))
@@ -2245,7 +2639,7 @@ window.__ModuleLoader__.load({
                   h('summary', { className: 'ssb-muted' }, `接口反代${status?.endpointsCovered ? `（已覆盖 ${status.endpointsCovered} 项）` : ''}`),
                   h('p', { className: 'ssb-muted', style: { gridColumn: '1 / -1' } }, '自建反向代理或镜像站时替换对应地址，留空使用官方默认。路径与参数由本插件拼接，反代只需原样转发。'),
                   h('div', { className: 'ssb-form-grid' }, ...adapter.endpointKeys.map(({ key, label }) => field(label, (p.endpoints || {})[key] || '', value => { const endpoints = { ...p.endpoints }; if (value) endpoints[key] = value; else delete endpoints[key]; providerChange(p.id, { endpoints: Object.keys(endpoints).length ? endpoints : undefined }) }, { placeholder: '官方默认', spellCheck: false })))) : null,
-                h('details', { key: 'obs-' + p.id, style: { gridColumn: '1 / -1' } }, h('summary', { className: 'ssb-muted' }, '运行状态'), status?.recentRequests?.length ? h('ul', { className: 'ssb-reqlog' }, ...status.recentRequests.slice(0, 5).map((r, i) => h('li', { key: i }, `${timeText(r.at)} · ${r.url} · ${r.status} · ${r.ms}ms`))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；启用并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
+                h('details', { key: 'obs-' + p.id, style: { gridColumn: '1 / -1' } }, h('summary', { className: 'ssb-muted' }, '运行状态'), status?.recentRequests?.length ? h('ul', { className: 'ssb-reqlog' }, ...status.recentRequests.slice(0, 5).map((r, i) => h('li', { key: i }, `${timeText(r.at)} · ${r.label} · ${r.status} · ${r.ms}ms`))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；启用并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
       })
       const routeRows = Object.keys(MARKET_LABEL).map(market => {
         const caps = ['catalog', 'search', 'quotes', 'kline', 'trend', ...(['XSHG', 'XSHE'].includes(market) ? ['calendar'] : [])]
@@ -2285,7 +2679,7 @@ window.__ModuleLoader__.load({
             probe ? h('span', {
               className: `ssb-probe-result ${probe.status === 'ready' ? 'ssb-probe-ok' : 'ssb-probe-bad'}`,
               title: probe.error ? `${probe.error.code || ''} ${probe.error.message || ''}`.trim() : `耗时 ${probe.ms}ms`,
-            }, probe.status === 'ready' ? `✓ ${probe.ms ?? '—'}ms` : '✗') : null)
+            }, probe.status === 'ready' ? `✓ ${probe.ms ?? '—'}ms` : probe.status === 'skipped' ? '未测' : '✗') : null)
         })
         // 备源与延迟只对报价/K线/分时有意义,收进行内折叠,避免八市场铺成三屏;
         // 分时目前只有一个源, 没有第二个声明者时这一行恒为空操作, 不渲染
@@ -2368,9 +2762,9 @@ window.__ModuleLoader__.load({
     const CSS = `
 .ssb-root,.ssb-float-root { --ssb-accent:var(--dsw-alias-brand-primary); --ssb-accent-deep:var(--dsw-alias-button-primary-hover); --ssb-on-accent:var(--dsw-alias-label-primary-inverted); --ssb-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent); --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-warn:var(--dsw-alias-state-warn-primary); --ssb-danger:var(--dsw-alias-state-error-primary); --ssb-bg:var(--dsw-alias-bg-layer-1); --ssb-bg-sub:var(--dsw-alias-bg-layer-2); --ssb-bg-muted:var(--dsw-alias-bg-module-platform); --ssb-border:var(--dsw-alias-border-l2); --ssb-text:var(--dsw-alias-label-primary); --ssb-text-sub:var(--dsw-alias-label-secondary); --ssb-text-dim:var(--dsw-alias-label-tertiary); --ssb-hover:var(--dsw-alias-interactive-bg-hover); --ssb-radius-sm:var(--dsw-radius-sm); --ssb-radius-md:var(--dsw-radius-md); --ssb-radius-lg:var(--dsw-radius-lg); }
 /* 图表区分色: 亮色取中低明度保证白底上不糊, 取值由 test/chart-colors.test.mjs 卡对比度与线间色差 */
-.ssb-root,.ssb-float-root { --ssb-chart-ma-fast: hsl(45 96% 40%); --ssb-chart-ma-mid: hsl(280 88% 52%); --ssb-chart-ma-slow: hsl(189 94% 38%); --ssb-chart-ma-long: hsl(239 84% 56%); --ssb-chart-ema: hsl(330 81% 50%); --ssb-chart-boll-mid: hsl(217 91% 50%); --ssb-chart-boll-rail: hsl(213 90% 62%); --ssb-chart-bbi: hsl(160 84% 34%); --ssb-chart-cost: hsl(20 92% 45%); --ssb-chart-target: hsl(305 80% 45%); }
+.ssb-root,.ssb-float-root { --ssb-chart-ma-fast: hsl(45 96% 40%); --ssb-chart-ma-mid: hsl(280 88% 52%); --ssb-chart-ma-slow: hsl(189 94% 38%); --ssb-chart-ma-long: hsl(239 84% 56%); --ssb-chart-ema: hsl(330 81% 50%); --ssb-chart-boll-mid: hsl(217 91% 50%); --ssb-chart-boll-rail: hsl(213 90% 62%); --ssb-chart-bbi: hsl(160 84% 34%); --ssb-chart-mavol-fast: hsl(120 90% 38%); --ssb-chart-mavol-slow: hsl(74 80% 26%); --ssb-chart-cost: hsl(20 92% 45%); --ssb-chart-target: hsl(305 80% 45%); }
 /* 暗色整体提亮一档, 否则深色线条直接溶进背景; 明暗标记由宿主写在 body 上 */
-[data-ds-dark-theme] .ssb-root,[data-ds-dark-theme] .ssb-float-root { --ssb-chart-ma-fast: hsl(45 96% 58%); --ssb-chart-ma-mid: hsl(280 90% 72%); --ssb-chart-ma-slow: hsl(189 90% 58%); --ssb-chart-ma-long: hsl(239 88% 76%); --ssb-chart-ema: hsl(330 85% 68%); --ssb-chart-boll-mid: hsl(217 92% 68%); --ssb-chart-boll-rail: hsl(213 94% 80%); --ssb-chart-bbi: hsl(160 80% 56%); --ssb-chart-cost: hsl(20 95% 58%); --ssb-chart-target: hsl(305 85% 70%); }
+[data-ds-dark-theme] .ssb-root,[data-ds-dark-theme] .ssb-float-root { --ssb-chart-ma-fast: hsl(45 96% 58%); --ssb-chart-ma-mid: hsl(280 90% 72%); --ssb-chart-ma-slow: hsl(189 90% 58%); --ssb-chart-ma-long: hsl(239 88% 76%); --ssb-chart-ema: hsl(330 85% 68%); --ssb-chart-boll-mid: hsl(217 92% 68%); --ssb-chart-boll-rail: hsl(213 94% 80%); --ssb-chart-bbi: hsl(160 80% 56%); --ssb-chart-mavol-fast: hsl(120 90% 60%); --ssb-chart-mavol-slow: hsl(74 80% 48%); --ssb-chart-cost: hsl(20 95% 58%); --ssb-chart-target: hsl(305 85% 70%); }
 /* 悬浮盯盘挂在 body 上, 与面板同源取色但不需要面板的整屏布局 */
 .ssb-root { height:100%; min-width:0; overflow:auto; color:var(--ssb-text); background:var(--ssb-bg); font:inherit; font-size:13px; line-height:20px; }
 .ssb-float-root { color:var(--ssb-text); font:inherit; font-size:13px; line-height:20px; }
@@ -2494,7 +2888,8 @@ window.__ModuleLoader__.load({
 .ssb-float-pl { margin-left:auto; font-size:11px; }
 .ssb-float-spark { width:100%; height:88px; display:block; }
 /* 分时悬停: 光标线、标记线与读出浮层 */
-.ssb-float-spark-wrap { position:relative; }
+.ssb-float-spark-wrap { position:relative; cursor:crosshair; user-select:none; touch-action:pan-y; }
+.ssb-float-spark-wrap:active { cursor:grabbing; }
 .ssb-float-markline { stroke:var(--ssb-text-dim); stroke-width:1; stroke-dasharray:2 3; vector-effect:non-scaling-stroke; opacity:.75; }
 .ssb-float-markline-cost { stroke:var(--ssb-chart-cost); }
 .ssb-float-markline-target { stroke:var(--ssb-chart-target); }
@@ -2539,7 +2934,7 @@ window.__ModuleLoader__.load({
 .ssb-picker-all { flex:0 0 auto; padding:1px 6px; font:inherit; font-size:11px; color:var(--ssb-accent); background:transparent; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); cursor:pointer; }
 .ssb-picker-all:hover { border-color:var(--ssb-accent); }
 .ssb-float-row { display:flex; align-items:baseline; column-gap:8px; padding:4px 6px; font:inherit; text-align:left; color:inherit; background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
-.ssb-float-row:hover { background:var(--dsw-alias-interactive-bg-hover); }
+.ssb-float-row:not(.ssb-float-row-on):hover { background:var(--dsw-alias-interactive-bg-hover); }
 .ssb-float-row-on { background:var(--ssb-accent-wash); }
 .ssb-float-row-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* 代码用小号淡字: 只说清"是哪只", 不跟名称抢注意力 */
@@ -2589,6 +2984,7 @@ window.__ModuleLoader__.load({
 /* 图例指标色与图表 series 色板一一对应(图表侧只能吃具体色值, 无法引用主题变量) */
 .ssb-ma-0 { color:var(--ssb-chart-ma-fast); }.ssb-ma-1 { color:var(--ssb-chart-ma-mid); }.ssb-ma-2 { color:var(--ssb-chart-ma-slow); }.ssb-ma-3 { color:var(--ssb-chart-ma-long); }
 .ssb-ema { color:var(--ssb-chart-ema); }
+.ssb-mavol-0 { color:var(--ssb-chart-mavol-fast); }.ssb-mavol-1 { color:var(--ssb-chart-mavol-slow); }
 .ssb-boll-0 { color:var(--ssb-chart-boll-mid); }.ssb-boll-1 { color:var(--ssb-chart-boll-rail); }.ssb-boll-2 { color:var(--ssb-chart-boll-rail); }
 .ssb-bbi { color:var(--ssb-chart-bbi); }
 .ssb-menu-title { padding:8px 8px 2px; font-size:11px; color:var(--ssb-text-dim); }.ssb-kline-holder { height:340px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); }
@@ -2597,7 +2993,7 @@ window.__ModuleLoader__.load({
 .ssb-kline-tip { position:absolute; z-index:3; width:200px; padding:8px 10px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg-sub); box-shadow:var(--dsw-shadow-lv3); font-size:12px; line-height:1.5; color:var(--ssb-text-sub); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; pointer-events:none; }
 .ssb-kline-tip-time { color:var(--ssb-text); }.ssb-kline-skeleton { height:340px; border:1px dashed var(--ssb-border); border-radius:var(--ssb-radius-sm); display:flex; align-items:center; justify-content:center; color:var(--ssb-text-sub); margin-bottom:8px; }
 .ssb-detail-grid { display:grid; grid-template-columns:minmax(0,1fr) 240px; gap:16px; align-items:start; }.ssb-detail-side { min-width:0; }.ssb-detail-side .ssb-facts { grid-template-columns:auto minmax(0,1fr); gap:6px 12px; }.ssb-detail-side .ssb-facts dt { white-space:nowrap; }
-.ssb-empty { padding:48px 16px; color:var(--ssb-text-sub); text-align:center; font-size:14px; }.ssb-banner { border:1px solid var(--ssb-border); border-left:3px solid var(--ssb-warn); border-radius:var(--ssb-radius-sm); padding:12px; margin:12px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }.ssb-banner-ok { border-left-color:var(--ssb-ok); }.ssb-error { border-left-color:var(--ssb-danger); }.ssb-banner-floating { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:80; width:min(720px,92vw); margin:0; background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); }.ssb-banner p { margin:0; }.ssb-search-view { max-width:760px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg); padding-bottom:4px; }.ssb-panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px; border-bottom:.5px solid var(--ssb-border); flex-wrap:wrap; }.ssb-panel-head h2 { font-size:16px; margin:0; }.ssb-panel-body { padding:16px; display:flex; flex-direction:column; gap:12px; }.ssb-form-row { display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap; }.ssb-form-row > .ssb-field { flex:0 0 176px; }.ssb-search-label { display:grid; gap:8px; margin-top:20px; }.ssb-form-row > .ssb-search-label { flex:1 1 300px; margin-top:0; }.ssb-results { display:grid; gap:8px; margin:16px; }.ssb-candidate { padding:10px 12px; display:flex; justify-content:space-between; align-items:center; gap:12px; background:transparent; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); color:var(--ssb-text); font:inherit; cursor:pointer; }.ssb-candidate:hover { border-color:var(--ssb-accent); }.ssb-candidate.ssb-selected { background:var(--ssb-accent-wash); border-color:var(--ssb-accent); }.ssb-peek { display:flex; flex:1; flex-direction:column; gap:2px; text-align:left; cursor:pointer; min-width:0; }.ssb-peek:hover strong { text-decoration:underline; }.ssb-provider { border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); padding:16px; margin:12px 0; min-width:0; }.ssb-provider legend { padding:0 6px; color:var(--ssb-text-sub); }.ssb-provider details { grid-column:1 / -1; }.ssb-provider summary { cursor:pointer; }.ssb-reqlog { margin:8px 0 0; padding:0 0 0 18px; color:var(--ssb-text-sub); }.ssb-form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }.ssb-route-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(132px,1fr)); gap:12px; }.ssb-route-cell { display:grid; gap:6px; min-width:0; }.ssb-route-cell-label { color:var(--ssb-text-sub); font-size:11px; }.ssb-route-cell select { width:100%; min-width:0; }.ssb-route-advanced { margin-top:12px; }.ssb-route-advanced > summary { cursor:pointer; }.ssb-route-tune { display:flex; align-items:flex-end; gap:12px; flex-wrap:wrap; padding:8px 0; border-top:1px solid var(--ssb-border); }.ssb-route-tune-label { min-width:32px; color:var(--ssb-text-sub); }.ssb-route-delay { flex:0 0 120px; }
+.ssb-empty { padding:48px 16px; color:var(--ssb-text-sub); text-align:center; font-size:14px; }.ssb-banner { border:1px solid var(--ssb-border); border-left:3px solid var(--ssb-warn); border-radius:var(--ssb-radius-sm); padding:12px; margin:12px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }.ssb-banner-ok { border-left-color:var(--ssb-ok); }.ssb-error { border-left-color:var(--ssb-danger); }.ssb-banner-floating { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:80; width:min(720px,92vw); margin:0; background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); }.ssb-banner p { margin:0; }.ssb-search-view { max-width:760px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg); padding-bottom:4px; }.ssb-panel-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px; border-bottom:.5px solid var(--ssb-border); flex-wrap:wrap; }.ssb-panel-head h2 { font-size:16px; margin:0; }.ssb-panel-body { padding:16px; display:flex; flex-direction:column; gap:12px; }.ssb-form-row { display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap; }.ssb-form-row > .ssb-field { flex:0 0 176px; }.ssb-search-label { display:grid; gap:8px; margin-top:20px; }.ssb-form-row > .ssb-search-label { flex:1 1 300px; margin-top:0; }.ssb-results { display:grid; gap:8px; margin:16px; }.ssb-candidate { padding:10px 12px; display:flex; justify-content:space-between; align-items:center; gap:12px; background:transparent; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); color:var(--ssb-text); font:inherit; cursor:pointer; }.ssb-candidate:hover { border-color:var(--ssb-accent); }.ssb-candidate.ssb-selected { background:var(--ssb-accent-wash); border-color:var(--ssb-accent); }.ssb-peek { display:flex; flex:1; flex-direction:column; gap:2px; text-align:left; cursor:pointer; min-width:0; background:none; border:0; padding:0; font:inherit; color:inherit; }.ssb-peek:hover strong { text-decoration:underline; }.ssb-provider { border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); padding:16px; margin:12px 0; min-width:0; }.ssb-provider legend { padding:0 6px; color:var(--ssb-text-sub); }.ssb-provider details { grid-column:1 / -1; }.ssb-provider summary { cursor:pointer; }.ssb-reqlog { margin:8px 0 0; padding:0 0 0 18px; color:var(--ssb-text-sub); }.ssb-form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }.ssb-route-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(132px,1fr)); gap:12px; }.ssb-route-cell { display:grid; gap:6px; min-width:0; }.ssb-route-cell-label { color:var(--ssb-text-sub); font-size:11px; }.ssb-route-cell select { width:100%; min-width:0; }.ssb-route-advanced { margin-top:12px; }.ssb-route-advanced > summary { cursor:pointer; }.ssb-route-tune { display:flex; align-items:flex-end; gap:12px; flex-wrap:wrap; padding:8px 0; border-top:1px solid var(--ssb-border); }.ssb-route-tune-label { min-width:32px; color:var(--ssb-text-sub); }.ssb-route-delay { flex:0 0 120px; }
 .ssb-switch { display:inline-flex; align-items:center; gap:8px; cursor:pointer; position:relative; }.ssb-switch input[type="checkbox"] { position:absolute; opacity:0; width:1px; height:1px; }.ssb-switch__track { display:inline-flex; flex-shrink:0; align-items:center; width:34px; height:19px; padding:3px; border-radius:999px; background:var(--ssb-bg-muted); border:1px solid var(--ssb-border); transition:background .15s ease; }.ssb-switch__thumb { width:13px; height:13px; border-radius:50%; background:var(--ssb-text-sub); transition:transform .15s ease; }.ssb-switch input[type="checkbox"]:checked + .ssb-switch__track { background:var(--ssb-accent); }.ssb-switch input[type="checkbox"]:checked + .ssb-switch__track .ssb-switch__thumb { transform:translateX(13px); background:var(--ssb-bg); }.ssb-switch input[type="checkbox"]:focus-visible + .ssb-switch__track { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }.ssb-switch input[type="checkbox"]:disabled + .ssb-switch__track { opacity:.5; cursor:not-allowed; }.ssb-switch:hover .ssb-switch__track { border-color:var(--ssb-accent); }
 @media(max-width:720px) { .ssb-detail-grid { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:959px) { .ssb-page { padding:16px; } }
@@ -2647,7 +3043,7 @@ window.__ModuleLoader__.load({
           data && view.overlay ? h(Overlay, { runtime, state, layout }) : null))
     }
     return {
-      inject: ['slots', 'locale', 'layout'],
+      inject: ['slots', 'layout'],
       apply(ctx) {
         if (!ctx.slots?.inject || !ctx.layout?.panelInfo?.subscribe) return
         const bus = tools.setupCommonTools(ctx)
@@ -2674,7 +3070,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, pollPlan, QUIET_STATES, POLL_EVERY, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, rowTipPositionOf, sparkRangeOf, sparkTicksOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, selectEntries, offlineText, offlinePrefix, floatReadout },
+      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, selectEntries, offlineText, offlinePrefix, floatReadout },
     }
   },
 })
