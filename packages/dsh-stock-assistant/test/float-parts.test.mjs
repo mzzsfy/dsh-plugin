@@ -58,6 +58,15 @@ test('一只都没勾时列表给引导, 刷新按钮不可用', async () => {
   assert.match(foot, /停|刷新/, '禁用态仍要说明原因')
 })
 
+test('面板暂停采集时底部如实说明且不提供无效的恢复按钮', async () => {
+  const { FloatFoot } = await load()
+  const foot = renderToStaticMarkup(React.createElement(FloatFoot, { mode: 'list', securityId: order[0], picked: order, current: items[order[0]], stamp: Date.now(), stale: false, alertOn: false, error: '', liveOn: true, paused: true, refresh: 3, onBell() {}, onLive() {}, onDetail() {} }))
+  assert.match(foot, /面板已暂停采集/)
+  assert.doesNotMatch(foot, /行情每 3 秒自动刷新/, '暂停时不能再宣称在自动刷新')
+  assert.match(foot, /aria-label="面板已暂停采集"/)
+  assert.match(foot, /disabled=""/, '暂停由面板恢复, 浮窗按钮不再可点')
+})
+
 test('底部文案用悬浮盯盘自己的间隔', async () => {
   const { FloatFoot } = await load()
   const foot = renderToStaticMarkup(React.createElement(FloatFoot, { mode: 'list', securityId: order[0], picked: order, current: items[order[0]], stamp: Date.now(), stale: false, alertOn: false, error: '', liveOn: true, refresh: 3, onBell() {}, onLive() {}, onDetail() {} }))
@@ -69,7 +78,7 @@ test('悬浮窗底部取独立偏好, 不借列表间隔', async () => {
   const api = await load()
   api.__store.set('ssb-floating', JSON.stringify({ open: true, live: true, mode: 'list', ids: order, securityId: null, x: null, y: null }))
   const control = { revision: 1, routingRevision: 0, watchlist: { order, items }, preferences: { refreshSeconds: 60, colorMode: 'red-up', floatRefreshSeconds: 3 } }
-  const runtime = { getSnapshot: () => ({ data: { control, quotes: {} }, view: {}, busy: {} }), subscribe: () => () => {}, updateView() {}, openDetail() {} }
+  const runtime = { getSnapshot: () => ({ data: { control, quotes: {} }, view: {}, busy: {} }), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, trendContext: () => 'test', getTrend: () => null, updateView() {}, openDetail() {} }
   const html = renderToStaticMarkup(React.createElement(api.FloatingTicker, { runtime }))
   assert.match(html, /行情每 3 秒自动刷新/, '底部取悬浮偏好')
   assert.ok(!html.includes('行情每 60 秒'), '列表间隔不参与')
@@ -80,7 +89,7 @@ test('自选手动顺序改变后，悬浮列表按新顺序显示已选标的',
   api.__store.set('ssb-floating', JSON.stringify({ open: true, mode: 'list', ids: [...order, 'removed'] }))
   const quotes = { [order[1]]: { quote: { changePct: '2' } }, [order[2]]: { quote: { changePct: '1' } } }
   const snapshot = { data: { control: { watchlist: { order: [order[2], order[1], order[0]], items }, preferences: {} }, quotes }, view: { sort: 'desc' } }
-  const runtime = { getSnapshot: () => snapshot, subscribe: () => () => {} }
+  const runtime = { getSnapshot: () => snapshot, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, trendContext: () => 'test', getTrend: () => null }
   const html = renderToStaticMarkup(React.createElement(api.FloatingTicker, { runtime })).split('</style>').at(-1)
   assert.deepEqual(Array.from(html.matchAll(/class="ssb-float-row-name">([^<]+)/g), match => match[1]), ['上证指数', '万科A', '贵州茅台'])
 })

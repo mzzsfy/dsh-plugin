@@ -70,35 +70,6 @@ test('激活 tab 失效时回退全部', async () => {
   assert.equal(resolveTab(tabs, undefined), tabs[0])
 })
 
-// 轮询决策三件事必须同时成立: 收市后不打上游、又不能永远停在那儿、还不能每分钟真刷一次.
-// 另有一条例外: 切到某只标的后第一拍先拉一次分时, 否则图形模式要空等一个刷新周期
-test('轮询决策: 收市不打 trend(首拍除外), 但自己醒得过来', async () => {
-  const { pollPlan } = await load()
-  // 开市: 列表刷卡, 图形打分时
-  assert.equal(pollPlan({ mode: 'list', quiet: false, tick: 1 }), 'refresh')
-  assert.equal(pollPlan({ mode: 'kline', quiet: false, tick: 1 }), 'trend')
-  // 安静档: 列表走只读快照省额度; 图形彻底停掉——trend 端点不进缓存, 每拍都是真上游
-  assert.equal(pollPlan({ mode: 'list', quiet: true, tick: 1 }), 'snapshot')
-  assert.equal(pollPlan({ mode: 'kline', quiet: true, tick: 1 }), 'trend', '刚切进来先出一张图, 不能空白等一个周期')
-  assert.equal(pollPlan({ mode: 'kline', quiet: true, tick: 9 }), 'skip')
-})
-
-// 关键: 时段只能由刷新结果更新, 而面板不活跃时它的报价会冻结在 trading.
-// 如果只在「已知安静」时才刷新, quiet 就永远翻不过来, 图形模式会无限打 trend
-test('图形模式整十拍无条件真刷新, 才能从 trading 翻到安静', async () => {
-  const { pollPlan } = await load()
-  for (const tick of [10, 20, 30]) {
-    assert.equal(pollPlan({ mode: 'kline', quiet: false, tick }), 'refresh', `第 ${tick} 拍必须真刷新, 否则收市永远发现不了`)
-    assert.equal(pollPlan({ mode: 'kline', quiet: true, tick }), 'refresh')
-    assert.equal(pollPlan({ mode: 'list', quiet: false, tick }), 'refresh')
-  }
-  // 整十拍之间: 开市打分时, 收市静默(首拍例外, 见上)
-  for (const tick of [1, 5, 9, 11, 19]) {
-    assert.equal(pollPlan({ mode: 'kline', quiet: false, tick }), 'trend')
-    assert.equal(pollPlan({ mode: 'kline', quiet: true, tick }), tick === 1 ? 'trend' : 'skip')
-  }
-})
-
 // 点击包装必须把 promise 交回去: 重命名要在写入成功后才迁移折叠态, 拿不到 promise
 // 就只能提前改本地状态, 名字不合规时服务端 400 而旧组已经展开了
 test('点击包装返回 promise, 且吞掉异常不产生未处理拒绝', async () => {
@@ -156,7 +127,7 @@ test('主题签名能分辨换肤, 但不被无关字段干扰', async () => {
     background: '#fff', textColor: '#334155', gridLine: '#e2e8f0', crosshair: '#94a3b8',
     up: '#dc2626', down: '#16a34a', volumeUp: '#dc262673', volumeDown: '#16a34a73',
     cost: '#7c3aed', target: '#a21caf', EMA: '#c026d3', BBI: '#0f766e',
-    MA: ['#a16207', '#b91c1c', '#1d4ed8', '#334155'], BOLL: ['#1d4ed8', '#60a5fa'],
+    MA: ['#a16207', '#b91c1c', '#1d4ed8', '#334155'], BOLL: ['#1d4ed8', '#60a5fa'], MAVOL: ['#4d7c0f', '#a16207'],
   }
   const base = themeSignature(theme)
   // 同色系换主题: 背景与文字微调, 其余不动
@@ -167,4 +138,6 @@ test('主题签名能分辨换肤, 但不被无关字段干扰', async () => {
   assert.notEqual(themeSignature({ ...theme, MA: ['#000', ...theme.MA.slice(1)] }), base, '指标线换色必须重涂')
   // 背景变化必须重涂: 画布底色铺的就是它, canvas 不透明, 漏掉等于换了主题背景还停在旧色
   assert.notEqual(themeSignature({ ...theme, background: '#000' }), base, '背景变化必须重涂')
+  // 量均线是后加的一组 token: 签名漏了它就只在重涂时漏掉两条线
+  assert.notEqual(themeSignature({ ...theme, MAVOL: ['#000', theme.MAVOL[1]] }), base, '量均线换色必须重涂')
 })
