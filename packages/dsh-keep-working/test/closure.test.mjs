@@ -7,6 +7,7 @@ import {
   FILE_WRITE_TOOLS,
   assistantText,
   closureVerdict,
+  declaredClosure,
   humanInitiatedTurn,
   lastAssistantText,
   matchMarker,
@@ -160,6 +161,15 @@ test('S5 无文件写入且末行 BLOCKED:结案', () => {
   const verdict = closureVerdict(events, TURN)
   assert.equal(verdict.closed, true)
   assert.equal(verdict.reason, 'marker')
+})
+
+test('S5b declaredClosure 只认末行标记,不认 present', () => {
+  const marked = [turnStart(0, TURN), userMessage(1), assistant(2, TURN, '结论\nTASK_DONE')]
+  assert.equal(declaredClosure(marked, TURN), true)
+  const delivered = [turnStart(0, TURN), userMessage(1), toolCall(2, TURN, 'write'), presented(3, TURN)]
+  assert.equal(declaredClosure(delivered, TURN), false, 'present 是交付,不是结案声明')
+  const spoken = [turnStart(0, TURN), userMessage(1), assistant(2, TURN, '继续做')]
+  assert.equal(declaredClosure(spoken, TURN), false)
 })
 
 test('S6 有文件写入时标记无效:未结案', () => {

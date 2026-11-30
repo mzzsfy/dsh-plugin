@@ -261,8 +261,8 @@ window.__ModuleLoader__.load({
           ),
           numberRow(
             'maxConsecutive',
-            '最多连续补发',
-            '同一回合连续补发到该次数就停手,等你回来处理',
+            '快速补发次数',
+            '连续补发的前几次按冷却节奏跑,超过该次数后改为低频(退避上界间隔)继续,不会停手',
             config.maxConsecutive,
             false,
             (next) => patch('maxConsecutive', next),

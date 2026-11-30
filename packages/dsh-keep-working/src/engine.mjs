@@ -7,7 +7,8 @@
 
 import {
   closureVerdict,
-  humanInitiatedTurn,
+  declaredClosure,
+  humanJoinedTurn,
   tailAssistantText,
   turnInitiator,
 } from './closure.mjs'
@@ -17,8 +18,8 @@ import { REJECTED_BLOCK_CODE, rearmGoal } from './goal.mjs'
 import { pendingInbox, QUEUED_RESUME_TEXT } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 
-/** 宿主重启产生的取消原因;只有这些值得在重启后补一次。 */
-const RESTART_CANCEL_CAUSES = new Set(['disposed', 'legacy'])
+/** 宿主重启或账号态变化产生的取消原因;这些值得在重启/重新登录后补一次。 */
+const RESTART_CANCEL_CAUSES = new Set(['disposed', 'legacy', 'hook'])
 
 /**
  * 会停住 agent 的回合终态。
@@ -30,6 +31,16 @@ const QUEUE_RECOVERY_KINDS = new Set(['error', 'max-tokens', 'interrupted', 'blo
 
 /** 自己发出的消息 id 只保留近期,避免长期驻留。 */
 const SENT_ID_MEMORY = 50
+
+/** 离线探测连续失败多少次后放行一次(间隔 15s 时约 5 分钟)。 */
+const OFFLINE_RELEASE_ATTEMPTS = 20
+
+/** 拿不到 live agent 时的重试节奏;关标签页的窗口通常几秒内就恢复。 */
+const AGENT_RETRY_ATTEMPTS = 10
+const AGENT_RETRY_MS = 30_000
+
+/** 会话事件读取失败的退避;读不到事件时判定作废,重试才能补上。 */
+const OBSERVE_RETRY_MS = [2_000, 10_000, 30_000]
 
 /** 内存状态按会话驻留;只保留近期活跃的会话,闲置状态回收。 */
 export const MAX_SESSION_STATES = 256
@@ -59,6 +70,8 @@ export function createEngine({
         pendingTimer: undefined,
         pending: undefined,
         sentIds: new Set(),
+        // 连续离线探测次数:达到阈值放行一次,避免探测口径把恢复永久挂住
+        offlineRetries: 0,
         // 回合事件代际:异步观察返回后据此丢弃过期判定
         version: 0,
         // 在途观察计数:回收闲置状态时不得删掉正在判定的会话
@@ -141,28 +154,41 @@ export function createEngine({
         if (!answered && verdict.reason !== 'file-write-requires-present') {
           return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
         }
-        if (turnInitiator(events, turn) !== 'user') return undefined
+        // 系统发起的回合(子 agent 回灌、后台任务、定时唤醒)不追纯文本结案:
+        // 那个回合本来就是被事件拉起来的,没交代也不代表任务停住。
+        // 但写文件不交付是硬约束,与人发起的回合同一口径。
+        if (turnInitiator(events, turn) !== 'user') {
+          return verdict.reason === 'file-write-requires-present'
+            ? { reason: 'closure', text: config.closureText }
+            : undefined
+        }
         return { reason: 'closure', text: config.closureText }
       }
       case 'error': {
-        if (closureVerdict(events, turn, { enforce: config.enforceClosure }).closed) return { closed: true }
+        // 失败回合是被打断的,不是模型自愿收尾:present 只是中途交付,
+        // 用它判结案会让"交付过一份文件之后报错"永远静默。只有末行标记才算声明。
+        if (declaredClosure(events, turn)) return { closed: true }
         const failure = parseFailureFacts(reason.error)
-        if (failure === undefined) return undefined
-        if (config.classify && !isTransientFailure(failure, config.retryableErrorPatterns)) {
-          log(`跳过永久错误 ${failure.code}: ${failure.message}`)
+        if (failure === undefined) {
+          // 载荷形状不认识也必须恢复:静默放弃是排查成本最高的失败方式
+          log(`错误载荷无法解析,按临时错误恢复: ${JSON.stringify(reason.error)?.slice(0, 200)}`)
+        }
+        const facts = failure ?? { code: 'UNKNOWN', message: '错误载荷无法解析' }
+        if (config.classify && !isTransientFailure(facts, config.retryableErrorPatterns)) {
+          log(`跳过永久错误 ${facts.code}: ${facts.message}`)
           return undefined
         }
         return {
           reason: 'error',
           text: fillTemplate(config.continueText, {
-            code: failure.code,
-            message: failure.message,
-            status: failure.status,
+            code: facts.code,
+            message: facts.message,
+            status: facts.status,
           }),
         }
       }
       case 'max-tokens':
-        if (closureVerdict(events, turn, { enforce: config.enforceClosure }).closed) return { closed: true }
+        if (declaredClosure(events, turn)) return { closed: true }
         return { reason: 'max-tokens', text: config.continueTextMaxTokens }
       case 'interrupted':
         return { reason: 'interrupted', text: config.continueTextInterrupted }
@@ -173,7 +199,7 @@ export function createEngine({
       // blocked 不是模型的结案声明,而是宿主 pre-step 被拒(维护闸门、目标预约竞争):
       // 拒绝落在两个 step 之间,等价于中断;归档与子会话由 handBackToGoal 排除
       case 'blocked': {
-        if (closureVerdict(events, turn, { enforce: config.enforceClosure }).closed) return { closed: true }
+        if (declaredClosure(events, turn)) return { closed: true }
         return { reason: 'interrupted', text: config.continueTextInterrupted, goalDriven: true }
       }
       default:
@@ -191,10 +217,12 @@ export function createEngine({
   function decide(event, state, events) {
     const reason = event.data?.reason ?? {}
     const decision = decideByReason(event, state, events)
-    if (decision?.closed === true || reason.kind === 'completed') return decision
+    // 正常结束由宿主自己消费队列,再补一条就是重复回合
+    if (reason.kind === 'completed') return decision
     const recoverable =
       QUEUE_RECOVERY_KINDS.has(reason.kind) ||
-      (reason.kind === 'aborted' && RESTART_CANCEL_CAUSES.has(reason.reason?.kind))
+      // 取消(含用户点停止)时宿主保留队列,取消前排着的输入没人 claim
+      reason.kind === 'aborted'
     if (!recoverable) return decision
     if (pendingInbox(events).count === 0) return decision
     return {
@@ -205,11 +233,25 @@ export function createEngine({
     }
   }
 
-  function fire(session, state, decision) {
+  /**
+   * 投递恢复消息。
+   *
+   * 拿不到 live agent 不能直接丢弃:关标签页/切会话的窗口里 agent 可能正被回收,
+   * 稍后重试就能投出去,直接放弃等于把这次恢复永久抹掉。
+   */
+  function fire(session, state, decision, attempt = 0) {
     if (disposed || config.paused) return
     const agent = ctx.agents.get(session.id)
     if (agent === undefined) {
-      log(`${session.id}: 无 live agent,放弃本次恢复`)
+      if (attempt >= AGENT_RETRY_ATTEMPTS) {
+        log(`${session.id}: 无 live agent,重试 ${attempt} 次后放弃本次恢复`)
+        return
+      }
+      log(`${session.id}: 无 live agent,${AGENT_RETRY_MS / 1000}s 后重试(${attempt + 1}/${AGENT_RETRY_ATTEMPTS})`)
+      state.pendingTimer = timers.setTimeout(() => {
+        state.pendingTimer = undefined
+        fire(session, state, decision, attempt + 1)
+      }, AGENT_RETRY_MS)
       return
     }
     const message = createUserMessage({
@@ -230,7 +272,12 @@ export function createEngine({
     log(`${session.id}: 已发送恢复消息(${decision.reason},连续 ${state.consecutive})`)
   }
 
-  /** 离线时挂起,联网后自会重试;探测失败按在线处理,避免永久卡住。 */
+  /**
+   * 离线时挂起,联网后自会重试;探测失败按在线处理,避免永久卡住。
+   *
+   * 探测只看 DNS 解析,系统代理不体现在环境变量里时会把"能上网"判成离线;
+   * 因此挂起也有下限:连续离线到阈值就放行一次,宁可多发一条也不能永久停摆。
+   */
   function settle(session, state, decision) {
     // 探测在途期间 pending 仍是令牌:新回合或卸载清掉后,迟到的结果必须作废
     if (state.pending !== decision) return
@@ -247,17 +294,28 @@ export function createEngine({
           return
         }
         if (!online) {
+          state.offlineRetries += 1
+          if (state.offlineRetries >= OFFLINE_RELEASE_ATTEMPTS) {
+            state.offlineRetries = 0
+            state.pending = undefined
+            log(`${session.id}: 连续离线已达 ${OFFLINE_RELEASE_ATTEMPTS} 次探测,放行一次恢复`)
+            fire(session, state, decision)
+            return
+          }
+          if (state.offlineRetries === 1) log(`${session.id}: 探测离线,挂起恢复`)
           state.pendingTimer = timers.setTimeout(() => {
             state.pendingTimer = undefined
             settle(session, state, decision)
           }, config.offlineCheckMs)
           return
         }
+        state.offlineRetries = 0
         state.pending = undefined
         fire(session, state, decision)
       },
       () => {
         if (state.pending !== decision) return
+        state.offlineRetries = 0
         state.pending = undefined
         fire(session, state, decision)
       },
@@ -267,13 +325,17 @@ export function createEngine({
   function schedule(session, state, decision) {
     if (disposed || config.paused) return
     if (isSubagent(session)) return
-    if (state.pendingTimer !== undefined || state.pending !== undefined) return
-    // 排队的是人的指令:连续上限只封自动恢复,不能把队列锁死在 durable inbox 里
-    if (decision.queued !== true && state.consecutive >= config.maxConsecutive) {
-      log(`${session.id}: 已达连续上限 ${config.maxConsecutive},等待用户介入`)
+    if (state.pendingTimer !== undefined || state.pending !== undefined) {
+      log(`${session.id}: 已有在途决定,丢弃本次(${decision.reason})`)
       return
     }
-    const cooldown = cooldownFor(config, state.consecutive)
+    // 超过快重试额度不再彻底停手:长任务可能连续失败多次,停到真人回来就是静默。
+    // 低频节奏复用退避上界,频率与 backoffMaxMs 同级,不会刷屏也不会丢任务。
+    const capped = decision.queued !== true && state.consecutive >= config.maxConsecutive
+    if (capped) log(`${session.id}: 已超快重试额度 ${config.maxConsecutive},按低频继续`)
+    const cooldown = capped
+      ? Math.max(config.backoffMaxMs, config.cooldownMs)
+      : cooldownFor(config, state.consecutive)
     // 墙钟回拨会让 now() - lastAttemptAt 变负,按 0 处理,避免冷却被放大
     const elapsed = Math.max(0, now() - state.lastAttemptAt)
     const delay = Math.max(config.graceMs, cooldown - elapsed)
@@ -376,7 +438,10 @@ export function createEngine({
     // 目标已完结:没有驱动方,按普通回合处理
     if (view === undefined || view.phase === 'complete') return false
     // driver 还在驱动,或人已暂停:补消息会抢方向
-    if (view.phase === 'active' && view.activation !== 'disarmed') return true
+    if (view.phase === 'active' && view.activation !== 'disarmed') {
+      log(`${session.id}: 目标 active 且已武装,交回 driver`)
+      return true
+    }
     if (view.phase === 'paused' && !config.resumePausedGoals) {
       log(`${session.id}: 目标已暂停,不接管`)
       return true
@@ -406,7 +471,7 @@ export function createEngine({
     return true
   }
 
-  async function handleTurnEnd(session, state, event, version) {
+  async function handleTurnEnd(session, state, event, version, attempt = 0) {
     const turn = event.data?.turn
     cancelPending(state, '回合结束')
     let events
@@ -414,14 +479,22 @@ export function createEngine({
       events = await observeEvents(session.id)
     } catch (error) {
       log(`${session.id}: 读取会话事件失败 ${error instanceof Error ? error.message : String(error)}`)
+      // 读取失败按未裁决处理:这是本回合最后一次判定机会,丢弃就再也没有事件来补
+      const delay = OBSERVE_RETRY_MS[attempt]
+      if (disposed || delay === undefined || state.version !== version) return
+      state.pendingTimer = timers.setTimeout(() => {
+        state.pendingTimer = undefined
+        void handleTurnEnd(session, state, event, version, attempt + 1)
+      }, delay)
       return
     }
     // 观察是异步的:期间来了新的回合事件,本次判定整体作废
     if (disposed || events === undefined || state.version !== version) return
-    // 真人发起的回合说明人已介入:恢复额度,封顶不再永久沉默。
-    // 判定按消息 id 排除本插件自投递的消息,不依赖"下一个 turn/start 是我们的"这一猜测。
-    if (humanInitiatedTurn(events, turn, state.sentIds)) {
-      if (state.consecutive > 0) log(`${session.id}: 用户回合,连续计数清零`)
+    // 真人一开口就恢复额度:封顶不能把活人挡在外面。
+    // 判定按消息 id 排除本插件自投递的消息;只要回合内出现过真人消息就算,
+    // 因为插件插队的「继续」可能排在回合最前面,真人指令跟在后面。
+    if (humanJoinedTurn(events, turn, state.sentIds)) {
+      if (state.consecutive > 0) log(`${session.id}: 用户介入,连续计数清零`)
       state.consecutive = 0
       state.lastAttemptAt = 0
     }
