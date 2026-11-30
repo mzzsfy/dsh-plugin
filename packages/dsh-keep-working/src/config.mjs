@@ -29,7 +29,7 @@ export const DEFAULTS = Object.freeze({
   continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
   restartText: '继续,dsh已重启',
   closureText:
-    '[keepWork] 结束必须显式提交:没改文件末行单独写 TASK_DONE;任务阻塞末行单独写 TASK_BLOCKED: 原因;改过文件必须最后只使用 present;禁止同时 present 和 TASK_DONE',
+    '[keepWork] 任务阻塞时，末行单独写 TASK_BLOCKED: 原因。任务完成时，未改文件就在末行写 TASK_DONE；已改文件则用 present 交付，不另写 TASK_DONE。',
 })
 
 const numberOr = (value, fallback) =>
@@ -56,6 +56,7 @@ const MAX_GRACE_MS = 5 * 60 * 1000
 const MAX_COOLDOWN_MS = 60 * 60 * 1000
 const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000
 const MAX_FRESH_MS = 7 * 24 * 60 * 60 * 1000
+const MAX_TIMEOUT_MS = 2 ** 31 - 1
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -76,7 +77,7 @@ export function resolveConfig(input = {}, overrides = undefined) {
     resumePausedGoals: booleanOr(value.resumePausedGoals, DEFAULTS.resumePausedGoals),
     resumeSilentTurns: booleanOr(value.resumeSilentTurns, DEFAULTS.resumeSilentTurns),
     pauseWhenOffline: booleanOr(value.pauseWhenOffline, DEFAULTS.pauseWhenOffline),
-    offlineCheckMs: Math.max(1_000, numberOr(value.offlineCheckMs, DEFAULTS.offlineCheckMs)),
+    offlineCheckMs: clamp(numberOr(value.offlineCheckMs, DEFAULTS.offlineCheckMs), 1_000, MAX_TIMEOUT_MS),
     classify: booleanOr(value.classify, DEFAULTS.classify),
     enforceClosure: booleanOr(value.enforceClosure, DEFAULTS.enforceClosure),
     retryableErrorPatterns:
@@ -102,6 +103,7 @@ export function fillTemplate(template, context = {}) {
 
 /** 连续失败后的冷却:基础冷却 × 退避因子^n,封顶。 */
 export function cooldownFor(config, consecutive) {
+  if (config.cooldownMs === 0) return 0
   const factor = config.backoffFactor ** Math.max(0, consecutive - 1)
   return Math.min(config.cooldownMs * factor, config.backoffMaxMs)
 }

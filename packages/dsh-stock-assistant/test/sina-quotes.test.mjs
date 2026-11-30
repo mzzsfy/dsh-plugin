@@ -66,6 +66,15 @@ test('P2-53 停牌空串行跳过并记 NO_DATA, 不拖垮同批其它证券', a
   assert.deepEqual(result.errors.map(e => [e.securityId, e.code]), [['XSHG:equity:600520', 'NO_DATA']])
 })
 
+test('新浪现价和 OHLC 按公共分位口径对 4.755 四舍五入', async () => {
+  const fields = HK_ROW.split(',')
+  for (const i of [2, 4, 5, 6]) fields[i] = '4.755'
+  fields[3] = '4.745'
+  const result = await sina.quotes({ securities: [security('XHKG', '00700')], providerInstanceId: 'sn' }, ctxWith(`var hq_str_rt_hk00700="${fields.join(',')}";`))
+  const { last, previousClose, open, high, low, change } = result.items[0]
+  assert.deepEqual([last, previousClose, open, high, low, change], ['4.76', '4.75', '4.76', '4.76', '4.76', '0.01'])
+})
+
 test('S04 前缀随市场派生:美股小写、港股保留五位代码', async () => {
   let requested = ''
   const ctx = { fetch: async url => { requested = url; return { ok: true, arrayBuffer: async () => new TextEncoder().encode('') } }, now: () => 0, signal: new AbortController().signal }

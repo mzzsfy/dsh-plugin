@@ -44,3 +44,37 @@ test('目录同步遇到损坏标准身份不会保存看似完整的空目录',
   assert.equal(catalog.status().length, 0)
   catalog.dispose(); await state.close()
 })
+
+test('分页未证实完整时不覆盖已有证券目录', async t => {
+  const state = await openState(memoryStorage())
+  let batch = { items: [a], complete: true }
+  const catalog = createCatalog({ state, router: { select: () => ({ instance: { id: 'a' } }) }, executor: { run: async () => batch } })
+  t.after(async () => { await catalog.dispose(); await state.close() })
+  await catalog.sync('XSHG', ['catalog'])
+  for (batch of [{ items: [], complete: false }, { items: [] }, { items: [], complete: null }]) {
+    const [result] = await catalog.sync('XSHG', ['catalog'])
+    assert.equal(result.ok, false)
+    assert.equal(result.error.code, 'INCOMPLETE_CATALOG')
+    assert.deepEqual((await catalog.browse({ market: 'XSHG' })).items.map(s => s.id), [a.id])
+  }
+  batch = { items: [], complete: true }
+  assert.equal((await catalog.sync('XSHG', ['catalog']))[0].count, 0)
+  assert.equal((await catalog.browse({ market: 'XSHG' })).total, 0)
+})
+
+test('最后一个手动目录等待者取消时丢弃迟到批次', async t => {
+  const state = await openState(memoryStorage())
+  const controller = new AbortController()
+  let upstream, finish
+  const catalog = createCatalog({ state, router: { select: () => ({ instance: { id: 'a' } }) }, executor: { run: async (_, __, ___, { signal }) => {
+    upstream = signal
+    return new Promise(resolve => { finish = () => resolve({ items: [a], complete: true }) })
+  } } })
+  t.after(async () => { finish?.(); await catalog.dispose(); await state.close() })
+  const result = catalog.sync('XSHG', ['catalog'], controller.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort(); finish()
+  await assert.rejects(result, { code: 'CANCELLED' })
+  assert.equal(upstream.aborted, true)
+  assert.equal(catalog.status().length, 0)
+})

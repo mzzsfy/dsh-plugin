@@ -3,9 +3,8 @@ import { fail } from './market-model.mjs'
 export const RECOVERY_PROBE_MS = 5 * 60 * 1000
 // 探测退避上限: 一个实例连续探不通时, 间隔按倍数涨到这么久就不再涨
 export const PROBE_BACKOFF_MAX_MS = 60 * 60 * 1000
-// 触发降级的错误码: 别的错误码说明问题不在网络上, 换源也没用
-// 人机验证也是端起端落: 过验证码就好, 与网络故障一样按轮计次, 攒满三轮切到备源
-export const TRANSIENT_CODES = ['NETWORK', 'TIMEOUT', 'CHALLENGE']
+// 来源断连、风控或协议损坏都允许其他来源补救；真实缺数据不属于来源故障。
+export const TRANSIENT_CODES = ['NETWORK', 'TIMEOUT', 'CHALLENGE', 'BAD_PAYLOAD']
 export function createRouter(getConfig, now = Date.now, changed = () => {}) {
   const states = new Map()
   // 主源与备用源构成一个环: 顺序即优先级, 降级沿环往下走一格, 走到头回到主源
@@ -64,9 +63,10 @@ export function createRouter(getConfig, now = Date.now, changed = () => {}) {
     // 探测期间路由可能又变过, 代次不符就当作过期汇报丢掉
     recordProbe(id, instanceId, ready, expectedEpoch) {
       const route = find(id), s = state(route)
+      if (expectedEpoch !== undefined && s.routeEpoch !== expectedEpoch) return
       if (!ready) return failProbe(s, instanceId)
       const ring = ringOf(route), index = ring.indexOf(instanceId)
-      if (index === -1 || index >= s.ringIndex || s.routeEpoch !== expectedEpoch) return
+      if (index === -1 || index >= s.ringIndex) return
       // 探测只证明上游能出数, 不证明这个实例派得了活: 没填预算的实例切过去就是 BUDGET_UNKNOWN
       const instance = getConfig().providers.find(p => p.id === instanceId)
       if (!instance || instance.enabled === false || instance.budget?.requestsPerMinute === null) return

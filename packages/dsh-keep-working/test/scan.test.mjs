@@ -528,6 +528,26 @@ test('宿主重启取消即使已输出 TASK_DONE:仍恢复中断', async () => 
   assert.equal(h.sent.length, 1)
 })
 
+test('账号态失效取消即使已输出 TASK_DONE:仍恢复中断', async () => {
+  const tail = [
+    turnStart(1, TURN),
+    userMessage(2),
+    assistant(3, TURN, '结论\nTASK_DONE'),
+    turnEnd(4, TURN, { kind: 'aborted', reason: { kind: 'hook' } }),
+  ]
+  const h = createHarness({ records: [record('s1', tail)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.restartText)
+})
+
 test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项文案', async () => {
   const interrupted = [
     turnStart(1, TURN),
@@ -819,15 +839,16 @@ test('正常结束但仍有排队消息的会话被恢复,恢复消息插队发�
   }
 })
 
-test('pendingInbox 删除事件不刷新最后入队时间', () => {
+test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口', () => {
   const queued = queuedMessage(1)
   const events = [
     { seq: 1, time: 1_000, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [queued] } },
     { seq: 2, time: 2_000, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
   ]
-  const inbox = pendingInbox(events)
-  assert.equal(inbox.count, 0)
-  assert.equal(inbox.lastAt, 1_000, '删除事件不能刷新 lastAt')
+  events.push({ seq: 3, time: 3_000, type: 'agent/inbox/spliced', data: {
+    target: 'next-step', start: 0, removedCount: 0, inserted: [{ ...queued, source: { kind: 'agent-instructions' } }],
+  } })
+  assert.deepEqual(pendingInbox(events), { count: 0, lastAt: 0 })
 })
 
 test('未闭合回合带排队消息时同样插队恢复', async () => {
@@ -1103,7 +1124,7 @@ test('非预检拒绝的 blocked 目标不接管', async () => {
     scanDirectory: () => undefined,
   })
   assert.deepEqual(resumedGoals, [])
-  assert.equal(h.sent.length, 1, '模型自述受阻不是预检拒绝,按普通中断续跑')
+  assert.equal(h.sent.length, 0, '非预检阻塞是目标终态，应等人工处理')
 })
 
 test('goal 失活时重新武装', async () => {
@@ -1414,12 +1435,13 @@ test('待接管项先复核归档集合:已归档会话不得被补投', async (
   assert.equal(h.sent.length, 0)
 })
 
-test('待接管项按新代结案开关重判:不补结案提醒,空回合照常恢复', async () => {
+test('待接管项按新代设置重放尾态:关闭结案强制后按空回合口径', async () => {
+  const silentTail = [turnStart(1, TURN), userMessage(2), turnEnd(4, TURN, { kind: 'completed' })]
   for (const [resumeSilentTurns, expected] of [
     [true, 1],
     [false, 0],
   ]) {
-    const h = createHarness({ records: [] })
+    const h = createHarness({ records: [record('s1', silentTail)] })
     const sent = []
     const agent = {
       id: 's1',
@@ -1428,6 +1450,7 @@ test('待接管项按新代结案开关重判:不补结案提醒,空回合照常
       followup: (message) => sent.push(message),
     }
     h.agentsById.set('s1', agent)
+    // 旧代按结案强制裁成 resume:closure;新代设置不同,投递前必须重放尾态
     const pendingTakeovers = new Map([
       ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:closure' }],
     ])
@@ -1446,6 +1469,247 @@ test('待接管项按新代结案开关重判:不补结案提醒,空回合照常
       assert.equal(sent[0].content.map((block) => block.text).join(''), DEFAULTS.continueTextSilent, '不得再发结案提醒文案')
     }
   }
+})
+
+test('待接管项投递前复核:用户已中断的会话不得补消息', async () => {
+  const userCancelledTail = [
+    turnStart(1, TURN),
+    userMessage(2),
+    assistant(3, TURN, '做到一半'),
+    turnEnd(4, TURN, { kind: 'aborted', reason: { kind: 'user' } }),
+  ]
+  const h = createHarness({ records: [record('s1', userCancelledTail)] })
+  const sent = []
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: (message) => sent.push(message),
+    steer: (message) => sent.push(message),
+  }
+  h.agentsById.set('s1', agent)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(result.resumed, 0)
+  assert.equal(sent.length, 0, '旧代裁决不能越过用户的中断')
+  assert.equal(pendingTakeovers.has('s1'), false, '已裁决为人的决定,不再重排')
+})
+
+test('待接管项复核:agent 正在跑回合时让路并保留待重排', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  let delivered = 0
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    status: 'running',
+    inbox: { nextTurn: [] },
+    followup: () => {
+      delivered += 1
+    },
+    steer: () => {
+      delivered += 1
+    },
+  }
+  h.agentsById.set('s1', agent)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(delivered, 0, '运行中的会话不得被补投')
+  assert.equal(result.resumed, 0)
+  assert.equal(pendingTakeovers.has('s1'), true, '让路不是丢弃,下一轮空闲后再投')
+  assert.equal(result.complete, false, '还有待接管项时不能宣称扫完')
+})
+
+test('待接管项投递前重放:尾态已正常结案则不补', async () => {
+  const answeredTail = [
+    turnStart(1, TURN),
+    userMessage(2),
+    assistant(3, TURN, '已经做完了,结论如下'),
+    turnEnd(4, TURN, { kind: 'completed' }),
+  ]
+  const h = createHarness({ records: [record('s1', answeredTail)] })
+  const sent = []
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: (message) => sent.push(message),
+    steer: (message) => sent.push(message),
+  }
+  h.agentsById.set('s1', agent)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(sent.length, 0, '旧代声明的中断不能覆盖新代尾态里的结案')
+  assert.equal(result.resumed, 0)
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('待接管项复核:冷读期间被归档则丢弃', async () => {
+  const archived = []
+  const h = createHarness({
+    records: [record('s1', danglingTail)],
+    archived,
+    onObserve: () => archived.push('s1'),
+  })
+  let delivered = 0
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: () => {
+      delivered += 1
+    },
+  }
+  h.agentsById.set('s1', agent)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(delivered, 0, '冷读期间归档的会话不得补投')
+  assert.equal(result.resumed, 0)
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('待接管项复核:冷读期间会话重新物化则交回本代冷启动判定', async () => {
+  let staleDelivered = 0
+  const stale = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: () => {
+      staleDelivered += 1
+    },
+  }
+  const freshSent = []
+  const fresh = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: (message) => freshSent.push(message),
+  }
+  // 冷读期间宿主换掉了 agent:旧 agent 不得收到消息,当前 live agent 仍要按尾态补投
+  const h = createHarness({
+    records: [record('s1', danglingTail)],
+    onObserve: () => h.agentsById.set('s1', fresh),
+  })
+  h.agentsById.set('s1', stale)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent: stale, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(staleDelivered, 0, '消息不得投向已被替换的 agent')
+  assert.equal(freshSent.length, 1, '交回冷启动判定后必须投给当前 live agent')
+  assert.equal(result.resumed, 1)
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('待接管项复核:会话日志为空则丢弃', async () => {
+  const h = createHarness({ records: [] })
+  let delivered = 0
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: () => {
+      delivered += 1
+    },
+  }
+  h.agentsById.set('s1', agent)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+  ])
+  // observeSession 找不到记录会抛错:换成返回空事件,验证"无证据不按旧裁决投递"
+  h.ctx.get = ((original) => (name) => {
+    if (name !== 'sessionQuery') return original(name)
+    return { ...original(name), observeSession: async () => ({ events: [], [Symbol.dispose]() {} }) }
+  })(h.ctx.get.bind(h.ctx))
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(delivered, 0, '没有事件就没有恢复依据')
+  assert.equal(result.resumed, 0)
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('待接管项并发认领:另一代已认领后本代不得重复投递', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const sent = []
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    inbox: { nextTurn: [] },
+    followup: (message) => sent.push(message),
+  }
+  h.agentsById.set('s1', agent)
+  const entry = { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }
+  const pendingTakeovers = new Map([['s1', entry]])
+  // 冷读期间另一代认领并删除条目:本代认领必须失败,不能再补一条
+  h.ctx.get = ((original) => (name) => {
+    if (name !== 'sessionQuery') return original(name)
+    const query = original(name)
+    return {
+      ...query,
+      observeSession: async (...args) => {
+        pendingTakeovers.delete('s1')
+        return query.observeSession(...args)
+      },
+    }
+  })(h.ctx.get.bind(h.ctx))
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(sent.length, 0, '同一条目只允许一个代投递')
+  assert.equal(result.resumed, 0)
 })
 
 test('归档集合在观察期间变化时,物化前复核并跳过', async () => {
@@ -1583,6 +1847,148 @@ test('扫描 observeSession 传 projectionMode:none 与 AbortSignal,投影失败
     seen,
   })
   assert.equal(retry.resumed, 1)
+})
+
+for (const [label, events, live] of [
+  ['全量回退发现空闲 live 会话仍恢复', danglingTail, true],
+  ['错误载荷缺失按临时错误恢复', [...danglingTail, turnEnd(4, TURN, { kind: 'error' })], false],
+  ['较早的标记不能替末条思考消息结案', [turnStart(1, TURN), assistant(2, TURN, 'TASK_DONE'), reasoningOnly(3, TURN), turnEnd(4, TURN, { kind: 'max-tokens' })], false],
+]) {
+  test(label, async () => {
+    const h = createHarness({ records: [{ ...record('s1', events), live }] })
+    if (live) {
+      h.agentsById.set('s1', { status: 'idle', followup: (message) => h.sent.push({ message }) })
+    }
+    await scanStoredSessions({
+      ctx: h.ctx,
+      config: resolveConfig({ classify: true }),
+      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW,
+      scanDirectory: () => undefined,
+    })
+    assert.equal(h.sent.length, 1)
+    if (live) assert.deepEqual(h.resumed, [])
+  })
+}
+
+test('宿主普通会话控制器可用时，不向插件 fiber 申请 agent ownership', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const get = h.ctx.get
+  const hostResumes = []
+  h.ctx.get = (name) => name === 'sessionController' ? {
+    resolveAgent: async (id) => {
+      hostResumes.push(id)
+      const agent = { status: 'idle', followup: (message) => h.sent.push({ message }) }
+      h.agentsById.set(id, agent)
+      return { agent }
+    },
+  } : get(name)
+  await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(hostResumes, ['s1'])
+  assert.deepEqual(h.resumed, [])
+  assert.equal(h.sent.length, 1)
+})
+
+for (const view of [{ phase: 'paused' }, { phase: 'active', activation: 'armed' }]) {
+  test(`冷扫不抢已有归属的目标: ${view.phase}`, async () => {
+    const h = createHarness({ records: [record('s1', danglingTail)], goals: { get: () => view } })
+    await scanStoredSessions({
+      ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW, scanDirectory: () => undefined,
+    })
+    assert.deepEqual(h.sent, [])
+  })
+}
+
+test('解析 preset 期间扫描失效:不得再物化恢复', async () => {
+  let active = true
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const get = h.ctx.get
+  h.ctx.get = (name) => name === 'agentPresets' ? {
+    resolve: async () => { active = false; return { id: 'standard' } },
+    mount: async () => {},
+  } : get(name)
+  await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    isActive: () => active,
+  })
+  assert.deepEqual(h.resumed, [])
+})
+
+test('待接管项本轮投递失败后不在候选循环立即重投', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  let attempts = 0
+  const agent = { followup() { if (++attempts === 1) throw new Error('临时失败') } }
+  h.agentsById.set('s1', agent)
+  const pendingTakeovers = new Map([['s1', { agent, at: NOW }]])
+  const args = {
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  }
+  const first = await scanStoredSessions(args)
+  assert.equal(attempts, 1)
+  assert.equal(first.resumed, 0)
+  assert.equal(first.complete, false)
+  assert.equal((await scanStoredSessions(args)).resumed, 1)
+})
+
+test('物化期间会话被归档:不投递恢复消息', async () => {
+  const archived = []
+  const h = createHarness({ records: [record('s1', danglingTail)], archived })
+  const resume = h.ctx.agents.resume
+  h.ctx.agents.resume = async (options) => {
+    const result = await resume(options)
+    archived.push('s1')
+    return result
+  }
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.deepEqual(h.resumed, ['s1'])
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+})
+
+test('物化期间用户完成中断:不使用物化前的恢复裁决', async () => {
+  const events = [...danglingTail]
+  const h = createHarness({ records: [record('s1', events)] })
+  const query = h.ctx.get('sessionQuery')
+  const observe = query.observeSession
+  query.observeSession = async (...args) => {
+    const view = await observe(...args)
+    return { ...view, events: [...view.events], cursor: view.events.at(-1)?.seq }
+  }
+  const resume = h.ctx.agents.resume
+  h.ctx.agents.resume = async (options) => {
+    const result = await resume(options)
+    events.push(turnEnd(4, TURN, { kind: 'aborted', reason: { kind: 'user' } }))
+    h.agentsById.get('s1').session.seq = 5
+    return result
+  }
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
 })
 
 test('物化未得到 live agent 视为失败:本轮不完成且下一轮重试', async () => {

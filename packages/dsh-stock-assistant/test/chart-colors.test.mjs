@@ -6,7 +6,9 @@ import { readFile } from 'node:fs/promises'
 // 这里直接解析 client.js 里的 token 声明, 改色若跌破阈值就会红。
 const read = path => readFile(new URL(`../${path}`, import.meta.url), 'utf8')
 
-const TOKENS = ['ma-fast', 'ma-mid', 'ma-slow', 'ma-long', 'ema', 'boll-mid', 'boll-rail', 'bbi', 'mavol-fast', 'mavol-slow', 'cost', 'target']
+const TOKENS = ['ma-fast', 'ma-mid', 'ma-slow', 'ma-long', 'ema', 'boll-mid', 'boll-rail', 'bbi', 'mavol-fast', 'mavol-slow', 'cost', 'target', 'guide', 'separator']
+// 手画价格线与分栏分隔线不是数据序列: 要的是不抢戏的参考位/结构线, 允许低饱和, 但必须与每条数据线都分得开
+const NEUTRAL = new Set(['guide', 'separator'])
 // 一像素宽曲线的经验下限, 以及两条细线能被区分的大致色差
 const CONTRAST_MIN = 2.5
 const DELTA_E_MIN = 12
@@ -93,7 +95,7 @@ test('每条线在自己主题的底色上都够清楚', async () => {
       const worst = Math.min(...BACKGROUNDS[theme].map(bg => contrast(luminance(hsl), grayLuminance(bg))))
       assert.ok(worst >= CONTRAST_MIN, `${theme} 的 ${key} 与底色对比度只有 ${worst.toFixed(2)}, 低于 ${CONTRAST_MIN}`)
       // 低饱和度的线在网格里几乎认不出来, 这一条与对比度是两回事
-      assert.ok(hsl.s >= SATURATION_MIN, `${theme} 的 ${key} 饱和度只有 ${(hsl.s * 100).toFixed(0)}%, 低于 ${SATURATION_MIN * 100}%`)
+      if (!NEUTRAL.has(key)) assert.ok(hsl.s >= SATURATION_MIN, `${theme} 的 ${key} 饱和度只有 ${(hsl.s * 100).toFixed(0)}%, 低于 ${SATURATION_MIN * 100}%`)
     }
   }
 })

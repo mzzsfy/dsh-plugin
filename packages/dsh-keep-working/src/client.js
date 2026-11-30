@@ -1,17 +1,41 @@
 // dsh-keep-working Client 半区:设置面板(总开关、节奏、恢复项、文案)。
 // 以 DSH client-modules 自注册格式发布:__ModuleLoader__.load({id, factory}),
 // factory(require) 中 require('react') 由 DSH client runtime 模块表解析。
-// 配置读写走宿主路由 /api/keep-working/config,写入后由宿主重建恢复引擎。
+// 配置写入后原地更新实时引擎，不丢弃已排定的恢复。
 
 window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-keep-working',
   factory(require) {
     const React = require('react')
-    const { useCallback, useEffect, useState } = React
+    const { useCallback, useEffect, useRef, useState } = React
 
     const PKG_ID = '@mzzsfy/dsh-keep-working'
 
-    const API_PATH = '/api/keep-working/config'
+    const API_PATH = 'api/keep-working/config'
+    const NUMBER_MIN = { graceMs: 0, cooldownMs: 0, maxConsecutive: 1 }
+    const REQUEST_TIMEOUT_MS = 15 * 1000
+
+    async function requestConfig(signal, patch) {
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      const bounded = AbortSignal.any([signal, timeout])
+      try {
+        const response = await fetch(API_PATH, patch === undefined ? { signal: bounded } : {
+          method: 'POST', signal: bounded,
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch),
+        })
+        const payload = await response.json().catch(() => null)
+        bounded.throwIfAborted()
+        if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`)
+        const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+        if (payload?.ok !== true || !isRecord(payload.value) || (patch === undefined && !isRecord(payload.defaults))) {
+          throw new Error('配置响应格式无效')
+        }
+        return payload
+      } catch (error) {
+        if (timeout.aborted && !signal.aborted) throw new Error('请求超时，请重试')
+        throw error
+      }
+    }
 
     // 毫秒字段在面板按秒编辑,避免用户数零
     const MS_PER_SECOND = 1000
@@ -23,6 +47,7 @@ window.__ModuleLoader__.load({
     const CSS = `
 .kw-panel { --kw-accent: var(--dsw-alias-brand-primary); --kw-accent-deep: var(--dsw-alias-button-primary-hover);    --kw-danger: var(--dsw-alias-state-error-primary);  --kw-text: var(--dsw-alias-label-primary); --kw-text-sub: var(--dsw-alias-label-secondary); --kw-text-dim: var(--dsw-alias-label-tertiary); --kw-bg: var(--dsw-alias-bg-layer-1);  --kw-bg-muted: var(--dsw-alias-bg-module-platform); --kw-card: var(--dsw-alias-bg-layer-1); --kw-card-border: var(--dsw-alias-border-l2); --kw-border: var(--dsw-alias-border-l2); --kw-border-strong: var(--dsw-alias-border-l3); --kw-hover: var(--dsw-alias-interactive-bg-hover);  --kw-skeleton: var(--dsw-alias-bg-skeleton); --kw-radius-sm: var(--dsw-radius-sm); --kw-radius-md: var(--dsw-radius-md); 
   display: flex; flex-direction: column; gap: 16px; max-width: 560px; color: var(--kw-text); font-size: 14px; line-height: 22px; }
+.kw-form { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .kw-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .kw-head__hint { color: var(--kw-text-sub); font-size: 13px; line-height: 20px; }
 .kw-card { display: flex; flex-direction: column; padding: 14px 16px; background: var(--kw-card); border: .5px solid var(--kw-card-border); border-radius: var(--kw-radius-md); }
@@ -118,13 +143,10 @@ window.__ModuleLoader__.load({
             className: 'kw-number',
             'aria-label': label,
             type: 'number',
-            min: 1,
-            value: unitMs ? Math.round(value / MS_PER_SECOND) : value,
-            onChange: (event) => {
-              const next = Number(event.target.value)
-              if (!Number.isFinite(next) || next <= 0) return
-              onChange(unitMs ? next * MS_PER_SECOND : next)
-            },
+            min: NUMBER_MIN[key],
+            step: unitMs ? 'any' : 1,
+            value: typeof value === 'string' ? value : unitMs ? value / MS_PER_SECOND : value,
+            onChange: (event) => onChange(event.target.value),
           }),
           React.createElement('span', { className: 'kw-unit' }, unitMs ? '秒' : '次'),
         ),
@@ -149,55 +171,103 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = useState('')
       const [failed, setFailed] = useState(false)
 
+      const [saving, setSaving] = useState(false)
+      const baseline = useRef(null)
+      const resetRequested = useRef(false)
+      const request = useRef(null)
+
       const load = useCallback(async () => {
+        if (request.current !== null) return
+        const controller = new AbortController()
+        request.current = controller
+        setFailed(false)
         try {
-          const response = await fetch(API_PATH)
-          const payload = await response.json()
+          const payload = await requestConfig(controller.signal)
+          if (controller.signal.aborted) return
+          baseline.current = payload.value
           setConfig(payload.value)
           setDefaults(payload.defaults)
-          setFailed(false)
+          setStatus('')
         } catch (error) {
-          setStatus(`读取失败:${error instanceof Error ? error.message : String(error)}`)
+          if (controller.signal.aborted) return
+          setStatus(`读取失败：${error.message}`)
           setFailed(true)
+        } finally {
+          if (request.current === controller) request.current = null
         }
       }, [])
 
       useEffect(() => {
         void load()
+        return () => {
+          request.current?.abort()
+          request.current = null
+        }
       }, [load])
 
-      const patch = useCallback((key, value) => {
-        setConfig((current) => (current === null ? current : { ...current, [key]: value }))
-      }, [])
+      const patch = (key, value) => {
+        if (request.current !== null) return
+        setConfig((current) => ({ ...current, [key]: value }))
+      }
 
-      const save = useCallback(async () => {
-        if (config === null) return
+      const save = async () => {
+        if (config === null || baseline.current === null || request.current !== null) return
+        const changes = {}
+        for (const [key, raw] of Object.entries(config)) {
+          let value = raw
+          if (Object.hasOwn(NUMBER_MIN, key) && typeof raw === 'string') {
+            const numeric = Number(raw)
+            value = key === 'maxConsecutive' ? numeric : numeric * MS_PER_SECOND
+            if (raw.trim() === '' || !Number.isFinite(value) || value < NUMBER_MIN[key] ||
+                (key === 'maxConsecutive' && !Number.isInteger(value))) {
+              setStatus('请输入有效的等待时间、冷却时间和补发次数')
+              setFailed(true)
+              return
+            }
+          }
+          if (value !== baseline.current[key] || (resetRequested.current && Object.hasOwn(defaults, key))) changes[key] = value
+        }
+        if (Object.keys(changes).length === 0) {
+          setStatus('没有待保存的改动')
+          setFailed(false)
+          return
+        }
+        const controller = new AbortController()
+        request.current = controller
+        setSaving(true)
+        setFailed(false)
         setStatus('保存中')
         try {
-          const response = await fetch(API_PATH, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(config),
-          })
-          const payload = await response.json()
-          if (payload.ok !== true) throw new Error(payload.error ?? '保存失败')
-          setConfig(payload.value)
-          setStatus('已保存,立即生效')
-          setFailed(false)
+          const { value } = await requestConfig(controller.signal, changes)
+          if (controller.signal.aborted) return
+          baseline.current = value
+          resetRequested.current = false
+          setConfig(value)
+          setStatus('已保存，立即生效')
         } catch (error) {
-          setStatus(`保存失败:${error instanceof Error ? error.message : String(error)}`)
+          if (controller.signal.aborted) return
+          setStatus(`保存失败：${error.message}`)
           setFailed(true)
+        } finally {
+          if (request.current === controller) request.current = null
+          if (!controller.signal.aborted) setSaving(false)
         }
-      }, [config])
+      }
 
-      const reset = useCallback(() => {
-        if (defaults === null) return
-        // 面板字段全量回填:只回填一部分会让"恢复默认"留下旧开关,保存后插件仍是关的
+      const reset = () => {
+        if (defaults === null || request.current !== null) return
+        resetRequested.current = true
         setConfig((current) => ({ ...current, ...defaults }))
-        setStatus('已填入默认值,点保存生效')
+        setStatus('已填入默认值，点保存生效')
         setFailed(false)
-      }, [defaults])
+      }
 
+      if (config === null && failed) {
+        return React.createElement('div', { className: 'kw-panel' },
+          React.createElement('div', { className: 'kw-card' },
+            React.createElement('p', { role: 'alert' }, status),
+            React.createElement('button', { type: 'button', className: 'kw-btn', onClick: () => void load() }, '重试')))
+      }
       if (config === null) {
         return React.createElement(
           'div',
@@ -220,8 +290,8 @@ window.__ModuleLoader__.load({
       }
 
       return React.createElement(
-        'div',
-        { className: 'kw-panel' },
+        'fieldset',
+        { className: 'kw-panel kw-form', disabled: saving, 'aria-label': '持续工作配置' },
         React.createElement(
           'div',
           { className: 'kw-head' },
@@ -275,7 +345,7 @@ window.__ModuleLoader__.load({
           switchRow(
             'enforceClosure',
             '强制结案标记',
-            '正常结束的回合必须带 TASK_DONE / TASK_BLOCKED,改过文件必须 present;关闭后不再补发结案提醒,系统提示词不变',
+            '末行声明 TASK_BLOCKED 可停止补发。任务做完后，未改文件用 TASK_DONE，改过文件用 present。关闭后不补发结案提醒，系统提示词不变。',
             config.enforceClosure !== false,
             (next) => patch('enforceClosure', next),
           ),
@@ -335,10 +405,10 @@ window.__ModuleLoader__.load({
           { className: 'kw-actions' },
           React.createElement(
             'button',
-            { className: 'kw-btn kw-btn--primary', onClick: () => void save() },
+            { type: 'button', className: 'kw-btn kw-btn--primary', disabled: saving, onClick: () => void save() },
             '保存',
           ),
-          React.createElement('button', { className: 'kw-btn', onClick: reset }, '恢复默认'),
+          React.createElement('button', { type: 'button', className: 'kw-btn', disabled: saving, onClick: reset }, '恢复默认'),
           React.createElement(
             'span',
             { className: failed ? 'kw-status kw-status--error' : 'kw-status', role: failed ? 'alert' : 'status' },

@@ -2,7 +2,7 @@ import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -65,6 +65,45 @@ before(async () => {
 after(async () => {
   await context?.close()
   fixture?.kill('SIGTERM')
+})
+
+const chartVendor = readFileSync(new URL('../vendor/lightweight-charts.standalone.production.js', import.meta.url), 'utf8')
+
+test('详情分时圆点使用主线坐标，日K可视范围变化重算高低点', async () => {
+  const tab = await context.newPage()
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '审计图表标的', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: 'chart-audit', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: {}, routes: [], providers: [] } }
+  const daily = [10, 6, 7, 8].map((close, i) => ({ time: `2026-11-2${i}`, open: close, high: close, low: close, close }))
+  const trend = [9, 8, 11, 10].map((close, i) => ({ time: `09:3${i}`, at: 1795397400 + i * 60, open: close, high: close, low: close, close }))
+  const pageErrors = []
+  tab.on('pageerror', e => pageErrors.push(e.message))
+  try {
+    await tab.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${base}refresh`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${base}kline?*`, handler => {
+      const period = new URL(handler.request().url()).searchParams.get('period')
+      return handler.fulfill({ json: { ok: true, data: { candles: period === 'trend' ? trend : daily, serverEpoch: snapshot.serverEpoch, routingRevision: 1, routeEpoch: 0, preClose: 9, sessionDate: '2026-11-23' } } })
+    })
+    // 只捕获真实 vendor 实例与圆点系列，数据、事件、坐标和图表生命周期仍由生产客户端驱动。
+    await tab.route('**/plugins-vendor/dsh-stock-assistant/lightweight-charts.standalone.production.js', handler => handler.fulfill({
+      contentType: 'application/javascript',
+      body: `${chartVendor}\n{const vendor = window.LightweightCharts; window.LightweightCharts = {...vendor, createChart(...args) { const chart = vendor.createChart(...args), add = chart.addSeries.bind(chart); window.auditChart = chart; chart.addSeries = (type, options, pane) => { const series = add(type, options, pane); if (type === vendor.CandlestickSeries || type === vendor.AreaSeries) window.auditDots = []; if (options.pointMarkersVisible) window.auditDots.push(series); return series }; return chart }}}`,
+    }))
+    await tab.goto(page.url())
+    await tab.getByRole('button', { name: /审计图表标的/ }).click()
+    await tab.waitForFunction(() => window.auditDots?.[0]?.data().some(point => point.value === 10), null, { timeout: 5000 })
+    await tab.evaluate(() => window.auditChart.timeScale().setVisibleLogicalRange({ from: 1, to: 3 }))
+    await tab.waitForFunction(() => window.auditDots?.[0]?.data().some(point => point.value === 8) || document.querySelector('.ssb-kline [role="alert"]'), null, { timeout: 5000 })
+    assert.deepEqual(pageErrors, [], '范围订阅回调必须能取到当前主题色')
+    assert.equal(await tab.evaluate(() => window.auditDots[0].data()[0]?.value), 8)
+    await tab.getByRole('tab', { name: '分时' }).click()
+    await tab.waitForFunction(() => window.auditDots?.[0]?.data().some(point => point.value === 11) || document.querySelector('.ssb-kline [role="alert"]'), null, { timeout: 5000 })
+    const dots = await tab.evaluate(() => window.auditDots.map(series => series.data().map(({ time, value }) => ({ time, value }))))
+    assert.deepEqual(dots, [[{ time: trend[2].at, value: 11 }], [{ time: trend[1].at, value: 8 }]])
+    assert.deepEqual(pageErrors, [])
+  } finally { await tab.close() }
 })
 
 async function openPreferences() {
@@ -243,7 +282,7 @@ async function openSettings() {
 }
 
 const assertBannerAboveOverlay = async () => {
-  const banner = page.locator('.ssb-banner.ssb-error')
+  const banner = page.locator('.ssb-banner.ssb-error.ssb-banner-floating')
   await banner.waitFor({ state: 'visible' })
   const box = await banner.boundingBox()
   assert.ok(box, '错误横幅必须有可点击区域')
@@ -254,6 +293,13 @@ const assertBannerAboveOverlay = async () => {
 
 // S2: 设置浮层 z-index 60 不能盖住保存错误横幅(409 真实由服务端返回)
 test('S2 保存配置 409 时错误横幅位于浮层之上', async () => {
+  const configured = await page.evaluate(async () => {
+    const { control } = (await (await fetch('/api/stock-assistant/snapshot')).json()).data
+    const provider = { ...control.providers[0], adapterId: 'tushare', credentialRef: 'DSH_STOCK_TUSHARE_TOKEN' }
+    const response = await fetch('/api/stock-assistant/configuration', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operationId: crypto.randomUUID(), expectedRevision: control.revision, providers: [provider], routes: [] }) })
+    return response.status
+  })
+  assert.equal(configured, 200, '先建立合法配置，冲突用例不依赖此前执行的测试')
   await openSettings()
   // 推送闸门构造恒定冲突: 挂起 invalidate 后 bump 到 R+1, 页面 revision 恒持 R(推送被闸,
   // 不存在「SSE 推送 vs 页面保存请求」的到达竞速), 保存提交 R 对服务器 R+1 —— 409 由构造决定。
@@ -269,7 +315,7 @@ test('S2 保存配置 409 时错误横幅位于浮层之上', async () => {
     const pending = page.waitForResponse(response => response.url().includes('/api/stock-assistant/configuration') && response.request().method() === 'POST')
     await page.getByRole('button', { name: '保存数据源' }).click()
     assert.equal((await pending).status(), 409)
-    assert.match(await page.locator('.ssb-banner.ssb-error').innerText(), /数据已被其他页面修改/)
+    assert.match(await page.locator('.ssb-banner.ssb-error.ssb-banner-floating').innerText(), /数据已被其他页面修改/)
     await assertBannerAboveOverlay()
     assert.equal(errors.length, 0)
   } finally {
@@ -284,26 +330,39 @@ test('S2 保存配置 500 时错误横幅可见', async () => {
   await page.route(route, handler => handler.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'STORAGE_WRITE_FAILED', message: '保存失败，原数据未更改' } }) }))
   try {
     await page.getByRole('button', { name: '保存数据源' }).click()
-    await page.locator('.ssb-banner.ssb-error').waitFor({ state: 'visible' })
-    assert.match(await page.locator('.ssb-banner.ssb-error').innerText(), /保存失败，原数据未更改/)
+    await page.locator('.ssb-banner.ssb-error.ssb-banner-floating').waitFor({ state: 'visible' })
+    assert.match(await page.locator('.ssb-banner.ssb-error.ssb-banner-floating').innerText(), /保存失败，原数据未更改/)
     await assertBannerAboveOverlay()
     assert.equal(errors.length, 0)
   } finally { await page.unroute(route) }
 })
 
 test('目录同步部分失败时给出错误 toast', async () => {
-  await openSettings()
-  await page.getByRole('tab', { name: '市场与能力' }).click()
-  const route = '**/api/stock-assistant/catalog-sync'
-  await page.route(route, handler => handler.fulfill({
+  const snapshot = '**/api/stock-assistant/snapshot'
+  const sync = '**/api/stock-assistant/catalog-sync'
+  await page.route(snapshot, async handler => {
+    const response = await handler.fetch()
+    const body = await response.json()
+    const { control, suggested } = body.data
+    control.providers = suggested.providers
+    control.routes = suggested.routes
+    body.data.routeSelections = {}
+    await handler.fulfill({ response, json: body })
+  })
+  await page.route(sync, handler => handler.fulfill({
     status: 200, contentType: 'application/json',
     body: JSON.stringify({ ok: true, data: [{ capability: 'catalog', ok: true, count: 1 }, { capability: 'calendar', ok: false, error: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' } }] }),
   }))
   try {
+    await openSettings()
+    await page.getByRole('tab', { name: '市场与能力' }).click()
     await page.getByRole('button', { name: '同步沪 A' }).click()
     await page.getByText('未配置该市场的数据来源').waitFor({ state: 'visible' })
     assert.equal(errors.length, 0)
-  } finally { await page.unroute(route) }
+  } finally {
+    await page.unroute(sync)
+    await page.unroute(snapshot)
+  }
 })
 
 test('长自选列表用满面板剩余高度，宽屏仍有宽度上限', async () => {
@@ -378,26 +437,24 @@ test('自选行情列保持间距，窄面板将次要指标放到下一行', as
   }
 })
 
-test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async () => {
+test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t => {
+  const url = page.url()
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome' })
+  t.after(() => browser.close())
+  const tab = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'zh-CN' })
+  await tab.clock.install()
   const base = '**/api/stock-assistant/'
   const [a, b, c] = ['600001', '600002', '600003'].map(code => `XSHG:equity:${code}`)
-  let order = [a, b, c], refreshes = 0
+  let order = [a, b, c], refreshes = 0, savedRevision = 1, snapshotSeq = 0
   const trends = []
   const items = Object.fromEntries(order.map((id, index) => [id, { id, exchange: 'XSHG', code: id.split(':').at(-1), officialName: `标的${index + 1}` }]))
-  await page.route(`${base}snapshot`, async handler => {
-    const response = await handler.fetch()
-    const body = await response.json()
-    body.data.control.watchlist = { order, items }
-    body.data.control.preferences.floatRefreshSeconds = 30
-    body.data.serverEpoch = 1
-    body.data.routingRevision = 1
-    await handler.fulfill({ response, json: body })
-  })
-  await page.route(`${base}refresh`, handler => {
+  const snapshot = () => ({ serverEpoch: 1, routingRevision: 1, snapshotSeq: ++snapshotSeq, routeSelections: {}, quotes: {}, control: { revision: savedRevision, watchlist: { order, items }, preferences: { floatRefreshSeconds: 30 }, providers: [], routes: [] } })
+  await tab.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot() } }))
+  await tab.route(`${base}refresh`, handler => {
     refreshes++
-    return handler.fulfill({ json: { ok: true, data: { quotes: {} } } })
+    return handler.fulfill({ json: { ok: true, data: snapshot() } })
   })
-  await page.route(`${base}kline?*`, handler => {
+  await tab.route(`${base}kline?*`, handler => {
     trends.push(new URL(handler.request().url()).searchParams.get('securityId'))
     const candles = Array.from({ length: 241 }, (_, index) => ({
       at: 1_700_000_000 + index * 60,
@@ -409,23 +466,25 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
     }))
     return handler.fulfill({ json: { ok: true, data: { candles, preClose: 10, routeEpoch: 0, serverEpoch: 1, routingRevision: 1 } } })
   })
-  await page.route(`${base}watchlist`, handler => {
+  await tab.route(`${base}watchlist`, handler => {
     const { action, payload, expectedRevision } = handler.request().postDataJSON()
     assert.equal(action, 'reorder')
     order = payload.order
-    return handler.fulfill({ json: { ok: true, data: { revision: expectedRevision + 1 } } })
+    savedRevision = expectedRevision + 1
+    return handler.fulfill({ json: { ok: true, data: { revision: savedRevision } } })
   })
   try {
-    await page.evaluate(ids => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids })), [a, b])
-    await Promise.all([page.waitForResponse(`${base}refresh`), page.reload()])
-    const float = page.getByRole('complementary', { name: '悬浮盯盘' })
+    await tab.addInitScript(ids => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids, live: true, mode: 'list' })), [a, b])
+    await tab.goto(url)
+    const float = tab.getByRole('complementary', { name: '悬浮盯盘' })
     const names = float.locator('.ssb-float-row-name')
+    await names.last().filter({ hasText: '标的2' }).waitFor()
     assert.deepEqual(await names.allTextContents(), ['标的1', '标的2'])
-    assert.equal(refreshes, 1)
-    await page.locator(`.ssb-row[data-security-id="${b}"]`).dragTo(page.locator(`.ssb-row[data-security-id="${a}"]`), { targetPosition: { x: 28, y: 5 } })
+    const baselineRefreshes = refreshes
+    await Promise.all([tab.waitForResponse(`${base}watchlist`, { timeout: 7000 }), tab.locator(`.ssb-row[data-security-id="${b}"]`).dragTo(tab.locator(`.ssb-row[data-security-id="${a}"]`), { targetPosition: { x: 28, y: 5 } })])
     await names.first().filter({ hasText: '标的2' }).waitFor()
     assert.deepEqual(await names.allTextContents(), ['标的2', '标的1'])
-    assert.equal(refreshes, 1)
+    assert.equal(refreshes, baselineRefreshes, '重排不发起新的报价请求')
     await float.getByRole('button', { name: '选择观测目标' }).click()
     await float.getByText('跟随自选页手动排序', { exact: true }).waitFor()
     assert.deepEqual(await float.locator('.ssb-float-picker label').allTextContents(), ['标的2', '标的1', '标的3'])
@@ -444,16 +503,16 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
     assert.match(await selectedRow.textContent(), /标的2/)
     assert.equal(await listMode.getAttribute('aria-pressed'), 'true')
     assert.deepEqual(trends, [], '列表换选不请求分时')
-    await Promise.all([page.waitForResponse(`${base}kline?*`), second.press('Enter')])
+    await Promise.all([tab.waitForResponse(`${base}kline?*`), second.press('Enter')])
     const spark = float.locator('.ssb-float-spark-wrap')
-    await spark.waitFor()
+    await spark.locator('.ssb-float-line').waitFor()
     const before = await spark.locator('.ssb-float-line').getAttribute('d')
     const box = await spark.boundingBox()
     const plotRatio = 0.7 / (224 / 264)
     const anchorBefore = Math.round(plotRatio * 240)
-    await page.mouse.move(box.x + box.width * 0.7, box.y + box.height / 2)
-    await page.mouse.wheel(0, -240)
-    await page.waitForTimeout(50)
+    await tab.mouse.move(box.x + box.width * 0.7, box.y + box.height / 2)
+    await tab.mouse.wheel(0, -240)
+    await tab.waitForFunction(() => Number(document.querySelector('.ssb-float-spark-wrap')?.getAttribute('data-window-span')) < 241)
     const zoomed = await spark.locator('.ssb-float-line').getAttribute('d')
     assert.notEqual(zoomed, before, '滚轮要改变时间窗')
     assert.ok(zoomed.split('L').length < before.split('L').length, '上滚缩小时间窗')
@@ -461,21 +520,20 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
     const zoomSpan = Number(await spark.getAttribute('data-window-span'))
     assert.ok(zoomSpan < 241)
     assert.ok(Math.abs(zoomStart + Math.round(plotRatio * (zoomSpan - 1)) - anchorBefore) <= 1, '缩放锚点停在指针那一分钟')
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-    await page.mouse.down()
-    await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2)
-    await page.mouse.up()
-    await page.waitForTimeout(50)
-    assert.ok(Number(await spark.getAttribute('data-window-start')) < zoomStart, '向右拖动查看更早历史')
+    await tab.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await tab.mouse.down()
+    await tab.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2)
+    await tab.mouse.up()
+    await tab.waitForFunction(start => Number(document.querySelector('.ssb-float-spark-wrap')?.getAttribute('data-window-start')) < start, zoomStart)
     await spark.dblclick()
-    await page.waitForFunction(() => document.querySelector('.ssb-float-spark-wrap')?.getAttribute('data-window-span') === '241')
+    await tab.waitForFunction(() => document.querySelector('.ssb-float-spark-wrap')?.getAttribute('data-window-span') === '241')
     assert.equal(await spark.locator('.ssb-float-line').getAttribute('d'), before, '双击恢复全天')
-    await page.locator(`.ssb-row[data-security-id="${a}"]`).dragTo(page.locator(`.ssb-row[data-security-id="${b}"]`), { targetPosition: { x: 28, y: 5 } })
-    await page.locator('.ssb-row').first().filter({ hasText: '标的1' }).waitFor()
+    await Promise.all([tab.waitForResponse(`${base}watchlist`, { timeout: 7000 }), tab.locator(`.ssb-row[data-security-id="${a}"]`).dragTo(tab.locator(`.ssb-row[data-security-id="${b}"]`), { targetPosition: { x: 28, y: 5 } })])
+    await tab.locator('.ssb-row').first().filter({ hasText: '标的1' }).waitFor()
     assert.equal(await float.locator('.ssb-float-name').textContent(), '标的2', '重排不切换正在看的分时图')
     assert.deepEqual(trends, [b])
     const unseen = 'XSHG:equity:600004'
-    const sharedPreference = await page.evaluate(async ([visible, unseen]) => {
+    const sharedPreference = await tab.evaluate(async ([visible, unseen]) => {
       const key = 'ssb-floating'
       const next = JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), ids: [visible, unseen], securityId: unseen })
       localStorage.setItem(key, next)
@@ -484,10 +542,7 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async ()
       return JSON.parse(localStorage.getItem(key))
     }, [b, unseen])
     assert.equal(sharedPreference.securityId, unseen, '快照落后的标签页不能覆盖另一页的选股')
-  } finally {
-    await page.evaluate(() => localStorage.removeItem('ssb-floating'))
-    for (const path of ['snapshot', 'refresh', 'watchlist', 'kline?*']) await page.unroute(`${base}${path}`)
-  }
+  } finally { await tab.close() }
 })
 
 test('凭据保存失败时在实例卡内提示', async () => {

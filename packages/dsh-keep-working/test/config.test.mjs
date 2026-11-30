@@ -2,7 +2,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { resolveConfig } from '../src/config.mjs'
+import { cooldownFor, resolveConfig } from '../src/config.mjs'
+
+test('离线检查间隔不能超过 Node 的定时器上限', () => {
+  assert.equal(resolveConfig({ offlineCheckMs: 2 ** 31 }).offlineCheckMs, 2 ** 31 - 1)
+})
+
+test('零冷却在退避乘数溢出时仍为零', () => {
+  assert.equal(cooldownFor(resolveConfig({ cooldownMs: 0, backoffFactor: 1e100 }), 5), 0)
+})
 
 test('时长字段超上界按上界截断', () => {
   const config = resolveConfig({

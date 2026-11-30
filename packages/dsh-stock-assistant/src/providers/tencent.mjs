@@ -1,5 +1,6 @@
 // 腾讯公开行情接口适配器:quotes+kline+trend(备源)。非官方端点,无SLA,随时可能失效;延迟未知,行情时间戳为来源快照时间。
 import { normalizeQuote, parseQuoteTime, StockError, MARKET_META, sharesFromLots, amountFromWan, zonedUnixSeconds } from '../market-model.mjs'
+import { isUSExchange, marketMatchesUS } from './us-markets.mjs'
 // 分时时间戳与东财同一基准: 腾讯给的是北京时间
 const SOURCE_ZONE = 'Asia/Shanghai'
 // 官方默认端点表(key 供 instance.endpoints 覆盖, 反代/镜像场景由 ctx.endpoints 提供同名 key)
@@ -13,9 +14,8 @@ const endpointOf = (ctx, key) => ctx.endpoints?.[key] || DEFAULT_ENDPOINTS[key]
 const SYMBOL_PREFIX = { XSHG: 'sh', XSHE: 'sz', XHKG: 'hk' }
 // 美股 symbol 后缀由搜索联想 JYS 字段映射(2026-10-30 实测: suggest 返回 JYS="NASDAQ"/"NYSE"/"AMEX";
 // 腾讯侧 .OQ/.N/裸代码同价有效, .A/.U 形态返回空数据——AMEX 走裸代码兜底)。
-const JYS_TO_SUFFIX = { NASDAQ: 'OQ', NYSE: 'N', AMEX: '' }
+const US_KLINE_SYMBOL = { 105: { jys: 'NASDAQ', suffix: 'OQ' }, 106: { jys: 'NYSE', suffix: 'N' }, 107: { jys: 'AMEX', suffix: '' } }
 // 美股行情端点要 us 前缀(实测 usAAPL 有效, 裸 AAPL 返回空);K线另有 JYS 后缀逻辑, 不复用这张表。
-const isUSExchange = exchange => exchange === 'XNAS' || exchange === 'XNYS'
 const symbolOf = security => isUSExchange(security.exchange) ? `us${security.code}` : SYMBOL_PREFIX[security.exchange] ? `${SYMBOL_PREFIX[security.exchange]}${security.code}` : `${security.code}`
 // kline request 用 market 字段(exchange 是 security 形态的字段名); 港股 code 统一 5 位对齐腾讯 hk00700 实测形态。
 const klineSymbolOf = request => {
@@ -99,9 +99,10 @@ export const tencent = {
   },
   async kline(request, ctx) {
     let symbol = klineSymbolOf(request)
-    if (request.market === 'XNAS' || request.market === 'XNYS') {
+    if (isUSExchange(request.market)) {
       const mapped = ctx.usSymbols?.get(`US:${request.code}`)
-      const suffix = mapped ? JYS_TO_SUFFIX[mapped.jys] : undefined
+      const known = marketMatchesUS(request.market, mapped?.mktNum) ? US_KLINE_SYMBOL[mapped.mktNum] : undefined
+      const suffix = known && mapped.jys === known.jys ? known.suffix : undefined
       if (suffix === undefined) throw new StockError('UNSUPPORTED_CAPABILITY', '腾讯来源的美股K线需先经搜索建立代码映射', 422)
       symbol = suffix ? `us${request.code}.${suffix}` : `us${request.code}`
     }

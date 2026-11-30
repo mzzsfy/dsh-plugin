@@ -1,23 +1,34 @@
 // 降级后回头试上级: 后台定时跑, 不占用户请求时间, 也不用业务请求去猜上游好坏。
 // 每个适配器自己实现探针(probe), 这里只负责按路由顺序点名、把汇报交给路由器。
+import { StockError } from './market-model.mjs'
+
 export const RECOVERY_RETRY_MS = 20 * 1000
-export function createRecovery({ getConfig, router, executor }) {
-  return async function probeRecovery() {
-    // 用户请求在跑时整轮跳过: 探测排在别人的超时后面会把详情页请求推到 10 秒线上
-    if (!executor.idle()) return
-    for (const route of getConfig().routes) {
+export function createRecovery({ getConfig, router, executor, canProbe = () => true, onError = () => {}, deadlineOf = () => undefined }) {
+  return async function probeRecovery(signal) {
+    // 用户请求在跑时整轮跳过。
+    if (signal?.aborted || !executor.idle()) return
+    const { routes, routingRevision } = getConfig()
+    for (const route of routes) {
       if (route.failoverMode !== 'network') continue
       const epoch = router.selections()[route.id]?.routeEpoch
       if (epoch === undefined) continue
       for (const id of router.recoveryCandidates(route.id)) {
+        if (signal?.aborted) return
         const instance = getConfig().providers.find(p => p.id === id && p.enabled !== false && p.budget?.requestsPerMinute !== null)
-        if (!instance) continue
-        let ready = false
+        if (!instance || !canProbe(route, instance, routingRevision)) continue
+        let ready = false, failure
+        const current = () => getConfig().routingRevision === routingRevision && router.selections()[route.id]?.routeEpoch === epoch
         try {
-          const result = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true })
-          // 探针必须由同名能力产出: 适配器拿别的能力冒充时不能当就绪
+          const result = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, signal, deadline: deadlineOf(), beforeDispatch: () => {
+            if (!current() || !canProbe(route, instance, routingRevision)) throw new StockError('CANCELLED', '回探目标已变化', 503, { local: true })
+          } })
+          // 探针必须由同名能力产出。
           ready = result?.status === 'ready' && result.capability === route.capability
-        } catch {}
+        } catch (e) { failure = e }
+        if (signal?.aborted || getConfig().routingRevision !== routingRevision) return
+        if (!current()) break
+        if (failure?.local || failure?.code === 'CANCELLED') continue
+        if (failure) onError(route, instance, failure, routingRevision)
         try { router.recordProbe(route.id, id, ready, epoch) } catch { break }
         if (ready) break
       }
@@ -29,20 +40,24 @@ export function createRecovery({ getConfig, router, executor }) {
 // 上一轮没跑完就跳过这一轮: 探测要逐个实例打上游, 一轮可能比周期还长。
 // 用户请求在跑时短重试, 不占首屏的队列
 export function createRecoveryLoop({ probe, timers, interval, canRun = () => true }) {
-  let timer = null, retry = null, running = false, busy = false, stopped = false, inflight = Promise.resolve()
+  let timer = null, retry = null, running = false, stopped = false, controller = null, inflight = Promise.resolve()
   const run = () => {
-    if (stopped || busy) return
+    if (stopped || controller) return
     if (!canRun()) {
       if (retry) return
       retry = timers.setTimeout?.(() => { retry = null; run() }, RECOVERY_RETRY_MS) ?? null
       retry?.unref?.()
       return
     }
-    busy = true
-    inflight = Promise.resolve().then(probe).catch(() => {}).finally(() => { busy = false })
+    const attempt = controller = new AbortController()
+    inflight = Promise.resolve().then(() => probe(attempt.signal)).catch(() => {}).finally(() => {
+      if (controller === attempt) controller = null
+      if (!stopped && attempt.signal.aborted) run()
+    })
   }
   const stop = () => {
     stopped = true
+    controller?.abort()
     if (timer) timers.clearInterval?.(timer)
     if (retry) timers.clearTimeout?.(retry)
     timer = null; retry = null; running = false

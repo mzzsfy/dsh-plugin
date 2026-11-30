@@ -13,8 +13,10 @@ const security = makeSecurity('XSHG', '600519', '贵州茅台')
 test('U09 无目录且无搜索来源时明确未就绪，不伪造空市场', async () => {
   const state = await openState(memoryStorage()), base = state.get()
   const config = { ...base, routingRevision: 1, routes: base.routes.filter(r => r.capability !== 'search') }
-  const catalog = createCatalog({ state, getControl: () => config, router: { select: () => ({ instance: { id: 'a' }, route: {} }) }, executor: { run: async () => ({ items: [] }) } })
+  let upstreamCalls = 0
+  const catalog = createCatalog({ state, getControl: () => config, router: { select: () => ({ instance: { id: 'a' }, route: {} }) }, executor: { run: async () => { upstreamCalls++; return { items: [] } } } })
   await assert.rejects(catalog.remote('茅台'), e => e.code === 'CATALOG_NOT_READY')
+  assert.equal(upstreamCalls, 0)
   assert.deepEqual(catalog.search('茅台'), [])
   catalog.dispose(); await state.close()
 })

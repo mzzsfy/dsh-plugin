@@ -83,16 +83,16 @@ test('东财 trend trends2 8列含avg与preClose', async () => {
 
 test('P2-64 东财 trend 美股同样按代码表兜底修正 secid', async () => {
   const log = []
-  const suggestBody = { QuotationCodeTable: { Data: [{ Code: 'BABA', Name: '阿里巴巴', MktNum: '106', JYS: 'NYSE', QuoteID: '106.BABA', Classify: 'UsStock' }] } }
+  const suggestBody = { QuotationCodeTable: { Data: [{ Code: 'SPY', Name: '标普500 ETF', MktNum: '107', JYS: 'AMEX', QuoteID: '107.SPY', Classify: 'ETF' }] } }
   const trendOk = { data: { trends: ['2026-10-30 09:30,90.10,90.10,90.10,90.10,1000,9010.00,90.100'], preClose: 89.80 } }
   const bodies = [url => url.includes('trends2') ? { data: null } : suggestBody, url => url.includes('trends2') ? trendOk : suggestBody]
   const ctx = klineCtx(bodies, log)
-  const result = await eastmoney.trend(KLINE_REQ('XNAS', 'BABA', 'trend'), ctx)
-  assert.ok(log[0].includes('secid=105.BABA'), '先按默认市场试')
+  const result = await eastmoney.trend(KLINE_REQ('XNYS', 'SPY', 'trend'), ctx)
+  assert.ok(log[0].includes('secid=106.SPY'), '先按纽约市场默认前缀试')
   assert.ok(log.some(url => url.includes('searchapi')), 'data:null 后查询代码表')
-  assert.ok(log.at(-1).includes('secid=106.BABA'), '按修正后的 secid 重试分时')
+  assert.ok(log.at(-1).includes('secid=107.SPY'), '按同市场的 AMEX 前缀重试分时')
   assert.equal(result.candles.length, 1)
-  assert.equal(ctx.usSymbols.get('US:BABA').mktNum, '106')
+  assert.equal(ctx.usSymbols.get('US:SPY').mktNum, '107')
 })
 
 test('东财 kline 列数不足与乱序重复 BAD_PAYLOAD', async () => {
@@ -104,22 +104,38 @@ test('东财 kline 列数不足与乱序重复 BAD_PAYLOAD', async () => {
   await assert.rejects(() => eastmoney.kline(KLINE_REQ('XSHG', '600519'), unordered), e => e.code === 'BAD_PAYLOAD')
 })
 
-test('东财 kline 美股默认105 data:null→suggest 解析重试一次', async () => {
+test('东财 kline 纽约市场默认 106 落空时按同市场前缀重试一次', async () => {
   const log = []
-  const suggestBody = { QuotationCodeTable: { Data: [{ Code: 'BABA', Name: '阿里巴巴', MktNum: '106', JYS: 'NYSE', QuoteID: '106.BABA', Classify: 'UsStock' }] } }
-  const babaOk = { data: { klines: ['2026-10-29,90.10,91.20,91.50,89.90,12345678,1123000000.00'], preKPrice: '89.80', dktotal: 3000 } }
-  const bodies = [url => url.includes('push2his') ? { data: null } : suggestBody, url => url.includes('push2his') ? babaOk : suggestBody]
+  const suggestBody = { QuotationCodeTable: { Data: [{ Code: 'SPY', Name: '标普500 ETF', MktNum: '107', JYS: 'AMEX', QuoteID: '107.SPY', Classify: 'ETF' }] } }
+  const spyOk = { data: { market: 107, code: 'SPY', klines: ['2026-10-29,90.10,91.20,91.50,89.90,12345678,1123000000.00'], preKPrice: '89.80', dktotal: 3000 } }
+  const bodies = [url => url.includes('push2his') ? { data: null } : suggestBody, url => url.includes('push2his') ? spyOk : suggestBody]
   const ctx = klineCtx(bodies, log)
-  const result = await eastmoney.kline(KLINE_REQ('XNAS', 'BABA'), ctx)
-  assert.ok(log[0].includes('secid=105.BABA'))
+  const result = await eastmoney.kline(KLINE_REQ('XNYS', 'SPY'), ctx)
+  assert.ok(log[0].includes('secid=106.SPY'))
   assert.ok(log[1].includes('searchapi'))
-  assert.ok(log[2].includes('secid=106.BABA'))
+  assert.ok(log[2].includes('secid=107.SPY'))
   assert.equal(result.candles[0].close, 91.20)
-  assert.equal(ctx.usSymbols.get('US:BABA').mktNum, '106')
+  assert.equal(ctx.usSymbols.get('US:SPY').mktNum, '107')
+})
+
+test('腾讯读 usSymbols 时拒绝其市场号与请求身份不符', async () => {
+  const logs = []
+  const ctx = tencentKlineCtx({}, logs)
+  ctx.usSymbols.set('US:XYZ', { mktNum: '105', jys: 'NASDAQ', at: 100 })
+  await assert.rejects(tencent.kline(KLINE_REQ('XNYS', 'XYZ'), ctx), { code: 'UNSUPPORTED_CAPABILITY' })
+  assert.deepEqual(logs, [])
+})
+
+test('腾讯 K 线拒绝市场号 106 但 JYS 为 NASDAQ 的矛盾映射', async () => {
+  const logs = []
+  const ctx = tencentKlineCtx({}, logs)
+  ctx.usSymbols.set('US:XYZ', { mktNum: '106', jys: 'NASDAQ', at: 100 })
+  await assert.rejects(tencent.kline(KLINE_REQ('XNYS', 'XYZ'), ctx), { code: 'UNSUPPORTED_CAPABILITY' })
+  assert.deepEqual(logs, [])
 })
 
 test('东财 kline 美股二次失败 NO_DATA 而非死循环', async () => {
-  const suggestBody = { QuotationCodeTable: { Data: [{ Code: 'XX', MktNum: '105', QuoteID: '105.XX', Classify: 'UsStock' }] } }
+  const suggestBody = { QuotationCodeTable: { Data: [{ Code: 'XX', Name: '证券 XX', MktNum: '105', QuoteID: '105.XX', Classify: 'UsStock' }] } }
   const ctx = klineCtx([url => url.includes('push2his') ? { data: null } : suggestBody])
   await assert.rejects(() => eastmoney.kline(KLINE_REQ('XNAS', 'XX'), ctx), e => e.code === 'NO_DATA')
 })
@@ -176,12 +192,12 @@ test('腾讯 kline 美股 JYS 映射 suffix 正确拼入', async () => {
   assert.equal(result.candles[0].close, 258)
   const nyse = tencentKlineCtx({ data: { 'usBABA.N': { qfqday: [['2026-10-29', '90', '91', '92', '89', '12000000']] } } }, log)
   nyse.usSymbols.set('US:BABA', { mktNum: '106', jys: 'NYSE', at: 1 })
-  await tencent.kline(KLINE_REQ('XNAS', 'BABA'), nyse)
+  await tencent.kline(KLINE_REQ('XNYS', 'BABA'), nyse)
   assert.ok(log.at(-1).includes('param=usBABA.N,day'))
   // AMEX: 腾讯 .A 形态返回空数据(实测), 走裸代码兜底
   const amex = tencentKlineCtx({ data: { usSPY: { qfqday: [['2026-10-29', '765', '769', '770', '764', '70000000']] } } }, log)
   amex.usSymbols.set('US:SPY', { mktNum: '107', jys: 'AMEX', at: 1 })
-  await tencent.kline(KLINE_REQ('XNAS', 'SPY'), amex)
+  await tencent.kline(KLINE_REQ('XNYS', 'SPY'), amex)
   assert.ok(log.at(-1).includes('param=usSPY,day'))
 })
 
@@ -286,22 +302,23 @@ test('东财搜索联想过滤非A股与跨市场行', async () => {
   assert.deepEqual(result.items.map(i => i.code), ['600519'])
   assert.equal(result.items[0].cnspell, 'gzmt')
 })
-test('新浪目录分页过滤沪深以外板块并按短页终止', async () => {
+test('新浪目录过滤跨市场行，并将含无法核验身份的批次标为不完整', async () => {
   const requests = []
   const row = (code, symbol, name) => ({ code, symbol, name })
-  const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async url => {
+  const ctx = { now: () => 100, signal: new AbortController().signal, pauseForNextPage: async () => {}, fetch: async url => {
     requests.push(url)
     if (!/node=sh_a/.test(url)) return { ok: true, json: async () => [] }
+    if (url.includes('.getHQNodeStockCount?')) return { ok: true, json: async () => '2' }
     const page = Number(/page=(\d+)/.exec(url)[1])
     const rows = page === 1 ? [row('600001', 'sh600001', '沪市甲'), row('000001', 'sz000001', '深市混入')] : []
     return { ok: true, json: async () => rows }
   } }
   const result = await sina.catalog({ providerInstanceId: 'sn', market: 'XSHG' }, ctx)
-  assert.equal(requests.length, 2)
+  assert.deepEqual(requests.map(url => new URL(url).searchParams.get('page')), [null, '1'])
   assert.deepEqual(result.items.map(i => i.code), ['600001'])
-  assert.equal(result.complete, true)
-  const full = { now: () => 0, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => [row('600001', 'sh600001', '甲'), row('600001', 'sh600001', '重复')] }) }
-  await assert.rejects(sina.catalog({ providerInstanceId: 'sn', market: 'XSHG' }, full), e => e.code === 'BAD_PAYLOAD')
+  assert.equal(result.complete, false)
+  const full = { ...ctx, fetch: async url => ({ ok: true, json: async () => url.includes('.getHQNodeStockCount?') ? '2' : [row('600001', 'sh600001', '甲'), row('600001', 'sh600001', '重复')] }) }
+  await assert.rejects(sina.catalog({ providerInstanceId: 'sn', market: 'XSHG' }, full), { code: 'BAD_PAYLOAD', message: '目录身份冲突' })
 })
 test('免凭据实例跳过Host环境检查但必须声明保守预算', async () => {
   const { parseConfiguration } = await import('../src/schemas.mjs')
@@ -412,11 +429,9 @@ test('东财 quotes 美股按交易所静态前缀取 secid, 缓存为空也能�
 test('东财 quotes 美股首轮落空时补发剩余市场号(纽约所 106/107 二义)', async () => {
   const log = []
   // 交易所标为纽约所但实际挂牌 107: 静态前缀 106 落空, 兜底必须能捞回来
-  const ctx = quotCtx(url => url.includes('107.AMEX1') ? { data: { diff: [US_QUOTE_ROW('AMEX1', 107)] } } : { data: null }, log)
-  const result = await eastmoney.quotes({ providerInstanceId: 'em', securities: [{ id: 'XNYS:equity:AMEX1', exchange: 'XNYS', code: 'AMEX1' }] }, ctx)
-  assert.match(log[0], /secids=106\.AMEX1/, '首轮用静态前缀')
-  assert.match(log[1], /105\.AMEX1/, '兜底带其余市场号')
-  assert.match(log[1], /107\.AMEX1/, '兜底带其余市场号')
+  const ctx = quotCtx(url => url.includes('107.SPY') ? { data: { diff: [US_QUOTE_ROW('SPY', 107)] } } : { data: null }, log)
+  const result = await eastmoney.quotes({ providerInstanceId: 'em', securities: [makeSecurity('XNYS', 'SPY', '标普500 ETF')] }, ctx)
+  assert.deepEqual(log.map(url => new URL(url).searchParams.get('secids')), ['106.SPY', '107.SPY'])
   assert.equal(result.items[0].last, '1094.50')
   assert.equal(result.errors.length, 0)
 })
@@ -438,9 +453,7 @@ test('东财 quotes 多只美股混装时兜底只补落空的那几只', async 
   ] }, ctx)
   assert.match(log[0], /105\.AAPL/, '首轮含全部证券')
   assert.match(log[0], /106\.BABA/, '首轮含全部证券')
-  assert.match(log[1], /105\.BABA/, '兜底补落空的纽约所证券')
-  assert.doesNotMatch(log[1], /106\.BABA/, '首轮已试过的前缀不重复请求')
-  assert.doesNotMatch(log[1], /AAPL/, '已命中的证券不重复请求')
+  assert.equal(new URL(log[1]).searchParams.get('secids'), '107.BABA', '只补未命中的同市场候选')
   assert.equal(result.items.length, 1)
   assert.equal(result.errors[0].securityId, 'XNYS:equity:BABA')
 })

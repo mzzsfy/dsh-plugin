@@ -27,17 +27,10 @@ test('重涂按主序列形态选键名, 成交量按当前蜡烛重灌', () => 
   must(/repaintChart\(readChartTheme\(/, 'MutationObserver 必须调 repaintChart')
 })
 
-test('代际淘汰的请求不许落地, 退避到点也要再查一次', () => {
-  // 失败分支先查代际再查 key, 否则旧请求的失败会覆盖新请求已经写好的数据
-  assert.ok(count(/if \(seq !== klineSeq\) return undefined/g) >= 2, '成功与失败两条路径都要查代际')
-  must(/if \(state\.klineKey !== key\) throw e/, '切走之后不该再为废弃的 key 落错误')
-  // 退避等待期间可能已经有同 key 的新请求, 到点了就不能再打一枪
-  must(/klineDelay\(delayMs\)\.then\(\(\) => \{[\s\S]{0,200}seq !== klineSeq/, '退避到点前必须查代际')
-  must(/klineSeq\+\+;[\s\S]{0,400}klineRetryTimers/, 'dispose 要递增代际并清掉退避定时器')
-})
+// 代次淘汰与退避由真实 runtime 行为用例覆盖（client-audit、client-detail-state、review-fixes）。
 
 test('K 线数据落 state 前必须清洗', () => {
-  must(/const candles = sanitizeCandles\(result\?\.candles\)/, '成功分支必须走 sanitizeCandles')
+  must(/const candles = sanitizeCandles\(result\.candles\)/, '成功分支必须走 sanitizeCandles')
   // 分时的昨收不能退回前一根分钟收盘, 那会算出个假的 0.0x% 涨跌
   must(/finiteOr\(kline\?\.preClose\) \|\| \(wantTrend \? NaN :/, '分时不得回退前一根收盘')
   // 指标与蜡烛可能不同代, 越界取 time 会抛 TypeError
@@ -47,8 +40,7 @@ test('K 线数据落 state 前必须清洗', () => {
 test('灌图的五处决策都落在调用点上', () => {
   // 手动刷新要保留用户的缩放: 恒传 fit 会把视图拽回去
   must(/maybeFill\(\{ candles: kline\?\.candles \|\| \[\], preClose: kline\?\.preClose \}, plan\.fit\)/, '必须用 plan.fit 而不是恒 true')
-  // 切周期当帧旧数据会被灌进新形态, 面积序列拿到 HH:mm 会直接抛 Invalid date
-  must(/if \(period !== 'trend' && state\.klineKey !== key\) return/, '灌日周月数据前必须校验 key')
+  // 周期及代次切换由真实图表和 client-audit 场景覆盖。
   // 分时量是每分钟增量, 取末条会让图例只剩一分钟
   must(/candles\.reduce\(\(sum, candle\) => sum \+ \(finiteOr\(candle\.volume\) \|\| 0\), 0\)/, '分时量必须累计整段')
   // 缺 avg 的分钟线要回退收盘价, 否则均价线断线
@@ -93,11 +85,52 @@ test('标记线重涂按建线时记下的种类换色', () => {
 test('量副图两种形态都建, 量均线挂在量副图那一栏', () => {
   // 分时的分钟量原先只存在于十字线读数里, 图上没有柱; 只给蜡烛建量副图等于分时永远没有量
   must(/volRef\.current = chart\.addSeries\(LWC\.HistogramSeries[^\n]*\}, 1\)\n\s*if \(wantTrend\)/, '量副图必须建在形态分支之前, 两种形态共用')
-  must(/mavol: MAVOL_WINDOWS\.map\(\(n, i\) => chart\.addSeries\(LWC\.LineSeries, \{[^}]*\}, 1\)\)/, '量均线必须挂 pane 1, 与量柱同轴')
+  must(/mavol: MAVOL_WINDOWS\.map\(\(n, i\) => chart\.addSeries\(LWC\.LineSeries, overlayOptions\(theme\.MAVOL\[i\]\), 1\)\)/, '量均线必须挂 pane 1, 与量柱同轴')
   // 量柱数据只能有一个产出点: 首灌与重涂各写一套会在换主题后量柱与量均线错位
   must(/volRef\.current\?\.setData\(volumeBarPoints\(/, '量柱必须走统一产出函数')
   must(/if \(indicatorValues && guides\.mavol\) MAVOL_WINDOWS\.forEach/, '量均线开关必须接到图例')
   must(/if \(info\.guides\?\.mavol\) MAVOL_WINDOWS\.forEach/, '量均线开关必须接到十字线读数')
+})
+
+test('指标线不得参与价格轴自适应', () => {
+  // 实测: 02513 的 BOLL 下轨在急涨段算到 18.66, 让它进自适应会把轴底压到 0,
+  // 末价 342.60 与 0.00 只差一个刻度, 整段跌幅看起来是平的
+  must(/const overlayOptions = color => \(\{ color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: \(\) => null \}\)/, '指标序列必须挂 autoscaleInfoProvider: () => null')
+  must(/const line = color => chart\.addSeries\(LWC\.LineSeries, overlayOptions\(color\), 0\)/, '日周月的指标线必须走 overlayOptions')
+  must(/priceScale\('right'\)\.applyOptions\(\{ mode: priceScaleMode\(/, '对数坐标必须落在价格轴模式上')
+})
+
+test('量副图与 K 线的分隔线自己画, 不靠默认一像素', () => {
+  // LWC 只画一像素的分栏线, 两个副图之间看不出来; 自绘两像素实线盖住它
+  must(/panes: \{ separatorColor: theme\.separator \|\| theme\.gridLine, enableResize: false \}/, '分栏线颜色必须由主题给, 且关掉拖拽改高')
+  must(/className: 'ssb-pane-divider'/, '分隔线必须是独立元素, 画在画布之上')
+  must(/\.ssb-pane-divider \{ position:absolute; left:0; right:0; height:2px/, '分隔线两像素且不吃指针事件')
+  must(/divider\.style\.top = `\$\{Math\.max\(height - 1, 0\)\}px`/, '分隔线位置必须取价格栏实际高度')
+  must(/new ResizeObserver\(\(\) => syncDivider\(\)\)/, '面板缩放后分隔线必须跟着重算')
+})
+
+test('区间高低点跟着可视窗口走', () => {
+  // 全历史极值在缩放后是错的答案: 主流工具报的是当前看到的那一段
+  must(/highLow: true/, '区间高低默认打开, 否则图上看不出哪里是高低点')
+  must(/subscribeVisibleLogicalRangeChange\(onRange\)/, '缩放/平移后必须重算区间高低')
+  must(/const found = range && rangeExtremes\(candles, range\.from, range\.to\)/, '区间高低必须按可视窗口取极值')
+  must(/pointMarkersVisible: true/, '高低点必须有图上的圆点, 只有一条横线等于没有辅助点')
+  // 圆点与主线共享横轴的行为由 select-browser 的真实 vendor 用例锁定。
+  must(/drawExtremes\(palette\)/, '灌图与换开关后都要重画区间高低')
+})
+
+test('价格线交互与菜单接到同一组写入函数', () => {
+  // 点轴/拖动/双击与菜单按钮各自写一遍 localStorage 会得出四份口径
+  must(/function createGuideInteractions\(\{ element, chart, series, lines, save, scale, drag, applyPrice \}\)/, '交互必须收成一个可测工厂')
+  must(/element\.addEventListener\(name, handler, true\)/, '必须在图容器捕获阶段接管指针')
+  must(/onPriceAxis\(x, \{ paneWidth, axisWidth: element\.clientWidth - paneWidth \}\)/, '点轴落线必须按图面宽度切出价格轴命中区')
+  must(/drag\.current = \{ id: hit\.id, price: hit\.price \}/, '抓线拖动必须记下落点')
+  must(/chart\.applyOptions\(\{ handleScroll: false, handleScale: false \}\)/, '拖线期间必须停掉图表平移缩放')
+  must(/save\(addLine\(lines\(\), start\.price, scale\(\)\)\)/, '点轴落线与菜单加线必须走同一个写入')
+  must(/const addGuideLine = price => saveLinesRef\.current\(addLine\(guideLines, price, item\.priceScale\)\)/, '菜单加线必须与图上落线走同一个写入')
+  must(/drawGuideLines\(mainRef\.current, palette, liveRef\.current\.guideLines\)/, '灌图后必须重画手画线')
+  must(/drawGuideLines\(mainRef\.current, palette, guideLines\)/, '线列表变化必须重画')
+  must(/guideLinesRef\.current = \[\]/, '换形态重建 series 后必须清掉旧线引用')
 })
 
 test('悬浮窗拖动只从标题条发起', () => {

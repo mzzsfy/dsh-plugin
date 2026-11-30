@@ -93,8 +93,8 @@ export function createCollector({ getControl, router, registry, executor, resolv
   function spareOf(selected, config) {
     const route = config.routes.find(r => r.id === selected.route.id)
     if (!route || route.failoverMode !== 'network') return null
-    const id = router.nextInRing(route.id, selected.instance.id)
-    const instance = id ? config.providers.find(p => p.id === id && p.enabled !== false && p.budget?.requestsPerMinute !== null) : null
+    const id = router.nextInRing(route.id, selected.instance.id, p => !p || p.enabled === false || p.budget?.requestsPerMinute === null)
+    const instance = id ? config.providers.find(p => p.id === id) : null
     return instance && instance.id !== selected.instance.id ? { ...selected, instance } : null
   }
   function backoff(id, error) {
@@ -228,14 +228,14 @@ export function createCollector({ getControl, router, registry, executor, resolv
         }
         let results = await pull(selected)
         if (signal.aborted || !isCurrent(selected, config, gen, phaseOf, day)) return [{ ok: false, error: new StockError('CANCELLED', '旧报价已丢弃', 409), ids: list.map(s => s.id) }]
-        const allNetwork = results.length && results.every(r => !r.ok && TRANSIENT_CODES.includes(r.error?.code))
+        const allSourceFailures = results.length && results.every(r => !r.ok && !localGate(r.error) && TRANSIENT_CODES.includes(r.error?.code))
         // 本地闸门拦下的轮次不改变失败计数。
         if (!results.every(r => !r.ok && localGate(r.error))) {
           const failure = results.find(r => !r.ok && !localGate(r.error))?.error
           backoff(selected.route.id, failure && TRANSIENT_CODES.includes(failure.code) && spare ? null : failure)
           router.recordRound(selected.route.id, failure)
         }
-        if (allNetwork) {
+        if (allSourceFailures) {
           const chosen = router.select('quotes', selected.route.market)
           const switched = chosen.instance.id !== selected.instance.id
           const target = switched ? chosen : spare

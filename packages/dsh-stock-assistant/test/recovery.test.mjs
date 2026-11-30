@@ -60,6 +60,49 @@ test('都不就绪时保持当前选择, 不改代次也不记失败', async () 
   assert.deepEqual(second.calls, [], '退避期内不重复点名')
 })
 
+test('自动回探将绝对截止时刻传给执行器', async () => {
+  let now = 0
+  const router = createRouter(config, () => now)
+  degrade(router)
+  now += RECOVERY_PROBE_MS
+  let actual
+  await createRecovery({ getConfig: config, router, deadlineOf: () => now + 1000, executor: {
+    idle: () => true,
+    async run(_instance, capability, _request, { deadline }) { actual = deadline; return { status: 'ready', capability } },
+  } })()
+  assert.equal(actual, now + 1000)
+})
+
+test('旧配置回探的失败不会推迟新配置的回探', async () => {
+  let now = 0, routingRevision = 0
+  const current = () => ({ ...config(), routingRevision })
+  const router = createRouter(current, () => now)
+  degrade(router)
+  now += RECOVERY_PROBE_MS
+  let end
+  const recovery = createRecovery({ getConfig: current, router, executor: {
+    idle: () => true,
+    run: () => new Promise((_, reject) => { end = () => reject(Error('旧配置不可达')) }),
+  } })
+  const pending = recovery()
+  routingRevision++
+  end()
+  // 旧实现会接着探下一来源；给它一个失败响应才能收尾。
+  await new Promise(resolve => setImmediate(resolve))
+  end()
+  await pending
+  assert.deepEqual(router.recoveryCandidates('sh'), ['a', 'b'])
+})
+
+test('旧路由代次的失败汇报不改变当前回探退避', () => {
+  let now = 0
+  const router = createRouter(config, () => now)
+  degrade(router)
+  now += RECOVERY_PROBE_MS
+  router.recordProbe('sh', 'a', false, router.select('quotes', 'XSHG').routeEpoch - 1)
+  assert.ok(router.recoveryCandidates('sh').includes('a'))
+})
+
 test('还在主源或没开自动切换的路由不探测', async () => {
   const router = createRouter(config)
   const executor = fakeExecutor(new Set(['a']))
@@ -107,6 +150,25 @@ test('探测中途路由被删掉, 其余路由照常探完', async () => {
   const executor = fakeExecutor(new Set())
   await createRecovery({ getConfig: shrinking, router, executor })()
   assert.ok(executor.calls.some(call => call.endsWith('XSHE:quotes:probe')), '后一条路由仍然探到了')
+})
+
+test('关闭面板取消当前回探，不再请求下一来源', async () => {
+  let now = 0, calls = 0
+  const router = createRouter(config, () => now)
+  degrade(router)
+  now += RECOVERY_PROBE_MS
+  const probe = createRecovery({ getConfig: config, router, executor: { idle: () => true, run(_, __, ___, { signal }) {
+    calls++
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  } } })
+  const loop = createRecoveryLoop({ probe, timers: {}, interval: RECOVERY_PROBE_MS })
+  loop.sync(true)
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  loop.sync(false)
+  await loop.idle()
+  assert.equal(calls, 1)
+  assert.deepEqual(router.recoveryCandidates('sh'), ['a', 'b'])
 })
 
 test('上一轮探测没跑完时, 周期触发不会重入', async () => {
@@ -178,6 +240,7 @@ test('应用层把配置读取器接对: 传整条控制记录会让回探静默
   // 每轮都在 getConfig 处抛 TypeError, 被循环的 catch 吞掉, 自动回切一次都没跑过
   const { readFile } = await import('node:fs/promises')
   const source = await readFile(new URL('../src/application.mjs', import.meta.url), 'utf8')
-  assert.match(source, /createRecovery\(\{ getConfig: \(\) => state\.get\(\), router, executor \}\)/, '必须传能读出 routes/providers 的读取器')
+  assert.match(source, /getControl = state\.get\b/)
+  assert.match(source, /createRecovery\(\{\s*getConfig: getControl,\s*router,\s*executor\b/, '必须传能读出 routes/providers 的读取器')
   assert.doesNotMatch(source, /createRecovery\(\{ getControl/, '不得把整条控制记录当配置传进去')
 })

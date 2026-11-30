@@ -105,6 +105,24 @@ test('MALFORMED_RESPONSE 回显 401/403 数字仍按临时处理', () => {
   assert.equal(isTransientFailure(facts('MALFORMED_RESPONSE', 'after 403 ms')), true)
 })
 
+test('鉴权错误回显上下文超限文字仍按临时错误重试', () => {
+  assert.equal(isTransientFailure(facts('AUTH', 'context window exceeded', 401)), true)
+})
+
+test('规范上游码和响应状态优先于错误正文里的超限字样', () => {
+  assert.equal(isTransientFailure(facts('HTTP_401', 'context window exceeded')), true)
+  assert.equal(isTransientFailure(facts('UNKNOWN', '401 {"message":"context window exceeded"}')), true)
+  assert.equal(isTransientFailure(facts('QUOTA', 'quota exceeded: token limit exceeded')), true)
+})
+
+test('宿主本地模型输出上限配置错误按永久错误处理', () => {
+  assert.equal(isTransientFailure(facts('INVALID_MODEL_MAX_TOKENS', 'invalid maxTokens')), false)
+})
+
+test('不表示溢出的 context window 文本仍可重试', () => {
+  assert.equal(isTransientFailure(facts('UPSTREAM', 'context window configuration temporarily locked')), true)
+})
+
 test('AUTH 码单独出现也按临时错误重试', () => {
   assert.equal(isTransientFailure(facts('AUTH', 'the request failed')), true)
 })

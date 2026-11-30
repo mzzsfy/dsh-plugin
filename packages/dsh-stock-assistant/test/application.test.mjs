@@ -160,12 +160,15 @@ test('K10 回主源探针按路由自身能力执行', async () => {
 test('K11 概览时段判定与采集同源: 盘中旧报价 delayed, 收盘后 closed', async () => {
   let clock = Date.parse('2026-11-09T02:00:00Z') // 沪深 10:00, 交易中
   const adapter = {
-    descriptor: { adapterId: 'fake-q', capabilities: ['quotes'], markets: ['XSHG'], instruments: ['equity'], maxQuoteBatch: 20 },
+    descriptor: { adapterId: 'fake-q', capabilities: ['quotes', 'catalog'], markets: ['XSHG'], instruments: ['equity'], maxQuoteBatch: 20 },
     async probe(request) { return { status: 'ready', capability: request.capability } },
+    async catalog() { return { items: [security], complete: true } },
     async quotes() { return { items: [{ securityId: 'XSHG:index:000001', last: '3900.25', previousClose: '3800.00', quoteAt: '2026-11-08T23:30:00Z', receivedAt: clock, providerInstanceId: 'q1', delayKind: 'unknown', delaySeconds: null }] } },
   }
   const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], env: { DSH_STOCK_TUSHARE_TOKEN: 'x' }, now: () => clock })
-  await app.configuration({ ...operation(), payload: { providers: [provider('q1', 'fake-q')], routes: [route('q1', 'XSHG', 'quotes')] } })
+  await app.configuration({ ...operation(), payload: { providers: [provider('q1', 'fake-q')], routes: [route('q1', 'XSHG', 'quotes'), route('q1', 'XSHG', 'catalog')] } })
+  await app.sync({ market: 'XSHG', expectedRoutingRevision: 1 })
+  clock += 1000
   const trading = await app.browse({ market: 'XSHG', offset: 0, limit: 50 })
   assert.equal(trading.overview.sessionState, 'trading', '概览时段来自市场时段判定')
   assert.equal(trading.overview.delayKind, 'delayed', '盘中旧报价是延迟, 不是休市')

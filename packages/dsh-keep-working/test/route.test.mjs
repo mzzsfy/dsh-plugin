@@ -75,6 +75,7 @@ async function makeHarness({ settings } = {}) {
     fiber: { state: 2 },
     get: (name) => {
       if (name === 'systemPrompt') return systemPromptStub
+      if (name === 'sessionQuery') return { observeSession: async () => undefined }
       return name === 'settings' && settingsService !== null ? settingsService : undefined
     },
     inject: (deps, fn) => {
@@ -238,14 +239,14 @@ test('真实 socket:70KB 请求体回 413 且不写设置', async () => {
   }
 })
 
-test('接线:loader/volatile-update 触发运行期重建', async () => {
+test('接线:loader/volatile-update 不重新注册提示词段', async () => {
   const h = await makeHarness()
   const listener = h.handlers.get('loader/volatile-update')
   assert.equal(typeof listener, 'function', '必须订阅宿主 volatile 更新')
   const before = h.sections.length
   listener()
   await new Promise((resolve) => queueMicrotask(resolve))
-  assert.equal(h.sections.length, before + 1, '注册新段落即说明运行期完成一次重建')
+  assert.equal(h.sections.length, before, '设置更新不应重新注册提示词段')
 })
 
 test('接线:卸载后微任务不再重建', async () => {

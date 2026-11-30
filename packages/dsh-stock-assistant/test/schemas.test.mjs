@@ -13,14 +13,13 @@ test('初始控制状态内置免凭据默认实例与全市场五能力路由',
   const MARKETS = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON']
   assert.equal(control.providers.length, 4, '四个免凭据源全开')
   assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['eastmoney', 'sina', 'tencent', 'xueqiu'])
-  const marketInstance = control.providers.find(p => p.adapterId === 'eastmoney')
   for (const p of control.providers) { assert.equal(p.credentialRef, null, '默认实例不需要凭据'); assert.ok(p.budget.requestsPerMinute > 0) }
-  // 八市场的目录/搜索/报价/K线/分时全部由东财承担(实测 clist 的 fs 覆盖日韩英)
   assert.equal(control.routes.length, MARKETS.length * 5, '五能力 × 八市场')
   for (const m of MARKETS) for (const capability of ['search', 'quotes', 'kline', 'trend', 'catalog']) {
     const r = control.routes.find(route => route.market === m && route.capability === capability)
     assert.ok(r, `${m} 缺 ${capability} 路由`)
-    assert.equal(r.primaryInstanceId, marketInstance.id, `${m}/${capability} 主源`)
+    const expected = capability === 'catalog' && (m === 'XSHG' || m === 'XSHE') ? 'sina' : 'eastmoney'
+    assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, expected, `${m}/${capability} 主源`)
   }
   // 备用源只允许出现在报价与K线类能力,且只在备用源探针可验证的市场
   const BACKUP_MARKETS = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS']

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createApplication } from '../src/application.mjs'
+import { initialControl } from '../src/schemas.mjs'
 import { memoryStorage, operation, provider, route } from './helpers.mjs'
 const REF = 'DSH_STOCK_TUSHARE_TOKEN'
 const fake = { descriptor: { adapterId: 'fake', capabilities: ['quotes'], markets: ['XSHG'], instruments: ['equity'], maxQuoteBatch: 20 }, async probe(request) { return { status: 'ready', capability: request.capability } }, async quotes() { return { items: [], errors: [] } } }
@@ -15,6 +16,138 @@ function fakeCredentials(initial = {}) {
   }
 }
 const configured = { providers: [provider('ts-one', 'fake')], routes: [route('ts-one', 'XSHG', 'quotes')] }
+
+const ALTERNATE_REF = 'DSH_STOCK_ALTERNATE_TOKEN'
+const switchedConfig = { ...configured, providers: [{ ...configured.providers[0], credentialRef: ALTERNATE_REF, proxyCredentialRef: ALTERNATE_REF }] }
+
+test('凭据探测异常时已落盘配置仍返回成功，同实例新引用显示未就绪', async t => {
+  const credentials = { set() {}, unset() {}, resolve(ref) { if (ref === REF) return { value: 'present' }; throw Error('凭据服务不可用') } }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  await app.configuration({ ...operation(), payload: configured })
+  assert.equal(app.snapshot().providerStatus[0].credentialPresent, true)
+  const next = { ...operation(2, 1), payload: switchedConfig }
+  assert.deepEqual(await app.configuration(next), { revision: 2, unchanged: false })
+  assert.deepEqual(await app.configuration(next), { revision: 2, unchanged: false })
+  assert.equal(app.snapshot().providerStatus[0].credentialPresent, false)
+  assert.equal(app.snapshot().providerStatus[0].proxyCredentialPresent, false)
+})
+
+test('迟到的旧配置凭据探测不覆盖较新配置，等待期间状态为未就绪', { timeout: 2000 }, async t => {
+  const entered = Promise.withResolvers(), oldProbe = Promise.withResolvers()
+  let probe = false
+  const credentials = { set() {}, unset() {}, resolve(ref) {
+    if (ref !== REF || !probe) return undefined
+    entered.resolve()
+    return oldProbe.promise
+  } }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  probe = true
+  const old = app.configuration({ ...operation(), payload: configured })
+  old.catch(() => {})
+  await entered.promise
+  try {
+    assert.equal(app.snapshot().providerStatus[0].credentialPresent, false)
+    await app.configuration({ ...operation(2, 1), payload: switchedConfig })
+    oldProbe.resolve({ value: 'from-first-probe' })
+    assert.equal((await old).revision, 1)
+    assert.equal(app.snapshot().providerStatus[0].credentialRef, ALTERNATE_REF)
+    assert.equal(app.snapshot().providerStatus[0].credentialPresent, false)
+  } finally { oldProbe.resolve() }
+})
+
+test('同一配置代次的慢探测不能覆盖随后清除的凭据', { timeout: 2000 }, async t => {
+  const entered = Promise.withResolvers(), oldProbe = Promise.withResolvers()
+  let calls = 0
+  const credentials = { set() {}, unset() {}, resolve(ref) {
+    if (ref !== REF || ++calls !== 1) return undefined
+    entered.resolve()
+    return oldProbe.promise
+  } }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  const old = app.configuration({ ...operation(), payload: configured })
+  old.catch(() => {})
+  await entered.promise
+  try {
+    await app.credential({ ref: REF, value: null })
+    oldProbe.resolve({ value: 'removed-secret' })
+    await old
+    assert.equal(app.snapshot().providerStatus[0].credentialPresent, false)
+  } finally { oldProbe.resolve() }
+})
+
+test('探测不返回时已保存配置在诊断时限后响应，超时探测迟到也保持未就绪', { timeout: 2000 }, async t => {
+  const entered = Promise.withResolvers(), pending = Promise.withResolvers()
+  let expire
+  const timers = { setTimeout(fn) { expire = fn; return fn }, clearTimeout() {} }
+  const credentials = { set() {}, unset() {}, resolve() { entered.resolve(); return pending.promise } }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {}, timers })
+  t.after(() => app.close())
+  const input = { ...operation(), payload: configured }
+  const save = app.configuration(input)
+  try {
+    await entered.promise
+    assert.equal(app.snapshot().control.revision, 1)
+    assert.equal(app.snapshot().providerStatus[0].credentialPresent, false)
+    assert.equal(typeof expire, 'function')
+    expire()
+    assert.deepEqual(await save, { revision: 1, unchanged: false })
+    pending.resolve({ value: 'too-late' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(app.snapshot().providerStatus[0].credentialPresent, false)
+  } finally { pending.resolve() }
+})
+
+test('业务侧凭据解析失败时，请求日志使用安全摘要', async t => {
+  const privateMessage = 'fixture-private-value'
+  const credentials = { set() {}, unset() {}, resolve() { throw Error(privateMessage) } }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  await app.configuration({ ...operation(), payload: configured })
+  const target = { id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519' }
+  await assert.rejects(app.refresh({ securities: [target] }), { code: 'NETWORK' })
+  const status = app.snapshot().providerStatus[0]
+  assert.equal(status.credentialPresent, false)
+  assert.equal(status.recentRequests.length, 1)
+  assert.equal(JSON.stringify(status).includes(privateMessage), false)
+})
+
+test('存量分时路由迁移后仍显示已存在的凭据', async t => {
+  const storageDomain = memoryStorage()
+  const control = initialControl()
+  storageDomain.maps.control.set('root', { ...control, ...configured, routeMigration: 0 })
+  const adapter = { ...fake, descriptor: { ...fake.descriptor, capabilities: ['quotes', 'trend'] }, async trend() { return { candles: [] } } }
+  const app = await createApplication({ storageDomain, providers: [adapter], credentials: fakeCredentials({ [REF]: 'existing-secret' }), env: {} })
+  t.after(() => app.close())
+  assert.equal(app.snapshot().routingRevision, 1)
+  assert.equal(app.snapshot().providerStatus[0].credentialPresent, true)
+})
+
+test('配置写入拒绝旧服务实例的 epoch，包括幂等重放', async t => {
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: {} })
+  t.after(() => app.close())
+  const input = { ...operation(), payload: configured }
+  const wrongEpoch = crypto.randomUUID()
+  await assert.rejects(app.configuration({ ...input, expectedServerEpoch: wrongEpoch }), { code: 'REVISION_CONFLICT', status: 409 })
+  assert.equal(app.snapshot().control.revision, 0)
+  await app.configuration({ ...input, expectedServerEpoch: app.snapshot().serverEpoch })
+  await assert.rejects(app.configuration({ ...input, expectedServerEpoch: wrongEpoch }), { code: 'REVISION_CONFLICT', status: 409 })
+})
+
+test('凭据写入拒绝旧服务实例或旧路由版本，且不触碰宿主存储', async t => {
+  const credentials = fakeCredentials({ [REF]: 'original' })
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  const { serverEpoch, routingRevision } = app.snapshot()
+  await app.configuration({ ...operation(), payload: configured })
+  await assert.rejects(app.credential({ ref: REF, value: 'stale', expectedServerEpoch: crypto.randomUUID() }), { code: 'REVISION_CONFLICT', status: 409 })
+  await assert.rejects(app.credential({ ref: REF, value: null, expectedServerEpoch: serverEpoch, expectedRoutingRevision: routingRevision }), { code: 'ROUTE_CONFLICT', status: 409 })
+  assert.equal(credentials.store.get(REF), 'original')
+  assert.deepEqual(await app.credential({ ref: REF, value: 'current', expectedServerEpoch: serverEpoch, expectedRoutingRevision: app.snapshot().routingRevision }), { ref: REF, present: true })
+  assert.equal(credentials.store.get(REF), 'current')
+})
 
 test('密钥写入宿主凭据存储并立即反映在快照的存在性上', async () => {
   const credentials = fakeCredentials()

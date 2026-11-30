@@ -35,6 +35,42 @@ test('报价主源整轮断网时, 同一轮就用备源出数', async () => {
   c.dispose()
 })
 
+test('上游报价结构错误触发当轮备源', async t => {
+  const config = failoverConfig(), router = createRouter(() => config)
+  const calls = []
+  const c = createCollector({
+    getControl: () => config, router, now: () => 1000,
+    registry: { get: () => ({ descriptor: { maxQuoteBatch: 20 } }) },
+    executor: { run: async instance => {
+      calls.push(instance.id)
+      if (instance.id === 'a') throw Object.assign(Error('报价结构异常'), { code: 'BAD_PAYLOAD' })
+      return { items: [{ ...quote, providerInstanceId: 'b' }] }
+    } },
+  })
+  t.after(() => c.dispose())
+  const result = await c.refresh()
+  assert.deepEqual(calls, ['a', 'b'])
+  assert.equal(result[MAOTAI.id].quote.providerInstanceId, 'b')
+})
+
+test('报价同轮补救跳过预算未知的首个备源', async t => {
+  const config = failoverConfig(), router = createRouter(() => config), calls = []
+  config.providers.push({ id: 'unknown', adapterId: 'fake', budget: { requestsPerMinute: null } })
+  config.routes[0].fallbackInstanceIds.unshift('unknown')
+  const collector = createCollector({
+    getControl: () => config, router, now: () => 1000,
+    registry: { get: () => ({ descriptor: { maxQuoteBatch: 20 } }) },
+    executor: { run: async instance => {
+      calls.push(instance.id)
+      if (instance.id === 'a') throw Object.assign(Error('坏载荷'), { code: 'BAD_PAYLOAD' })
+      return { items: [{ ...quote, providerInstanceId: instance.id }] }
+    } },
+  })
+  t.after(() => collector.dispose())
+  assert.equal((await collector.refresh())[MAOTAI.id].quote.providerInstanceId, 'b')
+  assert.deepEqual(calls, ['a', 'b'])
+})
+
 test('计满三次那轮切换后, 同一轮仍然出数', async () => {
   const config = failoverConfig(), router = createRouter(() => config)
   const calls = []

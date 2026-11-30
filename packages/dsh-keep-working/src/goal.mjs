@@ -6,13 +6,13 @@
 /** 宿主基础设施拒绝(维护闸门、归档竞争)写下的阻塞码;模型自述阻塞不走这里。 */
 export const REJECTED_BLOCK_CODE = 'prompt-rejected'
 
-/** 返回是否已交回 goal driver 驱动。 */
-export function rearmGoal(ctx, agent, config) {
+/** 已读到目标时复用同一切面,避免校验与接回命中不同目标。 */
+export function rearmGoal(ctx, agent, config, observedView) {
   if (!config.resumeGoals) return false
   const goals = ctx.get('goals')
   if (goals === undefined) return false
   try {
-    const view = goals.get(agent)
+    const view = observedView ?? goals.get(agent)
     if (view === undefined || view.revision === undefined) return false
     const ref = { id: view.id, revision: view.revision }
     if (view.phase === 'active' && view.activation === 'disarmed') {

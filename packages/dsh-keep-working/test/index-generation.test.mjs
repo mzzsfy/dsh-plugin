@@ -1,11 +1,17 @@
 // 真实 apply 探针:设置重建打断在途扫描时,新代必须能重新接管旧代登记/物化的会话。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { register } from 'node:module'
+import { Context } from '@deepseek-ai/cordis'
 
-import { apply, __test } from '../src/index.js'
+import { apply, __test, PROMPT_TEXT } from '../src/index.js'
+
+const FIBER_ACTIVE = 2
+const FIBER_UNLOADING = 5
+const FIBER_UID = 1
 
 function createClock(start = 1_000_000) {
   let now = start
@@ -52,6 +58,9 @@ function createHarness(hooks = {}, shared = {}) {
   const clock = shared.clock ?? createClock()
   const effects = []
   const listeners = new Map()
+  const warnings = []
+  const sections = new Map()
+  const routes = new Map()
   const agents = shared.agents ?? new Map()
   const followups = shared.followups ?? []
   const state = shared.state ?? { observeCalls: 0, resumeCalls: 0, listCalls: 0, statCalls: 0 }
@@ -74,8 +83,29 @@ function createHarness(hooks = {}, shared = {}) {
     if (typeof dispose === 'function') effects.push(dispose)
     return dispose
   }
+  const systemPrompt = hooks.systemPrompt ?? {
+    section(section) {
+      sections.set(section.name, section.text)
+      return () => { sections.delete(section.name) }
+    },
+    getSectionOrder: () => 0,
+  }
+  const sessionQuery = {
+    listSessions: async () => {
+      state.listCalls += 1
+      if (hooks.listSessions !== undefined) return hooks.listSessions({ state })
+      return [{ header: { id: 's1' }, events }]
+    },
+    ...(hooks.withoutObserve ? {} : {
+      observeSession: async (sessionId) => {
+        state.observeCalls += 1
+        if (hooks.observe !== undefined) return hooks.observe({ state, sessionId })
+        return observation()
+      },
+    }),
+  }
   const ctx = {
-    logger: { info() {}, warn() {}, error() {} },
+    logger: { info() {}, warn(message) { warnings.push(message) }, error() {} },
     agents: {
       get: (sessionId) => agents.get(sessionId),
       resume: async (args) => {
@@ -91,25 +121,13 @@ function createHarness(hooks = {}, shared = {}) {
       return () => { if (listeners.get(event) === handler) listeners.delete(event) }
     },
     effect: pushEffect,
-    fiber: { state: 2 },
+    fiber: { state: FIBER_ACTIVE, uid: FIBER_UID },
     get(name) {
-      if (name === 'sessionQuery') {
-        return {
-          listSessions: async () => {
-            state.listCalls += 1
-            if (hooks.listSessions !== undefined) return hooks.listSessions({ state })
-            return [{ header: { id: 's1' }, events }]
-          },
-          observeSession: async (sessionId) => {
-            state.observeCalls += 1
-            if (hooks.observe !== undefined) return hooks.observe({ state, sessionId })
-            return observation()
-          },
-        }
-      }
+      if (name === 'sessionQuery') return sessionQuery
       if (name === 'sessionPersistence') return persistence
       if (name === 'workspaceRegistry') return { archivedSessionIds: [] }
-      if (name === 'systemPrompt') return hooks.systemPrompt
+      if (name === 'systemPrompt') return systemPrompt
+      if (name === 'settings') return hooks.settings
       return undefined
     },
     inject: (names, callback) => {
@@ -118,26 +136,44 @@ function createHarness(hooks = {}, shared = {}) {
         on: () => () => {},
         settings: undefined,
         tools: { register: () => () => {} },
-        webServer: { register: () => () => {} },
+        webServer: {
+          register(route) {
+            routes.set(route.path, route)
+            return () => { routes.delete(route.path) }
+          },
+        },
       })
     },
   }
 
+  function disposeEffects() {
+    for (const dispose of effects.splice(0).reverse()) dispose()
+  }
+
   return {
+    agents,
     state,
     followups,
     clock,
     listeners,
+    warnings,
+    sections,
+    routes,
     home,
     ctx,
-    async start(config = {}) {
-      await apply(ctx, { scanOnBoot: true, freshMs: 120_000, ...config })
+    async start(config = {}, startPlugin = apply) {
+      ctx.fiber.state = FIBER_ACTIVE
+      ctx.fiber.uid ??= FIBER_UID
+      await startPlugin(ctx, { scanOnBoot: true, freshMs: 120_000, ...config })
+    },
+    restart() {
+      ctx.fiber.state = FIBER_UNLOADING
+      disposeEffects()
     },
     dispose() {
-      for (const dispose of effects.reverse()) {
-        try { dispose?.() } catch {}
-      }
-      effects.length = 0
+      ctx.fiber.uid = null
+      ctx.fiber.state = FIBER_UNLOADING
+      disposeEffects()
     },
   }
 }
@@ -162,6 +198,179 @@ async function withGlobals(harness, fn) {
     else process.env.DSH_HOME = previousHome
   }
 }
+
+test('真实 Cordis 在重启和终卸的效果清理中均为 UNLOADING，仅终卸清空 uid', async () => {
+  const root = new Context()
+  const disposals = []
+  const fiber = root.plugin((ctx) => {
+    ctx.effect(() => () => { disposals.push([ctx.fiber.state, ctx.fiber.uid]) })
+  }).ctx.fiber
+  await fiber.await()
+  const uid = fiber.uid
+  assert.equal(typeof uid, 'number')
+  await fiber.restart()
+  await fiber.dispose()
+  assert.deepEqual(disposals, [[FIBER_UNLOADING, uid], [FIBER_UNLOADING, null]])
+})
+
+test('真实 Cordis 终卸撤销旧代拥有的 resume，新实例重新物化', async () => {
+  const root = new Context()
+  // AgentRegistry.resume 的事务和 live handle 都由调用侧 Cordis context 持有。
+  const harness = createHarness({
+    resume: (args, { agents, makeAgent, state }) => {
+      if (state.resumeCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          owner.effect(() => () => { reject(new Error('resume owner 已卸载')) })
+          resumeStarted()
+        })
+      }
+      const agent = makeAgent()
+      agents.set(args.resumeSessionId, agent)
+      owner.effect(() => () => { agents.delete(args.resumeSessionId) })
+    },
+  })
+  let owner
+  let resumeStarted
+  const started = new Promise((resolve) => { resumeStarted = resolve })
+  root.provide('agents', harness.ctx.agents)
+  for (const name of ['systemPrompt', 'sessionQuery', 'workspaceRegistry']) {
+    root.provide(name, harness.ctx.get(name))
+  }
+  const mount = () => root.plugin((ctx) => {
+    owner = ctx
+    return apply(ctx, { scanOnBoot: true, freshMs: 120_000 })
+  }).ctx.fiber
+
+  await withGlobals(harness, async () => {
+    const oldFiber = mount()
+    await oldFiber.await()
+    const oldScan = harness.clock.runNext()
+    await started
+    await oldFiber.dispose()
+    await oldScan
+    assert.equal(__test.streams(harness.home), undefined)
+    assert.equal(harness.followups.length, 0)
+
+    const newFiber = mount()
+    try {
+      await newFiber.await()
+      await harness.clock.runNext()
+      assert.equal(harness.state.resumeCalls, 2)
+      assert.equal(harness.followups.length, 1)
+    } finally {
+      await newFiber.dispose()
+    }
+  })
+})
+
+async function assertDisabled(harness, warning, startPlugin) {
+  await withGlobals(harness, async () => {
+    await harness.start({}, startPlugin)
+    assert.equal(harness.sections.size, 0)
+    assert.equal(harness.routes.size, 0)
+    assert.equal(harness.listeners.size, 0)
+    assert.equal(harness.clock.timers.size, 0)
+    assert.equal(__test.streams(harness.home), undefined)
+    assert.equal(harness.warnings.length, 1)
+    assert.match(harness.warnings[0], warning)
+  })
+}
+
+test('宿主没有 observeSession 时，即使提供会话列表也干净停用', async () => {
+  await assertDisabled(createHarness({ withoutObserve: true }), /observeSession.*停用/)
+})
+
+test('LLM 模块成功加载但消息构造器不可调用时干净停用', async () => {
+  register(`data:text/javascript,${encodeURIComponent(`
+    export function resolve(specifier, context, nextResolve) {
+      if (specifier === '@deepseek-ai/dsh-llm' && context.parentURL?.endsWith('?bad-message-constructor')) {
+        return { url: 'data:text/javascript,export const createUserMessage = 0', shortCircuit: true }
+      }
+      return nextResolve(specifier, context)
+    }
+  `)}`)
+  const { apply: applyWithInvalidConstructor } = await import('../src/index.js?bad-message-constructor')
+  await assertDisabled(createHarness(), /消息构造器不可用,插件停用$/, applyWithInvalidConstructor)
+})
+
+test('任务阻塞时优先写 TASK_BLOCKED，即使改过文件', () => {
+  assert.match(PROMPT_TEXT, /任务阻塞[^。]*即使改过文件[^。]*TASK_BLOCKED: 原因/)
+  assert.match(PROMPT_TEXT, /任务未阻塞[^。]*改过文件[^。]*present/)
+})
+
+test('设置重建启动扫描时，已排实时恢复仍投递且后续回合使用新设置', async () => {
+  let value = { continueTextInterrupted: '旧设置', graceMs: 10, cooldownMs: 0 }
+  const harness = createHarness({ settings: { describe: () => [{ ns: 'keep-working', value }] } })
+  const session = { id: 's1', header: { id: 's1' } }
+  const turnEnd = (turn) => ({ type: 'turn/end', data: { turn, reason: { kind: 'interrupted' } } })
+  await withGlobals(harness, async () => {
+    harness.agents.set(session.id, { followup: (message) => harness.followups.push(message) })
+    await harness.start({ scanOnBoot: false, pauseWhenOffline: false })
+    await harness.listeners.get('session/event')(session, turnEnd(1))
+    assert.equal(harness.clock.timers.size, 1, '第一轮已经安排实时恢复')
+
+    value = { ...value, continueTextInterrupted: '新设置' }
+    harness.listeners.get('loader/volatile-update')()
+    await Promise.resolve()
+    assert.equal(harness.clock.timers.size, 1, '设置更新不得丢掉已排恢复')
+    assert.equal(await harness.clock.runNext(), 10)
+
+    await harness.listeners.get('session/event')(session, turnEnd(2))
+    await harness.clock.runNext()
+    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['旧设置', '新设置'])
+  })
+})
+
+test('普通设置更新不会重开已经收工的冷启动扫描', async () => {
+  let value = {}
+  const harness = createHarness({ settings: { describe: () => [{ ns: 'keep-working', value }] } })
+  await withGlobals(harness, async () => {
+    mkdirSync(join(harness.home, 'sessions'))
+    await harness.start()
+    await harness.clock.runNext()
+    assert.equal(harness.clock.timers.size, 0, '权威空目录已经扫完')
+
+    value = { graceMs: 15_000 }
+    harness.listeners.get('loader/volatile-update')()
+    await Promise.resolve()
+    assert.equal(harness.clock.timers.size, 0, '普通设置更新不得重开已经结束的扫描')
+  })
+})
+
+for (const initial of [{ scanOnBoot: false }, { paused: true }]) {
+  test(`设置恢复扫描开关时重新排冷启动扫描: ${JSON.stringify(initial)}`, async () => {
+    let value = initial
+    const harness = createHarness({ settings: { describe: () => [{ ns: 'keep-working', value }] } })
+    await withGlobals(harness, async () => {
+      await harness.start()
+      assert.equal(harness.clock.timers.size, 0)
+
+      value = { scanOnBoot: true, paused: false }
+      harness.listeners.get('loader/volatile-update')()
+      await Promise.resolve()
+      await harness.clock.runNext()
+      assert.equal(harness.followups.length, 1)
+    })
+  })
+}
+
+test('冷启动扫描给已安排宽限期的实时恢复让路', async () => {
+  const session = { id: 's1', header: { id: 's1' } }
+  const harness = createHarness()
+  await withGlobals(harness, async () => {
+    harness.agents.set(session.id, {
+      status: 'idle',
+      followup: (message) => harness.followups.push(message),
+    })
+    await harness.start({ graceMs: 15_000, pauseWhenOffline: false, continueTextInterrupted: '依实时宽限期恢复' })
+    await harness.listeners.get('session/event')(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } })
+
+    assert.equal(await harness.clock.runNext(), 5_000, '冷扫描先于实时宽限期到点')
+    assert.equal(harness.followups.length, 0, '冷扫描不能提前投递')
+    assert.equal(await harness.clock.runNext(), 15_000)
+    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['依实时宽限期恢复'])
+  })
+})
 
 test('设置重建打断观察在途: 新代重新扫描并恢复同一会话', async () => {
   let resolveObserve
@@ -220,7 +429,44 @@ test('设置重建打断 resume 在途: 已物化 agent 由新代补投恢复消
   })
 })
 
-test('dispose/re-apply(HMR): 旧代 resume 已物化 agent 由新代补投', async () => {
+test('新代扫到空目录时仍等待旧代在途 resume', async () => {
+  let finishResume
+  let resumeStarted
+  const started = new Promise((resolve) => { resumeStarted = resolve })
+  const harness = createHarness({
+    sessionPersistence: { stat: async (id) => ({ header: { id }, eventCount: 1 }) },
+    resume: (args, { agents, makeAgent }) => new Promise((resolve) => {
+      finishResume = () => {
+        agents.set(args.resumeSessionId, makeAgent())
+        resolve()
+      }
+      resumeStarted()
+    }),
+  })
+  await withGlobals(harness, async () => {
+    const sessionDir = join(harness.home, 'sessions', 'ws', 's1')
+    mkdirSync(sessionDir, { recursive: true })
+    const artifact = join(sessionDir, 'session.jsonl')
+    writeFileSync(artifact, '')
+    await harness.start()
+    const firstScan = harness.clock.runNext()
+    await started
+    utimesSync(artifact, 0, 0)
+    harness.listeners.get('loader/volatile-update')()
+    await Promise.resolve()
+    await harness.clock.runNext()
+    assert.equal(harness.followups.length, 0)
+
+    finishResume()
+    await firstScan
+    assert.equal(harness.clock.timers.size, 1, '仍有在途 resume 时，权威空目录不能让扫描收工')
+    await harness.clock.runNext()
+    assert.equal(harness.state.resumeCalls, 1)
+    assert.equal(harness.followups.length, 1, '新代必须补投已物化 agent 的恢复消息')
+  })
+})
+
+test('同一 fiber 重启: 旧代 resume 已物化 agent 由新代补投', async () => {
   let resolveResume
   let resumeStarted
   const resumeStartedPromise = new Promise((resolve) => { resumeStarted = resolve })
@@ -237,7 +483,8 @@ test('dispose/re-apply(HMR): 旧代 resume 已物化 agent 由新代补投', asy
     await harness.start()
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
-    harness.dispose()
+    harness.restart()
+    assert.equal(__test.streams(harness.home)?.inFlight, 1, '同一 fiber 重启必须保留在途物化')
     resolveResume()
     await firstScan
     assert.equal(harness.state.resumeCalls, 1)
@@ -267,7 +514,7 @@ test('跨 apply 在途 resume 单飞: 旧代未收敛时新代不得重复 resum
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
     // 旧代 resume 仍在途时直接换代
-    harness.dispose()
+    harness.restart()
     await harness.start()
     const secondScan = harness.clock.runNext()
     await secondScan
@@ -298,15 +545,12 @@ test('最终 dispose 清空跨代待接管: 迟到的 resume 结果不得泄漏�
     await harness.start()
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
-    // 最终卸载: cordis 在 UNLOADING 状态跑效果清理
-    harness.ctx.fiber.state = 5
     harness.dispose()
     assert.equal(__test.streams(harness.home), undefined, '最终卸载后 refs 归零且共享表清空')
     resolveResume()
     await firstScan
     assert.equal(harness.followups.length, 0, '最终卸载后旧代不得再投递')
 
-    harness.ctx.fiber.state = 2
     await harness.start()
     await harness.clock.runNext()
     assert.equal(harness.state.resumeCalls, 1, '最终 dispose 后不得等待旧在途 resume')
@@ -487,7 +731,7 @@ test('待接管按 DSH_HOME 隔离: 其他 home 的扫描不得消费或丢弃�
     await first.start()
     const firstScan = first.clock.runNext()
     await resumeStartedPromise
-    first.dispose()
+    first.restart()
     resolveResume()
     await firstScan
     assert.equal(first.followups.length, 0)
@@ -508,6 +752,23 @@ test('待接管按 DSH_HOME 隔离: 其他 home 的扫描不得消费或丢弃�
   })
 })
 
+test('冷扫描物化跨过总截止时间: 不投递也不重排', async () => {
+  const harness = createHarness({
+    resume: (args, { agents, makeAgent }) => {
+      harness.clock.advance(120_001)
+      agents.set(args.resumeSessionId, makeAgent())
+    },
+  })
+  await withGlobals(harness, async () => {
+    await harness.start()
+    await harness.clock.runNext()
+    assert.equal(harness.state.resumeCalls, 1)
+    assert.deepEqual(harness.followups, [])
+    assert.equal(harness.clock.timers.size, 0)
+    assert.equal(__test.streams(harness.home).pending, 0)
+  })
+})
+
 test('待接管超过 freshMs 后弃用: 新代不得补投过期交接项', async () => {
   let resolveResume
   let resumeStarted
@@ -525,7 +786,7 @@ test('待接管超过 freshMs 后弃用: 新代不得补投过期交接项', asy
     await harness.start()
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
-    harness.dispose()
+    harness.restart()
     resolveResume()
     await firstScan
     assert.equal(harness.followups.length, 0)
@@ -558,7 +819,7 @@ test('待接管投递持续失败: 按 1s→60s 退避且不越过 freshMs, 不�
     await harness.start()
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
-    harness.dispose()
+    harness.restart()
     resolveResume()
     await firstScan
     assert.equal(harness.state.resumeCalls, 1)

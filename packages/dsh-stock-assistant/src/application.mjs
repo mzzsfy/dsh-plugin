@@ -21,8 +21,20 @@ import { createDemand } from './demand.mjs'
 import { createKlineCache } from './kline-cache.mjs'
 import { createTrendCache, trendSessionDate } from './trend-cache.mjs'
 import { createTickStore } from './ticks.mjs'
-import { fail, parseSecurityId, MARKET_META, clockInZone } from './market-model.mjs'
+import { fail, StockError, parseSecurityId, MARKET_META, clockInZone } from './market-model.mjs'
 const WINDOW = 5 * 60 * 1000
+const OVERVIEW_TIMEOUT_MS = 250
+const CREDENTIAL_PRESENCE_TIMEOUT_MS = 2 * 1000
+const MARKET_INDEX = {
+  XSHG: { id: 'XSHG:index:000001', exchange: 'XSHG', code: '000001', name: '上证指数' },
+  XSHE: { id: 'XSHE:index:399001', exchange: 'XSHE', code: '399001', name: '深证成指' },
+  XHKG: { id: 'XHKG:index:HSI', exchange: 'XHKG', code: 'HSI', name: '恒生指数' },
+  XNAS: { id: 'XNAS:index:NDX', exchange: 'XNAS', code: 'NDX', name: '纳斯达克100' },
+  XNYS: { id: 'XNYS:index:DJI', exchange: 'XNYS', code: 'DJI', name: '道琼斯' },
+  XJPX: { id: 'XJPX:index:N225', exchange: 'XJPX', code: 'N225', name: '日经225' },
+  XKRX: { id: 'XKRX:index:KOSPI', exchange: 'XKRX', code: 'KOSPI', name: '韩国综指' },
+  XLON: { id: 'XLON:index:FTSE', exchange: 'XLON', code: 'FTSE', name: '富时100' },
+}
 // 探针诊断的节流窗口内最多发起多少次检查: 检查会真的打上游, 不能由页面无限触发
 const PROBE_CHECK_LIMIT = 64
 // 探针总预算上限: 目标多到推导值超过它时不再加长请求, 改为交出已完成的部分诊断
@@ -45,26 +57,40 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     return service && ['resolve', 'set', 'unset'].every(method => typeof service[method] === 'function') ? service : null
   }
   const resolveCredential = async ref => {
-    const store = credentialStoreOf()
-    return store ? (await store.resolve(ref))?.value : env[ref]
+    try {
+      const store = credentialStoreOf()
+      return store ? (await store.resolve(ref))?.value : env[ref]
+    } catch {
+      fail('NETWORK', '暂时无法读取来源凭据', 502, { retryable: true })
+    }
   }
   let snapshotSeq = 0, stopped = false, collector, catalog, demand, watchlist, recoveryLoop
   let ensuring = null, lastEnsure = -Infinity, ensureError = null, hadDemand = false, ensureCaches = () => {}
   const usSymbols = createUsSymbols({ now })
   const touched = () => snapshotSeq++
   const changed = () => { touched(); publish({ type: 'invalidate', serverEpoch, snapshotSeq, scopes: ['snapshot'] }) }
-  // 凭据存在性只给设置页看, 而解析是异步的、快照是同步的: 保存配置与启动时各算一次, 快照读这份结果。
-  const credentialPresence = new Map()
-  const refreshCredentialPresence = async () => {
-    for (const p of state.get().providers) {
-      credentialPresence.set(`${p.id}:credential`, p.credentialRef === null || !!(await resolveCredential(p.credentialRef)))
-      if (p.proxyCredentialRef) credentialPresence.set(`${p.id}:proxy`, !!(await resolveCredential(p.proxyCredentialRef)))
-    }
+  // 凭据状态与当前配置绑定。探测期间或解析失败按未就绪显示，旧探测只写自己的状态表。
+  let credentialPresence = null
+  const credentialPresent = (control, ref) => credentialPresence?.routingRevision === control.routingRevision && credentialPresence.byRef.get(ref) === true
+  const refreshCredentialPresence = async (notify = true) => {
+    const { providers, routingRevision } = state.get()
+    const view = { routingRevision, byRef: new Map() }
+    credentialPresence = view
+    const refs = new Set(providers.flatMap(p => [p.credentialRef, p.proxyCredentialRef]).filter(Boolean))
+    if (!refs.size) return
+    let timer
+    const expired = new Promise(resolve => { timer = timers.setTimeout(() => resolve(false), CREDENTIAL_PRESENCE_TIMEOUT_MS) })
+    try {
+      await Promise.all([...refs].map(async ref => {
+        const present = await Promise.race([resolveCredential(ref).then(Boolean, () => false), expired])
+        view.byRef.set(ref, present)
+      }))
+    } finally { timers.clearTimeout(timer) }
+    if (notify && !stopped && credentialPresence === view && state.get().routingRevision === routingRevision) changed()
   }
   let state, registry, executor, getControl, router, klineCache, trendCache, ticks
   try {
     state = await openState(storageDomain, changed, now)
-    await refreshCredentialPresence()
     registry = createRegistry(providers)
     const budget = createBudget(now)
     // 代理出口: undici ProxyAgent + 同一份 undici.fetch。dispatcher 是 undici 私有契约,
@@ -77,9 +103,16 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     } catch {}
     executor = createExecutor({ registry, budget, env, resolveCredential, fetch, proxyFetch, now, timers, usSymbols, proxyFactory, tickPeriodMs: () => tickPeriodMs(state.get().preferences) })
     getControl = state.get
-    // 自动故障切换/手动回主源只换来源: 清掉该路由的退避与失败计数即可, 不能重置 collector。
-    // 重置会递增代次并中止在飞请求, 当前刷新随后被判定成"配置已变化"抛假 ROUTE_CONFLICT。
-    router = createRouter(getControl, now, routeId => collector?.routeChanged(routeId))
+    // 路由状态跟随已落盘的配置版本，在第一次读取新配置前切代。
+    let routerRevision = getControl().routingRevision
+    router = createRouter(() => {
+      const control = getControl()
+      if (control.routingRevision !== routerRevision) {
+        routerRevision = control.routingRevision
+        router.reset()
+      }
+      return control
+    }, now, routeId => collector?.routeChanged(routeId))
     klineCache = createKlineCache({ cacheTable: state.klineCache, now })
     // 分时当日缓存走独立小池: 它与报价拍点都只放内存, 不入配置记录
     trendCache = createTrendCache({ table: state.trendCache, now })
@@ -87,8 +120,14 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 回探跟着面板活跃走: 有人看时每 RECOVERY_PROBE_MS 把已降级路由的上级全探一遍, 没人看就停
     // 回探要的是当前生效的 provider/route 表: 传控制记录读取器(整条记录)会让 getConfig() 直接抛错,
     // 而循环把异常吞掉 —— 降级路由的自动回切会静默地一次都不跑
-    recoveryLoop = createRecoveryLoop({ probe: createRecovery({ getConfig: () => state.get(), router, executor }), timers, interval: RECOVERY_PROBE_MS, canRun: () => executor.idle() })
-    catalog = createCatalog({ state, getControl, router, executor, registry, now, changed })
+    const probe = createRecovery({
+      getConfig: getControl, router, executor,
+      deadlineOf: () => now() + routeTimeoutMs(getControl().preferences),
+      canProbe: (route, instance, revision) => sourceWait(route.capability, instance.id, revision) === 0,
+      onError: (route, instance, error, revision) => coolOnError(route.capability, instance.id, revision, error),
+    })
+    recoveryLoop = createRecoveryLoop({ probe, timers, interval: RECOVERY_PROBE_MS, canRun: () => executor.idle() })
+    catalog = createCatalog({ state, getControl, router, executor, now, changed })
     demand = createDemand(() => {
       const wanted = demand.active(), opening = wanted && !hadDemand; hadDemand = wanted
       if (wanted) {
@@ -109,6 +148,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 存量配置升级: 分时能力独立后没有 trend 路由的库在打开时补齐。
     // 补齐失败不该让整个面板躺下(面板可用性高于分时), 记下原因继续, 与目录预热同构
     try { await ensureTrendRoutes() } catch (e) { ensureError = { message: `分时来源补齐失败：${e.message}`, at: now() } }
+    await refreshCredentialPresence(false)
     // 面板活跃(demand)时让路: 目录后台同步占满并发槽会拖死交互请求(浏览504实测), 仅在面板空闲时补目录
     ensureCaches = () => {
       if (ensuring || now() - lastEnsure < 60 * 1000 || demand.active()) return
@@ -124,9 +164,22 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   const snapshot = () => {
     // 台账不随快照下发; 读侧共享同一份冻结快照, 不能原地删字段
     const { operations, ...control } = state.get()
-    return { serverEpoch, snapshotSeq, routingRevision: control.routingRevision, control, quotes: collector.watchEntries(), timeouts: { route: routeTimeoutMs(control.preferences) }, routeSelections: router.selections(), catalogs: catalog.status(), adapters: registry.descriptors(), suggested: defaultConfig(), ensureError, vendorAvailable, providerStatus: control.providers.map(p => ({ id: p.id, credentialPresent: p.credentialRef === null || credentialPresence.get(`${p.id}:credential`) === true, credentialRef: p.credentialRef, proxy: !!p.proxy, proxyCredentialRef: p.proxyCredentialRef ?? null, proxyCredentialPresent: p.proxyCredentialRef ? credentialPresence.get(`${p.id}:proxy`) === true : null, endpointsCovered: Object.keys(p.endpoints || {}).length, recentRequests: executor.recentRequests(p.id) })), klineReady: Object.fromEntries(control.routes.filter(r => r.capability === 'kline').map(r => [r.market, true])), markets: Object.fromEntries(Object.entries(MARKET_META).map(([market, meta]) => [market, { currency: meta.currency, verified: meta.verifiedByDefault }])) }
+    return { serverEpoch, snapshotSeq, routingRevision: control.routingRevision, control, quotes: collector.watchEntries(), timeouts: { route: routeTimeoutMs(control.preferences) }, routeSelections: router.selections(), catalogs: catalog.status(), adapters: registry.descriptors(), suggested: defaultConfig(), ensureError, vendorAvailable, providerStatus: control.providers.map(p => ({ id: p.id, credentialPresent: p.credentialRef === null || credentialPresent(control, p.credentialRef), credentialRef: p.credentialRef, proxy: !!p.proxy, proxyCredentialRef: p.proxyCredentialRef ?? null, proxyCredentialPresent: p.proxyCredentialRef ? credentialPresent(control, p.proxyCredentialRef) : null, endpointsCovered: Object.keys(p.endpoints || {}).length, recentRequests: executor.recentRequests(p.id) })), klineReady: Object.fromEntries(control.routes.filter(r => r.capability === 'kline').map(r => [r.market, true])), markets: Object.fromEntries(Object.entries(MARKET_META).map(([market, meta]) => [market, { currency: meta.currency, verified: meta.verifiedByDefault }])) }
   }
   function assertLive() { if (stopped) fail('STOPPED', '股票工具已停止', 503) }
+  function sourceWait(capability, instanceId, revision) {
+    return capability === 'trend' ? trendCache.sourceWait(revision, instanceId) : 0
+  }
+  function cooled(retryAfterMs, local = false) {
+    return new StockError('RATE_LIMIT', '分时来源正在冷却，请稍后重试', 429, { retryable: true, retryAfterMs, local })
+  }
+  function assertSourceReady(capability, id, revision) {
+    const remaining = sourceWait(capability, id, revision)
+    if (remaining > 0) throw cooled(remaining, true)
+  }
+  function coolOnError(capability, instanceId, revision, error) {
+    if (capability === 'trend' && !error.local && error.code === 'RATE_LIMIT' && getControl().routingRevision === revision) trendCache.coolSource(revision, instanceId, error.retryAfterMs)
+  }
   // 待测目标表: 一条路由的每个实例各算一个探针, 同 (实例, 能力, 市场) 只测一次。
   // 组内串行由执行器的额度组间隔保证, 所以并行度按额度组切分, 而不是按目标数。
   const probePlan = (config, caps) => {
@@ -165,6 +218,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   async function providerCheck(input, signal) {
     assertLive()
     const { config, plan, groups } = probeInput(input)
+    const { routingRevision } = getControl()
     const at = now()
     while (probeTimes.length && at - probeTimes[0] >= WINDOW) probeTimes.shift()
     if (probeTimes.length >= PROBE_CHECK_LIMIT) fail('CHECK_LIMIT', '检查请求过多，请稍后重试', 429)
@@ -189,15 +243,26 @@ export async function createApplication({ storageDomain, providers = [tushare, t
         // 探针耗时就是这一条路由端到端拿数据的真实延迟, 用于把「能不能用」和「快不快」一起回给用户
         const startedAt = now()
         try {
-          const result = await executor.run(probe.instance, probe.capability, { market: probe.market, instrument: probe.route.instrument }, { probe: true, signal: limiter.signal })
+          const beforeDispatch = () => {
+            if (probe.capability !== 'trend') return
+            if (routingRevision !== getControl().routingRevision) fail('ROUTE_CONFLICT', '路由配置已变化', 409, { local: true })
+            assertSourceReady(probe.capability, probe.instance.id, routingRevision)
+          }
+          beforeDispatch()
+          const result = await executor.run(probe.instance, probe.capability, { market: probe.market, instrument: probe.route.instrument }, { probe: true, signal: limiter.signal, beforeDispatch })
           // 探针必须由同名能力的端点产出: 适配器拿别的能力冒充(漏实现分支)时不能当就绪, 且要说清是谁被验了
           const ready = result?.status === 'ready' && result.capability === probe.capability
           results[index] = { key: probe.key, providerInstanceId: probe.instance.id, capability: probe.capability, market: probe.market, status: ready ? 'ready' : 'unavailable', ms: now() - startedAt, ...(ready ? {} : { error: { code: 'PROBE_MISMATCH', message: `探针校验的是${result?.capability ?? '未知'}能力` } }) }
         } catch (e) {
-          // 到点被打断不是"目标不可用": 报 denied 会让客户端把这批好路由剪掉
-          results[index] = limiter.signal.aborted && !signal?.aborted
-            ? skipped(probe, 'CHECK_DEADLINE', '检查预算用完，此项未执行')
-            : { key: probe.key, providerInstanceId: probe.instance.id, capability: probe.capability, market: probe.market, status: 'denied', ms: now() - startedAt, error: { code: e.code, message: e.message } }
+          if (!limiter.signal.aborted) coolOnError(probe.capability, probe.instance.id, routingRevision, e)
+          // 已在冷却的分时源没有实际受检，不能作为剪除配置来源的证据。
+          if (probe.capability === 'trend' && e.code === 'RATE_LIMIT') {
+            results[index] = { ...skipped(probe, e.code, e.message), error: { code: e.code, message: e.message, retryAfterMs: e.retryAfterMs } }
+          } else {
+            results[index] = limiter.signal.aborted && !signal?.aborted
+              ? skipped(probe, 'CHECK_DEADLINE', '检查预算用完，此项未执行')
+              : { key: probe.key, providerInstanceId: probe.instance.id, capability: probe.capability, market: probe.market, status: 'denied', ms: now() - startedAt, error: { code: e.code, message: e.message } }
+          }
         } finally {
           timers.clearTimeout(timer)
           signal?.removeEventListener('abort', abortByOuter)
@@ -213,6 +278,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   }
   async function configuration(operation) {
     assertLive()
+    if (operation.expectedServerEpoch !== undefined && operation.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请刷新配置后重新确认', 409, { revision: state.get().revision })
     const config = parseConfiguration(operation.payload)
     const replay = state.replay({ ...operation, action: 'configuration', payload: config })
     if (replay) return replay
@@ -225,7 +291,10 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       if (JSON.stringify(current.providers) === JSON.stringify(config.providers) && JSON.stringify(current.routes) === JSON.stringify(config.routes)) return current
       return { ...current, ...config, routingRevision: current.routingRevision + 1 }
     })
-    if (!result.unchanged) { router.reset(); collector.reset(); await refreshCredentialPresence() }
+    if (!result.unchanged && credentialPresence?.routingRevision !== state.get().routingRevision) {
+      collector.reset()
+      await refreshCredentialPresence()
+    }
     return result
   }
 
@@ -239,29 +308,51 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   // K 线类请求的即时故障转移: 触发码 NETWORK/TIMEOUT/BAD_PAYLOAD 时顺着「环上下一格」试一次;
   // 只有当前选择自己的失败算一轮, 顺着链试备源是同一轮里的补救, 不额外计次
   // 一条请求(含分批与备源链)共用的截止时刻: 超出即按超时收尾, 不让路由层 504 掉已成功的部分
-  const deadlineOf = () => Date.now() + requestBudgetMs(state.get().preferences)
+  const deadlineOf = () => now() + requestBudgetMs(state.get().preferences)
 
-  async function runWithFailover(capability, route, primary, fallbacks, request, signal, reportRound = error => router.recordRound(route.id, error), deadline = null) {
-    const chain = [primary, ...fallbacks]
-    let lastError, unsupported
-    for (const [index, cand] of chain.entries()) {
+  async function runWithFailover(capability, primary, fallbacks, request, signal, generation) {
+    const deadline = deadlineOf(), trend = capability === 'trend'
+    const { routingRevision } = request
+    let lastError, unsupported, retryAt = Infinity
+    const coolingOf = cand => sourceWait(capability, cand.id, routingRevision)
+    for (const cand of [primary, ...fallbacks]) {
+      generation.assertCurrent()
+      const wait = coolingOf(cand)
+      if (wait > 0) { retryAt = Math.min(retryAt, now() + wait); continue }
+      let result
+      const beforeDispatch = () => {
+        generation.assertCurrent()
+        assertSourceReady(capability, cand.id, routingRevision)
+      }
       try {
-        const result = await executor.run(cand, capability, request, { signal, deadline })
-        // 当前选择能出数就是最好的证据: 清掉它的失败计数与探测退避
-        if (index === 0) reportRound(null)
-        return result
+        result = await executor.run(cand, capability, { ...request, routeEpoch: generation.epoch }, { signal, deadline, beforeDispatch })
       } catch (e) {
         if (signal?.aborted) throw e
-        if (index === 0) reportRound(e)
-        // 备源不支持这个能力就继续试下一个; 用户该看到的是主源的真实错误, 不是备源的描述符差异
+        generation.assertCurrent()
+        if (e.local) {
+          if (!trend || e.code !== 'RATE_LIMIT') throw e
+          retryAt = Math.min(retryAt, now() + e.retryAfterMs)
+          continue
+        }
+        if (cand === primary) generation.report(e)
+        if (trend && e.code === 'RATE_LIMIT') {
+          coolOnError(capability, cand.id, routingRevision, e)
+          retryAt = Math.min(retryAt, now() + coolingOf(cand))
+          continue
+        }
         if (e.code === 'UNSUPPORTED_CAPABILITY') { unsupported ??= e; continue }
         lastError = e
-        // 分时 429 只说明当前来源这一分钟没额度: 同轮换备源出数, 不能把整轮钉死在限流源上
-        const retryable = TRANSIENT_CODES.includes(e.code) || e.code === 'BAD_PAYLOAD' || (capability === 'trend' && e.code === 'RATE_LIMIT')
-        if (!retryable) throw e
+        // 普通瞬时故障只补救一跳；分时冷却中的实例不占这次尝试。
+        if (!TRANSIENT_CODES.includes(e.code) || cand !== primary) throw e
+        continue
       }
+      generation.assertCurrent()
+      if (cand === primary) generation.report(null)
+      return result
     }
-    throw lastError ?? unsupported
+    if (lastError) throw lastError
+    if (Number.isFinite(retryAt)) throw cooled(Math.max(1, retryAt - now()))
+    throw unsupported
   }
   // 分时没有路由时用户只会看到"未配置数据来源", 看不出缺的是哪一种能力
   function selectRoute(capability, market) {
@@ -331,6 +422,25 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     }
   }
 
+  async function browseOverview(index, signal) {
+    const timeout = new AbortController()
+    const timer = timers.setTimeout(() => timeout.abort(), OVERVIEW_TIMEOUT_MS)
+    const overviewSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
+    try {
+      const { exchange, id, code, name } = index
+      const { routingRevision } = state.get()
+      const { instance, routeEpoch } = router.select('quotes', exchange)
+      const result = await executor.run(instance, 'quotes', { securities: [{ id, exchange, code }], routingRevision }, { signal: overviewSignal, deadline: now() + OVERVIEW_TIMEOUT_MS })
+      if (overviewSignal.aborted || state.get().routingRevision !== routingRevision || router.select('quotes', exchange).routeEpoch !== routeEpoch) return null
+      const quote = result.items?.find(q => q.securityId === id)
+      if (!quote || quote.last == null) return null
+      const phase = catalog.marketState(exchange)
+      deriveDelay(quote, now, ['trading', 'auction', 'unknown'].includes(phase.state))
+      return { name, last: quote.last, change: quote.change, changePct: quote.changePct, quoteAt: quote.quoteAt, delayKind: quote.delayKind, delaySeconds: quote.delaySeconds, sessionState: phase.state, source: quote.providerInstanceId }
+    } catch { return null }
+    finally { timers.clearTimeout(timer) }
+  }
+
   return {
     // 路由层超时随刷新档位走: 节拍越慢, 落在拍后半段的请求要等越久, 超时必须盖住这段等待
     routeTimeoutMs: () => routeTimeoutMs(state.get().preferences),
@@ -357,39 +467,49 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       // 分时与日/周/月是两种上游, 各走各的路由: K 线来源不供分时时, 分时不该跟着一起死
       const capability = period === 'trend' ? 'trend' : 'kline'
       const { route, instance, routeEpoch } = selectRoute(capability, exchange)
-      // 同轮补救只取环上的下一格: 走到末级时回到主源, 否则末级是死胡同。
-      // 分时跳过停用/无预算成员, 与 recordRound 的切换口径一致; K 线维持原语义
+      const { routingRevision } = config
+      const trend = capability === 'trend'
       const usable = provider => provider && provider.enabled !== false && provider.budget?.requestsPerMinute !== null
-      const next = capability === 'trend' ? router.nextInRing(route.id, instance.id, provider => !usable(provider)) : router.nextInRing(route.id, instance.id)
-      const fallbacks = next ? config.providers.filter(p => p.id === next && usable(p)) : []
-      const request = { securityId: sid, market: exchange, code, period, adjust: 'qfq', limit }
-      if (capability === 'trend') {
-        const keyOfSelection = (epoch, instanceId) => ({ market: exchange, code, limit, securityId: sid, routeKey: `${config.routingRevision}:${route.id}:${epoch}:${instanceId}` })
-        const key = keyOfSelection(routeEpoch, instance.id)
-        const assertRoute = epoch => {
-          if (config.routingRevision !== state.get().routingRevision || router.select('trend', exchange).routeEpoch !== epoch) fail('ROUTE_CONFLICT', '分时来源已变化，请重新刷新', 409)
-        }
-        const result = await trendCache.fetch(key, signal, async (sharedSignal, moveTo) => {
-          let epoch = routeEpoch, activeKey = key
-          const reportRound = error => {
-            assertRoute(epoch)
+      // 日周月保留环上的单次补救。分时可越过冷却中的配置来源，按同一环继续选择。
+      const ring = [route.primaryInstanceId, ...route.fallbackInstanceIds], selectedIndex = ring.indexOf(instance.id)
+      const next = trend ? [...ring.slice(selectedIndex + 1), ...ring.slice(0, selectedIndex)] : [router.nextInRing(route.id, instance.id)]
+      const fallbacks = next.map(id => config.providers.find(p => p.id === id)).filter(usable)
+      const request = { securityId: sid, market: exchange, code, period, adjust: 'qfq', limit, routingRevision }
+      const assertRoute = epoch => {
+        if (stopped || routingRevision !== state.get().routingRevision || router.select(capability, exchange).routeEpoch !== epoch) fail('ROUTE_CONFLICT', `${trend ? '分时' : 'K线'}来源已变化，请重新刷新`, 409)
+      }
+      const generationOf = (onMove = () => {}) => {
+        let epoch = routeEpoch
+        const assertCurrent = () => assertRoute(epoch)
+        return {
+          get epoch() { return epoch },
+          assertCurrent,
+          report(error) {
+            assertCurrent()
             router.recordRound(route.id, error)
-            const current = router.select('trend', exchange)
-            if (current.routeEpoch !== epoch && fallbacks.some(spare => spare.id === current.instance.id)) {
+            const current = router.select(capability, exchange)
+            if (current.routeEpoch !== epoch) {
               epoch = current.routeEpoch
-              activeKey = keyOfSelection(epoch, current.instance.id)
-              moveTo(activeKey)
+              onMove(epoch, current.instance.id)
             }
-          }
+          },
+        }
+      }
+      const response = (result, epoch) => ({ ...result, source: result.providerInstanceId, revision: config.revision, serverEpoch, routingRevision, routeEpoch: epoch })
+      if (trend) {
+        const keyOfSelection = (epoch, instanceId) => ({ market: exchange, code, limit, securityId: sid, routeKey: `${serverEpoch}:${routingRevision}:${route.id}:${epoch}:${instanceId}` })
+        const key = keyOfSelection(routeEpoch, instance.id)
+        const result = await trendCache.fetch(key, signal, async (sharedSignal, moveTo) => {
+          const generation = generationOf((epoch, id) => moveTo(keyOfSelection(epoch, id)))
           try {
-            const data = await runWithFailover(capability, route, instance, fallbacks, request, sharedSignal, reportRound, deadlineOf())
-            assertRoute(epoch)
-            await trendCache.put(activeKey, data)
-            return { ...data, routeEpoch: epoch }
+            const data = await runWithFailover(capability, instance, fallbacks, request, sharedSignal, generation)
+            generation.assertCurrent()
+            await trendCache.put(key, data)
+            return { ...data, routeEpoch: generation.epoch }
           } catch (error) {
             if (!sharedSignal.aborted) {
-              assertRoute(epoch)
-              error.routeEpoch = epoch
+              generation.assertCurrent()
+              error.routeEpoch = generation.epoch
             }
             throw error
           }
@@ -397,52 +517,53 @@ export async function createApplication({ storageDomain, providers = [tushare, t
           if (['CANCELLED', 'ROUTE_CONFLICT'].includes(error.code)) throw error
           const epoch = error.routeEpoch ?? routeEpoch
           assertRoute(epoch)
-          const current = router.select('trend', exchange)
-          const offline = await offlineTrend(keyOfSelection(epoch, current.instance.id), error)
+          const offline = await offlineTrend(key, error)
           if (!offline) throw error
           return { ...offline, routeEpoch: epoch }
         })
         assertRoute(result.routeEpoch)
         const sessionDate = result.offline ? result.sessionDate : trendSessionDate(exchange, result)
-        return { ...result, source: result.providerInstanceId, revision: config.revision, serverEpoch, routingRevision: config.routingRevision, sessionDate }
+        return { ...response(result, result.routeEpoch), sessionDate }
       }
+      const generation = generationOf()
+      const keyOf = providerInstanceId => ({ providerInstanceId, market: exchange, period, code, limit, serverEpoch, routingRevision, routeEpoch: generation.epoch })
       if (force !== '1') {
-        for (const cand of [instance, ...fallbacks.filter(spare => spare.id !== instance.id)]) {
-          const cached = await klineCache.get({ providerInstanceId: cand.id, market: exchange, period, code, limit }, config.routingRevision)
-          if (cached) return { ...cached.payload, source: cand.id, revision: config.revision }
+        for (const cand of [instance, ...fallbacks]) {
+          const cached = await klineCache.get(keyOf(cand.id))
+          generation.assertCurrent()
+          if (cached) return response(cached.payload, generation.epoch)
         }
       }
-      const result = await runWithFailover(capability, route, instance, fallbacks, request, signal, undefined, deadlineOf())
-      await klineCache.put({ providerInstanceId: result.providerInstanceId, market: exchange, period, code, limit }, result, config.routingRevision)
-      return { ...result, source: result.providerInstanceId, revision: config.revision }
+      const result = await runWithFailover(capability, instance, fallbacks, request, signal, generation)
+      generation.assertCurrent()
+      await klineCache.put(keyOf(result.providerInstanceId), result)
+      generation.assertCurrent()
+      return response(result, generation.epoch)
     },
-    async browse(input) {
+    async browse(input, signal) {
       assertLive()
       if (!MARKET_META[input.market]) fail('INVALID_REQUEST', '市场参数无效')
-      // 市场概览: 代表指数不入目录/自选, 走 quotes 管道直拉; 失败静默为 null 不阻断目录浏览
-      const INDEX = { XSHG: { id: 'XSHG:index:000001', exchange: 'XSHG', code: '000001', name: '上证指数' }, XSHE: { id: 'XSHE:index:399001', exchange: 'XSHE', code: '399001', name: '深证成指' }, XHKG: { id: 'XHKG:index:HSI', exchange: 'XHKG', code: 'HSI', name: '恒生指数' }, XNAS: { id: 'XNAS:index:NDX', exchange: 'XNAS', code: 'NDX', name: '纳斯达克100' }, XNYS: { id: 'XNYS:index:DJI', exchange: 'XNYS', code: 'DJI', name: '道琼斯' }, XJPX: { id: 'XJPX:index:N225', exchange: 'XJPX', code: 'N225', name: '日经225' }, XKRX: { id: 'XKRX:index:KOSPI', exchange: 'XKRX', code: 'KOSPI', name: '韩国综指' }, XLON: { id: 'XLON:index:FTSE', exchange: 'XLON', code: 'FTSE', name: '富时100' } }
-      const index = INDEX[input.market]
-      // 概览指数是装饰性数据: 无路由或拉取失败(含5s短超时不与目录翻页争槽)都静默为 null, 不阻断目录浏览
-      let overview = null
-      // 概览时段与采集同源: 都走 catalog.marketState(日历 + 市场本地时段), 不用来源字段猜
-      const phase = catalog.marketState(input.market)
-      try {
-        const route = router.select('quotes', input.market)
-        if (route.instance) {
-          const result = await executor.run(route.instance, 'quotes', { securities: [{ id: index.id, exchange: index.exchange, code: index.code }], routingRevision: state.get().routingRevision }, { signal: AbortSignal.timeout(5 * 1000) })
-          const quote = result.items?.find(q => q.securityId === index.id)
-          if (quote && quote.last !== null) { deriveDelay(quote, now, ['trading', 'auction', 'unknown'].includes(phase.state)); overview = { name: index.name, last: quote.last, change: quote.change, changePct: quote.changePct, quoteAt: quote.quoteAt, delayKind: quote.delayKind, delaySeconds: quote.delaySeconds, sessionState: phase.state, source: quote.providerInstanceId } }
-        }
-      } catch {}
-      return { ...await catalog.browse(input), overview, catalogs: catalog.status(), routingRevision: state.get().routingRevision }
+      if (signal?.aborted) fail('CANCELLED', '浏览请求已取消', 503)
+      const { routingRevision } = state.get()
+      // 冷目录和过期目录优先同步，指数只装饰已就绪的首页。
+      const { stale, ...data } = await catalog.browse(input)
+      const assertDirectory = () => {
+        if (signal?.aborted) fail('CANCELLED', '浏览请求已取消', 503)
+        if (routingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '目录路由已变化', 409)
+      }
+      assertDirectory()
+      const index = MARKET_INDEX[input.market]
+      const overview = index && !data.syncing && !stale && !(Number(input.offset) > 0) ? await browseOverview(index, signal) : null
+      assertDirectory()
+      return { ...data, overview, catalogs: catalog.status(), routingRevision }
     },
-    async sync(input) {
+    async sync(input, signal) {
       assertLive()
       if (!MARKET_META[input.market] || input.expectedRoutingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '目录路由已变化', 409)
       // 只同步该市场真实配置的能力: 默认参数同时要目录+日历, 没配日历时每次手动同步都必然回一条 NO_ROUTE 错误
       const capabilities = ['catalog', 'calendar'].filter(capability => state.get().routes.some(route => route.capability === capability && route.market === input.market))
       if (!capabilities.length) fail('NO_ROUTE', '该市场未配置目录或日历来源', 422)
-      const result = await catalog.sync(input.market, capabilities); collector.reconcile(); return result
+      const result = await catalog.sync(input.market, capabilities, signal); collector.reconcile(); return result
     },
     async watchlist(operation) {
       assertLive()
@@ -454,10 +575,13 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 密钥只写宿主的凭据存储, 不回显也不落插件状态;引用必须已被某个数据源声明, 插件不越界写别人的密钥空间。
     async credential(input) {
       assertLive()
+      const control = getControl()
+      if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请刷新配置后重新确认', 409, { revision: control.revision })
+      if (input.expectedRoutingRevision !== undefined && input.expectedRoutingRevision !== control.routingRevision) fail('ROUTE_CONFLICT', '路由配置已变化', 409)
       const credentialStore = credentialStoreOf()
       if (!credentialStore) fail('UNSUPPORTED', '宿主未提供凭据服务', 501)
       const ref = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/).parse(input.ref)
-      if (!state.get().providers.some(p => p.credentialRef === ref || p.proxyCredentialRef === ref)) fail('INVALID_REQUEST', '该凭据未被任何数据源使用', 422)
+      if (!control.providers.some(p => p.credentialRef === ref || p.proxyCredentialRef === ref)) fail('INVALID_REQUEST', '该凭据未被任何数据源使用', 422)
       const value = input.value === null ? null : z.string().min(1).max(512).parse(input.value)
       if (value === null) await credentialStore.unset(ref)
       else await credentialStore.set(ref, value)
@@ -499,14 +623,31 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       assertLive()
       const config = state.get(), route = config.routes.find(r => r.id === input.routeId)
       if (!route || input.target !== 'primary' || input.expectedRoutingRevision !== config.routingRevision) fail('ROUTE_CONFLICT', '路由配置已变化', 409)
+      const { routingRevision } = config
       const instance = config.providers.find(p => p.id === route.primaryInstanceId)
-      const selected = router.selections()[route.id]
-      if (selected.routeEpoch !== input.expectedRouteEpoch) fail('ROUTE_CONFLICT', '来源已变化', 409)
+      const assertCurrent = () => {
+        if (routingRevision !== getControl().routingRevision || router.selections()[route.id]?.routeEpoch !== input.expectedRouteEpoch) fail('ROUTE_CONFLICT', '来源已变化', 409)
+      }
+      const beforeDispatch = () => {
+        assertCurrent()
+        assertSourceReady(route.capability, instance.id, routingRevision)
+      }
       registry.validate(instance, route)
-      // 探针按这条路由自身的能力: 用 quotes 探针验 K 线路由会在来源缺报价时误判, 也没验到要切过去的能力
-      const checked = await executor.run(instance, route.capability, { capability: route.capability, market: route.market, instrument: route.instrument }, { probe: true, signal })
-      if (checked.status !== 'ready' || config.routingRevision !== state.get().routingRevision) fail('CHECK_REQUIRED', '主源未就绪或路由已变化', 422)
-      router.switchPrimary(route.id, input.expectedRouteEpoch); return snapshot()
+      beforeDispatch()
+      // 回切前按路由自身的能力探测一次。
+      let checked
+      try {
+        checked = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, signal, beforeDispatch })
+      } catch (e) {
+        if (signal?.aborted) throw e
+        assertCurrent()
+        coolOnError(route.capability, instance.id, routingRevision, e)
+        throw e
+      }
+      beforeDispatch()
+      if (checked?.status !== 'ready' || checked.capability !== route.capability) fail('CHECK_REQUIRED', '主源未就绪', 422)
+      router.switchPrimary(route.id, input.expectedRouteEpoch)
+      return snapshot()
     },
     async close() { stopped = true; recoveryLoop?.stop(); trendCache.dispose(); executor.dispose(); await recoveryLoop?.idle?.(); demand.dispose(); collector.dispose(); const cacheClosed = catalog.dispose(); await cacheClosed; await ensuring; await state.close() },
   }

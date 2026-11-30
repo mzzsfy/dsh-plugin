@@ -12,7 +12,12 @@ export function trendSessionDate(market, payload) {
   return Number.isFinite(at) ? marketDate(market, at * 1000) : null
 }
 export function createTrendCache({ table, now = Date.now }) {
-  const flights = new Map(), windows = new Map()
+  const flights = new Map(), windows = new Map(), sourceCooldowns = new Map()
+  let cooldownRevision = null
+  const cooldownsFor = routingRevision => {
+    if (cooldownRevision !== routingRevision) { sourceCooldowns.clear(); cooldownRevision = routingRevision }
+    return sourceCooldowns
+  }
   const wait = async (flight, signal) => {
     flight.waiters++
     const sharedSignal = flight.controller.signal
@@ -30,6 +35,17 @@ export function createTrendCache({ table, now = Date.now }) {
     }
   }
   return {
+    sourceWait(routingRevision, instanceId) {
+      const cooldowns = cooldownsFor(routingRevision)
+      const remaining = (cooldowns.get(instanceId) ?? 0) - now()
+      if (remaining <= 0) cooldowns.delete(instanceId)
+      return Math.max(0, remaining)
+    },
+    coolSource(routingRevision, instanceId, delay) {
+      const cooldowns = cooldownsFor(routingRevision)
+      const until = now() + (delay > 0 ? delay : TREND_INTERVAL_MS)
+      cooldowns.set(instanceId, Math.max(cooldowns.get(instanceId) ?? 0, until))
+    },
     async fetch(key, signal, fetchTrend) {
       if (signal?.aborted) throw cancelled()
       const day = marketDate(key.market, now())
@@ -92,13 +108,14 @@ export function createTrendCache({ table, now = Date.now }) {
       for (const flight of flights.values()) flight.controller.abort(cancelled())
       flights.clear()
       windows.clear()
+      sourceCooldowns.clear()
     },
     async get(key) {
-      const raw = await table.get(cacheKeyOf(key))
-      // 过期即删: 否则旧记录继续占着淘汰池, 还会被后来者当成"当日缓存"
+      const id = cacheKeyOf(key), raw = table.get(id)
+      // 对内存表连续检查和删除，避免在两步间清掉后来写入的当日条目。
       const stale = !raw || raw.kind !== 'trend' || !raw.payload?.candles?.length || raw.sessionDate !== marketDate(key.market, now())
       if (!stale) return raw
-      if (raw) await table.delete(cacheKeyOf(key)).catch(() => {})
+      if (raw) await table.delete(id).catch(() => {})
       return null
     },
     // 空结果(上游成功但没数据)和兜底结果都不写: 缓存只存"完整的一次真分时"
