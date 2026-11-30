@@ -17,7 +17,10 @@ const PERMANENT_CODES = new Set([
   'INVALID_ARGS',
   'NO_ADAPTER',
   'MISSING_CREDENTIAL',
+  'INVALID_MODEL_MAX_TOKENS',
 ])
+
+const UPSTREAM_CODES = new Set(['AUTH', 'HTTP_401', 'HTTP_403', 'QUOTA', 'RATE_LIMIT', 'MALFORMED_RESPONSE'])
 
 /**
  * 永久失败的文本特征;只认请求结构问题。
@@ -26,7 +29,7 @@ const PERMANENT_CODES = new Set([
  * `"type":"invalid_request_error"`,按这个词判永久会把鉴权、余额等上游错误吞掉。
  */
 const PERMANENT_PATTERNS = [
-  /context[\s._-]*(?:window|length|limit|size)[\s._-]*(?:exceeded|overflow)?|context[\s._-]*(?:exceeded|overflow)|max(?:imum)? context|token limit/i,
+  /context[\s._-]*(?:window|length|limit|size)?[\s._-]*(?:exceeded|overflow)|max(?:imum)? context(?: length)? (?:is \d+|exceeded)|token limit exceeded/i,
   /prompt variable .* has no value/i,
 ]
 
@@ -86,7 +89,8 @@ export function isTransientFailure(failure, retryableErrorPatterns = '') {
   // 规范码优先于文本:中性描述的请求结构错误只有 code 认得出来
   if (typeof failure?.code === 'string' && PERMANENT_CODES.has(failure.code)) return false
   // MALFORMED_RESPONSE 可能回显工具参数里的 token 数字,必须先于文本判定
-  if (failure?.code === 'MALFORMED_RESPONSE') return true
+  if (UPSTREAM_CODES.has(failure?.code) || failure?.status === 401 || failure?.status === 403 ||
+      /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:401|403)(?:\s+(?:\{|unauthorized\b|forbidden\b)|$)/i.test(failure?.message ?? '')) return true
   // 断流/网关故障优先于文本永久判定:message 里常带 status=400 之类的包装信息
   if (TRANSIENT_PATTERNS.some((pattern) => pattern.test(text))) return true
   return !PERMANENT_PATTERNS.some((pattern) => pattern.test(text))

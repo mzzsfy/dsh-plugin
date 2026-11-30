@@ -6,6 +6,9 @@ const PREFIX = '/api/stock-assistant'
 // 应用层给不出时退回这里的兜底值
 const PROVIDER_CHECK_TIMEOUT_MS = 60 * 1000, CATALOG_SYNC_TIMEOUT_MS = 120 * 1000, DEFAULT_ROUTE_TIMEOUT_MS = 10 * 1000
 const operationSchema = z.object({ operationId: z.uuid(), expectedRevision: z.number().int().nonnegative() })
+const expectedServerEpoch = z.uuid().optional()
+const configurationOperationSchema = operationSchema.extend({ expectedServerEpoch })
+const credentialVersionsSchema = z.object({ expectedServerEpoch, expectedRoutingRevision: z.number().int().nonnegative().optional() })
 async function body(req) {
   const chunks = []; let size = 0
   for await (const chunk of req) {
@@ -24,13 +27,13 @@ export function registerRoutes(webServer, app, ctx) {
   const handlers = {
     snapshot: ['GET', () => app.snapshot()],
     search: ['GET', async (input, signal) => await app.search(input.q || '', input.phase === 'remote' ? 'remote' : 'local', signal)],
-    browse: ['GET', input => app.browse(input)],
+    browse: ['GET', (input, signal) => app.browse(input, signal)],
     watchlist: ['POST', input => { operationSchema.parse(input); return app.watchlist(input) }],
     preferences: ['POST', input => { operationSchema.parse(input); return app.preferences({ ...input, payload: input.patch }) }],
-    configuration: ['POST', input => { operationSchema.parse(input); return app.configuration({ ...input, payload: { providers: input.providers, routes: input.routes } }) }],
+    configuration: ['POST', input => { configurationOperationSchema.parse(input); return app.configuration({ ...input, payload: { providers: input.providers, routes: input.routes } }) }],
     'provider-check': ['POST', (input, signal) => app.providerCheck(input, signal)],
-    credential: ['POST', input => app.credential(input)],
-    'catalog-sync': ['POST', input => app.sync(input)],
+    credential: ['POST', input => { credentialVersionsSchema.parse(input); return app.credential(input) }],
+    'catalog-sync': ['POST', (input, signal) => app.sync(input, signal)],
     'route-selection': ['POST', (input, signal) => app.routeSelection(input, signal)],
     refresh: ['POST', (input, signal) => app.refresh(input, signal)],
     kline: ['GET', (input, signal) => app.kline(input, signal)],

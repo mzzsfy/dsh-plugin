@@ -5,7 +5,7 @@
  * - present:本回合成功交付文件,且交付之后没有再改文件
  * - marker:末行独占 TASK_DONE 或 TASK_BLOCKED: ...
  *
- * 有文件写入的回合只认 present,否则模型会退化成写一行标记就交差。
+ * 有文件写入时,成功结案需要 present。末条显式声明阻塞时停止自动恢复。
  */
 
 export const DONE_MARKER = 'TASK_DONE'
@@ -14,7 +14,7 @@ export const BLOCKED_PREFIX = 'TASK_BLOCKED'
 const BLOCKED_LINE = new RegExp(`^${BLOCKED_PREFIX}:\\s*\\S.*$`)
 
 /** 宿主写文件的工具名;新增写入面时在此登记。 */
-export const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'str_replace_editor'])
+export const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
 
 /** 取 assistant 消息里的可见文本,工具块不计入。 */
 export function assistantText(message) {
@@ -166,9 +166,13 @@ function effectiveWrites(slice) {
     const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId
     if (callId !== undefined) failed.add(callId)
   }
-  return slice
-    .filter(isFileWrite)
-    .filter((call) => !failed.has(call.data?.callId) && !isReadOnlyCall(call))
+  return slice.filter((event) => {
+    if (isReadOnlyCall(event)) return false
+    if (event?.type === 'tool/ptc-dispatch') {
+      return event.data?.isError === false && FILE_WRITE_TOOLS.has(event.data.name)
+    }
+    return isFileWrite(event) && !failed.has(event.data?.callId)
+  })
 }
 
 /**
@@ -201,7 +205,9 @@ export function closureVerdict(events, turn, { enforce = true } = {}) {
     lastPresent !== undefined && writes.some((event) => event.seq > lastPresent.seq)
 
   if (lastPresent !== undefined && !presentInvalidated) return { closed: true, reason: 'present' }
+  const marker = matchMarker(tailAssistantText(slice, turn))
+  if (marker === 'blocked') return { closed: true, reason: 'marker' }
   if (enforce && writes.length > 0) return { closed: false, reason: 'file-write-requires-present' }
-  if (matchMarker(lastAssistantText(slice, turn)) !== null) return { closed: true, reason: 'marker' }
+  if (marker === 'done') return { closed: true, reason: 'marker' }
   return { closed: false, reason: 'no-signal' }
 }

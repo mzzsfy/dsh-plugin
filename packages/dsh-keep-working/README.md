@@ -2,20 +2,15 @@
 
 持续工作:回合未声明结案就静默结束时,自动补一条用户消息把 AI 拉回,直到它交付产物或明确中止。
 
-替代 `dsh-client-auto-continue` 的全部宿主侧恢复能力,并补上“任务没做完但回合正常结束”这一缺口。
-
-## 预览
-
-![设置页](https://raw.githubusercontent.com/mzzsfy/dsh-plugin/main/assets/screenshots/dsh-keep-working/settings.png)
-![设置页（续）](https://raw.githubusercontent.com/mzzsfy/dsh-plugin/main/assets/screenshots/dsh-keep-working/settings-2.png)
+可替代 `dsh-client-auto-continue` 的主会话恢复功能,并补上“任务没做完但回合正常结束”这一缺口。
 
 ## 结案规则
 
-一句话:改过文件就 `present` 交付(之后不要再改文件、不再写 `TASK_DONE`),没改文件就最后一行单独写 `TASK_DONE`,做不下去最后一行写 `TASK_BLOCKED: 原因`。
+做完任务且改过文件时,用 `present` 交付,此后不要再改文件或补 `TASK_DONE`。没改文件时,在末条 assistant 消息的最后一行单独写 `TASK_DONE`。做不下去时,即使已改过文件,也在末行单独写 `TASK_BLOCKED: 原因`。
 
-判定层严格匹配裸标记:最后一行必须恰好是 `TASK_DONE`,或 `TASK_BLOCKED: 非空原因`。括号、下划线、连字符、反引号、粗体与句末标点都不算结案。
+只在本回合末条 assistant 消息的可见文本中匹配裸标记。最后一行须是 `TASK_DONE` 或 `TASK_BLOCKED: 非空原因`。括号、下划线、连字符、反引号、粗体或附带标点的 `TASK_DONE` 均无效。末条只有思考或工具调用时,此前的标记无效。
 
-`write` / `edit` / `str_replace_editor` 的写调用都算改过文件,不区分路径。`apply_patch` 不是本宿主工具,不计。失败的写与 `str_replace_editor` 的 `view` 子命令不算。判定层在 present 有效时即判定结案,不追罚多余标记;二选一由提示词约束。present 只在正常结束的回合算结案:回合若以报错、截断或被宿主拒绝收尾,交付过文件也不代表任务走完,此时只有末行标记才算声明。
+`write`、`edit`、官方 `apply_patch` 和 `str_replace_editor` 的写调用都计入，不区分路径。通过 PTC 成功调度这些写工具也计入。已识别的失败写入及 `str_replace_editor` 的 `view` 子命令不计。正常结束时,有效的 `present` 可以结案,交付后再写文件则须重新交付。`TASK_BLOCKED: 原因` 可声明中止,写过文件的 `TASK_DONE` 仍须 `present`。其他终态的恢复规则见下表。
 
 边界:经 shell 工具改写文件(`sed -i`、重定向)不在识别面内,这类回合不会被要求 present。工具名穷举不可能覆盖所有写路径,这里不追罚也不补判,是显式的口径边界。
 
@@ -33,34 +28,34 @@
 | `error` | 只有末行显式标记才算结案:失败回合是被打断的,present 只是中途交付,交付过文件之后报错仍要补发继续文案。默认所有错误都重试(前 `maxConsecutive` 次按冷却节奏,之后转低频);开启「区分永久错误」后只跳过上下文超限、参数非法等请求结构错误,鉴权、余额、模型不存在、401/403 等上游级错误仍重试(中转后面可能还有别的上游);网关断流、连接重置、超时等传输故障始终按临时错误重试(即使上游把它们包装成 `INVALID_REQUEST`) |
 | `interrupted` | 重启中断提醒,不看结案标记 |
 | `max-tokens` | 只有末行显式标记才算结案:截断的回合没走完,已 present 仍要补发截断提醒 |
-| `aborted` | 用户取消不补消息,但队列里还有人的指令时插队唤醒(宿主停止键保留队列);`disposed` / `legacy` / `hook`(账号态失效等)按中断恢复,不看结案标记 |
+| `aborted` | 用户取消不补消息,队列原样留给用户;`disposed` / `legacy` / `hook`(账号态失效等)按中断恢复,不看结案标记 |
 | `blocked` | 宿主 pre-step 被拒的回合终态(维护闸门、目标预约竞争等),按中断恢复;归档会话与子会话除外。已 present 不构成结案凭据,只有末行标记才算。目标因此落成 `blocked`(`prompt-rejected`)时重新武装交回 driver |
 | `forked` 等 | 不处理 |
-| 队列有输入(`agent/inbox/spliced` 未消费) | 上面除 `completed` 与用户取消以外的失败类终态(`error` / `max-tokens` / `interrupted` / `blocked` / `disposed`·`legacy` 取消)只补一条「继续」,走 `steer` 插队,不看结案标记、不受 `maxConsecutive` 与「区分永久错误」拦截 |
+| 队列有输入(`agent/inbox/spliced` 未消费) | 上面除 `completed` 与用户取消以外的失败类终态(`error` / `max-tokens` / `interrupted` / `blocked` / `disposed`·`legacy`·`hook` 取消)只补一条「继续」,走 `steer` 插队,不看结案标记、不受 `maxConsecutive` 与「区分永久错误」拦截 |
 
-以下回合一律不发送:子会话(`origin === 'subagent'`,旧记录按 `parentSession` + `delegationDepth >= 1`)、系统发起的纯文本回合的结案提醒(写文件未交付仍提醒)、已暂停的会话(见 `paused`;连续失败只会降频,不会停)。真人中途插话不在排除之列:结案凭据是正常结束回合的 `present` 或任意回合的末行标记,人的插话既不能证明任务已交付,也不改变"本回合未结案"这一事实;拿它当让路条件,回合就会在人走开之后静默死掉,再没人拉起。人的指令本身不会被这条消息覆盖——它已被回合内的 step 消费。
+子会话(`origin === 'subagent'`,旧记录按 `parentSession` + `delegationDepth >= 1`)、已归档会话以及全局暂停时不发送。系统发起的纯文本回合不补结案提醒(写文件未结案仍提醒)。真人中途插话只重置连续计数,恢复仍按表中的回合终态与结案凭据判定。
 
-宿主的失败回合不消费 durable inbox:回合在 `turn()` 里抛出后不会再进下一回合,`next-turn` / `next-step` 里排队的输入没人 claim,agent 停在 idle。实时判定因此自己重放 `agent/inbox/spliced` 投影,发现队列非空就改发「继续」并插队唤醒——文案只写「继续」是因为此刻唯一缺的是一次唤醒,上一轮的状态已由人的指令接管。`next-turn` 全部计数,`next-step` 只算真人插话(运行时上下文注入不算)。`completed` 不走这条路:宿主自己会在队列非空时开下一回合,再补一条就是重复回合。用户主动取消(`abort cause = user`)本身不补消息,但停止键会给宿主 `keepInbox:true`,取消前排着的真人指令没人 claim,所以队列非空时仍要插队唤醒。连续上限与错误分类也不拦排队唤醒,但仍计入连续次数:每次唤醒消费队列里的一条输入,所以不会无限重试。
+宿主的失败回合不消费 durable inbox:回合在 `turn()` 里抛出后不会再进下一回合,`next-turn` / `next-step` 里排队的输入没人 claim,agent 停在 idle。实时判定因此自己重放 `agent/inbox/spliced` 投影,发现队列非空就改发「继续」并插队唤醒——文案只写「继续」是因为此刻唯一缺的是一次唤醒,上一轮的状态已由人的指令接管。`next-turn` 全部计数,`next-step` 只算真人插话(运行时上下文注入不算)。`completed` 不走这条路:宿主自己会在队列非空时开下一回合,再补一条就是重复回合。用户主动取消(`abort cause = user`)同样不走:停止键给宿主 `keepInbox:true`,队列原样留在 durable inbox 与队列条里,由用户自己决定何时继续或删除,插件不替人做这个决定(用户下次发言时宿主会 claim 队列,输入不会丢)。连续上限与错误分类也不拦排队唤醒,但仍计入连续次数:每次唤醒消费队列里的一条输入,所以不会无限重试。
 
 `enforceClosure=false` 时表中所有“未结案”分支不成立:末条 assistant 有可见文本的正常结束回合直接结案,写文件不要求 present、末行不要求标记;末条无文本仍算空回合,连同中断、报错、重启扫描按各自规则恢复。系统提示词不变。
 
-实时路径的 `interrupted` 与 `disposed` / `legacy` 取消不看标记,始终补中断提醒;这是插件的主恢复功能。重启扫描的 `interrupted` / 未闭合回合同样恢复中断,只有正常结束的回合才用末条文本 / done / present 判断是否冷启动恢复。`blocked` 在宿主里只表示 pre-step 被拒(维护闸门、归档闸门、目标预约竞争),拒绝发生在两个 step 之间,不等于末行 `TASK_BLOCKED: 原因`,也不等于回合已交付;按 `interrupted` 同一口径恢复。归档会话与子会话继续排除:归档闸门的拒绝就是这个集合的预期终态。目标会话的 blocked 回合优先交回 goal driver(仍 active 的由 driver 自己续跑,`prompt-rejected` 的重新武装),目标已完结、非预检阻塞或接回异常时补中断消息;接回冷却中先补消息,冷到点由定时器再交回一次。除此之外的"不驱动"都是有意为之:全局暂停、目标暂停、归档会话、子会话。
+`legacy` 只由旧格式日志导入合成,实时路径不会产生。宿主终态 `blocked` 表示 pre-step 被拒,不是模型声明 `TASK_BLOCKED: 原因`。需要恢复时,目标会话优先交回 goal driver(仍 active 的由 driver 自己续跑,`prompt-rejected` 的重新武装)。目标已完结或接回异常时，按普通中断补消息；目标被人工暂停或因非预检原因阻塞时，等待人工处理。接回冷却期间可安排中断补发；若同一次裁决先成功接回目标，则取消这条尚未发出的补发。
 
-已 live 不等于已接管。客户端打开会话就会物化 agent,而崩溃重启后浏览器会重连并打开上次的会话——此时 agent 空闲、回合仍停在中断状态,若不补消息就永远没人续跑。扫描因此只在 `agent.status === 'running'`(真有回合在跑)时让路,空闲的 live agent 照常补恢复消息,且不再重复 `resume`。
+已 live 不等于已接管。客户端打开会话就会物化 agent,而崩溃重启后浏览器会重连并打开上次的会话——此时 agent 空闲、回合仍停在中断状态,若不补消息就永远没人续跑。扫描会让正在运行的回合以及实时引擎已认领的恢复先行。其余符合条件的空闲 live agent 可直接接收恢复消息，无需再次 `resume`。
 
 ## 节奏
 
-`graceMs` 到点才发送;两次发送之间至少间隔 `cooldownMs`,连续失败按 `backoffFactor` 退避,封顶 `backoffMaxMs`;前 `maxConsecutive` 次是快重试,超过后转入低频(间隔 `backoffMaxMs`),不会停手等人工;真人一介入就清零,额度恢复——判定看回合内是否出现过真人消息,不只看发起者,因为插件插队的「继续」可能排在回合最前面。排队唤醒是唯一不受 `maxConsecutive` 约束的恢复:人的指令排在 durable inbox 里,放过它就等于丢掉用户输入。`cooldownMs` 同时是目标接回的最小间隔:冷却中降级为补消息,到点由定时器再尝试接回一次,频率受同一窗口约束,失败与补发都计入快重试额度。判定看回合前导段:宿主注入的上下文(指令文件、工作目录、任务事件等,来源不是 `user`)不算发起,本插件补发的消息也不算。
+`graceMs` 到点才发送。前 `maxConsecutive` 次走快重试,发送冷却以 `cooldownMs` 起步,按 `backoffFactor` 退避,上界为 `backoffMaxMs`。额度用尽后继续低频发送,冷却取 `backoffMaxMs` 与 `cooldownMs` 中较大的值。回合内出现真人消息就清零,不只看发起者。排队唤醒仍走通常的冷却与退避,不受快重试额度的降频限制。`cooldownMs` 同时是目标接回的最小间隔。冷却中先补消息,到点由定时器再尝试接回一次,失败与补发都计入快重试额度。用户中断会撤销尚未到点的接回定时器。到点时若会话正在跑回合,则顺延一个冷却窗口。
 
-断网时挂起,`offlineCheckMs` 后复查;探测失败按在线处理,不会永久卡住。
+启用断网暂停时,探测判离线则挂起并每隔 `offlineCheckMs` 复查。探测恢复在线或异常退出时放行。为防止系统代理等环境下的 DNS 误判导致长期挂起,连续 20 次探测判离线也放行一次。
 
 ## 重启恢复
 
 冷启动延迟 5 秒扫存储会话:直接扫 `$DSH_HOME/sessions` 取最近 `freshMs` 内写过的候选(上千个文件 stat 一遍是百毫秒级,候选通常只有几个),再按日志规模从小到大逐个判定。拿不到归档集合时本轮不恢复,下一轮重试。
 
-正常结束的回合:末条 assistant 消息有可见文本(含 done)就跳过;没有文本时,本回合最近 10 条消息里的 `present` 也算结案;仍没有且写过文件,补 present 提醒(关闭 `enforceClosure` 后不补),否则按空回合处理。"有回答"只认末条:回合前面说过话、末步只剩思考或工具调用,等于没有交代,与实时路径同一口径。未闭合、`interrupted`、`disposed` / `legacy` 取消不看 done / present,一律恢复中断;失败类回合(`error` / `max-tokens` / `blocked`)只认末行标记,已 present 也恢复——交付物不能证明过程走完,这与实时路径同一口径。子会话(origin 或旧格式 parentSession+depth)、已归档、用户主动取消同样排除。已被客户端打开物化的会话只有正在跑回合才排除:空闲的照常补恢复消息,这是"浏览器重连后没人续跑"的唯一兜底。剩余会话物化后补一条恢复消息,每轮最多 `scanLimit` 个。
+正常结束的回合,末条 assistant 消息有可见文本时跳过。末条无文本时,本回合最近 10 条消息里的 `present` 也可以结案。没有文本或有效交付且写过文件时补交付提醒(关闭 `enforceClosure` 后不补),否则按空回合处理。更早的回复不算末条回答。未闭合、`interrupted`、宿主级取消(`disposed` / `legacy` / `hook`)均忽略标记和 `present`,按中断恢复。`error`、`max-tokens`、`blocked` 只接受本回合末条 assistant 消息的末行标记作为结案凭据。子会话、已归档会话和用户主动取消的会话不恢复。客户端已打开的空闲会话仍可恢复；正在运行或由实时引擎负责恢复的会话不由冷扫插手。剩余会话物化后补一条恢复消息，每轮最多 `scanLimit` 个。Web 宿主提供 `sessionController.resolveAgent` 时由宿主控制器物化；缺少该接口时，物化出的 agent 生命周期仍随插件 fiber，重载不保证保留同一个 agent。
 
-重启前已进入宿主 durable inbox 的排队消息是例外:它们不会自动唤醒 agent。扫描重放 `agent/inbox/spliced` 投影,`next-turn` 全部、`next-step` 中真人插话计为待处理输入;有排队消息的会话即使已 done / present 也恢复,用户主动取消除外。恢复消息只写「继续」,必须插队发送(`agent.steer` 进 next-step),不追加到排队队列尾部、不重排或丢弃队列。
+重启前已进入宿主 durable inbox 的排队消息是例外:它们不会自动唤醒 agent。扫描重放 `agent/inbox/spliced` 投影,`next-turn` 全部、`next-step` 中真人插话计为待处理输入;有排队消息的会话即使已 done / present 也恢复,用户主动取消除外。恢复消息只写「继续」,必须插队发送(`agent.steer` 进 next-step),不追加到排队队列尾部、不重排或丢弃队列。跨代交接的待接管项在投递前重放一次尾态(条目寿命仍由 `at` 与扫描窗口判定,重放只回答"尾态是否已变"):旧代裁决之后用户点过中断、尾态已正常结案或会话日志为空的按当前事实丢弃;agent 正在跑回合或条目已被其它代认领则让路/放弃;冷读期间被归档的丢弃,会话被重新物化的交回本代冷启动判定,消息只投给当前 live agent;观察失败不按旧裁决投递,保留重排。
 
 `goal` 在进程重启后会被宿主 disarm,`resumeGoals` 开启时对 `active` 且 `disarmed` 的 goal 重新武装。被宿主 pre-step 拒绝打成 `blocked`(`blockedReason.code = prompt-rejected`)的目标同样是基础设施动作而不是模型的决定,一并重新武装;其他阻塞码视为模型或人的判断,不接管。
 
@@ -78,9 +73,9 @@
 
 ## 设置面板
 
-配置卡片挂在插件管理页的包详情里(`plugins.bundle.config`,key 为包名),写的是宿主 `settings` 服务(profile 条目 `config` 的 volatile 字段),保存即时重建恢复引擎,不需要重启。
+配置卡片挂在插件管理页的包详情里(`plugins.bundle.config`,key 为包名)。面板经宿主 `settings` 服务读写同一个 profile 的 cordis 条目 `config` 中的 volatile 字段。普通保存只提交改动字段；「恢复默认」先填入全部面板默认值，保存后统一提交。设置更新不丢弃已排定的实时恢复，也不会重开已收工的冷启动扫描。开启暂停会取消待恢复任务。
 
-面板字段:总开关、结案强制、等待时间、冷却、最大连续次数、重启恢复、空回合恢复、断网暂停、错误分类,以及六段补发文案:出错后、中断后、dsh 重启后、空回合、输出截断、未结案提醒。其余字段(退避倍数、扫描窗口等)仍走 `DEFAULTS` 与 profile 配置。
+面板提供总开关、结案强制、等待时间、冷却、快速补发次数、重启恢复、空回合恢复、断网暂停、错误分类,以及出错后、中断后、dsh 重启后、空回合、输出截断、未结案提醒六段文案。其余字段(退避倍数、扫描窗口等)仍走 `DEFAULTS` 与 profile 配置。
 
 `restartText` 是冷启动扫描专用文案(默认「继续,dsh已重启」),与实时路径的中断文案 `continueTextInterrupted` 互相独立:进程重启后"dsh 已重启"是唯一能解释现状的信息。截断、空回合与结案提醒各有专项文案,不并入重启文案;排队消息只补一个「继续」。
 
@@ -88,7 +83,7 @@
 
 ## 与 dsh-client-auto-continue 的关系
 
-本包接管其宿主侧全部职责,装上后可卸载对方。未实现的部分:浏览器通知、会话级模式开关、循环护栏、子会话唤醒根会话。两包同时启用会出现同一回合被推两次。
+迁移时请先停用旧插件。两包之间没有自动互斥,同时启用可能对同一回合重复补发。本包不提供旧插件的浏览器通知、会话级模式开关、循环护栏或子会话唤醒根会话。
 
 ## 开发
 
@@ -104,4 +99,4 @@ node --test "test/*.test.mjs"
 
 缺 `agents`、`systemPrompt` 或 `sessionQuery` 时插件干净停用(不注册任何服务与提示词)。投递时拿不到 live agent 会按 30s 重试;会话事件读取失败按 2s/10s/30s 退避重试;错误载荷无法解析时按临时错误恢复而不是静默放弃。`@deepseek-ai/dsh-llm` 动态导入失败时整体停用并留日志。
 
-当前实测版本见 `dsh.compatibility.dshReleases`;manifest 声明 `dsh.hostMin: 0.2.2-rc.1`,低于该代际的宿主不装载(0.2.1 的 `observeSession` 观察切面不可用)。
+实测记录见 [兼容性测试.md](./兼容性测试.md),版本登记见 `dsh.compatibility.dshReleases`。`dsh.hostMin: 0.2.2-rc.1` 供仓库兼容性工位和 `dev-link` 筛选装载包。宿主运行时通过所需服务判断插件能否启用。

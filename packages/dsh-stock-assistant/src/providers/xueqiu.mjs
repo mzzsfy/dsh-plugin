@@ -1,18 +1,18 @@
 // 雪球公开行情接口适配器:quotes(沪深港美)。
 // 与新浪/东财的差别:同一请求可混装多市场,且额外给出换手率/振幅/市值/总股本。
 // 接口需要 xq_a_token cookie,匿名访问首页即可拿到,本适配器惰性获取并按 TTL 缓存。
-import { normalizeQuote, numberOrNull, parseQuoteTime, StockError } from '../market-model.mjs'
+import { normalizeQuote, numberOrNull, StockError } from '../market-model.mjs'
 const ENDPOINT = 'https://stock.xueqiu.com/v5/stock/batch/quote.json'
-const HOME = 'https://xueqiu.com/'
+const HOME = 'https://www.xueqiu.com/'
 const HEADERS = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
-// cookie 有效期远长于一次会话, 缓存到进程内并按 TTL 刷新, 避免每个请求都先访问首页
 const TOKEN_TTL = 30 * 60 * 1000
-let token = { value: null, until: 0 }
+// 出口与其传输生命周期绑定，避免在直连和代理之间混用匿名凭据。
+const tokenByEgress = new WeakMap()
+const tokenRejected = response => response.status === 400 || response.status === 401
+const cancelled = () => new StockError('CANCELLED', '请求已取消', 503)
 // 沪深用大写市场前缀, 港股与美股直接用代码本身(实测 HK00700 返回空, 00700 才有数据)
 const symbolOf = security => (security.exchange === 'XSHG' ? 'SH' : security.exchange === 'XSHE' ? 'SZ' : '') + security.code
 const PROBE_SECURITY = { XSHG: '600519', XSHE: '000001', XHKG: '00700', XNAS: 'AAPL', XNYS: 'BABA' }
-// 缺失(undefined/null/'')一律当缺失: Number(null) 是 0, 只比有限性会把「来源没给」显示成 0 价/0 量
-const quote = value => { const n = numberOrNull(value); return n === null ? null : n.toFixed(2) }
 
 export const xueqiu = {
   descriptor: { adapterId: 'xueqiu', capabilities: ['quotes'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], instruments: ['equity'], maxQuoteBatch: 60, credential: 'none', description: '雪球公开接口：免凭据（匿名 token），沪深港美行情，可混装多市场，额外提供换手率与市值' },
@@ -25,20 +25,27 @@ export const xueqiu = {
   },
   async quotes(request, ctx) {
     const symbols = new Map(request.securities.map(s => [symbolOf(s), s]))
+    const key = ctx.egressKey ?? ctx.fetch
+    const requestQuotes = token => ctx.fetch(`${ENDPOINT}?symbol=${[...symbols.keys()].join(',')}`, { headers: { ...HEADERS, Cookie: token.value, Referer: HOME }, signal: ctx.signal, redirect: 'error' })
     let response
     try {
-      response = await ctx.fetch(`${ENDPOINT}?symbol=${[...symbols.keys()].join(',')}`, { headers: { ...HEADERS, Cookie: await cookieOf(ctx), Referer: HOME }, signal: ctx.signal, redirect: 'error' })
-      // token 过期时来源返回 400/刷新一次重试, 让缓存失真自愈
-      if (response.status === 400) {
-        token = { value: null, until: 0 }
-        response = await ctx.fetch(`${ENDPOINT}?symbol=${[...symbols.keys()].join(',')}`, { headers: { ...HEADERS, Cookie: await cookieOf(ctx) }, signal: ctx.signal, redirect: 'error' })
+      let token = await tokenOf(ctx, key)
+      response = await requestQuotes(token)
+      if (tokenRejected(response)) {
+        response.body?.cancel().catch(() => {})
+        token = await tokenOf(ctx, key, token)
+        response = await requestQuotes(token)
+        if (tokenRejected(response) && tokenByEgress.get(key)?.token === token) tokenByEgress.delete(key)
       }
     } catch (e) {
-      if (ctx.signal.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
+      if (ctx.signal.aborted) throw cancelled()
       if (e instanceof StockError) throw e
       throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
     }
-    if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    }
     const body = await response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
     const items = body?.data?.items
     if (!Array.isArray(items)) throw new StockError('BAD_PAYLOAD', '来源字段结构异常', 502)
@@ -54,7 +61,7 @@ export const xueqiu = {
       const volume = numberOrNull(row.volume), amount = numberOrNull(row.amount), marketCapital = numberOrNull(row.market_capital), stamp = numberOrNull(row.timestamp)
       result.push(normalizeQuote({
         securityId: security.id, providerInstanceId: request.providerInstanceId, adapterId: 'xueqiu', providerSymbol: row.symbol,
-        last: quote(row.current), previousClose: quote(row.last_close), open: quote(row.open), high: quote(row.high), low: quote(row.low),
+        last: row.current, previousClose: row.last_close, open: row.open, high: row.high, low: row.low,
         volume: volume === null ? null : String(Math.round(volume)), volumeUnit: 'share',
         amount: amount === null ? null : String(Math.round(amount)), amountUnit: String(row.currency || ''),
         quoteAt: stamp === null ? null : new Date(stamp).toISOString(), timestampKind: 'trade',
@@ -67,17 +74,49 @@ export const xueqiu = {
   },
 }
 
-async function cookieOf(ctx) {
-  if (token.value && token.until > ctx.now()) return token.value
-  let response
-  try { response = await ctx.fetch(HOME, { headers: HEADERS, signal: ctx.signal, redirect: 'follow' }) } catch (e) {
-    if (ctx.signal.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
-    if (e instanceof StockError) throw e
-    throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
+async function tokenOf(ctx, key, rejected) {
+  if (ctx.signal.aborted) throw cancelled()
+  const current = tokenByEgress.get(key)
+  if (current?.token !== rejected && current?.token?.until > ctx.now()) return current.token
+  if (current?.pending) {
+    // 等待者可独立取消，不关闭当前出口上共享的首页请求。
+    let onAbort
+    const aborted = new Promise((_, reject) => { onAbort = () => reject(cancelled()) })
+    ctx.signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await Promise.race([current.pending, aborted])
+    } catch (error) {
+      // 本地配额和生命周期属于发起者，不属于出口。
+      if (ctx.signal.aborted || !(error.local || ['CANCELLED', 'RATE_LIMIT', 'BUDGET_UNKNOWN'].includes(error.code))) throw error
+      return tokenOf(ctx, key, rejected)
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort)
+    }
   }
-  const raw = typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : []
-  const value = raw.map(c => c.split(';')[0]).filter(c => c.includes('=')).join('; ')
+  const pending = fetchToken(ctx)
+  tokenByEgress.set(key, { pending })
+  try {
+    const token = await pending
+    tokenByEgress.set(key, { token })
+    return token
+  } catch (error) {
+    tokenByEgress.delete(key)
+    throw error
+  }
+}
+
+async function fetchToken(ctx) {
+  let response
+  try {
+    response = await ctx.fetch(HOME, { headers: HEADERS, signal: ctx.signal, redirect: 'follow' })
+  } catch (error) {
+    if (ctx.signal.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
+    throw error
+  }
+  response.body?.cancel().catch(() => {})
+  if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  const cookies = response.headers?.getSetCookie?.() ?? []
+  const value = cookies.map(cookie => cookie.split(';', 1)[0].trim()).find(cookie => /^xq_a_token=[^\s;]+$/.test(cookie))
   if (!value) throw new StockError('BAD_PAYLOAD', '来源未返回访问令牌', 502)
-  token = { value, until: ctx.now() + TOKEN_TTL }
-  return value
+  return { value, until: ctx.now() + TOKEN_TTL }
 }

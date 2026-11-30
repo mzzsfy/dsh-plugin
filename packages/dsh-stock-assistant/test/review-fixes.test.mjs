@@ -139,7 +139,9 @@ test('K6 凭据录入顺序: 引用名刚写在草稿里时先落配置再写凭
   const draftProviders = [{ id: 'p1', adapterId: 'tushare', enabled: true, credentialRef: 'NEW_REF' }]
   value.updateView({ overlay: 'settings', settingsDraft: { providers: draftProviders, routes: [], expectedRevision: 1 } })
   const outcome = await value.saveCredential({ ref: 'NEW_REF', value: 'secret', providers: draftProviders, routes: [] })
-  assert.deepEqual(calls.map(call => call.path), ['/configuration', '/credential', '/snapshot'], '先配置后凭据, 自然顺序可完成录入')
+  assert.deepEqual(calls.map(call => call.path), ['/configuration', '/snapshot', '/credential', '/snapshot'], '先配置、校准修订，再写凭据')
+  assert.equal(calls[2].body.expectedServerEpoch, 'a')
+  assert.equal(calls[2].body.expectedRoutingRevision, 0)
   assert.equal(calls[0].body.expectedRevision, 1, '配置用草稿基线版本')
   assert.equal(calls[0].body.providers[0].credentialRef, 'NEW_REF')
   assert.equal(outcome.configurationSaved, true)
@@ -177,7 +179,7 @@ test('K5 客户端 peek 报价: 随 refresh 响应私有保存, 关闭详情即�
   value.updateView({ view: 'list', detailId: peer.id, overlay: 'detail', browsePeek: { [peer.id]: peer } })
   await value.refresh([peer])
   assert.equal(value.getSnapshot().peekQuotes[peer.id]?.quote.last, '20.00', '非自选报价被客户端接住')
-  assert.equal(value.getSnapshot().data.quotes[peer.id]?.quote.last, '20.00')
+  assert.equal(value.getSnapshot().data.quotes[peer.id], undefined, '详情报价不进入页面快照')
   // 常驻快照(服务端已按自选过滤)不会冲掉详情手里的 peek 报价
   value.applySnapshot({ ...snapshot(4, emptyControl()), quotes: {} })
   assert.equal(value.getSnapshot().peekQuotes[peer.id]?.quote.last, '20.00')
@@ -302,8 +304,7 @@ const hangingFetch = (calls = []) => (url, options = {}) => {
   })
 }
 
-// C1: 草稿 expectedRevision 不能在快照推进后停在旧值, 否则连续 409 且只能丢草稿重进
-test('C1 后台快照推进 revision 时草稿基线同步, 保存不再撞 409', async () => {
+test('C1 后台快照推进 revision 时保留草稿基线并阻止保存', async () => {
   const calls = []
   const fetchImpl = async (url, options = {}) => {
     const path = stripBase(url)
@@ -318,15 +319,14 @@ test('C1 后台快照推进 revision 时草稿基线同步, 保存不再撞 409'
   // 即改即存(刷新间隔/悬浮刷新)或外部页面写推进 revision 后, 后台快照到达
   value.applySnapshot(snapshot(2, emptyControl({ revision: 2 })))
   const draft = value.getSnapshot().view.settingsDraft
-  assert.equal(draft.expectedRevision, 2, '草稿基线跟随快照 revision')
+  assert.equal(draft.expectedRevision, 1, '草稿保留原基线')
   assert.equal(draft.expandedProvider, 'p1', '草稿内容原样保留')
-  await value.configuration({ providers: draft.providers, routes: draft.routes })
-  assert.equal(calls.find(call => call.path === '/configuration').body.expectedRevision, 2, '保存使用同步后的基线')
+  await assert.rejects(value.configuration({ providers: draft.providers, routes: draft.routes }), { code: 'REVISION_CONFLICT' })
+  assert.equal(calls.length, 0, '已知冲突时拒绝写入')
   value.dispose()
 })
 
-// C1: 没有快照兜底时, 409 响应带回的 revision 也必须立刻成为草稿新基线
-test('C1 保存 409 后推进草稿基线, 再点保存直接成功', async () => {
+test('C1 保存 409 后仍用原基线，核对并丢弃草稿后才可重试', async () => {
   const calls = []
   let attempts = 0
   const fetchImpl = async (url, options = {}) => {
@@ -343,11 +343,15 @@ test('C1 保存 409 后推进草稿基线, 再点保存直接成功', async () =
   value.updateView({ overlay: 'settings', settingsDraft: { providers, routes: [], expectedRevision: 1, expandedProvider: 'p1' } })
   await assert.rejects(value.configuration({ providers, routes: [] }), /数据已被其他页面修改/)
   const draft = value.getSnapshot().view.settingsDraft
-  assert.equal(draft.expectedRevision, 4, '409 带回的服务端 revision 成为新基线')
-  assert.equal(draft.providers[0].id, 'p1', '失败不丢草稿内容')
+  assert.equal(draft.expectedRevision, 1, '409 保留草稿原基线')
+  assert.equal(draft.providers[0].id, 'p1', '失败保留草稿内容')
   assert.equal(value.getSnapshot().errorCode, 'REVISION_CONFLICT')
-  await value.configuration({ providers: draft.providers, routes: draft.routes })
-  assert.deepEqual(calls.map(body => body.expectedRevision), [1, 4], '第二次保存用 409 带回的基线')
+  await assert.rejects(value.configuration({ providers: draft.providers, routes: draft.routes }), { code: 'REVISION_CONFLICT' })
+  assert.deepEqual(calls.map(body => body.expectedRevision), [1], '重复点击不发送覆盖请求')
+  value.applySnapshot(snapshot(2, emptyControl({ revision: 4 })))
+  value.updateView({ settingsDraft: null })
+  await value.configuration({ providers: [], routes: [] })
+  assert.deepEqual(calls.map(body => body.expectedRevision), [1, 4], '新一轮编辑才使用最新基线')
   assert.equal(value.getSnapshot().error, '', '重试成功清掉 409 横幅')
   assert.equal(value.getSnapshot().errorCode, '', 'errorCode 与 error 同生命周期')
   value.dispose()
@@ -517,7 +521,7 @@ test('C5 K线超时按可退避错误重试一次后落中文错误', async () =
 // ---- 第四轮第 2 轮复审 R2 回归 ----
 
 // R2: 页面重置主动 abort 在飞请求, 不能把英文 AbortError 当成故障写进界面
-test('R2 外部取消不直出英文 AbortError, K线给中文取消提示', async () => {
+test('R2 外部重置不把中止当成数据或图表故障', async () => {
   const { value, clock, reset, pull } = await runtimeWith(hangingFetch())
   value.applySnapshot({ ...snapshot(1, emptyControl()), vendorAvailable: true, klineReady: { XSHG: true } })
   // 普通写操作: 取消是生命周期事件, 静默失败
@@ -534,17 +538,11 @@ test('R2 外部取消不直出英文 AbortError, K线给中文取消提示', asy
   reset()
   await snapshotFlight
   assert.equal(value.getSnapshot().dataError, '', '被取消的快照不挂数据面错误')
-  // K线: 取消要变成可重试的中文状态
   const klineFlight = value.loadKline('XSHG:equity:600519', '1d')
-  const klineExpectation = assert.rejects(() => klineFlight, error => error.code === 'CANCELLED')
   await clock.advance(0)
   reset()
-  await klineExpectation
-  const kline = value.getSnapshot().kline
-  assert.equal(kline.loading, false)
-  assert.equal(kline.error, '请求已取消，请重试')
-  assert.equal(kline.errorCode, 'CANCELLED')
-  assert.doesNotMatch(kline.error, /abort/i, '不把英文 AbortError 直出给用户')
+  await klineFlight
+  assert.equal(value.getSnapshot().kline, null, '页面重置清理旧代 K 线，不显示取消错误')
   value.dispose()
 })
 
@@ -600,8 +598,7 @@ test('R2 数据源保存保留路由草稿, 路由页保存才清整份草稿', 
 
 // ---- 第四轮第 3 轮复审 R3-stock 回归 ----
 
-// C3-2: 迟到 409/慢响应不能把已推进的草稿基线拉回; 宿主换代才按新实例 revision 重定基
-test('R3 草稿基线只前进, 只有宿主换代才重定基', async () => {
+test('R3 宿主换代保留未保存草稿及其所属代次', async () => {
   const fetchImpl = async url => {
     const path = stripBase(url)
     if (path === '/configuration') return { ok: false, status: 409, async json() { return { ok: false, error: { code: 'REVISION_CONFLICT', message: '数据已被其他页面修改，请重新确认', revision: 5 } } } }
@@ -614,16 +611,14 @@ test('R3 草稿基线只前进, 只有宿主换代才重定基', async () => {
   await assert.rejects(value.configuration({ providers, routes: [] }), /数据已被其他页面修改/)
   let draft = value.getSnapshot().view.settingsDraft
   assert.equal(draft.expectedRevision, 6, '409 带回更低的 revision 也不得把基线拉回')
-  // 宿主换代: 新 serverEpoch 下旧 revision 没有意义, 必须按新实例重定基
   value.applySnapshot({ ...snapshot(1, emptyControl({ revision: 0 })), serverEpoch: 'b' })
   draft = value.getSnapshot().view.settingsDraft
-  assert.equal(draft.expectedRevision, 0, '换代后按新实例 revision 重定基')
-  assert.equal(draft.epoch, 'b')
+  assert.equal(draft.expectedRevision, 6, '换代后也保留草稿原基线')
+  assert.equal(draft.epoch, 'a')
   value.dispose()
 })
 
-// C3-2/C3-3: 保存响应 revision 落后于保存期间到达的快照时, 不得回退基线
-test('R3 保存响应不回退并发快照已推进的基线', async () => {
+test('R3 保存期间另一页已写入时，迟到的成功响应仍保留冲突与草稿', async () => {
   let release
   const fetchImpl = () => new Promise(resolve => { release = () => resolve(jsonResponse({ ok: true, data: { revision: 5, unchanged: false } })) })
   const { value } = await runtimeWith(fetchImpl)
@@ -631,12 +626,11 @@ test('R3 保存响应不回退并发快照已推进的基线', async () => {
   const providers = [{ id: 'p1', adapterId: 'tushare', enabled: true, credentialRef: null }]
   value.updateView({ overlay: 'settings', settingsDraft: { providers, routes: [], expectedRevision: 4, epoch: 'a' } })
   const flight = value.configuration({ providers, routes: [] }, { keepRoutes: true })
-  // 保存期间另一页面写入: 快照把草稿基线推到 6
   value.applySnapshot(snapshot(2, emptyControl({ revision: 6 })))
-  assert.equal(value.getSnapshot().view.settingsDraft.expectedRevision, 6)
+  assert.equal(value.getSnapshot().view.settingsDraft.expectedRevision, 4)
   release()
   await flight
-  assert.equal(value.getSnapshot().view.settingsDraft.expectedRevision, 6, '响应 revision 5 不得覆盖已推进的 6')
+  assert.equal(value.getSnapshot().view.settingsDraft.expectedRevision, 4, '迟到响应不得把冲突草稿定基到 5')
   assert.equal(value.getSnapshot().data.control.revision, 6, 'control revision 同样不回退')
   value.dispose()
 })
@@ -723,7 +717,7 @@ test('推荐配置把 skipped 当未测, 不剪掉对应路由', async () => {
   assert.ok(saved > 0, '必须真的走到保存')
   assert.equal(calls.filter(path => path === '/provider-check').length, 1, 'skipped 不该触发重查轮次')
   assert.equal(value.getSnapshot().view.view, 'list', '保存后回到列表视图')
-  assert.match(value.getSnapshot().view.notice, /1 项目标超预算未测/, '未测的目标要在提示里交代')
+  assert.match(value.getSnapshot().view.notice, /1 项目标未测/, '未测的目标要在提示里交代')
 })
 
 test('趋势通道先自增版本再通知, 退订与 dispose 后不再回调', async () => {

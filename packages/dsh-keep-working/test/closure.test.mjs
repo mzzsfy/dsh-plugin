@@ -318,6 +318,27 @@ test('成功的写仍要求 present', () => {
   assert.equal(closureVerdict(events, 1).closed, false)
 })
 
+test('成功写入后末条声明具体阻塞:停止自动继续', () => {
+  const events = [turnStart(0, TURN), userMessage(1),
+    { seq: 2, type: 'tool/call', data: { turn: TURN, callId: 'c1', name: 'edit' } },
+    assistant(3, TURN, '只完成一部分\nTASK_BLOCKED: 缺凭据'), turnEnd(4, TURN)]
+  assert.equal(closureVerdict(events, TURN).closed, true)
+})
+
+test('早期步骤的标记不替末条思考消息结案', () => {
+  const events = [turnStart(0, TURN), assistant(1, TURN, 'TASK_DONE'), assistantReasoning(2, TURN), turnEnd(3, TURN)]
+  assert.equal(closureVerdict(events, TURN).closed, false)
+})
+
+for (const [type, name] of [['tool/call', 'apply_patch'], ['tool/ptc-dispatch', 'edit']]) {
+  test(`${type} 的成功 ${name} 写入仍需要 present`, () => {
+    const events = [turnStart(0, TURN), userMessage(1),
+      { seq: 2, type, data: { turn: TURN, callId: 'c1', name, isError: false } },
+      assistant(3, TURN, 'TASK_DONE'), turnEnd(4, TURN)]
+    assert.equal(closureVerdict(events, TURN).reason, 'file-write-requires-present')
+  })
+}
+
 test('成功的写不因同回合其它工具失败被剔除', () => {
   const events = [
     { seq: 1, time: 1_000, type: 'turn/start', data: { turn: 1 } },
@@ -326,7 +347,7 @@ test('成功的写不因同回合其它工具失败被剔除', () => {
     { seq: 4, time: 1_000, type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'c1', isError: false, content: [] } } },
     { seq: 5, time: 1_000, type: 'tool/call', data: { turn: 1, step: 2, callId: 'c2', name: 'bash', arguments: '{}' } },
     { seq: 6, time: 1_000, type: 'tool/result', data: { turn: 1, step: 2, message: { toolCallId: 'c2', isError: true, content: [] } } },
-    assistant(7, 1, '改好了\nTASK_BLOCKED: 测试失败'),
+    assistant(7, 1, '改好了\nTASK_DONE'),
     { seq: 8, time: 1_000, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
   ]
   assert.equal(closureVerdict(events, 1).closed, false, '成功的写仍要求 present')

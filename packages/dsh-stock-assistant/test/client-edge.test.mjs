@@ -167,7 +167,7 @@ test('浏览页指数概览条渲染与静默缺省', async () => {
   const { plugin } = await loadClientWithReact()
   const securities = [{ id: 'XSHG:equity:600001', officialName: '甲', code: '600001', exchange: 'XSHG' }]
   const base = { view: { view: 'browse', query: '', selectedId: null, sort: 'manual', browseMarket: 'XSHG', browseRows: securities, browseTotal: 1 }, busy: {}, candidates: [], composing: false, undo: null, data: { control: { revision: 1, watchlist: { order: [], items: {} }, preferences: {} } } }
-  const withOverview = { ...base, data: { ...base.data, browseOverview: { name: '上证指数', last: '3900.25', change: '25.50', changePct: '0.66', delayKind: 'realtime', source: 'em-default' } } }
+  const withOverview = { ...base, view: { ...base.view, browseOverview: { market: 'XSHG', data: { name: '上证指数', last: '3900.25', change: '25.50', changePct: '0.66', delayKind: 'realtime', source: 'em-default' } } } }
   const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => withOverview, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView() {}, mutate: async () => {} }, layout: {} }))
   assert.match(html, /上证指数/)
   assert.match(html, /3900\.25/)
@@ -597,7 +597,7 @@ const klineSnapshot = (seq = 1) => ({ ...snapshot(seq), vendorAvailable: true, k
 
 test('K1 loadKline 拉取灌state与force参数', async () => {
   const calls = []
-  const { value } = await runtime({ fetch: async (url, opts) => { calls.push(String(url)); return { ok: true, json: async () => ({ ok: true, data: { candles: [{ time: '2026-10-29', open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 }], preClose: 0.9, complete: true, source: 'em-default' } }) } } })
+  const { value } = await runtime({ fetch: async (url, opts) => { calls.push(String(url)); return { ok: true, json: async () => ({ ok: true, data: { candles: [{ time: '2026-10-29', open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 }], preClose: 0.9, complete: true, source: 'em-default', serverEpoch: 'a', routingRevision: 0, routeEpoch: 0 } }) } } })
   value.applySnapshot(klineSnapshot())
   const result = await value.loadKline('XSHG:equity:600519', '1d')
   assert.equal(result.candles[0].close, 1.5)
@@ -643,7 +643,7 @@ test('K4 NO_ROUTE 错误态携带 errorCode 供引导按钮判据', async () => 
 
 test('K5 RATE_LIMIT 退避自动重试一次后成功(等待≥retryAfterMs)', async () => {
   const calls = []
-  const { value, clock } = await runtime({ fetch: async (url, opts) => { calls.push(String(url)); if (calls.length === 1) { return { ok: false, status: 429, json: async () => ({ ok: false, error: { code: 'RATE_LIMIT', message: '数据源额度受限，请稍后重试', retryAfterMs: 20 } }) } } return { ok: true, json: async () => ({ ok: true, data: { candles: [{ time: '2026-10-29', open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 }], preClose: 0.9, complete: true, source: 'em-default' } }) } } })
+  const { value, clock } = await runtime({ fetch: async (url, opts) => { calls.push(String(url)); if (calls.length === 1) { return { ok: false, status: 429, json: async () => ({ ok: false, error: { code: 'RATE_LIMIT', message: '数据源额度受限，请稍后重试', retryAfterMs: 20 } }) } } return { ok: true, json: async () => ({ ok: true, data: { candles: [{ time: '2026-10-29', open: 1, high: 2, low: 0.5, close: 1.5, volume: 100 }], preClose: 0.9, complete: true, source: 'em-default', serverEpoch: 'a', routingRevision: 0, routeEpoch: 0 } }) } } })
   value.applySnapshot(klineSnapshot())
   const flight = value.loadKline('XSHG:equity:600519', '1d')
   await clock.until(() => calls.length >= 2)
@@ -672,7 +672,7 @@ test('K6 NO_ROUTE 二次失败不自动重试(避免额外资损)', async () => 
 test('K7 NO_ROUTE 错误条渲染一键开启按钮', async () => {
   const { plugin } = await loadClientWithReact()
   const item = { id: 'XSHG:equity:600519', officialName: '贵州茅台', code: '600519', exchange: 'XSHG', instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, listingStatus: 'listed', alias: '', pinned: false }
-  const state = { view: { view: 'list', overlay: 'detail', query: '', selectedId: item.id, detailId: item.id, sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', errorCode: '', paused: false, klinePeriod: '1d', klineKey: `${item.id}|1d`, kline: { loading: false, error: '未配置该市场的数据来源', errorCode: 'NO_ROUTE', candles: null }, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [item.id], items: { [item.id]: item } }, preferences: {}, providers: [{ id: 'em-default', adapterId: 'eastmoney', enabled: true, credentialRef: null, quotaGroup: 'free', budget: { requestsPerMinute: 60, dailyRequestLimit: null, billingUnit: 'request', symbolCreditsPerMinute: null, capabilityLimits: {} } }], routes: [] }, quotes: {}, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, vendorAvailable: true } }
+  const state = { view: { view: 'list', overlay: 'detail', query: '', selectedId: item.id, detailId: item.id, sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', errorCode: '', paused: false, klinePeriod: '1d', klineKey: `${item.id}|1d`, klineContext: '[null,null,null]', kline: { loading: false, error: '未配置该市场的数据来源', errorCode: 'NO_ROUTE', candles: null }, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [item.id], items: { [item.id]: item } }, preferences: {}, providers: [{ id: 'em-default', adapterId: 'eastmoney', enabled: true, credentialRef: null, quotaGroup: 'free', budget: { requestsPerMinute: 60, dailyRequestLimit: null, billingUnit: 'request', symbolCreditsPerMinute: null, capabilityLimits: {} } }], routes: [] }, quotes: {}, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, vendorAvailable: true } }
   const updates = []
   const runtimeStub = { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: patch => updates.push(patch), loadKline: () => Promise.resolve({ candles: [] }) }
   const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: runtimeStub, layout: {} }))
@@ -779,7 +779,7 @@ test('D03 顶栏与列表条各占一行, 标题与概览不单独占行', async
 test('图例显示卖价与相对成本的潜在收益', async () => {
   const { plugin } = await loadClientWithReact()
   const item = { id: 'XSHG:equity:600519', officialName: '贵州茅台', code: '600519', exchange: 'XSHG', instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, listingStatus: 'listed', alias: '', pinned: false, tags: ['沪A'], marks: [{ id: 'c1', price: 100, kind: 'cost' }, { id: 't1', price: 150, kind: 'target' }] }
-  const state = { view: { view: 'detail', overlay: 'detail', detailId: item.id, klinePeriod: '1d', sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', errorCode: '', paused: false, klinePeriod: '1d', klineKey: `${item.id}|1d`, kline: { loading: false, error: '', candles: [{ time: '2026-11-07', open: 118, high: 122, low: 117, close: 120, volume: 100 }], preClose: 119 }, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [item.id], items: { [item.id]: item } }, preferences: {} }, quotes: {}, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, vendorAvailable: true, klineReady: { XSHG: true } } }
+  const state = { view: { view: 'detail', overlay: 'detail', detailId: item.id, klinePeriod: '1d', sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', errorCode: '', paused: false, klinePeriod: '1d', klineKey: `${item.id}|1d`, klineContext: '[null,null,null]', kline: { loading: false, error: '', candles: [{ time: '2026-11-07', open: 118, high: 122, low: 117, close: 120, volume: 100 }], preClose: 119 }, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [item.id], items: { [item.id]: item } }, preferences: {} }, quotes: {}, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, vendorAvailable: true, klineReady: { XSHG: true } } }
   const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {}, loadKline: () => Promise.resolve(null) }, layout: {} }))
   // 侧栏的标记列表里也有同样的数字, 所以必须切出图例那段再断言
   const legend = html.slice(html.indexOf('class="ssb-kline-legend"'))

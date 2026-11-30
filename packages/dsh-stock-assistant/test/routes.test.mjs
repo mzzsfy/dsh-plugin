@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import { EventEmitter } from 'node:events'
 import { registerRoutes } from '../src/routes.mjs'
 import { fail, StockError } from '../src/market-model.mjs'
 test('C03 HTTP刷新等待完成且同价不依赖WS回执，非法方法拒绝', async t => {
@@ -224,6 +225,23 @@ test('provider-check 路由取应用层推导的预算', async t => {
   await flight
   assert.equal(res.statusCode, 504)
   assert.deepEqual(seen, ['aborted'], '超时必须同时取消在途检查')
+})
+
+test('手动目录同步与浏览在 HTTP 关闭时通知应用层取消', async () => {
+  for (const [name, method, key] of [['catalog-sync', 'POST', 'sync'], ['browse', 'GET', 'browse']]) {
+    let handler, signal
+    const stop = registerRoutes({ register: r => { if (r.path.endsWith(`/${name}`)) handler = r.handler; return () => {} } }, { [key]: (_, received) => { signal = received; return new Promise(() => {}) } })
+    try {
+      const req = { method, url: `/api/stock-assistant/${name}`, headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() { yield Buffer.from('{}') } }
+      const res = Object.assign(new EventEmitter(), { destroyed: false, writableEnded: false })
+      const flight = handler(req, res)
+      await new Promise(resolve => setImmediate(resolve))
+      res.destroyed = true
+      res.emit('close')
+      await flight
+      assert.equal(signal?.aborted, true, name)
+    } finally { stop() }
+  }
 })
 
 // 服务端 500 必须留痕: 没有日志就只能靠客户端截图排障
