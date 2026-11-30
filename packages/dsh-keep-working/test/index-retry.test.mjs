@@ -64,7 +64,7 @@ test('启动扫描按 1s→60s 指数退避,且不越过 freshMs 总窗口', asy
   const realSetTimeout = globalThis.setTimeout
   const realClearTimeout = globalThis.clearTimeout
   const realNow = Date.now
-  const { ctx, effects } = createContext({ listSessions: async () => [] })
+  const { ctx, effects } = createContext({ listSessions: async () => [], observeSession: async () => undefined })
   globalThis.setTimeout = clock.setTimeout
   globalThis.clearTimeout = clock.clearTimeout
   Date.now = clock.now

@@ -16,7 +16,6 @@ export const QUEUED_RESUME_TEXT = '继续'
  */
 export function pendingInbox(events) {
   const queues = { 'next-turn': [], 'next-step': [] }
-  let lastAt = 0
   for (const event of events) {
     if (event?.type !== 'agent/inbox/spliced') continue
     const data = event.data ?? {}
@@ -29,9 +28,10 @@ export function pendingInbox(events) {
       queue.length - start,
     )
     const inserted = Array.isArray(data.inserted) ? data.inserted : []
-    queues[data.target] = [...queue.slice(0, start), ...inserted, ...queue.slice(start + removed)]
-    if (inserted.length > 0 && typeof event.time === 'number') lastAt = Math.max(lastAt, event.time)
+    const at = Number.isFinite(event.time) ? event.time : 0
+    queues[data.target] = [...queue.slice(0, start), ...inserted.map((message) => ({ message, at })), ...queue.slice(start + removed)]
   }
-  const steering = queues['next-step'].filter((message) => message?.source?.kind === 'user').length
-  return { count: queues['next-turn'].length + steering, lastAt }
+  const steering = queues['next-step'].filter(({ message }) => message?.source?.kind === 'user')
+  const pending = [...queues['next-turn'], ...steering]
+  return { count: pending.length, lastAt: pending.reduce((last, { at }) => Math.max(last, at), 0) }
 }

@@ -116,8 +116,8 @@ test('不给量比换手率的来源不写这两个键', async () => {
 })
 
 test('雪球 turnover_rate 落到报价实体, 且没有量比字段', async () => {
-  const ctx = { now: () => 1, signal: new AbortController().signal, fetch: async url => url === 'https://xueqiu.com/'
-    ? { headers: { getSetCookie: () => ['xq_a_token=abc; path=/'] } }
+  const ctx = { now: () => 1, signal: new AbortController().signal, fetch: async url => url === 'https://www.xueqiu.com/'
+    ? { ok: true, headers: { getSetCookie: () => ['xq_a_token=abc; path=/'] } }
     : { ok: true, json: async () => ({ data: { items: [{ quote: { symbol: 'SH600519', current: 1464.01, last_close: 1474.84, open: 1470, high: 1470, low: 1456, volume: 1578746, amount: 2309688887, turnover_rate: 0.13, currency: 'CNY', timestamp: 1795661791164 } }] } }) } }
   const quote = (await xueqiu.quotes({ providerInstanceId: 'xq', market: 'XSHG', securities: [makeSecurity('XSHG', '600519', '贵州茅台')] }, ctx)).items[0]
   assert.equal(quote.turnoverRate, 0.13)

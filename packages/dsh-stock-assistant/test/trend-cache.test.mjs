@@ -8,7 +8,7 @@ import { createTrendCache } from '../src/trend-cache.mjs'
 //   Then 缓存被最新一次覆盖, 且只在数据属于当前市场日期时才算可用
 const fakeTable = () => {
   const map = new Map()
-  return { map, get: async key => map.get(key), put: async (key, value) => { map.set(key, value) }, delete: async key => { map.delete(key) } }
+  return { map, get: key => map.get(key), put: async (key, value) => { map.set(key, value) }, delete: async key => { map.delete(key) } }
 }
 // 上海上午 10:00, 当天的分时最后一根在这里
 const MONDAY = Date.parse('2026-11-16T02:00:00Z')
@@ -47,6 +47,17 @@ test('跨日视为没有缓存, 且顺手删掉旧记录', async () => {
   const tomorrow = cacheAt(table, MONDAY + 24 * 60 * 60 * 1000)
   assert.equal(await tomorrow.get(key), null)
   assert.equal(table.map.size, 0, '过期记录不留着占淘汰池')
+})
+
+test('跨日清理旧条目不会删除随后写入的当日缓存', async () => {
+  const table = fakeTable()
+  const yesterday = cacheAt(table, MONDAY)
+  const todayAt = MONDAY + 24 * 60 * 60 * 1000, today = cacheAt(table, todayAt)
+  await yesterday.put(key, { complete: true, candles: candles(MONDAY) })
+  const old = today.get(key)
+  await today.put(key, { complete: true, candles: candles(todayAt) })
+  assert.equal(await old, null)
+  assert.deepEqual((await today.get(key))?.payload.candles, candles(todayAt))
 })
 
 test('空结果与兜底结果都不写缓存', async () => {

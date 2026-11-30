@@ -1,5 +1,6 @@
 // 东财公开行情接口适配器:quotes/catalog/search/kline。非官方端点,无SLA;延迟未知,f124为来源秒级时间戳。
 import { normalizeQuote, makeSecurity, securityId, StockError, MARKET_META, sharesFromLots, zonedUnixSeconds } from '../market-model.mjs'
+import { isUSExchange, marketMatchesUS, US_MARKET_EXCHANGE } from './us-markets.mjs'
 // 官方默认端点表(key 供 instance.endpoints 覆盖, 反代/镜像场景由 ctx.endpoints 提供同名 key)
 const DEFAULT_ENDPOINTS = {
   quotes: 'https://push2.eastmoney.com/api/qt/ulist.np/get',
@@ -11,23 +12,75 @@ const DEFAULT_ENDPOINTS = {
 const endpointOf = (ctx, key) => ctx.endpoints?.[key] || DEFAULT_ENDPOINTS[key]
 // suggest 接口的公开站点参数(不是本插件凭据), 两处调用必须同源
 const SUGGEST_TOKEN = 'D43BF722C8E33BDC906FB84D85E326E8'
-// 沪深市场代码(其余市场的 secid 前缀见 SECID_PREFIX)
-const MARKET = { XSHG: '1', XSHE: '0' }
-// 搜索联想 MktNum→交易所全集(实测: 1/0 沪深, 116 港, 105/106/107 美三大, 176/177/155 日韩英)
-const SEARCH_EXCHANGE = { 1: 'XSHG', 0: 'XSHE', 116: 'XHKG', 105: 'XNAS', 106: 'XNYS', 107: 'XNYS', 176: 'XJPX', 177: 'XKRX', 155: 'XLON' }
+const QUOTE_INDEX_SECID = { 'XHKG:index:HSI': '100.HSI' }
+const EXCHANGE_BY_PREFIX = { 1: 'XSHG', 0: 'XSHE', 116: 'XHKG', ...US_MARKET_EXCHANGE, 176: 'XJPX', 177: 'XKRX', 155: 'XLON' }
 const SECID_PREFIX = { XSHG: '1', XSHE: '0', XHKG: '116', XNAS: '105', XNYS: '106', XJPX: '176', XKRX: '177', XLON: '155' }
-// 美股三大市场号: 105 纳斯达克 / 106 纽约 / 107 美交所。secid 前缀必须精确匹配, 探针期据此逐个试探。
-const US_MKTNUMS = ['105', '106', '107']
-const isUSExchange = exchange => exchange === 'XNAS' || exchange === 'XNYS'
-// 美股 secid 前缀候选序: 搜索缓存 > 交易所静态前缀 > 其余美股市场号。XNYS 实横跨 106 与 107, 静态前缀只取其一。
-// 缓存只加速重复查询, 缺失或过期不改变正确性: 进程重启后 usSymbols 为空, 取报价不得依赖此前的搜索行为。
-const usSecidPrefixes = (security, ctx) => [...new Set([ctx.usSymbols?.get(`US:${security.code}`)?.mktNum, SECID_PREFIX[security.exchange], ...US_MKTNUMS].filter(mktNum => US_MKTNUMS.includes(mktNum)))]
+const US_MKTNUMS = Object.keys(US_MARKET_EXCHANGE)
+// 缓存只加速同交易所查询，未命中时优先用静态前缀。
+function usSecidPrefixes(security, ctx) {
+  const cached = ctx.usSymbols?.get(`US:${security.code}`)?.mktNum
+  return [...new Set([cached, SECID_PREFIX[security.exchange], ...US_MKTNUMS].filter(mktNum => marketMatchesUS(security.exchange, mktNum)).map(String))]
+}
 const secidFor = (security, ctx) => isUSExchange(security.exchange) ? `${usSecidPrefixes(security, ctx)[0]}.${security.code}` : `${SECID_PREFIX[security.exchange]}.${security.code}`
 // klt 周期映射(实测): 日101/周102/月103; trends2 无 klt。
 const KLT = { '1d': 101, '1w': 102, '1M': 103 }
 // 目录 fs 按市场给出; 英股 m:155 含债券与结构性产品, 加 t:1 只取股票; 日韩不支持 t: 细分, 全量即股票
 const LIST_FS = { XSHG: 'm:1+t:2,m:1+t:23', XSHE: 'm:0+t:6,m:0+t:80', XHKG: 'm:116+t:3,m:116+t:4', XNAS: 'm:105+t:1', XNYS: 'm:106+t:1,m:107+t:1', XJPX: 'm:176', XKRX: 'm:177', XLON: 'm:155+t:1' }
-const SYMBOL_PREFIX = { 1: 'XSHG', 0: 'XSHE', 116: 'XHKG', 105: 'XNAS', 106: 'XNYS', 107: 'XNYS', 176: 'XJPX', 177: 'XKRX', 155: 'XLON' }
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const isCount = value => (typeof value === 'number' || typeof value === 'string' && /^\d+$/.test(value)) && Number.isSafeInteger(Number(value)) && Number(value) >= 0
+
+function readDiff(data, label) {
+  const diff = data?.diff
+  if (isObject(data)) {
+    if (Array.isArray(diff)) return diff
+    if (isObject(diff) && Object.keys(diff).every(key => /^(0|[1-9]\d*)$/.test(key))) return Object.values(diff)
+  }
+  throw new StockError('BAD_PAYLOAD', `${label}字段结构异常`, 502)
+}
+
+function validateStatus(body) {
+  if (!isObject(body)) throw new StockError('BAD_PAYLOAD', '来源字段结构异常', 502)
+  if (!Object.hasOwn(body, 'rc')) return
+  const rc = body.rc
+  if (!(typeof rc === 'number' || typeof rc === 'string' && /^-?\d+$/.test(rc)) || !Number.isSafeInteger(Number(rc))) throw new StockError('BAD_PAYLOAD', '来源状态字段异常', 502)
+  if (Number(body.rc) !== 0) throw new StockError('NETWORK', '东财未能处理请求', 502, { retryable: true })
+}
+
+// 搜索仍收录 ETF。未提供 Classify 的来源沿用市场号及代码校验。
+const isSearchInstrument = row => row.Classify == null || row.Classify === '' || typeof row.Classify === 'string' && /^(?:[a-z]*stock|[a-z]*etf[a-z]*|[a-z]*fund)$/i.test(row.Classify.trim())
+function suggestRows(body) {
+  const table = body.QuotationCodeTable
+  if (table === null) return []
+  if (isObject(table)) {
+    if (table.Data === null) return []
+    if (Array.isArray(table.Data)) {
+      const rows = table.Data.filter(row => {
+        if (!isObject(row) || !isCount(row.MktNum) || typeof row.Code !== 'string' || !row.Code.trim() || typeof row.Name !== 'string' || !row.Name.trim()) return false
+        if (row.Classify != null && typeof row.Classify !== 'string') return false
+        const meta = MARKET_META[EXCHANGE_BY_PREFIX[row.MktNum]]
+        return !meta || !isSearchInstrument(row) || meta.codePattern.test(row.Code)
+      })
+      if (!table.Data.length || rows.length) return rows
+    }
+  }
+  throw new StockError('BAD_PAYLOAD', '搜索字段结构异常', 502)
+}
+
+function hasHistory(body, secid, field, label) {
+  const { data } = body
+  if (data === null) return false
+  if (!isObject(data)) throw new StockError('BAD_PAYLOAD', `${label}字段结构异常`, 502)
+  const dot = secid.indexOf('.')
+  const market = secid.slice(0, dot), code = secid.slice(dot + 1)
+  if (Object.hasOwn(data, 'code') && data.code !== code || Object.hasOwn(data, 'market') && String(data.market) !== market) {
+    throw new StockError('BAD_PAYLOAD', `${label}证券身份不匹配`, 502)
+  }
+  const rows = data[field]
+  if (rows === null) return false
+  if (!Array.isArray(rows) || rows.some(row => typeof row !== 'string')) throw new StockError('BAD_PAYLOAD', `${label}字段结构异常`, 502)
+  return rows.length > 0
+}
+const usSymbolOf = (row, at) => ({ mktNum: String(row.MktNum), jys: row.JYS || null, at })
 // 探针代表证券(实测可用的各市场流动性代表),quotes/kline 探针按市场取用。
 const PROBE_SECURITY = { XSHG: '600519', XSHE: '000001', XHKG: '00700', XNAS: 'AAPL', XNYS: 'BABA', XJPX: '7203', XKRX: '005930', XLON: 'SHEL' }
 // klines CSV 前 7 列固定语义(实测 fields2=f51-f57); f53=close 在 f54=high 前为东财原生序。
@@ -57,10 +110,12 @@ async function getJson(ctx, url) {
   }
   if (await challenged(response)) throw new StockError('CHALLENGE', '东财要求人机验证：用浏览器打开 www.eastmoney.com 完成验证后自动恢复', 502)
   if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
-  return response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
+  const body = await response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
+  validateStatus(body)
+  return body
 }
 export const eastmoney = {
-  descriptor: { adapterId: 'eastmoney', capabilities: ['quotes', 'catalog', 'search', 'kline', 'trend'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'], instruments: ['equity'], maxQuoteBatch: 60, credential: 'none', description: '东方财富公开接口：免凭据，八市场目录，行情/K线/分时/搜索，非官方无SLA', endpointKeys: [{ key: 'quotes', label: '行情批量' }, { key: 'list', label: '证券目录' }, { key: 'search', label: '搜索联想' }, { key: 'kline', label: 'K线历史' }, { key: 'trend', label: '分时' }] },
+  descriptor: { adapterId: 'eastmoney', capabilities: ['quotes', 'catalog', 'search', 'kline', 'trend'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'], instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '东方财富公开接口：免凭据，八市场目录，行情/K线/分时/搜索，非官方无SLA', endpointKeys: [{ key: 'quotes', label: '行情批量' }, { key: 'list', label: '证券目录' }, { key: 'search', label: '搜索联想' }, { key: 'kline', label: 'K线历史' }, { key: 'trend', label: '分时' }] },
   async probe(request, ctx) {
     if (request.capability === 'catalog' || request.capability === 'search') {
       // 探针词按市场用代表证券代码(茅台/平安只对沪深有效, 其他市场返回 0 项会误判 denied)。
@@ -87,14 +142,20 @@ export const eastmoney = {
   },
   async quotes(request, ctx) {
     const fields = 'f2,f3,f4,f5,f6,f8,f10,f12,f13,f14,f15,f16,f17,f18,f124'
-    const seen = new Set(), items = []
+    const seen = new Set(), invalidPrices = new Set(), items = []
     // 一次请求取一批 secid;data:null 表示整批 secid 均无效(如整批退市),降级为逐证券缺失。
     const ingest = async symbols => {
       const body = await getJson(ctx, `${endpointOf(ctx, 'quotes')}?secids=${[...symbols.keys()].join(',')}&fields=${fields}&fltt=2&invt=2`)
-      const rows = body?.data?.diff
-      if (!Array.isArray(rows)) return
+      if (body.data === null) return
+      const rows = readDiff(body.data, '报价')
+      let hasIdentity = false
       for (const row of rows) {
-        const security = symbols.get(`${row.f13}.${row.f12}`)
+        const exchange = EXCHANGE_BY_PREFIX[row?.f13]
+        const secid = `${row?.f13}.${row?.f12}`
+        const security = symbols.get(secid)
+        const knownIndex = security && QUOTE_INDEX_SECID[security.id] === secid
+        if (!knownIndex && !(typeof row?.f12 === 'string' && MARKET_META[exchange]?.codePattern.test(row.f12))) continue
+        hasIdentity = true
         if (!security) continue
         if (seen.has(security.id)) throw new StockError('BAD_PAYLOAD', '报价身份冲突', 502)
         seen.add(security.id)
@@ -102,49 +163,54 @@ export const eastmoney = {
         // f8 换手率(百分数原值)、f10 量比在沪深港美同义(实测 116.00700 与 105.AAPL 均可读)
         const quoteAt = Number.isFinite(row.f124) ? new Date(row.f124 * 1000).toISOString() : null
         const currency = MARKET_META[security.exchange]?.currency || 'CNY'
-        items.push(normalizeQuote({
-          securityId: security.id, providerInstanceId: request.providerInstanceId, adapterId: 'eastmoney', providerSymbol: `${row.f13}.${row.f12}`,
+        const quote = normalizeQuote({
+          securityId: security.id, providerInstanceId: request.providerInstanceId, adapterId: 'eastmoney', providerSymbol: secid,
           last: num(row.f2), previousClose: num(row.f18), open: num(row.f17), high: num(row.f15), low: num(row.f16),
           volume: sharesFromLots(num(row.f5), security.exchange), volumeUnit: 'share', amount: num(row.f6), amountUnit: currency,
           turnoverRate: rate(row.f8), volumeRatio: rate(row.f10),
           quoteAt, timestampKind: 'trade',
           receivedAt: ctx.now(), delayKind: 'unknown', delaySeconds: null, securityState: 'unknown',
-        }))
+        })
+        if (quote.last === null && row.f2 !== '-') invalidPrices.add(security.id)
+        else items.push(quote)
       }
+      if (rows.length && !hasIdentity) throw new StockError('BAD_PAYLOAD', '报价没有可校验的证券身份', 502)
     }
-    await ingest(new Map(request.securities.map(s => [secidFor(s, ctx), s])))
-    // 美股前缀兜底: 静态前缀只对应一个市场号,而交易所归属未必精确(实测 NYSE 的票分属 106/107)。
-    // 只对首轮落空的美股补齐剩余候选,一次批量发完,不逐证券重试。
+    await ingest(new Map(request.securities.map(s => [QUOTE_INDEX_SECID[s.id] ?? secidFor(s, ctx), s])))
+    // 只对首轮落空的证券补齐同交易所候选，一次批量发完。
     const orphanUS = request.securities.filter(s => !seen.has(s.id) && isUSExchange(s.exchange))
     const altSymbols = new Map()
     for (const security of orphanUS) for (const mktNum of usSecidPrefixes(security, ctx).slice(1)) altSymbols.set(`${mktNum}.${security.code}`, security)
     if (altSymbols.size) await ingest(altSymbols)
-    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: request.securities.filter(s => !seen.has(s.id)).map(s => ({ securityId: s.id, code: 'NO_DATA', message: '来源未返回此证券报价' })) }
+    if (!items.length && invalidPrices.size) throw new StockError('BAD_PAYLOAD', '报价价格字段异常', 502)
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: request.securities.filter(s => !seen.has(s.id) || invalidPrices.has(s.id)).map(s => ({ securityId: s.id, code: 'NO_DATA', message: '来源未返回此证券报价' })) }
   },
   async catalog(request, ctx) {
     const items = [], seen = new Set()
     const PAGE_SIZE = 100, MAX_PAGES = 50
     // 探针只拉一页: executor 单请求 8 秒预算内完成, 全量翻页是同步通道的职责
     const pages = request.probe ? 1 : MAX_PAGES
-    let page = 1, complete = true
-    while (page <= pages) {
+    let complete = false, total, hasDrift = false
+    for (let page = 1; page <= pages; page++) {
+      if (page > 1) await ctx.pauseForNextPage(0)
       const url = `${endpointOf(ctx, 'list')}?pn=${page}&pz=${PAGE_SIZE}&po=1&np=1&fltt=2&invt=2&fid=f12&fs=${LIST_FS[request.market]}&fields=f12,f13,f14`
       const body = await getJson(ctx, url)
-      const diff = body?.data?.diff
-      if (!Array.isArray(diff)) throw new StockError('BAD_PAYLOAD', '目录字段结构异常', 502)
-      const total = Number(body.data.total)
-      if (!Number.isFinite(total)) throw new StockError('BAD_PAYLOAD', '目录总数缺失', 502)
+      if (body.data === null) break
+      if (!isCount(body.data?.total)) throw new StockError('BAD_PAYLOAD', '目录总数异常', 502)
+      const reportedTotal = Number(body.data.total)
+      const diff = reportedTotal === 0 && body.data.diff === null ? [] : readDiff(body.data, '目录')
+      if (total !== undefined && total !== reportedTotal) hasDrift = true
+      total = Math.max(total ?? reportedTotal, reportedTotal)
       for (const row of diff) {
-        const exchange = SYMBOL_PREFIX[row.f13]
-        if (exchange !== request.market || typeof row.f12 !== 'string' || !MARKET_META[request.market].codePattern.test(row.f12) || typeof row.f14 !== 'string' || !row.f14) continue
+        const exchange = EXCHANGE_BY_PREFIX[row?.f13]
+        if (exchange !== request.market || typeof row.f12 !== 'string' || !MARKET_META[request.market].codePattern.test(row.f12) || typeof row.f14 !== 'string' || !row.f14.trim()) continue
         const id = securityId(exchange, row.f12)
         if (seen.has(id)) throw new StockError('BAD_PAYLOAD', '目录身份冲突', 502)
         seen.add(id)
         items.push(makeSecurity(exchange, row.f12, row.f14, { cnspell: '', catalogSource: request.providerInstanceId }))
       }
-      if (total > MAX_PAGES * PAGE_SIZE) complete = false
-      if (page * PAGE_SIZE >= total || diff.length === 0) break
-      page++
+      if (items.length === total && !hasDrift) complete = true
+      if (items.length >= total || diff.length === 0) break
     }
     return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], complete }
   },
@@ -153,16 +219,13 @@ export const eastmoney = {
     const count = request.market ? Math.min(20, request.limit || 10) : Math.min(50, (request.limit || 10) * 3)
     const url = `${endpointOf(ctx, 'search')}?input=${encodeURIComponent(request.q)}&type=14&token=${SUGGEST_TOKEN}&count=${count}`
     const body = await getJson(ctx, url)
-    const rows = body?.QuotationCodeTable?.Data
-    if (!Array.isArray(rows)) return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items: [], errors: [] }
     const items = []
-    for (const row of rows) {
-      const exchange = SEARCH_EXCHANGE[row.MktNum]
-      if (!exchange || (request.market && exchange !== request.market)) continue
-      // 美股候选写 usSymbols(代码→MktNum/JYS), kline 美股动态归属与腾讯 suffix 唯一数据来源
-      if (isUSExchange(exchange) && ctx.usSymbols && US_MKTNUMS.includes(String(row.MktNum))) ctx.usSymbols.set(`US:${row.Code}`, { mktNum: row.MktNum, jys: row.JYS || null, at: ctx.now() })
+    for (const row of suggestRows(body)) {
+      const exchange = EXCHANGE_BY_PREFIX[row?.MktNum]
       const meta = MARKET_META[exchange]
-      if (!meta || !meta.codePattern.test(row.Code)) continue
+      if (!meta || (request.market && exchange !== request.market) || !isSearchInstrument(row)) continue
+      if (typeof row.Code !== 'string' || !meta.codePattern.test(row.Code) || typeof row.Name !== 'string' || !row.Name.trim()) continue
+      if (isUSExchange(exchange)) ctx.usSymbols?.set(`US:${row.Code}`, usSymbolOf(row, ctx.now()))
       items.push(makeSecurity(exchange, row.Code, row.Name, { cnspell: typeof row.PinYin === 'string' ? row.PinYin.toLowerCase() : '', catalogSource: request.providerInstanceId }))
     }
     return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [] }
@@ -171,32 +234,34 @@ export const eastmoney = {
   secidOf(request, ctx) {
     return secidFor({ exchange: request.market, code: request.code }, ctx)
   },
-  // 美股默认前缀猜错时经搜索联想解析真实 MktNum, 重试一次并缓存映射; K线与分时共用同一条兜底
-  async withUsFallback(request, ctx, buildUrl, hasData, label) {
-    let body = await getJson(ctx, buildUrl(this.secidOf(request, ctx)))
-    if (hasData(body)) return body
+  // 默认前缀没有数据时，只允许搜索证明的同市场候选重试一次。
+  async withUsFallback(request, ctx, buildUrl, field, label) {
+    const secid = this.secidOf(request, ctx)
+    let body = await getJson(ctx, buildUrl(secid))
+    if (hasHistory(body, secid, field, label)) return body
     if (!isUSExchange(request.market)) throw new StockError('NO_DATA', `来源未返回此证券${label}`, 422)
     const resolved = await this.resolveUsSecid(request, ctx)
-    if (!resolved) throw new StockError('NO_DATA', `来源未返回此证券${label}`, 422)
+    const alternate = resolved && `${resolved.mktNum}.${request.code}`
+    if (!alternate || alternate === secid) throw new StockError('NO_DATA', `来源未返回此证券${label}`, 422)
+    body = await getJson(ctx, buildUrl(alternate))
+    if (!hasHistory(body, alternate, field, label)) throw new StockError('NO_DATA', `来源未返回此证券${label}`, 422)
     ctx.usSymbols?.set(`US:${request.code}`, resolved)
-    body = await getJson(ctx, buildUrl(`${resolved.mktNum}.${request.code}`))
-    if (!hasData(body)) throw new StockError('NO_DATA', `来源未返回此证券${label}`, 422)
     return body
   },
   async kline(request, ctx) {
     const klt = KLT[request.period]
     if (!klt) throw new StockError('INVALID_PARAM', '东财 K 线只支持日/周/月，分时请走分时能力', 400)
-    const body = await this.withUsFallback(request, ctx, secid => `${endpointOf(ctx, 'kline')}?secid=${secid}&fields1=f1,f2,f3&fields2=${KLINE_FIELDS}&klt=${klt}&fqt=1&end=20500101&lmt=${request.limit}`, body => !!body?.data?.klines, 'K线')
+    const body = await this.withUsFallback(request, ctx, secid => `${endpointOf(ctx, 'kline')}?secid=${secid}&fields1=f1,f2,f3&fields2=${KLINE_FIELDS}&klt=${klt}&fqt=1&end=20500101&lmt=${request.limit}`, 'klines', 'K线')
     return buildKlineResponse(request, body.data, ctx)
   },
   async resolveUsSecid(request, ctx) {
     const url = `${endpointOf(ctx, 'search')}?input=${encodeURIComponent(request.code)}&type=14&token=${SUGGEST_TOKEN}&count=5`
     const body = await getJson(ctx, url)
-    const row = body?.QuotationCodeTable?.Data?.find(r => r.Code === request.code && /^10[567]$/.test(r.MktNum || ''))
-    return row ? { mktNum: row.MktNum, jys: row.JYS || null, at: ctx.now() } : null
+    const row = suggestRows(body).find(r => r?.Code === request.code && marketMatchesUS(request.market, r.MktNum) && isSearchInstrument(r))
+    return row ? usSymbolOf(row, ctx.now()) : null
   },
   async trend(request, ctx) {
-    const body = await this.withUsFallback(request, ctx, secid => `${endpointOf(ctx, 'trend')}?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=${TREND_FIELDS}&iscr=0&ndays=1`, body => !!body?.data?.trends, '分时')
+    const body = await this.withUsFallback(request, ctx, secid => `${endpointOf(ctx, 'trend')}?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=${TREND_FIELDS}&iscr=0&ndays=1`, 'trends', '分时')
     // 东财分时的时间戳一律按北京时间给出(八市场实测: 日股 08:00 对应东京 09:00 开盘, 英股 16:00 对应伦敦 08:00),
     // 不是市场本地时间; 之前按市场时区解释, 日韩英的横轴整体偏了几小时。
     const candles = body.data.trends.map(row => {

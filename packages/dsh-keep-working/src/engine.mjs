@@ -12,14 +12,12 @@ import {
   tailAssistantText,
   turnInitiator,
 } from './closure.mjs'
+import { isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
 import { REJECTED_BLOCK_CODE, rearmGoal } from './goal.mjs'
 import { pendingInbox, QUEUED_RESUME_TEXT } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
-
-/** 宿主重启或账号态变化产生的取消原因;这些值得在重启/重新登录后补一次。 */
-const RESTART_CANCEL_CAUSES = new Set(['disposed', 'legacy', 'hook'])
 
 /**
  * 会停住 agent 的回合终态。
@@ -38,6 +36,9 @@ const OFFLINE_RELEASE_ATTEMPTS = 20
 /** 拿不到 live agent 时的重试节奏;关标签页的窗口通常几秒内就恢复。 */
 const AGENT_RETRY_ATTEMPTS = 10
 const AGENT_RETRY_MS = 30_000
+
+/** 等待会话空闲的接回间隔下限,与普通恢复冷却分离。 */
+const GOAL_BUSY_RETRY_MIN_MS = 1_000
 
 /** 会话事件读取失败的退避;读不到事件时判定作废,重试才能补上。 */
 const OBSERVE_RETRY_MS = [2_000, 10_000, 30_000]
@@ -83,12 +84,19 @@ export function createEngine({
     return state
   }
 
-  // 闲置状态回收:有 pending/pendingTimer/在途观察的会话保留,避免把在途恢复清掉
+  const hasRecovery = (state) => state.pending !== undefined || state.pendingTimer !== undefined || state.busy > 0 || state.goalRetryTimer !== undefined
+
+  function ownsRecovery(sessionId) {
+    const state = states.get(sessionId)
+    return state !== undefined && hasRecovery(state)
+  }
+
+  // 不回收在途恢复。
   const pruneStates = () => {
     if (states.size <= MAX_SESSION_STATES) return
     for (const [sessionId, state] of states) {
       if (states.size <= MAX_SESSION_STATES) break
-      if (state.pending !== undefined || state.pendingTimer !== undefined || state.goalRetryTimer !== undefined || state.busy > 0) continue
+      if (hasRecovery(state)) continue
       states.delete(sessionId)
     }
   }
@@ -124,6 +132,14 @@ export function createEngine({
     if (state.pending === undefined) return
     state.pending = undefined
     log(`取消待发送(${why})`)
+  }
+
+  /** 撤销冷却中的目标接回:人已停手,定时器到点再武装就是抢方向。 */
+  function cancelGoalRetry(state, why) {
+    if (state.goalRetryTimer === undefined) return
+    timers.clearTimeout(state.goalRetryTimer.timer)
+    state.goalRetryTimer = undefined
+    log(`取消目标接回(${why})`)
   }
 
   function rememberSent(state, messageId) {
@@ -193,7 +209,7 @@ export function createEngine({
       case 'interrupted':
         return { reason: 'interrupted', text: config.continueTextInterrupted }
       case 'aborted': {
-        if (!RESTART_CANCEL_CAUSES.has(reason.reason?.kind)) return undefined
+        if (!isHostCancel(reason)) return undefined
         return { reason: 'interrupted', text: config.continueTextInterrupted }
       }
       // blocked 不是模型的结案声明,而是宿主 pre-step 被拒(维护闸门、目标预约竞争):
@@ -221,15 +237,14 @@ export function createEngine({
     if (reason.kind === 'completed') return decision
     const recoverable =
       QUEUE_RECOVERY_KINDS.has(reason.kind) ||
-      // 取消(含用户点停止)时宿主保留队列,取消前排着的输入没人 claim
-      reason.kind === 'aborted'
+      // 只有宿主级取消(重启、账号态失效)才算中断;用户点停止保留队列等自己处理
+      isHostCancel(reason)
     if (!recoverable) return decision
     if (pendingInbox(events).count === 0) return decision
     return {
       reason: 'queued',
       text: QUEUED_RESUME_TEXT,
       queued: true,
-      ...(decision?.goalDriven === true ? { goalDriven: true } : {}),
     }
   }
 
@@ -240,10 +255,15 @@ export function createEngine({
    * 稍后重试就能投出去,直接放弃等于把这次恢复永久抹掉。
    */
   function fire(session, state, decision, attempt = 0) {
-    if (disposed || config.paused) return
+    if (state.pending !== decision) return
+    if (disposed || config.paused || isSessionArchived(session.id)) {
+      state.pending = undefined
+      return
+    }
     const agent = ctx.agents.get(session.id)
     if (agent === undefined) {
       if (attempt >= AGENT_RETRY_ATTEMPTS) {
+        state.pending = undefined
         log(`${session.id}: 无 live agent,重试 ${attempt} 次后放弃本次恢复`)
         return
       }
@@ -254,6 +274,7 @@ export function createEngine({
       }, AGENT_RETRY_MS)
       return
     }
+    state.pending = undefined
     const message = createUserMessage({
       content: [{ type: 'text', text: decision.text }],
       source: { kind: 'user' },
@@ -282,7 +303,6 @@ export function createEngine({
     // 探测在途期间 pending 仍是令牌:新回合或卸载清掉后,迟到的结果必须作废
     if (state.pending !== decision) return
     if (!config.pauseWhenOffline || probe === undefined) {
-      state.pending = undefined
       fire(session, state, decision)
       return
     }
@@ -297,7 +317,6 @@ export function createEngine({
           state.offlineRetries += 1
           if (state.offlineRetries >= OFFLINE_RELEASE_ATTEMPTS) {
             state.offlineRetries = 0
-            state.pending = undefined
             log(`${session.id}: 连续离线已达 ${OFFLINE_RELEASE_ATTEMPTS} 次探测,放行一次恢复`)
             fire(session, state, decision)
             return
@@ -310,13 +329,11 @@ export function createEngine({
           return
         }
         state.offlineRetries = 0
-        state.pending = undefined
         fire(session, state, decision)
       },
       () => {
         if (state.pending !== decision) return
         state.offlineRetries = 0
-        state.pending = undefined
         fire(session, state, decision)
       },
     )
@@ -356,12 +373,7 @@ export function createEngine({
         return
       case 'turn/end':
         state.version += 1
-        state.busy += 1
-        return handleTurnEnd(session, state, event, state.version)
-          .catch((error) => {
-            log(`${session.id}: 回合判定失败 ${error instanceof Error ? error.message : String(error)}`)
-          })
-          .finally(() => { state.busy -= 1 })
+        return observeTurnEnd(session, state, event, state.version)
       default:
         return
     }
@@ -386,29 +398,42 @@ export function createEngine({
   }
 
   /** 冷却到点再接一次:回落消息所在回合可能正常结束,不会再产生 blocked 事件。 */
-  function scheduleGoalRetry(session, state, delayMs) {
-    if (state.goalRetryTimer !== undefined) return
-    state.goalRetryTimer = timers.setTimeout(() => {
+  function scheduleGoalRetry(session, state, goalId, decision, delayMs) {
+    const existing = state.goalRetryTimer
+    if (existing !== undefined && existing.goalId === goalId) {
+      existing.decision = decision
+      return
+    }
+    cancelGoalRetry(state, '目标已更换')
+    const retry = { goalId, decision, timer: undefined }
+    retry.timer = timers.setTimeout(() => {
       state.goalRetryTimer = undefined
-      retryBlockedGoal(session, state)
+      retryBlockedGoal(session, state, retry)
     }, Math.max(0, delayMs))
+    state.goalRetryTimer = retry
   }
 
-  function retryBlockedGoal(session, state) {
+  function retryBlockedGoal(session, state, { goalId, decision }) {
     if (disposed || config.paused || isSubagent(session)) return
     if (isSessionArchived(session.id)) return
     const goals = ctx.get('goals')
     if (goals === undefined) return
     const agent = ctx.agents.get(session.id)
     if (agent === undefined) return
+    // 回合在跑说明已有驱动方:推迟到下次冷却,不在别人的回合里改目标态
+    if (agent.status === 'running') {
+      scheduleGoalRetry(session, state, goalId, decision, Math.max(GOAL_BUSY_RETRY_MIN_MS, config.cooldownMs))
+      return
+    }
     let view
     try {
       view = goals.get(agent)
     } catch {
       return
     }
-    if (view?.phase !== 'blocked' || view.blockedReason?.code !== REJECTED_BLOCK_CODE) return
-    if (!rearmGoal(ctx, agent, config)) return
+    if (view?.phase !== 'blocked' || view.id !== goalId || view.blockedReason?.code !== REJECTED_BLOCK_CODE) return
+    if (!rearmGoal(ctx, agent, config, view)) return
+    if (state.pending === decision) cancelPending(state, '已交回 goal 驱动')
     state.lastGoalResumeAt = now()
     state.consecutive = 0
     log(`${session.id}: 冷却结束,已交回 goal 驱动`)
@@ -418,7 +443,7 @@ export function createEngine({
    * blocked 回合的目标接回:目标仍归 driver 或人已暂停时不补消息,能接回就接回,
    * 接不回按普通中断补消息(冷却与异常都不能把会话留在无人驱动的状态)。
    */
-  function handBackToGoal(session, state) {
+  function handBackToGoal(session, state, decision) {
     if (disposed || config.paused) return false
     if (isSubagent(session)) return true
     if (isSessionArchived(session.id)) {
@@ -454,26 +479,39 @@ export function createEngine({
     const elapsed = Math.max(0, now() - state.lastGoalResumeAt)
     if (state.lastGoalResumeAt !== 0 && elapsed < config.cooldownMs) {
       log(`${session.id}: 目标接回冷却中,先补中断消息`)
-      scheduleGoalRetry(session, state, config.cooldownMs - elapsed)
+      scheduleGoalRetry(session, state, view.id, decision, config.cooldownMs - elapsed)
       return false
     }
-    if (!rearmGoal(ctx, agent, config)) {
+    if (!rearmGoal(ctx, agent, config, view)) {
       log(`${session.id}: 目标接回失败,改按普通中断补消息`)
       return false
     }
-    if (state.goalRetryTimer !== undefined) {
-      timers.clearTimeout(state.goalRetryTimer)
-      state.goalRetryTimer = undefined
-    }
+    cancelGoalRetry(state, '已交回 goal 驱动')
     state.lastGoalResumeAt = now()
     state.consecutive = 0
     log(`${session.id}: 已交回 goal 驱动`)
     return true
   }
 
-  async function handleTurnEnd(session, state, event, version, attempt = 0) {
+  async function observeTurnEnd(session, state, event, version, attempt = 0) {
+    state.busy += 1
+    try {
+      await handleTurnEnd(session, state, event, version, attempt)
+    } catch (error) {
+      log(`${session.id}: 回合判定失败 ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      state.busy -= 1
+    }
+  }
+
+  async function handleTurnEnd(session, state, event, version, attempt) {
+    const current = () => !disposed && !config.paused && state.version === version
+    if (!current()) return
     const turn = event.data?.turn
+    const reason = event.data?.reason ?? {}
     cancelPending(state, '回合结束')
+    // 用户中断是人的决定:冷却中的目标接回同样作废,不能在人停手后再把目标拉起来
+    if (reason.kind === 'aborted' && !isHostCancel(reason)) cancelGoalRetry(state, '用户中断')
     let events
     try {
       events = await observeEvents(session.id)
@@ -481,15 +519,15 @@ export function createEngine({
       log(`${session.id}: 读取会话事件失败 ${error instanceof Error ? error.message : String(error)}`)
       // 读取失败按未裁决处理:这是本回合最后一次判定机会,丢弃就再也没有事件来补
       const delay = OBSERVE_RETRY_MS[attempt]
-      if (disposed || delay === undefined || state.version !== version) return
+      if (delay === undefined || !current()) return
       state.pendingTimer = timers.setTimeout(() => {
         state.pendingTimer = undefined
-        void handleTurnEnd(session, state, event, version, attempt + 1)
+        void observeTurnEnd(session, state, event, version, attempt + 1)
       }, delay)
       return
     }
     // 观察是异步的:期间来了新的回合事件,本次判定整体作废
-    if (disposed || events === undefined || state.version !== version) return
+    if (events === undefined || !current()) return
     // 真人一开口就恢复额度:封顶不能把活人挡在外面。
     // 判定按消息 id 排除本插件自投递的消息;只要回合内出现过真人消息就算,
     // 因为插件插队的「继续」可能排在回合最前面,真人指令跟在后面。
@@ -507,7 +545,7 @@ export function createEngine({
       return
     }
     if (decision === undefined) return
-    if (decision.goalDriven === true && handBackToGoal(session, state)) return
+    if (decision.goalDriven === true && handBackToGoal(session, state, decision)) return
     schedule(session, state, decision)
   }
 
@@ -521,15 +559,22 @@ export function createEngine({
     disposed = true
     for (const state of states.values()) {
       cancelPending(state, '插件卸载')
-      if (state.goalRetryTimer !== undefined) {
-        timers.clearTimeout(state.goalRetryTimer)
-        state.goalRetryTimer = undefined
-      }
+      cancelGoalRetry(state, '插件卸载')
     }
     states.clear()
     unregister?.()
     unregister = undefined
   }
 
-  return { attach, dispose, onSessionEvent, stateCount: () => states.size }
+  function updateConfig(nextConfig) {
+    config = nextConfig
+    if (!config.paused) return
+    for (const state of states.values()) {
+      state.version += 1
+      cancelPending(state, '插件已暂停')
+      cancelGoalRetry(state, '插件已暂停')
+    }
+  }
+
+  return { attach, dispose, updateConfig, onSessionEvent, ownsRecovery, stateCount: () => states.size }
 }
