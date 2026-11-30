@@ -125,6 +125,22 @@ export function humanInitiatedTurn(events, turn, excludeIds) {
   return leadingHumanMessage(events, turn, excludeIds) !== undefined
 }
 
+/**
+ * 回合内是否出现过真人消息(不限于发起者)。
+ *
+ * 只看发起者会漏掉:插件插队的「继续」排在回合最前面,真人随后在同一回合补的
+ * 指令在后面,连续计数因此不清零,提前撞上上限后彻底沉默。
+ */
+export function humanJoinedTurn(events, turn, excludeIds) {
+  for (const event of turnSlice(events, turn)) {
+    if (event?.type !== 'user/message') continue
+    if (event.data?.source?.kind !== 'user') continue
+    if (excludeIds?.has?.(event.data?.id) === true) continue
+    return true
+  }
+  return false
+}
+
 const isFileWrite = (event) => event?.type === 'tool/call' && FILE_WRITE_TOOLS.has(event.data?.name)
 
 /** 只读子命令:编辑器工具的 view 不改文件,不该逼出交付。 */
@@ -153,6 +169,19 @@ function effectiveWrites(slice) {
   return slice
     .filter(isFileWrite)
     .filter((call) => !failed.has(call.data?.callId) && !isReadOnlyCall(call))
+}
+
+/**
+ * 回合是否显式声明结案。
+ *
+ * 只认最后一条 assistant 消息的末行标记:present 是"这一步交付过文件",不是
+ * "任务走完了";早先 step 写过标记、之后又继续调用工具,说明模型自己也没把它
+ * 当终点。失败类终态(报错、截断、宿主拒绝)的回合是被打断的,交付物不能证明
+ * 过程完整,只有模型最后写下的 TASK_DONE / TASK_BLOCKED 才算声明。
+ */
+export function declaredClosure(events, turn) {
+  const text = tailAssistantText(events, turn)
+  return text.trim() !== '' && matchMarker(text) !== null
 }
 
 /**

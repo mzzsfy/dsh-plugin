@@ -88,10 +88,12 @@ function tailVerdict(events, nowTime, config, inbox = pendingInbox(events)) {
   // 有排队消息必须唤醒;结案标记不能让消息永远留在 durable inbox
   if (inbox.count > 0) return 'resume:queued'
   const turn = openTurn ? lastStart.data.turn : lastEnd.data.turn
-  // 中断类回合不认 done/present:宿主可能杀在工具中途,标记不能证明过程完整
+  // 被宿主打断的回合不认任何结案凭据:可能杀在工具中途,标记与交付都不能证明过程完整
   const interruptedLike =
     openTurn || reason.kind === 'interrupted' || (reason.kind === 'aborted' && RESTART_CANCEL_CAUSES.has(reason.reason?.kind))
-  if (!interruptedLike && turn !== undefined && (lastMessageClosed(events, turn) || recentPresent(events, turn))) {
+  // present 只对正常结束的回合算结案:失败回合的交付是中途交付,过程没走完
+  const presented = reason.kind === 'completed' && recentPresent(events, turn)
+  if (!interruptedLike && turn !== undefined && (lastMessageClosed(events, turn) || presented)) {
     return 'skip:已结案'
   }
   if (openTurn) return 'resume:interrupted'

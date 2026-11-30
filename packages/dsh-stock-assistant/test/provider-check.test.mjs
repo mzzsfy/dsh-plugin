@@ -95,21 +95,35 @@ test('保存配置时引用过期的检查标识也不拦人', async () => {
 
 test('到点会打断在途探针, 记未执行而不是不可用', { timeout: 10000 }, async () => {
   // 探针卡在上游时预算必须能截断它: 到点的探针是"没验过", 报不可用会让客户端把好路由剪掉。
-  // 这里只把预算的截止定时器提前, 上游超时仍走真实延时, 保证先到的是检查截止
+  // 顺序完全由测试构造: 截止定时器不自动触发(事件循环饥饿时 0ms 定时器可能迟到,
+  // armTimeout 的 8s 上游超时会反过来先赢), 测试确认探针在途后手动触发它 —— 触发即
+  // limiter.abort, 经 executor 的 untilAbort 立即打断挂起的探针, skipped 是唯一结果;
+  // 上游超时定时器同样挂在注入面且永不自动触发, 不与任何真实时钟赛跑
   const patched = []
+  let fireDeadline = null
   const timers = {
-    setTimeout: (fn, ms) => { const shorten = ms === 9000; if (shorten) patched.push(ms); const handle = setTimeout(fn, shorten ? 0 : ms); return handle },
-    clearTimeout: handle => clearTimeout(handle),
+    setTimeout: (fn, ms) => {
+      if (ms === 9000) { patched.push(ms); fireDeadline = fn; return { ref: () => {}, unref: () => {} } }
+      // 上游超时等其余定时器一律不自动触发: 本用例不测上游超时, 挂起即可, 免得
+      // 用例结束后仍有 ref 定时器拖住事件循环
+      return { ref: () => {}, unref: () => {} }
+    },
+    clearTimeout: () => {},
   }
-  const adapter = probeAdapter('fake', { probe: () => new Promise(resolve => setTimeout(() => resolve({ status: 'ready', capability: 'quotes' }), 100)) })
+  let probeArrived
+  const probeEntered = new Promise(resolve => { probeArrived = resolve })
+  const adapter = probeAdapter('fake', { probe: () => { probeArrived(); return new Promise(() => {}) } })
   const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], timers })
   const input = { providers: [instance('a', 'fake')], routes: [routeOf('r', 'a')], capabilities: ['quotes'] }
   // 预算 11 秒, 自查截止早 2 秒
   assert.equal(app.providerCheckTimeoutMs(input) - 2 * 1000, 9000)
-  const checked = await app.providerCheck(input)
+  const pending = app.providerCheck(input)
+  await probeEntered
+  assert.deepEqual(patched, [9000], '确实命中截止定时器')
+  fireDeadline()
+  const checked = await pending
   assert.deepEqual(checked.checks.map(c => c.status), ['skipped'], '到点的探针记未执行')
   assert.equal(checked.checks[0].error.code, 'CHECK_DEADLINE')
   assert.equal(checked.partial, true)
-  assert.deepEqual(patched, [9000], '确实命中截止定时器')
   await app.close()
 })

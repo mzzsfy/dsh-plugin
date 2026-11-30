@@ -80,7 +80,7 @@ function createFakeTimers(clock) {
   }
 }
 
-function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [] } = {}) {
+function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable } = {}) {
   let time = START_TIME
   const events = []
   const sent = []
@@ -105,7 +105,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   }
   const ctx = {
     agents: {
-      get: (id) => (id === 's1' ? agent : undefined),
+      get: (id) => (id === 's1' && (isAgentAvailable?.() ?? true) ? agent : undefined),
       list: () => [agent],
     },
     logger: { info() {}, warn() {} },
@@ -135,13 +135,13 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   }
   // 插件 followup 启动的回合,首条 user/message 就是它投递的那条;
   // 夹具按真实事件序复用它,human=true 才模拟真人新回合
-  const runTurn = async (seq, turn, text = '没结案', { human = false } = {}) => {
+  const runTurn = async (seq, turn, text = '没结案', { human = false, flush = true } = {}) => {
     await emit(turnStart(seq, turn))
     const lastId = sent.at(-1)?.id
     await emit(userMessage(seq + 1, 'user', human || lastId === undefined ? `m-${seq + 1}` : lastId))
     await emit(assistant(seq + 2, turn, text))
     await emit(turnEnd(seq + 3, turn, { kind: 'completed' }))
-    timers.flush()
+    if (flush) timers.flush()
   }
   return {
     engine,
@@ -287,46 +287,55 @@ test('S3b 旧格式子会话(parentSession + delegationDepth):不发送;普通 f
   assert.ok(fork.timers.count() > 0, 'depth 0 是普通 fork,不得按子会话跳过')
 })
 
-test('S4 连续上限:达到 maxConsecutive 后不再发送', async () => {
-  const h = createHarness({ config: { maxConsecutive: 2 } })
+test('S4 超过快重试额度后转低频:长任务不会停到真人回来', async () => {
+  const h = createHarness({ config: { maxConsecutive: 2, backoffMaxMs: 300_000 } })
   // 回合号必须逐轮递增:turnSlice 按首个匹配回合切片,复用 id 会读到上一轮事件
   await h.runTurn(0, 1)
   assert.equal(h.sent.length, 1)
   h.advanceTo(h.now() + 60_000)
   await h.runTurn(10, 2)
   assert.equal(h.sent.length, 2)
-  h.advanceTo(h.now() + 600_000)
-  await h.runTurn(20, 3)
+  h.advanceTo(h.now() + 60_000)
+  await h.runTurn(20, 3, '没结案', { flush: false })
   assert.equal(h.sent.length, 2)
+  assert.equal(h.timers.nextAt() - h.now(), 300_000 - 60_000, '超出额度后按退避上界安排低频恢复')
+  h.timers.flush()
+  assert.equal(h.sent.length, 3, '低频仍要发送,连续失败不等于放弃任务')
 })
 
-test('S4b 正常结案清零连续计数:封顶后仍可再次恢复', async () => {
-  const h = createHarness({ config: { maxConsecutive: 2 } })
-  const run = (seq, turn, text = '没结案') => h.runTurn(seq, turn, text)
+test('S4b 正常结案清零连续计数:低频之后回到快重试', async () => {
+  const h = createHarness({ config: { maxConsecutive: 2, backoffMaxMs: 300_000 } })
+  const run = (seq, turn, text = '没结案', options) => h.runTurn(seq, turn, text, options)
   await run(0, 1)
   h.advanceTo(h.now() + 60_000)
   await run(10, 2)
   assert.equal(h.sent.length, 2)
   h.advanceTo(h.now() + 600_000)
   await run(20, 3)
-  assert.equal(h.sent.length, 2, '达到上限后不再发送')
+  assert.equal(h.sent.length, 3, '超过额度后低频发送')
   await run(30, 4, '结论\nTASK_DONE')
-  assert.equal(h.sent.length, 2, '结案本身不发送')
+  assert.equal(h.sent.length, 3, '结案本身不发送')
   h.advanceTo(h.now() + 600_000)
-  await run(40, 5)
-  assert.equal(h.sent.length, 3, '结案已清零计数,下一轮重新获得额度')
+  await run(40, 5, '没结案', { flush: false })
+  assert.equal(h.timers.nextAt() - h.now(), 3_000, '结案已清零计数,下一轮回到宽限期节奏')
+  h.timers.flush()
+  assert.equal(h.sent.length, 4)
 })
 
 test('S4c 封顶后用户重新发起回合:额度恢复', async () => {
-  const h = createHarness({ config: { maxConsecutive: 1 } })
+  const h = createHarness({ config: { maxConsecutive: 1, backoffMaxMs: 300_000 } })
   await h.runTurn(0, 1)
   assert.equal(h.sent.length, 1)
   h.advanceTo(h.now() + 60_000)
-  await h.runTurn(10, 2)
-  assert.equal(h.sent.length, 1, '插件自己 followup 启动的回合不得重置')
-  // 封顶后用户手动开新回合:没有待消费的插件回合,视为接管
-  await h.runTurn(20, 3, '没结案', { human: true })
-  assert.equal(h.sent.length, 2, '用户接管后恢复一次额度')
+  await h.runTurn(10, 2, '没结案', { flush: false })
+  assert.equal(h.timers.nextAt() - h.now(), 300_000 - 60_000, '插件自己 followup 的回合不进快重试额度')
+  h.timers.flush()
+  assert.equal(h.sent.length, 2)
+  // 真人接管:回到快重试节奏
+  await h.runTurn(20, 3, '没结案', { human: true, flush: false })
+  assert.equal(h.timers.nextAt() - h.now(), 3_000, '用户接管后恢复一次快重试额度')
+  h.timers.flush()
+  assert.equal(h.sent.length, 3)
 })
 
 test('S4d 自投递回合未真正开始:用户回合仍恢复额度', async () => {
@@ -413,11 +422,22 @@ test('S6 可重试错误:发送继续文案', async () => {
   assert.match(textOf(h.sent[0]), /结果未知/)
 })
 
-test('S6b 可重试错误但已 present:不发送', async () => {
+test('S6b 可重试错误但已 present:仍发送', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(presented(2, TURN))
+  await h.emit(turnEnd(3, TURN, { kind: 'error', error: { code: 'UPSTREAM', message: 'bad gateway', status: 502 } }))
+  h.timers.flush()
+  assert.equal(h.sent.length, 1, 'present 只是中途交付,不是被打断回合的结案凭据')
+  assert.match(textOf(h.sent[0]), /结果未知/)
+})
+
+test('S6b2 错误回合末行 TASK_DONE:视为模型显式结案,不发送', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(assistant(2, TURN, '结论\nTASK_DONE'))
   await h.emit(turnEnd(3, TURN, { kind: 'error', error: { code: 'UPSTREAM', message: 'bad gateway', status: 502 } }))
   assert.equal(h.timers.count(), 0)
   h.timers.flush()
@@ -494,15 +514,25 @@ test('S8 max-tokens:发送截断文案', async () => {
   assert.match(textOf(h.sent[0]), /输出上限/)
 })
 
-test('S8b max-tokens 但已 present:不发送', async () => {
+test('S8b max-tokens 但已 present:仍发送', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(presented(2, TURN))
   await h.emit(turnEnd(3, TURN, { kind: 'max-tokens' }))
-  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.sent.length, 0)
+  assert.equal(h.sent.length, 1, '截断的回合没走完,present 不能代替结案')
+  assert.match(textOf(h.sent[0]), /输出上限/)
+})
+
+test('S8b2 blocked 但已 present:仍发送', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(presented(2, TURN))
+  await h.emit(turnEnd(3, TURN, { kind: 'blocked' }))
+  h.timers.flush()
+  assert.equal(h.sent.length, 1, 'pre-step 拒绝不是模型的结案声明')
 })
 
 test('S9 interrupted:发送重启文案', async () => {
@@ -1024,14 +1054,24 @@ test('E-Q4 中断回合有排队输入:插队「继续」而不是中断文案',
   assert.equal(textOf(h.steered[0]), '继续')
 })
 
-test('E-Q5 用户主动取消 + 排队输入:不拉起', async () => {
+test('E-Q5 用户主动取消但队列里还有人的指令:唤醒执行', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(queueAppend(2, 'next-turn'))
   await h.emit(turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'user' } }))
   h.timers.flush()
-  assert.equal(h.sent.length, 0, '用户取消是人的决定,不能被队列改写')
+  assert.equal(h.sent.length, 0, '不得用错误文案覆盖人的指令')
+  assert.equal(h.steered.length, 1, '停止键会保留队列,取消前排着的指令必须有人 claim')
+})
+
+test('E-Q5b 用户主动取消且队列为空:不拉起', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'user' } }))
+  h.timers.flush()
+  assert.equal(h.sent.length, 0, '用户取消是人的决定')
   assert.equal(h.steered.length, 0)
 })
 
@@ -1045,4 +1085,94 @@ test('E-Q6 正常结案 + 排队输入:宿主自己会续跑,不重复唤醒', a
   h.timers.flush()
   assert.equal(h.sent.length, 0)
   assert.equal(h.steered.length, 0)
+})
+
+test('E-Q7 结案标记存在但队列里有真人指令:标记不能让队列躺着', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(queueAppend(2, 'next-turn'))
+  h.emit(assistant(3, TURN, '做完了一半\nTASK_DONE'))
+  await h.emit(turnEnd(4, TURN, { kind: 'error', error: { code: 'UNKNOWN', message: 'socket hang up' } }))
+  h.timers.flush()
+  assert.equal(h.steered.length, 1, '队列里排着人的指令,结案标记也不能替代唤醒')
+  assert.equal(textOf(h.steered[0]), '继续')
+})
+
+test('S14b 系统发起的回合写了文件却没交付:仍要提醒', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1, 'subagent-settled'))
+  h.emit(toolCall(2, TURN, 'write'))
+  h.emit(assistant(3, TURN, '改完了,等下继续'))
+  await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
+  h.timers.flush()
+  assert.equal(h.sent.length, 1, '写文件不交付是硬约束,与谁发起回合无关')
+  assert.match(textOf(h.sent[0]), /\[keepWork\]/)
+})
+
+test('S14c 系统发起的回合写了文件并已交付:不提醒', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1, 'agent-message'))
+  h.emit(toolCall(2, TURN, 'write'))
+  h.emit(presented(3, TURN))
+  h.emit(assistant(4, TURN, '交付了'))
+  await h.emit(turnEnd(5, TURN, { kind: 'completed' }))
+  assert.equal(h.timers.count(), 0)
+  h.timers.flush()
+  assert.equal(h.sent.length, 0)
+})
+
+test('S20b 插件插队的继续在前、真人指令在后:连续计数照样清零', async () => {
+  const h = createHarness({ config: { maxConsecutive: 1, backoffMaxMs: 300_000 } })
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1, 'user', 'm-human-1'))
+  h.emit(assistant(2, TURN, '做了一半'))
+  await h.emit(turnEnd(3, TURN, { kind: 'completed' }))
+  h.timers.flush()
+  assert.equal(h.sent.length, 1, '首回合按上限内提醒')
+  const autoId = h.sent[0].id
+
+  h.advanceTo(h.now() + 60 * 60_000)
+  await h.emit(turnStart(4, TURN + 1))
+  h.emit(userMessage(5, 'user', autoId))
+  h.emit(userMessage(6, 'user', 'm-human-2'))
+  await h.emit(turnEnd(7, TURN + 1, { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'no content' } }))
+  assert.equal(h.timers.nextAt() - h.now(), 3_000, '真人已介入,封顶必须清零,不能因为插件消息排在最前面就沉默')
+  h.timers.flush()
+  assert.equal(h.sent.length, 2)
+})
+
+test('S23 投递时没有 live agent:稍后重试,不丢弃恢复', async () => {
+  let available = false
+  const h = createHarness({ isAgentAvailable: () => available })
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'SERVER', message: 'boom' } }))
+  h.timers.flush()
+  assert.equal(h.sent.length, 0, 'agent 已被回收,本次投递失败')
+  available = true
+  h.advanceTo(h.now() + 60_000)
+  h.timers.flush()
+  assert.equal(h.sent.length, 1, 'agent 回来后必须补投,不能把恢复抹掉')
+})
+
+test('S24 会话事件读取失败:短退避重试,不放弃本回合', async () => {
+  let broken = true
+  const h = createHarness({
+    observe: async (id, options, events) => {
+      if (broken) throw new Error('session log busy')
+      return { header: {}, events: [...events], [Symbol.dispose]() {} }
+    },
+  })
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'SERVER', message: 'boom' } }))
+  assert.equal(h.timers.count(), 1, '读取失败要安排重试')
+  broken = false
+  h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  h.timers.flush()
+  assert.equal(h.sent.length, 1, '重试成功后照常恢复')
 })
