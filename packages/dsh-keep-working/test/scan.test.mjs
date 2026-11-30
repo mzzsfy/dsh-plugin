@@ -604,7 +604,7 @@ test('最近 10 条消息里有 present 的会话不恢复', async () => {
     userMessage(2),
     assistant(3, TURN, '完成'),
     presented(4, TURN),
-    turnEnd(5, TURN, { kind: 'max-tokens' }),
+    turnEnd(5, TURN, { kind: 'completed' }),
   ]
   const h = createHarness({ records: [record('s1', tail)] })
   const result = await scanStoredSessions({
@@ -616,6 +616,27 @@ test('最近 10 条消息里有 present 的会话不恢复', async () => {
   })
   assert.equal(result.resumed, 0)
   assert.equal(h.sent.length, 0)
+})
+
+test('失败回合即使已 present:不结案,仍恢复', async () => {
+  for (const reason of [{ kind: 'max-tokens' }, { kind: 'error', error: { code: 'EMPTY_RESPONSE', message: 'no content' } }]) {
+    const tail = [
+      turnStart(1, TURN),
+      userMessage(2),
+      presented(3, TURN),
+      turnEnd(4, TURN, reason),
+    ]
+    const h = createHarness({ records: [record('s1', tail)] })
+    const result = await scanStoredSessions({
+      ctx: h.ctx,
+      config: resolveConfig(),
+      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW,
+      scanDirectory: () => undefined,
+    })
+    assert.equal(result.resumed, 1, `${reason.kind}: 交付过文件不等于过程走完`)
+    assert.equal(h.sent.length, 1)
+  }
 })
 
 test('present 超出最近 10 条消息的会话仍恢复', async () => {
