@@ -27,7 +27,7 @@ export const inject = ['agents', 'systemPrompt', 'sessionQuery']
 export const SECTION_NAME = 'keep-working:closure'
 
 export const PROMPT_TEXT =
-  '结束必须显式提交。任务阻塞时，即使改过文件，也只在末行单独写 TASK_BLOCKED: 原因，不调用 present。任务未阻塞且改过文件时，最后只使用 present。任务未阻塞且没改文件时，末行单独写 TASK_DONE。present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。'
+  '结束必须显式提交,结案方式三选一。任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE。present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。'
 
 /**
  * 结案段落必须排在宿主的文件引用建议之后:那段写着"不要只为列出源文件调
