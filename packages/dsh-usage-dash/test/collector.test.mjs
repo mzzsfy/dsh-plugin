@@ -35,8 +35,8 @@ function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = fals
   const workspaceIds = []
   const sessionIndex = []
   const liveSessionIndex = []
-  const state = { backfilledSessions: new Set(), liveFirstSeq: new Map(), hasBuckets, hasSessions, orphanResetPending }
-  const stats = { markLiveCalls: 0, markSeenCalls: 0, resets: 0, lastBoundaries: null, orphanClears: 0 }
+  const state = { backfilledSessions: new Set(), liveFirstSeq: new Map(), hasBuckets, hasSessions, orphanResetPending, subagentIndexVersion: 0 }
+  const stats = { markLiveCalls: 0, markSeenCalls: 0, resets: 0, lastBoundaries: null, orphanClears: 0, order: [] }
   return {
     samples,
     liveSamples,
@@ -66,8 +66,20 @@ function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = fals
       if (options.live === true) liveSamples.push(sample)
     },
     async recordSession(id, time, options = {}) {
-      sessionIndex.push([id, time])
-      if (options.live === true) liveSessionIndex.push([id, time])
+      // 第三元素是列标记:会话索引按主/子分列写入,断言据此区分
+      const entry = [id, time, options.subagent === true ? 'subagent' : 'session']
+      sessionIndex.push(entry)
+      if (options.live === true) liveSessionIndex.push(entry)
+    },
+    subagentIndexVersion() {
+      return state.subagentIndexVersion
+    },
+    async flushNow() {
+      stats.order.push('flush')
+    },
+    async markSubagentIndexed() {
+      stats.order.push('mark')
+      state.subagentIndexVersion = 1
     },
     hasBucketRows() {
       return state.hasBuckets
@@ -1272,7 +1284,7 @@ test('U3 孤儿态+实时样本:清库后本 boot 实时行仍在,且回扫历�
   await tick()
   assert.equal(store.samples.length, 1)
   assert.equal(store.liveSamples.length, 1, '实时写入必须带 live 标记(回填依据)')
-  assert.deepEqual(store.sessionIndex, [['live', t]])
+  assert.deepEqual(store.sessionIndex, [['live', t, 'session']])
   // 本轮回扫成功读完首个会话:孤儿行清库;实时行必须原样回填
   await collector.backfill(persistence, ctx.sessions)
   assert.equal(store.stats.orphanClears, 1)
@@ -1477,7 +1489,7 @@ test('回扫/重建子会话用量:readLog 的 header 沿 parentSession 归入�
   })
   await collector.backfill(persistence, fakeSessions())
   assert.deepEqual(store.workspaceIds, ['ws-root'])
-  assert.deepEqual(store.sessionIndex, [])
+  assert.deepEqual(store.sessionIndex.map(([id, , column]) => [id, column]), [['child', 'subagent']])
 })
 
 test('回扫/重建多级历史子会话:经列表 header 逐级回溯到根工作区', async () => {
@@ -1515,7 +1527,7 @@ test('实时子会话用量在注册缓存未命中时仍写入父会话工作�
   ctx.emit('session/event', derivedSession('child'), ev('turn/end', 0, local(2026, 8, 2, 14, 37)))
   await tick()
   assert.deepEqual(store.workspaceIds, ['ws-root'])
-  assert.deepEqual(store.sessionIndex, [], '子会话仍不计入会话数量')
+  assert.deepEqual(store.sessionIndex.map(([id, , column]) => [id, column]), [['child', 'subagent']], '子会话只进子代理列,不抬高会话数量')
 })
 
 test('实时:真实会话样本同时写会话索引', async () => {
@@ -1523,17 +1535,17 @@ test('实时:真实会话样本同时写会话索引', async () => {
   const t = local(2026, 8, 2, 14, 37)
   ctx.emit('session/event', session('s1'), ev('turn/end', 0, t))
   await tick()
-  assert.deepEqual(store.sessionIndex, [['s1', t]])
+  assert.deepEqual(store.sessionIndex, [['s1', t, 'session']])
 })
 
-test('实时:派生会话只计回合不写会话索引', async () => {
+test('实时:派生会话写子代理索引列,不混入主会话列', async () => {
   const { ctx, store } = liveCollector()
   const t = local(2026, 8, 2, 14, 37)
   ctx.emit('session/event', derivedSession('child'), ev('turn/end', 0, t))
   await tick()
   assert.equal(store.samples.length, 1)
   assert.equal(store.samples[0].turn, true)
-  assert.deepEqual(store.sessionIndex, [])
+  assert.deepEqual(store.sessionIndex.map(([id, , column]) => [id, column]), [['child', 'subagent']])
 })
 
 test('回扫:真实会话每样本写一次会话索引', async () => {
@@ -1554,7 +1566,7 @@ test('回扫:真实会话每样本写一次会话索引', async () => {
   assert.deepEqual(store.sessionIndex.map(([id]) => id), ['s1', 's1', 's1'])
 })
 
-test('回扫:派生会话不写会话索引但用量照常入库', async () => {
+test('回扫:派生会话写子代理索引列,用量照常入库', async () => {
   const t = local(2026, 8, 2, 14, 0)
   const persistence = fakePersistence([{
     id: 'child',
@@ -1568,10 +1580,29 @@ test('回扫:派生会话不写会话索引但用量照常入库', async () => {
   const collector = new UsageCollector(fakeCtx({ persistence }), store)
   await collector.backfill(persistence, fakeSessions())
   assert.equal(store.samples.length, 2)
-  assert.deepEqual(store.sessionIndex, [])
+  assert.deepEqual(store.sessionIndex.map(([id, , column]) => [id, column]), [['child', 'subagent'], ['child', 'subagent']])
+  assert.equal(store.state.subagentIndexVersion, 1, '回扫重建两列后标记子索引就绪')
 })
 
-test('补扫:有历史用量无会话索引时,只为真实会话重建索引且不重记账', async () => {
+test('回扫:本轮没有派生会话时不标记子索引版本,留给补建', async () => {
+  const t = local(2026, 8, 2, 14, 0)
+  const persistence = fakePersistence([{ id: 'real', events: [ev('turn/end', 0, t)] }])
+  const store = fakeStore()
+  const collector = new UsageCollector(fakeCtx({ persistence }), store)
+  await collector.backfill(persistence, fakeSessions())
+  assert.equal(store.state.subagentIndexVersion, 0, '没写过子列就标记就绪会让补建永远跳过')
+})
+
+test('回扫:目标集为空(全部已扫过)时不标记子索引版本', async () => {
+  const persistence = fakePersistence([{ id: 'real', events: [ev('turn/end', 0, local(2026, 8, 2, 14, 0))] }])
+  const store = fakeStore()
+  store.state.backfilledSessions.add('real')
+  const collector = new UsageCollector(fakeCtx({ persistence }), store)
+  await collector.backfill(persistence, fakeSessions())
+  assert.equal(store.state.subagentIndexVersion, 0)
+})
+
+test('补扫:有历史用量无会话索引时,主/子会话都重建索引且不重记账', async () => {
   const t = local(2026, 8, 2, 14, 0)
   const reader = fakePersistence([
     { id: 'real', events: [ev('turn/end', 0, t)] },
@@ -1581,10 +1612,38 @@ test('补扫:有历史用量无会话索引时,只为真实会话重建索引且
   const store = fakeStore({ hasBuckets: true, hasSessions: false })
   const collector = new UsageCollector(fakeCtx(), store)
   await collector.ensureSessionIndex(reader)
-  assert.deepEqual(store.sessionIndex.map(([id]) => id).sort(), ['real', 'unknown-kind'])
+  assert.deepEqual(store.sessionIndex.map(([id, , column]) => [id, column]).sort(), [
+    ['child', 'subagent'],
+    ['real', 'session'],
+    ['unknown-kind', 'session'],
+  ])
   assert.equal(store.samples.length, 0)
   assert.equal(collector.status().total, 3)
   assert.equal(collector.status().done, 3)
+})
+
+test('补建子会话索引:扫宿主标注派生的会话与直读补齐项,完成后标记版本', async () => {
+  const t = local(2026, 8, 2, 14, 0)
+  const reader = fakePersistence([
+    { id: 'real', events: [ev('turn/end', 0, t)] },
+    { id: 'child', derived: true, events: [ev('turn/end', 0, t)] },
+  ])
+  const store = fakeStore({ hasBuckets: true, hasSessions: true })
+  const collector = new UsageCollector(fakeCtx(), store)
+  await collector.ensureSubagentIndex(reader)
+  // 直读补齐项没有宿主 header,派生身份要读日志才知道,不能被过滤掉
+  assert.deepEqual(store.sessionIndex.map(([id, , column]) => [id, column]), [['real', 'session'], ['child', 'subagent']])
+  assert.equal(store.state.subagentIndexVersion, 1)
+  assert.deepEqual(store.stats.order, ['flush', 'mark'], '先落盘再标记,防索引行停在 pending 时被标记为就绪')
+})
+
+test('补建子会话索引:版本已就绪时不重扫', async () => {
+  const reader = fakePersistence([{ id: 'child', derived: true, events: [ev('turn/end', 0, local(2026, 8, 2, 14, 0))] }])
+  const store = fakeStore({ hasBuckets: true, hasSessions: true })
+  store.state.subagentIndexVersion = 1
+  const collector = new UsageCollector(fakeCtx(), store)
+  await collector.ensureSubagentIndex(reader)
+  assert.deepEqual(store.sessionIndex, [])
 })
 
 test('补扫:已有会话索引时跳过,不读日志', async () => {

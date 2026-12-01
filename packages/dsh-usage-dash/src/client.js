@@ -754,7 +754,8 @@ const MESSAGES_ZH = {
   tokens: 'Tokens 用量',
   tokensHint: '服务商总口径:未缓存输入 + 输出 + 缓存命中 token',
   sessions: '会话数量',
-  sessionsHint: '时间窗口内产生过用量的真实会话数,不含子 agent 会话',
+  sessionsHint: '时间窗口内产生过用量的真实会话数,不含子 agent 会话;同一窗口内的子 agent 派生会话另列在数值右侧,其用量已计入上方总量',
+  subagentCount: '子代理',
   requests: '请求数量',
   activeDays: '活跃天数',
   cacheRate: '平均缓存命中率',
@@ -1132,7 +1133,8 @@ const MESSAGES_EN = {
   tokens: 'Token usage',
   tokensHint: 'Provider total: uncached input + output + cache-read tokens',
   sessions: 'Sessions',
-  sessionsHint: 'Distinct real sessions with usage in the range; subagent sessions excluded',
+  sessionsHint: 'Distinct real sessions with usage in the range; subagent sessions excluded. Subagent sessions in the same range are listed beside the value, their usage is already counted in the totals above',
+  subagentCount: 'Subagents',
   requests: 'Requests',
   activeDays: 'Active days',
   cacheRate: 'Avg cache-hit rate',
@@ -4156,6 +4158,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-card{display:flex;flex-direction:column;gap:8px;border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);background:var(--ud-card);padding:12px 14px;min-width:0}
 .ud-card-head{display:flex;align-items:center;gap:6px}
 .ud-card-cost{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+.ud-card-value-row{display:flex;align-items:baseline;gap:6px;min-width:0}
+.ud-card-value-row>.ud-card-value{flex:1 1 auto;min-width:0}
+.ud-card-side{flex:none;font-size:11px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .ud-card-icon{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
 .ud-card-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .ud-card-value{font-size:${FIT_MAX_SIZE}px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
@@ -4657,6 +4662,8 @@ ${HUD_CSS}
     }
 
     function StatCards({ stats, costCurrency = '', t = defaultT }) {
+      // 子代理计数只在索引就绪时展示:未补建的历史库读到的 0 不是真相
+      const subagents = stats.subagentIndexed === true ? Number(stats.subagentSessions ?? 0) : 0
       return h('div', { className: 'ud-cards' },
         h(Card, { key: 'tokens', icon: ICONS.coins, label: t('tokens'), hint: `${t('tokensHint')} · ${formatTokens(stats.tokens)} tok`,
           head: stats.cost !== undefined
@@ -4667,7 +4674,13 @@ ${HUD_CSS}
             : null },
           h(FitText, null, formatTokensCompact(stats.tokens))),
         h(Card, { key: 'sessions', icon: ICONS.sessions, label: t('sessions'), hint: t('sessionsHint') },
-          h(FitText, null, String(stats.sessions ?? 0))),
+          // 子代理计数与主数值同排:挤在卡片头部会把 label 压到换行,窄面板尤甚。
+          // 口径提示走整卡 hint,不叠第二层悬浮提示
+          h('div', { key: 'value', className: 'ud-card-value-row' },
+            h(FitText, null, String(stats.sessions ?? 0)),
+            subagents > 0
+              ? h('span', { key: 'subagents', className: 'ud-card-side' }, `${t('subagentCount')} ${formatTokens(subagents)}`)
+              : null)),
         h(Card, { key: 'requests', icon: ICONS.requests, label: t('requests') },
           h(FitText, null, String(stats.requests))),
         h(Card, { key: 'model', icon: ICONS.model, label: t('topModel'), hint: t('topModelHint') },

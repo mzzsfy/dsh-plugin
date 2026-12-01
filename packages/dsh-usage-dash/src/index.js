@@ -342,6 +342,8 @@ export function apply(ctx, config) {
     await collector.rescan()
     // 旧版本只有用量桶没有会话索引:回扫后补建,面板「会话数量」立即可用
     await collector.ensureSessionIndex()
+    // 旧版本索引只有主会话列:一次性补建子代理会话索引
+    await collector.ensureSubagentIndex()
   }
   ctx.effect(() => {
     collector.start()
