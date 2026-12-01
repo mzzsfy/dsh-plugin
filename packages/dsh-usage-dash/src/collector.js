@@ -7,6 +7,7 @@
 
 import { createArchiveReader } from './archive-reader.js'
 import { isDerivedSessionHeader } from './session-kind.js'
+import { normalizeSessionId } from './session-id.js'
 import { WORKSPACE_UNKNOWN, SUBAGENT_INDEX_VERSION } from './store.js'
 import {
   isSyntheticWorkspaceId,
@@ -61,13 +62,15 @@ export function workspaceIdForSession(sessionId, { bySession, headerOf, byPath }
     if (byCwd !== undefined) return byCwd
     if (!isDerivedSessionHeader(header)) return syntheticWorkspaceId(header?.cwd) ?? WORKSPACE_UNKNOWN
     if (header.parentSession === undefined) break
-    current = header.parentSession
+    current = normalizeSessionId(header.parentSession)
   }
   return WORKSPACE_UNKNOWN
 }
 
 const SEQ_UNKNOWN = -1
-const DEFAULT_BACKFILL_CONCURRENCY = 4
+// 回扫是读日志 + zstd 解压的 I/O 密集活,串行会让历史库回扫到小时级;
+// 写侧已有合批与幂等去重,并发只影响内存驻留的折叠状态
+export const DEFAULT_BACKFILL_CONCURRENCY = 8
 const MARK_BATCH = 32
 const SCAN_LOG_MAX_ENTRIES = 200
 // 单条日志 detail 上限:flush 底层行错误拼接的截断保护
@@ -618,7 +621,7 @@ export class UsageCollector {
       )
       const seen = await this.store.seenSessions()
       const liveSeq = await this.store.liveSequences()
-      const targets = headers.filter((header) => !seen.has(header.id))
+      const targets = headers.filter((header) => !seen.has(normalizeSessionId(header.id)))
       this.#state.total = targets.length
       this.#state.done = 0
       this.#state.log = []

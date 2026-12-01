@@ -5,7 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { UsageCollector, isSyntheticWorkspaceId, workspaceIdForPath, workspaceIdForSession, workspacePathKey } from '../src/collector.js'
+import { DEFAULT_BACKFILL_CONCURRENCY, UsageCollector, isSyntheticWorkspaceId, workspaceIdForPath, workspaceIdForSession, workspacePathKey } from '../src/collector.js'
 import { modelUsageProjectionDefinition } from '../src/session-models.js'
 
 const local = (y, mo, d, h = 0, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime()
@@ -1331,9 +1331,9 @@ test('归档会话用量照常计入:归档只影响主视图可见性,采集层
   assert.equal(store.sessionIndex.length, 1)
 })
 
-test('回扫并发受默认并发 4 约束', async () => {
-  const TARGET_COUNT = 8
-  const EXPECTED_CONCURRENCY = 4
+test('回扫并发受默认并发约束', async () => {
+  const EXPECTED_CONCURRENCY = DEFAULT_BACKFILL_CONCURRENCY
+  const TARGET_COUNT = EXPECTED_CONCURRENCY * 2
   const GATE_TIMEOUT_MS = 250
   let inFlight = 0
   let peak = 0

@@ -9,6 +9,7 @@ import {
   HOUR_RETENTION_DAYS,
   MINUTE_BUCKET_SPAN_MINUTES,
   MINUTE_RETENTION_MAX_DAYS,
+  SESSION_ID_FORMAT_VERSION,
   SUBAGENT_INDEX_VERSION,
   UsageStore,
   __resetSharedStoreForTests,
@@ -481,6 +482,33 @@ test('并发 markSeenSessions 不丢 id', async () => {
   assert.deepEqual([...(await store.seenSessions())].sort(), ['a', 'b', 'c'])
 })
 
+test('会话 id 形态迁移:索引列补前缀去重,游标与实时边界同步归一', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  const bare = 'a3082520-d52e-43ab-a7be-bc5b1d5d236d'
+  await domain.table('sessions').put('D|w|2026-08-02', {
+    bucket: '2026-08-02',
+    workspaceId: 'w',
+    sessions: [`session-${bare}`, bare],
+    subagents: [bare],
+  })
+  await domain.global.set({
+    backfilledSessions: [bare, `session-${bare}`],
+    liveFirstSeq: { [bare]: 5 },
+    subagentIndexVersion: 0,
+    sessionIdFormatVersion: 0,
+  })
+  assert.equal(await store.migrateSessionIdFormat(), true)
+  const row = domain.sessionRows.get('D|w|2026-08-02')
+  assert.deepEqual(row.sessions, [`session-${bare}`])
+  assert.deepEqual(row.subagents, [`session-${bare}`])
+  assert.deepEqual(domain.global.get().backfilledSessions, [`session-${bare}`])
+  assert.deepEqual(domain.global.get().liveFirstSeq, { [`session-${bare}`]: 5 })
+  assert.equal(domain.global.get().sessionIdFormatVersion, SESSION_ID_FORMAT_VERSION)
+  // 幂等:版本就绪后不再扫描
+  assert.equal(await store.migrateSessionIdFormat(), false)
+})
+
 test('游标链串行:reset 排在先前 markSeen 之后,行与游标一致重置', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
@@ -489,7 +517,7 @@ test('游标链串行:reset 排在先前 markSeen 之后,行与游标一致重�
   await store.reset(new Map([['live-a', 7]]))
   await pending
   assert.equal(domain.rows.size, 0)
-  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: { 'live-a': 7 }, subagentIndexVersion: 0 })
+  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: { 'live-a': 7 }, subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
 })
 
 test('reset 不带边界时游标清空', async () => {
@@ -497,7 +525,7 @@ test('reset 不带边界时游标清空', async () => {
   const store = makeStore(domain)
   await store.markLiveSequences([['s', 5]])
   await store.reset()
-  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0 })
+  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
 })
 
 test('markLiveSequences 保留最小 seq 且无变化不写 global', async () => {

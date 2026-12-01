@@ -339,6 +339,8 @@ export function apply(ctx, config) {
     await store.readyPromise()
     await store.pruneMinutes()
     await store.pruneHours()
+    // 会话 id 形态先归一,再拿游标去比目标集;顺序反了会全量重扫一轮
+    await store.migrateSessionIdFormat()
     await collector.rescan()
     // 旧版本只有用量桶没有会话索引:回扫后补建,面板「会话数量」立即可用
     await collector.ensureSessionIndex()
