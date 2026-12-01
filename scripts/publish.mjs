@@ -1,31 +1,13 @@
 #!/usr/bin/env node
 /**
- * DSH 插件发版脚本:版本校验 -> 测试 -> 发布 -> 回读验证 -> 打 tag。
- *
- * 用法:
- *   node scripts/publish.mjs <包名|all> [选项]
- * 选项:
- *   --bump patch|minor|major   本地版本已发布时自动升版本再发(默认同版本即 no-op)
- *   --skip-test                跳过目标包测试;all 模式下也跳过聚合门(显式豁免,高风险)
- *   --dry-run                  只打印将执行的动作,不发布、不改版本、不打 tag
- *
- * 规则:
- *   - 发布范围必须已提交:目标包存在修改/暂存/未跟踪文件即拒绝(含 dry-run);打包前复检
- *   - 流程:测试 -> 版本提交 -> 洁净复检 -> npm pack(留档 commit/文件清单/SHA-512 到
- *     release.json)-> npm publish 同一 tarball -> 回读 registry -> tag 打在打包时 commit
- *   - 本地版本低于线上:拒绝发布(防版本回退);版本无法比较(如 prerelease)时中止
- *   - <包名> 只执行该包测试;all 先运行全仓聚合测试,再逐包运行测试
- *   - 本地版本等于线上:按版本 tag 后的包目录提交数判定——无提交则 SKIP(无需发版);
- *     有提交则拒绝并要求显式 --bump(防止代码已变而版本未动被误判为无需更新);
- *     tag 缺失拒绝自动补打(维护者核对 registry tarball 后手工恢复,不得绑定任意 HEAD)
- *   - npm view 非 E404 失败直接中止(防把网络故障当未发布造成重复发布)
- *   - 版本枚举包(现为 dsh-shared-terminal)在洁净门后先过枚举闸门:关注宿主版本
- *     有缺失则机械补齐并跑 L1,通过后单独提交枚举改动再继续;L1 失败中止且保留改动
- *   - 推送(main 与 tag)由维护者执行
+ * node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test] [--dry-run]
+ * 整批完成版本校验、测试、版本提交和打包后，连续上传留证的 tarball。
+ * 每包上传成功即打 tag，全部上传完成后再回读 registry。恢复规则见 DEVELOPMENT/structure-and-release.md。
  */
 
 import {spawnSync} from 'node:child_process'
-import {readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, mkdtempSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -48,8 +30,6 @@ function discoverPackages() {
 }
 
 const PACKAGES = discoverPackages()
-
-let exitCode = 0
 
 function fail(message) {
   console.error(`FAIL  ${message}`)
@@ -95,7 +75,7 @@ function runNpm(args, cwd, opts = {}) {
     stdio: opts.stdio ?? 'pipe',
     ...(opts.timeoutMs === undefined ? {} : { timeout: opts.timeoutMs }),
   })
-  if (r.error) fail(`命令启动失败: ${display}(${r.error.message})`)
+  if (r.error && !opts.informational) fail(`命令执行失败: ${display}(${r.error.message})`)
   return r
 }
 
@@ -110,7 +90,8 @@ function run(file, args, cwd) {
 
 /** 解析参数;--bump 的值支持 --bump=patch 与 --bump patch 两种形式 */
 function parseArgs(argv) {
-  const opts = { bump: null, skipTest: false, dryRun: false, target: null }
+  const opts = { bump: null, skipTest: false, dryRun: false }
+  const names = []
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--skip-test') opts.skipTest = true
@@ -122,16 +103,17 @@ function parseArgs(argv) {
       i += 1
     } else if (arg.startsWith('--bump=')) {
       opts.bump = arg.slice('--bump='.length)
-    } else if (opts.target === null) opts.target = arg
-    else fail(`多余参数: ${arg}`)
+    } else names.push(arg)
   }
-  if (opts.target === null) fail('用法: node scripts/publish.mjs <包名|all> [--bump patch|minor|major] [--skip-test] [--dry-run]')
+  if (!names.length) fail('用法: node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test] [--dry-run]')
   if (opts.bump !== null && !BUMP_KINDS.includes(opts.bump)) fail(`--bump 仅支持 ${BUMP_KINDS.join('/')}`)
-  opts.targets = opts.target === 'all' ? PACKAGES.slice() : [opts.target]
-  for (const name of opts.targets) {
+  const all = names.includes('all')
+  if (all && names.length !== 1) fail('all 必须单独指定，不能与其他目标混用')
+  const targets = all ? PACKAGES : [...new Set(names)]
+  for (const name of targets) {
     if (!PACKAGES.includes(name)) fail(`未知包名: ${name}(可选: ${PACKAGES.join(', ')} 或 all)`)
   }
-  return opts
+  return { ...opts, all, targets }
 }
 
 /** 逐段数值比较;任一侧不是纯 x.y.z 形式返回 null(调用方必须中止,不得放行) */
@@ -180,32 +162,23 @@ function commitsSinceTag(dirName, tag) {
   return r.stdout.split('\n').filter(Boolean).length
 }
 
-/** 打版本 tag;已存在则跳过;commit 指定发布证据的确切源码提交(发布期间 HEAD 推进不改指向) */
-function ensureTag(pkgName, version, opts, commit = undefined) {
+/** 每次上传成功立即固定其源码身份，让中断前的包可以独立核对。 */
+function ensureTag(pkgName, version, opts, commit) {
   const tag = tagFor(pkgName, version)
-  if (tagExists(tag)) {
-    console.log(`OK    tag ${tag} 已存在`)
-    return
-  }
   if (opts.dryRun) {
     console.log(`  $ git tag ${tag}(dry-run 模拟)`)
     return
   }
-  const target = commit ?? 'HEAD'
-  const t = run('git', ['tag', tag, target], repoRoot)
-  if (t.status !== 0) {
-    console.error(`FAIL  tag ${tag} 打设失败(发布已成功,请手动执行 git tag ${tag} ${target}):\n${t.stderr}`)
-    exitCode = 1
-  } else {
-    console.log(`OK    tag ${tag} 已打在 ${target.slice(0, 10)}(发布证据 commit),推送时一并 git push --tags`)
-  }
+  const t = run('git', ['tag', tag, commit], repoRoot)
+  if (t.status !== 0) fail(`${pkgName}@${version} 已上传但 tag 创建失败，停止后续上传。请核对发布证据并将 ${tag} 恢复到 ${commit}:\n${t.stderr}`)
+  console.log(`OK    tag ${tag} 已打在 ${commit.slice(0, 10)}(发布证据 commit)`)
 }
 
 /** 发布工件的临时目录(系统临时目录下按包名+版本隔离),失败时保留供人工核对 */
 function publishArtifactsDir(packageName, version) {
   const dir = join(tmpdir(), 'dsh-plugin-publish', tagSafe(packageName), version)
   mkdirSync(dir, { recursive: true })
-  return dir
+  return mkdtempSync(join(dir, 'pack-'))
 }
 
 /** 临时目录路径段白名单:仅字母数字连字符下划线,防包名注入路径 */
@@ -276,8 +249,14 @@ function enumGate(dirName, opts) {
   console.log(`OK    版本枚举已提交: ${message}`)
 }
 
+function requireClean(dirName) {
+  const dirty = spawnSync('git', ['status', '--porcelain', '--', `packages/${dirName}`], { cwd: repoRoot, encoding: 'utf8' })
+  if (dirty.status !== 0) fail(`查询 ${dirName} 工作区状态失败,中止`)
+  if (dirty.stdout.trim()) fail(`${dirName} 发布范围存在未提交变更，拒绝发布:\n${dirty.stdout.trim()}`)
+}
+
 /** dirName 是 packages/ 下的目录名;npm 包名以目录内 package.json 为准(可为 scoped) */
-function publishOne(dirName, opts) {
+function prepareOne(dirName, opts) {
   console.log(`\n=== ${dirName} ===`)
   const pkgDir = join(repoRoot, 'packages', dirName)
   const manifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
@@ -289,11 +268,7 @@ function publishOne(dirName, opts) {
 
   // 发布范围洁净门先于一切版本判定:SKIP 早退分支同样改变"已发布内容 vs 工作树"的
   // 对应关系,放在判定之后会让脏树走到 SKIP 而不被拒(tag 只能指向一个提交)
-  const dirty = spawnSync('git', ['status', '--porcelain', '--', `packages/${dirName}`], { cwd: repoRoot, encoding: 'utf8' })
-  if (dirty.status !== 0) fail(`查询 ${dirName} 工作区状态失败,中止`)
-  if (dirty.stdout.trim() !== '') {
-    fail(`${dirName} 发布范围存在未提交变更,拒绝发布(tag 须指向可还原的源码提交)。先提交或清理:\n${dirty.stdout.trim()}`)
-  }
+  requireClean(dirName)
 
   // 洁净门之后、版本判定之前:枚举补齐会新增提交,使"tag 后无提交"的 SKIP 判定不会吞掉纳表
   enumGate(dirName, opts)
@@ -330,20 +305,22 @@ function publishOne(dirName, opts) {
     console.log(`${name} 尚未发布,本地 ${version} 将为首个线上版本`)
   }
 
+  const targetTag = tagFor(name, version)
+  if (tagExists(targetTag)) fail(`${targetTag} 已存在，但 registry 尚未反映该版本，拒绝重复上传。请核对版本与 tag，待已发布版本可见后再续发。`)
+
   const hasPackageTest = typeof manifest.scripts?.test === 'string' && manifest.scripts.test.trim().length > 0
   if (opts.dryRun) {
     console.log(`dry-run:将跳过测试与发布,动作序列如下`)
     if (!opts.skipTest && hasPackageTest) console.log(`  $ npm test(cwd: ${pkgDir})`)
     else if (opts.skipTest) console.log('  (显式 --skip-test:目标包测试跳过)')
-    else if (opts.target !== 'all' && !hasPackageTest) console.log('  (缺少有效 test script:单包正式发布会拒绝)')
+    else if (!opts.all && !hasPackageTest) console.log('  (缺少有效 test script:单包正式发布会拒绝)')
     else console.log('  (无测试步骤:--skip-test 或包未定义 test script)')
-    console.log(`  $ npm pack --ignore-scripts + npm publish <tarball>(cwd: ${pkgDir}) -> ${name}@${version}`)
-    ensureTag(name, version, opts)
-    return
+    console.log(`  $ npm pack --ignore-scripts(cwd: ${pkgDir}) -> ${name}@${version}`)
+    return { name, version, pkgDir }
   }
 
-  if (!opts.skipTest && opts.target !== 'all' && !hasPackageTest) {
-    fail(`${name} 未定义有效 test script,单包发布拒绝无目标测试发版`)
+  if (!opts.skipTest && !opts.all && !hasPackageTest) {
+    fail(`${name} 未定义有效 test script,指定包发布拒绝无目标测试发版`)
   }
   if (opts.skipTest) {
     console.log('SKIP  测试(--skip-test)')
@@ -354,8 +331,8 @@ function publishOne(dirName, opts) {
     console.log('SKIP  测试(包未定义 test script)')
   }
 
-  // 版本号写入延迟到洁净门与测试之后:--bump 若在洁净门前执行,manifest 改动
-  // 会立即弄脏发布范围导致洁净门自拒(顺序回归);此时测试对象与线上版本同源
+  // 测试产生的改动不能混入版本提交或 tarball。
+  requireClean(dirName)
   if (pendingBump) {
     const r = runNpm(['version', pendingBump, '--no-git-tag-version'], pkgDir)
     if (r.status !== 0) fail(`npm version 失败:\n${r.stderr}`)
@@ -363,86 +340,73 @@ function publishOne(dirName, opts) {
     if (!/^\d+\.\d+\.\d+$/.test(version)) fail(`npm version 输出异常: ${version}`)
     // 库的两处版本字面量与 manifest 同锁(scripts/check-common-tools.mjs 校验同一不变量),
     // bump 后必须同步,否则 tarball 里客户端上报的版本面会落后于包版本
-    if (dirName === 'dsh-common-tools') syncVersionLiterals(pkgDir, version)
-  }
-  // 版本号变更入库后 tag 才指向该版本的完整源码状态,tag 后无提交的判定才能成立;
-  // manifest 无变更(如首发时版本已提交)则跳过。提交失败不继续发布,仅提示手动收尾
-  const manifestDirty = spawnSync('git', ['status', '--porcelain', '--', `packages/${dirName}`], { cwd: repoRoot, encoding: 'utf8' })
-  if (manifestDirty.status === 0 && manifestDirty.stdout.trim() !== '') {
-    const c = run('git', ['add', `packages/${dirName}`], repoRoot)
-    // 限定 pathspec:git commit 无 pathspec 会连同调用者预暂存的无关改动一起提交,
-    // 版本提交必须只含发布包目录,其余暂存内容保持原状
-    const cm = c.status === 0 ? run('git', ['commit', '-m', `chore(${dirName}): 发版版本号 ${version}`, '--', `packages/${dirName}`], repoRoot) : { status: 1 }
-    if (cm.status !== 0) {
-      fail(`版本号提交失败,中止发布(请手动 git commit packages/${dirName} 后重跑)`)
+    const files = ['package.json']
+    if (dirName === 'dsh-common-tools') {
+      syncVersionLiterals(pkgDir, version)
+      checkCommonTools()
+      files.push('src/client.js', 'src/host.js')
     }
-  }
-  // 打包前洁净复检:--bump 改版本只动 manifest,版本提交后不得再有其他变更——
-  // tag 只能指向一个提交,打包内容必须可还原到它
-  const recheck = spawnSync('git', ['status', '--porcelain', '--', `packages/${dirName}`], { cwd: repoRoot, encoding: 'utf8' })
-  if (recheck.status === 0 && recheck.stdout.trim() !== '') {
-    fail(`${dirName} 打包前发布范围仍有未提交变更,拒绝发布:\n${recheck.stdout.trim()}`)
+    const cm = run('git', ['commit', '-m', `chore(${dirName}): 发版版本号 ${version}`, '--', ...files], pkgDir)
+    if (cm.status !== 0) fail(`版本号提交失败,中止发布:\n${cm.stderr}`)
+    requireClean(dirName)
   }
 
   // 打包同一份 tarball 再发布:记录 commit、文件清单与 SHA-512 integrity 到临时目录
   // release.json,发布内容与源码提交的绑定证据落盘(registry 同版本回读不能替代内容相等)
+  const head = run('git', ['rev-parse', '--verify', 'HEAD'], repoRoot)
+  if (head.status !== 0) fail(`无法确认 ${dirName} 的打包提交`)
+  const commitAtPack = head.stdout.trim()
   const artifactsDir = publishArtifactsDir(name, version)
   const pack = runNpm(['pack', '--ignore-scripts', '--pack-destination', artifactsDir], pkgDir, { timeoutMs: 10 * 60 * 1000 })
   if (pack.status !== 0) fail(`npm pack 失败,中止发布(打包内容不可证):\n${pack.stderr}`)
-  const tarball = join(artifactsDir, `${name.replace('@', '').replace('/', '-')}-${version}.tgz`)
+  const filename = `${name.replace('@', '').replace('/', '-')}-${version}.tgz`
+  const tarball = join(artifactsDir, filename)
   if (!existsSync(tarball)) fail(`npm pack 产物缺失: ${tarball}`)
-  const integrity = spawnSync(process.execPath, ['-e', `
-    const {createHash} = require('node:crypto');
-    const {readFileSync} = require('node:fs');
-    const h = createHash('sha512');
-    h.update(readFileSync(process.argv[1]));
-    console.log('sha512-' + h.digest('base64'));
-  `, tarball], { cwd: repoRoot, encoding: 'utf8', windowsHide: true })
-  if (integrity.status !== 0 || !integrity.stdout.trim()) fail(`tarball integrity 计算失败:\n${integrity.stderr}`)
-  const commitAtPack = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8' }).stdout.trim()
-  const fileList = spawnSync('tar', ['-tzf', tarball], { cwd: repoRoot, encoding: 'utf8' })
+  const fileList = run('tar', ['-tzf', filename], artifactsDir)
+  if (fileList.status !== 0) fail(`无法记录打包文件清单:\n${fileList.stderr}`)
   const record = {
     package: name,
     version,
     commit: commitAtPack,
     tarball,
-    integrity: integrity.stdout.trim(),
-    files: fileList.status === 0 ? fileList.stdout.split('\n').filter(Boolean) : null,
+    integrity: 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64'),
+    files: fileList.stdout.trimEnd().split(/\r?\n/),
     recordedAt: new Date().toISOString(),
   }
   const recordPath = join(artifactsDir, 'release.json')
   writeFileSync(recordPath, JSON.stringify(record, null, 2), 'utf8')
   console.log(`OK    打包证据已落盘: ${recordPath}(commit ${commitAtPack.slice(0, 10)}, integrity ${record.integrity.slice(0, 20)}...)`)
 
-  // 发布步骤交互式执行:2FA 账号在终端按回车打开浏览器认证后自动继续。
-  // 成败判据 = npm publish 退出码("+ 包@版本"输出由 npm 自身保证);registry CDN
-  // 传播延迟不影响成败,回读 view 仅作信息展示,不做闸门。
-  // 发布这同一份 tarball(非重新 pack):内容与 release.json 记录严格一致
-  const pub = runNpm(['publish', tarball, '--registry', REGISTRY, '--access', 'public'], pkgDir, { stdio: 'inherit' })
-  if (pub.status !== 0) fail('发布失败(npm publish 非零退出,交互输出见上;浏览器认证中断可直接重跑本脚本自愈)')
+  return { name, version, pkgDir, tarball, commitAtPack }
+}
 
-  const readback = runNpm(['view', name, 'version', '--registry', REGISTRY], undefined, { timeoutMs: 60 * 1000 })
-  if (readback.status === 0 && readback.stdout.trim() === version) console.log(`OK    ${name}@${version} 已上线`)
-  else console.log(`OK    ${name}@${version} 发布成功(CDN 传播中,registry 稍后可见)`)
-
+function uploadOne({ name, version, pkgDir, tarball, commitAtPack }, opts) {
+  if (opts.dryRun) console.log(`  $ npm publish <tarball> -> ${name}@${version}`)
+  else {
+    const pub = runNpm(['publish', tarball, '--registry', REGISTRY, '--access', 'public', '--ignore-scripts'], pkgDir, { stdio: 'inherit' })
+    if (pub.status !== 0) fail(`${name}@${version} 上传失败，后续上传已停止。确认未上传时按原范围去掉 --bump 续发。结果不确定时先核对 registry、release.json 与本地 tag。`)
+  }
   ensureTag(name, version, opts, commitAtPack)
+}
+
+function reportPublished({ name, version }) {
+  const readback = runNpm(['view', name, 'version', '--registry', REGISTRY], undefined, { timeoutMs: 60 * 1000, informational: true })
+  if (readback.status === 0 && readback.stdout.trim() === version) console.log(`OK    ${name}@${version} 已上线`)
+  else console.log(`OK    ${name}@${version} 已发布，registry 回读暂未确认`)
 }
 
 const opts = parseArgs(process.argv.slice(2))
 if (opts.dryRun) console.log('dry-run 模式:不会发布、不会改版本、不会打 tag')
 
-/** all 模式发布顺序:@mzzsfy 依赖先于消费方;成环直接中止,不按目录序硬发 */
+/** 只在选中的包之间排序，未选依赖不扩大本次发布范围。 */
 function topoSortPackages(dirs) {
   const dirByName = new Map()
   const depsByDir = new Map()
-  for (const dir of PACKAGES) {
+  for (const dir of dirs) {
     const manifest = JSON.parse(readFileSync(join(repoRoot, 'packages', dir, 'package.json'), 'utf8'))
+    if (dirByName.has(manifest.name)) fail(`${dirByName.get(manifest.name)} 与 ${dir} 声明了同一 npm 包名 ${manifest.name}，无法确定发布内容`)
     dirByName.set(manifest.name, dir)
-    depsByDir.set(dir, [])
-  }
-  for (const dir of PACKAGES) {
-    const manifest = JSON.parse(readFileSync(join(repoRoot, 'packages', dir, 'package.json'), 'utf8'))
-    depsByDir.set(dir, Object.keys(manifest.dependencies ?? {}).filter((name) => dirByName.has(name)).map((name) => dirByName.get(name)))
+    depsByDir.set(dir, Object.keys(manifest.dependencies ?? {}))
   }
   const state = new Map()
   const order = []
@@ -451,7 +415,9 @@ function topoSortPackages(dirs) {
     if (mark === 1) fail(`@mzzsfy 依赖成环,无法确定发布顺序: ${stack.concat(dir).join(' -> ')}`)
     if (mark === 2) return
     state.set(dir, 1)
-    for (const dep of depsByDir.get(dir)) visit(dep, stack.concat(dir))
+    for (const name of depsByDir.get(dir)) {
+      if (dirByName.has(name)) visit(dirByName.get(name), stack.concat(dir))
+    }
     state.set(dir, 2)
     order.push(dir)
   }
@@ -459,28 +425,29 @@ function topoSortPackages(dirs) {
   return order
 }
 
-/** 单包目标只执行包测试;all 目标先执行全仓聚合测试,之后逐包测试。 */
-function aggregateGate() {
-  if (opts.dryRun) {
-    if (opts.skipTest) console.log('dry-run:--skip-test 将跳过全仓聚合门和目标包测试')
-    else console.log(opts.target === 'all'
-      ? 'dry-run:全量发布将先运行 node scripts/aggregate-tests.mjs --rounds 1 聚合门,再逐包测试'
-      : 'dry-run:单包发布只运行目标包测试,不运行全仓聚合门')
-    return
-  }
-  if (opts.skipTest) console.log('WARN  --skip-test:聚合门与目标包测试将跳过,公共依赖检查仍会执行')
-  // 公共依赖不变量:单包发布与全量发布都必须先过(消费方依赖范围/external/装载行一致);
-  // --skip-test 只跳过测试,不得绕过该门。
+function checkCommonTools() {
   console.log('  $ node scripts/check-common-tools.mjs')
   const common = spawnSync(process.execPath, [join(repoRoot, 'scripts', 'check-common-tools.mjs')], { cwd: repoRoot, stdio: 'inherit', windowsHide: true })
   if (common.error) fail(`公共依赖检查启动失败: ${common.error.message}`)
   if (common.status !== 0) fail(`公共依赖检查未通过(exit ${common.status}),中止发布`)
+}
+
+/** 只有全仓目标执行聚合测试。 */
+function aggregateGate() {
+  if (opts.dryRun) {
+    if (opts.skipTest) console.log('dry-run:--skip-test 将跳过全仓聚合门和目标包测试')
+    else console.log(opts.all
+      ? 'dry-run:全量发布将先运行 node scripts/aggregate-tests.mjs --rounds 1 聚合门,再逐包测试'
+      : 'dry-run:指定包发布只运行目标包测试,不运行全仓聚合门')
+    return
+  }
+  checkCommonTools()
   if (opts.skipTest) {
     console.log('WARN  --skip-test:测试已显式跳过,发布未经测试验证')
     return
   }
-  if (opts.target !== 'all') {
-    console.log('单包发布:全仓聚合门不运行,目标包测试在发版前执行')
+  if (!opts.all) {
+    console.log('指定包发布:全仓聚合门不运行,目标包测试在发版前执行')
     return
   }
   console.log('  $ node scripts/aggregate-tests.mjs --rounds 1(全量发布门引用 CI 同源单测)')
@@ -499,9 +466,13 @@ function aggregateGate() {
   if (compatVersions.length === 0) console.log('INFO  无 compat 结论留档(聚合门已过;兼容面未覆盖)')
 }
 
+const publishOrder = topoSortPackages(opts.targets)
+console.log(`准备顺序(依赖优先): ${publishOrder.join(', ')}`)
 aggregateGate()
-const publishOrder = opts.target === 'all' ? topoSortPackages(opts.targets) : opts.targets
-if (opts.target === 'all') console.log(`发布顺序(依赖优先): ${publishOrder.join(', ')}`)
-for (const name of publishOrder) publishOne(name, opts)
+const prepared = publishOrder.map(dir => prepareOne(dir, opts)).filter(Boolean)
+if (prepared.length) {
+  console.log(`\n整批准备完毕，连续上传 ${prepared.length} 个包: ${prepared.map(p => `${p.name}@${p.version}`).join(', ')}`)
+  for (const pkg of prepared) uploadOne(pkg, opts)
+  if (!opts.dryRun) for (const pkg of prepared) reportPublished(pkg)
+}
 console.log('\n完成')
-process.exitCode = exitCode

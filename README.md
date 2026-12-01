@@ -94,23 +94,24 @@ dsh-usage-panel 的无 IO 纯逻辑层(`src/parsers.mjs`)由其 npm test 覆盖�
 
 ## 发布
 
-推荐走仓库级发版脚本(内置版本校验、测试、发布后回读验证与打 tag):
+唯一入口是 `node scripts/publish.mjs <包名...|all> [--bump patch|minor|major]`。用空格分隔一个或多个 `packages/` 下的目录名，重复名称只处理一次。脚本仅在选中范围内按依赖优先排序。要选全仓，单独传 `all`。
 
 ```sh
-node scripts/publish.mjs dsh-usage-panel              # 发单个包
-node scripts/publish.mjs all                          # 按序发全部
-node scripts/publish.mjs <包名> --dry-run             # 只打印动作,不执行
-node scripts/publish.mjs <包名> --bump patch          # 本地版本已发布时自动升 patch 再发
+node scripts/publish.mjs dsh-usage-panel  # 单包
+node scripts/publish.mjs all              # 全仓
+
+# 库和消费方都需要升 patch 时，先预览，再按相同参数正式发布
+node scripts/publish.mjs dsh-usage-panel dsh-common-tools --bump patch --dry-run
+node scripts/publish.mjs dsh-usage-panel dsh-common-tools --bump patch
 ```
 
-规则:
+显式 `--bump` 对范围内每个本地版本等于线上版本的包强制升同一位，即使上次 tag 后没有改动。各包升位不同时，先分别提交目标版本，再按原范围运行且不带 `--bump`。首发或本地版本高于线上时使用已提交的版本，低于线上则拒绝。
 
-- 版本管控以 git tag 为事实源:每包独立 tag,形如 `<npm包名斜杠换连字符>-v<版本>`(如 `@mzzsfy-dsh-usage-panel-v0.1.0`);发布成功后脚本自动提交该包版本号变更并把 tag 打在该提交上,推送由维护者执行(`git push --tags`)
-- 发版判定(本地版本==线上时)以 tag 后的包目录提交数为准:无提交 → 跳过(该包无需发版);有提交 → 拒绝发布并提示提交数,须显式 `--bump` 才发(防止代码已变而版本号未动被漏发);本地 tag 缺失 → 拒绝发布并提示缺失 tag(与 `scripts/publish.mjs` 同一判定,不再自动补打)
-- 本地版本低于线上时拒绝发布(防版本回退);高于线上时直接发布(`--bump` 仅适用于本地等于线上的场景)
-- 各包不提供单包发布脚本,发版唯一入口是 `scripts/publish.mjs`(单包与全量同一套洁净门、测试门与 tag 判定)
-- 发布要求本机已 `npm login`(2FA 账号按回车走浏览器认证,或使用 automation token)
-- 单包发布只运行目标包的有效 `npm test`;缺少或为空的 `test` script 时拒绝发布。`all` 运行全仓聚合门后，只对有有效 `test` script 的包逐个运行测试;`--skip-test` 会跳过聚合门与目标包测试并警告未经测试发布(公共依赖检查仍强制执行),仅作显式豁免。
+1. **先准备整批。** 脚本检查发布范围已提交并查询线上版本。显式指定的每个待发包都须有有效的 `npm test` 并通过。`all` 先运行全仓聚合，再对有测试脚本的待发包逐个测试。随后按需提交各包版本，打包并保留 `.tgz` 与 `release.json`。任一准备步骤失败，本次零上传，但可能已有本地版本提交。修复失败项后，逐包核对哪些仍需升位。
+2. **再连续上传。** 在交互终端按 npm 提示完成网页认证。同一 IP、同一凭据下，npm 网页可选择在五分钟内记住操作。能否复用以及期间可发多少包由 npm 决定。脚本依次上传准备好的原 `.tgz`，每包成功即将本地 tag 打在该包打包时记录的 commit 上，整批上传结束后才回读 registry。
+3. **上传中断时续发。** 上传或写 tag 失败即停止，已上传的包保留。若已知上传成功或线上已有同版本，但缺本地 tag，等该版本在线可读后，用 `release.json` 核对 registry tarball 的 SHA-512，确认打包时记录的 commit 后恢复 tag。若已有该版本的本地 tag，registry 仍显示旧版本或 404，等该版本在线可见。然后按原范围**不带 `--bump`** 重跑，已成功且 tag 后无改动的包会跳过。
+
+测试豁免、版本判定与 tag 推送见[发布规约](DEVELOPMENT/structure-and-release.md)。
 
 ## License
 
