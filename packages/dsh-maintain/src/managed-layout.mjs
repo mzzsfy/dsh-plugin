@@ -237,19 +237,12 @@ export async function switchLink(layout, target, symlinkImpl = symlink, assertCa
 }
 
 export async function activateInstallation(layout, candidatePackage, { runningPackage, writeEntryImpl = writeEntry, switchLinkImpl = switchLink, symlinkImpl = symlink, assertCanSwitch = () => {} } = {}) {
-  const candidate = await realpath(candidatePackage)
-  const expectedSlot = await selectInactiveSlot(layout, runningPackage)
-  if (!samePath(candidate, join(expectedSlot, ...PACKAGE_PARTS))) throw new Error('候选不在空闲安装目录')
-  await assertRealDirectory(expectedSlot)
-  const manifest = JSON.parse(await readFile(join(candidate, 'package.json'), 'utf8'))
-  if (manifest.name !== PACKAGE_NAME || manifest.bin?.dsh !== layout.bin) throw new Error('候选bin入口路径变化')
-  const cli = join(candidate, layout.bin)
-  if (!(await stat(cli)).isFile() || !samePath(await realpath(cli), cli)) throw new Error('候选bin不是预期真实文件')
-  const changes = await entryChanges(layout)
-  const before = await selectedPackage(layout)
+  let prepared
+  try { prepared = await prepareActivation(layout, candidatePackage, runningPackage) } catch (error) {
+    throw Object.assign(error, { rollbackFailed: false })
+  }
+  const { candidate, expectedSlot, manifest, changes, before } = prepared
   const applied = []
-  await mkdir(join(layout.root, 'log'), { recursive: true })
-  await writeFile(join(layout.root, 'log', 'entries.json'), JSON.stringify(changes))
   let guardRejection
   try {
     await switchLinkImpl(layout, candidate, symlinkImpl, () => {
@@ -279,4 +272,20 @@ export async function activateInstallation(layout, candidatePackage, { runningPa
     }
     throw error
   }
+}
+
+async function prepareActivation(layout, candidatePackage, runningPackage) {
+  const candidate = await realpath(candidatePackage)
+  const expectedSlot = await selectInactiveSlot(layout, runningPackage)
+  if (!samePath(candidate, join(expectedSlot, ...PACKAGE_PARTS))) throw new Error('候选不在空闲安装目录')
+  await assertRealDirectory(expectedSlot)
+  const manifest = JSON.parse(await readFile(join(candidate, 'package.json'), 'utf8'))
+  if (manifest.name !== PACKAGE_NAME || manifest.bin?.dsh !== layout.bin) throw new Error('候选bin入口路径变化')
+  const cli = join(candidate, layout.bin)
+  if (!(await stat(cli)).isFile() || !samePath(await realpath(cli), cli)) throw new Error('候选bin不是预期真实文件')
+  const changes = await entryChanges(layout)
+  const before = await selectedPackage(layout)
+  await mkdir(join(layout.root, 'log'), { recursive: true })
+  await writeFile(join(layout.root, 'log', 'entries.json'), JSON.stringify(changes))
+  return { candidate, expectedSlot, manifest, changes, before }
 }

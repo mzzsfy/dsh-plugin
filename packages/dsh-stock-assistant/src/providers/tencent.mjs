@@ -70,7 +70,10 @@ export const tencent = {
       if (e instanceof StockError) throw e
       throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
     }
-    if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    }
     const text = new TextDecoder('gbk').decode(await response.arrayBuffer())
     const seen = new Set(), items = []
     for (const line of text.split(';')) {
@@ -117,7 +120,10 @@ export const tencent = {
       if (e instanceof StockError) throw e
       throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
     }
-    if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    }
     const body = await response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
     const data = body?.data?.[symbol]
     const rows = data && firstArray(data)
@@ -148,7 +154,10 @@ export const tencent = {
       if (e instanceof StockError) throw e
       throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
     }
-    if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    }
     const body = await response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
     const data = body?.data?.[symbol]?.data
     const rows = Array.isArray(data?.data) ? data.data : []

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
+import { snapshotFixture } from './client-snapshot-fixture.mjs'
 
 const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
 const ok = data => ({ ok: true, json: async () => ({ ok: true, data }) })
@@ -16,16 +17,18 @@ const snapshot = ({ epoch = 'a', seq = 1, revision = 1, routingRevision = 5, rou
   control: { revision, providers, routes: [route('kline')], watchlist: { order: [], items: {} }, preferences: {} },
 })
 function runtime(t, request, timers = {}) {
+  const tools = snapshotFixture()
   let plugin
   const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(() => ({})) } } }
   vm.runInNewContext(source, { window, AbortController, URLSearchParams, crypto, setTimeout, clearTimeout, setInterval, clearInterval, ...timers })
   const value = plugin.__testing.createPageRuntime({
-    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {} } },
+    layout: { panelInfo: { getSnapshot: () => ({ activePanelId: 'stock-assistant' }), subscribe: () => () => {} } },
     bus: { publish() {}, subscribe: () => () => {} },
-    tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
+    tools,
     document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     fetch: (url, options) => request(new URL(url, 'http://fixture'), options),
   })
+  tools.ready()
   t.after(() => value.dispose())
   return value
 }

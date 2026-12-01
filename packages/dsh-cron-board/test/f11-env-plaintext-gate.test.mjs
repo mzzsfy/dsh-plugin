@@ -268,7 +268,6 @@ function createHarness({ envRow = ENV_ROW, plaintext = 'value' } = {}) {
     __ModuleLoader__: { load: (definition) => { holder.definition = definition } },
     addEventListener() {},
     removeEventListener() {},
-    confirm: () => true,
   }
   const requireStub = (name) => {
     if (name === 'react') return ReactStub

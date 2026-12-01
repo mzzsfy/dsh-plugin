@@ -30,8 +30,11 @@ test('初始控制状态内置免凭据默认实例与全市场五能力路由',
   assert.equal(klineBackups.length, 3, 'K线备源只覆盖沪深港(腾讯美股需先建立代码映射)')
   assert.ok(fallbacks.every(route => ['quotes', 'kline', 'trend'].includes(route.capability)), '目录与搜索不得配置备用源')
   assert.ok(fallbacks.every(route => route.failoverMode === 'network'))
-  // 分时只有东财供得出, 默认不给备源: 备源不支持分时只会把请求打给一个恒拒绝的源
-  assert.equal(fallbacks.some(route => route.capability === 'trend'), false, '分时不设备源')
+  // 分时备源只到腾讯能给出分钟线的沪深港: 美股没有分钟线, 配了也只会打给恒拒绝的源
+  const trendBackups = fallbacks.filter(route => route.capability === 'trend')
+  assert.equal(trendBackups.length, 3, '分时备源只覆盖沪深港')
+  assert.ok(trendBackups.every(route => route.fallbackInstanceIds[0] === 'tx-backup'), '分时备源为腾讯')
+  assert.ok(trendBackups.every(route => ['XSHG', 'XSHE', 'XHKG'].includes(route.market)))
   const backupOf = m => control.providers.find(p => p.adapterId === (m === 'XNAS' || m === 'XNYS' ? 'xueqiu' : 'sina')).id
   assert.ok(quoteBackups.every(route => route.fallbackInstanceIds[0] === backupOf(route.market)), '沪深港备新浪、美股备雪球')
   assert.ok(quoteBackups.every(route => BACKUP_MARKETS.includes(route.market)))

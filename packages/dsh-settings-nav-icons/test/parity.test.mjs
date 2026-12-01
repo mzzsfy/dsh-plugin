@@ -9,7 +9,6 @@ import { dirname, join } from 'node:path'
 import * as logic from '../src/logic.mjs'
 
 const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const SELECTOR_LABEL = '.VOzbGW_navLabel'
 
 // 从 client.js 提取标记段,构造同接口的纯逻辑实现;注入常量从源码解析,
 // 单边改常量时对表立即失真而非静默验证过时值。mutateSection 供负向验证用:
@@ -26,10 +25,10 @@ function clientLogic({ mutateSection = (section) => section } = {}) {
     return m[1]
   }
   const factory = new Function(
-    'ATTR_MARK', 'SELECTOR_LABEL',
-    section + '; return { ICONS, DECLARED_ICONS, ALIAS_GROUPS, FALLBACK, GLYPHS, GEAR_PATHS, SVG_MAX_CHARS, SVG_GATE_CACHE_MAX, STROKE_ATTRS, NAME_RULES, SVG_TAG_ALLOW, SVG_ATTR_GLOBAL, SVG_ATTR_BY_TAG, SVG_COLOR_ATTRS, SVG_SHAPE_ATTRS, SVG_NON_RENDERED, SVG_POINTS_MIN_PAIRS, SVG_PATH_PARAMS, SVG_PATH_COMMAND_RE, SVG_PATH_TOKEN_RE, SVG_FRAGMENT_TAG_RE, SVG_FRAGMENT_ATTR_RE, SVG_NS, SVG_WS, SVG_NAME_MAX, SVG_MAX_DEPTH, SVG_ID_RE, SVG_HEX_RE, SVG_FUNC_RE, SVG_KEYWORD_RE, SVG_LOCAL_REF_RE, SVG_SPRITE_ID_RE, ATTR_MARK, SELECTOR_LABEL, poolIndexOf, resolveIcon, svgInner, svgInnerDraws, resolveForLabel, themedIcon, lookupWithAlias, aliasKeysOf, svgMarkupAllowed, svgAttributeAllowed, svgColorAllowed, pathDraws, svgShapeDraws, officialSpriteRestore, isGear, clearInjected, decide, applyDecision, decideAvatar, avatarApplied, applyAvatar };',
+    'ATTR_MARK',
+    section + '; return { ICONS, DECLARED_ICONS, ALIAS_GROUPS, FALLBACK, GLYPHS, GEAR_PATHS, SVG_MAX_CHARS, SVG_GATE_CACHE_MAX, STROKE_ATTRS, NAME_RULES, SVG_TAG_ALLOW, SVG_ATTR_GLOBAL, SVG_ATTR_BY_TAG, SVG_COLOR_ATTRS, SVG_SHAPE_ATTRS, SVG_NON_RENDERED, SVG_POINTS_MIN_PAIRS, SVG_PATH_PARAMS, SVG_PATH_COMMAND_RE, SVG_PATH_TOKEN_RE, SVG_FRAGMENT_TAG_RE, SVG_FRAGMENT_ATTR_RE, SVG_NS, SVG_WS, SVG_NAME_MAX, SVG_MAX_DEPTH, SVG_ID_RE, SVG_HEX_RE, SVG_FUNC_RE, SVG_KEYWORD_RE, SVG_LOCAL_REF_RE, SVG_SPRITE_ID_RE, ATTR_MARK, poolIndexOf, resolveIcon, svgInner, svgInnerDraws, resolveForLabel, themedIcon, lookupWithAlias, aliasKeysOf, svgMarkupAllowed, svgAttributeAllowed, svgColorAllowed, pathDraws, svgShapeDraws, officialSpriteRestore, isGear, clearInjected, decide, applyDecision, decideAvatar, avatarApplied, applyAvatar };',
   )
-  return factory(pick('ATTR_MARK'), pick('SELECTOR_LABEL'))
+  return factory(pick('ATTR_MARK'))
 }
 
 // 安全门文法常量与文法正则的同源断言面:纯标量与正则(source+flags)逐项对表。
@@ -91,11 +90,8 @@ function makeCell(labelText, { marked = false, stale = null, gear, noSvg = false
   }
   const cell = {
     dataset: {},
+    lastElementChild: { textContent: labelText },
     svgs: noSvg ? [] : [official],
-    querySelector(sel) {
-      if (sel === SELECTOR_LABEL) return { textContent: labelText }
-      return null
-    },
     querySelectorAll(sel) {
       if (sel === 'svg') return cell.svgs
       if (sel === '[data-navic="1"]') return cell.svgs.filter((s) => s.dataset.navic === '1')
@@ -652,7 +648,7 @@ function defineScenarios(prefix, L) {
     assert.equal(resolveIcon(plain), plain, '内置风格属性组合接受')
     assert.equal(resolveIcon('<svg><g transform="translate(1 2)"><rect x="1" y="1" width="2" height="2" rx=".5" fill="#0af" stroke="rgb(1, 2, 3)" opacity="0.8"/></g></svg>') !== undefined, true, '几何/十六进制/rgb 接受')
     assert.equal(resolveIcon('<svg><circle cx="8" cy="8" r="5.5" fill="red" stroke="hsl(0 0% 0%)"/></svg>') !== undefined, true, '命名色与 hsl() 接受')
-    assert.equal(resolveIcon('<svg class="VOzbGW_navIcon" aria-hidden="true" role="img" data-navic="1"><path d="M0 0L1 1"/></svg>') !== undefined, true, '壳层属性(含本包记账)接受')
+    assert.equal(resolveIcon('<svg class="navic-icon" aria-hidden="true" role="img" data-navic="1"><path d="M0 0L1 1"/></svg>') !== undefined, true, '壳层属性(含本包记账)接受')
   })
 
   test(prefix + '安全门矩阵(属性值策略单元):颜色门与本地引用门', () => {
@@ -936,7 +932,6 @@ const client = clientLogic()
 test('两份实现常量同源', () => {
   assert.equal(logic.STROKE_ATTRS, client.STROKE_ATTRS)
   assert.equal(logic.ATTR_MARK, client.ATTR_MARK)
-  assert.equal(logic.SELECTOR_LABEL, client.SELECTOR_LABEL, 'label 选择器同源(精确匹配桩防子串容忍)')
   assert.deepEqual(logic.GEAR_PATHS, client.GEAR_PATHS, '两代齿轮前缀同源')
   assert.deepEqual(logic.ALIAS_GROUPS, client.ALIAS_GROUPS, '别名组同源')
 })

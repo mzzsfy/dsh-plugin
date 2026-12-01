@@ -22,8 +22,8 @@ test('缺目录与过期日历按需同步，不由每次搜索反复抓全量�
   let calls = 0
   const catalog = createCatalog({ state, getControl: () => config, router: { select: () => ({ instance: { id: 'a' } }) }, executor: { run: async (instance, cap) => { calls++; return { items: cap === 'calendar' ? [{ date: new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10), isOpen: true }] : [], complete: true } } } })
   assert.equal(typeof catalog.ensure, 'function')
-  await catalog.ensure(); await catalog.ensure()
-  assert.equal(calls, 2)
-  catalog.search('茅台'); assert.equal(calls, 2)
+  await catalog.ensure(undefined, ['XSHG']); await catalog.ensure(undefined, ['XSHG'])
+  assert.equal(calls, 1, '自选只预热对应市场的日历')
+  catalog.search('茅台'); assert.equal(calls, 1)
   catalog.dispose(); await state.close()
 })

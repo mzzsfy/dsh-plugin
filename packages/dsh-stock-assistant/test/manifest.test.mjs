@@ -17,8 +17,11 @@ test('装配守卫：生产client无打包依赖/React副本，公共依赖exter
   assert.deepEqual(prefKeys.sort(), ['ssb-float-alert', 'ssb-floating', 'ssb-guides'], '本地显示偏好的 key 集合固定')
   // 连属性访问一起数: 只盯 get/setItem 的话, clear()/removeItem/key 属性/sessionStorage 都能绕过去
   const storageHits = [...client.matchAll(/(?:local|session)Storage\b(\.[A-Za-z]+|\[[^\]]*\])?/g)].map(m => m[0])
-  assert.deepEqual(storageHits.sort(), ['localStorage.getItem', 'localStorage.setItem'], 'localStorage 只允许出现在 readPref/writePref 里')
-  assert.doesNotMatch(client, /sessionStorage|indexedDB/, '业务数据一律走宿主存储')
+  assert.deepEqual(storageHits.filter(hit => hit.startsWith('localStorage')).sort(), ['localStorage.getItem', 'localStorage.setItem'], '持久本地存储只允许显示偏好')
+  const receipts = client.slice(client.indexOf('const writeStorageKey'), client.indexOf('function forgetWrite'))
+  assert.ok(receipts.includes('window.sessionStorage'))
+  assert.doesNotMatch(client.replace(receipts, ''), /sessionStorage\b/, '页签存储只用于未决写入编号')
+  assert.doesNotMatch(client, /indexedDB/, '业务数据只存宿主')
   // 光固定两个常量的值不够: 再来一个 key 只要复用 readPref 就能绕过 key 集合的约束
   const literalCalls = [...client.matchAll(/(?:readPref|writePref)\(\s*['"]/g)]
   assert.deepEqual(literalCalls, [], 'readPref/writePref 只接受常量 key, 不接受就地写的字面量')

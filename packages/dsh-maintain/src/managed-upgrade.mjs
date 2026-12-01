@@ -101,13 +101,14 @@ export async function validateCandidate({ slot, candidatePackage, env, nodePath 
 }
 
 export async function performManagedUpgrade({ layout, runningPackage, targetVersion, registryBase, env,
-  install = installCandidate, validate, beforeSwitch, withSwitchLock = (commit) => commit(), assertCanSwitch, activate = activateInstallation, onPhase = () => {}, onOutput = () => {}, activePackages = [], operationId = randomUUID(), nodePath, npmCli, previousVersion = null, profileId }) {
+  install = installCandidate, validate, beforeSwitch, withSwitchLock = (commit) => commit(), assertCanSwitch, activate = activateInstallation, onPhase = () => {}, onOutput = () => {}, activePackages = [], operationId = randomUUID(), nodePath, npmCli, previousVersion = null, profileId,
+  openUpgradeLock = open, saveState = saveManagedState }) {
   if (!parseSemver(targetVersion)) throw new Error('必须指定合法精确版本')
   if (typeof validate !== 'function' || typeof beforeSwitch !== 'function') throw new Error('缺少隔离验证或提交前门控')
   await mkdir(layout.root, { recursive: true })
   const lockPath = join(layout.root, 'upgrade.lock')
   let handle
-  try { handle = await open(lockPath, 'wx') } catch (error) {
+  try { handle = await openUpgradeLock(lockPath, 'wx') } catch (error) {
     if (error.code === 'EEXIST') throw new Error('升级锁存在(残留待人工核验,内容含 operationId/pid/startedAt): ' + lockPath)
     throw error
   }
@@ -121,7 +122,7 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
   }
   const phase = async value => {
     state.phase = value
-    await saveManagedState(layout, state)
+    await saveState(layout, state)
     operationRecorded = true
     onPhase({ ...state })
   }
@@ -153,22 +154,35 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
     let commitError
     let activated
     try {
-      activated = await withSwitchLock(async () => {
+      activated = await withSwitchLock(async (writeAtomic) => {
+        let undo
+        let rejectedByGuard = false
         try {
-          await beforeSwitch({ candidatePackage: pkg, operationId })
+          undo = await beforeSwitch({ candidatePackage: pkg, operationId, writeAtomic })
           state.slot = slot === layout.a ? 'a' : 'b'
           state.targetPackage = pkg
           state.phase = 'awaiting-restart'
           state.switchedAt = Date.now()
-          await saveManagedState(layout, state)
+          await saveState(layout, state)
           // 进入切换后由布局层完成提交或报告不确定。
           activationStarted = true
-          const result = await activate(layout, pkg, { runningPackage, assertCanSwitch })
+          const result = await activate(layout, pkg, { runningPackage, assertCanSwitch: () => {
+            try { assertCanSwitch?.() } catch (error) { rejectedByGuard = true; throw error }
+          } })
           switched = true
           return result
         } catch (error) {
           commitError = error
-          throw error
+          if (typeof undo === 'function' && !switched) {
+            if (!activationStarted || rejectedByGuard || (error.rollbackFailed === false && !error.indeterminate)) {
+              try { await undo() } catch (restore) {
+                commitError = Object.assign(new AggregateError([error, restore], error.message + '；恢复冷启动清单失败: ' + restore.message), { indeterminate: true })
+              }
+            } else {
+              error.indeterminate = true
+            }
+          }
+          throw commitError
         }
       })
     } catch (error) {
@@ -188,7 +202,7 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
     state.error = error.message
     if (operationRecorded) {
       try {
-        await saveManagedState(layout, state)
+        await saveState(layout, state)
         onPhase({ ...state })
       } catch (writeError) {
         keepLock = true
@@ -203,7 +217,10 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
     error.requiresHostExit = requiresHostExit
     throw error
   } finally {
-    await handle.close()
+    try { await handle.close() } catch (error) {
+      keepLock = true
+      console.warn('[dsh-maintain] 升级锁关闭失败(已保留供人工核验): ' + (error?.message ?? error))
+    }
     // 锁删除失败不掩盖原错误:残留锁由下一次请求拒绝并提示人工核验
     try { if (!keepLock) await rm(lockPath, { force: true }) } catch (lockError) {
       console.warn('[dsh-maintain] 升级锁删除失败(已保留供人工核验): ' + (lockError?.message ?? lockError))

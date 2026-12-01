@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
+import { snapshotFixture } from './client-snapshot-fixture.mjs'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 async function loadPlugin(options = {}) {
@@ -22,7 +23,7 @@ async function loadPlugin(options = {}) {
 
 // 与 client-edge 同款测试时钟: 只推进显式 advance/until, 不让真实退避与用例超时窗口竞速
 function createTestClock() {
-  let now = 0, seq = 0
+  let now = Date.now(), seq = 0
   const pending = new Map()
   const set = kind => (fn, ms = 0, ...rest) => {
     if (ms === 0) return setImmediate(() => fn(...rest))
@@ -46,30 +47,31 @@ function createTestClock() {
       }
     }
   }
-  return { setTimeout: set('timeout'), clearTimeout: clear, setInterval: set('interval'), clearInterval: clear, advance }
+  return { setTimeout: set('timeout'), clearTimeout: clear, setInterval: set('interval'), clearInterval: clear, advance, now: () => now }
 }
 
 const jsonResponse = payload => ({ ok: true, status: 200, async json() { return payload } })
 const emptyControl = (overrides = {}) => ({ revision: 1, routingRevision: 0, watchlist: { order: [], items: {} }, preferences: {}, providers: [], routes: [], ...overrides })
 const snapshot = (seq, control, quotes = {}) => ({ serverEpoch: 'a', snapshotSeq: seq, routingRevision: 0, routeSelections: {}, quotes, control })
 
-async function runtimeWith(fetchImpl) {
-  let plugin, snapshotRefresh, onReset
+async function runtimeWith(fetchImpl, doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })) {
+  let plugin, onReset
+  const tools = snapshotFixture()
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
   const clock = createTestClock()
   const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(() => ({})) } } }
   vm.runInNewContext(source, {
     window, console, AbortController, URLSearchParams, crypto: globalThis.crypto, fetch: fetchImpl,
+    Date: class extends Date { static now() { return clock.now() } },
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval, clearInterval: clock.clearInterval,
   })
-  const doc = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
   const value = plugin.__testing.createPageRuntime({
     layout: { panelInfo: { getSnapshot: () => ({ activePanelId: 'stock-assistant' }), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
     bus: { publish() {}, subscribe: (fn, options) => { onReset = options?.onReset; return () => {} } },
-    tools: { createSnapshotRefresh: fn => { snapshotRefresh = fn; return { refresh() {}, dispose() {} } } },
-    document: doc,
+    tools, document: doc,
   })
-  return { value, clock, pull: () => snapshotRefresh(), reset: () => onReset?.() }
+  tools.ready()
+  return { value, clock, pull: () => value.loadPageSnapshot(), reset: () => onReset?.() }
 }
 
 test('K4 Select 当前值不在选项里时显示异常项, 不静默回退首个选项', async () => {
@@ -190,7 +192,7 @@ test('K5 客户端 peek 报价: 随 refresh 响应私有保存, 关闭详情即�
 test('K7 浏览页在目录同步失败时给出原因与重试入口', async () => {
   const { plugin } = await loadPlugin()
   const state = {
-    view: { view: 'browse', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, browseSyncing: true, browseSyncError: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' }, sort: 'manual', alias: '', browsePeek: {} },
+    view: { view: 'browse', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, browseSyncing: false, browseSyncError: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' }, sort: 'manual', alias: '', browsePeek: {} },
     busy: {}, candidates: [], composing: false, undo: null, error: '', errorCode: '', paused: false,
     data: { control: emptyControl(), quotes: {}, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false },
   }
@@ -206,7 +208,7 @@ test('K7 浏览页停在原地也能从轮询响应拿到同步失败', async ()
   let browseCalls = 0
   const queue = [
     { syncing: true, syncError: null, total: 0, items: [] },
-    { syncing: true, syncError: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' }, total: 0, items: [] },
+    { syncing: false, syncError: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' }, total: 0, items: [] },
   ]
   const fetchImpl = async url => {
     const path = String(url).replace('/api/stock-assistant', '')
@@ -220,11 +222,120 @@ test('K7 浏览页停在原地也能从轮询响应拿到同步失败', async ()
   assert.equal(value.getSnapshot().view.browseSyncing, true)
   assert.equal(value.getSnapshot().view.browseSyncError, null)
   await clock.advance(5000)
-  assert.equal(value.getSnapshot().view.browseSyncing, true, '失败前仍是同步中')
+  assert.equal(value.getSnapshot().view.browseSyncing, false, '任务失败后解除同步态')
   assert.equal(value.getSnapshot().view.browseSyncError?.code, 'NO_ROUTE', '轮询拿到失败原因')
   assert.equal(browseCalls, 2)
   await clock.advance(10000)
   assert.equal(browseCalls, 2, '失败后停止轮询, 等用户重试')
+})
+
+test('目录增量刷新保留旧行，终态清进度，其后不再轮询', async () => {
+  const row = { id: 'XSHG:equity:600519', code: '600519', officialName: '已有标的', exchange: 'XSHG' }
+  const results = [
+    { syncing: true, items: [row], total: 1, stale: true, progress: { loaded: 1, total: 8 } },
+    { syncing: true, items: [], total: 0, progress: { loaded: 2, total: 8 } },
+    { syncing: false, items: [], total: 0, syncError: { code: 'NETWORK', message: '来源断开' }, progress: { loaded: 2, total: 8 } },
+  ]
+  let calls = 0
+  const { value, clock } = await runtimeWith(async () => jsonResponse({ ok: true, data: results[calls++] }))
+  try {
+    value.applySnapshot(snapshot(1, emptyControl()))
+    value.updateView({ view: 'browse' })
+    await value.loadBrowse('XSHG', 0)
+    await clock.advance(5000)
+    assert.equal(value.getSnapshot().view.browseRows[0].id, row.id)
+    assert.equal(value.getSnapshot().view.browseProgress.loaded, 2)
+    await clock.advance(5000)
+    const view = value.getSnapshot().view
+    assert.equal(view.browseRows[0].id, row.id)
+    assert.equal(view.browseSyncing, false)
+    assert.equal(view.browseSyncError.message, '来源断开')
+    const { plugin } = await loadPlugin()
+    const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: value, layout: {} }))
+    assert.match(html, /已有标的/)
+    assert.match(html, /来源断开/)
+    assert.match(html, /重试同步/)
+    assert.doesNotMatch(html, /同步中|后台更新中/)
+    await clock.advance(10_000)
+    assert.equal(calls, 3)
+  } finally { value.dispose() }
+})
+
+test('目录页隐藏立即取消轮询读取，恢复只补读所选市场与页码', async () => {
+  const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+  const held = Promise.withResolvers(), calls = [], control = emptyControl()
+  const result = (id, syncing) => jsonResponse({ ok: true, data: { serverEpoch: 'a', routingRevision: 0, syncing, items: [{ id }], total: 90 } })
+  const { value, clock } = await runtimeWith(async (url, { signal }) => {
+    if (stripBase(url) === '/snapshot') return jsonResponse({ ok: true, data: snapshot(2, control) })
+    const params = new URL(url, 'http://fixture').searchParams
+    calls.push({ market: params.get('market'), offset: params.get('offset'), signal })
+    return calls.length === 2 ? held.promise : result(calls.length === 1 ? '旧记录' : '新记录', calls.length === 1)
+  }, doc)
+  const visibility = phase => { doc.visibilityState = phase; doc.dispatchEvent(new Event('visibilitychange')) }
+  try {
+    value.applySnapshot(snapshot(1, control))
+    value.updateView({ view: 'browse', browseMarket: 'XSHE', browseOffset: 50 })
+    await value.loadBrowse('XSHE', 50)
+    await clock.advance(5000)
+    assert.equal(calls.length, 2)
+    visibility('hidden')
+    assert.equal(calls[1].signal.aborted, true)
+    await value.loadBrowse('XSHG', 0)
+    await clock.advance(15_000)
+    assert.equal(calls.length, 2, '后台手动入口与轮询都不读目录')
+    visibility('visible')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls.map(({ market, offset }) => [market, offset]), Array.from({ length: 3 }, () => ['XSHE', '50']))
+    held.resolve(result('迟到旧记录', true))
+    await clock.advance(15_000)
+    assert.equal(value.getSnapshot().view.browseRows[0].id, '新记录')
+    assert.equal(calls.length, 3, '旧任务不得重启轮询')
+  } finally { held.resolve(result('清理', false)); value.dispose() }
+})
+
+test('首屏目录先于快照发出，首个快照到达即重取并拒绝迟到空结果', async () => {
+  const held = Promise.withResolvers(), signals = []
+  const result = items => jsonResponse({ ok: true, data: { serverEpoch: 'a', routingRevision: 0, complete: true, total: items.length, items } })
+  const { value, clock } = await runtimeWith(async (url, { signal }) => {
+    signals.push(signal)
+    return signals.length === 1 ? held.promise : result([{ id: '对账后的证券' }])
+  })
+  try {
+    value.updateView({ view: 'browse' })
+    assert.equal(signals.length, 1)
+    value.applySnapshot(snapshot(1, emptyControl()))
+    await clock.advance(0)
+    assert.equal(signals[0].aborted, true)
+    assert.equal(signals.length, 2)
+    assert.equal(value.getSnapshot().view.browseRows[0].id, '对账后的证券')
+    held.resolve(result([]))
+    await clock.advance(5000)
+    assert.equal(value.getSnapshot().view.browseRows[0].id, '对账后的证券')
+    assert.equal(signals.length, 2)
+  } finally { held.resolve(result([])); value.dispose() }
+})
+
+test('可见目录手动受理后补查当前页，不阻塞等待后台完成', async () => {
+  let submitted = false
+  const pageGate = Promise.withResolvers(), calls = []
+  const { value } = await runtimeWith(async (url, options) => {
+    const path = stripBase(url)
+    if (path === '/catalog-sync') { submitted = true; return jsonResponse({ ok: true, data: [{ capability: 'catalog', ok: true, pending: true }] }) }
+    if (path === '/snapshot') return jsonResponse({ ok: true, data: snapshot(2, emptyControl()) })
+    calls.push(new URL(url, 'http://fixture').searchParams.get('offset'))
+    if (submitted) await pageGate.promise
+    return jsonResponse({ ok: true, data: { items: [], total: 0 } })
+  })
+  try {
+    value.applySnapshot(snapshot(1, emptyControl()))
+    value.updateView({ view: 'browse' })
+    await value.loadBrowse('XSHG', 50)
+    const before = calls.length
+    assert.equal((await value.sync('XSHG'))[0].pending, true)
+    assert.deepEqual(calls.slice(before), ['50'])
+    assert.equal(value.getSnapshot().view.browseSyncing, true)
+    assert.equal(value.getSnapshot().busy.sync, false)
+  } finally { pageGate.resolve(); value.dispose() }
 })
 
 // K5: 关闭详情与在飞刷新之间的竞态 —— 晚到的 peek 响应不能重新写回页面内存
@@ -429,7 +540,7 @@ test('C3 搜索成功清 errorCode, 与 error 同生命周期', async () => {
   }
   const { value, clock } = await runtimeWith(fetchImpl)
   value.applySnapshot(snapshot(1, emptyControl()))
-  value.search('茅台')
+  value.updateView({ view: 'search' }); value.search('茅台')
   await clock.advance(400)
   assert.equal(value.getSnapshot().errorCode, 'CATALOG_NOT_READY')
   value.applySnapshot(snapshot(2, emptyControl({ revision: 2 })))
@@ -620,7 +731,7 @@ test('R3 宿主换代保留未保存草稿及其所属代次', async () => {
 
 test('R3 保存期间另一页已写入时，迟到的成功响应仍保留冲突与草稿', async () => {
   let release
-  const fetchImpl = () => new Promise(resolve => { release = () => resolve(jsonResponse({ ok: true, data: { revision: 5, unchanged: false } })) })
+  const fetchImpl = url => stripBase(url) === '/snapshot' ? jsonResponse({ ok: true, data: snapshot(3, emptyControl({ revision: 6 })) }) : new Promise(resolve => { release = () => resolve(jsonResponse({ ok: true, data: { revision: 5, unchanged: false } })) })
   const { value } = await runtimeWith(fetchImpl)
   value.applySnapshot(snapshot(1, emptyControl({ revision: 4 })))
   const providers = [{ id: 'p1', adapterId: 'tushare', enabled: true, credentialRef: null }]
@@ -638,7 +749,7 @@ test('R3 保存期间另一页已写入时，迟到的成功响应仍保留冲�
 // C3-3: keepRoutes 成功处理不能拿点击时闭包里的 providers/routes 覆盖保存期间的新输入
 test('R3 数据源保存在飞期间的新编辑不被点击时快照覆盖', async () => {
   let release
-  const fetchImpl = () => new Promise(resolve => { release = () => resolve(jsonResponse({ ok: true, data: { revision: 2, unchanged: false } })) })
+  const fetchImpl = url => stripBase(url) === '/snapshot' ? jsonResponse({ ok: true, data: snapshot(2, emptyControl({ revision: 2, providers: clickProviders })) }) : new Promise(resolve => { release = () => resolve(jsonResponse({ ok: true, data: { revision: 2, unchanged: false } })) })
   const { value } = await runtimeWith(fetchImpl)
   value.applySnapshot(snapshot(1, emptyControl({ revision: 1 })))
   const clickProviders = [{ id: 'p1', adapterId: 'tushare', enabled: true, credentialRef: null }]

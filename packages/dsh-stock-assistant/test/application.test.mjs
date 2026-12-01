@@ -8,7 +8,7 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { openState } from '../src/state.mjs'
 import { initialControl } from '../src/schemas.mjs'
-import { memoryStorage, operation } from './helpers.mjs'
+import { memoryStorage, operation, syncCatalog, waitForCatalog } from './helpers.mjs'
 import { provider, route } from './helpers.mjs'
 import { makeSecurity, StockError } from '../src/market-model.mjs'
 const security = makeSecurity('XSHG', '600519', '贵州茅台')
@@ -92,7 +92,7 @@ test('F02 进入面板时缓存新鲜则跳过重复拉取, 过期才刷新', as
   const checkedCatalog = await app.providerCheck({ ...config, capabilities: ['catalog'] })
   await app.configuration({ ...operation(), payload: config, checkIds: [checked.checkId, checkedCatalog.checkId] })
   clock += 1000
-  await app.sync({ market: 'XSHG', expectedRoutingRevision: app.snapshot().control.routingRevision })
+  await syncCatalog(app, 'XSHG')
   await app.watchlist({ ...operation(2, app.snapshot().control.revision), action: 'add', payload: { securityId: security.id } })
   const pageId = '00000000-0000-4000-8000-0000000000aa'
   // 每次进入前推进一拍: 组内节拍等待基于冻结时钟, 不推进会真实等待 1 秒
@@ -167,7 +167,7 @@ test('K11 概览时段判定与采集同源: 盘中旧报价 delayed, 收盘后 
   }
   const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], env: { DSH_STOCK_TUSHARE_TOKEN: 'x' }, now: () => clock })
   await app.configuration({ ...operation(), payload: { providers: [provider('q1', 'fake-q')], routes: [route('q1', 'XSHG', 'quotes'), route('q1', 'XSHG', 'catalog')] } })
-  await app.sync({ market: 'XSHG', expectedRoutingRevision: 1 })
+  await syncCatalog(app, 'XSHG')
   clock += 1000
   const trading = await app.browse({ market: 'XSHG', offset: 0, limit: 50 })
   assert.equal(trading.overview.sessionState, 'trading', '概览时段来自市场时段判定')
@@ -229,25 +229,29 @@ test('S3 刷新全失败时错误快照保留 peek 的 lastError 条目', async 
   await app.close()
 })
 
-// S5: 面板空闲才做后台预热。旧实现只写在 wanted 分支又要求 !demand.active(), 后台目录永不执行
-test('S5 面板空闲时按 60 秒节流执行后台目录预热', async () => {
-  let now = 1_000_000, calls = 0
-  const down = {
-    descriptor: { adapterId: 'cat-down', capabilities: ['catalog'], markets: ['XSHG'], instruments: ['equity'], maxQuoteBatch: 20 },
+test('S5 浏览一个市场只同步该市场，闲置和心跳不预热其他目录', async t => {
+  let now = 1_000_000
+  const calls = []
+  const adapter = {
+    descriptor: { adapterId: 'cat', capabilities: ['catalog'], markets: ['XSHG', 'XSHE'], instruments: ['equity'] },
     async probe(request) { return { status: 'ready', capability: request.capability } },
-    async catalog() { calls += 1; throw new StockError('NETWORK', '网络失败', 502) },
+    async catalog({ market }) { calls.push(market); return { items: [], complete: true } },
   }
-  const app = await createApplication({ storageDomain: memoryStorage(), providers: [down], env: { DSH_STOCK_TUSHARE_TOKEN: 'x' }, now: () => now })
-  await app.configuration({ ...operation(), payload: { providers: [provider('down-one', 'cat-down')], routes: [route('down-one', 'XSHG', 'catalog')] } })
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], env: { DSH_STOCK_TUSHARE_TOKEN: 'x' }, now: () => now })
+  t.after(() => app.close())
+  await app.configuration({ ...operation(), payload: { providers: [provider('cat-one', 'cat')], routes: ['XSHG', 'XSHE'].map(market => route('cat-one', market, 'catalog')) } })
   const pageId = crypto.randomUUID()
   app.demand({ pageId, generation: 1, active: true })
   app.demand({ pageId, generation: 2, active: false })
-  await waitFor(() => calls === 1, '面板空闲后应触发一次后台目录预热')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [])
+  await app.browse({ market: 'XSHE', offset: 0, limit: 50 })
+  await waitForCatalog(app, 'XSHE', state => state.complete)
   now += 61 * 1000
   app.demand({ pageId, generation: 3, active: true })
   app.demand({ pageId, generation: 4, active: false })
-  await waitFor(() => calls === 2, '超过 60 秒节流窗口后应允许再次预热')
-  await app.close()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['XSHE'])
 })
 
 // S7: securities 形状由 zod 校验, null 元素与坏市场枚举必须是 400 而不是 500
@@ -311,4 +315,53 @@ test('S9 自动故障切换后当前刷新以真实网络错误结束', async ()
   const afterSwitch = await app.refresh({ securities: [{ id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519' }] }).catch(e => e)
   assert.equal(afterSwitch.code, 'NETWORK', '切换后立即刷新备源, 不能被主源退避误伤成 RATE_LIMIT')
   await app.close()
+})
+// 目录是重接口: 手动连点两次就是成倍的页突发, 30 秒内必须拒绝并告知还要等多久
+test('S8b 手动目录同步 30 秒内重复触发被冷却拦下', async () => {
+  const adapter = {
+    descriptor: { adapterId: 'cat-quote', capabilities: ['catalog'], markets: ['XSHG'], instruments: ['equity'], credential: 'none' },
+    async probe(request) { return { status: 'ready', capability: request.capability } },
+    async catalog() { return { items: [makeSecurity('XSHG', '600001', '甲')], complete: true } },
+  }
+  let clock = 1000
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], now: () => clock })
+  await app.configuration({ ...operation(), payload: { providers: [{ ...provider('one', 'cat-quote'), credentialRef: null }], routes: [route('one', 'XSHG', 'catalog')] } })
+  const revision = () => app.snapshot().control.routingRevision
+  await syncCatalog(app, 'XSHG')
+  const [blocked] = await app.sync({ market: 'XSHG', expectedRoutingRevision: revision() })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.error.code, 'COOLDOWN')
+  assert.equal(blocked.error.retryAfterMs, 30_000, '冷却剩余时间要能被页面显示')
+  clock += 30_000
+  const again = await app.sync({ market: 'XSHG', expectedRoutingRevision: revision() })
+  assert.equal(again[0].ok, true, '冷却结束后可以再同步')
+  await app.close()
+})
+test('S5b 浏览目录连续失败按指数退避，退避窗口内不再回源', async t => {
+  let now = 1_000_000, calls = 0
+  const down = {
+    descriptor: { adapterId: 'cat-down', capabilities: ['catalog'], markets: ['XSHG'], instruments: ['equity'], credential: 'none' },
+    async probe(request) { return { status: 'ready', capability: request.capability } },
+    async catalog() { calls += 1; throw new StockError('NETWORK', '来源断开了连接', 502) },
+  }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [down], now: () => now })
+  await app.configuration({ ...operation(), payload: { providers: [{ ...provider('down-one', 'cat-down'), credentialRef: null }], routes: [route('down-one', 'XSHG', 'catalog')] } })
+  t.after(() => app.close())
+  const browse = () => app.browse({ market: 'XSHG', offset: 0, limit: 50 })
+  const attempt = async (elapsed, expected) => {
+    now += elapsed
+    await browse()
+    await waitFor(() => calls === expected, `预期 ${expected} 次回源`)
+    await waitForCatalog(app, 'XSHG', state => !state.syncing && state.syncError?.code === 'NETWORK')
+  }
+  await attempt(0, 1)
+  await attempt(30_000, 2)
+  await attempt(60_000, 3)
+  now += 119_999
+  const failed = await browse()
+  assert.equal(failed.syncing, false)
+  assert.equal(failed.syncError.code, 'NETWORK')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls, 3)
+  await attempt(1, 4)
 })

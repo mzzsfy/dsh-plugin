@@ -6,7 +6,7 @@ export const STROKE_ATTRS = 'fill="none" stroke="currentColor" stroke-width="1.5
 export const ATTR_MARK = 'data-navic'
 
 export function svgOf(inner) {
-  return '<svg ' + ATTR_MARK + '="1" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" class="VOzbGW_navIcon" aria-hidden="true">' + inner + '</svg>'
+  return '<svg ' + ATTR_MARK + '="1" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' + inner + '</svg>'
 }
 
 export function pathOf(d) {
@@ -517,8 +517,8 @@ export function svgInnerDraws(inner) {
   return false
 }
 
-// 官方 DOM 锚点:与 client.js 控制器字面量同源锁定(parity 断言对表)。
-export const SELECTOR_LABEL = '.VOzbGW_navLabel'
+// 官方 DOM 锚点:client.js 以宿主的 settings.section.icon slot 锚点(渲染器输出的
+// data-slot 字面量,与构建哈希无关)定位导航格,label 取格子 label 子节点文本。
 
 // 官方默认齿轮识别(三代):0.1.x 内联齿体 / 0.1.7 起 primitives 内联齿体 /
 // 0.2.2 起 sprite 引用形态(use[href^=…],内联 path 消失,语义由 sprite 名承载)。
@@ -725,8 +725,10 @@ export function hasExternalNavMark(cell) {
 //    回退——恢复官方原样(navicOrig 优先,data-icon 重建兜底),清账留 yield;
 // 3. 其余格子只认官方默认齿轮形态(sprite data-icon 声明 / 两代内联齿体),
 //    非默认形态一律不管;我方记账在即幂等或随 label 重写(语言切换)。
+// label 取格子最后一个元素子节点(宿主 navCell 的 label span):图标槽可能在
+// 首个子节点内且允许携带 <title> 等文本,不能用整格 textContent 拼 label。
 export function decide(cell) {
-  const labelNode = cell.querySelector(SELECTOR_LABEL)
+  const labelNode = cell.lastElementChild
   if (labelNode === null) return null
   const label = (labelNode.textContent || '').trim()
   if (label === '') return null

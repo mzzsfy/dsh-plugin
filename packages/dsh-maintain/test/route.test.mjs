@@ -7,14 +7,16 @@ import assert from 'node:assert/strict'
 import { Agent, createServer, request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 
 import { apply, BODY_MAX_BYTES, Config, DEFAULT_CHANNEL, DEFAULT_POLL_INTERVAL_SEC, DEFAULT_REGISTRY_BASE, RESTART_DELAY_MS, RESTART_EXIT_CODE, RELEASE_NOTES_CACHE_MAX, collectActiveWork, discoverRunningInstall } from '../src/index.js'
-import { saveManagedState } from '../src/managed-state.mjs'
+import { SAFE_MODE_MAX_ENTRIES, saveManagedState } from '../src/managed-state.mjs'
+import { SAFE_MODE_WHITELIST_MAX } from '../src/plugin-compat.mjs'
 import { performManagedUpgrade } from '../src/managed-upgrade.mjs'
 import { runPreflight } from '../src/preflight.mjs'
 import { activateInstallation, createLayout, writeEntry } from '../src/managed-layout.mjs'
 import { mkdtempSync, readFileSync } from 'node:fs'
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -167,7 +169,7 @@ function makeCtx({ settingsStore, settingsAvailable = true, legacySettings = fal
   }
   const runningInstall = Object.hasOwn(dependencies, 'runningInstall') ? dependencies.runningInstall
     : { ...RUNNING_INSTALL, prefix: mkdtempSync(join(TEST_GATE_ROOT, 'prefix-')) }
-  applyPlugin(ctx, config, { ...dependencies, runningInstall, exitHost: (code) => exits.push(code) })
+  applyPlugin(ctx, config, { ...dependencies, runningInstall, exitHost: dependencies.exitHost ?? ((code) => exits.push(code)) })
   return { ctx, routes, config, exits }
 }
 
@@ -957,9 +959,8 @@ test('upgrade:autoRestart 非布尔非缺省 400,runner 不得启动', async () 
   assert.equal(runner.calls.length, 0, '拒绝路径不得进入 runner')
 })
 
-// A1
-for (const intent of [{ upgradePlugins: true }, { safeMode: true }, { safeMode: true, autoRestart: false }]) {
-  test('M0 A1:在线写入意图在预检和启动编排前被拒绝 ' + JSON.stringify(intent), async (t) => {
+for (const intent of [{ upgradePlugins: true }, { safeMode: true }]) {
+  test('M0 A1:不支持的写入意图在预检和启动编排前被拒绝 ' + JSON.stringify(intent), async (t) => {
     const { root, profileDir, managedRoot } = await makePackageAssets(t)
     const original = await snapshotPackageAssets(profileDir)
     const writes = []
@@ -993,7 +994,7 @@ for (const intent of [{ upgradePlugins: true }, { safeMode: true }, { safeMode: 
     const response = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', ...intent })
     await drainMicrotasks()
     assert.equal(response.status, 409)
-    assert.match(response.payload.error, /已关闭/)
+    assert.match(response.payload.error, intent.upgradePlugins ? /已关闭/ : /安全模式/)
     assert.equal(preflights, 0)
     assert.deepEqual(runner.calls, [])
     assert.deepEqual(writes, [])
@@ -1004,18 +1005,18 @@ for (const intent of [{ upgradePlugins: true }, { safeMode: true }, { safeMode: 
   })
 }
 
-test('M0 A1:预检不把活动宿主的在线禁用能力当作升级能力', async () => {
+test('M0 A1:缺少冷提交能力时，预检不把在线禁用能力当作升级能力', async () => {
   const { routes } = makeCtx({ dependencies: DEPS({
     runPreflight: async () => ({ ...PREFLIGHT_OK, ok: false, okWithSafeMode: true, safeMode: {
       available: true, reason: null, candidates: [{ name: '@scope/a' }], protected: [{ name: '@scope/b' }],
     } }),
   }) })
-  const response = await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9' })
+  const response = await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9', safeMode: true })
   assert.equal(response.status, 200)
   assert.equal(response.payload.ok, false)
   assert.equal(response.payload.okWithSafeMode, false)
   assert.equal(response.payload.safeMode.available, false)
-  assert.match(response.payload.safeMode.reason, /已关闭/)
+  assert.ok(response.payload.safeMode.reason)
   assert.deepEqual(response.payload.safeMode.candidates, [])
   assert.deepEqual(response.payload.safeMode.protected, [])
 })
@@ -1088,6 +1089,181 @@ async function makePackageAssets(t) {
   return { root, profileDir, managedRoot }
 }
 
+const COLD_TARGET = '9.9.9'
+const COLD_REQUEST = { targetVersion: COLD_TARGET, safeMode: true }
+const COLD_TEST_TIMEOUT_MS = 10 * 1000
+const COLD_NAMES = {
+  compatible: '@scope/a', warn: '@scope/warn', block: '@scope/block', keep: '@scope/keep',
+  protected: '@mzzsfy/dsh-maintain', readOnly: '@scope/readonly', official: '@deepseek-ai/dsh-web-app',
+  bundled: '@scope/bundled', disabled: '@scope/disabled', missing: '@scope/missing',
+}
+const COLD_SELECTED = [COLD_NAMES.block, COLD_NAMES.keep, COLD_NAMES.compatible, COLD_NAMES.readOnly, COLD_NAMES.warn, COLD_NAMES.protected, COLD_NAMES.official, COLD_NAMES.bundled]
+const COLD_RETAINED = [COLD_NAMES.keep, COLD_NAMES.readOnly, COLD_NAMES.protected, COLD_NAMES.official, COLD_NAMES.bundled]
+const COLD_DISABLED = [COLD_NAMES.block, COLD_NAMES.compatible, COLD_NAMES.warn]
+
+async function makeColdUpgrade(t, { blockedRetained = [], activateError, compositionError, expectedRetained = COLD_RETAINED, inCommitLock, extraBundles = [] } = {}) {
+  // Node 测试子进程携带测试运行器合成的 argv；夹具模拟普通宿主 CLI。
+  const testExecArgv = process.execArgv
+  process.execArgv = []
+  t.after(() => { process.execArgv = testExecArgv })
+  const { root, profileDir, managedRoot } = await makePackageAssets(t)
+  const manifest = join(profileDir, 'package.json')
+  const record = join(managedRoot, 'safe-mode.json')
+  const original = { name: 'test-profile', dependencies: { '@scope/a': '1.0.0' }, dsh: { profile: { bundles: [...COLD_SELECTED, ...extraBundles], patches: [] } } }
+  await writeFile(manifest, JSON.stringify(original, null, 2) + '\n')
+  const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'))
+  const originalPackage = join(root, ...(process.platform === 'win32' ? [] : ['lib']), 'node_modules', '@deepseek-ai', 'dsh')
+  const anchor = join(originalPackage, 'package.json')
+  const hostPackage = (version) => JSON.stringify({ name: '@deepseek-ai/dsh', version, bin: { dsh: 'lib/bin.js' } })
+  const writeHost = async (path, version) => {
+    await mkdir(join(path, 'lib'), { recursive: true })
+    await writeFile(join(path, 'package.json'), hostPackage(version))
+    await writeFile(join(path, 'lib', 'bin.js'), '')
+  }
+  const writeEvaluator = async (parent) => {
+    const dir = join(parent, 'node_modules/@deepseek-ai/dsh-app-boot')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'package.json'), '{"main":"index.cjs"}')
+    await writeFile(join(dir, 'index.cjs'), `module.exports = {
+      readProfileVersionExemptions: () => ({}),
+      evaluatePluginCompatibility: (manifest) => manifest.fixtureIncompatible ? { requirements: { dsh: '<9' } } : undefined,
+    }`)
+  }
+  await writeHost(originalPackage, '1.0.0')
+  await writeEvaluator(originalPackage)
+  if (process.platform === 'win32') {
+    await writeFile(join(root, 'dsh.cmd'), '@"%dp0%node.exe" "%dp0%node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" %*')
+  } else {
+    await mkdir(join(root, 'bin'))
+    await symlink(join(originalPackage, 'lib', 'bin.js'), join(root, 'bin', 'dsh'))
+  }
+  const manager = join(originalPackage, 'node_modules/@deepseek-ai/dsh-plugin-manager')
+  const atomic = join(manager, 'node_modules/@deepseek-ai/dsh-atomic-write')
+  await mkdir(atomic, { recursive: true })
+  await writeFile(join(manager, 'package.json'), '{"main":"index.js"}')
+  await writeFile(join(manager, 'index.js'), '')
+  const atomicEntry = join(atomic, 'index.js')
+  await writeFile(join(atomic, 'package.json'), '{"type":"module","exports":"./index.js"}')
+  await writeFile(atomicEntry, `import { access, writeFile, rename, unlink } from 'node:fs/promises'
+    export const events = []
+    const release = Promise.withResolvers()
+    export const unlocked = release.promise
+    export async function withFileLock(filename, run) {
+      const path = filename + '.lock'
+      await writeFile(path, 'fixture', { flag: 'wx' })
+      events.push('lock')
+      try { return await run() } finally { await unlink(path); events.push('unlock'); release.resolve() }
+    }
+    export async function writeFileAtomic(filename, content) {
+      await access(filename + '.lock')
+      await writeFile(filename + '.fixture-tmp', content, { flag: 'wx' })
+      await rename(filename + '.fixture-tmp', filename)
+      events.push('write')
+    }`)
+  const { events, unlocked } = await import(pathToFileURL(atomicEntry).href)
+  const markIncompatible = async (name, flag = true) => {
+    const packagePath = join(profileDir, 'node_modules', name)
+    await mkdir(packagePath, { recursive: true })
+    await writeFile(join(packagePath, 'package.json'), JSON.stringify({
+      name, version: '1.0.0', fixtureIncompatible: flag,
+      dsh: { bundle: { patch: './cordis.patch.yml' }, compatibility: { dshReleases: name === COLD_NAMES.compatible ? { [COLD_TARGET]: 'compatible' } : {} } },
+    }))
+    await writeFile(join(packagePath, 'cordis.patch.yml'), '{}\n')
+  }
+  const rows = [...Object.values(COLD_NAMES), ...extraBundles].map((name) => ({ name, version: '1.0.0', enabled: true, installed: true, official: false, availability: 'profile' }))
+  Object.assign(rows.find(({ name }) => name === COLD_NAMES.readOnly), { readOnlyReason: 'management-required' })
+  Object.assign(rows.find(({ name }) => name === COLD_NAMES.official), { official: true })
+  Object.assign(rows.find(({ name }) => name === COLD_NAMES.bundled), { availability: 'installation' })
+  Object.assign(rows.find(({ name }) => name === COLD_NAMES.disabled), { enabled: false })
+  Object.assign(rows.find(({ name }) => name === COLD_NAMES.missing), { installed: false, enabled: false, availability: 'missing', version: null })
+  for (const { name, installed } of rows) {
+    if (installed) await markIncompatible(name, name === COLD_NAMES.block || blockedRetained.includes(name))
+  }
+  const startRunner = Promise.withResolvers()
+  const enteredPreparation = Promise.withResolvers()
+  const finishPreparation = Promise.withResolvers()
+  const runnerFinished = Promise.withResolvers()
+  const exit = Promise.withResolvers()
+  const exits = []
+  const pluginCalls = []
+  let hmrHeld = false
+  const hmr = {
+    async runExclusive(commit) {
+      assert.equal(hmrHeld, false, '冷提交不能重复进入 HMR 独占')
+      events.push('hmr-enter')
+      hmrHeld = true
+      try {
+        await inCommitLock?.(rows)
+        return await commit()
+      } finally { hmrHeld = false; events.push('hmr-exit') }
+    },
+  }
+  const activate = t.mock.fn(async (_layout, candidatePackage) => {
+    events.push('activate')
+    assert.equal(hmrHeld, true)
+    assert.deepEqual((await readJson(manifest)).dsh.profile.bundles, expectedRetained)
+    if (activateError) throw activateError
+    return { slot: 'a', candidatePackage }
+  })
+  const runManagedUpgrade = t.mock.fn((input) => startRunner.promise.then(() => performManagedUpgrade({
+    ...input,
+    install: async ({ slot, version }) => {
+      enteredPreparation.resolve()
+      await finishPreparation.promise
+      await writeHost(join(slot, 'node_modules/@deepseek-ai/dsh'), version)
+      await writeEvaluator(slot)
+      return { ok: true }
+    },
+    validate: async () => ({ ok: true }),
+    activate,
+  })).finally(() => runnerFinished.resolve()))
+  const assertColdComposition = t.mock.fn(async () => { if (compositionError) throw compositionError })
+  const preflight = t.mock.fn((options) => runPreflight({
+    ...options,
+    findNpmCliImpl: async () => 'fixture-npm',
+    fetchVersionManifestImpl: async () => ({ engines: {} }),
+    statfsImpl: async () => ({ bsize: 4096, bavail: 1024 * 1024 }),
+  }))
+  const settingsStore = { safeModeWhitelist: [COLD_NAMES.keep] }
+  const { ctx, routes } = makeCtx({
+    home: root, profileDir, installAnchor: anchor, settingsStore,
+    services: {
+      ...IDLE_SERVICES,
+      appReady: { onReady: () => {} },
+      hmr,
+      pluginManager: { listBundles: async () => structuredClone(rows), ...rejectPluginCalls(pluginCalls, 'updateBundle', 'setBundleEnabled') },
+    },
+    dependencies: {
+      runningInstall: { prefix: root, originalPackage, error: null },
+      runPreflight: preflight,
+      runManagedUpgrade,
+      assertColdComposition,
+      exitHost: (code) => { exits.push({ code, hmrHeld }); exit.resolve() },
+    },
+  })
+  return {
+    profileDir, manifest, record, original, readJson, markIncompatible, routes, events, exits, pluginCalls, activate, unlocked,
+    settingsStore, editCalls: ctx.calls.editCalls,
+    runManagedUpgrade, preflight, assertColdComposition, startRunner, enteredPreparation, finishPreparation, runnerFinished, exit,
+  }
+}
+
+async function requestColdUpgrade(f, request = COLD_REQUEST) {
+  const preview = await post(f.routes, '/api/maintain/preflight', request)
+  assert.equal(preview.payload.ok, true, preview.payload.safeMode?.reason)
+  try { return await post(f.routes, '/api/maintain/upgrade', { ...request, safeModeFingerprint: preview.payload.safeMode.fingerprint }) }
+  finally { f.startRunner.resolve() }
+}
+
+async function waitForColdResult(f) {
+  await f.runnerFinished.promise
+  await drainMicrotasks()
+  const { upgrade } = (await get(f.routes, '/api/maintain/status')).payload
+  assert.equal(upgrade.running, false)
+  assert.ok(upgrade.last)
+  return upgrade.last
+}
+
 async function waitForUpgradeResult(routes) {
   const deadline = Date.now() + 5 * 1000
   do {
@@ -1097,6 +1273,451 @@ async function waitForUpgradeResult(routes) {
   } while (Date.now() < deadline)
   assert.fail('升级编排结束后未发布结果')
 }
+
+test('冷安全模式：预检预览所有可禁用第三方，包括已明确兼容的插件，且不落盘', async (t) => {
+  const f = await makeColdUpgrade(t)
+  const before = await snapshotPackageAssets(f.profileDir)
+  const response = await post(f.routes, '/api/maintain/preflight', COLD_REQUEST)
+  assert.equal(response.status, 200)
+  assert.equal(response.payload.ok, true)
+  assert.equal(response.payload.normalOk, false, '普通宿主单升不得忽略可禁用插件的不兼容')
+  assert.equal(response.payload.okWithSafeMode, true)
+  assert.equal(response.payload.safeMode.available, true)
+  assert.deepEqual(response.payload.safeMode.options, [
+    { name: COLD_NAMES.block, version: '1.0.0', selected: false },
+    { name: COLD_NAMES.keep, version: '1.0.0', selected: true },
+    { name: COLD_NAMES.compatible, version: '1.0.0', selected: false },
+    { name: COLD_NAMES.warn, version: '1.0.0', selected: false },
+  ])
+  assert.deepEqual(response.payload.safeMode.candidates.map(({ name }) => name).sort(), [...COLD_DISABLED].sort())
+  const statuses = Object.fromEntries(response.payload.plugins.map(({ name, status }) => [name, status]))
+  assert.equal(statuses[COLD_NAMES.compatible], 'ok')
+  assert.equal(statuses[COLD_NAMES.warn], 'warn')
+  assert.equal(statuses[COLD_NAMES.block], 'block')
+  assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
+  await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+  assert.deepEqual(f.events, [])
+  assert.deepEqual(f.pluginCalls, [])
+})
+
+test('冷安全模式：显式选择完整覆盖默认值，空数组清空，均不写设置', async (t) => {
+  const f = await makeColdUpgrade(t)
+  const preview = async (safeModeWhitelist) => {
+    const response = await post(f.routes, '/api/maintain/preflight', { ...COLD_REQUEST, safeModeWhitelist })
+    assert.equal(response.status, 200)
+    assert.equal(response.payload.ok, true)
+    return response.payload.safeMode
+  }
+  const overridden = await preview([COLD_NAMES.compatible, COLD_NAMES.warn])
+  assert.deepEqual(overridden.candidates.map(({ name }) => name), [COLD_NAMES.block, COLD_NAMES.keep])
+  assert.deepEqual(overridden.options.filter(({ selected }) => selected).map(({ name }) => name), [COLD_NAMES.compatible, COLD_NAMES.warn])
+  const reordered = await preview([COLD_NAMES.warn, COLD_NAMES.compatible])
+  assert.equal(reordered.fingerprint, overridden.fingerprint)
+  const cleared = await preview([])
+  assert.deepEqual(cleared.candidates.map(({ name }) => name), [COLD_NAMES.block, COLD_NAMES.keep, COLD_NAMES.compatible, COLD_NAMES.warn])
+  assert.equal(cleared.options.every(({ selected }) => selected === false), true)
+  assert.notEqual(cleared.fingerprint, overridden.fingerprint)
+  assert.deepEqual(f.settingsStore.safeModeWhitelist, [COLD_NAMES.keep])
+  assert.deepEqual(f.editCalls, [])
+})
+
+test('冷安全模式：超出恢复记录容量时仍可勾选以恢复可安装状态', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  const extraBundles = Array.from({ length: SAFE_MODE_MAX_ENTRIES + 1 - COLD_DISABLED.length }, (_, i) => '@scope/extra-' + i)
+  const f = await makeColdUpgrade(t, { extraBundles })
+  const overCapacity = await post(f.routes, '/api/maintain/preflight', COLD_REQUEST)
+  assert.equal(overCapacity.status, 200)
+  assert.equal(overCapacity.payload.ok, false)
+  assert.equal(overCapacity.payload.safeMode.available, true)
+  assert.match(overCapacity.payload.safeMode.reason, /超过安全模式记录容量/)
+  assert.equal(overCapacity.payload.safeMode.fingerprint, undefined)
+  assert.equal(overCapacity.payload.safeMode.candidates.length, SAFE_MODE_MAX_ENTRIES + 1)
+  assert.equal(overCapacity.payload.safeMode.options.length, SAFE_MODE_MAX_ENTRIES + 2)
+  const denied = await post(f.routes, '/api/maintain/upgrade', COLD_REQUEST)
+  assert.equal(denied.status, 409)
+  assert.match(denied.payload.error, /超过安全模式记录容量/)
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+  const adjusted = await post(f.routes, '/api/maintain/preflight', { ...COLD_REQUEST, safeModeWhitelist: [COLD_NAMES.keep, extraBundles[0]] })
+  assert.equal(adjusted.status, 200)
+  assert.equal(adjusted.payload.ok, true)
+  assert.equal(adjusted.payload.safeMode.candidates.length, SAFE_MODE_MAX_ENTRIES)
+  assert.equal(typeof adjusted.payload.safeMode.fingerprint, 'string')
+})
+
+for (const action of ['preflight', 'upgrade']) {
+  test(`冷安全模式：${action} 严格校验一次性白名单`, async (t) => {
+    const f = await makeColdUpgrade(t)
+    const path = '/api/maintain/' + action
+    for (const value of [null, COLD_NAMES.keep, {}, [4], [''], [' ' + COLD_NAMES.keep], Array(SAFE_MODE_WHITELIST_MAX + 1).fill(COLD_NAMES.keep)]) {
+      const response = await post(f.routes, path, { ...COLD_REQUEST, safeModeWhitelist: value })
+      assert.equal(response.status, 400, JSON.stringify(value))
+      assert.match(response.payload.error, /safeModeWhitelist/)
+    }
+    for (const safeMode of [undefined, false]) {
+      const response = await post(f.routes, path, { targetVersion: COLD_TARGET, safeMode, safeModeWhitelist: [] })
+      assert.equal(response.status, 400)
+      assert.match(response.payload.error, /safeModeWhitelist/)
+    }
+    assert.equal(f.preflight.mock.callCount(), 0)
+    assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+  })
+
+  test(`冷安全模式：${action} 拒绝显式选择不可选插件`, async (t) => {
+    const f = await makeColdUpgrade(t)
+    for (const name of [COLD_NAMES.official, COLD_NAMES.bundled, COLD_NAMES.readOnly, COLD_NAMES.protected, COLD_NAMES.disabled, COLD_NAMES.missing, '@scope/unknown']) {
+      const response = await post(f.routes, '/api/maintain/' + action, { ...COLD_REQUEST, safeModeWhitelist: [name] })
+      assert.equal(response.status, 409, name)
+      assert.ok(response.payload.error.includes(name), response.payload.error)
+    }
+    assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+  })
+}
+
+test('冷安全模式：显式保留的硬不兼容项阻断预检和受理', async (t) => {
+  const f = await makeColdUpgrade(t)
+  const request = { ...COLD_REQUEST, safeModeWhitelist: [COLD_NAMES.block] }
+  const preview = await post(f.routes, '/api/maintain/preflight', request)
+  assert.equal(preview.status, 200)
+  assert.equal(preview.payload.ok, false)
+  assert.ok(preview.payload.safeMode.reason.includes(COLD_NAMES.block))
+  assert.equal(preview.payload.safeMode.fingerprint, undefined)
+  assert.equal(preview.payload.safeMode.options.find(({ name }) => name === COLD_NAMES.block)?.selected, true)
+  const denied = await post(f.routes, '/api/maintain/upgrade', request)
+  assert.equal(denied.status, 409)
+  assert.deepEqual(denied.payload.incompatible.map(({ name }) => name), [COLD_NAMES.block])
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+})
+
+test('冷安全模式：指纹绑定显式选择及其来源，受理拒绝替换请求', async (t) => {
+  const f = await makeColdUpgrade(t)
+  const preview = await post(f.routes, '/api/maintain/preflight', { ...COLD_REQUEST, safeModeWhitelist: [COLD_NAMES.keep] })
+  assert.equal(preview.payload.ok, true)
+  const request = { ...COLD_REQUEST, safeModeFingerprint: preview.payload.safeMode.fingerprint }
+  for (const body of [request, { ...request, safeModeWhitelist: [] }, { ...request, safeModeWhitelist: [COLD_NAMES.warn] }]) {
+    const denied = await post(f.routes, '/api/maintain/upgrade', body)
+    assert.equal(denied.status, 409)
+    assert.match(denied.payload.error, /重新预检/)
+  }
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+})
+
+for (const retained of [COLD_NAMES.keep, COLD_NAMES.readOnly, COLD_NAMES.protected]) {
+  test('冷安全模式：预检保留项硬失败且直接请求也拒绝 ' + retained, async (t) => {
+    const f = await makeColdUpgrade(t, { blockedRetained: [retained] })
+    const before = await snapshotPackageAssets(f.profileDir)
+    const preview = await post(f.routes, '/api/maintain/preflight', COLD_REQUEST)
+    assert.equal(preview.status, 200)
+    assert.equal(preview.payload.okWithSafeMode, false)
+    assert.ok(preview.payload.plugins.some(({ name, status }) => name === retained && status === 'block'))
+    assert.ok(!preview.payload.safeMode.candidates.some(({ name }) => name === retained))
+    const denied = await post(f.routes, '/api/maintain/upgrade', COLD_REQUEST)
+    assert.equal(denied.status, 409)
+    assert.ok(denied.payload.error.includes(retained), denied.payload.error)
+    assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+    assert.deepEqual(f.events, [])
+    await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+    assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
+  })
+}
+
+test('冷安全模式：宿主具备冷提交能力时，显式关闭自动重启仍拒绝且不落盘', async (t) => {
+  const f = await makeColdUpgrade(t)
+  const before = await snapshotPackageAssets(f.profileDir)
+  const denied = await post(f.routes, '/api/maintain/upgrade', { ...COLD_REQUEST, autoRestart: false })
+  assert.equal(denied.status, 409)
+  assert.match(denied.payload.error, /autoRestart|重启/)
+  assert.equal(f.preflight.mock.callCount(), 0)
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+  assert.deepEqual(f.events, [])
+  await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+  assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
+})
+
+test('冷安全模式：只在提交窗口一次写入有序 bundles，保存记录并保持 HMR 独占至退出', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = await makeColdUpgrade(t)
+  const before = await snapshotPackageAssets(f.profileDir)
+  try {
+    const accepted = await requestColdUpgrade(f)
+    assert.equal(accepted.status, 200, accepted.payload.error)
+    await f.enteredPreparation.promise
+    assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
+    await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+    assert.deepEqual(f.events, [])
+  } finally { f.finishPreparation.resolve() }
+  const result = await waitForColdResult(f)
+  assert.equal(result.switched, true, result.error)
+  assert.equal(result.exitScheduled, true)
+  const finalManifest = await f.readJson(f.manifest)
+  assert.deepEqual(finalManifest, { ...f.original, dsh: { profile: { ...f.original.dsh.profile, bundles: COLD_RETAINED } } })
+  const after = await snapshotPackageAssets(f.profileDir)
+  delete before['package.json']
+  delete after['package.json']
+  assert.deepEqual(after, before)
+  const record = await f.readJson(f.record)
+  assert.equal(record.operationId, result.operationId)
+  assert.equal(record.targetVersion, COLD_TARGET)
+  assert.equal(record.profileId, await realpath(f.profileDir))
+  assert.deepEqual(record.disabled.map(({ name }) => name).sort(), [...COLD_DISABLED].sort())
+  assert.deepEqual(f.pluginCalls, [])
+  assert.equal(f.assertColdComposition.mock.callCount(), 1)
+  assert.deepEqual(f.events, ['lock', 'hmr-enter', 'write', 'activate'])
+  assert.ok(await lstat(f.manifest + '.lock'))
+  assert.deepEqual(f.exits, [])
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await f.exit.promise
+  assert.deepEqual(f.exits, [{ code: RESTART_EXIT_CODE, hmrHeld: true }])
+  await f.unlocked
+  assert.deepEqual(f.events.slice(-2), ['hmr-exit', 'unlock'])
+})
+
+test('冷安全模式：锁内沿用本次选择，持久默认在受理前后漂移均不改变实际停用项', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const expectedRetained = COLD_SELECTED.filter((name) => ![COLD_NAMES.block, COLD_NAMES.keep, COLD_NAMES.warn].includes(name))
+  const f = await makeColdUpgrade(t, { expectedRetained })
+  const request = { ...COLD_REQUEST, safeModeWhitelist: [COLD_NAMES.compatible] }
+  const preview = await post(f.routes, '/api/maintain/preflight', request)
+  assert.equal(preview.payload.ok, true)
+  f.settingsStore.safeModeWhitelist = [COLD_NAMES.warn]
+  try {
+    const accepted = await post(f.routes, '/api/maintain/upgrade', { ...request, safeModeFingerprint: preview.payload.safeMode.fingerprint })
+    assert.equal(accepted.status, 200, accepted.payload.error)
+    f.startRunner.resolve()
+    await f.enteredPreparation.promise
+    f.settingsStore.safeModeWhitelist = [COLD_NAMES.block]
+  } finally { f.finishPreparation.resolve() }
+  const result = await waitForColdResult(f)
+  assert.equal(result.switched, true, result.error)
+  assert.deepEqual((await f.readJson(f.manifest)).dsh.profile.bundles, expectedRetained)
+  assert.deepEqual((await f.readJson(f.record)).disabled.map(({ name }) => name), [COLD_NAMES.block, COLD_NAMES.keep, COLD_NAMES.warn])
+  assert.deepEqual(f.settingsStore.safeModeWhitelist, [COLD_NAMES.block])
+  assert.deepEqual(f.editCalls, [])
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await f.exit.promise
+  await f.unlocked
+})
+
+for (const change of ['eligibility', 'compatibility', 'default']) {
+  test('冷安全模式：在写锁内复查白名单并阻止提交 ' + change, { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+    const request = change === 'default' ? COLD_REQUEST : { ...COLD_REQUEST, safeModeWhitelist: [COLD_NAMES.compatible] }
+    const f = await makeColdUpgrade(t, { inCommitLock: async (rows) => {
+      if (change === 'eligibility') rows.find(({ name }) => name === COLD_NAMES.compatible).readOnlyReason = 'new-read-only'
+      if (change === 'compatibility') await f.markIncompatible(COLD_NAMES.compatible)
+      if (change === 'default') f.settingsStore.safeModeWhitelist = ['@scope/stale-entry', COLD_NAMES.keep]
+    } })
+    try {
+      const accepted = await requestColdUpgrade(f, request)
+      assert.equal(accepted.status, 200, accepted.payload.error)
+    } finally { f.finishPreparation.resolve() }
+    const result = await waitForColdResult(f)
+    assert.equal(result.switched, false)
+    assert.match(result.error, change === 'default' ? /保留项已变更/ : /@scope\/a/)
+    if (change === 'eligibility') assert.match(result.error, /不可选/)
+    if (change === 'compatibility') assert.match(result.error, /不兼容/)
+    await f.unlocked
+    assert.deepEqual(f.events, ['lock', 'hmr-enter', 'hmr-exit', 'unlock'])
+    assert.deepEqual((await f.readJson(f.manifest)), f.original)
+    await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+  })
+}
+
+test('冷安全模式：受理预检期间默认白名单变化时拒绝开始任务', async (t) => {
+  const f = await makeColdUpgrade(t)
+  const preview = await post(f.routes, '/api/maintain/preflight', COLD_REQUEST)
+  assert.equal(preview.payload.ok, true)
+  const enteredScan = Promise.withResolvers()
+  const finishScan = Promise.withResolvers()
+  const runPreflight = f.preflight.mock.calls[0].result
+  f.preflight.mock.mockImplementationOnce(async () => {
+    enteredScan.resolve()
+    await finishScan.promise
+    return runPreflight
+  })
+  const pending = post(f.routes, '/api/maintain/upgrade', { ...COLD_REQUEST, safeModeFingerprint: preview.payload.safeMode.fingerprint })
+  await enteredScan.promise
+  f.settingsStore.safeModeWhitelist = [COLD_NAMES.compatible]
+  finishScan.resolve()
+  const rejected = await pending
+  assert.equal(rejected.status, 409)
+  assert.match(rejected.payload.error, /重新预检/)
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+})
+
+test('冷安全模式：用户预览后清单漂移，拒绝过期指纹且不开始任务', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  const f = await makeColdUpgrade(t)
+  const preview = await post(f.routes, '/api/maintain/preflight', COLD_REQUEST)
+  assert.equal(preview.payload.ok, true, preview.payload.safeMode.reason)
+  const edited = await f.readJson(f.manifest)
+  edited.dsh.profile.bundles.reverse()
+  await writeFile(f.manifest, JSON.stringify(edited))
+  const response = await post(f.routes, '/api/maintain/upgrade', { ...COLD_REQUEST, safeModeFingerprint: preview.payload.safeMode.fingerprint })
+  assert.equal(response.status, 409)
+  assert.match(response.payload.error, /清单.*已变更/)
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+  assert.deepEqual(await f.readJson(f.manifest), edited)
+})
+
+for (const reason of ['retained', 'composition', 'drift']) {
+  test('冷安全模式：提交前复查拒绝后不落盘 ' + reason, { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+    const compositionError = reason === 'composition' ? new Error('拟提交组合无效') : undefined
+    const f = await makeColdUpgrade(t, { compositionError })
+    try {
+      const accepted = await requestColdUpgrade(f)
+      assert.equal(accepted.status, 200, accepted.payload.error)
+      await f.enteredPreparation.promise
+      if (reason === 'retained') await f.markIncompatible(COLD_NAMES.keep)
+      if (reason === 'drift') {
+        const edited = await f.readJson(f.manifest)
+        edited.dsh.profile.bundles.reverse()
+        await writeFile(f.manifest, JSON.stringify(edited))
+      }
+    } finally { f.finishPreparation.resolve() }
+    const before = await snapshotPackageAssets(f.profileDir)
+    const result = await waitForColdResult(f)
+    assert.equal(result.switched, false)
+    assert.equal(result.phase, 'failed')
+    const expected = reason === 'drift' ? '安全模式保留项已变更' : compositionError?.message ?? COLD_NAMES.keep
+    assert.ok(result.error.includes(expected), result.error)
+    assert.equal(f.activate.mock.callCount(), 0)
+    await f.unlocked
+    assert.equal(f.events.includes('write'), false)
+    assert.deepEqual(f.pluginCalls, [])
+    assert.deepEqual(f.exits, [])
+    await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+    assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
+  })
+}
+
+for (const indeterminate of [false, true]) {
+  test('冷安全模式：切换失败时' + (indeterminate ? '状态未知则保留禁用与恢复记录' : '确定未切换则在原锁内恢复'), { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const activateError = Object.assign(new Error('模拟切换失败'), indeterminate ? { indeterminate: true } : { rollbackFailed: false })
+    const f = await makeColdUpgrade(t, { activateError })
+    const before = await readFile(f.manifest)
+    try {
+      const accepted = await requestColdUpgrade(f)
+      assert.equal(accepted.status, 200, accepted.payload.error)
+    } finally { f.finishPreparation.resolve() }
+    const result = await waitForColdResult(f)
+    assert.equal(result.switched, false)
+    assert.equal(result.phase, indeterminate ? 'indeterminate' : 'failed')
+    assert.ok(result.error.includes(activateError.message), result.error)
+    assert.deepEqual(f.pluginCalls, [])
+    if (indeterminate) {
+      assert.deepEqual((await f.readJson(f.manifest)).dsh.profile.bundles, COLD_RETAINED)
+      assert.equal((await f.readJson(f.record)).operationId, result.operationId)
+      assert.deepEqual(f.events, ['lock', 'hmr-enter', 'write', 'activate'])
+      assert.equal(result.exitScheduled, true)
+      t.mock.timers.tick(RESTART_DELAY_MS + 1)
+      await f.exit.promise
+      assert.deepEqual(f.exits, [{ code: RESTART_EXIT_CODE, hmrHeld: true }])
+      await f.unlocked
+      assert.deepEqual(f.events.slice(-2), ['hmr-exit', 'unlock'])
+    } else {
+      await f.unlocked
+      assert.deepEqual(await readFile(f.manifest), before)
+      await assert.rejects(lstat(f.record), { code: 'ENOENT' })
+      assert.deepEqual(f.events, ['lock', 'hmr-enter', 'write', 'activate', 'write', 'hmr-exit', 'unlock'])
+      assert.equal(result.exitScheduled, false)
+      t.mock.timers.tick(RESTART_DELAY_MS + 1)
+      assert.deepEqual(f.exits, [])
+    }
+  })
+}
+
+async function makeColdRecovery(t, { landed = false, afterEnable = async () => {} } = {}) {
+  const { profileDir, managedRoot } = await makePackageAssets(t)
+  const manifest = join(profileDir, 'package.json')
+  const recordPath = join(managedRoot, 'safe-mode.json')
+  const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'))
+  const original = JSON.parse(await readFile(manifest, 'utf8'))
+  original.dsh = { profile: { bundles: [...COLD_RETAINED] } }
+  await writeFile(manifest, JSON.stringify(original))
+  const record = {
+    kind: 'cold', operationId: 'op-cold-recovery', profileId: await realpath(profileDir), targetVersion: COLD_TARGET,
+    targetPackage: RUNNING_INSTALL.originalPackage, before: COLD_SELECTED, after: COLD_RETAINED,
+    disabled: COLD_DISABLED.map((name) => ({ name, version: '1.0.0' })),
+  }
+  await writeFile(recordPath, JSON.stringify(record))
+  const setBundleEnabled = t.mock.fn(async (name, enabled) => {
+    assert.equal(enabled, true)
+    const current = await readJson(manifest)
+    current.dsh.profile.bundles.push(name)
+    await writeFile(manifest, JSON.stringify(current))
+    await afterEnable(recordPath)
+    return { application: 'applied' }
+  })
+  const runner = makeRunnerStub()
+  const { routes } = makeCtx({
+    profileDir,
+    services: {
+      ...IDLE_SERVICES,
+      appReady: { onReady: () => {} },
+      hmr: { runExclusive: async (task) => task() },
+      hostVersionProbe: () => COLD_TARGET,
+      pluginManager: {
+        setBundleEnabled,
+        listBundles: async () => (await readJson(manifest)).dsh.profile.bundles.map((name) => ({ name, enabled: true })),
+      },
+    },
+    dependencies: DEPS({ createLayout: async () => ({ ...LAYOUT_STUB, root: managedRoot }), runManagedUpgrade: runner }),
+  })
+  const { bootId } = (await get(routes, '/api/maintain/status')).payload
+  await saveManagedState({ root: managedRoot }, {
+    operationId: record.operationId, profileId: record.profileId, targetVersion: record.targetVersion,
+    targetPackage: record.targetPackage, phase: landed ? 'healthy' : 'indeterminate',
+    health: landed ? { ok: true, available: true, bootId } : undefined,
+  })
+  return { profileDir, routes, manifest, record, recordPath, readJson, setBundleEnabled, runner }
+}
+
+function requestColdRestore(routes, name) {
+  const req = Readable.from([Buffer.from(JSON.stringify({ name }))])
+  req.method = 'POST'
+  req.headers = { host: 'localhost:3000', 'content-type': 'application/json' }
+  return call(routes, '/api/maintain/safe-mode/restore', req)
+}
+
+test('冷安全模式：健康落地后仅恢复显式选择的一项，并保留其余记录', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  const f = await makeColdRecovery(t, { landed: true })
+  const response = await requestColdRestore(f.routes, COLD_NAMES.compatible)
+  assert.equal(response.status, 200, response.payload.error)
+  assert.equal(response.payload.count, 1)
+  assert.equal(response.payload.requiresRestart, false)
+  assert.deepEqual(f.setBundleEnabled.mock.calls.map((call) => call.arguments), [[COLD_NAMES.compatible, true]])
+  const { dsh } = await f.readJson(f.manifest)
+  assert.deepEqual(dsh.profile.bundles.filter((name) => COLD_DISABLED.includes(name)), [COLD_NAMES.compatible])
+  assert.deepEqual((await f.readJson(f.recordPath)).disabled.map(({ name }) => name), [COLD_NAMES.block, COLD_NAMES.warn])
+})
+
+test('冷安全模式：原生启用成功但恢复记录写失败时明确报告部分结果', async (t) => {
+  const f = await makeColdRecovery(t, { landed: true, afterEnable: async (path) => {
+    await rename(path, path + '.saved')
+    await mkdir(path)
+  } })
+  const response = await requestColdRestore(f.routes, COLD_NAMES.compatible)
+  assert.equal(response.status, 500)
+  assert.match(response.payload.error, /启用选择已保存.*未能更新恢复记录/)
+  assert.equal(response.payload.count, 1)
+  assert.ok((await f.readJson(f.manifest)).dsh.profile.bundles.includes(COLD_NAMES.compatible))
+  assert.deepEqual(await f.readJson(f.recordPath + '.saved'), f.record)
+})
+
+test('冷安全模式：状态未知的遗留记录不能恢复，也不能在新实例启动升级', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  const f = await makeColdRecovery(t)
+  const before = await snapshotPackageAssets(f.profileDir)
+  const restored = await requestColdRestore(f.routes, COLD_NAMES.compatible)
+  assert.equal(restored.status, 409)
+  assert.match(restored.payload.error, /落地|未知|不确定/)
+  assert.equal(f.setBundleEnabled.mock.callCount(), 0)
+  for (const safeMode of [false, true]) {
+    const response = await post(f.routes, '/api/maintain/upgrade', { targetVersion: COLD_TARGET, safeMode })
+    assert.equal(response.status, 409)
+    assert.match(response.payload.error, /安全模式记录/)
+  }
+  assert.deepEqual(f.runner.calls, [])
+  assert.deepEqual(await f.readJson(f.recordPath), f.record)
+  assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
+})
 
 test('M0 A1:宿主单升准备期间状态可查，切槽检查前后活动包资产零写入', async (t) => {
   const { root, profileDir, managedRoot } = await makePackageAssets(t)

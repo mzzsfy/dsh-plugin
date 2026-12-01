@@ -92,6 +92,11 @@ export const securitySchema = z.object({ id: z.string(), exchange: marketSchema,
   if (!meta || !meta.codePattern.test(s.code) || s.id !== `${s.exchange}:equity:${s.code}`) { ctx.addIssue({ code: 'custom', message: '证券身份不一致' }); return }
   if (s.currency !== meta.currency || s.timezone !== meta.timezone || s.priceScale !== meta.priceScale) ctx.addIssue({ code: 'custom', message: '证券市场元数据与该市场不符' })
 })
+const capabilityCap = (budget, capability) => Math.min(budget.requestsPerMinute ?? Infinity, budget.capabilityLimits[capability] ?? Infinity)
+const sameBudget = (a, b) => a.requestsPerMinute === b.requestsPerMinute && a.dailyRequestLimit === b.dailyRequestLimit &&
+  a.billingUnit === b.billingUnit && (a.billingUnit !== 'symbol' || a.symbolCreditsPerMinute === b.symbolCreditsPerMinute) &&
+  CAPABILITIES.every(capability => capabilityCap(a, capability) === capabilityCap(b, capability))
+
 export function parseConfiguration(value) {
   const result = configSchema.safeParse(value)
   if (!result.success) {
@@ -99,13 +104,16 @@ export function parseConfiguration(value) {
     const [first] = result.error.issues, path = first.path.length ? first.path.join('.') : '根'
     fail('INVALID_CONFIGURATION', `数据源配置字段或格式无效：${path} ${first.message}`, 422, { details: result.error.issues.map(issue => ({ path: issue.path.join('.'), message: issue.message, code: issue.code })) })
   }
-  const config = result.data, seen = new Set(), providerIds = new Set()
+  const config = result.data, seen = new Set(), providerIds = new Set(), groupBudgets = new Map()
   for (const p of config.providers) {
     if (providerIds.has(p.id)) fail('DUPLICATE_PROVIDER', '数据源实例名称重复', 422)
     providerIds.add(p.id)
     if (p.budget.billingUnit === 'symbol' && p.budget.symbolCreditsPerMinute === null) fail('INVALID_BUDGET', '按证券计费必须提供证券额度', 422)
     const same = config.providers.filter(other => other.adapterId === p.adapterId && other.credentialRef === p.credentialRef)
     if (same.some(other => other.quotaGroup !== p.quotaGroup)) fail('INVALID_BUDGET', '同账号引用必须共享额度组', 422)
+    const group = groupBudgets.get(p.quotaGroup)
+    if (group && !sameBudget(group, p.budget)) fail('INVALID_BUDGET', `共享额度组 ${p.quotaGroup} 的实例必须使用一致的预算`, 422)
+    groupBudgets.set(p.quotaGroup, p.budget)
   }
   const routeIds = new Set()
   for (const r of config.routes) {
@@ -214,8 +222,30 @@ const normalizeWatchlistTags = root => {
 // 用户不必先做一次无关写操作才把明文从磁盘清掉。
 let normalizationCount = 0
 export const storedNormalizationCount = () => normalizationCount
+// 存量可能用一组账本声明多套限额。只归一原本合法的实例，每项取组内已声明的最小额度。
+const normalizeGroupBudgets = root => {
+  if (!Array.isArray(root?.providers)) return root
+  const replacements = new Map()
+  for (const group of Object.values(Object.groupBy(root.providers, p => p?.quotaGroup))) {
+    if (group.length < 2 || !group.every(p => providerSchema.safeParse(p).success && (p.budget.billingUnit !== 'symbol' || p.budget.symbolCreditsPerMinute !== null))) continue
+    const budgets = group.map(p => p.budget)
+    if (budgets.every(b => sameBudget(b, budgets[0]))) continue
+    const lowest = (values, key) => values.reduce((min, b) => Math.min(min, b[key] ?? Infinity), Infinity)
+    const rpm = lowest(budgets, 'requestsPerMinute'), daily = lowest(budgets, 'dailyRequestLimit')
+    const symbolBudgets = budgets.filter(b => b.billingUnit === 'symbol')
+    const capabilityLimits = {}
+    for (const capability of CAPABILITIES) {
+      const cap = Math.min(...budgets.map(b => capabilityCap(b, capability)))
+      if (cap < rpm) capabilityLimits[capability] = cap
+    }
+    replacements.set(group[0].quotaGroup, { requestsPerMinute: Number.isFinite(rpm) ? rpm : null, dailyRequestLimit: Number.isFinite(daily) ? daily : null,
+      billingUnit: symbolBudgets.length ? 'symbol' : 'request', symbolCreditsPerMinute: symbolBudgets.length ? lowest(symbolBudgets, 'symbolCreditsPerMinute') : null, capabilityLimits })
+  }
+  if (!replacements.size) return root
+  return { ...root, providers: root.providers.map(p => replacements.has(p?.quotaGroup) ? { ...p, budget: replacements.get(p.quotaGroup) } : p) }
+}
 const normalizeStoredControl = root => {
-  const next = normalizeOperations(normalizeWatchlistTags(normalizeCredentialField(root)))
+  const next = normalizeGroupBudgets(normalizeOperations(normalizeWatchlistTags(normalizeCredentialField(root))))
   if (next !== root) normalizationCount++
   return next
 }
@@ -236,6 +266,8 @@ export const defaultConfig = () => {
   ]
   // 备用源只在探针可验证的组合上声明: 腾讯美股K线需先由搜索建立代码映射, 探针期必然不可用
   const klineBackup = new Set(['XSHG', 'XSHE', 'XHKG'])
+  // 分时备源与K线同一组市场: 腾讯供得出沪深港分时, 美股没有分钟线
+  const trendBackup = klineBackup
   const sinaCatalogMarkets = new Set(['XSHG', 'XSHE'])
   // 报价备源按市场派: 沪深港走新浪(免cookie、单位已是股), 美股走雪球(时间戳是UTC毫秒, 与东财同口径)
   const quoteBackupOf = market => (market === 'XNAS' || market === 'XNYS' ? 'xq-backup' : ['XSHG', 'XSHE', 'XHKG'].includes(market) ? 'sn-backup' : null)
@@ -245,8 +277,8 @@ export const defaultConfig = () => {
     route(market, 'search', 'em-default'),
     route(market, 'quotes', 'em-default', quoteBackupOf(market)),
     route(market, 'kline', 'em-default', klineBackup.has(market) ? 'tx-backup' : null),
-    // 分时只有东财供得出, 不给备源: 备源不支持分时比没有备源更糟, 会把请求打给一个恒拒绝的源
-    route(market, 'trend', 'em-default'),
+    // 分时主源东财全市场可用, 备源只到腾讯能给出分钟线的沪深港
+    route(market, 'trend', 'em-default', trendBackup.has(market) ? 'tx-backup' : null),
   ])
   return { providers, routes }
 }

@@ -522,6 +522,35 @@ test('attachCosts D 同日已有 H 行时不重复用日桶兜底', () => {
   assert.equal(out.cost, 1)
 })
 
+test('attachCosts 小时保留期跨日时按工作区和模型扣除四桶，仅对余额使用午夜价', () => {
+  const day = '2020-01-01'
+  const million = 1_000_000
+  const row = (bucket, workspaceId, model, amounts) => makeRow({
+    bucket, workspaceId, model,
+    inputTokens: amounts[0] * million, outputTokens: amounts[1] * million,
+    cacheReadTokens: amounts[2] * million, cacheWriteTokens: amounts[3] * million,
+  })
+  const daily = [
+    row(day, 'w1', 'p/m', [3, 2, 2, 1]),
+    row(day, 'w2', 'p/m', [2, 0, 0, 0]),
+    row(day, 'w1', 'p/fixed', [1, 0, 0, 0]),
+  ]
+  const hourly = [
+    row(`${day}T12`, 'w1', 'p/m', [1, 1, 0, 0]),
+    row(`${day}T13`, 'w1', 'p/m', [2, 0, 1, 0]),
+  ]
+  const peak = { input: 10, output: 20, cacheRead: 30, cacheWrite: 40 }
+  const base = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 }
+  const rules = [
+    ruleOf({ model: 'p/m', price: peak, conditions: [{ kind: 'dailyWindow', from: '09:00', to: '18:00' }] }),
+    ruleOf({ model: 'p/m', price: base }),
+    ruleOf({ model: 'p/fixed', price: inputPrice(7) }),
+  ]
+  const out = attachCosts(aggregateRange(daily, 'D', day, day), hourly, 'D', rules, daily)
+  assert.deepEqual(out.daily[0].costByModel, { 'p/m': 80 + 9 + 2, 'p/fixed': 7 })
+  assert.equal(out.cost, 98)
+})
+
 test('attachCosts H 槽按桶起点计价并归集 totals 与 models', () => {
   const rows = [
     makeRow({ bucket: '2020-01-01T01', model: 'm1', provider: 'p1', inputTokens: 1000000, outputTokens: 500000 }),

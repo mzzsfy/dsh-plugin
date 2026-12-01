@@ -12,7 +12,8 @@ DeepSeek Harness 纯前端插件:设置弹窗左侧导航与 dsh-market 插件�
 |---|---|
 | 分区当前是官方齿轮 | 改写官方 svg 内部内容为专属图形(第三方供给/官方图标 → 声明 → 内置映射 → 分类关键词 → 稳定哈希) |
 | 分区当前非齿轮(官方原生图标 / 第三方插件供给的图标) | 不干预,映射或声明命中也不例外;dshmarket 的 `data-dsh-market-nav-icon` 等外部供给标记优先 |
-| 左侧导航分区溢出(弹窗高度不足) | 列表区域滚动,标题固定;官方无滚动机制,溢出被弹窗裁剪致底部分区不可达 |
+| 左侧导航分区溢出(弹窗高度不足) | 列表区域滚动,标题固定;官方无滚动机制,溢出被弹窗裁剪致底部分区不可达。列表由插件自有标记 + 样式表补偿,不依赖宿主类名 |
+| 客户端形态:Web / 桌面版(Electron) | 同一套锚点(渲染器的 `settings.section.icon` slot 锚点 + 齿轮 svg 判据),与客户端 bundle 编出的 CSS Modules 哈希前缀无关 |
 | 市场卡片头像槽(有名称锚) | 按插件名取图替换作者头像/字母色块 |
 | 语言切换导致 label 变化 | 已改写的分区按新 label 重新取图改写;双语分区声明按等价组跨语言命中 |
 | 面板关闭后重新打开 / 会话切换 | 新渲染的齿轮自动再改写 |
@@ -61,7 +62,7 @@ window.__navicIcons.register({ '消息通知': 'bell' })
 - 声明持久化在 `window.__navicIconDeclarations`:本插件 client 半区热重载会重跑工厂而生产者不重发注册,持久层让重装实例恢复声明,页面刷新随 window 释放。
 - 污染面收敛在 `window.__navicIcons` 单一命名空间,插件卸载时移除 API、取消已排定的重绘、队列恢复数组形态——卸载后生产者按上方「方式二」入队等待下一实例,不再驱动 DOM 改写;重载页面后全部还原为官方图标。
 
-本仓库全部插件包(含本包自画像与仅 host 半区的包)都走此机制显式声明,不依赖关键词/哈希推导;键为「分区 label + 市场短名」双形态:usage-panel(账号余额、dsh-usage-panel → wallet)、usage-dash(使用统计/Usage、dsh-usage-dash → gauge)、turn-notify(消息通知、dsh-turn-notify → bell)、maintain(版本与运维、dsh-maintain → wrench)、session-manager(会话归档、dsh-session-manager → archive)、cron-board(dsh-cron-board → plan)、think-expand(dsh-think-expand → spark)、auto-trust-all(dsh-auto-trust-all → shield)、llm-pi-gateway(dsh-llm-pi-gateway → globe)、settings-nav-icons(dsh-settings-nav-icons → tune)、boss-simulator(公司管理、dsh-boss-simulator → plan)、shell-select(Shell 管理 → term)、tool-gate(工具门 → layers)、tunnel(dsh-tunnel → globe)、context-manager(dsh-context-manager → git)、stock-assistant(股票 → 内联 SVG);仅 host 半区的 auto-trust-all 与 llm-pi-gateway 为声明专设最小 client 半区。注册样板由本包测试做契约锁定(清单自动发现,新增生产者即纳入)。
+本仓库全部插件包(含本包自画像与仅 host 半区的包)都走此机制显式声明,不依赖关键词/哈希推导;键为「分区 label + 市场短名」双形态:usage-panel(账号余额、dsh-usage-panel → wallet)、usage-dash(使用统计/Usage、dsh-usage-dash → gauge)、turn-notify(消息通知、dsh-turn-notify → bell)、maintain(版本与运维、dsh-maintain → wrench)、session-manager(会话归档、dsh-session-manager → archive)、cron-board(dsh-cron-board → plan)、think-expand(dsh-think-expand → spark)、auto-trust-all(dsh-auto-trust-all → shield)、llm-pi-gateway(dsh-llm-pi-gateway → globe)、settings-nav-icons(dsh-settings-nav-icons → tune)、boss-simulator(公司管理、dsh-boss-simulator → plan)、shell-select(Shell 管理 → term)、tool-gate(工具懒加载 → layers)、tunnel(dsh-tunnel → globe)、context-manager(dsh-context-manager → git)、stock-assistant(股票 → 内联 SVG);仅 host 半区的 auto-trust-all 与 llm-pi-gateway 为声明专设最小 client 半区。注册样板由本包测试做契约锁定(清单自动发现,新增生产者即纳入)。
 
 ## 内置映射表
 
@@ -82,9 +83,10 @@ window.__navicIcons.register({ '消息通知': 'bell' })
 
 ## 实现要点
 
-- 导航滚动补偿:官方 navList 高度随内容撑开,弹窗(overflow hidden)裁掉溢出且无滚动途径,分区一多底部不可达。插件启动时向 head 注入一条样式规则(navList `flex:1 1 0 + min-height:0 + overflow-y:auto + scrollbar-width:thin`),样式表形态对弹窗关闭重开等任意 React 重渲染持续生效;卸载即移除,零残留。类名锚定与图标改写同策略(`VOzbGW_` 哈希前缀字面量)。
+- 导航滚动补偿:官方 navList 高度随内容撑开,弹窗(overflow hidden)裁掉溢出且无滚动途径,分区一多底部不可达。插件启动时向 head 注入一条样式规则(navList `flex:1 1 0 + min-height:0 + overflow-y:auto + scrollbar-width:thin`),样式表形态对弹窗关闭重开等任意 React 重渲染持续生效;卸载即移除,零残留。列表选择器只认插件打在列表元素上的自有属性 `data-navic-list`(标记即状态,列表节点重建后随下一次扫描重新标记),宿主类名与构建哈希完全不进 CSS;`@media (min-width:768px)` 门控保留,窄屏仍交还宿主的横向导航。
+- 宿主适配与匹配锚点(Web / 桌面版同一套):导航格定位用宿主渲染器为 `settings.section.icon` 槽输出的 `data-slot` 锚点(取最近 `button` 祖先),**不使用任何 CSS Modules 哈希类名**——桌面版(Electron)把同一设置弹窗模块编进 app.asar 时会生成另一套前缀(报告者实测 `AnXs9G_*`),写死前缀在任一端都可能失配。分区 label 取格子最后一个元素子节点(宿主 navCell 的 label span)的文本——图标槽在首个子节点内且声明值允许带 `<title>` 等文本,不能用整格 `textContent` 拼 label;label 一律 trim 后匹配,空白 label 直接跳过。导航列表 = 图标格的父元素(宿主 navList 容器),由插件打自有标记后供滚动样式匹配。齿轮判据仍是三代官方默认形态(sprite `use[href^="#dsw-icon-settings-outline"]` / 两代内联齿体),非默认图标一律不动——锚点变稳,识别精度不放宽。
+- 已知限制:宿主渲染器若不再输出 `settings.section.icon` 的 `data-slot` 锚点、或导航格不再以 `button` 承载,本包静默停用(不接管、不抛错),需按宿主新结构重新校准锚点;若导航列表不再是图标格的直接父元素,滚动补偿会打在错误容器上(图标改写不受影响)。桌面版与 Web 的这层结构由同一渲染器输出,报告者 0.2.2-rc.5 实测格子 svg 与齿轮判据一致;真机 Electron 的结构差异仍以本包 `兼容性测试.md` 的「桌面版(Electron)适配」节与 D03/D04 为准。
 - 实现边界:`settings.*` 子槽位的声明权与渲染权均被原版 `dsh-client-ui-settings-general` 条目占用——`renderSlot` 只授予声明了 `children` 的条目(dsh-client-ui-renderer),而 Slot 声明全局唯一、重复声明即 `already declared`,因此任何插件都无法在保留设置页内容的前提下接管 Shell 重绘导航。DOM 观察是唯一不依赖官方契约变更的路径(dream-skin 与 dsh-better-sidebar 各自内置了同原理的一次性 hack)。
-- 匹配锚点:分区显示文本而非分区 id——id 不进 DOM,文本是唯一稳定可见锚点;CSS Modules 哈希类名(`VOzbGW_*`)取字面量。label 一律 trim 后匹配,空白 label 直接跳过。
 - 内容改写制:决策只对官方齿轮(三代齿轮识别:0.1.x 内联 `M14.0861` / 0.1.7 起 primitives IconSettingsOutlineMedium 齿体 `M13.0107 7.79377` / 0.2.2 起 sprite 引用 `use[href^="#dsw-icon-settings-outline"]`;官方分区语义图标非齿轮一律不动,插件注册分区走齿轮 fallback)生效,`applyDecision` 写官方 svg 的 `innerHTML` 并把记账(`data-navic` = label)与官方原样备份(`data-navic-orig`)落在官方 svg 自身;不新建节点、不改官方呈现属性(class/width/位置等原样)、不驱动 style,官方 svg 上只增删这三条 `data-*` 记账(让位格另落 `data-navic-yield`)。React 安全性依据:官方 nav 图标是静态子树,重渲染前后 element 引用相等即 bailout,改写内容稳定存活(0.1.x 的 NotFoundError 仅源于 remove 节点本身);升级残留的旧注入节点(`data-navic="1"`)在每个单元格裁决之前**无条件**清除(外部供给格/让位格虽不产生决策同样清,首个 svg 是官方节点本身故豁免;只清 primary 之外的直接兄弟,图标内容里的嵌套 svg 不动)。改写后的 svg 非齿轮且带记账,与"未处理的官方原生非齿轮 svg"靠记账区分——因此声明变更不删记账,由 `registerIcons` 对命中键的 nav svg 以 `resolveForLabel` 全链(声明 → 内置映射 → 关键词 → 哈希)就地重写内容,头像槽(非 svg 节点)仍走清账重贴。记账相等不直接等价于已完成改写:内容须仍含渲染树内的可绘制图元,旧版本把零绘制声明(空串、仅 `defs`、仅 `title`)写进过 `innerHTML`,这类格子按同一取图链重写而自愈。
 - 兜底边界(非默认 icon 一律不管):插件对**自己的**分区自行供图是合法形态(如 dshmarket 对自己行的 mask 插头),本包是兜底层,供给权已被声明的格子不碰——识别 cell 上的他包公开声明标记(`data-*-nav-icon`)即让位;若本包旧代已改写该格(残留),自动回退:恢复官方原样(`data-navic-orig` 备份优先,`data-icon` sprite 重建兜底)、清记账、落 `data-navic-yield` 让位记账永不重入;两条线索都不在场则零动作(不猜官方原样,留给下一轮重试)。yield 格的图标呈现完全归外部供给方,其自身对官方 DOM 演进的适配自负(案例:dshmarket `> svg` 直子选择器在 0.2.2 navCell span 包裹下失效致双图,dsh-market/dsh-market#1104)。
 - 市场卡片头像槽记账为插件名,IMG/DIV 同构处理:原节点以行内 `display:none` 隐藏(hidden 属性是 UA 样式,会被市场卡自有类规则压过致双图标)、注入图标跟随(不触碰 React 受管子树),换名重贴按父容器范围清理旧注入、不误删外来兄弟。幂等须三件齐备:记账相等、行内隐藏在场、紧随槽体之后的那个注入节点内容仍可绘制——React 重渲染摘掉注入节点或旧版本注入过零绘制空壳时同样重贴自愈;判据锚定槽的下一元素而非父容器任意节点,同一行里两个槽共用父容器时缺图的槽不会被另一槽的注入满足。
@@ -125,6 +127,8 @@ node --test packages/dsh-settings-nav-icons/test/*.test.mjs
 ```
 
 覆盖:上表全部行为场景(齿轮强补 / 非齿轮不动 / svg 记账幂等与 label 重写 / trim 与空 label / 无 svg 降级 / 内容改写与不建节点 / 裁决入口无条件清 0.1.x 残留(外部供给格与让位格同样清、官方首节点豁免、图标内嵌套 svg 保留)/ 外部供给格回退路径(`data-navic-orig` 优先、`data-icon` 重建兜底、两条线索皆无则零动作、回退后只留 yield)/ 声明安全门四重白名单矩阵:标签矩阵 + 属性矩阵 + 颜色值门(含 camelCase/大写 id 的 `url(#id)` 本地引用)+ 文法矩阵与合法边界(本地 `url(#id)` 渐变、`currentColor`)/ 撤销回退取图链 / 关键词边界 / 头像槽 img+div / 导航滚动样式注入与卸载 / 官方 sprite 重建的 `data-icon` 形态门)、映射表契约、双实现全量同源 parity(标签/属性白名单表逐表 deepEqual + 安全门文法常量与六条文法正则(四条颜色 + id/sprite 名)逐项对表,并含"只改 client 侧 SVG_MAX_DEPTH/正则必须变红"的突变负向验证)、README 契约(逐字解析 README 的 glyph 清单、规则组数与内置映射表并与实现逐项对表)、client.js 注册 id 守卫、编排层契约(注册校验 / 属性级载荷经真实注册入口拒收 / 就地重写 / 队列三态 / 生命周期 / 异常隔离 / 持久层恢复)、别名等价查询(lookupWithAlias / aliasKeysOf)、原型链键不取继承成员(内置映射 label 与 glyph 查表均只认自有键,含 Object.prototype 全键与原型字符串用例)、生产者样板契约(monorepo 布局下自动发现全部含声明样板的包,逐包校验入口探测/数组态入队/队列初始化三样板)。
+
+构建哈希回归与桌面端形态单独成组:源码门禁止 `VOzbGW` 及任何 `*_navCell/navLabel/navList/navIcon` 字面量;真实 Chromium(playwright)以桌面版实测前缀 `AnXs9G_*` 构造夹具加载 client 全文,断言齿轮格全部改写、滚动补偿计算样式(`overflow-y:auto` + `flex-grow:1` + `flex-basis:0` + `scrollbar-width:thin`)、16 格长列表 `scrollHeight > clientHeight` 且可滚到底、非导航 button(含齿轮 svg 与不含齿轮各一)与导航格内官方非齿轮图标零动作、图标 `<title>` 文本不污染分区名、窄屏(<768px)门控不启用、卸载后样式与 `data-navic-list` 标记清除。
 
 ## License
 

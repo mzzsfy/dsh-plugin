@@ -41,7 +41,7 @@ test('目录同步遇到损坏标准身份不会保存看似完整的空目录',
   const catalog = createCatalog({ state, router: { select: () => ({ instance: { id: 'a' } }) }, executor: { run: async () => ({ items: [{ id: 'bad' }], complete: true }) } })
   const result = await catalog.sync('XSHG', ['catalog'])
   assert.equal(result[0].ok, false)
-  assert.equal(catalog.status().length, 0)
+  assert.ok(catalog.status().every(record => !record.complete && !record.syncing))
   catalog.dispose(); await state.close()
 })
 
@@ -76,5 +76,5 @@ test('最后一个手动目录等待者取消时丢弃迟到批次', async t => 
   controller.abort(); finish()
   await assert.rejects(result, { code: 'CANCELLED' })
   assert.equal(upstream.aborted, true)
-  assert.equal(catalog.status().length, 0)
+  assert.ok(catalog.status().every(record => !record.complete && !record.syncing))
 })

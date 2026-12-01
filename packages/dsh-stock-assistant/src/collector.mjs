@@ -19,25 +19,36 @@ export function deriveDelay(quote, now, trading = true) {
 }
 const BUSINESS = entry => JSON.stringify(entry && { ...entry, lastAttemptAt: undefined, quote: entry.quote && { ...entry.quote, receivedAt: undefined } })
 
-function share(work) {
-  const controller = new AbortController()
-  let readers = 0, settled = false
-  const job = work(controller.signal).finally(() => { settled = true })
-  return { job, signal: controller.signal, join(signal) {
-    readers++
-    let onAbort, released = false
+const waitTimeout = () => new StockError('TIMEOUT', '刷新等待超时', 504, { retryable: true, local: true })
+
+function share(work, now, timers) {
+  const controller = new AbortController(), readers = new Set(), progress = []
+  let job, settled = false
+  const wanted = id => {
+    const at = now()
+    for (const reader of readers) if (at < reader.deadline && reader.ids.has(id)) return true
+    return false
+  }
+  return { get job() { return job }, signal: controller.signal, join(signal, ids, deadline) {
+    const reader = { ids, deadline }, matches = r => r.ids.some(id => ids.has(id))
+    // 已完成的批次归调用者；末批到期不能抹掉此前取得的报价。
+    const partial = () => [...progress.filter(p => p.at < deadline && matches(p.result)).map(p => p.result), { ok: false, error: waitTimeout(), ids: [...ids] }]
+    readers.add(reader)
+    let onAbort, timer
     const release = () => {
-      if (released) return
-      released = true
+      if (!readers.delete(reader)) return
       signal.removeEventListener('abort', onAbort)
-      if (--readers === 0 && !settled) controller.abort()
+      timers.clearTimeout(timer)
+      if (!readers.size && !settled) controller.abort()
     }
-    const cancelled = new Promise((_, reject) => {
+    const waiting = new Promise((resolve, reject) => {
       onAbort = () => { release(); reject(new StockError('CANCELLED', '刷新等待已取消', 504)) }
       signal.addEventListener('abort', onAbort, { once: true })
       if (signal.aborted) onAbort()
+      else if (Number.isFinite(deadline)) timer = timers.setTimeout(() => { release(); resolve(partial()) }, Math.max(0, deadline - now()))
     })
-    return Promise.race([job, cancelled]).finally(release)
+    job ??= work(controller.signal, wanted, result => { if (result.ok) progress.push({ result, at: now() }) }).finally(() => { settled = true })
+    return Promise.race([job.then(results => now() >= deadline ? partial() : results.filter(matches)), waiting]).finally(release)
   } }
 }
 export function createCollector({ getControl, router, registry, executor, resolveSecurity = null, changed = () => {}, touched = () => {}, now = Date.now, active = () => false, calendarState = () => ({ state: 'unknown' }), timers = globalThis, random = Math.random, ticks = null }) {
@@ -113,7 +124,7 @@ export function createCollector({ getControl, router, registry, executor, resolv
     const phase = phaseOf(route.market), at = now()
     return current.instance.id === instance.id && current.routeEpoch === routeEpoch && marketPhases.get(route.market) === phase.state && marketDate(route.market, at) === day
   }
-  async function batch(selected, securities, periodic, config, gen, signal, phaseOf, day, peek, basis, deadline) {
+  async function batch(selected, securities, periodic, config, gen, signal, phaseOf, day, peek, basis, wanted) {
     const { route, instance, routeEpoch } = selected
     const key = `${config.routingRevision}:${route.id}:${instance.id}:${routeEpoch}:${securities.map(s => s.id).sort().join(',')}`
     const current = () => !signal.aborted && isCurrent(basis, config, gen, phaseOf, day)
@@ -128,7 +139,11 @@ export function createCollector({ getControl, router, registry, executor, resolv
       throw error
     }
       try {
-        const result = await executor.run(instance, 'quotes', { securities, routingRevision: config.routingRevision, routeEpoch, requestId: key, market: route.market }, { signal, periodic, deadline })
+        // 定时器可能晚于队列唤醒；派发和扣额前以活跃订阅者的实际时限为准。
+        const beforeDispatch = () => { if (!securities.some(s => wanted(s.id))) throw waitTimeout() }
+        beforeDispatch()
+        const result = await executor.run(instance, 'quotes', { securities, routingRevision: config.routingRevision, routeEpoch, requestId: key, market: route.market }, { signal, periodic, beforeDispatch })
+        beforeDispatch()
         if (!completedInPhase()) cancelled()
         const map = new Map(), requested = new Set(securities.map(s => s.id))
         for (const quote of result.items) {
@@ -158,6 +173,7 @@ export function createCollector({ getControl, router, registry, executor, resolv
       } catch (error) {
         if (error.code === 'CANCELLED') throw error
         if (!completedInPhase()) cancelled()
+        if (periodic && error.local) return { ok: false, error, ids: securities.map(s => s.id) }
         const batchEntries = securities.map(s => {
           const entry = { quote: quotes.get(s.id)?.quote || null, health: error.code === 'RATE_LIMIT' ? 'limited' : 'error', lastError: { code: error.code || 'NETWORK', message: error.message, retryAfterMs: error.retryAfterMs || null }, lastAttemptAt: now() }
           apply(s.id, entry, peek)
@@ -202,26 +218,43 @@ export function createCollector({ getControl, router, registry, executor, resolv
       } catch (e) { immediate.push({ ok: false, error: e }); apply(s.id, { quote: null, health: 'unconfigured', lastError: { code: e.code, message: e.message }, lastAttemptAt: now() }, peek) }
     }
     if (!options.automatic || !ids) lastStart = now()
-    const tasks = [...grouped.values()].flatMap(group => {
+    function schedule(group, manualOnly = false) {
       const { selected } = group, spare = spareOf(selected, config)
-      const day = marketDate(selected.route.market, now())
-      const routeKeyOf = sel => `${config.routingRevision}:${sel.route.id}:${sel.instance.id}:${sel.routeEpoch}:${phaseOf(sel.route.market).state}:${day}`
-      const routeKey = routeKeyOf(selected), activeRounds = rounds.get(routeKey) ?? new Map()
+      const day = marketDate(selected.route.market, now()), deadline = options.deadline ?? Infinity
+      const routeKeyOf = (sel, periodic = !!options.periodic) => `${config.routingRevision}:${sel.route.id}:${sel.instance.id}:${sel.routeEpoch}:${phaseOf(sel.route.market).state}:${day}:${periodic}`
+      // 期限属于等待者，不属于报价。前台只在周期预留被拒时切到手动通道补取。
+      const lanes = [rounds.get(routeKeyOf(selected, false))]
+      if (!manualOnly) lanes.push(rounds.get(routeKeyOf(selected, true)))
       const owners = new Map(), list = []
       for (const s of group.securities) {
-        const owner = activeRounds.get(s.id)
-        if (!owner || owner.signal.aborted) { list.push(s); continue }
+        const owner = lanes.map(l => l?.get(s.id)).find(f => f?.accepts(s.id))
+        if (!owner) { list.push(s); continue }
         if (!owners.has(owner)) owners.set(owner, new Set())
         owners.get(owner).add(s.id)
       }
-      const joined = [...owners].map(([owner, wanted]) => owner.join(refreshController.signal).then(results => results.filter(result => result.ids.some(id => wanted.has(id)))))
+      const joined = [...owners].map(async ([owner, wanted]) => {
+        const results = await owner.join(refreshController.signal, wanted, deadline)
+        const retry = options.periodic ? [] : results.filter(r => r.error?.periodicReserve)
+        if (!retry.length || refreshController.signal.aborted || now() >= deadline) return results
+        const ids = new Set(retry.flatMap(r => r.ids).filter(id => wanted.has(id)))
+        const retried = await Promise.all(schedule({ selected, securities: group.securities.filter(s => ids.has(s.id)) }, true))
+        return [...results.filter(r => !r.error?.periodicReserve), ...retried.flat()]
+      })
       if (!list.length) return joined
-      const flight = share(async signal => {
+      const owned = new Set(list.map(s => s.id))
+      const flight = share(async (signal, wanted, report) => {
         const pull = async (sel, basis = sel) => {
           const size = Math.min(20, registry.get(sel.instance.adapterId).descriptor.maxQuoteBatch), out = []
           for (let start = 0; start < list.length; start += size) {
-            const chunk = list.slice(start, start + size)
-            try { out.push(await batch(sel, chunk, !!options.periodic, config, gen, signal, phaseOf, day, peek, basis, options.deadline)) }
+            const chunk = list.slice(start, start + size).filter(({ id }) => {
+              if (wanted(id)) return true
+              owned.delete(id); return false
+            })
+            if (!chunk.length) continue
+            try {
+              const result = await batch(sel, chunk, !!options.periodic, config, gen, signal, phaseOf, day, peek, basis, wanted)
+              out.push(result); report(result)
+            }
             catch (e) { out.push({ ok: false, error: e, ids: list.slice(start).map(s => s.id) }); break }
           }
           return out
@@ -250,19 +283,22 @@ export function createCollector({ getControl, router, registry, executor, resolv
           }
         }
         return results
-      })
+      }, now, timers)
       function register(key) {
         const lane = rounds.get(key) ?? new Map()
-        for (const s of list) if (!lane.has(s.id) || lane.get(s.id).signal.aborted) lane.set(s.id, flight)
+        for (const id of owned) if (!lane.get(id)?.accepts(id)) lane.set(id, flight)
         rounds.set(key, lane)
         flight.job.catch(() => {}).finally(() => {
           for (const { id } of list) if (lane.get(id) === flight) lane.delete(id)
           if (!lane.size && rounds.get(key) === lane) rounds.delete(key)
         })
       }
-      register(routeKey)
-      return [...joined, flight.join(refreshController.signal)]
-    })
+      flight.accepts = id => !flight.signal.aborted && owned.has(id)
+      const first = flight.join(refreshController.signal, owned, deadline)
+      register(routeKeyOf(selected))
+      return [...joined, first]
+    }
+    const tasks = [...grouped.values()].flatMap(group => schedule(group))
     const completed = await Promise.all(tasks).catch(error => {
       if (gen !== generation || config.routingRevision !== getControl().routingRevision) fail('ROUTE_CONFLICT', '配置已变化，请重新刷新', 409)
       throw error
