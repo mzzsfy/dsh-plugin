@@ -1,4 +1,4 @@
-// dsh-tool-gate Client 半区:设置页「工具门」分区(白名单勾选 + enabled 开关)。
+// dsh-tool-gate Client 半区:设置页「工具懒加载」分区(白名单勾选 + enabled 开关)。
 // 以 DSH client-modules 自注册格式发布:__ModuleLoader__.load({id, factory});
 // 状态与写经 /api/tool-gate/*(state 只读 + allowlist/enabled 写),服务端
 // 写落盘后由主行 volatile-update 收敛,前端只回显响应里的新 state。
@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
       collapse: '/api/tool-gate/collapse',
     }
 
-    const HEAD_HINT = '白名单内的工具全量注入模型上下文,其余按需检索;开关即保存,点击工具行查看完整描述与参数。'
+    const HEAD_HINT = '在白名单里选出常用工具。在支持按需加载或折叠的连接上，AI 先看常用工具的完整说明，其余可用工具用到时再查，节省输入 token。选择会自动保存。'
 
     async function api(path, body) {
       const response = await fetch(path, body === undefined
@@ -131,7 +131,7 @@ window.__ModuleLoader__.load({
 
       if (state === undefined) {
         return h('div', { className: 'tg-panel' },
-          h('div', { className: 'tg-head' }, h('span', { className: 'tg-head__hint' }, error !== undefined ? '状态读取失败,可刷新页面重试。' : '正在读取工具门状态…')),
+          h('div', { className: 'tg-head' }, h('span', { className: 'tg-head__hint' }, error !== undefined ? '状态读取失败,可刷新页面重试。' : '正在读取工具懒加载状态…')),
           h('div', { className: 'tg-card' },
             h('div', { className: 'tg-skeleton', 'aria-busy': 'true' },
               [0, 1, 2].map((index) => h('div', { className: 'tg-skeleton__row', key: index })))),
@@ -206,7 +206,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'tg-tool__detail', id: `tg-tool-detail-${index}` },
                 h('p', { className: 'tg-tool__desc' }, description === '' ? '该工具未提供描述。' : description),
                 h('div', { className: 'tg-tool__facts' }, facts.map((text, factIndex) => h('span', { key: factIndex }, text))),
-                tool.implicit ? h('div', { className: 'tg-tool__facts' }, '折叠入口由工具门常驻注册,不受白名单控制。') : null,
+                tool.implicit ? h('div', { className: 'tg-tool__facts' }, '折叠入口由工具懒加载常驻注册,不受白名单控制。') : null,
                 params.length > 0
                   ? h('div', { className: 'tg-tool__params' },
                       params.map((param) => h('div', { className: 'tg-tool__param', key: param.name },
@@ -222,13 +222,13 @@ window.__ModuleLoader__.load({
         h('div', { className: 'tg-head' }, h('span', { className: 'tg-head__hint' }, HEAD_HINT)),
         h('div', { className: 'tg-card' },
           h('div', { className: 'tg-card__head' }, h('span', { className: 'tg-card__title' }, '行为')),
-          field('启用工具门', '关闭后全部工具恢复注册原状(全量注入),白名单保留', h(Switch, {
+          field('启用工具懒加载', '关闭后，各工具恢复原来的加载方式，已选名单会保留。', h(Switch, {
             checked: state.enabled,
             disabled: busy,
-            label: '启用工具门',
+            label: '启用工具懒加载',
             onChange: (enabled) => commit(api(API.enabled, { enabled })),
           })),
-          field('降级折叠(第三方路由)', state.enabled ? 'DeepSeek 原生路由之外,请求折叠为白名单 + tool_search,模型按需检索定义' : '工具门关闭时不生效', h(Switch, {
+          field('降级折叠(第三方路由)', state.enabled ? '通过官方 llm-pi-ai 连接不支持按需加载的接口时，开启可缩短未选工具的说明，关闭则发送完整说明。' : '工具懒加载关闭时不生效', h(Switch, {
             checked: state.collapse !== false && state.enabled,
             disabled: busy || !state.enabled,
             label: '降级折叠',
@@ -255,12 +255,12 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        const NAV_ICON = { '工具门': 'layers' }
+        const NAV_ICON = { '工具懒加载': 'layers' }
         if (window.__navicIcons !== undefined) window.__navicIcons.register(NAV_ICON)
         else if (Array.isArray(window.__navicIconQueue)) window.__navicIconQueue.push(NAV_ICON)
         else window.__navicIconQueue = [NAV_ICON]
         ctx.slots.inject('settings.section', () => ctx.slots.register(
-          { name: 'settings.section', id: 'tool-gate', order: 83, label: '工具门' },
+          { name: 'settings.section', id: 'tool-gate', order: 83, label: '工具懒加载' },
           () => React.createElement(ToolGateApp),
         ))
         ctx.effect(() => {

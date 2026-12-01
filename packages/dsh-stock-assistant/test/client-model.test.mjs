@@ -13,7 +13,7 @@ export async function loadClient(extra = {}) {
 }
 test('暂停期间显式刷新应用新价，普通快照仍保持暂停行情', async () => {
   const { plugin } = await loadClient()
-  const snapshot = (seq, last) => ({ serverEpoch: 'one', snapshotSeq: seq, routingRevision: 0, routeSelections: {}, control: { revision: 0 }, quotes: { a: { quote: { last } } } })
+  const snapshot = (seq, last) => ({ serverEpoch: 'one', snapshotSeq: seq, routingRevision: 0, routeSelections: {}, control: { revision: 0, watchlist: { order: [], items: {} } }, quotes: { a: { quote: { last } } } })
   const runtime = plugin.__testing.createPageRuntime({ layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 } }, bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} }, tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) }, document: { addEventListener() {}, removeEventListener() {} }, fetch: async () => ({ ok: true, json: async () => ({ ok: true, data: snapshot(3, '12.00') }) }) })
   runtime.applySnapshot(snapshot(1, '10.00')); runtime.setPaused(true); runtime.applySnapshot(snapshot(2, '11.00'))
   assert.equal(runtime.getSnapshot().data.quotes.a.quote.last, '10.00')

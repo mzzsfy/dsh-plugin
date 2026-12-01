@@ -1,6 +1,6 @@
 {
   "name": "@mzzsfy/dsh-tool-gate",
-  "description": "工具白名单延迟加载(全局层与全部 per-agent scope 层):白名单内工具全量注入,白名单外统一打 deferLoading 交给宿主 deferred tool loading 链(API 服务端按需搜索激活);声明式收敛,行退场按 undo journal 还原原状",
+  "description": "按需加载工具说明，节省输入 token。在支持的模型连接上，AI 先看常用工具的完整说明，其余可用工具等用到时再查。可在「设置 → 工具懒加载」选择常用工具。",
   "version": "0.2.5",
   "type": "module",
   "main": "src/index.js",
@@ -10,6 +10,8 @@
     "./registry": "./src/registry.mjs",
     "./web": "./src/web-routes.mjs",
     "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./web/locale/*.json": "./locale/web/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -53,6 +55,7 @@
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "files": [
+    "locale",
     "src",
     "test",
     "cordis.patch.yml",

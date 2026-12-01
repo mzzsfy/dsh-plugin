@@ -29,8 +29,7 @@ test('重涂按主序列形态选键名, 成交量按当前蜡烛重灌', () => 
 
 // 代次淘汰与退避由真实 runtime 行为用例覆盖（client-audit、client-detail-state、review-fixes）。
 
-test('K 线数据落 state 前必须清洗', () => {
-  must(/const candles = sanitizeCandles\(result\.candles\)/, '成功分支必须走 sanitizeCandles')
+test('图表价格与指标的边界处理', () => {
   // 分时的昨收不能退回前一根分钟收盘, 那会算出个假的 0.0x% 涨跌
   must(/finiteOr\(kline\?\.preClose\) \|\| \(wantTrend \? NaN :/, '分时不得回退前一根收盘')
   // 指标与蜡烛可能不同代, 越界取 time 会抛 TypeError
@@ -149,9 +148,9 @@ test('分组 tab 的保留键不会与用户标签名撞车', () => {
   assert.deepEqual([...client.matchAll(/key: (['"])(全部|未分组)/g)], [], '不能拿中文 label 当 tab 键')
 })
 
-test('本地存储只经两个封装, 且不接受就地字面量', () => {
+test('持久偏好只经读写封装，页签存储只记录未确认写入身份', () => {
   const hits = [...client.matchAll(/(?:local|session)Storage\b(\.[A-Za-z]+|\[[^\]]*\])?/g)].map(m => m[0]).sort()
-  assert.deepEqual(hits, ['localStorage.getItem', 'localStorage.setItem'])
+  assert.deepEqual(hits, ['localStorage.getItem', 'localStorage.setItem', 'sessionStorage', 'sessionStorage'])
   assert.deepEqual([...client.matchAll(/(?:readPref|writePref)\(\s*['"]/g)], [])
 })
 

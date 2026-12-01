@@ -6,7 +6,7 @@ import { sina } from '../src/providers/sina.mjs'
 import { eastmoney } from '../src/providers/eastmoney.mjs'
 import { initialControl } from '../src/schemas.mjs'
 import { makeSecurity } from '../src/market-model.mjs'
-import { memoryStorage } from './helpers.mjs'
+import { memoryStorage, syncCatalog } from './helpers.mjs'
 
 // 测试双实例: em-default(东财)+tx-fallback(腾讯), 路由 XHKG kline 主东财备腾讯 failover=network
 const CSV = '2026-10-29,11.30,11.54,11.55,11.29,1993504,2283899682.66'
@@ -179,7 +179,7 @@ test('remote 搜索期间路由变化即拒 ROUTE_CONFLICT', async () => {
 
 test('已就绪首页展示上证或深成指，指数失败时目录照常返回', async t => {
   let now = Date.parse('2026-10-30T02:00:00Z')
-  const catalogFixture = { ...sina, async catalog({ market }) { return { items: [makeSecurity(market, market === 'XSHG' ? '600519' : '000001', '夹具证券')], complete: true } } }
+  const catalogFixture = { ...sina, async catalog({ market }) { return { items: [makeSecurity(market, market === 'XSHG' ? '600519' : '000001', '夹具证券')], total: 1, complete: true } } }
   const setupOverview = async unavailable => {
     const app = await createApplication({ storageDomain: memoryStorage(), providers: [tencent, catalogFixture, eastmoney], now: () => now, fetch: async url => {
       const secid = new URL(url).searchParams.get('secids')
@@ -192,7 +192,7 @@ test('已就绪首页展示上证或深成指，指数失败时目录照常返�
     return app
   }
   const pageOf = async (app, market) => {
-    assert.equal((await app.sync({ market, expectedRoutingRevision: 0 }))[0].ok, true)
+    await syncCatalog(app, market)
     return app.browse({ market, offset: 0, limit: 50 })
   }
   const app = await setupOverview(false)

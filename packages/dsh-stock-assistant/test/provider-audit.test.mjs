@@ -28,6 +28,25 @@ const sinaRow = code => ({ code, symbol: `sh${code}`, name: `证券${code}` })
 const isSinaCount = url => url.pathname.endsWith('.getHQNodeStockCount')
 const catalogRequest = { providerInstanceId: 'catalog', market: 'XSHG' }
 
+test('东财目录单页模式只翻 cursor 指定的一页', async () => {
+  const { ctx, calls } = context(url => {
+    const page = Number(url.searchParams.get('pn'))
+    const length = page === 2 ? 100 : 50
+    return { rc: 0, data: { total: 250, diff: Array.from({ length }, (_, i) => ({ f12: String(600000 + (page - 1) * 100 + i), f13: 1, f14: '证券' })) } }
+  })
+  const page = await eastmoney.catalog({ ...catalogRequest, cursor: 1, total: 250 }, ctx)
+  assert.equal(calls.length, 1, '单页模式一次请求只翻一页')
+  assert.equal(calls[0].searchParams.get('pn'), '2', 'cursor 是已翻页数, 下一页是 cursor+1')
+  assert.equal(page.total, 250)
+  assert.equal(page.items.length, 100)
+  assert.equal(page.items[0].code, '600100')
+  assert.notEqual(page.valid, false)
+  assert.equal(page.complete, false, '两百五十只没翻完, 后台还要继续')
+  const last = await eastmoney.catalog({ ...catalogRequest, cursor: 2, total: 250 }, ctx)
+  assert.equal(last.items.length, 50)
+  assert.equal(last.complete, true, '第三页已覆盖总数, 该收尾')
+})
+
 for (const [name, diff] of [['数组', [emQuote()]], ['数值键对象', { 0: emQuote() }]]) {
   test(`东财报价支持 ${name} diff`, async () => {
     const { ctx } = context(() => ({ rc: 0, data: { diff } }))
@@ -77,9 +96,27 @@ test('东财目录按实际收集数核对 total，短页能够拼成完整目�
   const result = await eastmoney.catalog(catalogRequest, ctx)
   assert.equal(eastmoney.descriptor.pagedCatalog, true)
   assert.equal(calls.length, 2)
-  assert.deepEqual(pauses, [[1, 0]])
+  // 页间必须留间隔: 目录一次同步要翻 50 页, 连发会被上游限流到整段 IP 被拒
+  assert.deepEqual(pauses.map(([at]) => at), [1], '第二页前停一次')
+  assert.ok(pauses.every(([, ms]) => ms >= 200), `页间隔过小会触发限流: ${JSON.stringify(pauses)}`)
   assert.deepEqual(result.items.map(item => item.code), ['600519', '688981'])
   assert.equal(result.complete, true)
+})
+
+test('东财连接被对端断开时不推断限流原因，且不标可重试', async () => {
+  const ctx = {
+    now: () => 100,
+    signal: new AbortController().signal,
+    pauseForNextPage: async () => {},
+    fetch: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } }) },
+  }
+  await assert.rejects(eastmoney.catalog(catalogRequest, ctx), error => {
+    assert.equal(error.code, 'NETWORK')
+    assert.match(error.message, /断开/)
+    assert.doesNotMatch(error.message, /过频|频率|限流|封锁|封禁/)
+    assert.equal(error.retryable, false)
+    return true
+  })
 })
 
 const usK = { market: 'XNYS', code: 'XYZ', period: '1d', limit: 20 }
@@ -280,12 +317,113 @@ test('东财搜索非空表全为畸形行时不伪装无匹配，合法非股�
   assert.deepEqual((await eastmoney.search({ q: 'AB12' }, bond)).items, [])
 })
 
-test('新浪市场持续零条时返回部分批次', async () => {
-  const { ctx } = context(url => isSinaCount(url) ? '0' : [])
-  const result = await sina.catalog(catalogRequest, ctx)
-  assert.deepEqual(result.items, [])
-  assert.equal(result.complete, false)
+test('新浪总数端点明确返回零时完成空目录，不额外请求列表', async () => {
+  for (const request of [catalogRequest, { ...catalogRequest, cursor: 0 }]) {
+    const { ctx, calls } = context(url => isSinaCount(url) ? '0' : [])
+    const result = await sina.catalog(request, ctx)
+    assert.deepEqual(result.items, [])
+    assert.equal(result.complete, true)
+    assert.equal(result.total, 0)
+    assert.ok(calls.every(isSinaCount))
+  }
 })
+
+const pageSources = [
+  { provider: eastmoney, size: 100, row: code => ({ f12: code, f13: 1, f14: '证券' }), body: (url, total, rows) => ({ data: { total, diff: rows } }) },
+  { provider: sina, size: 80, row: sinaRow, body: (url, total, rows) => isSinaCount(url) ? total : rows },
+]
+for (const { provider, size, row, body } of pageSources) {
+  const name = provider.descriptor.adapterId
+  const rows = (count, offset = 0) => Array.from({ length: count }, (_, i) => row(String(600000 + offset + i)))
+  for (const [label, total, cursor, list] of [
+    ['首页提前空', size + 1, 0, []],
+    ['非末页短页', size + 1, 0, rows(1)],
+    ['末页短页', size + 2, 1, rows(1)],
+    ['末页多行', size + 1, 1, rows(2)],
+    ['含丢弃行', 2, 0, [...rows(1), null]],
+    ['非零游标越界', size, 1, []],
+  ]) {
+    test(`${name} 单页${label}时明确拒绝接受当前页`, async () => {
+      const { ctx } = context(url => body(url, total, list))
+      const result = await provider.catalog({ ...catalogRequest, cursor, total: cursor ? total : undefined }, ctx)
+      assert.equal(result.complete, false)
+      assert.equal(result.valid, false)
+      assert.equal(result.total, total)
+    })
+  }
+  test(`${name} 单页仅接受非负安全整数总数`, async () => {
+    for (const total of [0.5, -1, Number.MAX_SAFE_INTEGER + 1, '1.9', '', null, false]) {
+      const { ctx } = context(url => body(url, total, []))
+      await assert.rejects(provider.catalog({ ...catalogRequest, cursor: 0 }, ctx), { code: 'BAD_PAYLOAD' })
+    }
+  })
+  test(`${name} 目录探针只需一页可验证证券，空样本不报就绪`, async () => {
+    const request = { ...catalogRequest, capability: 'catalog' }
+    const sample = context(url => body(url, size + 1, rows(1)))
+    assert.equal((await provider.probe(request, sample.ctx)).status, 'ready')
+    assert.equal(sample.calls.length, 1)
+    const empty = context(url => body(url, 0, []))
+    await assert.rejects(provider.probe(request, empty.ctx), { code: 'NO_DATA' })
+    assert.equal(empty.calls.length, 1)
+  })
+  test(`${name} 页内重复身份不能推进游标`, async () => {
+    const { ctx } = context(url => body(url, 2, [row('600001'), row('600001')]))
+    await assert.rejects(provider.catalog({ ...catalogRequest, cursor: 0 }, ctx), { code: 'INCOMPLETE_CATALOG' })
+  })
+}
+
+test('东财只认首页显式零总数和空 diff，不把缺失数据或被过滤的行当空市场', async () => {
+  for (const diff of [null, [], {}]) {
+    const { ctx } = context(() => ({ data: { total: '0', diff } }))
+    const page = await eastmoney.catalog({ ...catalogRequest, cursor: 0 }, ctx)
+    assert.equal(page.complete, true)
+    assert.deepEqual(page.items, [])
+    assert.equal(page.total, 0)
+    assert.notEqual(page.valid, false)
+  }
+  const { ctx: absent } = context(() => ({ data: null }))
+  await assert.rejects(eastmoney.catalog({ ...catalogRequest, cursor: 0 }, absent), { code: 'INCOMPLETE_CATALOG' })
+  const { ctx: contradicted } = context(() => ({ data: { total: 0, diff: [null] } }))
+  const page = await eastmoney.catalog({ ...catalogRequest, cursor: 0 }, contradicted)
+  assert.equal(page.complete, false)
+  assert.equal(page.valid, false)
+  assert.equal((await eastmoney.catalog(catalogRequest, contradicted)).complete, false)
+})
+
+test('新浪续页复用已知总数，末页复核总数并透传漂移', async () => {
+  const { ctx, calls } = context(url => {
+    if (isSinaCount(url)) return 163
+    const cursor = Number(url.searchParams.get('page')) - 1
+    return Array.from({ length: cursor === 1 ? 80 : 3 }, (_, i) => sinaRow(String(600000 + cursor * 80 + i)))
+  })
+  const middle = await sina.catalog({ ...catalogRequest, cursor: 1, total: 162 }, ctx)
+  assert.deepEqual(calls.map(url => url.searchParams.get('page')), ['2'])
+  assert.equal(middle.total, 162)
+  assert.equal(middle.complete, false)
+  assert.notEqual(middle.valid, false)
+  const last = await sina.catalog({ ...catalogRequest, cursor: 2, total: 162 }, ctx)
+  assert.deepEqual(calls.map(url => url.searchParams.get('page')), ['2', null, '3'])
+  assert.equal(last.total, 163)
+})
+
+test('新浪短页重试若已有身份丢失，非末页也不能推进游标', async () => {
+  const { ctx } = context((url, call) => isSinaCount(url) ? 81 : call === 2 ? [sinaRow('600000')] : Array.from({ length: 80 }, (_, i) => sinaRow(String(600001 + i))))
+  const page = await sina.catalog({ ...catalogRequest, cursor: 0 }, ctx)
+  assert.equal(page.complete, false)
+  assert.equal(page.valid, false)
+})
+
+for (const [label, bad] of [['畸形行', null], ['重复行', sinaRow('600000')]]) {
+  test(`新浪短页已出现${label}，重试补满也不能证明当前页完整`, async () => {
+    const { ctx } = context((url, call) => {
+      if (isSinaCount(url)) return 3
+      return call === 2 ? [sinaRow('600000'), bad] : ['600000', '600001', '600002'].map(sinaRow)
+    })
+    const page = await sina.catalog({ ...catalogRequest, cursor: 0 }, ctx)
+    assert.equal(page.valid, false)
+    assert.equal(page.complete, false)
+  })
+}
 
 test('新浪目录 200 HTML 被判为异常载荷', async () => {
   const { ctx } = context(() => new Response('<html>站点错误</html>'))

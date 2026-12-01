@@ -71,6 +71,25 @@ test('Given 命中规则 When 求费用 Then 四桶分别计价且保留命中�
   assert.equal(requestCostOf(row(), null), null)
 })
 
+test('请求跨越分时边界时，按开始时刻选择实际费率，分别保留免费与未定价', () => {
+  const peak = { model: 'p/abcd', currency: '¥', conditions: [{ kind: 'dailyWindow', from: '09:00', to: '09:59' }],
+    price: { input: 0, output: 2, cacheRead: 3, cacheWrite: 4 } }
+  const first = { ...peak, model: 'p/a*cd', conditions: [], price: { ...peak.price, input: 7 } }
+  const tied = { ...first, model: 'p/ab*d', price: { ...first.price, input: 8 } }
+  const prices = [first, tied, peak]
+  const at = (hour, minute) => new Date(2026, 10, 24, hour, minute).getTime()
+  const request = row({ model: 'p/abcd', startedAt: at(9, 59), completedAt: at(10, 0),
+    usage: { uncachedInputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 1_000_000, cacheWriteTokens: 1_000_000 } })
+  const inside = requestCostOf(request, prices)
+  assert.equal(inside.rule, peak)
+  assert.equal(inside.total, 9)
+  const outside = requestCostOf({ ...request, startedAt: at(10, 0) }, prices)
+  assert.equal(outside.rule, first)
+  assert.equal(outside.total, 16)
+  assert.equal(requestCostOf({ ...request, usage: { uncachedInputTokens: 1_000_000 } }, prices).total, 0)
+  assert.equal(requestCostOf({ ...request, model: 'q/abcd' }, prices), null)
+})
+
 test('Given 两条请求 When 汇总 Then 首字用均值、速度用加权、费用只统计已定价行', () => {
   const summary = summarizeRequests([
     row({ ttftMs: 1000, decodeMs: 2000, usage: { uncachedInputTokens: 0, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }),

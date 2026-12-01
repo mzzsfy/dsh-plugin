@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
+import { snapshotFixture } from './client-snapshot-fixture.mjs'
 import { renderToStaticMarkup } from 'react-dom/server'
 async function loadClientWithReact() {
   let plugin
@@ -54,14 +55,16 @@ function createTestClock() {
   return { setTimeout: set('timeout'), clearTimeout: clear, setInterval: set('interval'), clearInterval: clear, advance, until, elapsed: () => now, pendingCount: () => pending.size }
 }
 async function runtime(options = {}) {
-  let plugin, reset, snapshotTask, listener, panel = 'stock-assistant'
+  let plugin, reset, listener, panel = 'stock-assistant'
+  const tools = snapshotFixture(), startTime = Date.now()
   const messages = [], source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
   const clock = createTestClock()
   const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(() => ({})) } } }
-  vm.runInNewContext(source, { window, console, AbortController, URLSearchParams, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval, clearInterval: clock.clearInterval, crypto: globalThis.crypto, fetch: globalThis.fetch })
+  vm.runInNewContext(source, { window, console, AbortController, URLSearchParams, Date: class extends Date { static now() { return startTime + clock.elapsed() } }, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval, clearInterval: clock.clearInterval, crypto: globalThis.crypto, fetch: globalThis.fetch })
   const doc = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }
-  const value = plugin.__testing.createPageRuntime({ layout: { panelInfo: { getSnapshot: () => ({ activePanelId: panel }), subscribe: fn => { listener = fn; return () => {} } } }, bus: { publish: m => messages.push(m), subscribe: (fn, opts) => { reset = opts.onReset; return () => {} } }, tools: { createSnapshotRefresh: fn => { snapshotTask = fn; return { refresh() {}, dispose() {} } } }, document: doc, ...options })
-  return { value, doc, messages, clock, reset: () => reset(), pull: () => snapshotTask(), select: id => { panel = id; listener() } }
+  const value = plugin.__testing.createPageRuntime({ layout: { panelInfo: { getSnapshot: () => ({ activePanelId: panel }), subscribe: fn => { listener = fn; return () => {} } } }, bus: { publish: m => messages.push(m), subscribe: (fn, opts) => { reset = opts.onReset; return () => {} } }, tools, document: doc, ...options })
+  tools.ready()
+  return { value, doc, messages, clock, reset: () => reset(), pull: () => value.loadPageSnapshot(), select: id => { panel = id; listener() } }
 }
 const snapshot = (seq, epoch = 'a', routingRevision = 0) => ({ serverEpoch: epoch, snapshotSeq: seq, routingRevision, routeSelections: {}, quotes: { a: { quote: { last: String(seq) } } }, control: { revision: seq, watchlist: { order: [], items: {} } } })
 test('U07/U10 旧序号与退休Host epoch都不能回滚UI', async () => {
@@ -88,7 +91,10 @@ test('D01/D04/H09 同页反复入口不重复需求；暂停只撤销本页', as
 })
 test('U06 配置409保留草稿且不自动重放写请求', async () => {
   let calls = 0
-  const r = await runtime({ fetch: async () => { calls++; return { ok: false, json: async () => ({ ok: false, error: { code: 'REVISION_CONFLICT', message: '版本冲突' } }) } } })
+  const r = await runtime({ fetch: async (url, { method }) => {
+    if (method === 'GET' && url.endsWith('/snapshot')) return { ok: true, json: async () => ({ ok: true, data: snapshot(2) }) }
+    calls++; return { ok: false, status: 409, json: async () => ({ ok: false, error: { code: 'REVISION_CONFLICT', message: '版本冲突' } }) }
+  } })
   r.value.applySnapshot(snapshot(1)); r.value.updateView({ settingsDraft: { preserved: true } })
   await assert.rejects(r.value.configuration({ providers: [], routes: [] }, []), /版本冲突/)
   assert.equal(r.value.getSnapshot().view.settingsDraft.preserved, true); assert.equal(calls, 1)
@@ -532,6 +538,12 @@ test('bootstrap: 全能力路由补全', async () => {
   const providers2 = [...providers, { id: 'sn-catalog', adapterId: 'sina', enabled: true }]
   const routes2 = bootstrapRoutes({ adapters: adapters2, providers: providers2, routes: existing })
   assert.equal(routes2.find(r => r.market === 'XSHG' && r.capability === 'catalog').primaryInstanceId, 'sn-catalog', '目录优先专属适配器(唯一支持者)')
+  // 能力级市场: 声明了 capabilityMarkets 的源只在声明的市场承接该能力(新浪目录只覆盖沪深)
+  const adapters5 = [{ adapterId: 'eastmoney', capabilities: ['catalog'], markets: ['XHKG'] }, { adapterId: 'sina', capabilities: ['catalog'], markets: ['XSHG', 'XSHE', 'XHKG'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'] } }]
+  const providers5 = [{ id: 'em', adapterId: 'eastmoney', enabled: true }, { id: 'sn', adapterId: 'sina', enabled: true }]
+  const routes5 = bootstrapRoutes({ adapters: adapters5, providers: providers5, routes: [] })
+  assert.equal(routes5.find(r => r.market === 'XHKG' && r.capability === 'catalog').primaryInstanceId, 'em', '港股目录只认东财')
+  assert.equal(routes5.find(r => r.market === 'XHKG' && r.capability === 'catalog').fallbackInstanceIds.length, 0, '港股目录不得备新浪')
   // 无启用实例: 返回原样不炸
   assert.equal(bootstrapRoutes({ adapters, providers: [{ id: 'x', adapterId: 'eastmoney', enabled: false }], routes: existing }).length, 1)
   // 推荐配置只给一个备源(默认值, 不是上限): schema 允许三个, 用户可以自己加
@@ -579,7 +591,7 @@ test('pruneDeniedTargets: 主源失败提升备源而非删整条路由', async 
 })
 test('U01/U02 IME组合不查询，后发查询覆盖先发迟到结果', async () => {
   const callbacks = [], r = await runtime({ fetch: (url, opts) => new Promise(resolve => callbacks.push({ url, signal: opts.signal, resolve })) })
-  r.value.applySnapshot(snapshot(1)); r.value.composition(true); r.value.search('茅'); await r.clock.advance(400); assert.equal(callbacks.length, 0)
+  r.value.applySnapshot(snapshot(1)); r.value.updateView({ view: 'search' }); r.value.composition(true); r.value.search('茅'); await r.clock.advance(400); assert.equal(callbacks.length, 0)
   r.value.composition(false); await r.clock.until(() => callbacks.length >= 1); const old = callbacks[0]
   r.value.search('平安'); await r.clock.until(() => callbacks.length >= 2); const newer = callbacks[1]
   newer.resolve({ ok: true, json: async () => ({ ok: true, data: { routingRevision: 0, items: [{ id: 'new' }] } }) })
@@ -871,6 +883,7 @@ test('P2-60 首屏快照未到时浏览市场不构造半截 data', async () => 
     fetch: async () => ({ ok: true, json: async () => ({ ok: true, data: { syncing: false, total: 1, items: [{ id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519', officialName: '贵州茅台' }], overview: { name: '上证指数' } } }) }),
   })
   assert.equal(runtime.getSnapshot().data, null)
+  runtime.updateView({ view: 'browse' })
   await runtime.loadBrowse('XSHG', 0)
   const snapshot = runtime.getSnapshot()
   assert.equal(snapshot.data, null, '没有快照时不能凭空构造 data')

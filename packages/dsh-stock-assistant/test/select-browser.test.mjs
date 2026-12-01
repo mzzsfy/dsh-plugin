@@ -167,6 +167,8 @@ test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () =>
   // 不依赖上一条用例把设置弹窗留着: 单跑本用例也要能过
   if (!(await page.getByRole('dialog').count())) await openPreferences()
   const trigger = page.getByRole('combobox', { name: '刷新间隔' })
+  // 上一次偏好提交在对账结束前禁用控件；浏览器不会把焦点给 disabled 按钮。
+  await page.waitForFunction(() => document.querySelector('[aria-label="刷新间隔"]')?.matches(':enabled'))
   await trigger.focus()
   await page.keyboard.press('Enter')
   const listbox = page.getByRole('listbox', { name: '刷新间隔' })
@@ -337,7 +339,7 @@ test('S2 保存配置 500 时错误横幅可见', async () => {
   } finally { await page.unroute(route) }
 })
 
-test('目录同步部分失败时给出错误 toast', async () => {
+test('目录在途显示市场和进度，部分失败给出错误提示', async () => {
   const snapshot = '**/api/stock-assistant/snapshot'
   const sync = '**/api/stock-assistant/catalog-sync'
   await page.route(snapshot, async handler => {
@@ -347,15 +349,22 @@ test('目录同步部分失败时给出错误 toast', async () => {
     control.providers = suggested.providers
     control.routes = suggested.routes
     body.data.routeSelections = {}
+    body.data.catalogs = [
+      { market: 'XSHE', capability: 'catalog', source: 'sn-backup', complete: false, syncing: true, progress: { loaded: 80, total: 161 } },
+      { market: 'XSHG', capability: 'catalog', source: 'sn-backup', complete: true, stale: true, syncError: { message: '来源限流' }, retryAfterMs: 6000 },
+    ]
     await handler.fulfill({ response, json: body })
   })
   await page.route(sync, handler => handler.fulfill({
     status: 200, contentType: 'application/json',
-    body: JSON.stringify({ ok: true, data: [{ capability: 'catalog', ok: true, count: 1 }, { capability: 'calendar', ok: false, error: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' } }] }),
+    body: JSON.stringify({ ok: true, data: [{ capability: 'catalog', ok: true, pending: true }, { capability: 'calendar', ok: false, error: { code: 'NO_ROUTE', message: '未配置该市场的数据来源' } }] }),
   }))
   try {
     await openSettings()
     await page.getByRole('tab', { name: '市场与能力' }).click()
+    await page.getByText('深 A · 证券目录 · 同步中（80 / 161）').waitFor({ state: 'visible' })
+    assert.equal(await page.getByRole('button', { name: '同步深 A' }).isDisabled(), true)
+    await page.getByText('沪 A · 证券目录 · 同步失败：来源限流 · 6 秒后可重试 · 保留旧缓存').waitFor({ state: 'visible' })
     await page.getByRole('button', { name: '同步沪 A' }).click()
     await page.getByText('未配置该市场的数据来源').waitFor({ state: 'visible' })
     assert.equal(errors.length, 0)
@@ -448,7 +457,7 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t 
   let order = [a, b, c], refreshes = 0, savedRevision = 1, snapshotSeq = 0
   const trends = []
   const items = Object.fromEntries(order.map((id, index) => [id, { id, exchange: 'XSHG', code: id.split(':').at(-1), officialName: `标的${index + 1}` }]))
-  const snapshot = () => ({ serverEpoch: 1, routingRevision: 1, snapshotSeq: ++snapshotSeq, routeSelections: {}, quotes: {}, control: { revision: savedRevision, watchlist: { order, items }, preferences: { floatRefreshSeconds: 30 }, providers: [], routes: [] } })
+  const snapshot = () => ({ serverEpoch: 'fixture-order', routingRevision: 1, snapshotSeq: ++snapshotSeq, routeSelections: {}, quotes: {}, control: { revision: savedRevision, watchlist: { order, items }, preferences: { floatRefreshSeconds: 30 }, providers: [], routes: [] } })
   await tab.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot() } }))
   await tab.route(`${base}refresh`, handler => {
     refreshes++
@@ -464,7 +473,7 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t 
       close: 10 + index / 100,
       volume: 100 + index,
     }))
-    return handler.fulfill({ json: { ok: true, data: { candles, preClose: 10, routeEpoch: 0, serverEpoch: 1, routingRevision: 1 } } })
+    return handler.fulfill({ json: { ok: true, data: { candles, preClose: 10, routeEpoch: 0, serverEpoch: 'fixture-order', routingRevision: 1 } } })
   })
   await tab.route(`${base}watchlist`, handler => {
     const { action, payload, expectedRevision } = handler.request().postDataJSON()
@@ -973,4 +982,56 @@ test('页面缩放后悬浮盯盘按视觉尺寸收回视口', async () => {
     await tab.evaluate(() => { document.documentElement.style.zoom = ''; localStorage.removeItem('ssb-floating') }).catch(() => {})
     await tab.close()
   }
+})
+
+// 移出自选的确认层: detail→confirmRemove 复用同一 fiber(effect 不重跑), 关闭出口与焦点
+// 若捕获首次渲染的闭包就会丢掉详情、焦点留在被卸载的按钮上。这两条只能在真实浏览器里验。
+test('移出自选确认层: Esc 退回详情, 焦点困在层内', async () => {
+  const tab = await context.newPage()
+  // 错误收集按本页面算: 全局 errors 属于主页面, 全量跑时会被更早用例的页面事件污染
+  const tabErrors = []
+  tab.on('pageerror', e => tabErrors.push(e.message))
+  const base = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '确认层标的', priceScale: 2, timezone: 'Asia/Shanghai', marks: [], tags: [] }
+  const snapshot = { serverEpoch: 'confirm-audit', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: {}, routes: [], providers: [] } }
+  const daily = [10, 6, 7, 8].map((close, i) => ({ time: `2026-11-2${i}`, open: close, high: close, low: close, close }))
+  try {
+    await tab.route(`${base}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${base}refresh`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${base}kline?*`, handler => handler.fulfill({ json: { ok: true, data: { candles: daily, serverEpoch: snapshot.serverEpoch, routingRevision: 1, routeEpoch: 0, preClose: 9, sessionDate: '2026-11-23' } } }))
+    // 夹具没有 vendor 静态资源, 缺席时文档被当脚本解析(Tab 级 pageerror); 图表本体不参与本用例
+    await tab.route('**/plugins-vendor/dsh-stock-assistant/*', handler => handler.fulfill({ contentType: 'application/javascript', body: chartVendor }))
+    await tab.goto(page.url())
+    await tab.getByRole('button', { name: /确认层标的/ }).click()
+    await tab.getByRole('dialog', { name: '证券详情' }).waitFor()
+    const chartCanvas = tab.locator('.ssb-detail canvas').first()
+    await chartCanvas.waitFor({ state: 'attached' })
+    const originalCanvas = await chartCanvas.elementHandle()
+    await tab.getByRole('button', { name: '移出自选' }).click()
+    await tab.getByRole('dialog', { name: '确认移出自选' }).waitFor()
+    // 确认层叠加在详情之上: 详情子树(含 K 线实例)在确认期间不得卸载, 否则取消后图表重建、缩放归零
+    assert.equal(await tab.locator('.ssb-detail').count(), 1, '确认期间详情仍挂载')
+    assert.ok(await originalCanvas.evaluate(node => node.isConnected && !!node.closest('.ssb-detail')), '确认期间保留同一张图表画布')
+    // 焦点必须跟随内容迁移: 停在已卸载的按钮或 BODY 上时, aria-modal 的困住等于没有
+    assert.equal(await tab.evaluate(() => Boolean(document.activeElement?.closest('.ssb-confirm'))), true, '焦点应落在确认层内')
+    // 焦点陷阱要验回绕: 只按一次 Shift+Tab 的落点仍在卡片内, 恒真无效
+    await tab.getByRole('button', { name: '移出自选' }).focus()
+    await tab.keyboard.press('Tab')
+    assert.equal(await tab.evaluate(() => document.activeElement?.getAttribute('aria-label') === '关闭'), true, '末位 Tab 回绕到首位关闭按钮')
+    await tab.keyboard.press('Shift+Tab')
+    assert.equal(await tab.evaluate(() => document.activeElement?.textContent.trim() === '移出自选'), true, '首位 Shift+Tab 回绕到末位移出自选')
+    // Esc 只退确认层: 同一 fiber 下键盘监听必须走当轮渲染的关闭出口
+    await tab.keyboard.press('Escape')
+    await tab.getByRole('dialog', { name: '证券详情' }).waitFor()
+    assert.equal(await tab.getByRole('dialog', { name: '确认移出自选' }).count(), 0, '确认层已关闭')
+    assert.equal(await tab.locator('.ssb-detail').count(), 1, '关闭确认层不得连带关掉详情')
+    // 取消也要回详情, 且焦点重新落回浮层
+    await tab.getByRole('button', { name: '移出自选' }).click()
+    await tab.getByRole('dialog', { name: '确认移出自选' }).waitFor()
+    await tab.getByRole('button', { name: '取消' }).click()
+    await tab.getByRole('dialog', { name: '证券详情' }).waitFor()
+    assert.equal(await tab.evaluate(() => Boolean(document.activeElement?.closest('.ssb-overlay'))), true, '取消后焦点仍在浮层内')
+    assert.deepEqual(tabErrors, [])
+  } finally { await tab.close() }
 })

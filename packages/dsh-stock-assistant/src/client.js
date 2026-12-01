@@ -8,6 +8,8 @@ window.__ModuleLoader__.load({
     const MAX_FALLBACKS = 3
     // K线结果的归属键: 拉取、校验、灌图三处必须用同一个拼法, 否则校验形同虚设
     function klineKeyOf(securityId, period) { return `${securityId}|${period}` }
+    // 分时换代后等多久重取: 短于常规轮询, 让校准失败不是一整分钟的空白
+    const TREND_RETRY_MS = 5 * 1000
     const KLINE_HISTORY_LIMIT = 1000, KLINE_INITIAL_BARS = 120, TREND_LIMIT = 250
     // 灌图计划: 空壳只清屏且不记 key(空数据上 fitContent 是 no-op, 记了就再也不会铺满);
     // 首次看到某个 key 才重置视口, 同一 key 下刷新保留用户缩放
@@ -118,6 +120,9 @@ window.__ModuleLoader__.load({
     const percentText = value => ratioText(value) == null ? null : `${ratioText(value)}%`
     // 一键全能力自举: 启用实例的适配器能力声明(capabilities×markets)是唯一事实源, 缺什么补什么
     const CAP_ORDER = ['quotes', 'kline', 'trend', 'catalog', 'search', 'calendar']
+    // 能力级市场: 一个源可能只有部分能力跨市场(新浪只对沪深给目录), 缺声明时按全市场算
+    const capabilityMarketsOf = (descriptor, capability) => descriptor?.capabilityMarkets?.[capability] ?? descriptor?.markets ?? []
+    const supportsTargetOf = (descriptor, capability, market) => !!descriptor?.capabilities.includes(capability) && capabilityMarketsOf(descriptor, capability).includes(market)
     const bootstrapRoutes = ({ adapters, providers, routes }) => {
       const enabled = providers.filter(p => p.enabled)
       if (!enabled.length) return routes
@@ -127,7 +132,7 @@ window.__ModuleLoader__.load({
       for (const market of markets) for (const capability of CAP_ORDER.filter(c => capabilities.includes(c))) {
         if (capability === 'calendar' && !['XSHG', 'XSHE'].includes(market)) continue
         if (out.some(r => r.market === market && r.capability === capability)) continue
-        const supporters = enabled.filter(p => { const d = adapters.find(a => a.adapterId === p.adapterId); return d?.capabilities.includes(capability) && d?.markets.includes(market) }).sort((a, b) => (adapters.find(x => x.adapterId === a.adapterId)?.capabilities || []).length - (adapters.find(x => x.adapterId === b.adapterId)?.capabilities || []).length)
+        const supporters = enabled.filter(p => { const d = adapters.find(a => a.adapterId === p.adapterId); return supportsTargetOf(d, capability, market) }).sort((a, b) => (adapters.find(x => x.adapterId === a.adapterId)?.capabilities || []).length - (adapters.find(x => x.adapterId === b.adapterId)?.capabilities || []).length)
         if (!supporters.length) continue
         const marketRoute = out.find(r => r.market === market)
         const minCaps = (adapters.find(x => x.adapterId === supporters[0].adapterId)?.capabilities || []).length
@@ -156,7 +161,7 @@ window.__ModuleLoader__.load({
     // 页面重置/换代主动中止在飞请求不是故障: 用可识别的取消错误代替英文 AbortError
     const REQUEST_CANCELLED_MESSAGE = '请求已取消，请重试'
     const ROUTE_TIMEOUT_FALLBACK_MS = 10 * 1000, ROUTE_TIMEOUT_SLACK_MS = 1 * 1000
-    const PROVIDER_CHECK_TIMEOUT_MS = 120 * 1000 + ROUTE_TIMEOUT_SLACK_MS, CATALOG_SYNC_TIMEOUT_MS = 120 * 1000 + ROUTE_TIMEOUT_SLACK_MS
+    const PROVIDER_CHECK_TIMEOUT_MS = 120 * 1000 + ROUTE_TIMEOUT_SLACK_MS
     // 与宿主选路一致，图表能力按市场的 equity 路由取代次。
     function chartRouteEpoch(data, securityId, capability) {
       const market = securityId?.split(':')[0]
@@ -173,23 +178,32 @@ window.__ModuleLoader__.load({
       if (!draft) return configurationDraft(data)
       return draft.dirty === false && !draft.conflict && draftConflict(draft, data) ? { ...draft, ...configurationDraft(data) } : draft
     }
+    // 详情浮层族: 详情抽屉与叠在其上的确认层都算「详情仍开着」, 决定采集、peek 清理与关闭出口
+    const isDetailOverlay = overlay => overlay === 'detail' || overlay === 'confirmRemove'
     function createPageRuntime({ layout, bus, tools, document: doc = document, fetch: request = fetch }) {
       let disposed = false, generation = 0, demandGeneration = 0, pageId = crypto.randomUUID(), timer, heartbeat, undoTimer, browseTimer, queryGeneration = 0, querying, composing = false
-      const subscribers = new Set(), retiredEpochs = new Set(), requests = new Set()
+      const subscribers = new Set(), retiredEpochs = new Set(), requests = new Map()
+      const chartFlights = new Map(), chartCooldowns = new Map(), trends = new Map()
       // 表格滚动位置只用于重挂载后恢复, 不进响应式 state: 滚动每帧写 state 会把整面板重渲染一遍
       let scrollTop = 0, peekFlight = null, browseFlight = null
-      let state = { view: { view: 'list', query: '', selectedId: null, detailId: null, sort: 'manual', focusId: null, keyboardNavigating: false, frozenOrder: null, settingsDraft: null, alias: '', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, notice: '', browsePeek: {} }, data: null, paused: false, error: '', errorCode: '', errorKey: '', dataError: '', busy: {}, candidates: [], composing: false, undo: null, peekQuotes: {} }
+      let state = { view: { view: 'list', query: '', selectedId: null, detailId: null, sort: 'manual', focusId: null, keyboardNavigating: false, frozenOrder: null, settingsDraft: null, alias: '', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, browseStale: false, browseProgress: null, notice: '', browsePeek: {} }, data: null, paused: false, error: '', errorCode: '', errorKey: '', dataError: '', busy: {}, candidates: [], composing: false, undo: null, peekQuotes: {} }
       function emit() { for (const fn of subscribers) fn() }
       function patch(next) { if (!disposed) { state = { ...state, ...next }; emit() } }
       // 操作错误按产生它的动作记账: 只有同名动作重试或用户关闭才清; 数据面快照刷新不清
       function clearOperationError(key) { if (state.errorKey === key) patch({ error: '', errorCode: '', errorKey: '' }) }
-      function applySnapshot(data, explicit = false) {
-        if (disposed || !data || retiredEpochs.has(data.serverEpoch)) return
+      function applySnapshot(data, explicit = false, fromPageRead = false) {
+        if (disposed) return
+        const watchlist = data?.control?.watchlist
+        if (typeof data?.serverEpoch !== 'string' || !data.serverEpoch.trim() || !Number.isSafeInteger(data.snapshotSeq) || !Number.isSafeInteger(data.routingRevision) || !Number.isSafeInteger(data.control?.revision) || !Array.isArray(watchlist?.order) || !watchlist.items || typeof watchlist.items !== 'object' || Array.isArray(watchlist.items)) {
+          patch({ dataError: '股票工具返回的快照不完整，请刷新重试' }); return
+        }
+        if (retiredEpochs.has(data.serverEpoch)) return
         const old = state.data
         if (old?.serverEpoch === data.serverEpoch && (old.snapshotSeq > data.snapshotSeq || old.control?.revision > data.control?.revision)) return
         if (old && old.serverEpoch !== data.serverEpoch) retiredEpochs.add(old.serverEpoch)
         const changedGeneration = old && (old.serverEpoch !== data.serverEpoch || old.routingRevision !== data.routingRevision)
-        const reloadBrowse = changedGeneration && state.view.view === 'browse'
+        const reloadBrowse = (!old || changedGeneration) && browseVisible()
+        reconcileChartReads(data, fromPageRead)
         if (changedGeneration) {
           peekFlight?.controller.abort(); peekFlight = null
           clearTimeout(browseTimer); browseFlight?.abort(); browseFlight = null
@@ -197,21 +211,25 @@ window.__ModuleLoader__.load({
         if (!explicit && state.paused && old && old.serverEpoch === data.serverEpoch && old.routingRevision === data.routingRevision && JSON.stringify(old.routeSelections) === JSON.stringify(data.routeSelections)) data = { ...data, quotes: old.quotes }
         patch({ data, dataError: '', ...(changedGeneration ? {
           peekQuotes: {}, busy: { ...state.busy, browse: false },
-          view: { ...state.view, browseRows: null, browseOverview: null, browseSyncing: false, browseSyncError: null, browseTotal: 0, browseOffset: 0 },
+          view: { ...state.view, browseRows: null, browseOverview: null, browseSyncing: false, browseSyncError: null, browseStale: false, browseComplete: false, browseProgress: null, browseTotal: 0, browseOffset: 0 },
         } : {}) })
-        if (reloadBrowse) runtime.loadBrowse(state.view.browseMarket, 0).catch(() => {})
+        if (reloadBrowse) { cancelBrowse(); runtime.loadBrowse(state.view.browseMarket, state.view.browseOffset).catch(() => {}) }
+        return data
       }
       // 超时与外部取消都表现为 AbortError: 只有内部计时器触发的那次才折算成可重试的中文超时;
       // 其余 controller 被外部 abort(页面重置/换代)折算成带 cancelled 标记的取消错误, 由调用方决定静默还是提示
       async function api(path, method = 'GET', body, signal) {
-        const controller = new AbortController(); requests.add(controller)
+        const cancelledError = () => Object.assign(new Error(REQUEST_CANCELLED_MESSAGE), { code: 'CANCELLED', cancelled: true })
+        if (disposed || signal?.aborted) throw cancelledError()
+        const controller = new AbortController()
+        requests.set(controller, ['/watchlist', '/preferences', '/configuration', '/credential', '/operation'].includes(path.split('?')[0]))
         const abort = () => controller.abort(); signal?.addEventListener('abort', abort, { once: true })
         let timedOut = false
         // 普通路由的时限跟着服务端算出的预算走: 客户端先超时会把服务端还能等到的结果白白丢掉
         const routeBudget = state.data?.timeouts?.route
-        const timeoutMs = path === '/provider-check' ? PROVIDER_CHECK_TIMEOUT_MS : path === '/catalog-sync' ? CATALOG_SYNC_TIMEOUT_MS : (Number.isFinite(routeBudget) ? routeBudget : ROUTE_TIMEOUT_FALLBACK_MS) + ROUTE_TIMEOUT_SLACK_MS
+        const timeoutMs = path === '/provider-check' ? PROVIDER_CHECK_TIMEOUT_MS : (Number.isFinite(routeBudget) ? routeBudget : ROUTE_TIMEOUT_FALLBACK_MS) + ROUTE_TIMEOUT_SLACK_MS
         const timeoutError = () => Object.assign(new Error(REQUEST_TIMEOUT_MESSAGE), { code: 'TIMEOUT' })
-        const cancelledError = () => Object.assign(new Error(REQUEST_CANCELLED_MESSAGE), { code: 'CANCELLED', cancelled: true })
+        const invalidResponse = () => Object.assign(new Error('股票工具返回的数据不完整或格式有误，请重试'), { code: 'INVALID_RESPONSE' })
         const timeout = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
         try {
           let response
@@ -219,7 +237,7 @@ window.__ModuleLoader__.load({
           catch (error) {
             if (timedOut) throw timeoutError()
             if (controller.signal.aborted || error?.name === 'AbortError') throw cancelledError()
-            throw error
+            throw Object.assign(new Error('连接股票工具失败，请重试'), { code: 'NETWORK', cause: error })
           }
           let result
           try { result = await response.json() } catch (error) {
@@ -227,34 +245,69 @@ window.__ModuleLoader__.load({
             if (timedOut) throw timeoutError()
             if (controller.signal.aborted || error?.name === 'AbortError') throw cancelledError()
             // 插件 host 半区未激活时宿主对未注册路由回纯文本 "not found", 解析器报错对用户无信息量
-            const unavailable = new Error(`股票工具服务不可用（HTTP ${response.status}）`)
-            unavailable.code = 'SERVICE_UNAVAILABLE'
-            throw unavailable
+            if (response.status === 401) throw Object.assign(new Error('登录状态已失效，请重新登录'), { code: 'AUTH_REQUIRED', status: 401 })
+            if (response.status === 403) throw Object.assign(new Error('宿主拒绝了请求，请检查访问权限'), { code: 'FORBIDDEN', status: 403 })
+            if (response.status === 404 && !response.headers?.get('content-type')?.includes('json')) throw Object.assign(new Error('股票工具服务不可用（HTTP 404）'), { code: 'SERVICE_UNAVAILABLE' })
+            throw invalidResponse()
           }
-          if (!response.ok || !result.ok) { const e = new Error(result.error?.message || '请求失败'); Object.assign(e, result.error, { snapshot: result.snapshot }); throw e }
+          if (timedOut) throw timeoutError()
+          if (controller.signal.aborted) throw cancelledError()
+          if (typeof result?.ok !== 'boolean' || result.ok && !Object.hasOwn(result, 'data') || !result.ok && !result.error?.code) throw invalidResponse()
+          if (!response.ok || !result.ok) { const e = new Error(result.error?.message || '请求失败'); Object.assign(e, result.error, { snapshot: result.snapshot, status: response.status }); throw e }
           return result.data
         } finally { clearTimeout(timeout); requests.delete(controller); signal?.removeEventListener('abort', abort) }
       }
-      let snapshotFlight
-      function loadPageSnapshot() {
-        const gen = generation
-        if (snapshotFlight?.gen === gen) return snapshotFlight.pending
-        const pending = api('/snapshot').then(data => {
-          if (gen === generation) applySnapshot(data)
-        }).catch(error => {
-          // 快照的读取错误与用户操作的错误横幅分别记账。
-          if (!disposed && gen === generation && !error.cancelled) patch({ dataError: error.message })
-        }).finally(() => {
-          if (snapshotFlight?.pending === pending) snapshotFlight = null
-        })
-        snapshotFlight = { gen, pending }
-        return pending
+      let snapshotFlight, queuedSnapshot, floatingOpen = false, hadConsumer = false, snapshotDirty = true
+      const panelVisible = () => !disposed && doc.visibilityState !== 'hidden' && layout.panelInfo.getSnapshot().activePanelId === PANEL_ID
+      const snapshotVisible = () => panelVisible() || !disposed && floatingOpen && doc.visibilityState !== 'hidden'
+      function readQueuedSnapshot() {
+        const batch = queuedSnapshot
+        if (!batch || !snapshotVisible()) return
+        queuedSnapshot = null
+        const flight = snapshotFlight = { ...batch, controller: new AbortController(), gen: generation }
+        snapshotDirty = false
+        void receiveSnapshot(flight)
+        return flight.promise
       }
-      const refresher = tools.createSnapshotRefresh(loadPageSnapshot)
+      async function receiveSnapshot({ controller, gen, resolve }) {
+        let accepted
+        try {
+          const data = await api('/snapshot', 'GET', undefined, controller.signal)
+          if (!controller.signal.aborted && gen === generation) accepted = applySnapshot(data, false, true)
+        } catch (error) {
+          if (!disposed && gen === generation && !error.cancelled) patch({ dataError: error.message })
+        } finally {
+          if (snapshotFlight?.controller === controller) snapshotFlight = null
+          resolve(accepted)
+        }
+      }
+      const scheduler = tools.createSnapshotRefresh(readQueuedSnapshot)
+      function loadPageSnapshot({ fresh = false } = {}) {
+        if (!snapshotVisible()) { snapshotDirty = true; return Promise.resolve() }
+        if (!fresh && snapshotFlight?.gen === generation) return snapshotFlight.promise
+        if (!queuedSnapshot) {
+          let resolve
+          const promise = new Promise(done => { resolve = done })
+          queuedSnapshot = { promise, resolve }
+        }
+        const { promise } = queuedSnapshot
+        scheduler.refresh()
+        return promise
+      }
+      // 已排队的重读只属于当前消费者。即使底层 fetch 忽略 abort，等待者也能立即退出。
+      function cancelSnapshots() {
+        snapshotDirty = true
+        snapshotFlight?.controller.abort()
+        snapshotFlight?.resolve()
+        snapshotFlight = null
+        queuedSnapshot?.resolve()
+        queuedSnapshot = null
+      }
+      const invalidateSnapshot = () => loadPageSnapshot({ fresh: true })
       // 采集只跟随真正可见的内容: 详情抽屉(可能从浏览/搜索打开)要采集; 设置弹窗压住列表时停止;
       // 浏览/搜索主视图停止, 不能只看 view.view(list 在设置页仍不变)
       function wanted() {
-        const view = state.view, watching = view.overlay === 'detail' || !view.overlay && (view.view === 'list' || view.view === 'detail')
+        const view = state.view, watching = isDetailOverlay(view.overlay) || !view.overlay && (view.view === 'list' || view.view === 'detail')
         return !disposed && layout.panelInfo.getSnapshot().activePanelId === PANEL_ID && doc.visibilityState !== 'hidden' && !state.paused && watching
       }
       let lastWanted = null
@@ -266,16 +319,45 @@ window.__ModuleLoader__.load({
         clearInterval(heartbeat)
         if (active) { heartbeat = setInterval(() => sendDemand(true), 30 * 1000); heartbeat?.unref?.() }
       }
-      function visible() { sendDemand(); if (layout.panelInfo.getSnapshot().activePanelId === PANEL_ID && doc.visibilityState !== 'hidden') refresher.refresh() }
-      const stopLayout = layout.panelInfo.subscribe(visible)
-      const stopBus = bus.subscribe(message => { if (message?.type === 'invalidate') refresher.refresh() }, { onReset: () => {
-        generation++; queryGeneration++; querying?.abort(); for (const c of requests) c.abort()
-        if (state.klineKey) patch({ kline: null, klineKey: null, klineContext: null, klineReset: generation })
+      const searchVisible = () => panelVisible() && state.view.view === 'search' && !state.view.overlay
+      let resumeSearch = false
+      function reconcileSearch() {
+        if (searchVisible()) {
+          if (resumeSearch) { resumeSearch = false; scheduleSearch(state.view.query) }
+        } else if (querying) {
+          clearTimeout(timer); querying.abort(); querying = null; queryGeneration++; resumeSearch = true
+        }
+      }
+      const browseVisible = () => panelVisible() && state.view.view === 'browse' && !state.view.overlay
+      let browsing = false
+      function cancelBrowse() {
+        clearTimeout(browseTimer); browseFlight?.abort(); browseFlight = null
+        if (state.busy.browse) patch({ busy: { ...state.busy, browse: false } })
+      }
+      function reconcileBrowse() {
+        const next = browseVisible()
+        if (next === browsing) return
+        browsing = next
+        if (next) runtime.loadBrowse(state.view.browseMarket, state.view.browseOffset, true).catch(() => {})
+        else cancelBrowse()
+      }
+      function visible() {
+        sendDemand(); reconcileSearch(); reconcileBrowse()
+        if (doc.visibilityState === 'hidden') cancelChartReads()
+        const next = snapshotVisible(), resumed = next && !hadConsumer
+        hadConsumer = next
+        if (!next) { cancelSnapshots(); return }
+        if (resumed || snapshotDirty) { invalidateSnapshot(); void reconcileWrites() }
+      }
+      function onReset() {
+        generation++; queryGeneration++; querying?.abort()
+        for (const [controller, keepOnReset] of requests) if (!keepOnReset) controller.abort()
+        cancelSnapshots(); cancelBrowse(); cancelChartReads(); browsing = false
+        patch({ kline: null, klineKey: null, klineContext: null, klineReset: generation })
         try { bus.publish({ type: 'watch-demand', pageId, generation: ++demandGeneration, active: false }) } catch {}
-        pageId = crypto.randomUUID(); lastWanted = null; refresher.refresh(); sendDemand(true)
-      } })
-      doc.addEventListener('visibilitychange', visible)
-      visible()
+        pageId = crypto.randomUUID(); lastWanted = null
+        visible()
+      }
       // busy 按通道合并(自选/偏好共用一个写锁), 错误横幅按动作家族分账:
       // 偏好保存成功不能清掉自选失败的横幅, 反之亦然
       async function action(key, work, errorKey = key) {
@@ -304,15 +386,18 @@ window.__ModuleLoader__.load({
         const saved = next.detailId === undefined ? undefined : (state.data?.control?.watchlist?.items?.[next.detailId] || state.view.browsePeek?.[next.detailId])
         const alias = next.alias !== undefined ? { alias: next.alias } : detailChanged ? { alias: saved?.alias || '' } : {}
         // peek 报价只服务当前详情: 换标的/关抽屉/切视图时立刻释放, 不在页面内存里留旧标的行情
-        const closesPeek = leaveDetail || detailChanged || (next.detailId === null) || (next.overlay !== undefined && next.overlay !== 'detail')
+        const closesPeek = leaveDetail || detailChanged || (next.detailId === null) || (next.overlay !== undefined && !isDetailOverlay(next.overlay))
         if (closesPeek) { peekFlight?.controller.abort(); peekFlight = null; clearOperationError('peek') }
         patch({ view: { ...state.view, ...next, ...alias, ...(leaveDetail ? { detailId: null, alias: '', browsePeek: {} } : {}), ...(detailChanged ? { markDraft: null, tagDraft: null, markError: null, tagError: null } : {}) }, ...(closesPeek ? { peekQuotes: {} } : {}) })
-        sendDemand()
+        sendDemand(); reconcileSearch(); reconcileBrowse()
       }
       function scheduleSearch(query) {
-        updateView({ query, selectedId: null }); clearTimeout(timer); querying?.abort(); querying = new AbortController()
-        clearOperationError('search')
-        if (composing || !query.trim()) { patch({ candidates: [] }); return }
+        resumeSearch = false
+        clearTimeout(timer); querying?.abort(); querying = null
+        if (query !== state.view.query) patch({ candidates: [] })
+        updateView({ query, selectedId: null }); clearOperationError('search')
+        if (!searchVisible() || composing || !query.trim()) { patch({ candidates: [] }); return }
+        querying = new AbortController()
         const gen = ++queryGeneration, routingRevision = state.data?.routingRevision, signal = querying.signal
         timer = setTimeout(async () => {
           try {
@@ -324,9 +409,112 @@ window.__ModuleLoader__.load({
               patch({ candidates: [...map.values()] })
             }
           } catch (e) { if (!signal.aborted && gen === queryGeneration) patch({ error: e.message, errorCode: e.code || '', errorKey: 'search' }) }
+          finally { if (querying?.signal === signal) querying = null }
         }, 300)
       }
-      const operation = () => ({ operationId: crypto.randomUUID(), expectedRevision: state.data?.control?.revision ?? 0 })
+      // 同一页签跨刷新只保留操作身份；恢复路径没有请求体，因此不可能重放写入。
+      const writeLabels = { watchlist: '自选', preferences: '偏好', configuration: '配置', credential: '凭据' }
+      const writeStorageKey = 'dsh-stock-assistant:unconfirmed-writes', writes = new Map()
+      const writePollDelays = [2, 5, 15].map(seconds => seconds * 1000)
+      let writeTimer, pollIndex = 0
+      try {
+        for (const { key, id } of JSON.parse(window.sessionStorage?.getItem(writeStorageKey) || '[]')) {
+          if (Object.hasOwn(writeLabels, key) && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) writes.set(key, { key, id, status: 'unknown' })
+        }
+      } catch {}
+      function publishWrites() {
+        const pendingWrites = [...writes.values()].map(({ key, id, status, flight }) => ({ label: writeLabels[key], id, status, querying: !!flight }))
+        patch({ pendingWrites })
+      }
+      publishWrites()
+      function persistWrites() {
+        try {
+          const store = window.sessionStorage
+          if (writes.size) store?.setItem(writeStorageKey, JSON.stringify([...writes.values()].map(({ key, id }) => ({ key, id }))))
+          else store?.removeItem(writeStorageKey)
+          return true
+        } catch { return false }
+      }
+      function forgetWrite(row) {
+        if (writes.get(row.key) !== row) return
+        writes.delete(row.key); persistWrites(); publishWrites()
+        if (!writes.size) { clearTimeout(writeTimer); writeTimer = null; pollIndex = 0 }
+      }
+      function scheduleWriteCheck() {
+        if (disposed || !snapshotVisible() || writeTimer != null || pollIndex >= writePollDelays.length || ![...writes.values()].some(row => row.status === 'pending')) return
+        writeTimer = setTimeout(() => { writeTimer = null; void reconcileWrites() }, writePollDelays[pollIndex++])
+      }
+      function writeStatusError(row) {
+        const status = row.status === 'pending' ? '已受理，正在等待结果' : '结果未知，无法确认是否已提交'
+        return Object.assign(new Error(`${writeLabels[row.key]}写入${status}；请查询原操作，不要重复提交。`), { code: 'WRITE_UNCONFIRMED' })
+      }
+      function checkWrite(row) {
+        if (row.flight) return row.flight
+        row.flight = api(`/operation?${new URLSearchParams({ operationId: row.id })}`).then(reply => {
+          if (reply?.operationId !== row.id || !['pending', 'committed', 'failed', 'unknown'].includes(reply.status)) return { status: 'unknown' }
+          return reply
+        }, () => ({ status: 'unknown' })).then(async reply => {
+          if (disposed || writes.get(row.key) !== row) return { status: 'unknown' }
+          row.status = reply.status
+          if (row.status === 'committed' || row.status === 'failed') {
+            forgetWrite(row)
+            if (!row.attached) {
+              if (row.status === 'committed') {
+                if (state.errorCode === 'WRITE_UNCONFIRMED') clearOperationError(row.key)
+                patch({ view: { ...state.view, notice: `此前的${writeLabels[row.key]}写入已确认提交。` } })
+                await loadPageSnapshot({ fresh: true })
+              } else patch({ error: reply.error?.message || '此前的写入失败', errorKey: row.key, errorCode: reply.error?.code || 'WRITE_FAILED' })
+            }
+          }
+          return reply
+        }).finally(() => { row.flight = null; if (!disposed) { publishWrites(); scheduleWriteCheck() } })
+        publishWrites()
+        return row.flight
+      }
+      function reconcileWrites() {
+        if (disposed || !snapshotVisible()) return Promise.resolve()
+        return Promise.all([...writes.values()].filter(row => row.status !== 'sending').map(checkWrite))
+      }
+      function stopTrackingWrite(id) {
+        const row = [...writes.values()].find(row => row.id === id)
+        if (row?.status !== 'unknown' || row.flight) return
+        forgetWrite(row)
+        if (state.errorCode === 'WRITE_UNCONFIRMED') clearOperationError(row.key)
+      }
+      async function checkPreviousWrite(row) {
+        if (row.status === 'sending') throw Object.assign(new Error(`此前的${writeLabels[row.key]}写入仍在发送，本次未提交。`), { code: 'WRITE_IN_PROGRESS' })
+        const previous = await checkWrite(row)
+        if (previous.status === 'failed') throw Object.assign(new Error(previous.error?.message || '此前的写入失败'), { code: previous.error?.code || 'WRITE_FAILED' })
+        if (previous.status === 'committed') throw Object.assign(new Error(`此前的${writeLabels[row.key]}写入已确认，本次没有重复提交；请核对最新状态。`), { code: 'WRITE_ALREADY_COMMITTED' })
+        throw writeStatusError(row)
+      }
+      async function submitWrite(key, body) {
+        const existing = writes.get(key)
+        if (existing) return checkPreviousWrite(existing)
+        const row = { key, id: crypto.randomUUID(), status: 'sending', attached: true }
+        writes.set(key, row)
+        if (!persistWrites()) {
+          writes.delete(key)
+          throw Object.assign(new Error('浏览器无法记录操作编号，写入未发送。请检查站点存储权限或可用空间。'), { code: 'WRITE_TRACKING_UNAVAILABLE' })
+        }
+        publishWrites()
+        try {
+          let result
+          try { result = await api('/' + key, 'POST', { ...body, operationId: row.id }) }
+          catch (e) {
+            if (!['TIMEOUT', 'NETWORK', 'CANCELLED', 'INVALID_RESPONSE', 'CREDENTIAL_OUTCOME_UNKNOWN'].includes(e.code)) { forgetWrite(row); throw e }
+            if (disposed) throw e
+          }
+          if (disposed) throw Object.assign(new Error(REQUEST_CANCELLED_MESSAGE), { code: 'CANCELLED', cancelled: true })
+          const valid = key === 'credential' ? typeof result?.present === 'boolean' : Number.isInteger(result?.revision)
+          if (!result?.status && valid) { forgetWrite(row); return { result, operationId: row.id } }
+          row.status = result?.status === 'pending' && result.operationId === row.id ? 'pending' : 'unknown'
+          const reply = await checkWrite(row)
+          if (reply.status === 'committed') return { result: reply.result, operationId: row.id }
+          if (reply.status === 'failed') throw Object.assign(new Error(reply.error?.message || '写入失败'), { code: reply.error?.code || 'WRITE_FAILED' })
+          throw writeStatusError(row)
+        } finally { row.attached = false }
+      }
       function assertDraftCurrent(draft) {
         if (draftConflict(draft, state.data)) throw Object.assign(new Error(DRAFT_CONFLICT_MESSAGE), { code: 'REVISION_CONFLICT' })
       }
@@ -334,12 +522,12 @@ window.__ModuleLoader__.load({
         assertDraftCurrent(draft)
         const epoch = draft?.epoch ?? state.data?.serverEpoch
         try {
-          return await api('/configuration', 'POST', { ...operation(), ...configuration, expectedRevision: draft?.expectedRevision ?? state.data?.control?.revision, expectedServerEpoch: epoch })
+          return (await submitWrite('configuration', { ...configuration, expectedRevision: draft?.expectedRevision ?? state.data?.control?.revision, expectedServerEpoch: epoch })).result
         } catch (e) {
           if (e.code === 'REVISION_CONFLICT') {
             const latest = state.view.settingsDraft
             if (latest) updateView({ settingsDraft: { ...latest, conflict: true } })
-            refresher.refresh()
+            await loadPageSnapshot({ fresh: true })
           }
           throw e
         }
@@ -356,27 +544,103 @@ window.__ModuleLoader__.load({
         patch({ data: { ...state.data, control }, view: { ...state.view, settingsDraft } })
         return true
       }
-      // K线请求代际: 同 key 并发时只认最后一次发出的请求
-      let klineSeq = 0
-      // 退避等待定时器: dispose 后必须清掉并让等待立即结束, 否则页面卸载后还会醒来打一次请求
-      const klineRetryTimers = new Map()
-      const klineDelay = ms => new Promise(resolve => {
-        if (disposed) return resolve()
-        const delayTimer = setTimeout(() => { klineRetryTimers.delete(delayTimer); resolve() }, ms)
-        klineRetryTimers.set(delayTimer, resolve)
-      })
+      // 日周月与分时共用消费者和重试预算，展示缓存由各自的窗口管理。
+      function chartContext(data, id, period) {
+        return period === 'trend' ? JSON.stringify([data?.serverEpoch, data?.routingRevision, chartRouteEpoch(data, id, 'trend')]) : dailyChartContext(data, id)
+      }
+      function cancelChartReads() { for (const flight of chartFlights.values()) flight.controller.abort() }
+      function reconcileChartReads(data, fromPageRead) {
+        for (const flight of chartFlights.values()) {
+          const context = chartContext(data, flight.id, flight.period)
+          if (context === flight.context) continue
+          if (fromPageRead && flight.calibrating && state.data?.serverEpoch === data.serverEpoch && state.data?.routingRevision === data.routingRevision) flight.context = context
+          else flight.controller.abort()
+        }
+      }
+      function waitForChart(ms, signal) {
+        return new Promise(resolve => {
+          const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve() }
+          const timer = setTimeout(done, ms)
+          signal.addEventListener('abort', done, { once: true })
+        })
+      }
+      // 完成、失败和中止共用同一出口。单个消费者可以立即离开，最后一个离开才中止底层请求。
+      function joinChart(flight, signal) {
+        return new Promise((resolve, reject) => {
+          const finish = (value, error) => {
+            flight.consumers.delete(finish)
+            signal?.removeEventListener('abort', leave)
+            if (error) reject(error); else resolve(value)
+          }
+          const leave = () => { finish(); if (!flight.consumers.size) flight.controller.abort() }
+          flight.consumers.add(finish)
+          signal?.addEventListener('abort', leave, { once: true })
+        })
+      }
+      function shareChart(id, period, signal, work) {
+        const key = klineKeyOf(id, period), context = chartContext(state.data, id, period)
+        const existing = chartFlights.get(key)
+        if (existing?.context === context) return joinChart(existing, signal)
+        existing?.controller.abort()
+        if (period !== 'trend' && state.klineKey !== key) chartFlights.get(state.klineKey)?.controller.abort()
+        const flight = { id, period, context, controller: new AbortController(), consumers: new Set() }
+        chartFlights.set(key, flight)
+        const finish = (value, error) => {
+          if (chartFlights.get(key) !== flight) return
+          chartFlights.delete(key)
+          for (const consumer of flight.consumers) consumer(value, error)
+        }
+        flight.controller.signal.addEventListener('abort', () => finish(), { once: true })
+        const result = joinChart(flight, signal)
+        work(flight).then(value => finish(value), error => finish(undefined, error))
+        return result
+      }
+      const retryableChartError = error => ['RATE_LIMIT', 'NETWORK', 'TIMEOUT'].includes(error.code)
+      function chartBackoff(error) { return Math.max(retryableChartError(error) ? 4 * 1000 : 0, error.retryAfterMs || 0) }
+      async function readChart(flight, force) {
+        const { id, period, controller: { signal } } = flight
+        const trend = period === 'trend', limit = trend ? TREND_LIMIT : KLINE_HISTORY_LIMIT
+        const url = `/kline?${new URLSearchParams({ securityId: id, period, limit: String(limit), ...(force && !trend ? { force: '1' } : {}) })}`
+        let calibrated = false
+        const calibrate = async () => {
+          calibrated = true; flight.calibrating = true
+          try { await loadPageSnapshot({ fresh: true }) } finally { flight.calibrating = false }
+        }
+        for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
+          const cooldownKey = `${klineKeyOf(id, period)}|${flight.context}`
+          const delay = Math.max(0, (chartCooldowns.get(cooldownKey) || 0) - Date.now())
+          if (delay || (!trend && !attempt)) await waitForChart(delay, signal)
+          if (signal.aborted) return
+          chartCooldowns.delete(cooldownKey)
+          let result
+          try { result = await api(url, 'GET', undefined, signal) }
+          catch (error) {
+            if (signal.aborted || error.cancelled) return
+            const wait = chartBackoff(error)
+            if (wait) chartCooldowns.set(cooldownKey, Date.now() + wait)
+            if (!attempt && error.code === 'ROUTE_CONFLICT') {
+              await calibrate()
+              if (!state.dataError) continue
+            }
+            if (!attempt && !trend && retryableChartError(error)) continue
+            throw error
+          }
+          if (signal.aborted) return
+          const matches = () => result.serverEpoch === state.data?.serverEpoch && result.routingRevision === state.data?.routingRevision && (result.routeEpoch ?? 0) === (chartRouteEpoch(state.data, id, trend ? 'trend' : 'kline') ?? 0)
+          if (matches()) return result
+          if (!calibrated) await calibrate()
+          if (signal.aborted) return
+          if (matches()) return result
+          if (trend) throw Object.assign(new Error('行情来源已变化，请稍后重试'), { staleTrend: true })
+          if (state.dataError || attempt) return result
+        }
+      }
       // 趋势数据活在闭包里, 不在 state 里: 借 patch({}) 伪造"state 变了"会把整个面板重渲染一遍,
       // 而真正需要更新的是浮窗折线与详情分时, 所以给它一条独立订阅通道
       const trendListeners = new Set()
       let trendRevision = 0
       const bumpTrend = () => { if (disposed) return; trendRevision += 1; for (const fn of [...trendListeners]) fn() }
-      const trends = new Map()
-      function trendRouteEpoch(securityId) {
-        const [market, instrument] = (securityId || '').split(':')
-        const route = state.data?.control?.routes?.find(r => r.capability === 'trend' && r.market === market && r.instrument === instrument)
-        return state.data?.routeSelections?.[route?.id]?.routeEpoch
-      }
-      function trendContext(securityId) { return JSON.stringify([state.data?.serverEpoch, state.data?.routingRevision, trendRouteEpoch(securityId)]) }
+      function trendContext(securityId) { return chartContext(state.data, securityId, 'trend') }
       function getTrend(securityId) {
         const entry = trends.get(securityId)
         return entry?.context === trendContext(securityId) ? entry.view : undefined
@@ -415,58 +679,30 @@ window.__ModuleLoader__.load({
         }
         return candles
       }
-      function loadTrend(securityId) {
-        if (!securityId || disposed || !state.data || doc.visibilityState === 'hidden') return Promise.resolve(getTrend(securityId))
-        const entry = trends.get(securityId) || { nextAt: 0, view: null }
-        const context = trendContext(securityId), gen = generation
-        if (entry.context !== context) {
-          entry.real = null
-          entry.view = null
-          // 换源/换代就是新的窗口: 不让上一轮的等待把第一次取数挡在门外
-          entry.nextAt = 0
-          entry.context = context
-          // 旧上下文在飞的请求作废: 它的结果和收尾都不能写回新上下文
-          entry.pending = null
-          entry.pendingToken = null
-        } else if (entry.pending) return entry.pending
-        if (trendDelay(securityId)) return Promise.resolve(getTrend(securityId))
-        const { serverEpoch, routingRevision } = state.data
-        const sameGeneration = () => !disposed && gen === generation && serverEpoch === state.data?.serverEpoch && routingRevision === state.data?.routingRevision
-        const token = Symbol()
-        const isCurrent = () => sameGeneration() && entry.pendingToken === token
-        entry.view = entry.view ? { ...entry.view, loading: !entry.view.candles?.length } : { loading: true }
-        trends.set(securityId, entry)
-        entry.pendingToken = token
-        entry.pending = api(`/kline?${new URLSearchParams({ securityId, period: 'trend', limit: String(TREND_LIMIT) })}`)
-          .then(async result => {
-            if (!isCurrent() || result.serverEpoch !== serverEpoch || result.routingRevision !== routingRevision) return
-            const currentEpoch = trendRouteEpoch(securityId)
-            // 同轮故障切换可能先返回分时，再发布新路由快照。
-            if (currentEpoch != null && result.routeEpoch > currentEpoch) {
-              const alreadyReading = snapshotFlight?.gen === gen
-              await loadPageSnapshot()
-              if (alreadyReading && sameGeneration() && trendRouteEpoch(securityId) < result.routeEpoch) await loadPageSnapshot()
-            }
-            // 等待快照期间可能已经换源并启动了新请求: 旧请求不得再碰 entry
-            if (!isCurrent()) return
-            const confirmedEpoch = trendRouteEpoch(securityId)
-            if (confirmedEpoch != null && result.routeEpoch !== confirmedEpoch) {
-              if (isCurrent()) throw new Error('行情来源已变化，请等待校准')
-              return
-            }
-            const confirmedContext = trendContext(securityId)
-            if (entry.context !== confirmedContext) {
-              entry.context = confirmedContext
-              entry.real = null
-              entry.view = null
-            }
+      function loadTrend(securityId, signal, manual = false) {
+        if (signal?.aborted || !securityId || disposed || !state.data || (state.paused && !manual) || doc.visibilityState === 'hidden') return Promise.resolve()
+        const key = klineKeyOf(securityId, 'trend'), context = trendContext(securityId)
+        const current = trends.get(securityId)
+        if (!chartFlights.has(key) && current?.context === context && trendDelay(securityId)) return Promise.resolve(current.view)
+        return shareChart(securityId, 'trend', signal, async flight => {
+          const entry = current?.context === context ? current : { context, nextAt: 0 }
+          trends.set(securityId, entry)
+          const held = entry.view
+          const restore = () => { entry.view = held; bumpTrend() }
+          flight.controller.signal.addEventListener('abort', restore, { once: true })
+          entry.view = { ...held, loading: !held?.candles?.length }
+          bumpTrend()
+          try {
+            const result = await readChart(flight, false)
+            if (!result || flight.controller.signal.aborted) return
+            if (entry.context !== flight.context) { entry.context = flight.context; entry.real = null; entry.view = null }
             const appended = result.offline?.appended || 0
             const candles = sanitizeCandles(appended ? result.candles.slice(0, -appended) : result.candles)
             const previous = entry.real, lastAt = timestampOf(candles.at(-1)?.at)
             const previousAt = timestampOf(previous?.candles.at(-1)?.at)
             if (previous?.candles.length && (!candles.length || !result.sessionDate || result.sessionDate < previous.sessionDate || (lastAt != null && previousAt != null && lastAt < previousAt))) {
               entry.view = { ...entry.view, loading: false, error: result.offline?.reason || '分时未返回更新数据', errorCode: '' }
-              return
+              return entry.view
             }
             if (!previous || previous.sessionDate !== result.sessionDate) {
               entry.tail = new Map()
@@ -490,32 +726,29 @@ window.__ModuleLoader__.load({
             const display = displayTrendCandles(entry)
             const offline = result.offline ? { ...result.offline, appended: display.length - entry.real.candles.length } : undefined
             entry.view = { ...entry.real, candles: display, offline, loading: false, error: offline?.reason || '', errorCode: '' }
-          }).catch(error => {
-            if (!isCurrent()) return
-            entry.nextAt = Math.max(entry.nextAt, Date.now() + (error.retryAfterMs || 0))
-            entry.view = { ...entry.view, loading: false, error: error.message || '分时不可用', errorCode: error.code || '' }
-          }).finally(() => {
-            if (entry.pendingToken === token) {
-              entry.pending = null
-              // 从整轮结束起算下一次校准: 与服务端共享窗口同一口径, 网络慢不会把回源挤到两分钟
-              entry.nextAt = Math.max(entry.nextAt || 0, Date.now() + MINUTE_MS)
+          } catch (error) {
+            if (flight.controller.signal.aborted) return
+            if (entry.context !== flight.context) { entry.context = flight.context; entry.real = null; entry.view = null }
+            entry.view = { ...entry.view, candles: entry.view?.candles ?? null, loading: false, error: error.message || '分时不可用', errorCode: error.code || '' }
+            entry.retryAt = Date.now() + chartBackoff(error)
+            entry.nextAt = Math.max(entry.retryAt, Date.now() + (error.staleTrend ? TREND_RETRY_MS : MINUTE_MS))
+          } finally {
+            flight.controller.signal.removeEventListener('abort', restore)
+            if (!flight.controller.signal.aborted) {
+              if (!(entry.nextAt > Date.now())) entry.nextAt = Date.now() + MINUTE_MS
+              bumpTrend()
             }
-            if (entry.pendingToken === token && gen !== generation && entry.view?.loading) entry.view = entry.real ? { ...entry.view, loading: false } : null
-            bumpTrend()
-          }).then(() => getTrend(securityId))
-        bumpTrend()
-        return entry.pending
+          }
+          return entry.view
+        })
       }
-      // 错误态的重试是用户明确要求再来一次: 清掉显示错误并立刻取数, 不受本地上一次窗口拦截;
-      // 服务端共享窗口仍在, 真到退避期会以限流文案回来, 不会真的打穿上游
-      function retryTrend(securityId) {
+      function retryTrend(securityId, signal) {
         const entry = trends.get(securityId)
-        if (entry) {
+        if (entry?.context === trendContext(securityId) && entry.view?.error) {
+          if (entry.retryAt > Date.now()) return Promise.resolve(entry.view)
           entry.nextAt = 0
-          if (entry.view?.error) entry.view = { ...entry.view, error: '', errorCode: '' }
-          bumpTrend()
         }
-        return loadTrend(securityId)
+        return loadTrend(securityId, signal, true)
       }
       const runtime = {
         getSnapshot: () => state,
@@ -528,7 +761,8 @@ window.__ModuleLoader__.load({
         // 趋势落点的唯一通知入口: 落点由 loadTrend/updateTrendQuote 等内部动作触发
         bumpTrend,
         loadTrend, getTrend, trendDelay, trendContext, updateTrendQuote, retryTrend,
-        updateView, api, action, applySnapshot,
+        updateView, api, action, applySnapshot, loadPageSnapshot, reconcileWrites, stopTrackingWrite,
+        setFloatingOpen(open) { if (floatingOpen !== open) { floatingOpen = open; visible() } },
         // 横幅只能由产生它的动作重试或用户关闭清除, 数据面刷新不得代用户做这个决定
         clearError() { patch({ error: '', errorCode: '', errorKey: '' }) },
         clearDataError() { patch({ dataError: '' }) },
@@ -543,45 +777,56 @@ window.__ModuleLoader__.load({
           // 这里必须经 this 调用同对象的成员, 所以 openDetail 只能以 runtime.openDetail(...) 形式使用
           this.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {})
         },
-        setPaused(value) { patch({ paused: value }); sendDemand(); if (!value) refresher.refresh() },
+        setPaused(value) { patch({ paused: value }); sendDemand(); if (value) cancelChartReads(); else invalidateSnapshot() },
         search: scheduleSearch,
         composition(value) { composing = value; patch({ composing: value }); if (!value) scheduleSearch(state.view.query) },
-        async loadBrowse(market, offset) {
-          if (disposed) return
-          clearTimeout(browseTimer)
-          browseFlight?.abort()
-          const controller = browseFlight = new AbortController()
-          const gen = generation, epoch = state.data?.serverEpoch, revision = state.data?.routingRevision
-          const current = () => !disposed && gen === generation && browseFlight === controller
+        async loadBrowse(market, offset, quiet = false) {
+          if (!browseVisible()) return
+          if (browseFlight?.market === market && browseFlight.offset === offset) return browseFlight.pending
+          clearTimeout(browseTimer); browseFlight?.abort()
+          const controller = new AbortController(), gen = generation, epoch = state.data?.serverEpoch, revision = state.data?.routingRevision
+          const flight = browseFlight = { market, offset, abort: () => controller.abort() }
+          const current = () => browseVisible() && gen === generation && browseFlight === flight && epoch === state.data?.serverEpoch && revision === state.data?.routingRevision
+          const samePage = state.view.browseMarket === market && state.view.browseOffset === offset
           const held = state.view.browseOverview
           const overview = held?.market === market && held.epoch === epoch && held.revision === revision ? held : null
           clearOperationError('browse')
-          patch({ busy: { ...state.busy, browse: true }, view: { ...state.view, browseMarket: market, browseOffset: offset, browseRows: null, browseTotal: 0, browseOverview: null, browseSyncing: false, browseSyncError: null } })
-          try {
-            const result = await api(`/browse?${new URLSearchParams({ market, offset: String(offset), limit: String(BROWSE_PAGE) })}`, 'GET', undefined, controller.signal)
-            if (!current() || epoch !== state.data?.serverEpoch || revision !== state.data?.routingRevision || (result.routingRevision != null && result.routingRevision !== revision)) return
-            if (result.syncing) {
-              updateView({ browseSyncing: true, browseSyncError: result.syncError || null })
-              if (!result.syncError) browseTimer = setTimeout(() => { if (state.view.view === 'browse' && state.view.browseMarket === market && state.view.browseSyncing) this.loadBrowse(market, offset).catch(() => {}) }, BROWSE_SYNC_POLL_MS)
-              return
-            }
-            updateView({ browseRows: result.items, browseTotal: result.total, browseOverview: result.overview ? { market, epoch, revision, data: result.overview } : offset > 0 ? overview : null })
-          } catch (e) {
+          patch({ busy: { ...state.busy, browse: !quiet || !samePage || !state.view.browseRows }, view: { ...state.view, ...(!samePage ? { browseRows: null, browseTotal: 0, browseOverview: null, browseSyncing: false, browseSyncError: null, browseStale: false, browseProgress: null, browseComplete: false } : {}), browseMarket: market, browseOffset: offset } })
+          flight.pending = api(`/browse?${new URLSearchParams({ market, offset: String(offset), limit: String(BROWSE_PAGE) })}`, 'GET', undefined, controller.signal).then(result => {
+            if (!current() || (result.serverEpoch != null && result.serverEpoch !== epoch) || (result.routingRevision != null && result.routingRevision !== revision)) return
+            const syncing = !!result.syncing, error = result.syncError ?? null, rows = result.items ?? []
+            // 只有同一页的旧行能顶替未完成的空结果；完整目录确实清空时必须反映删除。
+            const keep = samePage && state.view.browseRows?.length && !rows.length && (syncing || error)
+            updateView({ browseRows: keep ? state.view.browseRows : rows, browseTotal: keep ? state.view.browseTotal : result.total ?? 0,
+              browseStale: !!(keep || result.stale), browseSyncing: syncing, browseSyncError: error, browseProgress: syncing ? result.progress ?? null : null,
+              browseComplete: result.complete === true, browseOverview: result.overview ? { market, epoch, revision, data: result.overview } : offset > 0 || keep ? overview : null })
+            if (syncing && current()) browseTimer = setTimeout(() => {
+              if (browseVisible() && state.view.browseMarket === market && state.view.browseOffset === offset && state.view.browseSyncing) runtime.loadBrowse(market, offset, true).catch(() => {})
+            }, Math.max(BROWSE_SYNC_POLL_MS, result.retryAfterMs || 0))
+          }).catch(e => {
             if (!current() || e.cancelled) return
             if (e.snapshot) applySnapshot(e.snapshot)
-            patch({ error: e.message, errorCode: e.code || '', errorKey: 'browse' })
+            if (!current()) return
+            patch({ error: e.message, errorCode: e.code || '', errorKey: 'browse', view: { ...state.view, browseSyncing: false, browseProgress: null } })
             throw e
-          } finally {
-            if (browseFlight === controller) { browseFlight = null; patch({ busy: { ...state.busy, browse: false } }) }
-          }
+          }).finally(() => {
+            if (browseFlight === flight) { browseFlight = null; patch({ busy: { ...state.busy, browse: false } }) }
+          })
+          return flight.pending
         },
         async mutate(actionName, payload) {
           return action('write', async () => {
-            const op = operation(), result = await api('/watchlist', 'POST', { ...op, action: actionName, payload })
-            if (actionName === 'remove' && !result.unchanged) { patch({ undo: { removeOperationId: op.operationId, until: Date.now() + 8000 } }); clearTimeout(undoTimer); undoTimer = setTimeout(() => patch({ undo: null }), 8000) }
-            if (state.data?.control) patch({ data: { ...state.data, control: { ...state.data.control, revision: Math.max(state.data.control.revision, result.revision) } } })
-            if (actionName === 'restore') patch({ undo: null })
-            refresher.refresh(); return result
+            const epoch = state.data?.serverEpoch, until = Date.now() + 8 * 1000
+            const { result, operationId } = await submitWrite('watchlist', { expectedRevision: state.data?.control?.revision ?? 0, action: actionName, payload })
+            if (!disposed && state.data?.serverEpoch === epoch) {
+              if (actionName === 'remove' && result?.unchanged === false && Date.now() < until) {
+                patch({ undo: { removeOperationId: operationId, until } }); clearTimeout(undoTimer)
+                undoTimer = setTimeout(() => patch({ undo: null }), until - Date.now())
+              }
+              if (state.data?.control && Number.isInteger(result?.revision)) patch({ data: { ...state.data, control: { ...state.data.control, revision: Math.max(state.data.control.revision, result.revision) } } })
+              if (actionName === 'restore') patch({ undo: null })
+            }
+            await loadPageSnapshot({ fresh: true }); return result
           }, 'watchlist')
         },
         async refresh(securityIds) {
@@ -591,7 +836,7 @@ window.__ModuleLoader__.load({
             const data = await api('/refresh', 'POST', body)
             if (gen === generation) applySnapshot(data, true)
           })
-          const id = state.view.overlay === 'detail' ? state.view.detailId : null
+          const id = isDetailOverlay(state.view.overlay) ? state.view.detailId : null
           if (!securityIds.some(security => security.id === id) || peekFlight?.id === id) return
           peekFlight?.controller.abort()
           const controller = new AbortController(), flight = { id, controller }
@@ -616,17 +861,24 @@ window.__ModuleLoader__.load({
             throw e
           } finally { if (peekFlight === flight) peekFlight = null }
         },
-        preferences(patchValue) { return action('write', async () => { const result = await api('/preferences', 'POST', { ...operation(), patch: patchValue }); if (state.data?.control && state.data.control.revision <= result.revision) patch({ data: { ...state.data, control: { ...state.data.control, revision: result.revision, preferences: { ...state.data.control.preferences, ...patchValue } } } }); refresher.refresh() }, 'preferences') },
+        preferences(patchValue) { return action('write', async () => {
+          const epoch = state.data?.serverEpoch
+          const { result } = await submitWrite('preferences', { expectedRevision: state.data?.control?.revision ?? 0, patch: patchValue })
+          if (state.data?.serverEpoch === epoch && state.data?.control && state.data.control.revision <= result?.revision) patch({ data: { ...state.data, control: { ...state.data.control, revision: result.revision, preferences: { ...state.data.control.preferences, ...patchValue } } } })
+          await loadPageSnapshot({ fresh: true })
+        }, 'preferences') },
         configuration: (configuration, { keepRoutes = false, baseline } = {}) => action('configuration', async () => {
           const draft = baseline || draftForView(state.view.settingsDraft, state.data)
           const result = await writeConfiguration(configuration, draft)
-          acceptConfiguration(result, draft, configuration, keepRoutes)
-          refresher.refresh()
+          if (Number.isInteger(result?.revision)) acceptConfiguration(result, draft, configuration, keepRoutes)
+          await loadPageSnapshot({ fresh: true })
         }),
         // 凭据引用的合法前提是"已被某个数据源声明", 而声明可能还在草稿里: 先落配置再写凭据,
         // 用户按自然顺序(填引用名→填密钥→保存密钥)即可, 不必先单独点一次"保存数据源"
         saveCredential({ ref, value, providers, routes }) {
           return action('credential', async () => {
+            const existing = writes.get('credential') || writes.get('configuration')
+            if (existing) return checkPreviousWrite(existing)
             const saved = state.data?.control, draft = draftForView(state.view.settingsDraft, state.data)
             assertDraftCurrent(draft)
             const expectedServerEpoch = draft.epoch
@@ -636,19 +888,31 @@ window.__ModuleLoader__.load({
             if (configurationSaved) {
               const configuration = { providers, routes }
               const result = await writeConfiguration(configuration, draft)
-              if (!acceptConfiguration(result, draft, configuration, true)) throw conflict()
-              const data = await api('/snapshot')
-              applySnapshot(data, true)
+              if (result && !acceptConfiguration(result, draft, configuration, true)) throw conflict()
+              const data = await loadPageSnapshot({ fresh: true })
+              if (!data || !Number.isInteger(result?.revision)) throw Object.assign(new Error('配置已保存，凭据未写入。请刷新并核对数据源后再保存凭据。'), { code: 'SNAPSHOT_UNCONFIRMED' })
               if (data.serverEpoch !== expectedServerEpoch || data.control?.revision !== result.revision || state.data?.control?.revision !== result.revision) throw conflict()
               expectedRoutingRevision = data.routingRevision
             }
             if (disposed || state.data?.serverEpoch !== expectedServerEpoch || state.data?.routingRevision !== expectedRoutingRevision) throw conflict()
-            const result = await api('/credential', 'POST', { ref, value, expectedServerEpoch, expectedRoutingRevision })
-            applySnapshot(await api('/snapshot'), true)
+            const { result } = await submitWrite('credential', { ref, value, expectedServerEpoch, expectedRoutingRevision })
+            await loadPageSnapshot({ fresh: true })
             return { ...result, configurationSaved }
           })
         },
-        sync: market => action('sync', async () => { const result = await api('/catalog-sync', 'POST', { market, expectedRoutingRevision: state.data?.routingRevision }); refresher.refresh(); return result }),
+        sync: market => action('sync', async () => {
+          const gen = generation, epoch = state.data?.serverEpoch, revision = state.data?.routingRevision
+          const results = await api('/catalog-sync', 'POST', { market, expectedRoutingRevision: revision })
+          if (gen !== generation || epoch !== state.data?.serverEpoch || revision !== state.data?.routingRevision) return
+          const catalog = results.find(item => item.capability === 'catalog')
+          if (catalog && browseVisible() && state.view.browseMarket === market) {
+            cancelBrowse()
+            updateView({ browseSyncing: !!catalog.pending, browseSyncError: catalog.ok ? null : catalog.error, browseProgress: null })
+            if (catalog.pending) runtime.loadBrowse(market, state.view.browseOffset, true).catch(() => {})
+          }
+          invalidateSnapshot()
+          return results
+        }),
         check: configuration => action('check', () => api('/provider-check', 'POST', configuration)),
         switchPrimary: routeId => action('switch', async () => { const data = await api('/route-selection', 'POST', { routeId, target: 'primary', expectedRoutingRevision: state.data.routingRevision, expectedRouteEpoch: state.data.routeSelections[routeId].routeEpoch }); applySnapshot(data) }),
         setKlinePeriod(key) { patch({ klinePeriod: key }) },
@@ -681,11 +945,11 @@ window.__ModuleLoader__.load({
               }
               const configuration = { providers, routes: pruneDeniedTargets(routes, denied) }
               const result = await writeConfiguration(configuration, draft)
-              acceptConfiguration(result, draft, configuration, false)
+              if (Number.isInteger(result?.revision)) acceptConfiguration(result, draft, configuration, false)
               if (draft.epoch !== state.data?.serverEpoch) return
               const details = [denied.size && `${denied.size} 项探针失败`, untested.size && `${untested.size} 项目标未测`, skippedCaps.size && `${[...skippedCaps].map(cap => labels[cap]).join('/')}未探测`].filter(Boolean)
               updateView({ view: 'list', notice: details.length ? `${notice}（${details.join('；')}）` : notice })
-              refresher.refresh()
+              await loadPageSnapshot({ fresh: true })
             } finally { patch({ checkProgress: null }) }
           })
         },
@@ -704,46 +968,29 @@ window.__ModuleLoader__.load({
         },
         // kline 数据流: 详情视图触发;force=true 走 ?force=1 让服务端跳缓存读;结果入 state 供 KlineView 汇合灌入。
         // 复用同一份 state 前要看它有多旧: 只比 securityId|period 会让开着的页面拿昨天的分时当实时。
-        loadKline(securityId, period, force = false) {
-          if (period === 'trend') return loadTrend(securityId)
+        loadKline(securityId, period, force = false, signal) {
+          if (period === 'trend') return loadTrend(securityId, signal, force)
+          if (disposed || signal?.aborted || (state.paused && !force) || doc.visibilityState === 'hidden') return Promise.resolve()
           const key = klineKeyOf(securityId, period), context = dailyChartContext(state.data, securityId)
           const held = state.klineKey === key && state.klineContext === context ? state.kline : null
           const maxAge = KLINE_MAX_AGE[period] ?? 0
-          if (!force && held?.candles && Date.now() - (held.loadedAt || 0) < maxAge) return Promise.resolve(held)
-          const seq = ++klineSeq, gen = generation
-          const { serverEpoch, routingRevision } = state.data || {}
-          const routeEpoch = chartRouteEpoch(state.data, securityId, 'kline')
-          const current = () => !disposed && seq === klineSeq && gen === generation
-          const sameContext = () => dailyChartContext(state.data, securityId) === context
-          patch({ klineKey: key, klineContext: context, kline: { loading: !held?.candles, error: '', candles: held?.candles ?? null, loadedAt: held?.loadedAt } })
-          const attempt = async (delayMs = 0, retried = false) => {
-            await klineDelay(delayMs)
-            if (!current() || !sameContext()) return
+          if (!chartFlights.has(key) && !force && held?.candles && Date.now() - (held.loadedAt || 0) < maxAge) return Promise.resolve(held)
+          return shareChart(securityId, period, signal, async flight => {
+            const restore = () => patch({ kline: held })
+            flight.controller.signal.addEventListener('abort', restore, { once: true })
+            patch({ klineKey: key, klineContext: context, kline: { ...held, loading: !held?.candles, error: '', candles: held?.candles ?? null } })
             try {
-              const result = await api(`/kline?${new URLSearchParams({ securityId, period, limit: String(KLINE_HISTORY_LIMIT), ...(force ? { force: '1' } : {}) })}`)
-              if (!current()) return
-              // 同轮切换可能先回数据再推快照，只有对账确认新代次才可落地。
-              if (sameContext() && (result.serverEpoch !== serverEpoch || result.routingRevision !== routingRevision || result.routeEpoch > routeEpoch)) {
-                const alreadyReading = snapshotFlight?.gen === gen
-                await loadPageSnapshot()
-                if (alreadyReading && current() && sameContext()) await loadPageSnapshot()
-              }
-              if (!current()) return
-              if (result.serverEpoch !== state.data?.serverEpoch || result.routingRevision !== state.data?.routingRevision || (chartRouteEpoch(state.data, securityId, 'kline') ?? 0) !== (result.routeEpoch ?? 0)) {
-                if (sameContext()) throw new Error('行情来源已变化，请重试')
-                return
-              }
-              const candles = sanitizeCandles(result.candles)
-              patch({ klineContext: dailyChartContext(state.data, securityId), kline: { loading: false, error: '', loadedAt: Date.now(), ...result, candles } })
-              return { ...result, candles }
-            } catch (e) {
-              if (!current() || !sameContext()) return
-              if (!retried && ['RATE_LIMIT', 'NETWORK', 'TIMEOUT'].includes(e.code)) return attempt(Math.max(4 * 1000, e.retryAfterMs || 0), true)
-              patch({ kline: { loading: false, error: e.message || 'K线加载失败', errorCode: e.code || '', candles: null } })
-              throw e
-            }
-          }
-          return attempt()
+              const result = await readChart(flight, force)
+              if (!result || flight.controller.signal.aborted) return
+              const kline = { ...result, loading: false, error: '', loadedAt: Date.now(), candles: sanitizeCandles(result.candles) }
+              patch({ klineContext: flight.context, kline })
+              return kline
+            } catch (error) {
+              if (flight.controller.signal.aborted) return
+              patch({ klineContext: flight.context, kline: { loading: false, error: error.message || 'K线加载失败', errorCode: error.code || '', candles: null } })
+              throw error
+            } finally { flight.controller.signal.removeEventListener('abort', restore) }
+          })
         },
         // key 不匹配说明是上标的一轮结果, 交给当前轮的 effect 灌
         getKlineResult(securityId, period) {
@@ -752,11 +999,16 @@ window.__ModuleLoader__.load({
         },
         dispose() {
           if (disposed) return
+          clearTimeout(writeTimer)
           try { bus.publish({ type: 'watch-demand', pageId, generation: ++demandGeneration, active: false }) } catch {}
-          disposed = true; generation++; queryGeneration++; klineSeq++; clearTimeout(timer); clearTimeout(undoTimer); clearTimeout(browseTimer); for (const [delayTimer, resolve] of klineRetryTimers) { clearTimeout(delayTimer); resolve() } klineRetryTimers.clear(); clearInterval(heartbeat); querying?.abort(); for (const c of requests) c.abort(); requests.clear()
-          stopLayout(); stopBus(); doc.removeEventListener('visibilitychange', visible); refresher.dispose(); subscribers.clear(); trendListeners.clear()
+          disposed = true; generation++; queryGeneration++; cancelChartReads(); clearTimeout(timer); clearTimeout(undoTimer); clearTimeout(browseTimer); clearInterval(heartbeat); querying?.abort(); for (const c of requests.keys()) c.abort(); requests.clear()
+          stopLayout(); stopBus(); doc.removeEventListener('visibilitychange', visible); cancelSnapshots(); scheduler.dispose(); subscribers.clear(); trendListeners.clear()
         },
       }
+      const stopLayout = layout.panelInfo.subscribe(visible)
+      const stopBus = bus.subscribe(message => { if (message?.type === 'invalidate') invalidateSnapshot() }, { onReset })
+      doc.addEventListener('visibilitychange', visible)
+      visible()
       return runtime
     }
     const React = require('react'), h = React.createElement, tools = require('@mzzsfy/dsh-common-tools/client')
@@ -1955,12 +2207,12 @@ window.__ModuleLoader__.load({
       // effect B: 只在标的/周期变化时发起加载; 灌图由下面的数据 effect 统一负责,
       // 否则手动刷新(↻)只改 state 不进图表, 出现图例已更新而蜡烛还是旧的
       // 面板暂停时详情分时也不自动取数: 恢复后 enabled 变化会让这条 effect 重跑
-      const trendEnabled = wantTrend && !state.paused
-      useTrendPolling({ enabled: trendEnabled, runtime, securityId: item.id, context: trendEnabled ? runtime.trendContext(item.id) : null })
-      React.useEffect(() => {
-        if (wantTrend) return
-        runtime.loadKline(item.id, period).catch(() => {})
-      }, [runtime, item.id, period, context, state.klineReset])
+      const chartConsumer = useChartPolling({ enabled: true, paused: state.paused, runtime, securityId: item.id, period, context: wantTrend ? runtime.trendContext(item.id) : context, reset: state.klineReset })
+      const refreshChart = (retry = false) => {
+        const signal = chartConsumer.current?.signal
+        if (!signal) return
+        return wantTrend && retry ? runtime.retryTrend(item.id, signal) : runtime.loadKline(item.id, period, true, signal)
+      }
       // 数据唯一入口: state.kline 变就重灌, 换 key 才重置视口。
       // 必须校验 key: 切周期当帧 state.kline 已被清成上一轮的空壳, 直接灌会把分时的 "09:30" 交给
       // Candlestick, vendor 对非法日期字符串是抛错而不是忽略; 空数组同样要灌, 否则换只后旧图残留。
@@ -1982,7 +2234,7 @@ window.__ModuleLoader__.load({
         if (!wantTrend) applyIndicators(kline?.candles)
       }, [item.marks, kline.candles, guides, guideLines])
       return h('div', { className: 'ssb-kline' },
-        h('div', { className: 'ssb-kline-toolbar' }, h('div', { role: 'tablist', 'aria-label': 'K线周期', style: { display: 'flex', gap: '8px' } }, ...PERIODS.map(p => h(Button, { key: p.key, role: 'tab', 'aria-selected': period === p.key, primary: period === p.key, onClick: () => runtime.setKlinePeriod(p.key) }, p.label))), h(Button, { onClick: quiet(() => runtime.loadKline(item.id, period, true)) }, '↻'),
+        h('div', { className: 'ssb-kline-toolbar' }, h('div', { role: 'tablist', 'aria-label': 'K线周期', style: { display: 'flex', gap: '8px' } }, ...PERIODS.map(p => h(Button, { key: p.key, role: 'tab', 'aria-selected': period === p.key, primary: period === p.key, onClick: () => runtime.setKlinePeriod(p.key) }, p.label))), h(Button, { onClick: quiet(() => refreshChart()) }, '↻'),
           h('div', { className: 'ssb-more', style: { position: 'relative' } }, h(Button, { 'aria-expanded': !!state.view.guideOpen, onClick: () => runtime.updateView({ guideOpen: !state.view.guideOpen }) }, '辅助线'),
             state.view.guideOpen ? h('div', { className: 'ssb-menu', style: { position: 'absolute', left: 0, top: 'calc(100% + 4px)', background: 'var(--ssb-bg)', border: '1px solid var(--ssb-border)', borderRadius: 'var(--ssb-radius-md)', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px', zIndex: 10, minWidth: '170px', maxHeight: 'min(460px, 60vh)', overflowY: 'auto' }, role: 'menu' },
               ...GUIDE_GROUPS.flatMap(group => [h('div', { key: group.title, className: 'ssb-menu-title' }, group.title), ...group.items.map(([key, label]) => h(Toggle, { key, label, checked: !!guides[key], onChange: () => setGuides({ [key]: !guides[key] }) }))]),
@@ -2006,7 +2258,7 @@ window.__ModuleLoader__.load({
           legend.series.length ? h('div', { className: 'ssb-legend-row' },
             ...legend.series.map(([label, value, tone]) => h('span', { key: label, className: `ssb-legend-item${tone || ''}` }, h('span', { className: 'ssb-legend-label' }, label), Number(value).toFixed(item.priceScale ?? 2)))) : null) : null,
         kline.loading ? h('div', { className: 'ssb-kline-skeleton', role: 'status' }, '加载K线…') : null,
-        kline.error ? h(KlineError, { message: kline.error, busyOneClick: !!state.busy.configuration, onRetry: () => { setChartError(null); if (!chartRef.current) setChartAttempt(n => n + 1); quiet(() => period === 'trend' ? runtime.retryTrend(item.id) : runtime.loadKline(item.id, period, true))() }, guide: kline.errorCode === 'NO_ROUTE' ? { label: '一键开启', onClick: () => quiet(async () => { await runtime.oneClickKline(); await runtime.loadKline(item.id, period, true) })() } : kline.errorCode === 'UNSUPPORTED_CAPABILITY' ? { label: '去设置换源', onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) } : null }) : null,
+        kline.error ? h(KlineError, { message: kline.error, busyOneClick: !!state.busy.configuration, onRetry: () => { setChartError(null); if (!chartRef.current) setChartAttempt(n => n + 1); quiet(() => refreshChart(true))() }, guide: kline.errorCode === 'NO_ROUTE' ? { label: '一键开启', onClick: () => quiet(async () => { const signal = chartConsumer.current?.signal; await runtime.oneClickKline(); if (signal && !signal.aborted) await runtime.loadKline(item.id, period, true, signal) })() } : kline.errorCode === 'UNSUPPORTED_CAPABILITY' ? { label: '去设置换源', onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) } : null }) : null,
         !kline.loading && !kline.error && kline.candles && !kline.candles.length ? h('div', { className: 'ssb-empty' }, h('p', null, '暂无K线数据（停牌或已退市）')) : null,
         state.data.vendorAvailable === false ? h('div', { className: 'ssb-banner' }, '图表组件不可用，已降级为数字详情。') : null,
         // 出错时隐藏画布: 图表实例挂在同一个 DOM 节点上, 卸载会丢实例, 只做可见性切换
@@ -2017,46 +2269,76 @@ window.__ModuleLoader__.load({
             h('div', { className: 'ssb-kline-tip-time' }, crosshair.time),
             ...crosshair.lines.map((line, index) => h('div', { key: index }, line))) : null))
     }
-    // 浮层原语: 遮罩+Esc/遮罩关闭+焦点移入/困住/还原+背景滚动锁定, 抽屉(detail)与模态(settings)共用
+    // 浮层原语: 遮罩+Esc/遮罩关闭+焦点移入/困住/还原+背景滚动锁定。
+    // 详情抽屉与叠在其上的确认层同时挂载: 确认期间详情(含 K 线实例)不得卸载重建,
+    // 否则取消后图表回到默认缩放、滚动位置归零。设置模态三者互斥,单独一路。
     function Overlay({ runtime, state, layout }) {
       const { view } = state
-      const cardRef = React.useRef(null)
+      const drawerRef = React.useRef(null)
+      const confirmRef = React.useRef(null)
+      const settingsRef = React.useRef(null)
       const restoreRef = React.useRef(null)
-      const kind = view.overlay === 'settings' ? 'modal' : 'drawer'
+      const confirmingRemove = view.overlay === 'confirmRemove'
+      const settingsOpen = view.overlay === 'settings'
+      // 确认层是详情之上的临时层: 关闭只退回详情, 不能连详情一起关掉
+      const close = () => runtime.updateView({ overlay: confirmingRemove ? 'detail' : null })
+      // 详情↔确认不重挂组件, 键盘监听若捕获首次渲染的 close, Esc 会把详情一起关掉: 每轮渲染刷新引用
+      const closeRef = React.useRef(close)
+      closeRef.current = close
+      // 当前接收焦点的容器随浮层内容切换(确认层压住抽屉时焦点归确认层)
+      const cardOf = () => confirmingRemove ? confirmRef.current : settingsOpen ? settingsRef.current : drawerRef.current
+      const cardOfRef = React.useRef(cardOf)
+      cardOfRef.current = cardOf
       React.useEffect(() => {
         restoreRef.current = document.activeElement
         document.body.style.overflow = 'hidden'
-        cardRef.current?.focus({ preventScroll: true })
+        return () => {
+          document.body.style.overflow = ''
+          restoreRef.current?.focus?.({ preventScroll: true })
+        }
+      }, [])
+      // 焦点随内容迁移: 只在挂载时落焦, 层切换后焦点会留在被点掉的按钮或 BODY 上, aria-modal 的困住随之失效
+      React.useEffect(() => {
+        const card = cardOfRef.current()
+        if (!card) return
+        const target = confirmingRemove ? card.querySelector('.ssb-confirm-actions button') : card
+        target?.focus({ preventScroll: true })
+      }, [view.overlay])
+      React.useEffect(() => {
         const onKey = e => {
-          if (e.key === 'Escape') { runtime.updateView({ overlay: null }); return }
-          if (e.key !== 'Tab' || !cardRef.current) return
-          // 焦点困住: Tab 循环限制在浮层内
-          const focusables = [...cardRef.current.querySelectorAll('button, input, select, a[href], [tabindex]:not([tabindex="-1"])')].filter(n => !n.disabled && n.offsetParent !== null)
+          if (e.key === 'Escape') { closeRef.current(); return }
+          const card = cardOfRef.current()
+          if (e.key !== 'Tab' || !card) return
+          // 焦点困住: Tab 循环限制在当前浮层内
+          const focusables = [...card.querySelectorAll('button, input, select, a[href], [tabindex]:not([tabindex="-1"])')].filter(n => !n.disabled && n.offsetParent !== null)
           if (!focusables.length) return
           const first = focusables[0], last = focusables[focusables.length - 1]
           if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
           else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
         }
         document.addEventListener('keydown', onKey)
-        return () => {
-          document.removeEventListener('keydown', onKey)
-          document.body.style.overflow = ''
-          restoreRef.current?.focus?.({ preventScroll: true })
-        }
+        return () => document.removeEventListener('keydown', onKey)
       }, [])
-      const close = () => runtime.updateView({ overlay: null })
-      // 遮罩点击: 仅抽屉(detail)穿透——命中下层自选行则切换详情保持开启; 模态一律关闭(设置态穿透改详情是隐性突变)
+      // 遮罩点击: 仅抽屉(detail)穿透——命中下层自选行则切换详情保持开启; 其余(设置/确认)关闭或退回详情
       const onMaskClick = e => {
         if (e.target !== e.currentTarget) return
-        const hit = kind === 'drawer' ? document.elementsFromPoint(e.clientX, e.clientY).find(n => n.classList?.contains('ssb-stock-name')) : null
+        const hit = isDetailOverlay(view.overlay) ? document.elementsFromPoint(e.clientX, e.clientY).find(n => n.classList?.contains('ssb-stock-name')) : null
         if (hit?.dataset.securityId) runtime.updateView({ detailId: hit.dataset.securityId, selectedId: hit.dataset.securityId })
         else close()
       }
-      return h('div', { className: `ssb-overlay ssb-overlay-${kind}`, onClick: onMaskClick, role: 'presentation' },
-        kind === 'drawer' ? h('aside', { ref: cardRef, tabIndex: -1, className: 'ssb-drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': '证券详情' },
-          h('div', { className: 'ssb-drawer-head' }, h(Button, { onClick: close, 'aria-label': '关闭' }, '×')), h(Detail, { runtime, state }))
-        : h('div', { ref: cardRef, tabIndex: -1, className: 'ssb-modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': '设置' },
-          h('div', { className: 'ssb-drawer-head' }, h(Button, { onClick: close, 'aria-label': '关闭' }, '×')), h(SettingsView, { runtime, state, layout })))
+      const drawer = h('aside', { ref: drawerRef, tabIndex: -1, className: 'ssb-drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': '证券详情', 'aria-hidden': confirmingRemove || undefined },
+        h('div', { className: 'ssb-drawer-head' }, h(Button, { onClick: close, 'aria-label': '关闭' }, '×')), h(Detail, { runtime, state }))
+      const confirm = h('div', { className: 'ssb-confirm-scrim', onClick: (e) => { if (e.target === e.currentTarget) close() } },
+        h('div', { ref: confirmRef, tabIndex: -1, className: 'ssb-modal-card ssb-confirm-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': '确认移出自选' },
+          h('div', { className: 'ssb-drawer-head' }, h(Button, { onClick: close, 'aria-label': '关闭' }, '×')),
+          h(ConfirmRemoveDialog, { runtime, state })))
+      const settings = h('div', { ref: settingsRef, tabIndex: -1, className: 'ssb-modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': '设置' },
+        h('div', { className: 'ssb-drawer-head' }, h(Button, { onClick: close, 'aria-label': '关闭' }, '×')),
+        h(SettingsView, { runtime, state, layout }))
+      return h('div', { className: `ssb-overlay ${isDetailOverlay(view.overlay) ? 'ssb-overlay-drawer' : 'ssb-overlay-modal'}`, onClick: onMaskClick, role: 'presentation' },
+        isDetailOverlay(view.overlay) ? drawer : null,
+        confirmingRemove ? confirm : null,
+        settingsOpen ? settings : null)
     }
     function Detail({ runtime, state }) {
       const { data, view } = state
@@ -2150,7 +2432,7 @@ window.__ModuleLoader__.load({
           h('h3', null, '自选设置'),
           h('div', { className: 'ssb-toolbar ssb-forms-actions' },
             h(Button, { disabled: state.busy.write, onClick: quiet(() => runtime.mutate('pin', { securityId: item.id, pinned: !item.pinned })) }, item.pinned ? '取消置顶' : '置顶'),
-            h(Button, { danger: true, disabled: state.busy.write, onClick: () => { if (!confirm(`从自选移除「${item.alias || item.officialName}」?`)) return; quiet(() => runtime.mutate('remove', { securityId: item.id }))(); runtime.updateView({ detailId: null, selectedId: null, overlay: null, focusId: null }) } }, '移出自选'))),
+            h(Button, { danger: true, disabled: state.busy.write, onClick: () => runtime.updateView({ overlay: 'confirmRemove' }) }, '移出自选'))),
         h('div', { className: 'ssb-forms-body' },
           h('section', { className: 'ssb-form-block' },
             h('h4', null, '价格标记'),
@@ -2171,6 +2453,24 @@ window.__ModuleLoader__.load({
           h('div', { className: 'ssb-detail-main' }, h(KlineView, { runtime, state, item })),
           h('div', { className: 'ssb-detail-side' }, peekActions, h(QuoteStatus, { entry }), costBlock, h('dl', { className: 'ssb-facts' }, ...fields.map(([label, value]) => h(React.Fragment, { key: label }, h('dt', null, label), h('dd', null, value ?? '—')))))),
         watchActions ? h('div', { className: 'ssb-detail-forms' }, watchActions) : null)
+    }
+    // 移出自选的确认层: 破坏动作必须二次确认, 但不借用浏览器原生确认对话框(主题、层级与键盘语义都不受控)。
+    // 取消退回详情而不是整层关闭: 浮层是详情之上的临时层, 关掉详情属于用户没表达的动作。
+    function ConfirmRemoveDialog({ runtime, state }) {
+      const { data, view } = state
+      const item = data?.control?.watchlist?.items?.[view.detailId] || view.browsePeek?.[view.detailId]
+      const cancel = () => runtime.updateView({ overlay: 'detail' })
+      const confirm = () => {
+        if (!item) { cancel(); return }
+        // 写入静默进行: 失败由页面错误横幅统一接管, 确认层不承担错误展示
+        quiet(() => runtime.mutate('remove', { securityId: item.id }))()
+        runtime.updateView({ detailId: null, selectedId: null, overlay: null, focusId: null })
+      }
+      return h('div', { className: 'ssb-confirm' },
+        h('p', { className: 'ssb-confirm-text' }, item ? `从自选移除「${item.alias || item.officialName}」?移出后价格标记与分组标签一并清除, 8 秒内可撤销。` : '该证券已不在自选。'),
+        h('div', { className: 'ssb-confirm-actions' }, ...(item
+          ? [h(Button, { onClick: cancel }, '取消'), h(Button, { danger: true, className: 'ssb-danger-solid', disabled: state.busy.write, onClick: confirm }, '移出自选')]
+          : [h(Button, { onClick: cancel }, '关闭')])))
     }
     // 显示偏好(悬浮窗位置/辅助线开关)属于纯客户端状态: 存本地, 不进宿主 schema,
     // 否则每加一个开关都要重启宿主。同页广播自定义事件, 跨页走 storage 事件, 两者都回读同一份本地真源。
@@ -2207,13 +2507,14 @@ window.__ModuleLoader__.load({
     // ---- FloatingTicker: 悬浮盯盘, portal 到 body 常驻, 不随面板切换卸载 ----
     function useFloatingPolling({ runtime, open, picked, items, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick, setFetched, setError }) {
       const pickedKey = [...picked].sort().join(',')
-      const lastAttempt = React.useRef(-Infinity)
+      const backoff = React.useRef({ key: '', until: 0 })
       React.useEffect(() => {
         // 面板暂停采集时浮窗同步停拍: 否则「暂停」只停列表, 浮窗仍在消耗来源额度
         if (!open || !picked.length || live === false || paused) return
-        // 勾选或路由版本变化就是新的一轮观测: 从立即取数开始, 不继承上一轮的等待档与错误
-        lastAttempt.current = -Infinity
-        setError('')
+        const key = JSON.stringify([epoch, revision, pickedKey])
+        if (backoff.current.key !== key) backoff.current = { key, until: 0 }
+        const hold = ms => { if (Number.isFinite(ms) && ms > 0) backoff.current.until = Math.max(backoff.current.until, Date.now() + ms) }
+        if (Date.now() >= backoff.current.until) setError('')
         const controller = new AbortController()
         const securities = picked.map(id => ({ id, exchange: items[id].exchange, code: items[id].code }))
         const delay = floatPollDelay(floatSeconds, allQuiet)
@@ -2223,17 +2524,18 @@ window.__ModuleLoader__.load({
           return !controller.signal.aborted && data?.serverEpoch === epoch && data?.routingRevision === revision
         }
         const pull = async () => {
-          if (document.visibilityState !== 'visible' || pending || Date.now() - lastAttempt.current < delay) return
-          lastAttempt.current = Date.now()
+          if (document.visibilityState !== 'visible' || pending || Date.now() < backoff.current.until) return
           pending = true
           try {
             const data = await runtime.api('/refresh', 'POST', { automatic: true, expectedRoutingRevision: revision, securities }, controller.signal)
             if (current() && data.serverEpoch === epoch && data.routingRevision === revision) {
+              const errors = securities.map(({ id }) => data.quotes?.[id]?.lastError).filter(Boolean)
+              for (const error of errors) hold(error.retryAfterMs)
               setFetched({ epoch, revision, quotes: data.quotes })
-              setError(securities.map(({ id }) => data.quotes?.[id]?.lastError?.message).find(Boolean) || '')
+              setError(errors.find(error => error.message)?.message || '')
             }
           } catch (error) {
-            if (current() && !error.cancelled) setError(error.message || '行情不可用')
+            if (current() && !error.cancelled) { hold(error.retryAfterMs); setError(error.message || '行情不可用') }
           } finally { pending = false }
         }
         pull()
@@ -2241,23 +2543,36 @@ window.__ModuleLoader__.load({
         return () => { controller.abort(); clearInterval(timer) }
       }, [runtime, open, pickedKey, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick])
     }
-    function useTrendPolling({ enabled, runtime, securityId, context, trading = false }) {
+    function useChartPolling({ enabled, paused = false, runtime, securityId, context, trading = false, period = 'trend', reset }) {
+      const owner = React.useRef(null)
+      // 组件身份与路由代次分离：校准自己推进代次时重用原请求；换标的、关窗、暂停则立即释放。
       React.useEffect(() => {
         if (!enabled || !securityId) return
-        let timer, stopped = false, turn = 0
+        const visible = () => {
+          if (document.visibilityState !== 'hidden') owner.current ??= new AbortController()
+          else { owner.current?.abort(); owner.current = null }
+        }
+        visible()
+        document.addEventListener('visibilitychange', visible)
+        return () => { document.removeEventListener('visibilitychange', visible); owner.current?.abort(); owner.current = null }
+      }, [enabled, runtime, securityId, period, reset])
+      React.useEffect(() => {
+        if (!enabled || paused || !securityId) return
+        let timer, turn = 0
         const pull = async () => {
-          const seq = ++turn
+          const seq = ++turn, signal = owner.current?.signal
           clearTimeout(timer)
-          if (document.visibilityState !== 'visible') return
-          const trend = await runtime.loadTrend(securityId)
-          if (stopped || seq !== turn || document.visibilityState !== 'visible') return
-          const delay = runtime.trendDelay(securityId)
-          if (trading || (!trend && delay)) timer = setTimeout(pull, delay || MINUTE_MS)
+          if (!signal || signal.aborted) return
+          if (period !== 'trend') { await runtime.loadKline(securityId, period, false, signal).catch(() => {}); return }
+          const trend = await runtime.loadTrend(securityId, signal)
+          if (seq !== turn || signal.aborted || !trend) return
+          if (trading) timer = setTimeout(pull, runtime.trendDelay(securityId) || MINUTE_MS)
         }
         pull()
         document.addEventListener('visibilitychange', pull)
-        return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', pull) }
-      }, [enabled, runtime, securityId, context, trading])
+        return () => { turn++; clearTimeout(timer); document.removeEventListener('visibilitychange', pull) }
+      }, [enabled, paused, runtime, securityId, period, context, trading, reset])
+      return owner
     }
     // 视口夹取: 悬浮窗位置存的是绝对坐标, 浏览器窗口缩小或页面缩放后必须按当前视口收回来,
     // 否则整张卡留在可视区外, 除了清站点数据再没法点开
@@ -2592,6 +2907,10 @@ window.__ModuleLoader__.load({
       const picked = order.filter(id => pickedIds.has(id))
       const mode = floating.mode === 'kline' ? 'kline' : 'list'
       const open = !!floating.open
+      React.useEffect(() => {
+        runtime.setFloatingOpen(open)
+        return () => runtime.setFloatingOpen(false)
+      }, [runtime, open])
       const [lastChartId, setLastChartId] = React.useState(null)
       const preferredId = picked.includes(floating.securityId) ? floating.securityId : null
       const chartFallbackId = mode === 'kline' && picked.includes(lastChartId) ? lastChartId : null
@@ -2621,7 +2940,7 @@ window.__ModuleLoader__.load({
       const trading = TRADING_STATES.includes(quoteOf(securityId)?.sessionState) || !quoteOf(securityId)?.sessionState
       React.useSyncExternalStore(runtime.subscribeTrend, runtime.trendRevision, runtime.trendRevision)
       const showTrend = open && mode === 'kline' && !picker && floating.live !== false && !state.paused
-      useTrendPolling({ enabled: showTrend, runtime, securityId, context: showTrend ? runtime.trendContext(securityId) : null, trading })
+      const trendConsumer = useChartPolling({ enabled: showTrend, runtime, securityId, context: showTrend ? runtime.trendContext(securityId) : null, trading, reset: state.klineReset })
       const trendData = mode === 'kline' && securityId ? runtime.getTrend(securityId) : null
       const trendQuote = entryOf(securityId), timezone = items[securityId]?.timezone
       React.useEffect(() => {
@@ -2722,7 +3041,7 @@ window.__ModuleLoader__.load({
             if (error) {
               update({ live: true })
               setRetryTick(n => n + 1)
-              if (mode === 'kline' && securityId && trendData?.error) runtime.retryTrend(securityId)
+              if (mode === 'kline' && securityId && trendData?.error && trendConsumer.current) runtime.retryTrend(securityId, trendConsumer.current.signal)
               return
             }
             const liveOn = floating.live !== false
@@ -2750,20 +3069,24 @@ window.__ModuleLoader__.load({
           const fmt = raw => { if (raw == null || raw === '') return '—'; const n = Number(raw); return Number.isFinite(n) ? `${n >= 0 ? '+' : ''}${raw}` : '—' }
           return h('div', { className: 'ssb-banner ssb-banner-ok', style: { margin: '12px 16px 0' } }, `${ov.name} ${ov.last ?? '—'}`, h('span', { className: `ssb-number${tone}` }, `${fmt(ov.change)}（${fmt(ov.changePct)}%）`), h('span', { className: 'ssb-muted' }, `${ov.source} · ${ov.delayKind === 'unknown' ? '延迟未知' : delayText(ov)}`))
         })() : null,
-        busy.browse ? h('div', { className: 'ssb-empty', role: 'status' }, '加载市场目录…') :
-        !rows || (view.browseSyncing && !rows.length) ? h('div', { className: 'ssb-empty' }, view.browseSyncing
-          ? (view.browseSyncError
-            ? h(React.Fragment, null,
-              h('p', null, `目录同步失败：${view.browseSyncError.message || view.browseSyncError.code || '未知原因'}`),
-              h(Button, { disabled: busy.sync, onClick: quiet(async () => { try { await runtime.sync(view.browseMarket || 'XSHG') } catch {} return runtime.loadBrowse(view.browseMarket || 'XSHG', 0) }) }, '重试同步'),
-              h(Button, { onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置'))
-            : h('p', null, '目录首次同步中（约一两分钟），完成后重新点击该市场即可浏览。'))
-          : h(React.Fragment, null, h('p', null, '该市场目录未同步。可直接搜索添加自选，或同步目录后浏览。'), h(Button, { primary: true, onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置'), h(Button, { disabled: busy.sync, onClick: quiet(() => runtime.sync(view.browseMarket || 'XSHG')) }, '同步当前市场目录'))) :
+        view.browseSyncError ? h('div', { className: 'ssb-banner', role: 'alert' },
+          h('span', null, `目录同步失败：${view.browseSyncError.message || view.browseSyncError.code || '未知原因'}`),
+          h(Button, { disabled: busy.sync, onClick: quiet(() => runtime.sync(view.browseMarket)) }, '重试同步'),
+          h(Button, { onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置')) : null,
+        !rows?.length ? busy.browse ? h('div', { className: 'ssb-empty', role: 'status' }, '加载市场目录…') : view.browseSyncError ? null :
+          h('div', { className: 'ssb-empty', role: 'status' }, view.browseSyncing
+            ? h('p', null, '目录首次同步中，稍候即可看到列表。')
+            : view.browseComplete ? h('p', null, '目录已同步，本页暂无证券。')
+            : h(React.Fragment, null, h('p', null, '该市场目录未同步。可直接搜索添加自选，或同步目录后浏览。'), h(Button, { primary: true, onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置'), h(Button, { disabled: busy.sync, onClick: quiet(() => runtime.sync(view.browseMarket)) }, '同步当前市场目录'))) :
           h('div', { className: 'ssb-results', role: 'list', 'aria-label': '市场证券列表' }, ...rows.map(item => {
             const added = !!data?.control?.watchlist?.items?.[item.id]
             return h('div', { className: 'ssb-candidate', role: 'listitem', key: item.id }, h('button', { type: 'button', className: 'ssb-stock-name', onClick: () => { runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}`)), h(Button, { disabled: added || busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, added ? '已在自选' : '加自选'))
           })),
-        rows?.length ? h('div', { className: 'ssb-toolbar', style: { padding: '0 16px 12px' } }, h('span', { className: 'ssb-muted' }, `共 ${view.browseTotal} 只`), h(Button, { disabled: !view.browseOffset || busy.browse, onClick: quiet(() => runtime.loadBrowse(view.browseMarket, Math.max(0, view.browseOffset - BROWSE_PAGE))) }, '上一页'), h(Button, { disabled: view.browseOffset + BROWSE_PAGE >= view.browseTotal || busy.browse, onClick: quiet(() => runtime.loadBrowse(view.browseMarket, view.browseOffset + BROWSE_PAGE)) }, '下一页')) : null)
+        rows?.length || view.browseOffset > 0 ? h('div', { className: 'ssb-toolbar', style: { padding: '0 16px 12px' } }, h('span', { className: 'ssb-muted', role: 'status' }, (() => {
+              const progress = view.browseSyncing && view.browseProgress
+              const status = progress ? `已载入 ${progress.loaded}${progress.total == null ? '' : ` / ${progress.total}`} 只（同步中）` : `共 ${view.browseTotal} 只${view.browseSyncing ? '（目录同步中）' : ''}`
+              return view.browseStale ? `${status} · 显示旧目录` : status
+            })()), h(Button, { disabled: !view.browseOffset || busy.browse, onClick: quiet(() => runtime.loadBrowse(view.browseMarket, Math.max(0, view.browseOffset - BROWSE_PAGE))) }, '上一页'), h(Button, { disabled: view.browseOffset + BROWSE_PAGE >= view.browseTotal || busy.browse, onClick: quiet(() => runtime.loadBrowse(view.browseMarket, view.browseOffset + BROWSE_PAGE)) }, '下一页')) : null)
     }
     function SearchView({ runtime, state }) {
       const { view, candidates, data } = state
@@ -2795,9 +3118,14 @@ window.__ModuleLoader__.load({
         try {
           // 引用名可能刚在草稿里改过: 由 runtime 先落配置再写凭据, 顺序与用户填写顺序一致
           const outcome = await runtime.saveCredential({ ref: refName, value: next, ...configuration })
+          if (!outcome) { setNotice('已有凭据操作在进行，本次未提交。'); return }
           setValue('')
-          setNotice(outcome?.configurationSaved ? '已保存（数据源配置已同步落盘）' : next === null ? '已清除' : '已保存')
-        } catch (e) { setNotice(e.message || '保存失败') }
+          const message = next === null ? '已清除面板保存的凭据' : '已保存'
+          setNotice(outcome.configurationSaved ? `${message}（数据源配置已同步落盘）` : message)
+        } catch (e) {
+          if (e.code === 'WRITE_UNCONFIRMED') { setValue(''); setNotice('') }
+          else setNotice(e.message || '保存失败')
+        }
         finally { setBusy(false) }
       }
       return h('div', { className: 'ssb-credential', style: { gridColumn: '1 / -1' } },
@@ -3020,8 +3348,13 @@ window.__ModuleLoader__.load({
             change({ checkResults: result.checks, probes }, false)
           }) }, state.busy.check ? '正在全部测试…' : '全部测一次'),
           conflict ? null : h(Button, { disabled: state.busy.check || state.busy.configuration, onClick: discard }, '放弃草稿')),
-        h('h3', null, '目录缓存'), h('div', { className: 'ssb-toolbar' }, ...Object.keys(BROWSE_MARKETS).filter(market => (state.data.control.routes || []).some(r => r.capability === 'catalog' && r.market === market)).map(market => h(Button, { key: market, disabled: state.busy.sync, onClick: quiet(async () => { const results = await runtime.sync(market); const errors = results.filter(r => !r.ok); if (errors.length) tools.toast?.show(errors.map(r => r.error.message).join('；'), { kind: 'error' }) }) }, `同步${BROWSE_MARKETS[market]}`))),
-        ...state.data.catalogs.map(c => h('p', { key: c.source, className: 'ssb-muted' }, `${c.source} · ${timeText(c.fetchedAt)}${c.stale ? ' · 已过期' : ''}${c.complete ? '' : ' · 目录可能不完整'}`)),
+        h('h3', null, '目录缓存'), h('div', { className: 'ssb-toolbar' }, ...Object.keys(BROWSE_MARKETS).filter(market => state.data.control.routes.some(r => ['catalog', 'calendar'].includes(r.capability) && r.market === market)).map(market => h(Button, { key: market, disabled: state.busy.sync || state.data.catalogs.some(c => c.market === market && c.syncing), onClick: quiet(async () => { const results = await runtime.sync(market); const errors = (results ?? []).filter(r => !r.ok); if (errors.length) tools.toast?.show(errors.map(r => r.error.message).join('；'), { kind: 'error' }) }) }, `同步${BROWSE_MARKETS[market]}`))),
+        h('div', { 'aria-live': 'polite' }, ...state.data.catalogs.map(c => {
+           const progress = c.progress ? `（${c.progress.loaded} / ${c.progress.total}）` : ''
+           const status = c.syncing ? `同步中${progress}` : c.syncError ? `同步失败：${c.syncError.message}` : c.complete && c.fetchedAt != null ? timeText(c.fetchedAt) : '未同步'
+           const retry = c.retryAfterMs > 0 ? ` · ${Math.ceil(c.retryAfterMs / 1000)} 秒后可重试` : ''
+           return h('p', { key: `${c.market}:${c.capability}`, className: 'ssb-muted' }, `${BROWSE_MARKETS[c.market]} · ${CAP_LABEL[c.capability]} · ${status}${retry}${c.complete && (c.stale || c.syncing || c.syncError) ? ' · 保留旧缓存' : ''}`)
+         })),
         ...Object.entries(state.data.routeSelections).filter(([id, selected]) => selected.providerInstanceId !== saved.routes.find(r => r.id === id)?.primaryInstanceId).map(([id, selected]) => h('div', { className: 'ssb-banner', key: id }, `${id}当前使用备用源 ${selected.providerInstanceId}。`, h(Button, { disabled: state.busy.switch, onClick: quiet(() => runtime.switchPrimary(id)) }, '检查并切回主源')))) :
         h(React.Fragment, null, h('h3', null, '显示偏好（即改即存）'), h('div', { className: 'ssb-toolbar' },
           h('div', { className: 'ssb-field' }, h('span', null, '刷新间隔'), h(Select, { value: saved.preferences.refreshSeconds, label: '刷新间隔', disabled: state.busy.write || state.busy.configuration, options: [15, 30, 60].map(n => ({ value: n, label: `${n}秒` })), onChange: value => quiet(() => runtime.preferences({ refreshSeconds: value }))() })),
@@ -3040,7 +3373,7 @@ window.__ModuleLoader__.load({
         pane)
     }
     const CSS = `
-.ssb-root,.ssb-float-root { --ssb-accent:var(--dsw-alias-brand-primary); --ssb-accent-deep:var(--dsw-alias-button-primary-hover); --ssb-on-accent:var(--dsw-alias-label-primary-inverted); --ssb-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent); --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-warn:var(--dsw-alias-state-warn-primary); --ssb-danger:var(--dsw-alias-state-error-primary); --ssb-bg:var(--dsw-alias-bg-layer-1); --ssb-bg-sub:var(--dsw-alias-bg-layer-2); --ssb-bg-muted:var(--dsw-alias-bg-module-platform); --ssb-border:var(--dsw-alias-border-l2); --ssb-text:var(--dsw-alias-label-primary); --ssb-text-sub:var(--dsw-alias-label-secondary); --ssb-text-dim:var(--dsw-alias-label-tertiary); --ssb-hover:var(--dsw-alias-interactive-bg-hover); --ssb-radius-sm:var(--dsw-radius-sm); --ssb-radius-md:var(--dsw-radius-md); --ssb-radius-lg:var(--dsw-radius-lg); }
+.ssb-root,.ssb-float-root { --ssb-accent:var(--dsw-alias-brand-primary); --ssb-accent-deep:var(--dsw-alias-button-primary-hover); --ssb-on-accent:var(--dsw-alias-label-primary-inverted); --ssb-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent); --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-warn:var(--dsw-alias-state-warn-primary); --ssb-danger:var(--dsw-alias-state-error-primary); --ssb-danger-deep:color-mix(in srgb,var(--dsw-alias-state-error-primary) 88%,var(--dsw-alias-label-primary)); --ssb-bg:var(--dsw-alias-bg-layer-1); --ssb-bg-sub:var(--dsw-alias-bg-layer-2); --ssb-bg-muted:var(--dsw-alias-bg-module-platform); --ssb-border:var(--dsw-alias-border-l2); --ssb-text:var(--dsw-alias-label-primary); --ssb-text-sub:var(--dsw-alias-label-secondary); --ssb-text-dim:var(--dsw-alias-label-tertiary); --ssb-hover:var(--dsw-alias-interactive-bg-hover); --ssb-radius-sm:var(--dsw-radius-sm); --ssb-radius-md:var(--dsw-radius-md); --ssb-radius-lg:var(--dsw-radius-lg); }
 /* 图表区分色: 亮色取中低明度保证白底上不糊, 取值由 test/chart-colors.test.mjs 卡对比度与线间色差 */
 .ssb-root,.ssb-float-root { --ssb-chart-ma-fast: hsl(45 96% 40%); --ssb-chart-ma-mid: hsl(280 88% 52%); --ssb-chart-ma-slow: hsl(189 94% 38%); --ssb-chart-ma-long: hsl(239 84% 56%); --ssb-chart-ema: hsl(330 81% 50%); --ssb-chart-boll-mid: hsl(217 91% 50%); --ssb-chart-boll-rail: hsl(213 90% 62%); --ssb-chart-bbi: hsl(160 84% 34%); --ssb-chart-mavol-fast: hsl(120 90% 38%); --ssb-chart-mavol-slow: hsl(74 80% 26%); --ssb-chart-cost: hsl(20 92% 45%); --ssb-chart-target: hsl(305 80% 45%); --ssb-chart-guide: hsl(215 16% 40%); --ssb-chart-separator: hsl(220 16% 20%); }
 /* 暗色整体提亮一档, 否则深色线条直接溶进背景; 明暗标记由宿主写在 body 上 */
@@ -3072,7 +3405,13 @@ window.__ModuleLoader__.load({
 .ssb-listbar-tools { display:flex; align-items:center; gap:8px; flex:0 0 auto; }
 /* 概览只剩涨跌与更新时间: 11px 淡色小字挂在 tab 条右端, 不另占横幅 */
 .ssb-listbar-meta { font-size:11px; line-height:16px; color:var(--ssb-text-dim); white-space:nowrap; }
-.ssb-button { color:var(--ssb-text); background:transparent; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); min-height:32px; padding:0 12px; font:inherit; font-size:13px; cursor:pointer; transition:background .15s; white-space:nowrap; }.ssb-button:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-button.ssb-primary { background:var(--ssb-accent); color:var(--ssb-on-accent); border-color:var(--ssb-accent); }.ssb-button.ssb-primary:hover { background:var(--ssb-accent-deep); }.ssb-button.ssb-danger { color:var(--ssb-danger); }.ssb-root button:disabled { opacity:.5; cursor:not-allowed; }.ssb-root :focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }
+.ssb-button { color:var(--ssb-text); background:transparent; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); min-height:32px; padding:0 12px; font:inherit; font-size:13px; cursor:pointer; transition:background .15s; white-space:nowrap; }.ssb-button:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-button.ssb-primary { background:var(--ssb-accent); color:var(--ssb-on-accent); border-color:var(--ssb-accent); }.ssb-button.ssb-primary:hover { background:var(--ssb-accent-deep); }.ssb-button.ssb-danger { color:var(--ssb-danger); }
+.ssb-button.ssb-danger-solid { background:var(--ssb-danger); border-color:var(--ssb-danger); color:var(--ssb-on-accent); }
+.ssb-button.ssb-danger-solid:hover:not(:disabled) { background:var(--ssb-danger-deep); border-color:var(--ssb-danger); color:var(--ssb-on-accent); }
+.ssb-confirm { display:grid; gap:16px; }
+.ssb-confirm-text { margin:0; font-size:14px; line-height:22px; color:var(--ssb-text); }
+.ssb-confirm-actions { display:flex; justify-content:flex-end; gap:8px; }
+.ssb-root button:disabled { opacity:.5; cursor:not-allowed; }.ssb-root :focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }
 .ssb-root input:not([type=checkbox]) { background:var(--ssb-bg); color:var(--ssb-text); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); min-height:32px; padding:6px 8px; font:inherit; max-width:100%; }
 .ssb-select { position:relative; display:inline-flex; min-width:0; max-width:100%; }
 .ssb-select-trigger { display:inline-flex; align-items:center; justify-content:space-between; gap:8px; min-height:32px; padding:6px 8px; background:var(--ssb-bg); color:var(--ssb-text); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); font:inherit; font-size:13px; line-height:1.4; text-align:left; cursor:pointer; max-width:100%; }
@@ -3087,8 +3426,10 @@ window.__ModuleLoader__.load({
 .ssb-select-option[aria-selected="true"] { color:var(--ssb-accent); }
 .ssb-select-option[aria-selected="true"].ssb-select-option-active { background:var(--ssb-accent-wash); }.ssb-select-option-unavailable { color:var(--ssb-danger); cursor:default; }.ssb-select-value-invalid { color:var(--ssb-danger); }.ssb-field { display:flex; flex-direction:column; gap:6px; min-width:0; }.ssb-muted { color:var(--ssb-text-sub); }.ssb-code,.ssb-source { display:block; font-size:11px; }.ssb-code,.ssb-number { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }.ssb-code { color:var(--ssb-text-sub); margin-top:4px; }.ssb-small { font-size:13px; margin-left:12px; }
 .ssb-content { display:flex; flex:1 0 0; min-height:min-content; }
+/* 确认层是窄模态, 与 880px 的设置模态分开定宽 */
+.ssb-modal-card.ssb-confirm-card { width:min(420px,94vw); }
 /* 浮层须压过宿主侧栏拖拽手柄; 取 60 与其它插件弹窗同档, 仍在宿主抽屉遮罩之下 */
-.ssb-overlay { position:fixed; inset:0; background:color-mix(in srgb, var(--dsw-alias-label-primary) 45%, transparent); display:flex; z-index:60; animation:ssb-fade .15s ease-out; }.ssb-drawer { animation:ssb-slide .2s ease-out; }.ssb-modal-card {}@keyframes ssb-fade { from { opacity:0; } }@keyframes ssb-slide { from { transform:translateX(40px); opacity:0; } }.ssb-overlay-drawer { justify-content:flex-end; }.ssb-overlay-modal { align-items:center; justify-content:center; padding:24px; }.ssb-drawer { width:min(80vw,94vw); height:100%; overflow:auto; background:var(--ssb-bg); border-left:1px solid var(--ssb-border); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-modal-card { width:min(880px,94vw); max-height:88vh; overflow:auto; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-drawer-head { display:flex; justify-content:flex-end; }.ssb-drawer .ssb-detail, .ssb-drawer .ssb-settings { border:0; padding:0; background:transparent; }.ssb-list-pane,.ssb-detail { border:.5px solid var(--ssb-border); border-radius:var(--ssb-radius-md); min-width:0; }.ssb-detail { padding:16px; background:var(--ssb-bg-sub); }.ssb-detail .ssb-section-head { padding:0; }.ssb-detail-price { font-size:28px; margin:20px 0 4px; }.ssb-table-scroll { min-height:0; overflow:auto; border-radius:0 0 var(--ssb-radius-md) var(--ssb-radius-md); }.ssb-table { width:100%; border-collapse:collapse; table-layout:auto; }.ssb-table th { color:var(--ssb-text-sub); font-weight:400; font-size:12px; background:var(--ssb-bg-sub); position:sticky; top:0; z-index:1; }.ssb-table td,.ssb-table th { padding:8px 12px; text-align:left; border-top:.5px solid var(--ssb-border); }.ssb-table td.ssb-number { text-align:right; white-space:nowrap; }.ssb-table tr:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-selected { background:var(--ssb-accent-wash); }.ssb-stock-name { font:inherit; color:inherit; background:transparent; border:0; padding:0; text-align:left; cursor:pointer; }.ssb-stale td.ssb-number { opacity:.65; }.ssb-up { color:var(--ssb-danger); }.ssb-down { color:var(--ssb-ok); }.ssb-green-up .ssb-up { color:var(--ssb-ok); }.ssb-green-up .ssb-down { color:var(--ssb-danger); }
+.ssb-overlay { position:fixed; inset:0; background:color-mix(in srgb, var(--dsw-alias-label-primary) 45%, transparent); display:flex; z-index:60; animation:ssb-fade .15s ease-out; }.ssb-drawer { animation:ssb-slide .2s ease-out; }.ssb-modal-card {}@keyframes ssb-fade { from { opacity:0; } }@keyframes ssb-slide { from { transform:translateX(40px); opacity:0; } }.ssb-overlay-drawer { justify-content:flex-end; }.ssb-confirm-scrim { position:absolute; inset:0; z-index:1; display:flex; align-items:center; justify-content:center; padding:24px; background:color-mix(in srgb, var(--ssb-text) 35%, transparent); }.ssb-overlay-modal { align-items:center; justify-content:center; padding:24px; }.ssb-drawer { position:relative; z-index:0; width:min(80vw,94vw); height:100%; overflow:auto; background:var(--ssb-bg); border-left:1px solid var(--ssb-border); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-modal-card { width:min(880px,94vw); max-height:88vh; overflow:auto; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-drawer-head { display:flex; justify-content:flex-end; }.ssb-drawer .ssb-detail, .ssb-drawer .ssb-settings { border:0; padding:0; background:transparent; }.ssb-list-pane,.ssb-detail { border:.5px solid var(--ssb-border); border-radius:var(--ssb-radius-md); min-width:0; }.ssb-detail { padding:16px; background:var(--ssb-bg-sub); }.ssb-detail .ssb-section-head { padding:0; }.ssb-detail-price { font-size:28px; margin:20px 0 4px; }.ssb-table-scroll { min-height:0; overflow:auto; border-radius:0 0 var(--ssb-radius-md) var(--ssb-radius-md); }.ssb-table { width:100%; border-collapse:collapse; table-layout:auto; }.ssb-table th { color:var(--ssb-text-sub); font-weight:400; font-size:12px; background:var(--ssb-bg-sub); position:sticky; top:0; z-index:1; }.ssb-table td,.ssb-table th { padding:8px 12px; text-align:left; border-top:.5px solid var(--ssb-border); }.ssb-table td.ssb-number { text-align:right; white-space:nowrap; }.ssb-table tr:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-selected { background:var(--ssb-accent-wash); }.ssb-stock-name { font:inherit; color:inherit; background:transparent; border:0; padding:0; text-align:left; cursor:pointer; }.ssb-stale td.ssb-number { opacity:.65; }.ssb-up { color:var(--ssb-danger); }.ssb-down { color:var(--ssb-ok); }.ssb-green-up .ssb-up { color:var(--ssb-ok); }.ssb-green-up .ssb-down { color:var(--ssb-danger); }
 /* 列表悬停浮层由宿主 Tooltip 挂在 portal 上, 拿不到插件根作用域的调色变量与色偏, 在这里补一份 */
 .ssb-row-tip { --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-danger:var(--dsw-alias-state-error-primary); }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
@@ -3296,6 +3637,7 @@ window.__ModuleLoader__.load({
       // 盯盘开关提到主导航: 它是这张面板最常被打开的东西, 收进「更多」等于藏起来
       const [floating, setFloating] = usePref(FLOAT_KEY, FLOAT_DEFAULT)
       const prefError = usePrefError()
+      const unconfirmed = (state.pendingWrites || []).filter(row => row.status !== 'sending')
       const root = React.useRef(null)
       React.useEffect(() => {
         const node = view.view === 'search' ? root.current?.querySelector('input[type="search"]') : view.view === 'list' && view.focusId ? [...(root.current?.querySelectorAll('.ssb-stock-name') || [])].find(n => n.dataset.securityId === view.focusId) : root.current?.querySelector('h2')
@@ -3309,7 +3651,7 @@ window.__ModuleLoader__.load({
             h('h1', { className: 'ssb-sr-only' }, '股票'),
             h('nav', { className: 'ssb-tablist', 'aria-label': '股票视图' },
               h('button', { type: 'button', className: 'ssb-tab' + (view.view === 'list' ? ' ssb-tab-on' : ''), 'aria-current': view.view === 'list' ? 'page' : undefined, onClick: () => runtime.updateView({ view: 'list' }) }, '自选'),
-              h('button', { type: 'button', className: 'ssb-tab' + (view.view === 'browse' ? ' ssb-tab-on' : ''), 'aria-current': view.view === 'browse' ? 'page' : undefined, onClick: () => { runtime.updateView({ view: 'browse' }); if (!runtime.getSnapshot().view.browseRows) quiet(() => runtime.loadBrowse('XSHG', 0))() } }, '市场'),
+              h('button', { type: 'button', className: 'ssb-tab' + (view.view === 'browse' ? ' ssb-tab-on' : ''), 'aria-current': view.view === 'browse' ? 'page' : undefined, onClick: () => runtime.updateView({ view: 'browse' }) }, '市场'),
               h('button', { type: 'button', className: 'ssb-tab' + (view.view === 'search' ? ' ssb-tab-on' : ''), 'aria-current': view.view === 'search' ? 'page' : undefined, onClick: () => runtime.updateView({ view: 'search' }) }, '搜索')),
             h('div', { className: 'ssb-topbar-actions' },
               h(Button, { disabled: !data || state.busy.refresh, onClick: quiet(() => runtime.refresh()) }, state.busy.refresh ? '刷新中…' : '刷新'),
@@ -3321,7 +3663,11 @@ window.__ModuleLoader__.load({
                 h(Button, { onClick: () => { runtime.updateView({ menuOpen: false }); layout.selectPanel(null) } }, '返回对话')) : null))),
           // 浮层(z-index 60)盖住页面后, 普通文档流里的错误横幅会被压在下面: 保存 409/500 用户完全看不到。
           // 浮层打开时把横幅提到浮层之上固定在顶部, 关掉浮层恢复文档流布局。
-          state.error ? h('div', { className: `ssb-banner ssb-error${view.overlay ? ' ssb-banner-floating' : ''}`, role: 'alert' }, state.error, h(Button, { onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '检查设置'), h(Button, { onClick: () => runtime.clearError() }, '关闭')) : null,
+          unconfirmed.length ? h('div', { className: `ssb-banner${view.overlay ? ' ssb-banner-floating' : ''}`, role: 'status' }, ...unconfirmed.map(row => h('div', { key: row.id, className: 'ssb-toolbar' },
+            `${row.label}写入${row.status === 'pending' ? '已受理，等待结果' : '结果未知'}（${row.id}）`,
+            h(Button, { disabled: row.querying, onClick: () => runtime.reconcileWrites() }, '查询结果'),
+            row.status === 'unknown' ? h(Button, { disabled: row.querying, onClick: () => runtime.stopTrackingWrite(row.id) }, '已人工核对，结束追踪') : null))) : null,
+          state.error && !(state.errorCode === 'WRITE_UNCONFIRMED' && unconfirmed.length) ? h('div', { className: `ssb-banner ssb-error${view.overlay && !unconfirmed.length ? ' ssb-banner-floating' : ''}`, role: 'alert' }, state.error, h(Button, { onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '检查设置'), h(Button, { onClick: () => runtime.clearError() }, '关闭')) : null,
           // 数据面错误(后台快照失败)与操作错误分开: 下一次快照成功自动消失, 也可手动关闭;
           // 它不抢浮层之上的位置, 避免与操作错误横幅叠在同一坐标
           state.dataError ? h('div', { className: 'ssb-banner ssb-error', role: 'alert' }, state.dataError, h(Button, { onClick: () => runtime.clearDataError() }, '关闭')) : null,
@@ -3361,7 +3707,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

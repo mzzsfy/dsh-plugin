@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
+import { snapshotFixture } from './client-snapshot-fixture.mjs'
 
 const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
 const alpha = { id: 'XSHG:equity:600519', code: '600519', exchange: 'XSHG' }
@@ -18,10 +19,11 @@ const quoteEntry = (offset, last, extra = {}) => ({
 const beta = { id: 'XSHE:equity:000001', code: '000001', exchange: 'XSHE' }
 const picked = [alpha, beta]
 const route = { id: 'a-trend', market: 'XSHG', instrument: 'equity', capability: 'trend' }
-const snapshot = { serverEpoch: 'stock-test', routingRevision: 9, routeSelections: { [route.id]: { routeEpoch: 1 } }, control: { revision: 17, routes: [route], watchlist: { order: picked.map(s => s.id), items: Object.fromEntries(picked.map(s => [s.id, s])) }, preferences: { floatRefreshSeconds: 3 } }, quotes: Object.fromEntries(picked.map(s => [s.id, { quote: { sessionState: 'trading' }, health: 'ok' }])) }
+const snapshot = { serverEpoch: 'stock-test', snapshotSeq: 1, routingRevision: 9, routeSelections: { [route.id]: { routeEpoch: 1 } }, control: { revision: 17, routes: [route], watchlist: { order: picked.map(s => s.id), items: Object.fromEntries(picked.map(s => [s.id, s])) }, preferences: { floatRefreshSeconds: 3 } }, quotes: Object.fromEntries(picked.map(s => [s.id, { quote: { sessionState: 'trading' }, health: 'ok' }])) }
 
-function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDate = '2026-11-25', waitForReset = false, gate, candlesFor, snapshotGate } = {}) {
-  let plugin, reset, loadSnapshot, holdSnapshot, now = trendTime, serverCandles = [realCandle(0)], serverDate = sessionDate, offline, resultEpoch = 1, currentEpoch = 1, failing = trendFailure
+function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDate = '2026-11-25', waitForReset = false, gate, candlesFor, snapshotGate, refreshResponse } = {}) {
+  const tools = snapshotFixture()
+  let plugin, reset, holdSnapshot, now = trendTime, serverCandles = [realCandle(0)], serverDate = sessionDate, offline, resultEpoch = 1, currentEpoch = 1, failing = trendFailure
   class Clock extends Date { static now() { return now } }
   const effects = [], refs = [], states = [], prefs = new Map(), intervals = new Map(), requests = []
   let refIndex = 0, stateIndex = 0
@@ -45,6 +47,7 @@ function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDa
   }
   const fetch = async (url, options) => {
     requests.push({ url, options })
+    if (refreshResponse && url.endsWith('/refresh')) return refreshResponse()
     if (url.includes('period=trend')) {
       const attempt = requests.filter(r => r.url.includes('period=trend')).length
       const epochAtStart = resultEpoch
@@ -73,13 +76,14 @@ function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDa
   const runtime = plugin.__testing.createPageRuntime({
     layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 } },
     bus: { subscribe: (_, { onReset }) => { reset = onReset; return () => {} }, publish() {} },
-    tools: { createSnapshotRefresh: load => { loadSnapshot = load; return { refresh() {}, dispose() {} } } },
+    tools,
     document, fetch,
   })
   runtime.applySnapshot({ ...snapshot, quotes })
   const render = () => { refIndex = 0; stateIndex = 0; plugin.__testing.FloatingTicker({ runtime }) }
   render()
   const stops = effects.splice(0).map(run => run())
+  tools.ready()
   let cleanups = stops
   // 模拟一次重渲染: 先清理上一轮 effect, 再启动这一轮的; 不立即清理, 否则定时器/订阅等于没建立
   function rerun() { cleanups.forEach(fn => fn?.()); cleanups = []; render(); cleanups = effects.splice(0).map(run => run()) }
@@ -100,7 +104,7 @@ function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDa
   return { requests, intervals, document, runtime, reset: () => reset(), holdRead() {
     let release
     holdSnapshot = new Promise(resolve => { release = resolve })
-    return { pending: loadSnapshot(), release }
+    return { pending: runtime.loadPageSnapshot(), release }
   }, setEpoch(response, current) { resultEpoch = response; currentEpoch = current }, setFailing(next) { failing = next }, setQuote, setQuotes, setPickedIds, setReal(candles, day = sessionDate, fallback) { serverCandles = candles; serverDate = day; offline = fallback }, advance(ms) { now += ms }, stop() { cleanups.forEach(fn => fn?.()); runtime.dispose() } }
 }
 
@@ -121,6 +125,27 @@ test('图形盯盘按报价间隔自动刷新所有已选标的，并传报价�
   beat()
   assert.equal(quoteRequests().length, 2)
 })
+
+for (const envelope of ['error', 'quotes']) {
+  test(`悬浮报价遵循 ${envelope} 内的退避，重渲染不会提前刷新`, async t => {
+    const error = { code: 'RATE_LIMIT', message: '来源限流', retryAfterMs: 15_000 }
+    const refreshResponse = () => envelope === 'error'
+      ? { ok: false, json: async () => ({ ok: false, error }) }
+      : { ok: true, json: async () => ({ ok: true, data: { ...snapshot, quotes: { [alpha.id]: { ...snapshot.quotes[alpha.id], lastError: error } } } }) }
+    const page = mount('list', { refreshResponse })
+    t.after(() => page.stop())
+    const count = () => page.requests.filter(r => r.url.endsWith('/refresh')).length
+    const beat = () => [...page.intervals].find(([, ms]) => ms === 3000)[0]()
+    await flush()
+    page.advance(3000); beat(); await flush()
+    assert.equal(count(), 1)
+    page.setQuotes(snapshot.quotes); await flush()
+    page.advance(11_999); beat(); await flush()
+    assert.equal(count(), 1, '跨 effect 换代仍守满同一目标的退避窗口')
+    page.advance(1); beat(); await flush()
+    assert.equal(count(), 2)
+  })
+}
 
 const trendRequests = page => page.requests.filter(r => r.url.includes('period=trend'))
 const flush = () => new Promise(resolve => setImmediate(resolve))
@@ -333,7 +358,7 @@ test('详情重开超过一分钟要重新校准，不拿上一轮旧图顶替',
   assert.equal(reopened.candles[0].close, 10)
 })
 
-test('分时错误态的重试立即再取一次，不被上一轮窗口挡住', async t => {
+test('分时额度受限时用户重试遵守退避，到期后可立即重试', async t => {
   const page = mount('list', { trendFailure: true })
   t.after(() => page.stop())
   const first = await page.runtime.loadTrend(alpha.id)
@@ -342,6 +367,9 @@ test('分时错误态的重试立即再取一次，不被上一轮窗口挡住',
   const failed = await page.runtime.loadTrend(alpha.id)
   assert.match(failed.error, /分时额度受限/)
   page.setFailing(false)
+  await page.runtime.retryTrend(alpha.id)
+  assert.equal(trendRequests(page).length, 2, '退避中点击不重复请求')
+  page.advance(4_000)
   const retried = await page.runtime.retryTrend(alpha.id)
   assert.equal(trendRequests(page).length, 3, '重试不受客户端窗口拦截')
   assert.equal(retried.error, '')

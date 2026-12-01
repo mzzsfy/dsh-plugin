@@ -12,7 +12,7 @@ export async function apply(ctx) {
     ctx.logger?.warn?.('股票工具已禁用：缺少webServer或storageDomain能力')
     return
   }
-  let disposed = false, application, stopRoutes, unsubscribe, notifier, bus
+  let disposed = false, application, stopRoutes, unsubscribe, notifier, bus, latestChange
   ctx.effect(() => () => {
     disposed = true; stopRoutes?.(); unsubscribe?.(); notifier?.dispose()
     return application?.close()
@@ -22,10 +22,10 @@ export async function apply(ctx) {
     let vendorAvailable = true
     try { vendorAvailable = vendorReadable() } catch { vendorAvailable = false }
     // 凭据服务由宿主提供; 接口不全时应用层会整体退回进程环境变量, 不因此拒绝启动
-    application = await createApplication({ storageDomain: ctx.storageDomain, credentials: () => ctx.get?.('credentials') ?? null, publish: () => notifier?.refresh(), vendorAvailable })
+    application = await createApplication({ storageDomain: ctx.storageDomain, credentials: () => ctx.get?.('credentials') ?? null, publish: change => { latestChange = change; notifier?.refresh() }, vendorAvailable })
     if (disposed) { await application.close(); return }
     bus = setupCommonTools(ctx)
-    notifier = createChangeNotifier(() => bus.publish({ type: 'invalidate', serverEpoch: application.snapshot().serverEpoch, snapshotSeq: application.snapshot().snapshotSeq }))
+    notifier = createChangeNotifier(() => bus.publish(latestChange))
     unsubscribe = bus.subscribe(message => { if (message?.type === 'watch-demand') application.demand(message) })
     stopRoutes = registerRoutes(ctx.webServer, application, ctx)
     // vendor 路由与业务路由同规: 必须登记 effect disposer(禁用/热重载时注销), 且首行回问宿主闸门。

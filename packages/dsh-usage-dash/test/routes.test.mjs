@@ -661,22 +661,20 @@ test('pricing POST 合法规则写入并回读自增 revision', async () => {
   assert.deepEqual(pricing.rules(), rules)
 })
 
-test('非空定价表须有无条件全局兜底，空表仍可停用定价', async () => {
-  const fallback = { ...ruleWithInputPrice(5), model: '*/*' }
-  const pricing = makePricing({ rules: [fallback] })
-  const { routes } = mount({ pricing })
-  const post = (rules) => invokeJson(routes, PATH_PRICING, { payload: { rules } })
-  for (const rules of [[PRICING_RULE], [{ ...PRICING_RULE, model: '*/*' }]]) {
-    const res = await post(rules)
-    assert.equal(res.statusCode, 400)
-    assert.match(JSON.parse(res.body).error.message, /^usage stats: an unconditional \*\/\* fallback is required$/)
-  }
-  assert.equal(pricing.calls.replace, 0)
-  assert.deepEqual(pricing.rules(), [fallback])
-  assert.equal((await post([PRICING_RULE, fallback])).statusCode, 200)
-  assert.equal((await post([])).statusCode, 200)
-  assert.deepEqual(pricing.rules(), [])
-})
+for (const [label, rules] of [
+  ['单个精确模型', [ruleWithInputPrice(2)]],
+  ['只有条件价的模型', [PRICING_RULE]],
+  ['只有条件价的全局通配', [{ ...PRICING_RULE, model: '*/*' }]],
+  ['清空规则', []],
+]) {
+  test(`pricing POST ${label}可单独保存，GET 原样回读`, async () => {
+    const { routes } = mount({ pricing: makePricing({ rules: [FALLBACK_RULE] }) })
+    const saved = await invokeJson(routes, PATH_PRICING, { payload: { rules } })
+    assert.equal(saved.statusCode, 200)
+    const read = await invoke(routes, PATH_PRICING, { method: 'GET' })
+    assert.deepEqual(JSON.parse(read.body).value, { revision: 1, rules })
+  })
+}
 
 // U5 回归:pricing 只放宽方法策略,写请求仍须过共享网关注入的 JSON content-type 门
 test('pricing POST 缺 content-type 拒绝 400', async () => {

@@ -228,9 +228,9 @@ export const L3_BASE = {
     note: '思考行断言需含思考内容的历史会话样本',
   },
   'dsh-tool-gate': {
-    open: { settings: true, section: '工具门' },
+    open: { settings: true, section: '工具懒加载' },
     apis: [{ name: 'state', path: '/api/tool-gate/state' }],
-    textHits: ['工具门'],
+    textHits: ['工具懒加载'],
   },
   'dsh-tunnel': {
     open: { settings: false, clickText: '隧道' },
@@ -1099,7 +1099,7 @@ export const L3_CHECKS = {
   'dsh-settings-nav-icons': [
     {
       id: 2,
-      label: 'navLabel 与 navCell 计数一致且 >0',
+      label: '图标槽锚点与 navCell 计数一致且 >0',
       steps: [{
         name: 'c2-labels',
         eval: `(async () => {
@@ -1115,15 +1115,15 @@ export const L3_CHECKS = {
   };
   window.__l3WaitStable = waitStable;
   await waitStable();
-  const hashLabels = document.querySelectorAll('.VOzbGW_navLabel').length;
-  const hashCells = document.querySelectorAll('button.VOzbGW_navCell').length;
+  const slotCells = document.querySelectorAll('[data-slot="settings.section.icon"]').length;
   const suffixCells = document.querySelectorAll('button[class*="_navCell"]').length;
-  return { hashLabels, hashCells, suffixCells, equal: hashLabels === hashCells && hashCells === suffixCells, drift: suffixCells > 0 && hashCells === 0 };
+  const hashCells = document.querySelectorAll('button.VOzbGW_navCell').length;
+  return { slotCells, suffixCells, hashCells, drift: suffixCells > 0 && hashCells === 0 };
 })()`,
       }],
       judge: (byName) => {
         const v = byName.get('c2-labels')?.value
-        return { ok: v?.hashLabels === v?.suffixCells && v?.suffixCells > 0, expected: 'navLabel === navCell > 0', actual: v }
+        return { ok: v?.slotCells === v?.suffixCells && v?.suffixCells > 0, expected: '图标槽锚点数 === navCell 数 > 0', actual: v }
       },
     },
     {
@@ -1146,7 +1146,7 @@ export const L3_CHECKS = {
     },
     {
       id: 4,
-      label: 'navCell 三向计数相等(防哈希漂移)',
+      label: 'navCell 计数 > 0(宿主哈希前缀仅观测)',
       steps: [{
         name: 'c4-drift',
         eval: `(async () => {
@@ -1162,15 +1162,14 @@ export const L3_CHECKS = {
   };
   window.__l3WaitStable = waitStable;
   await waitStable();
-  const hashLabels = document.querySelectorAll('.VOzbGW_navLabel').length;
   const hashCells = document.querySelectorAll('button.VOzbGW_navCell').length;
   const suffixCells = document.querySelectorAll('button[class*="_navCell"]').length;
-  return { hashLabels, hashCells, suffixCells, equal: hashLabels === hashCells && hashCells === suffixCells, drift: suffixCells > 0 && hashCells === 0 };
+  return { hashCells, suffixCells };
 })()`,
       }],
       judge: (byName) => {
         const v = byName.get('c4-drift')?.value
-        return { ok: v?.equal === true && v.drift === false && v.suffixCells > 0, expected: 'hashLabels === hashCells === suffixCells', actual: v }
+        return { ok: v?.suffixCells > 0, expected: 'navCell > 0(哈希前缀变化不参与本包判定)', actual: v }
       },
     },
     {
@@ -1181,9 +1180,8 @@ export const L3_CHECKS = {
         {
         name: 'c5-pairs',
         eval: `(() => [...document.querySelectorAll('svg[data-navic]')].map((el) => {
-  const cell = el.closest('button.VOzbGW_navCell') ?? el.closest('button[class*="_navCell"]');
-  const labelEl = cell === null ? null : (cell.querySelector('.VOzbGW_navLabel') ?? cell.querySelector('span[class*="_navLabel"]'));
-  const label = labelEl === null ? null : labelEl.textContent.trim();
+  const cell = el.closest('button');
+  const label = cell === null ? null : (cell.lastElementChild?.textContent ?? '').trim();
   return { navic: el.dataset.navic, label, ok: label !== null && label !== '' && el.dataset.navic === label };
 }))()`,
       }],
@@ -1223,7 +1221,7 @@ export const L3_CHECKS = {
         name: 'c7-primary',
         eval: `(() => {
   const bad = [...document.querySelectorAll('svg[data-navic]')].filter((el) => {
-    const cell = el.closest('button.VOzbGW_navCell') ?? el.closest('button[class*="_navCell"]');
+    const cell = el.closest('button');
     return cell === null ? true : cell.querySelectorAll('svg')[0] !== el;
   }).map((el) => el.dataset.navic);
   return { inert1: document.querySelectorAll('[data-navic="1"]').length, notPrimary: bad, total: document.querySelectorAll('svg[data-navic]').length };
@@ -1242,7 +1240,7 @@ export const L3_CHECKS = {
         name: 'c9-css',
         eval: `(() => {
   const nodes = [...document.querySelectorAll('style[data-plugin="@mzzsfy/dsh-settings-nav-icons"]')];
-  const CSS = '@media (min-width:768px){.VOzbGW_navList{flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin}}';
+  const CSS = '@media (min-width:768px){[data-navic-list]{flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin}}';
   return { count: nodes.length, exact: nodes.length === 1 && nodes[0].textContent === CSS, text: nodes[0]?.textContent ?? null };
 })()`,
       }],
@@ -1257,7 +1255,7 @@ export const L3_CHECKS = {
       steps: [{
         name: 'c10-css',
         eval: `(() => {
-  const el = document.querySelector('.VOzbGW_navList') ?? document.querySelector('div[class*="navList"]') ?? document.querySelector('[class*="navList"]');
+  const el = document.querySelector('[data-navic-list]');
   if (el === null) return { found: false };
   const cs = getComputedStyle(el);
   return { found: true, overflowY: cs.overflowY, flexGrow: cs.flexGrow, flexBasis: cs.flexBasis, scrollbarWidth: cs.scrollbarWidth, wide: matchMedia('(min-width:768px)').matches };

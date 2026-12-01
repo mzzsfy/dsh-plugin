@@ -519,12 +519,13 @@ function HistoryDock({ session, inputActions }) {
   const inputActionsRef = React.useRef(inputActions)
   const rawItemsRef = React.useRef(null)
   const queryRef = React.useRef('')
-  // 历史浮层启停(设置开关):挂载拉取一次,停用即整体不渲染、键盘放行
-  const enabledRef = React.useRef(true)
-  const [historyEnabled, setHistoryEnabled] = useState(true)
-  // 输入框历史按钮启停(设置开关):false 仅隐藏按钮,快捷键与浮层不受影响
-  const buttonEnabledRef = React.useRef(true)
-  const [buttonEnabled, setButtonEnabled] = useState(true)
+  // 历史浮层启停(设置开关):挂载拉取一次,停用即整体不渲染、键盘放行。
+  // null 为未决:设置未读到之前按停用处理,注入时点后移到读取结果,避免先注入再移除
+  const enabledRef = React.useRef(null)
+  const [historyEnabled, setHistoryEnabled] = useState(null)
+  // 输入框历史按钮启停(设置开关):未决与停用都不注入按钮,快捷键与浮层不受影响
+  const buttonEnabledRef = React.useRef(null)
+  const [buttonEnabled, setButtonEnabled] = useState(null)
   sessionRef.current = session
   inputActionsRef.current = inputActions
   // 条件 return 之前同步:停用路径的扫描守卫也要看到最新值(与 SteerRecallDock 同构)
@@ -536,10 +537,21 @@ function HistoryDock({ session, inputActions }) {
         enabledRef.current = on
         setHistoryEnabled(on)
       })
-      .catch(() => {})
+      // 读取失败按启用兜底(与设置行同口径):首次注入延后到失败落定,不产生闪动
+      .catch(() => {
+        enabledRef.current = true
+        setHistoryEnabled(true)
+      })
     api(HISTORY_BUTTON_ENABLED_URL)
-      .then((payload) => setButtonEnabled(payload ? payload.enabled !== false : true))
-      .catch(() => {})
+      .then((payload) => {
+        const on = payload ? payload.enabled !== false : true
+        buttonEnabledRef.current = on
+        setButtonEnabled(on)
+      })
+      .catch(() => {
+        buttonEnabledRef.current = true
+        setButtonEnabled(true)
+      })
   }, [])
 
   function syncView(patch) {
@@ -979,7 +991,8 @@ function HistoryDock({ session, inputActions }) {
   // 设置开关停用时监听器直接放行(读 ref,开关值挂载拉取后即时反映)
   useEffect(() => {
     function onKeyDown(event) {
-      if (enabledRef.current === false) return
+      // 设置未决(读取中)不响应,与浮层/按钮同一口径:启用才生效
+      if (enabledRef.current !== true) return
       const view = viewRef.current
       if (event.isComposing) return
       if (!view.open) {
@@ -1086,9 +1099,9 @@ function HistoryDock({ session, inputActions }) {
   const toggleRef = React.useRef(() => {})
   toggleRef.current = toggleFromButton
 
-  // 输入框工具排按钮(设置开关):挂载后扫描官方工具排注入;官方工具排随布局
-  // 状态被 React 重建时经观察器补注,开关值异步到达(无 DOM 变更)经重扫对账。
-  // 启停读 ref(开关值挂载拉取后即时反映),停用/卸载按标记全量移除
+  // 输入框工具排按钮(设置开关):设置读到启用后扫描官方工具排注入(未决/停用一律
+  // 不注入,默认隐藏);官方工具排随布局状态被 React 重建时经观察器补注,开关值
+  // 异步到达(无 DOM 变更)经重扫对账。启停读 ref,停用/卸载按标记全量移除
   const buttonScanRef = React.useRef(null)
   useEffect(() => {
     let injectedButton = null
@@ -1097,7 +1110,9 @@ function HistoryDock({ session, inputActions }) {
       injectedButton = null
     }
     function sync() {
-      if (enabledRef.current === false || buttonEnabledRef.current === false) {
+      // 设置未决(null)与停用同处理:先不注入,读到启用才注入并补上,
+      // 避免默认先注入再按设置移除造成的页面打开闪动
+      if (enabledRef.current !== true || buttonEnabledRef.current !== true) {
         removeAll()
         return
       }

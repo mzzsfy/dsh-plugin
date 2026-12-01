@@ -16,9 +16,12 @@ async function getJson(ctx, url) {
     if (e instanceof StockError) throw e
     throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
   }
-  if (response.status === 401 || response.status === 403) throw new StockError('AUTH', '来源拒绝了该凭据', 401)
-  if (response.status === 429) throw new StockError('RATE_LIMIT', '来源限流', 429, { retryAfterMs: MINUTE_MS })
-  if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {})
+    if (response.status === 401 || response.status === 403) throw new StockError('AUTH', '来源拒绝了该凭据', 401)
+    if (response.status === 429) throw new StockError('RATE_LIMIT', '来源限流', 429, { retryAfterMs: MINUTE_MS })
+    throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  }
   return response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
 }
 export const finnhub = {

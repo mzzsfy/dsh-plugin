@@ -5,7 +5,7 @@
 
 import { readFileSync, realpathSync } from 'node:fs'
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -25,6 +25,7 @@ import {
 } from './core.mjs'
 import { createLayout, readSelectedVersion } from './managed-layout.mjs'
 import { performManagedUpgrade, validateCandidate } from './managed-upgrade.mjs'
+import { commitColdSelection, planColdSelection } from './cold-selection.mjs'
 import {
   clearSafeModeRecord,
   drainManagedStateWrites,
@@ -34,6 +35,8 @@ import {
   readManagedState,
   readSafeModeRecord,
   reconcileManagedState,
+  SAFE_MODE_FILE,
+  SAFE_MODE_MAX_ENTRIES,
   summarizePluginHealth,
   writeSafeModeRecord,
 } from './managed-state.mjs'
@@ -284,12 +287,14 @@ function maintenanceGate(prefix) {
 async function withProfileSwitchLock({ installAnchor, profileId }, commit) {
   // 与运行中的插件管理器从同一依赖位置解析写锁。
   let withFileLock
+  let writeFileAtomic
   try {
     const host = createRequire(installAnchor)
     const manager = createRequire(host.resolve('@deepseek-ai/dsh-plugin-manager'))
     const entry = manager.resolve('@deepseek-ai/dsh-atomic-write')
     const lockModule = await import(pathToFileURL(entry).href)
     withFileLock = lockModule.withFileLock
+    writeFileAtomic = lockModule.writeFileAtomic
     if (typeof withFileLock !== 'function') throw new Error('缺少 withFileLock')
   } catch (error) {
     throw new Error('无法加载运行宿主的 profile 写锁，已停止切槽', { cause: error })
@@ -300,7 +305,7 @@ async function withProfileSwitchLock({ installAnchor, profileId }, commit) {
     try {
       await lstat(record)
     } catch (error) {
-      if (error?.code === 'ENOENT') return commit()
+      if (error?.code === 'ENOENT') return commit(writeFileAtomic)
       throw new Error('无法核验包管理运行记录 .plugin-manager/run.json，已停止切槽', { cause: error })
     }
     throw new Error('存在遗留包管理运行记录 .plugin-manager/run.json，请先核验并处理遗留包管理任务，再重试升级')
@@ -330,7 +335,7 @@ export const Config = volatileWrap(z.object({
   channel: z.string().default(DEFAULT_CHANNEL).description('追踪通道:npm dist-tag 名(latest/next/alpha 等,以检查返回的通道列表为准)'),
   pollIntervalSec: z.number().default(DEFAULT_POLL_INTERVAL_SEC).description('轮询间隔秒数,仅正数启用周期检查'),
   registryBase: z.string().default(DEFAULT_REGISTRY_BASE).description('npm registry 基地址,官方源不可达时改为镜像地址'),
-  safeModeWhitelist: z.array(z.string()).default([]).description('保留的旧安全模式白名单，不参与当前升级'),
+  safeModeWhitelist: z.array(z.string()).default([]).description('安全模式升级时保留的第三方插件；不豁免兼容检查'),
 }))
 
 function volatileWrap(schema) {
@@ -449,6 +454,21 @@ function parseJsonBody(raw) {
 
 async function readJsonBody(req) {
   return parseJsonBody(await readBody(req))
+}
+
+function requestedSafeModeWhitelist(body, safeMode) {
+  if (!Object.hasOwn(body, 'safeModeWhitelist')) return undefined
+  const value = body.safeModeWhitelist
+  let error
+  if (!safeMode) {
+    error = 'safeModeWhitelist 仅用于冷安全模式升级'
+  } else if (!Array.isArray(value) || value.some(name => typeof name !== 'string' || !name || name !== name.trim())) {
+    error = 'safeModeWhitelist 必须是非空插件名组成的数组'
+  } else if (value.length > SAFE_MODE_WHITELIST_MAX) {
+    error = 'safeModeWhitelist 不能超过 ' + SAFE_MODE_WHITELIST_MAX + ' 个插件'
+  }
+  if (error) throw Object.assign(new Error(error), { status: 400 })
+  return value
 }
 
 // volatile ref 动态解包(get 协议,官方 plainOptions 同构);legacy 宿主 config 为普通对象原样透传。
@@ -785,6 +805,7 @@ export function apply(ctx, config, dependencies = {}) {
       registryBase: cfg.registryBase,
       safeModeWhitelist: cfg.safeModeWhitelist,
       upgradePluginsAvailable: false,
+      safeModeUpgradeAvailable: coldAvailable(),
       pluginUpgradeMode: 'disabled',
       tags: snapshot.tags,
       channelLatest: judged.channelLatest,
@@ -797,7 +818,10 @@ export function apply(ctx, config, dependencies = {}) {
       upgrade: upgradeView,
       lastUpgrade: visibleLast,
       health: visibleLast?.health ?? null,
-      safeMode: safeModeRecord ? { ...safeModeRecord, active: true } : { active: false },
+      safeMode: safeModeRecord ? {
+        active: true, kind: safeModeRecord.kind, targetVersion: safeModeRecord.targetVersion, disabled: safeModeRecord.disabled,
+        ...(safeModeRecord.kind === 'cold' ? { recoverable: isColdRecoverable(safeModeRecord, persistedState, profileId) } : {}),
+      } : { active: false },
       activeWork: collectActiveWork(ctx),
     }
   }
@@ -848,7 +872,7 @@ export function apply(ctx, config, dependencies = {}) {
 
   // 宿主退出调度唯一入口:手动重启(HTTP 入口)与升级落定(内部入口)共用,
   // 置双向互斥标记、留审计、延迟终止进程。调度窗口内升级被 409,手动重启幂等
-  function scheduleHostExit({ detail, delayMs }) {
+  function scheduleHostExit({ detail, delayMs, afterExit = () => {} }) {
     maintenance.restartScheduled = true
     maintenance.active = true
     audit('restart', 'triggered', detail + ' delayMs=' + delayMs)
@@ -859,7 +883,7 @@ export function apply(ctx, config, dependencies = {}) {
     // 直接终止进程让日志停在 turn/start,下次启动由 interruptedTurnClosers 补 interrupted 后续跑
     setTimeout(async () => {
       await drainManagedStateWrites()
-      exitHost(RESTART_EXIT_CODE)
+      try { exitHost(RESTART_EXIT_CODE) } finally { afterExit() }
     }, delayMs)
   }
 
@@ -870,8 +894,74 @@ export function apply(ctx, config, dependencies = {}) {
     }
   }
 
-  // 当前只允许受管宿主安装，不写活动 profile 的包资产。切换链接后等待实际启动和健康确认。
-  async function performManagedUpgradeFlow({ targetVersion, registryBase, autoRestart, profileId }) {
+  const coldAvailable = () => managedInstall.error === null && typeof ctx.get('pluginManager')?.listBundles === 'function'
+    && typeof ctx.get('hmr')?.runExclusive === 'function'
+    && typeof ctx.get('appReady')?.onReady === 'function'
+
+  async function coldPlan(layout, profileId, whitelistOverride, { preview = false } = {}) {
+    if (!layout || !profileId || !coldAvailable()) throw new Error('安全模式升级已关闭：当前宿主缺少冷切换能力')
+    try {
+      await lstat(join(layout.root, SAFE_MODE_FILE))
+      throw new Error('已有安全模式记录，请先处理后再升级')
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    if ((ctx.profileContext?.overlays?.length ?? 0) > 0 || process.argv.slice(2).some(arg => /^--(?:patch|from-default-profile)(?:=|$)/.test(arg))) {
+      throw new Error('冷安全模式不支持启动时额外叠加或重建 profile')
+    }
+    const nodeFlags = [...process.execArgv, ...(process.env.NODE_OPTIONS ?? '').trim().split(/\s+/).filter(Boolean)]
+    if (nodeFlags.some(flag => !/^--max[-_]old[-_]space[-_]size=\d+$/.test(flag)) || process.env.NODE_PATH) {
+      throw new Error('存在额外 Node 启动选项，无法核验冷启动模块解析')
+    }
+    const inventory = await ctx.get('pluginManager').listBundles()
+    const explicit = whitelistOverride !== undefined
+    const whitelist = whitelistOverride ?? readSettings(ctx, config).safeModeWhitelist
+    const plan = await planColdSelection(profileId, inventory, whitelist, { explicit })
+    const capacityError = plan.disabled.length > SAFE_MODE_MAX_ENTRIES ? '待禁用插件过多，超过安全模式记录容量' : null
+    if (capacityError && !preview) throw new Error(capacityError)
+    return { ...plan, whitelist: [...new Set(whitelist)].sort(), explicit, capacityError }
+  }
+
+  async function assertNoUnfinishedColdSelection(layout) {
+    if (!layout) return
+    try {
+      const record = JSON.parse(readFileSync(join(layout.root, SAFE_MODE_FILE), 'utf8'))
+      if (record?.kind === 'cold') throw new Error('存在未处理的冷安全模式记录，请先处理后再升级')
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+  }
+
+  const isColdRecoverable = (record, state, profileId) => record.kind === 'cold'
+    && state?.operationId === record.operationId && state.phase === 'healthy'
+    && state.targetVersion === record.targetVersion && state.targetPackage === record.targetPackage
+    && reconcileManagedState({ state, profileId, runningVersion, runningPackage: managedInstall.runningPackage ?? managedInstall.originalPackage, bootId: BOOT_ID })?.ok === true
+
+  const coldFingerprint = (profileId, targetVersion, plan) => createHash('sha256')
+    .update(JSON.stringify([profileId, targetVersion, plan.raw, plan.after, plan.disabled, plan.options, plan.explicit, plan.whitelist])).digest('hex')
+
+  const retainedIncompatibilities = (report, plan) => {
+    const disabled = new Set((plan?.disabled ?? []).map(row => row.name))
+    return (report.plugins ?? []).filter(row => row.status === 'block' && !disabled.has(row.name))
+  }
+
+  async function performManagedUpgradeFlow({ targetVersion, registryBase, autoRestart, profileId, safeMode, whitelistOverride, previewPlan }) {
+    const exitFence = Promise.withResolvers()
+    const withCommitLock = (commit) => {
+      if (!safeMode) return withProfileSwitchLock({ installAnchor, profileId }, commit)
+      const settled = Promise.withResolvers()
+      void withProfileSwitchLock({ installAnchor, profileId }, async (writeAtomic) => {
+        const run = async () => {
+          try { settled.resolve(await commit(writeAtomic)) } catch (error) { settled.reject(error) }
+          // 写锁和 HMR 队列都要覆盖退出前的等待窗口。
+          await exitFence.promise
+        }
+        const hmr = ctx.get('hmr')
+        if (typeof hmr?.runExclusive !== 'function') throw new Error('宿主 HMR 独占能力不可用，已停止切槽')
+        return hmr.runExclusive(run)
+      }).catch(settled.reject)
+      return settled.promise
+    }
     const startedAt = Date.now()
     const operationId = randomUUID()
     const last = {
@@ -904,9 +994,9 @@ export function apply(ctx, config, dependencies = {}) {
         previousVersion: runningVersion,
         profileId,
         validate: validateCandidate,
-        withSwitchLock: (commit) => withProfileSwitchLock({ installAnchor, profileId }, commit),
+        withSwitchLock: withCommitLock,
         assertCanSwitch: assertUpgradeCanProceed,
-        beforeSwitch: async ({ candidatePackage } = {}) => {
+        beforeSwitch: async ({ candidatePackage, writeAtomic } = {}) => {
           assertUpgradeCanProceed()
           let scan
           if (candidatePackage) {
@@ -926,9 +1016,39 @@ export function apply(ctx, config, dependencies = {}) {
           if (scan?.available === false) {
             audit('upgrade', 'plugin-rescan-unavailable', 'detail=' + singleLine(scan.reason))
           }
-          const incompatible = (scan?.plugins ?? []).filter((plugin) => plugin.status === 'block')
+          if (safeMode && (!scan?.available || typeof writeAtomic !== 'function')) {
+            throw new Error('无法核验候选版本的插件兼容性或原子写入能力')
+          }
+          if (!safeMode) await assertNoUnfinishedColdSelection(layout)
+          const plan = safeMode ? await coldPlan(layout, profileId, whitelistOverride) : null
+          const incompatible = retainedIncompatibilities(scan ?? {}, plan)
           if (incompatible.length > 0) {
             throw new Error('提交窗口发现插件与目标版本不兼容: ' + incompatible.map((plugin) => plugin.name).join(', '))
+          }
+          if (!plan) return
+          if (coldFingerprint(profileId, targetVersion, plan) !== coldFingerprint(profileId, targetVersion, previewPlan)) {
+            throw new Error('插件清单或安全模式保留项已变更，请重新预检')
+          }
+          const verifyComposition = dependencies.assertColdComposition ?? (await import('./cold-composition.mjs')).assertColdComposition
+          await verifyComposition({
+            candidatePackage, profileDir: profileId, home: ctx.profileContext?.home, overlays: [],
+            before: plan.before, after: plan.after, disabled: plan.disabled,
+          })
+          assertUpgradeCanProceed()
+          if (plan.disabled.length === 0) return commitColdSelection(plan, writeAtomic)
+          const record = { kind: 'cold', operationId, profileId, targetVersion, targetPackage: candidatePackage,
+            disabled: plan.disabled, before: plan.before, after: plan.after }
+          await writeSafeModeRecord(layout, record)
+          let undo
+          try {
+            undo = await commitColdSelection(plan, writeAtomic)
+          } catch (error) {
+            if (!error.indeterminate) await clearSafeModeRecord(layout)
+            throw error
+          }
+          return async () => {
+            await undo()
+            await clearSafeModeRecord(layout)
           }
         },
         onPhase: (state) => {
@@ -966,7 +1086,7 @@ export function apply(ctx, config, dependencies = {}) {
         audit('upgrade', 'switched-manual-restart', 'operationId=' + last.operationId + ' 自动重启已关闭,等待手动重启')
       } else {
         last.exitScheduled = true
-        scheduleHostExit({ detail: 'reason=managed-upgrade-switched operationId=' + last.operationId, delayMs: RESTART_DELAY_MS })
+        scheduleHostExit({ detail: 'reason=managed-upgrade-switched operationId=' + last.operationId, delayMs: RESTART_DELAY_MS, afterExit: exitFence.resolve })
       }
     } catch (error) {
       last.ok = false
@@ -978,13 +1098,14 @@ export function apply(ctx, config, dependencies = {}) {
       last.pending = false
       if (last.switched || error.requiresHostExit === true) {
         last.exitScheduled = true
-        scheduleHostExit({ detail: 'reason=post-switch-state-indeterminate operationId=' + (last.operationId ?? 'unknown'), delayMs: RESTART_DELAY_MS })
+        scheduleHostExit({ detail: 'reason=post-switch-state-indeterminate operationId=' + (last.operationId ?? 'unknown'), delayMs: RESTART_DELAY_MS, afterExit: exitFence.resolve })
       } else {
         maintenance.active = false
       }
       console.warn('[dsh-maintain] 受管升级失败: ' + singleLine(last.error))
       audit('upgrade', 'failed', 'phase=' + last.phase + ' error=' + singleLine(last.error))
     } finally {
+      if (!last.exitScheduled) exitFence.resolve()
       maintenance.upgrade = { running: false, last, profileId }
     }
   }
@@ -1261,14 +1382,16 @@ export function apply(ctx, config, dependencies = {}) {
           sendJson(res, 400, { error: 'safeMode 必须是布尔值或缺省' })
           return
         }
+        const whitelistOverride = requestedSafeModeWhitelist(requestBody, safeMode)
         const upgradePlugins = requestBody.upgradePlugins === undefined ? false : requestBody.upgradePlugins
         if (typeof upgradePlugins !== 'boolean') {
           sendJson(res, 400, { error: 'upgradePlugins 必须是布尔值或缺省' })
           return
         }
-        if (upgradePlugins || safeMode) {
-          audit('upgrade', 'rejected', 'reason=online-plugin-writes-disabled')
-          sendJson(res, 409, { error: ONLINE_UPGRADE_DISABLED })
+        if (upgradePlugins || (safeMode && (!coldAvailable() || !autoRestart))) {
+          audit('upgrade', 'rejected', 'reason=unsupported-upgrade-mode')
+          const error = upgradePlugins ? ONLINE_UPGRADE_DISABLED : autoRestart ? '当前宿主缺少冷安全模式能力' : '安全模式升级必须立即自动重启'
+          sendJson(res, 409, { error })
           return
         }
         if (maintenance.restoringPlugins) {
@@ -1321,6 +1444,7 @@ export function apply(ctx, config, dependencies = {}) {
         }
         let environment
         try {
+          if (!safeMode) await assertNoUnfinishedColdSelection(preflightLayout)
           environment = await runPreflightImpl({
             targetVersion,
             layout: preflightLayout,
@@ -1346,8 +1470,20 @@ export function apply(ctx, config, dependencies = {}) {
           })
           return
         }
+        await runningVersionReady
+        assertUpgradeAttached()
+        let previewPlan
+        if (safeMode) {
+          try {
+            previewPlan = await coldPlan(preflightLayout, profileId, whitelistOverride)
+          } catch (error) {
+            audit('upgrade', 'rejected', 'reason=preflight-error')
+            sendJson(res, 409, { error: '升级前检查失败: ' + (error?.message ?? String(error)) })
+            return
+          }
+        }
         // 与环境检查消费同一份报告，不能丢弃已知不兼容结果。
-        const incompatible = (environment.plugins ?? []).filter((plugin) => plugin.status === 'block')
+        const incompatible = retainedIncompatibilities(environment, previewPlan)
         if (incompatible.length > 0) {
           audit('upgrade', 'rejected', 'reason=plugin-incompatible count=' + incompatible.length)
           sendJson(res, 409, {
@@ -1356,12 +1492,15 @@ export function apply(ctx, config, dependencies = {}) {
           })
           return
         }
+        if (safeMode && requestBody.safeModeFingerprint !== coldFingerprint(profileId, targetVersion, previewPlan)) {
+          sendJson(res, 409, { error: '安全模式停用清单未确认或已变更，请重新预检' })
+          return
+        }
         // 编排先入内存门闩再取快照:响应快照必须呈现 running=true,并发请求才能被 409 挡住
-        await runningVersionReady
         assertUpgradeAttached()
         const rescueGuideWritten = await writeRescueGuide(ctx.profileContext?.home, suggestedRescueCommand)
         assertUpgradeAttached()
-        const flow = performManagedUpgradeFlow({ targetVersion, registryBase: readSettings(ctx, config).registryBase, autoRestart, profileId })
+        const flow = performManagedUpgradeFlow({ targetVersion, registryBase: readSettings(ctx, config).registryBase, autoRestart, profileId, safeMode, whitelistOverride, previewPlan })
         sendJson(res, 200, { ok: true, targetVersion, rescueGuideWritten, status: await currentStatus() })
         void flow
         } finally {
@@ -1425,6 +1564,12 @@ export function apply(ctx, config, dependencies = {}) {
         const rawBody = await readBody(req)
         const requestBody = rawBody ? parseJsonBody(rawBody) : {}
         const targetVersion = requestedTargetVersion(requestBody)
+        const { safeMode = false } = requestBody
+        if (typeof safeMode !== 'boolean') {
+          sendJson(res, 400, { error: 'safeMode 必须是布尔值或缺省' })
+          return
+        }
+        const whitelistOverride = requestedSafeModeWhitelist(requestBody, safeMode)
         let layout = null
         let layoutError = managedInstall.error
         if (layoutError === null) {
@@ -1448,10 +1593,45 @@ export function apply(ctx, config, dependencies = {}) {
           sendJson(res, 409, { error: '预检失败: ' + (error?.message ?? String(error)), checks: [] })
           return
         }
+        let plan
+        let reason = null
+        const profileId = await profileIdReady
+        try {
+          plan = await coldPlan(layout, profileId, whitelistOverride, { preview: true })
+          reason = plan.capacityError
+        } catch (error) {
+          if (error?.code === 'COLD_WHITELIST_UNSELECTABLE') {
+            sendJson(res, 409, { error: error.message, checks: [] })
+            return
+          }
+          reason = error.message
+        }
+        let normalBlock = null
+        try { await assertNoUnfinishedColdSelection(layout) } catch (error) { normalBlock = error.message }
+        const normalOk = report.ok === true && normalBlock === null
+        const checks = [...(report.checks ?? [])]
+        if (normalBlock !== null) checks.push({ id: 'cold-record', label: '安全模式记录', status: 'block', detail: normalBlock })
+        const retained = retainedIncompatibilities(report, plan)
+        if (plan && reason === null) {
+          if (report.pluginScanAvailable !== true) reason = '当前无法扫描插件兼容性'
+          else if (safeMode && retained.length > 0) reason = '保留项与目标版本不兼容: ' + retained.map(row => row.name).join(', ')
+        }
+        const okWithSafeMode = Boolean(plan && !plan.capacityError && report.pluginScanAvailable === true && report.environmentOk === true && retained.length === 0)
+        if (safeMode && plan) {
+          const i = checks.findIndex(check => check.id === 'plugins')
+          if (i !== -1) checks[i] = { ...checks[i], status: reason === null ? 'warn' : 'block', detail: reason ?? '安全模式将停用 ' + plan.disabled.length + ' 个第三方插件' }
+        }
+        if (safeMode && !plan && normalBlock === null) checks.push({ id: 'cold-plan', label: '冷启动选择', status: 'block', detail: reason })
+        const summary = Object.fromEntries(['pass', 'warn', 'block'].map(status => [status, checks.filter(check => check.status === status).length]))
         sendJson(res, 200, {
-          ...report,
-          okWithSafeMode: false,
-          safeMode: { available: false, reason: ONLINE_UPGRADE_DISABLED, candidates: [], protected: [] },
+          ...report, checks, summary,
+          ok: safeMode ? okWithSafeMode : normalOk,
+          ...(safeMode ? { normalOk } : {}),
+          okWithSafeMode,
+          safeMode: {
+            available: Boolean(plan), reason, candidates: plan?.disabled ?? [], options: plan?.options ?? [], protected: [],
+            ...(okWithSafeMode && safeMode ? { fingerprint: coldFingerprint(profileId, targetVersion, plan) } : {}),
+          },
         })
       }),
     },
@@ -1481,29 +1661,55 @@ export function apply(ctx, config, dependencies = {}) {
           sendJson(res, 409, { error: 'pluginManager.setBundleEnabled 不可用,无法恢复插件' })
           return
         }
+        const cold = record.kind === 'cold'
+        let targets = record.disabled
+        if (cold) {
+          if (typeof pluginManager.listBundles !== 'function') {
+            sendJson(res, 409, { error: '无法核验插件清单，已停止恢复' })
+            return
+          }
+          if (!isColdRecoverable(record, await readManagedState(layout), profileId)) {
+            sendJson(res, 409, { error: '冷安全模式尚未健康落地，不能恢复插件；请核对受管状态与启动清单' })
+            return
+          }
+          const body = await readJsonBody(req)
+          targets = record.disabled.filter((plugin) => plugin.name === body.name)
+          if (targets.length !== 1) {
+            sendJson(res, 400, { error: '请选择本次停用的一个插件' })
+            return
+          }
+        }
         const failures = []
+        const restoredNames = new Set()
         let restored = 0
-        for (const plugin of record.disabled) {
+        let requiresRestart = !cold
+        for (const plugin of targets) {
           try {
             const result = await pluginManager.setBundleEnabled(plugin.name, true)
-            if (result?.application !== 'overridden') {
-              assertBundleChange(result, '恢复插件 ' + plugin.name)
+            if (cold || result?.application !== 'overridden') assertBundleChange(result, '恢复插件 ' + plugin.name)
+            if (cold && !(await pluginManager.listBundles()).some(row => row.name === plugin.name && row.enabled === true)) {
+              throw new Error('恢复后的插件选择无法核验: ' + plugin.name)
             }
+            if (result?.application === 'restart-required') requiresRestart = true
+            restoredNames.add(plugin.name)
             restored += 1
           } catch (error) {
             failures.push({ name: plugin.name, error: error?.message ?? String(error) })
           }
         }
-        if (failures.length === 0) {
-          await clearSafeModeRecord(layout)
-          audit('safe-mode', 'restored', 'count=' + restored)
-        } else {
+        const remaining = record.disabled.filter((plugin) => !restoredNames.has(plugin.name))
+        if (restored > 0) {
           try {
-            await writeSafeModeRecord(layout, { ...record, disabled: record.disabled.filter((plugin) => failures.some((row) => row.name === plugin.name)) })
-          } catch {}
-          audit('safe-mode', 'restore-failed', 'count=' + failures.length)
+            if (remaining.length === 0) await clearSafeModeRecord(layout)
+            else await writeSafeModeRecord(layout, { ...record, disabled: remaining })
+          } catch (error) {
+            audit('safe-mode', 'restore-record-failed', 'count=' + restored + ' detail=' + singleLine(error?.message ?? error))
+            sendJson(res, 500, { error: '插件启用选择已保存，但未能更新恢复记录；请核对插件状态和安全模式记录', count: restored, requiresRestart })
+            return
+          }
         }
-        sendJson(res, 200, { restored: failures.length === 0, count: restored, failures, requiresRestart: true })
+        audit('safe-mode', failures.length > 0 ? 'restore-failed' : remaining.length > 0 ? 'restore-partial' : 'restored', 'count=' + restored + ' failed=' + failures.length)
+        sendJson(res, 200, { restored: failures.length === 0, count: restored, failures, requiresRestart })
         } finally {
           maintenance.restoringPlugins = false
         }

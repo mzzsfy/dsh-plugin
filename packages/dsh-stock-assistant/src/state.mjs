@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { domainSpec, initialControl, controlSchema, storedNormalizationCount } from './schemas.mjs'
 import { createMemoryCache } from './memory-cache.mjs'
-import { fail } from './market-model.mjs'
-const DAY = 24 * 60 * 60 * 1000
+import { fail, StockError } from './market-model.mjs'
+const DAY = 24 * 60 * 60 * 1000, RECEIPT_LIMIT = 256
 // 目录/日历条数很少, 给独立小池: 与 K 线共用一个淘汰池时会被几十节 K 线挤掉, 挤掉后又要重新拉目录
 // 分时当日缓存也走独立池: 它按天增长(每只票一条), 混进 K 线池会把 K 线挤掉
 const CATALOG_CACHE_LIMIT = 64, KLINE_CACHE_LIMIT = 512, TREND_CACHE_LIMIT = 128
@@ -35,18 +35,63 @@ export async function openState(storageDomain, changed = () => {}, now = Date.no
     if (version !== snapshotVersion) { snapshot = deepFreeze(structuredClone(root)); snapshotVersion = version }
     return snapshot
   }
+  const recorded = id => table.get('root').operations.find(o => o.id === id && now() - o.at < DAY)
+  // 控制写的提交记录与数据同事务；凭据跨宿主存储，不能把插件台账当作其提交证明。
+  const pending = new Map(), recent = new Map(), receiptKey = randomBytes(32)
+  const publicResult = result => result.ref !== undefined ? { ref: result.ref, present: result.present } : { revision: result.revision, unchanged: result.unchanged }
+  const receipt = id => {
+    const committed = recorded(id)
+    if (committed) return { status: 'committed', result: publicResult(committed.result) }
+    if (pending.has(id)) return { status: 'pending' }
+    const last = recent.get(id)
+    return last && now() - last.at < DAY ? last.outcome : { status: 'unknown' }
+  }
   return {
     get: () => current(),
+    operation: operationId => ({ operationId, ...structuredClone(receipt(operationId)) }),
+    async accept(operation, run) {
+      if (stopped) fail('STOPPED', '股票工具已停止', 503)
+      const { operationId: id, action, payload } = operation
+      const hash = action === 'credential' ? createHmac('sha256', receiptKey).update(JSON.stringify(payload)).digest('hex') : digest({ action, payload })
+      const committed = recorded(id), prior = pending.get(id) || recent.get(id)
+      if (committed || prior && (pending.has(id) || now() - prior.at < DAY)) {
+        if ((committed || prior).hash !== hash) fail('OPERATION_REUSED', '操作标识已用于其他请求', 409)
+        if (committed) return structuredClone(committed.result)
+        if (prior.job) return prior.job
+        if (prior.error) throw prior.error
+        return structuredClone(prior.outcome.result)
+      }
+      const task = Promise.withResolvers()
+      const job = task.promise.then(result => {
+        if (!recorded(id)) remember({ outcome: { status: 'committed', result: publicResult(result) } })
+        return result
+      }, cause => {
+        // 提交后的通知失败不撤销提交；所有并发重试与首个调用共享最终裁决。
+        const stored = recorded(id)
+        if (stored) return structuredClone(stored.result)
+        const error = cause instanceof StockError ? cause : new StockError('INVALID_REQUEST', '股票工具写入失败', cause?.name === 'ZodError' ? 400 : 500)
+        remember({ error, outcome: { status: error.code === 'CREDENTIAL_OUTCOME_UNKNOWN' ? 'unknown' : 'failed', error: { code: error.code, message: error.message } } })
+        throw error
+      }).finally(() => pending.delete(id))
+      function remember(entry) {
+        recent.set(id, { ...entry, hash, at: now() })
+        if (recent.size > RECEIPT_LIMIT) recent.delete(recent.keys().next().value)
+      }
+      pending.set(id, { hash, job })
+      try { task.resolve(run()) } catch (cause) { task.reject(cause) }
+      return job
+    },
+    drain: () => Promise.allSettled([...pending.values()].map(item => item.job)),
     cache, klineCache, trendCache,
     replay(operation) {
-      const prior = table.get('root').operations.find(o => o.id === operation.operationId && now() - o.at < DAY)
+      const prior = recorded(operation.operationId)
       if (!prior) return null
       if (prior.hash !== digest({ action: operation.action, payload: operation.payload })) fail('OPERATION_REUSED', '操作标识已用于其他请求', 409)
       return structuredClone(prior.result)
     },
     mutate(operation, transform) {
+      if (stopped) return Promise.reject(new StockError('STOPPED', '股票工具已停止', 503))
       const run = async () => {
-        if (stopped) fail('STOPPED', '股票工具已停止', 503)
         const current = table.get('root'), hash = digest({ action: operation.action, payload: operation.payload })
         const existing = current.operations.find(o => o.id === operation.operationId && now() - o.at < DAY)
         if (existing) {
@@ -59,7 +104,7 @@ export async function openState(storageDomain, changed = () => {}, now = Date.no
         next.revision = current.revision + 1
         const result = { revision: next.revision, unchanged: false, ...(next.operationResult || {}) }
         delete next.operationResult
-        next.operations = [...current.operations.filter(o => now() - o.at < DAY), { id: operation.operationId, hash, at: now(), result, action: operation.action }].slice(-256)
+        next.operations = [...current.operations.filter(o => now() - o.at < DAY), { id: operation.operationId, hash, at: now(), result, action: operation.action }].slice(-RECEIPT_LIMIT)
         try { controlSchema.parse(next) } catch (e) { fail('INVARIANT_VIOLATION', '写入结果违反内部不变式', 500, { cause: e }) }
         try {
           await table.update('root', stored => {

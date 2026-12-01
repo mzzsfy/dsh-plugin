@@ -4,7 +4,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createApplication } from '../src/application.mjs'
 import { makeSecurity, StockError } from '../src/market-model.mjs'
 import { initialControl } from '../src/schemas.mjs'
-import { memoryStorage, operation, provider, route } from './helpers.mjs'
+import { memoryStorage, operation, provider, route, syncCatalog, waitForCatalog } from './helpers.mjs'
 
 const market = 'XSHG'
 const security = makeSecurity(market, '600519', '贵州茅台')
@@ -267,7 +267,7 @@ for (const stale of [false, true]) {
       },
       async fetch() { calls.push('catalog'); refreshing.resolve(); return pending.promise },
     })
-    if (stale) { await app.sync({ market, expectedRoutingRevision: 0 }); advance(25 * 60 * MINUTE) }
+    if (stale) { await syncCatalog(app, market); advance(25 * 60 * MINUTE) }
     usesNetwork = true
     try {
       const result = await app.browse({ market, offset: 0, limit: 50 })
@@ -290,7 +290,7 @@ test('关闭浏览时取消已就绪首页的可选指数请求', { timeout: 200
       async catalog() { return { items: [security], complete: true } },
     },
   })
-  await app.sync({ market, expectedRoutingRevision: 0 })
+  await syncCatalog(app, market)
   const caller = new AbortController()
   const page = app.browse({ market, offset: 0, limit: 50 }, caller.signal)
   page.catch(() => {})
@@ -313,7 +313,7 @@ test('等待首页指数期间换配置，旧目录不能用新路由版本返�
       async catalog() { return { items: [security], complete: true } },
     },
   })
-  await app.sync({ market, expectedRoutingRevision: 0 })
+  await syncCatalog(app, market)
   const page = app.browse({ market, offset: 0, limit: 50 })
   page.catch(() => {})
   try {
@@ -333,26 +333,32 @@ test('浏览翻页不启动装饰指数请求', { timeout: 2000 }, async t => {
       async catalog() { return { items: [security], complete: true } },
     },
   })
-  await app.sync({ market, expectedRoutingRevision: 0 })
+  await syncCatalog(app, market)
   const result = await app.browse({ market, offset: 50, limit: 50 })
   assert.equal(result.total, 1)
   assert.equal(quotes, 0)
 })
 
-test('手动同步把关闭信号传给正在执行的目录来源', { timeout: 2000 }, async t => {
+test('手动同步立即受理、并发复用，断开后任务仍可完成', { timeout: 2000 }, async t => {
   const entered = Promise.withResolvers(), pending = Promise.withResolvers()
-  let catalogSignal
+  let catalogSignal, calls = 0
   const { app } = await setup(t, {
     routes: [route('primary', market, 'catalog')],
-    methods: { async catalog(_request, { signal }) { catalogSignal = signal; entered.resolve(); return pending.promise } },
+    methods: { async catalog(_request, { signal }) { calls++; catalogSignal = signal; entered.resolve(); return pending.promise } },
   })
-  const caller = new AbortController()
-  const sync = app.sync({ market, expectedRoutingRevision: 0 }, caller.signal)
+  const caller = new AbortController(), input = { market, expectedRoutingRevision: 0 }
+  let receipts
+  const sync = Promise.resolve(app.sync(input, caller.signal)).then(result => { receipts = result })
   sync.catch(() => {})
   try {
     await entered.promise
-    caller.abort()
     await nextTurn()
-    assert.equal(catalogSignal.aborted, true)
+    assert.deepEqual(receipts, [{ capability: 'catalog', ok: true, pending: true }])
+    assert.deepEqual(await app.sync(input), receipts)
+    caller.abort()
+    assert.equal(catalogSignal.aborted, false)
+    assert.equal(calls, 1)
+    pending.resolve({ items: [security], complete: true })
+    await waitForCatalog(app, market, record => record.complete && !record.syncing)
   } finally { pending.resolve({ items: [], complete: true }); await sync.catch(() => {}) }
 })

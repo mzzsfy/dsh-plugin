@@ -341,6 +341,10 @@ test('三个公开适配器合同完整且网络错误归NETWORK', async () => {
     assert.throws(() => registry.validate({ adapterId: adapter.descriptor.adapterId }, { capability: 'calendar', market: 'XSHG', instrument: 'equity' }), e => e.code === 'UNSUPPORTED_CAPABILITY')
   }
   assert.doesNotThrow(() => registry.validate({ adapterId: 'sina' }, { capability: 'catalog', market: 'XSHE', instrument: 'equity' }))
+  // 能力级市场: 新浪目录只覆盖沪深, 港股目录不许被配到它头上(否则运行期才炸)
+  assert.throws(() => registry.validate({ adapterId: 'sina' }, { capability: 'catalog', market: 'XHKG', instrument: 'equity' }), e => e.code === 'UNSUPPORTED_CAPABILITY')
+  assert.doesNotThrow(() => registry.validate({ adapterId: 'sina' }, { capability: 'quotes', market: 'XHKG', instrument: 'equity' }), '行情仍覆盖港股')
+  await assert.rejects(sina.catalog({ market: 'XHKG', providerInstanceId: 'sina' }, { now: () => 0, signal: new AbortController().signal, fetch: async () => ({}) }), e => e.code === 'UNSUPPORTED_CAPABILITY')
   const emRegistry = createRegistry([eastmoney])
   assert.doesNotThrow(() => emRegistry.validate({ adapterId: 'eastmoney' }, { capability: 'quotes', market: 'XSHG', instrument: 'equity' }))
   assert.doesNotThrow(() => emRegistry.validate({ adapterId: 'eastmoney' }, { capability: 'catalog', market: 'XSHE', instrument: 'equity' }))

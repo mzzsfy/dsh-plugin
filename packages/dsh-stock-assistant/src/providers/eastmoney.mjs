@@ -106,10 +106,17 @@ async function getJson(ctx, url) {
   } catch (e) {
     if (ctx.signal.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
     if (e instanceof StockError) throw e
+    const cause = String(e.cause?.code || '')
+    if (/UND_ERR_SOCKET|UND_ERR_CLOSED|ECONNRESET|EPIPE/.test(cause)) throw new StockError('NETWORK', '与行情来源的连接已断开', 502)
     throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
   }
-  if (await challenged(response)) throw new StockError('CHALLENGE', '东财要求人机验证：用浏览器打开 www.eastmoney.com 完成验证后自动恢复', 502)
-  if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  // 只对正常响应及访问被拒的响应嗅探验证页，普通 HTTP 错误不读取正文。
+  const challenge = (response.ok || response.status === 403 || response.status == null) && await challenged(response)
+  if (challenge || !response.ok) {
+    response.body?.cancel().catch(() => {})
+    if (challenge) throw new StockError('CHALLENGE', '东财要求人机验证：用浏览器打开 www.eastmoney.com 完成验证后自动恢复', 502)
+    throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  }
   const body = await response.json().catch(() => { throw new StockError('BAD_PAYLOAD', '来源响应不是JSON', 502) })
   validateStatus(body)
   return body
@@ -187,15 +194,23 @@ export const eastmoney = {
   },
   async catalog(request, ctx) {
     const items = [], seen = new Set()
-    const PAGE_SIZE = 100, MAX_PAGES = 50
+    // 页数上限按真实市场容量给足: 沪深 A 股已过 5000 只, 50 页×100 永远拼不完整, 只会每次重打 50 页再失败
+    const PAGE_SIZE = 100, MAX_PAGES = 80
+    const PAGE_GAP = 1000
+    // 游标只计入已验证并接受的页。
+    const single = request.cursor != null
     // 探针只拉一页: executor 单请求 8 秒预算内完成, 全量翻页是同步通道的职责
-    const pages = request.probe ? 1 : MAX_PAGES
-    let complete = false, total, hasDrift = false
-    for (let page = 1; page <= pages; page++) {
-      if (page > 1) await ctx.pauseForNextPage(0)
+    const pages = single || request.probe ? 1 : MAX_PAGES
+    const first = single ? Math.max(1, Number(request.cursor) + 1) : 1
+    let complete = false, total, hasDrift = false, dropped = false
+    for (let page = first; page < first + pages; page++) {
+      if (page > first) await ctx.pauseForNextPage(PAGE_GAP)
       const url = `${endpointOf(ctx, 'list')}?pn=${page}&pz=${PAGE_SIZE}&po=1&np=1&fltt=2&invt=2&fid=f12&fs=${LIST_FS[request.market]}&fields=f12,f13,f14`
       const body = await getJson(ctx, url)
-      if (body.data === null) break
+      if (body.data === null) {
+        if (single) throw new StockError('INCOMPLETE_CATALOG', '来源缺少本页目录', 502)
+        break
+      }
       if (!isCount(body.data?.total)) throw new StockError('BAD_PAYLOAD', '目录总数异常', 502)
       const reportedTotal = Number(body.data.total)
       const diff = reportedTotal === 0 && body.data.diff === null ? [] : readDiff(body.data, '目录')
@@ -203,16 +218,21 @@ export const eastmoney = {
       total = Math.max(total ?? reportedTotal, reportedTotal)
       for (const row of diff) {
         const exchange = EXCHANGE_BY_PREFIX[row?.f13]
-        if (exchange !== request.market || typeof row.f12 !== 'string' || !MARKET_META[request.market].codePattern.test(row.f12) || typeof row.f14 !== 'string' || !row.f14.trim()) continue
+        if (exchange !== request.market || typeof row.f12 !== 'string' || !MARKET_META[request.market].codePattern.test(row.f12) || typeof row.f14 !== 'string' || !row.f14.trim()) { dropped = true; continue }
         const id = securityId(exchange, row.f12)
-        if (seen.has(id)) throw new StockError('BAD_PAYLOAD', '目录身份冲突', 502)
+        if (seen.has(id)) throw new StockError(single ? 'INCOMPLETE_CATALOG' : 'BAD_PAYLOAD', '目录身份冲突', 502)
         seen.add(id)
         items.push(makeSecurity(exchange, row.f12, row.f14, { cnspell: '', catalogSource: request.providerInstanceId }))
       }
-      if (items.length === total && !hasDrift) complete = true
+      if (single) {
+        const remaining = total - (page - 1) * PAGE_SIZE
+        const valid = !dropped && (remaining > 0 || page === 1 && total === 0) && diff.length === Math.min(PAGE_SIZE, remaining)
+        return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], total, valid, complete: valid && remaining <= PAGE_SIZE }
+      }
+      complete = items.length === total && !hasDrift && !dropped
       if (items.length >= total || diff.length === 0) break
     }
-    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], complete }
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], complete, total }
   },
   async search(request, ctx) {
     // 不限市场时扩大候选量: 单次响应要覆盖调用方负责的多个市场

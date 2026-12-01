@@ -256,7 +256,6 @@ function createHarness() {
     __ModuleLoader__: { load: (definition) => { holder.definition = definition } },
     addEventListener() {},
     removeEventListener() {},
-    confirm: () => true,
     setInterval: () => 0,
     clearInterval: () => {},
   }

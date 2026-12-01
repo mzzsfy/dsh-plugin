@@ -1,4 +1,4 @@
-// 常驻摘要宿主侧口径:三档一次读、桶起点计价、无规则零费用、预算状态复用花费读数。
+// 常驻摘要宿主侧口径:三档一次读、桶起点计价、未定价与免费分开、预算状态复用花费读数。
 // Given/When/Then 场景内嵌于用例描述;假 store 记录 rangeRows 次数,假 pricing 供应规则。
 
 import { test } from 'node:test'
@@ -134,6 +134,72 @@ test('Given 三档用量与条件价 When buildSummary Then 今日/本周期按�
   assertClose(summary.spark.slice(1, 23).reduce((sum, point) => sum + point.cost, 0), 0)
 })
 
+for (const [from, to, todayCost, cycleCost, action] of [
+  ['09:00', '18:00', 10, 20, 'block'],
+  ['00:00', '08:00', null, 10, 'none'],
+]) {
+  test(`Given 仅 ${from}–${to} 条件价 When 下午消费 Then 摘要与预算按小时计价，历史无小时按日回退`, async () => {
+    const row = (bucket, millions, requests = 1) => ({
+      bucket, model: 'p/m', inputTokens: millions * TOKENS_PER_MILLION, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, requests,
+    })
+    const store = makeStore({
+      D: [row(TODAY, 1, 4), row('2026-11-10', 1), row(MONTH_START, 1)],
+      H: [row(SPARK_LAST, 1), row('2026-11-10T14', 1), row(`${MONTH_START}T08`, 0)],
+    })
+    const rules = [{ ...RULES[0], conditions: [{ kind: 'dailyWindow', from, to }] }]
+    const budget = { config: () => ({ ...budgetConfig(), daily: { limit: 5, action: 'block' } }) }
+    const deps = makeDeps(store, { rules, budget })
+    const summary = await buildSummary(deps)
+    assert.deepEqual(summary.today, { cost: todayCost, tokens: TOKENS_PER_MILLION, requests: 4 })
+    assert.equal(summary.cycle.cost, cycleCost)
+    assert.equal(summary.cycle.requests, 6)
+    assert.equal(summary.spark.at(-1).cost, todayCost)
+    assert.deepEqual(store.calls.rangeRows.map(({ g }) => g), ['D', 'H', 'M'])
+    const expectedSpent = { daily: todayCost ?? 0, monthly: cycleCost }
+    assert.deepEqual(await readSpent(deps), expectedSpent)
+    const status = await buildBudgetStatus(deps)
+    assert.equal(status.budgets[0].spent, expectedSpent.daily)
+    assert.equal(status.action, action)
+    assert.deepEqual(store.calls.rangeRows.slice(3).map(({ g }) => g), ['D', 'H', 'D', 'H', 'M'])
+  })
+}
+
+test('Given 日内价模型尚有小时明细而同日固定价模型仅余日桶 When 核算 Then 摘要与护栏仍计固定花费', async () => {
+  const day = { ...HOUR_ROWS[1], bucket: TODAY }
+  const store = makeStore({ D: [day, { ...day, model: 'q/m' }], H: [HOUR_ROWS[1]] })
+  const rules = [{ ...RULES[0], conditions: [{ kind: 'dailyWindow', from: '09:00', to: '18:00' }] }, RULES[2]]
+  const deps = makeDeps(store, { rules })
+  assert.equal((await buildSummary(deps)).today.cost, 11)
+  assert.deepEqual(await readSpent(deps), { daily: 11, monthly: 11 })
+})
+
+test('Given 历史日仅有损坏的小时键 When 计价 Then 回退有效日桶', async () => {
+  const day = '2026-11-10'
+  const store = makeStore({ D: [{ ...DAILY_ROWS[0], bucket: day }], H: [{ ...HOUR_ROWS[1], bucket: `${day}T99` }] })
+  const rules = [{ ...RULES[0], conditions: [{ kind: 'dailyWindow', from: '00:00', to: '08:00' }] }]
+  const summary = await buildSummary(makeDeps(store, { rules }))
+  assert.equal(summary.cycle.cost, 0.022)
+})
+
+test('Given 只有未命中日内价的小时行 When 汇总 Then 保留未知费用，计数仍取日档', async () => {
+  const store = makeStore({ H: [HOUR_ROWS[1]] })
+  const rules = [{ ...RULES[0], conditions: [{ kind: 'dailyWindow', from: '00:00', to: '08:00' }] }]
+  const summary = await buildSummary(makeDeps(store, { rules }))
+  assert.deepEqual(summary.today, { cost: null, tokens: 0, requests: 0 })
+  assert.equal(summary.cycle.cost, null)
+})
+
+test('Given 周期从今天开始且有日内价 When 汇总 Then 昨天的小时仅进入趋势', async () => {
+  const deps = {
+    ...makeDeps(makeStore(allRows()), { rules: [{ ...RULES[0], conditions: [{ kind: 'dailyWindow', from: '09:00', to: '18:00' }] }] }),
+    cycleConfig: () => ({ kind: 'rolling', days: 1 }),
+  }
+  const summary = await buildSummary(deps)
+  assert.equal(summary.spark[0].cost, 5)
+  assert.equal(summary.cycle.cost, 10)
+  assert.equal(summary.today.cost, 10)
+})
+
 test('Given 一次摘要 When 统计 store 读 Then 仅日/时/分各一次且查询前先落 pending', async () => {
   const store = makeStore(allRows())
   await buildSummary(makeDeps(store))
@@ -147,18 +213,44 @@ test('Given 一次摘要 When 统计 store 读 Then 仅日/时/分各一次且�
   assert.equal(store.calls.sessionRangeRows, 0)
 })
 
-test('Given 未配置定价规则 When buildSummary Then 货币为 null、费用全 0 而用量照计', async () => {
-  const store = makeStore(allRows())
-  const summary = await buildSummary(makeDeps(store, { rules: [] }))
-  assert.equal(summary.currency, null)
+for (const [label, rules, currency] of [
+  ['空表', [], null],
+  ['仅其他模型有价', [{ ...RULES[0], model: 'other/model' }], CURRENCY],
+]) {
+  test(`Given ${label} When buildSummary Then 有用量的窗口费用未知，token 与请求照计`, async () => {
+    const summary = await buildSummary(makeDeps(makeStore(allRows()), { rules }))
+    assert.equal(summary.currency, currency)
+    assert.equal(summary.today.cost, null)
+    assert.equal(summary.cycle.cost, null)
+    assert.equal(summary.today.tokens, TODAY_TOKENS)
+    assert.equal(summary.today.requests, TODAY_REQUESTS)
+    assert.equal(summary.cycle.tokens, MONTH_TOKENS)
+    assert.equal(summary.ratePerHour, null)
+    assert.equal(summary.tokensPerHour, TOKENS_PER_MILLION)
+    assert.equal(summary.spark.at(0).cost, null)
+    assert.equal(summary.spark.at(-1).cost, null)
+    assert.equal(summary.spark[1].cost, 0, '无用量小时没有支出')
+    assertClose(summary.cacheHit, TODAY_CACHE_HIT)
+  })
+}
+
+test('Given 显式免费与未匹配行混合 When buildSummary Then 已定价的小计与速率保留数值零', async () => {
+  const rules = [{ model: 'p/m', currency: CURRENCY, price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, conditions: [] }]
+  const summary = await buildSummary(makeDeps(makeStore(allRows()), { rules }))
   assert.equal(summary.today.cost, 0)
   assert.equal(summary.cycle.cost, 0)
-  assert.equal(summary.today.tokens, TODAY_TOKENS)
-  assert.equal(summary.cycle.tokens, MONTH_TOKENS)
   assert.equal(summary.ratePerHour, 0)
-  assert.equal(summary.spark.length, 24)
-  assert.equal(summary.spark.reduce((sum, point) => sum + point.cost, 0), 0)
-  assertClose(summary.cacheHit, TODAY_CACHE_HIT)
+  assert.equal(summary.spark.at(-1).cost, 0)
+})
+
+test('Given 全量用量未定价 When 读取预算 Then 已计价支出和速率仍按零评估', async () => {
+  const deps = makeDeps(makeStore(allRows()), { rules: [], budget: { config: budgetConfig } })
+  assert.deepEqual(await readSpent(deps), { daily: 0, monthly: 0 })
+  const status = await buildBudgetStatus(deps)
+  assert.equal(status.budgets[0].spent, 0)
+  assert.equal(status.ratePerHour, 0)
+  assert.equal(status.action, 'none')
+  assert.equal(status.eta, null)
 })
 
 test('Given store 无 flushNow When buildSummary Then 跳过落盘直接读', async () => {

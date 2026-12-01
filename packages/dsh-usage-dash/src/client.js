@@ -278,7 +278,7 @@ const WHATIF_MESSAGES_ZH = {
   'whatif.description': '假设换个模型、提高缓存命中、把用量挪到低价时段,按当前定价重新算一遍要花多少钱。只算不改配置',
   'whatif.suggestionCount': '{n} 条建议',
   'whatif.noPricing': '先配置定价规则',
-  'whatif.noPricingHint': '省钱沙盘需要定价规则才能估算金额,请先在上方定价规则中配置模型价格。',
+  'whatif.noPricingHint': '先在上方「模型定价」添加模型价格，再查看估算费用。',
   'whatif.days': '统计范围',
   'whatif.days.30': '30 天',
   'whatif.days.90': '90 天',
@@ -442,8 +442,8 @@ const HUD_MESSAGES_ZH = {
   hudTipLimitScope: '{scope}口径:已用金额 / 该档限额,进度条按占比填充',
   hudTipRemaining: '剩余可用',
   hudTipEta: '按当前速率可再用',
-  hudTipExplain: '费用 = 每次请求的 tokens 乘以定价规则里的单价,是估算值;速率取最近三个完整 10 分钟桶折算。额度就是护栏卡里填的限额,用完之后的动作(提示 / 降级 / 拦截)由该卡决定。读数最多每 30 秒刷新一次。',
-  hudTipNoPricing: '还没配定价规则,所以只能显示 token 用量。到设置页「使用统计 → 定价规则」填上单价就能看到金额。',
+  hudTipExplain: '费用和预算只累计已定价的用量；未定价的模型仍计入 token。速率按最近三个完整的 10 分钟时段估算。',
+  hudTipNoPricing: '当前只统计 token。在「使用统计 → 模型定价」添加模型价格即可估算费用。',
 }
 const WHATIF_MESSAGES_EN = {
   'whatif.title': 'Savings sandbox',
@@ -585,7 +585,7 @@ const HUD_MESSAGES_EN = {
   hudEtaNone: 'not yet',
   hudSparkTitle: 'Spend, last 24 hours',
   hudDisplayTitle: 'Display',
-  hudSparkEmpty: 'No spend in the last 24 hours',
+  hudSparkEmpty: 'No estimated spend to chart in the last 24 hours',
   hudActionWarn: 'Near limit',
   hudActionDegrade: 'Degraded',
   hudActionBlock: 'Blocked',
@@ -614,8 +614,8 @@ const HUD_MESSAGES_EN = {
   hudTipLimitScope: '{scope} scope: spent / limit, the bar fills by ratio',
   hudTipRemaining: 'Remaining',
   hudTipEta: 'Lasts about',
-  hudTipExplain: 'Cost = tokens per request times the unit prices in your pricing rules, so it is an estimate. The rate projects the last three complete 10-minute buckets to an hourly figure. The budget is the limit you filled in the guard card; what happens past it (warn / degrade / block) is up to that card. The readout refreshes at most every 30 seconds.',
-  hudTipNoPricing: 'No pricing rules yet, so only token counts are shown. Add unit prices under Settings → Usage → Pricing rules to see money.',
+  hudTipExplain: 'Estimated spend and budget usage include only priced usage. Token counts also include unpriced models. The hourly rate uses the last three complete 10-minute intervals.',
+  hudTipNoPricing: 'Only token counts are shown. Add a price under Settings → Usage → Model pricing to estimate spend.',
 }
 const WHATIF_CSS = `
 .ud-whatif-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
@@ -958,6 +958,16 @@ const MESSAGES_ZH = {
   turnCostTitle: '单轮用量按当前费率估算',
   turnTokensUnreported: '该提供商未上报此桶',
   pricing: '定价规则',
+  'pricing.addExact': '添加模型',
+  'pricing.editExact': '编辑模型价格',
+  'pricing.deleteExact': '删除模型价格',
+  'pricing.pickModel': '平台/型号，如 openai/gpt-*。每段最多一个 *，匹配零个或多个字符。',
+  'pricing.enterModel': '请选择或输入具体模型，例如平台/型号。',
+  'pricing.modelExists': '这个模型已配置价格，请直接编辑它。',
+  'pricing.cacheHint': '缓存读写价格留空时按输入单价估算，免费请填 0。',
+  'pricing.ratePair': '输入 {input}　输出 {output}',
+  'pricing.timedOnly': '仅按时段计价',
+  'pricing.addBase': '添加默认价',
   pricingUnavailable: '定价规则不可用',
   'pricing.retry': '重新加载定价',
   'pricing.reset': '清空定价',
@@ -969,8 +979,14 @@ const MESSAGES_ZH = {
   'pricing.tabRules': '规则视图',
   'pricing.editRule': '编辑规则',
   'pricing.createRule': '新增规则',
-  'pricing.backToList': '返回规则列表',
+  'pricing.done': '完成',
   'pricing.cancel': '取消',
+  'pricing.pending': '等待自动保存',
+  'pricing.saving': '正在保存…',
+  'pricing.saved': '已保存',
+  'pricing.saveFailed': '保存失败',
+  'pricing.retrySave': '重试保存',
+  'pricing.discardUnsaved': '丢弃本次未保存的规则',
   'pricing.now': '此刻',
   'pricing.snapshot': '所选快照',
   'pricing.localSnapshot': '估算时点（{zone}）',
@@ -980,6 +996,8 @@ const MESSAGES_ZH = {
   'pricing.loading': '正在加载定价规则…',
   'pricing.backNow': '回到此刻',
   'pricing.search': '搜索平台或型号',
+  'pricing.searchRules': '搜索规则',
+  'pricing.noRuleResults': '没有匹配的规则。',
   'pricing.noObserved': '当前统计范围内暂无已观察到的模型。',
   'pricing.noSearchResults': '暂无匹配的已观察模型。',
   'pricing.previousModels': '上一页型号',
@@ -1006,8 +1024,6 @@ const MESSAGES_ZH = {
   'pricing.conditionsHint': '所有条件均满足时生效',
   'pricing.showOthers': '显示其他 {n} 条规则',
   'pricing.hideOthers': '收起其他规则',
-  'pricing.withStar': '通配规则',
-  'pricing.withoutStar': '精确规则',
   'pricing.globalFallback': '全局默认价',
   'pricing.conflict': '同优先级冲突',
   'pricing.billing': '计费 {n}',
@@ -1021,11 +1037,14 @@ const MESSAGES_ZH = {
   'pricing.tree': '看规则树',
   'pricing.jump': '跳到模型',
   'pricing.close': '关闭',
-  'pricing.fallbackRequired': '填写无条件的全局默认价（*/*）后再保存。',
-  'pricing.disable': '停用定价',
-  'pricing.disableHint': '停用将清空全部规则，定价不再生效',
-  'pricing.confirmDisable': '确认清空定价草稿',
-  'pricing.invalidResponse': '保存失败，定价响应无效。',
+  'pricing.editBaseOnly': '此处只修改默认价，时段价保持原样。',
+  'pricing.confirmDeleteLayers': '确认删除全部价格（含时段价）',
+  'pricing.fixStoredRule': '请先检查 {model} 的价格或时段。',
+  'pricing.reservedFallback': '*/* 是只读的全局默认价，请输入其他模型键。',
+  'pricing.setInitialFallback': '设置全局默认价',
+  'pricing.initialFallbackHint': '先保存普通模型时，*/* 的四项单价会设为 0。',
+  'pricing.confirmInitialFallback': '点「完成」保存 */*。保存后这条规则只读。',
+  'pricing.invalidResponse': '定价服务返回了无效响应。',
   'pricing.validationSummary': '请检查标出的定价字段。',
   'pricing.providerPattern': '平台模式',
   'pricing.providerPlaceholder': 'gpt-*',
@@ -1038,7 +1057,7 @@ const MESSAGES_ZH = {
   'pricing.helpLabel': '匹配规则说明',
   'pricing.help': '先比较平台，再比较型号。每段精确优先，其次是带 * 的模式（更长优先；同长度按前缀、后缀、中缀），最后才是单独的 *。条件必须全部成立，同档条件多者优先，仍并列时按规则编号选择第一条。每段最多一个 *，可匹配零个或多个字符。',
   'pricing.moreModels': '更多型号',
-  'pricing.moreModelsHint': '这些型号共用当前价格和条件，只接受不含 * 的「平台/型号」；保存时各生成一条规则。',
+  'pricing.moreModelsHint': '这些型号使用相同的默认价，不复制时段价。请输入不含 * 的「平台/型号」。',
   'pricing.addModel': '添加型号',
   'pricing.removeModel': '删除此型号',
   'pricing.extraModelInvalid': '额外型号需为不含 * 的精确「平台/型号」。',
@@ -1087,11 +1106,9 @@ const MESSAGES_ZH = {
   deleteGroup: '删除模型及其全部计费规则',
   deleteRule: '删除计费规则',
   defaultPriceHint: '默认价:附加规则全不命中时生效,不设条件',
-  save: '保存',
-  saved: '已保存',
   required: '必填',
   priceInvalid: '不能为负',
-  modelFormat: '需两段 provider/model,段可通配',
+  modelFormat: '请输入「平台/型号」，例如 deepseek/deepseek-chat。',
   'duration.compactSeconds': '{seconds}秒',
   'duration.compactMinutes': '{minutes}分{seconds}秒',
   ...WHATIF_MESSAGES_ZH,
@@ -1319,6 +1336,16 @@ const MESSAGES_EN = {
   turnCostTitle: 'Per-turn usage estimated at current rates',
   turnTokensUnreported: 'Not reported by this provider',
   pricing: 'Pricing rules',
+  'pricing.addExact': 'Add model',
+  'pricing.editExact': 'Edit model prices',
+  'pricing.deleteExact': 'Delete model prices',
+  'pricing.pickModel': 'provider/model, e.g. openai/gpt-*. Use at most one * per segment to match zero or more characters.',
+  'pricing.enterModel': 'Choose a model or enter its full provider/model name.',
+  'pricing.modelExists': 'This model already has prices. Edit its entry in the list.',
+  'pricing.cacheHint': 'Blank cache prices use the input price. Enter 0 for free cache reads or writes.',
+  'pricing.ratePair': 'Input {input} · Output {output}',
+  'pricing.timedOnly': 'Time-based pricing only',
+  'pricing.addBase': 'Add default price',
   pricingUnavailable: 'Pricing rules unavailable',
   'pricing.retry': 'Reload pricing',
   'pricing.reset': 'Clear pricing',
@@ -1330,8 +1357,14 @@ const MESSAGES_EN = {
   'pricing.tabRules': 'Rules view',
   'pricing.editRule': 'Edit rule',
   'pricing.createRule': 'New rule',
-  'pricing.backToList': 'Back to rules',
+  'pricing.done': 'Done',
   'pricing.cancel': 'Cancel',
+  'pricing.pending': 'Waiting to autosave',
+  'pricing.saving': 'Saving…',
+  'pricing.saved': 'Saved',
+  'pricing.saveFailed': 'Save failed',
+  'pricing.retrySave': 'Retry save',
+  'pricing.discardUnsaved': 'Discard unsaved rule changes',
   'pricing.now': 'Now',
   'pricing.snapshot': 'Selected snapshot',
   'pricing.localSnapshot': 'Estimate at ({zone})',
@@ -1341,6 +1374,8 @@ const MESSAGES_EN = {
   'pricing.loading': 'Loading pricing rules…',
   'pricing.backNow': 'Back to now',
   'pricing.search': 'Find a provider or model',
+  'pricing.searchRules': 'Search rules',
+  'pricing.noRuleResults': 'No matching rules.',
   'pricing.noObserved': 'No models were observed in this usage range.',
   'pricing.noSearchResults': 'No observed models match the search.',
   'pricing.previousModels': 'Previous models',
@@ -1367,8 +1402,6 @@ const MESSAGES_EN = {
   'pricing.conditionsHint': 'All conditions must match',
   'pricing.showOthers': 'Show {n} other rules',
   'pricing.hideOthers': 'Hide other rules',
-  'pricing.withStar': 'Wildcard rules',
-  'pricing.withoutStar': 'Exact rules',
   'pricing.globalFallback': 'Global fallback',
   'pricing.conflict': 'Equal-priority conflict',
   'pricing.billing': 'Billing {n}',
@@ -1382,11 +1415,14 @@ const MESSAGES_EN = {
   'pricing.tree': 'View rule tree',
   'pricing.jump': 'Go to model',
   'pricing.close': 'Close',
-  'pricing.fallbackRequired': 'Enter an unconditional global fallback (*/*) before saving.',
-  'pricing.disable': 'Disable pricing',
-  'pricing.disableHint': 'Disabling will clear all rules and turn pricing off',
-  'pricing.confirmDisable': 'Confirm clearing pricing draft',
-  'pricing.invalidResponse': 'Save failed because the pricing response was invalid.',
+  'pricing.editBaseOnly': 'Only the default price is edited here. Time-based prices stay the same.',
+  'pricing.confirmDeleteLayers': 'Delete all prices, including time-based prices?',
+  'pricing.fixStoredRule': 'Check the prices or time conditions for {model} first.',
+  'pricing.reservedFallback': '*/* is the read-only global fallback. Enter a different model key.',
+  'pricing.setInitialFallback': 'Set global default price',
+  'pricing.initialFallbackHint': 'Saving a model first sets all four */* prices to 0.',
+  'pricing.confirmInitialFallback': 'Select Done to save */*. Its prices will then be read-only.',
+  'pricing.invalidResponse': 'The pricing service returned an invalid response.',
   'pricing.validationSummary': 'Review the highlighted pricing fields.',
   'pricing.providerPattern': 'Provider pattern',
   'pricing.providerPlaceholder': 'gpt-*',
@@ -1399,7 +1435,7 @@ const MESSAGES_EN = {
   'pricing.helpLabel': 'Matching syntax and priority',
   'pricing.help': 'Compare the provider first, then the model. In each segment, exact comes first, then patterns with * (longer first; for equal lengths, prefix, suffix, then infix), then a lone *. All conditions must match. More conditions take priority on a tie. Remaining ties go to the first rule by number. Each segment accepts at most one *, which matches zero or more characters.',
   'pricing.moreModels': 'More models',
-  'pricing.moreModelsHint': 'These models share the current prices and conditions; enter exact provider/model names without *. Each becomes a rule on save.',
+  'pricing.moreModelsHint': 'These models share the default prices, not the time-based prices. Enter exact provider/model names without *.',
   'pricing.addModel': 'Add model',
   'pricing.removeModel': 'Remove this model',
   'pricing.extraModelInvalid': 'Use an exact provider/model name without *.',
@@ -1448,11 +1484,9 @@ const MESSAGES_EN = {
   deleteGroup: 'Delete model and all its pricing rules',
   deleteRule: 'Remove pricing rule',
   defaultPriceHint: 'Default price: applies when no extra rule above matches; no conditions',
-  save: 'Save',
-  saved: 'Saved',
   required: 'Required',
   priceInvalid: 'Must not be negative',
-  modelFormat: 'Requires two segments provider/model; segments may be wildcards',
+  modelFormat: 'Enter a provider/model name, for example deepseek/deepseek-chat.',
   'duration.compactSeconds': '{seconds}s',
   'duration.compactMinutes': '{minutes}m{seconds}s',
   ...WHATIF_MESSAGES_EN,
@@ -3746,25 +3780,12 @@ const normalizePricingRules = (rules) => {
 // 货币为编辑器级全局设置:整表统一,规则内 currency 由切换值派生(wire 形态不变)
 const applyCurrencyToRules = (rules, currency) => rules.map((rule) => ({ ...rule, currency }))
 
-// 新增规则默认:空模型 + 承接全局货币 + 四桶零价 + 无条件(恒生效);已有条件整条保留原样
 const defaultPricingRule = (currency = CURRENCIES[0], model = '') => ({
   model,
   currency,
-  price: PRICE_KEYS.reduce((price, key) => ({ ...price, [key]: 0 }), {}),
+  price: Object.fromEntries(PRICE_KEYS.map((key) => [key, 0])),
   conditions: [],
 })
-
-// 编辑器加载:归一后若无 */* 默认价,补一条未配置的全局槽;synthetic 标记供保存时剔除
-const ensureGlobalDefault = (rules, currency) => {
-  const hasGlobalFallback = rules.some((rule) => rule.model === MODEL_UNROUTED
-    && (rule.conditions ?? []).length === 0)
-  if (hasGlobalFallback) return { rules, synthetic: false }
-  // 已有 */* 条件规则但缺默认价时也补默认槽,保证全局兜底组永远可编辑
-  return {
-    rules: [...rules, defaultPricingRule(currency, MODEL_UNROUTED)],
-    synthetic: true,
-  }
-}
 
 const patchItemAt = (array, index, patch) => array.map((item, i) => (i === index ? { ...item, ...patch } : item))
 
@@ -3775,27 +3796,9 @@ const isDefaultLayer = (rule) => !(rule.conditions ?? []).length
 const pricingLayerRule = (currency, baseRule) => ({
   model: '',
   currency,
-  price: PRICE_KEYS.reduce((price, key) => ({
-    ...price,
-    [key]: baseRule?.price?.[key] ?? '',
-  }), {}),
+  price: Object.fromEntries(PRICE_KEYS.map((key) => [key, baseRule?.price?.[key] ?? 0])),
   conditions: [defaultCondition(CONDITION_KIND_OPTIONS[0])],
 })
-
-// 每个模型必须有默认价:只有时段层的存量数据按首层价格补一条无条件层,保证时段外也有价
-const ensureModelDefaults = (rules) => {
-  const models = [...new Set(rules.map((rule) => rule.model))]
-  const additions = models.flatMap((model) => {
-    const layers = rules.filter((rule) => rule.model === model)
-    if (layers.some(isDefaultLayer)) return []
-    const source = layers[0]
-    return [{
-      ...defaultPricingRule(source?.currency ?? CURRENCIES[0], model),
-      price: PRICE_KEYS.reduce((price, key) => ({ ...price, [key]: source?.price?.[key] ?? '' }), {}),
-    }]
-  })
-  return additions.length ? [...rules, ...additions] : rules
-}
 
 
 // 编辑器分组视图纯函数:wire 契约(平面数组)不变,组/槽位仅是展示层投影。
@@ -3825,33 +3828,6 @@ function partitionGroupOf(group) {
     defaultSlot: group.slots[fallbackIndex],
     extras: group.slots.filter((_, index) => index !== fallbackIndex),
   }
-}
-
-// 槽位跨位移动(splice 语义):同位或越界返回原引用
-function moveRuleTo(rules, fromIndex, toIndex) {
-  if (!Array.isArray(rules) || fromIndex === toIndex) return rules
-  if (fromIndex < 0 || fromIndex >= rules.length || toIndex < 0 || toIndex >= rules.length) return rules
-  const moved = [...rules]
-  const [item] = moved.splice(fromIndex, 1)
-  moved.splice(toIndex, 0, item)
-  return moved
-}
-
-// 组级改名:仅命中索引集的规则变更 model,其余保持引用不变
-function renameRulesAt(rules, indexes, model) {
-  const hit = new Set(indexes)
-  return rules.map((rule, i) => (hit.has(i) ? { ...rule, model } : rule))
-}
-
-// 插入到目标平面位之后(组内添加槽位 = 组内末槽位索引 + 1)
-function insertRuleAt(rules, position, rule) {
-  return [...rules.slice(0, position + 1), rule, ...rules.slice(position + 1)]
-}
-
-// 批量移除(组删除)
-function removeRulesAt(rules, indexes) {
-  const hit = new Set(indexes)
-  return rules.filter((_, i) => !hit.has(i))
 }
 
 
@@ -3896,12 +3872,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     // 价格规则内存缓存单例:TTL 内直读,失败回退旧值待下次重试;禁 localStorage 持久化价格
     const PRICING_CACHE_TTL_MS = 5 * 60 * 1000
-    const PRICING_SAVED_NOTICE_MS = 3 * 1000
+    const PRICING_AUTOSAVE_DELAY = MS_PER_SECOND / 2
     let cached = null
     let pricingFlight = null
+    const drainingPricingEditors = new Set()
     // 最近一次取价失败原因:transport(请求失败或存储降级 503)与 invalid(回包结构非法)后果不同,
     // 只有后者才值得提供清空自救,前者重载即可,不能让瞬时失败诱导删表
     let pricingFailure = null
+    let pricingWriteUncertain = false
     const pricingListeners = new Set()
     // 只校验渲染所需的结构。旧规则允许进入编辑页修正其模式、时刻或日期。
     const validStoredCondition = (condition) => {
@@ -3960,6 +3938,18 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         })().finally(() => { pricingFlight = null })
       }
       return pricingFlight
+    }
+
+    // 写入结果未知时，编辑器须以重新读到的规则恢复，旧缓存仅供展示。
+    const fetchEditorPricing = async (force) => {
+      if (!pricingWriteUncertain) return fetchPricing(force)
+      const result = await requestGet(ENDPOINTS.pricing)
+      if (!result.ok || !validPricing(result.value)) {
+        pricingFailure = result.ok ? 'invalid' : 'transport'
+        return null
+      }
+      pricingWriteUncertain = false
+      return applyPricingValue(result.value)
     }
 
     function usePricing() {
@@ -4078,7 +4068,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 危险删除按钮:首点进武装态(垃圾桶变"确认删除"文字),再点才执行,超时自动解除
-    function DeleteArmedButton({ labelKey, confirmKey, onConfirm, showLabel = false, tone = 'default', t = defaultT }) {
+    function DeleteArmedButton({ labelKey, confirmKey, onConfirm, disabled = false, showLabel = false, tone = 'default', t = defaultT }) {
       const [armed, setArmed] = useState(false)
       const armedTimerRef = useRef(null)
       useEffect(() => () => {
@@ -4095,8 +4085,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         onConfirm()
       }
       return h('button', {
-        className: cx('ud-btn ud-btn--text', tone === 'danger' && 'ud-btn--danger-text', armed && 'ud-delete-armed'), type: 'button', onClick: click,
-        'aria-label': t(labelKey), title: t(labelKey),
+        className: cx('ud-btn ud-btn--text', tone === 'danger' && 'ud-btn--danger-text', armed && 'ud-delete-armed'), type: 'button', disabled, onClick: click,
+        'aria-label': t(armed ? confirmKey : labelKey), title: t(armed ? confirmKey : labelKey),
       }, armed ? t(confirmKey) : showLabel ? t(labelKey) : h(Icon, { paths: ICONS.trash }))
     }
 
@@ -4353,6 +4343,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-pricing-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ud-pricing-board,.ud-pricing-stack{display:grid;gap:12px;min-width:0}
 .ud-pricing-board [hidden]{display:none!important}
+.ud-model-form h4{margin:0;font:inherit;font-weight:600}
+.ud-model-form .ud-price-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.ud-model-form .ud-pricing-line>.ud-group{margin-inline-start:auto}
+.ud-pricing-extra-models{border-top:.5px solid var(--ud-card-border)}
+.ud-pricing-extra-models>summary{padding:8px 0;cursor:pointer;color:var(--dsw-alias-label-secondary)}
 .ud-pricing-toolbar,.ud-pricing-line,.ud-pricing-clock{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .ud-pricing-search{display:flex;gap:8px;align-items:end;min-width:0}
 .ud-pricing-search .ud-field{flex:1}
@@ -4392,11 +4387,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-pricing-platforms{display:grid;gap:12px;min-width:0}
 .ud-pricing-empty{border:.5px solid var(--ud-card-border);border-radius:var(--dsw-radius-md);background:var(--ud-card);min-width:0}
 .ud-pricing-rules{min-width:0;--ud-rule-blue:var(--dsw-alias-state-business-primary);--ud-rule-gutter:calc(60px + var(--ud-rule-index));border-width:1px;border-color:color-mix(in srgb,var(--ud-rule-blue) 18%,var(--ud-card-border));background:var(--ud-card)}
-.ud-pricing-group{--ud-rule-mark:var(--ud-rule-blue);padding:0 12px 8px}
-.ud-pricing-group--wild{--ud-rule-mark:color-mix(in srgb,var(--ud-rule-blue) 65%,var(--ud-card))}
-.ud-pricing-group+.ud-pricing-group{border-top:.5px solid color-mix(in srgb,var(--ud-rule-blue) 10%,var(--ud-card-border))}
-.ud-pricing-group-head{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;padding:14px 8px 4px}
-.ud-pricing-group-head .ud-fold-summary{color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.ud-pricing-rule-list{padding:8px 12px}
 .ud-pricing-rule,.ud-pricing-model{min-width:0}
 .ud-pricing-rule+.ud-pricing-rule,.ud-pricing-model+.ud-pricing-model{border-top:.5px solid var(--ud-card-border)}
 .ud-pricing-rules .ud-pricing-rule+.ud-pricing-rule{border-top-color:color-mix(in srgb,var(--ud-rule-blue) 6%,var(--ud-card-border))}
@@ -4413,7 +4404,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-pricing-row-name{line-height:22px;min-width:0;overflow-wrap:anywhere}
 .ud-pricing-rule-head{display:grid;grid-template-columns:14px 8px var(--ud-rule-index) minmax(0,1fr);column-gap:6px;align-content:center;align-items:baseline}
 .ud-pricing-rule-head .ud-pricing-rule-caret{align-self:start;margin-block-start:4px}
-.ud-pricing-rule-swatch{width:8px;height:8px;border-radius:3px;flex:none;align-self:start;margin-block-start:7px;background:var(--ud-rule-mark)}
+.ud-pricing-rule-swatch{width:8px;height:8px;border-radius:3px;flex:none;align-self:start;margin-block-start:7px;background:var(--ud-rule-blue)}
 .ud-pricing-rule-head .ud-pricing-rule-no{white-space:nowrap}
 .ud-pricing-row-name>.ud-pricing-note,.ud-pricing-row-name>.ud-pricing-chip{margin-inline-start:8px}
 .ud-pricing-board .ud-model-name{white-space:normal;overflow-wrap:anywhere;line-height:22px}
@@ -4428,13 +4419,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-btn--danger-text.ud-delete-armed,.ud-btn--danger-text.ud-delete-armed:hover{background:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-bg-base)}
 .ud-pricing-rule-tags{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-inline-start:auto}
 .ud-pricing-rule-tags .ud-pricing-icon{color:var(--dsw-alias-label-secondary)}
-.ud-pricing-danger-zone{justify-content:space-between;gap:12px;padding:8px 12px 8px 20px;border-top:.5px solid var(--ud-card-border)}
-.ud-pricing-danger-hint{min-width:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
-.ud-pricing-danger-zone .ud-btn--danger-text{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;margin-inline-start:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:500}
-.ud-pricing-danger-zone .ud-btn--danger-text::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--dsw-alias-state-error-primary);flex:none}
-.ud-pricing-danger-zone .ud-btn--danger-text:not(:disabled):not(.ud-delete-armed):hover{background:var(--dsw-alias-interactive-bg-hover-danger);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 24%,var(--dsw-alias-border-l2));color:var(--dsw-alias-label-primary)}
-.ud-pricing-danger-zone .ud-btn--danger-text.ud-delete-armed,.ud-pricing-danger-zone .ud-btn--danger-text.ud-delete-armed:hover{background:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-bg-base)}
-.ud-pricing-danger-zone .ud-btn--danger-text.ud-delete-armed::before{display:none}
 .ud-pricing-form-head{display:grid;gap:8px;min-width:0}
 .ud-pricing-form-head .ud-btn--text{color:var(--dsw-alias-label-secondary)}
 .ud-pricing-board .ud-pricing-form-head h3{font-size:16px;line-height:24px;font-weight:600}
@@ -4470,7 +4454,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-pricing-rule-detail{display:grid;gap:8px;padding:0 4px 12px calc(var(--ud-rule-gutter) - 12px)}
 .ud-pricing-rule-rate{display:grid;gap:8px;padding:12px;border:1px solid color-mix(in srgb,var(--ud-rule-blue) 16%,transparent);border-radius:var(--dsw-radius-sm);background:color-mix(in srgb,var(--ud-rule-blue) 4%,var(--ud-card))}
 .ud-pricing-rule-unit{display:flex;align-items:center;gap:6px;font-size:12px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-secondary)}
-.ud-pricing-rule-unit::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ud-rule-mark);flex:none}
+.ud-pricing-rule-unit::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ud-rule-blue);flex:none}
 .ud-pricing-rule-meta{display:grid;gap:4px;padding-inline:12px}
 .ud-pricing-rule-meta ul{display:flex;flex-wrap:wrap;gap:4px 12px;list-style:none;margin:0;padding:0}
 .ud-pricing-rule-rate .ud-pricing-prices dd{font-size:20px;line-height:28px;font-weight:600}
@@ -6281,7 +6265,7 @@ ${HUD_CSS}
     function PricingPriceGrid({ rule, currency, errors, pathPrefix, t, onPricePatch }) {
       const errorTextOf = (path) => {
         const key = errors.get(path)
-        return key ? h('span', { className: 'ud-field-error' }, t(key)) : null
+        return key ? h('span', { id: `${path}-error`, className: 'ud-field-error' }, t(key)) : null
       }
       const priceField = (key, labelKey) => h('label', { key, className: 'ud-field' },
         h('span', { className: 'ud-field-label' }, t(labelKey)),
@@ -6289,16 +6273,14 @@ ${HUD_CSS}
           h('input', {
             type: 'number', className: 'ud-input', min: 0, step: 'any', inputMode: 'decimal',
             placeholder: t('pricing.pricePlaceholder'),
+            'aria-invalid': errors.has(`${pathPrefix}price.${key}`),
+            'aria-describedby': errors.has(`${pathPrefix}price.${key}`) ? `${pathPrefix}price.${key}-error` : undefined,
             value: rule.price?.[key] ?? '',
             onChange: (event) => onPricePatch({ price: { ...rule.price, [key]: event.target.value } }),
           }),
           h('span', { className: 'ud-guard-unit', 'aria-hidden': 'true' }, currency)),
         errorTextOf(`${pathPrefix}price.${key}`))
-      return h('div', { className: 'ud-price-grid' },
-        priceField('input', 'priceInput'),
-        priceField('output', 'priceOutput'),
-        priceField('cacheRead', 'priceCacheRead'),
-        priceField('cacheWrite', 'priceCacheWrite'))
+      return h('div', { className: 'ud-price-grid' }, PRICE_KEYS.map((key) => priceField(key, PRICING_PRICE_LABELS[key])))
     }
 
     function PricingConditions({ rule, errors, pathPrefix, t, onPatch }) {
@@ -6370,7 +6352,8 @@ ${HUD_CSS}
           h('div', { className: 'ud-cond-fields' }, ...(fields[condition.kind] ?? [])),
           errorTextOf(condPath),
           h('button', {
-            className: 'ud-btn ud-btn--text ud-pricing-icon', type: 'button', onClick: () => removeConditionAt(conditionIndex),
+            className: 'ud-btn ud-btn--text ud-pricing-icon', type: 'button', disabled: conditions.length === 1,
+            onClick: () => removeConditionAt(conditionIndex),
             'aria-label': t('deleteCondition'), title: t('deleteCondition'),
           }, h(Icon, { paths: ICONS.close })))
       }
@@ -6385,32 +6368,12 @@ ${HUD_CSS}
     }
 
     const PRICING_SUGGESTION_LIMIT = 40
-    function pricingSuggestionsOf(observed = [], rules = []) {
+    function pricingSuggestionsOf(observed, configuredModels) {
       const models = new Set()
-      for (const row of observed) {
-        if (typeof row?.model !== 'string' || row.model === MODEL_UNROUTED || row.model === OTHER_MODEL) continue
-        models.add(row.model)
+      for (const { model } of observed) {
+        if (isExactPricingModel(model) && !configuredModels.has(model)) models.add(model)
       }
-      for (const rule of rules) {
-        if (typeof rule?.model !== 'string' || rule.model === MODEL_UNROUTED || rule.model === OTHER_MODEL) continue
-        models.add(rule.model)
-      }
-      const providers = new Set()
-      const modelsByProvider = new Map()
-      for (const model of models) {
-        const segments = splitRuleSegments(model)
-        if (!segments) continue
-        const [provider, name] = segments
-        providers.add(provider)
-        if (!modelsByProvider.has(provider)) modelsByProvider.set(provider, new Set())
-        modelsByProvider.get(provider).add(name)
-      }
-      const sorted = (values) => [...values].sort((a, b) => a.localeCompare(b, 'en'))
-      return {
-        providers: sorted(providers),
-        allModels: sorted(models),
-        modelsByProvider: new Map([...modelsByProvider].map(([provider, names]) => [provider, sorted(names)])),
-      }
+      return [...models].sort((a, b) => a.localeCompare(b, 'en'))
     }
 
     function PricingSuggestInput({ label, value, options = [], onChange, readOnly, invalid, describedBy, placeholder, inputProps }) {
@@ -6450,7 +6413,8 @@ ${HUD_CSS}
         }
         if (event.key === 'Enter' && visible) {
           event.preventDefault()
-          choose(filtered[selected >= 0 ? selected : 0])
+          if (selected >= 0) choose(filtered[selected])
+          else setOpen(false)
           return
         }
         if (event.key === 'Tab') setOpen(false)
@@ -6492,13 +6456,13 @@ ${HUD_CSS}
           }, option))) : null)
     }
 
-    function PricingExtraModels({ rule, suggestions, t, actions }) {
+    function PricingExtraModels({ rule, suggestions, t, actions, configuredModels }) {
       const slot = rule[DRAFT_SLOT]
       const values = Array.isArray(rule.extraModels) ? rule.extraModels : []
       const patch = (next) => actions.patch(slot, { extraModels: next })
-      const errorOf = (value, index) => extraModelIssueOf(value, [...values.slice(0, index), rule.model])
-      return h('div', { className: 'ud-pricing-fieldset' },
-        h('h4', null, t('pricing.moreModels')),
+      const errorOf = (value, index) => extraModelIssueOf(value, [...values.slice(0, index), rule.model], configuredModels)
+      return h('details', { className: 'ud-pricing-extra-models' },
+        h('summary', null, t('pricing.moreModels')),
         h('p', { className: 'ud-pricing-note' }, t('pricing.moreModelsHint')),
         values.map((value, index) => {
           const error = errorOf(value, index)
@@ -6506,7 +6470,7 @@ ${HUD_CSS}
           return h('div', { key: index, className: 'ud-pricing-extra-row' },
             h(PricingSuggestInput, {
               label: t('pricing.modelName'), value,
-              options: (suggestions?.allModels ?? []).filter((model) => !model.includes(MODEL_WILDCARD)),
+              options: suggestions.filter(model => model !== rule.model && !values.includes(model)),
               placeholder: t('pricing.modelPlaceholder'), inputProps: { 'data-ud-extra-model': index },
               invalid: Boolean(error), describedBy: error ? errorId : undefined,
               onChange: (next) => patch(values.map((item, i) => (i === index ? next : item))),
@@ -6524,65 +6488,21 @@ ${HUD_CSS}
         }, `+ ${t('pricing.addModel')}`))
     }
 
-    function PricingLayerBlock({ rule, currency, errors, t, actions, canRemove }) {
+    function PricingLayerBlock({ rule, base, multiple, errors, t, actions }) {
       const slot = rule[DRAFT_SLOT]
       const pathPrefix = `${slot}.`
-      const base = isDefaultLayer(rule)
+      const patch = (part) => actions.patch(slot, part)
       return h('div', { className: 'ud-pricing-layer' },
-        h('div', { className: 'ud-pricing-layer-head' },
+        multiple || !base ? h('div', { className: 'ud-pricing-layer-head' },
           h('h5', null, t(base ? 'pricing.layerDefault' : 'pricing.layerTimed')),
-          base ? null : h('span', { className: 'ud-pricing-note' }, pricingConditionsText(rule, t)),
-          canRemove ? h('button', {
+          multiple ? h('button', {
             type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
             'aria-label': t('pricing.removeLayer'), title: t('pricing.removeLayer'),
             onClick: () => actions.removeLayer(slot),
-          }, h(Icon, { paths: ICONS.close })) : null),
-        h(PricingPriceGrid, { rule, currency, errors, pathPrefix, t, onPricePatch: (part) => actions.patch(slot, part) }),
-        base ? null : h(PricingConditions, { rule, errors, pathPrefix, t, onPatch: (part) => actions.patch(slot, part) }))
-    }
-
-    function PricingRuleFields({ model, layers, locked, creating, currency, errors, suggestions, t, actions }) {
-      const defaultLayer = layers.find(isDefaultLayer) ?? null
-      // 除首个默认层外一律按时段层渲染:重复的无条件层仍可见、可删、可补条件,不至于从表单里消失
-      const otherLayers = layers.filter((layer) => layer !== defaultLayer)
-      const anchor = defaultLayer ?? layers[0]
-      const pathPrefix = anchor ? `${anchor[DRAFT_SLOT]}.` : ''
-      const modelError = pathPrefix ? errors.get(`${pathPrefix}model`) : null
-      const errorId = `${anchor?.[DRAFT_SLOT] ?? 'layer'}-model-error`
-      const [provider, modelName] = splitRuleSegments(model) ?? ['', model.replace(/^\//, '')]
-      const patternError = anchor?.invalidProvider !== undefined ? 'pricing.providerSlash' : modelError
-      const providerValue = anchor?.invalidProvider ?? provider
-      const modelOptions = providerValue ? (suggestions?.modelsByProvider?.get(providerValue) ?? []) : []
-      return h('div', { className: 'ud-card ud-pricing-fields' },
-        h('div', { className: 'ud-pricing-pattern' },
-          h(PricingSuggestInput, {
-            label: t('pricing.providerPattern'), value: providerValue, options: suggestions?.providers ?? [],
-            placeholder: t('pricing.providerPlaceholder'),
-            readOnly: locked, invalid: Boolean(patternError), describedBy: patternError ? errorId : undefined,
-            onChange: (value) => {
-              if (value.includes(SEGMENT_SEPARATOR)) actions.rename(model, model, value)
-              else actions.rename(model, `${value}/${modelName}`)
-            },
-          }),
-          h(PricingSuggestInput, {
-            label: t('pricing.modelPattern'), value: modelName, options: modelOptions,
-            placeholder: t('pricing.modelPatternPlaceholder'),
-            readOnly: locked, invalid: Boolean(modelError), describedBy: modelError ? errorId : undefined,
-            onChange: (value) => actions.rename(model, `${provider}/${value}`),
-          }),
-          patternError ? h('span', { className: 'ud-field-error', id: errorId }, t(patternError)) : null),
-        creating && defaultLayer ? h(PricingExtraModels, { rule: defaultLayer, suggestions, t, actions }) : null,
-        h('div', { className: 'ud-pricing-fieldset' },
-          h('h4', null, t('pricingUnit')),
-          defaultLayer ? h(PricingLayerBlock, { rule: defaultLayer, currency, errors, t, actions }) : null,
-          otherLayers.map((layer) => h(PricingLayerBlock, {
-            key: layer[DRAFT_SLOT], rule: layer, currency, errors, t, actions, canRemove: true,
-          })),
-          defaultLayer ? h('div', { className: 'ud-pricing-layer-add' },
-            h('button', {
-              type: 'button', className: 'ud-btn ud-btn--text', onClick: () => actions.addLayer(model),
-            }, `+ ${t('pricing.addLayer')}`),
-            h('span', { className: 'ud-pricing-note' }, t('pricing.layerHint'))) : null))
+          }, h(Icon, { paths: ICONS.close })) : null) : null,
+        h(PricingPriceGrid, { rule, currency: rule.currency, errors, pathPrefix, t, onPricePatch: patch }),
+        h('p', { className: 'ud-pricing-note' }, t('pricing.cacheHint')),
+        base ? null : h(PricingConditions, { rule, errors, pathPrefix, t, onPatch: patch }))
     }
 
     const PRICING_TABS = [
@@ -6591,18 +6511,16 @@ ${HUD_CSS}
     ]
     const EMPTY_PRICING_ROWS = []
     const PRICING_PRICE_LABELS = { input: 'priceInput', output: 'priceOutput', cacheRead: 'priceCacheRead', cacheWrite: 'priceCacheWrite' }
+    const fallbackLast = (a, b) => Number(a.model === MODEL_UNROUTED) - Number(b.model === MODEL_UNROUTED)
     const isPricingFallback = (rule) => rule.model === MODEL_UNROUTED && !rule.conditions?.length
     const isExactPricingModel = (model) => isTwoSegmentModel(model) && !model.includes(MODEL_WILDCARD)
-    const extraModelIssueOf = (value, taken) => {
+    const extraModelIssueOf = (value, taken, configuredModels) => {
       const model = value.trim()
       if (!model) return null
       if (!isExactPricingModel(model)) return 'pricing.extraModelInvalid'
+      if (configuredModels.has(model)) return 'pricing.modelExists'
       return taken.some((item) => item.trim() === model) ? 'pricing.extraModelDuplicate' : null
     }
-    // 与规则视图同一套标记色:普通规则用主色,含通配符的规则用浅一档
-    const pricingRuleMark = (rule) => rule.model.includes(MODEL_WILDCARD)
-      ? 'color-mix(in srgb,var(--dsw-alias-state-business-primary) 65%,var(--ud-card))'
-      : 'var(--dsw-alias-state-business-primary)'
     const pricingRuleNumber = (rules, rule) => `#${rules.findIndex(item => item === rule || ruleStatsKey(item) === ruleStatsKey(rule)) + 1}`
 
     function pricingSnapshotOf(rules, observed, moment) {
@@ -6690,7 +6608,7 @@ ${HUD_CSS}
       },
         h('i', {
           className: 'ud-model-swatch', 'aria-hidden': true,
-          style: { background: row.winner ? pricingRuleMark(row.winner) : 'var(--ud-chart-other)' },
+          style: { background: row.winner ? 'var(--dsw-alias-state-business-primary)' : 'var(--ud-chart-other)' },
         }),
         h('span', { className: 'ud-model-id' },
           h('span', { className: 'ud-model-name' }, label),
@@ -6728,7 +6646,7 @@ ${HUD_CSS}
         rows.length > priced.length ? h('p', { className: 'ud-pricing-warn' }, t('pricing.unpricedCount', { n: rows.length - priced.length })) : null,
         !rules.length ? h('div', { className: 'ud-pricing-empty' },
           h('p', { className: 'ud-pricing-empty-text' }, t('pricingNotConfigured')),
-          h('button', { className: 'ud-btn ud-btn--primary', type: 'button', onClick: onEdit }, t('pricing.configure'))) : null,
+          h('button', { className: 'ud-btn ud-btn--primary', type: 'button', disabled: !onEdit, onClick: onEdit }, t('pricing.configure'))) : null,
         groups.length === 0 ? h('div', { className: 'ud-pricing-empty' },
           h('p', { className: 'ud-pricing-empty-text' }, t(rows.length ? 'pricing.noSearchResults' : 'pricing.noObserved'))) : null,
         groups.length ? h('div', { className: 'ud-pricing-platforms' }, groups.map(([provider, items], index) => {
@@ -6823,13 +6741,12 @@ ${HUD_CSS}
           })))
     }
 
-    function PricingRules({ analysis, rules, moment, onEditRule, onCopyGroup, onJump, t, footer }) {
+    function PricingRules({ analysis, rules, moment, query, onQuery, onEditRule, onCopyGroup, onJump, t }) {
       const [detail, setDetail] = useState(null)
       const [expanded, setExpanded] = useState(() => new Set())
       const listId = React.useId()
-      const labels = [false, true]
       const items = useMemo(() => rules.map((rule, index) => ({ rule, index, segments: splitRuleSegments(rule.model) ?? ['', rule.model] }))
-        .sort((a, b) => a.segments[0].localeCompare(b.segments[0], 'en') || a.segments[1].localeCompare(b.segments[1], 'en') || a.index - b.index), [rules])
+        .sort((a, b) => fallbackLast(a.rule, b.rule) || a.segments[0].localeCompare(b.segments[0], 'en') || a.segments[1].localeCompare(b.segments[1], 'en') || a.index - b.index), [rules])
       // 同一模型的多层价格折叠成一行,展开后逐层列出
       const rows = useMemo(() => {
         const byModel = new Map()
@@ -6840,6 +6757,8 @@ ${HUD_CSS}
         }
         return [...byModel.values()]
       }, [items])
+      const search = query.trim().toLowerCase()
+      const visibleRows = useMemo(() => search ? rows.filter(({ model }) => model.toLowerCase().includes(search)) : rows, [rows, search])
       const statsByKey = useMemo(() => new Map([...analysis.ruleStats].map(([rule, stats]) => [ruleStatsKey(rule), stats])), [analysis])
       const statsOf = (layers) => {
         const merged = { billing: [], taken: [], conflict: false }
@@ -6857,86 +6776,226 @@ ${HUD_CSS}
         'aria-haspopup': 'dialog',
         onClick: (event) => { event?.stopPropagation(); setDetail({ model, kind, stats }) },
       }, h('span', { className: 'ud-pricing-chip-dot', 'aria-hidden': 'true' }), t(`pricing.${kind}`, { n })) : null
-      return h(React.Fragment, null, h('div', {
-        className: 'ud-fold ud-pricing-rules', style: { '--ud-rule-index': `${String(rules.length).length + 1}ch` },
-      },
-        labels.map((hasStar) => {
-          const group = rows.filter(({ model }) => model.includes(MODEL_WILDCARD) === hasStar)
-          if (!group.length) return null
-          return h('section', { key: String(hasStar), className: cx('ud-pricing-group', hasStar && 'ud-pricing-group--wild') },
-            h('div', { className: 'ud-pricing-group-head' },
-              h('h3', { className: 'ud-fold-title' }, t(hasStar ? 'pricing.withStar' : 'pricing.withoutStar')),
-              h('span', { className: 'ud-fold-summary' }, t('pricingRuleCount', { n: group.length }))),
-            group.map(({ model, layers }) => {
-              const stats = statsOf(layers)
-              const first = layers[0]
-              const key = first.rule[DRAFT_SLOT]
-              const detailId = `${listId}-${key}`
-              const open = expanded.has(key)
-              const toggle = () => setExpanded((previous) => {
-                const next = new Set(previous)
-                if (next.has(key)) next.delete(key)
-                else next.add(key)
-                return next
-              })
-              const defaultLayer = layers.find(({ rule }) => isDefaultLayer(rule))?.rule ?? null
-              // 折叠价跟随估算时点:取该时刻真正生效的那一层
-              const resolved = resolvePricingRule(layers.map(({ rule }) => rule), model, moment)
-              const activeRule = resolved.winner
-                ? layers.find(({ rule }) => ruleStatsKey(rule) === ruleStatsKey(resolved.winner))?.rule ?? null
-                : null
-              const layer = activeRule ?? defaultLayer
-              const priceOf = (rule, key) => {
-                const value = rule?.price?.[key] ?? ''
-                return value === '' ? '—' : `${rule.currency}${value}`
-              }
-              const summary = [
-                layer ? `${priceOf(layer, 'input')} / ${priceOf(layer, 'output')}` : t('pricing.missingBase'),
-                layers.length > 1 ? t('pricing.layerCount', { n: layers.length }) : null,
-              ].filter(Boolean).join(' · ')
-              return h('article', { key, className: cx('ud-pricing-rule', open && 'ud-pricing-rule--open') },
-                h('div', { className: 'ud-pricing-rule-bar' },
-                  h('button', {
-                    type: 'button', className: 'ud-model-row ud-pricing-rule-head', 'aria-expanded': open,
-                    'aria-controls': detailId, onClick: toggle,
-                  },
-                    h('span', { className: 'ud-pricing-rule-caret', 'aria-hidden': 'true' }, h(Icon, { paths: ICONS.chevron })),
-                    h('i', { className: 'ud-pricing-rule-swatch', 'aria-hidden': 'true' }),
-                    h('span', { className: 'ud-pricing-rule-no' }, `#${first.index + 1}`),
-                    h('span', { className: 'ud-model-id' },
-                      h('span', { className: 'ud-pricing-row-name' },
-                        h('span', { className: 'ud-model-name' }, h('span', { className: 'ud-pricing-rule-model' }, model)),
-                        model === MODEL_UNROUTED ? h('span', { className: 'ud-pricing-note' }, t('pricing.globalFallback')) : null,
-                        stats.conflict ? h('span', { className: 'ud-pricing-chip ud-pricing-warn' }, t('pricing.conflict')) : null),
-                      h('span', { className: 'ud-model-provider' }, summary))),
-                  h('div', { className: 'ud-pricing-rule-tags' },
-                    badge(model, 'billing', stats.billing.length, stats),
-                    badge(model, 'taken', stats.taken.length, stats),
-                    h('button', {
-                      type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
-                      'aria-label': `${t('pricing.copyGroup')} ${model}`,
-                      title: t('pricing.copyGroup'), onClick: () => onCopyGroup?.(model),
-                    }, h(Icon, { paths: ICONS.copy })),
-                    h('button', {
-                      type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
-                      'aria-label': `${t('pricing.editRule')} #${first.index + 1} ${model}`,
-                      title: t('pricing.editRule'), onClick: () => onEditRule(first.index),
-                    }, h(Icon, { paths: ICONS.edit })))),
-                h('div', { id: detailId, hidden: !open }, open
-                  ? h(PricingRuleDetails, { layers: layers.map(({ rule }) => rule), activeRule, t }) : null))
-            }))
-        }), footer),
+      return h('div', { className: 'ud-pricing-stack' },
+        h('span', { className: 'ud-pricing-search-input' }, h(Icon, { paths: ICONS.search }),
+          h('input', { type: 'search', className: 'ud-input', value: query,
+            'aria-label': t('pricing.searchRules'), placeholder: t('pricing.searchRules'), onChange: event => onQuery(event.target.value) })),
+        visibleRows.length ? h('div', {
+          className: 'ud-fold ud-pricing-rules', style: { '--ud-rule-index': `${String(rules.length).length + 1}ch` },
+        }, h('div', { className: 'ud-pricing-rule-list' },
+          visibleRows.map(({ model, layers }) => {
+            const stats = statsOf(layers)
+            const first = layers[0]
+            const key = first.rule[DRAFT_SLOT]
+            const detailId = `${listId}-${key}`
+            const open = expanded.has(key)
+            const toggle = () => setExpanded((previous) => {
+              const next = new Set(previous)
+              if (next.has(key)) next.delete(key)
+              else next.add(key)
+              return next
+            })
+            const defaultLayer = layers.find(({ rule }) => isDefaultLayer(rule))?.rule ?? null
+            // 折叠价跟随估算时点:取该时刻真正生效的那一层
+            const resolved = resolvePricingRule(layers.map(({ rule }) => rule), model, moment)
+            const activeRule = resolved.winner
+              ? layers.find(({ rule }) => ruleStatsKey(rule) === ruleStatsKey(resolved.winner))?.rule ?? null
+              : null
+            const layer = activeRule ?? defaultLayer
+            const priceOf = (rule, key) => {
+              const value = rule?.price?.[key] ?? ''
+              return value === '' ? '—' : `${rule.currency}${value}`
+            }
+            const summary = [
+              layer ? `${priceOf(layer, 'input')} / ${priceOf(layer, 'output')}` : t('pricing.missingBase'),
+              layers.length > 1 ? t('pricing.layerCount', { n: layers.length }) : null,
+            ].filter(Boolean).join(' · ')
+            return h('article', { key, className: cx('ud-pricing-rule', open && 'ud-pricing-rule--open') },
+              h('div', { className: 'ud-pricing-rule-bar' },
+                h('button', {
+                  type: 'button', className: 'ud-model-row ud-pricing-rule-head', 'aria-expanded': open,
+                  'aria-controls': detailId, onClick: toggle,
+                },
+                  h('span', { className: 'ud-pricing-rule-caret', 'aria-hidden': 'true' }, h(Icon, { paths: ICONS.chevron })),
+                  h('i', { className: 'ud-pricing-rule-swatch', 'aria-hidden': 'true' }),
+                  h('span', { className: 'ud-pricing-rule-no' }, `#${first.index + 1}`),
+                  h('span', { className: 'ud-model-id' },
+                    h('span', { className: 'ud-pricing-row-name' },
+                      h('span', { className: 'ud-model-name' }, h('span', { className: 'ud-pricing-rule-model' }, model)),
+                      model === MODEL_UNROUTED ? h('span', { className: 'ud-pricing-note' }, t('pricing.globalFallback')) : null,
+                      stats.conflict ? h('span', { className: 'ud-pricing-chip ud-pricing-warn' }, t('pricing.conflict')) : null),
+                    h('span', { className: 'ud-model-provider' }, summary))),
+                h('div', { className: 'ud-pricing-rule-tags' },
+                  badge(model, 'billing', stats.billing.length, stats),
+                  badge(model, 'taken', stats.taken.length, stats),
+                  model !== MODEL_UNROUTED && h('button', {
+                    type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
+                    'aria-label': `${t('pricing.copyGroup')} ${model}`,
+                    title: t('pricing.copyGroup'), disabled: !onCopyGroup, onClick: () => onCopyGroup?.(model),
+                  }, h(Icon, { paths: ICONS.copy })),
+                  model !== MODEL_UNROUTED && h('button', {
+                    type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
+                    'aria-label': `${t('pricing.editRule')} #${first.index + 1} ${model}`,
+                    title: t('pricing.editRule'), disabled: !onEditRule, onClick: () => onEditRule?.(first.index),
+                  }, h(Icon, { paths: ICONS.edit })))),
+              h('div', { id: detailId, hidden: !open }, open
+                ? h(PricingRuleDetails, { layers: layers.map(({ rule }) => rule), activeRule, t }) : null))
+          }))) : h('div', { className: 'ud-pricing-empty' },
+          h('p', { className: 'ud-pricing-empty-text', role: 'status' }, t(search ? 'pricing.noRuleResults' : 'pricingNotConfigured'))),
         detail ? h(PricingRuleModels, { detail, analysis, rules, t, onClose: () => setDetail(null), onJump }) : null)
     }
 
     const DRAFT_SLOT = Symbol('pricing draft slot')
+    const AUTO_FALLBACK = Symbol('pricing fallback added on save')
 
-    function pricingDraftOf(rules, currency, allocateSlot) {
-      const normalized = ensureModelDefaults(normalizePricingRules(copyRules(rules)))
-      const { rules: draft, synthetic } = ensureGlobalDefault(normalized, currency)
-      if (synthetic) draft.at(-1).price = Object.fromEntries(PRICE_KEYS.map((key) => [key, '']))
-      const slots = draft.map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
-      return { draft: slots, synthetic: synthetic ? slots.at(-1)[DRAFT_SLOT] : null }
+    function createPricingAutosave({ write, onStatus, delay }) {
+      let baseline, intent, flight, timer
+      let failed = false, disposed = false
+      const status = (...args) => { if (!disposed) onStatus(...args) }
+      const disarm = () => { clearTimeout(timer); timer = undefined }
+      // 补兜底不是单独的修改；防抖期间改回原价时，即使旧表没有兜底也不写入。
+      const atBaseline = entry => entry.key === baseline || (entry.beforeFallbackKey != null && entry.beforeFallbackKey === baseline)
+
+      // 空闲时才与已落盘的键去重：在飞的写可能马上覆盖这个基线。
+      function start() {
+        if (flight || !intent || failed || timer !== undefined) return
+        if (atBaseline(intent)) { intent = undefined; status('idle'); return }
+        const entry = intent
+        const current = flight = { key: entry.key }
+        current.done = (async () => {
+          let ok = true, message
+          try { baseline = (await write(entry)) ?? entry.key }
+          catch (error) {
+            // 回包可能在落盘后丢失，下一次提交须重新确认服务端的值。
+            baseline = undefined
+            ok = false
+            message = error?.message ?? String(error)
+          }
+          flight = undefined
+          if (intent?.key === entry.key) {
+            if (ok) { intent = undefined; status('saved') }
+            else { failed = true; status('error', message) }
+          }
+          start()
+        })()
+        if (flight === current) status('saving')
+      }
+
+      async function drain() {
+        disarm()
+        start()
+        while (flight) {
+          await flight.done
+          disarm()
+          start()
+        }
+        return intent === undefined
+      }
+
+      return {
+        setBaseline(key) { baseline = key },
+        schedule(entry) {
+          if (disposed || (failed && entry && entry.key === intent?.key)) return
+          disarm()
+          intent = entry
+          failed = false
+          if (!entry) { status('idle'); return }
+          if (flight?.key === entry.key) { status('saving'); return }
+          if (!flight && atBaseline(entry)) { intent = undefined; status('saved'); return }
+          timer = setTimeout(() => { timer = undefined; start() }, delay)
+          status('pending')
+        },
+        flush() { if (!disposed) failed = false; return drain() },
+        cancel() {
+          if (disposed) return
+          disarm(); intent = undefined; failed = false; status('idle')
+        },
+        dispose() { disposed = true; return drain() },
+      }
+    }
+
+    function pricingDraftOf(rules, allocateSlot) {
+      return normalizePricingRules(copyRules(rules)).map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
+    }
+
+    // wire 上省略的默认单位、对象属性顺序不构成一次价格变更。
+    const pricingContentKey = (rows) => JSON.stringify(rows.map(({ model, currency, price, conditions }) =>
+      [model, currency, PRICE_KEYS.map(key => price?.[key]), conditions ?? []]))
+
+    // 旧表的兜底可能夹在中间；仅位置不同不构成一次保存。
+    const publishedPricingKey = rows => pricingContentKey([...rows].sort(fallbackLast))
+
+    function preparePricingChange(draft, editor, configured, canSetInitialFallback) {
+      const errors = new Map()
+      const activeSlots = new Set(editor?.slots)
+      const configuredModels = configured instanceof Set ? configured : new Set()
+      const expanded = []
+      const expandedSources = []
+      const addRule = (rule, model, sourcePath) => {
+        const price = { ...rule.price }
+        for (const key of ['cacheRead', 'cacheWrite']) if (price[key] === '') price[key] = price.input
+        const expandedRule = { ...rule, model, price }
+        delete expandedRule.extraModels
+        expanded.push(expandedRule)
+        expandedSources.push({ rule, sourcePath })
+      }
+      for (const rule of draft) {
+        const extras = Array.isArray(rule.extraModels) ? rule.extraModels : []
+        addRule(rule, rule.model, `${rule[DRAFT_SLOT]}.model`)
+        if (!isDefaultLayer(rule)) {
+          for (const [index, value] of extras.entries()) {
+            if (value.trim()) errors.set(`${rule[DRAFT_SLOT]}.extraModels.${index}`, 'pricing.extraModelInvalid')
+          }
+          continue
+        }
+        const taken = [rule.model]
+        for (const [index, value] of extras.entries()) {
+          const model = value.trim()
+          if (!model) continue
+          const issue = extraModelIssueOf(model, taken, configuredModels)
+          if (issue) {
+            errors.set(`${rule[DRAFT_SLOT]}.extraModels.${index}`, issue)
+            continue
+          }
+          taken.push(model)
+          addRule(rule, model, `${rule[DRAFT_SLOT]}.extraModels.${index}`)
+        }
+      }
+      const sourceByExpandedIndex = expandedSources
+      let invalidStoredModel = null
+      for (const [path, error] of validatePricingRules(expanded)) {
+        const [index, ...suffix] = path.split('.')
+        const source = sourceByExpandedIndex[Number(index)]
+        const target = source.rule[DRAFT_SLOT]
+        const isExtraModel = source.sourcePath.startsWith(`${target}.extraModels.`)
+        if (isExtraModel && suffix[0] !== 'model') continue
+        const errorPath = isExtraModel ? source.sourcePath : [target, ...suffix].join('.')
+        errors.set(errorPath, error)
+        if (!activeSlots.has(target)) invalidStoredModel = source.rule.model
+      }
+      const active = draft.filter(rule => activeSlots.has(rule[DRAFT_SLOT]))
+      if (active.length) {
+        const { model } = active[0]
+        const modelPath = `${active[0][DRAFT_SLOT]}.model`
+        if (active.filter(isDefaultLayer).length > 1) errors.set(modelPath, 'pricing.duplicateDefault')
+        if (!isExactPricingModel(model) && !model.includes(MODEL_WILDCARD)) errors.set(modelPath, 'pricing.enterModel')
+        if (model === MODEL_UNROUTED && !canSetInitialFallback) errors.set(modelPath, 'pricing.reservedFallback')
+        else if (draft.some(rule => !activeSlots.has(rule[DRAFT_SLOT]) && rule.model === model)) errors.set(modelPath, 'pricing.modelExists')
+      }
+      if (errors.size) return { errors, issue: invalidStoredModel ? 'pricing.fixStoredRule' : null, model: invalidStoredModel }
+      const rules = coercePricingRules(expanded).sort(fallbackLast)
+      const key = pricingContentKey(rules)
+      const pendingFallback = rules.find(rule => rule[AUTO_FALLBACK])
+      if (pendingFallback) return { errors, entry: { rules, key, draft,
+        beforeFallbackKey: pricingContentKey(rules.filter(rule => rule !== pendingFallback)) } }
+      // 只随模型表单的实际写入补齐；删模型或只换币种均不产生默认价。
+      if (active.length && !rules.some(rule => rule.model === MODEL_UNROUTED)) {
+        const fallback = { model: MODEL_UNROUTED, currency: aggregateCurrencyOf(rules) || rules[0].currency,
+          conditions: [], price: Object.fromEntries(PRICE_KEYS.map(bucket => [bucket, 0])) }
+        rules.push(fallback)
+        return { errors, entry: { rules, key: pricingContentKey(rules), beforeFallbackKey: key, draft } }
+      }
+      return { errors, entry: { rules, key, draft } }
     }
 
     // 匹配器读取 Date 的日历分量；快照按宿主墙钟匹配，不受浏览器夏令时影响。
@@ -6949,31 +7008,37 @@ ${HUD_CSS}
       getMinutes() { return this.getUTCMinutes() }
     }
 
-    // 单规则表单编辑的是一个模型的价格层:默认层恒生效,时段层按条件覆盖
-    function PricingRuleForm({ model, layers, creating, locked, currency, errors, suggestions, t, saving, saveError, actions, clockToggle, clock, onBack, onSave, onRemove }) {
-      const showError = saveError || (errors.size ? t(errors.get('fallback') ?? 'pricing.validationSummary') : '')
-      const title = creating ? t('pricing.createRule') : t('pricing.editRule')
-      return h('div', { className: 'ud-pricing-stack' },
-        h('div', { className: 'ud-pricing-form-head' },
-          h('div', { className: 'ud-pricing-toolrow' },
-            h('button', { type: 'button', className: 'ud-btn ud-btn--text', disabled: saving, onClick: onBack }, `← ${t('pricing.backToList')}`),
-            clockToggle),
-          clock,
-          h('div', { className: 'ud-pricing-line' },
-            h('h3', null, title),
-            model ? h('span', { className: 'ud-pricing-rule-model' }, model) : null,
-            h(HintText, { className: 'ud-pricing-help', text: t('pricing.help'), tabIndex: 0 }, t('pricing.helpLabel')))),
-        showError ? h('div', { className: 'ud-error', role: 'alert' }, showError) : null,
-        h(PricingRuleFields, { model, layers, locked, creating, currency, errors, suggestions, t, actions }),
-        h('div', { className: 'ud-pricing-toolrow ud-pricing-form-foot' },
-          h('div', { className: 'ud-pricing-line' },
-            creating || locked ? null : h(DeleteArmedButton, {
-              labelKey: 'deleteRule', confirmKey: 'confirmDelete', tone: 'danger', showLabel: true, t,
-              onConfirm: () => { if (!saving) onRemove() },
-            })),
+    function PricingModelForm({ layers, suggestions, configuredModels, creating, canSetInitialFallback, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, onCancel, onDone, onRemove }) {
+      const anchor = layers[0]
+      const slot = anchor[DRAFT_SLOT]
+      const modelError = errors.get(`${slot}.model`)
+      const base = layers.find(isDefaultLayer)
+      const ordered = base ? [base, ...layers.filter(rule => rule !== base)] : layers
+      const hasTimedPrices = layers.some(rule => !isDefaultLayer(rule))
+      return h('fieldset', { className: 'ud-card ud-pricing-fields ud-model-form', disabled: canSetInitialFallback && anchor.model === MODEL_UNROUTED && saving, 'aria-label': t(creating ? 'pricing.addExact' : 'pricing.editExact') },
+        h('h3', null, t(creating ? 'pricing.addExact' : 'pricing.editExact')),
+        h(PricingSuggestInput, { label: t('pricingModel'), value: anchor.model, options: suggestions, invalid: Boolean(modelError),
+          placeholder: t('pricing.pickModel'), describedBy: modelError ? `${slot}-name-error` : undefined,
+          onChange: (model) => actions.rename(model.trim()) }),
+        modelError ? h('span', { id: `${slot}-name-error`, className: 'ud-field-error' }, t(modelError)) : null,
+        canSetInitialFallback ? h('div', { className: 'ud-pricing-line' },
+          anchor.model !== MODEL_UNROUTED && h('button', { type: 'button', className: 'ud-btn ud-btn--text',
+            onClick: () => actions.rename(MODEL_UNROUTED) }, t('pricing.setInitialFallback')),
+          h('span', { className: 'ud-pricing-note' }, t(anchor.model === MODEL_UNROUTED ? 'pricing.confirmInitialFallback' : 'pricing.initialFallbackHint'))) : null,
+        h('div', { className: 'ud-pricing-line' }, h('h4', null, t('pricingUnit')), currencyPicker),
+        ordered.map(rule => h(PricingLayerBlock, { key: rule[DRAFT_SLOT], rule, base: rule === base, multiple: layers.length > 1, errors, t, actions })),
+        canAddLayer ? h('div', { className: 'ud-pricing-layer-add' },
+          !base ? h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: actions.addDefault }, `+ ${t('pricing.addBase')}`) : null,
+          h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: actions.addLayer }, `+ ${t('pricing.addLayer')}`)) : null,
+        creating && base ? h(PricingExtraModels, { rule: base, suggestions, configuredModels, t, actions }) : null,
+        validationMessage ? h('p', { className: 'ud-error', role: 'alert' }, validationMessage) : null,
+        saveFeedback,
+        h('div', { className: 'ud-pricing-toolrow' },
+          !creating ? h(DeleteArmedButton, { t, labelKey: 'pricing.deleteExact', confirmKey: hasTimedPrices ? 'pricing.confirmDeleteLayers' : 'confirmDelete',
+            tone: 'danger', showLabel: true, disabled: saving || pricingWriteUncertain, onConfirm: onRemove }) : null,
           h('div', { className: 'ud-pricing-actions' },
-            h('button', { type: 'button', className: 'ud-btn', disabled: saving, onClick: onBack }, t('pricing.cancel')),
-            h('button', { type: 'button', className: 'ud-btn ud-btn--primary', disabled: saving, onClick: onSave }, t('save')))))
+            h('button', { type: 'button', className: 'ud-btn', disabled: saving, onClick: onCancel }, t('pricing.cancel')),
+            h('button', { type: 'button', className: 'ud-btn ud-btn--primary', disabled: saving, onClick: onDone }, t('pricing.done')))))
     }
 
     function PricingEditor({ t = defaultT, publishedRules, observed = EMPTY_PRICING_ROWS, open = true, timeZone }) {
@@ -6983,6 +7048,7 @@ ${HUD_CSS}
       const [now, setNow] = useState(Date.now)
       const [selectedModel, setSelectedModel] = useState(null)
       const [query, setQuery] = useState('')
+      const [ruleQuery, setRuleQuery] = useState('')
       const [phase, setPhase] = useState(null)
       const [failure, setFailure] = useState(null)
       const [loadAttempt, setLoadAttempt] = useState(0)
@@ -7033,55 +7099,123 @@ ${HUD_CSS}
       const [rules, setRules] = useState(null)
       const [loadedRules, setLoadedRules] = useState(null)
       const [ruleEditor, setRuleEditor] = useState(null)
-      const [errors, setErrors] = useState(() => new Map())
+      const [saveState, setSaveState] = useState('idle')
       const [saveError, setSaveError] = useState('')
+      const [dirty, setDirty] = useState(false)
+      const [checking, setChecking] = useState(false)
       const [saving, setSaving] = useState(false)
-      const [saved, setSaved] = useState(false)
-      const savedTimerRef = useRef(null)
-      const draftVersionRef = useRef(0)
+      const writer = useRef(null)
+      const committed = useRef([])
       const nextSlotRef = useRef(0)
       const allocateSlot = useCallback(() => `slot:${nextSlotRef.current++}`, [])
-      const editRules = useCallback((updater, structural = false) => {
-        draftVersionRef.current += 1
+      const editRules = useCallback((updater) => {
+        setDirty(true)
+        setChecking(true)
         setRules(updater)
-        if (structural) setErrors((previous) => previous.size ? new Map() : previous)
       }, [])
-      const actions = useMemo(() => {
-        const groupOf = (model) => rules?.filter((rule) => rule.model === model) ?? []
-        return {
-          // 平台/型号属于整组:改名作用于该模型的全部价格层
-          rename: (model, nextModel, invalidProvider) => {
-            editRules((previous) => previous.map((rule) => {
-              if (rule.model !== model) return rule
-              const next = { ...rule, model: nextModel }
-              if (invalidProvider === undefined) delete next.invalidProvider
-              else next.invalidProvider = invalidProvider
-              return next
-            }), true)
-            setRuleEditor((previous) => previous && previous.model === model ? { ...previous, model: nextModel } : previous)
-          },
-          patch: (id, patch) => editRules((previous) => previous.map((rule) => rule[DRAFT_SLOT] === id ? { ...rule, ...patch } : rule), 'conditions' in patch),
-          remove: (id) => editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== id), true),
-          removeModel: (model) => editRules((previous) => previous.filter((rule) => rule.model !== model), true),
-          removeLayer: (id) => editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== id), true),
-          // 时段价:价格照抄默认层,条件默认全天;改时段即成峰谷
-          addLayer: (model) => {
-            const base = groupOf(model).find(isDefaultLayer) ?? null
-            const id = allocateSlot()
-            editRules((previous) => [...previous, { ...pricingLayerRule(currency, base), model, [DRAFT_SLOT]: id }], true)
-          },
-        }
-      }, [allocateSlot, currency, editRules, rules])
+      const activeLayers = ruleEditor ? rules.filter((rule) => ruleEditor.slots.includes(rule[DRAFT_SLOT])) : []
+      const activeModel = activeLayers[0]?.model ?? ''
+      const configuredBeforeEdit = useMemo(() => new Set(ruleEditor?.before.map((rule) => rule.model)), [ruleEditor?.before])
+      const addLayer = (source) => {
+        const id = allocateSlot()
+        editRules((previous) => [...previous, { ...source, model: activeModel, [DRAFT_SLOT]: id }])
+        setRuleEditor((editor) => ({ ...editor, slots: [...editor.slots, id] }))
+      }
+      const actions = {
+        // 改名和取消都按稳定槽位寻址，暂时重名也不能编辑另一组。
+        rename: (nextModel) => {
+          editRules((previous) => previous.map((rule) => ruleEditor.slots.includes(rule[DRAFT_SLOT])
+            ? { ...rule, model: nextModel }
+            : rule))
+        },
+        patch: (id, patch) => editRules((previous) => previous.map((rule) => rule[DRAFT_SLOT] === id ? { ...rule, ...patch } : rule)),
+        removeLayer: (id) => editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== id)),
+        addLayer: () => addLayer(pricingLayerRule(currency, activeLayers.find(isDefaultLayer))),
+        addDefault: () => addLayer(defaultPricingRule(currency)),
+      }
       const aliveRef = useRef(false)
-      const syntheticGlobalRef = useRef(false)
-      useEffect(() => {
+      useLayoutEffect(() => {
         aliveRef.current = true
-        return () => { aliveRef.current = false }
+        const queue = createPricingAutosave({
+          delay: PRICING_AUTOSAVE_DELAY,
+          write: async (entry) => {
+            if (aliveRef.current) setSaving(true)
+            // 首写结果未知且用户撤回原价：先确认是否真的需要补偿，不能只为兜底再写一次。
+            if (pricingWriteUncertain && entry.beforeFallbackKey === publishedPricingKey(committed.current)) {
+              const value = await fetchEditorPricing(true)
+              if (!value) {
+                if (aliveRef.current) setSaving(false)
+                throw new Error(t('pricingUnavailable'))
+              }
+              committed.current = value.rules
+              const actualKey = publishedPricingKey(value.rules)
+              if (actualKey === entry.beforeFallbackKey) {
+                if (aliveRef.current) {
+                  setSaving(false)
+                  setLoadedRules(value.rules)
+                  setRules(previous => previous.filter(rule => !rule[AUTO_FALLBACK]))
+                }
+                return actualKey
+              }
+            }
+            // 草稿可能刚经过权威读回；只在实际发出整表时同步该次提交的兜底槽位。
+            if (aliveRef.current && entry.beforeFallbackKey != null) {
+              const fallback = { ...entry.rules.find(rule => rule.model === MODEL_UNROUTED),
+                [DRAFT_SLOT]: allocateSlot(), [AUTO_FALLBACK]: true }
+              setRules(previous => previous.some(rule => rule.model === MODEL_UNROUTED) || !previous.length
+                ? previous : [...previous, fallback])
+            }
+            const result = await requestPost(ENDPOINTS.pricing, { rules: entry.rules })
+            if (aliveRef.current) setSaving(false)
+            pricingWriteUncertain = !result.ok || !validPricing(result.value)
+            if (pricingWriteUncertain) throw new Error(result.message || t('pricing.invalidResponse'))
+            committed.current = result.value.rules
+            applyPricingValue(result.value, true)
+            hudRefresh({ force: true }).catch(() => {})
+            if (aliveRef.current) {
+              setLoadedRules(result.value.rules)
+              // 只回填已确认、且发送后未再编辑的价格，保留焦点和在途的新输入。
+              const filled = new Map(entry.draft.filter(rule => rule.price.cacheRead === '' || rule.price.cacheWrite === '')
+                .map(rule => [rule[DRAFT_SLOT], rule.price]))
+              setRules(previous => previous.map(rule => {
+                if (filled.get(rule[DRAFT_SLOT]) !== rule.price) return rule
+                const price = { ...rule.price }
+                for (const key of ['cacheRead', 'cacheWrite']) if (price[key] === '') price[key] = Number(price.input)
+                return { ...rule, price }
+              }).sort(fallbackLast))
+            }
+          },
+          onStatus: (state, message) => {
+            setSaveState(state)
+            setSaveError(message || '')
+          },
+        })
+        writer.current = queue
+        return () => {
+          aliveRef.current = false
+          const drain = queue.dispose()
+          drainingPricingEditors.add(drain)
+          drain.then(() => drainingPricingEditors.delete(drain))
+        }
       }, [])
+      const restorePublished = (rows) => {
+        committed.current = rows
+        writer.current.cancel()
+        writer.current.setBaseline(publishedPricingKey(rows))
+        setDirty(false)
+        setChecking(false)
+        setCurrency(aggregateCurrencyOf(rows) || CURRENCIES[0])
+        setLoadedRules(rows)
+        setRules(pricingDraftOf(rows, allocateSlot))
+      }
 
       useEffect(() => {
         let alive = true
-        fetchPricing(loadAttempt > 0).then((value) => {
+        const load = async () => {
+          // 同窗重开须等卸载中的队列全部落定，再取编辑基线。
+          if (drainingPricingEditors.size) await Promise.all(drainingPricingEditors)
+          if (!alive) return
+          const value = await fetchEditorPricing(loadAttempt > 0)
           if (!alive) return
           if (!value) {
             setFailure(pricingFailure ?? 'transport')
@@ -7090,198 +7224,79 @@ ${HUD_CSS}
           }
           setFailure(null)
           setSaveError('')
-          const unified = aggregateCurrencyOf(value.rules) || CURRENCIES[0]
-          const { draft, synthetic } = pricingDraftOf(value.rules, unified, allocateSlot)
-          syntheticGlobalRef.current = synthetic
-          setLoadedRules(value.rules)
-          setCurrency(unified)
-          setRules(applyCurrencyToRules(draft, unified))
+          restorePublished(value.rules)
           setPhase(PRICING_STATE_READY)
-        })
+        }
+        void load()
         return () => { alive = false }
       }, [loadAttempt])
 
-      useEffect(() => () => {
-        if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-      }, [])
-
-      const save = async () => {
-        const isEmptySynthetic = (rule) => rule[DRAFT_SLOT] === syntheticGlobalRef.current
-          && PRICE_KEYS.every((key) => rule.price[key] === '')
-        const draft = rules.filter((rule) => !isEmptySynthetic(rule))
-        const extraModelsOf = (rule) => Array.isArray(rule.extraModels)
-          ? rule.extraModels.map((model) => model.trim()).filter(Boolean) : []
-        for (const rule of draft) {
-          const seen = [rule.model.trim()]
-          for (const model of extraModelsOf(rule)) {
-            const issue = extraModelIssueOf(model, seen)
-            if (issue) {
-              setErrors(new Map())
-              setSaved(false)
-              setSaveError(t(issue))
-              return false
-            }
-            seen.push(model)
-          }
-        }
-        const expanded = draft.flatMap((rule) => {
-          const base = { ...rule }
-          delete base.extraModels
-          return [base, ...extraModelsOf(rule).map((model) => ({ ...base, model }))]
-        })
-        const found = new Map([...validatePricingRules(expanded)].map(([path, error]) => {
-          const [index, ...suffix] = path.split('.')
-          return [[expanded[Number(index)][DRAFT_SLOT], ...suffix].join('.'), error]
-        }))
-        const defaults = new Map()
-        for (const rule of expanded) {
-          const modelPath = `${rule[DRAFT_SLOT]}.model`
-          if (rule.invalidProvider !== undefined) found.set(modelPath, 'pricing.providerSlash')
-          if (rule.conditions?.length) continue
-          const firstPath = defaults.get(rule.model)
-          if (firstPath) {
-            if (!found.has(firstPath)) found.set(firstPath, 'pricing.duplicateDefault')
-            if (!found.has(modelPath)) found.set(modelPath, 'pricing.duplicateDefault')
-          } else defaults.set(rule.model, modelPath)
-        }
-        // 默认价是硬约束:每个出现的模型都必须有一条无条件层
-        for (const rule of expanded) {
-          if (defaults.has(rule.model)) continue
-          const modelPath = `${rule[DRAFT_SLOT]}.model`
-          if (!found.has(modelPath)) found.set(modelPath, 'pricing.missingBase')
-        }
-        if (expanded.length && !expanded.some(isPricingFallback)) {
-          found.set('fallback', 'pricing.fallbackRequired')
-        }
-        setErrors(found)
-        setSaved(false)
-        setSaveError('')
-        if (found.size > 0) return false
-        const draftVersion = draftVersionRef.current
-        setSaving(true)
-        const result = await requestPost(ENDPOINTS.pricing, { rules: coercePricingRules(expanded) })
-        // 保存属于共享数据提交,编辑器退出后仍广播;局部状态只由存活实例更新。
-        // 定价决定摘要条的币种与金额,写入后立即刷一次,不等节流窗口。
-        if (result.ok && validPricing(result.value)) {
-          applyPricingValue(result.value, true)
-          hudRefresh({ force: true }).catch(() => {})
-        }
-        if (!aliveRef.current) return false
-        setSaving(false)
-        if (!result.ok || !validPricing(result.value)) {
-          setSaveError(result.message || t('pricing.invalidResponse'))
-          return false
-        }
-        // 保存期间用户继续编辑时不回写服务器规则,避免覆盖在飞输入;
-        // 用户没有新编辑才把编辑副本同步为保存返回的规则
-        const editedDuringSave = draftVersionRef.current !== draftVersion
-        setSaveError('')
-        if (editedDuringSave) {
-          // 服务端已按提交时的额外型号展开;在飞编辑保留为主规则,并把当前额外型号落成独立草稿,避免下次保存重复展开。
-          setRules((previous) => previous.flatMap((rule) => {
-            const extras = Array.isArray(rule.extraModels)
-              ? rule.extraModels.map((model) => model.trim()).filter(Boolean) : []
-            if (!extras.length) return [rule]
-            const base = { ...rule }
-            delete base.extraModels
-            return [base, ...extras.map((model) => ({ ...base, model, [DRAFT_SLOT]: allocateSlot() }))]
-          }))
-          setSaved(false)
-          if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-          return true
-        }
-        // 空表仍保留可见的未配置全局槽。
-        const unified = aggregateCurrencyOf(result.value.rules) || currency
-        const { draft: nextDraft, synthetic } = pricingDraftOf(result.value.rules, unified, allocateSlot)
-        syntheticGlobalRef.current = synthetic
-        setLoadedRules(result.value.rules)
-        setErrors(new Map())
-        setCurrency(unified)
-        setRules(applyCurrencyToRules(nextDraft, unified))
-        setSaved(true)
-        if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-        savedTimerRef.current = setTimeout(() => setSaved(false), PRICING_SAVED_NOTICE_MS)
-        return true
-      }
+      // 普通模型的首笔请求发出时，草稿已包含独立的兜底槽，即使回包未到也结束首次设置。
+      const canSetInitialFallback = ruleEditor?.creating && ruleEditor.before.length === 0 && loadedRules?.length === 0
+        && !publishedRules?.length && rules.every(rule => ruleEditor.slots.includes(rule[DRAFT_SLOT]))
+      const confirmInitialFallback = canSetInitialFallback && activeModel === MODEL_UNROUTED
+      const change = useMemo(() => (dirty || checking) && rules ? preparePricingChange(rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback) : null,
+        [dirty, checking, rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback])
+      const errors = checking && change ? change.errors : new Map()
+      const validationMessage = checking && change?.issue ? t(change.issue, { model: change.model }) : ''
+      useLayoutEffect(() => {
+        if (dirty) writer.current.schedule(confirmInitialFallback ? null : change?.entry ?? null)
+      }, [change, dirty, confirmInitialFallback])
+      const busyList = !ruleEditor && (saving || saveState === 'pending' || saveState === 'error')
 
       const currentRules = publishedRules ?? loadedRules ?? EMPTY_PRICING_ROWS
       const clockValue = formatDateTimeInput(new Date(now), timeZone)
       const moment = new PricingWallDate(`${snapshot || clockValue}Z`)
-      const openEditRule = (index) => {
-        const target = rules?.[index]
-        if (!target) return
-        const baseline = rules.filter((rule) => rule.model === target.model)
-          .map((rule) => ({ slotId: rule[DRAFT_SLOT], rule }))
-        setErrors(new Map())
-        setSaveError('')
-        setSaved(false)
-        setRuleEditor({ model: target.model, creating: false, baseline })
+      const beginEditing = (layers, creating) => {
+        if (busyList) return
+        writer.current.cancel()
+        setDirty(false)
+        setChecking(false)
+        setRuleEditor({ slots: layers.map((rule) => rule[DRAFT_SLOT]), creating, before: rules, origin: tab })
+        if (creating) setRules((previous) => [...previous, ...layers])
       }
-      // 新增规则 = 默认价 + 一条全天时段价:默认价即兜底,时段价改时间即成峰谷
-      const openCreateRule = () => {
-        const base = { ...defaultPricingRule(currency), extraModels: [], [DRAFT_SLOT]: allocateSlot() }
-        const timed = { ...pricingLayerRule(currency, base), [DRAFT_SLOT]: allocateSlot() }
-        editRules((previous) => [...previous, base, timed], true)
-        setErrors(new Map())
-        setSaveError('')
-        setSaved(false)
-        setRuleEditor({
-          model: '', creating: true,
-          baseline: [{ slotId: base[DRAFT_SLOT], rule: base }, { slotId: timed[DRAFT_SLOT], rule: timed }],
-        })
-      }
+      const openEditRule = (index) => beginEditing(rules.filter((rule) => rule.model === rules[index].model), false)
+      const openCreateRule = () => beginEditing([{ ...defaultPricingRule(currency), [DRAFT_SLOT]: allocateSlot() }], true)
       // 复制模型:整组层照搬,模型键留空待填,平台段保留
       const copyGroup = (model) => {
         const sources = rules?.filter((rule) => rule.model === model) ?? []
         if (!sources.length) return
         const [provider] = splitRuleSegments(model) ?? []
-        const prefix = model === MODEL_UNROUTED ? '' : provider ? `${provider}/` : ''
+        const prefix = model === MODEL_UNROUTED || model.includes(MODEL_WILDCARD) ? '' : provider ? `${provider}/` : ''
         const copies = sources.map((rule) => ({
           ...copyRules([rule])[0],
           model: prefix,
           extraModels: [],
           [DRAFT_SLOT]: allocateSlot(),
         }))
-        editRules((previous) => [...previous, ...copies], true)
-        setErrors(new Map())
-        setSaveError('')
-        setSaved(false)
-        setRuleEditor({
-          model: prefix, creating: true,
-          baseline: copies.map((rule) => ({ slotId: rule[DRAFT_SLOT], rule })),
-        })
+        beginEditing(copies, true)
       }
-      // 取消编辑:新建的整组撤掉;编辑态恢复各组层快照并丢弃在飞新增层
       const closeRuleEditor = () => {
-        const editor = ruleEditor
-        if (editor) {
-          const baselineSlots = new Map(editor.baseline.map((item) => [item.slotId, item.rule]))
-          if (editor.creating) {
-            editRules((previous) => previous.filter((rule) => !baselineSlots.has(rule[DRAFT_SLOT])), true)
-          } else {
-            editRules((previous) => previous.flatMap((rule) => {
-              const saved = baselineSlots.get(rule[DRAFT_SLOT])
-              if (saved) return [saved]
-              return rule.model === editor.model ? [] : [rule]
-            }), true)
-          }
-        }
+        if (ruleEditor?.origin) chooseTab(ruleEditor.origin)
         setRuleEditor(null)
-        setErrors(new Map())
-        setSaveError('')
+        if (pricingWriteUncertain) {
+          writer.current.cancel()
+          setDirty(false)
+          setChecking(false)
+          setPhase(null)
+          setLoadAttempt(attempt => attempt + 1)
+        } else restorePublished(committed.current)
       }
-      const activeModel = ruleEditor?.model ?? null
-      const activeSlots = new Set(ruleEditor?.baseline.map((item) => item.slotId) ?? [])
-      // 层归属:同一模型的全部槽 + 编辑起始的整组槽(复制/改名后仍能追踪)
-      const activeLayers = ruleEditor && rules
-        ? rules.filter((rule) => activeSlots.has(rule[DRAFT_SLOT]) || rule.model === activeModel)
-        : []
-      // 删掉组内最后一层后没有可编辑内容,退回列表避免工具栏与表单同时消失
-      useEffect(() => {
-        if (ruleEditor && activeLayers.length === 0) setRuleEditor(null)
-      }, [ruleEditor, activeLayers.length])
+      const finishEditor = async () => {
+        if (!dirty && !ruleEditor.creating) { closeRuleEditor(); return }
+        setChecking(true)
+        if (!change?.entry) return
+        if (confirmInitialFallback) writer.current.schedule(change.entry)
+        if (!dirty || await writer.current.flush()) {
+          if (aliveRef.current) closeRuleEditor()
+        }
+      }
+      const removeActive = () => {
+        editRules(previous => previous.filter(rule => !ruleEditor.slots.includes(rule[DRAFT_SLOT])))
+        setRuleEditor(null)
+      }
       const analysis = useMemo(() => open ? pricingSnapshotOf(currentRules, observed, moment) : null, [open, currentRules, observed, moment.getTime()])
-      const suggestions = useMemo(() => pricingSuggestionsOf(observed, rules ?? []), [observed, rules])
+      const suggestions = useMemo(() => pricingSuggestionsOf(observed, configuredBeforeEdit), [observed, configuredBeforeEdit])
       const status = phase === PRICING_STATE_UNAVAILABLE ? 'pricingUnavailable' : phase !== PRICING_STATE_READY ? 'pricing.loading' : null
       const tabList = h('div', { className: 'ud-group ud-pricing-tabs', role: 'tablist', 'aria-label': t('pricing.views') },
         PRICING_TABS.map((entry, index) => h('button', {
@@ -7316,56 +7331,43 @@ ${HUD_CSS}
             editRules((previous) => applyCurrencyToRules(previous, symbol))
           },
         }, symbol)))
-      const saveButton = h('button', { className: 'ud-btn ud-btn--primary', type: 'button', disabled: saving, onClick: save }, t('save'))
-      const createButton = h('button', { type: 'button', className: 'ud-btn ud-pricing-create', onClick: openCreateRule },
-        h(Icon, { paths: ICONS.plus }), t('pricing.createRule'))
-      const controls = h('div', { className: 'ud-pricing-toolbar' },
-        tabList,
-        tab === 'rules' && !ruleEditor && !status ? createButton : null,
-        tab === 'rules' && !ruleEditor && !status
-          ? h('div', { className: 'ud-pricing-actions' },
-            saved ? h('span', { className: 'ud-pref-desc', role: 'status' }, t('saved')) : null,
-            clockToggle, currencyPicker, saveButton)
-          : null)
-      const clearAll = currentRules.length > 0 && rules?.some((rule) => !isPricingFallback(rule) || !syntheticGlobalRef.current)
-        ? h('div', { className: 'ud-pricing-line ud-pricing-danger-zone' },
-          h('span', { className: 'ud-pricing-danger-hint' }, t('pricing.disableHint')),
-          h(DeleteArmedButton, {
-            labelKey: 'pricing.disable', confirmKey: 'pricing.confirmDisable', showLabel: true, tone: 'danger', t,
-            onConfirm: () => {
-              const { draft, synthetic } = pricingDraftOf([], currency, allocateSlot)
-              syntheticGlobalRef.current = synthetic
-              setErrors(new Map())
-              setSaveError('')
-              setSaved(false)
-              editRules(() => draft)
-            },
-          })) : null
-      const listPanel = h('div', { className: 'ud-pricing-stack' },
-        saveError || errors.size ? h('div', { className: 'ud-error', role: 'alert' }, saveError || t(errors.get('fallback') ?? 'pricing.validationSummary')) : null,
-        h(PricingRules, {
-          analysis, rules: rules ?? [], moment, t, onEditRule: openEditRule, onCopyGroup: copyGroup,
-          onJump: (model) => {
-            pendingModelFocus.current = model
-            setQuery(model)
-            setSelectedModel(model)
-            chooseTab('models')
-          },
-          footer: clearAll,
-        }))
-      const lockedGroup = activeModel === MODEL_UNROUTED && activeLayers.some(isDefaultLayer)
-      const editorPanel = !status && ruleEditor && activeLayers.length ? h(PricingRuleForm, {
-        model: activeModel, layers: activeLayers, creating: Boolean(ruleEditor.creating),
-        locked: lockedGroup, currency, errors, suggestions, t, saving, saveError, actions, clockToggle, clock,
-        onBack: closeRuleEditor,
-        onRemove: () => { actions.removeModel(activeModel); closeRuleEditor() },
-        onSave: async () => { if (await save()) setRuleEditor(null) },
+      const saveFeedback = saveState === 'error'
+        ? h('div', { className: 'ud-pricing-line' },
+          h('span', { className: 'ud-error', role: 'alert' }, t('pricing.saveFailed'), saveError ? ` · ${saveError}` : null),
+          h('button', { type: 'button', className: 'ud-btn', onClick: confirmInitialFallback ? finishEditor : () => writer.current.flush() }, t('pricing.retrySave')),
+          !ruleEditor ? h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: closeRuleEditor }, t('pricing.discardUnsaved')) : null)
+        : saveState === 'idle' ? null : h('span', { className: 'ud-pricing-note', role: 'status' }, t(`pricing.${saveState}`))
+      const listValidation = !ruleEditor && (validationMessage || errors.size > 0)
+        ? h('p', { className: 'ud-error', role: 'alert' }, validationMessage || t('pricing.validationSummary')) : null
+      const controls = h('div', { className: 'ud-pricing-toolbar' }, tabList,
+        tab === 'rules' && !ruleEditor && !status ? h(React.Fragment, null,
+          h('button', { type: 'button', className: 'ud-btn ud-pricing-create', disabled: busyList, onClick: openCreateRule },
+            h(Icon, { paths: ICONS.plus }), t('pricing.createRule')),
+          h('div', { className: 'ud-pricing-actions' }, clockToggle, currencyPicker)) : null)
+      const listPanel = h(PricingRules, {
+        analysis, rules: rules ?? [], moment, t, query: ruleQuery, onQuery: setRuleQuery,
+        onEditRule: busyList ? undefined : openEditRule, onCopyGroup: busyList ? undefined : copyGroup,
+        onJump: (model) => {
+          pendingModelFocus.current = model
+          setQuery(model)
+          setSelectedModel(model)
+          chooseTab('models')
+        },
+      })
+      const editorProps = ruleEditor && {
+        creating: ruleEditor.creating, canSetInitialFallback, currency, errors, t, saving, validationMessage, saveFeedback, actions,
+        onCancel: closeRuleEditor, onDone: finishEditor, onRemove: removeActive,
+      }
+      const editorPanel = !status && ruleEditor && activeLayers.length ? h(PricingModelForm, {
+        ...editorProps, layers: activeLayers, suggestions, configuredModels: configuredBeforeEdit,
+        currencyPicker: ruleEditor.before.length ? null : currencyPicker,
+        canAddLayer: !ruleEditor.creating || activeLayers.length > 1 || Boolean(change?.entry),
       }) : null
       const views = {
         models: analysis ? h(PricingModels, {
           analysis, rules: currentRules, moment, query,
           onQuery: setQuery, selectedModel, onSelect: setSelectedModel, clockToggle, clock, t,
-          onEdit: () => { if (!ruleEditor) openCreateRule(); chooseTab('rules', true) },
+          onEdit: busyList ? undefined : () => { if (!ruleEditor) openCreateRule(); chooseTab('rules', true) },
         }) : null,
         rules: analysis ? (editorPanel ?? listPanel) : null,
       }
@@ -7383,32 +7385,28 @@ ${HUD_CSS}
           return
         }
         // 直接用写回的空表进入可用态,不再二次取价
-        const unified = aggregateCurrencyOf(result.value.rules) || CURRENCIES[0]
-        const { draft, synthetic } = pricingDraftOf(result.value.rules, unified, allocateSlot)
-        syntheticGlobalRef.current = synthetic
+        restorePublished(result.value.rules)
         setFailure(null)
-        setLoadedRules(result.value.rules)
-        setCurrency(unified)
-        setRules(applyCurrencyToRules(draft, unified))
-        setErrors(new Map())
         setPhase(PRICING_STATE_READY)
         applyPricingValue(result.value, true)
         hudRefresh({ force: true }).catch(() => {})
       }
+      const statusPanel = status ? h('div', { className: 'ud-empty' },
+        h('p', { role: 'status' }, t(status)),
+        phase === PRICING_STATE_UNAVAILABLE ? h('div', { className: 'ud-pricing-line' },
+          h('button', {
+            className: 'ud-btn', type: 'button', onClick: () => { setPhase(null); setLoadAttempt((attempt) => attempt + 1) },
+          }, t('pricing.retry')),
+          failure === 'invalid' ? h(DeleteArmedButton, {
+            labelKey: 'pricing.reset', confirmKey: 'pricing.confirmReset', showLabel: true, tone: 'danger', t, onConfirm: resetPricing,
+          }) : null) : null,
+        saveError ? h('p', { className: 'ud-error', role: 'alert' }, saveError) : null) : null
       return h('div', { className: 'ud-pricing-board', ref: boardRef }, controls,
         tab === 'rules' && !ruleEditor ? clock : null,
         PRICING_TABS.map((entry) => h('div', {
           key: entry.id, id: panelId(entry.id), role: 'tabpanel', 'aria-labelledby': tabId(entry.id), tabIndex: 0, hidden: tab !== entry.id,
-        }, tab !== entry.id ? null : status ? h('div', { className: 'ud-empty' },
-          h('p', { role: 'status' }, t(status)),
-          phase === PRICING_STATE_UNAVAILABLE ? h('div', { className: 'ud-pricing-line' },
-            h('button', {
-              className: 'ud-btn', type: 'button', onClick: () => { setPhase(null); setLoadAttempt((attempt) => attempt + 1) },
-            }, t('pricing.retry')),
-            failure === 'invalid' ? h(DeleteArmedButton, {
-              labelKey: 'pricing.reset', confirmKey: 'pricing.confirmReset', showLabel: true, tone: 'danger', t, onConfirm: resetPricing,
-            }) : null) : null,
-          saveError ? h('p', { className: 'ud-error', role: 'alert' }, saveError) : null) : views[entry.id])))
+        }, tab === entry.id ? statusPanel ?? views[entry.id] : null)),
+        !status && !ruleEditor ? saveFeedback : null, listValidation)
     }
 
     // 规则中能落到具体型号的条目;通配符不是真实型号,只在规则视图展示
@@ -9010,7 +9008,7 @@ ${HUD_CSS}
       // 无额度时没有分母,只报今日花费;连定价都没有就没有可说的
       if (limit === null || limit === undefined) {
         if (currency === null) return null
-        return `${t('hudToday')} ${hudCostText(summary.today?.cost ?? 0, currency)}`
+        return `${t('hudToday')} ${hudCostText(summary.today?.cost, currency)}`
       }
       const used = hudLimitText(limit.spent, currency)
       const total = hudLimitText(limit.limit, currency)
@@ -9028,8 +9026,8 @@ ${HUD_CSS}
       } else {
         // 金额单看不知道量级:tokens 放前面,tooltip 一眼能对上「花了多少、用了多少」
         const tokensOf = (bucket) => formatTokensCompact(bucket?.tokens ?? 0)
-        costRows.push({ key: 'today', label: t('hudTipToday'), value: `${tokensOf(summary.today)} · ${hudCostExact(summary.today?.cost ?? 0, currency)}` })
-        costRows.push({ key: 'month', label: t('hudTipMonth'), value: `${tokensOf(summary.cycle)} · ${hudCostExact(summary.cycle?.cost ?? 0, currency)}` })
+        costRows.push({ key: 'today', label: t('hudTipToday'), value: `${tokensOf(summary.today)} · ${hudCostExact(summary.today?.cost, currency)}` })
+        costRows.push({ key: 'month', label: t('hudTipMonth'), value: `${tokensOf(summary.cycle)} · ${hudCostExact(summary.cycle?.cost, currency)}` })
         // 窗口内没有分钟行时两个速率都是 null:只报金额会看成分成 0,直接给占位
         const rateTokens = Number.isFinite(summary.tokensPerHour) ? `${formatTokensCompact(summary.tokensPerHour)}/h · ` : ''
         const rateCost = Number.isFinite(summary.ratePerHour) ? `${hudCostExact(summary.ratePerHour, currency)}/h` : COST_PLACEHOLDER
@@ -9062,15 +9060,21 @@ ${HUD_CSS}
       const plotHeight = HUD_SPARK_HEIGHT - HUD_SPARK_PAD * 2
       const stepX = plotWidth / (spark.length - 1)
       const baseline = HUD_SPARK_HEIGHT - HUD_SPARK_PAD
-      const points = spark.map((point, index) => ({
-        x: HUD_SPARK_PAD + index * stepX,
-        y: baseline - (Math.max(0, point.cost ?? 0) / max) * plotHeight,
-      }))
-      const line = points.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x} ${point.y}`).join(' ')
-      return {
-        line,
-        area: `${line} L${HUD_SPARK_PAD + plotWidth} ${baseline} L${HUD_SPARK_PAD} ${baseline} Z`,
-      }
+      // 未定价的小时不连线；各段独立闭合到基线。
+      const segments = []
+      let segment = []
+      spark.forEach(({ cost }, index) => {
+        if (!Number.isFinite(cost)) { segment = []; return }
+        if (!segment.length) segments.push(segment)
+        const x = HUD_SPARK_PAD + index * stepX
+        const y = baseline - Math.max(0, cost) / max * plotHeight
+        segment.push({ x, y })
+      })
+      const paths = segments.map(points => {
+        const line = points.map(({ x, y }, i) => `${i ? 'L' : 'M'}${x} ${y}`).join(' ')
+        return { line: points.length === 1 ? `${line} l0 0` : line, area: `${line} L${points.at(-1).x} ${baseline} L${points[0].x} ${baseline} Z` }
+      })
+      return { line: paths.map(path => path.line).join(' '), area: paths.map(path => path.area).join(' ') }
     }
 
     function hudBudgetRow(item, evaluation, currency, t) {
@@ -9234,7 +9238,7 @@ ${HUD_CSS}
       const budgets = Array.isArray(evaluation?.budgets) ? evaluation.budgets : []
       const currency = hudCurrencyOf(summary)
       const rateText = currency === null || !Number.isFinite(summary.ratePerHour) ? COST_PLACEHOLDER : `${formatCostCompact(summary.ratePerHour, currency)}/h`
-      const rateExact = currency === null ? null : `${formatCost(summary.ratePerHour ?? 0, currency)}/h`
+      const rateExact = rateText === COST_PLACEHOLDER ? null : `${formatCost(summary.ratePerHour, currency)}/h`
       const cacheText = Number.isFinite(summary.cacheHit) ? formatPercent(summary.cacheHit) : COST_PLACEHOLDER
       const metaOf = (totals) =>
         `${t('hudTokens', { n: formatTokensCompact(totals.tokens ?? 0) })} · ${t('hudRequests', { n: totals.requests ?? 0 })}`
@@ -9252,8 +9256,8 @@ ${HUD_CSS}
       return h('div', { className: 'ud-hud ud-hud--embedded' },
         h(CycleConfig, { key: 'cycle', t }),
         h('div', { className: 'ud-hud-cards', key: 'cards' },
-          card('today', t('hudToday'), hudCostText(summary.today?.cost ?? 0, currency), metaOf(summary.today ?? {}), hudCostExact(summary.today?.cost ?? 0, currency), t('hudTipTodayDesc')),
-          card('month', t('hudMonth'), hudCostText(summary.cycle?.cost ?? 0, currency), metaOf(summary.cycle ?? {}), hudCostExact(summary.cycle?.cost ?? 0, currency), t('hudTipMonthDesc')),
+          card('today', t('hudToday'), hudCostText(summary.today?.cost, currency), metaOf(summary.today ?? {}), hudCostExact(summary.today?.cost, currency), t('hudTipTodayDesc')),
+          card('month', t('hudMonth'), hudCostText(summary.cycle?.cost, currency), metaOf(summary.cycle ?? {}), hudCostExact(summary.cycle?.cost, currency), t('hudTipMonthDesc')),
           card('rate', t('hudRate'), rateText, Number.isFinite(summary.tokensPerHour) ? `${formatTokensCompact(summary.tokensPerHour)}/h` : null, rateExact, t('hudTipRateDesc')),
           card('cache', t('hudCacheHit'), cacheText, null, null, t('hudTipCacheDesc'))),
         h(WorkspaceUsagePanel, { key: 'workspace-usage', t, embedded: true }),
@@ -9307,7 +9311,7 @@ ${HUD_CSS}
       const summary = snapshot?.summary ?? null
       const foldSummary = summary === null
         ? ''
-        : `${t('hudToday')} ${hudCostText(summary.today?.cost ?? 0, hudCurrencyOf(summary))}`
+        : `${t('hudToday')} ${hudCostText(summary.today?.cost, hudCurrencyOf(summary))}`
       return h(SectionFold, {
         title: t('hudTitle'),
         description: t('hudSubtitle'),

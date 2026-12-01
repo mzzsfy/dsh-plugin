@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, symlink } from 'node:fs/promises'
+import { mkdtemp, mkdir, open, writeFile, readFile, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { createLayout } from '../src/managed-layout.mjs'
@@ -137,6 +137,69 @@ test('候选复扫和切槽共用一个 profile 临界区，安装与验证在�
     },
   })
   assert.deepEqual(events, ['install', 'validate', 'locked', 'scan', 'activate', 'released'])
+})
+
+test('切槽后即使关闭升级锁失败也保留切槽结论与残留锁', async t => {
+  const f = await setup(t)
+  const result = await f.api.performManagedUpgrade({
+    ...f, runningPackage: f.originalPackage, targetVersion: '2.0.0',
+    openUpgradeLock: async (...args) => {
+      const handle = await open(...args)
+      return {
+        writeFile: handle.writeFile.bind(handle),
+        async close() { await handle.close(); throw new Error('模拟关闭锁失败') },
+      }
+    },
+  })
+  assert.equal(result.switched, true)
+  assert.equal(await realpath(f.layout.link), result.targetPackage)
+  assert.equal(JSON.parse(await readFile(join(f.layout.root, 'upgrade.lock'), 'utf8')).operationId, result.operationId)
+})
+
+test('切槽前状态锁释放失败仍撤销清单，但保留升级锁', async t => {
+  const f = await setup(t)
+  const { saveManagedState } = await import('../src/managed-state.mjs')
+  const undo = t.mock.fn(async () => {})
+  const activate = t.mock.fn(async () => {})
+  await assert.rejects(f.api.performManagedUpgrade({
+    ...f, runningPackage: f.originalPackage, targetVersion: '2.0.0', activate,
+    beforeSwitch: async () => undo,
+    saveState: async (layout, state) => {
+      await saveManagedState(layout, state)
+      if (state.phase === 'awaiting-restart') throw Object.assign(new Error('模拟状态锁释放失败'), { stateLockReleaseFailed: true })
+    },
+  }), error => error.stateLockReleaseFailed && error.indeterminate && !error.requiresHostExit)
+  assert.equal(undo.mock.callCount(), 1)
+  assert.equal(activate.mock.callCount(), 0)
+  assert.equal(JSON.parse(await readFile(join(f.layout.root, 'upgrade.lock'), 'utf8')).pid, process.pid)
+})
+
+test('激活准备日志无法写入时在临界区撤销冷清单并保留旧链接', async t => {
+  const f = await setup(t)
+  const first = await f.api.performManagedUpgrade({ ...f, runningPackage: f.originalPackage, targetVersion: '2.0.0' })
+  const log = join(f.layout.root, 'log', 'entries.json')
+  await rm(log)
+  await mkdir(log)
+  const manifest = join(f.prefix, 'profile.json')
+  await writeFile(manifest, '["keep","hide"]')
+  let held = false
+  await assert.rejects(f.api.performManagedUpgrade({
+    ...f, runningPackage: first.targetPackage, targetVersion: '3.0.0',
+    withSwitchLock: async commit => {
+      held = true
+      try { return await commit() } finally { held = false }
+    },
+    beforeSwitch: async () => {
+      assert.equal(held, true)
+      await writeFile(manifest, '["keep"]')
+      return async () => {
+        assert.equal(held, true)
+        await writeFile(manifest, '["keep","hide"]')
+      }
+    },
+  }), error => error.rollbackFailed === false && error.requiresHostExit === false)
+  assert.equal(await readFile(manifest, 'utf8'), '["keep","hide"]')
+  assert.equal(await realpath(f.layout.link), first.targetPackage)
 })
 
 test('无法取得 profile 写锁时不复扫、不切槽、不要求退出', async t => {

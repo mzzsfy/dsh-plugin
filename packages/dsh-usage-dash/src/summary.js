@@ -5,12 +5,12 @@
 import { evaluateBudget, MINUTES_PER_HOUR, RATE_WINDOW_MINUTES } from './budget.js'
 import { CYCLE_DEFAULT, cycleWindowOf } from './cycle.js'
 import { costOf, matchPrice } from './pricing.js'
+import { forEachDailyCostRow, lastHourOfDay } from './query.js'
 import {
   GRANULARITY_DAILY,
   GRANULARITY_HOURLY,
   GRANULARITY_MINUTE,
   hourKey,
-  minuteKey,
   recentMinuteBuckets,
 } from './store.js'
 
@@ -25,8 +25,6 @@ const HOUR_START_SUFFIX = ':00:00'
 const MINUTE_START_SUFFIX = ':00'
 
 const toFiniteNumber = (value) => (Number.isFinite(value) ? value : 0)
-
-const emptyTotals = () => ({ cost: 0, tokens: 0, requests: 0 })
 
 // 宿主时钟与桶时区由依赖注入;缺省取进程时区,与路由默认口径一致
 const nowOf = (deps) => (typeof deps?.now === 'function' ? deps.now() : Date.now())
@@ -59,24 +57,22 @@ const totalTokensOf = (row) =>
   + toFiniteNumber(row.cacheReadTokens)
   + toFiniteNumber(row.cacheWriteTokens)
 
-// 一次计价:命中桶起点时刻的规则才计费,未命中保持 0(与面板的未定价口径一致)
-function pricedCostOf(row, rules, date) {
-  if (date === null) return 0
-  const price = matchPrice(rules, row.model, date)
-  return price ? costOf(price, row) : 0
-}
-
-// 所有读数共用的行级聚合:token 与请求数照计,费用只在命中规则时累加
+// 有用量而全未命中时费用未知；命中明确零价仍是已定价。
 function summarizeRows(rows, rules, suffix) {
-  const totals = emptyTotals()
+  let cost = null
+  let tokens = 0
+  let requests = 0
   for (const row of rows) {
     const date = bucketStartOf(row.bucket, suffix)
     if (date === null) continue
-    totals.tokens += totalTokensOf(row)
-    totals.requests += toFiniteNumber(row.requests)
-    totals.cost += pricedCostOf(row, rules, date)
+    const rowTokens = totalTokensOf(row)
+    tokens += rowTokens
+    requests += toFiniteNumber(row.requests)
+    if (rowTokens === 0) continue
+    const price = matchPrice(rules, row.model, date)
+    if (price) cost = (cost ?? 0) + costOf(price, row)
   }
-  return totals
+  return { cost: tokens === 0 ? 0 : cost, tokens, requests }
 }
 
 // 缓存命中率(百分比 0-100)与面板卡片同源:命中 token ÷(命中 + 未缓存输入 + 缓存写入)
@@ -116,31 +112,51 @@ function ratePerHourOf(rows, rules, window) {
   // 窗口内一条行都没有就没有速率可言:给 null 让客户端省略,别把「无数据」画成 0/h
   const empty = inWindow.length === 0
   return {
-    cost: totals.cost * scale,
-    tokens: totals.tokens * scale,
+    cost: empty || totals.cost === null ? null : totals.cost * scale,
     perHourTokens: empty ? null : totals.tokens * scale,
   }
 }
 
-// 逐小时序列以宿主墙钟桶键回传,缺行补零(没有花费的小时不代表没有数据)
+// 小时槽与摘要共用计价口径，空槽补零。
 function sparkOf(rows, rules, keys) {
-  const costs = new Map(keys.map((key) => [key, 0]))
-  for (const row of rows) {
-    if (!costs.has(row.bucket)) continue
-    const date = bucketStartOf(row.bucket, HOUR_START_SUFFIX)
-    costs.set(row.bucket, costs.get(row.bucket) + pricedCostOf(row, rules, date))
-  }
-  return keys.map((key) => ({ t: key, cost: costs.get(key) }))
+  const byHour = Map.groupBy(rows, (row) => row.bucket)
+  return keys.map((t) => ({ t, cost: summarizeRows(byHour.get(t) ?? [], rules, HOUR_START_SUFFIX).cost }))
 }
 
-// 费用读数与预算共用同一日档聚合:今日 = 日桶键等于宿主本地日的行,
-// monthly = 用户套餐周期窗口内的行(自然月只是其中一种口径,配置键沿用 monthly)
-function spentOf(dailyRows, rules, window) {
-  return {
-    daily: summarizeRows(dailyRows.filter((row) => row.bucket === window.today), rules, DAY_START_SUFFIX).cost,
-    monthly: summarizeRows(dailyRows, rules, DAY_START_SUFFIX).cost,
+// 日内价需要周期内的小时明细；摘要的近一天序列与周期合并成一次小时查询。
+async function readPeriod(store, rules, window, sparkKeys = []) {
+  const intraday = rules.some((rule) => Array.isArray(rule?.conditions) && rule.conditions.some((c) => c?.kind === 'dailyWindow'))
+  const dailyRows = await store.rangeRows(GRANULARITY_DAILY, window.from, window.to)
+  let hourRows = []
+  if (intraday || sparkKeys.length) {
+    const first = sparkKeys[0]
+    const from = intraday && (!first || window.from < first) ? window.from : first
+    const to = intraday ? lastHourOfDay(window.to) : sparkKeys.at(-1)
+    hourRows = await store.rangeRows(GRANULARITY_HOURLY, from, to)
   }
+  const todayRows = dailyRows.filter((row) => row.bucket === window.today)
+  const dailyRules = intraday ? [] : rules
+  const today = summarizeRows(todayRows, dailyRules, DAY_START_SUFFIX)
+  const cycle = summarizeRows(dailyRows, dailyRules, DAY_START_SUFFIX)
+  if (intraday) {
+    // undefined 尚无计费行，null 有用量但尚未命中，数字为已计价小计。
+    let todayCost
+    let cycleCost
+    const accumulate = (subtotal, cost) => cost === null ? (subtotal ?? null) : (subtotal ?? 0) + cost
+    forEachDailyCostRow(hourRows, dailyRows, (row, date, day) => {
+      if (day < window.from || day > window.to) return
+      const price = matchPrice(rules, row.model, date)
+      const cost = price ? costOf(price, row) : null
+      cycleCost = accumulate(cycleCost, cost)
+      if (day === window.today) todayCost = accumulate(todayCost, cost)
+    })
+    if (todayCost !== undefined) today.cost = todayCost
+    if (cycleCost !== undefined) cycle.cost = cycleCost
+  }
+  return { today, cycle, todayRows, hourRows }
 }
+
+const spentOf = ({ today, cycle }) => ({ daily: today.cost ?? 0, monthly: cycle.cost ?? 0 })
 
 // deps: { store, pricing, now, timeZone }
 export async function buildSummary(deps) {
@@ -150,19 +166,15 @@ export async function buildSummary(deps) {
   const sparkKeys = sparkKeysOf(deps, nowMs)
   const rateWindow = rateWindowOf(deps, nowMs)
   await flushStore(deps)
-  // 三次读覆盖三档:日档出今日/本周期,小时档出序列,分钟档出速率
-  const dailyRows = await deps.store.rangeRows(GRANULARITY_DAILY, window.from, window.to)
-  const hourRows = await deps.store.rangeRows(GRANULARITY_HOURLY, sparkKeys[0], sparkKeys[sparkKeys.length - 1])
+  const { today, cycle, todayRows, hourRows } = await readPeriod(deps.store, rules, window, sparkKeys)
   const minuteRows = await deps.store.rangeRows(GRANULARITY_MINUTE, rateWindow.from, rateWindow.to)
-  const todayRows = dailyRows.filter((row) => row.bucket === window.today)
   const rate = ratePerHourOf(minuteRows, rules, rateWindow)
   return {
     currency: currencyOf(rules),
-    today: summarizeRows(todayRows, rules, DAY_START_SUFFIX),
+    today,
     // 周期窗口随用户套餐口径变化,起止一并回传供界面标注
-    cycle: { from: window.from, to: window.to, ...summarizeRows(dailyRows, rules, DAY_START_SUFFIX) },
-    // 窗口内没有分钟行时速率是「不知道」而不是 0:两个字段一起给 null,别画成 0/h
-    ratePerHour: rate.perHourTokens === null ? null : rate.cost,
+    cycle: { from: window.from, to: window.to, ...cycle },
+    ratePerHour: rate.cost,
     tokensPerHour: rate.perHourTokens,
     spark: sparkOf(hourRows, rules, sparkKeys),
     cacheHit: cacheHitOf(todayRows),
@@ -175,8 +187,7 @@ export async function readSpent(deps) {
   const rules = rulesOf(deps)
   const window = cycleWindow(deps, nowMs)
   await flushStore(deps)
-  const dailyRows = await deps.store.rangeRows(GRANULARITY_DAILY, window.from, window.to)
-  return spentOf(dailyRows, rules, window)
+  return spentOf(await readPeriod(deps.store, rules, window))
 }
 
 // /budget 的状态块:配置经 deps.budget.config(),花费经同一日档聚合,速率取分钟档
@@ -190,7 +201,7 @@ export async function buildBudgetStatus(deps) {
   const window = cycleWindow(deps, nowMs)
   const rateWindow = rateWindowOf(deps, nowMs)
   await flushStore(deps)
-  const dailyRows = await deps.store.rangeRows(GRANULARITY_DAILY, window.from, window.to)
+  const period = await readPeriod(deps.store, rules, window)
   const minuteRows = await deps.store.rangeRows(GRANULARITY_MINUTE, rateWindow.from, rateWindow.to)
   const ratePerHour = ratePerHourOf(minuteRows, rules, rateWindow)
   // 顶层摊平评估结果:消费方读 budgets/eta/action 即可,不必再拆 evaluation 一层
@@ -198,6 +209,6 @@ export async function buildBudgetStatus(deps) {
     config,
     currency: currencyOf(rules),
     tokensPerHour: ratePerHour.perHourTokens,
-    ...evaluateBudget({ config, spent: spentOf(dailyRows, rules, window), ratePerHour: ratePerHour.cost, now: nowMs }),
+    ...evaluateBudget({ config, spent: spentOf(period), ratePerHour: ratePerHour.cost ?? 0, now: nowMs }),
   }
 }

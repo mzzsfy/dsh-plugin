@@ -10,3 +10,18 @@ export function memoryStorage() {
 export const provider = (id = 'ts-one', adapterId = 'tushare') => ({ id, adapterId, enabled: true, credentialRef: 'DSH_STOCK_TUSHARE_TOKEN', quotaGroup: 'account-one', budget: { requestsPerMinute: 50, dailyRequestLimit: null, billingUnit: 'request', symbolCreditsPerMinute: null, capabilityLimits: { quotes: 50, catalog: 10, calendar: 10 } } })
 export const route = (primaryInstanceId = 'ts-one', market = 'XSHG', capability = 'quotes') => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: 'equity', primaryInstanceId, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
 export const operation = (n = 1, expectedRevision = 0) => ({ operationId: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, expectedRevision, action: 'test', payload: { n } })
+
+export async function waitForCatalog(app, market, predicate) {
+  for (let turn = 0; turn < 300; turn++) {
+    const state = app.snapshot().catalogs.find(entry => entry.market === market && entry.capability === 'catalog')
+    if (state && predicate(state)) return state
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error(`目录未到达预期状态: ${market}`)
+}
+
+export async function syncCatalog(app, market) {
+  const results = await app.sync({ market, expectedRoutingRevision: app.snapshot().routingRevision })
+  if (!results.some(entry => entry.capability === 'catalog' && entry.ok)) throw new Error(`目录任务未受理: ${market}`)
+  return waitForCatalog(app, market, entry => entry.complete && !entry.syncing)
+}

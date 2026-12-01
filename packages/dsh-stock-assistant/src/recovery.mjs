@@ -13,7 +13,7 @@ export function createRecovery({ getConfig, router, executor, canProbe = () => t
       const epoch = router.selections()[route.id]?.routeEpoch
       if (epoch === undefined) continue
       for (const id of router.recoveryCandidates(route.id)) {
-        if (signal?.aborted) return
+        if (signal?.aborted || !executor.idle()) return
         const instance = getConfig().providers.find(p => p.id === id && p.enabled !== false && p.budget?.requestsPerMinute !== null)
         if (!instance || !canProbe(route, instance, routingRevision)) continue
         let ready = false, failure

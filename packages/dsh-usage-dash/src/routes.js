@@ -9,11 +9,11 @@
 import { z } from 'zod'
 
 import { withRouteGate } from './route-gate.mjs'
-import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCosts } from './query.js'
+import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCosts, lastHourOfDay } from './query.js'
 import { CYCLE_DEFAULT, cycleWindowOf } from './cycle.js'
 import { buildBudgetStatus, buildSummary } from './summary.js'
 import { simulateWhatIf } from './whatif.js'
-import { CURRENCIES, CONDITION_KINDS, GLOBAL_DEFAULT_MODEL, UNIT_PER_MILLION, isTwoSegmentModel } from './pricing.js'
+import { CURRENCIES, CONDITION_KINDS, UNIT_PER_MILLION, isTwoSegmentModel } from './pricing.js'
 import { FEATURE_KEYS, normalizeFeatures } from './features.js'
 import {
   GRANULARITY_DAILY,
@@ -62,7 +62,6 @@ const MESSAGE_BACKUP_UNAVAILABLE = `${ERROR_PREFIX}backup snapshot unavailable`
 const MESSAGE_METHOD_NOT_ALLOWED = `${ERROR_PREFIX}method not allowed`
 const MESSAGE_RANGE_REQUIRED = `${ERROR_PREFIX}from and to are required`
 const MESSAGE_INVALID_PRICING = `${ERROR_PREFIX}invalid pricing rules`
-const MESSAGE_PRICING_FALLBACK_REQUIRED = `${ERROR_PREFIX}an unconditional */* fallback is required`
 const MESSAGE_INVALID_FEATURES = `${ERROR_PREFIX}invalid feature switches`
 const MESSAGE_FEATURES_UNAVAILABLE = `${ERROR_PREFIX}feature switches unavailable`
 const MESSAGE_INVALID_CYCLE = `${ERROR_PREFIX}invalid billing cycle`
@@ -80,10 +79,6 @@ const METHOD_GET = 'GET'
 const METHOD_POST = 'POST'
 const QUERY_SEPARATOR = /[?#]/
 const EMPTY_BUCKET = ''
-
-// D 端点按同窗口 H 行折叠费用:H 桶串字典序大于日键,读 H 行时上界补足当日末小时
-const HOUR_LABEL_WIDTH = 2
-const LAST_HOUR_OF_DAY = `T${String(HOURS_PER_DAY - 1).padStart(HOUR_LABEL_WIDTH, '0')}`
 
 // 定价规则 wire 契约:kind 判别取 pricing 模块常量,单一来源;未知键由 zod 剥离
 const WEEKDAY_MIN = 0
@@ -267,7 +262,7 @@ async function aggregateWithPricing(deps, granularity, from, to, workspaceId) {
   const pricing = deps.pricing
   if (pricing?.active) {
     const costRows = granularity === GRANULARITY_DAILY
-      ? await readRows(deps.store, GRANULARITY_HOURLY, from, `${to}${LAST_HOUR_OF_DAY}`, workspaceId)
+      ? await readRows(deps.store, GRANULARITY_HOURLY, from, lastHourOfDay(to), workspaceId)
       : rows
     const fallbackRows = granularity === GRANULARITY_DAILY ? rows : []
     value = attachCosts(value, costRows, granularity, pricing.rules(), fallbackRows)
@@ -329,9 +324,6 @@ const pricingHandler = (deps) => async (req, res) => {
   }
   const parsed = pricingRulesSchema.safeParse((await readJsonBody(req))?.rules)
   if (!parsed.success) throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_INVALID_PRICING)
-  if (parsed.data.length > 0 && !parsed.data.some((rule) => rule.model === GLOBAL_DEFAULT_MODEL && rule.conditions.length === 0)) {
-    throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_PRICING_FALLBACK_REQUIRED)
-  }
   const rules = await pricing.replace(parsed.data)
   writeJson(res, { ok: true, value: { revision: pricing.revision(), rules } })
 }

@@ -219,8 +219,8 @@ async function api(url, options) {
 // 后续挂载保持现拉,不因复用旧快照而退化
 let statusPrefetch = api(STATUS_URL).catch(() => null)
 
-function post(url, body) {
-  return api(url, { method: 'POST', body: body === undefined ? '{}' : JSON.stringify(body) })
+function post(url, body, signal) {
+  return api(url, { method: 'POST', body: body === undefined ? '{}' : JSON.stringify(body), signal })
 }
 
 // 升级和启动健康复查共用一个顺序状态请求；仅升级可脱离面板继续观察。
@@ -640,7 +640,7 @@ function WhitelistPicker(props) {
           ? h('div', { className: 'dm-whitelist__empty' }, '当前没有插件')
           : null,
       h('div', { className: 'dm-field__hint' },
-        '保留旧版设置；当前不参与升级，也不能绕过插件兼容检查。'),
+        '安全模式升级时保留选中的插件；白名单不会豁免兼容检查。'),
       props.busy ? h('span', { className: 'dm-meta' }, '保存中…') : null,
     ),
   )
@@ -659,16 +659,19 @@ function installDisabled(status, busy, restarting) {
 // LOGIC-END installDisabled
 
 // LOGIC-BEGIN canStartInstall
-function canStartInstall(status, busy, restarting, preflight) {
-  return !installDisabled(status, busy, restarting)
-    && preflight?.ok === true && preflight.environmentOk !== false && !(preflight.pluginSummary?.block > 0)
+function canStartInstall(status, busy, restarting, preflight, safeMode = false) {
+  if (installDisabled(status, busy, restarting) || preflight?.ok !== true) return false
+  return safeMode ? preflight.safeMode?.available === true && typeof preflight.safeMode.fingerprint === 'string'
+    : preflight.environmentOk !== false && !(preflight.pluginSummary?.block > 0)
 }
 // LOGIC-END canStartInstall
 
 // LOGIC-BEGIN preflightSummaryLine
-function preflightSummaryLine(preflight) {
+function preflightSummaryLine(preflight, safeMode = false) {
   if (!preflight) return '尚未检查'
+  if (safeMode && preflight.ok === true && preflight.safeMode?.available === true) return '检查通过'
   if (preflight.environmentOk === false) return '环境检查未通过'
+  if (safeMode) return preflight.safeMode?.reason || '安全模式检查未通过'
   if (preflight.pluginSummary?.block > 0) return '插件不兼容，已阻止安装；请先处理下方兼容明细。'
   return preflight.ok === true ? '检查通过' : '检查未通过'
 }
@@ -978,25 +981,34 @@ function UpgradeCard(props) {
   )
 }
 
-// 安全模式恢复卡:只展示宿主记录内的插件,恢复动作由 host 逐个启用,不接收任意插件名。
+// 冷安全模式按记录逐个恢复；旧记录保留原有批量操作。
 function SafeModeCard(props) {
   const record = props.status.safeMode
   if (!record || record.active !== true || !Array.isArray(record.disabled) || record.disabled.length === 0) return null
+  const cold = record.kind === 'cold'
+  const busy = Boolean(props.busy.safeMode)
+  const disabled = busy || Boolean(props.restarting)
+  const pluginBadge = (plugin) => h('span', { className: 'dm-badge', key: plugin.name }, plugin.name + (plugin.version ? ' ' + plugin.version : ''))
   return h('div', { className: 'dm-card' },
     h('div', { className: 'dm-card__head' },
       h('span', { className: 'dm-card__title' }, '安全模式'),
-      h('div', { className: 'dm-card__actions' },
-        h('button', {
-          className: 'dm-btn',
-          disabled: props.busy.safeMode || props.restarting,
-          onClick: props.onRestore,
-        }, props.busy.safeMode ? '恢复中…' : '恢复全部插件'))),
+      !cold ? h('div', { className: 'dm-card__actions' },
+        h('button', { className: 'dm-btn', disabled, onClick: () => props.onRestore() }, busy ? '恢复中…' : '恢复全部插件')) : null),
     h('div', { className: 'dm-field' },
       h('span', { className: 'dm-field__label' }, '已禁用'),
       h('div', { className: 'dm-field__main' },
-        h('div', { className: 'dm-field__control' },
-          record.disabled.map((plugin) => h('span', { className: 'dm-badge', key: plugin.name }, plugin.name + (plugin.version ? ' ' + plugin.version : '')))),
-        h('div', { className: 'dm-field__hint' }, '这些插件在升级前被临时禁用;恢复后需重启宿主生效。'))),
+        cold ? record.disabled.map((plugin) => h('div', { className: 'dm-field__control', key: plugin.name },
+          pluginBadge(plugin),
+          h('button', {
+            className: 'dm-btn',
+            disabled: disabled || record.recoverable !== true,
+            'aria-label': '启用 ' + plugin.name,
+            onClick: () => props.onRestore(plugin.name),
+          }, busy ? '恢复中…' : '启用')))
+          : h('div', { className: 'dm-field__control' }, record.disabled.map(pluginBadge)),
+        h('div', { className: 'dm-field__hint' }, cold
+          ? record.recoverable === true ? '这些插件在安全模式升级时被停用，可按需逐项启用。' : '目标版本尚未确认健康，暂不能启用；请核对升级状态。'
+          : '这些插件在升级前被临时禁用;恢复后需重启宿主生效。'))),
   )
 }
 
@@ -1036,29 +1048,56 @@ function switchToggle(props) {
   ]
 }
 
-// 安装确认弹窗:展示版本变更与宿主单独升级的预检。
-// 重装修复(目标==运行版本)与回退(目标低于运行版本)是面板显式意图,窗内分类说明;
-// 自动重启为单次意图(默认开),关闭则安装后宿主继续运行,手动重启加载新版本。
-// 预检失败不允许绕过:宁可阻止一次安装,也不让用户在未知环境上切换。
+// 安装确认弹窗:普通和安全模式各自预检,切换后不沿用旧报表。
 function UpgradeDialog(props) {
   const status = props.status
+  const targetVersion = status.channelLatest
   const changeLine = buildInstallChangeLine(status)
   const [autoRestart, setAutoRestart] = useState(true)
-  const [preflight, setPreflight] = useState(null)
-  const [preflightError, setPreflightError] = useState(null)
-  const [attempt, setAttempt] = useState(0)
+  const [intent, setIntent] = useState({ safeMode: false })
+  const [result, setResult] = useState(null)
+  const [optionReport, setOptionReport] = useState(null)
+  const options = optionReport && optionReport.targetVersion === targetVersion ? optionReport.options : null
+  const safeModeSupported = status.safeModeUpgradeAvailable === true
+  const safeMode = safeModeSupported && intent.safeMode
   useEffect(() => {
-    let active = true
-    setPreflight(null)
-    setPreflightError(null)
-    post(PREFLIGHT_URL, { targetVersion: status.channelLatest })
-      .then((report) => { if (active) setPreflight(report) })
-      .catch((error) => { if (active) setPreflightError(error?.message ?? String(error)) })
-    return () => { active = false }
-  }, [status.channelLatest, attempt])
+    const controller = new AbortController()
+    const request = { targetVersion, intent, safeMode }
+    const payload = safeMode ? { targetVersion, safeMode: true } : { targetVersion }
+    if (safeMode && intent.whitelist !== undefined) payload.safeModeWhitelist = intent.whitelist
+    setResult(null)
+    post(PREFLIGHT_URL, payload, controller.signal)
+      .then((report) => {
+        if (controller.signal.aborted) return
+        if (safeMode) setOptionReport(Array.isArray(report.safeMode?.options) ? { targetVersion, options: report.safeMode.options } : null)
+        setResult({ ...request, report })
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setResult({ ...request, error: error?.message ?? String(error) })
+      })
+    return () => controller.abort()
+  }, [targetVersion, safeMode, intent])
+  // 新意图首帧也必须禁提交,不能等 effect 清理旧报表。
+  const current = result?.targetVersion === targetVersion && result?.intent === intent && result?.safeMode === safeMode ? result : null
+  const preflight = current?.report ?? null
+  const preflightError = current?.error ?? null
+  const coldPreview = preflight?.safeMode
+  const candidates = coldPreview?.candidates ?? []
+  const selected = new Set(intent.whitelist ?? options?.filter(row => row.selected).map(row => row.name))
+  function toggleWhitelist(name, checked) {
+    setIntent(previous => {
+      const next = new Set(previous.whitelist ?? selected)
+      if (checked) next.add(name)
+      else next.delete(name)
+      return { ...previous, whitelist: [...next] }
+    })
+  }
+  const safeModeDisabled = !safeMode && preflight !== null && coldPreview?.available !== true
   const startDisabled = preflightError !== null
-    || !canStartInstall(status, props.busy, props.restarting, preflight)
-  const finishLine = autoRestart
+    || (safeMode && intent.whitelist !== undefined && !Array.isArray(coldPreview?.options))
+    || !canStartInstall(status, props.busy, props.restarting, preflight, safeMode)
+  const restartAfterInstall = safeMode || autoRestart
+  const finishLine = restartAfterInstall
     ? '安装完成后宿主将立即退出切换版本:托管启动时由进程管理器拉起,手动终端启动时需你重新运行宿主;页面随宿主恢复自动刷新。'
     : '安装完成后宿主继续运行当前版本,需手动重启宿主加载新版本;重启前不能再次发起升级。'
   return h('div', { className: 'dm-dialog__mask', onClick: props.onCancel },
@@ -1066,11 +1105,32 @@ function UpgradeDialog(props) {
       h('div', { className: 'dm-dialog__title' }, '确认安装'),
       h('div', { className: 'dm-dialog__hint' }, '版本变更:当前 运行 ' + (status.runningVersion || '未知') + ' / 已装 ' + (status.installedVersion || '未知')),
       h('div', { className: 'dm-notice dm-notice--warn' }, changeLine),
-      h('div', { className: 'dm-dialog__hint' }, '升级前检查:' + preflightSummaryLine(preflight)),
+      safeModeSupported ? h('label', { className: 'dm-switch' },
+        ...switchToggle({ checked: safeMode, disabled: safeModeDisabled, onChange: (e) => {
+           const checked = e.target.checked
+           setOptionReport(null)
+           setIntent({ safeMode: checked })
+         } }),
+        '使用安全模式升级') : null,
+      safeModeSupported && safeModeDisabled && coldPreview?.reason
+        ? h('div', { className: 'dm-dialog__hint' }, '安全模式不可用：' + coldPreview.reason) : null,
+      safeMode && (options !== null || intent.whitelist !== undefined) ? h('div', { role: 'group', 'aria-label': '本次安全模式白名单' },
+        h('div', null, '本次安全模式白名单'),
+        h('div', { className: 'dm-dialog__hint' }, '勾选的第三方插件将在本次升级中保留，改动仅对本次生效。'),
+        options?.length === 0 && coldPreview?.available === true
+          ? h('div', { className: 'dm-whitelist__empty' }, '没有可选的第三方插件') : null,
+        options?.length > 0 ? h('div', { className: 'dm-whitelist' }, options.map(row => h('label', { key: row.name, className: 'dm-switch' },
+          ...switchToggle({ checked: selected.has(row.name), onChange: e => toggleWhitelist(row.name, e.target.checked) }),
+          h('span', { className: 'dm-whitelist__body' }, row.name + (row.version ? ' ' + row.version : ''))))) : null,
+        intent.whitelist !== undefined ? h('button', { className: 'dm-btn dm-btn--ghost', onClick: () => {
+          setOptionReport(null)
+          setIntent({ safeMode: true })
+        } }, '恢复默认白名单') : null) : null,
+      h('div', { className: 'dm-dialog__hint', 'aria-live': 'polite' }, '升级前检查:' + preflightSummaryLine(preflight, safeMode)),
       preflightError !== null
         ? h('div', { className: 'dm-notice dm-notice--error' },
             '检查失败:' + preflightError,
-            h('button', { className: 'dm-btn dm-btn--ghost', onClick: () => setAttempt(attempt + 1) }, '重试'))
+            h('button', { className: 'dm-btn dm-btn--ghost', onClick: () => setIntent(previous => ({ ...previous })) }, '重试'))
         : null,
       preflight === null && preflightError === null
         ? h('div', { className: 'dm-skeleton', 'aria-busy': 'true' },
@@ -1087,14 +1147,23 @@ function UpgradeDialog(props) {
       preflight !== null && Array.isArray(preflight.plugins) && preflight.plugins.length > 0
         ? h('details', { className: 'dm-details' },
             h('summary', null, '插件兼容明细(' + ((preflight.pluginSummary && preflight.pluginSummary.warn) || 0) + ' 未验证 / ' + ((preflight.pluginSummary && preflight.pluginSummary.block) || 0) + ' 不兼容)'),
-            h('div', { className: 'dm-checks' }, preflight.plugins.map((plugin) => h('div', { className: 'dm-check', key: plugin.name },
-              h('span', { className: 'dm-check__status dm-check__status--' + plugin.status }, plugin.status === 'ok' ? '通过' : plugin.status === 'warn' ? '注意' : '阻断'),
-              h('div', { className: 'dm-check__body' },
-                h('div', null, plugin.name + (plugin.version ? ' ' + plugin.version : '')),
-                h('div', { className: 'dm-check__detail' }, plugin.reasons.join('; ')))))))
+            h('div', { className: 'dm-checks' }, preflight.plugins.map((plugin) => {
+              const willDisable = safeMode && candidates.some(row => row.name === plugin.name)
+              const finding = willDisable ? 'warn' : plugin.status
+              return h('div', { className: 'dm-check', key: plugin.name },
+                h('span', { className: 'dm-check__status dm-check__status--' + finding }, willDisable ? '将停用' : finding === 'ok' ? '通过' : finding === 'warn' ? '注意' : '阻断'),
+                h('div', { className: 'dm-check__body' },
+                  h('div', null, plugin.name + (plugin.version ? ' ' + plugin.version : '')),
+                  h('div', { className: 'dm-check__detail' }, plugin.reasons.join('; '))))
+            })))
         : null,
-      h('div', { className: 'dm-dialog__hint' },
-        '插件同步升级不可用：当前宿主未接入离线升级控制器。本次仅安装宿主，不会更新或禁用插件。'),
+      safeMode && candidates.length > 0
+        ? h('div', { className: 'dm-dialog__hint' }, '以下插件将在切换版本前临时禁用，升级后可逐项启用：',
+            h('div', { className: 'dm-checks' }, candidates.map((plugin) => h('div', { className: 'dm-check__body', key: plugin.name },
+              plugin.name + (plugin.version ? ' ' + plugin.version : ''))))) : null,
+      h('div', { className: 'dm-dialog__hint' }, safeMode
+        ? '安全模式只安装宿主，不更新插件，切换版本时立即重启。'
+        : '插件同步升级不可用：当前宿主未接入离线升级控制器。本次仅安装宿主，不会更新或禁用插件。'),
       h('div', { className: 'dm-dialog__hint' }, finishLine),
       h('div', { className: 'dm-dialog__hint' },
         h('div', { className: 'dm-field__control' },
@@ -1108,7 +1177,7 @@ function UpgradeDialog(props) {
             h('br'),
             '点击「开始安装」后，插件会在安装前更新 DSH 用户目录中的 rescue.txt（默认 ~/.dsh/rescue.txt）。'))),
       h('label', { className: 'dm-switch' },
-        ...switchToggle({ checked: autoRestart, onChange: (e) => setAutoRestart(e.target.checked) }),
+        ...switchToggle({ checked: restartAfterInstall, disabled: safeMode, onChange: (e) => setAutoRestart(e.target.checked) }),
         '安装后自动重启宿主',
       ),
       h('div', { className: 'dm-dialog__actions' },
@@ -1116,7 +1185,7 @@ function UpgradeDialog(props) {
         h('button', {
           className: 'dm-btn dm-btn--primary',
           disabled: startDisabled,
-          onClick: () => props.onConfirm(status.channelLatest, autoRestart),
+          onClick: () => props.onConfirm(targetVersion, restartAfterInstall, safeMode, coldPreview?.fingerprint, intent.whitelist),
         }, preflight === null ? '检查中…' : '开始安装'),
       ),
     ),
@@ -1432,10 +1501,12 @@ function MaintainApp() {
     submitEdit(SAFE_MODE_WHITELIST_URL, { plugins: list }, 'safeModeWhitelist', (error) => '保存失败:' + (error && error.message ? error.message : String(error)))
   }
 
-  function onUpgrade(targetVersion, autoRestart) {
+  function onUpgrade(targetVersion, autoRestart, safeMode, safeModeFingerprint, safeModeWhitelist) {
     setUpgradeDialogOpen(false)
     markBusy('upgrade', true)
-    post(UPGRADE_URL, { targetVersion, autoRestart })
+    const payload = safeMode ? { targetVersion, safeMode: true, autoRestart: true, safeModeFingerprint } : { targetVersion, autoRestart }
+    if (safeMode && safeModeWhitelist !== undefined) payload.safeModeWhitelist = safeModeWhitelist
+    post(UPGRADE_URL, payload)
       .then((next) => {
         const snapshot = next && next.status ? next.status : next
         setStatus(snapshot); setError(null)
@@ -1447,11 +1518,11 @@ function MaintainApp() {
       .then(() => markBusy('upgrade', false))
   }
 
-  function onRestoreSafeMode() {
+  function onRestoreSafeMode(name) {
     markBusy('safeMode', true)
-    post(SAFE_MODE_RESTORE_URL, {})
+    post(SAFE_MODE_RESTORE_URL, name === undefined ? {} : { name })
       .then((result) => {
-        notify(result.restored ? '已恢复 ' + result.count + ' 个插件,重启宿主后生效' : '部分插件恢复失败,请查看面板状态', result.restored ? 'ok' : 'error')
+        notify(result.restored ? '已恢复 ' + result.count + ' 个插件' + (result.requiresRestart ? '，重启宿主后生效' : '') : '插件恢复失败：' + (result.failures ?? []).map(row => row.error || row.name).join('；'), result.restored ? 'ok' : 'error')
         return load()
       })
       .catch((restoreError) => notify('恢复失败:' + (restoreError && restoreError.message ? restoreError.message : String(restoreError)), 'error'))

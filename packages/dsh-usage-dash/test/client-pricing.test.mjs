@@ -8,9 +8,7 @@ const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', 
 const {
   MODEL_USAGE_PROJECTION,
   buildSessionCostItem,
-  ensureGlobalDefault,
   isDefaultLayer,
-  ensureModelDefaults,
   normalizePricingRules,
   partitionGroupOf,
   pricingLayerRule,
@@ -107,26 +105,13 @@ test('Given 无规则 When buildSessionCostItem Then 不显示费用项而不是
   assert.equal(value, null)
 })
 
-test('Given 规则表无 */* When ensureGlobalDefault Then 补一条可编辑的未配置槽', () => {
-  const ensured = ensureGlobalDefault([rule('a/b')], '¥')
-  assert.equal(ensured.synthetic, true)
-  assert.equal(ensured.rules.at(-1).model, '*/*')
-  assert.deepEqual(ensured.rules.at(-1).price, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
-})
-
-test('Given 规则表已有 */* 默认价 When ensureGlobalDefault Then 不重复合成', () => {
-  const existing = rule('*/*', price(1, 4, 0.02, 0))
-  const ensured = ensureGlobalDefault([existing], '¥')
-  assert.equal(ensured.synthetic, false)
-  assert.equal(ensured.rules.length, 1)
-  assert.equal(ensured.rules[0], existing)
-})
-
-test('Given 只有 */* 条件规则 When ensureGlobalDefault Then 仍补默认槽', () => {
-  const conditional = rule('*/*', price(1), [{ kind: 'weekdays', days: [1] }])
-  const ensured = ensureGlobalDefault([conditional], '¥')
-  assert.equal(ensured.synthetic, true)
-  assert.deepEqual(ensured.rules.map((item) => [item.model, item.conditions.length]), [['*/*', 1], ['*/*', 0]])
+test('Given 只配置 09:00–10:00 时段 When 计算窗口外与窗口内的费用 Then 窗口外未计价而非沿用窗口价', () => {
+  const rules = [rule('a/b', price(1, 2, 0, 0), [{ kind: 'dailyWindow', from: '09:00', to: '10:00' }])]
+  const costAt = hour => buildSessionCostItem(usage(), modelUsage([{
+    time: at(hour), model: 'a/b', uncachedInputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+  }]), rules, prefs, t)
+  assert.deepEqual(costAt(12), { text: '—', unpriced: 1 })
+  assert.deepEqual(costAt(9), { text: '费用 ≈ ¥1.00', unpriced: 0 })
 })
 
 test('Given 组内首条无条件规则 When partitionGroupOf Then 首条是默认价而非末条', () => {
@@ -159,6 +144,12 @@ test('Given 默认层已填价 When 添加时段价 Then 四桶价格照抄默�
   assert.equal(layer.model, '')
 })
 
+test('Given 无默认层 When 添加时段价 Then 四桶均为数字零且时段覆盖全天', () => {
+  const layer = pricingLayerRule('¥')
+  assert.deepEqual(layer.price, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
+  assert.deepEqual(layer.conditions, [{ kind: 'dailyWindow', from: '00:00', to: '23:59' }])
+})
+
 test('Given 默认层价格留空 When 添加时段价 Then 价格留空待填且仍带全天条件', () => {
   const layer = pricingLayerRule('¥', rule('a/b', price('', '', '', '')))
   assert.deepEqual(layer.price, { input: '', output: '', cacheRead: '', cacheWrite: '' })
@@ -171,17 +162,9 @@ test('Given 有条件的规则与无条件规则 When 判断默认层 Then 只�
   assert.equal(isDefaultLayer(rule('a/b', price(1), [{ kind: 'weekdays', days: [1] }])), false)
 })
 
-test('Given 模型只有时段层 When 补齐默认价 Then 按首层价格补一条无条件层', () => {
-  const base = { input: 5, output: 6, cacheRead: 0.5, cacheWrite: 0 }
-  const rules = [rule('*/*', price(1)), rule('a/b', base, [{ kind: 'dailyWindow', from: '09:00', to: '18:00' }])]
-  const filled = ensureModelDefaults(rules)
-  const layers = filled.filter((item) => item.model === 'a/b')
-  assert.equal(layers.length, 2)
-  assert.deepEqual(layers.find(isDefaultLayer).price, base)
-  assert.deepEqual(layers.find(isDefaultLayer).conditions, [])
-})
-
-test('Given 模型已有默认层 When 补齐默认价 Then 原样返回不重复补', () => {
-  const rules = [rule('*/*', price(1)), rule('a/b', price(2))]
-  assert.deepEqual(ensureModelDefaults(rules).map((item) => item.model), ['*/*', 'a/b'])
+test('Given 模型只有时段层 When 展示价格分组 Then 默认价为空且时段层不变', () => {
+  const conditional = rule('a/b', price(1), [{ kind: 'weekdays', days: [1] }])
+  const { defaultSlot, extras } = partitionGroupOf({ model: 'a/b', slots: [{ index: 2, rule: conditional }] })
+  assert.equal(defaultSlot, null)
+  assert.deepEqual(extras.map(s => [s.index, s.rule.conditions]), [[2, [{ kind: 'weekdays', days: [1] }]]])
 })

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Lazy loading for tools",
+    "description": "Save input tokens by loading tool descriptions on demand. On supported model connections, the AI sees full descriptions for your frequently used tools and looks up the rest as needed. Choose your frequent tools in Settings → 工具懒加载."
+  }
+}

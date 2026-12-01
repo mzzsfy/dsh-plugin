@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
+const requestStream = (fields, text) => Object.assign(Readable.from(text === undefined ? [] : [Buffer.from(text)]), fields)
 import { registerRoutes } from '../src/routes.mjs'
 import { fail, StockError } from '../src/market-model.mjs'
 test('C03 HTTP刷新等待完成且同价不依赖WS回执，非法方法拒绝', async t => {
@@ -70,7 +72,7 @@ test('K1 写路由闸门: text/plain 400、Host 大小写同源、GET 只过宿�
   const getJson = JSON.parse(get.text)
   assert.equal(getJson.data.snapshotSeq, 1)
 })
-// P1-12/P3: 12 条业务路由都必须首行回问宿主闸门; 漏调一条即无 cookie 直达业务面
+// 每条业务路由（包括写收据查询）都必须首行回问宿主闸门。
 test('全部 /api/stock-assistant 路由在宿主拒绝时 401 且不触达业务', async t => {
   const routes = new Map(), calls = []
   const app = new Proxy({}, { get: (_, key) => (...args) => { calls.push(key); return { args } } })
@@ -173,11 +175,11 @@ test('C3-1 三类路由超时都返回 TIMEOUT 而不是 CANCELLED', async t => 
   const app = { snapshot: never, providerCheck: never, sync: never }
   const stop = registerRoutes({ register: r => { routes.set(r.path, r.handler); return () => routes.delete(r.path) } }, app)
   t.after(() => stop())
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const cases = [
     ['snapshot', 'GET', undefined, 10 * 1000],
     ['provider-check', 'POST', '{}', 60 * 1000],
-    ['catalog-sync', 'POST', '{}', 120 * 1000],
+    ['catalog-sync', 'POST', '{}', 10 * 1000],
   ]
   for (const [name, method, payload, timeout] of cases) {
     const chunks = []
@@ -188,12 +190,7 @@ test('C3-1 三类路由超时都返回 TIMEOUT 而不是 CANCELLED', async t => 
       end(text) { this.writableEnded = true; chunks.push(text) },
       on() {}, removeListener() {},
     }
-    const req = {
-      method,
-      url: `/api/stock-assistant/${name}`,
-      headers: method === 'POST' ? { 'content-type': 'application/json' } : {},
-      async *[Symbol.asyncIterator]() { if (payload !== undefined) yield Buffer.from(payload) },
-    }
+    const req = requestStream({ method, url: `/api/stock-assistant/${name}`, headers: method === 'POST' ? { 'content-type': 'application/json' } : {} }, payload)
     const flight = routes.get(`/api/stock-assistant/${name}`)(req, res)
     // 等请求体读取与 timer 注册完成(只 mock 了 setTimeout, setImmediate 仍是真实的)
     await new Promise(resolve => setImmediate(resolve))
@@ -213,10 +210,10 @@ test('provider-check 路由取应用层推导的预算', async t => {
   const app = { providerCheck: (input, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => { seen.push('aborted'); reject(signal.reason) })), providerCheckTimeoutMs: () => 5000 }
   const stop = registerRoutes({ register: r => { routes.set(r.path, r.handler); return () => routes.delete(r.path) } }, app)
   t.after(() => stop())
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   const chunks = []
   const res = { statusCode: 0, headers: {}, destroyed: false, writableEnded: false, writeHead(status, headers) { this.statusCode = status; Object.assign(this.headers, headers) }, setHeader() {}, end(text) { this.writableEnded = true; chunks.push(text) }, on() {}, removeListener() {} }
-  const req = { method: 'POST', url: '/api/stock-assistant/provider-check', headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() { yield Buffer.from('{"capabilities":["quotes"]}') } }
+  const req = requestStream({ method: 'POST', url: '/api/stock-assistant/provider-check', headers: { 'content-type': 'application/json' } }, '{"capabilities":["quotes"]}')
   const flight = routes.get('/api/stock-assistant/provider-check')(req, res)
   await new Promise(resolve => setImmediate(resolve))
   t.mock.timers.tick(4000)
@@ -232,7 +229,7 @@ test('手动目录同步与浏览在 HTTP 关闭时通知应用层取消', async
     let handler, signal
     const stop = registerRoutes({ register: r => { if (r.path.endsWith(`/${name}`)) handler = r.handler; return () => {} } }, { [key]: (_, received) => { signal = received; return new Promise(() => {}) } })
     try {
-      const req = { method, url: `/api/stock-assistant/${name}`, headers: { 'content-type': 'application/json' }, async *[Symbol.asyncIterator]() { yield Buffer.from('{}') } }
+      const req = requestStream({ method, url: `/api/stock-assistant/${name}`, headers: { 'content-type': 'application/json' } }, '{}')
       const res = Object.assign(new EventEmitter(), { destroyed: false, writableEnded: false })
       const flight = handler(req, res)
       await new Promise(resolve => setImmediate(resolve))

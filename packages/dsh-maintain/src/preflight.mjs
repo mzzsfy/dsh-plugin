@@ -12,7 +12,7 @@ import { scanProfilePlugins } from './plugin-compat.mjs'
 export const CHECK_PASS = 'pass'
 export const CHECK_WARN = 'warn'
 export const CHECK_BLOCK = 'block'
-export const ONLINE_UPGRADE_DISABLED = '在线插件同步升级和安全模式升级已关闭；当前只支持单独升级宿主'
+export const ONLINE_UPGRADE_DISABLED = '在线插件同步升级已关闭'
 
 const KB = 1024
 const MB = KB * 1024
@@ -117,6 +117,7 @@ export function buildPreflightReport({ targetVersion, checks = [], pluginScan = 
     checks: normalized,
     plugins: Array.isArray(scan.plugins) ? scan.plugins : [],
     pluginSummary: summary,
+    pluginScanAvailable: scan.available === true,
     safeMode: {
       available: false,
       reason: ONLINE_UPGRADE_DISABLED,

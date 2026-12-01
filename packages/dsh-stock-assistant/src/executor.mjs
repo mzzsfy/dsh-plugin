@@ -11,6 +11,8 @@ export const UPSTREAM_TIMEOUT_MS = 8 * 1000
 // 同一额度组内两次请求的最小间隔; 来源没给每分钟上限时按 10 秒保守排队
 // 组内间隔 = 声明额度推出的间隔, 没声明额度时按 10 秒保守排队。探针预算也按它推导, 所以导出
 const GROUP_GAP_MS = 1000, GROUP_GAP_UNKNOWN_RPM_MS = 10 * 1000
+// 排在另一目录之后，至少容许一次分钟窗口恢复和一次读体。
+const QUEUE_TIMEOUT_MS = BUDGET_MINUTE_MS + UPSTREAM_TIMEOUT_MS + GROUP_GAP_UNKNOWN_RPM_MS
 // 全局并发槽位数: 探针预算与真实请求共用这条闸门, 预算推导必须按它摊总工作量
 export const EXECUTOR_CONCURRENCY = 2
 export const groupGapMs = instance => instance?.budget?.requestsPerMinute === null ? GROUP_GAP_UNKNOWN_RPM_MS : GROUP_GAP_MS
@@ -36,11 +38,14 @@ const redactSecrets = text => {
   } catch { /* 整串不是 URL: 交给下面的正则 */ }
   return masked.replace(SECRET_IN_TEXT, (_, key) => `${key}=${MASK}`)
 }
-function retryDelay(value, now) {
-  if (!value) return DEFAULT_RETRY_AFTER_MS
-  const seconds = Number(value)
-  const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - now()
-  return Number.isFinite(delay) ? Math.min(MAX_RETRY_AFTER_MS, Math.max(1000, delay)) : DEFAULT_RETRY_AFTER_MS
+function retryDelay(value, now, maximum) {
+  const text = value?.trim()
+  if (!text) return DEFAULT_RETRY_AFTER_MS
+  const delay = /^\d+$/.test(text) ? Number(text) * 1000 : /^[A-Za-z]{3}/.test(text) ? Date.parse(text) - now() : NaN
+  return Number.isFinite(delay) ? Math.min(maximum, Math.max(1000, delay)) : DEFAULT_RETRY_AFTER_MS
+}
+function cancelBody(response) {
+  try { response.body?.cancel()?.catch(() => {}) } catch { /* 保留原始 HTTP 错误 */ }
 }
 const timeoutError = (local = false) => new StockError('TIMEOUT', '来源请求超时', 504, { retryable: true, ...(local ? { local: true } : {}) })
 const abortError = signal => signal.reason instanceof StockError ? signal.reason : new StockError('CANCELLED', '请求已取消', 503)
@@ -118,16 +123,23 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
     return opened !== undefined && at - opened > period / 2 && at - opened < period ? opened + period - at : 0
   }
   const slots = []
-  async function acquire(signal) {
+  let backgroundRunning = 0
+  const canEnter = background => running < EXECUTOR_CONCURRENCY && (!background || backgroundRunning < EXECUTOR_CONCURRENCY - 1)
+  function occupy(background) { running++; if (background) backgroundRunning++ }
+  async function acquire(signal, background) {
     if (signal.aborted) throw abortError(signal)
-    if (running < EXECUTOR_CONCURRENCY) { running++; return }
+    if (canEnter(background)) { occupy(background); return }
     await new Promise((resolve, reject) => {
-      const slot = { resolve: () => { signal.removeEventListener('abort', abort); resolve() } }
+      const slot = { background, grant() { signal.removeEventListener('abort', abort); occupy(background); resolve() } }
       const abort = () => { slots.splice(slots.indexOf(slot), 1); reject(abortError(signal)) }
       slots.push(slot); signal.addEventListener('abort', abort, { once: true })
     })
   }
-  function release() { if (slots.length) slots.shift().resolve(); else running-- }
+  function release(background) {
+    running--; if (background) backgroundRunning--
+    const next = slots.findIndex(slot => canEnter(slot.background))
+    if (next >= 0) slots.splice(next, 1)[0].grant()
+  }
   return {
     run(instance, capability, request, options = {}) {
       const { signal: callerSignal, deadline } = options
@@ -136,26 +148,40 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
       let adapter
       try { adapter = registry.get(instance.adapterId) } catch (e) { return Promise.reject(e) }
       const paged = !options.probe && capability === 'catalog' && adapter.descriptor?.pagedCatalog === true
-      const group = `${options.probe ? 'probe' : paged ? 'paged' : 'request'}:${instance.quotaGroup}`
-      const previous = queues.get(group) || Promise.resolve()
+      const background = options.probe ? !options.foregroundProbe : capability === 'catalog' || capability === 'calendar'
+      const lane = options.probe ? 'probe' : paged ? 'paged' : background ? 'background' : 'request'
+      const group = `${lane}:${instance.quotaGroup}`
+      const previous = queues.get(group)
       const controller = new AbortController(), signal = controller.signal
       controllers.add(controller)
       const abort = () => controller.abort(callerSignal.reason)
       callerSignal?.addEventListener('abort', abort, { once: true })
-      let networkActive = false
+      let networkActive = false, networkUntil = Infinity
+      // 长目录不能给整单设短限时；每次无外层保护的本地争用、凭据读取独立限时。
+      const localWait = async (work, limit) => {
+        if (Number.isFinite(deadline)) return untilAbort(work, signal)
+        const expires = now() + limit
+        const timer = timers.setTimeout(() => controller.abort(timeoutError(true)), limit)
+        try {
+          const value = await untilAbort(work, signal)
+          if (now() >= expires) { controller.abort(timeoutError(true)); throw signal.reason }
+          return value
+        } finally { timers.clearTimeout(timer) }
+      }
       const deadlineTimer = Number.isFinite(deadline) ? timers.setTimeout(() => controller.abort(timeoutError(!networkActive)), Math.ceil(remainingOf(deadline))) : undefined
       const check = () => {
         if (signal.aborted) throw abortError(signal)
         if (stopped) { controller.abort(); throw abortError(signal) }
         const at = now()
-        if (deadline != null && !(at < deadline)) { controller.abort(timeoutError(!networkActive)); throw signal.reason }
+        if ((deadline != null && !(at < deadline)) || at >= networkUntil) { controller.abort(timeoutError(!networkActive)); throw signal.reason }
         return at
       }
-      const job = untilAbort(previous, signal).then(async () => {
+      const job = (previous ? localWait(previous, QUEUE_TIMEOUT_MS) : Promise.resolve()).then(async () => {
         const startedAt = now(), method = options.probe ? 'probe' : capability
         const label = `${method} ${instance.adapterId}`
-        let timeout, acquired = false, used = false, admittedAfter, reservationError
-        const relinquish = () => { if (acquired) { acquired = false; release() } }
+        let timeout, acquired = false, used = false, admittedAfter, reservationError, httpLimitError
+        const relinquish = () => { if (acquired) { acquired = false; release(background) } }
+        const clearActivity = () => { timers.clearTimeout(timeout); networkUntil = Infinity; networkActive = false }
         const armTimeout = () => { timers.clearTimeout(timeout); timeout = timers.setTimeout(() => controller.abort(timeoutError()), UPSTREAM_TIMEOUT_MS) }
         // 不同调度队列仍共享物理额度组。排队期间有别的请求起跑，就按最新起跑时刻重新计算间隔。
         const enter = async ({ tick = false } = {}) => {
@@ -166,13 +192,16 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
             const last = starts.get(instance.quotaGroup)
             const gap = (last ?? -Infinity) + groupGapMs(instance) - now()
             if (gap > 0) {
-              timers.clearTimeout(timeout)
-              networkActive = false
+              clearActivity()
               if (paged) relinquish()
               await waitFor(throttleDelay(gap), signal)
               check()
             }
-            if (!acquired) { await acquire(signal); acquired = true }
+            if (!acquired) {
+              const waiting = !canEnter(background)
+              const grant = acquire(signal, background).then(() => { acquired = true })
+              if (waiting) await localWait(grant, BUDGET_MINUTE_MS); else await grant
+            }
             check()
             if (last === starts.get(instance.quotaGroup) && (!tick || !tickDelay(instance, capability, options))) { admittedAfter = last; return }
             relinquish()
@@ -195,8 +224,7 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
         }
         const pauseForNextPage = async ms => {
           check()
-          timers.clearTimeout(timeout)
-          networkActive = false
+          clearActivity()
           relinquish()
           await waitFor(ms, signal)
           check()
@@ -205,10 +233,10 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
           check()
           if (typeof adapter[method] !== 'function') fail('UNSUPPORTED_CAPABILITY', '来源不支持该能力', 422)
           // 凭据每次操作解析；本地存储等待计入请求截止时间，但不占用上游活动预算。
-          const secret = instance.credentialRef === null ? undefined : await untilAbort(resolveCredential(instance.credentialRef), signal)
+          const secret = instance.credentialRef === null ? undefined : await localWait(resolveCredential(instance.credentialRef), UPSTREAM_TIMEOUT_MS)
           check()
           if (instance.credentialRef !== null && !secret) fail('AUTH', '未配置凭据', 422)
-          const proxyUrl = await untilAbort(proxyUrlOf(instance), signal)
+          const proxyUrl = instance.proxyCredentialRef ? await localWait(proxyUrlOf(instance), UPSTREAM_TIMEOUT_MS) : instance.proxy
           await enter({ tick: true })
           check()
           armTimeout()
@@ -219,13 +247,13 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
               check()
               const dispatcher = dispatcherFor(proxyUrl)
               const fetchOptions = { ...init, ...(dispatcher ? { dispatcher } : {}) }
+              fetchOptions.signal = fetchOptions.signal && fetchOptions.signal !== signal ? AbortSignal.any([signal, fetchOptions.signal]) : signal
               const retryUntil = Math.min(deadline ?? Infinity, now() + BUDGET_MINUTE_MS)
               for (;;) {
                 if (!acquired || used || admittedAfter !== starts.get(instance.quotaGroup)) await enter()
                 check()
                 if (admittedAfter !== starts.get(instance.quotaGroup)) continue
                 options.beforeDispatch?.()
-                armTimeout()
                 try { reserve() } catch (e) {
                   if (!paged || e.budgetLimit !== 'minute' || !(e.retryAfterMs > 0) || now() + e.retryAfterMs > retryUntil) throw e
                   await pauseForNextPage(e.retryAfterMs)
@@ -235,18 +263,19 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
                 break
               }
               networkActive = true
-              const response = await (dispatcher ? proxyFetch : fetchImpl)(url, fetchOptions)
-              if (signal.aborted || !(remainingOf(deadline) > 0)) {
-                response.body?.cancel().catch(() => {})
-                check()
-              }
-              const retryAfter = capability === 'trend' && (response.status === 429 || response.status === 503) ? response.headers?.get('retry-after') : null
-              if (capability === 'trend' && (response.status === 429 || (response.status === 503 && retryAfter))) {
-                const retryAfterMs = retryDelay(retryAfter, now)
-                response.body?.cancel().catch(() => {})
-                fail('RATE_LIMIT', '来源请求额度受限', 429, { retryable: true, retryAfterMs })
-              }
+              networkUntil = now() + UPSTREAM_TIMEOUT_MS
               armTimeout()
+              const response = await (dispatcher ? proxyFetch : fetchImpl)(url, fetchOptions)
+              try { check() } catch (error) { cancelBody(response); throw error }
+              const retryAfter = response.status === 429 || response.status === 503 ? response.headers?.get('retry-after') : null
+              if (response.status === 429 || (response.status === 503 && retryAfter)) {
+                const retryAfterMs = retryDelay(retryAfter, now, capability === 'trend' ? MAX_RETRY_AFTER_MS : Number.MAX_SAFE_INTEGER)
+                // 先登记物理反馈，再交上层；分页或探针可能自行捕获、推迟传播该错误。
+                if (capability !== 'trend') budget.block?.(instance, retryAfterMs)
+                cancelBody(response)
+                httpLimitError = new StockError('RATE_LIMIT', '来源请求额度受限', 429, { retryable: true, retryAfterMs })
+                throw httpLimitError
+              }
               return response
             } }
           options.beforeDispatch?.()
@@ -266,7 +295,7 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
           const code = error instanceof StockError ? error.code : 'NETWORK'
           record(instance.id, label, code, startedAt, !!options.probe, error?.message ?? null)
           // 分时的冷却由分时窗口承接, 不再冻结额度组。
-          if (code === 'RATE_LIMIT' && error !== reservationError && !options.probe && capability !== 'trend') budget.block?.(instance, Math.min(error.retryAfterMs || DEFAULT_RETRY_AFTER_MS, DEFAULT_RETRY_AFTER_MS))
+          if (code === 'RATE_LIMIT' && !error.local && error !== reservationError && error !== httpLimitError && !options.probe && capability !== 'trend') budget.block?.(instance, Math.min(error.retryAfterMs || DEFAULT_RETRY_AFTER_MS, DEFAULT_RETRY_AFTER_MS))
           if (error instanceof StockError) throw error
           throw new StockError('NETWORK', '数据源请求失败', 502, { retryable: true })
         } finally {
@@ -281,7 +310,7 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
       }
       job.then(cleanup, cleanup)
       // 调用方可提前收到取消或超时，但队尾只在前面的任务退出后才推进。
-      const tail = previous.then(() => job).catch(() => {})
+      const tail = (previous ? previous.then(() => job) : job).catch(() => {})
       queues.set(group, tail)
       tail.then(() => { if (queues.get(group) === tail) queues.delete(group) })
       return job

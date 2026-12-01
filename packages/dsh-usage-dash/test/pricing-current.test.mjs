@@ -2,16 +2,20 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { CLIENT_SOURCE } from './client-eval.mjs'
 
+const AUTOSAVE_MS = 500
+const PRICING_TTL_MS = 5 * 60 * 1000
 const flush = () => new Promise(resolve => setImmediate(resolve))
 const nodes = node => !node || typeof node !== 'object' ? [] : Array.isArray(node) ? node.flatMap(nodes) : [node, ...(node.children ?? []).flatMap(nodes)]
 const text = node => typeof node === 'string' ? node : Array.isArray(node) ? node.map(text).join('') : (node?.children ?? []).map(text).join('')
-const rule = (amount = 1, currency = '¥') => ({ model: '*/*', unit: 'perMillion', currency, price: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0 }, conditions: [] })
-const price = (revision, amount = revision) => ({ revision, rules: [rule(amount)] })
-const usage = { uncachedInputTokens: 1000 * 1000, inputTokens: 1000 * 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, routes: [{ model: 'p/m' }] }
+const rule = (amount = 1, model = '*/*', conditions = []) => ({ model, unit: 'perMillion', currency: '¥', price: { input: amount, output: 0, cacheRead: 0, cacheWrite: 0 }, conditions })
+const price = (revision, amount = revision) => ({ revision, rules: [rule(amount, 'p/m')] })
+const usage = { uncachedInputTokens: 1_000_000, inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, routes: [{ provider: 'p', model: 'm' }] }
+const weekdays = [{ kind: 'weekdays', days: [1] }]
+const observedModels = [{ model: 'p/m' }, { model: 'q/other' }]
 
-// 执行真实loader和槽组件,Hook仅模拟状态/依赖/清理,网络为可控边界。
-function fixture({ observed = [], timeZone, time = new Date(2026, 10, 24, 9, 0).getTime() } = {}) {
-  let current, factory, now = time
+// 从设置槽挂载实际编辑器。网络和时钟受控，表单子组件使用各自的 Hook 状态。
+function fixture({ observed = [], time = new Date(2026, 10, 24, 9, 0).getTime(), timeZone } = {}) {
+  let current, factory, dictionaries, now = time
   const slots = new Map(), mounted = [], requests = [], gets = [], saves = [], timers = new Map()
   let lateState = 0
   const depsEqual = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]))
@@ -23,8 +27,10 @@ function fixture({ observed = [], timeZone, time = new Date(2026, 10, 24, 9, 0).
       if (!(i in owner.states)) owner.states[i] = typeof seed === 'function' ? seed() : seed
       return [owner.states[i], value => {
         if (!owner.alive) { lateState++; return }
-        owner.states[i] = typeof value === 'function' ? value(owner.states[i]) : value
-        owner.dirty = true
+        const next = typeof value === 'function' ? value(owner.states[i]) : value
+        if (Object.is(next, owner.states[i])) return
+        owner.states[i] = next
+        owner.root.dirty = true
       }]
     },
     useRef(seed) { const i = current.cursor++; return current.refs[i] ??= { current: seed } },
@@ -44,12 +50,11 @@ function fixture({ observed = [], timeZone, time = new Date(2026, 10, 24, 9, 0).
   hooks.useLayoutEffect = hooks.useEffect
   const window = { __ModuleLoader__: { load: entry => { factory = entry.factory } }, addEventListener() {}, removeEventListener() {} }
   const document = { querySelector: () => ({}), querySelectorAll: () => [], documentElement: {}, body: {} }
-  const schedule = (fn, ms) => { const id = {}; timers.set(id, { fn, ms }); return id }
+  const schedule = (fn, ms = 0) => { const id = {}; timers.set(id, { fn, due: now + ms }); return id }
   const fetch = async (path, options = {}) => {
     requests.push({ path, ...options })
-    const deferred = Promise.withResolvers()
     if (path.endsWith('/pricing')) {
-      const list = options.method === 'POST' ? saves : gets
+      const deferred = Promise.withResolvers(), list = options.method === 'POST' ? saves : gets
       list.push({ ...deferred, body: options.body && JSON.parse(options.body) })
       return deferred.promise
     }
@@ -58,1028 +63,1102 @@ function fixture({ observed = [], timeZone, time = new Date(2026, 10, 24, 9, 0).
   }
   const Clock = class extends Date { static now() { return now } }
   new Function('window', 'document', 'fetch', 'localStorage', 'MutationObserver', 'setTimeout', 'clearTimeout', 'Date', CLIENT_SOURCE)(window, document, fetch, null, class { observe() {} disconnect() {} takeRecords() { return [] } }, schedule, id => timers.delete(id), Clock)
-  const mod = factory(name => name === 'react' ? hooks : { createPortal: null })
-  mod.apply({
-    effect: fn => fn(),
-    locale: { register() {} },
-    // 宿主 client ctx 的反射取服务:本夹具没有 sessions 服务,面板按无子代理数据面降级
-    get: () => undefined,
+  factory(name => name === 'react' ? hooks : { createPortal: null }).apply({
+    effect: fn => fn(), locale: { register(_ns, messages) { dictionaries = messages } }, get: () => undefined,
     slots: { inject: (_name, fn) => fn(), register: (entry, component) => slots.set(entry.name, component) },
     configForms: { get: () => ({ getSnapshot: () => ({ value: undefined }), subscribe: () => () => {}, mutate: async () => true }) },
   })
-  const render = owner => {
-    current = owner; owner.cursor = 0; owner.dirty = false
-    owner.tree = owner.component(owner.props); current = null
-    owner.pending.splice(0).forEach(fn => fn())
-    return owner.tree
+  const instance = (component, props, root) => ({ component, props, root, states: [], refs: [], memos: [], effects: [], pending: [], alive: true, dirty: true })
+  const unmount = owner => {
+    if (!owner.alive) return
+    owner.alive = false
+    owner.effects.forEach(effect => effect?.cleanup?.())
+    owner.descendants?.forEach(unmount)
   }
-  const mount = (component, props = {}) => {
-    const owner = { component, props, states: [], refs: [], memos: [], effects: [], pending: [], cursor: 0, alive: true, dirty: true }
+  const evaluate = owner => {
+    current = owner; owner.cursor = 0
+    const result = owner.component(owner.props); current = null
+    owner.pending.splice(0).forEach(fn => fn())
+    return result
+  }
+  const render = owner => {
+    owner.dirty = false
+    const tree = evaluate(owner)
+    if (!owner.descendants) { owner.tree = tree; return }
+    const next = new Map()
+    const expand = (node, path) => {
+      if (Array.isArray(node)) return node.map((child, index) => expand(child, `${path}/${child?.props?.key ?? index}`))
+      if (!node || typeof node !== 'object') return node
+      if (typeof node.type !== 'function') return { ...node, children: expand(node.children, path) }
+      const id = `${path}:${node.type.name}`
+      const child = owner.descendants.get(id) ?? instance(node.type, {}, owner)
+      child.props = { ...node.props, children: node.children }
+      next.set(id, child)
+      return expand(evaluate(child), id)
+    }
+    owner.tree = expand(tree, '')
+    for (const [id, child] of owner.descendants) if (!next.has(id)) unmount(child)
+    owner.descendants = next
+  }
+  const mount = (component, props = {}, deep = false) => {
+    const owner = instance(component, props)
+    owner.root = owner
+    if (deep) owner.descendants = new Map()
     mounted.push(owner); render(owner); return owner
   }
-  const unmount = owner => { owner.alive = false; owner.effects.forEach(effect => effect?.cleanup?.()) }
   const settle = async () => {
     for (let i = 0; i < 12; i++) { await flush(); mounted.filter(owner => owner.alive && owner.dirty).forEach(render) }
   }
+  const advance = async ms => {
+    await settle()
+    const end = now + ms
+    for (;;) {
+      const next = [...timers].filter(([, timer]) => timer.due <= end).sort((a, b) => a[1].due - b[1].due)[0]
+      if (!next) break
+      const [id, timer] = next
+      timers.delete(id); now = timer.due; timer.fn(); await settle()
+    }
+    now = end; await settle()
+  }
   const panel = () => mount(slots.get('settings.section'))
-  const editor = (tab = '规则视图') => {
-    const p = panel()
-    const section = nodes(p.tree).find(n => n.type?.name === 'PricingSection')
-    const holder = mount(section.type, section.props)
-    const editorEl = nodes(holder.tree).find(n => n.type?.name === 'PricingEditor')
-    const owner = mount(editorEl.type, { ...editorEl.props, open: true, observed, timeZone })
-    if (tab) pricingTabs(owner).find(button => text(button) === tab)?.props.onClick()
-    render(owner)
-    return owner
-  }
-  const openCreate = (owner) => {
-    const button = byText(owner, '新增规则')
-    assert.ok(button, '规则视图应提供新增规则入口')
-    button.props.onClick(); render(owner)
-    return owner
-  }
-  const openEdit = (owner, model) => {
-    const rendered = mountView({ mount }, byComponent(owner, 'PricingRules'))
-    const row = nodes(rendered.tree).find(node => node.type === 'article' && nodes(node).some(child =>
-      child.props.className === 'ud-pricing-rule-model' && text(child) === model))
-    assert.ok(row, `规则行应存在: ${model}; got ${nodes(rendered.tree).filter(n => n.props?.className === 'ud-pricing-rule-model').map(n => text(n)).join(',')}`)
-    const button = nodes(row).find(node => node.type === 'button' && node.props['aria-label']?.startsWith('编辑规则 #'))
-    assert.ok(button, `规则行应提供编辑规则入口: ${model}`)
-    button.props.onClick(); render(owner)
-    return owner
+  const editor = (locale) => {
+    // 保留设置父组件真实的发布订阅，只渲染定价子树，不挂载无关图表。
+    const settings = slots.get('settings.section')
+    const t = locale && (key => dictionaries[locale][key] ?? key)
+    const root = mount(() => {
+      const section = byComponent({ tree: settings({ t }) }, 'PricingSection')
+      return { ...section, props: { ...section.props, timeZone: timeZone ?? section.props.timeZone } }
+    }, {}, true)
+    const fold = [...root.descendants.values()].find(owner => owner.component?.name === 'SectionFold')
+    assert.ok(fold, '定价折叠区应挂载')
+    fold.props.onToggle(); render(root)
+    return root
   }
   const stats = () => mount(slots.get('conversation.composer.dock'), { useProjection: () => usage })
   const chip = () => mount(slots.get('conversation.chat.assistant-actions'), { messageId: 'm1', useChat: select => select({ nodes: [{ kind: 'turn-tail', data: { closing: { finalNode: { messageId: 'm1' } }, tokenUsage: usage } }] }) })
-  const resolve = (item, value) => item.resolve({ json: async () => ({ ok: true, value }) })
-  const resolveError = (item, message) => item.resolve({ json: async () => ({ ok: false, error: { code: 'unavailable', message } }) })
-  const save = owner => {
-    const button = byText(owner, '保存')
-    assert.ok(button, '已载入编辑器保存按钮'); return button.props.onClick()
-  }
-  return { panel, editor, openCreate, openEdit, stats, chip, settle, unmount, requests, gets, saves, resolve, resolveError, save, mount, nodes, text, timers,
-    get lateState() { return lateState }, advance: ms => { now += ms }, cleanup: () => mounted.filter(o => o.alive).forEach(unmount) }
+  const resolve = (item, value) => item.resolve({ json: async () => ({ ok: true, value: structuredClone(value) }) })
+  return { panel, editor, stats, chip, settle, unmount, requests, gets, saves, resolve, mount, timers, advance,
+    get lateState() { return lateState }, cleanup: () => mounted.filter(o => o.alive).forEach(unmount) }
 }
 
 const withFixture = async (t, fn, options) => { const f = fixture(options); t.after(f.cleanup); await fn(f) }
-
-const observedPricingModels = [
-  { model: 'p/m', tokens: 1_000_000, inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-  { model: 'q/other', tokens: 1_000_000, inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-]
-
-const pricingTabs = owner => nodes(owner.tree).filter(node => node.props.role === 'tab')
-const byText = (owner, value) => {
-  const form = byComponent(owner, 'PricingRuleForm')
-  return nodes(form ? expand(form) : owner.tree).find(node => node.type === 'button' && text(node) === value)
-}
-
-test('Given 面板已观察到模型 When 打开定价 Then 模型视图页签默认选中且可用方向键切换', t => withFixture(t, async f => {
-  const editor = f.editor(null)
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  const tabs = pricingTabs(editor)
-  assert.deepEqual(tabs.map(text), ['模型视图', '规则视图'])
-  assert.deepEqual(tabs.map(tab => tab.props.tabIndex), [0, -1])
-  tabs[0].props.onKeyDown({ key: 'ArrowRight', preventDefault() {} })
-  await f.settle()
-  assert.deepEqual(pricingTabs(editor).map(tab => tab.props['aria-selected']), [false, true])
-}, { observed: observedPricingModels }))
-
-test('Given 具有附加规则的空兜底草稿 When 保存 Then 提示先填写兜底且不提交', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [EDITOR_RULE] }); await f.settle()
-  await f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0)
-  assert.match(text(editor.tree), /全局默认价/)
-}))
-
 const byComponent = (owner, name) => nodes(owner.tree).find(node => node.type?.name === name)
-const expand = (component) => {
-  assert.ok(component, '预期视图已渲染')
-  return component.type({ ...component.props, children: component.children })
-}
-const mountView = (fixture, component) => {
-  assert.ok(component, '预期视图已渲染')
-  return fixture.mount(component.type, { ...component.props, children: component.children })
-}
-const formTree = editor => expand(byComponent(editor, 'PricingRuleForm'))
-const ruleFields = editor => ({ tree: expand(byComponent({ tree: formTree(editor) }, 'PricingRuleFields')) })
-// 单规则表单内价格分多层:默认层无条件恒生效,时段层按条件覆盖;层片是组件元素,需展开才能取到四桶与条件
-const layerNodes = editor => nodes(ruleFields(editor).tree).filter(node => node.type?.name === 'PricingLayerBlock')
-const layerRule = node => node.props.rule
-const isDefaultLayerRule = rule => !(rule.conditions ?? []).length
-const defaultLayerNode = editor => layerNodes(editor).find(node => isDefaultLayerRule(layerRule(node))) ?? null
-const timedLayerNodes = editor => layerNodes(editor).filter(node => !isDefaultLayerRule(layerRule(node)))
-const editingLayer = (editor, index) => {
-  const layer = layerNodes(editor)[index]
-  assert.ok(layer, `应有价格层: ${index}; got ${layerNodes(editor).length}`)
-  return layer
-}
-const conditionFields = (editor, index = 0) => {
-  const layer = timedLayerNodes(editor)[index]
-  assert.ok(layer, `应有时段层: ${index}; got ${timedLayerNodes(editor).length}`)
-  return { tree: expand(byComponent({ tree: expand(layer) }, 'PricingConditions')) }
-}
-const priceGrid = (editor, layer) => {
-  const node = layer ?? defaultLayerNode(editor) ?? layerNodes(editor)[0]
-  assert.ok(node, '应有可编辑的价格层')
-  return { tree: expand(byComponent({ tree: expand(node) }, 'PricingPriceGrid')) }
-}
-const removeLayerButton = (editor, index) => {
-  const layer = editingLayer(editor, index)
-  const button = nodes(expand(layer)).find(node => node.type === 'button' && node.props['aria-label'] === '删除这一层')
-  assert.ok(button, `价格层应提供删除入口: ${index}`)
-  return button
-}
-const inputByLabel = (owner, label) => {
-  const field = nodes(owner.tree).find(node => node.type?.name === 'PricingSuggestInput'
-    ? node.props.label === label
-    : node.type === 'label' && node.children.some(child => text(child) === label))
-  if (field?.type?.name === 'PricingSuggestInput') {
-    return { props: {
-      value: field.props.value,
-      onChange: (event) => field.props.onChange(typeof event === 'string' ? event : event.target.value),
-      readOnly: field.props.readOnly, placeholder: field.props.placeholder,
-      'aria-invalid': Boolean(field.props.invalid),
-    } }
-  }
-  const input = nodes(field).find(node => node.type === 'input')
-  assert.ok(input, `应显示输入字段：${label}`)
+const byRole = (owner, role) => nodes(owner.tree).filter(node => node.props.role === role)
+const ruleArticles = editor => nodes(editor.tree).filter(n => n.type === 'article')
+const ruleName = article => text(nodes(article).find(n => n.props.className === 'ud-pricing-rule-model'))
+const row = (editor, model) => ruleArticles(editor).find(article => ruleName(article) === model)
+const listedModels = editor => ruleArticles(editor).map(ruleName).sort()
+const modelRows = editor => nodes(editor.tree).filter(n => n.props['data-ud-price-model'])
+const viewInput = (editor, type) => nodes(editor.tree).find(n => n.type === 'input' && n.props.type === type)
+const searchInput = (editor, label) => {
+  const input = nodes(editor.tree).find(n => n.type === 'input' && n.props.type === 'search' && n.props['aria-label'] === label)
+  assert.ok(input, `应显示搜索框：${label}`)
   return input
 }
-const providerPattern = editor => inputByLabel(ruleFields(editor), '平台模式')
-const modelPattern = editor => inputByLabel(ruleFields(editor), '型号模式')
-const priceInput = (editor, label = '输入') => inputByLabel(priceGrid(editor), label)
-const extraFields = editor => {
-  const component = byComponent(ruleFields(editor), 'PricingExtraModels')
-  return component ? { tree: expand(component) } : { tree: [] }
+const change = async (f, input, value) => {
+  assert.ok(input, '预期输入框存在'); input.props.onChange({ target: { value } }); await f.settle()
 }
-const extraModelInput = (editor, index) => {
-  const input = nodes(extraFields(editor).tree).find(node => node.type?.name === 'PricingSuggestInput'
-    && node.props.inputProps?.['data-ud-extra-model'] === index)
-  assert.ok(input, `应显示额外型号输入：${index}`)
-  return { props: {
-    value: input.props.value,
-    onChange: (event) => input.props.onChange(typeof event === 'string' ? event : event.target.value),
-    readOnly: input.props.readOnly,
+const button = (owner, name) => nodes(owner.tree).find(n => n.type === 'button' && (text(n) === name || n.props['aria-label'] === name))
+const click = async (f, element) => {
+  assert.ok(element, '预期操作入口存在'); assert.ok(!element.props.disabled, '操作应可用')
+  element.props.onClick(); await f.settle()
+}
+const press = (f, editor, name) => { const target = button(editor, name); assert.ok(target, `应显示按钮：${name}`); return click(f, target) }
+const selectTab = async (f, editor, name) => {
+  const tab = byRole(editor, 'tab').find(n => text(n) === name)
+  assert.ok(tab, `应显示页签：${name}`)
+  if (!tab.props['aria-selected']) await click(f, tab)
+}
+const expandReadOnlyFallback = async (f, editor) => {
+  const fallback = () => row(editor, '*/*')
+  const toggle = () => nodes(fallback()).find(n => n.type === 'button' && 'aria-expanded' in n.props)
+  const assertReadOnly = () => {
+    const actions = nodes(fallback()).filter(n => n.type === 'button').map(n => n.props['aria-label'] ?? text(n))
+    assert.deepEqual(actions.filter(name => /编辑|复制|删除/.test(name)), [])
+  }
+  assertReadOnly(); await click(f, toggle())
+  assert.equal(toggle().props['aria-expanded'], true); assertReadOnly()
+  return fallback()
+}
+const openRow = async (f, editor, model) => {
+  await selectTab(f, editor, '规则视图')
+  const article = row(editor, model); assert.ok(article, `应列出价格：${model}`)
+  const edit = nodes(article).find(n => n.type === 'button' && n.props['aria-label']?.startsWith('编辑规则 #'))
+  await click(f, edit)
+}
+const field = (owner, label, index = 0) => {
+  const suggest = nodes(owner.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === label)[index]
+  if (suggest) return { props: {
+    value: suggest.props.value, readOnly: suggest.props.readOnly,
+    onChange: value => suggest.props.onChange(typeof value === 'string' ? value : value.target.value),
   } }
+  const match = nodes(owner.tree).filter(n => n.type === 'label' && n.children.some(ch => text(ch) === label))[index]
+  const input = nodes(match).find(n => n.type === 'input')
+  assert.ok(input, `应有字段：${label}（第 ${index + 1} 个）`)
+  return input
 }
-const changeInput = (input, value) => {
-  assert.equal(Boolean(input.props.readOnly || input.props.disabled), false, '输入字段应可编辑')
-  input.props.onChange({ target: { value } })
+const set = async (f, editor, label, value, index) => {
+  const input = field(editor, label, index)
+  assert.ok(!input.props.disabled && !input.props.readOnly, `应可编辑：${label}`)
+  input.props.onChange({ target: { value } }); await f.settle()
 }
-const enterPattern = async (f, editor, provider, model) => {
-  changeInput(providerPattern(editor), provider); await f.settle()
-  changeInput(modelPattern(editor), model); await f.settle()
+const list = async (f, rules = [], tab = '规则视图') => {
+  const editor = f.editor()
+  f.resolve(f.gets[0], { revision: 1, rules }); await f.settle()
+  if (tab) await selectTab(f, editor, tab)
+  return editor
+}
+const start = async (f, rules = [], model) => {
+  const editor = await list(f, rules)
+  if (model) await openRow(f, editor, model)
+  else await press(f, editor, '新增规则')
+  return editor
+}
+const startEdit = f => start(f, [rule(1, 'p/m')], 'p/m')
+const acknowledge = async (f, index = 0, revision = index + 2) => {
+  const request = f.saves[index]; assert.ok(request, `应收到第 ${index + 1} 次定价 POST`)
+  f.resolve(request, { revision, rules: request.body.rules }); await f.settle(); return request.body.rules
+}
+const autosavedRules = async f => {
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1, '有效更改应自动提交一次'); return acknowledge(f)
+}
+const expectNoPost = async f => { await f.advance(AUTOSAVE_MS * 2); assert.equal(f.saves.length, 0) }
+const confirm = async (f, editor, label) => {
+  const before = f.saves.length
+  await press(f, editor, label); await f.advance(AUTOSAVE_MS)
+  assert.equal(f.saves.length, before, '首次点击仅进入确认态')
+  const armed = nodes(editor.tree).find(n => n.type === 'button' && /确认/.test(n.props['aria-label'] ?? ''))
+  await click(f, armed)
+}
+// 先核对同一次提交的末条兜底，再对其余规则保留各场景原有的完整断言。
+const beforeZeroFallback = (rules, currency = '¥') => {
+  assert.equal(rules.at(-1)?.model, '*/*', '定价 POST 应以全局兜底收尾')
+  assert.equal(rules.filter(r => r.model === '*/*').length, 1, '不应重复补全局兜底')
+  const fallback = rules.at(-1)
+  assert.equal(fallback.currency, currency)
+  assert.deepEqual(fallback.conditions, [])
+  assert.deepEqual(fallback.price, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
+  return rules.slice(0, -1)
+}
+const savedInputs = f => f.saves.map(req => req.body.rules[0].price.input)
+const changeProbePrice = async (f, editor, amount) => { await openRow(f, editor, 'p/m'); await set(f, editor, '输入', String(amount)) }
+
+const selectedTab = editor => text(byRole(editor, 'tab').find(n => n.props['aria-selected']))
+const clockButton = editor => nodes(editor.tree).find(n => n.type === 'button' && n.props['aria-controls']?.endsWith('-clock'))
+const chooseMoment = async (f, editor, value) => {
+  if (!clockButton(editor)?.props['aria-expanded']) await click(f, clockButton(editor))
+  await change(f, viewInput(editor, 'datetime-local'), value)
+}
+const daytime = [{ kind: 'dailyWindow', from: '09:00', to: '18:00' }]
+const night = '2026-11-24T20:00'
+
+test('已观察到模型时默认显示模型视图，方向键与 Home/End 切换活动面板', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(5, 'p/m')], null)
+  const tabs = () => byRole(editor, 'tab')
+  assert.deepEqual(tabs().map(text), ['模型视图', '规则视图'])
+  assert.deepEqual(tabs().map(tab => tab.props.tabIndex), [0, -1])
+  assert.equal(selectedTab(editor), '模型视图')
+  for (const [key, name] of [['ArrowRight', '规则视图'], ['Home', '模型视图'], ['End', '规则视图'], ['ArrowLeft', '模型视图']]) {
+    const selected = tabs().find(tab => tab.props['aria-selected'])
+    selected.props.onKeyDown({ key, preventDefault() {} }); await f.settle()
+    const active = tabs().find(tab => tab.props.tabIndex === 0)
+    assert.equal(selectedTab(editor), name); assert.equal(text(active), name)
+    assert.ok(byRole(editor, 'tabpanel').some(panel => !panel.props.hidden && panel.props.id === active.props['aria-controls']))
+  }
+  const marker = nodes(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'p/m')).find(n => n.props.className === 'ud-model-swatch')
+  assert.equal(marker.props.style.background, 'var(--dsw-alias-state-business-primary)')
+  await expectNoPost(f)
+}, { observed: observedModels }))
+
+test('无观察也无规则时仍在模型页显示空态，可直接配置首价并回原页', t => withFixture(t, async f => {
+  const editor = await list(f, [], null)
+  assert.equal(selectedTab(editor), '模型视图')
+  assert.deepEqual(modelRows(editor), [])
+  assert.match(text(editor.tree), /暂无已观察到的模型/)
+  await press(f, editor, '配置定价'); await expectNoPost(f)
+  await set(f, editor, '模型', 'p/new'); await set(f, editor, '输入', '3'); await set(f, editor, '输出', '0')
+  await press(f, editor, '完成')
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f)), [{ model: 'p/new', currency: '¥', conditions: [], price: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 } }])
+  assert.equal(selectedTab(editor), '模型视图')
+  assert.match(text(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'p/new')), /#1 · 输入 ¥3/)
+  await change(f, viewInput(editor, 'search'), 'q/unknown')
+  assert.match(text(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'q/unknown')), /全局默认价.*#2 · 输入 ¥0 · 输出 ¥0/)
+  await selectTab(f, editor, '规则视图')
+  assert.deepEqual(listedModels(editor), ['*/*', 'p/new'])
+  assert.match(text(row(editor, '*/*')), /¥0 \/ ¥0/)
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
+}))
+
+for (const observed of [[], observedModels]) {
+  test(`${observed.length ? '有观察' : '无观察'}时补入已配置的精确型号，通配规则不冒充观察型号`, t => withFixture(t, async f => {
+    const editor = await list(f, [rule(), rule(3, 'p/m'), rule(6, 'Alpha/sonnet-4.5')], null)
+    const entries = nodes(editor.tree).filter(n => n.type === 'option').map(n => n.props.value).sort()
+    assert.deepEqual(entries, observed.length ? ['Alpha/sonnet-4.5', 'p/m', 'q/other'] : ['Alpha/sonnet-4.5', 'p/m'])
+    assert.equal(selectedTab(editor), '模型视图')
+  }, { observed }))
 }
 
-test('Given 有具体型号规则但无观察行 When 渲染定价折叠区 Then 用规则型号填充模型视图', t => withFixture(t, async f => {
-  const panel = f.panel()
-  f.resolve(f.gets[0], { revision: 1, rules: [{ ...rule(5), model: 'p/m' }] }); await f.settle()
-  const section = byComponent(panel, 'PricingSection')
-  const fold = f.mount(section.type, section.props)
-  assert.deepEqual(byComponent(fold, 'PricingEditor').props.observed, [{ model: 'p/m' }])
-}, { observed: [] }))
+test('按试算时点显示实际胜者，试探未知型号不污染观察列表', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(), rule(5, 'p/m', daytime)], null)
+  const findModel = model => modelRows(editor).find(n => n.props['data-ud-price-model'] === model)
+  const mark = () => nodes(findModel('p/m')).find(n => n.props.className === 'ud-model-swatch').props.style.background
+  assert.match(text(findModel('p/m')), /#2 · 输入 ¥5/)
+  const dayMark = mark()
+  await chooseMoment(f, editor, night)
+  assert.match(text(findModel('p/m')), /#1 · 输入 ¥1/)
+  assert.equal(mark(), dayMark)
+  await change(f, viewInput(editor, 'search'), 'unknown/model')
+  assert.match(text(editor.tree), /未观察到的型号/)
+  assert.match(text(findModel('unknown/model')), /全局默认价.*#1 · 输入 ¥1/)
+  assert.deepEqual(nodes(editor.tree).filter(n => n.type === 'option'), [])
+  await change(f, viewInput(editor, 'search'), 'p/m')
+  assert.deepEqual(modelRows(editor).map(n => n.props['data-ud-price-model']), ['p/m'])
+  assert.match(text(editor.tree), /#1 \*\/\*/)
+  await expectNoPost(f)
+}, { observed: observedModels }))
 
-test('Given 模型视图有定价行 When 渲染 Then 色块沿用规则视图标记色', t => withFixture(t, async f => {
-  const editor = f.editor('模型视图')
-  f.resolve(f.gets[0], { revision: 1, rules: [{ ...rule(5), model: 'p/m' }] }); await f.settle()
-  const view = mountView(f, byComponent(editor, 'PricingModels')).tree
-  const swatch = nodes(view).find(node => node.props.className === 'ud-model-swatch')
-  assert.equal(swatch.props.style.background, 'var(--dsw-alias-state-business-primary)')
-}, { observed: [{ model: 'p/m' }] }))
+test('宿主时区跨分钟更新此刻费率，指定快照后停钟', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(), rule(5, 'p/m', [{ kind: 'dailyWindow', from: '09:00', to: '09:00' }])], null)
+  const current = () => text(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'p/m'))
+  await click(f, clockButton(editor))
+  assert.equal(viewInput(editor, 'datetime-local').props.value, '2026-11-24T09:00')
+  await f.advance(999); assert.match(current(), /#2 · 输入 ¥5/)
+  await f.advance(1); assert.match(current(), /#1 · 输入 ¥1/)
+  await chooseMoment(f, editor, '2026-11-24T09:00')
+  assert.equal(f.timers.size, 0); await f.advance(60 * 1000)
+  assert.match(current(), /#2 · 输入 ¥5/)
+}, { observed: observedModels, timeZone: 'Asia/Shanghai', time: Date.parse('2026-11-24T01:00:59Z') }))
 
-test('Given 已有观察行且规则另有具体型号 When 渲染定价折叠区 Then 合并配置型号', t => withFixture(t, async f => {
-  const panel = f.panel()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(5), { ...rule(6), model: 'Alpha/sonnet-4.5' }] }); await f.settle()
-  const section = byComponent(panel, 'PricingSection')
-  const fold = f.mount(section.type, section.props)
-  assert.deepEqual(
-    byComponent(fold, 'PricingEditor').props.observed.map((row) => row.model),
-    ['p/m', 'q/other', 'Alpha/sonnet-4.5'],
-  )
-}, { observed: observedPricingModels }))
+test('跨平台搜索限制首屏与候选数量，并可翻页访问余下的模型', t => withFixture(t, async f => {
+  const editor = await list(f, [rule()], null)
+  await change(f, viewInput(editor, 'search'), 'flash')
+  const ids = () => modelRows(editor).map(n => n.props['data-ud-price-model'])
+  assert.equal(ids().length, 60); assert.equal(nodes(editor.tree).filter(n => n.type === 'option').length, 40)
+  assert.ok(!ids().some(model => model.startsWith('p3/')))
+  await press(f, editor, '下一页型号')
+  assert.ok(ids().includes('p0/flash-24')); assert.equal(ids().length, 45)
+}, { observed: Array.from({ length: 100 }, (_, i) => ({ model: `p${Math.floor(i / 25)}/flash-${i % 25}` })) }))
 
-test('Given 聚合返回观察行 When 渲染定价折叠区 Then 将完整观察行透传', t => withFixture(t, async f => {
-  const panel = f.panel()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  const section = byComponent(panel, 'PricingSection')
-  const fold = f.mount(section.type, section.props)
-  assert.deepEqual(byComponent(fold, 'PricingEditor').props.observed, observedPricingModels)
-}, { observed: observedPricingModels }))
+test('通配规则被接管时可查看真实计费型号、展开候选树并跳回模型页', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(), rule(3, 'p/*'), rule(2, 'q/*'), rule(5, 'p/m')])
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/*', 'p/m', 'q/*', '*/*'])
+  const global = { tree: row(editor, '*/*') }
+  assert.equal(button(global, '计费 0'), undefined)
+  await press(f, global, '被接管 2')
+  const detail = () => ({ tree: nodes(editor.tree).find(n => n.type === 'dialog') })
+  assert.match(text(detail().tree), /p\/m由 #4 计费/); assert.match(text(detail().tree), /q\/other由 #3 计费/)
+  assert.doesNotMatch(text(detail().tree), /#4 p\/m/)
+  await press(f, detail(), '看规则树'); assert.match(text(detail().tree), /#4 p\/m/)
+  await press(f, detail(), '跳到模型')
+  assert.equal(selectedTab(editor), '模型视图'); assert.equal(viewInput(editor, 'search').props.value, 'p/m')
+  assert.match(text(editor.tree), /#4 p\/m/); await expectNoPost(f)
+}, { observed: observedModels }))
 
-test('Given 已观察组合有分时费率 When 改快照与试探未知型号 Then 使用该时点且列表不加入试探模型', t => withFixture(t, async f => {
-  const editor = f.editor('模型视图')
-  const conditional = { ...rule(5), model: 'p/m', conditions: [{ kind: 'dailyWindow', from: '09:00', to: '10:00' }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(1), conditional] }); await f.settle()
-  const view = () => mountView(f, byComponent(editor, 'PricingModels')).tree
-  assert.match(text(view()), /#2 · 输入 ¥5/)
-  nodes(view()).find(node => node.type === 'button' && node.props['aria-controls']?.endsWith('-clock')).props.onClick(); await f.settle()
-  const clock = nodes(view()).find(node => node.props.type === 'datetime-local')
-  clock.props.onChange({ target: { value: '2026-11-24T20:00' } }); await f.settle()
-  assert.doesNotMatch(text(view()), /#2 · 输入/)
-  assert.match(text(view()), /#1 · 输入 ¥1/)
-  const search = nodes(view()).find(node => node.props.type === 'search')
-  search.props.onChange({ target: { value: 'unknown/model' } }); await f.settle()
-  const result = view()
-  const probe = nodes(result).find(node => node.type === 'button' && node.props['data-ud-price-model'] === 'unknown/model')
-  assert.match(text(result), /未观察到的型号/)
-  assert.match(text(probe), /全局默认价/)
-  assert.match(text(probe), /#1 · 输入 ¥1/)
-  assert.deepEqual(nodes(result).filter(node => node.type === 'option').map(node => node.props.value), [])
-  search.props.onChange({ target: { value: 'p/m' } }); await f.settle()
-  assert.deepEqual(nodes(view()).filter(node => node.props['data-ud-price-model']).map(node => node.props['data-ud-price-model']), ['p/m'])
-  assert.ok(nodes(view()).some(node => node.type?.name === 'PricingTree'))
-}, { observed: observedPricingModels }))
-
-test('Given 宽匹配有四个平台及超长型号列表 When 搜索和翻页 Then 首屏限制渲染且其余型号仍可访问', t => withFixture(t, async f => {
-  const editor = f.editor(null)
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  const initial = mountView(f, byComponent(editor, 'PricingModels'))
-  nodes(initial.tree).find(node => node.props.type === 'search').props.onChange({ target: { value: 'flash' } })
-  await f.settle()
-  const view = mountView(f, byComponent(editor, 'PricingModels'))
-  const rows = () => nodes(view.tree).filter(node => node.props['data-ud-price-model']).map(node => node.props['data-ud-price-model'])
-  assert.equal(rows().length, 60)
-  assert.equal(nodes(view.tree).filter(node => node.type === 'option').length, 40)
-  assert.ok(!rows().some(model => model.startsWith('p3/')))
-  byText(view, '下一页型号').props.onClick(); await f.settle()
-  assert.ok(rows().includes('p0/flash-24'))
-  assert.equal(rows().length, 45)
-}, {
-  observed: Array.from({ length: 100 }, (_, index) => ({
-    ...observedPricingModels[0], model: `p${Math.floor(index / 25)}/flash-${index % 25}`,
-  })),
+test('折叠行在日间采用时段价、夜间采用默认价，详情标出同一个生效层', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(3, 'p/m'), rule(5, 'p/m', daytime)])
+  assert.deepEqual(listedModels(editor), ['p/m'])
+  const head = () => nodes(row(editor, 'p/m')).find(n => n.type === 'button' && 'aria-expanded' in n.props)
+  const active = () => nodes(row(editor, 'p/m')).filter(n => n.props.className?.split(' ').includes('ud-pricing-layer-row') && text(n).includes('此刻生效')).map(text)
+  assert.match(text(head()), /¥5 \/ ¥0/); assert.match(text(head()), /2 个价格层/)
+  await click(f, head()); assert.equal(active().length, 1); assert.match(active()[0], /时段价.*每日时段 09:00–18:00/)
+  assert.match(text(row(editor, 'p/m')), /默认价/)
+  await chooseMoment(f, editor, night)
+  assert.match(text(head()), /¥3 \/ ¥0/); assert.equal(active().length, 1); assert.match(active()[0], /默认价/)
+  await expectNoPost(f)
 }))
 
-test('Given 通配规则被精确规则接管 When 打开会计徽章 Then 先展示实际型号和胜者之后可展开树与跳转', t => withFixture(t, async f => {
-  const editor = f.editor('规则视图')
-  const exact = { ...rule(5), model: 'p/m' }
-  const pScope = { ...rule(3), model: 'p/*' }
-  const providerScope = { ...rule(2), model: 'q/*' }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(1), pScope, providerScope, exact] }); await f.settle()
-  const view = mountView(f, byComponent(editor, 'PricingRules'))
-  const heads = nodes(view.tree).filter(node => String(node.props?.className ?? '').includes('ud-pricing-rule-head'))
-  assert.deepEqual(heads.map(node => text(nodes(node).find(child => child.props?.className === 'ud-pricing-rule-no'))), ['#4', '#1', '#2', '#3'])
-  const global = nodes(view.tree).find(node => node.type === 'article' && text(node).includes('*/*'))
-  // 零值徽章不是可点对象:没有型号可列时直接不渲染
-  assert.equal(nodes({ tree: global }).filter(node => String(node.props?.className ?? '').includes('ud-pricing-chip--button')).length, 0)
-  byText({ tree: global }, '被接管 2').props.onClick(); await f.settle()
-  const detail = mountView(f, byComponent(view, 'PricingRuleModels'))
-  assert.match(text(detail.tree), /p\/m由 #4 计费/)
-  assert.match(text(detail.tree), /q\/other由 #3 计费/)
-  assert.equal(byComponent(detail, 'PricingTree'), undefined)
-  byText(detail, '看规则树').props.onClick(); await f.settle()
-  assert.ok(byComponent(detail, 'PricingTree'))
-  byText(detail, '跳到模型').props.onClick(); await f.settle()
-  const models = mountView(f, byComponent(editor, 'PricingModels')).tree
-  assert.equal(nodes(models).find(node => node.props.type === 'search').props.value, 'p/m')
-  assert.ok(nodes(models).some(node => node.type?.name === 'PricingTree'))
-}, { observed: observedPricingModels }))
-
-test('P0 Given 使用统计设置页, When 渲染, Then 显示与增强和定价规则默认折叠且最近开关独立成组', t => withFixture(t, async f => {
-  const p = f.panel()
-  assert.equal(f.nodes(p.tree).filter(n => n.type?.name === 'StatsLineOptions').length, 1)
-  assert.equal(f.nodes(p.tree).filter(n => n.type?.name === 'PricingSection').length, 1)
-
-  const optionsEl = f.nodes(p.tree).find(n => n.type?.name === 'StatsLineOptions')
-  const options = f.mount(optionsEl.type)
-  const settingsFoldEl = f.nodes(options.tree).find(n => n.type?.name === 'SectionFold')
-  assert.equal(settingsFoldEl.props.open, false)
-  const settingsFold = f.mount(settingsFoldEl.type, { ...settingsFoldEl.props, children: settingsFoldEl.children })
-  assert.equal(settingsFold.tree.children[0].props['aria-expanded'], false)
-  assert.equal(settingsFold.tree.children[1].props.hidden, true)
-  assert.match(f.text(options.tree), /显示补全/)
-  assert.match(f.text(options.tree), /最近请求/)
-  assert.ok(f.nodes(options.tree).some(n => n.props?.className === 'ud-pref-group ud-pref-group--recent'))
-  settingsFoldEl.props.onToggle()
-  await f.settle()
-  const settingsFoldOpen = f.nodes(options.tree).find(n => n.type?.name === 'SectionFold')
-  assert.equal(settingsFoldOpen.props.open, true)
-
-  const pricingEl = f.nodes(p.tree).find(n => n.type?.name === 'PricingSection')
-  const pricing = f.mount(pricingEl.type, pricingEl.props)
-  const pricingFoldEl = f.nodes(pricing.tree).find(n => n.type?.name === 'SectionFold')
-  assert.equal(pricingFoldEl.props.open, false)
-  const pricingFold = f.mount(pricingFoldEl.type, { ...pricingFoldEl.props, children: pricingFoldEl.children })
-  assert.equal(pricingFold.tree.children[0].props['aria-expanded'], false)
-  assert.equal(pricingFold.tree.children[1].props.hidden, true)
-  pricingFoldEl.props.onToggle()
-  await f.settle()
-  const pricingFoldOpen = f.nodes(pricing.tree).find(n => n.type?.name === 'SectionFold')
-  assert.equal(pricingFoldOpen.props.open, true)
+test('仅有日间价时夜间没有匹配，折叠摘要、详情及模型树均不报日间价生效', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(7, 'p/m', daytime)])
+  await chooseMoment(f, editor, night)
+  const head = nodes(row(editor, 'p/m')).find(n => n.type === 'button' && 'aria-expanded' in n.props)
+  assert.doesNotMatch(text(head), /¥7|¥0/)
+  await click(f, head); assert.match(text(row(editor, 'p/m')), /每日时段 09:00–18:00/)
+  assert.doesNotMatch(text(row(editor, 'p/m')), /此刻生效/)
+  await selectTab(f, editor, '模型视图'); await change(f, viewInput(editor, 'search'), 'p/m')
+  assert.match(text(modelRows(editor)[0]), /未定价/); assert.match(text(editor.tree), /此时点没有规则为该组合计价/)
+  await expectNoPost(f)
 }))
 
-test('P1 Given concurrent consumers, When cold mounted, Then only one pricing GET is sent', t => withFixture(t, async f => {
-  f.stats(); f.stats(); f.panel(); f.editor()
-  assert.equal(f.gets.length, 1)
+test('复制模型的默认价和时段价进入统一表单，填新键后只追加副本', t => withFixture(t, async f => {
+  const base = { ...rule(3, 'p/m'), price: { input: 3, output: 4, cacheRead: 0.5, cacheWrite: 0 } }
+  const timed = { ...rule(5, 'p/m', weekdays), price: { input: 5, output: 6, cacheRead: 0, cacheWrite: 7 } }
+  const editor = await list(f, [base, timed])
+  await press(f, editor, '复制模型 p/m')
+  assert.equal(field(editor, '模型').props.value, 'p/')
+  assert.equal(Number(field(editor, '输入').props.value), 3); assert.equal(Number(field(editor, '输入', 1).props.value), 5)
+  assert.equal(button(editor, '一').props['aria-pressed'], true)
+  await expectNoPost(f); await set(f, editor, '模型', 'p/copy')
+  const posted = beforeZeroFallback(await autosavedRules(f))
+  assert.deepEqual(posted, [base, timed, { ...base, model: 'p/copy' }, { ...timed, model: 'p/copy' }])
+  await press(f, editor, '完成'); assert.equal(selectedTab(editor), '规则视图')
 }))
 
-test('P2/P4 Given mounted consumers, When editor saves, Then cost changes and panel ranges refresh', t => withFixture(t, async f => {
-  const stats = f.stats(), chip = f.chip(), editor = f.editor()
-  f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  assert.match(text(stats.tree), /¥1\.00/)
-  assert.match(text(chip.tree), /¥1\.00/)
-  const before = f.requests.filter(r => r.path.endsWith('/range')).length
-  const pending = f.save(editor); f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-  assert.match(text(stats.tree), /¥2\.00/)
-  assert.match(text(chip.tree), /¥2\.00/)
-  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, before + 2)
+test('规则页改价完成后回原页，两页均保留先前的快照及模型查询', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(3, 'p/m'), rule(5, 'p/m', daytime)], null)
+  await chooseMoment(f, editor, night); await change(f, viewInput(editor, 'search'), 'p/m')
+  await openRow(f, editor, 'p/m'); await set(f, editor, '输入', '6')
+  await press(f, editor, '完成'); const saved = await acknowledge(f)
+  assert.deepEqual(beforeZeroFallback(saved).map(r => [r.price.input, r.conditions]), [[6, []], [5, daytime]])
+  assert.equal(selectedTab(editor), '规则视图'); assert.match(text(row(editor, 'p/m')), /¥6 \/ ¥0/)
+  await selectTab(f, editor, '模型视图'); assert.equal(viewInput(editor, 'search').props.value, 'p/m')
+  assert.equal(viewInput(editor, 'datetime-local').props.value, night)
+  assert.match(text(modelRows(editor)[0]), /#1 · 输入 ¥6/)
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
+}, { observed: observedModels }))
+
+test('规则搜索按完整模型键忽略大小写和首尾空白，保留列表顺序、原编号与编辑层', t => withFixture(t, async f => {
+  const target = 'Orion/Flash-Pro'
+  const editor = await list(f, [rule(), rule(2, target), rule(3, 'Nova/Flash-Air'), rule(4, 'Orion/Flash-Air'), rule(5, target, daytime)])
+  await change(f, searchInput(editor, '搜索规则'), '  ION/fLaSh-  ')
+  const numbered = ruleArticles(editor).map(article => [ruleName(article), text(nodes(article).find(n => n.props.className === 'ud-pricing-rule-no'))])
+  assert.deepEqual(numbered, [['Orion/Flash-Air', '#4'], [target, '#2']])
+  assert.match(text(row(editor, target)), /2 个价格层/)
+  await openRow(f, editor, target)
+  assert.equal(field(editor, '模型').props.value, target)
+  assert.deepEqual([0, 1].map(i => Number(field(editor, '输入', i).props.value)), [2, 5])
+  assert.equal(field(editor, '从').props.value, '09:00')
+  await press(f, editor, '取消')
+  assert.equal(selectedTab(editor), '规则视图')
+  assert.equal(searchInput(editor, '搜索规则').props.value.trim(), 'ION/fLaSh-')
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['Orion/Flash-Air', target])
+  await expectNoPost(f)
 }))
 
-test('P3/P8 Given initial load or same revision TTL refresh, When panel mounts, Then range is not duplicated', t => withFixture(t, async f => {
-  f.panel(); f.resolve(f.gets[0], price(1)); await f.settle()
-  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, 2)
-  f.advance(5 * 60 * 1000 + 1); f.panel()
-  f.resolve(f.gets.at(-1), price(1)); await f.settle()
-  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, 4)
+test('规则搜索按字面匹配星号，可单独查看只读全局价，清空空结果后恢复全部规则', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(), rule(2, 'p/m'), rule(3, 'p/*'), rule(4, '*/m')])
+  const search = value => change(f, searchInput(editor, '搜索规则'), value)
+  const names = () => ruleArticles(editor).map(ruleName)
+  await search('*'); assert.deepEqual(names(), ['*/m', 'p/*', '*/*'])
+  await search('*/*'); assert.deepEqual(names(), ['*/*'])
+  await expandReadOnlyFallback(f, editor)
+  await search('q/missing'); assert.deepEqual(names(), [])
+  assert.match(text(editor.tree), /没有匹配的规则/)
+  await search(''); assert.deepEqual(names(), ['*/m', 'p/*', 'p/m', '*/*'])
+  assert.doesNotMatch(text(editor.tree), /没有匹配的规则/)
+  await expectNoPost(f)
 }))
 
-test('P6/P9 Given new save while old GET is pending, When old reply arrives, Then price never goes backward', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  f.advance(5 * 60 * 1000 + 1)
-  const stats = f.stats(), old = f.gets.at(-1)
-  const pending = f.save(editor); f.resolve(f.saves[0], price(3)); await pending; await f.settle()
-  f.resolve(old, price(2)); await f.settle()
-  assert.match(text(stats.tree), /¥3\.00/)
-  const remount = f.stats(); await f.settle(); assert.match(text(remount.tree), /¥3\.00/)
-}))
+test('规则搜索与模型搜索切换页签时各自保留输入和结果', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(2, 'p/*'), rule(3, 'p/m')], '模型视图')
+  await change(f, searchInput(editor, '搜索平台或型号'), 'q/other')
+  await selectTab(f, editor, '规则视图')
+  assert.equal(searchInput(editor, '搜索规则').props.value, '')
+  await change(f, searchInput(editor, '搜索规则'), '*')
+  await selectTab(f, editor, '模型视图')
+  assert.equal(searchInput(editor, '搜索平台或型号').props.value, 'q/other')
+  assert.deepEqual(modelRows(editor).map(n => n.props['data-ud-price-model']), ['q/other'])
+  await selectTab(f, editor, '规则视图')
+  assert.equal(searchInput(editor, '搜索规则').props.value, '*')
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/*'])
+  await expectNoPost(f)
+}, { observed: observedModels }))
 
-test('P7 Given TTL refresh GET pending, When another editor saves first, Then panel refreshes for mutation', t => withFixture(t, async f => {
-  const editor = f.editor(); f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  f.advance(5 * 60 * 1000 + 1); f.panel()
-  const before = f.requests.filter(r => r.path.endsWith('/range')).length
-  const pending = f.save(editor); f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, before + 4)
-}))
+test('规则视图每个已配置键占一行，保留原规则编号，普通通配和仅条件模型可编辑', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(), rule(2, 'p/*'), rule(3, 'a/b', weekdays), rule(4, 'p/*', weekdays), rule(5, '*/m')])
+  assert.doesNotMatch(text(editor.tree), /精确规则|通配规则/)
+  assert.deepEqual(ruleArticles(editor).map(article => [ruleName(article), text(nodes(article).find(n => n.props.className === 'ud-pricing-rule-no'))]),
+    [['*/m', '#5'], ['a/b', '#3'], ['p/*', '#2'], ['*/*', '#1']])
+  assert.deepEqual(byRole(editor, 'tab').map(text), ['模型视图', '规则视图'])
+  assert.equal(byRole(editor, 'tab').find(n => n.props['aria-selected']).children.join(''), '规则视图')
+  assert.equal(nodes(editor.tree).filter(n => n.type === 'button' && text(n) === '新增规则').length, 1)
+  for (const model of ['a/b', 'p/*', '*/m']) {
+    assert.ok(text(row(editor, model)).includes(model), `价格行应显示模型键 ${model}`)
+    await openRow(f, editor, model)
+    assert.deepEqual(byRole(editor, 'combobox').map(n => n.props.value), [model])
+    assert.ok(button(editor, '完成')); await press(f, editor, '取消')
+  }
+  await expectNoPost(f)
+}, { observed: observedModels }))
 
-test('P10 Given editor unmount during save, When reply arrives, Then publish without stale state or timer', t => withFixture(t, async f => {
-  const stats = f.stats(), editor = f.editor()
-  f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  const pending = f.save(editor); f.unmount(editor)
-  const timersAfterUnmount = [...f.timers.keys()]
-  f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-  assert.equal(f.lateState, 0)
-  assert.deepEqual([...f.timers.keys()], timersAfterUnmount)
-  assert.equal(timersAfterUnmount.length, 0)
-  assert.match(text(stats.tree), /¥2\.00/)
-}))
-
-test('P11 Given another editor has a draft, When save publishes, Then draft stays unchanged', t => withFixture(t, async f => {
-  const a = f.editor(), b = f.editor()
-  f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  f.openEdit(b, '*/*'); await f.settle()
-  changeInput(priceInput(b), '7'); await f.settle()
-  f.openEdit(a, '*/*'); await f.settle()
-  changeInput(priceInput(a), '2'); await f.settle()
-  const pending = f.save(a); f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-  assert.equal(priceInput(b).props.value, '7')
-}))
-
-// C2:保存在飞期间同一编辑器继续编辑,服务器返回不能覆盖新输入或冒充已保存
-test('C2 Given save in flight When same editor edits Then server reply does not overwrite draft', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  f.openEdit(editor, '*/*'); await f.settle()
-  changeInput(priceInput(editor), '2'); await f.settle()
-  const pending = f.save(editor)
-  assert.equal(f.saves[0].body.rules[0].price.input, 2)
-  changeInput(priceInput(editor), '7'); await f.settle()
-  f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-  assert.doesNotMatch(text(editor.tree), /已保存/)
-  if (!byComponent(editor, 'PricingRuleForm')) f.openEdit(editor, '*/*')
-  assert.equal(priceInput(editor).props.value, '7', '回包不得覆盖在飞改价')
-}))
-
-test('C2b Given save in flight When add a rule Then server reply does not remove it', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.gets.forEach(item => f.resolve(item, price(1))); await f.settle()
-  const pending = f.save(editor)
-  f.openCreate(editor); await f.settle()
-  assert.equal(byComponent(editor, 'PricingRuleForm')?.props.creating, true, '在飞新增应打开单规则表单')
-  f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-  assert.equal(byComponent(editor, 'PricingRuleForm')?.props.creating, true, '保存回包不得抹掉在飞新增的规则')
-  assert.equal(modelPattern(editor).props.value, '')
-  assert.doesNotMatch(f.text(editor.tree), /已保存/)
-}))
-
-for (const [tab, endpoint] of [['小时', 'hours'], ['分钟', 'minutes']]) {
-  test(`P5 Given ${endpoint} view, When save publishes, Then active points refetch once`, t => withFixture(t, async f => {
-    const panel = f.panel(), editor = f.editor()
-    f.resolve(f.gets[0], price(1)); await f.settle()
-    const button = nodes(panel.tree).find(n => n.type === 'button' && text(n) === tab)
-    assert.ok(button, tab + '视图按钮'); button.props.onClick(); await f.settle()
-    const count = () => f.requests.filter(r => r.path.endsWith('/' + endpoint)).length
-    assert.equal(count(), 1)
-    const pending = f.save(editor); f.resolve(f.saves[0], price(2)); await pending; await f.settle()
-    assert.equal(count(), 2)
+for (const [locale, configure, modelLabel, syntax, limit, meaning] of [
+  ['zh', '配置定价', '模型', /平台\s*\/\s*型号/, /每段.{0,8}(?:一|1)\s*个?\s*\*/, /匹配.{0,12}(?:多个|任意).*字符/],
+  ['en', 'Configure pricing', 'Model', /provider\s*\/\s*model/i, /(?:one|1)\s*\*\s*(?:per|in each) segment/i, /match\w*\s+(?:zero or more|multiple|any number of) characters/i],
+]) {
+  test(`${locale} 新增规则的模型输入框提示键格式、通配符限制、含义及示例`, t => withFixture(t, async f => {
+    const editor = f.editor(locale)
+    f.resolve(f.gets[0], { revision: 1, rules: [] }); await f.settle()
+    await press(f, editor, configure)
+    const input = field(editor, modelLabel)
+    assert.equal(input.type, 'input')
+    for (const pattern of [syntax, limit, meaning, /[\w-]+\/[\w-]*\*[\w-]*/]) assert.match(input.props.placeholder, pattern)
   }))
 }
 
-test('P10-GET Given consumers unmount with GET pending, When response arrives, Then no stale state is written', t => withFixture(t, async f => {
-  const stats = f.stats(), editor = f.editor()
-  f.unmount(stats); f.unmount(editor)
-  f.resolve(f.gets[0], price(2)); await f.settle()
+test('新安装只有观察记录时，打开新增规则表单双价及两项缓存均为零，取消不创建价格', t => withFixture(t, async f => {
+  const editor = await list(f)
+  assert.deepEqual(listedModels(editor), [])
+  await press(f, editor, '新增规则')
+  assert.equal(byRole(editor, 'combobox').length, 1)
+  assert.equal(field(editor, '模型').props.value, '')
+  for (const label of ['输入', '输出', '缓存读', '缓存写']) assert.equal(field(editor, label).props.value, 0, `${label}的实际初值应为数字零`)
+  await expectNoPost(f)
+  const disclosures = nodes(editor.tree).filter(n => n.type === 'details')
+  for (const label of ['缓存读', '缓存写']) {
+    assert.ok(!disclosures.some(n => nodes(n).includes(field(editor, label))), `${label}不应放在折叠区中`)
+  }
+  assert.equal(button(editor, '+ 添加时段价'), undefined)
+  await press(f, editor, '取消'); await expectNoPost(f)
+  assert.deepEqual(listedModels(editor), [])
+}, { observed: observedModels }))
+
+const startInitialFallback = async (f, shortcut = false) => {
+  const editor = await start(f)
+  if (shortcut) await press(f, editor, '设置全局默认价')
+  else await set(f, editor, '模型', '*/*')
+  assert.equal(field(editor, '模型').props.value, '*/*')
+  await set(f, editor, '输入', '1.5'); await set(f, editor, '输出', '9')
+  return editor
+}
+
+for (const shortcut of [false, true]) {
+  test(`空表${shortcut ? '点设置全局默认价' : '手输 */*'}，慢填缓存后点完成才一次写入四项原价并转只读`, t => withFixture(t, async f => {
+    const editor = await startInitialFallback(f, shortcut)
+    const hint = text(editor.tree)
+    await expectNoPost(f)
+    await set(f, editor, '缓存读', '0'); await expectNoPost(f)
+    await set(f, editor, '缓存写', '2.75'); await expectNoPost(f)
+    await press(f, editor, '完成')
+    const saved = await acknowledge(f)
+    assert.deepEqual(saved, [{ model: '*/*', currency: '¥', conditions: [], price: { input: 1.5, output: 9, cacheRead: 0, cacheWrite: 2.75 } }])
+    assert.match(hint, /(?:完成|保存)后.{0,16}(?:只读|不可修改|不能修改)/)
+    assert.deepEqual(listedModels(editor), ['*/*'])
+    const detail = await expandReadOnlyFallback(f, editor)
+    assert.match(text(detail), /输入¥1\.5输出¥9缓存读¥0缓存写¥2\.75/)
+    await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
+  }))
+}
+
+for (const leave of ['取消', '卸载']) {
+  test(`空表的 */* 已可提交时${leave}，丢弃尚未点完成的草稿`, t => withFixture(t, async f => {
+    const editor = await startInitialFallback(f)
+    assert.ok(!field(editor, '模型').props['aria-invalid'], '空表允许新建 */*')
+    await expectNoPost(f)
+    if (leave === '卸载') f.unmount(editor)
+    else {
+      await press(f, editor, '取消')
+      assert.deepEqual(listedModels(editor), [])
+      await press(f, editor, '新增规则')
+      assert.equal(field(editor, '模型').props.value, '')
+      assert.ok(button(editor, '设置全局默认价'), '取消后仍可首次设置')
+    }
+    await expectNoPost(f)
+  }))
+}
+
+test('空表自定 */* 点完成遇断网，重试原草稿成功后直接回到只读规则', t => withFixture(t, async f => {
+  const editor = await startInitialFallback(f)
+  await set(f, editor, '缓存读', '4'); await set(f, editor, '缓存写', '2')
+  await press(f, editor, '完成')
+  assert.equal(f.saves.length, 1)
+  f.saves[0].reject(new Error('断网')); await f.advance(AUTOSAVE_MS * 2)
+  assert.equal(f.saves.length, 1, '等待用户重试期间不得再写')
+  assert.match(byRole(editor, 'alert').map(text).join(' '), /断网|失败/)
+  await press(f, editor, '重试保存')
+  const saved = await acknowledge(f, 1)
+  assert.deepEqual(saved, [{ model: '*/*', currency: '¥', conditions: [], price: { input: 1.5, output: 9, cacheRead: 4, cacheWrite: 2 } }])
+  assert.deepEqual(f.saves[0].body.rules, saved)
+  assert.deepEqual(listedModels(editor), ['*/*'])
+  await expandReadOnlyFallback(f, editor)
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 2)
+}))
+
+test('空表普通模型防抖未发前改为自定 */*，取消不写入且仍可再次设置', t => withFixture(t, async f => {
+  const editor = await start(f)
+  await set(f, editor, '模型', 'p/m'); await set(f, editor, '输入', '7'); await set(f, editor, '输出', '0')
+  await f.advance(AUTOSAVE_MS - 1)
+  await set(f, editor, '模型', '*/*')
+  assert.ok(!field(editor, '模型').props['aria-invalid'], '空表首个草稿允许改为 */*')
+  await expectNoPost(f)
+  await press(f, editor, '取消')
+  assert.deepEqual(listedModels(editor), [])
+  await press(f, editor, '新增规则'); assert.ok(button(editor, '设置全局默认价'))
+  await press(f, editor, '取消'); await expectNoPost(f)
+}))
+
+test('空表普通模型首写已发后改为自定 */*，标无效且不得追加全局写入', t => withFixture(t, async f => {
+  const editor = await start(f)
+  await set(f, editor, '模型', 'p/m'); await set(f, editor, '输入', '7'); await set(f, editor, '输出', '0')
+  await f.advance(AUTOSAVE_MS)
+  assert.equal(f.saves.length, 1)
+  const first = f.saves[0].body.rules
+  assert.deepEqual(first.filter(({ model }) => model !== '*/*').map(({ model, price }) => [model, price]), [
+    ['p/m', { input: 7, output: 0, cacheRead: 0, cacheWrite: 0 }],
+  ])
+  await set(f, editor, '模型', '*/*')
+  assert.equal(field(editor, '模型').props['aria-invalid'], true)
+  await f.advance(AUTOSAVE_MS * 2)
+  assert.equal(f.saves.length, 1, '已发出的普通首写不能借空表资格追加 */*')
+  await acknowledge(f)
+  await press(f, editor, '取消')
+  assert.deepEqual(listedModels(editor), ['*/*', 'p/m'])
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
+}))
+
+for (const model of ['provider/group/model', 'p/*', '*/m']) {
+  test(`新增 ${model} 经同一个模型字段保存，空缓存价继承输入，显式零保留`, t => withFixture(t, async f => {
+    const editor = await start(f)
+    await set(f, editor, '模型', model); await press(f, editor, '$')
+    await set(f, editor, '输入', '2.5'); await set(f, editor, '缓存读', ''); await set(f, editor, '缓存写', '0')
+    const userRules = beforeZeroFallback(await autosavedRules(f), '$')
+    assert.deepEqual(userRules, [{ model, currency: '$', conditions: [], price: { input: 2.5, output: 0, cacheRead: 2.5, cacheWrite: 0 } }])
+    await press(f, editor, '完成'); await openRow(f, editor, model)
+    assert.equal(Number(field(editor, '输入').props.value), 2.5)
+  }))
+}
+
+test('编辑普通模型时，多条非零的条件 */* 保留四桶、条件与相对顺序移至表尾', t => withFixture(t, async f => {
+  const monday = { ...rule(8, '*/*', weekdays), price: { input: 8, output: 2, cacheRead: 0.5, cacheWrite: 3 } }
+  const day = rule(4, '*/*', daytime)
+  const editor = await start(f, [monday, rule(1, 'p/m'), day, rule(3, 'q/other')], 'p/m')
+  await set(f, editor, '输入', '7')
+  assert.deepEqual(await autosavedRules(f), [rule(7, 'p/m'), rule(3, 'q/other'), monday, day])
+  await press(f, editor, '完成')
+  const numbered = ruleArticles(editor).map(article => [ruleName(article), text(nodes(article).find(n => n.props.className === 'ud-pricing-rule-no'))])
+  assert.deepEqual(numbered, [['p/m', '#1'], ['q/other', '#2'], ['*/*', '#3']])
+  await press(f, { tree: row(editor, '*/*') }, '被接管 2')
+  const dialog = () => nodes(editor.tree).find(n => n.type === 'dialog')
+  assert.match(text(dialog()), /p\/m由 #1 计费/); assert.match(text(dialog()), /q\/other由 #2 计费/)
+  await press(f, { tree: dialog() }, '关闭')
+  await press(f, { tree: row(editor, '*/*') }, '计费 1')
+  assert.match(text(dialog()), /r\/unconfigured/)
+}, { observed: [...observedModels, { model: 'r/unconfigured' }] }))
+
+for (const hasDefault of [false, true]) {
+  test(`旧表 */* ${hasDefault ? '含非零默认价' : '只有条件层'}时，所有层可展开查看且无编辑、复制或删除入口`, t => withFixture(t, async f => {
+    const editor = await list(f, [rule(8, '*/*', daytime), rule(2, 'p/m'), rule(4, '*/*', hasDefault ? [] : weekdays)])
+    assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', '*/*'])
+    const detail = await expandReadOnlyFallback(f, editor)
+    assert.match(text(detail), /每日时段 09:00–18:00/)
+    const layers = nodes(detail).filter(n => n.type === 'dl').map(text)
+    assert.equal(layers.length, 2)
+    assert.ok(layers.some(layer => layer.includes('输入¥8'))); assert.ok(layers.some(layer => layer.includes('输入¥4')))
+    await expectNoPost(f)
+  }))
+}
+
+for (const revert of [false, true]) {
+  test(`旧表 */* 夹在普通规则间，${revert ? '防抖内改回原价' : '无改动完成'}不为置底而写入`, t => withFixture(t, async f => {
+    const editor = await start(f, [rule(2, 'q/other'), rule(8, '*/*', weekdays), rule(1, 'p/m'), rule(4)], 'p/m')
+    if (revert) {
+      await set(f, editor, '输入', '3'); await f.advance(AUTOSAVE_MS - 1); await set(f, editor, '输入', '1')
+    }
+    await expectNoPost(f)
+    await press(f, editor, '完成'); await expectNoPost(f)
+    assert.ok(row(editor, 'p/m'))
+  }))
+}
+
+for (const copy of [false, true]) {
+  test(`表尾已有两条全局层，${copy ? '复制' : '新建'}的普通价格仍写在它们之前`, t => withFixture(t, async f => {
+    const source = rule(3, 'p/m'), base = rule(8), timed = rule(4, '*/*', weekdays)
+    const editor = await list(f, [source, base, timed])
+    if (copy) await press(f, editor, '复制模型 p/m')
+    else {
+      await press(f, editor, '新增规则'); await set(f, editor, '输入', '3'); await set(f, editor, '输出', '0')
+    }
+    await set(f, editor, '模型', 'q/new')
+    const inserted = copy ? { ...source, model: 'q/new' } : {
+      model: 'q/new', currency: '¥', conditions: [], price: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }
+    assert.deepEqual(await autosavedRules(f), [source, inserted, base, timed])
+  }))
+}
+
+for (const existing of [false, true]) {
+  for (const action of ['新建', '改名', '复制']) {
+    test(`${existing ? '已有' : '没有'} */* 时，${action}的目标键 */* 不能自动保存或手动提交`, t => withFixture(t, async f => {
+      const rules = [rule(1, 'p/m'), rule(3, 'p/m', weekdays)]
+      if (existing) rules.push(rule(8, '*/*', daytime))
+      const editor = await list(f, rules)
+      if (action === '改名') await openRow(f, editor, 'p/m')
+      else if (action === '复制') await press(f, editor, '复制模型 p/m')
+      else {
+        await press(f, editor, '新增规则'); await set(f, editor, '输入', '4'); await set(f, editor, '输出', '0')
+      }
+      await set(f, editor, '模型', '*/*'); await expectNoPost(f)
+      const done = button(editor, '完成'); assert.ok(done)
+      if (!done.props.disabled) await click(f, done)
+      await expectNoPost(f)
+      assert.ok(field(editor, '模型').props['aria-invalid'])
+      await press(f, editor, '取消')
+      assert.deepEqual(listedModels(editor), existing ? ['*/*', 'p/m'] : ['p/m'])
+    }))
+  }
+}
+
+for (const inFlight of [false, true]) {
+  test(`补兜底的写入${inFlight ? '在飞时' : '确认后'}把同表单的模型改名为 */*，标为无效且不覆盖零价`, t => withFixture(t, async f => {
+    const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+    assert.deepEqual(beforeZeroFallback(f.saves[0].body.rules), [rule(7, 'p/m')])
+    if (!inFlight) await acknowledge(f)
+    await set(f, editor, '模型', '*/*'); await f.advance(AUTOSAVE_MS)
+    if (inFlight) await acknowledge(f)
+    await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1, '重名草稿不能覆盖已经提交的兜底')
+    assert.equal(field(editor, '模型').props['aria-invalid'], true)
+    const done = button(editor, '完成'); assert.ok(done)
+    if (!done.props.disabled) await click(f, done)
+    await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1, '手动完成也不能提交重名价格')
+    await press(f, editor, '取消'); assert.deepEqual(listedModels(editor), ['*/*', 'p/m'])
+    assert.match(text(row(editor, '*/*')), /¥0 \/ ¥0/)
+    assert.match(text(row(editor, 'p/m')), /¥7 \/ ¥0/)
+  }))
+}
+
+test('自动补的零价只读置底，展开查看后继续改普通价格不会重复补兜底', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '3'); await press(f, editor, '完成')
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f)), [rule(3, 'p/m')])
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', '*/*'])
+  const detail = await expandReadOnlyFallback(f, editor)
+  assert.match(text(detail), /输入¥0输出¥0缓存读¥0缓存写¥0/)
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
+  await openRow(f, editor, 'p/m'); await set(f, editor, '输入', '4'); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f, 1)), [rule(4, 'p/m')])
+  await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 2)
+}))
+
+test('改价在飞时禁删，写入确认后删除普通模型只留下已落盘的兜底', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+  assert.ok(button(editor, '删除模型价格').props.disabled, '旧请求未确认前不得删除')
+  assert.equal(f.saves.length, 1)
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f)), [rule(7, 'p/m')])
+  await confirm(f, editor, '删除模型价格'); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f, 1)), [])
+  assert.deepEqual(listedModels(editor), ['*/*']); await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 2)
+}))
+
+for (const persisted of [false, true]) {
+  test(`首次改价${persisted ? '已落盘但丢失回包' : '未落盘'}时禁删，取消重读后删除只保留真实存量`, t => withFixture(t, async f => {
+    const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+    const attempted = f.saves[0].body.rules
+    assert.deepEqual(beforeZeroFallback(attempted), [rule(7, 'p/m')])
+    f.saves[0].reject(new Error('连接中断')); await f.settle()
+    assert.ok(button(editor, '删除模型价格').props.disabled, '读回或成功重试前不能把草稿当成已落盘价格')
+    assert.ok(!button(editor, '重试保存').props.disabled)
+    await set(f, editor, '输入', ''); await f.advance(AUTOSAVE_MS)
+    assert.ok(button(editor, '删除模型价格').props.disabled, '修改草稿不代表先前写入结果已知')
+    await press(f, editor, '取消'); await f.advance(AUTOSAVE_MS)
+    assert.equal(f.saves.length, 1); assert.equal(f.gets.length, 2)
+    const staleActions = nodes(editor.tree).filter(n => n.type === 'button' && (text(n) === '删除模型价格' || /删除模型价格|编辑规则 #/.test(n.props['aria-label'] ?? '')))
+    assert.ok(staleActions.every(n => n.props.disabled), '重读返回前不能从旧规则表编辑或删除')
+    f.resolve(f.gets[1], persisted ? { revision: 2, rules: attempted } : { revision: 1, rules: [rule(1, 'p/m')] })
+    await f.settle(); assert.deepEqual(listedModels(editor), persisted ? ['*/*', 'p/m'] : ['p/m'])
+    await openRow(f, editor, 'p/m'); await confirm(f, editor, '删除模型价格'); await f.advance(AUTOSAVE_MS)
+    assert.deepEqual(await acknowledge(f, 1), persisted ? attempted.slice(-1) : [])
+    assert.deepEqual(listedModels(editor), persisted ? ['*/*'] : [])
+    await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 2)
+  }))
+}
+
+test('新建首个普通模型只填模型键，满 500ms 自动写入四桶零价', t => withFixture(t, async f => {
+  const editor = await start(f)
+  await set(f, editor, '模型', 'p/free')
+  await f.advance(AUTOSAVE_MS - 1)
+  assert.equal(f.saves.length, 0)
+  await f.advance(1)
+  assert.equal(f.saves.length, 1)
+  assert.deepEqual(beforeZeroFallback(f.saves[0].body.rules), [{ model: 'p/free', currency: '¥', conditions: [], price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }])
+}))
+
+for (const missing of ['模型', '输入', '输出']) {
+  test(`新建时显式清空${missing}会阻止自动保存`, t => withFixture(t, async f => {
+    const editor = await start(f)
+    await set(f, editor, '模型', 'p/m'); await set(f, editor, missing, '')
+    await expectNoPost(f)
+    assert.equal(field(editor, missing).props.value, '')
+  }))
+}
+
+test('有同名旧时段价时，新建不能覆盖它；取消后直接点击该行编辑原时段', t => withFixture(t, async f => {
+  const editor = await start(f, [rule(2, 'a/b', weekdays)])
+  await set(f, editor, '模型', 'a/b'); await set(f, editor, '输入', '8'); await set(f, editor, '输出', '9')
+  await expectNoPost(f)
+  await press(f, editor, '取消'); await openRow(f, editor, 'a/b')
+  assert.equal(Number(field(editor, '输入').props.value), 2)
+  assert.equal(button(editor, '一').props['aria-pressed'], true)
+  await set(f, editor, '输入', '4')
+  assert.deepEqual(beforeZeroFallback(await autosavedRules(f)).map(r => [r.model, r.conditions, r.price.input]), [['a/b', weekdays, 4]])
+}))
+
+test('旧模型的日期范围倒置时，编辑另一模型会指出应修复的键', t => withFixture(t, async f => {
+  const invalid = rule(2, 'legacy/broken', [{ kind: 'dateRange', from: '2026-06-30', to: '2026-06-01' }])
+  const editor = await start(f, [invalid, rule(1, 'p/m')], 'p/m')
+  await set(f, editor, '输入', '4')
+  await press(f, editor, '完成'); await expectNoPost(f)
+  assert.match(byRole(editor, 'alert').map(text).join(' '), /legacy\/broken/)
+  await press(f, editor, '取消'); await openRow(f, editor, 'legacy/broken')
+  await set(f, editor, '从', '2026-06-01')
+  assert.deepEqual(beforeZeroFallback(await autosavedRules(f)).map(r => [r.model, r.price.input, r.conditions]), [
+    ['legacy/broken', 2, [{ kind: 'dateRange', from: '2026-06-01', to: '2026-06-01' }]], ['p/m', 1, []],
+  ])
+}))
+
+test('多层通配同表单允许改名并改时段，其他模型和默认缓存保真', t => withFixture(t, async f => {
+  const base = { ...rule(2, 'p/*'), price: { input: 2, output: 3, cacheRead: 0, cacheWrite: 0.75 } }
+  const monthly = [{ kind: 'monthDays', from: 1, to: 31 }]
+  const editor = await start(f, [base, rule(9, 'q/other'), rule(4, 'p/*', monthly)], 'p/*')
+  await set(f, editor, '模型', 'q/other'); await expectNoPost(f)
+  await set(f, editor, '模型', 'p/new-*'); await set(f, editor, '输入', '8', 1); await set(f, editor, '从', '26')
+  const posted = beforeZeroFallback(await autosavedRules(f))
+  assert.deepEqual(posted.map(r => [r.model, r.price, r.conditions]), [
+    ['p/new-*', { input: 2, output: 3, cacheRead: 0, cacheWrite: 0.75 }, []],
+    ['q/other', { input: 9, output: 0, cacheRead: 0, cacheWrite: 0 }, []],
+    ['p/new-*', { input: 8, output: 0, cacheRead: 0, cacheWrite: 0 }, [{ kind: 'monthDays', from: 26, to: 31 }]],
+  ])
+}))
+
+test('新增时段价须由用户触发；从普通价复制四桶并仅修改指定窗口', t => withFixture(t, async f => {
+  const editor = await start(f, [rule(3, 'p/m')], 'p/m')
+  assert.equal(nodes(editor.tree).filter(n => n.type === 'select' && n.props.value === 'dailyWindow').length, 0)
+  await expectNoPost(f); await press(f, editor, '+ 添加时段价')
+  for (const label of ['缓存读', '缓存写']) {
+    const timedInput = field(editor, label, 1)
+    assert.ok(!nodes(editor.tree).some(n => n.type === 'details' && nodes(n).includes(timedInput)))
+  }
+  await set(f, editor, '从', '08:30'); await set(f, editor, '至', '09:30'); await set(f, editor, '输出', '7', 1)
+  const posted = beforeZeroFallback(await autosavedRules(f))
+  assert.deepEqual(posted.map(r => [r.model, r.price, r.conditions]), [
+    ['p/m', { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 }, []],
+    ['p/m', { input: 3, output: 7, cacheRead: 0, cacheWrite: 0 }, [{ kind: 'dailyWindow', from: '08:30', to: '09:30' }]],
+  ])
+}))
+
+test('只有工作日价时显式添加默认价，零价层和原工作日价共同保存', t => withFixture(t, async f => {
+  const timed = rule(3, 'p/*', weekdays)
+  const editor = await start(f, [timed], 'p/*')
+  await expectNoPost(f)
+  await press(f, editor, '+ 添加默认价')
+  const posted = beforeZeroFallback(await autosavedRules(f))
+  assert.deepEqual(posted, [timed, { model: 'p/*', currency: '¥', conditions: [], price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }])
+}))
+
+test('一个时段有两个条件时可删除其一，最后的条件受保护', t => withFixture(t, async f => {
+  const window = { kind: 'dailyWindow', from: '08:30', to: '09:30' }
+  const editor = await start(f, [rule(3, 'p/m', [...weekdays, window])], 'p/m')
+  await press(f, editor, '删除条件')
+  const remove = button(editor, '删除条件')
+  assert.ok(remove?.props.disabled)
+  const posted = beforeZeroFallback(await autosavedRules(f))
+  assert.deepEqual(posted.map(r => [r.model, r.conditions, r.price.input]), [['p/m', [window], 3]])
+}))
+
+test('两条分时价删除其一，另一层的条件和价格原样保存', t => withFixture(t, async f => {
+  const tuesday = [{ kind: 'weekdays', days: [2] }]
+  const editor = await start(f, [rule(2, 'p/m', weekdays), rule(3, 'p/m', tuesday)], 'p/m')
+  await press(f, editor, '删除这一层')
+  assert.equal(button(editor, '二').props['aria-pressed'], true)
+  const posted = beforeZeroFallback(await autosavedRules(f))
+  assert.deepEqual(posted.map(r => [r.model, r.conditions, r.price.input]), [['p/m', tuesday, 3]])
+}))
+
+test('取消后切换另一模型与添加表单，各自恢复确认数据或空草稿', t => withFixture(t, async f => {
+  const editor = await start(f, [rule(4, 'p/m'), rule(3, 'q/*', weekdays)], 'p/m')
+  await set(f, editor, '输入', '44'); await press(f, editor, '+ 添加时段价')
+  await press(f, editor, '取消'); await openRow(f, editor, 'q/*')
+  assert.deepEqual(byRole(editor, 'combobox').map(n => n.props.value), ['q/*'])
+  assert.equal(Number(field(editor, '输入').props.value), 3); assert.equal(button(editor, '一').props['aria-pressed'], true)
+  await press(f, editor, '完成'); await press(f, editor, '新增规则')
+  assert.deepEqual(byRole(editor, 'combobox').map(n => n.props.value), [''])
+  assert.equal(field(editor, '输入').props.value, 0); assert.equal(button(editor, '一'), undefined)
+  await press(f, editor, '取消'); await openRow(f, editor, 'p/m')
+  assert.equal(Number(field(editor, '输入').props.value), 4); assert.equal(button(editor, '一'), undefined)
+  await expectNoPost(f)
+}))
+
+for (const navigate of [false, true]) {
+  test(`模型候选键盘${navigate ? '选中后回车采用建议' : '直接回车保留手输键'}`, t => withFixture(t, async f => {
+    const editor = await start(f)
+    await set(f, editor, '模型', 'p/m')
+    const key = async value => { field(editor, '模型').props.onKeyDown({ key: value, preventDefault() {}, stopPropagation() {} }); await f.settle() }
+    assert.deepEqual(byRole(editor, 'option').map(text), ['a/p/m'])
+    if (navigate) await key('ArrowDown')
+    await key('Enter'); assert.equal(field(editor, '模型').props.value, navigate ? 'a/p/m' : 'p/m')
+  }, { observed: [{ model: 'a/p/m' }] }))
+}
+
+test('防抖按最后一次输入计时，499 毫秒不写，第 500 毫秒只写最新值', t => withFixture(t, async f => {
+  const editor = await startEdit(f)
+  await set(f, editor, '输入', '5'); await f.advance(AUTOSAVE_MS - 1)
+  await set(f, editor, '输入', '51'); await f.advance(AUTOSAVE_MS - 1)
+  assert.equal(f.saves.length, 0); await f.advance(1)
+  assert.deepEqual(savedInputs(f), [51]); await acknowledge(f)
+  assert.equal(Number(field(editor, '输入').props.value), 51); assert.match(text(editor.tree), /已保存/)
+  assert.ok(button(editor, '完成')); assert.equal(button(editor, '保存'), undefined)
+}))
+
+test('完成会立即提交并返回列表，重新打开无改动再完成不会 POST', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '6'); await press(f, editor, '完成')
+  assert.deepEqual(savedInputs(f), [6]); await acknowledge(f); await openRow(f, editor, 'p/m')
+  assert.equal(Number(field(editor, '输入').props.value), 6); await press(f, editor, '完成'); await f.advance(AUTOSAVE_MS)
+  assert.ok(row(editor, 'p/m')); assert.equal(f.saves.length, 1)
+}))
+
+test('首次确认后在同表单再改输入价，两项显式清空的缓存价保留首次落盘值', t => withFixture(t, async f => {
+  const editor = await start(f); await set(f, editor, '模型', 'p/*'); await set(f, editor, '输入', '2'); await set(f, editor, '输出', '8')
+  await set(f, editor, '缓存读', ''); await set(f, editor, '缓存写', '')
+  assert.deepEqual(beforeZeroFallback(await autosavedRules(f)).map(r => r.price), [{ input: 2, output: 8, cacheRead: 2, cacheWrite: 2 }])
+  await set(f, editor, '输入', '3'); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f, 1)).map(r => [r.model, r.price]), [['p/*', { input: 3, output: 8, cacheRead: 2, cacheWrite: 2 }]])
+  await press(f, editor, '完成'); await f.advance(AUTOSAVE_MS)
+  assert.equal(f.saves.length, 2)
+}))
+
+test('完成触发的 POST 在飞时清空输入，旧回包保留无效草稿', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '2'); await press(f, editor, '完成')
+  assert.deepEqual(savedInputs(f), [2]); await set(f, editor, '输入', ''); await acknowledge(f); await f.advance(AUTOSAVE_MS)
+  assert.equal(field(editor, '输入').props.value, ''); assert.equal(f.saves.length, 1); assert.doesNotMatch(text(editor.tree), /已保存/)
+}))
+
+test('一个请求在飞时继续编辑，只串行追加最新值且回包不覆盖表单', t => withFixture(t, async f => {
+  const editor = await startEdit(f)
+  await set(f, editor, '输入', '2'); assert.match(text(editor.tree), /等待自动保存/); await f.advance(AUTOSAVE_MS)
+  assert.match(text(editor.tree), /正在保存/); assert.ok(button(editor, '完成').props.disabled); assert.ok(button(editor, '取消').props.disabled)
+  await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS); await set(f, editor, '输入', '9'); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(savedInputs(f), [2]); await acknowledge(f); await f.advance(AUTOSAVE_MS)
+  assert.equal(Number(field(editor, '输入').props.value), 9); assert.doesNotMatch(text(editor.tree), /已保存/); assert.deepEqual(savedInputs(f), [2, 9])
+  await acknowledge(f, 1); await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 2); assert.match(text(editor.tree), /已保存/)
+}))
+
+test('改价后再取消仅丢弃未确认的下一次编辑', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '3'); await autosavedRules(f)
+  await set(f, editor, '输入', '7'); await press(f, editor, '取消'); await f.advance(AUTOSAVE_MS); await openRow(f, editor, 'p/m')
+  assert.equal(Number(field(editor, '输入').props.value), 3); assert.equal(f.saves.length, 1)
+}))
+
+for (const next of ['', '1']) {
+  test(`防抖内${next === '' ? '清空必填项' : '恢复确认值'}撤销待发写入`, t => withFixture(t, async f => {
+    const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS - 1)
+    await set(f, editor, '输入', next); await expectNoPost(f)
+    assert.equal(String(field(editor, '输入').props.value), next)
+  }))
+}
+
+test('防抖内改回原价再卸载，旧表无兜底也不触发补写', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS - 1)
+  await set(f, editor, '输入', '1'); f.unmount(editor); await expectNoPost(f)
   assert.equal(f.lateState, 0)
 }))
 
-test('P12 Given failed pricing request, When next consumer mounts, Then failed flight is released and retry works', t => withFixture(t, async f => {
-  f.stats(); f.gets[0].reject(new Error('injected network')); await f.settle()
-  const stats = f.stats(); assert.equal(f.gets.length, 2)
-  f.resolve(f.gets[1], price(2)); await f.settle(); assert.match(text(stats.tree), /¥2\.00/)
+test('请求在飞时改回原价再卸载，第二次提交恢复原价但不丢已保存的兜底', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+  await set(f, editor, '输入', '1'); f.unmount(editor); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(savedInputs(f), [7])
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f)), [rule(7, 'p/m')])
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f, 1)), [rule(1, 'p/m')])
+  await f.advance(AUTOSAVE_MS); assert.deepEqual(savedInputs(f), [7, 1]); assert.equal(f.lateState, 0)
 }))
 
-test('Given 首次加载得到畸形定价 When 展开规则 Then 显示不可用', t => withFixture(t, async f => {
-  const editor = f.editor('规则视图')
-  f.resolve(f.gets[0], { revision: 1, rules: [{ model: 'legacy/m' }] }); await f.settle()
-  assert.match(text(editor.tree), /定价规则不可用/)
-  const retry = byText(editor, '重新加载定价')
-  assert.ok(retry)
-  retry.props.onClick(); await f.settle()
-  f.resolve(f.gets[1], price(2)); await f.settle()
-  assert.doesNotMatch(text(editor.tree), /定价规则不可用/)
-}))
-
-test('Given 定价已配置 When 用户确认停用 Then 显式保存空规则表', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  const rules = nodes(editor.tree).find(node => node.type?.name === 'PricingRules')
-  const control = nodes(rules?.props.footer).find(node => node.props.labelKey === 'pricing.disable')
-  assert.ok(control)
-  control.props.onConfirm(); await f.settle()
-  assert.equal(f.saves.length, 0)
-  const pending = f.save(editor)
-  assert.deepEqual(f.saves[0].body.rules, [])
-  f.resolve(f.saves[0], { revision: 2, rules: [] }); await pending
-}))
-
-test('Given 浏览器开着定价 When 跨过宿主墙钟分钟边界 Then 此刻费率推进且选定快照清理定时器', t => withFixture(t, async f => {
-  const editor = f.editor(null)
-  const conditional = { ...rule(5), model: 'p/m', conditions: [{ kind: 'dailyWindow', from: '09:00', to: '09:00' }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(1), conditional] }); await f.settle()
-  const view = () => mountView(f, byComponent(editor, 'PricingModels')).tree
-  assert.match(text(view()), /#2 · 输入 ¥5/)
-  nodes(view()).find(node => node.type === 'button' && node.props['aria-controls']?.endsWith('-clock')).props.onClick(); await f.settle()
-  const clock = () => nodes(view()).find(node => node.props.type === 'datetime-local')
-  assert.equal(clock().props.value, '2026-11-24T09:00')
-  const next = [...f.timers.values()].find(timer => timer.ms === 1000)
-  assert.ok(next, '精确调度到下一分钟')
-  f.advance(1000); next.fn(); await f.settle()
-  assert.match(text(view()), /#1 · 输入 ¥1/)
-  clock().props.onChange({ target: { value: '2026-11-24T09:00' } }); await f.settle()
-  assert.match(text(view()), /#2 · 输入 ¥5/)
-  assert.equal(f.timers.size, 0)
-}, { observed: observedPricingModels, timeZone: 'Asia/Shanghai', time: Date.parse('2026-11-24T01:00:59Z') }))
-
-test('Given 普通规则 When 将平台填成含斜杠的内容 Then 输入保留且无法保存，型号内斜杠仍可保存', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const exact = { ...rule(3), model: 'p/m' }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), exact] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  changeInput(providerPattern(editor), 'p/x'); await f.settle()
-  assert.deepEqual([providerPattern(editor).props.value, modelPattern(editor).props.value], ['p/x', 'm'])
-  assert.equal(providerPattern(editor).props['aria-invalid'], true)
-  await f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0)
-  changeInput(modelPattern(editor), 'x/m'); await f.settle()
-  assert.deepEqual([providerPattern(editor).props.value, modelPattern(editor).props.value], ['p', 'x/m'])
-  assert.equal(providerPattern(editor).props['aria-invalid'], false)
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.ok(posted.some(item => item.model === 'p/x/m'))
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}))
-
-// 新语义:平台/型号属于整组(一个模型 = 一条规则),改名作用于该模型的所有价格层,
-// 不再存在「只改同型号其中一条规则」的入口。
-test('Given 同型号两层价格 When 修改型号并保存 Then 该组所有层同步改名且各层数据保持', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const original = { ...rule(3), model: 'p/m' }
-  const conditional = { ...rule(5), model: 'p/m', conditions: [{ kind: 'weekdays', days: [1] }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), original, conditional] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  assert.deepEqual(layerNodes(editor).map(node => node.props.rule.price.input), [3, 5], '编辑态收拢该模型的全部层')
-  changeInput(modelPattern(editor), 'other'); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.map(item => item.model), ['*/*', 'p/other', 'p/other'], '型号作用于整组,各层一起改名')
-  assert.deepEqual(posted.filter(item => item.model === 'p/other').map(item => [item.price.input, item.conditions.length]), [[3, 0], [5, 1]])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}))
-
-// 新语义:同范围的两层由「+ 添加时段价」在既有默认价上扩展,而非再建一条同型号规则
-// (新建同型号规则会得到第二条默认价,保存时按重复默认价拦截,见下一条用例)。
-test('Given 已有精确型号默认价 When 添加时段价 Then 默认层与时段层并存为两层', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const exact = { ...rule(3), model: 'p/m' }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), exact] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  byText(ruleFields(editor), '+ 添加时段价').props.onClick(); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  const layers = posted.filter(item => item.model === 'p/m')
-  assert.deepEqual(layers.map(item => item.conditions.length).sort(), [0, 1], '默认层与时段层并存为两层')
-  assert.equal(layers.find(item => item.conditions.length).price.input, 3, '新时段层价格照抄默认层')
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}))
-
-// 新语义:把时段层的条件全部删掉后该层即成为默认价,与同型号已有默认价冲突,保存被拦截。
-test('Given 已有默认价 When 新增同型号并删掉时段层条件 Then 保存判重复', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const exact = { ...rule(3), model: 'p/m' }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), exact] }); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  const remove = nodes(conditionFields(editor).tree).find(node => node.type === 'button' && node.props['aria-label'] === '删除条件')
-  assert.ok(remove, '时段层需能删掉默认时段条件')
-  remove.props.onClick(); await f.settle()
-  await f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0, '删掉条件后该层成为默认价,与已有默认价重复应拦截')
-}))
-
-// 新语义:删除单层走层头的「删除这一层」,「删除计费规则」删的是整个模型组。
-test('Given 同型号两条时段价 When 删除其中一层 Then 另一层保留自身数据', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const earlier = { ...rule(2), model: 'p/m', conditions: [{ kind: 'weekdays', days: [1] }] }
-  const later = { ...rule(3), model: 'p/m', conditions: [{ kind: 'weekdays', days: [2] }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), earlier, later] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  // 只有时段层的存量会补一条默认价层,默认层在首位且不可删
-  assert.deepEqual(layerNodes(editor).map(node => node.props.rule.price.input), [2, 2, 3])
-  removeLayerButton(editor, 1).props.onClick(); await f.settle()
-  assert.deepEqual(layerNodes(editor).map(node => node.props.rule.price.input), [2, 3], '只删掉被点的这一层')
-  assert.equal(priceInput(editor).props.value, 2)
-  const activeDay = nodes(conditionFields(editor).tree).find(node => node.type === 'button' && node.props['aria-pressed'] === true)
-  assert.equal(text(activeDay), '二')
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  const layers = posted.filter(item => item.model === 'p/m').map(item => [item.price.input, item.conditions])
-  assert.equal(layers.length, 2, '默认价层与剩余时段层各一条')
-  assert.ok(layers.some(([input, conditions]) => input === 2 && conditions.length === 0), '默认价保留')
-  assert.ok(layers.some(([input, conditions]) => input === 3 && conditions[0].days[0] === 2), '另一层数据不变')
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}))
-
-test('Given 月中号段 When 修改数字字段并保存 Then 请求仍使用现有 monthDays 协议和数字端点', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const monthly = { ...rule(3), model: 'p/m', conditions: [{ kind: 'monthDays', from: 1, to: 31 }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), monthly] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  assert.equal(inputByLabel(conditionFields(editor), '从').props.placeholder, '1')
-  assert.equal(inputByLabel(conditionFields(editor), '至').props.placeholder, '31')
-  changeInput(inputByLabel(conditionFields(editor), '从'), '26')
-  await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.find(item => item.model === 'p/m').conditions, [{ kind: 'monthDays', from: 26, to: 31 }])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}))
-
-test('Given 日期段条件 When 渲染 Then 日期输入显示日期格式占位', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const dated = { ...rule(3), model: 'p/m', conditions: [{ kind: 'dateRange', from: '2026-01-01', to: '2026-01-31' }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), dated] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  assert.equal(inputByLabel(conditionFields(editor), '从').props.placeholder, 'YYYY-MM-DD')
-  assert.equal(inputByLabel(conditionFields(editor), '至').props.placeholder, 'YYYY-MM-DD')
-}))
-
-test('Given 存量规则缺省条件字段 When 保存 Then 继续视为无条件规则', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const legacy = { ...rule(), conditions: null }
-  f.resolve(f.gets[0], { revision: 1, rules: [legacy] }); await f.settle()
-  const pending = f.save(editor)
-  assert.equal(f.saves.length, 1)
-  assert.deepEqual(f.saves[0].body.rules[0].conditions, [])
-  f.resolve(f.saves[0], price(2)); await pending
-}))
-
-test('Given 空安装 When 显式填写四个零价 Then 保存真实零价而非剔除它', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [] }); await f.settle()
-  f.openEdit(editor, '*/*'); await f.settle()
-  assert.equal(priceInput(editor, '输入').props.placeholder, '0')
-  for (const label of ['输入', '输出', '缓存读', '缓存写']) {
-    changeInput(priceInput(editor, label), '0'); await f.settle()
-  }
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted, [{ model: '*/*', currency: '¥', price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, conditions: [] }])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}))
-
-test('Given 畸形存量规则导致定价不可用 When 确认重置 Then 提交空表并恢复编辑', t => withFixture(t, async f => {
-  const editor = f.editor('规则视图')
-  f.resolve(f.gets[0], { revision: 1, rules: [{ model: 'legacy/m' }] }); await f.settle()
-  const reset = nodes(editor.tree).find(node => node.props.labelKey === 'pricing.reset')
-  assert.ok(reset, '不可用态需提供清空空表的出口')
-  reset.props.onConfirm(); await f.settle()
-  assert.equal(f.saves.length, 1)
-  assert.deepEqual(f.saves[0].body.rules, [])
-  f.resolve(f.saves[0], { revision: 2, rules: [] }); await f.settle()
-  // 写回后直接进入可用态,不再二次取价,避免用未解析的回包掩盖恢复失败
-  assert.equal(f.gets.length, 1)
-  assert.doesNotMatch(text(editor.tree), /定价规则不可用/)
-  // 恢复后规则页应回到正常空表视图:只剩可编辑的全局默认价
-  assert.match(text(mountView(f, byComponent(editor, 'PricingRules')).tree), /全局默认价/)
-}))
-
-test('Given 定价请求失败且无缓存 When 显示不可用 Then 不提供清空出口', t => withFixture(t, async f => {
-  const editor = f.editor('规则视图')
-  f.gets[0].reject(new Error('injected network')); await f.settle()
-  assert.match(text(editor.tree), /定价规则不可用/)
-  assert.ok(byText(editor, '重新加载定价'))
-  assert.equal(nodes(editor.tree).some(node => node.props.labelKey === 'pricing.reset'), false)
-}))
-
-test('Given 先请求失败后回包畸形 When 重新加载 Then 才出现清空出口', t => withFixture(t, async f => {
-  const editor = f.editor('规则视图')
-  f.gets[0].reject(new Error('injected network')); await f.settle()
-  assert.equal(nodes(editor.tree).some(node => node.props.labelKey === 'pricing.reset'), false)
-  nodes(editor.tree).find(node => node.type === 'button' && text(node) === '重新加载定价').props.onClick()
-  await f.settle()
-  assert.equal(f.gets.length, 2)
-  f.resolve(f.gets[1], { revision: 1, rules: [{ model: 'legacy/m' }] }); await f.settle()
-  assert.match(text(editor.tree), /定价规则不可用/)
-  assert.ok(nodes(editor.tree).some(node => node.props.labelKey === 'pricing.reset'), '畸形回包应给出自救出口')
-}))
-
-test('Given 清空请求失败 When 确认重置 Then 提示错误并留在不可用态', t => withFixture(t, async f => {
-  const editor = f.editor('规则视图')
-  f.resolve(f.gets[0], { revision: 1, rules: [{ model: 'legacy/m' }] }); await f.settle()
-  nodes(editor.tree).find(node => node.props.labelKey === 'pricing.reset').props.onConfirm(); await f.settle()
-  f.resolveError(f.saves[0], 'usage stats: pricing unavailable'); await f.settle()
-  assert.match(text(editor.tree), /pricing unavailable/)
-  assert.match(text(editor.tree), /定价规则不可用/)
-}))
-
-const EDITOR_RULE = {
-  model: 'a/b',
-  unit: 'perMillion',
-  currency: '¥',
-  price: { input: 2, output: 0, cacheRead: 0, cacheWrite: 0 },
-  conditions: [{ kind: 'weekdays', days: [1] }],
+for (const persisted of [false, true]) {
+  test(`在飞时撤回到原价，首写${persisted ? '丢回包' : '未落盘'}先读回再决定是否补偿`, t => withFixture(t, async f => {
+    const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+    const attempted = f.saves[0].body.rules
+    assert.deepEqual(beforeZeroFallback(attempted), [rule(7, 'p/m')])
+    await set(f, editor, '输入', '1'); await f.advance(AUTOSAVE_MS)
+    assert.equal(f.gets.length, 1, '首个 POST 结束前读到的旧值不能用来决定是否补偿')
+    f.saves[0].reject(new Error('连接中断')); await f.advance(AUTOSAVE_MS)
+    assert.equal(f.saves.length, 1, '落盘结果未知时不得抢先补写')
+    assert.equal(f.gets.length, 2, '须以新的定价 GET 核对上次写入结果')
+    f.resolve(f.gets[1], persisted ? { revision: 2, rules: attempted } : { revision: 1, rules: [rule(1, 'p/m')] })
+    await f.advance(AUTOSAVE_MS)
+    if (persisted) assert.deepEqual(beforeZeroFallback(await acknowledge(f, 1)), [rule(1, 'p/m')])
+    await press(f, editor, '完成'); await f.advance(AUTOSAVE_MS)
+    assert.deepEqual(savedInputs(f), persisted ? [7, 1] : [7])
+    assert.deepEqual(listedModels(editor), persisted ? ['*/*', 'p/m'] : ['p/m'])
+    assert.match(text(row(editor, 'p/m')), /¥1 \/ ¥0/)
+  }))
 }
-test('P13 Given 无 */* 规则 When 编辑器加载 Then 列表末尾显示合成全局默认价且不可删除', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [EDITOR_RULE] }); await f.settle()
-  const list = mountView(f, byComponent(editor, 'PricingRules'))
-  const rows = nodes(list.tree).filter(node => node.type === 'article')
-  assert.match(text(rows.at(-1)), /\*\/\*全局默认价/)
-  f.openEdit(editor, '*/*'); await f.settle()
-  assert.deepEqual([providerPattern(editor), modelPattern(editor)].map(input => [input.props.value, input.props.readOnly]), [['*', true], ['*', true]])
-  assert.deepEqual(['输入', '输出', '缓存读', '缓存写'].map(label => priceInput(editor, label).props.value), ['', '', '', ''])
-  const layers = layerNodes(editor)
-  assert.equal(layers.length, 1, '合成全局默认价只有默认层')
-  assert.match(text(expand(layers[0])), /默认价/)
-  assert.equal(nodes(expand(layers[0])).some(node => node.type?.name === 'PricingConditions'), false)
-  assert.equal(nodes(expand(layers[0])).some(node => node.props?.['aria-label'] === '删除这一层'), false, '默认层不渲染层删除入口')
-  const form = { tree: formTree(editor) }
-  assert.ok(byText(form, '保存'), '应在实际编辑表单内检查删除入口')
-  assert.equal(byComponent(form, 'DeleteArmedButton'), undefined, '全局默认价表单不应渲染删除控件')
-  assert.equal(byText(form, '删除计费规则'), undefined)
+
+test('撤回读回期间再改新价，后续删除模型仍保留新价同次写入的兜底', t => withFixture(t, async f => {
+  const editor = await startEdit(f)
+  await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+  await set(f, editor, '输入', '1'); f.saves[0].reject(new Error('断网')); await f.advance(AUTOSAVE_MS)
+  assert.equal(f.gets.length, 2)
+  await set(f, editor, '输入', '9'); await f.advance(AUTOSAVE_MS)
+  f.resolve(f.gets[1], { revision: 1, rules: [rule(1, 'p/m')] }); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f, 1)), [rule(9, 'p/m')])
+  await confirm(f, editor, '删除模型价格'); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(beforeZeroFallback(await acknowledge(f, 2)), [])
 }))
 
-test('P14 Given 空表合成 */* 规则未填价 When 保存 Then 发送空表且保存后仍可见', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [] }); await f.settle()
-  const pending = f.save(editor)
-  assert.deepEqual(f.saves[0].body.rules, [])
-  f.resolve(f.saves[0], { revision: 2, rules: [] }); await pending; await f.settle()
-  assert.match(text(mountView(f, byComponent(editor, 'PricingRules')).tree), /全局默认价/, '保存后合成规则应继续可见')
+test('断网保留当前草稿，停留不循环重试，手动重试仅写一次', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '5'); await f.advance(AUTOSAVE_MS)
+  f.saves[0].reject(new Error('断网')); await f.advance(AUTOSAVE_MS * 4)
+  assert.equal(f.saves.length, 1); assert.equal(Number(field(editor, '输入').props.value), 5); assert.match(text(editor.tree), /断网|失败/)
+  await press(f, editor, '重试保存'); assert.deepEqual(savedInputs(f), [5, 5]); await acknowledge(f, 1)
+  assert.equal(f.gets.length, 1, '明确重试新价格不必读回旧表')
+  assert.match(text(editor.tree), /已保存/); assert.equal(button(editor, '重试保存'), undefined)
 }))
 
-test('Given 定价表单 When 渲染 Then 平台与型号输入显示带 * 的示例', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...rule(2), model: 'p/m' }] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  assert.equal(providerPattern(editor).props.placeholder, 'gpt-*')
-  assert.equal(modelPattern(editor).props.placeholder, 'gpt-*-sol（最多一个 *）')
+test('丢失写入响应后取消时重读，重读失败不展示旧价，恢复后使用服务端实价', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '7'); await f.advance(AUTOSAVE_MS)
+  const stored = f.saves[0].body.rules; f.saves[0].reject(new Error('回包丢失')); await f.settle(); await press(f, editor, '取消')
+  assert.equal(f.gets.length, 2); f.gets[1].reject(new Error('断网')); await f.settle(); assert.equal(row(editor, 'p/m'), undefined)
+  await press(f, editor, '重新加载定价'); f.resolve(f.gets[2], { revision: 2, rules: stored }); await f.settle(); await openRow(f, editor, 'p/m')
+  assert.equal(Number(field(editor, '输入').props.value), 7); assert.equal(f.saves.length, 1)
 }))
 
-test('Given 已观察多个平台 When 聚焦平台输入 Then 显示平台建议且可选择', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...rule(2), model: 'p/m' }] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  changeInput(providerPattern(editor), ''); await f.settle()
-  const field = nodes(ruleFields(editor).tree).find(node => node.type?.name === 'PricingSuggestInput' && node.props.label === '平台模式')
-  const view = f.mount(field.type, { ...field.props })
-  const input = nodes(view.tree).find(node => node.type === 'input')
-  input.props.onFocus(); await f.settle()
-  const options = nodes(view.tree).filter(node => node.type === 'button' && node.props.role === 'option').map(text)
-  assert.deepEqual(options, ['p', 'q'])
-  nodes(view.tree).find(node => node.type === 'button' && node.props.role === 'option' && text(node) === 'q').props.onClick()
+test('删除多层模型须确认，只移除本键价格，剩余普通组在所有全局层之前', t => withFixture(t, async f => {
+  const editor = await start(f, [rule(8), rule(3, 'p/m'), rule(5, '*/*', daytime), rule(2, 'q/other'), rule(4, 'p/m', weekdays)], 'p/m')
+  await confirm(f, editor, '删除模型价格')
+  assert.deepEqual(await autosavedRules(f), [rule(2, 'q/other'), rule(8), rule(5, '*/*', daytime)])
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['q/other', '*/*'])
+}))
+
+test('设置页的定价与显示分区默认折叠，分区分别展开', t => withFixture(t, async f => {
+  const panel = f.panel()
+  for (const component of ['StatsLineOptions', 'PricingSection']) {
+    const section = byComponent(panel, component); const owner = f.mount(section.type, section.props)
+    const fold = byComponent(owner, 'SectionFold'); const view = f.mount(fold.type, { ...fold.props, children: fold.children })
+    assert.equal(view.tree.children[0].props['aria-expanded'], false); assert.equal(view.tree.children[1].props.hidden, true)
+    if (component === 'StatsLineOptions') { assert.match(text(owner.tree), /显示补全/); assert.match(text(owner.tree), /最近请求/) }
+    await click(f, view.tree.children[0]); assert.equal(byComponent(owner, 'SectionFold').props.open, true)
+  }
+}))
+
+test('仅常规通配和分时通配时，折叠标题显示规则总数', t => withFixture(t, async f => {
+  const panel = f.panel()
+  f.resolve(f.gets[0], { revision: 1, rules: [rule(), rule(3, 'p/*'), rule(4, 'p/*', weekdays)] })
   await f.settle()
-  assert.equal(providerPattern(editor).props.value, 'q')
-}, { observed: observedPricingModels }))
-
-test('Given 平台建议列表 When 方向键回车或 Esc Then 可键盘选择与关闭', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...rule(2), model: 'p/m' }] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  changeInput(providerPattern(editor), ''); await f.settle()
-  const field = nodes(ruleFields(editor).tree).find(node => node.type?.name === 'PricingSuggestInput' && node.props.label === '平台模式')
-  const view = f.mount(field.type, { ...field.props })
-  const input = nodes(view.tree).find(node => node.type === 'input')
-  const key = (name) => ({ key: name, preventDefault() {}, stopPropagation() {} })
-  input.props.onFocus(); input.props.onKeyDown(key('ArrowDown')); await f.settle()
-  nodes(view.tree).find(node => node.type === 'input').props.onKeyDown(key('Enter')); await f.settle()
-  assert.equal(providerPattern(editor).props.value, 'p')
-  nodes(view.tree).find(node => node.type === 'input').props.onFocus(); await f.settle()
-  nodes(view.tree).find(node => node.type === 'input').props.onKeyDown(key('Escape')); await f.settle()
-  assert.equal(nodes(view.tree).some(node => node.props?.role === 'listbox'), false)
-}, { observed: observedPricingModels }))
-
-test('Given 平台为 p When 聚焦型号输入 Then 只推荐该平台的型号', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...rule(2), model: 'p/m' }] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  const field = nodes(ruleFields(editor).tree).find(node => node.type?.name === 'PricingSuggestInput' && node.props.label === '型号模式')
-  const view = f.mount(field.type, { ...field.props })
-  const input = nodes(view.tree).find(node => node.type === 'input')
-  input.props.onFocus(); await f.settle()
-  const options = nodes(view.tree).filter(node => node.type === 'button' && node.props.role === 'option').map(text)
-  assert.deepEqual(options, ['m'])
-}, { observed: observedPricingModels }))
-
-// 复制把源规则落成独立草稿行(型号只留平台段)。新实现的复制不直接打开表单,
-// 副本需从规则列表进入编辑;副本数据(价格+条件)与型号码清空语义不变。
-test('Given 规则带价格和条件 When 点复制模型 Then 表单直接打开副本且型号置空价格条件保留', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const source = { ...rule(2), model: 'p/m', conditions: [{ kind: 'weekdays', days: [1] }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), source] }); await f.settle()
-  const rows = mountView(f, byComponent(editor, 'PricingRules'))
-  const copy = nodes(rows.tree).find(node => node.type === 'button' && node.props['aria-label'] === '复制模型 p/m')
-  assert.ok(copy, '规则行应提供复制入口')
-  copy.props.onClick(); await f.settle()
-  assert.deepEqual([providerPattern(editor).props.value, modelPattern(editor).props.value], ['p', ''])
-  assert.equal(priceInput(editor).props.value, 2)
-  const activeDay = nodes(conditionFields(editor).tree).find(node => node.type === 'button' && node.props['aria-pressed'] === true)
-  assert.equal(text(activeDay), '一')
-  changeInput(modelPattern(editor), 'other'); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  const copied = posted.find(item => item.model === 'p/other')
-  assert.deepEqual(copied.price, { input: 2, output: 0, cacheRead: 0, cacheWrite: 0 })
-  assert.deepEqual(copied.conditions, [{ kind: 'weekdays', days: [1] }])
-  assert.equal(posted.find(item => item.model === 'p/m').price.input, 2)
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}, { observed: observedPricingModels }))
-
-// 新语义:额外型号共用默认层,复制出的是「同价无条件规则」(时段层只属于原型号)。
-test('Given 新增规则填多个型号 When 保存 Then 按型号复制成多条同价默认规则', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  removeLayerButton(editor, 1).props.onClick(); await f.settle()
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  changeInput(extraModelInput(editor, 0), 'q/other'); await f.settle()
-  changeInput(extraModelInput(editor, 1), 'r/third'); await f.settle()
-  changeInput(priceInput(editor), '5'); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.filter(item => ['p/m', 'q/other', 'r/third'].includes(item.model))
-    .map(item => [item.model, item.price.input, item.conditions]), [
-    ['p/m', 5, []],
-    ['q/other', 5, []],
-    ['r/third', 5, []],
-  ])
-  assert.ok(posted.every(item => item.extraModels === undefined), '额外型号不应进入定价协议')
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}, { observed: observedPricingModels }))
-
-test('Given 新增规则额外型号带通配符 When 保存 Then 提示精确型号并阻止提交', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  changeInput(extraModelInput(editor, 0), 'p/*'); await f.settle()
-  await f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0)
-  assert.match(text(formTree(editor)), /精确/)
-}, { observed: observedPricingModels }))
-
-// 新语义:额外型号挂在默认层,只复制默认层;时段层仍只属于被编辑的型号。
-test('Given 新增规则带全天时段层且填额外型号 When 保存 Then 额外型号只复制默认价', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  changeInput(extraModelInput(editor, 0), 'q/other'); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.filter(item => ['p/m', 'q/other'].includes(item.model))
-    .map(item => [item.model, item.conditions]), [
-    ['p/m', []],
-    ['q/other', []],
-    ['p/m', [{ kind: 'dailyWindow', from: '00:00', to: '23:59' }]],
-  ])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}, { observed: observedPricingModels }))
-
-test('Given 多型号保存中输入新额外型号 When 服务端回包 Then 当前编辑落成独立草稿且不重复', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  changeInput(extraModelInput(editor, 0), 'q/other'); await f.settle()
-  const pending = f.save(editor)
-  changeInput(extraModelInput(editor, 0), 'q/other2'); await f.settle()
-  const saved = f.saves[0].body.rules
-  f.resolve(f.saves[0], { revision: 2, rules: saved }); await pending; await f.settle()
-  const list = mountView(f, byComponent(editor, 'PricingRules')).tree
-  const models = nodes(list).filter(node => node.props?.className === 'ud-pricing-rule-model').map(text)
-  // 列表按模型折叠:同模型的默认层与时段层只占一行,在飞输入的 q/other2 另起一行
-  assert.deepEqual(models.sort(), ['*/*', 'p/m', 'q/other2'])
-  assert.equal(models.filter(model => model === 'q/other2').length, 1)
-  const second = f.save(editor)
-  const posted = f.saves[1].body.rules
-  assert.deepEqual(posted.map(item => item.model).sort(), ['*/*', 'p/m', 'p/m', 'q/other2'])
-  assert.ok(posted.every(item => item.extraModels === undefined))
-  f.resolve(f.saves[1], { revision: 3, rules: posted }); await second
-}, { observed: observedPricingModels }))
-
-test('Given 新增规则额外型号留空 When 保存 Then 忽略空行', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.map(item => item.model).sort(), ['*/*', 'p/m', 'p/m'], '空额外型号不落规则,原型号两层保留')
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
-}, { observed: observedPricingModels }))
-
-// 与上一条复制用例同:副本先落成草稿行,再从列表进入编辑;新实现不会替用户自动打开表单。
-test('Given 复制全局兜底模型 When 表单打开 Then 平台和型号都置空', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  const rows = mountView(f, byComponent(editor, 'PricingRules'))
-  const copy = nodes(rows.tree).find(node => node.type === 'button' && node.props['aria-label'] === '复制模型 */*')
-  copy.props.onClick(); await f.settle()
-  assert.deepEqual([providerPattern(editor).props.value, modelPattern(editor).props.value], ['', ''])
-}, { observed: observedPricingModels }))
-
-test('Given 新增规则重复填写同一个额外型号 When 保存 Then 阻止提交并提示重复', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  byText(extraFields(editor), '+ 添加型号').props.onClick(); await f.settle()
-  changeInput(extraModelInput(editor, 0), 'q/other'); await f.settle()
-  changeInput(extraModelInput(editor, 1), 'q/other'); await f.settle()
-  await f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0)
-  assert.match(text(formTree(editor)), /型号重复/)
-}, { observed: observedPricingModels }))
-
-test('Given 编辑已有规则 When 打开表单 Then 不显示新增页的多型号入口', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...rule(2), model: 'p/m' }] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  assert.equal(byText(ruleFields(editor), '+ 添加型号'), undefined)
-}, { observed: observedPricingModels }))
-
-// 新语义:新增规则自带默认层(无条件)与全天时段层;要让新规则成为该型号的默认价,
-// 删掉时段层即可,留下无条件默认层与存量条件层并存。
-test('P15 Given 某型号只有条件规则 When 载入编辑器 Then 自动补默认价层并可保存', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), EDITOR_RULE] }); await f.settle()
-  f.openEdit(editor, 'a/b'); await f.settle()
-  assert.equal(layerNodes(editor).length, 2, '只有时段层的模型自动补一条默认价层')
-  assert.ok(defaultLayerNode(editor), '默认层必须存在')
-  const pending = f.save(editor)
-  const rules = f.saves[0].body.rules
-  const sameModel = rules.filter(item => item.model === 'a/b')
-  assert.equal(sameModel.length, 2)
-  assert.ok(sameModel.some(item => (item.conditions ?? []).length === 0), '默认价层无条件发布')
-  assert.ok(sameModel.some(item => (item.conditions ?? []).length > 0), '存量时段层保持条件')
-  f.resolve(f.saves[0], { revision: 2, rules }); await pending
+  const section = byComponent(panel, 'PricingSection')
+  const holder = f.mount(section.type, section.props)
+  const fold = byComponent(holder, 'SectionFold')
+  const header = f.mount(fold.type, { ...fold.props, children: fold.children }).tree.children[0]
+  assert.match(text(header), /3 条规则/)
+  assert.doesNotMatch(text(header), /未配置/)
 }))
 
-// 新语义:新增规则默认两槽(默认层空价 + 时段层继承价格、条件全天),两层一起保存。
-test('Given 新增规则 When 打开表单 Then 默认层与全天时段层两层一起保存', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], price(1)); await f.settle()
-  f.openCreate(editor); await f.settle()
-  await enterPattern(f, editor, 'p', 'm')
-  const layers = layerNodes(editor)
-  assert.equal(layers.length, 2, '新增规则一次插入默认层与时段层')
-  assert.match(text(expand(layers[0])), /默认价/)
-  assert.match(text(expand(layers[1])), /时段价/)
-  assert.equal(layerRule(layers[0]).price.input, 0, '默认层未填写时是占位零价')
-  assert.deepEqual(layerRule(layers[0]).price, layerRule(layers[1]).price, '时段层继承默认层价格')
-  assert.deepEqual(layerRule(layers[1]).conditions, [{ kind: 'dailyWindow', from: '00:00', to: '23:59' }], '时段层条件默认全天')
-  assert.match(text(conditionFields(editor).tree), /每日时段/)
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.filter(item => item.model === 'p/m').map(item => item.conditions),
-    [[], [{ kind: 'dailyWindow', from: '00:00', to: '23:59' }]])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
+test('有效定价表保留新增入口，两种视图均不提供停用或清空入口', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(), rule(2, 'a/b', weekdays)])
+  assert.ok(button(editor, '新增规则'))
+  for (const tab of ['规则视图', '模型视图']) {
+    await selectTab(f, editor, tab)
+    assert.equal(button(editor, '停用定价'), undefined); assert.equal(button(editor, '清空定价'), undefined)
+  }
+  await expectNoPost(f)
 }))
 
-// 新语义:存量缺省条件归一为默认层,追加条件走「+ 添加时段价」(默认层不再渲染条件编辑器)。
-test('Given 普通存量规则的条件为 null When 打开表单并添加时段价 Then 能保存该条件', t => withFixture(t, async f => {
+test('读取失败只允许重试，实际读到畸形数据才允许显式重置', t => withFixture(t, async f => {
   const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...EDITOR_RULE, conditions: null }] }); await f.settle()
-  f.openEdit(editor, 'a/b'); await f.settle()
-  assert.equal(defaultLayerNode(editor) !== null, true, 'null 条件归一为默认层')
-  byText(ruleFields(editor), '+ 添加时段价').props.onClick(); await f.settle()
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.filter(item => item.model === 'a/b').map(item => item.conditions),
-    [[], [{ kind: 'dailyWindow', from: '00:00', to: '23:59' }]])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
+  f.gets[0].reject(new Error('断网')); await f.settle()
+  assert.equal(button(editor, '清空定价'), undefined)
+  await press(f, editor, '重新加载定价')
+  f.resolve(f.gets[1], { revision: 1, rules: [{ model: 'legacy/m' }] }); await f.settle()
+  await confirm(f, editor, '清空定价')
+  assert.deepEqual(f.saves.map(request => request.body.rules), [[]])
+  await acknowledge(f)
+  assert.equal(f.gets.length, 2)
+  assert.ok(button(editor, '配置定价'))
+  await selectTab(f, editor, '规则视图'); assert.ok(button(editor, '新增规则'))
+  assert.deepEqual(listedModels(editor), [])
 }))
 
-test('Given 同型号已有无条件价 When 删掉时段层条件 Then 正在编辑的表单显示冲突', t => withFixture(t, async f => {
+test('重置写入失败保留不可用态并提供重新加载', t => withFixture(t, async f => {
   const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), EDITOR_RULE, { ...EDITOR_RULE, conditions: [] }] }); await f.settle()
-  f.openEdit(editor, 'a/b'); await f.settle()
-  nodes(conditionFields(editor).tree).find(node => node.props['aria-label'] === '删除条件').props.onClick(); await f.settle()
-  await f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0)
-  assert.match(text(ruleFields(editor).tree), /同一范围只能有一条无条件规则/)
+  f.resolve(f.gets[0], { revision: 1, rules: [{ model: 'legacy/m' }] }); await f.settle()
+  await confirm(f, editor, '清空定价')
+  f.saves[0].reject(new Error('断网')); await f.settle()
+  assert.match(text(editor.tree), /断网/)
+  assert.ok(button(editor, '重新加载定价'))
+  assert.equal(button(editor, '新增规则'), undefined)
 }))
 
-// 新语义:删掉时段层唯一条件后该层就是默认层(渲染为默认价、不再有条件编辑器)。
-test('Given 普通规则仅有一个条件 When 删除该条件 Then 该层成为第二个默认价并被拦下', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), EDITOR_RULE] }); await f.settle()
-  f.openEdit(editor, 'a/b'); await f.settle()
-  assert.equal(layerNodes(editor).length, 2, '载入时已为只有时段层的模型补默认价')
-  const remove = nodes(conditionFields(editor).tree).find(node => node.type === 'button' && node.props['aria-label'] === '删除条件')
-  assert.ok(remove, '单个条件应可删除')
-  remove.props.onClick(); await f.settle()
-  assert.equal(layerNodes(editor).length, 2, '删掉条件后该层仍留在表单里')
-  assert.equal(timedLayerNodes(editor).length, 0, '无条件的层不再算时段层')
-  assert.match(text(ruleFields(editor).tree), /默认价/)
-  f.save(editor); await f.settle()
-  assert.equal(f.saves.length, 0, '两个无条件层同范围,保存被拦')
-  assert.match(text(ruleFields(editor).tree), /同一范围只能有一条无条件规则/)
+for (const retry of [true, false]) {
+  test(`列表改币种遇断网，${retry ? '重试' : '丢弃'}后编辑基于服务端确认的币种`, t => withFixture(t, async f => {
+    const rules = [rule(), rule(3, 'p/*'), rule(5, '*/*', weekdays)]
+    const editor = await list(f, rules)
+    await press(f, editor, '$'); await f.advance(AUTOSAVE_MS)
+    assert.deepEqual(f.saves[0].body.rules, [rules[1], rules[0], rules[2]].map(r => ({ ...r, currency: '$' })))
+    f.saves[0].reject(new Error('断网')); await f.advance(AUTOSAVE_MS * 2)
+    assert.equal(f.saves.length, 1)
+    assert.ok(button(editor, '新增规则').props.disabled)
+    if (retry) {
+      await press(f, editor, '重试保存'); assert.deepEqual(f.saves[1].body, f.saves[0].body); await acknowledge(f, 1)
+    } else {
+      await press(f, editor, '丢弃本次未保存的规则')
+      f.resolve(f.gets[1], { revision: 1, rules }); await f.settle()
+    }
+    await openRow(f, editor, 'p/*'); await set(f, editor, '输入', '4'); await f.advance(AUTOSAVE_MS)
+    const symbol = retry ? '$' : '¥'
+    assert.deepEqual(f.saves.at(-1).body.rules.map(r => [r.model, r.currency, r.price.input]), [['p/*', symbol, 4], ['*/*', symbol, 1], ['*/*', symbol, 5]])
+  }))
+}
+
+test('P1 首次并行挂载多个消费者只发一个定价 GET', t => withFixture(t, async f => {
+  f.stats(); f.stats(); f.panel(); f.editor(); assert.equal(f.gets.length, 1)
 }))
 
-test('Given 默认层旁再添一层并删掉其条件 When 渲染 Then 该层仍可见且可单独删除', t => withFixture(t, async f => {
-  const editor = f.editor()
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), { ...rule(3), model: 'p/m' }] }); await f.settle()
-  f.openEdit(editor, 'p/m'); await f.settle()
-  byText(ruleFields(editor), '+ 添加时段价').props.onClick(); await f.settle()
-  assert.equal(layerNodes(editor).length, 2)
-  const removeCondition = nodes(conditionFields(editor, 0).tree)
-    .find(node => node.type === 'button' && node.props['aria-label'] === '删除条件')
-  assert.ok(removeCondition, '新增层应带可删除的默认条件')
-  removeCondition.props.onClick(); await f.settle()
-  assert.equal(layerNodes(editor).length, 2, '删掉条件后该层仍留在表单里')
-  assert.equal(timedLayerNodes(editor).length, 0, '该层已无条件下,但仍占第二层位,可补条件或删除')
-  removeLayerButton(editor, 1).props.onClick(); await f.settle()
-  assert.equal(layerNodes(editor).length, 1)
+test('P2/P4 编辑器确认后底栏与气泡费用更新，面板区间各刷新一次', t => withFixture(t, async f => {
+  const stats = f.stats(), chip = f.chip(), editor = f.editor(); f.resolve(f.gets[0], price(1)); await f.settle()
+  assert.match(text(stats.tree), /¥1\.00/); assert.match(text(chip.tree), /¥1\.00/)
+  const count = () => f.requests.filter(r => r.path.endsWith('/range')).length, before = count()
+  await changeProbePrice(f, editor, 2); await autosavedRules(f)
+  assert.match(text(stats.tree), /¥2\.00/); assert.match(text(chip.tree), /¥2\.00/); assert.equal(count(), before + 2)
 }))
 
-test('Given 型号只有时段层 When 删除时段层 Then 保留自动补的默认价', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const only = { ...rule(2), model: 'a/b', conditions: [{ kind: 'weekdays', days: [1] }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), only] }); await f.settle()
-  f.openEdit(editor, 'a/b'); await f.settle()
-  assert.equal(layerNodes(editor).length, 2, '载入时已为 a/b 补默认价')
-  removeLayerButton(editor, 1).props.onClick(); await f.settle()
-  assert.equal(layerNodes(editor).length, 1, '删掉时段层后只剩默认价')
-  assert.ok(defaultLayerNode(editor), '默认价不可删')
-  const pending = f.save(editor)
-  const posted = f.saves[0].body.rules
-  assert.deepEqual(posted.filter(item => item.model === 'a/b').map(item => item.conditions), [[]])
-  f.resolve(f.saves[0], { revision: 2, rules: posted }); await pending
+test('P3/P8 初始化与相同 revision 的 TTL 刷新不重复请求区间', t => withFixture(t, async f => {
+  f.panel(); f.resolve(f.gets[0], price(1)); await f.settle()
+  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, 2)
+  await f.advance(PRICING_TTL_MS + 1); f.panel(); f.resolve(f.gets.at(-1), price(1)); await f.settle()
+  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, 4)
 }))
 
-test('Given 同型号有默认层与时段层 When 查看并展开规则行 Then 折叠价取该时点生效层且逐层列出', t => withFixture(t, async f => {
-  const editor = f.editor()
-  const base = { ...rule(3), model: 'p/m' }
-  const timed = { ...rule(5), model: 'p/m', conditions: [{ kind: 'dailyWindow', from: '09:00', to: '18:00' }] }
-  f.resolve(f.gets[0], { revision: 1, rules: [rule(), base, timed] }); await f.settle()
-  const owner = mountView(f, byComponent(editor, 'PricingRules'))
-  const modelNames = () => nodes(owner.tree).filter(node => node.props?.className === 'ud-pricing-rule-model').map(text)
-  assert.deepEqual(modelNames().sort(), ['*/*', 'p/m'], '同一模型的多层折叠成一行')
-  const row = () => nodes(owner.tree).find(node => node.type === 'article'
-    && nodes(node).some(child => child.props?.className === 'ud-pricing-rule-model' && text(child) === 'p/m'))
-  // 夹具时点 09:00 落在 09:00–18:00 内,折叠价应是时段层而不是默认层
-  assert.match(text(row()), /¥5 \/ ¥0/, '折叠态给出该时点生效的价格')
-  assert.match(text(row()), /2 个价格层/)
-  const toggle = nodes(row()).find(node => node.type === 'button' && node.props.className?.includes('ud-pricing-rule-head'))
-  toggle.props.onClick(); await f.settle()
-  const details = nodes(row()).find(node => node.type?.name === 'PricingRuleDetails')
-  assert.ok(details, '展开后应渲染各层明细')
-  assert.equal(details.props.activeRule?.price.input, 5, '生效层指向时段层')
-  assert.deepEqual(details.props.layers.map(layer => [layer.price.input, (layer.conditions ?? []).length]),
-    [[3, 0], [5, 1]], '展开后逐层列出默认价与时段价')
-  const detailText = text(expand(details))
-  assert.match(detailText, /默认价/)
-  assert.match(detailText, /时段价/)
-  assert.match(detailText, /此刻生效/)
-  assert.match(detailText, /每日时段 09:00–18:00/)
+test('P6/P9 定价 POST 成功后迟到的 GET 不使价格回退', t => withFixture(t, async f => {
+  const editor = await list(f, price(1).rules)
+  const before = f.gets.length
+  await f.advance(PRICING_TTL_MS + 1)
+  const stats = f.stats(), old = f.gets[before]
+  assert.equal(f.gets.length, before + 1)
+  await changeProbePrice(f, editor, 3); await f.advance(AUTOSAVE_MS); await acknowledge(f, 0, 3)
+  f.resolve(old, price(2)); await f.settle(); assert.match(text(stats.tree), /¥3\.00/)
+  const remount = f.stats(); await f.settle(); assert.match(text(remount.tree), /¥3\.00/)
+}))
+
+test('P7 另一消费者仍在 TTL 取价时写入成功，面板仍按新价格刷新', t => withFixture(t, async f => {
+  const editor = await list(f, price(1).rules); await f.advance(PRICING_TTL_MS + 1); f.panel()
+  const before = f.requests.filter(r => r.path.endsWith('/range')).length
+  await changeProbePrice(f, editor, 2); await autosavedRules(f)
+  assert.equal(f.requests.filter(r => r.path.endsWith('/range')).length, before + 4)
+}))
+
+for (const inFlight of [false, true]) {
+  test(`P10 ${inFlight ? '请求在飞' : '防抖期间'}卸载编辑器，最后一次修改仍广播且不写卸载状态`, t => withFixture(t, async f => {
+    const stats = f.stats(), editor = await list(f, price(1).rules); await changeProbePrice(f, editor, 2)
+    if (inFlight) await f.advance(AUTOSAVE_MS)
+    assert.equal(f.saves.length, Number(inFlight)); f.unmount(editor); await f.advance(AUTOSAVE_MS)
+    assert.deepEqual(savedInputs(f), [2]); await acknowledge(f); assert.equal(f.lateState, 0); assert.equal(f.timers.size, 0)
+    assert.match(text(stats.tree), /¥2\.00/)
+  }))
+}
+
+test('同窗重开必须等旧表单在飞与待发的两次改价都确认，才可编辑', t => withFixture(t, async f => {
+  const editor = await startEdit(f); await set(f, editor, '输入', '2'); await f.advance(AUTOSAVE_MS)
+  await set(f, editor, '输入', '3'); f.unmount(editor)
+  const intermediate = f.editor(); await f.settle(); assert.ok(!row(intermediate, 'p/m')); f.unmount(intermediate)
+  const next = f.editor(); await f.settle(); await acknowledge(f); assert.deepEqual(savedInputs(f), [2, 3]); assert.ok(!row(next, 'p/m'))
+  await acknowledge(f, 1); await openRow(f, next, 'p/m'); assert.equal(Number(field(next, '输入').props.value), 3)
+  await set(f, next, '输入', '4'); await f.advance(AUTOSAVE_MS); await acknowledge(f, 2); await f.advance(AUTOSAVE_MS)
+  assert.deepEqual(savedInputs(f), [2, 3, 4])
+}))
+
+test('P11 另一表单的发布事件不覆盖本表单草稿', t => withFixture(t, async f => {
+  const a = f.editor(), b = f.editor(); f.resolve(f.gets[0], price(1)); await f.settle()
+  await changeProbePrice(f, b, 7); await changeProbePrice(f, a, 2); await press(f, a, '完成'); await acknowledge(f)
+  assert.equal(field(b, '输入').props.value, '7')
+}))
+
+for (const [tab, endpoint] of [['小时', 'hours'], ['分钟', 'minutes']]) {
+  test(`P5 保存定价后${tab}视图刷新一次`, t => withFixture(t, async f => {
+    const panel = f.panel(), editor = await list(f, price(1).rules); await press(f, panel, tab)
+    const count = () => f.requests.filter(r => r.path.endsWith('/' + endpoint)).length
+    assert.equal(count(), 1); await changeProbePrice(f, editor, 2); await autosavedRules(f); assert.equal(count(), 2)
+  }))
+}
+
+test('P10-GET 卸载后迟到的 GET 不再写消费者状态', t => withFixture(t, async f => {
+  const stats = f.stats(), editor = f.editor(); f.unmount(stats); f.unmount(editor)
+  f.resolve(f.gets[0], price(2)); await f.settle(); assert.equal(f.lateState, 0)
+}))
+
+test('P12 初次取价失败后新消费者可以重试', t => withFixture(t, async f => {
+  f.stats(); f.gets[0].reject(new Error('断网')); await f.settle()
+  const stats = f.stats(); assert.equal(f.gets.length, 2); f.resolve(f.gets[1], price(2)); await f.settle(); assert.match(text(stats.tree), /¥2\.00/)
 }))

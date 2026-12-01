@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { createRegistry } from './provider-registry.mjs'
+import { createRegistry, supportsTarget } from './provider-registry.mjs'
 import { createRouter, RECOVERY_PROBE_MS, TRANSIENT_CODES } from './provider-router.mjs'
 import { createRecovery, createRecoveryLoop } from './recovery.mjs'
 import { tushare } from './providers/tushare.mjs'
@@ -47,25 +47,40 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   const serverEpoch = randomUUID()
   // 检查节流按最近一次窗口内的时间戳计: 固定窗口会在边界放行双倍突发, 探针是真的打上游
   const probeTimes = []
-  // 凭据解析: 宿主提供 credentials 服务时交给它(插件存储层优先, 再逐层回退到进程环境与 .env 文件),
-  // 否则退回进程环境变量。引用只表示"哪个密钥", 值始终由宿主保管。
-  // 接口按能力逐个核对: 宿主给的对象缺哪个方法, 就只退回哪条路径, 而不是在取数时炸掉。
-  // 服务按次取: 宿主凭据 fiber 可能晚于插件 apply 就绪, 只取一次会把"晚到"固化成永久缺失
-  const credentialService = () => typeof credentials === 'function' ? credentials() : credentials
+  const credentialSlots = ['credentialRef', 'proxyCredentialRef']
+  const ownsCredential = ref => typeof ref === 'string' && /^DSH_STOCK_[A-Z0-9_]+$/.test(ref)
+  const sameEndpoints = (a = {}, b = {}) => Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([key, url]) => url === b[key])
+  // 外部引用只能沿用已保存的实例、用途和出口；探针与配置保存共用此边界。
+  function assertCredentialBinding(instance, saved) {
+    const external = credentialSlots.filter(slot => instance[slot] && !ownsCredential(instance[slot]))
+    if (!external.length) return
+    const prior = saved.find(p => p.id === instance.id && p.adapterId === instance.adapterId)
+    if (!prior || external.some(slot => instance[slot] !== prior[slot]) || instance.proxy !== prior.proxy || !sameEndpoints(instance.endpoints, prior.endpoints)) {
+      fail('INVALID_CONFIGURATION', '外部只读凭据只能沿用已保存的实例、用途与出口；新增或更换出口请使用 DSH_STOCK_ 命名空间', 422)
+    }
+  }
+  // 宿主服务可能晚到，按次获取；接口不完整时维持既有环境变量回退。
   const credentialStoreOf = () => {
-    const service = credentialService()
-    return service && ['resolve', 'set', 'unset'].every(method => typeof service[method] === 'function') ? service : null
+    try {
+      const service = typeof credentials === 'function' ? credentials() : credentials
+      return service && ['resolve', 'set', 'unset'].every(method => typeof service[method] === 'function') ? service : null
+    } catch { fail('NETWORK', '暂时无法访问凭据服务', 502, { retryable: true }) }
   }
   const resolveCredential = async ref => {
     try {
       const store = credentialStoreOf()
       return store ? (await store.resolve(ref))?.value : env[ref]
-    } catch {
-      fail('NETWORK', '暂时无法读取来源凭据', 502, { retryable: true })
-    }
+    } catch { fail('NETWORK', '暂时无法读取来源凭据', 502, { retryable: true }) }
+  }
+  const describePresence = async ref => {
+    try {
+      const store = credentialStoreOf()
+      if (typeof store?.describe === 'function') return (await store.describe(ref)).configured === true
+      return Boolean(store ? (await store.resolve(ref))?.value : env[ref])
+    } catch { return false }
   }
   let snapshotSeq = 0, stopped = false, collector, catalog, demand, watchlist, recoveryLoop
-  let ensuring = null, lastEnsure = -Infinity, ensureError = null, hadDemand = false, ensureCaches = () => {}
+  let ensuring = null, lastEnsure = -Infinity, ensureError = null, hadDemand = false, ensureCaches = () => {}, catalogSyncController = null
   const usSymbols = createUsSymbols({ now })
   const touched = () => snapshotSeq++
   const changed = () => { touched(); publish({ type: 'invalidate', serverEpoch, snapshotSeq, scopes: ['snapshot'] }) }
@@ -82,7 +97,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     const expired = new Promise(resolve => { timer = timers.setTimeout(() => resolve(false), CREDENTIAL_PRESENCE_TIMEOUT_MS) })
     try {
       await Promise.all([...refs].map(async ref => {
-        const present = await Promise.race([resolveCredential(ref).then(Boolean, () => false), expired])
+        const present = await Promise.race([describePresence(ref), expired])
         view.byRef.set(ref, present)
       }))
     } finally { timers.clearTimeout(timer) }
@@ -127,7 +142,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       onError: (route, instance, error, revision) => coolOnError(route.capability, instance.id, revision, error),
     })
     recoveryLoop = createRecoveryLoop({ probe, timers, interval: RECOVERY_PROBE_MS, canRun: () => executor.idle() })
-    catalog = createCatalog({ state, getControl, router, executor, now, changed })
+    catalog = createCatalog({ state, getControl, router, executor, now, timers, changed: () => { changed(); collector?.reconcile() }, isPaged: instance => registry.descriptors().find(d => d.adapterId === instance.adapterId)?.pagedCatalog === true })
     demand = createDemand(() => {
       const wanted = demand.active(), opening = wanted && !hadDemand; hadDemand = wanted
       if (wanted) {
@@ -135,9 +150,9 @@ export async function createApplication({ storageDomain, providers = [tushare, t
         const freshFor = (getControl().preferences?.refreshSeconds ?? 15) * 1000
         if (opening && !collector?.freshWithin(freshFor)) collector?.refresh(undefined, { automatic: true }).catch(() => {})
         collector?.reconcile()
+        // 只取消空闲预热的等待者；显式浏览和手动同步由宿主持有，不随心跳或 HTTP 断开而停止。
+        catalogSyncController?.abort()
       } else {
-        // 后台预热只在面板空闲时做: 之前只写在 wanted 分支又要求 !demand.active(), 两个条件互斥,
-        // 目录/日历永远不会在后台补, 过期目录只能等用户手动同步。
         collector?.cancelIdle(); ensureCaches()
       }
       // 排在首屏刷新之后: 探测也占额度, 不该跟用户要的数据抢顺序
@@ -149,11 +164,17 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 补齐失败不该让整个面板躺下(面板可用性高于分时), 记下原因继续, 与目录预热同构
     try { await ensureTrendRoutes() } catch (e) { ensureError = { message: `分时来源补齐失败：${e.message}`, at: now() } }
     await refreshCredentialPresence(false)
-    // 面板活跃(demand)时让路: 目录后台同步占满并发槽会拖死交互请求(浏览504实测), 仅在面板空闲时补目录
+    // 自选行情只需要对应市场的日历；证券目录由明确的浏览或手动请求触发。
     ensureCaches = () => {
       if (ensuring || now() - lastEnsure < 60 * 1000 || demand.active()) return
+      const markets = new Set(Object.values(getControl().watchlist.items).map(s => s.exchange))
+      if (!markets.size) return
       lastEnsure = now()
-      ensuring = catalog.ensure().catch(e => { ensureError = { message: e.message, at: now() }; changed() }).finally(() => { ensuring = null; collector?.reconcile() })
+      catalogSyncController = new AbortController()
+      const { signal } = catalogSyncController
+      ensuring = catalog.ensure(signal, markets).catch(e => {
+        if (!signal.aborted) { ensureError = { message: e.message, at: now() }; changed() }
+      }).finally(() => { ensuring = null; catalogSyncController = null })
     }
   } catch (e) {
     // 打开成功后任何一步初始化失败都要关域: 否则同名域一直占着已打开槽位, 重载只会一直 already-open。
@@ -166,6 +187,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     const { operations, ...control } = state.get()
     return { serverEpoch, snapshotSeq, routingRevision: control.routingRevision, control, quotes: collector.watchEntries(), timeouts: { route: routeTimeoutMs(control.preferences) }, routeSelections: router.selections(), catalogs: catalog.status(), adapters: registry.descriptors(), suggested: defaultConfig(), ensureError, vendorAvailable, providerStatus: control.providers.map(p => ({ id: p.id, credentialPresent: p.credentialRef === null || credentialPresent(control, p.credentialRef), credentialRef: p.credentialRef, proxy: !!p.proxy, proxyCredentialRef: p.proxyCredentialRef ?? null, proxyCredentialPresent: p.proxyCredentialRef ? credentialPresent(control, p.proxyCredentialRef) : null, endpointsCovered: Object.keys(p.endpoints || {}).length, recentRequests: executor.recentRequests(p.id) })), klineReady: Object.fromEntries(control.routes.filter(r => r.capability === 'kline').map(r => [r.market, true])), markets: Object.fromEntries(Object.entries(MARKET_META).map(([market, meta]) => [market, { currency: meta.currency, verified: meta.verifiedByDefault }])) }
   }
+  let closing
   function assertLive() { if (stopped) fail('STOPPED', '股票工具已停止', 503) }
   function sourceWait(capability, instanceId, revision) {
     return capability === 'trend' ? trendCache.sourceWait(revision, instanceId) : 0
@@ -218,7 +240,8 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   async function providerCheck(input, signal) {
     assertLive()
     const { config, plan, groups } = probeInput(input)
-    const { routingRevision } = getControl()
+    const { providers: saved, routingRevision } = getControl()
+    for (const instance of config.providers) assertCredentialBinding(instance, saved)
     const at = now()
     while (probeTimes.length && at - probeTimes[0] >= WINDOW) probeTimes.shift()
     if (probeTimes.length >= PROBE_CHECK_LIMIT) fail('CHECK_LIMIT', '检查请求过多，请稍后重试', 429)
@@ -244,19 +267,20 @@ export async function createApplication({ storageDomain, providers = [tushare, t
         const startedAt = now()
         try {
           const beforeDispatch = () => {
+            assertCredentialBinding(probe.instance, getControl().providers)
             if (probe.capability !== 'trend') return
             if (routingRevision !== getControl().routingRevision) fail('ROUTE_CONFLICT', '路由配置已变化', 409, { local: true })
             assertSourceReady(probe.capability, probe.instance.id, routingRevision)
           }
           beforeDispatch()
-          const result = await executor.run(probe.instance, probe.capability, { market: probe.market, instrument: probe.route.instrument }, { probe: true, signal: limiter.signal, beforeDispatch })
+          const result = await executor.run(probe.instance, probe.capability, { market: probe.market, instrument: probe.route.instrument }, { probe: true, foregroundProbe: true, signal: limiter.signal, beforeDispatch })
           // 探针必须由同名能力的端点产出: 适配器拿别的能力冒充(漏实现分支)时不能当就绪, 且要说清是谁被验了
           const ready = result?.status === 'ready' && result.capability === probe.capability
           results[index] = { key: probe.key, providerInstanceId: probe.instance.id, capability: probe.capability, market: probe.market, status: ready ? 'ready' : 'unavailable', ms: now() - startedAt, ...(ready ? {} : { error: { code: 'PROBE_MISMATCH', message: `探针校验的是${result?.capability ?? '未知'}能力` } }) }
         } catch (e) {
           if (!limiter.signal.aborted) coolOnError(probe.capability, probe.instance.id, routingRevision, e)
-          // 已在冷却的分时源没有实际受检，不能作为剪除配置来源的证据。
-          if (probe.capability === 'trend' && e.code === 'RATE_LIMIT') {
+          // 上游暂时限流或本地未派发，都不能证明该来源不支持目标能力。
+          if (e.code === 'RATE_LIMIT' || e.local) {
             results[index] = { ...skipped(probe, e.code, e.message), error: { code: e.code, message: e.message, retryAfterMs: e.retryAfterMs } }
           } else {
             results[index] = limiter.signal.aborted && !signal?.aborted
@@ -276,18 +300,40 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     const partial = completed.some(r => r.status === 'skipped')
     return { checkId: randomUUID(), checks: completed, partial }
   }
+  async function writeCredential(input) {
+    assertLive()
+    const control = getControl()
+    if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请刷新配置后重新确认', 409, { revision: control.revision })
+    if (input.expectedRoutingRevision !== undefined && input.expectedRoutingRevision !== control.routingRevision) fail('ROUTE_CONFLICT', '路由配置已变化', 409)
+    const { ref } = input
+    if (!ownsCredential(ref) || !control.providers.some(p => credentialSlots.some(slot => p[slot] === ref))) fail('INVALID_REQUEST', '仅能更改已配置的 DSH_STOCK_ 凭据', 422)
+    const value = input.value === null ? null : z.string().min(1).max(512).parse(input.value)
+    const store = credentialStoreOf()
+    if (!store) fail('UNSUPPORTED', '宿主未提供凭据服务', 501)
+    try {
+      if (value === null) await store.unset(ref)
+      else await store.set(ref, value)
+    } catch { fail('CREDENTIAL_OUTCOME_UNKNOWN', '无法确认宿主是否已保存凭据，请核对后再操作', 503) }
+    // 宿主已提交；诊断或通知故障不得令客户端误重试本次写入。
+    try { await refreshCredentialPresence() } catch {}
+    try { collector.recoverCredential(ref) } catch {}
+    // 回执只确认宿主覆盖层；清除后环境层仍可生效，有效状态以快照为准。
+    return { ref, present: value !== null }
+  }
   async function configuration(operation) {
     assertLive()
     if (operation.expectedServerEpoch !== undefined && operation.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请刷新配置后重新确认', 409, { revision: state.get().revision })
     const config = parseConfiguration(operation.payload)
-    const replay = state.replay({ ...operation, action: 'configuration', payload: config })
-    if (replay) return replay
+    return state.accept({ ...operation, action: 'configuration', payload: config }, () => saveConfiguration(operation, config))
+  }
+  async function saveConfiguration(operation, config) {
     // 保存不做连通性闸门: 探针是给人看的诊断信息, 不该把人挡在门外。契约只校验路由自身的合法性,
     // 按能力挑源已经由前端按适配器能力过滤, 后端再校验一次目标是否具备该能力即可。
     for (const route of config.routes) {
       for (const target of [route.primaryInstanceId, ...route.fallbackInstanceIds]) registry.validate(config.providers.find(p => p.id === target), route)
     }
     const result = await state.mutate({ ...operation, action: 'configuration', payload: config }, current => {
+      for (const instance of config.providers) assertCredentialBinding(instance, current.providers)
       if (JSON.stringify(current.providers) === JSON.stringify(config.providers) && JSON.stringify(current.routes) === JSON.stringify(config.routes)) return current
       return { ...current, ...config, routingRevision: current.routingRevision + 1 }
     })
@@ -370,7 +416,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     const declared = registry.descriptors()
     const capable = (instance, market) => {
       const descriptor = declared.find(d => d.adapterId === instance.adapterId)
-      return !!descriptor?.capabilities.includes('trend') && descriptor.markets.includes(market)
+      return supportsTarget(descriptor, 'trend', market)
     }
     // 市场面取现有任意路由: 分时不依赖 K 线, 用户删掉 K 线路由不代表这个市场不要分时
     const markets = [...new Set(control.routes.map(r => r.market))]
@@ -446,7 +492,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     routeTimeoutMs: () => routeTimeoutMs(state.get().preferences),
     // 探针预算必须由路由层按同一口径取: 先解析输入算出待测目标数, 再定这条请求的时限
     providerCheckTimeoutMs: input => probeBudgetMs(probeInput(input).groups),
-    snapshot, providerCheck, configuration,
+    snapshot, providerCheck, configuration, operation: state.operation,
     demand(message) { assertLive(); demand.update(message) },
     async search(q, phase = 'local', signal) {
       assertLive()
@@ -546,6 +592,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       if (signal?.aborted) fail('CANCELLED', '浏览请求已取消', 503)
       const { routingRevision } = state.get()
       // 冷目录和过期目录优先同步，指数只装饰已就绪的首页。
+      // 过期但可用的目录照常返回, 只是要带上 stale 让界面能说明新旧
       const { stale, ...data } = await catalog.browse(input)
       const assertDirectory = () => {
         if (signal?.aborted) fail('CANCELLED', '浏览请求已取消', 503)
@@ -553,42 +600,32 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       }
       assertDirectory()
       const index = MARKET_INDEX[input.market]
-      const overview = index && !data.syncing && !stale && !(Number(input.offset) > 0) ? await browseOverview(index, signal) : null
+      const overview = index && data.complete && data.items.length && !data.syncError && !data.syncing && !stale && !(Number(input.offset) > 0) ? await browseOverview(index, signal) : null
       assertDirectory()
-      return { ...data, overview, catalogs: catalog.status(), routingRevision }
+      return { ...data, ...(stale ? { stale: true } : {}), overview, catalogs: catalog.status(), routingRevision, serverEpoch }
     },
     async sync(input, signal) {
       assertLive()
       if (!MARKET_META[input.market] || input.expectedRoutingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '目录路由已变化', 409)
-      // 只同步该市场真实配置的能力: 默认参数同时要目录+日历, 没配日历时每次手动同步都必然回一条 NO_ROUTE 错误
+      if (signal?.aborted) fail('CANCELLED', '目录同步请求已取消', 503)
       const capabilities = ['catalog', 'calendar'].filter(capability => state.get().routes.some(route => route.capability === capability && route.market === input.market))
       if (!capabilities.length) fail('NO_ROUTE', '该市场未配置目录或日历来源', 422)
-      const result = await catalog.sync(input.market, capabilities, signal); collector.reconcile(); return result
+      return catalog.requestSync(input.market, capabilities)
     },
     async watchlist(operation) {
       assertLive()
-      const result = await watchlist.execute(operation)
-      // 移除后立即丢弃该标的行情; 否则已删自选的旧报价仍留在 /snapshot 并无限累积
-      if (operation.action === 'remove' && operation.payload?.securityId) collector.prune(operation.payload.securityId)
-      collector.reconcile(); return result
+      // 拒绝跨端点借用同名动作，台账沿用自选动作的既有键。
+      if (['configuration', 'preferences', 'credential', 'trend-routes'].includes(operation.action)) fail('INVALID_OPERATION', '自选操作参数无效')
+      return state.accept(operation, async () => {
+        const result = await watchlist.execute(operation)
+        if (operation.action === 'remove' && operation.payload?.securityId) collector.prune(operation.payload.securityId)
+        collector.reconcile(); return result
+      })
     },
-    // 密钥只写宿主的凭据存储, 不回显也不落插件状态;引用必须已被某个数据源声明, 插件不越界写别人的密钥空间。
     async credential(input) {
       assertLive()
-      const control = getControl()
-      if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请刷新配置后重新确认', 409, { revision: control.revision })
-      if (input.expectedRoutingRevision !== undefined && input.expectedRoutingRevision !== control.routingRevision) fail('ROUTE_CONFLICT', '路由配置已变化', 409)
-      const credentialStore = credentialStoreOf()
-      if (!credentialStore) fail('UNSUPPORTED', '宿主未提供凭据服务', 501)
-      const ref = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/).parse(input.ref)
-      if (!control.providers.some(p => p.credentialRef === ref || p.proxyCredentialRef === ref)) fail('INVALID_REQUEST', '该凭据未被任何数据源使用', 422)
-      const value = input.value === null ? null : z.string().min(1).max(512).parse(input.value)
-      if (value === null) await credentialStore.unset(ref)
-      else await credentialStore.set(ref, value)
-      await refreshCredentialPresence()
-      // 填入正确密钥后立即解除引用该凭据实例的 AUTH 永久暂停, 不必再点一次"检查所有来源"
-      collector.recoverCredential(ref)
-      return { ref, present: value !== null }
+      if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请核对凭据状态', 409)
+      return state.accept({ operationId: input.operationId ?? randomUUID(), action: 'credential', payload: { ref: input.ref, value: input.value, expectedRoutingRevision: input.expectedRoutingRevision } }, () => writeCredential(input))
     },
     async preferences(operation) {
       assertLive()
@@ -597,8 +634,11 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       // partial 会给缺省键补默认值, 合并时只取本次提交的键, 否则半更新会把另一项重置成默认
       const submitted = operation.payload && typeof operation.payload === 'object' ? operation.payload : {}
       const patch = Object.fromEntries(Object.entries(parsed.data).filter(([key, value]) => Object.hasOwn(submitted, key) && value !== undefined))
-      const result = await state.mutate({ ...operation, action: 'preferences' }, current => ({ ...current, preferences: { ...current.preferences, ...patch } }))
-      collector.reconcile(); return result
+      const write = { ...operation, action: 'preferences' }
+      return state.accept(write, async () => {
+        const result = await state.mutate(write, current => ({ ...current, preferences: { ...current.preferences, ...patch } }))
+        collector.reconcile(); return result
+      })
     },
     async refresh(input = {}, signal) {
       assertLive()
@@ -637,7 +677,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       // 回切前按路由自身的能力探测一次。
       let checked
       try {
-        checked = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, signal, beforeDispatch })
+        checked = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, foregroundProbe: true, signal, beforeDispatch })
       } catch (e) {
         if (signal?.aborted) throw e
         assertCurrent()
@@ -649,6 +689,16 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       router.switchPrimary(route.id, input.expectedRouteEpoch)
       return snapshot()
     },
-    async close() { stopped = true; recoveryLoop?.stop(); trendCache.dispose(); executor.dispose(); await recoveryLoop?.idle?.(); demand.dispose(); collector.dispose(); const cacheClosed = catalog.dispose(); await cacheClosed; await ensuring; await state.close() },
+    close() {
+      if (closing) return closing
+      stopped = true
+      closing = (async () => {
+        recoveryLoop?.stop(); demand.dispose(); trendCache.dispose(); executor.dispose()
+        // 先截断新受理；凭据提交和控制写的收尾仍可能访问 collector、控制域。
+        await state.drain(); await recoveryLoop?.idle?.()
+        collector.dispose(); await catalog.dispose(); await ensuring; await state.close()
+      })()
+      return closing
+    },
   }
 }
