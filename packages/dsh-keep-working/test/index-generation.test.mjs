@@ -293,9 +293,10 @@ test('LLM 模块成功加载但消息构造器不可调用时干净停用', asyn
   await assertDisabled(createHarness(), /消息构造器不可用,插件停用$/, applyWithInvalidConstructor)
 })
 
-test('任务阻塞时优先写 TASK_BLOCKED，即使改过文件', () => {
-  assert.match(PROMPT_TEXT, /任务阻塞[^。]*即使改过文件[^。]*TASK_BLOCKED: 原因/)
-  assert.match(PROMPT_TEXT, /任务未阻塞[^。]*改过文件[^。]*present/)
+test('结案提示区分阻塞、改过文件和未改文件三种方式', () => {
+  assert.match(PROMPT_TEXT, /任务阻塞时[，,]?\s*末行单独写\s*TASK_BLOCKED:\s*原因/)
+  assert.match(PROMPT_TEXT, /改过文件[，,]?[^，,；;。]*\bpresent\b[^，,；;。]*总结/)
+  assert.match(PROMPT_TEXT, /未改文件[，,]?\s*末行单独写\s*TASK_DONE\b/)
 })
 
 test('设置重建启动扫描时，已排实时恢复仍投递且后续回合使用新设置', async () => {
