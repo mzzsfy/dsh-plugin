@@ -11,7 +11,7 @@ const t = core.createTranslator(core.MESSAGES_ZH)
 const INJECT_HOOK = "      inject: ['slots', 'locale', 'configForms'],"
 const textOf = (node) => (typeof node === 'string' ? node : (node?.children ?? []).map(textOf).join(''))
 
-function renderDock(snapshot, features = { dock: true, guard: true }) {
+function hudFixture(snapshot, features) {
   let factory
   // 组件先读开关再读快照,stub 按调用序发值,不能一律返回快照
   const values = [features, snapshot]
@@ -28,12 +28,24 @@ function renderDock(snapshot, features = { dock: true, guard: true }) {
     useCallback: (fn) => fn(),
   }
   const window = { __ModuleLoader__: { load: (entry) => { factory = entry.factory } } }
-  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { HudDockLine, applyFeatures },\n${INJECT_HOOK}`)
+  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { HudDockLine, applyFeatures, hudSparkGeometry },\n${INJECT_HOOK}`)
   new Function('window', 'localStorage', source)(window, { getItem: () => null, setItem() {} })
-  const { HudDockLine, applyFeatures } = factory((name) => (name === 'react' ? React : {})).__test
+  return factory((name) => (name === 'react' ? React : {})).__test
+}
+
+function renderDock(snapshot, features = { dock: true, guard: true }) {
+  const { HudDockLine, applyFeatures } = hudFixture(snapshot, features)
   applyFeatures(features)
   return HudDockLine({ t })
 }
+
+test('费用趋势在未定价小时断开，在免费小时连续', () => {
+  const { hudSparkGeometry } = hudFixture()
+  const draw = (costs) => hudSparkGeometry(costs.map(cost => ({ cost })))
+  assert.equal(draw([3, null, 2]).line.match(/M/g).length, 2)
+  assert.equal(draw([3, null, 2]).area.match(/Z/g).length, 2)
+  assert.equal(draw([3, 0, 2]).line.match(/M/g).length, 1)
+})
 
 const summaryWith = (currency) => ({ currency, today: { cost: 0, tokens: 0, requests: 0 }, cycle: { cost: 0, tokens: 0, requests: 0 }, ratePerHour: 0, spark: [] })
 const budgetWith = (limit, enabled = true, spent = 0) => ({
@@ -66,6 +78,14 @@ test('只有定价时只报今日花费,速率进 tooltip 不占主文本', () =
   assert.match(label, /今日 ≈¥0/)
   assert.doesNotMatch(label, /\/h/)
   assert.doesNotMatch(label, /·/)
+})
+
+test('只有未定价用量时读数和悬停保留 token，不把未知金额显示成免费', () => {
+  const unknown = { cost: null, tokens: 125, requests: 1 }
+  const node = renderDock({ summary: { ...summaryWith('¥'), today: unknown, cycle: unknown }, budget: budgetWith(0) })
+  assert.equal(textOf(node), '今日 —')
+  const rows = node.props.sections.find(section => section.key === 'cost').rows
+  for (const key of ['today', 'month']) assert.match(rows.find(row => row.key === key).value, /^125.* · —$/)
 })
 
 test('护栏关闭时不显示额度,只报花费', () => {

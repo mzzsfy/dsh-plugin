@@ -652,8 +652,9 @@ test('P2-32 行为:切会话后旧会话迟到响应按 sessionId+代际丢弃',
   assert.equal(forkCalls[0].atSeq, 2, '锚点必须来自 s2 映射,旧会话 seq=999 不得泄漏')
 })
 
-// 历史浮层挂载工位:统计 /api/context/inputs 请求,记录 document 级键盘监听
-async function mountHistory({ withToolsRow = false } = {}) {
+// 历史浮层挂载工位:统计 /api/context/inputs 请求,记录 document 级键盘监听。
+// settle=false 停在设置读取未落定态,供「默认不注入」断言
+async function mountHistory({ withToolsRow = false, buttonEnabled = true, settle = true } = {}) {
   const documentStub = createDocumentStub({ withToolsRow })
   const requests = []
   const fetchStub = async (url) => {
@@ -661,6 +662,9 @@ async function mountHistory({ withToolsRow = false } = {}) {
     if (target.startsWith('/api/context/inputs')) {
       requests.push(target)
       return { ok: true, status: 200, json: async () => ({ inputs: [], aligned: true }) }
+    }
+    if (target.startsWith('/api/context/history-button-enabled')) {
+      return { ok: true, status: 200, json: async () => ({ enabled: buttonEnabled }) }
     }
     return { ok: true, status: 200, json: async () => ({ enabled: true }) }
   }
@@ -672,7 +676,7 @@ async function mountHistory({ withToolsRow = false } = {}) {
     inputActions: { setDraft() {} },
   })
   runtime.render()
-  await runtime.flush()
+  if (settle) await runtime.flush()
   return { runtime, documentStub, requests }
 }
 
@@ -691,12 +695,32 @@ function pressAltUp(documentStub) {
 
 // 注入的历史按钮:点击经 toggleRef 走最新渲染闭包(与键盘快捷键的 R0 闭包不同,
 // 旧代令牌按渲染局部变量置位时旧定时器会在重开后复活)
+function findHistoryButton(documentStub) {
+  return documentStub.createdButtons.find((node) => 'data-cx-hist-trigger' in node.attrs) || null
+}
+
 function clickHistoryButton(documentStub) {
-  const button = documentStub.createdButtons.find((node) => 'data-cx-hist-trigger' in node.attrs)
+  const button = findHistoryButton(documentStub)
   assert.ok(button, '历史按钮未注入')
   assert.equal(button.listeners.click.length, 1, '历史按钮应有唯一点击处理器')
   button.listeners.click[0]()
 }
+
+// 默认隐藏:设置读取落定前工具排不得先注入按钮(先注入再移除会在页面打开时闪一下)
+test('默认不注入历史按钮:设置未落定前工具排为空,读到启用才注入', async (t) => {
+  const { runtime, documentStub } = await mountHistory({ withToolsRow: true, settle: false })
+  t.after(() => runtime.unmount())
+  assert.equal(findHistoryButton(documentStub), null, '设置未落定不得先注入按钮')
+  await runtime.flush()
+  assert.ok(findHistoryButton(documentStub), '启用落定后应注入按钮')
+})
+
+// 停用不注入:开关为停用时自始至终没有按钮节点,不存在注入后移除的可见闪动
+test('按钮开关停用:设置落定后工具排仍无按钮', async (t) => {
+  const { runtime, documentStub } = await mountHistory({ withToolsRow: true, buttonEnabled: false })
+  t.after(() => runtime.unmount())
+  assert.equal(findHistoryButton(documentStub), null, '停用不得注入按钮')
+})
 
 // C2:打开浮层后挂载态轮询确实活着;卸载后定时链必须停,不得继续请求
 test('C2 回归:历史浮层轮询链在卸载后不再发起请求', async (t) => {

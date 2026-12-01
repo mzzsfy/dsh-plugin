@@ -115,7 +115,7 @@ message 记录 tool-addition/tool-removal,dsh-llm 投影层处理会话一致性
   协议细节),写路由跨源 403、方法不符 405、非 JSON content-type 400、请求体
   超 1MB 上限 413(超限后继续丢弃流入而非销毁 socket,413 与文案经真实
   socket 可送达);GET 无写方法守卫(只读)。
-- **SC-15 卡片呈现**:设置页「工具门」分区——enabled 开关(规约 switch
+- **SC-15 卡片呈现**:设置页「工具懒加载」分区——enabled 开关(规约 switch
   形态,tg- 前缀)、工具清单每行开关(勾选 = 白名单)、未注册白名单名警示;
   行头为可聚焦按钮,`aria-expanded` 标记展开态,点击展开完整描述、参数
   (名/类型/必填/说明)、层标签与 defer 计数;悬停行头以原生 title 显示描述;

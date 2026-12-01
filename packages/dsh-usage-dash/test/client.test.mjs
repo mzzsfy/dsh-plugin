@@ -66,7 +66,6 @@ const {
   indexOfDay,
   isEmptyRange,
   groupRulesOf,
-  insertRuleAt,
   logTimeOf,
   matchPrice,
   maxSlotsFor,
@@ -81,15 +80,12 @@ const {
   modelSegmentLabel,
   modelSpeedText,
   modelNameOf,
-  moveRuleTo,
   niceTicks,
   otherDetailItems,
   parseEnvelope,
   partitionGroupOf,
   providerOf,
   rateAxisTicks,
-  removeRulesAt,
-  renameRulesAt,
   resolveDayRange,
   resolveHourRange,
   minuteBucketFloor,
@@ -1193,7 +1189,7 @@ test('applyCurrencyToRules 空表恒等', () => {
   assert.deepEqual(applyCurrencyToRules([], '$'), [])
 })
 
-test('defaultPricingRule 承接给定货币,缺省回落首档', () => {
+test('defaultPricingRule 四桶初值均为数字零，货币缺省回落首档', () => {
   assert.equal(defaultPricingRule('$').currency, '$')
   assert.equal(defaultPricingRule().currency, '¥')
   assert.equal(defaultPricingRule('$').model, '')
@@ -1405,55 +1401,6 @@ test('partitionGroupOf 多条无条件规则时首条为默认价,后续按附�
   const { defaultSlot, extras } = partitionGroupOf(group)
   assert.equal(defaultSlot.index, 0)
   assert.deepEqual(extras.map((slot) => slot.index), [1])
-})
-
-test('moveRuleTo 跨位移动返回新数组且不动原数组', () => {
-  // Given [A,B,C] When 索引 2 移到索引 0 Then [C,A,B],原数组不变
-  const rules = [{ model: 'a/1' }, { model: 'b/1' }, { model: 'a/2' }]
-  const moved = moveRuleTo(rules, 2, 0)
-  assert.deepEqual(moved.map((rule) => rule.model), ['a/2', 'a/1', 'b/1'])
-  assert.deepEqual(rules.map((rule) => rule.model), ['a/1', 'b/1', 'a/2'])
-  assert.notEqual(moved, rules)
-})
-
-test('moveRuleTo 组内上移等价于移到组内前一槽位平面位', () => {
-  // Given [a1,b1,a2] When a2 移到 a1 平面位 0 Then [a2,a1,b1],a 组内序为 a2,a1
-  const rules = [{ model: 'a/1' }, { model: 'b/1' }, { model: 'a/1' }]
-  assert.deepEqual(moveRuleTo(rules, 2, 0).map((rule) => rule.model), ['a/1', 'a/1', 'b/1'])
-})
-
-test('moveRuleTo 同位或越界返回原数组引用', () => {
-  // Given 同源同目标/越界 When 移动 Then 恒返回原引用,UI 无操作
-  const rules = [{ model: 'a/1' }, { model: 'a/2' }]
-  assert.equal(moveRuleTo(rules, 0, 0), rules)
-  assert.equal(moveRuleTo(rules, -1, 1), rules)
-  assert.equal(moveRuleTo(rules, 0, rules.length), rules)
-  assert.equal(moveRuleTo(rules, rules.length, 0), rules)
-})
-
-test('renameRulesAt 批量改组内模型键,其余规则不动', () => {
-  // Given 索引 [0,2] 改名 x/y When 应用 Then 仅这两条 model 变 x/y
-  const rules = [{ model: 'a/1' }, { model: 'b/1' }, { model: 'a/1' }]
-  const renamed = renameRulesAt(rules, [0, 2], 'x/y')
-  assert.deepEqual(renamed.map((rule) => rule.model), ['x/y', 'b/1', 'x/y'])
-  assert.notEqual(renamed[0], rules[0])
-  assert.equal(renamed[1], rules[1])
-  assert.notEqual(renamed[2], rules[2])
-})
-test('insertRuleAt 插入到目标位之后', () => {
-  // Given 组内末槽位平面索引 2 When 插入新槽位 Then 落在索引 3,后续元素后移
-  const rules = [{ model: 'a/1' }, { model: 'b/1' }, { model: 'a/1' }]
-  const next = insertRuleAt(rules, 2, { model: 'a/1' })
-  assert.equal(next.length, 4)
-  assert.equal(next[3].model, 'a/1')
-  assert.equal(next[1].model, 'b/1')
-})
-
-test('removeRulesAt 批量移除组内槽位', () => {
-  // Given 索引 [0,2] When 删除 Then 仅剩 b 组
-  const rules = [{ model: 'a/1' }, { model: 'b/1' }, { model: 'a/1' }]
-  const rest = removeRulesAt(rules, [0, 2])
-  assert.deepEqual(rest.map((rule) => rule.model), ['b/1'])
 })
 
 test('groupStats 折叠金额双映射:top 模型费用透传,其余归哨兵并保留明细', () => {

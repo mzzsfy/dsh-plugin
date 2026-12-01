@@ -61,7 +61,7 @@ test('升级弹窗提供可展开的救援命令说明', () => {
   const dialog = CLIENT_SOURCE.slice(CLIENT_SOURCE.indexOf('function UpgradeDialog('), CLIENT_SOURCE.indexOf('// release 正文'))
   assert.match(dialog, /h\('details', \{ className: 'dm-details' \},\s*h\('summary', null, '展开救援说明'/)
   assert.match(dialog, /修复原 profile/)
-  assert.match(dialog, /post\(PREFLIGHT_URL, \{ targetVersion: status\.channelLatest \}\)/)
+  assert.match(dialog, /post\(PREFLIGHT_URL, payload, controller\.signal\)/)
   assert.match(dialog, /点击「开始安装」后.*更新.*rescue\.txt/)
   assert.doesNotMatch(dialog, /rescueGuideWritten/)
   assert.match(dialog, /先在宿主终端将 DSH_HOME 设为/)
@@ -708,7 +708,7 @@ test('源码契约: 升级入口可用,确认弹窗链路完整', () => {
 
 function buildOnUpgrade(overrides) {
   const start = CLIENT_SOURCE.indexOf('function onUpgrade(')
-  const body = CLIENT_SOURCE.slice(start, CLIENT_SOURCE.indexOf('function onRestoreSafeMode()', start))
+  const body = CLIENT_SOURCE.slice(start, CLIENT_SOURCE.indexOf('function onRestoreSafeMode(', start))
   const scope = {
     UPGRADE_URL: '/api/maintain/upgrade',
     setUpgradeDialogOpen: () => {}, markBusy: () => {}, setStatus: () => {}, setError: () => {},
@@ -722,8 +722,12 @@ test('宿主升级 POST 仅携带精确版本与单次重启意图', () => {
   const onUpgrade = buildOnUpgrade({
     post: (url, payload) => { calls.push({ url, payload: JSON.parse(JSON.stringify(payload)) }); return new Promise(() => {}) },
   })
-  onUpgrade('2.0.0', false, true, true)
-  assert.deepEqual(calls, [{ url: '/api/maintain/upgrade', payload: { targetVersion: '2.0.0', autoRestart: false } }])
+  onUpgrade('2.0.0', false)
+  onUpgrade('2.0.0', false, true, 'preview')
+  assert.deepEqual(calls, [
+    { url: '/api/maintain/upgrade', payload: { targetVersion: '2.0.0', autoRestart: false } },
+    { url: '/api/maintain/upgrade', payload: { targetVersion: '2.0.0', safeMode: true, autoRestart: true, safeModeFingerprint: 'preview' } },
+  ])
   assert.ok(!CLIENT_SOURCE.includes('upgrade-template'), 'client 半区不得残留命令模板入口')
 })
 
@@ -750,7 +754,7 @@ test('源码契约: 安装入口在通道最新版未知时禁用', () => {
   // 版本卡「安装」共用 installDisabled;确认弹窗在它之上叠加预检门 canStartInstall
   assert.equal(CLIENT_SOURCE.split('disabled: installDisabled(status, props.busy, props.restarting)').length - 1, 1,
     '版本卡安装按钮必须使用 installDisabled')
-  assert.ok(CLIENT_SOURCE.includes('!canStartInstall(status, props.busy, props.restarting, preflight)'),
+  assert.ok(CLIENT_SOURCE.includes('!canStartInstall(status, props.busy, props.restarting, preflight, safeMode)'),
     '确认弹窗开始安装必须叠加预检门')
   assert.ok(!CLIENT_SOURCE.includes("disabled: props.busy.upgrade || props.restarting || (status.upgrade"), '不得回退到无 channelLatest 守卫的旧表达式')
 })

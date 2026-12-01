@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 export const SAFE_MODE_FILE = 'safe-mode.json'
 export const STATE_LOCK_FILE = 'state.json.lock'
-const SAFE_MODE_MAX_ENTRIES = 100
+export const SAFE_MODE_MAX_ENTRIES = 100
 const PLUGIN_UPGRADE_MAX_ROWS = 100
 const FAILED_UPGRADE_PHASES = new Set(['failed', 'indeterminate', 'rolled-back'])
 const SUCCESSFUL_UPGRADE_PHASES = new Set(['healthy', 'succeeded'])

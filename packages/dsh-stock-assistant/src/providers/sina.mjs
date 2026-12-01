@@ -31,7 +31,10 @@ async function fetchCatalogJson(path, ctx) {
     if (e instanceof StockError) throw e
     throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
   }
-  if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {})
+    throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+  }
   return response.json().catch(e => {
     if (ctx.signal.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
     if (!(e instanceof SyntaxError)) throw new StockError('NETWORK', '无法读取目录响应', 502, { retryable: true })
@@ -66,9 +69,10 @@ const FIELD_MAP = {
 const kindOf = providerSymbol => providerSymbol.startsWith('rt_hk') ? 'hk' : providerSymbol.startsWith('gb_') ? 'us' : 'cn'
 const MIN_FIELDS = { cn: 32, hk: 20, us: 28 }
 export const sina = {
-  descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情与沪深目录' },
+  descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'] }, instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情与沪深目录' },
   async probe(request, ctx) {
     if (request.capability === 'catalog') {
+      if (!CATALOG_NODES[request.market]) throw new StockError('UNSUPPORTED_CAPABILITY', '新浪目录只覆盖沪深', 422)
       const { rows } = await fetchCatalogPage(request.market, ctx, 1, 5)
       if (!rows.length) throw new StockError('NO_DATA', '来源未返回可校验数据，暂不能确认能力就绪', 422)
       return { status: 'ready', capability: 'catalog', market: request.market, instrument: 'equity' }
@@ -79,12 +83,23 @@ export const sina = {
     return { status: 'ready', capability: 'quotes', market: request.market, instrument: 'equity' }
   },
   async catalog(request, ctx) {
+    if (!CATALOG_NODES[request.market]) throw new StockError('UNSUPPORTED_CAPABILITY', '新浪目录只覆盖沪深', 422)
     const items = [], seen = new Set()
-    const total = await fetchCatalogTotal(request.market, ctx)
+    const single = request.cursor != null
+    const firstPage = single ? Math.max(1, Number(request.cursor) + 1) : 1
+    // 首页和预计的尾页核对来源总数；中间页复用本轮已确认的总数。
+    const known = request.total
+    const total = single && firstPage > 1 && Number.isSafeInteger(known) && firstPage * PAGE_SIZE < known ? known : await fetchCatalogTotal(request.market, ctx)
     const pages = Math.min(Math.ceil(total / PAGE_SIZE), MAX_PAGES)
-    let hasGap = false
-    for (let page = 1; page <= pages; page++) {
-      await ctx.pauseForNextPage(page === 1 ? 0 : PAGE_GAP)
+    if (total === 0 || single && firstPage > pages) {
+      const valid = total === 0 && firstPage === 1
+      return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items: [], errors: [], total, valid, complete: valid }
+    }
+    const lastPage = single ? firstPage : pages
+    let hasGap = false, lastFetched = 0
+    for (let page = firstPage; page <= lastPage; page++) {
+      await ctx.pauseForNextPage(page === firstPage ? 0 : PAGE_GAP)
+      lastFetched = page
       const expected = Math.min(PAGE_SIZE, total - (page - 1) * PAGE_SIZE)
       let current = await fetchCatalogPage(request.market, ctx, page, PAGE_SIZE)
       if (current.size < expected) {
@@ -93,18 +108,19 @@ export const sina = {
         current = await fetchCatalogPage(request.market, ctx, page, PAGE_SIZE)
         // 重试即使补满，丢了已见身份也不能证明完整。
         const confirmed = new Set(current.rows.map(row => row.code))
-        if (first.rows.some(row => !confirmed.has(row.code))) hasGap = true
+        if (new Set(first.rows.map(row => row.code)).size !== first.size || first.rows.some(row => !confirmed.has(row.code))) hasGap = true
         if (first.rows.length > current.rows.length) current = first
       }
       if (current.size !== expected || current.rows.length !== current.size) hasGap = true
       for (const row of current.rows) {
         const id = securityId(request.market, row.code)
-        if (seen.has(id)) throw new StockError('BAD_PAYLOAD', '目录身份冲突', 502)
+        if (seen.has(id)) throw new StockError(single ? 'INCOMPLETE_CATALOG' : 'BAD_PAYLOAD', '目录身份冲突', 502)
         seen.add(id)
         items.push(makeSecurity(request.market, row.code, row.name, { cnspell: '', catalogSource: request.providerInstanceId }))
       }
     }
-    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], complete: !hasGap && total > 0 && items.length === total }
+    const done = single ? lastFetched * PAGE_SIZE >= total : items.length === total
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], valid: !hasGap, complete: !hasGap && done, total }
   },
   async quotes(request, ctx) {
     const symbols = new Map(request.securities.map(s => [symbolOf(s), s]))
@@ -116,7 +132,10 @@ export const sina = {
       if (e instanceof StockError) throw e
       throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
     }
-    if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {})
+      throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
+    }
     const text = new TextDecoder('gbk').decode(await response.arrayBuffer())
     const seen = new Set(), items = []
     for (const line of text.split(';')) {

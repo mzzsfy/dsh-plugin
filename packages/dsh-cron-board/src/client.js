@@ -1284,13 +1284,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 应用内删除确认(替换 window.confirm:风格统一 + ESC 可取消)
-    function ConfirmDialog({ message, onConfirm, onCancel }) {
+    // busy: 请求在飞期间主操作禁用,避免连点发出第二条 DELETE 把成功提示覆盖成「变量不存在」
+    function ConfirmDialog({ message, busy = false, onConfirm, onCancel }) {
       return h(Modal, { title: '删除确认', onClose: onCancel, width: 420 },
         h('div', { className: 'cb-confirm-text' }, message),
         h('div', { className: 'cb-toolbar cb-modal-footer' },
           h('div', { className: 'cb-spacer' }),
-          h('button', { className: 'cb-button', onClick: onCancel }, '取消'),
-          h('button', { className: 'cb-button cb-button--danger-solid', onClick: onConfirm }, '删除')))
+          h('button', { className: 'cb-button', disabled: busy, onClick: onCancel }, '取消'),
+          h('button', { className: 'cb-button cb-button--danger-solid', disabled: busy, onClick: onConfirm }, busy ? '删除中…' : '删除')))
     }
 
     function JobsTab({ jobs, status, now, reload, applyJobPatch, wsModel, automationOn, automationAvailable, automationBusy, onToggleAutomation, automationTasks, automationError, onOpenAutomation }) {
@@ -1298,6 +1299,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [notice, setNotice] = useState(null)
       const [kindFilter, setKindFilter] = useState('all')
       const [pendingDelete, setPendingDelete] = useState(null)
+      const [deleting, setDeleting] = useState(false)
 
       const runJob = async (job) => {
         const outcome = await request('POST', 'jobs/' + job.id + '/run')
@@ -1315,8 +1317,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         reload()
       }
       const deleteJob = async (job) => {
+        setDeleting(true)
         const outcome = await request('DELETE', 'jobs/' + job.id)
         setPendingDelete(null)
+        setDeleting(false)
         if (!outcome.ok) {
           // 失败(并发删除/写失败)必须提示并以服务端状态对账,不得宣称已删除
           setNotice('删除失败:' + outcome.error)
@@ -1379,6 +1383,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                   automationTasks.map((task) => h(AutomationTaskCard, { key: task.id, task, now, onOpen: onOpenAutomation })))) : null,
         pendingDelete ? h(ConfirmDialog, {
           message: '删除任务「' + pendingDelete.name + '」?运行记录与日志一并清除,操作不可撤销。',
+          busy: deleting,
           onConfirm: () => deleteJob(pendingDelete),
           onCancel: () => setPendingDelete(null),
         }) : null,
@@ -1484,6 +1489,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [importing, setImporting] = useState(false)
       const [exportText, setExportText] = useState(null)
       const [notice, setNotice] = useState(null)
+      const [pendingDelete, setPendingDelete] = useState(null)
+      const [deleting, setDeleting] = useState(false)
 
       const toggleEnv = async (row) => {
         // 乐观翻转:受控开关即时到位;失败回滚并提示,不静默
@@ -1496,8 +1503,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         reload()
       }
       const deleteEnv = async (row) => {
-        if (!window.confirm('删除变量「' + row.name + '」?')) return
+        setDeleting(true)
         const outcome = await request('DELETE', 'envs/' + row.id)
+        setPendingDelete(null)
+        setDeleting(false)
         if (!outcome.ok) {
           // 删除失败必须提示并以服务端状态对账,不得静默 reload 造成「已删除」错觉
           setNotice('删除失败:' + outcome.error)
@@ -1531,7 +1540,13 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               row.multi ? h('span', { className: 'cb-badge' }, '多值') : null,
               h('div', { className: 'cb-actions' },
                 h('button', { className: 'cb-icon', onClick: () => setFormRow(row) }, '编辑'),
-                h('button', { className: 'cb-icon cb-button--danger', onClick: () => deleteEnv(row) }, '删除'))))),
+                h('button', { className: 'cb-icon cb-button--danger', title: '删除', onClick: () => setPendingDelete(row) }, '删除'))))),
+        pendingDelete ? h(ConfirmDialog, {
+          message: '删除变量「' + pendingDelete.name + '」?使用该变量的任务将无法再取到值,操作不可撤销。',
+          busy: deleting,
+          onConfirm: () => deleteEnv(pendingDelete),
+          onCancel: () => setPendingDelete(null),
+        }) : null,
         formRow ? h(EnvForm, { row: formRow.id ? formRow : null, onDone: () => { setFormRow(null); reload() } }) : null,
         importing ? h(ImportForm, { onDone: () => setImporting(false), reload }) : null,
         exportText !== null ? h(Modal, { title: '导出(仅启用行)', onClose: () => setExportText(null) },

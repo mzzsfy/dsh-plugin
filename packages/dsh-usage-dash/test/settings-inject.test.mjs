@@ -213,17 +213,17 @@ test('0.1.7 形态:定价规则读写落在 usage_pricing 域,profile 配置节�
   assert.equal(read.statusCode, 200)
   assert.deepEqual(readParsed.value.rules, [])
   assert.equal(rc.facility.opened.includes('usage_pricing'), true, '定价域必须打开')
-  // When POST 合法规则
-  const saved = await invokeJson(rc.routes, PATH_PRICING, { payload: { rules: CONFIGURED_RULES } })
+  // When 只给一个模型定价
+  const saved = await invokeJson(rc.routes, PATH_PRICING, { payload: { rules: [RULE] } })
   // Then 写进定价域,revision 自增,配置节与 configEditor 都不参与
   const savedParsed = JSON.parse(saved.body)
   assert.equal(saved.statusCode, 200)
   assert.equal(savedParsed.ok, true)
   assert.equal(rc.editCalls.length, 0, '定价写入不再经 configEditor')
   const row = rc.facility.rows('usage_pricing', 'rules').get('current')
-  assert.deepEqual(row.rules, CONFIGURED_RULES)
+  assert.deepEqual(row.rules, [RULE])
   assert.equal(row.revision, 1)
-  assert.deepEqual(savedParsed.value.rules, CONFIGURED_RULES)
+  assert.deepEqual(savedParsed.value.rules, [RULE])
   assert.equal(savedParsed.value.revision, 1)
   assert.equal(rc.configStore.minuteRetentionDays, 7, '其它设置不动')
   assert.equal(Object.hasOwn(rc.configStore, 'pricing'), false, '配置节不得写入定价')

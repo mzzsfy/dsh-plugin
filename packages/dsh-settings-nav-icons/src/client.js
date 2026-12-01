@@ -14,13 +14,18 @@ if (typeof window !== 'undefined') {
 window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-settings-nav-icons',
   factory(require) {
-    // ---- 官方 DOM 字面量标识(设置弹窗导航,CSS Modules 哈希前缀稳定) ----
+    // ---- 官方 DOM 锚点(设置弹窗导航) ----
+    // 锚点是渲染器输出的 slot 锚点,不是 CSS Modules 哈希类名:同一份设置弹窗代码
+    // 在 Web 与桌面版(Electron)各编出一套哈希前缀,slot 锚点的 data-slot 字面量
+    // 与构建无关。格子的 label 是其最后一个元素子节点(宿主 navCell 的 label span)文本。
 
     // 注册 id 单点定义:样式 data-plugin 标记与装载归属同源,防字面量双写漂移
     const PLUGIN_ID = '@mzzsfy/dsh-settings-nav-icons'
-    const SELECTOR_CELL = 'button.VOzbGW_navCell'
-    const SELECTOR_LABEL = '.VOzbGW_navLabel'
+    const SELECTOR_ICON_SLOT = '[data-slot="settings.section.icon"]'
+    const CELL_TAG = 'button'
     const ATTR_MARK = 'data-navic'
+    // 导航列表标记:插件自有属性,滚动补偿样式只认它,不引用宿主类名
+    const ATTR_LIST = 'data-navic-list'
 
     // 恢复路径内容刷新:页面刷新后 DOM 全新无此需求;HMR 热重载复用旧 DOM,
     // 记账与 label 相同会被 replacePass 幂等跳过,恢复的声明必须就地重算。
@@ -36,9 +41,10 @@ window.__ModuleLoader__.load({
 
     // ---- 设置导航滚动补偿:官方 navList 高度随内容撑开,溢出被 panel hidden
     // 裁剪且无滚动机制,分区一多底部即不可达。样式表形态一次注入,对弹窗重开
-    // 等任意 React 重渲染持续生效;类名锚定与上方单元格同策略(哈希前缀字面量)。
+    // 等任意 React 重渲染持续生效。选择器只认插件打在列表元素上的 ATTR_LIST,
+    // 宿主类名(及其构建哈希)完全不进 CSS;宽屏门控保留,窄屏交还宿主横向导航。
 
-    const NAVLIST_SCROLL_CSS = '@media (min-width:768px){.VOzbGW_navList{flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin}}'
+    const NAVLIST_SCROLL_CSS = '@media (min-width:768px){[' + ATTR_LIST + ']{flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin}}'
 
     /* LOGIC-BEGIN */
     // 纯逻辑层:图标映射 + 单元格替换决策,与 src/logic.mjs 同源,由 parity 测试保证。
@@ -47,7 +53,7 @@ window.__ModuleLoader__.load({
     const STROKE_ATTRS = 'fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"'
 
     function svgOf(inner) {
-      return '<svg ' + ATTR_MARK + '="1" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" class="VOzbGW_navIcon" aria-hidden="true">' + inner + '</svg>'
+      return '<svg ' + ATTR_MARK + '="1" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' + inner + '</svg>'
     }
 
     function pathOf(d) {
@@ -761,8 +767,10 @@ window.__ModuleLoader__.load({
     //    回退——恢复官方原样(navicOrig 优先,data-icon 重建兜底),清账留 yield;
     // 3. 其余格子只认官方默认齿轮形态(sprite data-icon 声明 / 两代内联齿体),
     //    非默认形态一律不管;我方记账在即幂等或随 label 重写(语言切换)。
+    // label 取格子最后一个元素子节点(宿主 navCell 的 label span):图标槽可能在
+    // 首个子节点内且允许携带 <title> 等文本,不能用整格 textContent 拼 label。
     function decide(cell) {
-      const labelNode = cell.querySelector(SELECTOR_LABEL)
+      const labelNode = cell.lastElementChild
       if (labelNode === null) return null
       const label = (labelNode.textContent || '').trim()
       if (label === '') return null
@@ -831,8 +839,6 @@ window.__ModuleLoader__.load({
     const SELECTOR_ROW1 = '[class$="_row1"]'
     const SELECTOR_NM = 'a[class*="_nm"]'
 
-    const SELECTOR_ALL = SELECTOR_CELL + ',' + SELECTOR_AV
-
     let active = false
     let observer = null
     let rafId = 0
@@ -846,6 +852,19 @@ window.__ModuleLoader__.load({
       if (warnedNodes.has(node)) return
       warnedNodes.add(node)
       console.warn('[nav-icons] ' + scope + '处理失败', error)
+    }
+
+    // 设置导航格:slot 锚点最近的 button。锚点由宿主渲染器为每个 icon 槽输出
+    // (Web 与桌面版同源),格内 label 是 button 文本,故无需宿主类名。
+    function cellOf(anchor) {
+      return anchor.closest(CELL_TAG)
+    }
+
+    // 导航列表 = 图标格的父元素(宿主 navList 容器):打插件自有标记,滚动样式
+    // 按该标记匹配。React 重渲染丢节点时随下一次扫描重新标记。
+    function markScrollList(cell) {
+      const list = cell.parentElement
+      if (list !== null && !list.hasAttribute(ATTR_LIST)) list.setAttribute(ATTR_LIST, '')
     }
 
     function handleCell(cell) {
@@ -868,13 +887,22 @@ window.__ModuleLoader__.load({
     function replacePass() {
       rafId = 0
       if (slot !== null) slot.rafId = 0
-      for (const node of document.querySelectorAll(SELECTOR_ALL)) {
+      for (const anchor of document.querySelectorAll(SELECTOR_ICON_SLOT)) {
+        const cell = cellOf(anchor)
+        if (cell === null) continue
+        markScrollList(cell)
         try {
-          if (node.matches(SELECTOR_AV)) handleAvatar(node)
-          else handleCell(node)
+          handleCell(cell)
         } catch (error) {
           // 单项异常不中断当轮剩余处理(宿主 DOM 形态漂移是常态风险),去重告警
-          warnOnce(node, node.matches(SELECTOR_AV) ? '头像槽' : '单元格', error)
+          warnOnce(cell, '单元格', error)
+        }
+      }
+      for (const av of document.querySelectorAll(SELECTOR_AV)) {
+        try {
+          handleAvatar(av)
+        } catch (error) {
+          warnOnce(av, '头像槽', error)
         }
       }
       // 自产写入回波消除:pass 中 insertAdjacentHTML 产生的记录此刻已在待派发队列,
@@ -891,7 +919,9 @@ window.__ModuleLoader__.load({
         if (record.type === 'characterData') {
           const parent = record.target.parentElement
           if (parent === null) continue
-          if (parent.closest(SELECTOR_CELL) === null && parent.closest(SELECTOR_ROW1) === null) continue
+          const cell = parent.closest(CELL_TAG)
+          const inCell = cell !== null && cell.querySelector(SELECTOR_ICON_SLOT) !== null
+          if (!inCell && parent.closest(SELECTOR_ROW1) === null) continue
         } else if (record.type === 'attributes') {
           const target = record.target
           if (record.attributeName !== 'style') continue
@@ -1066,6 +1096,8 @@ window.__ModuleLoader__.load({
     function stop() {
       active = false
       uninstallScrollStyle()
+      // 插件自有列表标记随样式一起撤掉,卸载后不在宿主 DOM 留痕
+      for (const list of document.querySelectorAll('[' + ATTR_LIST + ']')) list.removeAttribute(ATTR_LIST)
       if (observer !== null) {
         observer.disconnect()
         observer = null

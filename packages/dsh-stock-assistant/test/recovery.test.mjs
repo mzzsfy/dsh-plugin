@@ -137,6 +137,23 @@ test('用户请求在跑时整轮跳过, 不跟首屏抢队列', async () => {
   assert.deepEqual(executor.calls, [], '探测排在一次上游超时后面会把详情页请求推到接口超时线上')
 })
 
+test('一轮回探中前台开始取数时不派发后续探针', async () => {
+  let now = 0, foregroundBusy = false
+  const router = createRouter(config, () => now), calls = []
+  degrade(router)
+  now += RECOVERY_PROBE_MS
+  await createRecovery({ getConfig: config, router, executor: {
+    idle: () => !foregroundBusy,
+    async run(instance) {
+      calls.push(instance.id)
+      foregroundBusy = true
+      throw Object.assign(new Error('未恢复'), { code: 'NETWORK' })
+    },
+  } })()
+  assert.deepEqual(calls, ['a'])
+  assert.equal(router.select('quotes', 'XSHG').instance.id, 'c')
+})
+
 test('探测中途路由被删掉, 其余路由照常探完', async () => {
   let now = 0
   const second = { ...ring, id: 'sz', market: 'XSHE' }

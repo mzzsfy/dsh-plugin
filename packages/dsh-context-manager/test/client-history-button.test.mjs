@@ -137,7 +137,7 @@ test('源码契约:HistoryDock 注入 effect 具备扫描守卫/卸载清理/外
 
 // ── 场景3(按钮开关)/场景5(设置卡行):开关读取与停用接线契约 ──
 
-test('源码契约:按钮开关挂载拉取,停用即移除已注入且不再注入,状态到达触发重扫', () => {
+test('源码契约:按钮开关挂载拉取,未决/停用都不注入,读到启用才注入并触发重扫', () => {
   assert.ok(CLIENT_SRC.includes("const HISTORY_BUTTON_ENABLED_URL = '/api/context/history-button-enabled'"), '缺按钮开关路由常量')
   const scopeStart = CLIENT_SRC.indexOf('function HistoryDock(')
   const scopeEnd = CLIENT_SRC.indexOf('function SteerRecallDock(')
@@ -145,8 +145,11 @@ test('源码契约:按钮开关挂载拉取,停用即移除已注入且不再注
   // 挂载拉取 + ref 双写(停用路径在观察器外也要即时生效)
   assert.ok(scope.includes('api(HISTORY_BUTTON_ENABLED_URL)'), '开关值必须挂载拉取')
   assert.ok(scope.includes('buttonEnabledRef.current = buttonEnabled'), '开关值必须双写 ref')
-  // 扫描守卫必须同时受总开关与按钮开关约束,停用移除已注入
-  assert.ok(/if \(enabledRef\.current === false \|\| buttonEnabledRef\.current === false\) \{\s*\n\s*removeAll\(\)/.test(scope), '扫描守卫缺按钮开关分支')
+  // 默认隐藏:两个开关初值均为未决,不得以启用为初值先注入再移除
+  assert.ok(scope.includes('const enabledRef = React.useRef(null)'), '浮层开关初值必须为未决')
+  assert.ok(scope.includes('const buttonEnabledRef = React.useRef(null)'), '按钮开关初值必须为未决')
+  // 扫描守卫要求读到启用(未决与停用同处理),停用移除已注入
+  assert.ok(/if \(enabledRef\.current !== true \|\| buttonEnabledRef\.current !== true\) \{\s*\n\s*removeAll\(\)/.test(scope), '扫描守卫必须有未决/停用分支')
   // 开关值异步到达(不触发 DOM 变更)时需主动重扫
   assert.ok(/\[historyEnabled, buttonEnabled\]/.test(scope), '开关状态到达必须触发重扫')
 })

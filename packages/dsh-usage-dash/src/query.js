@@ -21,6 +21,7 @@ const DAY_KEY_WIDTH = 'YYYY-MM-DD'.length
 const HOUR_KEY_WIDTH = 'YYYY-MM-DDTHH'.length
 
 const pad = (value) => String(value).padStart(PAD_WIDTH, '0')
+export const lastHourOfDay = (day) => `${day}T${pad(24 - 1)}`
 const formatDate = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 const formatHour = (date) => `${formatDate(date)}T${pad(date.getHours())}`
 const formatMinute = (date) => `${formatHour(date)}:${pad(date.getMinutes())}`
@@ -347,6 +348,40 @@ const COST_SLOT_KEYS = {
   [GRANULARITY_MINUTE]: (bucket) => bucket,
 }
 
+const TOKEN_FIELDS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
+const dailyUsageKey = (row, day) => JSON.stringify([day, row.workspaceId ?? WORKSPACE_UNKNOWN, row.provider, row.model])
+
+// 小时保留期可能截断半天。先按实际小时计费，日桶仅对同组四桶未覆盖的余额计费。
+export function forEachDailyCostRow(hourRows, dailyRows, visit) {
+  const covered = new Map()
+  for (const row of hourRows) {
+    if (rowTokens(row) === 0) continue
+    const date = parseBucketKey(row.bucket, BUCKET_FORMS[GRANULARITY_HOURLY])
+    if (!date) continue
+    const day = row.bucket.slice(0, DAY_KEY_WIDTH)
+    const key = dailyUsageKey(row, day)
+    const totals = covered.get(key) ?? {}
+    for (const field of TOKEN_FIELDS) totals[field] = (totals[field] ?? 0) + (row[field] ?? 0)
+    covered.set(key, totals)
+    visit(row, date, day)
+  }
+  for (const row of dailyRows) {
+    const date = parseBucketKey(row.bucket, BUCKET_FORMS[GRANULARITY_DAILY])
+    if (!date || rowTokens(row) === 0) continue
+    const totals = covered.get(dailyUsageKey(row, row.bucket))
+    const rest = totals ? { ...row } : row
+    if (totals) {
+      for (const field of TOKEN_FIELDS) {
+        const tokens = row[field] ?? 0
+        const overlap = Math.min(tokens, totals[field])
+        rest[field] = tokens - overlap
+        totals[field] -= overlap
+      }
+    }
+    if (rowTokens(rest) > 0) visit(rest, date, row.bucket)
+  }
+}
+
 // 聚合计价:以可见槽为唯一口径,cost 行按 H 桶起点匹配价格后累加;
 // 档级逐模型拆分,costByModel 供金额柱状图按模型堆叠。
 // 日档的历史日可能只剩日桶行(H 桶仅保留 HOUR_RETENTION_DAYS),这些日按日桶起点计价兜底。
@@ -361,7 +396,6 @@ export function attachCosts(result, costRows, granularity, rules, fallbackRows =
   // 避免客户端把「未定价」渲染成确定的 ¥0.00
   const modelCosts = new Map()
   const unpricedHours = new Set()
-  const daysWithHourly = new Set()
   const recordCost = (row, date) => {
     const slot = slotOfDay.get(slotKeyOf(row.bucket))
     if (!slot || rowTokens(row) === 0) return
@@ -380,18 +414,13 @@ export function attachCosts(result, costRows, granularity, rules, fallbackRows =
     perModel.set(row.model, (perModel.get(row.model) ?? 0) + cost)
     modelCosts.set(row.model, (modelCosts.get(row.model) ?? 0) + cost)
   }
-  for (const row of costRows) {
-    const slot = slotOfDay.get(slotKeyOf(row.bucket))
-    if (!slot || rowTokens(row) === 0) continue
-    daysWithHourly.add(slot.day)
-    const date = parseBucketKey(row.bucket.slice(0, HOUR_KEY_WIDTH), BUCKET_FORMS[GRANULARITY_HOURLY])
-    if (date) recordCost(row, date)
-  }
-  for (const row of fallbackRows) {
-    const slot = slotOfDay.get(slotKeyOf(row.bucket))
-    if (!slot || rowTokens(row) === 0 || daysWithHourly.has(slot.day)) continue
-    const date = parseBucketKey(row.bucket, BUCKET_FORMS[GRANULARITY_DAILY])
-    if (date) recordCost(row, date)
+  if (granularity === GRANULARITY_DAILY) {
+    forEachDailyCostRow(costRows, fallbackRows, recordCost)
+  } else {
+    for (const row of costRows) {
+      const date = parseBucketKey(row.bucket.slice(0, HOUR_KEY_WIDTH), BUCKET_FORMS[GRANULARITY_HOURLY])
+      if (date) recordCost(row, date)
+    }
   }
   const daily = result.daily.map((slot) => {
     const slotCost = slotCosts.get(slot.day)

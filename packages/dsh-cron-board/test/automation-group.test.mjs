@@ -286,7 +286,6 @@ function createHarness({ showAutomation = false, tasks = TASKS, remote = true, l
     __ModuleLoader__: { load: (definition) => { holder.definition = definition } },
     addEventListener() {},
     removeEventListener() {},
-    confirm: () => true,
   }
   const requireStub = (name) => {
     if (name === 'react') return ReactStub

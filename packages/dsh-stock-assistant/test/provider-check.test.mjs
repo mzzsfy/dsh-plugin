@@ -4,6 +4,7 @@ import { createApplication } from '../src/application.mjs'
 import { memoryStorage, provider, route, operation } from './helpers.mjs'
 import { CAPABILITIES } from '../src/schemas.mjs'
 import { MARKET_META } from '../src/market-model.mjs'
+import { UPSTREAM_TIMEOUT_MS } from '../src/executor.mjs'
 
 // 免凭据实例: 声明保守额度即可, 探针不读环境变量
 // 每个实例独立额度组: 组内串行、组间并行, 这正是探针并行度的切分口径
@@ -70,6 +71,54 @@ test('预算用完时交出已完成的部分诊断, 不再无限探下去', asy
   assert.equal(checked.partial, true)
   assert.equal(calls, 1, '预算用完不再发上游请求')
   await app.close()
+})
+
+test('沪深同组行情探针：沪市收到限流，深市未派发，两者都不能剪枝', async t => {
+  const calls = []
+  const app = await createApplication({ storageDomain: memoryStorage(), env: { DSH_STOCK_TUSHARE_TOKEN: 'fixture' }, fetch: async (_url, init) => {
+    calls.push(JSON.parse(init.body).params.ts_code)
+    return new Response(null, { status: 429, headers: { 'Retry-After': '90' } })
+  } })
+  t.after(() => app.close())
+  const { checks, partial } = await app.providerCheck({ providers: [provider()], routes: [route(), route('ts-one', 'XSHE')], capabilities: ['quotes'] })
+  await t.test('实际派发的沪市探针保留上游等待时间', () => {
+    assert.equal(calls[0], '600519.SH')
+    assert.equal(checks[0].market, 'XSHG')
+    assert.equal(checks[0].error.code, 'RATE_LIMIT')
+    assert.equal(checks[0].status, 'skipped')
+    assert.equal(checks[0].error.retryAfterMs, 90 * 1000)
+  })
+  await t.test('额度组冷却中的深市探针未发出第二次请求', () => {
+    assert.deepEqual(calls, ['600519.SH'])
+    assert.equal(checks[1].market, 'XSHE')
+    assert.equal(checks[1].error.code, 'RATE_LIMIT')
+    assert.equal(checks[1].status, 'skipped')
+    assert.ok(checks[1].error.retryAfterMs > 0 && checks[1].error.retryAfterMs < 90 * 1000)
+    assert.equal(partial, true)
+  })
+})
+
+test('探针在本地等待凭据超时未派发，不判定来源拒绝', async t => {
+  let now = 0, calls = 0
+  const credentials = { describe: async () => ({ configured: true }), async resolve() { await Promise.resolve(); now += UPSTREAM_TIMEOUT_MS; return { value: 'fixture' } }, set() {}, unset() {} }
+  const app = await createApplication({ storageDomain: memoryStorage(), credentials, now: () => now, fetch: async () => { calls++; return new Response(null) } })
+  t.after(() => app.close())
+  const { checks, partial } = await app.providerCheck({ providers: [provider()], routes: [route()], capabilities: ['quotes'] })
+  assert.equal(calls, 0)
+  assert.equal(checks[0].error.code, 'TIMEOUT')
+  assert.equal(checks[0].status, 'skipped')
+  assert.equal(partial, true)
+})
+
+test('已派发的行情探针收到明确权限拒绝仍为 denied', async t => {
+  let calls = 0
+  const app = await createApplication({ storageDomain: memoryStorage(), env: { DSH_STOCK_TUSHARE_TOKEN: 'fixture' }, fetch: async () => { calls++; return Response.json({ code: 2002 }) } })
+  t.after(() => app.close())
+  const { checks, partial } = await app.providerCheck({ providers: [provider()], routes: [route()], capabilities: ['quotes'] })
+  assert.equal(calls, 1)
+  assert.equal(checks[0].error.code, 'PERMISSION')
+  assert.equal(checks[0].status, 'denied')
+  assert.equal(partial, false)
 })
 
 test('检查请求按窗口节流, 结果不驻留内存', async () => {

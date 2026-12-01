@@ -26,12 +26,15 @@ async function query(capability, params, ctx) {
     if (e instanceof StockError) throw e
     throw new StockError('NETWORK', '无法连接行情来源', 502, { retryable: true })
   }
-  if (response.status === 429) {
-    const retry = response.headers.get('retry-after'), seconds = Number(retry)
-    const ms = retry && Number.isFinite(seconds) ? seconds * 1000 : retry ? Date.parse(retry) - ctx.now() : 60 * 1000
-    throw new StockError('RATE_LIMIT', '来源请求额度受限', 429, { retryable: true, retryAfterMs: Math.max(1000, ms || 60 * 1000) })
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {})
+    if (response.status === 429) {
+      const retry = response.headers.get('retry-after'), seconds = Number(retry)
+      const ms = retry && Number.isFinite(seconds) ? seconds * 1000 : retry ? Date.parse(retry) - ctx.now() : 60 * 1000
+      throw new StockError('RATE_LIMIT', '来源请求额度受限', 429, { retryable: true, retryAfterMs: Math.max(1000, ms || 60 * 1000) })
+    }
+    throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
   }
-  if (!response.ok) throw new StockError('NETWORK', '来源服务暂不可用', 502, { retryable: true })
   const body = await response.json().catch(bad)
   if (body?.code !== 0) {
     const code = body?.code === 40101 || /token.*(无效|过期|invalid)|认证/i.test(String(body?.msg)) ? 'AUTH' : body?.code === 2002 ? 'PERMISSION' : /频|limit/i.test(String(body?.msg)) ? 'RATE_LIMIT' : 'BAD_PAYLOAD'

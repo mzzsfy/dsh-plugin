@@ -196,6 +196,138 @@ test('只允许写本插件已声明的凭据引用', async () => {
   assert.equal(credentials.store.size, 0)
 })
 
+test('存量外部引用可供来源读取，不能经面板写入或清除', async t => {
+  const ref = 'FIXTURE_READONLY_TOKEN', seen = []
+  const credentials = fakeCredentials({ [ref]: 'from-store' })
+  const storageDomain = memoryStorage()
+  const source = { ...configured.providers[0], credentialRef: ref }
+  storageDomain.maps.control.set('root', { ...initialControl(), ...configured, providers: [source] })
+  const adapter = { ...fake, async quotes(_, ctx) { seen.push(ctx.credential()); return { items: [], errors: [] } } }
+  const app = await createApplication({ storageDomain, providers: [adapter], credentials, env: {} })
+  t.after(() => app.close())
+  const writes = []
+  credentials.set = credentials.unset = (...args) => { writes.push(args) }
+  for (const value of ['replacement', null]) await assert.rejects(app.credential({ ref, value }), { code: 'INVALID_REQUEST' })
+  assert.deepEqual(writes, [])
+  assert.equal(app.snapshot().providerStatus[0].credentialPresent, true)
+  await app.refresh({ securities: [{ id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519' }] })
+  assert.deepEqual(seen, ['from-store'])
+})
+
+const externalSource = { ...configured.providers[0], credentialRef: 'FIXTURE_SOURCE', proxyCredentialRef: 'FIXTURE_PROXY', proxy: 'https://proxy.invalid', endpoints: { quotes: 'https://quotes.invalid', catalog: 'https://catalog.invalid' } }
+const seeded = source => {
+  const storageDomain = memoryStorage()
+  storageDomain.maps.control.set('root', { ...initialControl(), ...configured, providers: [source] })
+  return storageDomain
+}
+
+for (const [label, patch] of Object.entries({
+  '新增外部引用': { credentialRef: 'FIXTURE_OTHER' },
+  '换实例': { id: 'other-id' },
+  '换适配器': { adapterId: 'other' },
+  '换槽位': { credentialRef: externalSource.proxyCredentialRef, proxyCredentialRef: externalSource.credentialRef },
+  '换端点': { endpoints: { quotes: 'https://other.invalid' } },
+  '换代理': { proxy: 'https://other.invalid' },
+  '仅代理凭据换出口': { credentialRef: null, proxy: 'https://other.invalid' },
+})) test(`存量外部凭据${label}时，检查与配置均拒绝，不解析凭据、不发请求`, async t => {
+  let reads = 0, probes = 0
+  const adapter = { ...fake, async probe(request) { probes++; return { status: 'ready', capability: request.capability } } }
+  const other = { ...adapter, descriptor: { ...adapter.descriptor, adapterId: 'other' } }
+  const credentials = { ...fakeCredentials(), async describe() { return { configured: true } }, async resolve() { reads++; return { value: 'fixture' } } }
+  const app = await createApplication({ storageDomain: seeded(externalSource), providers: [adapter, other], credentials, env: {} })
+  t.after(() => app.close())
+  reads = 0
+  const changed = { ...externalSource, ...patch }
+  const config = { providers: [changed], routes: [route(changed.id)] }
+  await assert.rejects(app.providerCheck({ ...config, capabilities: ['quotes'] }), { code: 'INVALID_CONFIGURATION' })
+  await assert.rejects(app.configuration({ ...operation(), payload: config }), { code: 'INVALID_CONFIGURATION' })
+  assert.equal(reads, 0)
+  assert.equal(probes, 0)
+  assert.equal(app.snapshot().routingRevision, 0)
+})
+
+test('外部凭据保留实例、槽位与出口时允许改额度，端点键的排列不影响检查与保存', async t => {
+  const seen = []
+  const adapter = { ...fake, async probe(request, ctx) { seen.push(ctx.credential()); return { status: 'ready', capability: request.capability } } }
+  const app = await createApplication({ storageDomain: seeded(externalSource), providers: [adapter], credentials: fakeCredentials({ FIXTURE_SOURCE: 'fixture', FIXTURE_PROXY: 'fixture-proxy' }), env: {} })
+  t.after(() => app.close())
+  const config = { ...configured, providers: [{ ...externalSource, endpoints: { catalog: externalSource.endpoints.catalog, quotes: externalSource.endpoints.quotes }, budget: { ...externalSource.budget, requestsPerMinute: 60 } }] }
+  const { checks } = await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  assert.equal(checks[0].status, 'ready', checks[0].error?.message)
+  assert.deepEqual(seen, ['fixture'])
+  assert.equal((await app.configuration({ ...operation(), payload: config })).revision, 1)
+})
+
+test('外部引用解析期间撤销绑定时，已进入的非分时探针也不向适配器交付凭据', { timeout: 2000 }, async t => {
+  const source = { ...configured.providers[0], credentialRef: 'FIXTURE_READONLY' }
+  const config = { ...configured, providers: [source] }
+  const reading = Promise.withResolvers(), pending = Promise.withResolvers()
+  const credentials = { ...fakeCredentials(), async describe() { return { configured: true } }, async resolve() { reading.resolve(); return pending.promise } }
+  let probes = 0
+  const adapter = { ...fake, async probe(request) { probes++; return { status: 'ready', capability: request.capability } } }
+  const app = await createApplication({ storageDomain: seeded(source), providers: [adapter], credentials, env: {} })
+  t.after(() => app.close())
+  const checking = app.providerCheck({ ...config, capabilities: ['quotes'] })
+  try {
+    await reading.promise
+    await app.configuration({ ...operation(), payload: { providers: [], routes: [] } })
+  } finally { pending.resolve({ value: 'fixture' }) }
+  const { checks } = await checking
+  assert.equal(checks[0].status, 'denied')
+  assert.equal(checks[0].error.code, 'INVALID_CONFIGURATION')
+  assert.equal(probes, 0)
+})
+
+test('清除覆盖层后的回执为 false，宿主环境层仍生效时快照为已就绪', async t => {
+  const credentials = fakeCredentials({ [REF]: 'stored-fixture' })
+  const fallback = { [REF]: 'ambient-fixture' }
+  credentials.describe = async ref => ({ configured: credentials.store.has(ref) || Boolean(fallback[ref]), writable: true })
+  const app = await createApplication({ storageDomain: seeded(configured.providers[0]), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  assert.deepEqual(await app.credential({ ref: REF, value: null }), { ref: REF, present: false })
+  assert.equal(credentials.store.has(REF), false)
+  assert.equal(app.snapshot().providerStatus[0].credentialPresent, true)
+})
+
+test('宿主已写入后存在性通知失败不改变写入结果', async t => {
+  let unhealthy = false
+  const credentials = fakeCredentials()
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {}, publish() { if (unhealthy) throw Error('fixture-publish-error') } })
+  t.after(() => app.close())
+  await app.configuration({ ...operation(), payload: configured })
+  unhealthy = true
+  assert.deepEqual(await app.credential({ ref: REF, value: 'fixture' }), { ref: REF, present: true })
+  assert.equal(credentials.store.get(REF), 'fixture')
+})
+
+test('存在性探测只取宿主 describe 的 configured 标志，不读取完整值或回显预览', async t => {
+  let reads = 0
+  const credentials = { ...fakeCredentials(), resolve() { reads++; throw Error('unused') }, async describe() { return { configured: true, writable: false, masked: 'fixture-preview' } } }
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  await app.configuration({ ...operation(), payload: configured })
+  assert.equal(app.snapshot().providerStatus[0].credentialPresent, true)
+  assert.equal(reads, 0)
+  assert.equal(JSON.stringify(app.snapshot()).includes('fixture-preview'), false)
+})
+
+for (const method of ['set', 'unset', 'lookup']) test(`宿主 ${method} 失败时只抛安全错误，不保留错误的内容或附件`, async t => {
+  const secret = 'fixture-sensitive-message'
+  const fault = () => { throw Object.assign(new Error(secret), { code: secret, snapshot: { secret } }) }
+  const service = { ...fakeCredentials(), [method]: fault }
+  const credentials = method === 'lookup' ? fault : service
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
+  t.after(() => app.close())
+  await app.configuration({ ...operation(), payload: configured })
+  await assert.rejects(app.credential({ ref: REF, value: method === 'unset' ? null : 'fixture-value' }), error => {
+    assert.equal(error.code, method === 'lookup' ? 'NETWORK' : 'CREDENTIAL_OUTCOME_UNKNOWN')
+    assert.equal(error.status, method === 'lookup' ? 502 : 503)
+    assert.equal(error.cause, undefined)
+    assert.equal(`${error.message} ${JSON.stringify(error)}`.includes(secret), false)
+    return true
+  })
+})
+
 test('宿主没有凭据服务时写密钥报不支持而不是静默丢弃', async () => {
   const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: {}, now: () => 1000 })
   await app.configuration({ ...operation(), payload: configured })

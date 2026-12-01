@@ -11,12 +11,12 @@ import * as logic from '../src/logic.mjs'
 const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const CLIENT_ID = '@mzzsfy/dsh-settings-nav-icons'
 
-const SELECTOR_CELL = 'button.VOzbGW_navCell'
+const SELECTOR_ICON_SLOT = '[data-slot="settings.section.icon"]'
 const SELECTOR_AV = '[class$="_av"]'
-const SELECTOR_ALL = SELECTOR_CELL + ',' + SELECTOR_AV
 const SELECTOR_MARKED = '[data-navic]'
-const SELECTOR_LABEL = '.VOzbGW_navLabel'
-const NAVLIST_SCROLL_CSS = '@media (min-width:768px){.VOzbGW_navList{flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin}}'
+const SELECTOR_LIST_MARK = '[data-navic-list]'
+const ATTR_LIST = 'data-navic-list'
+const NAVLIST_SCROLL_CSS = '@media (min-width:768px){[data-navic-list]{flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin}}'
 
 function fakeRaf() {
   const pending = new Map()
@@ -53,10 +53,19 @@ function makeOfficialSvg({ gear = 'legacy' } = {}) {
   return svg
 }
 
-// 导航单元格桩:官方 svg 恒为首个;内容改写制下不再产生注入节点,
-// remove 语义仅服务于 0.1.x 升级残留清理路径
-function makeCell(label, { gear = 'legacy', navic = '' } = {}) {
-  const cell = { dataset: {}, injectedCount: 0, svgs: [] }
+// 导航格子结构桩(与宿主 JSX 同形):button 内两个子节点 = 图标槽 + label 文本;
+// 图标槽含渲染器输出的 data-slot 锚点,格子定位只经该锚点,不碰任何类名。
+// 内容改写制下不产生注入节点,remove 语义仅服务于 0.1.x 升级残留清理路径。
+function makeList() {
+  const list = { attrs: {} }
+  list.setAttribute = (name, value) => { list.attrs[name] = value }
+  list.hasAttribute = (name) => Object.hasOwn(list.attrs, name)
+  list.removeAttribute = (name) => { delete list.attrs[name] }
+  return list
+}
+
+function makeCell(label, { gear = 'legacy', navic = '', list = makeList() } = {}) {
+  const cell = { dataset: {}, injectedCount: 0, svgs: [], lastElementChild: { textContent: label }, parentElement: list }
   const official = makeOfficialSvg({ gear })
   if (navic) official.dataset.navic = navic
   official.remove = () => {
@@ -79,9 +88,10 @@ function makeCell(label, { gear = 'legacy', navic = '' } = {}) {
   }
   cell.official = official
   cell.svgs.push(official)
+  cell.iconAnchor = { closest: (sel) => (sel === 'button' ? cell : null) }
   cell.matches = (sel) => sel !== SELECTOR_AV
-  cell.closest = (sel) => (sel === SELECTOR_CELL ? cell : null)
-  cell.querySelector = (sel) => (sel === SELECTOR_LABEL ? { textContent: label } : null)
+  cell.closest = (sel) => (sel === 'button' ? cell : null)
+  cell.querySelector = (sel) => (sel === SELECTOR_ICON_SLOT ? cell.iconAnchor : null)
   cell.querySelectorAll = (sel) => {
     if (sel === 'svg') return cell.svgs
     if (sel === '[data-navic="1"]') return cell.svgs.filter((s) => s !== official && s.dataset.navic === '1')
@@ -193,10 +203,18 @@ function fakeDocument() {
       for (const fn of [...(doc.listeners[type] ?? [])]) fn(event)
     },
     querySelectorAll(sel) {
-      if (sel === SELECTOR_ALL) return [...doc.cells, ...doc.avatars]
-      if (sel === SELECTOR_CELL) return doc.cells
+      if (sel === SELECTOR_ICON_SLOT) return doc.cells.map((cell) => cell.iconAnchor)
       if (sel === SELECTOR_AV) return doc.avatars
       if (sel === SELECTOR_MARKED) return doc.marked
+      // 列表标记查询服务于 stop 清理:从已登记格子反推父容器
+      if (sel === SELECTOR_LIST_MARK) {
+        const lists = []
+        for (const cell of doc.cells) {
+          const list = cell.parentElement
+          if (list !== undefined && list.hasAttribute(ATTR_LIST) && lists.indexOf(list) < 0) lists.push(list)
+        }
+        return lists
+      }
       return []
     },
   }
@@ -832,7 +850,7 @@ test('replacePass:语言切换 label 变化按新 label 重写', () => {
   try {
     raf.flush()
     assert.equal(cell.official.dataset.navic, '插件市场')
-    cell.querySelector = (sel) => (sel === SELECTOR_LABEL ? { textContent: 'General' } : null)
+    cell.lastElementChild.textContent = 'General'
     win.__navicIcons.register({ 触发二扫: 'bell' })
     raf.flush()
     assert.equal(cell.official.dataset.navic, 'General', '按新 label 重写')
@@ -907,7 +925,8 @@ test('replacePass 逐项异常隔离:单项失败不中断其余', () => {
   const { win, doc, raf, warns } = loadClient()
   const unload = boot(win.__loaded, doc)
   try {
-    const bad = { dataset: {}, matches: () => false, querySelector() { throw new Error('宿主 DOM 异常') } }
+    const bad = makeCell('坏格')
+    bad.querySelectorAll = () => { throw new Error('宿主 DOM 异常') }
     const good = makeCell('插件市场')
     doc.cells.push(bad, good)
     win.__navicIcons.register({ 触发: 'bell' })
@@ -925,7 +944,11 @@ test('onMutations 过滤:元素级变更唤醒,文本节点与域外文本不唤
   raf.flush() // 排空启动期自声明的重贴,断言只看本次变更的增量
   try {
     const observer = observers[observers.length - 1]
-    const inCellText = { parentElement: { closest(sel) { return sel.includes('navCell') ? {} : null } } }
+    // 格内 label 文本:最近 button 祖先命中图标槽锚点;其它 button 不算导航格
+    const navCell = makeCell('插件市场')
+    const inCellText = { parentElement: { closest(sel) { return sel === 'button' ? navCell : null } } }
+    const otherButton = { querySelector() { return null } }
+    const otherText = { parentElement: { closest(sel) { return sel === 'button' ? otherButton : null } } }
     const outText = { parentElement: { closest() { return null } } }
     const rowText = { parentElement: { closest(sel) { return sel.includes('_row1') ? {} : null } } }
     const avStyle = { matches(sel) { return sel === '[class$="_av"]' } }
@@ -937,6 +960,8 @@ test('onMutations 过滤:元素级变更唤醒,文本节点与域外文本不唤
     raf.flush()
     observer.cb([{ type: 'characterData', target: outText }])
     assert.equal(raf.size(), 0, '域外文本变更不唤醒')
+    observer.cb([{ type: 'characterData', target: otherText }])
+    assert.equal(raf.size(), 0, '非导航格 button 内文本变更不唤醒')
     observer.cb([{ type: 'characterData', target: inCellText }])
     assert.equal(raf.size(), 1, 'label 域内文本变更(语言切换)唤醒')
     raf.flush()
@@ -964,8 +989,8 @@ test('语言切换端到端:characterData 域内变更经回调触发重贴', ()
     raf.flush()
     assert.equal(cell.official.dataset.navic, '插件市场')
     // 语言切换:label 文本原地改写(characterData 通道)
-    cell.querySelector = (sel) => (sel === SELECTOR_LABEL ? { textContent: 'General' } : null)
-    const labelParent = { closest(sel) { return sel.includes('navCell') ? cell : null } }
+    cell.lastElementChild.textContent = 'General'
+    const labelParent = { closest(sel) { return sel === 'button' ? cell : null } }
     observers[observers.length - 1].cb([{ type: 'characterData', target: { parentElement: labelParent } }])
     raf.flush()
     assert.equal(cell.official.dataset.navic, 'General', '穿真实唤醒通道完成重写')
@@ -1005,4 +1030,72 @@ test('生产者样板契约:全包注册走 __navicIcons/__navicIconQueue', () =
   }
   assert.ok(checked >= 1, 'monorepo 布局下至少应发现声明生产者(含本包自画像),实际发现 ' + checked + ' 个')
   assert.ok(glyphs >= 10, '生产者 glyph 名应可解析,实际解析 ' + glyphs + ' 个')
+})
+
+// 构建哈希回归门:桌面版(Electron)把同一设置弹窗模块编出另一套 CSS Modules
+// 前缀(报告者实测 AnXs9G_navCell/navLabel/navList),任何写死前缀在另一端必然失配。
+// 格子只经渲染器的 settings.section.icon slot 锚点定位,label 取格子 label 子节点。
+test('选择器与构建哈希无关:源码无哈希字面量,slot 锚点驱动改写并标记滚动容器', () => {
+  const src = readFileSync(join(PKG_ROOT, 'src', 'client.js'), 'utf8')
+  assert.ok(!src.includes('VOzbGW'), 'client.js 不得回退到 Web 构建哈希前缀')
+  assert.ok(!/_[A-Za-z0-9]{6}_nav(?:Cell|Label|List|Icon)/.test(src), 'client.js 不得写死任何构建的哈希类名')
+  const list = makeList()
+  const general = makeCell('通用设置', { list })
+  const market = makeCell('插件市场', { list })
+  const { win, doc, raf } = loadClient()
+  doc.cells.push(general, market)
+  const unload = boot(win.__loaded, doc)
+  try {
+    raf.flush()
+    assert.equal(general.official.dataset.navic, '通用设置', '桌面版前缀格照常改写')
+    assert.equal(market.official.dataset.navic, '插件市场', '同一列表的第二个格同样改写')
+    assert.equal(list.hasAttribute(ATTR_LIST), true, '滚动标记落在图标格的父元素(宿主 navList)')
+    assert.equal(list.attrs[ATTR_LIST], '', '标记无值,宿主属性不会被伪造')
+    assert.equal(doc.createdStyles.length, 1, '样式恰一份')
+    assert.equal(doc.createdStyles[0].textContent, NAVLIST_SCROLL_CSS)
+  } finally {
+    unload()
+  }
+  assert.equal(list.hasAttribute(ATTR_LIST), false, '卸载移除插件自有列表标记')
+})
+
+// 逆向保护:导航格内官方非齿轮图标不接管,齿轮判据不因锚点变稳而放宽。
+// 非导航 button(含齿轮 svg)的真实 DOM 逆向覆盖见 scroll-style.test.mjs。
+test('逆向保护:导航格内官方非齿轮图标不误改写', () => {
+  const navNonGear = makeCell('模型', { gear: 'none' })
+  const { win, doc, raf } = loadClient()
+  doc.cells.push(navNonGear)
+  const unload = boot(win.__loaded, doc)
+  try {
+    raf.flush()
+    win.__navicIcons.register({ 触发二扫: 'bell' })
+    raf.flush()
+    assert.equal(navNonGear.official.dataset.navic, '', '导航格内官方非齿轮图标不接管')
+    assert.equal(navNonGear.official.innerHTML, '', '非齿轮内容未动')
+  } finally {
+    unload()
+  }
+})
+
+// 长列表滚动补偿契约:CSS 选择器只能来自插件自有标记(含宽屏门控,窄屏交还宿主的
+// 横向导航),标记只落一次且覆盖整张列表;真实浏览器里的计算样式断言见
+// scroll-style.test.mjs。
+test('滚动补偿:样式只匹配插件自有标记,宽屏门控与标记覆盖契约', () => {
+  const match = /^@media \(min-width:768px\)\{(\[[^\]]+\])\{([^}]*)\}\}$/.exec(NAVLIST_SCROLL_CSS)
+  assert.ok(match !== null, '样式常量形如 @media 宽屏门控 + 单条标记规则')
+  assert.equal(match[1], '[' + ATTR_LIST + ']', '选择器 = 插件自有属性')
+  assert.equal(match[2], 'flex:1 1 0;min-height:0;overflow-y:auto;scrollbar-width:thin')
+  const list = makeList()
+  const cells = Array.from({ length: 12 }, (_, i) => makeCell('分区' + i, { list }))
+  const { win, doc, raf } = loadClient()
+  doc.cells.push(...cells)
+  const unload = boot(win.__loaded, doc)
+  try {
+    raf.flush()
+    assert.equal(cells.filter((cell) => cell.official.dataset.navic !== '').length, 12, '长列表逐格改写')
+    assert.deepEqual(Object.keys(list.attrs), [ATTR_LIST], '列表只加插件自有标记')
+    assert.equal(doc.createdStyles[0].textContent, NAVLIST_SCROLL_CSS, '样式文本由同一常量驱动')
+  } finally {
+    unload()
+  }
 })
