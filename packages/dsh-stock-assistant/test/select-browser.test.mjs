@@ -17,6 +17,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = browsersRoot
 }
 const { chromium } = await import('playwright')
+const { browserEnv } = await import('./browser-env.mjs')
 
 // 自绘下拉的验收: 原生 select 的菜单进不了 DOM, 自动化点不到; 这里用真实浏览器点开菜单并选值,
 // 把「打开→选择→写盘」整条链路跑通。夹具是内存 app + 真 React 客户端, 不碰生产宿主。
@@ -49,10 +50,8 @@ before(async () => {
     channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome',
     viewport: { width: 1280, height: 900 },
     locale: 'zh-CN',
-    // branded Chrome 按 HOME/USERPROFILE 判定数据目录形态, 聚合器重定向后
-    // 显式 user-data-dir 也会被误判为默认目录而拒绝 DevTools; 还原真实值,
-    // 插件数据隔离由 DSH_HOME 承担, 不依赖这两个变量
-    env: { ...process.env, ...(process.env.DSH_REAL_HOME ? { HOME: process.env.DSH_REAL_HOME, USERPROFILE: process.env.DSH_REAL_HOME } : {}) },
+    // 聚合器重定向用户目录后 branded Chrome 拒绝 DevTools; 还原规则见 browser-env.mjs
+    env: browserEnv(),
   })
   page = context.pages()[0]
   errors = []
@@ -448,7 +447,10 @@ test('自选行情列保持间距，窄面板将次要指标放到下一行', as
 
 test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t => {
   const url = page.url()
-  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome' })
+  const browser = await chromium.launch({
+    channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome',
+    env: browserEnv(),
+  })
   t.after(() => browser.close())
   const tab = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'zh-CN' })
   await tab.clock.install()
