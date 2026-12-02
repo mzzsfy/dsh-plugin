@@ -4160,7 +4160,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-card-cost{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 .ud-card-value-row{display:flex;align-items:baseline;gap:6px;min-width:0}
 .ud-card-value-row>.ud-card-value{flex:1 1 auto;min-width:0}
-.ud-card-side{flex:none;font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.ud-card-side{flex:none;font-size:11px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .ud-card-icon{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
 .ud-card-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .ud-card-value{font-size:${FIT_MAX_SIZE}px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
