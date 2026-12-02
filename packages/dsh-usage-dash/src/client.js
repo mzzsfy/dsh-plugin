@@ -754,8 +754,8 @@ const MESSAGES_ZH = {
   tokens: 'Tokens 用量',
   tokensHint: '服务商总口径:未缓存输入 + 输出 + 缓存命中 token',
   sessions: '会话数量',
-  sessionsHint: '时间窗口内产生过用量的真实会话数,不含子 agent 会话;同一窗口内的子 agent 派生会话另列在数值右侧,其用量已计入上方总量',
-  subagentCount: '子代理',
+  sessionsHint: '时间窗口内产生过用量的真实会话数,不含子智能体会话;同一窗口内的子智能体派生会话另列在数值右侧,其用量已计入上方总量',
+  subagentCount: '子智能体',
   requests: '请求数量',
   activeDays: '活跃天数',
   cacheRate: '平均缓存命中率',
@@ -1134,7 +1134,7 @@ const MESSAGES_EN = {
   tokensHint: 'Provider total: uncached input + output + cache-read tokens',
   sessions: 'Sessions',
   sessionsHint: 'Distinct real sessions with usage in the range; subagent sessions excluded. Subagent sessions in the same range are listed beside the value, their usage is already counted in the totals above',
-  subagentCount: 'Subagents',
+  subagentCount: 'subagents',
   requests: 'Requests',
   activeDays: 'Active days',
   cacheRate: 'Avg cache-hit rate',
@@ -4160,7 +4160,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-card-cost{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 .ud-card-value-row{display:flex;align-items:baseline;gap:6px;min-width:0}
 .ud-card-value-row>.ud-card-value{flex:1 1 auto;min-width:0}
-.ud-card-side{flex:none;font-size:11px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.ud-card-side{flex:none;font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .ud-card-icon{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
 .ud-card-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .ud-card-value{font-size:${FIT_MAX_SIZE}px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
@@ -4679,7 +4679,7 @@ ${HUD_CSS}
           h('div', { key: 'value', className: 'ud-card-value-row' },
             h(FitText, null, String(stats.sessions ?? 0)),
             subagents > 0
-              ? h('span', { key: 'subagents', className: 'ud-card-side' }, `${t('subagentCount')} ${formatTokens(subagents)}`)
+              ? h('span', { key: 'subagents', className: 'ud-card-side' }, `${formatTokens(subagents)} ${t('subagentCount')}`)
               : null)),
         h(Card, { key: 'requests', icon: ICONS.requests, label: t('requests') },
           h(FitText, null, String(stats.requests))),
