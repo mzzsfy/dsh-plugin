@@ -155,6 +155,22 @@ window.__ModuleLoader__.load({
       if (!alive.length) return route
       return { ...route, primaryInstanceId: alive[0], fallbackInstanceIds: alive.slice(1), failoverMode: alive.length > 1 ? route.failoverMode : 'off' }
     })
+    // 检查按能力逐批: 一次只探一个能力, 进度可读, 每批目标数也留在单次请求预算之内。
+    // 覆盖 schemas.CAPABILITIES 全集; 分时是独立能力, 不能因为"单源剪不掉"就跳过体检
+    const CHECK_CAPABILITIES = ['quotes', 'kline', 'trend', 'catalog', 'search', 'calendar']
+    // 进度与提示里的能力短名; 市场页的格子另有一套更长的「证券目录/远程搜索」标签
+    const CAPABILITY_LABELS = { quotes: '行情', kline: 'K线', trend: '分时', catalog: '目录', search: '搜索', calendar: '日历' }
+    // 检查结果按能力分组保留失败明细: 只报"8 项失败"无法定位是哪个市场、哪个来源、什么错误
+    const summarizeRecommendedCheck = (checks, at) => ({
+      at, total: checks.length, ready: checks.filter(check => check.status === 'ready').length,
+      groups: CHECK_CAPABILITIES.flatMap(capability => {
+        const list = checks.filter(check => check.capability === capability)
+        if (!list.length) return []
+        const count = status => list.filter(check => check.status === status).length
+        return [{ capability, total: list.length, ready: count('ready'), denied: count('denied'),
+          failures: list.filter(check => check.status !== 'ready').map(check => ({ market: check.market, providerInstanceId: check.providerInstanceId, status: check.status, error: check.error || null })) }]
+      }),
+    })
     const BROWSE_MARKETS = { XSHG: '沪 A', XSHE: '深 A', XHKG: '港股', XNAS: '纳斯达克', XNYS: '纽交所', XJPX: '日本', XKRX: '韩国', XLON: '英国' }
     // 客户端请求的三种时限: 普通读写、探针、目录同步; 超时统一折算成用户可读且可退避的中文错误
     const REQUEST_TIMEOUT_MESSAGE = '请求超时，请重试'
@@ -186,7 +202,7 @@ window.__ModuleLoader__.load({
       const chartFlights = new Map(), chartCooldowns = new Map(), trends = new Map()
       // 表格滚动位置只用于重挂载后恢复, 不进响应式 state: 滚动每帧写 state 会把整面板重渲染一遍
       let scrollTop = 0, peekFlight = null, browseFlight = null
-      let state = { view: { view: 'list', query: '', selectedId: null, detailId: null, sort: 'manual', focusId: null, keyboardNavigating: false, frozenOrder: null, settingsDraft: null, alias: '', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, browseStale: false, browseProgress: null, notice: '', browsePeek: {} }, data: null, paused: false, error: '', errorCode: '', errorKey: '', dataError: '', busy: {}, candidates: [], composing: false, undo: null, peekQuotes: {} }
+      let state = { view: { view: 'list', query: '', selectedId: null, detailId: null, sort: 'manual', focusId: null, keyboardNavigating: false, frozenOrder: null, settingsDraft: null, recommendedCheck: null, alias: '', browseMarket: 'XSHG', browseRows: null, browseTotal: 0, browseOffset: 0, browseStale: false, browseProgress: null, notice: '', browsePeek: {} }, data: null, paused: false, error: '', errorCode: '', errorKey: '', dataError: '', busy: {}, candidates: [], composing: false, undo: null, peekQuotes: {} }
       function emit() { for (const fn of subscribers) fn() }
       function patch(next) { if (!disposed) { state = { ...state, ...next }; emit() } }
       // 操作错误按产生它的动作记账: 只有同名动作重试或用户关闭才清; 数据面快照刷新不清
@@ -919,35 +935,31 @@ window.__ModuleLoader__.load({
         // 一键K线路由: 已启用市场(verified 且 quotes 路由存在即视为启用)逐一生成 (market,'kline') 草稿;
         // 主源=该市场 quotes 主源(支持 kline 的备选优先), 备源=支持 kline 的其他启用实例;已存在 kline 路由的市场跳过。
         async commitConfiguration({ providers, routes, notice }) {
-          const labels = { quotes: '行情', kline: 'K线', trend: '分时', catalog: '目录', search: '搜索', calendar: '日历' }
           await action('configuration', async () => {
             const draft = state.view.settingsDraft || configurationDraft(state.data)
             assertDraftCurrent(draft)
-            const batches = [['quotes'], ['kline'], ['catalog', 'search']]
-            const denied = new Set(), untested = new Set(), skippedCaps = new Set()
+            const denied = new Set(), untested = new Set()
             // 主备共用同一目标探针。剪枝只删除或重排已知目标，无需重测。
-            for (const route of routes) {
-              if (!batches.flat().includes(route.capability)) skippedCaps.add(route.capability)
-              else for (const id of [route.primaryInstanceId, ...route.fallbackInstanceIds]) untested.add(`${id}:${route.capability}:${route.market}`)
-            }
+            // 每个能力单独一批: 分时同样要体检, 单批目标数也留在请求预算之内
+            const capabilities = CHECK_CAPABILITIES.filter(capability => routes.some(route => route.capability === capability))
+            for (const route of routes) for (const id of [route.primaryInstanceId, ...route.fallbackInstanceIds]) untested.add(`${id}:${route.capability}:${route.market}`)
             try {
-              for (const batch of batches) {
-                const capabilities = batch.filter(cap => routes.some(route => route.capability === cap))
-                if (!capabilities.length) continue
+              for (const [index, capability] of capabilities.entries()) {
                 assertDraftCurrent(draft)
-                patch({ checkProgress: `${capabilities.map(cap => labels[cap]).join('/')}：检查中…` })
-                const { checks } = await api('/provider-check', 'POST', { providers, routes, capabilities })
+                patch({ checkProgress: `${CAPABILITY_LABELS[capability]}：检查中…（${index + 1}/${capabilities.length}）` })
+                const { checks } = await api('/provider-check', 'POST', { providers, routes, capabilities: [capability] })
                 for (const check of checks) {
                   const key = `${check.providerInstanceId}:${check.capability}:${check.market}`
                   if (check.status === 'skipped' || !untested.delete(key)) continue
-                  if (check.status !== 'ready') denied.add(key)
+                  // 分时可能只有单源,一次探针失败就剪掉等于关掉分时;探测它但不据结果剪枝
+                  if (check.status !== 'ready' && check.capability !== 'trend') denied.add(key)
                 }
               }
               const configuration = { providers, routes: pruneDeniedTargets(routes, denied) }
               const result = await writeConfiguration(configuration, draft)
               if (Number.isInteger(result?.revision)) acceptConfiguration(result, draft, configuration, false)
               if (draft.epoch !== state.data?.serverEpoch) return
-              const details = [denied.size && `${denied.size} 项探针失败`, untested.size && `${untested.size} 项目标未测`, skippedCaps.size && `${[...skippedCaps].map(cap => labels[cap]).join('/')}未探测`].filter(Boolean)
+              const details = [denied.size && `${denied.size} 项探针失败`, untested.size && `${untested.size} 项目标未测`].filter(Boolean)
               updateView({ view: 'list', notice: details.length ? `${notice}（${details.join('；')}）` : notice })
               await loadPageSnapshot({ fresh: true })
             } finally { patch({ checkProgress: null }) }
@@ -960,11 +972,49 @@ window.__ModuleLoader__.load({
           if (routes.length === draft.routes.length) { updateView({ view: 'list', notice: '无需新增能力路由，本次未探测可用性。' }); return }
           await this.commitConfiguration({ providers: draft.providers, routes, notice: `已新增 ${routes.length - draft.routes.length} 项能力路由` })
         },
-        // 推荐配置: 内置免凭据源 + 八市场能力一次到位, 覆盖数据源与路由, 自选与显示偏好不动
+        // 推荐配置是内置默认矩阵: 应用只落库, 不探针也不剪枝。探针失败常是上游抖动,
+        // 拿它删路由等于替用户永久放弃市场; 真实可用性交给独立的「检查推荐配置」
         async applyRecommended() {
           const suggested = state.data?.suggested
           if (!suggested?.providers?.length) { patch({ error: '推荐配置不可用', errorCode: '', errorKey: 'configuration' }); return }
-          await this.commitConfiguration({ providers: suggested.providers, routes: suggested.routes, notice: '已保存推荐配置' })
+          await action('configuration', async () => {
+            const draft = state.view.settingsDraft || configurationDraft(state.data)
+            assertDraftCurrent(draft)
+            const configuration = { providers: suggested.providers, routes: suggested.routes }
+            const result = await writeConfiguration(configuration, draft)
+            if (Number.isInteger(result?.revision)) acceptConfiguration(result, draft, configuration, false)
+            if (draft.epoch !== state.data?.serverEpoch) return
+            const markets = new Set(suggested.routes.map(route => route.market)).size
+            // 应用完关掉设置页: 提示落在列表上, 用户不用自己找关闭按钮
+            updateView({ view: 'list', overlay: null, recommendedCheck: null, notice: `已应用推荐配置（${markets} 个市场 · ${suggested.routes.length} 条能力路由，未探测）；在「设置 → 检查推荐配置」验证上游真实可用性` })
+            await loadPageSnapshot({ fresh: true })
+          })
+        },
+        // 检查推荐配置: 对内置矩阵逐能力拉一次真实数据, 不写配置。
+        // 中途失败保留已完成的部分诊断(与服务端预算用完时的语义一致), 错误仍向上抛给横幅
+        async checkRecommended() {
+          const suggested = state.data?.suggested
+          if (!suggested?.providers?.length) { patch({ error: '推荐配置不可用', errorCode: '', errorKey: 'check' }); return }
+          await action('checkRecommended', async () => {
+            const capabilities = CHECK_CAPABILITIES.filter(capability => suggested.routes.some(route => route.capability === capability))
+            const checks = []
+            let failure = null
+            try {
+              for (const [index, capability] of capabilities.entries()) {
+                patch({ checkProgress: `检查推荐配置：${CAPABILITY_LABELS[capability]}（${index + 1}/${capabilities.length}）…` })
+                try {
+                  const { checks: batch } = await api('/provider-check', 'POST', { providers: suggested.providers, routes: suggested.routes, capabilities: [capability] })
+                  checks.push(...batch)
+                } catch (e) {
+                  if (e.cancelled) throw e
+                  failure = e
+                  break
+                }
+              }
+              if (checks.length) updateView({ recommendedCheck: summarizeRecommendedCheck(checks, Date.now()) })
+              if (failure) throw failure
+            } finally { patch({ checkProgress: null }) }
+          })
         },
         // kline 数据流: 详情视图触发;force=true 走 ?force=1 让服务端跳缓存读;结果入 state 供 KlineView 汇合灌入。
         // 复用同一份 state 前要看它有多旧: 只比 securityId|period 会让开着的页面拿昨天的分时当实时。
@@ -3338,7 +3388,7 @@ window.__ModuleLoader__.load({
           h('p', { className: 'ssb-muted' }, '目录、搜索、报价、日历、K线与分时可独立指定来源；未配置的能力不会隐式借用其他来源。展开任一市场可对单项能力做一次探测，结果只作参考，不阻塞保存。')),
         h('div', { className: 'ssb-toolbar' },
           h(Button, { primary: true, disabled: state.busy.configuration || !draft.routes.length, onClick: quiet(() => runtime.configuration(routesOnly)) }, '保存路由'),
-          h(Button, { disabled: state.busy.configuration || state.busy.check || !draft.routes.length, onClick: quiet(async () => {
+          h(Button, { disabled: state.busy.configuration || state.busy.check || state.busy.checkRecommended || !draft.routes.length, onClick: quiet(async () => {
             const capsUsed = [...new Set(draft.routes.map(r => r.capability))]
             const result = await runtime.check({ providers: draft.providers, routes: draft.routes, capabilities: capsUsed })
             const current = runtime.getSnapshot().view.settingsDraft
@@ -3363,11 +3413,26 @@ window.__ModuleLoader__.load({
       const controlRoutes = saved.routes || []
       const enabled = (saved.providers || []).filter(p => p.enabled).length
       const markets = new Set(controlRoutes.map(r => r.market)).size
-      const busyConfig = state.busy.configuration || state.busy.check
+      const busyConfig = state.busy.configuration || state.busy.check || state.busy.checkRecommended
+      // 检查结果只读展示: 失败项要能指到具体市场与来源, 不能只给一个数字
+      const checkResult = state.view.recommendedCheck
+      const checkFailures = checkResult ? checkResult.groups.flatMap(group => group.failures.map(failure => ({ ...failure, capability: group.capability }))) : []
+      const checkReport = checkResult ? h('div', { className: 'ssb-check-report', role: 'status', 'aria-live': 'polite' },
+        h('div', { className: 'ssb-check-head' },
+          h('strong', null, `推荐配置检查：${checkResult.ready}/${checkResult.total} 项就绪`),
+          h('span', { className: 'ssb-muted' }, `${timeText(checkResult.at)} · 内置推荐矩阵 · 只读，未修改配置`)),
+        h('div', { className: 'ssb-check-groups' }, ...checkResult.groups.map(group => h('span', { key: group.capability, className: `ssb-check-group${group.ready < group.total ? ' ssb-check-bad' : ''}` }, `${CAPABILITY_LABELS[group.capability]} ${group.ready}/${group.total}`))),
+        checkFailures.length
+          ? h('ul', { className: 'ssb-check-failures' }, ...checkFailures.map((failure, index) => h('li', { key: `${failure.capability}:${failure.market}:${failure.providerInstanceId}:${index}` }, `${CAPABILITY_LABELS[failure.capability]} · ${BROWSE_MARKETS[failure.market] ?? failure.market} · ${failure.providerInstanceId}：${failure.status === 'skipped' ? (failure.error?.message || '本次未测') : (failure.error?.message || failure.error?.code || '不可用')}`)))
+          : h('p', { className: 'ssb-muted' }, '全部目标通过。'))
+        : null
       return h('section', { className: 'ssb-settings' },
         h('div', { className: 'ssb-settings-head' },
           h('div', { className: 'ssb-settings-intro' }, h('h2', null, '设置'), h('p', { className: 'ssb-muted' }, `${enabled} 个数据源 · ${controlRoutes.length} 条能力路由 · ${markets} 个市场；凭据由宿主凭据服务保管（接口不全时回退环境变量），这里只保存引用名与数据路由`)),
-          h('div', { className: 'ssb-toolbar' }, h(Button, { primary: true, disabled: busyConfig, title: '写入内置免凭据数据源与八市场能力路由；有替代源时移除探测失败的来源，无替代源时保留路由；自选与显示偏好不受影响', onClick: quiet(() => runtime.applyRecommended()) }, state.checkProgress || (busyConfig ? '正在应用…' : '应用推荐配置')))),
+          h('div', { className: 'ssb-toolbar' },
+            h(Button, { primary: true, disabled: busyConfig, title: '直接写入内置免凭据数据源与八市场能力路由，不做探针、不剪枝；自选与显示偏好不受影响', onClick: quiet(() => runtime.applyRecommended()) }, state.busy.configuration ? '正在应用…' : '应用推荐配置'),
+            h(Button, { disabled: busyConfig, title: '对内置推荐配置逐能力拉一次真实数据（含分时），报告哪些市场与来源不可用；不写配置', onClick: quiet(() => runtime.checkRecommended()) }, state.busy.checkRecommended ? (state.checkProgress || '正在检查…') : '检查推荐配置'))),
+        checkReport,
         h('div', { className: 'ssb-tablist', role: 'tablist', 'aria-label': '设置分区' }, ...TABS.map(([key, label]) => h('button', { key, role: 'tab', 'aria-selected': tab === key, className: `ssb-tab${tab === key ? ' ssb-tab-on' : ''}`, onClick: () => change({ tab: key }, false) }, label))),
         conflict ? h('div', { className: 'ssb-banner ssb-error', role: 'alert' }, DRAFT_CONFLICT_MESSAGE, h(Button, { disabled: busyConfig, onClick: discard }, '放弃草稿')) : null,
         pane)
@@ -3570,6 +3635,13 @@ window.__ModuleLoader__.load({
 .ssb-dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:var(--ssb-ok); flex:0 0 auto; }.ssb-dot.ssb-dot-warn { background:var(--ssb-warn); }.ssb-dot.ssb-dot-danger { background:var(--ssb-danger); }.ssb-dot.ssb-dot-idle { background:var(--ssb-text-dim); }
 .ssb-facts { display:grid; grid-template-columns:1fr 1fr; gap:8px; border-top:1px solid var(--ssb-border); padding-top:16px; margin-top:16px; }.ssb-mark-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }.ssb-mark-row { display:grid; grid-template-columns:44px minmax(0,1fr) 72px auto; align-items:center; gap:8px; min-height:32px; border-bottom:1px solid var(--ssb-border); }.ssb-mark-row:last-child { border-bottom:0; }.ssb-mark-row .ssb-number { justify-self:end; }.ssb-mark-row .ssb-button { min-height:24px; padding:2px 8px; border-color:transparent; }.ssb-mark-row .ssb-button:hover { background:color-mix(in srgb, var(--ssb-danger) 10%, transparent); }.ssb-mark-kind { color:var(--ssb-text-sub); font-size:11px; }.ssb-mark-pct { justify-self:end; font-variant-numeric:tabular-nums; }.ssb-credential { display:grid; gap:8px; justify-items:start; }.ssb-credential .ssb-field { width:100%; }.ssb-credential-actions { display:flex; align-items:center; gap:8px; }.ssb-facts dt { color:var(--ssb-text-sub); }.ssb-facts dd { margin:0; text-align:right; overflow-wrap:anywhere; font-family:var(--ds-font-family-code); }.ssb-detail-forms { display:grid; gap:12px; border-top:1px solid var(--ssb-border); padding-top:16px; margin-top:16px; }.ssb-forms-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }.ssb-forms-head h3 { margin:0; font-size:12px; font-weight:600; color:var(--ssb-text-sub); }.ssb-forms-actions { margin:0; }.ssb-forms-body { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px 32px; align-items:start; }.ssb-form-block { display:grid; gap:8px; align-content:start; min-width:0; max-width:480px; }.ssb-form-block h4 { margin:0; font-size:11px; font-weight:400; color:var(--ssb-text-dim); }.ssb-inline-form { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }.ssb-inline-field { display:flex; align-items:center; gap:8px; min-width:0; }.ssb-field-label { flex:0 0 auto; color:var(--ssb-text-sub); font-size:12px; }.ssb-root .ssb-inline-form input { min-height:28px; padding:4px 8px; font-size:12px; }.ssb-input-num { width:112px; }.ssb-input-group,.ssb-input-alias { width:168px; }.ssb-form-hint { margin:0; color:var(--ssb-text-dim); font-size:11px; }.ssb-form-error { color:var(--ssb-text-sub); font-size:11px; }.ssb-seg { display:inline-flex; height:28px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); overflow:hidden; background:var(--ssb-bg); }.ssb-seg-opt { border:0; background:transparent; color:var(--ssb-text-sub); font:inherit; font-size:12px; padding:0 10px; cursor:pointer; transition:background .15s; }.ssb-seg-opt + .ssb-seg-opt { border-left:1px solid var(--ssb-border); }.ssb-seg-opt:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-seg-opt.ssb-seg-on { background:var(--ssb-accent-wash); color:var(--ssb-accent); font-weight:500; }
 .ssb-settings-head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; }.ssb-settings-intro { min-width:0; display:grid; gap:6px; }.ssb-settings-intro p { margin:0; }
+/* 推荐配置检查结果: 顶部一块, 失败逐条列出; 只读, 与应用配置的写入互不影响 */
+.ssb-check-report { margin:16px 0 0; padding:12px 16px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg-sub); }
+.ssb-check-head { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+.ssb-check-groups { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0 0; }
+.ssb-check-group { padding:1px 8px; border-radius:999px; background:var(--ssb-bg-muted); color:var(--ssb-text-sub); font-size:11px; line-height:18px; }
+.ssb-check-bad { color:var(--ssb-danger); background:color-mix(in srgb, var(--ssb-danger) 12%, transparent); }
+.ssb-check-failures { margin:8px 0 0; padding-left:18px; color:var(--ssb-text-sub); font-size:12px; line-height:20px; }
 .ssb-provider-head { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; flex-wrap:wrap; }.ssb-provider-adapter { flex:0 0 240px; }.ssb-provider-switches { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }.ssb-provider-desc { margin:8px 0 0; }.ssb-provider-advanced { margin-top:8px; }.ssb-provider-advanced > summary { cursor:pointer; }
 /* 摘要行: 数据源与市场默认收成一行, 点开才展开编辑区 */
 .ssb-provider, .ssb-market-row { border-bottom:1px solid var(--ssb-border); }
@@ -3707,7 +3779,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

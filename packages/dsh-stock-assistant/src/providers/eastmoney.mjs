@@ -46,8 +46,13 @@ function validateStatus(body) {
   if (Number(body.rc) !== 0) throw new StockError('NETWORK', '东财未能处理请求', 502, { retryable: true })
 }
 
-// 搜索仍收录 ETF。未提供 Classify 的来源沿用市场号及代码校验。
-const isSearchInstrument = row => row.Classify == null || row.Classify === '' || typeof row.Classify === 'string' && /^(?:[a-z]*stock|[a-z]*etf[a-z]*|[a-z]*fund)$/i.test(row.Classify.trim())
+// Classify 是按市场的类型串(AStock/HK/JPX/KRX/LSE 等), 非股票只有债券与基金是显式类型;
+// 英股债券的 Classify 同样是 LSE, 只能靠 SecurityTypeName 的中文类别排除。
+// 三板(NEEQ)共用深市市场号, 收进来会被当成深 A, 一并排除。
+const NON_EQUITY_CLASSIFY = /bond|fund|warrant|option|neeq|index/i
+const NON_EQUITY_TYPE = /债券|权证|票据|期权|三板|指数/
+// 搜索仍收录 ETF。未提供 Classify 的来源沿用市场号及代码校验, 此时中文类别不参与判断(历史契约要求保留这类行)。
+const isSearchInstrument = row => row.Classify == null || row.Classify === '' || typeof row.Classify === 'string' && !NON_EQUITY_CLASSIFY.test(row.Classify.trim()) && !NON_EQUITY_TYPE.test(String(row.SecurityTypeName ?? ''))
 function suggestRows(body) {
   const table = body.QuotationCodeTable
   if (table === null) return []

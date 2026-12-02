@@ -133,6 +133,40 @@ test('设置页空配置一键默认源填充草稿', async () => {
   assert.match(renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: runtimeStub, layout: {} })), /应用推荐配置/)
   assert.equal(updates.length, 0)
 })
+// 检查清单必须覆盖 schemas 的全部能力, 否则新能力会静默漏检
+test('检查能力清单与 schemas 的能力全集一致', async () => {
+  const { CAPABILITIES } = await import('../src/schemas.mjs')
+  const { plugin } = await loadClientWithReact()
+  const list = Array.from(plugin.__testing.CHECK_CAPABILITIES).sort().join(',')
+  assert.equal(list, [...CAPABILITIES].sort().join(','))
+})
+// 设置页两个独立入口: 应用只落库, 检查只读并列出失败明细
+test('D3 设置页应用与检查分离, 检查结果按能力列出失败市场与来源', async () => {
+  const { plugin } = await loadClientWithReact()
+  const page = (busy, recommendedCheck) => {
+    const state = {
+      view: { view: 'list', overlay: 'settings', query: '', selectedId: null, sort: 'manual', settingsDraft: null, recommendedCheck },
+      busy, candidates: [], composing: false, undo: null, error: '', errorCode: '',
+      data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [], items: {} }, preferences: {}, providers: [], routes: [] }, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, suggested: { providers: [{ id: 'em-default' }], routes: [] } },
+    }
+    const runtimeStub = { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {} }
+    return renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: runtimeStub, layout: {} }))
+  }
+  const html = page({}, { at: 1, total: 3, ready: 2, groups: [
+    { capability: 'quotes', total: 1, ready: 1, denied: 0, failures: [] },
+    { capability: 'catalog', total: 1, ready: 0, denied: 1, failures: [{ market: 'XHKG', providerInstanceId: 'em-default', status: 'denied', error: { code: 'NETWORK', message: '与行情来源的连接已断开' } }] },
+    { capability: 'trend', total: 1, ready: 1, denied: 0, failures: [] },
+  ] })
+  assert.match(html, /应用推荐配置/)
+  assert.match(html, /检查推荐配置/)
+  assert.match(html, /推荐配置检查：2\/3 项就绪/)
+  assert.match(html, /目录 · 港股 · em-default：与行情来源的连接已断开/)
+  assert.match(html, /分时 1\/1/)
+  assert.match(html, /只读，未修改配置/)
+  assert.doesNotMatch(page({}, null), /推荐配置检查：/, '没有检查结果时不渲染空面板')
+  const checking = page({ checkRecommended: true, check: true }, null)
+  assert.equal((checking.match(/<button[^>]*disabled/g) || []).length >= 2, true, '检查中两个入口都禁用')
+})
 // 设置页信息架构: 递进区块+实例卡描述+反代端点+最近请求+概览横幅
 test('设置页递进区块与实例可观测面渲染', async () => {
   const { plugin } = await loadClientWithReact()
