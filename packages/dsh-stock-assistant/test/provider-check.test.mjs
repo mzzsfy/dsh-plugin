@@ -144,30 +144,36 @@ test('保存配置时引用过期的检查标识也不拦人', async () => {
 
 test('到点会打断在途探针, 记未执行而不是不可用', { timeout: 10000 }, async () => {
   // 探针卡在上游时预算必须能截断它: 到点的探针是"没验过", 报不可用会让客户端把好路由剪掉。
-  // 顺序完全由测试构造: 截止定时器不自动触发(事件循环饥饿时 0ms 定时器可能迟到,
-  // armTimeout 的 8s 上游超时会反过来先赢), 测试确认探针在途后手动触发它 —— 触发即
-  // limiter.abort, 经 executor 的 untilAbort 立即打断挂起的探针, skipped 是唯一结果;
-  // 上游超时定时器同样挂在注入面且永不自动触发, 不与任何真实时钟赛跑
+  // 截止延时是截止时刻减当前时刻算出来的, 按精确毫秒匹配必然不稳: 真实时钟在探针计划与
+  // 凭据校验这段同步推导里推进一毫秒, 实参就从预算差值掉到差一毫秒, 注入的钩子漏匹配、
+  // 截止根本没挂上(探针已派发而 patched 为空的形态)。这里注入固定时钟让实参恒等于预算差值,
+  // 再按"超过上游超时预算"识别截止定时器; 触发时机由测试掌握, 不与任何真实时钟赛跑。
+  // 探针进入时截止必须已经挂载, 否则这段窗口里的上游响应不会被截止拦住
+  const clock = 1_000_000
   const patched = []
   let fireDeadline = null
+  let armedAtProbe = false
+  // 不测上游超时: 其余定时器一律不触发, 免得结束后还有 ref 定时器拖住事件循环;
+  // 0 延时的排队等待仍然推进, 否则探针发不出去
+  const idle = { ref: () => {}, unref: () => {} }
   const timers = {
     setTimeout: (fn, ms) => {
-      if (ms === 9000) { patched.push(ms); fireDeadline = fn; return { ref: () => {}, unref: () => {} } }
-      // 上游超时等其余定时器一律不自动触发: 本用例不测上游超时, 挂起即可, 免得
-      // 用例结束后仍有 ref 定时器拖住事件循环
-      return { ref: () => {}, unref: () => {} }
+      if (ms === 0) { setImmediate(fn); return idle }
+      if (ms <= UPSTREAM_TIMEOUT_MS) return idle
+      patched.push(ms); fireDeadline = fn; return idle
     },
     clearTimeout: () => {},
   }
   let probeArrived
   const probeEntered = new Promise(resolve => { probeArrived = resolve })
-  const adapter = probeAdapter('fake', { probe: () => { probeArrived(); return new Promise(() => {}) } })
-  const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], timers })
+  const adapter = probeAdapter('fake', { probe: () => { armedAtProbe = fireDeadline !== null; probeArrived(); return new Promise(() => {}) } })
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [adapter], timers, now: () => clock })
   const input = { providers: [instance('a', 'fake')], routes: [routeOf('r', 'a')], capabilities: ['quotes'] }
   // 预算 11 秒, 自查截止早 2 秒
   assert.equal(app.providerCheckTimeoutMs(input) - 2 * 1000, 9000)
   const pending = app.providerCheck(input)
   await probeEntered
+  assert.equal(armedAtProbe, true, '探针派发时截止定时器必须已经挂载')
   assert.deepEqual(patched, [9000], '确实命中截止定时器')
   fireDeadline()
   const checked = await pending
