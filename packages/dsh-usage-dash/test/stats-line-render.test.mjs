@@ -7,7 +7,8 @@ const usage = { uncachedInputTokens: 1000, cacheReadTokens: 4000, cacheWriteToke
 const on = { cachePrecision: true, tokenDetail: true, costDisplay: true, recentSpeed: true }
 const rules = [{ model: 'p/m', currency: '¥', price: { input: 2, cacheRead: 0, cacheWrite: 0, output: 0 }, conditions: [] }]
 const modelUsage = { hours: [{ time: new Date(2026, 2, 15, 10, 0).getTime(), model: 'p/m', ...usage }] }
-// 宿主 AssistantMessageNode 最小形态:timing 与 usage 是最近输出速度的唯一输入
+const streamedRequest = (outputTokens, speedDurationMs) => ({ rows: [{ usage: { outputTokens }, speedDurationMs }] })
+// 遗留节点用于验证投影不可用时没有速度回退。
 const stepNode = (outputTokens, decodeMs) => ({
   kind: 'assistant',
   time: decodeMs,
@@ -33,7 +34,7 @@ function render(options = {}) {
   const HintText = (props) => h('span', { className: props.className }, props.children)
   const component = new Function(...names, 'React', 'h', 'useState', 'useEffect', 'useLayoutEffect', 'useRef', 'statsLineState', 'defaultT', 'usePricing', 'useUsageDialogTarget', 'useSpeedDialogTarget', 'useSpeedCapsulePatch', 'createPortal', 'HintText', 'useChat', 'useMemo', 'useCallback', 'CostPopover', 'CostBreakdownBody', `return (${source})`)(...Object.values(core), React, h, useState, noop, noop, () => ({ current: null }), { get: () => prefs }, core.createTranslator(core.MESSAGES_ZH), () => ({ rules: pricing }), () => target, () => speedTarget, (ref, text) => { capture.text = text }, (content, container) => ({ type: 'portal', props: { container }, children: [content].flat(Infinity) }), HintText, (selector) => selector({ legacy: { nodes } }), (fn) => fn(), (fn) => fn, COST_POPOVER, COST_BODY)
   return component({
-    useProjection: (key) => (key === 'usageDashModelUsage' ? modelUsage : key === 'usageDashRecentSpeed' ? recentSpeed : value),
+    useProjection: (key) => (key === 'usageDashModelUsage' ? modelUsage : key === 'usageDashRecentRequests' ? recentSpeed : value),
     useChat: (selector) => selector({ legacy: { nodes } }),
     useSessions,
     sessionId,
@@ -158,7 +159,10 @@ test('Given 有缓存写入 When 渲染 Then 追加合计未命中量且两开�
 })
 
 test('Given 窗口内有可解码步骤 When 打开用时与速度弹窗 Then 追加最近输出速度行', () => {
-  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000), stepNode(300, 1000)] })
+  const tree = render({ speedTarget: {}, target: null, recentSpeed: { rows: [
+    { usage: { outputTokens: 500 }, speedDurationMs: 2000 },
+    { usage: { outputTokens: 300 }, speedDurationMs: 1000 },
+  ] } })
   const portals = nodes(tree).filter((n) => n.type === 'portal')
   assert.equal(portals.length, 1)
   // 800 tok / 3s,一位小数以上取整
@@ -168,41 +172,41 @@ test('Given 窗口内有可解码步骤 When 打开用时与速度弹窗 Then �
 })
 
 test('Given 只有最近输出速度开关开着 When 渲染 Then 弹窗出现该行且底栏不占位', () => {
-  const tree = render({ speedTarget: {}, prefs: { cachePrecision: false, tokenDetail: false, costDisplay: false, recentSpeed: true }, nodes: [stepNode(500, 2000)] })
+  const tree = render({ speedTarget: {}, prefs: { cachePrecision: false, tokenDetail: false, costDisplay: false, recentSpeed: true }, recentSpeed: streamedRequest(500, 2000) })
   assert.equal(inlineText(tree), '')
   assert.equal(nodes(tree).filter((n) => n.type === 'portal').length, 1)
   assert.match(text(tree), /最近输出速度250 tok\/s/)
 })
 
 test('Given 开关关闭、窗口无可用步骤或弹窗未打开 When 渲染 Then 不追加该行', () => {
-  assert.doesNotMatch(text(render({ speedTarget: {}, prefs: { ...on, recentSpeed: false }, nodes: [stepNode(500, 2000)] })), /最近输出速度/)
+  assert.doesNotMatch(text(render({ speedTarget: {}, prefs: { ...on, recentSpeed: false }, recentSpeed: streamedRequest(500, 2000) })), /最近输出速度/)
   const empty = render({ speedTarget: {}, prefs: { cachePrecision: false, tokenDetail: false, costDisplay: false }, nodes: [] })
   assert.equal(nodes(empty).filter((n) => n.type === 'portal').length, 0)
-  const closed = render({ speedTarget: null, nodes: [stepNode(500, 2000)] })
+  const closed = render({ speedTarget: null, recentSpeed: streamedRequest(500, 2000) })
   assert.doesNotMatch(text(closed), /最近输出速度/)
 })
 
 test('Given 英文环境 When 渲染最近输出速度 Then 文案随语言切换', () => {
-  const tree = render({ speedTarget: {}, lang: 'en', nodes: [stepNode(500, 2000)] })
+  const tree = render({ speedTarget: {}, lang: 'en', recentSpeed: streamedRequest(500, 2000) })
   assert.match(text(tree), /Recent output speed250 tok\/s/)
 })
 
-test('Given 替换默认速度开关 When 渲染 Then 胶囊补丁只接管开启且有读数的场景并带最近前缀', () => {
+test('Given 替换默认速度开关 When 渲染 Then 只在启用时接管胶囊，有样本读数或显示占位', () => {
   const onCapture = {}
-  render({ capture: onCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, nodes: [stepNode(500, 2000)] })
+  render({ capture: onCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, recentSpeed: streamedRequest(500, 2000) })
   assert.equal(onCapture.text, '最近250 tok/s')
   const enCapture = {}
-  render({ capture: enCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, nodes: [stepNode(500, 2000)], lang: 'en' })
+  render({ capture: enCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, recentSpeed: streamedRequest(500, 2000), lang: 'en' })
   assert.equal(enCapture.text, 'Recent 250 tok/s')
   const offCapture = {}
-  render({ capture: offCapture, prefs: { ...on, replaceSpeed: false }, speedTarget: {}, nodes: [stepNode(500, 2000)] })
+  render({ capture: offCapture, prefs: { ...on, replaceSpeed: false }, speedTarget: {}, recentSpeed: streamedRequest(500, 2000) })
   assert.equal(offCapture.text, null)
   const statsOffCapture = {}
-  render({ capture: statsOffCapture, prefs: { cachePrecision: false, tokenDetail: false, costDisplay: false, recentSpeed: false, replaceSpeed: true }, nodes: [stepNode(500, 2000)] })
+  render({ capture: statsOffCapture, prefs: { cachePrecision: false, tokenDetail: false, costDisplay: false, recentSpeed: false, replaceSpeed: true }, recentSpeed: streamedRequest(500, 2000) })
   assert.equal(statsOffCapture.text, null)
   const emptyCapture = {}
   render({ capture: emptyCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, nodes: [] })
-  assert.equal(emptyCapture.text, null)
+  assert.equal(emptyCapture.text, '最近速度 —')
 })
 
 test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关不渲染且父关一并复位', () => {
@@ -211,20 +215,22 @@ test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关�
   assert.match(CLIENT_BODY, /recentSpeed: false, replaceSpeed: false/)
 })
 
-test('Given 会话投影有读数 When 渲染 Then 优先于窗口节点估算', () => {
-  // 投影来自宿主 decode 配对,与官方同一份数据;窗口节点只是缺失时的兜底
-  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { tps: 104, steps: 2 } })
-  assert.match(text(tree), /最近输出速度104 tok\/s/)
+test('Given 明细窗口混有集中交付 When 查看最近速度 Then 正常流决定均速且提示覆盖率', () => {
+  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [
+    { usage: { outputTokens: 300 }, speedDurationMs: 3000 },
+    { usage: { outputTokens: 300 }, speedDurationMs: null },
+  ] } })
+  assert.match(text(tree), /最近输出速度100 tok\/s · 1\/2 条可测速/)
 })
 
-test('Given 投影无可读值 When 渲染 Then 回落窗口节点估算', () => {
-  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { tps: null, steps: 0 } })
-  assert.match(text(tree), /最近输出速度250 tok\/s/)
+test('Given 只有集中交付 When 查看最近速度 Then 显示占位和零覆盖率', () => {
+  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [{ usage: { outputTokens: 300 }, speedDurationMs: null }] } })
+  assert.match(text(tree), /最近输出速度— · 0\/1 条可测速/)
 })
 
-test('Given 投影带非数值 When 渲染 Then 视为无值回落估算', () => {
-  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { tps: '104', steps: 2 } })
-  assert.match(text(tree), /最近输出速度250 tok\/s/)
+test('Given 投影尚未就绪 When 查看最近速度 Then 不使用宿主节点估算', () => {
+  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)] })
+  assert.match(text(tree), /最近输出速度—$/)
 })
 
 // —— 费用条目点击展开:trigger 契约与开合状态机 ——

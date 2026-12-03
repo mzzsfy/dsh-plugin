@@ -7,6 +7,14 @@ import { z } from 'zod'
 import { assistantStreamFirstTokenTime, refOf } from './collector.js'
 
 export const RECENT_REQUESTS_STEPS = 10
+const MIN_SPEED_STREAM_MS = 1000 / 2
+
+const PACKED_OUTPUT_FIELDS = new Map([
+  ['text-chunks', 'texts'], ['reasoning-chunks', 'texts'], ['tool-call-chunks', 'args'],
+])
+const RAW_OUTPUT_FIELDS = new Map([
+  ['text-delta', 'text'], ['reasoning-delta', 'text'], ['tool-call-delta', 'argumentsDelta'],
+])
 
 const bucketSchema = z.object({
   uncachedInputTokens: z.number().nonnegative(),
@@ -20,10 +28,17 @@ const openSchema = z.object({
   step: z.number().int().nonnegative(),
   startTime: z.number().nonnegative(),
   firstTokenTime: z.number().nonnegative().nullable(),
-  attempts: z.number().int().nonnegative(),
+  failedAttempts: z.number().int().nonnegative(),
+  retryStarts: z.number().int().nonnegative(),
   model: z.string().nullable(),
   usage: bucketSchema.nullable(),
-}).strict().nullable()
+}).strict()
+const openWireSchema = openSchema.omit({ failedAttempts: true, retryStarts: true }).extend({
+  attempts: z.number().int().positive(),
+}).nullable()
+
+// 内置压缩重试只留下失败 attempt，普通重试还会发启动标记。
+const attemptCount = (open) => 1 + Math.max(open.failedAttempts, open.retryStarts)
 
 const rowSchema = z.object({
   turn: z.number().int().nonnegative(),
@@ -33,6 +48,7 @@ const rowSchema = z.object({
   completedAt: z.number().nonnegative(),
   ttftMs: z.number().nonnegative().nullable(),
   decodeMs: z.number().nonnegative().nullable(),
+  speedDurationMs: z.number().positive().nullable(),
   attempts: z.number().int().nonnegative(),
   model: z.string().nullable(),
   usage: bucketSchema.nullable(),
@@ -40,12 +56,12 @@ const rowSchema = z.object({
 
 const stateSchema = z.object({
   route: z.string().nullable(),
-  open: openSchema,
+  open: openSchema.nullable(),
   rows: z.array(rowSchema),
 }).strict()
 
 const wireSchema = z.object({
-  open: openSchema,
+  open: openWireSchema,
   rows: z.array(rowSchema),
 }).strict()
 
@@ -91,6 +107,43 @@ const durationOf = (left, right) => (Number.isFinite(left) && Number.isFinite(ri
   ? Math.max(0, right - left)
   : null)
 
+// 直接读取紧凑流的时间差分，避免展开完整分块。
+function speedDurationOf(stream, startedAt, completedAt) {
+  if (!Array.isArray(stream)) return null
+  let first = null
+  let last = startedAt
+  const observe = (fragment, time) => {
+    if (!Number.isSafeInteger(time) || time < last || time > completedAt) return false
+    if (typeof fragment === 'string' && fragment.length > 0) {
+      first ??= time
+      last = time
+    }
+    return true
+  }
+  for (const record of stream) {
+    if (record?.type === 'chunk') {
+      const field = RAW_OUTPUT_FIELDS.get(record.chunk?.type)
+      if (field && !observe(record.chunk[field], record.time)) return null
+      continue
+    }
+    const field = PACKED_OUTPUT_FIELDS.get(record?.type)
+    if (!field) continue
+    const fragments = record[field]
+    const gaps = record.dt
+    if (!Array.isArray(fragments) || !Array.isArray(gaps) || gaps.length !== fragments.length - 1) return null
+    let time = record.time0
+    for (const [index, fragment] of fragments.entries()) {
+      if (index > 0) {
+        const gap = gaps[index - 1]
+        if (!Number.isSafeInteger(gap) || gap < 0) return null
+        time += gap
+      }
+      if (!observe(fragment, time)) return null
+    }
+  }
+  return first !== null && last - first >= MIN_SPEED_STREAM_MS ? completedAt - first : null
+}
+
 const applyRecentRequestsEvent = (state, event) => {
   if (event.type === 'request/context') {
     const route = refOf(event.data) ?? state.route
@@ -107,7 +160,8 @@ const applyRecentRequestsEvent = (state, event) => {
         step,
         startTime: event.time,
         firstTokenTime: null,
-        attempts: 1,
+        failedAttempts: 0,
+        retryStarts: 0,
         model: state.route,
         usage: null,
       },
@@ -115,18 +169,20 @@ const applyRecentRequestsEvent = (state, event) => {
   }
   if (event.type === 'llm/retry-started') {
     if (!sameStep(state.open, event)) return state
-    return { ...state, open: { ...state.open, attempts: state.open.attempts + 1 } }
+    return { ...state, open: { ...state.open, retryStarts: state.open.retryStarts + 1 } }
   }
   if (event.type === 'assistant/attempt') {
     if (!sameStep(state.open, event)) return state
-    const first = assistantStreamFirstTokenTime(event.data?.stream)
-    if (state.open.firstTokenTime !== null || typeof first !== 'number') return state
-    return { ...state, open: { ...state.open, firstTokenTime: first } }
+    const firstTokenTime = state.open.firstTokenTime ?? assistantStreamFirstTokenTime(event.data?.stream) ?? null
+    return { ...state, open: { ...state.open, firstTokenTime, failedAttempts: state.open.failedAttempts + 1 } }
   }
   if (event.type === 'assistant/chunk') {
     if (!sameStep(state.open, event)) return state
     const usage = bucketsOf(usageOf(event))
     return usage === null ? state : { ...state, open: { ...state.open, usage } }
+  }
+  if (event.type === 'step/end' || (event.type === 'assistant/message' && event.data?.interrupted === true)) {
+    return sameStep(state.open, event) ? { ...state, open: null } : state
   }
   if (event.type === 'assistant/message') {
     const turn = event.data?.turn
@@ -142,6 +198,10 @@ const applyRecentRequestsEvent = (state, event) => {
     const usage = bucketsOf(usageOf(event))
     const model = refOf(event.data?.message?.source) ?? open?.model ?? previous?.model ?? state.route
     const startedAt = open?.startTime ?? previous?.startedAt
+    const attempts = open ? attemptCount(open) : previous.attempts
+    const speedDurationMs = attempts === 1 && usage?.outputTokens > 0
+      ? speedDurationOf(event.data.stream, startedAt, event.time)
+      : null
     const row = {
       turn,
       step,
@@ -150,7 +210,8 @@ const applyRecentRequestsEvent = (state, event) => {
       completedAt: event.time,
       ttftMs: first === null ? null : durationOf(startedAt, first),
       decodeMs: first === null ? null : durationOf(first, event.time),
-      attempts: open?.attempts ?? previous?.attempts ?? 1,
+      speedDurationMs,
+      attempts,
       model,
       usage,
     }
@@ -161,13 +222,17 @@ const applyRecentRequestsEvent = (state, event) => {
 
 export const recentRequestsProjectionDefinition = {
   key: 'usageDashRecentRequests',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema,
   init: () => ({ route: null, open: null, rows: [] }),
   apply: applyRecentRequestsEvent,
   wire: {
     viewSchema: wireSchema,
-    view: (state) => ({ open: state.open, rows: state.rows }),
+    view: ({ open, rows }) => {
+      if (open === null) return { open: null, rows }
+      const { failedAttempts, retryStarts, ...details } = open
+      return { open: { ...details, attempts: attemptCount(open) }, rows }
+    },
     summary: false,
   },
 }

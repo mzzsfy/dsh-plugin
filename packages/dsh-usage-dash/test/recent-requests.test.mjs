@@ -30,8 +30,7 @@ test('Given step 启动、首 token 与完成 When 折叠 Then 行内保留完�
   const state = run([
     ev('request/context', 900, { provider: 'deepseek', model: 'chat' }),
     start(),
-    attempt(3000, 0, 0, 2000),
-    message(7000, 0, 0),
+    message(7000, 0, 0, { stream: stream(2000) }),
   ])
   assert.equal(state.open, null)
   assert.equal(state.rows.length, 1)
@@ -47,6 +46,65 @@ test('Given step 启动、首 token 与完成 When 折叠 Then 行内保留完�
     cacheReadTokens: 20,
     cacheWriteTokens: 5,
   })
+})
+
+const textRun = (time0, dt, texts = ['a', 'b']) => ({ type: 'text-chunks', time0, dt, texts })
+const chunk = (time, value) => ({ type: 'chunk', time, chunk: value })
+const completed = (stream, extra = {}, preceding = []) => definition.wire.view(run([
+  start(1000),
+  ...preceding,
+  message(5000, 0, 0, { stream, usage: usage({ outputTokens: 300 }), ...extra }),
+])).rows[0]
+
+for (const [name, records, expected] of [
+  ['持续流式', [textRun(2000, [2900])], 3000],
+  ['间隔恰好到下限', [textRun(2000, [500])], 3000],
+  ['低于下限且结算较晚', [textRun(2000, [499])], null],
+  ['单块且结算较晚', [textRun(2000, [], ['whole response'])], null],
+  ['多块集中交付', [textRun(4850, [50])], null],
+  ['多个增量同毫秒到达', [textRun(2000, [0])], null],
+  ['空尾块和 usage/finish 不算输出', [textRun(2000, [2900], ['a', '']), chunk(4900, { type: 'usage' }), chunk(4950, { type: 'finish' })], null],
+  ['工具名不是参数增量', [{ type: 'tool-call-chunks', time0: 1500, name: 'tool', dt: [500], args: ['', '{}'] }], null],
+  ['仅推理流', [{ type: 'reasoning-chunks', time0: 2000, dt: [500], texts: ['a', 'b'] }], 3000],
+  ['仅实际工具参数流', [{ type: 'tool-call-chunks', time0: 2000, name: 'tool', dt: [500], args: ['{', '}'] }], 3000],
+  ['文本、推理与实际工具参数都可采样', [
+    { type: 'tool-call-chunks', time0: 1500, name: 'tool', dt: [500], args: ['', '{'] },
+    { type: 'reasoning-chunks', time0: 2500, dt: [], texts: ['reason'] },
+    chunk(2600, { type: 'text-delta', text: 'result' }),
+  ], 3000],
+  ['时戳缺失', [textRun(2000, [])], null],
+  ['时戳倒退', [textRun(2000, [-1]), textRun(2900, [], ['c'])], null],
+  ['时戳落在结算之后', [textRun(2000, [3500])], null],
+]) {
+  test(`Given ${name} When 消费完成事件 Then 投影只发布可测速的分母`, () => {
+    const row = completed(records)
+    assert.equal(row.speedDurationMs, expected)
+    assert.equal(row.usage.outputTokens, 300)
+  })
+}
+
+for (const [name, extra, preceding] of [
+  ['重试', {}, [ev('llm/retry-started', 1500, { turn: 0, step: 0 })]],
+  ['无有效输出用量', { usage: usage({ outputTokens: undefined }) }, []],
+  ['零输出用量', { usage: usage({ outputTokens: 0 }) }, []],
+]) {
+  test(`Given ${name} When 请求结算 Then 详情保留但没有速度样本`, () => {
+    const row = completed([textRun(2000, [2900])], extra, preceding)
+    assert.equal(row.decodeMs, 3000)
+    assert.equal(row.speedDurationMs, null)
+  })
+}
+
+test('Given 中断的流留下部分消息 When 步骤结束 Then 不占已完成窗口', () => {
+  const key = { turn: 0, step: 0 }
+  const events = [start(), message(5000, 0, 0, { interrupted: true, stream: [textRun(2000, [1000])] }), ev('step/end', 5001, key)]
+  assert.deepEqual(definition.wire.view(run(events)), { open: null, rows: [] })
+})
+
+test('Given 失败或取消且没有完成消息 When 步骤结束 Then 不残留生成行', () => {
+  const key = { turn: 0, step: 0 }
+  const events = [start(), attempt(1200, 0, 0, 1100), ev('step/end', 1201, key)]
+  assert.deepEqual(definition.wire.view(run(events)), { open: null, rows: [] })
 })
 
 test('Given 同一 step 重报 When 折叠 Then 原位替换而不重复计数', () => {
@@ -69,16 +127,14 @@ test('Given 超过窗口上限 When 折叠 Then 只保留最近 10 条', () => {
   assert.equal(state.rows[9].step, 11)
 })
 
-test('Given 重试 When 折叠 Then attempts 增加且首 token 不被后续 attempt 覆盖', () => {
-  const state = run([
-    start(),
-    attempt(2000, 0, 0, 1500),
-    ev('llm/retry-started', 2500, { turn: 0, step: 0 }),
-    attempt(3000, 0, 0, 2800),
-  ])
-  assert.equal(state.open.attempts, 2)
-  assert.equal(state.open.firstTokenTime, 1500)
-})
+for (const markers of [[], [ev('llm/retry-started', 2500, { turn: 0, step: 0 })]]) {
+  test(`Given 失败后重试${markers.length ? '且有' : '但无'}宿主重试标记 When 再次成功 Then 记录两次尝试且排除测速`, () => {
+    const row = completed([textRun(3000, [1500])], {}, [attempt(2000, 0, 0, 1500), ...markers])
+    assert.equal(row.attempts, 2)
+    assert.equal(row.firstTokenTime, 1500)
+    assert.equal(row.speedDurationMs, null)
+  })
+}
 
 test('Given 首 token 缺席 When 完成 Then 行仍保留 token,TTFT 与 decode 为空', () => {
   const state = run([start(), message(5000, 0, 0)])

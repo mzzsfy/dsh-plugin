@@ -827,7 +827,7 @@ const MESSAGES_ZH = {
   cachePrecision: '精确缓存命中率',
   cachePrecisionDesc: '将官方用量胶囊及弹窗中的命中率显示为两位小数。',
   recentSpeed: '最近输出速度',
-  recentSpeedDesc: '在官方「用时与速度」弹窗中追加最近 {n} 条回复消息的平均输出速度。',
+  recentSpeedDesc: '在「用时与速度」中显示最近 {n} 条已完成请求的流式均速和样本覆盖率。',
   recentTtft: '最近首 token 平均',
   requestDetails: '最近请求详情',
   requestDetailsDesc: '在官方用时弹窗中增加最近首 token 平均行与查看详情入口;关闭时不注入任何内容。',
@@ -913,6 +913,9 @@ const MESSAGES_ZH = {
   replaceSpeed: '替换默认速度',
   replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
   replaceSpeedReading: '最近{speed}',
+  replaceSpeedUnavailable: '最近速度 —',
+  requestSpeedCoverage: '{valid}/{total} 条可测速',
+  requestSpeedInsufficient: '流式样本不足',
   tokenDetail: '会话 Token 明细',
   tokenDetailDesc: '在官方 Token 用量弹窗末尾追加含缓存输入合计；存在缓存写入时追加未命中合计。',
   costDisplay: '费用显示',
@@ -1206,7 +1209,7 @@ const MESSAGES_EN = {
   cachePrecision: 'Precise cache-hit rate',
   cachePrecisionDesc: 'Show two decimals in the official usage pill and Token usage dialog.',
   recentSpeed: 'Recent output speed',
-  recentSpeedDesc: 'Append the average output speed of the latest {n} replies to the official time-and-speed dialog.',
+  recentSpeedDesc: 'Show streaming speed and sample coverage for the latest {n} completed requests in Time and speed.',
   recentTtft: 'Recent average TTFT',
   requestDetails: 'Recent request details',
   requestDetailsDesc: 'Add a recent average TTFT row and a details entry to the official time dialog; nothing is injected while off.',
@@ -1292,6 +1295,9 @@ const MESSAGES_EN = {
   replaceSpeed: 'Replace default speed',
   replaceSpeedDesc: 'Replace the average output speed on the official time pill with the recent output speed; off keeps the official reading.',
   replaceSpeedReading: 'Recent {speed}',
+  replaceSpeedUnavailable: 'Recent speed —',
+  requestSpeedCoverage: '{valid}/{total} measurable',
+  requestSpeedInsufficient: 'Insufficient streaming samples',
   tokenDetail: 'Session token detail',
   tokenDetailDesc: 'Append total input including cache to the official Token usage dialog; add total cache misses when cache writes exist.',
   costDisplay: 'Cost display',
@@ -2203,7 +2209,6 @@ const SPEED_DIALOG_SELECTOR = '[data-session-stats-details]'
 const SPEED_ROW_ATTRIBUTE = 'data-ud-speed-detail="recentSpeed"'
 const TEXT_NODE = 3
 // 会话投影键:宿主按会话推送,wire 只带加权读数与窗口步数
-const RECENT_SPEED_PROJECTION = 'usageDashRecentSpeed'
 const RECENT_REQUESTS_PROJECTION = 'usageDashRecentRequests'
 
 // 官方 billing 分母:三个互斥的 prompt 侧计费桶
@@ -2276,47 +2281,6 @@ function formatTokensPerSecond(tps) {
   const clamped = Math.max(0, tps)
   if (clamped >= TPS_INTEGER_THRESHOLD) return String(Math.round(clamped))
   return String(Math.round(clamped * NUMBER_ONE_DECIMAL) / NUMBER_ONE_DECIMAL)
-}
-
-// ===== 最近输出速度:当前窗口最近若干助手步骤的生成吞吐 =====
-// 单步耗时优先取 decode 口径(完成 - 首 token),与宿主 sessionStats 的 decode 定义一致;
-// 客户端节点实测常不记录首 token(流被服务端聚合),此时回退到端到端(完成 - 步骤启动)
-function stepSpanMs(timing) {
-  if (timing === undefined || timing === null) return null
-  const completed = timing.completedTime
-  if (!Number.isFinite(completed)) return null
-  const anchor = Number.isFinite(timing.firstTokenTime)
-    ? timing.firstTokenTime
-    : Number.isFinite(timing.stepStartTime) ? timing.stepStartTime : null
-  if (anchor === null) return null
-  return Math.max(0, completed - anchor)
-}
-
-// 单步读数:分子口径同宿主 usageOutputTokens(零输出合法,只添分母);timing 或 usage 缺失的步骤不出读数
-function stepSpeedReading(node) {
-  const outputTokens = node?.usage?.outputTokens
-  if (typeof outputTokens !== 'number' || !Number.isFinite(outputTokens) || outputTokens < 0) return null
-  const ms = stepSpanMs(node?.timing)
-  return ms === null ? null : { tokens: outputTokens, ms }
-}
-
-// 最近 limit 个可读数步骤的加权平均速度 = 总输出 token / 总 decode 秒;
-// 窗口节点按序排列,自尾向前取样;无读数(或时长合计为零)返回 null 供渲染层省略该行
-function recentSpeedOf(nodes, limit = RECENT_SPEED_STEPS) {
-  if (nodes === null || typeof nodes !== 'object' || !(limit > 0)) return null
-  const list = typeof nodes.values === 'function' ? [...nodes.values()] : typeof nodes[Symbol.iterator] === 'function' ? [...nodes] : null
-  if (list === null) return null
-  let tokens = 0
-  let decodeMs = 0
-  let taken = 0
-  for (let index = list.length - 1; index >= 0 && taken < limit; index -= 1) {
-    const reading = stepSpeedReading(list[index])
-    if (reading === null) continue
-    tokens += reading.tokens
-    decodeMs += reading.ms
-    taken += 1
-  }
-  return decodeMs > 0 ? tokens / (decodeMs / MS_PER_SECOND) : null
 }
 
 // 官方统计弹窗定位:胶囊展开且同名弹窗恰好一个时交付该弹窗,其余情况交 null;
@@ -2512,10 +2476,13 @@ function textNodesOf(element) {
 // text 为 null 时停止改写,卸载时只还原仍由本次改写持有的值
 function observeSpeedCapsule(anchor, document, Observer, text) {
   const changes = new Map()
-  const patch = (node, key, read, write) => {
+  const patch = (node, key, read, write, append = false) => {
     const before = read()
     if (typeof before !== 'string') return
-    const after = rewriteSpeedText(before, text)
+    const rewritten = rewriteSpeedText(before, text)
+    const after = append && text !== null && rewritten === before && !speedReadingApplied(before, text)
+      ? `${before} · ${text}`
+      : rewritten
     if (after === before) return
     let fields = changes.get(node)
     if (!fields) changes.set(node, fields = new Map())
@@ -2535,8 +2502,22 @@ function observeSpeedCapsule(anchor, document, Observer, text) {
     const pill = anchor?.closest('[data-slot="conversation.composer.dock"]')?.querySelector('[data-composer-stat="activity"]')
     // 紧凑模式只有不可展开的 span 胶囊,没有 aria-label 可同步
     const button = pill?.querySelector('button')
-    for (const node of textNodesOf(pill)) patch(node, 'text', () => node.nodeValue, (value) => { node.nodeValue = value })
-    if (button) patch(button, 'aria', () => button.getAttribute('aria-label'), (value) => button.setAttribute('aria-label', value))
+    const textNodes = textNodesOf(pill).filter((node) => node.nodeValue?.trim())
+    const originalText = (node) => changes.get(node)?.get('text')?.before ?? node.nodeValue
+    const originalSpeed = textNodes.filter((node) => SPEED_READING_PATTERN.test(originalText(node)))
+    const targetNodes = originalSpeed.length > 0 ? originalSpeed : textNodes.slice(-1)
+    for (const node of textNodes) {
+      const fields = changes.get(node)
+      const change = fields?.get('text')
+      if (change && !targetNodes.includes(node)) {
+        if (change.read() === change.after) change.write(change.before)
+        fields.delete('text')
+      }
+    }
+    for (const node of targetNodes) {
+      patch(node, 'text', () => node.nodeValue, (value) => { node.nodeValue = value }, originalSpeed.length === 0)
+    }
+    if (button) patch(button, 'aria', () => button.getAttribute('aria-label'), (value) => button.setAttribute('aria-label', value), textNodes.length > 0)
     observer.takeRecords()
   }
   const observer = new Observer(update)
@@ -2984,8 +2965,6 @@ const pricingBucketsOf = (usage) => ({
 const REQUEST_NUMBER_DECIMALS = 1
 const REQUEST_TTFT_SECONDS_SCALE = 10 ** REQUEST_NUMBER_DECIMALS
 const RECENT_TTFT_AVERAGE_STEPS = 10
-// 毫秒级事件时间下,短 decode 窗口会把单次吞吐放大到无意义量级;低于该窗口不作为速度样本
-const REQUEST_SPEED_MIN_DECODE_MS = MS_PER_SECOND / 10
 const REQUEST_TOKEN_KEYS = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
 
 function requestTotalTokens(row) {
@@ -2994,13 +2973,31 @@ function requestTotalTokens(row) {
   return REQUEST_TOKEN_KEYS.reduce((sum, key) => sum + toFiniteNumber(usage[key]), 0)
 }
 
+function requestSpeedText(value) {
+  return Number.isFinite(value) ? `${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER
+}
+
 function hasRequestSpeedSample(row) {
-  return Boolean(row?.usage) && Number.isFinite(row.decodeMs) && row.decodeMs >= REQUEST_SPEED_MIN_DECODE_MS
+  const tokens = row?.usage?.outputTokens
+  return Number.isFinite(tokens) && tokens > 0 && Number.isFinite(row.speedDurationMs) && row.speedDurationMs > 0
 }
 
 function requestDecodeSpeed(row) {
   if (!hasRequestSpeedSample(row)) return null
-  return toFiniteNumber(row.usage.outputTokens) / (row.decodeMs / MS_PER_SECOND)
+  return row.usage.outputTokens / (row.speedDurationMs / MS_PER_SECOND)
+}
+
+function summarizeRequestSpeed(rows) {
+  let sampleCount = 0
+  let outputTokens = 0
+  let durationMs = 0
+  for (const row of rows) {
+    if (!hasRequestSpeedSample(row)) continue
+    sampleCount += 1
+    outputTokens += row.usage.outputTokens
+    durationMs += row.speedDurationMs
+  }
+  return { speed: sampleCount > 0 ? outputTokens / (durationMs / MS_PER_SECOND) : null, sampleCount }
 }
 
 function requestCostOf(row, rules) {
@@ -3038,7 +3035,7 @@ function summarizeRequests(rows, rules) {
   let ttftCount = 0
   let outputTokens = 0
   let outputCount = 0
-  let decodeMs = 0
+  const requestSpeed = summarizeRequestSpeed(list)
   let tokenTotal = 0
   let tokenCount = 0
   let costTotal = 0
@@ -3048,10 +3045,9 @@ function summarizeRequests(rows, rules) {
       ttftTotal += row.ttftMs
       ttftCount += 1
     }
-    if (hasRequestSpeedSample(row)) {
-      outputTokens += toFiniteNumber(row.usage.outputTokens)
+    if (Number.isFinite(row?.usage?.outputTokens)) {
+      outputTokens += row.usage.outputTokens
       outputCount += 1
-      decodeMs += row.decodeMs
     }
     const total = requestTotalTokens(row)
     if (total !== null) {
@@ -3067,7 +3063,8 @@ function summarizeRequests(rows, rules) {
   return {
     count: list.length,
     ttftMs: ttftCount > 0 ? ttftTotal / ttftCount : null,
-    speed: decodeMs > 0 ? outputTokens / (decodeMs / MS_PER_SECOND) : null,
+    speed: requestSpeed.speed,
+    speedSampleCount: requestSpeed.sampleCount,
     outputTokens: outputCount > 0 ? outputTokens / outputCount : null,
     totalTokens: tokenCount > 0 ? tokenTotal / tokenCount : null,
     cost: pricedCount > 0 ? costTotal / pricedCount : null,
@@ -5461,7 +5458,6 @@ ${HUD_CSS}
     }
 
     const requestCostText = (value, currency, partial = false) => formatRequestCost(value, currency, partial)
-    const requestSpeedText = (value) => (Number.isFinite(value) ? `${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER)
     const requestDurationText = (value, t) => (Number.isFinite(value) ? formatDuration(value, t) : COST_PLACEHOLDER)
     const requestTokenText = (value) => (Number.isFinite(value) ? formatTokens(value) : COST_PLACEHOLDER)
 
@@ -5542,10 +5538,6 @@ ${HUD_CSS}
       const currentTotal = currentUsage ? currentUsage.uncachedInputTokens + currentUsage.outputTokens + currentUsage.cacheReadTokens + currentUsage.cacheWriteTokens : null
       const currentFirst = current?.firstTokenTime ?? null
       const currentTtft = currentFirst === null ? null : Math.max(0, currentFirst - current.startTime)
-      const currentDecode = currentFirst === null ? null : Math.max(0, now - currentFirst)
-      const currentSpeed = currentUsage && currentDecode !== null && currentDecode > 0
-        ? currentUsage.outputTokens / (currentDecode / MS_PER_SECOND)
-        : null
       const currentCost = currentUsage && current
         ? requestCostOf({
             startedAt: current.startTime,
@@ -5563,7 +5555,7 @@ ${HUD_CSS}
               h('span', { className: 'ud-request-live-note' }, t('requestElapsed', { duration: formatDuration(Math.max(0, now - current.startTime), t) }))),
             h('td', { className: 'ud-request-model', title: current.model ?? '' }, formatRequestRowModel(current.model)),
             h('td', { className: 'ud-request-number' }, requestDurationText(currentTtft, t)),
-            h('td', { className: 'ud-request-number' }, currentSpeed === null ? COST_PLACEHOLDER : `~${requestSpeedText(currentSpeed)}`),
+            h('td', { className: 'ud-request-number' }, COST_PLACEHOLDER),
             h('td', { className: 'ud-request-number' }, currentUsage ? `~${requestTokenText(currentUsage.outputTokens)}` : COST_PLACEHOLDER),
             h('td', { className: 'ud-request-number' }, currentTotal === null ? COST_PLACEHOLDER : `~${requestTokenText(currentTotal)}`),
             h('td', { className: 'ud-request-price' }, currentCost ? `~${requestCostText(currentCost.total, currency)}` : COST_PLACEHOLDER))
@@ -5630,6 +5622,7 @@ ${HUD_CSS}
                     requestDetailLine(t('requestCompletedAt'), formatClock(row.completedAt)),
                     requestDetailLine(t('requestFirstDelay'), requestDurationText(row.ttftMs, t)),
                     requestDetailLine(t('requestDecode'), requestDurationText(row.decodeMs, t)),
+                    ...(hasRequestSpeedSample(row) ? [] : [requestDetailLine(t('requestSpeed'), t('requestSpeedInsufficient'))]),
                   ], 'timing'),
                   requestDetailSection(t('requestCost'), priced ? [
                     requestDetailLine(t('requestCostInput'), requestCostText(bucketCostOf(cost.price, 'input', usage?.uncachedInputTokens), currency)),
@@ -5671,7 +5664,10 @@ ${HUD_CSS}
             h('span', { className: 'ud-request-metric-value' }, requestDurationText(summary.ttftMs, t))),
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestSpeed')),
-            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed))),
+            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed)),
+            h('span', { className: 'ud-request-metric-label' }, t('requestSpeedCoverage', {
+              valid: summary.speedSampleCount, total: summary.count,
+            }))),
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestMeanTokens')),
             h('span', { className: 'ud-request-metric-value' }, requestTokenText(summary.totalTokens))),
@@ -5993,16 +5989,13 @@ ${HUD_CSS}
         h('div', { className: 'ud-cost-foot' }, view.footnotes.map((line, index) => h('div', { key: `n${index}` }, line))))
     }
 
-    // 官方明细追加补充项，底栏保留费用。最近输出速度按会话投影订阅，
-    // 投影缺失（旧宿主或本会话未采集到读数）时回落窗口节点估算。
-    const StatsLineAppended = React.memo(function StatsLineAppended({ useProjection, useChat, useSessions, sessionId, t = defaultT }) {
+    // 最近输出速度与请求明细共用当前会话的投影。
+    const StatsLineAppended = React.memo(function StatsLineAppended({ useProjection, useSessions, sessionId, t = defaultT }) {
       if (typeof useProjection !== 'function') return null
       const usage = useProjection('tokenUsage')
       const modelUsage = useProjection(MODEL_USAGE_PROJECTION)
       // 会话投影由宿主按会话推送:几十个并行会话只有当前会话的更新会到这里
-      const recentSpeedView = useProjection(RECENT_SPEED_PROJECTION)
-      // 窗口节点订阅:宿主 dock 标准 props 恒提供 useChat,缺失时最近输出速度按无数据降级
-      const windowNodes = typeof useChat === 'function' ? useChat((state) => state?.legacy?.nodes) : null
+      const recentRequests = useProjection(RECENT_REQUESTS_PROJECTION)
       const [prefs, setPrefs] = useState(() => statsLineState.get())
       useEffect(() => statsLineState.subscribe(() => setPrefs(statsLineState.get())), [])
       const { rules: pricingRules } = usePricing()
@@ -6036,16 +6029,16 @@ ${HUD_CSS}
       const percent = prefs.cachePrecision && usage ? cacheHitPercentPrecise(usage) : null
       const target = useUsageDialogTarget(anchorRef, percent)
       const speedTarget = useSpeedDialogTarget(speedAnchorRef, prefs.recentSpeed)
-      // 弹窗关闭且不替换胶囊时无需取样,避免每渲染复制整个窗口节点数组
+      const recentRows = Array.isArray(recentRequests?.rows) ? recentRequests.rows : null
       const speedWanted = prefs.recentSpeed && (speedTarget !== null || prefs.replaceSpeed)
-      // 投影读数优先(与官方同一份 decode 配对),缺失才回落窗口节点估算
-      const projectedSpeed = typeof recentSpeedView?.tps === 'number' && Number.isFinite(recentSpeedView.tps)
-        ? recentSpeedView.tps
-        : null
-      const recentSpeed = speedWanted ? projectedSpeed ?? recentSpeedOf(windowNodes) : null
-      const recentSpeedReading = recentSpeed === null ? null : `${formatTokensPerSecond(recentSpeed)} tok/s`
-      const replacementSpeedText = recentSpeedReading === null ? null : t('replaceSpeedReading', { speed: recentSpeedReading })
-      useSpeedCapsulePatch(speedAnchorRef, prefs.replaceSpeed ? replacementSpeedText : null)
+      const recent = speedWanted && recentRows ? summarizeRequestSpeed(recentRows) : null
+      const recentSpeed = recent?.speed ?? null
+      const recentSpeedReading = requestSpeedText(recentSpeed)
+      const speedCoverage = recent ? t('requestSpeedCoverage', { valid: recent.sampleCount, total: recentRows.length }) : null
+      const replacementSpeedText = recentSpeed === null
+        ? t('replaceSpeedUnavailable')
+        : t('replaceSpeedReading', { speed: recentSpeedReading })
+      useSpeedCapsulePatch(speedAnchorRef, prefs.recentSpeed && prefs.replaceSpeed ? replacementSpeedText : null)
       useLayoutEffect(() => {
         const element = costRef.current
         const dock = anchorRef.current?.closest('[data-slot="conversation.composer.dock"]')?.parentElement
@@ -6074,10 +6067,11 @@ ${HUD_CSS}
               }, t('subagentUsageEntry', { n: subagentIds.length }))),
           ], target)
         : null
-      const speedDetails = speedTarget && createPortal && recentSpeedReading !== null
+      const speedDetails = prefs.recentSpeed && speedTarget && createPortal
         ? createPortal([
             h('dt', { key: 'speedLabel', 'data-ud-speed-detail': 'recentSpeed' }, t('recentSpeed')),
-            h('dd', { key: 'speedValue', 'data-ud-speed-detail': 'recentSpeed' }, recentSpeedReading),
+            h('dd', { key: 'speedValue', 'data-ud-speed-detail': 'recentSpeed' },
+              speedCoverage ? `${recentSpeedReading} · ${speedCoverage}` : recentSpeedReading),
           ], speedTarget)
         : null
       return h(React.Fragment, null,

@@ -1,78 +1,11 @@
-// 最近输出速度口径测试:窗口回退估算(最近 10 条消息加权)与官方胶囊替换
-// Given/When/Then 场景内嵌于用例描述
-// 数据形态取宿主 AssistantMessageNode:timing{stepStartTime,firstTokenTime,completedTime} + usage.outputTokens
+// 最近输出速度的官方胶囊与弹窗增强测试。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CLIENT_BODY, DECLARATION_NAMES } from './client-eval.mjs'
 
 const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', ')} }`)()
 
-const { RECENT_SPEED_STEPS, recentSpeedOf, rewriteSpeedText, observeSpeedCapsule, observeStatDialog, keepSpeedRowLast } = core
-
-const step = (outputTokens, firstTokenTime, completedTime) => ({
-  kind: 'assistant',
-  time: completedTime,
-  timing: { stepStartTime: firstTokenTime - 100, firstTokenTime, completedTime },
-  usage: { outputTokens },
-})
-
-test('Given 单步 500 token 解码 2 秒 When 取速度 Then 每 token 竖秒为单位换算', () => {
-  assert.equal(RECENT_SPEED_STEPS, 10)
-  assert.equal(recentSpeedOf([step(500, 0, 2000)]), 250)
-})
-
-test('Given 两步不同长度 When 聚合 Then 用总 token 除总时长而非算术平均', () => {
-  assert.equal(recentSpeedOf([step(300, 0, 1000), step(700, 0, 3000)]), 250)
-})
-
-test('Given 超过窗口上限 When 聚合 Then 只取最近 RECENT_SPEED_STEPS 条消息', () => {
-  const slow = Array.from({ length: 5 }, () => step(10, 0, 10000))
-  const fast = Array.from({ length: RECENT_SPEED_STEPS }, () => step(100, 0, 1000))
-  assert.equal(recentSpeedOf([...slow, ...fast]), 100)
-})
-
-test('Given 显式窗口小于上限 When 聚合 Then 只取指定步数', () => {
-  assert.equal(recentSpeedOf([step(10, 0, 10000), step(100, 0, 1000)], 1), 100)
-})
-
-test('Given 步骤缺 timing 或缺 usage When 聚合 Then 跳过该步不影响其余读数', () => {
-  assert.equal(recentSpeedOf([{ kind: 'assistant' }, step(500, 0, 2000)]), 250)
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { firstTokenTime: 0, completedTime: 1000 } }, step(500, 0, 2000)]), 250)
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { firstTokenTime: 0, completedTime: 1000 }, usage: { outputTokens: '500' } }, step(500, 0, 2000)]), 250)
-})
-
-test('Given 首 token 缺席 When 聚合 Then 回退端到端时长仍出读数', () => {
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { stepStartTime: 0, firstTokenTime: null, completedTime: 1000 }, usage: { outputTokens: 10 } }]), 10)
-  assert.equal(recentSpeedOf([step(500, 1000, 1000)]), null)
-  assert.equal(recentSpeedOf([step(500, 2000, 1000)]), null)
-})
-
-test('Given 首 token 与步骤启动都缺失 When 聚合 Then 该步不参与', () => {
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { stepStartTime: null, firstTokenTime: null, completedTime: 1000 }, usage: { outputTokens: 10 } }]), null)
-  assert.equal(recentSpeedOf([{ kind: 'assistant', usage: { outputTokens: 10 } }]), null)
-})
-
-test('Given 步骤零输出或含非有限时长 When 聚合 Then 零输出只添分母且非有限时长跳过', () => {
-  // 宿主 usageOutputTokens 允许 0:零输出步骤只添分母,速度被拉低而不是被排除
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { stepStartTime: 0, firstTokenTime: 0, completedTime: 2000 }, usage: { outputTokens: 0 } }]), 0)
-  assert.equal(recentSpeedOf([
-    { kind: 'assistant', timing: { stepStartTime: 0, firstTokenTime: 0, completedTime: 2000 }, usage: { outputTokens: 100 } },
-    { kind: 'assistant', timing: { stepStartTime: 2000, firstTokenTime: 2000, completedTime: 4000 }, usage: { outputTokens: 0 } },
-  ]), 25)
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { stepStartTime: 0, firstTokenTime: Number.NaN, completedTime: Number.POSITIVE_INFINITY }, usage: { outputTokens: 10 } }]), null)
-  assert.equal(recentSpeedOf([{ kind: 'assistant', timing: { stepStartTime: 0, firstTokenTime: Number.NaN, completedTime: 2000 }, usage: { outputTokens: 10 } }]), 5)
-})
-
-test('Given 窗口无可用步骤 When 聚合 Then 返回 null 供渲染层省略该行', () => {
-  assert.equal(recentSpeedOf(null), null)
-  assert.equal(recentSpeedOf(undefined), null)
-  assert.equal(recentSpeedOf([]), null)
-  assert.equal(recentSpeedOf([{ kind: 'tool-result' }, { kind: 'user' }]), null)
-})
-
-test('Given 节点集为 Map 形态 When 聚合 Then 与数组形态同口径', () => {
-  assert.equal(recentSpeedOf(new Map([['a', step(500, 0, 2000)]])), 250)
-})
+const { rewriteSpeedText, observeSpeedCapsule, observeStatDialog, keepSpeedRowLast } = core
 
 test('Given 官方速度读数 When 改写 Then 只替换 tok/s 数值并保留轮步前缀', () => {
   assert.equal(rewriteSpeedText('3 轮 3 步 · 0.2 tok/s', '267 tok/s'), '3 轮 3 步 · 267 tok/s')
@@ -104,6 +37,34 @@ test('Given 官方用时胶囊 When 接管读数 Then 文本与 aria-label 同�
   assert.equal(fixture.speedTextNode.nodeValue, '267 tok/s')
   assert.equal(fixture.button._aria, '3 轮 3 步 · 267 tok/s')
   stop()
+})
+
+test('Given 官方胶囊只有轮步读数 When 接管零样本速度 Then 扩展可见读数和 aria-label 并能还原', () => {
+  const fixture = capsuleFixture('3 轮 3 步', null)
+  const Stub = observerStub()
+  const stop = observeSpeedCapsule(fixture.anchor, fixture.document, Stub, '最近速度 —')
+  Stub.notify()
+  assert.equal(fixture.prefixTextNode.nodeValue, '3 轮 3 步 · 最近速度 —')
+  assert.equal(fixture.button._aria, '3 轮 3 步 · 最近速度 —')
+  stop()
+  assert.equal(fixture.prefixTextNode.nodeValue, '3 轮 3 步')
+  assert.equal(fixture.button._aria, '3 轮 3 步')
+})
+
+test('Given 只有轮步的官方胶囊 When 原生速度出现 Then 移除轮步旁旧占位且仍可还原', () => {
+  const fixture = capsuleFixture('3 轮 3 步', null)
+  const Stub = observerStub()
+  const stop = observeSpeedCapsule(fixture.anchor, fixture.document, Stub, '最近速度 —')
+  fixture.label.childNodes.push(fixture.separatorNode, fixture.speedTextNode)
+  fixture.speedTextNode.nodeValue = '1250 tok/s'
+  fixture.button._aria = '3 轮 3 步 · 1250 tok/s'
+  Stub.last.callback([{ type: 'attributes', attributeName: 'aria-label', target: fixture.button }])
+  assert.equal(fixture.prefixTextNode.nodeValue, '3 轮 3 步')
+  assert.equal(fixture.speedTextNode.nodeValue, '最近速度 —')
+  assert.equal(fixture.button._aria, '3 轮 3 步 · 最近速度 —')
+  stop()
+  assert.equal(fixture.speedTextNode.nodeValue, '1250 tok/s')
+  assert.equal(fixture.button._aria, '3 轮 3 步 · 1250 tok/s')
 })
 
 test('Given 观察器重复回调 When 读数已带最近前缀 Then 文本不继续叠加', () => {
@@ -156,7 +117,7 @@ function capsuleFixture(ariaLabel, labelText) {
   const prefixTextNode = { nodeType: 3, nodeValue: '3 轮 3 步' }
   const separatorNode = { nodeType: 3, nodeValue: '·' }
   const speedTextNode = { nodeType: 3, nodeValue: labelText }
-  const label = { nodeType: 1, childNodes: [prefixTextNode, separatorNode, speedTextNode] }
+  const label = { nodeType: 1, childNodes: labelText === null ? [prefixTextNode] : [prefixTextNode, separatorNode, speedTextNode] }
   const button = {
     _aria: ariaLabel,
     getAttribute: (name) => (name === 'aria-label' ? button._aria : null),
@@ -166,7 +127,7 @@ function capsuleFixture(ariaLabel, labelText) {
   const pill = { querySelector: (selector) => (selector === 'button' ? button : null), childNodes: [button] }
   const dock = { querySelector: (selector) => (selector === '[data-composer-stat="activity"]' ? pill : null) }
   const anchor = { closest: (selector) => (selector === '[data-slot="conversation.composer.dock"]' ? dock : null) }
-  return { anchor, document: { body: {}, contains: () => true }, button, speedTextNode, prefixTextNode }
+  return { anchor, document: { body: {}, contains: () => true }, button, label, speedTextNode, prefixTextNode, separatorNode }
 }
 
 function observerStub() {
