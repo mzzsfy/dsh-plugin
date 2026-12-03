@@ -21,7 +21,7 @@ async function load() {
   let plugin
   const store = new Map()
   const localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)) }
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : name === '@mzzsfy/dsh-common-tools/client' ? { Tooltip: ({ anchor, children }) => React.createElement('div', { className: 'stub-tooltip', 'data-anchor': JSON.stringify(anchor) }, children) } : {}) } } }
   vm.runInNewContext(source, { window, localStorage, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return { ...plugin.__testing, __store: store }
 }
@@ -54,9 +54,18 @@ test('缩成球只显示当前标的最新价', async () => {
   assert.doesNotMatch(html, /ssb-float-head/, '不渲染标题条')
   assert.doesNotMatch(html, /ssb-float-list/, '不渲染列表')
   assert.doesNotMatch(html, /9\.10/, '不显示其它标的的价格')
-  // 球面可见文字只有价格: 名称、涨跌与陈旧都只能在属性里
-  assert.equal(html.replace(/<[^>]*>/g, '').trim(), '1680.50', '球面只留最新价')
-  assert.match(html, /title="茅台 600519 1680\.50 \+1\.85%/, '名称与涨跌进 title')
+  // 球面可见文字只有现价与涨跌幅: 名称、代码与陈旧都只能在属性里
+  assert.equal(html.replace(/<[^>]*>/g, '').trim(), '1680.50+1.85%', '球面只留现价与涨跌幅')
+  assert.match(html, /aria-label="悬浮盯盘已缩小：茅台 600519 1680\.50 \+1\.85%/, '名称与涨跌进读屏文案')
+  assert.doesNotMatch(html, /title=/, '球面不给原生 title, 悬停走与列表行同一张卡片')
+})
+
+test('跌的球也是绿的, 与列表行同一套涨跌色', async () => {
+  const api = await load()
+  api.__store.set('ssb-floating', JSON.stringify({ open: true, collapsed: true, ids: order, securityId: order[0], ball: { x: 400, y: 200 } }))
+  const html = markupOf(api, runtimeOf({ [order[0]]: { quote: quote(80, 100) } }))
+  assert.match(html, /class="ssb-float-ball ssb-down/, '跌价取 .ssb-down, 交给同一套样式')
+  assert.match(html, /ssb-float-ball-price/, '价格只由球的颜色表达涨跌')
 })
 
 test('叠在旧分时上的报价以报价为准, 不用停拍后的最后一根', async () => {
@@ -78,12 +87,15 @@ test('没有选中标的时球面给破折号, 点击仍能展开去勾选', asy
 
 test('点击悬浮球回到完整悬浮窗', async () => {
   const { FloatMini } = await load()
-  const drag = { movedRef: { current: false }, onPointerDown() {}, onPointerMove() {}, onPointerUp() {} }
+  let grabbed = 0
+  const drag = { movedRef: { current: false }, onPointerDown() { grabbed += 1 }, onPointerMove() {}, onPointerUp() {} }
   let expanded = 0
   const mini = FloatMini({ drag, current: items[order[0]], last: 1680.5, pct: 1.2, stale: false, error: '', onExpand: () => { expanded += 1 } })
   mini.props.onClick()
   assert.equal(expanded, 1, '没拖动的一次点击就是展开')
-  assert.equal(mini.props.onPointerDown, drag.onPointerDown, '球本身就是拖动把手')
+  mini.props.onPointerDown({ currentTarget: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }) }, pointerId: 1, clientX: 0, clientY: 0 })
+  assert.equal(grabbed, 1, '球本身就是拖动把手')
+  assert.equal(expanded, 1, '按下不展开')
 })
 
 test('拖动之后的 click 不展开', async () => {
@@ -110,7 +122,7 @@ test('标题条提供缩成球的按钮, 并收起选择器', async () => {
   const header = FloatHeader({ mode: 'list', picker: true, current: items[order[0]], picked: order, onStep() {}, onMode() {}, onPicker() {}, onClose() {}, onCollapse: () => { collapsed += 1 } })
   const button = header.props.children.filter(child => child && child.props && typeof child.props === 'object').find(child => child.props['aria-label'] === '缩小为悬浮球')
   assert.ok(button, '按钮存在')
-  assert.match(button.props.title, /只显示当前标的最新价/)
+  assert.match(button.props.title, /只显示当前标的的现价与涨跌幅/)
   assert.equal(button.props.children?.props?.viewBox, '0 0 16 16', '缩小是自绘图标, 不再是破折号')
   button.props.onClick()
   assert.equal(collapsed, 1)
@@ -127,6 +139,37 @@ test('缩小后的落点: 贴左/贴右贴边, 其余落在按钮上', async () 
   assert.equal(ballPlacement({ ball: null, anchor: 'left', width: 70, viewport }), null, '没有球位就退回默认锚定')
   assert.equal(ballPlacement({ ball: { x: 1, y: 1 }, anchor: 'left', width: 70, viewport: null }), null)
   assert.equal(FLOAT_EDGE_SNAP, 100, '贴边阈值')
+})
+
+test('悬浮球的悬停卡片与列表行同源, 进入给锚点, 拖动即收起', async () => {
+  const { FloatMini, quoteTipLines } = await load()
+  const drag = { movedRef: { current: false }, onPointerDown() {}, onPointerMove() {}, onPointerUp() {} }
+  const quote = { last: 1680.5, previousClose: 1650, open: 1655, high: 1700, low: 1640 }
+  const lines = quoteTipLines({ quote, marks: [], scale: 2 })
+  const event = { currentTarget: { getBoundingClientRect: () => ({ left: 900, top: 700, width: 70, height: 36 }) } }
+  let anchored = null, left = 0
+  const mini = FloatMini({ drag, current: items[order[0]], last: 1680.5, pct: 1.2, tip: null, tipLines: lines, onTip: anchor => { anchored = anchor }, onLeave: () => { left += 1 }, onExpand() {} })
+  mini.props.onPointerMove(event)
+  assert.deepEqual({ ...anchored }, { kind: 'rect', left: 900, top: 700, width: 70, height: 36 }, '锚点取球的实心区域')
+  mini.props.onPointerLeave()
+  assert.equal(left, 1, '移出就收起')
+  mini.props.onPointerDown(event)
+  assert.equal(left, 2, '开始拖动就收起卡片')
+  // 卡片内容原样复用列表行的行情行: 今高/今低/今开/昨收
+  // 内联样式表里也有 .ssb-row-tip 字样, 断言前先剔掉 <style>
+  const bodyOf = element => renderToStaticMarkup(element).replace(/<style[\s\S]*?<\/style>/g, '')
+  // 卡片顶上补名称与代码: 球面只有价格, 不写名字就不知道盯的是哪只
+  const shown = bodyOf(FloatMini({ drag, current: items[order[0]], last: 1680.5, pct: 1.2, tip: { kind: 'rect', left: 1, top: 2, width: 3, height: 4 }, tipLines: lines, onExpand() {} }))
+  assert.match(shown, /class="stub-tooltip"/, '卡片走公共悬浮组件')
+  assert.match(shown, /ssb-row-tip/, '与列表行同一套卡片外壳')
+  assert.match(shown, /class="ssb-row-tip-head">茅台 600519</, '卡片顶部给名称与代码')
+  assert.match(shown, /class="ssb-row-tip-quote ssb-number ssb-up"/, '现价与涨跌幅按涨跌取色')
+  assert.match(shown, />1680\.50</, '卡片带现价')
+  assert.match(shown, />\+1\.20%</, '卡片带涨跌幅')
+  for (const text of ['今高', '今低', '今开', '昨收']) assert.match(shown, new RegExp(text), `卡片要有${text}`)
+  // 没有标的读不出行情行时不弹空壳
+  const empty = bodyOf(FloatMini({ drag, current: null, last: null, tip: { kind: 'rect', left: 1, top: 2, width: 3, height: 4 }, tipLines: [], onExpand() {} }))
+  assert.doesNotMatch(empty, /ssb-row-tip/)
 })
 
 test('缩小形态仍按悬浮窗自己的档位标注刷新说明', async () => {

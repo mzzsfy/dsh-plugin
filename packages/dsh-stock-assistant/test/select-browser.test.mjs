@@ -730,7 +730,7 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     await tab.route(`${path}refresh`, async handler => {
       refreshes.push(Date.now())
       const at = Date.now()
-      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last: '10.30', previousClose: '10.00' }
+      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last: '10.30', previousClose: '10.00', changePct: 3, open: '10.10', high: '10.40', low: '10.05' }
       return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
     })
     await tab.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list' })), id)
@@ -739,22 +739,54 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     const ball = () => tab.locator('.ssb-float-ball')
     const stored = () => tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
     const viewport = await tab.evaluate(() => ({ width: document.documentElement.clientWidth, height: document.documentElement.clientHeight }))
-    const header = await tab.locator('.ssb-float-head').boundingBox()
-    // 缩小: 只剩一颗球, 可见文字只有最新价
+    // 展开态先记下列表行的读数: 涨跌色与悬停卡片都要与它一致
+    const row = tab.locator('.ssb-float-row').first()
+    await row.filter({ hasText: '10.30' }).waitFor({ timeout: 8000 })
+    const rowColor = await tab.locator('.ssb-float-row-price').first().evaluate(el => getComputedStyle(el).color)
+    const rowNameColor = await tab.locator('.ssb-float-row-name').first().evaluate(el => getComputedStyle(el).color)
+    await row.hover()
+    const rowTip = tab.locator('.ssb-row-tip')
+    await rowTip.waitFor({ timeout: 5000 })
+    const rowTipText = (await rowTip.innerText()).trim()
+    assert.match(rowTipText, /今高 10\.40/, '列表行悬停有今高')
+    await tab.mouse.move(10, 10)
+    await rowTip.waitFor({ state: 'detached', timeout: 5000 })
+    // 缩小: 只剩一颗球, 可见文字只有最新价。落点取缩小按钮那一刻的位置, 按钮就是标题行的中点
+    const button = await tab.getByRole('button', { name: '缩小为悬浮球' }).boundingBox()
     await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
     // 球量到自己的宽度前是隐藏占位: 等它可见, 位置才是贴边后的最终值
     await ball().waitFor({ state: 'visible', timeout: 5000 })
     assert.equal(await tab.locator('.ssb-float-head').count(), 0, '缩成球后不再渲染标题条')
     assert.equal(await tab.locator('.ssb-float-list').count(), 0, '缩成球后不再渲染列表')
-    await ball().filter({ hasText: /^10\.30$/ }).waitFor({ timeout: 8000 })
-    assert.equal((await ball().innerText()).trim(), '10.30', '球面只留最新价')
-    assert.match(await ball().getAttribute('title'), /茅台 600519 10\.30/, '名称与代码只进 title')
+    await ball().filter({ hasText: /^10\.30/ }).waitFor({ timeout: 8000 })
+    // flex 子项会被当作块级盒子, innerText 可能带换行, 比对前先拍平
+    assert.equal((await ball().innerText()).replace(/\s+/g, ''), '10.30+3.00%', '球面只留现价与涨跌幅')
+    // 涨跌只用涨跌幅那一段报色: 现价留正文色, 两段分两行
+    assert.equal(await ball().getAttribute('title'), null, '球面不给原生 title')
+    assert.match(await ball().getAttribute('aria-label'), /茅台 600519 10\.30 \+3\.00%/, '名称与代码进读屏文案')
+    const ballColors = await ball().evaluate(el => ({
+      price: getComputedStyle(el.querySelector('.ssb-float-ball-price')).color,
+      pct: getComputedStyle(el.querySelector('.ssb-float-ball-pct')).color,
+      chip: getComputedStyle(el.querySelector('.ssb-float-ball-pct')).backgroundColor,
+    }))
+    assert.equal(ballColors.pct, rowColor, '涨跌幅与列表行价格同色')
+    assert.equal(ballColors.price, rowNameColor, '现价用正文色, 不再跟着涨跌变')
+    assert.notEqual(ballColors.chip, 'rgba(0, 0, 0, 0)', '涨跌幅有自己的浅底胶囊')
+    // 悬停: 与列表行同一张行情卡, 顶上补名称与涨跌幅(球面只有价格)
+    await ball().hover()
+    await rowTip.waitFor({ timeout: 5000 })
+    const ballTipText = (await rowTip.innerText()).trim()
+    assert.match(ballTipText, /^茅台 600519/, '卡片顶部给名称与代码')
+    assert.match(ballTipText, /\+3\.00%/, '卡片带给涨跌幅')
+    assert.ok(ballTipText.includes(rowTipText), '行情行与列表行一致')
+    await tab.mouse.move(10, 10)
+    await rowTip.waitFor({ state: 'detached', timeout: 5000 })
     assert.equal((await stored()).collapsed, true, '缩小形态落本地偏好')
     // 默认卡片贴右(右缘 24px)且离上边远: 球贴右边缘, 竖直停在标题行
     assert.equal((await stored()).ballAnchor, 'right', '贴右边的小卡片缩成贴右的球')
     const rightBox = await ball().boundingBox()
     assert.ok(Math.abs(viewport.width - (rightBox.x + rightBox.width) - 8) <= 2, `球贴右边距, 实际 ${viewport.width - (rightBox.x + rightBox.width)}`)
-    assert.ok(Math.abs((rightBox.y + rightBox.height / 2) - (header.y + header.height / 2)) <= 2, '球的竖直位置取标题行中点')
+    assert.ok(Math.abs((rightBox.y + rightBox.height / 2) - (button.y + button.height / 2)) <= 2, '球的竖直位置取标题行中点')
     // 缩小期间照常刷新: 否则缩小的代价是价格停更
     const seen = refreshes.length
     await tab.waitForTimeout(4 * 1000)

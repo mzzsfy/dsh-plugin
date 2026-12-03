@@ -253,9 +253,25 @@ test('悬浮球: 点击展开, 拖动只挪位置', () => {
   // 球拖过就丢掉贴边锚点, 展开落到球现在的位置(而不是缩小前的旧坐标)
   must(/update\(\{ ball: \{ x: next\.x \+ next\.width \/ 2, y: next\.y \}, ballAnchor: null \}\)/, '拖球写球心并清锚点')
   must(/x: ballPlaced\.x, y: ballPlaced\.y, ball: null, ballAnchor: null/, '展开落在球现在的位置')
-  // 球面只留最新价: 名称/涨跌/陈旧只进 title 与读屏文案, 并给陈旧与失败留可见圆点
+  // 球面只留最新价: 名称/涨跌/陈旧只进读屏文案与悬停卡片, 并给陈旧与失败留可见圆点
   must(/const signal = error \? ' ssb-float-ball-error' : stale \? ' ssb-float-ball-stale' : ''/, '陈旧与失败标记只取一个')
   must(/\.ssb-float-ball-stale::before \{ background:var\(--ssb-warn\); \}/, '陈旧用告警色圆点')
+  // 涨跌色: 球的基础规则只有一个类名, 写在 .ssb-up 之后会把方向色压掉, 球就永远是一色
+  must(/\.ssb-float-ball:not\(\.ssb-up\):not\(\.ssb-down\) \{ color:var\(--ssb-text\); \}/, '正文色只给没有涨跌的球')
+  must(/className: `ssb-float-ball\$\{toneClass\(pct\)\}\$\{signal\}`/, '球的价格按涨跌取色')
+  // 涨跌只由涨跌幅那一段报色, 现价留正文色; 涨跌幅独占一颗同色浅底胶囊, 一行两段各有着落
+  must(/\.ssb-float-ball-price \{ color:var\(--ssb-text\);/, '现价不跟涨跌色')
+  must(/\.ssb-float-ball-quote \{ display:flex; align-items:center; gap:8px; \}/, '现价与涨跌幅并排')
+  must(/\.ssb-float-ball-pct \{[^}]*padding:3px 7px; border-radius:999px; background:color-mix/, '涨跌幅独占一颗浅底胶囊')
+  must(/:not\(\.ssb-up\):not\(\.ssb-down\)/, '球的正文色不能盖住 .ssb-up/.ssb-down')
+  // 悬停卡片与列表行同源: 缩小后仍能读到今高/今低/昨收与成本盈亏
+  must(/tipLines: securityId \? quoteTipLines\(\{ quote: ballQuote, marks: items\[securityId\]\?\.marks/, '球的悬停卡片复用列表行的行情行')
+  must(/dragging: \(\) => dragRef\.current !== null/, '拖动进行中要能问出来')
+  must(/if \(tip \|\| drag\.dragging\?\.\(\)\) return/, '拖动途中不再叫出悬停卡片')
+  must(/onPointerMove: event => \{ enter\(event\); drag\.onPointerMove\(event\) \}/, '悬停卡片只在指针真的动过之后才弹')
+  must(/onPointerLeave: \(\) => onLeave\?\.\(\)/, '移出就收起卡片')
+  must(/onPointerDown: event => \{ onLeave\?\.\(\); drag\.onPointerDown\(event\) \}/, '开始拖动就收起卡片')
+  must(/tip && \(name \|\| tipLines\.length\) \? h\(tools\.Tooltip, \{ anchor: tip \}/, '没有名称与读数就不弹空卡片')
   // 球没有图: 分时停拍, 展开后再拉
   must(/const showTrend = open && !collapsed && mode === 'kline'/, '缩小期间不拉分时')
 })

@@ -2629,8 +2629,8 @@ window.__ModuleLoader__.load({
     const FLOAT_MARGIN = 8, FLOAT_WIDTH = 288, FLOAT_HEIGHT = 210
     // 卡片离屏幕边不足这个距离时, 缩小的球贴到那条边上, 而不是飘在屏幕中间
     const FLOAT_EDGE_SNAP = 100
-    // 球的尺寸只用于计算球心; 实际宽高由 CSS 与内容决定, 渲染时以测得值为准
-    const FLOAT_BALL_HEIGHT = 36
+    // 球的高度只用于算球顶; 实际宽高由 CSS 与内容决定, 渲染时以测得值为准
+    const FLOAT_BALL_HEIGHT = 34
     // 浏览器按设备像素取整, 换算出来的缩放比会有千分位误差
     const SCALE_EPSILON = 0.01
     // 页面缩放(CSS zoom / transform)不改布局视口, 只放大视觉尺寸: 两者之比就是缩放比。
@@ -2710,6 +2710,8 @@ window.__ModuleLoader__.load({
       }
       return {
         movedRef,
+        // 拖动进行中: 悬停卡片靠它避免拖动途中被指针移动重新叫出来
+        dragging: () => dragRef.current !== null,
         onPointerDown: e => {
           const ball = !!e.target.closest('.ssb-float-ball')
           if (e.button !== 0 || !e.target.closest(FLOAT_DRAG_HANDLE) || (!ball && e.target.closest('button, input, label'))) return
@@ -2767,7 +2769,7 @@ window.__ModuleLoader__.load({
     const FLOAT_KEY = 'ssb-floating'
     // ids 为空时退回自选前几只, 否则第一次打开会是一张空窗
     // ids 为 null 表示"从没勾过"(退回默认前五只), 空数组表示"明确一只都不盯", 两者不能混
-    // collapsed 是缩成球的形态: 只留当前标的最新价; 球位与窗口位分开存, 缩小只是临时让位
+    // collapsed 是缩成球的形态: 只留当前标的的现价与涨跌幅; 球位与窗口位分开存, 缩小只是临时让位
     // ball.x 是球心、ball.y 是球顶; anchor 为 left/right 时球心贴边, 三个字段都由缩小那一刻算出
     const FLOAT_DEFAULT = { open: false, live: true, mode: 'list', ids: null, securityId: null, x: null, y: null, collapsed: false, ball: null, ballAnchor: null }
     // 标记价提醒默认关: 主动打扰必须由用户自己打开, 铃铛在悬浮窗底部
@@ -2916,30 +2918,50 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: `ssb-float-mode${mode === 'list' ? ' on' : ''}`, 'aria-pressed': mode === 'list', onClick: () => onMode('list') }, '列表'),
           h('button', { type: 'button', className: `ssb-float-mode${mode === 'kline' ? ' on' : ''}`, 'aria-pressed': mode === 'kline', onClick: () => onMode('kline') }, '图')),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': picker ? '完成选择' : '选择观测目标', 'aria-expanded': picker, onClick: () => onPicker(!picker) }, picker ? '✓' : '☰'),
-        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '缩小为悬浮球', title: '缩小为悬浮球，只显示当前标的最新价', onClick: e => onCollapse(e) }, collapseIcon()),
+        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '缩小为悬浮球', title: '缩小为悬浮球，只显示当前标的的现价与涨跌幅', onClick: e => onCollapse(e) }, collapseIcon()),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '关闭悬浮盯盘', onClick: () => onClose() }, '✕'))
     }
-    // 悬浮球: 缩小后只剩当前标的最新价, 点一下回到完整悬浮窗。
-    // 名称、涨跌与更新状态不进球面, 只进 title 与读屏文案, 否则"只显示价格"就落空了
+    // 悬浮球: 缩小后只报当前标的的现价与涨跌幅, 点一下回到完整悬浮窗。
+    // 名称、涨跌与更新状态不进球面, 只进读屏文案与悬浮提示, 球面不写第二行字
     function FloatBall({ current, last, pct = null, stale = false, error = '' }) {
       const price = Number.isFinite(last) ? priceTextOf(last, current?.priceScale) : '—'
       const level = current ? `${current.alias || current.officialName} ${current.code} ${price}${pct == null ? '' : ` ${signed(pct.toFixed(2))}%`}` : '未选择标的'
       const state = error ? `，更新失败：${error}` : stale ? '，数据已过时' : ''
       // 停在旧价上必须留可见信号: 球面不写字, 陈旧与失败各用一个告警色圆点
       const signal = error ? ' ssb-float-ball-error' : stale ? ' ssb-float-ball-stale' : ''
-      return h('button', { type: 'button', className: `ssb-float-ball${toneClass(pct)}${signal}`, title: `${level}${state} · 点击展开悬浮盯盘`, 'aria-label': `悬浮盯盘已缩小：${level}${state}，点击展开` },
-        h('span', { className: 'ssb-float-ball-price' }, price))
+      return h('button', { type: 'button', className: `ssb-float-ball${toneClass(pct)}${signal}`, 'aria-label': `悬浮盯盘已缩小：${level}${state}，点击展开` },
+        // 现价留正文色, 涨跌幅单独一颗同色浅底的小胶囊: 一行两段读数各有各的容器, 不再是两串数字并排
+        h('span', { className: 'ssb-float-ball-quote' },
+          h('span', { className: 'ssb-float-ball-price' }, price),
+          pct == null ? null : h('span', { className: 'ssb-float-ball-pct' }, `${signed(pct.toFixed(2))}%`)))
     }
     // 缩小形态的外壳: 球就是拖动把手, 点一下展开。
-    // 拖动结束浏览器仍会派发 click, 所以用位移标记区分, 否则拖完球会立刻弹回完整窗
-    function FloatMini({ elementRef, drag, greenUp = '', alerting = false, style, current, last, pct, stale, error, onExpand }) {
+    // 拖动结束浏览器仍会派发 click, 所以用位移标记区分, 否则拖完球会立刻弹回完整窗。
+    // 悬停卡片挂在指针移动上: 缩小后鼠标正停在球上, pointerenter 会让卡片立刻弹出来,
+    // 只有真的动过光标才算悬停。球上没有名字, 卡片顶上补名称、现价与涨跌幅
+    function FloatMini({ elementRef, drag, greenUp = '', alerting = false, style, current, last, pct, stale, error, tip = null, tipLines = [], onTip, onLeave, onExpand }) {
+      const enter = event => {
+        if (tip || drag.dragging?.()) return
+        const rect = event.currentTarget.getBoundingClientRect()
+        onTip?.({ kind: 'rect', left: rect.left, top: rect.top, width: rect.width, height: rect.height })
+      }
+      const name = current ? `${current.alias || current.officialName} ${current.code}` : ''
+      const quote = current ? h('div', { className: `ssb-row-tip-quote ssb-number${toneClass(pct)}` },
+        h('span', null, Number.isFinite(last) ? priceTextOf(last, current.priceScale) : '—'),
+        h('span', null, pct == null ? '—' : `${signed(pct.toFixed(2))}%`)) : null
       return h('div', {
         ref: elementRef, className: `ssb-float ssb-float-mini${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘（已缩小）', style,
-        onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp,
+        onPointerDown: event => { onLeave?.(); drag.onPointerDown(event) }, onPointerMove: event => { enter(event); drag.onPointerMove(event) }, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp,
+        onPointerLeave: () => onLeave?.(),
         onClick: () => { if (!drag.movedRef.current) onExpand() },
       },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
-        h(FloatBall, { current, last, pct, stale, error }))
+        h(FloatBall, { current, last, pct, stale, error }),
+        tip && (name || tipLines.length) ? h(tools.Tooltip, { anchor: tip },
+          h('div', { className: `ssb-row-tip${greenUp}` },
+            name ? h('div', { className: 'ssb-row-tip-head' }, name) : null,
+            quote,
+            ...tipLines.map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)))) : null)
     }
     // 选择器平铺全部标的，避免多标签重复列出同一只股票
     function FloatPicker({ order, items, picked, onPicked }) {
@@ -3068,6 +3090,8 @@ window.__ModuleLoader__.load({
       const prefError = usePrefError()
       const [alerting, setAlerting] = React.useState(false)
       const [rowTip, setRowTip] = React.useState(null)
+      // 球的悬停卡片与列表行分开: 球态下没有列表, 行提示不该被列表的滚动/离开清掉
+      const [ballTip, setBallTip] = React.useState(null)
       const alertTimer = React.useRef(null)
       const alertStates = React.useRef({})
       const alertOn = alert.on === true
@@ -3169,9 +3193,12 @@ window.__ModuleLoader__.load({
       const ballPct = Number.isFinite(ballLast) && Number.isFinite(ballBase) && ballBase
         ? (ballLast - ballBase) / ballBase * 100
         : (Number.isFinite(finiteOr(ballQuote?.changePct)) ? finiteOr(ballQuote?.changePct) : null)
-      // 缩小形态: 只留当前标的最新价; 展开回到球现在的位置, 而不是缩小前的旧坐标
+      // 缩小形态: 只留当前标的的现价与涨跌幅; 展开回到球现在的位置, 而不是缩小前的旧坐标。
+      // 悬停卡片与列表行同源, 缩小后仍能读到今高/今低/昨收与成本盈亏
       if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: ballStyle, current, last: ballLast, pct: ballPct, stale, error,
-        onExpand: () => update(ballPlaced ? { collapsed: false, x: ballPlaced.x, y: ballPlaced.y, ball: null, ballAnchor: null } : { collapsed: false }) })
+        tip: ballTip, tipLines: securityId ? quoteTipLines({ quote: ballQuote, marks: items[securityId]?.marks, scale: items[securityId]?.priceScale }) : [],
+        onTip: setBallTip, onLeave: () => setBallTip(null),
+        onExpand: () => { setBallTip(null); update(ballPlaced ? { collapsed: false, x: ballPlaced.x, y: ballPlaced.y, ball: null, ballAnchor: null } : { collapsed: false }) } })
       return h('div', { ref: floatRef, className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: position, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
         prefError ? h('div', { className: 'ssb-banner ssb-error', role: 'alert', style: { margin: '0 12px' } }, prefError, h(Button, { onClick: clearPrefError }, '关闭')) : null,
@@ -3596,6 +3623,9 @@ window.__ModuleLoader__.load({
 .ssb-overlay { position:fixed; inset:0; background:color-mix(in srgb, var(--dsw-alias-label-primary) 45%, transparent); display:flex; z-index:60; animation:ssb-fade .15s ease-out; }.ssb-drawer { animation:ssb-slide .2s ease-out; }.ssb-modal-card {}@keyframes ssb-fade { from { opacity:0; } }@keyframes ssb-slide { from { transform:translateX(40px); opacity:0; } }.ssb-overlay-drawer { justify-content:flex-end; }.ssb-confirm-scrim { position:absolute; inset:0; z-index:1; display:flex; align-items:center; justify-content:center; padding:24px; background:color-mix(in srgb, var(--ssb-text) 35%, transparent); }.ssb-overlay-modal { align-items:center; justify-content:center; padding:24px; }.ssb-drawer { position:relative; z-index:0; width:min(80vw,94vw); height:100%; overflow:auto; background:var(--ssb-bg); border-left:1px solid var(--ssb-border); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-modal-card { width:min(880px,94vw); max-height:88vh; overflow:auto; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-drawer-head { display:flex; justify-content:flex-end; }.ssb-drawer .ssb-detail, .ssb-drawer .ssb-settings { border:0; padding:0; background:transparent; }.ssb-list-pane,.ssb-detail { border:.5px solid var(--ssb-border); border-radius:var(--ssb-radius-md); min-width:0; }.ssb-detail { padding:16px; background:var(--ssb-bg-sub); }.ssb-detail .ssb-section-head { padding:0; }.ssb-detail-price { font-size:28px; margin:20px 0 4px; }.ssb-table-scroll { min-height:0; overflow:auto; border-radius:0 0 var(--ssb-radius-md) var(--ssb-radius-md); }.ssb-table { width:100%; border-collapse:collapse; table-layout:auto; }.ssb-table th { color:var(--ssb-text-sub); font-weight:400; font-size:12px; background:var(--ssb-bg-sub); position:sticky; top:0; z-index:1; }.ssb-table td,.ssb-table th { padding:8px 12px; text-align:left; border-top:.5px solid var(--ssb-border); }.ssb-table td.ssb-number { text-align:right; white-space:nowrap; }.ssb-table tr:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-selected { background:var(--ssb-accent-wash); }.ssb-stock-name { font:inherit; color:inherit; background:transparent; border:0; padding:0; text-align:left; cursor:pointer; }.ssb-stale td.ssb-number { opacity:.65; }.ssb-up { color:var(--ssb-danger); }.ssb-down { color:var(--ssb-ok); }.ssb-green-up .ssb-up { color:var(--ssb-ok); }.ssb-green-up .ssb-down { color:var(--ssb-danger); }
 /* 列表悬停浮层由宿主 Tooltip 挂在 portal 上, 拿不到插件根作用域的调色变量与色偏, 在这里补一份 */
 .ssb-row-tip { --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-danger:var(--dsw-alias-state-error-primary); }
+/* 球的悬停卡片没有行可依托, 顶上两行就是它的标题与现价 */
+.ssb-row-tip-head { font-weight:600; margin-bottom:2px; }
+.ssb-row-tip-quote { display:flex; gap:10px; margin-bottom:2px; }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
 .ssb-float-offline { margin:4px 0 0; font-size:11px; line-height:1.4; color:var(--ssb-text-dim); }
 .ssb-table th.ssb-number { text-align:right; }.ssb-table th.ssb-col-status { text-align:right; }
@@ -3658,15 +3688,20 @@ window.__ModuleLoader__.load({
 .ssb-kv { display:inline-flex; gap:4px; white-space:nowrap; }
 /* 悬浮盯盘: 固定右下角, 尺寸以 4px 刻度, 只做轻边框分层不挂阴影 */
 .ssb-float { position:fixed; right:24px; bottom:24px; z-index:60; width:288px; max-height:calc(100vh - 48px); display:flex; flex-direction:column; gap:8px; padding:12px; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); font-size:12px; }
-/* 缩成球: 只留当前标的最新价, 点一下回到完整悬浮窗; 球本身就是拖动把手 */
+/* 缩成球: 只留当前标的的现价与涨跌幅, 点一下回到完整悬浮窗; 球本身就是拖动把手 */
 .ssb-float-mini { width:auto; padding:0; gap:0; background:transparent; border:0; box-shadow:none; }
-.ssb-float-ball { display:inline-flex; align-items:center; justify-content:center; min-width:64px; height:36px; padding:0 12px; font:inherit; color:var(--ssb-text); background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:999px; box-shadow:var(--dsw-shadow-lv3); cursor:grab; touch-action:none; }
+.ssb-float-ball { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:34px; padding:0 8px 0 12px; font:inherit; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:999px; box-shadow:var(--dsw-shadow-lv3); cursor:grab; touch-action:none; }
+/* 无涨跌才用正文色: 这条写在基础规则里会把 .ssb-up/.ssb-down 压掉, 球就永远是一色 */
+.ssb-float-ball:not(.ssb-up):not(.ssb-down) { color:var(--ssb-text); }
 .ssb-float-ball:active { cursor:grabbing; }
 .ssb-float-ball:hover { border-color:var(--ssb-accent); }
 .ssb-float-ball:focus-visible { outline:2px solid var(--ssb-accent); outline-offset:2px; }
-.ssb-float-ball-price { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:14px; line-height:1; }
+.ssb-float-ball-quote { display:flex; align-items:center; gap:8px; }
+/* 涨跌由涨跌幅那一段报色并独占一颗浅底胶囊, 现价留正文色: 两段同色会把"值"和"幅度"糊成一片 */
+.ssb-float-ball-price { color:var(--ssb-text); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:14px; line-height:1; }
+.ssb-float-ball-pct { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:11px; line-height:1; padding:3px 7px; border-radius:999px; background:color-mix(in srgb, currentColor 12%, transparent); }
 /* 陈旧或更新失败时在价格前点一个告警色圆点: 球面不写字, 但不能让旧价看着像实时 */
-.ssb-float-ball-stale::before,.ssb-float-ball-error::before { content:''; width:6px; height:6px; margin-right:6px; border-radius:50%; flex:0 0 auto; }
+.ssb-float-ball-stale::before,.ssb-float-ball-error::before { content:''; width:6px; height:6px; border-radius:50%; flex:0 0 auto; }
 .ssb-float-ball-stale::before { background:var(--ssb-warn); }
 .ssb-float-ball-error::before { background:var(--ssb-danger); }
 /* 拖动只从标题条发起: touch-action 取的是路径交集, 父级给 none 会把列表的 pan-y 一起废掉 */
