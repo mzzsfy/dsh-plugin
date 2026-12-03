@@ -4226,6 +4226,13 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-toolbar-side{display:flex;align-items:center;gap:2px;flex:none;margin-left:auto;align-self:stretch}
 .ud-toolbar-side .ud-btn--text{display:inline-flex;align-items:center;height:100%}
 .ud-toolbar-side .ud-workspace-select{max-width:100px}
+.ud-overview-toolbar{flex-wrap:wrap;gap:6px}
+.ud-overview-toolbar .ud-toolbar-main{flex-basis:max-content;max-width:100%}
+.ud-overview-toolbar .ud-seg-item{padding-inline:6px}
+.ud-overview-toolbar .ud-toolbar-side{align-self:center}
+.ud-overview-toolbar .ud-workspace-select{max-width:84px}
+.ud-overview-toolbar :is(.ud-group,.ud-custom-range){flex-wrap:wrap;max-width:100%}
+.ud-overview-toolbar .ud-toolbar-side .ud-btn--text{height:28px}
 .ud-icon-btn{padding:0 12px}
 .ud-icon{display:inline-flex;align-items:center;justify-content:center}
 .ud-btn--text{border:none;background:transparent;color:var(--dsw-alias-label-tertiary);padding:2px 4px}
@@ -8062,7 +8069,7 @@ ${HUD_CSS}
         : null
 
       return h('div', { className: 'ud-panel' },
-        h('div', { className: 'ud-toolbar' },
+        h('div', { className: 'ud-toolbar ud-overview-toolbar' },
           h('div', { className: 'ud-toolbar-main' },
             h('div', { className: 'ud-group', role: 'group', 'aria-label': t('viewGroup') },
               VIEW_TABS.map((tab) => h('button', {
