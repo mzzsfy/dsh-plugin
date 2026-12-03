@@ -6,11 +6,11 @@
 
 ## 结案规则
 
-做完任务且改过文件时,用 `present` 交付,此后不要再改文件或补 `TASK_DONE`。没改文件时,在末条 assistant 消息的最后一行单独写 `TASK_DONE`。做不下去时,即使已改过文件,也在末行单独写 `TASK_BLOCKED: 原因`。
+做完任务且改过文件时,用 `present` 交付;交付之后不要再改交付过的文件,也不必补 `TASK_DONE`。没改文件时,在末条 assistant 消息的最后一行单独写 `TASK_DONE`。做不下去时,即使已改过文件,也在末行单独写 `TASK_BLOCKED: 原因`。
 
 只在本回合末条 assistant 消息的可见文本中匹配裸标记。最后一行须是 `TASK_DONE` 或 `TASK_BLOCKED: 非空原因`。括号、下划线、连字符、反引号、粗体或附带标点的 `TASK_DONE` 均无效。末条只有思考或工具调用时,此前的标记无效。
 
-`write`、`edit`、官方 `apply_patch` 和 `str_replace_editor` 的写调用都计入，不区分路径。通过 PTC 成功调度这些写工具也计入。已识别的失败写入及 `str_replace_editor` 的 `view` 子命令不计。正常结束时,有效的 `present` 可以结案,交付后再写文件则须重新交付。`TASK_BLOCKED: 原因` 可声明中止,写过文件的 `TASK_DONE` 仍须 `present`。其他终态的恢复规则见下表。
+`write`、`edit`、官方 `apply_patch` 和 `str_replace_editor` 的写调用都计入,计入范围不区分路径;判断交付是否过期时按路径比较。通过 PTC 成功调度这些写工具也计入。已识别的失败写入及 `str_replace_editor` 的 `view` 子命令不计。正常结束时,有效的 `present` 可以结案。交付之后再改到交付过的文件本身则交付过期,须重新交付;交付之后的其它文件(计划、另一份文档)只要有可见总结就算结案,没有可见总结仍按空回合处理。`TASK_BLOCKED: 原因` 可声明中止,写过文件的 `TASK_DONE` 仍须 `present`。其他终态的恢复规则见下表。
 
 边界:经 shell 工具改写文件(`sed -i`、重定向)不在识别面内,这类回合不会被要求 present。工具名穷举不可能覆盖所有写路径,这里不追罚也不补判,是显式的口径边界。
 
@@ -57,7 +57,7 @@
 
 冷启动延迟 5 秒扫存储会话:直接扫 `$DSH_HOME/sessions` 取最近 `freshMs` 内写过的候选(上千个文件 stat 一遍是百毫秒级,候选通常只有几个),再按日志规模从小到大逐个判定。拿不到归档集合时本轮不恢复,下一轮重试。
 
-正常结束的回合,末条 assistant 消息有可见文本时跳过。末条无文本时,本回合最近 10 条消息里的 `present` 也可以结案。没有文本或有效交付且写过文件时补交付提醒(关闭 `enforceClosure` 后不补),否则按空回合处理。更早的回复不算末条回答。未闭合、`interrupted`、宿主级取消(`disposed` / `legacy` / `hook`)均忽略标记和 `present`,按中断恢复。`error`、`max-tokens`、`blocked` 只接受本回合末条 assistant 消息的末行标记作为结案凭据。子会话、已归档会话和用户主动取消的会话不恢复。客户端已打开的空闲会话仍可恢复；正在运行或由实时引擎负责恢复的会话不由冷扫插手。剩余会话物化后补一条恢复消息，每轮最多 `scanLimit` 个。Web 宿主提供 `sessionController.resolveAgent` 时由宿主控制器物化；缺少该接口时，物化出的 agent 生命周期仍随插件 fiber，重载不保证保留同一个 agent。
+正常结束的回合,末条 assistant 消息有可见文本时跳过。末条无文本时,本回合有效的 `present` 也可以结案;present 之后改到交付文件则不再算结案。没有文本或有效交付且写过文件时补交付提醒(关闭 `enforceClosure` 后不补),否则按空回合处理。更早的回复不算末条回答。未闭合、`interrupted`、宿主级取消(`disposed` / `legacy` / `hook`)均忽略标记和 `present`,按中断恢复。`error`、`max-tokens`、`blocked` 只接受本回合末条 assistant 消息的末行标记作为结案凭据。子会话、已归档会话和用户主动取消的会话不恢复。客户端已打开的空闲会话仍可恢复；正在运行或由实时引擎负责恢复的会话不由冷扫插手。剩余会话物化后补一条恢复消息，每轮最多 `scanLimit` 个。Web 宿主提供 `sessionController.resolveAgent` 时由宿主控制器物化；缺少该接口时，物化出的 agent 生命周期仍随插件 fiber，重载不保证保留同一个 agent。
 
 重启前已进入宿主 durable inbox 的排队消息是例外:它们不会自动唤醒 agent。扫描重放 `agent/inbox/spliced` 投影,`next-turn` 全部、`next-step` 中真人插话计为待处理输入;有排队消息的会话即使已 done / present 也恢复,用户主动取消除外。恢复消息只写「继续」,必须插队发送(`agent.steer` 进 next-step),不追加到排队队列尾部、不重排或丢弃队列。跨代交接的待接管项在投递前重放一次尾态(条目寿命仍由 `at` 与扫描窗口判定,重放只回答"尾态是否已变"):旧代裁决之后用户点过中断、尾态已正常结案或会话日志为空的按当前事实丢弃;agent 正在跑回合或条目已被其它代认领则让路/放弃;冷读期间被归档的丢弃,会话被重新物化的交回本代冷启动判定,消息只投给当前 live agent;观察失败不按旧裁决投递,保留重排。
 
