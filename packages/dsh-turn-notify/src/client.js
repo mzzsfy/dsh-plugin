@@ -1052,6 +1052,7 @@ window.__ModuleLoader__.load({
     // 扫描合并窗口覆盖聊天流式输出的高频 DOM mutation
     const FOLD_SECTION_SELECTOR = 'div[class$="_groupSection"]'
     const FOLD_RUNNING_FLAG = 'data-tn-folder-running'
+    const FOLD_ROW_RUNNING_FLAG = 'data-tn-row-running'
     const FOLD_SCAN_DELAY_MS = 50
 
     // 官方 folderPath 同构:Host 拼写归一为正斜杠并去尾斜杠,大小写敏感
@@ -1123,7 +1124,11 @@ window.__ModuleLoader__.load({
         }
       }
       const ungrouped = ids.some((id) => !accounted.has(id) && active.has(id))
-      return { ids: workspaceIds, running, ungrouped }
+      // 会话行标记与组头同源:active 是按根会话归集的运行集合,再与可见主会话 ids
+      // 求交——不在快照列表内的 root(隐藏目录行/陈旧节点)不产生行标记。
+      // 子会话不在 ids 内,天然只归到根会话行,不单独标记。
+      const sessionRows = new Set(ids.filter((id) => active.has(id)))
+      return { ids: workspaceIds, running, ungrouped, sessionRows }
     }
 
     // 官方树模式组渲染序同构:子组容器渲染在父组之后、兄弟按快照序,
@@ -1153,7 +1158,7 @@ window.__ModuleLoader__.load({
       return ordered.some((at, index) => at !== index)
     }
 
-    const FOLD_SWITCH_TITLE = '侧边栏按工作区分组时，显示运行点与文件夹图标着色；包含主会话、本地子代理及其后台任务，折叠后仍显示。“未分组”同样适用，单列表不显示。所有浏览器共享，刷新页面后生效。'
+    const FOLD_SWITCH_TITLE = '侧边栏按工作区分组时，显示工作区运行点、文件夹图标着色与运行中会话行的行内运行点；包含主会话、本地子代理及其后台任务，工作区折叠后组头仍显示。“未分组”同样适用，单列表不显示。所有浏览器共享，刷新页面后生效。'
 
     // ---- 点击直达会话:页内卡片与系统弹窗共用 ----
 
@@ -1636,6 +1641,15 @@ window.__ModuleLoader__.load({
       'div[class$="_groupSection"][data-tn-folder-running] span[class$="_folder"]:not([class$="_folderActive"]) { color:var(--tn-fold-running-color); }',
       '@keyframes tn-fold-running-pulse { 0%, 100% { opacity:1; } 50% { opacity:.35; } }',
       '@media (prefers-reduced-motion: reduce) { div[class$="_groupSection"][data-tn-folder-running]::before { animation:none; } }',
+      // 会话行运行点:与组头同色同动画(tn-fold-running-pulse),行身份 data-row-key 唯一确定;
+      // 行默认非定位上下文,标记期补 position:relative 承载绝对定位点,零布局位移。
+      // 宿主拖拽用行 ::before 画落位线,dropBefore/dropAfter 期间让位(不画点),
+      // 拖拽结束由 MutationObserver 重扫恢复。
+      '[data-row-key^="session:"][data-tn-row-running] { position:relative; --tn-row-running-color:var(--dsw-static-deepseek-450); }',
+      '[data-row-key^="session:"][data-tn-row-running]:not([class*="_dropBefore"]):not([class*="_dropAfter"])::before {',
+      '  content:""; position:absolute; left:calc(-1 * var(--dsh-sidebar-paint-inset)); top:50%; width:5px; height:5px; margin-top:-2.5px;',
+      '  border-radius:999px; background:var(--tn-row-running-color); animation:tn-fold-running-pulse 1.2s ease-in-out infinite; }',
+      '@media (prefers-reduced-motion: reduce) { [data-row-key^="session:"][data-tn-row-running]::before { animation:none; } }',
     ].join('\n')
 
     function h(type, props) {
@@ -2621,6 +2635,31 @@ window.__ModuleLoader__.load({
               document.querySelectorAll('[' + FOLD_RUNNING_FLAG + ']').forEach((section) => {
                 section.removeAttribute(FOLD_RUNNING_FLAG)
               })
+              document.querySelectorAll('[' + FOLD_ROW_RUNNING_FLAG + ']').forEach((row) => {
+                row.removeAttribute(FOLD_ROW_RUNNING_FLAG)
+              })
+            }
+            // 组头与行标记同一帧写入:行身份由 data-row-key 唯一确定,单次遍历同时
+            // 完成新标与撤标(重扫幂等)。同一 id 出现多行即身份歧义,全部不标(宁缺不误);
+            // 行未渲染(折叠/懒加载)时自然跳过,不报错也不留悬挂属性。
+            function syncRowMarks(wanted) {
+              const groups = new Map()
+              for (const row of document.querySelectorAll(SESSION_ROW_SELECTOR)) {
+                const key = row.getAttribute('data-row-key')
+                if (typeof key !== 'string' || !key.startsWith(SESSION_ROW_PREFIX)) continue
+                const id = key.slice(SESSION_ROW_PREFIX.length)
+                const bucket = groups.get(id)
+                if (bucket === undefined) groups.set(id, [row])
+                else bucket.push(row)
+              }
+              for (const [id, rows] of groups) {
+                const running = rows.length === 1 && wanted.has(id)
+                for (const row of rows) {
+                  if (running === row.hasAttribute(FOLD_ROW_RUNNING_FLAG)) continue
+                  if (running) row.setAttribute(FOLD_ROW_RUNNING_FLAG, '')
+                  else row.removeAttribute(FOLD_ROW_RUNNING_FLAG)
+                }
+              }
             }
             function scan() {
               const sections = document.querySelectorAll(FOLD_SECTION_SELECTOR)
@@ -2642,7 +2681,7 @@ window.__ModuleLoader__.load({
                 : null
               const state = owners
                 ? folderRunningState(sessionsState, workspacesState, jobs.state.getSnapshot(), sessionStatus.getSnapshot(), owners)
-                : { ids: [], running: new Set(), ungrouped: false }
+                : { ids: [], running: new Set(), ungrouped: false, sessionRows: new Set() }
               const expected = state.ids.length
               // 数量不变量:组容器数 = 工作区数 或 工作区数+1(末位未分组桶);
               // 漂移(单列表模式 / 搜索态 / 官方结构变更)即清除标记,不误标
@@ -2662,6 +2701,9 @@ window.__ModuleLoader__.load({
                 if (running) section.setAttribute(FOLD_RUNNING_FLAG, '')
                 else section.removeAttribute(FOLD_RUNNING_FLAG)
               })
+              // 会话行与组头同源同帧;行重建(宿主重渲染)由同一 MutationObserver
+              // 合批窗口触发重扫补齐,流式期间不额外增加扫描频率
+              syncRowMarks(state.sessionRows)
             }
             let scheduled = false
             const schedule = () => {
