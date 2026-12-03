@@ -1054,6 +1054,8 @@ window.__ModuleLoader__.load({
     const FOLD_RUNNING_FLAG = 'data-tn-folder-running'
     const FOLD_ROW_RUNNING_FLAG = 'data-tn-row-running'
     const FOLD_SCAN_DELAY_MS = 50
+    // 行开关关闭时的空目标集合,复用同一实例避免每次扫描分配
+    const FOLD_NO_ROWS = new Set()
 
     // 官方 folderPath 同构:Host 拼写归一为正斜杠并去尾斜杠,大小写敏感
     function folderPath(path) {
@@ -1158,7 +1160,9 @@ window.__ModuleLoader__.load({
       return ordered.some((at, index) => at !== index)
     }
 
-    const FOLD_SWITCH_TITLE = '侧边栏按工作区分组时，显示工作区运行点、文件夹图标着色与运行中会话行的行内运行点；包含主会话、本地子代理及其后台任务，工作区折叠后组头仍显示。“未分组”同样适用，单列表不显示。所有浏览器共享，刷新页面后生效。'
+    const FOLD_SWITCH_TITLE = '侧边栏按工作区分组时，显示工作区运行点与文件夹图标着色；包含主会话、本地子代理及其后台任务，工作区折叠后组头仍显示。“未分组”同样适用，单列表不显示。作为总开关，关闭后下方的会话行运行点一并关闭。所有浏览器共享，刷新页面后生效。'
+
+    const FOLD_ROW_SWITCH_TITLE = '侧边栏按工作区分组时，运行中的会话在会话列表行左缘显示同色同动画的运行点；须工作区运行标记同时开启。所有浏览器共享，刷新页面后生效。'
 
     // ---- 点击直达会话:页内卡片与系统弹窗共用 ----
 
@@ -1545,6 +1549,7 @@ window.__ModuleLoader__.load({
       hostNotify: false,
       hostNotifyFallback: false,
       folderRunningEnabled: true,
+      folderRowRunningEnabled: true,
       enabled: Object.fromEntries(CATEGORIES.map((key) => [key, true])),
       imTargets: [],
       imEnabled: true,
@@ -2036,9 +2041,23 @@ window.__ModuleLoader__.load({
         try {
           const res = await api('/api/turn-notify/config', { method: 'POST', body: JSON.stringify({ folderRunningEnabled: checked }) })
           setConfig({ ...DEFAULT_CONFIG, ...res })
-          patch('工作区文件夹运行标记已' + (res.folderRunningEnabled !== false ? '启用' : '停用') + ',刷新页面后生效')
+          patch('工作区运行标记已' + (res.folderRunningEnabled !== false ? '启用' : '停用') + ',刷新页面后生效')
         } catch (error) {
           setConfig((prev) => ({ ...prev, folderRunningEnabled: previous }))
+          patch('切换失败:' + (error && error.message ? error.message : String(error)), 'error')
+        }
+      }
+
+      // 会话行运行点开关:与总开关各自独立落库,行标记在总开关关闭时同样不渲染
+      async function toggleFolderRowRunning(checked) {
+        const previous = config.folderRowRunningEnabled
+        setConfig({ ...config, folderRowRunningEnabled: checked })
+        try {
+          const res = await api('/api/turn-notify/config', { method: 'POST', body: JSON.stringify({ folderRowRunningEnabled: checked }) })
+          setConfig({ ...DEFAULT_CONFIG, ...res })
+          patch('会话行运行点已' + (res.folderRowRunningEnabled !== false ? '启用' : '停用') + ',刷新页面后生效')
+        } catch (error) {
+          setConfig((prev) => ({ ...prev, folderRowRunningEnabled: previous }))
           patch('切换失败:' + (error && error.message ? error.message : String(error)), 'error')
         }
       }
@@ -2393,6 +2412,12 @@ window.__ModuleLoader__.load({
                   h('span', null, '工作区运行标记')),
                 h('span', { className: 'tn-meta' }, '所有浏览器 · 刷新后生效'),
               ]),
+              field('会话行运行点', [
+                h('label', { className: 'tn-meta tn-switch', title: FOLD_ROW_SWITCH_TITLE },
+                  ...switchToggle({ checked: config.folderRowRunningEnabled !== false, 'aria-label': '会话行运行点', disabled: !configLoaded || busy || config.folderRunningEnabled === false, onChange: (e) => void toggleFolderRowRunning(e.target.checked) }),
+                  h('span', null, '会话行运行点')),
+                h('span', { className: 'tn-meta' }, config.folderRunningEnabled === false ? '工作区运行标记关闭时不生效' : '所有浏览器 · 刷新后生效'),
+              ]),
             ),
           ] : null,
           activeTab === '音效' ? [
@@ -2616,6 +2641,8 @@ window.__ModuleLoader__.load({
           const jobs = activityCtx.get('jobs')
           const sessionStatus = activityCtx.get('uiSession').sessionStatus
           let foldEnabled = null
+          // 行内运行点为独立开关,与总开关同一次配置读取决出;未决前不标行
+          let rowEnabled = null
           activityCtx.effect(() => {
             if (typeof MutationObserver === 'undefined' || typeof document.querySelectorAll !== 'function') return
             let disposed = false
@@ -2701,9 +2728,10 @@ window.__ModuleLoader__.load({
                 if (running) section.setAttribute(FOLD_RUNNING_FLAG, '')
                 else section.removeAttribute(FOLD_RUNNING_FLAG)
               })
-              // 会话行与组头同源同帧;行重建(宿主重渲染)由同一 MutationObserver
-              // 合批窗口触发重扫补齐,流式期间不额外增加扫描频率
-              syncRowMarks(state.sessionRows)
+              // 会话行与组头同源同帧;总开关或行开关任一关闭即整批撤标。
+              // 行重建(宿主重渲染)由同一 MutationObserver 合批窗口触发重扫补齐,
+              // 流式期间不额外增加扫描频率
+              syncRowMarks(foldEnabled === true && rowEnabled === true ? state.sessionRows : FOLD_NO_ROWS)
             }
             let scheduled = false
             const schedule = () => {
@@ -2718,9 +2746,11 @@ window.__ModuleLoader__.load({
             api('/api/turn-notify/config')
               .then((payload) => {
                 foldEnabled = payload ? payload.folderRunningEnabled !== false : true
+                rowEnabled = payload ? payload.folderRowRunningEnabled !== false : true
               })
               .catch(() => {
                 foldEnabled = true
+                rowEnabled = true
               })
               .finally(schedule)
             const unsubscribeSessions = sessions.list.subscribe(schedule)
