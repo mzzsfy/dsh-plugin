@@ -74,7 +74,7 @@ test('最近请求的六张汇总卡分别提示统计口径，速度显示可�
   const cards = renderSummary([row()])
   const expected = [
     ['平均用时', /开始到完成/], ['全程吞吐', /输出 token 总数除以全程用时总和/],
-    ['首字', /首个输出/], ['速度', /先用可信样本.*基准.*对数.*0\.1.*0\.5/],
+    ['首字', /首个输出/], ['速度', /^不可信请求使用加权算法进行平均$/],
     ['平均 Token', /四项/], ['平均预估', /已匹配定价/],
   ]
   assert.equal(cards.length, expected.length)
@@ -97,7 +97,7 @@ test('详情速度只给低可信估值添加星号与说明，缺数据时显�
   })
 })
 
-test('可信 100 tok/s 与偏离超过十倍的集中流一起汇总，集中流乘以 0.1', () => {
+test('可信 100 tok/s 与偏离超过五倍的集中流一起汇总，集中流乘以 0.1', () => {
   const burst = row({ streamSpanMs: 150, streamOutputTokens: 250, streamSampleReason: 'concentrated', usage: { outputTokens: 500 } })
   const normal = row({ streamSpanMs: 3000, streamOutputTokens: 300, usage: { outputTokens: 300 } })
   assert.equal(requestSpeedReading(burst, t).text, '1667 tok/s')
@@ -126,11 +126,25 @@ test('低可信请求各按同模型可信均速计算权重，模型无可信�
   assert.equal(speedCard.children[2].children[0], '3/6 条可信')
 })
 
-for (const [speed, expected] of [[100 * Math.sqrt(10), 149.8987152346549], [100 / Math.sqrt(10), 84.22064075423473]]) {
-  test(`可信基准 100、低可信速度 ${speed} 时，对数中点权重为 0.3`, () => {
+test('对数权重使均速接近舍入边界时，详情与底栏按同一投影顺序汇总', () => {
+  const rows = [
+    row({ streamOutputTokens: 16.8 - Number.EPSILON * 16, streamSpanMs: 1000 }),
+    row({ streamOutputTokens: 483, streamSpanMs: 1000, streamSampleReason: 'concentrated' }),
+    row({ streamOutputTokens: 3, streamSpanMs: 1000, streamSampleReason: 'small' }),
+  ]
+  const dockReading = core.requestSpeedText(core.summarizeRequestSpeed(rows).speed)
+  assert.equal(renderSummary(rows)[3].children[1].children[0], dockReading)
+})
+
+for (const [ratio, weight] of [[1.25, 0.5], [1.5, 0.5], [Math.sqrt(1.5 * 5), 0.3], [5, 0.1], [8, 0.1]]) {
+  test(`可信基准 100、偏离 ${ratio} 倍时，两侧低可信样本的权重均为 ${weight}`, () => {
     const normal = row({ streamSpanMs: 1000, streamOutputTokens: 100 })
-    const suspect = row({ streamSpanMs: 1000, streamOutputTokens: speed, streamSampleReason: 'concentrated' })
-    assert.ok(Math.abs(summarizeRequests([normal, suspect], []).speed - expected) < 1e-9)
+    for (const multiplier of [ratio, 1 / ratio]) {
+      const speed = 100 * multiplier
+      const suspect = row({ streamSpanMs: 1000, streamOutputTokens: speed, streamSampleReason: 'concentrated' })
+      const expected = (100 + speed * weight) / (1 + weight)
+      assert.ok(Math.abs(summarizeRequests([normal, suspect], []).speed - expected) < 1e-9)
+    }
   })
 }
 
@@ -139,7 +153,7 @@ test('没有可信样本时按逐条速度中位数计算偏离，缺量不参�
   const single = row({ streamSpanMs: 0, streamOutputTokens: null, streamSampleReason: 'concentrated', elapsedMs: 2000, reportedOutputTokens: 200 })
   const missing = row({ streamOutputTokens: null, streamSampleReason: 'usage', reportedOutputTokens: null })
   const summary = summarizeRequests([burst, single, missing], [])
-  assert.ok(Math.abs(summary.speed - 120.7549218079) < 1e-9)
+  assert.equal(summary.speed, 120)
   assert.equal(summary.speedSampleCount, 0)
   assert.equal(summary.speedFallbackCount, 2)
   assert.equal(summarizeRequests([missing], []).speed, null)

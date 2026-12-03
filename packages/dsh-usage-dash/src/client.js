@@ -918,7 +918,7 @@ const MESSAGES_ZH = {
   requestAverageElapsedHint: '从请求开始到完成的平均用时，包含首字前的等待、输出及收尾。只统计有有效全程用时的已完成请求。',
   requestThroughputHint: '用输出 token 总数除以全程用时总和。只纳入同时有输出用量和有效全程用时的请求，包括明确上报零输出的请求。',
   requestFirstTokenHint: '从请求开始到收到首个输出的平均时间。缺少首字时间的请求不参与。',
-  requestSpeedHint: '先用可信样本算基准。每条低可信请求优先参考同模型的可信均速，其次参考窗口的可信均速。全无可信样本时，基准取逐条可算速度的中位数。权重随对数偏离增大而降低，最低为 0.1，最高为 0.5。可信权重为 1，各样本的输出量和用时按同一权重汇总。',
+  requestSpeedHint: '不可信请求使用加权算法进行平均',
   requestMeanTokensHint: '取有用量记录的请求求平均，总 Token 包含未缓存输入、缓存读、缓存写和输出四项。',
   requestMeanCostHint: '只对已匹配定价的请求求平均，按请求开始时刻匹配费率。',
   requestSpeedFallbackCoverage: '{count} 条估算样本',
@@ -1317,7 +1317,7 @@ const MESSAGES_EN = {
   requestAverageElapsedHint: 'Average time from request start to completion, including the wait for first output, streaming, and finalization. Uses completed requests with valid durations.',
   requestThroughputHint: 'Total output tokens divided by total request time. Uses requests with both usage and valid durations, including those that explicitly report zero output.',
   requestFirstTokenHint: 'Average time from request start to the first output received. Uses requests with a recorded first-output time.',
-  requestSpeedHint: 'Each low-confidence request uses the trusted average for its model, or the window’s trusted average if its model has none. With no trusted samples, use the median of available speeds. The farther a speed is from its reference on a log scale, the lower its weight (0.1–0.5). Trusted samples have weight 1. Apply each weight to both tokens and time.',
+  requestSpeedHint: 'Low-confidence requests are averaged using weights',
   requestMeanTokensHint: 'Average across requests with usage records. Total tokens include uncached input, cache reads, cache writes, and output.',
   requestMeanCostHint: 'Average across requests with a matching price rule. Pricing uses the request start time.',
   requestSpeedFallbackCoverage: '{count} estimated samples',
@@ -3036,6 +3036,8 @@ function requestSpeedCoverage(t, sampleCount, fallbackCount, total) {
 
 const MIN_UNTRUSTED_SPEED_WEIGHT = 0.1
 const MAX_UNTRUSTED_SPEED_WEIGHT = 0.5
+const FULL_WEIGHT_SPEED_RATIO = 1.5
+const MIN_WEIGHT_SPEED_RATIO = 5
 
 function medianRequestRate(samples) {
   const rates = samples.map(({ rate }) => rate).sort((a, b) => a - b)
@@ -3081,11 +3083,14 @@ function summarizeRequestSpeed(rows) {
   if (untrusted.length > 0) {
     const windowRate = sampleCount > 0 ? streamTokens / streamMs : medianRequestRate(untrusted)
     const weightRange = MAX_UNTRUSTED_SPEED_WEIGHT - MIN_UNTRUSTED_SPEED_WEIGHT
+    const logRatioRange = Math.log(MIN_WEIGHT_SPEED_RATIO / FULL_WEIGHT_SPEED_RATIO)
     for (const pair of untrusted) {
       const model = trustedByModel.get(pair.model)
       const referenceRate = model ? model.tokens / model.ms : windowRate
-      const deviation = Math.abs(Math.log10(pair.rate / referenceRate))
-      const weight = Math.max(MIN_UNTRUSTED_SPEED_WEIGHT, MAX_UNTRUSTED_SPEED_WEIGHT - weightRange * deviation)
+      const ratio = Math.max(pair.rate / referenceRate, referenceRate / pair.rate)
+      const boundedRatio = clampValue(ratio, FULL_WEIGHT_SPEED_RATIO, MIN_WEIGHT_SPEED_RATIO)
+      const progress = Math.log(boundedRatio / FULL_WEIGHT_SPEED_RATIO) / logRatioRange
+      const weight = MIN_UNTRUSTED_SPEED_WEIGHT + weightRange * (1 - progress)
       weightedTokens += weight * pair.tokens
       weightedMs += weight * pair.ms
     }
@@ -5583,7 +5588,7 @@ ${HUD_CSS}
     }
 
     function RequestDetailsModal({ view, rules, t = defaultT, onClose }) {
-      const rows = Array.isArray(view?.rows) ? [...view.rows].reverse() : []
+      const rows = Array.isArray(view?.rows) ? view.rows : []
       const current = view?.open ?? null
       const [expanded, setExpanded] = useState(null)
       const [now, setNow] = useState(() => Date.now())
@@ -5671,7 +5676,7 @@ ${HUD_CSS}
         : null
 
       const bodyRows = []
-      rows.forEach((row, index) => {
+      rows.slice().reverse().forEach((row, index) => {
         const key = `${row.turn}:${row.step}`
         const open = expanded === key
         const cost = requestCostOf(row, rules)

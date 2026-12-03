@@ -224,9 +224,9 @@ test('混合窗口的官方弹窗与底栏共用对数加权均速，弹窗只�
   ] } })
   const portal = nodes(tree).find((node) => node.type === 'portal' && node.props.container === speedTarget)
   assert.deepEqual(portal.children.map((node) => [node.type, text(node)]), [
-    ['dt', '最近输出速度'], ['dd', '105 tok/s'],
+    ['dt', '最近输出速度'], ['dd', '103 tok/s'],
   ])
-  assert.equal(capture.text, '最近105 tok/s')
+  assert.equal(capture.text, '最近103 tok/s')
 })
 
 test('只有低可信读数时，弹窗和底栏沿用原格式显示兜底均速', () => {
