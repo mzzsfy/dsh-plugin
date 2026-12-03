@@ -8,6 +8,7 @@ import { register } from 'node:module'
 import { Context } from '@deepseek-ai/cordis'
 
 import { apply, __test, PROMPT_TEXT } from '../src/index.js'
+import { recoveryJournal } from '../src/recovery-journal.mjs'
 
 const FIBER_ACTIVE = 2
 const FIBER_UNLOADING = 5
@@ -319,6 +320,102 @@ test('设置重建启动扫描时，已排实时恢复仍投递且后续回合�
     await harness.listeners.get('session/event')(session, turnEnd(2))
     await harness.clock.runNext()
     assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['旧设置', '新设置'])
+  })
+})
+
+test('未结案的实时补发在插件代码重新加载后仍发送一次', async () => {
+  const end = { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'CUSTOM_UNHANDLED', message: 'reload fixture' } } } }
+  const harness = createHarness({ observe: () => ({ ...observation(), events: [...events, end] }) })
+  const session = { id: 's1', header: { id: 's1' }, seq: 4 }
+  const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0, continueText: '继续' }
+  await withGlobals(harness, async () => {
+    harness.agents.set(session.id, { session, status: 'idle', followup: (message) => harness.followups.push(message) })
+    await harness.start(config)
+    await harness.listeners.get('session/event')(session, end)
+    harness.restart()
+    const replacement = await import('../src/index.js?pending-real-reload')
+    await harness.start(config, replacement.apply)
+    while (harness.clock.timers.size) await harness.clock.runNext()
+    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['继续'])
+  })
+})
+
+test('重叠热更先接管未确认回执，不发送第二条补发', async () => {
+  const end = { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } }
+  const history = [...events, end]
+  const session = { id: 's1', header: { id: 's1' }, get seq() { return history.at(-1).seq + 1 } }
+  const hooks = { observe: () => ({ header: session.header, events: [...history] }) }
+  const oldGen = createHarness(hooks)
+  const newGen = createHarness(hooks, oldGen)
+  const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0 }
+  await withGlobals(oldGen, async () => {
+    oldGen.agents.set(session.id, { session, status: 'idle', followup(message) {
+      oldGen.followups.push(message)
+      history.push({ seq: session.seq, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [message] } })
+      throw new Error('admitted; wake unknown')
+    } })
+    await oldGen.start(config)
+    await oldGen.listeners.get('session/event')(session, end)
+    await oldGen.clock.runNext()
+    try {
+      await newGen.start(config)
+      for (let i = 0; i < 5 && newGen.clock.timers.size; i += 1) await newGen.clock.runNext()
+      assert.equal(oldGen.followups.length, 1)
+      assert.equal(newGen.clock.timers.size, 0)
+    } finally {
+      newGen.dispose()
+    }
+  })
+})
+
+test('冷扫首投已被宿主收录但未开回合，重新加载不重复唤醒', async () => {
+  const end = { seq: 3, time: 1_000_000, type: 'turn/end', data: { turn: 1, reason: { kind: 'max-tokens' } } }
+  const history = [...events, end]
+  let value = {}
+  const harness = createHarness({
+    observe: () => ({ ...observation(), events: [...history] }),
+    settings: { describe: () => [{ ns: 'keep-working', value }] },
+  })
+  await withGlobals(harness, async () => {
+    harness.agents.set('s1', { status: 'idle', followup(message) {
+      harness.followups.push(message)
+      history.push({ seq: 4, time: harness.clock.now(), type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, inserted: [message] } })
+    }, steer(message) { harness.followups.push(message) } })
+    const config = { pauseWhenOffline: false }
+    await harness.start(config)
+    await harness.clock.runNext()
+    assert.equal(harness.followups.length, 1)
+    value = { paused: true }
+    harness.listeners.get('loader/volatile-update')()
+    await Promise.resolve()
+    assert.equal(harness.clock.timers.size, 0)
+    harness.restart()
+    await harness.start(config)
+    value = { paused: false }
+    harness.listeners.get('loader/volatile-update')()
+    await Promise.resolve()
+    for (let i = 0; i < 8 && harness.clock.timers.size; i += 1) await harness.clock.runNext()
+    assert.equal(harness.followups.length, 1)
+    assert.equal(harness.clock.timers.size, 0)
+  })
+})
+
+test('旧暂停回执不遮住冷扫发现的新失败回合', async () => {
+  const end = { seq: 4, time: 1_000_000, type: 'turn/end', data: { turn: 2, reason: { kind: 'max-tokens' } } }
+  const history = [...events, { seq: 3, time: 1_000_000, type: 'turn/start', data: { turn: 2 } }, end]
+  const h = createHarness({ observe: () => ({ ...observation(), events: history }) })
+  await withGlobals(h, async () => {
+    recoveryJournal(h.home, () => {}).put({ id: 's1', seq: 1, turn: 1, open: true, cancelled: true, dueAt: h.clock.now() + 300_000 })
+    await h.start({ pauseWhenOffline: false })
+    // 模拟宿主恢复记录的观察迟到，先让冷扫拿到新尾态。
+    const [receipt] = h.clock.timers
+    const [receiptId, timer] = receipt
+    h.clock.timers.delete(receiptId)
+    h.clock.timers.set(receiptId, timer)
+    await h.clock.runNext()
+    assert.equal(h.followups.length, 1)
+    assert.equal(h.clock.timers.size, 0, '新尾态认领后取消旧回执的到期回调')
   })
 })
 
@@ -638,7 +735,7 @@ test('HMR 两代重叠: 旧代最终 dispose 不得清空新代已写入的待�
       assert.equal(shared.followups.length, 0, '首投失败后应保留待接管')
       oldGen.ctx.fiber.state = 5
       oldGen.dispose()
-      await newGen.clock.runNext()
+      for (let i = 0; i < 5 && shared.followups.length === 0; i += 1) await newGen.clock.runNext()
       assert.equal(shared.followups.length, 1, '旧代最终 dispose 不得清掉新代已写入的待接管')
     } finally {
       newGen.dispose()
@@ -753,7 +850,7 @@ test('待接管按 DSH_HOME 隔离: 其他 home 的扫描不得消费或丢弃�
   })
 })
 
-test('冷扫描物化跨过总截止时间: 不投递也不重排', async () => {
+test('冷扫已确认的会话物化跨过发现截止时间: 仍投递一次', async () => {
   const harness = createHarness({
     resume: (args, { agents, makeAgent }) => {
       harness.clock.advance(120_001)
@@ -764,7 +861,7 @@ test('冷扫描物化跨过总截止时间: 不投递也不重排', async () => 
     await harness.start()
     await harness.clock.runNext()
     assert.equal(harness.state.resumeCalls, 1)
-    assert.deepEqual(harness.followups, [])
+    assert.equal(harness.followups.length, 1)
     assert.equal(harness.clock.timers.size, 0)
     assert.equal(__test.streams(harness.home).pending, 0)
   })
@@ -799,7 +896,7 @@ test('待接管超过 freshMs 后弃用: 新代不得补投过期交接项', asy
   })
 })
 
-test('待接管投递持续失败: 按 1s→60s 退避且不越过 freshMs, 不得 0ms 自旋', async () => {
+test('已发现的冷扫补发越过 freshMs 仍按低频恢复，不重扫目录', async () => {
   let resolveResume
   let resumeStarted
   const resumeStartedPromise = new Promise((resolve) => { resumeStarted = resolve })
@@ -813,7 +910,8 @@ test('待接管投递持续失败: 按 1s→60s 退避且不越过 freshMs, 不�
     }),
     followup: (_message, state) => {
       state.followupFailures = (state.followupFailures ?? 0) + 1
-      throw new Error('投递失败')
+      if (state.followupFailures <= 7) throw new Error('投递失败')
+      harness.followups.push({})
     },
   })
   await withGlobals(harness, async () => {
@@ -830,13 +928,10 @@ test('待接管投递持续失败: 按 1s→60s 退避且不越过 freshMs, 不�
     const delays = []
     // 上限防止旧实现的 0ms 自旋把测试挂死: 超过预期序列即由下面的断言报错
     while (harness.clock.timers.size > 0 && delays.length < 12) delays.push(await harness.clock.runNext())
-    assert.deepEqual(
-      delays,
-      [5_000, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 52_000],
-      '失败投递必须走指数退避,并以 freshMs 窗口截断',
-    )
-    assert.equal(delays.includes(0), false, '不得 0ms 自旋')
-    assert.ok(harness.state.followupFailures >= 8, '每一轮重扫都要真正重试投递,窗口耗尽后放弃')
+    assert.ok(delays.includes(300_000), '快重试耗尽后进入低频')
+    assert.ok(delays.reduce((total, ms) => total + ms, 0) > 120_000)
+    assert.equal(harness.followups.length, 1, '不能受 freshMs 截断')
+    assert.equal(harness.state.listCalls, 2, '只重查已知会话，不持续扫描全量')
   })
 })
 

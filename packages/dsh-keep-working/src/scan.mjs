@@ -59,7 +59,7 @@ function recentPresent(events, turn) {
 }
 
 /** 尾部是否还有活;openTurn 表示回合没闭合,等同于被打断。 */
-function tailVerdict(events, nowTime, config, inbox = pendingInbox(events), freshWindow = true) {
+export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events), freshWindow = true) {
   let lastEnd
   let lastStart
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -125,7 +125,7 @@ function tailVerdict(events, nowTime, config, inbox = pendingInbox(events), fres
  * 冷启动扫描与实时路径分开配置:进程重启后说"dsh 已重启"是唯一能解释现状的信息,
  * 实时中断则沿用中断文案。截断 / 空回合 / 结案提醒各有专项文案,不并入重启文案。
  */
-function resumeText(config, verdict) {
+export function resumeText(config, verdict) {
   const reason = verdict.slice('resume:'.length)
   if (reason === 'queued') return QUEUED_RESUME_TEXT
   const template =
@@ -178,15 +178,12 @@ async function materialize(ctx, sessionId, presetId, inFlight, canResume) {
   }
   const live = ctx.agents.get(sessionId)
   if (live !== undefined) return { agent: live, reused: true }
-  const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
-  const agentOptions = selection === undefined ? undefined : { provider: selection.provider, model: selection.model }
   const pending = hostOwnsAgent
     ? Promise.resolve(controller.resolveAgent(sessionId)).then((result) => {
       if (result?.error !== undefined) throw result.error
     })
     : ctx.agents.resume({
       resumeSessionId: sessionId,
-      agentOptions,
       ...(resolved === undefined ? {} : { setup: (agentCtx) => presets.mount(agentCtx, resolved.id) }),
     })
   inFlight?.set(sessionId, pending)
@@ -419,16 +416,36 @@ export async function scanStoredSessions({
   scanDirectory = listFreshByDirectory,
   signal = undefined,
   isActive = undefined,
+  canDiscover = () => true,
   isRealtimeRecovering = () => false,
+  recoverFromScan,
 }) {
   const result = { listed: 0, scanned: 0, resumed: 0, complete: true, source: undefined, settled: false }
   const deadline = Date.now() + budgetMs
+  const diagnostic = (level, message) => {
+    try { ctx.logger?.[level]?.(message) } catch {}
+  }
   // 卸载/重建后旧代扫描必须立刻失效:每次 await 之后都重新确认,不能把消息补进新代运行期
   const active = () => signal?.aborted !== true && (isActive === undefined || isActive())
   const stop = () => {
     result.complete = false
     result.cancelled = true
     return result
+  }
+  function submitText(sessionId, agent, cursor, events, message, queued) {
+    const submit = () => {
+      if (!active() || readArchivedSessionIds(ctx).has(sessionId)) return false
+      if (ctx.agents.get(sessionId) !== agent || isDriving(agent) ||
+          (Number.isSafeInteger(agent.session?.seq) && agent.session.seq - 1 !== cursor)) {
+        throw new Error('提交前会话切面已变化或仍在执行')
+      }
+      if (!active()) return false
+      if (queued) agent.steer(message)
+      else agent.followup(message)
+      return true
+    }
+    if (recoverFromScan !== undefined) return recoverFromScan?.(sessionId, events, message.id, submit) === 'submitted'
+    return submit()
   }
   // 投递旧代在 resume 在途时物化出的 agent;retry 表示失败,调用方保留待重排,
   // handoff 表示旧 agent 已不可用,交回本代冷启动判定投给当前 live agent
@@ -454,6 +471,7 @@ export async function scanStoredSessions({
     let inbox
     let verdict
     let observedCursor
+    let observedEvents
     try {
       const observation = await query.observeSession(sessionId, { projectionMode: 'none', signal })
       try {
@@ -462,6 +480,7 @@ export async function scanStoredSessions({
           trace(`接管恢复跳过 ${sessionId}: 观察面不可用`)
           return 'retry'
         }
+        observedEvents = events
         observedCursor = observation.cursor ?? events.at(-1)?.seq ?? -1
         inbox = pendingInbox(events)
         verdict = tailVerdict(events, now(), config, inbox, false)
@@ -475,7 +494,7 @@ export async function scanStoredSessions({
     // 冷读期间的三重复核:本代失效、会话重新物化、已有回合在跑
     if (!active()) return 'retry'
     if (expired()) return 'handoff'
-    if (isRealtimeRecovering(sessionId)) return 'drop'
+    if (isRealtimeRecovering(sessionId, observedEvents)) return 'drop'
     const agent = ctx.agents.get(sessionId)
     if (agent !== pending.agent) {
       // 会话被重新物化:旧 agent 不能收消息,但新 agent 仍该由本代冷启动判定补投
@@ -510,6 +529,7 @@ export async function scanStoredSessions({
       }
       pendingTakeovers.delete(sessionId)
     }
+    let messageId
     try {
       if (inbox.count === 0 && rearmGoal(ctx, agent, config)) {
         result.resumed += 1
@@ -520,13 +540,14 @@ export async function scanStoredSessions({
         content: [{ type: 'text', text: resumeText(config, verdict) }],
         source: { kind: 'user' },
       })
-      if (inbox.count > 0) agent.steer(message)
-      else agent.followup(message)
+      messageId = message.id
+      if (!submitText(sessionId, agent, observedCursor, observedEvents, message, inbox.count > 0)) return 'drop'
       result.resumed += 1
       trace(`新代接管恢复 ${sessionId}`)
-      ctx.logger?.info?.(`[keep-working] 新代接管恢复 ${sessionId}`)
+      diagnostic('info', `[keep-working] 新代接管恢复 ${sessionId}`)
       return 'delivered'
     } catch (error) {
+      if (recoverFromScan?.(sessionId, observedEvents, messageId)) return 'drop'
       result.complete = false
       pendingTakeovers?.set(sessionId, pending)
       trace(`接管恢复失败 ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
@@ -601,7 +622,7 @@ export async function scanStoredSessions({
       break
     }
     // 存储量可能上千,逐个解码全量事件代价高;超出本轮预算就收手,下轮接着扫
-    if (Date.now() >= deadline) {
+    if (!canDiscover() || Date.now() >= deadline) {
       result.complete = false
       break
     }
@@ -645,11 +666,17 @@ export async function scanStoredSessions({
     let adjudicated = false
 
     let observation
+    let recoverableEvents
+    let messageId
     try {
       observation = await query.observeSession(sessionId, { projectionMode: 'none', signal })
       if (!active()) return stop()
       const events = observation?.events
-      if (!Array.isArray(events) || events.length === 0) {
+      if (!Array.isArray(events)) {
+        result.complete = false
+        continue
+      }
+      if (events.length === 0 || isDerivedSessionHeader(observation.header)) {
         adjudicated = true
         continue
       }
@@ -661,13 +688,15 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
+      recoverableEvents = events
       // 归档集合只在轮次开头快照过;observeSession 可能很慢,物化前必须复核权威集合
       let archivedNow
       try {
         archivedNow = readArchivedSessionIds(ctx)
       } catch (error) {
         trace(`归档集合复核失败,跳过 ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
-        result.complete = false
+        adjudicated = recoverFromScan?.(sessionId, recoverableEvents)
+        if (!adjudicated) result.complete = false
         continue
       }
       if (!active()) return stop()
@@ -676,12 +705,12 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      if (isRealtimeRecovering(sessionId)) {
+      if (isRealtimeRecovering(sessionId, recoverableEvents)) {
         adjudicated = true
         continue
       }
       const materialized = await materialize(ctx, sessionId, candidate.presetId, inFlightResumes,
-        () => active() && !isRealtimeRecovering(sessionId) && !readArchivedSessionIds(ctx).has(sessionId))
+        () => active() && !isRealtimeRecovering(sessionId, recoverableEvents) && !readArchivedSessionIds(ctx).has(sessionId))
       if (!active()) {
         // resume 在途时换代: agent 已经物化,交新代投递消息;新代据此重新接管该会话
         if (materialized.agent !== undefined && !materialized.reused && takeover?.({
@@ -717,7 +746,7 @@ export async function scanStoredSessions({
       }
       const agent = ctx.agents.get(sessionId)
       if (agent === undefined) throw new Error('物化失败: 未得到 live agent')
-      const observedCursor = observation.cursor ?? events.at(-1)?.seq
+      let observedCursor = observation.cursor ?? events.at(-1)?.seq
       if (Number.isInteger(agent.session?.seq) && agent.session.seq - 1 !== observedCursor) {
         const latest = await query.observeSession(sessionId, { projectionMode: 'none', signal })
         try {
@@ -728,13 +757,15 @@ export async function scanStoredSessions({
           if (ctx.agents.get(sessionId) !== agent || agent.session.seq - 1 !== latestCursor) {
             throw new Error('物化后会话仍在变化')
           }
+          recoverableEvents = latestEvents
+          observedCursor = latestCursor
           inbox = pendingInbox(latestEvents)
-          verdict = tailVerdict(latestEvents, now(), config, inbox)
+          verdict = tailVerdict(latestEvents, now(), config, inbox, false)
         } finally {
           latest?.[Symbol.dispose]?.()
         }
       }
-      if (!verdict.startsWith('resume') || isRealtimeRecovering(sessionId) || readArchivedSessionIds(ctx).has(sessionId)) {
+      if (!verdict.startsWith('resume') || isRealtimeRecovering(sessionId, recoverableEvents) || readArchivedSessionIds(ctx).has(sessionId)) {
         adjudicated = true
         continue
       }
@@ -754,7 +785,7 @@ export async function scanStoredSessions({
         result.resumed += 1
         adjudicated = true
         trace(`已交回 goal 驱动 ${sessionId}`)
-        ctx.logger?.info?.(`[keep-working] 重启恢复(goal) ${sessionId}`)
+        diagnostic('info', `[keep-working] 重启恢复(goal) ${sessionId}`)
         continue
       }
       const message = createUserMessage({
@@ -762,26 +793,35 @@ export async function scanStoredSessions({
         source: { kind: 'user' },
       })
       if (!active()) return stop()
-      // 有排队消息时必须插队唤醒:followup 会追加到 next-turn 队尾,排在用户消息之后
+      messageId = message.id
+      // 已有输入保持原位；提交前记录消息 ID，异常时用同一条记录复核。
       try {
-        if (inbox.count > 0) agent.steer(message)
-        else agent.followup(message)
+        if (!submitText(sessionId, agent, observedCursor, recoverableEvents, message, inbox.count > 0)) {
+          adjudicated = true
+          continue
+        }
       } catch (error) {
         // agent 已 live,后续轮次不会再走物化分支;把本次未完成的投递留待重排
-        pendingTakeovers?.set(sessionId, { sessionId, agent, inbox, verdict, at: Date.now() })
-        throw error
+        if (!recoverFromScan?.(sessionId, recoverableEvents, messageId)) {
+          pendingTakeovers?.set(sessionId, { sessionId, agent, inbox, verdict, at: Date.now() })
+          throw error
+        }
+        adjudicated = true
+        continue
       }
       result.resumed += 1
       adjudicated = true
       trace(`已恢复 ${sessionId}`)
-      ctx.logger?.info?.(`[keep-working] 重启恢复 ${sessionId}`)
+      diagnostic('info', `[keep-working] 重启恢复 ${sessionId}`)
     } catch (error) {
+      if (!active()) return stop()
       trace(`处理失败 ${sessionId ?? '?'}: ${error instanceof Error ? error.message : String(error)}`)
-      ctx.logger?.warn?.(
+      diagnostic('warn',
         `[keep-working] 扫描 ${sessionId} 失败: ${error instanceof Error ? error.message : String(error)}`,
       )
-      // 单会话失败不代表已裁决:下一轮必须重试,本轮也不能宣称扫完
-      result.complete = false
+      // 已识别的补发不受扫描窗口限制；未能读取的候选留给扫描退避。
+      adjudicated = recoverableEvents !== undefined && recoverFromScan?.(sessionId, recoverableEvents, messageId)
+      if (!adjudicated) result.complete = false
     } finally {
       // 中止或异常后撤销本会话的本代登记,下一轮/新代必须还能重新接管
       if (!adjudicated) seen.delete(sessionId)

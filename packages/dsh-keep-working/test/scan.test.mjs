@@ -2138,6 +2138,30 @@ test('scan 在途失效:isActive 变为 false 后不再物化恢复', async () =
   assert.deepEqual(h.resumed, [])
 })
 
+for (const takeover of [false, true]) {
+  test(`冷扫${takeover ? '接管' : '首投'}被协调引擎拒绝时不回退直投`, async () => {
+    const h = createHarness({ records: [record('s1', danglingTail)] })
+    const pendingTakeovers = new Map()
+    if (takeover) {
+      await h.ctx.agents.resume({ resumeSessionId: 's1' })
+      pendingTakeovers.set('s1', { sessionId: 's1', agent: h.ctx.agents.get('s1'), at: NOW })
+    }
+    let claims = 0
+    const result = await scanStoredSessions({
+      ctx: h.ctx,
+      config: resolveConfig(),
+      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW,
+      scanDirectory: () => undefined,
+      pendingTakeovers,
+      recoverFromScan() { claims += 1; return false },
+    })
+    assert.equal(claims, 1)
+    assert.equal(result.resumed, 0)
+    assert.deepEqual(h.sent, [])
+  })
+}
+
 test('scan 在途失效:AbortSignal 触发后停止后续会话', async () => {
   const abort = new AbortController()
   const h = createHarness({
