@@ -1048,7 +1048,7 @@ const MESSAGES_ZH = {
   'pricing.conditionsHint': '所有条件均满足时生效',
   'pricing.showOthers': '显示其他 {n} 条规则',
   'pricing.hideOthers': '收起其他规则',
-  'pricing.globalFallback': '全局默认价',
+  'pricing.globalFallback': '默认',
   'pricing.conflict': '同优先级冲突',
   'pricing.billing': '计费 {n}',
   'pricing.taken': '被接管 {n}',
@@ -1064,10 +1064,10 @@ const MESSAGES_ZH = {
   'pricing.editBaseOnly': '此处只修改默认价，时段价保持原样。',
   'pricing.confirmDeleteLayers': '确认删除全部价格（含时段价）',
   'pricing.fixStoredRule': '请先检查 {model} 的价格或时段。',
-  'pricing.reservedFallback': '*/* 是只读的全局默认价，请输入其他模型键。',
+  'pricing.reservedFallback': '*/* 的模型键不可改，请输入其他模型键。',
   'pricing.setInitialFallback': '设置全局默认价',
   'pricing.initialFallbackHint': '先保存普通模型时，*/* 的四项单价会设为 0。',
-  'pricing.confirmInitialFallback': '点「完成」保存 */*。保存后这条规则只读。',
+  'pricing.confirmInitialFallback': '点「完成」保存 */*。保存后模型键只读，价格仍可编辑。',
   'pricing.invalidResponse': '定价服务返回了无效响应。',
   'pricing.validationSummary': '请检查标出的定价字段。',
   'pricing.providerPattern': '平台模式',
@@ -1448,7 +1448,7 @@ const MESSAGES_EN = {
   'pricing.conditionsHint': 'All conditions must match',
   'pricing.showOthers': 'Show {n} other rules',
   'pricing.hideOthers': 'Hide other rules',
-  'pricing.globalFallback': 'Global fallback',
+  'pricing.globalFallback': 'Default',
   'pricing.conflict': 'Equal-priority conflict',
   'pricing.billing': 'Billing {n}',
   'pricing.taken': 'Overridden {n}',
@@ -1464,10 +1464,10 @@ const MESSAGES_EN = {
   'pricing.editBaseOnly': 'Only the default price is edited here. Time-based prices stay the same.',
   'pricing.confirmDeleteLayers': 'Delete all prices, including time-based prices?',
   'pricing.fixStoredRule': 'Check the prices or time conditions for {model} first.',
-  'pricing.reservedFallback': '*/* is the read-only global fallback. Enter a different model key.',
+  'pricing.reservedFallback': 'The */* model key cannot be renamed. Enter a different model key.',
   'pricing.setInitialFallback': 'Set global default price',
   'pricing.initialFallbackHint': 'Saving a model first sets all four */* prices to 0.',
-  'pricing.confirmInitialFallback': 'Select Done to save */*. Its prices will then be read-only.',
+  'pricing.confirmInitialFallback': 'Select Done to save */*. Its model key stays read-only; prices remain editable.',
   'pricing.invalidResponse': 'The pricing service returned an invalid response.',
   'pricing.validationSummary': 'Review the highlighted pricing fields.',
   'pricing.providerPattern': 'Provider pattern',
@@ -6969,7 +6969,7 @@ ${HUD_CSS}
                     'aria-label': `${t('pricing.copyGroup')} ${model}`,
                     title: t('pricing.copyGroup'), disabled: !onCopyGroup, onClick: () => onCopyGroup?.(model),
                   }, h(Icon, { paths: ICONS.copy })),
-                  model !== MODEL_UNROUTED && h('button', {
+                  h('button', {
                     type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
                     'aria-label': `${t('pricing.editRule')} #${first.index + 1} ${model}`,
                     title: t('pricing.editRule'), disabled: !onEditRule, onClick: () => onEditRule?.(first.index),
@@ -7110,12 +7110,15 @@ ${HUD_CSS}
         if (!activeSlots.has(target)) invalidStoredModel = source.rule.model
       }
       const active = draft.filter(rule => activeSlots.has(rule[DRAFT_SLOT]))
+      // 编辑既有兜底时只锁模型键;新建或改名到 */* 仍不允许
+      const editingFallback = Boolean(editor) && !editor.creating
+        && editor.before.some(rule => editor.slots.includes(rule[DRAFT_SLOT]) && rule.model === MODEL_UNROUTED)
       if (active.length) {
         const { model } = active[0]
         const modelPath = `${active[0][DRAFT_SLOT]}.model`
         if (active.filter(isDefaultLayer).length > 1) errors.set(modelPath, 'pricing.duplicateDefault')
         if (!isExactPricingModel(model) && !model.includes(MODEL_WILDCARD)) errors.set(modelPath, 'pricing.enterModel')
-        if (model === MODEL_UNROUTED && !canSetInitialFallback) errors.set(modelPath, 'pricing.reservedFallback')
+        if (model === MODEL_UNROUTED && !canSetInitialFallback && !editingFallback) errors.set(modelPath, 'pricing.reservedFallback')
         else if (draft.some(rule => !activeSlots.has(rule[DRAFT_SLOT]) && rule.model === model)) errors.set(modelPath, 'pricing.modelExists')
       }
       if (errors.size) return { errors, issue: invalidStoredModel ? 'pricing.fixStoredRule' : null, model: invalidStoredModel }
@@ -7151,10 +7154,12 @@ ${HUD_CSS}
       const base = layers.find(isDefaultLayer)
       const ordered = base ? [base, ...layers.filter(rule => rule !== base)] : layers
       const hasTimedPrices = layers.some(rule => !isDefaultLayer(rule))
+      // 兜底规则可改价与条件,模型键固定
+      const fallbackLocked = !creating && anchor.model === MODEL_UNROUTED
       return h('fieldset', { className: 'ud-card ud-pricing-fields ud-model-form', disabled: canSetInitialFallback && anchor.model === MODEL_UNROUTED && saving, 'aria-label': t(creating ? 'pricing.addExact' : 'pricing.editExact') },
         h('h3', null, t(creating ? 'pricing.addExact' : 'pricing.editExact')),
         h(PricingSuggestInput, { label: t('pricingModel'), value: anchor.model, options: suggestions, invalid: Boolean(modelError),
-          placeholder: t('pricing.pickModel'), describedBy: modelError ? `${slot}-name-error` : undefined,
+          readOnly: fallbackLocked, placeholder: t('pricing.pickModel'), describedBy: modelError ? `${slot}-name-error` : undefined,
           onChange: (model) => actions.rename(model.trim()) }),
         modelError ? h('span', { id: `${slot}-name-error`, className: 'ud-field-error' }, t(modelError)) : null,
         canSetInitialFallback ? h('div', { className: 'ud-pricing-line' },
@@ -7170,7 +7175,7 @@ ${HUD_CSS}
         validationMessage ? h('p', { className: 'ud-error', role: 'alert' }, validationMessage) : null,
         saveFeedback,
         h('div', { className: 'ud-pricing-toolrow' },
-          !creating ? h(DeleteArmedButton, { t, labelKey: 'pricing.deleteExact', confirmKey: hasTimedPrices ? 'pricing.confirmDeleteLayers' : 'confirmDelete',
+          !creating && !fallbackLocked ? h(DeleteArmedButton, { t, labelKey: 'pricing.deleteExact', confirmKey: hasTimedPrices ? 'pricing.confirmDeleteLayers' : 'confirmDelete',
             tone: 'danger', showLabel: true, disabled: saving || pricingWriteUncertain, onConfirm: onRemove }) : null,
           h('div', { className: 'ud-pricing-actions' },
             h('button', { type: 'button', className: 'ud-btn', disabled: saving, onClick: onCancel }, t('pricing.cancel')),
