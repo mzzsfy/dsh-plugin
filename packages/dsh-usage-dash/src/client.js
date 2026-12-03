@@ -918,7 +918,7 @@ const MESSAGES_ZH = {
   requestAverageElapsedHint: '从请求开始到完成的平均用时，包含首字前的等待、输出及收尾。只统计有有效全程用时的已完成请求。',
   requestThroughputHint: '用输出 token 总数除以全程用时总和。只纳入同时有输出用量和有效全程用时的请求，包括明确上报零输出的请求。',
   requestFirstTokenHint: '从请求开始到收到首个输出的平均时间。缺少首字时间的请求不参与。',
-  requestSpeedHint: '有可信样本时只用可信样本，将扣除首批后的估计输出量相加，除以首末输出间隔之和。没有可信样本时，用所有可估算样本按各自用时加权。可信依据包括输出量、接收时序及分布，并排除重试。下方计数为可信样本数 / 已完成请求数。',
+  requestSpeedHint: '先用可信样本算基准。每条低可信请求优先参考同模型的可信均速，其次参考窗口的可信均速。全无可信样本时，基准取逐条可算速度的中位数。权重随对数偏离增大而降低，最低为 0.1，最高为 0.5。可信权重为 1，各样本的输出量和用时按同一权重汇总。',
   requestMeanTokensHint: '取有用量记录的请求求平均，总 Token 包含未缓存输入、缓存读、缓存写和输出四项。',
   requestMeanCostHint: '只对已匹配定价的请求求平均，按请求开始时刻匹配费率。',
   requestSpeedFallbackCoverage: '{count} 条估算样本',
@@ -1317,7 +1317,7 @@ const MESSAGES_EN = {
   requestAverageElapsedHint: 'Average time from request start to completion, including the wait for first output, streaming, and finalization. Uses completed requests with valid durations.',
   requestThroughputHint: 'Total output tokens divided by total request time. Uses requests with both usage and valid durations, including those that explicitly report zero output.',
   requestFirstTokenHint: 'Average time from request start to the first output received. Uses requests with a recorded first-output time.',
-  requestSpeedHint: 'When trusted samples are available, use only those samples and weight their speeds by streaming time after the first batch. Otherwise, weight all available estimates by their respective durations. Trust depends on output volume, timing, and distribution. Retried requests are low confidence.',
+  requestSpeedHint: 'Each low-confidence request uses the trusted average for its model, or the window’s trusted average if its model has none. With no trusted samples, use the median of available speeds. The farther a speed is from its reference on a log scale, the lower its weight (0.1–0.5). Trusted samples have weight 1. Apply each weight to both tokens and time.',
   requestMeanTokensHint: 'Average across requests with usage records. Total tokens include uncached input, cache reads, cache writes, and output.',
   requestMeanCostHint: 'Average across requests with a matching price rule. Pricing uses the request start time.',
   requestSpeedFallbackCoverage: '{count} estimated samples',
@@ -3034,13 +3034,21 @@ function requestSpeedCoverage(t, sampleCount, fallbackCount, total) {
   return fallbackCount > 0 ? `${coverage} · ${t('requestSpeedFallbackCoverage', { count: fallbackCount })}` : coverage
 }
 
+const MIN_UNTRUSTED_SPEED_WEIGHT = 0.1
+const MAX_UNTRUSTED_SPEED_WEIGHT = 0.5
+
+function medianRequestRate(samples) {
+  const rates = samples.map(({ rate }) => rate).sort((a, b) => a - b)
+  const mid = Math.floor(rates.length / 2)
+  return rates.length % 2 ? rates[mid] : (rates[mid - 1] + rates[mid]) / 2
+}
+
 function summarizeRequestSpeed(rows) {
   let sampleCount = 0
   let streamTokens = 0
   let streamMs = 0
-  let fallbackCount = 0
-  let fallbackTokens = 0
-  let fallbackMs = 0
+  const trustedByModel = new Map()
+  const untrusted = []
   let elapsedCount = 0
   let elapsedMs = 0
   let throughputTokens = 0
@@ -3051,10 +3059,14 @@ function summarizeRequestSpeed(rows) {
       sampleCount += 1
       streamTokens += pair.tokens
       streamMs += pair.ms
+      if (row.model) {
+        const model = trustedByModel.get(row.model) ?? { tokens: 0, ms: 0 }
+        model.tokens += pair.tokens
+        model.ms += pair.ms
+        trustedByModel.set(row.model, model)
+      }
     } else if (pair) {
-      fallbackCount += 1
-      fallbackTokens += pair.tokens
-      fallbackMs += pair.ms
+      untrusted.push({ ...pair, model: row.model, rate: pair.tokens / pair.ms })
     }
     if (!Number.isFinite(row?.elapsedMs) || row.elapsedMs <= 0) continue
     elapsedCount += 1
@@ -3064,12 +3076,24 @@ function summarizeRequestSpeed(rows) {
       throughputMs += row.elapsedMs
     }
   }
+  let weightedTokens = streamTokens
+  let weightedMs = streamMs
+  if (untrusted.length > 0) {
+    const windowRate = sampleCount > 0 ? streamTokens / streamMs : medianRequestRate(untrusted)
+    const weightRange = MAX_UNTRUSTED_SPEED_WEIGHT - MIN_UNTRUSTED_SPEED_WEIGHT
+    for (const pair of untrusted) {
+      const model = trustedByModel.get(pair.model)
+      const referenceRate = model ? model.tokens / model.ms : windowRate
+      const deviation = Math.abs(Math.log10(pair.rate / referenceRate))
+      const weight = Math.max(MIN_UNTRUSTED_SPEED_WEIGHT, MAX_UNTRUSTED_SPEED_WEIGHT - weightRange * deviation)
+      weightedTokens += weight * pair.tokens
+      weightedMs += weight * pair.ms
+    }
+  }
   return {
-    speed: sampleCount > 0
-      ? streamTokens / (streamMs / MS_PER_SECOND)
-      : fallbackCount > 0 ? fallbackTokens / (fallbackMs / MS_PER_SECOND) : null,
+    speed: weightedMs > 0 ? weightedTokens / (weightedMs / MS_PER_SECOND) : null,
     sampleCount,
-    fallbackCount: sampleCount === 0 ? fallbackCount : 0,
+    fallbackCount: sampleCount === 0 ? untrusted.length : 0,
     averageElapsedMs: elapsedCount > 0 ? elapsedMs / elapsedCount : null,
     throughput: throughputMs > 0 ? throughputTokens / (throughputMs / MS_PER_SECOND) : null,
   }

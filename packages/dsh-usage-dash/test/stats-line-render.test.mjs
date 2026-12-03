@@ -215,16 +215,18 @@ test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关�
   assert.match(CLIENT_BODY, /recentSpeed: false, replaceSpeed: false/)
 })
 
-test('混合窗口的官方弹窗只追加最近输出速度一行，均速仅取合格样本', () => {
+test('混合窗口的官方弹窗与底栏共用对数加权均速，弹窗只追加速度行', () => {
   const speedTarget = {}
-  const tree = render({ speedTarget, target: null, recentSpeed: { rows: [
+  const capture = {}
+  const tree = render({ speedTarget, capture, prefs: { ...on, replaceSpeed: true }, target: null, recentSpeed: { rows: [
     { streamOutputTokens: 300, streamSpanMs: 3000, elapsedMs: 4000, reportedOutputTokens: 350 },
     { streamOutputTokens: 100, streamSpanMs: 150, streamSampleReason: 'concentrated', elapsedMs: 500, reportedOutputTokens: 200 },
   ] } })
   const portal = nodes(tree).find((node) => node.type === 'portal' && node.props.container === speedTarget)
   assert.deepEqual(portal.children.map((node) => [node.type, text(node)]), [
-    ['dt', '最近输出速度'], ['dd', '100 tok/s'],
+    ['dt', '最近输出速度'], ['dd', '105 tok/s'],
   ])
+  assert.equal(capture.text, '最近105 tok/s')
 })
 
 test('只有低可信读数时，弹窗和底栏沿用原格式显示兜底均速', () => {

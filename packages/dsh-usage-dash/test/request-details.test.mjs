@@ -74,7 +74,7 @@ test('最近请求的六张汇总卡分别提示统计口径，速度显示可�
   const cards = renderSummary([row()])
   const expected = [
     ['平均用时', /开始到完成/], ['全程吞吐', /输出 token 总数除以全程用时总和/],
-    ['首字', /首个输出/], ['速度', /有可信样本时只用可信样本.*没有可信样本时/],
+    ['首字', /首个输出/], ['速度', /先用可信样本.*基准.*对数.*0\.1.*0\.5/],
     ['平均 Token', /四项/], ['平均预估', /已匹配定价/],
   ]
   assert.equal(cards.length, expected.length)
@@ -97,24 +97,49 @@ test('详情速度只给低可信估值添加星号与说明，缺数据时显�
   })
 })
 
-test('Given 一个持续流和一个集中流 When 汇总 Then 仅使用可测速配对且输出平均仍统计两条', () => {
+test('可信 100 tok/s 与偏离超过十倍的集中流一起汇总，集中流乘以 0.1', () => {
   const burst = row({ streamSpanMs: 150, streamOutputTokens: 250, streamSampleReason: 'concentrated', usage: { outputTokens: 500 } })
   const normal = row({ streamSpanMs: 3000, streamOutputTokens: 300, usage: { outputTokens: 300 } })
   assert.equal(requestSpeedReading(burst, t).text, '1667 tok/s')
   assert.equal(requestSpeedReading(normal, t).text, '100 tok/s')
   assert.match(requestSpeedReading(burst, t).hint, /偏差可能较大.*输出集中到达/)
   const summary = summarizeRequests([normal, burst], [])
-  assert.equal(summary.speed, 100)
+  assert.ok(Math.abs(summary.speed - 325 / 3.015) < 1e-9)
   assert.equal(summary.speedSampleCount, 1)
   assert.equal(summary.outputTokens, 400)
 })
 
-test('没有合格样本时按耗时加权汇总低可信样本，缺量不参与', () => {
+test('低可信请求各按同模型可信均速计算权重，模型无可信样本时用窗口可信均速', () => {
+  const sample = (model, tokens, ms, reason = null) => row({
+    model, streamOutputTokens: tokens, streamSpanMs: ms, streamSampleReason: reason,
+  })
+  const rows = [
+    sample('a/model', 90, 1000), sample('a/model', 310, 3000), sample('b/model', 2000, 2000),
+    sample('a/model', 100, 1000, 'concentrated'), sample('b/model', 100, 1000, 'concentrated'),
+    sample('c/model', 400, 1000, 'concentrated'),
+  ]
+  const expected = (2400 + 50 + 10 + 200) / (6 + 0.5 + 0.1 + 0.5)
+  assert.ok(Math.abs(summarizeRequests(rows, []).speed - expected) < 1e-9)
+  assert.ok(Math.abs(summarizeRequests([...rows].reverse(), []).speed - expected) < 1e-9)
+  const speedCard = renderSummary(rows)[3]
+  assert.equal(speedCard.children[1].children[0], '375 tok/s')
+  assert.equal(speedCard.children[2].children[0], '3/6 条可信')
+})
+
+for (const [speed, expected] of [[100 * Math.sqrt(10), 149.8987152346549], [100 / Math.sqrt(10), 84.22064075423473]]) {
+  test(`可信基准 100、低可信速度 ${speed} 时，对数中点权重为 0.3`, () => {
+    const normal = row({ streamSpanMs: 1000, streamOutputTokens: 100 })
+    const suspect = row({ streamSpanMs: 1000, streamOutputTokens: speed, streamSampleReason: 'concentrated' })
+    assert.ok(Math.abs(summarizeRequests([normal, suspect], []).speed - expected) < 1e-9)
+  })
+}
+
+test('没有可信样本时按逐条速度中位数计算偏离，缺量不参与', () => {
   const burst = row({ streamSpanMs: 500, streamOutputTokens: 100, streamSampleReason: 'concentrated' })
-  const single = row({ streamSpanMs: 0, streamOutputTokens: null, streamSampleReason: 'concentrated', elapsedMs: 1500, reportedOutputTokens: 200 })
+  const single = row({ streamSpanMs: 0, streamOutputTokens: null, streamSampleReason: 'concentrated', elapsedMs: 2000, reportedOutputTokens: 200 })
   const missing = row({ streamOutputTokens: null, streamSampleReason: 'usage', reportedOutputTokens: null })
   const summary = summarizeRequests([burst, single, missing], [])
-  assert.equal(summary.speed, 150)
+  assert.ok(Math.abs(summary.speed - 120.7549218079) < 1e-9)
   assert.equal(summary.speedSampleCount, 0)
   assert.equal(summary.speedFallbackCount, 2)
   assert.equal(summarizeRequests([missing], []).speed, null)
@@ -163,7 +188,7 @@ test('Given 两条请求 When 汇总 Then 首字用均值、速度用加权、�
   const summary = summarizeRequests([
     row({ ttftMs: 1000, streamSpanMs: 2000, streamOutputTokens: 90, usage: { uncachedInputTokens: 0, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
     row({ step: 1, ttftMs: 3000, streamSpanMs: 6000, streamOutputTokens: 180, usage: { uncachedInputTokens: 0, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
-    row({ step: 2, model: null, ttftMs: null, streamSpanMs: null, streamOutputTokens: null, usage: { uncachedInputTokens: 0, outputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ step: 2, model: null, ttftMs: null, streamSpanMs: null, streamOutputTokens: null, reportedOutputTokens: null, usage: { uncachedInputTokens: 0, outputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
   ], rules)
   assert.equal(summary.count, 3)
   assert.equal(summary.ttftMs, 2000)
