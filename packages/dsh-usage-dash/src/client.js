@@ -911,10 +911,14 @@ const MESSAGES_ZH = {
   pricingRuleCount: '{n} 条规则',
   pricingNotConfigured: '未配置',
   replaceSpeed: '替换默认速度',
-  replaceSpeedDesc: '在用时胶囊显示最近流式速度，缺少样本时显示平均用时。',
+  replaceSpeedDesc: '在用时胶囊显示最近速度。没有合格样本时使用估算值，无法估算时显示平均用时。',
   replaceSpeedReading: '流式 {speed}',
+  replaceSpeedFallback: '估算 {speed}',
   replaceSpeedElapsed: '平均用时 {duration}',
   requestSpeedCoverage: '{valid}/{total} 条可测速',
+  requestSpeedFallbackCoverage: '{count} 条估算样本',
+  requestSpeedUnreliable: '此速度仅供参考，偏差可能较大。原因：{reason}。',
+  requestSpeedEndToEndHint: '按请求全程用时估算。',
   requestAverageElapsed: '平均用时',
   requestThroughput: '全程吞吐',
   requestTotalElapsed: '全程用时',
@@ -1301,10 +1305,14 @@ const MESSAGES_EN = {
   pricingRuleCount: '{n} rules',
   pricingNotConfigured: 'Not configured',
   replaceSpeed: 'Replace default speed',
-  replaceSpeedDesc: 'Show recent streaming speed in the time pill, or average request time when no stream qualifies.',
+  replaceSpeedDesc: 'Show recent speed in the time pill. Use an estimate when no stream qualifies, or average request time when speed cannot be estimated.',
   replaceSpeedReading: 'Stream {speed}',
+  replaceSpeedFallback: 'Est. {speed}',
   replaceSpeedElapsed: 'Avg time {duration}',
   requestSpeedCoverage: '{valid}/{total} measurable',
+  requestSpeedFallbackCoverage: '{count} estimated samples',
+  requestSpeedUnreliable: 'This estimate may differ substantially from the actual speed. Reason: {reason}.',
+  requestSpeedEndToEndHint: 'Estimated using the full request time.',
   requestAverageElapsed: 'Avg time',
   requestThroughput: 'End-to-end rate',
   requestTotalElapsed: 'Total request time',
@@ -2991,29 +2999,52 @@ function requestSpeedText(value, estimated = false) {
   return Number.isFinite(value) ? `${estimated ? '≈' : ''}${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER
 }
 
-function hasRequestSpeedSample(row) {
-  const tokens = row?.streamOutputTokens
-  return Number.isFinite(tokens) && tokens > 0 && Number.isFinite(row.streamSpanMs) && row.streamSpanMs > 0
+function requestSpeedPair(row) {
+  if (Number.isFinite(row?.streamOutputTokens) && row.streamOutputTokens > 0 && Number.isFinite(row.streamSpanMs) && row.streamSpanMs > 0) {
+    return { tokens: row.streamOutputTokens, ms: row.streamSpanMs, trusted: row.streamSampleReason == null, endToEnd: false }
+  }
+  if (Number.isFinite(row?.reportedOutputTokens) && row.reportedOutputTokens > 0 && Number.isFinite(row.elapsedMs) && row.elapsedMs > 0) {
+    return { tokens: row.reportedOutputTokens, ms: row.elapsedMs, trusted: false, endToEnd: true }
+  }
+  return null
 }
 
-function requestDecodeSpeed(row) {
-  if (!hasRequestSpeedSample(row)) return null
-  return row.streamOutputTokens / (row.streamSpanMs / MS_PER_SECOND)
+function requestSpeedReading(row, t) {
+  const pair = requestSpeedPair(row)
+  if (pair === null) return { text: COST_PLACEHOLDER, hint: null }
+  const text = requestSpeedText(pair.tokens / (pair.ms / MS_PER_SECOND), true)
+  if (pair.trusted) return { text, hint: null }
+  const reason = t(`requestSpeed.${row.streamSampleReason ?? 'timing'}`)
+  const hint = t('requestSpeedUnreliable', { reason })
+  return { text, hint: pair.endToEnd ? `${hint} ${t('requestSpeedEndToEndHint')}` : hint }
+}
+
+function requestSpeedCoverage(t, sampleCount, fallbackCount, total) {
+  const coverage = t('requestSpeedCoverage', { valid: sampleCount, total })
+  return fallbackCount > 0 ? `${coverage} · ${t('requestSpeedFallbackCoverage', { count: fallbackCount })}` : coverage
 }
 
 function summarizeRequestSpeed(rows) {
   let sampleCount = 0
   let streamTokens = 0
   let streamMs = 0
+  let fallbackCount = 0
+  let fallbackTokens = 0
+  let fallbackMs = 0
   let elapsedCount = 0
   let elapsedMs = 0
   let throughputTokens = 0
   let throughputMs = 0
   for (const row of rows) {
-    if (hasRequestSpeedSample(row)) {
+    const pair = requestSpeedPair(row)
+    if (pair?.trusted) {
       sampleCount += 1
-      streamTokens += row.streamOutputTokens
-      streamMs += row.streamSpanMs
+      streamTokens += pair.tokens
+      streamMs += pair.ms
+    } else if (pair) {
+      fallbackCount += 1
+      fallbackTokens += pair.tokens
+      fallbackMs += pair.ms
     }
     if (!Number.isFinite(row?.elapsedMs) || row.elapsedMs <= 0) continue
     elapsedCount += 1
@@ -3024,8 +3055,11 @@ function summarizeRequestSpeed(rows) {
     }
   }
   return {
-    speed: sampleCount > 0 ? streamTokens / (streamMs / MS_PER_SECOND) : null,
+    speed: sampleCount > 0
+      ? streamTokens / (streamMs / MS_PER_SECOND)
+      : fallbackCount > 0 ? fallbackTokens / (fallbackMs / MS_PER_SECOND) : null,
     sampleCount,
+    fallbackCount: sampleCount === 0 ? fallbackCount : 0,
     averageElapsedMs: elapsedCount > 0 ? elapsedMs / elapsedCount : null,
     throughput: throughputMs > 0 ? throughputTokens / (throughputMs / MS_PER_SECOND) : null,
   }
@@ -3096,6 +3130,7 @@ function summarizeRequests(rows, rules) {
     ttftMs: ttftCount > 0 ? ttftTotal / ttftCount : null,
     speed: requestSpeed.speed,
     speedSampleCount: requestSpeed.sampleCount,
+    speedFallbackCount: requestSpeed.fallbackCount,
     averageElapsedMs: requestSpeed.averageElapsedMs,
     throughput: requestSpeed.throughput,
     outputTokens: outputCount > 0 ? outputTokens / outputCount : null,
@@ -4588,6 +4623,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 @keyframes ud-request-pulse{0%,100%{opacity:.35}50%{opacity:1}}
 .ud-request-live-note{display:block;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);margin-top:2px}
 .ud-request-number{text-align:right}
+.ud-request-speed--uncertain{display:inline-flex;max-width:100%;vertical-align:middle;color:var(--dsw-alias-state-error-primary);cursor:help;white-space:nowrap}
+.ud-request-speed-value{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ud-request-speed-star{flex:none}
+.ud-tip:has(.ud-request-speed-hint){z-index:${MODAL_Z_INDEX + 1}}
 .ud-request-price{text-align:right;color:var(--dsw-alias-label-secondary)}
 .ud-request-model{max-width:150px;color:var(--dsw-alias-label-secondary)}
 .ud-request-chevron{display:inline-block;width:12px;color:var(--dsw-alias-label-tertiary);transition:transform .15s}
@@ -4658,7 +4697,7 @@ ${HUD_CSS}
 
     // 信息性悬浮的唯一入口:包装任意元素,悬停/聚焦显示自绘提示,替代原生 title。
     // 提示内容经 aria-describedby 关联到触发元素,读屏在聚焦时能念到,不只有鼠标能看
-    function HintText({ text, title, sections, className, tag = 'span', innerRef, tabIndex, children }) {
+    function HintText({ text, title, sections, className, tipClassName, tag = 'span', innerRef, tabIndex, children }) {
       const tipId = React.useId()
       const [anchor, setAnchor] = useState(null)
       const hasTip = Boolean(text || title || (sections && sections.length > 0))
@@ -4676,7 +4715,7 @@ ${HUD_CSS}
       }
       return h(tag, props, [
         children,
-        hasTip ? h(Tooltip, { key: 'tip', anchor }, anchor ? h(TipBody, { id: tipId, text, title, sections }) : null) : null,
+        hasTip ? h(Tooltip, { key: 'tip', anchor }, anchor ? h(TipBody, { id: tipId, text, title, sections, className: tipClassName }) : null) : null,
       ])
     }
 
@@ -5018,8 +5057,8 @@ ${HUD_CSS}
     }
 
     // 提示内容模型:标题 + 段落说明 + 分区 + 两列(标签左、数值右),子项弱化,色块沿用图例圆点
-    const TipBody = React.memo(function TipBody({ id, title, text, sections }) {
-      return h('div', { className: 'ud-tip-body', id, role: 'tooltip' },
+    const TipBody = React.memo(function TipBody({ id, title, text, sections, className }) {
+      return h('div', { className: cx('ud-tip-body', className), id, role: 'tooltip' },
         title ? h('div', { className: 'ud-tip-title' }, title) : null,
         text ? h('div', { className: 'ud-tip-text' }, text) : null,
         (sections ?? []).map((section, index) => h('div', {
@@ -5600,6 +5639,7 @@ ${HUD_CSS}
         const open = expanded === key
         const cost = requestCostOf(row, rules)
         const usage = row.usage
+        const speed = requestSpeedReading(row, t)
         bodyRows.push(h('tr', {
           key,
           className: cx('ud-request-row', open && 'ud-request-row--open'),
@@ -5621,7 +5661,11 @@ ${HUD_CSS}
             h('span', { className: 'ud-request-dot', 'aria-hidden': true }), t('requestCompleted'))),
           h('td', { className: 'ud-request-model', title: row.model ?? '' }, formatRequestRowModel(row.model)),
           h('td', { className: 'ud-request-number' }, requestDurationText(row.ttftMs, t)),
-          h('td', { className: 'ud-request-number' }, requestSpeedText(requestDecodeSpeed(row), true)),
+          h('td', { className: 'ud-request-number' }, speed.hint
+            ? h(HintText, { className: 'ud-request-speed--uncertain', tipClassName: 'ud-request-speed-hint', title: speed.text, text: speed.hint },
+                h('span', { className: 'ud-request-speed-value' }, speed.text),
+                h('span', { className: 'ud-request-speed-star' }, '*'))
+            : speed.text),
           h('td', { className: 'ud-request-number' }, usage ? requestTokenText(usage.outputTokens) : COST_PLACEHOLDER),
           h('td', { className: 'ud-request-number' }, requestTokenText(requestTotalTokens(row))),
           h('td', { className: 'ud-request-price' }, cost ? requestCostText(cost.total, currency) : COST_PLACEHOLDER)))
@@ -5657,7 +5701,7 @@ ${HUD_CSS}
                     requestDetailLine(t('requestDecode'), requestDurationText(row.decodeMs, t)),
                     requestDetailLine(t('requestTotalElapsed'), requestDurationText(row.elapsedMs, t)),
                     requestDetailLine(t('requestStreamSpan'), requestDurationText(row.streamSpanMs, t)),
-                    ...(hasRequestSpeedSample(row) ? [] : [requestDetailLine(t('requestSpeed'), t(`requestSpeed.${row.streamSampleReason ?? 'timing'}`))]),
+                    ...(row.streamSampleReason ? [requestDetailLine(t('requestSpeed'), t(`requestSpeed.${row.streamSampleReason}`))] : []),
                   ], 'timing'),
                   requestDetailSection(t('requestCost'), priced ? [
                     requestDetailLine(t('requestCostInput'), requestCostText(bucketCostOf(cost.price, 'input', usage?.uncachedInputTokens), currency)),
@@ -5706,9 +5750,7 @@ ${HUD_CSS}
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestSpeed')),
             h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed, true)),
-            h('span', { className: 'ud-request-metric-label' }, t('requestSpeedCoverage', {
-              valid: summary.speedSampleCount, total: summary.count,
-            }))),
+            h('span', { className: 'ud-request-metric-label' }, requestSpeedCoverage(t, summary.speedSampleCount, summary.speedFallbackCount, summary.count))),
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestMeanTokens')),
             h('span', { className: 'ud-request-metric-value' }, requestTokenText(summary.totalTokens))),
@@ -6076,9 +6118,9 @@ ${HUD_CSS}
       const recentSpeed = recent?.speed ?? null
       const recentSpeedReading = requestSpeedText(recentSpeed, true)
       const recentElapsed = recent?.averageElapsedMs ?? null
-      const speedCoverage = recent ? t('requestSpeedCoverage', { valid: recent.sampleCount, total: recentRows.length }) : null
+      const speedCoverage = recent ? requestSpeedCoverage(t, recent.sampleCount, recent.fallbackCount, recentRows.length) : null
       let replacementSpeedText = COST_PLACEHOLDER
-      if (recentSpeed !== null) replacementSpeedText = t('replaceSpeedReading', { speed: recentSpeedReading })
+      if (recentSpeed !== null) replacementSpeedText = t(recent.fallbackCount > 0 ? 'replaceSpeedFallback' : 'replaceSpeedReading', { speed: recentSpeedReading })
       else if (recentElapsed !== null) replacementSpeedText = t('replaceSpeedElapsed', { duration: formatDuration(recentElapsed, t) })
       useSpeedCapsulePatch(speedAnchorRef, prefs.recentSpeed && prefs.replaceSpeed ? replacementSpeedText : null)
       useLayoutEffect(() => {

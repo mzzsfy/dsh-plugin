@@ -162,12 +162,15 @@ function streamSampleOf(stream, startedAt, completedAt, outputTokens, attempts) 
     total += volume
   }
   const streamSpanMs = first === undefined ? null : last - first
-  const rejected = (streamSampleReason) => ({ streamSpanMs, streamOutputTokens: null, streamSampleReason })
-  if (attempts !== 1) return rejected('retry')
-  if (outputTokens === null) return rejected('usage')
-  if (outputTokens < MIN_STREAM_OUTPUT_TOKENS) return rejected('small')
-  if (streamSpanMs === null) return rejected('timing')
-  if (streamSpanMs === 0) return rejected('concentrated')
+  const streamOutputTokens = streamSpanMs > 0 && outputTokens > 0
+    ? outputTokens * ((total - volumes.get(first)) / total)
+    : null
+  const sample = (streamSampleReason) => ({ streamSpanMs, streamOutputTokens, streamSampleReason })
+  if (attempts !== 1) return sample('retry')
+  if (outputTokens === null) return sample('usage')
+  if (outputTokens < MIN_STREAM_OUTPUT_TOKENS) return sample('small')
+  if (streamSpanMs === null) return sample('timing')
+  if (streamSpanMs === 0) return sample('concentrated')
 
   const segments = Array(STREAM_SEGMENTS).fill(0)
   for (const [time, volume] of volumes) {
@@ -176,13 +179,9 @@ function streamSampleOf(stream, startedAt, completedAt, outputTokens, attempts) 
   }
   const populated = segments.filter((volume) => volume >= MIN_SEGMENT_CONTENT_SHARE * total).length
   if (populated < MIN_POPULATED_SEGMENTS || Math.max(...segments) > MAX_SEGMENT_CONTENT_SHARE * total) {
-    return rejected('concentrated')
+    return sample('concentrated')
   }
-  return {
-    streamSpanMs,
-    streamOutputTokens: outputTokens * ((total - volumes.get(first)) / total),
-    streamSampleReason: null,
-  }
+  return sample(null)
 }
 
 const applyRecentRequestsEvent = (state, event) => {
@@ -266,7 +265,7 @@ const applyRecentRequestsEvent = (state, event) => {
 
 export const recentRequestsProjectionDefinition = {
   key: 'usageDashRecentRequests',
-  stateVersion: 3,
+  stateVersion: 4,
   stateSchema,
   init: () => ({ route: null, open: null, rows: [] }),
   apply: applyRecentRequestsEvent,

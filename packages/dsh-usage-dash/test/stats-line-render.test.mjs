@@ -218,22 +218,25 @@ test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关�
 test('Given 明细窗口混有集中交付 When 查看最近速度 Then 正常流决定均速且提示覆盖率', () => {
   const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [
     { streamOutputTokens: 300, streamSpanMs: 3000 },
-    { streamOutputTokens: 300, streamSpanMs: null },
+    { streamOutputTokens: 100, streamSpanMs: 150, streamSampleReason: 'concentrated' },
   ] } })
   assert.match(text(tree), /最近输出速度≈100 tok\/s · 1\/2 条可测速/)
 })
 
-test('Given 只有集中交付 When 查看最近速度 Then 显示占位和零覆盖率', () => {
-  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [{ streamOutputTokens: 300, streamSpanMs: null }] } })
-  assert.match(text(tree), /最近输出速度— · 0\/1 条可测速/)
-})
-
-test('没有合格流速时胶囊显示平均用时，弹窗仍显示全程吞吐', () => {
+test('只有低可信读数时，弹窗和底栏都使用估算均速', () => {
   const capture = {}
   const tree = render({ capture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, target: null,
-    recentSpeed: { rows: [{ elapsedMs: 2000, reportedOutputTokens: 200, streamOutputTokens: null }] } })
+    recentSpeed: { rows: [{ streamOutputTokens: 100, streamSpanMs: 500, streamSampleReason: 'concentrated' }] } })
+  assert.match(text(tree), /最近输出速度≈200 tok\/s · 0\/1 条可测速 · 1 条估算样本/)
+  assert.equal(capture.text, '估算 ≈200 tok/s')
+})
+
+test('缺输出量时胶囊显示平均用时，弹窗保留全程吞吐占位', () => {
+  const capture = {}
+  const tree = render({ capture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, target: null,
+    recentSpeed: { rows: [{ elapsedMs: 2000, reportedOutputTokens: null, streamOutputTokens: null }] } })
   assert.equal(capture.text, '平均用时 2秒')
-  assert.match(text(tree), /全程吞吐100 tok\/s/)
+  assert.match(text(tree), /全程吞吐—/)
   assert.match(text(tree), /0\/1 条可测速/)
 })
 

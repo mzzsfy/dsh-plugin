@@ -90,7 +90,8 @@ for (const [name, records, reason, span] of [
     const row = completed(records)
     assert.equal(row.streamSpanMs, span)
     assert.equal(row.streamSampleReason, reason)
-    assert.equal(row.streamOutputTokens, null)
+    const estimated = name === '两个大批间隔 500ms' ? 150 : name === '首批 190 后补两批各 5' ? 15 : null
+    assert.equal(row.streamOutputTokens, estimated)
     assert.equal(row.reportedOutputTokens, 300)
   })
 }
@@ -113,7 +114,7 @@ for (const [volumes, reason] of [
     const row = completed([textRun(2000, [25, 25, 25, 25], volumes.map((size) => 'x'.repeat(size)))])
     assert.equal(row.streamSampleReason, reason)
     assert.equal(row.streamSpanMs, 100)
-    assert.equal(row.streamOutputTokens, reason === null ? 120 : null)
+    assert.equal(row.streamOutputTokens, volumes[0] === 60 ? 120 : 117)
   })
 }
 
@@ -174,7 +175,7 @@ for (const markers of [[], [ev('llm/retry-started', 2500, { turn: 0, step: 0 })]
     const row = completed([textRun(3000, [1500])], {}, [attempt(2000, 0, 0, 1500), ...markers])
     assert.equal(row.attempts, 2)
     assert.equal(row.firstTokenTime, 1500)
-    assert.equal(row.streamOutputTokens, null)
+    assert.equal(row.streamOutputTokens, 150)
     assert.equal(row.streamSampleReason, 'retry')
     assert.equal(row.reportedOutputTokens, 300)
   })
