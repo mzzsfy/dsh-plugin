@@ -93,27 +93,86 @@ test('推荐检查允许宿主使用 120 秒预算，额外保留响应余量', 
   await pending
 })
 
-test('推荐探针目标剪枝后无变化时收敛，分别说明失败、未执行、未探测', async t => {
+test('应用推荐配置只写配置，不探针也不剪枝', async t => {
+  const calls = []
+  const routes = [route('quotes', 'broken'), route('kline'), route('catalog'), route('trend')]
+  const value = runtime(t, async (url, options) => {
+    calls.push({ path: url.pathname, body: options?.body ? JSON.parse(options.body) : null })
+    if (url.pathname.endsWith('/configuration')) return ok({ revision: 2, serverEpoch: 'a' })
+    return ok(snapshot({ seq: 2 }))
+  })
+  value.applySnapshot({ ...snapshot(), suggested: { providers: [...providers, { id: 'broken' }], routes } })
+  value.updateView({ view: 'list', overlay: 'settings' })
+  await value.applyRecommended()
+  assert.equal(calls.filter(call => call.path.endsWith('/provider-check')).length, 0, '应用不做探针')
+  assert.equal(value.getSnapshot().view.overlay, null, '应用后关闭设置页，提示才看得见')
+  const write = calls.find(call => call.path.endsWith('/configuration'))
+  assert.deepEqual(write.body.routes.map(r => r.capability), ['quotes', 'kline', 'catalog', 'trend'], '推荐矩阵原样写入')
+  assert.equal(write.body.routes[0].primaryInstanceId, 'broken', '探针未跑，失败来源不会被剪掉')
+  const notice = value.getSnapshot().view.notice
+  assert.match(notice, /已应用推荐配置/)
+  assert.match(notice, /检查推荐配置/, '应用后指向独立的检查入口')
+  assert.doesNotMatch(notice, /项.*(失败|未测)/, '应用不再把探针计数写进提示')
+  assert.equal(value.getSnapshot().view.recommendedCheck, null, '应用清掉旧的检查结果')
+})
+
+test('检查推荐配置逐能力探针并保留失败明细，不含分时遗漏', async t => {
   const calls = []
   const routes = [route('quotes', 'broken'), route('kline'), route('catalog'), route('trend')]
   const value = runtime(t, async (url, options) => {
     const body = JSON.parse(options.body)
     calls.push({ path: url.pathname, body })
-    if (url.pathname.endsWith('/configuration')) return ok({ revision: 2, serverEpoch: 'a' })
-    const checks = body.capabilities.flatMap(capability => capability === 'quotes'
-      ? [{ status: 'denied', providerInstanceId: 'broken', capability, market: 'XSHG' }]
-      : [{ status: capability === 'kline' ? 'skipped' : 'ready', providerInstanceId: 'primary', capability, market: 'XSHG' }])
+    const checks = body.capabilities.flatMap(capability => body.routes.filter(r => r.capability === capability).flatMap(r => [{
+      providerInstanceId: r.primaryInstanceId, capability, market: r.market, ms: 7,
+      status: capability === 'catalog' ? 'denied' : 'ready',
+      ...(capability === 'catalog' ? { error: { code: 'NETWORK', message: '与行情来源的连接已断开' } } : {}),
+    }]))
     return ok({ checks })
   })
   value.applySnapshot({ ...snapshot(), suggested: { providers: [...providers, { id: 'broken' }], routes } })
+  await value.checkRecommended()
+  assert.ok(calls.every(call => call.path.endsWith('/provider-check')), '检查只读，不写配置')
+  assert.deepEqual(calls.map(call => call.body.capabilities.join(',')), ['quotes', 'kline', 'trend', 'catalog'], '一次请求只探一个能力，分时在目录前')
+  const probed = calls.flatMap(call => call.body.capabilities)
+  for (const capability of ['quotes', 'kline', 'catalog', 'trend']) assert.ok(probed.includes(capability), `${capability} 必须被探测`)
+  const result = value.getSnapshot().view.recommendedCheck
+  assert.equal(result.total, 4)
+  assert.equal(result.ready, 3)
+  const catalog = result.groups.find(group => group.capability === 'catalog')
+  assert.equal(catalog.denied, 1)
+  assert.equal(catalog.failures.map(failure => `${failure.market}:${failure.error.code}`).join('|'), 'XSHG:NETWORK')
+  assert.equal(result.groups.find(group => group.capability === 'trend').ready, 1, '分时没有单独的结果组')
+  assert.equal(value.getSnapshot().data.control.revision, 1, '检查不动配置版本')
+})
+
+test('推荐配置缺失时应用与检查都报错且不发请求', async t => {
+  const calls = []
+  const value = runtime(t, async url => { calls.push(url.pathname); return ok({}) })
+  value.applySnapshot(snapshot())
   await value.applyRecommended()
-  assert.deepEqual(calls.filter(call => call.path.endsWith('/provider-check')).map(call => call.body.capabilities), [['quotes'], ['kline'], ['catalog']])
-  const write = calls.find(call => call.path.endsWith('/configuration'))
-  assert.deepEqual(write.body.routes.map(r => r.capability), ['quotes', 'kline', 'catalog', 'trend'], '保留无替代源的失败路由，允许用户后续重试')
-  assert.match(value.getSnapshot().view.notice, /1 项.*失败/)
-  assert.match(value.getSnapshot().view.notice, /1 项.*未测/)
-  assert.match(value.getSnapshot().view.notice, /分时.*未探测/)
-  assert.doesNotMatch(value.getSnapshot().view.notice, /全部就绪|全部市场可用/)
+  assert.equal(value.getSnapshot().error, '推荐配置不可用')
+  await value.checkRecommended()
+  assert.equal(value.getSnapshot().error, '推荐配置不可用')
+  assert.equal(calls.length, 0)
+})
+
+test('检查中途失败保留已完成的能力结果，并清掉进度', async t => {
+  const routes = [route('quotes'), route('kline')]
+  let index = 0
+  const value = runtime(t, async (url, options) => {
+    const body = JSON.parse(options.body)
+    index += 1
+    if (index === 2) throw new Error('网络中断')
+    return ok({ checks: body.capabilities.map(capability => ({ providerInstanceId: body.routes.find(r => r.capability === capability).primaryInstanceId, capability, market: 'XSHG', ms: 3, status: 'ready' })) })
+  })
+  value.applySnapshot({ ...snapshot(), suggested: { providers, routes } })
+  await assert.rejects(() => value.checkRecommended(), /连接股票工具失败/)
+  const result = value.getSnapshot().view.recommendedCheck
+  assert.equal(result.total, 1, '失败前已完成的能力留在面板里')
+  assert.equal(result.groups.map(group => group.capability).join('|'), 'quotes')
+  assert.ok(value.getSnapshot().error.length > 0, '错误进横幅')
+  assert.equal(value.getSnapshot().view.checkProgress ?? null, null)
+  assert.equal(value.getSnapshot().busy.checkRecommended, false, '失败也清 busy')
 })
 
 for (const [label, newer] of [

@@ -14,6 +14,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) {
     : join(process.env.DSH_REAL_HOME, '.cache', 'ms-playwright')
 }
 const { chromium } = await import('playwright')
+const { browserEnv } = await import('./browser-env.mjs')
 
 const VENDOR = fileURLToPath(new URL('../vendor/lightweight-charts.standalone.production.js', import.meta.url))
 const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
@@ -43,7 +44,10 @@ const BOLL_LOW = 18.662, BOLL_HIGH = 2585.68
 
 let browser, page, errors
 before(async () => {
-  browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome' })
+  browser = await chromium.launch({
+    channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome',
+    env: browserEnv(),
+  })
   page = await browser.newPage({ viewport: { width: 1000, height: 1000 } })
   errors = []
   page.on('pageerror', error => errors.push(error.message))

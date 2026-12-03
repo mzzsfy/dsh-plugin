@@ -63,7 +63,7 @@ test('默认配置给每个市场一条独立的分时路由, 主源声明了 tr
       const instance = snap.control.providers.find(p => p.id === route.primaryInstanceId)
       assert.equal(targets.get(instance.adapterId).includes('trend'), true, `${route.id} 的主源必须声明分时`)
     }
-    // 推荐配置也要生成分时, 否则「应用推荐配置」会把分时删掉
+    // 推荐配置也要生成分时: 应用它时不剪枝, 缺了就等于装完没有分时
     assert.equal(idsOf(snap.suggested.routes).length, 8)
     // 分时子额度要覆盖浮窗最快档(3 秒一拍 = 20 次/分), 顶格会自己限流
     assert.equal(snap.control.providers.find(p => p.adapterId === 'eastmoney').budget.capabilityLimits.trend, 30)

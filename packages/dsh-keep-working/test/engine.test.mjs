@@ -82,21 +82,30 @@ function createFakeTimers(clock) {
   }
 }
 
-function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable } = {}) {
+function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable, injectFault, resolveAgent, journal, journalState } = {}) {
   let time = START_TIME
   const events = []
   const sent = []
   const steered = []
+  let messages = 0
   const handlers = new Map()
   const timers = createFakeTimers(() => time)
   // 故意不提供 deprecated 的 snapshotEvents:实时判定必须走 sessionQuery 观察面
-  const session = { id: 's1', header: header ?? (origin === undefined ? {} : { origin }), events }
+  const session = { id: 's1', header: header ?? (origin === undefined ? {} : { origin }), events,
+    get seq() { return (events.at(-1)?.seq ?? -1) + 1 },
+  }
   const agent = {
     id: 's1',
     session,
     inbox: { nextTurn: [] },
-    followup: (message) => sent.push(message),
-    steer: (message) => steered.push(message),
+    followup: (message) => {
+      injectFault?.('followup', message, events)
+      sent.push(message)
+    },
+    steer: (message) => {
+      injectFault?.('steer', message, events)
+      steered.push(message)
+    },
   }
   const query = {
     observeSession: async (id, options) => {
@@ -107,10 +116,13 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   }
   const ctx = {
     agents: {
-      get: (id) => (id === 's1' && (isAgentAvailable?.() ?? true) ? agent : undefined),
+      get: (id) => {
+        injectFault?.('agent')
+        return id === 's1' && (isAgentAvailable?.() ?? true) ? agent : undefined
+      },
       list: () => [agent],
     },
-    logger: { info() {}, warn() {} },
+    logger: { info() { injectFault?.('log') }, warn() {} },
     on: (name, handler) => {
       handlers.set(name, handler)
       return () => handlers.delete(name)
@@ -118,7 +130,11 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
     get: (name) => {
       if (name === 'sessionQuery') return query
       if (name === 'goals') return goals
-      if (name === 'workspaceRegistry') return { archivedSessionIds: archived }
+      if (name === 'sessionController' && resolveAgent !== undefined) return { resolveAgent: (id) => resolveAgent(id, agent) }
+      if (name === 'workspaceRegistry') {
+        injectFault?.('archive')
+        return { archivedSessionIds: archived }
+      }
       return undefined
     },
   }
@@ -127,8 +143,13 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
     config: resolveConfig(overrides),
     timers,
     now: () => time,
-    createUserMessage: (options) => ({ id: `auto-${sent.length + steered.length + 1}`, ...options }),
+    createUserMessage: (options) => {
+      injectFault?.('message')
+      return { id: `auto-${++messages}`, ...options }
+    },
     probe,
+    journal,
+    journalState,
   })
   engine.attach()
   const emit = (item) => {
@@ -163,6 +184,380 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
 }
 
 const textOf = (message) => message.content.map((block) => block.text).join('')
+
+async function drainRecovery(h, limit = 25) {
+  for (let index = 0; index < limit && h.timers.count() > 0; index += 1) {
+    h.advanceTo(h.timers.nextAt())
+    h.timers.flush(h.now())
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+const unknownFailure = { kind: 'error', error: { code: 'CUSTOM_UNHANDLED', message: 'fixture_unhandled' } }
+
+for (const phase of ['archive', 'agent', 'message', 'followup', 'steer']) {
+  test(`恢复故障注入：${phase} 连续抛未知错误后仍可补发一次`, async () => {
+    let failures = 4
+    const h = createHarness({ injectFault(stage) {
+      if (stage === phase && failures > 0) {
+        failures -= 1
+        throw new Error(`unexpected ${stage}`)
+      }
+    } })
+    await h.emit(turnStart(0, TURN))
+    if (phase === 'steer') await h.emit(queueAppend(1, 'next-turn'))
+    await h.emit(turnEnd(2, TURN, unknownFailure))
+    await drainRecovery(h)
+    assert.equal(failures, 0)
+    const delivered = phase === 'steer' ? h.steered : h.sent
+    assert.equal(delivered.length, 1)
+    assert.ok(delivered[0].content.every((block) => block.type === 'text'))
+    assert.equal(h.timers.count(), 0)
+  })
+}
+
+test('恢复故障注入：读会话快重试耗尽后仍会低频检查', async () => {
+  let failures = 6
+  const h = createHarness({ observe(_id, _options, events) {
+    if (failures-- > 0) throw new Error('unexpected observation error')
+    return { events: [...events] }
+  } })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
+
+test('恢复故障注入：live agent 缺席超过原上限，回来后仍收到继续', async () => {
+  let misses = 14
+  const h = createHarness({ isAgentAvailable: () => misses-- <= 0 })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
+
+test('恢复故障注入：启动时 journal 部分不可读、宿主查询未就绪，最终仍接回', async () => {
+  let listCalls = 0
+  let queries = 0
+  const end = turnEnd(0, TURN, unknownFailure)
+  const h = createHarness({
+    observe() {
+      if (++queries === 1) throw Object.assign(new Error('query source not mounted'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+      if (queries === 2) return { events: [] }
+      return { events: [end] }
+    },
+    journal: {
+      list(onReadError) {
+        if (listCalls++ === 0) {
+          onReadError(new Error('temporary entry read failure'))
+          return []
+        }
+        return [{ id: 's1', seq: 0, turn: TURN, dueAt: START_TIME }]
+      },
+      put() {},
+      remove() {},
+    },
+  })
+  h.session.events.push(end)
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.steered.length, 0)
+})
+
+test('恢复故障注入：观察恢复后只补文本，不重新武装目标', async () => {
+  let first = true
+  let goalWrites = 0
+  const h = createHarness({
+    observe(_id, _options, events) {
+      if (first) {
+        first = false
+        throw new Error('unexpected observation failure')
+      }
+      return { events: [...events] }
+    },
+    goals: {
+      get: () => ({ id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }),
+      resume() { goalWrites += 1 },
+    },
+  })
+  await h.emit(turnEnd(0, TURN, { kind: 'blocked' }))
+  await drainRecovery(h)
+  assert.equal(goalWrites, 0)
+  assert.equal(h.sent.length, 1)
+})
+
+test('发送失败后目标被真人暂停，不补文本', async () => {
+  let paused = false
+  const h = createHarness({
+    goals: { get: () => paused ? { phase: 'paused' } : undefined },
+    injectFault(stage) {
+      if (stage === 'followup' && !paused) throw new Error('send unavailable')
+    },
+  })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  h.timers.flush()
+  paused = true
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 0)
+  assert.equal(h.timers.count(), 0)
+})
+
+test('新回合取代旧补发且删除记录失败，重新启动不补发', async () => {
+  const records = new Map()
+  let failRemove = true
+  const journal = {
+    list: () => [...records.values()],
+    put: (entry) => records.set(entry.id, { ...entry }),
+    remove(id) {
+      if (failRemove) throw new Error('unexpected journal delete error')
+      records.delete(id)
+    },
+  }
+  const end = turnEnd(0, TURN, unknownFailure)
+  const old = createHarness({ journal })
+  await old.emit(end)
+  await old.emit(turnStart(1, TURN + 1))
+  old.engine.dispose()
+  const replacement = createHarness({ journal })
+  replacement.session.events.push(end)
+  failRemove = false
+  await drainRecovery(replacement)
+  assert.deepEqual(replacement.sent, [])
+  assert.equal(records.size, 0)
+})
+
+for (const reload of [false, true]) {
+  test(`暂停撤销落盘失败${reload ? '后换代' : '且解除暂停后'}，不重投旧消息并重试落盘`, async () => {
+    const records = new Map()
+    const journalState = { changes: new Map(), cancelUnrestored: false }
+    let writable = false
+    let attempts = 0
+    const journal = {
+      list: () => [...records.values()].map((entry) => ({ ...entry })),
+      put(entry) {
+        if (entry.cancelled && !writable) throw new Error('fixture: cancellation write failed')
+        records.set(entry.id, { ...entry })
+      },
+      remove: (id) => records.delete(id),
+    }
+    const end = turnEnd(0, TURN, unknownFailure)
+    let h = createHarness({ journal, journalState, injectFault(stage) {
+      if (stage === 'followup' && ++attempts === 1) throw new Error('fixture: before admission')
+    } })
+    await h.emit(end)
+    h.timers.flush()
+    assert.equal(attempts, 1)
+    assert.ok(records.get('s1')?.messageId)
+    h.engine.updateConfig(resolveConfig({ paused: true }))
+    assert.notEqual(records.get('s1')?.cancelled, true)
+    if (reload) {
+      h.engine.dispose()
+      assert.equal(h.timers.count(), 0)
+      h = createHarness({ journal, journalState, config: { paused: true } })
+      h.session.events.push(end)
+    }
+    h.engine.updateConfig(resolveConfig({ paused: false }))
+    await drainRecovery(h, 4)
+    assert.equal(attempts, 1, '未落盘的暂停撤销也不得被旧记录覆盖')
+    assert.equal(h.sent.length, 0)
+    assert.equal(h.engine.ownsRecovery('s1', [end]), true, '同一旧回合不能由冷扫绕过')
+    writable = true
+    await drainRecovery(h)
+    assert.equal(records.get('s1')?.cancelled, true)
+    await h.emit(turnStart(1, TURN + 1))
+    await h.emit(turnEnd(2, TURN + 1, unknownFailure))
+    await drainRecovery(h)
+    assert.equal(h.sent.length, 1, '暂停不能封锁之后的新回合')
+  })
+}
+
+for (const boundary of ['新回合', '排队输入']) {
+  test(`构造补发消息期间出现${boundary}，不按旧裁决投递`, async () => {
+    let injected = false
+    const h = createHarness({ injectFault(stage) {
+      if (stage !== 'message' || injected) return
+      injected = true
+      h.emit(boundary === '新回合' ? turnStart(1, TURN + 1) : queueAppend(1, 'next-turn'))
+    } })
+    await h.emit(turnEnd(0, TURN, unknownFailure))
+    await drainRecovery(h)
+    assert.equal(injected, true)
+    assert.deepEqual(h.sent, [])
+    assert.deepEqual(h.steered.map(textOf), boundary === '排队输入' ? ['继续'] : [])
+  })
+}
+
+test('有别的恢复持有记录时，冷扫请求不会绕开所有权投递', async () => {
+  const h = createHarness()
+  const end = turnEnd(0, TURN, unknownFailure)
+  await h.emit(end)
+  let submitted = 0
+  assert.notEqual(h.engine.recoverFromScan('s1', [end], 'scan-1', () => { submitted += 1 }), false)
+  assert.equal(submitted, 0)
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
+
+for (const unread of [false, true]) {
+  test(`启动即暂停时，${unread ? '暂时读不到' : '已落盘'}的旧补发不在解除暂停后复活`, async () => {
+    const end = turnEnd(0, TURN, unknownFailure)
+    const records = new Map([['s1', { id: 's1', seq: 0, turn: TURN, dueAt: START_TIME }]])
+    let readable = !unread
+    const h = createHarness({ config: { paused: true, scanOnBoot: false }, journal: {
+      list(onReadError) {
+        if (!readable) {
+          onReadError(new Error('fixture: read failed while pausing'))
+          return []
+        }
+        return [...records.values()].map((entry) => ({ ...entry }))
+      },
+      put: (entry) => records.set(entry.id, { ...entry }),
+      remove: (id) => records.delete(id),
+    } })
+    h.session.events.push(end)
+    h.engine.updateConfig(resolveConfig({ paused: false, scanOnBoot: false }))
+    readable = true
+    await drainRecovery(h)
+    assert.deepEqual(h.sent, [])
+    assert.equal(records.get('s1')?.cancelled, true)
+  })
+}
+
+test('暂停清理遇到旧记录不可读，解除后新回合的补发仍可跨代接回', async () => {
+  const journalState = { changes: new Map() }
+  const records = new Map([['old', { id: 'old', seq: 0, turn: TURN, dueAt: START_TIME }]])
+  let readable = false
+  const journal = {
+    list(onReadError) {
+      if (!readable) onReadError(new Error('fixture: old record unreadable'))
+      return [...records.values()].filter((entry) => readable || entry.id !== 'old').map((entry) => ({ ...entry }))
+    },
+    put: (entry) => records.set(entry.id, { ...entry }),
+    remove: (id) => records.delete(id),
+  }
+  let h = createHarness({ journal, journalState, config: { paused: true } })
+  h.engine.updateConfig(resolveConfig({ paused: false }))
+  const end = turnEnd(0, TURN, unknownFailure)
+  await h.emit(end)
+  h.engine.dispose()
+  readable = true
+  h = createHarness({ journal, journalState })
+  h.session.events.push(end)
+  await drainRecovery(h, 4)
+  assert.equal(records.get('old')?.cancelled, true)
+  assert.equal(h.sent.length, 1)
+})
+
+test('过期的撤销回执无法删除，仍不挡冷扫提交新回合', async () => {
+  let record = { id: 's1', seq: 0, turn: TURN, dueAt: START_TIME, cancelled: true }
+  const h = createHarness({ journal: {
+    list: () => [record],
+    put: (entry) => { record = { ...entry } },
+    remove() { throw new Error('fixture: record cannot be removed') },
+  } })
+  const history = [turnEnd(0, TURN, unknownFailure), turnStart(1, TURN + 1), turnEnd(2, TURN + 1, unknownFailure)]
+  h.session.events.push(...history)
+  await drainRecovery(h, 1)
+  let submitted = 0
+  h.engine.recoverFromScan('s1', history, 'new-cold', () => { submitted += 1 })
+  await drainRecovery(h)
+  assert.equal(submitted, 1)
+  assert.equal(record.seq, 2, '迟到的清理不能删除新回合的回执')
+})
+
+test('恢复故障注入：诊断日志失败不会中断重排', async () => {
+  let first = true
+  const h = createHarness({ injectFault(stage) {
+    if (stage === 'log') throw new Error('logger not ready')
+    if (stage === 'followup' && first) {
+      first = false
+      throw new Error('unexpected send error')
+    }
+  } })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
+
+test('恢复记录超过闲置状态上限时仍有所有权，卸载取消所有定时器', () => {
+  const entries = Array.from({ length: MAX_SESSION_STATES + 1 }, (_, i) => ({
+    id: `pending-${i}`, seq: 0, turn: TURN, dueAt: START_TIME,
+  }))
+  const h = createHarness({ journal: { list: () => entries } })
+  assert.ok(entries.every(({ id }) => h.engine.ownsRecovery(id)))
+  h.engine.dispose()
+  assert.equal(h.timers.count(), 0)
+})
+
+test('恢复故障注入：原会话物化连续报未知错误，恢复后只补一次文本', async () => {
+  let available = false
+  let attempts = 0
+  const h = createHarness({ isAgentAvailable: () => available, async resolveAgent() {
+    if (++attempts <= 5) throw new Error('unexpected materialization error')
+    available = true
+  } })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.steered.length, 0)
+})
+
+test('恢复故障注入：补发记录暂时写不进，恢复后只补一次文本', async () => {
+  let failures = 4
+  const h = createHarness({ journal: {
+    list: () => [],
+    put() { if (failures-- > 0) throw new Error('unexpected journal write error') },
+    remove() {},
+  } })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.timers.count(), 0)
+})
+
+test('发送前发现真人输入滞留时改用 steer 唤醒', async () => {
+  const h = createHarness()
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await h.emit(queueAppend(1, 'next-turn', '真人插话'))
+  await drainRecovery(h)
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(h.steered.map(textOf), ['继续'])
+})
+
+for (const [label, newer] of [
+  ['真人回合', turnStart(1, TURN + 1)],
+  ['用户停止', turnEnd(1, TURN + 1, { kind: 'aborted', reason: { kind: 'user' } })],
+]) {
+  test(`发送前补查到漏收的${label}时撤销旧补发`, async () => {
+    const h = createHarness()
+    await h.emit(turnEnd(0, TURN, unknownFailure))
+    h.session.events.push(newer)
+    await drainRecovery(h)
+    assert.deepEqual(h.sent, [])
+    assert.deepEqual(h.steered, [])
+  })
+}
+
+test('恢复故障注入：宿主已入队后抛错，复核时不重复发送', async () => {
+  const accepted = []
+  const h = createHarness({ injectFault(phase, message, events) {
+    if (phase !== 'followup') return
+    accepted.push(message.id)
+    events.push(event(1, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] }))
+    throw new Error('unexpected error after admission')
+  } })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(accepted.length, 1)
+  assert.equal(h.steered.length, 0)
+  assert.equal(h.timers.count(), 0)
+})
+
+test('恢复故障注入：离线探测同步抛错仍可投递', async () => {
+  const h = createHarness({ probe() { throw new Error('unexpected sync probe error') } })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
 
 test('S1 有文件写入且无 present:登记一次并发送结案提醒', async () => {
   const h = createHarness()
@@ -807,11 +1202,12 @@ test('S11s 接回定时器到点时回合在跑:顺延而不是抢方向', async
   h.agent.status = 'running'
   h.timers.flush()
   assert.equal(resumes, 1, '回合进行中不得 rearm')
-  assert.equal(h.timers.count(), 1, '必须顺延,不能丢')
-  // 回合结束(空闲)后到点接回
+  assert.deepEqual(h.sent, [], '回合进行中也不能投递 fallback')
+  // 先让目标接回，已排队的同回合重试必须取消。
   h.agent.status = 'idle'
-  h.timers.flush()
+  await drainRecovery(h)
   assert.equal(resumes, 2)
+  assert.ok(h.sent.length <= 1)
 })
 
 test('目标接回顺延时即使热更为零冷却也不会立即反复重试', async () => {
@@ -850,10 +1246,11 @@ test('S11o goals 服务缺失:回落补消息', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('S11p goals.get 抛错:回落补消息', async () => {
+test('S11p goals.get 抛错:延迟至可复核后补消息，不修改目标', async () => {
+  let ready = false
   const goals = {
     get: () => {
-      throw new Error('projection failed')
+      if (!ready) throw new Error('projection failed')
     },
     resume: () => assert.fail('读不到目标时不得武装'),
   }
@@ -862,6 +1259,9 @@ test('S11p goals.get 抛错:回落补消息', async () => {
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
   h.timers.flush()
+  assert.equal(h.sent.length, 0)
+  ready = true
+  await drainRecovery(h)
   assert.equal(h.sent.length, 1)
 })
 
@@ -1040,7 +1440,7 @@ test('只读查询识别在途观察与只剩定时器的读取重试', async ()
   assert.equal(h.engine.ownsRecovery('s1'), true, '读重试已经点火，但仍持有恢复权')
   retry.resolve(undefined)
   await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(h.engine.ownsRecovery('s1'), false)
+  assert.equal(h.engine.ownsRecovery('s1'), true, '无观察结果不等于已裁决')
 })
 
 test('只读查询识别只剩目标接回定时器的会话', async () => {
@@ -1141,13 +1541,16 @@ test('实时判定走 sessionQuery.observeSession,不读 deprecated 的 snapshot
   assert.deepEqual(seen, [{ id: 's1', options: { projectionMode: 'none' } }], '每回合只观察一次且不计算投影')
 })
 
-test('观察返回空值时不抛错也不发送', async () => {
-  const h = createHarness({ observe: () => undefined })
+test('观察暂时返回空值时保留补发，恢复后恰好发送一次', async () => {
+  let available = false
+  const h = createHarness({ observe: (_id, _options, events) => available ? { events: [...events] } : undefined })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'max-tokens' }))
-  assert.equal(h.timers.count(), 0)
   assert.equal(h.sent.length, 0)
+  available = true
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
 })
 
 test('会话状态表有界:闲置会话超过上限后回收最旧条目', () => {
@@ -1451,10 +1854,10 @@ test('S23 投递时没有 live agent:稍后重试,不丢弃恢复', async () => 
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'SERVER', message: 'boom' } }))
   h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
   assert.equal(h.sent.length, 0, 'agent 已被回收,本次投递失败')
   available = true
-  h.advanceTo(h.now() + 60_000)
-  h.timers.flush()
+  await drainRecovery(h)
   assert.equal(h.sent.length, 1, 'agent 回来后必须补投,不能把恢复抹掉')
 })
 

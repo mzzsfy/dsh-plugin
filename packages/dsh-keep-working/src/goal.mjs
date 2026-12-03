@@ -31,7 +31,7 @@ export function rearmGoal(ctx, agent, config, observedView) {
     }
     return false
   } catch (error) {
-    ctx.logger?.warn?.(`[keep-working] goal 恢复失败 ${agent?.id}: ${String(error)}`)
+    try { ctx.logger?.warn?.(`[keep-working] goal 恢复失败 ${agent?.id}: ${String(error)}`) } catch {}
     return false
   }
 }

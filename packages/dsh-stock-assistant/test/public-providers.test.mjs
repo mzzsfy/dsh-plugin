@@ -292,15 +292,45 @@ test('东财目录分页合并、市场过滤与身份冲突拒绝', async () =>
   const conflict = { now: () => 0, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ data: { total: 2, diff: [{ f12: '600519', f13: 1, f14: '重复' }, { f12: '600519', f13: 1, f14: '再次' }] } }) }) }
   await assert.rejects(eastmoney.catalog({ providerInstanceId: 'em', market: 'XSHG' }, conflict), e => e.code === 'BAD_PAYLOAD')
 })
-test('东财搜索联想过滤非A股与跨市场行', async () => {
-  const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: [
-    { Code: '600519', Name: '贵州茅台', PinYin: 'GZMT', MktNum: '1', Classify: 'AStock' },
-    { Code: '00700', Name: '腾讯控股', MktNum: '116', Classify: 'HKStock' },
-    { Code: '000001', Name: '平安银行', PinYin: 'PAYH', MktNum: '0', Classify: 'AStock' },
-  ] } }) }) }
+// 固件必须是真实响应的形状: 东财 suggest 的 Classify 按市场给 HK/JPX/KRX/LSE, 不是 *Stock
+const REAL_SUGGEST_ROWS = [
+  { Code: '600519', Name: '贵州茅台', PinYin: 'GZMT', MktNum: '1', Classify: 'AStock', SecurityTypeName: '沪A' },
+  { Code: '00700', Name: '腾讯控股', MktNum: '116', Classify: 'HK', SecurityTypeName: '港股' },
+  { Code: '000001', Name: '平安银行', PinYin: 'PAYH', MktNum: '0', Classify: 'AStock', SecurityTypeName: '深A' },
+  { Code: '7203', Name: '丰田汽车', MktNum: '176', Classify: 'JPX', SecurityTypeName: '日股' },
+  { Code: '005930', Name: '三星电子', MktNum: '177', Classify: 'KRX', SecurityTypeName: '韩股' },
+  { Code: 'SHEL', Name: '壳牌', MktNum: '155', Classify: 'LSE', SecurityTypeName: '英股' },
+  { Code: '19NY', Name: 'SHELL INTERNATIONAL FINANCE B.V', MktNum: '155', Classify: 'LSE', SecurityTypeName: '债券' },
+  { Code: '510300', Name: '沪深300ETF', MktNum: '1', Classify: 'ETF', SecurityTypeName: '沪ETF' },
+  { Code: '159915', Name: '创业板ETF联接', MktNum: '0', Classify: 'Fund', SecurityTypeName: '深基金' },
+  { Code: '830799', Name: '艾融软件', MktNum: '0', Classify: 'NEEQ', SecurityTypeName: '三板' },
+  { Code: 'SPX', Name: '标普500指数', MktNum: '105', Classify: 'UsStock', SecurityTypeName: '指数' },
+  { Code: '03173', Name: '腾讯法兴权证', MktNum: '116', Classify: 'HK', SecurityTypeName: '权证' },
+]
+test('东财搜索联想过滤跨市场行', async () => {
+  const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: REAL_SUGGEST_ROWS } }) }) }
   const result = await eastmoney.search({ providerInstanceId: 'em', market: 'XSHG', q: 'gzmt', limit: 10 }, ctx)
-  assert.deepEqual(result.items.map(i => i.code), ['600519'])
-  assert.equal(result.items[0].cnspell, 'gzmt')
+  assert.ok(result.items.some(i => i.code === '600519'))
+  assert.ok(!result.items.some(i => ['00700', '7203', '005930', 'SHEL', '19NY'].includes(i.code)), '只保留本市场股票')
+  assert.equal(result.items.find(i => i.code === '600519').cnspell, 'gzmt')
+})
+test('东财搜索按真实 Classify 命中港股/日韩英, 不把债券当股票', async () => {
+  const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: REAL_SUGGEST_ROWS } }) }) }
+  for (const [market, code] of [['XHKG', '00700'], ['XJPX', '7203'], ['XKRX', '005930'], ['XLON', 'SHEL']]) {
+    const result = await eastmoney.search({ providerInstanceId: 'em', market, q: code, limit: 10 }, ctx)
+    assert.deepEqual(result.items.map(i => i.code), [code], `${market} 搜索必须命中该市场股票`)
+  }
+  const lse = await eastmoney.search({ providerInstanceId: 'em', market: 'XLON', q: 'SHELL', limit: 10 }, ctx)
+  assert.ok(!lse.items.some(i => i.code === '19NY'), '英股债券不能混进股票候选')
+})
+test('东财搜索排除基金/三板/指数/权证, 保留 ETF', async () => {
+  const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: REAL_SUGGEST_ROWS } }) }) }
+  for (const [market, code] of [['XSHE', '159915'], ['XSHE', '830799'], ['XNAS', 'SPX'], ['XHKG', '03173']]) {
+    const result = await eastmoney.search({ providerInstanceId: 'em', market, q: code, limit: 10 }, ctx)
+    assert.ok(!result.items.some(item => item.code === code), `${code} 不是股票，不能进入候选`)
+  }
+  const etf = await eastmoney.search({ providerInstanceId: 'em', market: 'XSHG', q: '510300', limit: 10 }, ctx)
+  assert.ok(etf.items.some(item => item.code === '510300'), 'ETF 仍可搜索')
 })
 test('新浪目录过滤跨市场行，并将含无法核验身份的批次标为不完整', async () => {
   const requests = []
@@ -384,7 +414,7 @@ test('东财 search 放宽至港美并写 usSymbols', async () => {
   const usSymbols = new Map()
   const ctx = { now: () => 100, signal: new AbortController().signal, usSymbols, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: [
     { Code: '600519', Name: '贵州茅台', MktNum: '1', JYS: 'SSE', QuoteID: '1.600519', Classify: 'AStock', PinYin: 'gzmt' },
-    { Code: '00700', Name: '腾讯控股', MktNum: '116', JYS: 'HKEX', QuoteID: '116.00700', Classify: 'HKStock', PinYin: 'txkg' },
+    { Code: '00700', Name: '腾讯控股', MktNum: '116', JYS: 'HKEX', QuoteID: '116.00700', Classify: 'HK', PinYin: 'txkg' },
     { Code: 'AAPL', Name: '苹果', MktNum: '105', JYS: 'NASDAQ', QuoteID: '105.AAPL', Classify: 'UsStock', PinYin: 'apple' },
   ] } }) }) }
   const cn = await eastmoney.search({ providerInstanceId: 'em', q: '贵州茅台', market: 'XSHG', limit: 10 }, ctx)

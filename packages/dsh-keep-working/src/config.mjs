@@ -29,7 +29,7 @@ export const DEFAULTS = Object.freeze({
   continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
   restartText: '继续,dsh已重启',
   closureText:
-    '[keepWork] 任务阻塞时，末行单独写 TASK_BLOCKED: 原因。任务完成时，未改文件就在末行写 TASK_DONE；已改文件则用 present 交付，不另写 TASK_DONE。',
+    '[keepWork] 必须结案方式三选一: 任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE',
 })
 
 const numberOr = (value, fallback) =>

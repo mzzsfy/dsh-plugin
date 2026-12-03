@@ -825,8 +825,29 @@ test('aggregateRange:会话行畸形容错,非数组 sessions 忽略', () => {
   assert.equal(out.sessions, 2)
 })
 
-test('aggregateRange:小时视图会话行同样并集去重', () => {
+test('aggregateRange:主会话与子代理会话分两列去重,不混算', () => {
   const out = aggregateRange(
+    [makeRow({ bucket: '2020-01-01' })],
+    'D', '2020-01-01', '2020-01-01',
+    [
+      { bucket: '2020-01-01', sessions: ['a', 'b'], subagents: ['x', 'y'] },
+      { bucket: '2020-01-02', sessions: ['b'], subagents: ['y', 'z'] },
+    ],
+  )
+  assert.equal(out.sessions, 2, '主会话计数只认 sessions 列')
+  assert.equal(out.subagentSessions, 3, '子代理计数只认 subagents 列')
+})
+
+test('aggregateRange:旧会话行无子代理列时子代理计数为 0', () => {
+  const out = aggregateRange(
+    [makeRow({ bucket: '2020-01-01' })],
+    'D', '2020-01-01', '2020-01-01',
+    [sessionRow('2020-01-01', ['a'])],
+  )
+  assert.equal(out.subagentSessions, 0)
+})
+
+test('aggregateRange:小时视图会话行同样并集去重', () => {  const out = aggregateRange(
     [makeRow({ bucket: '2020-01-01T10' }), makeRow({ bucket: '2020-01-01T11' })],
     'H', '2020-01-01T10', '2020-01-01T11',
     [sessionRow('2020-01-01T10', ['a']), sessionRow('2020-01-01T11', ['a'])],

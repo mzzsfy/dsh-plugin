@@ -10,6 +10,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 
 import { PROVIDER_UNSET, splitRequestSegments } from './pricing.js'
+import { normalizeSessionId } from './session-id.js'
 
 export const GRANULARITY_DAILY = 'D'
 export const GRANULARITY_HOURLY = 'H'
@@ -186,12 +187,19 @@ export const usageRowSchema = z.object({
   lastSeen: z.number(),
 })
 
-// 会话索引行:bucket 为该桶的桶串,sessions 为桶内去重的真实会话 id
+// 会话索引行:bucket 为该桶的桶串;sessions 是主会话 id,subagents 是子 agent
+// 派生会话 id。两列分列是口径要求:面板主计数只数主会话,子会话单独展示
 export const sessionRowSchema = z.object({
   bucket: z.string(),
   workspaceId: z.string().default(WORKSPACE_UNKNOWN),
   sessions: z.array(z.string()),
+  subagents: z.array(z.string()).default([]),
 })
+
+// 子会话索引版本:旧库没有子会话列,升版触发一次性补建(只扫派生会话)
+export const SUBAGENT_INDEX_VERSION = 1
+// 会话 id 形态迁移版本:历史索引行混入过裸 uuid,与宿主带前缀形态并存会重复计数
+export const SESSION_ID_FORMAT_VERSION = 1
 
 export const usageStatsDomain = defineDomain({
   name: DOMAIN_NAME,
@@ -204,8 +212,10 @@ export const usageStatsDomain = defineDomain({
     schema: z.object({
       backfilledSessions: z.array(z.string()),
       liveFirstSeq: z.record(z.string(), z.number()).optional(),
+      subagentIndexVersion: z.number().default(0),
+      sessionIdFormatVersion: z.number().default(0),
     }),
-    initial: { backfilledSessions: [], liveFirstSeq: {} },
+    initial: { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0 },
   },
 })
 
@@ -222,9 +232,11 @@ export const usageBackupDomain = defineDomain({
     schema: z.object({
       backfilledSessions: z.array(z.string()),
       liveFirstSeq: z.record(z.string(), z.number()).optional(),
+      subagentIndexVersion: z.number().default(0),
+      sessionIdFormatVersion: z.number().default(0),
       takenAt: z.number().optional(),
     }),
-    initial: { backfilledSessions: [], liveFirstSeq: {}, takenAt: undefined },
+    initial: { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0, takenAt: undefined },
   },
 })
 
@@ -320,6 +332,11 @@ function mergeSessionIds(existing, incoming) {
   const merged = new Set(existing ?? [])
   for (const id of incoming) merged.add(id)
   return [...merged]
+}
+
+function mergeSessionEntry(target, entry) {
+  for (const id of entry.sessions) target.sessions.add(id)
+  for (const id of entry.subagents) target.subagents.add(id)
 }
 
 function isMissingRecord(err) {
@@ -448,35 +465,46 @@ export class UsageStore {
     for (const [key, delta] of this.bootLive.buckets) this.pending.set(key, { ...delta })
     this.sessionSeen.clear()
     for (const [key, entry] of this.bootLive.sessions) {
-      this.sessionPending.set(key, { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: new Set(entry.sessions) })
+      this.sessionPending.set(key, { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: new Set(entry.sessions), subagents: new Set(entry.subagents) })
       for (const id of entry.sessions) this.sessionSeen.add(`${key}|${id}`)
+      for (const id of entry.subagents) this.sessionSeen.add(`${key}|${id}`)
     }
   }
 
-  // 会话索引:桶内去重的真实会话 id。重复记录由内存 seen 短路,跨 boot 由
-  // 行内 set 合并兜底;小时档超保留期只落天档。options.live 同 record
+  // 会话索引:桶内去重的会话 id,主会话与子 agent 派生会话分列。重复记录由
+  // 内存 seen 短路,跨 boot 由行内 set 合并兜底;小时档超保留期只落天档。
+  // options.live 同 record;options.subagent 决定写入哪一列
   async recordSession(sessionId, time, options = {}) {
-    if (typeof sessionId !== 'string' || sessionId === '' || !Number.isFinite(time)) return
+    const normalized = normalizeSessionId(sessionId)
+    if (typeof normalized !== 'string' || normalized === '' || !Number.isFinite(time)) return
     await this.ready
     this.requireSessionTable()
     const nowMs = this.now()
     const workspaceId = normalizeWorkspaceId(options.workspaceId)
+    const column = options.subagent === true ? 'subagents' : 'sessions'
     let added = false
     for (const [g, bucketOf] of SESSION_GRANULARITIES) {
       const bucket = bucketOf(time)
       if (!sessionWithinRetention(g, bucket, nowMs)) continue
-      const seenKey = `${g}|${workspaceId}|${bucket}|${sessionId}`
+      const seenKey = `${g}|${workspaceId}|${bucket}|${normalized}`
       if (this.sessionSeen.has(seenKey)) continue
       this.sessionSeen.add(seenKey)
       added = true
       const key = sessionKey(g, workspaceId, bucket)
       const existing = this.sessionPending.get(key)
-      if (existing !== undefined) existing.sessions.add(sessionId)
-      else this.sessionPending.set(key, { bucket, workspaceId, sessions: new Set([sessionId]) })
+      if (existing !== undefined) existing[column].add(normalized)
+      else {
+        const entry = { bucket, workspaceId, sessions: new Set(), subagents: new Set() }
+        entry[column].add(normalized)
+        this.sessionPending.set(key, entry)
+      }
       if (options.live === true) {
-        const live = this.bootLive.sessions.get(key)
-        if (live !== undefined) live.sessions.add(sessionId)
-        else this.bootLive.sessions.set(key, { bucket, workspaceId, sessions: new Set([sessionId]) })
+        let live = this.bootLive.sessions.get(key)
+        if (live === undefined) {
+          live = { bucket, workspaceId, sessions: new Set(), subagents: new Set() }
+          this.bootLive.sessions.set(key, live)
+        }
+        live[column].add(normalized)
       }
     }
     if (added) this.scheduleFlush()
@@ -546,7 +574,7 @@ export class UsageStore {
       const g = key.startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : GRANULARITY_HOURLY
       if (!sessionWithinRetention(g, entry.bucket, this.now())) continue
       const existing = this.sessionPending.get(key)
-      if (existing !== undefined) for (const id of entry.sessions) existing.sessions.add(id)
+      if (existing !== undefined) mergeSessionEntry(existing, entry)
       else this.sessionPending.set(key, entry)
       failures.push(outcome.reason)
     }
@@ -558,12 +586,13 @@ export class UsageStore {
       bucket: entry.bucket,
       workspaceId: entry.workspaceId,
       sessions: mergeSessionIds(current?.sessions, entry.sessions),
+      subagents: mergeSessionIds(current?.subagents, entry.subagents),
     })
     try {
       await table.update(key, apply)
     } catch (err) {
       if (!isMissingRecord(err)) throw err
-      await table.put(key, { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: [] })
+      await table.put(key, { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: [], subagents: [] })
       await table.update(key, apply)
     }
   }
@@ -706,8 +735,51 @@ export class UsageStore {
     return this.enqueueGlobalWrite(async () => {
       const cursor = this.requireCursor()
       const seen = new Set(cursor.backfilledSessions ?? [])
-      for (const id of ids) seen.add(id)
-      await this.writeGlobal([...seen], cursor.liveFirstSeq ?? {})
+      // 游标与回扫目标必须同一 id 形态,否则永远不相交,每轮 boot 全量重扫
+      for (const id of ids) seen.add(normalizeSessionId(id))
+      await this.writeGlobal([...seen], cursor.liveFirstSeq ?? {}, cursor.subagentIndexVersion ?? 0, cursor.sessionIdFormatVersion ?? 0)
+    })
+  }
+
+  // 子会话索引就绪版本:补建完成前面板不展示子代理计数,避免把未索引显示成 0
+  subagentIndexVersion() {
+    return this.readCursor()?.subagentIndexVersion ?? 0
+  }
+
+  // 一次性把索引列、游标与实时边界的会话 id 归一到带前缀形态;混合形态会让
+  // 同一会话计两次、游标永不命中目标集(每轮 boot 全量重扫)
+  async migrateSessionIdFormat() {
+    await this.ready
+    if ((this.readCursor()?.sessionIdFormatVersion ?? 0) >= SESSION_ID_FORMAT_VERSION) return false
+    const table = this.requireSessionTable()
+    for (const key of [...table.keys()]) {
+      const row = table.get(key)
+      if (row === undefined) continue
+      const sessions = [...new Set((row.sessions ?? []).map(normalizeSessionId))]
+      const subagents = [...new Set((row.subagents ?? []).map(normalizeSessionId))]
+      const sameSessions = sessions.length === (row.sessions ?? []).length
+      const sameSubagents = subagents.length === (row.subagents ?? []).length
+      if (sameSessions && sameSubagents) continue
+      await table.update(key, (current) => ({ ...current, sessions, subagents }))
+    }
+    await this.enqueueGlobalWrite(async () => {
+      const cursor = this.readCursor() ?? {}
+      const seen = [...new Set((cursor.backfilledSessions ?? []).map(normalizeSessionId))]
+      const live = {}
+      for (const [id, seq] of Object.entries(cursor.liveFirstSeq ?? {})) {
+        const key = normalizeSessionId(id)
+        if (live[key] === undefined || seq < live[key]) live[key] = seq
+      }
+      await this.writeGlobal(seen, live, cursor.subagentIndexVersion ?? 0, SESSION_ID_FORMAT_VERSION)
+    })
+    return true
+  }
+
+  markSubagentIndexed(version = SUBAGENT_INDEX_VERSION) {
+    return this.enqueueGlobalWrite(async () => {
+      const cursor = this.requireCursor()
+      if ((cursor.subagentIndexVersion ?? 0) === version) return
+      await this.writeGlobal(cursor.backfilledSessions ?? [], cursor.liveFirstSeq ?? {}, version, cursor.sessionIdFormatVersion ?? 0)
     })
   }
 
@@ -717,13 +789,14 @@ export class UsageStore {
       const merged = { ...(cursor.liveFirstSeq ?? {}) }
       let changed = false
       for (const [id, seq] of entries) {
-        if (merged[id] === undefined || seq < merged[id]) {
-          merged[id] = seq
+        const key = normalizeSessionId(id)
+        if (merged[key] === undefined || seq < merged[key]) {
+          merged[key] = seq
           changed = true
         }
       }
       if (!changed) return
-      await this.writeGlobal(cursor.backfilledSessions ?? [], merged)
+      await this.writeGlobal(cursor.backfilledSessions ?? [], merged, cursor.subagentIndexVersion ?? 0, cursor.sessionIdFormatVersion ?? 0)
     })
   }
 
@@ -746,7 +819,8 @@ export class UsageStore {
       await this.wipeTables()
       this.legacyRows = 0
       const cursor = this.readCursor() ?? {}
-      await this.writeGlobal([], cursor.liveFirstSeq ?? {})
+      // 清表连带删掉子会话索引:版本归零,由后续回扫重建后再标记
+      await this.writeGlobal([], cursor.liveFirstSeq ?? {}, 0, 0)
       this.rebuildFromBootLive()
       await this.flushBatch()
     })
@@ -764,7 +838,7 @@ export class UsageStore {
       this.legacyRows = 0
       const liveFirstSeq = {}
       if (boundaries) for (const [id, seq] of boundaries) liveFirstSeq[id] = seq
-      await this.writeGlobal([], liveFirstSeq)
+      await this.writeGlobal([], liveFirstSeq, 0, 0)
       // 重建只重放 [0,watermark),实时拥区间由累积器整体回填;累积器不清,
       // 快照/清表/落盘任一步失败后重试仍能恢复
       this.rebuildFromBootLive()
@@ -787,6 +861,7 @@ export class UsageStore {
     await this.backupDomain.global.set({
       backfilledSessions: cursor.backfilledSessions ?? [],
       liveFirstSeq: cursor.liveFirstSeq ?? {},
+      subagentIndexVersion: cursor.subagentIndexVersion ?? 0,
       takenAt: this.now(),
     })
   }
@@ -815,7 +890,7 @@ export class UsageStore {
       // 回退到备份快照后表内容为快照时刻状态,累积器若保留会在下次清表时
       // 复活已回退掉的数据;清空累积器,后续实时数据从回退点重新累积
       this.bootLive = { buckets: new Map(), sessions: new Map() }
-      await this.writeGlobal(saved?.backfilledSessions ?? [], saved?.liveFirstSeq ?? {})
+      await this.writeGlobal(saved?.backfilledSessions ?? [], saved?.liveFirstSeq ?? {}, saved?.subagentIndexVersion ?? 0, saved?.sessionIdFormatVersion ?? 0)
       this.orphanResetPending = false
       return { takenAt: saved?.takenAt, rows: savedRows.length }
     })
@@ -843,8 +918,16 @@ export class UsageStore {
     return pending
   }
 
-  async writeGlobal(backfilledSessions, liveFirstSeq) {
-    await this.domain.global.set({ backfilledSessions, liveFirstSeq })
+  // global 只有整值覆写:三个字段必须一起写,漏传子索引版本会把它误清零并触发
+  // 每次 boot 重复补建,故显式校验
+  async writeGlobal(backfilledSessions, liveFirstSeq, subagentIndexVersion, sessionIdFormatVersion) {
+    if (typeof subagentIndexVersion !== 'number') {
+      throw new Error('usage store writeGlobal: subagentIndexVersion is required')
+    }
+    if (typeof sessionIdFormatVersion !== 'number') {
+      throw new Error('usage store writeGlobal: sessionIdFormatVersion is required')
+    }
+    await this.domain.global.set({ backfilledSessions, liveFirstSeq, subagentIndexVersion, sessionIdFormatVersion })
   }
 }
 

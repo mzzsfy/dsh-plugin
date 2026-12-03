@@ -64,9 +64,29 @@ test('Given 卡片渲染 When 统计卡片集合 Then 仍为 6 张且会话卡�
   assert.equal(sessions.props.hint, core.MESSAGES_ZH.sessionsHint)
 })
 
-test('Given 中英文文案 When 读取会话卡提示 Then 两侧均已定义且说明排除子 agent', () => {
+test('Given 中英文文案 When 读取会话卡提示 Then 两侧均已定义且说明排除子智能体', () => {
   assert.equal(typeof core.MESSAGES_ZH.sessionsHint, 'string')
   assert.equal(typeof core.MESSAGES_EN.sessionsHint, 'string')
-  assert.match(core.MESSAGES_ZH.sessionsHint, /子 agent|子会话/)
+  assert.match(core.MESSAGES_ZH.sessionsHint, /子智能体|子会话/)
   assert.match(core.MESSAGES_EN.sessionsHint, /subagent/i)
+})
+
+test('Given 子会话索引就绪且有子代理会话 When 渲染 Then 会话卡数值行带子代理计数', () => {
+  const card = cardByLabel(renderCards({ ...BASE_STATS, subagentIndexed: true, subagentSessions: 12 }), core.MESSAGES_ZH.sessions)
+  const row = card.children[0]
+  assert.equal(row.props.className, 'ud-card-value-row', '计数与主数值同一行,不挤卡片头部标题')
+  assert.match(text(row), /7/)
+  assert.match(text(row), /12 子智能体/)
+})
+
+test('Given 索引未就绪或没有子代理会话 When 渲染 Then 不显示子代理计数', () => {
+  const notIndexed = cardByLabel(renderCards({ ...BASE_STATS, subagentSessions: 12 }), core.MESSAGES_ZH.sessions)
+  assert.doesNotMatch(text(notIndexed), /子智能体/)
+  const zero = cardByLabel(renderCards({ ...BASE_STATS, subagentIndexed: true, subagentSessions: 0 }), core.MESSAGES_ZH.sessions)
+  assert.doesNotMatch(text(zero), /子智能体/)
+})
+
+test('Given 中英文案 When 读取子代理计数键 Then 两侧均已定义', () => {
+  assert.equal(typeof core.MESSAGES_ZH.subagentCount, 'string')
+  assert.equal(typeof core.MESSAGES_EN.subagentCount, 'string')
 })

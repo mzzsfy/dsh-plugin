@@ -11,23 +11,33 @@
 ## 发布(唯一入口,版本管控以 git tag 为事实源)
 
 ```
-node scripts/publish.mjs <包名|all> [--bump patch|minor|major] [--skip-test] [--dry-run]
+node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test] [--dry-run]
 ```
 
-- 测试门按目标分流:`node scripts/publish.mjs <包名>` 运行目标包有效 `npm test`；若 `test` script 缺失、空白则报错并拒绝无测试发布。`all` 先运行全仓 `aggregate-tests.mjs --rounds 1`,再对有有效 `test` script 的包逐个运行测试,无脚本包跳过；任一实际运行的测试失败均阻断发布。`--skip-test` 显式跳过聚合门和包测试,会警告未经测试发布,不得作为常规提速方式;公共依赖检查 `check-common-tools.mjs` 仍强制执行,不可绕过。
+传一个或多个 `packages/` 下的目录名，用空格分隔。重复目录只处理一次。若两个选中目录的 `package.json` 声明相同的 npm `name`，整批拒绝发布。`all` 表示全仓，不能与包名混用。脚本只按选中范围内 manifest 的 `dependencies` 排序，库先于消费方，范围外的依赖不会自动加入。
 
-- npm 2FA 认证需交互终端(publish.mjs 本身不检测 TTY,非 TTY 下会在 npm 认证阶段卡住),用 terminal 工具执行;认证 URL 出现后由人浏览器完成认证,发布自动续跑;--dry-run 无此要求
-- 发布范围必须已提交：目标包有修改、暂存或未跟踪文件即拒绝，包括 dry-run。`--bump` 由脚本修改版本并单独提交 manifest，测试之后再次核对源码洁净，再执行 `npm pack --ignore-scripts`；只允许打包已跟踪文件。各包不提供单包发布脚本，发版唯一入口是 `scripts/publish.mjs`。
-- 每次发布在系统临时目录保留 tarball 与 release.json，记录 commit、打包文件清单和 SHA-512 integrity；发布这同一份 tarball，禁用发布生命周期脚本。失败时保留记录用于核对 registry，不能仅凭线上同版本认定内容一致。
-- 每包独立版本 tag(格式 `@mzzsfy-<包>-v<版本>`,轻量 tag)，发布成功后将 tag 指向记录中的确切源码提交；发布期间 HEAD 推进不改变该指向。推送仍由维护者执行。
-- 发版判定(本地版本==线上时)以版本 tag 后的包目录提交数为事实源:
-  - tag 后无提交 → SKIP,该包无需发版(禁止凭"感觉有改动"重复发版,避免用户误判需要更新)
-  - tag 后有提交 → 拒绝发布并提示提交数,必须显式传 --bump(防止代码已变而版本号未动被误判为无需更新而漏发);映射同上文"版本位"规则:feat 用 minor,fix/style 用 patch,breaking(含 refactor! 等)0.x 走 minor、1.x 走 major,普通 refactor 触及功能面随 fix 走 patch
-  - 本地 tag 缺失 → 拒绝；维护者必须比较 registry tarball 与可还原的历史提交后恢复 tag，不得自动绑定当前 HEAD
-- 本地版本低于线上:拒绝(防版本回退);高于线上:直接发布(--bump 仅适用于本地等于线上的场景)
-- 推送 main 与 tag 由维护者执行;发版后重跑 `node scripts/dev-link.mjs all`,让 profile 依赖行追上线上新版本
-- 公共依赖包(common-tools)只发库自己:九个消费方 `dependencies` 浮动在同一 minor(`^0.5.0`),库发 patch 时消费方无需重发;改帧集合/导出形状即破坏,须发行破坏版并与消费方范围抬升同批发布(装载行按包名解析,版本范围管不住它,规约见 [client-dependency.md](client-dependency.md))
-- 发布顺序由 `publish.mjs all` 的 `topoSortPackages` 按依赖拓扑保证(库先于消费方);新增包必须让依赖关系可被 manifest 解析,不得依赖目录名顺序。**先发库再发消费方**,否则新消费方安装时 `^0.5.0` 解析不到(ETARGET)
+### 确定各包版本
+
+| 本地版本与线上版本 | 准备动作 |
+| --- | --- |
+| 线上查无此包（404），或本地高于线上 | 使用已提交的本地版本，忽略 `--bump`。若本地已有待发版本的 tag，则中止以免重复上传，按下文核对 registry 可见性。 |
+| 本地低于线上 | 拒绝发布，防止版本回退。 |
+| 两者相同，传了 `--bump` | 对范围内所有同版本包强制升同一位，即使上次 tag 后没有新提交。各包需要不同升位时，先分别提交目标版本，再不带 `--bump` 一起发布。 |
+| 两者相同，未传 `--bump` | 检查该版本的本地 tag。tag 后包目录无新提交则跳过，有新提交则拒绝并提示按上文版本语义选升位。缺少 tag 则拒绝，由维护者核对 registry tarball 与可还原的历史提交后恢复。 |
+
+### 准备、上传与恢复
+
+1. **全批准备，完成后才允许上传。** 公共依赖检查 `check-common-tools.mjs` 对所有范围生效。指定目录时，每个待发包沿用单包测试规则：运行该包 `npm test`，缺失或空白的 `test` 脚本均拒绝发布。只有 `all` 先运行全仓 `node scripts/aggregate-tests.mjs --rounds 1`，再逐个测试有有效脚本的待发包。`--skip-test` 仅显式豁免聚合与包测试，脚本会警告，公共依赖检查仍强制执行，不得作为常规提速方式。`--dry-run` 预览不运行这些测试或公共依赖检查，也不改版本、打包、上传或打 tag。
+2. 脚本逐包检查源码洁净、过版本枚举闸门并查询线上版本，决定是跳过还是准备发布。目标目录内有修改、暂存或未跟踪文件即拒绝，`--dry-run` 也要求洁净。待发包通过测试后，脚本按需升位并单独提交该包版本改动，打包前再复检洁净。`npm pack --ignore-scripts` 只应打入已跟踪文件。系统临时目录保留每包的 `.tgz` 和 `release.json`，后者记录打包时的 commit、文件清单与 SHA-512 integrity。**准备失败时本次零上传**，但已生成的本地版本提交仍在。若脚本自动升位 `dsh-common-tools`，还会在首个包上传前复核库的新版本与消费方 `dependencies` 范围是否匹配。复核失败同属准备失败。修复失败项后，逐包核对现有提交与目标版本，补齐仍需升位的包再继续。
+3. **连续上传，逐包打本地 tag。** 在交互终端（AI 使用 `terminal` 工具）运行，按 npm 提示在浏览器完成 2FA。在网页选择五分钟内记住操作后，同一 IP、同一凭据的后续上传可复用认证，是否复用及实际可发包数由 npm 决定。脚本按依赖序连续调用交互式 `npm publish`，上传准备好的原 `.tgz`，禁用发布生命周期脚本。每包成功即把轻量 tag `@mzzsfy-<包>-v<版本>` 打在该包 `release.json` 记录的 commit 上。整批上传结束后才回读 registry 展示版本，CDN 传播延迟不改变 `npm publish` 的成功结果。
+4. **上传或写 tag 失败时立即停止后续上传，保留已上传的包。** 按以下状态处理，再用**原范围、不带 `--bump`** 重跑。已上传且 tag 后包目录无改动的会跳过，其余待发包使用已准备的版本。带回原 `--bump` 会使已成功的同版本包再次升位。
+   - 已确认失败的包未上传，可直接按原范围去掉 `--bump` 重跑。若上传结果不确定，先依据该次发布输出、`release.json` 和本地 tag 核对 registry 上该版本的内容。刚上传时可能还不可见，单次旧值或 404 不能证明未上传。
+   - 已知上传成功（包括写 tag 失败），或线上已有同版本但本地缺 tag，等该版本可读后，将 registry tarball 的 SHA-512 与 `release.json` 的 integrity 比对。确认输出中指定的打包 commit 后，将缺失的 tag 恢复到该 commit。
+   - 本地已有待发版本 tag，registry 仍显示旧版本或返回 404：脚本中止，避免在 CDN 传播期间重复上传。先确认该版本在线可见，再重跑。
+
+维护者负责推送 main 与 tag。发版后重跑 `node scripts/dev-link.mjs all`，让 profile 依赖行追上线上新版本。
+
+公共依赖包 `dsh-common-tools` 发 patch 时只发库本身，九个消费方的 `dependencies` 浮动在同一 minor（`^0.5.0`）。改帧集合或导出形状属于破坏性变更，须将库及抬升依赖范围的消费方同批选中，让新消费方安装时能解析到库。见[公共 client 依赖包规约](client-dependency.md)。
 
 ### 版本枚举包的发版前自动纳表
 

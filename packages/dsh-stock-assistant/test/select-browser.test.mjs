@@ -17,6 +17,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = browsersRoot
 }
 const { chromium } = await import('playwright')
+const { browserEnv } = await import('./browser-env.mjs')
 
 // 自绘下拉的验收: 原生 select 的菜单进不了 DOM, 自动化点不到; 这里用真实浏览器点开菜单并选值,
 // 把「打开→选择→写盘」整条链路跑通。夹具是内存 app + 真 React 客户端, 不碰生产宿主。
@@ -49,10 +50,8 @@ before(async () => {
     channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome',
     viewport: { width: 1280, height: 900 },
     locale: 'zh-CN',
-    // branded Chrome 按 HOME/USERPROFILE 判定数据目录形态, 聚合器重定向后
-    // 显式 user-data-dir 也会被误判为默认目录而拒绝 DevTools; 还原真实值,
-    // 插件数据隔离由 DSH_HOME 承担, 不依赖这两个变量
-    env: { ...process.env, ...(process.env.DSH_REAL_HOME ? { HOME: process.env.DSH_REAL_HOME, USERPROFILE: process.env.DSH_REAL_HOME } : {}) },
+    // 聚合器重定向用户目录后 branded Chrome 拒绝 DevTools; 还原规则见 browser-env.mjs
+    env: browserEnv(),
   })
   page = context.pages()[0]
   errors = []
@@ -448,7 +447,10 @@ test('自选行情列保持间距，窄面板将次要指标放到下一行', as
 
 test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t => {
   const url = page.url()
-  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome' })
+  const browser = await chromium.launch({
+    channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome',
+    env: browserEnv(),
+  })
   t.after(() => browser.close())
   const tab = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: 'zh-CN' })
   await tab.clock.install()
@@ -714,6 +716,159 @@ test('暂停采集后悬浮盯盘停拍, 恢复后继续', async () => {
   }
 })
 
+test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const epoch = 'fixture-mini'
+  const refreshes = [], errors = []
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: epoch, snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 3 }, routes: [], providers: [] } }
+  tab.on('pageerror', e => errors.push(e.message))
+  try {
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, async handler => {
+      refreshes.push(Date.now())
+      const at = Date.now()
+      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last: '10.30', previousClose: '10.00', changePct: 3, open: '10.10', high: '10.40', low: '10.05' }
+      return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
+    })
+    await tab.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list' })), id)
+    await tab.goto(page.url())
+    await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
+    const ball = () => tab.locator('.ssb-float-ball')
+    const stored = () => tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
+    const viewport = await tab.evaluate(() => ({ width: document.documentElement.clientWidth, height: document.documentElement.clientHeight }))
+    // 展开态先记下列表行的读数: 涨跌色与悬停卡片都要与它一致
+    const row = tab.locator('.ssb-float-row').first()
+    await row.filter({ hasText: '10.30' }).waitFor({ timeout: 8000 })
+    const rowColor = await tab.locator('.ssb-float-row-price').first().evaluate(el => getComputedStyle(el).color)
+    const rowNameColor = await tab.locator('.ssb-float-row-name').first().evaluate(el => getComputedStyle(el).color)
+    await row.hover()
+    const rowTip = tab.locator('.ssb-row-tip')
+    await rowTip.waitFor({ timeout: 5000 })
+    const rowTipText = (await rowTip.innerText()).trim()
+    assert.match(rowTipText, /今高 10\.40/, '列表行悬停有今高')
+    await tab.mouse.move(10, 10)
+    await rowTip.waitFor({ state: 'detached', timeout: 5000 })
+    // 缩小: 只剩一颗球, 可见文字只有最新价。落点取缩小按钮那一刻的位置, 按钮就是标题行的中点
+    const button = await tab.getByRole('button', { name: '缩小为悬浮球' }).boundingBox()
+    await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
+    // 球量到自己的宽度前是隐藏占位: 等它可见, 位置才是贴边后的最终值
+    await ball().waitFor({ state: 'visible', timeout: 5000 })
+    assert.equal(await tab.locator('.ssb-float-head').count(), 0, '缩成球后不再渲染标题条')
+    assert.equal(await tab.locator('.ssb-float-list').count(), 0, '缩成球后不再渲染列表')
+    await ball().filter({ hasText: /^10\.30/ }).waitFor({ timeout: 8000 })
+    // flex 子项会被当作块级盒子, innerText 可能带换行, 比对前先拍平
+    assert.equal((await ball().innerText()).replace(/\s+/g, ''), '10.30+3.00%', '球面只留现价与涨跌幅')
+    // 涨跌只用涨跌幅那一段报色: 现价留正文色, 两段分两行
+    assert.equal(await ball().getAttribute('title'), null, '球面不给原生 title')
+    assert.match(await ball().getAttribute('aria-label'), /茅台 600519 10\.30 \+3\.00%/, '名称与代码进读屏文案')
+    const ballColors = await ball().evaluate(el => ({
+      price: getComputedStyle(el.querySelector('.ssb-float-ball-price')).color,
+      pct: getComputedStyle(el.querySelector('.ssb-float-ball-pct')).color,
+      chip: getComputedStyle(el.querySelector('.ssb-float-ball-pct')).backgroundColor,
+    }))
+    assert.equal(ballColors.pct, rowColor, '涨跌幅与列表行价格同色')
+    assert.equal(ballColors.price, rowNameColor, '现价用正文色, 不再跟着涨跌变')
+    assert.notEqual(ballColors.chip, 'rgba(0, 0, 0, 0)', '涨跌幅有自己的浅底胶囊')
+    // 悬停: 与列表行同一张行情卡, 顶上补名称与涨跌幅(球面只有价格)
+    await ball().hover()
+    await rowTip.waitFor({ timeout: 5000 })
+    const ballTipText = (await rowTip.innerText()).trim()
+    assert.match(ballTipText, /^茅台 600519/, '卡片顶部给名称与代码')
+    assert.match(ballTipText, /\+3\.00%/, '卡片带给涨跌幅')
+    assert.ok(ballTipText.includes(rowTipText), '行情行与列表行一致')
+    await tab.mouse.move(10, 10)
+    await rowTip.waitFor({ state: 'detached', timeout: 5000 })
+    assert.equal((await stored()).collapsed, true, '缩小形态落本地偏好')
+    // 默认卡片贴右(右缘 24px)且离上边远: 球贴右边缘, 竖直停在标题行
+    assert.equal((await stored()).ballAnchor, 'right', '贴右边的小卡片缩成贴右的球')
+    const rightBox = await ball().boundingBox()
+    assert.ok(Math.abs(viewport.width - (rightBox.x + rightBox.width) - 8) <= 2, `球贴右边距, 实际 ${viewport.width - (rightBox.x + rightBox.width)}`)
+    assert.ok(Math.abs((rightBox.y + rightBox.height / 2) - (button.y + button.height / 2)) <= 2, '球的竖直位置取标题行中点')
+    // 缩小期间照常刷新: 否则缩小的代价是价格停更
+    const seen = refreshes.length
+    await tab.waitForTimeout(4 * 1000)
+    assert.ok(refreshes.length > seen, '球态继续按悬浮档位取价')
+    // 拖球只是挪位置, 不该弹回完整窗; 拖过之后就不再贴边
+    await tab.mouse.move(rightBox.x + rightBox.width / 2, rightBox.y + rightBox.height / 2)
+    await tab.mouse.down()
+    await tab.mouse.move(rightBox.x + rightBox.width / 2 - 160, rightBox.y + rightBox.height / 2 - 80, { steps: 6 })
+    await tab.mouse.up()
+    await tab.waitForTimeout(150)
+    assert.equal(await ball().count(), 1, '拖完仍在球态')
+    const dragged = await stored()
+    assert.equal(dragged.ballAnchor, null, '拖过的球不再贴边')
+    assert.ok(Number.isFinite(dragged.ball?.x) && Number.isFinite(dragged.ball?.y), '球位写回本地')
+    const draggedBox = await ball().boundingBox()
+    assert.ok(Math.abs(draggedBox.x - (rightBox.x - 160)) <= 2, `拖动跟手: ${draggedBox.x} vs ${rightBox.x}`)
+    // 点球展开: 落到球现在的位置, 而不是缩小前的旧坐标
+    await ball().click()
+    await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
+    assert.equal(await ball().count(), 0, '展开后不再渲染悬浮球')
+    assert.equal((await stored()).collapsed, false)
+    const expanded = await tab.locator('.ssb-float').boundingBox()
+    // 展开回到球的位置; 卡片比球宽, 靠右时用夹取后的左缘(右缘仍贴边)
+    const expectedX = Math.min(draggedBox.x, viewport.width - expanded.width - 8)
+    assert.ok(Math.abs(expanded.x - expectedX) <= 2, `展开落在球的位置, 实际 ${expanded.x} vs ${expectedX}`)
+    assert.ok(Math.abs(expanded.y - draggedBox.y) <= 2, `展开后的顶部跟球一致, 实际 ${expanded.y} vs ${draggedBox.y}`)
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await tab.unroute(`${path}snapshot`).catch(() => {})
+    await tab.unroute(`${path}refresh`).catch(() => {})
+    await tab.close()
+  }
+})
+
+test('缩小的落点: 贴左贴左, 贴右贴右, 其余落在缩小按钮', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const errors = []
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: 'fixture-anchor', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 30 }, routes: [], providers: [] } }
+  tab.on('pageerror', e => errors.push(e.message))
+  const stored = () => tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
+  const placeAt = async ({ x, y }) => {
+    await tab.evaluate(([sid, at]) => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list', x: at.x, y: at.y })), [id, { x, y }])
+    await tab.reload()
+    await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
+    await tab.waitForTimeout(200)
+  }
+  try {
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, handler => handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote: { securityId: id, last: '10.30', previousClose: '10.00', receivedAt: Date.now(), sessionState: 'trading' } } } } } }))
+    await tab.goto(page.url())
+    // 卡片贴左(左缘 10px < 100): 球贴左边缘
+    await placeAt({ x: 10, y: 300 })
+    const leftButton = await tab.getByRole('button', { name: '缩小为悬浮球' }).boundingBox()
+    await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
+    await tab.locator('.ssb-float-ball').waitFor({ state: 'visible', timeout: 5000 })
+    const leftBall = await tab.locator('.ssb-float-ball').boundingBox()
+    assert.equal((await stored()).ballAnchor, 'left')
+    assert.ok(Math.abs(leftBall.x - 8) <= 2, `球贴左边距, 实际 ${leftBall.x}`)
+    assert.ok(Math.abs((leftBall.y + leftBall.height / 2) - (leftButton.y + leftButton.height / 2)) <= 2, '球的竖直位置取标题行中点')
+    // 卡片在屏幕中段(两侧都远超 100): 球落在缩小按钮那一格
+    await placeAt({ x: 400, y: 300 })
+    const button = await tab.getByRole('button', { name: '缩小为悬浮球' }).boundingBox()
+    await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
+    await tab.locator('.ssb-float-ball').waitFor({ state: 'visible', timeout: 5000 })
+    const midBall = await tab.locator('.ssb-float-ball').boundingBox()
+    const mid = await stored()
+    assert.equal(mid.ballAnchor, null, '两侧都不贴边时不设锚点')
+    assert.ok(Math.abs((midBall.x + midBall.width / 2) - (button.x + button.width / 2)) <= 2, '球心对齐缩小按钮')
+    assert.ok(Math.abs((midBall.y + midBall.height / 2) - (button.y + button.height / 2)) <= 2, '球心高度对齐缩小按钮')
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await tab.unroute(`${path}snapshot`).catch(() => {})
+    await tab.unroute(`${path}refresh`).catch(() => {})
+    await tab.close()
+  }
+})
+
 test('窗口缩小后悬浮盯盘收回视口, 放大回保存位置', async () => {
   const base = '**/api/stock-assistant/'
   const id = 'XSHG:equity:600001'
@@ -963,8 +1118,8 @@ test('页面缩放后悬浮盯盘按视觉尺寸收回视口', async () => {
     // 缩放页里拖动: 指针给的是视觉位移, 偏好存布局坐标, 两者换算错了会跳位并把错坐标写盘。
     // 卡片此刻贴在右边距上, 只能往左拖
     const before = await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).x)
-    // 抓手必须落在标题条上: 卡片 padding 区不参与拖动
-    const head = await float.locator('.ssb-float-head').boundingBox()
+    // 抓手必须落在标题条上且不在按钮上: 标题中段已经是模式/图标按钮, 取名称区
+    const head = await float.locator('.ssb-float-name').boundingBox()
     const grabX = head.x + head.width * 0.5, grabY = head.y + head.height / 2
     await tab.mouse.move(grabX, grabY)
     await tab.mouse.down()

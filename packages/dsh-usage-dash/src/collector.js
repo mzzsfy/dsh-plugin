@@ -7,7 +7,8 @@
 
 import { createArchiveReader } from './archive-reader.js'
 import { isDerivedSessionHeader } from './session-kind.js'
-import { WORKSPACE_UNKNOWN } from './store.js'
+import { normalizeSessionId } from './session-id.js'
+import { WORKSPACE_UNKNOWN, SUBAGENT_INDEX_VERSION } from './store.js'
 import {
   isSyntheticWorkspaceId,
   syntheticWorkspaceId,
@@ -25,6 +26,8 @@ export {
 }
 
 const UNKNOWN_SESSION_ID = '(unknown-session)'
+// indexSessions 目标集:只补子会话列时先按宿主派生标记收窄,免读主会话日志
+const SUBAGENT_INDEX_ONLY = 'subagent'
 
 // 路径归属:先精确命中;未命中时取最长的已注册父目录,避免 /repo 吞掉
 // /repo-other,也避免外层工作区抢走嵌套工作区。路径键已统一分隔符与大小写。
@@ -59,13 +62,15 @@ export function workspaceIdForSession(sessionId, { bySession, headerOf, byPath }
     if (byCwd !== undefined) return byCwd
     if (!isDerivedSessionHeader(header)) return syntheticWorkspaceId(header?.cwd) ?? WORKSPACE_UNKNOWN
     if (header.parentSession === undefined) break
-    current = header.parentSession
+    current = normalizeSessionId(header.parentSession)
   }
   return WORKSPACE_UNKNOWN
 }
 
 const SEQ_UNKNOWN = -1
-const DEFAULT_BACKFILL_CONCURRENCY = 4
+// 回扫是读日志 + zstd 解压的 I/O 密集活,串行会让历史库回扫到小时级;
+// 写侧已有合批与幂等去重,并发只影响内存驻留的折叠状态
+export const DEFAULT_BACKFILL_CONCURRENCY = 8
 const MARK_BATCH = 32
 const SCAN_LOG_MAX_ENTRIES = 200
 // 单条日志 detail 上限:flush 底层行错误拼接的截断保护
@@ -115,10 +120,11 @@ function isTokenDelta(chunk) {
 function runFirstTokenTime(run) {
   if (run.type === 'tool-call-chunks' && run.name !== undefined) return run.time0
   const fragments = run.type === 'tool-call-chunks' ? run.args : run.texts
+  if (!Array.isArray(fragments)) return undefined
   let time = run.time0
   for (let index = 0; index < fragments.length; index += 1) {
     if (index > 0) {
-      const gap = run.dt[index - 1]
+      const gap = run.dt?.[index - 1]
       // 差分短缺属存储形态损坏,按无首 token 处理,保留后续报告锁定机会
       if (typeof gap !== 'number') return undefined
       time += gap
@@ -467,9 +473,11 @@ export class UsageCollector {
       void this.store.record(sample, { live: true, workspaceId }).catch((error) => {
         this.pushLog('record', error?.message ?? String(error))
       })
-      // 会话索引只记真实会话:派生会话的回合/请求/token 仍照常统计
-      if (sid !== UNKNOWN_SESSION_ID && !isDerivedSessionHeader(session?.header)) {
-        void this.store.recordSession(sid, sample.time, { live: true, workspaceId }).catch((error) => {
+      // 会话索引主/子分列:派生会话的回合/请求/token 照常统计,索引进子代理列。
+      // 不分类会让子会话混进主计数(口径缺陷),丢弃则子代理数永远缺失
+      if (sid !== UNKNOWN_SESSION_ID) {
+        const subagent = isDerivedSessionHeader(session?.header)
+        void this.store.recordSession(sid, sample.time, { live: true, workspaceId, subagent }).catch((error) => {
           this.pushLog('record', error?.message ?? String(error))
         })
       }
@@ -614,7 +622,7 @@ export class UsageCollector {
       )
       const seen = await this.store.seenSessions()
       const liveSeq = await this.store.liveSequences()
-      const targets = headers.filter((header) => !seen.has(header.id))
+      const targets = headers.filter((header) => !seen.has(normalizeSessionId(header.id)))
       this.#state.total = targets.length
       this.#state.done = 0
       this.#state.log = []
@@ -625,6 +633,8 @@ export class UsageCollector {
       const orphanResetPending = this.store.orphanResetPending === true
       const workerCount = orphanResetPending ? 1 : Math.min(DEFAULT_BACKFILL_CONCURRENCY, Math.max(1, targets.length))
       let orphanResetDone = !orphanResetPending
+      // 本轮实际重放过的派生会话数:只有真的写过子会话列才能标记索引就绪
+      let scannedSubagents = 0
       let next = 0
       const completed = []
       const flushCompleted = async () => {
@@ -668,6 +678,7 @@ export class UsageCollector {
             }
             const inheritedCut = inspection.inheritedEventCount
             const derived = inspection.derived === true
+            if (derived) scannedSubagents += 1
             for (const event of inspection.events) {
               if (signal?.aborted) return
               if (skipLiveOwned(event)) continue
@@ -684,7 +695,7 @@ export class UsageCollector {
               if (sample) {
                 if (!sample.turn) sample.model = route || undefined
                 await this.store.record(sample, { workspaceId })
-                if (!derived) await this.store.recordSession(header.id, sample.time, { workspaceId })
+                await this.store.recordSession(header.id, sample.time, { workspaceId, subagent: derived })
               }
             }
             completed.push(header.id)
@@ -700,6 +711,13 @@ export class UsageCollector {
       }
       await Promise.all(Array.from({ length: workerCount }, () => worker()))
       await flushCompleted()
+      // 子会话索引就绪标记:只有本轮真的重放过派生会话才置位。老库升级时
+      // targets 可能为空或全是主会话,此时子列仍为空,交给 ensureSubagentIndex 补建。
+      // 先落盘再标记,防标记后进程退出导致索引行永远停在 pending
+      if (!signal?.aborted && scannedSubagents > 0) {
+        await this.store.flushNow()
+        await this.store.markSubagentIndexed()
+      }
     } finally {
       this.#state.running = false
     }
@@ -721,7 +739,25 @@ export class UsageCollector {
     })
   }
 
-  async indexSessions(reader, signal) {
+  // 子会话索引补建:旧库的会话索引只有主会话列,按版本一次性补齐。
+  // 只读宿主已标注派生的会话,成本与子会话数同阶,补建后版本标记不再重复
+  async ensureSubagentIndex(reader = createArchiveReader(this.ctx.sessionPersistence)) {
+    await this.store.readyPromise()
+    // 降级态读不到索引版本(恒 0),继续扫只会每次启动空扫一遍并刷异常日志
+    if (this.store.degradation !== undefined) return
+    if (this.store.subagentIndexVersion() >= SUBAGENT_INDEX_VERSION) return
+    this.scanController?.abort()
+    const controller = this.beginScan()
+    return this.enqueueScan(async () => {
+      try {
+        await this.indexSessions(reader, controller.signal, { only: SUBAGENT_INDEX_ONLY })
+      } finally {
+        this.endScan(controller)
+      }
+    })
+  }
+
+  async indexSessions(reader, signal, options = {}) {
     if (this.#state.running) return
     if (signal?.aborted) return
     this.#state.running = true
@@ -731,9 +767,12 @@ export class UsageCollector {
       const headersById = new Map(
         headers.filter((item) => item.header !== undefined).map((item) => [item.id, item.header]),
       )
-      // 宿主已标注派生的会话直接跳过,不必读日志
-      const targets = headers.filter((header) => header.derived !== true)
-      this.#state.total = headers.length
+      // 补建子会话索引时只扫派生会话,全量补建时两类都扫(列按派生判定落)。
+      // 直读补齐项没有宿主 header(Map 里缺项),派生身份只能读日志判定,必须纳入
+      const targets = options.only === SUBAGENT_INDEX_ONLY
+        ? headers.filter((header) => header.derived === true || header.header === undefined)
+        : headers
+      this.#state.total = targets.length
       this.#state.done = headers.length - targets.length
       const workerCount = Math.min(DEFAULT_BACKFILL_CONCURRENCY, Math.max(1, targets.length))
       let next = 0
@@ -746,21 +785,20 @@ export class UsageCollector {
           this.#state.lastSessionId = target.id
           try {
             const inspection = await reader.readLog(target.id, signal)
-            if (inspection.derived !== true) {
-              const fold = new UsageFold()
-              const inheritedCut = inspection.inheritedEventCount
-              const workspaceId = this.workspaceOf(target.id, inspection.header ?? headersById.get(target.id), headersById)
-              let sinceYield = 0
-              for (const event of inspection.events) {
-                if (signal?.aborted) return
-                if (inheritedCut > 0 && typeof event.seq === 'number' && event.seq < inheritedCut) continue
-                const sample = fold.fold(event)
-                if (sample) await this.store.recordSession(target.id, sample.time, { workspaceId })
-                sinceYield += 1
-                if (sinceYield >= SCAN_YIELD_EVERY_EVENTS) {
-                  sinceYield = 0
-                  await new Promise((resolve) => setImmediate(resolve))
-                }
+            const subagent = inspection.derived === true
+            const fold = new UsageFold()
+            const inheritedCut = inspection.inheritedEventCount
+            const workspaceId = this.workspaceOf(target.id, inspection.header ?? headersById.get(target.id), headersById)
+            let sinceYield = 0
+            for (const event of inspection.events) {
+              if (signal?.aborted) return
+              if (inheritedCut > 0 && typeof event.seq === 'number' && event.seq < inheritedCut) continue
+              const sample = fold.fold(event)
+              if (sample) await this.store.recordSession(target.id, sample.time, { workspaceId, subagent })
+              sinceYield += 1
+              if (sinceYield >= SCAN_YIELD_EVERY_EVENTS) {
+                sinceYield = 0
+                await new Promise((resolve) => setImmediate(resolve))
               }
             }
             this.#state.scannedSessions += 1
@@ -772,6 +810,11 @@ export class UsageCollector {
         }
       }
       await Promise.all(Array.from({ length: workerCount }, () => worker()))
+      // 先落盘再标记:标记后不再补建,索引行还在 pending 里时进程退出会永久低估
+      if (!signal?.aborted) {
+        await this.store.flushNow()
+        await this.store.markSubagentIndexed()
+      }
     } finally {
       this.#state.running = false
     }

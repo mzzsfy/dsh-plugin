@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 
 import { MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS, MAX_MINUTE_SPAN_DAYS, MAX_RANGE_SPAN_DAYS, registerUsageRoutes } from '../src/routes.js'
-import { DEFAULT_MINUTE_RETENTION_DAYS, hourKey, minuteKey } from '../src/store.js'
+import { DEFAULT_MINUTE_RETENTION_DAYS, SUBAGENT_INDEX_VERSION, hourKey, minuteKey } from '../src/store.js'
 import { syntheticWorkspaceId } from '../src/workspace-id.js'
 import { CLIENT_BODY } from './client-eval.mjs'
 
@@ -81,10 +81,13 @@ function makeWebServer() {
   }
 }
 
-function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupAvailable = false, legacyRows = 0 } = {}) {
+function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupAvailable = false, legacyRows = 0, subagentIndexVersion = 0 } = {}) {
   const calls = { rangeRows: 0, sessionRangeRows: [] }
   return {
     calls,
+    subagentIndexVersion() {
+      return subagentIndexVersion
+    },
     dataStatus() {
       return { legacyRows }
     },
@@ -853,8 +856,36 @@ test('range 响应携带窗口内真实会话去重数', async () => {
   assert.deepEqual(store.calls.sessionRangeRows, [['D', '2026-02-01', '2026-02-02']])
 })
 
-test('hours 响应取窗口内小时会话行', async () => {
+test('range 响应子代理计数取子列,索引就绪时附就绪标志', async () => {
   const store = makeStore({
+    rows: [makeRow({ bucket: '2026-02-01', inputTokens: 1 })],
+    sessionRows: [
+      { bucket: '2026-02-01', sessions: ['a'], subagents: ['x', 'y'] },
+      { bucket: '2026-02-02', sessions: ['b'], subagents: ['y', 'z'] },
+    ],
+    subagentIndexVersion: SUBAGENT_INDEX_VERSION,
+  })
+  const { routes } = mount({ store })
+  const res = await invokeJson(routes, PATH_RANGE, { payload: { from: '2026-02-01', to: '2026-02-02' } })
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(parsed.value.sessions, 2, '主会话计数不含子代理会话')
+  assert.equal(parsed.value.subagentSessions, 3)
+  assert.equal(parsed.value.subagentIndexed, true)
+})
+
+test('range 响应子会话索引未补建时标志为 false,不冒充 0', async () => {
+  const store = makeStore({
+    rows: [makeRow({ bucket: '2026-02-01', inputTokens: 1 })],
+    sessionRows: [{ bucket: '2026-02-01', sessions: ['a'] }],
+  })
+  const { routes } = mount({ store })
+  const res = await invokeJson(routes, PATH_RANGE, { payload: { from: '2026-02-01', to: '2026-02-01' } })
+  const parsed = JSON.parse(res.body)
+  assert.equal(parsed.value.subagentIndexed, false)
+})
+
+test('hours 响应取窗口内小时会话行', async () => {  const store = makeStore({
     rows: [makeRow({ bucket: '2026-02-01T05' })],
     sessionRows: [makeSessionRow('2026-02-01T05', ['a']), makeSessionRow('2026-02-01T06', ['a'])],
   })
@@ -869,11 +900,13 @@ test('minutes 响应把分钟窗口截到覆盖小时行并集', async () => {
   const store = makeStore({
     rows: [makeRow({ bucket: '2026-02-01T05:30' })],
     sessionRows: [makeSessionRow('2026-02-01T05', ['a']), makeSessionRow('2026-02-01T06', ['b'])],
+    subagentIndexVersion: SUBAGENT_INDEX_VERSION,
   })
   const { routes } = mount({ store })
   const res = await invokeJson(routes, PATH_MINUTES, { payload: { from: '2026-02-01T05:30', to: '2026-02-01T06:20' } })
   const parsed = JSON.parse(res.body)
   assert.equal(parsed.value.sessions, 2)
+  assert.equal(parsed.value.subagentIndexed, true, '分钟视图与 range/hours 同源下发子索引就绪标志')
   assert.deepEqual(store.calls.sessionRangeRows, [['H', '2026-02-01T05', '2026-02-01T06']])
 })
 

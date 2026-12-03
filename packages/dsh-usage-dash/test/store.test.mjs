@@ -9,6 +9,8 @@ import {
   HOUR_RETENTION_DAYS,
   MINUTE_BUCKET_SPAN_MINUTES,
   MINUTE_RETENTION_MAX_DAYS,
+  SESSION_ID_FORMAT_VERSION,
+  SUBAGENT_INDEX_VERSION,
   UsageStore,
   __resetSharedStoreForTests,
   clampMinuteRetentionDays,
@@ -45,7 +47,7 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
   const rows = new Map()
   const sessionRows = new Map()
   const stats = { puts: 0, sessionPuts: 0, globalSets: 0 }
-  let globalValue = { backfilledSessions: [], liveFirstSeq: {} }
+  let globalValue = { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0 }
   const makeTable = (store, name, countPut) => ({
     get: (key) => store.get(key),
     keys: () => store.keys(),
@@ -480,6 +482,33 @@ test('并发 markSeenSessions 不丢 id', async () => {
   assert.deepEqual([...(await store.seenSessions())].sort(), ['a', 'b', 'c'])
 })
 
+test('会话 id 形态迁移:索引列补前缀去重,游标与实时边界同步归一', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  const bare = 'a3082520-d52e-43ab-a7be-bc5b1d5d236d'
+  await domain.table('sessions').put('D|w|2026-08-02', {
+    bucket: '2026-08-02',
+    workspaceId: 'w',
+    sessions: [`session-${bare}`, bare],
+    subagents: [bare],
+  })
+  await domain.global.set({
+    backfilledSessions: [bare, `session-${bare}`],
+    liveFirstSeq: { [bare]: 5 },
+    subagentIndexVersion: 0,
+    sessionIdFormatVersion: 0,
+  })
+  assert.equal(await store.migrateSessionIdFormat(), true)
+  const row = domain.sessionRows.get('D|w|2026-08-02')
+  assert.deepEqual(row.sessions, [`session-${bare}`])
+  assert.deepEqual(row.subagents, [`session-${bare}`])
+  assert.deepEqual(domain.global.get().backfilledSessions, [`session-${bare}`])
+  assert.deepEqual(domain.global.get().liveFirstSeq, { [`session-${bare}`]: 5 })
+  assert.equal(domain.global.get().sessionIdFormatVersion, SESSION_ID_FORMAT_VERSION)
+  // 幂等:版本就绪后不再扫描
+  assert.equal(await store.migrateSessionIdFormat(), false)
+})
+
 test('游标链串行:reset 排在先前 markSeen 之后,行与游标一致重置', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
@@ -488,7 +517,7 @@ test('游标链串行:reset 排在先前 markSeen 之后,行与游标一致重�
   await store.reset(new Map([['live-a', 7]]))
   await pending
   assert.equal(domain.rows.size, 0)
-  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: { 'live-a': 7 } })
+  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: { 'live-a': 7 }, subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
 })
 
 test('reset 不带边界时游标清空', async () => {
@@ -496,7 +525,7 @@ test('reset 不带边界时游标清空', async () => {
   const store = makeStore(domain)
   await store.markLiveSequences([['s', 5]])
   await store.reset()
-  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: {} })
+  assert.deepEqual(domain.global.get(), { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
 })
 
 test('markLiveSequences 保留最小 seq 且无变化不写 global', async () => {
@@ -719,7 +748,7 @@ test('启动游标为空且宿主全面拒读:孤儿标记保持,历史不被清
 test('启动时游标非空则既有行保留', async () => {
   const domain = fakeDomain()
   await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
-  await domain.global.set({ backfilledSessions: ['old'], liveFirstSeq: {} })
+  await domain.global.set({ backfilledSessions: ['old'], liveFirstSeq: {}, subagentIndexVersion: 0 })
   const store = makeStore(domain)
   await store.readyPromise()
   assert.equal(domain.rows.size, 1)
@@ -897,7 +926,7 @@ test('recordSession 带 workspaceId 时会话索引按工作区分行并可筛�
 
   assert.equal((await store.sessionRangeRows('D', '2026-08-02', '2026-08-02')).length, 2)
   const onlyA = await store.sessionRangeRows('D', '2026-08-02', '2026-08-02', 'ws-a')
-  assert.deepEqual(onlyA, [{ bucket: '2026-08-02', workspaceId: 'ws-a', sessions: ['sid-a'] }])
+  assert.deepEqual(onlyA, [{ bucket: '2026-08-02', workspaceId: 'ws-a', sessions: ['sid-a'], subagents: [] }])
 })
 
 test('工作区会话计数与历史 id 只读索引不依赖 table.values', async () => {
@@ -1050,8 +1079,8 @@ test('recordSession:同一会话落天/小时两行,重复记录幂等', async (
   await store.recordSession('sid-a', time)
   await store.recordSession('sid-a', time + 60_000)
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'] })
-  assert.deepEqual(domain.sessionRows.get('H|(workspace-unknown)|2026-08-02T14'), { bucket: '2026-08-02T14', workspaceId: '(workspace-unknown)', sessions: ['sid-a'] })
+  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
+  assert.deepEqual(domain.sessionRows.get('H|(workspace-unknown)|2026-08-02T14'), { bucket: '2026-08-02T14', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
 })
 
 test('recordSession:同一 (会话,桶) 只入队一次,不重复写', async () => {
@@ -1095,6 +1124,43 @@ test('recordSession:空 id 或非法时间不入队', async () => {
   assert.equal(store.sessionPending.size, 0)
 })
 
+// 子会话索引与主会话同桶分列:面板主计数只读 sessions 列,子代理另展示
+test('recordSession:子代理会话写入 subagents 列,与主会话同桶不混', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  const time = local(2026, 8, 2, 14, 37)
+  await store.recordSession('sid-a', time)
+  await store.recordSession('child-1', time, { subagent: true })
+  await store.flushNow()
+  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), {
+    bucket: '2026-08-02',
+    workspaceId: '(workspace-unknown)',
+    sessions: ['sid-a'],
+    subagents: ['child-1'],
+  })
+})
+
+test('recordSession:旧行没有 subagents 列时追加子会话不丢主会话', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  await domain.sessionRows.set('D|(workspace-unknown)|2026-08-02', { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'] })
+  await store.recordSession('child-1', local(2026, 8, 2, 14, 37), { subagent: true })
+  await store.flushNow()
+  const row = domain.sessionRows.get('D|(workspace-unknown)|2026-08-02')
+  assert.deepEqual(row.sessions, ['sid-a'])
+  assert.deepEqual(row.subagents, ['child-1'])
+})
+
+test('markSubagentIndexed:写入版本标记并保留回扫游标', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  await store.markSeenSessions(['a'])
+  assert.equal(store.subagentIndexVersion(), 0, '补建前版本为 0')
+  await store.markSubagentIndexed()
+  assert.equal(store.subagentIndexVersion(), SUBAGENT_INDEX_VERSION)
+  assert.deepEqual([...(await store.seenSessions())], ['a'])
+})
+
 test('sessionRangeRows:按粒度前缀与闭区间过滤窗口', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
@@ -1119,7 +1185,7 @@ test('会话索引 flush 失败行重排,下轮写入成功', async () => {
   assert.equal(domain.sessionRows.has('D|(workspace-unknown)|2026-08-02'), false)
   fail = false
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'] })
+  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
 })
 
 test('pruneHours 清理过期小时会话行,天行保留', async () => {

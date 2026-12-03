@@ -7,6 +7,7 @@ import { networkFixture, STOCK, PEER } from './network-accept-fixture.mjs'
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) process.env.PLAYWRIGHT_BROWSERS_PATH = join(process.env.DSH_REAL_HOME, ...(process.platform === 'win32' ? ['AppData', 'Local'] : ['.cache']), 'ms-playwright')
 const { chromium } = await import('playwright')
+const { browserEnv } = await import('./browser-env.mjs')
 const SECOND = 1000, WAIT = 12 * SECOND, QUIET = 1500
 const prefix = '/api/stock-assistant/'
 async function until(check, label) {
@@ -16,7 +17,7 @@ async function until(check, label) {
 const group = values => Object.fromEntries([...new Set(values)].map(key => [key, values.filter(v => v === key).length]))
 async function session(t) {
   const fx = await networkFixture(t), tabs = [], errors = []
-  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL || 'chrome', headless: true, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] })
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL || 'chrome', headless: true, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'], env: browserEnv() })
   t.after(() => browser.close())
   const ctx = await browser.newContext({ serviceWorkers: 'block', locale: 'zh-CN' })
   ctx.setDefaultTimeout(WAIT)

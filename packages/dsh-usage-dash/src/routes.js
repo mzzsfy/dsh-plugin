@@ -25,6 +25,7 @@ import {
   clampMinuteRetentionDays,
   dayKey,
   minuteKey,
+  SUBAGENT_INDEX_VERSION,
 } from './store.js'
 import { isSyntheticWorkspaceId, syntheticWorkspacePath, syntheticWorkspaceTitle } from './workspace-id.js'
 
@@ -270,10 +271,13 @@ async function aggregateWithPricing(deps, granularity, from, to, workspaceId) {
   return value
 }
 
+// 子会话索引补建完成前不展示子代理计数:未索引时读到的 0 不是真相
+const subagentIndexedOf = (deps) => (deps.store.subagentIndexVersion?.() ?? 0) >= SUBAGENT_INDEX_VERSION
+
 async function respondAggregate(deps, res, granularity, from, to, workspaceId) {
   const value = await aggregateWithPricing(deps, granularity, from, to, workspaceId)
   // 聚合响应对齐的宿主日历随值下发,客户端可据此校正范围时区
-  writeJson(res, { ok: true, value: { ...value, timeZone: deps.timeZone } })
+  writeJson(res, { ok: true, value: { ...value, subagentIndexed: subagentIndexedOf(deps), timeZone: deps.timeZone } })
 }
 
 const rangeHandler = (deps) => async (req, res) => {
@@ -311,7 +315,8 @@ const minuteHandler = (deps) => async (req, res) => {
   } else {
     Object.assign(value, { coveredFrom: EMPTY_BUCKET, coveredTo: EMPTY_BUCKET })
   }
-  writeJson(res, { ok: true, value: { ...value, timeZone: deps.timeZone } })
+  // 与 range/hours 同源:分钟视图的会话计数按覆盖小时行近似,子代理计数同样下发
+  writeJson(res, { ok: true, value: { ...value, subagentIndexed: subagentIndexedOf(deps), timeZone: deps.timeZone } })
 }
 
 // 定价域未就绪时区分不可用与正常空表。
