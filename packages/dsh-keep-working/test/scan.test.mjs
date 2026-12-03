@@ -618,7 +618,7 @@ test('冷启动错误回合:默认重试,开启区分永久错误后只跳过请
   assert.equal(upstream.h.sent.length, 1)
 })
 
-test('最近 10 条消息里有 present 的会话不恢复', async () => {
+test('正常结束且已 present 的会话不恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -659,7 +659,7 @@ test('失败回合即使已 present:不结案,仍恢复', async () => {
   }
 })
 
-test('present 超出最近 10 条消息的会话仍恢复', async () => {
+test('max-tokens 回合的 present 不结案,仍恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -675,6 +675,26 @@ test('present 超出最近 10 条消息的会话仍恢复', async () => {
     assistant(12, TURN, '进展 9'),
     assistant(13, TURN, '进展 10'),
     turnEnd(14, TURN, { kind: 'max-tokens' }),
+  ]
+  const h = createHarness({ records: [record('s1', tail)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
+})
+
+test('present 之后改别的文件但末步无可见文本:仍恢复', async () => {
+  const tail = [
+    turnStart(1, TURN),
+    userMessage(2),
+    presented(3, TURN),
+    event(4, 'tool/call', { turn: TURN, step: 1, callId: 'c-4', name: 'edit', arguments: '{"file_path":"docs/plan.md"}' }),
+    turnEnd(5, TURN, { kind: 'completed' }),
   ]
   const h = createHarness({ records: [record('s1', tail)] })
   const result = await scanStoredSessions({

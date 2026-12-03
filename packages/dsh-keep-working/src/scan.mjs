@@ -5,7 +5,7 @@
  * 判定尾部状态、再按需 resume。
  */
 
-import { closureVerdict, declaredClosure, tailAssistantText, turnSlice } from './closure.mjs'
+import { closureVerdict, declaredClosure, tailAssistantText } from './closure.mjs'
 import { isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
@@ -46,18 +46,6 @@ export function trace(message) {
   } catch {}
 }
 
-/** 计入“最近 N 条消息”的事件类型;present 以交付事件为准。 */
-const RECENT_MESSAGE_TYPES = new Set(['assistant/message', 'user/message', 'tool/result', 'deliverables/presented'])
-const PRESENT_WINDOW = 10
-
-/** 本回合最近 N 条会话消息里是否有 present。 */
-function recentPresent(events, turn) {
-  return turnSlice(events, turn)
-    .filter((event) => RECENT_MESSAGE_TYPES.has(event?.type))
-    .slice(-PRESENT_WINDOW)
-    .some((event) => event.type === 'deliverables/presented')
-}
-
 /** 尾部是否还有活;openTurn 表示回合没闭合,等同于被打断。 */
 export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events), freshWindow = true) {
   let lastEnd
@@ -82,11 +70,10 @@ export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events
   const turn = openTurn ? lastStart.data.turn : lastEnd.data.turn
   // 被宿主打断的回合不认任何结案凭据:可能杀在工具中途,标记与交付都不能证明过程完整
   const interruptedLike = openTurn || reason.kind === 'interrupted' || isHostCancel(reason)
-  // present 只对正常结束的回合算结案:失败回合的交付是中途交付,过程没走完
-  const presented = reason.kind === 'completed' && recentPresent(events, turn)
-  if (!interruptedLike && turn !== undefined && (declaredClosure(events, turn) || presented)) {
-    return 'skip:已结案'
-  }
+  // 与实时路径同一判定:present 只对正常结束的回合算结案,交付后再改到交付文件则过期
+  const verdict = turn === undefined ? undefined : closureVerdict(events, turn, { enforce: config.enforceClosure })
+  if (!interruptedLike && verdict?.closed === true && reason.kind === 'completed') return 'skip:已结案'
+  if (!interruptedLike && turn !== undefined && declaredClosure(events, turn)) return 'skip:已结案'
   if (openTurn) return 'resume:interrupted'
 
   switch (reason.kind) {

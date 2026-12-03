@@ -135,18 +135,127 @@ test('S2b 无文件写入且末行旧括号标记:未结案', () => {
   assert.equal(verdict.reason, 'no-signal')
 })
 
-test('S3 present 之后又写文件:present 作废,未结案', () => {
+test('S3 present 之后又改交付文件:present 作废,未结案', () => {
   const events = [
     turnStart(0, TURN),
     userMessage(1),
-    toolCall(2, TURN, 'write'),
+    toolCall(2, TURN, 'write', '{"file_path":"out.md"}'),
     presented(3, TURN),
-    toolCall(4, TURN, 'edit'),
+    toolCall(4, TURN, 'edit', '{"file_path":"out.md"}'),
     assistant(5, TURN, '再改一下'),
   ]
   const verdict = closureVerdict(events, TURN)
   assert.equal(verdict.closed, false)
   assert.equal(verdict.reason, 'file-write-requires-present')
+})
+
+test('S3b present 之后改交付文件之外的文件且有总结:结案', () => {
+  const events = [
+    turnStart(0, TURN),
+    userMessage(1),
+    toolCall(2, TURN, 'write', '{"file_path":"docs/a.md"}'),
+    presented(3, TURN),
+    toolCall(4, TURN, 'edit', '{"file_path":"docs/b.md"}'),
+    toolCall(5, TURN, 'edit', '{"file_path":".work/plan.md"}'),
+    assistant(6, TURN, '补充文档已同步,可以复测'),
+  ]
+  const verdict = closureVerdict(events, TURN)
+  assert.equal(verdict.closed, true)
+  assert.equal(verdict.reason, 'present')
+})
+
+test('S3c present 之后改别的文件但末步无可见文本:按空回合处理', () => {
+  const events = [
+    turnStart(0, TURN),
+    userMessage(1),
+    toolCall(2, TURN, 'write', '{"file_path":"docs/a.md"}'),
+    presented(3, TURN),
+    toolCall(4, TURN, 'edit', '{"file_path":"docs/b.md"}'),
+    assistantToolOnly(5, TURN),
+  ]
+  const verdict = closureVerdict(events, TURN)
+  assert.equal(verdict.closed, false)
+  assert.equal(verdict.reason, 'no-signal')
+})
+
+test('S3d present 交付多文件,改其中一个即过期', () => {
+  const events = [
+    turnStart(0, TURN),
+    userMessage(1),
+    event(2, 'deliverables/presented', {
+      turn: TURN,
+      files: [{ path: 'shots/eval.png' }, { path: 'docs/login.md' }],
+    }),
+    toolCall(3, TURN, 'edit', '{"file_path":"docs/login.md"}'),
+    assistant(4, TURN, '顺手又改了说明'),
+  ]
+  assert.equal(closureVerdict(events, TURN).closed, false)
+})
+
+test('S3e 交付路径按分隔符与盘符归一后比较', () => {
+  const events = [
+    turnStart(0, TURN),
+    userMessage(1),
+    event(2, 'deliverables/presented', { turn: TURN, files: [{ path: 'C:\\work\\docs\\a.md' }] }),
+    toolCall(3, TURN, 'write', '{"file_path":"c:/work/docs/a.md"}'),
+    assistant(4, TURN, '改过了'),
+  ]
+  assert.equal(closureVerdict(events, TURN).closed, false)
+  const other = [
+    turnStart(0, TURN),
+    userMessage(1),
+    event(2, 'deliverables/presented', { turn: TURN, files: [{ path: 'C:\\work\\docs\\a.md' }] }),
+    toolCall(3, TURN, 'write', '{"file_path":"C:/work/docs/b.md"}'),
+    assistant(4, TURN, '改了另一份'),
+  ]
+  assert.equal(closureVerdict(other, TURN).closed, true)
+})
+
+test('S3f apply_patch 的补丁头路径参与交付过期判定', () => {
+  const patch = '*** Begin Patch\n*** Update File: docs/login.md\n@@\n-x\n+y\n*** End Patch'
+  const deliveredLogin = (seq) =>
+    event(seq, 'deliverables/presented', { turn: TURN, files: [{ path: 'docs/login.md' }] })
+  const stale = [
+    turnStart(0, TURN),
+    userMessage(1),
+    toolCall(2, TURN, 'write', '{"file_path":"docs/login.md"}'),
+    deliveredLogin(3),
+    toolCall(4, TURN, 'apply_patch', JSON.stringify({ patch })),
+    assistant(5, TURN, '又改了'),
+  ]
+  assert.equal(closureVerdict(stale, TURN).closed, false)
+  const unrelated = '*** Begin Patch\n*** Update File: docs/other.md\n@@\n-x\n+y\n*** End Patch'
+  const fresh = [
+    turnStart(0, TURN),
+    userMessage(1),
+    toolCall(2, TURN, 'write', '{"file_path":"docs/login.md"}'),
+    deliveredLogin(3),
+    toolCall(4, TURN, 'apply_patch', JSON.stringify({ patch: unrelated })),
+    assistant(5, TURN, '其它文档也同步了'),
+  ]
+  assert.equal(closureVerdict(fresh, TURN).closed, true)
+})
+
+test('S3g 交付后写入参数不可解析:保守判过期', () => {
+  const events = [
+    turnStart(0, TURN),
+    userMessage(1),
+    presented(2, TURN),
+    event(3, 'tool/call', { turn: TURN, callId: 'c-3', name: 'str_replace_editor', arguments: '不是 JSON' }),
+    assistant(4, TURN, '改好了'),
+  ]
+  assert.equal(closureVerdict(events, TURN).closed, false)
+})
+
+test('S3h 交付清单缺失(旧日志)时,交付后写入按过期处理', () => {
+  const events = [
+    turnStart(0, TURN),
+    userMessage(1),
+    event(2, 'deliverables/presented', { turn: TURN }),
+    toolCall(3, TURN, 'write', '{"file_path":"docs/a.md"}'),
+    assistant(4, TURN, '改好了'),
+  ]
+  assert.equal(closureVerdict(events, TURN).closed, false)
 })
 
 test('S4 有文件写入且 present 有效:结案', () => {
