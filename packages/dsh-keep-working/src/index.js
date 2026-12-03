@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { DEFAULTS, resolveConfig } from './config.mjs'
 import { createEngine } from './engine.mjs'
 import { probeConnectivity } from './offline.mjs'
+import { recoveryJournal } from './recovery-journal.mjs'
 import { withRouteGate } from './route-gate.mjs'
 import { scanSettled, scanStoredSessions, trace, SCAN_RETRY_MIN_MS, nextScanRetryMs } from './scan.mjs'
 import { NAMESPACE, PANEL_FIELDS, panelDefaults, readSettings, writeSettings } from './settings.mjs'
@@ -27,7 +28,7 @@ export const inject = ['agents', 'systemPrompt', 'sessionQuery']
 export const SECTION_NAME = 'keep-working:closure'
 
 export const PROMPT_TEXT =
-  '结束必须显式提交。任务阻塞时，即使改过文件，也只在末行单独写 TASK_BLOCKED: 原因，不调用 present。任务未阻塞且改过文件时，最后只使用 present。任务未阻塞且没改文件时，末行单独写 TASK_DONE。present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。'
+  '结束必须显式提交,结案方式三选一。任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE。present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。'
 
 /**
  * 结案段落必须排在宿主的文件引用建议之后:那段写着"不要只为列出源文件调
@@ -45,11 +46,10 @@ export function buildSection(systemPrompt) {
 const SCAN_DELAY_MS = 5_000
 
 /**
- * 同一模块内跨 apply 的交接状态按 DSH_HOME 分区:同一份会话存储才允许旧代把在途
- * resume/待接管 agent 交给新代,不同实例之间不得互相消费。
+ * 交接状态按 DSH_HOME 分区。热重载会换模块，尚未落盘的撤销不能随旧模块丢失。
  * refs 记录仍持有该 home 共享表的 apply 代数;旧代最终清理不得清掉新代表。
  */
-const streamsByHome = new Map()
+const streamsByHome = globalThis[Symbol.for('@mzzsfy/dsh-keep-working/recovery-streams')] ??= new Map()
 
 function acquireStreams(home) {
   let streams = streamsByHome.get(home)
@@ -64,7 +64,8 @@ function acquireStreams(home) {
 function clearStreams(home, streams) {
   streams.pendingTakeovers.clear()
   streams.inFlightResumes.clear()
-  if (streamsByHome.get(home) === streams) streamsByHome.delete(home)
+  if (!streams.journalState?.changes.size && !streams.journalState?.cancelUnrestored &&
+      streamsByHome.get(home) === streams) streamsByHome.delete(home)
 }
 
 /** 释放本代所有权;仅最终卸载且无其它代持有时清表。 */
@@ -217,6 +218,7 @@ export async function apply(ctx, config) {
     section = undefined
     try {
       activeEngine?.dispose()
+      if (streams.engine === activeEngine) streams.engine = undefined
     } finally {
       removeSection?.()
     }
@@ -243,6 +245,9 @@ export async function apply(ctx, config) {
     let scanRetryMs = SCAN_RETRY_MIN_MS
     let scanFailureWarned = false
     const runScan = async () => {
+      const scanEngine = engine
+      const isActive = () => scanEngine !== undefined && streams.engine === scanEngine && runtime === state && !state.cancelled
+      if (!isActive()) return
       try {
         const result = await scanStoredSessions({
           ctx,
@@ -258,10 +263,14 @@ export async function apply(ctx, config) {
             return true
           },
           signal: state.abort.signal,
-          isActive: () => runtime === state && !state.cancelled && Date.now() <= scanDeadline,
-          isRealtimeRecovering: (id) => engine?.ownsRecovery(id) === true,
+          isActive,
+          canDiscover: () => Date.now() <= scanDeadline,
+          isRealtimeRecovering: (id, events) => scanEngine.ownsRecovery(id, events),
+          recoverFromScan: (id, events, messageId, submit) => isActive()
+            ? scanEngine.recoverFromScan(id, events, messageId, submit)
+            : 'pending',
         })
-        if (runtime !== state || state.cancelled) return
+        if (streams.engine !== engine || runtime !== state || state.cancelled) return
         if (result.cancelled !== true && scanSettled(result) && pendingTakeovers.size === 0 && inFlightResumes.size === 0) {
           runtime = undefined
           trace(`扫描收工(source=${result.source ?? 'none'}, listed=${result.listed})`)
@@ -272,12 +281,10 @@ export async function apply(ctx, config) {
         // 重试间隔是秒级,按轮告警会刷屏;同一轮重试窗口里只报第一次
         if (!scanFailureWarned) {
           scanFailureWarned = true
-          ctx.logger?.warn?.(
-            `[keep-working] 启动扫描失败: ${error instanceof Error ? error.message : String(error)}`,
-          )
+          try { ctx.logger?.warn?.(`[keep-working] 启动扫描失败: ${error instanceof Error ? error.message : String(error)}`) } catch {}
         }
       }
-      if (runtime !== state || state.cancelled) return
+      if (streams.engine !== engine || runtime !== state || state.cancelled) return
       // freshMs 只是总窗口;重试间隔独立指数退避,最后一次也不越过窗口。
       // 待接管投递失败同样走这条节奏:失败项会留在表中,按 0ms 立即重扫会变成无限自旋。
       const remaining = scanDeadline - Date.now()
@@ -305,7 +312,13 @@ export async function apply(ctx, config) {
     } else {
       ctx.logger?.warn?.('[keep-working] 宿主缺少 prompt 段落接口,仅恢复不注入结案规则')
     }
-    engine = createEngine({ ctx, config: resolved, createUserMessage, probe: probeConnectivity })
+    const journal = recoveryJournal(home, (message) => {
+      try { ctx.logger?.warn?.(`[keep-working] ${message}`) } catch {}
+    })
+    streams.journalState ??= { changes: new Map(), cancelUnrestored: false }
+    engine = createEngine({ ctx, config: resolved, createUserMessage, probe: probeConnectivity, journal, journalState: streams.journalState })
+    streams.engine?.dispose()
+    streams.engine = engine
     engine.attach()
     refreshScan(resolved)
   } catch (error) {

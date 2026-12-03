@@ -22,7 +22,6 @@ import { sharedPricingStore } from './pricing-store.js'
 import { DEFAULT_SENTINEL_CONFIG, installSentinel, normalizeSentinelConfig } from './sentinel.js'
 import { modelUsageProjectionDefinition } from './session-models.js'
 import { recentRequestsProjectionDefinition } from './recent-requests.js'
-import { recentSpeedProjectionDefinition } from './recent-speed.js'
 import { HOST_TIME_ZONE, registerUsageRoutes } from './routes.js'
 import { DEFAULT_MINUTE_RETENTION_DAYS, MINUTE_RETENTION_MAX_DAYS, WORKSPACE_UNKNOWN, sharedStore } from './store.js'
 import { readSpent } from './summary.js'
@@ -238,14 +237,12 @@ export function apply(ctx, config) {
       throw new Error('usage-dash: cycle settings inactive')
     },
   }
-  // 底栏模型归属与最近输出速度都依赖投影;服务缺席(旧宿主)时嵌套 inject 静默不激活,
-  // 客户端回退到「无 routes 占位符」与「窗口节点估算」,不阻断插件其余能力。
+  // 服务缺席时，客户端对模型归属与最近输出速度显示占位。
   ctx.inject(['sessionProjections'], (projectionCtx) => {
     const projections = projectionCtx.sessionProjections
     if (!projections) return
     for (const [label, definition] of [
       ['用量模型投影', modelUsageProjectionDefinition],
-      ['最近速度投影', recentSpeedProjectionDefinition],
       ['最近请求投影', recentRequestsProjectionDefinition],
     ]) {
       try {
@@ -339,9 +336,13 @@ export function apply(ctx, config) {
     await store.readyPromise()
     await store.pruneMinutes()
     await store.pruneHours()
+    // 会话 id 形态先归一,再拿游标去比目标集;顺序反了会全量重扫一轮
+    await store.migrateSessionIdFormat()
     await collector.rescan()
     // 旧版本只有用量桶没有会话索引:回扫后补建,面板「会话数量」立即可用
     await collector.ensureSessionIndex()
+    // 旧版本索引只有主会话列:一次性补建子代理会话索引
+    await collector.ensureSubagentIndex()
   }
   ctx.effect(() => {
     collector.start()

@@ -6,9 +6,10 @@ import { CLIENT_BODY, DECLARATION_NAMES } from './client-eval.mjs'
 const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', ')} }`)()
 
 const {
-  REQUEST_SPEED_MIN_DECODE_MS,
   requestTotalTokens,
-  requestDecodeSpeed,
+  requestSpeedReading,
+  createTranslator,
+  MESSAGES_ZH,
   requestCostOf,
   summarizeRequests,
   requestTtftAverageSeconds,
@@ -24,6 +25,11 @@ const row = (extra = {}) => ({
   completedAt: 8000,
   ttftMs: 2000,
   decodeMs: 5000,
+  streamSpanMs: 5000,
+  streamOutputTokens: 40,
+  streamSampleReason: null,
+  elapsedMs: 7000,
+  reportedOutputTokens: 40,
   attempts: 1,
   model: 'deepseek/deepseek-chat',
   usage: {
@@ -48,18 +54,120 @@ test('Given 四桶用量 When 求总 token Then 四项相加', () => {
   assert.equal(requestTotalTokens(row({ usage: { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } })), 0)
 })
 
-test('Given 输出 token 与 decode 时长 When 求速度 Then 只算生成阶段', () => {
-  assert.equal(requestDecodeSpeed(row()), 8)
-  assert.equal(requestDecodeSpeed(row({ decodeMs: null })), null)
-  assert.equal(requestDecodeSpeed(row({ usage: null })), null)
+const t = createTranslator(MESSAGES_ZH)
+
+function renderSummary(rows) {
+  const source = CLIENT_BODY.match(/^    function RequestDetailsModal\([\s\S]*?^    }/m)[0]
+  const formatters = CLIENT_BODY.match(/^    const request(?:Cost|Duration|Token)Text = .+$/gm).join('\n')
+  const h = (type, props, ...children) => typeof type === 'function'
+    ? type({ ...props, children })
+    : { type, props, children: children.flat(Infinity).filter(Boolean) }
+  const noop = () => {}
+  const modal = new Function(...Object.keys(core), 'h', 'useState', 'useEffect', 'useRef', 'HintText', 'Icon', 'ICONS', 'REQUEST_TABLE_COLUMNS', 'cx',
+    `${formatters}\n${source}\nreturn RequestDetailsModal`)(...Object.values(core), h, (init) => [init, noop], noop, () => ({}),
+    ({ tag, children, ...props }) => h(tag, props, ...children), () => null, {}, [], (...classes) => classes.filter(Boolean).join(' '))
+  const nodes = (tree) => typeof tree === 'object' && tree ? [tree, ...tree.children.flatMap(nodes)] : []
+  return nodes(modal({ view: { rows }, rules: [], t })).filter((node) => node.props?.className === 'ud-request-metric')
+}
+
+test('最近请求的六张汇总卡分别提示统计口径，速度显示可信样本数', () => {
+  const cards = renderSummary([row()])
+  const expected = [
+    ['平均用时', /开始到完成/], ['全程吞吐', /输出 token 总数除以全程用时总和/],
+    ['首字', /首个输出/], ['速度', /首末输出的时间间隔.*输出量、接收时序和分布.*可信请求数 \/ 已完成请求数。不可信请求使用加权算法进行平均。$/],
+    ['平均 Token', /四项/], ['平均预估', /已匹配定价/],
+  ]
+  assert.equal(cards.length, expected.length)
+  for (const [index, [label, hint]] of expected.entries()) {
+    assert.equal(cards[index].children[0].children[0], label)
+    assert.match(cards[index].props.text, hint)
+    assert.equal(cards[index].props.tipClassName, 'ud-request-metric-hint')
+  }
+  assert.equal(cards[3].children[2].children[0], '1/1 条可信')
 })
 
-test('Given decode 窗口短于速度样本下限 When 求速度与汇总 Then 不作为可靠样本', () => {
-  const short = row({ decodeMs: REQUEST_SPEED_MIN_DECODE_MS - 1 })
-  assert.equal(requestDecodeSpeed(short), null)
-  const normal = row({ decodeMs: REQUEST_SPEED_MIN_DECODE_MS })
-  assert.equal(requestDecodeSpeed(normal), 400)
-  assert.equal(summarizeRequests([normal, short], []).speed, 400)
+test('详情速度只给低可信估值添加星号与说明，缺数据时显示占位', () => {
+  assert.deepEqual(requestSpeedReading(row(), t), { text: '8 tok/s', hint: null })
+  assert.deepEqual(requestSpeedReading(row({ streamOutputTokens: null, reportedOutputTokens: null }), t), { text: '—', hint: null })
+  assert.deepEqual(requestSpeedReading(row({ streamSpanMs: 0, elapsedMs: null }), t), { text: '—', hint: null })
+  assert.equal(requestSpeedReading(row({ streamOutputTokens: 190, streamSpanMs: 500 }), t).text, '380 tok/s')
+  const single = row({ streamSpanMs: 0, streamOutputTokens: null, elapsedMs: 2000, reportedOutputTokens: 200, streamSampleReason: 'concentrated' })
+  assert.deepEqual(requestSpeedReading(single, t), {
+    text: '100 tok/s', hint: '此速度仅供参考，偏差可能较大。原因：输出集中到达。 按请求全程用时估算。',
+  })
+})
+
+test('可信 100 tok/s 与偏离超过五倍的集中流一起汇总，集中流乘以 0.1', () => {
+  const burst = row({ streamSpanMs: 150, streamOutputTokens: 250, streamSampleReason: 'concentrated', usage: { outputTokens: 500 } })
+  const normal = row({ streamSpanMs: 3000, streamOutputTokens: 300, usage: { outputTokens: 300 } })
+  assert.equal(requestSpeedReading(burst, t).text, '1667 tok/s')
+  assert.equal(requestSpeedReading(normal, t).text, '100 tok/s')
+  assert.match(requestSpeedReading(burst, t).hint, /偏差可能较大.*输出集中到达/)
+  const summary = summarizeRequests([normal, burst], [])
+  assert.ok(Math.abs(summary.speed - 325 / 3.015) < 1e-9)
+  assert.equal(summary.speedSampleCount, 1)
+  assert.equal(summary.outputTokens, 400)
+})
+
+test('低可信请求各按同模型可信均速计算权重，模型无可信样本时用窗口可信均速', () => {
+  const sample = (model, tokens, ms, reason = null) => row({
+    model, streamOutputTokens: tokens, streamSpanMs: ms, streamSampleReason: reason,
+  })
+  const rows = [
+    sample('a/model', 90, 1000), sample('a/model', 310, 3000), sample('b/model', 2000, 2000),
+    sample('a/model', 100, 1000, 'concentrated'), sample('b/model', 100, 1000, 'concentrated'),
+    sample('c/model', 400, 1000, 'concentrated'),
+  ]
+  const expected = (2400 + 50 + 10 + 200) / (6 + 0.5 + 0.1 + 0.5)
+  assert.ok(Math.abs(summarizeRequests(rows, []).speed - expected) < 1e-9)
+  assert.ok(Math.abs(summarizeRequests([...rows].reverse(), []).speed - expected) < 1e-9)
+  const speedCard = renderSummary(rows)[3]
+  assert.equal(speedCard.children[1].children[0], '375 tok/s')
+  assert.equal(speedCard.children[2].children[0], '3/6 条可信')
+})
+
+test('对数权重使均速接近舍入边界时，详情与底栏按同一投影顺序汇总', () => {
+  const rows = [
+    row({ streamOutputTokens: 16.8 - Number.EPSILON * 16, streamSpanMs: 1000 }),
+    row({ streamOutputTokens: 483, streamSpanMs: 1000, streamSampleReason: 'concentrated' }),
+    row({ streamOutputTokens: 3, streamSpanMs: 1000, streamSampleReason: 'small' }),
+  ]
+  const dockReading = core.requestSpeedText(core.summarizeRequestSpeed(rows).speed)
+  assert.equal(renderSummary(rows)[3].children[1].children[0], dockReading)
+})
+
+for (const [ratio, weight] of [[1.25, 0.5], [1.5, 0.5], [Math.sqrt(1.5 * 5), 0.3], [5, 0.1], [8, 0.1]]) {
+  test(`可信基准 100、偏离 ${ratio} 倍时，两侧低可信样本的权重均为 ${weight}`, () => {
+    const normal = row({ streamSpanMs: 1000, streamOutputTokens: 100 })
+    for (const multiplier of [ratio, 1 / ratio]) {
+      const speed = 100 * multiplier
+      const suspect = row({ streamSpanMs: 1000, streamOutputTokens: speed, streamSampleReason: 'concentrated' })
+      const expected = (100 + speed * weight) / (1 + weight)
+      assert.ok(Math.abs(summarizeRequests([normal, suspect], []).speed - expected) < 1e-9)
+    }
+  })
+}
+
+test('没有可信样本时按逐条速度中位数计算偏离，缺量不参与', () => {
+  const burst = row({ streamSpanMs: 500, streamOutputTokens: 100, streamSampleReason: 'concentrated' })
+  const single = row({ streamSpanMs: 0, streamOutputTokens: null, streamSampleReason: 'concentrated', elapsedMs: 2000, reportedOutputTokens: 200 })
+  const missing = row({ streamOutputTokens: null, streamSampleReason: 'usage', reportedOutputTokens: null })
+  const summary = summarizeRequests([burst, single, missing], [])
+  assert.equal(summary.speed, 120)
+  assert.equal(summary.speedSampleCount, 0)
+  assert.equal(summary.speedFallbackCount, 2)
+  assert.equal(summarizeRequests([missing], []).speed, null)
+})
+
+test('全程吞吐配对显式零输出和成功重试，缺量仅参与平均耗时', () => {
+  const summary = summarizeRequests([
+    row({ elapsedMs: 1000, reportedOutputTokens: 200, attempts: 2, streamOutputTokens: null }),
+    row({ elapsedMs: 3000, reportedOutputTokens: 0 }),
+    row({ elapsedMs: 2000, reportedOutputTokens: null }),
+    row({ elapsedMs: null, reportedOutputTokens: 999 }),
+  ], [])
+  assert.equal(summary.throughput, 50)
+  assert.equal(summary.averageElapsedMs, 2000)
 })
 
 test('Given 命中规则 When 求费用 Then 四桶分别计价且保留命中规则', () => {
@@ -92,13 +200,13 @@ test('请求跨越分时边界时，按开始时刻选择实际费率，分别�
 
 test('Given 两条请求 When 汇总 Then 首字用均值、速度用加权、费用只统计已定价行', () => {
   const summary = summarizeRequests([
-    row({ ttftMs: 1000, decodeMs: 2000, usage: { uncachedInputTokens: 0, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
-    row({ step: 1, ttftMs: 3000, decodeMs: 6000, usage: { uncachedInputTokens: 0, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
-    row({ step: 2, model: null, ttftMs: null, decodeMs: null, usage: { uncachedInputTokens: 0, outputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ ttftMs: 1000, streamSpanMs: 2000, streamOutputTokens: 90, usage: { uncachedInputTokens: 0, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ step: 1, ttftMs: 3000, streamSpanMs: 6000, streamOutputTokens: 180, usage: { uncachedInputTokens: 0, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ step: 2, model: null, ttftMs: null, streamSpanMs: null, streamOutputTokens: null, reportedOutputTokens: null, usage: { uncachedInputTokens: 0, outputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
   ], rules)
   assert.equal(summary.count, 3)
   assert.equal(summary.ttftMs, 2000)
-  assert.equal(summary.speed, 300 / 8)
+  assert.equal(summary.speed, 270 / 8)
   assert.equal(summary.totalTokens, (100 + 200 + 900) / 3)
   assert.equal(summary.pricedCount, 2)
   assert.equal(summary.unpricedCount, 1)

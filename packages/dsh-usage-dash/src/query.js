@@ -103,6 +103,7 @@ const rowTokens = (row) => row.inputTokens + row.outputTokens + row.cacheReadTok
 export const SYNTHETIC_WORKSPACE_MIN_SESSIONS = 3
 
 const sessionCountsOf = (sessionRows) => {
+  // 合成目录门槛只按主会话数判定:子代理会话不单独建组,也不抬高门槛
   const counts = new Map()
   for (const row of sessionRows) {
     if (row === null || typeof row !== 'object' || !Array.isArray(row.sessions)) continue
@@ -201,15 +202,17 @@ function aggregateWorkspaces(rows, workspaceSessionCounts) {
     .sort((a, b) => b.tokens - a.tokens || b.requests - a.requests || a.workspaceId.localeCompare(b.workspaceId))
 }
 
-// 会话索引行并集:同会话跨桶只计一次;采集侧已过滤派生会话与超期桶,
-// 这里只做去重计数(畸形容错,观测数据不让聚合崩)
+// 会话索引行并集:同会话跨桶只计一次;采集侧按主/子分列写入,这里各列独立去重。
+// 主会话计数只认 sessions 列,子代理会话只认 subagents 列,两列不混算
 function countSessions(sessionRows) {
-  const ids = new Set()
+  const sessions = new Set()
+  const subagents = new Set()
   for (const row of sessionRows) {
-    if (row === null || typeof row !== 'object' || !Array.isArray(row.sessions)) continue
-    for (const id of row.sessions) ids.add(id)
+    if (row === null || typeof row !== 'object') continue
+    if (Array.isArray(row.sessions)) for (const id of row.sessions) sessions.add(id)
+    if (Array.isArray(row.subagents)) for (const id of row.subagents) subagents.add(id)
   }
-  return ids.size
+  return { sessions: sessions.size, subagents: subagents.size }
 }
 
 // 速度配对分子:decode 口径取 decodeTokens;存量旧格式行(带时长无 decodeTokens)
@@ -320,6 +323,7 @@ export function aggregateRange(rows, g, from, to, sessionRows = [], workspaceSes
   const truncated = slots.length > MAX_SLOTS
   const daily = truncated ? slots.slice(-MAX_SLOTS) : slots
   const top = models[0]
+  const counted = countSessions(sessionRows)
   const result = {
     from,
     to,
@@ -329,7 +333,8 @@ export function aggregateRange(rows, g, from, to, sessionRows = [], workspaceSes
     cacheHit: totals.cacheHit,
     cacheMiss: totals.cacheMiss,
     activeDays: activeDays.size,
-    sessions: countSessions(sessionRows),
+    sessions: counted.sessions,
+    subagentSessions: counted.subagents,
     topModel: top?.model ?? '',
     topProvider: top?.provider ?? '',
     daily,

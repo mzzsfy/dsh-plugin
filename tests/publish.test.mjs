@@ -1,182 +1,386 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 
-function fixture(t, { hasTestScript = true } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'publish-scope-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  mkdirSync(join(root, 'scripts'))
-  mkdirSync(join(root, 'packages', 'probe'), { recursive: true })
-  const manifest = { name: '@example/probe', version: '1.0.0' }
-  if (hasTestScript) manifest.scripts = { test: 'node test.mjs' }
-  writeFileSync(join(root, 'packages', 'probe', 'package.json'), JSON.stringify(manifest))
-  copyFileSync(new URL('../scripts/publish.mjs', import.meta.url), join(root, 'scripts', 'publish.mjs'))
-  // 发布门前置的公共依赖检查:夹具提供成功桩,失败路径由独立用例覆盖
-  writeFileSync(join(root, 'scripts', 'check-common-tools.mjs'), 'process.exit(0)')
-  // I04 发布洁净门要求目标包 git 干净:夹具初始化仓库并提交基线
-  for (const args of [
-    ['init'],
-    ['config', 'user.name', 'fixture'],
-    ['config', 'user.email', 'fixture@test'],
-    ['add', '.'],
-    ['commit', '-m', 'fixture'],
-  ]) {
-    const r = spawnSync('git', args, { cwd: root, encoding: 'utf8' })
-    if (r.status !== 0) throw new Error('fixture git 初始化失败: ' + (r.stderr || r.stdout))
+const npmStub = String.raw`
+import { appendFileSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+const [cmd, ...args] = process.argv.slice(2)
+const state = JSON.parse(readFileSync(process.env.REGISTRY_FILE, 'utf8'))
+const manifest = cmd === 'view' ? null : JSON.parse(readFileSync('package.json', 'utf8'))
+const name = cmd === 'view' ? args[0] : manifest.name
+const gitOutput = args => execFileSync('git', args, { encoding: 'utf8' }).trim()
+const commit = cmd === 'pack' ? gitOutput(['rev-parse', 'HEAD']) : undefined
+const tags = cmd === 'publish' ? gitOutput(['tag', '--list']).split('\n').filter(Boolean) : undefined
+appendFileSync(process.env.EVENTS_FILE, JSON.stringify({ cmd, name, args, commit, tags }) + '\n')
+const readback = cmd === 'view' && state[name] && process.env.FAIL_AT === 'readback:' + name
+if (readback || process.env.FAIL_AT === cmd + ':' + name) {
+  console.error('fixture-failure-detail ' + cmd + ' ' + name)
+  process.exit(1)
+}
+switch (cmd) {
+  case 'view':
+    if (!state[name]) { console.error('E404'); process.exit(1) }
+    console.log(state[name]); break
+  case 'test': execFileSync(process.execPath, ['test.mjs'], { stdio: 'inherit' }); break
+  case 'version': {
+    const [major, minor, patch] = manifest.version.split('.').map(Number)
+    manifest.version = args[0] === 'major' ? [major + 1, 0, 0].join('.')
+      : args[0] === 'minor' ? [major, minor + 1, 0].join('.') : [major, minor, patch + 1].join('.')
+    writeFileSync('package.json', JSON.stringify(manifest, null, 2) + '\n')
+    console.log('v' + manifest.version); break
   }
-  return root
+  case 'pack': {
+    const dest = args[args.indexOf('--pack-destination') + 1]
+    const filename = name.replace('@', '').replace('/', '-') + '-' + manifest.version + '.tgz'
+    mkdirSync(join(dest, 'package'), { recursive: true })
+    copyFileSync('package.json', join(dest, 'package', 'package.json'))
+    execFileSync('tar', ['-czf', join(dest, filename), '-C', dest, 'package'])
+    console.log(filename); break
+  }
+  case 'publish': {
+    const packed = JSON.parse(execFileSync('tar', ['-xOzf', args[0], 'package/package.json'], { encoding: 'utf8' }))
+    if (state[packed.name] === packed.version) throw Error('重复发布 ' + packed.name)
+    state[packed.name] = packed.version
+    writeFileSync(process.env.REGISTRY_FILE, JSON.stringify(state)); break
+  }
+  default: throw Error('未识别的 npm 命令 ' + cmd)
 }
+`
 
-/** PATH 前置的 npm 桩:--bump 场景只关心版本提交边界,pack 失败在提交后中止 */
-function npmStub(root) {
-  const bin = join(root, 'stub-bin')
-  mkdirSync(bin)
-  writeFileSync(join(bin, 'npm-stub.mjs'), `
-import { readFileSync, writeFileSync } from 'node:fs'
-const args = process.argv.slice(2)
-const cmd = args[0]
-if (cmd === 'view') { console.log('1.0.0'); process.exit(0) }
-if (cmd === 'test') process.exit(0)
-if (cmd === 'version') {
-  const manifest = JSON.parse(readFileSync('package.json', 'utf8'))
-  const [major, minor, patch] = manifest.version.split('.').map(Number)
-  manifest.version = args[1] === 'major' ? \`\${major + 1}.0.0\`
-    : args[1] === 'minor' ? \`\${major}.\${minor + 1}.0\`
-    : \`\${major}.\${minor}.\${patch + 1}\`
-  writeFileSync('package.json', JSON.stringify(manifest, null, 2) + '\\n')
-  console.log('v' + manifest.version)
-  process.exit(0)
-}
-if (cmd === 'pack') { console.error('stub: pack blocked for commit-scope assertion'); process.exit(1) }
-process.exit(0)
-`)
+function fixture(t, packages = { probe: {} }) {
+  const dir = mkdtempSync(join(tmpdir(), 'publish batch-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const root = join(dir, 'repo')
+  const bin = join(dir, 'bin')
+  const temp = join(dir, 'tmp')
+  for (const path of [join(root, 'scripts'), bin, temp]) mkdirSync(path, { recursive: true })
+  const eventsFile = join(dir, 'events.jsonl')
+  const registryFile = join(dir, 'registry.json')
+  writeFileSync(eventsFile, '')
+  writeFileSync(registryFile, '{}')
+  writeFileSync(join(bin, 'npm-stub.mjs'), npmStub)
   if (process.platform === 'win32') {
-    writeFileSync(join(bin, 'npm.cmd'), '@echo off\r\nnode "%~dp0npm-stub.mjs" %*\r\n')
+    writeFileSync(join(bin, 'npm.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0npm-stub.mjs" %*\r\n`)
   } else {
     writeFileSync(join(bin, 'npm'), '#!/bin/sh\nexec node "$(dirname "$0")/npm-stub.mjs" "$@"\n', { mode: 0o755 })
   }
-  return bin
-}
-
-for (const stream of ['stdout', 'stderr']) {
-  test(`all聚合门失败时透传${stream}明细并阻止发布`, t => {
-    // Given聚合门失败；When全量发布；Then报告流可见且不进入npm阶段。
-    const root = fixture(t)
-    writeFileSync(join(root, 'scripts', 'aggregate-tests.mjs'), `process.${stream}.write('fixture-failure-detail\\n'); process.exit(1)`)
-    const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'all'], { cwd: root, encoding: 'utf8' })
-    assert.equal(result.status, 1)
-    assert.match(result[stream], /fixture-failure-detail/)
-    assert.match(result.stderr, /聚合测试未通过/)
-    assert.doesNotMatch(result.stdout + result.stderr, /npm view|npmPublish/)
-  })
-}
-
-/** 夹具追加文件后补提交:发布洁净门要求目标包提交态(I04 契约);无变更时静默 */
-function commitAll(root) {
-  spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' })
-  const r = spawnSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@test', 'commit', '-qm', 'fixture-update'], { cwd: root, encoding: 'utf8' })
-  if (r.status !== 0 && !/nothing to commit/.test(r.stdout + r.stderr)) {
-    throw new Error('fixture git 提交失败: ' + (r.stderr || r.stdout))
+  for (const [shortName, props] of Object.entries(packages)) {
+    const pkgDir = join(root, 'packages', shortName)
+    mkdirSync(pkgDir, { recursive: true })
+    writeFileSync(join(pkgDir, 'test.mjs'), '')
+    writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({
+      name: `@example/${shortName}`, version: '1.0.0', scripts: { test: 'node test.mjs' }, ...props,
+    }))
+  }
+  copyFileSync(new URL('../scripts/publish.mjs', import.meta.url), join(root, 'scripts', 'publish.mjs'))
+  for (const [file, cmd] of [['check-common-tools', 'common'], ['aggregate-tests', 'aggregate']]) {
+    writeFileSync(join(root, 'scripts', `${file}.mjs`), `import { appendFileSync } from 'node:fs'; appendFileSync(process.env.EVENTS_FILE, JSON.stringify({cmd: '${cmd}', args: process.argv.slice(2)}) + '\\n')`)
+  }
+  // Git hook 运行时会导出 GIT_DIR/GIT_INDEX_FILE，夹具不得沿用调用者的仓库或索引。
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_|PATH$)/i.test(key)))
+  const env = { ...inherited, TEMP: temp, TMP: temp, TMPDIR: temp, EVENTS_FILE: eventsFile, REGISTRY_FILE: registryFile,
+    npm_config_offline: 'true', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'empty.gitconfig') }
+  // Git Bash 的 GNU tar 把 Windows 盘符解析为远端机器，夹具使用系统原生 tar。
+  const nativeBins = process.platform === 'win32' ? [join(process.env.SystemRoot, 'System32')] : []
+  env.PATH = [bin, ...nativeBins, process.env.PATH].join(delimiter)
+  const git = (...args) => execFileSync('git', args, { cwd: root, env, encoding: 'utf8' }).trimEnd()
+  git('init', '-q')
+  git('config', 'user.name', 'fixture')
+  git('config', 'user.email', 'fixture@example.invalid')
+  git('add', '.')
+  git('commit', '-qm', 'fixture')
+  return {
+    root, git,
+    setRegistry: data => writeFileSync(registryFile, JSON.stringify(data)),
+    registry: () => JSON.parse(readFileSync(registryFile, 'utf8')),
+    events: () => readFileSync(eventsFile, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)),
+    run(args, failAt = '') {
+      const r = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), ...args], {
+        cwd: root, env: { ...env, FAIL_AT: failAt }, encoding: 'utf8',
+      })
+      if (r.error) throw r.error
+      return r
+    },
   }
 }
 
-test('单包目标测试失败阻断npm且不调用全仓门', t => {
-  // Given目标包测试失败且聚合门是失败哨兵；When单包发布；Then只运行目标测试、明细可见并中止。
-  const root = fixture(t)
-  writeFileSync(join(root, 'packages', 'probe', 'test.mjs'), "console.log('target-test-ran');process.exit(1)")
-  writeFileSync(join(root, 'packages', 'probe', 'package.json'), JSON.stringify({ name: '@example/probe', version: '1.0.0', scripts: { test: 'node test.mjs' } }))
-  writeFileSync(join(root, 'scripts', 'aggregate-tests.mjs'), "throw new Error('single-package must not run aggregate')")
-  commitAll(root)
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'probe'], { cwd: root, encoding: 'utf8' })
-  assert.equal(result.status, 1)
-  assert.match(result.stdout, /npm(?:\.cmd)? test/)
-  assert.match(result.stdout + result.stderr, /target-test-ran/, '测试失败明细必须对用户可见,不得被管道吞掉')
-  assert.doesNotMatch(result.stdout + result.stderr, /aggregate-tests|npmPublish/)
-})
+const consumerAndLibrary = {
+  app: { dependencies: { '@example/lib': '^1.0.0' } },
+  lib: {},
+}
 
-test('单包未定义test script时拒绝无测试发布', t => {
-  // Given目标包没有test script；When真实单包发布；Then必须在npm publish前拒绝。
-  const root = fixture(t, { hasTestScript: false })
-  commitAll(root)
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'probe'], { cwd: root, encoding: 'utf8' })
-  assert.equal(result.status, 1)
-  assert.match(result.stderr, /未定义有效 test script.*拒绝无目标测试发版/)
-  assert.doesNotMatch(result.stdout + result.stderr, /npmPublish/)
-})
+function names(events, cmd) {
+  return events.filter(event => event.cmd === cmd).map(event => event.name)
+}
 
-for (const testScript of ['', '   ']) {
-  test(`单包test script为空白时拒绝无测试发布(${JSON.stringify(testScript)})`, t => {
-    // Given目标包test script为空或纯空白；When真实单包发布；Then不得无测试发布。
-    const root = fixture(t)
-    writeFileSync(join(root, 'packages', 'probe', 'package.json'), JSON.stringify({ name: '@example/probe', version: '1.0.0', scripts: { test: testScript } }))
-    commitAll(root)
-    const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'probe'], { cwd: root, encoding: 'utf8' })
-    assert.equal(result.status, 1)
-    assert.match(result.stderr, /未定义有效 test script.*拒绝无目标测试发版/)
-    assert.doesNotMatch(result.stdout + result.stderr, /npmPublish/)
+const sortedPair = ['@example/app', '@example/lib']
+for (const all of [true, false]) {
+  test(`${all ? 'all' : '多位置参数'} 须在首次 publish 前完成所有 test 和 pack，最后一次 publish 后才回读`, t => {
+    // 范围内 app 依赖 lib；显式范围另有一个目录内依赖 outside，必须留在范围之外。
+    const dirs = all ? ['lib', 'app', 'docs', 'tools', 'client', 'ui', 'theme', 'site'] : ['lib', 'app']
+    const expectedOrder = dirs.map(dir => `@example/${dir}`)
+    const packages = Object.fromEntries(dirs.map((dir, i) => [dir, i === 0 ? {} : { dependencies: { [expectedOrder[i - 1]]: '^1.0.0' } }]))
+    if (!all) {
+      packages.lib.dependencies = { '@example/outside': '^1.0.0' }
+      packages.outside = {}
+    }
+    const f = fixture(t, packages)
+    const r = f.run(all ? ['all'] : ['app', 'lib', 'app'])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    const events = f.events()
+    const firstPublish = events.findIndex(e => e.cmd === 'publish')
+    const lastPublish = events.findLastIndex(e => e.cmd === 'publish')
+    assert.deepEqual(names(events, 'publish'), expectedOrder)
+    const before = events.slice(0, firstPublish)
+    const selected = [...expectedOrder].sort()
+    for (const cmd of ['view', 'test', 'pack']) assert.deepEqual(names(before, cmd).sort(), selected, cmd)
+    assert.deepEqual(events.slice(firstPublish, lastPublish + 1).map(e => e.cmd), expectedOrder.map(() => 'publish'))
+    assert.deepEqual(names(events.slice(lastPublish + 1), 'view').sort(), selected)
+    assert.deepEqual(events.filter(e => e.cmd === 'aggregate').map(e => e.args), all ? [['--rounds', '1']] : [])
+    assert.ok(!events.some(e => e.name === '@example/outside'))
   })
 }
 
-
-test('单包未定义test script时dry-run提示正式发布会拒绝', t => {
-  // Given单包没有test script；When预演；Then明确说明正式单包发布会拒绝。
-  const root = fixture(t, { hasTestScript: false })
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'probe', '--dry-run'], { cwd: root, encoding: 'utf8' })
-  assert.equal(result.status, 0)
-  assert.match(result.stdout, /缺少有效 test script:单包正式发布会拒绝/)
-})
-
-test('单包dry-run不调用全仓门且展示目标测试', t => {
-  // Given单包目标；When dry-run；Then只展示目标包测试计划。
-  const root = fixture(t)
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'probe', '--dry-run'], { cwd: root, encoding: 'utf8' })
-  assert.equal(result.status, 0)
-  assert.match(result.stdout, /npm test\(cwd:/)
-  assert.doesNotMatch(result.stdout, /aggregate-tests\.mjs/)
-})
-
-test('all dry-run展示全仓聚合门及逐包测试计划', t => {
-  // Given all；When dry-run；Then输出聚合门与逐包测试计划。
-  const root = fixture(t)
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'all', '--dry-run'], { cwd: root, encoding: 'utf8' })
-  assert.equal(result.status, 0)
-  assert.match(result.stdout, /dry-run:全量发布将先运行/)
-  assert.match(result.stdout, /aggregate-tests\.mjs/)
-  assert.match(result.stdout, /npm test\(cwd:/)
-})
-
-test('--bump 版本提交限定包目录_不吞预暂存无关改动', t => {
-  // Given 工作区已暂存无关文件、线上版本与本地相同;When --bump 发布走到版本提交;
-  // Then commit 只含 packages/probe,无关暂存保持原状(pack 桩失败用于停在提交之后)
-  const root = fixture(t)
-  const bin = npmStub(root)
-  writeFileSync(join(root, 'unrelated.txt'), 'must stay staged\n')
-  execFileSync('git', ['add', 'unrelated.txt'], { cwd: root, encoding: 'utf8' })
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'probe', '--bump', 'patch', '--skip-test'], {
-    cwd: root,
-    encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` },
+for (const stream of ['stdout', 'stderr']) {
+  test(`all 聚合门失败时透传 ${stream} 明细并阻止发布`, t => {
+    const f = fixture(t)
+    writeFileSync(join(f.root, 'scripts', 'aggregate-tests.mjs'), `process.${stream}.write('fixture-failure-detail\\n'); process.exit(1)`)
+    const r = f.run(['all'])
+    assert.equal(r.status, 1)
+    assert.match(r[stream], /fixture-failure-detail/)
+    assert.match(r.stderr, /聚合测试未通过/)
+    assert.deepEqual(f.events().map(e => e.cmd), ['common'])
   })
-  assert.equal(result.status, 1)
-  assert.match(result.stderr, /npm pack 失败/)
-  const log = execFileSync('git', ['log', '-1', '--name-only', '--format=%s'], { cwd: root, encoding: 'utf8' }).trim().split('\n')
-  assert.equal(log[0], 'chore(probe): 发版版本号 1.0.1')
-  assert.ok(log.includes('packages/probe/package.json'), '版本提交应包含目标包 manifest')
-  assert.ok(!log.includes('unrelated.txt'), '版本提交不得吞预暂存的无关改动')
-  const status = execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' })
-  assert.match(status, /^A  unrelated\.txt$/m, '无关文件必须保持暂存态')
-  assert.equal(JSON.parse(readFileSync(join(root, 'packages', 'probe', 'package.json'), 'utf8')).version, '1.0.1')
+}
+
+test('单包测试失败透传明细且不调用全仓门', t => {
+  const f = fixture(t)
+  const r = f.run(['probe'], 'test:@example/probe')
+  assert.equal(r.status, 1)
+  assert.match(r.stdout + r.stderr, /fixture-failure-detail test @example\/probe/)
+  assert.match(r.stderr, /测试未通过/)
+  assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view', 'test'])
 })
 
-test('all dry-run with skip-test明确报告测试均跳过', t => {
-  // Given显式测试豁免；When all dry-run；Then文案不声称会运行聚合门。
-  const root = fixture(t)
-  const result = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), 'all', '--dry-run', '--skip-test'], { cwd: root, encoding: 'utf8' })
-  assert.equal(result.status, 0)
-  assert.match(result.stdout, /--skip-test/)
-  assert.match(result.stdout, /dry-run:--skip-test 将跳过全仓聚合门和目标包测试/)
-  assert.doesNotMatch(result.stdout, /将先运行.*aggregate-tests/)
+for (const testScript of [undefined, '', '   ']) {
+  test(`单包缺少有效 test script 时拒绝发布 (${JSON.stringify(testScript)})`, t => {
+    const f = fixture(t, { probe: { scripts: testScript === undefined ? undefined : { test: testScript } } })
+    const r = f.run(['probe'])
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /未定义有效 test script.*拒绝无目标测试发版/)
+    assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view'])
+  })
+}
+
+test('all 在聚合门之后只测试有脚本的包，仍发布无脚本包', t => {
+  const f = fixture(t, { probe: {}, data: { scripts: undefined } })
+  const r = f.run(['all'])
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  const events = f.events()
+  assert.deepEqual(events.slice(0, 2).map(e => e.cmd), ['common', 'aggregate'])
+  assert.deepEqual(names(events, 'test'), ['@example/probe'])
+  assert.deepEqual(names(events, 'publish').sort(), ['@example/data', '@example/probe'])
 })
+
+for (const [targets, diagnostic] of [
+  [['all', 'probe'], /all/i], [['probe', 'all'], /all/i], [['probe', 'unknown'], /unknown/],
+]) {
+  test(`非法目标 ${targets.join(' ')} 在副作用前失败`, t => {
+    const f = fixture(t)
+    const head = f.git('rev-parse', 'HEAD')
+    const r = f.run([...targets, '--bump', 'patch'])
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, diagnostic)
+    assert.deepEqual(f.events(), [])
+    assert.equal(f.git('rev-parse', 'HEAD'), head)
+    assert.equal(f.git('status', '--porcelain'), '')
+    assert.equal(f.git('tag', '--list'), '')
+  })
+}
+
+test('两个目标目录映射同一 npm 包名时，在任何门或 npm 调用前拒绝', t => {
+  const name = '@example/shared'
+  const f = fixture(t, { first: { name }, second: { name } })
+  const r = f.run(['first', 'second'])
+  assert.deepEqual(f.events(), [], '重复包名必须在执行检查门和 npm 前被发现')
+  assert.equal(r.status, 1)
+  assert.ok(r.stderr.includes(name), r.stderr)
+})
+
+test('dsh-common-tools 从 0.5.3 升 minor 后公共依赖门失败，整批零上传', t => {
+  const name = '@mzzsfy/dsh-common-tools'
+  const f = fixture(t, { app: { dependencies: { [name]: '^0.5.0' } }, 'dsh-common-tools': { name, version: '0.5.3' } })
+  f.setRegistry({ [name]: '0.5.3' })
+  const src = join(f.root, 'packages', 'dsh-common-tools', 'src')
+  mkdirSync(src)
+  writeFileSync(join(src, 'client.js'), "const VERSION = '0.5.3'\n")
+  writeFileSync(join(src, 'host.js'), "const PKG_VERSION = '0.5.3'\n")
+  writeFileSync(join(f.root, 'scripts', 'check-common-tools.mjs'), `
+    import { appendFileSync, readFileSync } from 'node:fs'
+    const { version } = JSON.parse(readFileSync('packages/dsh-common-tools/package.json', 'utf8'))
+    appendFileSync(process.env.EVENTS_FILE, JSON.stringify({ cmd: 'common', version }) + '\\n')
+    if (version === '0.6.0') { console.error('fixture-incompatible-common-tools 0.6.0'); process.exit(1) }
+  `)
+  f.git('add', 'packages/dsh-common-tools/src', 'scripts/check-common-tools.mjs')
+  f.git('commit', '-qm', 'common-tools release fixture')
+  const r = f.run(['app', 'dsh-common-tools', '--bump', 'minor'])
+  const events = f.events()
+  assert.deepEqual(names(events, 'publish'), [], '升位后公共依赖不匹配，不得上传任何包')
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /fixture-incompatible-common-tools 0\.6\.0/)
+  assert.ok(events.some(e => e.cmd === 'common' && e.version === '0.6.0'))
+  assert.deepEqual(f.registry(), { [name]: '0.5.3' })
+})
+
+test('后包准备的 pack 失败时全批零发布', t => {
+  const f = fixture(t, consumerAndLibrary)
+  const r = f.run(['all'], 'pack:@example/app')
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /fixture-failure-detail pack @example\/app/)
+  const events = f.events()
+  assert.deepEqual(names(events, 'pack'), ['@example/lib', '@example/app'])
+  assert.deepEqual(names(events, 'publish'), [])
+  assert.deepEqual(f.registry(), {})
+  assert.equal(f.git('tag', '--list'), '')
+})
+
+test('指定多个包时后包缺少有效测试，零发布', t => {
+  const f = fixture(t, { ...consumerAndLibrary, app: { ...consumerAndLibrary.app, scripts: { test: ' ' } } })
+  const r = f.run(['app', 'lib'])
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /@example\/app.*test script/)
+  const events = f.events()
+  assert.deepEqual(names(events, 'aggregate'), [])
+  assert.deepEqual(names(events, 'publish'), [])
+})
+
+test('中途 publish 失败时已有准确源码 tag，原范围去掉 --bump 只续发剩余版本', t => {
+  const f = fixture(t, { ...consumerAndLibrary, final: { dependencies: { '@example/app': '^1.0.0' } } })
+  const targets = ['final', 'app', 'lib']
+  const baseline = { '@example/lib': '1.0.0', '@example/app': '1.0.0', '@example/final': '1.0.0' }
+  f.setRegistry(baseline)
+  for (const dir of targets) f.git('tag', `@example-${dir}-v1.0.0`)
+  const first = f.run([...targets, '--bump', 'patch'], 'publish:@example/app')
+  assert.equal(first.status, 1)
+  assert.match(first.stdout + first.stderr, /fixture-failure-detail publish @example\/app/)
+  const events = f.events()
+  const expectedOrder = ['@example/lib', '@example/app', '@example/final']
+  assert.deepEqual(names(events, 'version'), expectedOrder)
+  assert.deepEqual(names(events, 'pack'), expectedOrder)
+  assert.deepEqual(names(events, 'publish'), ['@example/lib', '@example/app'])
+  assert.deepEqual(f.registry(), { ...baseline, '@example/lib': '1.0.1' })
+  const [lib, app] = events.filter(e => e.cmd === 'publish')
+  const libTag = '@example-lib-v1.0.1'
+  assert.ok(app.tags.includes(libTag), '第二包开始认证前，首包必须已有本地 tag')
+  assert.equal(f.git('tag', '--list', '*-v1.0.1'), libTag)
+  const libRecord = JSON.parse(readFileSync(join(dirname(lib.args[0]), 'release.json'), 'utf8'))
+  const libPack = events.find(e => e.cmd === 'pack' && e.name === '@example/lib')
+  assert.equal(libRecord.commit, libPack.commit)
+  assert.equal(f.git('rev-parse', libTag), libPack.commit)
+  assert.equal(JSON.parse(f.git('show', `${libTag}:packages/lib/package.json`)).version, '1.0.1')
+  const headAfterPreparation = f.git('rev-parse', 'HEAD')
+  assert.notEqual(libPack.commit, headAfterPreparation, '后两包版本提交已推进 HEAD')
+
+  const retried = f.run(targets)
+  assert.equal(retried.status, 0, retried.stdout + retried.stderr)
+  assert.match(retried.stdout, /SKIP\s+@example\/lib@1\.0\.1/)
+  const retryEvents = f.events().slice(events.length)
+  assert.deepEqual(names(retryEvents, 'version'), [])
+  assert.deepEqual(names(retryEvents, 'pack'), ['@example/app', '@example/final'])
+  assert.deepEqual(names(retryEvents, 'publish'), ['@example/app', '@example/final'])
+  assert.deepEqual(f.registry(), { '@example/lib': '1.0.1', '@example/app': '1.0.1', '@example/final': '1.0.1' })
+  assert.equal(f.git('rev-parse', 'HEAD'), headAfterPreparation)
+  assert.equal(f.git('rev-parse', libTag), libPack.commit)
+  assert.equal(f.git('tag', '--list', '*-v1.0.1').split('\n').length, 3)
+})
+
+for (const online of ['1.0.0', null]) {
+  test(`待发版本已有 tag 且 registry 仍返回 ${online ?? 'E404'} 时拒绝再次上传`, t => {
+    const f = fixture(t, { probe: { version: '1.0.1' } })
+    f.git('tag', '@example-probe-v1.0.1')
+    if (online) f.setRegistry({ '@example/probe': online })
+    const r = f.run(['probe'])
+    assert.equal(r.status, 1, r.stdout + r.stderr)
+    assert.match(r.stderr, /tag/)
+    assert.deepEqual(names(f.events(), 'publish'), [])
+    assert.deepEqual(f.registry(), online ? { '@example/probe': online } : {})
+  })
+}
+
+test('发布后一个包的回读失败，整批仍有准确 tag 和成功状态', t => {
+  const f = fixture(t, consumerAndLibrary)
+  const r = f.run(['app', 'lib'], 'readback:@example/lib')
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  const events = f.events()
+  const afterPublish = events.slice(events.findLastIndex(e => e.cmd === 'publish') + 1)
+  assert.deepEqual(names(afterPublish, 'view').sort(), sortedPair)
+  for (const pack of events.filter(e => e.cmd === 'pack')) {
+    const tag = `${pack.name.replace('/', '-')}-v1.0.0`
+    assert.equal(f.git('rev-parse', tag), pack.commit)
+  }
+  assert.deepEqual(f.registry(), { '@example/lib': '1.0.0', '@example/app': '1.0.0' })
+})
+
+test('包测试改写已跟踪源码时中止，改动不打包也不混入版本提交', t => {
+  const f = fixture(t)
+  f.setRegistry({ '@example/probe': '1.0.0' })
+  const pkgDir = join(f.root, 'packages', 'probe')
+  writeFileSync(join(pkgDir, 'source.mjs'), 'export const value = 1\n')
+  writeFileSync(join(pkgDir, 'test.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync('source.mjs', 'export const value = 2\\n')")
+  f.git('add', 'packages/probe')
+  f.git('commit', '-qm', 'tracked source and modifying test')
+  const r = f.run(['probe', '--bump', 'patch'])
+  assert.equal(r.status, 1, r.stdout + r.stderr)
+  const events = f.events()
+  assert.deepEqual(names(events, 'test'), ['@example/probe'])
+  assert.deepEqual(names(events, 'pack'), [])
+  assert.deepEqual(names(events, 'publish'), [])
+  assert.equal(f.git('show', 'HEAD:packages/probe/source.mjs'), 'export const value = 1')
+  assert.match(f.git('status', '--porcelain'), /M packages\/probe\/source\.mjs/)
+})
+
+test('--bump 版本提交限定包目录，保留预暂存无关改动', t => {
+  const f = fixture(t)
+  f.setRegistry({ '@example/probe': '1.0.0' })
+  writeFileSync(join(f.root, 'unrelated.txt'), 'must stay staged\n')
+  f.git('add', 'unrelated.txt')
+  const r = f.run(['probe', '--bump', 'patch', '--skip-test'], 'pack:@example/probe')
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /npm pack 失败/)
+  assert.deepEqual(f.git('log', '-1', '--name-only', '--format=%s').split(/\r?\n/).filter(Boolean), [
+    'chore(probe): 发版版本号 1.0.1', 'packages/probe/package.json',
+  ])
+  assert.match(f.git('status', '--porcelain'), /^A  unrelated\.txt$/m)
+  assert.equal(JSON.parse(f.git('show', 'HEAD:packages/probe/package.json')).version, '1.0.1')
+  assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view', 'version', 'pack'])
+})
+
+for (const { title, args, packages, planned, report, absent } of [
+  { title: '单包缺少 test script 时提示正式发布会拒绝', args: ['probe'], packages: { probe: { scripts: undefined } },
+    planned: ['@example/probe'], report: /缺少有效 test script.*正式发布会拒绝/ },
+  { title: '单包只展示该包测试', args: ['probe'], planned: ['@example/probe'], report: /npm test\(cwd:/, absent: /aggregate-tests\.mjs/ },
+  { title: 'all 展示聚合门和逐包测试', args: ['all'], planned: ['@example/probe'], report: /将先运行.*aggregate-tests\.mjs[\s\S]*npm test\(cwd:/ },
+  { title: 'all 加 --skip-test 明确报告跳过测试', args: ['all', '--skip-test'], planned: ['@example/probe'],
+    report: /--skip-test 将跳过全仓聚合门和目标包测试/, absent: /将先运行.*aggregate-tests/ },
+  { title: '多包预演统一升位', args: ['app', 'lib'], packages: consumerAndLibrary, planned: ['@example/lib', '@example/app'],
+    report: /@example\/lib@1\.0\.1[\s\S]*@example\/app@1\.0\.1/, absent: /aggregate-tests\.mjs/ },
+]) {
+  test(`dry-run ${title}，无发布或版本改动`, t => {
+    const f = fixture(t, packages)
+    f.setRegistry(Object.fromEntries(planned.map(name => [name, '1.0.0'])))
+    const head = f.git('rev-parse', 'HEAD')
+    const r = f.run([...args, '--dry-run', '--bump', 'patch'])
+    assert.equal(r.status, 0, r.stdout + r.stderr)
+    assert.match(r.stdout, report)
+    if (absent) assert.doesNotMatch(r.stdout, absent)
+    assert.deepEqual(f.events().map(e => [e.cmd, e.name]), planned.map(name => ['view', name]))
+    assert.equal(f.git('rev-parse', 'HEAD'), head)
+    assert.equal(f.git('status', '--porcelain'), '')
+    assert.equal(f.git('tag', '--list'), '')
+  })
+}
