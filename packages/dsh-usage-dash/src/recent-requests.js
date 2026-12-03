@@ -7,11 +7,12 @@ import { z } from 'zod'
 import { assistantStreamFirstTokenTime, refOf } from './collector.js'
 
 export const RECENT_REQUESTS_STEPS = 10
-const MIN_STREAM_OUTPUT_TOKENS = 32
+const MIN_STREAM_OUTPUT_TOKENS = 16
 const STREAM_SEGMENTS = 4
 const MIN_POPULATED_SEGMENTS = 3
-const MIN_SEGMENT_CONTENT_SHARE = 0.1
-const MAX_SEGMENT_CONTENT_SHARE = 0.6
+const PERCENT = 100
+const MIN_SEGMENT_CONTENT_PERCENT = 5
+const MAX_SEGMENT_CONTENT_PERCENT = 80
 
 const PACKED_OUTPUT_FIELDS = new Map([
   ['text-chunks', 'texts'], ['reasoning-chunks', 'texts'], ['tool-call-chunks', 'args'],
@@ -177,8 +178,8 @@ function streamSampleOf(stream, startedAt, completedAt, outputTokens, attempts) 
     const segment = Math.min(STREAM_SEGMENTS - 1, Math.floor((time - first) * STREAM_SEGMENTS / streamSpanMs))
     segments[segment] += volume
   }
-  const populated = segments.filter((volume) => volume >= MIN_SEGMENT_CONTENT_SHARE * total).length
-  if (populated < MIN_POPULATED_SEGMENTS || Math.max(...segments) > MAX_SEGMENT_CONTENT_SHARE * total) {
+  const populated = segments.filter((volume) => volume * PERCENT >= MIN_SEGMENT_CONTENT_PERCENT * total).length
+  if (populated < MIN_POPULATED_SEGMENTS || Math.max(...segments) * PERCENT > MAX_SEGMENT_CONTENT_PERCENT * total) {
     return sample('concentrated')
   }
   return sample(null)
@@ -265,7 +266,7 @@ const applyRecentRequestsEvent = (state, event) => {
 
 export const recentRequestsProjectionDefinition = {
   key: 'usageDashRecentRequests',
-  stateVersion: 4,
+  stateVersion: 5,
   stateSchema,
   init: () => ({ route: null, open: null, rows: [] }),
   apply: applyRecentRequestsEvent,

@@ -56,6 +56,36 @@ test('Given 四桶用量 When 求总 token Then 四项相加', () => {
 
 const t = createTranslator(MESSAGES_ZH)
 
+function renderSummary(rows) {
+  const source = CLIENT_BODY.match(/^    function RequestDetailsModal\([\s\S]*?^    }/m)[0]
+  const formatters = CLIENT_BODY.match(/^    const request(?:Cost|Duration|Token)Text = .+$/gm).join('\n')
+  const h = (type, props, ...children) => typeof type === 'function'
+    ? type({ ...props, children })
+    : { type, props, children: children.flat(Infinity).filter(Boolean) }
+  const noop = () => {}
+  const modal = new Function(...Object.keys(core), 'h', 'useState', 'useEffect', 'useRef', 'HintText', 'Icon', 'ICONS', 'REQUEST_TABLE_COLUMNS', 'cx',
+    `${formatters}\n${source}\nreturn RequestDetailsModal`)(...Object.values(core), h, (init) => [init, noop], noop, () => ({}),
+    ({ tag, children, ...props }) => h(tag, props, ...children), () => null, {}, [], (...classes) => classes.filter(Boolean).join(' '))
+  const nodes = (tree) => typeof tree === 'object' && tree ? [tree, ...tree.children.flatMap(nodes)] : []
+  return nodes(modal({ view: { rows }, rules: [], t })).filter((node) => node.props?.className === 'ud-request-metric')
+}
+
+test('最近请求的六张汇总卡分别提示统计口径，速度显示可信样本数', () => {
+  const cards = renderSummary([row()])
+  const expected = [
+    ['平均用时', /开始到完成/], ['全程吞吐', /输出 token 总数除以全程用时总和/],
+    ['首字', /首个输出/], ['速度', /有可信样本时只用可信样本.*没有可信样本时/],
+    ['平均 Token', /四项/], ['平均预估', /已匹配定价/],
+  ]
+  assert.equal(cards.length, expected.length)
+  for (const [index, [label, hint]] of expected.entries()) {
+    assert.equal(cards[index].children[0].children[0], label)
+    assert.match(cards[index].props.text, hint)
+    assert.equal(cards[index].props.tipClassName, 'ud-request-metric-hint')
+  }
+  assert.equal(cards[3].children[2].children[0], '1/1 条可信')
+})
+
 test('详情速度只给低可信估值添加星号与说明，缺数据时显示占位', () => {
   assert.deepEqual(requestSpeedReading(row(), t), { text: '8 tok/s', hint: null })
   assert.deepEqual(requestSpeedReading(row({ streamOutputTokens: null, reportedOutputTokens: null }), t), { text: '—', hint: null })

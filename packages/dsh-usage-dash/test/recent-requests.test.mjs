@@ -105,16 +105,19 @@ for (const [type, field] of [['reasoning-chunks', 'texts'], ['tool-call-chunks',
   })
 }
 
-for (const [volumes, reason] of [
-  [[60, 10, 0, 15, 15], null],
-  [[61, 10, 0, 15, 14], 'concentrated'],
-  [[60, 9, 1, 15, 15], 'concentrated'],
+for (const [volumes, reason, estimatedTokens] of [
+  [[60, 10, 0, 15, 15], null, 120],
+  [[61, 10, 0, 15, 14], null, 117],
+  [[60, 9, 1, 15, 15], null, 120],
+  [[80, 5, 0, 10, 5], null, 60],
+  [[81, 5, 0, 10, 4], 'concentrated', 57],
+  [[80, 4, 1, 10, 5], 'concentrated', 60],
 ]) {
   test(`四段内容边界 ${volumes.join('/')} 对应 ${reason ?? '合格'}`, () => {
     const row = completed([textRun(2000, [25, 25, 25, 25], volumes.map((size) => 'x'.repeat(size)))])
     assert.equal(row.streamSampleReason, reason)
     assert.equal(row.streamSpanMs, 100)
-    assert.equal(row.streamOutputTokens, volumes[0] === 60 ? 120 : 117)
+    assert.ok(Math.abs(row.streamOutputTokens - estimatedTokens) < 1e-9)
   })
 }
 
@@ -129,7 +132,7 @@ test('同毫秒的三种输出一并从测速分子扣除', () => {
   assert.equal(row.streamOutputTokens, 240)
 })
 
-for (const [raw, reported, reason] of [[undefined, null, 'usage'], [0, 0, 'small'], [31, 31, 'small'], [32, 32, null]]) {
+for (const [raw, reported, reason] of [[undefined, null, 'usage'], [0, 0, 'small'], [15, 15, 'small'], [16, 16, null]]) {
   test(`输出上报 ${raw} 时独立判断全程用量与流速`, () => {
     const row = completed([uniformRun(500)], { usage: usage({ outputTokens: raw }) })
     assert.equal(row.reportedOutputTokens, reported)

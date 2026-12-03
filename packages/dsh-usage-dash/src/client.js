@@ -914,7 +914,13 @@ const MESSAGES_ZH = {
   replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
   replaceSpeedReading: '最近{speed}',
   replaceSpeedUnavailable: '最近速度 —',
-  requestSpeedCoverage: '{valid}/{total} 条可测速',
+  requestSpeedCoverage: '{valid}/{total} 条可信',
+  requestAverageElapsedHint: '从请求开始到完成的平均用时，包含首字前的等待、输出及收尾。只统计有有效全程用时的已完成请求。',
+  requestThroughputHint: '用输出 token 总数除以全程用时总和。只纳入同时有输出用量和有效全程用时的请求，包括明确上报零输出的请求。',
+  requestFirstTokenHint: '从请求开始到收到首个输出的平均时间。缺少首字时间的请求不参与。',
+  requestSpeedHint: '有可信样本时只用可信样本，将扣除首批后的估计输出量相加，除以首末输出间隔之和。没有可信样本时，用所有可估算样本按各自用时加权。可信依据包括输出量、接收时序及分布，并排除重试。下方计数为可信样本数 / 已完成请求数。',
+  requestMeanTokensHint: '取有用量记录的请求求平均，总 Token 包含未缓存输入、缓存读、缓存写和输出四项。',
+  requestMeanCostHint: '只对已匹配定价的请求求平均，按请求开始时刻匹配费率。',
   requestSpeedFallbackCoverage: '{count} 条估算样本',
   requestSpeedUnreliable: '此速度仅供参考，偏差可能较大。原因：{reason}。',
   requestSpeedEndToEndHint: '按请求全程用时估算。',
@@ -1307,7 +1313,13 @@ const MESSAGES_EN = {
   replaceSpeedDesc: 'Replace the average output speed on the official time pill with the recent output speed; off keeps the official reading.',
   replaceSpeedReading: 'Recent {speed}',
   replaceSpeedUnavailable: 'Recent speed —',
-  requestSpeedCoverage: '{valid}/{total} measurable',
+  requestSpeedCoverage: '{valid}/{total} trusted',
+  requestAverageElapsedHint: 'Average time from request start to completion, including the wait for first output, streaming, and finalization. Uses completed requests with valid durations.',
+  requestThroughputHint: 'Total output tokens divided by total request time. Uses requests with both usage and valid durations, including those that explicitly report zero output.',
+  requestFirstTokenHint: 'Average time from request start to the first output received. Uses requests with a recorded first-output time.',
+  requestSpeedHint: 'When trusted samples are available, use only those samples and weight their speeds by streaming time after the first batch. Otherwise, weight all available estimates by their respective durations. Trust depends on output volume, timing, and distribution. Retried requests are low confidence.',
+  requestMeanTokensHint: 'Average across requests with usage records. Total tokens include uncached input, cache reads, cache writes, and output.',
+  requestMeanCostHint: 'Average across requests with a matching price rule. Pricing uses the request start time.',
   requestSpeedFallbackCoverage: '{count} estimated samples',
   requestSpeedUnreliable: 'This estimate may differ substantially from the actual speed. Reason: {reason}.',
   requestSpeedEndToEndHint: 'Estimated using the full request time.',
@@ -4599,9 +4611,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-request-subtitle{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
 .ud-request-close{display:grid;place-items:center;width:28px;height:28px;flex:none;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
 .ud-request-close:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.ud-request-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:12px 20px;border-bottom:.5px solid var(--dsw-alias-border-l2)}
-.ud-request-metric{display:flex;flex-direction:column;gap:2px;min-width:0;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2)}
-.ud-request-metric-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.ud-request-summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;padding:8px 20px;border-bottom:.5px solid var(--dsw-alias-border-l2)}
+.ud-request-metric{display:flex;flex-direction:column;min-width:0;padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);cursor:help}
+.ud-request-metric:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
+.ud-request-metric-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
 .ud-request-metric-value{font-size:14px;line-height:20px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .ud-request-table-wrap{overflow:auto;min-height:0}
 .ud-request-table{width:100%;min-width:${REQUEST_TABLE_MIN_WIDTH}px;border-collapse:collapse;table-layout:fixed}
@@ -4624,7 +4637,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-request-speed--uncertain{display:inline-flex;max-width:100%;vertical-align:middle;color:var(--dsw-alias-state-error-primary);cursor:help;white-space:nowrap}
 .ud-request-speed-value{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .ud-request-speed-star{flex:none}
-.ud-tip:has(.ud-request-speed-hint){z-index:${MODAL_Z_INDEX + 1}}
+.ud-tip:has(.ud-request-speed-hint,.ud-request-metric-hint){z-index:${MODAL_Z_INDEX + 1}}
 .ud-request-price{text-align:right;color:var(--dsw-alias-label-secondary)}
 .ud-request-model{max-width:150px;color:var(--dsw-alias-label-secondary)}
 .ud-request-chevron{display:inline-block;width:12px;color:var(--dsw-alias-label-tertiary);transition:transform .15s}
@@ -4648,7 +4661,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-subagent-name{overflow:hidden;text-overflow:ellipsis}
 .ud-subagent-note{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:15px}
 .ud-request-current-tag{font-size:11px;line-height:16px;color:var(--dsw-alias-state-business-primary)}
-@media (max-width:640px){.ud-request-backdrop{padding:12px}.ud-request-modal{max-height:88vh}.ud-request-summary{grid-template-columns:repeat(2,minmax(0,1fr));padding:10px 16px}.ud-request-head{padding:12px 16px 10px}.ud-request-detail{grid-template-columns:1fr;padding:12px 16px;position:sticky;left:0;width:calc(100vw - 48px);box-sizing:border-box}.ud-request-table th:first-child,.ud-request-table td:first-child{padding-left:16px}.ud-request-table th:last-child,.ud-request-table td:last-child{padding-right:16px}}
+@media (max-width:760px){.ud-request-summary{grid-template-columns:repeat(3,minmax(0,1fr));padding-inline:16px}}
+@media (max-width:360px){.ud-request-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.ud-request-backdrop{padding:12px}.ud-request-modal{max-height:88vh}.ud-request-head{padding:12px 16px 10px}.ud-request-detail{grid-template-columns:1fr;padding:12px 16px;position:sticky;left:0;width:calc(100vw - 48px);box-sizing:border-box}.ud-request-table th:first-child,.ud-request-table td:first-child{padding-left:16px}.ud-request-table th:last-child,.ud-request-table td:last-child{padding-right:16px}}
 @media (prefers-reduced-motion:reduce){.ud-request-dot--live{animation:none}.ud-request-chevron{transition:none}}
 ${WHATIF_CSS}
 ${GUARD_CSS}
@@ -5736,25 +5751,19 @@ ${HUD_CSS}
             'aria-label': t('requestClose'), title: t('requestClose'), onClick: () => closeRefValue.current?.(),
           }, h(Icon, { paths: ICONS.close }))),
         h('div', { className: 'ud-request-summary' },
-          h('div', { className: 'ud-request-metric' },
-            h('span', { className: 'ud-request-metric-label' }, t('requestAverageElapsed')),
-            h('span', { className: 'ud-request-metric-value' }, requestDurationText(summary.averageElapsedMs, t))),
-          h('div', { className: 'ud-request-metric' },
-            h('span', { className: 'ud-request-metric-label' }, t('requestThroughput')),
-            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.throughput))),
-          h('div', { className: 'ud-request-metric' },
-            h('span', { className: 'ud-request-metric-label' }, t('requestFirstToken')),
-            h('span', { className: 'ud-request-metric-value' }, requestDurationText(summary.ttftMs, t))),
-          h('div', { className: 'ud-request-metric' },
-            h('span', { className: 'ud-request-metric-label' }, t('requestSpeed')),
-            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed)),
-            h('span', { className: 'ud-request-metric-label' }, requestSpeedCoverage(t, summary.speedSampleCount, summary.speedFallbackCount, summary.count))),
-          h('div', { className: 'ud-request-metric' },
-            h('span', { className: 'ud-request-metric-label' }, t('requestMeanTokens')),
-            h('span', { className: 'ud-request-metric-value' }, requestTokenText(summary.totalTokens))),
-          h('div', { className: 'ud-request-metric' },
-            h('span', { className: 'ud-request-metric-label' }, t('requestMeanCost')),
-            h('span', { className: 'ud-request-metric-value' }, requestCostText(summary.cost, currency, summary.unpricedCount > 0)))),
+          [
+            ['requestAverageElapsed', requestDurationText(summary.averageElapsedMs, t)],
+            ['requestThroughput', requestSpeedText(summary.throughput)],
+            ['requestFirstToken', requestDurationText(summary.ttftMs, t)],
+            ['requestSpeed', requestSpeedText(summary.speed), requestSpeedCoverage(t, summary.speedSampleCount, summary.speedFallbackCount, summary.count)],
+            ['requestMeanTokens', requestTokenText(summary.totalTokens)],
+            ['requestMeanCost', requestCostText(summary.cost, currency, summary.unpricedCount > 0)],
+          ].map(([key, value, detail]) => h(HintText, {
+            key, tag: 'div', className: 'ud-request-metric', tipClassName: 'ud-request-metric-hint', text: t(`${key}Hint`),
+          },
+            h('span', { className: 'ud-request-metric-label' }, t(key)),
+            h('span', { className: 'ud-request-metric-value' }, value),
+            detail ? h('span', { className: 'ud-request-metric-label' }, detail) : null))),
         h('div', { className: 'ud-request-table-wrap' },
           h('table', { className: 'ud-request-table' },
             h('colgroup', null,
