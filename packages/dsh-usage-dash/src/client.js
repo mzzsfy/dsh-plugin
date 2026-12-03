@@ -5,6 +5,8 @@
 // 顶层零词法声明(经典 script 全局词法环境跨 bundle 共享,顶层同名即整脚本拒载);测试经书挡剥壳求值纯函数区。
 
 const DAY_PRESETS = ['7', '30', '90']
+const LONG_DAY_PRESET = '360'
+const OVERVIEW_DAY_PRESETS = [...DAY_PRESETS, LONG_DAY_PRESET]
 const HOUR_PRESETS = ['24h', '3d', '7d', '15d']
 const MINUTE_PRESETS = ['3h', '24h', '3d', '7d']
 
@@ -244,7 +246,7 @@ function maxSlotsFor(view, presetId) {
   if (view === 'minute') {
     return (presetId === CUSTOM_RANGE_ID ? MINUTE_CUSTOM_MAX_MINUTES : minuteValueOf(presetId)) / MINUTE_BUCKET_SPAN_MINUTES + 1
   }
-  return DAY_MAX_SLOTS
+  return presetId === LONG_DAY_PRESET ? Number(LONG_DAY_PRESET) : DAY_MAX_SLOTS
 }
 
 function trimSlots(slots, max) {
@@ -746,6 +748,7 @@ const MESSAGES_ZH = {
   'rangePreset.7': '7 天',
   'rangePreset.30': '30 天',
   'rangePreset.90': '90 天',
+  'rangePreset.360': '360 天',
   rangeCustom: '自定义',
   from: '开始',
   to: '结束',
@@ -1145,6 +1148,7 @@ const MESSAGES_EN = {
   'rangePreset.7': '7 days',
   'rangePreset.30': '30 days',
   'rangePreset.90': '90 days',
+  'rangePreset.360': '360 days',
   rangeCustom: 'Custom',
   from: 'From',
   to: 'To',
@@ -1814,7 +1818,7 @@ function trendLayout(slots, modelOrder, avail, labelMinPitch, totalFloor = 1) {
   const innerWidth = Math.max(1, avail - CHART_PAD.left - CHART_PAD.right)
   const count = slots.length
   const step = count > 1 ? innerWidth / (count - 1) : innerWidth
-  const barWidth = Math.max(BAR_MIN_WIDTH, Math.min(BAR_MAX_WIDTH, step * BAR_WIDTH_RATIO))
+  const barWidth = Math.min(step, BAR_MAX_WIDTH, Math.max(BAR_MIN_WIDTH, step * BAR_WIDTH_RATIO))
   const slotVisibleTotal = (slot) => modelOrder.reduce((sum, model) => sum + (slot.byModel[model] ?? 0), 0)
   const maxTotal = Math.max(totalFloor, ...slots.map(slotVisibleTotal))
   // 轴上限 = 数据峰 × 留白系数,柱高分母与左轴刻度分母同源
@@ -1840,6 +1844,7 @@ function trendLayout(slots, modelOrder, avail, labelMinPitch, totalFloor = 1) {
     plotHeight,
     step,
     barWidth,
+    hoverBarWidth: Math.min(step, barWidth + BAR_HOVER_GROW),
     maxTotal,
     scaleMax,
     ticks: visibleTotal === 0 ? [] : niceTicks(maxTotal, AXIS_TICK_COUNT),
@@ -4952,7 +4957,7 @@ ${HUD_CSS}
               fill: colorFor(segment.model),
               className: cx('ud-bar', activeModel && activeModel !== segment.model && 'ud-bar--dim'),
               style: hover?.day === bar.key
-                ? { transform: `scaleX(${(layout.barWidth + BAR_HOVER_GROW) / layout.barWidth})` }
+                ? { transform: `scaleX(${layout.hoverBarWidth / layout.barWidth})` }
                 : undefined,
             }))),
             slots.map((slot, index) => (index % layout.labelEvery === 0 || index === slots.length - 1)
@@ -8037,7 +8042,7 @@ ${HUD_CSS}
       const usageModels = usageModelsOf(view, grouped, pointView)
       // 模型配色取当期窗口模型排名,防跨窗口取色错位
       const colorFor = useMemo(() => colorForModel(cardsStats ? cardsStats.models : []), [cardsStats])
-      const maxSlots = pointActive ? maxSlotsFor(view, rawPreset) : DAY_MAX_SLOTS
+      const maxSlots = maxSlotsFor(view, pointActive ? rawPreset : range)
       const trimmedSlots = trendSource ? trimSlots(trendSource.slots, maxSlots) : null
       const { costReady, money, chartSlots } = moneyViewOf(trimmedSlots, costView)
       const notes = []
@@ -8108,7 +8113,7 @@ ${HUD_CSS}
                     : null)
               : h(React.Fragment, null,
                   h('div', { className: 'ud-group', role: 'group', 'aria-label': t('range') },
-                    DAY_PRESETS.map((id) => h('button', {
+                    OVERVIEW_DAY_PRESETS.map((id) => h('button', {
                       key: id,
                       className: cx('ud-seg-item', range === id && 'ud-seg-item--on'),
                       'aria-pressed': range === id,

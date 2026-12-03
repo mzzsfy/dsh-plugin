@@ -15,6 +15,7 @@ const {
   CHART_HEIGHT,
   CHART_PAD,
   DAY_MAX_SLOTS,
+  OVERVIEW_DAY_PRESETS,
   DAY_PRESETS,
   DEFAULT_HOUR_PRESET,
   DEFAULT_MINUTE_PRESET,
@@ -141,6 +142,16 @@ test('day 90 天预设起点回卷上年', () => {
   assert.deepEqual(resolveDayRange('90', NOW), { from: '2025-12-16', to: '2026-03-15' })
 })
 
+test('天视图 360 天以宿主日期为含当天的终点，趋势保留最早一天', () => {
+  const instant = new Date('2026-03-14T18:30:00Z')
+  const range = resolveDayRange('360', instant, 'Asia/Shanghai')
+  assert.deepEqual(range, { from: '2025-03-21', to: '2026-03-15' })
+  const slots = core.daysInRange(range.from, range.to).map((day) => ({ day }))
+  const displayed = trimSlots(slots, maxSlotsFor('day', '360'))
+  assert.equal(displayed.length, 360)
+  assert.equal(displayed[0].day, '2025-03-21')
+})
+
 test('hour 预设 now-N 舍入到整点桶起点', () => {
   assert.deepEqual(resolveHourRange('24h', NOW), { from: '2026-03-14T14', to: '2026-03-15T14' })
   assert.deepEqual(resolveHourRange('3d', NOW), { from: '2026-03-12T14', to: '2026-03-15T14' })
@@ -202,6 +213,7 @@ test('A4 非法时区名回退浏览器本地时区,不抛错', () => {
 })
 
 test('预设定义表覆盖三视图', () => {
+  assert.deepEqual(OVERVIEW_DAY_PRESETS, ['7', '30', '90', '360'])
   assert.deepEqual(DAY_PRESETS, ['7', '30', '90'])
   assert.deepEqual(HOUR_PRESETS, ['24h', '3d', '7d', '15d'])
   assert.deepEqual(MINUTE_PRESETS, ['3h', '24h', '3d', '7d'])
@@ -216,7 +228,11 @@ test('默认挡位均在其挡位列表内,分钟默认挡为最短窗口 3 小�
   assert.notEqual(resolveMinuteRange(DEFAULT_MINUTE_PRESET, NOW), null)
 })
 
-test('时/分挡位文案键逐挡齐备,含跨表同 id 挡位', () => {
+test('预设挡位文案键逐挡齐备,含跨表同 id 挡位', () => {
+  for (const id of OVERVIEW_DAY_PRESETS) {
+    assert.ok(MESSAGES_ZH[`rangePreset.${id}`], `zh rangePreset.${id}`)
+    assert.ok(MESSAGES_EN[`rangePreset.${id}`], `en rangePreset.${id}`)
+  }
   // Given 时/分挡位表存在同 id('24h') When 逐挡查词典 Then 两语言均有对应键,漏配即回退键名
   for (const id of HOUR_PRESETS) {
     assert.notEqual(MESSAGES_ZH[`hourPreset.${id}`], undefined, `zh hourPreset.${id}`)
@@ -639,6 +655,19 @@ test('trendLayout 单槽列距铺满且柱宽取上限', () => {
   assert.equal(layout.step, 720 - CHART_PAD.left - CHART_PAD.right)
   assert.equal(layout.barWidth, 30)
   assert.equal(layout.maxTotal, 50)
+})
+
+test('360 天趋势的相邻日柱与悬浮高亮都在各自的命中范围内', () => {
+  const slots = Array.from({ length: 360 }, (_, index) => ({
+    day: String(index), byModel: index % 2 ? { a: 40 } : { b: 30 },
+  }))
+  for (const width of [560, 1440]) {
+    const layout = trendLayout(slots, ['a', 'b'], width, 46)
+    const [first, second] = layout.bars
+    assert.ok(first.x + layout.barWidth / 2 <= second.x - layout.barWidth / 2 + EPSILON)
+    assert.ok(layout.hoverBarWidth >= layout.barWidth)
+    assert.ok(layout.hoverBarWidth <= layout.step)
+  }
 })
 
 test('trendLayout 零值槽无分段,无可见数据时刻度为空表', () => {
