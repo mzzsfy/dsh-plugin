@@ -132,9 +132,10 @@ test('价格线交互与菜单接到同一组写入函数', () => {
   must(/guideLinesRef\.current = \[\]/, '换形态重建 series 后必须清掉旧线引用')
 })
 
-test('悬浮窗拖动只从标题条发起', () => {
+test('悬浮窗拖动只从把手发起', () => {
   // touch-action 是路径交集: 父级 none 会废掉子元素的 pan-y, 列表就滚不动
-  must(/closest\('\.ssb-float-head'\)/, '拖动必须限定标题条')
+  must(/FLOAT_DRAG_HANDLE = '\.ssb-float-head, \.ssb-float-ball'/, '把手只有标题条与悬浮球')
+  must(/e\.target\.closest\(FLOAT_DRAG_HANDLE\)/, '拖动必须限定把手')
   must(/\.ssb-float \{ touch-action:pan-y; \}/, '容器要放行纵向手势')
   must(/\.ssb-float-head \{ touch-action:none;/, '标题条独占拖动')
 })
@@ -221,10 +222,27 @@ test('悬浮窗夹取按视觉缩放换算, 并能在缩放变化后重新渲染
   must(/visualWidth = width \* s/, '视觉尺寸 = 布局尺寸 × 缩放')
   must(/return \{ x: clamp\(x \* s, viewport\.width - visualWidth - FLOAT_MARGIN \* s\) \/ s/, '夹完要换回布局坐标')
   // 指针事件给的是视觉坐标, 夹取收布局坐标: 不换算会让缩放页里拖动跳位并写坏偏好
-  must(/const \{ x, y \} = clamp\(\(e\.clientX - dragRef\.current\.dx\) \/ scale/, '拖动位移要先换回布局坐标')
+  must(/const \{ x, y \} = clamp\(\(drag\.left \+ e\.clientX - drag\.x\) \/ scale/, '拖动位移要先换回布局坐标')
   must(/const visualScaleOf = element => \{/, '缩放比由 rect 与 offsetWidth 之比得出')
   // 缩放不触发 resize, 只能靠观察根元素发现; 尺寸相同也要因缩放变化而重渲染
   must(/observer\?\.observe\(document\.documentElement\)/, '必须观察根元素才能感知页面缩放')
   must(/Math\.abs\(current\.scale - scale\) < SCALE_EPSILON \? current : \{ width, height, scale \}/, '缩放变化必须触发重渲染')
   must(/onDrop\(\{ x: Math\.round\(box\.left \/ scale\), y: Math\.round\(box\.top \/ scale\) \}\)/, '落点要换算回布局坐标再保存')
+})
+
+test('悬浮球: 点击展开, 拖动只挪位置', () => {
+  // 缩小形态与完整窗共用一份偏好: 缺字段时按 false 读, 旧存量不会挡着打开
+  must(/const FLOAT_DEFAULT = \{[^}]*collapsed: false \}/, '缩小形态要有默认值')
+  must(/'aria-label': '缩小为悬浮球'/, '标题条要有缩小入口')
+  must(/update\(\{ collapsed: true \}\)/, '缩小写本地偏好')
+  // 拖动结束浏览器仍派发 click: 不按位移区分会让拖完的球自己弹开
+  must(/const FLOAT_DRAG_THRESHOLD = 3/, '位移阈值必须有唯一来源')
+  must(/if \(!movedRef\.current && Math\.hypot\(e\.clientX - drag\.x, e\.clientY - drag\.y\) < FLOAT_DRAG_THRESHOLD\) return/, '阈值内的位移不算拖动')
+  must(/if \(!drag\.movedRef\.current\) onExpand\(\)/, '只有没拖过的点击才展开')
+  must(/onClick: \(\) => \{ if \(!drag\.movedRef\.current\)/, '展开挂在球的外壳上')
+  // 球面只留最新价: 名称/涨跌/陈旧只进 title 与读屏文案, 并给陈旧与失败留可见圆点
+  must(/const signal = error \? ' ssb-float-ball-error' : stale \? ' ssb-float-ball-stale' : ''/, '陈旧与失败标记只取一个')
+  must(/\.ssb-float-ball-stale::before \{ background:var\(--ssb-warn\); \}/, '陈旧用告警色圆点')
+  // 球没有图: 分时停拍, 展开后再拉
+  must(/const showTrend = open && !collapsed && mode === 'kline'/, '缩小期间不拉分时')
 })

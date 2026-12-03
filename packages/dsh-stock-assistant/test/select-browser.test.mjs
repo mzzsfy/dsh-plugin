@@ -716,6 +716,64 @@ test('暂停采集后悬浮盯盘停拍, 恢复后继续', async () => {
   }
 })
 
+test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const epoch = 'fixture-mini'
+  const refreshes = [], errors = []
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: epoch, snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 3 }, routes: [], providers: [] } }
+  tab.on('pageerror', e => errors.push(e.message))
+  try {
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, async handler => {
+      refreshes.push(Date.now())
+      const at = Date.now()
+      const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last: '10.30', previousClose: '10.00' }
+      return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
+    })
+    await tab.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list' })), id)
+    await tab.goto(page.url())
+    await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
+    const ball = () => tab.locator('.ssb-float-ball')
+    // 缩小: 只剩一颗球, 可见文字只有最新价
+    await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
+    await ball().waitFor({ timeout: 5000 })
+    assert.equal(await tab.locator('.ssb-float-head').count(), 0, '缩成球后不再渲染标题条')
+    assert.equal(await tab.locator('.ssb-float-list').count(), 0, '缩成球后不再渲染列表')
+    await ball().filter({ hasText: /^10\.30$/ }).waitFor({ timeout: 8000 })
+    assert.equal((await ball().innerText()).trim(), '10.30', '球面只留最新价')
+    assert.match(await ball().getAttribute('title'), /茅台 600519 10\.30/, '名称与代码只进 title')
+    assert.equal(await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).collapsed), true, '缩小形态落本地偏好')
+    // 缩小期间照常刷新: 否则缩小的代价是价格停更
+    const seen = refreshes.length
+    await tab.waitForTimeout(4 * 1000)
+    assert.ok(refreshes.length > seen, '球态继续按悬浮档位取价')
+    // 拖球只是挪位置, 不该弹回完整窗
+    const box = await ball().boundingBox()
+    await tab.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await tab.mouse.down()
+    await tab.mouse.move(box.x + box.width / 2 - 120, box.y + box.height / 2 - 80, { steps: 6 })
+    await tab.mouse.up()
+    await tab.waitForTimeout(150)
+    assert.equal(await ball().count(), 1, '拖完仍在球态')
+    const saved = await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
+    assert.ok(Number.isFinite(saved.x) && Number.isFinite(saved.y), '拖动落点写回本地')
+    // 点球展开
+    await ball().click()
+    await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
+    assert.equal(await ball().count(), 0, '展开后不再渲染悬浮球')
+    assert.equal(await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).collapsed), false)
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await tab.unroute(`${path}snapshot`).catch(() => {})
+    await tab.unroute(`${path}refresh`).catch(() => {})
+    await tab.close()
+  }
+})
+
 test('窗口缩小后悬浮盯盘收回视口, 放大回保存位置', async () => {
   const base = '**/api/stock-assistant/'
   const id = 'XSHG:equity:600001'
@@ -965,8 +1023,8 @@ test('页面缩放后悬浮盯盘按视觉尺寸收回视口', async () => {
     // 缩放页里拖动: 指针给的是视觉位移, 偏好存布局坐标, 两者换算错了会跳位并把错坐标写盘。
     // 卡片此刻贴在右边距上, 只能往左拖
     const before = await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).x)
-    // 抓手必须落在标题条上: 卡片 padding 区不参与拖动
-    const head = await float.locator('.ssb-float-head').boundingBox()
+    // 抓手必须落在标题条上且不在按钮上: 标题中段已经是模式/图标按钮, 取名称区
+    const head = await float.locator('.ssb-float-name').boundingBox()
     const grabX = head.x + head.width * 0.5, grabY = head.y + head.height / 2
     await tab.mouse.move(grabX, grabY)
     await tab.mouse.down()
