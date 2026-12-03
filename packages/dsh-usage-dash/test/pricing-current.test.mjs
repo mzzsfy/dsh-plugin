@@ -169,15 +169,17 @@ const selectTab = async (f, editor, name) => {
   assert.ok(tab, `应显示页签：${name}`)
   if (!tab.props['aria-selected']) await click(f, tab)
 }
-const expandReadOnlyFallback = async (f, editor) => {
+const expandFallback = async (f, editor) => {
   const fallback = () => row(editor, '*/*')
   const toggle = () => nodes(fallback()).find(n => n.type === 'button' && 'aria-expanded' in n.props)
-  const assertReadOnly = () => {
+  const assertActions = () => {
     const actions = nodes(fallback()).filter(n => n.type === 'button').map(n => n.props['aria-label'] ?? text(n))
-    assert.deepEqual(actions.filter(name => /编辑|复制|删除/.test(name)), [])
+    assert.ok(actions.some(name => /^编辑规则 #/.test(name)), '兜底应保留编辑入口')
+    assert.ok(actions.includes('复制模型 */*'), '兜底应保留复制入口')
+    assert.deepEqual(actions.filter(name => /删除/.test(name)), [], '兜底不给删除入口')
   }
-  assertReadOnly(); await click(f, toggle())
-  assert.equal(toggle().props['aria-expanded'], true); assertReadOnly()
+  assertActions(); await click(f, toggle())
+  assert.equal(toggle().props['aria-expanded'], true); assertActions()
   return fallback()
 }
 const openRow = async (f, editor, model) => {
@@ -282,7 +284,7 @@ test('无观察也无规则时仍在模型页显示空态，可直接配置首�
   assert.equal(selectedTab(editor), '模型视图')
   assert.match(text(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'p/new')), /#1 · 输入 ¥3/)
   await change(f, viewInput(editor, 'search'), 'q/unknown')
-  assert.match(text(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'q/unknown')), /全局默认价.*#2 · 输入 ¥0 · 输出 ¥0/)
+  assert.match(text(modelRows(editor).find(n => n.props['data-ud-price-model'] === 'q/unknown')), /默认.*#2 · 输入 ¥0 · 输出 ¥0/)
   await selectTab(f, editor, '规则视图')
   assert.deepEqual(listedModels(editor), ['*/*', 'p/new'])
   assert.match(text(row(editor, '*/*')), /¥0 \/ ¥0/)
@@ -309,7 +311,7 @@ test('按试算时点显示实际胜者，试探未知型号不污染观察列�
   assert.equal(mark(), dayMark)
   await change(f, viewInput(editor, 'search'), 'unknown/model')
   assert.match(text(editor.tree), /未观察到的型号/)
-  assert.match(text(findModel('unknown/model')), /全局默认价.*#1 · 输入 ¥1/)
+  assert.match(text(findModel('unknown/model')), /默认.*#1 · 输入 ¥1/)
   assert.deepEqual(nodes(editor.tree).filter(n => n.type === 'option'), [])
   await change(f, viewInput(editor, 'search'), 'p/m')
   assert.deepEqual(modelRows(editor).map(n => n.props['data-ud-price-model']), ['p/m'])
@@ -424,13 +426,13 @@ test('规则搜索按完整模型键忽略大小写和首尾空白，保留列�
   await expectNoPost(f)
 }))
 
-test('规则搜索按字面匹配星号，可单独查看只读全局价，清空空结果后恢复全部规则', t => withFixture(t, async f => {
+test('规则搜索按字面匹配星号，可单独查看全局兜底，清空空结果后恢复全部规则', t => withFixture(t, async f => {
   const editor = await list(f, [rule(), rule(2, 'p/m'), rule(3, 'p/*'), rule(4, '*/m')])
   const search = value => change(f, searchInput(editor, '搜索规则'), value)
   const names = () => ruleArticles(editor).map(ruleName)
   await search('*'); assert.deepEqual(names(), ['*/m', 'p/*', '*/*'])
   await search('*/*'); assert.deepEqual(names(), ['*/*'])
-  await expandReadOnlyFallback(f, editor)
+  await expandFallback(f, editor)
   await search('q/missing'); assert.deepEqual(names(), [])
   assert.match(text(editor.tree), /没有匹配的规则/)
   await search(''); assert.deepEqual(names(), ['*/m', 'p/*', 'p/m', '*/*'])
@@ -511,7 +513,7 @@ const startInitialFallback = async (f, shortcut = false) => {
 }
 
 for (const shortcut of [false, true]) {
-  test(`空表${shortcut ? '点设置全局默认价' : '手输 */*'}，慢填缓存后点完成才一次写入四项原价并转只读`, t => withFixture(t, async f => {
+  test(`空表${shortcut ? '点设置全局默认价' : '手输 */*'}，慢填缓存后点完成才一次写入四项原价并转为价格可编辑`, t => withFixture(t, async f => {
     const editor = await startInitialFallback(f, shortcut)
     const hint = text(editor.tree)
     await expectNoPost(f)
@@ -520,9 +522,9 @@ for (const shortcut of [false, true]) {
     await press(f, editor, '完成')
     const saved = await acknowledge(f)
     assert.deepEqual(saved, [{ model: '*/*', currency: '¥', conditions: [], price: { input: 1.5, output: 9, cacheRead: 0, cacheWrite: 2.75 } }])
-    assert.match(hint, /(?:完成|保存)后.{0,16}(?:只读|不可修改|不能修改)/)
+    assert.match(hint, /保存后模型键只读/)
     assert.deepEqual(listedModels(editor), ['*/*'])
-    const detail = await expandReadOnlyFallback(f, editor)
+    const detail = await expandFallback(f, editor)
     assert.match(text(detail), /输入¥1\.5输出¥9缓存读¥0缓存写¥2\.75/)
     await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
   }))
@@ -545,7 +547,7 @@ for (const leave of ['取消', '卸载']) {
   }))
 }
 
-test('空表自定 */* 点完成遇断网，重试原草稿成功后直接回到只读规则', t => withFixture(t, async f => {
+test('空表自定 */* 点完成遇断网，重试原草稿成功后直接回到兜底规则', t => withFixture(t, async f => {
   const editor = await startInitialFallback(f)
   await set(f, editor, '缓存读', '4'); await set(f, editor, '缓存写', '2')
   await press(f, editor, '完成')
@@ -558,7 +560,7 @@ test('空表自定 */* 点完成遇断网，重试原草稿成功后直接回到
   assert.deepEqual(saved, [{ model: '*/*', currency: '¥', conditions: [], price: { input: 1.5, output: 9, cacheRead: 4, cacheWrite: 2 } }])
   assert.deepEqual(f.saves[0].body.rules, saved)
   assert.deepEqual(listedModels(editor), ['*/*'])
-  await expandReadOnlyFallback(f, editor)
+  await expandFallback(f, editor)
   await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 2)
 }))
 
@@ -624,10 +626,10 @@ test('编辑普通模型时，多条非零的条件 */* 保留四桶、条件与
 }, { observed: [...observedModels, { model: 'r/unconfigured' }] }))
 
 for (const hasDefault of [false, true]) {
-  test(`旧表 */* ${hasDefault ? '含非零默认价' : '只有条件层'}时，所有层可展开查看且无编辑、复制或删除入口`, t => withFixture(t, async f => {
+  test(`旧表 */* ${hasDefault ? '含非零默认价' : '只有条件层'}时，各层可展开查看，留编辑与复制入口且不给删除`, t => withFixture(t, async f => {
     const editor = await list(f, [rule(8, '*/*', daytime), rule(2, 'p/m'), rule(4, '*/*', hasDefault ? [] : weekdays)])
     assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', '*/*'])
-    const detail = await expandReadOnlyFallback(f, editor)
+    const detail = await expandFallback(f, editor)
     assert.match(text(detail), /每日时段 09:00–18:00/)
     const layers = nodes(detail).filter(n => n.type === 'dl').map(text)
     assert.equal(layers.length, 2)
@@ -635,6 +637,56 @@ for (const hasDefault of [false, true]) {
     await expectNoPost(f)
   }))
 }
+
+test('规则视图可编辑 */*:表达式固定不可输入、改价自动保存、表里仍只有一条兜底并在末尾', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(2, 'p/m'), { ...rule(1, '*/*'), price: { input: 1, output: 4, cacheRead: 0, cacheWrite: 0 } }])
+  await openRow(f, editor, '*/*')
+  const fixed = nodes(editor.tree).find(n => n.props.className === 'ud-pricing-fixed-model')
+  assert.ok(fixed, '兜底以静态文本展示表达式')
+  assert.match(text(fixed), /\*\/\*/)
+  assert.match(text(fixed), /全局兜底表达式固定/)
+  assert.equal(nodes(editor.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === '模型').length, 0, '兜底不渲染可输入的表达式框')
+  assert.equal(button(editor, '删除模型价格'), undefined, '兜底不给删除入口')
+  await set(f, editor, '输入', '6'); await set(f, editor, '输出', '8')
+  const saved = await autosavedRules(f)
+  assert.deepEqual(saved, [rule(2, 'p/m'), { ...rule(6, '*/*'), price: { input: 6, output: 8, cacheRead: 0, cacheWrite: 0 } }])
+  await press(f, editor, '完成')
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', '*/*'])
+  assert.match(text(row(editor, '*/*')), /¥6 \/ ¥8/)
+  assert.match(text(row(editor, '*/*')), /默认/)
+}))
+
+test('表达式不允许重复:新建或改名撞到已配置键时不写入并就地报错', t => withFixture(t, async f => {
+  const editor = await list(f, [rule(1, 'p/m'), rule(3, 'p/m', weekdays), rule(5, 'p/*')])
+  const errorText = () => text(nodes(editor.tree).find(n => n.props.className === 'ud-field-error'))
+  await press(f, editor, '新增规则')
+  await set(f, editor, '输入', '4'); await set(f, editor, '输出', '0')
+  await set(f, editor, '模型', 'p/m')
+  assert.equal(field(editor, '模型').props['aria-invalid'], true)
+  assert.match(errorText(), /不能重复/)
+  await expectNoPost(f)
+  await press(f, editor, '取消')
+  await openRow(f, editor, 'p/m')
+  await set(f, editor, '模型', 'p/*')
+  assert.equal(field(editor, '模型').props['aria-invalid'], true)
+  assert.match(errorText(), /不能重复/)
+  await expectNoPost(f)
+}))
+
+test('复制 */* 兜底:带入四桶与条件、模型键留空待填，保存后兜底仍单条置底', t => withFixture(t, async f => {
+  const timed = { ...rule(6, '*/*', weekdays), price: { input: 6, output: 2, cacheRead: 0.5, cacheWrite: 3 } }
+  const editor = await list(f, [rule(2, 'p/m'), rule(1, '*/*'), timed])
+  await press(f, editor, '复制模型 */*')
+  const key = field(editor, '模型')
+  assert.equal(key.props.value, '', '复制出的模型键留空待填')
+  assert.ok(!key.props.readOnly, '复制出的目标键可填')
+  assert.equal(Number(field(editor, '输入').props.value), 1)
+  assert.equal(Number(field(editor, '输入', 1).props.value), 6, '条件层价格一并带入')
+  await set(f, editor, '模型', 'q/copy')
+  assert.deepEqual(await autosavedRules(f), [rule(2, 'p/m'), rule(1, 'q/copy'), { ...timed, model: 'q/copy' }, rule(1, '*/*'), timed])
+  await press(f, editor, '完成')
+  assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', 'q/copy', '*/*'])
+}))
 
 for (const revert of [false, true]) {
   test(`旧表 */* 夹在普通规则间，${revert ? '防抖内改回原价' : '无改动完成'}不为置底而写入`, t => withFixture(t, async f => {
@@ -704,11 +756,11 @@ for (const inFlight of [false, true]) {
   }))
 }
 
-test('自动补的零价只读置底，展开查看后继续改普通价格不会重复补兜底', t => withFixture(t, async f => {
+test('自动补的零价置底，展开查看后继续改普通价格不会重复补兜底', t => withFixture(t, async f => {
   const editor = await startEdit(f); await set(f, editor, '输入', '3'); await press(f, editor, '完成')
   assert.deepEqual(beforeZeroFallback(await acknowledge(f)), [rule(3, 'p/m')])
   assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', '*/*'])
-  const detail = await expandReadOnlyFallback(f, editor)
+  const detail = await expandFallback(f, editor)
   assert.match(text(detail), /输入¥0输出¥0缓存读¥0缓存写¥0/)
   await f.advance(AUTOSAVE_MS); assert.equal(f.saves.length, 1)
   await openRow(f, editor, 'p/m'); await set(f, editor, '输入', '4'); await f.advance(AUTOSAVE_MS)

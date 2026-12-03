@@ -25,6 +25,10 @@ test('结案段落声明 present 时机不受文件引用建议约束', () => {
   assert.ok(PROMPT_TEXT.includes('present 的时机以本段为准'))
 })
 
+test('结案段落声明交付后再改交付文件须重新 present', () => {
+  assert.ok(PROMPT_TEXT.includes('交付之后若再改交付过的文件'))
+})
+
 test('默认结案提醒与新标记一致', () => {
   for (const marker of ['TASK_DONE', 'TASK_BLOCKED: 原因']) {
     assert.ok(DEFAULTS.closureText.includes(marker), `缺少 ${marker}`)

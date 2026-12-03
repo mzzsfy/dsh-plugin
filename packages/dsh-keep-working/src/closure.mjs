@@ -2,7 +2,7 @@
  * 结案判定:纯函数层,不依赖宿主服务。
  *
  * 判定对象是一个 turn 的事件切片。结案凭据有两种:
- * - present:本回合成功交付文件,且交付之后没有再改文件
+ * - present:本回合成功交付文件;交付之后改到交付文件本身才算过期
  * - marker:末行独占 TASK_DONE 或 TASK_BLOCKED: ...
  *
  * 有文件写入时,成功结案需要 present。末条显式声明阻塞时停止自动恢复。
@@ -15,6 +15,60 @@ const BLOCKED_LINE = new RegExp(`^${BLOCKED_PREFIX}:\\s*\\S.*$`)
 
 /** 宿主写文件的工具名;新增写入面时在此登记。 */
 export const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
+
+/** 写文件工具里携带目标路径的参数字段。 */
+const WRITE_PATH_FIELDS = ['file_path', 'path', 'target_file']
+
+/** 交付路径归一:统一分隔符与结尾斜杠;Windows 语义大小写不敏感,盘符路径统一小写。 */
+export function normalizePath(value) {
+  if (typeof value !== 'string') return ''
+  const unified = value.replace(/\\/g, '/').replace(/\/+$/, '')
+  return /^[a-zA-Z]:\//.test(unified) ? unified.toLowerCase() : unified
+}
+
+/** 工具参数:宿主存字符串,个别来源存对象。 */
+function parseArguments(call) {
+  const raw = call?.data?.arguments
+  if (typeof raw !== 'string') return raw !== null && typeof raw === 'object' ? raw : undefined
+  try { return JSON.parse(raw) } catch { return undefined }
+}
+
+/** 补丁文本里的目标路径头。 */
+function patchTargets(text) {
+  if (typeof text !== 'string') return []
+  const paths = []
+  for (const line of text.split('\n')) {
+    const match = /^\*\*\* (?:Update|Add|Delete) File: (.+)$/.exec(line.trim())
+    if (match !== null) paths.push(match[1].trim())
+  }
+  return paths
+}
+
+/** 一次写入调用的目标路径;空数组表示参数不可解析。 */
+export function writeTargets(call) {
+  const args = parseArguments(call)
+  if (args === undefined) return []
+  if (call?.data?.name === 'apply_patch') {
+    return [...patchTargets(args.patch), ...patchTargets(args.input), ...patchTargets(args.content)]
+  }
+  const paths = []
+  for (const field of WRITE_PATH_FIELDS) {
+    if (typeof args[field] === 'string') paths.push(args[field])
+  }
+  return paths
+}
+
+/** 交付过的文件路径集合。 */
+function deliveredPaths(presents) {
+  const paths = new Set()
+  for (const event of presents) {
+    for (const file of event?.data?.files ?? []) {
+      const path = normalizePath(file?.path)
+      if (path !== '') paths.add(path)
+    }
+  }
+  return paths
+}
 
 /** 取 assistant 消息里的可见文本,工具块不计入。 */
 export function assistantText(message) {
@@ -189,6 +243,24 @@ export function declaredClosure(events, turn) {
 }
 
 /**
+ * 交付过期:present 之后改到被交付的文件本身。
+ *
+ * 参数不可解析时按过期处理,宁可多要求一次交付;交付之外的补充编辑
+ * (计划文件、另一份文档)不算过期。
+ */
+function presentStale(presents, afterPresent) {
+  if (afterPresent.length === 0) return false
+  const delivered = deliveredPaths(presents)
+  // 交付清单缺失(旧日志)时无法判断改的是不是交付物,按过期处理
+  if (delivered.size === 0) return true
+  return afterPresent.some((event) => {
+    const targets = writeTargets(event)
+    if (targets.length === 0) return true
+    return targets.some((target) => delivered.has(normalizePath(target)))
+  })
+}
+
+/**
  * 结案判定;reason 供日志与提醒文案选择。
  *
  * enforce=false 时不再要求写文件后必须 present,只有标记或 present 才算结案凭据,
@@ -201,10 +273,14 @@ export function closureVerdict(events, turn, { enforce = true } = {}) {
     (event) => event?.type === 'deliverables/presented' && event.data?.turn === turn,
   )
   const lastPresent = presents.at(-1)
-  const presentInvalidated =
-    lastPresent !== undefined && writes.some((event) => event.seq > lastPresent.seq)
-
-  if (lastPresent !== undefined && !presentInvalidated) return { closed: true, reason: 'present' }
+  const afterPresent = lastPresent === undefined ? [] : writes.filter((event) => event.seq > lastPresent.seq)
+  if (lastPresent !== undefined && !presentStale(presents, afterPresent)) {
+    // 交付之后的补充编辑:交待过就算收尾,没交代按空回合处理
+    if (afterPresent.length === 0 || tailAssistantText(slice, turn).trim() !== '') {
+      return { closed: true, reason: 'present' }
+    }
+    return { closed: false, reason: 'no-signal' }
+  }
   const marker = matchMarker(tailAssistantText(slice, turn))
   if (marker === 'blocked') return { closed: true, reason: 'marker' }
   if (enforce && writes.length > 0) return { closed: false, reason: 'file-write-requires-present' }

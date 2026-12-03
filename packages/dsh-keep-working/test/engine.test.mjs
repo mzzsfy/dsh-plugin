@@ -33,8 +33,8 @@ const reasoningOnly = (seq, turn) =>
 const toolCall = (seq, turn, name, args = '{}') =>
   event(seq, 'tool/call', { turn, step: 1, callId: `c-${seq}`, name, arguments: args })
 
-const presented = (seq, turn) =>
-  event(seq, 'deliverables/presented', { turn, callId: `c-${seq}`, files: [{ path: 'out.md' }] })
+const presented = (seq, turn, path = 'out.md') =>
+  event(seq, 'deliverables/presented', { turn, callId: `c-${seq}`, files: [{ path }] })
 
 const userMessage = (seq, kind = 'user', id = `m-${seq}`) =>
   event(seq, 'user/message', { id, source: { kind }, content: [{ type: 'text', text: 'go' }] })
@@ -1499,6 +1499,35 @@ test('S17 present 之后又写文件:仍需提醒', async () => {
   h.emit(presented(3, TURN))
   h.emit(toolCall(4, TURN, 'edit'))
   h.emit(assistant(5, TURN, '又改了'))
+  await h.emit(turnEnd(6, TURN, { kind: 'completed' }))
+  assert.equal(h.timers.count(), 1)
+  h.timers.flush()
+  assert.equal(h.sent.length, 1)
+})
+
+test('S17b present 之后只改交付文件之外的补充文档:已结案,不提醒', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(toolCall(2, TURN, 'write', '{"file_path":"docs/a.md"}'))
+  h.emit(presented(3, TURN))
+  h.emit(toolCall(4, TURN, 'edit', '{"file_path":"docs/b.md"}'))
+  h.emit(toolCall(5, TURN, 'edit', '{"file_path":".work/plan.md"}'))
+  h.emit(assistant(6, TURN, '补充文档已同步,可以复测'))
+  await h.emit(turnEnd(7, TURN, { kind: 'completed' }))
+  assert.equal(h.timers.count(), 0)
+  h.timers.flush()
+  assert.equal(h.sent.length, 0)
+})
+
+test('S17c present 之后改到交付文件本身:交付过期,仍提醒', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(toolCall(2, TURN, 'write', '{"file_path":"docs/a.md"}'))
+  h.emit(presented(3, TURN, 'docs/a.md'))
+  h.emit(toolCall(4, TURN, 'edit', '{"file_path":"docs/a.md"}'))
+  h.emit(assistant(5, TURN, '又改了说明'))
   await h.emit(turnEnd(6, TURN, { kind: 'completed' }))
   assert.equal(h.timers.count(), 1)
   h.timers.flush()
