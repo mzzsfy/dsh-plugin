@@ -737,34 +737,97 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     await tab.goto(page.url())
     await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
     const ball = () => tab.locator('.ssb-float-ball')
+    const stored = () => tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
+    const viewport = await tab.evaluate(() => ({ width: document.documentElement.clientWidth, height: document.documentElement.clientHeight }))
+    const header = await tab.locator('.ssb-float-head').boundingBox()
     // 缩小: 只剩一颗球, 可见文字只有最新价
     await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
-    await ball().waitFor({ timeout: 5000 })
+    // 球量到自己的宽度前是隐藏占位: 等它可见, 位置才是贴边后的最终值
+    await ball().waitFor({ state: 'visible', timeout: 5000 })
     assert.equal(await tab.locator('.ssb-float-head').count(), 0, '缩成球后不再渲染标题条')
     assert.equal(await tab.locator('.ssb-float-list').count(), 0, '缩成球后不再渲染列表')
     await ball().filter({ hasText: /^10\.30$/ }).waitFor({ timeout: 8000 })
     assert.equal((await ball().innerText()).trim(), '10.30', '球面只留最新价')
     assert.match(await ball().getAttribute('title'), /茅台 600519 10\.30/, '名称与代码只进 title')
-    assert.equal(await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).collapsed), true, '缩小形态落本地偏好')
+    assert.equal((await stored()).collapsed, true, '缩小形态落本地偏好')
+    // 默认卡片贴右(右缘 24px)且离上边远: 球贴右边缘, 竖直停在标题行
+    assert.equal((await stored()).ballAnchor, 'right', '贴右边的小卡片缩成贴右的球')
+    const rightBox = await ball().boundingBox()
+    assert.ok(Math.abs(viewport.width - (rightBox.x + rightBox.width) - 8) <= 2, `球贴右边距, 实际 ${viewport.width - (rightBox.x + rightBox.width)}`)
+    assert.ok(Math.abs((rightBox.y + rightBox.height / 2) - (header.y + header.height / 2)) <= 2, '球的竖直位置取标题行中点')
     // 缩小期间照常刷新: 否则缩小的代价是价格停更
     const seen = refreshes.length
     await tab.waitForTimeout(4 * 1000)
     assert.ok(refreshes.length > seen, '球态继续按悬浮档位取价')
-    // 拖球只是挪位置, 不该弹回完整窗
-    const box = await ball().boundingBox()
-    await tab.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    // 拖球只是挪位置, 不该弹回完整窗; 拖过之后就不再贴边
+    await tab.mouse.move(rightBox.x + rightBox.width / 2, rightBox.y + rightBox.height / 2)
     await tab.mouse.down()
-    await tab.mouse.move(box.x + box.width / 2 - 120, box.y + box.height / 2 - 80, { steps: 6 })
+    await tab.mouse.move(rightBox.x + rightBox.width / 2 - 160, rightBox.y + rightBox.height / 2 - 80, { steps: 6 })
     await tab.mouse.up()
     await tab.waitForTimeout(150)
     assert.equal(await ball().count(), 1, '拖完仍在球态')
-    const saved = await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
-    assert.ok(Number.isFinite(saved.x) && Number.isFinite(saved.y), '拖动落点写回本地')
-    // 点球展开
+    const dragged = await stored()
+    assert.equal(dragged.ballAnchor, null, '拖过的球不再贴边')
+    assert.ok(Number.isFinite(dragged.ball?.x) && Number.isFinite(dragged.ball?.y), '球位写回本地')
+    const draggedBox = await ball().boundingBox()
+    assert.ok(Math.abs(draggedBox.x - (rightBox.x - 160)) <= 2, `拖动跟手: ${draggedBox.x} vs ${rightBox.x}`)
+    // 点球展开: 落到球现在的位置, 而不是缩小前的旧坐标
     await ball().click()
     await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
     assert.equal(await ball().count(), 0, '展开后不再渲染悬浮球')
-    assert.equal(await tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')).collapsed), false)
+    assert.equal((await stored()).collapsed, false)
+    const expanded = await tab.locator('.ssb-float').boundingBox()
+    // 展开回到球的位置; 卡片比球宽, 靠右时用夹取后的左缘(右缘仍贴边)
+    const expectedX = Math.min(draggedBox.x, viewport.width - expanded.width - 8)
+    assert.ok(Math.abs(expanded.x - expectedX) <= 2, `展开落在球的位置, 实际 ${expanded.x} vs ${expectedX}`)
+    assert.ok(Math.abs(expanded.y - draggedBox.y) <= 2, `展开后的顶部跟球一致, 实际 ${expanded.y} vs ${draggedBox.y}`)
+    assert.deepEqual(errors, [])
+  } finally {
+    await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await tab.unroute(`${path}snapshot`).catch(() => {})
+    await tab.unroute(`${path}refresh`).catch(() => {})
+    await tab.close()
+  }
+})
+
+test('缩小的落点: 贴左贴左, 贴右贴右, 其余落在缩小按钮', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const errors = []
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const snapshot = { serverEpoch: 'fixture-anchor', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 30 }, routes: [], providers: [] } }
+  tab.on('pageerror', e => errors.push(e.message))
+  const stored = () => tab.evaluate(() => JSON.parse(localStorage.getItem('ssb-floating')))
+  const placeAt = async ({ x, y }) => {
+    await tab.evaluate(([sid, at]) => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list', x: at.x, y: at.y })), [id, { x, y }])
+    await tab.reload()
+    await tab.locator('.ssb-float-head').waitFor({ timeout: 5000 })
+    await tab.waitForTimeout(200)
+  }
+  try {
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, handler => handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote: { securityId: id, last: '10.30', previousClose: '10.00', receivedAt: Date.now(), sessionState: 'trading' } } } } } }))
+    await tab.goto(page.url())
+    // 卡片贴左(左缘 10px < 100): 球贴左边缘
+    await placeAt({ x: 10, y: 300 })
+    const leftButton = await tab.getByRole('button', { name: '缩小为悬浮球' }).boundingBox()
+    await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
+    await tab.locator('.ssb-float-ball').waitFor({ state: 'visible', timeout: 5000 })
+    const leftBall = await tab.locator('.ssb-float-ball').boundingBox()
+    assert.equal((await stored()).ballAnchor, 'left')
+    assert.ok(Math.abs(leftBall.x - 8) <= 2, `球贴左边距, 实际 ${leftBall.x}`)
+    assert.ok(Math.abs((leftBall.y + leftBall.height / 2) - (leftButton.y + leftButton.height / 2)) <= 2, '球的竖直位置取标题行中点')
+    // 卡片在屏幕中段(两侧都远超 100): 球落在缩小按钮那一格
+    await placeAt({ x: 400, y: 300 })
+    const button = await tab.getByRole('button', { name: '缩小为悬浮球' }).boundingBox()
+    await tab.getByRole('button', { name: '缩小为悬浮球' }).click()
+    await tab.locator('.ssb-float-ball').waitFor({ state: 'visible', timeout: 5000 })
+    const midBall = await tab.locator('.ssb-float-ball').boundingBox()
+    const mid = await stored()
+    assert.equal(mid.ballAnchor, null, '两侧都不贴边时不设锚点')
+    assert.ok(Math.abs((midBall.x + midBall.width / 2) - (button.x + button.width / 2)) <= 2, '球心对齐缩小按钮')
+    assert.ok(Math.abs((midBall.y + midBall.height / 2) - (button.y + button.height / 2)) <= 2, '球心高度对齐缩小按钮')
     assert.deepEqual(errors, [])
   } finally {
     await tab.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})

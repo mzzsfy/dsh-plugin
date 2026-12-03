@@ -226,20 +226,33 @@ test('悬浮窗夹取按视觉缩放换算, 并能在缩放变化后重新渲染
   must(/const visualScaleOf = element => \{/, '缩放比由 rect 与 offsetWidth 之比得出')
   // 缩放不触发 resize, 只能靠观察根元素发现; 尺寸相同也要因缩放变化而重渲染
   must(/observer\?\.observe\(document\.documentElement\)/, '必须观察根元素才能感知页面缩放')
-  must(/Math\.abs\(current\.scale - scale\) < SCALE_EPSILON \? current : \{ width, height, scale \}/, '缩放变化必须触发重渲染')
-  must(/onDrop\(\{ x: Math\.round\(box\.left \/ scale\), y: Math\.round\(box\.top \/ scale\) \}\)/, '落点要换算回布局坐标再保存')
+  must(/Math\.abs\(current\.scale - scale\) < SCALE_EPSILON \? current : \{ width, height, scale, shape \}/, '缩放变化必须触发重渲染')
+  must(/current\.shape === shape && current\.width === width/, '量到的形状要记下来, 换形态必须重挂观察器')
+  must(/onDrop\(\{ x: Math\.round\(box\.left \/ scale\), y: Math\.round\(box\.top \/ scale\), width: Math\.round\(box\.width \/ scale\) \}\)/, '落点要换算回布局坐标再保存')
 })
 
 test('悬浮球: 点击展开, 拖动只挪位置', () => {
   // 缩小形态与完整窗共用一份偏好: 缺字段时按 false 读, 旧存量不会挡着打开
-  must(/const FLOAT_DEFAULT = \{[^}]*collapsed: false \}/, '缩小形态要有默认值')
+  must(/const FLOAT_DEFAULT = \{[^}]*collapsed: false, ball: null, ballAnchor: null \}/, '缩小形态与球位要有默认值')
   must(/'aria-label': '缩小为悬浮球'/, '标题条要有缩小入口')
-  must(/update\(\{ collapsed: true \}\)/, '缩小写本地偏好')
+  // 图标是自绘的窗格收成球, 不再是破折号
+  must(/const collapseIcon = \(\) => h\('svg', \{ viewBox: '0 0 16 16'/, '缩小按钮用自绘图标')
+  must(/h\('circle', \{ cx: '11\.3', cy: '11\.2', r: '3\.1', fill: 'currentColor'/, '图标要有实心球')
+  // 贴边判定: 卡片离屏幕两侧不足阈值时球贴边, 否则落在缩小按钮上
+  must(/const FLOAT_EDGE_SNAP = 100/, '贴边阈值必须有唯一来源')
+  must(/const anchor = left < FLOAT_EDGE_SNAP \? 'left' : viewport\.width - right < FLOAT_EDGE_SNAP \? 'right' : null/, '贴边只看卡片到屏幕两侧的距离')
+  must(/const centerX = button \? \(button\.left \+ button\.width \/ 2\) \/ scale : right/, '不贴边时取缩小按钮的中心')
+  // 球心存储: 贴边时按测得宽度重算, 换价格位数不会把球挤出边外
+  must(/anchor === 'left' \? FLOAT_MARGIN \+ width \/ 2/, '贴左按球宽算球心')
+  must(/anchor === 'right' \? viewport\.width - FLOAT_MARGIN - width \/ 2/, '贴右按球宽算球心')
   // 拖动结束浏览器仍派发 click: 不按位移区分会让拖完的球自己弹开
   must(/const FLOAT_DRAG_THRESHOLD = 3/, '位移阈值必须有唯一来源')
   must(/if \(!movedRef\.current && Math\.hypot\(e\.clientX - drag\.x, e\.clientY - drag\.y\) < FLOAT_DRAG_THRESHOLD\) return/, '阈值内的位移不算拖动')
   must(/if \(!drag\.movedRef\.current\) onExpand\(\)/, '只有没拖过的点击才展开')
   must(/onClick: \(\) => \{ if \(!drag\.movedRef\.current\)/, '展开挂在球的外壳上')
+  // 球拖过就丢掉贴边锚点, 展开落到球现在的位置(而不是缩小前的旧坐标)
+  must(/update\(\{ ball: \{ x: next\.x \+ next\.width \/ 2, y: next\.y \}, ballAnchor: null \}\)/, '拖球写球心并清锚点')
+  must(/x: ballPlaced\.x, y: ballPlaced\.y, ball: null, ballAnchor: null/, '展开落在球现在的位置')
   // 球面只留最新价: 名称/涨跌/陈旧只进 title 与读屏文案, 并给陈旧与失败留可见圆点
   must(/const signal = error \? ' ssb-float-ball-error' : stale \? ' ssb-float-ball-stale' : ''/, '陈旧与失败标记只取一个')
   must(/\.ssb-float-ball-stale::before \{ background:var\(--ssb-warn\); \}/, '陈旧用告警色圆点')

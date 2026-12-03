@@ -111,8 +111,22 @@ test('标题条提供缩成球的按钮, 并收起选择器', async () => {
   const button = header.props.children.filter(child => child && child.props && typeof child.props === 'object').find(child => child.props['aria-label'] === '缩小为悬浮球')
   assert.ok(button, '按钮存在')
   assert.match(button.props.title, /只显示当前标的最新价/)
+  assert.equal(button.props.children?.props?.viewBox, '0 0 16 16', '缩小是自绘图标, 不再是破折号')
   button.props.onClick()
   assert.equal(collapsed, 1)
+})
+
+test('缩小后的落点: 贴左/贴右贴边, 其余落在按钮上', async () => {
+  const { ballPlacement, FLOAT_MARGIN, FLOAT_EDGE_SNAP } = await load()
+  const viewport = { width: 1200, height: 800 }
+  // 跨 vm 的结果对象原型不同, 先摊回本域再比
+  const place = args => ({ ...ballPlacement(args) })
+  assert.deepEqual(place({ ball: { x: 999, y: 40 }, anchor: 'left', width: 70, viewport }), { x: FLOAT_MARGIN, y: 40 }, '贴左边时球靠左边缘')
+  assert.deepEqual(place({ ball: { x: 1, y: 40 }, anchor: 'right', width: 70, viewport }), { x: viewport.width - FLOAT_MARGIN - 70, y: 40 }, '贴右边时球靠右边缘')
+  assert.deepEqual(place({ ball: { x: 600, y: 40 }, anchor: null, width: 70, viewport }), { x: 600 - 35, y: 40 }, '不贴边时按缩小按钮的球心')
+  assert.equal(ballPlacement({ ball: null, anchor: 'left', width: 70, viewport }), null, '没有球位就退回默认锚定')
+  assert.equal(ballPlacement({ ball: { x: 1, y: 1 }, anchor: 'left', width: 70, viewport: null }), null)
+  assert.equal(FLOAT_EDGE_SNAP, 100, '贴边阈值')
 })
 
 test('缩小形态仍按悬浮窗自己的档位标注刷新说明', async () => {

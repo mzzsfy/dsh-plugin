@@ -2627,11 +2627,19 @@ window.__ModuleLoader__.load({
     // 视口夹取: 悬浮窗位置存的是绝对坐标, 浏览器窗口缩小或页面缩放后必须按当前视口收回来,
     // 否则整张卡留在可视区外, 除了清站点数据再没法点开
     const FLOAT_MARGIN = 8, FLOAT_WIDTH = 288, FLOAT_HEIGHT = 210
+    // 卡片离屏幕边不足这个距离时, 缩小的球贴到那条边上, 而不是飘在屏幕中间
+    const FLOAT_EDGE_SNAP = 100
+    // 球的尺寸只用于计算球心; 实际宽高由 CSS 与内容决定, 渲染时以测得值为准
+    const FLOAT_BALL_HEIGHT = 36
     // 浏览器按设备像素取整, 换算出来的缩放比会有千分位误差
     const SCALE_EPSILON = 0.01
-    // 页面缩放(CSS zoom / transform)不改布局视口, 只放大视觉尺寸: 两者之比就是缩放比
+    // 页面缩放(CSS zoom / transform)不改布局视口, 只放大视觉尺寸: 两者之比就是缩放比。
+    // 基数量必须取根元素: 小球这种小数宽度上 rect/offset 的亚像素取整会把 64.5/65 读成 0.992 的缩放,
+    // 拖一次就按这个假缩放漂移, 存下的坐标每次都被放大
     const visualScaleOf = element => {
-      const layout = element?.offsetWidth, visual = element?.getBoundingClientRect?.().width
+      const root = typeof document === 'undefined' ? null : document.documentElement
+      const source = root?.offsetWidth > 0 && (root.getBoundingClientRect?.().width || 0) > 0 ? root : element
+      const layout = source?.offsetWidth, visual = source?.getBoundingClientRect?.().width
       return layout > 0 && visual > 0 ? visual / layout : 1
     }
     // 视口取布局视口: innerWidth 含经典滚动条, 而 position:fixed 的 left/top 以布局视口为准,
@@ -2652,9 +2660,11 @@ window.__ModuleLoader__.load({
       return { x: clamp(x * s, viewport.width - visualWidth - FLOAT_MARGIN * s) / s, y: clamp(y * s, viewport.height - visualHeight - FLOAT_MARGIN * s) / s }
     }
     // 卡片尺寸与视口都要跟: 换模式/开选择器改变高度, 浏览器缩放改变视口。
-    // 尺寸进 state, 视口不进——渲染时现读, state 只在 resize 后触发重渲染, 避免漏一次事件就整段用旧视口
-    function useFloatBox(ref, enabled) {
-      const [box, setBox] = React.useState(() => ({ width: FLOAT_WIDTH, height: FLOAT_HEIGHT, scale: 1 }))
+    // 尺寸进 state, 视口不进——渲染时现读, state 只在 resize 后触发重渲染, 避免漏一次事件就整段用旧视口。
+    // shape 改变根节点(展开/缩小是两种不同元素), 必须重挂观察器: 旧元素的引用在换态后已脱离文档。
+    // 量到的形状一并记下, 让调用方能区分"这份尺寸是不是当前形状的"
+    function useFloatBox(ref, enabled, shape) {
+      const [box, setBox] = React.useState(() => ({ width: FLOAT_WIDTH, height: FLOAT_HEIGHT, scale: 1, shape: null }))
       const [, setViewportTick] = React.useState(0)
       React.useEffect(() => {
         if (!enabled) return
@@ -2662,7 +2672,7 @@ window.__ModuleLoader__.load({
         if (!element) return
         const measure = () => setBox(current => {
           const width = element.offsetWidth || FLOAT_WIDTH, height = element.offsetHeight || FLOAT_HEIGHT, scale = visualScaleOf(element)
-          return current.width === width && current.height === height && Math.abs(current.scale - scale) < SCALE_EPSILON ? current : { width, height, scale }
+          return current.shape === shape && current.width === width && current.height === height && Math.abs(current.scale - scale) < SCALE_EPSILON ? current : { width, height, scale, shape }
         })
         const onViewport = () => { measure(); setViewportTick(tick => tick + 1) }
         measure()
@@ -2672,8 +2682,18 @@ window.__ModuleLoader__.load({
         observer?.observe(document.documentElement)
         window.addEventListener('resize', onViewport)
         return () => { observer?.disconnect(); window.removeEventListener('resize', onViewport) }
-      }, [enabled, ref])
+      }, [enabled, shape, ref])
       return box
+    }
+    // 缩小后的球位: anchor 是缩小那一刻按卡片贴边判出的锚点, 球心贴到对应边;
+    // 没有锚点(拖过球)就按 ball.x 这个绝对球心放。ball.x 恒为球心, 宽度变化不会让球跳边
+    function ballPlacement({ ball, anchor, width, viewport }) {
+      if (!ball || !viewport || !Number.isFinite(width)) return null
+      const center = anchor === 'left' ? FLOAT_MARGIN + width / 2
+        : anchor === 'right' ? viewport.width - FLOAT_MARGIN - width / 2
+          : ball.x
+      if (!Number.isFinite(center)) return null
+      return { x: center - width / 2, y: ball.y }
     }
     // 拖动: 按住把手移动, 松手时把落点写回偏好。把手是标题条与缩小的悬浮球,
     // 把手内的控件不发起拖动(标题条要留点击给按钮), 球本身没有控件, 整颗都能拖
@@ -2719,7 +2739,7 @@ window.__ModuleLoader__.load({
           if (!movedRef.current) return
           // 落点是视觉坐标, 偏好里存布局坐标: 缩放状态下直接存会让重开后跳位
           const box = e.currentTarget.getBoundingClientRect(), scale = visualScaleOf(e.currentTarget)
-          onDrop({ x: Math.round(box.left / scale), y: Math.round(box.top / scale) })
+          onDrop({ x: Math.round(box.left / scale), y: Math.round(box.top / scale), width: Math.round(box.width / scale) })
         },
       }
     }
@@ -2747,8 +2767,9 @@ window.__ModuleLoader__.load({
     const FLOAT_KEY = 'ssb-floating'
     // ids 为空时退回自选前几只, 否则第一次打开会是一张空窗
     // ids 为 null 表示"从没勾过"(退回默认前五只), 空数组表示"明确一只都不盯", 两者不能混
-    // collapsed 是缩成球的形态: 只留当前标的最新价, 位置与勾选都沿用同一份偏好
-    const FLOAT_DEFAULT = { open: false, live: true, mode: 'list', ids: null, securityId: null, x: null, y: null, collapsed: false }
+    // collapsed 是缩成球的形态: 只留当前标的最新价; 球位与窗口位分开存, 缩小只是临时让位
+    // ball.x 是球心、ball.y 是球顶; anchor 为 left/right 时球心贴边, 三个字段都由缩小那一刻算出
+    const FLOAT_DEFAULT = { open: false, live: true, mode: 'list', ids: null, securityId: null, x: null, y: null, collapsed: false, ball: null, ballAnchor: null }
     // 标记价提醒默认关: 主动打扰必须由用户自己打开, 铃铛在悬浮窗底部
     const ALERT_PREF_KEY = 'ssb-float-alert'
     const ALERT_PREF_DEFAULT = { on: false }
@@ -2759,6 +2780,11 @@ window.__ModuleLoader__.load({
       h('rect', { x: '9.4', y: '3', width: '2.6', height: '10', rx: '1' }))
     const playIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'currentColor', 'aria-hidden': true, style: { display: 'block' } },
       h('path', { d: 'M5.2 3.2l6.6 4.8-6.6 4.8z' }))
+    // 缩小图标: 一张窗格 + 右下角一颗实心球, 直说"窗口收成球"的结果;
+    // 球形与窗格同重量, 14px 下两形之间留缝, 不会糊成一团
+    const collapseIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': true, style: { display: 'block' } },
+      h('rect', { x: '1.6', y: '2.6', width: '8', height: '6.6', rx: '1.6' }),
+      h('circle', { cx: '11.3', cy: '11.2', r: '3.1', fill: 'currentColor', stroke: 'none' }))
     // 铃铛图标: 开与关同形, 关闭是空心轮廓、开启填实, 一眼看出当前是不是在提醒
     const bellIcon = filled => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
       h('path', { d: 'M8 2.2a4 4 0 0 0-4 4v3.1l-1 2.2h10l-1-2.2V6.2a4 4 0 0 0-4-4z', strokeLinejoin: 'round' }),
@@ -2890,7 +2916,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: `ssb-float-mode${mode === 'list' ? ' on' : ''}`, 'aria-pressed': mode === 'list', onClick: () => onMode('list') }, '列表'),
           h('button', { type: 'button', className: `ssb-float-mode${mode === 'kline' ? ' on' : ''}`, 'aria-pressed': mode === 'kline', onClick: () => onMode('kline') }, '图')),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': picker ? '完成选择' : '选择观测目标', 'aria-expanded': picker, onClick: () => onPicker(!picker) }, picker ? '✓' : '☰'),
-        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '缩小为悬浮球', title: '缩小为悬浮球，只显示当前标的最新价', onClick: () => onCollapse() }, '—'),
+        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '缩小为悬浮球', title: '缩小为悬浮球，只显示当前标的最新价', onClick: e => onCollapse(e) }, collapseIcon()),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '关闭悬浮盯盘', onClick: () => onClose() }, '✕'))
     }
     // 悬浮球: 缩小后只剩当前标的最新价, 点一下回到完整悬浮窗。
@@ -3009,10 +3035,11 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setLastChartId(open && mode === 'kline' ? securityId : null)
       }, [open, mode, securityId])
-      const drag = useFloatingDrag(update)
+      // 拖动落点按形态分派: 窗口存左上角, 球存球心与球顶
+      const drag = useFloatingDrag(next => collapsed ? update({ ball: { x: next.x + next.width / 2, y: next.y }, ballAnchor: null }) : update({ x: next.x, y: next.y }))
       // 保存的坐标只在渲染时收敛, 不改写偏好: 窗口放大回原尺寸要回到用户拖到的位置
       const floatRef = React.useRef(null)
-      const floatBox = useFloatBox(floatRef, open)
+      const floatBox = useFloatBox(floatRef, open, collapsed ? 'mini' : 'card')
       // 悬浮窗节奏取自独立偏好, 列表间隔不再参与
       const floatRefresh = floatIntervalOf(state.data?.control?.preferences?.floatRefreshSeconds)
       // 本地报价只在产生它的宿主和路由代际内参与择优。
@@ -3083,6 +3110,28 @@ window.__ModuleLoader__.load({
       const viewport = viewportOf()
       const placed = Number.isFinite(floating.x) && Number.isFinite(floating.y) && viewport ? clampFloatPlacement({ x: floating.x, y: floating.y, width: floatBox.width, height: floatBox.height, viewport, scale: floatBox.scale }) : null
       const position = placed ? { left: placed.x, top: placed.y, right: 'auto', bottom: 'auto' } : {}
+      // 球位: 贴边锚点按屏幕两边算, 拖过的球按绝对球心; 宽高取测得值, 换价格位数也不会压到边外。
+      // 还没量到球的宽度时先占位不显示: 拿卡片宽度当球宽会让球在第一帧贴错位置再跳回来
+      const ballMeasured = floatBox.shape === 'mini'
+      const ballAt = collapsed ? ballPlacement({ ball: floating.ball, anchor: floating.ballAnchor, width: floatBox.width, viewport }) : null
+      const ballPlaced = ballAt && Number.isFinite(ballAt.y) ? clampFloatPlacement({ x: ballAt.x, y: ballAt.y, width: floatBox.width, height: floatBox.height, viewport, scale: floatBox.scale }) : null
+      const ballPosition = ballPlaced ? { left: ballPlaced.x, top: ballPlaced.y, right: 'auto', bottom: 'auto' } : {}
+      const ballStyle = ballMeasured ? ballPosition : { ...ballPosition, visibility: 'hidden' }
+      // 缩小: 球贴哪条边由卡片离屏幕两侧的距离决定, 两侧都不贴就落在缩小按钮的位置
+      const collapseNow = event => {
+        setPicker(false)
+        const card = floatRef.current?.getBoundingClientRect()
+        const button = event?.currentTarget?.getBoundingClientRect?.()
+        if (!viewport || !card) { update({ collapsed: true }); return }
+        const scale = visualScaleOf(floatRef.current) || 1
+        const left = card.left / scale, right = card.right / scale
+        const anchor = left < FLOAT_EDGE_SNAP ? 'left' : viewport.width - right < FLOAT_EDGE_SNAP ? 'right' : null
+        const centerX = button ? (button.left + button.width / 2) / scale : right
+        const centerY = button ? (button.top + button.height / 2) / scale : card.top / scale + FLOAT_BALL_HEIGHT / 2
+        // 球顶落到标题行中点: 贴边与按钮两种落点的竖直位置一致, 缩小不会有第二次跳动
+        const y = Math.min(Math.max(FLOAT_MARGIN, centerY - FLOAT_BALL_HEIGHT / 2), Math.max(FLOAT_MARGIN, viewport.height - FLOAT_BALL_HEIGHT - FLOAT_MARGIN))
+        update({ collapsed: true, ballAnchor: anchor, ball: { x: centerX, y } })
+      }
       const step = delta => {
         const at = picked.indexOf(securityId)
         const next = picked[(at + delta + picked.length) % picked.length]
@@ -3120,12 +3169,13 @@ window.__ModuleLoader__.load({
       const ballPct = Number.isFinite(ballLast) && Number.isFinite(ballBase) && ballBase
         ? (ballLast - ballBase) / ballBase * 100
         : (Number.isFinite(finiteOr(ballQuote?.changePct)) ? finiteOr(ballQuote?.changePct) : null)
-      // 缩小形态: 只留当前标的最新价, 位置沿用悬浮窗那份坐标
-      if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: position, current, last: ballLast, pct: ballPct, stale, error, onExpand: () => update({ collapsed: false }) })
+      // 缩小形态: 只留当前标的最新价; 展开回到球现在的位置, 而不是缩小前的旧坐标
+      if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: ballStyle, current, last: ballLast, pct: ballPct, stale, error,
+        onExpand: () => update(ballPlaced ? { collapsed: false, x: ballPlaced.x, y: ballPlaced.y, ball: null, ballAnchor: null } : { collapsed: false }) })
       return h('div', { ref: floatRef, className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: position, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
         prefError ? h('div', { className: 'ssb-banner ssb-error', role: 'alert', style: { margin: '0 12px' } }, prefError, h(Button, { onClick: clearPrefError }, '关闭')) : null,
-        h(FloatHeader, { mode, picker, current, picked, onStep: step, onMode: next => update({ mode: next }), onPicker: setPicker, onClose: () => update({ open: false }), onCollapse: () => { setPicker(false); update({ collapsed: true }) } }),
+        h(FloatHeader, { mode, picker, current, picked, onStep: step, onMode: next => update({ mode: next }), onPicker: setPicker, onClose: () => update({ open: false }), onCollapse: collapseNow }),
         picker
           ? h(FloatPicker, { order, items, picked, onPicked: setPicked })
           : mode === 'list'
@@ -3839,7 +3889,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })
