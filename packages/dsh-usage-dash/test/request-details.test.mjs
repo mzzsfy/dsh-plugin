@@ -57,21 +57,21 @@ test('Given 四桶用量 When 求总 token Then 四项相加', () => {
 const t = createTranslator(MESSAGES_ZH)
 
 test('详情速度只给低可信估值添加星号与说明，缺数据时显示占位', () => {
-  assert.deepEqual(requestSpeedReading(row(), t), { text: '≈8 tok/s', hint: null })
+  assert.deepEqual(requestSpeedReading(row(), t), { text: '8 tok/s', hint: null })
   assert.deepEqual(requestSpeedReading(row({ streamOutputTokens: null, reportedOutputTokens: null }), t), { text: '—', hint: null })
   assert.deepEqual(requestSpeedReading(row({ streamSpanMs: 0, elapsedMs: null }), t), { text: '—', hint: null })
-  assert.equal(requestSpeedReading(row({ streamOutputTokens: 190, streamSpanMs: 500 }), t).text, '≈380 tok/s')
+  assert.equal(requestSpeedReading(row({ streamOutputTokens: 190, streamSpanMs: 500 }), t).text, '380 tok/s')
   const single = row({ streamSpanMs: 0, streamOutputTokens: null, elapsedMs: 2000, reportedOutputTokens: 200, streamSampleReason: 'concentrated' })
   assert.deepEqual(requestSpeedReading(single, t), {
-    text: '≈100 tok/s', hint: '此速度仅供参考，偏差可能较大。原因：输出集中到达。 按请求全程用时估算。',
+    text: '100 tok/s', hint: '此速度仅供参考，偏差可能较大。原因：输出集中到达。 按请求全程用时估算。',
   })
 })
 
 test('Given 一个持续流和一个集中流 When 汇总 Then 仅使用可测速配对且输出平均仍统计两条', () => {
   const burst = row({ streamSpanMs: 150, streamOutputTokens: 250, streamSampleReason: 'concentrated', usage: { outputTokens: 500 } })
   const normal = row({ streamSpanMs: 3000, streamOutputTokens: 300, usage: { outputTokens: 300 } })
-  assert.equal(requestSpeedReading(burst, t).text, '≈1667 tok/s')
-  assert.equal(requestSpeedReading(normal, t).text, '≈100 tok/s')
+  assert.equal(requestSpeedReading(burst, t).text, '1667 tok/s')
+  assert.equal(requestSpeedReading(normal, t).text, '100 tok/s')
   assert.match(requestSpeedReading(burst, t).hint, /偏差可能较大.*输出集中到达/)
   const summary = summarizeRequests([normal, burst], [])
   assert.equal(summary.speed, 100)

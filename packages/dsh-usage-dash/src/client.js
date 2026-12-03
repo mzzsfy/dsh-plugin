@@ -827,7 +827,7 @@ const MESSAGES_ZH = {
   cachePrecision: '精确缓存命中率',
   cachePrecisionDesc: '将官方用量胶囊及弹窗中的命中率显示为两位小数。',
   recentSpeed: '最近输出速度',
-  recentSpeedDesc: '在「用时与速度」中显示最近 {n} 条已完成请求的流式均速和样本覆盖率。',
+  recentSpeedDesc: '在「用时与速度」中显示最近 {n} 条已完成请求的平均输出速度。',
   recentTtft: '最近首 token 平均',
   requestDetails: '最近请求详情',
   requestDetailsDesc: '在官方用时弹窗中增加最近首 token 平均行与查看详情入口;关闭时不注入任何内容。',
@@ -911,10 +911,9 @@ const MESSAGES_ZH = {
   pricingRuleCount: '{n} 条规则',
   pricingNotConfigured: '未配置',
   replaceSpeed: '替换默认速度',
-  replaceSpeedDesc: '在用时胶囊显示最近速度。没有合格样本时使用估算值，无法估算时显示平均用时。',
-  replaceSpeedReading: '流式 {speed}',
-  replaceSpeedFallback: '估算 {speed}',
-  replaceSpeedElapsed: '平均用时 {duration}',
+  replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
+  replaceSpeedReading: '最近{speed}',
+  replaceSpeedUnavailable: '最近速度 —',
   requestSpeedCoverage: '{valid}/{total} 条可测速',
   requestSpeedFallbackCoverage: '{count} 条估算样本',
   requestSpeedUnreliable: '此速度仅供参考，偏差可能较大。原因：{reason}。',
@@ -1221,7 +1220,7 @@ const MESSAGES_EN = {
   cachePrecision: 'Precise cache-hit rate',
   cachePrecisionDesc: 'Show two decimals in the official usage pill and Token usage dialog.',
   recentSpeed: 'Recent output speed',
-  recentSpeedDesc: 'Show streaming speed and sample coverage for the latest {n} completed requests in Time and speed.',
+  recentSpeedDesc: 'Show the average output speed of the latest {n} completed requests in Time and speed.',
   recentTtft: 'Recent average TTFT',
   requestDetails: 'Recent request details',
   requestDetailsDesc: 'Add a recent average TTFT row and a details entry to the official time dialog; nothing is injected while off.',
@@ -1305,10 +1304,9 @@ const MESSAGES_EN = {
   pricingRuleCount: '{n} rules',
   pricingNotConfigured: 'Not configured',
   replaceSpeed: 'Replace default speed',
-  replaceSpeedDesc: 'Show recent speed in the time pill. Use an estimate when no stream qualifies, or average request time when speed cannot be estimated.',
-  replaceSpeedReading: 'Stream {speed}',
-  replaceSpeedFallback: 'Est. {speed}',
-  replaceSpeedElapsed: 'Avg time {duration}',
+  replaceSpeedDesc: 'Replace the average output speed on the official time pill with the recent output speed; off keeps the official reading.',
+  replaceSpeedReading: 'Recent {speed}',
+  replaceSpeedUnavailable: 'Recent speed —',
   requestSpeedCoverage: '{valid}/{total} measurable',
   requestSpeedFallbackCoverage: '{count} estimated samples',
   requestSpeedUnreliable: 'This estimate may differ substantially from the actual speed. Reason: {reason}.',
@@ -2995,8 +2993,8 @@ function requestTotalTokens(row) {
   return REQUEST_TOKEN_KEYS.reduce((sum, key) => sum + toFiniteNumber(usage[key]), 0)
 }
 
-function requestSpeedText(value, estimated = false) {
-  return Number.isFinite(value) ? `${estimated ? '≈' : ''}${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER
+function requestSpeedText(value) {
+  return Number.isFinite(value) ? `${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER
 }
 
 function requestSpeedPair(row) {
@@ -3012,7 +3010,7 @@ function requestSpeedPair(row) {
 function requestSpeedReading(row, t) {
   const pair = requestSpeedPair(row)
   if (pair === null) return { text: COST_PLACEHOLDER, hint: null }
-  const text = requestSpeedText(pair.tokens / (pair.ms / MS_PER_SECOND), true)
+  const text = requestSpeedText(pair.tokens / (pair.ms / MS_PER_SECOND))
   if (pair.trusted) return { text, hint: null }
   const reason = t(`requestSpeed.${row.streamSampleReason ?? 'timing'}`)
   const hint = t('requestSpeedUnreliable', { reason })
@@ -5749,7 +5747,7 @@ ${HUD_CSS}
             h('span', { className: 'ud-request-metric-value' }, requestDurationText(summary.ttftMs, t))),
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestSpeed')),
-            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed, true)),
+            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed)),
             h('span', { className: 'ud-request-metric-label' }, requestSpeedCoverage(t, summary.speedSampleCount, summary.speedFallbackCount, summary.count))),
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestMeanTokens')),
@@ -6116,12 +6114,10 @@ ${HUD_CSS}
       const speedWanted = prefs.recentSpeed && (speedTarget !== null || prefs.replaceSpeed)
       const recent = speedWanted && recentRows ? summarizeRequestSpeed(recentRows) : null
       const recentSpeed = recent?.speed ?? null
-      const recentSpeedReading = requestSpeedText(recentSpeed, true)
-      const recentElapsed = recent?.averageElapsedMs ?? null
-      const speedCoverage = recent ? requestSpeedCoverage(t, recent.sampleCount, recent.fallbackCount, recentRows.length) : null
-      let replacementSpeedText = COST_PLACEHOLDER
-      if (recentSpeed !== null) replacementSpeedText = t(recent.fallbackCount > 0 ? 'replaceSpeedFallback' : 'replaceSpeedReading', { speed: recentSpeedReading })
-      else if (recentElapsed !== null) replacementSpeedText = t('replaceSpeedElapsed', { duration: formatDuration(recentElapsed, t) })
+      const recentSpeedReading = requestSpeedText(recentSpeed)
+      const replacementSpeedText = recentSpeed === null
+        ? t('replaceSpeedUnavailable')
+        : t('replaceSpeedReading', { speed: recentSpeedReading })
       useSpeedCapsulePatch(speedAnchorRef, prefs.recentSpeed && prefs.replaceSpeed ? replacementSpeedText : null)
       useLayoutEffect(() => {
         const element = costRef.current
@@ -6154,14 +6150,7 @@ ${HUD_CSS}
       const speedDetails = prefs.recentSpeed && speedTarget && createPortal
         ? createPortal([
             h('dt', { key: 'speedLabel', 'data-ud-speed-detail': 'recentSpeed' }, t('recentSpeed')),
-            h('dd', { key: 'speedValue', 'data-ud-speed-detail': 'recentSpeed' },
-              speedCoverage ? `${recentSpeedReading} · ${speedCoverage}` : recentSpeedReading),
-            ...(recentElapsed === null ? [] : [
-              h('dt', { key: 'elapsedLabel', 'data-ud-speed-detail': 'elapsed' }, t('requestAverageElapsed')),
-              h('dd', { key: 'elapsedValue', 'data-ud-speed-detail': 'elapsed' }, formatDuration(recentElapsed, t)),
-              h('dt', { key: 'throughputLabel', 'data-ud-speed-detail': 'throughput' }, t('requestThroughput')),
-              h('dd', { key: 'throughputValue', 'data-ud-speed-detail': 'throughput' }, requestSpeedText(recent.throughput)),
-            ]),
+            h('dd', { key: 'speedValue', 'data-ud-speed-detail': 'recentSpeed' }, recentSpeedReading),
           ], speedTarget)
         : null
       return h(React.Fragment, null,
