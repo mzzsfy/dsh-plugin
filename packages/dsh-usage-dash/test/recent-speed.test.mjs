@@ -172,10 +172,14 @@ test('Given 官方在读数行之后追加了新行 When 归位 Then 读数行�
   const list = speedListFixture()
   const dt = list.append('dt', true)
   const dd = list.append('dd', true)
+  const elapsedDt = list.append('dt', true)
+  const elapsedDd = list.append('dd', true)
+  const throughputDt = list.append('dt', true)
+  const throughputDd = list.append('dd', true)
   const officialDt = list.append('dt', false)
   const officialDd = list.append('dd', false)
   assert.equal(keepSpeedRowLast(list.root), true)
-  assert.deepEqual(list.order(), [officialDt, officialDd, dt, dd])
+  assert.deepEqual(list.order(), [officialDt, officialDd, dt, dd, elapsedDt, elapsedDd, throughputDt, throughputDd])
   assert.equal(keepSpeedRowLast(list.root), false)
   assert.equal(keepSpeedRowLast(null), false)
 })
@@ -204,11 +208,6 @@ function speedListFixture() {
   const children = []
   const root = {
     children,
-    get lastElementChild() { return children[children.length - 1] ?? null },
-    querySelector(selector) {
-      const tag = selector.startsWith('dt') ? 'dt' : 'dd'
-      return children.find((node) => node.tag === tag && node.marked) ?? null
-    },
     append(...nodes) {
       for (const node of nodes) {
         const from = children.indexOf(node)
@@ -218,7 +217,7 @@ function speedListFixture() {
     },
   }
   const append = (tag, marked) => {
-    const node = { tag, marked, get nextElementSibling() { const index = children.indexOf(node); return children[index + 1] ?? null } }
+    const node = { tag, marked, hasAttribute: (name) => marked && name === 'data-ud-speed-detail' }
     children.push(node)
     return node
   }

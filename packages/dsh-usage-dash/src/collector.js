@@ -120,10 +120,11 @@ function isTokenDelta(chunk) {
 function runFirstTokenTime(run) {
   if (run.type === 'tool-call-chunks' && run.name !== undefined) return run.time0
   const fragments = run.type === 'tool-call-chunks' ? run.args : run.texts
+  if (!Array.isArray(fragments)) return undefined
   let time = run.time0
   for (let index = 0; index < fragments.length; index += 1) {
     if (index > 0) {
-      const gap = run.dt[index - 1]
+      const gap = run.dt?.[index - 1]
       // 差分短缺属存储形态损坏,按无首 token 处理,保留后续报告锁定机会
       if (typeof gap !== 'number') return undefined
       time += gap

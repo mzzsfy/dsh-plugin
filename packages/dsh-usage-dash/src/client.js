@@ -911,11 +911,19 @@ const MESSAGES_ZH = {
   pricingRuleCount: '{n} 条规则',
   pricingNotConfigured: '未配置',
   replaceSpeed: '替换默认速度',
-  replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
-  replaceSpeedReading: '最近{speed}',
-  replaceSpeedUnavailable: '最近速度 —',
+  replaceSpeedDesc: '在用时胶囊显示最近流式速度，缺少样本时显示平均用时。',
+  replaceSpeedReading: '流式 {speed}',
+  replaceSpeedElapsed: '平均用时 {duration}',
   requestSpeedCoverage: '{valid}/{total} 条可测速',
-  requestSpeedInsufficient: '流式样本不足',
+  requestAverageElapsed: '平均用时',
+  requestThroughput: '全程吞吐',
+  requestTotalElapsed: '全程用时',
+  requestStreamSpan: '首末输出间隔',
+  'requestSpeed.retry': '发生重试',
+  'requestSpeed.usage': '缺少输出用量',
+  'requestSpeed.small': '输出量太少',
+  'requestSpeed.timing': '缺少有效分块时间',
+  'requestSpeed.concentrated': '输出集中到达',
   tokenDetail: '会话 Token 明细',
   tokenDetailDesc: '在官方 Token 用量弹窗末尾追加含缓存输入合计；存在缓存写入时追加未命中合计。',
   costDisplay: '费用显示',
@@ -1293,11 +1301,19 @@ const MESSAGES_EN = {
   pricingRuleCount: '{n} rules',
   pricingNotConfigured: 'Not configured',
   replaceSpeed: 'Replace default speed',
-  replaceSpeedDesc: 'Replace the average output speed on the official time pill with the recent output speed; off keeps the official reading.',
-  replaceSpeedReading: 'Recent {speed}',
-  replaceSpeedUnavailable: 'Recent speed —',
+  replaceSpeedDesc: 'Show recent streaming speed in the time pill, or average request time when no stream qualifies.',
+  replaceSpeedReading: 'Stream {speed}',
+  replaceSpeedElapsed: 'Avg time {duration}',
   requestSpeedCoverage: '{valid}/{total} measurable',
-  requestSpeedInsufficient: 'Insufficient streaming samples',
+  requestAverageElapsed: 'Avg time',
+  requestThroughput: 'End-to-end rate',
+  requestTotalElapsed: 'Total request time',
+  requestStreamSpan: 'First to last output',
+  'requestSpeed.retry': 'Request retried',
+  'requestSpeed.usage': 'Output usage unavailable',
+  'requestSpeed.small': 'Too few output tokens',
+  'requestSpeed.timing': 'Output timestamps unavailable',
+  'requestSpeed.concentrated': 'Output arrived in bursts',
   tokenDetail: 'Session token detail',
   tokenDetailDesc: 'Append total input including cache to the official Token usage dialog; add total cache misses when cache writes exist.',
   costDisplay: 'Cost display',
@@ -2206,7 +2222,7 @@ const RECENT_SPEED_STEPS = 10
 const SPEED_DIALOG_STAT = 'activity'
 const SPEED_DIALOG_SELECTOR = '[data-session-stats-details]'
 // 读数行自述标记:portal 落在宿主明细里,靠属性把自家 dt/dd 与官方行区分并归位
-const SPEED_ROW_ATTRIBUTE = 'data-ud-speed-detail="recentSpeed"'
+const SPEED_ROW_ATTRIBUTE = 'data-ud-speed-detail'
 const TEXT_NODE = 3
 // 会话投影键:宿主按会话推送,wire 只带加权读数与窗口步数
 const RECENT_REQUESTS_PROJECTION = 'usageDashRecentRequests'
@@ -2329,12 +2345,10 @@ function observeActivityStatDialog(anchor, document, Observer, onTarget) {
 
 // 读数行归位:官方弹窗后续追加行会排在 portal 节点之后,这里把读数行搬回明细末尾
 function keepSpeedRowLast(list) {
-  if (!list || typeof list.querySelector !== 'function') return false
-  const dt = list.querySelector(`dt[${SPEED_ROW_ATTRIBUTE}]`)
-  const dd = list.querySelector(`dd[${SPEED_ROW_ATTRIBUTE}]`)
-  if (!dt || !dd || dt.nextElementSibling !== dd) return false
-  if (list.lastElementChild === dd) return false
-  list.append(dt, dd)
+  const children = childListOf(list)
+  const metrics = children.filter((node) => node.hasAttribute(SPEED_ROW_ATTRIBUTE))
+  if (metrics.length === 0 || metrics.every((node, index) => node === children[children.length - metrics.length + index])) return false
+  list.append(...metrics)
   return true
 }
 
@@ -2973,31 +2987,48 @@ function requestTotalTokens(row) {
   return REQUEST_TOKEN_KEYS.reduce((sum, key) => sum + toFiniteNumber(usage[key]), 0)
 }
 
-function requestSpeedText(value) {
-  return Number.isFinite(value) ? `${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER
+function requestSpeedText(value, estimated = false) {
+  return Number.isFinite(value) ? `${estimated ? '≈' : ''}${formatTokensPerSecond(value)} tok/s` : COST_PLACEHOLDER
 }
 
 function hasRequestSpeedSample(row) {
-  const tokens = row?.usage?.outputTokens
-  return Number.isFinite(tokens) && tokens > 0 && Number.isFinite(row.speedDurationMs) && row.speedDurationMs > 0
+  const tokens = row?.streamOutputTokens
+  return Number.isFinite(tokens) && tokens > 0 && Number.isFinite(row.streamSpanMs) && row.streamSpanMs > 0
 }
 
 function requestDecodeSpeed(row) {
   if (!hasRequestSpeedSample(row)) return null
-  return row.usage.outputTokens / (row.speedDurationMs / MS_PER_SECOND)
+  return row.streamOutputTokens / (row.streamSpanMs / MS_PER_SECOND)
 }
 
 function summarizeRequestSpeed(rows) {
   let sampleCount = 0
-  let outputTokens = 0
-  let durationMs = 0
+  let streamTokens = 0
+  let streamMs = 0
+  let elapsedCount = 0
+  let elapsedMs = 0
+  let throughputTokens = 0
+  let throughputMs = 0
   for (const row of rows) {
-    if (!hasRequestSpeedSample(row)) continue
-    sampleCount += 1
-    outputTokens += row.usage.outputTokens
-    durationMs += row.speedDurationMs
+    if (hasRequestSpeedSample(row)) {
+      sampleCount += 1
+      streamTokens += row.streamOutputTokens
+      streamMs += row.streamSpanMs
+    }
+    if (!Number.isFinite(row?.elapsedMs) || row.elapsedMs <= 0) continue
+    elapsedCount += 1
+    elapsedMs += row.elapsedMs
+    if (Number.isFinite(row.reportedOutputTokens) && row.reportedOutputTokens >= 0) {
+      throughputTokens += row.reportedOutputTokens
+      throughputMs += row.elapsedMs
+    }
   }
-  return { speed: sampleCount > 0 ? outputTokens / (durationMs / MS_PER_SECOND) : null, sampleCount }
+  return {
+    speed: sampleCount > 0 ? streamTokens / (streamMs / MS_PER_SECOND) : null,
+    sampleCount,
+    averageElapsedMs: elapsedCount > 0 ? elapsedMs / elapsedCount : null,
+    throughput: throughputMs > 0 ? throughputTokens / (throughputMs / MS_PER_SECOND) : null,
+  }
 }
 
 function requestCostOf(row, rules) {
@@ -3065,6 +3096,8 @@ function summarizeRequests(rows, rules) {
     ttftMs: ttftCount > 0 ? ttftTotal / ttftCount : null,
     speed: requestSpeed.speed,
     speedSampleCount: requestSpeed.sampleCount,
+    averageElapsedMs: requestSpeed.averageElapsedMs,
+    throughput: requestSpeed.throughput,
     outputTokens: outputCount > 0 ? outputTokens / outputCount : null,
     totalTokens: tokenCount > 0 ? tokenTotal / tokenCount : null,
     cost: pricedCount > 0 ? costTotal / pricedCount : null,
@@ -5588,7 +5621,7 @@ ${HUD_CSS}
             h('span', { className: 'ud-request-dot', 'aria-hidden': true }), t('requestCompleted'))),
           h('td', { className: 'ud-request-model', title: row.model ?? '' }, formatRequestRowModel(row.model)),
           h('td', { className: 'ud-request-number' }, requestDurationText(row.ttftMs, t)),
-          h('td', { className: 'ud-request-number' }, requestSpeedText(requestDecodeSpeed(row))),
+          h('td', { className: 'ud-request-number' }, requestSpeedText(requestDecodeSpeed(row), true)),
           h('td', { className: 'ud-request-number' }, usage ? requestTokenText(usage.outputTokens) : COST_PLACEHOLDER),
           h('td', { className: 'ud-request-number' }, requestTokenText(requestTotalTokens(row))),
           h('td', { className: 'ud-request-price' }, cost ? requestCostText(cost.total, currency) : COST_PLACEHOLDER)))
@@ -5622,7 +5655,9 @@ ${HUD_CSS}
                     requestDetailLine(t('requestCompletedAt'), formatClock(row.completedAt)),
                     requestDetailLine(t('requestFirstDelay'), requestDurationText(row.ttftMs, t)),
                     requestDetailLine(t('requestDecode'), requestDurationText(row.decodeMs, t)),
-                    ...(hasRequestSpeedSample(row) ? [] : [requestDetailLine(t('requestSpeed'), t('requestSpeedInsufficient'))]),
+                    requestDetailLine(t('requestTotalElapsed'), requestDurationText(row.elapsedMs, t)),
+                    requestDetailLine(t('requestStreamSpan'), requestDurationText(row.streamSpanMs, t)),
+                    ...(hasRequestSpeedSample(row) ? [] : [requestDetailLine(t('requestSpeed'), t(`requestSpeed.${row.streamSampleReason ?? 'timing'}`))]),
                   ], 'timing'),
                   requestDetailSection(t('requestCost'), priced ? [
                     requestDetailLine(t('requestCostInput'), requestCostText(bucketCostOf(cost.price, 'input', usage?.uncachedInputTokens), currency)),
@@ -5660,11 +5695,17 @@ ${HUD_CSS}
           }, h(Icon, { paths: ICONS.close }))),
         h('div', { className: 'ud-request-summary' },
           h('div', { className: 'ud-request-metric' },
+            h('span', { className: 'ud-request-metric-label' }, t('requestAverageElapsed')),
+            h('span', { className: 'ud-request-metric-value' }, requestDurationText(summary.averageElapsedMs, t))),
+          h('div', { className: 'ud-request-metric' },
+            h('span', { className: 'ud-request-metric-label' }, t('requestThroughput')),
+            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.throughput))),
+          h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestFirstToken')),
             h('span', { className: 'ud-request-metric-value' }, requestDurationText(summary.ttftMs, t))),
           h('div', { className: 'ud-request-metric' },
             h('span', { className: 'ud-request-metric-label' }, t('requestSpeed')),
-            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed)),
+            h('span', { className: 'ud-request-metric-value' }, requestSpeedText(summary.speed, true)),
             h('span', { className: 'ud-request-metric-label' }, t('requestSpeedCoverage', {
               valid: summary.speedSampleCount, total: summary.count,
             }))),
@@ -6033,11 +6074,12 @@ ${HUD_CSS}
       const speedWanted = prefs.recentSpeed && (speedTarget !== null || prefs.replaceSpeed)
       const recent = speedWanted && recentRows ? summarizeRequestSpeed(recentRows) : null
       const recentSpeed = recent?.speed ?? null
-      const recentSpeedReading = requestSpeedText(recentSpeed)
+      const recentSpeedReading = requestSpeedText(recentSpeed, true)
+      const recentElapsed = recent?.averageElapsedMs ?? null
       const speedCoverage = recent ? t('requestSpeedCoverage', { valid: recent.sampleCount, total: recentRows.length }) : null
-      const replacementSpeedText = recentSpeed === null
-        ? t('replaceSpeedUnavailable')
-        : t('replaceSpeedReading', { speed: recentSpeedReading })
+      let replacementSpeedText = COST_PLACEHOLDER
+      if (recentSpeed !== null) replacementSpeedText = t('replaceSpeedReading', { speed: recentSpeedReading })
+      else if (recentElapsed !== null) replacementSpeedText = t('replaceSpeedElapsed', { duration: formatDuration(recentElapsed, t) })
       useSpeedCapsulePatch(speedAnchorRef, prefs.recentSpeed && prefs.replaceSpeed ? replacementSpeedText : null)
       useLayoutEffect(() => {
         const element = costRef.current
@@ -6072,6 +6114,12 @@ ${HUD_CSS}
             h('dt', { key: 'speedLabel', 'data-ud-speed-detail': 'recentSpeed' }, t('recentSpeed')),
             h('dd', { key: 'speedValue', 'data-ud-speed-detail': 'recentSpeed' },
               speedCoverage ? `${recentSpeedReading} · ${speedCoverage}` : recentSpeedReading),
+            ...(recentElapsed === null ? [] : [
+              h('dt', { key: 'elapsedLabel', 'data-ud-speed-detail': 'elapsed' }, t('requestAverageElapsed')),
+              h('dd', { key: 'elapsedValue', 'data-ud-speed-detail': 'elapsed' }, formatDuration(recentElapsed, t)),
+              h('dt', { key: 'throughputLabel', 'data-ud-speed-detail': 'throughput' }, t('requestThroughput')),
+              h('dd', { key: 'throughputValue', 'data-ud-speed-detail': 'throughput' }, requestSpeedText(recent.throughput)),
+            ]),
           ], speedTarget)
         : null
       return h(React.Fragment, null,

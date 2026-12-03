@@ -56,42 +56,84 @@ const completed = (stream, extra = {}, preceding = []) => definition.wire.view(r
   message(5000, 0, 0, { stream, usage: usage({ outputTokens: 300 }), ...extra }),
 ])).rows[0]
 
-for (const [name, records, expected] of [
-  ['持续流式', [textRun(2000, [2900])], 3000],
-  ['间隔恰好到下限', [textRun(2000, [500])], 3000],
-  ['低于下限且结算较晚', [textRun(2000, [499])], null],
-  ['单块且结算较晚', [textRun(2000, [], ['whole response'])], null],
-  ['多块集中交付', [textRun(4850, [50])], null],
-  ['多个增量同毫秒到达', [textRun(2000, [0])], null],
-  ['空尾块和 usage/finish 不算输出', [textRun(2000, [2900], ['a', '']), chunk(4900, { type: 'usage' }), chunk(4950, { type: 'finish' })], null],
-  ['工具名不是参数增量', [{ type: 'tool-call-chunks', time0: 1500, name: 'tool', dt: [500], args: ['', '{}'] }], null],
-  ['仅推理流', [{ type: 'reasoning-chunks', time0: 2000, dt: [500], texts: ['a', 'b'] }], 3000],
-  ['仅实际工具参数流', [{ type: 'tool-call-chunks', time0: 2000, name: 'tool', dt: [500], args: ['{', '}'] }], 3000],
-  ['文本、推理与实际工具参数都可采样', [
-    { type: 'tool-call-chunks', time0: 1500, name: 'tool', dt: [500], args: ['', '{'] },
-    { type: 'reasoning-chunks', time0: 2500, dt: [], texts: ['reason'] },
-    chunk(2600, { type: 'text-delta', text: 'result' }),
-  ], 3000],
-  ['时戳缺失', [textRun(2000, [])], null],
-  ['时戳倒退', [textRun(2000, [-1]), textRun(2900, [], ['c'])], null],
-  ['时戳落在结算之后', [textRun(2000, [3500])], null],
-]) {
-  test(`Given ${name} When 消费完成事件 Then 投影只发布可测速的分母`, () => {
-    const row = completed(records)
-    assert.equal(row.speedDurationMs, expected)
-    assert.equal(row.usage.outputTokens, 300)
+function uniformRun(span) {
+  const times = Array.from({ length: 20 }, (_, index) => Math.round(index * span / 19))
+  return textRun(2000, times.slice(1).map((time, index) => time - times[index]), times.map(() => 'abcdefghij'))
+}
+
+for (const span of [150, 500]) {
+  test(`200 token 在 ${span}ms 均匀到达，使用首末跨度并扣除首批`, () => {
+    const row = completed([uniformRun(span)], { usage: usage({ outputTokens: 200 }) })
+    assert.equal(row.streamSpanMs, span)
+    assert.equal(row.streamSampleReason, null)
+    assert.equal(row.streamOutputTokens, 190)
+    assert.equal(row.elapsedMs, 4000)
+    assert.equal(row.ttftMs, 1000)
+    assert.equal(row.usage.outputTokens, 200)
   })
 }
 
-for (const [name, extra, preceding] of [
-  ['重试', {}, [ev('llm/retry-started', 1500, { turn: 0, step: 0 })]],
-  ['无有效输出用量', { usage: usage({ outputTokens: undefined }) }, []],
-  ['零输出用量', { usage: usage({ outputTokens: 0 }) }, []],
+for (const [name, records, reason, span] of [
+  ['两个大批间隔 500ms', [textRun(2000, [500])], 'concentrated', 500],
+  ['首批 190 后补两批各 5', [textRun(2000, [250, 250], ['a'.repeat(190), 'bbbbb', 'ccccc'])], 'concentrated', 500],
+  ['单块且结算较晚', [textRun(2000, [], ['whole response'])], 'concentrated', 0],
+  ['同毫秒到达', [textRun(2000, [0])], 'concentrated', 0],
+  ['元数据及空尾块没有内容量', [textRun(2000, [2900], ['a', '']), chunk(4900, { type: 'usage' }), chunk(4950, { type: 'finish' })], 'concentrated', 0],
+  ['工具名不贡献内容量', [{ type: 'tool-call-chunks', time0: 1500, name: 'tool', dt: [500], args: ['', '{}'] }], 'concentrated', 0],
+  ['时戳缺失', [textRun(2000, [])], 'timing', null],
+  ['时戳倒退', [textRun(2000, [-1])], 'timing', null],
+  ['时戳落在结算之后', [textRun(2000, [3500])], 'timing', null],
+  ['没有流记录', [], 'timing', null],
+  ['紧凑流缺正文数组', [{ type: 'text-chunks', time0: 2000, dt: [] }], 'timing', null],
 ]) {
-  test(`Given ${name} When 请求结算 Then 详情保留但没有速度样本`, () => {
-    const row = completed([textRun(2000, [2900])], extra, preceding)
-    assert.equal(row.decodeMs, 3000)
-    assert.equal(row.speedDurationMs, null)
+  test(`${name}时保留全程用量并标记流速排除原因`, () => {
+    const row = completed(records)
+    assert.equal(row.streamSpanMs, span)
+    assert.equal(row.streamSampleReason, reason)
+    assert.equal(row.streamOutputTokens, null)
+    assert.equal(row.reportedOutputTokens, 300)
+  })
+}
+
+for (const [type, field] of [['reasoning-chunks', 'texts'], ['tool-call-chunks', 'args']]) {
+  test(`仅 ${type} 持续输出也可测速`, () => {
+    const { time0, dt, texts } = uniformRun(150)
+    const row = completed([{ type, time0, dt, [field]: texts }])
+    assert.equal(row.streamSpanMs, 150)
+    assert.equal(row.streamOutputTokens, 285)
+  })
+}
+
+for (const [volumes, reason] of [
+  [[60, 10, 0, 15, 15], null],
+  [[61, 10, 0, 15, 14], 'concentrated'],
+  [[60, 9, 1, 15, 15], 'concentrated'],
+]) {
+  test(`四段内容边界 ${volumes.join('/')} 对应 ${reason ?? '合格'}`, () => {
+    const row = completed([textRun(2000, [25, 25, 25, 25], volumes.map((size) => 'x'.repeat(size)))])
+    assert.equal(row.streamSampleReason, reason)
+    assert.equal(row.streamSpanMs, 100)
+    assert.equal(row.streamOutputTokens, reason === null ? 120 : null)
+  })
+}
+
+test('同毫秒的三种输出一并从测速分子扣除', () => {
+  const row = completed([
+    textRun(2000, [], ['😀']),
+    chunk(2000, { type: 'reasoning-delta', text: 'b' }),
+    chunk(2000, { type: 'tool-call-delta', argumentsDelta: 'c' }),
+    textRun(2125, [125, 125, 125], ['dddd', 'eeee', 'ffff', 'gggg']),
+  ])
+  assert.equal(row.streamSpanMs, 500)
+  assert.equal(row.streamOutputTokens, 240)
+})
+
+for (const [raw, reported, reason] of [[undefined, null, 'usage'], [0, 0, 'small'], [31, 31, 'small'], [32, 32, null]]) {
+  test(`输出上报 ${raw} 时独立判断全程用量与流速`, () => {
+    const row = completed([uniformRun(500)], { usage: usage({ outputTokens: raw }) })
+    assert.equal(row.reportedOutputTokens, reported)
+    assert.equal(row.streamSampleReason, reason)
+    assert.equal(row.elapsedMs, 4000)
   })
 }
 
@@ -132,9 +174,23 @@ for (const markers of [[], [ev('llm/retry-started', 2500, { turn: 0, step: 0 })]
     const row = completed([textRun(3000, [1500])], {}, [attempt(2000, 0, 0, 1500), ...markers])
     assert.equal(row.attempts, 2)
     assert.equal(row.firstTokenTime, 1500)
-    assert.equal(row.speedDurationMs, null)
+    assert.equal(row.streamOutputTokens, null)
+    assert.equal(row.streamSampleReason, 'retry')
+    assert.equal(row.reportedOutputTokens, 300)
   })
 }
+
+test('首字落在合法请求区间之外时，不计入平均首字', () => {
+  const early = completed([stream(900)[0]])
+  const late = completed([stream(5500)[0]])
+  const endBeforeStart = run([start(1000), message(900, 0, 0, { stream: stream(1200) })]).rows[0]
+  for (const row of [early, late, endBeforeStart]) {
+    assert.equal(row.ttftMs, null)
+    assert.equal(row.decodeMs, null)
+  }
+  assert.equal(early.elapsedMs, 4000)
+  assert.equal(endBeforeStart.elapsedMs, null)
+})
 
 test('Given 首 token 缺席 When 完成 Then 行仍保留 token,TTFT 与 decode 为空', () => {
   const state = run([start(), message(5000, 0, 0)])

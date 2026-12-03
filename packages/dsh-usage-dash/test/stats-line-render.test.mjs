@@ -7,7 +7,7 @@ const usage = { uncachedInputTokens: 1000, cacheReadTokens: 4000, cacheWriteToke
 const on = { cachePrecision: true, tokenDetail: true, costDisplay: true, recentSpeed: true }
 const rules = [{ model: 'p/m', currency: '¥', price: { input: 2, cacheRead: 0, cacheWrite: 0, output: 0 }, conditions: [] }]
 const modelUsage = { hours: [{ time: new Date(2026, 2, 15, 10, 0).getTime(), model: 'p/m', ...usage }] }
-const streamedRequest = (outputTokens, speedDurationMs) => ({ rows: [{ usage: { outputTokens }, speedDurationMs }] })
+const streamedRequest = (streamOutputTokens, streamSpanMs) => ({ rows: [{ streamOutputTokens, streamSpanMs }] })
 // 遗留节点用于验证投影不可用时没有速度回退。
 const stepNode = (outputTokens, decodeMs) => ({
   kind: 'assistant',
@@ -160,13 +160,13 @@ test('Given 有缓存写入 When 渲染 Then 追加合计未命中量且两开�
 
 test('Given 窗口内有可解码步骤 When 打开用时与速度弹窗 Then 追加最近输出速度行', () => {
   const tree = render({ speedTarget: {}, target: null, recentSpeed: { rows: [
-    { usage: { outputTokens: 500 }, speedDurationMs: 2000 },
-    { usage: { outputTokens: 300 }, speedDurationMs: 1000 },
+    { streamOutputTokens: 500, streamSpanMs: 2000 },
+    { streamOutputTokens: 300, streamSpanMs: 1000 },
   ] } })
   const portals = nodes(tree).filter((n) => n.type === 'portal')
   assert.equal(portals.length, 1)
   // 800 tok / 3s,一位小数以上取整
-  assert.match(text(portals[0]), /最近输出速度267 tok\/s/)
+  assert.match(text(portals[0]), /最近输出速度≈267 tok\/s/)
   assert.equal(portals[0].children.filter((n) => n.type === 'dt').length, 1)
   assert.equal(portals[0].children.filter((n) => n.type === 'dd').length, 1)
 })
@@ -175,7 +175,7 @@ test('Given 只有最近输出速度开关开着 When 渲染 Then 弹窗出现�
   const tree = render({ speedTarget: {}, prefs: { cachePrecision: false, tokenDetail: false, costDisplay: false, recentSpeed: true }, recentSpeed: streamedRequest(500, 2000) })
   assert.equal(inlineText(tree), '')
   assert.equal(nodes(tree).filter((n) => n.type === 'portal').length, 1)
-  assert.match(text(tree), /最近输出速度250 tok\/s/)
+  assert.match(text(tree), /最近输出速度≈250 tok\/s/)
 })
 
 test('Given 开关关闭、窗口无可用步骤或弹窗未打开 When 渲染 Then 不追加该行', () => {
@@ -188,16 +188,16 @@ test('Given 开关关闭、窗口无可用步骤或弹窗未打开 When 渲染 T
 
 test('Given 英文环境 When 渲染最近输出速度 Then 文案随语言切换', () => {
   const tree = render({ speedTarget: {}, lang: 'en', recentSpeed: streamedRequest(500, 2000) })
-  assert.match(text(tree), /Recent output speed250 tok\/s/)
+  assert.match(text(tree), /Recent output speed≈250 tok\/s/)
 })
 
 test('Given 替换默认速度开关 When 渲染 Then 只在启用时接管胶囊，有样本读数或显示占位', () => {
   const onCapture = {}
   render({ capture: onCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, recentSpeed: streamedRequest(500, 2000) })
-  assert.equal(onCapture.text, '最近250 tok/s')
+  assert.equal(onCapture.text, '流式 ≈250 tok/s')
   const enCapture = {}
   render({ capture: enCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, recentSpeed: streamedRequest(500, 2000), lang: 'en' })
-  assert.equal(enCapture.text, 'Recent 250 tok/s')
+  assert.equal(enCapture.text, 'Stream ≈250 tok/s')
   const offCapture = {}
   render({ capture: offCapture, prefs: { ...on, replaceSpeed: false }, speedTarget: {}, recentSpeed: streamedRequest(500, 2000) })
   assert.equal(offCapture.text, null)
@@ -206,7 +206,7 @@ test('Given 替换默认速度开关 When 渲染 Then 只在启用时接管胶�
   assert.equal(statsOffCapture.text, null)
   const emptyCapture = {}
   render({ capture: emptyCapture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, nodes: [] })
-  assert.equal(emptyCapture.text, '最近速度 —')
+  assert.equal(emptyCapture.text, '—')
 })
 
 test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关不渲染且父关一并复位', () => {
@@ -217,15 +217,24 @@ test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关�
 
 test('Given 明细窗口混有集中交付 When 查看最近速度 Then 正常流决定均速且提示覆盖率', () => {
   const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [
-    { usage: { outputTokens: 300 }, speedDurationMs: 3000 },
-    { usage: { outputTokens: 300 }, speedDurationMs: null },
+    { streamOutputTokens: 300, streamSpanMs: 3000 },
+    { streamOutputTokens: 300, streamSpanMs: null },
   ] } })
-  assert.match(text(tree), /最近输出速度100 tok\/s · 1\/2 条可测速/)
+  assert.match(text(tree), /最近输出速度≈100 tok\/s · 1\/2 条可测速/)
 })
 
 test('Given 只有集中交付 When 查看最近速度 Then 显示占位和零覆盖率', () => {
-  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [{ usage: { outputTokens: 300 }, speedDurationMs: null }] } })
+  const tree = render({ speedTarget: {}, target: null, nodes: [stepNode(500, 2000)], recentSpeed: { rows: [{ streamOutputTokens: 300, streamSpanMs: null }] } })
   assert.match(text(tree), /最近输出速度— · 0\/1 条可测速/)
+})
+
+test('没有合格流速时胶囊显示平均用时，弹窗仍显示全程吞吐', () => {
+  const capture = {}
+  const tree = render({ capture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, target: null,
+    recentSpeed: { rows: [{ elapsedMs: 2000, reportedOutputTokens: 200, streamOutputTokens: null }] } })
+  assert.equal(capture.text, '平均用时 2秒')
+  assert.match(text(tree), /全程吞吐100 tok\/s/)
+  assert.match(text(tree), /0\/1 条可测速/)
 })
 
 test('Given 投影尚未就绪 When 查看最近速度 Then 不使用宿主节点估算', () => {

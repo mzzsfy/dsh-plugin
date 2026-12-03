@@ -7,7 +7,11 @@ import { z } from 'zod'
 import { assistantStreamFirstTokenTime, refOf } from './collector.js'
 
 export const RECENT_REQUESTS_STEPS = 10
-const MIN_SPEED_STREAM_MS = 1000 / 2
+const MIN_STREAM_OUTPUT_TOKENS = 32
+const STREAM_SEGMENTS = 4
+const MIN_POPULATED_SEGMENTS = 3
+const MIN_SEGMENT_CONTENT_SHARE = 0.1
+const MAX_SEGMENT_CONTENT_SHARE = 0.6
 
 const PACKED_OUTPUT_FIELDS = new Map([
   ['text-chunks', 'texts'], ['reasoning-chunks', 'texts'], ['tool-call-chunks', 'args'],
@@ -48,7 +52,11 @@ const rowSchema = z.object({
   completedAt: z.number().nonnegative(),
   ttftMs: z.number().nonnegative().nullable(),
   decodeMs: z.number().nonnegative().nullable(),
-  speedDurationMs: z.number().positive().nullable(),
+  elapsedMs: z.number().positive().nullable(),
+  reportedOutputTokens: z.number().nonnegative().nullable(),
+  streamSpanMs: z.number().nonnegative().nullable(),
+  streamOutputTokens: z.number().positive().nullable(),
+  streamSampleReason: z.enum(['retry', 'usage', 'small', 'timing', 'concentrated']).nullable(),
   attempts: z.number().int().nonnegative(),
   model: z.string().nullable(),
   usage: bucketSchema.nullable(),
@@ -103,21 +111,21 @@ const appendRow = (rows, row) => {
   return next.length > RECENT_REQUESTS_STEPS ? next.slice(next.length - RECENT_REQUESTS_STEPS) : next
 }
 
-const durationOf = (left, right) => (Number.isFinite(left) && Number.isFinite(right)
-  ? Math.max(0, right - left)
+const durationOf = (left, right) => (Number.isFinite(left) && Number.isFinite(right) && right >= left
+  ? right - left
   : null)
 
-// 直接读取紧凑流的时间差分，避免展开完整分块。
-function speedDurationOf(stream, startedAt, completedAt) {
+const timeWithin = (time, start, end) => Number.isFinite(time) && time >= start && time <= end ? time : null
+
+// 只保留每个接收时刻的内容量，避免展开完整分块。
+function outputVolumesOf(stream, startedAt, completedAt) {
   if (!Array.isArray(stream)) return null
-  let first = null
+  const volumes = new Map()
   let last = startedAt
   const observe = (fragment, time) => {
-    if (!Number.isSafeInteger(time) || time < last || time > completedAt) return false
-    if (typeof fragment === 'string' && fragment.length > 0) {
-      first ??= time
-      last = time
-    }
+    if (!Number.isSafeInteger(time) || time < last || time > completedAt || typeof fragment !== 'string') return false
+    last = time
+    if (fragment.length > 0) volumes.set(time, (volumes.get(time) ?? 0) + fragment.length)
     return true
   }
   for (const record of stream) {
@@ -141,7 +149,40 @@ function speedDurationOf(stream, startedAt, completedAt) {
       if (!observe(fragment, time)) return null
     }
   }
-  return first !== null && last - first >= MIN_SPEED_STREAM_MS ? completedAt - first : null
+  return volumes
+}
+
+function streamSampleOf(stream, startedAt, completedAt, outputTokens, attempts) {
+  const volumes = outputVolumesOf(stream, startedAt, completedAt)
+  const first = volumes?.keys().next().value
+  let last = first
+  let total = 0
+  for (const [time, volume] of volumes ?? []) {
+    last = time
+    total += volume
+  }
+  const streamSpanMs = first === undefined ? null : last - first
+  const rejected = (streamSampleReason) => ({ streamSpanMs, streamOutputTokens: null, streamSampleReason })
+  if (attempts !== 1) return rejected('retry')
+  if (outputTokens === null) return rejected('usage')
+  if (outputTokens < MIN_STREAM_OUTPUT_TOKENS) return rejected('small')
+  if (streamSpanMs === null) return rejected('timing')
+  if (streamSpanMs === 0) return rejected('concentrated')
+
+  const segments = Array(STREAM_SEGMENTS).fill(0)
+  for (const [time, volume] of volumes) {
+    const segment = Math.min(STREAM_SEGMENTS - 1, Math.floor((time - first) * STREAM_SEGMENTS / streamSpanMs))
+    segments[segment] += volume
+  }
+  const populated = segments.filter((volume) => volume >= MIN_SEGMENT_CONTENT_SHARE * total).length
+  if (populated < MIN_POPULATED_SEGMENTS || Math.max(...segments) > MAX_SEGMENT_CONTENT_SHARE * total) {
+    return rejected('concentrated')
+  }
+  return {
+    streamSpanMs,
+    streamOutputTokens: outputTokens * ((total - volumes.get(first)) / total),
+    streamSampleReason: null,
+  }
 }
 
 const applyRecentRequestsEvent = (state, event) => {
@@ -173,7 +214,8 @@ const applyRecentRequestsEvent = (state, event) => {
   }
   if (event.type === 'assistant/attempt') {
     if (!sameStep(state.open, event)) return state
-    const firstTokenTime = state.open.firstTokenTime ?? assistantStreamFirstTokenTime(event.data?.stream) ?? null
+    const firstTokenTime = state.open.firstTokenTime
+      ?? timeWithin(assistantStreamFirstTokenTime(event.data?.stream), state.open.startTime, event.time)
     return { ...state, open: { ...state.open, firstTokenTime, failedAttempts: state.open.failedAttempts + 1 } }
   }
   if (event.type === 'assistant/chunk') {
@@ -191,17 +233,17 @@ const applyRecentRequestsEvent = (state, event) => {
     const open = sameStep(state.open, event) ? state.open : null
     const previous = state.rows.find((item) => item.turn === turn && item.step === step) ?? null
     if (open === null && previous === null) return state
-    const first = open?.firstTokenTime
-      ?? previous?.firstTokenTime
-      ?? assistantStreamFirstTokenTime(event.data?.stream)
-      ?? null
-    const usage = bucketsOf(usageOf(event))
-    const model = refOf(event.data?.message?.source) ?? open?.model ?? previous?.model ?? state.route
     const startedAt = open?.startTime ?? previous?.startedAt
+    const first = timeWithin(open?.firstTokenTime ?? previous?.firstTokenTime, startedAt, event.time)
+      ?? timeWithin(assistantStreamFirstTokenTime(event.data?.stream), startedAt, event.time)
+    const rawUsage = usageOf(event)
+    const usage = bucketsOf(rawUsage)
+    const rawOutputTokens = rawUsage?.outputTokens
+    const reportedOutputTokens = Number.isFinite(rawOutputTokens) && rawOutputTokens >= 0 ? rawOutputTokens : null
+    const model = refOf(event.data?.message?.source) ?? open?.model ?? previous?.model ?? state.route
     const attempts = open ? attemptCount(open) : previous.attempts
-    const speedDurationMs = attempts === 1 && usage?.outputTokens > 0
-      ? speedDurationOf(event.data.stream, startedAt, event.time)
-      : null
+    const elapsedMs = durationOf(startedAt, event.time) || null
+    const streamSample = streamSampleOf(event.data.stream, startedAt, event.time, reportedOutputTokens, attempts)
     const row = {
       turn,
       step,
@@ -210,7 +252,9 @@ const applyRecentRequestsEvent = (state, event) => {
       completedAt: event.time,
       ttftMs: first === null ? null : durationOf(startedAt, first),
       decodeMs: first === null ? null : durationOf(first, event.time),
-      speedDurationMs,
+      elapsedMs,
+      reportedOutputTokens,
+      ...streamSample,
       attempts,
       model,
       usage,
@@ -222,7 +266,7 @@ const applyRecentRequestsEvent = (state, event) => {
 
 export const recentRequestsProjectionDefinition = {
   key: 'usageDashRecentRequests',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema,
   init: () => ({ route: null, open: null, rows: [] }),
   apply: applyRecentRequestsEvent,

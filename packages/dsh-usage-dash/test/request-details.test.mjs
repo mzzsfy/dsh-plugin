@@ -23,7 +23,11 @@ const row = (extra = {}) => ({
   completedAt: 8000,
   ttftMs: 2000,
   decodeMs: 5000,
-  speedDurationMs: 5000,
+  streamSpanMs: 5000,
+  streamOutputTokens: 40,
+  streamSampleReason: null,
+  elapsedMs: 7000,
+  reportedOutputTokens: 40,
   attempts: 1,
   model: 'deepseek/deepseek-chat',
   usage: {
@@ -50,20 +54,32 @@ test('Given 四桶用量 When 求总 token Then 四项相加', () => {
 
 test('Given 输出 token 与 decode 时长 When 求速度 Then 只算生成阶段', () => {
   assert.equal(requestDecodeSpeed(row()), 8)
-  assert.equal(requestDecodeSpeed(row({ speedDurationMs: null })), null)
-  assert.equal(requestDecodeSpeed(row({ usage: null })), null)
+  assert.equal(requestDecodeSpeed(row({ streamOutputTokens: null })), null)
+  assert.equal(requestDecodeSpeed(row({ streamSpanMs: 0 })), null)
+  assert.equal(requestDecodeSpeed(row({ streamOutputTokens: 190, streamSpanMs: 500 })), 380)
 })
 
 test('Given 一个持续流和一个集中流 When 汇总 Then 仅使用可测速配对且输出平均仍统计两条', () => {
-  const burst = row({ decodeMs: 150, speedDurationMs: null, usage: { outputTokens: 500 } })
-  const normal = row({ speedDurationMs: 3000, usage: { outputTokens: 300 } })
+  const burst = row({ decodeMs: 150, streamSpanMs: 150, streamOutputTokens: null, streamSampleReason: 'concentrated', usage: { outputTokens: 500 } })
+  const normal = row({ streamSpanMs: 3000, streamOutputTokens: 300, usage: { outputTokens: 300 } })
   assert.equal(requestDecodeSpeed(burst), null)
   assert.equal(requestDecodeSpeed(normal), 100)
-  assert.equal(requestDecodeSpeed(row({ speedDurationMs: undefined })), null)
+  assert.equal(requestDecodeSpeed(row({ streamSpanMs: undefined })), null)
   const summary = summarizeRequests([normal, burst], [])
   assert.equal(summary.speed, 100)
   assert.equal(summary.speedSampleCount, 1)
   assert.equal(summary.outputTokens, 400)
+})
+
+test('全程吞吐配对显式零输出和成功重试，缺量仅参与平均耗时', () => {
+  const summary = summarizeRequests([
+    row({ elapsedMs: 1000, reportedOutputTokens: 200, attempts: 2, streamOutputTokens: null }),
+    row({ elapsedMs: 3000, reportedOutputTokens: 0 }),
+    row({ elapsedMs: 2000, reportedOutputTokens: null }),
+    row({ elapsedMs: null, reportedOutputTokens: 999 }),
+  ], [])
+  assert.equal(summary.throughput, 50)
+  assert.equal(summary.averageElapsedMs, 2000)
 })
 
 test('Given 命中规则 When 求费用 Then 四桶分别计价且保留命中规则', () => {
@@ -96,13 +112,13 @@ test('请求跨越分时边界时，按开始时刻选择实际费率，分别�
 
 test('Given 两条请求 When 汇总 Then 首字用均值、速度用加权、费用只统计已定价行', () => {
   const summary = summarizeRequests([
-    row({ ttftMs: 1000, decodeMs: 2000, speedDurationMs: 2000, usage: { uncachedInputTokens: 0, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
-    row({ step: 1, ttftMs: 3000, decodeMs: 6000, speedDurationMs: 6000, usage: { uncachedInputTokens: 0, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
-    row({ step: 2, model: null, ttftMs: null, decodeMs: null, speedDurationMs: null, usage: { uncachedInputTokens: 0, outputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ ttftMs: 1000, streamSpanMs: 2000, streamOutputTokens: 90, usage: { uncachedInputTokens: 0, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ step: 1, ttftMs: 3000, streamSpanMs: 6000, streamOutputTokens: 180, usage: { uncachedInputTokens: 0, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+    row({ step: 2, model: null, ttftMs: null, streamSpanMs: null, streamOutputTokens: null, usage: { uncachedInputTokens: 0, outputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
   ], rules)
   assert.equal(summary.count, 3)
   assert.equal(summary.ttftMs, 2000)
-  assert.equal(summary.speed, 300 / 8)
+  assert.equal(summary.speed, 270 / 8)
   assert.equal(summary.totalTokens, (100 + 200 + 900) / 3)
   assert.equal(summary.pricedCount, 2)
   assert.equal(summary.unpricedCount, 1)
