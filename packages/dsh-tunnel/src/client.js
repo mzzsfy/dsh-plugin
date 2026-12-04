@@ -18,6 +18,10 @@ const PORT_LIMIT = 8
 const PATH_PREFIX = '/p/'
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
 const NAME_HAS_LETTER_RE = /[a-z]/
+const IDLE_STOP_MIN = 0
+const IDLE_STOP_MAX = 24 * 60
+const DEFAULT_IDLE_STOP_MINUTES = 10
+const MS_PER_MINUTE = 60 * 1000
 const ENTRY_PATH = 'path'
 const ENTRY_SUBDOMAIN = 'subdomain'
 const ENTRY_LABELS = { path: '路径', subdomain: '子域名' }
@@ -149,6 +153,17 @@ function statsTextOf(stats, now) {
   if (count === 0) return '本次运行暂无访问'
   const last = stats.lastAccessAt === null ? '' : ' · ' + relativeTime(now, stats.lastAccessAt)
   return '本次运行 ' + count + ' 次' + last
+}
+
+// 阈值缺失或非法按默认值展示: 与 host 半区的 fail-safe 一致
+function idleStopMinutesOf(ui) {
+  const value = Number(ui?.idleStopMinutes)
+  return Number.isInteger(value) && value >= IDLE_STOP_MIN && value <= IDLE_STOP_MAX ? value : DEFAULT_IDLE_STOP_MINUTES
+}
+
+function idlePolicyText(ui) {
+  const minutes = idleStopMinutesOf(ui)
+  return minutes === IDLE_STOP_MIN ? '空闲停用已关闭' : '空闲 ' + minutes + ' 分钟自动停用'
 }
 
 function tunnelRowVM(row, location, now) {
@@ -632,6 +647,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     function useTunnelData(bus) {
       const [rows, setRows] = useState(null)
+      const [ui, setUi] = useState(null)
       const [lanOrigin, setLanOrigin] = useState('')
       const [error, setError] = useState('')
       const [probing, setProbing] = useState(false)
@@ -650,7 +666,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           setRows(listOutcome.data.items)
           setError('')
         } else setError(listOutcome.error)
-        if (statusOutcome.ok && typeof statusOutcome.data.lanOrigin === 'string') setLanOrigin(statusOutcome.data.lanOrigin)
+        if (statusOutcome.ok) {
+          if (typeof statusOutcome.data.lanOrigin === 'string') setLanOrigin(statusOutcome.data.lanOrigin)
+          setUi(statusOutcome.data.ui ?? null)
+        }
       }, [])
       const reload = useCallback(() => gateRef.current?.request(), [])
       useEffect(() => {
@@ -673,7 +692,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           gateRef.current = null
         }
       }, [bus, load])
-      return { rows, lanOrigin, error, probing, reload }
+      return { rows, ui, lanOrigin, error, probing, reload }
     }
 
     function SetHead({ onAdd, embedded }) {
@@ -802,6 +821,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           h('span', null, vm.statusText),
           h('span', null, '·'),
           h('span', null, vm.statsText),
+          row.autoStoppedAt === undefined
+            ? null
+            : h('span', { className: 'tu-badge tu-badge--warn', title: '最后请求时间 ' + formatCreatedAtFull(row.lastAccessAt) }, '空闲自动停用'),
           vm.localOnly ? h('span', { className: 'tu-badge' }, '仅本机') : null),
         row.error !== undefined ? h('div', { className: 'tu-row__error', role: 'alert' }, row.error) : null)
     }
@@ -813,13 +835,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           h('button', { type: 'button', className: 'tu-button', onClick: onAdd }, '手动添加隧道')))
     }
 
-    function TunnelCard({ rows, now, lanOrigin, error, probing, reload, onAdd, onEdit, onToggle, onRemove }) {
+    function TunnelCard({ rows, now, lanOrigin, ui, error, probing, reload, onAdd, onEdit, onToggle, onRemove }) {
       const list = rows ?? []
       const online = list.filter((row) => statusOf(row) === 'online').length
+      const meta = list.length + ' 条' + (list.length > 0 ? ' · ' + online + ' 个在监听 · ' + idlePolicyText(ui) : '')
       return h('section', { className: 'tu-card', 'aria-label': '已开放隧道' },
         h('div', { className: 'tu-card__head' },
           h('h3', { className: 'tu-card__title' }, '已开放隧道'),
-          h('span', { className: 'tu-card__meta' }, list.length + ' 条' + (list.length > 0 ? ' · ' + online + ' 个在监听' : '')),
+          h('span', { className: 'tu-card__meta' }, meta),
           h('div', { className: 'tu-card__actions' },
             h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', disabled: probing, onClick: reload }, probing ? '检测中…' : '刷新'))),
         error !== '' ? h('div', { style: { padding: '12px 16px 0' } }, h(Notice, { tone: 'danger' }, error)) : null,
@@ -837,6 +860,61 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               onToggle,
               onRemove,
             }))))
+    }
+
+    // 空闲自动停用偏好: 全局开关 + 分钟数, 与请求日志容量同款内联保存
+    function IdleCard({ ui, reload }) {
+      const saved = idleStopMinutesOf(ui)
+      const [enabled, setEnabled] = useState(saved > IDLE_STOP_MIN)
+      const [draft, setDraft] = useState(String(saved > IDLE_STOP_MIN ? saved : DEFAULT_IDLE_STOP_MINUTES))
+      const [error, setError] = useState('')
+      const [saving, setSaving] = useState(false)
+      // 只在服务端值变化时回填, 避免后台刷新冲掉正在编辑的数字
+      useEffect(() => {
+        setEnabled(saved > IDLE_STOP_MIN)
+        setDraft(String(saved > IDLE_STOP_MIN ? saved : DEFAULT_IDLE_STOP_MINUTES))
+      }, [saved])
+      const minutes = Number(draft)
+      const valid = Number.isInteger(minutes) && minutes > IDLE_STOP_MIN && minutes <= IDLE_STOP_MAX
+      const save = async () => {
+        if (enabled && !valid) {
+          setError('分钟数须为 1..' + IDLE_STOP_MAX + ' 整数')
+          return
+        }
+        setSaving(true)
+        setError('')
+        const outcome = await request('POST', '/ui-settings', { idleStopMinutes: enabled ? minutes : IDLE_STOP_MIN })
+        setSaving(false)
+        if (!outcome.ok || outcome.data?.ok === false) {
+          setError(outcome.data?.error ?? outcome.error ?? '保存失败')
+          return
+        }
+        reload()
+      }
+      return h('section', { className: 'tu-card', 'aria-label': '空闲自动停用' },
+        h('div', { className: 'tu-card__head' },
+          h('h3', { className: 'tu-card__title' }, '空闲自动停用'),
+          h('span', { className: 'tu-card__meta' }, enabled ? '已开启 · 无请求即停用, 不再对外暴露' : '已关闭 · 一直保持开放'),
+          h('div', { className: 'tu-card__actions' },
+            h('button', { type: 'button', className: 'tu-button tu-button--sm', disabled: saving || (enabled && !valid), onClick: save }, saving ? '保存中…' : '保存'))),
+        h('div', { className: 'tu-card__filter' },
+          h(switchToggle, { checked: enabled, label: '无请求时自动停用', onChange: (event) => setEnabled(event.target.checked) }),
+          h('label', { className: 'tu-log__capacity' },
+            h('span', null, '超过'),
+            h('input', {
+              type: 'number',
+              min: 1,
+              max: IDLE_STOP_MAX,
+              step: 1,
+              className: 'tu-input tu-input--num',
+              'aria-label': '空闲停用分钟数',
+              disabled: !enabled,
+              value: draft,
+              onChange: (event) => setDraft(event.target.value),
+            }),
+            h('span', null, '分钟')),
+          h('span', { className: 'tu-hint' }, '停用会断开已有连接并保留配置, 重新启用即恢复; 进行中的请求不中断')),
+        error === '' ? null : h('div', { style: { padding: '0 16px 8px' } }, h(Notice, { tone: 'danger' }, error)))
     }
 
     function PortRow({ item, onOpen }) {
@@ -1201,6 +1279,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           rows: data.rows,
           now,
           lanOrigin: data.lanOrigin,
+          ui: data.ui,
           error: data.error || actionError,
           probing: data.probing,
           reload: data.reload,
@@ -1209,6 +1288,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           onToggle: (row) => update(row, { enabled: row.enabled === false }),
           onRemove: remove,
         }),
+        h(IdleCard, { ui: data.ui, reload: data.reload }),
         h(PortsCard, { onOpen: (item) => setDialog({ mode: 'create', portItem: item }), refreshKey: portsVersion }),
         h(LogsCard, null),
         dialog === null ? null : h(TunnelDialog, {
