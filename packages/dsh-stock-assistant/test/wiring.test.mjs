@@ -282,7 +282,9 @@ test('列表行不占代号宽度, 悬停卡片抬头补名称+代号', () => {
   // 代号平时没人看, 却要吃掉名称的宽度: 从行里移除, 改到悬停卡片抬头, 与缩小胶囊的卡片同一形态
   mustNot(/className: 'ssb-float-code' \}, item\.code/, '列表行不再渲染代号')
   assert.equal(count(/className: 'ssb-row-tip-head'/g), 2, '缩小胶囊与列表行的悬停卡片都要给名称')
-  must(/h\('div', \{ className: 'ssb-row-tip-head' \}, nameOf\(items\[rowTip\.id\]\)\)/, '列表行卡片抬头取名称+代号')
+  assert.equal(count(/className: 'ssb-row-tip-code'/g), 2, '两处抬头的代号都用小一号淡色')
+  must(/ssb-row-tip-code \{ font-size:11px; font-weight:400; color:var\(--ssb-text-dim\); \}/, '代号比抬头小一号且取淡色')
+  must(/ssb-row-tip-hint \{ margin-top:4px; font-size:10px; color:var\(--ssb-text-dim\); \}/, '「双击看分时」小两号灰字')
 })
 
 test('选择器的「完成」不随行区滚动', () => {

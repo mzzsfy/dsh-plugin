@@ -1092,8 +1092,8 @@ window.__ModuleLoader__.load({
     // 调用方才能等写入成功再改本地 UI 状态
     const quiet = fn => (...args) => Promise.resolve().then(() => fn(...args)).catch(() => { })
     const signed = value => value == null ? '—' : `${Number(value) > 0 ? '+' : ''}${value}`
-    // 名称 + 代号: 代号不占列表行的宽度, 只在标题与悬停卡片上出现
-    const nameOf = item => item ? `${item.alias || item.officialName} ${item.code}` : ''
+    // 悬停卡片的名称: 别名优先; 代号单独给一小号淡字, 不跟名称抢注意力
+    const displayNameOf = item => item ? (item.alias || item.officialName) : ''
     const timeText = value => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '未知'
     // 秒数转 1d2h3m4s: 值为 0 的段整段省略, 不留 0 占位
     const formatDuration = total => {
@@ -3073,7 +3073,7 @@ window.__ModuleLoader__.load({
         const rect = event.currentTarget.getBoundingClientRect()
         onTip?.({ kind: 'rect', left: rect.left, top: rect.top, width: rect.width, height: rect.height })
       }
-      const name = nameOf(current)
+      const name = displayNameOf(current)
       const quote = current ? h('div', { className: `ssb-row-tip-quote ssb-number${toneClass(pct)}` },
         h('span', null, Number.isFinite(last) ? priceTextOf(last, current.priceScale) : '—'),
         h('span', null, pct == null ? '—' : `${signed(pct.toFixed(2))}%`)) : null
@@ -3087,7 +3087,7 @@ window.__ModuleLoader__.load({
         h(FloatBall, { current, last, pct, stale, error }),
         tip && (name || tipLines.length) ? h(tools.Tooltip, { anchor: tip },
           h('div', { className: `ssb-row-tip${greenUp}` },
-            name ? h('div', { className: 'ssb-row-tip-head' }, name) : null,
+            name ? h('div', { className: 'ssb-row-tip-head' }, name, current ? h(React.Fragment, null, ' ', h('span', { className: 'ssb-row-tip-code' }, current.code)) : null) : null,
             quote,
             ...tipLines.map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)))) : null)
     }
@@ -3376,7 +3376,7 @@ window.__ModuleLoader__.load({
         rowTip && items[rowTip.id] ? h(tools.Tooltip, { anchor: rowTip.anchor },
           h('div', { className: `ssb-row-tip${greenUp}` },
             // 代号只在这里出现: 列表行不占宽度, 要看编号时把指针停在行上
-            h('div', { className: 'ssb-row-tip-head' }, nameOf(items[rowTip.id])),
+            h('div', { className: 'ssb-row-tip-head' }, displayNameOf(items[rowTip.id]), ' ', h('span', { className: 'ssb-row-tip-code' }, items[rowTip.id].code)),
             ...quoteTipLines({ quote: quoteOf(rowTip.id), marks: items[rowTip.id].marks, scale: items[rowTip.id].priceScale, rolling: !!state.data?.markets?.[items[rowTip.id].exchange]?.continuous }).map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)),
             h('div', { className: 'ssb-row-tip-hint' }, '双击看分时'))) : null)
     }
@@ -3777,8 +3777,10 @@ window.__ModuleLoader__.load({
 .ssb-row-tip { --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-danger:var(--dsw-alias-state-error-primary); }
 /* 球的悬停卡片没有行可依托, 顶上两行就是它的标题与现价 */
 .ssb-row-tip-head { font-weight:600; margin-bottom:2px; }
+/* 代号不是必读: 比抬头小一号并取淡色; 提示语比正文小两号, 只作补充 */
+.ssb-row-tip-code { font-size:11px; font-weight:400; color:var(--ssb-text-dim); }
 .ssb-row-tip-quote { display:flex; gap:10px; margin-bottom:2px; }
-.ssb-row-tip-hint { margin-top:4px; color:var(--ssb-text-dim); }
+.ssb-row-tip-hint { margin-top:4px; font-size:10px; color:var(--ssb-text-dim); }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
 .ssb-float-offline { margin:4px 0 0; font-size:11px; line-height:1.4; color:var(--ssb-text-dim); }
 .ssb-table th.ssb-number { text-align:right; }.ssb-table th.ssb-col-status { text-align:right; }
