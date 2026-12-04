@@ -107,6 +107,8 @@ export function createApi({ tunnelsApi, readUi, updateUi, lanOrigin, logSystem }
       return outcome
     } },
     { method: 'DELETE', segments: ['tunnels', ':name'], handler: ({ params }) => tunnelsApi.close({ name: params.name }) },
+    // 停止全部: 只改启用状态, 条目保留; 语义与逐条 PATCH enabled:false 一致
+    { method: 'POST', segments: ['stop'], handler: () => tunnelsApi.stopAll() },
     { method: 'GET', segments: ['logs'], handler: ({ url }) => {
       const limit = url.searchParams.get('limit')
       return tunnelsApi.logs({

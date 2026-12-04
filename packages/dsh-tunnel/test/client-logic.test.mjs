@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, idleStopMinutesOf, idlePolicyText, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -357,4 +357,21 @@ test('请求日志: 时间文本对非法输入给占位', () => {
   assert.equal(logic.requestLogTimeText(undefined), '—')
   assert.equal(logic.requestLogTimeText('not-a-date'), '—')
   assert.notEqual(logic.requestLogTimeText('2026-11-23T10:00:00.000Z'), '—')
+})
+
+test('行内快捷停启: 标签给下一步动作, 补丁只写目标启用状态', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.rowToggleLabel({ enabled: true }), '停用')
+  assert.equal(logic.rowToggleLabel({ enabled: false }), '启用')
+  assert.equal(logic.rowToggleLabel({}), '停用', '缺省(旧行)视为启用')
+  assert.deepEqual(logic.rowTogglePatch({ enabled: true }), { enabled: false })
+  assert.deepEqual(logic.rowTogglePatch({ enabled: false }), { enabled: true })
+  assert.deepEqual(logic.rowTogglePatch({}), { enabled: false })
+})
+
+test('停止全部提示: 只报实际停下的条数, 并说明条目保留', () => {
+  const logic = loadLogic(undefined)
+  assert.deepEqual(logic.stopAllNotice(2), { text: '已停止 2 条隧道, 条目保留', kind: 'ok' })
+  assert.deepEqual(logic.stopAllNotice(0), { text: '没有运行中的隧道', kind: 'info' })
+  assert.deepEqual(logic.stopAllNotice(NaN), { text: '没有运行中的隧道', kind: 'info' })
 })

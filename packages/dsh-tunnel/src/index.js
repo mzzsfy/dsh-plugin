@@ -1003,6 +1003,22 @@ export function apply(ctx, config) {
       changes.refresh()
       return { ok: true, removed: true }
     },
+    // 停止全部 = 批量停用: 摘运行期路由与 upgrade 连接, 行连同目标端口保留在盘上(enabled:false)
+    stopAll() {
+      let stopped = 0
+      for (const row of rows.values()) {
+        if (tunnels.has(row.name)) deactivate(row.name)
+        if (row.enabled === false) continue
+        row.enabled = false
+        stopped += 1
+        invalidateHealth(row.name)
+      }
+      if (stopped > 0) {
+        persist()
+        changes.refresh()
+      }
+      return { ok: true, stopped, total: rows.size }
+    },
     disposeAll() {
       for (const name of [...tunnels.keys()]) deactivate(name)
     },

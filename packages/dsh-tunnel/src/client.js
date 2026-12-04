@@ -344,6 +344,23 @@ function statusBarRowVM(row, now, location) {
     stale: openAgeOf(now, row.createdAt) >= STALE_OPEN_MS,
   }
 }
+
+// 行内快捷停启: 标签即下一步动作, 补丁表达目标状态
+function rowToggleLabel(row) {
+  return row?.enabled === false ? '启用' : '停用'
+}
+
+function rowTogglePatch(row) {
+  return { enabled: row?.enabled === false }
+}
+
+// 停止全部只改启用状态: 条目、目标端口与统计都保留, 提示里说明这一点
+function stopAllNotice(stopped) {
+  const count = Number.isInteger(stopped) ? stopped : 0
+  return count > 0
+    ? { text: '已停止 ' + count + ' 条隧道, 条目保留', kind: 'ok' }
+    : { text: '没有运行中的隧道', kind: 'info' }
+}
 /* LOGIC-END */
 
 /* SBUILD-BEGIN */
@@ -500,7 +517,8 @@ const CSS = `
 }
 /* 底部状态条与设置分区共享 token; 无隧道时组件返回 null, 不占宿主高度 */
 .tu-bottom{background:var(--tu-bg);border-top:.5px solid var(--tu-border-2);color:var(--tu-text);font-size:12px;line-height:18px}
-.tu-bottom__open{display:flex;align-items:center;gap:var(--tu-space-2);width:100%;height:28px;padding:0 var(--tu-space-3);border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.tu-bottom__row{display:flex;align-items:center;gap:var(--tu-space-2);padding-right:var(--tu-space-2)}
+.tu-bottom__open{display:flex;align-items:center;gap:var(--tu-space-2);flex:1 1 auto;min-width:0;height:28px;padding:0 var(--tu-space-3);border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .tu-bottom__open:hover{background:var(--tu-hover)}
 .tu-bottom__open:focus-visible{outline:2px solid var(--tu-business);outline-offset:-2px}
 .tu-bottom__icon{width:16px;height:16px;flex:0 0 auto;color:var(--tu-text-sub)}
@@ -509,6 +527,7 @@ const CSS = `
 .tu-bottom__detail--stale{color:var(--tu-warn)}
 .tu-bottom__spacer{flex:1 1 auto}
 .tu-bottom__more{display:inline-flex;align-items:center;gap:var(--tu-space-1);color:var(--tu-text-sub);white-space:nowrap;flex:0 0 auto}
+.tu-bottom__stop{flex:0 0 auto}
 `
 /* SBUILD-END */
 
@@ -792,7 +811,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         h('button', { type: 'button', className: 'tu-menu__item', role: 'menuitem', onClick: () => { copy(url); closeMenu() } }, '复制地址'),
         lanUrl !== '' ? h('button', { type: 'button', className: 'tu-menu__item', role: 'menuitem', onClick: () => { copy(lanUrl); closeMenu() } }, '复制局域网地址') : null,
         h('button', { type: 'button', className: 'tu-menu__item', role: 'menuitem', onClick: () => { onEdit(row); closeMenu() } }, '编辑'),
-        h('button', { type: 'button', className: 'tu-menu__item', role: 'menuitem', onClick: () => { onToggle(row); closeMenu() } }, row.enabled === false ? '启用' : '停用'),
         h('button', {
           type: 'button',
           className: 'tu-menu__item tu-menu__item--danger' + (armed ? ' tu-menu__item--armed' : ''),
@@ -810,6 +828,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               ? h('button', { type: 'button', className: 'tu-button tu-button--sm', disabled: true, title: vm.statusText }, '打开')
               : h('a', { className: 'tu-button tu-button--sm tu-button--primary', href: url, target: '_blank', rel: 'noreferrer' }, '打开'),
             h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', onClick: () => copy(url) }, flash || '复制'),
+            h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', onClick: () => onToggle(row) }, rowToggleLabel(row)),
             h('button', { type: 'button', className: 'tu-icon-btn', 'aria-haspopup': 'menu', 'aria-expanded': menuOpen, 'aria-label': '更多操作', onClick: toggleMenu }, '⋯'),
             // 浮层菜单必须挂在 body: 设置面板内容区是 overflow:auto, 原地绝对定位会被裁剪/遮挡
             menu !== null && createPortal !== null && typeof document !== 'undefined' && document.body
@@ -1216,9 +1235,22 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     function TunnelStatusBar({ bus }) {
       const { rows } = useTunnelFeed(bus)
       const [open, setOpen] = useState(false)
+      const [stopping, setStopping] = useState(false)
       const [now, setNow] = useState(() => Date.now())
       const summary = statusBarSummary(rows, now)
       const hasSummary = summary !== null
+      // 停止全部 = 批量停用: 条目保留, 可在设置分区逐条重新启用
+      const stopAll = async () => {
+        setStopping(true)
+        const outcome = await request('POST', '/stop', {})
+        setStopping(false)
+        if (!outcome.ok) {
+          tools.toast?.show(outcome.error, { kind: 'error' })
+          return
+        }
+        const notice = stopAllNotice(Number(outcome.data?.stopped))
+        tools.toast?.show(notice.text, { kind: notice.kind })
+      }
       // 只驱动本地时长重算, 不发请求; 页面恢复可见时立即校准。
       useEffect(() => {
         if (!hasSummary) return undefined
@@ -1246,12 +1278,20 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return row.name + '  ' + vm.url + (vm.openText === '' ? '' : '  ' + vm.openText)
       }).join('\n')
       return h('div', { className: 'tu-bottom' },
-        summary === null ? null : h('button', { type: 'button', className: 'tu-bottom__open', title: title === '' ? undefined : title, 'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: () => setOpen(true) },
-          icon,
-          h('span', { className: 'tu-bottom__head' }, summary.headline),
-          summary.detail === '' ? null : h('span', { className: 'tu-bottom__detail' + (summary.stale ? ' tu-bottom__detail--stale' : '') }, summary.detail),
-          h('span', { className: 'tu-bottom__spacer' }),
-          h('span', { className: 'tu-bottom__more' }, '详情', h('span', { 'aria-hidden': 'true' }, '›'))),
+        h('div', { className: 'tu-bottom__row' },
+          summary === null ? null : h('button', { type: 'button', className: 'tu-bottom__open', title: title === '' ? undefined : title, 'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: () => setOpen(true) },
+            icon,
+            h('span', { className: 'tu-bottom__head' }, summary.headline),
+            summary.detail === '' ? null : h('span', { className: 'tu-bottom__detail' + (summary.stale ? ' tu-bottom__detail--stale' : '') }, summary.detail),
+            h('span', { className: 'tu-bottom__spacer' }),
+            h('span', { className: 'tu-bottom__more' }, '详情', h('span', { 'aria-hidden': 'true' }, '›'))),
+          summary === null ? null : h('button', {
+            type: 'button',
+            className: 'tu-button tu-button--sm tu-button--ghost tu-bottom__stop',
+            disabled: stopping,
+            title: '停止全部隧道并保留条目; 正在使用的连接会断开',
+            onClick: stopAll,
+          }, stopping ? '停止中…' : '停止')),
         open ? h(Modal, { title: SECTION_LABEL, wide: true, onClose: () => setOpen(false) },
           h('div', { className: 'tu-modal__body' }, h(TunnelSettingsApp, { bus, embedded: true }))) : null)
     }
@@ -1289,7 +1329,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           reload: data.reload,
           onAdd: () => setDialog({ mode: 'create' }),
           onEdit: (row) => setDialog({ mode: 'edit', row }),
-          onToggle: (row) => update(row, { enabled: row.enabled === false }),
+          onToggle: (row) => update(row, rowTogglePatch(row)),
           onRemove: remove,
         }),
         h(IdleCard, { ui: data.ui, reload: data.reload }),

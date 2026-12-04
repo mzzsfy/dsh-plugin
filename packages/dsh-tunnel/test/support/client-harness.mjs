@@ -33,7 +33,6 @@ export function createClientHarness(options = {}) {
     docListeners: new Map(),
     effectDisposers: [],
     pendingEffects: [],
-    componentCleanups: [],
     warnings: [],
     // 每个槽位一套 hook 槽: 重渲染按调用顺序对齐 useState/useRef, 副作用只在首次渲染后执行
     hookSets: new Map(),
@@ -74,7 +73,18 @@ export function createClientHarness(options = {}) {
       if (!(slot in hooks.refs)) hooks.refs[slot] = { current: initial }
       return hooks.refs[slot]
     },
-    useCallback: (fn) => fn,
+    useCallback(fn, deps) {
+      const hooks = state.currentHooks
+      const slot = hooks.index++
+      if (!(slot in hooks.callbacks)) hooks.callbacks[slot] = { fn, deps }
+      const stored = hooks.callbacks[slot]
+      // 依赖未变时与 React 一致地复用上一轮的函数, 否则依赖比对会恒判变化
+      if (deps === undefined || !sameDeps(stored.deps, deps)) {
+        stored.fn = fn
+        stored.deps = deps
+      }
+      return stored.fn
+    },
     // 布局副作用在替身里按普通副作用处理: 只验证效果, 不模拟帧时序
     useEffect: (fn, deps) => {
       const slot = state.currentHooks.index++
@@ -117,7 +127,7 @@ export function createClientHarness(options = {}) {
     location: options.location ?? { protocol: 'http:', hostname: '127.0.0.1', port: '3080', origin: 'http://127.0.0.1:3080' },
   }
 
-  new Function('window', 'document', 'fetch', 'setInterval', 'clearInterval', 'navigator', source)(
+  new Function('window', 'document', 'fetch', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'navigator', source)(
     window,
     document,
     async (url, init = {}) => {
@@ -132,6 +142,9 @@ export function createClientHarness(options = {}) {
       else if (url.startsWith('/api/tunnel/probe')) payload = { ok: true, listening: true, health: { state: 'online' } }
       return { ok: true, status: 200, json: async () => payload }
     },
+    () => 0,
+    () => {},
+    // 组件内的延时/轮询计时在替身里不落地: 只验证逻辑, 不让待办计时器吊住测试进程
     () => 0,
     () => {},
     options.navigator ?? {},
@@ -169,7 +182,7 @@ export function createClientHarness(options = {}) {
 
   // 组件按树内路径持有 hook 槽: 重渲染时同一路径取回自己的状态, 与调用顺序解耦
   function hooksOf(path) {
-    if (!state.hookSets.has(path)) state.hookSets.set(path, { index: 0, states: [], refs: [], effectDeps: [], effectRuns: [] })
+    if (!state.hookSets.has(path)) state.hookSets.set(path, { index: 0, states: [], refs: [], callbacks: [], effectDeps: [], effectRuns: [], effectCleanups: [] })
     const hooks = state.hookSets.get(path)
     hooks.index = 0
     return hooks
@@ -203,8 +216,8 @@ export function createClientHarness(options = {}) {
   }
 
   // 一次渲染: 首个渲染轮次执行副作用(异步结果由调用方 await 后重渲染)。已跑过的副作用,
-  // 声明了依赖数组且依赖未变时不重放(与 React 依赖语义对齐); 未声明依赖只跑首轮,
-  // 保持既有用例的请求计数稳定。每个副作用独立记槽, 不再让同组件第二个副作用被吞掉
+  // 声明了依赖数组且依赖未变时不重放; 需要重放时先跑上一轮 cleanup(与 React 语义对齐)。
+  // 未声明依赖只跑首轮, 保持既有用例的请求计数稳定
   function renderPass(name, entry) {
     state.pendingEffects = []
     const tree = renderTree(entry.component(), name)
@@ -216,8 +229,9 @@ export function createClientHarness(options = {}) {
       hooks.effectRuns[effect.slot] = true
       hooks.effectDeps[effect.slot] = effect.deps
       if (reusable) continue
-      const cleanup = effect.fn()
-      if (typeof cleanup === 'function') state.componentCleanups.push(cleanup)
+      const previousCleanup = hooks.effectCleanups[effect.slot]
+      if (typeof previousCleanup === 'function') previousCleanup()
+      hooks.effectCleanups[effect.slot] = effect.fn()
     }
     return tree
   }
@@ -240,7 +254,11 @@ export function createClientHarness(options = {}) {
       plugin.apply(ctx)
     },
     dispose() {
-      for (const cleanup of state.componentCleanups.splice(0)) cleanup()
+      for (const hooks of state.hookSets.values()) {
+        for (const cleanup of hooks.effectCleanups.splice(0)) {
+          if (typeof cleanup === 'function') cleanup()
+        }
+      }
       for (const disposer of state.effectDisposers.splice(0).reverse()) disposer()
     },
     sectionCount: () => state.buckets.get('settings.section').size,
