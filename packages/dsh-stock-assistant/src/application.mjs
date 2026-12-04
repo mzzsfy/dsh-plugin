@@ -9,6 +9,8 @@ import { sina } from './providers/sina.mjs'
 import { eastmoney } from './providers/eastmoney.mjs'
 import { xueqiu } from './providers/xueqiu.mjs'
 import { finnhub } from './providers/finnhub.mjs'
+import { binance } from './providers/binance.mjs'
+import { lbank } from './providers/lbank.mjs'
 import { openState, digest } from './state.mjs'
 import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, tickPeriodMs } from './schemas.mjs'
 import { createWatchlistService } from './service.mjs'
@@ -41,9 +43,7 @@ const PROBE_CHECK_LIMIT = 64
 const PROBE_TIMEOUT_CEILING_MS = 2 * 60 * 1000
 // 响应收尾(序列化 + 写日志)留在路由计时之内的裕度
 const PROBE_RESPONSE_MARGIN_MS = 2 * 1000
-// 分时来源(东财/腾讯)的时间戳统一按北京时间给出, 拍点线的横轴必须与之一致, 否则切到离线时整体偏移
-const TREND_SOURCE_TIME_ZONE = 'Asia/Shanghai'
-export async function createApplication({ storageDomain, providers = [tushare, tencent, sina, eastmoney, xueqiu, finnhub], publish = () => {}, env = process.env, credentials = null, fetch = globalThis.fetch, now = Date.now, timers = globalThis, vendorAvailable = true }) {
+export async function createApplication({ storageDomain, providers = [tushare, tencent, sina, eastmoney, xueqiu, finnhub, binance, lbank], publish = () => {}, env = process.env, credentials = null, fetch = globalThis.fetch, now = Date.now, timers = globalThis, vendorAvailable = true }) {
   const serverEpoch = randomUUID()
   // 检查节流按最近一次窗口内的时间戳计: 固定窗口会在边界放行双倍突发, 探针是真的打上游
   const probeTimes = []
@@ -185,7 +185,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   const snapshot = () => {
     // 台账不随快照下发; 读侧共享同一份冻结快照, 不能原地删字段
     const { operations, ...control } = state.get()
-    return { serverEpoch, snapshotSeq, routingRevision: control.routingRevision, control, quotes: collector.watchEntries(), timeouts: { route: routeTimeoutMs(control.preferences) }, routeSelections: router.selections(), catalogs: catalog.status(), adapters: registry.descriptors(), suggested: defaultConfig(), ensureError, vendorAvailable, providerStatus: control.providers.map(p => ({ id: p.id, credentialPresent: p.credentialRef === null || credentialPresent(control, p.credentialRef), credentialRef: p.credentialRef, proxy: !!p.proxy, proxyCredentialRef: p.proxyCredentialRef ?? null, proxyCredentialPresent: p.proxyCredentialRef ? credentialPresent(control, p.proxyCredentialRef) : null, endpointsCovered: Object.keys(p.endpoints || {}).length, recentRequests: executor.recentRequests(p.id) })), klineReady: Object.fromEntries(control.routes.filter(r => r.capability === 'kline').map(r => [r.market, true])), markets: Object.fromEntries(Object.entries(MARKET_META).map(([market, meta]) => [market, { currency: meta.currency, verified: meta.verifiedByDefault }])) }
+    return { serverEpoch, snapshotSeq, routingRevision: control.routingRevision, control, quotes: collector.watchEntries(), timeouts: { route: routeTimeoutMs(control.preferences) }, routeSelections: router.selections(), catalogs: catalog.status(), adapters: registry.descriptors(), suggested: defaultConfig(), ensureError, vendorAvailable, providerStatus: control.providers.map(p => ({ id: p.id, credentialPresent: p.credentialRef === null || credentialPresent(control, p.credentialRef), credentialRef: p.credentialRef, proxy: !!p.proxy, proxyCredentialRef: p.proxyCredentialRef ?? null, proxyCredentialPresent: p.proxyCredentialRef ? credentialPresent(control, p.proxyCredentialRef) : null, endpointsCovered: Object.keys(p.endpoints || {}).length, recentRequests: executor.recentRequests(p.id) })), klineReady: Object.fromEntries(control.routes.filter(r => r.capability === 'kline').map(r => [r.market, true])), markets: Object.fromEntries(Object.entries(MARKET_META).map(([market, meta]) => [market, { currency: meta.currency, verified: meta.verifiedByDefault, instrument: meta.instrument, continuous: !!meta.continuous, timezone: meta.timezone }])) }
   }
   let closing
   function assertLive() { if (stopped) fail('STOPPED', '股票工具已停止', 503) }
@@ -345,10 +345,13 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   }
 
   // 搜索候选项服务端补全市场元数据(单一事实源 MARKET_META),client 零映射表。
+  // 只补缺失字段: 目录已给逐对精度时不能被市场缺省值覆盖
   function decorateWithMarketMeta(items) {
-    for (const item of items) if (item?.exchange && !item.currency) {
-      const meta = MARKET_META[item.exchange]
-      if (meta) { item.currency = meta.currency; item.priceScale = meta.priceScale }
+    for (const item of items) {
+      const meta = item?.exchange ? MARKET_META[item.exchange] : null
+      if (!meta) continue
+      item.currency ??= meta.currency
+      item.priceScale ??= meta.priceScale
     }
   }
   // K 线类请求的即时故障转移: 触发码 NETWORK/TIMEOUT/BAD_PAYLOAD 时顺着「环上下一格」试一次;
@@ -402,7 +405,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
   }
   // 分时没有路由时用户只会看到"未配置数据来源", 看不出缺的是哪一种能力
   function selectRoute(capability, market) {
-    try { return router.select(capability, market, 'equity') }
+    try { return router.select(capability, market) }
     catch (e) {
       if (capability === 'trend' && e.code === 'NO_ROUTE') fail('NO_ROUTE', '未配置分时来源：请在设置的能力路由里为分时指定来源', 422)
       throw e
@@ -427,7 +430,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
         const kline = control.routes.find(r => r.market === market && r.capability === 'kline')
         const order = [kline?.primaryInstanceId, ...control.providers.map(p => p.id)].filter(Boolean)
         const target = order.map(id => control.providers.find(p => p.id === id)).find(instance => instance?.enabled !== false && capable(instance, market))
-        if (target) missing.push({ id: `${market.toLowerCase()}-trend`, capability: 'trend', market, instrument: 'equity', primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+        if (target) missing.push({ id: `${market.toLowerCase()}-trend`, capability: 'trend', market, instrument: MARKET_META[market].instrument, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
         continue
       }
       // 主源不该是唯一来源: 分时只有一个来源时, 它一断就整块空白。把其它声明分时的实例登记为网络失败后的备源
@@ -457,7 +460,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 只补最后一根之后、且不在同一分钟的新报价: 早于它的已经在图里, 同一分钟的会画成重复的一根
     const lastMinute = Math.floor(lastAt / 60)
     const extra = Number.isFinite(lastAt) ? ticks.series(securityId, market).filter(point => point.at > lastAt && Math.floor(point.at / 60) > lastMinute) : []
-    const appended = extra.map(point => ({ time: clockInZone(TREND_SOURCE_TIME_ZONE, point.at), at: point.at, open: point.price, high: point.price, low: point.price, close: point.price }))
+    const appended = extra.map(point => ({ time: clockInZone(MARKET_META[market].timezone, point.at), at: point.at, open: point.price, high: point.price, low: point.price, close: point.price }))
     return {
       ...cached.payload,
       ...(appended.length ? { complete: false } : {}),

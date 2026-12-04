@@ -17,19 +17,31 @@ const TRADING_AT = {
   XKRX: '2026-11-06T01:00:00Z',
   XLON: '2026-11-06T09:00:00Z',
 }
+// 7×24 市场不参与时段判定: 周末、凌晨都恒为交易中
+const CONTINUOUS = Object.keys(MARKET_META).filter(market => MARKET_META[market].continuous)
+const EQUITY = Object.keys(MARKET_META).filter(market => !MARKET_META[market].continuous)
 
-test('P2-52 八市场按自身时区判定交易中', () => {
-  assert.deepEqual(Object.keys(MARKET_META), Object.keys(TRADING_AT), '八市场全覆盖')
+test('P2-52 股票市场按自身时区判定交易中', () => {
+  assert.deepEqual(EQUITY, Object.keys(TRADING_AT), '股票市场全覆盖')
   for (const [market, stamp] of Object.entries(TRADING_AT)) assert.equal(marketStateOf(market, at(stamp)).state, 'trading', `${market} 应处于交易中`)
 })
 
-test('P2-51 八市场周末休市且 nextAt 指向下周一开盘, 不再是未知', () => {
+test('P2-51 股票市场周末休市且 nextAt 指向下周一开盘, 不再是未知', () => {
   const saturday = at('2026-11-07T02:00:00Z')
-  for (const market of Object.keys(MARKET_META)) {
+  for (const market of EQUITY) {
     const state = marketStateOf(market, saturday)
     assert.equal(state.state, 'closed', `${market} 周末休市`)
     assert.ok(Number.isFinite(state.nextAt) && state.nextAt > saturday, `${market} 必须给出下一次开盘时刻`)
     assert.equal(marketDate(market, state.nextAt), '2026-11-09', `${market} 的 nextAt 必须落在下周一`)
+  }
+})
+
+test('P2-52 7×24 市场任何时刻都是交易中, 且不产生下一次开盘时刻', () => {
+  for (const market of CONTINUOUS) for (const stamp of ['2026-11-06T02:00:00Z', '2026-11-07T02:00:00Z', '2026-11-08T23:59:00Z']) {
+    const state = marketStateOf(market, at(stamp))
+    assert.equal(state.state, 'trading', `${market} 在 ${stamp} 应连续交易`)
+    assert.equal(state.nextAt, undefined, `${market} 没有开盘倒计时`)
+    assert.equal(state.lastCloseDate, marketDate(market, at(stamp)))
   }
 })
 

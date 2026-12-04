@@ -239,7 +239,7 @@ test('适配器下拉显示失效值, 切换后保存按新能力剪枝', async 
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('tab', { name: '数据源' }).click()
   // 夹具未注册的适配器实例先移除: 它们与本次剪枝无关, 留着会让服务端按 INVALID_ADAPTER 整次拒绝
-  for (const id of ['sn-backup', 'tx-backup', 'xq-backup']) {
+  for (const id of ['sn-backup', 'tx-backup', 'xq-backup', 'bn-spot', 'lb-spot']) {
     const card = page.locator('.ssb-provider').filter({ hasText: id })
     await card.locator('.ssb-provider-toggle').click()
     await card.getByRole('button', { name: '移除' }).click()
@@ -496,27 +496,69 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t 
     await names.first().filter({ hasText: '标的2' }).waitFor()
     assert.deepEqual(await names.allTextContents(), ['标的2', '标的1'])
     assert.equal(refreshes, baselineRefreshes, '重排不发起新的报价请求')
-    await float.getByRole('button', { name: '选择观测目标' }).click()
+    const menuTrigger = float.getByRole('button', { name: '盯盘菜单' })
+    assert.equal(await menuTrigger.getAttribute('aria-expanded'), 'false', '收起态如实上报')
+    await menuTrigger.click()
+    assert.equal(await menuTrigger.getAttribute('aria-expanded'), 'true')
+    assert.match(await menuTrigger.getAttribute('class'), /ssb-float-menu-open/, '展开态是独立类, 不借用铃铛的开启态')
+    assert.equal(await tab.evaluate(() => document.activeElement?.getAttribute('role')), 'menuitem', '打开即把焦点交给首项')
+    const focusedItem = () => tab.evaluate(() => document.activeElement?.textContent)
+    await tab.keyboard.press('ArrowDown')
+    assert.equal(await focusedItem(), '关闭悬浮盯盘', '方向键走到第二项')
+    await tab.keyboard.press('End')
+    assert.equal(await focusedItem(), '关闭悬浮盯盘', 'End 到末项')
+    await tab.keyboard.press('ArrowDown')
+    assert.equal((await focusedItem()).slice(0, 2), '选择', '末项往下回绕到首项')
+    await tab.keyboard.press('ArrowUp')
+    assert.equal(await focusedItem(), '关闭悬浮盯盘', '首项往上回绕到末项')
+    await tab.keyboard.press('Home')
+    assert.equal((await focusedItem()).slice(0, 2), '选择', 'Home 回到首项')
+    await tab.keyboard.press('Escape')
+    assert.equal(await menuTrigger.getAttribute('aria-expanded'), 'false', 'Esc 收起')
+    assert.equal(await tab.evaluate(() => document.activeElement?.getAttribute('aria-label')), '盯盘菜单', '焦点还给触发点')
+    await menuTrigger.click()
+    await float.locator('.ssb-float-stamp').click()
+    assert.equal(await menuTrigger.getAttribute('aria-expanded'), 'false', '点外面收起')
+    await menuTrigger.click()
+    await float.getByRole('menuitem', { name: /选择观测目标/ }).click()
     await float.getByText('跟随自选页手动排序', { exact: true }).waitFor()
     assert.deepEqual(await float.locator('.ssb-float-picker label').allTextContents(), ['标的2', '标的1', '标的3'])
     await float.getByRole('button', { name: '完成选择' }).click()
-    // 列表单选后仍可换选同组另一只，只有再次激活当前行才进入图。
+    // 形态不再占按钮: 列表单击只换选中行, 双击才进图
     const first = float.getByRole('button', { name: /标的1/ })
     const second = float.getByRole('button', { name: /标的2/ })
-    const listMode = float.getByRole('button', { name: '列表', exact: true })
     const selectedRow = float.locator('.ssb-float-row-on')
+    assert.equal(await float.getByRole('button', { name: '列表', exact: true }).count(), 0, '标题条不再挂列表/图切换')
+    assert.equal(await float.getByRole('button', { name: '返回列表' }).count(), 0, '列表模式没有返回')
     await first.click()
-    assert.equal(await listMode.getAttribute('aria-pressed'), 'true')
-    assert.equal(await first.getAttribute('aria-pressed'), 'true')
-    assert.equal(await second.getAttribute('aria-pressed'), 'false')
+    assert.equal(await first.getAttribute('aria-current'), 'true', '当前行标成 current, 不宣告成开关')
+    assert.equal(await second.getAttribute('aria-current'), null)
     await second.click()
     assert.equal(await selectedRow.count(), 1)
     assert.match(await selectedRow.textContent(), /标的2/)
-    assert.equal(await listMode.getAttribute('aria-pressed'), 'true')
+    assert.equal(await float.locator('.ssb-float-list').count(), 1, '单击换选不进图')
     assert.deepEqual(trends, [], '列表换选不请求分时')
-    await Promise.all([tab.waitForResponse(`${base}kline?*`), second.press('Enter')])
+    // 键盘与鼠标两条进图路径都要能进图。用未选中行按 Enter: 换选只写状态、不请求分时,
+    // 所以这个请求只能来自进图(它证明的是「进了图」, 不是「只触发一次」)
+    await first.focus()
+    await Promise.all([tab.waitForResponse(`${base}kline?*`), tab.keyboard.press('Enter')])
+    assert.equal(await float.locator('.ssb-float-list').count(), 0, 'Enter 进图')
+    assert.deepEqual(trends, [a], 'Enter 只请求一次分时')
+    await float.getByRole('button', { name: '返回列表' }).click()
+    await float.locator('.ssb-float-list').waitFor()
+    await Promise.all([tab.waitForResponse(`${base}kline?*`), second.dblclick()])
+    assert.deepEqual(trends, [a, b], '双击也进图')
     const spark = float.locator('.ssb-float-spark-wrap')
     await spark.locator('.ssb-float-line').waitFor()
+    // 名称是标题条唯一可伸缩项: 图形模式下量一次, 省略号复发的回归防线
+    const head = await float.locator('.ssb-float-head').evaluate(node => {
+      const name = node.querySelector('.ssb-float-name')
+      return { overflow: node.scrollWidth - node.clientWidth, truncated: name.scrollWidth > name.clientWidth + 1, idWidth: node.querySelector('.ssb-float-id').clientWidth }
+    })
+    assert.equal(head.overflow, 0, '标题条不溢出')
+    assert.equal(head.truncated, false, '名称不出现省略号')
+    assert.ok(head.idWidth >= 140, `名称与代码的可用宽度: ${head.idWidth}`)
+    assert.equal(await float.locator('.ssb-float-count').count(), 0, '图形模式不挂只数徽标')
     const before = await spark.locator('.ssb-float-line').getAttribute('d')
     const box = await spark.boundingBox()
     const plotRatio = 0.7 / (224 / 264)
@@ -542,7 +584,7 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t 
     await Promise.all([tab.waitForResponse(`${base}watchlist`, { timeout: 7000 }), tab.locator(`.ssb-row[data-security-id="${a}"]`).dragTo(tab.locator(`.ssb-row[data-security-id="${b}"]`), { targetPosition: { x: 28, y: 5 } })])
     await tab.locator('.ssb-row').first().filter({ hasText: '标的1' }).waitFor()
     assert.equal(await float.locator('.ssb-float-name').textContent(), '标的2', '重排不切换正在看的分时图')
-    assert.deepEqual(trends, [b])
+    assert.deepEqual(trends, [a, b])
     const unseen = 'XSHG:equity:600004'
     const sharedPreference = await tab.evaluate(async ([visible, unseen]) => {
       const key = 'ssb-floating'
@@ -553,6 +595,10 @@ test('自选拖动重排同步到悬浮盯盘，不额外请求行情', async t 
       return JSON.parse(localStorage.getItem(key))
     }, [b, unseen])
     assert.equal(sharedPreference.securityId, unseen, '快照落后的标签页不能覆盖另一页的选股')
+    await float.getByRole('button', { name: '返回列表' }).click()
+    await float.locator('.ssb-float-list').waitFor()
+    assert.match(await float.locator('.ssb-float-name').textContent(), /盯盘/, '返回按钮退回列表身份')
+    assert.doesNotMatch(await float.locator('.ssb-float-head').innerText(), /标的2/, '标题条不再显示单只名称')
   } finally { await tab.close() }
 })
 
@@ -749,6 +795,8 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     await rowTip.waitFor({ timeout: 5000 })
     const rowTipText = (await rowTip.innerText()).trim()
     assert.match(rowTipText, /今高 10\.40/, '列表行悬停有今高')
+    assert.match(rowTipText, /双击看分时/, '进图入口只剩双击, 悬停卡片里说一次')
+    const rowTipQuote = rowTipText.replace('双击看分时', '').trim()
     await tab.mouse.move(10, 10)
     await rowTip.waitFor({ state: 'detached', timeout: 5000 })
     // 缩小: 只剩一颗球, 可见文字只有最新价。落点取缩小按钮那一刻的位置, 按钮就是标题行的中点
@@ -778,7 +826,8 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     const ballTipText = (await rowTip.innerText()).trim()
     assert.match(ballTipText, /^茅台 600519/, '卡片顶部给名称与代码')
     assert.match(ballTipText, /\+3\.00%/, '卡片带给涨跌幅')
-    assert.ok(ballTipText.includes(rowTipText), '行情行与列表行一致')
+    assert.ok(ballTipText.includes(rowTipQuote), '行情行与列表行一致(球面不缀双击提示)')
+    assert.doesNotMatch(ballTipText, /双击看分时/, '球没有列表行, 不带进图提示')
     await tab.mouse.move(10, 10)
     await rowTip.waitFor({ state: 'detached', timeout: 5000 })
     assert.equal((await stored()).collapsed, true, '缩小形态落本地偏好')
@@ -869,6 +918,37 @@ test('缩小的落点: 贴左贴左, 贴右贴右, 其余落在缩小按钮', as
   }
 })
 
+// 这个用例借共享存储把主页面浮窗临时改成 kline, 收尾清键; 只适用于不依赖主页面浮窗态的相邻用例
+test('名称再长也完整显示: 身份区可伸缩, 工具区固定', async () => {
+  const path = '**/api/stock-assistant/'
+  const id = 'XSHG:equity:600519'
+  const page2 = await page.context().newPage()
+  const long = '智谱科技集团股份'
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: long, priceScale: 2, timezone: 'Asia/Shanghai' }
+  const quote = { health: 'ok', quote: { securityId: id, last: '10.30', previousClose: '10.00', receivedAt: Date.now(), sessionState: 'trading' } }
+  const snapshot = { serverEpoch: 'fixture-long-name', snapshotSeq: 1, routingRevision: 1, quotes: { [id]: quote }, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 30 }, routes: [], providers: [] } }
+  try {
+    await page2.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await page2.route(`${path}refresh`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await page2.route(`${path}kline?*`, handler => handler.fulfill({ json: { ok: true, data: { candles: [], preClose: 10, routeEpoch: 0, serverEpoch: 'fixture-long-name', routingRevision: 1 } } }))
+    await page2.addInitScript(sid => localStorage.setItem('ssb-floating', JSON.stringify({ open: true, mode: 'kline', ids: [sid], live: false, securityId: sid })), id)
+    await page2.goto(page.url())
+    const float = page2.getByRole('complementary', { name: '悬浮盯盘' })
+    await float.locator('.ssb-float-name').filter({ hasText: long }).waitFor({ timeout: 20000 })
+    const metrics = await float.locator('.ssb-float-head').evaluate(node => {
+      const name = node.querySelector('.ssb-float-name'), idBox = node.querySelector('.ssb-float-id')
+      return { overflow: node.scrollWidth - node.clientWidth, nameBox: name.clientWidth, textWidth: name.scrollWidth, idWidth: idBox.clientWidth }
+    })
+    assert.equal(metrics.overflow, 0, '标题条不溢出')
+    assert.ok(metrics.textWidth <= metrics.nameBox + 2, `名称完整显示: ${JSON.stringify(metrics)}`)
+    assert.ok(metrics.idWidth >= metrics.textWidth, '身份区宽度盖得住名称')
+  } finally {
+    // 同一浏览器上下文共享本地存储: 不收尾会把主页面浮窗留在 kline
+    await page2.evaluate(() => localStorage.removeItem('ssb-floating')).catch(() => {})
+    await page2.close()
+  }
+})
+
 test('窗口缩小后悬浮盯盘收回视口, 放大回保存位置', async () => {
   const base = '**/api/stock-assistant/'
   const id = 'XSHG:equity:600001'
@@ -921,7 +1001,8 @@ test('窗口缩小后悬浮盯盘收回视口, 放大回保存位置', async () 
     const shrunk = await until(float, place => place.inside, '缩小后收回视口')
     assert.ok(shrunk.inside, `缩小后整张卡仍在视口内: ${JSON.stringify(shrunk)}`)
     assert.ok(Math.abs(shrunk.gaps.right - MARGIN) <= 1, `右侧边距正好 8px: ${shrunk.gaps.right}`)
-    await float.getByRole('button', { name: '选择观测目标' }).click()
+    await float.getByRole('button', { name: '盯盘菜单' }).click()
+    await float.getByRole('menuitem', { name: /选择观测目标/ }).click()
     await float.getByText('跟随自选页手动排序', { exact: true }).waitFor()
     const grown = await until(float, place => place.inside, '卡片长高后仍收在视口内')
     assert.ok(grown.inside, `卡片长高后仍收在视口内: ${JSON.stringify(grown)}`)

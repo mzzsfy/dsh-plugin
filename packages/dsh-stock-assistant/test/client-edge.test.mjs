@@ -981,3 +981,34 @@ test('设置页凭据已就绪时给出清除入口', async () => {
   assert.match(html, /密钥（已配置/, '已配置时换个说法')
   assert.match(html, /清除/, '已配置时可清除')
 })
+
+// 连续市场(虚拟币)的详情与悬停卡按滚动 24h 口径标注, 不能沿用"今开/昨收"
+test('虚拟币详情按 24h 口径标注, 成交量不缀股', async () => {
+  const { plugin } = await loadClientWithReact()
+  const item = { id: 'BINANCE:crypto:BTCUSDT', officialName: 'BTC/USDT', code: 'BTCUSDT', exchange: 'BINANCE', instrument: 'crypto', currency: 'USDT', timezone: 'UTC', priceScale: 2, listingStatus: 'listed', alias: '', pinned: false }
+  const quote = { last: '52445.10', previousClose: '59415.85', change: '-6970.75', changePct: '-11.73', providerInstanceId: 'bn-spot', delayKind: 'unknown', quoteAt: null, receivedAt: 1, open: '59415.85', high: '60181.94', low: '50867.71', volume: '1234.5', volumeUnit: 'base', amount: '65000000', previousCloseKind: 'rolling24h', sessionState: 'trading' }
+  const state = { view: { view: 'list', overlay: 'detail', detailId: item.id, sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', paused: false, kline: null, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [item.id], items: { [item.id]: item } }, preferences: {} }, quotes: { [item.id]: { quote, health: 'ok', lastError: null } }, markets: { BINANCE: { currency: 'USDT', instrument: 'crypto', continuous: true, verified: true } }, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false } }
+  const runtimeStub = { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {}, loadKline: () => Promise.resolve({ candles: [] }) }
+  const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: runtimeStub, layout: {} }))
+  assert.match(html, /24h开/, '开盘按 24h 口径标注')
+  assert.match(html, /24h前/, '基准按 24h 口径标注, 不写昨收')
+  assert.match(html, /24h高/, '最高按 24h 口径标注')
+  assert.match(html, /7×24 连续/, '连续市场没有休市时段')
+  assert.doesNotMatch(html, /昨收/, '不能把滚动 24h 基准写成昨收')
+  // 成交量按基础币呈现: 文件名标注带单位, 数字后面不再缀「股」(formatAmount 取整后是 1235)
+  assert.match(html, /成交量（基础币）/)
+  assert.match(html, /1235/)
+  assert.doesNotMatch(html, /1235股|1,235股/, '基础币成交量不缀股')
+  // 不足一个币的数量不能被取整成 0
+  const smallQuote = { ...quote, volume: '0.4' }
+  const smallState = { ...state, data: { ...state.data, quotes: { [item.id]: { quote: smallQuote, health: 'ok', lastError: null } } } }
+  const small = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { ...runtimeStub, getSnapshot: () => smallState }, layout: {} }))
+  assert.match(small, /0\.4/, '小币成交量保留小数')
+  // 8 位精度的交易对按自己的精度渲染价格, 不塌成 0.00
+  const shib = { ...item, id: 'BINANCE:crypto:SHIBUSDT', code: 'SHIBUSDT', officialName: 'SHIB/USDT', priceScale: 8 }
+  const shibQuote = { ...quote, last: '0.00001234', previousClose: '0.00001200', open: '0.00001200', high: '0.00001250', low: '0.00001190', changePct: '2.83' }
+  const shibState = { ...state, view: { ...state.view, detailId: shib.id }, data: { ...state.data, control: { ...state.data.control, watchlist: { order: [shib.id], items: { [shib.id]: shib } } }, quotes: { [shib.id]: { quote: shibQuote, health: 'ok', lastError: null } } } }
+  const shibHtml = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { ...runtimeStub, getSnapshot: () => shibState }, layout: {} }))
+  assert.match(shibHtml, /0\.00001234/, '8 位价格逐位显示')
+  assert.doesNotMatch(shibHtml, /0\.00(?!0)/, '不能被两位小数截断')
+})
