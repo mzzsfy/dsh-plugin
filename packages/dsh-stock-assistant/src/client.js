@@ -3339,6 +3339,10 @@ window.__ModuleLoader__.load({
       const ballPct = Number.isFinite(ballLast) && Number.isFinite(ballBase) && ballBase
         ? (ballLast - ballBase) / ballBase * 100
         : (Number.isFinite(finiteOr(ballQuote?.changePct)) ? finiteOr(ballQuote?.changePct) : null)
+      // 行悬停卡片与球的卡片同形: 抬头、现价与涨跌幅、行情明细; 两者都从报价取数
+      const tipItem = rowTip ? items[rowTip.id] : null
+      const tipQuote = tipItem ? quoteOf(tipItem.id) : null
+      const tipPct = finiteOr(tipQuote?.changePct)
       // 缩小形态: 只留当前标的的现价与涨跌幅; 展开回到球现在的位置, 而不是缩小前的旧坐标。
       // 悬停卡片与列表行同源, 缩小后仍能读到今高/今低/昨收与成本盈亏
       if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: ballStyle, current, last: ballLast, pct: ballPct, stale, error,
@@ -3373,12 +3377,16 @@ window.__ModuleLoader__.load({
           onDetail: () => { if (securityId) runtime.openDetail(securityId) },
           onStep: step,
         }),
-        rowTip && items[rowTip.id] ? h(tools.Tooltip, { anchor: rowTip.anchor },
+        tipItem ? h(tools.Tooltip, { anchor: rowTip.anchor },
           h('div', { className: `ssb-row-tip${greenUp}` },
             // 代号只在这里出现: 列表行不占宽度, 要看编号时把指针停在行上
-            h('div', { className: 'ssb-row-tip-head' }, displayNameOf(items[rowTip.id]), ' ', h('span', { className: 'ssb-row-tip-code' }, items[rowTip.id].code)),
-            ...quoteTipLines({ quote: quoteOf(rowTip.id), marks: items[rowTip.id].marks, scale: items[rowTip.id].priceScale, rolling: !!state.data?.markets?.[items[rowTip.id].exchange]?.continuous }).map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)),
-            h('div', { className: 'ssb-row-tip-hint' }, '双击看分时'))) : null)
+            h('div', { className: 'ssb-row-tip-head' }, displayNameOf(tipItem), ' ', h('span', { className: 'ssb-row-tip-code' }, tipItem.code)),
+            // 现价与涨跌幅按涨跌取色: 卡片与行内读数同色, 缩小成球时卡片也不掉层次
+            h('div', { className: `ssb-row-tip-quote ssb-number${toneClass(tipPct)}` },
+              h('span', null, priceTextOf(tipQuote?.last, tipItem.priceScale)),
+              h('span', null, Number.isFinite(tipPct) ? `${signed(tipPct.toFixed(2))}%` : '—')),
+            ...quoteTipLines({ quote: tipQuote, marks: tipItem.marks, scale: tipItem.priceScale, rolling: !!state.data?.markets?.[tipItem.exchange]?.continuous }).map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)),
+            h('div', { className: 'ssb-row-tip-hint' }, '双击查看分时'))) : null)
     }
     function BrowseView({ runtime, state }) {
       const { view, busy, data } = state
@@ -3773,14 +3781,15 @@ window.__ModuleLoader__.load({
 .ssb-modal-card.ssb-confirm-card { width:min(420px,94vw); }
 /* 浮层须压过宿主侧栏拖拽手柄; 取 60 与其它插件弹窗同档, 仍在宿主抽屉遮罩之下 */
 .ssb-overlay { position:fixed; inset:0; background:color-mix(in srgb, var(--dsw-alias-label-primary) 45%, transparent); display:flex; z-index:60; animation:ssb-fade .15s ease-out; }.ssb-drawer { animation:ssb-slide .2s ease-out; }.ssb-modal-card {}@keyframes ssb-fade { from { opacity:0; } }@keyframes ssb-slide { from { transform:translateX(40px); opacity:0; } }.ssb-overlay-drawer { justify-content:flex-end; }.ssb-confirm-scrim { position:absolute; inset:0; z-index:1; display:flex; align-items:center; justify-content:center; padding:24px; background:color-mix(in srgb, var(--ssb-text) 35%, transparent); }.ssb-overlay-modal { align-items:center; justify-content:center; padding:24px; }.ssb-drawer { position:relative; z-index:0; width:min(80vw,94vw); height:100%; overflow:auto; background:var(--ssb-bg); border-left:1px solid var(--ssb-border); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-modal-card { width:min(880px,94vw); max-height:88vh; overflow:auto; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); padding:16px; }.ssb-drawer-head { display:flex; justify-content:flex-end; }.ssb-drawer .ssb-detail, .ssb-drawer .ssb-settings { border:0; padding:0; background:transparent; }.ssb-list-pane,.ssb-detail { border:.5px solid var(--ssb-border); border-radius:var(--ssb-radius-md); min-width:0; }.ssb-detail { padding:16px; background:var(--ssb-bg-sub); }.ssb-detail .ssb-section-head { padding:0; }.ssb-detail-price { font-size:28px; margin:20px 0 4px; }.ssb-table-scroll { min-height:0; overflow:auto; border-radius:0 0 var(--ssb-radius-md) var(--ssb-radius-md); }.ssb-table { width:100%; border-collapse:collapse; table-layout:auto; }.ssb-table th { color:var(--ssb-text-sub); font-weight:400; font-size:12px; background:var(--ssb-bg-sub); position:sticky; top:0; z-index:1; }.ssb-table td,.ssb-table th { padding:8px 12px; text-align:left; border-top:.5px solid var(--ssb-border); }.ssb-table td.ssb-number { text-align:right; white-space:nowrap; }.ssb-table tr:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-selected { background:var(--ssb-accent-wash); }.ssb-stock-name { font:inherit; color:inherit; background:transparent; border:0; padding:0; text-align:left; cursor:pointer; }.ssb-stale td.ssb-number { opacity:.65; }.ssb-up { color:var(--ssb-danger); }.ssb-down { color:var(--ssb-ok); }.ssb-green-up .ssb-up { color:var(--ssb-ok); }.ssb-green-up .ssb-down { color:var(--ssb-danger); }
-/* 列表悬停浮层由宿主 Tooltip 挂在 portal 上, 拿不到插件根作用域的调色变量与色偏, 在这里补一份 */
-.ssb-row-tip { --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-danger:var(--dsw-alias-state-error-primary); }
-/* 球的悬停卡片没有行可依托, 顶上两行就是它的标题与现价 */
+/* 列表悬停浮层由宿主 Tooltip 挂在 portal 上, 拿不到插件根作用域的调色变量与色偏, 在这里补一份。
+   少补一个, 该槽位在卡片里就退回宿主正文色, 编号与提示语会跟正文一样黑——层次就是这么丢的 */
+.ssb-row-tip { color:var(--ssb-text); --ssb-text:var(--dsw-alias-label-primary); --ssb-text-sub:var(--dsw-alias-label-secondary); --ssb-text-dim:var(--dsw-alias-label-tertiary); --ssb-ok:var(--dsw-alias-state-success-primary); --ssb-warn:var(--dsw-alias-state-warn-primary); --ssb-danger:var(--dsw-alias-state-error-primary); }
+/* 抬头: 名称 + 代号; 下面是现价与涨跌幅, 与缩小成球的卡片同一套读数 */
 .ssb-row-tip-head { font-weight:600; margin-bottom:2px; }
-/* 代号不是必读: 比抬头小一号并取淡色; 提示语比正文小两号, 只作补充 */
-.ssb-row-tip-code { font-size:11px; font-weight:400; color:var(--ssb-text-dim); }
+/* 代号不是必读: 比抬头小两号并取淡色; 提示语再小两号, 只作补充 */
+.ssb-row-tip-code { font-size:10px; font-weight:400; color:var(--ssb-text-dim); }
 .ssb-row-tip-quote { display:flex; gap:10px; margin-bottom:2px; }
-.ssb-row-tip-hint { margin-top:4px; font-size:10px; color:var(--ssb-text-dim); }
+.ssb-row-tip-hint { margin-top:4px; font-size:7px; color:var(--ssb-text-dim); }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
 .ssb-float-offline { margin:4px 0 0; font-size:11px; line-height:1.4; color:var(--ssb-text-dim); }
 .ssb-table th.ssb-number { text-align:right; }.ssb-table th.ssb-col-status { text-align:right; }

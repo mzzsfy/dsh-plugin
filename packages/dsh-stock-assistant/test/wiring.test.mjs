@@ -283,8 +283,11 @@ test('列表行不占代号宽度, 悬停卡片抬头补名称+代号', () => {
   mustNot(/className: 'ssb-float-code' \}, item\.code/, '列表行不再渲染代号')
   assert.equal(count(/className: 'ssb-row-tip-head'/g), 2, '缩小胶囊与列表行的悬停卡片都要给名称')
   assert.equal(count(/className: 'ssb-row-tip-code'/g), 2, '两处抬头的代号都用小一号淡色')
-  must(/ssb-row-tip-code \{ font-size:11px; font-weight:400; color:var\(--ssb-text-dim\); \}/, '代号比抬头小一号且取淡色')
-  must(/ssb-row-tip-hint \{ margin-top:4px; font-size:10px; color:var\(--ssb-text-dim\); \}/, '「双击看分时」小两号灰字')
+  must(/ssb-row-tip-code \{ font-size:10px; font-weight:400; color:var\(--ssb-text-dim\); \}/, '代号比抬头小两号且取淡色')
+  must(/ssb-row-tip-hint \{ margin-top:4px; font-size:7px; color:var\(--ssb-text-dim\); \}/, '「双击查看分时」再小两号灰字')
+  // portal 里的卡片拿不到插件根色板: 少补一个槽位就退回宿主正文色, 代号与提示语会跟正文一样黑
+  must(/\.ssb-row-tip \{ color:var\(--ssb-text\); --ssb-text:var\(--dsw-alias-label-primary\); --ssb-text-sub:var\(--dsw-alias-label-secondary\); --ssb-text-dim:var\(--dsw-alias-label-tertiary\);/, '卡片自带正文/次要/淡色三个槽位')
+  must(/className: `ssb-row-tip-quote ssb-number\$\{toneClass\(tipPct\)\}`/, '列表行卡片补与球一致的涨跌色读数')
 })
 
 test('选择器的「完成」不随行区滚动', () => {
