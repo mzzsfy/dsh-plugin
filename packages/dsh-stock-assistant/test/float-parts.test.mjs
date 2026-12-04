@@ -48,6 +48,18 @@ test('全部选中时给全不选', async () => {
   assert.match(html, /已选 3\/3/)
 })
 
+// 自选长过浮窗高度时, 头部跟着滚走就要勾完最后一只再滚回顶部点「完成」
+test('选择器的计数与「完成」常驻, 只有标的行随列表滚动', async () => {
+  const { FloatPicker } = await load()
+  const picker = FloatPicker({ order, items, picked: [], onPicked() {}, onDone() {} })
+  const [head, body] = picker.props.children
+  assert.equal(head.props.className, 'ssb-picker-head')
+  assert.equal(body.props.className, 'ssb-picker-scroll', '标的行独立成滚动容器')
+  assert.ok(head.props.children.some(node => node?.props?.['aria-label'] === '完成选择'), '「完成」留在不滚动的头部')
+  assert.equal(body.props.children.length, order.length + 1, '说明行与全部标的行都在滚动区')
+  assert.ok(!body.props.children.some(node => node?.props?.['aria-label'] === '完成选择'), '滚动区里没有第二个出口')
+})
+
 test('一只都没勾时列表给引导, 刷新按钮不可用', async () => {
   const { FloatList, FloatFoot } = await load()
   const list = renderToStaticMarkup(React.createElement(FloatList, { picked: [], items, securityId: null, entryOf: () => null, onPick() {}, onTip() {}, onLeave() {}, onScroll() {} }))

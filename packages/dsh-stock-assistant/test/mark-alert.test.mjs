@@ -152,9 +152,9 @@ test('没有成交价时不提醒, 不能把 null 当成 0 跌破成本', async 
   assert.equal(verdict.side, 'safe', '也不能把状态改写成 hit')
 })
 
-test('标题与列表行都用小号淡字标出股票代码', async () => {
+test('代号不占列表行宽度, 只在标题与悬停卡片上出现', async () => {
   const { html: list } = await renderFloat(stateWith(quotes))
-  assert.match(list, /class="ssb-float-code"[^>]*>600519/, '列表行带代码')
+  assert.doesNotMatch(list, /class="ssb-float-code"/, '列表行不再带代号: 名称与读数独占一行')
   const { plugin, store } = await loadClient()
   store.set('ssb-floating', JSON.stringify({ ids: [stock.id], open: true, mode: 'kline', securityId: stock.id }))
   const kline = renderToStaticMarkup(React.createElement(plugin.__testing.FloatingTicker, { runtime: runtimeStub(stateWith(quotes)) }))
