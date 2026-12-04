@@ -7,20 +7,30 @@ test('配置拒绝重复能力路由与不同变量外的密钥字段', () => {
   assert.throws(() => parseConfiguration({ providers: [{ ...provider(), token: 'secret' }], routes: [] }))
   assert.equal(parseConfiguration({ providers: [provider()], routes: [route()] }).routes.length, 1)
 })
-// D1: Given全新安装 When取初始控制状态 Then四个免凭据源全开、八市场五能力路由齐备,配置自身合法
-test('初始控制状态内置免凭据默认实例与全市场五能力路由', () => {
+// D1: Given全新安装 When取初始控制状态 Then免凭据源全开、全部市场能力路由齐备,配置自身合法
+test('初始控制状态内置免凭据默认实例与全市场能力路由', () => {
   const control = initialControl()
-  const MARKETS = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON']
-  assert.equal(control.providers.length, 4, '四个免凭据源全开')
-  assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['eastmoney', 'sina', 'tencent', 'xueqiu'])
+  const EQUITY = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON']
+  assert.equal(control.providers.length, 6, '四个股票免凭据源 + 币安 + LBank')
+  assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['binance', 'eastmoney', 'lbank', 'sina', 'tencent', 'xueqiu'])
   for (const p of control.providers) { assert.equal(p.credentialRef, null, '默认实例不需要凭据'); assert.ok(p.budget.requestsPerMinute > 0) }
-  assert.equal(control.routes.length, MARKETS.length * 5, '五能力 × 八市场')
-  for (const m of MARKETS) for (const capability of ['search', 'quotes', 'kline', 'trend', 'catalog']) {
+  assert.equal(control.routes.length, EQUITY.length * 5 + 8, '股票五能力 + 两个虚拟币市场各四能力')
+  for (const m of EQUITY) for (const capability of ['search', 'quotes', 'kline', 'trend', 'catalog']) {
     const r = control.routes.find(route => route.market === m && route.capability === capability)
     assert.ok(r, `${m} 缺 ${capability} 路由`)
+    assert.equal(r.instrument, 'equity')
     const expected = capability === 'catalog' && (m === 'XSHG' || m === 'XSHE') ? 'sina' : 'eastmoney'
     assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, expected, `${m}/${capability} 主源`)
   }
+  // 虚拟币市场没有搜索与日历, 其余能力各配到自己的免凭据源
+  const cryptoSourceOf = { BINANCE: 'binance', LBANK: 'lbank' }
+  for (const [market, adapterId] of Object.entries(cryptoSourceOf)) for (const capability of ['catalog', 'quotes', 'kline', 'trend']) {
+    const r = control.routes.find(route => route.market === market && route.capability === capability)
+    assert.ok(r, `${market} 缺 ${capability} 路由`)
+    assert.equal(r.instrument, 'crypto')
+    assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, adapterId, `${market}/${capability} 主源`)
+  }
+  assert.ok(!control.routes.some(route => ['BINANCE', 'LBANK'].includes(route.market) && (route.capability === 'search' || route.capability === 'calendar')))
   // 备用源只允许出现在报价与K线类能力,且只在备用源探针可验证的市场
   const BACKUP_MARKETS = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS']
   const fallbacks = control.routes.filter(route => route.fallbackInstanceIds.length)
@@ -55,11 +65,13 @@ test('capability 枚举含 kline 且 klineQuerySchema 校验与默认值', () =>
   }
 })
 
-test('marketSchema 八市场且 routeSchema 引用同源', () => {
-  const markets = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON']
+test('marketSchema 全市场且 routeSchema 引用同源', () => {
+  const markets = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON', 'BINANCE', 'LBANK']
   assert.deepEqual(marketSchema.options, markets)
   for (const m of markets) assert.doesNotThrow(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', m, 'quotes'), primaryInstanceId: 'ts-one' }] }))
   assert.throws(() => parseConfiguration({ providers: [provider()], routes: [route('ts-one', 'XAMEX', 'quotes')] }))
+  // 证券类型必须与市场匹配: 股票市场配不了 crypto 路由
+  assert.throws(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', 'XSHG', 'quotes'), instrument: 'crypto' }] }))
 })
 
 test('kline 路由允许备源而 catalog 仍拒绝', () => {

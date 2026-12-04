@@ -52,6 +52,8 @@ function share(work, now, timers) {
   } }
 }
 export function createCollector({ getControl, router, registry, executor, resolveSecurity = null, changed = () => {}, touched = () => {}, now = Date.now, active = () => false, calendarState = () => ({ state: 'unknown' }), timers = globalThis, random = Math.random, ticks = null }) {
+  // 一次上游请求能带多少只由适配器自己声明: 再套一个更小的常量会把来源的真实批量压掉, 多出来的请求照样计入额度
+  const batchSizeOf = adapterId => Math.max(1, registry.get(adapterId).descriptor.maxQuoteBatch || 1)
   const quotes = new Map(), marketPhases = new Map(), periodicPhases = new Map(), rounds = new Map(), blocked = new Map(), failures = new Map(), controllers = new Set()
   let generation = 0, timer, stopped = false, lastStart = -Infinity, manualWaiters = 0
   const entries = () => Object.fromEntries([...quotes].map(([id, value]) => [id, structuredClone(value)]))
@@ -194,8 +196,9 @@ export function createCollector({ getControl, router, registry, executor, resolv
     const config = structuredClone(getControl()), gen = generation
     // 一轮刷新内市场状态只算一次: 逐证券/逐批次重复调 calendarState 会反复全量扫描日历缓存
     const phaseCache = new Map(), phaseOf = market => { if (!phaseCache.has(market)) phaseCache.set(market, calendarState(market)); return phaseCache.get(market) }
-    // 证券解析链: 对象形态(搜索候选peek, 客户端持有完整身份)直接构造; 字符串形态自选优先, 目录缓存兜底, 两者皆无拒 NOT_FOUND
-    const resolved = (ids || config.watchlist.order).map(id => typeof id === 'object' && id?.id ? makeSecurity(id.exchange, id.code, id.officialName || id.code, { catalogSource: 'peek' }) : config.watchlist.items[id] || resolveSecurity?.(id) || fail('NOT_FOUND', '自选证券不存在', 404))
+    // 证券解析链: 对象形态(搜索候选peek, 客户端持有完整身份)直接构造; 字符串形态自选优先, 目录缓存兜底, 两者皆无拒 NOT_FOUND。
+    // peek 带上逐对精度(虚拟币 0~12 位), 否则报价会按市场缺省精度归一
+    const resolved = (ids || config.watchlist.order).map(id => typeof id === 'object' && id?.id ? makeSecurity(id.exchange, id.code, id.officialName || id.code, { catalogSource: 'peek', priceScale: id.priceScale }) : config.watchlist.items[id] || resolveSecurity?.(id) || fail('NOT_FOUND', '自选证券不存在', 404))
     const securities = [...new Map(resolved.map(s => [s.id, s])).values()]
     const peek = ids ? new Set(securities.filter(s => config.watchlist.items[s.id] === undefined).map(s => s.id)) : null
     const acceptsCache = options.periodic || options.automatic
@@ -244,7 +247,7 @@ export function createCollector({ getControl, router, registry, executor, resolv
       const owned = new Set(list.map(s => s.id))
       const flight = share(async (signal, wanted, report) => {
         const pull = async (sel, basis = sel) => {
-          const size = Math.min(20, registry.get(sel.instance.adapterId).descriptor.maxQuoteBatch), out = []
+          const size = batchSizeOf(sel.instance.adapterId), out = []
           for (let start = 0; start < list.length; start += size) {
             const chunk = list.slice(start, start + size).filter(({ id }) => {
               if (wanted(id)) return true
@@ -340,7 +343,7 @@ export function createCollector({ getControl, router, registry, executor, resolv
         const until = blocked.get(route.id) || 0
         if (Number.isFinite(until)) available.push(until)
         const count = config.watchlist.order.filter(id => config.watchlist.items[id].exchange === market).length
-        const size = Math.min(20, registry.get(instance.adapterId).descriptor.maxQuoteBatch), batches = Math.ceil(count / size)
+        const size = batchSizeOf(instance.adapterId), batches = Math.ceil(count / size)
         const budget = instance.budget
         const total = groupCosts.get(instance.quotaGroup || instance.id) || { count: 0, limit: Infinity }
         total.count += batches

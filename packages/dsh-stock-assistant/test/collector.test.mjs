@@ -212,3 +212,20 @@ test('拍点随报价写入, 移除/重置/销毁时同步清理', async () => {
   c.dispose()
   assert.equal(calls.filter(call => call[0] === 'clear').length, 2, '销毁时也清')
 })
+
+test('报价批次按适配器声明的批量切分, 不另设更小的常量上限', async () => {
+  const list = Array.from({ length: 25 }, (_, index) => makeSecurity('XSHG', String(600600 + index), `样本${index}`))
+  const config = control()
+  config.watchlist = { order: list.map(s => s.id), items: Object.fromEntries(list.map(s => [s.id, s])) }
+  const router = createRouter(() => config)
+  const batches = []
+  const c = createCollector({
+    getControl: () => config, router, active: () => false,
+    // 声明 60: 25 只必须一次带完; 若被写死的 20 收窄, 这里会变成两批
+    registry: { get: () => ({ descriptor: { maxQuoteBatch: 60 } }) },
+    executor: { run: async (instance, capability, request) => { batches.push(request.securities.map(s => s.id)); return { items: [], errors: [] } } },
+  })
+  await c.refresh()
+  c.dispose()
+  assert.deepEqual(batches.map(batch => batch.length), [25], '声明多少就按多少切, 额度记账才与真实请求数一致')
+})

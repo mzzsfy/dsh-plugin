@@ -20,6 +20,8 @@ const klineBody = (instanceId, close) => ({ providerInstanceId: instanceId, fetc
 const trendBody = instanceId => ({ providerInstanceId: instanceId, fetchedAt: 1, complete: true, preClose: 10, candles: [candle('09:30', 10), candle('15:00', 11)] })
 
 const MARKETS = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON']
+// 默认配置覆盖全部市场: 股票八市场 + 两个虚拟币市场
+const ALL_MARKETS = [...MARKETS, 'BINANCE', 'LBANK']
 
 // 两个假适配器: 一个声明分时, 一个只有 K 线。名字不能借用真实来源: 真实腾讯已经声明 trend
 function adapters() {
@@ -57,14 +59,14 @@ test('默认配置给每个市场一条独立的分时路由, 主源声明了 tr
   const app = await createApplication({ storageDomain: memoryStorage(), env: {}, now: () => 1000 })
   try {
     const snap = app.snapshot(), routes = snap.control.routes
-    assert.deepEqual(idsOf(routes), MARKETS.map(market => `${market.toLowerCase()}-trend`).sort())
+    assert.deepEqual(idsOf(routes), ALL_MARKETS.map(market => `${market.toLowerCase()}-trend`).sort())
     const targets = new Map(snap.adapters.map(a => [a.adapterId, a.capabilities]))
     for (const route of routes.filter(r => r.capability === 'trend')) {
       const instance = snap.control.providers.find(p => p.id === route.primaryInstanceId)
       assert.equal(targets.get(instance.adapterId).includes('trend'), true, `${route.id} 的主源必须声明分时`)
     }
     // 推荐配置也要生成分时: 应用它时不剪枝, 缺了就等于装完没有分时
-    assert.equal(idsOf(snap.suggested.routes).length, 8)
+    assert.equal(idsOf(snap.suggested.routes).length, 10)
     // 分时子额度要覆盖浮窗最快档(3 秒一拍 = 20 次/分), 顶格会自己限流
     assert.equal(snap.control.providers.find(p => p.adapterId === 'eastmoney').budget.capabilityLimits.trend, 30)
   } finally { await app.close() }
