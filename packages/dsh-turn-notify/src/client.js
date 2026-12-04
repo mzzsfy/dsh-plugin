@@ -748,10 +748,8 @@ window.__ModuleLoader__.load({
       projectionCursor = payload.version
       soundMapping = payload.soundMapping || {}
       sessionHighlightEnabled = readSessionHighlightEnabled()
-      if (!sessionHighlightEnabled && sessionHighlights.size > 0) {
-        sessionHighlights.clear()
-        clearSessionHighlightClasses()
-      }
+      // 开关关闭只撤通知高亮;主动待处理标记保留并继续闪烁
+      if (!sessionHighlightEnabled && sessionHighlights.size > 0) pruneNotificationHighlights()
       const units = payload.units || []
       const liveIds = new Set(units.map((unit) => unit.id))
       // 提醒注册仅由"已处理"事实清除(F22 决策):点击行/聚焦当前会话/会话新回合;
@@ -867,7 +865,7 @@ window.__ModuleLoader__.load({
     // ---- 会话行高亮:通知投递即脉冲闪烁侧边栏对应会话,点击该行清除 ----
 
     const SESSION_HL_CLASS = 'tn-sess-hl'
-    // 集合上限:用户始终不点击时防无界增长,超限淘汰最旧(插入序即迭代序)
+    // 集合上限:通知高亮与主动标记共用,防无界增长;超限淘汰最旧(插入序即迭代序)
     const SESSION_HL_MAX = 20
     const sessionHighlights = new Map()
     // 会话高亮为纯本机 UI 行为:开关存 localStorage,存储不可用按默认开
@@ -881,13 +879,23 @@ window.__ModuleLoader__.load({
         else window.localStorage.setItem(KEY_SESSION_HL, '0')
       } catch { /* 存储不可用时开关仍可点,本次会话生效 */ }
       sessionHighlightEnabled = on
-      if (!on) {
-        sessionHighlights.clear()
-        clearSessionHighlightClasses()
-      }
+      // 开关只管通知高亮;主动待处理标记是用户显式动作,不随之停用
+      if (!on) pruneNotificationHighlights()
+    }
+    function pruneNotificationHighlights() {
+      for (const [sessionId, entry] of [...sessionHighlights]) if (entry.manual !== true) sessionHighlights.delete(sessionId)
+      clearSessionHighlightClasses()
     }
     let sessionHighlightEnabled = readSessionHighlightEnabled()
 
+    // ---- 主动标记待处理:会话菜单显式标记,像未读一样黄色脉冲,打开该会话即清除 ----
+    // 纯内存状态(刷新即无)、复用等待审批黄色;不参与跨窗口同步与通知染色。
+    const PENDING_MARK_CATEGORY = 'approval'
+    // 450=复制 Session ID,500=在应用中打开;取两者之间,与截图菜单分组一致
+    const PENDING_MARK_MENU_ORDER = 480
+    const PENDING_MARK_ICON_KEY = 'turn-notify.pending'
+    const PENDING_MARK_LABEL = '标记为待处理'
+    const PENDING_MARK_CANCEL_LABEL = '取消待处理标记'
     const hasSessionId = (unit) => typeof unit.sessionId === 'string' && unit.sessionId.length > 0
     const SESSION_ROW_SELECTOR = '[data-row-key]'
     const SESSION_ROW_PREFIX = 'session:'
@@ -945,7 +953,11 @@ window.__ModuleLoader__.load({
         if (target !== key || merged.has(target)) changed = true
         const next = rootId === null ? { ...entry, rootSessionId: null } : { ...entry, rootSessionId: rootId }
         const previous = merged.get(target)
-        merged.set(target, previous === undefined ? next : { ...previous, ...next })
+        // 主动标记与同目标的子会话通知合并时整体保留标记条目(分类色与已读口径都不被通知改写)
+        merged.set(target, previous === undefined ? next
+          : previous.manual === true ? previous
+            : next.manual === true ? next
+              : { ...previous, ...next })
       }
       if (!changed) return
       sessionHighlights.clear()
@@ -960,6 +972,8 @@ window.__ModuleLoader__.load({
       if (sessionId === undefined) return
       const current = currentSessionId()
       if (engaged && current !== null && (rootSessionIdOf(current) ?? current) === sessionId) return
+      // 主动标记优先于通知分类色:用户显式设的待处理不被后续通知改写
+      if (isPendingMark(sessionId)) return
       sessionHighlights.delete(sessionId)
       if (sessionHighlights.size >= SESSION_HL_MAX) sessionHighlights.delete(sessionHighlights.keys().next().value)
       sessionHighlights.set(sessionId, {
@@ -970,20 +984,93 @@ window.__ModuleLoader__.load({
       })
     }
 
+    // 菜单标记与清除:键统一落根会话,与通知高亮同口径;环状父子链不落条目(无行可挂)
+    function pendingMarkRoot(sessionId) {
+      return rootSessionIdOf(sessionId)
+    }
+    // 当前会话根 id:不受聚焦门控,失焦期间的会话切换同样被观测
+    function observedCurrentRoot() {
+      const current = currentSessionId()
+      return current === null ? null : (rootSessionIdOf(current) ?? current)
+    }
+    function isPendingMark(rootId) {
+      return sessionHighlights.get(rootId)?.manual === true
+    }
+    // 标记时记录是否正在看该会话:未在看即 away,重新进入才视为已处理
+    function setPendingMark(sessionId) {
+      const rootId = pendingMarkRoot(sessionId)
+      if (typeof rootId !== 'string' || rootId.length === 0) return
+      sessionHighlights.delete(rootId)
+      if (sessionHighlights.size >= SESSION_HL_MAX) sessionHighlights.delete(sessionHighlights.keys().next().value)
+      sessionHighlights.set(rootId, {
+        category: PENDING_MARK_CATEGORY, sessionId: rootId, rootSessionId: rootId, manual: true,
+        away: observedCurrentRoot() !== rootId,
+      })
+      applySessionHighlights()
+    }
+    function clearPendingMark(rootId) {
+      if (!isPendingMark(rootId)) return
+      sessionHighlights.delete(rootId)
+      applySessionHighlights()
+    }
+    // 菜单项:标签在每次打开时现读状态;图标 key 由本包注册到 keyed 槽位
+    function pendingMenuActions(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return []
+      const rootId = pendingMarkRoot(sessionId)
+      if (typeof rootId !== 'string' || rootId.length === 0) return []
+      const marked = isPendingMark(rootId)
+      return [{
+        id: 'pending',
+        label: marked ? PENDING_MARK_CANCEL_LABEL : PENDING_MARK_LABEL,
+        icon: { key: PENDING_MARK_ICON_KEY },
+        run: marked ? () => clearPendingMark(rootId) : () => setPendingMark(rootId),
+      }]
+    }
+    // 菜单图标:时钟轮廓,与官方 16px 菜单图标同尺寸并继承前景色
+    function PendingMarkIcon() {
+      return h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+        h('circle', { cx: 8, cy: 8, r: 6, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M8 4.8V8l2.2 1.6', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+    }
+
+    // 观察器入口判定:通知高亮受开关约束,主动标记始终需要补挂
+    function highlightWorkPending() {
+      if (sessionHighlights.size === 0) return false
+      if (sessionHighlightEnabled) return true
+      for (const entry of sessionHighlights.values()) if (entry.manual === true) return true
+      return false
+    }
+
     // 增量重应用:仅补缺失类,不产生多余 DOM 写,防 MutationObserver 回调自我触发成环;
-    // 快照遍历:行进入运行状态时清理对应条目,迭代中删除不改快照
+    // 快照遍历:行进入运行状态时清理对应条目(主动标记保留,运行结束后补挂),
+    // 迭代中删除不改快照
     function applySessionHighlights() {
       if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
       migrateSessionHighlights()
       const current = isEngaged() ? currentSessionId() : null
       if (current !== null) markSessionHandled(current)
-      if (!sessionHighlightEnabled) return
+      // 打开即已读:标记过的会话重新成为当前会话即视为已处理;标记时正在看的会话
+      // 保持闪烁,离开过(away)才在重新进入时清除。观测不受聚焦门控。
+      const currentRoot = observedCurrentRoot()
+      if (currentRoot !== null) {
+        for (const [sessionId, entry] of sessionHighlights) {
+          if (entry.manual !== true) continue
+          if (sessionId === currentRoot) {
+            if (entry.away === true) sessionHighlights.delete(sessionId)
+          } else {
+            entry.away = true
+          }
+        }
+      }
       const wanted = new Map()
       for (const [sessionId, entry] of [...sessionHighlights]) {
+        const pending = entry.manual === true
+        // 通知高亮受"通知会话闪烁"开关约束;主动标记是用户显式动作,不随该开关停用
+        if (!pending && !sessionHighlightEnabled) continue
         const row = findSessionRow(sessionId)
         if (!row) continue
         if (isRowRunning(row)) {
-          sessionHighlights.delete(sessionId)
+          if (!pending) sessionHighlights.delete(sessionId)
           continue
         }
         const category = entry.category
@@ -999,12 +1086,17 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // 开关关闭或点击清除后的类清理:移除本插件前缀的全部类
-    function clearSessionHighlightClasses() {
+    // 移除本插件前缀的全部行类;keepPending 时主动标记行保留(开关关闭路径),
+    // 卸载路径传 false 连同标记一并清除
+    function clearSessionHighlightClasses(keepPending = true) {
       if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
       const marked = document.querySelectorAll('.' + SESSION_HL_CLASS)
       for (let index = 0; index < marked.length; index += 1) {
-        marked[index].className = marked[index].className.split(' ').filter((name) => name !== SESSION_HL_CLASS && name.indexOf(SESSION_HL_CLASS + '--') !== 0).join(' ')
+        const row = marked[index]
+        const key = keepPending && typeof row.getAttribute === 'function' ? row.getAttribute('data-row-key') : null
+        const sessionId = typeof key === 'string' && key.startsWith(SESSION_ROW_PREFIX) ? key.slice(SESSION_ROW_PREFIX.length) : null
+        if (sessionId !== null && isPendingMark(sessionId)) continue
+        row.className = row.className.split(' ').filter((name) => name !== SESSION_HL_CLASS && name.indexOf(SESSION_HL_CLASS + '--') !== 0).join(' ')
       }
     }
 
@@ -1026,11 +1118,11 @@ window.__ModuleLoader__.load({
       // 防 undefined 初始态使在途判定恒真、帧永不排程
       window[KEY_HL_FRAME] = 0
       const observer = new MutationObserver(() => {
-        if (!sessionHighlightEnabled || sessionHighlights.size === 0) return
+        if (!highlightWorkPending()) return
         if (window[KEY_HL_FRAME] !== 0) return
         window[KEY_HL_FRAME] = requestAnimationFrame(() => {
           window[KEY_HL_FRAME] = 0
-          if (sessionHighlightEnabled && sessionHighlights.size > 0) applySessionHighlights()
+          if (highlightWorkPending()) applySessionHighlights()
         })
       })
       observer.observe(document.body, { childList: true, subtree: true })
@@ -1303,11 +1395,16 @@ window.__ModuleLoader__.load({
       }
       localSet(key, String(now))
     }
-    // 高亮清除单点:本窗处理与他窗已处理信号共用,保证集合条目与行类同步移除
+    // 高亮清除单点:本窗处理与他窗已处理信号共用,保证集合条目与行类同步移除;
+    // 主动待处理标记只由打开会话/菜单取消清除,不随通知已读通道消失
     function clearSessionHighlight(sessionId) {
+      let keptPending = false
       for (const [key, entry] of [...sessionHighlights]) {
-        if (key === sessionId || entry.sessionId === sessionId || highlightEntryRoot(entry) === sessionId) sessionHighlights.delete(key)
+        if (key !== sessionId && entry.sessionId !== sessionId && highlightEntryRoot(entry) !== sessionId) continue
+        if (entry.manual === true) { keptPending = true; continue }
+        sessionHighlights.delete(key)
       }
+      if (keptPending) return
       const row = findSessionRow(sessionId)
       if (row) removeRowHighlight(row)
     }
@@ -1454,7 +1551,7 @@ window.__ModuleLoader__.load({
           if (typeof handledListener === 'function') window.removeEventListener('storage', handledListener)
           if (typeof window[KEY_HL_FRAME] === 'number') cancelAnimationFrame(window[KEY_HL_FRAME])
           sessionHighlights.clear()
-          clearSessionHighlightClasses()
+          clearSessionHighlightClasses(false)
           for (const [key, value] of [[KEY_HL_LISTENER, highlightListener], [KEY_HL_VISIBLE, highlightVisibility], [KEY_HL_OBSERVER, highlightObserver], [KEY_HANDLED_LISTENER, handledListener], [KEY_POLL_TOKEN, controller], [KEY_POLL_DISPOSE, dispose]]) {
             if (window[key] === value) delete window[key]
           }
@@ -2634,6 +2731,16 @@ window.__ModuleLoader__.load({
         // 激活即订阅:通知链路不依赖设置面板是否打开过
         const uiWorkspace = ctx.get('uiWorkspace')
         ctx.effect(() => start(bus, { sessions, uiWorkspace }), 'turn-notify notifications')
+        // 主动标记待处理:会话行右键/「...」与会话头部菜单共用同一贡献;
+        // 菜单服务缺席时仅此入口不激活,不影响通知、运行标记与设置页
+        ctx.inject(['contextMenus'], (menuCtx) => {
+          for (const target of ['session', 'sessionHeader']) {
+            menuCtx.effect(() => menuCtx.get('contextMenus').register({
+              id: 'turn-notify.pending', target, order: PENDING_MARK_MENU_ORDER,
+              resolve: ({ sessionId }) => pendingMenuActions(sessionId),
+            }), 'turn-notify pending mark menu: ' + target)
+          }
+        })
         // 工作区文件夹运行标记:服务快照投影 + DOM 组容器下标对位,状态变化经
         // 订阅与 DOM 变更(合并窗口)双通道驱动;开关读宿主配置,变更刷新页面生效
         // 所需服务缺席时仅运行标记不激活,不阻塞通知、音效与设置页。
@@ -2778,6 +2885,9 @@ window.__ModuleLoader__.load({
             { name: 'settings.section', id: 'turn-notify', order: 41, label: '消息通知' },
             () => React.createElement(TurnNotifyApp),
           ))
+        // 菜单图标 keyed 槽位:槽位未声明时注入悬停,不阻塞设置页与通知
+        ctx.slots.inject('contextMenu.icon', () => ctx.slots.register(
+          { name: 'contextMenu.icon', key: PENDING_MARK_ICON_KEY }, PendingMarkIcon))
       },
       // 测试钩子:供全链路集成测试注入 stub 后取内部函数,生产无消费方;
       // 页内通知的展示结果经 require 桩捕获,不在本包断言
