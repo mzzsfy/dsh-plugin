@@ -3790,6 +3790,10 @@ window.__ModuleLoader__.load({
 .ssb-row-tip-code { font-size:10px; font-weight:400; color:var(--ssb-text-dim); }
 .ssb-row-tip-quote { display:flex; gap:10px; margin-bottom:2px; }
 .ssb-row-tip-hint { margin-top:4px; font-size:6px; color:var(--ssb-text-dim); opacity:.75; }
+/* 宿主 Tooltip 把箭头绝对定位在提示框底边之外, 而它的滚动容器就是提示框本身: 箭头落在底边时
+   框内凭空多出 7px 可滚区, 卡片右侧挂出一条滚动条。这里只关掉装本插件卡片的提示框的滚动,
+   不动共享组件, 也不影响其他插件的长提示 */
+.dct-tip:has(> .ssb-row-tip) { overflow: visible; }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
 .ssb-float-offline { margin:4px 0 0; font-size:11px; line-height:1.4; color:var(--ssb-text-dim); }
 .ssb-table th.ssb-number { text-align:right; }.ssb-table th.ssb-col-status { text-align:right; }
