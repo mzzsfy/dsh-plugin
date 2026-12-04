@@ -21,7 +21,6 @@ const NAME_HAS_LETTER_RE = /[a-z]/
 const IDLE_STOP_MIN = 0
 const IDLE_STOP_MAX = 24 * 60
 const DEFAULT_IDLE_STOP_MINUTES = 10
-const MS_PER_MINUTE = 60 * 1000
 const ENTRY_PATH = 'path'
 const ENTRY_SUBDOMAIN = 'subdomain'
 const ENTRY_LABELS = { path: '路径', subdomain: '子域名' }
@@ -157,8 +156,10 @@ function statsTextOf(stats, now) {
 
 // 阈值缺失或非法按默认值展示: 与 host 半区的 fail-safe 一致
 function idleStopMinutesOf(ui) {
-  const value = Number(ui?.idleStopMinutes)
-  return Number.isInteger(value) && value >= IDLE_STOP_MIN && value <= IDLE_STOP_MAX ? value : DEFAULT_IDLE_STOP_MINUTES
+  const value = ui?.idleStopMinutes
+  return typeof value === 'number' && Number.isInteger(value) && value >= IDLE_STOP_MIN && value <= IDLE_STOP_MAX
+    ? value
+    : DEFAULT_IDLE_STOP_MINUTES
 }
 
 function idlePolicyText(ui) {
@@ -823,7 +824,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           h('span', null, vm.statsText),
           row.autoStoppedAt === undefined
             ? null
-            : h('span', { className: 'tu-badge tu-badge--warn', title: '最后请求时间 ' + formatCreatedAtFull(row.lastAccessAt) }, '空闲自动停用'),
+            : h('span', { className: 'tu-badge tu-badge--warn', title: '空闲自动停用于 ' + formatCreatedAtFull(row.autoStoppedAt) }, '空闲自动停用'),
           vm.localOnly ? h('span', { className: 'tu-badge' }, '仅本机') : null),
         row.error !== undefined ? h('div', { className: 'tu-row__error', role: 'alert' }, row.error) : null)
     }
@@ -869,6 +870,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [draft, setDraft] = useState(String(saved > IDLE_STOP_MIN ? saved : DEFAULT_IDLE_STOP_MINUTES))
       const [error, setError] = useState('')
       const [saving, setSaving] = useState(false)
+      const aliveRef = useRef(true)
+      useEffect(() => () => { aliveRef.current = false }, [])
       // 只在服务端值变化时回填, 避免后台刷新冲掉正在编辑的数字
       useEffect(() => {
         setEnabled(saved > IDLE_STOP_MIN)
@@ -884,6 +887,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         setSaving(true)
         setError('')
         const outcome = await request('POST', '/ui-settings', { idleStopMinutes: enabled ? minutes : IDLE_STOP_MIN })
+        if (!aliveRef.current) return
         setSaving(false)
         if (!outcome.ok || outcome.data?.ok === false) {
           setError(outcome.data?.error ?? outcome.error ?? '保存失败')

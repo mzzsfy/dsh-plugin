@@ -673,8 +673,9 @@ export function apply(ctx, config) {
       requestLog.trim()
     }
     // 阈值非法(配置被改坏/旧形态)回退默认而不是 0: 关闭必须是显式选择
-    const idleMinutes = Number(readPref('idleStopMinutes'))
-    idleStopMinutes = Number.isInteger(idleMinutes) && idleMinutes >= IDLE_STOP_MIN && idleMinutes <= IDLE_STOP_MAX
+    const idleMinutes = readPref('idleStopMinutes')
+    idleStopMinutes = typeof idleMinutes === 'number' && Number.isInteger(idleMinutes)
+      && idleMinutes >= IDLE_STOP_MIN && idleMinutes <= IDLE_STOP_MAX
       ? idleMinutes
       : DEFAULT_IDLE_STOP_MINUTES
     syncToolsRegistration()
@@ -711,9 +712,9 @@ export function apply(ctx, config) {
   function activate(row) {
     if (row.enabled === false) return
     statsOf(row)
-    // 激活即计时起点; 每次启动/重新启用都给满一个空闲窗口, 不因重启永久暴露
+    // 激活即计时起点; 每次启动/重新启用都给满一个空闲窗口, 不因重启永久暴露。
+    // 不动 inflight: 重新激活时仍在途的旧请求由它自己的 close 收尾, 清零会把账算到新请求上
     row.lastAccessAt = new Date().toISOString()
-    row.inflight = 0
     if (row.entry === ENTRY_PATH) row.disposeRoutes = registerRoutes(row)
     tunnels.set(row.name, row)
   }

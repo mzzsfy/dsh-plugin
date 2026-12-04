@@ -25,6 +25,7 @@ export function createClientHarness(options = {}) {
     visibilityState: options.visibilityState ?? 'visible',
     stopResult: options.stopResult ?? { stopped: 0, total: 0 },
     stopFailure: options.stopFailure,
+    ui: options.ui ?? {},
     requests: [],
     toasts: [],
     buckets: new Map(SLOT_BUCKETS.map((name) => [name, new Set()])),
@@ -75,8 +76,14 @@ export function createClientHarness(options = {}) {
     },
     useCallback: (fn) => fn,
     // 布局副作用在替身里按普通副作用处理: 只验证效果, 不模拟帧时序
-    useEffect: (fn) => { state.currentHooks.index += 1; state.pendingEffects.push({ path: state.currentPath, fn }) },
-    useLayoutEffect: (fn) => { state.currentHooks.index += 1; state.pendingEffects.push({ path: state.currentPath, fn }) },
+    useEffect: (fn, deps) => {
+      const slot = state.currentHooks.index++
+      state.pendingEffects.push({ path: state.currentPath, slot, fn, deps })
+    },
+    useLayoutEffect: (fn, deps) => {
+      const slot = state.currentHooks.index++
+      state.pendingEffects.push({ path: state.currentPath, slot, fn, deps })
+    },
   }
 
   const tools = {
@@ -120,7 +127,7 @@ export function createClientHarness(options = {}) {
         if (state.stopFailure !== undefined) return { ok: false, status: 400, json: async () => ({ error: state.stopFailure }) }
         payload = { ok: true, ...state.stopResult }
       } else if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
-      else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...(options.ui ?? {}) }, total: state.rows.length, lanOrigin: state.lanOrigin }
+      else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
       else if (url.startsWith('/api/tunnel/ports')) payload = { supported: true, scannedAt: '2026-11-15T10:00:00.000Z', items: state.ports }
       else if (url.startsWith('/api/tunnel/probe')) payload = { ok: true, listening: true, health: { state: 'online' } }
       return { ok: true, status: 200, json: async () => payload }
@@ -162,10 +169,15 @@ export function createClientHarness(options = {}) {
 
   // 组件按树内路径持有 hook 槽: 重渲染时同一路径取回自己的状态, 与调用顺序解耦
   function hooksOf(path) {
-    if (!state.hookSets.has(path)) state.hookSets.set(path, { index: 0, states: [], refs: [], effectsRan: false })
+    if (!state.hookSets.has(path)) state.hookSets.set(path, { index: 0, states: [], refs: [], effectDeps: [], effectRuns: [] })
     const hooks = state.hookSets.get(path)
     hooks.index = 0
     return hooks
+  }
+
+  function sameDeps(previous, next) {
+    if (!Array.isArray(previous) || !Array.isArray(next) || previous.length !== next.length) return false
+    return previous.every((value, index) => Object.is(value, next[index]))
   }
 
   function renderTree(element, path) {
@@ -190,15 +202,20 @@ export function createClientHarness(options = {}) {
     return { ...element, props: { ...element.props, children: renderTree(element.props?.children, path) } }
   }
 
-  // 一次渲染: 首次出现的组件执行其副作用(异步结果由调用方 await 后重渲染), 已挂载组件不重放
+  // 一次渲染: 首个渲染轮次执行副作用(异步结果由调用方 await 后重渲染)。已跑过的副作用,
+  // 声明了依赖数组且依赖未变时不重放(与 React 依赖语义对齐); 未声明依赖只跑首轮,
+  // 保持既有用例的请求计数稳定。每个副作用独立记槽, 不再让同组件第二个副作用被吞掉
   function renderPass(name, entry) {
     state.pendingEffects = []
     const tree = renderTree(entry.component(), name)
     const effects = state.pendingEffects.splice(0)
     for (const effect of effects) {
       const hooks = hooksOf(effect.path)
-      if (hooks.effectsRan) continue
-      hooks.effectsRan = true
+      const ran = hooks.effectRuns[effect.slot] === true
+      const reusable = ran && (effect.deps === undefined || sameDeps(hooks.effectDeps[effect.slot], effect.deps))
+      hooks.effectRuns[effect.slot] = true
+      hooks.effectDeps[effect.slot] = effect.deps
+      if (reusable) continue
       const cleanup = effect.fn()
       if (typeof cleanup === 'function') state.componentCleanups.push(cleanup)
     }
@@ -233,6 +250,9 @@ export function createClientHarness(options = {}) {
     pluginCardCount: () => state.buckets.get('settings.plugin.item').size + state.buckets.get('plugins.bundle.config').size,
     publish() {
       for (const subscription of [...state.subscriptions]) subscription.listener(null)
+    },
+    setUi(next) {
+      state.ui = next
     },
     reset() {
       for (const subscription of [...state.subscriptions]) subscription.onReset?.()

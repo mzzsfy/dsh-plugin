@@ -92,6 +92,32 @@ test('Given 关闭开关 When 保存 Then 写回 0 且输入框禁用', async ()
   assert.deepEqual(saved.body, { idleStopMinutes: 0 })
 })
 
+test('Given 服务端阈值变化 When 重渲染 Then 回填新值; 仅后台刷新不覆盖编辑中的数字', async () => {
+  const harness = sectionOf({ idleStopMinutes: 10 })
+  harness.renderSection()
+  await tick()
+  harness.renderSection()
+  const before = findAll(harness.renderSection(), (node) => node.props?.['aria-label'] === '空闲停用分钟数')[0]
+  assert.equal(before.props.value, '10')
+
+  // 编辑但未保存: 服务端值未变, 回填副作用不得重放
+  before.props.onChange({ target: { value: '7' } })
+  harness.publish()
+  await tick()
+  const editing = findAll(harness.renderSection(), (node) => node.props?.['aria-label'] === '空闲停用分钟数')[0]
+  assert.equal(editing.props.value, '7', '后台刷新不得冲掉编辑中的数字')
+
+  // 服务端值变化: 回填开关与分钟数
+  harness.setUi({ idleStopMinutes: 30 })
+  harness.publish()
+  await tick()
+  harness.renderSection()
+  const tree = harness.renderSection()
+  const after = findAll(tree, (node) => node.props?.['aria-label'] === '空闲停用分钟数')[0]
+  assert.equal(after.props.value, '30')
+  assert.match(textOf(tree), /空闲 30 分钟自动停用/)
+})
+
 test('Given 自动停用行 When 渲染 Then 行内标注原因, 列表头显示关闭策略', async () => {
   const row = {
     name: 'gone',
@@ -112,6 +138,6 @@ test('Given 自动停用行 When 渲染 Then 行内标注原因, 列表头显示
   const text = textOf(tree)
   assert.match(text, /空闲自动停用/)
   assert.match(text, /空闲停用已关闭/)
-  const badge = findAll(tree, (node) => node.props?.title?.startsWith('最后请求时间'))[0]
+  const badge = findAll(tree, (node) => node.props?.title?.startsWith('空闲自动停用于'))[0]
   assert.ok(badge, '自动停用行要标注原因')
 })
