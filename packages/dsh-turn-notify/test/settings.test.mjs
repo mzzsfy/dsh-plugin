@@ -43,7 +43,11 @@ function fixture({ config: seed = {}, prefs = {}, permission = 'granted', saveFa
   }
   const Notification = permission === 'unavailable' ? undefined : { permission }
   new Function('window', 'document', 'fetch', 'Notification', source)(window, doc, fetch, Notification)
-  mod.apply({ get: () => ({}), inject() {}, effect() {}, slots: { inject: (_name, fn) => fn(), register: (_entry, render) => { component = render().type } } })
+  mod.apply({ get: () => ({}), inject() {}, effect() {}, slots: {
+    // 只材料化设置分区;菜单图标 keyed 注册不参与面板渲染
+    inject: (name, fn) => { if (name === 'settings.section') fn() },
+    register: (_entry, render) => { component = render().type },
+  } })
   const render = () => { cursor = 0; refCursor = 0; const tree = component(); firstRender = false; return tree }
   const find = predicate => nodes(render()).find(predicate)
   const control = name => find(n => n.props['aria-label'] === name || (n.type === 'input' && n.props.type === 'checkbox' && text(nodes(render()).find(p => p.type === 'label' && nodes(p).includes(n))) === name))

@@ -1266,18 +1266,23 @@ test('激活即启动轮询:apply 注册设置分区且 start 已执行', async 
   // sessions/workspaces 服务桩:文件夹运行标记的注入面(订阅桩不做任何事;
   // 本测试 document 桩无 querySelectorAll,fold effect 装配即干净退出)
   const serviceStub = { list: { subscribe: () => () => {}, getSnapshot: () => ({}) } }
+  const menus = []
   mod.apply({
     get: (name) => (name === 'sessions' || name === 'workspaces' ? serviceStub : undefined),
     inject: (names, callback) => {
-      assert.ok(JSON.stringify(names) === '["jobs","uiSession"]' || JSON.stringify(names) === '["uiWorkspace"]')
-      callback({ get: () => ({}), effect: (fn) => { effects.push(fn()) } })
+      assert.ok(JSON.stringify(names) === '["jobs","uiSession"]' || JSON.stringify(names) === '["uiWorkspace"]' || JSON.stringify(names) === '["contextMenus"]')
+      const services = { contextMenus: { register: (contribution) => { menus.push(contribution); return () => {} } } }
+      callback({ get: (name) => services[name] ?? {}, effect: (fn) => { effects.push(fn()) } })
     },
     slots: { inject: (name, fn) => { injected.push([name, fn]) } },
     effect: (fn) => { effects.push(fn()) },
   })
-  assert.equal(effects.length, 5, '会话导航、文档级样式、跨插件通知入口、通知订阅与文件夹运行标记五个 effect 均已挂载')
+  assert.equal(effects.length, 7, '会话导航、文档级样式、跨插件通知入口、通知订阅、文件夹运行标记与两条待处理菜单 effect 均已挂载')
+  assert.deepEqual(menus.map(item => [item.target, item.order, item.id]), [
+    ['session', 480, 'turn-notify.pending'], ['sessionHeader', 480, 'turn-notify.pending'],
+  ], '会话行与会话头部菜单按同一顺序注册待处理入口')
   assert.equal(styleTags[0].attrs['data-plugin'], '@mzzsfy/dsh-turn-notify', '样式自带 data-plugin,防宿主 claimStyles 误归属后随他插件 HMR 整批误删')
-  assert.deepEqual(injected.map(([name]) => name), ['settings.section'], '页内通知展示已移交公共依赖包,不再注入 shell.overlay')
+  assert.deepEqual(injected.map(([name]) => name), ['settings.section', 'contextMenu.icon'], '页内通知展示已移交公共依赖包;菜单图标经 keyed 槽位自注册')
   // start 已执行:音效清单被首拉;轮询定时器 unref,不阻止测试进程退出
   await new Promise((resolve) => { setTimeout(resolve, 0) })
   assert.ok(fetched.indexOf('/api/turn-notify/sounds') >= 0)
@@ -1302,7 +1307,7 @@ test('Given 偏好面板 When 选择样式与预览 Then 保存本机偏好并�
   mod.apply({
     get: () => ({}), inject() {}, effect() {},
     slots: {
-      inject: (_name, register) => register(),
+      inject: (name, register) => { if (name === 'settings.section') register() },
       register: (_entry, render) => { component = render().type },
     },
   })

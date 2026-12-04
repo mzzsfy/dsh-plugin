@@ -38,6 +38,15 @@ function makeTunnelsApi() {
       const removed = rows.delete(name)
       return { ok: true, removed }
     },
+    stopAll() {
+      let stopped = 0
+      for (const row of rows.values()) {
+        if (row.enabled === false) continue
+        row.enabled = false
+        stopped += 1
+      }
+      return { ok: true, stopped, total: rows.size }
+    },
     logs(args = {}) {
       const items = [
         { at: '2026-11-23T10:00:00.000Z', tunnel: 'app', kind: 'http', method: 'GET', path: '/p/app/a', status: 200, ms: 2 },
@@ -159,6 +168,21 @@ test('GET logs 透传过滤与 limit, 非法数值不抛错', async () => {
   const badLimit = await call(api, 'GET', '/api/tunnel/logs?limit=abc')
   assert.equal(badLimit.status, 200)
   assert.equal(badLimit.payload.items.length, 3)
+})
+
+test('POST stop 停止全部: Given 两条启用一条已停用 Then 只数运行中的, 条目全部保留', async () => {
+  const { tunnelsApi, api } = makeApi()
+  await call(api, 'POST', '/api/tunnel/tunnels', { name: 'app', targetPort: 80 })
+  await call(api, 'POST', '/api/tunnel/tunnels', { name: 'web', targetPort: 81 })
+  await call(api, 'POST', '/api/tunnel/tunnels', { name: 'off', targetPort: 82 })
+  await call(api, 'PATCH', '/api/tunnel/tunnels/off', { enabled: false })
+  const res = await call(api, 'POST', '/api/tunnel/stop', {})
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.payload, { ok: true, stopped: 2, total: 3 })
+  assert.equal(tunnelsApi.rows.size, 3, '停止不是删除')
+  assert.equal([...tunnelsApi.rows.values()].every((row) => row.enabled === false), true)
+  const again = await call(api, 'POST', '/api/tunnel/stop', {})
+  assert.deepEqual(again.payload, { ok: true, stopped: 0, total: 3 }, '幂等')
 })
 
 test('GET status 携带 ui 与 total', async () => {

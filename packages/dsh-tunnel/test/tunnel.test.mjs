@@ -1033,3 +1033,90 @@ test('场景33 管理面写路由统一闸门: Given DELETE 无 JSON content-typ
   assert.equal(allowed.status, 200)
   assert.equal(JSON.parse(allowed.body).removed, true)
 })
+
+test('场景38 停止全部: Given path 与 subdomain 各一条加一条已停用 When POST /api/tunnel/stop Then 路由全摘、upgrade 回收、条目保留为停用、重启不恢复', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('target') })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  cleanup.push(() => host.dispose())
+  assert.equal((await open(plugin, { name: 'app', targetPort: target.port, entry: 'path' })).ok, true)
+  assert.equal((await open(plugin, { name: 'web', targetPort: target.port, entry: 'subdomain' })).ok, true)
+  assert.equal((await open(plugin, { name: 'gone', targetPort: target.port, entry: 'path' })).ok, true)
+  const parked = await request(host, '/api/tunnel/tunnels/gone', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  })
+  assert.equal(parked.status, 200)
+  assert.equal(tunnelPrefixCount(host), 1, '停用行的前缀已摘除')
+
+  const pathSocket = await openPersistentUpgrade(host, `127.0.0.1:${host.port}`, '/p/app/ws')
+  const hostSocket = await openPersistentUpgrade(host, 'web.example.com')
+  assert.equal(await probeSocket(pathSocket, 'before-stop'), 'before-stop')
+  assert.equal(await probeSocket(hostSocket, 'before-stop'), 'before-stop')
+  const pathClosed = new Promise((resolve) => pathSocket.once('close', () => resolve(true)))
+  const hostClosed = new Promise((resolve) => hostSocket.once('close', () => resolve(true)))
+
+  const stopped = await request(host, '/api/tunnel/stop', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(stopped.status, 200)
+  assert.deepEqual(JSON.parse(stopped.body), { ok: true, stopped: 2, total: 3 })
+  assert.equal(tunnelPrefixCount(host), 0, '全部路由必须摘除')
+  assert.equal((await request(host, '/p/app/')).body, 'host-fallback')
+  assert.equal((await request(host, '/', { host: 'web.example.com' })).body, 'host-fallback')
+  const closedInTime = await Promise.race([
+    Promise.all([pathClosed, hostClosed]).then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 1_500)),
+  ])
+  assert.equal(closedInTime, true, '停止全部必须回收既有 upgrade 连接')
+
+  const rows = storeRows(plugin.dataDir)
+  assert.deepEqual(rows.map((row) => [row.name, row.enabled]).sort(), [['app', false], ['gone', false], ['web', false]], '条目保留且落盘为停用')
+  const listed = (await list(plugin)).tunnels
+  assert.deepEqual(listed.map((row) => row.status), ['disabled', 'disabled', 'disabled'])
+  assert.deepEqual(listed.map((row) => row.active), [false, false, false])
+
+  const again = await request(host, '/api/tunnel/stop', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.deepEqual(JSON.parse(again.body), { ok: true, stopped: 0, total: 3 }, '重复停止幂等')
+
+  plugin.dispose()
+  const reloaded = await applyPlugin(host, { dataDir: plugin.dataDir })
+  cleanup.push(() => reloaded.dispose())
+  const restored = (await list(reloaded)).tunnels
+  assert.equal(restored.length, 3, '停用条目跨重启保留')
+  assert.equal(restored.every((row) => row.enabled === false && row.active === false), true, '停用条目不自动恢复')
+  assert.equal(tunnelPrefixCount(host), 0)
+})
+
+test('场景39 停止全部同受写路由闸门: Given 跨源或非 JSON Then 403/400 且不动隧道, 无 Origin 的 JSON 放行', async () => {
+  const { host, plugin } = await scenario()
+  cleanup.push(() => plugin.dispose(), () => host.dispose())
+  await open(plugin, { name: 'app', targetPort: PORT_MAX - 1 })
+  const cross = await request(host, '/api/tunnel/stop', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'http://evil.example' },
+    body: '{}',
+  })
+  assert.equal(cross.status, 403)
+  const plain = await request(host, '/api/tunnel/stop', {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain' },
+    body: '{}',
+  })
+  assert.equal(plain.status, 400)
+  assert.equal((await list(plugin)).tunnels[0].enabled, true, '闸门拒绝不得触达业务面')
+  const allowed = await request(host, '/api/tunnel/stop', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(allowed.status, 200)
+  assert.deepEqual(JSON.parse(allowed.body), { ok: true, stopped: 1, total: 1 })
+})

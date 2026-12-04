@@ -783,6 +783,10 @@ test('配置补丁校验:非法输入逐类拒绝', () => {
   assert.deepEqual(validateConfigPatch({ imEnabled: false }), { ok: true, patch: { imEnabled: false } })
   assert.equal(validateConfigPatch({ imEnabled: 'yes' }).ok, false)
   assert.equal(validateConfigPatch({ imEnabled: 1 }).ok, false)
+  // folderRowRunningEnabled:与总开关各自独立,布尔放行
+  assert.deepEqual(validateConfigPatch({ folderRowRunningEnabled: false }), { ok: true, patch: { folderRowRunningEnabled: false } })
+  assert.equal(validateConfigPatch({ folderRowRunningEnabled: 'yes' }).ok, false)
+  assert.equal(validateConfigPatch({ folderRowRunningEnabled: 0 }).ok, false)
   assert.equal(validateConfigPatch({ enabled: { unknown: true } }).ok, false)
   assert.equal(validateConfigPatch({ enabled: { completed: 'no' } }).ok, false)
   assert.equal(validateConfigPatch({ enabled: [true] }).ok, false)
@@ -799,6 +803,7 @@ test('配置解析:enabled 缺省键按开补全,字段类型回退默认', () =
       hostNotify: false,
       hostNotifyFallback: false,
       folderRunningEnabled: true,
+      folderRowRunningEnabled: true,
       enabled: { completed: false, error: true, interrupted: true, approval: true, ask: true, 'max-tokens': true },
       soundMapping: { completed: 'snd-1' },
       imTargets: [],
@@ -814,6 +819,7 @@ test('配置解析:enabled 缺省键按开补全,字段类型回退默认', () =
     hostNotify: false,
     hostNotifyFallback: false,
     folderRunningEnabled: true,
+    folderRowRunningEnabled: true,
     enabled: Object.fromEntries(CATEGORIES.map((name) => [name, true])),
     soundMapping: {},
     imTargets: [],
@@ -825,6 +831,11 @@ test('配置解析:enabled 缺省键按开补全,字段类型回退默认', () =
   // imEnabled:显式 false 生效,缺省或类型异常回开(升级兼容)
   assert.equal(resolvedConfig({ imEnabled: false }).imEnabled, false)
   assert.equal(resolvedConfig({ imEnabled: 'no' }).imEnabled, true)
+  // 会话行运行点:显式 false 生效,缺省或类型异常回开,与总开关互不覆盖
+  assert.equal(resolvedConfig({ folderRowRunningEnabled: false }).folderRowRunningEnabled, false)
+  assert.equal(resolvedConfig({ folderRowRunningEnabled: 'no' }).folderRowRunningEnabled, true)
+  assert.equal(resolvedConfig({ folderRunningEnabled: false }).folderRowRunningEnabled, true)
+  assert.equal(resolvedConfig({ folderRowRunningEnabled: false }).folderRunningEnabled, true)
 })
 
 test('面板可见配置:webhookUrl 原文回显', () => {
@@ -837,6 +848,7 @@ test('面板可见配置:webhookUrl 原文回显', () => {
       hostNotify: false,
       hostNotifyFallback: false,
       folderRunningEnabled: true,
+      folderRowRunningEnabled: true,
       enabled: { completed: false, error: true, interrupted: true, approval: true, ask: true, 'max-tokens': true },
       soundMapping: { completed: 'snd-1' },
       imTargets: [],

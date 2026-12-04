@@ -547,6 +547,55 @@ test('Given 开关关闭, When 扫描, Then 会话行运行点与组头一起不
   })
 })
 
+test('Given 仅关闭会话行运行点, When 扫描, Then 组头照常标记而会话行不标', async () => {
+  await withFetch({ folderRunningEnabled: true, folderRowRunningEnabled: false }, async () => {
+    const client = loadClient()
+    baseSnapshots(client)
+    const [s1, s2] = [sectionStub(), sectionStub()]
+    const row = rowStub('a')
+    client.sections.push(s1, s2)
+    client.rows.push(row)
+    client.runEffect()
+    await sleep(SCAN_SETTLE_MS)
+    assert.ok(s1.hasAttribute(pure.runningFlag), '组头标记不受行开关影响')
+    assert.equal(s2.hasAttribute(pure.runningFlag), false)
+    assert.equal(row.hasAttribute(pure.rowFlag), false, '行开关关闭时不标记会话行')
+  })
+})
+
+test('Given 行开关为开但工作区运行标记关闭, When 扫描, Then 组头与会话行都不标(总开关优先)', async () => {
+  await withFetch({ folderRunningEnabled: false, folderRowRunningEnabled: true }, async () => {
+    const client = loadClient()
+    baseSnapshots(client)
+    const [s1] = [sectionStub()]
+    const row = rowStub('a')
+    client.sections.push(s1, sectionStub())
+    client.rows.push(row)
+    client.runEffect()
+    await sleep(SCAN_SETTLE_MS)
+    assert.equal(s1.hasAttribute(pure.runningFlag), false, '总开关关闭时组头不标')
+    assert.equal(row.hasAttribute(pure.rowFlag), false, '总开关关闭时行点不标')
+  })
+})
+
+test('Given 配置拉取失败, When 扫描, Then 组头与会话行都按启用兜底标记', async () => {
+  await withFetch(async (path) => {
+    if (String(path).indexOf('/api/turn-notify/projection') === 0) return new Promise(() => {})
+    throw new Error('network down')
+  }, async () => {
+    const client = loadClient()
+    baseSnapshots(client)
+    const [s1, s2] = [sectionStub(), sectionStub()]
+    const row = rowStub('a')
+    client.sections.push(s1, s2)
+    client.rows.push(row)
+    client.runEffect()
+    await sleep(SCAN_SETTLE_MS)
+    assert.ok(s1.hasAttribute(pure.runningFlag), '拉取失败时行开关按启用兜底')
+    assert.ok(row.hasAttribute(pure.rowFlag), '行内运行点同样按启用兜底')
+  })
+})
+
 test('Given 两工作区组容器与快照同序, When 扫描, Then 运行中工作区组容器带标记', async () => {
   await withFetch(undefined, async () => {
     const client = loadClient()
@@ -846,6 +895,13 @@ test('源码契约:运行点与图标着色规则、官方组容器锚点、面�
   assert.ok(CLIENT_SRC.includes('toggleFolderRunning'), '面板缺运行标记开关处理函数')
   assert.ok(CLIENT_SRC.includes('title: FOLD_SWITCH_TITLE'), '开关行缺悬停说明挂载')
   assert.ok(CLIENT_SRC.includes('const FOLD_SWITCH_TITLE'), '缺悬停说明常量')
+  // 会话行运行点独立开关:面板控件、处理函数与配置读写字段齐备
+  assert.ok(CLIENT_SRC.includes("'aria-label': '会话行运行点'"), '面板缺会话行运行点开关控件')
+  assert.ok(CLIENT_SRC.includes('const FOLD_ROW_SWITCH_TITLE'), '缺会话行运行点悬停说明常量')
+  assert.ok(CLIENT_SRC.includes('toggleFolderRowRunning'), '面板缺会话行运行点开关处理函数')
+  assert.ok(CLIENT_SRC.includes('folderRowRunningEnabled'), '缺会话行运行点共享配置字段读写')
+  assert.ok(CLIENT_SRC.includes('config.folderRunningEnabled === false'), '总开关关闭时应禁用行点开关')
+  assert.ok(CLIENT_SRC.includes('rowEnabled === true'), '扫描应按行点开关分支撤标')
   // 开关经既有 config 路由读写:不新增路由,host 与 client 字面量一致
   assert.ok(!CLIENT_SRC.includes("'/api/turn-notify/folder-running"), '运行标记开关不得另开路由(经 config 路由读写)')
 })

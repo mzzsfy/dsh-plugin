@@ -19,6 +19,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { setupCommonTools, createChangeNotifier } from '@mzzsfy/dsh-common-tools/host'
 import { createApi, MESSAGES, ROUTE_PREFIX as API_PREFIX } from './api.mjs'
 import { probeTcpPort, scanListeningPorts } from './discovery.mjs'
+import { createIdleStop, DEFAULT_IDLE_STOP_MINUTES, IDLE_STOP_MAX, IDLE_STOP_MIN } from './idle-stop.mjs'
 import { createRequestLog, DEFAULT_REQUEST_LOG_LIMIT, REQUEST_LOG_KIND_HTTP, REQUEST_LOG_KIND_WS, REQUEST_LOG_LIMIT_MAX, REQUEST_LOG_LIMIT_MIN, REQUEST_LOG_QUERY_MAX } from './request-log.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
@@ -79,6 +80,8 @@ const aiToolsField = () => z.boolean().default(true)
   .description('允许 ai 调用隧道工具(tunnel_open/list/ports/close/logs), 关闭即向 ai 注销; 设置页与 REST 管理不受影响')
 const requestLogLimitField = () => z.number().step(1).min(REQUEST_LOG_LIMIT_MIN).max(REQUEST_LOG_LIMIT_MAX).default(DEFAULT_REQUEST_LOG_LIMIT)
   .description('内存中滚动保留的最近请求条数, 0 关闭; 不落盘, 插件停用即清空')
+const idleStopMinutesField = () => z.number().step(1).min(IDLE_STOP_MIN).max(IDLE_STOP_MAX).default(DEFAULT_IDLE_STOP_MINUTES)
+  .description('隧道连续该分钟数没有请求即自动停用, 0 关闭; 停用会断开已有连接, 保留配置, 重新启用即恢复')
 
 // 字段级 volatile 标记: 0.1.7+ 该字段进自动配置节并支持 loader 原地热更;
 // 旧宿主 schemastery 无 volatile 方法, 特性检测原样返回(dsh-maintain 同构)
@@ -90,12 +93,14 @@ export const Config = z.object({
     .description('隧道表持久化目录'),
   aiTools: volatileField(aiToolsField()),
   requestLogLimit: volatileField(requestLogLimitField()),
+  idleStopMinutes: volatileField(idleStopMinutesField()),
 })
 
 export const SETTINGS_SCHEMA = z.object({
   connectTimeoutMs: timeoutField(),
   aiTools: aiToolsField(),
   requestLogLimit: requestLogLimitField(),
+  idleStopMinutes: idleStopMinutesField(),
 })
 
 function validateName(value) {
@@ -280,8 +285,20 @@ function respondJson(res, status, payload) {
 
 function touchStats(record) {
   if (record?.stats === undefined) return
+  // 计时与统计同源: 最近一次请求开始时刻供空闲停用判定, 不依赖请求结束
+  record.lastAccessAt = new Date().toISOString()
   record.stats.requests += 1
-  record.stats.lastAccessAt = new Date().toISOString()
+  record.stats.lastAccessAt = record.lastAccessAt
+}
+
+// 进行中的 HTTP 转发: 计入空闲判定的「使用中」, 长响应(下载/SSE)不会在传输途中被停用。
+// WS 长连接不计: 忘关的浏览器标签页会维持一条空闲 WS, 算进去就永远停不下来。
+function beginRequest(record) {
+  if (record !== undefined) record.inflight = (record.inflight ?? 0) + 1
+}
+
+function endRequest(record) {
+  if (record !== undefined) record.inflight = Math.max(0, (record.inflight ?? 0) - 1)
 }
 
 function noteProxyStatus(record, status, error) {
@@ -339,6 +356,9 @@ function createLogEmitter(log, record, req, kind) {
 
 function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
   touchStats(record)
+  beginRequest(record)
+  // 响应完成或客户端断开统一收尾
+  res.once('close', () => endRequest(record))
   const emitLog = createLogEmitter(log, record, req, REQUEST_LOG_KIND_HTTP)
   const proxyReq = http.request({
     host: 'localhost',
@@ -617,6 +637,7 @@ export function apply(ctx, config) {
   // 可变绑定: 偏好改动经 legacy watch / 0.1.7+ volatile-update 回写
   let connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT
   let requestLogLimit = DEFAULT_REQUEST_LOG_LIMIT
+  let idleStopMinutes = DEFAULT_IDLE_STOP_MINUTES
   const dataDir = config.dataDir
   const requestLog = createRequestLog(() => requestLogLimit)
   const logRequest = (entry) => requestLog.record(entry)
@@ -651,6 +672,12 @@ export function apply(ctx, config) {
       requestLogLimit = logLimit
       requestLog.trim()
     }
+    // 阈值非法(配置被改坏/旧形态)回退默认而不是 0: 关闭必须是显式选择
+    const idleMinutes = readPref('idleStopMinutes')
+    idleStopMinutes = typeof idleMinutes === 'number' && Number.isInteger(idleMinutes)
+      && idleMinutes >= IDLE_STOP_MIN && idleMinutes <= IDLE_STOP_MAX
+      ? idleMinutes
+      : DEFAULT_IDLE_STOP_MINUTES
     syncToolsRegistration()
   }
 
@@ -685,6 +712,9 @@ export function apply(ctx, config) {
   function activate(row) {
     if (row.enabled === false) return
     statsOf(row)
+    // 激活即计时起点; 每次启动/重新启用都给满一个空闲窗口, 不因重启永久暴露。
+    // 不动 inflight: 重新激活时仍在途的旧请求由它自己的 close 收尾, 清零会把账算到新请求上
+    row.lastAccessAt = new Date().toISOString()
     if (row.entry === ENTRY_PATH) row.disposeRoutes = registerRoutes(row)
     tunnels.set(row.name, row)
   }
@@ -710,7 +740,25 @@ export function apply(ctx, config) {
     closeTunnelSockets(name)
   }
 
-  const persist = () => saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetPort }) => ({ createdAt, enabled: enabled !== false, entry, name, targetPort })))
+  const persist = () => saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetPort, autoStoppedAt }) => ({
+    createdAt,
+    enabled: enabled !== false,
+    entry,
+    name,
+    targetPort,
+    ...(autoStoppedAt === undefined ? {} : { autoStoppedAt }),
+  })))
+
+  // 空闲自动停用: 软停用(行与端口保留), 落盘并广播原因供 GUI 区分手动停用
+  function autoStop(row) {
+    const limit = idleStopMinutes
+    row.enabled = false
+    row.autoStoppedAt = new Date().toISOString()
+    deactivate(row.name)
+    persist()
+    changes.refresh()
+    console.warn(`${WARN_TAG}隧道 ${row.name} 空闲超过 ${limit} 分钟, 已自动停用`)
+  }
 
   function invalidateHealth(name) {
     healthEpoch.set(name, (healthEpoch.get(name) ?? 0) + 1)
@@ -749,8 +797,10 @@ export function apply(ctx, config) {
       active: tunnels.has(row.name),
       status: statusOf(row, health),
       createdAt: row.createdAt ?? null,
+      lastAccessAt: row.lastAccessAt ?? null,
       stats: statsOf(row),
       ...(row.error === undefined ? {} : { error: row.error }),
+      ...(row.autoStoppedAt === undefined ? {} : { autoStoppedAt: row.autoStoppedAt }),
       ...(health === undefined ? {} : { health }),
     }
   }
@@ -807,6 +857,7 @@ export function apply(ctx, config) {
         return { ok: false, error: `路由注册失败: ${error.message}` }
       }
       delete row.error
+      delete row.autoStoppedAt
       invalidateHealth(row.name)
       rows.set(row.name, row)
       persist()
@@ -820,6 +871,7 @@ export function apply(ctx, config) {
         port: webServer.port,
         enabled: true,
         url: accessUrlFor(row, origin, webServer.port),
+        idleStopMinutes,
       }
       if (entry === ENTRY_SUBDOMAIN) {
         outcome.host = `${row.name}.localhost`
@@ -913,6 +965,9 @@ export function apply(ctx, config) {
         }
       }
       if (next.enabled) delete row.error
+      // 人工改动即视为在用: 重置空闲计时并清除自动停用原因
+      row.lastAccessAt = new Date().toISOString()
+      delete row.autoStoppedAt
       invalidateHealth(currentName)
       if (next.name !== currentName) invalidateHealth(next.name)
       persist()
@@ -947,6 +1002,22 @@ export function apply(ctx, config) {
       persist()
       changes.refresh()
       return { ok: true, removed: true }
+    },
+    // 停止全部 = 批量停用: 摘运行期路由与 upgrade 连接, 行连同目标端口保留在盘上(enabled:false)
+    stopAll() {
+      let stopped = 0
+      for (const row of rows.values()) {
+        if (tunnels.has(row.name)) deactivate(row.name)
+        if (row.enabled === false) continue
+        row.enabled = false
+        stopped += 1
+        invalidateHealth(row.name)
+      }
+      if (stopped > 0) {
+        persist()
+        changes.refresh()
+      }
+      return { ok: true, stopped, total: rows.size }
     },
     disposeAll() {
       for (const name of [...tunnels.keys()]) deactivate(name)
@@ -1018,6 +1089,7 @@ export function apply(ctx, config) {
       entry: raw.entry ?? ENTRY_PATH,
       enabled: raw.enabled !== false,
       createdAt: raw.createdAt ?? null,
+      ...(typeof raw.autoStoppedAt === 'string' ? { autoStoppedAt: raw.autoStoppedAt } : {}),
     }
     rows.set(row.name, row)
     if (row.enabled === false) continue
@@ -1029,10 +1101,18 @@ export function apply(ctx, config) {
     }
   }
 
+  // 加载完成后启动: 恢复行已在 activate 拿到新的计时起点, 不会因旧盘直接误停
+  const idleStop = createIdleStop({
+    readMinutes: () => idleStopMinutes,
+    readRows: () => [...tunnels.values()],
+    onIdle: autoStop,
+  })
+  ctx.effect(() => () => idleStop.dispose(), '空闲自动停用')
+
   const tools = [
     defineTool({
       name: 'tunnel_open',
-      description: '打开穿透隧道, 把本机 targetPort 反向代理到 dsh 入口。name 可省略, 自动生成 app-<port>。entry=subdomain(有多个域名映射到 dsh 时首选): 子域名首标签命中隧道名即全路径全协议透传, 应用按根路径正常启动, 任意 WebSocket 路径可用, 访问地址 <name>.<你的域名>; 本机浏览器可用 <name>.localhost:<port>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath), 由你以正确 base 参数启动目标应用; WebSocket 任意路径同样可用, 无需声明。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。',
+      description: '打开穿透隧道, 把本机 targetPort 反向代理到 dsh 入口。name 可省略, 自动生成 app-<port>。entry=subdomain(有多个域名映射到 dsh 时首选): 子域名首标签命中隧道名即全路径全协议透传, 应用按根路径正常启动, 任意 WebSocket 路径可用, 访问地址 <name>.<你的域名>; 本机浏览器可用 <name>.localhost:<port>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath), 由你以正确 base 参数启动目标应用; WebSocket 任意路径同样可用, 无需声明。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。隧道默认在 idleStopMinutes 分钟(默认 10, 0 关闭)无任何请求后自动停用, 需要时重新 open 即恢复。',
       parameters: {
         name: { type: 'string', description: '可选隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; 省略则自动命名' },
         targetPort: { type: 'number', required: true, description: '目标本地端口 1..65535' },
@@ -1052,6 +1132,7 @@ export function apply(ctx, config) {
             enabled: { type: 'boolean' },
             url: { type: 'string' },
             lanUrl: { type: 'string' },
+            idleStopMinutes: { type: 'number', description: '空闲自动停用阈值(分钟), 0 表示关闭' },
             error: { type: 'string' },
           },
         },
@@ -1063,7 +1144,7 @@ export function apply(ctx, config) {
     }),
     defineTool({
       name: 'tunnel_list',
-      description: '列出当前隧道(名称/入口形态/访问地址/目标端口/启用状态/运行期统计)。默认不探测目标; probe=true 时对每条活动隧道做一次 TCP 探活并返回 online/offline。',
+      description: '列出当前隧道(名称/入口形态/访问地址/目标端口/启用状态/最近访问时间/运行期统计)。默认不探测目标; probe=true 时对每条活动隧道做一次 TCP 探活并返回 online/offline。enabled=false 且带 autoStoppedAt 表示该隧道因空闲被自动停用, 重新 open 同名隧道即恢复。',
       parameters: {
         probe: { type: 'boolean', description: '是否探测目标端口; 默认 false' },
       },
@@ -1171,7 +1252,7 @@ export function apply(ctx, config) {
   })
   ctx.on('loader/volatile-update', applyPreferences)
 
-  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit']
+  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'idleStopMinutes']
   const uiValidators = {
     aiTools: (value) => {
       if (typeof value !== 'boolean') throw new Error('aiTools 须为布尔')
@@ -1183,8 +1264,14 @@ export function apply(ctx, config) {
       }
       return value
     },
+    idleStopMinutes: (value) => {
+      if (!Number.isInteger(value) || value < IDLE_STOP_MIN || value > IDLE_STOP_MAX) {
+        throw new Error(`idleStopMinutes 须为 ${IDLE_STOP_MIN}..${IDLE_STOP_MAX} 整数`)
+      }
+      return value
+    },
   }
-  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit })
+  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, idleStopMinutes })
   const persistPatch = async (patch) => {
     const svc = settingsRef.current
     if (svc) {
@@ -1204,7 +1291,7 @@ export function apply(ctx, config) {
       if (body?.[key] === undefined) continue
       patch[key] = uiValidators[key](body[key])
     }
-    if (Object.keys(patch).length === 0) throw new Error('aiTools 须为布尔; requestLogLimit 须为整数')
+    if (Object.keys(patch).length === 0) throw new Error('aiTools 须为布尔; requestLogLimit 与 idleStopMinutes 须为整数')
     if (!(await persistPatch(patch))) return { ok: false, error: SETTINGS_UNAVAILABLE }
     applyPreferences()
     changes.refresh()

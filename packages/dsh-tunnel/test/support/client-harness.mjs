@@ -23,14 +23,21 @@ export function createClientHarness(options = {}) {
     ports: options.ports ?? [],
     lanOrigin: options.lanOrigin ?? 'http://192.168.1.7:3080',
     visibilityState: options.visibilityState ?? 'visible',
+    stopResult: options.stopResult ?? { stopped: 0, total: 0 },
+    stopFailure: options.stopFailure,
+    ui: options.ui ?? {},
     requests: [],
+    toasts: [],
     buckets: new Map(SLOT_BUCKETS.map((name) => [name, new Set()])),
     subscriptions: new Set(),
     docListeners: new Map(),
     effectDisposers: [],
     pendingEffects: [],
-    componentCleanups: [],
     warnings: [],
+    // 每个槽位一套 hook 槽: 重渲染按调用顺序对齐 useState/useRef, 副作用只在首次渲染后执行
+    hookSets: new Map(),
+    currentHooks: null,
+    currentPath: '',
   }
 
   const document = {
@@ -52,16 +59,50 @@ export function createClientHarness(options = {}) {
 
   const react = {
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
-    useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
-    useRef: (value) => ({ current: value }),
-    useCallback: (fn) => fn,
-    useEffect: (fn) => { state.pendingEffects.push(fn) },
+    useState(initial) {
+      const hooks = state.currentHooks
+      const slot = hooks.index++
+      if (!(slot in hooks.states)) hooks.states[slot] = typeof initial === 'function' ? initial() : initial
+      return [hooks.states[slot], (next) => {
+        hooks.states[slot] = typeof next === 'function' ? next(hooks.states[slot]) : next
+      }]
+    },
+    useRef(initial) {
+      const hooks = state.currentHooks
+      const slot = hooks.index++
+      if (!(slot in hooks.refs)) hooks.refs[slot] = { current: initial }
+      return hooks.refs[slot]
+    },
+    useCallback(fn, deps) {
+      const hooks = state.currentHooks
+      const slot = hooks.index++
+      if (!(slot in hooks.callbacks)) hooks.callbacks[slot] = { fn, deps }
+      const stored = hooks.callbacks[slot]
+      // 依赖未变时与 React 一致地复用上一轮的函数, 否则依赖比对会恒判变化
+      if (deps === undefined || !sameDeps(stored.deps, deps)) {
+        stored.fn = fn
+        stored.deps = deps
+      }
+      return stored.fn
+    },
     // 布局副作用在替身里按普通副作用处理: 只验证效果, 不模拟帧时序
-    useLayoutEffect: (fn) => { state.pendingEffects.push(fn) },
+    useEffect: (fn, deps) => {
+      const slot = state.currentHooks.index++
+      state.pendingEffects.push({ path: state.currentPath, slot, fn, deps })
+    },
+    useLayoutEffect: (fn, deps) => {
+      const slot = state.currentHooks.index++
+      state.pendingEffects.push({ path: state.currentPath, slot, fn, deps })
+    },
   }
 
   const tools = {
     createSnapshotRefresh: (refresh) => ({ refresh, dispose() {} }),
+    toast: {
+      show(text, opts = {}) {
+        state.toasts.push({ text, ...opts })
+      },
+    },
     setupCommonTools(ctx) {
       const owner = { active: true, subscriptions: new Set() }
       ctx.effect(() => () => {
@@ -86,18 +127,24 @@ export function createClientHarness(options = {}) {
     location: options.location ?? { protocol: 'http:', hostname: '127.0.0.1', port: '3080', origin: 'http://127.0.0.1:3080' },
   }
 
-  new Function('window', 'document', 'fetch', 'setInterval', 'clearInterval', 'navigator', source)(
+  new Function('window', 'document', 'fetch', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'navigator', source)(
     window,
     document,
     async (url, init = {}) => {
-      state.requests.push({ url, method: init.method ?? 'GET' })
+      state.requests.push({ url, method: init.method ?? 'GET', body: init.body === undefined ? undefined : JSON.parse(init.body) })
       let payload = { ok: true }
-      if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
-      else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true }, total: state.rows.length, lanOrigin: state.lanOrigin }
+      if (url === '/api/tunnel/stop') {
+        if (state.stopFailure !== undefined) return { ok: false, status: 400, json: async () => ({ error: state.stopFailure }) }
+        payload = { ok: true, ...state.stopResult }
+      } else if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
+      else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
       else if (url.startsWith('/api/tunnel/ports')) payload = { supported: true, scannedAt: '2026-11-15T10:00:00.000Z', items: state.ports }
       else if (url.startsWith('/api/tunnel/probe')) payload = { ok: true, listening: true, health: { state: 'online' } }
       return { ok: true, status: 200, json: async () => payload }
     },
+    () => 0,
+    () => {},
+    // 组件内的延时/轮询计时在替身里不落地: 只验证逻辑, 不让待办计时器吊住测试进程
     () => 0,
     () => {},
     options.navigator ?? {},
@@ -133,29 +180,70 @@ export function createClientHarness(options = {}) {
     },
   }
 
-  function renderTree(element) {
+  // 组件按树内路径持有 hook 槽: 重渲染时同一路径取回自己的状态, 与调用顺序解耦
+  function hooksOf(path) {
+    if (!state.hookSets.has(path)) state.hookSets.set(path, { index: 0, states: [], refs: [], callbacks: [], effectDeps: [], effectRuns: [], effectCleanups: [] })
+    const hooks = state.hookSets.get(path)
+    hooks.index = 0
+    return hooks
+  }
+
+  function sameDeps(previous, next) {
+    if (!Array.isArray(previous) || !Array.isArray(next) || previous.length !== next.length) return false
+    return previous.every((value, index) => Object.is(value, next[index]))
+  }
+
+  function renderTree(element, path) {
     if (element === null || element === undefined) return element
-    if (Array.isArray(element)) return element.map(renderTree)
     if (typeof element !== 'object') return element
+    if (Array.isArray(element)) return element.map((child, index) => renderTree(child, path + '>' + index))
     if (typeof element.type === 'function') {
-      const rendered = element.type({ ...element.props, children: element.props?.children })
-      return renderTree(rendered)
+      const previousHooks = state.currentHooks
+      const previousPath = state.currentPath
+      state.currentHooks = hooksOf(path)
+      state.currentPath = path
+      try {
+        return renderTree(element.type({ ...element.props, children: element.props?.children }), path)
+      } finally {
+        state.currentHooks = previousHooks
+        state.currentPath = previousPath
+      }
     }
     attachRefs(element)
-    return element
+    // portal 替身与宿主节点都要继续下沉: 测试要拿到真实渲染出的可选控件
+    if (element.type === 'portal') return { ...element, props: { ...element.props, children: renderTree(element.props?.children, path) } }
+    return { ...element, props: { ...element.props, children: renderTree(element.props?.children, path) } }
+  }
+
+  // 一次渲染: 首个渲染轮次执行副作用(异步结果由调用方 await 后重渲染)。已跑过的副作用,
+  // 声明了依赖数组且依赖未变时不重放; 需要重放时先跑上一轮 cleanup(与 React 语义对齐)。
+  // 未声明依赖只跑首轮, 保持既有用例的请求计数稳定
+  function renderPass(name, entry) {
+    state.pendingEffects = []
+    const tree = renderTree(entry.component(), name)
+    const effects = state.pendingEffects.splice(0)
+    for (const effect of effects) {
+      const hooks = hooksOf(effect.path)
+      const ran = hooks.effectRuns[effect.slot] === true
+      const reusable = ran && (effect.deps === undefined || sameDeps(hooks.effectDeps[effect.slot], effect.deps))
+      hooks.effectRuns[effect.slot] = true
+      hooks.effectDeps[effect.slot] = effect.deps
+      if (reusable) continue
+      const previousCleanup = hooks.effectCleanups[effect.slot]
+      if (typeof previousCleanup === 'function') previousCleanup()
+      hooks.effectCleanups[effect.slot] = effect.fn()
+    }
+    return tree
+  }
+
+  function bucketEntry(name, missing) {
+    const entry = [...state.buckets.get(name)][0]
+    if (entry === undefined) throw new Error(missing)
+    return entry
   }
 
   function renderBucket(name, missing) {
-    const entry = [...state.buckets.get(name)][0]
-    if (entry === undefined) throw new Error(missing)
-    state.pendingEffects = []
-    const tree = renderTree(entry.component())
-    const effects = state.pendingEffects.splice(0)
-    for (const effect of effects) {
-      const cleanup = effect()
-      if (typeof cleanup === 'function') state.componentCleanups.push(cleanup)
-    }
-    return tree
+    return renderPass(name, bucketEntry(name, missing))
   }
 
   return {
@@ -166,7 +254,11 @@ export function createClientHarness(options = {}) {
       plugin.apply(ctx)
     },
     dispose() {
-      for (const cleanup of state.componentCleanups.splice(0)) cleanup()
+      for (const hooks of state.hookSets.values()) {
+        for (const cleanup of hooks.effectCleanups.splice(0)) {
+          if (typeof cleanup === 'function') cleanup()
+        }
+      }
       for (const disposer of state.effectDisposers.splice(0).reverse()) disposer()
     },
     sectionCount: () => state.buckets.get('settings.section').size,
@@ -176,6 +268,9 @@ export function createClientHarness(options = {}) {
     pluginCardCount: () => state.buckets.get('settings.plugin.item').size + state.buckets.get('plugins.bundle.config').size,
     publish() {
       for (const subscription of [...state.subscriptions]) subscription.listener(null)
+    },
+    setUi(next) {
+      state.ui = next
     },
     reset() {
       for (const subscription of [...state.subscriptions]) subscription.onReset?.()

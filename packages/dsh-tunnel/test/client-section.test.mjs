@@ -85,3 +85,50 @@ test('Given 源码 When 检查 Then 不再包含旧注册面与 sidebarTab 协�
   assert.doesNotMatch(clientSource, /sidebarTab/)
   assert.match(clientSource, /name: 'settings\.section', id: SECTION_ID, order: SECTION_ORDER, label: SECTION_LABEL/)
 })
+
+function findByText(node, text) {
+  if (node === null || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findByText(child, text)
+      if (hit !== null) return hit
+    }
+    return null
+  }
+  if (typeof node.type === 'string' && (node.props?.children ?? []).includes(text)) return node
+  return findByText(node.props?.children, text)
+}
+
+async function renderedSection(harness) {
+  harness.activate()
+  harness.renderSection()
+  await tick()
+  return harness.renderSection()
+}
+
+test('Given 已开放隧道行 When 点击行内停用 Then 直接 PATCH enabled=false, 不必打开更多菜单', async () => {
+  const harness = createClientHarness({ rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }] })
+  const tree = await renderedSection(harness)
+  const toggle = findByText(tree, '停用')
+  assert.ok(toggle, '行内必须有快捷停用按钮')
+  assert.equal(String(toggle.props.className).includes('tu-menu__item'), false, '快捷停启不得藏在 ⋯ 菜单里')
+  await toggle.props.onClick()
+  const patch = harness.requests.find((request) => request.method === 'PATCH')
+  assert.equal(patch?.url, '/api/tunnel/tunnels/app')
+  assert.deepEqual(patch.body, { enabled: false })
+})
+
+test('Given 已停用隧道行 When 点击行内启用 Then 直接 PATCH enabled=true', async () => {
+  const harness = createClientHarness({ rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: false }] })
+  const tree = await renderedSection(harness)
+  const toggle = findByText(tree, '启用')
+  assert.ok(toggle, '已停用行必须给出一键恢复入口')
+  assert.equal(String(toggle.props.className).includes('tu-menu__item'), false)
+  await toggle.props.onClick()
+  const patch = harness.requests.find((request) => request.method === 'PATCH')
+  assert.deepEqual(patch.body, { enabled: true })
+})
+
+test('Given 行内已有快捷停启 When 检查源码 Then ⋯ 菜单不再重复同一动作', () => {
+  assert.doesNotMatch(clientSource, /onClick: \(\) => \{ onToggle\(row\); closeMenu\(\) \}/, '停启只有一个入口')
+})

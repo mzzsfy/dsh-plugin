@@ -71,5 +71,66 @@ test('Given 状态条实现 When 检查源码 Then 不引入周期轮询, 样式
   assert.equal(/tu-bottom/.test(clientSource), true)
   assert.equal(/tu-bottom__list|tu-bottom__item/.test(clientSource), false, '底部状态条固定单行, 不展开列表')
   assert.equal(/tu-bottom__open/.test(clientSource), true, '单行整体可点击打开详情')
-  assert.equal(/全部关闭/.test(clientSource), false, '状态条不提供一键关闭, 避免误关')
+  assert.equal(/'POST', '\/stop'/.test(clientSource), true, '状态条提供一键停止全部')
+  assert.doesNotMatch(clientSource, /全部关闭/, '停止不是删除, 不得使用关闭语义文案')
+})
+
+function findByClass(node, className) {
+  if (node === null || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findByClass(child, className)
+      if (hit !== null) return hit
+    }
+    return null
+  }
+  if (String(node.props?.className ?? '').split(/\s+/).includes(className)) return node
+  return findByClass(node.props?.children, className)
+}
+
+async function renderedBottom(harness) {
+  harness.activate()
+  harness.renderBottom()
+  await tick()
+  return harness.renderBottom()
+}
+
+test('Given 两条隧道运行中 When 点击底部停止 Then 调 POST /api/tunnel/stop 并提示停止条数, 不删除条目', async () => {
+  const harness = createClientHarness({
+    rows: [
+      { name: 'app', targetPort: 8090, entry: 'path', enabled: true, createdAt: '2026-11-17T11:00:00.000Z' },
+      { name: 'web', targetPort: 8091, entry: 'subdomain', enabled: true, createdAt: '2026-11-17T11:30:00.000Z' },
+    ],
+    stopResult: { stopped: 2, total: 2 },
+  })
+  const tree = await renderedBottom(harness)
+  const stop = findByClass(tree, 'tu-bottom__stop')
+  assert.ok(stop, '底部条必须提供停止按钮')
+  assert.equal(stop.props.disabled, false)
+  await stop.props.onClick()
+  const posted = harness.requests.find((request) => request.url === '/api/tunnel/stop')
+  assert.equal(posted?.method, 'POST')
+  assert.equal(harness.requests.some((request) => request.method === 'DELETE'), false, '停止不是删除')
+  assert.equal(harness.state.toasts.length, 1)
+  assert.match(harness.state.toasts[0].text, /2 条/)
+  assert.equal(harness.state.toasts[0].kind, 'ok')
+  // 服务端停用后总线推送: 空态不再占位
+  harness.state.rows = harness.state.rows.map((row) => ({ ...row, enabled: false }))
+  harness.publish()
+  await tick()
+  assert.equal(harness.renderBottom(), null, '全部停用后底部条必须消失')
+})
+
+test('Given 停止全部失败 When 点击底部停止 Then 提示错误且按钮回到可重试', async () => {
+  const harness = createClientHarness({
+    rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],
+    stopFailure: '系统繁忙',
+  })
+  const tree = await renderedBottom(harness)
+  await findByClass(tree, 'tu-bottom__stop').props.onClick()
+  assert.equal(harness.state.toasts.length, 1)
+  assert.equal(harness.state.toasts[0].kind, 'error')
+  assert.match(harness.state.toasts[0].text, /系统繁忙/)
+  const again = findByClass(harness.renderBottom(), 'tu-bottom__stop')
+  assert.equal(again.props.disabled, false, '失败后必须允许重试')
 })
