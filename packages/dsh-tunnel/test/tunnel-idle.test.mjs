@@ -120,6 +120,7 @@ test('Given 默认配置 When 无请求满 10 分钟 Then 自动停用并落盘,
   assert.equal(row.enabled, false)
   assert.equal(row.active, false)
   assert.equal(row.status, 'disabled')
+  assert.equal(typeof row.lastAccessAt, 'string', 'list 行要暴露最近访问时间')
   assert.equal(typeof row.autoStoppedAt, 'string', '必须能区分自动停用与手动停用')
   assert.equal((await request(host, '/p/idle/')).body, 'host-fallback', '停用后地址回到宿主')
 
@@ -216,6 +217,55 @@ test('Given 已建立的 WS 长连接 When 空闲超阈值 Then 停用并回收�
   assert.equal((await list(plugin)).tunnels[0].enabled, false)
   await Promise.race([closed, new Promise((resolve) => setTimeout(() => resolve('hung'), 3000))])
   assert.equal(socket.destroyed, true)
+}))
+
+test('Given 客户端中途断开 When 连接收尾 Then 在途计数归零后才按空闲停用', async () => withMockClock(async () => {
+  let pending = null
+  const target = await startTarget((req, res) => {
+    res.writeHead(200)
+    pending = res
+  })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  assert.equal((await open(plugin, { name: 'abort', targetPort: target.port, entry: 'path' })).ok, true)
+
+  const req = http.request({ host: '127.0.0.1', port: host.port, path: '/p/abort/', headers: { host: `127.0.0.1:${host.port}` } })
+  req.on('error', () => {})
+  req.end()
+  await waitFor(() => pending !== null)
+  req.destroy()
+  // 客户端断开后服务端 res 的 close 收尾在途计数
+  await waitFor(() => pending.destroyed === true || pending.writableEnded === true)
+
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, false, '异常收尾后不得残留 inflight 阻塞停用')
+}))
+
+test('Given 自动停用行 When 手动停用 Then 原因清除且不再自动恢复', async () => withMockClock(async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  assert.equal((await open(plugin, { name: 'manual', targetPort: target.port, entry: 'path' })).ok, true)
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, false)
+
+  const stopped = await patchTunnel(host, 'manual', { enabled: false })
+  assert.equal(stopped.status, 200)
+  const row = (await list(plugin)).tunnels[0]
+  assert.equal(row.enabled, false)
+  assert.equal(row.autoStoppedAt, undefined, '手动停用后不再标为自动停用')
+  mock.timers.tick(30 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, false, '停用行不会自己恢复')
+}))
+
+test('Given 设置里存了非法阈值 When 启动恢复 Then 回退默认 10 而不是关闭', async () => withMockClock(async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { service } = createSettingsService({ idleStopMinutes: 'bad' })
+  const { plugin } = await scenario({ settings: service })
+  const opened = await open(plugin, { name: 'fallback', targetPort: target.port, entry: 'path' })
+  assert.equal(opened.ok, true)
+  assert.equal(opened.idleStopMinutes, DEFAULT_IDLE_STOP_MINUTES)
 }))
 
 test('Given 宿主重启 When 恢复行的计时起点 Then 重新给满一个窗口而非立即停用', async () => withMockClock(async () => {
