@@ -100,7 +100,7 @@ const SETTINGS_SCHEMA = z.object({
   hostNotify: z.boolean().default(false).description('宿主机桌面通知:通知触发时由宿主进程弹系统级通知(osascript/notify-send/PowerShell toast);浏览器优先,浏览器在场或仍在认可窗口内时由浏览器呈现宿主不重复弹,离场时宿主补位'),
   hostNotifyFallback: z.boolean().default(false).description('宿主通知回退:浏览器在场时由浏览器呈现,离场且超过认可窗口时宿主补位;与总开关判定一致,任一开启即生效'),
   folderRunningEnabled: z.boolean().default(true).description('工作区运行标记:侧边栏分组模式下,有运行中会话的文件夹组头显示运行点并给图标着色;作为总开关,关闭后组头标记与会话行运行点一并关闭,变更刷新页面生效'),
-  folderRowRunningEnabled: z.boolean().default(true).description('会话行运行点:侧边栏分组模式下,运行中会话在会话列表行左缘显示同源运行点;须工作区运行标记同时开启,变更刷新页面生效'),
+  folderRowRunningEnabled: z.boolean().default(true).description('会话行运行点:侧边栏分组模式下,Agent 回合已结束但后台任务仍在运行的会话在标题左侧显示同源运行点;Agent 回合运行中让位原生状态点。须工作区运行标记同时开启,变更刷新页面生效'),
   enabled: z.object(Object.fromEntries(CATEGORIES.map((key) => [key, z.boolean().default(true)]))).description('六类事件独立开关:完成/出错/被中断/等待审批/AI 提问/达到上限'),
   soundMapping: z.object(Object.fromEntries(CATEGORIES.map((key) => [key, z.string().default('')]))).description('每类事件的声音映射,空为内置默认,非空为内置音名或上传音效 id'),
   imTargets: z.array(z.object({ botId: z.string().default(''), targetId: z.string().default('') })).default([]).description('dsh-im 推送目标列表,空数组禁用 IM 通道'),

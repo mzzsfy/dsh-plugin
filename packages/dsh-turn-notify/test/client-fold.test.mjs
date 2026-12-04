@@ -136,6 +136,21 @@ test('folderRunningState 行点让位 Agent 运行:回合运行中即使有后�
   assert.deepEqual([...state.sessionRows], [], 'Agent 回合运行中由原生状态点表达,不叠加行内运行点')
 })
 
+test('folderRunningState 行点按根归集:根/子代理任一 Agent 运行都让位,兄弟后台任务不叠点', () => {
+  const sessions = { ids: ['root'], byId: {
+    root: ROW('root', { running: true }),
+    childBusy: ROW('childBusy', { origin: 'subagent', parentId: 'root', running: true }),
+    childJob: ROW('childJob', { origin: 'subagent', parentId: 'root', running: false }),
+  } }
+  const workspaces = { items: [WS('w1', ['root'])] }
+  const jobs = { rows: { childJob: [{ owner: 'childJob', status: 'running' }] } }
+  const state = pure.folderRunningState(sessions, workspaces, jobs)
+  assert.deepEqual([...state.running], ['w1'], '组头按根活动集合点亮')
+  assert.deepEqual([...state.sessionRows], [], '同根任一 Agent 运行(主会话或子代理)即让位原生状态点')
+  const noAgent = { ...sessions, byId: { ...sessions.byId, root: ROW('root', { running: false }), childBusy: ROW('childBusy', { origin: 'subagent', parentId: 'root', running: false }) } }
+  assert.deepEqual([...pure.folderRunningState(noAgent, workspaces, jobs).sessionRows], ['root'], 'Agent 全停、仅子代理后台任务时归到根行')
+})
+
 test('folderRunningState 会话行集合:归档与空白非当前根不标,后台任务结束即移除', () => {
   const sessions = { ids: ['root', 'arch', 'blank'], byId: {
     root: ROW('root', { running: false }),
@@ -445,7 +460,7 @@ test('Given 回合已结束仅剩后台 Bash 任务, When 扫描, Then 组头与
   })
 })
 
-test('Given 子代理运行且子代理行也出现在 DOM, When 扫描, Then 只标根会话行,子代理不单独标记', async () => {
+test('Given 子代理后台任务且子代理行也出现在 DOM, When 扫描, Then 只标根会话行,子代理不单独标记', async () => {
   await withFetch(undefined, async () => {
     const client = loadClient()
     client.setSessions({ ids: ['root'], byId: {
@@ -459,8 +474,37 @@ test('Given 子代理运行且子代理行也出现在 DOM, When 扫描, Then �
     client.rows.push(rootRow, childRow)
     client.runEffect()
     await sleep(SCAN_SETTLE_MS)
-    assert.ok(rootRow.hasAttribute(pure.rowFlag), '子代理运行归到根会话行')
+    assert.ok(rootRow.hasAttribute(pure.rowFlag), '子代理后台任务归到根会话行')
     assert.equal(childRow.hasAttribute(pure.rowFlag), false, '子代理会话不单独标记')
+  })
+})
+
+test('Given 主会话回合运行且子代理保留后台任务, When 回合结束, Then 组头全程亮而行点仅在回合结束后出现', async () => {
+  // 根会话与子代理同属一行:任一 Agent 运行即让位原生状态点,不能因兄弟会话的后台任务叠点
+  await withFetch(undefined, async () => {
+    const client = loadClient()
+    client.setSessions({ ids: ['root'], byId: {
+      root: ROW('root', { running: true }),
+      child: ROW('child', { origin: 'subagent', parentId: 'root', running: false }),
+    } })
+    client.setJobs({ rows: { child: [{ owner: 'child', status: 'running' }] } })
+    client.setWorkspaces({ items: [WS('w1', ['root'])], archivedSessionIds: [] })
+    const section = sectionStub()
+    const rootRow = rowStub('root')
+    client.sections.push(section)
+    client.rows.push(rootRow)
+    client.runEffect()
+    await sleep(SCAN_SETTLE_MS)
+    assert.ok(section.hasAttribute(pure.runningFlag), '主会话回合运行中组头亮')
+    assert.equal(rootRow.hasAttribute(pure.rowFlag), false, '根会话 Agent 运行中不叠行点')
+    client.setSessions({ ids: ['root'], byId: {
+      root: ROW('root', { running: false }),
+      child: ROW('child', { origin: 'subagent', parentId: 'root', running: false }),
+    } })
+    client.emitSessions()
+    await sleep(SCAN_SETTLE_MS)
+    assert.ok(section.hasAttribute(pure.runningFlag), '回合结束后组头仍亮')
+    assert.ok(rootRow.hasAttribute(pure.rowFlag), '回合结束、子代理后台任务独活时行点出现')
   })
 })
 
@@ -907,7 +951,9 @@ test('源码契约:运行点与图标着色规则、官方组容器锚点、面�
   assert.ok(CLIENT_SRC.includes("const FOLD_ROW_RUNNING_FLAG = 'data-tn-row-running'"), '缺会话行运行点标记属性')
   assert.ok(CLIENT_SRC.includes('[data-row-key^="session:"][data-tn-row-running]'), '缺会话行运行点 CSS 锚点(按官方行身份)')
   assert.ok(CLIENT_SRC.includes('--tn-row-running-color:var(--dsw-static-deepseek-450)'), '行运行点应与组头同色')
-  assert.ok(CLIENT_SRC.includes('inset-inline-start:calc(var(--dsh-sidebar-row-padding) + 11px + var(--dsh-workspace-indent, 0px))'), '行运行点应对齐标题左缘(内容起点+槽位/间距),不得回到行左缘外')
+  // 绝对定位原点=行 padding box(行左缘内缩 paint-inset);点右缘贴 16px 槽位右缘,
+  // 与标题间距=label-gap。公式须同时扣除 paint-inset,否则点向标题偏移 3px。
+  assert.ok(CLIENT_SRC.includes('inset-inline-start:calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset) + 11px + var(--dsh-workspace-indent, 0px))'), '行运行点应按宿主 padding/paint-inset/树缩进变量对齐标题左侧,不得回到行左缘外或漏算透明边框')
   assert.ok(!CLIENT_SRC.includes('tn-row-running-pulse'), '行运行点应复用组头动画语义,不另造一套')
   assert.ok(CLIENT_SRC.includes('_dropBefore') && CLIENT_SRC.includes('_dropAfter'), '行运行点应让位宿主拖拽落位线')
   assert.ok(CLIENT_SRC.includes('toggleFolderRunning'), '面板缺运行标记开关处理函数')

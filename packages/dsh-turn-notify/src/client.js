@@ -1196,18 +1196,22 @@ window.__ModuleLoader__.load({
       const byId = (sessionsState && sessionsState.byId) || {}
       const ids = (sessionsState && sessionsState.ids) || []
       const workspaces = workspacesState && Array.isArray(workspacesState.items) ? workspacesState.items : []
-      const active = new Set()
-      const backgroundOnly = new Set()
+      // 活动按根会话归集:同一根下多个会话(主会话 + 子代理)中任一 Agent 回合运行,
+      // 原生状态点已表达运行中;其余兄弟会话的后台任务不得再叠行点。
+      const agentRunningByRoot = new Set()
+      const backgroundByRoot = new Set()
       for (const [id, root] of owners) {
         const row = byId[id]
         const agentRunning = sessionStatuses?.get(id)?.running ?? row.running
         const jobs = jobsState?.rows?.[id] || []
         const backgroundRunning = jobs.some((job) => job.owner === id && (job.status === 'running' || job.status === 'stopping'))
-        if (agentRunning || backgroundRunning) active.add(root)
-        // 行内运行点只在 Agent 不活跃、后台任务独活时显示:Agent 回合运行中已由宿主
-        // 原生状态点表达,再叠行点会重复且抢注意力;组头仍按 active 表示工作区有活动。
-        if (!agentRunning && backgroundRunning) backgroundOnly.add(root)
+        if (agentRunning) agentRunningByRoot.add(root)
+        if (backgroundRunning) backgroundByRoot.add(root)
       }
+      const active = new Set([...agentRunningByRoot, ...backgroundByRoot])
+      // 行内运行点只在根会话的 Agent 不活跃、后台任务独活时显示:Agent 回合运行中
+      // 已由宿主原生状态点表达,再叠行点会重复且抢注意力;组头仍按 active 表示工作区有活动。
+      const backgroundOnly = new Set([...backgroundByRoot].filter((root) => !agentRunningByRoot.has(root)))
       const running = new Set()
       const accounted = new Set()
       const workspaceIds = []
@@ -1259,7 +1263,7 @@ window.__ModuleLoader__.load({
 
     const FOLD_SWITCH_TITLE = '侧边栏按工作区分组时，显示工作区运行点与文件夹图标着色；包含主会话、本地子代理及其后台任务，工作区折叠后组头仍显示。“未分组”同样适用，单列表不显示。作为总开关，关闭后下方的会话行运行点一并关闭。所有浏览器共享，刷新页面后生效。'
 
-    const FOLD_ROW_SWITCH_TITLE = '侧边栏按工作区分组时，运行中的会话在会话列表行左缘显示同色同动画的运行点；须工作区运行标记同时开启。所有浏览器共享，刷新页面后生效。'
+    const FOLD_ROW_SWITCH_TITLE = '侧边栏按工作区分组时，Agent 回合已结束、后台任务仍在运行的会话在标题左侧显示同色同动画的运行点；Agent 回合运行中由宿主原生状态点表达，不叠加。须工作区运行标记同时开启。所有浏览器共享，刷新页面后生效。'
 
     // ---- 点击直达会话:页内卡片与系统弹窗共用 ----
 
@@ -1750,15 +1754,16 @@ window.__ModuleLoader__.load({
       '@media (prefers-reduced-motion: reduce) { div[class$="_groupSection"][data-tn-folder-running]::before { animation:none; } }',
       // 会话行运行点:与组头同色同动画(tn-fold-running-pulse),行身份 data-row-key 唯一确定;
       // 行默认非定位上下文,标记期补 position:relative 承载绝对定位点,零布局位移。
-      // 定位对齐宿主行几何:内容起点=--dsh-sidebar-row-padding(12px),状态点槽位 16px,
-      // 标题 margin-left=--dsh-sidebar-label-gap(6px) ⇒ 标题左缘 34px;点宽 5px,
-      // 取点右缘距标题 6px,点左缘=34-6-5=23px=row-padding+11px;树形缩进随
-      // --dsh-workspace-indent 叠加,inset-inline-start 兼容 RTL。
+      // 绝对定位原点为行 padding box(行左缘内缩 --dsh-sidebar-paint-inset 的透明边框);
+      // 内容起点=row-padding-paint-inset+indent,状态点槽位 16px,标题 margin-left=label-gap。
+      // 点宽 5px、右缘贴槽位右缘 ⇒ 与标题间距即 label-gap;相对 padding box 左缘=
+      // row-padding-paint-inset+16-5+indent=row-padding-paint-inset+11px+indent,
+      // 树形缩进随 --dsh-workspace-indent 叠加,inset-inline-start 兼容 RTL。
       // 宿主拖拽用行 ::before 画落位线,dropBefore/dropAfter 期间让位(不画点),
       // 拖拽结束由 MutationObserver 重扫恢复。
       '[data-row-key^="session:"][data-tn-row-running] { position:relative; --tn-row-running-color:var(--dsw-static-deepseek-450); }',
       '[data-row-key^="session:"][data-tn-row-running]:not([class*="_dropBefore"]):not([class*="_dropAfter"])::before {',
-      '  content:""; position:absolute; inset-inline-start:calc(var(--dsh-sidebar-row-padding) + 11px + var(--dsh-workspace-indent, 0px)); top:50%; width:5px; height:5px; margin-top:-2.5px;',
+      '  content:""; position:absolute; inset-inline-start:calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset) + 11px + var(--dsh-workspace-indent, 0px)); top:50%; width:5px; height:5px; margin-top:-2.5px;',
       '  border-radius:999px; background:var(--tn-row-running-color); animation:tn-fold-running-pulse 1.2s ease-in-out infinite; }',
       '@media (prefers-reduced-motion: reduce) { [data-row-key^="session:"][data-tn-row-running]::before { animation:none; } }',
     ].join('\n')
