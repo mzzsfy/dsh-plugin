@@ -3386,7 +3386,7 @@ window.__ModuleLoader__.load({
               h('span', null, priceTextOf(tipQuote?.last, tipItem.priceScale)),
               h('span', null, Number.isFinite(tipPct) ? `${signed(tipPct.toFixed(2))}%` : '—')),
             ...quoteTipLines({ quote: tipQuote, marks: tipItem.marks, scale: tipItem.priceScale, rolling: !!state.data?.markets?.[tipItem.exchange]?.continuous }).map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)),
-            h('div', { className: 'ssb-row-tip-hint' }, '查看详情'))) : null)
+            h('div', { className: 'ssb-row-tip-hint' }, '双击查看详情'))) : null)
     }
     function BrowseView({ runtime, state }) {
       const { view, busy, data } = state
