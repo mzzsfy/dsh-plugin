@@ -42,7 +42,7 @@ test('常量同源: 空闲停用阈值与默认值 host 与 client 完全一致'
 test('空闲停用偏好: 非法或缺失回退默认, 0 表示关闭', () => {
   const logic = loadLogic(undefined)
   assert.equal(logic.DEFAULT_IDLE_STOP_MINUTES, 10)
-  for (const ui of [undefined, null, {}, { idleStopMinutes: 'abc' }, { idleStopMinutes: -1 }, { idleStopMinutes: 1.5 }, { idleStopMinutes: logic.IDLE_STOP_MAX + 1 }]) {
+  for (const ui of [undefined, null, {}, { idleStopMinutes: null }, { idleStopMinutes: '' }, { idleStopMinutes: false }, { idleStopMinutes: 'abc' }, { idleStopMinutes: -1 }, { idleStopMinutes: 1.5 }, { idleStopMinutes: logic.IDLE_STOP_MAX + 1 }]) {
     assert.equal(logic.idleStopMinutesOf(ui), logic.DEFAULT_IDLE_STOP_MINUTES, JSON.stringify(ui))
   }
   assert.equal(logic.idleStopMinutesOf({ idleStopMinutes: 0 }), 0)

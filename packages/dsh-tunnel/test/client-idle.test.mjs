@@ -93,6 +93,7 @@ test('Given 关闭开关 When 保存 Then 写回 0 且输入框禁用', async ()
 })
 
 test('Given 服务端阈值变化 When 重渲染 Then 回填新值; 仅后台刷新不覆盖编辑中的数字', async () => {
+  // 前置条件: 总线推送同步触发拉取(刷新门未加节流), 否则 publish 后需等待
   const harness = sectionOf({ idleStopMinutes: 10 })
   harness.renderSection()
   await tick()

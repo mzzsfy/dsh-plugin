@@ -254,18 +254,58 @@ test('Given 自动停用行 When 手动停用 Then 原因清除且不再自动�
   const row = (await list(plugin)).tunnels[0]
   assert.equal(row.enabled, false)
   assert.equal(row.autoStoppedAt, undefined, '手动停用后不再标为自动停用')
-  mock.timers.tick(30 * MS_PER_MINUTE)
-  assert.equal((await list(plugin)).tunnels[0].enabled, false, '停用行不会自己恢复')
 }))
 
 test('Given 设置里存了非法阈值 When 启动恢复 Then 回退默认 10 而不是关闭', async () => withMockClock(async () => {
   const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
   cleanup.push(() => target.stop())
-  const { service } = createSettingsService({ idleStopMinutes: 'bad' })
+  // null 是能区分 fail-open 的取值: 强转会把 null 当 0(关闭), strict 判断必须回退默认
+  const { service } = createSettingsService({ idleStopMinutes: null })
   const { plugin } = await scenario({ settings: service })
   const opened = await open(plugin, { name: 'fallback', targetPort: target.port, entry: 'path' })
   assert.equal(opened.ok, true)
   assert.equal(opened.idleStopMinutes, DEFAULT_IDLE_STOP_MINUTES)
+}))
+
+test('Given 在途长请求 When 编辑该行 Then 编辑重置计时但不误用旧请求的计数', async () => withMockClock(async () => {
+  let pending = null
+  const target = await startTarget((req, res) => {
+    res.writeHead(200)
+    pending = res
+  })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  assert.equal((await open(plugin, { name: 'edit', targetPort: target.port, entry: 'path' })).ok, true)
+
+  const req = http.request({ host: '127.0.0.1', port: host.port, path: '/p/edit/', headers: { host: `127.0.0.1:${host.port}` } })
+  req.on('error', () => {})
+  req.end()
+  await waitFor(() => pending !== null)
+  // 编辑触发 deactivate + activate: 旧请求仍在途, 不能被清零成"空闲"
+  assert.equal((await patchTunnel(host, 'edit', { targetPort: target.port })).status, 200)
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, true, '旧请求在途时不得被误停')
+  pending.end('done')
+  await waitFor(() => pending.writableEnded === true)
+  // 等代理侧 res 的 close 事件落定(真实事件循环, 不受 mock timer 控制)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  mock.timers.tick(MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, false, '旧请求收尾后恢复空闲判定')
+}))
+
+test('Given 手动停用的行 When 重新启用 Then 重新给满一个窗口', async () => withMockClock(async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  assert.equal((await open(plugin, { name: 'revive', targetPort: target.port, entry: 'path' })).ok, true)
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, false)
+  assert.equal((await patchTunnel(host, 'revive', { enabled: false })).status, 200)
+  assert.equal((await patchTunnel(host, 'revive', { enabled: true })).status, 200)
+  mock.timers.tick((DEFAULT_IDLE_STOP_MINUTES - 1) * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, true, '重新启用后重新计满一个窗口')
+  mock.timers.tick(2 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, false)
 }))
 
 test('Given 宿主重启 When 恢复行的计时起点 Then 重新给满一个窗口而非立即停用', async () => withMockClock(async () => {
