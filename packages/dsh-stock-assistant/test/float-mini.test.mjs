@@ -163,7 +163,7 @@ test('悬浮球的悬停卡片与列表行同源, 进入给锚点, 拖动即收�
   const shown = bodyOf(FloatMini({ drag, current: items[order[0]], last: 1680.5, pct: 1.2, tip: { kind: 'rect', left: 1, top: 2, width: 3, height: 4 }, tipLines: lines, onExpand() {} }))
   assert.match(shown, /class="stub-tooltip"/, '卡片走公共悬浮组件')
   assert.match(shown, /ssb-row-tip/, '与列表行同一套卡片外壳')
-  assert.match(shown, /class="ssb-row-tip-head">茅台 600519</, '卡片顶部给名称与代码')
+  assert.match(shown, /class="ssb-row-tip-head">茅台 <span class="ssb-row-tip-code">600519</, '卡片顶部给名称与代码')
   assert.match(shown, /class="ssb-row-tip-quote ssb-number ssb-up"/, '现价与涨跌幅按涨跌取色')
   assert.match(shown, />1680\.50</, '卡片带现价')
   assert.match(shown, />\+1\.20%</, '卡片带涨跌幅')

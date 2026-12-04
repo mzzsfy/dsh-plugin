@@ -30,14 +30,14 @@ const entryOf = id => ({ quote: { last: id === held.id ? 1444.99 : 12.16, change
 const renderList = (api, ids) => renderToStaticMarkup(React.createElement(api.FloatList, { picked: ids, items, securityId: ids[0], entryOf, onPick() {}, onTip() {}, onLeave() {}, onScroll() {} }))
 const renderChart = (api, current, overrides = {}) => renderToStaticMarkup(React.createElement(api.FloatChart, { securityId: current.id, current, candles: [{ close: 1444.99 }], preClose: 1453, error: '', last: 1444.99, pct: -0.55, ...overrides }))
 const chartPl = html => /class="ssb-float-pl[^"]*"[^>]*>([^<]*)</.exec(html)?.[1] ?? null
-const rowCells = html => [...html.matchAll(/class="ssb-float-row(?![-\w])[^"]*"[\s\S]*?<\/button>/g)].map(row => [...row[0].matchAll(/class="ssb-float-(?:row-name|code|row-price|row-pct)[^"]*"/g)].length)
+const rowCells = html => [...html.matchAll(/class="ssb-float-row(?![-\w])[^"]*"[\s\S]*?<\/button>/g)].map(row => [...row[0].matchAll(/class="ssb-float-(?:row-name|row-price|row-pct)[^"]*"/g)].length)
 
-test('列表模式每行只有四列, 不出现盈亏读数', async () => {
+test('列表模式每行只有三列, 不出现盈亏读数', async () => {
   const api = await load()
   const html = renderList(api, [held.id, free.id])
   assert.doesNotMatch(html, /盈亏/, '列表模式不显示持仓盈亏')
   assert.doesNotMatch(html, /ssb-float-row-pl/, '原来的第二行盈亏节点已移除')
-  assert.deepEqual(rowCells(html), [4, 4], '设了成本的标的也保持一只票一行四列')
+  assert.deepEqual(rowCells(html), [3, 3], '设了成本的标的也保持一只票一行: 名称/现价/当日涨跌')
   assert.match(html, /<span class="ssb-float-row-pct[^>]*>-0\.55%<\/span>/, '当日涨跌仍是列表唯一的百分比读数')
 })
 
@@ -45,7 +45,7 @@ test('列表模式不因成本而多渲染占位: 有成本无行情也只是一
   const api = await load()
   const html = renderToStaticMarkup(React.createElement(api.FloatList, { picked: [held.id], items, securityId: held.id, entryOf: () => null, onPick() {}, onTip() {}, onLeave() {}, onScroll() {} }))
   assert.doesNotMatch(html, /盈亏/, '停牌/无行情时不出现盈亏占位')
-  assert.deepEqual(rowCells(html), [4], '缺行情仍是四列一行')
+  assert.deepEqual(rowCells(html), [3], '缺行情仍是三列一行')
 })
 
 test('图形模式报价行给出同一口径的盈亏, 与当日涨跌分开', async () => {
