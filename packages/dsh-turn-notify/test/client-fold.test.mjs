@@ -34,7 +34,7 @@ test('folderRunningState 主路径:运行中会话所在工作区入集合,非�
   const state = pure.folderRunningState(sessions, workspaces)
   assert.deepEqual(state.ids, ['w1', 'w2'])
   assert.deepEqual([...state.running], ['w1'])
-  assert.deepEqual([...state.sessionRows], ['a'])
+  assert.deepEqual([...state.sessionRows], [], 'Agent 回合运行中由宿主原生状态点表达,行内运行点不叠加')
   assert.equal(state.ungrouped, false)
 })
 
@@ -112,18 +112,28 @@ test('folderRunningState 使用全局即时状态覆盖惰性子行,显式 false
   assert.equal(pure.folderRunningState(sessions, ws, undefined, new Map([['child', { running: false }]])).running.size, 0)
 })
 
-test('folderRunningState 会话行集合:与组头同源,只收可见主会话根,子代理与快照外 id 不标', () => {
+test('folderRunningState 会话行集合:只收后台任务独活的可见主会话根,子代理与快照外 id 不标', () => {
   const sessions = { ids: ['root', 'idle'], byId: {
     root: ROW('root', { running: false }),
     idle: ROW('idle', { running: false }),
-    child: ROW('child', { origin: 'subagent', parentId: 'root', running: true }),
+    child: ROW('child', { origin: 'subagent', parentId: 'root', running: false }),
     hidden: ROW('hidden', { running: true }),
   } }
   const workspaces = { items: [WS('w1', ['root']), WS('w2', ['idle'])] }
-  const state = pure.folderRunningState(sessions, workspaces)
-  assert.deepEqual([...state.sessionRows], ['root'], '子代理归到根行,快照 ids 外的运行会话不产生行标记')
+  const jobs = { rows: { child: [{ owner: 'child', status: 'running' }] } }
+  const state = pure.folderRunningState(sessions, workspaces, jobs)
+  assert.deepEqual([...state.sessionRows], ['root'], '子代理的后台任务归到根行,快照 ids 外的运行会话不产生行标记')
   assert.equal(state.sessionRows.has('hidden'), false, 'ids 外的 root 不在行集合内')
   assert.equal(state.sessionRows.has('child'), false, '子代理会话不单独标记')
+})
+
+test('folderRunningState 行点让位 Agent 运行:回合运行中即使有后台任务也不标行,组头仍亮', () => {
+  const sessions = { ids: ['root'], byId: { root: ROW('root', { running: true }) } }
+  const workspaces = { items: [WS('w1', ['root'])] }
+  const jobs = { rows: { root: [{ owner: 'root', status: 'running' }] } }
+  const state = pure.folderRunningState(sessions, workspaces, jobs)
+  assert.deepEqual([...state.running], ['w1'], '工作区组头仍表示工作区有活动')
+  assert.deepEqual([...state.sessionRows], [], 'Agent 回合运行中由原生状态点表达,不叠加行内运行点')
 })
 
 test('folderRunningState 会话行集合:归档与空白非当前根不标,后台任务结束即移除', () => {
@@ -366,12 +376,14 @@ function loadClient() {
   }
 }
 
-// 两工作区一运行一的基准快照
+// 两工作区一活跃一的基准快照:会话行运行点要求 Agent 回合已结束、后台任务独活,
+// 因此用 a 的后台任务而非 running 标记制造行内运行点(组头仍由同一活动集合点亮)
 function baseSnapshots(client) {
   client.setSessions({
     ids: ['a', 'b'],
-    byId: { a: ROW('a', { running: true }), b: ROW('b', { running: false }) },
+    byId: { a: ROW('a', { running: false }), b: ROW('b', { running: false }) },
   })
+  client.setJobs({ rows: { a: [{ owner: 'a', status: 'running' }] } })
   client.setWorkspaces({ items: [WS('w1', ['a']), WS('w2', ['b'])], archivedSessionIds: [] })
 }
 
@@ -395,7 +407,7 @@ async function withFetch(implOrPayload, run) {
   }
 }
 
-test('Given 运行中与空闲会话行同时渲染, When 扫描, Then 只有运行会话行带行内运行点', async () => {
+test('Given 后台任务独活与空闲会话行同时渲染, When 扫描, Then 只有后台任务会话行带行内运行点', async () => {
   await withFetch(undefined, async () => {
     const client = loadClient()
     baseSnapshots(client)
@@ -438,8 +450,9 @@ test('Given 子代理运行且子代理行也出现在 DOM, When 扫描, Then �
     const client = loadClient()
     client.setSessions({ ids: ['root'], byId: {
       root: ROW('root', { running: false }),
-      child: ROW('child', { origin: 'subagent', parentId: 'root', running: true }),
+      child: ROW('child', { origin: 'subagent', parentId: 'root', running: false }),
     } })
+    client.setJobs({ rows: { child: [{ owner: 'child', status: 'running' }] } })
     client.setWorkspaces({ items: [WS('w1', ['root'])], archivedSessionIds: [] })
     client.sections.push(sectionStub())
     const [rootRow, childRow] = [rowStub('root'), rowStub('child')]
@@ -508,7 +521,8 @@ test('Given 行运行点与通知高亮同在一行, When 扫描, Then 运行点
 test('Given 归档根会话或离开工作区分组, When 重新扫描, Then 会话行运行点清除', async () => {
   await withFetch(undefined, async () => {
     const client = loadClient()
-    client.setSessions({ ids: ['a', 'b'], byId: { a: ROW('a', { running: true }), b: ROW('b', { running: false }) } })
+    client.setSessions({ ids: ['a', 'b'], byId: { a: ROW('a', { running: false }), b: ROW('b', { running: false }) } })
+    client.setJobs({ rows: { a: [{ owner: 'a', status: 'running' }] } })
     client.setWorkspaces({ items: [WS('w1', ['a']), WS('w2', ['b'])], archivedSessionIds: [] })
     const [ra, rb] = [rowStub('a'), rowStub('b')]
     client.sections.push(sectionStub(), sectionStub())
@@ -522,7 +536,8 @@ test('Given 归档根会话或离开工作区分组, When 重新扫描, Then 会
     assert.equal(ra.hasAttribute(pure.rowFlag), false, '归档后清除行运行点')
     // 离开工作区分组:无组容器(单列表/搜索态)整体放弃并清除
     client.setWorkspaces({ items: [WS('w1', ['a']), WS('w2', ['b'])], archivedSessionIds: [] })
-    client.setSessions({ ids: ['a', 'b'], byId: { a: ROW('a', { running: true }), b: ROW('b', { running: false }) } })
+    client.setSessions({ ids: ['a', 'b'], byId: { a: ROW('a', { running: false }), b: ROW('b', { running: false }) } })
+    client.setJobs({ rows: { a: [{ owner: 'a', status: 'running' }] } })
     client.emitWorkspaces()
     await sleep(SCAN_SETTLE_MS)
     assert.ok(ra.hasAttribute(pure.rowFlag), '前置:归档解除后恢复标记')
@@ -691,6 +706,7 @@ test('Given 运行态变化经服务订阅到达(折叠组无 DOM 变更), When 
       ids: ['a', 'b'],
       byId: { a: ROW('a', { running: false }), b: ROW('b', { running: true }) },
     })
+    client.setJobs({ rows: {} })
     client.emitSessions()
     await sleep(SCAN_SETTLE_MS)
     assert.equal(s1.hasAttribute(pure.runningFlag), false, '原运行工作区标记消除')
@@ -855,7 +871,8 @@ test('Given 主会话归档或离开分组, When 重新扫描, Then 释放整棵
 test('Given 树模式路径嵌套错序, When 重新扫描, Then 放弃标记并释放名册,平铺序恢复后重新激活', async () => {
   await withFetch(undefined, async () => {
     const client = loadClient()
-    client.setSessions({ ids: ['p'], byId: { p: ROW('p', { running: true }) } })
+    client.setSessions({ ids: ['p'], byId: { p: ROW('p', { running: false }) } })
+    client.setJobs({ rows: { p: [{ owner: 'p', status: 'running' }] } })
     client.setWorkspaces({ items: [WSP('child', '/proj/sub', []), WSP('parent', '/proj', ['p'])] })
     const s1 = sectionStub()
     const row = rowStub('p')
@@ -890,6 +907,7 @@ test('源码契约:运行点与图标着色规则、官方组容器锚点、面�
   assert.ok(CLIENT_SRC.includes("const FOLD_ROW_RUNNING_FLAG = 'data-tn-row-running'"), '缺会话行运行点标记属性')
   assert.ok(CLIENT_SRC.includes('[data-row-key^="session:"][data-tn-row-running]'), '缺会话行运行点 CSS 锚点(按官方行身份)')
   assert.ok(CLIENT_SRC.includes('--tn-row-running-color:var(--dsw-static-deepseek-450)'), '行运行点应与组头同色')
+  assert.ok(CLIENT_SRC.includes('inset-inline-start:calc(var(--dsh-sidebar-row-padding) + 11px + var(--dsh-workspace-indent, 0px))'), '行运行点应对齐标题左缘(内容起点+槽位/间距),不得回到行左缘外')
   assert.ok(!CLIENT_SRC.includes('tn-row-running-pulse'), '行运行点应复用组头动画语义,不另造一套')
   assert.ok(CLIENT_SRC.includes('_dropBefore') && CLIENT_SRC.includes('_dropAfter'), '行运行点应让位宿主拖拽落位线')
   assert.ok(CLIENT_SRC.includes('toggleFolderRunning'), '面板缺运行标记开关处理函数')

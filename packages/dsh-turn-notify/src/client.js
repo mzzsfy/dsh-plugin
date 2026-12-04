@@ -1197,11 +1197,16 @@ window.__ModuleLoader__.load({
       const ids = (sessionsState && sessionsState.ids) || []
       const workspaces = workspacesState && Array.isArray(workspacesState.items) ? workspacesState.items : []
       const active = new Set()
+      const backgroundOnly = new Set()
       for (const [id, root] of owners) {
         const row = byId[id]
         const agentRunning = sessionStatuses?.get(id)?.running ?? row.running
         const jobs = jobsState?.rows?.[id] || []
-        if (agentRunning || jobs.some((job) => job.owner === id && (job.status === 'running' || job.status === 'stopping'))) active.add(root)
+        const backgroundRunning = jobs.some((job) => job.owner === id && (job.status === 'running' || job.status === 'stopping'))
+        if (agentRunning || backgroundRunning) active.add(root)
+        // 行内运行点只在 Agent 不活跃、后台任务独活时显示:Agent 回合运行中已由宿主
+        // 原生状态点表达,再叠行点会重复且抢注意力;组头仍按 active 表示工作区有活动。
+        if (!agentRunning && backgroundRunning) backgroundOnly.add(root)
       }
       const running = new Set()
       const accounted = new Set()
@@ -1218,10 +1223,10 @@ window.__ModuleLoader__.load({
         }
       }
       const ungrouped = ids.some((id) => !accounted.has(id) && active.has(id))
-      // 会话行标记与组头同源:active 是按根会话归集的运行集合,再与可见主会话 ids
-      // 求交——不在快照列表内的 root(隐藏目录行/陈旧节点)不产生行标记。
-      // 子会话不在 ids 内,天然只归到根会话行,不单独标记。
-      const sessionRows = new Set(ids.filter((id) => active.has(id)))
+      // 会话行标记只取「后台任务独活」的根会话,再与可见主会话 ids 求交——不在快照
+      // 列表内的 root(隐藏目录行/陈旧节点)不产生行标记。子会话不在 ids 内,天然只归到
+      // 根会话行,不单独标记;Agent 回合运行中的会话不出现在行集合里(让位原生状态点)。
+      const sessionRows = new Set(ids.filter((id) => backgroundOnly.has(id)))
       return { ids: workspaceIds, running, ungrouped, sessionRows }
     }
 
@@ -1745,11 +1750,15 @@ window.__ModuleLoader__.load({
       '@media (prefers-reduced-motion: reduce) { div[class$="_groupSection"][data-tn-folder-running]::before { animation:none; } }',
       // 会话行运行点:与组头同色同动画(tn-fold-running-pulse),行身份 data-row-key 唯一确定;
       // 行默认非定位上下文,标记期补 position:relative 承载绝对定位点,零布局位移。
+      // 定位对齐宿主行几何:内容起点=--dsh-sidebar-row-padding(12px),状态点槽位 16px,
+      // 标题 margin-left=--dsh-sidebar-label-gap(6px) ⇒ 标题左缘 34px;点宽 5px,
+      // 取点右缘距标题 6px,点左缘=34-6-5=23px=row-padding+11px;树形缩进随
+      // --dsh-workspace-indent 叠加,inset-inline-start 兼容 RTL。
       // 宿主拖拽用行 ::before 画落位线,dropBefore/dropAfter 期间让位(不画点),
       // 拖拽结束由 MutationObserver 重扫恢复。
       '[data-row-key^="session:"][data-tn-row-running] { position:relative; --tn-row-running-color:var(--dsw-static-deepseek-450); }',
       '[data-row-key^="session:"][data-tn-row-running]:not([class*="_dropBefore"]):not([class*="_dropAfter"])::before {',
-      '  content:""; position:absolute; left:calc(-1 * var(--dsh-sidebar-paint-inset)); top:50%; width:5px; height:5px; margin-top:-2.5px;',
+      '  content:""; position:absolute; inset-inline-start:calc(var(--dsh-sidebar-row-padding) + 11px + var(--dsh-workspace-indent, 0px)); top:50%; width:5px; height:5px; margin-top:-2.5px;',
       '  border-radius:999px; background:var(--tn-row-running-color); animation:tn-fold-running-pulse 1.2s ease-in-out infinite; }',
       '@media (prefers-reduced-motion: reduce) { [data-row-key^="session:"][data-tn-row-running]::before { animation:none; } }',
     ].join('\n')
