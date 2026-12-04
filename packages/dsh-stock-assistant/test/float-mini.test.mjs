@@ -116,16 +116,17 @@ test('悬浮球不展示陈旧标记与错误文案, 只把它们留在读屏文
   assert.doesNotMatch(failed.props['aria-label'], /数据已过时/, '错误态不再重复陈旧')
 })
 
-test('标题条提供缩成球的按钮, 并收起选择器', async () => {
+test('标题条保留一键缩小, 换形态只靠列表与返回', async () => {
   const { FloatHeader } = await load()
-  let collapsed = 0
-  const header = FloatHeader({ mode: 'list', picker: true, current: items[order[0]], picked: order, onStep() {}, onMode() {}, onPicker() {}, onClose() {}, onCollapse: () => { collapsed += 1 } })
-  const button = header.props.children.filter(child => child && child.props && typeof child.props === 'object').find(child => child.props['aria-label'] === '缩小为悬浮球')
-  assert.ok(button, '按钮存在')
-  assert.match(button.props.title, /只显示当前标的的现价与涨跌幅/)
-  assert.equal(button.props.children?.props?.viewBox, '0 0 16 16', '缩小是自绘图标, 不再是破折号')
-  button.props.onClick()
-  assert.equal(collapsed, 1)
+  const render = overrides => renderToStaticMarkup(React.createElement(FloatHeader, { mode: 'list', picker: false, current: items[order[0]], picked: order, onMode() {}, onPicker() {}, onClose() {}, onCollapse() {}, ...overrides }))
+  const html = render()
+  assert.match(html, /aria-label="缩小为悬浮球"/, '缩小是一键按钮, 不进二级菜单')
+  assert.match(html, /只显示当前标的的现价与涨跌幅/, '悬停说清缩小后的形态')
+  assert.match(html, /viewBox="0 0 16 16"/, '缩小是自绘图标')
+  const pickerHtml = render({ picker: true })
+  assert.match(pickerHtml, />选择观测目标</, '打开选择器时标题换成选择器身份')
+  assert.doesNotMatch(pickerHtml, /ssb-float-count/, '选择器下不显示只数徽标')
+  assert.doesNotMatch(pickerHtml, /返回列表/, '选择器没有返回: 出口在选择器自己的头行')
 })
 
 test('缩小后的落点: 贴左/贴右贴边, 其余落在按钮上', async () => {

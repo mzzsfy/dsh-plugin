@@ -2,6 +2,8 @@ window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-stock-assistant',
   factory(require) {
     const PANEL_ID = 'stock-assistant', BASE = '/api/stock-assistant', BROWSE_PAGE = 50, BROWSE_SYNC_POLL_MS = 5 * 1000
+    // 缺时区元数据时的兜底: 沿用沪深口径, 虚拟币市场都必须由 MARKET_META 带到客户端
+    const DEFAULT_TIMEZONE = 'Asia/Shanghai'
     // 单票标签上限与服务端 schemas.MAX_TAGS 一致, 由 tags-schema 测试守卫; 客户端只做前置提示, 服务端仍校验
     const MAX_TAGS = 8
     // 与 schemas 的 fallbackInstanceIds 上限一致: 超出的备源保存时会被整份配置拒绝, 这里提前挡住
@@ -115,6 +117,13 @@ window.__ModuleLoader__.load({
       if (Math.abs(amount) >= 1e4) return `${(amount / 1e4).toFixed(0)}万`
       return amount.toFixed(0)
     }
+    // 基础币数量常小于 1(0.4 枚), 按股口径取整会显示成 0: 不足一个币时保留有效位, 不丢成 0
+    function baseVolumeText(value) {
+      if (value == null) return '—'
+      const amount = Number(value)
+      if (!Number.isFinite(amount)) return '—'
+      return Math.abs(amount) >= 1 ? formatAmount(amount, { zeroIsMissing: false }) : String(Number(amount.toPrecision(4)))
+    }
     // 量比是纯倍率(来源已给 0.86 这种值), 换手率是百分数原值(0.12 表示 0.12%)
     const ratioText = value => value == null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value).toFixed(2)
     const percentText = value => ratioText(value) == null ? null : `${ratioText(value)}%`
@@ -123,7 +132,8 @@ window.__ModuleLoader__.load({
     // 能力级市场: 一个源可能只有部分能力跨市场(新浪只对沪深给目录), 缺声明时按全市场算
     const capabilityMarketsOf = (descriptor, capability) => descriptor?.capabilityMarkets?.[capability] ?? descriptor?.markets ?? []
     const supportsTargetOf = (descriptor, capability, market) => !!descriptor?.capabilities.includes(capability) && capabilityMarketsOf(descriptor, capability).includes(market)
-    const bootstrapRoutes = ({ adapters, providers, routes }) => {
+    const instrumentOf = (market, markets) => markets?.[market]?.instrument || 'equity'
+    const bootstrapRoutes = ({ adapters, providers, routes, markets: marketMeta = null }) => {
       const enabled = providers.filter(p => p.enabled)
       if (!enabled.length) return routes
       const out = [...routes]
@@ -142,7 +152,7 @@ window.__ModuleLoader__.load({
         const failover = ['quotes', 'kline', 'trend'].includes(capability)
         // 一键自举只配一个备用源: 多级降级交给用户自己在设置页加, 不替人猜优先级
         const fallbacks = failover ? supporters.filter(p => p.id !== primary.id).map(p => p.id).slice(0, 1) : []
-        out.push({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: 'equity', primaryInstanceId: primary.id, fallbackInstanceIds: fallbacks, failoverMode: failover && fallbacks.length ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+        out.push({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: instrumentOf(market, marketMeta), primaryInstanceId: primary.id, fallbackInstanceIds: fallbacks, failoverMode: failover && fallbacks.length ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
       }
       return out
     }
@@ -171,17 +181,19 @@ window.__ModuleLoader__.load({
           failures: list.filter(check => check.status !== 'ready').map(check => ({ market: check.market, providerInstanceId: check.providerInstanceId, status: check.status, error: check.error || null })) }]
       }),
     })
-    const BROWSE_MARKETS = { XSHG: '沪 A', XSHE: '深 A', XHKG: '港股', XNAS: '纳斯达克', XNYS: '纽交所', XJPX: '日本', XKRX: '韩国', XLON: '英国' }
+    // 市场名与短名: 身份行用短名, 设置页与下拉用全名; 缺市场时回落到宿主下发的 market 代码
+    const BROWSE_MARKETS = { XSHG: '沪 A', XSHE: '深 A', XHKG: '港股', XNAS: '纳斯达克', XNYS: '纽交所', XJPX: '日本', XKRX: '韩国', XLON: '英国', BINANCE: '币安', LBANK: 'LBank' }
+    const MARKET_LABEL = { XSHG: '沪', XSHE: '深', XHKG: '港', XNAS: '美', XNYS: '美', XJPX: '日', XKRX: '韩', XLON: '英', BINANCE: '币', LBANK: 'LB' }
     // 客户端请求的三种时限: 普通读写、探针、目录同步; 超时统一折算成用户可读且可退避的中文错误
     const REQUEST_TIMEOUT_MESSAGE = '请求超时，请重试'
     // 页面重置/换代主动中止在飞请求不是故障: 用可识别的取消错误代替英文 AbortError
     const REQUEST_CANCELLED_MESSAGE = '请求已取消，请重试'
     const ROUTE_TIMEOUT_FALLBACK_MS = 10 * 1000, ROUTE_TIMEOUT_SLACK_MS = 1 * 1000
     const PROVIDER_CHECK_TIMEOUT_MS = 120 * 1000 + ROUTE_TIMEOUT_SLACK_MS
-    // 与宿主选路一致，图表能力按市场的 equity 路由取代次。
+    // 与宿主选路一致: 市场决定证券类型, 图表按 (市场, 证券类型) 取代次
     function chartRouteEpoch(data, securityId, capability) {
-      const market = securityId?.split(':')[0]
-      const route = data?.control?.routes?.find(r => r.capability === capability && r.market === market && r.instrument === 'equity')
+      const [market, instrument] = String(securityId || '').split(':')
+      const route = data?.control?.routes?.find(r => r.capability === capability && r.market === market && r.instrument === (instrument || 'equity'))
       return route && (data.routeSelections?.[route.id]?.routeEpoch ?? 0)
     }
     const dailyChartContext = (data, securityId) => JSON.stringify([data?.serverEpoch, data?.routingRevision, chartRouteEpoch(data, securityId, 'kline')])
@@ -662,6 +674,12 @@ window.__ModuleLoader__.load({
         return entry?.context === trendContext(securityId) ? entry.view : undefined
       }
       function trendDelay(securityId) { return Math.max(0, (trends.get(securityId)?.nextAt ?? 0) - Date.now()) }
+      // 分时横轴的时区只有一个来源: 自选条目的 timezone, 候选标的按 securityId 里的市场查 markets 元数据
+      function trendZoneOf(securityId) {
+        const item = state.data?.control?.watchlist?.items?.[securityId]
+        if (item?.timezone) return item.timezone
+        return state.data?.markets?.[String(securityId).split(':')[0]]?.timezone || DEFAULT_TIMEZONE
+      }
       function updateTrendQuote(securityId, timezone, quoteEntry) {
         const entry = trends.get(securityId), real = entry?.real, quote = quoteEntry?.quote
         if (!real?.sessionDate || entry.context !== trendContext(securityId)) return
@@ -669,21 +687,21 @@ window.__ModuleLoader__.load({
         if (quoteEntry?.health !== 'ok' || quote?.securityId !== securityId || quote.routingRevision !== real.routingRevision || quote.timestampKind !== 'trade' || quote.sessionState !== 'trading') return
         const now = Date.now(), at = timestampOf(quote.quoteAt), receivedAt = timestampOf(quote.receivedAt), close = finiteOr(quote.last)
         if (!(close > 0 && Number.isFinite(close)) || at == null || receivedAt == null || at > receivedAt || receivedAt > now || now - at >= MINUTE_MS || now - receivedAt >= MINUTE_MS) return
-        const timeZone = timezone || 'Asia/Shanghai'
+        const timeZone = timezone || DEFAULT_TIMEZONE
         const day = new Intl.DateTimeFormat('en-CA', { timeZone })
         if (day.format(now) !== real.sessionDate || day.format(at) !== real.sessionDate) return
         const realAt = timestampOf(real.candles.at(-1)?.at)
         if (realAt == null || at <= realAt || at <= (entry.lastQuoteAt ?? 0)) return
-        if (!addTrendPoint(entry, at, close)) return
+        if (!addTrendPoint(entry, at, close, timeZone)) return
         entry.lastQuoteAt = at
         entry.view = { ...entry.view, candles: displayTrendCandles(entry) }
         bumpTrend()
       }
-      function addTrendPoint(entry, at, close) {
+      function addTrendPoint(entry, at, close, timeZone) {
         const minute = trendMinute(at)
         const held = entry.tail.get(minute)
         if (held && held.at >= at / 1000) return false
-        entry.tail.set(minute, trendPricePoint(at, close))
+        entry.tail.set(minute, trendPricePoint(at, close, timeZone))
         return true
       }
       function displayTrendCandles(entry) {
@@ -736,7 +754,8 @@ window.__ModuleLoader__.load({
               for (const point of result.candles.slice(-appended)) {
                 const at = timestampOf(point.at), close = finiteOr(point.close)
                 if (at == null || trendMinute(at) <= trendMinute(lastAt) || !Number.isFinite(close) || close <= 0) continue
-                addTrendPoint(entry, at, close)
+                // 服务端补点已按市场时区算好纵轴时刻, 这里必须用同一时区重建本地补点, 否则币安(UTC)会整体偏 8 小时
+                addTrendPoint(entry, at, close, trendZoneOf(securityId))
               }
             }
             const display = displayTrendCandles(entry)
@@ -791,7 +810,7 @@ window.__ModuleLoader__.load({
           layout.selectPanel?.(PANEL_ID)
           updateView({ view: 'list', detailId: securityId, selectedId: securityId, overlay: 'detail' })
           // 这里必须经 this 调用同对象的成员, 所以 openDetail 只能以 runtime.openDetail(...) 形式使用
-          this.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {})
+          this.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName, priceScale: item.priceScale }]).catch(() => {})
         },
         setPaused(value) { patch({ paused: value }); sendDemand(); if (value) cancelChartReads(); else invalidateSnapshot() },
         search: scheduleSearch,
@@ -968,7 +987,7 @@ window.__ModuleLoader__.load({
         // 一键启用: 按当前草稿里已启用的实例补全缺失的市场能力路由
         async oneClickKline() {
           const draft = state.view.settingsDraft || configurationDraft(state.data)
-          const routes = bootstrapRoutes({ adapters: state.data.adapters, providers: draft.providers, routes: draft.routes })
+          const routes = bootstrapRoutes({ adapters: state.data.adapters, providers: draft.providers, routes: draft.routes, markets: state.data.markets })
           if (routes.length === draft.routes.length) { updateView({ view: 'list', notice: '无需新增能力路由，本次未探测可用性。' }); return }
           await this.commitConfiguration({ providers: draft.providers, routes, notice: `已新增 ${routes.length - draft.routes.length} 项能力路由` })
         },
@@ -1178,47 +1197,64 @@ window.__ModuleLoader__.load({
       return sparkNormalizeOf({ total, start: total - old.span, span: old.span })
     }
     // 分时纵轴: 可见区间与昨收一起决定窗口; 一字板/涨停横盘时用数据量级给一个最小跨度, 避免退化成一条线
-    function sparkRangeOf({ values, preClose }) {
+    // 最小跨度取「价格量级的 0.2%」与一个报价单位中的较大者: 用绝对值 1 打底会把 1e-5 级的小币压成水平线
+    function sparkRangeOf({ values, preClose, scale = 2 }) {
       if (!values.length) return { low: 0, high: 1 }
       const base = finiteOr(preClose)
       const low = Math.min(...values), high = Math.max(...values)
       const all = Number.isFinite(base) ? [Math.min(low, base), Math.max(high, base)] : [low, high]
-      const span = Math.max(all[1] - all[0], Math.max(Math.abs(all[1]), 1) * 0.002)
+      const unit = 10 ** -scale
+      const span = Math.max(all[1] - all[0], Math.abs(all[1]) * 0.002, unit)
       const center = (all[0] + all[1]) / 2, half = span / 2 + span * SPARK_RANGE_PAD
       return { low: center - half, high: center + half }
     }
-    // 右侧刻度: 间隔取 0.02/0.05/0.1/0.2/0.5/1/2/5/10/50/100/200/500 的整档, 落点按可视最高最低算
-    const SPARK_TICK_STEPS = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 50, 100, 200, 500]
-    function sparkTicksOf({ low, high, max = 4 }) {
-      if (!Number.isFinite(low) || !Number.isFinite(high) || high <= low) return []
-      const collect = step => {
-        const out = []
-        // 减一点再取整, 免得 30.1/0.1 的浮点误差把 30.1 自己漏掉
-        for (let value = Math.ceil(low / step - 1e-9) * step; value <= high + step * 1e-9 && out.length < max + 2; value += step) out.push(Number(value.toFixed(4)))
-        return out
+    // 右侧刻度: 档位按区间量级生成 1/2/2.5/5 序列, 但不细过该证券的报价单位;
+    // 固定档位表(0.02 起)在 0.0000x 量级上取不出两个点, 会退化成重复刻度
+    const SPARK_TICK_STEPS = [0.1, 0.2, 0.25, 0.5, 1, 2, 5]
+    // 标签位数由步长本身的小数位决定(2.5 档比 1/2/5 档多一位), 上限跟市场上的最高精度对齐
+    const SPARK_TICK_DECIMALS_MAX = 12
+    const decimalsOf = step => {
+      for (let digits = 0; digits <= SPARK_TICK_DECIMALS_MAX; digits += 1) {
+        const scaled = step * 10 ** digits
+        if (Math.abs(scaled - Math.round(scaled)) < 1e-6) return digits
       }
-      // 挑第一个放得下且至少两个点的档位
-      for (const step of SPARK_TICK_STEPS) {
-        const ticks = collect(step)
+      return SPARK_TICK_DECIMALS_MAX
+    }
+    function sparkTicksOf({ low, high, max = 4, scale = 2 }) {
+      if (!Number.isFinite(low) || !Number.isFinite(high) || high <= low) return []
+      const unit = 10 ** -scale
+      const collect = step => {
+        const digits = decimalsOf(step), out = []
+        // 减一点再取整, 免得 30.1/0.1 的浮点误差把 30.1 自己漏掉
+        for (let value = Math.ceil(low / step - 1e-9) * step; value <= high + step * 1e-9 && out.length < max + 2; value += step) out.push(Number(value.toFixed(digits)))
+        return [...new Set(out)]
+      }
+      const magnitude = 10 ** Math.floor(Math.log10(high - low))
+      for (const factor of SPARK_TICK_STEPS) {
+        const ticks = collect(Math.max(factor * magnitude, unit))
         if (ticks.length >= 2 && ticks.length <= max) return ticks
       }
       // 档位都不合适(区间过宽或过窄): 等分覆盖整个区间, 数量仍守 2~max
-      const step = (high - low) / (max - 1)
-      return Array.from({ length: max }, (_, index) => Number((low + step * index).toFixed(4)))
+      const step = (high - low) / (max - 1), digits = decimalsOf(step)
+      return [...new Set(Array.from({ length: max }, (_, index) => Number((low + step * index).toFixed(Math.max(digits, scale)))))]
     }
     // 列表悬停: 当日区间、全部标记与持仓盈亏; 缺字段给破折号, 不能把 null 当 0 显示。
     // 盈亏只在这里出现: 列表每行保持一只票一行, 想看赚亏把鼠标移上来
-    function quoteTipLines({ quote, marks, scale }) {
+    function quoteTipLines({ quote, marks, scale, rolling = false }) {
       const price = value => priceTextOf(value, scale)
       const pl = costPlOf(marks, quote?.last)
+      // 虚拟币的 previousOpen 是滚动 24h 开盘价, 不能标成"昨收"
+      const labels = rolling ? { high: '24h高', low: '24h低', open: '24h开', previous: '24h前' } : { high: '今高', low: '今低', open: '今开', previous: '昨收' }
       return [
-        { text: `今高 ${price(quote?.high)}　今低 ${price(quote?.low)}` },
-        { text: `今开 ${price(quote?.open)}　昨收 ${price(quote?.previousClose)}` },
+        { text: `${labels.high} ${price(quote?.high)}　${labels.low} ${price(quote?.low)}` },
+        { text: `${labels.open} ${price(quote?.open)}　${labels.previous} ${price(quote?.previousClose)}` },
         ...(marks || []).map(mark => ({ text: `${mark.kind === 'cost' ? '成本' : '卖价'} ${price(mark.price)}` })),
         // 没成本不占位; 有成本没现价(停牌/盘前)给占位符而不是 +0.00%
-        ...(pl ? [{ text: `盈亏 ${plTextOf(pl)}　每股 ${plAmountOf(pl, scale)}`, tone: toneClass(pl.pct) }] : []),
+        ...(pl ? [{ text: `盈亏 ${plTextOf(pl)}　${plUnitOf(rolling)} ${plAmountOf(pl, scale)}`, tone: toneClass(pl.pct) }] : []),
       ]
     }
+    // 盈亏里的单位随证券类型走: 股票是每股, 虚拟币是每枚
+    const plUnitOf = rolling => rolling ? '每枚' : '每股'
     // K线十字线读数: 图例只报最后一根, 悬停时要能读到光标下那根的开高低收与量
     function crosshairTipLines({ candle, scale, trend, preClose, volume, series }) {
       const price = value => priceTextOf(value, scale)
@@ -1245,7 +1281,7 @@ window.__ModuleLoader__.load({
     }
     function crosshairTimeText(time, trend, zone) {
       if (time == null) return ''
-      if (trend) return Number.isFinite(time) ? new Intl.DateTimeFormat('zh-CN', { timeZone: zone || 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit' }).format(new Date(time * 1000)) : ''
+      if (trend) return Number.isFinite(time) ? new Intl.DateTimeFormat('zh-CN', { timeZone: zone || DEFAULT_TIMEZONE, hour12: false, hour: '2-digit', minute: '2-digit' }).format(new Date(time * 1000)) : ''
       if (typeof time === 'string') return time
       if (time?.year) { const pad = n => String(n).padStart(2, '0'); return `${time.year}-${pad(time.month)}-${pad(time.day)}` }
       return ''
@@ -1330,12 +1366,17 @@ window.__ModuleLoader__.load({
       window.addEventListener('focus', state.onFocus)
       alertBlink = state
     }
-    const MARKET_LABEL = { XSHG: '沪', XSHE: '深', XHKG: '港', XNAS: '美', XNYS: '美', XJPX: '日', XKRX: '韩', XLON: '英' }
     // 客户端 K线数据保鲜期, 与服务端 kline-cache 同量级: 分时是实时数据, 日K盘中会动, 周月K一天一换
     const MINUTE_MS = 60 * 1000
     const trendMinute = stamp => Math.floor(stamp / MINUTE_MS)
-    const trendClock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hourCycle: 'h23', hour: '2-digit', minute: '2-digit' })
-    const trendPricePoint = (at, close) => ({ at: at / 1000, time: trendClock.format(at), close, quotePoint: true })
+    // 分时拍点的横轴标签必须与来源同一时区: 东财/腾讯按北京时间, 虚拟币源按各自市场时区(币安 UTC, LBank UTC+8)
+    const trendClocks = new Map()
+    const trendClockOf = timeZone => {
+      const zone = timeZone || DEFAULT_TIMEZONE
+      if (!trendClocks.has(zone)) trendClocks.set(zone, new Intl.DateTimeFormat('zh-CN', { timeZone: zone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit' }))
+      return trendClocks.get(zone)
+    }
+    const trendPricePoint = (at, close, timeZone) => ({ at: at / 1000, time: trendClockOf(timeZone).format(at), close, quotePoint: true })
     const KLINE_MAX_AGE = { '1d': 60 * MINUTE_MS, '1w': 24 * 60 * MINUTE_MS, '1M': 24 * 60 * MINUTE_MS }
     function Button({ children, onClick, primary, danger, className = '', ...props }) { return h('button', { type: 'button', className: `ssb-button${primary ? ' ssb-primary' : ''}${danger ? ' ssb-danger' : ''} ${className}`, onClick, ...props }, children) }
     function Toggle({ label, checked, onChange, disabled = false }) {
@@ -1528,7 +1569,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'ssb-cell-price' }, '现价'),
               h('span', { className: 'ssb-cell-pct' }, '涨跌幅'),
               h('span', { className: 'ssb-cell-change' }, '涨跌额'),
-              h('span', { className: 'ssb-cell-open' }, '今开'),
+              h('span', { className: 'ssb-cell-open' }, '开盘'),
               h('span', { className: 'ssb-cell-range' }, '最高/最低'),
               h('span', { className: 'ssb-cell-amount' }, '成交额'),
               h('span', { className: 'ssb-cell-amplitude' }, '振幅'),
@@ -1866,6 +1907,9 @@ window.__ModuleLoader__.load({
       // 分时数据不在 state 里(见 runtime.subscribeTrend): 订阅它才会在落点与换窗时重渲染
       React.useSyncExternalStore(runtime.subscribeTrend, runtime.trendRevision, runtime.trendRevision)
       const period = state.klinePeriod || '1d'
+      // 连续市场的基准是滚动 24h 开盘价, 图上参考线与图例不能沿用"昨收"
+      const rollingBase = !!state.data?.markets?.[item.exchange]?.continuous
+      const baseLabel = rollingBase ? '24h前' : '昨收'
       // 切标的/周期的当帧 state.kline 还是上一轮的, 只有 key 对上才算这一轮的数据;
       // 否则图例会拼出上一只的涨跌并带上残缺的"最近 ()"
       const [chartError, setChartError] = React.useState(null)
@@ -2014,7 +2058,7 @@ window.__ModuleLoader__.load({
         const pct = Number.isFinite(base) && base && Number.isFinite(finiteOr(last.close)) ? (finiteOr(last.close) - base) / base * 100 : null
         const tone = toneClass(pct)
         const quote = wantTrend
-          ? [['最新', price(last.close)], ['均价', price(last.avg ?? (last.quotePoint ? null : last.close))], ['昨收', price(kline?.preClose)]]
+          ? [['最新', price(last.close)], ['均价', price(last.avg ?? (last.quotePoint ? null : last.close))], [baseLabel, price(kline?.preClose)]]
           : [['开', price(last.open)], ['高', price(last.high)], ['低', price(last.low)], ['收', price(last.close)]]
         // 分时的 volume 是每分钟增量(实测末条远小于当日总量), 要累加; 日K 最后一根本身就是当日总量。
         // 一根有效量都没有时留 null 而不是 0, 否则图例会写出一个并不存在的"0"
@@ -2072,6 +2116,13 @@ window.__ModuleLoader__.load({
         highLineRef.current?.applyOptions({ color: t.textColor })
         lowLineRef.current?.applyOptions({ color: t.textColor })
       }
+      // 价格刻度精度按证券下发(股票 0/2 位, 虚拟币 0~12 位): 不设时 LWC 默认两位, 小币会被画成 0.00
+      const priceScale = item.priceScale ?? 2
+      const priceFormat = { type: 'price', precision: priceScale, minMove: 10 ** -priceScale }
+      function applyPriceFormat() {
+        mainRef.current?.applyOptions({ priceFormat })
+        for (const list of Object.values(indicatorRef.current)) for (const series of list) series.applyOptions({ priceFormat })
+      }
       function ensureSeries(LWC) {
         const chart = chartRef.current
         if (!chart || !LWC) return
@@ -2088,10 +2139,10 @@ window.__ModuleLoader__.load({
         // 量副图两种形态都要: 分时的分钟量原先只存在于十字线读数里, 图上没有柱
         volRef.current = chart.addSeries(LWC.HistogramSeries, { priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false }, 1)
         if (wantTrend) {
-          mainRef.current = chart.addSeries(LWC.AreaSeries, { topColor: theme.up + '4d', bottomColor: theme.up + '07', lineColor: theme.up, lineWidth: 1 }, 0)
-          avgRef.current = chart.addSeries(LWC.LineSeries, { color: theme.MA[0], lineWidth: 1, priceLineVisible: false, lastValueVisible: false }, 0)
+          mainRef.current = chart.addSeries(LWC.AreaSeries, { topColor: theme.up + '4d', bottomColor: theme.up + '07', lineColor: theme.up, lineWidth: 1, priceFormat }, 0)
+          avgRef.current = chart.addSeries(LWC.LineSeries, { color: theme.MA[0], lineWidth: 1, priceLineVisible: false, lastValueVisible: false, priceFormat }, 0)
         } else {
-          mainRef.current = chart.addSeries(LWC.CandlestickSeries, { upColor: theme.up, downColor: theme.down, wickUpColor: theme.up, wickDownColor: theme.down, borderUpColor: theme.up, borderDownColor: theme.down }, 0)
+          mainRef.current = chart.addSeries(LWC.CandlestickSeries, { upColor: theme.up, downColor: theme.down, wickUpColor: theme.up, wickDownColor: theme.down, borderUpColor: theme.up, borderDownColor: theme.down, priceFormat }, 0)
           const line = color => chart.addSeries(LWC.LineSeries, overlayOptions(color), 0)
           indicatorRef.current = {
             ma: MA_WINDOWS.map((n, i) => line(theme.MA[i])),
@@ -2112,9 +2163,10 @@ window.__ModuleLoader__.load({
         if (!chartRef.current) { pendingRef.current = result; return }
         ensureSeries(window.LightweightCharts)
         if (!mainRef.current) return
+        applyPriceFormat()
         // 分时喂的是 Unix 秒, 图表默认按 UTC 渲染那一刻——港股 14:45 会被画成 06:45, 所以刻度一律按该证券
         // 所属市场的时区呈现; 日K的 time 是业务日期(字符串或 BusinessDay), 不参与时区换算, 否则会整体偏一天。
-        const zone = item.timezone || 'Asia/Shanghai'
+        const zone = item.timezone || DEFAULT_TIMEZONE
         const asDate = time => {
           if (typeof time === 'number') return new Date(time * 1000)
           if (typeof time === 'string') return new Date(`${time}T00:00:00Z`)
@@ -2142,7 +2194,7 @@ window.__ModuleLoader__.load({
         wantTrend ? fillTrendData(result) : fillCandleData(result)
         // 辅助线统一在这里画: 全部走 createPriceLine, 具体数值看上方图例, 图上只留参考位置
         const palette = themeOf()
-        drawLine(preCloseLineRef, guides.preClose && result.preClose != null ? { price: result.preClose, color: palette.crosshair, lineStyle: 2, lineWidth: 1, title: '昨收' } : null)
+        drawLine(preCloseLineRef, guides.preClose && result.preClose != null ? { price: result.preClose, color: palette.crosshair, lineStyle: 2, lineWidth: 1, title: baseLabel } : null)
         drawMarks(mainRef.current, palette, guides.marks ? marks : [])
         drawGuideLines(mainRef.current, palette, liveRef.current.guideLines)
         // 换周期后时间范围完全不同, 不重置视口会停在上一周期的区间上; 手动刷新保留缩放
@@ -2242,7 +2294,7 @@ window.__ModuleLoader__.load({
       function klineMetaText(result, trend) {
         const candles = result?.candles || []
         if (!candles.length) return ''
-        const zone = item.timezone || 'Asia/Shanghai'
+        const zone = item.timezone || DEFAULT_TIMEZONE
         const dayOf = candle => {
           const time = trend ? candle.at : candle.time
           if (typeof time === 'number') return new Intl.DateTimeFormat('en-CA', { timeZone: zone }).format(new Date(time * 1000))
@@ -2279,7 +2331,7 @@ window.__ModuleLoader__.load({
         drawMarks(mainRef.current, palette, guides.marks ? marks : [])
         drawGuideLines(mainRef.current, palette, guideLines)
         drawExtremes(palette)
-        drawLine(preCloseLineRef, guides.preClose && kline?.preClose != null ? { price: kline.preClose, color: palette.crosshair, lineStyle: 2, lineWidth: 1, title: '昨收' } : null)
+        drawLine(preCloseLineRef, guides.preClose && kline?.preClose != null ? { price: kline.preClose, color: palette.crosshair, lineStyle: 2, lineWidth: 1, title: baseLabel } : null)
         // 开关变化不触发数据重灌, 指标线要自己补画
         if (!wantTrend) applyIndicators(kline?.candles)
       }, [item.marks, kline.candles, guides, guideLines])
@@ -2287,7 +2339,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ssb-kline-toolbar' }, h('div', { role: 'tablist', 'aria-label': 'K线周期', style: { display: 'flex', gap: '8px' } }, ...PERIODS.map(p => h(Button, { key: p.key, role: 'tab', 'aria-selected': period === p.key, primary: period === p.key, onClick: () => runtime.setKlinePeriod(p.key) }, p.label))), h(Button, { onClick: quiet(() => refreshChart()) }, '↻'),
           h('div', { className: 'ssb-more', style: { position: 'relative' } }, h(Button, { 'aria-expanded': !!state.view.guideOpen, onClick: () => runtime.updateView({ guideOpen: !state.view.guideOpen }) }, '辅助线'),
             state.view.guideOpen ? h('div', { className: 'ssb-menu', style: { position: 'absolute', left: 0, top: 'calc(100% + 4px)', background: 'var(--ssb-bg)', border: '1px solid var(--ssb-border)', borderRadius: 'var(--ssb-radius-md)', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px', zIndex: 10, minWidth: '170px', maxHeight: 'min(460px, 60vh)', overflowY: 'auto' }, role: 'menu' },
-              ...GUIDE_GROUPS.flatMap(group => [h('div', { key: group.title, className: 'ssb-menu-title' }, group.title), ...group.items.map(([key, label]) => h(Toggle, { key, label, checked: !!guides[key], onChange: () => setGuides({ [key]: !guides[key] }) }))]),
+              ...GUIDE_GROUPS.flatMap(group => [h('div', { key: group.title, className: 'ssb-menu-title' }, group.title), ...group.items.map(([key, label]) => h(Toggle, { key, label: key === 'preClose' ? baseLabel : label, checked: !!guides[key], onChange: () => setGuides({ [key]: !guides[key] }) }))]),
               h('div', { key: 'price-lines', className: 'ssb-menu-title' }, '价格线'),
               h('div', { className: 'ssb-line-add' }, h(Button, { disabled: lastClose == null, onClick: () => addGuideLine(lastClose) }, lastClose == null ? '在当前价加线' : `在 ${priceTextOf(lastClose, item.priceScale)} 加线`)),
               guideLines.length ? h('div', { className: 'ssb-line-list' }, ...guideLines.map(line => h('div', { key: line.id, className: 'ssb-line-row' },
@@ -2408,7 +2460,12 @@ window.__ModuleLoader__.load({
       const marketLabel = MARKET_LABEL[item.exchange] || item.exchange
       // 币种唯一来源是自选条目 currency(watchlist 写入时由 MARKET_META 保证), client 不设回退表
       const currency = item.currency || ''
-      const fields = [['今开', priceTextOf(q?.open, item.priceScale)], ['最高', priceTextOf(q?.high, item.priceScale)], ['最低', priceTextOf(q?.low, item.priceScale)], ['昨收', priceTextOf(q?.previousClose, item.priceScale)], ['涨跌额', q?.change == null ? null : signed(q.change)], ['成交量', q?.volume == null ? null : `${formatAmount(q.volume, { zeroIsMissing: false })}股`], ['成交额', formatAmount(q?.amount)], ['量比', ratioText(q?.volumeRatio)], ['换手率', percentText(q?.turnoverRate)], ['交易时段', ({ trading: '交易中', closed: '休市', break: '午间休市', auction: '集合竞价', preopen: '开市前', unknown: '未知' })[q?.sessionState] || '未知'], ['报价时间', timeText(q?.quoteAt)], ['获取时间', timeText(q?.receivedAt)], ['来源', q?.providerInstanceId], ['延迟', delayText(q)]]
+      // 连续市场没有"今开/昨收": 报价口径是滚动 24h, 界面必须按同一口径标注
+      const continuous = !!data?.markets?.[item.exchange]?.continuous
+      const rolling = continuous || q?.previousCloseKind === 'rolling24h'
+      const quoteLabels = rolling ? { open: '24h开', high: '24h高', low: '24h低', previous: '24h前' } : { open: '今开', high: '最高', low: '最低', previous: '昨收' }
+      const sessionText = continuous ? '7×24 连续' : ({ trading: '交易中', closed: '休市', break: '午间休市', auction: '集合竞价', preopen: '开市前', unknown: '未知' })[q?.sessionState] || '未知'
+      const fields = [[quoteLabels.open, priceTextOf(q?.open, item.priceScale)], [quoteLabels.high, priceTextOf(q?.high, item.priceScale)], [quoteLabels.low, priceTextOf(q?.low, item.priceScale)], [quoteLabels.previous, priceTextOf(q?.previousClose, item.priceScale)], ['涨跌额', q?.change == null ? null : signed(q.change)], [rolling ? '成交量（基础币）' : '成交量', q?.volume == null ? null : rolling ? baseVolumeText(q.volume) : `${formatAmount(q.volume, { zeroIsMissing: false })}股`], ['成交额', formatAmount(q?.amount)], ['量比', ratioText(q?.volumeRatio)], ['换手率', percentText(q?.turnoverRate)], ['交易时段', sessionText], ['报价时间', timeText(q?.quoteAt)], ['获取时间', timeText(q?.receivedAt)], ['来源', q?.providerInstanceId], ['延迟', delayText(q)]]
       // 非自选详情: 加自选为主操作, 不显示别名/删除等自选管理
       const peekActions = inWatchlist ? null : h('div', { className: 'ssb-toolbar' }, h(Button, { primary: true, disabled: state.busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, '加自选'))
       // 价格标记: 每条带语义(成本/卖价), 各自算盈亏, 图上一条线
@@ -2714,7 +2771,7 @@ window.__ModuleLoader__.load({
         dragging: () => dragRef.current !== null,
         onPointerDown: e => {
           const ball = !!e.target.closest('.ssb-float-ball')
-          if (e.button !== 0 || !e.target.closest(FLOAT_DRAG_HANDLE) || (!ball && e.target.closest('button, input, label'))) return
+          if (e.button !== 0 || !e.target.closest(FLOAT_DRAG_HANDLE) || (!ball && e.target.closest('button, input, label, .ssb-float-menu'))) return
           const box = e.currentTarget.getBoundingClientRect()
           dragRef.current = { x: e.clientX, y: e.clientY, left: box.left, top: box.top }
           movedRef.current = false
@@ -2787,6 +2844,18 @@ window.__ModuleLoader__.load({
     const collapseIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': true, style: { display: 'block' } },
       h('rect', { x: '1.6', y: '2.6', width: '8', height: '6.6', rx: '1.6' }),
       h('circle', { cx: '11.3', cy: '11.2', r: '3.1', fill: 'currentColor', stroke: 'none' }))
+    // 返回图标: 左向箭头带回头弯, 与「上一只」的单撇区分开, 不靠文字也知道是回列表
+    const backIcon = () => h('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, style: { display: 'block' } },
+      h('path', { d: 'M13 12.4a4.4 4.4 0 0 0-4.4-4.2H4.4' }), h('path', { d: 'M7.2 4.6L3.4 8.2l3.8 3.6' }))
+    // 二级菜单入口: 三点等距, 14px 下与其它图标同重量, 不用字符号避免字体差异
+    const menuDotsIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'currentColor', 'aria-hidden': true, style: { display: 'block' } },
+      h('circle', { cx: '3.4', cy: '8', r: '1.25' }), h('circle', { cx: '8', cy: '8', r: '1.25' }), h('circle', { cx: '12.6', cy: '8', r: '1.25' }))
+    // 关闭图标: 菜单项里与文字并列, 取与铃铛同一笔画重量
+    const closeIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', 'aria-hidden': true, style: { display: 'block' } },
+      h('path', { d: 'M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6' }))
+    // 选目标图标: 清单最后一行带勾, 与「已勾选几只」的语义一致
+    const pickIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, style: { display: 'block' } },
+      h('path', { d: 'M3 4.6h10M3 8h6.2M3 11.4h4.6' }), h('path', { d: 'M9.4 11.2l1.5 1.5 2.4-2.7' }))
     // 铃铛图标: 开与关同形, 关闭是空心轮廓、开启填实, 一眼看出当前是不是在提醒
     const bellIcon = filled => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
       h('path', { d: 'M8 2.2a4 4 0 0 0-4 4v3.1l-1 2.2h10l-1-2.2V6.2a4 4 0 0 0-4-4z', strokeLinejoin: 'round' }),
@@ -2836,7 +2905,7 @@ window.__ModuleLoader__.load({
       const visible = values.slice(frame.start, frame.end + 1)
       const base = finiteOr(preClose)
       // 纵轴只由可见价格决定; 全天视图额外纳入昨收, 缩放后昨收不挤压可见段
-      const range = sparkRangeOf({ values: visible, preClose: frame.span === total ? preClose : null })
+      const range = sparkRangeOf({ values: visible, preClose: frame.span === total ? preClose : null, scale })
       const low = range.low, high = range.high, priceSpan = high - low || 1
       const yOf = value => height - ((value - low) / priceSpan) * height
       const xOf = index => frame.span <= 1 ? plotWidth / 2 : ((index - frame.start) / (frame.span - 1)) * plotWidth
@@ -2847,10 +2916,10 @@ window.__ModuleLoader__.load({
       const pct = Number.isFinite(price) && Number.isFinite(base) && base ? (price - base) / base * 100 : null
       // 标记线常驻, 但只画落在可视区间里的: 超范围的标记不显示, 也不改缩放
       const lines = (marks || []).map(mark => ({ mark, y: yOf(mark.price) })).filter(entry => entry.y >= 0 && entry.y <= height)
-      const ticks = sparkTicksOf({ low, high })
-      // 标签精度由步长推: 步长 0.1 却按两位显示会把 10.1 与 10.15 印成同一串
+      const ticks = sparkTicksOf({ low, high, scale })
+      // 标签精度由步长本身推: 步长 0.1 却按两位显示会把 10.1 与 10.15 印成同一串; 2.5 档要多一位
       const tickStep = ticks.length > 1 ? Math.abs(ticks[1] - ticks[0]) : 1
-      const tickDigits = Math.min(4, tickStep >= 1 ? 0 : Math.ceil(-Math.log10(tickStep)))
+      const tickDigits = decimalsOf(tickStep)
       const hoverAt = event => {
         const rect = event.currentTarget.getBoundingClientRect()
         if (!rect.width) return null
@@ -2907,19 +2976,76 @@ window.__ModuleLoader__.load({
           h('strong', { className: `ssb-number${toneClass(pct)}` }, Number.isFinite(price) ? priceTextOf(price, scale) : '—'),
           h('span', { className: toneClass(pct).trim() }, pct == null ? '' : `${signed(pct.toFixed(2))}%`)))
     }
-    // 悬浮窗的各块只做渲染: 状态、轮询与提醒都留在 FloatingTicker, 这里只接数据与回调
-    function FloatHeader({ mode, picker, current, picked, onStep, onMode, onPicker, onClose, onCollapse }) {
+    // 二级菜单: 选目标与关闭收在这里 —— 缩小为悬浮球是高频动作, 留在标题条一键可达。
+    // 只做渲染: 收起菜单与归还焦点由标题条的 dismiss 统一处理, 否则每加一项都要记得先关浮层
+    function FloatMenu({ container, picker, picked, onPicker, onClose }) {
+      return h('div', { ref: container, className: 'ssb-float-menu', role: 'menu', 'aria-label': '盯盘操作' },
+        h('button', { type: 'button', role: 'menuitem', className: 'ssb-float-menu-item', onClick: onPicker },
+          pickIcon(), picker ? '完成选择' : '选择观测目标', h('span', { className: 'ssb-float-menu-meta' }, `${picked.length} 只`)),
+        h('div', { className: 'ssb-float-menu-sep', role: 'separator' }),
+        h('button', { type: 'button', role: 'menuitem', className: 'ssb-float-menu-item ssb-float-menu-danger', onClick: onClose },
+          closeIcon(), '关闭悬浮盯盘'))
+    }
+    // 悬浮窗的各块只做渲染: 业务状态、轮询与提醒都留在 FloatingTicker, 这里只接数据与回调。
+    // 例外是浮层开关这种瞬时 UI 态: 它不参与持久化与轮询, 提到上层只会让父组件多一个无关状态
+    // 标题条: 身份 + 返回(仅图形模式) + 缩小 + 二级菜单入口。形态不占按钮: 列表双击进图, 图里退回列表。
+    // 翻页同样不属于标题条, 它与「第几只」一起落在底栏 —— 原来 8 个可点目标争 264px,
+    // 名称(唯一可伸缩项)只剩 38.7px, 两个字就出省略号
+    function FloatHeader({ mode, picker, current, picked, onMode, onPicker, onClose, onCollapse }) {
+      const [menu, setMenu] = React.useState(false)
+      const triggerRef = React.useRef(null), menuRef = React.useRef(null)
+      // 菜单打开时焦点进首项, 收起时还给触发点: 否则键盘用户要从文档头重新 Tab 回来
+      React.useEffect(() => {
+        if (menu) menuRef.current?.querySelector('[role="menuitem"]')?.focus()
+      }, [menu])
+      // 浮层不收起会盖住底下的读数: 点外面、按 Esc 都收起
+      React.useEffect(() => {
+        if (!menu) return
+        const away = event => {
+          if (menuRef.current?.contains(event.target) || triggerRef.current?.contains(event.target)) return
+          setMenu(false)
+        }
+        // 菜单内方向键循环、Home/End 到两端: 只有两项也得能走到第二项
+        const items = () => [...(menuRef.current?.querySelectorAll('[role="menuitem"]') || [])]
+        const jump = event => {
+          const step = { ArrowDown: 1, ArrowUp: -1 }[event.key]
+          const edge = { Home: 0, End: -1 }[event.key]
+          if (step == null && edge == null) return false
+          const list = items()
+          if (!list.length) return true
+          const at = list.indexOf(document.activeElement)
+          const next = at < 0 ? (step > 0 ? 0 : list.length - 1) : (at + step + list.length) % list.length
+          list[edge == null ? next : edge === 0 ? 0 : list.length - 1].focus()
+          return true
+        }
+        // 焦点离开这一层就收起: Tab 走到列表行后菜单不该继续压在图上面
+        // Esc 只该关这一层: 捕获阶段拦下并停止传播, 否则宿主的下层浮层会被一起关掉
+        const keys = event => {
+          if (event.key === 'Tab') { setMenu(false); return }
+          if (jump(event)) { event.preventDefault(); return }
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          event.stopPropagation()
+          setMenu(false)
+          triggerRef.current?.focus()
+        }
+        document.addEventListener('pointerdown', away)
+        document.addEventListener('keydown', keys, true)
+        return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', keys, true) }
+      }, [menu])
+      const dismiss = action => { setMenu(false); triggerRef.current?.focus(); action }
       return h('div', { className: 'ssb-float-head' },
-        mode === 'kline' && !picker ? h('button', { className: 'ssb-float-icon', 'aria-label': '上一只', onClick: () => onStep(-1) }, '‹') : null,
-        h('span', { className: 'ssb-float-name', title: current ? `${current.officialName} ${current.code}` : '' }, picker ? '选择观测目标' : mode === 'kline' && current ? (current.alias || current.officialName) : `盯盘 ${picked.length}`),
-        mode === 'kline' && !picker && current ? h('span', { className: 'ssb-float-code' }, current.code) : null,
-        mode === 'kline' && !picker ? h('button', { className: 'ssb-float-icon', 'aria-label': '下一只', onClick: () => onStep(1) }, '›') : null,
-        h('div', { className: 'ssb-float-modes' },
-          h('button', { type: 'button', className: `ssb-float-mode${mode === 'list' ? ' on' : ''}`, 'aria-pressed': mode === 'list', onClick: () => onMode('list') }, '列表'),
-          h('button', { type: 'button', className: `ssb-float-mode${mode === 'kline' ? ' on' : ''}`, 'aria-pressed': mode === 'kline', onClick: () => onMode('kline') }, '图')),
-        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': picker ? '完成选择' : '选择观测目标', 'aria-expanded': picker, onClick: () => onPicker(!picker) }, picker ? '✓' : '☰'),
-        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '缩小为悬浮球', title: '缩小为悬浮球，只显示当前标的的现价与涨跌幅', onClick: e => onCollapse(e) }, collapseIcon()),
-        h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '关闭悬浮盯盘', onClick: () => onClose() }, '✕'))
+        h('div', { className: 'ssb-float-id' },
+          h('span', { className: 'ssb-float-name', title: current ? `${current.officialName} ${current.code}` : '' }, picker ? '选择观测目标' : mode === 'kline' && current ? (current.alias || current.officialName) : '盯盘'),
+          mode === 'kline' && !picker && current ? h('span', { className: 'ssb-float-code' }, current.code) : null,
+          // 列表模式没有单只身份: 只数用徽标挂在标题后; 底栏那行的同一个数还带着最旧价时刻
+          !picker && mode !== 'kline' ? h('span', { className: 'ssb-float-count' }, picked.length) : null),
+        h('div', { className: 'ssb-float-tools' },
+          // 返回只在图形模式出现: 那里没有别的出口, 且此时标题条只剩三个目标
+          mode === 'kline' && !picker ? h('button', { type: 'button', className: 'ssb-float-back', 'aria-label': '返回列表', title: '返回列表', onClick: () => onMode('list') }, backIcon()) : null,
+          h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '缩小为悬浮球', title: '缩小为悬浮球，只显示当前标的的现价与涨跌幅', onClick: e => onCollapse(e) }, collapseIcon()),
+          h('button', { ref: triggerRef, type: 'button', className: `ssb-float-icon${menu ? ' ssb-float-menu-open' : ''}`, 'aria-label': '盯盘菜单', 'aria-haspopup': 'menu', 'aria-expanded': menu, title: '更多操作', onClick: () => setMenu(open => !open) }, menuDotsIcon())),
+        menu ? h(FloatMenu, { container: menuRef, picker, picked, onPicker: () => dismiss(onPicker(!picker)), onClose: () => dismiss(onClose()) }) : null)
     }
     // 悬浮球: 缩小后只报当前标的的现价与涨跌幅, 点一下回到完整悬浮窗。
     // 名称、涨跌与更新状态不进球面, 只进读屏文案与悬浮提示, 球面不写第二行字
@@ -2964,7 +3090,7 @@ window.__ModuleLoader__.load({
             ...tipLines.map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)))) : null)
     }
     // 选择器平铺全部标的，避免多标签重复列出同一只股票
-    function FloatPicker({ order, items, picked, onPicked }) {
+    function FloatPicker({ order, items, picked, onPicked, onDone }) {
       const toggleMany = (ids, on) => { const set = new Set(picked); ids.forEach(id => on ? set.add(id) : set.delete(id)); onPicked([...set]) }
       // 与 tagTabs 同口径: 只有确实存在的标的参与勾选, 否则渲染时读不到名字会整块浮窗消失
       const ids = order.filter(id => items[id])
@@ -2973,24 +3099,32 @@ window.__ModuleLoader__.load({
         ? [
           h('div', { key: 'summary', className: 'ssb-picker-head' },
             h('span', null, `已选 ${ids.filter(id => picked.includes(id)).length}/${ids.length}`),
-            h('button', { type: 'button', className: 'ssb-picker-all', onClick: () => toggleMany(ids, !allOn) }, allOn ? '全不选' : '全选')),
+            h('button', { type: 'button', className: 'ssb-picker-all', onClick: () => toggleMany(ids, !allOn) }, allOn ? '全不选' : '全选'),
+            // 「完成」归选择器自己: 标题条上不占图标位, 勾完不用回头找出口
+            h('button', { type: 'button', className: 'ssb-picker-all', 'aria-label': '完成选择', onClick: onDone }, '完成')),
           h('p', { key: 'order-hint', className: 'ssb-picker-hint' }, '跟随自选页手动排序'),
           ...ids.map(id => h(Toggle, { key: id, label: items[id].alias || items[id].officialName, checked: picked.includes(id), onChange: () => toggleMany([id], !picked.includes(id)) })),
         ]
-        : [h('p', { key: 'empty', className: 'ssb-muted' }, '自选为空')]))
+        : [h('p', { key: 'empty', className: 'ssb-muted' }, '自选为空，先去自选页添加标的'),
+          h('div', { key: 'empty-exit', className: 'ssb-picker-head ssb-picker-exit' },
+            h('button', { type: 'button', className: 'ssb-picker-all', 'aria-label': '完成选择', onClick: onDone }, '完成'))]))
     }
-    function FloatList({ picked, items, securityId, entryOf, onPick, onTip, onLeave, onScroll }) {
+    function FloatList({ picked, items, securityId, entryOf, onPick, onOpen, onTip, onLeave, onScroll }) {
       return h('div', { className: 'ssb-float-list', onScroll },
         ...(picked.length ? picked.map(id => {
           const item = items[id], quote = entryOf(id)?.quote, change = quote?.changePct
           // 盈亏是单只票的深度读数, 只归图形模式: 列表要保持一只票一行, 不换行塞第二行
           const selected = id === securityId
-          return h('button', { key: id, type: 'button', className: `ssb-float-row${selected ? ' ssb-float-row-on' : ''}`, 'aria-pressed': selected, onClick: () => onPick(id), onPointerEnter: event => onTip(id, event), onPointerLeave: onLeave },
+          // 单击只换选中行, 双击才进图: 列表是用来扫读的, 误点不该把整窗换成图
+          return h('button', { key: id, type: 'button', className: `ssb-float-row${selected ? ' ssb-float-row-on' : ''}`, 'aria-current': selected || undefined, onClick: () => onPick(id),
+            // Enter 与双击同义: 形态切换没有按钮后, 键盘用户也要能进图; preventDefault 挡掉按键合成的 click
+            onKeyDown: event => { if (event.key !== 'Enter') return; event.preventDefault(); onOpen(id) },
+            onDoubleClick: () => onOpen(id), onPointerEnter: event => onTip(id, event), onPointerLeave: onLeave },
             h('span', { className: 'ssb-float-row-name' }, item.alias || item.officialName),
             h('span', { className: 'ssb-float-code' }, item.code),
             h('span', { className: `ssb-float-row-price ssb-number${toneClass(change)}` }, priceTextOf(quote?.last, item.priceScale)),
             h('span', { className: `ssb-float-row-pct ssb-number${toneClass(change)}` }, change == null ? '—' : `${signed(Number(change).toFixed(2))}%`))
-        }) : [h('p', { className: 'ssb-muted' }, '未选择标的，点 ☰ 勾选')]))
+        }) : [h('p', { className: 'ssb-muted' }, '未选择标的，点 ⋯ 勾选')]))
     }
     // 离线兜底提示: 当日缓存说出是哪一次成功的, 追加过报价点也要说清补了几个——都不能让用户以为这是实时分时
     function offlineText(offline, now = Date.now()) {
@@ -3009,20 +3143,27 @@ window.__ModuleLoader__.load({
         h('div', { className: `ssb-float-quote ssb-number${toneClass(pct)}` },
           h('span', { className: 'ssb-float-price' }, Number.isFinite(last) ? priceTextOf(last, current.priceScale) : '—'),
           h('span', { className: 'ssb-float-pct' }, pct == null ? '—' : `${signed(pct.toFixed(2))}%`),
-          pl ? h('span', { className: `ssb-float-pl ssb-number${toneClass(pl.pct) || ' ssb-muted'}`, title: `成本 ${priceTextOf(pl.base, current.priceScale)} · 每股 ${plAmountOf(pl, current.priceScale)}` }, `盈亏 ${plTextOf(pl)}`) : null),
+          pl ? h('span', { className: `ssb-float-pl ssb-number${toneClass(pl.pct) || ' ssb-muted'}`, title: `成本 ${priceTextOf(pl.base, current.priceScale)} · ${plUnitOf(current.instrument === 'crypto')} ${plAmountOf(pl, current.priceScale)}` }, `盈亏 ${plTextOf(pl)}`) : null),
         !error || candles?.length ? h('div', { className: `ssb-float-chart${toneClass(pct)}` }, h(Sparkline, { key: securityId, candles, preClose, marks: current.marks, scale: current.priceScale })) : null,
         error ? h('p', { className: 'ssb-float-error', role: 'status' }, error) : null,
         offline ? h('p', { className: 'ssb-float-offline' }, offlineText(offline)) : null,
         // 标记价常驻一行: 图里画得出的是范围内的横线, 范围外的用这行交代, 不必悬停才知道
         (current.marks || []).length ? h('div', { className: 'ssb-float-marks' }, ...(current.marks || []).map(mark => h('span', { key: mark.id, className: mark.kind === 'cost' ? 'ssb-legend-cost' : 'ssb-legend-target' }, `${mark.kind === 'cost' ? '成本' : '卖价'} ${priceTextOf(mark.price, current.priceScale)}`))) : null)
     }
-    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn, paused, refresh, onBell, onLive, onDetail }) {
+    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn, paused, refresh, onBell, onLive, onDetail, onStep }) {
       const stampTitle = stamp == null ? '尚未取到行情' : `${stale ? '行情未更新，' : ''}最近价时刻 ${timeText(stamp)}`
       const stampLabel = stamp == null ? `${picked.length} 只，尚未取到行情` : `${picked.length} 只，最近价时刻 ${timeText(stamp)}${stale ? '，数据已过时' : ''}`
       const refreshLabel = !picked.length ? '还没有勾选观测目标' : error ? `更新失败：${error}，点击重试` : paused ? '面板已暂停采集，浮窗同步停拍；在面板「更多」里恢复' : liveOn ? `行情每 ${refresh} 秒自动刷新，点击暂停` : '自动刷新已暂停，点击恢复'
+      // 翻页只在图形模式、且确实有多只可翻时出现: 序号是「第几只」, 箭头就贴着序号
+      const steppable = mode === 'kline' && picked.length > 1 && !!securityId
+      // 步长与无障碍名称显式传入: 图标换成别的字符时不该连带改掉行为
+      const nav = (delta, label) => h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': label, title: label, onClick: () => onStep(delta) }, delta < 0 ? '‹' : '›')
       return h('div', { className: 'ssb-float-foot' },
-        h('span', { className: `ssb-float-stamp${stale ? ' ssb-float-stamp-stale' : ''}`, title: stampTitle, 'aria-label': stampLabel },
-          `${mode === 'kline' && securityId ? `${picked.indexOf(securityId) + 1}/${picked.length}` : `${picked.length} 只`}${stamp == null ? '' : ` · ${clockText(stamp)}`}`),
+        h('div', { className: 'ssb-float-nav' },
+          steppable ? nav(-1, '上一只') : null,
+          h('span', { className: `ssb-float-stamp${stale ? ' ssb-float-stamp-stale' : ''}`, title: stampTitle, 'aria-label': stampLabel },
+            `${mode === 'kline' && securityId ? `${picked.indexOf(securityId) + 1}/${picked.length}` : `${picked.length} 只`}${stamp == null ? '' : ` · ${clockText(stamp)}`}`),
+          steppable ? nav(1, '下一只') : null),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-bell${alertOn ? ' on' : ''}`, 'aria-label': alertOn ? '关闭标记价提醒' : '开启标记价提醒', 'aria-pressed': alertOn, title: alertOn ? '标记价提醒已开启：现价穿越成本或卖价时通知' : '标记价提醒已关闭', onClick: onBell }, bellIcon(alertOn)),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-live${error ? ' ssb-float-live-error' : ''}`, 'aria-label': !picked.length ? '自动刷新不可用' : paused ? '面板已暂停采集' : error ? '重试自动刷新' : liveOn ? '暂停自动刷新' : '恢复自动刷新', 'aria-pressed': liveOn, title: refreshLabel, disabled: !picked.length || paused, onClick: onLive }, liveOn ? pauseIcon() : playIcon()),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '打开详情', title: securityId ? `打开 ${current?.alias || current?.officialName} 详情` : '还没有可打开的标的', disabled: !securityId, onClick: onDetail }, '⤢'))
@@ -3196,17 +3337,17 @@ window.__ModuleLoader__.load({
       // 缩小形态: 只留当前标的的现价与涨跌幅; 展开回到球现在的位置, 而不是缩小前的旧坐标。
       // 悬停卡片与列表行同源, 缩小后仍能读到今高/今低/昨收与成本盈亏
       if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: ballStyle, current, last: ballLast, pct: ballPct, stale, error,
-        tip: ballTip, tipLines: securityId ? quoteTipLines({ quote: ballQuote, marks: items[securityId]?.marks, scale: items[securityId]?.priceScale }) : [],
+        tip: ballTip, tipLines: securityId ? quoteTipLines({ quote: ballQuote, marks: items[securityId]?.marks, scale: items[securityId]?.priceScale, rolling: !!state.data?.markets?.[items[securityId]?.exchange]?.continuous }) : [],
         onTip: setBallTip, onLeave: () => setBallTip(null),
         onExpand: () => { setBallTip(null); update(ballPlaced ? { collapsed: false, x: ballPlaced.x, y: ballPlaced.y, ball: null, ballAnchor: null } : { collapsed: false }) } })
       return h('div', { ref: floatRef, className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: position, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
         prefError ? h('div', { className: 'ssb-banner ssb-error', role: 'alert', style: { margin: '0 12px' } }, prefError, h(Button, { onClick: clearPrefError }, '关闭')) : null,
-        h(FloatHeader, { mode, picker, current, picked, onStep: step, onMode: next => update({ mode: next }), onPicker: setPicker, onClose: () => update({ open: false }), onCollapse: collapseNow }),
+        h(FloatHeader, { mode, picker, current, picked, onMode: next => update({ mode: next }), onPicker: setPicker, onClose: () => update({ open: false }), onCollapse: collapseNow }),
         picker
-          ? h(FloatPicker, { order, items, picked, onPicked: setPicked })
+          ? h(FloatPicker, { order, items, picked, onPicked: setPicked, onDone: () => setPicker(false) })
           : mode === 'list'
-            ? h(FloatList, { picked, items, securityId, entryOf, onPick: id => update(id === securityId ? { mode: 'kline', securityId: id } : { securityId: id }), onTip: showRowTip, onLeave: () => setRowTip(null), onScroll: () => setRowTip(null) })
+            ? h(FloatList, { picked, items, securityId, entryOf, onPick: id => update({ securityId: id }), onOpen: id => update({ mode: 'kline', securityId: id }), onTip: showRowTip, onLeave: () => setRowTip(null), onScroll: () => setRowTip(null) })
             : !current ? h('p', { className: 'ssb-muted' }, '未选择标的') : h(FloatChart, { securityId, current, candles, preClose: base, error, last, pct, offline: trendData?.offline }),
         h(FloatFoot, {
           mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
@@ -3225,10 +3366,12 @@ window.__ModuleLoader__.load({
             tools.toast?.show(liveOn ? '已暂停自动刷新，价格不会自己更新' : '已恢复自动刷新')
           },
           onDetail: () => { if (securityId) runtime.openDetail(securityId) },
+          onStep: step,
         }),
         rowTip && items[rowTip.id] ? h(tools.Tooltip, { anchor: rowTip.anchor },
           h('div', { className: `ssb-row-tip${greenUp}` },
-            ...quoteTipLines({ quote: quoteOf(rowTip.id), marks: items[rowTip.id].marks, scale: items[rowTip.id].priceScale }).map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)))) : null)
+            ...quoteTipLines({ quote: quoteOf(rowTip.id), marks: items[rowTip.id].marks, scale: items[rowTip.id].priceScale, rolling: !!state.data?.markets?.[items[rowTip.id].exchange]?.continuous }).map((row, index) => h('div', { key: index, className: row.tone || undefined }, row.text)),
+            h('div', { className: 'ssb-row-tip-hint' }, '双击看分时'))) : null)
     }
     function BrowseView({ runtime, state }) {
       const { view, busy, data } = state
@@ -3256,7 +3399,7 @@ window.__ModuleLoader__.load({
             : h(React.Fragment, null, h('p', null, '该市场目录未同步。可直接搜索添加自选，或同步目录后浏览。'), h(Button, { primary: true, onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置'), h(Button, { disabled: busy.sync, onClick: quiet(() => runtime.sync(view.browseMarket)) }, '同步当前市场目录'))) :
           h('div', { className: 'ssb-results', role: 'list', 'aria-label': '市场证券列表' }, ...rows.map(item => {
             const added = !!data?.control?.watchlist?.items?.[item.id]
-            return h('div', { className: 'ssb-candidate', role: 'listitem', key: item.id }, h('button', { type: 'button', className: 'ssb-stock-name', onClick: () => { runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}`)), h(Button, { disabled: added || busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, added ? '已在自选' : '加自选'))
+            return h('div', { className: 'ssb-candidate', role: 'listitem', key: item.id }, h('button', { type: 'button', className: 'ssb-stock-name', onClick: () => { runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName, priceScale: item.priceScale }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}`)), h(Button, { disabled: added || busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, added ? '已在自选' : '加自选'))
           })),
         rows?.length || view.browseOffset > 0 ? h('div', { className: 'ssb-toolbar', style: { padding: '0 16px 12px' } }, h('span', { className: 'ssb-muted', role: 'status' }, (() => {
               const progress = view.browseSyncing && view.browseProgress
@@ -3272,14 +3415,14 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ssb-panel-head' }, h('h2', null, '添加自选'), h('div', { className: 'ssb-toolbar' }, h(Button, { onClick: () => runtime.updateView({ view: 'list' }) }, '返回自选'))),
         h('div', { className: 'ssb-panel-body' },
           h('div', { className: 'ssb-form-row' },
-            h('div', { className: 'ssb-field' }, h('span', null, '市场'), h(Select, { value: view.searchMarket || 'all', label: '市场', options: [['all', '全部'], ['XSHG', '沪A股'], ['XSHE', '深A股'], ['XHKG', '港股'], ['XNAS', '美股(NASDAQ)'], ['XNYS', '美股(NYSE)'], ['XJPX', '日经'], ['XKRX', '韩证'], ['XLON', '伦敦']].map(([value, label]) => ({ value, label })), onChange: value => runtime.updateView({ searchMarket: value }) })),
+            h('div', { className: 'ssb-field' }, h('span', null, '市场'), h(Select, { value: view.searchMarket || 'all', label: '市场', options: [['all', '全部'], ['XSHG', '沪A股'], ['XSHE', '深A股'], ['XHKG', '港股'], ['XNAS', '美股(NASDAQ)'], ['XNYS', '美股(NYSE)'], ['XJPX', '日经'], ['XKRX', '韩证'], ['XLON', '伦敦'], ['BINANCE', '币安(USDT)'], ['LBANK', 'LBank(USDT)']].map(([value, label]) => ({ value, label })), onChange: value => runtime.updateView({ searchMarket: value }) })),
             h('label', { className: 'ssb-search-label' }, '搜索名称、代码或拼音首字母', h('input', { type: 'search', autoFocus: true, value: view.query, placeholder: '例如 600519、茅台、腾讯、AAPL', onChange: e => runtime.search(e.target.value), onCompositionStart: () => runtime.composition(true), onCompositionEnd: () => runtime.composition(false), onKeyDown: e => {
           if (e.nativeEvent?.isComposing || state.composing) return
           const at = visible.findIndex(c => c.id === view.selectedId)
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const index = e.key === 'ArrowDown' ? Math.min(visible.length - 1, at + 1) : Math.max(0, at - 1); if (visible[index]) choose(visible[index]) }
           if (e.key === 'Escape') runtime.updateView({ view: 'list' })
         } }))),
-        h('div', { role: 'listbox', 'aria-label': '证券搜索结果', className: 'ssb-results' }, ...visible.map(item => h('div', { role: 'option', 'aria-selected': view.selectedId === item.id, key: item.id, className: `ssb-candidate${view.selectedId === item.id ? ' ssb-selected' : ''}`, onClick: () => choose(item) }, h('button', { type: 'button', className: 'ssb-peek', onClick: e => { e.stopPropagation(); runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}${item.currency ? ` · ${item.currency}` : ''}`)), h(Button, { disabled: !!data?.control?.watchlist?.items?.[item.id] || state.busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, data?.control?.watchlist?.items?.[item.id] ? '已在自选' : '加自选')))),
+        h('div', { role: 'listbox', 'aria-label': '证券搜索结果', className: 'ssb-results' }, ...visible.map(item => h('div', { role: 'option', 'aria-selected': view.selectedId === item.id, key: item.id, className: `ssb-candidate${view.selectedId === item.id ? ' ssb-selected' : ''}`, onClick: () => choose(item) }, h('button', { type: 'button', className: 'ssb-peek', onClick: e => { e.stopPropagation(); runtime.updateView({ detailId: item.id, view: view.view, overlay: 'detail', browsePeek: { ...(view.browsePeek || {}), [item.id]: item } }); runtime.refresh([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName, priceScale: item.priceScale }]).catch(() => {}) } }, h('strong', null, item.officialName), h('span', { className: 'ssb-muted' }, `${MARKET_LABEL[item.exchange] || item.exchange} ${item.code}${item.currency ? ` · ${item.currency}` : ''}`)), h(Button, { disabled: !!data?.control?.watchlist?.items?.[item.id] || state.busy.write, onClick: quiet(() => runtime.mutate('add', { securityId: item.id })) }, data?.control?.watchlist?.items?.[item.id] ? '已在自选' : '加自选')))),
         !visible.length ? h('p', { className: 'ssb-muted', style: { margin: 0 } }, view.query ? '暂无匹配。目录未同步时，请先到设置配置并同步目录。' : '输入关键词开始搜索，例如代码、名称或拼音首字母。') : null,
         state.errorCode === 'CATALOG_NOT_READY' ? h('div', { className: 'ssb-banner', style: { margin: 0 } }, '目录未就绪。可以直接浏览市场添加自选。', h(Button, { onClick: () => runtime.updateView({ view: 'browse' }) }, '前往浏览市场')) : null,
         h('div', { className: 'ssb-toolbar', style: { margin: 0 } }, h(Button, { primary: true, disabled: !view.selectedId || !!data?.control?.watchlist?.items?.[view.selectedId] || state.busy.write, onClick: quiet(async () => { await runtime.mutate('add', { securityId: view.selectedId }); runtime.updateView({ view: 'list', selectedId: null }) }) }, data?.control?.watchlist?.items?.[view.selectedId] ? '已在自选' : '确认添加'))))
@@ -3312,7 +3455,7 @@ window.__ModuleLoader__.load({
           present ? h(Button, { disabled: busy, onClick: () => submit(null) }, '清除') : null,
           notice ? h('span', { className: 'ssb-muted', role: 'status' }, notice) : null))
     }
-    const routeFor = (market, capability, instance) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: 'equity', primaryInstanceId: instance, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+    const routeFor = (market, capability, instance, markets = null) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: instrumentOf(market, markets), primaryInstanceId: instance, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
     // 数据源保存只提交仍被启用实例引用的路由: 禁用/移除实例后, 旧路由里的主/备引用必须同步剪掉,
     // 否则服务端按 INVALID_ROUTE 拒绝整次保存(用户看到的是"保存数据源"永远失败)
     function routesForProviders(routes, providers) {
@@ -3425,10 +3568,12 @@ window.__ModuleLoader__.load({
                 h('details', { key: 'obs-' + p.id, style: { gridColumn: '1 / -1' } }, h('summary', { className: 'ssb-muted' }, '运行状态'), status?.recentRequests?.length ? h('ul', { className: 'ssb-reqlog' }, ...status.recentRequests.slice(0, 5).map((r, i) => h('li', { key: i }, `${timeText(r.at)} · ${r.label} · ${r.status} · ${r.ms}ms`))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；启用并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
       })
       const routeRows = Object.keys(MARKET_LABEL).map(market => {
-        const caps = ['catalog', 'search', 'quotes', 'kline', 'trend', ...(['XSHG', 'XSHE'].includes(market) ? ['calendar'] : [])]
+        // 能力格子只列该市场真实可配的能力: 没有源支持的能力不铺空单元格
+        const offered = cap => draft.providers.some(p => p.enabled && supportsTargetOf((state.data.adapters || []).find(a => a.adapterId === p.adapterId), cap, market))
+        const caps = ['catalog', 'search', 'quotes', 'kline', 'trend', ...(['XSHG', 'XSHE'].includes(market) ? ['calendar'] : [])].filter(cap => cap === 'calendar' ? ['XSHG', 'XSHE'].includes(market) : draft.routes.some(r => r.market === market && r.capability === cap) || offered(cap))
         const marketRoutes = draft.routes.filter(r => r.market === market)
         const expanded = (draft.expandedMarket || '') === market
-        // 摘要优先: 八市场默认收成八行, 只暴露「用什么源、备源是谁」, 改的时候才展开下拉
+        // 摘要优先: 每个市场默认收成一行, 只暴露「用什么源、备源是谁」, 改的时候才展开下拉
         const primaries = [...new Set(marketRoutes.map(r => r.primaryInstanceId))]
         const backs = marketRoutes.filter(r => r.fallbackInstanceIds.length)
         // 能力按固定顺序呈现, 不跟随 routes 数组顺序(来源提高的顺序会变)
@@ -3436,13 +3581,13 @@ window.__ModuleLoader__.load({
         const allocation = marketRoutes.map(r => `${CAP_LABEL[r.capability]}: ${r.primaryInstanceId}${r.fallbackInstanceIds.length ? `（备 ${r.fallbackInstanceIds.join(' → ')}）` : ''}`).join('\n')
         const cells = caps.map(cap => {
           const route = draft.routes.find(r => r.market === market && r.capability === cap)
-          const options = [{ value: '', label: '未配置' }, ...draft.providers.filter(p => p.enabled && state.data.adapters.find(a => a.adapterId === p.adapterId)?.capabilities.includes(cap)).map(p => ({ value: p.id, label: p.id }))]
+          const options = [{ value: '', label: '未配置' }, ...draft.providers.filter(p => p.enabled && supportsTargetOf(state.data.adapters.find(a => a.adapterId === p.adapterId), cap, market)).map(p => ({ value: p.id, label: p.id }))]
           // 每个能力可单独探一次: 结果只做诊断展示, 不影响能否保存
           const probeKey = route ? `${route.primaryInstanceId}:${cap}:${market}` : null
           const probe = probeKey ? (draft.probes || {})[probeKey] : null
           const probing = probeKey ? (draft.probing || {})[probeKey] : false
           return h('div', { className: 'ssb-route-cell ssb-route-cell-probe', key: cap },
-            h('div', { className: 'ssb-route-cell-main' }, h('span', { className: 'ssb-route-cell-label' }, CAP_LABEL[cap]), h(Select, { value: route?.primaryInstanceId || '', label: CAP_LABEL[cap], options, onChange: value => change({ routes: [...draft.routes.filter(r => r !== route), ...(value ? [routeFor(market, cap, value)] : [])] }) })),
+            h('div', { className: 'ssb-route-cell-main' }, h('span', { className: 'ssb-route-cell-label' }, CAP_LABEL[cap]), h(Select, { value: route?.primaryInstanceId || '', label: CAP_LABEL[cap], options, onChange: value => change({ routes: [...draft.routes.filter(r => r !== route), ...(value ? [routeFor(market, cap, value, state.data.markets)] : [])] }) })),
             route ? h('button', {
               className: 'ssb-probe', disabled: probing, title: '单独测这一条能力：拉一次真实数据，报告成败与耗时',
               onClick: quiet(async () => {
@@ -3464,9 +3609,9 @@ window.__ModuleLoader__.load({
               title: probe.error ? `${probe.error.code || ''} ${probe.error.message || ''}`.trim() : `耗时 ${probe.ms}ms`,
             }, probe.status === 'ready' ? `✓ ${probe.ms ?? '—'}ms` : probe.status === 'skipped' ? '未测' : '✗') : null)
         })
-        // 备源与延迟只对报价/K线/分时有意义,收进行内折叠,避免八市场铺成三屏;
+        // 备源与延迟只对报价/K线/分时有意义,收进行内折叠,避免市场多时铺成三屏;
         // 分时目前只有一个源, 没有第二个声明者时这一行恒为空操作, 不渲染
-        const supports = (provider, cap) => { const adapter = (state.data.adapters || []).find(a => a.adapterId === provider.adapterId); return !!adapter?.capabilities.includes(cap) && !!adapter.markets?.includes(market) }
+        const supports = (provider, cap) => supportsTargetOf((state.data.adapters || []).find(a => a.adapterId === provider.adapterId), cap, market)
         const trendSources = draft.providers.filter(p => p.enabled && supports(p, 'trend'))
         const tuned = draft.routes.filter(r => r.market === market && ((r.capability === 'quotes' || r.capability === 'kline') || (r.capability === 'trend' && trendSources.length > 1)))
         const advanced = tuned.map(route => {
@@ -3488,7 +3633,7 @@ window.__ModuleLoader__.load({
             className: 'ssb-market-toggle', 'aria-expanded': expanded, disabled: state.busy.configuration, title: allocation,
             onClick: () => change({ expandedMarket: expanded ? '' : market }, false),
           },
-          h('span', { className: 'ssb-market-name' }, MARKET_LABEL[market]),
+          h('span', { className: 'ssb-market-name' }, BROWSE_MARKETS[market] || MARKET_LABEL[market] || market),
           h('span', { className: 'ssb-market-code' }, market),
           h('span', { className: 'ssb-market-caps' }, primaries.length === 1 ? primaries[0] : primaries.length ? `${primaries.length} 个主源` : '未配置',
             h('span', { className: 'ssb-muted' }, ` · ${capOrder.length ? capOrder.map(c => CAP_LABEL[c]).join('/') : '无能力'}`)),
@@ -3556,7 +3701,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ssb-settings-head' },
           h('div', { className: 'ssb-settings-intro' }, h('h2', null, '设置'), h('p', { className: 'ssb-muted' }, `${enabled} 个数据源 · ${controlRoutes.length} 条能力路由 · ${markets} 个市场；凭据由宿主凭据服务保管（接口不全时回退环境变量），这里只保存引用名与数据路由`)),
           h('div', { className: 'ssb-toolbar' },
-            h(Button, { primary: true, disabled: busyConfig, title: '直接写入内置免凭据数据源与八市场能力路由，不做探针、不剪枝；自选与显示偏好不受影响', onClick: quiet(() => runtime.applyRecommended()) }, state.busy.configuration ? '正在应用…' : '应用推荐配置'),
+            h(Button, { primary: true, disabled: busyConfig, title: '直接写入内置免凭据数据源与全部市场能力路由，不做探针、不剪枝；自选与显示偏好不受影响', onClick: quiet(() => runtime.applyRecommended()) }, state.busy.configuration ? '正在应用…' : '应用推荐配置'),
             h(Button, { disabled: busyConfig, title: '对内置推荐配置逐能力拉一次真实数据（含分时），报告哪些市场与来源不可用；不写配置', onClick: quiet(() => runtime.checkRecommended()) }, state.busy.checkRecommended ? (state.checkProgress || '正在检查…') : '检查推荐配置'))),
         checkReport,
         h('div', { className: 'ssb-tablist', role: 'tablist', 'aria-label': '设置分区' }, ...TABS.map(([key, label]) => h('button', { key, role: 'tab', 'aria-selected': tab === key, className: `ssb-tab${tab === key ? ' ssb-tab-on' : ''}`, onClick: () => change({ tab: key }, false) }, label))),
@@ -3626,6 +3771,7 @@ window.__ModuleLoader__.load({
 /* 球的悬停卡片没有行可依托, 顶上两行就是它的标题与现价 */
 .ssb-row-tip-head { font-weight:600; margin-bottom:2px; }
 .ssb-row-tip-quote { display:flex; gap:10px; margin-bottom:2px; }
+.ssb-row-tip-hint { margin-top:4px; color:var(--ssb-text-dim); }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
 .ssb-float-offline { margin:4px 0 0; font-size:11px; line-height:1.4; color:var(--ssb-text-dim); }
 .ssb-table th.ssb-number { text-align:right; }.ssb-table th.ssb-col-status { text-align:right; }
@@ -3706,12 +3852,25 @@ window.__ModuleLoader__.load({
 .ssb-float-ball-error::before { background:var(--ssb-danger); }
 /* 拖动只从标题条发起: touch-action 取的是路径交集, 父级给 none 会把列表的 pan-y 一起废掉 */
 .ssb-float { touch-action:pan-y; }
-.ssb-float-head { touch-action:none; cursor:grab; }
+.ssb-float-head { position:relative; display:flex; align-items:center; gap:8px; touch-action:none; cursor:grab; }
 .ssb-float-list,.ssb-float-picker { touch-action:pan-y; }
-.ssb-float-head { display:flex; align-items:center; gap:4px; }
-.ssb-float-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; }
+/* 身份区独占剩余宽度, 工具区固定不伸缩: 名称是唯一可伸缩项, 只有它该让位 */
+.ssb-float-id { display:flex; align-items:baseline; gap:6px; flex:1 1 auto; min-width:0; }
+.ssb-float-tools { display:flex; align-items:center; gap:4px; flex:0 0 auto; }
+.ssb-float-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:500; }
 .ssb-float-icon { width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; font:inherit; font-size:12px; line-height:1; color:var(--ssb-text-sub); background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
 .ssb-float-icon:hover { color:var(--ssb-text); background:var(--ssb-accent-wash); }
+/* 菜单展开时入口保持高亮: 浮层与触发点要有视觉连接 */
+.ssb-float-menu-open { color:var(--ssb-text); background:var(--ssb-accent-wash); }
+/* 二级菜单: 右对齐挂在 ⋯ 下, 浮在内容之上, 不参与标题条宽度分配 */
+.ssb-float-menu { position:absolute; right:0; top:calc(100% + 4px); z-index:3; min-width:172px; display:flex; flex-direction:column; gap:2px; padding:4px; background:var(--ssb-bg-sub); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); box-shadow:var(--dsw-shadow-lv3); cursor:default; }
+.ssb-float-menu-item { display:flex; align-items:center; gap:8px; padding:6px 8px; font:inherit; font-size:12px; color:var(--ssb-text); text-align:left; background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
+.ssb-float-menu-item:hover { background:var(--ssb-hover); }
+.ssb-float-menu-item svg { flex:0 0 auto; color:var(--ssb-text-sub); }
+.ssb-float-menu-item.ssb-float-menu-danger { color:var(--ssb-danger); }
+.ssb-float-menu-item.ssb-float-menu-danger svg { color:var(--ssb-danger); }
+.ssb-float-menu-meta { margin-left:auto; font-size:11px; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; }
+.ssb-float-menu-sep { height:1px; margin:4px; background:var(--ssb-border); }
 .ssb-float-quote { display:flex; align-items:baseline; gap:8px; }
 .ssb-float-price { font-size:20px; line-height:1.3; font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }
 .ssb-float-pct { font-size:12px; }
@@ -3742,6 +3901,8 @@ window.__ModuleLoader__.load({
 .ssb-float-base { stroke:var(--ssb-text-dim); stroke-width:1; stroke-dasharray:3 3; vector-effect:non-scaling-stroke; opacity:.6; }
 .ssb-float-error { margin:0; height:88px; display:flex; align-items:center; color:var(--ssb-text-sub); }
 .ssb-float-foot { display:flex; align-items:center; gap:8px; }
+/* 翻页贴着序号: 「第几只」与「上一只/下一只」是同一件事, 底部给它们一组的位置 */
+.ssb-float-nav { display:flex; align-items:center; gap:2px; flex:1 1 auto; min-width:0; }
 .ssb-float-stamp { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; color:var(--ssb-text-sub); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }
 /* 陈旧只给一个圆点: 告警色作 11px 正文在亮色主题上对比度不足, 颜色不当唯一信号, 文案由 aria-label 与 title 承担 */
 .ssb-float-stamp-stale::before { content:''; display:inline-block; width:6px; height:6px; margin-right:4px; border-radius:50%; background:var(--ssb-warn); vertical-align:middle; }
@@ -3756,12 +3917,13 @@ window.__ModuleLoader__.load({
 .ssb-float-live { color:var(--ssb-text-sub); }
 .ssb-float-live-error { color:var(--ssb-warn) !important; }
 .ssb-float-live:disabled { opacity:.5; cursor:not-allowed; }
-/* 列表模式: 每行一只标的, 点击切到该只的图形 */
+/* 列表模式: 每行一只标的, 单击只换选, 双击(或 Enter)进该只的分时 */
 .ssb-float-list,.ssb-float-picker { flex:0 1 auto; min-height:0; display:flex; flex-direction:column; gap:2px; max-height:min(300px, 45vh); overflow:auto; }
 .ssb-picker-head { display:flex; align-items:center; gap:6px; padding:4px 2px 2px; font-size:11px; color:var(--ssb-text-dim); border-top:1px solid var(--ssb-border); }
 .ssb-float-picker .ssb-picker-head:first-child { border-top:none; }
 .ssb-picker-head > span { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ssb-picker-hint { margin:0; padding:0 2px 4px; color:var(--ssb-text-sub); font-size:11px; line-height:16px; }
+.ssb-picker-exit { justify-content:flex-end; }
 .ssb-picker-all { flex:0 0 auto; padding:1px 6px; font:inherit; font-size:11px; color:var(--ssb-accent); background:transparent; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); cursor:pointer; }
 .ssb-picker-all:hover { border-color:var(--ssb-accent); }
 .ssb-float-row { display:flex; align-items:baseline; column-gap:8px; padding:4px 6px; font:inherit; text-align:left; color:inherit; background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
@@ -3770,12 +3932,14 @@ window.__ModuleLoader__.load({
 .ssb-float-row-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* 代码用小号淡字: 只说清"是哪只", 不跟名称抢注意力 */
 .ssb-float-code { flex:none; font-size:11px; font-weight:400; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; }
+.ssb-float-count { flex:none; align-self:center; min-width:16px; padding:0 6px; border-radius:999px; background:var(--ssb-bg-muted); color:var(--ssb-text-sub); font-size:11px; line-height:16px; text-align:center; font-variant-numeric:tabular-nums; }
 .ssb-float-row-price { font-size:12px; }
 .ssb-float-row-pct { width:58px; text-align:right; font-size:11px; }
 /* 列表模式一行四列: 名称/代码/现价/当日涨跌, 每只票固定一行, 不换行 */
-.ssb-float-modes { display:flex; gap:2px; }
-.ssb-float-mode { padding:2px 6px; font:inherit; font-size:11px; color:var(--ssb-text-sub); background:transparent; border:1px solid transparent; border-radius:var(--ssb-radius-sm); cursor:pointer; }
-.ssb-float-mode.on { color:var(--ssb-text); border-color:var(--ssb-border); background:var(--ssb-bg-sub); }
+/* 返回: 图标 + 主色浅底, 一眼是「可点的动作」而不是灰色装饰。不用橙/红: 本包语义里橙=告警、红=危险,
+   导航动作染成那两色会被读成破坏性操作。只在图形模式出现, 不占列表模式的标题条 */
+.ssb-float-back { width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; padding:0; font:inherit; color:var(--ssb-accent); background:var(--ssb-accent-wash); border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
+.ssb-float-back:hover { color:var(--ssb-on-accent); background:var(--ssb-accent); }
 .ssb-float-picker .ssb-switch { font-size:11px; }
 .ssb-dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:var(--ssb-ok); flex:0 0 auto; }.ssb-dot.ssb-dot-warn { background:var(--ssb-warn); }.ssb-dot.ssb-dot-danger { background:var(--ssb-danger); }.ssb-dot.ssb-dot-idle { background:var(--ssb-text-dim); }
 .ssb-facts { display:grid; grid-template-columns:1fr 1fr; gap:8px; border-top:1px solid var(--ssb-border); padding-top:16px; margin-top:16px; }.ssb-mark-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }.ssb-mark-row { display:grid; grid-template-columns:44px minmax(0,1fr) 72px auto; align-items:center; gap:8px; min-height:32px; border-bottom:1px solid var(--ssb-border); }.ssb-mark-row:last-child { border-bottom:0; }.ssb-mark-row .ssb-number { justify-self:end; }.ssb-mark-row .ssb-button { min-height:24px; padding:2px 8px; border-color:transparent; }.ssb-mark-row .ssb-button:hover { background:color-mix(in srgb, var(--ssb-danger) 10%, transparent); }.ssb-mark-kind { color:var(--ssb-text-sub); font-size:11px; }.ssb-mark-pct { justify-self:end; font-variant-numeric:tabular-nums; }.ssb-credential { display:grid; gap:8px; justify-items:start; }.ssb-credential .ssb-field { width:100%; }.ssb-credential-actions { display:flex; align-items:center; gap:8px; }.ssb-facts dt { color:var(--ssb-text-sub); }.ssb-facts dd { margin:0; text-align:right; overflow-wrap:anywhere; font-family:var(--ds-font-family-code); }.ssb-detail-forms { display:grid; gap:12px; border-top:1px solid var(--ssb-border); padding-top:16px; margin-top:16px; }.ssb-forms-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }.ssb-forms-head h3 { margin:0; font-size:12px; font-weight:600; color:var(--ssb-text-sub); }.ssb-forms-actions { margin:0; }.ssb-forms-body { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px 32px; align-items:start; }.ssb-form-block { display:grid; gap:8px; align-content:start; min-width:0; max-width:480px; }.ssb-form-block h4 { margin:0; font-size:11px; font-weight:400; color:var(--ssb-text-dim); }.ssb-inline-form { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }.ssb-inline-field { display:flex; align-items:center; gap:8px; min-width:0; }.ssb-field-label { flex:0 0 auto; color:var(--ssb-text-sub); font-size:12px; }.ssb-root .ssb-inline-form input { min-height:28px; padding:4px 8px; font-size:12px; }.ssb-input-num { width:112px; }.ssb-input-group,.ssb-input-alias { width:168px; }.ssb-form-hint { margin:0; color:var(--ssb-text-dim); font-size:11px; }.ssb-form-error { color:var(--ssb-text-sub); font-size:11px; }.ssb-seg { display:inline-flex; height:28px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); overflow:hidden; background:var(--ssb-bg); }.ssb-seg-opt { border:0; background:transparent; color:var(--ssb-text-sub); font:inherit; font-size:12px; padding:0 10px; cursor:pointer; transition:background .15s; }.ssb-seg-opt + .ssb-seg-opt { border-left:1px solid var(--ssb-border); }.ssb-seg-opt:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-seg-opt.ssb-seg-on { background:var(--ssb-accent-wash); color:var(--ssb-accent); font-weight:500; }
@@ -3924,7 +4088,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

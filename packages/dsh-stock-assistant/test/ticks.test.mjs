@@ -94,3 +94,11 @@ test('不传上限时按最长交易时段封顶', () => {
   for (let minute = 0; minute < 10 * 60; minute++) store.push(MAOTAI, 'XSHG', atMinute(minute), 10)
   assert.equal(store.series(MAOTAI, 'XSHG').length, 8 * 60 + 30)
 })
+
+test('连续市场按 24 小时封顶, 不吃股票时段的 8.5 小时上限', () => {
+  // 同一天内推 600 分钟: 股票上限 510 会裁掉, 连续市场 1440 全部保留
+  const base = Date.UTC(2026, 10, 16, 0, 5) / 1000
+  const store = createTickStore({ now: () => (base + 700 * 60) * 1000 })
+  for (let minute = 0; minute < 600; minute++) store.push('BINANCE:crypto:BTCUSDT', 'BINANCE', base + minute * 60, 50000)
+  assert.equal(store.series('BINANCE:crypto:BTCUSDT', 'BINANCE').length, 600)
+})

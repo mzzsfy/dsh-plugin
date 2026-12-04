@@ -51,7 +51,7 @@ test('全部选中时给全不选', async () => {
 test('一只都没勾时列表给引导, 刷新按钮不可用', async () => {
   const { FloatList, FloatFoot } = await load()
   const list = renderToStaticMarkup(React.createElement(FloatList, { picked: [], items, securityId: null, entryOf: () => null, onPick() {}, onTip() {}, onLeave() {}, onScroll() {} }))
-  assert.match(list, /未选择标的，点 ☰ 勾选/)
+  assert.match(list, /未选择标的，点 ⋯ 勾选/)
   const foot = renderToStaticMarkup(React.createElement(FloatFoot, { mode: 'list', securityId: null, picked: [], current: null, stamp: null, stale: false, alertOn: false, error: '', liveOn: true, refresh: 15, onBell() {}, onLive() {}, onDetail() {} }))
   assert.match(foot, /aria-label="自动刷新不可用"/)
   assert.match(foot, /disabled=""/, '没有目标时刷新按钮必须禁用')
@@ -94,18 +94,64 @@ test('自选手动顺序改变后，悬浮列表按新顺序显示已选标的',
   assert.deepEqual(Array.from(html.matchAll(/class="ssb-float-row-name">([^<]+)/g), match => match[1]), ['上证指数', '万科A', '贵州茅台'])
 })
 
-test('头部与底栏的事件接线传的是同一份回调', async () => {
-  const { FloatHeader, FloatFoot } = await load()
-  const step = () => {}, mode = () => {}, picker = () => {}, close = () => {}, bell = () => {}, live = () => {}, detail = () => {}
-  const header = FloatHeader({ mode: 'kline', picker: false, current: items[order[0]], picked: order, onStep: step, onMode: mode, onPicker: picker, onClose: close })
-  const buttons = header.props.children.filter(child => child && child.props && typeof child.props === 'object')
-  const byLabel = label => buttons.find(child => child.props['aria-label'] === label)
-  byLabel('上一只').props.onClick()
-  byLabel('关闭悬浮盯盘').props.onClick()
-  assert.equal(typeof byLabel('上一只').props.onClick, 'function')
-  const foot = FloatFoot({ mode: 'list', securityId: order[0], picked: order, current: items[order[0]], stamp: Date.now(), stale: false, alertOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onLive: live, onDetail: detail })
-  const footButtons = foot.props.children
-  assert.equal(footButtons[2].props.onClick, live, '播放/暂停按钮接的是父层回调')
-  assert.equal(footButtons[3].props.onClick, detail)
-  assert.equal(footButtons[1].props.onClick, bell)
+test('标题条只留身份与一键动作, 形态切换不占按钮', async () => {
+  const { FloatHeader } = await load()
+  const htmlFor = mode => renderToStaticMarkup(React.createElement(FloatHeader, { mode, picker: false, current: items[order[1]], picked: order, onMode() {}, onPicker() {}, onClose() {}, onCollapse() {} }))
+  const kline = htmlFor('kline'), list = htmlFor('list')
+  assert.match(kline, /class="ssb-float-id"/, '身份区独占剩余宽度, 名称才不会被挤出省略号')
+  assert.doesNotMatch(kline, /ssb-float-mode/, '不再有列表/图切换按钮')
+  assert.match(kline, /返回列表/, '图形模式给返回')
+  assert.match(kline, />贵州茅台</)
+  assert.match(kline, />600519</, '图形模式带代码')
+  assert.doesNotMatch(list, /返回列表/, '列表模式没有返回')
+  assert.match(list, />盯盘</)
+  assert.match(list, /ssb-float-count/, '列表模式用徽标给只数, 不挤占名称')
+  assert.doesNotMatch(list, /class="ssb-float-code"/, '列表模式不显示单只代码')
+  // 菜单入口两个模式都在, 且展开态是独立类: 与铃铛的开启态分开
+  for (const [mode, html] of [['kline', kline], ['list', list]]) {
+    assert.match(html, /aria-label="盯盘菜单"/, `${mode} 模式有菜单入口`)
+    assert.match(html, /aria-haspopup="menu"/)
+    assert.match(html, /aria-expanded="false"/, '未展开时如实报收起')
+    assert.doesNotMatch(html, /ssb-float-menu-open/, '未展开不挂展开态')
+  }
+})
+
+test('选择器空态也给出口, 不必回菜单退出', async () => {
+  const { FloatPicker } = await load()
+  let done = 0
+  const empty = renderToStaticMarkup(React.createElement(FloatPicker, { order: [], items, picked: [], onPicked() {}, onDone: () => { done += 1 } }))
+  assert.match(empty, /自选为空/)
+  assert.equal((empty.match(/aria-label="完成选择"/g) || []).length, 1, '空态恰好一个出口')
+  const picker = FloatPicker({ order: [], items, picked: [], onPicked() {}, onDone: () => { done += 1 } })
+  const exit = picker.props.children.filter(child => child && child.props && child.props.className === 'ssb-picker-head ssb-picker-exit')
+  assert.equal(exit.length, 1)
+  exit[0].props.children.props.onClick()
+  assert.equal(done, 1, '出口接 onDone')
+})
+
+test('二级菜单与底栏各自接父层回调', async () => {
+  const { FloatMenu, FloatFoot } = await load()
+  const step = () => {}, bell = () => {}, live = () => {}, detail = () => {}
+  const pick = () => {}, close = () => {}
+  // 二级菜单只放低频动作: 缩小留在标题条一键可达, 不能被收进来
+  const menu = FloatMenu({ picker: false, picked: order, onPicker: pick, onClose: close })
+  const menuItems = menu.props.children.filter(child => child && child.props && child.props.role === 'menuitem')
+  assert.deepEqual(menuItems.map(item => item.props.children[1]), ['选择观测目标', '关闭悬浮盯盘'])
+  assert.equal(menuItems[0].props.onClick, pick, '选目标接父层')
+  assert.equal(menuItems[1].props.onClick, close, '关闭接父层')
+  // 收起菜单与归还焦点由标题条的 dismiss 负责, 菜单本身只是按钮: 展开态与 Esc/点外面由浏览器用例守
+  const done = FloatMenu({ picker: true, picked: order, onPicker: () => {}, onClose: () => {} })
+  assert.equal(done.props.children.filter(child => child.props?.role === 'menuitem')[0].props.children[1], '完成选择', '选择器开着时首项改成完成')
+  const foot = FloatFoot({ mode: 'kline', securityId: order[1], picked: order, current: items[order[1]], stamp: Date.now(), stale: false, alertOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onLive: live, onDetail: detail, onStep: step })
+  const [nav, bellButton, liveButton, detailButton] = foot.props.children
+  assert.equal(bellButton.props.onClick, bell)
+  assert.equal(liveButton.props.onClick, live, '播放/暂停按钮接的是父层回调')
+  assert.equal(detailButton.props.onClick, detail)
+  assert.equal(nav.props.children[0].props['aria-label'], '上一只', '翻页贴着序号的左端')
+  assert.match(nav.props.children[1].props.className, /ssb-float-stamp/, '中间是序号与时刻')
+  assert.equal(nav.props.children[2].props['aria-label'], '下一只')
+  const listFoot = FloatFoot({ mode: 'list', securityId: order[1], picked: order, current: items[order[1]], stamp: null, stale: false, alertOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onLive: live, onDetail: detail, onStep: step })
+  const listNav = listFoot.props.children[0].props.children.filter(Boolean)
+  assert.equal(listNav.length, 1, '列表模式没有翻页')
+  assert.match(listNav[0].props.className, /ssb-float-stamp/)
 })

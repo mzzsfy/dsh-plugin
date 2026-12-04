@@ -1,13 +1,37 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MARKET_META, securityId, parseSecurityId, makeSecurity } from '../src/market-model.mjs'
+import { MARKET_META, securityId, parseSecurityId, makeSecurity, normalizeQuote } from '../src/market-model.mjs'
 import { tagName } from '../src/schemas.mjs'
 
-test('MARKET_META 八市场齐全且八市场探针全部实测通过', () => {
-  assert.deepEqual(Object.keys(MARKET_META), ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'])
-  assert.equal(Object.values(MARKET_META).filter(m => m.verifiedByDefault).length, 8)
+test('MARKET_META 全市场齐全且默认源全部实测通过', () => {
+  assert.deepEqual(Object.keys(MARKET_META), ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON', 'BINANCE', 'LBANK'])
+  assert.equal(Object.values(MARKET_META).filter(m => m.verifiedByDefault).length, 10)
   // 市场标签会直接写进 control 记录: 不满足 tagName 的取值会让添加自选在写入兜底处 500
   for (const [exchange, meta] of Object.entries(MARKET_META)) assert.ok(tagName.safeParse(meta.tag).success, `${exchange} 的市场标签必须合法: ${meta.tag}`)
+})
+
+test('虚拟币市场: 身份带 crypto, 精度按交易对覆盖且可到 8 位', () => {
+  assert.equal(securityId('BINANCE', 'BTCUSDT'), 'BINANCE:crypto:BTCUSDT')
+  assert.throws(() => securityId('BINANCE', 'btcusdt'))
+  assert.throws(() => parseSecurityId('BINANCE:equity:BTCUSDT'))
+  const btc = makeSecurity('BINANCE', 'BTCUSDT', 'BTC/USDT', { priceScale: 2 })
+  assert.deepEqual({ id: btc.id, currency: btc.currency, timezone: btc.timezone, priceScale: btc.priceScale }, { id: 'BINANCE:crypto:BTCUSDT', currency: 'USDT', timezone: 'UTC', priceScale: 2 })
+  // 越界精度回落到市场默认值, 不能把来源字段写进证券记录
+  assert.equal(makeSecurity('BINANCE', 'SHIBUSDT', 'SHIB/USDT', { priceScale: 9 }).priceScale, 8)
+  const tiny = normalizeQuote({ securityId: 'BINANCE:crypto:SHIBUSDT', last: '0.00001234', previousClose: '0.00001200' }, 8)
+  assert.deepEqual({ last: tiny.last, change: tiny.change }, { last: '0.00001234', change: '0.00000034' })
+  assert.equal(tiny.changePct, '2.83')
+})
+
+test('指数记法的极小价格也能定点: JSON 数字 1.535e-8 不能当缺失丢掉', () => {
+  // LBank 的行情端点把价格直接给成 JSON 数字, 绝对值小于 1e-6 时会被序列化成指数记法
+  const tiny = normalizeQuote({ securityId: 'LBANK:crypto:ELONUSDT', last: 1.535e-8, previousClose: 1.3644444444444444e-8 }, 12)
+  assert.equal(tiny.last, '0.000000015350')
+  assert.equal(tiny.previousClose, '0.000000013644')
+  assert.equal(tiny.change, '0.000000001706')
+  // 12 位精度下 8.19e-13 四舍五入到 1e-12(进一位), 4e-13 进不到, 按缺失处理而不是写成 0
+  assert.equal(normalizeQuote({ last: 8.19e-13 }, 12).last, '0.000000000001')
+  assert.equal(normalizeQuote({ last: 4e-13 }, 12).last, null)
 })
 
 test('多市场证券构造: 港/美/日按 MARKET_META 派生币种时区精度', () => {

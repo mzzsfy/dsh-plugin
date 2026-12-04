@@ -107,6 +107,27 @@ test('右侧刻度按振幅选档, 数量在 2 到 4 之间', async () => {
   assert.deepEqual([...sparkTicksOf({ low: 5, high: 5 })], [], '空区间不产生刻度')
 })
 
+test('小币精度: 8 位与 12 位刻度不塌成同一串, 最小跨度不小于一个报价单位', async () => {
+  const { sparkTicksOf, sparkRangeOf } = (await loadClient()).plugin.__testing
+  const eight = sparkTicksOf({ low: 0.0000123, high: 0.0000129, scale: 8 })
+  assert.ok(eight.length >= 2 && eight.length <= 4, `8 位精度应给 2~4 个点, 实际 ${eight.length}`)
+  assert.equal(new Set(eight.map(value => value.toFixed(8))).size, eight.length, '刻度按 8 位显示仍唯一')
+  const twelve = sparkTicksOf({ low: 1.1e-11, high: 1.3e-11, scale: 12 })
+  assert.ok(twelve.length >= 2 && twelve.length <= 4, `12 位精度应给 2~4 个点, 实际 ${twelve.length}`)
+  assert.equal(new Set(twelve.map(value => value.toFixed(12))).size, twelve.length, '刻度按 12 位显示仍唯一')
+  // 横盘时最小跨度抬到价格量级, 不能用绝对值打底把 1e-5 级价格压成水平线
+  const flat = sparkRangeOf({ values: [0.0000123, 0.0000123], preClose: 0.0000123, scale: 8 })
+  assert.ok(flat.high - flat.low >= 1e-8, `跨度不小于一个报价单位, 实际 ${flat.high - flat.low}`)
+  assert.ok(flat.high - flat.low < 1e-4, `跨度与价格同量级, 实际 ${flat.high - flat.low}`)
+  // 有波动的小币: 窗口必须贴着真实价位, 不能跨到 0 附近
+  const volatile = sparkRangeOf({ values: [0.0000123, 0.0000129], preClose: 0.0000120, scale: 8 })
+  assert.ok(volatile.low > 0, `窗口不能跨过 0, 实际 low=${volatile.low}`)
+  const ticks = sparkTicksOf({ low: volatile.low, high: volatile.high, scale: 8 })
+  assert.ok(ticks.length >= 2, '小币仍要有 2 个以上刻度')
+  assert.ok(ticks.every(value => value > 0), `刻度都得是正价位, 实际 ${ticks.join()}`)
+  assert.ok(ticks.every(value => Math.abs(value - 0.0000126) < 2e-5), `刻度落在价格附近, 实际 ${ticks.join()}`)
+})
+
 test('分时图渲染右侧价格刻度与定位点', async () => {
   const { plugin } = await loadClient()
   const html = renderToStaticMarkup(React.createElement(plugin.__testing.Sparkline, { candles: [{ time: '09:31', close: 10.1 }, { time: '09:32', close: 10.3 }], preClose: 10, marks: [], scale: 2 }))

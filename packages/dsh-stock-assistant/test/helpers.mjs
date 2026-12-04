@@ -1,4 +1,5 @@
 import { initialControl } from '../src/schemas.mjs'
+import { MARKET_META } from '../src/market-model.mjs'
 export function memoryStorage() {
   const maps = { control: new Map([['root', initialControl()]]), cache: new Map() }
   let closed = false, writes = 0, broken = false
@@ -8,7 +9,7 @@ export function memoryStorage() {
   }
 }
 export const provider = (id = 'ts-one', adapterId = 'tushare') => ({ id, adapterId, enabled: true, credentialRef: 'DSH_STOCK_TUSHARE_TOKEN', quotaGroup: 'account-one', budget: { requestsPerMinute: 50, dailyRequestLimit: null, billingUnit: 'request', symbolCreditsPerMinute: null, capabilityLimits: { quotes: 50, catalog: 10, calendar: 10 } } })
-export const route = (primaryInstanceId = 'ts-one', market = 'XSHG', capability = 'quotes') => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: 'equity', primaryInstanceId, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+export const route = (primaryInstanceId = 'ts-one', market = 'XSHG', capability = 'quotes') => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: MARKET_META[market]?.instrument || 'equity', primaryInstanceId, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
 export const operation = (n = 1, expectedRevision = 0) => ({ operationId: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, expectedRevision, action: 'test', payload: { n } })
 
 export async function waitForCatalog(app, market, predicate) {

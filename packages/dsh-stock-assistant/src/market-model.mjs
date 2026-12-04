@@ -1,16 +1,27 @@
 // 每市场的币种/时区/价格精度/代码形态/探针门控——securitySchema 与 makeSecurity 的派生源(来源标注见 design.md)
 // sessions 是该市场连续竞价的时段(市场本地时间), 用来判断报价此刻处在交易中/午休/休市;
 // 只描述周内时点, 法定节假日仍以数据本身(最后一根K线的日期)为准。
+// instrument 决定证券身份的第二段: 股票市场恒 equity, 虚拟币市场恒 crypto(由 marketStateOf 与 schema 共用)。
 export const MARKET_META = {
-  XSHG: { currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, codePattern: /^\d{6}$/, verifiedByDefault: true, auction: ['09:15', '09:25'], sessions: [['09:30', '11:30'], ['13:00', '15:00']], tag: '沪A' },
-  XSHE: { currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, codePattern: /^\d{6}$/, verifiedByDefault: true, auction: ['09:15', '09:25'], sessions: [['09:30', '11:30'], ['13:00', '15:00']], tag: '深A' },
-  XHKG: { currency: 'HKD', timezone: 'Asia/Hong_Kong', priceScale: 2, codePattern: /^\d{4,5}$/, verifiedByDefault: true, sessions: [['09:30', '12:00'], ['13:00', '16:00']], tag: '港股' },
-  XNAS: { currency: 'USD', timezone: 'America/New_York', priceScale: 2, codePattern: /^[A-Z]{1,5}$/, verifiedByDefault: true, sessions: [['09:30', '16:00']], tag: '纳斯达克' },
-  XNYS: { currency: 'USD', timezone: 'America/New_York', priceScale: 2, codePattern: /^[A-Z]{1,5}$/, verifiedByDefault: true, sessions: [['09:30', '16:00']], tag: '纽交所' },
-  XJPX: { currency: 'JPY', timezone: 'Asia/Tokyo', priceScale: 0, codePattern: /^\d{4}$/, verifiedByDefault: true, sessions: [['09:00', '11:30'], ['12:30', '15:30']], tag: '日本' },
-  XKRX: { currency: 'KRW', timezone: 'Asia/Seoul', priceScale: 0, codePattern: /^\d{6}$/, verifiedByDefault: true, sessions: [['09:00', '15:30']], tag: '韩国' },
-  XLON: { currency: 'GBP', timezone: 'Europe/London', priceScale: 2, codePattern: /^[A-Z0-9.]{1,10}$/, verifiedByDefault: true, sessions: [['08:00', '16:30']], tag: '英国' },
+  XSHG: { instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, codePattern: /^\d{6}$/, verifiedByDefault: true, auction: ['09:15', '09:25'], sessions: [['09:30', '11:30'], ['13:00', '15:00']], tag: '沪A' },
+  XSHE: { instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, codePattern: /^\d{6}$/, verifiedByDefault: true, auction: ['09:15', '09:25'], sessions: [['09:30', '11:30'], ['13:00', '15:00']], tag: '深A' },
+  XHKG: { instrument: 'equity', currency: 'HKD', timezone: 'Asia/Hong_Kong', priceScale: 2, codePattern: /^\d{4,5}$/, verifiedByDefault: true, sessions: [['09:30', '12:00'], ['13:00', '16:00']], tag: '港股' },
+  XNAS: { instrument: 'equity', currency: 'USD', timezone: 'America/New_York', priceScale: 2, codePattern: /^[A-Z]{1,5}$/, verifiedByDefault: true, sessions: [['09:30', '16:00']], tag: '纳斯达克' },
+  XNYS: { instrument: 'equity', currency: 'USD', timezone: 'America/New_York', priceScale: 2, codePattern: /^[A-Z]{1,5}$/, verifiedByDefault: true, sessions: [['09:30', '16:00']], tag: '纽交所' },
+  XJPX: { instrument: 'equity', currency: 'JPY', timezone: 'Asia/Tokyo', priceScale: 0, codePattern: /^\d{4}$/, verifiedByDefault: true, sessions: [['09:00', '11:30'], ['12:30', '15:30']], tag: '日本' },
+  XKRX: { instrument: 'equity', currency: 'KRW', timezone: 'Asia/Seoul', priceScale: 0, codePattern: /^\d{6}$/, verifiedByDefault: true, sessions: [['09:00', '15:30']], tag: '韩国' },
+  XLON: { instrument: 'equity', currency: 'GBP', timezone: 'Europe/London', priceScale: 2, codePattern: /^[A-Z0-9.]{1,10}$/, verifiedByDefault: true, sessions: [['08:00', '16:30']], tag: '英国' },
+  // 虚拟币现货: 7x24 连续交易, 无日历; 交易对精度由目录按 tickSize 逐对下发, priceScale 只是缺省与上限
+  // 计价币进代码形态: 市场上只有 USDT 现货, 不做后缀校验就能构造出 ETHEUR 这种与 currency 矛盾的身份。
+  // 币种名可以是纯数字开头或单字母(A、4 都是真实交易对), 所以只锁后缀与长度
+  BINANCE: { instrument: 'crypto', currency: 'USDT', timezone: 'UTC', priceScale: 8, priceScaleRange: [0, 8], continuous: true, codePattern: /^[A-Z0-9]{1,18}USDT$/, verifiedByDefault: true, tag: '币安' },
+  // LBank 现货: 同为 7x24; 日/周/月 K 线按 UTC+8 日界, 所以市场时区取上海而不是 UTC(本项目按交易所文档的日界选定);
+  // 精度按 accuracy.do 逐对(上限 12)
+  // 缺省精度是展示口径(2 位), 上限 12 位供逐对目录下发: 把上限当缺省会渲染出 12 位小数
+  LBANK: { instrument: 'crypto', currency: 'USDT', timezone: 'Asia/Shanghai', priceScale: 2, priceScaleRange: [0, 12], continuous: true, codePattern: /^[A-Z0-9]{1,18}USDT$/, verifiedByDefault: true, tag: 'LBank' },
 }
+export const INSTRUMENTS = [...new Set(Object.values(MARKET_META).map(meta => meta.instrument))]
+export const priceScaleAllowed = (meta, scale) => Number.isInteger(scale) && meta.priceScaleRange ? scale >= meta.priceScaleRange[0] && scale <= meta.priceScaleRange[1] : scale === meta.priceScale
 // 交易时段判定按市场时区复用格式化器:逐笔报价判定时新建 formatter 主导成本
 const SESSION_FORMATTERS = new Map()
 
@@ -108,6 +119,8 @@ function nextOpenAt(meta, fromDate, calendarDays) {
 // 报价此刻落在市场交易日的哪个阶段, 并给出下一次可采集时刻; 节假日只由日历记录判定
 export function marketStateOf(exchange, nowMs, calendarDays = null) {
   const meta = MARKET_META[exchange]
+  // 连续市场没有开收概念: 恒为交易中, 采集按刷新档位持续, 不进休市分支
+  if (meta?.continuous) return { state: 'trading', lastCloseDate: marketDate(exchange, nowMs) }
   if (!meta?.sessions?.length) return { state: 'unknown' }
   const local = zonedParts(meta.timezone, nowMs)
   const lastCloseDate = lastCloseDateOf(meta, local, calendarDays)
@@ -133,33 +146,48 @@ export function sessionStateOf(exchange, nowMs) {
   return marketStateOf(exchange, nowMs).state
 }
 
-export function securityId(exchange, code, instrument = 'equity') {
+export function securityId(exchange, code, instrument = MARKET_META[exchange]?.instrument) {
   const meta = MARKET_META[exchange]
-  if (!meta || instrument !== 'equity' || typeof code !== 'string' || !meta.codePattern.test(code)) throw new Error('不支持的证券身份')
+  if (!meta || instrument !== meta.instrument || typeof code !== 'string' || !meta.codePattern.test(code)) throw new Error('不支持的证券身份')
   return `${exchange}:${instrument}:${code}`
 }
 
 export function parseSecurityId(securityIdValue) {
   const parts = String(securityIdValue || '').split(':')
   const [exchange, instrument, code] = parts
-  if (parts.length !== 3 || instrument !== 'equity' || !MARKET_META[exchange]) throw new Error('不支持的证券身份')
+  if (parts.length !== 3 || instrument !== MARKET_META[exchange]?.instrument) throw new Error('不支持的证券身份')
   return { exchange, instrument, code: securityId(exchange, code, instrument).split(':')[2], meta: MARKET_META[exchange] }
 }
-// 定点基准是分;来源允许多于两位小数(美股常见三位),超出部分四舍五入到分
-function cents(value) {
+// 定点基准按该证券的 priceScale: 股票市场固定 2/0 位, 虚拟币按交易对 tickSize/accuracy 逐对下发。
+// 来源允许多于 scale 位小数(美股常见三位, 币安统一 8 位), 超出部分四舍五入到 scale。
+// 极小价格的 JSON 数字会被序列化成指数记法(1.535e-8), 先展开成十进制再定点, 否则整条报价会当缺失丢掉
+const EXPONENT_TEXT = /^(\d+)(?:\.(\d+))?e([+-]?\d+)$/i
+function decimalText(text) {
+  const match = EXPONENT_TEXT.exec(text)
+  if (!match) return text
+  const [, whole, fraction = '', exponent] = match
+  const digits = whole + fraction
+  const point = whole.length + Number(exponent)
+  if (point <= 0) return `0.${'0'.repeat(-point)}${digits}`
+  if (point >= digits.length) return digits + '0'.repeat(point - digits.length)
+  return `${digits.slice(0, point)}.${digits.slice(point)}`
+}
+function scaledValue(value, scale) {
   if (value === null || value === undefined || value === '') return null
-  const text = String(value)
-  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(text)
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(decimalText(String(value).trim()))
   if (!match) return null
   const [, whole, fraction = ''] = match
-  let n = BigInt(whole) * 100n + BigInt(fraction.slice(0, 2).padEnd(2, '0'))
-  if (fraction.length > 2 && Number(fraction[2]) >= 5) n += 1n
+  const base = 10n ** BigInt(scale)
+  let n = BigInt(whole) * base + BigInt(fraction.slice(0, scale).padEnd(scale, '0') || '0')
+  if (fraction.length > scale && Number(fraction[scale]) >= 5) n += 1n
   return n > 0n ? n : null
 }
-function decimal(n) {
+function decimal(n, scale = 2) {
   const sign = n < 0n ? '-' : ''
   const abs = n < 0n ? -n : n
-  return `${sign}${abs / 100n}.${String(abs % 100n).padStart(2, '0')}`
+  if (scale === 0) return `${sign}${abs}`
+  const base = 10n ** BigInt(scale)
+  return `${sign}${abs / base}.${String(abs % base).padStart(scale, '0')}`
 }
 // 上游的"没有数据"有两种写法: null 与空串。两者都必须保持缺失, 不能顺着 Number() 变成 0
 export function numberOrNull(value) {
@@ -167,14 +195,14 @@ export function numberOrNull(value) {
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
 }
-export function normalizeQuote(input) {
-  const last = cents(input.last), previous = cents(input.previousClose)
+export function normalizeQuote(input, scale = 2) {
+  const last = scaledValue(input.last, scale), previous = scaledValue(input.previousClose, scale)
   const change = last !== null && previous !== null ? last - previous : null
   const numerator = change === null ? null : change * 10000n
   const abs = numerator === null ? null : numerator < 0n ? -numerator : numerator
   const pct = abs === null ? null : (abs + previous / 2n) / previous * (numerator < 0n ? -1n : 1n)
-  const price = key => { const n = cents(input[key]); return n === null ? null : decimal(n) }
-  return { ...input, last: price('last'), previousClose: price('previousClose'), open: price('open'), high: price('high'), low: price('low'), change: change === null ? null : decimal(change), changePct: pct === null ? null : decimal(pct) }
+  const price = key => { const n = scaledValue(input[key], scale); return n === null ? null : decimal(n, scale) }
+  return { ...input, last: price('last'), previousClose: price('previousClose'), open: price('open'), high: price('high'), low: price('low'), change: change === null ? null : decimal(change, scale), changePct: pct === null ? null : decimal(pct, 2) }
 }
 export function parseQuoteTime(value) {
   if (typeof value !== 'string') return null
@@ -190,7 +218,8 @@ export function parseQuoteTime(value) {
 export function makeSecurity(exchange, code, officialName, extra = {}) {
   const meta = MARKET_META[exchange]
   if (!meta) throw new Error('不支持的证券身份')
-  return { ...extra, id: securityId(exchange, code), exchange, code, officialName, instrument: 'equity', currency: meta.currency, timezone: meta.timezone, priceScale: meta.priceScale, listingStatus: 'listed' }
+  const priceScale = priceScaleAllowed(meta, extra.priceScale) ? extra.priceScale : meta.priceScale
+  return { ...extra, id: securityId(exchange, code), exchange, code, officialName, instrument: meta.instrument, currency: meta.currency, timezone: meta.timezone, priceScale, listingStatus: 'listed' }
 }
 
 // 成交量单位换算: 沪深来源按手报价(1 手 = 100 股), 港美来源直接给股。对外统一按股呈现。

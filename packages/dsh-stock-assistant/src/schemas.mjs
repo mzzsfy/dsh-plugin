@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { fail } from './market-model.mjs'
-import { MARKET_META } from './market-model.mjs'
+import { MARKET_META, INSTRUMENTS, priceScaleAllowed } from './market-model.mjs'
 const id = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/)
 // 用户标在图上并参与盈亏计算的价格点位。kind 决定它在盈亏里扮演什么角色:
 // cost 是持仓成本, target 是打算卖出的价
@@ -46,16 +46,19 @@ export const providerSchema = z.strictObject({
   proxy: proxyUrl.optional(),
 }).refine(p => p.credentialRef !== null || p.budget.requestsPerMinute !== null, '免凭据来源必须声明保守预算')
 export const routeSchema = z.strictObject({
-  id, capability, market: marketSchema, instrument: z.literal('equity'), primaryInstanceId: id,
+  id, capability, market: marketSchema, instrument: z.enum(INSTRUMENTS), primaryInstanceId: id,
   fallbackInstanceIds: z.array(id).max(MAX_FALLBACKS), failoverMode: z.enum(['off', 'network']), maxDelaySeconds: z.number().nonnegative().nullable(), acceptUnknownDelay: z.boolean(),
 }).superRefine((route, ctx) => {
+  // 市场决定证券类型: 股票市场只能配 equity 路由, 虚拟币市场只能配 crypto
+  if (route.instrument !== MARKET_META[route.market]?.instrument) ctx.addIssue({ code: 'custom', path: ['instrument'], message: '路由证券类型与该市场不符' })
   // 环里出现重复成员或主源自己: 三轮失败后"换源"其实没换, 只会白换代次丢掉在飞数据
   const ring = [route.primaryInstanceId, ...route.fallbackInstanceIds]
   if (new Set(ring).size !== ring.length) ctx.addIssue({ code: 'custom', path: ['fallbackInstanceIds'], message: '备用源不能重复，也不能与主源相同' })
 })
 // GET query 唯一入口: limit 为字符串形态需 coerce
+const INSTRUMENT_GROUP = INSTRUMENTS.join('|')
 export const klineQuerySchema = z.strictObject({
-  securityId: z.string().regex(/^[\w]+:equity:[\w.]{1,15}$/),
+  securityId: z.string().regex(new RegExp(`^[A-Z]+:(?:${INSTRUMENT_GROUP}):[\\w.-]{1,24}$`)),
   period: z.enum(['trend', '1d', '1w', '1M']),
   limit: z.coerce.number().int().min(20).max(1000).default(250),
   // 日、周、月 K 线可强制跳过缓存；分时仍遵守共享刷新窗口。
@@ -66,13 +69,17 @@ export const klineQuerySchema = z.strictObject({
 const refreshSecuritySchema = z.union([
   z.string().max(64).refine(value => {
     const parts = value.split(':')
-    return parts.length === 3 && parts[1] === 'equity' && MARKET_META[parts[0]] !== undefined && /^[\w.]{1,15}$/.test(parts[2])
+    const meta = MARKET_META[parts[0]]
+    return parts.length === 3 && meta !== undefined && parts[1] === meta.instrument && meta.codePattern.test(parts[2])
   }, '证券标识无效'),
-  z.object({ id: z.string().min(1).max(64), exchange: marketSchema, code: z.string().min(1).max(20), officialName: z.string().min(1).max(100).optional() })
-    // 代码形状必须与市场一致: 否则 makeSecurity 抛普通 Error, 路由层会把它折叠成 500 而不是 400
+  z.object({ id: z.string().min(1).max(64), exchange: marketSchema, code: z.string().min(1).max(24), officialName: z.string().min(1).max(100).optional(), priceScale: z.number().int().min(0).max(12).optional() })
+    // 代码形状与证券类型必须与市场一致: 否则 makeSecurity 抛普通 Error, 路由层会把它折叠成 500 而不是 400
     .superRefine((value, ctx) => {
-      if (value.id !== `${value.exchange}:equity:${value.code}`) ctx.addIssue({ code: 'custom', message: '证券身份不一致' })
-      if (!MARKET_META[value.exchange]?.codePattern.test(value.code)) ctx.addIssue({ code: 'custom', message: '证券代码与市场不符' })
+      const meta = MARKET_META[value.exchange]
+      if (value.id !== `${value.exchange}:${meta?.instrument}:${value.code}`) ctx.addIssue({ code: 'custom', message: '证券身份不一致' })
+      if (!meta?.codePattern.test(value.code)) ctx.addIssue({ code: 'custom', message: '证券代码与市场不符' })
+      // 逐对精度由调用方带来: 缺省时按市场默认值, 越界一律拒绝
+      if (value.priceScale !== undefined && !priceScaleAllowed(meta, value.priceScale)) ctx.addIssue({ code: 'custom', message: '价格精度与市场不符' })
     }),
 ])
 export const refreshSecuritiesSchema = z.array(refreshSecuritySchema).max(100)
@@ -87,10 +94,12 @@ export const preferencesSchema = z.strictObject({ refreshSeconds: z.union([z.lit
 // 留余量是因为定时器唤醒有抖动: 按整周期卡会在下一拍判定时差几毫秒, 反而把拍子推成两倍。
 export const TICK_SAFETY_RATIO = 0.9
 export const tickPeriodMs = preferences => TICK_SAFETY_RATIO * 1000 * Math.min(preferences.refreshSeconds, preferences.floatRefreshSeconds)
-export const securitySchema = z.object({ id: z.string(), exchange: marketSchema, code: z.string(), officialName: z.string().min(1).max(100), instrument: z.literal('equity'), currency: z.string(), timezone: z.string(), priceScale: z.number().int(), listingStatus: z.string() }).superRefine((s, ctx) => {
+export const securitySchema = z.object({ id: z.string(), exchange: marketSchema, code: z.string(), officialName: z.string().min(1).max(100), instrument: z.enum(INSTRUMENTS), currency: z.string(), timezone: z.string(), priceScale: z.number().int(), listingStatus: z.string() }).superRefine((s, ctx) => {
   const meta = MARKET_META[s.exchange]
-  if (!meta || !meta.codePattern.test(s.code) || s.id !== `${s.exchange}:equity:${s.code}`) { ctx.addIssue({ code: 'custom', message: '证券身份不一致' }); return }
-  if (s.currency !== meta.currency || s.timezone !== meta.timezone || s.priceScale !== meta.priceScale) ctx.addIssue({ code: 'custom', message: '证券市场元数据与该市场不符' })
+  if (!meta || !meta.codePattern.test(s.code) || s.id !== `${s.exchange}:${meta.instrument}:${s.code}`) { ctx.addIssue({ code: 'custom', message: '证券身份不一致' }); return }
+  if (s.currency !== meta.currency || s.timezone !== meta.timezone || s.instrument !== meta.instrument) ctx.addIssue({ code: 'custom', message: '证券市场元数据与该市场不符' })
+  // 精度按交易对下发(虚拟币 0~8 位), 股票市场仍是固定精度
+  if (!priceScaleAllowed(meta, s.priceScale)) ctx.addIssue({ code: 'custom', message: '价格精度与市场不符' })
 })
 const capabilityCap = (budget, capability) => Math.min(budget.requestsPerMinute ?? Infinity, budget.capabilityLimits[capability] ?? Infinity)
 const sameBudget = (a, b) => a.requestsPerMinute === b.requestsPerMinute && a.dailyRequestLimit === b.dailyRequestLimit &&
@@ -254,7 +263,7 @@ export const storedControlSchema = z.preprocess(normalizeStoredControl, controlS
 // 把它们塞进同一个文件曾把文件撑到 3.3 MB, 每次改自选都要整体重写, 写坏一次全没。
 // 旧文件同名同版本, 打开时只取声明过的 control 表, 缓存表被忽略, 下次写入自然缩到十几 KB。
 export const domainSpec = { name: 'stock_assistant', version: 1, layout: 'single', tables: { control: { valueSchema: storedControlSchema } } }
-// 推荐配置由四个免凭据源组成，沪深目录走新浪，其他能力以东财为主。
+// 推荐配置由免凭据公开源组成，沪深目录走新浪，其他股票能力以东财为主，虚拟币由币安承接。
 export const defaultConfig = () => {
   const budget = (requestsPerMinute, capabilityLimits = {}) => ({ requestsPerMinute, dailyRequestLimit: null, billingUnit: 'request', symbolCreditsPerMinute: null, capabilityLimits })
   const providers = [
@@ -263,6 +272,10 @@ export const defaultConfig = () => {
     { id: 'sn-backup', adapterId: 'sina', enabled: true, credentialRef: null, quotaGroup: 'free-list', budget: budget(120, { catalog: 60 }) },
     { id: 'tx-backup', adapterId: 'tencent', enabled: true, credentialRef: null, quotaGroup: 'free-backup', budget: budget(60, { kline: 20 }) },
     { id: 'xq-backup', adapterId: 'xueqiu', enabled: true, credentialRef: null, quotaGroup: 'free-xq', budget: budget(60) },
+    // 币安目录一次同步要逐批取交易对信息, 子额度按单次同步的上限留量
+    { id: 'bn-spot', adapterId: 'binance', enabled: true, credentialRef: null, quotaGroup: 'free-binance', budget: budget(60, { catalog: 20, kline: 30, trend: 30 }) },
+    // LBank 报价按并发单对取, 目录一次全量
+    { id: 'lb-spot', adapterId: 'lbank', enabled: true, credentialRef: null, quotaGroup: 'free-lbank', budget: budget(60, { catalog: 20, kline: 30, trend: 30 }) },
   ]
   // 备用源只在探针可验证的组合上声明: 腾讯美股K线需先由搜索建立代码映射, 探针期必然不可用
   const klineBackup = new Set(['XSHG', 'XSHE', 'XHKG'])
@@ -271,15 +284,21 @@ export const defaultConfig = () => {
   const sinaCatalogMarkets = new Set(['XSHG', 'XSHE'])
   // 报价备源按市场派: 沪深港走新浪(免cookie、单位已是股), 美股走雪球(时间戳是UTC毫秒, 与东财同口径)
   const quoteBackupOf = market => (market === 'XNAS' || market === 'XNYS' ? 'xq-backup' : ['XSHG', 'XSHE', 'XHKG'].includes(market) ? 'sn-backup' : null)
-  const route = (market, capability, primary, fallback = null) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: 'equity', primaryInstanceId: primary, fallbackInstanceIds: fallback ? [fallback] : [], failoverMode: fallback ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
-  const routes = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'].flatMap(market => [
-    route(market, 'catalog', sinaCatalogMarkets.has(market) ? 'sn-backup' : 'em-default'),
-    route(market, 'search', 'em-default'),
-    route(market, 'quotes', 'em-default', quoteBackupOf(market)),
-    route(market, 'kline', 'em-default', klineBackup.has(market) ? 'tx-backup' : null),
-    // 分时主源东财全市场可用, 备源只到腾讯能给出分钟线的沪深港
-    route(market, 'trend', 'em-default', trendBackup.has(market) ? 'tx-backup' : null),
-  ])
+  const route = (market, capability, primary, fallback = null) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: MARKET_META[market].instrument, primaryInstanceId: primary, fallbackInstanceIds: fallback ? [fallback] : [], failoverMode: fallback ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+  const equityMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].instrument === 'equity')
+  const cryptoMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].instrument === 'crypto')
+  const routes = [
+    ...equityMarkets.flatMap(market => [
+      route(market, 'catalog', sinaCatalogMarkets.has(market) ? 'sn-backup' : 'em-default'),
+      route(market, 'search', 'em-default'),
+      route(market, 'quotes', 'em-default', quoteBackupOf(market)),
+      route(market, 'kline', 'em-default', klineBackup.has(market) ? 'tx-backup' : null),
+      // 分时主源东财全市场可用, 备源只到腾讯能给出分钟线的沪深港
+      route(market, 'trend', 'em-default', trendBackup.has(market) ? 'tx-backup' : null),
+    ]),
+    // 虚拟币没有远程联想搜索, 搜索走本地目录; 目录/报价/K线/分时按市场配到各自的免凭据源
+    ...cryptoMarkets.flatMap(market => ['catalog', 'quotes', 'kline', 'trend'].map(capability => route(market, capability, market === 'BINANCE' ? 'bn-spot' : 'lb-spot'))),
+  ]
   return { providers, routes }
 }
 export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS }, ...defaultConfig(), operations: [] })

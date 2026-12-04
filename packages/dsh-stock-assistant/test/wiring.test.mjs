@@ -11,6 +11,8 @@ const code = client.split(/\r?\n/).filter(line => !line.trim().startsWith('//'))
 const count = re => [...client.matchAll(re)].length
 const must = (re, why) => assert.match(client, re, why)
 const mustNot = (re, why) => assert.doesNotMatch(client, re, why)
+// 去注释后的代码行: 断言「这行代码还在」而不是「这段文字出现过」
+const mustIn = (re, why) => assert.match(code, re, why)
 
 test('建图补灌走 fillRef, 不用首帧闭包', () => {
   // 建图 effect 空依赖, 直接调 maybeFill 会用到首帧那份, 建图期间的周期/辅助线/成本全部滞后
@@ -137,7 +139,7 @@ test('悬浮窗拖动只从把手发起', () => {
   must(/FLOAT_DRAG_HANDLE = '\.ssb-float-head, \.ssb-float-ball'/, '把手只有标题条与悬浮球')
   must(/e\.target\.closest\(FLOAT_DRAG_HANDLE\)/, '拖动必须限定把手')
   must(/\.ssb-float \{ touch-action:pan-y; \}/, '容器要放行纵向手势')
-  must(/\.ssb-float-head \{ touch-action:none;/, '标题条独占拖动')
+  mustIn(/\.ssb-float-head \{[^}]*touch-action:none;/, '标题条独占拖动')
 })
 
 test('分组 tab 的保留键不会与用户标签名撞车', () => {
@@ -274,4 +276,21 @@ test('悬浮球: 点击展开, 拖动只挪位置', () => {
   must(/tip && \(name \|\| tipLines\.length\) \? h\(tools\.Tooltip, \{ anchor: tip \}/, '没有名称与读数就不弹空卡片')
   // 球没有图: 分时停拍, 展开后再拉
   must(/const showTrend = open && !collapsed && mode === 'kline'/, '缩小期间不拉分时')
+})
+
+test('价格精度按证券下发, 不写死两位', () => {
+  // 小币 8/12 位精度: LWC 默认两位会把报价画成 0.00, 必须由证券的 priceScale 生成 priceFormat
+  // 只看代码行(去注释): client 里注释出现同样的字面量不算接线
+  mustIn(/const priceFormat = \{ type: 'price', precision: priceScale, minMove: 10 \*\* -priceScale \}/, 'priceFormat 由逐证券精度生成')
+  mustIn(/mainRef\.current = chart\.addSeries\(LWC\.CandlestickSeries, \{[^}]*priceFormat/, 'K线主序列带逐证券精度')
+  mustIn(/mainRef\.current = chart\.addSeries\(LWC\.AreaSeries, \{[^}]*priceFormat/, '分时主序列带逐证券精度')
+  mustIn(/function applyPriceFormat\(\)/, '换标的时能重新下发精度')
+  mustIn(/for \(const list of Object\.values\(indicatorRef\.current\)\) for \(const series of list\) series\.applyOptions\(\{ priceFormat \}\)/, '指标序列同精度')
+})
+
+test('滚动 24h 口径在图上也不写昨收', () => {
+  mustIn(/const rollingBase = !!state\.data\?\.markets\?\.\[item\.exchange\]\?\.continuous/, '按市场连续属性判定口径')
+  mustIn(/const baseLabel = rollingBase \? '24h前' : '昨收'/, '参考线与图例共用同一标签')
+  mustIn(/title: baseLabel/, '参考线标题不能写死昨收')
+  mustNot(/title: '昨收'/, '图上不能残留写死的昨收')
 })
