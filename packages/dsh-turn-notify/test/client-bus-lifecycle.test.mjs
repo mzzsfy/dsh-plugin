@@ -71,7 +71,9 @@ function fixture(name, { manual = false } = {}) {
           fn({
             get: service => service === 'jobs'
               ? { state: { getSnapshot: () => ({ rows: {} }), subscribe: () => () => {}, watchRows: () => () => {} } }
-              : { sessionStatus: { getSnapshot: () => new Map(), subscribe: () => () => {} } },
+              : service === 'contextMenus'
+                ? { register: () => () => {} }
+                : { sessionStatus: { getSnapshot: () => new Map(), subscribe: () => () => {} } },
             effect,
           })
         },

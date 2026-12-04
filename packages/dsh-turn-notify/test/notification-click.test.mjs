@@ -202,28 +202,61 @@ function fixture({ rows = [], current = null, focus = false, highlight = true, s
     close() { this.closed = true }
   }
   const setTimer = (fn, delay) => { timers.set(++nextTimer, { fn, delay }); return nextTimer }
+  // 观察器回调可触发:观察器补挂路径不能只靠 poll 冒充
+  const observers = []
+  const MutationObserverStub = class {
+    constructor(callback) { this.callback = callback; observers.push(this) }
+    observe() {}
+    disconnect() {}
+    static fire() { for (const observer of observers) observer.callback() }
+  }
   new Function('window', 'document', 'fetch', 'Notification', 'MutationObserver', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', source)(
     window, document, async path => ({ ok: true, json: async () => path.endsWith('/sounds') ? { sounds: [] } : payload }), Notification,
-    class { observe() {} disconnect() {} }, setTimer, id => timers.delete(id), setTimer, id => timers.delete(id), setTimer, id => timers.delete(id),
+    MutationObserverStub, setTimer, id => timers.delete(id), setTimer, id => timers.delete(id), setTimer, id => timers.delete(id),
   )
   const factory = () => definitions[0].factory(name => name === 'react' ? {} : tools)
   const mod = factory()
+  // 菜单收集面:上下文菜单 contribution 与 keyed 图标注册都落在这里
+  const menuContributions = [], menuIcons = []
+  const slots = {
+    inject(name, factory) { if (name === 'contextMenu.icon') factory() },
+    register(entry) { menuIcons.push(entry); return () => {} },
+  }
   function owner(module = mod, { fail = false } = {}) {
     const opened = [], cleanups = [], subscriptions = new Set()
     let live = true, ownerCurrent = current
     const services = {
       uiWorkspace: { openSession(id) { assert.ok(live, '旧owner服务被调用'); if (fail) throw new Error('failed'); opened.push(id) } },
       sessions: { list: { getSnapshot() { assert.ok(live, '旧owner快照被读取'); return { byId: sessionsById ?? (ownerCurrent ? { [ownerCurrent]: { id: ownerCurrent, retainedBy: { mainView: 1 } } } : {}) } }, subscribe(fn) { subscriptions.add(fn); return () => subscriptions.delete(fn) } } }, workspaces: {},
+      contextMenus: { register(contribution) { menuContributions.push(contribution); return () => { const index = menuContributions.indexOf(contribution); if (index >= 0) menuContributions.splice(index, 1) } } },
     }
     module.apply({ get: key => services[key], effect(fn) { const off = fn(); if (typeof off === 'function') cleanups.push(off) },
       inject(names, callback) {
-        if (names[0] !== 'uiWorkspace') return // 会话导航软依赖:接通登记,存活实例接管
-        callback({ get: () => services.uiWorkspace, effect(fn) { const off = fn(); if (typeof off === 'function') cleanups.push(off) } })
-      }, slots: { inject() {} } })
+        // 会话导航与待处理菜单软依赖:服务缺席时对应能力不激活
+        if (names[0] === 'uiWorkspace') {
+          callback({ get: () => services.uiWorkspace, effect(fn) { const off = fn(); if (typeof off === 'function') cleanups.push(off) } })
+          return
+        }
+        if (names[0] === 'contextMenus') {
+          callback({ get: () => services.contextMenus, effect(fn) { const off = fn(); if (typeof off === 'function') cleanups.push(off) } })
+        }
+      }, slots })
     return { opened, setCurrent(id) { ownerCurrent = id; for (const fn of subscriptions) fn() }, off() { while (cleanups.length) cleanups.pop()(); live = false } }
   }
   const emit = (type, event) => { for (const fn of [...(events.get(type) || [])]) fn(event) }
+  const resolveMenu = (sessionId, kind = 'session') => {
+    const contribution = menuContributions.find(item => item.target === kind)
+    assert.ok(contribution, '未注册 ' + kind + ' 目标菜单')
+    return contribution.resolve({ sessionId, displayTitle: '同名' })
+  }
   return { mod, factory, owner, shown, native, rows: rowEls, window, timers, emit,
+    // 观察器回调 + 立即执行 rAF 帧(帧实现即无延迟定时器),模拟同帧补挂
+    async mutate() {
+      MutationObserverStub.fire()
+      for (const [id, timer] of [...timers]) if (timer.delay === undefined) { timers.delete(id); timer.fn() }
+      await new Promise(resolve => setTimeout(resolve, 5))
+    },
+    menus: () => menuContributions.slice(), icons: () => menuIcons.slice(), resolveMenu,
     async notify(units, module = mod) { payload = { version: payload.version + 1, units }; assert.equal(await module.__test.poll(), true) },
     clickRow(index) { emit('click', { target: { closest: () => rowEls[index] } }) },
     remind() { for (const [id, timer] of [...timers]) if (timer.delay === REMIND_MS) { timers.delete(id); timer.fn() } },
@@ -545,5 +578,182 @@ test('N5 导航抛错不误记处理且系统通知仍关闭', async () => {
     await f.notify([unit()]); assert.doesNotThrow(() => f.native[0].onclick())
     assert.equal(f.native[0].closed, true); f.remind()
     assert.equal(f.shown.at(-1).text, '[再次提醒] 通知B')
+  } finally { a.off() }
+})
+
+// ---- 主动标记待处理:菜单入口 + 未读式黄色脉冲(纯内存,打开即清) ----
+
+test('S1 菜单标记待处理 Then 黄色脉冲且标签翻转,再点取消即撤销', () => {
+  const f = fixture({ rows: [{ id: 'A' }] }), a = f.owner()
+  try {
+    assert.deepEqual(f.menus().map(item => item.target).sort(), ['session', 'sessionHeader'], '行菜单与会话头部菜单都注入')
+    assert.deepEqual(f.icons().map(entry => entry.key), ['turn-notify.pending'], '菜单图标自注册 keyed slot')
+    const [mark] = f.resolveMenu('A')
+    assert.equal(mark.label, '标记为待处理')
+    assert.equal(mark.icon.key, 'turn-notify.pending')
+    mark.run()
+    assert.equal(highlighted(f.rows[0]), true, '标记后会话行闪烁')
+    assert.equal(f.rows[0].classList.contains('tn-sess-hl--approval'), true, '复用等待审批黄色')
+    const [cancel] = f.resolveMenu('A')
+    assert.equal(cancel.label, '取消待处理标记')
+    cancel.run()
+    assert.equal(highlighted(f.rows[0]), false, '取消标记立即撤类')
+    assert.equal(f.resolveMenu('A')[0].label, '标记为待处理')
+  } finally { a.off() }
+})
+
+test('S2 标记当前正在看的会话 Then 聚焦与快照刷新都不清,切走再回来才清', () => {
+  const f = fixture({ rows: [{ id: 'A' }], current: 'A', focus: true }), a = f.owner()
+  try {
+    f.resolveMenu('A')[0].run()
+    assert.equal(highlighted(f.rows[0]), true, '标记当前会话立即闪烁')
+    f.focus()
+    assert.equal(highlighted(f.rows[0]), true, '返回即已读通道不得清除主动标记')
+    a.setCurrent('A')
+    assert.equal(highlighted(f.rows[0]), true, '宿主快照刷新不得清除主动标记')
+    a.setCurrent('B')
+    assert.equal(highlighted(f.rows[0]), true, '切走时保留待处理标记')
+    a.setCurrent('A')
+    assert.equal(highlighted(f.rows[0]), false, '重新打开该会话即视为已处理')
+  } finally { a.off() }
+})
+
+test('S3 打开其他会话不清标记,行内点击(含菜单触发)不直接清,已读只由当前会话切换驱动', () => {
+  const f = fixture({ rows: [{ id: 'A' }, { id: 'B' }], current: 'B', focus: true }), a = f.owner()
+  try {
+    f.resolveMenu('A')[0].run()
+    assert.deepEqual(f.rows.map(highlighted), [true, false])
+    f.clickRow(0)
+    assert.equal(highlighted(f.rows[0]), true, '行点击不直接清主动标记')
+    a.setCurrent('A')
+    assert.deepEqual(f.rows.map(highlighted), [false, false], '打开 A 后清除')
+  } finally { a.off() }
+})
+
+test('S4 通知高亮开关关闭时主动标记仍闪;标记后到达的通知不覆盖黄色', async () => {
+  const off = fixture({ rows: [{ id: 'A' }], highlight: false }), a = off.owner()
+  try {
+    off.resolveMenu('A')[0].run()
+    assert.equal(highlighted(off.rows[0]), true, '显式标记不受通知闪烁开关约束')
+    await off.notify([{ id: 'n-off', sessionId: 'A', session: '同名', category: 'completed', text: '通知A' }])
+    assert.equal(highlighted(off.rows[0]), true)
+  } finally { a.off() }
+  const on = fixture({ rows: [{ id: 'A' }] }), b = on.owner()
+  try {
+    on.resolveMenu('A')[0].run()
+    await on.notify([{ id: 'n-on', sessionId: 'A', session: '同名', category: 'completed', text: '通知A' }])
+    assert.equal(on.rows[0].classList.contains('tn-sess-hl--approval'), true, '通知不得把主动标记降级成完成绿')
+    assert.equal(on.rows[0].classList.contains('tn-sess-hl--completed'), false)
+  } finally { b.off() }
+})
+
+test('S5 运行中的会话标记让位原生状态点但保留标记,运行结束后补挂', async () => {
+  const f = fixture({ rows: [{ id: 'A', running: true }] }), a = f.owner()
+  try {
+    f.resolveMenu('A')[0].run()
+    assert.equal(highlighted(f.rows[0]), false, '运行中不叠加脉冲')
+    assert.equal(f.mod.__test.sessionHighlights.get('A').manual, true, '标记本身保留')
+    f.rows[0].textContent = '同名'
+    await f.mutate()
+    assert.equal(highlighted(f.rows[0]), true, '运行结束后由观察器补挂')
+  } finally { a.off() }
+})
+
+test('S6 头部菜单标记子代理身份 When 归结根会话 Then 高亮落在根行', () => {
+  const sessionsById = {
+    root: { id: 'root', retainedBy: { mainView: 1 } },
+    child: { id: 'child', origin: 'subagent', parentId: 'root' },
+  }
+  const f = fixture({ rows: [{ id: 'root' }], sessionsById }), a = f.owner()
+  try {
+    const [action] = f.resolveMenu('child', 'sessionHeader')
+    assert.equal(action.label, '标记为待处理')
+    action.run()
+    assert.equal(highlighted(f.rows[0]), true)
+    assert.deepEqual([...f.mod.__test.sessionHighlights.keys()], ['root'], '归属落根会话')
+  } finally { a.off() }
+})
+
+test('S7 行未渲染 When 标记 Then 不抛错且渲染后由观察器补挂', async () => {
+  const f = fixture({ rows: [] }), a = f.owner()
+  try {
+    assert.doesNotThrow(() => f.resolveMenu('A')[0].run())
+    assert.equal(f.mod.__test.sessionHighlights.get('A').manual, true)
+    // 行后置渲染:宿主重建 DOM 后的同一行身份,由重应用补齐类
+    const late = { key: 'session:A', textContent: '同名', getAttribute: name => name === 'data-row-key' ? 'session:A' : null, classList: { set: new Set(), contains(c) { return this.set.has(c) }, add(...cs) { cs.forEach(c => this.set.add(c)) }, remove(...cs) { cs.forEach(c => this.set.delete(c)) } } }
+    Object.defineProperty(late, 'className', { get: () => [...late.classList.set].join(' '), set: value => { late.classList.set.clear(); value.split(' ').filter(Boolean).forEach(c => late.classList.set.add(c)) } })
+    f.rows.push(late)
+    await f.mutate()
+    assert.equal(f.rows[0].classList.contains('tn-sess-hl--approval'), true, '后渲染的行由观察器补挂')
+  } finally { a.off() }
+})
+
+test('S8 无当前会话(落地页)标记后打开该会话 Then 打开即清', () => {
+  const f = fixture({ rows: [{ id: 'A' }], current: null, focus: true }), a = f.owner()
+  try {
+    f.resolveMenu('A')[0].run()
+    assert.equal(highlighted(f.rows[0]), true)
+    a.setCurrent('A')
+    assert.equal(highlighted(f.rows[0]), false, '无会话状态下的标记在进入该会话时清除')
+  } finally { a.off() }
+})
+
+test('S9 失焦期间打开被标记的会话 Then 同样打开即清,不依赖聚焦帧', () => {
+  const f = fixture({ rows: [{ id: 'A' }, { id: 'B' }], current: 'A' }), a = f.owner()
+  try {
+    f.resolveMenu('B')[0].run()
+    assert.equal(highlighted(f.rows[1]), true)
+    a.setCurrent('B')
+    assert.equal(highlighted(f.rows[1]), false, '失焦期间切换也算打开')
+    assert.equal(highlighted(f.rows[0]), false)
+  } finally { a.off() }
+})
+
+test('S10 子会话通知在快照补全后并入主动标记 Then 保持审批黄不降级', async () => {
+  const sessionsById = {}
+  const f = fixture({ rows: [{ id: 'root' }], current: 'other', focus: true, sessionsById }), a = f.owner()
+  try {
+    f.resolveMenu('root')[0].run()
+    assert.equal(f.rows[0].classList.contains('tn-sess-hl--approval'), true)
+    await f.notify([{ id: 'n-child', sessionId: 'child', session: '同名', category: 'completed', text: '通知子代理' }])
+    Object.assign(sessionsById, {
+      other: { id: 'other', retainedBy: { mainView: 1 } },
+      root: { id: 'root' },
+      child: { id: 'child', origin: 'subagent', parentId: 'root' },
+    })
+    a.setCurrent('other')
+    assert.deepEqual([...f.mod.__test.sessionHighlights.keys()], ['root'], '子会话键归并到根键')
+    assert.equal(f.mod.__test.sessionHighlights.get('root').manual, true)
+    assert.equal(f.rows[0].classList.contains('tn-sess-hl--approval'), true, '手动标记的分类色优先')
+    assert.equal(f.rows[0].classList.contains('tn-sess-hl--completed'), false, '不得被完成通知染色')
+  } finally { a.off() }
+})
+
+test('S11 通知闪烁开关关闭时宿主重渲染抹类 Then 观察器仍为主动标记补挂', async () => {
+  const f = fixture({ rows: [{ id: 'A' }], highlight: false }), a = f.owner()
+  try {
+    f.resolveMenu('A')[0].run()
+    assert.equal(highlighted(f.rows[0]), true)
+    f.rows[0].className = 'YDXeBa_sessionRow'
+    await f.mutate()
+    assert.equal(f.rows[0].classList.contains('tn-sess-hl--approval'), true, '开关关闭不得停掉标记的补挂')
+  } finally { a.off() }
+})
+
+test('S12 卸载 Then 主动标记条目与行类一并清除', () => {
+  const f = fixture({ rows: [{ id: 'A' }] }), a = f.owner()
+  f.resolveMenu('A')[0].run()
+  assert.equal(highlighted(f.rows[0]), true)
+  a.off()
+  assert.equal(highlighted(f.rows[0]), false, '卸载后不得残留黄闪')
+  assert.equal(f.mod.__test.sessionHighlights.size, 0)
+})
+
+test('S13 他窗已处理信号 Then 不清主动标记', () => {
+  const f = fixture({ rows: [{ id: 'A' }] }), a = f.owner()
+  try {
+    f.resolveMenu('A')[0].run()
+    f.emit('storage', { key: 'turn-notify:session-handled:A', newValue: String(Date.now()) })
+    assert.equal(highlighted(f.rows[0]), true, '通知已读通道不撤销显式标记')
   } finally { a.off() }
 })
