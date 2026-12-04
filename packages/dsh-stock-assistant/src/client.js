@@ -2685,7 +2685,7 @@ window.__ModuleLoader__.load({
     }
     // 视口夹取: 悬浮窗位置存的是绝对坐标, 浏览器窗口缩小或页面缩放后必须按当前视口收回来,
     // 否则整张卡留在可视区外, 除了清站点数据再没法点开
-    const FLOAT_MARGIN = 8, FLOAT_WIDTH = 320, FLOAT_HEIGHT = 210
+    const FLOAT_MARGIN = 8, FLOAT_WIDTH = 288, FLOAT_HEIGHT = 210
     // 卡片离屏幕边不足这个距离时, 缩小的球贴到那条边上, 而不是飘在屏幕中间
     const FLOAT_EDGE_SNAP = 100
     // 球的高度只用于算球顶; 实际宽高由 CSS 与内容决定, 渲染时以测得值为准
@@ -3840,8 +3840,8 @@ window.__ModuleLoader__.load({
 }
 .ssb-kv { display:inline-flex; gap:4px; white-space:nowrap; }
 /* 悬浮盯盘: 固定右下角, 尺寸以 4px 刻度, 只做轻边框分层不挂阴影。
-   320 宽 + 小一号字: 288 宽时名称与价格在两列里互相挤压, 长名称先被压成省略号 */
-.ssb-float { position:fixed; right:24px; bottom:24px; z-index:60; width:320px; max-height:calc(100vh - 48px); display:flex; flex-direction:column; gap:8px; padding:12px; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); font-size:11px; }
+   字号收一号后 288 宽即可容纳名称与两列读数, 代号已退出列表行, 不再占宽度 */
+.ssb-float { position:fixed; right:24px; bottom:24px; z-index:60; width:288px; max-height:calc(100vh - 48px); display:flex; flex-direction:column; gap:8px; padding:12px; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); font-size:11px; }
 /* 缩成球: 只留当前标的的现价与涨跌幅, 点一下回到完整悬浮窗; 球本身就是拖动把手 */
 .ssb-float-mini { width:auto; padding:0; gap:0; background:transparent; border:0; box-shadow:none; }
 .ssb-float-ball { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:34px; padding:0 8px 0 12px; font:inherit; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:999px; box-shadow:var(--dsw-shadow-lv3); cursor:grab; touch-action:none; }

@@ -27,13 +27,13 @@ const { clampFloatPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT } = loadCli
 const viewport = { width: 1280, height: 900 }
 const card = { width: FLOAT_WIDTH, height: FLOAT_HEIGHT }
 
-// 用户可见契约: 边距 8px、卡宽 320px, 且与样式里的宽度/锚定同源; 期望值写死, 不用实现常量自算
+// 用户可见契约: 边距 8px、卡宽 288px, 且与样式里的宽度/锚定同源; 期望值写死, 不用实现常量自算
 test('夹取口径与样式声明一致', () => {
   assert.equal(FLOAT_MARGIN, 8)
-  assert.equal(FLOAT_WIDTH, 320)
+  assert.equal(FLOAT_WIDTH, 288)
   assert.equal(FLOAT_HEIGHT, 210)
   assert.match(source, /.ssb-float {[^}]*right:24px; bottom:24px/, '无坐标时靠样式锚在右下角')
-  assert.match(source, /.ssb-float {[^}]*width:320px/, '默认宽度与 FLOAT_WIDTH 同源')
+  assert.match(source, /.ssb-float {[^}]*width:288px/, '默认宽度与 FLOAT_WIDTH 同源')
 })
 
 test('保存坐标在视口内时原样放置', () => {
@@ -45,7 +45,7 @@ test('保存坐标在视口内时原样放置', () => {
 
 test('视口缩小到保存坐标之外时收回右下边距内', () => {
   const placed = clampFloatPlacement({ ...card, viewport: { width: 700, height: 520 }, x: 980, y: 640 })
-  assert.deepEqual({ ...placed }, { x: 372, y: 302 }, '700-320-8 / 520-210-8')
+  assert.deepEqual({ ...placed }, { x: 404, y: 302 }, '700-288-8 / 520-210-8')
 })
 
 test('只有一边越界时另一边保持不动', () => {
@@ -69,11 +69,11 @@ test('视口比卡片还窄时收到边距, 不出现负坐标', () => {
 
 
 // 页面缩放的夹取契约: CSS zoom / transform 不改布局视口(clientWidth 恒为 1280), 只放大视觉尺寸。
-// 期望值写死为字面量: 缩放 1.5 时卡宽视觉 480、高 315、边距 12。
+// 期望值写死为字面量: 缩放 1.5 时卡宽视觉 432、高 315、边距 12。
 test('缩放后按视觉尺寸夹取, 再换算回布局坐标', () => {
   const placed = clampFloatPlacement({ ...card, viewport, scale: 1.5, x: 5000, y: 5000 })
-  // 布局坐标 = (视口 - 卡片视觉尺寸 - 视觉边距) / 缩放: (1280-480-12)/1.5 与 (900-315-12)/1.5
-  assert.equal(Number(placed.x.toFixed(2)), 525.33)
+  // 布局坐标 = (视口 - 卡片视觉尺寸 - 视觉边距) / 缩放: (1280-432-12)/1.5 与 (900-315-12)/1.5
+  assert.equal(Number(placed.x.toFixed(2)), 557.33)
   assert.equal(Number(placed.y.toFixed(2)), 382)
   assert.equal(placed.x * 1.5 + card.width * 1.5, 1268, '视觉右缘留 12px 边距')
   assert.equal(placed.y * 1.5 + card.height * 1.5, 888, '视觉下缘留 12px 边距')
@@ -95,7 +95,7 @@ test('缩放后卡片视觉尺寸超过视口时贴左上边距', () => {
 test('缩放比为 1 时与未缩放完全同值', () => {
   const args = { ...card, viewport, x: 5000, y: 5000 }
   assert.deepEqual({ ...clampFloatPlacement({ ...args, scale: 1 }) }, { ...clampFloatPlacement(args) })
-  assert.deepEqual({ ...clampFloatPlacement({ ...args, scale: 1 }) }, { x: 952, y: 682 }, '1280-320-8 / 900-210-8')
+  assert.deepEqual({ ...clampFloatPlacement({ ...args, scale: 1 }) }, { x: 984, y: 682 }, '1280-288-8 / 900-210-8')
 })
 
 // 渲染侧接线: 夹取必须落在组件真正写出的样式上, 纯函数对而组件没接等于没修
@@ -120,13 +120,13 @@ function renderFloat(pref) {
 }
 
 test('组件渲染时写入夹取后的坐标', () => {
-  const html = renderFloat({ x: 940, y: 640 })
-  assert.match(positionOf(html), /left:940px/, '视口内原样写回')
+  const html = renderFloat({ x: 980, y: 640 })
+  assert.match(positionOf(html), /left:980px/, '视口内原样写回')
   assert.match(positionOf(html), /top:640px/)
   // 坐标在视口外: 渲染时收回, 但本地保存值不动
   const outside = renderFloat({ x: 5000, y: 5000 })
   assert.doesNotMatch(positionOf(outside), /left:5000px/, '越界坐标不得原样渲染')
-  assert.match(positionOf(outside), /left:952px/, '1280-320-8')
+  assert.match(positionOf(outside), /left:984px/, '1280-288-8')
   assert.match(positionOf(outside), /top:682px/, '900-210-8')
 })
 
@@ -143,6 +143,6 @@ test('缩放比退化(0 或 NaN)按未缩放处理', () => {
   // 退化值会让坐标变成 Infinity/NaN 而把卡片整个弄丢: 守卫删掉这两条就红
   for (const scale of [0, Number.NaN, -1]) {
     const placed = clampFloatPlacement({ ...card, viewport, scale, x: 5000, y: 5000 })
-    assert.deepEqual({ ...placed }, { x: 952, y: 682 }, `scale=${scale} 与未缩放同值`)
+    assert.deepEqual({ ...placed }, { x: 984, y: 682 }, `scale=${scale} 与未缩放同值`)
   }
 })
