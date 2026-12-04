@@ -3903,6 +3903,127 @@ window.__ModuleLoader__.load({
         const bus = tools.setupCommonTools(ctx)
         const runtime = createPageRuntime({ layout: ctx.layout, bus, tools })
         ctx.effect(() => () => runtime.dispose(), 'stock-assistant page runtime')
+        // 深链：#ssb=<securityId> —— 点击文档里的深链、或以带该 hash 的 URL 打开时，
+        // 在当前页面弹出个股详情抽屉（复用插件 Overlay），不切换主面板、不跳转外部页面。
+        ctx.effect(() => {
+          // 抽屉样式原本随「股票面板/悬浮盯盘」内联 <style> 注入；这里未挂面板，需自带同一份 CSS，
+          // 宿主 .ssb-root 提供 --ssb-* 主题变量。
+          const host = document.createElement('div')
+          host.className = 'ssb-root'
+          host.style.display = 'contents'
+          document.body.appendChild(host)
+          try {
+            const STYLE_ID = 'ssb-deeplink-style'
+            if (!document.querySelector(`style[data-plugin="${STYLE_ID}"]`)) {
+              const style = document.createElement('style')
+              style.dataset.plugin = STYLE_ID
+              style.textContent = CSS
+              document.head.appendChild(style)
+            }
+          } catch {}
+          let overlayRoot = null
+          try {
+            overlayRoot = require('react-dom/client').createRoot(host)
+            const OverlayHost = () => {
+              const snap = React.useSyncExternalStore(runtime.subscribe, runtime.getSnapshot, runtime.getSnapshot)
+              const view = snap && snap.view
+              if (!view || view.overlay !== 'detail' || !view.detailId) return null
+              return h(Overlay, { runtime, state: snap, layout: ctx.layout })
+            }
+            overlayRoot.render(h(OverlayHost))
+          } catch {
+            try { host.remove() } catch {}
+            overlayRoot = null
+          }
+          const wait = ms => new Promise(resolve => globalThis.setTimeout(resolve, ms))
+          const itemOf = securityId => {
+            try { return runtime.getSnapshot()?.data?.control?.watchlist?.items?.[securityId] } catch { return undefined }
+          }
+          const ensureSnapshot = async () => {
+            try { const snap = await runtime.api('/snapshot'); runtime.applySnapshot(snap) } catch {}
+          }
+          const openInOverlay = async securityId => {
+            let item = itemOf(securityId)
+            for (let i = 0; i < 60 && !item; i += 1) {
+              if (i % 10 === 0) await ensureSnapshot()
+              await wait(150)
+              item = itemOf(securityId)
+            }
+            if (!item) return false
+            try {
+              // 只设置抽屉状态：overlay=detail；主面板（layout）保持不变
+              runtime.updateView({ view: 'list', detailId: securityId, selectedId: securityId, overlay: 'detail' })
+            } catch { return false }
+            try {
+              const pending = runtime.refresh?.([{ id: item.id, exchange: item.exchange, code: item.code, officialName: item.officialName }])
+              if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+            } catch {}
+            return true
+          }
+          const intercept = (event, href) => {
+            const m = /#ssb=([^&]+)/.exec(href || '')
+            if (m === null) return
+            event.preventDefault()
+            event.stopPropagation()
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation()
+            void openInOverlay(decodeURIComponent(m[1]))
+          }
+          const onAnchorClick = event => {
+            try { intercept(event, event.currentTarget?.getAttribute?.('href')) } catch {}
+          }
+          const hookAnchor = anchor => {
+            try {
+              if (!anchor || anchor.dataset.ssbHooked === '1') return
+              const href = anchor.getAttribute('href') || ''
+              if (!href.includes('#ssb=')) return
+              anchor.dataset.ssbHooked = '1'
+              anchor.addEventListener('click', onAnchorClick)
+              anchor.removeAttribute('target')
+              anchor.removeAttribute('rel')
+            } catch {}
+          }
+          const hookAll = root => {
+            try { (root || document).querySelectorAll?.('a[href*="#ssb="]').forEach(hookAnchor) } catch {}
+          }
+          hookAll(document)
+          // 去抖批量扫描：流式渲染时每个 DOM 变更批次只查一次，避免逐节点 querySelectorAll
+          let scanTimer
+          const scheduleScan = () => {
+            if (scanTimer !== undefined) return
+            scanTimer = globalThis.setTimeout(() => { scanTimer = undefined; hookAll(document) }, 120)
+          }
+          const mo = new MutationObserver(() => scheduleScan())
+          mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] })
+          const docCapture = event => {
+            try {
+              const target = event.target
+              const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null
+              if (anchor) intercept(event, anchor.getAttribute('href'))
+            } catch {}
+          }
+          document.addEventListener('click', docCapture, true)
+          const openFromHash = () => {
+            try {
+              const m = /^#ssb=([^&]+)/.exec(globalThis.location?.hash || '')
+              if (m === null) return
+              void openInOverlay(decodeURIComponent(m[1])).then(opened => {
+                if (opened) {
+                  try { globalThis.history?.replaceState?.(null, '', globalThis.location.pathname + globalThis.location.search) } catch {}
+                }
+              })
+            } catch {}
+          }
+          openFromHash()
+          globalThis.addEventListener('hashchange', openFromHash)
+          return () => {
+            try { mo.disconnect() } catch {}
+            if (scanTimer !== undefined) globalThis.clearTimeout(scanTimer)
+            document.removeEventListener('click', docCapture, true)
+            globalThis.removeEventListener('hashchange', openFromHash)
+            try { overlayRoot?.unmount?.() } catch {}
+            try { host.remove() } catch {}
+          }
+        }, 'stock-assistant deep link')
         // 悬浮盯盘单独挂到 body: 它要在切走面板后继续存在, 不能跟着面板插槽一起卸载
         ctx.effect(() => {
           // 无 DOM 的宿主环境(测试/SSR)直接跳过, 不能让挂载失败连累面板注册
