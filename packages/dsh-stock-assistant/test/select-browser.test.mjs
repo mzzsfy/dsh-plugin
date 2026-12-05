@@ -861,6 +861,8 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     // 展开回到球的位置; 卡片比球宽, 靠右时用夹取后的左缘(右缘仍贴边)
     const expectedX = Math.min(draggedBox.x, viewport.width - expanded.width - 8)
     assert.ok(Math.abs(expanded.x - expectedX) <= 2, `展开落在球的位置, 实际 ${expanded.x} vs ${expectedX}`)
+    // 卡片是定宽的: 展开首帧就得按卡片宽夹取, 不能先按球宽落到球左缘再跳回来
+    assert.ok(expanded.x + expanded.width <= viewport.width - 8 + 1, `展开面板右缘不溢出视口, 实际右缘 ${expanded.x + expanded.width}`)
     assert.ok(Math.abs(expanded.y - draggedBox.y) <= 2, `展开后的顶部跟球一致, 实际 ${expanded.y} vs ${draggedBox.y}`)
     assert.deepEqual(errors, [])
   } finally {
