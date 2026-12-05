@@ -3278,7 +3278,10 @@ window.__ModuleLoader__.load({
       if (!open) return null
       // 坐标写坏(NaN/非数值)时退回默认右下角锚定: 拿 NaN 当 left 会让整张卡消失
       const viewport = viewportOf()
-      const placed = Number.isFinite(floating.x) && Number.isFinite(floating.y) && viewport ? clampFloatPlacement({ x: floating.x, y: floating.y, width: floatBox.width, height: floatBox.height, viewport, scale: floatBox.scale }) : null
+      // 展开态是定宽卡片: 换态后测量还停在缩小形态时先用样式契约的宽度兜底,
+      // 否则首帧按球宽夹取, 面板右缘会先溢出视口再跳回来(球越宽偏得越多)
+      const cardWidth = floatBox.shape === 'card' ? floatBox.width : FLOAT_WIDTH
+      const placed = Number.isFinite(floating.x) && Number.isFinite(floating.y) && viewport ? clampFloatPlacement({ x: floating.x, y: floating.y, width: cardWidth, height: floatBox.height, viewport, scale: floatBox.scale }) : null
       const position = placed ? { left: placed.x, top: placed.y, right: 'auto', bottom: 'auto' } : {}
       // 球位: 贴边锚点按屏幕两边算, 拖过的球按绝对球心; 宽高取测得值, 换价格位数也不会压到边外。
       // 还没量到球的宽度时先占位不显示: 拿卡片宽度当球宽会让球在第一帧贴错位置再跳回来
