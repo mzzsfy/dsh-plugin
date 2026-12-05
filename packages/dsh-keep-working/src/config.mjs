@@ -28,6 +28,7 @@ export const DEFAULTS = Object.freeze({
   continueTextSilent: '继续。上一轮没有可见输出,直接说明结果或继续执行。',
   continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
   restartText: '继续,dsh已重启',
+  closureReminderTokens: 30_000,
   closureText:
     '[keepWork] 必须结案方式三选一: 任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE',
 })
@@ -57,6 +58,8 @@ const MAX_COOLDOWN_MS = 60 * 60 * 1000
 const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000
 const MAX_FRESH_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
+/** 增量提醒阈值的上界:再大就等于永不提醒,配置写错时按上界收敛。 */
+const MAX_REMINDER_TOKENS = 1_000_000
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -90,6 +93,7 @@ export function resolveConfig(input = {}, overrides = undefined) {
     continueTextSilent: textOr(value.continueTextSilent, DEFAULTS.continueTextSilent),
     continueTextInterrupted: textOr(value.continueTextInterrupted, DEFAULTS.continueTextInterrupted),
     restartText: textOr(value.restartText, DEFAULTS.restartText),
+    closureReminderTokens: clamp(numberOr(value.closureReminderTokens, DEFAULTS.closureReminderTokens), 0, MAX_REMINDER_TOKENS),
     closureText: textOr(value.closureText, DEFAULTS.closureText),
   }
 }

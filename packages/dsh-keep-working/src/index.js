@@ -13,6 +13,7 @@ import { DEFAULTS, resolveConfig } from './config.mjs'
 import { createEngine } from './engine.mjs'
 import { probeConnectivity } from './offline.mjs'
 import { recoveryJournal } from './recovery-journal.mjs'
+import { attachReminder } from './reminder.mjs'
 import { withRouteGate } from './route-gate.mjs'
 import { scanSettled, scanStoredSessions, trace, SCAN_RETRY_MIN_MS, nextScanRetryMs } from './scan.mjs'
 import { NAMESPACE, PANEL_FIELDS, panelDefaults, readSettings, writeSettings } from './settings.mjs'
@@ -28,7 +29,12 @@ export const inject = ['agents', 'systemPrompt', 'sessionQuery']
 export const SECTION_NAME = 'keep-working:closure'
 
 export const PROMPT_TEXT =
-  '结束必须显式提交,结案方式三选一。任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE。present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束;交付之后若再改交付过的文件,须重新 present。'
+  `[keepWork]任务未完成且能继续，必须继续。
+结束本回合必须三选一：
+受阻 → 末行单独写 TASK_BLOCKED: 实际原因
+已完成，本回合改过文件（含源文件）→ 必须用 present 成功交付，再总结。再改已交付文件，必须重新 present。
+已完成，本回合未改文件 → 正常回答，最后一行单独写 TASK_DONE
+present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。`
 
 /**
  * 结案段落必须排在宿主的文件引用建议之后:那段写着"不要只为列出源文件调
@@ -123,6 +129,7 @@ export const Config = z
     continueTextSilent: z.string().default(DEFAULTS.continueTextSilent).volatile(),
     continueTextInterrupted: z.string().default(DEFAULTS.continueTextInterrupted).volatile(),
     restartText: z.string().default(DEFAULTS.restartText).volatile(),
+    closureReminderTokens: z.number().default(DEFAULTS.closureReminderTokens).volatile(),
     closureText: z.string().default(DEFAULTS.closureText).volatile(),
   })
 
@@ -180,6 +187,8 @@ export async function apply(ctx, config) {
   let runtime
   let scanEnabled = false
   let engine
+  // 增量提醒每步读一次阈值;设置热更新时由 scheduleRebuild 换掉这一份
+  let activeConfig = resolveConfig(config, readSettings(ctx))
   let section
   // 跨代交接:旧代 resume 在途时被设置重建打断,已物化 agent 的恢复消息由新代补投
   // 同一会话只允许一个在途 resume,防新代扫描重复物化
@@ -305,7 +314,7 @@ export async function apply(ctx, config) {
   try {
     // Cordis 重启和最终卸载都在 UNLOADING 清理，只有最终卸载会事先清空 uid。
     ctx.effect(() => () => stopRuntime(!setupComplete || ctx.fiber?.uid === null), 'keep-working lifecycle')
-    const resolved = resolveConfig(config, readSettings(ctx))
+    const resolved = activeConfig
     const promptApi = ctx.get('systemPrompt')
     if (typeof promptApi?.section === 'function' && typeof promptApi?.getSectionOrder === 'function') {
       section = promptApi.section(buildSection(promptApi))
@@ -320,6 +329,10 @@ export async function apply(ctx, config) {
     streams.engine?.dispose()
     streams.engine = engine
     engine.attach()
+    ctx.effect(
+      () => attachReminder({ ctx, createUserMessage, readConfig: () => activeConfig }),
+      'keep-working reminder',
+    )
     refreshScan(resolved)
   } catch (error) {
     try {
@@ -339,9 +352,9 @@ export async function apply(ctx, config) {
       rebuildQueued = false
       if (ctx.fiber?.state !== FIBER_STATE_ACTIVE) return
       try {
-        const resolved = resolveConfig(config, readSettings(ctx))
-        engine.updateConfig(resolved)
-        refreshScan(resolved)
+        activeConfig = resolveConfig(config, readSettings(ctx))
+        engine.updateConfig(activeConfig)
+        refreshScan(activeConfig)
       } catch (error) {
         // 渲染期异常不能冒成未捕获异常拖垮宿主,保留告警并停下自动恢复
         ctx.logger?.warn?.(`[keep-working] 设置变更后重建失败: ${error instanceof Error ? error.message : String(error)}`)

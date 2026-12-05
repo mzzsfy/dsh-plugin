@@ -30,3 +30,11 @@ test('非法时长回落默认而不是归零', () => {
   assert.ok(config.graceMs >= 0)
   assert.ok(config.freshMs > 0)
 })
+
+test('增量提醒阈值默认 30k,零表示关闭,超上界截断', () => {
+  assert.equal(resolveConfig({}).closureReminderTokens, 30_000)
+  assert.equal(resolveConfig({ closureReminderTokens: 0 }).closureReminderTokens, 0)
+  assert.equal(resolveConfig({ closureReminderTokens: 50_000 }).closureReminderTokens, 50_000)
+  assert.equal(resolveConfig({ closureReminderTokens: 1e9 }).closureReminderTokens, 1_000_000)
+  assert.equal(resolveConfig({ closureReminderTokens: -5 }).closureReminderTokens, 30_000)
+})
