@@ -68,15 +68,71 @@ export function workspaceIdForSession(sessionId, { bySession, headerOf, byPath }
 }
 
 const SEQ_UNKNOWN = -1
-// 回扫是读日志 + zstd 解压的 I/O 密集活,串行会让历史库回扫到小时级;
-// 写侧已有合批与幂等去重,并发只影响内存驻留的折叠状态
-export const DEFAULT_BACKFILL_CONCURRENCY = 8
+// 并发只影响同时堆积的同步块数(宿主解码不并行):旧让出判据下 8 路 p95 1094ms,
+// 8ms 切片 + 并发 3 为 232~325ms;
+// 2 路单次复测吞吐持平、p95 单样本与 3 路同处噪声带,不作延迟结论,故取 3
+export const DEFAULT_BACKFILL_CONCURRENCY = 3
 const MARK_BATCH = 32
 const SCAN_LOG_MAX_ENTRIES = 200
 // 单条日志 detail 上限:flush 底层行错误拼接的截断保护
 const LOG_DETAIL_MAX_CHARS = 500
-// 索引补扫的事件批间让步:全量重放是同步 CPU,避免长时间独占事件循环
-const SCAN_YIELD_EVERY_EVENTS = 2000
+
+// 让出事件循环:回扫是同步解析 + zstd 解压,不主动让步就一直占满主线程
+const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve))
+
+// 单片时长上限:按事件数记账在密集日志上一片可达百毫秒,乘并发数就是请求要等的
+// 时间;按时间记账只约束折叠循环的单片。尾部(偶发 1s 级)在切片之外——宿主整档
+// 解码与 major GC 不可切分,片长调它不动,故不追求更小
+const SCAN_YIELD_SLICE_MS = 8
+
+// 回扫与启动关键路径争主线程:挂到宿主就绪信号之后,先让 http 监听与其余插件
+// 激活完成。宿主未提供 appReady(无 launcher 的嵌入场景)退化为下一个宏任务。
+// 三处横幅走 console.log:宿主 logger 的 info 在启动期不进控制台(实测),而启动
+// 窗口需要能直接观测「已挂号 / 退化 / 真正开跑」,与 dsh-auto-trust-all 同惯例。
+export function scheduleAfterReady(ctx, run) {
+  let cancelled = false
+  let started = false
+  let cancel = () => {}
+  let settle = () => {}
+  const promise = new Promise((resolve, reject) => {
+    settle = resolve
+    const start = () => {
+      // 重入守卫:onReady 抛错后我们可能又走了退化分支,不能让 run 起两次
+      if (started) return
+      started = true
+      Promise.resolve().then(() => {
+        // 微任务里复查:就绪触达与卸载可能落在同一段同步代码内
+        if (cancelled) return resolve()
+        console.log('usage-dash: 启动回扫开始')
+        return run()
+      }).then(resolve, reject)
+    }
+    const ready = ctx.get?.('appReady')
+    if (typeof ready?.onReady !== 'function') {
+      console.log('usage-dash: 宿主 appReady.onReady 不可用,启动回扫退化为下一个宏任务')
+      setImmediate(start)
+    } else {
+      // 已 commit 的宿主(热重载)会同步回调,紧接一行就是「启动回扫开始」属预期
+      console.log('usage-dash: 启动回扫挂到宿主就绪信号')
+      try {
+        cancel = ready.onReady(start) ?? (() => {})
+      } catch (error) {
+        // 宿主实现抛错时退化为宏任务:注册失败不能变成永久不回扫
+        console.log(`usage-dash: 就绪回调注册失败,退化为下一个宏任务 (${error instanceof Error ? error.message : String(error)})`)
+        setImmediate(start)
+      }
+    }
+  })
+  return {
+    promise,
+    // 只撤销尚未启动的扫描;在飞扫描由 collector.abort() 收
+    cancel: () => {
+      cancelled = true
+      cancel()
+      if (!started) settle()
+    },
+  }
+}
 
 // 不可读会话分类:宿主可见性/可读性边界的三代实测形态(见 README 存档兼容)
 const SKIP_KINDS = { descriptor: 'descriptor', corrupt: 'corrupt', legacy: 'legacy', other: 'other' }
@@ -679,8 +735,14 @@ export class UsageCollector {
             const inheritedCut = inspection.inheritedEventCount
             const derived = inspection.derived === true
             if (derived) scannedSubagents += 1
+            let sliceStart = performance.now()
             for (const event of inspection.events) {
               if (signal?.aborted) return
+              // 判据在循环顶部:被跳过的继承前缀同样是同步工作,不能在 continue 后绕过让出
+              if (performance.now() - sliceStart >= SCAN_YIELD_SLICE_MS) {
+                sliceStart = performance.now()
+                await yieldToLoop()
+              }
               if (skipLiveOwned(event)) continue
               if (inheritedCut > 0 && typeof event.seq === 'number' && event.seq < inheritedCut) continue
               // 继承前缀整体跳过含路由播种:子会话路由在首次变更时重新宣告
@@ -706,6 +768,8 @@ export class UsageCollector {
             this.pushLog('skipped', error?.message ? `${header.id} ${error.message}` : header.id)
           } finally {
             this.#state.done += 1
+            // 逐会话让出:单会话整读与折叠是长同步任务,连续跑会堵死启动与请求调度
+            await yieldToLoop()
           }
         }
       }
@@ -789,23 +853,25 @@ export class UsageCollector {
             const fold = new UsageFold()
             const inheritedCut = inspection.inheritedEventCount
             const workspaceId = this.workspaceOf(target.id, inspection.header ?? headersById.get(target.id), headersById)
-            let sinceYield = 0
+            let sliceStart = performance.now()
             for (const event of inspection.events) {
               if (signal?.aborted) return
+              // 判据在循环顶部:被跳过的继承前缀同样是同步工作,不能在 continue 后绕过让出
+              if (performance.now() - sliceStart >= SCAN_YIELD_SLICE_MS) {
+                sliceStart = performance.now()
+                await yieldToLoop()
+              }
               if (inheritedCut > 0 && typeof event.seq === 'number' && event.seq < inheritedCut) continue
               const sample = fold.fold(event)
               if (sample) await this.store.recordSession(target.id, sample.time, { workspaceId, subagent })
-              sinceYield += 1
-              if (sinceYield >= SCAN_YIELD_EVERY_EVENTS) {
-                sinceYield = 0
-                await new Promise((resolve) => setImmediate(resolve))
-              }
             }
             this.#state.scannedSessions += 1
           } catch (error) {
             this.pushLog('skipped', error?.message ? `${target.id} ${error.message}` : target.id)
           } finally {
             this.#state.done += 1
+            // 逐会话让出:同 backfill,补建索引也在启动窗口内跑
+            await yieldToLoop()
           }
         }
       }
