@@ -2,11 +2,21 @@
 // 静态 Config + configEditor 面)。stub ctx 装载真实 src/index.js,经捕获的
 // /api/usage-dash/pricing 路由驱动门面,验证激活与读写链路。
 
-import test from 'node:test'
+import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 
 import { CLIENT_BODY } from './client-eval.mjs'
+
+// stub ctx 无 launcher,每次 apply 会打「退化」与「启动回扫开始」两条横幅:用例内静音;
+// 开跑横幅在宏任务里打印,会逃逸出钩子,故仍有少量输出
+const originalLog = console.log
+before(() => {
+  console.log = () => {}
+})
+after(() => {
+  console.log = originalLog
+})
 
 const { apply } = await import('../src/index.js')
 // client 半区出厂默认值:与宿主 SETTINGS_SCHEMA.statsLine 默认逐项对拍(双实现同源)

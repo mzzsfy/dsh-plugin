@@ -5,7 +5,7 @@
 import schemastery from '@deepseek-ai/schemastery'
 
 import { BUDGET_ACTIONS, DEFAULT_WARN_RATIO, normalizeBudgetConfig } from './budget.js'
-import { UsageCollector, workspaceIdForSession, workspacePathKey } from './collector.js'
+import { UsageCollector, scheduleAfterReady, workspaceIdForSession, workspacePathKey } from './collector.js'
 import {
   CYCLE_DEFAULT,
   CYCLE_KINDS,
@@ -346,11 +346,17 @@ export function apply(ctx, config) {
   }
   ctx.effect(() => {
     collector.start()
-    void bootScan().catch((err) => {
+    // 启动回扫等宿主就绪后再起:回扫逐会话重放历史日志,与 http 监听争主线程
+    // 会把启动窗口拉到分钟级(实测无游标时 80s),就绪后跑不影响监听时间
+    const boot = scheduleAfterReady(ctx, bootScan)
+    void boot.promise.catch((err) => {
       ctx.logger?.warn(`usage-dash: 启动回扫未完成 ${err instanceof Error ? err.message : String(err)}`)
     })
-    // 卸载中止在飞扫描,防热重载后遗留扫描向已关闭的域写入
-    return () => collector.abort()
+    // 卸载中止在飞扫描,防热重载后遗留扫描向已关闭的域写入;未就绪的先取消等待
+    return () => {
+      boot.cancel()
+      collector.abort()
+    }
   }, 'usage-dash: collector')
   // 成本控制四模块共用查询上下文:store + 定价能力 + 宿主时钟与水桶时区
   const costDeps = {
