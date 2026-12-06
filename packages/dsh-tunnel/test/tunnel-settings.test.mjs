@@ -174,7 +174,7 @@ test('Given 在线行 When PATCH 非法 targetPort Then 400 且旧路由与旧�
   assert.equal(storeRows(plugin.dataDir)[0].targetPort, target.port)
 })
 
-test('Given 无 name When tunnel_open Then 自动命名 app-<port> 且重名自动后缀', async () => {
+test('Given 无 name When tunnel(action=open) Then 自动命名 app-<port> 且重名自动后缀', async () => {
   const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
   cleanup.push(() => target.stop())
   const { plugin } = await scenario()
@@ -198,7 +198,7 @@ test('Given 宿主绑定显式网卡地址 When open path Then url/lanUrl 都是
   assert.equal(opened.lanUrl, `http://10.1.2.3:${host.port}/p/lan-scheme/`)
 })
 
-test('Given 显式 name 冲突 When tunnel_open Then 400 不自动改名', async () => {
+test('Given 显式 name 冲突 When tunnel(action=open) Then 400 不自动改名', async () => {
   const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
   cleanup.push(() => target.stop())
   const { plugin } = await scenario()
@@ -208,9 +208,43 @@ test('Given 显式 name 冲突 When tunnel_open Then 400 不自动改名', async
   assert.match(again.error, /已占用/)
 })
 
-test('Given 工具面 When 注册 Then 五件工具齐全, list 默认不探测', async () => {
+test('Given 工具面 When 注册 Then 只有统一入口 tunnel, list 默认不探测', async () => {
   const { plugin } = await scenario()
-  assert.deepEqual(Object.keys(plugin.tools).sort(), ['tunnel_close', 'tunnel_list', 'tunnel_logs', 'tunnel_open', 'tunnel_ports'])
+  assert.deepEqual(Object.keys(plugin.tools).sort(), ['tunnel'])
   const result = await list(plugin)
   assert.equal(result.ok, true)
+})
+
+test('Given 默认配置 When 读 Config/SETTINGS_SCHEMA Then 日志输出偏好有默认值且 volatile', async () => {
+  const { Config, SETTINGS_SCHEMA } = await import('../src/index.js')
+  assert.equal(Config.dict.requestLogConsole.meta.default, 'error')
+  assert.equal(Config.dict.requestLogConsole.meta.volatile, true)
+  assert.equal(Config.dict.requestLogFile.meta.default, false)
+  assert.equal(Config.dict.requestLogFile.meta.volatile, true)
+  assert.equal(SETTINGS_SCHEMA.dict.requestLogConsole.meta.default, 'error')
+  assert.equal(SETTINGS_SCHEMA.dict.requestLogFile.meta.default, false)
+})
+
+test('Given ui-settings 写日志输出偏好 When 合法 Then 回写并回读; 非法值 400', async () => {
+  const { createSettingsService } = await import('./support/plugin.mjs')
+  const settings = createSettingsService({ requestLogLimit: 100 })
+  const { host } = await scenario({ settings: settings.service, requestLogConsole: 'error' })
+  const status = JSON.parse((await request(host, '/api/tunnel/status')).body)
+  assert.equal(status.ui.requestLogConsole, 'error')
+  assert.equal(status.ui.requestLogFile, false)
+  const ok = await request(host, '/api/tunnel/ui-settings', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ requestLogConsole: 'all', requestLogFile: true }),
+  })
+  assert.equal(ok.status, 200)
+  assert.equal(settings.store.tunnel.requestLogConsole, 'all')
+  assert.equal(settings.store.tunnel.requestLogFile, true)
+  assert.equal(JSON.parse(ok.body).ui.requestLogFile, true)
+  for (const body of [{ requestLogConsole: 'loud' }, { requestLogFile: 'yes' }]) {
+    const bad = await request(host, '/api/tunnel/ui-settings', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    assert.equal(bad.status, 400)
+  }
 })

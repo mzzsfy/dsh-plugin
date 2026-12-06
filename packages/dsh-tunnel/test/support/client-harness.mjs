@@ -138,6 +138,14 @@ export function createClientHarness(options = {}) {
         payload = { ok: true, ...state.stopResult }
       } else if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
       else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
+      else if (url === '/api/tunnel/ui-settings') payload = { ok: true, ui: { aiTools: true, ...state.ui, ...(init.body === undefined ? {} : JSON.parse(init.body)) } }
+      else if (url.startsWith('/api/tunnel/logs/clear')) payload = { ok: true, cleared: (state.logItems ?? []).length }
+      else if (url.startsWith('/api/tunnel/logs/')) {
+        const id = Number(url.slice('/api/tunnel/logs/'.length))
+        const item = (state.logItems ?? []).find((row) => row.id === id)
+        if (item === undefined) return { ok: false, status: 400, json: async () => ({ error: '日志不存在' }) }
+        payload = { ok: true, item }
+      } else if (url.startsWith('/api/tunnel/logs')) payload = { ok: true, limit: 500, total: (state.logItems ?? []).length, returned: (state.logItems ?? []).length, items: state.logItems ?? [], summary: state.logSummary ?? {} }
       else if (url.startsWith('/api/tunnel/ports')) payload = { supported: true, scannedAt: '2026-11-15T10:00:00.000Z', items: state.ports }
       else if (url.startsWith('/api/tunnel/probe')) payload = { ok: true, listening: true, health: { state: 'online' } }
       return { ok: true, status: 200, json: async () => payload }

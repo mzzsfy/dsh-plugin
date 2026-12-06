@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogConsoleOf, requestLogFileOf, REQUEST_LOG_CONSOLE_OPTIONS, REQUEST_LOG_CONSOLE_MODES, REQUEST_LOG_CONSOLE_HINT, REQUEST_LOG_FILE_HINT, REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL, DEFAULT_REQUEST_LOG_CONSOLE, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -357,6 +357,110 @@ test('请求日志: 时间文本对非法输入给占位', () => {
   assert.equal(logic.requestLogTimeText(undefined), '—')
   assert.equal(logic.requestLogTimeText('not-a-date'), '—')
   assert.notEqual(logic.requestLogTimeText('2026-11-23T10:00:00.000Z'), '—')
+})
+
+// 仅错误档与 host 的 errors 过滤同构: 4xx/5xx 与客户端中断(0), 可与搜索组合
+test('请求日志: 仅错误判定覆盖 4xx/5xx 与中断, 非整数状态不算错误', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.requestLogIsError({ status: 200 }), false)
+  assert.equal(logic.requestLogIsError({ status: 302 }), false)
+  assert.equal(logic.requestLogIsError({ status: 404 }), true)
+  assert.equal(logic.requestLogIsError({ status: 500 }), true)
+  assert.equal(logic.requestLogIsError({ status: 0 }), true)
+  assert.equal(logic.requestLogIsError({}), false)
+  assert.equal(logic.requestLogIsError(null), false)
+  assert.equal(logic.requestLogIsError({ status: '500' }), false, '状态是数值契约, 字符串不猜测')
+})
+
+test('请求日志: 仅错误开关与搜索框组合过滤, 关闭时保持原数组', () => {
+  const logic = loadLogic(undefined)
+  const items = [
+    { tunnel: 'app', method: 'GET', path: '/p/app/a', status: 200 },
+    { tunnel: 'web', method: 'POST', path: '/p/web/b', status: 502, error: 'ECONNREFUSED' },
+    { tunnel: 'jup', method: 'GET', kind: 'ws', path: '/api/kernels/abc/channels', status: 101 },
+    { tunnel: 'abort', method: 'GET', path: '/p/abort/x', status: 0 },
+  ]
+  assert.equal(logic.filterRequestLogs(items, '', { onlyErrors: false }), items)
+  assert.equal(logic.filterRequestLogs(items, ''), items, '缺省 options 与旧签名等价')
+  assert.deepEqual(logic.filterRequestLogs(items, '', { onlyErrors: true }).map((item) => item.tunnel), ['web', 'abort'])
+  assert.deepEqual(logic.filterRequestLogs(items, 'web', { onlyErrors: true }).map((item) => item.tunnel), ['web'])
+  assert.deepEqual(logic.filterRequestLogs(items, 'app', { onlyErrors: true }), [])
+  assert.deepEqual(logic.filterRequestLogs(items, '502', { onlyErrors: true }).map((item) => item.tunnel), ['web'])
+})
+
+test('请求日志: 字节按 B/KB/MB 收敛, 非法值给占位', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.requestLogBytesText(0), '0B')
+  assert.equal(logic.requestLogBytesText(512), '512B')
+  assert.equal(logic.requestLogBytesText(2048), '2.0KB')
+  assert.equal(logic.requestLogBytesText(1536), '1.5KB')
+  assert.equal(logic.requestLogBytesText(3 * 1024 * 1024), '3.0MB')
+  assert.equal(logic.requestLogBytesText(-1), '—')
+  assert.equal(logic.requestLogBytesText(undefined), '—')
+})
+
+test('请求日志: 详情字段顺序固定, 含错误行且缺失值给占位', () => {
+  const logic = loadLogic(undefined)
+  assert.deepEqual(logic.requestLogDetailRows({ targetPort: 8090, client: '127.0.0.1', ms: 12, durationMs: 1543, bytes: 2048 }), [
+    { label: '目标端口', value: '8090' },
+    { label: '客户端', value: '127.0.0.1' },
+    { label: '响应头耗时', value: '12ms' },
+    { label: '总耗时', value: '1.5s' },
+    { label: '响应字节', value: '2.0KB' },
+  ])
+  assert.deepEqual(logic.requestLogDetailRows({ targetPort: 8090, client: '', ms: 0, durationMs: 0, bytes: 0, error: 'ECONNREFUSED' }).at(-1), { label: '错误', value: 'ECONNREFUSED' })
+  assert.deepEqual(logic.requestLogDetailRows({}), [
+    { label: '目标端口', value: '—' },
+    { label: '客户端', value: '—' },
+    { label: '响应头耗时', value: '—' },
+    { label: '总耗时', value: '—' },
+    { label: '响应字节', value: '—' },
+  ], '列表条目没有 durationMs 时显示占位而不是 0')
+  assert.equal(logic.requestLogDetailRows(undefined).length, 5)
+})
+
+test('请求日志: 头部按名称排序逐条给出 名称: 值, 空表与空白值跳过', () => {
+  const logic = loadLogic(undefined)
+  assert.deepEqual(logic.requestLogHeaderRows({ host: 'dsh.example.com', 'content-type': 'text/html', 'x-empty': '' }), [
+    { label: 'content-type', value: 'text/html' },
+    { label: 'host', value: 'dsh.example.com' },
+  ])
+  assert.deepEqual(logic.requestLogHeaderRows(undefined), [])
+  assert.deepEqual(logic.requestLogHeaderRows({}), [])
+  assert.deepEqual(logic.requestLogHeaderRows('nope'), [], '非对象按空表处理')
+})
+
+test('请求日志: 空态区分容量关闭 / 尚无请求 / 无匹配', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.requestLogEmptyText(0, false), '请求日志已关闭(requestLogLimit=0)。')
+  assert.equal(logic.requestLogEmptyText(500, false), '还没有请求经过隧道。日志最多保留 500 条。')
+  assert.equal(logic.requestLogEmptyText(null, false), '还没有请求经过隧道。')
+  assert.equal(logic.requestLogEmptyText(500, true), '没有匹配的日志。')
+  assert.equal(logic.requestLogEmptyText(0, true), '没有匹配的日志。', '有过滤条件时优先报无匹配')
+})
+
+test('请求日志输出设置: 控制台与落盘取值带回退默认', () => {
+  const logic = loadLogic(undefined)
+  assert.deepEqual(logic.REQUEST_LOG_CONSOLE_OPTIONS, [
+    { value: 'off', label: '关闭' },
+    { value: 'error', label: '仅错误' },
+    { value: 'all', label: '全部' },
+  ])
+  for (const ui of [undefined, null, {}, { requestLogConsole: 'bogus' }, { requestLogConsole: null }]) {
+    assert.equal(logic.requestLogConsoleOf(ui), 'error', JSON.stringify(ui))
+  }
+  for (const mode of ['off', 'error', 'all']) assert.equal(logic.requestLogConsoleOf({ requestLogConsole: mode }), mode)
+  for (const ui of [undefined, null, {}, { requestLogFile: 'true' }, { requestLogFile: 1 }]) {
+    assert.equal(logic.requestLogFileOf(ui), false, JSON.stringify(ui))
+  }
+  assert.equal(logic.requestLogFileOf({ requestLogFile: true }), true)
+  assert.equal(logic.DEFAULT_REQUEST_LOG_CONSOLE, 'error')
+})
+
+test('请求日志: 设置说明文案覆盖终端语义与落盘形态', () => {
+  const logic = loadLogic(undefined)
+  assert.match(logic.REQUEST_LOG_CONSOLE_HINT, /写入宿主终端, 错误与中断始终记录在 error 档/)
+  assert.match(logic.REQUEST_LOG_FILE_HINT, /dataDir\/requests\.log, 2MiB 轮转, 不含请求头/)
 })
 
 test('行内快捷停启: 标签给下一步动作, 补丁只写目标启用状态', () => {

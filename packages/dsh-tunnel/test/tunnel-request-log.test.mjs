@@ -5,7 +5,10 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
+import { LOG_FILE_NAME } from '../src/request-log-sink.mjs'
 import { FakeHost, FUNCTION_FALLBACK, startTarget } from './support/fake-host.mjs'
 import { applyPlugin, createSettingsService, open, toolOf } from './support/plugin.mjs'
 
@@ -30,6 +33,7 @@ function request(host, path, options = {}) {
       resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() })
     })
     req.on('error', reject)
+    if (options.body !== undefined) req.write(options.body)
     req.end()
   })
 }
@@ -67,7 +71,16 @@ test.after(async () => {
   for (const dispose of cleanup.reverse()) await dispose()
 })
 
-const logsOf = (plugin, args = {}) => toolOf(plugin, 'tunnel_logs').execute(args)
+const logsOf = (plugin, { name, limit, status, minMs, sinceMinutes, detail } = {}) => {
+  const params = new URLSearchParams()
+  if (status !== undefined) params.set('status', status)
+  if (minMs !== undefined) params.set('minMs', String(minMs))
+  if (sinceMinutes !== undefined) params.set('sinceMinutes', String(sinceMinutes))
+  if (detail === true) params.set('detail', '1')
+  const query = params.toString()
+  const args = Object.fromEntries(Object.entries({ action: 'logs', name, limit, query: query === '' ? undefined : query }).filter(([, value]) => value !== undefined))
+  return toolOf(plugin, 'tunnel').execute(args)
+}
 
 async function firstLog(plugin) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -350,4 +363,109 @@ test('Given 已有日志 When GET /api/tunnel/logs Then 返回条目与容量, �
   const filtered = JSON.parse((await request(host, '/api/tunnel/logs?name=app&limit=1')).body)
   assert.equal(filtered.items.length, 1)
   assert.equal(JSON.parse((await request(host, '/api/tunnel/logs?name=none')).body).items.length, 0)
+})
+
+test('Given 非法 status When 查询 Then REST 400 且工具调用报错, 不静默回退 all', async () => {
+  const { host, plugin } = await scenario()
+  cleanup.push(() => plugin.dispose(), () => host.dispose())
+  const rest = await request(host, '/api/tunnel/logs?status=loud')
+  assert.equal(rest.status, 400)
+  assert.match(JSON.parse(rest.body).error, /status 须为/)
+  await assert.rejects(() => toolOf(plugin, 'tunnel').execute({ action: 'logs', query: 'status=loud' }), /status 须为/)
+})
+
+test('Given 一次转发 When 查询日志 Then 条目带目标端口/客户端/字节/总耗时, 列表不带头部', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('hello') })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  cleanup.push(() => plugin.dispose(), () => host.dispose())
+  await open(plugin, { name: 'app', targetPort: target.port })
+  await request(host, '/p/app/a', { headers: { 'user-agent': 'probe-agent' } })
+  const [entry] = (await logsOf(plugin)).items
+  assert.equal(entry.targetPort, target.port)
+  assert.equal(entry.client, '127.0.0.1')
+  assert.ok(entry.durationMs >= entry.ms, '总耗时不小于首字节耗时')
+  assert.equal(entry.bytes, 5)
+  assert.equal('reqHeaders' in entry, false, '列表默认不带头部')
+  const detail = (await logsOf(plugin, { detail: true })).items[0]
+  assert.equal(detail.reqHeaders['user-agent'], 'probe-agent')
+  assert.equal(detail.resHeaders['content-type'], 'text/plain')
+})
+
+test('Given 混合状态与慢请求 When 按 status/minMs 过滤 Then 摘要与条目同步收敛', async () => {
+  const target = await startTarget((req, res) => {
+    if (req.url.endsWith('/missing')) { res.writeHead(404); res.end('no'); return }
+    res.writeHead(200); res.end('ok')
+  })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  cleanup.push(() => plugin.dispose(), () => host.dispose())
+  await open(plugin, { name: 'app', targetPort: target.port })
+  await request(host, '/p/app/ok')
+  await request(host, '/p/app/missing')
+  const errors = await logsOf(plugin, { status: 'errors' })
+  assert.equal(errors.items.length, 1)
+  assert.equal(errors.items[0].status, 404)
+  assert.equal(errors.summary.errors, 1)
+  assert.equal(errors.summary.total, 1)
+  const slow = await logsOf(plugin, { minMs: 60 * 1000 })
+  assert.deepEqual(slow.items, [])
+  assert.equal(slow.summary.total, 0)
+  const all = await logsOf(plugin)
+  assert.equal(all.summary.total, 2)
+  assert.equal(all.summary.byTunnel[0].name, 'app')
+})
+
+test('Given 已有日志 When 单条详情与清空 Then 详情带头部, 清空后条目归零', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario()
+  cleanup.push(() => plugin.dispose(), () => host.dispose())
+  await open(plugin, { name: 'app', targetPort: target.port })
+  await request(host, '/p/app/x')
+  const { id } = (await logsOf(plugin)).items[0]
+  const detail = JSON.parse((await request(host, '/api/tunnel/logs/' + id)).body)
+  assert.equal(detail.ok, true)
+  assert.equal(detail.item.id, id)
+  assert.ok(detail.item.reqHeaders.host)
+  const missing = await request(host, '/api/tunnel/logs/99999')
+  assert.equal(missing.status, 400)
+  assert.match(JSON.parse(missing.body).error, /日志不存在/)
+  const cleared = await request(host, '/api/tunnel/logs/clear', { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } })
+  assert.equal(cleared.status, 200, cleared.body)
+  assert.equal(JSON.parse(cleared.body).cleared, 1)
+  assert.deepEqual((await logsOf(plugin)).items, [])
+})
+
+test('Given requestLogFile 开启 When 请求完成 Then 追加 JSONL 落盘', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { host, plugin } = await scenario({ requestLogFile: true })
+  cleanup.push(() => plugin.dispose(), () => host.dispose())
+  await open(plugin, { name: 'app', targetPort: target.port })
+  await request(host, '/p/app/file')
+  const lines = readFileSync(join(plugin.dataDir, LOG_FILE_NAME), 'utf8').trim().split('\n')
+  assert.equal(lines.length, 1)
+  const row = JSON.parse(lines[0])
+  assert.equal(row.tunnel, 'app')
+  assert.equal(row.path, '/p/app/file')
+  assert.equal(row.status, 200)
+})
+
+test('Given requestLogConsole=all When 请求完成 Then 输出结构化日志行', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(201); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const infoLines = []
+  const originalInfo = console.info
+  console.info = (...args) => infoLines.push(args.join(' '))
+  try {
+    const { host, plugin } = await scenario({ requestLogConsole: 'all' })
+    cleanup.push(() => plugin.dispose(), () => host.dispose())
+    await open(plugin, { name: 'app', targetPort: target.port })
+    await request(host, '/p/app/log')
+  } finally {
+    console.info = originalInfo
+  }
+  assert.equal(infoLines.length, 1)
+  assert.match(infoLines[0], /^dsh-tunnel: 201 GET app \/p\/app\/log \d+ms 2B client=127\.0\.0\.1 target=\d+$/)
 })

@@ -20,7 +20,8 @@ import { setupCommonTools, createChangeNotifier } from '@mzzsfy/dsh-common-tools
 import { createApi, MESSAGES, ROUTE_PREFIX as API_PREFIX } from './api.mjs'
 import { probeTcpPort, scanListeningPorts } from './discovery.mjs'
 import { createIdleStop, DEFAULT_IDLE_STOP_MINUTES, IDLE_STOP_MAX, IDLE_STOP_MIN } from './idle-stop.mjs'
-import { createRequestLog, DEFAULT_REQUEST_LOG_LIMIT, REQUEST_LOG_KIND_HTTP, REQUEST_LOG_KIND_WS, REQUEST_LOG_LIMIT_MAX, REQUEST_LOG_LIMIT_MIN, REQUEST_LOG_QUERY_MAX } from './request-log.mjs'
+import { createRequestLog, DEFAULT_REQUEST_LOG_LIMIT, isRequestLogStatusFilter, pickRequestHeaders, pickResponseHeaders, REQUEST_LOG_KIND_HTTP, REQUEST_LOG_KIND_WS, REQUEST_LOG_LIMIT_MAX, REQUEST_LOG_LIMIT_MIN, REQUEST_LOG_QUERY_MAX, REQUEST_LOG_STATUS_FILTERS, summarize } from './request-log.mjs'
+import { createRequestLogSinks, DEFAULT_REQUEST_LOG_CONSOLE, REQUEST_LOG_CONSOLE_MODES } from './request-log-sink.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
 export const name = 'dsh-tunnel'
@@ -49,6 +50,12 @@ const SETTINGS_NS = 'tunnel'
 const SETTINGS_UNAVAILABLE = '设置服务不可用'
 const HEALTH_CACHE_TTL_MS = 3_000
 
+// 工具入口: 单一工具名 + action 枚举, 与 shared-terminal 的 terminal 工具同构
+const TOOL_NAME = 'tunnel'
+const TOOL_ACTIONS = ['open', 'list', 'ports', 'close', 'logs']
+const TOOL_PORTS_LIMIT_DEFAULT = 20
+const TOOL_PORTS_LIMIT_MAX = 50
+
 // 监听层安装标记: 只装一次, 代际切换靠载体重定向, 旧包装退化为纯穿透
 const LISTENER_PROP = 'dshTunnelListener'
 // 分发载体: 包装器调用期动态读取, 插件重载后旧包装器自动路由到新代
@@ -60,6 +67,33 @@ const LOG_PROP = 'dshTunnelLog'
 const TIMED_OUT_MARK = Symbol.for('dsh-tunnel.timedOut')
 
 const renderJson = (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+
+// 工具查询串: 只认日志过滤字段; 非法键与档位直接报错, 避免静默拉全量日志
+const TOOL_QUERY_KEYS = new Set(['status', 'minMs', 'sinceMinutes', 'detail'])
+function parseToolQuery(raw) {
+  if (raw === undefined || raw === null || raw === '') return {}
+  if (typeof raw !== 'string') throw new Error('query 须为 URL 查询串, 如 status=errors&minMs=200')
+  const params = new URLSearchParams(raw)
+  for (const key of params.keys()) {
+    if (!TOOL_QUERY_KEYS.has(key)) throw new Error(`query 不支持字段: ${key}`)
+  }
+  const status = params.get('status')
+  if (status !== null && !isRequestLogStatusFilter(status)) {
+    throw new Error(`status 须为 ${REQUEST_LOG_STATUS_FILTERS.join('/')}`)
+  }
+  const numberParam = (key) => {
+    const value = params.get(key)
+    if (value === null) return undefined
+    const number = Number(value)
+    return Number.isFinite(number) ? number : undefined
+  }
+  return {
+    status: status ?? undefined,
+    minMs: numberParam('minMs'),
+    sinceMinutes: numberParam('sinceMinutes'),
+    detail: ['1', 'true'].includes(params.get('detail')),
+  }
+}
 
 // 逐跳头不透传: 连接管理由两端的 node http 栈各自负责
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate'])
@@ -77,9 +111,13 @@ const TIMEOUT_MAX_MS = 60 * 1000
 const timeoutField = () => z.number().step(1).min(TIMEOUT_MIN_MS).max(TIMEOUT_MAX_MS).default(DEFAULT_CONNECT_TIMEOUT)
   .description('等待目标响应头的超时, 头到即解除(SSE 等长流不受影响)')
 const aiToolsField = () => z.boolean().default(true)
-  .description('允许 ai 调用隧道工具(tunnel_open/list/ports/close/logs), 关闭即向 ai 注销; 设置页与 REST 管理不受影响')
+  .description('允许 ai 调用隧道工具(tunnel), 关闭即向 ai 注销; 设置页与 REST 管理不受影响')
 const requestLogLimitField = () => z.number().step(1).min(REQUEST_LOG_LIMIT_MIN).max(REQUEST_LOG_LIMIT_MAX).default(DEFAULT_REQUEST_LOG_LIMIT)
-  .description('内存中滚动保留的最近请求条数, 0 关闭; 不落盘, 插件停用即清空')
+  .description('内存中滚动保留的最近请求条数, 0 关闭; 需要长期留档时另开 requestLogFile 落盘')
+const requestLogConsoleField = () => z.union(REQUEST_LOG_CONSOLE_MODES.map((mode) => z.const(mode))).default(DEFAULT_REQUEST_LOG_CONSOLE)
+  .description('请求日志同时输出到宿主控制台: error(仅错误与中断)/all(全部)/off; 设置页与 ai 查询不受影响')
+const requestLogFileField = () => z.boolean().default(false)
+  .description('请求日志按 JSONL 追加到 dataDir/requests.log(2MiB 轮转 1 份, 不含请求头); 默认关闭')
 const idleStopMinutesField = () => z.number().step(1).min(IDLE_STOP_MIN).max(IDLE_STOP_MAX).default(DEFAULT_IDLE_STOP_MINUTES)
   .description('隧道连续该分钟数没有请求即自动停用, 0 关闭; 停用会断开已有连接, 保留配置, 重新启用即恢复')
 
@@ -93,6 +131,8 @@ export const Config = z.object({
     .description('隧道表持久化目录'),
   aiTools: volatileField(aiToolsField()),
   requestLogLimit: volatileField(requestLogLimitField()),
+  requestLogConsole: volatileField(requestLogConsoleField()),
+  requestLogFile: volatileField(requestLogFileField()),
   idleStopMinutes: volatileField(idleStopMinutesField()),
 })
 
@@ -100,6 +140,8 @@ export const SETTINGS_SCHEMA = z.object({
   connectTimeoutMs: timeoutField(),
   aiTools: aiToolsField(),
   requestLogLimit: requestLogLimitField(),
+  requestLogConsole: requestLogConsoleField(),
+  requestLogFile: requestLogFileField(),
   idleStopMinutes: idleStopMinutesField(),
 })
 
@@ -328,30 +370,51 @@ function errorTextOf(error) {
   const message = String(error?.message ?? '')
   if (message !== '') return message
   if (Array.isArray(error?.errors) && error.errors.length > 0) {
-    return error.errors.map((item) => item?.code ?? item?.message ?? String(item)).join(', ')
+    const reasons = error.errors.map((item) => item?.code ?? item?.message ?? String(item))
+    return [...new Set(reasons)].join(', ')
   }
   return String(error?.code ?? error)
 }
 
-// 一次转发只落一条日志: 响应头到达即记录, 失败或客户端提前断开再补记。
+// 一次转发只落一条日志: 响应头到达即入缓冲(GUI/ai 立即可见), 转发结束补总耗时与字节;
+// 失败或客户端提前断开先落状态再收尾。输出端(控制台/文件)在收尾时消费最终条目。
 function createLogEmitter(log, record, req, kind) {
   const startedAt = Date.now()
-  const tunnel = record?.name
-  let emitted = false
-  return (status, error) => {
-    if (emitted) return
-    emitted = true
-    log?.({
-      at: new Date(startedAt).toISOString(),
-      tunnel,
-      kind,
-      method: req.method,
-      path: req.url,
+  const base = {
+    at: new Date(startedAt).toISOString(),
+    tunnel: record?.name,
+    targetPort: record?.targetPort,
+    client: req.socket?.remoteAddress ?? '',
+    kind,
+    method: req.method,
+    path: req.url,
+    reqHeaders: pickRequestHeaders(req.headers),
+  }
+  let handle
+  let started = false
+  let finished = false
+  const start = (status, error, resHeaders) => {
+    if (started) return
+    started = true
+    handle = log?.record({
+      ...base,
       status,
       ms: Date.now() - startedAt,
+      ...(resHeaders === undefined ? {} : { resHeaders }),
       ...(error === undefined ? {} : { error }),
     })
   }
+  const finish = ({ bytes, error } = {}) => {
+    if (finished) return
+    finished = true
+    const entry = handle?.finish({
+      durationMs: Date.now() - startedAt,
+      ...(bytes === undefined ? {} : { bytes }),
+      ...(error === undefined ? {} : { error }),
+    })
+    if (entry !== undefined) log?.sink?.(entry)
+  }
+  return { start, finish }
 }
 
 function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
@@ -359,7 +422,8 @@ function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
   beginRequest(record)
   // 响应完成或客户端断开统一收尾
   res.once('close', () => endRequest(record))
-  const emitLog = createLogEmitter(log, record, req, REQUEST_LOG_KIND_HTTP)
+  const emitter = createLogEmitter(log, record, req, REQUEST_LOG_KIND_HTTP)
+  let responseBytes = 0
   const proxyReq = http.request({
     host: 'localhost',
     port: record.targetPort,
@@ -378,7 +442,7 @@ function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
     proxyReq.destroy()
   })
   proxyReq.on('response', (proxyRes) => {
-    emitLog(proxyRes.statusCode)
+    emitter.start(proxyRes.statusCode, undefined, pickResponseHeaders(proxyRes.headers))
     noteProxyStatus(record, proxyRes.statusCode)
     // 仅路径模式改写 Location: 子域名根部署下同源根绝对路径本就正确
     if (record.entry === ENTRY_PATH) rewriteLocation(proxyRes, PATH_PREFIX + record.name)
@@ -388,6 +452,7 @@ function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
       if (!HOP_BY_HOP.has(key) && !connectionTokens.has(key)) headers[key] = value
     }
     res.writeHead(proxyRes.statusCode, headers)
+    proxyRes.on('data', (chunk) => { responseBytes += chunk.length })
     proxyRes.pipe(res)
     // 上游响应中断即终止下游: aborted 覆盖请求体阶段中断, error 覆盖响应期套接字错误
     proxyRes.on('aborted', () => res.destroy())
@@ -399,14 +464,17 @@ function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
     if (res.headersSent) return res.destroy()
     const status = socketTimedOut(proxyReq) ? STATUS_GATEWAY_TIMEOUT : STATUS_BAD_GATEWAY
     const reason = errorTextOf(error)
-    emitLog(status, reason)
+    emitter.start(status, reason)
+    emitter.finish()
     noteProxyStatus(record, status, reason)
     respondProxyError(req, res, record, status, `目标不可达: ${reason}`)
   })
+  res.on('finish', () => emitter.finish({ bytes: responseBytes }))
   // 客户端在响应任意阶段断开都回收上游连接(aborted 只覆盖请求体阶段, SSE/GET 不触发)
   res.on('close', () => {
     if (res.writableEnded) return
-    emitLog(LOG_STATUS_ABORTED, '客户端断开')
+    emitter.start(LOG_STATUS_ABORTED, '客户端断开')
+    emitter.finish({ bytes: responseBytes })
     proxyReq.destroy()
   })
   req.pipe(proxyReq)
@@ -426,7 +494,7 @@ function markTimedOut(proxyReq) {
 // 任一侧关闭即双向回收(否则正常关闭会留下目标侧悬挂连接)
 function forwardUpgrade(req, socket, head, { record, url, timeoutMs, proto, log }) {
   touchStats(record)
-  const emitLog = createLogEmitter(log, record, req, REQUEST_LOG_KIND_WS)
+  const emitter = createLogEmitter(log, record, req, REQUEST_LOG_KIND_WS)
   const headerLines = Object.entries(forwardedHeaders(req, proto, { upgrade: true }))
     .map(([key, value]) => `${key}: ${value}`)
     .join('\r\n')
@@ -438,7 +506,8 @@ function forwardUpgrade(req, socket, head, { record, url, timeoutMs, proto, log 
   }
   let established = false
   upstream.setTimeout(timeoutMs, () => {
-    emitLog(STATUS_GATEWAY_TIMEOUT, '目标响应超时')
+    emitter.start(STATUS_GATEWAY_TIMEOUT, '目标响应超时')
+    emitter.finish()
     destroyAll()
   })
   // 目标首字节(握手响应)到达即解除空闲计时, 建立后的长连接不受连接超时误杀
@@ -446,12 +515,13 @@ function forwardUpgrade(req, socket, head, { record, url, timeoutMs, proto, log 
     established = true
     upstream.setTimeout(0)
     const status = upgradeStatusOf(chunk)
-    emitLog(status)
+    emitter.start(status, undefined)
     noteProxyStatus(record, status)
   })
   upstream.on('error', (error) => {
     const reason = errorTextOf(error)
-    emitLog(STATUS_BAD_GATEWAY, reason)
+    emitter.start(STATUS_BAD_GATEWAY, reason)
+    emitter.finish()
     noteProxyStatus(record, STATUS_BAD_GATEWAY, reason)
     // 握手前失败回一个明确的 502, 比让客户端只看到连接被重置可诊断
     if (!established && socket.writable) {
@@ -462,12 +532,14 @@ function forwardUpgrade(req, socket, head, { record, url, timeoutMs, proto, log 
     destroyAll()
   })
   upstream.on('close', () => {
-    if (!established) emitLog(STATUS_BAD_GATEWAY, '目标连接关闭')
+    if (!established) emitter.start(STATUS_BAD_GATEWAY, '目标连接关闭')
+    emitter.finish()
     destroyAll()
   })
   socket.on('error', destroyAll)
   socket.on('close', () => {
-    if (!established) emitLog(LOG_STATUS_ABORTED, '客户端断开')
+    if (!established) emitter.start(LOG_STATUS_ABORTED, '客户端断开')
+    emitter.finish()
     destroyAll()
   })
   upstream.on('connect', () => {
@@ -637,10 +709,23 @@ export function apply(ctx, config) {
   // 可变绑定: 偏好改动经 legacy watch / 0.1.7+ volatile-update 回写
   let connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT
   let requestLogLimit = DEFAULT_REQUEST_LOG_LIMIT
+  let requestLogConsole = DEFAULT_REQUEST_LOG_CONSOLE
+  let requestLogFile = false
   let idleStopMinutes = DEFAULT_IDLE_STOP_MINUTES
   const dataDir = config.dataDir
   const requestLog = createRequestLog(() => requestLogLimit)
-  const logRequest = (entry) => requestLog.record(entry)
+  const logSinks = createRequestLogSinks({
+    dataDir,
+    readConsole: () => requestLogConsole,
+    readFile: () => requestLogFile,
+    warn: (line) => console.warn(`${WARN_TAG}${line}`),
+    tag: WARN_TAG,
+  })
+  // 监听层经该载体记录并输出: 旧代 wrapper 调用期读取, 重载后跟当前代
+  const logger = {
+    record: (entry) => requestLog.record(entry),
+    sink: (entry) => logSinks.emit(entry),
+  }
 
   const settingsRef = { current: null }
   const unwrapRef = (value) => (typeof value?.get === 'function' ? value.get() : value)
@@ -672,6 +757,9 @@ export function apply(ctx, config) {
       requestLogLimit = logLimit
       requestLog.trim()
     }
+    const consoleMode = readPref('requestLogConsole')
+    requestLogConsole = REQUEST_LOG_CONSOLE_MODES.includes(consoleMode) ? consoleMode : DEFAULT_REQUEST_LOG_CONSOLE
+    requestLogFile = readPref('requestLogFile') === true
     // 阈值非法(配置被改坏/旧形态)回退默认而不是 0: 关闭必须是显式选择
     const idleMinutes = readPref('idleStopMinutes')
     idleStopMinutes = typeof idleMinutes === 'number' && Number.isInteger(idleMinutes)
@@ -703,7 +791,7 @@ export function apply(ctx, config) {
         url: targetPathOf(req.url, PATH_PREFIX + record.name),
         timeoutMs: connectTimeoutMs,
         proto: protocolOf(webServer),
-        log: logRequest,
+        log: logger,
       }),
     })
   }
@@ -889,9 +977,30 @@ export function apply(ctx, config) {
       return { ok: true, tunnels: list.map((row, index) => rowView(row, healths[index])) }
     },
     logs(args = {}) {
+      const requested = args?.status
+      if (requested !== undefined && requested !== null && !isRequestLogStatusFilter(requested)) {
+        throw new Error(`status 须为 ${REQUEST_LOG_STATUS_FILTERS.join('/')}`)
+      }
       const name = typeof args?.name === 'string' && args.name.trim() !== '' ? args.name.trim() : undefined
       const limit = Number.isInteger(args?.limit) && args.limit > 0 ? Math.min(REQUEST_LOG_QUERY_MAX, args.limit) : undefined
-      return { ok: true, items: requestLog.list({ name, limit }), limit: requestLogLimit }
+      const status = requested ?? undefined
+      const minMs = Number.isInteger(args?.minMs) && args.minMs > 0 ? args.minMs : undefined
+      const sinceMinutes = Number.isFinite(args?.sinceMinutes) && args.sinceMinutes > 0 ? args.sinceMinutes : undefined
+      const sinceMs = sinceMinutes === undefined ? undefined : sinceMinutes * 60 * 1000
+      const detail = args?.detail === true
+      // 摘要基于过滤后的全部命中(不受单次返回上限截断), 明细再按 limit 分页
+      const filtered = requestLog.list({ name, status, minMs, sinceMs })
+      const items = requestLog.list({ name, status, minMs, sinceMs, limit, detail })
+      return { ok: true, limit: requestLogLimit, total: filtered.length, returned: items.length, items, summary: summarize(filtered) }
+    },
+    logDetail(args = {}) {
+      const id = Number(args?.id)
+      if (!Number.isInteger(id) || id <= 0) return { ok: false, error: 'id 须为正整数' }
+      const item = requestLog.get(id, { detail: true })
+      return item === undefined ? { ok: false, error: '日志不存在' } : { ok: true, item }
+    },
+    clearLogs() {
+      return { ok: true, cleared: requestLog.clear() }
     },
     async update(args) {
       const currentName = args?.name
@@ -1062,7 +1171,7 @@ export function apply(ctx, config) {
   const timeoutOf = () => connectTimeoutMs
   webServer[DISPATCH_PROP] = dispatch
   webServer[TIMEOUT_PROP] = timeoutOf
-  webServer[LOG_PROP] = logRequest
+  webServer[LOG_PROP] = logger
   installListener(webServer, server)
 
   // 激活恢复: 先入行表再激活, 激活失败的行留在磁盘待下次重试(不得被后续 persist 抹掉)
@@ -1109,132 +1218,56 @@ export function apply(ctx, config) {
   })
   ctx.effect(() => () => idleStop.dispose(), '空闲自动停用')
 
+  // 端口工具的单次返回上限: 与 GUI 的 50 条口径一致
+  const runPorts = async (args) => {
+    const limit = Number.isInteger(args?.limit) ? Math.min(TOOL_PORTS_LIMIT_MAX, Math.max(1, args.limit)) : TOOL_PORTS_LIMIT_DEFAULT
+    const result = await api.listPorts(args ?? {})
+    if (result.supported !== true) return { ...result, items: [], truncated: false }
+    return { ...result, items: result.items.slice(0, limit), truncated: result.items.length > limit }
+  }
+  // 统一入口: 顶层固定 action/name/port/limit/query/options 六个参数;
+  // 查询条件按 URL 查询串表达(logs), 动作开关收进 options
+  const toolRunners = {
+    open: ({ name, port, options }) => api.open({ name, targetPort: port, entry: options.entry }),
+    list: ({ options }) => api.list({ probe: options.refresh === true }),
+    ports: ({ limit, options }) => runPorts({ all: options.refresh === true, refresh: options.refresh === true, limit }),
+    close: ({ name }) => api.close({ name }),
+    logs: ({ name, limit, query }) => api.logs({ name, limit, ...parseToolQuery(query) }),
+  }
   const tools = [
     defineTool({
-      name: 'tunnel_open',
-      description: '打开穿透隧道, 把本机 targetPort 反向代理到 dsh 入口。name 可省略, 自动生成 app-<port>。entry=subdomain(有多个域名映射到 dsh 时首选): 子域名首标签命中隧道名即全路径全协议透传, 应用按根路径正常启动, 任意 WebSocket 路径可用, 访问地址 <name>.<你的域名>; 本机浏览器可用 <name>.localhost:<port>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath), 由你以正确 base 参数启动目标应用; WebSocket 任意路径同样可用, 无需声明。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。隧道默认在 idleStopMinutes 分钟(默认 10, 0 关闭)无任何请求后自动停用, 需要时重新 open 即恢复。',
+      name: TOOL_NAME,
+      description: [
+        '穿透隧道管理入口, 按 action 分发: open/list/ports/close/logs。',
+        '参数固定为 action/name/port/limit/query/options; 查询条件用 URL 查询串放 query, 动作开关放 options, 用不到就省略。',
+        'open: 把本机 port 反向代理到 dsh 入口。name 可省略, 自动生成 app-<port>。options.entry=subdomain(有泛解析域名时首选): <name>.<域名> 全路径全协议透传, 应用按根路径启动, 任意 WebSocket 路径可用; 本机浏览器可用 <name>.localhost:<端口>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath)。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。隧道空闲若干分钟无请求会自动停用, 重新 open 即恢复。',
+        'list: 列出隧道(名称/入口/地址/目标端口/启用状态/最近访问/运行期统计)。options.refresh=true 对活动隧道做一次 TCP 探活。enabled=false 且带 autoStoppedAt 表示因空闲被自动停用。',
+        'ports: 列出本机监听端口, 用于挑选 port。limit 限制返回条数; options.refresh=true 绕过发现缓存并含非候选监听。',
+        'close: 关闭隧道并删除持久化条目; 幂等, 不存在的名同样返回成功。',
+        'logs: 查请求日志(内存环形, 默认保留最近 500 条, 0 关闭)。返回 summary(按隧道聚合、状态分布、高频错误、总耗时)与 items(新到旧); query 支持 status=all/errors/server/client/aborted、minMs=总耗时下限、sinceMinutes=时间窗、detail=1 带请求/响应头, 例如 status=errors&minMs=200&detail=1; limit 限制返回条数。只在排障需要时读, 不要把全量日志倒进上下文。',
+      ].join('\n'),
       parameters: {
-        name: { type: 'string', description: '可选隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; 省略则自动命名' },
-        targetPort: { type: 'number', required: true, description: '目标本地端口 1..65535' },
-        entry: { type: 'string', description: "'path'(默认, /p/<name> 子路径)或 'subdomain'(<name>.* 全路径透传)" },
-      },
-      output: {
-        schema: {
+        action: { type: 'string', required: true, enum: TOOL_ACTIONS, description: '操作: open/list/ports/close/logs' },
+        name: { type: 'string', description: '隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; open 可省略(自动命名), close 必填' },
+        port: { type: 'number', description: 'open 必填: 目标本地端口 1..65535' },
+        limit: { type: 'number', description: `ports/logs: 返回条数上限(ports 默认 ${TOOL_PORTS_LIMIT_DEFAULT}, logs 默认取全部容量)` },
+        query: { type: 'string', description: 'logs: URL 查询串过滤, 支持 status/minMs/sinceMinutes/detail, 如 status=errors&minMs=200&detail=1' },
+        options: {
           type: 'object',
           additionalProperties: true,
+          description: '动作开关, 全部可选',
           properties: {
-            ok: { type: 'boolean', required: true },
-            name: { type: 'string' },
-            entry: { type: 'string' },
-            path: { type: 'string' },
-            host: { type: 'string' },
-            port: { type: 'number' },
-            enabled: { type: 'boolean' },
-            url: { type: 'string' },
-            lanUrl: { type: 'string' },
-            idleStopMinutes: { type: 'number', description: '空闲自动停用阈值(分钟), 0 表示关闭' },
-            error: { type: 'string' },
+            entry: { type: 'string', description: 'open: path(默认)或 subdomain' },
+            refresh: { type: 'boolean', description: 'list/ports: 实时刷新(list 探活, ports 全量重扫)' },
           },
         },
-        render: renderJson,
-      },
-      async execute(args) {
-        return api.open(args ?? {})
-      },
-    }),
-    defineTool({
-      name: 'tunnel_list',
-      description: '列出当前隧道(名称/入口形态/访问地址/目标端口/启用状态/最近访问时间/运行期统计)。默认不探测目标; probe=true 时对每条活动隧道做一次 TCP 探活并返回 online/offline。enabled=false 且带 autoStoppedAt 表示该隧道因空闲被自动停用, 重新 open 同名隧道即恢复。',
-      parameters: {
-        probe: { type: 'boolean', description: '是否探测目标端口; 默认 false' },
       },
       output: {
-        schema: {
-          type: 'object',
-          additionalProperties: true,
-          properties: {
-            ok: { type: 'boolean', required: true },
-            tunnels: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          },
-        },
+        schema: { type: 'object', additionalProperties: true, properties: {} },
         render: renderJson,
       },
-      async execute(args) {
-        return api.list(args ?? {})
-      },
-    }),
-    defineTool({
-      name: 'tunnel_logs',
-      description: '查看穿透隧道的请求日志(内存环形缓冲, 本次运行最多保留 requestLogLimit 条, 插件停用即清空)。返回最近请求的时间/隧道/方法/路径/状态码/耗时与错误; name 可选按隧道名过滤, limit 可选限制返回条数。',
-      parameters: {
-        name: { type: 'string', description: '可选隧道名, 只返回该隧道的日志' },
-        limit: { type: 'number', description: '最多返回条数 1..2000, 省略返回当前缓冲' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: true,
-          properties: {
-            ok: { type: 'boolean', required: true },
-            items: { type: 'array', items: { type: 'object', additionalProperties: true } },
-            limit: { type: 'number', description: '当前容量上限' },
-          },
-        },
-        render: renderJson,
-      },
-      async execute(args) {
-        return api.logs(args ?? {})
-      },
-    }),
-    defineTool({
-      name: 'tunnel_ports',
-      description: '列出本机正在监听、可能适合开放为隧道的端口(端口/绑定地址/进程/是否候选/已使用的隧道名)。默认只返回开发候选; all=true 返回全部非系统监听。',
-      parameters: {
-        all: { type: 'boolean', description: '是否包含非候选的普通监听; 默认 false' },
-        refresh: { type: 'boolean', description: '绕过发现缓存重新扫描' },
-        limit: { type: 'number', description: '最多返回条数 1..50, 默认 20' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: true,
-          properties: {
-            ok: { type: 'boolean' },
-            supported: { type: 'boolean' },
-            reason: { type: 'string' },
-            scannedAt: { type: 'string' },
-            items: { type: 'array', items: { type: 'object', additionalProperties: true } },
-            truncated: { type: 'boolean' },
-          },
-        },
-        render: renderJson,
-      },
-      async execute(args) {
-        const limit = Number.isInteger(args?.limit) ? Math.min(50, Math.max(1, args.limit)) : 20
-        const result = await api.listPorts(args ?? {})
-        if (result.supported !== true) return { ...result, items: [], truncated: false }
-        return { ...result, items: result.items.slice(0, limit), truncated: result.items.length > limit }
-      },
-    }),
-    defineTool({
-      name: 'tunnel_close',
-      description: '关闭穿透隧道并删除持久化条目; 幂等, 不存在的名同样返回成功。',
-      parameters: {
-        name: { type: 'string', required: true, description: '要关闭的隧道名' },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: true,
-          properties: {
-            ok: { type: 'boolean', required: true },
-            removed: { type: 'boolean' },
-          },
-        },
-        render: renderJson,
-      },
-      async execute(args) {
-        return api.close(args ?? {})
+      async execute({ action, name, port, limit, query, options } = {}) {
+        return toolRunners[action]({ name, port, limit, query, options: options ?? {} })
       },
     }),
   ]
@@ -1252,7 +1285,7 @@ export function apply(ctx, config) {
   })
   ctx.on('loader/volatile-update', applyPreferences)
 
-  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'idleStopMinutes']
+  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'requestLogConsole', 'requestLogFile', 'idleStopMinutes']
   const uiValidators = {
     aiTools: (value) => {
       if (typeof value !== 'boolean') throw new Error('aiTools 须为布尔')
@@ -1264,6 +1297,16 @@ export function apply(ctx, config) {
       }
       return value
     },
+    requestLogConsole: (value) => {
+      if (!REQUEST_LOG_CONSOLE_MODES.includes(value)) {
+        throw new Error(`requestLogConsole 须为 ${REQUEST_LOG_CONSOLE_MODES.join('/')}`)
+      }
+      return value
+    },
+    requestLogFile: (value) => {
+      if (typeof value !== 'boolean') throw new Error('requestLogFile 须为布尔')
+      return value
+    },
     idleStopMinutes: (value) => {
       if (!Number.isInteger(value) || value < IDLE_STOP_MIN || value > IDLE_STOP_MAX) {
         throw new Error(`idleStopMinutes 须为 ${IDLE_STOP_MIN}..${IDLE_STOP_MAX} 整数`)
@@ -1271,7 +1314,7 @@ export function apply(ctx, config) {
       return value
     },
   }
-  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, idleStopMinutes })
+  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, requestLogConsole, requestLogFile, idleStopMinutes })
   const persistPatch = async (patch) => {
     const svc = settingsRef.current
     if (svc) {
@@ -1332,7 +1375,7 @@ export function apply(ctx, config) {
     // 载体置空即纯穿透: 监听层常驻, 禁用后全体原路放行; 只清本代令牌, 不误伤新代
     if (webServer[DISPATCH_PROP] === dispatch) webServer[DISPATCH_PROP] = undefined
     if (webServer[TIMEOUT_PROP] === timeoutOf) webServer[TIMEOUT_PROP] = undefined
-    if (webServer[LOG_PROP] === logRequest) webServer[LOG_PROP] = undefined
+    if (webServer[LOG_PROP] === logger) webServer[LOG_PROP] = undefined
     // 只回收本代接入的 upgrade socket: 新代连接在它自己的集合里, 不得误杀
     for (const socket of dispatch.sockets) socket.destroy()
     dispatch.sockets.clear()

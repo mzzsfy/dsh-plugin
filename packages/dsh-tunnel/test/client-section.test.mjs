@@ -99,6 +99,147 @@ function findByText(node, text) {
   return findByText(node.props?.children, text)
 }
 
+function walk(node, visit) {
+  if (node === null || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (const child of node) walk(child, visit)
+    return
+  }
+  visit(node)
+  walk(node.props?.children, visit)
+}
+
+function findNode(tree, predicate) {
+  let hit = null
+  walk(tree, (node) => { if (hit === null && predicate(node)) hit = node })
+  return hit
+}
+
+function nodesOf(tree, predicate) {
+  const hits = []
+  walk(tree, (node) => { if (predicate(node)) hits.push(node) })
+  return hits
+}
+
+function buttonOfText(tree, text) {
+  return findNode(tree, (node) => node.type === 'button' && (node.props?.children ?? []).includes(text))
+}
+
+// 展开请求日志卡片并等待列表加载完成(列表响应先于筛选/设置行渲染)
+async function renderedLogs(harness) {
+  harness.activate()
+  harness.renderSection()
+  await tick()
+  let tree = harness.renderSection()
+  const expand = findNode(tree, (node) => node.props?.['aria-label'] === '展开请求日志')
+  assert.ok(expand, '请求日志卡片必须可展开')
+  expand.props.onClick()
+  tree = harness.renderSection()
+  await tick()
+  return harness.renderSection()
+}
+
+test('Given 请求日志展开 When 渲染 Then 筛选行有仅错误与清空, 设置行有控制台三档/落盘/单一保存', async () => {
+  const harness = createClientHarness()
+  const tree = await renderedLogs(harness)
+  const optionNodes = nodesOf(tree, (node) => node.type === 'option')
+  assert.deepEqual(optionNodes.map((node) => node.props.value), ['off', 'error', 'all'])
+  assert.deepEqual(optionNodes.map((node) => node.props.children.join('')), ['关闭', '仅错误', '全部'])
+  const select = findNode(tree, (node) => node.type === 'select')
+  assert.equal(select.props.value, 'error', 'ui 未给值时代码内默认为 error')
+  assert.equal(findNode(tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '仅错误').props.checked, false)
+  assert.equal(findNode(tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '落盘').props.checked, false)
+  const settings = findNode(tree, (node) => node.props?.className === 'tu-card__settings')
+  assert.ok(settings, '设置行独立于筛选行')
+  assert.equal(nodesOf(settings, (node) => node.type === 'button' && (node.props?.children ?? []).includes('保存')).length, 1, '三项设置只共用一个保存按钮')
+  assert.ok(buttonOfText(tree, '清空'), '必须有清空按钮')
+  assert.ok(findByText(tree, '写入宿主终端, 错误与中断始终记录在 error 档'), '控制台说明要说明终端语义')
+  assert.ok(findByText(tree, 'dataDir/requests.log, 2MiB 轮转, 不含请求头'), '落盘说明要说明文件形态')
+})
+
+test('Given 服务端已有输出设置 When 展开 Then 控制台与落盘按 ui 回填', async () => {
+  const harness = createClientHarness({ ui: { requestLogConsole: 'all', requestLogFile: true } })
+  const tree = await renderedLogs(harness)
+  assert.equal(findNode(tree, (node) => node.type === 'select').props.value, 'all')
+  assert.equal(findNode(tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '落盘').props.checked, true)
+})
+
+test('Given 日志已展开 When 点击清空 Then POST /logs/clear 带 JSON 空体并重新加载列表', async () => {
+  const harness = createClientHarness()
+  const tree = await renderedLogs(harness)
+  const before = harness.requests.filter((request) => request.url === '/api/tunnel/logs?limit=2000').length
+  await buttonOfText(tree, '清空').props.onClick()
+  await tick()
+  await tick()
+  const clears = harness.requests.filter((request) => request.url === '/api/tunnel/logs/clear')
+  assert.equal(clears.length, 1)
+  assert.equal(clears[0].method, 'POST')
+  assert.deepEqual(clears[0].body, {}, '清空必须发 JSON {} 而不是空体')
+  assert.equal(harness.requests.filter((request) => request.url === '/api/tunnel/logs?limit=2000').length, before + 1, '成功后重新加载')
+})
+
+test('Given 设置行 When 点击保存 Then 三项合并 POST /ui-settings 并重新加载', async () => {
+  const harness = createClientHarness()
+  const tree = await renderedLogs(harness)
+  const before = harness.requests.filter((request) => request.url === '/api/tunnel/logs?limit=2000').length
+  const settings = findNode(tree, (node) => node.props?.className === 'tu-card__settings')
+  const saveButton = findNode(settings, (node) => node.type === 'button' && (node.props?.children ?? []).includes('保存'))
+  assert.ok(saveButton, '设置行必须有保存按钮')
+  await saveButton.props.onClick()
+  await tick()
+  await tick()
+  const saves = harness.requests.filter((request) => request.url === '/api/tunnel/ui-settings')
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].method, 'POST')
+  assert.deepEqual(saves[0].body, { requestLogLimit: 500, requestLogConsole: 'error', requestLogFile: false }, '保留条数/控制台/落盘一次提交')
+  assert.equal(harness.requests.filter((request) => request.url === '/api/tunnel/logs?limit=2000').length, before + 1, '成功后重新加载')
+})
+
+test('Given 日志行 When 点击 Then 按 id 懒加载详情, 同条再点收起, 换条只保留一条', async () => {
+  const harness = createClientHarness()
+  harness.state.logItems = [
+    { id: 7, at: '2026-12-06T06:00:00.000Z', tunnel: 'app', targetPort: 8090, client: '127.0.0.1', kind: 'http', method: 'GET', path: '/first', status: 200, ms: 3, durationMs: 5, bytes: 10, reqHeaders: { host: 'app.localhost' }, resHeaders: { 'content-type': 'text/plain' } },
+    { id: 6, at: '2026-12-06T05:59:00.000Z', tunnel: 'app', targetPort: 8090, client: '127.0.0.1', kind: 'http', method: 'GET', path: '/second', status: 404, ms: 2, durationMs: 4, bytes: 9 },
+  ]
+  let tree = await renderedLogs(harness)
+  const rows = nodesOf(tree, (node) => node.props?.className === 'tu-log__toggle')
+  assert.equal(rows.length, 2)
+  rows[0].props.onClick()
+  await tick()
+  await tick()
+  tree = harness.renderSection()
+  assert.ok(harness.requests.some((request) => request.url === '/api/tunnel/logs/7'), '展开才请求单条详情')
+  assert.ok(findByText(tree, '8090'), '详情展示目标端口')
+  assert.ok(findByText(tree, 'app.localhost'), '详情展示请求头')
+  assert.equal(nodesOf(tree, (node) => node.props?.className === 'tu-log__detail').length, 1, '同一时刻只展开一条')
+  nodesOf(tree, (node) => node.props?.className === 'tu-log__toggle')[0].props.onClick()
+  await tick()
+  tree = harness.renderSection()
+  assert.equal(nodesOf(tree, (node) => node.props?.className === 'tu-log__detail').length, 0, '再次点击同一条收起')
+  assert.equal(harness.requests.filter((request) => request.url === '/api/tunnel/logs/7').length, 1, '收起不重复请求')
+  nodesOf(tree, (node) => node.props?.className === 'tu-log__toggle')[1].props.onClick()
+  await tick()
+  await tick()
+  assert.ok(harness.requests.some((request) => request.url === '/api/tunnel/logs/6'), '切到另一条再按 id 加载')
+})
+
+test('Given 日志行 When 检查源码 Then 行按钮带 aria-expanded, 迟到响应按 openIdRef 丢弃且不轮询', () => {
+  assert.match(clientSource, /request\('GET', '\/logs\/' \+ encodeURIComponent\(String\(id\)\)\)/)
+  assert.match(clientSource, /'aria-expanded': expanded/)
+  assert.match(clientSource, /openIdRef\.current !== id/, '换条后丢弃迟到响应')
+  assert.match(clientSource, /expanded: openId === item\.id/, '同一时刻只有展开中的那一条渲染详情')
+  assert.doesNotMatch(clientSource, /setInterval\(/, '不新增轮询')
+  assert.match(clientSource, /requestLogMsText\(item\.durationMs\)/, '列表行展示总耗时')
+})
+
+test('Given 375px 视口 When 检查样式 Then 筛选行可换行且详情长值可断行', () => {
+  assert.match(clientSource, /\.tu-card__filter\{[^}]*flex-wrap:wrap/)
+  assert.match(clientSource, /\.tu-card__settings\{[^}]*flex-wrap:wrap/)
+  assert.match(clientSource, /\.tu-log__field-value\{[^}]*overflow-wrap:anywhere/)
+  assert.match(clientSource, /\.tu-log__header\{[^}]*overflow-wrap:anywhere/)
+  assert.match(clientSource, /\.tu-input--select\{[^}]*height:28px/)
+})
+
 async function renderedSection(harness) {
   harness.activate()
   harness.renderSection()
