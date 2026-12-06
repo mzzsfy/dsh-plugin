@@ -21,6 +21,15 @@ window.__ModuleLoader__.load({
     // ---- 官方 DOM 字面量标识(快照源码核实,不随 CSS Modules 哈希化) ----
 
     const SELECTOR_SCROLL = '[data-conversation-scroll]'
+    const SELECTOR_CONVERSATION = '[data-conversation-content]'
+    const ATTR_SESSION = 'data-conversation-session'
+    const SELECTOR_SIDEBAR_CHAT = '[data-sidebar-chat]'
+
+    function mainScroll() {
+      return Array.from(document.querySelectorAll(SELECTOR_SCROLL)).find(el => !el.closest(SELECTOR_SIDEBAR_CHAT)) ?? null
+    }
+
+    const sessionOf = container => container?.closest(SELECTOR_CONVERSATION)?.getAttribute(ATTR_SESSION) ?? null
     const SELECTOR_ROW = '[data-variant="think"]'
     // 工具机行根:flowItem 全集(控制器排除思考行根);宿主每 flowItem 渲染单行
     const SELECTOR_ANY_ROW = '[data-chat-node-key]'
@@ -43,12 +52,11 @@ window.__ModuleLoader__.load({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: [ATTR_EXPANDED, ATTR_STATE, ATTR_EXPANDABLE],
+      attributeFilter: [ATTR_EXPANDED, ATTR_STATE, ATTR_EXPANDABLE, 'hidden'],
     }
-    // 哨兵只关心容器出现/替换(childList 通道已覆盖),attributes 通道只会带来
-    // 全页 aria 扩散回波(含本插件自身点击引发的),独立最小配置
-    const SENTINEL_OPTIONS = { childList: true, subtree: true }
-    const DEBOUNCE_MS = 50
+    // 同一滚动节点也可能换会话；哨兵只观察结构和会话身份。
+    const SENTINEL_OPTIONS = { childList: true, subtree: true, attributeFilter: [ATTR_SESSION] }
+    const SCAN_INTERVAL_MS = 50
     // 首扫延迟:首屏水合完成前行头点击会被宿主忽略,过早扫描会白点一次并留下
     // 假闩锁;等首屏交互就绪后再执行
     const INITIAL_SCAN_DELAY_MS = 800
@@ -483,6 +491,8 @@ window.__ModuleLoader__.load({
     let containerObserver = null
     let bodySentinel = null
     let observedContainer = null
+    let observedSession = null
+    let attachment = 0
     // 插件动作闩锁:展开记入、收起解除,语义为"自上次收起以来的插件动作",
     // 保证用户收起后再手动展开同一条能被识别为手动意图(至多一条展开契约)
     let pluginExpandedEls = new WeakSet()
@@ -496,9 +506,12 @@ window.__ModuleLoader__.load({
     let openedTurns = new Set()
     // 过程组点击重试:宿主吞掉点击后按行头同款间隔重试,期间扫描暂停行决策
     let pendingProcessClick = null
-    // 待提交的行头点击:宿主吞掉点击(重渲染/挂载瞬态)时按间隔重试,期间扫描
-    // 暂停行决策,避免把未生效点击误判成用户收起
-    let pendingClick = null
+    // 每类只等待自己的点击确认；同一次交接的收起与展开各自重试。
+    const thinkClicks = new Map()
+    const toolClicks = new Map()
+    const clicksFor = row => row.headable === undefined ? toolClicks : thinkClicks
+    let failedClicks = new WeakMap()
+    const lateToolOpens = new Set()
     // 行身份:元素稳定 uid(WeakMap 计数器),行重排/文本增长不影响标记命中
     const rowUidMap = new WeakMap()
     let rowUidSeq = 0
@@ -642,10 +655,9 @@ window.__ModuleLoader__.load({
       if (!row?.plugged || row.turn !== latestTurn || row.expanded) return
       if (manualTurns.has(String(row.turn))) return
       if (rows.filter(row => row.headable || row.expandable).at(-1) !== row) return
-      revealAncestors(row.el)
-      applyAction(container, [row], { index: 0, kind: 'expand' })
-      scheduleScan()
-      return true
+      const clicked = applyAction(container, [row], { index: 0, kind: 'expand' })
+      if (clicked !== null) scheduleScan()
+      return clicked !== null
     }
 
     // 行是否被宿主隐藏(过程组收起时整段内容置 hidden="until-found")
@@ -666,7 +678,7 @@ window.__ModuleLoader__.load({
       const buttons = container.querySelectorAll(SELECTOR_PROCESS)
       const last = buttons[buttons.length - 1]
       if (last === undefined || last.getAttribute(ATTR_EXPANDED) !== 'false') return false
-      const visible = described.filter((row) => !hasHiddenAncestor(row.el))
+      const visible = described.filter((row) => (row.headable || row.expandable) && !hasHiddenAncestor(row.el))
       if (visible.length === 0) return true
       const lastTurn = toTurnNumber(last.getAttribute(ATTR_PROCESS))
       if (lastTurn === null) return false
@@ -683,7 +695,7 @@ window.__ModuleLoader__.load({
       const turn = head.getAttribute(ATTR_PROCESS)
       if (turn === null) return
       const owner = slot
-      const container = observedContainer
+      const attachedAt = attachment
       const wasOpen = head.getAttribute(ATTR_EXPANDED) === 'true'
       const wasManual = manualTurns.has(turn)
       // 点击即按预期方向落地,不依赖 50ms 后宿主是否提交;settle 只做校正
@@ -691,7 +703,7 @@ window.__ModuleLoader__.load({
       else manualTurns.delete(turn)
       setTimeout(() => {
         // 代际与容器校验:切换会话(attach 重置 manualTurns)后旧回合号不得写入新会话
-        if (!isActive(owner) || container !== observedContainer) return
+        if (!isActive(owner) || attachedAt !== attachment || !isCurrentContainer(observedContainer)) return
         const open = head.isConnected ? head.getAttribute(ATTR_EXPANDED) === 'true' : wasOpen
         if (open === wasOpen) {
           // 点击未生效或按钮被替换:回滚到点击前意图
@@ -708,30 +720,53 @@ window.__ModuleLoader__.load({
       }, TURN_INTENT_SETTLE_MS)
     }
 
-    function onDisclosureClick(event) {
-      if (applyingAction) return
-      // 用户手动操作优先:终止未完成点击的重试链,避免把收起误判成点击未提交
-      if (pendingClick !== null) { clearTimeout(pendingClick.timer); pendingClick = null }
-      if (pendingProcessClick !== null) { clearTimeout(pendingProcessClick.timer); pendingProcessClick = null }
+    function observeDisclosureIntents(container, active) {
+      if (container === null) return
+      const method = active ? 'addEventListener' : 'removeEventListener'
+      container[method]('click', onDisclosureIntent, true)
+      container[method]('keydown', onDisclosureIntent, true)
+    }
+
+    function onDisclosureIntent(event) {
+      if (applyingAction || !isCurrentContainer(observedContainer)) return
+      const byKeyboard = event.type === 'keydown'
+      if (byKeyboard && event.key !== 'Enter' && event.key !== ' ') return
       // 最近折叠头优先:行头命中即只按行处理,不再向上找过程组头(过程组内容若包在
       // 按钮内,点击行头不得被记成收起过程组)。行头只在收到收起动作时让渡所有权
       const rowHead = event.target.closest?.(SELECTOR_HEAD)
       if (rowHead) {
+        if (byKeyboard && rowHead.getAttribute('role') !== 'button') return
         const rows = [...collectRows(observedContainer), ...collectToolRows(observedContainer)]
         const row = rows.find((item) => item.el.querySelector(SELECTOR_HEAD) === rowHead)
         if (row !== undefined) {
-          if (rowHead.getAttribute(ATTR_EXPANDED) === 'true') pluginExpandedEls.delete(row.el)
+          const clicks = clicksFor(row)
+          const pending = clicks.get(row.el)
+          lateToolOpens.delete(row.el)
+          cancelClick(clicks, row.el)
+          failedClicks.delete(rowHead)
+          if (pending?.desired === 'true' || rowHead.getAttribute(ATTR_EXPANDED) === 'true') pluginExpandedEls.delete(row.el)
+          scheduleScan()
           return
         }
       }
-      const processHead = event.target.closest?.('[' + ATTR_PROCESS + ']')
-      if (processHead) { trackTurnIntent(processHead); return }
+      if (byKeyboard) return
+      const processHead = event.target.closest?.(SELECTOR_PROCESS)
+      if (processHead) {
+        if (pendingProcessClick?.el === processHead) {
+          clearTimeout(pendingProcessClick.timer)
+          pendingProcessClick = null
+        }
+        trackTurnIntent(processHead)
+        return
+      }
       // 步骤组头是用户对组内行的收起:让渡该组行所有权(与回合过程组折叠区分)
       const groupHead = event.target.closest?.('[data-step-process] [aria-expanded="true"]')
       if (groupHead) {
         const group = groupHead.closest('[data-step-process]')
         for (const item of [...collectRows(observedContainer), ...collectToolRows(observedContainer)]) {
-          if (item.el.closest('[data-step-process]') === group) pluginExpandedEls.delete(item.el)
+          if (item.el.closest('[data-step-process]') !== group) continue
+          cancelClick(clicksFor(item), item.el)
+          pluginExpandedEls.delete(item.el)
         }
       }
     }
@@ -739,18 +774,29 @@ window.__ModuleLoader__.load({
     // 执行动作并返回被点击的行元素(未触发点击返回 null)。
     // 动作改变内容高度会把置底视口推离底部,官方滚动跟随随即失联:
     // 动作前处于置底态时,高度落定后回补置底。
+    const clickState = (el, head) => head.closest('[data-state]')?.getAttribute(ATTR_STATE) ?? el.getAttribute(ATTR_STATE)
+
     function applyAction(container, described, action) {
       const row = described[action.index]
       if (!row || (row.headable === false && row.expandable === false)) return null
       const head = row.el.querySelector(SELECTOR_HEAD)
+      const clicks = clicksFor(row)
+      const desired = String(action.kind === 'expand')
       if (head === null) return null
-      if (head.getAttribute(ATTR_EXPANDED) !== String(action.kind === 'expand')) {
+      const failed = failedClicks.get(head)
+      const state = clickState(row.el, head)
+      if (failed?.desired === desired && failed.state === state && head.getAttribute(ATTR_EXPANDED) !== desired) return null
+      failedClicks.delete(head)
+      const pending = clicks.get(row.el)
+      if (pending?.head === head && pending.desired === desired) return null
+      cancelClick(clicks, row.el)
+      if (head.getAttribute(ATTR_EXPANDED) !== desired) {
         const before = containerMetrics(container)
         if (action.kind === 'expand') pluginExpandedEls.add(row.el)
         else pluginExpandedEls.delete(row.el)
         if (action.kind === 'expand') revealAncestors(row.el)
         clickHead(head)
-        retryClick(row, action.kind)
+        if (head.getAttribute(ATTR_EXPANDED) !== desired) retryClick(clicks, row.el, head, desired)
         if (isPinned(before)) schedulePinRestore(container, before)
         return row.el
       }
@@ -762,36 +808,48 @@ window.__ModuleLoader__.load({
       try { head.click() } finally { applyingAction = false }
     }
 
-    // 点击后校验:宿主重渲染/挂载瞬态会吞掉行头点击,按固定间隔重试同一行头;
-    // 行元素被替换或点击已提交即结束,重试期间扫描暂停行决策
-    function retryClick(row, kind) {
-      if (pendingClick !== null) clearTimeout(pendingClick.timer)
-      pendingClick = { el: row.el, kind, tries: 0, timer: null }
-      pendingClick.timer = setTimeout(settleClick, CLICK_RETRY_DELAY_MS)
+    function cancelClick(clicks, el) {
+      const pending = clicks.get(el)
+      if (pending === undefined) return
+      clearTimeout(pending.timer)
+      clicks.delete(el)
     }
 
-    function settleClick() {
-      const pending = pendingClick
-      if (pending === null) return
-      const head = pending.el.isConnected ? pending.el.querySelector(SELECTOR_HEAD) : null
-      const settled = head === null || head.getAttribute(ATTR_EXPANDED) === String(pending.kind === 'expand')
-      if (settled || pending.tries >= CLICK_RETRY_LIMIT) {
-        clearTimeout(pending.timer)
-        pendingClick = null
-        scheduleScan()
-        return
+    function clearClicks(clicks) {
+      for (const el of clicks.keys()) cancelClick(clicks, el)
+    }
+
+    function retryClick(clicks, el, head, desired) {
+      const pending = { head, desired, tries: 0, timer: null }
+      clicks.set(el, pending)
+      const settle = () => {
+        if (clicks.get(el) !== pending) return
+        const attached = isCurrentContainer(observedContainer) && observedContainer.contains(el)
+          && el.isConnected && el.querySelector(SELECTOR_HEAD) === head
+        const current = head.getAttribute(ATTR_EXPANDED)
+        const turn = el.closest('[' + ATTR_TURN + ']')?.getAttribute(ATTR_TURN) ?? el.getAttribute(ATTR_TURN)
+        const blocked = desired === 'true' && (manualTurns.has(turn) || hasHiddenAncestor(el))
+        const exhausted = pending.tries >= CLICK_RETRY_LIMIT
+        if (!attached || current === desired || blocked || exhausted) {
+          if (attached && !blocked && current !== desired) failedClicks.set(head, { desired, state: clickState(el, head) })
+          cancelClick(clicks, el)
+          scheduleScan()
+          return
+        }
+        pending.tries++
+        clickHead(head)
+        pending.timer = setTimeout(settle, CLICK_RETRY_DELAY_MS)
       }
-      pending.tries += 1
-      if (pending.kind === 'expand') revealAncestors(pending.el)
-      clickHead(head)
-      pending.timer = setTimeout(settleClick, CLICK_RETRY_DELAY_MS)
+      pending.timer = setTimeout(settle, CLICK_RETRY_DELAY_MS)
     }
 
     // 过程组按钮与行头同款点击重试:元素失联/用户介入/达上限即结束,成功才记 openedTurns
     function settleProcessClick() {
       const pending = pendingProcessClick
       if (pending === null) return
-      if (!pending.el.isConnected || manualTurns.has(pending.turn)) {
+      const latest = isCurrentContainer(observedContainer)
+        ? Array.from(observedContainer.querySelectorAll(SELECTOR_PROCESS)).at(-1) : null
+      if (latest !== pending.el || !pending.el.isConnected || manualTurns.has(pending.turn)) {
         pendingProcessClick = null
         scheduleScan()
         return
@@ -843,7 +901,7 @@ window.__ModuleLoader__.load({
       let totalFrames = 0
       const tick = () => {
         owner.pinFrame = null
-        if (!isActive(owner) || target !== observedContainer || !target.isConnected) return
+        if (!isActive(owner) || !isCurrentContainer(target) || !target.isConnected) return
         const metrics = containerMetrics(target)
         if (metrics.scrollHeight !== lastHeight) {
           lastHeight = metrics.scrollHeight
@@ -862,12 +920,12 @@ window.__ModuleLoader__.load({
       owner.pinFrame = requestAnimationFrame(tick)
     }
 
+    const isCurrentContainer = container => container !== null && container === observedContainer && sessionOf(container) === observedSession
+
     function scan() {
-      const container = document.querySelector(SELECTOR_SCROLL)
+      const container = mainScroll()
       // 容器身份守卫:容器替换至哨兵回调之间,旧观察器投递的扫描不对新容器用旧 registry 决策
-      if (container === null || container !== observedContainer) return 0
-      // 待提交点击期间宿主状态不稳定(展开态未落定),暂停行决策,由重试链路收尾
-      if (pendingClick !== null) return 0
+      if (!isCurrentContainer(container)) return 0
       // 最新回合过程组折叠时行整批不可见(宿主把过程组内容置 hidden):先展开过程组,
       // 本拍不作行决策,重挂后下一拍按新行集扫描
       if (ensureLatestTurnOpen(container)) {
@@ -878,8 +936,6 @@ window.__ModuleLoader__.load({
       // 此时的收起不表达用户对行的意图,做行决策会把插件展开的末行误判成用户已读
       // 并永久压制(实测:过程组收起后行 aria 归 false,再展开过程组也不恢复)。
       const described = collectRows(container)
-      const gateRows = expandAll ? [...described, ...collectToolRows(container)] : described
-      if (rowDecisionsBlocked(container, gateRows)) return 0
       const latestTurn = latestTurnId(container)
       // 用户手动收起过程组的回合:该回合行不参与决策(与工具机同规则)。
       // 最新行属于 manual 时整机跳过:过滤后 target 会回退到更旧行并把它展开。
@@ -894,7 +950,8 @@ window.__ModuleLoader__.load({
         && findSeenKey(registry.manual, row.uid, row.bodyText) === null)
       const thinkBlocked = hasForeignExpandedRow(thinkForeign, (row) => row.headable)
 
-      if (!restoreHiddenCurrent(container, registry, described, latestTurn)) {
+      if (thinkClicks.size === 0 && !rowDecisionsBlocked(container, thinkRows)
+        && !restoreHiddenCurrent(container, registry, described, latestTurn)) {
         releaseLatchIfCollapsed(described, latestTurn)
         if (thinkRows.length > 0 && !thinkBlocked) {
           for (const action of plan(registry, toLogicRows(thinkRows)).actions) applyAction(container, thinkRows, action)
@@ -915,12 +972,23 @@ window.__ModuleLoader__.load({
           && !(toolsRegistry.current !== null && toolsRegistry.current.uid === row.uid)
           && findSeenKey(toolsRegistry.manual, row.uid, row.bodyText) === null)
         const toolsBlocked = hasForeignExpandedRow(toolForeign, (row) => row.expandable)
-        if (!restoreHiddenCurrent(container, toolsRegistry, tools, latestTurn)) {
+        if (toolClicks.size === 0 && !rowDecisionsBlocked(container, usableTools)
+          && !restoreHiddenCurrent(container, toolsRegistry, tools, latestTurn)) {
           if (usableTools.length > 0 && !toolsBlocked) {
             for (const action of planTools(toolsRegistry, toToolLogicRows(usableTools)).actions) applyAction(container, usableTools, action)
           }
         }
         if (usableTools.some((row) => row.expandable)) toolsFinalState.pending = false
+      } else {
+        for (const el of lateToolOpens) {
+          if (!container.contains(el)) lateToolOpens.delete(el)
+          else {
+            const row = describeToolRow(el)
+            if (!row.expanded) continue
+            lateToolOpens.delete(el)
+            applyAction(container, [row], { index: 0, kind: 'collapse' })
+          }
+        }
       }
       return described.length
     }
@@ -938,10 +1006,12 @@ window.__ModuleLoader__.load({
     }
 
     function registerFinalInto(state, machine) {
-      state.awaitRegister = false
       const el = state.el
+      const clicks = machine === 'think' ? thinkClicks : toolClicks
+      if (clicks.has(el)) return
+      state.awaitRegister = false
       state.el = null
-      if (el === null || !el.isConnected) return
+      if (el === null || !el.isConnected || !pluginExpandedEls.has(el)) return
       const described = machine === 'think' ? describeRow(el) : describeToolRow(el)
       if (!described.expanded) {
         pluginExpandedEls.delete(el)
@@ -959,16 +1029,15 @@ window.__ModuleLoader__.load({
     // 容器就绪/重建后执行一次:展开最后一条;
     // 行集为空或全部识别失败(渲染/水合瞬态)则保持挂起,等待后续变更重试
     function tryPlanFinal() {
-      const container = document.querySelector(SELECTOR_SCROLL)
-      if (container === null) return
+      const container = mainScroll()
+      if (!isCurrentContainer(container)) return
       // 过程组折叠时最新回合的行不可见:先展开过程组,行可见后的下一拍再决策
       if (ensureLatestTurnOpen(container)) return
       const described = collectRows(container)
-      const gateRows = expandAll ? [...described, ...collectToolRows(container)] : described
-      if (rowDecisionsBlocked(container, gateRows)) return
       const latestThink = described.at(-1)
       const thinkManual = latestThink !== undefined && manualTurns.has(String(latestThink.turn ?? ''))
-      if (finalState.pending && !thinkManual && described.some((row) => row.headable)) {
+      if (finalState.pending && thinkClicks.size === 0 && !rowDecisionsBlocked(container, described)
+        && !thinkManual && described.some((row) => row.headable)) {
         finalState.pending = false
         for (const action of planFinal(toLogicRows(described)).actions) {
           const clicked = applyAction(container, described, action)
@@ -985,7 +1054,8 @@ window.__ModuleLoader__.load({
         const usableTools = latestTool !== undefined && manualTurns.has(String(latestTool.turn ?? ''))
           ? []
           : tools.filter((row) => !manualTurns.has(String(row.turn ?? '')))
-        if (usableTools.some((row) => row.expandable)) {
+        if (toolClicks.size === 0 && !rowDecisionsBlocked(container, usableTools)
+          && usableTools.some((row) => row.expandable)) {
           toolsFinalState.pending = false
           for (const action of planTools(toolsRegistry, toToolLogicRows(usableTools)).actions) {
             const clicked = applyAction(container, usableTools, action)
@@ -1002,7 +1072,7 @@ window.__ModuleLoader__.load({
     // 经槽身份校验作废,防上一代决策机与新代同扫并发点击
     function scheduleScan(owner = slot) {
       if (!isActive(owner)) return
-      if (owner.debounceTimer !== null) clearTimeout(owner.debounceTimer)
+      if (owner.debounceTimer !== null) return
       owner.debounceTimer = setTimeout(() => {
         owner.debounceTimer = null
         if (!isActive(owner)) return
@@ -1010,37 +1080,49 @@ window.__ModuleLoader__.load({
         // pending 只由 attach/首扫置位:跳过行决策的扫描(过程组展开、待提交点击)
         // 不得重新武装 planFinal,否则会把用户已收起的行重新展开
         if (scan() > 0 && (finalState.pending || (expandAll && toolsFinalState.pending))) tryPlanFinal()
-      }, DEBOUNCE_MS)
+      }, SCAN_INTERVAL_MS)
     }
 
     // 容器身份变化(会话切换节点替换)由 body 哨兵捕获:容器自身被移除不在
     // 容器观察器的子树范围内,哨兵是唯一能发现替换的入口
     function ensureAttached(owner = slot) {
       if (!isActive(owner)) return
-      const container = document.querySelector(SELECTOR_SCROLL)
-      if (container === null) return
-      if (needsReattach(observedContainer, container)) attach(container)
+      const container = mainScroll()
+      if (container === null && observedContainer === null) return
+      if (needsReattach(observedContainer, container) || !isCurrentContainer(container)) attach(container)
     }
 
     // 从 body 等待观察切换为容器子树观察,并记录已观察节点。
     // 会话切换不继承标记,双机 registry 重建;首扫抑制手动识别:
     // 既存展开行视为中性(可能是上一代插件的展开),由 planFinal/流式流程接管
     function attach(container) {
-      if (observedContainer !== null) observedContainer.removeEventListener('click', onDisclosureClick, true)
+      observeDisclosureIntents(observedContainer, false)
       if (containerObserver !== null) containerObserver.disconnect()
-      container.addEventListener('click', onDisclosureClick, true)
+      observeDisclosureIntents(container, true)
       const owner = slot
-      containerObserver = new MutationObserver(() => scheduleScan(owner))
-      containerObserver.observe(container, OBSERVER_OPTIONS)
-      if (slot !== null) slot.containerObserver = containerObserver
+      attachment++
+      clearTimeout(owner.debounceTimer)
+      clearTimeout(owner.initialTimer)
+      if (owner.pinFrame !== null) cancelAnimationFrame(owner.pinFrame)
+      owner.debounceTimer = owner.initialTimer = owner.pinFrame = null
+      const attachedAt = attachment
+      containerObserver = container === null ? null : new MutationObserver(() => {
+        if (attachment === attachedAt) scheduleScan(owner)
+      })
+      containerObserver?.observe(container, OBSERVER_OPTIONS)
+      owner.containerObserver = containerObserver
       observedContainer = container
+      observedSession = sessionOf(container)
       registry = createRegistry()
       toolsRegistry = createToolsRegistry()
       pluginExpandedEls = new WeakSet()
       neutralExpandedEls = new WeakSet()
       manualTurns = new Set()
       openedTurns = new Set()
-      if (pendingClick !== null) { clearTimeout(pendingClick.timer); pendingClick = null }
+      clearClicks(thinkClicks)
+      clearClicks(toolClicks)
+      lateToolOpens.clear()
+      failedClicks = new WeakMap()
       if (pendingProcessClick !== null) { clearTimeout(pendingProcessClick.timer); pendingProcessClick = null }
       finalState.el = null
       finalState.awaitRegister = false
@@ -1060,13 +1142,12 @@ window.__ModuleLoader__.load({
       for (const row of described) {
         if (row.expanded) neutralExpandedEls.add(row.el)
       }
-      const gateRows = expandAll ? [...described, ...collectToolRows(container)] : described
-      if (rowDecisionsBlocked(container, gateRows)) return 0
       // 首扫窗口内用户已收起最新回合过程组:该回合行不参与首扫决策
       const latestThink = described.at(-1)
       const thinkManual = latestThink !== undefined && manualTurns.has(String(latestThink.turn ?? ''))
       const thinkBlocked = hasForeignExpandedRow(described, (row) => row.headable)
-      const actions = thinkManual || thinkBlocked ? [] : plan(registry, toLogicRows(described), { suppressManual: true }).actions
+      const actions = thinkManual || thinkBlocked || thinkClicks.size > 0 || rowDecisionsBlocked(container, described)
+        ? [] : plan(registry, toLogicRows(described), { suppressManual: true }).actions
       for (const action of actions) applyAction(container, described, action)
       if (described.some((row) => row.headable)) finalState.pending = false
       // 工具机首扫同抑制(仅全部消息模式)
@@ -1080,7 +1161,8 @@ window.__ModuleLoader__.load({
           ? []
           : tools.filter((row) => !manualTurns.has(String(row.turn ?? '')))
         const toolsBlocked = hasForeignExpandedRow(usableTools, (row) => row.expandable)
-        const toolActions = toolsBlocked ? [] : planTools(toolsRegistry, toToolLogicRows(usableTools), { suppressManual: true }).actions
+        const toolActions = toolsBlocked || toolClicks.size > 0 || rowDecisionsBlocked(container, usableTools)
+          ? [] : planTools(toolsRegistry, toToolLogicRows(usableTools), { suppressManual: true }).actions
         for (const action of toolActions) applyAction(container, usableTools, action)
         if (usableTools.some((row) => row.expandable)) toolsFinalState.pending = false
       }
@@ -1094,9 +1176,15 @@ window.__ModuleLoader__.load({
       writeExpandAll(value)
       const container = observedContainer
       if (container === null || !container.isConnected) return
+      for (const [el, pending] of toolClicks) {
+        if (pending.desired !== 'true') continue
+        if (!value) lateToolOpens.add(el)
+        cancelClick(toolClicks, el)
+      }
       const tools = collectToolRows(container)
       releaseToolLatchIfCollapsed(tools)
       if (value) {
+        lateToolOpens.clear()
         for (const row of tools) {
           if (row.expanded && !row.plugged && row.bodyText !== '') putSeen(toolsRegistry.manual, row.uid, row.bodyText)
         }
@@ -1145,13 +1233,16 @@ window.__ModuleLoader__.load({
       clearTimeout(owner.debounceTimer)
       clearTimeout(owner.initialTimer)
       if (owner.pinFrame !== null) cancelAnimationFrame(owner.pinFrame)
-      if (pendingClick !== null) { clearTimeout(pendingClick.timer); pendingClick = null }
+      clearClicks(thinkClicks)
+      clearClicks(toolClicks)
+      lateToolOpens.clear()
+      failedClicks = new WeakMap()
       if (pendingProcessClick !== null) { clearTimeout(pendingProcessClick.timer); pendingProcessClick = null }
       if (window[SLOT_KEY] === owner) delete window[SLOT_KEY]
       if (slot !== owner) return
       bodySentinel = null
       containerObserver = null
-      observedContainer?.removeEventListener('click', onDisclosureClick, true)
+      observeDisclosureIntents(observedContainer, false)
       observedContainer = null
       finalState.el = null
       toolsFinalState.el = null

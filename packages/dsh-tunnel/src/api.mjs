@@ -111,11 +111,24 @@ export function createApi({ tunnelsApi, readUi, updateUi, lanOrigin, logSystem }
     { method: 'POST', segments: ['stop'], handler: () => tunnelsApi.stopAll() },
     { method: 'GET', segments: ['logs'], handler: ({ url }) => {
       const limit = url.searchParams.get('limit')
+      const minMs = url.searchParams.get('minMs')
+      const sinceMinutes = url.searchParams.get('sinceMinutes')
       return tunnelsApi.logs({
         name: url.searchParams.get('name') ?? undefined,
         limit: limit === null ? undefined : Number(limit),
+        status: url.searchParams.get('status') ?? undefined,
+        minMs: minMs === null ? undefined : Number(minMs),
+        sinceMinutes: sinceMinutes === null ? undefined : Number(sinceMinutes),
+        detail: url.searchParams.get('detail') === '1',
       })
     } },
+    // 单条详情: 列表不带头部, 点开某条才取完整条目
+    { method: 'GET', segments: ['logs', ':id'], handler: ({ params }) => {
+      const outcome = tunnelsApi.logDetail({ id: Number(params.id) })
+      if (!outcome.ok) throw new Error(outcome.error)
+      return outcome
+    } },
+    { method: 'POST', segments: ['logs', 'clear'], handler: () => tunnelsApi.clearLogs() },
     { method: 'GET', segments: ['status'], handler: async () => {
       const result = await tunnelsApi.list()
       return { ui: readUi(), total: result.tunnels.length, lanOrigin: lanOrigin?.() }

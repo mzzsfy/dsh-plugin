@@ -19,7 +19,11 @@ function fixture(mode = false, deferredClick = false) {
       closest: () => null }
     processes.push(proc); return proc
   }
+  let session = 'session-a'
+  const conversation = { getAttribute: () => session }
+  const switchSession = () => { session = 'session-b'; notify() }
   const scroll = { isConnected: true, scrollHeight: 1000, scrollTop: 0, clientHeight: 100,
+    closest: selector => selector === '[data-conversation-content]' ? conversation : null,
     querySelectorAll(selector) {
       if (selector === '[data-variant="think"]') return rows.filter(r => r.variant === 'think')
       if (selector === '[data-chat-node-key]') return rows.map(r => r.flow)
@@ -32,9 +36,10 @@ function fixture(mode = false, deferredClick = false) {
   scroll.addEventListener = (name, fn) => listeners.set(name, fn)
   scroll.removeEventListener = (name, fn) => { if (listeners.get(name) === fn) listeners.delete(name) }
   scroll.contains = el => rows.some(row => row === el || row.flow === el || row.head === el)
+  const viewports = [scroll]
   const document = {
     body: {}, head: { appendChild() {} },
-    querySelector: selector => selector === '[data-conversation-scroll]' ? scroll : null,
+    querySelectorAll: selector => selector === '[data-conversation-scroll]' ? viewports : [],
     createElement: () => ({ setAttribute() {}, remove() {} }),
   }
   const window = { localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
@@ -62,19 +67,23 @@ function fixture(mode = false, deferredClick = false) {
     } })
     return () => cleanups.reverse().forEach(f => f())
   }
+  const runTimerBatch = () => {
+    const batch = [...timers.values()]
+    timers.clear()
+    batch.forEach(callback => callback())
+  }
   const flush = () => {
-    for (let n = 0; timers.size && n < 30; n++) {
-      const batch = [...timers.values()]; timers.clear(); batch.forEach(f => f())
-    }
+    for (let n = 0; timers.size && n < 30; n++) runTimerBatch()
     assert.equal(timers.size, 0, '控制器扫描应收敛')
   }
   const add = (variant, text, expanded = false, turn = '1') => {
     const row = { variant, text, state: 'running', open: expanded, clicks: 0, isConnected: true, turn }
-    row.head = { hasAttribute: key => key === 'data-disclosure-row', getAttribute: key => key === 'aria-expanded' ? String(row.open) : key === 'data-expandable' ? 'true' : null,
-      closest: selector => selector === '[data-disclosure-row]' || selector === '[aria-expanded="true"]' && row.open ? row.head : null,
+    row.head = { hasAttribute: key => key === 'data-disclosure-row', getAttribute: key => key === 'aria-expanded' ? String(row.open) : key === 'data-expandable' ? 'true' : key === 'role' ? 'button' : null,
+      closest: selector => selector === '[data-state]' ? row : selector === '[data-disclosure-row]' || selector === '[aria-expanded="true"]' && row.open ? row.head : null,
       click() {
         // 真实点击先经捕获阶段监听(插件在捕获阶段识别用户意图并清闩锁)
         listeners.get('click')?.({ target: row.head })
+        if (row.swallow > 0) { row.swallow--; return }
         const commit = () => { row.open = !row.open; row.clicks++; notify() }
         if (deferredClick) timers.set(++seq, commit)
         else commit()
@@ -92,6 +101,7 @@ function fixture(mode = false, deferredClick = false) {
     row.group = { querySelector: () => row.groupHead }
     row.parentElement = row.flow
     row.hasAttribute = () => false
+    row.flow.isConnected = true
     row.flow.parentElement = null
     row.flow.hasAttribute = key => key === 'hidden' && row.hiddenProcess
     row.flow.dispatchEvent = event => { assert.equal(event.type, 'beforematch'); row.hiddenProcess = false; row.reveals = (row.reveals ?? 0) + 1; notify() }
@@ -107,12 +117,162 @@ function fixture(mode = false, deferredClick = false) {
   evaluate()
   addProcess('1', true)
   const manualClick = row => row.head.click()
+  const keyboardToggle = row => {
+    listeners.get('keydown')?.({ target: row.head, type: 'keydown', key: 'Enter' })
+    row.open = !row.open
+    notify()
+  }
   // 用户点击过程组标题:捕获阶段先派发真实点击形态(意图在宿主提交后定格)
   const clickProc = proc => listeners.get('click')?.({ target: { closest: selector => selector === '[data-turn-process]' || selector === '[aria-expanded="true"]' ? proc : null } })
   const manualFold = proc => { clickProc(proc); proc.open = false; notify() }
   const manualUnfold = proc => { clickProc(proc); proc.open = true; notify() }
-  return { add, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
+  return { add, runTimerBatch, switchSession, viewports, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
 }
+
+test('Given 子 agent 侧栏的滚动节点排在主视图之前 When 扫描 Then 仅主视图展开', () => {
+  const f = fixture()
+  const sidebar = fixture()
+  sidebar.scroll.closest = selector => selector === '[data-sidebar-chat]' ? {} : null
+  f.viewports.unshift(sidebar.scroll)
+  const main = f.add('think', '主视图正文')
+  const child = sidebar.add('think', '侧栏正文')
+  f.mount(); f.flush()
+  assert.deepEqual([main.open, child.open], [true, false])
+})
+
+test('Given 前一会话手动收起回合 When 同一滚动节点切换会话 Then 新会话不继承收起意图', () => {
+  const f = fixture()
+  f.mount(); f.flush()
+  const process = f.processes[0]
+  f.manualFold(process); f.flush()
+  f.switchSession()
+  const think = f.add('think', '新会话思考')
+  think.hiddenProcess = true
+  f.flush()
+  assert.deepEqual([process.open, think.open], [true, true])
+})
+
+test('Given 首扫后开始连续流式更新 When 等待中的扫描遇到更多 DOM 通知 Then 既定扫描仍会展开思考', () => {
+  const f = fixture()
+  f.mount(); f.flush()
+  const think = f.add('think', '流式思考')
+  const [scheduled] = f.timers.keys()
+  for (let index = 0; index < 5; index++) f.notify()
+  const scan = f.timers.get(scheduled)
+  f.timers.delete(scheduled)
+  scan?.()
+  assert.equal(think.open, true)
+})
+
+test('Given 工具点击连续被吞 When 下一条思考到达 Then 思考无需等待工具重试结束', () => {
+  const f = fixture(true)
+  const tool = f.add('others', '未就绪的工具')
+  tool.swallow = 10
+  f.mount()
+  f.runTimerBatch()
+  const think = f.add('think', '新思考')
+  f.runTimerBatch()
+  assert.equal(think.open, true)
+  assert.equal(tool.open, false)
+})
+
+test('Given 自动展开尚待确认 When 用户手动打开同行 Then 新思考保留该手动展开', () => {
+  const f = fixture()
+  const first = f.add('think', '旧思考')
+  first.swallow = 1
+  f.mount(); f.runTimerBatch()
+  f.manualClick(first); f.flush()
+  first.state = 'ok'
+  const next = f.add('think', '新思考')
+  f.flush()
+  assert.deepEqual([first.open, next.open], [true, true])
+})
+
+test('Given 工具展开已发出但尚未提交 When 关闭工具开关 Then 晚到的展开被撤回', () => {
+  const f = fixture(true, true)
+  const tool = f.add('others', '工具')
+  f.mount(); f.runTimerBatch()
+  assert.equal(tool.open, false)
+  f.toggle(false)
+  assert.equal(tool.open, false)
+})
+
+test('Given 旧工具的收起待确认 When 关闭工具开关 Then 两条插件工具都收起', () => {
+  const f = fixture(true)
+  const first = f.add('others', '旧工具')
+  f.mount(); f.flush()
+  first.swallow = 1
+  const next = f.add('others', '新工具')
+  f.runTimerBatch()
+  assert.deepEqual([first.open, next.open], [true, true])
+  f.toggle(false)
+  assert.deepEqual([first.open, next.open], [false, false])
+})
+
+test('Given 工具展开尚未提交 When 关闭并重新打开工具开关 Then 工具仍可自动展开', () => {
+  const f = fixture(true)
+  const tool = f.add('others', '工具')
+  tool.swallow = 1
+  f.mount(); f.runTimerBatch()
+  f.toggle(false)
+  assert.equal(tool.open, false)
+  f.toggle(true)
+  assert.equal(tool.open, true)
+})
+
+for (const variant of ['think', 'others']) test(`Given ${variant} 点击用完重试 When 宿主完成同行 Then 再尝试展开`, () => {
+  const f = fixture(variant === 'others')
+  const row = f.add(variant, '尚未就绪')
+  row.swallow = Number.POSITIVE_INFINITY
+  f.mount(); f.flush()
+  assert.equal(row.open, false)
+  row.swallow = 0
+  row.state = 'ok'
+  f.notify(); f.flush()
+  assert.equal(row.open, true)
+})
+
+test('Given 等待展开重试 When 用户收起该回合 Then 不再重试行头', () => {
+  const f = fixture()
+  const think = f.add('think', '思考')
+  think.swallow = 1
+  f.mount(); f.runTimerBatch()
+  f.manualFold(f.processes[0]); f.flush()
+  assert.equal(think.open, false)
+  assert.equal(think.clicks, 0)
+})
+
+test('Given 双机同批展开 When 思考首个点击被吞 Then 两行都能展开', () => {
+  const f = fixture(true)
+  const think = f.add('think', '新思考')
+  think.swallow = 1
+  const tool = f.add('others', '新工具')
+  f.mount(); f.flush()
+  assert.deepEqual([think.open, tool.open], [true, true])
+})
+
+test('Given 同类行交接 When 旧行首次收起被吞 Then 旧行收起并且新行展开', () => {
+  const f = fixture()
+  const old = f.add('think', '旧思考')
+  f.mount(); f.flush()
+  old.state = 'ok'
+  old.swallow = 1
+  const next = f.add('think', '新思考')
+  f.flush()
+  assert.deepEqual([old.open, next.open], [false, true])
+})
+
+test('Given 用户收起更新的过程组 When 开启工具且新回合只有工具 Then 不回退展开旧思考', () => {
+  const f = fixture()
+  f.mount(); f.flush()
+  const proc = f.addProcess('2', true)
+  f.manualFold(proc); f.flush()
+  const old = f.add('think', '旧思考', false, '1')
+  old.state = 'ok'
+  const tool = f.add('others', '新回合的工具', false, '3')
+  f.toggle(true)
+  assert.deepEqual([old.open, tool.open], [false, true])
+})
 
 test('Given 思考后出现工具 When 开启工具机 Then 思考与工具各自保持展开', () => {
   const f = fixture(true)
@@ -135,6 +295,19 @@ test('Given 思考已读 When 双向实时切换工具开关 Then 思考不被�
   f.toggle(false)
   assert.equal(think.open, false)
 })
+
+for (const variant of ['think', 'others']) {
+  test(`Given 插件展开 ${variant} When 用户按键收起 Then 后续更新不重开`, () => {
+    const f = fixture(variant === 'others')
+    const row = f.add(variant, '正文')
+    f.mount(); f.flush()
+    assert.equal(row.open, true)
+    f.keyboardToggle(row)
+    row.text += ' 后续内容'
+    f.notify(); f.flush()
+    assert.equal(row.open, false)
+  })
+}
 
 test('Given 插件展开思考 When 用户收起且正文继续追加 Then 本行不重开', () => {
   const f = fixture()
@@ -289,6 +462,17 @@ test('Given 用户主动收起末思考 When 随后宿主隐藏过程 Then 不�
   f.notify(); f.flush()
   assert.equal(think.hiddenProcess, true)
   assert.equal(think.open, false)
+})
+
+test('Given 旧回合过程组展开待确认 When 更新的过程组出现 Then 不重试旧过程组', () => {
+  const f = fixture()
+  const old = f.addProcess('2', false)
+  old.swallow = true
+  f.mount(); f.runTimerBatch()
+  const latest = f.addProcess('3', false)
+  old.swallow = false
+  f.flush()
+  assert.deepEqual([old.open, latest.open], [false, true])
 })
 
 test('Given 最新回合过程组折叠 When 首扫 Then 展开过程组一次', () => {

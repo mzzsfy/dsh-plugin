@@ -113,24 +113,47 @@ const HTTP_OK_MIN = 100
 const HTTP_CLIENT_ERROR_MIN = 400
 const HTTP_SERVER_ERROR_MIN = 500
 const MS_PER_SECOND = 1000
+const STATUS_ABORTED = 0
+const BYTES_PER_KB = 1024
+const BYTES_PER_MB = BYTES_PER_KB * 1024
+const REQUEST_LOG_CONSOLE_OFF = 'off'
+const REQUEST_LOG_CONSOLE_ERROR = 'error'
+const REQUEST_LOG_CONSOLE_ALL = 'all'
+const REQUEST_LOG_CONSOLE_MODES = [REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL]
+const DEFAULT_REQUEST_LOG_CONSOLE = REQUEST_LOG_CONSOLE_ERROR
+const REQUEST_LOG_CONSOLE_OPTIONS = [
+  { value: REQUEST_LOG_CONSOLE_OFF, label: '关闭' },
+  { value: REQUEST_LOG_CONSOLE_ERROR, label: '仅错误' },
+  { value: REQUEST_LOG_CONSOLE_ALL, label: '全部' },
+]
+const REQUEST_LOG_CONSOLE_HINT = '写入宿主终端, 错误与中断始终记录在 error 档'
+const REQUEST_LOG_FILE_HINT = 'dataDir/requests.log, 2MiB 轮转, 不含请求头'
 
-function filterRequestLogs(items, query) {
+// 仅错误的判定与 host 的 errors 档同构: 4xx/5xx 与客户端中断
+function requestLogIsError(item) {
+  const status = item?.status
+  if (!Number.isInteger(status)) return false
+  return status === STATUS_ABORTED || status >= HTTP_CLIENT_ERROR_MIN
+}
+
+function filterRequestLogs(items, query, options = {}) {
   const needle = String(query ?? '').trim().toLowerCase()
   const list = Array.isArray(items) ? items : []
-  if (needle === '') return list
-  return list.filter((item) => [item?.tunnel, item?.method, item?.kind, item?.kind === 'ws' ? 'WS' : '', item?.path, item?.status, requestLogStatusText(item?.status), item?.error]
+  const matched = options.onlyErrors === true ? list.filter((item) => requestLogIsError(item)) : list
+  if (needle === '') return matched
+  return matched.filter((item) => [item?.tunnel, item?.method, item?.kind, item?.kind === 'ws' ? 'WS' : '', item?.path, item?.status, requestLogStatusText(item?.status), item?.error]
     .some((value) => String(value ?? '').toLowerCase().includes(needle)))
 }
 
 function requestLogToneOf(status) {
-  if (status === 0 || status >= HTTP_SERVER_ERROR_MIN) return 'danger'
+  if (status === STATUS_ABORTED || status >= HTTP_SERVER_ERROR_MIN) return 'danger'
   if (status >= HTTP_CLIENT_ERROR_MIN) return 'warn'
   if (status >= HTTP_OK_MIN && status < HTTP_CLIENT_ERROR_MIN) return 'ok'
   return ''
 }
 
 function requestLogStatusText(status) {
-  return status === 0 ? '中断' : String(status)
+  return status === STATUS_ABORTED ? '中断' : String(status)
 }
 
 function requestLogMsText(ms) {
@@ -138,6 +161,54 @@ function requestLogMsText(ms) {
   if (!Number.isFinite(value) || value < 0) return '—'
   if (value < MS_PER_SECOND) return Math.round(value) + 'ms'
   return (value / MS_PER_SECOND).toFixed(1) + 's'
+}
+
+function requestLogBytesText(bytes) {
+  const value = Number(bytes)
+  if (!Number.isFinite(value) || value < 0) return '—'
+  if (value < BYTES_PER_KB) return Math.round(value) + 'B'
+  if (value < BYTES_PER_MB) return (value / BYTES_PER_KB).toFixed(1) + 'KB'
+  return (value / BYTES_PER_MB).toFixed(1) + 'MB'
+}
+
+// 头部按名称排序后逐条展示: 名称: 值
+function requestLogHeaderRows(headers) {
+  if (headers === null || typeof headers !== 'object') return []
+  return Object.keys(headers)
+    .filter((name) => headers[name] !== undefined && headers[name] !== null && String(headers[name]) !== '')
+    .sort()
+    .map((name) => ({ label: name, value: String(headers[name]) }))
+}
+
+// 详情字段与 host 条目语义一致: ms 到响应头, durationMs 到转发结束
+function requestLogDetailRows(item) {
+  const entry = item ?? {}
+  const rows = [
+    { label: '目标端口', value: Number.isInteger(entry.targetPort) ? String(entry.targetPort) : '—' },
+    { label: '客户端', value: typeof entry.client === 'string' && entry.client !== '' ? entry.client : '—' },
+    { label: '响应头耗时', value: requestLogMsText(entry.ms) },
+    { label: '总耗时', value: requestLogMsText(entry.durationMs) },
+    { label: '响应字节', value: requestLogBytesText(entry.bytes) },
+  ]
+  if (entry.error !== undefined) rows.push({ label: '错误', value: String(entry.error) })
+  return rows
+}
+
+// 空态三档: 容量 0 关闭 / 有过滤条件无匹配 / 尚无请求
+function requestLogEmptyText(capacity, filtering) {
+  if (filtering === true) return '没有匹配的日志。'
+  if (capacity === 0) return '请求日志已关闭(requestLogLimit=0)。'
+  if (!Number.isInteger(capacity)) return '还没有请求经过隧道。'
+  return '还没有请求经过隧道。日志最多保留 ' + capacity + ' 条。'
+}
+
+function requestLogConsoleOf(ui) {
+  const value = ui?.requestLogConsole
+  return REQUEST_LOG_CONSOLE_MODES.includes(value) ? value : DEFAULT_REQUEST_LOG_CONSOLE
+}
+
+function requestLogFileOf(ui) {
+  return ui?.requestLogFile === true
 }
 
 function requestLogTimeText(iso) {
@@ -459,19 +530,37 @@ const CSS = `
 .tu-port__actions{margin-left:auto;display:flex;align-items:center;gap:var(--tu-space-1)}
 .tu-log{padding:8px var(--tu-space-4);border-bottom:.5px solid var(--tu-border)}
 .tu-log:last-child{border-bottom:0}
+.tu-log:hover{background:var(--tu-hover)}
+.tu-log--open,.tu-log--open:hover{background:color-mix(in srgb, var(--tu-business) 8%, transparent)}
+.tu-log__toggle{display:block;width:100%;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.tu-log__toggle:focus-visible{outline:2px solid var(--tu-business);outline-offset:-2px}
 .tu-log__main{display:flex;align-items:center;gap:var(--tu-space-2);min-width:0;font-size:12px;line-height:18px}
 .tu-log__time{color:var(--tu-text-dim);font-variant-numeric:tabular-nums;white-space:nowrap;flex:0 0 auto}
 .tu-log__req{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto}
 .tu-log__method{font-weight:600;white-space:nowrap;flex:0 0 auto}
 .tu-log__path{font-family:var(--ds-font-family-code);color:var(--tu-text-sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .tu-log__ms{color:var(--tu-text-dim);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right;flex:0 0 auto;min-width:44px}
-.tu-log__error{margin-top:2px;color:var(--tu-text-sub);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.tu-log__chev{color:var(--tu-text-dim);font-size:12px;line-height:18px;flex:0 0 auto}
+.tu-log__error{display:block;margin-top:2px;color:var(--tu-text-sub);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.tu-log__detail{display:flex;flex-direction:column;gap:2px;margin-top:6px;padding-top:8px;border-top:.5px solid var(--tu-border);font-size:12px;line-height:18px}
+.tu-log__field{display:flex;gap:var(--tu-space-2);min-width:0}
+.tu-log__field-label{color:var(--tu-text-dim);flex:0 0 auto}
+.tu-log__field-value{color:var(--tu-text-sub);min-width:0;overflow-wrap:anywhere}
+.tu-log__headers{display:flex;flex-direction:column;gap:2px;margin-top:4px;min-width:0}
+.tu-log__headers-title{color:var(--tu-text-dim)}
+.tu-log__header{color:var(--tu-text-sub);min-width:0;overflow-wrap:anywhere}
+.tu-log__header-name{color:var(--tu-text-dim)}
 .tu-log__capacity{display:flex;align-items:center;gap:4px;margin-left:auto;color:var(--tu-text-sub);font-size:12px;white-space:nowrap}
 .tu-input--num{width:68px;padding:0 6px;font-variant-numeric:tabular-nums}
 .tu-card__filter{display:flex;align-items:center;flex-wrap:wrap;gap:var(--tu-space-2);padding:var(--tu-space-2) var(--tu-space-4);border-bottom:.5px solid var(--tu-border)}
+.tu-card__settings{display:flex;align-items:center;flex-wrap:wrap;gap:var(--tu-space-2);padding:var(--tu-space-2) var(--tu-space-4);border-bottom:.5px solid var(--tu-border)}
+.tu-card__settings .tu-log__capacity{margin-left:0}
+.tu-card__settings .tu-hint{flex:1 1 100%}
+.tu-log__setting{display:inline-flex;align-items:center;gap:6px;color:var(--tu-text-sub);font-size:12px;white-space:nowrap}
 .tu-input{height:30px;min-width:0;padding:0 8px;border:.5px solid var(--tu-border-2);border-radius:6px;background:var(--tu-bg);color:var(--tu-text);font:inherit;font-size:13px;box-sizing:border-box}
 .tu-input:focus{outline:2px solid var(--tu-business);outline-offset:1px}
 .tu-input--search{flex:1}
+.tu-input--select{height:28px;padding:0 4px;font-size:12px;cursor:pointer}
 @media (max-width:520px){.tu-card__filter .tu-input--search{flex:1 1 100%}.tu-log__capacity{margin-left:0}}
 .tu-card__more{padding:var(--tu-space-2) var(--tu-space-4);border-top:.5px solid var(--tu-border);text-align:center}
 .tu-switch{display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;color:var(--tu-text-sub);font-size:12px}
@@ -510,6 +599,8 @@ const CSS = `
   .tu-row__head{flex-wrap:wrap}
   .tu-row__actions{margin-left:0;width:100%;justify-content:flex-end}
   .tu-port__proc{max-width:90px}
+  .tu-card--logs .tu-card__filter .tu-input--search{flex:1 1 100%}
+  .tu-card--logs .tu-card__settings .tu-hint{flex:1 1 100%}
 }
 @container tu-set (max-width:380px){
   .tu-card--ports .tu-card__head{flex-wrap:wrap;row-gap:6px}
@@ -1009,35 +1100,89 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           : null)
     }
 
-    function LogRow({ item }) {
+    // 详情只在展开后按 id 取: 列表不带请求/响应头
+    function LogDetail({ state }) {
+      if (state === null || state.loading === true) {
+        return h('div', { className: 'tu-log__detail' }, h('span', { className: 'tu-hint' }, '正在加载详情…'))
+      }
+      if (state.error !== '') {
+        return h('div', { className: 'tu-log__detail' }, h('span', { className: 'tu-hint', role: 'alert' }, '详情加载失败: ' + state.error))
+      }
+      const item = state.item ?? {}
+      const reqHeaders = requestLogHeaderRows(item.reqHeaders)
+      const resHeaders = requestLogHeaderRows(item.resHeaders)
+      const headerBlock = (title, rows, prefix) => h('div', { className: 'tu-log__headers' },
+        h('div', { className: 'tu-log__headers-title' }, title),
+        rows.length === 0
+          ? h('div', { className: 'tu-log__header' }, '未记录')
+          : rows.map((row) => h('div', { className: 'tu-log__header', key: prefix + row.label },
+            h('span', { className: 'tu-log__header-name' }, row.label + ': '),
+            row.value)))
+      return h('div', { className: 'tu-log__detail' },
+        requestLogDetailRows(item).map((row) => h('div', { className: 'tu-log__field', key: row.label },
+          h('span', { className: 'tu-log__field-label' }, row.label),
+          h('span', { className: 'tu-log__field-value' }, row.value))),
+        headerBlock('请求头', reqHeaders, 'req-'),
+        headerBlock('响应头', resHeaders, 'res-'))
+    }
+
+    function LogRow({ item, expanded, detail, onToggle }) {
       const tone = requestLogToneOf(item.status)
       const statusBadge = 'tu-badge' + (tone === '' ? '' : ' tu-badge--' + tone)
       const kind = item.kind === 'ws' ? 'WS' : item.method
-      return h('div', { className: 'tu-log' },
-        h('div', { className: 'tu-log__main' },
-          h('span', { className: 'tu-log__time', title: item.at }, requestLogTimeText(item.at)),
-          h('span', { className: 'tu-badge', title: item.tunnel }, item.tunnel),
-          h('span', { className: 'tu-log__req' },
-            h('span', { className: 'tu-log__method' }, kind),
-            h('span', { className: 'tu-log__path', title: item.path }, item.path)),
-          h('span', { className: statusBadge, title: item.error ?? requestLogStatusText(item.status) }, requestLogStatusText(item.status)),
-          h('span', { className: 'tu-log__ms' }, requestLogMsText(item.ms))),
-        item.error === undefined ? null : h('div', { className: 'tu-log__error', title: item.error }, item.error))
+      return h('div', { className: 'tu-log' + (expanded ? ' tu-log--open' : '') },
+        h('button', {
+          type: 'button',
+          className: 'tu-log__toggle',
+          'aria-expanded': expanded,
+          'aria-label': (expanded ? '收起' : '展开') + '请求详情',
+          onClick: () => onToggle(item),
+        },
+          h('span', { className: 'tu-log__main' },
+            h('span', { className: 'tu-log__time', title: item.at }, requestLogTimeText(item.at)),
+            h('span', { className: 'tu-badge', title: item.tunnel }, item.tunnel),
+            h('span', { className: 'tu-log__req' },
+              h('span', { className: 'tu-log__method' }, kind),
+              h('span', { className: 'tu-log__path', title: item.path }, item.path)),
+            h('span', { className: statusBadge, title: item.error ?? requestLogStatusText(item.status) }, requestLogStatusText(item.status)),
+            h('span', { className: 'tu-log__ms', title: '总耗时 · 响应头 ' + requestLogMsText(item.ms) }, requestLogMsText(item.durationMs)),
+            h('span', { className: 'tu-log__chev', 'aria-hidden': 'true' }, expanded ? '▾' : '▸')),
+          item.error === undefined ? null : h('span', { className: 'tu-log__error', title: item.error }, item.error)),
+        expanded ? h(LogDetail, { state: detail }) : null)
     }
 
-    function LogsCard() {
+    function LogsCard({ ui }) {
       const [expanded, setExpanded] = useState(false)
       const [items, setItems] = useState(null)
       const [capacity, setCapacity] = useState(null)
       const [query, setQuery] = useState('')
+      const [onlyErrors, setOnlyErrors] = useState(false)
       const [limit, setLimit] = useState(LOG_PAGE_LIMIT)
       const [draftCapacity, setDraftCapacity] = useState('')
+      const [consoleMode, setConsoleMode] = useState(() => requestLogConsoleOf(ui))
+      const [fileEnabled, setFileEnabled] = useState(() => requestLogFileOf(ui))
+      const [openId, setOpenId] = useState(null)
+      const [detail, setDetail] = useState(null)
       const [error, setError] = useState('')
       const [busy, setBusy] = useState(false)
       const [saving, setSaving] = useState(false)
+      const [clearing, setClearing] = useState(false)
       const aliveRef = useRef(true)
       const seqRef = useRef(0)
+      const openIdRef = useRef(null)
       useEffect(() => () => { aliveRef.current = false }, [])
+      // 只在服务端值变化时回填, 避免后台刷新冲掉正在编辑的设置
+      const savedConsole = requestLogConsoleOf(ui)
+      const savedFile = requestLogFileOf(ui)
+      useEffect(() => {
+        setConsoleMode(savedConsole)
+        setFileEnabled(savedFile)
+      }, [savedConsole, savedFile])
+      const collapseDetail = () => {
+        openIdRef.current = null
+        setOpenId(null)
+        setDetail(null)
+      }
       const load = useCallback(async () => {
         const seq = ++seqRef.current
         setBusy(true)
@@ -1050,33 +1195,82 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         setItems(Array.isArray(outcome.data.items) ? outcome.data.items : [])
         setCapacity(nextCapacity)
         setDraftCapacity(String(nextCapacity))
+        // 列表重新加载后旧详情可能与新行不再对应, 展开态一并收起
+        collapseDetail()
       }, [])
       useEffect(() => { if (expanded) load() }, [expanded, load])
-      const filtered = filterRequestLogs(items ?? [], query)
+      // 同一时刻只展开一条: 再点同一条收起, 换条则丢弃上一条的迟到响应
+      const toggleDetail = async (item) => {
+        if (openIdRef.current === item.id) {
+          collapseDetail()
+          return
+        }
+        const id = item.id
+        openIdRef.current = id
+        setOpenId(id)
+        setDetail({ id, loading: true, error: '', item: null })
+        const outcome = await request('GET', '/logs/' + encodeURIComponent(String(id)))
+        if (!aliveRef.current || openIdRef.current !== id) return
+        if (!outcome.ok) {
+          setDetail({ id, loading: false, error: outcome.error, item: null })
+          return
+        }
+        const detailItem = outcome.data?.item
+        if (detailItem === undefined || detailItem === null) {
+          setDetail({ id, loading: false, error: '日志不存在', item: null })
+          return
+        }
+        setDetail({ id, loading: false, error: '', item: detailItem })
+      }
+      const filtered = filterRequestLogs(items ?? [], query, { onlyErrors })
       const visible = filtered.slice(0, limit)
       const rest = filtered.slice(limit)
       const capacityDraft = Number(draftCapacity)
       const capacityValid = draftCapacity !== '' && Number.isInteger(capacityDraft) && capacityDraft >= LOG_LIMIT_MIN && capacityDraft <= LOG_LIMIT_MAX
-      const saveCapacity = async () => {
+      const filtering = query.trim() !== '' || onlyErrors
+      // 保留条数 / 控制台 / 落盘 三项合并提交, 成功后按服务端 ui 回填并重载
+      const saveSettings = async () => {
         if (!capacityValid) {
           setError('保留条数须为 ' + LOG_LIMIT_MIN + '..' + LOG_LIMIT_MAX + ' 整数')
           return
         }
         setSaving(true)
-        const outcome = await request('POST', '/ui-settings', { requestLogLimit: capacityDraft })
+        setError('')
+        const outcome = await request('POST', '/ui-settings', {
+          requestLogLimit: capacityDraft,
+          requestLogConsole: consoleMode,
+          requestLogFile: fileEnabled,
+        })
         if (!aliveRef.current) return
         setSaving(false)
         if (!outcome.ok || outcome.data?.ok === false) {
           setError(outcome.data?.error ?? outcome.error ?? '保存失败')
           return
         }
+        const nextUi = outcome.data?.ui ?? {}
+        setConsoleMode(requestLogConsoleOf(nextUi))
+        setFileEnabled(requestLogFileOf(nextUi))
+        if (Number.isInteger(nextUi.requestLogLimit)) {
+          setCapacity(nextUi.requestLogLimit)
+          setDraftCapacity(String(nextUi.requestLogLimit))
+        }
+        await load()
+      }
+      const clearLogs = async () => {
+        setClearing(true)
         setError('')
+        const outcome = await request('POST', '/logs/clear', {})
+        if (!aliveRef.current) return
+        setClearing(false)
+        if (!outcome.ok || outcome.data?.ok === false) {
+          setError(outcome.data?.error ?? outcome.error ?? '清空失败')
+          return
+        }
+        collapseDetail()
         await load()
       }
       const meta = capacity === null ? '展开后加载' : capacity === 0 ? '已关闭' : items === null ? '展开后加载' : filtered.length + ' 条 / 上限 ' + capacity
-      const emptyText = capacity === 0
-        ? '请求日志已关闭(requestLogLimit=0)。'
-        : '还没有请求经过隧道。日志最多保留 ' + capacity + ' 条。'
+      const emptyText = requestLogEmptyText(capacity, filtering)
       return h('section', { className: 'tu-card tu-card--logs', 'aria-label': '请求日志' },
         h('div', { className: 'tu-card__head' },
           h('button', {
@@ -1101,7 +1295,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               value: query,
               onChange: (event) => { setQuery(event.target.value); setLimit(LOG_PAGE_LIMIT) },
             }),
-            h('span', { className: 'tu-card__meta' }, capacity === 0 ? '日志已关闭' : '仅保留本次运行记录'),
+            h(switchToggle, {
+              checked: onlyErrors,
+              label: '仅错误',
+              onChange: (event) => { setOnlyErrors(event.target.checked); setLimit(LOG_PAGE_LIMIT) },
+            }),
+            h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--danger', disabled: clearing, onClick: clearLogs }, clearing ? '清空中…' : '清空'),
+            h('span', { className: 'tu-card__meta' }, capacity === 0 ? '日志已关闭' : '仅保留本次运行记录')),
+          h('div', { className: 'tu-card__settings' },
             h('label', { className: 'tu-log__capacity' },
               h('span', null, '保留'),
               h('input', {
@@ -1114,18 +1315,35 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 value: draftCapacity,
                 onChange: (event) => setDraftCapacity(event.target.value),
               }),
-              h('span', null, '条'),
-              h('button', {
-                type: 'button',
-                className: 'tu-button tu-button--sm',
-                disabled: saving || !capacityValid,
-                onClick: saveCapacity,
-              }, saving ? '保存中…' : '保存'))),
+              h('span', null, '条')),
+            h('label', { className: 'tu-log__setting' },
+              h('span', null, '控制台'),
+              h('select', {
+                className: 'tu-input tu-input--select',
+                'aria-label': '请求日志控制台输出',
+                value: consoleMode,
+                onChange: (event) => setConsoleMode(event.target.value),
+              }, REQUEST_LOG_CONSOLE_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h(switchToggle, { checked: fileEnabled, label: '落盘', onChange: (event) => setFileEnabled(event.target.checked) }),
+            h('button', {
+              type: 'button',
+              className: 'tu-button tu-button--sm',
+              disabled: saving || !capacityValid,
+              onClick: saveSettings,
+            }, saving ? '保存中…' : '保存'),
+            h('span', { className: 'tu-hint' }, REQUEST_LOG_CONSOLE_HINT),
+            h('span', { className: 'tu-hint' }, REQUEST_LOG_FILE_HINT)),
           items === null
             ? h('div', { className: 'tu-skeleton' }, h('div', { className: 'tu-skeleton__line' }), h('div', { className: 'tu-skeleton__line' }), h('div', { className: 'tu-skeleton__line' }))
             : visible.length === 0
-              ? h('div', { className: 'tu-empty' }, query.trim() === '' ? emptyText : '没有匹配的日志。')
-              : h('div', { className: 'tu-list' }, visible.map((item, index) => h(LogRow, { key: item.seq ?? index, item }))),
+              ? h('div', { className: 'tu-empty' }, emptyText)
+              : h('div', { className: 'tu-list' }, visible.map((item, index) => h(LogRow, {
+                key: item.id ?? index,
+                item,
+                expanded: openId === item.id,
+                detail: openId === item.id ? detail : null,
+                onToggle: toggleDetail,
+              }))),
           rest.length > 0 ? h('div', { className: 'tu-card__more' },
             h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', onClick: () => setLimit(LOG_QUERY_LIMIT) }, '展开其余 ' + rest.length + ' 条')) : null)
           : null)
@@ -1334,7 +1552,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }),
         h(IdleCard, { ui: data.ui, reload: data.reload }),
         h(PortsCard, { onOpen: (item) => setDialog({ mode: 'create', portItem: item }), refreshKey: portsVersion }),
-        h(LogsCard, null),
+        h(LogsCard, { ui: data.ui }),
         dialog === null ? null : h(TunnelDialog, {
           mode: dialog.mode,
           row: dialog.row,

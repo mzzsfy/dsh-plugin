@@ -23,6 +23,7 @@ import { judgeUpstreamSeen, judgeRoundtrip, judgeImportFailures, judgeFinal } fr
 import { probeHostGate } from './gate-probe.mjs'
 import { PLATFORM_GATED_BUNDLES, COMPAT_CHAT_MESSAGE, COMPAT_ANTHROPIC_MESSAGE } from './compat-criteria.mjs'
 import { mintSessionCookie, probeActivation } from './activation-probe.mjs'
+import { catalogProbeEval, resolveCatalog } from './catalog-probe.mjs'
 
 const BOOT_TIMEOUT_MS = 150 * 1000
 const BOOT_SETTLE_MS = 8 * 1000
@@ -365,30 +366,10 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
     { name: 'dismiss-onboarding', eval: dismissOnboardingEval },
     { name: 'wait-after-dismiss', wait: 800 },
     {
+      // 模型目录双路径探测:路径表、页面源码与判定口径都在 catalog-probe.mjs
+      // (新路径优先,旧路径回退;页面内只采集 attempts,判定在 Node 侧同源完成)
       name: 'diag-catalog',
-      eval: `(async () => {
-        const call = async (endpoint) => {
-          const resp = await fetch('/api/' + endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ type: 'client-request', rpcId: 'diag-' + endpoint.replace('/', '-'), method: endpoint, path: '/api/' + endpoint, payload: { args: {} } }),
-          })
-          const text = await resp.text()
-          let body
-          try { body = JSON.parse(text) } catch { body = text.slice(0, 80) }
-          return { status: resp.status, body }
-        }
-        const catalog = await call('session/modelCatalog')
-        const providers = await call('llm/listProviders')
-        const catalogValue = catalog.body?.result?.value
-        return JSON.stringify({
-          catalogStatus: catalog.status,
-          routableProviders: catalogValue?.routableProviders,
-          groups: catalogValue?.groups?.map((g) => ({ id: g?.id, models: g?.models?.map((m) => m?.id) })),
-          failures: catalogValue?.failures ?? catalogValue?.modelErrors,
-          llmProviders: providers.body?.result?.value?.map((p) => p?.id),
-        })
-      })()`,
+      eval: catalogProbeEval(),
     },
     { name: 'type-message', type: { selector: '[contenteditable="true"]', text: chatMessage } },
     { name: 'verify-typed', eval: verifyTypedEval },
@@ -479,13 +460,15 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
   const stepByName = Object.fromEntries((probeResult.results ?? []).map((r) => [r.name, r]))
   // 注册判定以模型目录为准(routableProviders 含 echo-openai):settings/update 运行期
   // 热更与 --seed-gateway 装载期注册两种形态都在目录收敛;宿主对插件 ns 的写入门控
-  // 随世代收紧(0.2.0 起 "no longer configurable"),目录形态不受其影响
-  let catalogEcho = false
-  try {
-    const catalog = JSON.parse(stepByName['diag-catalog']?.value ?? '{}')
-    catalogEcho = (catalog.routableProviders ?? []).includes('echo-openai')
-  } catch { /* 目录步失败按未注册处理 */ }
-  const providerRegistered = catalogEcho
+  // 随世代收紧(0.2.0 起 "no longer configurable"),目录形态不受其影响。
+  // RPC 路径随宿主世代改名(0.2.3-alpha.4 起 models/catalog),两条都探、新路径优先;
+  // 两条都无有效响应时 registered=false,attempts 的状态码与截断后的响应体随
+  // result.json 落档,不吞真实失败
+  const catalog = resolveCatalog(stepByName['diag-catalog']?.value)
+  const providerRegistered = catalog.registered
+  if (catalog.path === null) {
+    log(`[${args.version}] diag-catalog 无有效目录: ${catalog.attempts.map((attempt) => `${attempt.path}=${attempt.status ?? 'n/a'} ${attempt.sample.replace(/\s+/g, ' ')}`).join(' | ') || '(无 attempt)'}`)
+  }
   // 工作区绑定判定走响应体:网关把业务失败包在 HTTP 200 里(result.ok=false),
   // 状态门槛与步骤 ok 均不可见,绑定失败时新建会话不产生会话,type 面即空态假信号
   const workspaceCreated = (() => {
@@ -537,6 +520,9 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
   } catch { /* 无留档 = 零请求 */ }
   return {
     providerRegistered,
+    // 命中的目录 RPC 路径(null = 两条都没有效响应,已判失败)
+    catalogPath: catalog.path,
+    catalogAttempts: catalog.attempts,
     chatDriven,
     chatRoundtrip,
     anthropicDriven,
@@ -766,7 +752,7 @@ async function main() {
     // 模型行为驱动面如 shell 工具调用不在此列——模拟器不发 tool_use,该面归 L1 stub + 真实模型人工轮)
     if (!args.crashOnly) {
       checks.llm = await runLlmVerification(base, token, simulator.port, workDir)
-      log(`[${args.version}] llm provider=${checks.llm.providerRegistered} chat=${checks.llm.chatDriven}/${checks.llm.chatRoundtrip} anthropic=${checks.llm.anthropicDriven}/${checks.llm.anthropicRoundtrip} anthropicUpstream=${checks.llm.anthropicUpstream.seen} affinity=[${checks.llm.anthropicUpstream.affinityHeaders.join(',')}] userId=${checks.llm.anthropicUpstream.userId ?? '(无)'} upstream=${checks.llm.upstreamSeen} paths=${checks.llm.upstreamKinds.join(',') || '(无)'}`)
+      log(`[${args.version}] llm provider=${checks.llm.providerRegistered} catalog=${checks.llm.catalogPath ?? '(无)'} chat=${checks.llm.chatDriven}/${checks.llm.chatRoundtrip} anthropic=${checks.llm.anthropicDriven}/${checks.llm.anthropicRoundtrip} anthropicUpstream=${checks.llm.anthropicUpstream.seen} affinity=[${checks.llm.anthropicUpstream.affinityHeaders.join(',')}] userId=${checks.llm.anthropicUpstream.userId ?? '(无)'} upstream=${checks.llm.upstreamSeen} paths=${checks.llm.upstreamKinds.join(',') || '(无)'}`)
     }
     // --keep:宿主与模拟器存活导出(后续 l3-probe 接管跑 UI 专项);
     // 桥重指不还原会污染宿主解析,keep 路径必须在还原桥之后退出

@@ -1,4 +1,4 @@
-// 「允许 ai 使用」开关注册面 BDD: 开关决定 tunnel_open/list/ports/close/logs 是否向 ai 注册,
+// 「允许 ai 使用」开关注册面 BDD: 开关决定 tunnel 统一入口工具是否向 ai 注册,
 // 关闭即注销(干净禁用), GUI/REST 同表不受影响。覆盖双形态读写:
 // legacy 设置节(watch 回写)与 0.1.7+ volatile ref(loader 原地热更 + loader/volatile-update)。
 import test from 'node:test'
@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { busStub, resetBusStub } from './_mocks.common-tools.mjs'
 import { FakeHost } from './support/fake-host.mjs'
 
-const TOOL_NAMES = ['tunnel_open', 'tunnel_list', 'tunnel_ports', 'tunnel_close', 'tunnel_logs']
+const TOOL_NAMES = ['tunnel']
 
 // 工具注册面桩: 只关心「谁被注册/何时被注销」
 function createToolsService() {

@@ -30,46 +30,61 @@ async function respond(terminal, query) {
 
 // 按查询出现位置分段:先写查询之前的内容,再取当时的光标应答,位置与查询发生的时刻一致。
 // matchAll 复制正则,多终端并发消费输出时不会共享 lastIndex。
-async function dispatch(original, terminal, data) {
-  if (typeof data !== 'string' || !data.includes('\x1b[')) return original.call(terminal, data)
+const createDispatcher = (record) => async function dispatch(terminal, data) {
+  if (typeof data !== 'string' || !data.includes('\x1b[')) return record.original.call(terminal, data)
   const answered = new Set()
   let cursor = 0
   for (const match of data.matchAll(QUERY_PATTERN)) {
     const chunk = data.slice(cursor, match.index)
-    if (chunk !== '') await original.call(terminal, chunk)
+    if (chunk !== '') await record.original.call(terminal, chunk)
     cursor = match.index + match[0].length
     if (answered.has(match[0])) continue
     answered.add(match[0])
     await respond(terminal, match[0])
   }
-  if (cursor < data.length) await original.call(terminal, data.slice(cursor))
+  if (cursor < data.length) await record.original.call(terminal, data.slice(cursor))
 }
 
 export function createTerminalReply(logger) {
-  let prototype
-  let original
-  let patched
+  const token = Symbol('terminal reply generation')
+  // 每个原型只保留一条包装记录,记录留在原型上;世代只替换记录里的派发器。
+  // 卸载后包装若仍被别的插件包在链里,记录退化为直通而不是调用被置空的引用,
+  // 新世代则直接接管这条包装(不叠到外层之上,否则外层卸载会把叠上去的那层还原掉)。
+  const records = new Map()
   let warned = false
 
+  const isInstalled = () => [...records.values()].some((record) => record.owner === token)
+
+  const adopt = (proto, record) => {
+    record.owner = token
+    record.dispatcher = createDispatcher(record)
+    records.set(proto, record)
+    return true
+  }
+
   const install = (terminal) => {
-    if (prototype?.[PATCHED] === true) return true
     if (!hasReplyShape(terminal)) return false
     const proto = Object.getPrototypeOf(terminal)
     if (typeof proto?.output !== 'function') return false
-    prototype = proto
-    if (proto[PATCHED] === true) return true
-    original = proto.output
-    patched = function output(data) { return dispatch(original, this, data) }
-    proto[PATCHED] = true
-    proto.output = patched
-    return true
+    const known = records.get(proto) ?? proto[PATCHED]
+    if (typeof known?.patched === 'function') return adopt(proto, known)
+    // 包装恒定持有自己的 original,派发器置空只是回到直通,任何世代都不会拿到 undefined
+    const record = { original: proto.output, patched: undefined, dispatcher: undefined, owner: undefined }
+    record.patched = function output(data) {
+      return typeof record.dispatcher === 'function'
+        ? record.dispatcher(this, data)
+        : record.original.call(this, data)
+    }
+    proto[PATCHED] = record
+    proto.output = record.patched
+    return adopt(proto, record)
   }
 
   return {
     install,
     // 惰性安装:宿主可能尚未创建终端,拿到任意实例即可 patch 原型覆盖全部终端
     ensure(controller) {
-      if (prototype?.[PATCHED] === true) return true
+      if (isInstalled()) return true
       let seen = false
       for (const owner of controller?.owners?.values?.() ?? []) {
         for (const terminal of owner?.terminals?.values?.() ?? []) {
@@ -84,17 +99,21 @@ export function createTerminalReply(logger) {
       }
       return false
     },
-    get installed() { return prototype?.[PATCHED] === true },
-    // 只有当前原型仍指向本实例安装的包装时才还原,避免多实例/HMR 交错卸掉别人的补丁
+    get installed() { return isInstalled() },
     dispose() {
-      const owned = patched !== undefined && prototype?.output === patched
-      if (owned) {
-        prototype.output = original
-        delete prototype[PATCHED]
+      for (const [proto, record] of records) {
+        // 已被新世代接管的记录归它所有,本代不得改回直通或叠回原型
+        if (record.owner !== token) continue
+        record.owner = undefined
+        record.dispatcher = undefined
+        if (proto[PATCHED] !== record || proto.output !== record.patched) {
+          // 外层包装仍在顶部:保留包装供新世代接管,现在起只做直通
+          continue
+        }
+        proto.output = record.original
+        delete proto[PATCHED]
       }
-      prototype = undefined
-      original = undefined
-      patched = undefined
+      records.clear()
     },
   }
 }

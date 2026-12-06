@@ -6,6 +6,14 @@
 
 ![主面板](https://raw.githubusercontent.com/mzzsfy/dsh-plugin/main/assets/screenshots/dsh-tunnel/board.png)
 
+## 0.6.0 变化
+
+- ai 工具面合并为单个 `tunnel` 入口,按 `action` 分发 `open`/`list`/`ports`/`close`/`logs`;旧的 `tunnel_open`/`tunnel_list`/`tunnel_ports`/`tunnel_close`/`tunnel_logs` 移除。
+- 请求日志补齐排障字段:目标端口、客户端地址、响应字节、总耗时(转发结束或 WS 关闭)、请求/响应头白名单(`cookie` 与认证头不记录)。
+- 读取面支持按状态档位(`errors/server/client/aborted`)、慢请求(`minMs`)、时间窗(`sinceMinutes`)过滤,并返回聚合摘要(按隧道/状态分布/高频错误/最大耗时);单条详情带头部,支持清空。
+- 新增输出端:`requestLogConsole`(`off/error/all`,默认 `error`)输出到宿主终端,`requestLogFile`(默认关闭)按 JSONL 落盘 `dataDir/requests.log`,2MiB 轮转一份。
+- GUI 日志卡:点击行展开请求详情、`仅错误`筛选、`清空`、控制台级别与落盘开关(与保留条数同一次保存)。
+
 ## 0.3.0 变化
 
 - 新增内存环形请求日志:记录 HTTP 与 WebSocket 转发的时间/隧道/方法/路径/状态/耗时/错误,默认保留 500 条,可在设置分区展开后调整(0..2000,0 关闭),不落盘。
@@ -44,11 +52,11 @@
 
 - GUI: 设置 > 穿透隧道。顶部「手动添加」;「本机服务」默认折叠, 展开后按端口/进程/地址过滤, 一键开放;行内「打开/复制/停用(启用)/⋯」, 停启直接生效不经过菜单;`⋯` 里有复制局域网地址、编辑(可改名)、删除(二次确认)。菜单挂在 body 上, 不会被设置面板滚动区裁剪。「空闲自动停用」卡片提供开关与分钟数。
 - 底部状态条: 有启用隧道时出现在窗口最底部(宿主 `shell.bottom`), 固定单行。单条显示名称与开放时长, 多条显示「隧道 N 条运行中」;有超过 24 小时未关的追加警示文案。悬停可看全部地址。点击左侧摘要, 打开与设置分区同一套内容的内嵌管理弹窗(创建/编辑/停用/删除);右侧「停止」一键停止全部隧道——只停用不删除, 条目、目标端口与统计保留, 可在设置分区逐条重新启用;已建立的 WebSocket 会断开, 进行中的 HTTP 响应继续到结束, 之后回落宿主。停用隧道不计入;超过 24 小时未关时,单条时长用警示色、多条追加「有隧道开放超过 24 小时」。无隧道、加载中或旧宿主无该槽时不渲染, 不占高度。
-- ai: `tunnel_open(targetPort, name?, entry?)` / `tunnel_list(probe?)` / `tunnel_ports(all?, refresh?, limit?)` / `tunnel_close(name)` / `tunnel_logs(name?, limit?)`。「允许 ai 使用」关闭即向 ai 注销工具, GUI/REST 不受影响。
+- ai: 单一入口 `tunnel(action, name?, port?, limit?, query?, options?)`,action 取 `open(port, name?, options.entry?)` / `list(options.refresh?)` / `ports(limit?, options.refresh?)` / `close(name)` / `logs(name?, limit?, query?)`;查询条件用 URL 串(如 `status=errors&minMs=200&detail=1`)。「允许 ai 使用」关闭即向 ai 注销工具, GUI/REST 不受影响。
 - 自动命名: 省略 `name` 时服务端生成 `app-<port>`, 冲突自动加 `-2`;显式重名返回 400。
 - 访问地址: path 为同源 `/p/<name>/`;subdomain 按当前域名派生 `<name>.<域名>`, IP/localhost 访问退回 `<name>.localhost` 并标注仅本机。
 - 状态: 停用 > 路由错误 > 健康探测(在线/离线) > 未检测;健康探测为 TCP `localhost` 500ms, 缓存 3s, 不做 HTTP/title 探测。
-- 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetPort/entry/enabled/createdAt/autoStoppedAt`;运行期统计(请求数/错误数/最近访问)与请求日志不落盘。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504。
+- 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetPort/entry/enabled/createdAt/autoStoppedAt`;运行期统计(请求数/错误数/最近访问)不落盘;请求日志默认只在内存, 显式开启 `requestLogFile` 后追加到 `requests.log`。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504。
 
 ## 空闲自动停用
 
@@ -58,15 +66,16 @@
 - 启动恢复时以激活时刻为计时起点:不因旧盘数据在启动瞬间误停正在用的隧道;每次重启最多再给一个阈值, 旧空闲时长不继承, 不会变成永久开放。
 - 阈值缺失或损坏(配置被改坏、旧形态)回退默认 10 而不是 0:关闭必须显式选择。
 - GUI: 设置 > 穿透隧道「空闲自动停用」卡片, 开关 + 分钟数, 保存即时生效;有隧道时列表头显示当前策略(`空闲 10 分钟自动停用` / `空闲停用已关闭`), 空列表只显示条数。
-- ai: `tunnel_open` 返回值带 `idleStopMinutes`;`tunnel_list` 行带 `lastAccessAt` 与 `autoStoppedAt`;需要继续访问时重新 open 同名隧道即可恢复。
+- ai: `tunnel(action='open')` 返回值带 `idleStopMinutes`;`tunnel(action='list')` 行带 `lastAccessAt` 与 `autoStoppedAt`;需要继续访问时重新 open 同名隧道即可恢复。
 
 ## 请求日志
 
-- 内存环形缓冲, 全局一份, 默认保留最近 500 条(`requestLogLimit`, 0 关闭, 上限 2000);插件停用或宿主重启即清空, 不写磁盘。
-- 记录 HTTP 与 WebSocket upgrade: `at`(请求开始时间)/`tunnel`/`kind`(http/ws)/`method`/`path`(客户端原始 URL, 截断)/`status`(结果状态码: 上游响应码, 插件判定 502/504, 0 表示客户端提前断开)/`ms`(到响应头的耗时)/`error`(失败原因)。
-- GUI: 设置 > 穿透隧道底部「请求日志」卡片, 默认折叠;展开或点「刷新」才请求, 不做轮询;支持按隧道/路径/状态过滤, 首屏 50 条、其余一次展开;展开后可改保留条数(0..2000, 0 关闭), 保存即时生效并物理裁剪旧条目, 调高不复现, 保存后重新加载。
-- REST: `GET /api/tunnel/logs?name=<隧道>&limit=<1..2000>` → `{ok, items, limit}`(`limit` 为当前容量上限);`POST /api/tunnel/ui-settings` 请求体 `{aiTools?}` 或 `{requestLogLimit?}`, 回 `{ok, ui}`。
-- ai: `tunnel_logs(name?, limit?)` 返回同一份缓冲;`aiTools` 关闭时一并注销。
+- 内存环形缓冲, 全局一份, 默认保留最近 500 条(`requestLogLimit`, 0 关闭, 上限 2000);插件停用或宿主重启即清空。容量为 0 时连输出端(控制台/文件)也一并停记。
+- 条目字段:`id`(单调序号, 供单条详情)/`at`(请求开始)/`tunnel`/`targetPort`/`client`(客户端地址)/`kind`(http/ws)/`method`/`path`(客户端原始 URL, 截断)/`status`(上游响应码, 插件判定 502/504, 0 表示客户端提前断开)/`ms`(到响应头或 WS 握手的耗时)/`durationMs`(转发结束或 WS 关闭的总耗时)/`bytes`(HTTP 响应体字节)/`error`(失败原因)/`reqHeaders`/`resHeaders`(白名单头, 仅详情与 `detail=1` 返回)。头部只记录排障相关项, `cookie`/`authorization`/`set-cookie` 永不进入日志。
+- 输出端: `requestLogConsole`(`off`/`error`/`all`, 默认 `error`)把完成后的条目以 `dsh-tunnel: <状态> <方法> <隧道> <路径> <耗时> [字节] client=… target=… [error=…]` 打到宿主终端, 失败/中断用 warn, 其余用 info;`requestLogFile`(默认关闭)按 JSONL 追加到 `dataDir/requests.log`(2MiB 轮转一份 `.1`, 不含头部), 写盘失败只告警一次并在本次开启期间不再重试。
+- GUI: 设置 > 穿透隧道底部「请求日志」卡片, 默认折叠;展开或点「刷新」才请求, 不做轮询;搜索框与「仅错误」开关组合过滤, 首屏 50 条、其余一次展开;点击某行懒加载该条详情(客户端/目标端口/首字节耗时/总耗时/字节/请求头/响应头/错误);「清空」只清内存与当前显示, 不影响转发;展开后可改保留条数、控制台级别与落盘开关, 一次保存即时生效并物理裁剪旧条目, 调高不复现。
+- REST: `GET /api/tunnel/logs?name=&limit=&status=&minMs=&sinceMinutes=&detail=1` → `{ok, limit, total, returned, items, summary}`(`limit` 为当前容量上限, `summary` 含按隧道聚合/状态分布/高频错误/最大耗时);`GET /api/tunnel/logs/:id` 返回单条详情;`POST /api/tunnel/logs/clear` 清空;`POST /api/tunnel/ui-settings` 请求体可含 `aiTools`/`requestLogLimit`/`requestLogConsole`/`requestLogFile`/`idleStopMinutes`, 回 `{ok, ui}`。
+- ai: `tunnel(action='logs', query='status=errors&minMs=200&detail=1', limit?, name?)` 返回同一份缓冲与摘要;查询串与 REST 参数同义, 非法键或档位报错;`aiTools` 关闭时一并注销。日志包含客户端地址与路径, 排障够用但不做审计, 长期留存请按需开启落盘并自行管理文件。
 
 ## REST
 
@@ -74,9 +83,10 @@
 - `POST /api/tunnel/tunnels` → 创建;`PATCH /api/tunnel/tunnels/:name` → `{name?, targetPort?, entry?, enabled?}`(改名会重建路由并回收旧地址连接);`DELETE /api/tunnel/tunnels/:name`(删除条目)
 - `POST /api/tunnel/stop` → 停止全部: 只把每条置 `enabled:false` 并摘路由/回收 upgrade, 条目保留;回 `{ok, stopped, total}`(`stopped` 为本次由启用转停用的条数, `total` 为条目总数, 重复调用幂等)
 - `GET /api/tunnel/ports?all=1&refresh=1`;`GET /api/tunnel/probe?port=8090`
-- `GET /api/tunnel/logs?name=<隧道>&limit=<1..2000>` → `{ok, items, limit}`
-- `GET /api/tunnel/status` → `{ui,total,lanOrigin}`(`ui` 含 `aiTools/requestLogLimit/idleStopMinutes`)
-- `POST /api/tunnel/ui-settings` 请求体 `{aiTools?}` 或 `{requestLogLimit?}` 或 `{idleStopMinutes?}`(0..1440 整数), 回 `{ok, ui}`
+- `GET /api/tunnel/logs?name=&limit=&status=&minMs=&sinceMinutes=&detail=1` → `{ok, limit, total, returned, items, summary}`
+- `GET /api/tunnel/logs/:id` → `{ok, item}`(带头部);`POST /api/tunnel/logs/clear` → `{ok, cleared}`
+- `GET /api/tunnel/status` → `{ui,total,lanOrigin}`(`ui` 含 `aiTools/requestLogLimit/requestLogConsole/requestLogFile/idleStopMinutes`)
+- `POST /api/tunnel/ui-settings` 请求体 `{aiTools?}` / `{requestLogLimit?}` / `{requestLogConsole?}` / `{requestLogFile?}` / `{idleStopMinutes?}`, 回 `{ok, ui}`
 
 所有写路由强制 JSON 且校验 Origin 与 Host 同源(浏览器 CSRF 防线);每个路由先走宿主 `connection.requestRejection` 闸门。
 
@@ -86,10 +96,10 @@
 
 ## 验证
 
-- `npm test`: 215 用例全绿, 覆盖双入口行为、故障边界、REST/CSRF/超限 413、统一路由闸门、ai 开关注销、端口发现、自动命名、enabled/PATCH、IPv6 目标、状态矩阵、请求日志(环形滚动/容量 0/按名过滤/HTTP 与 WS 埋点/HTTP 502/504/WS 502/504/404/客户端断开/物理裁剪/REST 过滤)、空闲自动停用(默认阈值/在途请求不中断/0 关闭/非法值回退与 400/手动启用重置/WS 回收/重启计时起点/落盘恢复/客户端断开收尾/编辑在途不误停/自动停用后手动停用/重新启用给满窗口/坏配置回退/阈值回填与编辑保护/设置卡片往返)、停止全部(路由全摘/upgrade 回收/条目保留为停用/幂等/重启不恢复/REST 计数/写路由闸门)、行内快捷停启(PATCH 直达/无需菜单/启用停用标签)、设置分区与底部状态条注册、可见性门控、空态判定、超时摘要、常量同源(状态条渲染与弹窗交互由真机覆盖)。
+- `npm test`: 265 用例全绿, 覆盖双入口行为、故障边界、REST/CSRF/超限 413、统一路由闸门、ai 开关注销与统一入口分发、端口发现、自动命名、enabled/PATCH、IPv6 目标、状态矩阵、请求日志(环形滚动/容量 0/按名与状态/慢请求/时间窗过滤/摘要聚合/单条详情/清空/头部白名单/HTTP 与 WS 埋点/HTTP 502/504/WS 502/504/404/客户端断开/物理裁剪/REST 过滤与控制台输出与 JSONL 落盘轮转)、空闲自动停用(默认阈值/在途请求不中断/0 关闭/非法值回退与 400/手动启用重置/WS 回收/重启计时起点/落盘恢复/客户端断开收尾/编辑在途不误停/自动停用后手动停用/重新启用给满窗口/坏配置回退/阈值回填与编辑保护/设置卡片往返)、停止全部(路由全摘/upgrade 回收/条目保留为停用/幂等/重启不恢复/REST 计数/写路由闸门)、行内快捷停启(PATCH 直达/无需菜单/启用停用标签)、设置分区与底部状态条注册、可见性门控、空态判定、超时摘要、常量同源(状态条渲染与弹窗交互由真机覆盖)。
 - 隔离宿主 + 真机浏览器: 设置分区可见、创建/打开/停用/启用/编辑/删除、path/subdomain 转发与统计更新;底部状态条随隧道出现/消失,单条/多条文案正确,点击打开内嵌管理弹窗,嵌套弹窗 Esc 只关最上层。
 - 停止全部与行内快捷停启真机(0.2.2-rc.5, 2026-12-04): 行内「停用」即时 PATCH 且标签转「启用」、底部条条数同步;「启用」恢复;点底部「停止」后 toast 报停止条数、底部条消失、`/api/tunnel/tunnels` 三条全 disabled、`tunnels.json` 保留三条 `enabled:false`(随后 `appstop`/`webstop` 又被手动启用, 现为 `enabled:true`, `idlecheck` 仍为自动停用;停用期状态仅文字留档);亮/暗主题与 375px 下按钮可见、无横向溢出。
-- 请求日志卡真机(0.2.2-rc.1, 2026-11-23): 折叠不请求、展开加载、200/404 条目、容量 2/0/500 即时生效、375px 无横向滚动、暗色主题。
+- 请求日志卡真机(0.2.2-rc.1, 2026-11-23): 折叠不请求、展开加载、200/404 条目、容量 2/0/500 即时生效、375px 无横向滚动、暗色主题。统一入口与日志增强(0.6.0)待本轮真机复验。
 - 空闲自动停用真机(0.2.2-rc.5, 2026-12-04): 有隧道时列表头显示「空闲 10 分钟自动停用」;改 1 分钟后无访问自动停用并回落 404、行内标「空闲自动停用」、状态条消失、`tunnels.json` 同步 `enabled:false + autoStoppedAt`;手动启用恢复并重置计时;改 0 后空闲 95s 仍开放。未验证:重启保持停用(仅 L1)、暗色主题(卡片只复用既有 `--tu-*` token, 无新增色值)。
 
 ## dsh 版本兼容

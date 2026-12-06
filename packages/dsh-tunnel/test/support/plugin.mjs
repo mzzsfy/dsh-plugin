@@ -72,8 +72,11 @@ export async function applyPlugin(webServer, options = {}) {
   const originalWarn = console.warn
   console.warn = (...args) => warnings.push(args.join(' '))
   let dispose
-  const config = { connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT, dataDir }
-  if (options.requestLogLimit !== undefined) config.requestLogLimit = options.requestLogLimit
+  // 默认关掉控制台输出, 避免错误用例的日志行污染测试输出; 专门用例显式开启
+  const config = { connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT, dataDir, requestLogConsole: 'off' }
+  for (const key of ['requestLogLimit', 'requestLogConsole', 'requestLogFile', 'aiTools', 'idleStopMinutes']) {
+    if (options[key] !== undefined) config[key] = options[key]
+  }
   try {
     dispose = apply(ctx, config)
   } finally {
@@ -94,9 +97,28 @@ export function toolOf(plugin, name) {
   return tool
 }
 
-export const open = (plugin, args) => toolOf(plugin, 'tunnel_open').execute(args)
-export const list = (plugin, args = {}) => toolOf(plugin, 'tunnel_list').execute(args)
-export const close = (plugin, name) => toolOf(plugin, 'tunnel_close').execute({ name })
+// 工具参数不允许 undefined: 统一在夹具里剔除未给出的键
+const compact = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined))
+export const open = (plugin, { name, targetPort, entry } = {}) => toolOf(plugin, 'tunnel').execute(compact({
+  action: 'open',
+  name,
+  port: targetPort,
+  options: entry === undefined ? undefined : { entry },
+}))
+export const list = (plugin, { probe } = {}) => toolOf(plugin, 'tunnel').execute(compact({
+  action: 'list',
+  options: probe === undefined ? undefined : { refresh: probe },
+}))
+export const close = (plugin, name) => toolOf(plugin, 'tunnel').execute(compact({ action: 'close', name }))
+export const logs = (plugin, { name, limit, status, minMs, sinceMinutes, detail } = {}) => {
+  const params = new URLSearchParams()
+  if (status !== undefined && status !== null) params.set('status', status)
+  if (minMs !== undefined) params.set('minMs', String(minMs))
+  if (sinceMinutes !== undefined) params.set('sinceMinutes', String(sinceMinutes))
+  if (detail === true) params.set('detail', '1')
+  const query = params.toString()
+  return toolOf(plugin, 'tunnel').execute(compact({ action: 'logs', name, limit, query: query === '' ? undefined : query }))
+}
 
 export function storeRows(dataDir) {
   try {
