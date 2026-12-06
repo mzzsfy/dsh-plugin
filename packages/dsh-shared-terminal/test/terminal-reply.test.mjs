@@ -150,6 +150,66 @@ test('Given two responders sharing a prototype, When the first is disposed, Then
   assert.deepEqual(written, ['\x1b[1;1R'])
 })
 
+// 每个追踪原型的用例都从裸原型起算: 记录以 Symbol 挂在原型的公开约定, 用例间不得互相带脏
+const PATCHED = Symbol.for('@mzzsfy/dsh-shared-terminal/terminal-reply')
+function bare(t, proto) {
+  const base = proto.output
+  t.after(() => { proto.output = base; delete proto[PATCHED] })
+  return base
+}
+
+// Given 别的插件在本插件之上加了包装, When 本插件卸载, Then 输出经残留包装直通且不抛错
+test('Given an outer wrapper above the responder, When it is disposed, Then output still passes through', async (t) => {
+  const { terminal, written } = fixture(t)
+  const proto = Object.getPrototypeOf(terminal)
+  bare(t, proto)
+  const reply = createTerminalReply()
+  t.after(() => reply.dispose())
+  assert.equal(reply.install(terminal), true)
+  const inner = proto.output
+  proto.output = function outer(data) { return inner.call(this, data) }
+  reply.dispose()
+  await terminal.output('plain text')
+  assert.equal(terminal.sequence, 1)
+  assert.deepEqual(written, [])
+})
+
+// Given 已卸载的应答器被外层包装持有, When 新世代安装, Then 接管残留包装而不叠加, 查询仍被应答
+test('Given a disposed responder under an outer wrapper, When a new generation installs, Then it takes over the wrapper in place', async (t) => {
+  const { terminal, written } = fixture(t)
+  const proto = Object.getPrototypeOf(terminal)
+  bare(t, proto)
+  const first = createTerminalReply()
+  const second = createTerminalReply()
+  t.after(() => { first.dispose(); second.dispose() })
+  assert.equal(first.install(terminal), true)
+  const inner = proto.output
+  const outer = function outer(data) { return inner.call(this, data) }
+  proto.output = outer
+  first.dispose()
+  assert.equal(second.install(terminal), true)
+  // 顶部仍是外层包装: 新世代接管的是链里的旧包装, 没有叠出第三层
+  assert.equal(proto.output, outer)
+  await terminal.output('\x1b[6n')
+  assert.deepEqual(written, ['\x1b[1;1R'])
+})
+
+// Given 两代共享同一原型, When 旧代在新代接管后卸载, Then 新代继续应答且原型不被旧代还原
+test('Given a taken-over responder, When the earlier generation is disposed, Then the later one keeps answering', async (t) => {
+  const { terminal, written } = fixture(t)
+  const proto = Object.getPrototypeOf(terminal)
+  bare(t, proto)
+  const first = createTerminalReply()
+  const second = createTerminalReply()
+  t.after(() => { first.dispose(); second.dispose() })
+  assert.equal(first.install(terminal), true)
+  assert.equal(second.install(terminal), true)
+  first.dispose()
+  assert.equal(second.installed, true)
+  await terminal.output('\x1b[6n')
+  assert.deepEqual(written, ['\x1b[1;1R'])
+})
+
 // Given 已安装的应答器,When 卸载,Then 原型恢复且查询重新进入原输出通路
 test('Given an installed responder, When disposed, Then the prototype is restored', async (t) => {
   const { terminal, written } = fixture(t)
