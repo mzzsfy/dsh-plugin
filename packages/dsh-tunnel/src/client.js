@@ -472,6 +472,13 @@ const CSS = `
 .tu-set-head__actions{display:flex;align-items:center;gap:var(--tu-space-2);flex:0 0 auto}
 .tu-card{background:var(--tu-bg-sub);border:.5px solid var(--tu-border);border-radius:var(--tu-radius);overflow:visible}
 .tu-card__head{display:flex;align-items:center;gap:var(--tu-space-2);min-height:44px;padding:0 var(--tu-space-4);border-bottom:.5px solid var(--tu-border)}
+/* 可展开卡头: 整行即热区, 右侧操作区独立成兄节点避免误触折叠 */
+.tu-card__head--toggle{padding:0 var(--tu-space-2) 0 0}
+.tu-card__toggle{display:flex;align-items:center;gap:var(--tu-space-2);flex:1 1 auto;min-width:0;align-self:stretch;padding:0 var(--tu-space-3);border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.tu-card__toggle:hover{background:var(--tu-hover)}
+.tu-card__toggle:focus-visible{outline:2px solid var(--tu-business);outline-offset:-2px}
+.tu-card__chev{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 auto;color:var(--tu-text-sub);font-size:11px;line-height:14px;pointer-events:none}
+.tu-card__head--toggle .tu-card__actions{padding-right:var(--tu-space-2)}
 .tu-card__title{margin:0;font-size:14px;font-weight:600;white-space:nowrap}
 .tu-card__meta{margin-left:auto;color:var(--tu-text-dim);font-size:12px;white-space:nowrap}
 .tu-card__actions{display:flex;align-items:center;gap:var(--tu-space-2)}
@@ -603,8 +610,9 @@ const CSS = `
   .tu-card--logs .tu-card__settings .tu-hint{flex:1 1 100%}
 }
 @container tu-set (max-width:380px){
-  .tu-card--ports .tu-card__head{flex-wrap:wrap;row-gap:6px}
-  .tu-card--ports .tu-card__actions{margin-left:0;width:100%;justify-content:flex-end}
+  .tu-card__head--toggle{flex-wrap:wrap;row-gap:6px;padding-bottom:var(--tu-space-1)}
+  .tu-card__head--toggle .tu-card__toggle{flex:1 1 100%;min-height:44px;padding:0 var(--tu-space-3)}
+  .tu-card__head--toggle .tu-card__actions{margin-left:auto;width:auto}
 }
 /* 底部状态条与设置分区共享 token; 无隧道时组件返回 null, 不占宿主高度 */
 .tu-bottom{background:var(--tu-bg);border-top:.5px solid var(--tu-border-2);color:var(--tu-text);font-size:12px;line-height:18px}
@@ -1073,16 +1081,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       useEffect(() => { if (expanded && ports !== null) load(true) }, [refreshKey]) // 隧道增删改后同步“已开放”标记
       const view = portView(ports ?? [], { query, showAll, limit })
       return h('section', { className: 'tu-card tu-card--ports', 'aria-label': '本机服务' },
-        h('div', { className: 'tu-card__head' },
+        h('div', { className: 'tu-card__head tu-card__head--toggle' },
           h('button', {
             type: 'button',
-            className: 'tu-button tu-button--ghost tu-button--sm',
+            className: 'tu-card__toggle',
             'aria-expanded': expanded,
             'aria-label': expanded ? '收起本机服务' : '展开本机服务',
             onClick: () => setExpanded(!expanded),
-          }, expanded ? '▾' : '▸'),
-          h('h3', { className: 'tu-card__title' }, '本机服务'),
-          h('span', { className: 'tu-card__meta' }, ports === null ? '展开后扫描' : view.total + ' 个端口'),
+          },
+            h('span', { className: 'tu-card__chev', 'aria-hidden': 'true' }, expanded ? '▾' : '▸'),
+            h('h3', { className: 'tu-card__title' }, '本机服务'),
+            h('span', { className: 'tu-card__meta' }, ports === null ? '展开后扫描' : view.total + ' 个端口')),
           h('div', { className: 'tu-card__actions' },
             h(switchToggle, { checked: showAll, onChange: (event) => setShowAll(event.target.checked), label: '显示全部' }),
             h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', disabled: busy, onClick: () => load(true) }, busy ? '扫描中…' : '重新扫描'))),
@@ -1272,16 +1281,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const meta = capacity === null ? '展开后加载' : capacity === 0 ? '已关闭' : items === null ? '展开后加载' : filtered.length + ' 条 / 上限 ' + capacity
       const emptyText = requestLogEmptyText(capacity, filtering)
       return h('section', { className: 'tu-card tu-card--logs', 'aria-label': '请求日志' },
-        h('div', { className: 'tu-card__head' },
+        h('div', { className: 'tu-card__head tu-card__head--toggle' },
           h('button', {
             type: 'button',
-            className: 'tu-button tu-button--ghost tu-button--sm',
+            className: 'tu-card__toggle',
             'aria-expanded': expanded,
             'aria-label': expanded ? '收起请求日志' : '展开请求日志',
             onClick: () => setExpanded(!expanded),
-          }, expanded ? '▾' : '▸'),
-          h('h3', { className: 'tu-card__title' }, '请求日志'),
-          h('span', { className: 'tu-card__meta' }, meta),
+          },
+            h('span', { className: 'tu-card__chev', 'aria-hidden': 'true' }, expanded ? '▾' : '▸'),
+            h('h3', { className: 'tu-card__title' }, '请求日志'),
+            h('span', { className: 'tu-card__meta' }, meta)),
           h('div', { className: 'tu-card__actions' },
             h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', disabled: busy, onClick: load }, busy ? '加载中…' : '刷新'))),
         error !== '' ? h('div', { style: { padding: '8px 16px' } }, h(Notice, { tone: 'danger' }, error)) : null,
