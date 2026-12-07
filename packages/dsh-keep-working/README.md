@@ -74,15 +74,23 @@
 - `resumeGoals`:默认开启,与宿主“重启后 disarm”的默认相反,这是本插件有意的行为差异;同时覆盖被宿主预检拒绝打成 `blocked` 的目标
 - `resumePausedGoals`:默认关闭,暂停是人的决定
 - `classify`:默认关闭,所有 `error` 都会重试(超过快重试额度后转低频,不停止);开启后只跳过请求结构类永久错误(上下文超限、`INVALID_ARGS`、`NO_ADAPTER`、`MISSING_CREDENTIAL`、prompt 变量缺失)。鉴权、余额、模型不存在、401/403 等上游级错误始终重试:中转服务后面可能还有别的上游,换一条通道就可能成功;队列里有人的输入时该开关同样不生效
-- `closureReminderTokens`:默认 30000,`0` 关闭。回合内累计新增这么多 token 时,向该会话补一条结案提醒(复用 `closureText`)。只有 `enforceClosure` 开启、未全局暂停、非子会话时才注入
+- `closureReminderTokens`:默认 30000,`0` 关闭。起注水位之后累计新增这么多 token 时,向该会话补一条结案提醒(复用 `closureText`)。只有 `enforceClosure` 开启、未全局暂停、非子会话时才注入
+- `closureReminderFloorTokens`:默认 60000,`0` 表示从零开始累计。表面计量到这个值才落基线、开始累计增量,之前一律不注入
+- `closureReminderToolCalls`:默认 20,`0` 表示只看计量。两次提醒之间至少要发生的工具调用次数,不满足时计量额度照常前移、次数继续累计,留给下一步
 
 ## 增量提醒
 
 结案规则本身经系统提示词常驻,每一步都会下发;增量提醒解决的是同一份提示词在很长的上下文里被稀释——它不改变规则内容,只在增量够了之后把规则重新放到模型眼前。
 
-判定口径:每一步读一次 `ctx.tokenMeter.measure(session).totalTokens`,增量 = 当前值 − 基线值,达到 `closureReminderTokens` 才注入,注入后基线前移。**计量下降时重锚基线**:工具结果剪枝(默认阈值 8192 字符)和压缩都会改写表面,使计量变小;不重锚的话增量会停在原地甚至变负,提醒从此不再发出。这是实测到的主要失效形态,也是本实现唯一非显然的地方。
+判定口径:每一步读一次 `ctx.tokenMeter.measure(session).totalTokens`。首次到达起注水位(`closureReminderFloorTokens`)的那一步只落基线、不注入,之后增量 = 当前值 − 基线值;增量达到 `closureReminderTokens` **且**自上次提醒以来的工具调用达到 `closureReminderToolCalls` 才注入,注入后基线前移、工具计数清零。默认节奏因此是 90k 首注(60k 水位 + 30k 增量),之后每涨 30k 且期间调够 20 次工具各注一次。
 
-注入走 `agent.inject()`,来源标记为 `keep-working:reminder`:它不是真人输入,不参与回合发起、排队唤醒与连续计数,也不会被当成用户插话。被宿主拒绝的步骤(`pre-step` 返回 `reject`)不消耗额度。
+**只看计量会连发**:一次大输入、一次大输出就能顶满阈值,相邻两步各注一次。工具次数闸门是为了把两次提醒拉开到有实际进展的间隔,而不是按步骤数计时。
+
+**计量下降时重锚基线**:工具结果剪枝(默认阈值 8192 字符)和压缩都会改写表面,使计量变小;不重锚的话增量会停在原地甚至变负,提醒从此不再发出。这是实测到的主要失效形态。重锚同时把工具计数归零重数。
+
+工具次数经 `agent.ctx.on('session/event')` 自己数(`tool/call` 事件),按会话 id 记在进程级计数表里;别的会话的调用不计入本会话。
+
+注入走 `agent.steer()`,来源标记为 `keep-working:reminder`:它在最近的步骤边界被当前回合取走,不会拖到回合结束之后;不是真人输入,不参与回合发起、排队唤醒与连续计数。早期的 `agent.inject()` 不唤醒驱动、只在下一次回合装配时被取走,长回合里会落在 `TASK_DONE` 之后,已弃用。被宿主拒绝的步骤(`pre-step` 返回 `reject`)不消耗额度。
 
 阈值不在面板里,与 `backoffFactor`、`freshMs` 等字段一样走 profile 的 `config`。
 

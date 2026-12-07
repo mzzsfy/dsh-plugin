@@ -29,6 +29,10 @@ export const DEFAULTS = Object.freeze({
   continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
   restartText: '继续,dsh已重启',
   closureReminderTokens: 30_000,
+  /** 起注水位:表面计量到此值后才开始累计增量,之前一律不注入。 */
+  closureReminderFloorTokens: 60_000,
+  /** 两次提醒之间至少要有的工具调用次数,防止大输入大输出把提醒挤成连发。 */
+  closureReminderToolCalls: 20,
   closureText:
     '[keepWork] 必须结案方式三选一: 任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE',
 })
@@ -60,6 +64,8 @@ const MAX_FRESH_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
 /** 增量提醒阈值的上界:再大就等于永不提醒,配置写错时按上界收敛。 */
 const MAX_REMINDER_TOKENS = 1_000_000
+/** 工具调用次数上界只防误填,不参与常态节奏。 */
+const MAX_REMINDER_TOOL_CALLS = 10_000
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -94,6 +100,16 @@ export function resolveConfig(input = {}, overrides = undefined) {
     continueTextInterrupted: textOr(value.continueTextInterrupted, DEFAULTS.continueTextInterrupted),
     restartText: textOr(value.restartText, DEFAULTS.restartText),
     closureReminderTokens: clamp(numberOr(value.closureReminderTokens, DEFAULTS.closureReminderTokens), 0, MAX_REMINDER_TOKENS),
+    closureReminderFloorTokens: clamp(
+      numberOr(value.closureReminderFloorTokens, DEFAULTS.closureReminderFloorTokens),
+      0,
+      MAX_REMINDER_TOKENS,
+    ),
+    closureReminderToolCalls: clamp(
+      numberOr(value.closureReminderToolCalls, DEFAULTS.closureReminderToolCalls),
+      0,
+      MAX_REMINDER_TOOL_CALLS,
+    ),
     closureText: textOr(value.closureText, DEFAULTS.closureText),
   }
 }

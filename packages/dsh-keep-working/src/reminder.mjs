@@ -2,43 +2,72 @@
  * 增量提醒:长回合里按表面计量增量重新投放结案规则。
  *
  * 规则本身经系统提示词常驻,这里只解决"同一份提示词在很长的上下文里被稀释"。
- * 计量下降(工具结果被剪枝、压缩改写表面)必须重锚基线:否则增量停在原地甚至
- * 变负,提醒从此不再发出——这是实测到的主要失效形态。
+ * 触发要同时满足两条:相对上次提醒点的计量增量达到阈值,且自上次提醒以来又调用了
+ * 足够多次工具。只看计量时,一次大输入、一次大输出就能顶满阈值,提醒会在相邻两步里
+ * 反复开火;要求工具调用次数才能把两次提醒拉开到有实际进展的间隔。两个额度互不相欠:
+ * 增量够了但工具次数不够时只等工具,额度留着,不因为慢一步就白攒一个阈值。
+ *
+ * 计量基准在第一次到达起注水位时落定,之后累加;水位(默认 60k)之前的上下文经系统提示词
+ * 常驻,不算增量。表面计量比上次小是剪枝/压缩改写,重锚而不是让增量变负。
  */
 
 import { isDerivedSessionHeader } from './session-kind.mjs'
 
-/** 注入消息的来源标记:不是真人输入,不参与回合发起、排队唤醒与连续计数。 */
+/** 提醒消息的来源标记:不是真人输入,不参与回合发起、排队唤醒与连续计数。 */
 export const REMINDER_SOURCE = 'keep-working:reminder'
 
-/** 单会话的增量游标。 */
+/** 进程级工具调用计数:宿主没有单独的工具事件面,订阅 session/event 自己数,按会话 id 记。 */
+const TOOL_COUNTER = Symbol.for('@mzzsfy/dsh-keep-working/reminder-tool-count')
+
+/**
+ * 游标。sinceTools 是同一个观测点上一轮读到的"自上次提醒以来的工具调用次数",
+ * 把会话级累计计数换算成本轮增量。
+ */
 export function createReminderState() {
-  return { baseline: undefined, lastSeen: undefined, fired: 0 }
+  return { baseline: undefined, lastSeen: undefined, fired: 0, sinceTools: 0 }
 }
 
 /**
- * 推进一个观测点。
+ * 推进一个观测点,返回是否需要投递提醒。
  *
- * 首次观测只取基准;计量比上次小视为表面被改写,重锚而不计入增量。
- * @returns {{ state: object, fire: boolean }} fire 为真时调用方注入一条提醒。
+ * @param {object} state 上一个观测点的游标
+ * @param {number} totalTokens 表面计量
+ * @param {number} toolCalls 自上次提醒以来的工具调用次数
+ * @param {number} threshold 两次提醒之间的计量增量
+ * @param {number} floorTokens 起注水位:计量到此值才开始累计
+ * @param {number} minToolCalls 两次提醒之间最少的工具调用次数
+ * @returns {{ state: object, fire: boolean }}
  */
-export function advanceReminder(state, totalTokens, threshold) {
+export function advanceReminder(state, totalTokens, toolCalls, threshold, floorTokens, minToolCalls) {
   if (!Number.isFinite(totalTokens) || !(threshold > 0)) return { state, fire: false }
-  if (state.baseline === undefined || totalTokens < state.lastSeen) {
-    return { state: { ...state, baseline: totalTokens, lastSeen: totalTokens }, fire: false }
+  const carry = (nextBaseline, tools = toolCalls) => ({
+    state: { baseline: nextBaseline, lastSeen: totalTokens, fired: state.fired, sinceTools: tools },
+    fire: false,
+  })
+  if (state.baseline === undefined) {
+    // 水位之前只跟进;第一步越过水位只落基准,同一步不补发
+    if (totalTokens < floorTokens) return { state, fire: false }
+    return carry(totalTokens)
   }
-  if (totalTokens - state.baseline < threshold) {
-    return { state: { ...state, lastSeen: totalTokens }, fire: false }
+  if (totalTokens < floorTokens || totalTokens < (state.lastSeen ?? 0)) {
+    // 表面被改写(剪枝、压缩):重锚,并从零重数工具次数
+    return carry(totalTokens, 0)
   }
-  return { state: { baseline: totalTokens, lastSeen: totalTokens, fired: state.fired + 1 }, fire: true }
+  // 增量不够只跟进;增量够而工具次数不够时额度留着,不至于因为工具调用慢一步就白攒一个阈值
+  if (totalTokens - state.baseline < threshold) return carry(state.baseline, toolCalls)
+  if (toolCalls < (minToolCalls ?? 0)) return carry(state.baseline, toolCalls)
+  return {
+    state: { baseline: totalTokens, lastSeen: totalTokens, fired: state.fired + 1, sinceTools: 0 },
+    fire: true,
+  }
 }
 
-/**
- * 按 agent 挂载提醒;返回撤销函数。
- *
- * 每个 agent 的注册都挂在它自己的上下文下(agent 释放即撤销),插件卸载时再由
- * 本函数的撤销函数兜底,避免只依赖单侧清理。
- */
+function toolCounters() {
+  globalThis[TOOL_COUNTER] ??= new Map()
+  return globalThis[TOOL_COUNTER]
+}
+
+/** 按 agent 挂载提醒;返回撤销函数。 */
 export function attachReminder({ ctx, createUserMessage, readConfig }) {
   const states = new WeakMap()
   const disposers = new Map()
@@ -52,9 +81,15 @@ export function attachReminder({ ctx, createUserMessage, readConfig }) {
   const onCreated = ctx.on('agent/created', ({ agent }) => {
     const agentCtx = agent?.ctx
     if (typeof agentCtx?.effect !== 'function' || typeof agentCtx?.on !== 'function') return
+    const sessionId = agent.session?.id
+    const counters = toolCounters()
     const dispose = agentCtx.effect(
       () => {
-        const off = agentCtx.on('agent/pre-step', async (payload, next) => {
+        const offCall = agentCtx.on('session/event', (session, event) => {
+          if (event?.type !== 'tool/call' || session?.id !== sessionId) return
+          counters.set(sessionId, (counters.get(sessionId) ?? 0) + 1)
+        })
+        const offStep = agentCtx.on('agent/pre-step', async (payload, next) => {
           const decision = await next()
           // 被拒的步骤没有进入请求,不消耗提醒额度
           if (decision?.kind === 'reject') return decision
@@ -71,20 +106,35 @@ export function attachReminder({ ctx, createUserMessage, readConfig }) {
           } catch {
             return decision
           }
-          const step = advanceReminder(states.get(agent) ?? createReminderState(), totalTokens, threshold)
+          const state = states.get(agent) ?? createReminderState()
+          const toolCallCount = counters.get(sessionId) ?? 0
+          const toolCallsSinceLast = toolCallCount - (state.sinceTools ?? 0)
+          const step = advanceReminder(
+            state,
+            totalTokens,
+            toolCallsSinceLast,
+            threshold,
+            config.closureReminderFloorTokens,
+            config.closureReminderToolCalls,
+          )
           states.set(agent, step.state)
           if (!step.fire) return decision
+          // 走 steer:宿主把它排在最近一个步骤边界,正在跑的回合下一步就能看见;
+          // inject 不唤醒驱动,只在下一次回合装配时才被取走,赶不上当前回合
           try {
-            agent.inject?.(createUserMessage({
+            agent.steer?.(createUserMessage({
               content: [{ type: 'text', text: config.closureText }],
               source: { kind: REMINDER_SOURCE },
             }))
           } catch (error) {
-            ctx.logger?.warn?.(`[keep-working] 增量提醒注入失败: ${error instanceof Error ? error.message : String(error)}`)
+            ctx.logger?.warn?.(`[keep-working] 增量提醒投递失败: ${error instanceof Error ? error.message : String(error)}`)
           }
           return decision
         })
-        return () => off?.()
+        return () => {
+          offCall?.()
+          offStep?.()
+        }
       },
       'keep-working reminder',
     )

@@ -38,3 +38,10 @@ test('增量提醒阈值默认 30k,零表示关闭,超上界截断', () => {
   assert.equal(resolveConfig({ closureReminderTokens: 1e9 }).closureReminderTokens, 1_000_000)
   assert.equal(resolveConfig({ closureReminderTokens: -5 }).closureReminderTokens, 30_000)
 })
+
+test('起注水位默认 60k,零表示不设水位', () => {
+  assert.equal(resolveConfig({}).closureReminderFloorTokens, 60_000)
+  assert.equal(resolveConfig({ closureReminderFloorTokens: 0 }).closureReminderFloorTokens, 0)
+  assert.equal(resolveConfig({ closureReminderFloorTokens: 1e9 }).closureReminderFloorTokens, 1_000_000)
+  assert.equal(resolveConfig({ closureReminderFloorTokens: -5 }).closureReminderFloorTokens, 60_000)
+})
