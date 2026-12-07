@@ -847,7 +847,7 @@ window.__ModuleLoader__.load({
     function settleProcessClick() {
       const pending = pendingProcessClick
       if (pending === null) return
-      const latest = isCurrentContainer(observedContainer)
+      const latest = isScanTarget(observedContainer)
         ? Array.from(observedContainer.querySelectorAll(SELECTOR_PROCESS)).at(-1) : null
       if (latest !== pending.el || !pending.el.isConnected || manualTurns.has(pending.turn)) {
         pendingProcessClick = null
@@ -921,11 +921,13 @@ window.__ModuleLoader__.load({
     }
 
     const isCurrentContainer = container => container !== null && container === observedContainer && sessionOf(container) === observedSession
+    // 扫描入口守卫:容器缺失时无任何可决策的行集,缺一即扫
+    const isScanTarget = container => container !== null && isCurrentContainer(container)
 
     function scan() {
       const container = mainScroll()
       // 容器身份守卫:容器替换至哨兵回调之间,旧观察器投递的扫描不对新容器用旧 registry 决策
-      if (!isCurrentContainer(container)) return 0
+      if (!isScanTarget(container)) return 0
       // 最新回合过程组折叠时行整批不可见(宿主把过程组内容置 hidden):先展开过程组,
       // 本拍不作行决策,重挂后下一拍按新行集扫描
       if (ensureLatestTurnOpen(container)) {
@@ -1030,7 +1032,7 @@ window.__ModuleLoader__.load({
     // 行集为空或全部识别失败(渲染/水合瞬态)则保持挂起,等待后续变更重试
     function tryPlanFinal() {
       const container = mainScroll()
-      if (!isCurrentContainer(container)) return
+      if (!isScanTarget(container)) return
       // 过程组折叠时最新回合的行不可见:先展开过程组,行可见后的下一拍再决策
       if (ensureLatestTurnOpen(container)) return
       const described = collectRows(container)
@@ -1084,11 +1086,16 @@ window.__ModuleLoader__.load({
     }
 
     // 容器身份变化(会话切换节点替换)由 body 哨兵捕获:容器自身被移除不在
-    // 容器观察器的子树范围内,哨兵是唯一能发现替换的入口
+    // 容器观察器的子树范围内,哨兵是唯一能发现替换的入口。
+    // 容器缺失时只撤销挂载,不进入 attach:null 容器会武装首扫计时,
+    // 而缺失期间没有可决策的行集,回来后由本入口重新挂载
     function ensureAttached(owner = slot) {
       if (!isActive(owner)) return
       const container = mainScroll()
-      if (container === null && observedContainer === null) return
+      if (container === null) {
+        if (observedContainer !== null) attach(null)
+        return
+      }
       if (needsReattach(observedContainer, container) || !isCurrentContainer(container)) attach(container)
     }
 
@@ -1218,7 +1225,7 @@ window.__ModuleLoader__.load({
       if (owner.initialTimer !== null) clearTimeout(owner.initialTimer)
       owner.initialTimer = setTimeout(() => {
         owner.initialTimer = null
-        if (!isActive(owner) || observedContainer !== container) return
+        if (!isActive(owner) || !isScanTarget(container)) return
         // 过程组折叠时首扫行集残缺:先展开过程组,行渲染后的扫描再决策
         if (ensureLatestTurnOpen(container)) { scheduleScan(owner); return }
         scanSuppressManual()

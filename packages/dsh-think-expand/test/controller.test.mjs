@@ -126,7 +126,7 @@ function fixture(mode = false, deferredClick = false) {
   const clickProc = proc => listeners.get('click')?.({ target: { closest: selector => selector === '[data-turn-process]' || selector === '[aria-expanded="true"]' ? proc : null } })
   const manualFold = proc => { clickProc(proc); proc.open = false; notify() }
   const manualUnfold = proc => { clickProc(proc); proc.open = true; notify() }
-  return { add, runTimerBatch, switchSession, viewports, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
+  return { add, runTimerBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
 }
 
 test('Given 子 agent 侧栏的滚动节点排在主视图之前 When 扫描 Then 仅主视图展开', () => {
@@ -823,6 +823,69 @@ test('Given 上回合有过程组而当前回合流式无按钮 When 宿主重�
   current.open = false
   f.notify(); f.flush()
   assert.equal(current.open, true, '回合号比最新过程组更大,属于进行中回合,重置须恢复')
+})
+
+// 宿主切到无滚动容器视图(如插件市场详情卡):页面只剩 body 哨兵在场
+const detachContainer = f => { f.viewports.length = 0; f.notify() }
+const reattachContainer = f => { f.viewports.push(f.scroll); f.notify() }
+
+test('Given 滚动容器从页面消失 When 哨兵回调与容器内变更连续投递 Then 不抛错且无扫描计时残留', () => {
+  const f = fixture()
+  f.add('think', '思考正文')
+  f.mount(); f.flush()
+  detachContainer(f)
+  assert.doesNotThrow(() => f.notify(), '容器缺失时哨兵回调不得进入扫描')
+  assert.doesNotThrow(() => f.flush(), '容器缺失期间不得排队扫描计时')
+})
+
+test('Given 滚动容器从页面消失 When 容器重建前再投递哨兵 And 用户切换工具开关 Then 均不抛错', () => {
+  const f = fixture()
+  f.add('think', '思考正文')
+  f.mount(); f.flush()
+  detachContainer(f)
+  assert.doesNotThrow(() => { f.notify(); f.toggle(true); f.flush() })
+})
+
+test('Given 滚动容器缺失 And 旧计时回调迟到 When 投递 Then 不用失效容器扫描', () => {
+  const f = fixture()
+  const think = f.add('think', '思考正文')
+  f.mount()
+  const pending = [...f.timers.values()]
+  detachContainer(f)
+  assert.doesNotThrow(() => pending.forEach(fn => fn()))
+  assert.equal(think.clicks, 0, '容器缺失后不得用失效容器决策')
+})
+
+test('Given 滚动容器从页面消失再回来 When 哨兵投递 Then 重新挂载并由首扫展开末思考行', () => {
+  const f = fixture()
+  const think = f.add('think', '首屏思考')
+  f.mount(); f.flush()
+  assert.equal(think.open, true)
+  detachContainer(f)
+  f.flush()
+  detachContainer(f)
+  // 回来后宿主重建滚动节点(新节点、同会话):首扫须在新节点上重新执行
+  const rebuilt = { ...f.scroll,
+    closest: selector => selector === '[data-conversation-content]' ? f.conversation : null }
+  f.viewports.push(rebuilt)
+  f.notify(); f.flush()
+  assert.equal(f.observers.filter(o => o.live).length, 2, '容器观察器与 body 哨兵各一套')
+  assert.equal(f.rows.at(-1).open, true, '重建容器上的首扫展开末思考行')
+})
+
+test('Given 滚动容器缺失 And 会话中途切换 When 容器回来 Then 未挂载期间的操作不落到新会话', () => {
+  const f = fixture()
+  const old = f.add('think', '旧会话思考')
+  f.mount(); f.flush()
+  assert.equal(old.open, true)
+  detachContainer(f)
+  f.flush()
+  // 缺失期间用户切换会话:任何遗留首扫/扫描计时都不得在新会话容器上复用旧闩锁
+  f.switchSession()
+  f.viewports.push(f.scroll)
+  f.notify(); f.flush()
+  assert.equal(f.timers.size, 0, '跨缺失窗口的计时须收敛')
+  assert.equal(old.clicks, 1, '旧会话行不再被点击')
 })
 
 test('Given 手动工具行与新工具行并存 When 扫描 Then 新行照常自动展开', () => {
