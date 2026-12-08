@@ -223,14 +223,20 @@ export function normalizeQuote(input, scale = 2) {
   const price = key => { const n = scaledValue(input[key], scale); return n === null ? null : decimal(n, scale) }
   return { ...input, last: price('last'), previousClose: price('previousClose'), open: price('open'), high: price('high'), low: price('low'), change: change === null ? null : decimal(change, scale), changePct: pct === null ? null : decimal(pct, 2) }
 }
-export function parseQuoteTime(value) {
+// offsetMinutes: 上游回的是本地时间(不带时区)时, 用它把墙上时间换算成 UTC。
+// 缺省 +08:00 是沪深港来源的契约; 美股来源回的是美东时间, 必须显式传入, 否则整条报价会偏十几个小时,
+// 而 deriveDelay 会把偏晚的时刻算成"实时", 把偏早的算成"延迟", 两种都是错的口径。
+export function parseQuoteTime(value, offsetMinutes = 8 * 60) {
   if (typeof value !== 'string') return null
   const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})?$/.exec(value)
   if (!match) return null
   const [, y, m, d, hh, mm, ss] = match
   const day = new Date(Date.UTC(+y, +m - 1, +d))
   if (day.getUTCFullYear() !== +y || day.getUTCMonth() + 1 !== +m || day.getUTCDate() !== +d || +hh > 23 || +mm > 59 || +ss > 59) return null
-  const time = Date.parse(value.replace(' ', 'T') + (match[8] ? '' : '+08:00'))
+  const sign = offsetMinutes < 0 ? '-' : '+'
+  const absolute = Math.abs(offsetMinutes)
+  const offset = `${sign}${String(Math.floor(absolute / 60)).padStart(2, '0')}:${String(absolute % 60).padStart(2, '0')}`
+  const time = Date.parse(value.replace(' ', 'T') + (match[8] ? '' : offset))
   return Number.isFinite(time) ? new Date(time).toISOString() : null
 }
 

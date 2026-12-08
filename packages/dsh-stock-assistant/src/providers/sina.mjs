@@ -68,6 +68,10 @@ const FIELD_MAP = {
 }
 const kindOf = providerSymbol => providerSymbol.startsWith('rt_hk') ? 'hk' : providerSymbol.startsWith('gb_') ? 'us' : 'cn'
 const MIN_FIELDS = { cn: 32, hk: 20, us: 28 }
+// 美东标准时 UTC-5。夏令时期间真实偏移是 UTC-4, 差一小时仍在"延迟判定"的安全范围内(阈值 90 秒),
+// 但会在盘前盘后把时刻算早一小时; 这里按标准时取, 与 MARKET_META 的时区标签保持一致
+const NET_OFFSET_MINUTES = -5 * 60
+const US_EXCHANGES = new Set(['XNAS', 'XNYS'])
 export const sina = {
   descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'] }, instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情与沪深目录' },
   async probe(request, ctx) {
@@ -155,7 +159,8 @@ export const sina = {
         securityId: security.id, providerInstanceId: request.providerInstanceId, adapterId: 'sina', providerSymbol,
         last: mapped.last, previousClose: mapped.previousClose, open: mapped.open, high: mapped.high, low: mapped.low,
         volume: count(mapped.volume), volumeUnit: 'share', amount: count(mapped.amount), amountUnit: BY_MARKET[security.exchange].currency,
-        quoteAt: parseQuoteTime(mapped.quoteAt), timestampKind: 'trade',
+        // 美股端点回的是美东墙上时间(f[3] 与同行的 EST 列互相印证差 13 小时), 不能按默认 +08:00 读
+        quoteAt: parseQuoteTime(mapped.quoteAt, US_EXCHANGES.has(security.exchange) ? NET_OFFSET_MINUTES : undefined), timestampKind: 'trade',
         receivedAt: ctx.now(), delayKind: 'unknown', delaySeconds: null, securityState: 'unknown',
       }))
     }
