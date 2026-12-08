@@ -172,11 +172,12 @@ export function createMarketTools(ports) {
         async run() {
           if (!ports.quotes) throw unsupported('报价')
           const w = await watchlist.read()
-          const ids = w.order.filter(id => Number.isFinite(w.items[id]?.quantity) && w.items[id].quantity > 0)
-          if (!ids.length) return { byCurrency: {} }
-          const result = await watchlist.refresh(ids, undefined)
+          // 只给有数量的条目取价: 没录数量的不构成持仓, 不必浪费一次报价
+          const quoted = w.order.filter(id => Number.isFinite(w.items[id]?.quantity) && w.items[id].quantity > 0)
+          const result = quoted.length ? await watchlist.refresh(quoted, undefined) : { quotes: [] }
           const quoteOf = new Map((result?.quotes ?? []).map(quote => [quote.securityId, quote]))
-          const rows = ids.map(id => {
+          // 整份自选都交给聚合: 没有数量的条目由它计入 noQuantity, 否则用户看不出"还有几只没算进来"
+          const rows = w.order.map(id => {
             const item = w.items[id]
             return { id, currency: MARKET_META[item.exchange]?.currency, quantity: item.quantity, marks: item.marks, last: quoteOf.get(id)?.last ?? null }
           })
@@ -205,10 +206,10 @@ export function createMarketTools(ports) {
         async run(args) {
           const target = singleOf(args)
           const raw = args.quantity
-          // 只有"正整数"和"恰好 0(清除)"两种合法输入: 负数与小数是误输入,
-          // 静默解释成清除会让用户看着持仓凭空消失
-          if (raw !== undefined && raw !== null && !(Number.isInteger(raw) && raw >= 0 && raw <= MAX_QUANTITY)) throw bad(`持仓数量须为 0..${MAX_QUANTITY} 的整数，收到 ${raw}`)
-          const quantity = Number.isInteger(raw) && raw > 0 ? raw : null
+          // 清除必须是显式的 0: 不带值、负数、小数都是误输入, 静默当清除会让持仓凭空消失。
+          // 宿主 schema 会把非整数挡在 execute 之前, 这里的 0 判定是可读的兜底
+          if (!Number.isInteger(raw) || raw < 0 || raw > MAX_QUANTITY) throw bad(`持仓数量须为 0..${MAX_QUANTITY} 的整数（0 表示清除），收到 ${raw ?? '空'}`)
+          const quantity = raw > 0 ? raw : null
           await watchlist.setQuantity(target.id, quantity)
           return { id: target.id, quantity }
         },

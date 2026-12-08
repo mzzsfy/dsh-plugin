@@ -130,6 +130,8 @@ test('T08b stock_profile 汇总持仓盈亏, 口径与面板同一条规则', as
   assert.equal(result.byCurrency.CNY.marketValue, 160000)
   assert.equal(result.byCurrency.CNY.profit, 10000)
   assert.equal(result.byCurrency.CNY.counted, 1, '只算录了数量的那只')
+  // 没录数量的条目要被单独计数: 否则用户看不出"还有几只没算进来"
+  assert.equal(result.byCurrency.CNY.noQuantity, 1)
 })
 
 test('T09 stock_profile 增删与数值属性', async () => {
