@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MARKET_META, securityId, parseSecurityId, makeSecurity, normalizeQuote } from '../src/market-model.mjs'
+import { MARKET_META, securityId, parseSecurityId, makeSecurity, normalizeQuote, priceScaleAllowed, cryptoDisplayScale } from '../src/market-model.mjs'
 import { tagName } from '../src/schemas.mjs'
 
 test('MARKET_META 全市场齐全且默认源全部实测通过', () => {
@@ -10,14 +10,23 @@ test('MARKET_META 全市场齐全且默认源全部实测通过', () => {
   for (const [exchange, meta] of Object.entries(MARKET_META)) assert.ok(tagName.safeParse(meta.tag).success, `${exchange} 的市场标签必须合法: ${meta.tag}`)
 })
 
-test('虚拟币市场: 身份带 crypto, 精度按交易对覆盖且可到 8 位', () => {
+test('虚拟币市场: 身份带 crypto, 精度按交易对覆盖, 越界回落到市场缺省', () => {
   assert.equal(securityId('BINANCE', 'BTCUSDT'), 'BINANCE:crypto:BTCUSDT')
   assert.throws(() => securityId('BINANCE', 'btcusdt'))
   assert.throws(() => parseSecurityId('BINANCE:equity:BTCUSDT'))
   const btc = makeSecurity('BINANCE', 'BTCUSDT', 'BTC/USDT', { priceScale: 2 })
   assert.deepEqual({ id: btc.id, currency: btc.currency, timezone: btc.timezone, priceScale: btc.priceScale }, { id: 'BINANCE:crypto:BTCUSDT', currency: 'USDT', timezone: 'UTC', priceScale: 2 })
-  // 越界精度回落到市场默认值, 不能把来源字段写进证券记录
-  assert.equal(makeSecurity('BINANCE', 'SHIBUSDT', 'SHIB/USDT', { priceScale: 9 }).priceScale, 8)
+  // 越界精度回落到市场缺省, 不能把来源字段写进证券记录
+  assert.equal(makeSecurity('BINANCE', 'SHIBUSDT', 'SHIB/USDT', { priceScale: 9 }).priceScale, cryptoDisplayScale(8))
+  // 逐对精度是可交易粒度, 落库的是展示档: 大额价最多读 2 位, 小数价少读一位
+  assert.equal(makeSecurity('BINANCE', 'BTCUSDT', 'BTC/USDT', { priceScale: 2 }).priceScale, 2)
+  assert.equal(makeSecurity('BINANCE', 'ETHUSDT', 'ETH/USDT', { priceScale: 1 }).priceScale, 2)
+  assert.equal(makeSecurity('BINANCE', 'DOGEUSDT', 'DOGE/USDT', { priceScale: 5 }).priceScale, 4)
+  assert.equal(makeSecurity('BINANCE', 'SHIBUSDT', 'SHIB/USDT', { priceScale: 8 }).priceScale, 6)
+  // 分档是单调不减的: 精度更细的交易对不会读出更少的位
+  const bands = Array.from({ length: 9 }, (_, tick) => makeSecurity('BINANCE', 'BTCUSDT', 'BTC/USDT', { priceScale: tick }).priceScale)
+  assert.deepEqual(bands, [...bands].sort((a, b) => a - b))
+  assert.ok(bands.every(scale => priceScaleAllowed(MARKET_META.BINANCE, scale)), '分档结果仍在市场范围内')
   const tiny = normalizeQuote({ securityId: 'BINANCE:crypto:SHIBUSDT', last: '0.00001234', previousClose: '0.00001200' }, 8)
   assert.deepEqual({ last: tiny.last, change: tiny.change }, { last: '0.00001234', change: '0.00000034' })
   assert.equal(tiny.changePct, '2.83')

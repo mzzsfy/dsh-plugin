@@ -1,6 +1,6 @@
 // LBank 公开行情适配器(V2):quotes/catalog/kline/trend。免凭据,非官方端点,无SLA;
 // V2 已被官方标记 2027-01 下线, 届时迁 V3。报价走全市场快照, 一次请求覆盖 QUOTE_BATCH 只; 只查一只时改用单对端点。
-import { normalizeQuote, makeSecurity, StockError, MARKET_META } from '../market-model.mjs'
+import { normalizeQuote, makeSecurity, StockError, MARKET_META, priceScaleOf } from '../market-model.mjs'
 const DEFAULT_ENDPOINTS = {
   quotes: 'https://api.lbkex.com/v2/ticker/24hr.do',
   instruments: 'https://api.lbkex.com/v2/accuracy.do',
@@ -114,7 +114,7 @@ export const lbank = {
     const accRows = await fetchJson(endpointOf(ctx, 'instruments'), ctx, 'LBank 交易对精度')
     if (!Array.isArray(accRows)) throw new StockError('BAD_PAYLOAD', '精度字段结构异常', 502)
     const row = accRows.find(item => item.symbol === LBANK_CODE(symbol))
-    const priceScale = scaleOfAccuracy(row?.priceAccuracy)
+    const priceScale = displayScaleOf(row?.priceAccuracy)
     if (priceScale === null) throw new StockError('NO_DATA', '来源未返回该交易对', 422)
     return makeSecurity(MARKET, symbol, `${symbol.replace(/USDT$/, '')}/USDT`, { priceScale })
   },
@@ -130,7 +130,7 @@ export const lbank = {
     for (const row of tickers) {
       const pair = row.symbol
       if (typeof pair !== 'string' || !pair.endsWith('_usdt') || seen.has(pair)) continue
-      const priceScale = scaleOfAccuracy(accuracy.get(pair)?.priceAccuracy)
+      const priceScale = displayScaleOf(accuracy.get(pair)?.priceAccuracy)
       if (priceScale === null) continue
       const code = API_CODE(pair)
       if (!MARKET_META[MARKET].codePattern.test(code)) continue
@@ -223,4 +223,9 @@ function scaleOfAccuracy(accuracy) {
   const value = Number(accuracy)
   const max = MARKET_META[MARKET].priceScaleRange[1]
   return Number.isInteger(value) && value >= 0 && value <= max ? value : null
+}
+// 可交易精度换成展示档: 2 位以上的对少读一位, 读数不再拖到分位以下
+const displayScaleOf = accuracy => {
+  const tickScale = scaleOfAccuracy(accuracy)
+  return tickScale === null ? null : priceScaleOf(MARKET_META[MARKET], tickScale)
 }

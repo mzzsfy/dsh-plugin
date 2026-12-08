@@ -2,6 +2,11 @@
 // sessions 是该市场连续竞价的时段(市场本地时间), 用来判断报价此刻处在交易中/午休/休市;
 // 只描述周内时点, 法定节假日仍以数据本身(最后一根K线的日期)为准。
 // instrument 决定证券身份的第二段: 股票市场恒 equity, 虚拟币市场恒 crypto(由 marketStateOf 与 schema 共用)。
+// 虚拟币展示档: 报价粒度量级决定要几位小数才够读(见 priceScaleOf)
+export const cryptoDisplayScale = tickScale => {
+  if (tickScale <= 2) return 2
+  return Math.min(6, tickScale - 1)
+}
 export const MARKET_META = {
   XSHG: { instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, codePattern: /^\d{6}$/, verifiedByDefault: true, auction: ['09:15', '09:25'], sessions: [['09:30', '11:30'], ['13:00', '15:00']], tag: '沪A' },
   XSHE: { instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, codePattern: /^\d{6}$/, verifiedByDefault: true, auction: ['09:15', '09:25'], sessions: [['09:30', '11:30'], ['13:00', '15:00']], tag: '深A' },
@@ -12,9 +17,10 @@ export const MARKET_META = {
   XKRX: { instrument: 'equity', currency: 'KRW', timezone: 'Asia/Seoul', priceScale: 0, codePattern: /^\d{6}$/, verifiedByDefault: true, sessions: [['09:00', '15:30']], tag: '韩国' },
   XLON: { instrument: 'equity', currency: 'GBP', timezone: 'Europe/London', priceScale: 2, codePattern: /^[A-Z0-9.]{1,10}$/, verifiedByDefault: true, sessions: [['08:00', '16:30']], tag: '英国' },
   // 虚拟币现货: 7x24 连续交易, 无日历; 交易对精度由目录按 tickSize 逐对下发, priceScale 只是缺省与上限
+  // priceScaleBand 把报价小数位收成展示档: 上游 8 位是合约可交易精度, 照抄会让 BTC 这类大额价显示成一长串分位小数
   // 计价币进代码形态: 市场上只有 USDT 现货, 不做后缀校验就能构造出 ETHEUR 这种与 currency 矛盾的身份。
   // 币种名可以是纯数字开头或单字母(A、4 都是真实交易对), 所以只锁后缀与长度
-  BINANCE: { instrument: 'crypto', currency: 'USDT', timezone: 'UTC', priceScale: 8, priceScaleRange: [0, 8], continuous: true, codePattern: /^[A-Z0-9]{1,18}USDT$/, verifiedByDefault: true, tag: '币安' },
+  BINANCE: { instrument: 'crypto', currency: 'USDT', timezone: 'UTC', priceScale: 8, priceScaleRange: [0, 8], priceScaleBand: cryptoDisplayScale, continuous: true, codePattern: /^[A-Z0-9]{1,18}USDT$/, verifiedByDefault: true, tag: '币安' },
   // LBank 现货: 同为 7x24; 日/周/月 K 线按 UTC+8 日界, 所以市场时区取上海而不是 UTC(本项目按交易所文档的日界选定);
   // 精度按 accuracy.do 逐对(上限 12)
   // 缺省精度是展示口径(2 位), 上限 12 位供逐对目录下发: 把上限当缺省会渲染出 12 位小数
@@ -22,6 +28,8 @@ export const MARKET_META = {
 }
 export const INSTRUMENTS = [...new Set(Object.values(MARKET_META).map(meta => meta.instrument))]
 export const priceScaleAllowed = (meta, scale) => Number.isInteger(scale) && meta.priceScaleRange ? scale >= meta.priceScaleRange[0] && scale <= meta.priceScaleRange[1] : scale === meta.priceScale
+// 可交易精度换算成展示精度: 有分档的市场(虚拟币)读几位小数取决于价格量级, 不能把逐对精度原样当展示位
+export const priceScaleOf = (meta, tickScale) => meta?.priceScaleBand ? meta.priceScaleBand(tickScale) : tickScale
 // 交易时段判定按市场时区复用格式化器:逐笔报价判定时新建 formatter 主导成本
 const SESSION_FORMATTERS = new Map()
 
@@ -218,8 +226,11 @@ export function parseQuoteTime(value) {
 export function makeSecurity(exchange, code, officialName, extra = {}) {
   const meta = MARKET_META[exchange]
   if (!meta) throw new Error('不支持的证券身份')
-  const priceScale = priceScaleAllowed(meta, extra.priceScale) ? extra.priceScale : meta.priceScale
-  return { ...extra, id: securityId(exchange, code), exchange, code, officialName, instrument: meta.instrument, currency: meta.currency, timezone: meta.timezone, priceScale, listingStatus: 'listed' }
+  // extra.priceScale 视为该对可交易精度, 落库前换成展示档
+  const tickScale = priceScaleAllowed(meta, extra.priceScale) ? extra.priceScale : meta.priceScale
+  const priceScale = priceScaleOf(meta, tickScale)
+  // 摊平在末尾: extra 里原样的可交易精度不能覆盖换算后的展示位
+  return { ...extra, ...{ id: securityId(exchange, code), exchange, code, officialName, instrument: meta.instrument, currency: meta.currency, timezone: meta.timezone, priceScale, listingStatus: 'listed' } }
 }
 
 // 成交量单位换算: 沪深来源按手报价(1 手 = 100 股), 港美来源直接给股。对外统一按股呈现。

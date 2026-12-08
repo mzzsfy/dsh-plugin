@@ -104,7 +104,6 @@ test('虚拟币链路: 目录同步 → 浏览 → 加自选 → 报价 → K线
   assert.equal(quote.previousCloseKind, 'rolling24h', '报价基准是滚动 24h 开盘价')
   assert.equal(quote.sessionState, 'trading', '7x24 市场恒为交易中')
   assert.equal(quote.volumeUnit, 'base')
-
   const daily = await app.kline({ securityId: 'BINANCE:crypto:BTCUSDT', period: '1d', limit: 20 })
   assert.equal(daily.source, 'bn-spot')
   assert.equal(daily.candles.length, 20)
@@ -132,4 +131,37 @@ test('虚拟币链路: 目录同步 → 浏览 → 加自选 → 报价 → K线
   assert.equal(lbankTrend.candles.length, 288)
   assert.equal(Math.floor(lbankTrend.candles.at(-1).at / TREND_STEP_SECONDS), Math.floor(trendAt / 1000 / TREND_STEP_SECONDS), '分时末根是当前 5 分钟')
   await second.close()
+})
+
+// 大额价 BDD: 上游逐对精度(8 位)是合约粒度, 列表与详情按价格量级只读必要的位, 涨跌额按展示精度取整后仍与涨跌幅同号同量级
+test('展示精度: 8 位精度的交易对按价格量级读数, 涨跌额与涨跌幅度不互相打架', async () => {
+  const now = Date.UTC(2026, 11, 3, 15, 0, 25)
+  // 夹具时钟每次请求前进一秒: 目录探针与目录同步是两个节拍, 同一时刻会撞上组内配额
+  let clockMs = now
+  const storage = memoryStorage()
+  storage.maps.control.set('root', cryptoControl())
+  // 真实 BTCUSDT 的 tickSize 是 1e-2, 夹具给 8 位是为了覆盖"上游精度远细于价格"的情形
+  const fine = { ...binanceSymbol, filters: [{ filterType: 'PRICE_FILTER', tickSize: '0.00000001' }] }
+  const fetch = async (url, init) => {
+    clockMs += 1000
+    assert.equal(init?.redirect, 'error', '禁止跟随重定向')
+    if (url.includes('/ticker/price')) return { ok: true, status: 200, json: async () => [{ symbol: 'BTCUSDT', price: '47070.96123456' }] }
+    if (url.includes('/exchangeInfo')) return { ok: true, status: 200, json: async () => ({ symbols: [fine] }) }
+    if (url.includes('/ticker/24hr')) return { ok: true, status: 200, json: async () => [{ symbol: 'BTCUSDT', lastPrice: '47070.96123456', openPrice: '47028.04000000', highPrice: '48027.96', lowPrice: '46066.66', volume: '1234.5', quoteVolume: '5800000000', closeTime: now }] }
+    throw Error('未预料的请求: ' + url)
+  }
+  const app = await createApplication({ storageDomain: storage, providers: [binance], env: {}, fetch, now: () => clockMs })
+
+  await syncCatalog(app, 'BINANCE')
+  const page = await app.browse({ market: 'BINANCE', cursor: 0 })
+  assert.equal(page.items[0].priceScale, 5, '八位可交易精度按量级收成五位展示')
+
+  await app.watchlist({ ...operation(1, app.snapshot().control.revision), action: 'add', payload: { securityId: 'BINANCE:crypto:BTCUSDT' } })
+  const refreshed = await app.refresh({ securities: [{ id: 'BINANCE:crypto:BTCUSDT', exchange: 'BINANCE', code: 'BTCUSDT', officialName: 'BTC/USDT', priceScale: page.items[0].priceScale }], expectedRoutingRevision: app.snapshot().routingRevision })
+  const quote = refreshed.quotes['BINANCE:crypto:BTCUSDT']?.quote
+  assert.equal(quote.last, '47070.9612')
+  assert.equal(quote.change, '42.9212', '涨跌额按同一定点口径展开')
+  assert.ok(Math.abs(Number(quote.change)) < 100, '涨跌额不再是一串 43.00000000 式的长数字')
+  assert.equal(quote.changePct, '0.09')
+  await app.close()
 })

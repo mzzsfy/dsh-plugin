@@ -68,8 +68,8 @@ Tushare 的 `rt_k`、`stock_basic`、`trade_cal` 权限分别由账号决定。�
 | `sina` | quotes / catalog | 免凭据 | 同上；保留来源小数，由公共行情模型按市场精度归一；目录仅沪深；不提供换手率/量比 |
 | `eastmoney` | quotes / catalog / search / kline / trend | 免凭据 | 同上；目录分页抓全量（单市场约2500只，页频受限流退避约束），联想搜索支持中文/代码/首字母拼音；K 线覆盖日/周/月，分时是独立能力（trends2），时间戳统一按北京时间解析；`f8`/`f10` 在八个市场都给换手率与量比 |
 | `xueqiu` | quotes | 免凭据（匿名 token） | 同上；可混装多市场，额外提供换手率与市值（不含量比） |
-| `binance` | quotes / catalog / kline / trend | 免凭据 | 虚拟币 BINANCE 市场（USDT 现货，7×24 连续）。默认端点 `data-api.binance.vision`（官方只读行情镜像域，`api.binance.com` 直连不通的网络里仍可达），可按实例覆盖。报价是滚动 24h 口径：`previousClose` 即 24h 开盘价（`previousCloseKind: 'rolling24h'`），不是自然日昨收；K 线按 UTC 日界，分时/日 K 横轴也按 UTC 呈现（与 LBank 的 UTC+8 不同，各自跟随市场时区）；价格精度按交易对 tickSize 逐对下发（0~8 位）；行情批量每 20 只一请求 |
-| `lbank` | quotes / catalog / kline / trend | 免凭据 | 虚拟币 LBANK 市场（USDT 现货，7×24 连续）。默认端点 `api.lbkex.com`（V2 公开接口，官方公告 2027-01 下线，届时需迁 V3）。无昨收字段：24h 基准由涨跌幅反推；价格精度按 accuracy 表逐对下发（0~12 位，精度超出 12 位的对无法定点表示、不进目录）；报价走全市场快照，一次请求覆盖至多 60 只，只查单只时改用单对端点；K 线日界与横轴标签按 UTC+8 |
+| `binance` | quotes / catalog / kline / trend | 免凭据 | 虚拟币 BINANCE 市场（USDT 现货，7×24 连续）。默认端点 `data-api.binance.vision`（官方只读行情镜像域，`api.binance.com` 直连不通的网络里仍可达），可按实例覆盖。报价是滚动 24h 口径：`previousClose` 即 24h 开盘价（`previousCloseKind: 'rolling24h'`），不是自然日昨收；K 线按 UTC 日界，分时/日 K 横轴也按 UTC 呈现（与 LBank 的 UTC+8 不同，各自跟随市场时区）；价格精度按交易对 tickSize 逐对下发（0~8 位，再按价格量级收成展示档：≤2 位保持原样，更细的少读一位、上限 6 位）；行情批量每 20 只一请求 |
+| `lbank` | quotes / catalog / kline / trend | 免凭据 | 虚拟币 LBANK 市场（USDT 现货，7×24 连续）。默认端点 `api.lbkex.com`（V2 公开接口，官方公告 2027-01 下线，届时需迁 V3）。无昨收字段：24h 基准由涨跌幅反推；价格精度按 accuracy 表逐对下发（0~12 位，精度超出 12 位的对无法定点表示、不进目录；展示同币安，按同一分档收敛）；报价走全市场快照，一次请求覆盖至多 60 只，只查单只时改用单对端点；K 线日界与横轴标签按 UTC+8 |
 
 **虚拟币市场的统一语义。** 身份是 `BINANCE:crypto:BTCUSDT` / `LBANK:crypto:BTCUSDT`；7×24 无休市，采集不停；详情里「今开/昨收/交易时段」相应显示为「24h 开/24h 前/7×24 连续」，成交量为基础币数量、成交额计价币 USDT。目录/报价/K线/分时四能力默认配好，无远程搜索（按本地目录联想），无日历。
 

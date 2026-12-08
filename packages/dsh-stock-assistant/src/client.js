@@ -3810,6 +3810,8 @@ window.__ModuleLoader__.load({
 .ssb-rows { display:flex; flex-direction:column; }
 /* 表头与数据行共用同一套列模板, 保证逐列对齐; 数值列右对齐且等宽数字, 长内容不再挤占相邻列 */
 .ssb-row-head,.ssb-row-main { display:grid; grid-template-columns:12px minmax(140px,1fr) 76px 72px 72px 80px 132px 88px 56px 64px 16px; column-gap:12px; align-items:center; font-variant-numeric:tabular-nums; }
+/* 胶囊自带左右内边距: 内容盒得过宽时只有胶囊右沿能贴住列沿, 文字仍与表头错开 */
+.ssb-row-main > .ssb-cell-pct,.ssb-row-head > .ssb-cell-pct { box-sizing:border-box; padding:0 6px; }
 .ssb-row-head { height:32px; padding:0 12px; font-size:12px; color:var(--ssb-text-sub); border-bottom:1px solid var(--ssb-border); }
 .ssb-row-head .ssb-cell-price,.ssb-row-head .ssb-cell-pct,.ssb-row-head .ssb-cell-change,.ssb-row-head .ssb-cell-range,.ssb-row-head .ssb-cell-amount,.ssb-row-head .ssb-cell-amplitude,.ssb-row-head .ssb-cell-pl { font-family:inherit; color:inherit; }
 .ssb-row-main > .ssb-cell-price,.ssb-row-main > .ssb-cell-pct,.ssb-row-main > .ssb-cell-change,.ssb-row-main > .ssb-cell-open,.ssb-row-main > .ssb-cell-range,.ssb-row-main > .ssb-cell-amount,.ssb-row-main > .ssb-cell-amplitude,.ssb-row-main > .ssb-cell-pl,.ssb-row-head > span:nth-child(n+3) { justify-self:end; }
@@ -3838,12 +3840,13 @@ window.__ModuleLoader__.load({
 
 
 
-/* 宽度不足以保留完整列间距时，次要指标排到下一行 */
+/* 宽度不足以保留完整列间距时，次要指标排到下一行。
+   只要还留着涨跌额列, 涨跌幅与涨跌额就必须同宽: 两列不等宽会让胶囊装不下自身内容, 溢到相邻列上 */
 .ssb-row-sub, .ssb-row-sub > .ssb-kv-change { display:none; }
 @container (max-width:976px) {
   .ssb-row-head { display:none; }
   .ssb-row { padding:6px 10px; }
-  .ssb-row-main { grid-template-columns:12px minmax(0,1fr) 68px 64px 56px 16px; column-gap:8px; height:auto; }
+  .ssb-row-main { grid-template-columns:12px minmax(0,1fr) 76px 76px 60px 16px; column-gap:8px; height:auto; }
   .ssb-cell-open,.ssb-cell-range,.ssb-cell-amount,.ssb-cell-amplitude,.ssb-cell-pl { display:none; }
   .ssb-row-sub { display:flex; flex-wrap:wrap; gap:2px 10px; margin-top:2px; padding-left:20px; font-size:12px; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; font-family:var(--ds-font-family-code); }
 }
@@ -3852,7 +3855,7 @@ window.__ModuleLoader__.load({
   .ssb-listbar-meta { display:none; }
 }
 @container (max-width:380px) {
-  .ssb-row-main { grid-template-columns:12px minmax(0,1fr) 68px 64px 16px; column-gap:4px; }
+  .ssb-row-main { grid-template-columns:12px minmax(0,1fr) 76px 16px; column-gap:4px; }
   .ssb-row-main > .ssb-cell-change { display:none; }
   .ssb-row-sub > .ssb-kv-change { display:inline-flex; }
 }
