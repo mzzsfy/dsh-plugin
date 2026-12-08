@@ -238,7 +238,9 @@ export const eastmoney = {
       complete = items.length === total && !hasDrift && !dropped
       if (items.length >= total || diff.length === 0) break
     }
-    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], complete, total }
+    // valid 在分页模式下同样要产出: 上游给了行但身份不合规(混入别的市场/代码形态不符)时,
+    // 行数看起来是够的, 只有 dropped 能指出这一页不能用; catalog 据此拒页并重试原游标
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], valid: !dropped, complete, total }
   },
   async search(request, ctx) {
     // 不限市场时扩大候选量: 单次响应要覆盖调用方负责的多个市场

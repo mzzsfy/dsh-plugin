@@ -110,7 +110,7 @@ test('东财连接被对端断开时不推断限流原因，且不标可重试',
     pauseForNextPage: async () => {},
     fetch: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } }) },
   }
-  await assert.rejects(eastmoney.catalog(catalogRequest, ctx), error => {
+  await assert.rejects(() => eastmoney.catalog(catalogRequest, ctx), error => {
     assert.equal(error.code, 'NETWORK')
     assert.match(error.message, /断开/)
     assert.doesNotMatch(error.message, /过频|频率|限流|封锁|封禁/)

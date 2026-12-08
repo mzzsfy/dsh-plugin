@@ -435,6 +435,16 @@ test('自选行情列保持间距，窄面板将次要指标放到下一行', as
     await list.locator('.ssb-row-sub').waitFor()
     assert.match(await list.locator('.ssb-row-sub').textContent(), /开3503\.52高3544\.60低3476\.65/)
     assert.equal(await list.evaluate(node => node.scrollWidth - node.clientWidth), 0)
+    // 收窄档不再给表头, 只剩读数: 涨跌幅胶囊必须包住自己的数字, 右沿停在列沿、不越到涨跌额列上
+    const pct = await list.evaluate(node => {
+      const cell = node.querySelector('.ssb-row-main .ssb-cell-pct')
+      const pill = cell.querySelector('.ssb-pill') || cell
+      const change = node.querySelector('.ssb-row-main .ssb-cell-change')
+      return { pillWidth: pill.getBoundingClientRect().width, cellWidth: cell.getBoundingClientRect().width, gap: change.getBoundingClientRect().left - cell.getBoundingClientRect().right, self: cell.scrollWidth - cell.clientWidth }
+    })
+    assert.ok(pct.pillWidth <= pct.cellWidth, `涨跌幅胶囊不得宽于自己的列：${pct.pillWidth} > ${pct.cellWidth}`)
+    assert.ok(pct.gap >= 7, `涨跌幅与涨跌额之间要留气口：${pct.gap}`)
+    assert.ok(pct.self <= 0, '涨跌幅列自身不溢出')
     await page.setViewportSize({ width: 320, height: 900 })
     assert.ok((await list.getByRole('button', { name: /上证指数/ }).boundingBox()).width >= 80, '极窄面板仍给证券名留出空间')
     assert.equal(await list.getByText('涨跌额-7.67', { exact: true }).isVisible(), true, '涨跌额在次要行仍可见')

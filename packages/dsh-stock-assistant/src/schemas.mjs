@@ -60,10 +60,15 @@ export const routeSchema = z.strictObject({
 })
 // GET query 唯一入口: limit 为字符串形态需 coerce
 const INSTRUMENT_GROUP = INSTRUMENTS.join('|')
+// K 线条数的唯一事实源: 工具面与查询 schema 都引这里, 否则两边区间不一致时
+// 工具自称的可用范围是假的, 真实拦截发生在应用层
+export const KLINE_LIMIT_MIN = 20
+export const KLINE_LIMIT_MAX = 1000
+export const KLINE_LIMIT_DEFAULT = 250
 export const klineQuerySchema = z.strictObject({
   securityId: z.string().regex(new RegExp(`^[A-Z]+:(?:${INSTRUMENT_GROUP}):[\\w.-]{1,24}$`)),
   period: z.enum(['trend', '1d', '1w', '1M']),
-  limit: z.coerce.number().int().min(20).max(1000).default(250),
+  limit: z.coerce.number().int().min(KLINE_LIMIT_MIN).max(KLINE_LIMIT_MAX).default(KLINE_LIMIT_DEFAULT),
   // 日、周、月 K 线可强制跳过缓存；分时仍遵守共享刷新窗口。
   force: z.enum(['0', '1']).optional(),
 })

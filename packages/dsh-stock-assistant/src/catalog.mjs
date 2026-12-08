@@ -182,7 +182,10 @@ export function createCatalog({ state, getControl = state.get, router, executor,
       if (items.some(s => !securitySchema.safeParse(s).success || s.exchange !== market)) fail('BAD_PAYLOAD', '目录来源返回不受支持的证券身份', 502)
       const width = build?.width ?? items.length, count = seen.size + items.length
       const ids = new Set(items.map(s => s.id))
-      // 所有条件检查通过后才接纳整页。短页、重页、空页一律不能推进断点。
+      // 所有条件检查通过后才接纳整页: 短页、重页、空页一律不能推进断点。
+      // 短页判定用首轮宽度当基准: 上游按固定页宽分页, 最后一页之外给不满就是被截断了。
+      // valid 由适配器给出, 分页与单页模式都必须产出 —— 它承载的是"行数够但身份不合规"这类
+      // 本层看不见的失效(上游混入别的市场的行, 被适配器丢掉了)
       if (page.valid === false || ids.size !== items.length || items.some(s => seen.has(s.id)) || items.length !== Math.min(width, total - seen.size) || !items.length && (total !== 0 || cursor !== 0) || (page.complete === true) !== (count === total)) incomplete('来源未返回完整且不重复的目录页')
       const accepted = [...(build?.items ?? []), ...items]
       if (page.complete === true) {

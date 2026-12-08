@@ -73,11 +73,11 @@ test('T05 kline 的条件走查询串', async () => {
   assert.equal(seen[0].limit, 120)
   await run(tool, { action: 'kline', securities: 'XSHG:equity:600519' })
   assert.equal(seen[1].period, '1d', '默认日线')
-  assert.equal(seen[1].limit, 60, '默认 60 条')
+  assert.equal(seen[1].limit, 250, '默认与应用层同源')
   // 百分号编码与字段顺序都不影响结果
-  await run(tool, { action: 'kline', securities: 'XSHG:equity:600519', query: 'limit=5&period=1M' })
+  await run(tool, { action: 'kline', securities: 'XSHG:equity:600519', query: 'limit=120&period=1M' })
   assert.equal(seen[2].period, '1M')
-  assert.equal(seen[2].limit, 5)
+  assert.equal(seen[2].limit, 120)
 })
 
 test('T06 查询串走白名单, 拼错字段名直接报错', async () => {
@@ -86,11 +86,18 @@ test('T06 查询串走白名单, 拼错字段名直接报错', async () => {
   assert.equal(result.error.code, 'INVALID_ARGUMENT')
   assert.match(result.error.message, /peroid/)
   assert.match(result.error.message, /period/, '报错要顺带列出可用字段')
+  // 工具面的区间必须与应用层 klineQuerySchema 一致, 否则自称能查的条数会被下游拒
   const outOfRange = await run(tool, { action: 'kline', securities: 'XSHG:equity:600519', query: 'limit=9999' })
   assert.equal(outOfRange.error.code, 'INVALID_ARGUMENT')
-  assert.match(outOfRange.error.message, /1\.\.300/)
+  assert.match(outOfRange.error.message, /20\.\.1000/)
+  const tooSmall = await run(tool, { action: 'kline', securities: 'XSHG:equity:600519', query: 'limit=5' })
+  assert.equal(tooSmall.error.code, 'INVALID_ARGUMENT', '低于应用层下限也要在工具面就拒')
   const badEnum = await run(tool, { action: 'kline', securities: 'XSHG:equity:600519', query: 'period=2h' })
   assert.match(badEnum.error.message, /trend\/1d\/1w\/1M/)
+  // 重复字段不能静默取首个: 后一个条件会被当成生效了
+  const dup = await run(tool, { action: 'kline', securities: 'XSHG:equity:600519', query: 'period=1w&period=1d' })
+  assert.equal(dup.error.code, 'INVALID_ARGUMENT')
+  assert.match(dup.error.message, /重复/)
 })
 
 test('T07 news 的 since 与 limit 走查询串', async () => {
@@ -114,17 +121,37 @@ test('T08 stock_profile 查看自选与现价', async () => {
   assert.equal((await run(tool, { action: 'watch_quotes' })).items[0].quote.last, '1369.51')
 })
 
+test('T08b stock_profile 汇总持仓盈亏, 口径与面板同一条规则', async () => {
+  const wl = watchlistStub([item('XSHG:equity:600519', { quantity: 100, marks: [{ id: 'c', kind: 'cost', price: 1500 }] }), item('XSHE:equity:000001')])
+  // 报价是定点小数字符串, 聚合前要数值化: 否则 Number.isFinite('1600') 恒假, 全部被算成缺价
+  wl.refresh = async ids => ({ quotes: ids.map(id => ({ securityId: id, last: id === 'XSHG:equity:600519' ? '1600' : '12' })) })
+  const result = await run(toolOf(build({ watchlist: wl }), 'stock_profile'), { action: 'positions' })
+  assert.equal(result.byCurrency.CNY.cost, 150000)
+  assert.equal(result.byCurrency.CNY.marketValue, 160000)
+  assert.equal(result.byCurrency.CNY.profit, 10000)
+  assert.equal(result.byCurrency.CNY.counted, 1, '只算录了数量的那只')
+})
+
 test('T09 stock_profile 增删与数值属性', async () => {
   const tool = toolOf(build({ watchlist: watchlistStub([item('XSHG:equity:600519')]) }), 'stock_profile')
   assert.deepEqual((await run(tool, { action: 'add', securities: ['XSHG:equity:600519', 'XSHE:equity:000001'] })).added, ['XSHG:equity:600519', 'XSHE:equity:000001'])
   assert.equal((await run(tool, { action: 'remove', securities: 'XSHE:equity:000001' })).removed, 'XSHE:equity:000001')
   assert.equal((await run(tool, { action: 'quantity', securities: 'XSHG:equity:600519', quantity: 300 })).quantity, 300)
   assert.equal((await run(tool, { action: 'quantity', securities: 'XSHG:equity:600519', quantity: 0 })).quantity, null)
-  assert.deepEqual((await run(tool, { action: 'cost', securities: 'XSHG:equity:600519', quantity: 1500 })).cost, [1500])
+  // 成本价走文本位: 港股三位小数必须能录进来
+  assert.deepEqual((await run(tool, { action: 'cost', securities: 'XSHG:equity:600519', alias: '1500.125' })).cost, [1500.125])
+  assert.deepEqual((await run(tool, { action: 'cost', securities: 'XSHG:equity:600519', alias: '0' })).cost, [])
   assert.equal((await run(tool, { action: 'alias', securities: 'XSHG:equity:600519', alias: '茅台' })).alias, '茅台')
   assert.deepEqual((await run(tool, { action: 'tags', securities: 'XSHG:equity:600519', alias: '白酒,白马' })).tags, ['白酒', '白马'])
   const missing = await run(tool, { action: 'add' })
   assert.equal(missing.error.code, 'INVALID_ARGUMENT')
+  // 误输入不能被静默当成"清除": 用户会看着持仓凭空消失
+  const negative = await run(tool, { action: 'quantity', securities: 'XSHG:equity:600519', quantity: -5 })
+  assert.equal(negative.error.code, 'INVALID_ARGUMENT')
+  assert.match(negative.error.message, /0..1000000000 的整数/)
+  const junkCost = await run(tool, { action: 'cost', securities: 'XSHG:equity:600519', alias: 'abc' })
+  assert.equal(junkCost.error.code, 'INVALID_ARGUMENT')
+  assert.match(junkCost.error.message, /成本价/)
 })
 
 test('T10 pin 的开关走查询串', async () => {
@@ -141,7 +168,7 @@ test('T11 preferences 走查询串', async () => {
   const written = await run(tool, { action: 'preferences', query: 'refreshSeconds=30&colorMode=green-up' })
   assert.equal(written.preferences.refreshSeconds, 30)
   assert.equal(written.preferences.colorMode, 'green-up')
-  const invalid = await run(tool, { action: 'preferences', query: 'refreshSeconds=42' })
+  const invalid = await run(tool, { action: 'preferences', query: 'refreshSeconds=16' })
   assert.equal(invalid.error.code, 'INVALID_ARGUMENT')
   assert.match(invalid.error.message, /15\/30\/60/)
 })
@@ -162,13 +189,19 @@ test('T13 stock_market 搜索与报价', async () => {
   assert.equal((await run(tool, { action: 'quotes', securities: ['XSHG:equity:600519'] })).requested.length, 1)
 })
 
-test('T14 纯代码按代码格式定市场, 认不出时给完整 id 写法', async () => {
+test('T14 纯代码只在唯一命中时补全, 多市场都成立时交回调用方', async () => {
   const calls = []
   const tool = toolOf(build({ quotes: async securities => { calls.push(securities); return { quotes: [] } } }), 'stock_market')
-  await run(tool, { action: 'quotes', securities: '000001' })
-  assert.equal(calls[0][0].id, 'XSHG:equity:000001', '沪深代码格式重合, 取市场表首个匹配')
-  await run(tool, { action: 'quotes', securities: 'AAPL' })
-  assert.equal(calls[1][0].id, 'XNAS:equity:AAPL')
+  // 完整 id 永远直接用
+  await run(tool, { action: 'quotes', securities: 'XSHG:equity:600519' })
+  assert.equal(calls[0][0].id, 'XSHG:equity:600519')
+  // 各市场代码形态大面积重叠: 600519 同时符合沪深韩伦四家, 猜任何一个都可能查错票
+  for (const code of ['600519', '000001', 'AAPL', '0700']) {
+    const ambiguous = await run(tool, { action: 'quotes', securities: code })
+    assert.equal(ambiguous.error.code, 'INVALID_ARGUMENT', `${code} 应报歧义`)
+    assert.match(ambiguous.error.message, /多个市场都成立/)
+    assert.match(ambiguous.error.message, /完整 id/)
+  }
   const invalid = await run(tool, { action: 'quotes', securities: 'NOTACODE!!' })
   assert.equal(invalid.error.code, 'INVALID_ARGUMENT')
   assert.match(invalid.error.message, /完整 id/)

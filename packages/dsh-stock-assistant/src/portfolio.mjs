@@ -26,7 +26,9 @@ const fileSchema = z.object({
   version: z.number().int(),
   // exportedAt 只用于显示来源时间, 手写文件可以不带
   exportedAt: z.number().default(0),
-  items: z.array(z.unknown()).max(MAX_ITEMS * 2),
+  // 文件里的条数上限就是自选上限本身: 允许超额的唯一理由是"本地可能已有条目被覆盖",
+  // 但覆盖只会减少净增量, 所以文件超过上限时合并后必然超限, 提前拒掉比解析完再拒更清楚
+  items: z.array(z.unknown()).max(MAX_ITEMS),
 })
 
 export function exportPortfolio(control, { exportedAt = Date.now() } = {}) {
@@ -40,7 +42,7 @@ export function exportPortfolio(control, { exportedAt = Date.now() } = {}) {
 
 // 合并语义: 同 id 更新可编辑字段, 新 id 追加到末尾(不继承文件里的置顶, 避免打乱本地置顶区), 本地其它自选不动。
 // 返回新控制记录, 入参不改 —— 调用方把它交给写队列落库
-export function importPortfolio(control, file) {
+export function mergePortfolio(control, file) {
   if (!file || typeof file !== 'object' || file.format !== PORTFOLIO_FORMAT) fail('INVALID_PORTFOLIO', '文件格式不是本插件的自选导出', 422)
   const parsed = fileSchema.safeParse(file)
   if (!parsed.success) {
@@ -61,6 +63,7 @@ export function importPortfolio(control, file) {
   const w = control.watchlist
   const order = [...w.order], map = { ...w.items }
   const appended = []
+  const existingOf = (watch, id) => Boolean(watch.items[id])
   for (const item of items) {
     const existing = map[item.id]
     if (existing) {
@@ -75,5 +78,16 @@ export function importPortfolio(control, file) {
   const all = [...order, ...appended]
   if (all.length > MAX_ITEMS) fail('LIMIT_REACHED', `导入后自选将超过 ${MAX_ITEMS} 只`, 422)
   const nextOrder = [...all.filter(id => map[id].pinned), ...all.filter(id => !map[id].pinned)]
-  return { ...control, watchlist: { order: nextOrder, items: map } }
+  // 回执按真实差异算: 追加、更新、以及文件里就有但完全没变的, 各自计数。
+  // 原先按"文件里的条数"报, 重复导入同一份文件也会说导入了 N 条, 与用户看到的结果对不上
+  const unchanged = items.filter(item => existingOf(w, item.id)).filter(item => {
+    const before = w.items[item.id]
+    return before && before.alias === item.alias.trim() && before.pinned === item.pinned && before.quantity === item.quantity && JSON.stringify(before.marks) === JSON.stringify(item.marks) && JSON.stringify(before.tags) === JSON.stringify(item.tags)
+  }).map(item => item.id)
+  const updated = items.filter(item => w.items[item.id] && !unchanged.includes(item.id)).map(item => item.id)
+  return { control: { ...control, watchlist: { order: nextOrder, items: map } }, receipt: { added: appended.length, updated: updated.length, unchanged: unchanged.length, addedIds: appended, updatedIds: updated } }
+}
+// 写队列的 updater 只接受"新控制记录", 回执另开一个入口返回, 不让调用方去猜返回值形状
+export function importPortfolio(control, file) {
+  return mergePortfolio(control, file).control
 }

@@ -7,14 +7,18 @@
 // 模型看到的价格与面板看到的价格必须是同一次路由、同一套延迟口径。
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { MARKET_META, parseSecurityId } from './market-model.mjs'
+import { KLINE_LIMIT_MIN, KLINE_LIMIT_MAX, KLINE_LIMIT_DEFAULT, MAX_QUANTITY } from './schemas.mjs'
+import { summarizePositions } from './position.mjs'
 
 export const MAX_TOOLS = 2
 export const MAX_PARAMS = 6
 export const TOOL_NAMES = ['stock_profile', 'stock_market']
 // 一次调用能问的证券数上限: 再多就该让调用方自己分批, 否则单条工具结果会把上下文撑爆
 const MAX_SECURITIES = 20
-const MAX_KLINE_BARS = 300
-const DEFAULT_KLINE_BARS = 60
+// K 线条数直接用查询 schema 的区间: 工具面自称的范围必须与应用层真实拦截一致
+const MAX_KLINE_BARS = KLINE_LIMIT_MAX
+const MIN_KLINE_BARS = KLINE_LIMIT_MIN
+const DEFAULT_KLINE_BARS = KLINE_LIMIT_DEFAULT
 const PERIODS = ['trend', '1d', '1w', '1M']
 const SEARCH_LIMIT = 8
 // 快讯一次最多回多少条: 再多会把上下文撑满, 且新条目几乎总在前几条
@@ -37,6 +41,8 @@ function parseQuery(raw, allowed) {
   const result = {}
   for (const key of params.keys()) {
     if (!allowed.includes(key)) throw bad(`查询串不支持字段 ${key}, 可用: ${allowed.join('/')}`)
+    // 重复字段必须报错: URLSearchParams.get 只取首个, 静默丢掉后一个等于让调用方以为条件生效了
+    if (Object.hasOwn(result, key)) throw bad(`查询串字段 ${key} 重复`)
     const value = params.get(key)
     if (value !== null && value !== '') result[key] = value
   }
@@ -55,9 +61,10 @@ const enumField = (value, { name, allowed, fallback }) => {
   return value
 }
 
-// 证券身份是这个插件的核心概念: 模型可能给完整 id, 也可能只给代码。
-// 纯代码按各市场的代码格式反查市场集合 —— 沪深 6 位数代码在两地都存在, 所以取市场表首个匹配,
-// 格式全都不匹配就拒绝并给出完整 id 写法, 不做猜测性纠正。
+// 证券身份是这个插件的核心概念。完整 id 直接用; 纯代码只在"唯一命中一个市场"时才补全 ——
+// 各市场的 codePattern 大量重叠(六位数字同时是沪深、四位数字同时是港股与日股、字母同时是美股与伦交所),
+// 取首个匹配等于拿错误的市场上游去查, 有时还恰好返回另一只票的价格而无从察觉。
+// 所以歧义必须交回调用方, 让它自己给完整 id 或先 search。
 function securityOf(value) {
   const text = String(value ?? '').trim()
   if (!text) throw bad('证券不能为空')
@@ -67,6 +74,10 @@ function securityOf(value) {
   }
   const markets = Object.keys(MARKET_META).filter(market => MARKET_META[market].codePattern.test(text))
   if (!markets.length) throw bad(`“${text}”不像任何已知市场的代码，请用完整 id（如 XSHG:equity:${text}）或先 search`)
+  if (markets.length > 1) {
+    const candidates = markets.map(market => `${market}:${MARKET_META[market].instrument}:${text}`)
+    throw bad(`“${text}”在多个市场都成立，请改用完整 id：${candidates.join(' / ')}`)
+  }
   const [market] = markets
   return { id: `${market}:${MARKET_META[market].instrument}:${text}`, exchange: market, code: text }
 }
@@ -153,6 +164,25 @@ export function createMarketTools(ports) {
           return { items: ids.map(id => w.items[id]).filter(Boolean).map(entry => ({ ...itemView(entry), quote: quoteOf.get(entry.id) ?? null })) }
         },
       },
+      // 账户层盈亏: 直接把聚合结果交给模型, 而不是让它拿 list 的原始字段自己算 ——
+      // 自己算的口径一定和面板不一致, 用户只会相信其中一个
+      positions: {
+        description: '按币种汇总持仓成本、市值与浮盈。缺现价或缺数量的条目单独计数, 不混进盈亏。',
+        params: {},
+        async run() {
+          if (!ports.quotes) throw unsupported('报价')
+          const w = await watchlist.read()
+          const ids = w.order.filter(id => Number.isFinite(w.items[id]?.quantity) && w.items[id].quantity > 0)
+          if (!ids.length) return { byCurrency: {} }
+          const result = await watchlist.refresh(ids, undefined)
+          const quoteOf = new Map((result?.quotes ?? []).map(quote => [quote.securityId, quote]))
+          const rows = ids.map(id => {
+            const item = w.items[id]
+            return { id, currency: MARKET_META[item.exchange]?.currency, quantity: item.quantity, marks: item.marks, last: quoteOf.get(id)?.last ?? null }
+          })
+          return summarizePositions(rows)
+        },
+      },
       add: {
         description: `把证券加入自选; 只在用户明确要求时调用, 一次最多 ${MAX_SECURITIES} 只。`,
         params: { securities: securitiesParam('证券 id 或代码') },
@@ -175,18 +205,27 @@ export function createMarketTools(ports) {
         async run(args) {
           const target = singleOf(args)
           const raw = args.quantity
+          // 只有"正整数"和"恰好 0(清除)"两种合法输入: 负数与小数是误输入,
+          // 静默解释成清除会让用户看着持仓凭空消失
+          if (raw !== undefined && raw !== null && !(Number.isInteger(raw) && raw >= 0 && raw <= MAX_QUANTITY)) throw bad(`持仓数量须为 0..${MAX_QUANTITY} 的整数，收到 ${raw}`)
           const quantity = Number.isInteger(raw) && raw > 0 ? raw : null
           await watchlist.setQuantity(target.id, quantity)
           return { id: target.id, quantity }
         },
       },
+      // 成本价走 alias 的文本位而非 quantity 的整数位: 港股成本常带三位小数,
+      // 整数位会把 15.5 直接拒在宿主参数校验层, 用户根本没机会录入
       cost: {
-        description: '设置成本价(用于持仓盈亏); 传 0 清除。',
-        params: { securities: securitiesParam('证券 id'), quantity: { type: 'integer', description: '成本价, 0 清除' } },
+        description: '设置成本价(用于持仓盈亏), 支持小数如 "15.5"; 传 "0" 或空串清除。',
+        params: { securities: securitiesParam('证券 id'), alias: { type: 'string', description: '成本价, 可用小数' } },
         async run(args) {
           const target = singleOf(args)
-          const price = Number(args.quantity)
-          const marks = Number.isFinite(price) && price > 0 ? [{ id: 'cost', kind: 'cost', price }] : []
+          const text = String(args.alias ?? '').trim()
+          // 空串="没填", 但填了却解析不出数字是误输入, 不能静默当成清除
+          if (!text) { await watchlist.setMarks(target.id, []); return { id: target.id, cost: [] } }
+          if (!/^\d+(?:\.\d+)?$/.test(text)) throw bad(`成本价须为非负数字，收到 “${text}”`)
+          const price = Number(text)
+          const marks = price > 0 ? [{ id: 'cost', kind: 'cost', price }] : []
           await watchlist.setMarks(target.id, marks)
           return { id: target.id, cost: marks.map(mark => mark.price) }
         },
@@ -236,10 +275,10 @@ export function createMarketTools(ports) {
         params: { query: { type: 'string', description: '如 refreshSeconds=30&colorMode=green-up' } },
         async run(args) {
           const fields = parseQuery(args.query, ['refreshSeconds', 'colorMode'])
+          // 档位是离散集合而不是连续区间: 直接按枚举判定, 不要先当整数再过一遍 includes
           const patch = {}
-          if (fields.refreshSeconds !== undefined) patch.refreshSeconds = intField(fields.refreshSeconds, { name: 'refreshSeconds', min: Math.min(...REFRESH_SECONDS), max: Math.max(...REFRESH_SECONDS), fallback: 15 })
+          if (fields.refreshSeconds !== undefined) patch.refreshSeconds = Number(enumField(fields.refreshSeconds, { name: 'refreshSeconds', allowed: REFRESH_SECONDS.map(String), fallback: String(REFRESH_SECONDS[0]) }))
           if (fields.colorMode !== undefined) patch.colorMode = enumField(fields.colorMode, { name: 'colorMode', allowed: COLOR_MODES, fallback: COLOR_MODES[0] })
-          if (!REFRESH_SECONDS.includes(patch.refreshSeconds ?? REFRESH_SECONDS[0]) && patch.refreshSeconds !== undefined) throw bad(`refreshSeconds 只能是 ${REFRESH_SECONDS.join('/')}`)
           if (Object.keys(patch).length) await watchlist.setPreferences(patch)
           return { preferences: await watchlist.readPreferences() }
         },
@@ -287,7 +326,7 @@ export function createMarketTools(ports) {
         const target = singleOf(args)
         const fields = parseQuery(args.query, ['period', 'limit'])
         const period = enumField(fields.period, { name: 'period', allowed: PERIODS, fallback: '1d' })
-        const limit = intField(fields.limit, { name: 'limit', min: 1, max: MAX_KLINE_BARS, fallback: DEFAULT_KLINE_BARS })
+        const limit = intField(fields.limit, { name: 'limit', min: MIN_KLINE_BARS, max: MAX_KLINE_BARS, fallback: DEFAULT_KLINE_BARS })
         const result = await ports.kline({ securityId: target.id, period, limit }, signal)
         return { securityId: target.id, market: target.exchange, period, limit, source: result?.source ?? null, candles: result?.candles ?? [] }
       },

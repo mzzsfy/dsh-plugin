@@ -32,6 +32,21 @@ test('PORT02 导入后能再导出, 且导出不含凭据与来源', async t => 
   for (const leaked of ['providers', 'routes', 'credentialRef', 'endpoints', 'proxy']) assert.ok(!text.includes(leaked), `导出不应含 ${leaked}`)
 })
 
+// 回执要按真实差异: 重复导入同一份文件新增为 0, 说"导入了 N 条"是谎报
+test('PORT04 重复导入同一份文件时回执如实说新增 0', async t => {
+  const application = await app(t)
+  const first = await application.mergePortfolio(file)
+  assert.equal(first.receipt.added, 1)
+  const second = await application.mergePortfolio(file)
+  assert.equal(second.receipt.added, 0, '第二次没有新增, 不能按文件条数谎报 1 条')
+  // 追加项一律不置顶, 所以第二次导入会把 pinned 改回文件里的值: 这是真实变更, 回执要如实计入更新
+  assert.equal(second.receipt.updated, 1)
+  assert.equal(second.receipt.unchanged, 0)
+  const third = await application.mergePortfolio(file)
+  assert.equal(third.receipt.updated, 0, '状态稳定后第三次不再有变更')
+  assert.equal(third.receipt.unchanged, 1)
+})
+
 test('PORT03 文件格式不对时明确拒绝', async t => {
   const application = await app(t)
   await assert.rejects(() => application.mergePortfolio({ format: 'nope' }), /文件格式/)

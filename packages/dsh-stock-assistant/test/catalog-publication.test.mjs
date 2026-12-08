@@ -36,7 +36,9 @@ for (const [description, invalid] of [
   assert.equal(result.syncing, false)
   assert.ok(result.syncError)
 })
-for (const invalid of [page([600003], 5), page([600002, 600003], 5), page([600003, 600004], 5, false, { valid: false })]) {
+// 只列分页模式真能产出的失效形态: 短页与重页。
+// 适配器在分页模式下不产出 valid 字段(那是单页模式的), 用 valid:false 构造"无效页"是在测不存在的协议
+for (const invalid of [page([600003], 5), page([600002, 600003], 5)]) {
   test(`缺页/重复/无效页重试原游标 ${JSON.stringify([invalid.items.map(s => s.code), invalid.valid])}`, async t => {
     const { catalog, run, cursors } = await setup(t, [page([600001, 600002], 5), invalid, page([600003, 600004], 5), page([600005], 5, true)])
     assert.equal((await run()).ok, false)

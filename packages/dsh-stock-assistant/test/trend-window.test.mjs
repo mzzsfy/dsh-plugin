@@ -137,6 +137,18 @@ test('空分时结果同样守一分钟窗口，下一窗口重新取数', { tim
   assert.equal((await request()).candles[0].close, 12)
 })
 
+// 空结果占窗口但不进结果位: 窗口内回空数组(有效响应, 不是限流), 下一窗口重新回源。
+// 区别在于它不能被当成"这一分钟的有效数据"直接复用给后面的请求 —— 那样上游抖一次就是整分钟空图
+test('空分时结果占窗口但不作有效结果复用, 下一窗口重新取数', { timeout: 2000 }, async t => {
+  const { request, calls, advance } = await setup(t, { respond: ({ candle, calls }) => calls.length === 1 ? { complete: true, candles: [] } : { complete: true, candles: [candle] } })
+  assert.deepEqual((await request()).candles, [])
+  // 窗口内再问: 回空数组而不是抛冷却错误 —— "取到 0 条"是有效响应
+  assert.deepEqual((await request()).candles, [])
+  assert.equal(calls.length, 1, '窗口内不打上游')
+  advance(MINUTE)
+  assert.equal((await request()).candles[0].close, 12, '下一窗口必须重新回源取到真数据')
+})
+
 test('上游限流的 Retry-After 长于分钟窗口时，窗口内不再打上游', { timeout: 2000 }, async t => {
   const { request, calls, advance } = await setup(t, { respond: ({ candle, calls }) => calls.length === 1 ? new Response(null, { status: 429, headers: { 'Retry-After': '120' } }) : { complete: true, candles: [candle] } })
   await assert.rejects(request(), { code: 'RATE_LIMIT', retryAfterMs: 2 * MINUTE })

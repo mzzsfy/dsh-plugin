@@ -14,7 +14,7 @@ import { lbank } from './providers/lbank.mjs'
 import { openState, digest } from './state.mjs'
 import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, tickPeriodMs } from './schemas.mjs'
 import { createWatchlistService } from './service.mjs'
-import { importPortfolio } from './portfolio.mjs'
+import { mergePortfolio } from './portfolio.mjs'
 import { createBudget } from './budget.mjs'
 import { createUsSymbols } from './us-symbols.mjs'
 import { createExecutor, routeTimeoutMs, requestBudgetMs, groupGapMs, UPSTREAM_TIMEOUT_MS, EXECUTOR_CONCURRENCY } from './executor.mjs'
@@ -657,10 +657,17 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     async mergePortfolio(file) {
       assertLive()
       const operation = { operationId: randomUUID(), expectedRevision: state.get().revision, action: 'portfolio', payload: {} }
-      return state.accept(operation, async () => {
-        const merged = state.mutate(operation, current => importPortfolio(current, file))
-        collector.reconcile(); return merged
+      // 回执在 updater 外捕获: 写队列只吃"新控制记录", 差异计数得单独带出来
+      const receipt = { added: 0, updated: 0, unchanged: 0, addedIds: [], updatedIds: [] }
+      const merged = await state.accept(operation, async () => {
+        const result = state.mutate(operation, current => {
+          const next = mergePortfolio(current, file)
+          Object.assign(receipt, next.receipt)
+          return next.control
+        })
+        collector.reconcile(); return result
       })
+      return { ...merged, receipt }
     },
     async preferences(operation) {
       assertLive()
