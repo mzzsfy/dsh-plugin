@@ -50,8 +50,8 @@ test('行情工具面：peer 声明与注入门控齐全', async () => {
   assert.ok(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '需声明 @deepseek-ai/dsh-tools peer')
   assert.match(host, /ctx\.inject\(\[?'tools'\]?/, 'tools 服务必须经注入门控')
   assert.match(host, /createMarketTools/)
-  // 注入的工具最多两个: 逐个注册并整体开关
-  assert.match(host, /definitions\.map\(definition => tctx\.tools\.register\(definition\)\)/)
+  // 注入的工具最多两个: 注册交给独立 registrar, 失败时能整体回滚
+  assert.match(host, /createToolRegistrar\(definitions, tctx\.tools/)
   // 默认不注入: 注册与否必须由设置开关决定, 且订阅控制变更让拨动立即生效
   assert.match(host, /preferences\.toolEnabled/, '注册前必须读设置开关')
   assert.match(host, /onChange\.add/, '开关拨动要立即生效')

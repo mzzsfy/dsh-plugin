@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { createApplication } from './application.mjs'
 import { registerRoutes } from './routes.mjs'
 import { createMarketTools } from './tools.mjs'
+import { createToolRegistrar } from './tool-registrar.mjs'
 import { exportPortfolio } from './portfolio.mjs'
 import { serveVendor, VENDOR_PREFIX, vendorReadable } from './serve-vendor.mjs'
 import { withHostGate } from './route-gate.mjs'
@@ -64,30 +65,21 @@ export async function apply(ctx) {
             setPreferences: patch => application.preferences({ operationId: randomUUID(), expectedRevision: application.snapshot().control.revision, payload: patch }),
             // 导入导出就是设置页那两个按钮的同一份纯函数: 导出只白名单字段, 导入合并后交给同一条写队列
             exportPortfolio: async () => exportPortfolio(application.snapshot().control),
-            importPortfolio: file => application.mergePortfolio(file).then(result => ({ imported: file.items?.length ?? 0, revision: result?.revision ?? null })),
+            // 回执按真实差异转述, 不按文件条数: 重复导入同一份文件时新增为 0, 说"导入了 N 条"是谎报
+            importPortfolio: file => application.mergePortfolio(file).then(result => ({ ...result.receipt, revision: result?.revision ?? null })),
           },
         })
         // 一件能力都没接入时不注册: 工具名一旦出现在模型清单里就必须有能用得上的动作
         // 默认不注入, 由设置页开关决定: 开关拨动要立即生效, 所以订阅控制变更而不是只在启动时判一次
-        let registered = null
-        const sync = () => {
-          const enabled = application.snapshot().control.preferences.toolEnabled === true
-          if (enabled === (registered !== null)) return
-          if (enabled) {
-            // 上限两个工具: 注册多少个由 createMarketTools 按接入的能力决定, 这里只整体开关
-            registered = definitions.map(definition => tctx.tools.register(definition))
-            disposers.push(() => { for (const dispose of registered ?? []) { try { dispose() } catch {} } })
-          } else if (registered) {
-            for (const dispose of registered) { try { dispose() } catch {} }
-            registered = null
-          }
-        }
-        // 开关落在 preferences 上: 控制文档一变就重新判一次, 拨动立即生效
-        disposers.push(() => onChange.delete(sync)); onChange.add(sync)
+        const registrar = createToolRegistrar(definitions, tctx.tools, message => ctx.logger?.warn?.(message))
+        const sync = () => registrar.sync(application.snapshot().control.preferences.toolEnabled === true)
+        // 开关订阅与工具注销分开管: 注册失败时绝不能把订阅一起掐掉, 否则后续拨动永久失联
+        disposers.push(() => { onChange.delete(sync); registrar.unregister() })
+        onChange.add(sync)
         sync()
       } catch (e) {
         for (const dispose of disposers.splice(0).reverse()) { try { dispose() } catch {} }
-        ctx.logger?.warn?.(`行情工具注册失败: ${e?.message || e}`)
+        ctx.logger?.warn?.(`行情工具初始化失败: ${e?.message || e}`)
       }
       return () => { for (const dispose of disposers.splice(0).reverse()) { try { dispose() } catch {} } }
     })
