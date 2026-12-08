@@ -54,6 +54,7 @@ export function registerRoutes(webServer, app, ctx) {
     'route-selection': ['POST', (input, signal) => app.routeSelection(input, signal)],
     refresh: ['POST', (input, signal) => app.refresh(input, signal)],
     kline: ['GET', (input, signal) => app.kline(input, signal)],
+    info: ['GET', (input, signal) => app.info({ since: input.since === undefined ? null : Number(input.since) }, signal)],
   }
   const controllers = new Set(), disposers = []
   let stopped = false

@@ -26,7 +26,10 @@ export const tagName = z.string().refine(s => {
 }, '标签名需为 1-12 字, 不含首尾空白与控制字符')
 // 分时与 K 线是两种上游: 分时(trends2)只有部分来源支持, 日/周/月走另一套端点。
 // 合成一个能力会让"K 线来源选腾讯"静默把分时打死, 所以拆成独立能力各自路由。
-export const CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend']
+export const CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend', 'info']
+// 市场级能力: 每条路由绑定一个市场。info(7×24 快讯)没有市场身份, 路由的市场字段只作占位,
+// 条目不携带证券、也不参与任何行情降级判断, 所以它只允许每个来源一条
+export const MARKET_CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend']
 export const capability = z.enum(CAPABILITIES)
 export const marketSchema = z.enum(Object.keys(MARKET_META))
 const credentialRef = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
@@ -83,8 +86,8 @@ const refreshSecuritySchema = z.union([
     }),
 ])
 export const refreshSecuritiesSchema = z.array(refreshSecuritySchema).max(100)
-// 路由上限: 八市场 × 全部能力, 全开也要装得下
-const MAX_ROUTES = Object.keys(MARKET_META).length * CAPABILITIES.length
+// 路由上限: 八市场 × 市场级能力 + 快讯这类全局能力各一条, 全开也要装得下
+const MAX_ROUTES = Object.keys(MARKET_META).length * MARKET_CAPABILITIES.length + CAPABILITIES.length
 const configSchema = z.strictObject({ providers: z.array(providerSchema).max(8), routes: z.array(routeSchema).max(MAX_ROUTES) })
 // 悬浮盯盘刷新间隔独立于列表: 窗口只要快慢, 与列表的 15/30/60 不共享档位
 export const FLOAT_REFRESH_SECONDS = [3, 5, 10, 15, 30]
@@ -124,7 +127,7 @@ export function parseConfiguration(value) {
     if (group && !sameBudget(group, p.budget)) fail('INVALID_BUDGET', `共享额度组 ${p.quotaGroup} 的实例必须使用一致的预算`, 422)
     groupBudgets.set(p.quotaGroup, p.budget)
   }
-  const routeIds = new Set()
+  const routeIds = new Set(), infoRoutes = new Set()
   for (const r of config.routes) {
     const key = `${r.capability}:${r.market}:${r.instrument}`
     if (seen.has(key) || routeIds.has(r.id)) fail('DUPLICATE_ROUTE', '数据能力路由重复', 422)
@@ -133,6 +136,9 @@ export function parseConfiguration(value) {
     if (new Set(targets).size !== targets.length || targets.some(target => !config.providers.some(p => p.id === target && p.enabled))) fail('INVALID_ROUTE', '路由引用了不存在或禁用的数据源', 422)
     if (!['quotes', 'kline', 'trend'].includes(r.capability) && (r.failoverMode !== 'off' || r.fallbackInstanceIds.length)) fail('INVALID_ROUTE', '只有报价与K线类能力支持备用源', 422)
     if (r.failoverMode !== 'off' && !r.fallbackInstanceIds.length) fail('INVALID_ROUTE', '自动切换需要备用报价源', 422)
+    // 快讯是全局能力: 一个实例只能占一条, 市场字段不参与语义, 多条只会让"取哪一条"变成隐式约定
+    if (r.capability === 'info' && infoRoutes.has(r.primaryInstanceId)) fail('DUPLICATE_ROUTE', '同一数据源的快讯路由只能配置一条', 422)
+    if (r.capability === 'info') infoRoutes.add(r.primaryInstanceId)
   }
   return config
 }
@@ -298,7 +304,11 @@ export const defaultConfig = () => {
     ]),
     // 虚拟币没有远程联想搜索, 搜索走本地目录; 目录/报价/K线/分时按市场配到各自的免凭据源
     ...cryptoMarkets.flatMap(market => ['catalog', 'quotes', 'kline', 'trend'].map(capability => route(market, capability, market === 'BINANCE' ? 'bn-spot' : 'lb-spot'))),
+    // 快讯是全局能力, 不绑市场: market/instrument 只作占位(取沪深), 语义上由 capability 决定
+    route('XSHG', 'info', 'em-default'),
   ]
+  // 快讯路由的 id 与市场级路由命名同构, 但去掉市场前缀 —— 同一个池子里没有"沪市快讯"这种东西
+  for (const entry of routes) if (entry.capability === 'info') entry.id = 'info-global'
   return { providers, routes }
 }
 export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS }, ...defaultConfig(), operations: [] })

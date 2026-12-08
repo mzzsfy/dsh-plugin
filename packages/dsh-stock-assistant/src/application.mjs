@@ -411,6 +411,15 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       throw e
     }
   }
+  // 快讯是全局能力: 路由的市场字段只是占位, 选择时按配置里唯一那条 info 路由自己的市场取,
+  // 否则用户把它配到别的市场上就会被"沪深没配"误判成未配置
+  function infoRoute() {
+    const control = state.get(), route = control.routes.find(r => r.capability === 'info')
+    if (!route) fail('NO_ROUTE', '未配置快讯来源：请在设置的能力路由里为快讯指定来源', 422)
+    const instance = control.providers.find(p => p.id === route.primaryInstanceId)
+    if (!instance || instance.enabled === false) fail('NO_ROUTE', '快讯来源已禁用：请在设置里启用或改指其他来源', 422)
+    return { route, instance }
+  }
   // 分时拆成独立能力之前的存量配置没有 trend 路由: 打开时按适配器能力声明补齐, 优先沿用该市场 K 线的来源。
   // 不能假设某个具体来源: 谁声明了 trend 且覆盖该市场, 谁才有资格承接下来。
   async function ensureTrendRoutes() {
@@ -588,6 +597,19 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       await klineCache.put(keyOf(result.providerInstanceId), result)
       generation.assertCurrent()
       return response(result, generation.epoch)
+    },
+    // 7×24 快讯: 不绑证券也不绑市场, 走 info 路由那一个来源。
+    // 与 K 线同规走执行器(预算/冷却/超时都在里面), 但不参与任何行情降级判断
+    async info(input = {}, signal) {
+      assertLive()
+      const { route, instance } = infoRoute()
+      const { routingRevision } = state.get()
+      const since = Number.isFinite(input.since) ? Number(input.since) : null
+      const result = await executor.run(instance, 'info', { since }, { signal, deadline: deadlineOf(), beforeDispatch: () => {
+        if (routingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '快讯来源已变化，请重新刷新', 409)
+        assertSourceReady('info', instance.id, routingRevision)
+      } })
+      return { ...result, source: result.providerInstanceId, routingRevision, routeId: route.id }
     },
     async browse(input, signal) {
       assertLive()

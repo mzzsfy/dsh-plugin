@@ -8,6 +8,7 @@ const DEFAULT_ENDPOINTS = {
   search: 'https://searchapi.eastmoney.com/api/suggest/get',
   kline: 'https://push2his.eastmoney.com/api/qt/stock/kline/get',
   trend: 'https://push2his.eastmoney.com/api/qt/stock/trends2/get',
+  info: 'https://np-listapi.eastmoney.com/comm/web/getFastNewsList',
 }
 const endpointOf = (ctx, key) => ctx.endpoints?.[key] || DEFAULT_ENDPOINTS[key]
 // suggest 接口的公开站点参数(不是本插件凭据), 两处调用必须同源
@@ -127,7 +128,7 @@ async function getJson(ctx, url) {
   return body
 }
 export const eastmoney = {
-  descriptor: { adapterId: 'eastmoney', capabilities: ['quotes', 'catalog', 'search', 'kline', 'trend'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'], instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '东方财富公开接口：免凭据，八市场目录，行情/K线/分时/搜索，非官方无SLA', endpointKeys: [{ key: 'quotes', label: '行情批量' }, { key: 'list', label: '证券目录' }, { key: 'search', label: '搜索联想' }, { key: 'kline', label: 'K线历史' }, { key: 'trend', label: '分时' }] },
+  descriptor: { adapterId: 'eastmoney', capabilities: ['quotes', 'catalog', 'search', 'kline', 'trend', 'info'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'], instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '东方财富公开接口：免凭据，八市场目录，行情/K线/分时/搜索/快讯，非官方无SLA', endpointKeys: [{ key: 'quotes', label: '行情批量' }, { key: 'list', label: '证券目录' }, { key: 'search', label: '搜索联想' }, { key: 'kline', label: 'K线历史' }, { key: 'trend', label: '分时' }, { key: 'info', label: '7×24 快讯' }] },
   async probe(request, ctx) {
     if (request.capability === 'catalog' || request.capability === 'search') {
       // 探针词按市场用代表证券代码(茅台/平安只对沪深有效, 其他市场返回 0 项会误判 denied)。
@@ -284,6 +285,32 @@ export const eastmoney = {
     const body = await getJson(ctx, url)
     const row = suggestRows(body).find(r => r?.Code === request.code && marketMatchesUS(request.market, r.MktNum) && isSearchInstrument(r))
     return row ? usSymbolOf(row, ctx.now()) : null
+  },
+  // 7×24 快讯: 与行情共用实例与预算, 但条目不携带证券身份, 因此不进任何行情路由的降级判断。
+  // since 按来源时间做增量: 上游一次只给最新一页, 客户端断线重连后靠它补齐而不是全量重拉
+  async info(request, ctx) {
+    const body = await getJson(ctx, `${endpointOf(ctx, 'info')}?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=50&req_trace=${Date.now()}`)
+    const rows = body?.data?.fastNewsList
+    if (!Array.isArray(rows) || rows.some(row => row === null || typeof row !== 'object' || typeof row.code !== 'string' || typeof row.showTime !== 'string' || typeof row.title !== 'string')) {
+      throw new StockError('BAD_PAYLOAD', '快讯字段结构异常', 502)
+    }
+    const items = rows.map(row => {
+      const at = zonedUnixSeconds(row.showTime, SOURCE_ZONE)
+      if (at === null) throw new StockError('BAD_PAYLOAD', '快讯时间字段异常', 502)
+      return {
+        id: row.code, at,
+        title: row.title.trim(),
+        digest: typeof row.digest === 'string' ? row.digest.trim() : '',
+        url: typeof row.url_unique === 'string' && /^https?:\/\//.test(row.url_unique) ? row.url_unique : null,
+        // 来源用 titleColor 区分重要性: 只把"非 0"当作重要, 缺字段时按普通处理, 不猜测
+        important: row.titleColor != null && String(row.titleColor) !== '0',
+      }
+    }).filter(item => item.title)
+    const since = Number.isFinite(request.since) ? Number(request.since) : null
+    const fresh = since === null ? items : items.filter(item => item.at > since)
+    // 倒序由来源保证, 这里再排一次: since 过滤后顺序不能依赖上游
+    fresh.sort((a, b) => b.at - a.at)
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items: fresh }
   },
   async trend(request, ctx) {
     const body = await this.withUsFallback(request, ctx, secid => `${endpointOf(ctx, 'trend')}?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=${TREND_FIELDS}&iscr=0&ndays=1`, 'trends', '分时')

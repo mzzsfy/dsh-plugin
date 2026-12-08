@@ -14,7 +14,12 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   assert.equal(control.providers.length, 6, '四个股票免凭据源 + 币安 + LBank')
   assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['binance', 'eastmoney', 'lbank', 'sina', 'tencent', 'xueqiu'])
   for (const p of control.providers) { assert.equal(p.credentialRef, null, '默认实例不需要凭据'); assert.ok(p.budget.requestsPerMinute > 0) }
-  assert.equal(control.routes.length, EQUITY.length * 5 + 8, '股票五能力 + 两个虚拟币市场各四能力')
+  assert.equal(control.routes.length, EQUITY.length * 5 + 8 + 1, '股票五能力 + 两个虚拟币市场各四能力 + 一条全局快讯')
+  // 快讯是全局能力: 不绑市场, 一个实例一条, 主源是东财
+  const infoRoutes = control.routes.filter(route => route.capability === 'info')
+  assert.equal(infoRoutes.length, 1, '快讯只有一条全局路由')
+  assert.equal(control.providers.find(p => p.id === infoRoutes[0].primaryInstanceId)?.adapterId, 'eastmoney')
+  assert.equal(infoRoutes[0].failoverMode, 'off')
   for (const m of EQUITY) for (const capability of ['search', 'quotes', 'kline', 'trend', 'catalog']) {
     const r = control.routes.find(route => route.market === m && route.capability === capability)
     assert.ok(r, `${m} 缺 ${capability} 路由`)
