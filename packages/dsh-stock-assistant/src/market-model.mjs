@@ -190,6 +190,13 @@ function scaledValue(value, scale) {
   if (fraction.length > scale && Number(fraction[scale]) >= 5) n += 1n
   return n > 0n ? n : null
 }
+// 该数自身写出需要的小数位: 指数记法连指数一起折算, 1.3213e-12 需要 16 位而不是只数到 4 位。
+// 尾零不算有效位——那是展示补齐出来的, 不该抬高计算精度
+function digitsOf(value) {
+  if (value === null || value === undefined || value === '') return 0
+  const text = decimalText(String(value).trim())
+  return /^\d+(\.\d+)?$/.test(text) ? (text.split('.')[1] || '').replace(/0+$/, '').length : 0
+}
 function decimal(n, scale = 2) {
   const sign = n < 0n ? '-' : ''
   const abs = n < 0n ? -n : n
@@ -204,11 +211,15 @@ export function numberOrNull(value) {
   return Number.isFinite(parsed) ? parsed : null
 }
 export function normalizeQuote(input, scale = 2) {
+  // 涨跌幅是两点之比, 与展示精度无关: 按展示位定点会把 0.0000000000013256 抹成 0, 比值跟着全废。
+  // 比值用两点各自的有效位来算, 精度只是计算用的尺子, 不改变任何展示口径
+  const fold = Math.max(scale, digitsOf(input.last), digitsOf(input.previousClose))
+  const exactLast = scaledValue(input.last, fold), exactPrevious = scaledValue(input.previousClose, fold)
   const last = scaledValue(input.last, scale), previous = scaledValue(input.previousClose, scale)
   const change = last !== null && previous !== null ? last - previous : null
-  const numerator = change === null ? null : change * 10000n
+  const numerator = exactLast === null || exactPrevious === null ? null : (exactLast - exactPrevious) * 10000n
   const abs = numerator === null ? null : numerator < 0n ? -numerator : numerator
-  const pct = abs === null ? null : (abs + previous / 2n) / previous * (numerator < 0n ? -1n : 1n)
+  const pct = abs === null ? null : (abs + exactPrevious / 2n) / exactPrevious * (numerator < 0n ? -1n : 1n)
   const price = key => { const n = scaledValue(input[key], scale); return n === null ? null : decimal(n, scale) }
   return { ...input, last: price('last'), previousClose: price('previousClose'), open: price('open'), high: price('high'), low: price('low'), change: change === null ? null : decimal(change, scale), changePct: pct === null ? null : decimal(pct, 2) }
 }

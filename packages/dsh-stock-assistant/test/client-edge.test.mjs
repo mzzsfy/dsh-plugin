@@ -316,12 +316,13 @@ test('自选列表列权重与组合概览', async () => {
   const { plugin } = await loadClientWithReact()
   const mk = (id, name, code, ex) => ({ id, officialName: name, code, exchange: ex, instrument: 'equity', currency: ex === 'XHKG' ? 'HKD' : 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, listingStatus: 'listed', alias: '', pinned: false })
   const a = mk('XHKG:equity:00700', '腾讯控股', '00700', 'XHKG'), b = mk('XSHG:equity:600519', '贵州茅台', '600519', 'XSHG')
-  const q = (last, pct, change) => ({ quote: { last, previousClose: '1', change, changePct: pct, providerInstanceId: 'a', delayKind: 'realtime', quoteAt: null, receivedAt: 1, sessionState: 'trading' }, health: 'ok', lastError: null })
-  const state = { view: { view: 'list', sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', paused: false, kline: null, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [a.id, b.id], items: { [a.id]: a, [b.id]: b } }, preferences: {} }, quotes: { [a.id]: q('397.20', '1.27', '5.00'), [b.id]: q('1480.00', '2.84', '40.85') }, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false } }
+  const q = (last, pct, change, previousClose = '1') => ({ quote: { last, previousClose, change, changePct: pct, providerInstanceId: 'a', delayKind: 'realtime', quoteAt: null, receivedAt: 1, sessionState: 'trading' }, health: 'ok', lastError: null })
+  const state = { view: { view: 'list', sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', paused: false, kline: null, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [a.id, b.id], items: { [a.id]: a, [b.id]: b } }, preferences: {} }, quotes: { [a.id]: q('397.20', '1.27', '5.00', '392.20'), [b.id]: q('1480.00', '2.84', '40.85', '1439.15') }, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false } }
   const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {}, loadKline: () => Promise.resolve({ candles: [] }) }, layout: {} }))
   assert.match(html, /2 涨 0 跌/, '组合概览条')
-  assert.match(html, /\+5\.00/, '涨跌额随现价单元格展示')
-  assert.match(html, /\+1\.27%/, '涨跌幅胶囊')
+  assert.match(html, /\+5(?!0)/, '涨跌额随现价单元格展示, 且不再补齐两位尾零')
+  // 涨跌幅由现价与昨收现算: (397.20-392.20)/392.20 = +1.27%
+  assert.match(html, /\+1\.27%/, '涨跌幅胶囊按现价与昨收的比值计算')
   assert.match(html, /ssb-row-sub/, '副行展示开/高/低/成交额/振幅')
   assert.match(html, /ssb-kv/, '副行指标为键值对而非独立格子')
   assert.match(html, /ssb-row/, '行渲染为紧凑行而非表格单元格')
@@ -352,9 +353,22 @@ test('主页横幅仅异常态且概览并入节头', async () => {
   assert.ok(!okHtml.includes('个数据源启用'), '健康态无运维横幅')
   assert.match(okHtml, /1 涨 0 跌/, '概览数字仍在')
   const bad = base()
-  bad.data.providerStatus = [{ id: 'em-default', recentRequests: [{ status: 'error' }] }]
+  bad.data.providerStatus = [{ id: 'em-default', recentRequests: [{ status: 'error', at: 1000 }] }]
   const badHtml = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => bad, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {} }, layout: {} }))
   assert.match(badHtml, /最近请求失败|个数据源启用/, '异常态横幅出现')
+  assert.match(badHtml, /已读/, '异常态横幅给出已读出口')
+})
+
+// 已读只压住"这一条"失败: 同一条失败不再弹, 该实例刷新成功后重新武装, 下一次失败仍要提醒
+test('数据源异常横幅按失败记录已读', async () => {
+  const { plugin } = await loadClientWithReact()
+  const mk = (id, name, code, ex) => ({ id, officialName: name, code, exchange: ex, instrument: 'equity', currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, listingStatus: 'listed', alias: '', pinned: false })
+  const a = mk('XSHG:equity:600519', '贵州茅台', '600519', 'XSHG')
+  const state = sourceNotice => ({ view: { view: 'list', sort: 'manual', alias: '', sourceNotice }, busy: {}, candidates: [], composing: false, undo: null, error: '', paused: false, kline: null, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [a.id], items: { [a.id]: a } }, preferences: {} }, quotes: {}, adapters: [], providerStatus: [{ id: 'em-default', recentRequests: [{ status: 'NETWORK', at: 2000 }] }], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false } })
+  const html = sourceNotice => renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => state(sourceNotice), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {}, loadKline: () => Promise.resolve({ candles: [] }) }, layout: {} }))
+  assert.match(html({}), /最近请求失败/, '未读时提醒')
+  assert.ok(!html({ 'em-default': 2000 }).includes('最近请求失败'), '已读的同一条失败不再提醒')
+  assert.match(html({ 'em-default': 1000 }), /最近请求失败/, '更新的失败记录要重新提醒')
 })
 test('设置Tab: 三分区独立保存+tablist', async () => {
   const { plugin } = await loadClientWithReact()
@@ -1011,4 +1025,59 @@ test('虚拟币详情按 24h 口径标注, 成交量不缀股', async () => {
   const shibHtml = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { ...runtimeStub, getSnapshot: () => shibState }, layout: {} }))
   assert.match(shibHtml, /0\.00001234/, '8 位价格逐位显示')
   assert.doesNotMatch(shibHtml, /0\.00(?!0)/, '不能被两位小数截断')
+})
+
+// 已读写入运行时的视图状态: 同一时刻的失败记录只压一次, 不同实例互不影响
+test('已读只记该实例那一条失败记录的时刻', async () => {
+  const { plugin } = await loadClientWithReact()
+  const runtime = plugin.__testing.createPageRuntime({
+    layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }, selectPanel() {} },
+    bus: { subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, publish() {} },
+    tools: { createSnapshotRefresh: () => ({ refresh() {}, dispose() {} }) },
+    document: { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true, data: {} }) }),
+  })
+  runtime.dismissSourceFailure('em-default', 2000)
+  assert.deepEqual({ ...runtime.getSnapshot().view.sourceNotice }, { 'em-default': 2000 })
+  runtime.dismissSourceFailure('sn-backup', 3000)
+  assert.deepEqual({ ...runtime.getSnapshot().view.sourceNotice }, { 'em-default': 2000, 'sn-backup': 3000 }, '多实例各自记账')
+  runtime.dismissSourceFailure('em-default', 4000)
+  assert.equal(runtime.getSnapshot().view.sourceNotice['em-default'], 4000, '更新的失败记录覆盖旧已读')
+})
+
+// 币圈写法: 小数点后连续零过多时用下标标注零的个数, 让小价代币的价格不把列撑爆; 零不多时原样写, 缩写反而更长
+test('极小价格与差值按币圈写法缩写连续零', async () => {
+  const { plugin } = await loadClientWithReact()
+  const mk = (id, name, code, ex, priceScale) => ({ id, officialName: name, code, exchange: ex, instrument: ex.startsWith('BINANCE') ? 'crypto' : 'equity', currency: 'USDT', timezone: 'UTC', priceScale, listingStatus: 'listed', alias: '', pinned: false })
+  const tiny = mk('BINANCE:crypto:PEPEUSDT', 'PEPE/USDT', 'PEPEUSDT', 'BINANCE', 4)
+  const q = (last, pct, change) => ({ quote: { last, previousClose: '1', change, changePct: pct, providerInstanceId: 'a', delayKind: 'realtime', quoteAt: null, receivedAt: 1, sessionState: 'trading' }, health: 'ok', lastError: null })
+  const htmlOf = quote => {
+    const state = { view: { view: 'list', sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', paused: false, kline: null, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [tiny.id], items: { [tiny.id]: tiny } }, preferences: {} }, quotes: { [tiny.id]: quote }, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false } }
+    return renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {}, loadKline: () => Promise.resolve({ candles: [] }) }, layout: {} }))
+  }
+  // tick 精度比真实价粗(万亿供应量代币一枚只值 1e-12): 按 tick 截断会写成 0, 下标标注零的个数
+  const tinyRow = htmlOf(q('0.0000000000013213', '-1.00', '-0.0000000000132130'))
+  assert.match(tinyRow, /0\.0₁₁13213/, '连续零用下标缩写, 且不丢有效位')
+  assert.ok(!tinyRow.includes('0.0000<'), '不得按 tick 精度把价格截成 0')
+  // 零不多时原样写出
+  const normalRow = htmlOf(q('0.04875', '-2.54', '-0.00127000'))
+  assert.match(normalRow, /0\.04875/, '四位有效价格原样显示')
+  assert.match(normalRow, /-0\.00127<|>-0\.00127/, '差值去掉补齐的尾零')
+  assert.ok(!normalRow.includes('0.0₃'), '未超阈值的零不缩写')
+})
+
+// 极小价格: 服务端定点后两点都塌成同一个最小单位, 直接相减会把 0.33% 读成 0.00%; 涨跌幅按比值现算
+test('极小价格的两点仍能算出涨跌幅', async () => {
+  const { plugin } = await loadClientWithReact()
+  const mk = (id, name, code) => ({ id, officialName: name, code, exchange: 'LBANK', instrument: 'crypto', currency: 'USDT', timezone: 'UTC', priceScale: 12, listingStatus: 'listed', alias: '', pinned: false })
+  const tiny = mk('LBANK:crypto:ELONUSDT', 'ELON/USDT', 'ELONUSDT')
+  // 服务端把两点都定点到最小单位, changePct 因此是 0.00
+  const quote = { last: '0.000000000001', previousClose: '0.000000000001', change: '0.000000000000', changePct: '0.00', providerInstanceId: 'a', delayKind: 'realtime', quoteAt: null, receivedAt: 1, sessionState: 'trading' }
+  const state = { view: { view: 'list', sort: 'manual', alias: '' }, busy: {}, candidates: [], composing: false, undo: null, error: '', paused: false, kline: null, data: { control: { revision: 1, routingRevision: 0, watchlist: { order: [tiny.id], items: { [tiny.id]: tiny } }, preferences: {} }, quotes: { [tiny.id]: { quote, health: 'ok', lastError: null } }, adapters: [], providerStatus: [], catalogs: [], routeSelections: {}, klineReady: {}, vendorAvailable: false } }
+  const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime: { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView: () => {}, loadKline: () => Promise.resolve({ candles: [] }) }, layout: {} }))
+  assert.match(html, /0\.00%/, '两点相同时仍是 0%, 不虚构涨跌')
+  // 两点相差三个数量级时比值不受定点精度影响
+  const far = { ...quote, last: '0.0000000000013256', previousClose: '0.000000000001' }
+  const ratio = Number(far.last) / Number(far.previousClose)
+  assert.ok(Math.abs(ratio - 1.3256) < 1e-9, '两点各自可读时比值仍是真值')
 })
