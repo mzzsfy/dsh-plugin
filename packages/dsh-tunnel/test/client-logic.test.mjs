@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogConsoleOf, requestLogFileOf, REQUEST_LOG_CONSOLE_OPTIONS, REQUEST_LOG_CONSOLE_MODES, REQUEST_LOG_CONSOLE_HINT, REQUEST_LOG_FILE_HINT, REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL, DEFAULT_REQUEST_LOG_CONSOLE, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogConsoleOf, requestLogFileOf, REQUEST_LOG_CONSOLE_OPTIONS, REQUEST_LOG_CONSOLE_MODES, REQUEST_LOG_CONSOLE_HINT, REQUEST_LOG_FILE_HINT, REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL, DEFAULT_REQUEST_LOG_CONSOLE, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -54,6 +54,70 @@ test('空闲停用策略文案: 0 显示关闭, 其余按分钟', () => {
   assert.equal(logic.idlePolicyText({ idleStopMinutes: 0 }), '空闲停用已关闭')
   assert.equal(logic.idlePolicyText({ idleStopMinutes: 10 }), '空闲 10 分钟自动停用')
   assert.equal(logic.idlePolicyText(undefined), '空闲 10 分钟自动停用')
+})
+
+test('状态条停靠位: 偏好缺省或非法回退底栏, float 原样保留', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.DEFAULT_STATUSBAR_POSITION, 'bottom')
+  for (const ui of [undefined, null, {}, { statusBarPosition: 'top' }, { statusBarPosition: 1 }]) {
+    assert.equal(logic.statusBarDefaultPosition(ui), 'bottom', JSON.stringify(ui))
+  }
+  assert.equal(logic.statusBarDefaultPosition({ statusBarPosition: 'float' }), 'float')
+})
+
+test('状态条让位: 请求悬浮立即让位, 请求回底栏只在底栏空着时接纳', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.statusBarMountOf('bottom', 'float', () => true), 'float')
+  assert.equal(logic.statusBarMountOf('bottom', 'float', () => false), 'float')
+  assert.equal(logic.statusBarMountOf('float', 'bottom', () => false), 'float', '底栏仍被占用时必须继续悬浮')
+  assert.equal(logic.statusBarMountOf('float', 'bottom', () => true), 'bottom')
+  assert.equal(logic.statusBarMountOf('bottom', 'bottom', () => false), 'bottom', '自己占着的底栏不算被别人占用')
+})
+
+test('状态条优先级: 底栏与悬浮位错开 non-single 槽的默认 0, 避免与其它插件同竞争力', () => {
+  const logic = loadLogic(undefined)
+  assert.ok(logic.STATUSBAR_PRIORITY > 0, '默认 0 会让宿主报 single slot 已注册')
+  assert.notEqual(logic.statusBarPriorityOf('float'), logic.statusBarPriorityOf('bottom'))
+})
+
+test('悬浮位夹取: 越界坐标收回视口内, 视口比元素还小时贴边', () => {
+  const logic = loadLogic(undefined)
+  const viewport = { width: 1000, height: 700 }
+  assert.deepEqual(logic.clampFloatPlacement({ x: -50, y: 2000, width: 200, height: 30, viewport, margin: 8 }), { x: 8, y: 700 - 30 - 8 })
+  assert.deepEqual(logic.clampFloatPlacement({ x: 5000, y: -5, width: 200, height: 30, viewport, margin: 8 }), { x: 1000 - 200 - 8, y: 8 })
+  assert.deepEqual(logic.clampFloatPlacement({ x: 100, y: 100, width: 2000, height: 2000, viewport, margin: 8 }), { x: 8, y: 8 })
+})
+
+test('悬浮位锚点: 宽屏贴左下角, 窄屏贴底居中; 未存坐标用锚点, 存过坐标只做夹取', () => {
+  const logic = loadLogic(undefined)
+  const wide = { width: 1280, height: 800 }
+  const narrow = { width: 600, height: 800 }
+  assert.equal(logic.floatAnchorOf(wide), logic.FLOAT_ANCHOR_BOTTOM_LEFT)
+  assert.equal(logic.floatAnchorOf(narrow), logic.FLOAT_ANCHOR_BOTTOM)
+  assert.deepEqual(logic.resolveFloatPlacement({ stored: null, viewport: wide, width: 200, height: 30 }),
+    { x: logic.FLOAT_MARGIN, y: 800 - 30 - logic.FLOAT_MARGIN })
+  assert.deepEqual(logic.resolveFloatPlacement({ stored: null, viewport: narrow, width: 200, height: 30 }),
+    { x: 200, y: 800 - 30 - logic.FLOAT_MARGIN })
+  assert.deepEqual(logic.resolveFloatPlacement({ stored: { x: 400, y: 100 }, viewport: wide, width: 200, height: 30 }), { x: 400, y: 100 })
+  assert.deepEqual(logic.resolveFloatPlacement({ stored: { x: 99999, y: 'x' }, viewport: wide, width: 200, height: 30 }),
+    { x: 1280 - 200 - logic.FLOAT_MARGIN, y: 800 - 30 - logic.FLOAT_MARGIN })
+  assert.equal(logic.resolveFloatPlacement({ stored: null, viewport: wide, width: 0, height: 0 }), null)
+})
+
+test('悬浮位存储读写: JSON 坏值与非对象视为未存过, 写失败不抛', () => {
+  const logic = loadLogic(undefined)
+  const store = new Map()
+  const storage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => { store.set(key, value) } }
+  assert.equal(logic.readFloatStored(storage), null)
+  assert.equal(logic.writeFloatStored(storage, { x: 10, y: 20 }), true)
+  assert.deepEqual(logic.readFloatStored(storage), { x: 10, y: 20 })
+  store.set(logic.FLOAT_POSITION_KEY, '{bad json')
+  assert.equal(logic.readFloatStored(storage), null)
+  store.set(logic.FLOAT_POSITION_KEY, '"str"')
+  assert.equal(logic.readFloatStored(storage), null)
+  const broken = { getItem: () => { throw new Error('denied') }, setItem: () => { throw new Error('denied') } }
+  assert.equal(logic.readFloatStored(broken), null)
+  assert.equal(logic.writeFloatStored(broken, { x: 1, y: 2 }), false)
 })
 
 test('路径模式地址: 同源 + /p/<名>/, 不受入口路径前缀影响', () => {

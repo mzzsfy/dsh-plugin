@@ -74,7 +74,7 @@ export async function applyPlugin(webServer, options = {}) {
   let dispose
   // 默认关掉控制台输出, 避免错误用例的日志行污染测试输出; 专门用例显式开启
   const config = { connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT, dataDir, requestLogConsole: 'off' }
-  for (const key of ['requestLogLimit', 'requestLogConsole', 'requestLogFile', 'aiTools', 'idleStopMinutes']) {
+  for (const key of ['requestLogLimit', 'requestLogConsole', 'requestLogFile', 'aiTools', 'idleStopMinutes', 'statusBarPosition']) {
     if (options[key] !== undefined) config[key] = options[key]
   }
   try {

@@ -106,6 +106,13 @@ function connectionTokensOf(value) {
 // 信任链头剥离: 入站伪造的代理链声明一律替换为本插件视角的真实值
 const FORWARDED_LIE_HEADERS = ['forwarded', 'via', 'x-real-ip']
 
+const STATUSBAR_POSITIONS = ['bottom', 'float']
+const DEFAULT_STATUSBAR_POSITION = 'bottom'
+const STATUSBAR_POSITION_HINT = '状态条落点: bottom 占宿主底栏(宿主槽为独占槽, 与其它插件同落点时互相顶掉); float 收成左下角悬浮胶囊, 给其它插件让出底栏'
+// 宿主底栏是 single 槽, 每个插件各占一个落点会互相顶掉; 悬浮位挂在可叠加的悬浮层上
+const statusBarPositionField = () => z.union(STATUSBAR_POSITIONS.map((position) => z.const(position))).default(DEFAULT_STATUSBAR_POSITION)
+  .description(STATUSBAR_POSITION_HINT)
+
 const TIMEOUT_MIN_MS = 1
 const TIMEOUT_MAX_MS = 60 * 1000
 const timeoutField = () => z.number().step(1).min(TIMEOUT_MIN_MS).max(TIMEOUT_MAX_MS).default(DEFAULT_CONNECT_TIMEOUT)
@@ -134,6 +141,7 @@ export const Config = z.object({
   requestLogConsole: volatileField(requestLogConsoleField()),
   requestLogFile: volatileField(requestLogFileField()),
   idleStopMinutes: volatileField(idleStopMinutesField()),
+  statusBarPosition: volatileField(statusBarPositionField()),
 })
 
 export const SETTINGS_SCHEMA = z.object({
@@ -143,6 +151,7 @@ export const SETTINGS_SCHEMA = z.object({
   requestLogConsole: requestLogConsoleField(),
   requestLogFile: requestLogFileField(),
   idleStopMinutes: idleStopMinutesField(),
+  statusBarPosition: statusBarPositionField(),
 })
 
 function validateName(value) {
@@ -712,6 +721,7 @@ export function apply(ctx, config) {
   let requestLogConsole = DEFAULT_REQUEST_LOG_CONSOLE
   let requestLogFile = false
   let idleStopMinutes = DEFAULT_IDLE_STOP_MINUTES
+  let statusBarPosition = DEFAULT_STATUSBAR_POSITION
   const dataDir = config.dataDir
   const requestLog = createRequestLog(() => requestLogLimit)
   const logSinks = createRequestLogSinks({
@@ -766,6 +776,8 @@ export function apply(ctx, config) {
       && idleMinutes >= IDLE_STOP_MIN && idleMinutes <= IDLE_STOP_MAX
       ? idleMinutes
       : DEFAULT_IDLE_STOP_MINUTES
+    // 停靠位非法(旧形态/配置被改坏)回退底栏: 与 client 半区的默认一致
+    statusBarPosition = STATUSBAR_POSITIONS.includes(readPref('statusBarPosition')) ? readPref('statusBarPosition') : DEFAULT_STATUSBAR_POSITION
     syncToolsRegistration()
   }
 
@@ -1285,7 +1297,7 @@ export function apply(ctx, config) {
   })
   ctx.on('loader/volatile-update', applyPreferences)
 
-  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'requestLogConsole', 'requestLogFile', 'idleStopMinutes']
+  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'requestLogConsole', 'requestLogFile', 'idleStopMinutes', 'statusBarPosition']
   const uiValidators = {
     aiTools: (value) => {
       if (typeof value !== 'boolean') throw new Error('aiTools 须为布尔')
@@ -1313,8 +1325,14 @@ export function apply(ctx, config) {
       }
       return value
     },
+    statusBarPosition: (value) => {
+      if (!STATUSBAR_POSITIONS.includes(value)) {
+        throw new Error(`statusBarPosition 须为 ${STATUSBAR_POSITIONS.join('/')}`)
+      }
+      return value
+    },
   }
-  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, requestLogConsole, requestLogFile, idleStopMinutes })
+  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, requestLogConsole, requestLogFile, idleStopMinutes, statusBarPosition })
   const persistPatch = async (patch) => {
     const svc = settingsRef.current
     if (svc) {
@@ -1334,7 +1352,7 @@ export function apply(ctx, config) {
       if (body?.[key] === undefined) continue
       patch[key] = uiValidators[key](body[key])
     }
-    if (Object.keys(patch).length === 0) throw new Error('aiTools 须为布尔; requestLogLimit 与 idleStopMinutes 须为整数')
+    if (Object.keys(patch).length === 0) throw new Error('aiTools/requestLogFile 须为布尔; requestLogLimit 与 idleStopMinutes 须为整数; requestLogConsole 与 statusBarPosition 须为枚举值')
     if (!(await persistPatch(patch))) return { ok: false, error: SETTINGS_UNAVAILABLE }
     applyPreferences()
     changes.refresh()

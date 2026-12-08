@@ -27,6 +27,21 @@ const ENTRY_LABELS = { path: '路径', subdomain: '子域名' }
 const EMPTY_ROW = { name: '', targetPort: '', entry: ENTRY_PATH }
 const LOCAL_HOST_RE = /^(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\])$/i
 const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)$/i
+// 底部状态条宿主槽是 single: 同优先级再注册会直接抛错, 必须与其它插件错开
+const STATUSBAR_PRIORITY = 100
+// 探测底栏占用要换个优先级: 同优先级注册连本插件自己都算冲突
+const STATUS_BAR_PROBE_PRIORITY = STATUSBAR_PRIORITY + 1
+const STATUSBAR_BOTTOM = 'bottom'
+const STATUSBAR_FLOAT = 'float'
+const STATUSBAR_POSITIONS = [STATUSBAR_BOTTOM, STATUSBAR_FLOAT]
+const DEFAULT_STATUSBAR_POSITION = STATUSBAR_BOTTOM
+// 悬浮位: 胶囊贴左下角, 窄屏铺成贴底条; 拖过的落点存 localStorage, 与服务器偏好分开
+const FLOAT_POSITION_KEY = 'dsh-tunnel-statusbar-float'
+const FLOAT_MARGIN = 8
+const FLOAT_NARROW_MAX = 768
+const FLOAT_ANCHOR_BOTTOM_LEFT = 'bottom-left'
+const FLOAT_ANCHOR_BOTTOM = 'bottom'
+const FLOAT_DRAG_THRESHOLD = 3
 
 function accessUrlOf(row, location) {
   if (row.entry !== ENTRY_SUBDOMAIN) return location.origin + PATH_PREFIX + row.name + '/'
@@ -238,6 +253,83 @@ function idlePolicyText(ui) {
   return minutes === IDLE_STOP_MIN ? '空闲停用已关闭' : '空闲 ' + minutes + ' 分钟自动停用'
 }
 
+function statusBarDefaultPosition(ui) {
+  return STATUSBAR_POSITIONS.includes(ui?.statusBarPosition) ? ui.statusBarPosition : DEFAULT_STATUSBAR_POSITION
+}
+
+// 停靠位: 请求悬浮立即让位; 请求回底栏只在底栏空着时接纳, 否则继续悬浮,
+// 避免抢占已占用的 single 槽(注册抛错会让状态条整块消失)
+function statusBarMountOf(current, wanted, bottomFree) {
+  if (wanted === STATUSBAR_FLOAT) return STATUSBAR_FLOAT
+  return bottomFree() ? STATUSBAR_BOTTOM : current
+}
+
+function statusBarPriorityOf(mount) {
+  // 底栏是独占槽, 用非默认优先级与其它插件错开, 免得互相抛出已注册
+  return mount === STATUSBAR_FLOAT ? STATUSBAR_PRIORITY + 1 : STATUSBAR_PRIORITY
+}
+
+// 只有底栏态要错开优先级; 悬浮位是 list 槽, 同 id 才冲突, 用包名做 id 已经独立
+function statusBarOptionsOf(mount) {
+  // list 槽的条目 id 必须与挂载体一致, 否则卸载后渲染层会留一个死单元
+  return mount === STATUSBAR_BOTTOM
+    ? { name: 'shell.bottom', priority: STATUSBAR_PRIORITY }
+    : { name: 'shell.overlay', id: SECTION_ID, order: SECTION_ORDER }
+}
+
+// 悬浮位: 胶囊默认贴左下角; 窄屏铺成贴底条。存下的是 left/top 绝对坐标, 视口变小后按视口收回
+function clampFloatPlacement({ x, y, width, height, viewport, margin }) {
+  const maxX = Math.max(margin, viewport.width - width - margin)
+  const maxY = Math.max(margin, viewport.height - height - margin)
+  return { x: Math.min(Math.max(margin, x), maxX), y: Math.min(Math.max(margin, y), maxY) }
+}
+
+function floatAnchorOf(viewport) {
+  return viewport.width < FLOAT_NARROW_MAX ? FLOAT_ANCHOR_BOTTOM : FLOAT_ANCHOR_BOTTOM_LEFT
+}
+
+function anchorPointOf(anchor, viewport, width, height) {
+  const bottom = viewport.height - height - FLOAT_MARGIN
+  if (anchor === FLOAT_ANCHOR_BOTTOM) return { x: Math.round((viewport.width - width) / 2), y: bottom }
+  return { x: FLOAT_MARGIN, y: bottom }
+}
+
+// 实际落点: 没存过或存储坏掉的情况一律回到锚点, 存过的坐标只做视口夹取
+function resolveFloatPlacement({ stored, viewport, width, height }) {
+  if (!viewport || width <= 0 || height <= 0) return null
+  const source = stored ?? {}
+  const fallback = anchorPointOf(floatAnchorOf(viewport), viewport, width, height)
+  const x = Number.isFinite(source.x) ? source.x : fallback.x
+  const y = Number.isFinite(source.y) ? source.y : fallback.y
+  return clampFloatPlacement({ x, y, width, height, viewport, margin: FLOAT_MARGIN })
+}
+
+function readFloatStored(storage) {
+  try {
+    const parsed = JSON.parse(storage.getItem(FLOAT_POSITION_KEY) ?? 'null')
+    return parsed !== null && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeFloatStored(storage, value) {
+  try {
+    storage.setItem(FLOAT_POSITION_KEY, JSON.stringify(value))
+    return true
+  } catch {
+    return false
+  }
+}
+
+// 视口取布局视口: innerWidth 含经典滚动条, 而 fixed 定位的 left/top 以布局视口为准
+function viewportOf(document) {
+  const root = document?.documentElement
+  const width = root?.clientWidth || window.innerWidth
+  const height = root?.clientHeight || window.innerHeight
+  return width > 0 && height > 0 ? { width, height } : null
+}
+
 function tunnelRowVM(row, location, now) {
   const status = statusOf(row)
   return {
@@ -443,7 +535,7 @@ const LOG_LIMIT_MIN = 0
 const LOG_LIMIT_MAX = 2000
 const CSS = `
 /* 菜单 portal 到 body, 脱离设置分区与状态条, 必须自带 token */
-.tu-set,.tu-bottom,.tu-menu{
+.tu-set,.tu-bottom,.tu-float,.tu-menu{
   --tu-bg:var(--dsw-alias-bg-base);
   --tu-bg-sub:var(--dsw-alias-bg-layer-2);
   --tu-text:var(--dsw-alias-label-primary);
@@ -614,7 +706,21 @@ const CSS = `
   .tu-card__head--toggle .tu-card__toggle{flex:1 1 100%;min-height:44px;padding:0 var(--tu-space-3)}
   .tu-card__head--toggle .tu-card__actions{margin-left:auto;width:auto}
 }
-/* 底部状态条与设置分区共享 token; 无隧道时组件返回 null, 不占宿主高度 */
+/* 悬浮位: 宿主 shell.overlay 是透明穿透悬浮层, 指针事件由胶囊自己领回 */
+.tu-float{position:fixed;z-index:15;display:flex;flex-direction:column;align-items:flex-start;pointer-events:auto;touch-action:none;color:var(--tu-text);font-size:12px;line-height:18px}
+.tu-float__pill{display:flex;align-items:center;gap:var(--tu-space-2);height:30px;max-width:min(360px,calc(100vw - 2 * var(--tu-space-4)));padding:0 var(--tu-space-2) 0 var(--tu-space-3);border:.5px solid var(--tu-border-2);border-radius:999px;background:var(--tu-bg);box-shadow:var(--dsw-shadow-lv3,0 8px 24px rgba(0,0,0,.12));cursor:grab}
+.tu-float__pill:active{cursor:grabbing}
+.tu-float__main{display:flex;align-items:center;gap:var(--tu-space-2);min-width:0;height:100%;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.tu-float__main:focus-visible{outline:2px solid var(--tu-business);outline-offset:2px;border-radius:999px}
+.tu-float__stop{flex:0 0 auto;height:22px;padding:0 8px;border:.5px solid var(--tu-border-2);border-radius:999px;background:transparent;color:var(--tu-text-sub);font:inherit;font-size:11px;cursor:pointer}
+.tu-float__stop:hover{color:var(--tu-danger);border-color:color-mix(in srgb, var(--tu-danger) 35%, transparent)}
+.tu-float__stop:disabled{opacity:.6;cursor:default}
+/* 窄屏与宿主壳的贴底条同构: 铺满底部, 不遮挡中间的输入区 */
+@media (max-width:768px){
+  .tu-float{left:0 !important;right:0;top:auto !important;bottom:0;width:100%;align-items:stretch}
+  .tu-float__pill{height:34px;max-width:none;border-radius:0;border-width:.5px 0 0;padding:0 var(--tu-space-3);cursor:default}
+}
+
 .tu-bottom{background:var(--tu-bg);border-top:.5px solid var(--tu-border-2);color:var(--tu-text);font-size:12px;line-height:18px}
 .tu-bottom__row{display:flex;align-items:center;gap:var(--tu-space-2);padding-right:var(--tu-space-2)}
 .tu-bottom__open{display:flex;align-items:center;gap:var(--tu-space-2);flex:1 1 auto;min-width:0;height:28px;padding:0 var(--tu-space-3);border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
@@ -1460,7 +1566,108 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return { rows }
     }
 
-    function TunnelStatusBar({ bus }) {
+    // 悬浮位落点: 首次渲染就用存储的坐标(不可见)避免闪跳, 量到尺寸后再显示。
+    // 拖动与滚动同为"用户放置", 松手写回 localStorage; 视口变小由 resolveFloatPlacement 收回。
+    function useDockPlacement(enabled) {
+      const ref = useRef(null)
+      const storageRef = useRef(null)
+      const storageOf = () => {
+        if (storageRef.current === null) {
+          try { storageRef.current = window.localStorage } catch { storageRef.current = undefined }
+        }
+        return storageRef.current
+      }
+      const [box, setBox] = useState({ width: 0, height: 0 })
+      const [stored, setStored] = useState(() => readFloatStored(storageOf() ?? { getItem: () => null }))
+      const [viewport, setViewport] = useState(() => viewportOf(document))
+      const dragRef = useRef(null)
+      useEffect(() => {
+        if (!enabled) return undefined
+        const onViewport = () => setViewport(viewportOf(document))
+        onViewport()
+        window.addEventListener('resize', onViewport)
+        const element = ref.current
+        // 首帧 ref 指向的节点可能还没参与布局: 量不到尺寸时挂到下一帧再量(单帧一次, 不是轮询),
+        // 仍量不到就停在不可见预置位, 由 ResizeObserver 在真正上屏时补上
+        const measure = () => {
+          if (!element) return false
+          const width = element.offsetWidth
+          const height = element.offsetHeight
+          if (width <= 0 || height <= 0) return false
+          setBox({ width, height })
+          return true
+        }
+        const observer = typeof ResizeObserver === 'function' && element ? new ResizeObserver(measure) : null
+        observer?.observe(element)
+        measure()
+        return () => {
+          window.removeEventListener('resize', onViewport)
+          observer?.disconnect()
+        }
+      }, [enabled])
+      const placed = enabled ? resolveFloatPlacement({ stored, viewport, width: box.width, height: box.height }) : null
+      const measured = box.width > 0 && box.height > 0
+      // 首帧节点可能还没参与布局: 补一次零延迟测量, 量到即上屏, 量不到就留在不可见预置位
+      useEffect(() => {
+        if (!enabled || measured) return undefined
+        const attempt = () => {
+          const node = ref.current
+          if (!node) return
+          if (node.offsetWidth <= 0 || node.offsetHeight <= 0) return
+          setBox({ width: node.offsetWidth, height: node.offsetHeight })
+        }
+        const timer = setTimeout(attempt, 0)
+        const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(attempt) : null
+        return () => {
+          clearTimeout(timer)
+          if (frame !== null) cancelAnimationFrame(frame)
+        }
+      }, [enabled, measured])
+      const style = placed === null
+        ? { left: (viewport?.width ?? 0) / 2, top: (viewport?.height ?? 0) / 2, visibility: 'hidden' }
+        : { left: placed.x, top: placed.y, visibility: measured ? undefined : 'hidden' }
+      const save = (next) => {
+        const storage = storageOf()
+        if (storage !== undefined) writeFloatStored(storage, next)
+        setStored(next)
+      }
+      const block = enabled ? {
+        // 宿主悬浮层是点击穿透的: 它的 pointer 事件会被吞掉, 而鼠标事件照常派发到元素自己身上,
+        // 所以拖动只认 mousedown/mousemove/mouseup; 触屏由 CSS touch-action:none 直接滚动接管
+        onMouseDown: (event) => {
+          if (event.button !== 0) return
+          // 胶囊内的按钮不发起拖动: 按在按钮上是要点, 不是要挪
+          if (event.target?.closest?.('button')) return
+          if (placed === null) return
+          dragRef.current = { x: event.clientX, y: event.clientY, left: placed.x, top: placed.y, dragged: false }
+        },
+        onMouseMove: (event) => {
+          const drag = dragRef.current
+          if (drag === null) return
+          const dx = event.clientX - drag.x
+          const dy = event.clientY - drag.y
+          if (!drag.dragged && Math.hypot(dx, dy) < FLOAT_DRAG_THRESHOLD) return
+          drag.dragged = true
+          setStored(clampFloatPlacement({ x: drag.left + dx, y: drag.top + dy, width: box.width, height: box.height, viewport, margin: FLOAT_MARGIN }))
+        },
+        onMouseUp: (event) => {
+          const drag = dragRef.current
+          dragRef.current = null
+          if (drag === null || !drag.dragged) return
+          // 松手才落盘, 拖动过程中只改内存
+          save(clampFloatPlacement({ x: drag.left + (event.clientX - drag.x), y: drag.top + (event.clientY - drag.y), width: box.width, height: box.height, viewport, margin: FLOAT_MARGIN }))
+        },
+        onMouseLeave: () => {
+          const drag = dragRef.current
+          dragRef.current = null
+          if (drag === null || !drag.dragged) return
+          save(clampFloatPlacement({ x: placed?.x ?? 0, y: placed?.y ?? 0, width: box.width, height: box.height, viewport, margin: FLOAT_MARGIN }))
+        },
+      } : {}
+      return { ref, style, block }
+    }
+
+    function TunnelStatusBar({ bus, mount }) {
       const { rows } = useTunnelFeed(bus)
       const [open, setOpen] = useState(false)
       const [stopping, setStopping] = useState(false)
@@ -1495,33 +1702,58 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           document.removeEventListener('visibilitychange', onVisibility)
         }
       }, [hasSummary])
+      const float = mount === STATUSBAR_FLOAT
+      // 拖动只在悬浮位生效: 底栏由宿主分配高度, 不让用户挪走
+      const placement = useDockPlacement(float)
+      const dialog = open ? h(Modal, { title: SECTION_LABEL, wide: true, onClose: () => setOpen(false) },
+        h('div', { className: 'tu-modal__body' }, h(TunnelSettingsApp, { bus, embedded: true }))) : null
+      // 底栏由宿主分配高度, 空态必须返回 null 才不占位; 悬浮层自带定位, 空态要收干净只留还开着的弹窗
+      if (summary === null) return float ? (open ? dialog : null) : null
       const location = window.location
       const icon = h('svg', { className: 'tu-bottom__icon', viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.2', 'aria-hidden': 'true' },
         h('circle', { cx: 8, cy: 8, r: 6.3 }),
         h('path', { d: 'M1.7 8h12.6M8 1.7c1.8 1.8 2.7 3.9 2.7 6.3S9.8 12.5 8 14.3C6.2 12.5 5.3 10.4 5.3 8S6.2 3.5 8 1.7z' }))
-      if (summary === null && !open) return null
       // 单行展示: 悬停 title 给全部地址与时长, 点击打开内嵌管理弹窗。
       const title = summary === null ? '' : liveTunnels(rows).map((row) => {
         const vm = statusBarRowVM(row, now, location)
         return row.name + '  ' + vm.url + (vm.openText === '' ? '' : '  ' + vm.openText)
       }).join('\n')
+      const stopButton = summary === null ? null : h('button', {
+        type: 'button',
+        className: float ? 'tu-float__stop' : 'tu-button tu-button--sm tu-button--ghost tu-bottom__stop',
+        disabled: stopping,
+        title: '停止全部隧道并保留条目; 正在使用的连接会断开',
+        onClick: stopAll,
+      }, stopping ? '停止中…' : '停止')
+      const openButton = summary === null ? null : h('button', {
+        type: 'button',
+        className: float ? 'tu-float__main' : 'tu-bottom__open',
+        title: title === '' ? undefined : title,
+        'aria-haspopup': 'dialog',
+        'aria-expanded': open,
+        onClick: () => setOpen(true),
+      },
+      icon,
+      h('span', { className: 'tu-bottom__head' }, summary.headline),
+      summary.detail === '' ? null : h('span', { className: 'tu-bottom__detail' + (summary.stale ? ' tu-bottom__detail--stale' : '') }, summary.detail),
+      float ? null : h('span', { className: 'tu-bottom__spacer' }),
+      float ? null : h('span', { className: 'tu-bottom__more' }, '详情', h('span', { 'aria-hidden': 'true' }, '›')))
+      if (float) {
+        // 悬浮位: 宿主悬浮层之外没有可挤压的空间, 收起成一颗胶囊; 悬停给全部地址, 点击展开管理弹窗
+        return h('div', {
+          ref: placement.ref,
+          className: 'tu-float',
+          style: placement.style,
+          ...placement.block,
+        },
+        h('div', { className: 'tu-float__pill' },
+          openButton,
+          stopButton),
+        dialog)
+      }
       return h('div', { className: 'tu-bottom' },
-        h('div', { className: 'tu-bottom__row' },
-          summary === null ? null : h('button', { type: 'button', className: 'tu-bottom__open', title: title === '' ? undefined : title, 'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: () => setOpen(true) },
-            icon,
-            h('span', { className: 'tu-bottom__head' }, summary.headline),
-            summary.detail === '' ? null : h('span', { className: 'tu-bottom__detail' + (summary.stale ? ' tu-bottom__detail--stale' : '') }, summary.detail),
-            h('span', { className: 'tu-bottom__spacer' }),
-            h('span', { className: 'tu-bottom__more' }, '详情', h('span', { 'aria-hidden': 'true' }, '›'))),
-          summary === null ? null : h('button', {
-            type: 'button',
-            className: 'tu-button tu-button--sm tu-button--ghost tu-bottom__stop',
-            disabled: stopping,
-            title: '停止全部隧道并保留条目; 正在使用的连接会断开',
-            onClick: stopAll,
-          }, stopping ? '停止中…' : '停止')),
-        open ? h(Modal, { title: SECTION_LABEL, wide: true, onClose: () => setOpen(false) },
-          h('div', { className: 'tu-modal__body' }, h(TunnelSettingsApp, { bus, embedded: true }))) : null)
+        h('div', { className: 'tu-bottom__row' }, openButton, stopButton),
+        dialog)
     }
 
     function TunnelSettingsApp({ bus, embedded = false }) {
@@ -1576,16 +1808,70 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       inject: ['slots'],
       apply(ctx) {
         const bus = tools.setupCommonTools(ctx)
+        // 落点状态机: 底栏(shell.bottom, 独占)与悬浮层(shell.overlay, 可叠加)二选一。
+        // 要让位时立即撤下底栏注册; 想回底栏时先在底栏试注册, 被其它插件占着就继续悬浮,
+        // 否则 single 槽注册失败会顶掉别人, 成功也会把别人的底栏挤没。
+        const dock = { wanted: DEFAULT_STATUSBAR_POSITION, mount: STATUSBAR_BOTTOM, snapshotted: false, pref: null, slot: null }
+        const renderOf = (mount) => () => h(TunnelStatusBar, { bus, mount })
+        // 同一时刻只保留一处注册: 先撤旧的再注新的。底栏被其它插件占着时改挂悬浮层,
+        // 宿主 single 槽同优先级再注册会抛错, 兜底避免状态条整块消失
+        const mountSlot = (mount) => {
+          dock.slot?.()
+          dock.slot = null
+          const attempt = (kind) => {
+            const declare = statusBarOptionsOf(kind)
+            // 旧宿主无此槽则不注册(干净禁用); 回调在槽声明消失时自动回收
+            const dispose = ctx.slots.inject(declare.name, () => ctx.slots.register(declare, renderOf(kind)))
+            dock.mount = kind
+            return dispose
+          }
+          try {
+            dock.slot = attempt(mount)
+          } catch {
+            dock.slot = mount === STATUSBAR_BOTTOM ? attempt(STATUSBAR_FLOAT) : null
+          }
+        }
+        const bottomFree = () => {
+          // 探针必须带不同优先级: 宿主按优先级判冲突, 同优先级会把本插件自己的注册当成占用
+          let probe = null
+          try {
+            probe = ctx.slots.register({ name: 'shell.bottom', priority: STATUS_BAR_PROBE_PRIORITY }, () => null)
+            return true
+          } catch {
+            return false
+          } finally {
+            probe?.()
+          }
+        }
+        // 快照只拦「仍停在悬浮位的周期读数」; 总线推送代表服务端偏好已变, 必须立刻以新值为准
+        const readPref = (fromBus) => request('GET', '/status').then((response) => {
+          if (!response.ok) return
+          if (dock.snapshotted && dock.wanted === STATUSBAR_FLOAT && !fromBus) return
+          dock.snapshotted = true
+          dock.wanted = statusBarDefaultPosition(response.data?.ui)
+          sync()
+        }).catch(() => {})
+        const syncPref = () => {
+          if (dock.wanted !== STATUSBAR_FLOAT) {
+            dock.pref?.()
+            dock.pref = null
+            return
+          }
+          dock.pref ??= bus.subscribe(() => readPref(true), { onReset: () => readPref(true) })
+        }
+        const sync = () => {
+          const next = statusBarMountOf(dock.mount, dock.wanted, bottomFree)
+          if (next !== dock.mount) mountSlot(next)
+          syncPref()
+        }
         ensureStyle(document)
         ctx.slots.inject('settings.section', () => ctx.slots.register(
           { name: 'settings.section', id: SECTION_ID, order: SECTION_ORDER, label: SECTION_LABEL },
           () => h(TunnelSettingsApp, { bus }),
         ))
-        // 全局底部条: 有启用隧道才渲染, 空态不占高度; 旧宿主无此槽则不注册(干净禁用)
-        ctx.slots.inject('shell.bottom', () => ctx.slots.register(
-          { name: 'shell.bottom' },
-          () => h(TunnelStatusBar, { bus }),
-        ))
+        mountSlot(STATUSBAR_BOTTOM)
+        // 起读一次停靠偏好: 偏好为悬浮时这一次读就完成让位
+        readPref(false)
       },
     }
   }

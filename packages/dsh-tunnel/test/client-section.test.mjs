@@ -72,7 +72,7 @@ test('Given 操作菜单 When 源码检查 Then 菜单走 body portal 并固定�
   assert.match(clientSource, /tu-menu--floating/)
   assert.match(clientSource, /createPortal\(menu, document\.body\)/)
   assert.match(clientSource, /position:fixed;right:auto;top:auto;z-index:1200/)
-  assert.match(clientSource, /\.tu-set,\.tu-bottom,\.tu-menu\{/, '菜单 portal 到 body 后必须自带颜色 token, 否则背景透明')
+  assert.match(clientSource, /\.tu-set,\.tu-bottom,\.tu-float,\.tu-menu\{/, '菜单 portal 到 body 后必须自带颜色 token, 否则背景透明')
   assert.doesNotMatch(clientSource, /disabled: mode === 'edit'/, '隧道名在编辑弹窗里必须可改')
 })
 
