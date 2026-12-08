@@ -138,7 +138,8 @@ export function createApi({ tunnelsApi, readUi, updateUi, lanOrigin, logSystem }
       refresh: url.searchParams.get('refresh') === '1',
     }) },
     { method: 'GET', segments: ['probe'], handler: async ({ url }) => {
-      const outcome = await tunnelsApi.probePort(Number(url.searchParams.get('port')))
+      // host 缺省即本机; 带了就必须显式透传, 否则远端目标的探活会退化成探本机
+      const outcome = await tunnelsApi.probePort(Number(url.searchParams.get('port')), url.searchParams.get('host') ?? undefined)
       if (!outcome.ok) throw new Error(outcome.error)
       return outcome
     } },
