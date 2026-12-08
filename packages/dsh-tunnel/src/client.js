@@ -24,7 +24,10 @@ const DEFAULT_IDLE_STOP_MINUTES = 10
 const ENTRY_PATH = 'path'
 const ENTRY_SUBDOMAIN = 'subdomain'
 const ENTRY_LABELS = { path: '路径', subdomain: '子域名' }
-const EMPTY_ROW = { name: '', targetPort: '', entry: ENTRY_PATH }
+const EMPTY_ROW = { name: '', targetHost: '', targetPort: '', entry: ENTRY_PATH }
+// 目标主机留空即本机; 只判字符集与长度, 具体解析交给宿主侧的 net.connect
+const TARGET_HOST_RE = /^[A-Za-z0-9._:%-]*$/
+const TARGET_HOST_MAX = 253
 const LOCAL_HOST_RE = /^(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\])$/i
 const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)$/i
 // 底部状态条宿主槽是 single: 同优先级再注册会直接抛错, 必须与其它插件错开
@@ -42,6 +45,12 @@ const FLOAT_NARROW_MAX = 768
 const FLOAT_ANCHOR_BOTTOM_LEFT = 'bottom-left'
 const FLOAT_ANCHOR_BOTTOM = 'bottom'
 const FLOAT_DRAG_THRESHOLD = 3
+
+// 行内目标显示: 本机只显示端口, 远端带主机前缀
+function targetTextOf(row) {
+  const host = String(row?.targetHost ?? '')
+  return (host === '' ? '' : host + ':') + row.targetPort
+}
 
 function accessUrlOf(row, location) {
   if (row.entry !== ENTRY_SUBDOMAIN) return location.origin + PATH_PREFIX + row.name + '/'
@@ -199,7 +208,7 @@ function requestLogHeaderRows(headers) {
 function requestLogDetailRows(item) {
   const entry = item ?? {}
   const rows = [
-    { label: '目标端口', value: Number.isInteger(entry.targetPort) ? String(entry.targetPort) : '—' },
+    { label: '目标', value: (entry.targetHost ?? '') === '' ? (Number.isInteger(entry.targetPort) ? String(entry.targetPort) + ' (本机)' : '—') : String(entry.targetHost) + ':' + entry.targetPort },
     { label: '客户端', value: typeof entry.client === 'string' && entry.client !== '' ? entry.client : '—' },
     { label: '响应头耗时', value: requestLogMsText(entry.ms) },
     { label: '总耗时', value: requestLogMsText(entry.durationMs) },
@@ -365,7 +374,7 @@ function portView(items, options = {}) {
 }
 
 function tunnelBodyOf(mode, draft, name) {
-  const body = { targetPort: Number(draft.targetPort), entry: draft.entry }
+  const body = { targetHost: String(draft.targetHost ?? '').trim(), targetPort: Number(draft.targetPort), entry: draft.entry }
   if (name !== '') body.name = name
   return body
 }
@@ -1027,7 +1036,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           h('span', { className: 'tu-dot tu-dot--' + tone, 'aria-hidden': 'true' }),
           h('span', { className: 'tu-row__name', title: row.name }, row.name),
           h('span', { className: 'tu-badge' }, ENTRY_LABELS[row.entry] ?? row.entry),
-          h('span', { className: 'tu-row__port' }, ':' + row.targetPort),
+          h('span', { className: 'tu-row__port' }, targetTextOf(row)),
           h('div', { className: 'tu-row__actions' },
             urlDisabled
               ? h('button', { type: 'button', className: 'tu-button tu-button--sm', disabled: true, title: vm.statusText }, '打开')
@@ -1466,7 +1475,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     function TunnelDialog({ mode, row, portItem, onClose, onSaved }) {
-      const initial = row ?? { name: '', targetPort: portItem?.port ?? '', entry: defaultEntryFor(window.location) }
+      const initial = row ?? { name: '', targetHost: '', targetPort: portItem?.port ?? '', entry: defaultEntryFor(window.location) }
       const [draft, setDraft] = useState(initial)
       const [nameTouched, setNameTouched] = useState(mode === 'edit')
       const [error, setError] = useState('')
@@ -1480,23 +1489,28 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         if (!Number.isInteger(port)) return
         setDraft((prev) => ({ ...prev, name: suggestName(port, selectedProcess) }))
       }, [draft.targetPort, mode, nameTouched, selectedProcess])
+      const targetHost = String(draft.targetHost ?? '').trim()
+      // 目标不是本机时端口表无从参考: 不探活, 提示改为对端
+      const remote = targetHost !== ''
       useEffect(() => {
         const port = Number(draft.targetPort)
         if (!Number.isInteger(port) || port < PORT_MIN || port > PORT_MAX) { setProbe(null); return undefined }
         let alive = true
+        const query = '/probe?port=' + port + (remote ? '&host=' + encodeURIComponent(targetHost) : '')
         const timer = setTimeout(async () => {
-          const outcome = await request('GET', '/probe?port=' + port)
+          const outcome = await request('GET', query)
           if (!alive || !outcome.ok) return
           setProbe(outcome.data)
         }, PROBE_DEBOUNCE_MS)
         return () => { alive = false; clearTimeout(timer) }
-      }, [draft.targetPort])
+      }, [draft.targetPort, targetHost, remote])
       const trimmedName = draft.name.trim()
       const nameValid = NAME_RE.test(trimmedName) && NAME_HAS_LETTER_RE.test(trimmedName)
       // 创建允许留空(自动命名), 改名必须给出合法名
       const nameOk = mode === 'edit' ? nameValid : trimmedName === '' || nameValid
       const portValue = Number(draft.targetPort)
       const portOk = Number.isInteger(portValue) && portValue >= PORT_MIN && portValue <= PORT_MAX
+      const hostOk = TARGET_HOST_RE.test(targetHost) && targetHost.length <= TARGET_HOST_MAX
       const entryConflict = draft.entry === ENTRY_SUBDOMAIN && trimmedName !== '' && isEntryLabelConflict(trimmedName, window.location.hostname)
       const submit = async () => {
         setBusy(true)
@@ -1512,9 +1526,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return h(Modal, { title: mode === 'create' ? '添加隧道' : '编辑隧道', onClose },
         h('div', { className: 'tu-modal__body' },
           h('div', { className: 'tu-field' },
+            h('label', { className: 'tu-field__label', htmlFor: 'tu-tunnel-host' }, '目标主机'),
+            h('input', { id: 'tu-tunnel-host', type: 'text', className: 'tu-input', value: draft.targetHost ?? '', placeholder: '留空即本机', onChange: (event) => patch({ targetHost: event.target.value }) }),
+            remote
+              ? h('span', { className: 'tu-hint' }, '对端设备的 ' + targetHost + ', 由本进程主动连过去; 对端需在该网卡上监听并放行此端口')
+              : h('span', { className: 'tu-hint' }, '留空即本机; 填内网 IP 或主机名可映射其它设备上的服务')),
+          h('div', { className: 'tu-field' },
             h('label', { className: 'tu-field__label', htmlFor: 'tu-tunnel-port' }, '目标端口'),
             h('input', { id: 'tu-tunnel-port', type: 'number', className: 'tu-input', value: draft.targetPort, placeholder: PORT_MIN + '..' + PORT_MAX, onChange: (event) => patch({ targetPort: event.target.value }) }),
-            probe === null ? h('span', { className: 'tu-hint' }, '本机应用监听端口') : h('span', { className: probe.listening ? 'tu-ok' : 'tu-hint' }, probe.listening ? '端口在监听' : '端口未在监听, 可稍后启动')),
+            probe === null ? h('span', { className: 'tu-hint' }, remote ? '对端服务端口' : '本机应用监听端口') : h('span', { className: probe.listening ? 'tu-ok' : 'tu-hint' }, probe.listening ? '端口在监听' : '端口未在监听, 可稍后启动; 远端不可达时访问回 502')),
           h('div', { className: 'tu-field' },
             h('label', { className: 'tu-field__label', htmlFor: 'tu-tunnel-name' }, '隧道名'),
             h('input', { id: 'tu-tunnel-name', type: 'text', className: 'tu-input', value: draft.name, placeholder: '留空自动生成 app-<端口>', onChange: (event) => { setNameTouched(true); patch({ name: event.target.value }) } }),
@@ -1532,7 +1552,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           entryConflict ? h('div', { className: 'tu-error' }, '隧道名与当前访问地址首标签冲突(' + entryLabelOf(window.location.hostname) + '): 保存后该地址会进入隧道而不是设置页; 换名, 或改用其它地址打开设置页后再建') : null),
         h('div', { className: 'tu-modal__foot' },
           h('button', { type: 'button', className: 'tu-button', onClick: onClose }, '取消'),
-          h('button', { type: 'button', className: 'tu-button tu-button--primary', disabled: busy || !nameOk || !portOk || entryConflict, onClick: submit }, busy ? '提交中…' : (mode === 'create' ? '创建' : '保存'))))
+          h('button', { type: 'button', className: 'tu-button tu-button--primary', disabled: busy || !nameOk || !portOk || !hostOk || entryConflict, onClick: submit }, busy ? '提交中…' : (mode === 'create' ? '创建' : '保存'))))
     }
 
     // 底部状态条数据: 与设置分区同一 REST, 只跟随总线与可见性刷新, 不周期轮询。

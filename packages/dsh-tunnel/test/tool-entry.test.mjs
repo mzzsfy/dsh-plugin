@@ -28,10 +28,10 @@ test('Given apply When 看工具表 Then 只有一个 tunnel 工具, 顶层固�
   assert.deepEqual(Object.keys(plugin.tools), ['tunnel'])
   const tool = toolOf(plugin, 'tunnel')
   assert.equal(tool.name, 'tunnel')
-  assert.deepEqual(tool.parameters.properties.action.enum, ['open', 'list', 'ports', 'close', 'logs'])
+  assert.deepEqual(tool.parameters.properties.action.enum, ['open', 'list', 'ports', 'probe', 'update', 'close', 'logs'])
   assert.deepEqual(tool.parameters.required, ['action'])
   assert.deepEqual(Object.keys(tool.parameters.properties), ['action', 'name', 'port', 'limit', 'query', 'options'])
-  assert.deepEqual(Object.keys(tool.parameters.properties.options.properties), ['entry', 'refresh'])
+  assert.deepEqual(Object.keys(tool.parameters.properties.options.properties), ['host', 'patch', 'entry', 'refresh'])
   assert.equal(tool.parameters.properties.options.required, undefined, 'options 全部可选')
 })
 

@@ -49,10 +49,18 @@ const VALID_ENTRIES = new Set([ENTRY_PATH, ENTRY_SUBDOMAIN])
 const SETTINGS_NS = 'tunnel'
 const SETTINGS_UNAVAILABLE = '设置服务不可用'
 const HEALTH_CACHE_TTL_MS = 3_000
+// 目标缺省为本机: 空串与 localhost 都走 Node 的地址族自动选择, 本机双栈应用不因只监听 ::1 而 502
+const TARGET_HOST_LOCAL = ''
+const TARGET_HOST_MAX = 253
+const TARGET_HOST_MAX_LABEL = 63
+const TARGET_HOST_INPUT_RE = /^[A-Za-z0-9._:%-]+$/
+const PORT_DEFAULT = 80
+// 回环地址的字面量形态: 缺省主机(空串)、localhost、IPv4 回环段、IPv6 ::1
+const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|::1)$/i
 
 // 工具入口: 单一工具名 + action 枚举, 与 shared-terminal 的 terminal 工具同构
 const TOOL_NAME = 'tunnel'
-const TOOL_ACTIONS = ['open', 'list', 'ports', 'close', 'logs']
+const TOOL_ACTIONS = ['open', 'list', 'ports', 'probe', 'update', 'close', 'logs']
 const TOOL_PORTS_LIMIT_DEFAULT = 20
 const TOOL_PORTS_LIMIT_MAX = 50
 
@@ -162,6 +170,60 @@ function validatePort(port) {
   return Number.isInteger(port) && port >= PORT_MIN && port <= PORT_MAX
 }
 
+// 目标主机入参与落盘都归一成同一形态: 缺省/空白即本机, 其余去空白
+function normalizeTargetHost(raw) {
+  if (raw === undefined || raw === null) return TARGET_HOST_LOCAL
+  const text = typeof raw === 'string' ? raw.trim() : raw
+  if (text === TARGET_HOST_LOCAL) return TARGET_HOST_LOCAL
+  return typeof text === 'string' && validTargetHost(text) ? text : undefined
+}
+
+function isIpv4(text) {
+  const parts = text.split('.')
+  if (parts.length !== 4) return false
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+}
+
+// 目标主机: 空串即本机; 允许 IPv4/IPv6 字面量与主机名(DNS 名或内网短名)。
+// 只按语法收口, 字符串最终进 net.connect 由 Node 解析, 不做协议解析也不引入 SSRF 白名单
+// (本插件本就等价于「把任意可达地址挂到 dsh 入口」, 收窄主机名只会挡住内网短名这类合法用法)。
+function validTargetHost(host) {
+  if (host === TARGET_HOST_LOCAL) return true
+  if (typeof host !== 'string' || host.length > TARGET_HOST_MAX) return false
+  if (!TARGET_HOST_INPUT_RE.test(host)) return false
+  if (host.includes(':') && !isIpv6(host)) return false
+  return host.split('.').every((label) => label.length > 0 && label.length <= TARGET_HOST_MAX_LABEL)
+}
+
+function isIpv6(text) {
+  if (text.includes(':::')) return false
+  const gap = text.indexOf('::')
+  if (gap !== -1 && text.indexOf('::', gap + 1) !== -1) return false
+  const groups = text.split(':').filter((group) => group !== '')
+  const fills = gap === -1 ? 8 : 7
+  if (groups.length > fills) return false
+  return groups.every((group) => /^[0-9a-f]{1,4}$/i.test(group))
+}
+
+// 面板与提示统一显示: 本机不带主机前缀, 其它主机带
+function targetTextOf(targetHost, targetPort) {
+  return (targetHost === TARGET_HOST_LOCAL ? '' : targetHost + ':') + targetPort
+}
+
+// 自代理环判定: 只有回环/本机字面量上的宿主端口才成环, 其它主机的同号端口与本进程无关
+function selfProxyReason(webServer, targetHost, targetPort) {
+  if (targetPort !== Number(webServer.port)) return undefined
+  if (targetHost === TARGET_HOST_LOCAL || LOOPBACK_HOST_RE.test(targetHost)) {
+    return `目标不得为宿主监听端口 ${webServer.port}(自代理环)`
+  }
+  return undefined
+}
+
+// 端口与主机两者任一变化都要重挂路由, 也都要让缓存在途的探活结果失效
+function targetKeyOf(record) {
+  return (record.targetHost ?? TARGET_HOST_LOCAL) + ':' + record.targetPort
+}
+
 const AUTO_NAME_PREFIX = 'app'
 const TUNNEL_NAME_RE_MAX_BASE = 32
 // 自动名只用进程名做提示, 最终仍落回 TUNNEL_NAME_RE; 端口后缀保证短且唯一。
@@ -252,7 +314,7 @@ function respondProxyError(req, res, record, status, message) {
   const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>${title}</title>`
     + '<style>body{font:14px/1.6 system-ui,sans-serif;max-width:560px;margin:12vh auto;padding:0 24px;color:#222}'
     + 'h1{font-size:20px}p{color:#555}code{background:#f3f3f3;padding:1px 5px;border-radius:4px}</style>'
-    + `<h1>${title}</h1><p>隧道 <code>${escapeHtml(record.name)}</code> 连不上本机端口 <code>${record.targetPort}</code>。</p>`
+    + `<h1>${title}</h1><p>隧道 <code>${escapeHtml(record.name)}</code> 连不上目标 <code>${escapeHtml(targetTextOf(record.targetHost ?? TARGET_HOST_LOCAL, record.targetPort))}</code>。</p>`
     + `<p>${escapeHtml(message)}</p><p>确认服务已启动后刷新此页。</p></html>`
   res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' })
   res.end(html)
@@ -385,6 +447,27 @@ function errorTextOf(error) {
   return String(error?.code ?? error)
 }
 
+// 对外错误文案: Node 的原始错误串(如 socket hang up)对界面读者没有意义,
+// 收敛成可操作的中文说明; 具体 errno 仍留在请求日志里供排障
+const REACH_REASON = {
+  ECONNREFUSED: '目标端口没有服务在监听',
+  ENOTFOUND: '目标主机名解析不到',
+  EHOSTUNREACH: '目标主机不可达',
+  ENETUNREACH: '目标所在网络不可达',
+  ETIMEDOUT: '连接目标超时',
+  ECONNRESET: '目标连接被重置',
+}
+const REACH_REASON_DEFAULT = '连接目标失败'
+
+function reachReasonOf(error, timedOut) {
+  if (timedOut) return '连接或响应目标超时'
+  const code = String(error?.code ?? '')
+  if (REACH_REASON[code] !== undefined) return REACH_REASON[code]
+  // 目标半途断开时 Node 只给 'socket hang up', 没有 errno, 归到连接被重置
+  if (String(error?.message ?? '').includes('socket hang up')) return REACH_REASON.ECONNRESET
+  return REACH_REASON_DEFAULT
+}
+
 // 一次转发只落一条日志: 响应头到达即入缓冲(GUI/ai 立即可见), 转发结束补总耗时与字节;
 // 失败或客户端提前断开先落状态再收尾。输出端(控制台/文件)在收尾时消费最终条目。
 function createLogEmitter(log, record, req, kind) {
@@ -392,6 +475,7 @@ function createLogEmitter(log, record, req, kind) {
   const base = {
     at: new Date(startedAt).toISOString(),
     tunnel: record?.name,
+    targetHost: record?.targetHost ?? TARGET_HOST_LOCAL,
     targetPort: record?.targetPort,
     client: req.socket?.remoteAddress ?? '',
     kind,
@@ -434,7 +518,7 @@ function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
   const emitter = createLogEmitter(log, record, req, REQUEST_LOG_KIND_HTTP)
   let responseBytes = 0
   const proxyReq = http.request({
-    host: 'localhost',
+    host: record.targetHost ?? TARGET_HOST_LOCAL,
     port: record.targetPort,
     autoSelectFamily: true,
     autoSelectFamilyAttemptTimeout: 250,
@@ -471,11 +555,14 @@ function forwardHttp(req, res, { record, url, timeoutMs, proto, log }) {
     // 客户端已断开时 stats 与日志统一停在 0, 不再补记 502
     if (res.destroyed) return
     if (res.headersSent) return res.destroy()
-    const status = socketTimedOut(proxyReq) ? STATUS_GATEWAY_TIMEOUT : STATUS_BAD_GATEWAY
-    const reason = errorTextOf(error)
-    emitter.start(status, reason)
+    const timedOut = socketTimedOut(proxyReq)
+    const status = timedOut ? STATUS_GATEWAY_TIMEOUT : STATUS_BAD_GATEWAY
+    // 日志留原始错误(排障), 回给浏览器的收敛成中文说明
+    const detail = errorTextOf(error)
+    const reason = reachReasonOf(error, timedOut)
+    emitter.start(status, detail)
     emitter.finish()
-    noteProxyStatus(record, status, reason)
+    noteProxyStatus(record, status, detail)
     respondProxyError(req, res, record, status, `目标不可达: ${reason}`)
   })
   res.on('finish', () => emitter.finish({ bytes: responseBytes }))
@@ -508,7 +595,7 @@ function forwardUpgrade(req, socket, head, { record, url, timeoutMs, proto, log 
     .map(([key, value]) => `${key}: ${value}`)
     .join('\r\n')
   const headText = `${req.method} ${url} HTTP/1.1\r\n${headerLines}\r\n\r\n`
-  const upstream = net.connect({ host: 'localhost', port: record.targetPort, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 })
+  const upstream = net.connect({ host: record.targetHost ?? TARGET_HOST_LOCAL, port: record.targetPort, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 })
   const destroyAll = () => {
     upstream.destroy()
     socket.destroy()
@@ -528,10 +615,11 @@ function forwardUpgrade(req, socket, head, { record, url, timeoutMs, proto, log 
     noteProxyStatus(record, status)
   })
   upstream.on('error', (error) => {
-    const reason = errorTextOf(error)
-    emitter.start(STATUS_BAD_GATEWAY, reason)
+    const detail = errorTextOf(error)
+    emitter.start(STATUS_BAD_GATEWAY, detail)
     emitter.finish()
-    noteProxyStatus(record, STATUS_BAD_GATEWAY, reason)
+    noteProxyStatus(record, STATUS_BAD_GATEWAY, detail)
+    const reason = reachReasonOf(error, false)
     // 握手前失败回一个明确的 502, 比让客户端只看到连接被重置可诊断
     if (!established && socket.writable) {
       socket.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n')
@@ -840,11 +928,12 @@ export function apply(ctx, config) {
     closeTunnelSockets(name)
   }
 
-  const persist = () => saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetPort, autoStoppedAt }) => ({
+  const persist = () => saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetHost, targetPort, autoStoppedAt }) => ({
     createdAt,
     enabled: enabled !== false,
     entry,
     name,
+    targetHost: targetHost ?? TARGET_HOST_LOCAL,
     targetPort,
     ...(autoStoppedAt === undefined ? {} : { autoStoppedAt }),
   })))
@@ -873,11 +962,12 @@ export function apply(ctx, config) {
     const pending = healthInFlight.get(row.name)
     if (pending !== undefined) return pending
     const port = row.targetPort
+    const host = row.targetHost ?? TARGET_HOST_LOCAL
     const epoch = healthEpoch.get(row.name) ?? 0
-    const task = probeTcpPort(port)
+    const task = probeTcpPort(port, { host })
       .then((value) => {
         const current = rows.get(row.name)
-        if (current?.targetPort === port && (healthEpoch.get(row.name) ?? 0) === epoch) {
+        if (current?.targetPort === port && (current?.targetHost ?? TARGET_HOST_LOCAL) === host && (healthEpoch.get(row.name) ?? 0) === epoch) {
           healthCache.set(row.name, { at: Date.now(), value })
         }
         return value
@@ -892,7 +982,9 @@ export function apply(ctx, config) {
       name: row.name,
       entry: row.entry,
       access: row.entry === ENTRY_SUBDOMAIN ? `${row.name}.*` : PATH_PREFIX + row.name,
+      targetHost: row.targetHost ?? TARGET_HOST_LOCAL,
       targetPort: row.targetPort,
+      target: targetTextOf(row.targetHost ?? TARGET_HOST_LOCAL, row.targetPort),
       enabled: row.enabled !== false,
       active: tunnels.has(row.name),
       status: statusOf(row, health),
@@ -918,10 +1010,12 @@ export function apply(ctx, config) {
       if (!VALID_ENTRIES.has(entry)) {
         return { ok: false, error: `entry 不合法: 须为 ${ENTRY_PATH} 或 ${ENTRY_SUBDOMAIN}` }
       }
-      const hostPort = Number(webServer.port)
-      if (args.targetPort === hostPort) {
-        return { ok: false, error: `targetPort 不得为宿主监听端口 ${hostPort}(自代理环)` }
+      const targetHost = normalizeTargetHost(args.targetHost)
+      if (targetHost === undefined) {
+        return { ok: false, error: '参数不合法: targetHost 须为 IP 字面量或主机名(省略即本机)' }
       }
+      const loop = selfProxyReason(webServer, targetHost, args.targetPort)
+      if (loop !== undefined) return { ok: false, error: loop }
       const name = requestedName ?? uniqueTunnelName(rows, AUTO_NAME_PREFIX, args.targetPort)
       // 仅子域名入口按 Host 分流, 名等于当前管理地址首标签即接管该地址; 路径入口只在 /p/<名> 下, 无此冲突
       if (entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, name)) {
@@ -934,13 +1028,15 @@ export function apply(ctx, config) {
       }
       const row = existing ?? {
         name,
+        targetHost,
         targetPort: args.targetPort,
         entry,
         enabled: true,
         createdAt: new Date().toISOString(),
       }
-      const previous = existing === undefined ? undefined : { targetPort: existing.targetPort, entry: existing.entry, enabled: existing.enabled }
+      const previous = existing === undefined ? undefined : { targetHost: existing.targetHost, targetPort: existing.targetPort, entry: existing.entry, enabled: existing.enabled }
       if (existing !== undefined) {
+        existing.targetHost = targetHost
         existing.targetPort = args.targetPort
         existing.entry = entry
         existing.enabled = true
@@ -949,6 +1045,7 @@ export function apply(ctx, config) {
         activate(row)
       } catch (error) {
         if (existing !== undefined && previous !== undefined) {
+          existing.targetHost = previous.targetHost
           existing.targetPort = previous.targetPort
           existing.entry = previous.entry
           existing.enabled = previous.enabled
@@ -1020,24 +1117,30 @@ export function apply(ctx, config) {
       if (typeof currentName !== 'string' || patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
         return { ok: false, error: '参数不合法: name 与 patch 必填' }
       }
-      const allowed = new Set(['name', 'targetPort', 'entry', 'enabled'])
+      const allowed = new Set(['name', 'targetHost', 'targetPort', 'entry', 'enabled'])
       for (const key of Object.keys(patch)) {
         if (!allowed.has(key)) return { ok: false, error: `不支持修改字段: ${key}` }
       }
       if (Object.keys(patch).length === 0) return { ok: false, error: 'patch 不能为空' }
       const row = rows.get(currentName)
       if (row === undefined) return { ok: false, error: `隧道不存在: ${currentName}` }
-      const next = { name: currentName, targetPort: row.targetPort, entry: row.entry, enabled: row.enabled !== false }
+      const next = { name: currentName, targetHost: row.targetHost ?? TARGET_HOST_LOCAL, targetPort: row.targetPort, entry: row.entry, enabled: row.enabled !== false }
       if (patch.name !== undefined) {
         const requestedName = typeof patch.name === 'string' ? patch.name.trim() : ''
         if (!validateName(requestedName)) return { ok: false, error: 'name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)' }
         next.name = requestedName
       }
+      if (patch.targetHost !== undefined) {
+        const targetHost = normalizeTargetHost(patch.targetHost)
+        if (targetHost === undefined) return { ok: false, error: 'targetHost 须为 IP 字面量或主机名(留空即本机)' }
+        next.targetHost = targetHost
+      }
       if (patch.targetPort !== undefined) {
         if (!validatePort(patch.targetPort)) return { ok: false, error: 'targetPort 须为 1..65535 整数' }
-        if (patch.targetPort === Number(webServer.port)) return { ok: false, error: `targetPort 不得为宿主监听端口 ${webServer.port}(自代理环)` }
         next.targetPort = patch.targetPort
       }
+      const loop = selfProxyReason(webServer, next.targetHost, next.targetPort)
+      if (loop !== undefined) return { ok: false, error: loop }
       if (patch.entry !== undefined) {
         if (!VALID_ENTRIES.has(patch.entry)) return { ok: false, error: `entry 不合法: 须为 ${ENTRY_PATH} 或 ${ENTRY_SUBDOMAIN}` }
         next.entry = patch.entry
@@ -1050,11 +1153,12 @@ export function apply(ctx, config) {
       if (next.entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, next.name)) {
         return { ok: false, error: entryConflictReason(next.name, args.entryHost) }
       }
-      const previous = { name: currentName, targetPort: row.targetPort, entry: row.entry, enabled: row.enabled !== false }
-      const routeChanged = previous.name !== next.name || previous.targetPort !== next.targetPort || previous.entry !== next.entry
+      const previous = { name: currentName, targetHost: row.targetHost ?? TARGET_HOST_LOCAL, targetPort: row.targetPort, entry: row.entry, enabled: row.enabled !== false }
+      const routeChanged = previous.name !== next.name || previous.targetHost !== next.targetHost || previous.targetPort !== next.targetPort || previous.entry !== next.entry
       const wasActive = tunnels.has(currentName)
       if ((routeChanged || !next.enabled) && wasActive) deactivate(currentName)
       const rollback = () => {
+        row.targetHost = previous.targetHost
         row.targetPort = previous.targetPort
         row.entry = previous.entry
         row.enabled = previous.enabled
@@ -1065,6 +1169,7 @@ export function apply(ctx, config) {
         }
       }
       row.name = next.name
+      row.targetHost = next.targetHost
       row.targetPort = next.targetPort
       row.entry = next.entry
       row.enabled = next.enabled
@@ -1105,13 +1210,18 @@ export function apply(ctx, config) {
         .filter((item) => (args.all === true ? item.system !== true : item.dev === true))
         .map((item) => ({
           ...item,
-          tunnelNames: [...rows.values()].filter((row) => row.enabled !== false && row.targetPort === item.port).map((row) => row.name),
+          tunnelNames: [...rows.values()]
+            .filter((row) => row.enabled !== false && row.targetPort === item.port && (row.targetHost ?? TARGET_HOST_LOCAL) === TARGET_HOST_LOCAL)
+            .map((row) => row.name),
         }))
       return { ...result, items }
     },
-    async probePort(port) {
+    // 面板的端口探活按主机走: 远端目标不能用本机端口表判定
+    async probePort(port, host) {
       if (!validatePort(port)) return { ok: false, error: 'port 须为 1..65535 整数' }
-      const health = await probeTcpPort(port)
+      const targetHost = normalizeTargetHost(host)
+      if (targetHost === undefined) return { ok: false, error: 'host 须为 IP 字面量或主机名(省略即本机)' }
+      const health = await probeTcpPort(port, { host: targetHost })
       return { ok: true, listening: health.state === 'online', health }
     },
     close(args) {
@@ -1200,12 +1310,19 @@ export function apply(ctx, config) {
       console.warn(`${WARN_TAG}隧道 ${raw.name} 的 entry 非法, 已跳过: ${String(raw.entry)}`)
       continue
     }
-    if (raw.targetPort === Number(webServer.port)) {
-      console.warn(`${WARN_TAG}隧道 ${raw.name} 的 targetPort 为宿主监听端口 ${webServer.port}(自代理环), 已跳过`)
+    // 旧盘没有 targetHost, 缺省即本机
+    const targetHost = normalizeTargetHost(raw.targetHost)
+    if (targetHost === undefined) {
+      console.warn(`${WARN_TAG}隧道 ${raw.name} 的 targetHost 非法, 已跳过: ${String(raw.targetHost)}`)
+      continue
+    }
+    if (selfProxyReason(webServer, targetHost, raw.targetPort) !== undefined) {
+      console.warn(`${WARN_TAG}隧道 ${raw.name} 的目标为宿主监听端口 ${webServer.port}(自代理环), 已跳过`)
       continue
     }
     const row = {
       name: raw.name,
+      targetHost,
       targetPort: raw.targetPort,
       entry: raw.entry ?? ENTRY_PATH,
       enabled: raw.enabled !== false,
@@ -1240,9 +1357,10 @@ export function apply(ctx, config) {
   // 统一入口: 顶层固定 action/name/port/limit/query/options 六个参数;
   // 查询条件按 URL 查询串表达(logs), 动作开关收进 options
   const toolRunners = {
-    open: ({ name, port, options }) => api.open({ name, targetPort: port, entry: options.entry }),
+    open: ({ name, port, options }) => api.open({ name, targetHost: options.host, targetPort: port, entry: options.entry }),
     list: ({ options }) => api.list({ probe: options.refresh === true }),
     ports: ({ limit, options }) => runPorts({ all: options.refresh === true, refresh: options.refresh === true, limit }),
+    probe: ({ port, options }) => api.probePort(port, options.host),
     close: ({ name }) => api.close({ name }),
     logs: ({ name, limit, query }) => api.logs({ name, limit, ...parseToolQuery(query) }),
   }
@@ -1250,18 +1368,20 @@ export function apply(ctx, config) {
     defineTool({
       name: TOOL_NAME,
       description: [
-        '穿透隧道管理入口, 按 action 分发: open/list/ports/close/logs。',
+        '穿透隧道管理入口, 按 action 分发: open/list/ports/probe/update/close/logs。',
         '参数固定为 action/name/port/limit/query/options; 查询条件用 URL 查询串放 query, 动作开关放 options, 用不到就省略。',
-        'open: 把本机 port 反向代理到 dsh 入口。name 可省略, 自动生成 app-<port>。options.entry=subdomain(有泛解析域名时首选): <name>.<域名> 全路径全协议透传, 应用按根路径启动, 任意 WebSocket 路径可用; 本机浏览器可用 <name>.localhost:<端口>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath)。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。隧道空闲若干分钟无请求会自动停用, 重新 open 即恢复。',
-        'list: 列出隧道(名称/入口/地址/目标端口/启用状态/最近访问/运行期统计)。options.refresh=true 对活动隧道做一次 TCP 探活。enabled=false 且带 autoStoppedAt 表示因空闲被自动停用。',
+        'open: 把目标 port 反向代理到 dsh 入口。默认目标是本机; options.host 换成内网其它设备的 IP 或主机名即可映射对端端口(目标侧无需装任何东西, 由本进程主动连过去)。name 可省略, 自动生成 app-<port>。options.entry=subdomain(有泛解析域名时首选): <name>.<域名> 全路径全协议透传, 应用按根路径启动, 任意 WebSocket 路径可用; 本机浏览器可用 <name>.localhost:<端口>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath)。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。隧道空闲若干分钟无请求会自动停用, 重新 open 即恢复。',
+        'update: 改已有隧道, name 必填, options.patch 支持 targetHost/targetPort/entry/enabled/name 任意子集; 改目标或入口会重挂路由并短暂断开当前连接。',
+        'probe: 对目标做一次 TCP 探活, port 必填, options.host 指定主机(省略即本机), 返回 listening 与 health。',
+        'list: 列出隧道(名称/入口/地址/目标主机与端口/启用状态/最近访问/运行期统计)。options.refresh=true 对活动隧道做一次 TCP 探活。enabled=false 且带 autoStoppedAt 表示因空闲被自动停用。',
         'ports: 列出本机监听端口, 用于挑选 port。limit 限制返回条数; options.refresh=true 绕过发现缓存并含非候选监听。',
         'close: 关闭隧道并删除持久化条目; 幂等, 不存在的名同样返回成功。',
         'logs: 查请求日志(内存环形, 默认保留最近 500 条, 0 关闭)。返回 summary(按隧道聚合、状态分布、高频错误、总耗时)与 items(新到旧); query 支持 status=all/errors/server/client/aborted、minMs=总耗时下限、sinceMinutes=时间窗、detail=1 带请求/响应头, 例如 status=errors&minMs=200&detail=1; limit 限制返回条数。只在排障需要时读, 不要把全量日志倒进上下文。',
       ].join('\n'),
       parameters: {
-        action: { type: 'string', required: true, enum: TOOL_ACTIONS, description: '操作: open/list/ports/close/logs' },
+        action: { type: 'string', required: true, enum: TOOL_ACTIONS, description: '操作: open/list/ports/probe/update/close/logs' },
         name: { type: 'string', description: '隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; open 可省略(自动命名), close 必填' },
-        port: { type: 'number', description: 'open 必填: 目标本地端口 1..65535' },
+        port: { type: 'number', description: 'open/probe 必填: 目标端口 1..65535(默认连本机, 配 options.host 则连该主机)' },
         limit: { type: 'number', description: `ports/logs: 返回条数上限(ports 默认 ${TOOL_PORTS_LIMIT_DEFAULT}, logs 默认取全部容量)` },
         query: { type: 'string', description: 'logs: URL 查询串过滤, 支持 status/minMs/sinceMinutes/detail, 如 status=errors&minMs=200&detail=1' },
         options: {
@@ -1269,6 +1389,12 @@ export function apply(ctx, config) {
           additionalProperties: true,
           description: '动作开关, 全部可选',
           properties: {
+            host: { type: 'string', description: 'open/probe: 目标主机, IPv4/IPv6 或主机名; 省略即本机' },
+            patch: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'update: 要修改的字段子集, 键同 open',
+            },
             entry: { type: 'string', description: 'open: path(默认)或 subdomain' },
             refresh: { type: 'boolean', description: 'list/ports: 实时刷新(list 探活, ports 全量重扫)' },
           },
@@ -1279,7 +1405,10 @@ export function apply(ctx, config) {
         render: renderJson,
       },
       async execute({ action, name, port, limit, query, options } = {}) {
-        return toolRunners[action]({ name, port, limit, query, options: options ?? {} })
+        const picked = options ?? {}
+        // update 与 open 共用同一张字段白名单, patch 原样交给宿主半区校验
+        if (action === 'update') return api.update({ name, patch: picked.patch ?? {}, entryHost: undefined })
+        return toolRunners[action]({ name, port, limit, query, options: picked })
       },
     }),
   ]

@@ -99,15 +99,20 @@ export function toolOf(plugin, name) {
 
 // 工具参数不允许 undefined: 统一在夹具里剔除未给出的键
 const compact = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value !== undefined))
-export const open = (plugin, { name, targetPort, entry } = {}) => toolOf(plugin, 'tunnel').execute(compact({
+export const open = (plugin, { name, targetPort, entry, targetHost } = {}) => toolOf(plugin, 'tunnel').execute(compact({
   action: 'open',
   name,
   port: targetPort,
-  options: entry === undefined ? undefined : { entry },
+  options: entry === undefined && targetHost === undefined ? undefined : compact({ host: targetHost, entry }),
 }))
 export const list = (plugin, { probe } = {}) => toolOf(plugin, 'tunnel').execute(compact({
   action: 'list',
   options: probe === undefined ? undefined : { refresh: probe },
+}))
+export const update = (plugin, { name, patch } = {}) => toolOf(plugin, 'tunnel').execute(compact({
+  action: 'update',
+  name,
+  options: patch === undefined ? undefined : { patch },
 }))
 export const close = (plugin, name) => toolOf(plugin, 'tunnel').execute(compact({ action: 'close', name }))
 export const logs = (plugin, { name, limit, status, minMs, sinceMinutes, detail } = {}) => {

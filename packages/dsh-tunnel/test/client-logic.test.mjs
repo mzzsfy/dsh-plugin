@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogConsoleOf, requestLogFileOf, REQUEST_LOG_CONSOLE_OPTIONS, REQUEST_LOG_CONSOLE_MODES, REQUEST_LOG_CONSOLE_HINT, REQUEST_LOG_FILE_HINT, REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL, DEFAULT_REQUEST_LOG_CONSOLE, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogConsoleOf, requestLogFileOf, REQUEST_LOG_CONSOLE_OPTIONS, REQUEST_LOG_CONSOLE_MODES, REQUEST_LOG_CONSOLE_HINT, REQUEST_LOG_FILE_HINT, REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL, DEFAULT_REQUEST_LOG_CONSOLE, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -193,12 +193,30 @@ test('弹窗名称建议: 进程名转 slug 并用端口做后缀, 无字母进�
   assert.match(long, new RegExp('^[a-z0-9-]+-' + 65535 + '$'))
 })
 
-test('提交体: 创建与编辑都带名称(编辑可改名)', () => {
+test('提交体: 创建与编辑都带名称(编辑可改名)与目标主机', () => {
   const logic = loadLogic(undefined)
-  const draft = { name: 'app', targetPort: '8090', entry: 'path' }
-  assert.deepEqual(logic.tunnelBodyOf('create', draft, 'app'), { targetPort: 8090, entry: 'path', name: 'app' })
-  assert.deepEqual(logic.tunnelBodyOf('create', draft, ''), { targetPort: 8090, entry: 'path' })
-  assert.deepEqual(logic.tunnelBodyOf('edit', draft, 'app'), { targetPort: 8090, entry: 'path', name: 'app' })
+  const draft = { name: 'app', targetHost: '', targetPort: '8090', entry: 'path' }
+  assert.deepEqual(logic.tunnelBodyOf('create', draft, 'app'), { targetHost: '', targetPort: 8090, entry: 'path', name: 'app' })
+  assert.deepEqual(logic.tunnelBodyOf('create', draft, ''), { targetHost: '', targetPort: 8090, entry: 'path' })
+  assert.deepEqual(logic.tunnelBodyOf('edit', draft, 'app'), { targetHost: '', targetPort: 8090, entry: 'path', name: 'app' })
+  const remote = { name: 'app', targetHost: '  192.168.1.20  ', targetPort: '8080', entry: 'path' }
+  assert.equal(logic.tunnelBodyOf('create', remote, 'app').targetHost, '192.168.1.20', '主机两侧空白要清掉')
+})
+
+test('行内目标: 本机只显示端口, 远端带主机前缀', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.targetTextOf({ targetHost: '', targetPort: 8090 }), '8090')
+  assert.equal(logic.targetTextOf({ targetPort: 8090 }), '8090', '旧行没有主机字段按本机处理')
+  assert.equal(logic.targetTextOf({ targetHost: '192.168.1.20', targetPort: 8080 }), '192.168.1.20:8080')
+  assert.equal(logic.targetTextOf({ targetHost: '::1', targetPort: 80 }), '::1:80')
+})
+
+test('日志详情: 目标一栏区分本机与远端', () => {
+  const logic = loadLogic(undefined)
+  const local = logic.requestLogDetailRows({ targetHost: '', targetPort: 8090 })
+  assert.deepEqual(local[0], { label: '目标', value: '8090 (本机)' })
+  const remote = logic.requestLogDetailRows({ targetHost: '10.0.0.5', targetPort: 22 })
+  assert.deepEqual(remote[0], { label: '目标', value: '10.0.0.5:22' })
 })
 
 test('状态模型: 停用优先于路由错误, 路由错误优先于健康探测', () => {
@@ -466,7 +484,7 @@ test('请求日志: 字节按 B/KB/MB 收敛, 非法值给占位', () => {
 test('请求日志: 详情字段顺序固定, 含错误行且缺失值给占位', () => {
   const logic = loadLogic(undefined)
   assert.deepEqual(logic.requestLogDetailRows({ targetPort: 8090, client: '127.0.0.1', ms: 12, durationMs: 1543, bytes: 2048 }), [
-    { label: '目标端口', value: '8090' },
+    { label: '目标', value: '8090 (本机)' },
     { label: '客户端', value: '127.0.0.1' },
     { label: '响应头耗时', value: '12ms' },
     { label: '总耗时', value: '1.5s' },
@@ -474,7 +492,7 @@ test('请求日志: 详情字段顺序固定, 含错误行且缺失值给占位'
   ])
   assert.deepEqual(logic.requestLogDetailRows({ targetPort: 8090, client: '', ms: 0, durationMs: 0, bytes: 0, error: 'ECONNREFUSED' }).at(-1), { label: '错误', value: 'ECONNREFUSED' })
   assert.deepEqual(logic.requestLogDetailRows({}), [
-    { label: '目标端口', value: '—' },
+    { label: '目标', value: '—' },
     { label: '客户端', value: '—' },
     { label: '响应头耗时', value: '—' },
     { label: '总耗时', value: '—' },

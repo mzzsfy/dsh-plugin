@@ -11,6 +11,8 @@ export const REQUEST_LOG_ERROR_MAX = 200
 export const REQUEST_LOG_METHOD_MAX = 16
 export const REQUEST_LOG_TUNNEL_MAX = 64
 export const REQUEST_LOG_CLIENT_MAX = 64
+// 目标主机最长 253(主机名上限), 主机名与 IPv6 字面量都要完整保留
+export const REQUEST_LOG_TARGET_HOST_MAX = 253
 export const REQUEST_LOG_HEADER_MAX = 160
 export const REQUEST_LOG_HEADERS_MAX = 12
 export const REQUEST_LOG_SUMMARY_TUNNELS_MAX = 20
@@ -98,6 +100,7 @@ function normalizeEntry(raw) {
     id: Number.isInteger(raw?.id) ? raw.id : 0,
     at: clampText(raw?.at, 32),
     tunnel: clampText(raw?.tunnel, REQUEST_LOG_TUNNEL_MAX),
+    targetHost: clampText(raw?.targetHost, REQUEST_LOG_TARGET_HOST_MAX),
     targetPort: Number.isInteger(raw?.targetPort) ? raw.targetPort : 0,
     kind: ENTRY_KINDS.has(raw?.kind) ? raw.kind : REQUEST_LOG_KIND_HTTP,
     method: clampText(raw?.method ?? 'GET', REQUEST_LOG_METHOD_MAX),

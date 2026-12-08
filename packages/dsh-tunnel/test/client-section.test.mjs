@@ -209,7 +209,7 @@ test('Given 日志行 When 点击 Then 按 id 懒加载详情, 同条再点收�
   await tick()
   tree = harness.renderSection()
   assert.ok(harness.requests.some((request) => request.url === '/api/tunnel/logs/7'), '展开才请求单条详情')
-  assert.ok(findByText(tree, '8090'), '详情展示目标端口')
+  assert.ok(findByText(tree, '8090 (本机)'), '详情展示目标(本机时标出)')
   assert.ok(findByText(tree, 'app.localhost'), '详情展示请求头')
   assert.equal(nodesOf(tree, (node) => node.props?.className === 'tu-log__detail').length, 1, '同一时刻只展开一条')
   nodesOf(tree, (node) => node.props?.className === 'tu-log__toggle')[0].props.onClick()
