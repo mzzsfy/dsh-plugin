@@ -226,7 +226,9 @@ export function createCatalog({ state, getControl = state.get, router, executor,
           if (!Array.isArray(batch.items) || capability === 'catalog' && batch.items.some(s => !securitySchema.safeParse(s).success || s.exchange !== market) || capability === 'calendar' && batch.items.some(d => !/^\d{4}-\d{2}-\d{2}$/.test(d.date) || typeof d.isOpen !== 'boolean')) fail('BAD_PAYLOAD', '来源返回不受支持的证券身份', 502)
           const items = batch.items
           if (capability === 'calendar' && batch.complete === false) fail('INCOMPLETE_CALENDAR', '来源未返回完整交易日历，未更新缓存', 502)
-          if (capability === 'catalog' && (batch.complete !== true || new Set(items.map(s => s.id)).size !== items.length || batch.total !== undefined && items.length !== batch.total)) incomplete('来源未返回完整且不重复的目录，未更新缓存')
+          // valid 与分页分支同义: 适配器丢弃过身份不合规的行时, 行数看起来可能仍对得上,
+          // 但它已经是残缺目录, 不能写进正式快照
+          if (capability === 'catalog' && (batch.valid === false || batch.complete !== true || new Set(items.map(s => s.id)).size !== items.length || batch.total !== undefined && items.length !== batch.total)) incomplete('来源未返回完整且不重复的目录，未更新缓存')
           await state.cache.put(`${capability}:${selected.instance.id}:${market}`, { kind: capability, source: selected.instance.id, fetchedAt: now(), payload: { routingRevision: revision, market, complete: batch.complete ?? true, items } })
           if (capability === 'calendar') marketStateCache.clear()
           setBounded(syncAttempts, `${capability}:${market}`, { ok: true, at: now(), revision, failures: 0 }, SYNC_ATTEMPT_LIMIT)

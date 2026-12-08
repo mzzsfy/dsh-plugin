@@ -38,6 +38,14 @@ for (const [description, invalid] of [
 })
 // 只列分页模式真能产出的失效形态: 短页与重页。
 // 适配器在分页模式下不产出 valid 字段(那是单页模式的), 用 valid:false 构造"无效页"是在测不存在的协议
+// 单页模式同样要认 valid: 它承载"行数够但身份不合规"这类 catalog 层看不见的失效
+test('单页模式下 valid:false 不发布', async t => {
+  const { catalog, run } = await setup(t, [page([600009], 1, true), page([600001, 600002], 2, true, { valid: false })])
+  await run()
+  assert.equal((await run()).ok, false)
+  assert.deepEqual((await catalog.browse({ market })).items.map(s => s.code), ['600009'], '坏批次不能覆盖已有快照')
+})
+
 for (const invalid of [page([600003], 5), page([600002, 600003], 5)]) {
   test(`缺页/重复/无效页重试原游标 ${JSON.stringify([invalid.items.map(s => s.code), invalid.valid])}`, async t => {
     const { catalog, run, cursors } = await setup(t, [page([600001, 600002], 5), invalid, page([600003, 600004], 5), page([600005], 5, true)])

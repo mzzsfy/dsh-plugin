@@ -271,6 +271,9 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
               if (response.status === 429 || (response.status === 503 && retryAfter)) {
                 const retryAfterMs = retryDelay(retryAfter, now, capability === 'trend' ? MAX_RETRY_AFTER_MS : Number.MAX_SAFE_INTEGER)
                 // 先登记物理反馈，再交上层；分页或探针可能自行捕获、推迟传播该错误。
+                // 分时不冻结额度组: 它每次刷新都按来源单独冷却(coolSource), 再冻整组会让同组的
+                // 报价/K 线连带停摆。前提是分时实例独占自己的 quotaGroup —— 若有人把分时与报价
+                // 配进同一组, 这里的豁免就不再成立, 账号级 429 挡不住同组其他实例继续打上游
                 if (capability !== 'trend') budget.block?.(instance, retryAfterMs)
                 cancelBody(response)
                 httpLimitError = new StockError('RATE_LIMIT', '来源请求额度受限', 429, { retryable: true, retryAfterMs })
