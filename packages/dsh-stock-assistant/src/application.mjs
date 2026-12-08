@@ -14,6 +14,7 @@ import { lbank } from './providers/lbank.mjs'
 import { openState, digest } from './state.mjs'
 import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, tickPeriodMs } from './schemas.mjs'
 import { createWatchlistService } from './service.mjs'
+import { importPortfolio } from './portfolio.mjs'
 import { createBudget } from './budget.mjs'
 import { createUsSymbols } from './us-symbols.mjs'
 import { createExecutor, routeTimeoutMs, requestBudgetMs, groupGapMs, UPSTREAM_TIMEOUT_MS, EXECUTOR_CONCURRENCY } from './executor.mjs'
@@ -651,6 +652,15 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       assertLive()
       if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请核对凭据状态', 409)
       return state.accept({ operationId: input.operationId ?? randomUUID(), action: 'credential', payload: { ref: input.ref, value: input.value, expectedRoutingRevision: input.expectedRoutingRevision } }, () => writeCredential(input))
+    },
+    // 组合导入: 文件解析与合并由 portfolio.mjs 的纯函数完成, 这里只负责把它交给同一条写队列落库
+    async mergePortfolio(file) {
+      assertLive()
+      const operation = { operationId: randomUUID(), expectedRevision: state.get().revision, action: 'portfolio', payload: {} }
+      return state.accept(operation, async () => {
+        const merged = state.mutate(operation, current => importPortfolio(current, file))
+        collector.reconcile(); return merged
+      })
     },
     async preferences(operation) {
       assertLive()
