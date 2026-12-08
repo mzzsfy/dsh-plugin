@@ -92,7 +92,12 @@ const configSchema = z.strictObject({ providers: z.array(providerSchema).max(8),
 // 悬浮盯盘刷新间隔独立于列表: 窗口只要快慢, 与列表的 15/30/60 不共享档位
 export const FLOAT_REFRESH_SECONDS = [3, 5, 10, 15, 30]
 export const DEFAULT_FLOAT_REFRESH_SECONDS = 10
-export const preferencesSchema = z.strictObject({ refreshSeconds: z.union([z.literal(15), z.literal(30), z.literal(60)]), colorMode: z.enum(['red-up', 'green-up']), floatRefreshSeconds: z.union(FLOAT_REFRESH_SECONDS.map(n => z.literal(n))).default(DEFAULT_FLOAT_REFRESH_SECONDS) })
+// 工具开关默认关闭: 缺字段一律按关闭处理, 不给模型塞一个用不上的工具
+export const DEFAULT_TOOL_ENABLED = false
+export const preferencesSchema = z.strictObject({ refreshSeconds: z.union([z.literal(15), z.literal(30), z.literal(60)]), colorMode: z.enum(['red-up', 'green-up']), floatRefreshSeconds: z.union(FLOAT_REFRESH_SECONDS.map(n => z.literal(n))).default(DEFAULT_FLOAT_REFRESH_SECONDS), toolEnabled: z.boolean().default(DEFAULT_TOOL_ENABLED) })
+// 持仓数量的存储上界: 只要大得不像真实持仓就行, 真正约束来自正整数与整型
+export const MAX_QUANTITY = 1_000_000_000
+export const quantitySchema = z.number().int().positive().max(MAX_QUANTITY).nullable().default(null)
 // 上游请求的兜底节拍: 取列表与浮窗两处设置里更快的那个, 再留 10% 余量。
 // 留余量是因为定时器唤醒有抖动: 按整周期卡会在下一拍判定时差几毫秒, 反而把拍子推成两倍。
 export const TICK_SAFETY_RATIO = 0.9
@@ -144,7 +149,7 @@ export function parseConfiguration(value) {
 }
 // 分时路由的迁移版本: 存量库只补一次(补缺失路由 + 给单源分时登记备源), 用户随后删掉分时路由不该在下次启动被复活
 export const TREND_ROUTE_MIGRATION = 2
-export const controlSchema = z.object({ revision: z.number().int().nonnegative(), routingRevision: z.number().int().nonnegative(), routeMigration: z.number().int().nonnegative().default(0), watchlist: z.object({ order: z.array(z.string()).max(100), items: z.record(z.string(), securitySchema.safeExtend({ alias: z.string(), pinned: z.boolean(), marks: marksSchema, tags: z.array(tagName).max(MAX_TAGS).refine(list => new Set(list).size === list.length, '标签不能重复').default([]) })) }), preferences: preferencesSchema, providers: z.array(providerSchema), routes: z.array(routeSchema), operations: z.array(z.object({ id: z.uuid(), hash: z.string(), at: z.number(), result: z.object({ revision: z.number() }).passthrough(), action: z.string() })).max(256) }).superRefine((control, ctx) => {
+export const controlSchema = z.object({ revision: z.number().int().nonnegative(), routingRevision: z.number().int().nonnegative(), routeMigration: z.number().int().nonnegative().default(0), watchlist: z.object({ order: z.array(z.string()).max(100), items: z.record(z.string(), securitySchema.safeExtend({ alias: z.string(), pinned: z.boolean(), marks: marksSchema, quantity: quantitySchema, tags: z.array(tagName).max(MAX_TAGS).refine(list => new Set(list).size === list.length, '标签不能重复').default([]) })) }), preferences: preferencesSchema, providers: z.array(providerSchema), routes: z.array(routeSchema), operations: z.array(z.object({ id: z.uuid(), hash: z.string(), at: z.number(), result: z.object({ revision: z.number() }).passthrough(), action: z.string() })).max(256) }).superRefine((control, ctx) => {
   const w = control.watchlist
   if (new Set(w.order).size !== w.order.length || w.order.length !== Object.keys(w.items).length || w.order.some(id => w.items[id]?.id !== id)) ctx.addIssue({ code: 'custom', message: '自选序列与证券不一致' })
   let unpinned = false
@@ -311,4 +316,4 @@ export const defaultConfig = () => {
   for (const entry of routes) if (entry.capability === 'info') entry.id = 'info-global'
   return { providers, routes }
 }
-export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS }, ...defaultConfig(), operations: [] })
+export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED }, ...defaultConfig(), operations: [] })
