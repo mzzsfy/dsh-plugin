@@ -41,3 +41,18 @@ test('vendor lightweight-charts 落地防漂移', async () => {
   const head = await read('../vendor/lightweight-charts.standalone.production.js')
   assert.ok(head.includes('createChart'), 'UMD 必须含 createChart 工厂')
 })
+
+// 行情工具面是宿主侧能力: defineTool 是版本脆弱的模块级导出, 按 dsh-api-alignment 规约
+// 必须声明 peer 并对齐最低引入版本, 且用 ctx.inject 门控而不是静态假设 tools 服务在场
+test('行情工具面：peer 声明与注入门控齐全', async () => {
+  const manifest = JSON.parse(await read('../package.json'))
+  const host = await read('../src/index.js')
+  assert.ok(manifest.peerDependencies?.['@deepseek-ai/dsh-tools'], '需声明 @deepseek-ai/dsh-tools peer')
+  assert.match(host, /ctx\.inject\(\[?'tools'\]?/, 'tools 服务必须经注入门控')
+  assert.match(host, /createMarketTools/)
+  // 注入的工具最多两个: 逐个注册并整体开关
+  assert.match(host, /definitions\.map\(definition => tctx\.tools\.register\(definition\)\)/)
+  // 默认不注入: 注册与否必须由设置开关决定, 且订阅控制变更让拨动立即生效
+  assert.match(host, /preferences\.toolEnabled/, '注册前必须读设置开关')
+  assert.match(host, /onChange\.add/, '开关拨动要立即生效')
+})
