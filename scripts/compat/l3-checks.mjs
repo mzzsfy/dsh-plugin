@@ -16,6 +16,16 @@ export const EXTERNAL_NAV_ICON_ATTR = /^data-[a-z0-9]+(?:-[a-z0-9]+)*-nav-icon$/
 // 隐藏失效即 mask + svg 双图。级别归供给方,不参与本包 FAIL。
 export const EXTERNAL_SUPPLY_HIDDEN_BROKEN = 'external-supply-hidden-broken'
 
+// 白名单 hint 的稳定语义锚:文案可重写(「不能绕过插件兼容检查」→「不会豁免兼容检查」),语义不变——
+// 白名单只决定安全模式升级保留哪些插件,不放宽兼容门槛。
+// 判定从句:同一分句内出现「否定词 + 兼容检查」即豁免声明失效;
+// 「不受/无关/不影响」是故意提及兼容门槛失效,排除以免误判。
+export const WHITELIST_HINT_NEGATOR = /(?<![受与及])不(?!受)([^。;；,.，：:]{0,6})兼容(?:性)?检查/
+
+export function matchesWhitelistHint(hint) {
+  return WHITELIST_HINT_NEGATOR.test(String(hint ?? ''))
+}
+
 export function isExternalSupplyCell(cell) {
   return (cell?.attrs ?? []).some((name) => EXTERNAL_NAV_ICON_ATTR.test(name))
 }
@@ -789,8 +799,8 @@ export const L3_CHECKS = {
         const interval = rows.find((r) => r.label === '轮询间隔')
         const mirror = rows.find((r) => r.label === '镜像地址')
         const white = rows.find((r) => r.label === '安全模式白名单')
-        const ok = interval?.ph === '21600' && interval.unit === '秒' && interval.hint.includes('0 表示仅手动检查') && interval.hint.includes('最小生效粒度 60 秒') && mirror?.ph === 'https://registry.npmjs.org' && white?.boxes >= 1 && white.hint.includes('不能绕过插件兼容检查')
-        return { ok, expected: '轮询间隔 21600/秒/两条 hint + 镜像 registry + 白名单 >=1 且 hint', actual: rows }
+        const ok = interval?.ph === '21600' && interval.unit === '秒' && interval.hint.includes('0 表示仅手动检查') && interval.hint.includes('最小生效粒度 60 秒') && mirror?.ph === 'https://registry.npmjs.org' && white?.boxes >= 1 && matchesWhitelistHint(white.hint)
+        return { ok, expected: '轮询间隔 21600/秒/两条 hint + 镜像 registry + 白名单 >=1 且 hint 声明不豁免兼容检查', actual: rows }
       },
     },
     {
