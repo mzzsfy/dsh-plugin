@@ -3568,6 +3568,8 @@ window.__ModuleLoader__.load({
         return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
       }
       const refresh = () => runtime.loadInfo(null)
+      // 进页面就拉一次: 只留手动刷新按钮等于把"没有资讯"做成了默认状态
+      React.useEffect(() => { if (!feed) refresh() }, [])
       const items = feed?.items || []
       return h('section', { className: 'ssb-info-view' },
         h('div', { className: 'ssb-panel-head' }, h('h2', null, '快讯'),
@@ -3608,7 +3610,10 @@ window.__ModuleLoader__.load({
           h(Button, { onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置')) : null,
         !rows?.length ? busy.browse ? h('div', { className: 'ssb-empty', role: 'status' }, '加载市场目录…') : view.browseSyncError ? null :
           h('div', { className: 'ssb-empty', role: 'status' }, view.browseSyncing
-            ? h('p', null, '目录首次同步中，稍候即可看到列表。')
+            // 重试期间也要把上次失败说出来: 只说"同步中"会让来源不可达看起来像在正常等待
+            ? h('p', null, view.browseSyncError
+              ? `目录同步中，但上次失败：${view.browseSyncError.message || view.browseSyncError.code || '未知原因'}`
+              : '目录首次同步中，稍候即可看到列表。')
             : view.browseComplete ? h('p', null, '目录已同步，本页暂无证券。')
             : h(React.Fragment, null, h('p', null, '该市场目录未同步。可直接搜索添加自选，或同步目录后浏览。'), h(Button, { primary: true, onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置'), h(Button, { disabled: busy.sync, onClick: quiet(() => runtime.sync(view.browseMarket)) }, '同步当前市场目录'))) :
           h('div', { className: 'ssb-results', role: 'list', 'aria-label': '市场证券列表' }, ...rows.map(item => {
@@ -3779,7 +3784,9 @@ window.__ModuleLoader__.load({
                   h('summary', { className: 'ssb-muted' }, `接口反代${status?.endpointsCovered ? `（已覆盖 ${status.endpointsCovered} 项）` : ''}`),
                   h('p', { className: 'ssb-muted', style: { gridColumn: '1 / -1' } }, '自建反向代理或镜像站时替换对应地址，留空使用官方默认。路径与参数由本插件拼接，反代只需原样转发。'),
                   h('div', { className: 'ssb-form-grid' }, ...adapter.endpointKeys.map(({ key, label }) => field(label, (p.endpoints || {})[key] || '', value => { const endpoints = { ...p.endpoints }; if (value) endpoints[key] = value; else delete endpoints[key]; providerChange(p.id, { endpoints: Object.keys(endpoints).length ? endpoints : undefined }) }, { placeholder: '官方默认', spellCheck: false })))) : null,
-                h('details', { key: 'obs-' + p.id, style: { gridColumn: '1 / -1' } }, h('summary', { className: 'ssb-muted' }, '运行状态'), status?.recentRequests?.length ? h('ul', { className: 'ssb-reqlog' }, ...status.recentRequests.slice(0, 5).map((r, i) => h('li', { key: i }, `${timeText(r.at)} · ${r.label} · ${r.status} · ${r.ms}ms`))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；启用并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
+                h('details', { key: 'obs-' + p.id, style: { gridColumn: '1 / -1' } }, h('summary', { className: 'ssb-muted' }, '运行状态'), status?.recentRequests?.length ? h('ul', { className: 'ssb-reqlog' }, ...status.recentRequests.slice(0, 5).map((r, i) => h('li', { key: i }, `${timeText(r.at)} · ${r.label} · ${r.status} · ${r.ms}ms` + 
+                  // 频率两项: 限速表现为直接断开时, 只有这两项能判断是打太密还是网络差
+                  + (Number.isFinite(r.perMinute) ? ` · 本分钟第 ${r.perMinute} 次` : '') + (Number.isFinite(r.gapBefore) ? ` · 距上次 ${r.gapBefore}ms` : '')))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；启用并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
       })
       const routeRows = Object.keys(MARKET_LABEL).map(market => {
         // 能力格子只列该市场真实可配的能力: 没有源支持的能力不铺空单元格

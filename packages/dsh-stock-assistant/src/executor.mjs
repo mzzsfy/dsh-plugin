@@ -66,9 +66,18 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
   const requestLogs = new Map(), proxies = new Map()
   let stopped = false, running = 0
   // probe 标记只给后台探测用: 界面上的"最近请求"只该反映用户请求
+  // 频率台账: 上游限速常表现为直接断开连接而不是回 429, 事后只有"成功率"看不出是并发过高还是网络差。
+  // 每条记录带上"与上一条的间隔"和"本分钟内该实例已发数", 用日志就能判定是不是打太密
+  const minuteCounts = new Map(), lastAt = new Map()
   const record = (instanceId, label, status, startedAt, probe = false, message = null) => {
     const log = requestLogs.get(instanceId) || []
-    log.unshift({ at: now(), label, status, ms: Math.max(0, now() - startedAt), ...(message ? { message: redactSecrets(message) } : {}), ...(probe ? { probe: true } : {}) })
+    const at = now(), bucket = Math.floor(at / BUDGET_MINUTE_MS)
+    const seen = minuteCounts.get(instanceId)
+    const perMinute = seen && seen.bucket === bucket ? seen.count + 1 : 1
+    minuteCounts.set(instanceId, { bucket, count: perMinute })
+    const gapBefore = lastAt.has(instanceId) ? Math.max(0, at - lastAt.get(instanceId)) : null
+    lastAt.set(instanceId, at)
+    log.unshift({ at, label, status, ms: Math.max(0, at - startedAt), perMinute, ...(gapBefore === null ? {} : { gapBefore }), ...(message ? { message: redactSecrets(message) } : {}), ...(probe ? { probe: true } : {}) })
     if (log.length > REQUEST_LOG_LIMIT) log.length = REQUEST_LOG_LIMIT
     requestLogs.set(instanceId, log)
   }

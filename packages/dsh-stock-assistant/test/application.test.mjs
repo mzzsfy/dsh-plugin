@@ -365,3 +365,24 @@ test('S5b 浏览目录连续失败按指数退避，退避窗口内不再回源'
   assert.equal(calls, 3)
   await attempt(1, 4)
 })
+
+// 上游限速常表现为直接断开, 只凭"成功率"分不清是并发过高还是网络差。
+// 每条请求带"本分钟内第几次"与"距上一条多久", 日志本身就能判定是否打太密
+test('请求日志带频率台账: 本分钟计数递增, 相邻条带间隔', async () => {
+  let now = 1000
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  const config = { providers: [provider('ts-one', 'fake')], routes: [route(), route('ts-one', 'XSHG', 'catalog')] }
+  const checked = await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  now += 1000
+  await app.configuration({ ...operation(), payload: config, checkIds: [checked.checkId] })
+  // 冻结时钟下同毫秒连探三次: 三条请求必然落在同一分钟内, 且间隔为 0 也要记成数字而不是缺省
+  for (let i = 0; i < 2; i += 1) await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  const log = app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
+  assert.ok(log.length >= 3, '有请求记录')
+  // 日志倒序: 越靠前越新, 计数必须严格递减, 且只连续差 1
+  const counts = log.slice(0, 3).map(r => r.perMinute)
+  assert.deepEqual(counts, [counts[0], counts[0] - 1, counts[0] - 2], '本分钟计数逐条连续')
+  // 间隔是数字(冻结时钟下可为 0), 不能用缺省冒充"没算出来"
+  assert.equal(typeof log[0].gapBefore, 'number', '最新一条带与上一条的间隔')
+  await app.close()
+})
