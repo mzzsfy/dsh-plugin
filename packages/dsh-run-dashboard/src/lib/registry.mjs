@@ -287,6 +287,7 @@ export function createRegistry({
       () => finish(record, null),
     )
     record.exitWatch = settled
+    // 消费掉 settled 的拒绝:不让它变成 unhandled rejection 带走宿主
     void settled.catch((error) => {
       logger.warn?.(`[run-dashboard] 退出结算异常: ${String(error && error.message || error)}`)
     })
@@ -322,6 +323,9 @@ export function createRegistry({
     record.shell = launchResult.shell
     record.argv = launchResult.argv
     record.handle.output.on('data', (chunk) => record.buffer.write(chunk))
+    // 先挂退出结算再等落盘:openSink 会 await,这个间隙里进程完全可能已经退出。
+    // 顺序反了就是"退出结算永远没装上、状态永远 running"——等待方(工具面/面板)会一直挂着
+    watchExit(record)
     try {
       await record.buffer.openSink()
     } catch (error) {
@@ -329,10 +333,12 @@ export function createRegistry({
       logger.warn?.(`[run-dashboard] 日志落盘失败: ${String(error && error.message || error)}`)
     }
     record.startedAt = Date.now()
-    watchExit(record)
-    // done 已在微任务里结算时不进 running:startup 失败只落一次 failed
     if (record.state === 'starting') transition(record, 'running')
-    return launchResult
+    // 再读一次进程事实,并把结果带回调用方:等待落盘这段间隙里进程可能已经退出,
+    // 或已被并发的对账结算。返回的记录状态必须就是当下的状态,不能是"刚刚还 running"的旧快照
+    const observation = await observe(record.handle)
+    if (observation.state === 'exited' && !isTerminal(record.state)) await finish(record, observation.outcome)
+    return { ...launchResult, run: toJson(record) }
   }
 
   /**
@@ -446,7 +452,8 @@ export function createRegistry({
     }
     const launched = await launch(record)
     if (launched.error !== undefined) return { error: launched.error, run: toJson(record) }
-    return { run: toJson(record), queued: false }
+    // launch 已经带回它收口那一刻的状态,这里不再重读一次(toJson 会把 logOffset 等事实重新取一遍)
+    return { run: launched.run ?? toJson(record), queued: false }
   }
 
   async function stopRun(runId, options = {}) {
@@ -502,12 +509,25 @@ export function createRegistry({
 
   // 对账:只处理"状态仍活跃但进程已结束"的记录。observe 返回 unknown 一律不动——
   // 宁可多转一轮,不能把真在跑的服务判死。退出结算可能已由 watchExit 完成,所以每轮重新评估。
+  // 句柄还没挂上的记录(starting 之中、launch 正在 await)进程状态未知:判死会打断正在进行的启动;
+  // 只有停止流程已在等它落终态(stopping 且有 stopFlow)时才推进,否则那条等待永远收不到结果。
+  // 推进只走 finish:它负责排空并关闭缓冲——watchExit 若已先行落终态,会在 finish 里等 buffer.close,
+  // 这里跳过关闭就等于让那笔结算永远挂着,连宿主进程退不掉。
   async function reconcileOnce() {
     if (disposed) return { checked: 0, settled: 0 }
     let checked = 0
     let settled = 0
     for (const record of records.values()) {
-      if (record.handle === null || !['stopping', 'starting', 'running'].includes(record.state)) continue
+      if (!['stopping', 'starting', 'running'].includes(record.state)) continue
+      if (record.handle === null) {
+        if (record.state !== 'stopping' || record.stopFlow === null || record.stopFlow === undefined) continue
+        // 停止语义在前面定,finish 对已终态记录只补退出事实,不覆盖原因
+        record.reason = record.reason ?? 'requested'
+        transition(record, 'stopped', { endedAt: record.endedAt ?? Date.now() })
+        await finish(record, null)
+        settled += 1
+        continue
+      }
       checked += 1
       if (record.state === 'stopping') {
         // 停止流程自会在阶梯结束时结算,这里不抢跑,免得把"停在半路"记成普通退出

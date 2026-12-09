@@ -1,6 +1,6 @@
 // 运行看板 Host 半区。M2:配置读取 + PTY 启动 + 双份输出 + 停止阶梯 + 状态机对账。
 // M3:全局并发上限与单配置上限(FIFO 排队)、运行库池、bus 广播(节流合并 + 拆帧)+ REST 断线补齐。
-// M9:四个 Agent 工具(run_list/run_start/run_stop/run_log)与 agent/created 提示段。
+// M9:单个 Agent 工具 run_dashboard(按 action 分发)与 agent/created 提示段。
 // 启动进程的真身是宿主 ctx.subprocess.spawnTerminal(真 PTY),不用 ctx.shell。
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -140,7 +140,7 @@ export function apply(ctx, options = {}) {
       workspace: resolved.cwd,
       configs,
     })
-    runtime = { registry, router, configs, workspace: resolved.cwd }
+    runtime = { registry, router, runtimes, configs, workspace: resolved.cwd }
     return runtime
   }
 

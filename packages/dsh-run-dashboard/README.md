@@ -112,20 +112,27 @@ queued ─► building ─► starting ─► running ─► stopping ─► sto
 
 ### Agent 工具面
 
-四个工具注册进模型可见集合,Agent 可以直接操控运行面板:
+只有一个工具 `run_dashboard` 注册进模型可见集合,按 `action` 分发。顶层参数固定五个:
 
-| 工具 | 语义 |
+| 参数 | 语义 |
 |---|---|
-| `run_list` | 列出配置与运行实例(状态、id、时长) |
-| `run_start` | 启动某个配置,返回 runId |
-| `run_stop` | 停止某个实例 |
-| `run_log` | 读取实例日志(按字节游标分页,与 REST 同形状) |
+| `action` | 必填,`help` / `list` / `start` / `stop` / `log` / `scan` / `runtimes` |
+| `id` | 目标:`start` 用 configId,`stop`/`log` 用 runId |
+| `limit` | 单页字节上限(`log`) |
+| `query` | URL 查询串放条件,目前只有 `since`(字节游标);字段白名单,拼错或重复都报 `INVALID_ARGUMENT` |
+| `options` | 动作开关,按动作各自白名单:`list` 收 `refresh`/`liveOnly`,`scan` 收 `workspace`/`maxProjects`,`runtimes` 收 `refresh` |
+
+`parameters` 由动作表的 `params` 取并集派生(与 `dsh-stock-assistant` 的 `buildTool` 同思路),工具说明、参数表与 `action=help` 的答案出自同一份动作表,不会各说各话。
+
+动作失败一律返回结构化 `{ action, ok:false, error:{ code, message } }`,错误码原样传播(`config/not-found`、`registry/not-found`、`registry/limit` 等),不抛裸异常。
 
 工具**复用 REST 面的同一套实现**(同一个 router 与 `readPage`),游标只有一个来源。
 
-同时在 `agent/created` 时注入一段系统提示(`order: 130`),告诉模型面板能干什么、什么时候该用。提示段文本是**提供器**:每次装配时求值,模型看到的是那一刻的实例事实,不是会话创建时的快照。
+工具开了 `deferLoading`:说明与参数列不常驻上下文,模型按需调 `action=help`。因此 `agent/created` 注入的系统提示段(`order: 130`)是模型唯一能"意识到面板存在"的入口,里面列全了动作清单。提示段以**静态串**登记,并在 `agent/inbox/inserted` 时按那一刻的实例事实重装——宿主的装配引擎只吃静态文本,提供器会在 `text.indexOf` 处抛错把整个回合弄废。
 
 宿主缺 `ctx.tools` 时只打一条降级日志,不注册工具,不抛错。
+
+`scan` 与 `runtimes` 都只读:前者不落盘(落地配置由用户在面板里勾选),后者只列运行库池快照。
 
 ## REST
 

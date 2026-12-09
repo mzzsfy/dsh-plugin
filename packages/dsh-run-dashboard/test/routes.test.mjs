@@ -96,6 +96,24 @@ const postJson = (port, path, body) => json(port, path, {
   body: JSON.stringify(body),
 })
 
+/**
+ * 轮询日志接口直到满足条件。
+ *
+ * 假 PTY 的 emit 是同步调用,但日志进缓冲要走异步链路(落盘、环形追加、页游标推进),
+ * 发完立刻查会偶发读到还没闭合的那一行。断言条件不变,只把"立即可见"改成"等它可见",
+ * 超时仍按失败处理。
+ */
+const waitForLog = async (port, path, accept, { timeoutMs = 2000, stepMs = 20 } = {}) => {
+  const deadline = Date.now() + timeoutMs
+  let last
+  for (;;) {
+    last = await json(port, path)
+    if (last.status === 200 && accept(last.body)) return last
+    if (Date.now() > deadline) return last
+    await new Promise((done) => setTimeout(done, stepMs))
+  }
+}
+
 const CONFIGS = JSON.stringify({
   version: '1',
   configurations: [
@@ -283,7 +301,11 @@ test('GET /runs/:id/log:按 since 字节游标取增量,帧形状与 bus 一致(
   subprocess.handles[0].emit('hello\r\n')
   subprocess.handles[0].emit('world\r\n')
   // a) 正常关闭的换行:文本与游标同步推进
-  const all = await json(port, `${API}/runs/${encodeURIComponent(id)}/log?since=0`)
+  const all = await waitForLog(
+    port,
+    `${API}/runs/${encodeURIComponent(id)}/log?since=0`,
+    (body) => body.text === 'hello\r\nworld\r\n',
+  )
   assert.equal(all.status, 200)
   // 协议文本保留缓冲原样(CRLF),因此 to-from 与文本字节数严格相等
   assert.equal(all.body.text, 'hello\r\nworld\r\n')
