@@ -3280,11 +3280,13 @@ window.__ModuleLoader__.load({
     }
     function FloatChart({ securityId, current, candles, preClose, error, last, pct, offline }) {
       const pl = costPlOf(current.marks, last)
+      // 录了数量就报仓位金额: 浮窗是盯盘主界面, 只给每股百分比看不出实际盈亏
+      const motive = pl?.amount != null && current.quantity ? pl.amount * current.quantity : null
       return h(React.Fragment, null,
         h('div', { className: `ssb-float-quote ssb-number${toneClass(pct)}` },
           h('span', { className: 'ssb-float-price' }, Number.isFinite(last) ? priceTextOf(last, current.priceScale) : '—'),
           h('span', { className: 'ssb-float-pct' }, pct == null ? '—' : `${signed(pct.toFixed(2))}%`),
-          pl ? h('span', { className: `ssb-float-pl ssb-number${toneClass(pl.pct) || ' ssb-muted'}`, title: `成本 ${priceTextOf(pl.base, current.priceScale)} · ${plUnitOf(current.instrument === 'crypto')} ${plAmountOf(pl, current.priceScale)}` }, `盈亏 ${plTextOf(pl)}`) : null),
+          pl ? h('span', { className: `ssb-float-pl ssb-number${toneClass(pl.pct) || ' ssb-muted'}`, title: `成本 ${priceTextOf(pl.base, current.priceScale)} · ${plUnitOf(current.instrument === 'crypto')} ${plAmountOf(pl, current.priceScale)}${current.quantity ? ` × ${current.quantity}` : ''}` }, motive == null ? `盈亏 ${plTextOf(pl)}` : `仓位 ${motive > 0 ? '+' : ''}${formatAmount(motive, { zeroIsMissing: false })}（${plTextOf(pl)}）`) : null),
         !error || candles?.length ? h('div', { className: `ssb-float-chart${toneClass(pct)}` }, h(Sparkline, { key: securityId, candles, preClose, marks: current.marks, scale: current.priceScale })) : null,
         error ? h('p', { className: 'ssb-float-error', role: 'status' }, error) : null,
         offline ? h('p', { className: 'ssb-float-offline' }, offlineText(offline)) : null,

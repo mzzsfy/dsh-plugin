@@ -10,6 +10,7 @@ const React = {
   Fragment: 'Fragment',
   useState: value => [typeof value === 'function' ? value() : value, () => {}],
   useEffect() {}, useLayoutEffect() {}, useRef: value => ({ current: value }), useMemo: fn => fn(), useCallback: fn => fn(),
+  useSyncExternalStore: (subscribe, get) => get(),
   createContext: () => ({ Provider: 'Provider', Consumer: 'Consumer' }),
 }
 
@@ -74,3 +75,14 @@ test('DP04 列表头条按数量报持仓, 不再用等权均值', async () => {
   assert.doesNotMatch(text, /等权/, '等权均值已废弃')
   assert.match(text, /持仓/, '有持仓汇总')
 })
+
+test('DP05 悬浮窗录了数量就报仓位金额', async () => {
+  const { FloatChart } = await load()
+  const withQty = textOf(FloatChart({ securityId: item.id, current: item, candles: [], preClose: 1590, last: 1600, pct: 0.63 }))
+  assert.match(withQty, /仓位 \+1万/, '(1600-1500)*100')
+  // 没录数量时退回每股百分比, 不编造金额
+  const noQty = textOf(FloatChart({ securityId: item.id, current: { ...item, quantity: null }, candles: [], preClose: 1590, last: 1600, pct: 0.63 }))
+  assert.match(noQty, /盈亏 \+6\.67%/, '没数量只报每股百分比')
+  assert.doesNotMatch(noQty, /仓位/)
+})
+
