@@ -100,6 +100,41 @@ window.__ModuleLoader__.load({
       const price = finiteOr(last)
       return Number.isFinite(price) ? { base, amount: price - base, pct: (price - base) / base * 100 } : { base, amount: null, pct: null }
     }
+    // 自选条目 + 报价 → 聚合行: 币种与成本基准的取法与详情页完全一致, 否则列表头与详情会各说各话
+    const positionRowsOf = (w, quotes) => (w?.order || []).map(id => {
+      const item = w.items?.[id]
+      if (!item) return null
+      const last = quotes?.[id]?.quote?.last
+      return { id, currency: item.currency || '', quantity: item.quantity, marks: item.marks, last: last ?? null }
+    }).filter(Boolean)
+    // 账户层汇总: 按数量加权, 跨币种不合并(汇率是另一个数据面), 缺价与没录数量分开计数。
+    // 与宿主 position.mjs 同一口径 —— client 不能引用 host 代码, 所以在这里独立实现并单测
+    function summarizePositionsClient(rows) {
+      const groups = new Map()
+      for (const row of rows || []) {
+        const currency = row?.currency
+        if (typeof currency !== 'string' || !currency) continue
+        // 没录数量的自选不构成持仓, 但要计数, 界面才能说清"还有几只没算进来"
+        const hasQuantity = Number.isFinite(row.quantity) && row.quantity > 0
+        const group = groups.get(currency) || { cost: 0, marketValue: 0, counted: 0, missingPrice: 0, noQuantity: 0, missingIds: [] }
+        groups.set(currency, group)
+        if (!hasQuantity) { group.noQuantity += 1; continue }
+        const base = Number.isFinite(row.cost) ? row.cost : costBaseOf(row.marks)
+        const price = finiteOr(row.last)
+        if (base == null || !Number.isFinite(price)) { group.missingPrice += 1; group.missingIds.push(row.id ?? null); continue }
+        group.cost += base * row.quantity
+        group.marketValue += price * row.quantity
+        group.counted += 1
+      }
+      const byCurrency = {}
+      for (const [currency, group] of groups) {
+        const cost = toCents(group.cost), marketValue = toCents(group.marketValue), profit = toCents(marketValue - cost)
+        byCurrency[currency] = { cost, marketValue, profit, profitPct: cost === 0 ? null : profit / cost, counted: group.counted, missingPrice: group.missingPrice, noQuantity: group.noQuantity, missingIds: group.missingIds }
+      }
+      return { byCurrency }
+    }
+    // 金额按分位收口: 三位小数成本乘数量后累积成 1e-13 量级, 相加会让总计与明细对不上
+    const toCents = value => Math.round(value * 100) / 100
     // 缺现价时不给 0: 占位符而不是「+0.00%」, 否则停牌会被读成持平
     const plTextOf = pl => pl?.pct == null ? '—' : `${signed(pl.pct.toFixed(2))}%`
     const plAmountOf = (pl, scale) => pl?.amount == null ? '—' : signed(changeTextOf(pl.amount, scale))
@@ -1576,13 +1611,29 @@ window.__ModuleLoader__.load({
       const inTab = new Set(active.ids)
       // tab 顺序取排序后的全量序, 置顶票因此在每个 tab 里都排最前
       const tabOrder = order.filter(id => inTab.has(id))
-      // 组合概览按当前 tab 成员算(不占独立横幅带)。不做涨跌额求和: 各市场币种不同且无仓位数量, 相加没有意义
-      const stats = active.ids.reduce((acc, id) => { const pct = Number(data.quotes[id]?.quote?.changePct); if (Number.isNaN(pct)) return acc; acc.up += pct > 0; acc.down += pct < 0; const item = w.items[id], last = Number(data.quotes[id]?.quote?.last), costBase = costBaseOf(item.marks); if (costBase != null && last) { acc.held += 1; acc.pl += (last - costBase) / costBase * 100 } return acc }, { up: 0, down: 0, held: 0, pl: 0 })
-      // 持仓合计为等权均值(无仓位数量数据, 百分比求和会随只数放大; 均值是最不坏近似)
-      const heldText = stats.held ? ` · 持仓盈亏 ${signed(Number((stats.pl / stats.held).toFixed(1)))}%（等权）` : ''
+      // 组合概览按当前 tab 成员算(不占独立横幅带)。不做涨跌额求和: 各市场币种不同, 相加没有意义
+      const stats = active.ids.reduce((acc, id) => { const pct = Number(data.quotes[id]?.quote?.changePct); if (Number.isNaN(pct)) return acc; acc.up += pct > 0; acc.down += pct < 0; return acc }, { up: 0, down: 0 })
+      // 账户层汇总按当前 tab 的成员算: 币种由条目自带, 跨币种不合并, 各自成一个账户
+      const heldRows = positionRowsOf({ order: active.ids, items: w.items }, data.quotes)
+      const heldSummary = summarizePositionsClient(heldRows).byCurrency
+      const heldCurrencies = Object.entries(heldSummary).filter(([, s]) => s.counted > 0)
+      // 多个币种时各账户分开报, 不做汇率换算: 合计一个数只会误导。
+      // 各账户币种不同, 只给符号不给单位, 避免"¥100 / HK$100"混读成同一个数
+      const heldText = heldCurrencies.length
+        ? ` · 持仓 ${heldCurrencies.map(([, s]) => `${s.profit > 0 ? '+' : ''}${formatAmount(s.profit, { zeroIsMissing: false })}${s.profitPct == null ? '' : `（${signed(Number((s.profitPct * 100).toFixed(2)))}%）`}`).join(' / ')}`
+        : ''
+      // 只录了成本没录数量时仍要报盈亏: 这时按每股百分比取等权均值(原口径),
+      // 因为数量缺失时求和会随只数放大, 均值是唯一不撒谎的口径
+      const barePl = active.ids.reduce((acc, id) => { const row = heldRows.find(r => r.id === id); if (!row || (Number.isFinite(row.quantity) && row.quantity > 0)) return acc; const pl = costPlOf(row.marks, row.last); if (pl?.pct == null) return acc; acc.n += 1; acc.sum += pl.pct; return acc }, { n: 0, sum: 0 })
+      const bareText = barePl.n ? ` · 持仓盈亏 ${signed(Number((barePl.sum / barePl.n).toFixed(1)))}%（未录数量）` : ''
+      // 缺价与没录数量是两件事: 前者要告警, 后者只是用户没填。两者都由聚合分别计数
+      const missingPrice = Object.values(heldSummary).reduce((sum, s) => sum + s.missingPrice, 0)
+      const noQuantity = Object.values(heldSummary).reduce((sum, s) => sum + s.noQuantity, 0)
+      // 未录数量的只数已由 bareText 的括注说明, 这里不再重复
+      const missingText = `${missingPrice ? ` · ${missingPrice} 只缺价` : ''}`
       // 只数已由分组 tab 自带, 概览只留涨跌与更新时间: 一行淡色小字挂在 tab 条右侧
       const freshness = freshnessText(data.quotes)
-      const metaText = `${stats.up} 涨 ${stats.down} 跌${heldText}${freshness ? ` · ${freshness}` : ''}`
+      const metaText = `${stats.up} 涨 ${stats.down} 跌${heldText}${bareText}${missingText}${freshness ? ` · ${freshness}` : ''}`
       const isTagTab = active.key.startsWith(TAG_PREFIX)
       // 重命名草稿绑定的是标签名: 切换 tab 后残留的草稿不再渲染
       const renameDraft = isTagTab && view.tagRename?.from === active.label ? view.tagRename : null
@@ -2530,6 +2581,27 @@ window.__ModuleLoader__.load({
       const costBase = costBaseOf(marks)
       const lastN = Number(q?.last)
       const costPl = costPlOf(marks, q?.last)
+      // 持仓数量: 空表示未录入(不构成持仓), 0 是显式清零。两者在协议上都落 null, 但输入框要区分"没填"与"清了"
+      const quantity = item.quantity ?? null
+      const quantityText = quantity == null ? '未录入' : `${quantity} 股`
+      const quantityError = view.quantityError
+      // 有数量才算得出金额: 没数量时只显示每股涨跌, 不编造总盈亏
+      const positionPl = quantity != null && costPl?.amount != null ? costPl.amount * quantity : null
+      const quantityForm = inWatchlist ? h('form', { className: 'ssb-inline-form', onSubmit: e => {
+        e.preventDefault()
+        const raw = String(view.quantityDraft ?? '').trim()
+        // 空串是"没填", 不能当成清零把已有仓位抹掉
+        if (!raw) { runtime.updateView({ quantityError: '请输入数量，清零请填 0' }); return }
+        if (!/^\d+$/.test(raw)) { runtime.updateView({ quantityError: '数量需为非负整数' }); return }
+        runtime.mutate('quantity', { securities: item.id, quantity: Number(raw) })
+          .then(() => runtime.updateView({ quantityDraft: null, quantityError: '' }))
+          .catch(e => runtime.updateView({ quantityError: e?.message || '数量保存失败' }))
+      } },
+        h('label', { className: 'ssb-inline-field' },
+          h('span', { className: 'ssb-field-label' }, '持仓数量'),
+          h('input', { className: 'ssb-input ssb-input-num', value: view.quantityDraft ?? '', inputMode: 'numeric', onChange: e => runtime.updateView({ quantityDraft: e.target.value, quantityError: '' }), placeholder: quantityText })),
+        h('button', { type: 'submit', className: 'ssb-button ssb-primary', disabled: state.busy.write }, '保存数量'),
+        quantityError ? h('small', { className: 'ssb-form-error', role: 'alert' }, quantityError) : null) : null
       // 增删都是整组替换: 协议面只有一个操作, 也不会出现半更新的中间态
       // 标记类型是成组分类切换, 用分段控件而不是两个按钮: 选中态不再靠"黑底按钮"承担
       const markKind = view.markDraft?.kind === 'target' ? 'target' : 'cost'
@@ -2588,7 +2660,8 @@ window.__ModuleLoader__.load({
           h('button', { type: 'submit', className: 'ssb-button', disabled: state.busy.write }, '添加标签'),
           view.tagError ? h('small', { className: 'ssb-form-error', role: 'alert' }, view.tagError) : null)) : null
       // 缺行情时整个成本块不显示: 只给成本价而盈亏是「—」, 等于只说一半
-      const costBlock = costPl?.amount == null ? null : h('div', { className: `ssb-number${toneClass(costPl.pct)}` }, h('span', null, `持仓盈亏 ${signed(Number(changeTextOf(costPl.amount)))} · ${signed(Number(costPl.pct.toFixed(1)))}%`), h('span', { className: 'ssb-muted ssb-small' }, `成本价 ${priceTextOf(costBase, item.priceScale)}`))
+      // 录了数量就报仓位金额, 没录就只报每股价差: 同一个位置混着两种口径会让人误读成总盈亏
+      const costBlock = costPl?.amount == null ? null : h('div', { className: `ssb-number${toneClass(costPl.pct)}` }, h('span', null, positionPl == null ? `持仓盈亏 ${signed(Number(changeTextOf(costPl.amount)))} · ${signed(Number(costPl.pct.toFixed(1)))}%` : `仓位盈亏 ${positionPl > 0 ? '+' : ''}${formatAmount(positionPl, { zeroIsMissing: false })} · ${signed(Number(costPl.pct.toFixed(1)))}%`), h('span', { className: 'ssb-muted ssb-small' }, `成本价 ${priceTextOf(costBase, item.priceScale)}`))
       // 自选设置: 低频管理动作收进区块头部, 表单按「价格标记 / 分组与别名」两栏并排,
       // 不再让四段表单各自占一列、按钮各自落一行
       const watchActions = inWatchlist ? h(React.Fragment, null,
@@ -2598,12 +2671,18 @@ window.__ModuleLoader__.load({
             h(Button, { disabled: state.busy.write, onClick: quiet(() => runtime.mutate('pin', { securityId: item.id, pinned: !item.pinned })) }, item.pinned ? '取消置顶' : '置顶'),
             h(Button, { danger: true, disabled: state.busy.write, onClick: () => runtime.updateView({ overlay: 'confirmRemove' }) }, '移出自选'))),
         h('div', { className: 'ssb-forms-body' },
-          h('section', { className: 'ssb-form-block' },
+          h('section', { className: 'ssb-form-block ssb-block-position' },
+            h('h4', null, '持仓'),
+            quantityForm,
+            positionPl == null
+              ? h('p', { className: 'ssb-form-hint' }, quantity == null ? '录入数量后，这里按成本价与现价算出仓位盈亏。' : '该只暂无现价或成本，暂算不出仓位盈亏。')
+              : h('p', { className: 'ssb-po-summary' }, `${quantityText} · 仓位盈亏 ${positionPl > 0 ? '+' : ''}${formatAmount(positionPl, { zeroIsMissing: false })}（${plTextOf(costPl)}）`)),
+          h('section', { className: 'ssb-form-block ssb-block-marks' },
             h('h4', null, '价格标记'),
             markForm,
             markList,
             h('p', { className: 'ssb-form-hint' }, '多笔成本取最低价作为成本，盈亏按它算；每条成本单独显示与现价的百分比，卖价收益也按成本算。')),
-          h('section', { className: 'ssb-form-block' },
+          h('section', { className: 'ssb-form-block ssb-block-tags' },
             h('h4', null, '分组标签与别名'),
             tagForm,
             h('form', { className: 'ssb-inline-form', onSubmit: e => { e.preventDefault(); quiet(() => runtime.mutate('alias', { securityId: item.id, alias: view.alias }))() } },
@@ -4185,7 +4264,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, SettingsView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

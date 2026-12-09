@@ -1110,11 +1110,12 @@ test('标记保存失败时保留草稿并在原处报错', async () => {
     await page.route(`${base}watchlist`, handler => handler.fulfill({ status: 500, json: { ok: false, error: { code: 'STORAGE_WRITE_FAILED', message: '写入失败' } } }))
     await page.reload()
     await page.locator('.ssb-row').first().click()
-    const form = page.locator('.ssb-overlay .ssb-inline-form').first()
+    // 详情有多个表单块, 按区块定位而不是按出现顺序取首个: 顺序会随界面增删而变
+    const form = page.locator('.ssb-overlay .ssb-block-marks .ssb-inline-form')
     await form.locator('.ssb-input-num').fill('1428')
     await form.getByRole('button', { name: '添加标记' }).click()
     // 就地提示: 顶部横幅在抽屉之下, 用户看不到
-    const markError = page.locator('.ssb-overlay .ssb-form-error').first()
+    const markError = page.locator('.ssb-overlay .ssb-block-marks .ssb-form-error')
     await markError.waitFor({ timeout: 5000 })
     assert.equal(await form.locator('.ssb-input-num').inputValue(), '1428', '失败必须保留草稿')
     assert.match(await markError.innerText(), /写入失败|标记保存失败/)
@@ -1123,7 +1124,7 @@ test('标记保存失败时保留草稿并在原处报错', async () => {
     await page.unroute(`${base}watchlist`)
     await page.route(`${base}watchlist`, handler => handler.fulfill({ json: { ok: true, data: { revision: 2, unchanged: false } } }))
     await form.getByRole('button', { name: '添加标记' }).click()
-    await page.waitForFunction(() => document.querySelector('.ssb-overlay .ssb-inline-form .ssb-input-num')?.value === '', null, { timeout: 5000 })
+    await page.waitForFunction(() => document.querySelector('.ssb-overlay .ssb-block-marks .ssb-input-num')?.value === '', null, { timeout: 5000 })
     assert.equal(await page.locator('.ssb-overlay .ssb-form-error').count(), 0, '成功后错误提示必须消失')
     // 抽屉里的图表要宿主内置组件, 夹具没有: 只断言与标记无关的异常为零
     assert.deepEqual(errors.filter(message => !/Unexpected token|图表/.test(message)), [])
