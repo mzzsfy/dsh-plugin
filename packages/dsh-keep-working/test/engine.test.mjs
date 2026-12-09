@@ -82,7 +82,7 @@ function createFakeTimers(clock) {
   }
 }
 
-function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable, injectFault, resolveAgent, journal, journalState } = {}) {
+function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable, injectFault, resolveAgent, journal, journalState, childAwaiting } = {}) {
   let time = START_TIME
   const events = []
   const sent = []
@@ -148,6 +148,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
       return { id: `auto-${++messages}`, ...options }
     },
     probe,
+    childAwaiting,
     journal,
     journalState,
   })

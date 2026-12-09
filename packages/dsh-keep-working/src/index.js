@@ -355,7 +355,7 @@ export async function apply(ctx, config) {
       if (ctx.fiber?.state !== FIBER_STATE_ACTIVE) return
       try {
         activeConfig = resolveConfig(config, readSettings(ctx))
-        engine.updateConfig(activeConfig)
+        engine.updateConfig(resolveConfig(config, readSettings(ctx)))
         refreshScan(activeConfig)
       } catch (error) {
         // 渲染期异常不能冒成未捕获异常拖垮宿主,保留告警并停下自动恢复

@@ -1143,10 +1143,10 @@ test('预检拒绝落下的 blocked 目标重新武装,不再补消息', async (
     scanDirectory: () => undefined,
   })
   assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 2 } }])
-  assert.equal(h.sent.length, 0, '交回 driver 后不得再补消息')
+  assert.equal(h.sent.length, 1, '补消息之外仍要交回 driver')
 })
 
-test('非预检拒绝的 blocked 目标不接管', async () => {
+test('非预检拒绝的 blocked 目标:目标还要做,交回目标驱动并补消息', async () => {
   const resumedGoals = []
   const goals = {
     get: () => ({ id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input', message: '缺凭据' } }),
@@ -1160,8 +1160,8 @@ test('非预检拒绝的 blocked 目标不接管', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.deepEqual(resumedGoals, [])
-  assert.equal(h.sent.length, 0, '非预检阻塞是目标终态，应等人工处理')
+  assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 2 } }])
+  assert.equal(h.sent.length, 1, '目标接回之外还要补一条消息点火')
 })
 
 test('goal 失活时重新武装', async () => {
@@ -1929,14 +1929,20 @@ test('宿主普通会话控制器可用时，不向插件 fiber 申请 agent own
   assert.equal(h.sent.length, 1)
 })
 
-for (const view of [{ phase: 'paused' }, { phase: 'active', activation: 'armed' }]) {
-  test(`冷扫不抢已有归属的目标: ${view.phase}`, async () => {
+// 有目标的会话不看结案标记:尾巴被中断,目标还是 active 就必须恢复;暂停是人的决定。
+// 旧口径的"已武装就不抢"作废——重启后目标一律 disarmed,重启扫描从不补消息给目标会话。
+for (const [view, expected] of [
+  [{ phase: 'active', activation: 'armed' }, 'resume'],
+  [{ phase: 'paused', activation: 'disarmed' }, 'skip'],
+]) {
+  test(`有目标的中断尾巴:面 ${view.phase} 时${expected === 'resume' ? '恢复' : '不恢复'}`, async () => {
     const h = createHarness({ records: [record('s1', danglingTail)], goals: { get: () => view } })
     await scanStoredSessions({
       ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now: () => NOW, scanDirectory: () => undefined,
     })
-    assert.deepEqual(h.sent, [])
+    if (expected === 'resume') assert.equal(h.sent.length, 1)
+    else assert.deepEqual(h.sent, [])
   })
 }
 
