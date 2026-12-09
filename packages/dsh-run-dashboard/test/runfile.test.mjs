@@ -43,7 +43,7 @@ function fakeSubprocess() {
   }
 }
 
-async function boot(t, { configs, registryOptions } = {}) {
+async function boot(t, { configs, registryOptions, platform = 'win32' } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'rd-runfile-'))
   t.after(() => rm(workspace, { recursive: true, force: true }))
   if (configs !== undefined) {
@@ -54,19 +54,21 @@ async function boot(t, { configs, registryOptions } = {}) {
   const subprocess = fakeSubprocess()
   const webServer = new FakeWebServer()
   const ctx = makeCtx(webServer, { services: { subprocess } })
-  const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, ...registryOptions })
+  // 平台必须由测试构造:shell 选择与 .bat 载体都由 runner → buildLaunch 按它决定,
+  // 漏传会回落到宿主 process.platform,同一份用例在 Linux CI 上变成 /bin/bash -c
+  const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, platform, ...registryOptions })
   const router = createRouter({
     ctx,
     registry,
     runtimes: null,
     dataDir: join(workspace, 'data'),
-    platform: 'win32',
+    platform,
     workspace,
     configs: {
-      load: () => loadConfigs(workspace, { platform: 'win32' }),
-      save: (document) => saveConfigs(workspace, document, { platform: 'win32' }),
+      load: () => loadConfigs(workspace, { platform }),
+      save: (document) => saveConfigs(workspace, document, { platform }),
       capabilities: () => ({ subprocessService: true, spawnTerminal: true }),
-      defaultShell: () => 'cmd.exe',
+      defaultShell: () => (platform === 'win32' ? 'cmd.exe' : '/bin/sh'),
     },
     logger: quiet,
   })
@@ -121,6 +123,18 @@ test('POST /runs/file:python 走 python 命令,go 走 shellCommand(.bat 载体)'
   assert.equal(other.subprocess.handles.length, 1)
   // 整串命令落 .bat:argv 里只有脚本路径,命令文本不进任何 argv 元素
   assert.ok(other.subprocess.handles[0].argv.some((item) => String(item).toLowerCase().endsWith('.bat')), argvText(other.subprocess.handles[0]))
+})
+
+// 同一份用例在 posix 下必须得到确定结论:整串命令走 -c,不产生 .bat 载体。
+// 平台由构造给出,因此这条在 Windows 与 Linux 上都跑,而不是靠宿主碰巧。
+test('POST /runs/file:posix 下整串命令走 -c,不产生 .bat 载体', async (t) => {
+  const { port, subprocess, write } = await boot(t, { platform: 'linux' })
+  const go = await runFile(port, await write('main.go', 'package main\n'))
+  assert.equal(go.status, 201)
+  const argv = subprocess.handles[0].argv
+  assert.ok(!argv.some((item) => String(item).toLowerCase().endsWith('.bat')), `posix 不该有 .bat 载体: ${argvText(subprocess.handles[0])}`)
+  assert.ok(argv.includes('-c'), `posix 整串命令走 -c: ${argvText(subprocess.handles[0])}`)
+  assert.ok(!argv.includes('/d') && !argv.includes('/s') && !argv.includes('/c'), `posix 不该出现 cmd 开关: ${argvText(subprocess.handles[0])}`)
 })
 
 test('POST /runs/file:java 用工程 build.outputs 作类路径,mainClass 推导进命令', async (t) => {

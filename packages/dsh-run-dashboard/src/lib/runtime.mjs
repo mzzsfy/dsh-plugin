@@ -171,9 +171,11 @@ export function probeVersion(binary, spec, {
   })
 }
 
-const exists = async (path) => {
+// 存在性判定按"注入的平台"而不是宿主文件系统的执行位语义:
+// 探测目标是 win32 的 .exe 时,宿主的 X_OK 只会去看 Linux 的执行位,那是另一套判据
+const exists = async (path, platform) => {
   try {
-    await access(path, fsConstants.X_OK)
+    await access(path, platform === 'win32' ? fsConstants.F_OK : fsConstants.F_OK | fsConstants.X_OK)
     return true
   } catch {
     return false
@@ -236,7 +238,7 @@ export async function detectRuntimes({
       if (seen.has(key)) continue
       seen.add(key)
       // 只有真的存在且能自己打印版本号的才算"探测到":文件在但跑不起来(架构不符、缺 DLL)不算
-      if (!(await exists(candidate))) continue
+      if (!(await exists(candidate, platform))) continue
       const probed = await probeVersion(candidate, spec, { platform, timeoutMs, spawnImpl })
       if (!probed.ok) continue
       found.push({ path: candidate, version: probed.version })
@@ -402,7 +404,7 @@ export function createRuntimePool({
       }
       if (!isNonEmptyString(entry.id)) return failure({ code: 'runtime/id', message: 'id 必须是非空字符串' })
       if (!isNonEmptyString(entry.path)) return failure({ code: 'runtime/path', message: 'path 必须是非空字符串' })
-      if (!isAbsolutePath(entry.path)) return failure({ code: 'runtime/path', message: `path 必须是绝对路径: ${entry.path}` })
+      if (!isAbsolutePath(entry.path, platform)) return failure({ code: 'runtime/path', message: `path 必须是绝对路径: ${entry.path}` })
       const loaded = await load()
       if (!loaded.ok) return loaded
       const entries = loaded.value[kind]
@@ -435,7 +437,7 @@ export function createRuntimePool({
         const found = (loaded.value[candidateKind] ?? []).find((entry) => entry.id === id)
         if (found !== undefined) {
           // 登记过但文件已不存在:明确报错,不退回 PATH 上同名程序
-          if (!(await exists(found.path))) {
+          if (!(await exists(found.path, platform))) {
             return failure({
               code: 'runtime/missing',
               message: `运行库 ${id} 的路径不存在: ${found.path}`,

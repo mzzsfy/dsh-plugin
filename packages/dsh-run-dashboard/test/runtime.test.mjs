@@ -1,6 +1,6 @@
 // 运行库池:探测、手工登记、按 id 解析、缺失报错不回落 PATH、池文件重定向。
 // 探测一律注入 spawnImpl 桩,不真的去跑 java/dotnet;真实探测只在隔离宿主手工测。
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -44,10 +44,12 @@ const tempRoot = async (t) => {
   return root
 }
 
-// 造一个"存在的可执行文件",只用于过 access(X_OK) 这一关
+// 造一个"存在的可执行文件":posix 宿主上 access(X_OK) 看的是执行位,
+// 只写内容会让按宿主平台探测的用例在 Linux 上判成不存在,这里补上执行位
 const touchExecutable = async (path) => {
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, 'stub', 'utf8')
+  if (process.platform !== 'win32') await chmod(path, 0o755)
   return path
 }
 
@@ -165,12 +167,16 @@ test('envOf:按启动器找工具的方式映射,只有 java/dotnet 带 PATH', (
 })
 
 test('isAbsolutePath:Windows 认盘符与 UNC,posix 认斜杠开头', () => {
-  assert.equal(isAbsolutePath('C:/a/b.exe'), true)
-  assert.equal(isAbsolutePath('C:\\a\\b.exe'), true)
-  assert.equal(isAbsolutePath('\\\\server\\share\\a.exe'), true)
-  assert.equal(isAbsolutePath('a/b.exe'), false)
+  // 平台显式给出: 不传就落到宿主 platform, 同一份断言在 Linux CI 上判的会是另一套语义
+  assert.equal(isAbsolutePath('C:/a/b.exe', 'win32'), true)
+  assert.equal(isAbsolutePath('C:\\a\\b.exe', 'win32'), true)
+  assert.equal(isAbsolutePath('\\\\server\\share\\a.exe', 'win32'), true)
+  assert.equal(isAbsolutePath('a/b.exe', 'win32'), false)
   assert.equal(isAbsolutePath('/usr/bin/node', 'linux'), true)
   assert.equal(isAbsolutePath('usr/bin/node', 'linux'), false)
+  // 同一路径在两个平台上的结论必须相反, 否则"按平台解析"就是空话
+  assert.equal(isAbsolutePath('/usr/bin/node', 'win32'), false)
+  assert.equal(isAbsolutePath('C:/a/b.exe', 'linux'), false)
 })
 
 test('登记:类型/id/path 校验,同一类型内 id 唯一', async (t) => {

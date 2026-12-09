@@ -47,7 +47,7 @@ function fakeSubprocess() {
   }
 }
 
-async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions } = {}) {
+async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions, platform = 'win32' } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'rd-routes-'))
   t.after(() => rm(workspace, { recursive: true, force: true }))
   if (configs !== undefined) {
@@ -59,23 +59,25 @@ async function boot(t, { connection, configs, runtimeFile, runtimeEntries, regis
   const services = { subprocess }
   const webServer = new FakeWebServer()
   const ctx = makeCtx(webServer, { services, connection })
-  const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, ...registryOptions })
+  // 平台必须由测试构造:注册表经 runner → buildLaunch 一路用这个值决定 shell 与 .bat 载体,
+  // 漏传就会回落到宿主的 process.platform,同一份用例在 Linux CI 上换成 /bin/bash
+  const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, platform, ...registryOptions })
   // 运行库池必须重定向到临时目录,不碰生产 ~/.dsh/run/runtimes.json
   const file = runtimeFile ?? join(workspace, 'runtimes.json')
   if (runtimeEntries !== undefined) await writeFile(file, JSON.stringify(runtimeEntries), 'utf8')
-  const runtimes = createRuntimePool({ file, env: {}, platform: 'win32', logger: quiet })
+  const runtimes = createRuntimePool({ file, env: {}, platform, logger: quiet })
   const router = createRouter({
     ctx,
     registry,
     runtimes,
     dataDir: join(workspace, 'data'),
-    platform: 'win32',
+    platform,
     workspace,
     configs: {
-      load: async () => (await import('../src/lib/config.mjs')).loadConfigs(workspace, { platform: 'win32' }),
-      save: async (document) => (await import('../src/lib/config.mjs')).saveConfigs(workspace, document, { platform: 'win32' }),
+      load: async () => (await import('../src/lib/config.mjs')).loadConfigs(workspace, { platform }),
+      save: async (document) => (await import('../src/lib/config.mjs')).saveConfigs(workspace, document, { platform }),
       capabilities: () => ({ subprocessService: true, spawnTerminal: true }),
-      defaultShell: () => 'cmd.exe',
+      defaultShell: () => (platform === 'win32' ? 'cmd.exe' : '/bin/sh'),
     },
     logger: quiet,
   })
@@ -172,10 +174,32 @@ test('POST /runs:configId 缺失 / 不存在 / 命令构造失败都回结构化
   assert.equal(unknown.status, 404)
   assert.equal(unknown.body.error.code, 'config/not-found')
 
-  // 含 % 的参数在 cmd 结构化路径下被拒绝,错误透传但不抛异常
+  // 含 % 的参数在 cmd 结构化路径下被拒绝,错误透传但不抛异常。
+  // 这条夹具是 cmd 语义专属:posix 侧同一个 % 不是非法输入,对应断言在同名的 posix 用例里
   const bad = await postJson(port, `${API}/runs`, { configId: 'bad' })
   assert.equal(bad.status, 400)
   assert.match(bad.body.error.message, /shellCommand/)
+})
+
+// 平台由构造给出而非宿主碰巧:同一个含 % 的参数在 posix 下不是非法输入,
+// 必须正常启动。win32 那侧的拒绝语义在同一份文件里由注入 platform 的用例固定。
+test('POST /runs:posix 下含 % 的参数照常启动(该拒绝只属于 cmd 语义)', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS, platform: 'linux' })
+  const started = await postJson(port, `${API}/runs`, { configId: 'bad' })
+  assert.equal(started.status, 201)
+  assert.equal(subprocess.handles.length, 1)
+  const argv = subprocess.handles[0].argv
+  assert.ok(!argv.some((item) => String(item).toLowerCase().endsWith('.bat')), `posix 不该有 .bat 载体: ${argv.join(' ')}`)
+  assert.ok(argv.includes('-c'), `posix 整串命令走 -c: ${argv.join(' ')}`)
+})
+
+test('POST /runs:posix 下结构化命令走 /bin/sh -c,不进 .bat 载体', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS, platform: 'linux' })
+  const started = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  assert.equal(started.status, 201)
+  const argv = subprocess.handles[0].argv
+  assert.notEqual(argv[0], 'cmd.exe', `posix 不该用 cmd.exe: ${argv[0]}`)
+  assert.ok(argv.includes('-c'), `posix 走 -c: ${argv.join(' ')}`)
 })
 
 test('POST /runs:cwd 不存在时明确拒绝,不把坏路径交给 PTY', async (t) => {
@@ -291,7 +315,9 @@ test('GET /runtimes:池文件缺失时回空池;POST 登记后按 id 可解析',
   assert.equal(empty.body.exists, false)
   assert.deepEqual(empty.body.pool, { node: [], java: [], python: [], dotnet: [] })
 
-  const nodePath = process.execPath
+  // 路由按 boot 注入的 win32 解析绝对路径, 所以这里给 win32 形状的路径;
+  // 用 process.execPath 会在 Linux CI 上判成非绝对路径
+  const nodePath = 'C:/Program Files/nodejs/node.exe'
   const created = await postJson(port, `${API}/runtimes`, { kind: 'node', id: 'node-dev', label: 'dev node', path: nodePath })
   assert.equal(created.status, 201)
   assert.equal(created.body.runtime.id, 'node-dev')
