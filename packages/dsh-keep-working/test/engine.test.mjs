@@ -185,6 +185,10 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
 
 const textOf = (message) => message.content.map((block) => block.text).join('')
 
+// 队列唤醒的文案不承载指令:它只把队列带起来,要做什么由队列里的消息自己说明
+const isWake = (message) => /^\[keepWork\] 唤醒/.test(textOf(message)) &&
+  message.source.kind.startsWith('keep-working:')
+
 async function drainRecovery(h, limit = 25) {
   for (let index = 0; index < limit && h.timers.count() > 0; index += 1) {
     h.advanceTo(h.timers.nextAt())
@@ -382,7 +386,7 @@ for (const boundary of ['新回合', '排队输入']) {
     await drainRecovery(h)
     assert.equal(injected, true)
     assert.deepEqual(h.sent, [])
-    assert.deepEqual(h.steered.map(textOf), boundary === '排队输入' ? ['继续'] : [])
+    assert.deepEqual(h.steered.map(isWake), boundary === '排队输入' ? [true] : [])
   })
 }
 
@@ -520,7 +524,7 @@ test('发送前发现真人输入滞留时改用 steer 唤醒', async () => {
   await h.emit(queueAppend(1, 'next-turn', '真人插话'))
   await drainRecovery(h)
   assert.deepEqual(h.sent, [])
-  assert.deepEqual(h.steered.map(textOf), ['继续'])
+  assert.deepEqual(h.steered.map(isWake), [true])
 })
 
 for (const [label, newer] of [
@@ -1689,7 +1693,7 @@ test('S19 空回合开关关闭但有有效写入:仍要求 present', async () =
 
 // 排队输入面:失败类终态不唤醒 durable inbox,队列里排着的是人的指令,必须插队跑掉
 
-test('E-Q1 报错回合有排队输入:插队唤醒「继续」,不发错误文案', async () => {
+test('E-Q1 报错回合有排队输入:插队唤醒,不发错误文案也不追加指令', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1698,7 +1702,7 @@ test('E-Q1 报错回合有排队输入:插队唤醒「继续」,不发错误文�
   h.timers.flush()
   assert.equal(h.sent.length, 0, '有排队输入时不得先发错误文案')
   assert.equal(h.steered.length, 1, '排队输入必须插队唤醒,不能追加到队尾')
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true, '唤醒不携带指令,由队列内容承载要做什么')
 })
 
 test('E-Q1b blocked 回合的真人队列优先于目标接回', async () => {
@@ -1713,7 +1717,7 @@ test('E-Q1b blocked 回合的真人队列优先于目标接回', async () => {
   await h.emit(turnEnd(3, TURN, { kind: 'blocked' }))
   h.timers.flush()
   assert.deepEqual(resumed, [])
-  assert.deepEqual(h.steered.map(textOf), ['继续'])
+  assert.deepEqual(h.steered.map(isWake), [true])
 })
 
 test('E-Q2 连续上限用尽后排队输入仍插队唤醒', async () => {
@@ -1733,7 +1737,7 @@ test('E-Q2 连续上限用尽后排队输入仍插队唤醒', async () => {
   h.timers.flush()
   assert.equal(h.sent.length, 1, '封顶只封自动恢复')
   assert.equal(h.steered.length, 1, '人的排队指令不能被连续上限锁死在队列里')
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true)
 })
 
 test('E-Q3 next-step 只有运行时上下文:不算排队,仍发错误文案', async () => {
@@ -1748,7 +1752,7 @@ test('E-Q3 next-step 只有运行时上下文:不算排队,仍发错误文案', 
   assert.match(textOf(h.sent[0]), /^继续。/)
 })
 
-test('E-Q4 中断回合有排队输入:插队「继续」而不是中断文案', async () => {
+test('E-Q4 中断回合有排队输入:插队唤醒而不是中断文案', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1757,7 +1761,7 @@ test('E-Q4 中断回合有排队输入:插队「继续」而不是中断文案',
   h.timers.flush()
   assert.equal(h.sent.length, 0)
   assert.equal(h.steered.length, 1)
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true)
 })
 
 test('E-Q5 用户主动取消但队列里还有人的指令:不唤醒,队列留给用户', async () => {
@@ -1792,7 +1796,7 @@ test('E-Q5c 宿主级取消且队列有人的指令:插队唤醒', async () => {
     h.timers.flush()
     assert.equal(h.sent.length, 0, `${kind} 走排队唤醒,不发原因文案`)
     assert.equal(h.steered.length, 1, `${kind} 取消后队列必须有人 claim`)
-    assert.equal(textOf(h.steered[0]), '继续')
+    assert.equal(isWake(h.steered[0]), true)
   }
 })
 
@@ -1828,7 +1832,29 @@ test('E-Q7 结案标记存在但队列里有真人指令:标记不能让队列�
   await h.emit(turnEnd(4, TURN, { kind: 'error', error: { code: 'UNKNOWN', message: 'socket hang up' } }))
   h.timers.flush()
   assert.equal(h.steered.length, 1, '队列里排着人的指令,结案标记也不能替代唤醒')
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true)
+})
+
+test('E-Q8 队列里只剩本插件挂起的唤醒:不空唤醒,补一条真正的恢复文案', async () => {
+  // 重启时没有宿主,冷扫只能先把「继续」落进 durable inbox;下一代接管时应把它换成按尾态的文案
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn',
+    start: 0,
+    inserted: [{
+      id: 'q-wake',
+      role: 'user',
+      source: { kind: 'keep-working:wake' },
+      content: [{ type: 'text', text: '[keepWork] 唤醒:队列里已有待处理的用户消息' }],
+    }],
+  }))
+  await h.emit(turnEnd(3, TURN, { kind: 'error', error: { code: 'UNKNOWN', message: 'socket hang up' } }))
+  h.timers.flush()
+  assert.equal(h.steered.length, 0, '队列里没有别人的内容,再插空唤醒等于自己叫醒自己')
+  assert.equal(h.sent.length, 1)
+  assert.match(textOf(h.sent[0]), /^继续。/)
 })
 
 test('S14b 系统发起的回合写了文件却没交付:仍要提醒', async () => {

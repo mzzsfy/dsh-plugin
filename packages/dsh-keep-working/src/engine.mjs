@@ -16,7 +16,7 @@ import { isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
 import { REJECTED_BLOCK_CODE, rearmGoal } from './goal.mjs'
-import { pendingInbox, QUEUED_RESUME_TEXT } from './inbox.mjs'
+import { pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { resumeText, tailVerdict } from './scan.mjs'
 import { randomUUID } from 'node:crypto'
@@ -313,15 +313,15 @@ export function createEngine({
   }
 
   /**
-   * 排队输入优先于一切恢复护栏。
+   * 队列优先于一切恢复护栏。
    *
    * 失败类终态(报错、截断、中断、宿主拒绝)不唤醒 durable inbox,里面排着的是
-   * 人的指令:被连续上限、错误分类或结案标记挡住就永远躺在队列里。这类回合改成
-   * 插队唤醒,文案只写「继续」;正常结案与用户主动取消仍按原判定。
+   * 人的指令:被连续上限、错误分类或结案标记挡住就永远躺在队列里。队列里有人的
+   * 内容时它自己就是下一步要执行的事,只插一句空唤醒把它带起来,不再追加恢复文案。
    */
-  function decide(event, state, events) {
-    const reason = event.data?.reason ?? {}
-    const decision = decideByReason(event, state, events)
+  function recoveryTail(event, state, events) {
+    const reason = event?.data?.reason ?? {}
+    const decision = event === undefined ? undefined : decideByReason(event, state, events)
     // 正常结束由宿主自己消费队列,再补一条就是重复回合
     if (reason.kind === 'completed') return decision
     const recoverable =
@@ -329,12 +329,12 @@ export function createEngine({
       // 只有宿主级取消(重启、账号态失效)才算中断;用户点停止保留队列等自己处理
       isHostCancel(reason)
     if (!recoverable) return decision
-    if (pendingInbox(events).count === 0) return decision
-    return {
-      reason: 'queued',
-      text: QUEUED_RESUME_TEXT,
-      queued: true,
+    const inbox = pendingInbox(events)
+    if (inbox.content > 0) {
+      // 队列里排着人的指令,结案标记也不能让队列躺着
+      return { reason: 'queued', text: QUEUE_WAKE_TEXT, queued: true, wakeOnly: true }
     }
+    return decision
   }
 
   /**
@@ -378,10 +378,12 @@ export function createEngine({
   }
 
   function latestDecision(event, state, events) {
-    if (!state.recovery?.cold) return decide(event, state, events)
+    if (!state.recovery?.cold) return recoveryTail(event, state, events)
     const verdict = tailVerdict(events, now(), config, undefined, false)
     if (!verdict.startsWith('resume:')) return undefined
-    return { reason: verdict, queued: verdict === 'resume:queued', text: resumeText(config, verdict) }
+    // 队列里还有别人的内容:只唤醒,不再追加恢复文案
+    if (verdict === 'resume:queued' && pendingInbox(events).content > 0) return undefined
+    return { reason: verdict, text: resumeText(config, verdict), queued: verdict === 'resume:queued' }
   }
 
   function fire(session, state, decision, attempt = 0) {
@@ -412,12 +414,17 @@ export function createEngine({
 
     function deliver(agent, latest, cursor) {
       if (!canSubmit(agent, cursor)) return
-      const goal = latest && !latest.queued ? ctx.get('goals')?.get(agent) : undefined
+      const goal = latest && latest.queued !== true ? ctx.get('goals')?.get(agent) : undefined
       if (latest === undefined || latest.closed === true || goalOwnsRecovery(goal, true)) {
         finish()
         return
       }
-      const message = createUserMessage({ content: [{ type: 'text', text: latest.text }], source: { kind: 'user' } })
+      // 唤醒只把队列带起来,要做什么由队列内容承载;其余按尾态文案投递
+      const waking = latest.wakeOnly === true
+      const message = createUserMessage({
+        content: [{ type: 'text', text: waking ? QUEUE_WAKE_TEXT : latest.text }],
+        source: { kind: waking ? WAKE_SOURCE : 'user' },
+      })
       if (!current()) return
       if (recovery !== undefined) {
         recovery.messageId = message.id
@@ -426,7 +433,7 @@ export function createEngine({
       if (!canSubmit(agent, cursor)) return
       // 投递可同步触发新回合，先登记消息来源。
       rememberSent(state, message.id)
-      if (latest.queued === true) agent.steer(message)
+      if (waking) agent.steer(message)
       else agent.followup(message)
       // 入队不等于已唤醒。下一回合开始才清除记录；此间冷扫不能再投一条。
       if (journal === undefined) finish()

@@ -10,7 +10,7 @@ import { isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
 import { rearmGoal, REJECTED_BLOCK_CODE } from './goal.mjs'
-import { pendingInbox, QUEUED_RESUME_TEXT } from './inbox.mjs'
+import { pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { appendFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -111,6 +111,7 @@ export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events
  *
  * 冷启动扫描与实时路径分开配置:进程重启后说"dsh 已重启"是唯一能解释现状的信息,
  * 实时中断则沿用中断文案。截断 / 空回合 / 结案提醒各有专项文案,不并入重启文案。
+ * 队列判定在 resume:queued 时不取这里的文案:见 queueWake。
  */
 export function resumeText(config, verdict) {
   const reason = verdict.slice('resume:'.length)
@@ -124,6 +125,19 @@ export function resumeText(config, verdict) {
           ? config.closureText
           : config.restartText
   return fillTemplate(template, {})
+}
+
+/**
+ * 队列与尾态的取舍:整批执行与投递前复核共用同一口径。
+ *
+ * content 有值表示队列里还有别人的输入,本次只插一句空唤醒——它排在这批最前面,
+ * 若带「继续」模型会先补上一轮,把人真正排着队的指令挤到后面;content 缺省表示
+ * 该按尾态补真正的恢复文案(重启、中断、截断各取各的),插队投递。
+ */
+export function queueWake(verdict, inbox) {
+  return verdict === 'resume:queued' && inbox.content > 0
+    ? { verdict, content: inbox.content, queued: true }
+    : { verdict, queued: verdict === 'resume:queued' }
 }
 
 /**
@@ -386,6 +400,15 @@ function readArchivedSessionIds(ctx) {
   return new Set(ids)
 }
 
+/** 冷扫投递的消息:队列里还有别人的输入时只带一句空唤醒,其余按尾态取文案;来源分开以便下一代认得。 */
+function resumeMessage(createUserMessage, config, verdict, inbox) {
+  const waking = queueWake(verdict, inbox).content !== undefined
+  return createUserMessage({
+    content: [{ type: 'text', text: waking ? QUEUE_WAKE_TEXT : resumeText(config, verdict) }],
+    source: { kind: waking ? WAKE_SOURCE : 'user' },
+  })
+}
+
 /**
  * 扫描并恢复;返回本轮观察与恢复数量。
  * signal/isActive 供卸载或换代时中止在途扫描;pendingTakeovers/takeover 用于 resume 在途换代时的跨代投递。
@@ -523,10 +546,7 @@ export async function scanStoredSessions({
         trace(`新代接管恢复(goal) ${sessionId}`)
         return 'delivered'
       }
-      const message = createUserMessage({
-        content: [{ type: 'text', text: resumeText(config, verdict) }],
-        source: { kind: 'user' },
-      })
+      const message = resumeMessage(createUserMessage, config, verdict, inbox)
       messageId = message.id
       if (!submitText(sessionId, agent, observedCursor, observedEvents, message, inbox.count > 0)) return 'drop'
       result.resumed += 1
@@ -775,10 +795,7 @@ export async function scanStoredSessions({
         diagnostic('info', `[keep-working] 重启恢复(goal) ${sessionId}`)
         continue
       }
-      const message = createUserMessage({
-        content: [{ type: 'text', text: resumeText(config, verdict) }],
-        source: { kind: 'user' },
-      })
+      const message = resumeMessage(createUserMessage, config, verdict, inbox)
       if (!active()) return stop()
       messageId = message.id
       // 已有输入保持原位；提交前记录消息 ID，异常时用同一条记录复核。

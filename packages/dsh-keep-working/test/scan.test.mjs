@@ -841,7 +841,7 @@ test('有可见回答的正常结束会话不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('正常结束但仍有排队消息的会话被恢复,恢复消息插队发送', async () => {
+test('正常结束但仍有排队消息的会话被恢复,只插队唤醒不追加指令', async () => {
   for (const tail of [openTail, closedTail]) {
     const events = [...tail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
     const h = createHarness({ records: [record('s1', events)] })
@@ -855,8 +855,25 @@ test('正常结束但仍有排队消息的会话被恢复,恢复消息插队发�
     assert.equal(result.resumed, 1)
     assert.equal(h.sent.length, 1)
     assert.equal(h.sent[0].via, 'steer', '排队消息存在时必须插队,不能追加到 next-turn 队尾')
-    assert.equal(h.sent[0].message.content[0].text, '继续')
+    assert.match(h.sent[0].message.content[0].text, /^\[keepWork\] 唤醒/)
+    assert.equal(h.sent[0].message.source.kind, 'keep-working:wake', '唤醒来源与人的输入分开,好让下一代认得')
   }
+})
+
+test('排队消息本身超出新鲜窗口时不恢复', async () => {
+  const stale = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])].map((item) => ({
+    ...item,
+    time: NOW - 60 * 60_000,
+  }))
+  const h = createHarness({ records: [record('s1', stale)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0)
 })
 
 test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口', () => {
@@ -868,7 +885,7 @@ test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口'
   events.push({ seq: 3, time: 3_000, type: 'agent/inbox/spliced', data: {
     target: 'next-step', start: 0, removedCount: 0, inserted: [{ ...queued, source: { kind: 'agent-instructions' } }],
   } })
-  assert.deepEqual(pendingInbox(events), { count: 0, lastAt: 0 })
+  assert.deepEqual(pendingInbox(events), { count: 0, content: 0, plugin: 0, lastAt: 0 })
 })
 
 test('未闭合回合带排队消息时同样插队恢复', async () => {

@@ -9,10 +9,28 @@
 export const QUEUED_RESUME_TEXT = '继续'
 
 /**
+ * 队列唤醒只由队列内容承载,这句话本身不是指令。
+ *
+ * 插队消息会排进队列最前面,与人的排队输入同一批进入下一步;它必须是一句空话,
+ * 否则模型会先去做这条消息要求的事,把人真正排着队的指令挤到后面。
+ */
+export const QUEUE_WAKE_TEXT =
+  '[keepWork] 唤醒:队列里已有待处理的用户消息,本回合开始即进入下一步并直接按队列里的消息执行,不必回应本条唤醒'
+
+/** 唤醒消息的来源标记:不是真人输入,冷扫据此把它和人的排队内容区分开。 */
+export const WAKE_SOURCE = 'keep-working:wake'
+
+/** 判断一条排队消息是不是本插件自己挂起的唤醒。 */
+const isWake = (message) => message?.source?.kind === WAKE_SOURCE
+
+/**
  * 重放会话日志里的 durable inbox 投影,得到仍在排队的输入。
  *
+ * content 是队列里别人的内容(真人指令、运行时上下文等),plugin 是本插件自己挂起的
+ * 唤醒(重启时没有宿主,先落盘再等冷扫补发的那条)。两列都算待处理输入——唤醒无人
+ * 队列,但只有 content 才是下一步该执行的事。
  * next-turn 全部算待处理输入;next-step 只算真人插话——其余是运行时上下文注入,
- * 不该凭它拉起整轮。返回条数与最后一次入队时间。
+ * 不该凭它拉起整轮。
  */
 export function pendingInbox(events) {
   const queues = { 'next-turn': [], 'next-step': [] }
@@ -33,5 +51,11 @@ export function pendingInbox(events) {
   }
   const steering = queues['next-step'].filter(({ message }) => message?.source?.kind === 'user')
   const pending = [...queues['next-turn'], ...steering]
-  return { count: pending.length, lastAt: pending.reduce((last, { at }) => Math.max(last, at), 0) }
+  const mine = pending.filter(({ message }) => isWake(message)).length
+  return {
+    count: pending.length,
+    content: pending.length - mine,
+    plugin: mine,
+    lastAt: pending.reduce((last, { at }) => Math.max(last, at), 0),
+  }
 }

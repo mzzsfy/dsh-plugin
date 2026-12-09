@@ -31,11 +31,11 @@
 | `aborted` | 用户取消不补消息,队列原样留给用户;`disposed` / `legacy` / `hook`(账号态失效等)按中断恢复,不看结案标记 |
 | `blocked` | 宿主 pre-step 被拒的回合终态(维护闸门、目标预约竞争等),按中断恢复;归档会话与子会话除外。已 present 不构成结案凭据,只有末行标记才算。目标因此落成 `blocked`(`prompt-rejected`)时重新武装交回 driver |
 | `forked` 等 | 不处理 |
-| 队列有输入(`agent/inbox/spliced` 未消费) | 上面除 `completed` 与用户取消以外的失败类终态(`error` / `max-tokens` / `interrupted` / `blocked` / `disposed`·`legacy`·`hook` 取消)只补一条「继续」,走 `steer` 插队,不看结案标记、不受 `maxConsecutive` 与「区分永久错误」拦截 |
+| 队列有输入(`agent/inbox/spliced` 未消费) | 上面除 `completed` 与用户取消以外的失败类终态(`error` / `max-tokens` / `interrupted` / `blocked` / `disposed`·`legacy`·`hook` 取消)只插一句空唤醒,走 `steer` 插队,不看结案标记、不受 `maxConsecutive` 与「区分永久错误」拦截。队列里只剩本插件自己挂起的唤醒时不插空唤醒,照常按尾态补恢复文案并插队 |
 
 子会话(`origin === 'subagent'`,旧记录按 `parentSession` + `delegationDepth >= 1`)、已归档会话以及全局暂停时不发送。系统发起的纯文本回合不补结案提醒(写文件未结案仍提醒)。真人中途插话只重置连续计数,恢复仍按表中的回合终态与结案凭据判定。
 
-宿主的失败回合不消费 durable inbox:回合在 `turn()` 里抛出后不会再进下一回合,`next-turn` / `next-step` 里排队的输入没人 claim,agent 停在 idle。实时判定因此自己重放 `agent/inbox/spliced` 投影,发现队列非空就改发「继续」并插队唤醒——文案只写「继续」是因为此刻唯一缺的是一次唤醒,上一轮的状态已由人的指令接管。`next-turn` 全部计数,`next-step` 只算真人插话(运行时上下文注入不算)。`completed` 不走这条路:宿主自己会在队列非空时开下一回合,再补一条就是重复回合。用户主动取消(`abort cause = user`)同样不走:停止键给宿主 `keepInbox:true`,队列原样留在 durable inbox 与队列条里,由用户自己决定何时继续或删除,插件不替人做这个决定(用户下次发言时宿主会 claim 队列,输入不会丢)。连续上限与错误分类也不拦排队唤醒,但仍计入连续次数:每次唤醒消费队列里的一条输入,所以不会无限重试。
+宿主的失败回合不消费 durable inbox:回合在 `turn()` 里抛出后不会再进下一回合,`next-turn` / `next-step` 里排队的输入没人 claim,agent 停在 idle。实时判定因此自己重放 `agent/inbox/spliced` 投影,发现队列里还有别人的输入就改发一句空唤醒并插队——插队消息排在这批最前面,与人的指令同一批进入下一步,所以它不能带任何指令(`继续` 会让模型先去补上一轮,把人排着队的指令挤到后面);此刻唯一缺的是一次唤醒,要做什么由队列内容自己说明。`next-turn` 全部计数,`next-step` 只算真人插话(运行时上下文注入不算)。`completed` 不走这条路:宿主自己会在队列非空时开下一回合,再补一条就是重复回合。用户主动取消(`abort cause = user`)同样不走:停止键给宿主 `keepInbox:true`,队列原样留在 durable inbox 与队列条里,由用户自己决定何时继续或删除,插件不替人做这个决定(用户下次发言时宿主会 claim 队列,输入不会丢)。连续上限与错误分类也不拦排队唤醒,但仍计入连续次数:每次唤醒消费队列里的一条输入,所以不会无限重试。
 
 `enforceClosure=false` 时表中所有“未结案”分支不成立:末条 assistant 有可见文本的正常结束回合直接结案,写文件不要求 present、末行不要求标记;末条无文本仍算空回合,连同中断、报错、重启扫描按各自规则恢复。系统提示词不变。
 
@@ -59,7 +59,7 @@
 
 正常结束的回合,末条 assistant 消息有可见文本时跳过。末条无文本时,本回合有效的 `present` 也可以结案;present 之后改到交付文件则不再算结案。没有文本或有效交付且写过文件时补交付提醒(关闭 `enforceClosure` 后不补),否则按空回合处理。更早的回复不算末条回答。未闭合、`interrupted`、宿主级取消(`disposed` / `legacy` / `hook`)均忽略标记和 `present`,按中断恢复。`error`、`max-tokens`、`blocked` 只接受本回合末条 assistant 消息的末行标记作为结案凭据。子会话、已归档会话和用户主动取消的会话不恢复。客户端已打开的空闲会话仍可恢复；正在运行或由实时引擎负责恢复的会话不由冷扫插手。剩余会话物化后补一条恢复消息，每轮最多 `scanLimit` 个。Web 宿主提供 `sessionController.resolveAgent` 时由宿主控制器物化；缺少该接口时，物化出的 agent 生命周期仍随插件 fiber，重载不保证保留同一个 agent。
 
-重启前已进入宿主 durable inbox 的排队消息是例外:它们不会自动唤醒 agent。扫描重放 `agent/inbox/spliced` 投影,`next-turn` 全部、`next-step` 中真人插话计为待处理输入;有排队消息的会话即使已 done / present 也恢复,用户主动取消除外。恢复消息只写「继续」,必须插队发送(`agent.steer` 进 next-step),不追加到排队队列尾部、不重排或丢弃队列。跨代交接的待接管项在投递前重放一次尾态(条目寿命仍由 `at` 与扫描窗口判定,重放只回答"尾态是否已变"):旧代裁决之后用户点过中断、尾态已正常结案或会话日志为空的按当前事实丢弃;agent 正在跑回合或条目已被其它代认领则让路/放弃;冷读期间被归档的丢弃,会话被重新物化的交回本代冷启动判定,消息只投给当前 live agent;观察失败不按旧裁决投递,保留重排。
+重启前已进入宿主 durable inbox 的排队消息是例外:它们不会自动唤醒 agent。扫描重放 `agent/inbox/spliced` 投影,`next-turn` 全部、`next-step` 中真人插话计为待处理输入;有排队消息的会话即使已 done / present 也恢复,用户主动取消除外。恢复消息必须插队发送(`agent.steer` 进 next-step),不追加到排队队列尾部、不重排或丢弃队列:队列里还有别人的输入时只插一句空唤醒(来源 `keep-working:wake`),队列里只剩本插件自己的唤醒(上一代的影子)时按尾态补恢复文案并插队。跨代交接的待接管项在投递前重放一次尾态(条目寿命仍由 `at` 与扫描窗口判定,重放只回答"尾态是否已变"):旧代裁决之后用户点过中断、尾态已正常结案或会话日志为空的按当前事实丢弃;agent 正在跑回合或条目已被其它代认领则让路/放弃;冷读期间被归档的丢弃,会话被重新物化的交回本代冷启动判定,消息只投给当前 live agent;观察失败不按旧裁决投递,保留重排。
 
 `goal` 在进程重启后会被宿主 disarm,`resumeGoals` 开启时对 `active` 且 `disarmed` 的 goal 重新武装。被宿主 pre-step 拒绝打成 `blocked`(`blockedReason.code = prompt-rejected`)的目标同样是基础设施动作而不是模型的决定,一并重新武装;其他阻塞码视为模型或人的判断,不接管。
 
@@ -102,7 +102,7 @@
 
 面板提供总开关、结案强制、等待时间、冷却、快速补发次数、重启恢复、空回合恢复、断网暂停、错误分类,以及出错后、中断后、dsh 重启后、空回合、输出截断、未结案提醒六段文案。其余字段(退避倍数、扫描窗口等)仍走 `DEFAULTS` 与 profile 配置。
 
-`restartText` 是冷启动扫描专用文案(默认「继续,dsh已重启」),与实时路径的中断文案 `continueTextInterrupted` 互相独立:进程重启后"dsh 已重启"是唯一能解释现状的信息。截断、空回合与结案提醒各有专项文案,不并入重启文案;排队消息只补一个「继续」。
+`restartText` 是冷启动扫描专用文案(默认「继续,dsh已重启」),与实时路径的中断文案 `continueTextInterrupted` 互相独立:进程重启后"dsh 已重启"是唯一能解释现状的信息。截断、空回合与结案提醒各有专项文案,不并入重启文案;队列里还有别人的输入时只插空唤醒,不取任何配置文案。
 
 宿主路由 `GET/POST /api/keep-working/config` 供面板读写;`GET` 同时返回默认值,供「恢复默认」使用。
 
