@@ -86,3 +86,11 @@ test('DP05 悬浮窗录了数量就报仓位金额', async () => {
   assert.doesNotMatch(noQty, /仓位/)
 })
 
+test('DP06 顶部菜单有导出与导入入口', async () => {
+  const { StockPage } = await load()
+  const state = stateOf({ view: { menuOpen: true } })
+  const runtime = { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, updateView() {}, exportPortfolio() {}, importPortfolio() {} }
+  const text = textOf(StockPage({ runtime, layout: { selectPanel() {}, panelInfo: { getSnapshot: () => ({ activePanelId: 'stock-assistant' }) } } }))
+  assert.match(text, /导出自选/, '有导出入口')
+  assert.match(text, /导入自选/, '有导入入口')
+})

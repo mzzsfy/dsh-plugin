@@ -947,6 +947,20 @@ window.__ModuleLoader__.load({
             await loadPageSnapshot({ fresh: true }); return result
           }, 'watchlist')
         },
+        // 组合导出导入: 落盘由页面完成(文件选择/下载), runtime 只负责与服务端往返
+        // 导出是只读, 不占写队列: 它没有副作用, 失败也不该留下待核对的写入记录
+        async exportPortfolio() {
+          // api() 已解包到 data; 导出路由回的是组合文件本身
+          return await api('/portfolio-export', 'GET')
+        },
+        async importPortfolio(file) {
+          // 导入是整体替换语义: 成功后必须重取快照, 不能只打版本号补丁
+          return action('write', async () => {
+            const { result } = await submitWrite('portfolio-import', { file })
+            await loadPageSnapshot({ fresh: true })
+            return result
+          }, 'write')
+        },
         async refresh(securityIds) {
           const gen = generation
           const body = { expectedRoutingRevision: state.data?.routingRevision, ...(securityIds ? { securities: securityIds } : {}) }
@@ -4218,6 +4232,30 @@ window.__ModuleLoader__.load({
               h('div', { className: 'ssb-more', style: { position: 'relative' } }, h(Button, { 'aria-label': '更多操作', 'aria-expanded': !!view.menuOpen, onClick: () => runtime.updateView({ menuOpen: !view.menuOpen }) }, '更多'), view.menuOpen ? h('div', { className: 'ssb-menu', style: { position: 'absolute', right: 0, top: 'calc(100% + 4px)', background: 'var(--ssb-bg)', border: '1px solid var(--ssb-border)', borderRadius: 'var(--ssb-radius-md)', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px', zIndex: 10, minWidth: '140px' }, role: 'menu' },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', padding: '4px 8px' } }, h(Toggle, { label: '暂停采集', checked: state.paused, onChange: runtime.setPaused })),
                 h('div', { className: 'ssb-muted', style: { padding: '0 8px', fontSize: '11px' } }, `${(data?.control?.providers || []).filter(p => p.enabled).length}/${(data?.control?.providers || []).length} 源启用${state.data?.klineReady ? ` · K线 ${Object.keys(state.data.klineReady).length} 市场` : ''}`),
+                // 备份入口: 导出下载一份 JSON, 导入读本地文件并整体合并
+                h(Button, { disabled: state.busy.write, onClick: quiet(async () => {
+                  const file = await runtime.exportPortfolio()
+                  const url = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }))
+                  const anchor = document.createElement('a')
+                  anchor.href = url; anchor.download = `dsh-stock-portfolio-${new Date().toISOString().slice(0, 10)}.json`
+                  anchor.click(); URL.revokeObjectURL(url)
+                  runtime.updateView({ menuOpen: false })
+                }) }, '导出自选'),
+                h(Button, { disabled: state.busy.write, onClick: quiet(() => {
+                  const picker = document.createElement('input')
+                  picker.type = 'file'; picker.accept = 'application/json,.json'
+                  picker.onchange = () => {
+                    const chosen = picker.files?.[0]
+                    if (!chosen) return
+                    chosen.text().then(text => {
+                      const file = JSON.parse(text)
+                      return runtime.importPortfolio(file)
+                    }).then(() => runtime.updateView({ menuOpen: false }))
+                      // 格式错误必须说清: 静默失败会让用户以为导入成功了
+                      .catch(e => runtime.updateView({ menuOpen: false, error: e?.message || '导入失败' }))
+                  }
+                  picker.click()
+                }) }, '导入自选'),
                 h(Button, { onClick: () => { runtime.updateView({ view: 'list', overlay: 'settings', menuOpen: false }) } }, '设置'),
                 h(Button, { onClick: () => { runtime.updateView({ menuOpen: false }); layout.selectPanel(null) } }, '返回对话')) : null))),
           // 浮层(z-index 60)盖住页面后, 普通文档流里的错误横幅会被压在下面: 保存 409/500 用户完全看不到。
