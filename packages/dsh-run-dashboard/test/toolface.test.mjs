@@ -74,7 +74,9 @@ async function bootFace(t, { configs, registryOptions, withRuntime = true } = {}
   const ensureRuntime = async () => {
     if (!withRuntime) return null
     if (built.length > 0) return built[0]
-    const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, ...registryOptions })
+    // 平台必须由测试构造: runner → buildLaunch 按它决定 shell 与 .bat 载体,
+    // 漏传会回落到宿主 process.platform, Linux CI 上含 % 的参数不再进 cmd 的拒绝分支
+    const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, platform: PLATFORM, ...registryOptions })
     const configsApi = {
       load: () => loadConfigs(workspace, { platform: PLATFORM }),
       save: (document) => saveConfigs(workspace, document, { platform: PLATFORM }),
