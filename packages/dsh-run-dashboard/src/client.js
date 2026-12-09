@@ -127,6 +127,13 @@ const CSS = `
 .rd-ball--warn{--rd-tone:var(--rd-warn)}
 .rd-ball--danger{--rd-tone:var(--rd-danger)}
 .rd-ball--idle{--rd-tone:var(--rd-bg-muted);background:var(--rd-bg);color:var(--rd-text-dim)}
+/* 键盘焦点环:浮层根是 pointer-events:none,宿主全局的焦点样式到不了这里,必须自带。
+   环画在球外 2px:球自己贴边摆放,内缩的环会被圆角吃掉一半 */
+.rd-ball:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+.rd-overlay button:focus-visible,.rd-overlay [role="button"]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
+.rd-overlay .rd-drawer__grip:focus-visible{outline-offset:-1px}
+/* 球在侧滑窗形态下被窗挡住:形态仍是"三",此时球不参与 Tab,键盘操作窗口不是空转 */
+.rd-ball--covered{visibility:hidden}
 .rd-ball__mark{font-size:11px;line-height:11px;white-space:nowrap}
 .rd-ball__count{font-size:11px;line-height:12px;font-variant-numeric:tabular-nums}
 .rd-peek{position:absolute;z-index:2;display:flex;flex-direction:column;width:${PEEK_FALLBACK.width}px;max-height:${PEEK_FALLBACK.height}px;padding:6px;gap:2px;background:var(--rd-bg);border:1px solid var(--rd-border);border-radius:var(--rd-radius-md);box-shadow:var(--rd-shadow);pointer-events:auto;overflow:hidden}
@@ -406,6 +413,20 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return { x: clamp(ratio.x) * spanX, y: clamp(ratio.y) * spanY }
     }
 
+    // 落定后的位置只做贴边吸附:吸附带里落到边上,带外保留原样,不再夹进边距。
+    // 夹取只在"视口变了"时为真,落定那一刻视口没变,夹取会把带内的位置整体挪一段距离,
+    // 于是别的标签按归一化坐标反解出来的落点与来源标签对不上(实测相差 120px)
+    function snapToEdgesOnly({ x, y, width, height, viewport }) {
+      if (viewport === null || viewport === undefined) return { x, y }
+      const axis = (value, span, size) => {
+        const spanEnd = span - FLOAT_MARGIN - size
+        if (value < FLOAT_MARGIN) return FLOAT_MARGIN
+        if (value > spanEnd) return spanEnd
+        return value
+      }
+      return { x: axis(x, viewport.width, width), y: axis(y, viewport.height, height) }
+    }
+
     // localStorage 里的裸文本 → 归一化坐标;坏数据一律当没存过,不让 NaN 把球弄丢
     function parsePlacement(raw) {
       if (typeof raw !== 'string' || raw === '') return null
@@ -433,10 +454,26 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 按象限把某个轴贴到对应边:靠右/下就贴右边距,靠左/上就贴左边距,居中则保留反解值
-    function anchoredAxis(ratio, span, size) {
+    // 贴边判定:归一化坐标落在贴边带内即为贴边。带按"拖动落定后吸附的那一圈"算,
+    // 所以带内可以直接贴死。但带内、带外无法从归一化坐标本身分辨——
+    // 右侧贴边带里的 y=0.8968 既可能是"拖到右边缘中部",也可能是"拖到右下角前一点",
+    // 所以拖动落定时要记下这条轴到底是不是真的在边上(placeRecordRef),下次渲染照着还原
+    function edgeBand(span) {
+      return Math.min(span * EDGE_RATIO, FLOAT_EDGE_SNAP)
+    }
+
+    // 贴边轴:本次落点被记为该轴贴边时贴死那条边,否则交给反解值。
+    // onEdge 是拖动落定时记下的事实:-1 贴左/上,1 贴右/下,0 不在边上,null 没有事实。
+    // 贴边带里的坐标无法自证是贴边还是"边缘中部",凭比值去猜会把右边缘中部的球挪到底边
+    function anchoredAxis(ratio, span, size, onEdge = null) {
       if (!(span > 0) || !Number.isFinite(size)) return FLOAT_MARGIN
-      if (ratio >= 1 - EDGE_RATIO) return span - FLOAT_MARGIN - size
-      if (ratio <= EDGE_RATIO) return FLOAT_MARGIN
+      if (onEdge === null || onEdge === undefined) return null
+      const band = edgeBand(span)
+      if (onEdge === 1) return span - FLOAT_MARGIN - size
+      if (onEdge === -1) return FLOAT_MARGIN
+      if (onEdge === 0) return null
+      if (ratio >= 1 - band / span) return span - FLOAT_MARGIN - size
+      if (ratio <= band / span) return FLOAT_MARGIN
       return null
     }
 
@@ -446,10 +483,13 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     // 宽度上限:视口的 90% 减掉避让量;避让吃掉上限时退回视口 90%——
     // 避让是"别压到右栏底下"的偏好,不能把宽度上限算成 0
     function drawerMaxWidth(viewport, avoid = 0) {
-      const ratioMax = Math.round(Number(viewport?.width ?? 0) * DRAWER_MAX_RATIO)
+      const span = Number(viewport?.width ?? 0)
+      const ratioMax = Math.floor(span * DRAWER_MAX_RATIO)
       if (!(ratioMax > 0)) return DRAWER_DEFAULT_WIDTH
       const shifted = ratioMax - (Number.isFinite(avoid) && avoid > 0 ? avoid : 0)
-      return shifted > 0 ? shifted : ratioMax
+      const max = shifted > 0 ? shifted : ratioMax
+      // 取向下的整像素:上限是"不超过视口的这一份额",取整不能把最后一像素让到线外
+      return Math.min(max, span)
     }
 
     // 并排时每扇窗的宽度下限:装得下就按设计下限,装不下就逐级放宽,最后一档仍不够就让出分摊值
@@ -959,7 +999,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     const dot = (state) => h('span', { className: 'rd-dot rd-dot--' + toneOf(state), 'aria-hidden': true })
 
     // ① 球:状态色 + 计数,兼作拖动把手与三态循环的唯一开关
-    function FloatBall({ summary, drag, style, pending, ballRef, onClick }) {
+    function FloatBall({ summary, drag, style, pending, covered, ballRef, onClick }) {
       const { tone, count, live } = summary
       // 字面文案要说清三件事:失败的数、在跑的数、以及点下去会发生什么
       const label = tone === 'idle'
@@ -969,7 +1009,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           : `${live} 个实例在跑, 点击打开`
       return h('button', {
         type: 'button',
-        className: 'rd-ball rd-ball--' + tone + (pending ? ' rd-ball--pending' : ''),
+        className: 'rd-ball rd-ball--' + tone + (pending ? ' rd-ball--pending' : '') + (covered ? ' rd-ball--covered' : ''),
         style: { left: style.x + 'px', top: style.y + 'px' },
         ref: ballRef,
         'aria-label': `运行看板: ${label}`,
@@ -1030,13 +1070,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return splitMatches(line, query).map((part, index) => (part.hit ? h('mark', { key: index }, part.text) : part.text))
     }
 
-    // 工具条按钮:文本 + aria-label + title 三处同源,指针与读屏都点得到
+    // 工具条按钮:文本 + aria-label + title 三处同源,指针与读屏都点得到。
+    // props 必须在基础类名之前展开:className 不能被调用方传进来的追加类整个顶掉,
+    // 否则按钮丢了 .rd-btn 的尺寸口径(宽度塌成内容宽、鼠标形状也不是手)
     const barButton = (props, text) => h('button', {
       type: 'button',
+      ...props,
       className: 'rd-btn' + (props.className ? ' ' + props.className : ''),
       'aria-label': props.label,
       title: props.label,
-      ...props,
       children: undefined,
     }, text)
 
@@ -1414,16 +1456,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const height = ballElement.offsetHeight || rect.height / scale
         // 落点取 DOM 当前值:拖动过程写的是布局 px,而 getBoundingClientRect 带着视觉缩放
         const body = { x: rect.left / scale, y: rect.top / scale, width, height }
-        const snapped = viewport ? snapToEdges({ ...body, viewport }) : body
-        // 夹取的入参是左上角与元素占位尺寸;漏掉宽高会让可夹范围变成空区间,落点直接算成 NaN
-        const placed = viewport ? clampFloatPlacement({ ...snapped, width, height, viewport, scale }) : snapped
+        // 落定后的位置是"用户亲手放的":只贴边吸附这一步,不再重新贴象限、也不吃视口夹取。
+        // 视口没变的前提下夹取是空操作;视口真变窄时由下一次渲染按新视口夹回可视区
+        const snapped = viewport ? snapToEdgesOnly(body) : body
+        const placed = snapped
         ballElement.style.left = placed.x + 'px'
         ballElement.style.top = placed.y + 'px'
         // 落点同时进 React 状态,并每次进视口重渲染都夹一遍:窗口缩小后球不会停在可视区外
         movedBoxRef.current = placed
         setBallAt(placed)
+        // 这条轴到底真的贴边没有:归一化坐标落进贴边带就分不清"贴边"与"边缘中部",
+        // 事实只能在这里记下来(见 anchoredAxis)
+        placeRecordRef.current = viewport === null || viewport === undefined ? null : {
+          x: placed.x <= FLOAT_MARGIN ? -1 : placed.x + width >= viewport.width - FLOAT_MARGIN ? 1 : 0,
+          y: placed.y <= FLOAT_MARGIN ? -1 : placed.y + height >= viewport.height - FLOAT_MARGIN ? 1 : 0,
+          viewportWidth: viewport.width,
+          viewportHeight: viewport.height,
+        }
         const ratio = normalizePlacement({ ...placed, width, height, viewport })
         if (ratio === null) return
+        // 同一份归一化坐标是本标签页刚落定的:存储事件回到本页时不必再走一遍反解
+        storedRef.current = serializePlacement(ratio)
         setSaved(ratio)
         try {
           window.localStorage.setItem(PLACEMENT_KEY, serializePlacement(ratio))
@@ -1455,8 +1508,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               return
             }
             liveRef.current = null
+            liveDragRef.current = false
             dragRef.current = { x: event.clientX, y: event.clientY, left: event.currentTarget.getBoundingClientRect().left, top: event.currentTarget.getBoundingClientRect().top }
             movedRef.current = false
+            // 落点按指针走:期间不让存储里的坐标把球拽回去
+            movedBoxRef.current = null
+            liveDragRef.current = true
           },
           onPointerMove: (event) => {
             const current = dragRef.current
@@ -1464,6 +1521,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             // 位移没到阈值就继续等:够格之后才切到拖动,松手时的单击判定也只看这个标记
             if (!movedRef.current && !isDragMoved(current, { x: event.clientX, y: event.clientY })) return
             movedRef.current = true
+            liveDragRef.current = true
             const element = event.currentTarget
             const scale = visualScaleOf(element) || 1
             const viewport = viewportOf()
@@ -1484,8 +1542,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               // 没捕获成功就没什么可释放
             }
             // 没动过就是单击:位置不变,也不该把默认锚定改写成绝对坐标
-            if (!movedRef.current) return
+            if (!movedRef.current) {
+              liveDragRef.current = false
+              return
+            }
             settle(event.currentTarget)
+            liveDragRef.current = false
           },
         }
       }, [])
@@ -1504,15 +1566,28 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       // 这次落位要把归一化坐标写回去吗:没有偏好(首帧或用户清过存储)时,窗口缩小时夹取
       // 与刷新恢复都依赖这份坐标,所以在球真正上场之后补记一次;拖动落定的落点不需要再记
       const persistRef = React.useRef(saved === null)
+      // 本标签页写进存储的原文:用来认掉自己写出去的回声
+      const storedRef = React.useRef(null)
+      // 拖动落点是否由本次拖动直接写入:拖动中的每帧由指针处理写 DOM,松手后 settle 写落点,
+      // 只有这两个阶段才该跳过"按存储坐标重算"
+      const liveDragRef = React.useRef(false)
+      // 上一次拖动落定时这条轴的贴边事实:归一化坐标落进贴边带后无法自证是"贴边"还是"边缘中部",
+      // 只能靠拖动当时记下的事实;视口变了就不再适用(那时本来就该按新视口重贴)
+      const placeRecordRef = React.useRef(null)
+      const record = placeRecordRef.current !== null && viewport !== null
+        && placeRecordRef.current.viewportWidth === viewport.width
+        && placeRecordRef.current.viewportHeight === viewport.height
+        ? placeRecordRef.current
+        : null
       const ballAnchor = saved === null || viewport === null
         ? { x: (viewport?.width ?? 0) - FLOAT_MARGIN - ballSize.width, y: (viewport?.height ?? 0) - FLOAT_MARGIN - ballSize.height }
         : restore
       // 视口变了(窗口缩放)而用户没拖动过:归一化坐标按新跨度反解会把"靠右"变成"靠中间",
       // 所以按归一化坐标的象限把球贴回那条边;拖动落定后的落点以像素为准,不再重贴
       const quadrant = quadrantOf(saved)
-      const anchored = saved === null || movedBoxRef.current !== null ? ballAnchor : {
-        x: anchoredAxis(saved.x, viewport?.width, ballSize.width) ?? restore?.x,
-        y: anchoredAxis(saved.y, viewport?.height, ballSize.height) ?? restore?.y,
+      const anchored = saved === null || liveDragRef.current ? ballAnchor : {
+        x: anchoredAxis(saved.x, viewport?.width, ballSize.width, record?.x ?? null) ?? restore?.x,
+        y: anchoredAxis(saved.y, viewport?.height, ballSize.height, record?.y ?? null) ?? restore?.y,
       }
       const computed = viewport
         ? clampFloatPlacement({ x: anchored.x, y: anchored.y, width: ballSize.width, height: ballSize.height, viewport })
@@ -1537,8 +1612,47 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }
         // 用户动手了:从此偏好以界面为准,回写闸门打开(与 setMode 同一次事件,顺序稳定)
         prefsApplied.current = true
+        // ③ → ① 一律回球形态:窗口开着时点球是"收起",不能把窗口留在原地只换个形态
         setMode((current) => (current === 'ball' ? 'peek' : 'ball'))
       }
+      // 键盘:Esc 关闭浮层与侧滑窗。没有弹窗形态时不动手,免得把别的组件的 Esc 抢走
+      React.useEffect(() => {
+        if (mode === 'ball') return
+        const listener = (event) => {
+          if (event.key !== 'Escape' || event.defaultPrevented) return
+          // 侧滑窗里正在输入搜索词:Escape 先交给输入框自己(它原生会清空输入),不清窗
+          const insideSearch = event.target?.closest?.('.rd-drawer__search')
+          if (insideSearch !== null && insideSearch !== undefined) return
+          // 焦点被指向浮层之外的节点(刚开窗时焦点会掉到 body)也算这一层的 Esc:
+          // 只有焦点明确落在宿主某个控件里时才让出去,免得抢走别人的 Esc
+          const active = document.activeElement
+          const focusElsewhere = active !== null && active !== document.body && !active.closest?.('.rd-overlay')
+          if (focusElsewhere) return
+          event.preventDefault()
+          event.stopPropagation()
+          prefsApplied.current = true
+          // 形态与窗集合分开处理:浮层形态下只有"关浮层"一件事,窗是空的
+          if (mode === 'peek') {
+            setMode('ball')
+            return
+          }
+          // 侧滑窗形态:还有别的窗就只关这一扇(与界面上的 ✕ 同一口径),最后一扇关掉回快速浮层
+          const current = orderRef.current
+          if (current.length <= 1) {
+            setOrder(() => [])
+            setFocusStack(() => [])
+            setMode('peek')
+            return
+          }
+          // 关哪一扇:焦点所在的那扇,焦点不在窗里时关栈顶
+          const focused = (event.target?.closest?.('.rd-drawer') ?? document.querySelector('.rd-drawer.rd-drawer--active'))?.getAttribute?.('data-run')
+          const target = focused ?? current[current.length - 1]
+          setOrder((list) => closeDrawerWindows(list, target))
+          setFocusStack((stack) => closeDrawerWindows(stack, target))
+        }
+        document.addEventListener('keydown', listener)
+        return () => document.removeEventListener('keydown', listener)
+      }, [mode])
       // 球在 ③ 形态下被窗压住:此刻点球实际点到的是窗。用捕获监听把这次点击理解为
       // "回到球形态",否则点球看起来没反应,用户被迫拖开窗才能点球
       React.useEffect(() => {
@@ -1653,6 +1767,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       })
       // 缩窗口或右栏变宽后,记录下来的宽度也要收回上限,否则拖动一次会跳回旧值
       const layoutKey = layout.map((entry) => entry.width).join('/')
+      // 球在侧滑窗形态下被窗压住:此时按球只是"退回球形态"的手势,键盘上却会落到一个看不见的
+      // 目标上。按并排列位算横向交集(留一圈边距做容差),被压住就不给焦点
+      const ballCovered = mode === 'drawer' && ballBox !== null && (() => {
+        const center = ballBox.x + ballSize.width / 2
+        return layout.some((boxed) => center >= boxed.left - FLOAT_MARGIN && center <= boxed.left + boxed.width + FLOAT_MARGIN)
+      })()
       React.useEffect(() => {
         if (visibleRuns.length === 0 || viewport === null) return
         setWidths((current) => {
@@ -1732,23 +1852,59 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
       const ballTip = mode === 'ball' ? { kind: 'rect', left: ballBox.x, top: ballBox.y, width: ballSize.width, height: ballSize.height } : null
       const noRunsTip = state.status === 'error' ? '运行列表不可用: ' + state.error : runs.length === 0 ? '还没有实例,点球打开快速浮层' : ''
-      // 首次落位后补记归一化坐标:球真正上场(尺寸已量到)且没有偏好时才写,之后不再覆盖用户拖动结果
+      // 首次落位后补记归一化坐标:球真正上场(尺寸已量到)且没有偏好时才写,之后不再覆盖用户拖动结果。
+      // 依赖里必须带 ballBox:量测前后 ballBox 是不同对象、坐标也可能不同,只按"是否为空"当依赖
+      // 会让首次落得的坐标永远补记不上(M4 起就是这样,球位只在拖动时才第一次进存储)
       React.useEffect(() => {
         if (!persistRef.current || ballBox === null || !measured) return
         persistRef.current = false
         const ratio = normalizePlacement({ ...ballBox, width: ballSize.width, height: ballSize.height, viewport })
         if (ratio === null) return
+        storedRef.current = serializePlacement(ratio)
+        // 首帧落位不是拖动结果:清掉可能残留的贴边事实
+        placeRecordRef.current = null
         setSaved(ratio)
         try {
           window.localStorage.setItem(PLACEMENT_KEY, serializePlacement(ratio))
         } catch {
           // 存储不可用:本次会话内仍按默认锚定工作
         }
-      }, [ballBox === null, measured, ballSize.width, ballSize.height])
+      }, [ballBox, measured, ballSize.width, ballSize.height, viewport?.width, viewport?.height])
+      // 多标签同看板:球位存 localStorage,别的标签拖了球,本标签按同一份归一化坐标跟着落位。
+      // 形态存 sessionStorage,天然各页独立,这里不跨页同步;存储不可用时这段监听整个不存在
+      React.useEffect(() => {
+        const read = (event) => {
+          if (event.key !== null && event.key !== PLACEMENT_KEY) return
+          let raw = null
+          try {
+            raw = event.key === null ? window.localStorage.getItem(PLACEMENT_KEY) : event.newValue
+          } catch {
+            return
+          }
+          // 本页自己写出去的那一份:落点与存储已经一致,不必再反解
+          if (raw === storedRef.current) return
+          const ratio = parsePlacement(raw)
+          // 别的标签清掉了偏好:落点交回默认锚定
+          if (ratio === null) {
+            storedRef.current = null
+            setSaved(null)
+            setBallAt(null)
+            return
+          }
+          storedRef.current = raw
+          // 别的标签拖出来的落点没有本页的贴边事实,按归一化坐标落位即可
+          placeRecordRef.current = null
+          setSaved(ratio)
+          setBallAt(null)
+          movedBoxRef.current = null
+        }
+        window.addEventListener('storage', read)
+        return () => window.removeEventListener('storage', read)
+      }, [])
 
       return h('div', { className: 'rd-overlay', 'data-slot': OVERLAY_SLOT, ref: rootRef },
         ballBox
-          ? h(FloatBall, { key: 'ball', summary, drag, style: ballBox, pending, ballRef, onClick: onBallClick })
+          ? h(FloatBall, { key: 'ball', summary, drag, style: ballBox, pending, covered: ballCovered, ballRef, onClick: onBallClick })
           : null,
         mode === 'peek' && peekAt
           ? h('div', { key: 'peek', ref: peekRef }, h(QuickPeek, {

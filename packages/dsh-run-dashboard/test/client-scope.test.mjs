@@ -229,3 +229,69 @@ test('client.js 每次渲染都会把整棵树重建一遍,连续三轮不抛错
     assert.doesNotThrow(() => fake.render(Overlay), `第 ${round + 1} 次渲染`)
   }
 })
+// ---- 渲染期 TDZ 与未声明引用(D14 实测暴露:这两类缺陷纯正则守卫全部放行) ----
+
+test('client.js 组件体内每个引用的标识符都有声明:setSaved/layout 一类错位会被这里拦下', () => {
+  // 实测踩过两次:改了 useState 解构只留取值(丢掉 setSaved),以及把 ballCovered 提到
+  // const layout 之前(TDZ)。Node 的解析器只在执行到那一步才报错,这里做静态登记:
+  // 找出所有 `标识符(` 形式的调用与 `标识符.current` 形式的状态读取,逐个核对声明来源
+  const renderStart = source.indexOf('function RunDashboardOverlay()')
+  assert.ok(renderStart > 0, '找不到 RunDashboardOverlay')
+  const renderEnd = source.indexOf('function mountOverlay(', renderStart)
+  const body = source.slice(renderStart, renderEnd)
+  // 声明来源:const/let/var、解构、函数参数、组件内函数与 ref
+  const declared = new Set()
+  for (const match of body.matchAll(/\b(?:const|let|var)\s+(?:\[([^\]]+)\]|\{([^}]+)\}|([A-Za-z_$][\w$]*))/g)) {
+    for (const part of [match[1], match[2], match[3]]) {
+      if (part === undefined) continue
+      for (const name of part.split(',')) {
+        const clean = name.trim().replace(/^\s*\.\.\./, '').split(':').pop().trim().split('=')[0].trim()
+        if (/^[A-Za-z_$][\w$]*$/.test(clean)) declared.add(clean)
+      }
+    }
+  }
+  for (const match of body.matchAll(/function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)/g)) {
+    declared.add(match[1])
+    for (const param of match[2].split(',')) {
+      const clean = param.trim().split('=')[0].replace(/[{}[\]]/g, '').trim()
+      if (/^[A-Za-z_$][\w$]*$/.test(clean)) declared.add(clean)
+    }
+  }
+  for (const match of body.matchAll(/\(([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\)\s*=>/g)) {
+    for (const name of match[1].split(',')) declared.add(name.trim())
+  }
+  for (const match of body.matchAll(/(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=/g)) declared.add(match[1])
+  const KNOWN_GLOBALS = new Set(['React', 'Math', 'JSON', 'String', 'Number', 'Boolean', 'Object', 'Array', 'Date', 'Set', 'Map', 'if', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'function', 'new', 'Promise', 'encodeURIComponent', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'ResizeObserver', 'document', 'window', 'structuredClone', 'getComputedStyle', 'async', 'await', 'void', 'delete', 'in', 'of', 'instanceof'])
+  // 同模块内其他作用域的声明:顶层常量/函数与 factory 内组件之外的纯函数,都从整份源码登记
+  for (const match of source.matchAll(/^\s*(?:export\s+)?(?:const|let|var|function)\s+([A-Za-z_$][\w$]*)/gm)) declared.add(match[1])
+  for (const match of source.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) declared.add(match[1])
+  for (const match of source.matchAll(/function\s+([A-Za-z_$][\w$]*)\s*\(/g)) declared.add(match[1])
+  const missing = new Set()
+  for (const match of body.matchAll(/(?:^|[^.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const name = match[1]
+    if (KNOWN_GLOBALS.has(name) || declared.has(name)) continue
+    // 对象字面量的方法简写与箭头函数的参数不在调用位置
+    if (/^(?:h|api|fetch|await|new|else|do|try|finally)$/.test(name)) continue
+    missing.add(name)
+  }
+  assert.deepEqual([...missing], [], '组件体里出现未声明即调用的标识符(典型是丢了 setXxx 解构)')
+  // 状态读取:凡是被读取的 xxx.current,其声明必须出现在同一组件体内
+  const refs = new Set([...body.matchAll(/\b([A-Za-z_$][\w$]*)\.current\b/g)].map((match) => match[1]))
+  for (const name of refs) {
+    const declared = new RegExp(`(?:const|let|var)\\s+${name}\\b`).test(body)
+      || new RegExp(`(?:const|let|var)\\s+\\[\\s*${name}\\s*[,\\]]`).test(body)
+    assert.ok(declared, `组件体读取了 ${name}.current,但没有对应声明`)
+  }
+})
+
+test('client.js 渲染期不许在声明之前使用同名变量:ballCovered 这类块必须在 layout 之后', () => {
+  // TDZ 的常见形态:先写 const x = f(layout...),再在后面写 const layout = ...
+  const renderStart = source.indexOf('function RunDashboardOverlay()')
+  const body = source.slice(renderStart)
+  const layoutAt = body.indexOf('const layout = layoutDrawers(')
+  const coveredAt = body.indexOf('const ballCovered = ')
+  assert.ok(layoutAt > 0 && coveredAt > 0, '并排布局与"球被压住"判定都必须存在')
+  assert.ok(coveredAt > layoutAt, 'ballCovered 读了 layout,声明必须排在 layout 之后')
+  // 顺序判定要覆盖到渲染出口:判定结果必须真的传进 FloatBall
+  assert.match(body, /covered: ballCovered/, '被压住的球要把标记传给 FloatBall')
+})

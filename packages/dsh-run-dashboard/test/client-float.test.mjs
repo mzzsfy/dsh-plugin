@@ -21,8 +21,8 @@ const EXPORTS = [
   'toneOf', 'ballSummary', 'formatDuration', 'durationOfRun', 'orderRuns',
   'visualScaleOf', 'viewportOf', 'clampFloatPlacement', 'snapToEdges', 'ballPlacement', 'ballOf',
   'anchorPlacement', 'isDragMoved',
-  'EDGE_RATIO', 'quadrantOf', 'anchoredAxis',
-  'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement',
+  'EDGE_RATIO', 'quadrantOf', 'anchoredAxis', 'edgeBand',
+  'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement', 'snapToEdgesOnly',
   'clampDrawerWidth', 'renderLog',
 ]
 
@@ -323,9 +323,16 @@ test('serializePlacement:保留四位小数,与 parsePlacement 互逆', () => {
 
 // ---- 源码守卫:落位管线的入参必须齐全 ----
 
-test('settle 的夹取调用必须带上宽高:漏了会夹出 NaN 落点', () => {
-  assert.match(source, /clampFloatPlacement\(\{ \.\.\.snapped, width, height, viewport, scale \}\)/)
-  assert.doesNotMatch(source, /clampFloatPlacement\(\{ \.\.\.snapped, viewport, scale \}\)/)
+test('settle 只做贴边吸附:不再夹取,否则多标签之间落点相差整整一段吸附距离', () => {
+  // D14 实测:拖动落定后再夹取,会把贴边位置改写成带边距的位置(在 8px/44px/100px 吸附带里),
+  // 而别的标签按归一化坐标反解又算出另一个值,两边相差 120px。落定结果必须是"用户亲手放的位置"
+  const start = source.indexOf('const settle = (ballElement) => {')
+  assert.ok(start > 0, '缺少 settle')
+  const body = source.slice(start, source.indexOf('const drag = React.useMemo', start))
+  assert.match(body, /snapToEdgesOnly\(body\)/, '落定必须经过贴边吸附')
+  assert.doesNotMatch(body, /clampFloatPlacement/, '落定不得再夹取:视口变化由渲染期统一夹回')
+  // 渲染期仍然要夹:窗口缩小后球不能停在可视区外
+  assert.match(source, /clampFloatPlacement\(\{ x: ballAt\.x, y: ballAt\.y, width: ballSize\.width, height: ballSize\.height, viewport \}\)/u)
 })
 
 test('拖动落点由 DOM 当前值决定,并且每次渲染都夹一遍视口', () => {
@@ -354,12 +361,22 @@ test('quadrantOf:两端各占两成,中间为 null', () => {
   assert.deepEqual(L.quadrantOf(null), null)
 })
 
-test('anchoredAxis:靠右/下贴边距,居中返回 null 交调用方保留反解值', () => {
-  assert.equal(L.anchoredAxis(1, 1280, 44), 1280 - L.FLOAT_MARGIN - 44)
-  assert.equal(L.anchoredAxis(0, 1280, 44), L.FLOAT_MARGIN)
+test('anchoredAxis:按落定事实决定贴哪条边,没有事实就不贴', () => {
+  // 事实来自拖动落定:1 贴右/下,-1 贴左/上,0 在带内但不在边上,null 没有事实
+  assert.equal(L.anchoredAxis(1, 1280, 44, 1), 1280 - L.FLOAT_MARGIN - 44)
+  assert.equal(L.anchoredAxis(1, 720, 44, 1), 720 - L.FLOAT_MARGIN - 44, '窗口缩到 720 后仍贴右下')
+  assert.equal(L.anchoredAxis(0, 1280, 44, -1), L.FLOAT_MARGIN)
+  assert.equal(L.anchoredAxis(0.5, 1280, 44, 0), null, '带内但不在边上:交给反解值')
+  // 贴边带宽 = min(EDGE_RATIO * 跨度, 吸附带)
+  assert.equal(L.edgeBand(1280), Math.min(1280 * L.EDGE_RATIO, L.FLOAT_EDGE_SNAP))
+  // 实测回归:0.144 * (1280-44) = 178px,不能被认成"贴左边"挪到 8px;
+  // 0.8968 只说明"落在贴边带里",事实为 0 时也不能被认成"贴底"(实测 B 标签被挪了 70px)
+  assert.equal(L.anchoredAxis(0.144, 1280, 44), null)
+  assert.equal(L.anchoredAxis(0.8968, 800, 44, 0), null)
+  assert.equal(L.anchoredAxis(0.8968, 800, 44, 1), 800 - L.FLOAT_MARGIN - 44)
+  // 没有事实时一律不贴:跨标签来的坐标没有落定事实
+  assert.equal(L.anchoredAxis(1, 1280, 44), null)
   assert.equal(L.anchoredAxis(0.5, 1280, 44), null)
-  // 窗口缩到 720 后仍贴右下
-  assert.equal(L.anchoredAxis(1, 720, 44), 720 - L.FLOAT_MARGIN - 44)
 })
 
 // ---- 侧滑窗宽度 ----
@@ -367,7 +384,7 @@ test('anchoredAxis:靠右/下贴边距,居中返回 null 交调用方保留反�
 test('clampDrawerWidth:默认 540,上限 90% 视口,下限 360', () => {
   assert.equal(L.clampDrawerWidth(540, VIEWPORT), 540)
   assert.equal(L.clampDrawerWidth(L.DRAWER_DEFAULT_WIDTH, VIEWPORT), L.DRAWER_DEFAULT_WIDTH)
-  assert.equal(L.clampDrawerWidth(5000, VIEWPORT), Math.round(VIEWPORT.width * L.DRAWER_MAX_RATIO))
+  assert.equal(L.clampDrawerWidth(5000, VIEWPORT), Math.floor(VIEWPORT.width * L.DRAWER_MAX_RATIO))
   assert.equal(L.clampDrawerWidth(10, VIEWPORT), L.DRAWER_MIN_WIDTH)
   assert.equal(L.clampDrawerWidth(Number.NaN, VIEWPORT), L.DRAWER_DEFAULT_WIDTH)
   assert.equal(L.clampDrawerWidth(540, null), 540)
@@ -376,6 +393,17 @@ test('clampDrawerWidth:默认 540,上限 90% 视口,下限 360', () => {
 test('clampDrawerWidth:窄视口以 90% 上限为准,不再被最小宽度顶破', () => {
   // 视口 320:上界 288 < 最小宽度 360,结果必须 <= 288
   assert.equal(L.clampDrawerWidth(540, { width: 320, height: 600 }), 288)
+})
+
+test('clampDrawerWidth:上限取整方向向下,任何视口宽度下都不越过 90%', () => {
+  // D03 实测:375 视口下曾给出 338(90.13%),超出视口 0.5px。上限必须是整像素的向下取整
+  for (const width of [320, 360, 375, 414, 720, 1280]) {
+    const max = L.clampDrawerWidth(99999, { width, height: 800 })
+    assert.ok(max * 100 <= width * 90, `视口 ${width} 下上限 ${max} 越过 90%`)
+    assert.equal(max, Math.floor(width * L.DRAWER_MAX_RATIO))
+  }
+  // 实测值:375 视口下窗宽 337(89.87%),视口内的其余空间足够拖动与触摸
+  assert.equal(L.clampDrawerWidth(99999, { width: 375, height: 667 }), 337)
 })
 
 // ---- 日志渲染 ----
@@ -436,4 +464,65 @@ test('client.js 侧滑窗宽度由 clampDrawerWidth 收口,不遮罩', () => {
   assert.match(source, /function QuickPeek\([\s\S]{0,800}className: 'rd-peek'/, '快速浮层根节点用 rd-peek')
   assert.ok(/\.rd-peek\{[^\n]*pointer-events:auto/.test(source), '快速浮层自己接管指针事件')
   assert.ok(/\.rd-drawer\{[^\n]*pointer-events:auto/.test(source), '侧滑窗自己接管指针事件')
+})
+
+// ---- 实测暴露的四个缺陷:D14 键盘 / 多标签 / 工具条类名 / 窄屏宽度(2026-12-09 隔离宿主实测) ----
+
+test('client.js 键盘焦点环:球与浮层/侧滑窗里的控件都必须自带可见焦点样式', () => {
+  // 浮层根是 pointer-events:none 的独立层,宿主全局的焦点样式到不了这里;不加自带规则,
+  // Tab 到球时只有浏览器默认环(实测为空),键盘用户看不出焦点在哪
+  assert.match(source, /\.rd-ball:focus-visible\{outline:2px solid var\(--dsw-alias-state-business-primary\)/, '球必须有焦点环')
+  assert.match(source, /\.rd-overlay button:focus-visible[^{]*\{outline:2px solid var\(--dsw-alias-state-business-primary\)/, '浮层内按钮必须有焦点环')
+  assert.match(source, /\.rd-ball--covered\{visibility:hidden\}/, '球被侧滑窗压住时不得留在 Tab 链里')
+  // 球是真实按钮:原生 Tab/Enter/Space 可激活,不许改成 div + 手写 role
+  assert.match(source, /function FloatBall\(\{[\s\S]{0,1600}return h\('button', \{/, '球必须是真实 button')
+})
+
+test('client.js Esc 关闭浮层与侧滑窗:监听挂在形态切换上,且按形态分流', () => {
+  const start = source.indexOf("if (event.key !== 'Escape'")
+  assert.ok(start > 0, '缺少 Esc 处理')
+  const body = source.slice(start, start + 1600)
+  assert.match(body, /if \(mode === 'peek'\) \{\s*setMode\('ball'\)/, '浮层形态下 Esc 直接回球形态')
+  assert.match(body, /closeDrawerWindows\(/, '侧滑窗形态下 Esc 关窗')
+  // 依赖了就必须随形态重挂:闭包里读 mode,依赖数组漏掉 mode 会一直读到旧值
+  const effectEnd = source.indexOf('}, [mode])', start)
+  assert.ok(effectEnd > start, 'Esc 监听的 effect 必须依赖 mode')
+  // 搜索框里按 Esc 先给输入框(原生清空),不清窗
+  assert.match(body, /insideSearch/, '搜索框内的 Esc 不得被抢走')
+})
+
+test('client.js 工具条按钮的类名不能被调用方传进来的追加类顶掉', () => {
+  const start = source.indexOf('const barButton = (props, text)')
+  const body = source.slice(start, start + 400)
+  const spread = body.indexOf('...props')
+  const className = body.indexOf("className: 'rd-btn'")
+  assert.ok(spread >= 0 && className > spread, 'props 必须在基础类名之前展开,否则 rd-btn 尺寸口径丢失')
+})
+
+test('client.js 球位跨标签同步:localStorage 的 storage 事件要能让本页按同一份坐标落位', () => {
+  // 实测:两个标签共用归一化坐标,但 B 标签不刷新就停在旧位置,storage 事件到了却没人听
+  assert.match(source, /addEventListener\('storage', read\)/, '必须监听 storage 事件')
+  assert.match(source, /storedRef\.current = serializePlacement\(ratio\)/, '自己写出去的那一份要登记,免得回声重算')
+  assert.match(source, /if \(raw === storedRef\.current\) return/, '自己写出去的回声必须忽略')
+  // 形态存 sessionStorage:各标签独立,不跨页同步
+  assert.match(source, /sessionStorage\.setItem\(DRAWER_PREF_KEY/, '形态偏好必须存 sessionStorage')
+  assert.doesNotMatch(source, /localStorage\.setItem\(DRAWER_PREF_KEY/, '形态偏好不得写进 localStorage(会跨标签串形态)')
+})
+
+test('snapToEdgesOnly:吸附带外原样保留,带内贴边,只有越出视口的才收回', () => {
+  // 落定后的位置必须能原样反解回来:否则来源标签停在 x=178,别的标签按归一化坐标反解成 x=8
+  const viewport = { width: 1280, height: 800 }
+  const spot = { x: 178, y: 178, width: 44, height: 44 }
+  assert.deepEqual(L.snapToEdgesOnly({ ...spot, viewport }), { x: 178, y: 178 }, '带外的位置必须原样保留')
+  // 落点贴边(用户就是拖到边上)同样原样保留,不再被夹进边距
+  assert.deepEqual(L.snapToEdgesOnly({ x: 8, y: 8, width: 44, height: 44, viewport }), { x: 8, y: 8 })
+  // 越出视口的才收回:拖动中松手可能在视口外
+  assert.deepEqual(L.snapToEdgesOnly({ x: 5000, y: -40, width: 44, height: 44, viewport }), { x: 1280 - 8 - 44, y: 8 })
+  // 吸附:距边在吸附带内就把那条边贴死;带外一格不动
+  assert.deepEqual(L.snapToEdges({ x: 60, y: 60, width: 44, height: 44, viewport }), { x: 8, y: 8 }, '距边 52px 在 100px 吸附带内,贴到边距')
+  assert.deepEqual(L.snapToEdges({ x: 300, y: 300, width: 44, height: 44, viewport }), { x: 300, y: 300 }, '带外不动')
+  // 归一化往返:落定(吸附后)的坐标必须能由存储值 1px 内反解回来
+  const ratio = L.normalizePlacement({ ...spot, viewport })
+  const back = L.denormalizePlacement({ ratio, width: 44, height: 44, viewport })
+  assert.ok(Math.abs(back.x - spot.x) <= 1 && Math.abs(back.y - spot.y) <= 1, '反解必须与落点一致')
 })

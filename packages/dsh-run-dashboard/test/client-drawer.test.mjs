@@ -180,9 +180,9 @@ test('layoutDrawers:避让量同样精确反映在右缘上', () => {
 
 // ---- 宽度上下限与下限阶梯 ----
 test('drawerMaxWidth:视口 90% 减避让,避让吃掉上限时退回 90%', () => {
-  assert.equal(L.drawerMaxWidth(VIEWPORT, 0), Math.round(1280 * L.DRAWER_MAX_RATIO))
-  assert.equal(L.drawerMaxWidth(VIEWPORT, 300), Math.round(1280 * L.DRAWER_MAX_RATIO) - 300)
-  assert.equal(L.drawerMaxWidth(VIEWPORT, 5000), Math.round(1280 * L.DRAWER_MAX_RATIO))
+  assert.equal(L.drawerMaxWidth(VIEWPORT, 0), Math.floor(1280 * L.DRAWER_MAX_RATIO))
+  assert.equal(L.drawerMaxWidth(VIEWPORT, 300), Math.floor(1280 * L.DRAWER_MAX_RATIO) - 300)
+  assert.equal(L.drawerMaxWidth(VIEWPORT, 5000), Math.floor(1280 * L.DRAWER_MAX_RATIO))
   assert.equal(L.drawerMaxWidth(null), L.DRAWER_DEFAULT_WIDTH)
 })
 
@@ -201,7 +201,7 @@ test('clampDrawerWidth:三窗并排时下限按分摊,不再把每扇都顶到 3
   const one = L.clampDrawerWidth(540, VIEWPORT, { count: 1 })
   assert.equal(one, 540, '单窗不受分摊影响')
   // 上限仍是 90% 视口(1280 下三扇 360 装得下,分摊下限仍是 360)
-  assert.equal(L.clampDrawerWidth(9999, VIEWPORT, { count: 3 }), Math.round(1280 * L.DRAWER_MAX_RATIO))
+  assert.equal(L.clampDrawerWidth(9999, VIEWPORT, { count: 3 }), Math.floor(1280 * L.DRAWER_MAX_RATIO))
   assert.equal(L.clampDrawerWidth(10, VIEWPORT, { count: 3 }), L.DRAWER_MIN_WIDTH)
 })
 
@@ -222,7 +222,7 @@ test('clampDrawerWidth:窄视口下三扇必须同时装得下(下限降到分�
 })
 
 test('clampDrawerWidth:并排时避让量同步收窄上限', () => {
-  assert.equal(L.clampDrawerWidth(5000, VIEWPORT, { avoid: 200 }), Math.round(1280 * L.DRAWER_MAX_RATIO) - 200)
+  assert.equal(L.clampDrawerWidth(5000, VIEWPORT, { avoid: 200 }), Math.floor(1280 * L.DRAWER_MAX_RATIO) - 200)
 })
 
 // ---- 窗口集合:打开 / 聚焦 / 替换 / 关闭 / z 序 ----
@@ -327,7 +327,7 @@ test('drawerWidthFromDrag:向左拖变宽、向右拖变窄,夹在上下限内',
   assert.equal(L.drawerWidthFromDrag({ ...base, x: 600 }), 500)
   assert.equal(L.drawerWidthFromDrag({ ...base, x: 800 }), L.DRAWER_MIN_WIDTH, '变窄到设计下限停住')
   // 越过上限
-  assert.equal(L.drawerWidthFromDrag({ ...base, x: -5000 }), Math.round(1280 * L.DRAWER_MAX_RATIO))
+  assert.equal(L.drawerWidthFromDrag({ ...base, x: -5000 }), Math.floor(1280 * L.DRAWER_MAX_RATIO))
   // 越过下限(三窗分摊下限)
   const floor = L.clampDrawerWidth(0, VIEWPORT, { count: 3 })
   assert.equal(L.drawerWidthFromDrag({ ...base, x: 5000 }), floor)
