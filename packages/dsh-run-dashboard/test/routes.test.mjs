@@ -265,6 +265,17 @@ test('POST /runs/:id/stop:未知 id 回 404', async (t) => {
   assert.equal(response.status, 404)
 })
 
+// 非法百分号编码曾让 decodeURIComponent 抛 URIError,被外层收敛成 500:
+// 形状认得但没有合法 id,必须是 400 结构化错误(威胁面:乱码 URL 直接打进路由层)
+test('GET /runs/:id:非法百分号编码回 400 而不是 500', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  for (const pathname of [`${API}/runs/%E0%A4%A/log`, `${API}/runs/%ZZ`, `${API}/runs/%E0%A4%A/stop`]) {
+    const response = await json(port, pathname)
+    assert.equal(response.status, 400, pathname)
+    assert.equal(response.body.error.code, 'request/path', pathname)
+  }
+})
+
 test('GET /runs/:id/log:按 since 字节游标取增量,帧形状与 bus 一致(含 from/to)', async (t) => {
   const { port, subprocess } = await boot(t, { configs: CONFIGS })
   const started = await postJson(port, `${API}/runs`, { configId: 'srv' })

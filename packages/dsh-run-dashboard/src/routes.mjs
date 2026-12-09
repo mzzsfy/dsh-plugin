@@ -60,14 +60,27 @@ export async function readJsonBody(req, limit = BODY_LIMIT_BYTES) {
 
 // /runs/:id 与 /runs/:id/<action>;id 可能含 # 与 :(配置 id 允许),按段切。
 // /runs/file 是保留形状:它比任何实例 id 都短且固定,先认它,否则会被当成 id 为 file 的实例
+// 非法百分号编码(乱码 URL、%ZZ)解析不成 id,一律按"没有这个实例"处理,不能抛到路由层
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return null
+  }
+}
+
 function matchRunPath(pathname) {
   if (pathname === ROUTES.runs) return { kind: 'collection' }
   if (pathname === RUN_FILE_ROUTE) return { kind: 'file' }
   if (!pathname.startsWith(`${ROUTES.runs}/`)) return null
   const segments = pathname.slice(ROUTES.runs.length + 1).split('/')
-  if (segments.length === 1 && segments[0] !== '') return { kind: 'item', runId: decodeURIComponent(segments[0]) }
+  if (segments.length === 1 && segments[0] !== '') {
+    const runId = decodeSegment(segments[0])
+    return runId === null ? { kind: 'item', runId: null } : { kind: 'item', runId }
+  }
   if (segments.length === 2 && segments[0] !== '') {
-    return { kind: segments[1], runId: decodeURIComponent(segments[0]) }
+    const runId = decodeSegment(segments[0])
+    return runId === null ? { kind: segments[1], runId: null } : { kind: segments[1], runId }
   }
   return null
 }
@@ -447,6 +460,8 @@ export function createRouter({
 
     const matched = matchRunPath(pathname)
     if (matched !== null) {
+      // 编码不合法或为空段:形状认得但没有合法 id,按实例不存在收敛,不进任何处理器
+      if (matched.runId === null) return fail(res, { code: 'request/path', message: '实例 id 不是合法的 URL 编码' })
       if (matched.kind === 'collection' && method === 'GET') return handleCollection(res, url)
       if (matched.kind === 'collection' && method === 'POST') return handleStart(req, res)
       // /runs/file 必须先于 collection 之外的段匹配:file 形状固定,不与实例 id 抢
