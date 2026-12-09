@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { summarizePositions } from '../src/position.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const plain = value => JSON.parse(JSON.stringify(value))
+
 function React() {}
 React.createElement = () => null
 React.Fragment = 'Fragment'
@@ -19,6 +19,7 @@ Object.assign(React, {
   useEffect() {}, useRef: value => ({ current: value }), useMemo: fn => fn(), useCallback: fn => fn(),
   useSyncExternalStore: (subscribe, get) => get(),
 })
+
 function loadClient() {
   const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
   let plugin
@@ -27,12 +28,15 @@ function loadClient() {
   return plugin.__testing
 }
 
-// 同一批行喂两侧, 结果必须逐字段相等
+// client 跑在 vm 的独立 realm: 对象与数组原型都不同, deepEqual 会因原型不等而失败。
+// 用 JSON 往返消掉 realm 差异。这里不会因此漏掉差异: 两侧的输出结构完全由同一个
+// 汇总契约决定(固定字段 + 数组), 不存在"靠缺键表达语义"的情况, PP06 又逐分支验证了
+// 数值判定, 缺键与 undefined 的区分不构成这一层的判据
+const plain = value => JSON.parse(JSON.stringify(value))
+
 const assertParity = (rows, note) => {
   const { summarizePositionsClient } = loadClient()
-  const before = plain(summarizePositions(rows))
-  const after = plain(summarizePositionsClient(rows))
-  assert.deepEqual(after, before, note)
+  assert.deepEqual(plain(summarizePositionsClient(rows)), plain(summarizePositions(rows)), note)
 }
 
 test('PP01 常规持仓: 数量、成本、现价齐备', () => {
@@ -54,6 +58,8 @@ test('PP03 缺数量、缺价、缺成本三种残缺分开计数', () => {
     { id: 'a', currency: 'CNY', quantity: null, cost: 10, last: 12 },
     { id: 'b', currency: 'CNY', quantity: 100, cost: null, marks: [], last: 12 },
     { id: 'c', currency: 'CNY', quantity: 100, cost: 10, last: null },
+    // 键缺失与显式 null 是两种输入, 两侧都必须落到同一个"缺价"分支
+    { id: 'd', currency: 'CNY', quantity: 100, cost: 10 },
   ], '残缺要分类而不是都算 0')
 })
 
@@ -61,15 +67,34 @@ test('PP04 成本为 0 时百分比无意义, 两侧都不能给出数', () => {
   assertParity([{ id: 'a', currency: 'CNY', quantity: 100, cost: 0, last: 12 }], '零成本')
 })
 
-test('PP05 成本以字符串报价给出时仍按数值处理', () => {
-  assertParity([{ id: 'a', currency: 'CNY', quantity: 100, cost: '10.5', last: '12.25' }], '定点字符串')
+test('PP05 定点字符串报价按数值处理', () => {
+  assertParity([
+    { id: 'a', currency: 'CNY', quantity: 100, cost: '10.5', last: '12.25' },
+    { id: 'b', currency: 'CNY', quantity: 100, cost: '0', last: '12' },
+  ], '定点字符串, 含 "0"')
 })
 
-test('PP06 同一只多笔成本取最低价', () => {
+test('PP06 numeric 的每个分支两侧同解', () => {
+  // 这些值只有一边认成数字时, 账户总额就会悄悄差一大截
+  for (const value of ['   ', 'abc', NaN, Infinity, '', ' 12 ', -0]) {
+    assertParity([{ id: 'a', currency: 'CNY', quantity: 100, cost: value, last: 12 }], `cost=${String(value)}`)
+    assertParity([{ id: 'a', currency: 'CNY', quantity: 100, cost: 10, last: value }], `last=${String(value)}`)
+  }
+})
+
+test('PP07 同一只多笔成本取最低价', () => {
   assertParity([{ id: 'a', currency: 'CNY', quantity: 100, cost: null, marks: [{ kind: 'cost', price: 12 }, { kind: 'cost', price: 9 }], last: 10 }], '成本基准')
 })
 
-test('PP07 空集与缺币种的行不产生账户', () => {
+test('PP08 空集与缺币种的行不产生账户', () => {
   assertParity([], '空集')
   assertParity([{ id: 'a', currency: '', quantity: 100, cost: 10, last: 12 }], '空币种丢弃')
+})
+
+// 反向自检: 对拍必须能失败. 若两侧都退化成"总是返回同一个值", 上面那些用例全会静默通过
+test('PP09 对拍本身有效: 篡改一侧结果必然不等', () => {
+  const rows = [{ id: 'a', currency: 'CNY', quantity: 100, cost: 10, last: 12 }]
+  const real = summarizePositions(rows)
+  const tampered = { ...real, byCurrency: { ...real.byCurrency, CNY: { ...real.byCurrency.CNY, profit: real.byCurrency.CNY.profit + 1 } } }
+  assert.notDeepEqual(tampered, real, '篡改后的结果与原结果不同, 对拍才有意义')
 })

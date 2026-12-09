@@ -126,3 +126,21 @@ test('DP09 已录数量但缺成本时提示录成本, 不说"录入数量后"',
   assert.match(text, /录入成本价后才能算仓位盈亏/)
   assert.doesNotMatch(text, /录入数量后/)
 })
+
+test('DP10 数量填 0 表示已清仓, 不提示"暂无现价"', async () => {
+  const { Detail } = await load()
+  // 0 股是清仓而不是缺数据: 说成"暂无现价"会让用户以为还有仓位只是取不到价
+  const cleared = { ...item, marks: [], quantity: 0 }
+  const text = textOf(Detail({ runtime: { updateView() {}, mutate() {} }, state: { data: { control: { watchlist: { order: [item.id], items: { [item.id]: cleared } } }, quotes: {} }, busy: {}, view: { detailId: item.id } } }))
+  assert.match(text, /已清仓，没有仓位盈亏/)
+})
+
+test('DP11 同步中同时报上次失败原因, 且不再同时弹失败横幅', async () => {
+  const { BrowseView } = await load()
+  const state = { busy: { browse: false, sync: false }, data: { serverEpoch: 'e', routingRevision: 1, control: { watchlist: { items: {} } } }, view: { view: 'browse', browseMarket: 'XSHG', browseRows: [], browseSyncing: true, browseSyncError: { code: 'NETWORK', message: '来源不可达' } } }
+  const node = BrowseView({ runtime: { updateView() {}, sync() {} }, state })
+  const text = textOf(node)
+  assert.match(text, /目录同步中，但上次失败：来源不可达/)
+  // 横幅上的"重试同步"在同步中本就点不动, 与进度文案同时出现会给用户两个说法
+  assert.doesNotMatch(text, /目录同步失败/)
+})

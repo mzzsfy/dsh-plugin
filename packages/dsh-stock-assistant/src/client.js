@@ -2725,6 +2725,7 @@ window.__ModuleLoader__.load({
               // 三种原因分开说: 用户已经录了数量却被告知"录入数量后…", 会以为数量没保存上
               ? h('p', { className: 'ssb-form-hint' }, quantity == null
                 ? '录入数量后，这里按成本价与现价算出仓位盈亏。'
+                : quantity === 0 ? '已清仓，没有仓位盈亏。'
                 : !Number.isFinite(costBase) ? '录入成本价后才能算仓位盈亏。'
                 : '该只暂无现价，暂算不出仓位盈亏。')
               : h('p', { className: 'ssb-po-summary' }, `${quantityText} · 仓位盈亏 ${positionPl > 0 ? '+' : ''}${formatAmount(positionPl, { zeroIsMissing: false })}（${plTextOf(costPl)}）`)),
@@ -3620,8 +3621,11 @@ window.__ModuleLoader__.load({
     const FLOW_MARKET_LABELS = new Map(FLOW_MARKETS)
     const marketLabelOf = market => FLOW_MARKET_LABELS.get(market) ?? market
     const pctTextOf = value => Number.isFinite(value) ? `${signed(value.toFixed(2))}%` : '—'
+    // 成分股数缺失(null)与真为 0 都当"最小的一只"处理: 云图要表达的是面积对比,
+    // 一个没有成分股数的板块仍要占一块可见面积, 否则用户看不出它存在
+    const FLOW_COUNT_FLOOR = 1
     const flowTiles = items => {
-      const weights = items.map(item => Math.sqrt(Math.max(1, item.count ?? 1)))
+      const weights = items.map(item => Math.sqrt(Math.max(FLOW_COUNT_FLOOR, item.count ?? FLOW_COUNT_FLOOR)))
       const max = Math.max(...weights, 1)
       return items.map((item, index) => ({ ...item, weight: Math.max(FLOW_MIN_WEIGHT, weights[index] / max) }))
     }
@@ -3667,11 +3671,13 @@ window.__ModuleLoader__.load({
           const fmt = raw => { if (raw == null || raw === '') return '—'; const n = Number(raw); return Number.isFinite(n) ? `${n >= 0 ? '+' : ''}${raw}` : '—' }
           return h('div', { className: 'ssb-banner ssb-banner-ok', style: { margin: '12px 16px 0' } }, `${ov.name} ${ov.last ?? '—'}`, h('span', { className: `ssb-number${tone}` }, `${fmt(ov.change)}（${fmt(ov.changePct)}%）`), h('span', { className: 'ssb-muted' }, `${ov.source} · ${ov.delayKind === 'unknown' ? '延迟未知' : delayText(ov)}`))
         })() : null,
-        view.browseSyncError ? h('div', { className: 'ssb-banner', role: 'alert' },
+        // 失败横幅只在"没在重试"时出现: 重试期间有独立的进度文案会带上失败原因,
+        // 两条一起出现会让用户看到两个说法, 而横幅上的"重试同步"在同步中本就点不动
+        view.browseSyncError && !view.browseSyncing ? h('div', { className: 'ssb-banner', role: 'alert' },
           h('span', null, `目录同步失败：${view.browseSyncError.message || view.browseSyncError.code || '未知原因'}`),
           h(Button, { disabled: busy.sync, onClick: quiet(() => runtime.sync(view.browseMarket)) }, '重试同步'),
           h(Button, { onClick: () => runtime.updateView({ view: 'list', overlay: 'settings' }) }, '前往设置')) : null,
-        !rows?.length ? busy.browse ? h('div', { className: 'ssb-empty', role: 'status' }, '加载市场目录…') : view.browseSyncError ? null :
+        !rows?.length ? busy.browse ? h('div', { className: 'ssb-empty', role: 'status' }, '加载市场目录…') : view.browseSyncError && !view.browseSyncing ? null :
           h('div', { className: 'ssb-empty', role: 'status' }, view.browseSyncing
             // 重试期间也要把上次失败说出来: 只说"同步中"会让来源不可达看起来像在正常等待
             ? h('p', null, view.browseSyncError
@@ -3958,7 +3964,8 @@ window.__ModuleLoader__.load({
         h('h3', null, '目录缓存'), h('div', { className: 'ssb-toolbar' }, ...Object.keys(BROWSE_MARKETS).filter(market => state.data.control.routes.some(r => ['catalog', 'calendar'].includes(r.capability) && r.market === market)).map(market => h(Button, { key: market, disabled: state.busy.sync || state.data.catalogs.some(c => c.market === market && c.syncing), onClick: quiet(async () => { const results = await runtime.sync(market); const errors = (results ?? []).filter(r => !r.ok); if (errors.length) tools.toast?.show(errors.map(r => r.error.message).join('；'), { kind: 'error' }) }) }, `同步${BROWSE_MARKETS[market]}`))),
         h('div', { 'aria-live': 'polite' }, ...state.data.catalogs.map(c => {
            const progress = c.progress ? `（${c.progress.loaded} / ${c.progress.total}）` : ''
-           const status = c.syncing ? `同步中${progress}` : c.syncError ? `同步失败：${c.syncError.message}` : c.complete && c.fetchedAt != null ? timeText(c.fetchedAt) : '未同步'
+           // 同步中也要带上上次失败: 只说"同步中"会让来源不可达看起来像在正常等待
+           const status = c.syncing ? `同步中${progress}${c.syncError ? `（上次失败：${c.syncError.message}）` : ''}` : c.syncError ? `同步失败：${c.syncError.message}` : c.complete && c.fetchedAt != null ? timeText(c.fetchedAt) : '未同步'
            const retry = c.retryAfterMs > 0 ? ` · ${Math.ceil(c.retryAfterMs / 1000)} 秒后可重试` : ''
            return h('p', { key: `${c.market}:${c.capability}`, className: 'ssb-muted' }, `${BROWSE_MARKETS[c.market]} · ${CAP_LABEL[c.capability]} · ${status}${retry}${c.complete && (c.stale || c.syncing || c.syncError) ? ' · 保留旧缓存' : ''}`)
          })),
@@ -4435,7 +4442,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })
