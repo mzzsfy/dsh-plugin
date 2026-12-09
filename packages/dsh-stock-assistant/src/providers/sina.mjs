@@ -10,11 +10,39 @@ const FLOW_URL = 'https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php'
 const FLOW_COL = { code: 0, name: 1, count: 2, changePct: 5, volume: 6, amount: 7 }
 const FLOW_BODY = /=\s*(\{[\s\S]*\})/
 // 空字段与缺字段一律给 null: Number('') 是 0, 直接用会把"没给"画成"零"
+// 板块成分股: 板块级接口只给汇总, 个股明细与市值要走成分股接口, node 参数就是板块 key
+const MEMBERS_URL = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData'
+const MEMBERS_PAGE_SIZE = 100, MEMBERS_PAGE_LIMIT = 6
+// 第二层只取成交额前 N 个板块: 它们在图上占绝大部分面积, 全量拉会把每分钟额度打爆
+const MEMBERS_SECTOR_LIMIT = 8
+// 成分股返回的 symbol 带交易所前缀: sh/sz 决定个股属于哪个市场
+const FLOW_MARKET_OF = symbol => String(symbol ?? '').startsWith('sh') ? 'XSHG' : 'XSHE'
+
 const numericOrNull = value => {
-  const text = (value ?? '').trim()
+  // 板块接口给字符串, 成分股接口给数字, 两种都认; 非数字类型不能落到 trim 上
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'string') return null
+  const text = value.trim()
   if (!text) return null
   const parsed = Number(text)
   return Number.isFinite(parsed) ? parsed : null
+}
+// 成分股: 云图第二层要个股的市值与涨跌。一次拉全部板块的个股会把额度打爆,
+// 所以只取成交额靠前的若干板块 —— 它们在图上本来就占大部分面积
+async function membersOf(items, ctx) {
+  const top = [...items].sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0)).slice(0, MEMBERS_SECTOR_LIMIT)
+  const groups = {}
+  for (const sector of top) {
+    try {
+      const detail = await sina.members({ sector: sector.code }, ctx)
+      groups[sector.code] = detail.items
+    } catch (e) {
+      // 单个板块拉不到不该毁掉整张图: 那一块只显示行业自身
+      if (ctx.signal?.aborted) throw e
+      groups[sector.code] = []
+    }
+  }
+  return groups
 }
 // 报价前缀与币种随市场派生(单一事实源);美股代码在来源侧是小写
 const BY_MARKET = {
@@ -141,6 +169,39 @@ export const sina = {
   },
   // 行业板块: 新浪一次返回全部板块, 不需要分页。只有沪深有这份数据, 其他市场明确拒绝,
   // 不能回空表——空表会被当成"这个市场今天全平", 而实际是根本没有来源
+  // 板块成分股: 云图第二层要的是个股的市值与涨跌, 板块级接口给不了
+  async members(request, ctx) {
+    const sector = request.sector
+    if (typeof sector !== 'string' || !sector) throw new StockError('INVALID_REQUEST', '缺少板块标识', 400)
+    const rows = []
+    for (let page = 1; page <= MEMBERS_PAGE_LIMIT; page += 1) {
+      const url = `${MEMBERS_URL}?page=${page}&num=${MEMBERS_PAGE_SIZE}&sort=mktcap&asc=0&node=${encodeURIComponent(sector)}`
+      let response
+      try { response = await ctx.fetch(url, { signal: ctx.signal, headers: HEADERS, redirect: 'error' }) }
+      catch (e) {
+        if (e?.name === 'AbortError' || ctx.signal?.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
+        if (e instanceof StockError) throw e
+        throw new StockError('NETWORK', '无法连接板块成分来源', 502, { retryable: true })
+      }
+      if (!response.ok) { response.body?.cancel().catch(() => {}); throw new StockError('NETWORK', '板块成分来源暂不可用', 502, { retryable: true }) }
+      let page_rows
+      try { page_rows = await response.json() } catch { throw new StockError('BAD_PAYLOAD', '成分股响应不是合法 JSON', 502) }
+      // 空页是正常结束: 上游没有总数, 只能翻到没有为止
+      if (!Array.isArray(page_rows) || !page_rows.length) break
+      rows.push(...page_rows)
+      if (page_rows.length < MEMBERS_PAGE_SIZE) break
+    }
+    const items = rows.flatMap(row => {
+      const code = row?.code, name = row?.name
+      if (!code || !name) return []
+      // 市值缺失时置 null: 没有市值就画不出面积, 由上层决定是跳过还是退回别的口径
+      const marketCap = numericOrNull(row.nmc) ?? numericOrNull(row.mktcap)
+      const changePct = numericOrNull(row.changepercent)
+      if (changePct === null) return []
+      return [{ id: `${FLOW_MARKET_OF(row.symbol)}:equity:${code}`, exchange: FLOW_MARKET_OF(row.symbol), code, name, marketCap, changePct, amount: numericOrNull(row.amount) }]
+    })
+    return { sector, items }
+  },
   async flow(request, ctx) {
     const market = request.market
     if (!FLOW_MARKETS.has(market)) throw new StockError('UNSUPPORTED_MARKET', `新浪板块只提供沪深市场，不提供 ${market}`, 400)
@@ -176,8 +237,9 @@ export const sina = {
       const volume = numericOrNull(cols[FLOW_COL.volume])
       return [{ code, name, changePct, count: Number.isFinite(count) ? count : null, amount, volume }]
     })
-    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), market, items }
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), market, items, members: await membersOf(items, ctx) }
   },
+
   async quotes(request, ctx) {
     const symbols = new Map(request.securities.map(s => [symbolOf(s), s]))
     let response

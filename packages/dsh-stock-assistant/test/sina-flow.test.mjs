@@ -61,3 +61,22 @@ test('SB06 请求显式禁止跟随重定向', async () => {
   await sina.flow({ market: 'XSHG', providerInstanceId: 'sn' }, ctx)
   assert.equal(seen.redirect, 'error')
 })
+
+// 真云图要有个股: 板块接口只给汇总, 双层嵌套必须再拉一次成分股
+test('SB07 拉板块成分股, 带出市值与涨跌幅', async () => {
+  const { sina } = await import('../src/providers/sina.mjs')
+  const calls = []
+  const ctx = {
+    signal: undefined,
+    fetch: async url => {
+      calls.push(url)
+      const rows = [{ symbol: 'sh600176', code: '600176', name: '中国巨石', trade: '28.130', changepercent: 0.52, mktcap: 1066000, nmc: 1066000, amount: 293880000 }]
+      return { ok: true, status: 200, text: async () => JSON.stringify(rows), json: async () => rows, arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(rows)).buffer }
+    },
+  }
+  const out = await sina.members({ sector: 'new_blhy', market: 'XSHG' }, ctx)
+  assert.match(calls[0], /node=new_blhy/, '按板块 key 取成分股')
+  assert.deepEqual(out.items.map(item => item.name), ['中国巨石'])
+  assert.equal(out.items[0].marketCap, 1066000)
+  assert.equal(out.items[0].changePct, 0.52)
+})

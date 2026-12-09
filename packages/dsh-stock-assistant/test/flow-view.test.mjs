@@ -31,6 +31,8 @@ const textOf = node => {
   if (node == null || node === false) return ''
   if (typeof node === 'string' || typeof node === 'number') return String(node)
   if (Array.isArray(node)) return node.map(textOf).join(' ')
+  // 函数组件要真的调用才看得到它产出什么, 否则只能看到 {type: fn}
+  if (typeof node.type === 'function') return textOf(node.type(node.props))
   if (node.props) return textOf(node.props.children)
   return ''
 }
@@ -96,4 +98,33 @@ test('CF08 云图有面积口径切换与图例说明', async () => {
   for (const label of ['成交额', '成交量', '成分股']) assert.match(text, new RegExp(label), `有${label}口径按钮`)
   // 面积口径不说明白, 用户没法知道这块大是因为成交多还是成分股多
   assert.match(text, /面积代表成交额，颜色代表涨跌幅/)
+})
+
+// 真云图必须有第二层: 个股进得来, 面积按市值分。
+// 单层平铺看不出"这个行业涨, 但涨的只有一只票"
+test('CF09 行业块内按个股市值铺个股', async () => {
+  const { FlowView } = load().__testing
+  const state = {
+    busy: {}, view: { flowMarket: 'XSHG', flowSize: 'amount' },
+    flow: { market: 'XSHG', items: [{ code: 'a', name: '玻璃行业', changePct: 2.5, count: 2, amount: 1000, volume: 10 }],
+      members: { a: [{ id: 'XSHG:equity:600176', name: '中国巨石', changePct: 0.52, marketCap: 300 }, { id: 'XSHG:equity:600660', name: '福耀玻璃', changePct: -1.1, marketCap: 100 }] } },
+  }
+  const node = FlowView({ runtime: { updateView() {}, loadFlow() {} }, state })
+  const text = textOf(node)
+  assert.match(text, /玻璃行业/, '行业名')
+  assert.match(text, /中国巨石/, '个股名')
+  assert.match(text, /福耀玻璃/, '个股名')
+  // 面积必须真的按市值分, 不是等分
+  const stocks = []
+  // 函数组件要先展开才看得到内部节点, 与 textOf 同一处理
+  const walk = n => {
+    if (!n || typeof n !== 'object') return
+    if (typeof n.type === 'function') return walk(n.type(n.props))
+    if (n.props?.className?.includes?.('ssb-flow-stock ')) stocks.push(n)
+    for (const kid of [].concat(n.props?.children ?? [])) walk(kid)
+  }
+  walk(node)
+  const area = s => parseFloat(s.props.style.width) * parseFloat(s.props.style.height)
+  assert.ok(stocks.length === 2, '两只个股各一块')
+  assert.ok(Math.abs(area(stocks[0]) / area(stocks[1]) - 3) < 0.01, '面积比等于市值比 3:1')
 })
