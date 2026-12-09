@@ -52,18 +52,48 @@ test('CF02 没有板块来源的市场明说没有, 不画空图', async () => {
   assert.match(text, /暂无板块数据/, '明确说明没有来源')
 })
 
-test('CF03 面积按成分股数归一, 最大板块占满而最小板块仍可见', async () => {
+// 面积口径必须可选: 成分股数不是"规模", 成交额才是。用户要能自己选看哪个维度
+test('CF05 面积口径可切换: 成交额/成交量/成分股数', async () => {
   const { flowTiles } = load().__testing
-  const tiles = flowTiles([{ code: 'a', name: 'A', changePct: 1, count: 100 }, { code: 'b', name: 'B', changePct: 1, count: 1 }])
-  assert.equal(tiles[0].weight, 1, '最大板块权重为 1')
-  // 权重不能为 0: 那会让小板块彻底消失, 用户以为它不存在
-  assert.ok(tiles[1].weight > 0, '最小板块仍有可见权重')
+  const items = [
+    { code: 'a', name: 'A', changePct: 1, count: 10, amount: 1000, volume: 500 },
+    { code: 'b', name: 'B', changePct: 1, count: 100, amount: 100, volume: 5000 },
+  ]
+  const byAmount = flowTiles(items, 'amount')
+  assert.ok(byAmount[0].weight > byAmount[1].weight, '按成交额: A 更大')
+  const byCount = flowTiles(items, 'count')
+  assert.ok(byCount[1].weight > byCount[0].weight, '按成分股数: B 更大')
+  const byVolume = flowTiles(items, 'volume')
+  assert.ok(byVolume[1].weight > byVolume[0].weight, '按成交量: B 更大')
 })
 
-test('CF04 成分股数缺失与为 0 落到同一权重', async () => {
+// 面积要真实反映比例, 不能被下限压成一片等大 —— 之前的 0.18 下限把维度抹平了
+test('CF06 面积按比例铺开, 不设下限', async () => {
   const { flowTiles } = load().__testing
-  // 缺数据与真为 0 在云图里都表示没有可比的数量, 刻意占最小档而不是消失
-  const [, missing, zero] = flowTiles([{ code: 'a', name: 'A', changePct: 1, count: 100 }, { code: 'b', name: 'B', changePct: 1, count: null }, { code: 'c', name: 'C', changePct: 1, count: 0 }])
-  assert.equal(missing.weight, zero.weight, 'null 与 0 同权')
-  assert.ok(missing.weight > 0, '仍可见')
+  const tiles = flowTiles([
+    { code: 'a', name: 'A', changePct: 1, count: 1, amount: 900, volume: 1 },
+    { code: 'b', name: 'B', changePct: 1, count: 1, amount: 100, volume: 1 },
+  ], 'amount')
+  assert.equal(tiles[0].weight, 0.9, '大头占九成')
+  assert.equal(tiles[1].weight, 0.1, '小头占一成')
+})
+
+// 口径缺数据时不能画成 0 面积(会消失), 要退回能用的口径并让调用方知道
+test('CF07 口径缺数据时退回可用口径', async () => {
+  const { flowTiles } = load().__testing
+  const tiles = flowTiles([
+    { code: 'a', name: 'A', changePct: 1, count: 10, amount: null, volume: null },
+    { code: 'b', name: 'B', changePct: 1, count: 20, amount: null, volume: null },
+  ], 'amount')
+  assert.ok(tiles.every(t => t.weight > 0), '不会消失')
+  assert.ok(tiles[1].weight > tiles[0].weight, '退回成分股数口径后仍能比大小')
+})
+
+test('CF08 云图有面积口径切换与图例说明', async () => {
+  const { FlowView } = load().__testing
+  const state = { busy: {}, view: { flowMarket: 'XSHG', flowSize: 'amount' }, flow: { market: 'XSHG', items: [{ code: 'a', name: '玻璃行业', changePct: -1.7, count: 19, amount: 4731318041, volume: 311961172 }] } }
+  const text = textOf(FlowView({ runtime: { updateView() {}, loadFlow() {} }, state }))
+  for (const label of ['成交额', '成交量', '成分股']) assert.match(text, new RegExp(label), `有${label}口径按钮`)
+  // 面积口径不说明白, 用户没法知道这块大是因为成交多还是成分股多
+  assert.match(text, /面积代表成交额，颜色代表涨跌幅/)
 })

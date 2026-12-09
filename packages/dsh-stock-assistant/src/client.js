@@ -3613,21 +3613,28 @@ window.__ModuleLoader__.load({
             item.url ? h('a', { className: 'ssb-info-link', href: item.url, target: '_blank', rel: 'noopener noreferrer' }, '原文') : null))) : null,
           feed && !items.length ? h('p', { className: 'ssb-muted' }, '暂无新快讯。') : null))
     }
-    // 面积权重: 用平方根压缩, 成分股数差几十倍时线性面积会让小板块彻底看不见。
-    // 再设下限, 保证最小板块仍有一块可见面积 —— 用户需要知道它存在, 只是小
-    const FLOW_MIN_WEIGHT = 0.18
     // 板块只覆盖沪深: 其他市场没有免凭据来源, 这里不列出来, 免得给用户一个必然空的入口
     const FLOW_MARKETS = [['XSHG', '沪市'], ['XSHE', '深市']]
     const FLOW_MARKET_LABELS = new Map(FLOW_MARKETS)
     const marketLabelOf = market => FLOW_MARKET_LABELS.get(market) ?? market
     const pctTextOf = value => Number.isFinite(value) ? `${signed(value.toFixed(2))}%` : '—'
-    // 成分股数缺失(null)与真为 0 都当"最小的一只"处理: 云图要表达的是面积对比,
-    // 一个没有成分股数的板块仍要占一块可见面积, 否则用户看不出它存在
-    const FLOW_COUNT_FLOOR = 1
-    const flowTiles = items => {
-      const weights = items.map(item => Math.sqrt(Math.max(FLOW_COUNT_FLOOR, item.count ?? FLOW_COUNT_FLOOR)))
-      const max = Math.max(...weights, 1)
-      return items.map((item, index) => ({ ...item, weight: Math.max(FLOW_MIN_WEIGHT, weights[index] / max) }))
+    // 面积口径: 成分股数不是"规模", 成交额才是。让用户自己选看哪个维度
+    const FLOW_SIZES = [['amount', '成交额'], ['volume', '成交量'], ['count', '成分股']]
+    const FLOW_SIZE_KEYS = FLOW_SIZES.map(([key]) => key)
+    // 某个口径整列都缺时按顺序退回: 全部画成 0 面积等于图消失
+    const flowSizeOf = (item, key) => {
+      const value = item[key]
+      return Number.isFinite(value) && value > 0 ? value : null
+    }
+    const resolveSizeKey = (items, wanted) => FLOW_SIZE_KEYS.find(key => items.some(item => flowSizeOf(item, key) !== null) && key === wanted)
+      || FLOW_SIZE_KEYS.find(key => items.some(item => flowSizeOf(item, key) !== null))
+      || wanted
+    // 面积按真实比例铺开: 不设下限, 设了下限等于把"谁大谁小"这个维度抹平
+    const flowTiles = (items, wanted = 'amount') => {
+      const key = resolveSizeKey(items, wanted)
+      const values = items.map(item => flowSizeOf(item, key) ?? 0)
+      const total = values.reduce((sum, value) => sum + value, 0)
+      return items.map((item, index) => ({ ...item, sizeKey: key, weight: total > 0 ? values[index] / total : 1 / items.length }))
     }
     // 板块云图: 面积=成分股数, 颜色=涨跌幅。只有沪深有来源, 其他市场明说没有
     function FlowView({ runtime, state }) {
@@ -3636,15 +3643,23 @@ window.__ModuleLoader__.load({
       const market = view.flowMarket || 'XSHG'
       const refresh = () => runtime.loadFlow(market)
       React.useEffect(() => { if (!board || board.market !== market) refresh() }, [market])
-      const tiles = board?.market === market && board.items?.length ? flowTiles(board.items) : []
+      const sizeKey = view.flowSize || 'amount'
+      const tiles = board?.market === market && board.items?.length ? flowTiles(board.items, sizeKey) : []
+      // 面积口径由数据决定: 整列缺数据时会退回上一个可用口径, 提示里要说清实际用的是哪个
+      const usedSize = tiles[0]?.sizeKey ?? sizeKey
+      const sizeLabel = FLOW_SIZES.find(([key]) => key === usedSize)?.[1] ?? ''
       return h('section', { className: 'ssb-flow-view' },
         h('div', { className: 'ssb-panel-head' }, h('h2', null, '板块云图'),
           h('div', { className: 'ssb-toolbar' },
             ...FLOW_MARKETS.map(([id, label]) => h(Button, { key: id, primary: market === id, 'aria-pressed': market === id, onClick: () => runtime.updateView({ flowMarket: id }) }, label)),
+            // 面积口径: 换一个维度看同一批板块, 成分股数看的是广度, 成交额看的是资金
+            ...FLOW_SIZES.map(([key, label]) => h(Button, { key, primary: usedSize === key, 'aria-pressed': usedSize === key, title: `面积代表${label}`, onClick: () => runtime.updateView({ flowSize: key }) }, label)),
             h(Button, { disabled: busy.write || view.flowFetching, onClick: quiet(refresh) }, view.flowFetching ? '刷新中…' : '刷新'),
             h(Button, { onClick: () => runtime.updateView({ view: 'list' }) }, '返回自选'))),
         h('div', { className: 'ssb-panel-body' },
           board?.market === market && board.error ? h('p', { className: 'ssb-form-error', role: 'alert' }, board.error) : null,
+          // 面积口径必须在图上说明白: 不说清的话用户没法知道这一块大是因为成交多还是成分股多
+          tiles.length ? h('p', { className: 'ssb-muted ssb-flow-legend' }, `面积代表${sizeLabel}，颜色代表涨跌幅`) : null,
           // 没有来源的市场: 说清是"没有数据来源"而不是"今天没板块"
           board?.unavailable ? h('p', { className: 'ssb-muted' }, `${marketLabelOf(board.market)}暂无板块数据：当前没有可用的板块来源。`) : null,
           tiles.length ? h('div', { className: 'ssb-flow-grid', 'aria-label': '板块涨跌云图' }, ...tiles.map(tile => h('div', {
@@ -4444,7 +4459,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

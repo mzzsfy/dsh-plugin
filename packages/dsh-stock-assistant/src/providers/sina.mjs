@@ -7,8 +7,15 @@ const HEADERS = { Referer: 'https://finance.sina.com.cn/', 'User-Agent': 'Mozill
 const FLOW_MARKETS = new Set(['XSHG', 'XSHE'])
 const FLOW_URL = 'https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php'
 // 板块行是逗号分隔的定长表, 列义由来源固定
-const FLOW_COL = { code: 0, name: 1, count: 2, changePct: 5 }
+const FLOW_COL = { code: 0, name: 1, count: 2, changePct: 5, volume: 6, amount: 7 }
 const FLOW_BODY = /=\s*(\{[\s\S]*\})/
+// 空字段与缺字段一律给 null: Number('') 是 0, 直接用会把"没给"画成"零"
+const numericOrNull = value => {
+  const text = (value ?? '').trim()
+  if (!text) return null
+  const parsed = Number(text)
+  return Number.isFinite(parsed) ? parsed : null
+}
 // 报价前缀与币种随市场派生(单一事实源);美股代码在来源侧是小写
 const BY_MARKET = {
   XSHG: { prefix: 'sh', currency: 'CNY' },
@@ -164,7 +171,10 @@ export const sina = {
       // 成分股数缺省时置 null, 不能退成 0: 0 只还留在协议面上, 由客户端决定怎么画
       const countText = (cols[FLOW_COL.count] ?? '').trim()
       const count = countText ? Number(countText) : null
-      return [{ code, name, changePct, count: Number.isFinite(count) ? count : null }]
+      // 成交额/成交量是面积的备选口径: 它们缺失时同样置 null, 让界面能退回别的口径而不是画成 0 面积
+      const amount = numericOrNull(cols[FLOW_COL.amount])
+      const volume = numericOrNull(cols[FLOW_COL.volume])
+      return [{ code, name, changePct, count: Number.isFinite(count) ? count : null, amount, volume }]
     })
     return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), market, items }
   },
