@@ -94,3 +94,26 @@ test('DP06 顶部菜单有导出与导入入口', async () => {
   assert.match(text, /导出自选/, '有导出入口')
   assert.match(text, /导入自选/, '有导入入口')
 })
+
+test('DP07 快讯视图渲染条目与原文外链, 外链带 noopener', async () => {
+  const { InfoView } = await load()
+  const runtime = { updateView() {}, loadInfo() {} }
+  const state = { busy: {}, view: { infoFetching: false }, info: { items: [{ id: 'n1', at: 1796000000, title: '央行开展逆回购', digest: '规模 5000 亿', url: 'https://example.invalid/n1', important: true }] } }
+  const node = InfoView({ runtime, state })
+  const text = textOf(node)
+  assert.match(text, /央行开展逆回购/, '标题')
+  assert.match(text, /规模 5000 亿/, '摘要')
+  // 外链必须让外部页面拿不到 opener, 否则它能反向操作面板
+  const links = []
+  const walk = n => { if (!n || typeof n !== 'object') return; if (Array.isArray(n)) return n.forEach(walk); if (n.props) { if (n.type === 'a') links.push(n.props); walk(n.props.children) } }
+  walk(node)
+  assert.equal(links.length, 1, '有原文外链')
+  assert.equal(links[0].rel, 'noopener noreferrer')
+  assert.equal(links[0].target, '_blank')
+})
+
+test('DP08 快讯失败时就地报错而不是空白', async () => {
+  const { InfoView } = await load()
+  const text = textOf(InfoView({ runtime: { updateView() {}, loadInfo() {} }, state: { busy: {}, view: {}, info: { items: [], error: '快讯获取失败' } } }))
+  assert.match(text, /快讯获取失败/)
+})
