@@ -332,14 +332,18 @@ export function pythonSuggestions({ directory, module }) {
   }]
 }
 
-export function goSuggestions({ directory, module }) {
+export function goSuggestions({ directory, module }, platform = process.platform) {
+  // go build -o <name> 在 Windows 上会自行补 .exe,产物与启动路径都得跟着变,
+  // 否则建议出来的 `./<name>` 在 cmd 里根本不可执行
+  const output = platform === 'win32' ? `${module}.exe` : module
+  const runPath = platform === 'win32' ? output : `./${output}`
   return [{
     id: sanitizeId(`${KIND_PREFIX.go}:${directory === '.' ? module : `${directory}:${module}`}`),
     name: `${module}${directory === '.' ? '' : ` (${directory})`}`,
     type: 'go',
     cwd: workspaceRef(directory),
-    build: { command: 'go', args: ['build', '-o', module, '.'], cwd: workspaceRef(directory), outputs: [module] },
-    run: { command: `./${module}`, args: [] },
+    build: { command: 'go', args: ['build', '-o', output, '.'], cwd: workspaceRef(directory), outputs: [output] },
+    run: { command: runPath, args: [] },
     isService: true,
   }]
 }
@@ -464,6 +468,7 @@ export async function scanProject(workspace, {
   maxDepth = SCAN_MAX_DEPTH,
   maxProjects = SCAN_MAX_PROJECTS,
   maxDirs = SCAN_MAX_DIRS,
+  platform = process.platform,
   readFileImpl = readManifest,
 } = {}) {
   const walk = await walkProject(workspace, { maxDepth, maxProjects, maxDirs })
@@ -720,7 +725,7 @@ export async function scanProject(workspace, {
     const mains = walk.files.filter((file) => underDirectory(file, directory) && /(^|\/)main\.go$/u.test(file))
     if (mains.length === 0) continue
     const module = nameOfGoMod(await read(source)) ?? posix.basename(directory === '.' ? workspace : directory)
-    push('go', source, goSuggestions({ directory, module }))
+    push('go', source, goSuggestions({ directory, module }, platform))
   }
 
   // cargo:Cargo.toml

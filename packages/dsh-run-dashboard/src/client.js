@@ -134,7 +134,10 @@ const CSS = `
 .rd-overlay button:disabled{opacity:.5;cursor:not-allowed}
 .rd-overlay *{box-sizing:border-box}
 .rd-ball{--rd-tone:var(--rd-text-dim);position:absolute;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0;width:var(--rd-size-ball);height:var(--rd-size-ball);border-radius:50%;background:var(--rd-tone);color:var(--dsw-alias-bg-base);border:1px solid var(--rd-tone);box-shadow:var(--rd-shadow);pointer-events:auto;touch-action:none;user-select:none;z-index:3;transition:box-shadow .12s ease}
-.rd-ball:hover{box-shadow:0 0 0 3px var(--rd-bg-muted)}
+/* 悬停环:环画在球外 3px,只画不接事件。伪元素若参与命中,命中区就被撑大 3px,
+   双击球时第二下会落进刚弹出的浮层,浮层把这一下当成"点在外面"而关掉自己 */
+.rd-ball::after{content:'';position:absolute;inset:-3px;border-radius:50%;box-shadow:0 0 0 3px var(--rd-bg-muted);opacity:0;pointer-events:none;transition:opacity .12s ease}
+.rd-ball:hover::after{opacity:1}
 .rd-ball--pending{visibility:hidden}
 .rd-ball--ok{--rd-tone:var(--rd-ok)}
 .rd-ball--warn{--rd-tone:var(--rd-warn)}

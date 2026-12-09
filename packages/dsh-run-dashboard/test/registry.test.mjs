@@ -151,6 +151,23 @@ test('重复停止幂等:第二次直接返回 alreadyStopped', async () => {
   await registry.dispose()
 })
 
+test('停止排队中的实例:一步落 stopped 并给出 dequeued,不占队位', async () => {
+  const handle = fakeHandle()
+  const registry = createRegistry({ ctx: fakeCtx(handle), logger: quiet, graceMs: 20, terminateTimeoutMs: 20, maxConcurrent: 1 })
+  await startWith(registry)
+  const second = await registry.startRun({ config: { id: 'other', name: 'other' }, spec, cwd: 'C:/work', env: {} })
+  assert.equal(second.queued, true)
+  assert.equal(second.run.state, 'queued')
+  const result = await registry.stopRun(second.run.id)
+  // 排队实例没有进程可收:停止请求要当场兑现,否则它会一直挂着队位
+  assert.equal(result.dequeued, true)
+  assert.equal(result.run.state, 'stopped')
+  assert.equal(result.run.reason, 'requested')
+  assert.equal(typeof result.run.endedAt, 'number')
+  assert.equal(registry.get(second.run.id).state, 'stopped')
+  await registry.dispose()
+})
+
 test('停止不存在的实例返回结构化错误', async () => {
   const registry = createRegistry({ ctx: fakeCtx(fakeHandle()), logger: quiet })
   const result = await registry.stopRun('nope#1')

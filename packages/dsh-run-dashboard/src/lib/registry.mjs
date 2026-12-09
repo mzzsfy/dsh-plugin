@@ -31,7 +31,8 @@ export { DEFAULT_MAX_CONCURRENT, DEFAULT_INSTANCE_LIMIT }
 // 状态机是显式的有向图:未列出的转换一律拒绝并留告警,不做"猜一个合理值"的兜底。
 // building 只通向 starting(编译通过)与 build_failed(编译失败/超时),stopping(用户在编译时点了停止)。
 const LEGAL_TRANSITIONS = Object.freeze({
-  queued: Object.freeze(['building', 'starting', 'stopping', 'failed']),
+  // 排队中直接停:没有进程可收,一步落终态(停止请求要能被兑现,否则实例会一直占着队位)
+  queued: Object.freeze(['building', 'starting', 'stopping', 'stopped', 'failed']),
   building: Object.freeze(['starting', 'build_failed', 'stopping']),
   starting: Object.freeze(['running', 'stopping', 'stopped', 'failed']),
   running: Object.freeze(['stopping', 'stopped', 'failed']),

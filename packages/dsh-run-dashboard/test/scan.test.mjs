@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 
 import {
   anchorSuggestion,
+  goSuggestions,
   JAVA_SOURCE_SCAN_DEPTH,
   mainClassOf,
   moduleOf,
@@ -428,13 +429,27 @@ test('scanProject:go 用 go.mod + main.go 生成 go build + 二进制运行', as
   const scanned = await scanProject(root)
   assert.equal(scanned.summary.go, 1)
   const entry = scanned.suggestions.find((item) => item.kind === 'go')
-  assert.deepEqual(entry.build.args, ['build', '-o', 'demo', '.'])
-  assert.deepEqual(entry.build.outputs, ['demo'])
-  assert.deepEqual(entry.run, { command: './demo', args: [] })
+  // 产物名与启动路径跟随平台:Windows 上 go build 自己补 .exe,建议出来的必须是同一个文件
+  const exe = process.platform === 'win32' ? 'demo.exe' : 'demo'
+  assert.deepEqual(entry.build.args, ['build', '-o', exe, '.'])
+  assert.deepEqual(entry.build.outputs, [exe])
+  assert.deepEqual(entry.run, { command: process.platform === 'win32' ? exe : './demo', args: [] })
   assert.equal(validateConfiguration(toConfiguration(entry)).ok, true)
   // 没有 main.go 的模块不生成
   const lib = await layout(t, [['go.mod', 'module example.com/lib\n'], ['lib.go', 'package lib']])
   assert.equal((await scanProject(lib)).summary.go, 0)
+})
+
+test('goSuggestions:产物名与启动路径按平台给,Windows 补 .exe 且不带 ./ 前缀', () => {
+  const [win] = goSuggestions({ directory: 'svc', module: 'demo' }, 'win32')
+  assert.deepEqual(win.build.outputs, ['demo.exe'])
+  assert.deepEqual(win.build.args, ['build', '-o', 'demo.exe', '.'])
+  assert.equal(win.run.command, 'demo.exe')
+  const [nix] = goSuggestions({ directory: 'svc', module: 'demo' }, 'linux')
+  assert.deepEqual(nix.build.outputs, ['demo'])
+  assert.equal(nix.run.command, './demo')
+  assert.equal(validateConfiguration(toConfiguration(win)).ok, true)
+  assert.equal(validateConfiguration(toConfiguration(nix)).ok, true)
 })
 
 test('scanProject:cargo 与 dotnet 各生成 build + run', async (t) => {
