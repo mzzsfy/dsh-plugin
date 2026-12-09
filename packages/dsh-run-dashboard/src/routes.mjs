@@ -26,7 +26,8 @@ export const ROUTES = Object.freeze({
 export const RUN_FILE_PATH = RUN_FILE_ROUTE
 // 文件级启动的配置 id:瞬时配置不进配置文件,id 只用于实例归属(停止/日志/并排窗都按它找)
 export const FILE_CONFIG_PREFIX = 'file'
-// 单次扫描的条目上限可被请求压低(大仓库只想看浅层),但不可抬高边界
+// 单次扫描的候选工程数可被请求压低(大仓库只想看浅层),但不可抬高边界。
+// 配额数的是工程目录,不是文件:噪声文件再多也不会挤掉后面的工程
 export const SCAN_LIMIT_MIN = 50
 export const SCAN_LIMIT_MAX = 2000
 // 单次 REST 日志补齐的字节上限:一次拉全量会把浏览器与环形缓冲一起拖住,
@@ -320,11 +321,11 @@ export function createRouter({
       : workspace
     const cwdCheck = await checkWorkingDirectory(target)
     if (!cwdCheck.ok) return fail(res, { ...cwdCheck.error, code: 'scan/workspace' })
-    const maxEntries = Number.isInteger(value.maxEntries)
-      ? Math.min(SCAN_LIMIT_MAX, Math.max(SCAN_LIMIT_MIN, value.maxEntries))
+    const maxProjects = Number.isInteger(value.maxProjects)
+      ? Math.min(SCAN_LIMIT_MAX, Math.max(SCAN_LIMIT_MIN, value.maxProjects))
       : SCAN_LIMIT_MAX
     const maxDepth = Number.isInteger(value.maxDepth) ? Math.min(8, Math.max(1, value.maxDepth)) : undefined
-    const scanned = await scanProject(target, { maxEntries, ...(maxDepth === undefined ? {} : { maxDepth }) })
+    const scanned = await scanProject(target, { maxProjects, ...(maxDepth === undefined ? {} : { maxDepth }) })
     const loaded = await configs.load()
     if (!loaded.ok) return fail(res, loaded.error)
     // 同名不覆盖:已存在的 id 在建议列表里标出来,UI 默认不勾,落盘时也再拦一次。

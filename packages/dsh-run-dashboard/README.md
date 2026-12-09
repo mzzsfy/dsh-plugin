@@ -89,9 +89,11 @@ queued ─► building ─► starting ─► running ─► stopping ─► sto
 | cargo | `Cargo.toml` |
 | dotnet | `*.csproj` |
 
-边界:`maxDepth=8`、`maxEntries=2000`,跳过 `node_modules`/`.git`/`target`/`dist`/`.venv`,超出条目数如实报 `truncated`。
+边界:`maxDepth=8`、`maxProjects=2000`(候选工程上限)、`maxDirs=20000`(遍历兜底);跳过 `node_modules`/`.git`/`target`/`dist`/`.venv` 以及 `.next`/`.gradle`/`__pycache__`/`.idea` 等构建与缓存目录;超出候选工程数如实报 `truncated`。
 
-> 深度取 8 而非更小的值:典型 Java 工程入口 `src/main/java/com/demo/Application.java` 就是 6 段,深度 4 会让 Java 探测永远命中不了。真正的成本闸门是 `maxEntries`。
+> **配额按候选工程计,不按文件条目。** 早期实现用「文件与目录总条目 2000」做闸门,在一台真实工作目录上实测:字母序靠前的某个仓库带大量 `.wav` 构建产物,把预算耗尽在其后的 35 个仓库之前,结果 145 条全为 node、14 个 Go 与 13 个 Java 工程一个都没扫到。改为按候选工程计数、并且只收集 manifest 与入口文件名之后,同一目录产出 443 条(node 250 / java 158 / go 24 / cargo 4 / dotnet 7),`truncated: false`。
+>
+> 深度取 8 而非更小的值:典型 Java 工程入口 `src/main/java/com/demo/Application.java` 就是 6 段,深度 4 会让 Java 探测永远命中不了。
 
 ### 代码详情页「运行当前文件」
 

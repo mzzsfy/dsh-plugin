@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 
 import { createRegistry } from '../src/lib/registry.mjs'
 import { createRuntimePool } from '../src/lib/runtime.mjs'
-import { createRouter } from '../src/routes.mjs'
+import { createRouter, SCAN_LIMIT_MAX, SCAN_LIMIT_MIN } from '../src/routes.mjs'
 import { withRouteGate } from '../src/route-gate.mjs'
 import { FakeWebServer, makeCtx, json } from './support/fake-host.mjs'
 
@@ -437,11 +437,28 @@ test('POST /scan:返回建议列表但不落盘', async (t) => {
   assert.equal(response.body.summary.node, 2)
   assert.deepEqual(response.body.suggestions.map((entry) => entry.id), ['npm:app:dev', 'npm:app:start'])
   assert.equal(response.body.truncated, false)
+  // 配额口径随响应回传:数的是候选工程,不是文件数
+  assert.equal(response.body.limits.maxProjects, SCAN_LIMIT_MAX)
+  assert.ok(response.body.limits.maxDirs > response.body.limits.maxProjects)
   // 扫描只读:配置文件仍不存在
   const configs = await json(port, `${API}/configs`)
   assert.equal(configs.body.exists, true)
   assert.deepEqual(configs.body.configurations, [])
   assert.equal(response.body.configFile, join(workspace, '.dsh', 'run', 'configs.json'))
+})
+
+test('POST /scan:maxProjects 可压低但不可越界', async (t) => {
+  const { port, workspace } = await bootWithProject(t)
+  const huge = await postJson(port, `${API}/scan`, { maxProjects: 999999 })
+  assert.equal(huge.body.limits.maxProjects, SCAN_LIMIT_MAX)
+  // 低于下限按下限算:请求只能收紧,不能放宽
+  const tiny = await postJson(port, `${API}/scan`, { maxProjects: SCAN_LIMIT_MIN - 1 })
+  assert.equal(tiny.body.limits.maxProjects, SCAN_LIMIT_MIN)
+  // 压低到刚好装得下现有工程:一个都不漏,不置截断
+  const exact = await postJson(port, `${API}/scan`, { maxProjects: SCAN_LIMIT_MIN })
+  assert.equal(exact.body.truncated, false)
+  assert.deepEqual(exact.body.projects, ['app'])
+  assert.ok(workspace.length > 0)
 })
 
 test('POST /scan:已存在的同名配置在建议里标记 exists,落盘时跳过不覆盖', async (t) => {

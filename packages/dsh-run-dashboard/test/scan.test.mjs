@@ -8,13 +8,15 @@ import assert from 'node:assert/strict'
 
 import {
   anchorSuggestion,
+  JAVA_SOURCE_SCAN_DEPTH,
   mainClassOf,
   moduleOf,
   nameOfGoMod,
   nameOfToml,
   nodeSuggestions,
   SCAN_MAX_DEPTH,
-  SCAN_MAX_ENTRIES,
+  SCAN_MAX_DIRS,
+  SCAN_MAX_PROJECTS,
   SKIP_DIRECTORIES,
   scanProject,
   toConfiguration,
@@ -50,24 +52,144 @@ const PACKAGE_JSON = JSON.stringify({
   },
 })
 
-test('扫描边界常量:深度硬上限 / 条目 2000 / 跳过目录覆盖依赖与产物', () => {
-  assert.equal(SCAN_MAX_DEPTH, 8)
-  assert.equal(SCAN_MAX_ENTRIES, 2000)
-  for (const name of ['node_modules', '.git', 'target', 'dist', '.venv']) {
+test('扫描边界:深度 / 候选工程数 / 目录数三道限制,跳过名单覆盖构建与缓存目录', () => {
+  // 深度要装得下真实的多模块仓库:工程根 + 模块 + src/main/java/包名/类 = 12 段
+  assert.ok(SCAN_MAX_DEPTH >= 10)
+  // 配额数候选工程,不再数文件:真实工作区有几百个工程目录
+  assert.ok(SCAN_MAX_PROJECTS >= 500)
+  assert.ok(SCAN_MAX_DIRS > SCAN_MAX_PROJECTS)
+  for (const name of [
+    'node_modules', '.git', 'target', 'dist', 'build',
+    '.next', '.nuxt', '.output', '.turbo', 'coverage', '.cache', '.parcel-cache',
+    '__pycache__', '.pytest_cache', '.mypy_cache', '.gradle', '.mvn',
+    '.idea', '.vscode', '.history', '$RECYCLE.BIN', 'System Volume Information',
+  ]) {
     assert.ok(SKIP_DIRECTORIES.includes(name), `${name} 必须在跳过名单里`)
+  }
+  // 业务名字不是噪声:assets / data / docs 里可能真有工程
+  for (const name of ['assets', 'data', 'docs', 'src', 'public']) {
+    assert.ok(!SKIP_DIRECTORIES.includes(name), `${name} 不该被跳过`)
+  }
+})
+
+// 一个"字母序靠前但全是噪声文件"的目录:修复前它会把预算烧光
+async function noisyProject(t, prefix, fileCount) {
+  const entries = [[`${prefix}/package.json`, JSON.stringify({ scripts: { start: 'node index.js' } })]]
+  for (let index = 0; index < fileCount; index += 1) entries.push([`${prefix}/build/tts/${index}.wav`, 'x'])
+  return entries
+}
+
+test('配额语义:噪声文件不消耗工程配额,排在后面的工程照样扫到', async (t) => {
+  const entries = [
+    ...await noisyProject(t, 'a-noisy', 60),
+    ['zz-go/go.mod', 'module example.com/zz\n'],
+    ['zz-go/main.go', 'package main'],
+    ['zm-java/pom.xml', BOOT_POM],
+    ['zm-java/src/main/java/com/demo/Application.java', 'class Application {}'],
+  ]
+  for (let index = 0; index < 40; index += 1) entries.push([`a-noisy/assets/${index}.wav`, 'x'])
+  const root = await layout(t, entries)
+  // 只给 3 个工程配额:三个工程刚好都在预算内,噪声文件一个都不计数
+  const scanned = await scanProject(root, { maxProjects: 3 })
+  assert.equal(scanned.truncated, false, JSON.stringify([scanned.projects, scanned.limits, scanned.skipped]))
+  assert.deepEqual(Object.keys(scanned.summary).filter((kind) => scanned.summary[kind] > 0).sort(), ['go', 'java', 'node'])
+  assert.equal(scanned.summary.go, 1)
+  assert.equal(scanned.summary.java, 1)
+  assert.equal(scanned.summary.node, 1)
+  // 候选工程目录被如实列出(src/main/java 只是源码根,不是工程)
+  assert.deepEqual(scanned.projects.sort(), ['a-noisy', 'zm-java', 'zz-go'])
+})
+
+test('配额语义:超出候选工程数才截断,截断前的工程照常产出', async (t) => {
+  const entries = []
+  for (const name of ['a', 'b', 'c', 'd']) entries.push([`${name}/package.json`, JSON.stringify({ scripts: { start: 'node x.js' } })])
+  const root = await layout(t, entries)
+  const capped = await scanProject(root, { maxProjects: 2 })
+  assert.equal(capped.truncated, true)
+  assert.deepEqual(capped.projects, ['a', 'b'])
+  assert.equal(capped.summary.node, 2)
+  const whole = await scanProject(root, { maxProjects: 10 })
+  assert.equal(whole.truncated, false)
+  assert.deepEqual(whole.projects, ['a', 'b', 'c', 'd'])
+})
+
+test('配额语义:跳过目录里的工程不算漏,不置 truncated', async (t) => {
+  const root = await layout(t, [
+    ['app/package.json', JSON.stringify({ scripts: { start: 'node x.js' } })],
+    ['app/node_modules/dep/package.json', '{}'],
+    ['app/dist/build/package.json', '{}'],
+    ['app/.next/package.json', '{}'],
+    ['app/coverage/package.json', '{}'],
+  ])
+  const scanned = await scanProject(root, { maxProjects: 1 })
+  assert.equal(scanned.truncated, false)
+  assert.deepEqual(scanned.projects, ['app'])
+  assert.deepEqual(scanned.skipped, ['app/.next', 'app/coverage', 'app/dist', 'app/node_modules'])
+})
+
+test('配额语义:目录数兜底生效时如实上报截断', async (t) => {
+  const entries = [['a/package.json', JSON.stringify({ scripts: { start: 'node x.js' } })]]
+  for (let index = 0; index < 12; index += 1) entries.push([`a/d${index}/keep.txt`, 'x'])
+  const root = await layout(t, entries)
+  const capped = await walkProject(root, { maxDirs: 3 })
+  assert.equal(capped.truncated, true)
+  assert.ok(capped.dirs <= 3)
+  const whole = await walkProject(root, { maxDirs: 100 })
+  assert.equal(whole.truncated, false)
+  assert.equal(whole.dirs, 13)
+})
+
+test('跳过名单:构建与缓存目录整支不进入,业务目录照常进入', async (t) => {
+  const skippedNames = ['build', 'dist', 'target', '.next', '.nuxt', 'coverage', '.cache', '.turbo', '__pycache__', '.gradle', '.idea', '.vscode']
+  const entries = [['src/package.json', JSON.stringify({ scripts: { start: 'node x.js' } })]]
+  for (const name of skippedNames) entries.push([`src/${name}/package.json`, '{}'])
+  for (const name of ['assets', 'data', 'docs']) entries.push([`src/${name}/package.json`, '{}'])
+  const root = await layout(t, entries)
+  const walked = await walkProject(root)
+  assert.deepEqual(
+    walked.projects.sort(),
+    ['src', 'src/assets', 'src/data', 'src/docs'],
+    JSON.stringify(walked.skipped),
+  )
+  for (const name of skippedNames) assert.ok(walked.skipped.includes(`src/${name}`), `${name} 应被跳过`)
+})
+
+test('只测 manifest 与入口文件:不收集全部文件', async (t) => {
+  const entries = [['app/package.json', JSON.stringify({ scripts: { start: 'node x.js' } })]]
+  for (let index = 0; index < 50; index += 1) entries.push([`app/src/file${index}.ts`, 'x'])
+  entries.push(['app/src/index.html', 'x'], ['app/logo.png', 'x'])
+  const root = await layout(t, entries)
+  const walked = await walkProject(root)
+  assert.deepEqual(walked.files, ['app/package.json'])
+  // 各类探测文件名都要被收进来
+  const full = await layout(t, [
+    ['j/pom.xml', '<project/>'],
+    ['j/src/main/java/com/demo/Application.java', 'x'],
+    ['g/go.mod', 'module demo\n'],
+    ['g/main.go', 'package main'],
+    ['p/pyproject.toml', '[project]'],
+    ['p/__main__.py', 'print(1)'],
+    ['c/Cargo.toml', '[package]'],
+    ['n/App.csproj', '<Project/>'],
+    ['d/build.gradle', ''],
+  ])
+  const kinds = (await walkProject(full)).files.map((file) => file.split('/').pop()).sort()
+  for (const name of ['pom.xml', 'Application.java', 'go.mod', 'main.go', 'pyproject.toml', '__main__.py', 'Cargo.toml', 'App.csproj', 'build.gradle']) {
+    assert.ok(kinds.includes(name), `${name} 必须在收集名单里`)
   }
 })
 
 test('walkProject:深度硬上限生效,超过的目录整支不进入', async (t) => {
+  // 深度用清单文件度量:只有本目录有探测文件名,该目录才算候选工程
   const root = await layout(t, [
-    ['d1/d2/d3/deep.txt', 'x'],
-    ['d1/d2/d3/d4/d5/never.txt', 'x'],
+    ['d1/d2/d3/package.json', '{}'],
+    ['d1/d2/d3/d4/d5/package.json', '{}'],
   ])
   const shallow = await walkProject(root, { maxDepth: 1 })
   assert.deepEqual(shallow.files, [])
   const capped = await walkProject(root, { maxDepth: 3 })
-  assert.deepEqual(capped.files, ['d1/d2/d3/deep.txt'])
-  // 默认边界(SCAN_MAX_DEPTH)下 Java 入口类能命中:路径 6 段在边界内
+  assert.deepEqual(capped.files, ['d1/d2/d3/package.json'])
+  // 默认边界(SCAN_MAX_DEPTH)下 Java 入口类能命中:工程根 + 模块 + 6 段在边界内
   const java = await layout(t, [
     ['pom.xml', '<project/>'],
     ['src/main/java/com/demo/Application.java', 'x'],
@@ -78,23 +200,21 @@ test('walkProject:深度硬上限生效,超过的目录整支不进入', async (
   assert.ok(walked.reachedDepth <= SCAN_MAX_DEPTH)
 })
 
-test('walkProject:条目数上限触发截断并如实上报', async (t) => {
+test('walkProject:候选工程下限与文件数无关,一批文件不会截断', async (t) => {
+  // 修复前的回归场景:一个目录里几十个文件就能把预算烧光,后面的目录一个都进不去
   const entries = []
-  for (let index = 0; index < 30; index += 1) entries.push([`f${String(index).padStart(3, '0')}.txt`, 'x'])
+  for (let index = 0; index < 30; index += 1) entries.push([`bulk/f${String(index).padStart(3, '0')}.wav`, 'x'])
+  entries.push(['later/package.json', '{}'])
   const root = await layout(t, entries)
-  const capped = await walkProject(root, { maxEntries: 10 })
-  assert.equal(capped.entries, 10)
-  assert.equal(capped.truncated, true)
-  assert.equal(capped.files.length, 10)
-  // 边界内不截断
-  const whole = await walkProject(root, { maxEntries: 100 })
-  assert.equal(whole.truncated, false)
-  assert.equal(whole.files.length, 30)
+  const walked = await walkProject(root)
+  assert.equal(walked.truncated, false)
+  assert.deepEqual(walked.files, ['later/package.json'])
+  assert.deepEqual(walked.projects, ['later'])
 })
 
 test('walkProject:跳过 node_modules / .git / target / dist / .venv 与隐藏目录', async (t) => {
   const root = await layout(t, [
-    ['src/main.js', 'x'],
+    ['src/package.json', '{}'],
     ['node_modules/left-pad/package.json', '{}'],
     ['.git/config', 'x'],
     ['target/classes/Main.class', 'x'],
@@ -103,12 +223,12 @@ test('walkProject:跳过 node_modules / .git / target / dist / .venv 与隐藏�
     ['.compat/work/package.json', '{}'],
   ])
   const walked = await walkProject(root, { maxDepth: SCAN_MAX_DEPTH })
-  assert.deepEqual(walked.files, ['src/main.js'])
+  assert.deepEqual(walked.files, ['src/package.json'])
   assert.deepEqual(walked.skipped.sort(), ['.compat', '.git', '.venv', 'dist', 'node_modules', 'target'].sort())
 })
 
 test('walkProject:不跟符号链接(环与跳出工作区都从源头断掉)', async (t) => {
-  const root = await layout(t, [['real/a.txt', 'x'], ['link.txt', 'x']])
+  const root = await layout(t, [['real/package.json', '{}'], ['link.txt', 'x']])
   const { symlink } = await import('node:fs/promises')
   await rm(join(root, 'link.txt'))
   try {
@@ -117,7 +237,7 @@ test('walkProject:不跟符号链接(环与跳出工作区都从源头断掉)', 
     // Windows 未开开发者模式时建不了目录链接:用例自我降级,其余断言仍然有效
   }
   const walked = await walkProject(root, { maxDepth: SCAN_MAX_DEPTH })
-  assert.deepEqual(walked.files, ['real/a.txt'])
+  assert.deepEqual(walked.files, ['real/package.json'])
 })
 
 test('node:package.json 每条 script 一条配置,生命周期钩子不生成', () => {
@@ -153,32 +273,135 @@ test('scanProject:本仓库自己 → 识别出 node 配置,且不进入依赖�
   assert.equal(scanned.truncated, false)
 })
 
-test('scanProject:java 有主类才给运行配置,build 用 mvn compile + 声明产物', async (t) => {
+// 可启动的 maven 工程:spring-boot 插件是"这个工程能起服务"的声明式证据
+const BOOT_POM = '<project><build><plugins><plugin>'
+  + '<groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>'
+  + '</plugin></plugins></build></project>'
+// gradle 的可启动声明:application 插件与 spring-boot 插件同时在场才是一次可启动装配
+const BOOT_GRADLE = 'plugins {\n id "java"\n id "application"\n id "org.springframework.boot" version "3.2.0"\n}\n'
+
+test('scanProject:java 只认 spring-boot 声明的工程,一个入口类一条配置', async (t) => {
   const root = await layout(t, [
-    ['pom.xml', '<project><artifactId>demo</artifactId></project>'],
+    ['pom.xml', BOOT_POM],
     ['src/main/java/com/demo/Application.java', 'class Application {}'],
   ])
   const scanned = await scanProject(root)
-  assert.equal(scanned.summary.java, 1)
+  assert.equal(scanned.summary.java, 1, JSON.stringify([scanned.suggestions.length, scanned.__sug]))
   const entry = scanned.suggestions.find((item) => item.kind === 'java')
   assert.equal(entry.mainClass, 'com.demo.Application')
+  assert.equal(entry.cwd, '${workspace}')
   assert.equal(entry.build.command, 'mvn')
   assert.deepEqual(entry.build.args, ['-q', '-DskipTests', 'compile'])
   assert.deepEqual(entry.build.outputs, ['target/classes'])
   assert.equal(entry.run.command, 'java')
+  assert.ok(entry.run.args.includes('com.demo.Application'))
   assert.equal(validateConfiguration(toConfiguration(entry)).ok, true, JSON.stringify(validateConfiguration(toConfiguration(entry))))
-  // 只有 pom 没有主类:不生成(起了也跑不起来)
-  const bare = await layout(t, [['pom.xml', '<project/>']])
+  // 没有 spring-boot 声明:普通 java 库里的 xxxApplication 不是服务,不生成
+  const plain = await layout(t, [
+    ['pom.xml', '<project><artifactId>demo</artifactId></project>'],
+    ['src/main/java/com/demo/Application.java', 'class Application {}'],
+  ])
+  const plainScanned = await scanProject(plain)
+  assert.equal(plainScanned.summary.java, 0)
+  assert.deepEqual(plainScanned.unresolved, [])
+  // 有声明但没有入口类:不生成(起了也跑不起来)
+  const bare = await layout(t, [['pom.xml', BOOT_POM]])
   assert.equal((await scanProject(bare)).summary.java, 0)
+})
+
+test('scanProject:java 多模块 — 每个入口类一条,构建 -f 指向所属模块,类路径是工程根的产物', async (t) => {
+  const root = await layout(t, [
+    // 真实的 Spring Boot monorepo:聚合 pom 只有 <modules>,插件声明在模块自己身上
+    ['pom.xml', '<project><modules><module>a-biz</module><module>b-biz</module></modules></project>'],
+    ['a-biz/pom.xml', BOOT_POM],
+    ['b-biz/pom.xml', BOOT_POM],
+    ['a-biz/src/main/java/com/demo/a/AApplication.java', 'x'],
+    ['b-biz/src/main/java/com/demo/b/BApplication.java', 'x'],
+  ])
+  const scanned = await scanProject(root)
+  assert.equal(scanned.summary.java, 2, JSON.stringify(scanned.suggestions))
+  const list = scanned.suggestions.filter((item) => item.kind === 'java')
+  assert.deepEqual(list.map((item) => item.mainClass), ['com.demo.a.AApplication', 'com.demo.b.BApplication'])
+  // 构建与运行都在工程根:repackage 的产物在根的 target/classes
+  for (const entry of list) {
+    assert.equal(entry.cwd, '${workspace}')
+    assert.deepEqual(entry.build.outputs, ['target/classes'])
+    assert.ok(entry.run.args.includes('${workspace}/target/classes'))
+  }
+  assert.deepEqual(list[0].build.args, ['-q', '-f', '${workspace}/a-biz/pom.xml', '-DskipTests', 'compile'])
+  assert.deepEqual(list[1].build.args, ['-q', '-f', '${workspace}/b-biz/pom.xml', '-DskipTests', 'compile'])
+  for (const entry of list) assert.equal(validateConfiguration(toConfiguration(entry)).ok, true)
+})
+
+test('scanProject:java 多模块 — 声明链对不上的模块改由工程根兜底,不把整个工程判死', async (t) => {
+  // 聚合 pom 声明的模块目录在磁盘上换了名字:这一个模块的声明推不出,退回工程根的坐标系
+  const root = await layout(t, [
+    ['pom.xml', `<project><modules><module>old-name</module></modules>${BOOT_POM}</project>`],
+    ['new-name/pom.xml', '<project/>'],
+    ['new-name/src/main/java/com/demo/Application.java', 'x'],
+  ])
+  const scanned = await scanProject(root)
+  assert.equal(scanned.summary.java, 1)
+  // 失配的模块不冒充独立服务:构建退回工程根
+  const entry = scanned.suggestions.find((item) => item.kind === 'java')
+  assert.equal(entry.cwd, '${workspace}')
+  assert.deepEqual(entry.build.args, ['-q', '-DskipTests', 'compile'])
+})
+
+test('scanProject:java 声明链整条失效时只认独立服务类名', async (t) => {
+  // 启动器基类 / 组合注解只是类名带 Application,不是可启动服务
+  const root = await layout(t, [
+    ['pom.xml', `<project><modules><module>gone</module></modules>${BOOT_POM}</project>`],
+    ['svc/src/main/java/com/demo/SvcApplication.java', 'x'],
+    ['svc/src/main/java/com/demo/SvcSpringApplication.java', 'x'],
+    ['svc/src/main/java/com/demo/BootApplication.java', 'x'],
+  ])
+  const scanned = await scanProject(root)
+  // 声明与磁盘对不上:声明链失效,只认独立的 SvcApplication
+  assert.deepEqual(scanned.suggestions.filter((item) => item.kind === 'java').map((item) => item.mainClass), ['com.demo.SvcApplication'])
+})
+
+test('scanProject:java 组合注解与抽象基类按源码声明排除', async (t) => {
+  // 真实的类名陷阱:名字以 Application 结尾,但一个是 @interface 组合注解(启动器基类的替代),
+  // 一个是 abstract 启动器基类。两者都不能 java -cp 起来,不能当成服务
+  const root = await layout(t, [
+    ['pom.xml', BOOT_POM],
+    ['src/main/java/com/demo/AppAnnotationApplication.java', '@Target(TYPE)\npublic @interface AppAnnotationApplication {}'],
+    ['src/main/java/com/demo/AppBaseApplication.java', 'public abstract class AppBaseApplication { static void run() {} }'],
+    ['src/main/java/com/demo/RealApplication.java', '@SpringBootApplication\npublic class RealApplication { public static void main(String[] a) {} }'],
+  ])
+  const scanned = await scanProject(root)
+  assert.deepEqual(
+    scanned.suggestions.filter((item) => item.kind === 'java').map((item) => item.mainClass),
+    ['com.demo.RealApplication'],
+  )
+})
+
+test('scanProject:java 模块目录改名但其余模块正常时只影响那一条', async (t) => {
+  const root = await layout(t, [
+    ['pom.xml', `<project><modules><module>ok-biz</module><module>gone</module><module>cc</module></modules>${BOOT_POM}</project>`],
+    ['ok-biz/pom.xml', '<project/>'],
+    ['ok-biz/src/main/java/com/demo/ok/OkApplication.java', 'x'],
+    ['cc/pom.xml', '<project/>'],
+    ['cc/src/main/java/com/demo/cc/CcApplication.java', 'x'],
+    ['cc/cc-biz/pom.xml', '<project/>'],
+    ['cc/cc-biz/src/main/java/com/demo/cc/biz/CcBizApplication.java', 'x'],
+  ])
+  const scanned = await scanProject(root)
+  // cc/cc-biz 被声明成 cc、cc 又是根的子模块:整条链对得上;gone 那一支退回工程根
+  assert.equal(scanned.summary.java, 3, JSON.stringify(scanned.suggestions.map((item) => item.mainClass)))
+  const biz = scanned.suggestions.filter((item) => item.mainClass.startsWith('com.demo.cc.biz'))
+  assert.deepEqual(biz.map((item) => item.cwd), ['${workspace}'])
 })
 
 test('scanProject:gradle 工程用 gradlew classes,产物走 build/classes/java/main', async (t) => {
   const root = await layout(t, [
-    ['build.gradle', 'plugins { id "java" }'],
+    ['build.gradle', BOOT_GRADLE],
     ['src/main/java/com/demo/Application.java', 'x'],
   ])
   const entry = (await scanProject(root)).suggestions.find((item) => item.kind === 'java')
   assert.equal(entry.build.command, 'gradlew')
+  assert.deepEqual(entry.build.args, ['classes'])
   assert.deepEqual(entry.build.outputs, ['build/classes/java/main'])
 })
 
@@ -273,11 +496,13 @@ test('纯函数:主类全名 / python 模块名 / go 模块 / Cargo 名字', () 
 
 test('scanProject:条目上限截断时仍给出已扫到的建议,并带 truncated 标记', async (t) => {
   const entries = [['package.json', PACKAGE_JSON]]
-  for (let index = 0; index < 40; index += 1) entries.push([`bulk/f${index}.txt`, 'x'])
+  for (let index = 0; index < 40; index += 1) entries.push([`p${index}/package.json`, JSON.stringify({ scripts: { start: 'node x.js' } })])
   const root = await layout(t, entries)
-  const scanned = await scanProject(root, { maxEntries: 10 })
+  // 候选工程上限按目录计:根 + 40 个子目录,配额 10 时截断,且已扫到的工程照常产出
+  const scanned = await scanProject(root, { maxProjects: 10 })
   assert.equal(scanned.truncated, true)
-  assert.deepEqual(scanned.limits, { maxDepth: SCAN_MAX_DEPTH, maxEntries: 10 })
+  assert.equal(scanned.summary.node, 10)
+  assert.deepEqual(scanned.limits, { maxDepth: SCAN_MAX_DEPTH, maxProjects: 10, maxDirs: SCAN_MAX_DIRS })
   assert.ok(Array.isArray(scanned.suggestions))
   // 建议条目不再带扫描注记进配置
   const converted = toConfiguration({ id: 'x', run: { command: 'node' }, scanSource: '.', kind: 'node', source: 'package.json' })
