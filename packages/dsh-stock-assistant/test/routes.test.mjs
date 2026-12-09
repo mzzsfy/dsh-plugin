@@ -273,3 +273,23 @@ test('客户端取消不写 5xx 日志', async t => {
   assert.equal(res.statusCode, 503, '取消按 5xx 收尾但不算故障')
   assert.deepEqual(logs, [], '取消不是服务端失败')
 })
+
+// 组合导出导入原先只挂在工具面上, 页面上没有任何入口 —— 用户装了插件也无法备份自选
+test('C09 组合导出与导入各有独立路由', async t => {
+  const routes = new Map()
+  const file = { format: 'dsh-stock-assistant/portfolio', version: 1, exportedAt: 1, items: [] }
+  const app = { snapshot: () => ({ snapshotSeq: 1 }), exportPortfolio: () => file, mergePortfolio: async input => ({ revision: 7, receipt: { added: input?.items?.length ?? 0 } }) }
+  const stop = registerRoutes({ register: r => { routes.set(r.path, r.handler); return () => routes.delete(r.path) } }, app)
+  const server = http.createServer((req, res) => { const handler = routes.get(new URL(req.url, 'http://local').pathname); if (handler) handler(req, res); else { res.statusCode = 404; res.end() } })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => { stop(); await new Promise(resolve => server.close(resolve)) })
+  const base = `http://127.0.0.1:${server.address().port}/api/stock-assistant`
+  const exported = await fetch(base + '/portfolio-export')
+  assert.equal(exported.status, 200)
+  assert.equal((await exported.json()).data.format, 'dsh-stock-assistant/portfolio')
+  // 导出是只读: 用 POST 打过去必须 405
+  assert.equal((await fetch(base + '/portfolio-export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 405)
+  const imported = await fetch(base + '/portfolio-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file: { ...file, items: [{ id: 'a' }] } }) })
+  assert.equal(imported.status, 200)
+  assert.equal((await imported.json()).data.receipt.added, 1)
+})
