@@ -100,7 +100,10 @@ export const FLOAT_REFRESH_SECONDS = [3, 5, 10, 15, 30]
 export const DEFAULT_FLOAT_REFRESH_SECONDS = 10
 // 工具开关默认关闭: 缺字段一律按关闭处理, 不给模型塞一个用不上的工具
 export const DEFAULT_TOOL_ENABLED = false
-export const preferencesSchema = z.strictObject({ refreshSeconds: z.union([z.literal(15), z.literal(30), z.literal(60)]), colorMode: z.enum(['red-up', 'green-up']), floatRefreshSeconds: z.union(FLOAT_REFRESH_SECONDS.map(n => z.literal(n))).default(DEFAULT_FLOAT_REFRESH_SECONDS), toolEnabled: z.boolean().default(DEFAULT_TOOL_ENABLED) })
+// 请求日志默认关: 它只为排障存在(判定限速是打太密还是网络差), 平时既占快照体积,
+// 也把用户在用什么源、请求多密写进快照; 需要时在设置里显式打开
+export const DEFAULT_REQUEST_LOG = false
+export const preferencesSchema = z.strictObject({ refreshSeconds: z.union([z.literal(15), z.literal(30), z.literal(60)]), colorMode: z.enum(['red-up', 'green-up']), floatRefreshSeconds: z.union(FLOAT_REFRESH_SECONDS.map(n => z.literal(n))).default(DEFAULT_FLOAT_REFRESH_SECONDS), toolEnabled: z.boolean().default(DEFAULT_TOOL_ENABLED), requestLog: z.boolean().default(DEFAULT_REQUEST_LOG) })
 // 持仓数量的存储上界: 只要大得不像真实持仓就行, 真正约束来自正整数与整型
 export const MAX_QUANTITY = 1_000_000_000
 export const quantitySchema = z.number().int().positive().max(MAX_QUANTITY).nullable().default(null)
@@ -325,4 +328,4 @@ export const defaultConfig = () => {
   for (const entry of routes) if (entry.capability === 'info') entry.id = 'info-global'
   return { providers, routes }
 }
-export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED }, ...defaultConfig(), operations: [] })
+export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED, requestLog: DEFAULT_REQUEST_LOG }, ...defaultConfig(), operations: [] })

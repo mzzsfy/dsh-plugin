@@ -106,6 +106,8 @@ test('业务侧凭据解析失败时，请求日志使用安全摘要', async t 
   const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], credentials, env: {} })
   t.after(() => app.close())
   await app.configuration({ ...operation(), payload: configured })
+  // 这条验的是日志里的摘要: 日志默认关, 先显式打开
+  await app.preferences({ ...operation(2, app.snapshot().control.revision), payload: { requestLog: true } })
   const target = { id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519' }
   await assert.rejects(app.refresh({ securities: [target] }), { code: 'NETWORK' })
   const status = app.snapshot().providerStatus[0]

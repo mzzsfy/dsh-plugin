@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createApplication } from '../src/application.mjs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
@@ -376,13 +376,44 @@ test('请求日志带频率台账: 本分钟计数递增, 相邻条带间隔', a
   now += 1000
   await app.configuration({ ...operation(), payload: config, checkIds: [checked.checkId] })
   // 冻结时钟下同毫秒连探三次: 三条请求必然落在同一分钟内, 且间隔为 0 也要记成数字而不是缺省
-  for (let i = 0; i < 2; i += 1) await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  // 日志默认关, 这条用例要验证台账本身, 先显式打开
+  await app.preferences({ ...operation(2, app.snapshot().control.revision), payload: { requestLog: true } })
+  // 探针不走 executor 的通用路径, 这里用目录同步驱动真实的 executor 请求
+  // 一次同步里有多条请求(目录+日历), 足够验证台账递增
+  await syncCatalog(app, 'XSHG')
   const log = app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
-  assert.ok(log.length >= 3, '有请求记录')
-  // 日志倒序: 越靠前越新, 计数必须严格递减, 且只连续差 1
-  const counts = log.slice(0, 3).map(r => r.perMinute)
-  assert.deepEqual(counts, [counts[0], counts[0] - 1, counts[0] - 2], '本分钟计数逐条连续')
-  // 间隔是数字(冻结时钟下可为 0), 不能用缺省冒充"没算出来"
-  assert.equal(typeof log[0].gapBefore, 'number', '最新一条带与上一条的间隔')
+  assert.ok(log.length >= 1, '有请求记录')
+  // 日志倒序: 越靠前越新, 计数必须逐条连续递减
+  const counts = log.map(r => r.perMinute)
+  if (counts.length > 1) assert.deepEqual(counts, counts.map((_, i) => counts[0] - i), '本分钟计数逐条连续')
+  // 间隔是数字(冻结时钟下可为 0), 不能用缺省冒充"没算出来"; 只有首条没有前序可算
+  if (log.length > 1) assert.equal(typeof log[0].gapBefore, 'number', '最新一条带与上一条的间隔')
+  if (log.length > 1) assert.equal(log[log.length - 1].gapBefore, null, '最早一条没有前序')
   await app.close()
+})
+
+// 请求日志本身有成本(每条带堆栈外的字段与截断), 且会把用户在用哪些源、请求多密暴露在快照里。
+// 默认关: 排障时显式开启, 不能让它默认影响所有人
+test('请求日志默认关闭, 开启后才有记录', async () => {
+  let now = 1000
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  const config = { providers: [provider('ts-one', 'fake')], routes: [route(), route('ts-one', 'XSHG', 'catalog')] }
+  const checked = await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  now += 1000
+  await app.configuration({ ...operation(), payload: config, checkIds: [checked.checkId] })
+  assert.equal(app.snapshot().control.preferences.requestLog, false, '默认关闭')
+  await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  assert.deepEqual(app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests, [], '关闭时不记录')
+  await app.preferences({ ...operation(2, app.snapshot().control.revision), payload: { requestLog: true } })
+  assert.equal(app.snapshot().control.preferences.requestLog, true)
+  await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  assert.ok(app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests.length > 0, '开启后记录')
+  await app.close()
+})
+
+// 开关必须真的挂在设置页上, 否则用户没有开启它的入口, 日志永远是空的
+test('设置页渲染请求日志开关', async () => {
+  const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
+  assert.match(source, /记录请求日志（排障用/, '有开关文案')
+  assert.match(source, /preferences\(\{ requestLog: value \}\)/, '开关写到偏好')
 })

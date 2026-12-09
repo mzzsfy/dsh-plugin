@@ -3855,7 +3855,7 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'ssb-form-grid' }, ...adapter.endpointKeys.map(({ key, label }) => field(label, (p.endpoints || {})[key] || '', value => { const endpoints = { ...p.endpoints }; if (value) endpoints[key] = value; else delete endpoints[key]; providerChange(p.id, { endpoints: Object.keys(endpoints).length ? endpoints : undefined }) }, { placeholder: '官方默认', spellCheck: false })))) : null,
                 h('details', { key: 'obs-' + p.id, style: { gridColumn: '1 / -1' } }, h('summary', { className: 'ssb-muted' }, '运行状态'), status?.recentRequests?.length ? h('ul', { className: 'ssb-reqlog' }, ...status.recentRequests.slice(0, 5).map((r, i) => h('li', { key: i }, `${timeText(r.at)} · ${r.label} · ${r.status} · ${r.ms}ms` + 
                   // 频率两项: 限速表现为直接断开时, 只有这两项能判断是打太密还是网络差
-                  + (Number.isFinite(r.perMinute) ? ` · 本分钟第 ${r.perMinute} 次` : '') + (Number.isFinite(r.gapBefore) ? ` · 距上次 ${r.gapBefore}ms` : '')))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；启用并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
+                  + (Number.isFinite(r.perMinute) ? ` · 本分钟第 ${r.perMinute} 次` : '') + (Number.isFinite(r.gapBefore) ? ` · 距上次 ${r.gapBefore}ms` : '')))) : h('p', { className: 'ssb-muted' }, '暂无请求记录；开启上面的「记录请求日志」并保存后，行情/K线/分时请求会在此留最近 20 条轨迹。'))))) : null)
       })
       const routeRows = Object.keys(MARKET_LABEL).map(market => {
         // 能力格子只列该市场真实可配的能力: 没有源支持的能力不铺空单元格
@@ -3977,6 +3977,8 @@ window.__ModuleLoader__.load({
         // 工具默认不进模型工具清单: 默认关闭, 用户显式打开后才注册
         h('div', { className: 'ssb-toolbar' }, h('div', { className: 'ssb-field' },
           h(Toggle, { label: '启用 AI 工具（让模型代查行情、代管自选）', checked: saved.preferences.toolEnabled === true, disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ toolEnabled: value }))() }),
+          // 默认关: 它只为排障存在, 平时会占快照体积并记录请求密度
+          h(Toggle, { label: '记录请求日志（排障用，判定是否被限速）', checked: saved.preferences.requestLog === true, disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ requestLog: value }))() }),
           h('span', { className: 'ssb-muted' }, '关闭时模型看不到任何股票工具；打开后会向模型暴露一个股票工具（含行情、K线、快讯与自选读写）。'))))
       const controlRoutes = saved.routes || []
       const enabled = (saved.providers || []).filter(p => p.enabled).length

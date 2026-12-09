@@ -11,7 +11,7 @@ test('请求执行器在超时后释放并发槽位，后续请求仍可执行',
   const timers = { setTimeout(fn) { waits.set(++timerId, fn); return timerId }, clearTimeout(id) { waits.delete(id) } }
   const registry = createRegistry([{ descriptor, probe() {}, async quotes() { calls++; if (calls === 1) return new Promise(() => {}); return { items: ['ok'] } } }])
   let now = 1000
-  const executor = createExecutor({ registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, timers })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, timers })
   const a = executor.run(provider('a', 'fake'), 'quotes', {})
   await new Promise(resolve => setImmediate(resolve)); for (const fn of [...waits.values()]) fn()
   await assert.rejects(a, e => e.code === 'TIMEOUT')
@@ -23,7 +23,7 @@ test('分时来源限流不冻结同额度组的报价', async () => {
   let calls = 0, now = 1000
   const multi = { ...descriptor, capabilities: ['quotes', 'trend'] }
   const registry = createRegistry([{ descriptor: multi, probe() {}, async trend(_req, ctx) { await ctx.fetch('http://fixture'); throw new StockError('RATE_LIMIT', 'limited', 429, { retryAfterMs: 60 * 60 * 1000 }) }, async quotes() { calls++; return { items: [] } } }])
-  const executor = createExecutor({ registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, fetch: async () => new Response('{}') })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, fetch: async () => new Response('{}') })
   await assert.rejects(executor.run(provider('a', 'fake'), 'trend', {}), e => e.code === 'RATE_LIMIT')
   now += 1000
   await executor.run(provider('a', 'fake'), 'quotes', {})
@@ -33,7 +33,7 @@ test('分时来源限流不冻结同额度组的报价', async () => {
 test('上游返回429后同额度组后续调用不触达网络', async () => {
   let calls = 0, now = 1000
   const registry = createRegistry([{ descriptor, probe() {}, async quotes(req, ctx) { await ctx.fetch('http://fixture'); throw new StockError('RATE_LIMIT', 'limited', 429, { retryAfterMs: 20000 }) } }])
-  const executor = createExecutor({ registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, fetch: async () => { calls++; return {} } })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, fetch: async () => { calls++; return {} } })
   await assert.rejects(executor.run(provider('a', 'fake'), 'quotes', {}), e => e.code === 'RATE_LIMIT')
   now += 1000
   await assert.rejects(executor.run(provider('b', 'fake'), 'quotes', {}), e => e.code === 'RATE_LIMIT')
@@ -44,7 +44,7 @@ test('上游返回429后同额度组后续调用不触达网络', async () => {
 test('实例配置 proxy 时请求走 proxyFetch(undici.fetch)并携带 dispatcher', async () => {
   const proxied = [], direct = []
   const registry = createRegistry([{ descriptor, probe() {}, async quotes(req, ctx) { await ctx.fetch('http://fixture'); return { items: [] } } }])
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: (url, opts) => { direct.push(opts?.dispatcher ?? null); return Promise.resolve({}) }, proxyFetch: (url, opts) => { proxied.push(opts?.dispatcher || null); return Promise.resolve({}) }, proxyFactory: url => ({ proxyUrl: url }) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: (url, opts) => { direct.push(opts?.dispatcher ?? null); return Promise.resolve({}) }, proxyFetch: (url, opts) => { proxied.push(opts?.dispatcher || null); return Promise.resolve({}) }, proxyFactory: url => ({ proxyUrl: url }) })
   await executor.run({ ...provider('a', 'fake'), proxy: 'http://127.0.0.1:7890' }, 'quotes', {})
   assert.equal(proxied[0]?.proxyUrl, 'http://127.0.0.1:7890', '代理请求必须走 undici 自己的 fetch, 并带 dispatcher')
   assert.equal(direct.length, 0, '带 dispatcher 的请求不得交给内置 fetch')
@@ -59,7 +59,7 @@ test('P1-10 代理账号密码取自凭据服务并在运行时注入 URL', asyn
   const registry = createRegistry([{ descriptor, probe() {}, async quotes(req, ctx) { await ctx.fetch('http://fixture'); return { items: [] } } }])
   const secret = ['alice', 's3cret'].join(':')
   const resolveCredential = async ref => ref === 'DSH_STOCK_PROXY' ? secret : undefined
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: {}, resolveCredential, fetch: (url, opts) => { seen.push(opts?.dispatcher || null); return Promise.resolve({}) }, proxyFetch: (url, opts) => { seen.push(opts?.dispatcher || null); return Promise.resolve({}) }, proxyFactory: url => ({ proxyUrl: url }) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: {}, resolveCredential, fetch: (url, opts) => { seen.push(opts?.dispatcher || null); return Promise.resolve({}) }, proxyFetch: (url, opts) => { seen.push(opts?.dispatcher || null); return Promise.resolve({}) }, proxyFactory: url => ({ proxyUrl: url }) })
   await executor.run({ ...provider('a', 'fake'), credentialRef: null, proxy: 'http://proxy.corp:8080', proxyCredentialRef: 'DSH_STOCK_PROXY' }, 'quotes', {})
   const expected = new URL('http://proxy.corp:8080'); expected.username = 'alice'; expected.password = 's3cret'
   assert.equal(seen[0]?.proxyUrl, expected.toString(), '账号密码只在 dispatcher URL 中出现')
@@ -72,7 +72,7 @@ test('P2-63 成功请求后不残留超时定时器', async () => {
   const pending = new Map(); let seq = 0
   const timers = { setTimeout(fn, ms) { const id = ++seq; pending.set(id, { fn, ms }); return id }, clearTimeout(id) { pending.delete(id) } }
   const registry = createRegistry([{ descriptor, probe() {}, async quotes(req, ctx) { await ctx.fetch('http://fixture'); return { items: [] } } }])
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, timers, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, timers, fetch: async () => ({}) })
   await executor.run(provider('a', 'fake'), 'quotes', {})
   assert.equal(pending.size, 0, 'finally 必须清掉 controller 自己的 8 秒超时计时器')
   executor.dispose()
@@ -80,7 +80,7 @@ test('P2-63 成功请求后不残留超时定时器', async () => {
 
 test('每次上游请求记入实例环形日志(20条封顶,最近在前)', async () => {
   const registry = createRegistry([{ descriptor, probe() {}, async quotes(req, ctx) { await ctx.fetch('http://fixture/quotes'); return { items: [1] } } }])
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
   for (let i = 0; i < 22; i++) await executor.run({ ...provider('a', 'fake'), id: 'a' }, 'quotes', {})
   const log = executor.recentRequests('a')
   assert.equal(log.length, 20, '环形封顶 20 条')
@@ -93,7 +93,7 @@ test('每次上游请求记入实例环形日志(20条封顶,最近在前)', asy
 
 test('失败请求也入日志并标错误码', async () => {
   const registry = createRegistry([{ descriptor, probe() {}, async quotes(req, ctx) { await ctx.fetch('http://fixture'); throw new StockError('RATE_LIMIT', 'limited', 429) } }])
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
   await assert.rejects(executor.run(provider('a', 'fake'), 'quotes', {}), e => e.code === 'RATE_LIMIT')
   const log = executor.recentRequests('a')
   assert.equal(log.length, 1)
@@ -115,7 +115,7 @@ test('组内节拍等待唤醒后时钟已推进满间隔(定时器截断与唤�
       : globalThis.setTimeout(fn, ms),
     clearTimeout: id => globalThis.clearTimeout(id),
   }
-  const executor = createExecutor({ registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, timers, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, timers, fetch: async () => ({}) })
   await executor.run(provider('a', 'fake'), 'quotes', {})
   // 第二拍:无论注入多少时钟滞后,不应以 RATE_LIMIT 拒绝
   const result = await executor.run(provider('b', 'fake'), 'quotes', {})
@@ -126,7 +126,7 @@ test('组内节拍等待唤醒后时钟已推进满间隔(定时器截断与唤�
 test('请求日志里带凭据的地址一律掩码', async () => {
   // 适配器错误文案可能带请求地址: 这条日志随快照进设置页, 明文等于把密钥摆到 DOM 里
   const registry = createRegistry([{ descriptor, probe() {}, async quotes() { throw new StockError('NETWORK', 'https://finnhub.io/api/v1/quote?symbol=AAPL&token=secret-value 请求失败', 502) } }])
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
   await assert.rejects(executor.run(provider('a', 'fake'), 'quotes', {}), e => e.code === 'NETWORK')
   const [entry] = executor.recentRequests('a')
   assert.doesNotMatch(JSON.stringify(entry), /secret-value/, '密钥不得出现在日志里')
@@ -139,7 +139,7 @@ test('请求日志里带凭据的地址一律掩码', async () => {
 test('文案里嵌地址时同一套掩码仍生效', async () => {
   // 整串不是 URL 时 new URL 会失败: 没有第二层正则, 密钥就跟着中文句子进快照
   const registry = createRegistry([{ descriptor, probe() {}, async quotes() { throw new StockError('NETWORK', '请求 https://finnhub.io/api/v1/quote?symbol=AAPL&token=secret-value 失败', 502) } }])
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, fetch: async () => ({}) })
   await assert.rejects(executor.run(provider('a', 'fake'), 'quotes', {}), e => e.code === 'NETWORK')
   const [entry] = executor.recentRequests('a')
   assert.doesNotMatch(entry.message, /secret-value/)
@@ -163,7 +163,7 @@ test('请求截止时刻到点即按超时收尾, 不把整条请求拖到路由
   let calls = 0
   const registry = createRegistry([{ descriptor, probe() {}, async quotes() { calls++; return { items: [] } } }])
   let now = 1000
-  const executor = createExecutor({ registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: createBudget(() => now), env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
   // 截止时刻已过: 分批/备源的后续段直接超时, 已成功的段照常保留
   await assert.rejects(executor.run(provider('a', 'fake'), 'quotes', {}, { deadline: now - 1 }), e => e.code === 'TIMEOUT' && e.retryable)
   assert.equal(calls, 0, '预算耗尽后不得再打上游')
@@ -195,7 +195,7 @@ test('rpm 未声明时组内间隔不吃掉上游计时窗口', async () => {
     return { items: [] }
   } }])
   const noRpm = { ...provider('a', 'fake'), budget: { requestsPerMinute: null } }
-  const executor = createExecutor({ registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, timers, fetch: async () => ({}) })
+  const executor = createExecutor({ recordLog: () => true, registry, budget: { reserve() {} }, env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now, timers, fetch: async () => ({}) })
   await executor.run(noRpm, 'quotes', {})
   assert.equal(calls, 2, '两次上游活动都发得出去')
   executor.dispose()

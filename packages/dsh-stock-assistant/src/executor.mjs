@@ -61,7 +61,7 @@ async function untilAbort(work, signal) {
     signal.removeEventListener('abort', abort)
   }
 }
-export function createExecutor({ registry, budget, env = process.env, resolveCredential = async ref => env[ref], fetch: fetchImpl = globalThis.fetch, proxyFetch = null, now = Date.now, timers = globalThis, usSymbols = new Map(), proxyFactory = null, tickPeriodMs = () => 0, tickCapabilities = ['quotes', 'kline', 'trend'] }) {
+export function createExecutor({ registry, budget, env = process.env, resolveCredential = async ref => env[ref], fetch: fetchImpl = globalThis.fetch, proxyFetch = null, now = Date.now, timers = globalThis, usSymbols = new Map(), proxyFactory = null, tickPeriodMs = () => 0, tickCapabilities = ['quotes', 'kline', 'trend'], recordLog = () => false }) {
   const queues = new Map(), controllers = new Set(), starts = new Map()
   const requestLogs = new Map(), proxies = new Map()
   let stopped = false, running = 0
@@ -72,6 +72,8 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
   // 恰好把"打太密"这个要判定的东西算没
   const minuteCounts = new Map(), lastIssuedAt = new Map()
   const record = (instanceId, label, status, startedAt, probe = false, message = null) => {
+    // 默认不记: 请求日志只为排障而存在, 平时既占快照体积, 也把用户在用哪些源、请求多密写进快照
+    if (!recordLog()) return
     const log = requestLogs.get(instanceId) || []
     const at = now(), bucket = Math.floor(startedAt / BUDGET_MINUTE_MS)
     const seen = minuteCounts.get(instanceId)
