@@ -117,3 +117,12 @@ test('DP08 快讯失败时就地报错而不是空白', async () => {
   const text = textOf(InfoView({ runtime: { updateView() {}, loadInfo() {} }, state: { busy: {}, view: {}, info: { items: [], error: '快讯获取失败' } } }))
   assert.match(text, /快讯获取失败/)
 })
+
+test('DP09 已录数量但缺成本时提示录成本, 不说"录入数量后"', async () => {
+  const { Detail } = await load()
+  // 数量已填、marks 里没有 cost: 若还提示"录入数量后", 用户会以为数量没保存上
+  const bare = { ...item, marks: [], quantity: 100 }
+  const text = textOf(Detail({ runtime: { updateView() {}, mutate() {} }, state: { data: { control: { watchlist: { order: [item.id], items: { [item.id]: bare } } }, quotes: { [item.id]: { last: 1600 } } }, busy: {}, view: { detailId: item.id } } }))
+  assert.match(text, /录入成本价后才能算仓位盈亏/)
+  assert.doesNotMatch(text, /录入数量后/)
+})

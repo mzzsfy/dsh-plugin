@@ -67,16 +67,20 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
   let stopped = false, running = 0
   // probe 标记只给后台探测用: 界面上的"最近请求"只该反映用户请求
   // 频率台账: 上游限速常表现为直接断开连接而不是回 429, 事后只有"成功率"看不出是并发过高还是网络差。
-  // 每条记录带上"与上一条的间隔"和"本分钟内该实例已发数", 用日志就能判定是不是打太密
-  const minuteCounts = new Map(), lastAt = new Map()
+  // 每条记录带上"与上一条的间隔"和"本分钟内该实例已发数", 用日志就能判定是不是打太密。
+  // 这两个量必须按"发出时刻"算: 按完成时刻算的话, 慢请求会被记成稀疏, 并行请求会互相穿插,
+  // 恰好把"打太密"这个要判定的东西算没
+  const minuteCounts = new Map(), lastIssuedAt = new Map()
   const record = (instanceId, label, status, startedAt, probe = false, message = null) => {
     const log = requestLogs.get(instanceId) || []
-    const at = now(), bucket = Math.floor(at / BUDGET_MINUTE_MS)
+    const at = now(), bucket = Math.floor(startedAt / BUDGET_MINUTE_MS)
     const seen = minuteCounts.get(instanceId)
     const perMinute = seen && seen.bucket === bucket ? seen.count + 1 : 1
+    // 同一分钟内并发发出的两条, 计数要累计; 跨分钟则重新起算
     minuteCounts.set(instanceId, { bucket, count: perMinute })
-    const gapBefore = lastAt.has(instanceId) ? Math.max(0, at - lastAt.get(instanceId)) : null
-    lastAt.set(instanceId, at)
+    const gapBefore = lastIssuedAt.has(instanceId) ? Math.max(0, startedAt - lastIssuedAt.get(instanceId)) : null
+    // 乱序完成时, 先发出但后完成的那条不该把"上一条"改成自己的发出时刻
+    if (gapBefore === null || startedAt >= lastIssuedAt.get(instanceId)) lastIssuedAt.set(instanceId, startedAt)
     log.unshift({ at, label, status, ms: Math.max(0, at - startedAt), perMinute, ...(gapBefore === null ? {} : { gapBefore }), ...(message ? { message: redactSecrets(message) } : {}), ...(probe ? { probe: true } : {}) })
     if (log.length > REQUEST_LOG_LIMIT) log.length = REQUEST_LOG_LIMIT
     requestLogs.set(instanceId, log)
@@ -336,7 +340,7 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
       controllers.clear()
       // 代理 dispatcher 持有 socket 池: 插件禁用/热重载后不关只会等到进程退出
       for (const d of proxies.values()) { try { d.close?.() } catch { } }
-      proxies.clear(); queues.clear(); starts.clear(); requestLogs.clear(); tickOpenedAt.clear()
+      proxies.clear(); queues.clear(); starts.clear(); requestLogs.clear(); tickOpenedAt.clear(); minuteCounts.clear(); lastIssuedAt.clear()
     },
   }
 }

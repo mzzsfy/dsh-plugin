@@ -46,3 +46,18 @@ test('SB03 只服务沪深, 其他市场明确拒绝而不是回空表', async (
 test('SB04 响应结构不对时按来源异常报错', async () => {
   await assert.rejects(() => sina.flow({ market: 'XSHG', providerInstanceId: 'sn' }, ctxWith('<html>blocked</html>')), /板块/)
 })
+
+test('SB05 成分股数缺失时置 null, 不退成 0', async () => {
+  // 0 只成分股的板块不存在, 把它当成真实的 0 会让云图面积算出下限
+  const body = 'var S_Finance_bankuai_sinaindustry = {\"a\":\"a,玻璃行业,,1,0,1.5,1,1,x,0,0,0,x\"}'
+  const result = await sina.flow({ market: 'XSHG', providerInstanceId: 'sn' }, ctxWith(body))
+  assert.equal(result.items[0].count, null)
+})
+
+test('SB06 请求显式禁止跟随重定向', async () => {
+  // 免凭据公开端点跟随跳转可能拿到非预期内容; 与同文件其余三个请求保持一致
+  let seen = null
+  const ctx = { fetch: async (url, init) => { seen = init; return { ok: true, arrayBuffer: async () => gbk('var S_Finance_bankuai_sinaindustry = {}') } }, now: () => 1, signal: new AbortController().signal }
+  await sina.flow({ market: 'XSHG', providerInstanceId: 'sn' }, ctx)
+  assert.equal(seen.redirect, 'error')
+})

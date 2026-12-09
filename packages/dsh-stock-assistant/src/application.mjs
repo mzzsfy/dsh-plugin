@@ -668,6 +668,11 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请核对凭据状态', 409)
       return state.accept({ operationId: input.operationId ?? randomUUID(), action: 'credential', payload: { ref: input.ref, value: input.value, expectedRoutingRevision: input.expectedRoutingRevision } }, () => writeCredential(input))
     },
+    // 组合导出: 只读快照, 不占写队列; 凭据与数据源配置不在控制记录里, 天然不会泄漏
+    exportPortfolio() {
+      assertLive()
+      return exportPortfolio(state.get())
+    },
     // 组合导入: 文件解析与合并由 portfolio.mjs 的纯函数完成, 这里只负责把它交给同一条写队列落库
     async mergePortfolio(file) {
       assertLive()

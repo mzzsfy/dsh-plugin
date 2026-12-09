@@ -254,14 +254,17 @@ export function createCatalog({ state, getControl = state.get, router, executor,
   const officialOf = (market, capability) => records(capability).find(r => r.payload.market === market)
   const viewOf = (market, capability, official, build) => {
     const attempt = attemptOf(market, capability), syncing = !!currentFlight(market, capability)
-    const failed = !syncing && attempt?.ok === false
+    // 失败原因不能只在"没在重试"时可见: 自动重试期间 syncing 恒为真, 界面就只剩一句"同步中",
+    // 用户看不到"来源不可达"这种决定性信息, 只能一直等。所以本轮的失败要跟着 syncing 一起报
+    const failed = attempt?.ok === false
     return {
       market, capability, source: build?.source ?? official?.source ?? getControl().routes?.find(r => r.market === market && r.capability === capability)?.primaryInstanceId ?? null,
       complete: official?.payload.complete === true, fetchedAt: official?.fetchedAt ?? null,
       stale: !!official && now() - official.fetchedAt >= (capability === 'calendar' ? CALENDAR_TTL : CATALOG_TTL),
       syncing, progress: build ? { loaded: build.payload.items.length, total: build.payload.total } : null,
       syncError: failed ? attempt.error : null, syncAttemptAt: failed ? attempt.at : null,
-      retryAfterMs: failed ? retryWait(attempt, false) : 0,
+      // 重试中不带等待毫秒: 那会让界面以为"再过 N 秒就好", 而实际要等的是源恢复
+      retryAfterMs: failed && !syncing ? retryWait(attempt, false) : 0,
     }
   }
   return {

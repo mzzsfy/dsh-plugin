@@ -5,6 +5,9 @@ import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 const requestStream = (fields, text) => Object.assign(Readable.from(text === undefined ? [] : [Buffer.from(text)]), fields)
 import { registerRoutes } from '../src/routes.mjs'
+import { createApplication } from '../src/application.mjs'
+import { memoryStorage } from './helpers.mjs'
+import { mergePortfolio as mergeInto } from '../src/portfolio.mjs'
 import { fail, StockError } from '../src/market-model.mjs'
 test('C03 HTTP刷新等待完成且同价不依赖WS回执，非法方法拒绝', async t => {
   const routes = new Map()
@@ -274,22 +277,26 @@ test('客户端取消不写 5xx 日志', async t => {
   assert.deepEqual(logs, [], '取消不是服务端失败')
 })
 
-// 组合导出导入原先只挂在工具面上, 页面上没有任何入口 —— 用户装了插件也无法备份自选
-test('C09 组合导出与导入各有独立路由', async t => {
+// 组合导出导入原先只挂在工具面上, 页面上没有任何入口 —— 用户装了插件也无法备份自选。
+// 这里必须挂真实的 createApplication: 用假 app 替身时, 应用层少了方法也照样"通过",
+// 而真实路径上那是一个 500 且被客户端静默吞掉
+test('C09 组合导出与导入走真实应用, 导出的文件能原样导回', async t => {
   const routes = new Map()
-  const file = { format: 'dsh-stock-assistant/portfolio', version: 1, exportedAt: 1, items: [] }
-  const app = { snapshot: () => ({ snapshotSeq: 1 }), exportPortfolio: () => file, mergePortfolio: async input => ({ revision: 7, receipt: { added: input?.items?.length ?? 0 } }) }
+  const app = await createApplication({ storageDomain: memoryStorage(), env: {}, now: () => 1000 })
   const stop = registerRoutes({ register: r => { routes.set(r.path, r.handler); return () => routes.delete(r.path) } }, app)
   const server = http.createServer((req, res) => { const handler = routes.get(new URL(req.url, 'http://local').pathname); if (handler) handler(req, res); else { res.statusCode = 404; res.end() } })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(async () => { stop(); await new Promise(resolve => server.close(resolve)) })
+  t.after(async () => { stop(); await new Promise(resolve => server.close(resolve)); await app.close() })
   const base = `http://127.0.0.1:${server.address().port}/api/stock-assistant`
   const exported = await fetch(base + '/portfolio-export')
   assert.equal(exported.status, 200)
-  assert.equal((await exported.json()).data.format, 'dsh-stock-assistant/portfolio')
+  const file = (await exported.json()).data
+  assert.equal(file.format, 'dsh-stock-assistant/portfolio')
   // 导出是只读: 用 POST 打过去必须 405
   assert.equal((await fetch(base + '/portfolio-export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 405)
-  const imported = await fetch(base + '/portfolio-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file: { ...file, items: [{ id: 'a' }] } }) })
+  const body = JSON.stringify({ file: { ...file, items: [{ id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519', officialName: '贵州茅台', alias: '', pinned: false, marks: [], quantity: 100, tags: [] }] } })
+  const imported = await fetch(base + '/portfolio-import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
   assert.equal(imported.status, 200)
   assert.equal((await imported.json()).data.receipt.added, 1)
+  assert.equal(app.snapshot().control.watchlist.items['XSHG:equity:600519'].quantity, 100, '导入真的落库了')
 })

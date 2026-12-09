@@ -6,6 +6,8 @@ const HEADERS = { Referer: 'https://finance.sina.com.cn/', 'User-Agent': 'Mozill
 // 行业板块只有沪深这份数据, 其他市场没有对应来源: 明确拒绝, 不回空表
 const FLOW_MARKETS = new Set(['XSHG', 'XSHE'])
 const FLOW_URL = 'https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php'
+// 板块行是逗号分隔的定长表, 列义由来源固定
+const FLOW_COL = { code: 0, name: 1, count: 2, changePct: 5 }
 const FLOW_BODY = /=\s*(\{[\s\S]*\})/
 // 报价前缀与币种随市场派生(单一事实源);美股代码在来源侧是小写
 const BY_MARKET = {
@@ -136,7 +138,7 @@ export const sina = {
     const market = request.market
     if (!FLOW_MARKETS.has(market)) throw new StockError('UNSUPPORTED_MARKET', `新浪板块只提供沪深市场，不提供 ${market}`, 400)
     let response
-    try { response = await ctx.fetch(FLOW_URL, { signal: ctx.signal, headers: HEADERS }) }
+    try { response = await ctx.fetch(FLOW_URL, { signal: ctx.signal, headers: HEADERS, redirect: 'error' }) }
     catch (e) {
       if (e?.name === 'AbortError' || ctx.signal?.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
       if (e instanceof StockError) throw e
@@ -151,14 +153,17 @@ export const sina = {
     try { table = JSON.parse(parsed[1]) } catch { throw new StockError('BAD_PAYLOAD', '板块响应不是合法 JSON', 502) }
     const items = Object.values(table).flatMap(row => {
       const cols = typeof row === 'string' ? row.split(',') : []
-      const code = cols[0], name = cols[1], count = Number(cols[2])
+      const code = cols[FLOW_COL.code], name = cols[FLOW_COL.name]
       if (!code || !name) return []
       // Number('') 是 0: 空字段必须先挡掉, 否则"没给涨跌幅"会被读成"平盘",
       // 在云图里画出一个其实没数据的平静板块
-      const pctText = (cols[5] ?? '').trim()
+      const pctText = (cols[FLOW_COL.changePct] ?? '').trim()
       if (!pctText) return []
       const changePct = Number(pctText)
       if (!Number.isFinite(changePct)) return []
+      // 成分股数缺省时置 null, 不能退成 0: 0 只还留在协议面上, 由客户端决定怎么画
+      const countText = (cols[FLOW_COL.count] ?? '').trim()
+      const count = countText ? Number(countText) : null
       return [{ code, name, changePct, count: Number.isFinite(count) ? count : null }]
     })
     return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), market, items }

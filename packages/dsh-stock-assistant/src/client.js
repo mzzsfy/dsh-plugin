@@ -107,8 +107,16 @@ window.__ModuleLoader__.load({
       const last = quotes?.[id]?.quote?.last
       return { id, currency: item.currency || '', quantity: item.quantity, marks: item.marks, last: last ?? null }
     }).filter(Boolean)
+    // 报价可能以定点字符串给出(来源原样转发), 与宿主 position.mjs 的 numeric 同一条规则
+    const numeric = value => {
+      if (typeof value === 'number') return Number.isFinite(value) ? value : null
+      if (typeof value !== 'string' || !value.trim()) return null
+      const parsed = Number(value)
+      return Number.isFinite(parsed) ? parsed : null
+    }
     // 账户层汇总: 按数量加权, 跨币种不合并(汇率是另一个数据面), 缺价与没录数量分开计数。
-    // 与宿主 position.mjs 同一口径 —— client 不能引用 host 代码, 所以在这里独立实现并单测
+    // 与宿主 position.mjs 同一口径 —— client 不能引用 host 代码, 所以在这里独立实现,
+    // 并由 test/position-parity.test.mjs 用同一批行对拍, 防止两份实现悄悄漂移
     function summarizePositionsClient(rows) {
       const groups = new Map()
       for (const row of rows || []) {
@@ -119,9 +127,9 @@ window.__ModuleLoader__.load({
         const group = groups.get(currency) || { cost: 0, marketValue: 0, counted: 0, missingPrice: 0, noQuantity: 0, missingIds: [] }
         groups.set(currency, group)
         if (!hasQuantity) { group.noQuantity += 1; continue }
-        const base = Number.isFinite(row.cost) ? row.cost : costBaseOf(row.marks)
-        const price = finiteOr(row.last)
-        if (base == null || !Number.isFinite(price)) { group.missingPrice += 1; group.missingIds.push(row.id ?? null); continue }
+        const base = numeric(row.cost) ?? costBaseOf(row.marks)
+        const price = numeric(row.last)
+        if (base === null || price === null) { group.missingPrice += 1; group.missingIds.push(row.id ?? null); continue }
         group.cost += base * row.quantity
         group.marketValue += price * row.quantity
         group.counted += 1
@@ -247,7 +255,7 @@ window.__ModuleLoader__.load({
     // 覆盖 schemas.CAPABILITIES 全集; 分时是独立能力, 不能因为"单源剪不掉"就跳过体检
     const CHECK_CAPABILITIES = ['quotes', 'kline', 'trend', 'catalog', 'search', 'calendar', 'info', 'flow']
     // 进度与提示里的能力短名; 市场页的格子另有一套更长的「证券目录/远程搜索」标签
-    const CAPABILITY_LABELS = { quotes: '行情', kline: 'K线', trend: '分时', catalog: '目录', search: '搜索', calendar: '日历', info: '快讯' }
+    const CAPABILITY_LABELS = { quotes: '行情', kline: 'K线', trend: '分时', catalog: '目录', search: '搜索', calendar: '日历', info: '快讯', flow: '板块' }
     // 检查结果按能力分组保留失败明细: 只报"8 项失败"无法定位是哪个市场、哪个来源、什么错误
     const summarizeRecommendedCheck = (checks, at) => ({
       at, total: checks.length, ready: checks.filter(check => check.status === 'ready').length,
@@ -1653,6 +1661,8 @@ window.__ModuleLoader__.load({
       const stats = active.ids.reduce((acc, id) => { const pct = Number(data.quotes[id]?.quote?.changePct); if (Number.isNaN(pct)) return acc; acc.up += pct > 0; acc.down += pct < 0; return acc }, { up: 0, down: 0 })
       // 账户层汇总按当前 tab 的成员算: 币种由条目自带, 跨币种不合并, 各自成一个账户
       const heldRows = positionRowsOf({ order: active.ids, items: w.items }, data.quotes)
+      // 按 id 建索引: 下面按 ids 顺序回查, 逐个 find 是 O(n²)
+      const rowById = new Map(heldRows.map(row => [row.id, row]))
       const heldSummary = summarizePositionsClient(heldRows).byCurrency
       const heldCurrencies = Object.entries(heldSummary).filter(([, s]) => s.counted > 0)
       // 多个币种时各账户分开报, 不做汇率换算: 合计一个数只会误导。
@@ -1662,12 +1672,11 @@ window.__ModuleLoader__.load({
         : ''
       // 只录了成本没录数量时仍要报盈亏: 这时按每股百分比取等权均值(原口径),
       // 因为数量缺失时求和会随只数放大, 均值是唯一不撒谎的口径
-      const barePl = active.ids.reduce((acc, id) => { const row = heldRows.find(r => r.id === id); if (!row || (Number.isFinite(row.quantity) && row.quantity > 0)) return acc; const pl = costPlOf(row.marks, row.last); if (pl?.pct == null) return acc; acc.n += 1; acc.sum += pl.pct; return acc }, { n: 0, sum: 0 })
+      const barePl = active.ids.reduce((acc, id) => { const row = rowById.get(id); if (!row || (Number.isFinite(row.quantity) && row.quantity > 0)) return acc; const pl = costPlOf(row.marks, row.last); if (pl?.pct == null) return acc; acc.n += 1; acc.sum += pl.pct; return acc }, { n: 0, sum: 0 })
       const bareText = barePl.n ? ` · 持仓盈亏 ${signed(Number((barePl.sum / barePl.n).toFixed(1)))}%（未录数量）` : ''
       // 缺价与没录数量是两件事: 前者要告警, 后者只是用户没填。两者都由聚合分别计数
       const missingPrice = Object.values(heldSummary).reduce((sum, s) => sum + s.missingPrice, 0)
-      const noQuantity = Object.values(heldSummary).reduce((sum, s) => sum + s.noQuantity, 0)
-      // 未录数量的只数已由 bareText 的括注说明, 这里不再重复
+      // 未录数量只影响 bareText 的口径, 不再单独告警: 那是用户的填写状态, 不是异常
       const missingText = `${missingPrice ? ` · ${missingPrice} 只缺价` : ''}`
       // 只数已由分组 tab 自带, 概览只留涨跌与更新时间: 一行淡色小字挂在 tab 条右侧
       const freshness = freshnessText(data.quotes)
@@ -2713,7 +2722,11 @@ window.__ModuleLoader__.load({
             h('h4', null, '持仓'),
             quantityForm,
             positionPl == null
-              ? h('p', { className: 'ssb-form-hint' }, quantity == null ? '录入数量后，这里按成本价与现价算出仓位盈亏。' : '该只暂无现价或成本，暂算不出仓位盈亏。')
+              // 三种原因分开说: 用户已经录了数量却被告知"录入数量后…", 会以为数量没保存上
+              ? h('p', { className: 'ssb-form-hint' }, quantity == null
+                ? '录入数量后，这里按成本价与现价算出仓位盈亏。'
+                : !Number.isFinite(costBase) ? '录入成本价后才能算仓位盈亏。'
+                : '该只暂无现价，暂算不出仓位盈亏。')
               : h('p', { className: 'ssb-po-summary' }, `${quantityText} · 仓位盈亏 ${positionPl > 0 ? '+' : ''}${formatAmount(positionPl, { zeroIsMissing: false })}（${plTextOf(costPl)}）`)),
           h('section', { className: 'ssb-form-block ssb-block-marks' },
             h('h4', null, '价格标记'),
@@ -3782,7 +3795,7 @@ window.__ModuleLoader__.load({
       }
       const providerChange = (id, patch) => change(providerChangeDraft(draft, id, patch, adapters))
       const field = (label, value, onChange, props = {}) => h('label', { className: 'ssb-field' }, h('span', null, label), h('input', { value: value ?? '', onChange: e => onChange(e.target.value), ...props }))
-      const CAP_LABEL = { quotes: '报价', catalog: '证券目录', search: '远程搜索', calendar: '交易日历', kline: 'K线', trend: '分时' }
+      const CAP_LABEL = { quotes: '报价', catalog: '证券目录', search: '远程搜索', calendar: '交易日历', kline: 'K线', trend: '分时', flow: '行业板块' }
       const tab = draft.tab || 'sources'
       const TABS = [['sources', '数据源'], ['routes', '市场与能力'], ['display', '显示偏好']]
       const adapters = state.data.adapters || []
@@ -3842,6 +3855,8 @@ window.__ModuleLoader__.load({
         // 能力格子只列该市场真实可配的能力: 没有源支持的能力不铺空单元格
         const offered = cap => draft.providers.some(p => p.enabled && supportsTargetOf((state.data.adapters || []).find(a => a.adapterId === p.adapterId), cap, market))
         const caps = ['catalog', 'search', 'quotes', 'kline', 'trend', ...(['XSHG', 'XSHE'].includes(market) ? ['calendar'] : [])].filter(cap => cap === 'calendar' ? ['XSHG', 'XSHE'].includes(market) : draft.routes.some(r => r.market === market && r.capability === cap) || offered(cap))
+        // 板块只有沪深有来源: 与日历同样按市场放行, 否则用户无法在设置页改板块来源
+        if (['XSHG', 'XSHE'].includes(market) && (draft.routes.some(r => r.market === market && r.capability === 'flow') || offered('flow'))) caps.push('flow')
         const marketRoutes = draft.routes.filter(r => r.market === market)
         const expanded = (draft.expandedMarket || '') === market
         // 摘要优先: 每个市场默认收成一行, 只暴露「用什么源、备源是谁」, 改的时候才展开下拉

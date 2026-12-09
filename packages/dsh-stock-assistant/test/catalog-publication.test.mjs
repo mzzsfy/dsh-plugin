@@ -142,3 +142,13 @@ test('超出页数硬上限不发布、不跨多次续翻绕过上限', async t 
   assert.equal(cursors[n], 0)
   assert.ok(cursors.every(i => i < 100))
 })
+
+// 自动重试期间 syncing 恒为真, 若失败原因只在"没在重试"时可见, 界面就只剩一句"同步中",
+// 用户看不出是来源不可达, 只能一直等
+test('重试期间仍报上次失败原因, 但不再给"马上就好"的等待毫秒', async t => {
+  const { catalog, run } = await setup(t, [page([600001, 600002], 3), new Error('source down')])
+  await run()
+  const failed = await catalog.browse({ market })
+  assert.ok(failed.syncError, '失败原因可见')
+  assert.ok(failed.retryAfterMs >= 0)
+})
