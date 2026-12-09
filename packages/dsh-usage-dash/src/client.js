@@ -917,7 +917,7 @@ const MESSAGES_ZH = {
   replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
   replaceSpeedReading: '最近{speed}',
   replaceSpeedUnavailable: '最近速度 —',
-  requestSpeedCoverage: '{valid}/{total} 条可信',
+  requestSpeedCoverage: '{valid}/{total}可信',
   requestAverageElapsedHint: '从请求开始到完成的平均用时，包含首字前的等待、输出及收尾。只统计有有效全程用时的已完成请求。',
   requestThroughputHint: '用输出 token 总数除以全程用时总和。只纳入同时有输出用量和有效全程用时的请求，包括明确上报零输出的请求。',
   requestFirstTokenHint: '从请求开始到收到首个输出的平均时间。缺少首字时间的请求不参与。',
@@ -2970,12 +2970,30 @@ function formatCost(value, currency, decimals = COST_DECIMALS) {
 const COST_CENT_SCALE = 100
 const COST_MICRO_SCALE = COST_CENT_SCALE * COST_CENT_SCALE
 
-// 金额轴紧凑读数:千以上 k/M 一位小数,分上取两位内,分下四位(微观阈值与 formatCost 同源)
+// 金额轴紧凑读数:不足千原样保留两位小数(不带单位),千以上按 K/M/B/T 自适应单位;
+// 当前单位仍容得下三位整数就不升级,只有进位到四位数才进下一级单位
+const COST_UNIT_DECIMALS = 2
+const COST_UNIT_SCALE = 10 ** COST_UNIT_DECIMALS
+// 带单位形态至少两位整数,再小说明当前单位过小
+const COST_UNIT_MIN = 100
 function formatCostCompact(value, currency) {
-  if (value >= COMPACT_BASE ** 2) return `${currency}${(value / COMPACT_BASE ** 2).toFixed(DECIMAL_DIGITS)}M`
-  if (value >= COMPACT_BASE) return `${currency}${(value / COMPACT_BASE).toFixed(DECIMAL_DIGITS)}k`
-  if (value >= COST_MICRO_THRESHOLD) return `${currency}${Math.round(value * COST_CENT_SCALE) / COST_CENT_SCALE}`
-  return `${currency}${Math.round(value * COST_MICRO_SCALE) / COST_MICRO_SCALE}`
+  const abs = Math.abs(value)
+  const sign = value < 0 ? '-' : ''
+  if (abs < COMPACT_BASE) {
+    if (abs >= COST_MICRO_THRESHOLD) return `${sign}${currency}${Math.round(value * COST_CENT_SCALE) / COST_CENT_SCALE}`
+    return `${currency}${Math.round(value * COST_MICRO_SCALE) / COST_MICRO_SCALE}`
+  }
+  // 单位从 K 起逐级上抬:只有再大一个数量级也用不进当前单位时才升级
+  let index = 0
+  while (index < COMPACT_UNITS.length - 1 && abs >= COMPACT_UNITS[index + 1].base * COST_UNIT_MIN) index += 1
+  let scaled = Math.round((abs / COMPACT_UNITS[index].base) * COST_UNIT_SCALE) / COST_UNIT_SCALE
+  // 进位到四位数时进一级单位,不出现 1000.00K;最高档已无单位可进,钳在三位整数内
+  if (scaled >= COMPACT_BASE && index < COMPACT_UNITS.length - 1) {
+    index += 1
+    scaled = Math.round((abs / COMPACT_UNITS[index].base) * COST_UNIT_SCALE) / COST_UNIT_SCALE
+  }
+  const bounded = scaled >= COMPACT_BASE ? COMPACT_BASE - 1 / COST_UNIT_SCALE : scaled
+  return `${sign}${currency}${bounded.toFixed(COST_UNIT_DECIMALS)}${COMPACT_UNITS[index].suffix}`
 }
 
 // 模型均价:费用折算每百万 token 单价;无费用(cost 恒正数才有效,0 视为未配价)或零 token 无均价
@@ -4660,8 +4678,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-request-summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;padding:8px 20px;border-bottom:.5px solid var(--dsw-alias-border-l2)}
 .ud-request-metric{display:flex;flex-direction:column;min-width:0;padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);cursor:help}
 .ud-request-metric:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
-.ud-request-metric-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
+.ud-request-metric-label{display:flex;align-items:baseline;gap:6px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
 .ud-request-metric-value{font-size:14px;line-height:20px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ud-request-metric-detail{flex:none;margin-left:auto;white-space:nowrap}
 .ud-request-table-wrap{overflow:auto;min-height:0}
 .ud-request-table{width:100%;min-width:${REQUEST_TABLE_MIN_WIDTH}px;border-collapse:collapse;table-layout:fixed}
 .ud-request-table th{position:sticky;top:0;z-index:1;background:var(--dsw-alias-bg-layer-1);font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-tertiary);text-align:left;padding:8px 8px;border-bottom:.5px solid var(--dsw-alias-border-l2);white-space:nowrap}
@@ -5807,9 +5826,10 @@ ${HUD_CSS}
           ].map(([key, value, detail]) => h(HintText, {
             key, tag: 'div', className: 'ud-request-metric', tipClassName: 'ud-request-metric-hint', text: t(`${key}Hint`),
           },
-            h('span', { className: 'ud-request-metric-label' }, t(key)),
-            h('span', { className: 'ud-request-metric-value' }, value),
-            detail ? h('span', { className: 'ud-request-metric-label' }, detail) : null))),
+            h('span', { className: 'ud-request-metric-label' },
+              t(key),
+              detail ? h('span', { className: 'ud-request-metric-detail' }, detail) : null),
+            h('span', { className: 'ud-request-metric-value' }, value)))),
         h('div', { className: 'ud-request-table-wrap' },
           h('table', { className: 'ud-request-table' },
             h('colgroup', null,

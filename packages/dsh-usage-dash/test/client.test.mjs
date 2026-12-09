@@ -1505,9 +1505,19 @@ test('moneyViewOf 门控:存在正计价槽才可用,关或不可用保持 token
   assert.deepEqual(none, { costReady: false, money: false, chartSlots: null })
 })
 
-test('formatCostCompact 金额轴紧凑读数:千以上 k/M 一位小数,分上两位内,分下四位', () => {
-  assert.equal(formatCostCompact(1234567, '¥'), '¥1.2M')
-  assert.equal(formatCostCompact(1234, '¥'), '¥1.2k')
+test('formatCostCompact 金额轴紧凑读数:不足千不带单位,千以上 K/M/B/T 逐级升单位两位小数', () => {
+  // 千以下原样两位数,不套单位
+  assert.equal(formatCostCompact(999.99, '¥'), '¥999.99')
+  assert.equal(formatCostCompact(123.45, '¥'), '¥123.45')
+  // 千以上才起 K;当前单位能容纳四位数以内就不升级
+  assert.equal(formatCostCompact(1234.56, '¥'), '¥1.23K')
+  assert.equal(formatCostCompact(12345, '¥'), '¥12.35K')
+  assert.equal(formatCostCompact(123456, '¥'), '¥123.46K')
+  assert.equal(formatCostCompact(999999, '¥'), '¥1.00M')
+  assert.equal(formatCostCompact(1234567, '¥'), '¥1.23M')
+  assert.equal(formatCostCompact(12345678, '¥'), '¥12.35M')
+  assert.equal(formatCostCompact(1234567890123, '¥'), '¥1.23T')
+  assert.equal(formatCostCompact(-12345, '¥'), '-¥12.35K')
   assert.equal(formatCostCompact(12.345, '$'), '$12.35')
   assert.equal(formatCostCompact(0.1, '¥'), '¥0.1')
   assert.equal(formatCostCompact(0.005, '¥'), '¥0.005')
