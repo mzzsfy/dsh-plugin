@@ -72,10 +72,10 @@ test('Given 范围形态 When 校验 Then 只接受同 minor 且下限不高于�
   assert.match(rangeMismatch('0.4.0', '0.4.0'), /形态/)
 })
 
-test('Given 真实仓库 When 整检 Then 零问题且有九个消费方', () => {
+test('Given 真实仓库 When 整检 Then 零问题且有十个消费方', () => {
   const { problems, consumers } = check()
   assert.deepEqual(problems, [])
-  assert.equal(consumers.length, 9)
+  assert.equal(consumers.length, 10)
 })
 
 test('Given 声明要 patch 但文件不存在 When 整检 Then 报出装载行不会生效', t => {

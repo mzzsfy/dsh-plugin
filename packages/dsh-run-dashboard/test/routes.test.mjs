@@ -1,0 +1,576 @@
+// routes 端到端:真实 HTTP 起服务,假 PTY 通道驱动,验证启动/列表/停止/日志增量/运行库。
+// SSE 已废弃(M3-TRANSPORT),断线补齐改由 GET /runs/:id/log?since=<byte> 承担。
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { existsSync } from 'node:fs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { createRegistry } from '../src/lib/registry.mjs'
+import { createRuntimePool } from '../src/lib/runtime.mjs'
+import { createRouter } from '../src/routes.mjs'
+import { withRouteGate } from '../src/route-gate.mjs'
+import { FakeWebServer, makeCtx, json } from './support/fake-host.mjs'
+
+const quiet = { warn() {}, info() {}, error() {} }
+const API = '/api/run-dashboard'
+
+// 假 PTY 通道:每次 spawn 返回一个新句柄,输出由测试注入
+function fakeSubprocess() {
+  const handles = []
+  return {
+    handles,
+    async spawnTerminal(spec) {
+      let resolveDone
+      const done = new Promise((resolve) => { resolveDone = resolve })
+      const listeners = []
+      const signals = []
+      const handle = {
+        pid: 0,
+        done,
+        argv: spec.argv,
+        cwd: spec.cwd,
+        env: spec.env,
+        signals,
+        terminates: 0,
+        output: { on: (event, listener) => { if (event === 'data') listeners.push(listener) } },
+        emit: (text) => { for (const listener of listeners) listener(Buffer.from(text, 'utf8')) },
+        async signalForeground(signal) { signals.push(signal); return 0 },
+        async inspectForeground() { return { processGroupId: 0, inputWaiting: false } },
+        async terminate() { handle.terminates += 1 },
+        settle: (outcome) => resolveDone(outcome ?? { exitCode: 0, signal: null }),
+      }
+      handles.push(handle)
+      return handle
+    },
+  }
+}
+
+async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions } = {}) {
+  const workspace = await mkdtemp(join(tmpdir(), 'rd-routes-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  if (configs !== undefined) {
+    const dir = join(workspace, '.dsh', 'run')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'configs.json'), configs, 'utf8')
+  }
+  const subprocess = fakeSubprocess()
+  const services = { subprocess }
+  const webServer = new FakeWebServer()
+  const ctx = makeCtx(webServer, { services, connection })
+  const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, ...registryOptions })
+  // 运行库池必须重定向到临时目录,不碰生产 ~/.dsh/run/runtimes.json
+  const file = runtimeFile ?? join(workspace, 'runtimes.json')
+  if (runtimeEntries !== undefined) await writeFile(file, JSON.stringify(runtimeEntries), 'utf8')
+  const runtimes = createRuntimePool({ file, env: {}, platform: 'win32', logger: quiet })
+  const router = createRouter({
+    ctx,
+    registry,
+    runtimes,
+    dataDir: join(workspace, 'data'),
+    platform: 'win32',
+    workspace,
+    configs: {
+      load: async () => (await import('../src/lib/config.mjs')).loadConfigs(workspace, { platform: 'win32' }),
+      save: async (document) => (await import('../src/lib/config.mjs')).saveConfigs(workspace, document, { platform: 'win32' }),
+      capabilities: () => ({ subprocessService: true, spawnTerminal: true }),
+      defaultShell: () => 'cmd.exe',
+    },
+    logger: quiet,
+  })
+  webServer.register({ kind: 'prefix', path: API, handler: withRouteGate(ctx, (req, res) => router.handle(req, res)) })
+  const port = await webServer.listen()
+  t.after(async () => {
+    await registry.dispose()
+    await webServer.close()
+  })
+  return { workspace, port, webServer, registry, subprocess, ctx, runtimes, runtimeFile: file }
+}
+
+const postJson = (port, path, body) => json(port, path, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+const CONFIGS = JSON.stringify({
+  version: '1',
+  configurations: [
+    { id: 'srv', name: '长驻服务', run: { command: 'node', args: ['-e', '1+1'] } },
+    { id: 'bad', run: { command: 'echo', args: ['100%'] } },
+  ],
+})
+
+test('GET /runs:空注册表返回空列表', async (t) => {
+  const { port } = await boot(t)
+  const response = await json(port, `${API}/runs`)
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body.runs, [])
+  assert.equal(response.body.ok, true)
+  assert.deepEqual(response.body.concurrency, { running: 0, queued: 0, limit: 8 })
+})
+
+test('GET /runs?group=config:按 configId 分组,带每配置计数', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  await postJson(port, `${API}/runs`, { configId: 'srv' })
+  const response = await json(port, `${API}/runs?group=config`)
+  assert.equal(response.status, 200)
+  const group = response.body.configurations.find((item) => item.configId === 'srv')
+  assert.ok(group, JSON.stringify(response.body))
+  assert.deepEqual(group.counts, { running: 1 })
+  assert.equal(group.runs[0].id, 'srv#1')
+})
+
+test('POST /runs:按 configId 取配置并启动,返回 201 与实例快照', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS })
+  const response = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  assert.equal(response.status, 201)
+  assert.equal(response.body.run.id, 'srv#1')
+  assert.equal(response.body.run.state, 'running')
+  assert.equal(response.body.queued, false)
+  assert.equal(subprocess.handles.length, 1)
+  // 结构化命令逐 token 引用后交给 cmd
+  assert.equal(subprocess.handles[0].argv[0], 'cmd.exe')
+})
+
+test('POST /runs:同一配置超 instanceLimit 时拒绝,跨配置超全局上限时进 queued 并自动出队', async (t) => {
+  const two = JSON.stringify({
+    version: '1',
+    configurations: [
+      { id: 'a', run: { command: 'node', args: ['-v'] } },
+      { id: 'b', run: { command: 'node', args: ['-v'] } },
+    ],
+  })
+  const { port, subprocess } = await boot(t, { configs: two, registryOptions: { maxConcurrent: 1 } })
+  assert.equal((await postJson(port, `${API}/runs`, { configId: 'a' })).status, 201)
+  // 同一配置已被单配置上限挡住
+  const dup = await postJson(port, `${API}/runs`, { configId: 'a' })
+  assert.equal(dup.status, 400)
+  assert.equal(dup.body.error.code, 'registry/limit')
+  // 全局名额满 → 排队(同一配置已被单配置上限挡住,这里换新配置)
+  const queued = await postJson(port, `${API}/runs`, { configId: 'b' })
+  assert.equal(queued.status, 201)
+  assert.equal(queued.body.queued, true)
+  assert.equal(queued.body.run.state, 'queued')
+  assert.equal(queued.body.position, 1)
+  // 停掉在跑的,排队的那条自动启动
+  await postJson(port, `${API}/runs/${encodeURIComponent('a#1')}/stop`, {})
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const list = await json(port, `${API}/runs`)
+  assert.equal(list.body.runs.find((run) => run.id === 'b#1').state, 'running')
+  assert.equal(subprocess.handles.length, 2)
+})
+
+test('POST /runs:configId 缺失 / 不存在 / 命令构造失败都回结构化错误', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  const missing = await postJson(port, `${API}/runs`, {})
+  assert.equal(missing.status, 400)
+  assert.equal(missing.body.error.code, 'request/config-id')
+
+  const unknown = await postJson(port, `${API}/runs`, { configId: 'nope' })
+  assert.equal(unknown.status, 404)
+  assert.equal(unknown.body.error.code, 'config/not-found')
+
+  // 含 % 的参数在 cmd 结构化路径下被拒绝,错误透传但不抛异常
+  const bad = await postJson(port, `${API}/runs`, { configId: 'bad' })
+  assert.equal(bad.status, 400)
+  assert.match(bad.body.error.message, /shellCommand/)
+})
+
+test('POST /runs:cwd 不存在时明确拒绝,不把坏路径交给 PTY', async (t) => {
+  const { port, subprocess } = await boot(t, {
+    configs: JSON.stringify({
+      version: '1',
+      configurations: [{ id: 'x', cwd: '${workspace}/no-such-dir', run: { command: 'node', args: ['-v'] } }],
+    }),
+  })
+  const response = await postJson(port, `${API}/runs`, { configId: 'x' })
+  assert.equal(response.status, 400)
+  assert.equal(response.body.error.code, 'config/cwd')
+  assert.equal(subprocess.handles.length, 0)
+})
+
+test('POST /runs:配置文件语法错误时回 400 而不是 500', async (t) => {
+  const { port } = await boot(t, { configs: '{ broken' })
+  const response = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  assert.equal(response.status, 400)
+  assert.equal(response.body.error.code, 'config/syntax')
+})
+
+test('POST /runs:请求体不是 JSON 时由闸门拒绝', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  const response = await json(port, `${API}/runs`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })
+  assert.equal(response.status, 400)
+})
+
+test('POST /runs:宿主闸门拒绝时业务不执行', async (t) => {
+  const { port, subprocess } = await boot(t, { connection: { requestRejection: () => 401 }, configs: CONFIGS })
+  const response = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  assert.equal(response.status, 401)
+  assert.equal(subprocess.handles.length, 0)
+})
+
+test('GET /runs/:id 与停止:未知 id 回 404,已知 id 回快照', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  assert.equal((await json(port, `${API}/runs/srv%231`)).status, 404)
+  const started = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  const id = started.body.run.id
+  const single = await json(port, `${API}/runs/${encodeURIComponent(id)}`)
+  assert.equal(single.status, 200)
+  assert.equal(single.body.run.id, id)
+})
+
+test('POST /runs/:id/stop:停止后状态落 stopped,再停幂等', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS })
+  const started = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  const id = started.body.run.id
+  const stopped = await postJson(port, `${API}/runs/${encodeURIComponent(id)}/stop`, {})
+  assert.equal(stopped.status, 200)
+  assert.equal(stopped.body.run.state, 'stopped')
+  // 真实 Windows 行为:SIGINT 只是首选,真正终结靠 terminate;全程不出手 SIGTERM
+  assert.deepEqual(subprocess.handles[0].signals, ['SIGINT'])
+  assert.ok(subprocess.handles[0].terminates >= 1)
+  const again = await postJson(port, `${API}/runs/${encodeURIComponent(id)}/stop`, {})
+  assert.equal(again.body.alreadyStopped, true)
+})
+
+test('POST /runs/:id/stop:未知 id 回 404', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  const response = await postJson(port, `${API}/runs/nope%231/stop`, {})
+  assert.equal(response.status, 404)
+})
+
+test('GET /runs/:id/log:按 since 字节游标取增量,帧形状与 bus 一致(含 from/to)', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS })
+  const started = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  const id = started.body.run.id
+  subprocess.handles[0].emit('hello\r\n')
+  subprocess.handles[0].emit('world\r\n')
+  // a) 正常关闭的换行:文本与游标同步推进
+  const all = await json(port, `${API}/runs/${encodeURIComponent(id)}/log?since=0`)
+  assert.equal(all.status, 200)
+  // 协议文本保留缓冲原样(CRLF),因此 to-from 与文本字节数严格相等
+  assert.equal(all.body.text, 'hello\r\nworld\r\n')
+  assert.equal(all.body.state, 'running')
+  assert.equal(all.body.from, 0)
+  assert.equal(all.body.to, Buffer.byteLength('hello\r\nworld\r\n', 'utf8'))
+  assert.equal(all.body.to - all.body.from, Buffer.byteLength(all.body.text, 'utf8'))
+  assert.equal(all.body.hasMore, false)
+  const delta = await json(port, `${API}/runs/${encodeURIComponent(id)}/log?since=${all.body.to}`)
+  assert.equal(delta.body.text, '')
+  assert.equal(delta.body.to, all.body.to)
+  assert.equal((await json(port, `${API}/runs/nope/log`)).status, 404)
+})
+
+test('GET /runs/:id/log:未闭合的行只记游标不出文本,下一页跟进后不重不漏', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS })
+  const started = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  const id = started.body.run.id
+  // b) 只有换行没有内容:缓冲记了一行空行(字节已计入),REST 给出的是一行空文本,
+  //    游标同步前进到它的末尾——不重不漏的前提下,空行本身就是合法的输出
+  subprocess.handles[0].emit('\n')
+  const bare = await json(port, `${API}/runs/${encodeURIComponent(id)}/log?since=0`)
+  assert.equal(bare.body.text, '\r\n')
+  assert.equal(bare.body.to, Buffer.byteLength('\r\n', 'utf8'))
+  // c) 半行不发:游标不动,等换行到了再一并给出
+  subprocess.handles[0].emit('partial')
+  const half = await json(port, `${API}/runs/${encodeURIComponent(id)}/log?since=${bare.body.to}`)
+  assert.equal(half.body.text, '')
+  assert.equal(half.body.to, bare.body.to)
+  subprocess.handles[0].emit(' done\r\n')
+  const closed = await json(port, `${API}/runs/${encodeURIComponent(id)}/log?since=${bare.body.to}`)
+  assert.equal(closed.body.text, 'partial done\r\n')
+  assert.equal(closed.body.from, bare.body.to)
+})
+
+test('GET /runtimes:池文件缺失时回空池;POST 登记后按 id 可解析', async (t) => {
+  const { port, workspace } = await boot(t)
+  const empty = await json(port, `${API}/runtimes`)
+  assert.equal(empty.status, 200)
+  assert.equal(empty.body.exists, false)
+  assert.deepEqual(empty.body.pool, { node: [], java: [], python: [], dotnet: [] })
+
+  const nodePath = process.execPath
+  const created = await postJson(port, `${API}/runtimes`, { kind: 'node', id: 'node-dev', label: 'dev node', path: nodePath })
+  assert.equal(created.status, 201)
+  assert.equal(created.body.runtime.id, 'node-dev')
+
+  const dup = await postJson(port, `${API}/runtimes`, { kind: 'node', id: 'node-dev', path: nodePath })
+  assert.equal(dup.status, 409)
+
+  const relative = await postJson(port, `${API}/runtimes`, { kind: 'node', id: 'rel', path: 'node' })
+  assert.equal(relative.status, 400)
+
+  const listed = await json(port, `${API}/runtimes`)
+  assert.equal(listed.body.exists, true)
+  assert.equal(listed.body.pool.node.length, 1)
+  assert.equal(listed.body.pool.node[0].path, nodePath)
+  assert.match(workspace, /.+/u)
+})
+
+test('POST /runs:声明了 runtime 但未登记时明确拒绝,不回落 PATH', async (t) => {
+  const { port, subprocess } = await boot(t, {
+    configs: JSON.stringify({
+      version: '1',
+      configurations: [{ id: 'jv', runtime: 'jdk17', run: { command: 'node', args: ['-v'] } }],
+    }),
+  })
+  const response = await postJson(port, `${API}/runs`, { configId: 'jv' })
+  assert.equal(response.status, 404)
+  assert.equal(response.body.error.code, 'runtime/not-found')
+  assert.equal(subprocess.handles.length, 0, '解析不到运行库时不得启动进程')
+})
+
+test('POST /runs:登记过的 runtime 只把 env 注入子进程', async (t) => {
+  const { port, subprocess, workspace } = await boot(t, {
+    configs: JSON.stringify({
+      version: '1',
+      configurations: [{ id: 'nd', runtime: 'node-dev', run: { command: 'node', args: ['-v'] } }],
+    }),
+    runtimeEntries: { node: [{ id: 'node-dev', path: process.execPath }] },
+  })
+  const response = await postJson(port, `${API}/runs`, { configId: 'nd' })
+  assert.equal(response.status, 201, JSON.stringify(response.body))
+  assert.equal(response.body.run.runtime, 'node-dev')
+  // node 的池映射不加 PATH 前缀:宿主自己的 node_modules 挂在这个 node 上,换 PATH 会把宿主副作用带进子进程
+  assert.equal(subprocess.handles[0].env?.PATH, undefined)
+  assert.equal(process.env.PATH !== undefined, true)
+  assert.match(workspace, /.+/u)
+})
+
+test('runtimes/detect:默认并入池并落盘,dryRun 只看结果', async (t) => {
+  const { port } = await boot(t, {
+    runtimeEntries: { node: [{ id: 'node-dev', path: process.execPath, version: process.version.slice(1) }] },
+  })
+  const dry = await json(port, `${API}/runtimes/detect?dryRun=1`)
+  assert.equal(dry.status, 200)
+  assert.ok(Array.isArray(dry.body.added))
+  // 已登记的路径不重复加入
+  assert.equal(dry.body.added.some((entry) => entry.path === process.execPath), false)
+  const listed = await json(port, `${API}/runtimes`)
+  assert.equal(listed.body.pool.node.length, 1, 'dryRun 不落盘')
+})
+
+test('健康路由:执行面就绪时回报 workspace 与默认 shell', async (t) => {
+  const { port } = await boot(t, { configs: CONFIGS })
+  const response = await json(port, `${API}/health`)
+  assert.equal(response.status, 200)
+  assert.equal(response.body.capabilities.spawnTerminal, true)
+})
+
+test('未知路径回 404 JSON;SSE 路由已删除', async (t) => {
+  const { port } = await boot(t)
+  for (const [method, path] of [['GET', `${API}/nope`], ['POST', `${API}/runs/x/y/z`]]) {
+    const response = await json(port, path, method === 'POST' ? { method, headers: { 'content-type': 'application/json' }, body: '{}' } : undefined)
+    assert.equal(response.status, 404, `${method} ${path}`)
+    assert.equal(typeof response.body, 'object')
+  }
+  // SSE 废弃:同一条路径必须落成 404,而不是一个永远不结束的事件流
+  const stream = await json(port, `${API}/stream`)
+  assert.equal(stream.status, 404)
+  assert.equal(stream.headers.get('content-type'), 'application/json; charset=utf-8')
+})
+// ---- M6:项目扫描与配置落盘 ----
+
+const SCAN_PACKAGE = JSON.stringify({
+  name: 'scan-demo',
+  scripts: { dev: 'vite', start: 'node server.js' },
+})
+
+async function bootWithProject(t, script) {
+  const booted = await boot(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const configPath = join(booted.workspace, '.dsh', 'run', 'configs.json')
+  await mkdir(join(booted.workspace, 'app'), { recursive: true })
+  await writeFile(join(booted.workspace, 'app', 'package.json'), script ?? SCAN_PACKAGE, 'utf8')
+  // 首次请求只读时候选表可能还没生成:先落一份空配置,后续“落盘”断言才有确定起点
+  if (!existsSync(configPath)) {
+    await mkdir(join(booted.workspace, '.dsh', 'run'), { recursive: true })
+    await writeFile(configPath, JSON.stringify({ version: '1', configurations: [] }), 'utf8')
+  }
+  return booted
+}
+
+test('POST /scan:返回建议列表但不落盘', async (t) => {
+  const { port, workspace } = await bootWithProject(t)
+  const response = await postJson(port, `${API}/scan`, {})
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.equal(response.body.ok, true)
+  assert.equal(response.body.summary.node, 2)
+  assert.deepEqual(response.body.suggestions.map((entry) => entry.id), ['npm:app:dev', 'npm:app:start'])
+  assert.equal(response.body.truncated, false)
+  // 扫描只读:配置文件仍不存在
+  const configs = await json(port, `${API}/configs`)
+  assert.equal(configs.body.exists, true)
+  assert.deepEqual(configs.body.configurations, [])
+  assert.equal(response.body.configFile, join(workspace, '.dsh', 'run', 'configs.json'))
+})
+
+test('POST /scan:已存在的同名配置在建议里标记 exists,落盘时跳过不覆盖', async (t) => {
+  const existing = JSON.stringify({
+    version: '1',
+    configurations: [{ id: 'npm:app:dev', name: '我改过的名字', run: { command: 'npm', args: ['run', 'dev'] } }],
+  })
+  const { port, workspace } = await bootWithProject(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  await mkdir(join(workspace, '.dsh', 'run'), { recursive: true })
+  await writeFile(join(workspace, '.dsh', 'run', 'configs.json'), existing, 'utf8')
+
+  const scanned = await postJson(port, `${API}/scan`, {})
+  const dev = scanned.body.suggestions.find((entry) => entry.id === 'npm:app:dev')
+  assert.equal(dev.exists, true)
+  assert.deepEqual(scanned.body.existing, ['npm:app:dev'])
+
+  const written = await postJson(port, `${API}/configs`, {
+    suggestions: scanned.body.suggestions,
+  })
+  assert.equal(written.status, 201)
+  assert.deepEqual(written.body.added, ['npm:app:start'])
+  assert.deepEqual(written.body.skipped, [{ id: 'npm:app:dev', reason: 'exists' }])
+  const result = await json(port, `${API}/configs`)
+  const kept = result.body.configurations.find((entry) => entry.id === 'npm:app:dev')
+  assert.equal(kept.name, '我改过的名字', '同名配置不得被扫描结果覆盖')
+  assert.equal(result.body.configurations.length, 2)
+})
+
+test('POST /configs:同一批重复提交不再新增(幂等),空勾选回 200', async (t) => {
+  const { port } = await bootWithProject(t)
+  const scanned = await postJson(port, `${API}/scan`, {})
+  const first = await postJson(port, `${API}/configs`, { suggestions: scanned.body.suggestions })
+  assert.equal(first.status, 201)
+  const again = await postJson(port, `${API}/configs`, { suggestions: scanned.body.suggestions })
+  assert.equal(again.status, 200)
+  assert.deepEqual(again.body.added, [])
+  assert.equal(again.body.skipped.length, 2)
+  const empty = await postJson(port, `${API}/configs`, { suggestions: [] })
+  assert.equal(empty.status, 200)
+  const invalid = await postJson(port, `${API}/configs`, { suggestions: 'nope' })
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.body.error.code, 'request/suggestions')
+})
+
+test('POST /configs:document 整份替换仍然校验', async (t) => {
+  const { port } = await boot(t)
+  const bad = await postJson(port, `${API}/configs`, { document: { configurations: [{ id: 'x', run: {} }] } })
+  assert.equal(bad.status, 400)
+  assert.equal(bad.body.error.code, 'config/command-missing')
+  const good = await postJson(port, `${API}/configs`, {
+    document: { version: '1', configurations: [{ id: 'x', run: { command: 'node', args: ['-v'] } }] },
+  })
+  assert.equal(good.status, 200)
+  assert.equal(good.body.configurations[0].id, 'x')
+})
+
+test('POST /scan:工作目录不存在时回 400;GET 不被接受', async (t) => {
+  const { port } = await bootWithProject(t)
+  const missing = await postJson(port, `${API}/scan`, { workspace: 'no-such-dir' })
+  assert.equal(missing.status, 400)
+  assert.equal(missing.body.error.code, 'scan/workspace')
+  const get = await json(port, `${API}/scan`)
+  assert.equal(get.status, 405)
+})
+
+test('POST /scan:首行过闸门,宿主拒绝时既不扫描也不读配置', async (t) => {
+  const { port } = await boot(t, { connection: { requestRejection: () => 403 } })
+  const response = await postJson(port, `${API}/scan`, {})
+  assert.equal(response.status, 403)
+  const write = await postJson(port, `${API}/configs`, { suggestions: [] })
+  assert.equal(write.status, 403)
+})
+
+test('POST /runs:有 build 的配置先跑编译,编译成功后才起服务', async (t) => {
+  const { port, subprocess } = await boot(t, {
+    configs: JSON.stringify({
+      version: '1',
+      configurations: [{
+        id: 'boot',
+        build: { command: 'node', args: ['-e', 'build'] },
+        run: { command: 'node', args: ['server.js'] },
+      }],
+    }),
+  })
+  const pending = postJson(port, `${API}/runs`, { configId: 'boot' })
+  // 等编译句柄出现后结算成 exit 0
+  const buildHandle = await waitFor(() => subprocess.handles[0])
+  buildHandle.emit('compiled ok\r\n')
+  buildHandle.settle({ exitCode: 0, signal: null })
+  const started = await pending
+  assert.equal(started.status, 201, JSON.stringify(started.body))
+  assert.equal(started.body.run.state, 'running')
+  assert.equal(subprocess.handles.length, 2, '编译完才 spawn 运行进程')
+  assert.equal(started.body.run.build.state, 'ok')
+  const log = await json(port, `${API}/runs/${encodeURIComponent(started.body.run.id)}/log?since=0`)
+  assert.match(log.body.text, /\[build\] compiled ok/)
+})
+
+test('POST /runs:编译失败落 build_failed,服务没起来', async (t) => {
+  const { port, subprocess } = await boot(t, {
+    configs: JSON.stringify({
+      version: '1',
+      configurations: [{
+        id: 'boot',
+        build: { command: 'node', args: ['-e', 'build'] },
+        run: { command: 'node', args: ['server.js'] },
+      }],
+    }),
+  })
+  const pending = postJson(port, `${API}/runs`, { configId: 'boot' })
+  const buildHandle = await waitFor(() => subprocess.handles[0])
+  buildHandle.emit('error TS2304\r\n')
+  buildHandle.settle({ exitCode: 2, signal: null })
+  const failed = await pending
+  assert.equal(failed.status, 400)
+  assert.equal(failed.body.error.code, 'build/failed')
+  assert.equal(subprocess.handles.length, 1, '编译失败时绝不 spawn 运行进程')
+  assert.equal(failed.body.run?.state ?? (await json(port, `${API}/runs/${encodeURIComponent('boot#1')}`)).body.run.state, 'build_failed')
+  const log = await json(port, `${API}/runs/${encodeURIComponent('boot#1')}/log?since=0`)
+  assert.match(log.body.text, /\[build\] error TS2304/)
+})
+
+test('POST /runs:编译期间点停止 → 中止编译,状态落 stopped', async (t) => {
+  const { port, subprocess } = await boot(t, {
+    configs: JSON.stringify({
+      version: '1',
+      configurations: [{
+        id: 'boot',
+        build: { command: 'node', args: ['-e', 'slow-build'] },
+        run: { command: 'node', args: ['server.js'] },
+      }],
+    }),
+  })
+  const pending = postJson(port, `${API}/runs`, { configId: 'boot' })
+  const buildHandle = await waitFor(() => subprocess.handles[0])
+  // 停止请求先让注册表把状态改写成 stopping,再让编译结算;否则编译自己先落 build_failed 是正确行为
+  const stopping = postJson(port, `${API}/runs/${encodeURIComponent('boot#1')}/stop`, {})
+  await waitForState(port, `${API}/runs/${encodeURIComponent('boot#1')}`, 'stopping')
+  buildHandle.settle({ exitCode: 1, signal: null })
+  const stopped = await stopping
+  const settled = await waitForState(port, `${API}/runs/${encodeURIComponent('boot#1')}`, 'stopped')
+  await pending.catch(() => null)
+  assert.equal(stopped.body.run.state, 'stopped', JSON.stringify(stopped.body))
+  assert.equal(settled.state, 'stopped')
+  assert.equal(subprocess.handles.length, 1, '被中止的编译不得放行到运行')
+})
+
+// 轮询等一个条件成立(句柄由 spawn 异步给出,不能固定拍数)
+async function waitFor(get, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = get()
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error('等不到期望的值')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+// 等实例落进某个状态
+async function waitForState(port, path, state, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const response = await json(port, path)
+    if (response.body?.run?.state === state) return response.body.run
+    if (Date.now() > deadline) throw new Error(`等不到状态 ${state}, 当前 ${response.body?.run?.state}`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}

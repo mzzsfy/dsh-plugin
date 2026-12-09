@@ -1,0 +1,55 @@
+{
+  "name": "@mzzsfy/dsh-run-dashboard",
+  "description": "运行看板(骨架):在 dsh 宿主进程内管住所有正在跑的服务(配置/运行实例/日志/运行库/扫描,见 DESIGN 里程碑 M2-M10);本版本只提供 host/client 骨架——/api/run-dashboard/health 能力探测路由 + shell.overlay 单个空条目,业务面尚未实现;宿主缺 subprocess 服务或 spawnTerminal 导出时 host 半区干净禁用(打日志返回,不注册任何路由),客户端缺 shell.overlay 槽时同样干净禁用(不抛错)",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "external": [
+        "@mzzsfy/dsh-common-tools/client"
+      ]
+    },
+    "compatibility": {
+      "dshReleases": {}
+    }
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mzzsfy/dsh-plugin.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@mzzsfy/dsh-common-tools": "^0.5.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.3",
+    "@deepseek-ai/schemastery": ">=3.18.0"
+  },
+  "files": [
+    "src",
+    "test",
+    "cordis.patch.yml",
+    "README.md",
+    "兼容性测试.md"
+  ]
+}

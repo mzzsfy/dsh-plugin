@@ -20,6 +20,7 @@ export const GATE_TARGETS = [
   ['dsh-stock-assistant', '/api/stock-assistant/snapshot'],
   ['dsh-tunnel', '/api/tunnel/status'],
   ['dsh-boss-simulator', '/api/boss-simulator/board'],
+  ['dsh-run-dashboard', '/api/run-dashboard/health'],
 ]
 
 async function probe(url, headers, timeoutMs) {

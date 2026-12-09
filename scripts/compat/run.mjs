@@ -682,6 +682,7 @@ async function main() {
         DSH_CRON_BOARD_DATA_DIR: join(workDir, 'data', 'cron-board'),
         DSH_USAGE_PANEL_DATA_DIR: join(workDir, 'data', 'usage-panel'),
         DSH_HISTORY_CACHE_DIR: join(workDir, 'data', 'context-manager-history'),
+        DSH_RUN_DASHBOARD_DATA_DIR: join(workDir, 'data', 'run-dashboard'),
         ECHO_KEY: 'echo-compat',
       }),
       // keep 交接时宿主直接写 boot.log 文件:父进程退出后日志继续增长且无管道消费方

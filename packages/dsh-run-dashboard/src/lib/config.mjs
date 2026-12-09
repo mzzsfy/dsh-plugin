@@ -1,0 +1,304 @@
+// 运行配置读写与校验。位置 `<workspace>/.dsh/run/configs.json`(JSONC,允许注释)。
+// 校验一律返回结构化错误 `{ path, code, message }`,不抛裸异常:路由层把错误原样回给调用方,
+// 执行面在启动前把它们当成拒绝理由(执行面 strict,不做静默回落)。
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+
+export const CONFIG_VERSION = '1'
+export const CONFIG_RELATIVE_PATH = join('.dsh', 'run', 'configs.json')
+// Windows 终端实际走得通的停止信号(PROBE P1 缺陷 2/3):SIGTERM 在 Windows PTY 上不送达,
+// SIGTSTP/SIGHUP 直接抛错,SIGKILL 会被终端拒绝——只允许 SIGINT 与 KILL。
+export const WIN32_STOP_SIGNALS = Object.freeze(['SIGINT', 'KILL'])
+export const POSIX_STOP_SIGNALS = Object.freeze(['SIGINT', 'SIGTERM', 'SIGKILL'])
+export const DEFAULT_STOP_SIGNAL = 'SIGINT'
+export const DEFAULT_BUILD_TIMEOUT_MS = 600000
+export const DEFAULT_IS_SERVICE = true
+
+const CONFIG_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/u
+// 运行库 id 由设置面维护,配置只引用名字
+const RUNTIME_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u
+
+// 校验器会在一次请求里被反复调用(每条配置一次、整份文档再一次),所以用 test 之前必须
+// 保证正则不带 g/y:两个标志位会把 lastIndex 留在正则对象上,第二次调用就从残留位置往后找
+const validator = (pattern) => (value) => new RegExp(pattern.source, pattern.flags.replace(/[gy]/gu, '')).test(value)
+const isConfigId = validator(CONFIG_ID)
+const isRuntimeId = validator(RUNTIME_ID)
+const isEnvName = validator(ENV_NAME)
+
+export const configPath = (workspace) => join(workspace, CONFIG_RELATIVE_PATH)
+
+export const stopSignalsFor = (platform) => (platform === 'win32' ? WIN32_STOP_SIGNALS : POSIX_STOP_SIGNALS)
+
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+// JSONC 转 JSON:字符串状态机扫一遍,只剥注释与尾逗号,字符串内的 // 与 , 不动
+export function parseJsonc(text) {
+  const source = String(text)
+  let out = ''
+  let i = 0
+  let inString = false
+  while (i < source.length) {
+    const char = source[i]
+    const next = source[i + 1]
+    if (inString) {
+      out += char
+      if (char === '\\') {
+        out += next ?? ''
+        i += 2
+        continue
+      }
+      if (char === '"') inString = false
+      i += 1
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      out += char
+      i += 1
+      continue
+    }
+    if (char === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1
+      continue
+    }
+    if (char === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2)
+      i = end === -1 ? source.length : end + 2
+      continue
+    }
+    // 尾逗号:跳过空白后紧跟 } 或 ] 的逗号直接丢弃
+    if (char === ',') {
+      let j = i + 1
+      while (j < source.length && /\s/u.test(source[j])) j += 1
+      if (source[j] === '}' || source[j] === ']') {
+        i += 1
+        continue
+      }
+    }
+    out += char
+    i += 1
+  }
+  return JSON.parse(out)
+}
+
+export function stringifyJsonc(document) {
+  return `${JSON.stringify(document, null, 2)}\n`
+}
+
+const failure = (error) => ({ ok: false, error })
+
+function validateRun(run, path, errors) {
+  if (!isPlainObject(run)) {
+    errors.push({ path, code: 'config/run', message: '缺少 run 段' })
+    return
+  }
+  const hasCommand = run.command !== undefined
+  const hasShell = run.shellCommand !== undefined
+  if (hasCommand && hasShell) {
+    errors.push({ path: `${path}.shellCommand`, code: 'config/exclusive', message: 'run.command 与 run.shellCommand 互斥' })
+    return
+  }
+  if (!hasCommand && !hasShell) {
+    errors.push({ path, code: 'config/command-missing', message: 'run 需要 command 或 shellCommand' })
+    return
+  }
+  if (hasShell) {
+    if (typeof run.shellCommand !== 'string' || run.shellCommand.trim() === '') {
+      errors.push({ path: `${path}.shellCommand`, code: 'config/type', message: 'shellCommand 必须是非空字符串' })
+    }
+    return
+  }
+  if (typeof run.command !== 'string' || run.command.trim() === '') {
+    errors.push({ path: `${path}.command`, code: 'config/type', message: 'command 必须是非空字符串' })
+  }
+  if (run.args !== undefined) {
+    const valid = Array.isArray(run.args) && run.args.every((arg) => typeof arg === 'string')
+    if (!valid) errors.push({ path: `${path}.args`, code: 'config/type', message: 'args 必须是字符串数组' })
+  }
+}
+
+// 编译段与 run 段共用同一套命令形态:结构化 { command, args[] } 或整串 { shellCommand },互斥。
+// 多一个 outputs:声明式产物列表(D10:不推导,只回显声明值),元素是相对 build cwd 的路径。
+function validateBuild(build, path, errors) {
+  if (!isPlainObject(build)) {
+    errors.push({ path, code: 'config/type', message: 'build 必须是对象' })
+    return
+  }
+  const hasCommand = build.command !== undefined
+  const hasShell = build.shellCommand !== undefined
+  if (hasCommand && hasShell) {
+    errors.push({ path: `${path}.shellCommand`, code: 'config/exclusive', message: 'build.command 与 build.shellCommand 互斥' })
+  } else if (!hasCommand && !hasShell) {
+    errors.push({ path, code: 'config/command-missing', message: 'build 需要 command 或 shellCommand' })
+  } else if (hasShell) {
+    if (typeof build.shellCommand !== 'string' || build.shellCommand.trim() === '') {
+      errors.push({ path: `${path}.shellCommand`, code: 'config/type', message: 'build.shellCommand 必须是非空字符串' })
+    }
+  } else if (typeof build.command !== 'string' || build.command.trim() === '') {
+    errors.push({ path: `${path}.command`, code: 'config/type', message: 'build.command 必须是非空字符串' })
+  }
+  if (build.args !== undefined) {
+    const valid = Array.isArray(build.args) && build.args.every((arg) => typeof arg === 'string')
+    if (!valid) errors.push({ path: `${path}.args`, code: 'config/type', message: 'build.args 必须是字符串数组' })
+  }
+  if (build.timeoutMs !== undefined) {
+    const valid = Number.isInteger(build.timeoutMs) && build.timeoutMs > 0
+    if (!valid) errors.push({ path: `${path}.timeoutMs`, code: 'config/type', message: 'build.timeoutMs 必须是正整数' })
+  }
+  if (build.cwd !== undefined && typeof build.cwd !== 'string') {
+    errors.push({ path: `${path}.cwd`, code: 'config/type', message: 'build.cwd 必须是字符串' })
+  }
+  if (build.outputs !== undefined) {
+    const valid = Array.isArray(build.outputs) && build.outputs.every((item) => typeof item === 'string' && item.trim() !== '')
+    if (!valid) errors.push({ path: `${path}.outputs`, code: 'config/type', message: 'build.outputs 必须是非空字符串数组' })
+  }
+}
+
+export function validateConfiguration(entry, { platform = process.platform, index = 0 } = {}) {
+  const path = `configurations[${index}]`
+  const errors = []
+  if (!isPlainObject(entry)) {
+    return failure({ path, code: 'config/type', message: '配置项必须是对象' })
+  }
+  if (typeof entry.id !== 'string' || !isConfigId(entry.id)) {
+    errors.push({ path: `${path}.id`, code: 'config/id', message: 'id 必须匹配 [A-Za-z0-9][A-Za-z0-9._:-]*' })
+  }
+  if (entry.name !== undefined && typeof entry.name !== 'string') {
+    errors.push({ path: `${path}.name`, code: 'config/type', message: 'name 必须是字符串' })
+  }
+  if (entry.cwd !== undefined && typeof entry.cwd !== 'string') {
+    errors.push({ path: `${path}.cwd`, code: 'config/type', message: 'cwd 必须是字符串' })
+  }
+  if (entry.env !== undefined) {
+    const valid = isPlainObject(entry.env)
+      && Object.entries(entry.env).every(([key, value]) => isEnvName(key) && (typeof value === 'string' || typeof value === 'number'))
+    if (!valid) errors.push({ path: `${path}.env`, code: 'config/type', message: 'env 必须是字符串键值对(值可为字符串或数字)' })
+  }
+  if (entry.runtime !== undefined && (typeof entry.runtime !== 'string' || !isRuntimeId(entry.runtime))) {
+    errors.push({ path: `${path}.runtime`, code: 'config/type', message: 'runtime 必须是运行库 id' })
+  }
+  if (entry.mainClass !== undefined && (typeof entry.mainClass !== 'string' || entry.mainClass.trim() === '')) {
+    errors.push({ path: `${path}.mainClass`, code: 'config/type', message: 'mainClass 必须是非空字符串' })
+  }
+  if (entry.readyPattern !== undefined) {
+    if (typeof entry.readyPattern !== 'string') {
+      errors.push({ path: `${path}.readyPattern`, code: 'config/type', message: 'readyPattern 必须是字符串' })
+    } else {
+      try {
+        new RegExp(entry.readyPattern)
+      } catch (error) {
+        errors.push({ path: `${path}.readyPattern`, code: 'config/regex', message: `readyPattern 不是合法正则: ${String(error.message)}` })
+      }
+    }
+  }
+  if (entry.isService !== undefined && typeof entry.isService !== 'boolean') {
+    errors.push({ path: `${path}.isService`, code: 'config/type', message: 'isService 必须是布尔值' })
+  }
+  if (entry.stopSignal !== undefined) {
+    const allowed = stopSignalsFor(platform)
+    if (typeof entry.stopSignal !== 'string' || !allowed.includes(entry.stopSignal)) {
+      errors.push({
+        path: `${path}.stopSignal`,
+        code: 'config/stop-signal',
+        message: `stopSignal ${JSON.stringify(entry.stopSignal)} 在 ${platform} 上不可用, 只允许 ${allowed.join(' / ')}`,
+      })
+    }
+  }
+  if (entry.build !== undefined && entry.build !== null) validateBuild(entry.build, `${path}.build`, errors)
+  validateRun(entry.run, `${path}.run`, errors)
+
+  if (errors.length > 0) return failure(errors[0])
+  // 只回填默认值,不删未知字段(未知字段留给后续里程碑解释)
+  const normalized = {
+    ...entry,
+    name: entry.name ?? entry.id,
+    stopSignal: entry.stopSignal ?? DEFAULT_STOP_SIGNAL,
+    isService: entry.isService ?? DEFAULT_IS_SERVICE,
+    build: entry.build == null ? null : normalizeBuild(entry.build),
+    env: Object.fromEntries(Object.entries(entry.env ?? {}).map(([key, value]) => [key, String(value)])),
+  }
+  return { ok: true, value: normalized }
+}
+
+// 编译段默认值只在这一处回填:超时缺省 600000,产物缺省空列表
+function normalizeBuild(build) {
+  return {
+    ...build,
+    timeoutMs: build.timeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS,
+    outputs: [...(build.outputs ?? [])],
+  }
+}
+
+/**
+ * 校验整份配置文档。
+ * @param document - 解析后的对象
+ * @param options - `{ platform }`
+ * @returns `{ ok: true, value: { version, configurations } }` 或 `{ ok: false, error }`
+ */
+export function validateConfigDocument(document, { platform = process.platform } = {}) {
+  if (!isPlainObject(document)) {
+    return failure({ path: '$', code: 'config/document', message: '配置根必须是对象' })
+  }
+  if (document.version !== undefined && String(document.version) !== CONFIG_VERSION) {
+    return failure({ path: '$.version', code: 'config/version', message: `不支持的配置版本 ${JSON.stringify(document.version)}` })
+  }
+  if (!Array.isArray(document.configurations)) {
+    return failure({ path: '$.configurations', code: 'config/document', message: 'configurations 必须是数组' })
+  }
+  const seen = new Set()
+  const configurations = []
+  for (const [index, entry] of document.configurations.entries()) {
+    const result = validateConfiguration(entry, { platform, index })
+    if (!result.ok) return result
+    if (seen.has(result.value.id)) {
+      return failure({ path: `configurations[${index}].id`, code: 'config/duplicate', message: `配置 id 重复: ${result.value.id}` })
+    }
+    seen.add(result.value.id)
+    configurations.push(result.value)
+  }
+  return { ok: true, value: { version: CONFIG_VERSION, configurations } }
+}
+
+/**
+ * 读配置。文件不存在视为空配置(首次使用不是错误);其余失败(语法、校验)返回结构化错误。
+ * @param workspace - 工作目录绝对路径
+ */
+export async function loadConfigs(workspace, { platform = process.platform, file = configPath(workspace) } = {}) {
+  let text
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return { ok: true, value: { version: CONFIG_VERSION, configurations: [] }, path: file, exists: false }
+    }
+    return failure({ path: file, code: 'config/read', message: `读取配置失败: ${String(error && error.message || error)}` })
+  }
+  let parsed
+  try {
+    parsed = parseJsonc(text)
+  } catch (error) {
+    return failure({ path: file, code: 'config/syntax', message: `配置不是合法 JSONC: ${String(error && error.message || error)}` })
+  }
+  const validated = validateConfigDocument(parsed, { platform })
+  if (!validated.ok) return failure({ ...validated.error, path: `${file} ${validated.error.path}` })
+  return { ok: true, value: validated.value, path: file, exists: true }
+}
+
+// 先写临时文件再改名:读方永远看不到半份配置
+export async function saveConfigs(workspace, document, { platform = process.platform, file = configPath(workspace) } = {}) {
+  const validated = validateConfigDocument(document, { platform })
+  if (!validated.ok) return validated
+  const temporary = `${file}.tmp`
+  try {
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(temporary, stringifyJsonc(validated.value), 'utf8')
+    await rename(temporary, file)
+  } catch (error) {
+    return failure({ path: file, code: 'config/write', message: `写入配置失败: ${String(error && error.message || error)}` })
+  }
+  return { ok: true, value: validated.value, path: file }
+}
+
+export const findConfiguration = (document, configId) =>
+  document.configurations.find((configuration) => configuration.id === configId)

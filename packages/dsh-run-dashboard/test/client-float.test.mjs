@@ -1,0 +1,439 @@
+// M4 悬浮球三态 UI 的纯逻辑单测:从 client.js 的 LOGIC 标记段求值,不起 DOM、不装 React。
+// 覆盖:状态汇总与计数、时长格式化、排序;视口夹取、贴边吸附、球心落点、浮层锚定、
+// 拖动位移判定;localStorage 归一化坐标的双向换算与坏数据容忍;侧滑窗宽度夹取;日志渲染。
+// 另外两条守卫:client.js 顶层只在 IIFE 书挡内声明,拖动/单击必须靠 movedRef 区分(单手势循环)。
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const CLIENT = join(PKG_ROOT, 'src', 'client.js')
+const source = readFileSync(CLIENT, 'utf8')
+
+// 求值 client.js 的纯逻辑段。段内是字面量 + 函数声明,不含 IIFE,直接用 Function 构造:
+// 末尾显式列出要导出的名字,新增纯函数必须同步登记,漏登记即拿不到引用
+const EXPORTS = [
+  'FLOAT_MARGIN', 'FLOAT_EDGE_SNAP', 'FLOAT_DRAG_THRESHOLD', 'PEEK_GAP',
+  'DRAWER_DEFAULT_WIDTH', 'DRAWER_MAX_RATIO', 'DRAWER_MIN_WIDTH', 'LOG_LINES_LIMIT',
+  'ALIVE_STATES',
+  'toneOf', 'ballSummary', 'formatDuration', 'durationOfRun', 'orderRuns',
+  'visualScaleOf', 'viewportOf', 'clampFloatPlacement', 'snapToEdges', 'ballPlacement', 'ballOf',
+  'anchorPlacement', 'isDragMoved',
+  'EDGE_RATIO', 'quadrantOf', 'anchoredAxis',
+  'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement',
+  'clampDrawerWidth', 'renderLog',
+]
+
+function loadLogic() {
+  // 文件里有两段 LOGIC:顶层常量段(视口/阈值/键名)与 factory 内的纯函数段,
+  // 按出现顺序全部收集并按序拼接求值——只取第一段会丢掉全部函数
+  const segments = []
+  let at = 0
+  for (;;) {
+    const begin = source.indexOf('/* LOGIC-BEGIN */', at)
+    if (begin < 0) break
+    const end = source.indexOf('/* LOGIC-END */', begin)
+    assert.ok(end > begin, 'LOGIC-BEGIN 缺少配对的 LOGIC-END')
+    segments.push(source.slice(begin, end))
+    at = end
+  }
+  assert.ok(segments.length >= 2, 'client.js 应有顶层常量段与 factory 内纯函数段两段 LOGIC')
+  const body = segments.join('\n')
+  const factory = new Function(`${body}\nreturn { ${EXPORTS.join(', ')} }`)
+  return factory()
+}
+
+const L = loadLogic()
+const VIEWPORT = { width: 1280, height: 800 }
+
+const makeRun = (patch = {}) => ({
+  id: 'demo#1', configId: 'demo', name: 'demo', state: 'running',
+  createdAt: 1000, startedAt: 2000, endedAt: null, ...patch,
+})
+
+// ---- 状态汇总 ----
+
+test('ballSummary:运行中给绿与运行数', () => {
+  const summary = L.ballSummary([makeRun({ id: 'a#1' }), makeRun({ id: 'b#1' })])
+  assert.equal(summary.tone, 'ok')
+  assert.equal(summary.count, 2)
+  assert.equal(summary.running, 2)
+})
+
+test('ballSummary:编译中/排队中算黄,计数含它们', () => {
+  const summary = L.ballSummary([
+    makeRun({ id: 'a#1', state: 'starting' }),
+    makeRun({ id: 'b#1', state: 'queued' }),
+    makeRun({ id: 'c#1', state: 'running' }),
+  ])
+  assert.equal(summary.tone, 'ok')
+  assert.equal(summary.count, 3)
+  assert.equal(summary.warn, 2)
+})
+
+test('ballSummary:只有编译/排队没有运行也是黄', () => {
+  assert.equal(L.ballSummary([makeRun({ state: 'starting' })]).tone, 'warn')
+  assert.equal(L.ballSummary([makeRun({ state: 'queued' })]).tone, 'warn')
+})
+
+test('ballSummary:失败压过运行,计数报失败数', () => {
+  const summary = L.ballSummary([
+    makeRun({ id: 'a#1' }),
+    makeRun({ id: 'b#1', state: 'failed' }),
+    makeRun({ id: 'c#1', state: 'failed' }),
+  ])
+  assert.equal(summary.tone, 'danger')
+  assert.equal(summary.count, 2)
+  assert.equal(summary.danger, 2)
+})
+
+test('ballSummary:全停是灰且无计数,空列表同样', () => {
+  assert.deepEqual(L.ballSummary([makeRun({ state: 'stopped', endedAt: 3000 })]).tone, 'idle')
+  assert.equal(L.ballSummary([makeRun({ state: 'stopped' })]).count, 0)
+  assert.equal(L.ballSummary([]).tone, 'idle')
+  assert.equal(L.ballSummary(null).tone, 'idle')
+})
+
+test('toneOf:未知状态归 idle,不猜', () => {
+  assert.equal(L.toneOf('running'), 'ok')
+  assert.equal(L.toneOf('stopping'), 'warn')
+  assert.equal(L.toneOf('failed'), 'danger')
+  assert.equal(L.toneOf('nonsense'), 'idle')
+  assert.equal(L.toneOf(undefined), 'idle')
+})
+
+// ---- 时长 ----
+
+test('formatDuration:分秒/时分秒/不足一分钟', () => {
+  assert.equal(L.formatDuration(0), '0s')
+  assert.equal(L.formatDuration(-5), '0s')
+  assert.equal(L.formatDuration(59_000), '59s')
+  assert.equal(L.formatDuration(65_000), '1:05')
+  assert.equal(L.formatDuration(3_600_000), '1:00:00')
+  assert.equal(L.formatDuration(3_723_000), '1:02:03')
+})
+
+test('durationOfRun:活着取 now,终态取 endedAt,缺 startedAt 用 createdAt', () => {
+  assert.equal(L.durationOfRun(makeRun(), 10_000), 8_000)
+  assert.equal(L.durationOfRun(makeRun({ state: 'stopped', endedAt: 5_000 }), 99_000), 3_000)
+  assert.equal(L.durationOfRun(makeRun({ startedAt: null }), 4_000), 3_000)
+  assert.equal(L.durationOfRun(null, 1), 0)
+})
+
+// ---- 排序 ----
+
+test('orderRuns:运行在前、同状态新实例在前,不改原数组', () => {
+  const input = [
+    makeRun({ id: 'x#1', state: 'stopped', createdAt: 10 }),
+    makeRun({ id: 'y#1', state: 'running', createdAt: 20 }),
+    makeRun({ id: 'z#1', state: 'failed', createdAt: 30 }),
+    makeRun({ id: 'w#1', state: 'running', createdAt: 40 }),
+  ]
+  const ordered = L.orderRuns(input)
+  assert.deepEqual(ordered.map((run) => run.id), ['w#1', 'y#1', 'z#1', 'x#1'])
+  assert.equal(input[0].id, 'x#1', '排序必须是拷贝,不能改调用方数组')
+})
+
+// ---- 视口夹取 ----
+
+test('clampFloatPlacement:右上越界被收回到边距内', () => {
+  const placed = L.clampFloatPlacement({ x: 5000, y: 5000, width: 300, height: 200, viewport: VIEWPORT })
+  assert.equal(placed.x, VIEWPORT.width - 300 - L.FLOAT_MARGIN)
+  assert.equal(placed.y, VIEWPORT.height - 200 - L.FLOAT_MARGIN)
+})
+
+test('clampFloatPlacement:负坐标收到左上边距', () => {
+  const placed = L.clampFloatPlacement({ x: -50, y: -50, width: 300, height: 200, viewport: VIEWPORT })
+  assert.equal(placed.x, L.FLOAT_MARGIN)
+  assert.equal(placed.y, L.FLOAT_MARGIN)
+})
+
+test('clampFloatPlacement:元素比视口还大时贴左边距,不产出反向坐标', () => {
+  const placed = L.clampFloatPlacement({ x: 10, y: 10, width: 2000, height: 1200, viewport: VIEWPORT })
+  assert.equal(placed.x, L.FLOAT_MARGIN)
+  assert.equal(placed.y, L.FLOAT_MARGIN)
+})
+
+test('clampFloatPlacement:缩放页在视觉空间夹完再换回布局坐标', () => {
+  const scale = 1.5
+  const placed = L.clampFloatPlacement({ x: 1000, y: 700, width: 300, height: 200, viewport: VIEWPORT, scale })
+  // 视觉右缘 is 1500+450,视口 1280 装不下,布局右缘应收到 1280-450-12 除以 1.5
+  assert.ok(Math.abs(placed.x - (VIEWPORT.width - 300 * scale - L.FLOAT_MARGIN * scale) / scale) < 1e-9)
+  assert.ok(placed.x * scale + 300 * scale <= VIEWPORT.width - L.FLOAT_MARGIN * scale + 1e-6)
+})
+
+test('clampFloatPlacement:退化缩放比(0/NaN/Infinity)按 1 处理而不产出 NaN', () => {
+  for (const scale of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const placed = L.clampFloatPlacement({ x: 10, y: 10, width: 100, height: 100, viewport: VIEWPORT, scale })
+    assert.ok(Number.isFinite(placed.x) && Number.isFinite(placed.y), `scale=${scale}`)
+  }
+})
+
+// ---- 贴边吸附 ----
+
+test('snapToEdges:离右边不足 100px 时贴右', () => {
+  const snapped = L.snapToEdges({ x: 1280 - 44 - 8 - 60, y: 300, width: 44, height: 44, viewport: VIEWPORT })
+  assert.equal(snapped.x, VIEWPORT.width - L.FLOAT_MARGIN - 44)
+  assert.equal(snapped.y, 300, '纵向不贴边时保持原位')
+})
+
+test('snapToEdges:离左边近时贴左,离上边近时贴上', () => {
+  const snapped = L.snapToEdges({ x: 30, y: 20, width: 44, height: 44, viewport: VIEWPORT })
+  assert.equal(snapped.x, L.FLOAT_MARGIN)
+  assert.equal(snapped.y, L.FLOAT_MARGIN)
+})
+
+test('snapToEdges:离两边都超过阈值时不动', () => {
+  const snapped = L.snapToEdges({ x: 500, y: 300, width: 44, height: 44, viewport: VIEWPORT })
+  assert.deepEqual(snapped, { x: 500, y: 300 })
+})
+
+test('snapToEdges:两边都在阈值内时取更近的一侧', () => {
+  // 视口宽 200:左侧 8+44=52,右侧 200-8-44=148。x=60 离左 52 近
+  const viewport = { width: 200, height: 800 }
+  assert.equal(L.snapToEdges({ x: 60, y: 10, width: 44, height: 44, viewport }).x, L.FLOAT_MARGIN)
+  assert.equal(L.snapToEdges({ x: 120, y: 10, width: 44, height: 44, viewport }).x, 200 - L.FLOAT_MARGIN - 44)
+})
+
+test('snapToEdges:无视口时原样返回', () => {
+  assert.deepEqual(L.snapToEdges({ x: 1, y: 2, width: 10, height: 10, viewport: null }), { x: 1, y: 2 })
+})
+
+// ---- 球心落点 ----
+
+test('ballPlacement:锚左/锚右/无锚三种落点', () => {
+  const viewport = VIEWPORT
+  const ball = { x: 600, y: 300 }
+  assert.deepEqual(L.ballPlacement({ ball, anchor: 'left', width: 44, viewport }), { x: L.FLOAT_MARGIN, y: 300 })
+  assert.deepEqual(L.ballPlacement({ ball, anchor: 'right', width: 44, viewport }), { x: viewport.width - L.FLOAT_MARGIN - 44, y: 300 })
+  assert.deepEqual(L.ballPlacement({ ball, anchor: null, width: 44, viewport }), { x: 578, y: 300 })
+})
+
+test('ballPlacement:缺球、缺视口、非数值宽度都返回 null', () => {
+  assert.equal(L.ballPlacement({ ball: null, anchor: null, width: 44, viewport: VIEWPORT }), null)
+  assert.equal(L.ballPlacement({ ball: { x: 1, y: 1 }, anchor: null, width: 44, viewport: null }), null)
+  assert.equal(L.ballPlacement({ ball: { x: 1, y: 1 }, anchor: null, width: Number.NaN, viewport: VIEWPORT }), null)
+  assert.equal(L.ballPlacement({ ball: { x: 1, y: 'a' }, anchor: null, width: 44, viewport: VIEWPORT }), null)
+})
+
+test('ballOf:落点换算成(球心, 球顶)', () => {
+  assert.deepEqual(L.ballOf({ x: 10, y: 20, width: 44, height: 44 }), { x: 32, y: 20 })
+  assert.equal(L.ballOf(null), null)
+})
+
+// ---- 浮层锚定 ----
+
+test('anchorPlacement:球在右半屏时浮层放左侧', () => {
+  const placed = L.anchorPlacement({ ball: { x: 1200, y: 300 }, width: 304, viewport: VIEWPORT, peek: 288 })
+  assert.equal(placed.x, 1200 - 304 - L.PEEK_GAP)
+  assert.equal(placed.y, 300)
+})
+
+test('anchorPlacement:球在左半屏时浮层放右侧', () => {
+  const placed = L.anchorPlacement({ ball: { x: 100, y: 300 }, width: 304, viewport: VIEWPORT, peek: 288 })
+  assert.equal(placed.x, 100 + L.PEEK_GAP)
+})
+
+test('anchorPlacement:浮层高过球底时向上收回视口', () => {
+  const placed = L.anchorPlacement({ ball: { x: 100, y: 700 }, width: 304, viewport: VIEWPORT, peek: 288 })
+  assert.equal(placed.y, 800 - 288 - L.FLOAT_MARGIN)
+})
+
+test('anchorPlacement:贴右侧的球把浮层夹进左边距', () => {
+  const placed = L.anchorPlacement({ ball: { x: 1270, y: 300 }, width: 304, viewport: VIEWPORT, peek: 288 })
+  assert.ok(placed.x >= L.FLOAT_MARGIN && placed.x + 304 <= VIEWPORT.width - L.FLOAT_MARGIN)
+})
+
+// ---- 拖动判定 ----
+
+test('isDragMoved:阈值 3px,等于阈值不算拖动', () => {
+  const from = { x: 100, y: 100 }
+  assert.equal(L.isDragMoved(from, { x: 103, y: 100 }), false)
+  assert.equal(L.isDragMoved(from, { x: 104, y: 100 }), true)
+  assert.equal(L.isDragMoved(from, { x: 100, y: 97 }), false)
+  assert.equal(L.isDragMoved(from, { x: 102, y: 102 }), false, '对角 2.83px 仍在阈值内')
+  assert.equal(L.isDragMoved(from, { x: 103, y: 103 }), true, '对角 4.24px 超过阈值')
+})
+
+test('isDragMoved:缺坐标视为未拖动', () => {
+  assert.equal(L.isDragMoved(null, { x: 10, y: 10 }), false)
+  assert.equal(L.isDragMoved({ x: 0, y: 0 }, undefined), false)
+})
+
+// ---- 归一化坐标 ----
+
+test('normalize/denormalize:往返误差不超过 1px', () => {
+  const width = 44, height = 44
+  for (const [x, y] of [[8, 8], [600, 300], [1280 - 44 - 8, 800 - 44 - 8], [123, 456]]) {
+    const ratio = L.normalizePlacement({ x, y, width, height, viewport: VIEWPORT })
+    const back = L.denormalizePlacement({ ratio, width, height, viewport: VIEWPORT })
+    assert.ok(Math.abs(back.x - x) <= 1, `x ${x} -> ${back.x}`)
+    assert.ok(Math.abs(back.y - y) <= 1, `y ${y} -> ${back.y}`)
+  }
+})
+
+test('normalizePlacement:右下角归一为 1,左上角归一为 0', () => {
+  const width = 44, height = 44
+  assert.deepEqual(L.normalizePlacement({ x: 0, y: 0, width, height, viewport: VIEWPORT }), { x: 0, y: 0 })
+  assert.deepEqual(L.normalizePlacement({ x: VIEWPORT.width - width, y: VIEWPORT.height - height, width, height, viewport: VIEWPORT }), { x: 1, y: 1 })
+})
+
+test('normalizePlacement:视口缩小后仍有值,反解不越界', () => {
+  const width = 44, height = 44
+  const ratio = L.normalizePlacement({ x: 1200, y: 700, width, height, viewport: VIEWPORT })
+  const back = L.denormalizePlacement({ ratio, width, height, viewport: { width: 800, height: 600 } })
+  assert.ok(back.x >= 0 && back.x <= 800 - width)
+  assert.ok(back.y >= 0 && back.y <= 600 - height)
+})
+
+test('normalizePlacement:越界与坏输入钳到 0-1 或返回 null', () => {
+  const width = 44, height = 44
+  const ratio = L.normalizePlacement({ x: -100, y: 5000, width, height, viewport: VIEWPORT })
+  assert.deepEqual(ratio, { x: 0, y: 1 })
+  assert.equal(L.normalizePlacement({ x: Number.NaN, y: 1, width, height, viewport: VIEWPORT }), null)
+  assert.equal(L.normalizePlacement({ x: 1, y: 1, width, height, viewport: null }), null)
+})
+
+test('denormalizePlacement:元素比视口大时贴左上,负坐标钳回', () => {
+  const back = L.denormalizePlacement({ ratio: { x: 1, y: 1 }, width: 2000, height: 2000, viewport: VIEWPORT })
+  assert.deepEqual(back, { x: 0, y: 0 })
+  const clampBack = L.denormalizePlacement({ ratio: { x: -2, y: 3 }, width: 44, height: 44, viewport: VIEWPORT })
+  assert.deepEqual(clampBack, { x: 0, y: VIEWPORT.height - 44 })
+})
+
+test('parsePlacement:坏数据一律当没存过', () => {
+  assert.equal(L.parsePlacement(''), null)
+  assert.equal(L.parsePlacement(undefined), null)
+  assert.equal(L.parsePlacement('not json'), null)
+  assert.equal(L.parsePlacement('{"x":"a","y":0}'), null)
+  assert.equal(L.parsePlacement('{"y":0.5}'), null)
+  assert.deepEqual(L.parsePlacement('{"x":0.25,"y":0.5}'), { x: 0.25, y: 0.5 })
+})
+
+test('serializePlacement:保留四位小数,与 parsePlacement 互逆', () => {
+  const ratio = { x: 0.123456789, y: 0.987654321 }
+  const text = L.serializePlacement(ratio)
+  const back = L.parsePlacement(text)
+  assert.ok(Math.abs(back.x - ratio.x) < 1e-3)
+  assert.ok(Math.abs(back.y - ratio.y) < 1e-3)
+  assert.equal(L.serializePlacement(null), '')
+})
+
+// ---- 源码守卫:落位管线的入参必须齐全 ----
+
+test('settle 的夹取调用必须带上宽高:漏了会夹出 NaN 落点', () => {
+  assert.match(source, /clampFloatPlacement\(\{ \.\.\.snapped, width, height, viewport, scale \}\)/)
+  assert.doesNotMatch(source, /clampFloatPlacement\(\{ \.\.\.snapped, viewport, scale \}\)/)
+})
+
+test('拖动落点由 DOM 当前值决定,并且每次渲染都夹一遍视口', () => {
+  const lines = source.split(String.fromCharCode(10))
+  const at = lines.findIndex((line) => line.includes('const body = { x: rect.left / scale'))
+  assert.ok(at > 0, '落点必须取自 DOM 当前值')
+  assert.match(lines[at], /rect\.left \/ scale/u)
+  // 拖动落定后的落点不能绕过夹取:窗口缩小后仍要收进可视区
+  assert.match(source, /clampFloatPlacement\(\{ x: ballAt\.x, y: ballAt\.y, width: ballSize\.width, height: ballSize\.height, viewport \}\)/u)
+})
+
+test('ballSummary 单独给出在跑数:红态也照样报,字面文案要能同时说失败与在跑', () => {
+  const summary = L.ballSummary([{ state: 'failed' }, { state: 'running' }, { state: 'starting' }, { state: 'stopped' }])
+  assert.equal(summary.tone, 'danger')
+  assert.equal(summary.live, 2)
+  const idle = L.ballSummary([{ state: 'stopped' }])
+  assert.equal(idle.live, 0)
+})
+
+// ---- 贴边象限 ----
+
+test('quadrantOf:两端各占两成,中间为 null', () => {
+  assert.deepEqual(L.quadrantOf({ x: 1, y: 0 }), { x: 1, y: 0 })
+  assert.deepEqual(L.quadrantOf({ x: 0.9, y: 0.1 }), { x: 1, y: 0 })
+  assert.deepEqual(L.quadrantOf({ x: 0.5, y: 0.5 }), { x: null, y: null })
+  assert.deepEqual(L.quadrantOf(null), null)
+})
+
+test('anchoredAxis:靠右/下贴边距,居中返回 null 交调用方保留反解值', () => {
+  assert.equal(L.anchoredAxis(1, 1280, 44), 1280 - L.FLOAT_MARGIN - 44)
+  assert.equal(L.anchoredAxis(0, 1280, 44), L.FLOAT_MARGIN)
+  assert.equal(L.anchoredAxis(0.5, 1280, 44), null)
+  // 窗口缩到 720 后仍贴右下
+  assert.equal(L.anchoredAxis(1, 720, 44), 720 - L.FLOAT_MARGIN - 44)
+})
+
+// ---- 侧滑窗宽度 ----
+
+test('clampDrawerWidth:默认 540,上限 90% 视口,下限 360', () => {
+  assert.equal(L.clampDrawerWidth(540, VIEWPORT), 540)
+  assert.equal(L.clampDrawerWidth(L.DRAWER_DEFAULT_WIDTH, VIEWPORT), L.DRAWER_DEFAULT_WIDTH)
+  assert.equal(L.clampDrawerWidth(5000, VIEWPORT), Math.round(VIEWPORT.width * L.DRAWER_MAX_RATIO))
+  assert.equal(L.clampDrawerWidth(10, VIEWPORT), L.DRAWER_MIN_WIDTH)
+  assert.equal(L.clampDrawerWidth(Number.NaN, VIEWPORT), L.DRAWER_DEFAULT_WIDTH)
+  assert.equal(L.clampDrawerWidth(540, null), 540)
+})
+
+test('clampDrawerWidth:窄视口以 90% 上限为准,不再被最小宽度顶破', () => {
+  // 视口 320:上界 288 < 最小宽度 360,结果必须 <= 288
+  assert.equal(L.clampDrawerWidth(540, { width: 320, height: 600 }), 288)
+})
+
+// ---- 日志渲染 ----
+
+test('renderLog:剥离 ANSI 与 CRLF,空输入为空串', () => {
+  assert.equal(L.renderLog(''), '')
+  assert.equal(L.renderLog(undefined), '')
+  assert.equal(L.renderLog('\u001B[31mred\u001B[0m text\r\nline2'), 'red text\nline2')
+})
+
+test('renderLog:超过行数上限只留尾巴', () => {
+  const body = Array.from({ length: 10 }, (_, index) => `l${index}`).join('\n')
+  const rendered = L.renderLog(body, 3)
+  assert.equal(rendered, 'l7\nl8\nl9')
+})
+
+// ---- 源码守卫 ----
+
+test('client.js 被 IIFE 书挡包裹,顶层零词法声明', () => {
+  const trimmed = source.trim()
+  assert.ok(trimmed.startsWith('(() => {'), '必须以 IIFE 书挡开头')
+  assert.ok(trimmed.endsWith('})()'), '必须以 IIFE 书挡结尾')
+})
+
+test('client.js 单击与拖动靠 movedRef 区分,拖动阈值走 isDragMoved', () => {
+  // Given 球上只有一种手势:单击循环、拖动移位
+  // When 源码里的球点击处理入口 / Then 必须检查 movedRef 才切换形态,否则拖完球会弹浮层
+  assert.match(source, /const onBallClick = \(\) => \{[\s\S]{0,200}drag\.movedRef\.current/, '单击处理必须先认 movedRef')
+  // 拖动标记只在指针移动里置位,且置位前必须过 isDragMoved(阈值判定只有一个来源)
+  const dragStart = source.indexOf('onPointerMove: (event) => {')
+  const dragEnd = source.indexOf('onPointerUp: (event) => {', dragStart)
+  assert.ok(dragStart > 0 && dragEnd > dragStart, '缺少拖动指针处理')
+  const dragBody = source.slice(dragStart, dragEnd)
+  assert.match(dragBody, /isDragMoved\(current, \{ x: event\.clientX, y: event\.clientY \}\)/, '拖动标记必须由 isDragMoved 决定')
+  assert.match(dragBody, /movedRef\.current = true/, '拖动标记必须在指针移动里置位')
+  assert.match(source, /FLOAT_DRAG_THRESHOLD = 3/, '阈值常量必须落在 3px')
+})
+
+test('client.js 三种形态的落点分别走 clampFloatPlacement / ballPlacement / anchorPlacement', () => {
+  assert.match(source, /clampFloatPlacement\(\{ x: anchored\.x/, '球位必须夹取')
+  assert.match(source, /anchoredAxis\(saved\.x/, '视口变化后按归一化象限贴回边')
+  assert.match(source, /anchorPlacement\(\{ ball: ballCenter/, '浮层必须锚定在球旁')
+  assert.match(source, /normalizePlacement\(\{ \.\.\.placed/, '落点必须归一化后持久化')
+  assert.match(source, /localStorage\.setItem\(PLACEMENT_KEY/, '位置必须写入 localStorage')
+  assert.match(source, /PLACEMENT_KEY = 'rd-float-placement'/, '键名必须带插件前缀')
+})
+
+test('client.js 侧滑窗宽度由 clampDrawerWidth 收口,不遮罩', () => {
+  // M5 起宽度由并排布局下发:布局前逐窗夹取(clampDrawerWidth),布局后再收一次(clampDrawerWidth + count)
+  assert.match(source, /width: clampDrawerWidth\(widths\[run\.id\], viewport, \{ avoid, count: visibleRuns\.length \}\)/, '宽度必须经统一夹取')
+  assert.doesNotMatch(source, /\.rd-mask|backdrop-filter/, '侧滑窗不得引入遮罩层')
+  // overlay 根在地面层,规则里必须显式关掉指针事件;规则体到第一个换行(单行规则)为止
+  const overlayStart = source.indexOf('.rd-overlay{')
+  const overlayRule = source.slice(overlayStart, source.indexOf('\n', overlayStart))
+  assert.ok(overlayRule.includes('--rd-accent'), 'overlay 根规则必须自带包局部 token')
+  assert.ok(overlayRule.includes('pointer-events:none'), 'overlay 根必须 click-through')
+  // 元素自身必须重新打开指针事件,否则 overlay 根的 none 会一路继承下去,浮层点不到
+  assert.match(source, /function QuickPeek\([\s\S]{0,800}className: 'rd-peek'/, '快速浮层根节点用 rd-peek')
+  assert.ok(/\.rd-peek\{[^\n]*pointer-events:auto/.test(source), '快速浮层自己接管指针事件')
+  assert.ok(/\.rd-drawer\{[^\n]*pointer-events:auto/.test(source), '侧滑窗自己接管指针事件')
+})
