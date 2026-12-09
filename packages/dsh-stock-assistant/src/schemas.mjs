@@ -282,7 +282,12 @@ export const storedControlSchema = z.preprocess(normalizeStoredControl, controlS
 // 存储只有一条记录: 自选与路由。K 线/目录/日历都是可重建的派生数据, 只放内存 ——
 // 把它们塞进同一个文件曾把文件撑到 3.3 MB, 每次改自选都要整体重写, 写坏一次全没。
 // 旧文件同名同版本, 打开时只取声明过的 control 表, 缓存表被忽略, 下次写入自然缩到十几 KB。
-export const domainSpec = { name: 'stock_assistant', version: 1, layout: 'single', tables: { control: { valueSchema: storedControlSchema } } }
+// 请求日志单独一张表: 它只为排障存在, 与用户配置无关, 不该混进控制记录被一起校验和回写。
+// version 2 加表, compatibleVersions 让 version 1 的旧文件照常读入
+const requestLogEntrySchema = z.object({ at: z.number(), label: z.string(), status: z.string(), ms: z.number(), perMinute: z.number().int().nonnegative().optional(), gapBefore: z.number().nonnegative().optional(), message: z.string().nullable().optional(), probe: z.boolean().optional() })
+// 每实例一条: 值是该实例最近的请求, 数组本身有长度上限, 落盘不会无限增长
+export const requestLogSchema = z.array(requestLogEntrySchema).max(20)
+export const domainSpec = { name: 'stock_assistant', version: 2, compatibleVersions: [1], layout: 'single', tables: { control: { valueSchema: storedControlSchema }, request_log: { valueSchema: requestLogSchema } } }
 // 推荐配置由免凭据公开源组成，沪深目录走新浪，其他股票能力以东财为主，虚拟币由币安承接。
 export const defaultConfig = () => {
   const budget = (requestsPerMinute, capabilityLimits = {}) => ({ requestsPerMinute, dailyRequestLimit: null, billingUnit: 'request', symbolCreditsPerMinute: null, capabilityLimits })

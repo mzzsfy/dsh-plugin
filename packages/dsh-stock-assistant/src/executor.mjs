@@ -61,9 +61,9 @@ async function untilAbort(work, signal) {
     signal.removeEventListener('abort', abort)
   }
 }
-export function createExecutor({ registry, budget, env = process.env, resolveCredential = async ref => env[ref], fetch: fetchImpl = globalThis.fetch, proxyFetch = null, now = Date.now, timers = globalThis, usSymbols = new Map(), proxyFactory = null, tickPeriodMs = () => 0, tickCapabilities = ['quotes', 'kline', 'trend'], recordLog = () => false }) {
+export function createExecutor({ registry, budget, env = process.env, resolveCredential = async ref => env[ref], fetch: fetchImpl = globalThis.fetch, proxyFetch = null, now = Date.now, timers = globalThis, usSymbols = new Map(), proxyFactory = null, tickPeriodMs = () => 0, tickCapabilities = ['quotes', 'kline', 'trend'], recordLog = () => false, requestLogs = new Map(), saveRequestLog = () => {} }) {
   const queues = new Map(), controllers = new Set(), starts = new Map()
-  const requestLogs = new Map(), proxies = new Map()
+  const proxies = new Map()
   let stopped = false, running = 0
   // probe 标记只给后台探测用: 界面上的"最近请求"只该反映用户请求
   // 频率台账: 上游限速常表现为直接断开连接而不是回 429, 事后只有"成功率"看不出是并发过高还是网络差。
@@ -86,6 +86,7 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
     log.unshift({ at, label, status, ms: Math.max(0, at - startedAt), perMinute, ...(gapBefore === null ? {} : { gapBefore }), ...(message ? { message: redactSecrets(message) } : {}), ...(probe ? { probe: true } : {}) })
     if (log.length > REQUEST_LOG_LIMIT) log.length = REQUEST_LOG_LIMIT
     requestLogs.set(instanceId, log)
+    saveRequestLog(instanceId, log)
   }
   // 实例代理 dispatcher: 按代理 URL 惰性创建缓存(多实例共享同代理不重复建); proxyFactory 由宿主注入(undici ProxyAgent)
   // dispatcher 是 undici 的私有契约, Node 内置 fetch 与 userland undici 版本错位时会直接 502:
@@ -342,7 +343,8 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
       controllers.clear()
       // 代理 dispatcher 持有 socket 池: 插件禁用/热重载后不关只会等到进程退出
       for (const d of proxies.values()) { try { d.close?.() } catch { } }
-      proxies.clear(); queues.clear(); starts.clear(); requestLogs.clear(); tickOpenedAt.clear(); minuteCounts.clear(); lastIssuedAt.clear()
+      // 请求日志不在这里清: 它由外部持有并落盘, 跨重启存在, 关闭执行器不该抹掉排查依据
+      proxies.clear(); queues.clear(); starts.clear(); tickOpenedAt.clear(); minuteCounts.clear(); lastIssuedAt.clear()
     },
   }
 }

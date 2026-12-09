@@ -117,7 +117,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       const undici = await import('undici')
       if (typeof undici.fetch === 'function') { proxyFactory = url => new undici.ProxyAgent(url); proxyFetch = (...args) => undici.fetch(...args) }
     } catch {}
-    executor = createExecutor({ registry, budget, env, resolveCredential, fetch, proxyFetch, now, timers, usSymbols, proxyFactory, tickPeriodMs: () => tickPeriodMs(state.get().preferences), recordLog: () => state.get().preferences.requestLog === true })
+    executor = createExecutor({ registry, budget, env, resolveCredential, fetch, proxyFetch, now, timers, usSymbols, proxyFactory, tickPeriodMs: () => tickPeriodMs(state.get().preferences), recordLog: () => state.get().preferences.requestLog === true, requestLogs: state.requestLogs, saveRequestLog: state.saveRequestLog })
     getControl = state.get
     // 路由状态跟随已落盘的配置版本，在第一次读取新配置前切代。
     let routerRevision = getControl().routingRevision

@@ -14,6 +14,20 @@ export async function openState(storageDomain, changed = () => {}, now = Date.no
   const normalizationBaseline = storedNormalizationCount()
   const domain = await storageDomain.open(domainSpec)
   const table = domain.table('control')
+  const logTable = domain.table('request_log')
+  // 请求日志: 内存里保留当前内容供快照直接读, 变更后异步落盘。
+  // 内存先行是必须的 —— 快照读取不能等磁盘; 落盘失败只丢日志, 不影响任何行情路径
+  const requestLogs = new Map()
+  for (const [key, rows] of logTable.entries()) {
+    if (Array.isArray(rows) && rows.length) requestLogs.set(key, rows)
+  }
+  let logWrite = Promise.resolve()
+  const saveRequestLog = (instanceId, rows) => {
+    if (rows.length) requestLogs.set(instanceId, rows)
+    else requestLogs.delete(instanceId)
+    // 串行化: 同一实例连续多次写入时, 后写必须晚于前写落盘, 否则旧内容会覆盖新内容
+    logWrite = logWrite.then(() => rows.length ? logTable.put(instanceId, rows) : logTable.delete(instanceId)).catch(() => {})
+  }
   try {
     if (!table.get('root')) await table.put('root', initialControl())
     else if (storedNormalizationCount() !== normalizationBaseline) await table.put('root', table.get('root'))
@@ -82,7 +96,8 @@ export async function openState(storageDomain, changed = () => {}, now = Date.no
       return job
     },
     drain: () => Promise.allSettled([...pending.values()].map(item => item.job)),
-    cache, klineCache, trendCache,
+    cache, klineCache, trendCache, requestLogs, saveRequestLog,
+    flushRequestLogs: () => logWrite,
     replay(operation) {
       const prior = recorded(operation.operationId)
       if (!prior) return null
@@ -123,6 +138,8 @@ export async function openState(storageDomain, changed = () => {}, now = Date.no
     async close() {
       stopped = true
       await tail
+      // 日志是异步写的: 不等它排空就关域, 最后几条会丢, 而那几条往往正是重启前的问题现场
+      await logWrite
       await domain.close()
     },
   }

@@ -417,3 +417,42 @@ test('设置页渲染请求日志开关', async () => {
   assert.match(source, /记录请求日志（排障用/, '有开关文案')
   assert.match(source, /preferences\(\{ requestLog: value \}\)/, '开关写到偏好')
 })
+
+// 日志要跨重启存活: DSH 会反复重启, 只放内存等于每次都被清空, 排查时限什么都没了
+test('请求日志落盘, 重启后仍在', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-reqlog-'))
+  const backend = new JsonStorageBackend(dir)
+  const facility = new DomainFacility({ storage: { backend: { get: () => backend } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'isolated' })
+  const fake = { descriptor: { adapterId: 'fake', capabilities: ['quotes', 'catalog'], markets: ['XSHG'], instruments: ['equity'], maxQuoteBatch: 20 }, async probe() { return { status: 'ready' } }, async catalog() { return { items: [security], complete: true } }, async calendar() { return { items: [] } }, async quotes() { return { items: [] } } }
+  const open = async now => createApplication({ storageDomain: facility, providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  let now = 1000
+  const first = await open(now)
+  await first.configuration({ ...operation(), payload: { providers: [provider('ts-one', 'fake')], routes: [route(), route('ts-one', 'XSHG', 'catalog')] } })
+  await first.preferences({ ...operation(2, first.snapshot().control.revision), payload: { requestLog: true } })
+  await first.sync({ market: 'XSHG', expectedRoutingRevision: first.snapshot().routingRevision })
+  await waitForCatalog(first, 'XSHG', e => e.complete && !e.syncing)
+  const before = first.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
+  assert.ok(before.length > 0, '先有记录')
+  await first.close()
+  // 重启: 换一个应用实例读同一份磁盘
+  const second = await open(now + 5000)
+  const after = second.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
+  assert.equal(after.length, before.length, '重启后条数不变')
+  assert.equal(after[0].perMinute, before[0].perMinute, '频率台账内容保留')
+  await second.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+// 存量用户的文件是 version 1, 只有控制表。加表升版后必须还能打开, 不能因为版本不符把人挡在门外
+test('真实 version 1 存量文件升级后照常打开', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-v1-'))
+  const { initialControl } = await import('../src/schemas.mjs')
+  const legacy = { unit: { name: 'stock_assistant', version: 1 }, tables: { control: { root: initialControl() } } }
+  await writeFile(join(dir, 'stock_assistant.json'), JSON.stringify(legacy))
+  const backend = new JsonStorageBackend(dir)
+  const facility = new DomainFacility({ storage: { backend: { get: () => backend } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'isolated' })
+  const app = await createApplication({ storageDomain: facility, providers: [], env: {}, now: () => 1000 })
+  assert.equal(app.snapshot().control.revision, 0, '旧文件读得出来')
+  await app.close()
+  await rm(dir, { recursive: true, force: true })
+})

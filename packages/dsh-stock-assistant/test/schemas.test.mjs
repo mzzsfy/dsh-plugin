@@ -132,11 +132,14 @@ test('K8 parseConfiguration 错误透出首个问题路径与全部 issue', () =
   }
 })
 
-// 只有控制记录进存储, 派生数据全放内存: 单文件因此只有一条十几 KB 的记录
-test('存储只声明控制表, 派生数据不进存储', async () => {
+// 只有控制记录与请求日志进存储: 前者是用户配置, 后者要跨重启存活供排障; 派生数据全放内存
+test('存储声明控制表与请求日志表, 派生数据不进存储', async () => {
   const { domainSpec } = await import('../src/schemas.mjs')
   assert.equal(domainSpec.layout, 'single')
-  assert.deepEqual(Object.keys(domainSpec.tables), ['control'])
+  assert.deepEqual(Object.keys(domainSpec.tables), ['control', 'request_log'])
+  // 加表必须升版本并声明兼容旧版, 否则存量文件会被判为版本不符而打不开
+  assert.equal(domainSpec.version, 2)
+  assert.deepEqual(domainSpec.compatibleVersions, [1])
   assert.equal(domainSpec.invalidRecords, undefined, 'single 布局没有坏记录跳过能力, 别写无效声明')
 })
 
