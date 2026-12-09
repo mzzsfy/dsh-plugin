@@ -26,10 +26,11 @@ export const tagName = z.string().refine(s => {
 }, '标签名需为 1-12 字, 不含首尾空白与控制字符')
 // 分时与 K 线是两种上游: 分时(trends2)只有部分来源支持, 日/周/月走另一套端点。
 // 合成一个能力会让"K 线来源选腾讯"静默把分时打死, 所以拆成独立能力各自路由。
-export const CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend', 'info']
+export const CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend', 'info', 'flow']
 // 市场级能力: 每条路由绑定一个市场。info(7×24 快讯)没有市场身份, 路由的市场字段只作占位,
 // 条目不携带证券、也不参与任何行情降级判断, 所以它只允许每个来源一条
-export const MARKET_CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend']
+// flow(板块)有市场身份: 板块归属某个交易所, 但只有沪深有来源, 其他市场没有路由
+export const MARKET_CAPABILITIES = ['quotes', 'catalog', 'search', 'calendar', 'kline', 'trend', 'flow']
 export const capability = z.enum(CAPABILITIES)
 export const marketSchema = z.enum(Object.keys(MARKET_META))
 const credentialRef = z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/)
@@ -311,6 +312,9 @@ export const defaultConfig = () => {
       route(market, 'kline', 'em-default', klineBackup.has(market) ? 'tx-backup' : null),
       // 分时主源东财全市场可用, 备源只到腾讯能给出分钟线的沪深港
       route(market, 'trend', 'em-default', trendBackup.has(market) ? 'tx-backup' : null),
+      // 板块只有新浪有沪深这一份数据, 因此只有沪深建路由; 港股/美股没有路由,
+      // 云图对它们明说"该市场暂无板块数据"而不是画一张空图
+      ...(sinaCatalogMarkets.has(market) ? [route(market, 'flow', 'sn-backup')] : []),
     ]),
     // 虚拟币没有远程联想搜索, 搜索走本地目录; 目录/报价/K线/分时按市场配到各自的免凭据源
     ...cryptoMarkets.flatMap(market => ['catalog', 'quotes', 'kline', 'trend'].map(capability => route(market, capability, market === 'BINANCE' ? 'bn-spot' : 'lb-spot'))),

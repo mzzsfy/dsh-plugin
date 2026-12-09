@@ -55,6 +55,7 @@ export function registerRoutes(webServer, app, ctx) {
     refresh: ['POST', (input, signal) => app.refresh(input, signal)],
     kline: ['GET', (input, signal) => app.kline(input, signal)],
     info: ['GET', (input, signal) => app.info({ since: input.since === undefined ? null : Number(input.since) }, signal)],
+    flow: ['GET', (input, signal) => app.flow({ market: input.market }, signal)],
     // 组合文件走独立路由而不是塞进 watchlist: 它是整体替换语义, 与单条自选操作不是一回事
     'portfolio-export': ['GET', () => app.exportPortfolio()],
     'portfolio-import': ['POST', input => app.mergePortfolio(input.file)],

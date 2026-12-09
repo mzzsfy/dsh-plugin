@@ -14,7 +14,11 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   assert.equal(control.providers.length, 6, '四个股票免凭据源 + 币安 + LBank')
   assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['binance', 'eastmoney', 'lbank', 'sina', 'tencent', 'xueqiu'])
   for (const p of control.providers) { assert.equal(p.credentialRef, null, '默认实例不需要凭据'); assert.ok(p.budget.requestsPerMinute > 0) }
-  assert.equal(control.routes.length, EQUITY.length * 5 + 8 + 1, '股票五能力 + 两个虚拟币市场各四能力 + 一条全局快讯')
+  // 板块只有新浪有沪深这一份数据: 两条市场路由, 其他市场没有板源因而不建路由
+  assert.equal(control.routes.length, EQUITY.length * 5 + 8 + 1 + 2, '股票五能力 + 两个虚拟币市场各四能力 + 一条全局快讯 + 沪深各一条板块')
+  const flowRoutes = control.routes.filter(route => route.capability === 'flow')
+  assert.deepEqual(flowRoutes.map(r => r.market).sort(), ['XSHE', 'XSHG'], '板块只覆盖沪深')
+  assert.deepEqual(flowRoutes.map(r => r.primaryInstanceId), ['sn-backup', 'sn-backup'])
   // 快讯是全局能力: 不绑市场, 一个实例一条, 主源是东财
   const infoRoutes = control.routes.filter(route => route.capability === 'info')
   assert.equal(infoRoutes.length, 1, '快讯只有一条全局路由')

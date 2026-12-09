@@ -3,6 +3,10 @@ import { normalizeQuote, numberOrNull, parseQuoteTime, makeSecurity, securityId,
 const ENDPOINT = 'https://hq.sinajs.cn/list='
 const CATALOG_ENDPOINT = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.'
 const HEADERS = { Referer: 'https://finance.sina.com.cn/', 'User-Agent': 'Mozilla/5.0' }
+// 行业板块只有沪深这份数据, 其他市场没有对应来源: 明确拒绝, 不回空表
+const FLOW_MARKETS = new Set(['XSHG', 'XSHE'])
+const FLOW_URL = 'https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php'
+const FLOW_BODY = /=\s*(\{[\s\S]*\})/
 // 报价前缀与币种随市场派生(单一事实源);美股代码在来源侧是小写
 const BY_MARKET = {
   XSHG: { prefix: 'sh', currency: 'CNY' },
@@ -73,7 +77,7 @@ const MIN_FIELDS = { cn: 32, hk: 20, us: 28 }
 const NET_OFFSET_MINUTES = -5 * 60
 const US_EXCHANGES = new Set(['XNAS', 'XNYS'])
 export const sina = {
-  descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'] }, instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情与沪深目录' },
+  descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog', 'flow'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'], flow: ['XSHG', 'XSHE'] }, instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情、沪深目录与沪深行业板块' },
   async probe(request, ctx) {
     if (request.capability === 'catalog') {
       if (!CATALOG_NODES[request.market]) throw new StockError('UNSUPPORTED_CAPABILITY', '新浪目录只覆盖沪深', 422)
@@ -125,6 +129,39 @@ export const sina = {
     }
     const done = single ? lastFetched * PAGE_SIZE >= total : items.length === total
     return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], valid: !hasGap, complete: !hasGap && done, total }
+  },
+  // 行业板块: 新浪一次返回全部板块, 不需要分页。只有沪深有这份数据, 其他市场明确拒绝,
+  // 不能回空表——空表会被当成"这个市场今天全平", 而实际是根本没有来源
+  async flow(request, ctx) {
+    const market = request.market
+    if (!FLOW_MARKETS.has(market)) throw new StockError('UNSUPPORTED_MARKET', `新浪板块只提供沪深市场，不提供 ${market}`, 400)
+    let response
+    try { response = await ctx.fetch(FLOW_URL, { signal: ctx.signal, headers: HEADERS }) }
+    catch (e) {
+      if (e?.name === 'AbortError' || ctx.signal?.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
+      if (e instanceof StockError) throw e
+      throw new StockError('NETWORK', '无法连接板块来源', 502, { retryable: true })
+    }
+    if (!response.ok) { response.body?.cancel().catch(() => {}); throw new StockError('NETWORK', '板块来源暂不可用', 502, { retryable: true }) }
+    // 板块名称是 GBK: 用 utf8 解出来是乱码, 且不会报错, 只能靠显式解码
+    const text = new TextDecoder('gbk').decode(await response.arrayBuffer())
+    const parsed = FLOW_BODY.exec(text)
+    if (!parsed) throw new StockError('BAD_PAYLOAD', '板块响应结构异常', 502)
+    let table
+    try { table = JSON.parse(parsed[1]) } catch { throw new StockError('BAD_PAYLOAD', '板块响应不是合法 JSON', 502) }
+    const items = Object.values(table).flatMap(row => {
+      const cols = typeof row === 'string' ? row.split(',') : []
+      const code = cols[0], name = cols[1], count = Number(cols[2])
+      if (!code || !name) return []
+      // Number('') 是 0: 空字段必须先挡掉, 否则"没给涨跌幅"会被读成"平盘",
+      // 在云图里画出一个其实没数据的平静板块
+      const pctText = (cols[5] ?? '').trim()
+      if (!pctText) return []
+      const changePct = Number(pctText)
+      if (!Number.isFinite(changePct)) return []
+      return [{ code, name, changePct, count: Number.isFinite(count) ? count : null }]
+    })
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), market, items }
   },
   async quotes(request, ctx) {
     const symbols = new Map(request.securities.map(s => [symbolOf(s), s]))

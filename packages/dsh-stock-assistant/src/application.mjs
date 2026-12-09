@@ -601,6 +601,21 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     },
     // 7×24 快讯: 不绑证券也不绑市场, 走 info 路由那一个来源。
     // 与 K 线同规走执行器(预算/冷却/超时都在里面), 但不参与任何行情降级判断
+    // 板块云图: 只有建了 flow 路由的市场才有来源; 没路由说明这个市场根本没有板块数据,
+    // 要明确告诉调用方, 不能回空表让它画一张看起来"市场全平"的空图
+    async flow(input = {}, signal) {
+      assertLive()
+      const market = input.market
+      const { routingRevision } = state.get()
+      const route = state.get().routes.find(r => r.capability === 'flow' && r.market === market)
+      if (!route) fail('NO_ROUTE', `${market} 暂无板块数据来源`, 422)
+      const { instance } = selectRoute('flow', market)
+      const result = await executor.run(instance, 'flow', { market, routingRevision }, { signal, deadline: deadlineOf(), beforeDispatch: () => {
+        if (routingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '板块来源已变化，请重新刷新', 409)
+        assertSourceReady('flow', instance.id, routingRevision)
+      } })
+      return { ...result, market, source: result.providerInstanceId, routingRevision, routeId: route.id }
+    },
     async info(input = {}, signal) {
       assertLive()
       const { route, instance } = infoRoute()
