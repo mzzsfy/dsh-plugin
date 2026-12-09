@@ -59,3 +59,11 @@ test('CF03 面积按成分股数归一, 最大板块占满而最小板块仍可�
   // 权重不能为 0: 那会让小板块彻底消失, 用户以为它不存在
   assert.ok(tiles[1].weight > 0, '最小板块仍有可见权重')
 })
+
+test('CF04 成分股数缺失与为 0 落到同一权重', async () => {
+  const { flowTiles } = load().__testing
+  // 缺数据与真为 0 在云图里都表示没有可比的数量, 刻意占最小档而不是消失
+  const [, missing, zero] = flowTiles([{ code: 'a', name: 'A', changePct: 1, count: 100 }, { code: 'b', name: 'B', changePct: 1, count: null }, { code: 'c', name: 'C', changePct: 1, count: 0 }])
+  assert.equal(missing.weight, zero.weight, 'null 与 0 同权')
+  assert.ok(missing.weight > 0, '仍可见')
+})

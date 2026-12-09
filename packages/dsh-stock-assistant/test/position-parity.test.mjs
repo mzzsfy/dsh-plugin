@@ -98,3 +98,16 @@ test('PP09 对拍本身有效: 篡改一侧结果必然不等', () => {
   const tampered = { ...real, byCurrency: { ...real.byCurrency, CNY: { ...real.byCurrency.CNY, profit: real.byCurrency.CNY.profit + 1 } } }
   assert.notDeepEqual(tampered, real, '篡改后的结果与原结果不同, 对拍才有意义')
 })
+
+// 证明力自检: 对拍若只是两侧都返回同一个常量就毫无意义。
+// 这里真的把客户端的 numeric 削弱成只认数字, 对拍必须因此报错 —— 把一次性的人工验证固化成用例
+test('PP10 削弱客户端 numeric 后对拍必然失败', () => {
+  const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
+  const weakened = source.replace('const base = numeric(row.cost) ?? costBaseOf(row.marks)', 'const base = (Number.isFinite(row.cost) ? row.cost : null) ?? costBaseOf(row.marks)')
+  assert.notEqual(weakened, source, '注入点必须存在于源码里, 否则这条自检是空的')
+  const plugin = {}
+  const win = { __ModuleLoader__: { load: entry => { plugin.value = entry.factory(name => (name === 'react' ? React : {})) } } }
+  vm.runInNewContext(weakened, { window: win, React, Date, Math, JSON, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, crypto, URLSearchParams, Blob: globalThis.Blob, URL: globalThis.URL, TextDecoder, console })
+  const rows = [{ id: 'a', currency: 'CNY', quantity: 100, cost: '10.5', last: '12.25' }]
+  assert.notDeepEqual(plain(plugin.value.__testing.summarizePositionsClient(rows)), plain(summarizePositions(rows)), '削弱后必须对不上')
+})
