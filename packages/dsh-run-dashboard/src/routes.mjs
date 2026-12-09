@@ -13,6 +13,8 @@ import { expandCommandSpec, expandEnv, expandVars } from './lib/vars.mjs'
 import { configPath, CONFIG_VERSION, loadConfigs, saveConfigs } from './lib/config.mjs'
 import { anchorSuggestion, scanProject, toConfiguration } from './lib/scan.mjs'
 import { directoryProbe, probeFile, RUN_FILE_ROUTE, runSpecOf } from './lib/fileaction.mjs'
+import { createSettingsStore, SETTINGS_LIMITS } from './lib/settings.mjs'
+import { DEFAULT_INSTANCE_LIMIT, DEFAULT_MAX_CONCURRENT } from './lib/queue.mjs'
 
 export const API_PREFIX = '/api/run-dashboard'
 export const ROUTES = Object.freeze({
@@ -21,6 +23,8 @@ export const ROUTES = Object.freeze({
   configs: `${API_PREFIX}/configs`,
   runtimes: `${API_PREFIX}/runtimes`,
   scan: `${API_PREFIX}/scan`,
+  settings: `${API_PREFIX}/settings`,
+  history: `${API_PREFIX}/runs/history`,
 })
 // 运行当前文件:代码详情页按钮一次点击即一条实例(M8)
 export const RUN_FILE_PATH = RUN_FILE_ROUTE
@@ -94,8 +98,12 @@ const expandContext = (config, fallback) => ({
 })
 
 /**
- * @param options - `{ ctx, registry, configs, runtimes, dataDir, platform, workspace, logger }`
+ * @param options - `{ ctx, registry, configs, runtimes, dataDir, platform, workspace, settingsFile,
+ *   defaults, maxConcurrent, instanceLimit, logger }`
  *   runtimes 是可选的运行库池(createRuntimePool 的返回);缺失时 /runtimes 回 503。
+ *   defaults 是设置文件缺失/字段非法时的回退值;maxConcurrent / instanceLimit 是注册表建期拿到的生效值,
+ *   只用于回报 active 与 applied(两者不等说明落盘值尚未在运行期生效)。
+ *   onSettingsChanged(settings) 由宿主注入:落盘成功后换表,返回 `{ ok }` 或 `{ ok:false, error }`。
  */
 export function createRouter({
   ctx,
@@ -105,9 +113,17 @@ export function createRouter({
   dataDir,
   platform = process.platform,
   workspace,
+  settingsFile,
+  defaults = { maxConcurrent: DEFAULT_MAX_CONCURRENT, instanceLimit: DEFAULT_INSTANCE_LIMIT },
+  maxConcurrent = defaults.maxConcurrent,
+  instanceLimit = defaults.instanceLimit,
+  onSettingsChanged = null,
   logger = console,
 }) {
   const userHome = homedir()
+  // 设置存储与注册表共用同一个数据目录;显式 settingsFile 由测试注入。
+  // defaults 在这里传下去:文件缺失或字段非法时回落到调用方给的默认值,而不是常量
+  const settingsStore = createSettingsStore({ dataDir, file: settingsFile, defaults, logger })
 
   const resolveCwd = (raw, context) => {
     const expanded = expandVars(raw ?? '${workspace}', context)
@@ -173,9 +189,11 @@ export function createRouter({
     // 编译段与运行段同一套变量展开、同一套 cwd 解析;build.cwd 缺省时跟随配置 cwd
     const build = await buildPlanOf(config, context, userHome, cwd)
     if (build.error !== undefined) return fail(res, build.error)
+    const before = await beforeRunPlansOf(config, context, userHome, cwd)
+    if (before.error !== undefined) return fail(res, before.error)
     // 运行库池只注入子进程 env:配置里声明的 env 优先,池给的是底座
     const env = { ...(runtime?.env ?? {}), ...expandEnv(config.env, context) }
-    const result = await registry.startRun({ config, spec, cwd, env, runtime, build: build.plan, instanceLimit })
+    const result = await registry.startRun({ config, spec, cwd, env, runtime, build: build.plan, before: before.plans, instanceLimit })
     if (result.error !== undefined) return fail(res, result.error, 400)
     // 排队中的实例不是错误:201 + run.state='queued' + position,客户端据此显示"排队中"
     return sendJson(res, 201, { ok: true, run: result.run, queued: result.queued === true, position: result.position ?? 0 })
@@ -244,24 +262,52 @@ export function createRouter({
   async function buildPlanOf(config, context, home, fallbackCwd) {
     const raw = config.build
     if (raw === null || raw === undefined) return { plan: null }
+    const plan = await phasePlanOf(raw, context, home, fallbackCwd, 'build')
+    if (plan.error !== undefined) return plan
+    return { plan: { ...plan.plan, outputs: [...(raw.outputs ?? [])] } }
+  }
+
+  // 一段准备命令(编译段 / 启动前任务)的计划:命令展开 + cwd 解析 + 目录校验都与 build 同一套,
+  // 差别只在错误码前缀与产物字段——不写第二份规则
+  async function phasePlanOf(raw, context, home, fallbackCwd, label) {
     const spec = expandCommandSpec(
       raw.shellCommand === undefined ? { command: raw.command, args: raw.args ?? [] } : { shellCommand: raw.shellCommand },
       context,
     )
-    const buildCwd = raw.cwd === undefined ? fallbackCwd : resolveCwd(raw.cwd, { ...context, userHome: home })
-    const cwdCheck = await checkWorkingDirectory(buildCwd)
-    if (!cwdCheck.ok) return { error: { ...cwdCheck.error, code: 'config/build-cwd', message: `编译目录不可用: ${cwdCheck.error.message}` } }
+    const cwd = raw.cwd === undefined ? fallbackCwd : resolveCwd(raw.cwd, { ...context, userHome: home })
+    const cwdCheck = await checkWorkingDirectory(cwd)
+    if (!cwdCheck.ok) {
+      const name = label === 'build' ? '编译' : '启动前任务'
+      return { error: { ...cwdCheck.error, code: `config/${label}-cwd`, message: `${name}目录不可用: ${cwdCheck.error.message}` } }
+    }
     return {
       plan: {
         spec,
-        cwd: buildCwd,
+        cwd,
         timeoutMs: raw.timeoutMs ?? undefined,
-        outputs: [...(raw.outputs ?? [])],
         commandLine: raw.shellCommand ?? null,
         command: raw.command ?? null,
         shellCommand: raw.shellCommand ?? null,
       },
     }
+  }
+
+  /**
+   * 启动前任务计划(IDEA Before launch tasks):按声明顺序串行执行,全部排在编译之前。
+   * 单条失败是否放行由该条的 continueOnError 决定;目录不可用在启动入口就拒绝,
+   * 不能让一条注定跑不起来的任务把实例拖进 building 再失败。
+   */
+  async function beforeRunPlansOf(config, context, home, fallbackCwd) {
+    const tasks = Array.isArray(config.beforeRun) ? config.beforeRun : []
+    const plans = []
+    for (const [index, raw] of tasks.entries()) {
+      const resolved = await phasePlanOf(raw, context, home, fallbackCwd, 'before-run')
+      if (resolved.error !== undefined) {
+        return { error: { ...resolved.error, message: `第 ${index + 1} 条启动前任务: ${resolved.error.message}` } }
+      }
+      plans.push({ ...resolved.plan, continueOnError: raw.continueOnError === true, name: raw.name ?? null })
+    }
+    return { plans }
   }
 
   async function handleStop(res, runId) {
@@ -311,6 +357,97 @@ export function createRouter({
     sendJson(res, 200, { ok: true, ...loaded.value, path: loaded.path, exists: loaded.exists })
   }
 
+  // ---- 单条配置的增删改(IDEA Run Configuration 的同构面) ----
+  // 三条写路径共用同一条:读整份 → 改一条 → 同一份校验 → 原子落盘。
+  // 校验永远在 saveConfigs 里做一次(它是唯一入口),这里只负责"哪一条该变成什么"。
+  const configurationIdOf = (pathname) => {
+    if (!pathname.startsWith(`${ROUTES.configs}/`)) return null
+    const tail = pathname.slice(ROUTES.configs.length + 1)
+    if (tail === '' || tail.includes('/')) return null
+    return decodeSegment(tail)
+  }
+
+  const readDocument = async () => {
+    const loaded = await configs.load()
+    if (!loaded.ok) return { error: loaded.error, status: 400 }
+    return { document: loaded.value, path: loaded.path }
+  }
+
+  async function handleConfigCreate(req, res, payload) {
+    const entry = payload?.configuration ? payload.configuration : null
+    if (entry === null || typeof entry !== 'object') {
+      return fail(res, { code: 'request/configuration', message: '请求体须为 { configuration: {...} }' })
+    }
+    const current = await readDocument()
+    if (current.error !== undefined) return fail(res, current.error, current.status)
+    const configurations = current.document.configurations
+    if (configurations.some((existing) => existing.id === entry.id)) {
+      return fail(res, { code: 'config/duplicate', message: `配置已存在: ${entry.id}` }, 409)
+    }
+    const saved = await configs.save({ version: CONFIG_VERSION, configurations: [...configurations, entry] })
+    if (!saved.ok) return fail(res, saved.error)
+    const created = saved.value.configurations.find((item) => item.id === entry.id)
+    return sendJson(res, 201, { ok: true, configuration: created, ...saved.value, path: saved.path })
+  }
+
+  // 改:按 id 定位,请求体是新的完整配置。允许换 id(等于重命名主键),
+  // 但换到的 id 与其他配置撞车时整批拒绝——配置 id 是运行时归属键,不能有两份
+  async function handleConfigUpdate(req, res, configId) {
+    const body = await readJsonBody(req)
+    if (body.error !== undefined) return fail(res, body.error)
+    const entry = body.value?.configuration
+    if (entry === null || typeof entry !== 'object') {
+      return fail(res, { code: 'request/configuration', message: '请求体须为 { configuration: {...} }' })
+    }
+    const current = await readDocument()
+    if (current.error !== undefined) return fail(res, current.error, current.status)
+    const configurations = current.document.configurations
+    const index = configurations.findIndex((existing) => existing.id === configId)
+    if (index < 0) return fail(res, { code: 'config/not-found', message: `配置不存在: ${configId}` }, 404)
+    const taken = entry.id !== configId && configurations.some((existing) => existing.id === entry.id)
+    if (taken) return fail(res, { code: 'config/duplicate', message: `配置已存在: ${entry.id}` }, 409)
+    const next = configurations.slice()
+    next[index] = entry
+    const saved = await configs.save({ version: CONFIG_VERSION, configurations: next })
+    if (!saved.ok) return fail(res, saved.error)
+    const updated = saved.value.configurations[index]
+    return sendJson(res, 200, { ok: true, configuration: updated, ...saved.value, path: saved.path, previousId: configId })
+  }
+
+  async function handleConfigDelete(res, configId) {
+    const current = await readDocument()
+    if (current.error !== undefined) return fail(res, current.error, current.status)
+    const configurations = current.document.configurations
+    const remaining = configurations.filter((existing) => existing.id !== configId)
+    if (remaining.length === configurations.length) {
+      return fail(res, { code: 'config/not-found', message: `配置不存在: ${configId}` }, 404)
+    }
+    const saved = await configs.save({ version: CONFIG_VERSION, configurations: remaining })
+    if (!saved.ok) return fail(res, saved.error)
+    return sendJson(res, 200, { ok: true, id: configId, ...saved.value, path: saved.path })
+  }
+
+  // 复制:同一份配置换一个不冲突的 id 与名字后缀,内容原样(含 build / beforeRun / env)
+  async function handleConfigDuplicate(req, res, configId) {
+    const body = await readJsonBody(req)
+    if (body.error !== undefined) return fail(res, body.error)
+    const current = await readDocument()
+    if (current.error !== undefined) return fail(res, current.error, current.status)
+    const configurations = current.document.configurations
+    const source = configurations.find((existing) => existing.id === configId)
+    if (source === undefined) return fail(res, { code: 'config/not-found', message: `配置不存在: ${configId}` }, 404)
+    const known = new Set(configurations.map((existing) => existing.id))
+    const stem = source.id.replace(/-copy\d*$/u, '')
+    let id = `${stem}-copy`
+    for (let n = 2; known.has(id); n += 1) id = `${stem}-copy${n}`
+    const name = `${source.name ?? source.id} (副本${id === `${stem}-copy` ? '' : ` ${id.slice(stem.length + 5)}`})`
+    const copy = { ...source, id, name }
+    const saved = await configs.save({ version: CONFIG_VERSION, configurations: [...configurations, copy] })
+    if (!saved.ok) return fail(res, saved.error)
+    const created = saved.value.configurations.find((item) => item.id === id)
+    return sendJson(res, 201, { ok: true, configuration: created, from: configId, ...saved.value, path: saved.path })
+  }
+
   // 扫描只读:不改工作区、不落配置。勾选与落盘走 POST /configs
   async function handleScan(req, res) {
     const body = await readJsonBody(req)
@@ -353,6 +490,8 @@ export function createRouter({
     const body = await readJsonBody(req)
     if (body.error !== undefined) return fail(res, body.error)
     const value = body.value ?? {}
+    // 单条新建先认:表单提交与扫描批量是同一个入口的两条分支,suggestions 分支保持原行为
+    if (value.configuration !== undefined) return handleConfigCreate(req, res, body.value)
     if (value.document !== undefined) {
       const saved = await configs.save(value.document)
       if (!saved.ok) return fail(res, saved.error)
@@ -434,6 +573,91 @@ export function createRouter({
     return sendJson(res, 200, { ok: true, file: result.file, pool: result.value, detected: result.detected, added: result.added })
   }
 
+  // 注销:按类型 + id 删掉池里的一条。已经登记成配置 runtime 的条目删掉后启动会明确报
+  // runtime/not-found(不回落 PATH),所以这里只做删除,不做引用检查
+  async function handleRuntimeRemove(res, kind, runtimeId) {
+    const pool = requireRuntimes(res)
+    if (pool === null) return
+    const loaded = await pool.load()
+    if (!loaded.ok) return fail(res, loaded.error)
+    const entries = loaded.value[kind]
+    const remaining = entries.filter((entry) => entry.id !== runtimeId)
+    if (remaining.length === entries.length) {
+      return fail(res, { code: 'runtime/not-found', message: `${kind} 里没有 id ${runtimeId}` }, 404)
+    }
+    const saved = await pool.save({ ...loaded.value, [kind]: remaining })
+    if (!saved.ok) return fail(res, saved.error)
+    return sendJson(res, 200, { ok: true, kind, id: runtimeId, pool: saved.value, file: pool.file })
+  }
+
+  /**
+   * 设置读:注销的并发上限来自当前注册表(运行期生效值),再叠上文件里的值。
+   * 注册表已按文件值建起来时两者一致;文件被手改过而宿主没重启时,报的是真正的生效值。
+   */
+  async function handleSettings() {
+    const loaded = await settingsStore.load()
+    if (!loaded.ok) return { error: loaded.error, status: 400 }
+    // 生效值以注册表当下为准:换表之后这里必须立刻反映新上限,不能还报建期快照
+    const active = registry.concurrency()
+    const applied = active.limit === loaded.value.maxConcurrent
+    return {
+      value: {
+        ok: true,
+        settings: { ...loaded.value },
+        defaults: { ...defaults },
+        // 注册表闸门只有一个全局上限字段;单配置上限按本次建表值回报
+        active: { maxConcurrent: active.limit, instanceLimit },
+        applied,
+        limits: SETTINGS_LIMITS,
+        file: settingsStore.file,
+        exists: loaded.exists === true,
+        corrupt: loaded.corrupt === true,
+      },
+    }
+  }
+
+  // 写设置:部分更新,校验是"越界即拒"而不是夹取。
+  // 落盘后通知调用方按新值换表;换表失败不影响这次写入(值已落盘,重启后生效)
+  async function handleSettingsWrite(req, res) {
+    const body = await readJsonBody(req)
+    if (body.error !== undefined) return fail(res, body.error)
+    const updated = await settingsStore.update(body.value ?? {})
+    if (!updated.ok) return fail(res, updated.error, 400)
+    let applied = maxConcurrent === updated.value.maxConcurrent && instanceLimit === updated.value.instanceLimit
+    let appliedError = null
+    if (!applied) {
+      if (typeof onSettingsChanged === 'function') {
+        const rebased = await onSettingsChanged(updated.value)
+        // 换表只认显式 applied:未装配执行面时它回 applied=false,新值要等下次装配才生效
+        if (rebased?.ok === true && rebased.applied !== false) applied = true
+        else appliedError = rebased?.error ?? { code: 'settings/rebuild', message: '并发上限换表失败, 新值已落盘, 重启宿主后生效' }
+      } else {
+        // 没有换表回调(纯路由装配):如实说明落盘已成功但运行期未换
+        appliedError = { code: 'settings/rebuild', message: '未装配换表回调, 新值已落盘, 重启宿主后生效' }
+      }
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      settings: updated.value,
+      saved: updated.saved,
+      defaults: { ...defaults },
+      active: applied ? { maxConcurrent: updated.value.maxConcurrent, instanceLimit: updated.value.instanceLimit } : { maxConcurrent, instanceLimit },
+      applied,
+      ...(appliedError === null ? {} : { appliedError }),
+      limits: SETTINGS_LIMITS,
+      file: updated.file,
+    })
+  }
+
+  // 清空运行历史:只摘终态记录(在跑与排队的不动),落盘日志保留
+  async function handleHistoryClear(req, res) {
+    const body = await readJsonBody(req)
+    if (body.error !== undefined) return fail(res, body.error)
+    const before = registry.list().length
+    const result = registry.clearHistory()
+    return sendJson(res, 200, { ok: true, cleared: result.cleared, kept: result.kept, before })
+  }
+
   async function handle(req, res) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const pathname = url.pathname.replace(/\/+$/u, '') || '/'
@@ -445,6 +669,16 @@ export function createRouter({
       if (method === 'POST') return handleConfigsWrite(req, res)
       return fail(res, { code: 'request/method', message: '不支持的方法' }, 405)
     }
+    // /configs/<id>:PATCH 改、DELETE 删、POST 复制(动作在路径里,不额外造动词段)
+    const configurationId = configurationIdOf(pathname)
+    if (configurationId !== null) {
+      if (configurationId === '') return fail(res, { code: 'request/path', message: '配置 id 不是合法的 URL 编码' })
+      if (method === 'PATCH' || method === 'PUT') return handleConfigUpdate(req, res, configurationId)
+      if (method === 'DELETE') return handleConfigDelete(res, configurationId)
+      if (method === 'POST') return handleConfigDuplicate(req, res, configurationId)
+      return fail(res, { code: 'request/method', message: '只能 PATCH / DELETE / POST(复制)' }, 405)
+    }
+    if (pathname.startsWith(`${ROUTES.configs}/`)) return fail(res, { code: 'request/path', message: '配置路径须为 /configs/<id>' })
     if (pathname === ROUTES.scan) {
       if (method === 'POST') return handleScan(req, res)
       return fail(res, { code: 'request/method', message: '扫描只接受 POST' }, 405)
@@ -454,9 +688,34 @@ export function createRouter({
       if (method === 'POST') return handleRuntimeRegister(req, res)
       return fail(res, { code: 'request/method', message: '不支持的方法' }, 405)
     }
+    if (pathname === ROUTES.settings) {
+      if (method === 'GET' || method === 'HEAD') {
+        const read = await handleSettings()
+        if (read.error !== undefined) return fail(res, read.error, read.status)
+        return sendJson(res, 200, read.value)
+      }
+      if (method === 'POST') return handleSettingsWrite(req, res)
+      return fail(res, { code: 'request/method', message: '不支持的方法' }, 405)
+    }
+    if (pathname === ROUTES.history) {
+      if (method === 'POST') return handleHistoryClear(req, res)
+      return fail(res, { code: 'request/method', message: '清空历史只接受 POST' }, 405)
+    }
     if (pathname === `${ROUTES.runtimes}/detect`) {
       if (method === 'GET' || method === 'POST') return handleRuntimeDetect(req, res, url)
       return fail(res, { code: 'request/method', message: '不支持的方法' }, 405)
+    }
+    if (pathname.startsWith(`${ROUTES.runtimes}/`)) {
+      if (method !== 'DELETE') return fail(res, { code: 'request/method', message: '注销只接受 DELETE' }, 405)
+      const segments = pathname.slice(ROUTES.runtimes.length + 1).split('/')
+      // 形状固定为 <kind>/<id>:id 可能带点号与短横,允许出现在最后一段的任意位置
+      if (segments.length !== 2 || segments[0] === '' || segments[1] === '') {
+        return fail(res, { code: 'request/path', message: '注销路径须为 /runtimes/<kind>/<id>' })
+      }
+      const kind = decodeSegment(segments[0])
+      const runtimeId = decodeSegment(segments[1])
+      if (kind === null || runtimeId === null) return fail(res, { code: 'request/path', message: '路径不是合法的 URL 编码' })
+      return handleRuntimeRemove(res, kind, runtimeId)
     }
 
     const matched = matchRunPath(pathname)

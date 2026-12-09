@@ -14,6 +14,8 @@ import { DEFAULT_BUILD_TIMEOUT_MS } from './config.mjs'
 import { observe, start, stop } from './runner.mjs'
 
 export const BUILD_LOG_PREFIX = '[build]'
+// 启动前任务的日志前缀:三种段(before / build / run)在同一个缓冲里靠前缀区分
+export const BEFORE_RUN_LOG_PREFIX = '[before]'
 const LINE_BREAK = /(\r\n|\n|\r)/u
 
 /**
@@ -21,7 +23,7 @@ const LINE_BREAK = /(\r\n|\n|\r)/u
  * 行中间的块原样续写;空行不产出前缀(否则日志被 [build] 填满,真正的输出反而被淹没)。
  * @returns 施加上前缀的函数
  */
-export function createBuildLogDecorator() {
+export function createBuildLogDecorator(prefix = BUILD_LOG_PREFIX) {
   let atLineStart = true
   return (text) => {
     const source = String(text ?? '')
@@ -37,7 +39,7 @@ export function createBuildLogDecorator() {
         continue
       }
       if (piece === '') continue
-      out += atLineStart ? `${BUILD_LOG_PREFIX} ${piece}` : piece
+      out += atLineStart ? `${prefix} ${piece}` : piece
       atLineStart = false
     }
     return out
@@ -130,19 +132,19 @@ export async function abortBuild(state, { graceMs, terminateTimeoutMs } = {}) {
  * @param result - runBuild 的返回
  * @param configId - 出错的配置 id
  */
-export function buildErrorOf(result, configId) {
+export function buildErrorOf(result, configId, label = '编译') {
   const reason = result.reason ?? 'exit'
   if (reason === 'spawn' || reason === 'stopped') {
-    return result.error ?? { code: `build/${reason}`, message: `配置 ${configId} 的编译被中止` }
+    return result.error ?? { code: `build/${reason}`, message: `配置 ${configId} 的${label}被中止` }
   }
   if (reason === 'timeout') {
     return {
       code: 'build/timeout',
-      message: `配置 ${configId} 的编译超过 ${result.timeoutMs}ms 未结束, 已中止`,
+      message: `配置 ${configId} 的${label}超过 ${result.timeoutMs}ms 未结束, 已中止`,
     }
   }
   const detail = result.signal === null || result.signal === undefined ? `退出码 ${result.exitCode}` : `被信号 ${result.signal} 终止`
-  return { code: 'build/failed', message: `配置 ${configId} 的编译失败: ${detail}` }
+  return { code: 'build/failed', message: `配置 ${configId} 的${label}失败: ${detail}` }
 }
 
 /**

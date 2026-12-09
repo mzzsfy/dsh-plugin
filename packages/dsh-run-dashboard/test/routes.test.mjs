@@ -1,6 +1,6 @@
 // routes 端到端:真实 HTTP 起服务,假 PTY 通道驱动,验证启动/列表/停止/日志增量/运行库。
 // SSE 已废弃(M3-TRANSPORT),断线补齐改由 GET /runs/:id/log?since=<byte> 承担。
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { createRegistry } from '../src/lib/registry.mjs'
 import { createRuntimePool } from '../src/lib/runtime.mjs'
 import { createRouter, SCAN_LIMIT_MAX, SCAN_LIMIT_MIN } from '../src/routes.mjs'
+import { SETTINGS_FILE_NAME } from '../src/lib/settings.mjs'
 import { withRouteGate } from '../src/route-gate.mjs'
 import { FakeWebServer, makeCtx, json } from './support/fake-host.mjs'
 
@@ -47,7 +48,7 @@ function fakeSubprocess() {
   }
 }
 
-async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions, platform = 'win32' } = {}) {
+async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions, platform = 'win32', settingsFile, defaults, maxConcurrent, instanceLimit, onSettingsChanged } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'rd-routes-'))
   t.after(() => rm(workspace, { recursive: true, force: true }))
   if (configs !== undefined) {
@@ -73,6 +74,13 @@ async function boot(t, { connection, configs, runtimeFile, runtimeEntries, regis
     dataDir: join(workspace, 'data'),
     platform,
     workspace,
+    // 设置文件缺省落在 <workspace>/data/settings.json,测试之间天然隔离;
+    // 需要给损坏文件夹具时由用例显式指定路径
+    ...(settingsFile === undefined ? {} : { settingsFile }),
+    ...(defaults === undefined ? {} : { defaults }),
+    ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
+    ...(instanceLimit === undefined ? {} : { instanceLimit }),
+    ...(onSettingsChanged === undefined ? {} : { onSettingsChanged }),
     configs: {
       load: async () => (await import('../src/lib/config.mjs')).loadConfigs(workspace, { platform }),
       save: async (document) => (await import('../src/lib/config.mjs')).saveConfigs(workspace, document, { platform }),
@@ -650,3 +658,267 @@ async function waitForState(port, path, state, timeoutMs = 2000) {
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
 }
+
+// ---- 设置:读写、范围校验、持久化、损坏容错、闸门 ----
+
+const DEFAULT_SETTINGS = { maxConcurrent: 8, instanceLimit: 1 }
+
+test('GET /settings:没有设置文件时给默认值与区间', async (t) => {
+  const { port } = await boot(t)
+  const response = await json(port, `${API}/settings`)
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  assert.deepEqual(response.body.settings, DEFAULT_SETTINGS)
+  assert.deepEqual(response.body.defaults, DEFAULT_SETTINGS)
+  assert.equal(response.body.exists, false)
+  assert.equal(response.body.corrupt, false)
+  assert.deepEqual(response.body.limits.maxConcurrent, { min: 1, max: 32, default: 8 })
+  assert.deepEqual(response.body.limits.instanceLimit, { min: 1, max: 16, default: 1 })
+  assert.match(response.body.file, /settings\.json$/u)
+})
+
+test('POST /settings:写入后读回一致,文件真落盘', async (t) => {
+  const { port } = await boot(t)
+  const written = await postJson(port, `${API}/settings`, { maxConcurrent: 12 })
+  assert.equal(written.status, 200, JSON.stringify(written.body))
+  assert.deepEqual(written.body.settings, { maxConcurrent: 12, instanceLimit: 1 })
+  assert.deepEqual(written.body.saved, ['maxConcurrent'])
+
+  const read = await json(port, `${API}/settings`)
+  assert.deepEqual(read.body.settings, { maxConcurrent: 12, instanceLimit: 1 })
+  assert.equal(read.body.exists, true)
+
+  // 实例上限是独立字段,部分更新不动 maxConcurrent
+  const second = await postJson(port, `${API}/settings`, { instanceLimit: 4 })
+  assert.equal(second.status, 200)
+  assert.deepEqual(second.body.settings, { maxConcurrent: 12, instanceLimit: 4 })
+})
+
+test('POST /settings:越界与类型错误回 400,错误指到字段,磁盘不动', async (t) => {
+  const { port } = await boot(t)
+  const cases = [
+    { maxConcurrent: 33 },
+    { maxConcurrent: 0 },
+    { maxConcurrent: 1.5 },
+    { maxConcurrent: '8' },
+    { instanceLimit: 17 },
+    { instanceLimit: -1 },
+  ]
+  for (const bad of cases) {
+    const response = await postJson(port, `${API}/settings`, bad)
+    assert.equal(response.status, 400, JSON.stringify(bad))
+    assert.equal(response.body.ok, false)
+    assert.equal(response.body.error.code, 'settings/range')
+    assert.equal(response.body.error.field, Object.keys(bad)[0])
+  }
+  const unknown = await postJson(port, `${API}/settings`, { maxConcurrents: 4 })
+  assert.equal(unknown.status, 400)
+  assert.equal(unknown.body.error.code, 'settings/unknown')
+
+  const read = await json(port, `${API}/settings`)
+  assert.equal(read.body.exists, false, '被拒的写入不得留下文件')
+})
+
+test('POST /settings:两端闭区间都能写进去', async (t) => {
+  const { port } = await boot(t)
+  assert.equal((await postJson(port, `${API}/settings`, { maxConcurrent: 1, instanceLimit: 1 })).status, 200)
+  const high = await postJson(port, `${API}/settings`, { maxConcurrent: 32, instanceLimit: 16 })
+  assert.equal(high.status, 200)
+  assert.deepEqual(high.body.settings, { maxConcurrent: 32, instanceLimit: 16 })
+})
+
+test('POST /settings:请求体不是 JSON 或不是对象时回 400', async (t) => {
+  const { port } = await boot(t)
+  const broken = await json(port, `${API}/settings`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{bad' })
+  assert.equal(broken.status, 400)
+  assert.equal(broken.body.error.code, 'request/json')
+
+  const array = await postJson(port, `${API}/settings`, [1, 2])
+  assert.equal(array.status, 400)
+  assert.equal(array.body.error.code, 'settings/body')
+})
+
+test('POST /settings:非 JSON content-type 与跨源由闸门拒绝', async (t) => {
+  const { port } = await boot(t)
+  const text = await json(port, `${API}/settings`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{"maxConcurrent":4}' })
+  assert.equal(text.status, 400)
+
+  const crossOrigin = await json(port, `${API}/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: 'http://evil.example', host: `127.0.0.1:${port}` },
+    body: '{"maxConcurrent":4}',
+  })
+  assert.equal(crossOrigin.status, 403)
+})
+
+test('GET/POST /settings:无 cookie 时由宿主闸门 401,业务不执行', async (t) => {
+  const { port } = await boot(t, { connection: { requestRejection: () => 401 } })
+  const read = await json(port, `${API}/settings`)
+  assert.equal(read.status, 401)
+  assert.equal(read.body, 'unauthorized')
+  const write = await postJson(port, `${API}/settings`, { maxConcurrent: 4 })
+  assert.equal(write.status, 401)
+})
+
+test('GET /settings:闸门 403 同样拦下读', async (t) => {
+  const { port } = await boot(t, { connection: { requestRejection: () => 403 } })
+  assert.equal((await json(port, `${API}/settings`)).status, 403)
+})
+
+test('GET /settings:设置文件损坏时给默认值并标记 corrupt,原文另存', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'rd-settings-boot-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const settingsFile = join(workspace, SETTINGS_FILE_NAME)
+  await writeFile(settingsFile, '{ "maxConcurrent": ', 'utf8')
+  const { port } = await boot(t, { settingsFile })
+  const read = await json(port, `${API}/settings`)
+  assert.equal(read.status, 200)
+  assert.deepEqual(read.body.settings, DEFAULT_SETTINGS)
+  assert.equal(read.body.corrupt, true)
+  assert.equal(read.body.exists, true)
+  assert.equal(await readFile(`${settingsFile}.corrupt`, 'utf8'), '{ "maxConcurrent": ')
+})
+
+test('POST /settings:损坏文件不挡写入,写后 corrupt 消失', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'rd-settings-boot-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const settingsFile = join(workspace, SETTINGS_FILE_NAME)
+  await writeFile(settingsFile, 'not json at all', 'utf8')
+  const { port } = await boot(t, { settingsFile })
+  const written = await postJson(port, `${API}/settings`, { instanceLimit: 2 })
+  assert.equal(written.status, 200, JSON.stringify(written.body))
+  const read = await json(port, `${API}/settings`)
+  assert.equal(read.body.corrupt, false)
+  assert.deepEqual(read.body.settings, { maxConcurrent: 8, instanceLimit: 2 })
+})
+
+test('GET /settings:active 以注册表当下闸门为准,未接换表回调时 applied 如实为假', async (t) => {
+  // 生效值由注册表真实闸门决定;未注入 onSettingsChanged 时写入只落盘,applied 必须为假
+  const { port } = await boot(t, { registryOptions: { maxConcurrent: 3, instanceLimit: 2 }, maxConcurrent: 3, instanceLimit: 2 })
+  const before = await json(port, `${API}/settings`)
+  assert.deepEqual(before.body.active, { maxConcurrent: 3, instanceLimit: 2 })
+  assert.equal(before.body.applied, false, '注册表上限与默认值不同:尚未生效')
+
+  const aligned = await postJson(port, `${API}/settings`, { maxConcurrent: 3, instanceLimit: 2 })
+  assert.equal(aligned.status, 200)
+  assert.equal((await json(port, `${API}/settings`)).body.applied, true)
+
+  // 再改成别的值:没有换表回调,落盘成功但运行期仍按旧闸门,applied 如实为假
+  const changed = await postJson(port, `${API}/settings`, { maxConcurrent: 9 })
+  assert.equal(changed.status, 200)
+  assert.equal(changed.body.applied, false)
+  assert.deepEqual(changed.body.active, { maxConcurrent: 3, instanceLimit: 2 })
+  assert.equal(changed.body.appliedError.code, 'settings/rebuild')
+})
+
+test('POST /settings:注入换表回调时当场生效并回报 applied', async (t) => {
+  // 用真实的单例路由器探针替换:回调被调用一次,回报 ok 后 applied 转真
+  const calls = []
+  const { port } = await boot(t, {
+    onSettingsChanged: async (settings) => {
+      calls.push(settings)
+      return { ok: true }
+    },
+  })
+  const changed = await postJson(port, `${API}/settings`, { maxConcurrent: 3 })
+  assert.equal(changed.status, 200)
+  assert.equal(changed.body.applied, true)
+  assert.deepEqual(calls, [{ maxConcurrent: 3, instanceLimit: 1 }])
+})
+
+test('POST /settings:换表回调报错时 applied 为假并带回原因', async (t) => {
+  const { port } = await boot(t, {
+    onSettingsChanged: async () => ({ ok: false, error: { code: 'settings/rebuild', message: '换表失败' } }),
+  })
+  const changed = await postJson(port, `${API}/settings`, { maxConcurrent: 3 })
+  assert.equal(changed.status, 200, '落盘成功就不该报写失败')
+  assert.equal(changed.body.applied, false)
+  assert.equal(changed.body.appliedError.code, 'settings/rebuild')
+})
+
+test('GET /settings:defaults 反映调用方给的默认值', async (t) => {
+  const { port } = await boot(t, { defaults: { maxConcurrent: 16, instanceLimit: 3 } })
+  const response = await json(port, `${API}/settings`)
+  assert.deepEqual(response.body.defaults, { maxConcurrent: 16, instanceLimit: 3 })
+  assert.deepEqual(response.body.settings, { maxConcurrent: 16, instanceLimit: 3 })
+})
+
+test('POST /settings:不支持的方法回 405(写方法先过 JSON 闸门)', async (t) => {
+  const { port } = await boot(t)
+  // DELETE 属于写方法,薄闸门先查 content-type;带 JSON 头才走到路由分发
+  const response = await json(port, `${API}/settings`, { method: 'DELETE', headers: { 'content-type': 'application/json' } })
+  assert.equal(response.status, 405)
+  assert.equal(response.body.error.code, 'request/method')
+  // 不带 JSON 头的 DELETE 被闸门挡在业务面之前
+  assert.equal((await json(port, `${API}/settings`, { method: 'DELETE' })).status, 400)
+})
+
+// ---- 清空运行历史 ----
+
+test('POST /runs/history:只清终态记录,在跑的不动,落盘日志保留', async (t) => {
+  const { port, subprocess } = await boot(t, { configs: CONFIGS })
+  const first = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  const firstId = first.body.run.id
+  // 让第一条跑完成为终态,再起第二条仍在跑
+  await waitFor(() => subprocess.handles[0])
+  subprocess.handles[0].settle({ exitCode: 0, signal: null })
+  await waitForState(port, `${API}/runs/${encodeURIComponent(firstId)}`, 'stopped')
+  const second = await postJson(port, `${API}/runs`, { configId: 'srv' })
+  assert.equal(second.body.run.state, 'running')
+
+  const cleared = await postJson(port, `${API}/runs/history`, {})
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body))
+  assert.deepEqual(cleared.body.cleared, [firstId])
+  assert.equal(cleared.body.before, 2)
+
+  const list = await json(port, `${API}/runs`)
+  assert.deepEqual(list.body.runs.map((run) => run.id), [second.body.run.id])
+  assert.equal((await json(port, `${API}/runs/${encodeURIComponent(firstId)}`)).status, 404)
+})
+
+test('POST /runs/history:GET 不接受;无 cookie 时闸门 401', async (t) => {
+  const { port } = await boot(t)
+  assert.equal((await json(port, `${API}/runs/history`)).status, 405)
+  const rejected = await boot(t, { connection: { requestRejection: () => 401 } })
+  assert.equal((await postJson(rejected.port, `${API}/runs/history`, {})).status, 401)
+})
+
+// ---- 运行库删除(设置页"可增删"里的删) ----
+
+test('DELETE /runtimes/:kind/:id:删掉已登记条目,再删回 404', async (t) => {
+  const runtimeEntries = {
+    node: [
+      { id: 'node22', label: 'node 22', path: 'C:/nodejs/node.exe', version: '22.0.0' },
+      { id: 'node18', label: 'node 18', path: 'C:/node18/node.exe', version: '18.0.0' },
+    ],
+    java: [],
+  }
+  const { port } = await boot(t, { runtimeEntries })
+  // DELETE 是写方法:闸门要求 JSON content-type,与 POST 同一条跨源防线
+  const removed = await json(port, `${API}/runtimes/node/node22`, { method: 'DELETE', headers: { 'content-type': 'application/json' } })
+  assert.equal(removed.status, 200, JSON.stringify(removed.body))
+  assert.equal(removed.body.kind, 'node')
+  assert.deepEqual(removed.body.pool.node.map((entry) => entry.id), ['node18'])
+
+  const again = await json(port, `${API}/runtimes/node/node22`, { method: 'DELETE', headers: { 'content-type': 'application/json' } })
+  assert.equal(again.status, 404)
+  assert.equal(again.body.error.code, 'runtime/not-found')
+
+  const listed = await json(port, `${API}/runtimes`)
+  assert.deepEqual(listed.body.pool.node.map((entry) => entry.id), ['node18'])
+})
+
+test('DELETE /runtimes/:kind/:id:GET 不被接受,路径形状不对回 400', async (t) => {
+  const { port } = await boot(t, { runtimeEntries: { node: [] } })
+  const jsonDelete = { method: 'DELETE', headers: { 'content-type': 'application/json' } }
+  assert.equal((await json(port, `${API}/runtimes/node/node22`)).status, 405)
+  assert.equal((await json(port, `${API}/runtimes/node/node22`, { method: 'DELETE' })).status, 400, '写方法必须先过 JSON 闸门')
+  assert.equal((await json(port, `${API}/runtimes/node`, jsonDelete)).status, 400)
+  assert.equal((await json(port, `${API}/runtimes/node/x/y`, jsonDelete)).status, 400)
+})
+
+test('DELETE /runtimes/:kind/:id:无 cookie 时闸门 401', async (t) => {
+  const { port } = await boot(t, { connection: { requestRejection: () => 401 }, runtimeEntries: { node: [] } })
+  const response = await json(port, `${API}/runtimes/node/node22`, { method: 'DELETE' })
+  assert.equal(response.status, 401)
+})

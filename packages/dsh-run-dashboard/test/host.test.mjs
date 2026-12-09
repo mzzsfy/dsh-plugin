@@ -1,9 +1,12 @@
 // host 半区行为:能力探测四态、干净禁用、健康路由过宿主闸门、卸载注销路由。
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import * as plugin from '../src/index.js'
+import { SETTINGS_FILE_NAME } from '../src/lib/settings.mjs'
 import { FakeWebServer, makeCtx, json } from './support/fake-host.mjs'
 
 const spawnTerminal = async () => ({})
@@ -142,3 +145,107 @@ function captureWarn(t, sink) {
   console.warn = (...args) => { sink.push(args.map(String).join(' ')) }
   return () => { console.warn = original }
 }
+
+// 起一个真插件实例,执行面按需装配:首次访问 /settings 或 /runs 就会建注册表
+async function bootWithSettings(t, { settingsText, options = {} } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'rd-host-settings-'))
+  const home = await mkdtemp(join(tmpdir(), 'rd-host-home-'))
+  if (settingsText !== undefined) {
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, SETTINGS_FILE_NAME), settingsText, 'utf8')
+  }
+  const harness = await boot(null, { services: SUBPROCESS_READY })
+  // boot 的 apply 不带插件 options,这里直接调 plugin.apply 才能把 dataDir 注进去
+  plugin.apply(harness.ctx, { dataDir: dir, runtimeFile: join(home, 'runtimes.json'), ...options })
+  // 防漏断言:dataDir 必须落在临时目录,插件若漏用 options 就会写进生产 ~/.dsh
+  const health = await json(harness.port, `${API_PREFIX}/health`)
+  if (health.body.dataDir !== dir) throw new Error(`dataDir 未生效, 落到 ${health.body.dataDir}, 拒绝在生产目录跑测试`)
+  // 清理按注册顺序执行:先关宿主再删目录,反了就是"目录没了宿主还在"
+  t.after(async () => {
+    harness.ctx.disposeAll()
+    await harness.webServer.close()
+    await rm(dir, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true })
+  })
+  return { port: harness.port, dataDir: dir, home }
+}
+
+test('设置: 宿主装配注册表时读 settings.json 的并发上限', async (t) => {
+  const { port, dataDir } = await bootWithSettings(t, { settingsText: JSON.stringify({ version: 1, maxConcurrent: 5, instanceLimit: 3 }) })
+  // 先触发执行面装配(读取在装配前完成)
+  const runs = await json(port, `${API_PREFIX}/runs`)
+  // 隔离断言:dataDir 必须还是临时目录,漏传 options 会落到生产 ~/.dsh
+  const health = await json(port, `${API_PREFIX}/health`)
+  assert.equal(health.body.dataDir, dataDir)
+  assert.equal(runs.body.concurrency.limit, 5)
+  const settings = await json(port, `${API_PREFIX}/settings`)
+  assert.deepEqual(settings.body.settings, { maxConcurrent: 5, instanceLimit: 3 })
+  assert.deepEqual(settings.body.active, { maxConcurrent: 5, instanceLimit: 3 })
+  assert.equal(settings.body.applied, true)
+})
+
+test('设置: 没有 settings.json 时按默认值装配,options 覆盖默认', async (t) => {
+  const fallback = await bootWithSettings(t)
+  const first = await json(fallback.port, `${API_PREFIX}/settings`)
+  assert.deepEqual(first.body.settings, { maxConcurrent: 8, instanceLimit: 1 })
+
+  const overridden = await bootWithSettings(t, { options: { maxConcurrent: 11, instanceLimit: 2 } })
+  const second = await json(overridden.port, `${API_PREFIX}/settings`)
+  assert.deepEqual(second.body.settings, { maxConcurrent: 11, instanceLimit: 2 })
+  const runs = await json(overridden.port, `${API_PREFIX}/runs`)
+  assert.equal(runs.body.concurrency.limit, 11)
+})
+
+test('设置: 写设置落盘到数据目录,文件内容可被下次装配读到', async (t) => {
+  const { port, dataDir } = await bootWithSettings(t)
+  const written = await json(port, `${API_PREFIX}/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ maxConcurrent: 6 }),
+  })
+  assert.equal(written.status, 200, JSON.stringify(written.body))
+  const document = JSON.parse(await readFile(join(dataDir, SETTINGS_FILE_NAME), 'utf8'))
+  assert.equal(document.maxConcurrent, 6)
+  assert.equal(document.instanceLimit, 1)
+  // 运行期当场换表:落盘值与生效值一致
+  assert.equal(written.body.applied, true)
+})
+
+test('设置: 执行面未装配时健康路由也按磁盘设置回报上限', async (t) => {
+  // 只访问 /health 不建注册表:上限仍必须与装配后闸门拿到的一致,不能是硬编码默认值
+  const { port } = await bootWithSettings(t, { settingsText: JSON.stringify({ maxConcurrent: 5, instanceLimit: 2 }) })
+  const health = await json(port, `${API_PREFIX}/health`)
+  assert.equal(health.body.concurrency.limit, 5)
+  assert.equal(health.body.concurrency.running, 0)
+  // 访问健康面不得建执行面:runs 仍为空且没有实例
+  assert.deepEqual(health.body.runs, [])
+})
+
+test('设置: 写并发上限当场换表,上限立刻生效且不需要重启', async (t) => {
+  const { port } = await bootWithSettings(t)
+  const before = await json(port, `${API_PREFIX}/settings`)
+  assert.equal(before.body.active.maxConcurrent, 8)
+  // 装配执行面(建表用的是 8)
+  await json(port, `${API_PREFIX}/runs`)
+  const written = await json(port, `${API_PREFIX}/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ maxConcurrent: 3 }),
+  })
+  assert.equal(written.status, 200, JSON.stringify(written.body))
+  assert.equal(written.body.applied, true, JSON.stringify(written.body))
+  const after = await json(port, `${API_PREFIX}/settings`)
+  assert.equal(after.body.active.maxConcurrent, 3)
+  const runs = await json(port, `${API_PREFIX}/runs`)
+  assert.equal(runs.body.concurrency.limit, 3, '新闸门已接管')
+})
+
+test('设置: 损坏文件不让装配失败,按默认值起', async (t) => {
+  const { port } = await bootWithSettings(t, { settingsText: '{"maxConcurrent":' })
+  const settings = await json(port, `${API_PREFIX}/settings`)
+  assert.equal(settings.status, 200)
+  assert.equal(settings.body.corrupt, true)
+  assert.deepEqual(settings.body.settings, { maxConcurrent: 8, instanceLimit: 1 })
+  const runs = await json(port, `${API_PREFIX}/runs`)
+  assert.equal(runs.body.concurrency.limit, 8)
+})

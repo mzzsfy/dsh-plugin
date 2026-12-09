@@ -13,11 +13,17 @@ export const POSIX_STOP_SIGNALS = Object.freeze(['SIGINT', 'SIGTERM', 'SIGKILL']
 export const DEFAULT_STOP_SIGNAL = 'SIGINT'
 export const DEFAULT_BUILD_TIMEOUT_MS = 600000
 export const DEFAULT_IS_SERVICE = true
+// 启动前任务缺省超时:比 build 短一个量级,前置任务不该独占一次启动
+export const DEFAULT_BEFORE_RUN_TIMEOUT_MS = 120000
+export const DEFAULT_INSTANCE_LIMIT = 1
 
 const CONFIG_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/u
 // 运行库 id 由设置面维护,配置只引用名字
 const RUNTIME_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u
+// 配置分组标签(UI 按它分组折叠):字母数字下划线与短横,长度受 UI 列宽约束
+const CONFIG_GROUP = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/u
+const CONFIG_TYPE = /^[A-Za-z][A-Za-z0-9-]{0,31}$/u
 
 // 校验器会在一次请求里被反复调用(每条配置一次、整份文档再一次),所以用 test 之前必须
 // 保证正则不带 g/y:两个标志位会把 lastIndex 留在正则对象上,第二次调用就从残留位置往后找
@@ -153,6 +159,44 @@ function validateBuild(build, path, errors) {
     const valid = Array.isArray(build.outputs) && build.outputs.every((item) => typeof item === 'string' && item.trim() !== '')
     if (!valid) errors.push({ path: `${path}.outputs`, code: 'config/type', message: 'build.outputs 必须是非空字符串数组' })
   }
+  if (build.continueOnError !== undefined && typeof build.continueOnError !== 'boolean') {
+    errors.push({ path: `${path}.continueOnError`, code: 'config/type', message: 'build.continueOnError 必须是布尔值' })
+  }
+}
+
+// 启动前任务(IDEA Before launch tasks):命令形态与 build 相同,按数组顺序串行执行。
+// 与 build 的关键差别只有一条:continueOnError 为真时失败不阻断启动。
+// outputs 对前置任务没有意义,不接受;name 是可选的展示标签。其余字段与 build 共用同一套校验器。
+const BEFORE_RUN_KEYS = Object.freeze(['command', 'args', 'shellCommand', 'cwd', 'timeoutMs', 'continueOnError', 'name'])
+
+function validateBeforeRun(tasks, path, errors) {
+  if (!Array.isArray(tasks)) {
+    errors.push({ path, code: 'config/type', message: 'beforeRun 必须是数组' })
+    return
+  }
+  for (const [index, task] of tasks.entries()) {
+    const at = `${path}[${index}]`
+    if (!isPlainObject(task)) {
+      errors.push({ path: at, code: 'config/type', message: '启动前任务必须是对象' })
+      continue
+    }
+    for (const key of Object.keys(task)) {
+      if (!BEFORE_RUN_KEYS.includes(key)) {
+        errors.push({ path: `${at}.${key}`, code: 'config/type', message: `启动前任务不接受字段 ${key}, 只允许 ${BEFORE_RUN_KEYS.join(' / ')}` })
+      }
+    }
+    if (task.name !== undefined && (typeof task.name !== 'string' || task.name.trim() === '')) {
+      errors.push({ path: `${at}.name`, code: 'config/type', message: '启动前任务 name 必须是非空字符串' })
+    }
+    validateBuild({
+      command: task.command,
+      args: task.args,
+      shellCommand: task.shellCommand,
+      cwd: task.cwd,
+      timeoutMs: task.timeoutMs,
+      continueOnError: task.continueOnError,
+    }, at, errors)
+  }
 }
 
 export function validateConfiguration(entry, { platform = process.platform, index = 0 } = {}) {
@@ -169,6 +213,16 @@ export function validateConfiguration(entry, { platform = process.platform, inde
   }
   if (entry.cwd !== undefined && typeof entry.cwd !== 'string') {
     errors.push({ path: `${path}.cwd`, code: 'config/type', message: 'cwd 必须是字符串' })
+  }
+  if (entry.group !== undefined && (typeof entry.group !== 'string' || !CONFIG_GROUP.test(entry.group))) {
+    errors.push({ path: `${path}.group`, code: 'config/type', message: 'group 必须匹配 [A-Za-z0-9][A-Za-z0-9._-]{0,31}' })
+  }
+  if (entry.type !== undefined && (typeof entry.type !== 'string' || !CONFIG_TYPE.test(entry.type))) {
+    errors.push({ path: `${path}.type`, code: 'config/type', message: 'type 必须匹配 [A-Za-z][A-Za-z0-9-]{0,31}' })
+  }
+  if (entry.instanceLimit !== undefined) {
+    const valid = Number.isInteger(entry.instanceLimit) && entry.instanceLimit > 0
+    if (!valid) errors.push({ path: `${path}.instanceLimit`, code: 'config/type', message: 'instanceLimit 必须是正整数' })
   }
   if (entry.env !== undefined) {
     const valid = isPlainObject(entry.env)
@@ -206,6 +260,7 @@ export function validateConfiguration(entry, { platform = process.platform, inde
     }
   }
   if (entry.build !== undefined && entry.build !== null) validateBuild(entry.build, `${path}.build`, errors)
+  if (entry.beforeRun !== undefined && entry.beforeRun !== null) validateBeforeRun(entry.beforeRun, `${path}.beforeRun`, errors)
   validateRun(entry.run, `${path}.run`, errors)
 
   if (errors.length > 0) return failure(errors[0])
@@ -215,7 +270,9 @@ export function validateConfiguration(entry, { platform = process.platform, inde
     name: entry.name ?? entry.id,
     stopSignal: entry.stopSignal ?? DEFAULT_STOP_SIGNAL,
     isService: entry.isService ?? DEFAULT_IS_SERVICE,
+    instanceLimit: entry.instanceLimit ?? DEFAULT_INSTANCE_LIMIT,
     build: entry.build == null ? null : normalizeBuild(entry.build),
+    beforeRun: (entry.beforeRun ?? []).map((task) => normalizeBeforeRun(task)),
     env: Object.fromEntries(Object.entries(entry.env ?? {}).map(([key, value]) => [key, String(value)])),
   }
   return { ok: true, value: normalized }
@@ -227,6 +284,16 @@ function normalizeBuild(build) {
     ...build,
     timeoutMs: build.timeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS,
     outputs: [...(build.outputs ?? [])],
+  }
+}
+
+// 前置任务默认值:超时更短,失败默认阻断(与 IDEA 的"必须成功"一致)
+function normalizeBeforeRun(task) {
+  return {
+    ...task,
+    args: task.args === undefined ? undefined : [...task.args],
+    timeoutMs: task.timeoutMs ?? DEFAULT_BEFORE_RUN_TIMEOUT_MS,
+    continueOnError: task.continueOnError === true,
   }
 }
 

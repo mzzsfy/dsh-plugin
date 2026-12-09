@@ -92,6 +92,21 @@ export function createConcurrencyGate({
     instanceLimit: defaultInstanceLimit,
     acquire,
     release,
+    /**
+     * 接管一个已占名额的实例(注册表迁移用):登记持有者但不启动、不放行。
+     * 名额已满时返回 false,调用方据此放弃接管——宁可拒绝迁移,也不能让两个实例同时占同一份名额。
+     * phase 只有 'starting'(占着全局槽)与 'queued'(只占单配置名额)两种,与 acquire 同一口径。
+     */
+    inherit(id, { configId, limit, phase = 'starting' } = {}) {
+      if (closed) return false
+      if (holders.has(id)) return false
+      const configLimit = positiveIntegerOr(limit, defaultInstanceLimit)
+      if (configUsed(configId) >= configLimit) return false
+      if (phase === 'starting' && globalUsed() >= globalLimit) return false
+      holders.set(id, { id, configId, limit: configLimit, phase })
+      if (phase !== 'starting') queue.push(id)
+      return true
+    },
     // 关闭:清空队列,不再放行;已在跑的由调用方自己收尾
     close() {
       closed = true

@@ -1,0 +1,244 @@
+// 设置页 UI 模块(独立文件)的契约与纯逻辑测试:
+//   1. 纯逻辑:范围夹取、探测分组、已登记过滤、历史摘要、REST 客户端(含写方法补 JSON 头);
+//   2. 样式契约:每个样式注入点都带 data-plugin 标记;无裸 hex / var() fallback;
+//   3. 开关契约:多选勾选用 track+thumb 结构,原生 checkbox 视觉隐藏(规约硬性要求);
+//   4. 组件渲染:入口按钮与面板在最小 React 替身下可渲染,不抛 ReferenceError。
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import {
+  clampField,
+  createSettingsApi,
+  ensureSettingsStyle,
+  filterUnregistered,
+  groupDetected,
+  SETTINGS_CSS,
+  SETTINGS_MODULE_ID,
+  SETTINGS_STYLE_ID,
+  SETTINGS_TABS,
+  SettingsEntryButton,
+  SettingsPanel,
+  summarizeRuns,
+} from '../src/client-settings.js'
+
+const SOURCE = readFileSync(new URL('../src/client-settings.js', import.meta.url), 'utf8')
+
+test('样式注入:节点带 data-plugin 且与模块 id 同值,按 id 幂等复用', () => {
+  const head = []
+  // 替身:setAttribute 写进实例上的 attrs 对象。清空标记时按真实 DOM 的口径
+  // 用 delete 删键,而不是给 attrs 换一个新对象——换对象会让节点自己的
+  // 闭包仍指向旧的那个,测出来的"补不回来"其实是替身自己的问题
+  const makeStyle = (initial = {}) => ({
+    id: '',
+    textContent: '',
+    attrs: { ...initial },
+    setAttribute(key, value) { this.attrs[key] = value },
+    getAttribute(key) { return this.attrs[key] },
+  })
+  const doc = {
+    head: { appendChild: (node) => head.push(node) },
+    getElementById: (id) => head.find((node) => node.id === id) ?? null,
+    createElement: () => makeStyle(),
+  }
+  ensureSettingsStyle(doc)
+  assert.equal(head.length, 1)
+  assert.equal(head[0].id, SETTINGS_STYLE_ID)
+  assert.equal(head[0].attrs['data-plugin'], SETTINGS_MODULE_ID)
+  assert.equal(head[0].textContent, SETTINGS_CSS)
+  // 再调一次不新增节点,且补回标记(防旧代残留)
+  delete head[0].attrs['data-plugin']
+  ensureSettingsStyle(doc)
+  assert.equal(head.length, 1)
+  assert.equal(head[0].attrs['data-plugin'], SETTINGS_MODULE_ID)
+  // 旧代节点的样式正文过期时整段刷新,标记仍在
+  head[0].textContent = 'old'
+  ensureSettingsStyle(doc)
+  assert.equal(head[0].textContent, SETTINGS_CSS)
+  assert.equal(head[0].attrs['data-plugin'], SETTINGS_MODULE_ID)
+})
+
+test('样式注入点与 data-plugin 标记计数相等(契约守卫)', () => {
+  // 只有一处 createElement('style') 注入点
+  assert.equal((SOURCE.match(/createElement\('style'\)/gu) ?? []).length, 1)
+  assert.equal((SOURCE.match(/setAttribute\('data-plugin', SETTINGS_MODULE_ID\)/gu) ?? []).length, 2, '复用与新建两条路径都要补标记')
+})
+
+test('样式只引用宿主语义别名,无裸 hex 与 var() fallback', () => {
+  assert.doesNotMatch(SETTINGS_CSS, /#[0-9a-fA-F]{3,8}\b/u, '禁止裸 hex')
+  assert.doesNotMatch(SETTINGS_CSS, /rgb\(|rgba\(/u, '禁止裸 rgb')
+  assert.doesNotMatch(SETTINGS_CSS, /var\(--[\w-]+,\s*[^)]+\)/u, 'var() 里禁止字面色值 fallback')
+  assert.match(SETTINGS_CSS, /--dsw-alias-brand-primary/u)
+})
+
+test('开关契约:多选勾选用 track + thumb,原生 checkbox 视觉隐藏', () => {
+  assert.match(SETTINGS_CSS, /\.rd-set__switch__track/u)
+  assert.match(SETTINGS_CSS, /\.rd-set__switch__thumb/u)
+  assert.match(SETTINGS_CSS, /input\[type="checkbox"\]\s*\{[^}]*clip-path/u)
+  assert.match(SETTINGS_CSS, /input\[type="checkbox"\]:checked \+ \.rd-set__switch__track/u)
+  assert.match(SETTINGS_CSS, /input\[type="checkbox"\]:focus-visible \+ \.rd-set__switch__track/u)
+  assert.match(SETTINGS_CSS, /input\[type="checkbox"\]:disabled \+ \.rd-set__switch__track/u)
+})
+
+test('面板不是模态:aria-modal=false,无遮罩类', () => {
+  // 用渲染出来的投影属性断言,而不是匹配源码字面量:源码里的引号风格与换行不该决定这条契约
+  const tree = SettingsPanel({ React: fakeReact().React, api: null, onClose: () => {} })
+  assert.equal(tree.props['aria-modal'], 'false')
+  assert.equal(tree.props.role, 'dialog')
+  assert.doesNotMatch(SETTINGS_CSS, /backdrop|overlay-scrim/u)
+  assert.match(SETTINGS_CSS, /\.rd-set__panel\{position:fixed;top:0;right:0;bottom:0/u)
+})
+
+test('clampField:按服务端上下限夹取,非法输入给 null', () => {
+  const limit = { min: 1, max: 32, default: 8 }
+  assert.equal(clampField('8', limit), 8)
+  assert.equal(clampField('64', limit), 32)
+  assert.equal(clampField('0', limit), 1)
+  assert.equal(clampField('-3', limit), 1)
+  assert.equal(clampField('abc', limit), null)
+  assert.equal(clampField('', limit), null)
+  assert.equal(clampField(undefined, limit), null)
+})
+
+test('groupDetected:四类分组,只保留有结果的类型,id 与宿主命名口径一致', () => {
+  const groups = groupDetected({
+    node: [{ path: 'C:/n/node.exe', version: '22.1.0' }],
+    java: [],
+    python: [{ path: 'C:/p/python.exe', version: '3.12.4' }],
+  })
+  assert.deepEqual(groups.map((group) => group.kind), ['node', 'python'])
+  assert.equal(groups[0].entries[0].id, 'node22')
+  assert.equal(groups[1].entries[0].id, 'python3')
+  assert.deepEqual(groupDetected(undefined), [])
+})
+
+test('filterUnregistered:已登记路径不再出现在探测结果里', () => {
+  const groups = groupDetected({ node: [{ path: 'C:/a/node.exe', version: '20.0.0' }, { path: 'C:/b/node.exe', version: '22.0.0' }] })
+  const filtered = filterUnregistered(groups, { node: [{ id: 'node20', path: 'c:/A/NODE.EXE' }] })
+  assert.equal(filtered.length, 1)
+  assert.deepEqual(filtered[0].entries.map((entry) => entry.path), ['C:/b/node.exe'])
+  // 全被过滤掉时不留下空分组
+  assert.deepEqual(filterUnregistered(groups, { node: [{ path: 'C:/a/node.exe' }, { path: 'C:/b/node.exe' }] }), [])
+})
+
+test('summarizeRuns:按终态划分在跑与已结束', () => {
+  const runs = [{ state: 'running' }, { state: 'queued' }, { state: 'stopped' }, { state: 'failed' }, { state: 'build_failed' }]
+  assert.deepEqual(summarizeRuns(runs), { total: 5, terminal: 3, live: 2 })
+  assert.deepEqual(summarizeRuns(null), { total: 0, terminal: 0, live: 0 })
+})
+
+test('createSettingsApi:读走 GET,写补 JSON content-type 与 same-origin', async () => {
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init })
+    return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) }
+  }
+  const api = createSettingsApi({ base: '/api/run-dashboard', fetchImpl })
+  await api.readSettings()
+  await api.writeSettings({ maxConcurrent: 4 })
+  await api.clearHistory()
+  await api.removeRuntime('node', 'node22')
+
+  assert.equal(calls[0].url, '/api/run-dashboard/settings')
+  assert.equal(calls[0].init.method, undefined, '读请求不带 method')
+  assert.equal(calls[0].init.credentials, 'same-origin')
+
+  assert.equal(calls[1].init.method, 'POST')
+  assert.equal(calls[1].init.headers['content-type'], 'application/json')
+  assert.deepEqual(JSON.parse(calls[1].init.body), { maxConcurrent: 4 })
+
+  assert.equal(calls[2].url, '/api/run-dashboard/runs/history')
+  assert.equal(calls[2].init.method, 'POST')
+
+  // DELETE 也是写方法:不带 JSON 头会被宿主闸门 400
+  assert.equal(calls[3].init.method, 'DELETE')
+  assert.equal(calls[3].init.headers['content-type'], 'application/json')
+  assert.equal(calls[3].url, '/api/run-dashboard/runtimes/node/node22')
+})
+
+test('createSettingsApi:错误收敛成带 code 与 status 的异常', async () => {
+  const fetchImpl = async () => ({
+    ok: false,
+    status: 400,
+    text: async () => JSON.stringify({ ok: false, error: { code: 'settings/range', message: '越界' } }),
+  })
+  const api = createSettingsApi({ base: '/x', fetchImpl })
+  await assert.rejects(api.writeSettings({ maxConcurrent: 99 }), (error) => {
+    assert.equal(error.status, 400)
+    assert.equal(error.code, 'settings/range')
+    assert.equal(error.message, '越界')
+    return true
+  })
+})
+
+// 最小 React 替身:hook 用简单状态机,足以验证组件渲染路径不抛错
+function fakeReact() {
+  const slots = []
+  let index = 0
+  const api = {
+    useState(initial) {
+      const id = index++
+      if (slots[id] === undefined) slots[id] = { value: typeof initial === 'function' ? initial() : initial }
+      return [slots[id].value, (next) => {
+        slots[id].value = typeof next === 'function' ? next(slots[id].value) : next
+      }]
+    },
+    useCallback: (fn) => fn,
+    useEffect: (fn) => { void fn },
+    Fragment: 'Fragment',
+  }
+  api.createElement = (type, props, ...children) => ({ type, props, children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false) })
+  return { React: api, reset: () => { index = 0 } }
+}
+
+// 深度渲染:数组/对象直接走 createElement 记录
+const textOf = (node) => {
+  if (node === null || node === undefined) return ''
+  if (typeof node === 'string') return node
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return (node.children ?? []).map(textOf).join('')
+}
+
+test('SettingsEntryButton:渲染设置入口并在点击时回调', () => {
+  const { React } = fakeReact()
+  let opened = 0
+  const node = SettingsEntryButton({ React, onOpen: () => { opened += 1 } })
+  assert.equal(node.type, 'button')
+  assert.equal(node.props['aria-haspopup'], 'dialog')
+  assert.match(textOf(node), /设置/u)
+  node.props.onClick()
+  assert.equal(opened, 1)
+})
+
+test('SettingsPanel:首渲染不抛错,三个分区与关闭按钮都在', () => {
+  const { React } = fakeReact()
+  const api = {
+    readSettings: async () => ({
+      settings: { maxConcurrent: 8, instanceLimit: 1 },
+      defaults: { maxConcurrent: 8, instanceLimit: 1 },
+      active: { maxConcurrent: 8, instanceLimit: 1 },
+      applied: true,
+      limits: { maxConcurrent: { min: 1, max: 32, default: 8 }, instanceLimit: { min: 1, max: 16, default: 1 } },
+      file: '/data/settings.json',
+    }),
+    readRuntimes: async () => ({ pool: { node: [{ id: 'node22', label: 'node 22', path: 'C:/n/node.exe', version: '22.0.0' }] } }),
+  }
+  let closed = 0
+  const node = SettingsPanel({ React, api, onClose: () => { closed += 1 } })
+  assert.equal(node.type, 'aside')
+  assert.equal(node.props['aria-modal'], 'false')
+  const text = textOf(node)
+  for (const tab of SETTINGS_TABS) assert.match(text, new RegExp(tab.label, 'u'))
+  assert.match(text, /设置/u)
+  // 关闭按钮可点
+  const closeButton = JSON.stringify(node).includes('关闭设置')
+  assert.equal(closeButton, true)
+})
+
+test('module 不从 client.js 引入任何东西(拆文件的目的就是不撞车)', () => {
+  // 只认真正的 import 语句:文件头注释解释拆分动机时本来就要提 client.js,那不是引入
+  const imports = SOURCE.split('\n').filter((line) => /^\s*import\s/u.test(line))
+  for (const line of imports) assert.doesNotMatch(line, /client(\.js)?'/u, `模块引入了 client.js: ${line}`)
+  assert.doesNotMatch(SOURCE, /from '\.\/client(\.js)?'/u)
+  assert.doesNotMatch(SOURCE, /require\(['"]\.\/client/u)
+})

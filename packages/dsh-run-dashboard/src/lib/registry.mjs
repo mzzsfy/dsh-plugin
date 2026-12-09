@@ -3,7 +3,9 @@
 //   queued → building → starting → running → stopping → stopped | failed
 //                ↓                                    ↑_____|
 //          build_failed
-// 无 build 配置的实例跳过 building 直接进 starting(M2 的路径原样保留)。
+// 无 build / beforeRun 配置的实例跳过 building 直接进 starting(M2 的路径原样保留)。
+// 启动前任务(IDEA Before launch tasks)排在编译之前,与编译同处 building 态:
+// 两者都是"还没进 starting 的准备工作",日志缓冲里靠 [before] / [build] 前缀区分。
 // 停止流程介入后的非 0 退出码不算 failed,算 stopped(idea-launcher instance.ts:70)。
 //
 // 并发名额由 queue.mjs 的闸门统一发放:超限的实例先落 queued,名额空出后按 FIFO 自动出队,
@@ -11,7 +13,7 @@
 import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { buildErrorOf, createBuildLogDecorator, inspectOutputs, runBuild } from './build.mjs'
+import { BEFORE_RUN_LOG_PREFIX, buildErrorOf, createBuildLogDecorator, inspectOutputs, runBuild } from './build.mjs'
 import { createBroadcaster } from './broadcast.mjs'
 import { createOutputBuffer, DEFAULT_TAIL_LINES } from './output.mjs'
 import { createConcurrencyGate, DEFAULT_INSTANCE_LIMIT, DEFAULT_MAX_CONCURRENT, instanceLimitOf } from './queue.mjs'
@@ -124,15 +126,32 @@ const toJson = (record) => ({
   build: buildFactsOf(record),
 })
 
-// 编译快照的形状固定,UI 读字段时不用判空分支
+// 编译快照的形状固定,UI 读字段时不用判空分支。
+// 启动前任务失败并阻断时 build 段可能还没写(被拦在编译之前):这时错误事实来自 beforeError,
+// 形状与编译错误一致,只多一个 segment 字段说明是哪一段失败的
 const buildFactsOf = (record) => {
-  if (record.build === null || record.build === undefined) return null
+  if (record.build === null || record.build === undefined) {
+    const beforeError = record.beforeError ?? null
+    if (beforeError === null) return null
+    return {
+      state: 'failed',
+      exitCode: null,
+      timeoutMs: null,
+      outputs: [],
+      error: beforeError,
+      before: (record.beforeResults ?? []).map((item) => ({ ...item })),
+    }
+  }
   return {
     state: record.build.state,
     exitCode: record.build.exitCode ?? null,
     timeoutMs: record.build.timeoutMs ?? null,
     outputs: record.build.outputs ?? [],
     error: record.build.error ?? null,
+    // 本轮没有编译段、只跑了启动前任务时,这条说明解释 state=ok 的来历
+    ...(record.build.skipped === undefined ? {} : { skipped: record.build.skipped }),
+    // 启动前任务逐条结果:失败但仍继续的任务也在表里,UI 据此标黄
+    before: (record.beforeResults ?? []).map((item) => ({ ...item })),
   }
 }
 
@@ -163,9 +182,13 @@ export function createRegistry({
   // 停止流程介入标记:结算时据此把非 0 退出码判成 stopped
   const stopRequests = new Set()
   const listeners = new Set()
+  // 实例迁移的转发表:本条实例已迁给后继注册表后,停止/读页请求转给它的当前主人
+  const successors = new Map()
   const gate = createConcurrencyGate({ maxConcurrent, instanceLimit })
   // 编译输出逐行加 [build] 前缀:同一个 run 的日志里,编译段与运行段靠前缀区分
   const decorate = createBuildLogDecorator()
+  // 启动前任务用同一条装饰逻辑、另一种前缀
+  const decorateBefore = createBuildLogDecorator(BEFORE_RUN_LOG_PREFIX)
   // 广播器的读面指向注册表自己的 readPage(函数声明提升,此处可前向引用)
   const broadcaster = createBroadcaster({ publish, readLog: (runId, since) => readPage(runId, since), logger })
   let timer = null
@@ -281,10 +304,16 @@ export function createRegistry({
   }
 
   const watchExit = (record) => {
+    // 退出结算落在"记录当前归属的注册表"上:实例迁移后由新注册表接管结算,
+    // 旧注册表即便还挂着自己的监看也不能抢先结算(它已不再是这些实例的主人)
+    const settle = (outcome) => {
+      const owner = record.owner?.settle ?? finish
+      return owner(record, outcome)
+    }
     const settled = Promise.resolve(record.handle.done).then(
-      (outcome) => finish(record, outcome),
+      (outcome) => settle(outcome),
       // done 拒绝(spawn 传输层故障)同样是一次结算:按无退出码处理
-      () => finish(record, null),
+      () => settle(null),
     )
     record.exitWatch = settled
     // 消费掉 settled 的拒绝:不让它变成 unhandled rejection 带走宿主
@@ -298,9 +327,9 @@ export function createRegistry({
   // "编译没过还去起服务"会拿旧的产物跑出一个看似正常的旧版本,是最难发现的那类事故。
   async function launch(record) {
     record.queuePosition = 0
-    if (record.buildSpec !== null && record.buildSpec !== undefined) {
-      const compiled = await compile(record)
-      if (!compiled) return { error: record.build?.error ?? record.spawnError, run: toJson(record) }
+    if ((record.beforeSpecs?.length ?? 0) > 0 || (record.buildSpec !== null && record.buildSpec !== undefined)) {
+      const prepared = await prepare(record)
+      if (!prepared) return { error: record.build?.error ?? record.beforeError ?? record.spawnError, run: toJson(record) }
     }
     transition(record, 'starting')
     const launchResult = await start(ctx, record.spec, {
@@ -346,8 +375,101 @@ export function createRegistry({
    * 停止请求可能在编译途中到达:记录状态一旦离开 building,这里不再放宽,按"被中止"结算。
    * @param record - 已拿到名额的实例记录
    */
+  /**
+   * 启动前的准备段(building 态):先按顺序跑启动前任务,再跑编译。
+   * 返回 true 表示放行到 starting;false 表示已落 build_failed 并完成结算。
+   *
+   * 阻断语义按 IDEA 的 Before launch tasks:
+   *   - beforeRun 任务失败且 continueOnError 不为真 → 阻断;
+   *   - 任务失败但声明了 continueOnError → 继续下一个任务与编译;
+   *   - 编译段(若声明)失败永远阻断,没有任何开关能放行。
+   * 任何一段失败与阻断都落在 build_failed(带段名),不新增状态。
+   * 停止请求可能在准备途中到达:记录状态一旦离开 building,这里不再放宽,按"被中止"结算。
+   * @param record - 已拿到名额的实例记录
+   */
+  async function prepare(record) {
+    const buildPlan = record.buildSpec ?? null
+    transition(record, 'building', { build: { state: 'building', timeoutMs: buildPlan?.timeoutMs ?? null, outputs: [] } })
+    // 转入 building 被拒绝(状态已被停止流程改写)时直接放弃准备
+    if (record.state !== 'building') return false
+    record.beforeResults = []
+    for (const [index, task] of (record.beforeSpecs ?? []).entries()) {
+      await runBeforeTask(record, task, index)
+      // 失败且不允许继续时 runBeforeTask 已经落终态并结算;停止流程介入后同样离开 building,
+      // 两种情况下都不再跑后面的任务与编译
+      if (record.state !== 'building') return false
+    }
+    if (buildPlan === null) {
+      record.build = {
+        state: 'ok',
+        exitCode: null,
+        timeoutMs: null,
+        outputs: [],
+        error: null,
+        skipped: '本轮没有声明编译段,只执行了启动前任务',
+      }
+      return record.state === 'building'
+    }
+    return compile(record)
+  }
+
+  // 跑一条启动前任务。返回 false 表示已阻断(终态与结算都已办完),true 表示可以继续。
+  // 阻断时落 build_failed 而不新增状态:准备段失败是一种失败,UI 只需要看 build.error.segment 区分段名
+  async function runBeforeTask(record, plan, index) {
+    const write = (text) => record.buffer.write(decorateBefore(text))
+    const label = plan.name ?? `任务 ${index + 1}`
+    write(`开始启动前任务 ${label}: ${plan.commandLine ?? plan.shellCommand ?? plan.command}\r\n`)
+    record.beforeFlow = runBuild(ctx, plan.spec, {
+      cwd: plan.cwd,
+      env: record.env,
+      timeoutMs: plan.timeoutMs,
+      platform,
+      shell,
+      graceMs,
+      terminateTimeoutMs,
+      onOutput: write,
+      onSpawn: (handle) => { record.beforeHandle = handle },
+    })
+    const result = await record.beforeFlow
+    record.beforeHandle = null
+    record.beforeFlow = null
+    const verdict = {
+      index,
+      name: label,
+      exitCode: result.exitCode ?? null,
+      continueOnError: plan.continueOnError === true,
+      state: result.ok ? 'ok' : result.reason === 'timeout' ? 'timeout' : 'failed',
+    }
+    record.beforeResults.push(verdict)
+    if (result.ok) {
+      write(`启动前任务 ${label} 通过\r\n`)
+      return true
+    }
+    const error = buildErrorOf(result, record.configId, `启动前任务 ${label} `)
+    write(`启动前任务 ${label} 失败: ${error.message}\r\n`)
+    // 停止流程已经介入:按停止语义收尾,不产 build_failed
+    if (record.state !== 'building') return false
+    if (plan.continueOnError === true) {
+      write(`已声明 continueOnError, 继续下一个启动前任务\r\n`)
+      return true
+    }
+    record.beforeError = { ...error, code: `before-run/${result.reason ?? 'exit'}`, segment: 'beforeRun', name: label }
+    // 快照同步落失败事实:compile 不会跑到,快照若停在 building 就会把真实原因藏起来
+    record.build = {
+      state: result.reason === 'timeout' ? 'timeout' : 'failed',
+      exitCode: result.exitCode ?? null,
+      timeoutMs: plan.timeoutMs,
+      outputs: [],
+      error: record.beforeError,
+    }
+    transition(record, 'build_failed', { reason: 'beforeRun', buildError: record.beforeError })
+    await finish(record, null)
+    return false
+  }
+
   async function compile(record) {
     const plan = record.buildSpec
+    // building 已由 prepare 进入;单独调用(理论上不会发生)时这里补齐,transition 同态是幂等的
     transition(record, 'building', { build: { state: 'building', timeoutMs: plan.timeoutMs, outputs: [] } })
     // 转入 building 被拒绝(状态已被停止流程改写)时直接放弃编译
     if (record.state !== 'building') return false
@@ -399,9 +521,13 @@ export function createRegistry({
     return false
   }
 
-  async function startRun({ config, spec, cwd, env, name, runtime, build = null }) {
+  async function startRun({ config, spec, cwd, env, name, runtime, build = null, before = [] }) {
     if (disposed) return { error: { code: 'registry/closed', message: '注册表已关闭' } }
     await sequencesReady
+    // 准备段快照的初值:没有准备段时是 null(不进 building);有准备段时在 prepare 里被覆盖成 building
+    const initial = (build === null || build === undefined) && (Array.isArray(before) ? before.length : 0) === 0
+      ? null
+      : { state: 'building', exitCode: null, timeoutMs: build?.timeoutMs ?? null, outputs: [], error: null }
     const id = `${config.id}#${nextSequence(config.id)}`
     const acquired = gate.acquire({ id, configId: config.id, limit: instanceLimitOf(config, instanceLimit) })
     if (acquired.saturated === true) {
@@ -436,9 +562,16 @@ export function createRegistry({
       cwd,
       env,
       runtimeId: runtime?.id ?? null,
-      // 编译计划:无 build 配置时为 null,launch 据此跳过 building 直接进 starting
+      // 准备段计划:启动前任务数组与编译计划。两者都为空时 launch 直接进 starting
       buildSpec: build,
-      build: null,
+      beforeSpecs: Array.isArray(before) ? before : [],
+      beforeResults: [],
+      beforeHandle: null,
+      beforeFlow: null,
+      beforeError: null,
+      // 准备段快照:进入 building 时写 initial;编译段覆盖它的 state / error 字段。
+      // 前置任务在编译之前失败时 compile 还没跑,快照若仍是 null,TOAST/REST 里就看不到失败原因
+      build: initial,
       // 在途编译的句柄:停止流程据此能中止编译(否则用户点了停止,编译还在吃 CPU)
       buildHandle: null,
       buildFlow: null,
@@ -458,7 +591,13 @@ export function createRegistry({
 
   async function stopRun(runId, options = {}) {
     const record = records.get(runId)
-    if (record === undefined) return { error: { code: 'registry/not-found', message: `实例不存在: ${runId}` } }
+    if (record === undefined) {
+      // 实例已迁移到新注册表:停止语义由当前主人执行,名额与结算都在它那边
+      const successor = successors.get(runId)
+      return successor === undefined
+        ? { error: { code: 'registry/not-found', message: `实例不存在: ${runId}` } }
+        : successor.stopRun(runId, options)
+    }
     if (isTerminal(record.state)) return { run: toJson(record), alreadyStopped: true }
     if (record.state === 'stopping') {
       await (record.stopFlow ?? Promise.resolve())
@@ -476,16 +615,17 @@ export function createRegistry({
     }
     stopRequests.add(runId)
     record.stopFlow = (async () => {
-      // 编译态:先中止在途编译,再等 launch 收口。编译段的收尾会按停止语义落 stopped 并结算
-      if (record.state === 'stopping' && record.handle === null && record.buildFlow !== null) {
+      // 准备态(启动前任务或编译)在途:先中止在途的那一段,再等 launch 收口
+      if (record.state === 'stopping' && record.handle === null && (record.beforeFlow != null || record.buildFlow !== null)) {
         record.reason = 'requested'
-        if (record.buildHandle !== null && record.buildHandle !== undefined) {
-          await stop(record.buildHandle, {
+        for (const handle of [record.beforeHandle, record.buildHandle]) {
+          if (handle === null || handle === undefined) continue
+          await stop(handle, {
             graceMs: clampGrace(options.graceMs ?? record.graceMs, graceMs),
             terminateTimeoutMs,
           })
         }
-        // launch 在编译结束后看到状态已离开 building,自己 finish;这里再兜一次底
+        // launch 在准备段结束后看到状态已离开 building,自己 finish;这里再兜一次底
         await finish(record, null)
         return
       }
@@ -553,7 +693,12 @@ export function createRegistry({
   // 让客户端拿 from 判重叠,而不是自己按 since 裁剪——两者在行中间时不一致。
   function readPage(runId, since = 0, limit = Infinity) {
     const record = records.get(runId)
-    if (record === undefined) return undefined
+    if (record === undefined) {
+      // 实例已迁走:日志尾部归当前主人,断线补齐从这里转过去
+      const successor = successors.get(runId)
+      if (successor === undefined) return undefined
+      return successor.readPage(runId, since, limit)
+    }
     const cursor = Number.isFinite(since) ? Math.max(0, Math.floor(since)) : 0
     const slice = record.buffer.readFrom(cursor)
     const page = sliceLinesByBytes(slice.lines, cursor, limit)
@@ -586,6 +731,93 @@ export function createRegistry({
     }
   }
 
+  // 把一条记录摘出本注册表:停订阅、不再出帧。缓冲不关——实例可能还在跑,日志尾部还要能读,
+  // 关闭由记录的新主人或它自己的结算负责
+  function detach(record) {
+    records.delete(record.id)
+    broadcaster.detach(record.id)
+    record.unsubscribeOutput?.()
+  }
+
+  /**
+   * 交出存活记录给另一个注册表(实例迁移)。返回可直接交给对方 adopt 的句柄数组。
+   *
+   * 只交未终结的:终态记录的结算已经办完,没有进程可迁,留下由本注册表自己回收。
+   * 迁移期间本注册表不再为这些记录出帧/记账,结算也改由对方负责(见 watchExit 的 owner 分流)。
+   * @param options - `{ all, to }`:all 时连终态记录一起交(注册表整体替换时用,保证列表不丢历史);
+   *   to 是接班注册表,登记后本表的停止/读页请求会在实例已迁走时转给它
+   */
+  function handoff({ all = false, to = null } = {}) {
+    const handles = []
+    for (const record of [...records.values()]) {
+      if (!all && isTerminal(record.state)) continue
+      detach(record)
+      if (to !== null && to !== undefined) successors.set(record.id, to)
+      handles.push({
+        record,
+        holder: gate.holder(record.id),
+        // 序号续接:新注册表按同一 configId 起号时不能与迁进来的实例撞 id
+        sequence: { configId: record.configId, seq: Number.parseInt(String(record.id).split('#').pop(), 10) },
+      })
+    }
+    return handles
+  }
+
+  /**
+   * 接管另一个注册表交出的记录。三件事必须一起做,缺一个实例就成孤儿:
+   *   1. 记录本身搬进来,退出结算与停止流程转由本注册表执行;
+   *   2. 名额按原相位续接(在跑的占全局槽,排队的不占),否则并发闸门会凭空多出名额;
+   *   3. 重新挂输出订阅与广播,UI 的增量帧不停。
+   *
+   * 名额接不住、或同 id 已被占用时拒收该条并原样退回,由调用方决定怎么处置——
+   * 静默丢掉等于让 PTY 活着而没人管它。
+   * @returns `{ adopted, rejected }`;rejected 里是退回的句柄
+   */
+  function adopt(handles) {
+    const adopted = []
+    const rejected = []
+    for (const handle of handles ?? []) {
+      const record = handle?.record
+      if (record === undefined || record === null || records.has(record.id)) {
+        rejected.push(handle)
+        continue
+      }
+      const phase = isTerminal(record.state) ? null : record.state === 'queued' ? 'queued' : 'starting'
+      // 名额按本注册表的默认单配置上限续接:不能用旧持有者记下的 limit,
+      // 那会把"旧表放宽的值"带进新表,收紧设置就此失效
+      if (phase !== null && !gate.inherit(record.id, { configId: record.configId, phase })) {
+        rejected.push(handle)
+        continue
+      }
+      const seq = handle.sequence?.seq
+      if (Number.isInteger(seq)) sequences.set(record.configId, Math.max(sequences.get(record.configId) ?? 0, seq))
+      // 归属路由:退出结算、停止流程、名额释放都落到本注册表
+      record.owner = { settle: (target, outcome) => finish(target, outcome), stop: stopRun }
+      attach(record)
+      if (!isTerminal(record.state)) broadcaster.attach(record.id)
+      adopted.push(record.id)
+    }
+    return { adopted, rejected }
+  }
+
+  /**
+   * 清空运行历史:只摘已终结的记录,在跑的一个都不动。
+   *
+   * 摘掉的是内存里的记录,落盘日志(<dataDir>/runs/*.log)保留——历史清空不该顺手删证据。
+   * 排队中的实例同样不动:它有进程要起,只是还没轮到。
+   * @returns `{ cleared, kept }`:cleared 是被摘掉的 runId,kept 是保留下来的条数
+   */
+  function clearHistory() {
+    const cleared = []
+    for (const record of [...records.values()]) {
+      if (!isTerminal(record.state)) continue
+      detach(record)
+      void record.buffer.close().catch(() => {})
+      cleared.push(record.id)
+    }
+    return { cleared, kept: records.size }
+  }
+
   return {
     get size() { return records.size },
     startRun,
@@ -597,7 +829,9 @@ export function createRegistry({
     },
     get(runId) {
       const record = records.get(runId)
-      return record === undefined ? undefined : toJson(record)
+      if (record !== undefined) return toJson(record)
+      const successor = successors.get(runId)
+      return successor === undefined ? undefined : successor.get(runId)
     },
     // 字节页:广播器与 REST 都走这里,游标只有一个来源。读到的不只是增量:
     // REST 单页上限、帧坐标换算与"since 落在行中间"都在 sliceLinesByBytes 里处理。
@@ -631,6 +865,11 @@ export function createRegistry({
     },
     reconcileOnce,
     pruneHistory,
+    // 实例迁移:交出 / 接管存活记录(注册表换并发上限时用,不改既有方法语义)
+    handoff,
+    adopt,
+    // 清空运行历史:只摘终态记录,在跑与排队的不动,落盘日志保留
+    clearHistory,
     startReconciler() {
       if (timer !== null) return timer
       timer = setInterval(tick, reconcileMs)

@@ -4,7 +4,7 @@
 
 入口:client 侧 `shell.overlay` 单个条目(悬浮球 → 快速浮层 → 侧滑窗,root 作用域,不随会话重建);host 侧 `/api/run-dashboard` 路由面。数据落插件数据目录(缺省 `<DSH_HOME>/dsh-run-dashboard`,可用 `DSH_RUN_DASHBOARD_DATA_DIR` 覆盖)。不做交互式输入(stdin/REPL)、断点调试、文件树/编辑器、任务 DAG 编排,也不单独占 `main` 主面板(侧滑窗可拖宽至全屏,重复)。
 
-> **当前进度到 M9**:M1 骨架、M2 执行面(配置、实例生命周期、日志落盘与字节游标)、M3 多服务并行与 WS 传输(全局并发上限 + 单配置实例上限 + FIFO 排队、运行库池、bus 帧广播、断线靠 REST 补齐)、M4 悬浮球三态 UI、M5 侧滑窗多开并排、M6 编译链与项目扫描、M7 运行库探测与管理、M8 代码详情页一键运行当前文件、M9 Agent 工具面(4 个工具 + 系统提示注入)。
+> **当前进度到 M10**:M1 骨架、M2 执行面(配置、实例生命周期、日志落盘与字节游标)、M3 多服务并行与 WS 传输(全局并发上限 + 单配置实例上限 + FIFO 排队、运行库池、bus 帧广播、断线靠 REST 补齐)、M4 悬浮球三态 UI、M5 侧滑窗多开并排、M6 编译链与项目扫描、M7 运行库探测与管理、M8 代码详情页一键运行当前文件、M9 Agent 工具面(4 个工具 + 系统提示注入)、M10 配置管理面板(扫描勾选、增删改复制、分组折叠与搜索、启动前任务)与工作区解析修正。
 
 ## 预览
 
@@ -36,11 +36,25 @@
 | 位置 | 内容 |
 |---|---|
 | `<dataDir>/` | 插件数据目录。缺省 `join(DSH_HOME ?? ~/.dsh, 'dsh-run-dashboard')`,env `DSH_RUN_DASHBOARD_DATA_DIR` 优先 |
+| `<dataDir>/settings.json` | 插件设置(全局并发上限 `maxConcurrent`、单配置实例上限 `instanceLimit`) |
 | `<dataDir>/runs/<runId>.log` | 每次运行的全量输出落盘(内存侧另有 2000 行环形缓冲供 UI) |
 | `<workspace>/.dsh/run/configs.json` | 工作区运行配置(JSONC,跟随仓库) |
 | `~/.dsh/run/runtimes.json` | 运行库池(跨项目);env `DSH_RUN_DASHBOARD_RUNTIME_FILE` 可覆盖 |
 
 隔离宿主自测时 `scripts/compat/run.mjs` 与 `boot-keep.mjs` 已注入 `DSH_RUN_DASHBOARD_DATA_DIR`,避免写进生产 home。
+
+### 设置与生效时机
+
+`<dataDir>/settings.json` 是并发上限的唯一真源,优先级:**已存设置 > 插件 options > 内置默认**。
+
+| 项 | 默认 | 范围 | 作用 |
+|---|---|---|---|
+| `maxConcurrent` | 8 | 1-32 | 宿主同时背住的真 PTY 条数,超出即排队 |
+| `instanceLimit` | 1 | 1-16 | 单配置默认实例上限,配置自身可覆盖 |
+
+- **读回宽容**:文件缺失按默认值;字段越界或类型不对只让该字段回默认,不让整份设置不可用;文件不是合法 JSON 时按默认值处理,原文另存 `<settingsFile>.corrupt` 备查,首次写入随即覆盖。
+- **写入严格**:越界、非整数、未知键一律 400 并指到字段,不做静默夹取——夹取会让"我明明改了却没效果"无从排查。
+- **生效时机**:闸门在注册表创建那一刻固定上限,换值需要重建注册表,而重建会带走真 PTY 与日志游标。所以写入只落盘,新值在**下次装配执行面**(宿主重启或本插件重新激活)时生效;`GET/POST /settings` 的 `active` 回报运行期生效值,`applied` 表明落盘值是否已生效。
 
 ## 使用
 
@@ -53,11 +67,35 @@
 ```
 
 - **① 球**:44px 圆形,底色随状态走槽位(绿=有在跑、黄=只有编译/排队、红=有失败、灰=全停),数字是在跑实例数(红态报失败数);`aria-label` / `title` 同时给出失败数与在跑数。可拖动(位移超过阈值才算拖,不是单击),松手后夹回视口并贴边吸附(离边不足 100px 贴死 8px),落点按视口归一化存进 `localStorage`,刷新后原样恢复,窗口缩放时按象限贴回原边。
-- **② 快速浮层**:锚在球旁边(视口不够放就翻到另一侧),每实例一行(名称 + 状态点 + 时长 + ▶/■),底部 `+ 新建` / `⟳ 扫描`。
+- **② 快速浮层**:锚在球旁边(视口不够放就翻到另一侧),每实例一行(名称 + 状态点 + 时长 + ▶/■),底部 `+ 新建` / `⟳ 扫描` / `☰ 配置`。
 - **③ 侧滑窗**:从右侧滑入,默认 540px,拖左边缘调宽,上限 90% 视口、下限 360px;无遮罩、背景可交互;窗内是服务名 + 状态点 + 时长 + 日志体(ANSI 已剥离、2000 行环形)+ 工具条(停止 / 重启 / 清空 / 搜索 / 自动滚动开关)。
 - 形态与窗宽存 `sessionStorage`,刷新后回到原形态;日志游标在内存里按页补齐,断线重连靠 REST `since` 补,不靠重订阅。
 
 样式整体注入到一条 `style[data-plugin="@mzzsfy/dsh-run-dashboard"]` 里,只用 `--dsw-alias-*` 令牌;槽位缺失或宿主 React 缺失时打日志不注册,不抛错。
+
+### 配置面板(增删改复制)
+
+`☰ 配置` 打开面板,三种视图共用同一个壳:配置树(`tree`)/ 扫描勾选(`scan`)/ 表单(`form`)。
+
+- **配置树**:按 `group`(未声明时按 `type`,都没有进「未分组」)折叠分组,组头显示「组名 · 条数」+ `aria-expanded`;组内每行是「名称 + 命令摘要」,行尾三个操作——编辑 `✎` / 复制 `⧉` / 删除 `✕`。顶部搜索框按名称、id、命令摘要过滤,空组自动收起。
+- **扫描勾选**:调 `POST /scan`,按类型分组,每条显示「名称 / 命令 / 目录」,**默认全不勾**,已落盘的项标「已存在」且开关禁用;`truncated=true` 时摘要里直接写「结果被截断, 建议缩小扫描范围」。勾完点「保存选中的 N 条」走 `POST /configs`(同名不覆盖),成功后回落到配置树。
+- **表单**:名称、`id`、`type`、`group`、命令(结构化 `command`+`args[]` 与整行 `shellCommand` 二选一)、`cwd`(支持 `${workspace}` / `${userHome}`,留空视为 `${workspace}`)、环境变量键值对、运行库、`readyPattern`、`instanceLimit`、`isService`、`build`、`beforeRun`。校验在本地先做一遍(与服务端同口径),错误就地显示在底部。
+- **删除**是两步:树里点 `✕` 出现确认条,再点「确认删除」才落盘;取消后磁盘逐字节不变。
+- **复制**直接落一条副本(`<id>-copy`、`<id>-copy2`…,名字追加 `(副本)`),toast 报出新的 id。
+
+### 启动前任务(beforeRun)
+
+与 IDEA 的 Before launch tasks 同构:在编译之前**串行**执行,是独立于 `build` 的数组。
+
+```json
+"beforeRun": [{ "command": "node", "args": ["scripts/gen.js"], "name": "生成", "timeoutMs": 120000, "continueOnError": false }]
+```
+
+- 字段白名单:`command` / `args` / `shellCommand` / `cwd` / `timeoutMs`(默认 120000)/ `continueOnError` / `name`;与 `build` 的区别是**允许失败后继续**(`continueOnError: true`)。
+- 全部通过才进编译与启动;某条失败且未声明 `continueOnError` → 实例落 `build_failed`,`error.segment='beforeRun'`,`error.name` 是任务名,服务进程从未 spawn。
+- 声明了 `continueOnError` 的失败不阻断,但失败事实保留在 `build.before[]` 里(UI 据此标黄)。
+- 日志前缀 `[before]`,与 `[build]`、运行段同流。
+- `cwd` 指向不存在的目录时在入口就拒(`config/before-run-cwd`),不进注册表。
 
 ### 先编译后运行
 
@@ -147,11 +185,17 @@ queued ─► building ─► starting ─► running ─► stopping ─► sto
 | POST | `/api/run-dashboard/runs/:id/stop` | `{}` | `{ ok, run, alreadyStopped, dequeued }` |
 | GET | `/api/run-dashboard/runs/:id/log?since=<byte>` | 无 | `{ ok, id, state, logFile, from, to, text, lossy, hasMore }` |
 | GET | `/api/run-dashboard/configs` | 无 | `{ ok, version, configurations, path, exists }` |
-| POST | `/api/run-dashboard/configs` | `{ configurations }` | 落盘勾选的配置;同名项返回 `skipped{reason:exists}`,**不覆盖已有** |
+| POST | `/api/run-dashboard/configs` | `{ suggestions }` \| `{ configuration }` \| `{ document }` | 三种入口:批量落盘扫描建议(同名 `skipped{reason:exists}`,不覆盖)、单条新建(`201`,撞 id 回 `409 config/duplicate`)、整份替换 |
+| PATCH/PUT | `/api/run-dashboard/configs/:id` | `{ configuration }` | 单条更新,允许换 id(回 `previousId`);目标 id 已存在回 `409`;不存在回 `404` |
+| DELETE | `/api/run-dashboard/configs/:id` | `{}` | 单条删除;不存在回 `404` |
+| POST | `/api/run-dashboard/configs/:id` | `{}` | 复制一条,新 id 顺延 `<id>-copy`/`-copy2`,名字追加 `(副本)` |
 | POST | `/api/run-dashboard/scan` | `{ workspace? }` | `{ ok, suggestions, truncated, scanned }`;只读,不落盘 |
 | POST | `/api/run-dashboard/runs/file` | `{ absolutePath }` | `201 { ok, run }`;代码详情页按钮用。不支持的类型返回 `file/unsupported` 400 |
 | GET/POST | `/api/run-dashboard/runtimes` | POST `{ id, kind, path }` | 运行库池快照 / 登记结果 |
+| DELETE | `/api/run-dashboard/runtimes/:kind/:id` | 无 | 注销池里的一条;不存在回 `runtime/not-found` 404 |
 | GET/POST | `/api/run-dashboard/runtimes/detect` | POST 可选 | 探测本机 node/java/python/dotnet;`?dryRun=1` 只报不落盘 |
+| GET | `/api/run-dashboard/settings` | 无 | `{ ok, settings, defaults, active, applied, limits, file, exists, corrupt }` |
+| POST | `/api/run-dashboard/settings` | `{ maxConcurrent?, instanceLimit? }` | 部分更新;越界/非整数/未知键 400,错误带 `field` |
 | 其他 | `/api/run-dashboard/*` | — | `404 { ok:false, error: { code, message } }`(旧的 `/stream` SSE 已移除,同样 404) |
 
 ### 日志游标协议
@@ -181,8 +225,9 @@ queued ─► building ─► starting ─► running ─► stopping ─► sto
 
 ## 验证
 
-- `npm test`:`node --test "test/*.test.mjs"`,**404 用例全绿**,23 个测试文件。覆盖:
+- `npm test`:`node --test "test/*.test.mjs"`,**481 用例全绿**,24 个测试文件。覆盖:
   - **基础**:`route-gate.mjs` 四态语义与源副本同源性、host 能力探测四态、`webServer` 缺失时干净禁用、健康路由过闸门、未注册路径 404、数据目录 env 覆盖
+  - **设置**:默认值与 `queue.mjs` 常量同源、区间两端闭区间与越界一档即拒、未知键/非对象/空补丁分码、读回逐字段容错、损坏 JSON 回默认并另存 `.corrupt`、磁盘目录不可读收敛为 `settings/read`、原子落盘不留 `.tmp`
   - **执行面**:命令行构造(13 条 Windows 形态 + 结构化/整串双路径)、变量展开、配置校验、日志环形缓冲与字节游标、PTY 启停与停止阶梯、状态机、并发闸门(全局 8 / 单配置 1、FIFO、排队不占全局槽)
   - **传输面**:广播器(100ms 节流、64 KiB 拆帧、空窗口不出帧)、断线续传(补齐不重复、帧坐标与 REST 严丝合缝)
   - **编译与扫描**:`build` 五态(成功/失败/超时/停止介入/无 plan)、扫描边界(深度、条目、跳过目录)、`anchorSuggestion` 幂等

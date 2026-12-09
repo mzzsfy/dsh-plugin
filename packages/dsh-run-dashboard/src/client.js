@@ -97,6 +97,19 @@ const FILE_LANGUAGES = Object.freeze({
 })
 const FILE_LANGUAGE_LABEL = Object.freeze({ node: 'Node.js', java: 'Java', python: 'Python', go: 'Go' })
 const FILE_SUPPORTED_HINT = Object.keys(FILE_LANGUAGES).join(' ')
+// ---- 配置管理与扫描:类型表 / 分组顺序 / 摘要与表单尺寸 ----
+const CONFIGS_PATH = API_PREFIX + '/configs'
+const SCAN_PATH = API_PREFIX + '/scan'
+const RUNTIMES_PATH = API_PREFIX + '/runtimes'
+// 扫描建议的类型顺序即配置树分组的顺序:先按工程语言,再按自定义分组,最后未分组
+const KIND_ORDER = Object.freeze(['node', 'java', 'python', 'go', 'cargo', 'dotnet'])
+const KIND_LABEL = Object.freeze({
+  node: 'Node.js', java: 'Java', python: 'Python', go: 'Go', cargo: 'Rust / Cargo', dotnet: '.NET', shell: 'Shell', other: '其他',
+})
+// 命令摘要一行最多多少个字符:再长就截断,完整命令留给编辑表单
+const COMMAND_SUMMARY_LIMIT = 72
+// 删除确认的二次确认形态:真正的删除按钮只有在"确认删除"后被点亮
+const DELETE_CONFIRM_TEXT = '确认删除'
 // 语言识别只需要扩展名:取路径最后一段末次点号之后的部分,统一小写
 const extensionOf = (path) => {
   const name = String(path ?? '')
@@ -116,7 +129,7 @@ const EMPTY_PAIRS = Object.freeze({ clear: '没有日志可清', export: '没有
 // 包局部 token 层:overlay 条目脱离各栏容器, 必须自带 token;只引宿主 --dsw-alias-*,
 // 不留字面 fallback,规则内不写裸色值(暗色主题靠别名自动切换)
 const CSS = `
-.rd-overlay{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-shadow:var(--dsw-shadow-lv3);--rd-size-ball:${FLOAT_BALL_SIZE}px;position:fixed;inset:0;pointer-events:none;z-index:2147483000;font-size:12px;line-height:18px;color:var(--rd-text);font-family:inherit}
+.rd-overlay{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-shadow:var(--dsw-shadow-lv3);--rd-size-ball:${FLOAT_BALL_SIZE}px;position:fixed;inset:0;pointer-events:none;z-index:2147483647;font-size:12px;line-height:18px;color:var(--rd-text);font-family:inherit}
 .rd-overlay button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cursor:pointer}
 .rd-overlay button:disabled{opacity:.5;cursor:not-allowed}
 .rd-overlay *{box-sizing:border-box}
@@ -193,8 +206,555 @@ const CSS = `
 .rd-runfile:disabled{cursor:not-allowed;color:var(--rd-text-dim);border-color:var(--rd-border)}
 .rd-runfile[data-busy="1"]{color:var(--rd-warn)}
 .rd-runfile__mark{flex:none;font-size:10px;line-height:10px}
+/* ---- 配置管理面板(浮层内居中卡片,自带 token 作用域) ---- */
+.rd-panel__scrim{position:fixed;inset:0;background:transparent;pointer-events:auto;z-index:4}
+.rd-panel{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-accent-wash:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);--rd-danger-wash:color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;flex-direction:column;width:560px;max-width:calc(100vw - 32px);max-height:82vh;background:var(--rd-bg);border:1px solid var(--rd-border);border-radius:var(--rd-radius-lg);box-shadow:var(--rd-shadow);pointer-events:auto;color:var(--rd-text);z-index:5}
+.rd-panel__head{display:flex;align-items:center;gap:8px;min-height:40px;padding:0 12px;border-bottom:.5px solid var(--rd-border);flex:none}
+.rd-panel__title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:20px}
+.rd-panel__body{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow-y:auto}
+.rd-panel__foot{display:flex;align-items:center;gap:6px;padding:8px 12px;border-top:.5px solid var(--rd-border);flex:none}
+.rd-panel__foot .rd-panel__spacer{flex:1}
+.rd-panel__note{color:var(--rd-text-sub);font-size:12px;line-height:18px}
+.rd-panel__note--warn{color:var(--rd-warn)}
+.rd-panel__note--danger{color:var(--rd-danger)}
+.rd-panel__empty{padding:16px 4px;color:var(--rd-text-sub);text-align:center;font-size:13px;line-height:20px}
+.rd-panel__search{display:flex;align-items:center;gap:4px;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);flex:none}
+.rd-panel__search input{flex:1;min-width:0;height:22px;border:0;outline:0;background:none;color:var(--rd-text);font:inherit;font-size:12px}
+.rd-panel__search:focus-within{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}
+.rd-tree{display:flex;flex-direction:column;gap:2px}
+.rd-tree__group{border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm);overflow:hidden}
+.rd-tree__head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 8px;background:var(--rd-bg-muted);color:var(--rd-text-sub);text-align:left}
+.rd-tree__head:hover{color:var(--rd-text)}
+.rd-tree__chev{flex:none;width:12px;color:var(--rd-text-dim);font-size:11px;line-height:12px}
+.rd-tree__label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.rd-tree__count{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg);color:var(--rd-text-dim);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}
+.rd-tree__item{display:flex;align-items:center;gap:6px;min-height:36px;padding:4px 8px;border-top:.5px solid var(--rd-border)}
+.rd-tree__item:hover{background:var(--rd-hover)}
+.rd-tree__main{flex:1;min-width:0;display:flex;flex-direction:column;text-align:left}
+.rd-tree__name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text);font-size:12px;line-height:18px}
+.rd-tree__cmd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text-dim);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px}
+.rd-tree__acts{display:flex;align-items:center;gap:2px;flex:none;opacity:.75}
+.rd-tree__item:hover .rd-tree__acts,.rd-tree__acts:focus-within{opacity:1}
+.rd-scan__group{display:flex;flex-direction:column;gap:2px}
+.rd-scan__row{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm)}
+.rd-scan__row:hover{background:var(--rd-hover)}
+.rd-scan__row[data-exists="1"]{opacity:.6}
+.rd-scan__main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.rd-scan__name{color:var(--rd-text);font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.rd-scan__meta{color:var(--rd-text-dim);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;overflow-wrap:anywhere}
+.rd-scan__tag{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg-muted);color:var(--rd-text-sub);font-size:11px;line-height:16px}
+.rd-form{display:flex;flex-direction:column;gap:10px}
+.rd-field{display:flex;flex-direction:column;gap:4px}
+.rd-field__label{color:var(--rd-text-sub);font-size:12px;line-height:18px}
+.rd-field__hint{color:var(--rd-text-dim);font-size:11px;line-height:16px}
+.rd-field__row{display:flex;gap:6px;align-items:center}
+.rd-input{flex:1;min-width:0;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);color:var(--rd-text);font:inherit;font-size:12px}
+.rd-input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}
+.rd-input--mono{font-family:var(--ds-font-family-code)}
+.rd-input--number{width:96px;flex:none}
+textarea.rd-input{height:auto;min-height:52px;padding:6px 8px;resize:vertical;line-height:18px}
+select.rd-input{padding-right:4px}
+.rd-seg{display:inline-flex;gap:2px;padding:2px;border-radius:var(--rd-radius-sm);background:var(--rd-bg-muted);flex:none}
+.rd-seg__opt{height:24px;padding:0 10px;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:12px;white-space:nowrap}
+.rd-seg__opt:hover{color:var(--rd-text)}
+.rd-seg__opt--on{background:var(--rd-accent);color:var(--dsw-alias-bg-base)}
+.rd-pairs{display:flex;flex-direction:column;gap:4px}
+.rd-pairs__row{display:flex;gap:4px;align-items:center}
+.rd-pairs__key{flex:none;width:140px}
+.rd-task{display:flex;flex-direction:column;gap:4px;padding:8px;border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub)}
+.rd-task__head{display:flex;align-items:center;gap:6px}
+.rd-task__title{flex:1;color:var(--rd-text-sub);font-size:12px;line-height:18px}
+.rd-btn--danger{color:var(--rd-danger)}
+.rd-btn--danger:hover{background:var(--rd-hover-danger);color:var(--rd-danger)}
+.rd-btn--confirm{background:var(--rd-danger);color:var(--dsw-alias-bg-base)}
+.rd-btn--confirm:hover{background:var(--rd-danger);color:var(--dsw-alias-bg-base);opacity:.9}
+.rd-confirm{display:flex;align-items:center;gap:6px;padding:8px;border-radius:var(--rd-radius-sm);background:var(--rd-danger-wash);color:var(--rd-text);font-size:12px;line-height:18px}
+.rd-confirm__text{flex:1;min-width:0}
+.rd-switch--inline{height:28px;gap:6px}
 `
 /* SBUILD-END */
+
+/* SETTINGS-BUILD-BEGIN */
+// 设置页:与 src/client-settings.js 逐字镜像。client 半区是无模块系统的单文件 IIFE,
+// 不能 import ESM,所以这里内联同一份实现;parity 由 test/client-wire.test.mjs 锁住。
+// 只用到时注入的 React 与 h,段内不读外层任何词法声明。
+const settingsBuild = (React, h) => {
+  const SETTINGS_MODULE_ID = MODULE_ID
+  const SETTINGS_STYLE_ID = 'dsh-run-dashboard-settings-style'
+  const SETTINGS_TABS = Object.freeze([
+    Object.freeze({ key: 'concurrency', label: '并发' }),
+    Object.freeze({ key: 'runtimes', label: '运行库' }),
+    Object.freeze({ key: 'data', label: '数据' }),
+  ])
+  const SETTINGS_CSS = `
+.rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}
+.rd-set *{box-sizing:border-box}
+/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态 */
+.rd-set__panel{position:fixed;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
+@keyframes rd-set-slide{from{transform:translateX(24px);opacity:0}}
+.rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}
+.rd-set__title{display:grid;gap:2px;min-width:0}
+.rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}
+.rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}
+.rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}
+.rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}
+.rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}
+.rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}
+.rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
+.rd-set__tab--on{color:var(--rd-text);border-bottom-color:var(--rd-accent);font-weight:600}
+.rd-set__card{background:var(--rd-card);border:.5px solid var(--rd-card-border);border-radius:var(--rd-radius-md);padding:10px 16px}
+.rd-set__card h3{margin:0 0 8px;font-size:14px;line-height:22px;font-weight:600}
+.rd-set__hint{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}
+.rd-set__hint--dim{color:var(--rd-text-dim)}
+.rd-set__row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;padding:8px 0;border-top:.5px solid var(--rd-border)}
+.rd-set__row:first-of-type{border-top:0}
+.rd-set__row-text{display:grid;gap:2px;min-width:0}
+.rd-set__row-label{font-size:14px;line-height:22px}
+.rd-set__row-desc{font-size:12px;line-height:18px;color:var(--rd-text-dim)}
+.rd-set__field{display:inline-flex;align-items:center;gap:8px;flex:none}
+.rd-set__input{width:72px;height:32px;padding:0 8px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:14px;text-align:right}
+.rd-set__input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
+.rd-set__unit{font-size:11px;line-height:16px;color:var(--rd-text-dim);white-space:nowrap}
+.rd-set__btn{height:32px;padding:0 12px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:transparent;color:var(--rd-text);font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}
+.rd-set__btn:hover:not(:disabled){background:var(--rd-hover)}
+.rd-set__btn--primary{background:var(--rd-accent);border-color:var(--rd-accent);color:var(--dsw-alias-bg-base)}
+.rd-set__btn--primary:hover:not(:disabled){background:var(--rd-accent-deep)}
+.rd-set__btn--danger{color:var(--rd-danger)}
+.rd-set__btn--danger:hover:not(:disabled){background:var(--rd-hover-danger)}
+.rd-set__btn:disabled{opacity:.5;cursor:not-allowed}
+.rd-set__list{display:grid;gap:2px}
+.rd-set__item{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;padding:6px 8px;border-radius:var(--rd-radius-sm)}
+.rd-set__item:hover{background:var(--rd-hover)}
+.rd-set__item--pick{cursor:pointer}
+.rd-set__item-main{display:grid;gap:2px;min-width:0}
+.rd-set__item-name{font-size:13px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rd-set__path{font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--rd-text-sub);word-break:break-all}
+.rd-set__badge{flex:none;display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:16px;color:var(--rd-text-sub);background:var(--rd-bg-muted)}
+.rd-set__badge--ok{color:var(--rd-ok);background:color-mix(in srgb,var(--rd-ok) 12%,transparent)}
+.rd-set__badge--warn{color:var(--rd-warn);background:color-mix(in srgb,var(--rd-warn) 12%,transparent)}
+.rd-set__badge--danger{color:var(--rd-danger);background:color-mix(in srgb,var(--rd-danger) 12%,transparent)}
+/* 多选行内的勾选用开关形态(track 胶囊 + thumb 圆点),原生 checkbox 保留但视觉隐藏 */
+.rd-set__switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer}
+.rd-set__switch input[type="checkbox"]{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);border:0}
+.rd-set__switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}
+.rd-set__switch__thumb{position:absolute;top:3px;left:3px;width:13px;height:13px;border-radius:50%;background:var(--dsw-alias-bg-base);transition:transform .15s ease}
+.rd-set__switch input[type="checkbox"]:checked + .rd-set__switch__track{background:var(--rd-accent)}
+.rd-set__switch input[type="checkbox"]:checked + .rd-set__switch__track > .rd-set__switch__thumb{transform:translateX(15px)}
+.rd-set__switch input[type="checkbox"]:focus-visible + .rd-set__switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
+.rd-set__switch input[type="checkbox"]:disabled + .rd-set__switch__track{opacity:.5}
+.rd-set__switch:hover .rd-set__switch__track{box-shadow:0 0 0 3px var(--rd-bg-muted)}
+.rd-set__empty{padding:16px 0;text-align:center;font-size:14px;line-height:22px;color:var(--rd-text-sub)}
+.rd-set__error{margin:0;font-size:13px;line-height:20px;color:var(--rd-text)}
+.rd-set__error::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--rd-danger);vertical-align:middle}
+.rd-set__notice{margin:0;font-size:13px;line-height:20px;color:var(--rd-warn)}
+.rd-set__entry{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:28px;padding:0 8px;border:0;border-top:.5px solid var(--rd-border);background:transparent;color:var(--rd-text-sub);font:inherit;font-size:12px;cursor:pointer}
+.rd-set__entry:hover{background:var(--rd-hover);color:var(--rd-text)}
+/* 入口挂在浮层底栏里时跟着底栏走:去掉自身顶边框与整行宽度,与另外三个按钮同高 */
+.rd-peek__foot .rd-set__entry{flex:none;width:auto;height:24px;padding:0 8px;border-top:0;border-radius:var(--rd-radius-sm);justify-content:center;margin-left:auto}
+.rd-peek__foot .rd-set__entry:hover{background:var(--rd-hover)}
+.rd-peek__foot .rd-set__entry[aria-expanded="true"]{background:var(--rd-bg-muted);color:var(--rd-text)}
+.rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 16px;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}
+.rd-set__health b{font-weight:600;color:var(--rd-text-sub)}
+`
+
+  function ensureSettingsStyle(document) {
+    const doc = document ?? (typeof window === 'undefined' ? null : window.document)
+    if (!doc) return
+    const existing = doc.getElementById(SETTINGS_STYLE_ID)
+    if (existing !== null) {
+      if (existing.textContent !== SETTINGS_CSS) existing.textContent = SETTINGS_CSS
+      existing.setAttribute('data-plugin', MODULE_ID)
+      return
+    }
+    const style = doc.createElement('style')
+    style.setAttribute('data-plugin', MODULE_ID)
+    style.id = SETTINGS_STYLE_ID
+    style.textContent = SETTINGS_CSS
+    doc.head.appendChild(style)
+  }
+
+  // REST 客户端:写方法补 JSON content-type,宿主薄闸门只接受带 JSON 的写请求
+  function createSettingsApi({ base = API_PREFIX, fetchImpl } = {}) {
+    const call = async (path, init = {}) => {
+      const doFetch = fetchImpl ?? (typeof fetch === 'function' ? fetch : null)
+      if (doFetch === null) throw new Error('当前环境没有 fetch')
+      const headers = { ...(init.headers ?? {}) }
+      if (init.body !== undefined) headers['content-type'] = 'application/json'
+      const response = await doFetch(`${base}${path}`, { credentials: 'same-origin', ...init, headers })
+      const text = await response.text()
+      let body = null
+      try { body = text === '' ? null : JSON.parse(text) } catch { body = text }
+      if (!response.ok) {
+        const error = new Error(errorTextOf(body?.error) || `请求失败: ${response.status}`)
+        error.status = response.status
+        error.code = body?.error?.code ?? `http/${response.status}`
+        error.body = body
+        throw error
+      }
+      return body
+    }
+    return {
+      readHealth: () => call('/health'),
+      readSettings: () => call('/settings'),
+      writeSettings: (patch) => call('/settings', { method: 'POST', body: JSON.stringify(patch) }),
+      readRuntimes: () => call('/runtimes'),
+      detectRuntimes: () => call('/runtimes/detect?dryRun=1'),
+      registerRuntime: (entry) => call('/runtimes', { method: 'POST', body: JSON.stringify(entry) }),
+      removeRuntime: (kind, id) => call(`/runtimes/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json' },
+      }),
+      clearHistory: () => call('/runs/history', { method: 'POST', body: '{}' }),
+    }
+  }
+
+  // 范围校验与宿主同源:上下限读 /settings 的 limits,前端不另写一套
+  function clampField(raw, limit) {
+    const value = Number.parseInt(String(raw ?? ''), 10)
+    if (!Number.isFinite(value)) return null
+    return Math.min(limit.max, Math.max(limit.min, value))
+  }
+
+  function groupDetected(detected) {
+    const kinds = ['node', 'java', 'python', 'dotnet']
+    return kinds.map((kind) => ({
+      kind,
+      entries: (Array.isArray(detected?.[kind]) ? detected[kind] : []).map((entry) => ({
+        kind,
+        id: `${kind}${String(entry.version ?? 'unknown').split('.')[0]}`,
+        label: `${kind} ${entry.version ?? 'unknown'}`,
+        path: entry.path,
+        version: entry.version ?? null,
+      })),
+    })).filter((group) => group.entries.length > 0)
+  }
+
+  function filterUnregistered(groups, pool) {
+    const known = new Set()
+    for (const kind of Object.keys(pool ?? {})) {
+      for (const entry of pool[kind] ?? []) known.add(String(entry.path).toLowerCase())
+    }
+    return groups
+      .map((group) => ({ ...group, entries: group.entries.filter((entry) => !known.has(String(entry.path).toLowerCase())) }))
+      .filter((group) => group.entries.length > 0)
+  }
+
+  function summarizeRuns(runs) {
+    const list = Array.isArray(runs) ? runs : []
+    const terminal = list.filter((run) => ['stopped', 'failed', 'build_failed'].includes(run?.state))
+    return { total: list.length, terminal: terminal.length, live: list.length - terminal.length }
+  }
+
+  function SettingsEntryButton({ onOpen, active = false } = {}) {
+    return h('button', {
+      type: 'button',
+      className: 'rd-set__entry',
+      'data-action': 'open-settings',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': active ? 'true' : 'false',
+      title: '并发上限、运行库池与数据目录',
+      onClick: onOpen,
+    }, h('span', { 'aria-hidden': 'true' }, '⚙'), h('span', null, '设置'))
+  }
+
+  /**
+   * 设置面板:与侧滑窗同风格(右侧贴边、无遮罩遮罩),不是模态。
+   * `onClose` 由浮层提供;`api` 与 `runs` 缺省时面板自己拉。
+   */
+  function SettingsPanel({ api, runs: runsProp, onClose } = {}) {
+    const client = React.useMemo(() => api ?? createSettingsApi(), [api])
+    const [tab, setTab] = React.useState('concurrency')
+    const [loading, setLoading] = React.useState(true)
+    const [error, setError] = React.useState('')
+    const [notice, setNotice] = React.useState('')
+    const [health, setHealth] = React.useState(null)
+    const [settings, setSettings] = React.useState(null)
+    const [draft, setDraft] = React.useState({ maxConcurrent: '', instanceLimit: '' })
+    const [saving, setSaving] = React.useState(false)
+    const [pool, setPool] = React.useState(null)
+    const [detected, setDetected] = React.useState([])
+    const [picked, setPicked] = React.useState({})
+    const [busy, setBusy] = React.useState('')
+
+    const load = React.useCallback(async () => {
+      setLoading(true)
+      setError('')
+      try {
+        const [healthBody, settingsBody, poolBody] = await Promise.all([
+          client.readHealth().catch(() => null),
+          client.readSettings(),
+          client.readRuntimes().catch(() => null),
+        ])
+        if (healthBody !== null) setHealth(healthBody)
+        setSettings(settingsBody)
+        setDraft({
+          maxConcurrent: String(settingsBody?.settings?.maxConcurrent ?? ''),
+          instanceLimit: String(settingsBody?.settings?.instanceLimit ?? ''),
+        })
+        if (poolBody !== null) setPool(poolBody?.pool ?? {})
+      } catch (cause) {
+        setError(cause?.message ?? String(cause))
+      } finally {
+        setLoading(false)
+      }
+    }, [client])
+    React.useEffect(() => { void load() }, [load])
+
+    const save = async () => {
+      if (settings === null) return
+      const next = {
+        maxConcurrent: clampField(draft.maxConcurrent, settings.limits.maxConcurrent),
+        instanceLimit: clampField(draft.instanceLimit, settings.limits.instanceLimit),
+      }
+      if (next.maxConcurrent === null || next.instanceLimit === null) {
+        setError('两个上限都必须是数字')
+        return
+      }
+      setSaving(true)
+      setError('')
+      setNotice('')
+      try {
+        const body = await client.writeSettings(next)
+        setSettings((prev) => ({ ...prev, ...body, settings: body.settings }))
+        setDraft({ maxConcurrent: String(body.settings.maxConcurrent), instanceLimit: String(body.settings.instanceLimit) })
+        setNotice(body.applied === true ? '已保存并生效' : (body.appliedError?.message ?? '已保存,重启宿主后生效'))
+      } catch (cause) {
+        setError(cause?.message ?? String(cause))
+      } finally {
+        setSaving(false)
+      }
+    }
+
+    const detect = async () => {
+      setBusy('detect')
+      setError('')
+      try {
+        const body = await client.detectRuntimes()
+        const groups = filterUnregistered(groupDetected(body?.detected), pool ?? {})
+        setDetected(groups)
+        const initial = {}
+        for (const group of groups) for (const entry of group.entries) initial[`${entry.kind}/${entry.path}`] = true
+        setPicked(initial)
+        if (groups.length === 0) setNotice('本机没有探测到新的运行时')
+      } catch (cause) {
+        setError(cause?.message ?? String(cause))
+      } finally {
+        setBusy('')
+      }
+    }
+
+    const registerPicked = async () => {
+      setBusy('register')
+      setError('')
+      try {
+        const chosen = detected.flatMap((group) => group.entries.filter((entry) => picked[`${entry.kind}/${entry.path}`] === true))
+        for (const entry of chosen) {
+          await client.registerRuntime({ kind: entry.kind, id: entry.id, path: entry.path, version: entry.version })
+        }
+        setDetected([])
+        setPicked({})
+        const body = await client.readRuntimes()
+        setPool(body?.pool ?? {})
+        setNotice(`已登记 ${chosen.length} 条`)
+      } catch (cause) {
+        setError(cause?.message ?? String(cause))
+      } finally {
+        setBusy('')
+      }
+    }
+
+    const remove = async (kind, id) => {
+      setBusy(`remove:${kind}/${id}`)
+      setError('')
+      try {
+        const body = await client.removeRuntime(kind, id)
+        setPool(body?.pool ?? {})
+      } catch (cause) {
+        setError(cause?.message ?? String(cause))
+      } finally {
+        setBusy('')
+      }
+    }
+
+    const clearHistory = async () => {
+      setBusy('history')
+      setError('')
+      try {
+        const body = await client.clearHistory()
+        setNotice(`已清空 ${body?.cleared?.length ?? 0} 条历史记录`)
+      } catch (cause) {
+        setError(cause?.message ?? String(cause))
+      } finally {
+        setBusy('')
+      }
+    }
+
+    const tabBar = h('div', { className: 'rd-set__tabs', role: 'tablist', 'aria-label': '设置分区' },
+      ...SETTINGS_TABS.map((item) => h('button', {
+        key: item.key,
+        type: 'button',
+        role: 'tab',
+        'data-tab': item.key,
+        'aria-selected': tab === item.key ? 'true' : 'false',
+        className: `rd-set__tab${tab === item.key ? ' rd-set__tab--on' : ''}`,
+        onClick: () => setTab(item.key),
+      }, item.label)))
+
+    const fieldOf = (label, description, key, limit) => h('div', { className: 'rd-set__row' },
+      h('div', { className: 'rd-set__row-text' },
+        h('span', { className: 'rd-set__row-label' }, label),
+        h('span', { className: 'rd-set__row-desc' }, description)),
+      h('div', { className: 'rd-set__field' },
+        h('input', {
+          className: 'rd-set__input',
+          type: 'number',
+          min: limit.min,
+          max: limit.max,
+          value: draft[key],
+          'data-field': key,
+          'aria-label': label,
+          onChange: (event) => {
+            const value = event.target.value
+            setDraft((prev) => ({ ...prev, [key]: value }))
+          },
+        }),
+        h('span', { className: 'rd-set__unit' }, '个')))
+
+    const concurrencyPane = settings === null ? null : h(React.Fragment, null,
+      h('div', { className: 'rd-set__card' },
+        h('h3', null, '并发上限'),
+        fieldOf('全局实例上限', `同时运行的服务数上限, ${settings.limits.maxConcurrent.min}-${settings.limits.maxConcurrent.max}`, 'maxConcurrent', settings.limits.maxConcurrent),
+        fieldOf('单配置实例上限', `同一配置最多几份实例, ${settings.limits.instanceLimit.min}-${settings.limits.instanceLimit.max};配置自身可覆盖`, 'instanceLimit', settings.limits.instanceLimit)),
+      h('div', { className: 'rd-set__row' },
+        h('div', { className: 'rd-set__row-text' },
+          h('span', { className: 'rd-set__row-label', 'data-applied': settings.applied === true ? '1' : '0' }, settings.applied === true ? '当前生效值' : '尚未生效'),
+          h('span', { className: 'rd-set__row-desc' }, `运行中: ${settings.active.maxConcurrent} / 已保存: ${settings.settings.maxConcurrent}`)),
+        h('button', {
+          type: 'button',
+          className: 'rd-set__btn rd-set__btn--primary',
+          'data-action': 'settings-save',
+          disabled: saving,
+          onClick: () => { void save() },
+        }, saving ? '保存中…' : '保存')))
+
+    const runtimeRows = (kind) => {
+      const entries = Array.isArray(pool?.[kind]) ? pool[kind] : []
+      if (entries.length === 0) return h('p', { className: 'rd-set__hint rd-set__hint--dim' }, '未登记')
+      return h('div', { className: 'rd-set__list' }, ...entries.map((entry) => h('div', { key: `${kind}/${entry.id}`, className: 'rd-set__item', 'data-runtime': `${kind}/${entry.id}` },
+        h('div', { className: 'rd-set__item-main' },
+          h('span', { className: 'rd-set__item-name' }, `${entry.label ?? entry.id}${entry.version === null || entry.version === undefined ? '' : ` · ${entry.version}`}`),
+          h('span', { className: 'rd-set__path' }, entry.path)),
+        h('button', {
+          type: 'button',
+          className: 'rd-set__btn rd-set__btn--danger',
+          disabled: busy !== '',
+          title: '从运行库池注销',
+          'aria-label': `注销 ${entry.id}`,
+          onClick: () => void remove(kind, entry.id),
+        }, '注销'))))
+    }
+
+    // 探测结果多选:默认全选,勾选后逐条登记
+    const detectBlock = detected.length === 0 ? null : h('div', { className: 'rd-set__card', 'data-block': 'detected' },
+      h('h3', null, '探测到的运行库'),
+      h('p', { className: 'rd-set__hint' }, '勾选后登记进运行库池,同一路径已登记的不再列出'),
+      h('div', { className: 'rd-set__list' }, ...detected.flatMap((group) => group.entries.map((entry) => {
+        const key = `${entry.kind}/${entry.path}`
+        return h('label', { key, className: 'rd-set__item', 'data-detected': key },
+          h('div', { className: 'rd-set__item-main' },
+            h('span', { className: 'rd-set__item-name' }, `${entry.kind} ${entry.version ?? ''}`),
+            h('span', { className: 'rd-set__path' }, entry.path)),
+          h('span', { className: 'rd-set__switch' },
+            h('input', {
+              type: 'checkbox',
+              checked: picked[key] === true,
+              'aria-label': `登记 ${entry.path}`,
+              onChange: (event) => {
+                const checked = event.target.checked
+                setPicked((prev) => ({ ...prev, [key]: checked }))
+              },
+            }),
+            h('span', { className: 'rd-set__switch__track', 'aria-hidden': 'true' },
+              h('span', { className: 'rd-set__switch__thumb' }))))
+      }))),
+      h('div', { className: 'rd-set__row' }, h('span', null, ''),
+        h('button', { type: 'button', className: 'rd-set__btn rd-set__btn--primary', 'data-action': 'settings-register', disabled: busy !== '', onClick: () => void registerPicked() }, '登记所选')))
+
+    const runtimesPane = h(React.Fragment, null,
+      h('div', { className: 'rd-set__card' },
+        h('h3', null, '运行库池'),
+        h('p', { className: 'rd-set__hint' }, '按 id 解析,解析不到就拒绝启动,不会回落 PATH'),
+        ...['node', 'java', 'python', 'dotnet'].map((kind) => h('div', { key: kind, className: 'rd-set__row' },
+          h('div', { className: 'rd-set__row-text' },
+            h('span', { className: 'rd-set__row-label' }, kind),
+            runtimeRows(kind)),
+          h('span', { className: 'rd-set__badge' }, String((pool?.[kind] ?? []).length))))),
+      h('div', { className: 'rd-set__card' },
+        h('h3', null, '探测本机'),
+        h('p', { className: 'rd-set__hint' }, '只读探测,不落盘;勾选后再登记'),
+        h('div', { className: 'rd-set__row' }, h('span', null, ''),
+          h('button', { type: 'button', className: 'rd-set__btn', 'data-action': 'settings-detect', disabled: busy !== '', onClick: () => void detect() }, busy === 'detect' ? '探测中…' : '探测本机'))),
+      detectBlock)
+
+    const runs = summarizeRuns(runsProp)
+    const dataPane = settings === null ? null : h(React.Fragment, null,
+      h('div', { className: 'rd-set__card' },
+        h('h3', null, '数据目录'),
+        h('p', { className: 'rd-set__path' }, String(settings.file).replace(/[\\/][^\\/]*$/u, '')),
+        h('p', { className: 'rd-set__hint' }, '缺省在宿主 home 下,可用环境变量 DSH_RUN_DASHBOARD_DATA_DIR 覆盖;设置文件与运行日志都落在这里')),
+      h('div', { className: 'rd-set__card' },
+        h('h3', null, '运行历史'),
+        h('div', { className: 'rd-set__row' },
+          h('div', { className: 'rd-set__row-text' },
+            h('span', { className: 'rd-set__row-label' }, `${runs.total} 条记录`),
+            h('span', { className: 'rd-set__row-desc' }, `已结束 ${runs.terminal} · 在跑或排队 ${runs.live};清空只摘已结束的,落盘日志保留`)),
+          h('button', { type: 'button', className: 'rd-set__btn rd-set__btn--danger', disabled: busy !== '', onClick: () => void clearHistory() }, busy === 'history' ? '清空中…' : '清空历史'))))
+
+    const paneOf = { concurrency: concurrencyPane, runtimes: runtimesPane, data: dataPane }[tab]
+    const healthText = health === null ? null : [
+      health.version === undefined ? null : ['版本', health.version],
+      health.workspace === undefined ? null : ['工作区', health.workspace],
+      health.dataDir === undefined ? null : ['数据', health.dataDir],
+    ].filter(Boolean)
+
+    return h('aside', { className: 'rd-set', role: 'dialog', 'aria-modal': 'false', 'aria-label': '运行看板设置', 'data-slot': 'run-dashboard-settings' },
+      h('div', { className: 'rd-set__panel' },
+        h('div', { className: 'rd-set__head' },
+          h('div', { className: 'rd-set__title' },
+            h('h2', null, '设置'),
+            h('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
+          h('button', {
+            type: 'button',
+            className: 'rd-set__close',
+            'data-action': 'close-settings',
+            'aria-label': '关闭设置',
+            onClick: () => { if (typeof onClose === 'function') onClose() },
+          }, '✕')),
+        healthText === null ? null : h('p', { className: 'rd-set__health', 'data-health': '1' },
+          ...healthText.flatMap(([label, value]) => [h('span', { key: label }, h('b', null, label + ' '), String(value))])),
+        h('div', { className: 'rd-set__body' },
+          tabBar,
+          loading ? h('p', { className: 'rd-set__hint' }, '加载中…') : null,
+          error === '' ? null : h('p', { className: 'rd-set__error', role: 'alert', 'data-settings-error': '1' }, error),
+          notice === '' ? null : h('p', { className: 'rd-set__notice', role: 'status', 'data-settings-notice': '1' }, notice),
+          loading ? null : paneOf)))
+  }
+
+  return {
+    SETTINGS_STYLE_ID,
+    SETTINGS_TABS,
+    SETTINGS_CSS,
+    ensureSettingsStyle,
+    createSettingsApi,
+    clampField,
+    groupDetected,
+    filterUnregistered,
+    summarizeRuns,
+    SettingsEntryButton,
+    SettingsPanel,
+  }
+}
+/* SETTINGS-BUILD-END */
 
 // 空模块兜底: react 或公共依赖缺席即整面板禁用(宿主必有 react, 防御性)
 function noopFactory() {
@@ -230,6 +790,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       tools = null
     }
     const Tooltip = tools?.Tooltip ?? null
+
+    // 设置页模块:与 src/client-settings.js 同源的 SETTINGS-BUILD 段在此实例化,
+    // React 与 h 由 factory 注入,段内不读外层词法作用域
+    const settingsModule = settingsBuild(React, h)
+    const { SettingsEntryButton, SettingsPanel } = settingsModule
 
     function ensureStyle(document) {
       let style = document.getElementById(STYLE_ID)
@@ -757,6 +1322,338 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     // 展示用正文:缓存是增量拼接的基底,渲染时才去掉尾部空白与空行
     const trimLogTail = (text) => String(text ?? '').replace(/[\s]+$/u, '')
 
+    // ---- 纯逻辑:配置管理与扫描结果(IDEA Run Configuration 的同构面) ----
+
+    // 工程类型 → 中文名。扫描建议、配置树分组、编辑表单共用这一张表
+    function kindLabelOf(kind) {
+      return KIND_LABEL[kind] ?? (typeof kind === 'string' && kind !== '' ? kind : '其他')
+    }
+
+    // 树分组的排序键:六类工程按固定顺序,自定义类型按名字排在后面,未分类垫底
+    function kindOrderOf(kind) {
+      const at = KIND_ORDER.indexOf(kind)
+      if (at >= 0) return at
+      return typeof kind === 'string' && kind !== '' ? KIND_ORDER.length + 1 : KIND_ORDER.length
+    }
+
+    // 命令摘要:结构化命令拼成一行;整行 shellCommand 原样。超长按字符截断并加省略号
+    function commandSummaryOf(run, limit = COMMAND_SUMMARY_LIMIT) {
+      if (run === null || typeof run !== 'object') return ''
+      const raw = typeof run.shellCommand === 'string' && run.shellCommand !== ''
+        ? run.shellCommand
+        : [run.command ?? '', ...(Array.isArray(run.args) ? run.args : [])].join(' ').trim()
+      if (raw.length <= limit) return raw
+      return raw.slice(0, limit - 1) + '…'
+    }
+
+    // 扫描结果按类型分组:顺序固定(node/java/python/go/cargo/dotnet 在前),
+    // 组内保留扫描器给出的顺序。空组不出现在结果里
+    function groupSuggestions(suggestions) {
+      const groups = new Map()
+      for (const item of Array.isArray(suggestions) ? suggestions : []) {
+        const kind = typeof item?.kind === 'string' && item.kind !== '' ? item.kind : ''
+        const list = groups.get(kind) ?? []
+        list.push(item)
+        groups.set(kind, list)
+      }
+      return [...groups.entries()]
+        .map(([kind, items]) => ({ kind, label: kindLabelOf(kind), items }))
+        // 同一位次的类型按类型名排:六类工程的位次互不相同,所以固定顺序不被打破
+        .sort((left, right) => kindOrderOf(left.kind) - kindOrderOf(right.kind) || left.kind.localeCompare(right.kind))
+    }
+
+    // 勾选登记表的键:同一条建议在面板里唯一可认的身份是 id(id 冲突的重复建议由扫描器去重)
+    const scanKeyOf = (suggestion) => String(suggestion?.id ?? '')
+
+    // 面板打开时的初始勾选:一律不勾(默认全不勾是硬要求),已存在的同名项也不勾
+    const initialScanSelection = () => new Set()
+
+    // 一条建议能不能勾:已存在(同名配置已落盘)的不可勾,面板里显示"已存在"
+    const isSelectable = (suggestion) => suggestion?.exists !== true && suggestion?.id !== undefined && suggestion?.id !== null
+
+    // 勾选 → 可提交的建议列表。保持扫描器给出的顺序,过滤掉不可勾项
+    function selectedSuggestions(suggestions, selection) {
+      const chosen = selection instanceof Set ? selection : new Set(selection ?? [])
+      return (Array.isArray(suggestions) ? suggestions : []).filter((item) => chosen.has(scanKeyOf(item)) && isSelectable(item))
+    }
+
+    // 勾选切换:不可勾项点了也不改(避免"界面上没反应"的沉默),返回新的集合
+    function toggleScanSelection(selection, suggestion) {
+      const next = new Set(selection instanceof Set ? selection : [])
+      const key = scanKeyOf(suggestion)
+      if (!isSelectable(suggestion) || key === '') return next
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    }
+
+    // 扫描面板的状态行:统计勾选数与被扫描挡住的部分。截断是限定条件,必须说出来
+    function scanSummaryText({ suggestions, selection, truncated, workspace }) {
+      const list = Array.isArray(suggestions) ? suggestions : []
+      const chosen = selection instanceof Set ? selection.size : 0
+      const parts = [`扫描到 ${list.length} 条建议`, `已选 ${chosen}`]
+      if (list.some((item) => item?.exists === true)) parts.push(`已存在 ${list.filter((item) => item.exists === true).length}`)
+      const text = parts.join(' · ')
+      return truncated ? `${text} · 结果被截断, 建议缩小扫描范围` : text
+    }
+
+    // 配置树:按"所属分组"折叠,组内按分组排序键与名字排序。
+    // 分组优先用配置显式声明的 group,没声明时退回 type(node/java/... 之外的 type 按名字),
+    // 都没有的进"未分组"。open 是折叠状态的同步投影(用于筛选时的默认展开)
+    function groupConfigurations(configurations) {
+      const groups = new Map()
+      for (const entry of Array.isArray(configurations) ? configurations : []) {
+        const group = typeof entry?.group === 'string' && entry.group !== ''
+          ? entry.group
+          : typeof entry?.type === 'string' && entry.type !== ''
+            ? entry.type
+            : ''
+        const list = groups.get(group) ?? []
+        list.push(entry)
+        groups.set(group, list)
+      }
+      return [...groups.entries()]
+        .map(([group, items]) => ({
+          group: group === '' ? '' : group,
+          label: group === '' ? '未分组' : kindLabelOf(group),
+          order: group === '' ? KIND_ORDER.length + 2 : kindOrderOf(group),
+          items: items.slice().sort((left, right) => String(left.name ?? left.id).localeCompare(String(right.name ?? right.id))),
+        }))
+        .sort((left, right) => left.order - right.order || left.label.localeCompare(right.label))
+    }
+
+    // 搜索过滤:名称、id、命令摘要三处任一命中即保留(大小写不敏感)。
+    // 过滤后组内为空的整组消失,不留空壳
+    function filterConfigTree(tree, query) {
+      const needle = String(query ?? '').trim().toLowerCase()
+      const groups = Array.isArray(tree) ? tree : []
+      if (needle === '') return groups
+      const hit = (entry) => [entry?.name, entry?.id, commandSummaryOf(entry?.run, COMMAND_SUMMARY_LIMIT * 2)]
+        .some((field) => String(field ?? '').toLowerCase().includes(needle))
+      return groups
+        .map((group) => ({ ...group, items: group.items.filter(hit) }))
+        .filter((group) => group.items.length > 0)
+    }
+
+    // 折叠状态:默认按分组名记住"是否展开",未记录的一律展开(新配置不该躲在折叠里)
+    const isGroupOpen = (open, group) => open?.[group] !== false
+
+    // 在折叠状态上翻转一组,返回新对象(不修改入参)。未记录视为展开,翻转即关闭
+    function toggleGroupOpen(open, group) {
+      const next = { ...(open ?? {}) }
+      next[group] = isGroupOpen(open, group) ? false : true
+      return next
+    }
+    // 命令形态:整行优先(两种形态互斥),否则读结构化 command + args
+    function runFormOf(run) {
+      if (typeof run?.shellCommand === 'string' && run.shellCommand !== '') return { mode: 'shell', shellCommand: run.shellCommand, command: '', args: [] }
+      return {
+        mode: 'command',
+        shellCommand: '',
+        command: typeof run?.command === 'string' ? run.command : '',
+        args: Array.isArray(run?.args) ? run.args.map((arg) => String(arg)) : [],
+      }
+    }
+
+    // 空白表单(IDEA 新建配置的初值):名称空、整行命令形态、cwd 走 ${workspace} 投影、常驻服务
+    function blankConfigurationDraft() {
+      return {
+        id: '',
+        name: '',
+        type: '',
+        group: '',
+        mode: 'shell',
+        command: '',
+        args: [],
+        shellCommand: '',
+        cwd: '${workspace}',
+        env: [],
+        runtime: '',
+        readyPattern: '',
+        isService: true,
+        instanceLimit: '1',
+        buildEnabled: false,
+        build: { mode: 'command', command: '', args: [], shellCommand: '', cwd: '', timeoutMs: '', outputs: [] },
+        beforeRun: [],
+      }
+    }
+
+    // 配置 → 表单草稿。env 从对象转成有序键值对数组(编辑时顺序稳定),build 缺省关开关
+    function draftOfConfiguration(entry) {
+      const base = blankConfigurationDraft()
+      if (entry === null || typeof entry !== 'object') return base
+      const form = runFormOf(entry.run)
+      const build = entry.build ?? null
+      const buildForm = build === null ? runFormOf(null) : runFormOf(build)
+      return {
+        ...base,
+        id: String(entry.id ?? ''),
+        name: String(entry.name ?? ''),
+        type: String(entry.type ?? ''),
+        group: String(entry.group ?? ''),
+        mode: form.mode,
+        command: form.command,
+        args: form.args,
+        shellCommand: form.shellCommand,
+        cwd: typeof entry.cwd === 'string' && entry.cwd !== '' ? entry.cwd : '${workspace}',
+        env: Object.entries(entry.env ?? {}).map(([key, value]) => ({ key, value: String(value) })),
+        runtime: typeof entry.runtime === 'string' ? entry.runtime : '',
+        readyPattern: typeof entry.readyPattern === 'string' ? entry.readyPattern : '',
+        isService: entry.isService !== false,
+        instanceLimit: String(entry.instanceLimit ?? 1),
+        buildEnabled: build !== null,
+        build: {
+          mode: buildForm.mode,
+          command: buildForm.command,
+          args: buildForm.args,
+          shellCommand: buildForm.shellCommand,
+          cwd: typeof build?.cwd === 'string' ? build.cwd : '',
+          timeoutMs: build?.timeoutMs === undefined || build.timeoutMs === null ? '' : String(build.timeoutMs),
+          outputs: Array.isArray(build?.outputs) ? build.outputs.map((item) => String(item)) : [],
+        },
+        beforeRun: (Array.isArray(entry.beforeRun) ? entry.beforeRun : []).map((task) => ({
+          name: String(task?.name ?? ''),
+          mode: typeof task?.shellCommand === 'string' && task.shellCommand !== '' ? 'shell' : 'command',
+          command: String(task?.command ?? ''),
+          args: Array.isArray(task?.args) ? task.args.map((arg) => String(arg)) : [],
+          shellCommand: String(task?.shellCommand ?? ''),
+          cwd: String(task?.cwd ?? ''),
+          timeoutMs: task?.timeoutMs === undefined || task.timeoutMs === null ? '' : String(task.timeoutMs),
+          continueOnError: task?.continueOnError === true,
+        })),
+      }
+    }
+
+    // 表单草稿 → 提交给 REST 的配置对象。空字段一律不写(让服务端默认值生效):
+    //   - 两种命令形态互斥,按 mode 只写一种;
+    //   - env 空键丢弃(用户点"+ 环境变量"留空是常态),键重复时后写的赢;
+    //   - instanceLimit 必须能解析成正整数,否则不写;
+    //   - build 开关关闭时不写 build;beforeRun 为空数组时不写
+    function configurationFromDraft(draft) {
+      const entry = { id: String(draft?.id ?? '').trim() }
+      const name = String(draft?.name ?? '').trim()
+      if (name !== '') entry.name = name
+      const type = String(draft?.type ?? '').trim()
+      if (type !== '') entry.type = type
+      const group = String(draft?.group ?? '').trim()
+      if (group !== '') entry.group = group
+      const form = draft?.mode === 'shell'
+        ? { shellCommand: String(draft?.shellCommand ?? '') }
+        : { command: String(draft?.command ?? ''), args: arrayOfLines(draft?.args, { trim: false }) }
+      if (form.shellCommand !== undefined) entry.run = { shellCommand: form.shellCommand }
+      else entry.run = { command: form.command, args: form.args }
+      const cwd = String(draft?.cwd ?? '').trim()
+      if (cwd !== '') entry.cwd = cwd
+      const env = {}
+      for (const pair of Array.isArray(draft?.env) ? draft.env : []) {
+        const key = String(pair?.key ?? '').trim()
+        if (key === '') continue
+        env[key] = String(pair?.value ?? '')
+      }
+      if (Object.keys(env).length > 0) entry.env = env
+      const runtime = String(draft?.runtime ?? '').trim()
+      if (runtime !== '') entry.runtime = runtime
+      const readyPattern = String(draft?.readyPattern ?? '').trim()
+      if (readyPattern !== '') entry.readyPattern = readyPattern
+      entry.isService = draft?.isService !== false
+      const limit = Number.parseInt(String(draft?.instanceLimit ?? ''), 10)
+      if (Number.isInteger(limit) && limit > 0) entry.instanceLimit = limit
+      if (draft?.buildEnabled === true) {
+        const buildDraft = draft.build ?? {}
+        const build = buildDraft.mode === 'shell'
+          ? { shellCommand: String(buildDraft.shellCommand ?? '') }
+          : { command: String(buildDraft.command ?? ''), args: arrayOfLines(buildDraft.args, { trim: false }) }
+        const buildCwd = String(buildDraft.cwd ?? '').trim()
+        if (buildCwd !== '') build.cwd = buildCwd
+        const timeout = Number.parseInt(String(buildDraft.timeoutMs ?? ''), 10)
+        if (Number.isInteger(timeout) && timeout > 0) build.timeoutMs = timeout
+        const outputs = arrayOfLines(buildDraft.outputs)
+        if (outputs.length > 0) build.outputs = outputs
+        entry.build = build
+      }
+      const beforeRun = (Array.isArray(draft?.beforeRun) ? draft.beforeRun : []).map((task) => {
+        const one = task?.mode === 'shell'
+          ? { shellCommand: String(task?.shellCommand ?? '') }
+          : { command: String(task?.command ?? ''), args: arrayOfLines(task?.args, { trim: false }) }
+        const taskName = String(task?.name ?? '').trim()
+        if (taskName !== '') one.name = taskName
+        const taskCwd = String(task?.cwd ?? '').trim()
+        if (taskCwd !== '') one.cwd = taskCwd
+        const timeout = Number.parseInt(String(task?.timeoutMs ?? ''), 10)
+        if (Number.isInteger(timeout) && timeout > 0) one.timeoutMs = timeout
+        one.continueOnError = task?.continueOnError === true
+        return one
+      })
+      if (beforeRun.length > 0) entry.beforeRun = beforeRun
+      return entry
+    }
+
+    // 多行文本 → 数组:每行一项,默认去空白与空行;args 保留空白(参数里的空格有意义,但首尾不算)
+    function arrayOfLines(value, { trim = true } = {}) {
+      const source = Array.isArray(value) ? value : String(value ?? '').split('\n')
+      return source
+        .map((item) => (trim ? String(item).trim() : String(item)))
+        .filter((item) => (trim ? item !== '' : item.trim() !== ''))
+    }
+
+    // 表单校验:返回第一条错误文案,空串表示可提交。规则与服务端一致,但更早、更具体地说出来。
+    // 服务端仍是唯一权威(saveConfigs 内部再校验一次),这里只为了避免"点保存才报错"的往返
+    function draftErrorOf(draft) {
+      const id = String(draft?.id ?? '').trim()
+      if (id === '') return '请填写 id'
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u.test(id)) return 'id 只允许字母数字开头, 可含 . _ : -'
+      if (draft?.mode === 'shell') {
+        if (String(draft?.shellCommand ?? '').trim() === '') return '请填写命令(整行)'
+      } else if (String(draft?.command ?? '').trim() === '') {
+        return '请填写命令'
+      }
+      if (draft?.buildEnabled === true) {
+        const build = draft.build ?? {}
+        if (build.mode === 'shell' ? String(build.shellCommand ?? '').trim() === '' : String(build.command ?? '').trim() === '') {
+          return '已开启编译段, 请填写编译命令'
+        }
+      }
+      const env = Array.isArray(draft?.env) ? draft.env : []
+      for (const pair of env) {
+        const key = String(pair?.key ?? '').trim()
+        const value = String(pair?.value ?? '')
+        if (key === '' && value === '') continue
+        if (key === '') return '环境变量缺少名称'
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) return `环境变量名不合法: ${key}`
+      }
+      const limit = String(draft?.instanceLimit ?? '').trim()
+      if (limit !== '' && !(/^\d+$/u.test(limit) && Number(limit) > 0)) return '实例上限必须是正整数'
+      const ready = String(draft?.readyPattern ?? '').trim()
+      if (ready !== '') {
+        try {
+          new RegExp(ready)
+        } catch {
+          return '就绪正则不是合法表达式'
+        }
+      }
+      for (const [index, task] of (Array.isArray(draft?.beforeRun) ? draft.beforeRun : []).entries()) {
+        const filled = task?.mode === 'shell' ? String(task?.shellCommand ?? '').trim() !== '' : String(task?.command ?? '').trim() !== ''
+        if (!filled) return `第 ${index + 1} 条启动前任务缺少命令`
+      }
+      return ''
+    }
+
+    // 复制一条配置:换一个不与现有 id 冲突的新 id 与显示名,其余字段逐字保留
+    function duplicateDraftOf(configurations, entry) {
+      const known = new Set((Array.isArray(configurations) ? configurations : []).map((item) => item?.id))
+      const stem = String(entry?.id ?? 'config').replace(/-copy\d*$/u, '')
+      let id = `${stem}-copy`
+      for (let n = 2; known.has(id); n += 1) id = `${stem}-copy${n}`
+      const draft = draftOfConfiguration(entry)
+      return { ...draft, id, name: `${entry?.name ?? entry?.id ?? id} (副本${id === `${stem}-copy` ? '' : ` ${id.slice(stem.length + 5)}`})` }
+    }
+
+    // 保存后的提示文案:新建、改名、编辑三种结果的措辞分开,用户从提示就能确认动作生效
+    function savedTextOf(draft, previousId) {
+      const verb = previousId === null || previousId === undefined ? '已新建配置' : previousId === draft?.id ? '已保存配置' : '已改名并保存'
+      return `${verb}: ${draft?.name || draft?.id}`
+    }
+
     /* LOGIC-END */
 
     // ---- 数据面:实例列表与日志 ----
@@ -766,6 +1663,63 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         if (!response.ok) throw new Error('HTTP ' + response.status)
         return response.json()
       })
+
+    // 写接口:同源 + JSON 是两个硬前提(route-gate 会拒绝非 JSON 的写请求)。
+    // 失败时把服务端给出的结构化错误码与文案原样带出来——UI 上的错误必须能指回配置的哪一格
+    async function apiSend(method, path, body) {
+      const response = await fetch(path, {
+        method,
+        credentials: 'same-origin',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+      })
+      let payload = null
+      try {
+        payload = await response.json()
+      } catch {
+        payload = null
+      }
+      if (!response.ok || payload?.ok !== true) {
+        const error = payload?.error ?? { code: 'http/' + response.status, message: 'HTTP ' + response.status }
+        return { ok: false, error: typeof error === 'string' ? { code: 'http/' + response.status, message: error } : error }
+      }
+      return { ok: true, body: payload }
+    }
+
+    // 读接口:配置树与运行库池都是只读快照
+    const apiGet = async (path) => {
+      const response = await fetch(path, { credentials: 'same-origin', headers: { accept: 'application/json' } })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok !== true) {
+        const error = payload?.error ?? { code: 'http/' + response.status, message: 'HTTP ' + response.status }
+        return { ok: false, error }
+      }
+      return { ok: true, body: payload }
+    }
+
+    // 错误 → 一行可读文案:优先服务端 message,其次 code,最后兜底
+    const errorTextOf = (error) => String(error?.message ?? error?.code ?? error ?? '未知错误')
+
+    // 运行库池的扁平列表:[{ key: 'node/nodejs', kind, id, label }]。
+    // 池的形状按类型分桶({ node: [...], java: [...] }),这里展开并给每条一个可选的稳定键
+    function runtimeOptionsOf(pool) {
+      if (pool === null || typeof pool !== 'object') return []
+      const options = []
+      for (const [kind, entries] of Object.entries(pool)) {
+        if (!Array.isArray(entries)) continue
+        for (const entry of entries) {
+          if (typeof entry === 'string') {
+            options.push({ key: entry, kind, id: entry, label: entry })
+            continue
+          }
+          const id = String(entry?.id ?? entry?.name ?? '')
+          if (id === '') continue
+          const label = String(entry?.label ?? entry?.displayName ?? entry?.version ?? id)
+          options.push({ key: id, kind, id, label: `${label} (${kind})` })
+        }
+      }
+      return options
+    }
 
     // 页面侧数据源:REST 快照 + bus 触发的即时刷新。订阅方拿到的是不可变快照
     function createFeed() {
@@ -985,15 +1939,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return false
     }
 
-    // 扫描:触发扫描器(M6 落地前该路由会 404,这里只提示,不抛错,更不覆盖运行列表)
-    async function scanProjects(feed, notify) {
-      try {
-        await api(API_PREFIX + '/scan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-        notify?.('扫描完成')
-      } catch (error) {
-        notify?.('扫描不可用: ' + String(error && error.message || error))
+    // 扫描:调扫描接口拿建议并交给面板。面板负责勾选与落盘,这里只做"扫描不可用"的降级说明
+    async function scanProjects() {
+      const result = await apiSend('POST', SCAN_PATH, {})
+      if (!result.ok) return { ok: false, error: errorTextOf(result.error) }
+      const body = result.body
+      return {
+        ok: true,
+        suggestions: Array.isArray(body.suggestions) ? body.suggestions : [],
+        summary: body.summary ?? {},
+        truncated: body.truncated === true,
+        existing: Array.isArray(body.existing) ? body.existing : [],
+        markers: Array.isArray(body.markers) ? body.markers : [],
+        workspace: body.workspace ?? '',
+        limits: body.limits ?? {},
       }
-      feed.refresh()
+    }
+
+    // 通知:有统一 toast 就走它,否则打到控制台(悬浮层内的提示条由调用方自己管)
+    function notify(message) {
+      if (typeof tools?.toast?.show === 'function') tools.toast.show(message)
+      else console.info(LOG_TAG + message)
     }
 
     const dot = (state) => h('span', { className: 'rd-dot rd-dot--' + toneOf(state), 'aria-hidden': true })
@@ -1026,7 +1992,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // ② 快速浮层:每服务一行(名称 + 状态点 + 时长 + 启停),底部新建与扫描
-    function QuickPeek({ runs, concurrency, now, style, onOpen, onCreate, onScan, onToggle }) {
+    function QuickPeek({ runs, concurrency, now, style, onOpen, onCreate, onScan, onToggle, onConfigs, onSettings, settingsOpen, onCloseSettings }) {
       const ordered = orderRuns(runs)
       return h('div', {
         className: 'rd-peek',
@@ -1062,7 +2028,409 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         })),
       h('div', { className: 'rd-peek__foot' },
         h('button', { type: 'button', className: 'rd-btn rd-btn--primary', onClick: onCreate }, '+ 新建'),
-        h('button', { type: 'button', className: 'rd-btn', onClick: onScan }, '⟳ 扫描')))
+        h('button', { type: 'button', className: 'rd-btn', onClick: onScan }, '⟳ 扫描'),
+        h('button', { type: 'button', className: 'rd-btn', onClick: onConfigs ?? (() => {}) }, '☰ 配置'),
+        // 设置入口与上面三个并列;浮层是纵向布局,入口自带整行底栏样式
+        h(SettingsEntryButton, { onOpen: onSettings ?? (() => {}), active: settingsOpen === true })))
+    }
+
+    // ---- 配置面板:配置树(分组折叠 + 搜索 + 增删改复制)/ 扫描勾选 / 编辑表单 / 删除确认 ----
+
+    // 开关控件:与工具条同一结构(label.switch > input + track > thumb),`data-field` 供自动化定位
+    function Switch({ checked, onChange, label, disabled, field }) {
+      return h('label', { className: 'rd-switch rd-switch--inline' },
+        h('input', {
+          type: 'checkbox',
+          checked: checked === true,
+          disabled: disabled === true,
+          'data-field': field,
+          'aria-label': label,
+          onChange: (event) => onChange(event.target.checked),
+        }),
+        h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+        h('span', null, label))
+    }
+
+    // 单行输入:label 作为可见标签,data-field 供自动化定位(值只从这里写进表单状态)
+    function FieldInput({ label, value, onChange, placeholder, field, hint, mono, type }) {
+      return h('label', { className: 'rd-field' },
+        h('span', { className: 'rd-field__label' }, label),
+        h('input', {
+          className: 'rd-input' + (mono ? ' rd-input--mono' : ''),
+          type: type ?? 'text',
+          value: value ?? '',
+          placeholder: placeholder ?? '',
+          'data-field': field,
+          'aria-label': label,
+          onChange: (event) => onChange(event.target.value),
+        }),
+        hint === undefined ? null : h('span', { className: 'rd-field__hint' }, hint))
+    }
+
+    // 配置树:按分组折叠渲染。每组头部显示 "分组名 + 条数",组内每条是"名称 + 命令摘要"与操作按钮
+    function ConfigTree({ tree, open, query, onQuery, onToggleGroup, onStart, onEdit, onDuplicate, onDelete, onNew, onScan, busy }) {
+      return h('div', { className: 'rd-tree', 'data-section': 'configs' },
+        h('label', { className: 'rd-panel__search' },
+          h('span', { 'aria-hidden': true }, '⌕'),
+          h('input', {
+            type: 'search',
+            value: query ?? '',
+            placeholder: '搜索配置名 / id / 命令',
+            'data-field': 'config-search',
+            'aria-label': '搜索配置',
+            onChange: (event) => onQuery(event.target.value),
+          })),
+        tree.length === 0
+          ? h('div', { className: 'rd-panel__empty' }, (query ?? '') === '' ? '还没有运行配置, 点「扫描」自动生成或手动新建' : '没有匹配的配置')
+          : tree.map((group) => {
+            const opened = isGroupOpen(open, group.group)
+            return h('div', { key: group.group || '~', className: 'rd-tree__group', 'data-group': group.group || '' },
+              h('button', {
+                type: 'button',
+                className: 'rd-tree__head',
+                'aria-expanded': opened ? 'true' : 'false',
+                'data-group-toggle': group.group || '',
+                onClick: () => onToggleGroup(group.group),
+              },
+              h('span', { className: 'rd-tree__chev', 'aria-hidden': true }, opened ? '▾' : '▸'),
+              h('span', { className: 'rd-tree__label' }, group.label),
+              h('span', { className: 'rd-tree__count' }, String(group.items.length))),
+              opened ? group.items.map((entry) => h('div', { key: entry.id, className: 'rd-tree__item', 'data-config': entry.id },
+                h('button', {
+                  type: 'button',
+                  className: 'rd-tree__main',
+                  title: `启动 ${entry.name ?? entry.id}`,
+                  'data-action': 'start-config',
+                  onClick: () => onStart(entry),
+                },
+                h('span', { className: 'rd-tree__name' }, entry.name ?? entry.id),
+                h('span', { className: 'rd-tree__cmd' }, commandSummaryOf(entry.run) || '(未声明命令)')),
+                h('span', { className: 'rd-tree__acts' },
+                  barButton({ className: 'rd-btn--icon', label: '编辑', 'data-action': 'edit-config', onClick: () => onEdit(entry) }, '✎'),
+                  barButton({ className: 'rd-btn--icon', label: '复制', 'data-action': 'duplicate-config', onClick: () => onDuplicate(entry) }, '⧉'),
+                  barButton({ className: 'rd-btn--icon rd-btn--danger', label: '删除', 'data-action': 'delete-config', onClick: () => onDelete(entry) }, '✕')))) : null)
+          }),
+        h('div', { className: 'rd-panel__foot', style: { borderTop: 'none', padding: 0 } },
+          h('button', { type: 'button', className: 'rd-btn rd-btn--primary', 'data-action': 'new-config', onClick: onNew, disabled: busy === true }, '+ 新建'),
+          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan', onClick: onScan, disabled: busy === true }, '⟳ 扫描'),
+          h('span', { className: 'rd-panel__spacer' })))
+    }
+
+    // 扫描结果面板:按类型分组,每条显示"名称 + 命令 + cwd",默认全不勾,已存在的显示"已存在"且开关禁用
+    function ScanPanel({ scan, selection, onToggle, onClose, onSave, onRescan, busy, error }) {
+      const groups = groupSuggestions(scan.suggestions)
+      const chosen = selectedSuggestions(scan.suggestions, selection)
+      return h('div', { className: 'rd-panel__body', 'data-section': 'scan' },
+        h('div', { className: 'rd-panel__note', 'data-scan-summary': '1' }, scanSummaryText({ suggestions: scan.suggestions, selection, truncated: scan.truncated })),
+        scan.workspace === '' ? null : h('div', { className: 'rd-panel__note' }, `扫描范围: ${scan.workspace}`),
+        scan.suggestions.length === 0
+          ? h('div', { className: 'rd-panel__empty' }, '这个工作区里没有找到可运行的工程(需要 package.json / pom.xml / go.mod / Cargo.toml / *.csproj 等清单)')
+          : groups.map((group) => h('div', { key: group.kind || '~', className: 'rd-scan__group', 'data-scan-group': group.kind || '' },
+            h('div', { className: 'rd-field__label' }, `${group.label} · ${group.items.length}`),
+            group.items.map((item) => h('div', {
+              key: scanKeyOf(item),
+              className: 'rd-scan__row',
+              'data-scan-item': scanKeyOf(item),
+              'data-exists': item.exists === true ? '1' : '0',
+            },
+            h('label', { className: 'rd-switch rd-switch--inline' },
+              h('input', {
+                type: 'checkbox',
+                checked: selection.has(scanKeyOf(item)) && isSelectable(item),
+                disabled: !isSelectable(item),
+                'data-field': 'scan-check',
+                'aria-label': `选择 ${item.name ?? item.id}`,
+                onChange: () => onToggle(item),
+              }),
+              h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' }))),
+            h('div', { className: 'rd-scan__main' },
+              h('span', { className: 'rd-scan__name' }, item.name ?? item.id),
+              h('span', { className: 'rd-scan__meta' }, `命令: ${commandSummaryOf(item.run, COMMAND_SUMMARY_LIMIT * 2) || '-'}`),
+              h('span', { className: 'rd-scan__meta' }, `目录: ${item.cwd ?? '-'}`)),
+            item.exists === true ? h('span', { className: 'rd-scan__tag' }, '已存在') : null)))),
+        error === '' ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-scan-error': '1' }, error),
+        h('div', { className: 'rd-panel__foot', style: { borderTop: 'none', padding: 0 } },
+          h('span', { className: 'rd-panel__spacer' }),
+          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan-close', onClick: onClose }, '关闭'),
+          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan-again', onClick: onRescan, disabled: busy === true }, '⟳ 重新扫描'),
+          h('button', {
+            type: 'button',
+            className: 'rd-btn rd-btn--primary',
+            'data-action': 'scan-save',
+            disabled: busy === true || chosen.length === 0,
+            onClick: onSave,
+          }, busy === true ? '保存中…' : `保存选中的 ${chosen.length} 条`)))
+    }
+
+    // 键值对编辑(环境变量):每行 key=输入 + value=输入 + 删除;末尾一个"+ 添加"
+    function PairEditor({ pairs, onChange, label, field }) {
+      const update = (index, patch) => {
+        const next = pairs.slice()
+        next[index] = { ...next[index], ...patch }
+        onChange(next)
+      }
+      return h('div', { className: 'rd-field' },
+        h('span', { className: 'rd-field__label' }, label),
+        h('div', { className: 'rd-pairs' },
+          pairs.length === 0 ? h('span', { className: 'rd-field__hint' }, '暂无, 按需添加') : pairs.map((pair, index) => h('div', { key: index, className: 'rd-pairs__row', 'data-pair': String(index) },
+            h('input', {
+              className: 'rd-input rd-input--mono rd-pairs__key',
+              value: pair.key ?? '',
+              placeholder: 'NAME',
+              'data-field': `${field}-key-${index}`,
+              'aria-label': `${label}名称 ${index + 1}`,
+              onChange: (event) => update(index, { key: event.target.value }),
+            }),
+            h('input', {
+              className: 'rd-input rd-input--mono',
+              value: pair.value ?? '',
+              placeholder: 'value',
+              'data-field': `${field}-value-${index}`,
+              'aria-label': `${label}值 ${index + 1}`,
+              onChange: (event) => update(index, { value: event.target.value }),
+            }),
+            barButton({ className: 'rd-btn--icon rd-btn--danger', label: '删除该项', 'data-action': 'pair-remove', onClick: () => onChange(pairs.filter((_, at) => at !== index)) }, '✕')))),
+        h('div', null, h('button', {
+          type: 'button',
+          className: 'rd-btn',
+          'data-action': `${field}-add`,
+          onClick: () => onChange([...pairs, { key: '', value: '' }]),
+        }, '+ 添加')))
+    }
+
+    // 命令形态切换:结构化(command + args)与整行(shellCommand)互斥,由 mode 决定写哪一边
+    function CommandFields({ draft, onChange, prefix, allowShell = true }) {
+      const seg = (mode, label) => h('button', {
+        type: 'button',
+        className: 'rd-seg__opt' + (draft.mode === mode ? ' rd-seg__opt--on' : ''),
+        'data-action': `${prefix}-mode-${mode}`,
+        'aria-pressed': draft.mode === mode ? 'true' : 'false',
+        onClick: () => onChange({ mode }),
+      }, label)
+      return h('div', { className: 'rd-form' },
+        allowShell
+          ? h('div', { className: 'rd-field__row' },
+            h('span', { className: 'rd-field__label', style: { flex: 'none' } }, '运行方式'),
+            h('div', { className: 'rd-seg' }, seg('command', '命令 + 参数'), seg('shell', '整行命令')))
+          : null,
+        draft.mode === 'shell'
+          ? h('label', { className: 'rd-field' },
+            h('span', { className: 'rd-field__label' }, '命令(整行)'),
+            h('textarea', {
+              className: 'rd-input rd-input--mono',
+              value: draft.shellCommand ?? '',
+              placeholder: '例: npm run dev -- --port 3000',
+              'data-field': `${prefix}-shell`,
+              'aria-label': '命令(整行)',
+              onChange: (event) => onChange({ shellCommand: event.target.value }),
+            }))
+          : h('div', { className: 'rd-form' },
+            h(FieldInput, {
+              label: '命令',
+              value: draft.command ?? '',
+              placeholder: '例: npm / java / ./gradlew',
+              field: `${prefix}-command`,
+              mono: true,
+              onChange: (command) => onChange({ command }),
+            }),
+            h('label', { className: 'rd-field' },
+              h('span', { className: 'rd-field__label' }, '参数(每行一个)'),
+              h('textarea', {
+                className: 'rd-input rd-input--mono',
+                value: (draft.args ?? []).join('\n'),
+                placeholder: 'run\n dev',
+                'data-field': `${prefix}-args`,
+                'aria-label': '参数(每行一个)',
+                onChange: (event) => onChange({ args: event.target.value.split('\n').map((line) => line.replace(/\s+$/u, '')).filter((line) => line.trim() !== '') }),
+              }))))
+    }
+
+    // 启动前任务编辑:IDEA Before launch tasks 的同构形态(串行、可声明失败是否继续)
+    function BeforeRunEditor({ tasks, onChange }) {
+      const update = (index, patch) => {
+        const next = tasks.slice()
+        next[index] = { ...next[index], ...patch }
+        onChange(next)
+      }
+      return h('div', { className: 'rd-field' },
+        h('span', { className: 'rd-field__label' }, '启动前任务(按顺序执行, 在编译之前)'),
+        tasks.length === 0 ? h('span', { className: 'rd-field__hint' }, '暂无。需要先跑迁移/生成代码时再添加') : null,
+        tasks.map((task, index) => h('div', { key: index, className: 'rd-task', 'data-before-task': String(index) },
+          h('div', { className: 'rd-task__head' },
+            h('span', { className: 'rd-task__title' }, `任务 ${index + 1}`),
+            h('button', {
+              type: 'button',
+              className: 'rd-btn rd-btn--icon rd-btn--danger',
+              'data-action': 'before-remove',
+              'aria-label': `删除任务 ${index + 1}`,
+              title: '删除该任务',
+              onClick: () => onChange(tasks.filter((_, at) => at !== index)),
+            }, '✕')),
+          h(FieldInput, {
+            label: '任务名(可选)',
+            value: task.name ?? '',
+            field: `before-name-${index}`,
+            onChange: (name) => update(index, { name }),
+          }),
+          h(CommandFields, {
+            draft: { mode: task.mode ?? 'command', command: task.command ?? '', args: task.args ?? [], shellCommand: task.shellCommand ?? '' },
+            prefix: `before-${index}`,
+            onChange: (patch) => update(index, patch),
+          }),
+          h('div', { className: 'rd-field__row' },
+            h(FieldInput, {
+              label: '工作目录',
+              value: task.cwd ?? '',
+              placeholder: '留空跟随配置 cwd',
+              field: `before-cwd-${index}`,
+              mono: true,
+              onChange: (cwd) => update(index, { cwd }),
+            }),
+            h(FieldInput, {
+              label: '超时(ms)',
+              value: task.timeoutMs ?? '',
+              placeholder: '120000',
+              field: `before-timeout-${index}`,
+              type: 'number',
+              onChange: (timeoutMs) => update(index, { timeoutMs }),
+            })),
+          h(Switch, {
+            checked: task.continueOnError === true,
+            label: '失败也继续启动',
+            field: `before-continue-${index}`,
+            onChange: (checked) => update(index, { continueOnError: checked }),
+          }))),
+        h('div', null, h('button', {
+          type: 'button',
+          className: 'rd-btn',
+          'data-action': 'before-add',
+          onClick: () => onChange([...tasks, { name: '', mode: 'command', command: '', args: [], shellCommand: '', cwd: '', timeoutMs: '', continueOnError: false }]),
+        }, '+ 添加启动前任务')))
+    }
+
+    // 新建 / 编辑表单:字段与配置 schema 一一对应,校验错误就地显示在底部
+    function ConfigForm({ draft, onChange, onCancel, onSave, mode, error, busy, runtimeOptions }) {
+      const set = (patch) => onChange({ ...draft, ...patch })
+      return h('div', { className: 'rd-panel__body', 'data-section': 'form' },
+        h('div', { className: 'rd-form' },
+          h('div', { className: 'rd-field__row' },
+            h(FieldInput, { label: '名称', value: draft.name, placeholder: '显示名', field: 'cfg-name', onChange: (name) => set({ name }) }),
+            h(FieldInput, { label: 'id', value: draft.id, placeholder: 'run-demo', field: 'cfg-id', mono: true, onChange: (id) => set({ id }) })),
+          h('div', { className: 'rd-field__row' },
+            h(FieldInput, { label: '类型', value: draft.type, placeholder: 'node / java / go…', field: 'cfg-type', onChange: (type) => set({ type }) }),
+            h(FieldInput, { label: '分组', value: draft.group, placeholder: '缺省按类型分组', field: 'cfg-group', onChange: (group) => set({ group }) })),
+          h(CommandFields, { draft, prefix: 'cfg', onChange: (patch) => set(patch) }),
+          h(FieldInput, {
+            label: '工作目录(cwd)',
+            value: draft.cwd,
+            placeholder: '${workspace}',
+            field: 'cfg-cwd',
+            mono: true,
+            hint: '支持 ${workspace} / ${userHome} 变量, 留空视为 ${workspace}',
+            onChange: (cwd) => set({ cwd }),
+          }),
+          h(PairEditor, { pairs: draft.env ?? [], label: '环境变量', field: 'cfg-env', onChange: (env) => set({ env }) }),
+          h('div', { className: 'rd-field' },
+            h('span', { className: 'rd-field__label' }, '运行库'),
+            h('select', {
+              className: 'rd-input',
+              value: draft.runtime ?? '',
+              'data-field': 'cfg-runtime',
+              'aria-label': '运行库',
+              onChange: (event) => set({ runtime: event.target.value }),
+            },
+            h('option', { value: '' }, '(不指定, 用系统 PATH)'),
+            (runtimeOptions ?? []).map((option) => h('option', { key: option.key, value: option.id }, option.label)))),
+          h('div', { className: 'rd-field__row' },
+            h(FieldInput, {
+              label: '就绪正则',
+              value: draft.readyPattern,
+              placeholder: '例: Listening on',
+              field: 'cfg-ready',
+              mono: true,
+              onChange: (readyPattern) => set({ readyPattern }),
+            }),
+            h('label', { className: 'rd-field' },
+              h('span', { className: 'rd-field__label' }, '实例上限'),
+              h('input', {
+                className: 'rd-input rd-input--number',
+                type: 'number',
+                min: '1',
+                value: draft.instanceLimit ?? '',
+                'data-field': 'cfg-limit',
+                'aria-label': '实例上限',
+                onChange: (event) => set({ instanceLimit: event.target.value }),
+              }))),
+          h(Switch, { checked: draft.isService === true, label: '常驻服务', field: 'cfg-service', onChange: (checked) => set({ isService: checked }) }),
+          h(Switch, { checked: draft.buildEnabled === true, label: '先编译再运行', field: 'cfg-build-on', onChange: (checked) => set({ buildEnabled: checked }) }),
+          draft.buildEnabled === true
+            ? h('div', { className: 'rd-form', 'data-section': 'build' },
+              h(CommandFields, {
+                draft: draft.build ?? { mode: 'command', command: '', args: [], shellCommand: '' },
+                prefix: 'cfg-build',
+                onChange: (patch) => set({ build: { ...(draft.build ?? {}), ...patch } }),
+              }),
+              h('div', { className: 'rd-field__row' },
+                h(FieldInput, {
+                  label: '编译目录',
+                  value: draft.build?.cwd ?? '',
+                  placeholder: '留空跟随 cwd',
+                  field: 'cfg-build-cwd',
+                  mono: true,
+                  onChange: (cwd) => set({ build: { ...draft.build, cwd } }),
+                }),
+                h(FieldInput, {
+                  label: '编译超时(ms)',
+                  value: draft.build?.timeoutMs ?? '',
+                  placeholder: '600000',
+                  field: 'cfg-build-timeout',
+                  type: 'number',
+                  onChange: (timeoutMs) => set({ build: { ...draft.build, timeoutMs } }),
+                })),
+              h(FieldInput, {
+                label: '产物(每行一个, 相对编译目录)',
+                value: (draft.build?.outputs ?? []).join('\n'),
+                placeholder: 'target/classes',
+                field: 'cfg-build-outputs',
+                mono: true,
+                onChange: (outputs) => set({ build: { ...draft.build, outputs: arrayOfLines(outputs) } }),
+              }))
+            : null,
+          h(BeforeRunEditor, { tasks: draft.beforeRun ?? [], onChange: (beforeRun) => set({ beforeRun }) })),
+        error === '' ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-form-error': '1' }, error),
+        h('div', { className: 'rd-panel__foot', style: { borderTop: 'none', padding: 0 } },
+          h('span', { className: 'rd-panel__spacer' }),
+          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'form-cancel', onClick: onCancel }, '取消'),
+          h('button', {
+            type: 'button',
+            className: 'rd-btn rd-btn--primary',
+            'data-action': 'form-save',
+            disabled: busy === true,
+            onClick: onSave,
+          }, busy === true ? '保存中…' : (mode === 'edit' ? '保存' : '创建'))))
+    }
+
+    // 删除确认:二次确认形态。危险按钮进入确认态后保持实心底 + 反白字
+    function DeleteConfirm({ entry, onCancel, onConfirm, busy }) {
+      return h('div', { className: 'rd-confirm', 'data-section': 'delete-confirm' },
+        h('span', { className: 'rd-confirm__text' }, `删除配置「${entry?.name ?? entry?.id}」?这一步不可撤销`),
+        h('button', { type: 'button', className: 'rd-btn', 'data-action': 'delete-cancel', onClick: onCancel, disabled: busy === true }, '取消'),
+        h('button', { type: 'button', className: 'rd-btn rd-btn--confirm', 'data-action': 'delete-confirm', onClick: onConfirm, disabled: busy === true }, DELETE_CONFIRM_TEXT))
+    }
+
+    // 面板外壳:标题 + 主体 + 错误位。三种视图(树/扫描/表单)共用同一个壳,视觉一致
+    function ConfigPanel({ title, onClose, children }) {
+      return h('div', {
+        className: 'rd-panel',
+        role: 'dialog',
+        'aria-label': title,
+        'data-panel': 'configs',
+        onPointerDown: (event) => event.stopPropagation(),
+      },
+      h('div', { className: 'rd-panel__head' },
+        h('span', { className: 'rd-panel__title' }, title),
+        h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'data-action': 'panel-close', 'aria-label': '关闭', title: '关闭', onClick: onClose }, '✕')),
+      children)
     }
 
     // 搜索高亮:把命中的行切成 mark 片段。查询为空时整行原样
@@ -1226,10 +2594,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       )
     }
 
-    // 新建:扫描器是 M6 的事,这里只把入口摆出来并说清现状,不假装能建
-    function notifyMissing(message) {
-      if (typeof tools?.toast?.show === 'function') tools.toast.show(message)
-      else console.info(LOG_TAG + message)
+    // 一次性提示:有统一 toast 就走它否则控制台
+    function showToast(message) {
+      notify(message)
     }
 
     // 提示条(满窗替换等一次性消息):有 toast 走统一提示,没有就退回层内的状态条
@@ -1239,6 +2606,36 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return null
       }
       return { key: Date.now(), text: message }
+    }
+
+    // 配置面板的初始状态。view 是面板内的三态:tree=配置树 / scan=扫描勾选 / form=新建与编辑
+    const INITIAL_PANEL = Object.freeze({
+      open: false,
+      view: 'tree',
+      busy: false,
+      error: '',
+      query: '',
+      openGroups: {},
+      configurations: [],
+      configPath: '',
+      runtimeOptions: [],
+      scan: null,
+      selection: new Set(),
+      draft: null,
+      editingId: null,
+      draftError: '',
+      pendingDelete: null,
+    })
+
+    // 打开面板时的数据:配置快照 + 运行库池(下拉选项)。两处失败都只降级不阻断
+    async function loadPanelData() {
+      const [configs, runtimes] = await Promise.all([apiGet(CONFIGS_PATH), apiGet(RUNTIMES_PATH)])
+      return {
+        configurations: configs.ok && Array.isArray(configs.body.configurations) ? configs.body.configurations : [],
+        configPath: configs.ok ? String(configs.body.path ?? '') : '',
+        runtimeOptions: runtimes.ok ? runtimeOptionsOf(runtimes.body.pool) : [],
+        error: configs.ok ? '' : errorTextOf(configs.error),
+      }
     }
 
     function RunDashboardOverlay() {
@@ -1617,7 +3014,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
       // 键盘:Esc 关闭浮层与侧滑窗。没有弹窗形态时不动手,免得把别的组件的 Esc 抢走
       React.useEffect(() => {
-        if (mode === 'ball') return
+        if (mode === 'ball' && panel.open !== true && settingsOpen !== true) return
         const listener = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented) return
           // 侧滑窗里正在输入搜索词:Escape 先交给输入框自己(它原生会清空输入),不清窗
@@ -1631,6 +3028,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           event.preventDefault()
           event.stopPropagation()
           prefsApplied.current = true
+          // 设置面板开着时 Esc 只收设置:它是最上面的一层,收掉后浮层与侧滑窗保持原样
+          if (settingsOpen) {
+            setSettingsOpen(false)
+            return
+          }
           // 形态与窗集合分开处理:浮层形态下只有"关浮层"一件事,窗是空的
           if (mode === 'peek') {
             setMode('ball')
@@ -1741,7 +3143,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
       const clearOne = (run) => {
         if (linesOf(run.id).length === 0) {
-          notifyMissing(EMPTY_PAIRS.clear)
+          showToast(EMPTY_PAIRS.clear)
           return
         }
         clearLog(run.id)
@@ -1749,8 +3151,156 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
       const exportOne = async (run) => {
         const ok = await downloadLog({ text: linesOf(run.id).join('\n'), name: exportFileName(run) })
-        notifyMissing(ok ? `已导出 ${exportFileName(run)}` : EMPTY_PAIRS.export)
+        showToast(ok ? `已导出 ${exportFileName(run)}` : EMPTY_PAIRS.export)
       }
+
+      // ---- 配置面板的行为:打开 / 扫描 / 保存勾选 / 新建 / 编辑 / 复制 / 删除 ----
+      // 面板状态整体放一个 state:它是一组互相牵制的字段(view 决定渲染哪一块),拆成多个 state
+      // 会让"关面板"这类动作漏掉某几项
+      const [panel, setPanel] = React.useState(INITIAL_PANEL)
+      // 设置面板:与配置面板并列的第五态。它是右侧贴边面板而非模态,开着时浮层与侧滑窗仍可交互
+      const [settingsOpen, setSettingsOpen] = React.useState(false)
+      // 同步副本:一次事件里连续两次写面板(扫描结果 → 勾选表)时,闭包里的 panel 停在上一次渲染
+      const panelRef = React.useRef(INITIAL_PANEL)
+      panelRef.current = panel
+      const patchPanel = (patch) => setPanel((current) => ({ ...current, ...patch }))
+
+      // 打开配置树:先拉配置快照与运行库池,失败只显示错误不阻断(空树仍可新建)
+      const openPanel = async () => {
+        prefsApplied.current = true
+        // 从浮层进入:面板开着时球形态保持可见(Esc 与面板关闭按钮都能退出)
+        patchPanel({ ...INITIAL_PANEL, open: true, busy: true })
+        const data = await loadPanelData()
+        setPanel((current) => current.open
+          ? { ...current, busy: false, ...data }
+          : current)
+      }
+      const closePanel = () => {
+        setPanel({ ...INITIAL_PANEL })
+      }
+      // 重新读配置快照(保存成功后刷新列表):不重置视图与其他状态
+      const refreshConfigs = async () => {
+        const data = await loadPanelData()
+        setPanel((current) => ({ ...current, ...data }))
+      }
+
+      // 扫描:结果进面板的 scan 视图,默认全不勾。失败把错误写在面板底部,不弹窗
+      const runScan = async () => {
+        patchPanel({ busy: true, error: '' })
+        const result = await scanProjects()
+        if (!result.ok) {
+          setPanel((current) => current.open
+            ? { ...current, busy: false, view: 'scan', scan: { suggestions: [], truncated: false, workspace: '' }, selection: new Set(), error: result.error }
+            : current)
+          return
+        }
+        setPanel((current) => current.open
+          ? { ...current, busy: false, view: 'scan', scan: result, selection: initialScanSelection(), error: '' }
+          : current)
+      }
+      // 扫描入口:面板没开就先打开再扫(便捷入口与浮层里的「扫描」同一条路径)
+      const scanFromPanel = async () => {
+        if (panelRef.current.open !== true) await openPanel()
+        await runScan()
+      }
+      const toggleScanItem = (item) => {
+        setPanel((current) => ({ ...current, selection: toggleScanSelection(current.selection, item) }))
+      }
+      // 保存勾选:整批提交,同名的一律由服务端跳过;结果如实汇报"新增几条、跳过几条"
+      const saveScanSelection = async () => {
+        const current = panelRef.current
+        const chosen = selectedSuggestions(current.scan?.suggestions ?? [], current.selection)
+        if (chosen.length === 0) return
+        patchPanel({ busy: true, error: '' })
+        const result = await apiSend('POST', CONFIGS_PATH, { suggestions: chosen })
+        if (!result.ok) {
+          patchPanel({ busy: false, error: `保存失败: ${errorTextOf(result.error)}` })
+          return
+        }
+        const added = Array.isArray(result.body.added) ? result.body.added : []
+        const skipped = Array.isArray(result.body.skipped) ? result.body.skipped : []
+        showToast(`已保存 ${added.length} 条配置${skipped.length > 0 ? `, 跳过 ${skipped.length} 条已存在的` : ''}`)
+        await refreshConfigs()
+        setPanel((view) => view.open ? { ...view, busy: false, view: 'tree', scan: null, selection: new Set() } : view)
+      }
+
+      // 新建 / 编辑:表单视图。editingId 为 null 表示新建
+      const openCreate = () => {
+        patchPanel({ view: 'form', draft: blankConfigurationDraft(), editingId: null, draftError: '', error: '' })
+      }
+      const openEdit = (entry) => {
+        patchPanel({ view: 'form', draft: draftOfConfiguration(entry), editingId: entry.id, draftError: '', error: '' })
+      }
+      const updateDraft = (draft) => {
+        patchPanel({ draft, draftError: draftErrorOf(draft) })
+      }
+      // 保存表单:新建走 POST /configs,编辑走 PATCH /configs/<id>(id 变了等于重命名主键)
+      const saveDraft = async () => {
+        const current = panelRef.current
+        const draft = current.draft
+        if (draft === null) return
+        const invalid = draftErrorOf(draft)
+        if (invalid !== '') {
+          patchPanel({ draftError: invalid })
+          return
+        }
+        const entry = configurationFromDraft(draft)
+        const editingId = current.editingId
+        patchPanel({ busy: true, draftError: '', error: '' })
+        const result = editingId === null
+          ? await apiSend('POST', CONFIGS_PATH, { configuration: entry })
+          : await apiSend('PATCH', CONFIGS_PATH + '/' + encodeURIComponent(editingId), { configuration: entry })
+        if (!result.ok) {
+          patchPanel({ busy: false, draftError: `保存失败: ${errorTextOf(result.error)}` })
+          return
+        }
+        showToast(savedTextOf(draft, editingId))
+        await refreshConfigs()
+        setPanel((view) => view.open ? { ...view, busy: false, view: 'tree', draft: null, editingId: null } : view)
+      }
+      // 复制:直接落盘再加一条,toast 说明新 id;失败只提示不切视图
+      const duplicateConfig = async (entry) => {
+        patchPanel({ busy: true, error: '' })
+        const result = await apiSend('POST', CONFIGS_PATH + '/' + encodeURIComponent(entry.id), {})
+        if (!result.ok) {
+          patchPanel({ busy: false, error: `复制失败: ${errorTextOf(result.error)}` })
+          return
+        }
+        showToast(`已复制为 ${result.body.configuration?.id ?? ''}`)
+        await refreshConfigs()
+        patchPanel({ busy: false })
+      }
+      // 删除是两步:先在树里选中一条(pendingDelete),再在确认条上点"确认删除"
+      const askDelete = (entry) => {
+        patchPanel({ pendingDelete: entry, error: '' })
+      }
+      const cancelDelete = () => {
+        patchPanel({ pendingDelete: null })
+      }
+      const confirmDelete = async () => {
+        const target = panelRef.current.pendingDelete
+        if (target === null || target === undefined) return
+        patchPanel({ busy: true })
+        // DELETE 也要带 JSON 体:route-gate 的写方法只接受 application/json
+        const result = await apiSend('DELETE', CONFIGS_PATH + '/' + encodeURIComponent(target.id), {})
+        if (!result.ok) {
+          patchPanel({ busy: false, pendingDelete: null, error: `删除失败: ${errorTextOf(result.error)}` })
+          return
+        }
+        showToast(`已删除 ${target.name ?? target.id}`)
+        await refreshConfigs()
+        patchPanel({ busy: false, pendingDelete: null })
+      }
+      // 从树里启动一条配置:等同浮层行的启停,但只做"启动"(树里不显示停止按钮)
+      const startConfig = async (entry) => {
+        const started = await toggleRun({ id: '', configId: entry.id, state: 'stopped' })
+        feed.refresh()
+        const runId = started?.id ?? ''
+        showToast(runId === '' ? `已请求启动 ${entry.name ?? entry.id}` : `已启动 ${entry.name ?? entry.id}`)
+        if (runId !== '') closePanel()
+      }
+      const panelTree = filterConfigTree(groupConfigurations(panel.configurations), panel.query)
+
       // 右栏避让:每帧现读宿主变量,右栏拖宽后窗跟着让位
       const avoid = rightSidebarAvoid(() => (typeof getComputedStyle === 'function'
         ? getComputedStyle(document.documentElement).getPropertyValue(RIGHT_SIDEBAR_VAR).trim()
@@ -1906,6 +3456,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         ballBox
           ? h(FloatBall, { key: 'ball', summary, drag, style: ballBox, pending, covered: ballCovered, ballRef, onClick: onBallClick })
           : null,
+        // 面板外的点击:面板是浮层里的卡片,点卡片外即关(删除确认先撤)。放在独立容器里,
+        // 由容器自身的点击处理收口,不依赖事件冒泡路径上有没有别的元素
+        panel.open
+          ? h('div', {
+            key: 'panel-scrim',
+            className: 'rd-panel__scrim',
+            'aria-hidden': true,
+            // 与 scrim 自己的点击不同:宿主 exporter 会在冒泡路径上合成 click,触发点可能落在面板内部,
+            // 所以热路径(穿透会被宿主再次合成,且历史不是对象也不行)一律不回退
+            onPointerDown: (event) => {
+              event.stopPropagation()
+              event.preventDefault()
+              if (typeof event.composedPath === 'function') {
+                const trimmed = event.composedPath().filter((node) => node !== event.currentTarget)
+                if (trimmed.some((node) => node?.nodeType === 1 && node.closest?.('.rd-panel') !== null)) return
+              }
+              if (panelRef.current.pendingDelete !== null) setPanel((current) => ({ ...current, pendingDelete: null }))
+              else setPanel({ ...INITIAL_PANEL })
+            },
+          })
+          : null,
         mode === 'peek' && peekAt
           ? h('div', { key: 'peek', ref: peekRef }, h(QuickPeek, {
             runs,
@@ -1913,10 +3484,81 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             now,
             style: peekAt,
             onOpen: openDrawer,
-            onCreate: () => notifyMissing('新建配置尚未实现(M6 扫描器落地后可用)'),
-            onScan: () => { void scanProjects(feed, notifyMissing) },
+            onCreate: () => { void openPanel().then(() => openCreate()) },
+            onScan: () => { void scanFromPanel() },
             onToggle: (run) => { void toggleRun(run) },
+            onConfigs: () => { void openPanel() },
+            // 设置入口与配置面板互斥:两个右侧面板同时开会让 Escape 归属不明,
+            // 打开设置先收掉配置面板
+            onSettings: () => {
+              setPanel({ ...INITIAL_PANEL })
+              setSettingsOpen(true)
+            },
+            settingsOpen,
+            onCloseSettings: () => setSettingsOpen(false),
           }))
+          : null,
+        // 设置面板:挂在浮层根内继承 --rd-* 令牌,自身右侧贴边、无遮罩,不是模态
+        settingsOpen
+          ? h(SettingsPanel, { key: 'settings', runs, onClose: () => setSettingsOpen(false) })
+          : null,
+        // 配置面板:与三态并列的第四层,关掉回到原来的形态。Esc 由下面的监听统一处理
+        panel.open
+          ? h(ConfigPanel, {
+            title: panel.view === 'scan'
+              ? '扫描结果 — 勾选后保存'
+              : panel.view === 'form'
+                ? (panel.editingId === null ? '新建运行配置' : `编辑配置 — ${panel.editingId}`)
+                : '运行配置',
+            onClose: closePanel,
+          },
+          panel.pendingDelete === null ? null : h(DeleteConfirm, {
+            entry: panel.pendingDelete,
+            busy: panel.busy,
+            onCancel: cancelDelete,
+            onConfirm: () => { void confirmDelete() },
+          }),
+          panel.view === 'scan'
+            ? h(ScanPanel, {
+              scan: panel.scan ?? { suggestions: [], truncated: false, workspace: '' },
+              selection: panel.selection,
+              busy: panel.busy,
+              error: panel.error,
+              onToggle: toggleScanItem,
+              onClose: closePanel,
+              onRescan: () => { void runScan() },
+              onSave: () => { void saveScanSelection() },
+            })
+            : panel.view === 'form'
+              ? h(ConfigForm, {
+                draft: panel.draft ?? blankConfigurationDraft(),
+                mode: panel.editingId === null ? 'create' : 'edit',
+                error: panel.draftError,
+                busy: panel.busy,
+                runtimeOptions: panel.runtimeOptions,
+                onChange: updateDraft,
+                onCancel: () => patchPanel({ view: 'tree', draft: null, editingId: null, draftError: '' }),
+                onSave: () => { void saveDraft() },
+              })
+              : h('div', { className: 'rd-panel__body' },
+                panel.error === '' ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-panel-error': '1' }, panel.error),
+                panel.busy && panel.configurations.length === 0
+                  ? h('div', { className: 'rd-panel__empty' }, '加载中…')
+                  : h(ConfigTree, {
+                    tree: panelTree,
+                    open: panel.openGroups,
+                    query: panel.query,
+                    busy: panel.busy,
+                    onQuery: (query) => patchPanel({ query }),
+                    onToggleGroup: (group) => patchPanel({ openGroups: toggleGroupOpen(panel.openGroups, group) }),
+                    onStart: (entry) => { void startConfig(entry) },
+                    onEdit: openEdit,
+                    onDuplicate: (entry) => { void duplicateConfig(entry) },
+                    onDelete: askDelete,
+                    onNew: openCreate,
+                    onScan: () => { void runScan() },
+                  }),
+                panel.configPath === '' ? null : h('div', { className: 'rd-panel__note' }, `配置文件: ${panel.configPath}`)))
           : null,
         // 窗之间中断:少于三扇时,窗与窗之间的空隙必须能点到底下的界面。
         // overlay 根是 click-through,直接塞进去的 aside 却是 auto——它会盖住整行,所以用容器明令穿透
@@ -2104,6 +3746,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       inject: ['slots'],
       apply(ctx) {
         ensureStyle(document)
+        // 设置页样式是独立节点(独立 style id),与主样式分开注入,互不覆盖
+        settingsModule.ensureSettingsStyle(document)
         ctx.effect(() => mountOverlay(ctx), 'run-dashboard overlay')
         // 代码详情页按钮:缺槽时这里只告警不抛错,悬浮层不受影响
         ctx.effect(() => mountDocumentAction(ctx), 'run-dashboard document action')

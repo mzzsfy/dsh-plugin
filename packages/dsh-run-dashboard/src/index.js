@@ -9,9 +9,11 @@ import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
 import { resolveShell } from './lib/command.mjs'
 import { loadConfigs, saveConfigs } from './lib/config.mjs'
-import { createRegistry, DEFAULT_MAX_CONCURRENT } from './lib/registry.mjs'
+import { createRegistry } from './lib/registry.mjs'
+import { createSettingsStore, DEFAULT_SETTINGS } from './lib/settings.mjs'
 import { createRuntimePool, RUNTIME_FILE_ENV } from './lib/runtime.mjs'
 import { attachSection, createToolFace, registerToolFace } from './lib/toolface.mjs'
+import { resolveWorkspace } from './lib/workspace.mjs'
 import { API_PREFIX, createRouter, ROUTES } from './routes.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
@@ -50,22 +52,20 @@ export function probeCapabilities(ctx) {
   }
 }
 
-// 工作目录与 shell:优先采信宿主 subprocess 报的终端环境(它描述子进程的生存世界),
-// 拿不到时回落到宿主进程 cwd 与平台默认 shell。
-async function resolveExecutionEnvironment(ctx, platform) {
-  let cwd = process.cwd()
+// 工作目录与 shell:工作目录跟随宿主工作区(不再跟随进程启动目录),见 lib/workspace.mjs;
+// shell 优先采信宿主 subprocess 报的终端默认 shell,拿不到时按平台回落。
+async function resolveExecutionEnvironment(ctx, platform, { workspaceOption, env = process.env, logger = console } = {}) {
+  const resolved = resolveWorkspace(ctx, { option: workspaceOption, env, logger })
   let shell
   try {
     const subprocess = typeof ctx.get === 'function' ? ctx.get('subprocess') : undefined
     const environment = await subprocess?.terminalEnvironment?.()
     const hostShell = environment?.defaultShell
     if (typeof hostShell === 'string' && hostShell !== '') shell = hostShell
-    const hostCwd = environment?.cwd
-    if (typeof hostCwd === 'string' && hostCwd !== '') cwd = hostCwd
   } catch {
-    // 终端环境探测失败不阻断:回落值本身就是合法配置
+    // 终端环境探测失败不阻断:shell 回落值本身就是合法配置
   }
-  return { cwd, shell: resolveShell(shell, platform), platform }
+  return { cwd: resolved.workspace, workspaceSource: resolved.source, workspaceReason: resolved.reason, shell: resolveShell(shell, platform), platform }
 }
 
 export function apply(ctx, options = {}) {
@@ -83,6 +83,19 @@ export function apply(ctx, options = {}) {
 
   let environment = null
   let runtime = null
+  // 设置文件是并发上限的唯一真源;options 里的同名字段是"首次落盘前的默认值",
+  // 优先级:已存设置 > options > queue.mjs 常量。
+  const defaults = {
+    maxConcurrent: options.maxConcurrent ?? DEFAULT_SETTINGS.maxConcurrent,
+    instanceLimit: options.instanceLimit ?? DEFAULT_SETTINGS.instanceLimit,
+  }
+  const settingsStore = createSettingsStore({ dataDir, defaults, logger: console })
+  let settings = { ...defaults }
+
+  async function loadSettings() {
+    const loaded = await settingsStore.load()
+    settings = loaded.ok ? { ...defaults, ...loaded.value } : { ...defaults }
+  }
 
   // 运行库池:文件位置可被 env 或 options 重定向(测试必须落在临时目录)
   const runtimes = createRuntimePool({
@@ -107,7 +120,13 @@ export function apply(ctx, options = {}) {
   }
 
   const environmentOf = async () => {
-    if (environment === null) environment = await resolveExecutionEnvironment(ctx, platform)
+    if (environment === null) {
+      environment = await resolveExecutionEnvironment(ctx, platform, {
+        workspaceOption: options.workspace,
+        env: process.env,
+        logger: console,
+      })
+    }
     return environment
   }
 
@@ -119,8 +138,9 @@ export function apply(ctx, options = {}) {
       dataDir,
       platform,
       shell: resolved.shell,
-      maxConcurrent: options.maxConcurrent,
-      instanceLimit: options.instanceLimit,
+      // 并发上限来自设置文件,注册表只吃参数,内部闸门不需要知道设置从哪来
+      maxConcurrent: settings.maxConcurrent,
+      instanceLimit: settings.instanceLimit,
       publish,
     })
     registry.startReconciler()
@@ -139,14 +159,84 @@ export function apply(ctx, options = {}) {
       platform,
       workspace: resolved.cwd,
       configs,
+      defaults,
+      maxConcurrent: settings.maxConcurrent,
+      instanceLimit: settings.instanceLimit,
+      // 设置改完立刻换表:新注册表接住全部在跑实例(不停进程、不丢日志游标),再回收旧表
+      onSettingsChanged: (next) => rebaseExecution(next),
     })
-    runtime = { registry, router, runtimes, configs, workspace: resolved.cwd }
+    runtime = {
+      registry,
+      router,
+      runtimes,
+      configs,
+      workspace: resolved.cwd,
+      workspaceSource: resolved.workspaceSource,
+      workspaceReason: resolved.workspaceReason,
+    }
     return runtime
+  }
+
+  /**
+   * 换表:并发上限在注册表建期固定,换值只能重建。
+   * 顺序是"先交给新表、再回收旧表":旧表在交出记录后不再持有它们,
+   * dispose 也因此只回收自己剩下的终态记录,在跑的实例一个都不会被关掉。
+   * @returns `{ ok: true, handoff }` 或 `{ ok: false, error }`
+   */
+  async function rebaseExecution(next) {
+    const target = {
+      maxConcurrent: next.maxConcurrent ?? settings.maxConcurrent,
+      instanceLimit: next.instanceLimit ?? settings.instanceLimit,
+    }
+    if (target.maxConcurrent === settings.maxConcurrent && target.instanceLimit === settings.instanceLimit) {
+      return { ok: true, unchanged: true }
+    }
+    const previous = runtime
+    // 执行面还没装配:没有实例要迁。这里不能回 unchanged——按定义新值尚未在运行期生效,
+    // 只有真的重建过闸门才叫 applied
+    if (previous === null) {
+      settings = { ...target }
+      return { ok: true, applied: false }
+    }
+    try {
+      const previousSettings = { ...settings }
+      settings = { ...target }
+      const fresh = await bootExecution(await environmentOf())
+      // 终态记录也一起交:UI 的历史列表不应该因为换了个上限就空掉
+      const transferred = previous.registry.handoff({ all: true, to: fresh.registry })
+      const adopted = fresh.registry.adopt(transferred)
+      if (adopted.rejected.length > 0) {
+        // 有实例超出新上限:整体回滚到旧表,绝不留一半在新表一半在旧表——
+        // 两套闸门各记一半名额,再点启动就会多放出去一条真 PTY
+        const back = fresh.registry.handoff({ all: true, to: previous.registry })
+        previous.registry.adopt(back)
+        await fresh.registry.dispose()
+        runtime = previous
+        settings = { ...previousSettings }
+        console.warn(`${LOG_TAG}设置未生效: ${adopted.rejected.length} 个实例超出新的单配置上限 ${target.instanceLimit}`)
+        return {
+          ok: false,
+          error: {
+            code: 'settings/adopt',
+            message: `${adopted.rejected.length} 个实例超出新的单配置上限 ${target.instanceLimit}, 请先停止它们再改`,
+          },
+        }
+      }
+      await previous.registry.dispose()
+      return { ok: true, adopted: adopted.adopted.length }
+    } catch (error) {
+      // 换表失败:重启宿主或下次装配时会读到已落盘的新值
+      settings = { ...target }
+      console.warn(`${LOG_TAG}换表失败, 新设置已落盘, 重启宿主后生效: ${String(error && error.message || error)}`)
+      return { ok: false, error: { code: 'settings/rebuild', message: String(error && error.message || error) } }
+    }
   }
 
   // 执行面懒装配:只有真的用到 PTY 才建注册表与定时对账,纯健康探测不落任何东西
   const runtimeOf = async () => {
     if (runtime !== null) return runtime
+    // 设置先于注册表读:上限在建注册表那一刻就必须是文件里的值
+    await loadSettings()
     return bootExecution(await environmentOf())
   }
 
@@ -199,6 +289,9 @@ export function apply(ctx, options = {}) {
             const capabilities = probeCapabilities(ctx)
             // 健康检查发生在 router 就绪前后两个阶段,并发统计要在实例存在时才有值
             const live = runtime === null ? null : runtime.registry
+            // 执行面还没装配时,上限按磁盘设置回报(与装配后闸门实际拿到的是同一来源);
+            // 这一步不建注册表、不落任何东西,纯健康探测仍保持只读
+            if (live === null) await loadSettings()
             sendJson(res, 200, {
               ok: true,
               plugin: name,
@@ -206,12 +299,17 @@ export function apply(ctx, options = {}) {
               platform: PLATFORM,
               dataDir,
               workspace: resolved.cwd,
+              // 工作目录从哪来:registry=宿主工作区服务, cwd=回落进程启动目录(此时 reason 说明原因)
+              workspaceSource: resolved.workspaceSource,
+              workspaceReason: resolved.workspaceReason,
               defaultShell: resolved.shell,
               runtimeFile: runtimes.file,
               runtimeFileEnv: RUNTIME_FILE_ENV,
               bus: bus !== null,
-              // 实例还没建起来时给出与注册表一样的默认上限,健康检查口径始终一致
-              concurrency: live !== null ? live.concurrency() : { running: 0, queued: 0, limit: DEFAULT_MAX_CONCURRENT },
+              // 实例还没建起来时给出与装配后一样的上限,健康检查口径始终一致
+              concurrency: live !== null
+                ? live.concurrency()
+                : { running: 0, queued: 0, limit: settings.maxConcurrent },
               runs: live?.list() ?? [],
               capabilities,
               enabled: capabilities.spawnTerminal,
