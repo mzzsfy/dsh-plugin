@@ -3640,6 +3640,25 @@ window.__ModuleLoader__.load({
     }
     // squarified treemap: 按面积比例切矩形, 每行取最接近正方形的切法。
     // flex 布局做不出真云图 —— 弹性盒子会把每行撑满, 最后所有块一样大, 面积维度等于没有
+    // 小于这个边长的块肉眼看不见, 只会把大块切出锯齿: 把它们并进同一块
+    const FLOW_MIN_SIDE = 2
+    // 被并进来的小块合成一块, 用一个不会与真实板块冲突的 code
+    const FLOW_OTHERS_CODE = '__others__'
+    // 权重过分倾斜时(49 个板块里既有 1400 亿也有 5 亿), 逐块切会得到一堆看不见的碎条。
+    // 先把太小的权重并入最后一块, 保证每个可见块都有可读面积
+    const mergeTinyWeights = (weights, width, height) => {
+      const total = weights.reduce((sum, value) => sum + value, 0)
+      if (!(total > 0) || !(width > 0) || !(height > 0)) return weights
+      // 判断依据是"能分到多长的一条边": 面积够但被切成长条一样看不见
+      const minShare = FLOW_MIN_SIDE / Math.max(width, height)
+      const big = [], small = []
+      for (const weight of weights) (weight / total >= minShare ? big : small).push(weight)
+      if (!small.length) return weights
+      // 全部都很小(例如内层很多微盘股)时不能合并到只剩一块, 那等于没有内容
+      if (!big.length) return weights
+      const merged = small.reduce((sum, value) => sum + value, 0)
+      return [...big, merged]
+    }
     const treemapLayout = (weights, width, height) => {
       const total = weights.reduce((sum, value) => sum + value, 0)
       if (!(total > 0) || !(width > 0) || !(height > 0)) return weights.map(() => ({ x: 0, y: 0, w: 0, h: 0 }))
@@ -3695,8 +3714,14 @@ window.__ModuleLoader__.load({
     const FLOW_STOCK_LABEL_W = 54, FLOW_STOCK_LABEL_H = 30
 
     function FlowGrid({ board, tiles }) {
-      const boxes = treemapLayout(tiles.map(tile => tile.weight), FLOW_CANVAS_W, FLOW_CANVAS_H)
-      return h('div', { className: 'ssb-flow-grid', 'aria-label': '板块涨跌云图' }, tiles.map((tile, index) => {
+      // 太小的板块并成一块, 否则 49 个板块里那十几个微小的会被切成看不见的碎条,
+      // 还把相邻的大块啃出锯齿。合并后仍是一块可见面积, 悬浮能看到是哪些
+      const merged = mergeTinyWeights(tiles.map(tile => tile.weight), FLOW_CANVAS_W, FLOW_CANVAS_H)
+      const shown = merged.length === tiles.length ? tiles : [...tiles.slice(0, merged.length - 1), {
+        code: FLOW_OTHERS_CODE, name: `其他 ${tiles.length - merged.length + 1} 个`, changePct: null, weight: merged[merged.length - 1], others: tiles.slice(merged.length - 1),
+      }]
+      const boxes = treemapLayout(shown.map(tile => tile.weight), FLOW_CANVAS_W, FLOW_CANVAS_H)
+      return h('div', { className: 'ssb-flow-grid', 'aria-label': '板块涨跌云图' }, shown.map((tile, index) => {
         const box = boxes[index]
         const stocks = board.members?.[tile.code] ?? []
         return h('div', {
@@ -4535,7 +4560,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, treemapLayout, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, treemapLayout, mergeTinyWeights, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

@@ -75,3 +75,21 @@ test('TM05 双层嵌套: 行业内的个股铺满该行业块', () => {
   assert.ok(Math.abs(areas[0] / areas[1] - 3) < 1e-6, '内部面积比等于市值比')
   assert.ok(Math.abs(areas[0] + areas[1] - outer[0].w * outer[0].h) < 1e-6, '内部铺满行业块')
 })
+
+// 权重高度倾斜时(真实数据里最大与最小差 265 倍), 逐块切会得到一堆看不见的碎条,
+// 还把大块切出锯齿。太小的块要并起来, 而不是画成 1px 的线
+test('TM06 极小权重合并, 不留碎条', () => {
+  const { treemapLayout } = load()
+  // 一个巨块加 40 个极小块: 按原样切, 极小块边长不足 1px
+  const weights = [10000, ...Array.from({ length: 40 }, () => 1)]
+  const merged = load().mergeTinyWeights(weights, 1000, 600)
+  assert.ok(merged.length < weights.length, '小块被合并')
+  const rects = treemapLayout(merged, 1000, 600)
+  for (const r of rects) assert.ok(Math.min(r.w, r.h) > 0.5, `没有碎条: ${r.w.toFixed(2)}x${r.h.toFixed(2)}`)
+})
+
+test('TM07 权重均匀时不合并', () => {
+  const { mergeTinyWeights } = load()
+  const weights = [5, 4, 3, 2, 1]
+  assert.deepEqual(mergeTinyWeights(weights, 1000, 600), weights, '均匀分布不需要合并')
+})
