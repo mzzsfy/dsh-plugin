@@ -12,7 +12,7 @@ import { finnhub } from './providers/finnhub.mjs'
 import { binance } from './providers/binance.mjs'
 import { lbank } from './providers/lbank.mjs'
 import { openState, digest } from './state.mjs'
-import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, tickPeriodMs } from './schemas.mjs'
+import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, FLOW_ROUTE_MIGRATION, FLOW_MARKET_LIST, tickPeriodMs } from './schemas.mjs'
 import { createWatchlistService } from './service.mjs'
 import { mergePortfolio, exportPortfolio } from './portfolio.mjs'
 import { createBudget } from './budget.mjs'
@@ -164,6 +164,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 存量配置升级: 分时能力独立后没有 trend 路由的库在打开时补齐。
     // 补齐失败不该让整个面板躺下(面板可用性高于分时), 记下原因继续, 与目录预热同构
     try { await ensureTrendRoutes() } catch (e) { ensureError = { message: `分时来源补齐失败：${e.message}`, at: now() } }
+    try { await ensureFlowRoutes() } catch (e) { ensureError = { message: `板块来源补齐失败：${e.message}`, at: now() } }
     await refreshCredentialPresence(false)
     // 自选行情只需要对应市场的日历；证券目录由明确的浏览或手动请求触发。
     ensureCaches = () => {
@@ -457,6 +458,27 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       return spare ? { ...route, fallbackInstanceIds: [...route.fallbackInstanceIds, spare.fallback], failoverMode: 'network' } : route
     }
     await state.mutate({ operationId: randomUUID(), expectedRevision: control.revision, action: 'trend-routes', payload: { added: missing.map(r => r.id), spared: spares.map(s => s.id) } }, current => ({ ...current, routeMigration: TREND_ROUTE_MIGRATION, routes: [...current.routes.map(patch), ...missing], routingRevision: missing.length || spares.length ? current.routingRevision + 1 : current.routingRevision }))
+  }
+
+  // 板块云图上线前的存量配置没有 flow 路由: 新能力只出现在 defaultConfig 里, 已固化的用户配置
+  // 永远补不上, 云图点开就是一片空白。按适配器的能力声明补齐, 与分时那次迁移同一套做法
+  async function ensureFlowRoutes() {
+    const control = state.get()
+    if (control.routeMigration >= FLOW_ROUTE_MIGRATION) return
+    const declared = registry.descriptors()
+    const capable = (instance, market) => {
+      const descriptor = declared.find(d => d.adapterId === instance.adapterId)
+      return supportsTarget(descriptor, 'flow', market)
+    }
+    const missing = []
+    for (const market of FLOW_MARKET_LIST) {
+      if (control.routes.some(r => r.market === market && r.capability === 'flow')) continue
+      const target = control.providers.map(p => p).find(instance => instance.enabled !== false && capable(instance, market))
+      if (target) missing.push({ id: `${market.toLowerCase()}-flow`, capability: 'flow', market, instrument: MARKET_META[market].instrument, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+    }
+    // 一条也补不出来说明只是暂时没有板块源: 不烧迁移标记, 之后装上能声明 flow 的源还能自动补
+    if (!missing.length) return
+    await state.mutate({ operationId: randomUUID(), expectedRevision: control.revision, action: 'flow-routes', payload: { added: missing.map(r => r.id) } }, current => ({ ...current, routeMigration: FLOW_ROUTE_MIGRATION, routes: [...current.routes, ...missing], routingRevision: current.routingRevision + 1 }))
   }
 
   // 分时离线兜底: 只续在当日真实分时后面。

@@ -456,3 +456,26 @@ test('真实 version 1 存量文件升级后照常打开', async () => {
   await app.close()
   await rm(dir, { recursive: true, force: true })
 })
+
+// 存量配置里没有 flow 路由: 新能力只在 defaultConfig 里出现, 已固化的用户配置永远补不上,
+// 结果就是云图点开一片空白。按能力声明补齐, 与分时那次迁移同一套做法
+test('存量配置缺 flow 路由时启动补齐', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-flow-mig-'))
+  const facility = () => new DomainFacility({ storage: { backend: { get: () => new JsonStorageBackend(dir) } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'isolated' })
+  const sina = { descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog', 'flow'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'], flow: ['XSHG', 'XSHE'] }, markets: ['XSHG', 'XSHE'], instruments: ['equity'], maxQuoteBatch: 40 }, async probe() { return { status: 'ready' } }, async catalog() { return { items: [security], complete: true } }, async calendar() { return { items: [] } }, async quotes() { return { items: [] } }, async flow() { return { items: [] } } }
+  const first = await createApplication({ storageDomain: facility(), providers: [sina], env: {}, now: () => 1000 })
+  await first.configuration({ ...operation(), payload: { providers: [{ ...provider('sn-one', 'sina'), credentialRef: null }], routes: [route('sn-one', 'XSHG', 'catalog')] } })
+  await first.close()
+  // 存量文件里把迁移标记压回旧值, 模拟云图上线前保存的配置
+  const file = join(dir, 'stock_assistant.json'), raw = JSON.parse(await readFile(file, 'utf8'))
+  raw.tables.control.root.routes = raw.tables.control.root.routes.filter(r => r.capability !== 'flow')
+  raw.tables.control.root.routeMigration = 2
+  await writeFile(file, JSON.stringify(raw))
+  const second = await createApplication({ storageDomain: facility(), providers: [sina], env: {}, now: () => 1000 })
+  const flows = second.snapshot().control.routes.filter(r => r.capability === 'flow')
+  assert.deepEqual(flows.map(r => r.market).sort(), ['XSHE', 'XSHG'], '沪深各补一条')
+  assert.ok(flows.every(r => r.primaryInstanceId === 'sn-one'), '沿用声明了 flow 的来源')
+  assert.equal(second.snapshot().control.routeMigration, 3, '迁移标记推进')
+  await second.close()
+  await rm(dir, { recursive: true, force: true })
+})

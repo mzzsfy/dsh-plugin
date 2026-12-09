@@ -158,6 +158,9 @@ export function parseConfiguration(value) {
 }
 // 分时路由的迁移版本: 存量库只补一次(补缺失路由 + 给单源分时登记备源), 用户随后删掉分时路由不该在下次启动被复活
 export const TREND_ROUTE_MIGRATION = 2
+// 有板块来源的市场: 新浪只覆盖沪深, 其余市场没有免凭据来源, 不为它们造路由
+export const FLOW_MARKET_LIST = ['XSHG', 'XSHE']
+export const FLOW_ROUTE_MIGRATION = 3
 export const controlSchema = z.object({ revision: z.number().int().nonnegative(), routingRevision: z.number().int().nonnegative(), routeMigration: z.number().int().nonnegative().default(0), watchlist: z.object({ order: z.array(z.string()).max(100), items: z.record(z.string(), securitySchema.safeExtend({ alias: z.string(), pinned: z.boolean(), marks: marksSchema, quantity: quantitySchema, tags: z.array(tagName).max(MAX_TAGS).refine(list => new Set(list).size === list.length, '标签不能重复').default([]) })) }), preferences: preferencesSchema, providers: z.array(providerSchema), routes: z.array(routeSchema), operations: z.array(z.object({ id: z.uuid(), hash: z.string(), at: z.number(), result: z.object({ revision: z.number() }).passthrough(), action: z.string() })).max(256) }).superRefine((control, ctx) => {
   const w = control.watchlist
   if (new Set(w.order).size !== w.order.length || w.order.length !== Object.keys(w.items).length || w.order.some(id => w.items[id]?.id !== id)) ctx.addIssue({ code: 'custom', message: '自选序列与证券不一致' })
@@ -333,4 +336,4 @@ export const defaultConfig = () => {
   for (const entry of routes) if (entry.capability === 'info') entry.id = 'info-global'
   return { providers, routes }
 }
-export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: TREND_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED, requestLog: DEFAULT_REQUEST_LOG }, ...defaultConfig(), operations: [] })
+export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: FLOW_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED, requestLog: DEFAULT_REQUEST_LOG }, ...defaultConfig(), operations: [] })
