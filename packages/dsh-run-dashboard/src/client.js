@@ -289,8 +289,11 @@ const settingsBuild = (React, h) => {
   const SETTINGS_CSS = `
 .rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}
 .rd-set *{box-sizing:border-box}
-/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态 */
-.rd-set__panel{position:fixed;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
+/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态。
+   根节点必须自己占满浮层:内部面板是 fixed,fixed 子节点不参与父级尺寸,
+   否则 aside 高度塌成 0(Playwright 与读屏都把整块判成不可见) */
+.rd-set{position:absolute;inset:0;pointer-events:none}
+.rd-set__panel{position:absolute;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
 @keyframes rd-set-slide{from{transform:translateX(24px);opacity:0}}
 .rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}
 .rd-set__title{display:grid;gap:2px;min-width:0}
@@ -3000,6 +3003,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const peekAt = mode === 'peek' && viewport ? anchorPlacement({ ball: ballCenter, width: peekSize.width, viewport, peek: peekSize.height }) : null
 
       const summary = ballSummary(runs)
+      // 配置面板与设置面板的开关:必须早于 onBallClick 与 Esc 监听声明。
+      // 点球收起浮层时要顺手收掉设置面板,否则会留下没有入口的孤儿面板
+      const [panel, setPanel] = React.useState(INITIAL_PANEL)
+      const [settingsOpen, setSettingsOpen] = React.useState(false)
       // 单手势循环:球在 ① ↔ ② 之间切;③ 时点球回到 ①
       const onBallClick = () => {
         // 拖动松手后的合成 click:不改形态,标记复位即可(位置已在 settle 里落定)
@@ -3009,8 +3016,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }
         // 用户动手了:从此偏好以界面为准,回写闸门打开(与 setMode 同一次事件,顺序稳定)
         prefsApplied.current = true
-        // ③ → ① 一律回球形态:窗口开着时点球是"收起",不能把窗口留在原地只换个形态
-        setMode((current) => (current === 'ball' ? 'peek' : 'ball'))
+        // ③ → ① 一律回球形态:窗口开着时点球是"收起",不能把窗口留在原地只换个形态。
+        // 设置面板同理:它属于浮层,收起浮层时必须一起收,否则会留下一个没有入口的孤儿面板。
+        // 更新函数必须是纯的(React 可能重复执行),所以先读当前形态再决定要不要收面板
+        const nextMode = mode === 'ball' ? 'peek' : 'ball'
+        if (nextMode === 'ball') setSettingsOpen(false)
+        setMode(nextMode)
       }
       // 键盘:Esc 关闭浮层与侧滑窗。没有弹窗形态时不动手,免得把别的组件的 Esc 抢走
       React.useEffect(() => {
@@ -3054,7 +3065,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }
         document.addEventListener('keydown', listener)
         return () => document.removeEventListener('keydown', listener)
-      }, [mode])
+      // settingsOpen 与 panel.open 必须进依赖:监听器闭包只认绑定那一刻的值,
+      // 少一项就会拿旧值判断"当前开着哪一层",Esc 于是收错层
+      }, [mode, settingsOpen, panel.open])
       // 球在 ③ 形态下被窗压住:此刻点球实际点到的是窗。用捕获监听把这次点击理解为
       // "回到球形态",否则点球看起来没反应,用户被迫拖开窗才能点球
       React.useEffect(() => {
@@ -3156,10 +3169,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
       // ---- 配置面板的行为:打开 / 扫描 / 保存勾选 / 新建 / 编辑 / 复制 / 删除 ----
       // 面板状态整体放一个 state:它是一组互相牵制的字段(view 决定渲染哪一块),拆成多个 state
-      // 会让"关面板"这类动作漏掉某几项
-      const [panel, setPanel] = React.useState(INITIAL_PANEL)
-      // 设置面板:与配置面板并列的第五态。它是右侧贴边面板而非模态,开着时浮层与侧滑窗仍可交互
-      const [settingsOpen, setSettingsOpen] = React.useState(false)
+      // 会让"关面板"这类动作漏掉某几项。(panel 与 settingsOpen 已上移到 onBallClick 之前声明)
       // 同步副本:一次事件里连续两次写面板(扫描结果 → 勾选表)时,闭包里的 panel 停在上一次渲染
       const panelRef = React.useRef(INITIAL_PANEL)
       panelRef.current = panel

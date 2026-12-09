@@ -86,7 +86,10 @@ test('面板不是模态:aria-modal=false,无遮罩类', () => {
   assert.equal(tree.props['aria-modal'], 'false')
   assert.equal(tree.props.role, 'dialog')
   assert.doesNotMatch(SETTINGS_CSS, /backdrop|overlay-scrim/u)
-  assert.match(SETTINGS_CSS, /\.rd-set__panel\{position:fixed;top:0;right:0;bottom:0/u)
+  // 侧滑形态:根节点占满浮层,面板贴右边;不用 fixed 子节点(它不参与父级尺寸,aside 会塌成 0 高)
+  assert.match(SETTINGS_CSS, /\.rd-set\{position:absolute;inset:0;pointer-events:none\}/u)
+  assert.match(SETTINGS_CSS, /\.rd-set__panel\{position:absolute;top:0;right:0;bottom:0/u)
+  assert.doesNotMatch(SETTINGS_CSS, /\.rd-set__panel\{position:fixed/u)
 })
 
 test('clampField:按服务端上下限夹取,非法输入给 null', () => {

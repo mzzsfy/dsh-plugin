@@ -27,8 +27,11 @@ export const SETTINGS_TABS = Object.freeze([
 export const SETTINGS_CSS = `
 .rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}
 .rd-set *{box-sizing:border-box}
-/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态 */
-.rd-set__panel{position:fixed;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
+/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态。
+   根节点必须自己占满浮层:内部面板是 fixed,fixed 子节点不参与父级尺寸,
+   否则 aside 高度塌成 0(Playwright 与读屏都把整块判成不可见) */
+.rd-set{position:absolute;inset:0;pointer-events:none}
+.rd-set__panel{position:absolute;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
 @keyframes rd-set-slide{from{transform:translateX(24px);opacity:0}}
 .rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}
 .rd-set__title{display:grid;gap:2px;min-width:0}

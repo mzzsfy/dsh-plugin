@@ -484,9 +484,11 @@ test('client.js Esc 关闭浮层与侧滑窗:监听挂在形态切换上,且按�
   const body = source.slice(start, start + 1600)
   assert.match(body, /if \(mode === 'peek'\) \{\s*setMode\('ball'\)/, '浮层形态下 Esc 直接回球形态')
   assert.match(body, /closeDrawerWindows\(/, '侧滑窗形态下 Esc 关窗')
-  // 依赖了就必须随形态重挂:闭包里读 mode,依赖数组漏掉 mode 会一直读到旧值
-  const effectEnd = source.indexOf('}, [mode])', start)
-  assert.ok(effectEnd > start, 'Esc 监听的 effect 必须依赖 mode')
+  // 依赖了就必须随形态重挂:闭包里读 mode,依赖数组漏掉 mode 会一直读到旧值。
+  // 设置面板与配置面板的开关也进依赖,否则监听器拿旧值判断"当前开着哪一层",Esc 会收错层
+  const effectEnd = source.indexOf('}, [mode, settingsOpen, panel.open])', start)
+  assert.ok(effectEnd > start, 'Esc 监听的 effect 必须依赖 mode / settingsOpen / panel.open')
+  assert.match(body, /if \(settingsOpen\) \{\s*setSettingsOpen\(false\)/, '设置面板开着时 Esc 只收设置面板')
   // 搜索框里按 Esc 先给输入框(原生清空),不清窗
   assert.match(body, /insideSearch/, '搜索框内的 Esc 不得被抢走')
 })
