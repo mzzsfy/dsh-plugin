@@ -230,6 +230,8 @@ function prepareWindows(described, spec, { shell }) {
     }
   }
   const carrier = described.kind === KIND_WSL_BARE ? buildBareCommandLine(described.argv) : buildWindowsCarrier(described.argv)
+  // 承载构造失败就早退:继续往下拼脚本会读到 undefined 的 lines/env 再抛裸 TypeError
+  if (carrier.error !== undefined) return { error: carrier.error }
   const file = resolveShell(shell, 'win32')
   return {
     file,

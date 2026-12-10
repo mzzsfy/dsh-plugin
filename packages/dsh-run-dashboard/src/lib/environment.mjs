@@ -730,6 +730,11 @@ function buildWslBareLaunch(normalized, environment, spec, { platform, workspace
  * @returns `{ bin, inner, env, lines }`:与 buildWindowsCarrier 同形,正文由 runner 落成 .bat
  */
 export function buildBareCommandLine(argv) {
+  // 与 buildWindowsCarrier 同契约:入参不行就回结构化错误(带上 argv[0] 作 bin),
+  // 让 runner 用同一条错误路径收口;缺了这一步,上层拿到的 undefined 会让调用方直接崩在 .length 上
+  if (!Array.isArray(argv) || argv.length === 0) {
+    return { error: { code: 'environment/argv', message: `裸机承载需要非空 argv, 收到 ${JSON.stringify(argv)}` } }
+  }
   const last = argv.length - 1
   const inner = argv
     // 走 -- 之后的 token 一律 ^ 转义:cmd 对 `--` 之后不再解析选项,^ 在这里只保护 `=` 这类等号
@@ -760,6 +765,9 @@ const cmdEscape = (text) => String(text).replace(/([()%!^"<>&|])/gu, (character)
  * @returns `{ bin, lines, env }`:lines 是 .bat 正文,env 是同一变量值的另一份(探测与核对用)
  */
 export function buildWindowsCarrier(argv, { varName = CMDLINE_VAR, chunk = CARRIER_CHUNK } = {}) {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    return { error: { code: 'environment/argv', message: `Windows 承载需要非空 argv, 收到 ${JSON.stringify(argv)}` } }
+  }
   // 直接写命令行,不走变量承载。
   //
   // 变量形态 `set "V=... "a & b" ..."` 在这里是错的:值里的内层双引号会提前闭合外层 `set "..."`

@@ -13,6 +13,7 @@ import {
   bareCommandLine,
   buildEnvironmentLaunch,
   buildBareCommandLine,
+  buildWindowsCarrier,
   containerCommandOf,
   decodeWslText,
   isContainerKind,
@@ -598,6 +599,13 @@ test('承载:与容器的逐 token 承载不同,裸机 argv 的 --exec 实参必
   assert.equal(inner.endsWith(`"${lastToken}"`), true)
   // 整段只加了一对双引号:其余 token 都不带引号,不会被一并包进去
   assert.equal(inner.split('"').length, 3)
+})
+
+test('承载:argv 为空或不是数组时回结构化错误,不把 undefined 抛给调用方', () => {
+  for (const bad of [undefined, null, [], 'go run main.go']) {
+    assert.equal(buildBareCommandLine(bad).error.code, 'environment/argv', `裸机承载: ${JSON.stringify(bad)}`)
+    assert.equal(buildWindowsCarrier(bad).error.code, 'environment/argv', `Windows 承载: ${JSON.stringify(bad)}`)
+  }
 })
 
 // ---- 真机验证(有发行版时才跑) ----
