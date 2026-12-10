@@ -6,18 +6,25 @@ import assert from 'node:assert/strict'
 
 import {
   DEFAULT_MINUTE_RETENTION_DAYS,
+  GRANULARITY_DAILY,
+  GRANULARITY_HOURLY,
+  GRANULARITY_MINUTE,
   HOUR_RETENTION_DAYS,
   MINUTE_BUCKET_SPAN_MINUTES,
   MINUTE_RETENTION_MAX_DAYS,
   SESSION_ID_FORMAT_VERSION,
   SUBAGENT_INDEX_VERSION,
   UsageStore,
+  WORKSPACE_UNKNOWN,
   __resetSharedStoreForTests,
   clampMinuteRetentionDays,
   dayKey,
   hourKey,
   minuteBucketStart,
   minuteKey,
+  decodePerRecordKey,
+  encodePerRecordKey,
+  rowKey,
   sharedStore,
 } from '../src/store.js'
 
@@ -43,46 +50,117 @@ function rowOf(bucket, provider, model) {
 
 // 内存假域:表与 global 方法面同构;failUpdate/failPut/failGlobal 返回错误时对应写入抛出,
 // onDelete 供在清表事务内部注入「事务期间到达的实时写入」
+// 三个域各一份实例:主域(行 + 索引 + 迁移版本)、分钟域(M 行)、游标域(回扫游标)。
+// 行按粒度落在各自域,故测试必须显式指定看哪个域的行(rows 默认主域)
 function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal = () => null, onDelete = () => {} } = {}) {
-  const rows = new Map()
+  const makeRows = () => {
+    const rows = new Map()
+    // updateCount 与 puts/deletes 分开计:既有用例断言的是「每脏行一次 update」的写入条数
+    const stats = { puts: 0, deletes: 0, updateCount: 0 }
+    const table = {
+      get: (key) => rows.get(key),
+      keys: () => rows.keys(),
+      entries: () => rows.entries(),
+      get size() {
+        return rows.size
+      },
+      async put(key, value) {
+        const failure = failPut('buckets', key)
+        if (failure) throw failure
+        stats.puts += 1
+        rows.set(key, value)
+      },
+      async delete(key) {
+        await onDelete('buckets', key)
+        if (rows.has(key)) stats.deletes += 1
+        return rows.delete(key)
+      },
+      async deleteMany(keys) {
+        let removed = 0
+        for (const key of keys) if (rows.delete(key)) removed += 1
+        stats.deletes += removed
+        return removed
+      },
+      async update(key, fn) {
+        const failure = failUpdate(key)
+        if (failure) throw failure
+        const current = rows.get(key)
+        if (current === undefined) {
+          // 与宿主 storage-domain 缺键报错同形,匹配 /no record .* to update/
+          throw new Error(`domain 'usage_stats' table 'buckets' has no record '${key}' to update`)
+        }
+        stats.updateCount += 1
+        rows.set(key, fn(current))
+      },
+    }
+    return { rows, stats, table }
+  }
+  const main = makeRows()
+  const minute = makeRows()
   const sessionRows = new Map()
-  const stats = { puts: 0, sessionPuts: 0, globalSets: 0 }
-  let globalValue = { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0 }
-  const makeTable = (store, name, countPut) => ({
-    get: (key) => store.get(key),
-    keys: () => store.keys(),
-    entries: () => store.entries(),
+  // updateCount 是既有用例唯一断言的写入条数:主域 update 次数(M 行写在分钟域,另计)
+  const stats = {
+    get puts() { return main.stats.puts },
+    get updateCount() { return main.stats.updateCount },
+    get deletes() { return main.stats.deletes },
+    sessionPuts: 0,
+    globalSets: 0,
+    cursorSets: 0,
+    minute: minute.stats,
+  }
+  let globalValue = { subagentIndexVersion: 0, sessionIdFormatVersion: 0 }
+  let cursorValue = { backfilledSessions: [], liveFirstSeq: {} }
+  const sessionsTable = {
+    get: (key) => sessionRows.get(key),
+    keys: () => sessionRows.keys(),
+    entries: () => sessionRows.entries(),
     get size() {
-      return store.size
+      return sessionRows.size
     },
     async put(key, value) {
-      const failure = failPut(name, key)
+      const failure = failPut('sessions', key)
       if (failure) throw failure
-      countPut()
-      store.set(key, value)
+      stats.sessionPuts += 1
+      sessionRows.set(key, value)
     },
     async delete(key) {
-      await onDelete(name, key)
-      return store.delete(key)
+      await onDelete('sessions', key)
+      return sessionRows.delete(key)
+    },
+    async deleteMany(keys) {
+      let removed = 0
+      for (const key of keys) if (sessionRows.delete(key)) removed += 1
+      return removed
     },
     async update(key, fn) {
       const failure = failUpdate(key)
       if (failure) throw failure
-      const current = store.get(key)
-      if (current === undefined) {
-        // 与宿主 storage-domain 缺键报错同形,匹配 /no record .* to update/
-        throw new Error(`domain 'usage_stats' table '${name}' has no record '${key}' to update`)
-      }
-      store.set(key, fn(current))
+      const current = sessionRows.get(key)
+      if (current === undefined) throw new Error(`domain 'usage_stats' table 'sessions' has no record '${key}' to update`)
+      sessionRows.set(key, fn(current))
     },
-  })
-  const bucketsTable = makeTable(rows, 'buckets', () => { stats.puts += 1 })
-  const sessionsTable = makeTable(sessionRows, 'sessions', () => { stats.sessionPuts += 1 })
-  return {
-    rows,
-    sessionRows,
-    stats,
-    table: (name) => (name === 'sessions' ? sessionsTable : bucketsTable),
+  }
+  // 备份域需要独立存储:与主域共用同一张行表会互相覆盖快照
+  const backupRows = makeRows()
+  const backupSessionRows = new Map()
+  const backupGlobal = { value: undefined }
+  const backupDomain = {
+    table: (name) => (name === 'sessions'
+      ? {
+          get: (key) => backupSessionRows.get(key),
+          keys: () => backupSessionRows.keys(),
+          entries: () => backupSessionRows.entries(),
+          get size() { return backupSessionRows.size },
+          async put(key, value) { backupSessionRows.set(key, value) },
+          async delete(key) { return backupSessionRows.delete(key) },
+          async deleteMany(keys) { for (const key of keys) backupSessionRows.delete(key) },
+          async update(key, fn) { backupSessionRows.set(key, fn(backupSessionRows.get(key))) },
+        }
+      : backupRows.table),
+    global: { get: () => backupGlobal.value, set: async (value) => { backupGlobal.value = value } },
+  }
+  const mainDomain = {
+    table: (name) => (name === 'sessions' ? sessionsTable : main.table),
     global: {
       get: () => globalValue,
       set: async (value) => {
@@ -93,13 +171,64 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
       },
     },
   }
+  const minuteDomain = { table: () => minute.table }
+  const cursorDomain = {
+    global: {
+      get: () => ({ ...cursorValue, subagentIndexVersion: globalValue.subagentIndexVersion, sessionIdFormatVersion: globalValue.sessionIdFormatVersion }),
+      set: async (value) => {
+        const failure = failGlobal()
+        if (failure) throw failure
+        stats.cursorSets += 1
+        cursorValue = { backfilledSessions: value.backfilledSessions ?? [], liveFirstSeq: value.liveFirstSeq ?? {} }
+      },
+    },
+  }
+  // 主域视图:M 行不在其中,按粒度的断言用 minuteRows
+  const mainRows = {
+    get: (key) => main.rows.get(key),
+    has: (key) => main.rows.has(key),
+    keys: () => main.rows.keys(),
+    entries: () => main.rows.entries(),
+    get size() {
+      return main.rows.size
+    },
+  }
+  return {
+    rows: mainRows,
+    minuteRows: minute.rows,
+    // 直接写种子行:主域表只收 D/H,分钟行必须写进分钟域
+    minuteTable: minute.table,
+    sessionRows,
+    stats,
+    mainDomain,
+    minuteDomain,
+    cursorDomain,
+    backupDomain,
+    // 兼容既有用例:table()/global 仍指向主域与游标域
+    table: mainDomain.table,
+    global: cursorDomain.global,
+    // 按粒度取行:M 看分钟域,其余看主域
+    rowOf: (key) => (key.startsWith('M|') ? minute.rows.get(key) : main.rows.get(key)),
+  }
 }
+
+// 主域行键是 per-record 文件名:用例按可读形态写键,统一由真实编码器转成落盘形态
+const encRowKey = (key) => encodePerRecordKey(key)
 
 // F14 契约:record 按档保留资格过滤。夹具时钟固定在样本日次日,样本全部
 // 落在留存期内;超期丢弃语义由专项用例验证
 const FIXED_NOW = local(2026, 8, 3, 0, 0)
 const facilityOf = (domain, backupDomain) => ({
-  open: async (definition) => (definition?.name === 'usage_stats_backup' ? (backupDomain ?? domain) : domain),
+  open: async (definition) => {
+    // 备份域必须拿到完整域对象(带 table/global):退回裸夹具会让主域初始化失败
+    if (definition?.name === 'usage_stats_backup') return backupDomain ?? domain.backupDomain ?? domain.mainDomain ?? domain
+    if (definition?.name === 'usage_stats_minute') return domain.minuteDomain ?? domain
+    if (definition?.name === 'usage_stats_sessions') return domain.cursorDomain ?? domain
+    // 老单文件库(usage_stats v1)在夹具里不存在:单文件升级由专项用例覆盖,
+    // 这里的每个用例都只验证新布局行为
+    if (definition?.version === 1) throw new Error(`domain '${definition.name}' not found`)
+    return domain.mainDomain ?? domain
+  },
 })
 const makeStore = (domain, options = {}) => new UsageStore(facilityOf(domain), { now: () => FIXED_NOW, ...options })
 
@@ -188,12 +317,16 @@ test('token 样本同刻落三粒度三行,行内无 g 字段', async () => {
   const store = makeStore(domain)
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.flushNow()
-  const keys = ['D|(workspace-unknown)|2026-08-02', 'H|(workspace-unknown)|2026-08-02T14', 'M|(workspace-unknown)|2026-08-02T14:30'].map(
-    (prefix) => `${prefix}|deepseek|deepseek/deepseek-chat`,
-  )
-  assert.equal(domain.rows.size, 3)
+  // 期望键由 rowKey 生成,不手写编码形式:主域键是 per-record 文件名,分钟域键是 JSON 键
+  const keys = [
+    rowKey(GRANULARITY_DAILY, WORKSPACE_UNKNOWN, '2026-08-02', 'deepseek', 'deepseek/deepseek-chat'),
+    rowKey(GRANULARITY_HOURLY, WORKSPACE_UNKNOWN, '2026-08-02T14', 'deepseek', 'deepseek/deepseek-chat'),
+    rowKey(GRANULARITY_MINUTE, WORKSPACE_UNKNOWN, '2026-08-02T14:30', 'deepseek', 'deepseek/deepseek-chat'),
+  ]
+  // 主域只承载 D/H;分钟行落在分钟域,两域合计才是三粒度
+  assert.equal(domain.rows.size + domain.minuteRows.size, 3)
   for (const key of keys) {
-    const seen = domain.rows.get(key)
+    const seen = domain.rowOf(key)
     assert.ok(seen, `缺少行 ${key}`)
     assert.equal(seen.inputTokens, 10)
     assert.equal(seen.outputTokens, 20)
@@ -210,7 +343,7 @@ test('turn 样本落合成行:provider default 与 model (turns)', async () => {
   const store = makeStore(domain)
   await store.record({ time: local(2026, 8, 2, 14, 37), turn: true })
   await store.flushNow()
-  const seen = domain.rows.get('D|(workspace-unknown)|2026-08-02|default|(turns)')
+  const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|default|(turns)'))
   assert.ok(seen)
   assert.equal(seen.turns, 1)
   assert.equal(seen.inputTokens, 0)
@@ -222,11 +355,11 @@ test('request 样本只计请求数,无归因落 (unknown)', async () => {
   await store.record({ time: local(2026, 8, 2, 14, 37), request: true, model: 'deepseek-chat' })
   await store.record({ time: local(2026, 8, 2, 14, 38), request: true })
   await store.flushNow()
-  const labelled = domain.rows.get('D|(workspace-unknown)|2026-08-02|default|deepseek-chat')
+  const labelled = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|default|deepseek-chat'))
   assert.ok(labelled)
   assert.equal(labelled.requests, 1)
   assert.equal(labelled.inputTokens, 0)
-  const unknown = domain.rows.get('D|(workspace-unknown)|2026-08-02|default|(unknown)')
+  const unknown = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|default|(unknown)'))
   assert.ok(unknown)
   assert.equal(unknown.requests, 1)
 })
@@ -240,16 +373,17 @@ test('token 样本时长落三粒度累加,request 与 turn 行时长恒 0', asy
   await store.record({ time: at, request: true, model: 'deepseek/deepseek-chat' })
   await store.record({ time: at, turn: true })
   await store.flushNow()
-  const daily = domain.rows.get('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
+  const daily = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(daily.outputTokens, 40)
   assert.equal(daily.durationMs, 9000)
-  const hourly = domain.rows.get('H|(workspace-unknown)|2026-08-02T14|deepseek|deepseek/deepseek-chat')
+  const hourly = domain.rows.get(encRowKey('H|(workspace-unknown)|2026-08-02T14|deepseek|deepseek/deepseek-chat'))
   assert.equal(hourly.durationMs, 9000)
-  const minute = domain.rows.get('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat')
+  // 分钟域键与主域键形态不同:分钟行不做路径编码,直接用可读形态
+  const minute = domain.minuteRows.get('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat')
   assert.equal(minute.durationMs, 9000)
-  const requestRow = domain.rows.get('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
+  const requestRow = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(requestRow.requests, 1)
-  const turnRow = domain.rows.get('D|(workspace-unknown)|2026-08-02|default|(turns)')
+  const turnRow = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|default|(turns)'))
   assert.equal(turnRow.durationMs, 0)
 })
 
@@ -257,7 +391,7 @@ test('老行缺 durationMs 字段:增量求和不产 NaN', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
   const at = local(2026, 8, 2, 14, 37)
-  const key = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'
+  const key = encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
   await store.record(tokenSample(at))
   await store.flushNow()
   // 模拟存量旧格式行:回写去掉 durationMs 字段
@@ -282,14 +416,14 @@ test('decode 配对与首字样本落三粒度累加,timing 样本不重复计 t
     decodeTokens: 20, durationMs: 30000, ttftMs: 10000,
   }))
   await store.flushNow()
-  const key = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'
+  const key = encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
   const daily = domain.rows.get(key)
   assert.equal(daily.outputTokens, 20)
   assert.equal(daily.decodeTokens, 20)
   assert.equal(daily.durationMs, 30000)
   assert.equal(daily.ttftMs, 10000)
   assert.equal(daily.ttftSteps, 1)
-  const minute = domain.rows.get('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat')
+  const minute = domain.minuteRows.get('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat')
   assert.equal(minute.decodeTokens, 20)
   assert.equal(minute.ttftMs, 10000)
 })
@@ -300,7 +434,7 @@ test('timing 缺失样本:decodeTokens 与 ttft 字段按零累计', async () =>
   const at = local(2026, 8, 2, 14, 37)
   await store.record(tokenSample(at))
   await store.flushNow()
-  const seen = domain.rows.get('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
+  const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(seen.decodeTokens, 0)
   assert.equal(seen.durationMs, 0)
   assert.equal(seen.ttftMs, 0)
@@ -311,7 +445,7 @@ test('老行缺 decode/ttft 字段:增量求和不产 NaN', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
   const at = local(2026, 8, 2, 14, 37)
-  const key = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'
+  const key = encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
   await store.record(tokenSample(at))
   await store.flushNow()
   // 模拟存量旧格式行:回写去掉新增字段
@@ -333,8 +467,8 @@ test('missing-record 首写竞态:put 种子后重试写入真值', async () => 
   const store = makeStore(domain)
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.flushNow()
-  assert.equal(domain.stats.puts, 3)
-  const seen = domain.rows.get('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
+  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 3)
+  const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(seen.inputTokens, 10)
 })
 
@@ -342,7 +476,8 @@ test('flush 中单粒度失败:错误经 onFlushError 上抛,失败行留 pendin
   const failedKeys = new Set()
   const domain = fakeDomain({
     failUpdate: (key) => {
-      if (!key.startsWith('H|(workspace-unknown)|') || failedKeys.has(key)) return null
+      // 落盘键比较前先还原成行键
+      if (!decodePerRecordKey(key).startsWith('H|(workspace-unknown)|') || failedKeys.has(key)) return null
       failedKeys.add(key)
       return new Error('simulated hour failure')
     },
@@ -353,20 +488,21 @@ test('flush 中单粒度失败:错误经 onFlushError 上抛,失败行留 pendin
   await store.readyPromise()
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.flushNow()
-  assert.ok(domain.rows.has('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
-  assert.ok(domain.rows.has('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat'))
-  assert.equal(domain.rows.has('H|(workspace-unknown)|2026-08-02T14|deepseek|deepseek/deepseek-chat'), false)
+  assert.ok(domain.rows.has(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')))
+  assert.ok(domain.minuteRows.has('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat'))
+  assert.equal(domain.rows.has(encRowKey('H|(workspace-unknown)|2026-08-02T14|deepseek|deepseek/deepseek-chat')), false)
   assert.equal(errors.length, 1)
   assert.equal(errors[0].name, 'AggregateError')
   assert.equal(errors[0].errors.length, 1)
   await store.flushNow()
-  assert.ok(domain.rows.has('H|(workspace-unknown)|2026-08-02T14|deepseek|deepseek/deepseek-chat'))
+  assert.ok(domain.rows.has(encRowKey('H|(workspace-unknown)|2026-08-02T14|deepseek|deepseek/deepseek-chat')))
 })
 
 test('非 missing 错误不触发种子重试', async () => {
-  const key = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'
+  const logicalKey = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'
+  const key = encRowKey(logicalKey)
   const domain = fakeDomain({
-    failUpdate: (candidate) => (candidate === key ? new Error('backend write failed') : null),
+    failUpdate: (candidate) => (decodePerRecordKey(candidate) === logicalKey ? new Error('backend write failed') : null),
   })
   const store = makeStore(domain)
   const errors = []
@@ -377,18 +513,18 @@ test('非 missing 错误不触发种子重试', async () => {
   assert.equal(domain.rows.has(key), false)
   assert.equal(errors.length, 1)
   assert.match(errors[0].errors[0].message, /backend write failed/)
-  assert.equal(domain.stats.puts, 2)
+  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 2)
 })
 
 test('rangeRows 按粒度前缀与桶串闭区间扫描', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
   const table = domain.table()
-  await table.put('D|(workspace-unknown)|2026-07-31|a|m', rowOf('2026-07-31', 'a', 'm'))
-  await table.put('D|(workspace-unknown)|2026-08-01|a|m', rowOf('2026-08-01', 'a', 'm'))
-  await table.put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
-  await table.put('H|(workspace-unknown)|2026-08-01T10|a|m', rowOf('2026-08-01T10', 'a', 'm'))
-  await table.put('M|(workspace-unknown)|2026-08-01T10:30|a|m', rowOf('2026-08-01T10:30', 'a', 'm'))
+  await table.put(encRowKey('D|(workspace-unknown)|2026-07-31|a|m'), rowOf('2026-07-31', 'a', 'm'))
+  await table.put(encRowKey('D|(workspace-unknown)|2026-08-01|a|m'), rowOf('2026-08-01', 'a', 'm'))
+  await table.put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
+  await table.put(encRowKey('H|(workspace-unknown)|2026-08-01T10|a|m'), rowOf('2026-08-01T10', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-01T10:30|a|m', rowOf('2026-08-01T10:30', 'a', 'm'))
   const days = await store.rangeRows('D', '2026-08-01', '2026-08-02')
   assert.deepEqual(days.map((seen) => seen.bucket).sort(), ['2026-08-01', '2026-08-02'])
   const hours = await store.rangeRows('H', '2026-08-01T00', '2026-08-01T23')
@@ -401,28 +537,28 @@ test('pruneMinutes 按保留窗口清理分钟桶且不碰其他粒度', async (
   const domain = fakeDomain()
   const store = makeStore(domain, { now: () => local(2026, 8, 10, 12, 0) })
   const table = domain.table()
-  await table.put('M|(workspace-unknown)|2026-08-01T11:00|a|m', rowOf('2026-08-01T11:00', 'a', 'm'))
-  await table.put('M|(workspace-unknown)|2026-08-08T12:00|a|m', rowOf('2026-08-08T12:00', 'a', 'm'))
-  await table.put('M|(workspace-unknown)|2026-08-09T00:00|a|m', rowOf('2026-08-09T00:00', 'a', 'm'))
-  await table.put('D|(workspace-unknown)|2026-08-01|a|m', rowOf('2026-08-01', 'a', 'm'))
-  await table.put('H|(workspace-unknown)|2026-08-01T00|a|m', rowOf('2026-08-01T00', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-01T11:00|a|m', rowOf('2026-08-01T11:00', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-08T12:00|a|m', rowOf('2026-08-08T12:00', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-09T00:00|a|m', rowOf('2026-08-09T00:00', 'a', 'm'))
+  await table.put(encRowKey('D|(workspace-unknown)|2026-08-01|a|m'), rowOf('2026-08-01', 'a', 'm'))
+  await table.put(encRowKey('H|(workspace-unknown)|2026-08-01T00|a|m'), rowOf('2026-08-01T00', 'a', 'm'))
   await store.pruneMinutes(DEFAULT_MINUTE_RETENTION_DAYS)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-01T11:00|a|m'), false)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-08T12:00|a|m'), true)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-09T00:00|a|m'), true)
-  assert.equal(domain.rows.has('D|(workspace-unknown)|2026-08-01|a|m'), true)
-  assert.equal(domain.rows.has('H|(workspace-unknown)|2026-08-01T00|a|m'), true)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-01T11:00|a|m'), false)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-08T12:00|a|m'), true)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-09T00:00|a|m'), true)
+  assert.equal(domain.rows.has(encRowKey('D|(workspace-unknown)|2026-08-01|a|m')), true)
+  assert.equal(domain.rows.has(encRowKey('H|(workspace-unknown)|2026-08-01T00|a|m')), true)
 })
 
 test('保留窗口为 0 时分钟桶全部清理', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain, { now: () => local(2026, 8, 10, 12, 0) })
   const table = domain.table()
-  await table.put('M|(workspace-unknown)|2026-08-10T11:00|a|m', rowOf('2026-08-10T11:00', 'a', 'm'))
-  await table.put('D|(workspace-unknown)|2026-08-10|a|m', rowOf('2026-08-10', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-10T11:00|a|m', rowOf('2026-08-10T11:00', 'a', 'm'))
+  await table.put(encRowKey('D|(workspace-unknown)|2026-08-10|a|m'), rowOf('2026-08-10', 'a', 'm'))
   await store.pruneMinutes(0)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-10T11:00|a|m'), false)
-  assert.equal(domain.rows.has('D|(workspace-unknown)|2026-08-10|a|m'), true)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-10T11:00|a|m'), false)
+  assert.equal(domain.rows.has(encRowKey('D|(workspace-unknown)|2026-08-10|a|m')), true)
 })
 
 test('分钟保留超上限时 clamp 到 7 天窗口', async () => {
@@ -430,26 +566,26 @@ test('分钟保留超上限时 clamp 到 7 天窗口', async () => {
   const store = makeStore(domain, { now: () => local(2026, 8, 10, 12, 0) })
   const table = domain.table()
   // clamp 后窗口起点 = 08-03T12:00,7 天前的桶一律清理,即使注入 30 天
-  await table.put('M|(workspace-unknown)|2026-08-01T00:00|a|m', rowOf('2026-08-01T00:00', 'a', 'm'))
-  await table.put('M|(workspace-unknown)|2026-08-03T12:00|a|m', rowOf('2026-08-03T12:00', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-01T00:00|a|m', rowOf('2026-08-01T00:00', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-03T12:00|a|m', rowOf('2026-08-03T12:00', 'a', 'm'))
   await store.pruneMinutes(30)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), false)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-03T12:00|a|m'), true)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), false)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-03T12:00|a|m'), true)
 })
 
 test('pruneHours 固定 15 天窗口清理小时桶且不碰其他粒度', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain, { now: () => local(2026, 8, 10, 12, 0) })
   const table = domain.table()
-  await table.put('H|(workspace-unknown)|2026-07-25T00:00|a|m', rowOf('2026-07-25T00:00', 'a', 'm'))
-  await table.put('H|(workspace-unknown)|2026-07-26T12:00|a|m', rowOf('2026-07-26T12:00', 'a', 'm'))
-  await table.put('D|(workspace-unknown)|2026-07-20|a|m', rowOf('2026-07-20', 'a', 'm'))
-  await table.put('M|(workspace-unknown)|2026-07-25T00:00|a|m', rowOf('2026-07-25T00:00', 'a', 'm'))
+  await table.put(encRowKey('H|(workspace-unknown)|2026-07-25T00:00|a|m'), rowOf('2026-07-25T00:00', 'a', 'm'))
+  await table.put(encRowKey('H|(workspace-unknown)|2026-07-26T12:00|a|m'), rowOf('2026-07-26T12:00', 'a', 'm'))
+  await table.put(encRowKey('D|(workspace-unknown)|2026-07-20|a|m'), rowOf('2026-07-20', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-07-25T00:00|a|m', rowOf('2026-07-25T00:00', 'a', 'm'))
   await store.pruneHours()
-  assert.equal(domain.rows.has('H|(workspace-unknown)|2026-07-25T00:00|a|m'), false)
-  assert.equal(domain.rows.has('H|(workspace-unknown)|2026-07-26T12:00|a|m'), true)
-  assert.equal(domain.rows.has('D|(workspace-unknown)|2026-07-20|a|m'), true)
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-07-25T00:00|a|m'), true)
+  assert.equal(domain.rows.has(encRowKey('H|(workspace-unknown)|2026-07-25T00:00|a|m')), false)
+  assert.equal(domain.rows.has(encRowKey('H|(workspace-unknown)|2026-07-26T12:00|a|m')), true)
+  assert.equal(domain.rows.has(encRowKey('D|(workspace-unknown)|2026-07-20|a|m')), true)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-07-25T00:00|a|m'), true)
 })
 
 test('每日本地日首次 flush 触发清理,同日后续 flush 不重复触发', async () => {
@@ -457,18 +593,18 @@ test('每日本地日首次 flush 触发清理,同日后续 flush 不重复触�
   const domain = fakeDomain()
   const store = makeStore(domain, { now: () => clock, retentionDays: () => 0 })
   const table = domain.table()
-  await table.put('M|(workspace-unknown)|2026-08-01T00:00|a|m', rowOf('2026-08-01T00:00', 'a', 'm'))
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-01T00:00|a|m', rowOf('2026-08-01T00:00', 'a', 'm'))
   await store.record(tokenSample(local(2026, 8, 10, 12, 0)))
   await store.flushNow()
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), false)
-  await table.put('M|(workspace-unknown)|2026-08-01T00:00|a|m', rowOf('2026-08-01T00:00', 'a', 'm'))
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), false)
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-01T00:00|a|m', rowOf('2026-08-01T00:00', 'a', 'm'))
   await store.record(tokenSample(local(2026, 8, 10, 12, 1)))
   await store.flushNow()
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), true)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), true)
   clock = local(2026, 8, 11, 0, 0)
   await store.record(tokenSample(local(2026, 8, 11, 0, 0)))
   await store.flushNow()
-  assert.equal(domain.rows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), false)
+  assert.equal(domain.minuteRows.has('M|(workspace-unknown)|2026-08-01T00:00|a|m'), false)
 })
 
 test('并发 markSeenSessions 不丢 id', async () => {
@@ -514,7 +650,7 @@ test('会话 id 形态迁移:索引列补前缀去重,游标与实时边界同�
   const domain = fakeDomain()
   const store = makeStore(domain)
   const bare = 'a3082520-d52e-43ab-a7be-bc5b1d5d236d'
-  await domain.table('sessions').put('D|w|2026-08-02', {
+  await domain.table('sessions').put(encRowKey('D|w|2026-08-02'), {
     bucket: '2026-08-02',
     workspaceId: 'w',
     sessions: [`session-${bare}`, bare],
@@ -527,7 +663,7 @@ test('会话 id 形态迁移:索引列补前缀去重,游标与实时边界同�
     sessionIdFormatVersion: 0,
   })
   assert.equal(await store.migrateSessionIdFormat(), true)
-  const row = domain.sessionRows.get('D|w|2026-08-02')
+  const row = domain.sessionRows.get(encRowKey('D|w|2026-08-02'))
   assert.deepEqual(row.sessions, [`session-${bare}`])
   assert.deepEqual(row.subagents, [`session-${bare}`])
   assert.deepEqual(domain.global.get().backfilledSessions, [`session-${bare}`])
@@ -588,8 +724,8 @@ test('游标写单次失败不断链', async () => {
 
 test('启动时游标为空且已有行:只标记待清,回扫读出会话后 clearOrphanRows 才清空', async () => {
   const domain = fakeDomain()
-  await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
-  await domain.table('sessions').put('H|(workspace-unknown)|2026-08-02T10|s1', { bucket: '2026-08-02T10', workspaceId: '(workspace-unknown)', sessions: ['s1'] })
+  await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
+  await domain.table('sessions').put(encRowKey('H|(workspace-unknown)|2026-08-02T10|s1'), { bucket: '2026-08-02T10', workspaceId: '(workspace-unknown)', sessions: ['s1'] })
   const store = makeStore(domain)
   await store.readyPromise()
   assert.equal(domain.rows.size, 1, '启动阶段不得先清历史')
@@ -607,10 +743,11 @@ test('启动时游标为空且已有行:只标记待清,回扫读出会话后 cl
 // (liveFirstSeq 之后)跳过重放,store 必须自行回填实时增量与会话索引
 test('U3 孤儿清理保留本 boot 实时行并回填(含已落盘行,不含上一 boot 孤儿行)', async () => {
   const domain = fakeDomain()
-  // 上一 boot 遗留:表有行、游标空 → 孤儿态
-  await domain.table().put('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat',
+  // 上一 boot 遗留:表有行、游标空 → 孤儿态。M 行属于分钟域,必须落分钟表,
+  // 否则清表只清主域,孤儿行会残留并被误计
+  await domain.minuteTable.put('M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat',
     { ...rowOf('2026-08-02T14:30', 'deepseek', 'deepseek/deepseek-chat'), inputTokens: 111, lastSeen: 1 })
-  await domain.table('sessions').put('D|(workspace-unknown)|2026-08-02', { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['stale'] })
+  await domain.table('sessions').put(encRowKey('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['stale'] })
   const store = makeStore(domain)
   await store.readyPromise()
   assert.equal(store.orphanResetPending, true)
@@ -637,7 +774,7 @@ test('U3 孤儿清理保留本 boot 实时行并回填(含已落盘行,不含上
 
 test('U3 回扫写入不进入实时快照:清表后不重复计数', async () => {
   const domain = fakeDomain()
-  await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
+  await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
   const store = makeStore(domain)
   await store.readyPromise()
   // 回扫写入(无 live 标记):历史由回扫自身重建,store 不回填
@@ -650,8 +787,7 @@ test('U3 回扫写入不进入实时快照:清表后不重复计数', async () =
 
 test('U3 重建(reset)后实时行仍在:清表不吞本 boot 实时读数', async () => {
   const domain = fakeDomain()
-  const backup = fakeDomain()
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)), { live: true })
   await store.reset(new Map([['live-session', 9]]))
   await store.flushNow()
@@ -664,8 +800,7 @@ test('U3 重建(reset)后实时行仍在:清表不吞本 boot 实时读数', asy
 
 test('U3 备份恢复不回填实时快照(快照已含),避免双计', async () => {
   const domain = fakeDomain()
-  const backup = fakeDomain()
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)), { live: true })
   await store.reset()
   // 重置后继续实时采集一笔,再回退:回到重置前快照(只有第一笔)
@@ -679,7 +814,7 @@ test('U3 备份恢复不回填实时快照(快照已含),避免双计', async ()
 test('U3 孤儿清理落盘失败:累积器保留,重试仍能回填实时行', async () => {
   let failures = 1
   const domain = fakeDomain({ failUpdate: () => (failures-- > 0 ? new Error('transient') : null) })
-  await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
+  await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
   const store = makeStore(domain)
   await store.readyPromise()
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)), { live: true })
@@ -696,7 +831,7 @@ test('U3 孤儿清理落盘失败:累积器保留,重试仍能回填实时行', 
 test('U3 孤儿清理写游标失败:表已清空但累积器仍可重建,重试后实时行不丢', async () => {
   let failures = 1
   const domain = fakeDomain({ failGlobal: () => (failures-- > 0 ? new Error('cursor write failed') : null) })
-  await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
+  await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
   const store = makeStore(domain)
   await store.readyPromise()
   assert.equal(store.orphanResetPending, true)
@@ -719,8 +854,14 @@ test('U3 孤儿清理写游标失败:表已清空但累积器仍可重建,重试
 test('U3 重建备份快照失败:主表与累积器保留,重试清表后实时行不丢', async () => {
   const domain = fakeDomain()
   let failures = 1
-  const backup = fakeDomain({ failPut: (name) => (name === 'buckets' && failures-- > 0 ? new Error('backup put failed') : null) })
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  // 备份域要先坏一次:注入到域自带的备份域表上,不能换新的域对象
+  const backupTable = domain.backupDomain.table('buckets')
+  const originalPut = backupTable.put.bind(backupTable)
+  backupTable.put = async (key, row) => {
+    if (failures-- > 0) throw new Error('backup put failed')
+    return originalPut(key, row)
+  }
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)), { live: true })
   await store.flushNow()
   await assert.rejects(store.reset(), /backup put failed/)
@@ -763,7 +904,7 @@ test('U3 清表事务期间新到的实时样本一并重建:同桶合计 15 而
 
 test('启动游标为空且宿主全面拒读:孤儿标记保持,历史不被清空', async () => {
   const domain = fakeDomain()
-  await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
+  await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
   const store = makeStore(domain)
   await store.readyPromise()
   // 模拟本轮回扫没有任何成功会话:不调用 clearOrphanRows
@@ -775,7 +916,7 @@ test('启动游标为空且宿主全面拒读:孤儿标记保持,历史不被清
 
 test('启动时游标非空则既有行保留', async () => {
   const domain = fakeDomain()
-  await domain.table().put('D|(workspace-unknown)|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
+  await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
   await domain.global.set({ backfilledSessions: ['old'], liveFirstSeq: {}, subagentIndexVersion: 0 })
   const store = makeStore(domain)
   await store.readyPromise()
@@ -784,8 +925,7 @@ test('启动时游标非空则既有行保留', async () => {
 
 test('reset 前自动快照,restore 整体回退到快照态', async () => {
   const domain = fakeDomain()
-  const backup = fakeDomain()
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 0)))
   await store.markSeenSessions(['s1', 's2'])
   assert.equal(store.backupInfo().available, false)
@@ -799,14 +939,13 @@ test('reset 前自动快照,restore 整体回退到快照态', async () => {
   assert.equal(info.sessions, 2)
   const restored = await store.restoreFromBackup()
   assert.equal(restored.rows, 3)
-  assert.equal(domain.rows.size, 3)
+  assert.equal(domain.rows.size + domain.minuteRows.size, 3)
   assert.deepEqual([...(await store.seenSessions())].sort(), ['s1', 's2'])
 })
 
 test('restore 前先快照当前态:回退动作自身可再回退', async () => {
   const domain = fakeDomain()
-  const backup = fakeDomain()
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 0)))
   await store.reset()
   await store.record(tokenSample(local(2026, 8, 3, 14, 0), { inputTokens: 99 }))
@@ -838,8 +977,7 @@ test('备份域不可用:重建照常,backupInfo 标记不可用,restore 报错'
 
 test('无备份快照时 restore 拒绝:不清空全量与游标', async () => {
   const domain = fakeDomain()
-  const backup = fakeDomain()
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 0)))
   await store.markSeenSessions(['s1'])
   await store.flushNow()
@@ -898,6 +1036,7 @@ function facilityWithReserved({ withCode = true } = {}) {
       if (withCode) err.code = 'already-open'
       throw err
     }
+    // 同一域的 owner 必须是同一个对象:owner.global 与 facility.get(name).global 相等
     const domain = fakeDomain()
     domain.close = async () => {
       closes.push(spec.name)
@@ -910,18 +1049,38 @@ function facilityWithReserved({ withCode = true } = {}) {
 }
 
 for (const withCode of [true, false]) {
-  test(`Given occupied domain with code=${withCode}, When another store opens, Then owner stays live and newcomer degrades`, async () => {
+  test(`Given occupied main domain with code=${withCode}, When another store opens, Then owner stays live and newcomer degrades`, async () => {
     __resetSharedStoreForTests()
-    const facility = facilityWithReserved({ withCode })
-    const owner = await facility.open({ name: 'usage_stats' })
-    await facility.open({ name: 'usage_stats_backup' })
+    // 主域被上一代持有:新实例的三域里主域开不出来,整体降级
+    const owner = fakeDomain()
+    owner.close = async () => {
+      throw new Error('must not close live owner')
+    }
+    const closes = []
+    const facility = {
+      open: async (definition) => {
+        if (definition?.name === 'usage_stats') {
+          const err = new Error("domain 'usage_stats' is already open")
+          if (withCode) err.code = 'already-open'
+          throw err
+        }
+        const fresh = fakeDomain()
+        fresh.close = async () => {
+          closes.push(definition?.name)
+        }
+        return fresh
+      },
+      get: () => owner,
+    }
     const store = sharedStore(facility)
     await store.readyPromise()
     assert.ok(store.degradation)
-    assert.equal(facility.get('usage_stats'), owner)
-    assert.deepEqual(facility.closes, [])
-    await owner.global.set({ stillLive: true })
-    assert.deepEqual(owner.global.get(), { stillLive: true })
+    assert.match(store.degradation.message, /already open/)
+    assert.deepEqual(closes, [], '降级路径不得关闭仍在写入的 owner 句柄')
+    // 降级不得改写 owner 的主域状态:新手连 global 都不该碰
+    const ownerGlobal = owner.mainDomain.global
+    await ownerGlobal.set({ stillLive: true })
+    assert.deepEqual(ownerGlobal.get(), { stillLive: true }, 'owner 状态不被新手改写')
     await assert.rejects(store.record(tokenSample(local(2026, 8, 2, 14, 37))), /usage store degraded/)
     __resetSharedStoreForTests()
   })
@@ -1028,8 +1187,8 @@ test('record 只入 pending 不产生持久化写,flushNow 后每脏行恰一次
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   assert.equal(domain.rows.size, 0)
   await store.flushNow()
-  assert.equal(domain.rows.size, 3)
-  const seen = domain.rows.get('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
+  assert.equal(domain.rows.size + domain.minuteRows.size, 3)
+  const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(seen.inputTokens, 10)
 })
 
@@ -1041,9 +1200,9 @@ test('同桶多样本合并:pending 累加,一次 update 落全部计数', async
   await store.record(tokenSample(local(2026, 8, 2, 14, 38)))
   await store.record(tokenSample(local(2026, 8, 2, 14, 39)))
   await store.flushNow()
-  const seen = domain.rows.get('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat')
+  const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(seen.inputTokens, 30)
-  assert.equal(domain.stats.puts, 3)
+  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 3)
 })
 
 test('flush 周期自动落盘', async () => {
@@ -1052,7 +1211,7 @@ test('flush 周期自动落盘', async () => {
   await store.readyPromise()
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await new Promise((resolve) => setTimeout(resolve, 30))
-  assert.equal(domain.rows.size, 3)
+  assert.equal(domain.rows.size + domain.minuteRows.size, 3)
 })
 
 test('rangeRows 前自动 flush,读己之写', async () => {
@@ -1072,7 +1231,7 @@ test('reset 前 pending 先落盘再清表', async () => {
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.reset(new Map())
   assert.equal(domain.rows.size, 0)
-  assert.equal(domain.stats.puts, 3)
+  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 3)
 })
 
 test('降级态 record 仍按调用失败', async () => {
@@ -1089,7 +1248,8 @@ test('F14: 超出档留存期的样本不入 pending 不落盘,回扫同通道�
   const store = new UsageStore(facilityOf(domain), { now: () => now })
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.flushNow()
-  const prefixes = [...domain.rows.keys()].map((key) => key.split('|').slice(0, 3).join('|'))
+  // 主域键是落盘形态,语义前缀要先还原
+  const prefixes = [...domain.rows.keys()].map((key) => decodePerRecordKey(key).split('|').slice(0, 3).join('|'))
   assert.ok(!prefixes.some((p) => p.startsWith('M|(workspace-unknown)|')), `分钟档超期不得落行: ${prefixes.join(',')}`)
   assert.ok(prefixes.some((p) => p.startsWith('D|(workspace-unknown)|')), '日档无留存上限恒写入')
   assert.ok(prefixes.some((p) => p.startsWith('H|(workspace-unknown)|')), '小时档 15 天内在期')
@@ -1107,8 +1267,8 @@ test('recordSession:同一会话落天/小时两行,重复记录幂等', async (
   await store.recordSession('sid-a', time)
   await store.recordSession('sid-a', time + 60_000)
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
-  assert.deepEqual(domain.sessionRows.get('H|(workspace-unknown)|2026-08-02T14'), { bucket: '2026-08-02T14', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
+  assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
+  assert.deepEqual(domain.sessionRows.get(encRowKey('H|(workspace-unknown)|2026-08-02T14')), { bucket: '2026-08-02T14', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
 })
 
 test('recordSession:同一 (会话,桶) 只入队一次,不重复写', async () => {
@@ -1131,9 +1291,9 @@ test('recordSession:多小时活动累加到对应小时行,天行合并同会�
   await store.recordSession('sid-a', local(2026, 8, 2, 15, 1))
   await store.recordSession('sid-b', local(2026, 8, 2, 15, 2))
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02').sessions, ['sid-a', 'sid-b'])
-  assert.deepEqual(domain.sessionRows.get('H|(workspace-unknown)|2026-08-02T14').sessions, ['sid-a'])
-  assert.deepEqual(domain.sessionRows.get('H|(workspace-unknown)|2026-08-02T15').sessions, ['sid-a', 'sid-b'])
+  assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')).sessions, ['sid-a', 'sid-b'])
+  assert.deepEqual(domain.sessionRows.get(encRowKey('H|(workspace-unknown)|2026-08-02T14')).sessions, ['sid-a'])
+  assert.deepEqual(domain.sessionRows.get(encRowKey('H|(workspace-unknown)|2026-08-02T15')).sessions, ['sid-a', 'sid-b'])
 })
 
 test('recordSession:小时桶超保留期只落天行', async () => {
@@ -1141,7 +1301,7 @@ test('recordSession:小时桶超保留期只落天行', async () => {
   const store = makeStore(domain)
   await store.recordSession('sid-old', local(2026, 7, 1, 10, 0))
   await store.flushNow()
-  assert.deepEqual([...domain.sessionRows.keys()], ['D|(workspace-unknown)|2026-07-01'])
+  assert.deepEqual([...domain.sessionRows.keys()].map(decodePerRecordKey), ['D|(workspace-unknown)|2026-07-01'])
 })
 
 test('recordSession:空 id 或非法时间不入队', async () => {
@@ -1160,7 +1320,7 @@ test('recordSession:子代理会话写入 subagents 列,与主会话同桶不混
   await store.recordSession('sid-a', time)
   await store.recordSession('child-1', time, { subagent: true })
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), {
+  assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')), {
     bucket: '2026-08-02',
     workspaceId: '(workspace-unknown)',
     sessions: ['sid-a'],
@@ -1171,10 +1331,10 @@ test('recordSession:子代理会话写入 subagents 列,与主会话同桶不混
 test('recordSession:旧行没有 subagents 列时追加子会话不丢主会话', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)
-  await domain.sessionRows.set('D|(workspace-unknown)|2026-08-02', { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'] })
+  await domain.sessionRows.set(encRowKey('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'] })
   await store.recordSession('child-1', local(2026, 8, 2, 14, 37), { subagent: true })
   await store.flushNow()
-  const row = domain.sessionRows.get('D|(workspace-unknown)|2026-08-02')
+  const row = domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02'))
   assert.deepEqual(row.sessions, ['sid-a'])
   assert.deepEqual(row.subagents, ['child-1'])
 })
@@ -1203,17 +1363,17 @@ test('sessionRangeRows:按粒度前缀与闭区间过滤窗口', async () => {
 
 test('会话索引 flush 失败行重排,下轮写入成功', async () => {
   let fail = true
-  const domain = fakeDomain({ failUpdate: (key) => (fail && key === 'D|(workspace-unknown)|2026-08-02' ? new Error('boom') : null) })
+  const domain = fakeDomain({ failUpdate: (key) => (fail && decodePerRecordKey(key) === 'D|(workspace-unknown)|2026-08-02' ? new Error('boom') : null) })
   const store = makeStore(domain)
   const failures = []
   store.onFlushError = (error) => failures.push(error)
   await store.recordSession('sid-a', local(2026, 8, 2, 14, 0))
   await store.flushNow()
   assert.equal(failures.length, 1)
-  assert.equal(domain.sessionRows.has('D|(workspace-unknown)|2026-08-02'), false)
+  assert.equal(domain.sessionRows.has(encRowKey('D|(workspace-unknown)|2026-08-02')), false)
   fail = false
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02'), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
+  assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')), { bucket: '2026-08-02', workspaceId: '(workspace-unknown)', sessions: ['sid-a'], subagents: [] })
 })
 
 test('pruneHours 清理过期小时会话行,天行保留', async () => {
@@ -1222,11 +1382,11 @@ test('pruneHours 清理过期小时会话行,天行保留', async () => {
   const store = new UsageStore(facilityOf(domain), { now: () => now })
   await store.recordSession('sid-a', local(2026, 8, 2, 14, 0))
   await store.flushNow()
-  assert.ok(domain.sessionRows.has('H|(workspace-unknown)|2026-08-02T14'))
+  assert.ok(domain.sessionRows.has(encRowKey('H|(workspace-unknown)|2026-08-02T14')))
   now = local(2026, 8, 20, 0, 0)
   await store.pruneHours()
-  assert.equal(domain.sessionRows.has('H|(workspace-unknown)|2026-08-02T14'), false)
-  assert.ok(domain.sessionRows.has('D|(workspace-unknown)|2026-08-02'))
+  assert.equal(domain.sessionRows.has(encRowKey('H|(workspace-unknown)|2026-08-02T14')), false)
+  assert.ok(domain.sessionRows.has(encRowKey('D|(workspace-unknown)|2026-08-02')))
 })
 
 test('reset 清空会话索引与去重内存', async () => {
@@ -1238,25 +1398,24 @@ test('reset 清空会话索引与去重内存', async () => {
   assert.equal(domain.sessionRows.size, 0)
   await store.recordSession('sid-a', local(2026, 8, 2, 14, 5))
   await store.flushNow()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02').sessions, ['sid-a'])
+  assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')).sessions, ['sid-a'])
 })
 
 test('reset 前快照包含会话索引,restore 一并回退', async () => {
   const domain = fakeDomain()
-  const backup = fakeDomain()
-  const store = new UsageStore(facilityOf(domain, backup), { now: () => FIXED_NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.recordSession('sid-a', local(2026, 8, 2, 14, 0))
   await store.flushNow()
   await store.reset()
   assert.equal(domain.sessionRows.size, 0)
   await store.restoreFromBackup()
-  assert.deepEqual(domain.sessionRows.get('D|(workspace-unknown)|2026-08-02').sessions, ['sid-a'])
+  assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')).sessions, ['sid-a'])
 })
 
 test('旧版行键没有工作区段时标记待重建,重建后清除', async () => {
   const domain = fakeDomain()
-  await domain.table().put('D|2026-08-02|a|m', rowOf('2026-08-02', 'a', 'm'))
-  await domain.table('sessions').put('H|2026-08-02T10|s1', { bucket: '2026-08-02T10', sessions: ['s1'] })
+  await domain.table().put(encRowKey('D|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
+  await domain.table('sessions').put(encRowKey('H|2026-08-02T10|s1'), { bucket: '2026-08-02T10', sessions: ['s1'] })
   const store = makeStore(domain)
   await store.readyPromise()
   assert.deepEqual(store.dataStatus(), { legacyRows: 2 })

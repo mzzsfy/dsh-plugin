@@ -42,6 +42,8 @@ const PAD_WIDTH = 2
 const DOMAIN_NAME = 'usage_stats'
 const TABLE_BUCKETS = 'buckets'
 const TABLE_SESSIONS = 'sessions'
+const MINUTE_DOMAIN_NAME = `${DOMAIN_NAME}_minute`
+const CURSOR_DOMAIN_NAME = `${DOMAIN_NAME}_sessions`
 const MISSING_RECORD_PATTERN = /no record .* to update/
 const MINUTE_KEY_PREFIX = `${GRANULARITY_MINUTE}|`
 const HOUR_KEY_PREFIX = `${GRANULARITY_HOURLY}|`
@@ -203,7 +205,31 @@ export const SUBAGENT_INDEX_VERSION = 1
 // 会话 id 形态迁移版本:历史索引行混入过裸 uuid,与宿主带前缀形态并存会重复计数
 export const SESSION_ID_FORMAT_VERSION = 1
 
+// 主域:per-record 布局,一次持久化只重写变化的行文档。只承载 D/H 行与会话索引;
+// 分钟行与回扫游标各自落在续用现存文件的独立域。
+// version 2 的用意:单文件老库也是 usage_stats v1,若沿用 v1 宿主会把老文件的行整份
+// bootstrap 进主域目录——那些键含 | ( ) 等字符,读路径按路径安全集过滤后行会全部消失。
+// 升版让宿主放弃自动搬运,由 adoptLegacyUnit 逐行清洗后落盘
 export const usageStatsDomain = defineDomain({
+  name: DOMAIN_NAME,
+  version: 2,
+  layout: 'per-record',
+  tables: {
+    [TABLE_BUCKETS]: domainTable(usageRowSchema),
+    [TABLE_SESSIONS]: domainTable(sessionRowSchema),
+  },
+  global: {
+    schema: z.object({
+      subagentIndexVersion: z.number().default(0),
+      sessionIdFormatVersion: z.number().default(0),
+    }),
+    initial: { subagentIndexVersion: 0, sessionIdFormatVersion: 0 },
+  },
+})
+
+// 单文件老库(升级前唯一的存储):主域升版后宿主不再认它,只由 adoptLegacyUnit 读一次。
+// 表结构与主域同构,故沿用同一套行 schema
+export const usageLegacyDomain = defineDomain({
   name: DOMAIN_NAME,
   version: 1,
   tables: {
@@ -212,12 +238,37 @@ export const usageStatsDomain = defineDomain({
   },
   global: {
     schema: z.object({
-      backfilledSessions: z.array(z.string()),
-      liveFirstSeq: z.record(z.string(), z.number()).optional(),
+      backfilledSessions: z.array(z.string()).default([]),
+      liveFirstSeq: z.record(z.string(), z.number()).default({}),
       subagentIndexVersion: z.number().default(0),
       sessionIdFormatVersion: z.number().default(0),
     }),
     initial: { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0 },
+  },
+})
+
+// 分钟域:续用现存 single 布局文件,只承载 M 行。分钟行按 10 分钟对齐,
+// 落在单个文件里每次整写,单次写入量与一次 flush 的脏行数无关
+export const usageMinuteDomain = defineDomain({
+  name: MINUTE_DOMAIN_NAME,
+  version: 1,
+  tables: {
+    [TABLE_BUCKETS]: domainTable(usageRowSchema),
+  },
+})
+
+// 游标域:续用现存 single 布局文件,承载回扫游标与实时边界。与行数据分文件,
+// 游标写入不再牵动整份行数据
+export const usageCursorDomain = defineDomain({
+  name: CURSOR_DOMAIN_NAME,
+  version: 1,
+  tables: {},
+  global: {
+    schema: z.object({
+      backfilledSessions: z.array(z.string()),
+      liveFirstSeq: z.record(z.string(), z.number()).optional(),
+    }),
+    initial: { backfilledSessions: [], liveFirstSeq: {} },
   },
 })
 
@@ -242,12 +293,14 @@ export const usageBackupDomain = defineDomain({
   },
 })
 
+// 主域行键落在 per-record 文件名上,分钟域行键只是整份 JSON 的键:编码只作用于主域
 export function rowKey(g, workspaceId, bucket, provider, model) {
-  return `${g}|${workspaceId}|${bucket}|${provider}|${model}`
+  const key = `${g}|${workspaceId}|${bucket}|${provider}|${model}`
+  return g === GRANULARITY_MINUTE ? key : encodePerRecordKey(key)
 }
 
 function sessionKey(g, workspaceId, bucket) {
-  return `${g}|${workspaceId}|${bucket}`
+  return encodePerRecordKey(`${g}|${workspaceId}|${bucket}`)
 }
 
 const normalizeWorkspaceId = (value) => typeof value === 'string' && value !== '' ? value : WORKSPACE_UNKNOWN
@@ -263,8 +316,31 @@ function isLegacyRowKey(key) {
 function countLegacyRows(table) {
   if (!table) return 0
   let count = 0
-  for (const key of table.keys()) if (isLegacyRowKey(key)) count += 1
+  for (const key of table.keys()) if (isLegacyRowKey(decodePerRecordKey(key))) count += 1
   return count
+}
+
+// 主域表键是落盘形态(已编码),按语义判断前先还原成行键
+const logicalKey = (key) => decodePerRecordKey(key)
+
+// per-record 布局把行键当路径段,宿主的合法字符集只有 [A-Za-z0-9_-](见 storage-json 的
+// SAFE_KEY_RE),行键里的 | ( ) [ ] . @ : / 都写不进去。需要转义的键整体编码成
+// `x-<hex>`,只含安全字符;`x-` 前缀与全 hex 形态一起保证可逆且不与原样键碰撞
+const PER_RECORD_SAFE_KEY = /^[A-Za-z0-9_-]+$/
+const PER_RECORD_ENCODED_PREFIX = 'x-'
+export const encodePerRecordKey = (key) =>
+  PER_RECORD_SAFE_KEY.test(key)
+    ? key
+    : PER_RECORD_ENCODED_PREFIX +
+      [...new TextEncoder().encode(key)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+
+// 落盘键 → 行键;非编码形态原样返回
+export function decodePerRecordKey(key) {
+  if (!key.startsWith(PER_RECORD_ENCODED_PREFIX)) return key
+  const hex = key.slice(PER_RECORD_ENCODED_PREFIX.length)
+  const bytes = new Uint8Array(hex.length / 2)
+  for (let index = 0; index < bytes.length; index += 1) bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16)
+  return new TextDecoder().decode(bytes)
 }
 
 function emptyRow(bucket, workspaceId, provider, model, nowMs) {
@@ -354,7 +430,9 @@ export class UsageStore {
     this.onFlushError = options.onFlushError
     this.table = null
     this.sessionTable = null
+    this.minuteTable = null
     this.domain = null
+    this.cursorDomain = undefined
     this.backupDomain = undefined
     this.backupTable = undefined
     this.backupSessionTable = undefined
@@ -387,15 +465,57 @@ export class UsageStore {
     this.domain = domain
     this.table = domain.table(TABLE_BUCKETS)
     this.sessionTable = domain.table(TABLE_SESSIONS)
+    // 分钟域承载现存文件的 M 行:打开失败只禁用分钟桶,不影响 D/H 与会话索引
+    this.minuteTable = await facility.open(usageMinuteDomain).then((minute) => minute.table(TABLE_BUCKETS)).catch(() => undefined)
+    // 游标域续用现存文件的游标;打开失败按无游标(全量重扫)降级,数据可重建
+    this.cursorDomain = await facility.open(usageCursorDomain).catch(() => undefined)
+    await this.adoptLegacyUnit(facility)
     this.legacyRows = countLegacyRows(this.table) + countLegacyRows(this.sessionTable)
     // 游标空而已有行:无法区分半写坏态,标记待清理;由采集器确认回扫能读出
     // 至少一个会话后调用 clearOrphanRows,避免宿主全面拒读时反复清空历史
     const cursor = this.readCursor()
-    this.orphanResetPending = (cursor?.backfilledSessions?.length ?? 0) === 0 && !this.table.keys().next().done
+    this.orphanResetPending = (cursor?.backfilledSessions?.length ?? 0) === 0 && (
+      !this.table.keys().next().done || !this.minuteTable?.keys().next().done
+    )
     // 备份域打开失败仅禁用回退能力,不拖垮主采集(openError 只覆盖主域)
     this.backupDomain = await facility.open(usageBackupDomain).catch(() => undefined)
     this.backupTable = this.backupDomain?.table(TABLE_BUCKETS)
     this.backupSessionTable = this.backupDomain?.table(TABLE_SESSIONS)
+  }
+
+  // 单文件老库 usage_stats v1 升级:宿主因版本不匹配不再自动搬运,行与游标都在这份老文件里。
+  // 按粒度分流(M 行归分钟域)、改写成落盘键(D/H 归主域)、游标写进游标域,最后清空老表,
+  // 保证第二次启动不再重复搬运。老文件无法打开时按空库处理:数据由回扫重建
+  async adoptLegacyUnit(facility) {
+    const legacy = await facility.open(usageLegacyDomain).catch(() => undefined)
+    if (legacy === undefined) return
+    // 同名域被宿主复用到同一句柄时,里面的行已经在新位置:再搬再清就是自毁数据
+    if (legacy === this.domain) return
+    const legacyBuckets = legacy.table(TABLE_BUCKETS)
+    const legacySessions = legacy.table(TABLE_SESSIONS)
+    const stale = []
+    for (const [key, row] of legacyBuckets.entries()) {
+      if (key.startsWith(MINUTE_KEY_PREFIX)) {
+        // 分钟域不可用时不搬:留在老表里,下次启动还能再试
+        if (this.minuteTable === undefined) continue
+        await this.minuteTable.put(key, row)
+      } else {
+        await this.table.put(encodePerRecordKey(key), row)
+      }
+      stale.push(key)
+    }
+    for (const [key, row] of legacySessions.entries()) await this.sessionTable.put(encodePerRecordKey(key), row)
+    const legacyGlobal = legacy.global.get()
+    if (Array.isArray(legacyGlobal?.backfilledSessions)) {
+      await this.writeGlobal(
+        legacyGlobal.backfilledSessions,
+        legacyGlobal.liveFirstSeq ?? {},
+        legacyGlobal.subagentIndexVersion ?? 0,
+        legacyGlobal.sessionIdFormatVersion ?? 0,
+      )
+    }
+    if (stale.length > 0) await legacyBuckets.deleteMany(stale)
+    await legacySessions.deleteMany([...legacySessions.keys()])
   }
 
   get degradation() {
@@ -407,7 +527,7 @@ export class UsageStore {
   }
 
   readCursor() {
-    return this.domain?.global?.get()
+    return this.cursorDomain?.global?.get()
   }
 
   degradedError() {
@@ -543,16 +663,17 @@ export class UsageStore {
   }
 
   async flushBuckets() {
-    const table = this.requireTable()
+    this.requireTable()
     const batch = this.pending
     this.pending = new Map()
-    const outcomes = await Promise.allSettled([...batch].map(([key, delta]) => this.applyDelta(table, key, delta)))
+    const outcomes = await Promise.allSettled([...batch].map(([key, delta]) => this.applyDelta(key, delta)))
     const failures = outcomes.flatMap((outcome, index) => {
       if (outcome.status !== 'rejected') return []
       const key = [...batch.keys()][index]
       const [entryKey, entry] = [key, batch.get(key)]
       // 重排前复核保留资格(F14):失败重试期间样本可能已滑出留存期,不再重排
-      const g = key.startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : key.startsWith(HOUR_KEY_PREFIX) ? GRANULARITY_HOURLY : GRANULARITY_MINUTE
+      const logical = logicalKey(key)
+      const g = logical.startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : logical.startsWith(HOUR_KEY_PREFIX) ? GRANULARITY_HOURLY : GRANULARITY_MINUTE
       if (!withinRetention(g, entry.bucket, this.now(), this.retentionDays())) return []
       const existing = this.pending.get(entryKey)
       this.pending.set(entryKey, existing ? addDelta(existing, entry) : entry)
@@ -573,7 +694,7 @@ export class UsageStore {
       if (outcome.status !== 'rejected') continue
       const [key, entry] = entries[index]
       // 重排前复核保留资格:重试窗口内小时桶可能已滑出留存期
-      const g = key.startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : GRANULARITY_HOURLY
+      const g = logicalKey(key).startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : GRANULARITY_HOURLY
       if (!sessionWithinRetention(g, entry.bucket, this.now())) continue
       const existing = this.sessionPending.get(key)
       if (existing !== undefined) mergeSessionEntry(existing, entry)
@@ -599,7 +720,19 @@ export class UsageStore {
     }
   }
 
-  async applyDelta(table, key, delta) {
+  // 分钟行落在独立域:按键前缀分派,主域只留 D/H
+  tableFor(key) {
+    return key.startsWith(MINUTE_KEY_PREFIX) ? this.minuteTable : this.table
+  }
+  requireTableFor(key) {
+    const table = this.tableFor(key)
+    if (table === undefined) throw new Error(`usage store: no table for '${key}' (minute domain unavailable)`)
+    return table
+  }
+
+  // 分钟域的条目按表分组批量落盘:同域连续写,避免一次 flush 内反复切换
+  async applyDelta(key, delta) {
+    const table = this.requireTableFor(key)
     const apply = (current) => addDelta(current ?? emptyRow(delta.bucket, delta.workspaceId, delta.provider, delta.model, delta.lastSeen), delta)
     try {
       await table.update(key, apply)
@@ -625,13 +758,14 @@ export class UsageStore {
   // days = 0 表示禁用分钟桶:全量清理而非按窗口保留
   async pruneMinutes(days = this.retentionDays()) {
     await this.ready
-    const table = this.requireTable()
+    const table = this.minuteTable
+    if (table === undefined) return
     const retention = clampMinuteRetentionDays(days)
     const cutoff = retention === 0 ? null : minuteKey(this.now() - retention * DAY_MS)
-    for (const [key, existing] of table.entries()) {
-      if (!key.startsWith(MINUTE_KEY_PREFIX)) continue
-      if (cutoff === null || existing.bucket < cutoff) await table.delete(key)
-    }
+    await table.deleteMany([...table.keys()].filter((key) => {
+      const existing = table.get(key)
+      return existing !== undefined && (cutoff === null || existing.bucket < cutoff)
+    }))
   }
 
   // 小时桶保留固定 15 天,无配置项;会话索引小时行同窗口清理
@@ -640,12 +774,12 @@ export class UsageStore {
     const table = this.requireTable()
     const cutoff = hourKey(this.now() - HOUR_RETENTION_DAYS * DAY_MS)
     for (const [key, existing] of table.entries()) {
-      if (!key.startsWith(HOUR_KEY_PREFIX)) continue
+      if (!logicalKey(key).startsWith(HOUR_KEY_PREFIX)) continue
       if (existing.bucket < cutoff) await table.delete(key)
     }
     const sessions = this.requireSessionTable()
     for (const [key, existing] of sessions.entries()) {
-      if (!key.startsWith(HOUR_KEY_PREFIX)) continue
+      if (!logicalKey(key).startsWith(HOUR_KEY_PREFIX)) continue
       if (existing.bucket < cutoff) await sessions.delete(key)
     }
   }
@@ -653,11 +787,12 @@ export class UsageStore {
   async rangeRows(g, from, to, workspaceId) {
     await this.flushNow()
     await this.ready
-    const table = this.requireTable()
+    const table = g === GRANULARITY_MINUTE ? this.minuteTable : this.requireTable()
+    if (table === undefined) return []
     const prefix = `${g}|`
     const matched = []
     for (const [key, existing] of table.entries()) {
-      if (!key.startsWith(prefix)) continue
+      if (!logicalKey(key).startsWith(prefix)) continue
       if (workspaceId && existing.workspaceId !== workspaceId) continue
       if (existing.bucket >= from && existing.bucket <= to) matched.push(existing)
     }
@@ -672,7 +807,7 @@ export class UsageStore {
     const prefix = `${g}|`
     const matched = []
     for (const [key, existing] of table.entries()) {
-      if (!key.startsWith(prefix)) continue
+      if (!logicalKey(key).startsWith(prefix)) continue
       if (workspaceId && existing.workspaceId !== workspaceId) continue
       if (existing.bucket >= from && existing.bucket <= to) matched.push(existing)
     }
@@ -720,7 +855,7 @@ export class UsageStore {
   }
 
   hasBucketRows() {
-    return this.table !== undefined && this.table.size > 0
+    return (this.table !== undefined && this.table.size > 0) || (this.minuteTable !== undefined && this.minuteTable.size > 0)
   }
 
   async seenSessions() {
@@ -811,12 +946,16 @@ export class UsageStore {
     })
   }
 
-  // 清空两张表(保留游标):孤儿行清理与重建共用
+  // 清空两张表(保留游标):孤儿行清理与重建共用。分钟行在独立文件,必须一并清空,
+  // 否则清理/重建后旧分钟行残留
   async wipeTables() {
     const table = this.requireTable()
     for (const key of [...table.keys()]) await table.delete(key)
     const sessions = this.requireSessionTable()
     for (const key of [...sessions.keys()]) await sessions.delete(key)
+    if (this.minuteTable !== undefined) {
+      for (const key of [...this.minuteTable.keys()]) await this.minuteTable.delete(key)
+    }
   }
 
   // 清理启动时发现的半写孤儿行:仅当本轮回扫已成功读完至少一个会话才调用。
@@ -865,6 +1004,10 @@ export class UsageStore {
     const cursor = this.readCursor() ?? {}
     for (const key of [...this.backupTable.keys()]) await this.backupTable.delete(key)
     for (const [key, row] of this.requireTable().entries()) await this.backupTable.put(key, row)
+    // 行按粒度分布在主域与分钟域两个文件:备份域用单表汇总,任一域漏备份都会让回退丢数据
+    if (this.minuteTable !== undefined) {
+      for (const [key, row] of this.minuteTable.entries()) await this.backupTable.put(key, row)
+    }
     if (this.backupSessionTable !== undefined) {
       for (const key of [...this.backupSessionTable.keys()]) await this.backupSessionTable.delete(key)
       for (const [key, row] of this.requireSessionTable().entries()) await this.backupSessionTable.put(key, row)
@@ -885,13 +1028,20 @@ export class UsageStore {
     if (!this.backupInfo().available) throw new Error('usage backup snapshot unavailable')
     return this.enqueueGlobalWrite(async () => {
       await this.flushBatch()
+      // 备份域的行键带粒度:分钟行回分钟域,其余回主域
       const savedRows = [...this.backupTable.entries()]
+      const savedMinute = savedRows.filter(([key]) => logicalKey(key).startsWith(MINUTE_KEY_PREFIX))
+      const savedMain = savedRows.filter(([key]) => !logicalKey(key).startsWith(MINUTE_KEY_PREFIX))
       const savedSessions = this.backupSessionTable === undefined ? [] : [...this.backupSessionTable.entries()]
       const saved = this.backupDomain.global.get()
       await this.snapshotToBackup()
       const table = this.requireTable()
       for (const key of [...table.keys()]) await table.delete(key)
-      for (const [key, row] of savedRows) await table.put(key, row)
+      for (const [key, row] of savedMain) await table.put(key, row)
+      if (this.minuteTable !== undefined) {
+        for (const key of [...this.minuteTable.keys()]) await this.minuteTable.delete(key)
+        for (const [key, row] of savedMinute) await this.minuteTable.put(key, row)
+      }
       const sessions = this.requireSessionTable()
       for (const key of [...sessions.keys()]) await sessions.delete(key)
       for (const [key, row] of savedSessions) await sessions.put(key, row)
@@ -901,9 +1051,17 @@ export class UsageStore {
       // 回退到备份快照后表内容为快照时刻状态,累积器若保留会在下次清表时
       // 复活已回退掉的数据;清空累积器,后续实时数据从回退点重新累积
       this.bootLive = { buckets: new Map(), sessions: new Map() }
-      await this.writeGlobal(saved?.backfilledSessions ?? [], saved?.liveFirstSeq ?? {}, saved?.subagentIndexVersion ?? 0, saved?.sessionIdFormatVersion ?? 0)
+      // 恢复只是写回主域与游标域,不能再动备份域:takenAt 是回退点,被清掉等于丢失回退能力
+      await this.domain.global.set({
+        subagentIndexVersion: saved?.subagentIndexVersion ?? 0,
+        sessionIdFormatVersion: saved?.sessionIdFormatVersion ?? 0,
+      })
+      await this.cursorDomain?.global.set({
+        backfilledSessions: saved?.backfilledSessions ?? [],
+        liveFirstSeq: saved?.liveFirstSeq ?? {},
+      })
       this.orphanResetPending = false
-      return { takenAt: saved?.takenAt, rows: savedRows.length }
+      return { takenAt: saved?.takenAt, rows: savedMain.length + savedMinute.length }
     })
   }
 
@@ -914,6 +1072,7 @@ export class UsageStore {
     return {
       available: typeof saved?.takenAt === 'number',
       takenAt: saved?.takenAt,
+      // 备份域单表承载三粒度行:行数按全部行键计
       rows: [...this.backupTable.keys()].length,
       sessions: saved?.backfilledSessions?.length ?? 0,
     }
@@ -938,7 +1097,9 @@ export class UsageStore {
     if (typeof sessionIdFormatVersion !== 'number') {
       throw new Error('usage store writeGlobal: sessionIdFormatVersion is required')
     }
-    await this.domain.global.set({ backfilledSessions, liveFirstSeq, subagentIndexVersion, sessionIdFormatVersion })
+    await this.domain.global.set({ subagentIndexVersion, sessionIdFormatVersion })
+    // 游标域不可用只失去「不再重扫」的加速,不影响行数据,故不抛
+    await this.cursorDomain?.global.set({ backfilledSessions, liveFirstSeq })
   }
 }
 

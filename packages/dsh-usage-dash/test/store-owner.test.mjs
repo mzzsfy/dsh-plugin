@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
-import { UsageStore, sharedStore, __resetSharedStoreForTests } from '../src/store.js'
+import { UsageStore, sharedStore, __resetSharedStoreForTests, decodePerRecordKey } from '../src/store.js'
 
 // 真实宿主域,只替换磁盘后端,不读取生产档案或调用回扫。
 test('UO1 Given real DomainFacility with live pending owner, When a newcomer collides, Then old tokens remain writable exactly once', async () => {
@@ -33,7 +33,8 @@ test('UO1 Given real DomainFacility with live pending owner, When a newcomer col
     await old.flushNow()
     await old.flushNow()
     assert.deepEqual(errors, [])
-    const sums = Object.entries(media.get('usage_stats').tables.buckets).filter(([key]) => key.startsWith('D|')).reduce((sum, [, row]) => sum + row.inputTokens, 0)
+    // 落盘键是 per-record 文件名形态,语义前缀要先还原
+    const sums = Object.entries(media.get('usage_stats').tables.buckets).filter(([key]) => decodePerRecordKey(key).startsWith('D|')).reduce((sum, [, row]) => sum + row.inputTokens, 0)
     assert.equal(sums, 17)
     assert.equal(old.pending.size, 0)
     await assert.rejects(next.record({ time: Date.now(), model: 'probe/model', inputTokens: 17 }), /usage store degraded/)
