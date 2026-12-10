@@ -24,6 +24,7 @@ const EXPORTS = [
   'EDGE_RATIO', 'quadrantOf', 'anchoredAxis', 'edgeBand',
   'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement', 'snapToEdgesOnly',
   'normalizeFloatPref', 'floatModeOf', 'viewOf', 'resolveOpenRun', 'stepFontSize', 'renderLog',
+  'isScrolledToBottom',
 ]
 
 function loadLogic() {
@@ -452,6 +453,37 @@ test('renderLog:剥离 ANSI 与 CRLF,空输入为空串', () => {
   assert.equal(L.renderLog(''), '')
   assert.equal(L.renderLog(undefined), '')
   assert.equal(L.renderLog('\u001B[31mred\u001B[0m text\r\nline2'), 'red text\nline2')
+})
+
+// PTY 首屏是终端初始化序列,只认 CSI 会漏掉单字符 ESC 与字符集切换,残余的 ESC 会显示成可见字符
+test('renderLog:剥离单字符 ESC 序列与字符集切换', () => {
+  const cases = [
+    ['\u001B7', ''],
+    ['\u001B8', ''],
+    ['\u001B=', ''],
+    ['\u001B>', ''],
+    ['\u001BM', ''],
+    ['\u001B(0', ''],
+    ['\u001B)0', ''],
+    ['a\u001B7b\u001B8c', 'abc'],
+    ['\u001B[?1004h\u001B[?9001h\u001B[?7ltext', 'text'],
+  ]
+  for (const [input, expected] of cases) assert.equal(L.renderLog(input), expected, JSON.stringify(input))
+})
+
+test('renderLog:任意 ESC 残留都会被清掉', () => {
+  const noisy = '\u001B[1t\u001B[c\u001B[?1004h\u001B[?9001h\u001B[?7l\u001B[1;1H\u001B7\u001B8\u001B(0\u001B[32mtick 1\u001B[0m'
+  assert.equal(L.renderLog(noisy).includes('\u001B'), false)
+})
+
+// 吸底判定: 只看"当前是否贴底"这件事本身, 与何时调用无关
+test('isScrolledToBottom:贴底、差一点、离开底部', () => {
+  const base = { scrollHeight: 4000, clientHeight: 300 }
+  assert.equal(L.isScrolledToBottom({ ...base, scrollTop: 3700 }), true, '恰好贴底')
+  assert.equal(L.isScrolledToBottom({ ...base, scrollTop: 3699 }), true, '容差范围内')
+  assert.equal(L.isScrolledToBottom({ ...base, scrollTop: 3690 }), false, '超出容差')
+  assert.equal(L.isScrolledToBottom({ scrollHeight: 4000, clientHeight: 300, scrollTop: 0 }), false, '在顶部')
+  assert.equal(L.isScrolledToBottom({ scrollHeight: 200, clientHeight: 300, scrollTop: 0 }), true, '内容不足一屏')
 })
 
 test('renderLog:超过行数上限只留尾巴', () => {

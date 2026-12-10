@@ -22,7 +22,11 @@ const API_PREFIX = '/api/run-dashboard'
 const RUNS_PATH = API_PREFIX + '/runs'
 // 终端控制序列:CSI(颜色/光标)与 OSC(标题等)。协议文本保留原样以保证游标字节精确,
 // 剥离只发生在渲染这一侧
-const ANSI_PATTERN = /\u001B\][^\u0007]*\u0007|\u001B\[[0-9;?]*[ -/]*[@-~]/gu
+// 终端控制序列: OSC(...BEL)、CSI(参数字节 + 中间字节 + 终止字节)、
+// 字符集切换(ESC ( 0 这类,把后续文本当成制表符画线)、
+// 其余单字符 ESC 序列(ESC 7 保存光标、ESC 8 恢复、ESC = / > 键盘模式、ESC M 反索引等)。
+// 最后一支按"ESC + 一个可打印 ASCII"收敛: 单字符序列的载荷都在这个范围内, 而 CSI/OSC 已经先被前面几支吃掉
+const ANSI_PATTERN = /\u001B\][^\u0007]*\u0007|\u001B\[[0-9;?]*[ -/]*[@-~]|\u001B[()][0-9A-Za-z]|\u001B[\x20-\x7E]/gu
 
 // 视口夹取的边距:与股票插件同一常量名与口径
 const FLOAT_MARGIN = 8
@@ -42,6 +46,13 @@ const PLACEMENT_KEY = 'rd-float-placement'
 const FLOAT_WIDTH = 360
 const FLOAT_HEIGHT = 480
 const FLOAT_GAP = 12
+// 吸底判定容差: 距底小于这个像素数算"仍在底部", 用来容忍亚像素与行高取整
+const STICK_BOTTOM_SLACK = 4
+
+// 滚动容器是否停在底部。抽成纯函数是为了能单独覆盖: 吸底逻辑曾经在渲染后用同一算式判断,
+// 首次进入与新增行两种情形都算出"不在底部", 导致永远不滚
+const isScrolledToBottom = ({ scrollTop, scrollHeight, clientHeight }, slack = STICK_BOTTOM_SLACK) =>
+  scrollHeight - scrollTop - clientHeight < slack
 // 偏好容错时的顺序上限:展开态一次只看一条日志,历史里记下的多窗顺序只留第一项
 const RUN_ORDER_LIMIT = 1
 // 淡出提示的存活时长:自增序号让它可重入(连点第四次也重新计时)
@@ -3240,12 +3251,27 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       // 跳转到当前命中期间挂起吸底:否则日志一刷就把视图拽回底部,跳过去的位置立刻丢掉
       const hitLine = hit >= 0 && hit < hits.length ? hits[hit] : -1
       const followSuspended = hitLine >= 0
-      // 吸底:只有用户没把日志滚上去时才跟着尾巴走;开关关掉或已经被拖离底部即不跟
+      // 吸底: 用 ref 记住"用户上次操作时是否停在底部"。渲染后再现算做不到——首次进入
+      // scrollTop 是 0,而新行到达时 scrollHeight 已经变大,两种情形都算作"不在底部",
+      // 于是永远不滚。跟随状态只能由用户的滚动事件决定。
+      const followRef = React.useRef(true)
+      React.useLayoutEffect(() => {
+        const element = logRef.current
+        if (element === null) return
+        const onScroll = () => {
+          followRef.current = isScrolledToBottom(element)
+        }
+        element.addEventListener('scroll', onScroll, { passive: true })
+        return () => element.removeEventListener('scroll', onScroll)
+      }, [])
+      // 换实例时重置跟随: 新实例应当从头贴底, 沿用上一个实例被滚上去的状态会让它停在顶部
+      React.useLayoutEffect(() => {
+        followRef.current = true
+      }, [runId])
       React.useLayoutEffect(() => {
         const element = logRef.current
         if (element === null || autoScroll !== true || followSuspended) return
-        const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 4
-        if (!atBottom) return
+        if (!followRef.current) return
         element.scrollTop = element.scrollHeight
       }, [lines.length, autoScroll, followSuspended, runId])
       // 跳转到第几条命中:命中行滚动到日志体中上部,并打上当前命中的标记
@@ -4165,6 +4191,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         normalizePlacement, denormalizePlacement, parsePlacement, serializePlacement,
         normalizeFloatPref, floatModeOf, viewOf, resolveOpenRun, expandPlacement,
         searchLog, stepHit, stepFontSize, renderLog, exportFileName,
+        isScrolledToBottom,
         elementAtPoint, isTrueClickOn,
         extensionOf, fileLanguageOf, FileAction: RunCurrentFileAction, startFileRun,
         // 设置区域:装配与跨根同步要用到的实体与组件入口
