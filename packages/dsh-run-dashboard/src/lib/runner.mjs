@@ -8,7 +8,7 @@ import { rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { buildLaunch, createBatchScriptPath, resolveShell, writeBatchScript } from './command.mjs'
-import { buildEnvironmentLaunch, buildWindowsCarrier, KIND_LOCAL } from './environment.mjs'
+import { buildBareCommandLine, buildEnvironmentLaunch, buildWindowsCarrier, KIND_LOCAL, KIND_WSL_BARE } from './environment.mjs'
 
 // 层级 1 窗口。Windows 上 cmd 不把 ^C 交给子进程,这一层基本必然超时后进 terminate,
 // 所以窗口取"够真能收 SIGINT 的进程反应"的量级,不能按人的耐心给几秒。
@@ -127,6 +127,7 @@ function localPlan(launch, extraEnv, extra = {}) {
 /**
  * Windows:本地环境保持原路径(cmd 单参数或 .bat 载体);容器环境一律走 .bat 载体,
  * 正文用变量承载整条容器命令行(见 environment.mjs buildWindowsCarrier 的实测依据)。
+ * 裸机 run 另走 buildBareCommandLine:它的 `--exec` 只收一条命令行,承载粒度是"整段"而不是"逐 token"。
  */
 function prepareWindows(described, spec, { shell }) {
   const scriptPath = createBatchScriptPath()
@@ -141,7 +142,7 @@ function prepareWindows(described, spec, { shell }) {
       report: { argv: launch.argv, commandLine: launch.commandLine },
     }
   }
-  const carrier = buildWindowsCarrier(described.argv)
+  const carrier = described.kind === KIND_WSL_BARE ? buildBareCommandLine(described.argv) : buildWindowsCarrier(described.argv)
   const file = resolveShell(shell, 'win32')
   return {
     file,

@@ -309,12 +309,17 @@ const fakeSpawn = (replies) => {
 test('probeContainerTools:按 --version 判定可用与版本', async () => {
   const { spawnImpl, calls } = fakeSpawn({
     'wslc --version': { code: 0, stdout: 'wslc 3.0.5.0\n' },
+    'wsl --version': { code: 0, stdout: 'WSL 版本: 3.0.5.0\n内核版本: 6.18.58.1-1\n' },
     'docker --version': { code: 0, stdout: 'Docker version 27.3.1, build abc\n' },
   })
   const probed = await probeContainerTools({ spawnImpl, platform: 'win32' })
-  assert.deepEqual(calls, [['wslc', '--version'], ['docker', '--version']])
+  // 三个工具各探一次:wsl 供裸机 run 用,不是容器工具但仍走同一次探测
+  assert.deepEqual(calls.sort(), [['docker', '--version'], ['wsl', '--version'], ['wslc', '--version']])
   assert.equal(probed.wslc.available, true)
   assert.equal(probed.wslc.version, '3.0.5.0')
+  assert.equal(probed.wsl.available, true)
+  // wsl.exe 的 --version 是中文多行正文,取第一处版本号
+  assert.equal(probed.wsl.version, '3.0.5.0')
   assert.equal(probed.docker.available, true)
   assert.equal(probed.docker.version, '27.3.1')
 })

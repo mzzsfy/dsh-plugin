@@ -4,7 +4,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { ENVIRONMENT_KINDS, KIND_DOCKER_REMOTE, isContainerKind, normalizeEnvironment } from './environment.mjs'
+import { ENVIRONMENT_KINDS, KIND_DOCKER_REMOTE, KIND_WSL_BARE, isContainerKind, normalizeEnvironment } from './environment.mjs'
 
 export const CONFIG_VERSION = '1'
 export const CONFIG_RELATIVE_PATH = join('.dsh', 'run', 'configs.json')
@@ -202,14 +202,21 @@ function validateBeforeRun(tasks, path, errors) {
   }
 }
 
-// 容器环境字段白名单:未列出的字段整条拒绝,避免"写了但没人读"的配置
+// 运行环境字段白名单:未列出的字段整条拒绝,避免"写了但没人读"的配置。
+// 容器字段与 wsl-bare 字段合在一张表里,各自的分支再按 kind 收紧:
+// image/workdir/volumes/ports/memory/host/removeOnStop 属于容器;distro/user/cwd 只属于 wsl-bare
 const ENVIRONMENT_KEYS = Object.freeze([
-  'kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host', 'removeOnStop',
+  'kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host', 'removeOnStop', 'distro', 'user', 'cwd',
 ])
-const ENVIRONMENT_KEY_EXCLUSIVE = Object.freeze(['kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host'])
+// local 与 wsl-bare 都不消费容器字段:wsl-bare 用发行版里已装的工具链,没有镜像、挂载、内存与端口概念
+const CONTAINER_ONLY_KEYS = Object.freeze(['image', 'workdir', 'volumes', 'ports', 'memory', 'host', 'removeOnStop'])
+// wsl-bare 专属字段(容器环境与本地环境里写了没人读)
+const BARE_ONLY_KEYS = Object.freeze(['distro', 'user', 'cwd'])
 // 容器路径必须是绝对路径;挂载目标与工作目录都在容器内,不是宿主路径
 const CONTAINER_ABSOLUTE = /^\/[^/]/u
 const DOCKER_HOST = /^(ssh|tcp|unix|npipe|http|https):\/\/?/u
+const WSL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
+const WSL_USER = /^[A-Za-z_][A-Za-z0-9._-]*\$?$/u
 
 function validateEnvironment(environment, path, errors) {
   if (!isPlainObject(environment)) {
@@ -225,13 +232,22 @@ function validateEnvironment(environment, path, errors) {
     errors.push({ path: `${path}.kind`, code: 'config/environment-kind', message: `kind 只允许 ${ENVIRONMENT_KINDS.join(' / ')}` })
     return
   }
-  // 本地环境不消费容器字段:写了也是无效配置,当场指出而不是运行时静默忽略
+  if (environment.kind === KIND_WSL_BARE) {
+    validateBareEnvironment(environment, path, errors)
+    return
+  }
+  // 本地环境不消费容器字段与 wsl-bare 字段:写了也是无效配置,当场指出而不是运行时静默忽略
   if (!isContainerKind(environment.kind)) {
-    const stray = ENVIRONMENT_KEY_EXCLUSIVE.filter((key) => key !== 'kind' && environment[key] !== undefined)
+    const stray = [...CONTAINER_ONLY_KEYS, ...BARE_ONLY_KEYS].filter((key) => environment[key] !== undefined)
     if (stray.length > 0) {
-      errors.push({ path: `${path}.${stray[0]}`, code: 'config/environment-kind', message: `kind=local 不接受容器字段 ${stray.join(' / ')}` })
+      errors.push({ path: `${path}.${stray[0]}`, code: 'config/environment-kind', message: `kind=local 不接受 ${stray.join(' / ')}` })
     }
     return
+  }
+  // distro/user/cwd 是 wsl-bare 的字段:容器环境里写了没人读
+  const wslOnly = BARE_ONLY_KEYS.filter((key) => environment[key] !== undefined)
+  if (wslOnly.length > 0) {
+    errors.push({ path: `${path}.${wslOnly[0]}`, code: 'config/environment-field', message: `kind=${environment.kind} 不接受 wsl-bare 字段 ${wslOnly.join(' / ')}` })
   }
   if (typeof environment.image !== 'string' || environment.image.trim() === '') {
     errors.push({ path: `${path}.image`, code: 'config/type', message: `${environment.kind} 环境必须声明 image` })
@@ -263,16 +279,62 @@ function validateEnvironment(environment, path, errors) {
       && Object.entries(environment.env).every(([key, value]) => isEnvName(key) && typeof value === 'string')
     if (!valid) errors.push({ path: `${path}.env`, code: 'config/type', message: 'environment.env 必须是字符串键值对' })
   }
-  // 只有远程环境消费 host;挂载源是远程主机上的路径,与宿主路径没有换算关系
+  // 只有远程环境消费 host;挂载源是远程主机上的路径,与宿主路径没有换算关系。
+  // 空串按"没声明"处理:归一后的容器环境恒带 host 字段(缺省空串),落盘再读回来不能因此不合法
   if (environment.kind === KIND_DOCKER_REMOTE) {
     if (!(typeof environment.host === 'string' && DOCKER_HOST.test(environment.host))) {
       errors.push({ path: `${path}.host`, code: 'config/environment-host', message: 'docker-remote 必须声明 host(ssh:// / tcp:// 等 docker 主机地址)' })
     }
-  } else if (environment.host !== undefined) {
+  } else if (environment.host !== undefined && environment.host !== '') {
     errors.push({ path: `${path}.host`, code: 'config/environment-host', message: `kind=${environment.kind} 不消费 host, 只有 docker-remote 需要` })
   }
   if (environment.removeOnStop !== undefined && typeof environment.removeOnStop !== 'boolean') {
     errors.push({ path: `${path}.removeOnStop`, code: 'config/type', message: 'removeOnStop 必须是布尔值' })
+  }
+}
+
+/**
+ * wsl-bare 的字段面:distro / user / cwd / env 四项,没有容器概念。
+ * 出现 image / memory / volumes / ports(以及 workdir / host / removeOnStop)是配置错误而不是被忽略:
+ * 裸机 run 用发行版里已装的工具链,宿主文件在 /mnt/<盘符> 下天然可见,写这些东西的人一定是把它当容器用了。
+ */
+function validateBareEnvironment(environment, path, errors) {
+  const stray = CONTAINER_ONLY_KEYS.filter((key) => environment[key] !== undefined)
+  if (stray.length > 0) {
+    errors.push({
+      path: `${path}.${stray[0]}`,
+      code: 'config/environment-field',
+      message: `kind=wsl-bare 是发行版裸机 run, 不接受容器字段 ${stray.join(' / ')}`,
+    })
+  }
+  // distro / user / cwd 同样是"非空才校验":归一后的环境恒带这三个字段(缺省空串),落盘再读回来必须仍然合法
+  for (const key of ['distro', 'user', 'cwd']) {
+    if (environment[key] !== undefined && typeof environment[key] !== 'string') {
+      errors.push({ path: `${path}.${key}`, code: 'config/type', message: `${key} 必须是字符串` })
+    }
+  }
+  if (typeof environment.distro === 'string' && environment.distro.trim() !== '' && !WSL_NAME.test(environment.distro.trim())) {
+    errors.push({ path: `${path}.distro`, code: 'config/environment-distro', message: 'distro 必须是 wsl -l -q 里的发行版名(字母数字与 . _ -)' })
+  }
+  if (typeof environment.user === 'string' && environment.user.trim() !== '' && !WSL_USER.test(environment.user.trim())) {
+    errors.push({ path: `${path}.user`, code: 'config/environment-user', message: 'user 必须是 Linux 用户名(字母数字与 . _ -), 不接受以 - 开头' })
+  }
+  // cwd 是发行版内工作目录:接受 /home/... 这类 Linux 绝对路径,也接受 Windows 盘符路径(启动时映射成 /mnt/<盘符>/...)
+  if (typeof environment.cwd === 'string' && environment.cwd.trim() !== '') {
+    const cwd = environment.cwd.trim()
+    const linux = cwd.startsWith('/')
+    const drive = /^[A-Za-z]:[\\/]/u.test(cwd)
+    const unc = /^[\\/]{2,}/u.test(cwd)
+    if (unc) {
+      errors.push({ path: `${path}.cwd`, code: 'config/environment-path', message: 'cwd 不能是 UNC 路径: WSL 里没有自然映射' })
+    } else if (!linux && !drive) {
+      errors.push({ path: `${path}.cwd`, code: 'config/environment-path', message: 'cwd 必须是发行版内绝对路径(/home/user/app)或 Windows 盘符路径(C:\\work)' })
+    }
+  }
+  if (environment.env !== undefined) {
+    const valid = isPlainObject(environment.env)
+      && Object.entries(environment.env).every(([key, value]) => isEnvName(key) && typeof value === 'string')
+    if (!valid) errors.push({ path: `${path}.env`, code: 'config/type', message: 'environment.env 必须是字符串键值对' })
   }
 }
 

@@ -14,9 +14,11 @@ import { expandCommandSpec, expandEnv, expandVars } from './lib/vars.mjs'
 import { configPath, CONFIG_VERSION, loadConfigs, saveConfigs } from './lib/config.mjs'
 import {
   buildEnvironmentLaunch,
-  isContainerKind,
+  isRemoteKind,
   listImages,
+  listWslDistros,
   normalizeEnvironment,
+  probeAvailability,
   probeContainerTools,
   PROBE_TIMEOUT_MS,
   testRemoteHosts,
@@ -229,7 +231,7 @@ export function createRouter({
       runtime = resolved.value
     }
     const spec = expandCommandSpec(config.run, context)
-    // 运行环境:缺省 local 时下面是完全原有的路径;容器环境另走一段(路径语义与可用性都不同)
+    // 运行环境:缺省 local 时下面是完全原有的路径;容器环境与 wsl-bare 另走一段(路径语义与可用性都不同)
     const environment = normalizeEnvironment(config.environment, context)
     const cwd = resolveCwd(config.cwd, context)
     const cwdCheck = await checkWorkingDirectory(cwd)
@@ -242,8 +244,9 @@ export function createRouter({
     if (before.error !== undefined) return fail(res, before.error)
     // 运行库池只注入子进程 env:配置里声明的 env 优先,池给的是底座
     const env = { ...(runtime?.env ?? {}), ...expandEnv(config.env, context) }
-    if (isContainerKind(environment.kind)) {
-      // 容器路径映射要的是"宿主上真实存在的目录":配置 cwd 不在当前工作区下也照样映射
+    if (isRemoteKind(environment.kind)) {
+      // 容器路径映射要的是"宿主上真实存在的目录":配置 cwd 不在当前工作区下也照样映射。
+      // 裸机 run 还要一份发行版清单:声明了不存在的发行版必须在启动前拒绝,而不是让 wsl 自己报错
       const probe = buildEnvironmentLaunch(environment, spec, {
         platform,
         workspace,
@@ -258,7 +261,7 @@ export function createRouter({
       cwd,
       env,
       environment,
-      available: isContainerKind(environment.kind) ? await availableOf() : null,
+      available: isRemoteKind(environment.kind) ? await availableOf() : null,
       runtime,
       build: build.plan,
       before: before.plans,
@@ -269,13 +272,13 @@ export function createRouter({
     return sendJson(res, 201, { ok: true, run: result.run, queued: result.queued === true, position: result.position ?? 0 })
   }
 
-  // 容器工具链可用性:每次启动现探测一次(缓存 30s),缺失时由 environment.mjs 给出"装什么"的提示
+  // 运行环境可用性:每次启动现探测一次(缓存 30s),缺失时由 environment.mjs 给出"装什么"的提示。
+  // 发行版清单随探测一起取:裸机 run 声明了发行版就必须在册
   let availabilityCache = { at: 0, value: null }
   const availableOf = async () => {
     const now = Date.now()
     if (availabilityCache.value !== null && now - availabilityCache.at < AVAILABILITY_TTL_MS) return availabilityCache.value
-    const probed = await probeContainerTools({ spawnImpl: spawnImpl ?? spawn, platform, timeoutMs: TOOLS_TIMEOUT_MS })
-    const value = { wslc: probed.wslc.available, docker: probed.docker.available }
+    const value = await probeAvailability({ spawnImpl: spawnImpl ?? spawn, platform, timeoutMs: TOOLS_TIMEOUT_MS })
     availabilityCache = { at: now, value }
     return value
   }
@@ -775,13 +778,16 @@ export function createRouter({
 
   async function handleEnvironments(res) {
     const probed = await probeContainerTools({ spawnImpl: envProbe(), platform, timeoutMs: TOOLS_TIMEOUT_MS })
+    // 发行版清单只读一次:设置页的"发行版"下拉与启动期的校验用的是同一份探测
+    const distros = await listWslDistros(envProbe(), { platform, timeoutMs: TOOLS_TIMEOUT_MS })
     // 可用性缓存同步刷新:设置页刚看到的结论应与紧接着的启动一致
-    availabilityCache = { at: Date.now(), value: { wslc: probed.wslc.available, docker: probed.docker.available } }
+    availabilityCache = { at: Date.now(), value: await probeAvailability({ spawnImpl: envProbe(), platform, timeoutMs: TOOLS_TIMEOUT_MS }) }
     return sendJson(res, 200, {
       ok: true,
       platform,
       tools: probed,
-      kinds: ['local', 'wslc', 'docker-local', 'docker-remote'],
+      distros,
+      kinds: ['local', 'wslc', 'wsl-bare', 'docker-local', 'docker-remote'],
     })
   }
 

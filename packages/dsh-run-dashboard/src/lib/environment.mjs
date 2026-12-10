@@ -1,9 +1,11 @@
-// 运行环境(纯函数层):把一条命令描述搬进容器执行所需的全部决策——可执行文件、启动描述、路径映射与可用性提示。
+// 运行环境(纯函数层):把一条命令描述搬进容器或 WSL 发行版执行所需的全部决策——可执行文件、启动描述、路径映射与可用性提示。
 //
-// 四种环境的边界:
-//   local        宿主直接跑,行为与引入本模块之前完全一致;
-//   wslc         本机 WSL 容器(docker CLI 兼容),镜像与容器都在 WSL 会话里;
-//   docker-local 本机 docker CLI 引擎;
+// 五种环境的边界:
+//   local         宿主直接跑,行为与引入本模块之前完全一致;
+//   wslc          本机 WSL 容器(docker CLI 兼容),镜像与容器都在 WSL 会话里;
+//   wsl-bare      WSL 发行版裸机 run:直接 `wsl.exe -d <发行版> --exec <命令>`,用发行版里已装好的工具链。
+//                 **不是容器**:没有镜像、没有挂载、没有内存与端口,宿主文件经 `/mnt/<盘符>` 天然可见;
+//   docker-local  本机 docker CLI 引擎;
 //   docker-remote 远程 docker 引擎,只经 `-H <host>` 连过去——**不上远程机器直接跑命令**,
 //                 因此所有挂载与工作目录都是远程主机上的路径,不做任何本机路径换算。
 //
@@ -13,17 +15,26 @@
 //   不拼进任何 shell 字符串:分号、$()、反引号都没有第二层解析的机会。
 //   代价是整串命令(shellCommand)需要一层 sh 入口:
 //   `/bin/sh -c `exec "$@"` _ <命令>`——命令整体只占一个位置参数,sh 只负责把它当脚本正文执行。
+//
+// 裸机 run 的安全边界不同,原因在 wsl.exe 自己的接口上:
+//   `--exec, -e <CommandLine>` 接收的是**一整条命令行字符串**(单数),不存在逐项 argv 的入口。
+//   于是裸机 run 必须自己把命令与参数拼成一条字符串,并且拼的时候按 Linux sh 规则引用每个 token
+//   (单引号包裹、内部单引号写成 '\''),让发行版里的 /bin/sh 把它还原成原来的 argv。
+//   这条字符串再经 Windows cmd 承载一层(见 buildBareCommandLine 的注释)。
 import { isAbsolute, resolve } from 'node:path'
 
 import { expandVars } from './vars.mjs'
 
 export const KIND_LOCAL = 'local'
 export const KIND_WSLC = 'wslc'
+export const KIND_WSL_BARE = 'wsl-bare'
 export const KIND_DOCKER_LOCAL = 'docker-local'
 export const KIND_DOCKER_REMOTE = 'docker-remote'
-export const ENVIRONMENT_KINDS = Object.freeze([KIND_LOCAL, KIND_WSLC, KIND_DOCKER_LOCAL, KIND_DOCKER_REMOTE])
-// 容器类环境的共同形态:只是可执行文件与路径语义不同
+export const ENVIRONMENT_KINDS = Object.freeze([KIND_LOCAL, KIND_WSLC, KIND_WSL_BARE, KIND_DOCKER_LOCAL, KIND_DOCKER_REMOTE])
+// 容器类环境的共同形态:只是可执行文件与路径语义不同。wsl-bare 不在其中——它没有容器形态
 export const CONTAINER_KINDS = Object.freeze([KIND_WSLC, KIND_DOCKER_LOCAL, KIND_DOCKER_REMOTE])
+// 在 WSL 里执行的环境:走 wsl.exe,但形态不同(容器 vs 裸机)
+export const WSL_KINDS = Object.freeze([KIND_WSLC, KIND_WSL_BARE])
 
 export const DEFAULT_CONTAINER_WORKDIR = '/src'
 export const DEFAULT_CONTAINER_MEMORY = '400m'
@@ -31,15 +42,23 @@ export const DEFAULT_CONTAINER_MEMORY = '400m'
 // `"$@"` 由 sh 展开成独立 argv,不经过 sh 的语法层
 export const SHELL_ENTRY = Object.freeze(['/bin/sh', '-c', 'exec "$@"', '_'])
 export const WSLC_BIN = 'wslc'
+export const WSL_BIN = 'wsl'
 export const DOCKER_BIN = 'docker'
 // 未装容器运行时的提示:必须指向"该装什么",不能回落本机跑
 export const RUNTIME_HINT = Object.freeze({
   [KIND_WSLC]: '未找到 wslc 命令: 请安装 WSL(含 wslc, 见 dev-container skill), 运行 `wslc --version` 自检',
+  [KIND_WSL_BARE]: '未找到 wsl.exe 命令: 裸机 run 需要 WSL, 请运行 `wsl --install` 安装 WSL 与发行版, 再用 `wsl -l -v` 自检',
   [KIND_DOCKER_LOCAL]: '未找到 docker 命令: 请安装 Docker CLI 或 Docker Engine, 运行 `docker --version` 自检',
   [KIND_DOCKER_REMOTE]: '未找到 docker 命令: 远程 docker 环境需要本机 docker CLI 作客户端, 运行 `docker --version` 自检',
 })
 
+// wsl-bare 不消费的容器字段:出现即配置错误,而不是静默忽略
+export const BARE_REJECTED_FIELDS = Object.freeze(['image', 'memory', 'volumes', 'ports', 'workdir', 'host', 'removeOnStop'])
+
 export const isContainerKind = (kind) => CONTAINER_KINDS.includes(kind)
+export const isWslKind = (kind) => WSL_KINDS.includes(kind)
+// 非本地环境:路径语义与可用性都按环境走,启动前要先探工具链
+export const isRemoteKind = (kind) => kind !== KIND_LOCAL
 
 const isNonEmptyString = (value) => typeof value === 'string' && value.trim() !== ''
 
@@ -55,6 +74,17 @@ const expandVolumes = (volumes, context) => volumes.map((volume) => (typeof volu
 export function normalizeEnvironment(raw, context = {}) {
   if (raw === null || raw === undefined) return { kind: KIND_LOCAL }
   const kind = ENVIRONMENT_KINDS.includes(raw?.kind) ? raw.kind : KIND_LOCAL
+  const envOf = (value) => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value : {})
+  // 裸机 run 的默认值:发行版与用户留空表示"发行版 / 登录用户自己的默认",cwd 留空表示发行版默认目录
+  if (kind === KIND_WSL_BARE) {
+    return {
+      kind,
+      distro: isNonEmptyString(raw.distro) ? raw.distro.trim() : '',
+      user: isNonEmptyString(raw.user) ? raw.user.trim() : '',
+      cwd: isNonEmptyString(raw.cwd) ? raw.cwd : '',
+      env: envOf(raw.env),
+    }
+  }
   if (!isContainerKind(kind)) return { kind }
   return {
     ...raw,
@@ -64,7 +94,7 @@ export function normalizeEnvironment(raw, context = {}) {
     volumes: expandVolumes(Array.isArray(raw.volumes) ? raw.volumes : [], context),
     ports: Array.isArray(raw.ports) ? raw.ports : [],
     memory: isNonEmptyString(raw.memory) ? raw.memory : DEFAULT_CONTAINER_MEMORY,
-    env: raw.env !== null && typeof raw.env === 'object' && !Array.isArray(raw.env) ? raw.env : {},
+    env: envOf(raw.env),
     host: isNonEmptyString(raw.host) ? raw.host : '',
     removeOnStop: raw.removeOnStop !== false,
   }
@@ -126,6 +156,58 @@ export function resolveVolumeHost(host, { platform = process.platform, workspace
   return isNonEmptyString(workspace) ? resolve(workspace, host) : null
 }
 
+// WSL 里的 Windows 盘挂载点前缀:驱动器字母一律小写,与 wsl 默认 automount 一致
+export const WSL_MOUNT_ROOT = '/mnt'
+const DRIVE_PATH = /^([A-Za-z]):[\\/]+(.*)$/su
+// UNC(`\\server\share` 与 `/\\server\share`):WSL 的默认 automount 不带 c 盘以外的网络挂载,没有自然映射
+const UNC_PATH = /^[\\/]{2,}/u
+
+/**
+ * 宿主路径 → WSL 发行版内路径。规则只有两条:
+ *   1. 已经以 `/` 开头的一律视为发行版内路径,原样返回(含 `/mnt/c/...` 与 `/home/...`);
+ *   2. Windows 盘符路径 `C:\Users\foo` 或 `D:/work` 换成 `/mnt/c/Users/foo`、`/mnt/d/work`,盘符小写、反斜杠转正斜杠。
+ *
+ * 返回 null 的三种情况由调用方决定报错:空输入、相对路径、UNC(没有自然映射)。
+ * 不属于发行版内路径的 Windows 绝对路径(如 `\foo` 有效盘符但不是 `/` 开头)同样回 null。
+ *
+ * @returns 发行版内绝对路径;无法映射时 null
+ */
+export function toBareLinuxPath(hostPath, platform = process.platform) {
+  const raw = String(hostPath ?? '')
+  if (raw === '') return null
+  // UNC 必须先判:`//server/share` 也以 / 开头,但它没有自然映射,不能因为"看起来像 Linux 路径"就放过去
+  if (UNC_PATH.test(raw)) return null
+  if (raw.startsWith('/')) return raw
+  const drive = DRIVE_PATH.exec(raw)
+  if (drive !== null) {
+    const rest = drive[2].split(/[\\/]+/u).filter((part) => part !== '' && part !== '.')
+    return [WSL_MOUNT_ROOT, drive[1].toLowerCase(), ...rest].join('/')
+  }
+  // 其余反斜杠开头的形态在 Windows 上不是盘符路径,同样无法映射
+  if (platform === 'win32' && raw.startsWith('\\')) return null
+  return null
+}
+
+/**
+ * 裸机 run 的 cwd 解析:先展开占位符,再按 toBareLinuxPath 映射。
+ * 相对路径按 workspace 解析后再映射——配置里的 cwd 允许写相对值,与容器环境一致。
+ * @returns `{ path }` 或 `{ error }`
+ */
+export function resolveBareCwd(raw, { platform = process.platform, workspace } = {}) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return { path: '' }
+  if (text.startsWith('/')) return { path: text }
+  if (UNC_PATH.test(text)) return { error: { code: 'environment/cwd', message: `WSL 裸机 run 无法映射 UNC 路径: ${JSON.stringify(text)}` } }
+  const absolute = isHostAbsolute(text, platform) || DRIVE_PATH.test(text)
+    ? text
+    : (isNonEmptyString(workspace) ? resolve(workspace, text) : '')
+  const mapped = toBareLinuxPath(absolute, platform)
+  if (mapped === null) {
+    return { error: { code: 'environment/path', message: `WSL 裸机 run 无法映射宿主路径: ${JSON.stringify(absolute || text)}` } }
+  }
+  return { path: mapped }
+}
+
 // ---- 命令描述与记录 ----
 
 /**
@@ -148,6 +230,34 @@ export const quoteForPosix = (token) => {
   const text = String(token)
   if (SAFE_TOKEN.test(text)) return text
   return `'${text.replace(/'/gu, `'\\''`)}'`
+}
+
+// 裸机 run 的 Linux sh 引用:不用 SAFE_TOKEN 的宽松白名单,而是"只有绝对安全的字符才裸写"。
+// 原因是这条字符串在发行版里会被 sh 再解析一次:裸写的 token 里凡是有 sh 语义的字符
+// (空白、引号、$、反引号、反斜杠、;、&、|、<、>、括号、通配符、~、#、!、*、?、[、{、=、:)
+// 都可能被就地解释或拆词,所以它们一律进单引号。单引号内除了 ' 本身没有任何转义机制,
+// 于是结束引号、插入 \'、再开引号:
+//   a<&>b  →  'a<&>b'
+//   it's   →  'it'\''s'
+export const BARE_SAFE_TOKEN = /^[A-Za-z0-9_./,:+=@%-]+$/u
+export function quoteForLinuxSh(token) {
+  const text = String(token)
+  if (BARE_SAFE_TOKEN.test(text)) return text
+  return `'${text.replace(/'/gu, `'\\''`)}'`
+}
+
+/**
+ * 裸机 run 送给 `--exec` 的整条命令行:命令与每个参数各按 Linux sh 规则引用后以空格连接。
+ *
+ * 结构化命令:逐个 token 引用,sh 收到后还原成原 argv,参数边界一个不差;
+ * 整串命令(shellCommand):**不引用**——它就是用户写好的 sh 脚本,预期由 sh 执行,
+ *   与容器环境的 sh 入口语义一致;
+ * 没有命令:空串(未声明命令时启动读取拒绝,见 buildEnvironmentLaunch)。
+ */
+export function bareCommandLine(command) {
+  if (command.mode === 'shell') return command.shellCommand
+  if (command.mode === 'image') return ''
+  return [command.command, ...command.args].map(quoteForLinuxSh).join(' ')
 }
 
 export function containerCommandLine(command) {
@@ -196,6 +306,11 @@ const windowsToken = (token) => {
 }
 
 const PERCENT = String.fromCharCode(37)
+// --exec 之后的那一条命令行:整段包一层双引号,百分号与外层引号按 cmd 规则转义
+const bareExecToken = (commandLine) => {
+  const escaped = String(commandLine).replaceAll(PERCENT, PERCENT + PERCENT).replaceAll(QUOTE, DOUBLE_QUOTE)
+  return `${QUOTE}${escaped}${QUOTE}`
+}
 
 const CARET = String.fromCharCode(94)
 const QUOTE = String.fromCharCode(34)
@@ -216,6 +331,9 @@ const DOUBLE_QUOTE = QUOTE + QUOTE
  */
 export function buildEnvironmentLaunch(environment, spec, { platform = process.platform, workspace, env = {}, available = {} } = {}) {
   const normalized = normalizeEnvironment(environment, { workspace })
+  if (normalized.kind === KIND_WSL_BARE) {
+    return buildWslBareLaunch(normalized, environment, spec, { platform, workspace, env, available })
+  }
   if (!isContainerKind(normalized.kind)) {
     return { kind: KIND_LOCAL, argv: [spec?.command ?? '', ...(Array.isArray(spec?.args) ? spec.args : [])] }
   }
@@ -275,9 +393,117 @@ export function buildEnvironmentLaunch(environment, spec, { platform = process.p
 }
 
 /**
- * Windows 承载:把容器 argv 拆成 .bat 的正文与环境变量。
+ * WSL 裸机 run 的启动描述:`wsl.exe --distribution <发行版> [--user <用户>] [--cd <目录>] [--exec] <命令行>`。
  *
- * 为什么不是"一行内联":cmd 直接执行 .exe,以及 .bat 装载时,都会对参数里的元字符做二次解释
+ * 三条与容器分支不同的约束:
+ *   - 省略 distro 时不带 --distribution,由 wsl 用系统默认发行版——但**声明了的发行版不存在时直接报错**,
+ *     不静默退回默认发行版(否则"我明明配了 Debian"跑起来的是 Ubuntu,比报错更难排查);
+ *   - 没有镜像、挂载、内存与端口:裸机 run 用发行版里已装的工具链,宿主文件在 /mnt/<盘符> 下天然可见;
+ *   - 命令与参数拼成一条命令行(--exec 只收一整条),逐 token 按 Linux sh 规则引用,见 bareCommandLine。
+ *     参数里的空格、&、中文在引用之后是字面量,不再有第二层解释。
+ */
+function buildWslBareLaunch(normalized, environment, spec, { platform, workspace, env, available }) {
+  if (available.wsl === false) return { error: { code: 'runtime/unavailable', message: RUNTIME_HINT[KIND_WSL_BARE] } }
+  // 运行期兜底:配置校验已拦住容器字段,但环境对象也可能在代码里直接构造,兜底看原始声明
+  const declared = environment ?? {}
+  const stray = BARE_REJECTED_FIELDS.filter((key) => declared[key] !== undefined)
+  if (stray.length > 0) {
+    return { error: { code: 'config/environment-field', message: `wsl-bare 不接受容器字段 ${stray.join(' / ')}` } }
+  }
+  const distro = normalized.distro
+  // 发行版清单由调用方探测注入:声明了发行版就必须在册,否则现在报错而不是等 wsl 自己回一句 0x8007019e
+  if (distro !== '' && Array.isArray(available.wslDistros) && !available.wslDistros.includes(distro)) {
+    return {
+      error: {
+        code: 'environment/distro',
+        message: `未找到 WSL 发行版 ${JSON.stringify(distro)}, 已安装: ${available.wslDistros.length === 0 ? '(无)' : available.wslDistros.join(' / ')}`,
+      },
+    }
+  }
+  if (isNonEmptyString(normalized.user) && normalized.user.startsWith('-')) {
+    return { error: { code: 'environment/user', message: `--user 不接受以 - 开头的用户名: ${JSON.stringify(normalized.user)}` } }
+  }
+  const cwd = resolveBareCwd(normalized.cwd, { platform, workspace })
+  if (cwd.error !== undefined) return { error: cwd.error }
+  const command = containerCommandOf(spec)
+  if (command.mode === 'image') {
+    return { error: { code: 'environment/command', message: 'wsl-bare 环境必须声明要执行的命令(--exec 需要一条命令行)' } }
+  }
+  const commandLine = bareCommandLine(command)
+  // 反斜杠在 sh 里是转义符、在 Windows 的 argv 规则里又与引号组合转义:
+  // 裸机 run 的路径一律经 toBareLinuxPath 换成正斜杠,这里出现反斜杠说明命令本身写错了
+  if (command.mode === 'command' && [command.command, ...command.args].some((token) => String(token).includes(BACKSLASH))) {
+    return {
+      error: {
+        code: 'environment/backslash',
+        message: 'wsl-bare 的命令与参数不接受反斜杠(发行版内用 /): Windows 路径请写在 cwd 里, 由 toBareLinuxPath 映射成 /mnt/<盘符>/...',
+      },
+    }
+  }
+  // 配置级 env 先入、环境级 env 覆盖,与容器分支同序。
+  // `--exec` 之后接受独立 argv(--exec <exe> <arg>...),不需要把命令拼成一条字符串:
+  // 拼成单串时 wsl 会把整串当成一个可执行文件名, `git status --short` 于是找不到 `git status --short`。
+  // 只有在 shellCommand 形态下才交给 sh 执行, 那时由 -lc 自己接管解析。
+  const variables = { ...env, ...normalized.env }
+  const prefix = Object.keys(variables).length > 0
+    ? ['env', ...Object.entries(variables).map(([key, value]) => `${key}=${String(value)}`)]
+    : []
+  const execArgs = command.mode === 'shell'
+    ? ['/bin/sh', '-c', commandLine]
+    : [...command.command.split(' '), ...(command.args ?? [])]
+  const tokens = [WSL_BIN]
+  if (distro !== '') tokens.push('--distribution', distro)
+  if (isNonEmptyString(normalized.user)) tokens.push('--user', normalized.user)
+  if (cwd.path !== '') tokens.push('--cd', cwd.path)
+  tokens.push('--exec', ...prefix, ...execArgs)
+  return {
+    kind: KIND_WSL_BARE,
+    bin: WSL_BIN,
+    argv: tokens,
+    distro,
+    user: normalized.user,
+    cwd: cwd.path,
+    // Windows 承载走 buildBareCommandLine:--exec 之后的实参整段按 sh 规则承载
+    bare: { command, variables, commandLine: execArgs.map((token) => (String(token) === '' || /[^\w\-./:=@]/u.test(token) ? `'${String(token).replaceAll("'", "'\\''")}'` : token)).join(' ') },
+    consoleLine: tokens.map((token) => (/\s/u.test(token) ? JSON.stringify(token) : token)).join(' '),
+  }
+}
+
+/**
+ * 裸机 run 的 Windows 承载:一层 cmd 承载整条 `wsl.exe ... --exec <一条命令行>`。
+ *
+ * 与容器分支(buildWindowsCarrier)的区别在承载粒度:容器 argv 每一项都是独立参数,可以逐项引用;
+ * 裸机 run 的 `--exec` 只收**一条**命令行,而这条命令行内部已经按 Linux sh 规则引用了,
+ * 逐项承载会把它拆成多个 argv 元素,sh 拿到的就不是原命令。
+ * 所以这里只把整条命令行作为一个 cmd 参数交给 wsl.exe:
+ *   - 外层引用用双引号:cmd 在引号内不再解释 & | < > ( ) ^ 与空白,于是整段只算一个参数;
+ *   - 批处理把 % 当变量引用起始符,所以 % 一律写成 %%;
+ *   - 已有的每个双引号写成 ""(MSVCRT 规则下的字面引号),不会被当成外层引号的结束;
+ *   - 命令行本身以单引号为主,含 `'\''` 时也只涉及单引号,与外层双引号不冲突。
+ *
+ * 反斜杠不在双引号里:它在 cmd 阶段不动,但 MSVCRT 会把 `\"` 当成转义引号、把末尾的奇数个 `\`
+ * 当成转义,裸机 run 里 cwd 与参数都已被 toBareLinuxPath 换成正斜杠,这里保持"命令行里没有反斜杠"。
+ * 万一出现,转义交给 cmd 的 `^`,见 cmdEscape。
+ * @returns `{ bin, inner, env, lines }`:与 buildWindowsCarrier 同形,正文由 runner 落成 .bat
+ */
+export function buildBareCommandLine(argv) {
+  const last = argv.length - 1
+  const inner = argv
+    // 走 -- 之后的 token 一律 ^ 转义:cmd 对 `--` 之后不再解析选项,^ 在这里只保护 `=` 这类等号
+    .map((token, index) => {
+      if (token.includes(BACKSLASH)) return `${CARET}${cmdEscape(token)}`
+      return index === last && last > 0 ? bareExecToken(token) : windowsToken(token)
+    })
+    .join(' ')
+  // where 只做存在性提示,不参与退出码:wsl.exe 在新版 Windows 上是 WindowsApps 下的别名,where 也能找到
+  return { bin: argv[0], inner, env: {}, lines: [`where ${argv[0]} >nul 2>nul`, inner, 'exit /b %ERRORLEVEL%'] }
+}
+
+// cmd 元字符的 `^` 转义:只在引号外有意义,引号内原样保留,避免破坏 sh 的单引号结构
+const cmdEscape = (text) => String(text).replace(/([()%!^"<>&|])/gu, (character) => `${CARET}${character}`)
+
+/**
+ * Windows 承载:把容器 argv 拆成 .bat 的正文与环境变量。
  * (`& | < >` 把一条命令拆成多条、`%VAR%` 被展开)。实测唯一完全保真的形态是"变量承载 + 内层 cmd":
  *   set "RD_CARRIER=<容器命令,cmd 元字符按 ^ 转义,引号写成 ^"...^">"
  *   cmd /c "%RD_CARRIER%"
@@ -309,7 +535,11 @@ const CARRIER_CHUNK = 48
 export const PROBE_TIMEOUT_MS = 8000
 export const IMAGE_LIST_LIMIT = 60
 
-const runTool = (spawnImpl, argv, { platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) => new Promise((settle) => {
+/**
+ * 跑一条探测命令并收集原始输出。两个流都按字节合并后再解码:UTF-16LE 的中文是两字节,
+ * 跨 data 分块被切断时只有合并后解才正确;编码由调用方按需指定(wsl.exe 是 UTF-16LE)。
+ */
+const runTool = (spawnImpl, argv, { platform, timeoutMs = PROBE_TIMEOUT_MS, decode = (buffer) => buffer.toString('utf8') } = {}) => new Promise((settle) => {
   let done = false
   const finish = (value) => {
     if (done) return
@@ -323,34 +553,111 @@ const runTool = (spawnImpl, argv, { platform, timeoutMs = PROBE_TIMEOUT_MS } = {
     finish({ ok: false, error: String(error && error.message || error) })
     return
   }
-  let text = ''
+  const chunks = []
+  const textOf = () => decode(Buffer.concat(chunks.map((chunk) => (Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'latin1')))))
   const timer = setTimeout(() => {
     try { child.kill() } catch { /* 已退出 */ }
     finish({ ok: false, error: `探测超时 ${timeoutMs}ms` })
   }, timeoutMs)
   timer.unref?.()
-  child.stdout?.on('data', (chunk) => { text += String(chunk) })
-  child.stderr?.on('data', (chunk) => { text += String(chunk) })
+  child.stdout?.on('data', (chunk) => { chunks.push(chunk) })
+  child.stderr?.on('data', (chunk) => { chunks.push(chunk) })
   child.on?.('error', (error) => {
     clearTimeout(timer)
     finish({ ok: false, error: String(error && error.message || error) })
   })
   child.on?.('exit', (code) => {
     clearTimeout(timer)
-    finish({ ok: code === 0, code, text })
+    finish({ ok: code === 0, code, text: textOf() })
   })
 })
 
-// 版本取自各 CLI 自己打印的正文:`wslc 3.0.5.0` / `Docker version 27.3.1, build ...`
+/**
+ * wsl.exe 的输出编码判定。实测 WSL 3.0.5.0 的 `--help` / `--version` / `-l -q` / `-l -v` 全是 UTF-16LE,
+ * 直接当 UTF-8 解会得到夹着空字符的乱码,发行版名与版本号一个都认不出来。
+ *
+ * 判据不能是"零字节占比高":中文是 CJK 码点,UTF-16LE 下两个字节都不是 0,
+ * 一段中文提示的零字节占比可以低到 0.53。可用判据是**奇偶位置的不对称**:
+ * UTF-16LE 的 ASCII 字符写成 `XX 00`,所以奇数位零字节远多于偶数位;
+ * UTF-8 的 ASCII(含 `\r\n`、空格)只落在奇数位与偶数位上的比例相近,这是最本质的差别。
+ */
+export function decodeWslText(buffer) {
+  const strip = (text) => text.replace(/^\uFEFF/u, '').replace(/\u0000+/gu, '')
+  if (!Buffer.isBuffer(buffer)) return strip(String(buffer ?? ''))
+  if (buffer.length < 4) return strip(buffer.toString(buffer.length > 1 && buffer[1] === 0 ? 'utf16le' : 'utf8'))
+  let oddZeros = 0
+  let evenZeros = 0
+  for (let index = 0; index < buffer.length; index += 1) {
+    if (buffer[index] !== 0) continue
+    if (index % 2 === 1) oddZeros += 1
+    else evenZeros += 1
+  }
+  // UTF-16LE 的 ASCII 一定把 0 放在奇数位;偶数位的零字节只会来自 U+XX00 这类码点
+  const utf16 = oddZeros > 0 && oddZeros > evenZeros * 3
+  return strip(buffer.toString(utf16 ? 'utf16le' : 'utf8'))
+}
+
+// wsl.exe 调用:编码在读取侧判定,超时与"命令不存在"都收敛成 error 文本,不抛裸异常
+const readWsl = async (argv, { spawnImpl, platform, timeoutMs }) => {
+  const result = await runTool(spawnImpl, argv, { platform, timeoutMs, decode: decodeWslText })
+  if (result.error !== undefined) {
+    return { error: /ENOENT|not found|不是内部或外部命令|无法将/iu.test(result.error) ? RUNTIME_HINT[KIND_WSL_BARE] : result.error }
+  }
+  return { ok: result.ok, code: result.code, text: result.text }
+}
+
+// 逐行去空、去 BOM 与空字符:`wsl -l -q` 每个发行版一行,`-l -v` 首行是表头
+export function parseWslDistros(text) {
+  const lines = String(text ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/^\uFEFF/u, '').replace(/\u0000/gu, '').trim())
+    .filter((line) => line !== '')
+  const names = lines
+    .filter((line) => !/^(NAME|名称)(\s|$)/iu.test(line))
+    .map((line) => line.replace(/^\*/u, '').trim())
+  const distros = []
+  for (const name of names) {
+    // 详细表的续行(状态、版本号)不是发行版名
+    if (/^\d+$/u.test(name)) continue
+    const candidate = name.split(/\s+/u)[0]
+    if (candidate === '' || distros.includes(candidate)) continue
+    distros.push(candidate)
+  }
+  return distros
+}
+
+/**
+ * 列出已注册的 WSL 发行版:`wsl.exe -l -q`。
+ *
+ * 输出编码是这一层最容易被忽略的坑:Windows 上 wsl.exe 的 `-l` 输出按 UTF-16LE 写出,
+ * 直接当 UTF-8 解会得到夹着空字符的乱码,发行版名一个都认不出来。解码见 decodeWslText。
+ *
+ * 非 0 退出(未安装任何发行版时 wsl 会以非 0 退出并给出提示)不算故障:
+ * 回 `ok: true / distros: []`,由调用方决定"没有发行版"算不算错误。
+ *
+ * @returns `{ ok, distros, error? }`
+ */
+export async function listWslDistros(spawnImpl, { platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+  if (typeof spawnImpl !== 'function') return { ok: false, distros: [], error: '缺少 spawn 实现' }
+  const result = await readWsl([WSL_BIN, '-l', '-q'], { spawnImpl, platform, timeoutMs })
+  if (result.error !== undefined) return { ok: false, distros: [], error: result.error }
+  // 非 0 退出是 wsl 自己的报错(例如"没有已安装的分发版",正文在 stderr),此时没有清单可解析;
+  // 对调用方而言"没有发行版"是事实而不是探测失败,所以按成功回空清单
+  return { ok: true, distros: result.ok ? parseWslDistros(result.text) : [] }
+}
+
+// 版本取自各 CLI 自己打印的正文:`wslc 3.0.5.0` / `Docker version 27.3.1, build ...` /
+// `WSL 版本: 3.0.5.0`(wsl.exe 的 --version 是中文多行正文,取第一处版本号即为 WSL 自身版本)
 const versionOf = (text) => {
   const matched = /(\d+\.\d+\.\d+[\w.-]*)/u.exec(String(text ?? ''))
   return matched === null ? null : matched[1]
 }
 
 /**
- * 探测 wslc 与 docker 是否可用。一次 `--version` 同时回答"装没装"与"什么版本":
+ * 探测 wslc / wsl / docker 是否可用。一次 `--version` 同时回答"装没装"与"什么版本":
  * 命令不存在、超时、非 0 退出都算不可用,并附上该装什么的提示。
- * @returns `{ wslc: { available, version, error? }, docker: { available, version, error? } }`
+ * wsl.exe 走 readWsl:它的输出是 UTF-16LE,与另外两个 CLI 的解码规则不同。
+ * @returns `{ wslc, wsl, docker }`,每项 `{ available, version, error? }`
  */
 export async function probeContainerTools({ spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   const probeOne = async (bin, kind) => {
@@ -360,8 +667,38 @@ export async function probeContainerTools({ spawnImpl, platform = process.platfo
     }
     return { available: true, version: versionOf(result.text), raw: String(result.text ?? '').trim() }
   }
-  const [wslc, docker] = await Promise.all([probeOne(WSLC_BIN, KIND_WSLC), probeOne(DOCKER_BIN, KIND_DOCKER_LOCAL)])
-  return { wslc, docker }
+  const probeWsl = async () => {
+    const result = await readWsl([WSL_BIN, '--version'], { spawnImpl, platform, timeoutMs })
+    // wsl.exe --version 在旧版本上是非 0 退出:命令能跑起来就说明装了,版本号有没有另说
+    const text = String(result.text ?? '').trim()
+    if (result.error !== undefined || (result.ok !== true && text === '')) {
+      return { available: false, version: null, error: result.error ?? RUNTIME_HINT[KIND_WSL_BARE] }
+    }
+    return { available: true, version: versionOf(text), raw: text }
+  }
+  const [wslc, wsl, docker] = await Promise.all([
+    probeOne(WSLC_BIN, KIND_WSLC),
+    probeWsl(),
+    probeOne(DOCKER_BIN, KIND_DOCKER_LOCAL),
+  ])
+  return { wslc, wsl, docker }
+}
+
+/**
+ * 容器的启动前置可用性:容器工具链 + 发行版清单,一次探测填满 buildEnvironmentLaunch 的 available。
+ * 发行版清单只在声明了 distro 时才真正需要,探测失败按空清单处理(构建期会因此报环境不存在)。
+ */
+export async function probeAvailability({ spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+  const [tools, distros] = await Promise.all([
+    probeContainerTools({ spawnImpl, platform, timeoutMs }),
+    listWslDistros(spawnImpl, { platform, timeoutMs }),
+  ])
+  return {
+    wslc: tools.wslc.available,
+    wsl: tools.wsl.available,
+    docker: tools.docker.available,
+    wslDistros: distros.distros,
+  }
 }
 
 // 镜像清单按 `REPOSITORY:TAG\tID` 逐行解析,不猜列宽
