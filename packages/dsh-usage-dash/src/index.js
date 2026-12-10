@@ -25,9 +25,10 @@ import { recentRequestsProjectionDefinition } from './recent-requests.js'
 import { HOST_TIME_ZONE, registerUsageRoutes } from './routes.js'
 import { DEFAULT_MINUTE_RETENTION_DAYS, MINUTE_RETENTION_MAX_DAYS, WORKSPACE_UNKNOWN, sharedStore } from './store.js'
 import { readSpent } from './summary.js'
-// 顶层 inject 仅声明 web profile 必然存在的四个服务;settings 在 apply 内
+// 顶层 inject 仅声明 web profile 必然存在的服务;settings 在 apply 内
 // 嵌套 inject(通道级静默不激活),构成干净禁用。
-export const inject = ['webServer', 'sessionPersistence', 'sessions', 'storageDomain']
+// storage 是存储服务本身,只用于绕开域层的 name 独占读取老单文件库(一次性迁移)
+export const inject = ['webServer', 'sessionPersistence', 'sessions', 'storageDomain', 'storage']
 
 export const name = 'dsh-usage-dash'
 
@@ -133,7 +134,7 @@ async function migrateProfilePricing({ ctx, editor, entry, pricingStore }) {
 }
 
 export function apply(ctx, config) {
-  const store = sharedStore(ctx.storageDomain)
+  const store = sharedStore(ctx.storageDomain, { storage: ctx.storage })
   const collector = new UsageCollector(ctx, store)
   // 工作区归属按会话查宿主注册表;缓存窗口只吸收连续事件查询,成员变化后自动刷新
   const WORKSPACE_CACHE_MS = 5000

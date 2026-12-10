@@ -31,6 +31,11 @@ function fakeDomain() {
     async delete(key) {
       return map.delete(key)
     },
+    async deleteMany(keys) {
+      let removed = 0
+      for (const key of keys) if (map.delete(key)) removed += 1
+      return removed
+    },
     async update(key, fn) {
       // 与宿主 storage-domain 缺键报错同形,匹配 /no record .* to update/
       if (!map.has(key)) throw new Error(`domain 'usage_stats' table '${name}' has no record '${key}' to update`)

@@ -363,6 +363,8 @@ const statusHandler = (deps) => async (req, res) => {
       backup: deps.store.backupInfo(),
       legacyRows: data.legacyRows ?? 0,
       needsRebuild: (data.legacyRows ?? 0) > 0,
+      // 老单文件库的迁移结论:迁移失败时面板行数是空的,不给出口就无从判断
+      legacyMigration: data.legacyMigration,
       // 桶键按宿主本地日历聚合;面板必须用同一 IANA 时区生成 from/to,
       // 否则宿主 UTC、浏览器 +8 时日/小时/热力图日界整体平移
       timeZone: deps.timeZone,
