@@ -29,7 +29,11 @@
 //   于是裸机 run 必须自己把命令与参数拼成一条字符串,并且拼的时候按 Linux sh 规则引用每个 token
 //   (单引号包裹、内部单引号写成 '\''),让发行版里的 /bin/sh 把它还原成原来的 argv。
 //   这条字符串再经 Windows cmd 承载一层(见 buildBareCommandLine 的注释)。
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, posix, win32 } from 'node:path'
+
+// 相对路径按"注入的宿主平台"解析: node:path 的默认导出跟随真实 process.platform,
+// Linux 上会把 C:\work 当成文件名拼到 cwd 后面, 跨平台用例因此拿到宿主的答案
+const resolveOn = (platform, ...segments) => (platform === 'win32' ? win32 : posix).resolve(...segments)
 
 import { expandVars } from './vars.mjs'
 
@@ -147,14 +151,14 @@ export function toContainerPath(hostPath, volumes, { platform = process.platform
   if (raw === '') return null
   const absolute = isHostAbsolute(raw, platform)
     ? raw
-    : (isNonEmptyString(workspace) ? resolve(workspace, raw) : '')
+    : (isNonEmptyString(workspace) ? resolveOn(platform, workspace, raw) : '')
   if (absolute === '') return null
   const target = canon(absolute, platform)
   let best = null
   for (const volume of Array.isArray(volumes) ? volumes : []) {
     const source = isNonEmptyString(volume?.host) ? volume.host : null
     if (source === null || !isNonEmptyString(volume.container)) continue
-    const root = isHostAbsolute(source, platform) ? source : (isNonEmptyString(workspace) ? resolve(workspace, source) : '')
+    const root = isHostAbsolute(source, platform) ? source : (isNonEmptyString(workspace) ? resolveOn(platform, workspace, source) : '')
     if (root === '') continue
     const head = canon(root, platform)
     if (target !== head && !target.startsWith(`${head}/`)) continue
@@ -169,7 +173,7 @@ export function toContainerPath(hostPath, volumes, { platform = process.platform
 export function resolveVolumeHost(host, { platform = process.platform, workspace } = {}) {
   if (!isNonEmptyString(host)) return null
   if (isHostAbsolute(host, platform)) return host
-  return isNonEmptyString(workspace) ? resolve(workspace, host) : null
+  return isNonEmptyString(workspace) ? resolveOn(platform, workspace, host) : null
 }
 
 // WSL 里的 Windows 盘挂载点前缀:驱动器字母一律小写,与 wsl 默认 automount 一致
@@ -216,7 +220,7 @@ export function resolveBareCwd(raw, { platform = process.platform, workspace } =
   if (UNC_PATH.test(text)) return { error: { code: 'environment/cwd', message: `WSL 裸机 run 无法映射 UNC 路径: ${JSON.stringify(text)}` } }
   const absolute = isHostAbsolute(text, platform) || DRIVE_PATH.test(text)
     ? text
-    : (isNonEmptyString(workspace) ? resolve(workspace, text) : '')
+    : (isNonEmptyString(workspace) ? resolveOn(platform, workspace, text) : '')
   const mapped = toBareLinuxPath(absolute, platform)
   if (mapped === null) {
     return { error: { code: 'environment/path', message: `WSL 裸机 run 无法映射宿主路径: ${JSON.stringify(absolute || text)}` } }
