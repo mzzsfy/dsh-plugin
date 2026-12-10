@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 
 import * as plugin from '../src/index.js'
 import { SETTINGS_FILE_NAME } from '../src/lib/settings.mjs'
+import { DEFAULT_LOG_BUFFER_BYTES } from '../src/lib/output.mjs'
 import { FakeWebServer, makeCtx, json } from './support/fake-host.mjs'
 
 const spawnTerminal = async () => ({})
@@ -179,7 +180,7 @@ test('设置: 宿主装配注册表时读 settings.json 的并发上限', async 
   assert.equal(health.body.dataDir, dataDir)
   assert.equal(runs.body.concurrency.limit, 5)
   const settings = await json(port, `${API_PREFIX}/settings`)
-  assert.deepEqual(settings.body.settings, { maxConcurrent: 5, instanceLimit: 3 })
+  assert.deepEqual(settings.body.settings, { maxConcurrent: 5, instanceLimit: 3, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
   assert.deepEqual(settings.body.active, { maxConcurrent: 5, instanceLimit: 3 })
   assert.equal(settings.body.applied, true)
 })
@@ -187,11 +188,11 @@ test('设置: 宿主装配注册表时读 settings.json 的并发上限', async 
 test('设置: 没有 settings.json 时按默认值装配,options 覆盖默认', async (t) => {
   const fallback = await bootWithSettings(t)
   const first = await json(fallback.port, `${API_PREFIX}/settings`)
-  assert.deepEqual(first.body.settings, { maxConcurrent: 8, instanceLimit: 1 })
+  assert.deepEqual(first.body.settings, { maxConcurrent: 8, instanceLimit: 1, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
 
   const overridden = await bootWithSettings(t, { options: { maxConcurrent: 11, instanceLimit: 2 } })
   const second = await json(overridden.port, `${API_PREFIX}/settings`)
-  assert.deepEqual(second.body.settings, { maxConcurrent: 11, instanceLimit: 2 })
+  assert.deepEqual(second.body.settings, { maxConcurrent: 11, instanceLimit: 2, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
   const runs = await json(overridden.port, `${API_PREFIX}/runs`)
   assert.equal(runs.body.concurrency.limit, 11)
 })
@@ -245,7 +246,33 @@ test('设置: 损坏文件不让装配失败,按默认值起', async (t) => {
   const settings = await json(port, `${API_PREFIX}/settings`)
   assert.equal(settings.status, 200)
   assert.equal(settings.body.corrupt, true)
-  assert.deepEqual(settings.body.settings, { maxConcurrent: 8, instanceLimit: 1 })
+  assert.deepEqual(settings.body.settings, { maxConcurrent: 8, instanceLimit: 1, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
   const runs = await json(port, `${API_PREFIX}/runs`)
   assert.equal(runs.body.concurrency.limit, 8)
+})
+
+test('设置: 日志缓冲容量从设置读到注册表,写设置当场对新实例生效', async (t) => {
+  // 装配期:文件里的容量必须真的到注册表(不是只回报不生效)
+  const { port, dataDir } = await bootWithSettings(t, {
+    settingsText: JSON.stringify({ version: 1, maxConcurrent: 4, instanceLimit: 2, logBufferBytes: 32 * 1024 }),
+  })
+  await json(port, `${API_PREFIX}/runs`)
+  const before = await json(port, `${API_PREFIX}/settings`)
+  assert.equal(before.body.settings.logBufferBytes, 32 * 1024)
+
+  // 写新容量:换表不需要重开进程,新值必须落进下一个建起来的注册表
+  const written = await json(port, `${API_PREFIX}/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ logBufferBytes: 512 * 1024 }),
+  })
+  assert.equal(written.status, 200, JSON.stringify(written.body))
+  assert.equal(written.body.settings.logBufferBytes, 512 * 1024)
+  assert.equal(written.body.applied, true)
+  // 容量只影响新建实例,不该把并发上限一起重建掉
+  const after = await json(port, `${API_PREFIX}/settings`)
+  assert.equal(after.body.settings.maxConcurrent, 4)
+  assert.equal(after.body.active.maxConcurrent, 4)
+  const document = JSON.parse(await readFile(join(dataDir, SETTINGS_FILE_NAME), 'utf8'))
+  assert.equal(document.logBufferBytes, 512 * 1024)
 })

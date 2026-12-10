@@ -6,19 +6,22 @@
 //      首次写入随即覆盖它——用户不必先手工删文件才能改设置。
 //   2. 写路径严格。越界/非整数/未知键一律拒绝并给出字段名,不静默夹取:
 //      用户填 64 就是想 64,悄悄改成 32 会让"我明明改了却没效果"成为无解事故。
-//   3. 缺省值只有一份来源(queue.mjs 的常量),这里不复制字面量,避免两处漂移。
+//   3. 缺省值只有一份来源(queue.mjs / output.mjs 的常量),这里不复制字面量,避免两处漂移。
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
+import { DEFAULT_LOG_BUFFER_BYTES, MAX_LOG_BUFFER_BYTES, MIN_LOG_BUFFER_BYTES } from './output.mjs'
 import { DEFAULT_INSTANCE_LIMIT, DEFAULT_MAX_CONCURRENT } from './queue.mjs'
 
 export const SETTINGS_FILE_NAME = 'settings.json'
 export const SETTINGS_VERSION = 1
 
-// 上限区间:全局上限决定宿主同时背多少条真 PTY,单配置上限决定同一份产物被几份进程抢
+// 上限区间:全局上限决定宿主同时背多少条真 PTY,单配置上限决定同一份产物被几份进程抢,
+// 日志缓冲决定每条 run 常驻内存多少字节(容量在建实例时冻结,改值只影响之后新建的实例)
 export const SETTINGS_LIMITS = Object.freeze({
   maxConcurrent: Object.freeze({ min: 1, max: 32, default: DEFAULT_MAX_CONCURRENT }),
   instanceLimit: Object.freeze({ min: 1, max: 16, default: DEFAULT_INSTANCE_LIMIT }),
+  logBufferBytes: Object.freeze({ min: MIN_LOG_BUFFER_BYTES, max: MAX_LOG_BUFFER_BYTES, default: DEFAULT_LOG_BUFFER_BYTES }),
 })
 export const SETTINGS_KEYS = Object.freeze(Object.keys(SETTINGS_LIMITS))
 

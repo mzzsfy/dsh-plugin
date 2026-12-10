@@ -11,6 +11,7 @@ import { createRegistry } from '../src/lib/registry.mjs'
 import { createRuntimePool } from '../src/lib/runtime.mjs'
 import { createRouter, SCAN_LIMIT_MAX, SCAN_LIMIT_MIN } from '../src/routes.mjs'
 import { SETTINGS_FILE_NAME } from '../src/lib/settings.mjs'
+import { DEFAULT_LOG_BUFFER_BYTES, MAX_LOG_BUFFER_BYTES, MIN_LOG_BUFFER_BYTES } from '../src/lib/output.mjs'
 import { withRouteGate } from '../src/route-gate.mjs'
 import { FakeWebServer, makeCtx, json } from './support/fake-host.mjs'
 
@@ -670,7 +671,7 @@ async function waitForState(port, path, state, timeoutMs = 2000) {
 
 // ---- 设置:读写、范围校验、持久化、损坏容错、闸门 ----
 
-const DEFAULT_SETTINGS = { maxConcurrent: 8, instanceLimit: 1 }
+const DEFAULT_SETTINGS = { maxConcurrent: 8, instanceLimit: 1, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES }
 
 test('GET /settings:没有设置文件时给默认值与区间', async (t) => {
   const { port } = await boot(t)
@@ -683,6 +684,7 @@ test('GET /settings:没有设置文件时给默认值与区间', async (t) => {
   assert.equal(response.body.corrupt, false)
   assert.deepEqual(response.body.limits.maxConcurrent, { min: 1, max: 32, default: 8 })
   assert.deepEqual(response.body.limits.instanceLimit, { min: 1, max: 16, default: 1 })
+  assert.deepEqual(response.body.limits.logBufferBytes, { min: MIN_LOG_BUFFER_BYTES, max: MAX_LOG_BUFFER_BYTES, default: DEFAULT_LOG_BUFFER_BYTES })
   assert.match(response.body.file, /settings\.json$/u)
 })
 
@@ -690,17 +692,17 @@ test('POST /settings:写入后读回一致,文件真落盘', async (t) => {
   const { port } = await boot(t)
   const written = await postJson(port, `${API}/settings`, { maxConcurrent: 12 })
   assert.equal(written.status, 200, JSON.stringify(written.body))
-  assert.deepEqual(written.body.settings, { maxConcurrent: 12, instanceLimit: 1 })
+  assert.deepEqual(written.body.settings, { maxConcurrent: 12, instanceLimit: 1, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
   assert.deepEqual(written.body.saved, ['maxConcurrent'])
 
   const read = await json(port, `${API}/settings`)
-  assert.deepEqual(read.body.settings, { maxConcurrent: 12, instanceLimit: 1 })
+  assert.deepEqual(read.body.settings, { maxConcurrent: 12, instanceLimit: 1, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
   assert.equal(read.body.exists, true)
 
   // 实例上限是独立字段,部分更新不动 maxConcurrent
   const second = await postJson(port, `${API}/settings`, { instanceLimit: 4 })
   assert.equal(second.status, 200)
-  assert.deepEqual(second.body.settings, { maxConcurrent: 12, instanceLimit: 4 })
+  assert.deepEqual(second.body.settings, { maxConcurrent: 12, instanceLimit: 4, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
 })
 
 test('POST /settings:越界与类型错误回 400,错误指到字段,磁盘不动', async (t) => {
@@ -733,7 +735,7 @@ test('POST /settings:两端闭区间都能写进去', async (t) => {
   assert.equal((await postJson(port, `${API}/settings`, { maxConcurrent: 1, instanceLimit: 1 })).status, 200)
   const high = await postJson(port, `${API}/settings`, { maxConcurrent: 32, instanceLimit: 16 })
   assert.equal(high.status, 200)
-  assert.deepEqual(high.body.settings, { maxConcurrent: 32, instanceLimit: 16 })
+  assert.deepEqual(high.body.settings, { maxConcurrent: 32, instanceLimit: 16, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
 })
 
 test('POST /settings:请求体不是 JSON 或不是对象时回 400', async (t) => {
@@ -798,7 +800,7 @@ test('POST /settings:损坏文件不挡写入,写后 corrupt 消失', async (t) 
   assert.equal(written.status, 200, JSON.stringify(written.body))
   const read = await json(port, `${API}/settings`)
   assert.equal(read.body.corrupt, false)
-  assert.deepEqual(read.body.settings, { maxConcurrent: 8, instanceLimit: 2 })
+  assert.deepEqual(read.body.settings, { maxConcurrent: 8, instanceLimit: 2, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
 })
 
 test('GET /settings:active 以注册表当下闸门为准,未接换表回调时 applied 如实为假', async (t) => {
@@ -832,7 +834,8 @@ test('POST /settings:注入换表回调时当场生效并回报 applied', async 
   const changed = await postJson(port, `${API}/settings`, { maxConcurrent: 3 })
   assert.equal(changed.status, 200)
   assert.equal(changed.body.applied, true)
-  assert.deepEqual(calls, [{ maxConcurrent: 3, instanceLimit: 1 }])
+  // 回调收到的是整份设置(含日志缓冲),换表方据此重建注册表
+  assert.deepEqual(calls, [{ maxConcurrent: 3, instanceLimit: 1, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES }])
 })
 
 test('POST /settings:换表回调报错时 applied 为假并带回原因', async (t) => {
@@ -848,8 +851,8 @@ test('POST /settings:换表回调报错时 applied 为假并带回原因', async
 test('GET /settings:defaults 反映调用方给的默认值', async (t) => {
   const { port } = await boot(t, { defaults: { maxConcurrent: 16, instanceLimit: 3 } })
   const response = await json(port, `${API}/settings`)
-  assert.deepEqual(response.body.defaults, { maxConcurrent: 16, instanceLimit: 3 })
-  assert.deepEqual(response.body.settings, { maxConcurrent: 16, instanceLimit: 3 })
+  assert.deepEqual(response.body.defaults, { maxConcurrent: 16, instanceLimit: 3, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
+  assert.deepEqual(response.body.settings, { maxConcurrent: 16, instanceLimit: 3, logBufferBytes: DEFAULT_LOG_BUFFER_BYTES })
 })
 
 test('POST /settings:不支持的方法回 405(写方法先过 JSON 闸门)', async (t) => {

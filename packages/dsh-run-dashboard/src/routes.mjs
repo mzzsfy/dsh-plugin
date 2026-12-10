@@ -27,8 +27,7 @@ import {
 } from './lib/environment.mjs'
 import { anchorSuggestion, scanProject, toConfiguration } from './lib/scan.mjs'
 import { directoryProbe, probeFile, RUN_FILE_ROUTE, runSpecOf } from './lib/fileaction.mjs'
-import { createSettingsStore, SETTINGS_LIMITS } from './lib/settings.mjs'
-import { DEFAULT_INSTANCE_LIMIT, DEFAULT_MAX_CONCURRENT } from './lib/queue.mjs'
+import { createSettingsStore, DEFAULT_SETTINGS, SETTINGS_LIMITS } from './lib/settings.mjs'
 
 export const API_PREFIX = '/api/run-dashboard'
 export const ROUTES = Object.freeze({
@@ -144,14 +143,16 @@ export function createRouter({
   platform = process.platform,
   environmentOf = null,
   settingsFile,
-  defaults = { maxConcurrent: DEFAULT_MAX_CONCURRENT, instanceLimit: DEFAULT_INSTANCE_LIMIT },
-  maxConcurrent = defaults.maxConcurrent,
-  instanceLimit = defaults.instanceLimit,
+  // 调用方可以只给一部分默认值:缺的字段按 SETTINGS_LIMITS 补齐,不能让整份回报漏字段
+  defaults: injectedDefaults = {},
+  maxConcurrent = injectedDefaults.maxConcurrent ?? DEFAULT_SETTINGS.maxConcurrent,
+  instanceLimit = injectedDefaults.instanceLimit ?? DEFAULT_SETTINGS.instanceLimit,
   onSettingsChanged = null,
   // 容器工具链探测与镜像清单都经这个 spawn(测试注入桩,生产为 child_process.spawn)
   spawnImpl = null,
   logger = console,
 }) {
+  const defaults = { ...DEFAULT_SETTINGS, ...injectedDefaults }
   const userHome = homedir()
   // 设置存储与注册表共用同一个数据目录;显式 settingsFile 由测试注入。
   // defaults 在这里传下去:文件缺失或字段非法时回落到调用方给的默认值,而不是常量

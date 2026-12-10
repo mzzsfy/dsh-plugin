@@ -98,11 +98,12 @@ export function apply(ctx, options = {}) {
 
   let environment = null
   let runtime = null
-  // 设置文件是并发上限的唯一真源;options 里的同名字段是"首次落盘前的默认值",
-  // 优先级:已存设置 > options > queue.mjs 常量。
+  // 设置文件是并发上限与日志缓冲容量的唯一真源;options 里的同名字段是"首次落盘前的默认值",
+  // 优先级:已存设置 > options > 常量。
   const defaults = {
     maxConcurrent: options.maxConcurrent ?? DEFAULT_SETTINGS.maxConcurrent,
     instanceLimit: options.instanceLimit ?? DEFAULT_SETTINGS.instanceLimit,
+    logBufferBytes: options.logBufferBytes ?? DEFAULT_SETTINGS.logBufferBytes,
   }
   const settingsStore = createSettingsStore({ dataDir, defaults, logger: console })
   let settings = { ...defaults }
@@ -160,6 +161,9 @@ export function apply(ctx, options = {}) {
       // 并发上限来自设置文件,注册表只吃参数,内部闸门不需要知道设置从哪来
       maxConcurrent: settings.maxConcurrent,
       instanceLimit: settings.instanceLimit,
+      // 日志缓冲容量同样只传参数:注册表在每次建实例时用它建缓冲,
+      // 换表后新建的实例才拿新容量,已有实例的缓冲原样跟着记录迁移
+      logBufferBytes: settings.logBufferBytes,
       publish,
     })
     registry.startReconciler()
@@ -214,8 +218,13 @@ export function apply(ctx, options = {}) {
     const target = {
       maxConcurrent: next.maxConcurrent ?? settings.maxConcurrent,
       instanceLimit: next.instanceLimit ?? settings.instanceLimit,
+      // 缓冲容量不触发换表(它只影响新建实例),但必须一起保留:
+      // 只按并发字段重建 settings 会把它抹成 undefined,下一次装配就退回缺省
+      logBufferBytes: next.logBufferBytes ?? settings.logBufferBytes,
     }
     if (target.maxConcurrent === settings.maxConcurrent && target.instanceLimit === settings.instanceLimit) {
+      // 并发没变:容量变化只对之后新建的实例生效,当场记下即可,不换表
+      settings = { ...settings, logBufferBytes: target.logBufferBytes }
       return { ok: true, unchanged: true }
     }
     const previous = runtime

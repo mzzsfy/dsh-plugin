@@ -6,6 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { classifyOutcome, createRegistry, isTerminal, RUN_STATES, sliceLinesByBytes, TERMINAL_STATES } from '../src/lib/registry.mjs'
+import { DEFAULT_LOG_BUFFER_BYTES } from '../src/lib/output.mjs'
 
 const quiet = { warn() {}, info() {}, error() {} }
 const config = { id: 'demo', name: 'demo 服务' }
@@ -239,6 +240,62 @@ test('结算前先把最后一段输出读走:末段不会丢', async () => {
   const page = registry.readPage('demo#1', 0)
   // 末段没有换行也要补一行出来,行尾按缓冲口径记 CRLF
   assert.equal(page.text, 'partial tail without newline\r\n')
+  await registry.dispose()
+})
+
+test('日志缓冲容量从构造参数注入,缺省是 256 KiB', async () => {
+  const handle = fakeHandle()
+  const registry = createRegistry({ ctx: fakeCtx(handle), logger: quiet })
+  await startWith(registry)
+  assert.equal(registry.get('demo#1').logOffset, 0)
+  // 容量不在协议里,只能按窗口实测:写到 300 KiB 之后,窗口里驻留的正文必须停在容量附近
+  const line = `${'x'.repeat(1023)}\r\n`
+  const total = 300
+  for (let index = 0; index < total; index += 1) handle.emit(line)
+  const page = registry.readPage('demo#1', 0)
+  assert.equal(page.lossy, true, '超出容量的旧行必须被丢弃')
+  // page.from 是页首行的行首,窗口起点 = 总字节 - 页正文字节数
+  const windowStart = registry.get('demo#1').logOffset - Buffer.byteLength(page.text, 'utf8')
+  assert.ok(windowStart > 0, '必须真丢过一段最旧输出')
+  assert.equal(page.from, windowStart, '页起点必须就是窗口起点')
+  const windowBytes = Buffer.byteLength(page.text, 'utf8')
+  assert.ok(windowBytes <= DEFAULT_LOG_BUFFER_BYTES, `驻留 ${windowBytes} 超过容量 ${DEFAULT_LOG_BUFFER_BYTES}`)
+  // 丢掉的不超过一行:窗口应紧贴容量线
+  const perLine = Buffer.byteLength(line, 'utf8')
+  assert.ok(DEFAULT_LOG_BUFFER_BYTES - windowBytes < perLine, `驻留 ${windowBytes} 距容量 ${DEFAULT_LOG_BUFFER_BYTES} 超过一行 ${perLine}`)
+  // 总写入量必须显著超过容量,否则这条用例没有意义
+  assert.ok(registry.get('demo#1').logOffset > DEFAULT_LOG_BUFFER_BYTES, '写入量必须超过容量本身')
+  await registry.dispose()
+})
+
+test('日志缓冲容量:注入更小的容量立即生效,每个实例一份独立窗口', async () => {
+  const handle = fakeHandle()
+  // 容量只装 4 行
+  const registry = createRegistry({ ctx: fakeCtx(handle), logger: quiet, logBufferBytes: 16 })
+  await startWith(registry)
+  for (const text of ['l1', 'l2', 'l3', 'l4', 'l5']) handle.emit(`${text}\r\n`)
+  const page = registry.readPage('demo#1', 0)
+  // 窗口里只剩最近 4 行,dropped 一行的字节对不上游标:lossy 必须为真
+  assert.equal(page.lossy, true)
+  assert.equal(page.text, 'l2\r\nl3\r\nl4\r\nl5\r\n')
+  // 续读不会错位:从 nextOffset 再读没有内容
+  assert.equal(registry.readPage('demo#1', page.nextOffset).text, '')
+  await registry.dispose()
+})
+
+test('日志缓冲容量:since 落在被丢区间时从窗口首行续读,不重复也不漏', async () => {
+  const handle = fakeHandle()
+  const registry = createRegistry({ ctx: fakeCtx(handle), logger: quiet, logBufferBytes: 16 })
+  await startWith(registry)
+  for (const text of ['l1', 'l2', 'l3', 'l4', 'l5']) handle.emit(`${text}\r\n`)
+  // 客户端游标停在 l3 之后:窗口里仍有 l4、l5
+  const firstPage = registry.readPage('demo#1', 0)
+  assert.equal(firstPage.from, Buffer.byteLength('l1\r\n', 'utf8'))
+  const cursor = Buffer.byteLength('l1\r\nl2\r\nl3\r\n', 'utf8')
+  const tail = registry.readPage('demo#1', cursor)
+  assert.equal(tail.text, 'l4\r\nl5\r\n')
+  assert.equal(tail.lossy, false, '游标仍在窗口内,不算断档')
+  assert.equal(tail.nextOffset, registry.get('demo#1').logOffset)
   await registry.dispose()
 })
 
