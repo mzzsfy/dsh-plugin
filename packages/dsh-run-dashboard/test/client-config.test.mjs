@@ -425,7 +425,7 @@ test('面板结构守卫:标题 / 关闭按钮 / 视图分发 / 扫描与表单�
   assert.match(body, /'aria-modal': 'true'/, '配置面板是模态')
   assert.match(source, /PANEL_MARK = Object\.freeze\(\{ field: 'data-panel', name: 'configs'/, '定位属性值只有一个事实源')
   // 渲染出口:同一个模态外壳里按 view 分发三种主体,三条分支都要在
-  const outlet = source.slice(source.indexOf('modalScope === \'configs\' || modalScope === \'scan\''), source.indexOf('return h(\'div\', { className: \'rd-overlay\''))
+  const outlet = source.slice(source.indexOf('const modalBody = '), source.indexOf("return h('div', { className: 'rd-overlay'"))
   assert.match(outlet, /panel\.view === 'scan'/)
   assert.match(outlet, /panel\.view === 'form'/)
   assert.match(outlet, /h\(ConfigTree, \{/)

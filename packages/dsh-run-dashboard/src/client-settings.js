@@ -7,7 +7,7 @@
 // 接入方式(由接线方一次性完成,本文件不改 client.js):
 //   1. 样式:`ensureSettingsStyle(document)` 或把 SETTINGS_CSS 并进主样式(都必须带 data-plugin 标记);
 //   2. 入口:在展开卡片底栏渲染 `SettingsEntryButton({ onOpen })`;
-//   3. 面板:`SettingsPanel({ api, onClose })`,由 client.js 的 ModalShell 套在 `.rd-modal` 里
+//   3. 面板:`SettingsPanel({ api })`,由 client.js 的 ModalShell 套在 `.rd-modal` 里;标题与关闭按钮归外壳
 //      (继承 --rd-* 令牌);Esc / 遮罩 / 焦点困住由 ModalShell 统一负责,本模块只管内容与关闭回调;
 //   4. 数据:`createSettingsApi({ base })`,`base` 缺省取当前 origin。
 //
@@ -31,12 +31,7 @@ export const SETTINGS_CSS = [
   "/* 模态内容:外壳(遮罩 + 卡片 + 焦点困住)由 client.js 的 ModalShell 提供,",
   "   这里只负责卡片内部的骨架——头部、分区页签与滚动主体 */",
   ".rd-set{flex:1 1 auto;min-height:0}",
-  ".rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}",
-  ".rd-set__title{display:grid;gap:2px;min-width:0}",
-  ".rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}",
-  ".rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
-  ".rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}",
-  ".rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  ".rd-set__note{margin:0;padding:12px 16px 0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
   ".rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}",
   ".rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}",
   ".rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}",
@@ -207,6 +202,7 @@ export function SettingsEntryButton({ h, React, onOpen, active = false } = {}) {
   return create('button', {
     type: 'button',
     className: 'rd-set__entry',
+    'data-action': 'settings',
     'aria-haspopup': 'dialog',
     'aria-expanded': active ? 'true' : 'false',
     title: '并发上限、运行库池与数据目录',
@@ -217,9 +213,9 @@ export function SettingsEntryButton({ h, React, onOpen, active = false } = {}) {
 /**
  * 设置面板的内容:由调用方的 ModalShell 套进遮罩与 dialog 卡片里,
  * 因此这里既不带遮罩也不带 aria-modal(那一层由外壳承担)。
- * @param props - `{ h, React, api, onClose }`;api 缺省 createSettingsApi()
+ * @param props - `{ h, React, api }`;api 缺省 createSettingsApi()
  */
-export function SettingsPanel({ h, React, api, onClose } = {}) {
+export function SettingsPanel({ h, React, api } = {}) {
   const create = h ?? ((type, props, ...children) => React.createElement(type, props, ...children))
   const client = api ?? createSettingsApi()
   const [tab, setTab] = React.useState('concurrency')
@@ -465,17 +461,8 @@ export function SettingsPanel({ h, React, api, onClose } = {}) {
   const paneOf = { concurrency: concurrencyPane, runtimes: runtimesPane, data: dataPane }[tab]
 
   return create('div', { className: 'rd-set', 'data-slot': 'run-dashboard-settings' },
-    create('div', { className: 'rd-set__head' },
-      create('div', { className: 'rd-set__title' },
-        create('h2', null, '设置'),
-        create('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
-      create('button', {
-        type: 'button',
-        className: 'rd-set__close',
-        'data-action': 'close-settings',
-        'aria-label': '关闭设置',
-        onClick: () => { if (typeof onClose === 'function') onClose() },
-      }, '✕')),
+    // 标题与关闭按钮由模态外壳给,这里只保留一句说明,免得同一个模态出现两层表头
+    create('p', { className: 'rd-set__note' }, '并发上限、运行库池与数据目录;改动即刻保存'),
     create('div', { className: 'rd-set__body' },
       tabBar,
       loading ? create('p', { className: 'rd-set__hint' }, '加载中…') : null,

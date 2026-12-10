@@ -7,10 +7,22 @@
 // SSE 已废弃:HTTP/1.1 下每条 SSE 独占一个连接槽,浏览器同源并发有限,服务一多就排不上队。
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
+import { spawn } from 'node:child_process'
 
 import { checkWorkingDirectory } from './lib/registry.mjs'
 import { expandCommandSpec, expandEnv, expandVars } from './lib/vars.mjs'
 import { configPath, CONFIG_VERSION, loadConfigs, saveConfigs } from './lib/config.mjs'
+import {
+  buildEnvironmentLaunch,
+  isContainerKind,
+  listImages,
+  normalizeEnvironment,
+  probeContainerTools,
+  PROBE_TIMEOUT_MS,
+  testRemoteHosts,
+  WSLC_BIN,
+  DOCKER_BIN,
+} from './lib/environment.mjs'
 import { anchorSuggestion, scanProject, toConfiguration } from './lib/scan.mjs'
 import { directoryProbe, probeFile, RUN_FILE_ROUTE, runSpecOf } from './lib/fileaction.mjs'
 import { createSettingsStore, SETTINGS_LIMITS } from './lib/settings.mjs'
@@ -25,6 +37,7 @@ export const ROUTES = Object.freeze({
   scan: `${API_PREFIX}/scan`,
   settings: `${API_PREFIX}/settings`,
   history: `${API_PREFIX}/runs/history`,
+  environments: `${API_PREFIX}/environments`,
 })
 // 运行当前文件:代码详情页按钮一次点击即一条实例(M8)
 export const RUN_FILE_PATH = RUN_FILE_ROUTE
@@ -38,6 +51,9 @@ export const SCAN_LIMIT_MAX = 2000
 // 客户端按 cursor 继续拉下一页,直到 text 为空
 export const LOG_PAGE_BYTES = 256 * 1024
 export const BODY_LIMIT_BYTES = 64 * 1024
+// 容器工具链探测结果的缓存窗口:每次启动都重探会让 --version 变成启动路径上的固定开销
+export const AVAILABILITY_TTL_MS = 30 * 1000
+export const TOOLS_TIMEOUT_MS = PROBE_TIMEOUT_MS
 
 // 工具面转调 REST 时带上发起会话的 id(见 lib/toolface.mjs 的 SESSION_HEADER):
 // 工具调用发生在某个会话里,扫描/配置/启动都必须锚到那个会话的工作区。
@@ -130,6 +146,8 @@ export function createRouter({
   maxConcurrent = defaults.maxConcurrent,
   instanceLimit = defaults.instanceLimit,
   onSettingsChanged = null,
+  // 容器工具链探测与镜像清单都经这个 spawn(测试注入桩,生产为 child_process.spawn)
+  spawnImpl = null,
   logger = console,
 }) {
   const userHome = homedir()
@@ -211,20 +229,55 @@ export function createRouter({
       runtime = resolved.value
     }
     const spec = expandCommandSpec(config.run, context)
+    // 运行环境:缺省 local 时下面是完全原有的路径;容器环境另走一段(路径语义与可用性都不同)
+    const environment = normalizeEnvironment(config.environment, context)
     const cwd = resolveCwd(config.cwd, context)
     const cwdCheck = await checkWorkingDirectory(cwd)
     if (!cwdCheck.ok) return fail(res, cwdCheck.error)
-    // 编译段与运行段同一套变量展开、同一套 cwd 解析;build.cwd 缺省时跟随配置 cwd
+    // 编译段与运行段同一套变量展开、同一套 cwd 解析;build.cwd 缺省时跟随配置 cwd。
+    // 编译段与启动前任务恒在宿主本地执行:它们处理的是宿主上的源码与产物
     const build = await buildPlanOf(config, context, userHome, cwd)
     if (build.error !== undefined) return fail(res, build.error)
     const before = await beforeRunPlansOf(config, context, userHome, cwd)
     if (before.error !== undefined) return fail(res, before.error)
     // 运行库池只注入子进程 env:配置里声明的 env 优先,池给的是底座
     const env = { ...(runtime?.env ?? {}), ...expandEnv(config.env, context) }
-    const result = await registry.startRun({ config, spec, cwd, env, runtime, build: build.plan, before: before.plans, instanceLimit })
+    if (isContainerKind(environment.kind)) {
+      // 容器路径映射要的是"宿主上真实存在的目录":配置 cwd 不在当前工作区下也照样映射
+      const probe = buildEnvironmentLaunch(environment, spec, {
+        platform,
+        workspace,
+        env,
+        available: await availableOf(),
+      })
+      if (probe.error !== undefined) return fail(res, probe.error, probe.error.code === 'runtime/unavailable' ? 503 : 400)
+    }
+    const result = await registry.startRun({
+      config,
+      spec,
+      cwd,
+      env,
+      environment,
+      available: isContainerKind(environment.kind) ? await availableOf() : null,
+      runtime,
+      build: build.plan,
+      before: before.plans,
+      instanceLimit,
+    })
     if (result.error !== undefined) return fail(res, result.error, 400)
     // 排队中的实例不是错误:201 + run.state='queued' + position,客户端据此显示"排队中"
     return sendJson(res, 201, { ok: true, run: result.run, queued: result.queued === true, position: result.position ?? 0 })
+  }
+
+  // 容器工具链可用性:每次启动现探测一次(缓存 30s),缺失时由 environment.mjs 给出"装什么"的提示
+  let availabilityCache = { at: 0, value: null }
+  const availableOf = async () => {
+    const now = Date.now()
+    if (availabilityCache.value !== null && now - availabilityCache.at < AVAILABILITY_TTL_MS) return availabilityCache.value
+    const probed = await probeContainerTools({ spawnImpl: spawnImpl ?? spawn, platform, timeoutMs: TOOLS_TIMEOUT_MS })
+    const value = { wslc: probed.wslc.available, docker: probed.docker.available }
+    availabilityCache = { at: now, value }
+    return value
   }
 
   /**
@@ -714,6 +767,46 @@ export function createRouter({
     return sendJson(res, 200, { ok: true, cleared: result.cleared, kept: result.kept, before })
   }
 
+  // ---- 运行环境(设置页「运行环境」页签) ----
+  // 三个只读/探测面:工具链是否可用、某个工具的镜像清单、远程 docker 主机连通性。
+  // 这里不让插件保管远程主机列表:凭据与地址属于用户资产,配置里按 kind=docker-remote 显式声明,
+  // 页面只负责"测一下连通性够不够"。
+  const envProbe = () => (spawnImpl ?? spawn)
+
+  async function handleEnvironments(res) {
+    const probed = await probeContainerTools({ spawnImpl: envProbe(), platform, timeoutMs: TOOLS_TIMEOUT_MS })
+    // 可用性缓存同步刷新:设置页刚看到的结论应与紧接着的启动一致
+    availabilityCache = { at: Date.now(), value: { wslc: probed.wslc.available, docker: probed.docker.available } }
+    return sendJson(res, 200, {
+      ok: true,
+      platform,
+      tools: probed,
+      kinds: ['local', 'wslc', 'docker-local', 'docker-remote'],
+    })
+  }
+
+  async function handleEnvironmentImages(res, url) {
+    const bin = url.searchParams.get('bin') === DOCKER_BIN ? DOCKER_BIN : WSLC_BIN
+    const host = url.searchParams.get('host') ?? ''
+    // wslc 不读 DOCKER_HOST:带上 host 只会让人以为拉的是远程镜像
+    if (bin === WSLC_BIN && host !== '') {
+      return fail(res, { code: 'environment/host', message: 'wslc 不读 DOCKER_HOST, 远程镜像请用 docker 客户端查看' })
+    }
+    const listed = await listImages(bin, { host, spawnImpl: envProbe(), platform, timeoutMs: TOOLS_TIMEOUT_MS })
+    return sendJson(res, 200, { ok: true, bin, host, ...listed })
+  }
+
+  async function handleEnvironmentTest(req, res) {
+    const body = await readJsonBody(req)
+    if (body.error !== undefined) return fail(res, body.error)
+    const hosts = body.value?.hosts
+    if (!Array.isArray(hosts) || hosts.some((host) => typeof host !== 'string' || host.trim() === '')) {
+      return fail(res, { code: 'request/hosts', message: 'hosts 必须是非空字符串数组' })
+    }
+    const results = await testRemoteHosts(hosts, { spawnImpl: envProbe(), platform, timeoutMs: TOOLS_TIMEOUT_MS })
+    return sendJson(res, 200, { ok: true, results })
+  }
+
   async function handle(req, res) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const pathname = url.pathname.replace(/\/+$/u, '') || '/'
@@ -756,6 +849,18 @@ export function createRouter({
     if (pathname === ROUTES.history) {
       if (method === 'POST') return handleHistoryClear(req, res)
       return fail(res, { code: 'request/method', message: '清空历史只接受 POST' }, 405)
+    }
+    if (pathname === ROUTES.environments) {
+      if (method === 'GET' || method === 'HEAD') return handleEnvironments(res)
+      return fail(res, { code: 'request/method', message: '运行环境探测只接受 GET' }, 405)
+    }
+    if (pathname === `${ROUTES.environments}/images`) {
+      if (method === 'GET') return handleEnvironmentImages(res, url)
+      return fail(res, { code: 'request/method', message: '镜像清单只接受 GET' }, 405)
+    }
+    if (pathname === `${ROUTES.environments}/test`) {
+      if (method === 'POST') return handleEnvironmentTest(req, res)
+      return fail(res, { code: 'request/method', message: '远程主机连通性测试只接受 POST' }, 405)
     }
     if (pathname === `${ROUTES.runtimes}/detect`) {
       if (method === 'GET' || method === 'POST') return handleRuntimeDetect(req, res, url)

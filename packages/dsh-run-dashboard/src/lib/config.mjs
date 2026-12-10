@@ -4,6 +4,8 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
+import { ENVIRONMENT_KINDS, KIND_DOCKER_REMOTE, isContainerKind, normalizeEnvironment } from './environment.mjs'
+
 export const CONFIG_VERSION = '1'
 export const CONFIG_RELATIVE_PATH = join('.dsh', 'run', 'configs.json')
 // Windows 终端实际走得通的停止信号(PROBE P1 缺陷 2/3):SIGTERM 在 Windows PTY 上不送达,
@@ -16,6 +18,7 @@ export const DEFAULT_IS_SERVICE = true
 // 启动前任务缺省超时:比 build 短一个量级,前置任务不该独占一次启动
 export const DEFAULT_BEFORE_RUN_TIMEOUT_MS = 120000
 export const DEFAULT_INSTANCE_LIMIT = 1
+export const PORT_MAX = 65535
 
 const CONFIG_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/u
 // 运行库 id 由设置面维护,配置只引用名字
@@ -199,6 +202,80 @@ function validateBeforeRun(tasks, path, errors) {
   }
 }
 
+// 容器环境字段白名单:未列出的字段整条拒绝,避免"写了但没人读"的配置
+const ENVIRONMENT_KEYS = Object.freeze([
+  'kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host', 'removeOnStop',
+])
+const ENVIRONMENT_KEY_EXCLUSIVE = Object.freeze(['kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host'])
+// 容器路径必须是绝对路径;挂载目标与工作目录都在容器内,不是宿主路径
+const CONTAINER_ABSOLUTE = /^\/[^/]/u
+const DOCKER_HOST = /^(ssh|tcp|unix|npipe|http|https):\/\/?/u
+
+function validateEnvironment(environment, path, errors) {
+  if (!isPlainObject(environment)) {
+    errors.push({ path, code: 'config/type', message: 'environment 必须是对象' })
+    return
+  }
+  for (const key of Object.keys(environment)) {
+    if (!ENVIRONMENT_KEYS.includes(key)) {
+      errors.push({ path: `${path}.${key}`, code: 'config/type', message: `运行环境不接受字段 ${key}, 只允许 ${ENVIRONMENT_KEYS.join(' / ')}` })
+    }
+  }
+  if (!ENVIRONMENT_KINDS.includes(environment.kind)) {
+    errors.push({ path: `${path}.kind`, code: 'config/environment-kind', message: `kind 只允许 ${ENVIRONMENT_KINDS.join(' / ')}` })
+    return
+  }
+  // 本地环境不消费容器字段:写了也是无效配置,当场指出而不是运行时静默忽略
+  if (!isContainerKind(environment.kind)) {
+    const stray = ENVIRONMENT_KEY_EXCLUSIVE.filter((key) => key !== 'kind' && environment[key] !== undefined)
+    if (stray.length > 0) {
+      errors.push({ path: `${path}.${stray[0]}`, code: 'config/environment-kind', message: `kind=local 不接受容器字段 ${stray.join(' / ')}` })
+    }
+    return
+  }
+  if (typeof environment.image !== 'string' || environment.image.trim() === '') {
+    errors.push({ path: `${path}.image`, code: 'config/type', message: `${environment.kind} 环境必须声明 image` })
+  }
+  if (environment.workdir !== undefined && !(typeof environment.workdir === 'string' && CONTAINER_ABSOLUTE.test(environment.workdir))) {
+    errors.push({ path: `${path}.workdir`, code: 'config/type', message: 'workdir 必须是容器内绝对路径(如 /src)' })
+  }
+  if (environment.volumes !== undefined) {
+    const valid = Array.isArray(environment.volumes) && environment.volumes.every((volume) => isPlainObject(volume)
+      && typeof volume.host === 'string'
+      && typeof volume.container === 'string'
+      && CONTAINER_ABSOLUTE.test(volume.container)
+      && (volume.readonly === undefined || typeof volume.readonly === 'boolean'))
+    if (!valid) {
+      errors.push({ path: `${path}.volumes`, code: 'config/type', message: 'volumes 每项须为 { host, container, readonly? }, container 是容器内绝对路径' })
+    }
+  }
+  if (environment.ports !== undefined) {
+    const valid = Array.isArray(environment.ports) && environment.ports.every((port) => isPlainObject(port)
+      && Number.isInteger(port.host) && Number.isInteger(port.container)
+      && port.host > 0 && port.host <= PORT_MAX && port.container > 0 && port.container <= PORT_MAX)
+    if (!valid) errors.push({ path: `${path}.ports`, code: 'config/type', message: `ports 每项须为 { host, container }, 端口取 1-${PORT_MAX}` })
+  }
+  if (environment.memory !== undefined && (typeof environment.memory !== 'string' || environment.memory.trim() === '')) {
+    errors.push({ path: `${path}.memory`, code: 'config/type', message: 'memory 必须是非空字符串(如 400m)' })
+  }
+  if (environment.env !== undefined) {
+    const valid = isPlainObject(environment.env)
+      && Object.entries(environment.env).every(([key, value]) => isEnvName(key) && typeof value === 'string')
+    if (!valid) errors.push({ path: `${path}.env`, code: 'config/type', message: 'environment.env 必须是字符串键值对' })
+  }
+  // 只有远程环境消费 host;挂载源是远程主机上的路径,与宿主路径没有换算关系
+  if (environment.kind === KIND_DOCKER_REMOTE) {
+    if (!(typeof environment.host === 'string' && DOCKER_HOST.test(environment.host))) {
+      errors.push({ path: `${path}.host`, code: 'config/environment-host', message: 'docker-remote 必须声明 host(ssh:// / tcp:// 等 docker 主机地址)' })
+    }
+  } else if (environment.host !== undefined) {
+    errors.push({ path: `${path}.host`, code: 'config/environment-host', message: `kind=${environment.kind} 不消费 host, 只有 docker-remote 需要` })
+  }
+  if (environment.removeOnStop !== undefined && typeof environment.removeOnStop !== 'boolean') {
+    errors.push({ path: `${path}.removeOnStop`, code: 'config/type', message: 'removeOnStop 必须是布尔值' })
+  }
+}
+
 export function validateConfiguration(entry, { platform = process.platform, index = 0 } = {}) {
   const path = `configurations[${index}]`
   const errors = []
@@ -261,6 +338,7 @@ export function validateConfiguration(entry, { platform = process.platform, inde
   }
   if (entry.build !== undefined && entry.build !== null) validateBuild(entry.build, `${path}.build`, errors)
   if (entry.beforeRun !== undefined && entry.beforeRun !== null) validateBeforeRun(entry.beforeRun, `${path}.beforeRun`, errors)
+  if (entry.environment !== undefined) validateEnvironment(entry.environment, `${path}.environment`, errors)
   validateRun(entry.run, `${path}.run`, errors)
 
   if (errors.length > 0) return failure(errors[0])
@@ -271,6 +349,7 @@ export function validateConfiguration(entry, { platform = process.platform, inde
     stopSignal: entry.stopSignal ?? DEFAULT_STOP_SIGNAL,
     isService: entry.isService ?? DEFAULT_IS_SERVICE,
     instanceLimit: entry.instanceLimit ?? DEFAULT_INSTANCE_LIMIT,
+    environment: normalizeEnvironment(entry.environment),
     build: entry.build == null ? null : normalizeBuild(entry.build),
     beforeRun: (entry.beforeRun ?? []).map((task) => normalizeBeforeRun(task)),
     env: Object.fromEntries(Object.entries(entry.env ?? {}).map(([key, value]) => [key, String(value)])),

@@ -212,7 +212,7 @@ test('SettingsEntryButton:渲染设置入口并在点击时回调', () => {
   assert.equal(opened, 1)
 })
 
-test('SettingsPanel:首渲染不抛错,三个分区与关闭按钮都在', () => {
+test('SettingsPanel:首渲染不抛错,三个分区都在且不自带表头', () => {
   const { React } = fakeReact()
   const api = {
     readSettings: async () => ({
@@ -225,17 +225,17 @@ test('SettingsPanel:首渲染不抛错,三个分区与关闭按钮都在', () =>
     }),
     readRuntimes: async () => ({ pool: { node: [{ id: 'node22', label: 'node 22', path: 'C:/n/node.exe', version: '22.0.0' }] } }),
   }
-  let closed = 0
-  const node = SettingsPanel({ React, api, onClose: () => { closed += 1 } })
+  const node = SettingsPanel({ React, api })
   assert.equal(node.type, 'div')
   assert.equal(node.props.className, 'rd-set')
   assert.equal(node.props['aria-modal'], undefined, '内容不自带 aria-modal')
   const text = textOf(node)
   for (const tab of SETTINGS_TABS) assert.match(text, new RegExp(tab.label, 'u'))
-  assert.match(text, /设置/u)
-  // 关闭按钮可点
-  const closeButton = JSON.stringify(node).includes('关闭设置')
-  assert.equal(closeButton, true)
+  // 标题与关闭按钮归模态外壳:面板里再来一套会长出两层表头(实测出现两个「设置」与两个关闭按钮)
+  const legacyClose = JSON.stringify(node).includes('关闭设置')
+  assert.equal(legacyClose, false, '面板不自带关闭按钮')
+  assert.equal(JSON.stringify(node).includes('rd-set__head'), false, '面板不自带表头')
+  assert.equal(JSON.stringify(node).includes('rd-set__close'), false, '面板不自带表头的关闭键')
 })
 
 test('module 不从 client.js 引入任何东西(拆文件的目的就是不撞车)', () => {

@@ -15,7 +15,7 @@ const source = readFileSync(CLIENT, 'utf8')
 // 求值 client.js 的纯逻辑段。段内是字面量 + 函数声明,不含 IIFE,直接用 Function 构造:
 // 末尾显式列出要导出的名字,新增纯函数必须同步登记,漏登记即拿不到引用
 const EXPORTS = [
-  'FLOAT_MARGIN', 'FLOAT_EDGE_SNAP', 'FLOAT_DRAG_THRESHOLD', 'FLOAT_WIDTH', 'FLOAT_HEIGHT', 'FLOAT_GAP',
+  'FLOAT_MARGIN', 'FLOAT_EDGE_SNAP', 'FLOAT_DRAG_THRESHOLD', 'FLOAT_WIDTH', 'FLOAT_HEIGHT', 'FLOAT_GAP', 'FLOAT_BALL_SIZE',
   'RUN_ORDER_LIMIT', 'LOG_LINES_LIMIT', 'LOG_FONT_STEPS', 'LOG_FONT_DEFAULT',
   'ALIVE_STATES', 'FLOAT_MODES', 'VIEWS',
   'toneOf', 'ballSummary', 'formatDuration', 'durationOfRun', 'orderRuns',
@@ -225,33 +225,44 @@ test('ballOf:落点换算成(球心, 球顶)', () => {
 
 // ---- 展开卡片落点:同一个浮动根换形状,卡片右缘与球对齐 ----
 
-test('expandPlacement:卡片右缘与球右缘对齐,竖直方向让出间距', () => {
-  const ball = { x: 1200, y: 200, width: 44, height: 44 }
-  assert.equal(L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT }).x, ball.x + ball.width - L.FLOAT_WIDTH)
-  assert.equal(L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT }).y, ball.y + L.FLOAT_GAP)
+test('expandPlacement:卡片右缘与球右缘对齐,球在上半屏时向下展开', () => {
+  const ball = { x: 1200, y: 200 }
+  const placed = L.expandPlacement({ ball, ballWidth: L.FLOAT_BALL_SIZE, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT })
+  assert.equal(placed.x, ball.x + L.FLOAT_BALL_SIZE - L.FLOAT_WIDTH)
+  assert.equal(placed.y, ball.y + L.FLOAT_GAP)
+})
+
+test('expandPlacement:球的落点只带坐标,不带尺寸也能算(球宽单独传)', () => {
+  // 回归:曾经读 ball.width,而 clampFloatPlacement 产出的落点只有 {x, y},
+  // 于是 x 算成 NaN,浏览器丢掉 left,卡片落到视口最左边
+  const placed = L.expandPlacement({ ball: { x: 1000, y: 100 }, ballWidth: L.FLOAT_BALL_SIZE, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT })
+  assert.ok(Number.isFinite(placed.x), 'x 必须是有限数')
+  assert.ok(Number.isFinite(placed.y), 'y 必须是有限数')
 })
 
 test('expandPlacement:球贴左上时卡片被夹进边距,不越出视口', () => {
-  const ball = { x: 0, y: 0, width: 44, height: 44 }
-  const placed = L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT })
+  const ball = { x: 0, y: 0 }
+  const placed = L.expandPlacement({ ball, ballWidth: L.FLOAT_BALL_SIZE, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT })
   assert.equal(placed.x, L.FLOAT_MARGIN)
   assert.ok(placed.y >= L.FLOAT_MARGIN)
   assert.ok(placed.x + L.FLOAT_WIDTH <= VIEWPORT.width - L.FLOAT_MARGIN)
 })
 
-test('expandPlacement:球在底部时卡片向上收回视口内', () => {
+test('expandPlacement:球在底部时卡片向上展开,不压到视口底边', () => {
   const viewport = { width: 1280, height: 800 }
-  const ball = { x: 1000, y: 748, width: 44, height: 44 }
-  const placed = L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport })
-  assert.ok(placed.y >= L.FLOAT_MARGIN)
-  assert.ok(placed.y + L.FLOAT_HEIGHT <= viewport.height - L.FLOAT_MARGIN)
+  const ball = { x: 1000, y: 748 }
+  const placed = L.expandPlacement({ ball, ballWidth: L.FLOAT_BALL_SIZE, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport })
+  assert.ok(placed.y >= L.FLOAT_MARGIN, '不越过上边距')
+  assert.ok(placed.y + L.FLOAT_HEIGHT <= viewport.height - L.FLOAT_MARGIN, '整张卡片留在视口内')
+  assert.ok(placed.y < ball.y, '球在底部时卡片向上长')
   assert.ok(placed.x >= L.FLOAT_MARGIN && placed.x + L.FLOAT_WIDTH <= viewport.width - L.FLOAT_MARGIN)
 })
 
 test('expandPlacement:缺输入返回 null,不猜落点', () => {
-  assert.equal(L.expandPlacement({ ball: null, width: 360, height: 480, viewport: VIEWPORT }), null)
-  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0, width: 44, height: 44 }, width: 360, height: 480, viewport: null }), null)
-  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0, width: 44, height: 44 }, width: 0, height: 480, viewport: VIEWPORT }), null)
+  assert.equal(L.expandPlacement({ ball: null, ballWidth: L.FLOAT_BALL_SIZE, width: 360, height: 480, viewport: VIEWPORT }), null)
+  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0 }, ballWidth: L.FLOAT_BALL_SIZE, width: 360, height: 480, viewport: null }), null)
+  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0 }, ballWidth: L.FLOAT_BALL_SIZE, width: 0, height: 480, viewport: VIEWPORT }), null)
+  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0 }, ballWidth: 0, width: 360, height: 480, viewport: VIEWPORT }), null, '不知道球宽就算不出右缘')
 })
 
 // ---- 拖动判定 ----
@@ -472,11 +483,14 @@ test('client.js 单击与拖动靠 movedRef 区分,拖动阈值走 isDragMoved',
 })
 
 test('client.js 落点管线:球位夹取后展开卡片按球落点排,展开不复用球的拖动把手', () => {
-  assert.match(source, /const cardAt = ballBox === null \|\| viewport === null \? null : expandPlacement\(\{ ball: ballBox/, '展开态落点必须由球的落点派生')
+  assert.match(source, /const cardAt = ballBox === null \|\| viewport === null/u, '展开态落点必须由球的落点派生')
+  assert.match(source, /expandPlacement\(\{ ball: ballBox, ballWidth: ballSize\.width/u, '球宽单独传:球的落点只有坐标')
   assert.match(source, /clampFloatPlacement\(\{ x: ballAt\.x, y: ballAt\.y, width: ballSize\.width, height: ballSize\.height, viewport \}\)/u, '球形态落点必须夹取')
   assert.match(source, /normalizePlacement\(\{ \.\.\.placed/, '落点必须归一化后持久化')
   assert.match(source, /localStorage\.setItem\(PLACEMENT_KEY/, '位置必须写入 localStorage')
   assert.match(source, /PLACEMENT_KEY = 'rd-float-placement'/, '键名必须带插件前缀')
+  // 卡片落点不许读自己的实测尺寸:高度变→落点变→高度变,是闭环
+  assert.doesNotMatch(source, /cardBox/u, '卡片尺寸测量必须删除,落点只由契约尺寸与球的落点决定')
 })
 
 test('client.js 单容器:整个浮层只有球与展开卡片两个形状,没有并排窗', () => {

@@ -326,12 +326,7 @@ const settingsBuild = (React, h) => {
   "/* 模态内容:外壳(遮罩 + 卡片 + 焦点困住)由 client.js 的 ModalShell 提供,",
   "   这里只负责卡片内部的骨架——头部、分区页签与滚动主体 */",
   ".rd-set{flex:1 1 auto;min-height:0}",
-  ".rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}",
-  ".rd-set__title{display:grid;gap:2px;min-width:0}",
-  ".rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}",
-  ".rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
-  ".rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}",
-  ".rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  ".rd-set__note{margin:0;padding:12px 16px 0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
   ".rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}",
   ".rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}",
   ".rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}",
@@ -483,7 +478,7 @@ const settingsBuild = (React, h) => {
     return h('button', {
       type: 'button',
       className: 'rd-set__entry',
-      'data-action': 'open-settings',
+      'data-action': 'settings',
       'aria-haspopup': 'dialog',
       'aria-expanded': active ? 'true' : 'false',
       title: '并发上限、运行库池与数据目录',
@@ -494,9 +489,9 @@ const settingsBuild = (React, h) => {
   /**
    * 设置面板的内容:由调用方的 ModalShell 套进遮罩与 dialog 卡片里,
    * 因此这里既不带遮罩也不带 aria-modal(那一层由外壳承担)。
-   * onClose 由浮层提供,api 与 runs 缺省时面板自己拉
+   * 标题与关闭按钮归外壳;api 与 runs 缺省时面板自己拉
    */
-  function SettingsPanel({ api, runs: runsProp, onClose } = {}) {
+  function SettingsPanel({ api, runs: runsProp } = {}) {
     const client = React.useMemo(() => api ?? createSettingsApi(), [api])
     const [tab, setTab] = React.useState('concurrency')
     const [loading, setLoading] = React.useState(true)
@@ -753,17 +748,8 @@ const settingsBuild = (React, h) => {
     ].filter(Boolean)
 
     return h('div', { className: 'rd-set', 'data-slot': 'run-dashboard-settings' },
-      h('div', { className: 'rd-set__head' },
-        h('div', { className: 'rd-set__title' },
-          h('h2', null, '设置'),
-          h('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
-        h('button', {
-          type: 'button',
-          className: 'rd-set__close',
-          'data-action': 'close-settings',
-          'aria-label': '关闭设置',
-          onClick: () => { if (typeof onClose === 'function') onClose() },
-        }, '✕')),
+      // 标题与关闭按钮由模态外壳给,这里只保留一句说明,免得同一个模态出现两层表头
+      h('p', { className: 'rd-set__note' }, '并发上限、运行库池与数据目录;改动即刻保存'),
       healthText === null ? null : h('p', { className: 'rd-set__health', 'data-health': '1' },
         ...healthText.flatMap(([label, value]) => [h('span', { key: label }, h('b', null, label + ' '), String(value))])),
       h('div', { className: 'rd-set__body' },
@@ -1110,12 +1096,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return newest === undefined ? { view: VIEWS[0], runId: null } : { view: VIEWS[1], runId: newest.id }
     }
 
-    // 球 → 展开卡片:卡片落在球的落点上,再按卡片尺寸夹进视口(球贴右下角时卡片向左上展开)
-    function expandPlacement({ ball, width, height, viewport, gap = FLOAT_GAP }) {
-      if (!ball || !viewport || !(width > 0) || !(height > 0)) return null
+    // 球 → 展开卡片:卡片落在球的落点上,再按卡片尺寸夹进视口(球贴右下角时卡片向左上展开)。
+    // 球的落点只有坐标,右缘要由尺寸算,所以宽度单独传。
+    // 上下方向按球心决定:球在下半屏就向上长,免得卡片顶到视口底部被压成一条
+    function expandPlacement({ ball, ballWidth, width, height, viewport, gap = FLOAT_GAP }) {
+      if (!ball || !viewport || !(width > 0) || !(height > 0) || !(ballWidth > 0)) return null
+      const below = ball.y + gap
+      const above = ball.y - gap - height
+      const fitsBelow = below + height <= viewport.height - FLOAT_MARGIN
       const raw = {
-        x: ball.x + ball.width - width,
-        y: ball.y + gap,
+        x: ball.x + ballWidth - width,
+        y: !fitsBelow && above >= FLOAT_MARGIN ? above : below,
       }
       return clampFloatPlacement({ x: raw.x, y: raw.y, width, height, viewport })
     }
@@ -1194,6 +1185,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         { hit: true, text: text.slice(at, at + needle.length) },
         { hit: false, text: text.slice(at + needle.length) },
       ]
+    }
+
+    // 日志行渲染:命中片段换成 mark,其余原样。只切一次,同一行的第一处命中先亮起来
+    function highlightedLine(line, query) {
+      return splitMatches(line, query).map((part, index) => (part.hit ? h('mark', { key: index }, part.text) : part.text))
     }
 
     // 日志正文:剥离 ANSI、CRLF 收成 LF、按行截尾。返回字符串,渲染时再切行加高亮。
@@ -2631,7 +2627,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }
       })
       const [box, setBox] = React.useState(null)
-      const [cardBox, setCardBox] = React.useState(null)
       const [now, setNow] = React.useState(() => Date.now())
       const [, setLogTick] = React.useState(0)
       // 拖动进行中的实时落点与落定后的落点:拖动结束前 DOM 由指针处理直接写,
@@ -2698,20 +2693,16 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           .catch((error) => console.warn(LOG_TAG + '日志补齐失败', error))
         return () => { cancelled = true }
       }, [openRun?.id])
-      // 测量:球与卡片的实际尺寸进 state,视口每次渲染现读,缩窗口后落点立刻生效
+      // 测量:球的真实尺寸进 state,视口每次渲染现读,缩窗口后落点立刻生效。
+      // 卡片不测量:它的落点只由契约尺寸与球的落点决定,量它会让高度与落点互为因果
       React.useEffect(() => {
+        if (mode !== FLOAT_MODES[0]) return
         const measure = () => {
-          const node = mode === FLOAT_MODES[0] ? ballRef.current : cardRef.current
+          const node = ballRef.current
           if (node === null || node === undefined) return
-          if (mode === FLOAT_MODES[0]) {
-            const width = node.offsetWidth || FLOAT_BALL_SIZE
-            const height = node.offsetHeight || FLOAT_BALL_SIZE
-            setBox((current) => (current && current.width === width && current.height === height ? current : { width, height }))
-            return
-          }
-          const width = node.offsetWidth || FLOAT_WIDTH
-          const height = node.offsetHeight || FLOAT_HEIGHT
-          setCardBox((current) => (current && current.width === width && current.height === height ? current : { width, height }))
+          const width = node.offsetWidth || FLOAT_BALL_SIZE
+          const height = node.offsetHeight || FLOAT_BALL_SIZE
+          setBox((current) => (current && current.width === width && current.height === height ? current : { width, height }))
         }
         // 首帧的 ref 还没挂上:先排一帧再量,量不到就一直没有尺寸
         measure()
@@ -2719,7 +2710,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
         if (observer) {
           if (ballRef.current) observer.observe(ballRef.current)
-          if (cardRef.current) observer.observe(cardRef.current)
           observer.observe(document.documentElement)
         }
         window.addEventListener('resize', measure)
@@ -2883,9 +2873,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const ballBox = ballAt === null || viewport === null
         ? ballAt ?? computed
         : clampFloatPlacement({ x: ballAt.x, y: ballAt.y, width: ballSize.width, height: ballSize.height, viewport })
-      // 展开态落在球的落点上:同一根换了形状,再按卡片尺寸夹进视口
-      const cardSize = cardBox ?? { width: FLOAT_WIDTH, height: FLOAT_HEIGHT }
-      const cardAt = ballBox === null || viewport === null ? null : expandPlacement({ ball: ballBox, width: cardSize.width, height: cardSize.height, viewport })
+      // 展开态落在球的落点上。卡片尺寸只取契约值:实测高度会让落点喂回自己(高度变→落点变→高度变),
+      // 落点必须由不随渲染变化的输入决定
+      const cardAt = ballBox === null || viewport === null
+        ? null
+        : expandPlacement({ ball: ballBox, ballWidth: ballSize.width, width: FLOAT_WIDTH, height: FLOAT_HEIGHT, viewport })
 
       const summary = ballSummary(runs)
       // 配置面板(模态)与设置模态:同一时刻至多一层
@@ -3300,7 +3292,61 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           }))
           : null)
 
-      // 模态:同一时刻至多一层。外壳给遮罩、aria-modal 与焦点困住,内容由各方组件提供
+      // 模态:同一时刻至多一层。外壳给遮罩、aria-modal 与焦点困住,内容由各方组件提供。
+      // 正文与删除确认是并列的两个 child,各自独立求值(写在同一表达式里会被逗号运算吞掉)
+      const modalBody = settingsOpen
+        ? h(SettingsPanel, { runs })
+        : modalScope === null || modalScope === 'settings'
+          ? null
+          : panel.view === 'scan'
+            ? h(ScanPanel, {
+              scan: panel.scan ?? { suggestions: [], truncated: false, workspace: '' },
+              selection: panel.selection,
+              busy: panel.busy,
+              error: panel.error,
+              onToggle: toggleScanItem,
+              onClose: closeModal,
+              onRescan: () => { void runScan() },
+              onSave: () => { void saveScanSelection() },
+            })
+            : panel.view === 'form'
+              ? h(ConfigForm, {
+                draft: panel.draft ?? blankConfigurationDraft(),
+                mode: panel.editingId === null ? 'create' : 'edit',
+                error: panel.draftError,
+                busy: panel.busy,
+                runtimeOptions: panel.runtimeOptions,
+                onChange: updateDraft,
+                onCancel: () => patchPanel({ view: 'tree', draft: null, editingId: null, draftError: '' }),
+                onSave: () => { void saveDraft() },
+              })
+              : h('div', { className: 'rd-modal__body' },
+                panel.error === '' ? null : h('div', { className: 'rd-modal__note rd-modal__note--danger', 'data-panel-error': '1' }, panel.error),
+                panel.busy && panel.configurations.length === 0
+                  ? h('div', { className: 'rd-modal__empty' }, '加载中…')
+                  : h(ConfigTree, {
+                    tree: panelTree,
+                    open: panel.openGroups,
+                    query: panel.query,
+                    busy: panel.busy,
+                    onQuery: (query) => patchPanel({ query }),
+                    onToggleGroup: (group) => patchPanel({ openGroups: toggleGroupOpen(panel.openGroups, group) }),
+                    onStart: (entry) => { void startConfig(entry) },
+                    onEdit: openEdit,
+                    onDuplicate: (entry) => { void duplicateConfig(entry) },
+                    onDelete: askDelete,
+                    onNew: openCreate,
+                    onScan: () => { void runScan() },
+                  }),
+                panel.configPath === '' ? null : h('div', { className: 'rd-modal__note' }, `配置文件: ${panel.configPath}`))
+      const modalConfirm = modalScope === null || settingsOpen || panel.pendingDelete === null
+        ? null
+        : h(DeleteConfirm, {
+          entry: panel.pendingDelete,
+          busy: panel.busy,
+          onCancel: cancelDelete,
+          onConfirm: () => { void confirmDelete() },
+        })
       const modal = modalScope === null ? null : h(ModalShell, {
         key: modalScope,
         scope: modalScope,
@@ -3308,57 +3354,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         wide: modalScope !== 'settings',
         busy: settingsOpen ? false : panel.busy,
         onClose: closeModal,
-      },
-      settingsOpen ? h(SettingsPanel, { runs, onClose: closeModal }) : null,
-      modalScope === 'configs' || modalScope === 'scan' || modalScope === 'form'
-        ? (panel.pendingDelete === null ? null : h(DeleteConfirm, {
-          entry: panel.pendingDelete,
-          busy: panel.busy,
-          onCancel: cancelDelete,
-          onConfirm: () => { void confirmDelete() },
-        }),
-        panel.view === 'scan'
-          ? h(ScanPanel, {
-            scan: panel.scan ?? { suggestions: [], truncated: false, workspace: '' },
-            selection: panel.selection,
-            busy: panel.busy,
-            error: panel.error,
-            onToggle: toggleScanItem,
-            onClose: closeModal,
-            onRescan: () => { void runScan() },
-            onSave: () => { void saveScanSelection() },
-          })
-          : panel.view === 'form'
-            ? h(ConfigForm, {
-              draft: panel.draft ?? blankConfigurationDraft(),
-              mode: panel.editingId === null ? 'create' : 'edit',
-              error: panel.draftError,
-              busy: panel.busy,
-              runtimeOptions: panel.runtimeOptions,
-              onChange: updateDraft,
-              onCancel: () => patchPanel({ view: 'tree', draft: null, editingId: null, draftError: '' }),
-              onSave: () => { void saveDraft() },
-            })
-            : h('div', { className: 'rd-modal__body' },
-              panel.error === '' ? null : h('div', { className: 'rd-modal__note rd-modal__note--danger', 'data-panel-error': '1' }, panel.error),
-              panel.busy && panel.configurations.length === 0
-                ? h('div', { className: 'rd-modal__empty' }, '加载中…')
-                : h(ConfigTree, {
-                  tree: panelTree,
-                  open: panel.openGroups,
-                  query: panel.query,
-                  busy: panel.busy,
-                  onQuery: (query) => patchPanel({ query }),
-                  onToggleGroup: (group) => patchPanel({ openGroups: toggleGroupOpen(panel.openGroups, group) }),
-                  onStart: (entry) => { void startConfig(entry) },
-                  onEdit: openEdit,
-                  onDuplicate: (entry) => { void duplicateConfig(entry) },
-                  onDelete: askDelete,
-                  onNew: openCreate,
-                  onScan: () => { void runScan() },
-                }),
-              panel.configPath === '' ? null : h('div', { className: 'rd-modal__note' }, `配置文件: ${panel.configPath}`)))
-        : null)
+      }, [modalBody, modalConfirm])
 
       return h('div', { className: 'rd-overlay', 'data-slot': OVERLAY_SLOT, ref: rootRef },
         floating,

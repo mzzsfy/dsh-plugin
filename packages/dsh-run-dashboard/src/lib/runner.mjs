@@ -7,7 +7,8 @@
 import { rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { buildLaunch, createBatchScriptPath, writeBatchScript } from './command.mjs'
+import { buildLaunch, createBatchScriptPath, resolveShell, writeBatchScript } from './command.mjs'
+import { buildEnvironmentLaunch, buildWindowsCarrier, KIND_LOCAL } from './environment.mjs'
 
 // 层级 1 窗口。Windows 上 cmd 不把 ^C 交给子进程,这一层基本必然超时后进 terminate,
 // 所以窗口取"够真能收 SIGINT 的进程反应"的量级,不能按人的耐心给几秒。
@@ -19,6 +20,8 @@ export const POLL_MS = 50
 export const PTY_COLS = 120
 export const PTY_ROWS = 30
 export const PTY_TERMINAL_TYPE = 'xterm-256color'
+// .bat 载体必须 CRLF:cmd 对只有 LF 的批处理会把整个文件当一行
+const CRLF = String.fromCharCode(13, 10)
 
 // 只导出这一条:停止阶梯里没有任何地方需要 SIGTERM
 export const STOP_SIGNAL = 'SIGINT'
@@ -39,8 +42,10 @@ const settle = (promise) => Promise.resolve(promise).then(
  * 起一条 run。
  * @param ctx - 宿主上下文;执行通道按使用点从 ctx.get('subprocess') 取,不缓存
  * @param spec - `{ command, args[] }` 或 `{ shellCommand }`(已展开变量)
- * @param options - `{ cwd, env, platform, shell, graceMs, terminateTimeoutMs }`
- * @returns `{ handle, file, argv }`;构造失败返回 `{ error }`
+ * @param options - `{ cwd, env, platform, shell, graceMs, terminateTimeoutMs, environment, available }`
+ *   environment 缺省或 kind=local 时与引入容器环境之前完全一致;
+ *   容器环境(environment.mjs)在构造期就展开成完整 argv,Windows 上另经 cmd 载体分层。
+ * @returns `{ handle, file, argv, commandLine, container? }`;构造失败返回 `{ error }`
  */
 export async function start(ctx, spec, {
   cwd,
@@ -49,26 +54,32 @@ export async function start(ctx, spec, {
   shell,
   graceMs = DEFAULT_GRACE_MS,
   terminateTimeoutMs = DEFAULT_TERMINATE_TIMEOUT_MS,
+  environment,
+  available,
 } = {}) {
   const subprocess = typeof ctx.get === 'function' ? ctx.get('subprocess') : undefined
   if (typeof subprocess?.spawnTerminal !== 'function') {
     return { error: { code: 'runner/channel', message: '宿主缺 subprocess.spawnTerminal 能力' } }
   }
-  const scriptPath = platform === 'win32' ? createBatchScriptPath() : undefined
-  const launch = buildLaunch(spec, { platform, shell, scriptPath })
-  if (launch.error !== undefined) return { error: launch.error }
+  // 环境构造失败(缺二进制、缺 image、挂载源不是绝对路径)是启动拒绝理由,绝不回落本机跑
+  const described = buildEnvironmentLaunch(environment, spec, { platform, workspace: cwd, env, available })
+  if (described.error !== undefined) return { error: described.error }
+  const prepared = platform === 'win32' ? prepareWindows(described, spec, { shell }) : preparePosix(described, spec, { shell })
+  if (prepared.error !== undefined) return { error: prepared.error }
+  const scriptPath = prepared.scriptPath
   let scriptWritten = false
   try {
-    if (launch.script !== undefined) {
-      await writeBatchScript(scriptPath, launch.script)
+    if (scriptPath !== undefined) {
+      await writeBatchScript(scriptPath, prepared.script)
       scriptWritten = true
     }
     // 句柄自己的 lifecycle 不设超时:超时交给 stop() 的阶梯控制,这里的 graceMs 只是宿主的清理宽限
     void terminateTimeoutMs
     const handle = await subprocess.spawnTerminal({
-      argv: launch.argv,
+      argv: prepared.argv,
       cwd,
-      env,
+      // 环境变量逐启动一份:容器载体要把整条容器命令行放进变量,不能污染调用方传进来的对象
+      env: { ...env, ...prepared.env },
       cols: PTY_COLS,
       rows: PTY_ROWS,
       terminalType: PTY_TERMINAL_TYPE,
@@ -78,10 +89,68 @@ export async function start(ctx, spec, {
     })
     const cleanup = () => { if (scriptWritten) void rm(scriptPath, { force: true }).catch(() => {}) }
     handle.done.then(cleanup, cleanup)
-    return { handle, file: launch.file, argv: launch.argv, shell: launch.file, commandLine: launch.commandLine }
+    return {
+      handle,
+      file: prepared.file,
+      argv: prepared.report.argv,
+      commandLine: prepared.report.commandLine,
+      ...(described.kind === KIND_LOCAL ? {} : { container: described.container }),
+    }
   } catch (error) {
     if (scriptWritten) await rm(scriptPath, { force: true }).catch(() => {})
     return { error: { code: 'runner/spawn', message: `启动失败: ${String(error && error.message || error)}` } }
+  }
+}
+
+// posix:本地环境照旧交给宿主 shell 的 -c;容器环境直接 exec argv,中间没有 shell
+function preparePosix(described, spec, { shell }) {
+  if (described.kind === KIND_LOCAL) {
+    // buildLaunch 只认命令描述符:本地环境的命令语义完全不变,仍传原始 spec
+    const launch = buildLaunch(spec, { platform: 'posix', shell })
+    if (launch.error !== undefined) return launch
+    return localPlan(launch, {})
+  }
+  return { file: described.argv[0], argv: [...described.argv], env: {}, report: { argv: [described.consoleLine], commandLine: described.consoleLine } }
+}
+
+// 本地环境的启动计划:env 原样透传(调用方本来就传了一份,v 依赖它),只有载体才追加变量
+function localPlan(launch, extraEnv, extra = {}) {
+  return {
+    file: launch.file,
+    argv: launch.argv,
+    env: extraEnv,
+    ...extra,
+    report: { argv: launch.argv, commandLine: launch.commandLine },
+  }
+}
+
+/**
+ * Windows:本地环境保持原路径(cmd 单参数或 .bat 载体);容器环境一律走 .bat 载体,
+ * 正文用变量承载整条容器命令行(见 environment.mjs buildWindowsCarrier 的实测依据)。
+ */
+function prepareWindows(described, spec, { shell }) {
+  const scriptPath = createBatchScriptPath()
+  if (described.kind === KIND_LOCAL) {
+    const launch = buildLaunch(spec, { platform: 'win32', shell, scriptPath })
+    if (launch.error !== undefined) return launch
+    return {
+      file: launch.file,
+      argv: launch.argv,
+      env: {},
+      ...(launch.script === undefined ? {} : { script: launch.script, scriptPath }),
+      report: { argv: launch.argv, commandLine: launch.commandLine },
+    }
+  }
+  const carrier = buildWindowsCarrier(described.argv)
+  const file = resolveShell(shell, 'win32')
+  return {
+    file,
+    // 载体只经脚本落盘执行:命令文本不进任何 argv 元素,引号不需要再过 node-pty 的转义层
+    argv: [file, '/d', '/s', '/c', scriptPath],
+    env: { ...carrier.env },
+    script: `${carrier.lines.join(CRLF)}${CRLF}`,
+    scriptPath,
+    report: { argv: [described.consoleLine], commandLine: described.consoleLine },
   }
 }
 

@@ -340,6 +340,8 @@ export function createRegistry({
       shell,
       graceMs,
       terminateTimeoutMs,
+      environment: record.environment,
+      available: record.available,
     })
     if (launchResult.error !== undefined) {
       record.spawnError = launchResult.error
@@ -522,7 +524,7 @@ export function createRegistry({
     return false
   }
 
-  async function startRun({ config, spec, cwd, env, name, runtime, build = null, before = [] }) {
+  async function startRun({ config, spec, cwd, env, name, runtime, environment, available, build = null, before = [] }) {
     if (disposed) return { error: { code: 'registry/closed', message: '注册表已关闭' } }
     await sequencesReady
     // 准备段快照的初值:没有准备段时是 null(不进 building);有准备段时在 prepare 里被覆盖成 building
@@ -562,6 +564,9 @@ export function createRegistry({
       spec,
       cwd,
       env,
+      // 运行环境与容器工具链可用性在入队时冻结:启动那一刻的结论不能被之后的缓存刷新改掉
+      environment: environment ?? config.environment ?? null,
+      available: available ?? null,
       runtimeId: runtime?.id ?? null,
       // 准备段计划:启动前任务数组与编译计划。两者都为空时 launch 直接进 starting
       buildSpec: build,
