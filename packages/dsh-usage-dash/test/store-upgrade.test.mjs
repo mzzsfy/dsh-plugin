@@ -51,7 +51,17 @@ function seedLegacy(root) {
 
 function makeStore(root) {
   const backend = new JsonStorageBackend(root)
-  const storage = { backend: { get: () => backend } }
+  // 与真实 BackendRegistry 同语义:get 必须带已注册的名字,否则抛错。
+  // 之前用零参桩把"插件猜不到 backend 名"这个真实缺陷整条掩盖了
+  const storage = {
+    backend: {
+      get: (name) => {
+        if (name !== 'json') throw new Error(`storage backend '${name}' is not registered`)
+        return backend
+      },
+      names: () => ['json'],
+    },
+  }
   const facility = new DomainFacility(
     { storage, emit() {}, logger: { warn() {}, error() {} } },
     { backend: 'json' },
@@ -105,6 +115,51 @@ test('升级:没有 storage 服务时降级为不迁移,主域照常可用且不
     await store.readyPromise()
     assert.equal(store.degradation, undefined)
     assert.equal(store.legacyMigration.state, 'unavailable')
+    await facility.closeAll()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('升级:分钟域从 single 换成 per-record 时存量 M 行必须搬到新布局,不能交给宿主 bootstrap', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'usage-minute-'))
+  try {
+    // 旧分钟域是 single v1,键含 | 与 /;宿主 bootstrap 会拿这些原始键建目录,直接崩
+    writeFileSync(
+      join(root, 'usage_stats_minute.json'),
+      JSON.stringify({
+        unit: { name: 'usage_stats_minute', version: 1 },
+        global: null,
+        tables: {
+          buckets: {
+            'M|(workspace-unknown)|2026-08-02T14:30|deepseek|deepseek/deepseek-chat': legacyRow('2026-08-02T14:30'),
+            'M|w|2026-08-02T14:40|a|a/b': legacyRow('2026-08-02T14:40'),
+          },
+        },
+      }),
+    )
+    const { store, facility } = makeStore(root)
+    await store.readyPromise()
+    assert.equal(store.degradation, undefined)
+    assert.equal(store.legacyMigration.minute.state, 'migrated')
+    assert.equal(store.legacyMigration.minute.rows, 2)
+    assert.equal((await store.rangeRows('M', '2026-01-01T00:00', '2026-12-31T23:59')).length, 2)
+    await facility.closeAll()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('升级:老库 unit 头损坏时如实上报,不当作"没有老库",主域仍可用', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'usage-broken-'))
+  try {
+    // 合法 JSON 但 unit 头对不上:宿主读它会抛 malformed-medium
+    writeFileSync(join(root, 'usage_stats.json'), JSON.stringify({ unit: { name: 'usage_stats', version: 9 }, global: null, tables: {} }))
+    const { store, facility } = makeStore(root)
+    await store.readyPromise()
+    assert.equal(store.degradation, undefined)
+    assert.notEqual(store.legacyMigration.state, 'migrated')
+    assert.notEqual(store.legacyMigration.state, 'none', '损坏的老库不能被当成"本来就没有"')
     await facility.closeAll()
   } finally {
     rmSync(root, { recursive: true, force: true })

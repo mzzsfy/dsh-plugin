@@ -147,24 +147,14 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
       sessionRows.set(key, fn(current))
     },
   }
-  // 备份域需要独立存储:与主域共用同一张行表会互相覆盖快照
-  const backupRows = makeRows()
-  const backupSessionRows = new Map()
+  // 备份域是单份快照:行与游标一起放在 global,一次写入。夹具照此建模,
+  // 逐行台表与实际布局不符会让回退路径的用例失去意义
   const backupGlobal = { value: undefined }
   const backupDomain = {
-    table: (name) => (name === 'sessions'
-      ? {
-          get: (key) => backupSessionRows.get(key),
-          keys: () => backupSessionRows.keys(),
-          entries: () => backupSessionRows.entries(),
-          get size() { return backupSessionRows.size },
-          async put(key, value) { backupSessionRows.set(key, value) },
-          async delete(key) { return backupSessionRows.delete(key) },
-          async deleteMany(keys) { for (const key of keys) backupSessionRows.delete(key) },
-          async update(key, fn) { backupSessionRows.set(key, fn(backupSessionRows.get(key))) },
-        }
-      : backupRows.table),
-    global: { get: () => backupGlobal.value, set: async (value) => { backupGlobal.value = value } },
+    global: {
+      get: () => backupGlobal.value,
+      set: async (value) => { backupGlobal.value = value },
+    },
   }
   const mainDomain = {
     table: (name) => (name === 'sessions' ? sessionsTable : main.table),
@@ -894,12 +884,12 @@ test('U3 孤儿清理写游标失败:表已清空但累积器仍可重建,重试
 test('U3 重建备份快照失败:主表与累积器保留,重试清表后实时行不丢', async () => {
   const domain = fakeDomain()
   let failures = 1
-  // 备份域要先坏一次:注入到域自带的备份域表上,不能换新的域对象
-  const backupTable = domain.backupDomain.table('buckets')
-  const originalPut = backupTable.put.bind(backupTable)
-  backupTable.put = async (key, row) => {
+  // 备份域要先坏一次:快照是单份 global 写,注入到 global.set 上
+  const backupGlobal = domain.backupDomain.global
+  const originalSet = backupGlobal.set.bind(backupGlobal)
+  backupGlobal.set = async (value) => {
     if (failures-- > 0) throw new Error('backup put failed')
-    return originalPut(key, row)
+    return originalSet(value)
   }
   const store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)), { live: true })
@@ -1452,10 +1442,39 @@ test('reset 前快照包含会话索引,restore 一并回退', async () => {
   assert.deepEqual(domain.sessionRows.get(encRowKey('D|(workspace-unknown)|2026-08-02')).sessions, ['sid-a'])
 })
 
+// 清表事务在 markChain 上 await 多次,每次都是可抢占点;窗口内到达的实时样本
+// 若只进 pending,会被事务末尾「按累积器覆盖 pending」抹掉。
+// 注入点选在删表回调内部:那正是真实的时间窗(deleteMany 逐键回调期间到达的写入)
+test('清表事务窗口内到达的回扫写入不被重建抹掉', async () => {
+  const sample = tokenSample(local(2026, 8, 2, 14, 37))
+  let store
+  let injected = false
+  // 回扫写入不带 live 标记(它本就不是实时样本),清表窗口内到达时既不在表里、
+  // 也不在累积器里,重建按累积器覆盖 pending 就会把它整体抹掉
+  const domain = fakeDomain()
+  store = new UsageStore(facilityOf(domain), { now: () => FIXED_NOW })
+  await store.record(sample, { live: true })
+  await store.flushNow()
+  const original = domain.table().deleteMany.bind(domain.table())
+  domain.table().deleteMany = async (keys) => {
+    if (!injected) {
+      injected = true
+      await store.record(sample)
+    }
+    return original(keys)
+  }
+  await store.reset()
+  await store.flushNow()
+  const dayRows = await store.rangeRows('D', '2026-08-02', '2026-08-02')
+  assert.equal(dayRows.length, 1)
+  assert.equal(dayRows[0].inputTokens, 20, '清表窗口内到达的回扫样本必须保留')
+})
+
 test('旧版行键没有工作区段时标记待重建,重建后清除', async () => {
   const domain = fakeDomain()
   await domain.table().put(encRowKey('D|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
-  await domain.table('sessions').put(encRowKey('H|2026-08-02T10|s1'), { bucket: '2026-08-02T10', sessions: ['s1'] })
+  // 旧版会话索引键只有 2 段(<g>|<bucket>);H|<bucket>|<id> 是 3 段,那是新版形态,不该计入
+  await domain.table('sessions').put(encRowKey('H|2026-08-02T10'), { bucket: '2026-08-02T10', sessions: ['s1'] })
   const store = makeStore(domain)
   await store.readyPromise()
   // 夹具不提供 storage 服务,迁移状态固定为 unavailable;这里只关心旧版行键计数
