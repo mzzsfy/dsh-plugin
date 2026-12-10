@@ -1450,6 +1450,28 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       next[group] = isGroupOpen(open, group) ? false : true
       return next
     }
+
+    // ---- 纯逻辑:点击归属 ----
+    // 某个屏幕点"真的是"被点到了哪个元素。被忽略的那一个元素要先从命中测试里摘掉:
+    // 它不是候选(例如窗压住球时那颗看不见的球),它在该点的覆盖只能说明"上面压着层"。
+    // 局部摘除靠 visibility:hidden,元素自己的可见性读到内联值后必须还原,免得改坏渲染
+    function elementAtPoint(x, y, ignore = null) {
+      const doc = typeof document === 'undefined' ? null : document
+      if (doc === null || typeof doc.elementFromPoint !== 'function') return null
+      if (Number.isFinite(x) !== true || Number.isFinite(y) !== true) return null
+      const skipped = ignore !== null && ignore !== undefined && typeof ignore.style === 'object' ? ignore : null
+      const inlineVisibility = skipped === null ? '' : skipped.style.visibility
+      try {
+        if (skipped !== null) skipped.style.visibility = 'hidden'
+        return document.elementFromPoint(x, y)
+      } finally {
+        if (skipped !== null) skipped.style.visibility = inlineVisibility
+      }
+    }
+
+    // 真实点击落在某个元素上:命中测试的结果必须是它本身或它的后代
+    const isTrueClickOn = (hit, element) => hit !== null && hit !== undefined && element !== null && element !== undefined
+      && (hit === element || Boolean(hit.closest) && hit.closest('.rd-ball') === element)
     // 命令形态:整行优先(两种形态互斥),否则读结构化 command + args
     function runFormOf(run) {
       if (typeof run?.shellCommand === 'string' && run.shellCommand !== '') return { mode: 'shell', shellCommand: run.shellCommand, command: '', args: [] }
@@ -3072,19 +3094,21 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       // 少一项就会拿旧值判断"当前开着哪一层",Esc 于是收错层
       }, [mode, settingsOpen, panel.open])
       // 球在 ③ 形态下被窗压住:此刻点球实际点到的是窗。用捕获监听把这次点击理解为
-      // "回到球形态",否则点球看起来没反应,用户被迫拖开窗才能点球
+      // "回到球形态",否则点球看起来没反应,用户被迫拖开窗才能点球。
+      // 判定必须看"哪一层真的在那个点上",不能只看球矩形的算数相交:窗盖住球时,
+      // 窗内凡落在球矩形里的元素(日志体右下角、滚动条附近、空闲的工具条留白)都会满足
+      // 坐标条件,一次正常点击就被当成点球而把窗收掉——这是"首次点击被页面状态吃掉"的根因。
+      // 命中测试按覆盖标记跳过球:窗盖住球时球本来就看不见,它在该点一定被覆盖(冒烟等
+      // 任何东西叠在上面也一样),此时这次点击属于上层,不属于球
       React.useEffect(() => {
         const root = rootRef.current
         if (root === null || root === undefined) return
         const listener = (event) => {
           const drawer = event.target?.closest?.('.rd-drawer')
           if (drawer === null || drawer === undefined) return
-          const runId = drawer.getAttribute('data-run')
           const ballElement = ballRef.current
-          if (runId === null || runId === '' || ballElement === null || ballElement === undefined) return
-          const hit = ballElement.getBoundingClientRect()
-          const inside = event.clientX >= hit.left && event.clientX <= hit.right && event.clientY >= hit.top && event.clientY <= hit.bottom
-          if (!inside) return
+          if (ballElement === null || ballElement === undefined) return
+          if (!isTrueClickOn(elementAtPoint(event.clientX, event.clientY, ballElement), ballElement)) return
           prefsApplied.current = true
           setMode('ball')
         }
@@ -3477,14 +3501,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             className: 'rd-panel__scrim',
             'aria-hidden': true,
             // 与 scrim 自己的点击不同:宿主 exporter 会在冒泡路径上合成 click,触发点可能落在面板内部,
-            // 所以热路径(穿透会被宿主再次合成,且历史不是对象也不行)一律不回退
+            // 所以先用命中测试确认这一点"真的是 scrim"。composedPath 缺 indexOf 一类形状不全的
+            // 环境与空路径一律按"不确定"处理:不确定就不关面板,免得把面板内的正常点击吃成关面板
             onPointerDown: (event) => {
               event.stopPropagation()
               event.preventDefault()
-              if (typeof event.composedPath === 'function') {
-                const trimmed = event.composedPath().filter((node) => node !== event.currentTarget)
-                if (trimmed.some((node) => node?.nodeType === 1 && node.closest?.('.rd-panel') !== null)) return
-              }
+              if (elementAtPoint(event.clientX, event.clientY) !== event.currentTarget) return
               if (panelRef.current.pendingDelete !== null) setPanel((current) => ({ ...current, pendingDelete: null }))
               else setPanel({ ...INITIAL_PANEL })
             },
@@ -3780,6 +3802,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         visualScaleOf, clampFloatPlacement, snapToEdges, ballPlacement, ballOf, anchorPlacement, isDragMoved,
         normalizePlacement, denormalizePlacement, parsePlacement, serializePlacement,
         clampDrawerWidth, renderLog,
+        elementAtPoint, isTrueClickOn,
         extensionOf, fileLanguageOf, FileAction: RunCurrentFileAction, startFileRun,
         constants: {
           FLOAT_MARGIN, FLOAT_EDGE_SNAP, FLOAT_DRAG_THRESHOLD, PEEK_GAP,
