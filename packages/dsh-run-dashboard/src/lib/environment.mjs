@@ -225,7 +225,13 @@ export function buildEnvironmentLaunch(environment, spec, { platform = process.p
   if (!isNonEmptyString(normalized.image)) {
     return { error: { code: 'environment/image', message: `${normalized.kind} 环境必须声明 image` } }
   }
-  const volumes = normalized.volumes.map((volume) => ({ ...volume, host: resolveVolumeHost(volume?.host, { platform, workspace }) }))
+  // 没声明 volumes 时把工作区挂到 workdir:否则容器里的 /src 是空的, 任何人都跑不起来,
+  // 而错误会在容器启动后才以"文件不存在"的形式出现, 与配置无关更像环境坏了。
+  // 远程 docker 不补默认值——那里的 host 侧路径是远程主机的, 本机工作区挂不进去。
+  const declared = normalized.volumes.length > 0 || normalized.kind === KIND_DOCKER_REMOTE
+    ? normalized.volumes
+    : [{ host: workspace, container: normalized.workdir }]
+  const volumes = declared.map((volume) => ({ ...volume, host: resolveVolumeHost(volume?.host, { platform, workspace }) }))
   if (volumes.some((volume) => volume.host === null || !isNonEmptyString(volume.container))) {
     return { error: { code: 'environment/volume', message: 'volumes 每项都需要 host 与 container, host 无法解析成绝对路径时不构造命令' } }
   }

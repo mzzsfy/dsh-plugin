@@ -47,7 +47,7 @@ test('wslc 环境:argv 逐个元素直传,--rm 与 --memory 在前,镜像与命�
   const described = launchOf({ kind: KIND_WSLC, image: WSLC_IMAGE })
   assert.equal(described.error, undefined)
   assert.deepEqual(described.argv, [
-    'wslc', 'run', '--rm', '--memory', '400m', '-w', '/src', WSLC_IMAGE, 'node', '-e', '1+1',
+    'wslc', 'run', '--rm', '--memory', '400m', '-v', '/work/app:/src', '-w', '/src', WSLC_IMAGE, 'node', '-e', '1+1',
   ])
   assert.deepEqual(described.container, { mode: 'command', command: 'node', args: ['-e', '1+1'] })
 })
@@ -56,7 +56,26 @@ test('docker-local 环境:同一套参数换到 docker 二进制', () => {
   const described = launchOf({ kind: KIND_DOCKER_LOCAL, image: WSLC_IMAGE })
   assert.equal(described.error, undefined)
   assert.equal(described.argv[0], 'docker')
-  assert.deepEqual(described.argv.slice(1, 7), ['run', '--rm', '--memory', '400m', '-w', '/src'])
+  // 与 wslc 的差异只在二进制名:其余参数逐项相同
+  const wslc = launchOf({ kind: KIND_WSLC, image: WSLC_IMAGE })
+  assert.deepEqual(described.argv.slice(1), wslc.argv.slice(1))
+  for (const token of ['run', '--rm', '--memory', '400m', '-w', '/src']) {
+    assert.equal(described.argv.includes(token), true, `缺少 ${token}`)
+  }
+})
+
+test('容器类:未声明 volumes 时把工作区挂到 workdir, 否则容器里是空目录', () => {
+  const described = launchOf({ kind: KIND_WSLC, image: WSLC_IMAGE })
+  assert.equal(described.argv.includes('-v'), true)
+  assert.equal(described.argv.includes('/work/app:/src'), true)
+  // 声明了 volumes 就尊重声明, 不再补默认
+  const declared = launchOf({ kind: KIND_WSLC, image: WSLC_IMAGE, volumes: [{ host: '/data', container: '/data' }] })
+  assert.equal(declared.argv.includes('/data:/data'), true)
+  assert.equal(declared.argv.includes('/work/app:/src'), false)
+  // 远程 docker 的 host 侧路径是远程主机的, 本机工作区挂不进去, 不补默认
+  const remote = launchOf({ kind: KIND_DOCKER_REMOTE, image: WSLC_IMAGE, host: 'ssh://builder' })
+  assert.equal(remote.error, undefined)
+  assert.equal(remote.argv.includes('/work/app:/src'), false)
 })
 
 test('docker-remote 环境:主机构成一个独立 argv 元素,位于子命令之后', () => {
@@ -98,7 +117,7 @@ test('shellCommand 形态经 sh 的位置参数执行,整串命令是单个 argv
 test('容器类只声明镜像、不声明命令时,argv 以镜像结尾,入口交给 ENTRYPOINT', () => {
   const described = launchOf({ kind: KIND_WSLC, image: WSLC_IMAGE }, {})
   assert.equal(described.error, undefined)
-  assert.deepEqual(described.argv, ['wslc', 'run', '--rm', '--memory', '400m', '-w', '/src', WSLC_IMAGE])
+  assert.deepEqual(described.argv, ['wslc', 'run', '--rm', '--memory', '400m', '-v', '/work/app:/src', '-w', '/src', WSLC_IMAGE])
   assert.deepEqual(described.container, { mode: 'image' })
   assert.equal(containerCommandLine(described.container), '')
   assert.deepEqual(containerTail(described.container), [])
@@ -229,7 +248,7 @@ test('normalizeEnvironment:挂载里的 ${workspace} 展开成宿主工作目录
 // ---- Windows 承载 ----
 
 test('Windows 承载:命令行直接写入正文,不经变量中转;行宽受控', () => {
-  const argv = ['wslc', 'run', '--rm', '--memory', '400m', '-w', '/src', WSLC_IMAGE, 'node', '-e', '1+1']
+  const argv = ['wslc', 'run', '--rm', '--memory', '400m', '-v', '/work/app:/src', '-w', '/src', WSLC_IMAGE, 'node', '-e', '1+1']
   const carrier = buildWindowsCarrier(argv)
   assert.equal(carrier.lines[0].startsWith('where wslc'), true)
   // 变量中转会把值里的内层引号提前闭合外层 set "..." 的引号, & 于是逃出去被当命令分隔符。
