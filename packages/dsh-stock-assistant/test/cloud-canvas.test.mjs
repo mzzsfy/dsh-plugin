@@ -49,8 +49,10 @@ test('FC01 画布铺满: 所有矩形面积和等于画布面积', () => {
 
 test('FC02 面积严格按成交额占比, 不设下限', () => {
   const { layoutCloud } = load()
+  // 能画出来的块才单独占地方: 没有成分股的板块会并进"其他", 所以这里给两块都配上个股
   const sectors = [sector('a', '甲', 900, 1), sector('b', '乙', 100, 1)]
-  const plan = layoutCloud({ sectors, members: {}, width: 1000, height: 500 })
+  const members = { a: [stock('X1', '大', 100, 1)], b: [stock('X2', '小', 100, 1)] }
+  const plan = layoutCloud({ sectors, members, width: 1000, height: 500 })
   const byCode = new Map(plan.tiles.map(t => [t.code, t]))
   const ratio = (byCode.get('a').w * byCode.get('a').h) / (byCode.get('b').w * byCode.get('b').h)
   assert.ok(Math.abs(ratio - 9) < 1e-6, `面积比 ${ratio} 应等于 9`)
@@ -115,7 +117,8 @@ test('FC07 文字只在放得下时画, 不与色块打架', () => {
 test('FC08 涨跌用不同填充色, 平盘有中性色', () => {
   const { layoutCloud, paintCloud } = load()
   const sectors = [sector('up', '涨', 400, 2), sector('down', '跌', 400, -2), sector('flat', '平', 200, 0)]
-  const plan = layoutCloud({ sectors, members: {}, width: 1200, height: 400 })
+  const members = { up: [stock('X1', '涨票', 100, 2)], down: [stock('X2', '跌票', 100, -2)], flat: [stock('X3', '平票', 100, 0)] }
+  const plan = layoutCloud({ sectors, members, width: 1200, height: 400 })
   const ctx = fakeCtx()
   const theme = { up: '#ff0000', down: '#00aa00', flat: '#888888', text: '#ffffff', border: '#ffffff' }
   paintCloud(ctx, plan, { theme })
@@ -150,4 +153,51 @@ test('FC10 画出纵向滚动条时不再要求恰好铺满, 但块不重叠', (
       assert.ok(overlapW <= 1e-6 || overlapH <= 1e-6, `块 ${i} 与 ${j} 重叠了`)
     }
   }
+})
+
+// 相邻块各按浮点坐标填充, 交界处会留下半像素抗锯齿带, 混出底色就是肉眼可见的白缝。
+// 这条锁住"相邻块共用同一条整数边界"
+test('FC11 填充落在整数像素上, 相邻块无缝', () => {
+  const { layoutCloud, paintCloud } = load()
+  const sectors = [sector('a', '甲', 900, 1), sector('b', '乙', 100, 1)]
+  const plan = layoutCloud({ sectors, members: {}, width: 1000, height: 333 })
+  const ctx = fakeCtx()
+  paintCloud(ctx, plan, { dpr: 1, theme: { up: '#f00', down: '#0a0', flat: '#999', text: '#fff', border: 'rgba(0,0,0,.3)' } })
+  for (const r of ctx.rects.filter(x => !x.stroke)) {
+    assert.equal(r.x, Math.round(r.x), `左边界取整: ${r.x}`)
+    assert.equal(r.y, Math.round(r.y), `上边界取整: ${r.y}`)
+    assert.equal(r.x + r.w, Math.round(r.x + r.w), `右边界取整: ${r.x + r.w}`)
+    assert.equal(r.y + r.h, Math.round(r.y + r.h), `下边界取整: ${r.y + r.h}`)
+    assert.ok(r.w > 0 && r.h > 0, '不画零宽块')
+  }
+})
+
+// 文字用真实字形宽度判断: 按字数估会把中文画到块外面, 相邻块的字叠在一起
+test('FC12 长名字的窄块不画字', () => {
+  const { layoutCloud, paintCloud } = load()
+  // 一个很窄的板块, 名字远超其宽度
+  const sectors = [sector('wide', '宽', 5000, 1), sector('narrow', '一个很长很长的行业名字', 1, 1)]
+  const plan = layoutCloud({ sectors, members: {}, width: 1000, height: 400 })
+  const ctx = fakeCtx()
+  paintCloud(ctx, plan, { dpr: 1, theme: { up: '#f00', down: '#0a0', flat: '#999', text: '#fff', border: 'rgba(0,0,0,.3)' } })
+  const drawn = ctx.texts.map(t => t.text)
+  assert.ok(!drawn.includes('一个很长很长的行业名字'), '窄块的名字不画')
+})
+
+// 画不出来的块不该单独占地方: 没有成分股的板块在图上只有一块纯色,
+// 看不出结构也点不进下一层, 留着就是一片空网格
+test('FC13 无成分股的板块并入其他, 图上每块都有内容', () => {
+  const { layoutCloud, CLOUD_OTHERS } = load()
+  const sectors = [sector('rich', '有票的', 500, 1), sector('poor1', '没票一', 300, 1), sector('poor2', '没票二', 200, -1)]
+  const members = { rich: [stock('X1', '票', 100, 1)] }
+  const plan = layoutCloud({ sectors, members, width: 800, height: 400 })
+  assert.equal(plan.tiles.length, 2, '有票的一块 + 合并块')
+  const others = plan.tiles.find(t => t.code === CLOUD_OTHERS)
+  assert.ok(others, '没票的并进其他')
+  assert.match(others.name, /2 个/, '说明并了几个')
+  // 合并后面积不变
+  const sum = plan.tiles.reduce((acc, t) => acc + t.w * t.h, 0)
+  assert.ok(Math.abs(sum - 800 * 400) < 1e-6, '面积仍然铺满')
+  // 权重和必须仍是 1, 否则面积会凭空多出来或少掉
+  assert.ok(Math.abs(plan.tiles.reduce((acc, t) => acc + t.weight, 0) - 1) < 1e-9, '权重和为 1')
 })

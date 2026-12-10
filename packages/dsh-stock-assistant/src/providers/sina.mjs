@@ -12,9 +12,14 @@ const FLOW_BODY = /=\s*(\{[\s\S]*\})/
 // 空字段与缺字段一律给 null: Number('') 是 0, 直接用会把"没给"画成"零"
 // 板块成分股: 板块级接口只给汇总, 个股明细与市值要走成分股接口, node 参数就是板块 key
 const MEMBERS_URL = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData'
-const MEMBERS_PAGE_SIZE = 100, MEMBERS_PAGE_LIMIT = 6
-// 第二层只取成交额前 N 个板块: 它们在图上占绝大部分面积, 全量拉会把每分钟额度打爆
+const MEMBERS_PAGE_SIZE = 100, MEMBERS_PAGE_LIMIT = 1
+// 第二层要覆盖图上绝大部分面积, 否则大半张图只有板块底色没有个股。
+// 按成交额累计到这个比例为止, 固定个数会随行情漂移(有时 6 个就够, 有时 20 个都不够)
+const MEMBERS_COVERAGE = 0.6
+// 兜底上限: 板块再多也不至于把每分钟额度打爆
 const MEMBERS_SECTOR_LIMIT = 8
+// 图上占比低于这个数的板块不值得拉成分股: 它只有几个像素宽, 画出来也认不出
+const MEMBERS_MIN_SHARE = 0.004
 // 成分股返回的 symbol 带交易所前缀: sh/sz 决定个股属于哪个市场
 const FLOW_MARKET_OF = symbol => String(symbol ?? '').startsWith('sh') ? 'XSHG' : 'XSHE'
 
@@ -30,7 +35,18 @@ const numericOrNull = value => {
 // 成分股: 云图第二层要个股的市值与涨跌。一次拉全部板块的个股会把额度打爆,
 // 所以只取成交额靠前的若干板块 —— 它们在图上本来就占大部分面积
 async function membersOf(items, ctx) {
-  const top = [...items].sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0)).slice(0, MEMBERS_SECTOR_LIMIT)
+  const ranked = [...items].sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0))
+  const totalAmount = ranked.reduce((sum, item) => sum + (item.amount ?? 0), 0)
+  let covered = 0
+  const top = []
+  for (const item of ranked) {
+    // 小板块在图上只有几个像素, 拉了也看不见, 白白占额度
+    if ((item.amount ?? 0) / totalAmount < MEMBERS_MIN_SHARE) break
+    top.push(item)
+    covered += item.amount ?? 0
+    if (covered / totalAmount >= MEMBERS_COVERAGE) break
+    if (top.length >= MEMBERS_SECTOR_LIMIT) break
+  }
   const groups = {}
   for (const sector of top) {
     try {
@@ -175,6 +191,7 @@ export const sina = {
     if (typeof sector !== 'string' || !sector) throw new StockError('INVALID_REQUEST', '缺少板块标识', 400)
     const rows = []
     for (let page = 1; page <= MEMBERS_PAGE_LIMIT; page += 1) {
+      // 按市值倒序取第一页: 云图里大票本来就占大部分面积, 长尾再翻页只是拖慢整图
       const url = `${MEMBERS_URL}?page=${page}&num=${MEMBERS_PAGE_SIZE}&sort=mktcap&asc=0&node=${encodeURIComponent(sector)}`
       let response
       try { response = await ctx.fetch(url, { signal: ctx.signal, headers: HEADERS, redirect: 'error' }) }

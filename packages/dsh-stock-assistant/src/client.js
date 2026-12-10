@@ -3637,7 +3637,13 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         const node = ref.current
         if (!node) return undefined
-        const follow = () => { if (node.clientWidth > 0) setWidth(node.clientWidth) }
+        // 画布要用内容区宽度: clientWidth 含内边距, 照着它画会顶出右边界被裁
+        const follow = () => {
+          const style = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null
+          const padX = style ? (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0) : 0
+          const content = node.clientWidth - padX
+          if (content > 0) setWidth(content)
+        }
         follow()
         // 面板会随侧栏开合改宽度, 只用首帧宽度会在折叠时把图撑出容器
         if (typeof ResizeObserver === 'undefined') return undefined
@@ -3670,13 +3676,17 @@ window.__ModuleLoader__.load({
     // 这里一次算清几何、一次画完, 命中测试直接在几何上做
     const CLOUD_OTHERS = '__others__'
     // 块小到看不见时并进相邻块: 逐块切会得到一堆碎条, 还把大块啃出锯齿
-    const CLOUD_MIN_SIDE = 2
+    const CLOUD_MIN_SIDE = 8
     // 能读出字的最小尺寸: 再小就只留颜色, 详情走悬浮提示
     const CLOUD_LABEL_MIN_W = 34, CLOUD_LABEL_MIN_H = 26
+    // 个股块窄于这个宽度时连两个字都放不下, 只留颜色
+    const CLOUD_STOCK_MIN_W = 30
     // 市值单位是万元, 以元展示
     const MARKET_CAP_YUAN = 10000
     // squarified treemap: 沿短边成行, 行长变差前收手, 切出的块尽量接近正方形。
     // 最后一格吃剩余空间, 逐块累加的舍入误差全由它吸收, 否则相邻块之间必留一条缝
+    // 全程用整数边界: 先把行区间和块区间都算成累计边界再取整, 相邻块天然共享同一条线。
+    // 逐块各自取整会让行厚度的舍入误差互相打架 —— 有的块撞在一起重叠, 有的块之间裂开露底色
     const squarify = (weights, width, height) => {
       const total = weights.reduce((sum, value) => sum + value, 0)
       if (!(total > 0) || !(width > 0) || !(height > 0)) return weights.map(() => ({ x: 0, y: 0, w: 0, h: 0 }))
@@ -3697,8 +3707,7 @@ window.__ModuleLoader__.load({
           best = worst
         }
         const horizontal = w >= h
-        // 行厚不能超过剩余空间, 否则这一行会顶出容器
-        const thickness = Math.max(0, Math.min(rowSum / side, horizontal ? w : h))
+        const thickness = rowSum / side
         let offset = 0
         for (let k = 0; k < row.length; k += 1) {
           const i = row[k]
@@ -3709,7 +3718,11 @@ window.__ModuleLoader__.load({
         if (horizontal) { x += thickness; w -= thickness } else { y += thickness; h -= thickness }
         index += row.length
       }
-      return out
+      // 浮点累加会让末几块探出边界零点几像素, 溢出部分压到邻居身上像块被啃掉一角。整体收进边界
+      return out.map(box => {
+        const right = Math.min(box.x + box.w, width), bottom = Math.min(box.y + box.h, height)
+        return { x: box.x, y: box.y, w: Math.max(0, right - box.x), h: Math.max(0, bottom - box.y) }
+      })
     }
     // 太小的板块并成一块: 判断依据是能分到多长的一条边, 面积够但被切成窄条一样看不见
     const mergeTinyWeights = (weights, width, height) => {
@@ -3729,24 +3742,32 @@ window.__ModuleLoader__.load({
       if (!(weight > 0)) return 0
       return known.reduce((sum, item) => sum + item.changePct * item.weight, 0) / weight
     }
-    const mergeSectors = (sectors, width, height) => {
-      const merged = mergeTinyWeights(sectors.map(s => s.weight), width, height)
-      if (merged.length === sectors.length) return sectors
-      const kept = sectors.slice(0, merged.length - 1)
-      const rest = sectors.slice(merged.length - 1)
-      return [...kept, { code: CLOUD_OTHERS, name: `其他 ${rest.length} 个`, changePct: weightedPctOf(rest), weight: merged[merged.length - 1], others: rest }]
+    // 能画出来的块才值得单独占地方: 没有成分股的板块画出来只是一块纯色,
+    // 既看不出结构也点不进下一层, 还不如并进"其他"
+    const mergeSectors = (sectors, members, width, height) => {
+      const rich = sectors.filter(sector => (members?.[sector.code] ?? []).length > 0)
+      const poor = sectors.filter(sector => (members?.[sector.code] ?? []).length === 0)
+      const merged = mergeTinyWeights(rich.map(s => s.weight), width, height)
+      const kept = merged.length === rich.length ? rich : rich.slice(0, merged.length - 1)
+      // 太小挤不下的, 连同没有成分股的, 一起并进最后一块
+      const rest = merged.length === rich.length ? poor : [...rich.slice(merged.length - 1), ...poor]
+      if (!rest.length) return kept
+      const weight = rest.reduce((sum, s) => sum + s.weight, 0)
+      return [...kept, { code: CLOUD_OTHERS, name: `其他 ${rest.length} 个`, changePct: weightedPctOf(rest), weight, others: rest }]
     }
     // 外层板块按权重切, 内层个股按市值切。内层坐标平移回画布坐标系, 命中测试不必关心嵌套
     const layoutCloud = ({ sectors, members, width, height }) => {
-      const prepared = mergeSectors(sectors.map(tile => ({
+      // 权重先统一成"占比": 上游给的是占比, 测试或别处可能给绝对量, 量纲不同的权重没法相加
+      const raw = sectors.map(tile => ({
         code: tile.code,
         name: tile.name,
         changePct: Number.isFinite(tile.changePct) ? tile.changePct : null,
-        // 权重优先用上游算好的占比; 没给就按成交额自己归一, 口径与流图一致
-        weight: Number.isFinite(tile.weight) && tile.weight > 0
+        raw: Number.isFinite(tile.weight) && tile.weight > 0
           ? tile.weight
           : (Number.isFinite(tile.amount) && tile.amount > 0 ? tile.amount : 0),
-      })), width, height)
+      }))
+      const rawTotal = raw.reduce((sum, tile) => sum + tile.raw, 0)
+      const prepared = mergeSectors(raw.map(tile => ({ ...tile, weight: rawTotal > 0 ? tile.raw / rawTotal : 0 })), members, width, height)
       const boxes = squarify(prepared.map(s => s.weight), width, height)
       const tiles = prepared.map((sector, index) => ({ ...sector, ...boxes[index] }))
       const stocks = []
@@ -3757,17 +3778,24 @@ window.__ModuleLoader__.load({
         const sizes = list.map(item => Number.isFinite(item.marketCap) && item.marketCap > 0 ? item.marketCap : (Number.isFinite(item.amount) && item.amount > 0 ? item.amount : 0))
         const sum = sizes.reduce((acc, value) => acc + value, 0)
         const cells = squarify(sum > 0 ? sizes : sizes.map(() => 1), tile.w, tile.h)
-        list.forEach((item, index) => stocks.push({
-          id: item.id,
-          code: tile.code,
-          name: item.name,
-          changePct: Number.isFinite(item.changePct) ? item.changePct : null,
-          marketCap: item.marketCap,
-          x: tile.x + cells[index].x,
-          y: tile.y + cells[index].y,
-          w: cells[index].w,
-          h: cells[index].h,
-        }))
+        list.forEach((item, index) => {
+          // 内层不许探出板块: 溢出半个像素就会压到邻居块上, 看起来像块被啃掉一角
+          const left = tile.x + cells[index].x, top = tile.y + cells[index].y
+          const right = Math.min(tile.x + tile.w, left + cells[index].w)
+          const bottom = Math.min(tile.y + tile.h, top + cells[index].h)
+          if (right <= left || bottom <= top) return
+          stocks.push({
+            id: item.id,
+            code: tile.code,
+            name: item.name,
+            changePct: Number.isFinite(item.changePct) ? item.changePct : null,
+            marketCap: item.marketCap,
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+          })
+        })
       }
       return { tiles, stocks, width, height }
     }
@@ -3778,7 +3806,12 @@ window.__ModuleLoader__.load({
       return null
     }
     const cloudPctText = pct => Number.isFinite(pct) ? `${signed(pct.toFixed(2))}%` : '—'
-    const fitsCloudLabel = (cell, text) => cell.h >= CLOUD_LABEL_MIN_H && cell.w >= Math.max(CLOUD_LABEL_MIN_W, String(text ?? '').length * 11 + 4)
+    // 用真实字形宽度判断: 中文比字母宽得多, 按字数估会把字画到块外面去
+    const cloudTextFits = (ctx, cell, text, padding = 6) => {
+      if (cell.h < CLOUD_LABEL_MIN_H) return false
+      const width = ctx.measureText(String(text ?? '')).width
+      return cell.w >= width + padding && cell.w >= CLOUD_LABEL_MIN_W
+    }
     const paintCloud = (ctx, plan, { dpr = 1, theme } = {}) => {
       const scale = dpr > 0 ? dpr : 1
       ctx.canvas.width = Math.round(plan.width * scale)
@@ -3786,15 +3819,26 @@ window.__ModuleLoader__.load({
       ctx.save()
       ctx.scale(scale, scale)
       const colorOf = pct => !Number.isFinite(pct) ? theme.flat : pct > 0 ? theme.up : pct < 0 ? theme.down : theme.flat
+      // 相邻块共用一条整数边界: 各自按浮点坐标填会在交界处留下半像素抗锯齿带,
+      // 混出底色就是肉眼看到的白缝。把用到的边界值统一取整后查表,
+      // 同一条浮点边界无论属于哪个块都落到同一个像素, 拼接处严丝合缝
+      const snap = values => {
+        const rounded = new Map()
+        for (const value of values) rounded.set(value, Math.round(value))
+        return value => rounded.get(value) ?? Math.round(value)
+      }
+      const xs = snap([...plan.tiles, ...plan.stocks].flatMap(cell => [cell.x, cell.x + cell.w]))
+      const ys = snap([...plan.tiles, ...plan.stocks].flatMap(cell => [cell.y, cell.y + cell.h]))
+      const fillCell = (cell, color) => {
+        const left = xs(cell.x), top = ys(cell.y)
+        const right = xs(cell.x + cell.w), bottom = ys(cell.y + cell.h)
+        if (right <= left || bottom <= top) return
+        ctx.fillStyle = color
+        ctx.fillRect(left, top, right - left, bottom - top)
+      }
       // 先铺板块再用个股覆盖: 没有成分股的板块保留自身颜色
-      for (const tile of plan.tiles) {
-        ctx.fillStyle = colorOf(tile.changePct)
-        ctx.fillRect(tile.x, tile.y, tile.w, tile.h)
-      }
-      for (const cell of plan.stocks) {
-        ctx.fillStyle = colorOf(cell.changePct)
-        ctx.fillRect(cell.x, cell.y, cell.w, cell.h)
-      }
+      for (const tile of plan.tiles) fillCell(tile, colorOf(tile.changePct))
+      for (const cell of plan.stocks) fillCell(cell, colorOf(cell.changePct))
       // 描边只画板块边界: 个股之间靠颜色差自己分辨, 逐块描边会在密集区织成一张白网,
       // 把本来就看不清的色块彻底糊掉
       ctx.strokeStyle = theme.border
@@ -3803,17 +3847,32 @@ window.__ModuleLoader__.load({
       ctx.fillStyle = theme.text
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
+      // 文字必须先设字体再量宽: 量宽用的是当前字体, 字体不设等于量了个默认值
+      const STOCK_FONT = '11px system-ui, sans-serif'
+      const SECTOR_FONT = '600 13px system-ui, sans-serif'
+      const PCT_FONT = '11px system-ui, sans-serif'
+      ctx.font = STOCK_FONT
       for (const cell of plan.stocks) {
-        if (!fitsCloudLabel(cell, cell.name)) continue
-        ctx.font = '11px system-ui, sans-serif'
+        if (cell.w < CLOUD_STOCK_MIN_W || !cloudTextFits(ctx, cell, cell.name)) continue
         ctx.fillText(cell.name, cell.x + cell.w / 2, cell.y + cell.h / 2)
       }
       for (const tile of plan.tiles) {
-        if (!fitsCloudLabel(tile, tile.name)) continue
-        ctx.font = '600 12px system-ui, sans-serif'
-        ctx.fillText(tile.name, tile.x + tile.w / 2, tile.y + tile.h / 2 - 8)
-        ctx.font = '11px system-ui, sans-serif'
-        ctx.fillText(cloudPctText(tile.changePct), tile.x + tile.w / 2, tile.y + tile.h / 2 + 8)
+        ctx.font = SECTOR_FONT
+        const hasName = cloudTextFits(ctx, tile, tile.name)
+        ctx.font = PCT_FONT
+        const hasPct = cloudTextFits(ctx, tile, cloudPctText(tile.changePct))
+        // 名字和涨跌幅都没有就不写, 免得挤成一团糊字
+        if (!hasName && !hasPct) continue
+        const midY = tile.y + tile.h / 2
+        if (hasName && hasPct) {
+          ctx.font = SECTOR_FONT
+          ctx.fillText(tile.name, tile.x + tile.w / 2, midY - 9)
+          ctx.font = PCT_FONT
+          ctx.fillText(cloudPctText(tile.changePct), tile.x + tile.w / 2, midY + 9)
+        } else {
+          ctx.font = hasName ? SECTOR_FONT : PCT_FONT
+          ctx.fillText(hasName ? tile.name : cloudPctText(tile.changePct), tile.x + tile.w / 2, midY)
+        }
       }
       ctx.restore()
     }
@@ -4574,7 +4633,7 @@ window.__ModuleLoader__.load({
 /* 云图: canvas 绘制。几何与像素由 paintCloud 一次算完, 这里只负责尺寸与悬浮层 */
 .ssb-flow-view { max-width:none; }
 .ssb-flow-canvas-wrap { position:relative; }
-.ssb-flow-canvas { display:block; width:100%; cursor:pointer; }
+.ssb-flow-canvas { display:block; max-width:100%; cursor:pointer; }
 /* 悬浮详情: 几百个块里大多数写不下名字, 只有靠它才能认出是哪只票 */
 .ssb-flow-tip { position:absolute; z-index:3; pointer-events:none; padding:4px 8px; border-radius:var(--ssb-radius-sm); background:var(--ssb-bg); border:1px solid var(--ssb-border); box-shadow:var(--dsw-shadow-lv3); color:var(--ssb-text); font-size:12px; line-height:16px; white-space:nowrap; }
 /* 快讯: 时间是等宽数字的窄列, 标题占满剩余宽度, 原文链接贴右; 重要条目只加粗不换色, 避免与涨跌色混淆 */
