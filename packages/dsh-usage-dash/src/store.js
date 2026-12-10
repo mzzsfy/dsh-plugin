@@ -944,12 +944,18 @@ export class UsageStore {
   async applyDelta(key, delta) {
     const table = this.requireTableFor(key)
     const apply = (current) => addDelta(current ?? emptyRow(delta.bucket, delta.workspaceId, delta.provider, delta.model, delta.lastSeen), delta)
+    // 先看内存表:新行(分钟档每 10 分钟换一批键)占多数,走 update 会先因缺键报错
+    // 再 put 再 update,是两次 fsync。内存表在启动时已 loadAll 全量,查表即准
+    if (table.get(key) === undefined) {
+      await table.put(key, apply(undefined))
+      return
+    }
     try {
       await table.update(key, apply)
     } catch (err) {
       if (!isMissingRecord(err)) throw err
-      await table.put(key, emptyRow(delta.bucket, delta.workspaceId, delta.provider, delta.model, delta.lastSeen))
-      await table.update(key, apply)
+      // 内存视图过期(并发删行等)才会走到这里:补写一次即可,不再 update 第二遍
+      await table.put(key, apply(undefined))
     }
   }
 

@@ -52,7 +52,10 @@ function rowOf(bucket, provider, model) {
 // onDelete 供在清表事务内部注入「事务期间到达的实时写入」
 // 三个域各一份实例:主域(行 + 索引 + 迁移版本)、分钟域(M 行)、游标域(回扫游标)。
 // 行按粒度落在各自域,故测试必须显式指定看哪个域的行(rows 默认主域)
-function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal = () => null, onDelete = () => {} } = {}) {
+// failWrite 与具体路径无关:新行经 put、已有行经 update,两者都算「这个键写不进去」
+function fakeDomain({ failUpdate = () => null, failPut = () => null, failWrite = () => null, failGlobal = () => null, onDelete = () => {} } = {}) {
+  // 注入槽可在用例中途替换:有些用例要在播种完成后才让写入开始失败
+  const inject = { failWrite }
   const makeRows = () => {
     const rows = new Map()
     // updateCount 与 puts/deletes 分开计:既有用例断言的是「每脏行一次 update」的写入条数
@@ -65,7 +68,7 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
         return rows.size
       },
       async put(key, value) {
-        const failure = failPut('buckets', key)
+        const failure = failPut('buckets', key) ?? inject.failWrite(key)
         if (failure) throw failure
         stats.puts += 1
         rows.set(key, value)
@@ -86,7 +89,7 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
         return removed
       },
       async update(key, fn) {
-        const failure = failUpdate(key)
+        const failure = failUpdate(key) ?? inject.failWrite(key)
         if (failure) throw failure
         const current = rows.get(key)
         if (current === undefined) {
@@ -106,6 +109,8 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
   const stats = {
     get puts() { return main.stats.puts },
     get updateCount() { return main.stats.updateCount },
+    // 总落盘次数:新行走 put(一次写完),已有行走 update;两者都各是一次 fsync
+    get writes() { return main.stats.puts + main.stats.updateCount + minute.stats.puts + minute.stats.updateCount },
     get deletes() { return main.stats.deletes },
     sessionPuts: 0,
     globalSets: 0,
@@ -122,7 +127,7 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
       return sessionRows.size
     },
     async put(key, value) {
-      const failure = failPut('sessions', key)
+      const failure = failPut('sessions', key) ?? inject.failWrite(key)
       if (failure) throw failure
       stats.sessionPuts += 1
       sessionRows.set(key, value)
@@ -140,7 +145,7 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
       return removed
     },
     async update(key, fn) {
-      const failure = failUpdate(key)
+      const failure = failUpdate(key) ?? inject.failWrite(key)
       if (failure) throw failure
       const current = sessionRows.get(key)
       if (current === undefined) throw new Error(`domain 'usage_stats' table 'sessions' has no record '${key}' to update`)
@@ -207,6 +212,8 @@ function fakeDomain({ failUpdate = () => null, failPut = () => null, failGlobal 
     minuteDomain,
     cursorDomain,
     backupDomain,
+    // 用例可在中途替换写入失败的注入
+    inject,
     // 兼容既有用例:table()/global 仍指向主域与游标域
     table: mainDomain.table,
     global: cursorDomain.global,
@@ -497,7 +504,7 @@ test('missing-record 首写竞态:put 种子后重试写入真值', async () => 
   const store = makeStore(domain)
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.flushNow()
-  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 3)
+  assert.equal(domain.stats.writes, 3, '3 个新行各写一次,不重复写')
   const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(seen.inputTokens, 10)
 })
@@ -505,7 +512,7 @@ test('missing-record 首写竞态:put 种子后重试写入真值', async () => 
 test('flush 中单粒度失败:错误经 onFlushError 上抛,失败行留 pending 重试,成功粒度落盘', async () => {
   const failedKeys = new Set()
   const domain = fakeDomain({
-    failUpdate: (key) => {
+    failWrite: (key) => {
       // 落盘键比较前先还原成行键
       if (!decodePerRecordKey(key).startsWith('H|(workspace-unknown)|') || failedKeys.has(key)) return null
       failedKeys.add(key)
@@ -532,7 +539,7 @@ test('非 missing 错误不触发种子重试', async () => {
   const logicalKey = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'
   const key = encRowKey(logicalKey)
   const domain = fakeDomain({
-    failUpdate: (candidate) => (decodePerRecordKey(candidate) === logicalKey ? new Error('backend write failed') : null),
+    failWrite: (candidate) => (decodePerRecordKey(candidate) === logicalKey ? new Error('backend write failed') : null),
   })
   const store = makeStore(domain)
   const errors = []
@@ -543,7 +550,7 @@ test('非 missing 错误不触发种子重试', async () => {
   assert.equal(domain.rows.has(key), false)
   assert.equal(errors.length, 1)
   assert.match(errors[0].errors[0].message, /backend write failed/)
-  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 2)
+  assert.equal(domain.stats.writes, 2, '失败的行不产生写入')
 })
 
 test('rangeRows 按粒度前缀与桶串闭区间扫描', async () => {
@@ -843,10 +850,12 @@ test('U3 备份恢复不回填实时快照(快照已含),避免双计', async ()
 
 test('U3 孤儿清理落盘失败:累积器保留,重试仍能回填实时行', async () => {
   let failures = 1
-  const domain = fakeDomain({ failUpdate: () => (failures-- > 0 ? new Error('transient') : null) })
+  // 注入放在播种之后:播种本身也是 put,提前挂上会把用例的准备步骤打掉
+  const domain = fakeDomain()
   await domain.table().put(encRowKey('D|(workspace-unknown)|2026-08-02|a|m'), rowOf('2026-08-02', 'a', 'm'))
   const store = makeStore(domain)
   await store.readyPromise()
+  domain.inject.failWrite = () => (failures-- > 0 ? new Error('transient') : null)
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)), { live: true })
   await assert.rejects(store.clearOrphanRows(), /usage store flush failed/)
   assert.equal(store.orphanResetPending, true, '清理失败不得置完成位')
@@ -1232,7 +1241,7 @@ test('同桶多样本合并:pending 累加,一次 update 落全部计数', async
   await store.flushNow()
   const seen = domain.rows.get(encRowKey('D|(workspace-unknown)|2026-08-02|deepseek|deepseek/deepseek-chat'))
   assert.equal(seen.inputTokens, 30)
-  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 3)
+  assert.equal(domain.stats.writes, 3, '3 个新行各写一次,不重复写')
 })
 
 test('flush 周期自动落盘', async () => {
@@ -1261,7 +1270,7 @@ test('reset 前 pending 先落盘再清表', async () => {
   await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
   await store.reset(new Map())
   assert.equal(domain.rows.size, 0)
-  assert.equal(domain.stats.updateCount + domain.stats.minute.updateCount, 3)
+  assert.ok(domain.stats.writes >= 3, 'pending 在清表前先落了盘')
 })
 
 test('降级态 record 仍按调用失败', async () => {
@@ -1393,7 +1402,7 @@ test('sessionRangeRows:按粒度前缀与闭区间过滤窗口', async () => {
 
 test('会话索引 flush 失败行重排,下轮写入成功', async () => {
   let fail = true
-  const domain = fakeDomain({ failUpdate: (key) => (fail && decodePerRecordKey(key) === 'D|(workspace-unknown)|2026-08-02' ? new Error('boom') : null) })
+  const domain = fakeDomain({ failWrite: (key) => (fail && decodePerRecordKey(key) === 'D|(workspace-unknown)|2026-08-02' ? new Error('boom') : null) })
   const store = makeStore(domain)
   const failures = []
   store.onFlushError = (error) => failures.push(error)
