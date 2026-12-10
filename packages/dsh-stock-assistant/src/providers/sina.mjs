@@ -13,13 +13,8 @@ const FLOW_BODY = /=\s*(\{[\s\S]*\})/
 // 板块成分股: 板块级接口只给汇总, 个股明细与市值要走成分股接口, node 参数就是板块 key
 const MEMBERS_URL = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData'
 const MEMBERS_PAGE_SIZE = 100, MEMBERS_PAGE_LIMIT = 1
-// 第二层要覆盖图上绝大部分面积, 否则大半张图只有板块底色没有个股。
-// 按成交额累计到这个比例为止, 固定个数会随行情漂移(有时 6 个就够, 有时 20 个都不够)
-const MEMBERS_COVERAGE = 0.6
-// 兜底上限: 板块再多也不至于把每分钟额度打爆
-const MEMBERS_SECTOR_LIMIT = 8
-// 图上占比低于这个数的板块不值得拉成分股: 它只有几个像素宽, 画出来也认不出
-const MEMBERS_MIN_SHARE = 0.004
+// 全部板块都要拉成分股: 只拉一部分的话, 没拉的那些在图上只剩一块纯色,
+// 既看不出结构也点不进下一层。并发拉全部只需几百毫秒, 省这点请求不值得
 // 成分股返回的 symbol 带交易所前缀: sh/sz 决定个股属于哪个市场
 const FLOW_MARKET_OF = symbol => String(symbol ?? '').startsWith('sh') ? 'XSHG' : 'XSHE'
 
@@ -34,30 +29,26 @@ const numericOrNull = value => {
 }
 // 成分股: 云图第二层要个股的市值与涨跌。一次拉全部板块的个股会把额度打爆,
 // 所以只取成交额靠前的若干板块 —— 它们在图上本来就占大部分面积
+// 板块动辄几十个, 逐个 await 会让整张图等到超时; 并发拉, 但限流免得打爆上游
+const MEMBERS_CONCURRENCY = 8
 async function membersOf(items, ctx) {
-  const ranked = [...items].sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0))
-  const totalAmount = ranked.reduce((sum, item) => sum + (item.amount ?? 0), 0)
-  let covered = 0
-  const top = []
-  for (const item of ranked) {
-    // 小板块在图上只有几个像素, 拉了也看不见, 白白占额度
-    if ((item.amount ?? 0) / totalAmount < MEMBERS_MIN_SHARE) break
-    top.push(item)
-    covered += item.amount ?? 0
-    if (covered / totalAmount >= MEMBERS_COVERAGE) break
-    if (top.length >= MEMBERS_SECTOR_LIMIT) break
-  }
   const groups = {}
-  for (const sector of top) {
-    try {
-      const detail = await sina.members({ sector: sector.code }, ctx)
-      groups[sector.code] = detail.items
-    } catch (e) {
-      // 单个板块拉不到不该毁掉整张图: 那一块只显示行业自身
-      if (ctx.signal?.aborted) throw e
-      groups[sector.code] = []
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < items.length) {
+      const sector = items[cursor]
+      cursor += 1
+      try {
+        const detail = await sina.members({ sector: sector.code }, ctx)
+        groups[sector.code] = detail.items
+      } catch (e) {
+        // 单个板块拉不到不该毁掉整张图: 那一块只显示行业自身
+        if (ctx.signal?.aborted) throw e
+        groups[sector.code] = []
+      }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(MEMBERS_CONCURRENCY, items.length) }, worker))
   return groups
 }
 // 报价前缀与币种随市场派生(单一事实源);美股代码在来源侧是小写
