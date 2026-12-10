@@ -1,13 +1,14 @@
 // 运行看板设置页(独立模块,不依赖也不 import client.js)。
 //
 // 为什么单独一份而不是塞进 client.js:
-//   client.js 是悬浮球/快速浮层/侧滑窗的单文件实现,正在被并行改写;
-//   设置页只需要"入口按钮 + 一个与侧滑窗同风格的右侧面板",边界干净,拆出来零冲突。
+//   client.js 是悬浮球/展开卡片的单文件实现,正在被并行改写;
+//   设置页只需要"入口按钮 + 一层模态卡片",边界干净,拆出来零冲突。
 //
 // 接入方式(由接线方一次性完成,本文件不改 client.js):
 //   1. 样式:`ensureSettingsStyle(document)` 或把 SETTINGS_CSS 并进主样式(都必须带 data-plugin 标记);
-//   2. 入口:在快速浮层底部渲染 `SettingsEntryButton({ onOpen })`;
-//   3. 面板:`SettingsPanel({ api, onClose })`,挂在 `.rd-overlay` 根内(继承 --rd-* 令牌);
+//   2. 入口:在展开卡片底栏渲染 `SettingsEntryButton({ onOpen })`;
+//   3. 面板:`SettingsPanel({ api, onClose })`,由 client.js 的 ModalShell 套在 `.rd-modal` 里
+//      (继承 --rd-* 令牌);Esc / 遮罩 / 焦点困住由 ModalShell 统一负责,本模块只管内容与关闭回调;
 //   4. 数据:`createSettingsApi({ base })`,`base` 缺省取当前 origin。
 //
 // 视觉:只用宿主 --dsw-alias-* 语义别名(L1 设置密度:14/22 正文、32 控件、radius-md 容器),
@@ -24,79 +25,76 @@ export const SETTINGS_TABS = Object.freeze([
 ])
 
 // 与宿主别名同值的局部令牌:值只引用别名,不写 fallback
-export const SETTINGS_CSS = `
-.rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}
-.rd-set *{box-sizing:border-box}
-/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态。
-   根节点必须自己占满浮层:内部面板是 fixed,fixed 子节点不参与父级尺寸,
-   否则 aside 高度塌成 0(Playwright 与读屏都把整块判成不可见) */
-.rd-set{position:absolute;inset:0;pointer-events:none}
-.rd-set__panel{position:absolute;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
-@keyframes rd-set-slide{from{transform:translateX(24px);opacity:0}}
-.rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}
-.rd-set__title{display:grid;gap:2px;min-width:0}
-.rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}
-.rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}
-.rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}
-.rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}
-.rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}
-.rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}
-.rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
-.rd-set__tab--on{color:var(--rd-text);border-bottom-color:var(--rd-accent);font-weight:600}
-.rd-set__card{background:var(--rd-card);border:.5px solid var(--rd-card-border);border-radius:var(--rd-radius-md);padding:10px 16px}
-.rd-set__card h3{margin:0 0 8px;font-size:14px;line-height:22px;font-weight:600}
-.rd-set__hint{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}
-.rd-set__hint--dim{color:var(--rd-text-dim)}
-.rd-set__row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;padding:8px 0;border-top:.5px solid var(--rd-border)}
-.rd-set__row:first-of-type{border-top:0}
-.rd-set__row-text{display:grid;gap:2px;min-width:0}
-.rd-set__row-label{font-size:14px;line-height:22px}
-.rd-set__row-desc{font-size:12px;line-height:18px;color:var(--rd-text-dim)}
-.rd-set__field{display:inline-flex;align-items:center;gap:8px;flex:none}
-.rd-set__input{width:72px;height:32px;padding:0 8px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:14px;text-align:right}
-.rd-set__input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
-.rd-set__unit{font-size:11px;line-height:16px;color:var(--rd-text-dim);white-space:nowrap}
-.rd-set__btn{height:32px;padding:0 12px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:transparent;color:var(--rd-text);font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}
-.rd-set__btn:hover:not(:disabled){background:var(--rd-hover)}
-.rd-set__btn--primary{background:var(--rd-accent);border-color:var(--rd-accent);color:var(--dsw-alias-bg-base)}
-.rd-set__btn--primary:hover:not(:disabled){background:var(--rd-accent-deep)}
-.rd-set__btn--danger{color:var(--rd-danger)}
-.rd-set__btn--danger:hover:not(:disabled){background:var(--rd-hover-danger)}
-.rd-set__btn:disabled{opacity:.5;cursor:not-allowed}
-.rd-set__list{display:grid;gap:2px}
-.rd-set__item{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;padding:6px 8px;border-radius:var(--rd-radius-sm)}
-.rd-set__item:hover{background:var(--rd-hover)}
-.rd-set__item--pick{cursor:pointer}
-.rd-set__item-main{display:grid;gap:2px;min-width:0}
-.rd-set__item-name{font-size:13px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rd-set__path{font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--rd-text-sub);word-break:break-all}
-.rd-set__badge{flex:none;display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:16px;color:var(--rd-text-sub);background:var(--rd-bg-muted)}
-.rd-set__badge--ok{color:var(--rd-ok);background:color-mix(in srgb,var(--rd-ok) 12%,transparent)}
-.rd-set__badge--warn{color:var(--rd-warn);background:color-mix(in srgb,var(--rd-warn) 12%,transparent)}
-.rd-set__badge--danger{color:var(--rd-danger);background:color-mix(in srgb,var(--rd-danger) 12%,transparent)}
-/* 多选行内的勾选用开关形态(track 胶囊 + thumb 圆点),原生 checkbox 保留但视觉隐藏 */
-.rd-set__switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer}
-.rd-set__switch input[type="checkbox"]{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);border:0}
-.rd-set__switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}
-.rd-set__switch__thumb{position:absolute;top:3px;left:3px;width:13px;height:13px;border-radius:50%;background:var(--dsw-alias-bg-base);transition:transform .15s ease}
-.rd-set__switch input[type="checkbox"]:checked + .rd-set__switch__track{background:var(--rd-accent)}
-.rd-set__switch input[type="checkbox"]:checked + .rd-set__switch__track > .rd-set__switch__thumb{transform:translateX(15px)}
-.rd-set__switch input[type="checkbox"]:focus-visible + .rd-set__switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
-.rd-set__switch input[type="checkbox"]:disabled + .rd-set__switch__track{opacity:.5}
-.rd-set__switch:hover .rd-set__switch__track{box-shadow:0 0 0 3px var(--rd-bg-muted)}
-.rd-set__empty{padding:16px 0;text-align:center;font-size:14px;line-height:22px;color:var(--rd-text-sub)}
-.rd-set__error{margin:0;font-size:13px;line-height:20px;color:var(--rd-text)}
-.rd-set__error::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--rd-danger);vertical-align:middle}
-.rd-set__notice{margin:0;font-size:13px;line-height:20px;color:var(--rd-warn)}
-.rd-set__entry{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:28px;padding:0 8px;border:0;border-top:.5px solid var(--rd-border);background:transparent;color:var(--rd-text-sub);font:inherit;font-size:12px;cursor:pointer}
-.rd-set__entry:hover{background:var(--rd-hover);color:var(--rd-text)}
-/* 入口挂在浮层底栏里时跟着底栏走:去掉自身顶边框与整行宽度,与另外三个按钮同高 */
-.rd-peek__foot .rd-set__entry{flex:none;width:auto;height:24px;padding:0 8px;border-top:0;border-radius:var(--rd-radius-sm);justify-content:center;margin-left:auto}
-.rd-peek__foot .rd-set__entry:hover{background:var(--rd-hover)}
-.rd-peek__foot .rd-set__entry[aria-expanded="true"]{background:var(--rd-bg-muted);color:var(--rd-text)}
-.rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 16px;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}
-.rd-set__health b{font-weight:600;color:var(--rd-text-sub)}
-`
+export const SETTINGS_CSS = [
+  ".rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}",
+  ".rd-set *{box-sizing:border-box}",
+  "/* 模态内容:外壳(遮罩 + 卡片 + 焦点困住)由 client.js 的 ModalShell 提供,",
+  "   这里只负责卡片内部的骨架——头部、分区页签与滚动主体 */",
+  ".rd-set{flex:1 1 auto;min-height:0}",
+  ".rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}",
+  ".rd-set__title{display:grid;gap:2px;min-width:0}",
+  ".rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}",
+  ".rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
+  ".rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}",
+  ".rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  ".rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}",
+  ".rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}",
+  ".rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}",
+  ".rd-set__tab--on{color:var(--rd-text);border-bottom-color:var(--rd-accent);font-weight:600}",
+  ".rd-set__card{background:var(--rd-card);border:.5px solid var(--rd-card-border);border-radius:var(--rd-radius-md);padding:10px 16px}",
+  ".rd-set__card h3{margin:0 0 8px;font-size:14px;line-height:22px;font-weight:600}",
+  ".rd-set__hint{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
+  ".rd-set__hint--dim{color:var(--rd-text-dim)}",
+  ".rd-set__row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;padding:8px 0;border-top:.5px solid var(--rd-border)}",
+  ".rd-set__row:first-of-type{border-top:0}",
+  ".rd-set__row-text{display:grid;gap:2px;min-width:0}",
+  ".rd-set__row-label{font-size:14px;line-height:22px}",
+  ".rd-set__row-desc{font-size:12px;line-height:18px;color:var(--rd-text-dim)}",
+  ".rd-set__field{display:inline-flex;align-items:center;gap:8px;flex:none}",
+  ".rd-set__input{width:72px;height:32px;padding:0 8px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:14px;text-align:right}",
+  ".rd-set__input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+  ".rd-set__unit{font-size:11px;line-height:16px;color:var(--rd-text-dim);white-space:nowrap}",
+  ".rd-set__btn{height:32px;padding:0 12px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:transparent;color:var(--rd-text);font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}",
+  ".rd-set__btn:hover:not(:disabled){background:var(--rd-hover)}",
+  ".rd-set__btn--primary{background:var(--rd-accent);border-color:var(--rd-accent);color:var(--dsw-alias-bg-base)}",
+  ".rd-set__btn--primary:hover:not(:disabled){background:var(--rd-accent-deep)}",
+  ".rd-set__btn--danger{color:var(--rd-danger)}",
+  ".rd-set__btn--danger:hover:not(:disabled){background:var(--rd-hover-danger)}",
+  ".rd-set__btn:disabled{opacity:.5;cursor:not-allowed}",
+  ".rd-set__list{display:grid;gap:2px}",
+  ".rd-set__item{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;padding:6px 8px;border-radius:var(--rd-radius-sm)}",
+  ".rd-set__item:hover{background:var(--rd-hover)}",
+  ".rd-set__item--pick{cursor:pointer}",
+  ".rd-set__item-main{display:grid;gap:2px;min-width:0}",
+  ".rd-set__item-name{font-size:13px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+  ".rd-set__path{font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--rd-text-sub);word-break:break-all}",
+  ".rd-set__badge{flex:none;display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:16px;color:var(--rd-text-sub);background:var(--rd-bg-muted)}",
+  ".rd-set__badge--ok{color:var(--rd-ok);background:color-mix(in srgb,var(--rd-ok) 12%,transparent)}",
+  ".rd-set__badge--warn{color:var(--rd-warn);background:color-mix(in srgb,var(--rd-warn) 12%,transparent)}",
+  ".rd-set__badge--danger{color:var(--rd-danger);background:color-mix(in srgb,var(--rd-danger) 12%,transparent)}",
+  "/* 多选行内的勾选用开关形态(track 胶囊 + thumb 圆点),原生 checkbox 保留但视觉隐藏 */",
+  ".rd-set__switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer}",
+  ".rd-set__switch input[type=\"checkbox\"]{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);border:0}",
+  ".rd-set__switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}",
+  ".rd-set__switch__thumb{position:absolute;top:3px;left:3px;width:13px;height:13px;border-radius:50%;background:var(--dsw-alias-bg-base);transition:transform .15s ease}",
+  ".rd-set__switch input[type=\"checkbox\"]:checked + .rd-set__switch__track{background:var(--rd-accent)}",
+  ".rd-set__switch input[type=\"checkbox\"]:checked + .rd-set__switch__track > .rd-set__switch__thumb{transform:translateX(15px)}",
+  ".rd-set__switch input[type=\"checkbox\"]:focus-visible + .rd-set__switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+  ".rd-set__switch input[type=\"checkbox\"]:disabled + .rd-set__switch__track{opacity:.5}",
+  ".rd-set__switch:hover .rd-set__switch__track{box-shadow:0 0 0 3px var(--rd-bg-muted)}",
+  ".rd-set__empty{padding:16px 0;text-align:center;font-size:14px;line-height:22px;color:var(--rd-text-sub)}",
+  ".rd-set__error{margin:0;font-size:13px;line-height:20px;color:var(--rd-text)}",
+  ".rd-set__error::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--rd-danger);vertical-align:middle}",
+  ".rd-set__notice{margin:0;font-size:13px;line-height:20px;color:var(--rd-warn)}",
+  ".rd-set__entry{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:28px;padding:0 8px;border:0;background:transparent;color:var(--rd-text-sub);font:inherit;font-size:12px;cursor:pointer}",
+  ".rd-set__entry:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  "/* 入口挂在展开卡片的底栏里:与另外三个按钮同高,模态打开时保持按下的视觉 */",
+  ".rd-float__foot .rd-set__entry{flex:none;width:auto;height:24px;padding:0 8px;border-radius:var(--rd-radius-sm);justify-content:center}",
+  ".rd-float__foot .rd-set__entry:hover{background:var(--rd-hover)}",
+  ".rd-float__foot .rd-set__entry[aria-expanded=\"true\"]{background:var(--rd-bg-muted);color:var(--rd-text)}",
+  ".rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 16px;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}",
+  ".rd-set__health b{font-weight:600;color:var(--rd-text-sub)}",
+].join(String.fromCharCode(10))
 
 // 样式注入:按 id 幂等复用,并始终补 data-plugin(宿主 rebuilt 时按标记整批清理)
 export function ensureSettingsStyle(documentLike) {
@@ -217,7 +215,8 @@ export function SettingsEntryButton({ h, React, onOpen, active = false } = {}) {
 }
 
 /**
- * 设置面板:与侧滑窗同风格(右侧贴边、无遮罩),不是模态。
+ * 设置面板的内容:由调用方的 ModalShell 套进遮罩与 dialog 卡片里,
+ * 因此这里既不带遮罩也不带 aria-modal(那一层由外壳承担)。
  * @param props - `{ h, React, api, onClose }`;api 缺省 createSettingsApi()
  */
 export function SettingsPanel({ h, React, api, onClose } = {}) {
@@ -465,22 +464,22 @@ export function SettingsPanel({ h, React, api, onClose } = {}) {
 
   const paneOf = { concurrency: concurrencyPane, runtimes: runtimesPane, data: dataPane }[tab]
 
-  return create('aside', { className: 'rd-set', role: 'dialog', 'aria-modal': 'false', 'aria-label': '运行看板设置' },
-    create('div', { className: 'rd-set__panel' },
-      create('div', { className: 'rd-set__head' },
-        create('div', { className: 'rd-set__title' },
-          create('h2', null, '设置'),
-          create('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
-        create('button', {
-          type: 'button',
-          className: 'rd-set__close',
-          'aria-label': '关闭设置',
-          onClick: () => { if (typeof onClose === 'function') onClose() },
-        }, '✕')),
-      create('div', { className: 'rd-set__body' },
-        tabBar,
-        loading ? create('p', { className: 'rd-set__hint' }, '加载中…') : null,
-        error === '' ? null : create('p', { className: 'rd-set__error', role: 'alert' }, error),
-        notice === '' ? null : create('p', { className: 'rd-set__notice', role: 'status' }, notice),
-        loading ? null : paneOf)))
+  return create('div', { className: 'rd-set', 'data-slot': 'run-dashboard-settings' },
+    create('div', { className: 'rd-set__head' },
+      create('div', { className: 'rd-set__title' },
+        create('h2', null, '设置'),
+        create('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
+      create('button', {
+        type: 'button',
+        className: 'rd-set__close',
+        'data-action': 'close-settings',
+        'aria-label': '关闭设置',
+        onClick: () => { if (typeof onClose === 'function') onClose() },
+      }, '✕')),
+    create('div', { className: 'rd-set__body' },
+      tabBar,
+      loading ? create('p', { className: 'rd-set__hint' }, '加载中…') : null,
+      error === '' ? null : create('p', { className: 'rd-set__error', role: 'alert', 'data-settings-error': '1' }, error),
+      notice === '' ? null : create('p', { className: 'rd-set__notice', role: 'status', 'data-settings-notice': '1' }, notice),
+      loading ? null : paneOf))
 }

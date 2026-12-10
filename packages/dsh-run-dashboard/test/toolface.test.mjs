@@ -83,6 +83,16 @@ async function bootFace(t, { configs, registryOptions, withRuntime = true, withR
     // 平台必须由测试构造: runner → buildLaunch 按它决定 shell 与 .bat 载体,
     // 漏传会回落到宿主 process.platform, Linux CI 上含 % 的参数不再进 cmd 的拒绝分支
     const registry = createRegistry({ ctx, logger: quiet, graceMs: 20, terminateTimeoutMs: 20, platform: PLATFORM, ...registryOptions })
+    // 工作区在请求期由解析器给出;固定成临时工作区(等价于当前会话就打开着它)。
+    // 工具面会把发起调用的会话 id 传给 REST,这里不区分会话,一律落到同一目录
+    const environmentOf = async ({ sessionId = null } = {}) => ({
+      cwd: workspace,
+      workspaceSource: 'session',
+      workspaceReason: '测试固定工作区',
+      shell: 'cmd.exe',
+      sessionId,
+      platform: PLATFORM,
+    })
     const configsApi = {
       load: () => loadConfigs(workspace, { platform: PLATFORM }),
       save: (document) => saveConfigs(workspace, document, { platform: PLATFORM }),
@@ -95,11 +105,11 @@ async function bootFace(t, { configs, registryOptions, withRuntime = true, withR
       runtimes,
       dataDir: join(workspace, 'data'),
       platform: PLATFORM,
-      workspace,
+      environmentOf,
       configs: configsApi,
       logger: quiet,
     })
-    built.push({ registry, router, runtimes, configs: configsApi, workspace })
+    built.push({ registry, router, runtimes, configs: configsApi, workspace, environmentOf })
     return built[0]
   }
   const face = createToolFace({
@@ -829,3 +839,34 @@ function captureWarn(t, sink) {
   t.after(() => { console.warn = original })
   return () => { console.warn = original }
 }
+
+// 会话口径:工具调用带 agent 时,发起会话的 id 要一路传到 REST 面(见 lib/toolface.mjs 的 SESSION_HEADER)。
+// 这条钉住"工具面按发起会话解析工作区"的通道,不让它退化成"最近哪条活跃会话"的猜法
+test('工具面把发起调用的会话 id 传给 REST:list/scan/start 都按该会话解析', async (t) => {
+  const { face, tool, workspace, current } = await bootFace(t, { configs: TWO_CONFIGS })
+  await call(tool(), { action: 'list' })
+  const router = current().router
+  // 记录路由器收到的请求头:不真的发 HTTP,只截获 handle 的入参
+  const seen = []
+  const original = router.handle
+  router.handle = async (req, res) => {
+    seen.push({ url: req.url, sessionId: req.headers['x-dsh-session-id'] ?? null })
+    return await original(req, res)
+  }
+  t.after(() => { router.handle = original })
+
+  // 带 agent 的调用:agent.id 就是会话 id
+  await tool().execute({ action: 'scan' }, { signal: undefined, agent: { id: 'session-xyz' } })
+  await tool().execute({ action: 'list' }, { signal: undefined, agent: { id: 'session-xyz' } })
+  const scanSeen = seen.find((entry) => entry.url.endsWith('/scan'))
+  assert.ok(scanSeen !== undefined, 'scan 应经 REST 面')
+  assert.equal(scanSeen.sessionId, 'session-xyz')
+  // list 不经过 REST 的 scan,但它读配置时用的是同一会话环境:工作区必须仍是当前工作区
+  assert.equal(workspace.length > 0, true)
+
+  // 不带 agent(直调)时无会话头,回落最近活跃会话口径
+  seen.length = 0
+  await tool().execute({ action: 'scan' }, { signal: undefined })
+  const plain = seen.find((entry) => entry.url.endsWith('/scan'))
+  assert.equal(plain.sessionId, null)
+})

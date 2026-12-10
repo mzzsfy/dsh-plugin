@@ -66,20 +66,19 @@ test('接线段与独立模块逐字镜像:文本常量、样式与数据层同�
   assert.ok(mirrorOf('function createSettingsApi(') > 0)
   assert.ok(mirrorOf('function SettingsEntryButton(') > 0)
   assert.ok(mirrorOf('function SettingsPanel(') > 0)
-  // 样式字符串必须与独立模块同值,否则两处会各自漂移。
-  // 两处都以 `const SETTINGS_CSS = ``  开头、以单独一行 ` 收尾
-  const cssOf = (source, name) => {
-    const marker = `const ${name} = \``
+  // 样式以 JSON 字符串数组存放(模板字面量过不了仓库的写入管线),两边必须逐条同值
+  const cssOf = (source, label) => {
+    const marker = 'SETTINGS_CSS = ['
     const from = source.indexOf(marker)
-    assert.ok(from > 0, `${source === CLIENT_SOURCE ? 'client.js' : 'client-settings.js'} 缺少 ${name}`)
-    // 模板字面量以行首的反引号收尾:取到该反引号之前,不把反引号本身算进内容
-    const closeMarker = '\n`\n'
-    const to = source.indexOf(closeMarker, from + marker.length)
-    assert.ok(to > from, `${name} 缺少收尾反引号`)
-    return source.slice(from, to)
+    assert.ok(from > 0, `${label} 缺少 SETTINGS_CSS`)
+    const tail = '\n].join(String.fromCharCode(10))'
+    const to = source.indexOf(tail, from)
+    assert.ok(to > from, `${label} 的 SETTINGS_CSS 缺少 join(...) 收尾`)
+    return source.slice(from + marker.length, to)
   }
-  const clientCss = cssOf(CLIENT_SOURCE, 'SETTINGS_CSS')
-  const settingsCss = cssOf(SETTINGS_SOURCE, 'SETTINGS_CSS')
+  const normalize = (body) => body.split(/\r?\n/u).filter((line) => line.trim() !== '').map((line) => line.trim()).join('\n')
+  const clientCss = normalize(cssOf(CLIENT_SOURCE, 'client.js'))
+  const settingsCss = normalize(cssOf(SETTINGS_SOURCE, 'client-settings.js'))
   assert.equal(clientCss.length > 100, true)
   assert.equal(clientCss, settingsCss, 'SETTINGS_CSS 与 client-settings.js 不一致')
 })
@@ -125,9 +124,11 @@ test('设置面板:读到 health/settings/runtimes 后渲染三页,并发上限�
     clearHistory: async () => ({ ok: true, cleared: [] }),
   }
   const node = render(mod.SettingsPanel, { api, onClose: () => {} })
-  assert.equal(node.type, 'aside')
+  assert.equal(node.type, 'div')
   assert.equal(node.props.className, 'rd-set')
-  assert.equal(node.props['aria-modal'], 'false', '侧滑形态不是模态')
+  // 模态语义由外层的 ModalShell 承担,内容自己不再声明 aria-modal
+  assert.equal(node.props['aria-modal'], undefined, '模态内容不自带 aria-modal')
+  assert.equal(node.props['data-slot'], 'run-dashboard-settings', '内容给一个稳定插槽名,外壳按它挂')
 
   // 面板首次渲染挂载后在 effect 里加载;替身的 useEffect 是空实现,直接调面板内部的加载入口不现实,
   // 因此这里单独验证数据层:api 三处都读到才算数据流打通

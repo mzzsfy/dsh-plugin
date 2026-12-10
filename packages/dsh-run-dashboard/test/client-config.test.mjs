@@ -417,33 +417,40 @@ test('面板组件体:五种视图轮换渲染都不抛错,且有稳定的定位
 })
 
 test('面板结构守卫:标题 / 关闭按钮 / 视图分发 / 扫描与表单的入口都在同一个壳里', () => {
-  const start = source.indexOf('function ConfigPanel(')
-  const body = source.slice(start, source.indexOf('// 配置树:按分组折叠渲染', start))
-  assert.match(body, /'data-panel': 'configs'/, '面板根必须带稳定定位属性')
-  assert.match(body, /'data-action': 'panel-close'/)
-  // 渲染出口按 view 分发到三种主体,三条分支都要在
-  const outlet = source.slice(source.indexOf('panel.open\n          ? h(ConfigPanel'), source.indexOf("h('div', { className: 'rd-drawers'"))
+  const start = source.indexOf('function ModalShell(')
+  const body = source.slice(start, source.indexOf('// 一次性提示', start))
+  assert.match(body, /\[PANEL_MARK\.field\]: PANEL_MARK\.name/, '模态卡片必须带稳定定位属性')
+  assert.match(body, /'data-action': PANEL_MARK\.close/)
+  assert.match(body, /role: 'dialog'/, '卡片承担 dialog 角色')
+  assert.match(body, /'aria-modal': 'true'/, '配置面板是模态')
+  assert.match(source, /PANEL_MARK = Object\.freeze\(\{ field: 'data-panel', name: 'configs'/, '定位属性值只有一个事实源')
+  // 渲染出口:同一个模态外壳里按 view 分发三种主体,三条分支都要在
+  const outlet = source.slice(source.indexOf('modalScope === \'configs\' || modalScope === \'scan\''), source.indexOf('return h(\'div\', { className: \'rd-overlay\''))
   assert.match(outlet, /panel\.view === 'scan'/)
   assert.match(outlet, /panel\.view === 'form'/)
   assert.match(outlet, /h\(ConfigTree, \{/)
+  assert.match(outlet, /h\(DeleteConfirm, \{/, '删除确认与主体同层,覆盖在卡片里')
 })
 
 test('扫描面板结构守卫:勾选开关走 rd-switch,toggle 只改勾选,已存在不可勾', () => {
   const start = source.indexOf('function ScanPanel(')
-  const body = source.slice(start, start + 4000)
-  assert.match(body, /'data-field': 'scan-check'/)
+  const body = source.slice(start, start + 5000)
+  assert.match(body, /'data-field': SCAN_MARK\.check/)
   assert.match(body, /disabled: !isSelectable\(item\)/)
-  assert.match(body, /'data-action': 'scan-save'/)
-  assert.match(body, /'data-action': 'scan-again'/, '关闭面板后可重新扫描')
+  assert.match(body, /'data-action': SCAN_MARK\.save/)
+  assert.match(body, /'data-action': SCAN_MARK\.again/, '关闭面板后可重新扫描')
   assert.match(body, /rd-switch__track/)
   assert.match(body, /rd-switch__thumb/)
+  // 已存在的条目标"已存在"并置灰:判定只有 isSelectable 一个来源
+  assert.match(body, /item\.exists === true \? h\('span', \{ className: 'rd-scan__tag' \}, '已存在'\)/)
+  assert.match(source, /const isSelectable = \(suggestion\) => suggestion\?\.exists !== true/)
 })
 
 test('删除确认结构守卫:二次确认按钮保持实心底', () => {
   const start = source.indexOf('function DeleteConfirm(')
-  const body = source.slice(start, start + 1200)
-  assert.match(body, /'data-action': 'delete-confirm'/)
-  assert.match(body, /'data-action': 'delete-cancel'/)
+  const body = source.slice(start, start + 1400)
+  assert.match(body, /'data-action': CONFIRM_MARK\.confirm/)
+  assert.match(body, /'data-action': CONFIRM_MARK\.cancel/)
   assert.match(body, /DELETE_CONFIRM_TEXT/)
   const cssStart = source.indexOf('.rd-btn--confirm{')
   assert.ok(cssStart > 0, '确认态必须有专用样式')
@@ -458,37 +465,41 @@ test('表单结构守卫:必填字段的 data-field 齐全,可被自动化逐格
   for (const field of fields) {
     assert.match(source, new RegExp(`field: '${field}'|'data-field': ['\`]?${field}`, 'u'), `表单缺少 ${field} 的定位属性`)
   }
-  // 键值对与启动前任务是逐个下标的,下标模板在 PairEditor / BeforeRunEditor 里
-  assert.match(source, /field: `\$\{field\}-key-\$\{index\}`|\$\{field\}-key-\$\{index\}/)
-  assert.match(source, /'data-action': 'form-save'/)
-  assert.match(source, /'data-action': `\$\{prefix\}-mode-\$\{mode\}`/, '两种命令形态各一个切换按钮')
+  // 键值对与启动前任务是逐个下标的:下标用字符串拼接,便于测试直接断言
+  assert.match(source, /'data-field': field \+ '-key-' \+ index/)
+  assert.match(source, /'data-field': field \+ '-value-' \+ index/)
+  assert.match(source, /'data-action': FORM_MARK\.save/)
+  assert.match(source, /'data-action': prefix \+ '-mode-' \+ mode/, '两种命令形态各一个切换按钮')
   assert.match(source, /seg\('command', '命令 \+ 参数'\)/)
   assert.match(source, /seg\('shell', '整行命令'\)/)
-  assert.match(source, /'data-action': 'before-add'/, '启动前任务要有添加入口')
-  assert.match(source, /field: `before-continue-\$\{index\}`/, '每个任务有"失败也继续"开关')
+  assert.match(source, /'data-action': FORM_MARK\.beforeAdd/, '启动前任务要有添加入口')
+  assert.match(source, /field: 'before-continue-' \+ index/, '每个任务有"失败也继续"开关')
 })
 
 test('配置树结构守卫:分组头部可折叠,每条有编辑 / 复制 / 删除三个操作', () => {
   const start = source.indexOf('function ConfigTree(')
-  const body = source.slice(start, start + 4000)
-  assert.match(body, /'data-group-toggle'/)
+  const body = source.slice(start, start + 5000)
+  assert.match(body, /\[TREE_MARK\.groupToggle\]: group\.group/)
   assert.match(body, /aria-expanded/)
-  assert.match(body, /'data-action': 'edit-config'/)
-  assert.match(body, /'data-action': 'duplicate-config'/)
-  assert.match(body, /'data-action': 'delete-config'/)
-  assert.match(body, /'data-action': 'new-config'/)
+  assert.match(body, /'data-action': TREE_MARK\.edit/)
+  assert.match(body, /'data-action': TREE_MARK\.duplicate/)
+  assert.match(body, /'data-action': TREE_MARK\.delete/)
+  assert.match(body, /'data-action': TREE_MARK\.create/)
   assert.match(body, /commandSummaryOf\(entry\.run\)/)
 })
 
-test('浮层与面板接线:新建、扫描、配置三个入口都在 QuickPeek 上', () => {
-  const start = source.indexOf('function QuickPeek(')
-  const body = source.slice(start, source.indexOf('// ---- 配置面板:配置树', start))
+test('浮层与面板接线:新建、扫描、配置三个入口都在展开态的底栏上', () => {
+  const start = source.indexOf('function FloatFoot(')
+  const body = source.slice(start, source.indexOf('// ---- 配置模态的内容', start))
   assert.match(body, /onClick: onCreate/)
   assert.match(body, /onClick: onScan/)
   assert.match(body, /onClick: onConfigs/)
   // 渲染出口把三者接到面板动作上,而不是旧的"尚未实现"提示
   assert.doesNotMatch(source, /新建配置尚未实现/)
   assert.match(source, /onCreate: \(\) => \{ void openPanel\(\)\.then\(\(\) => openCreate\(\)\) \}/)
+  // 底栏只在展开态出现,球形态下不占位
+  assert.match(source, /h\(FloatFoot, \{/, '底栏挂在展开卡片里')
+  assert.match(source, /view === 'log' && openRun !== null/, '两种视图都在同一个卡片内')
 })
 
 test('面板样式:只用 --rd-* 与宿主槽位,含开关轨道与 thumb 尺寸契约', () => {
@@ -497,15 +508,18 @@ test('面板样式:只用 --rd-* 与宿主槽位,含开关轨道与 thumb 尺寸
   const css = source.slice(cssStart, cssEnd)
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, '规则内禁止裸 hex')
   assert.doesNotMatch(css, /var\([^)]*,[^)]*\)/, 'var() 内禁止字面 fallback')
-  assert.match(css, /--rd-accent:var\(--dsw-alias-brand-primary\)/)
-  assert.match(css, /--rd-accent-wash:color-mix\(in srgb, var\(--dsw-alias-brand-primary\) 12%, transparent\)/)
+  // 面板与控制控件共用一个 token 层,令牌定义在浮层根上,模态内容继承它
+  assert.match(source, /\.rd-overlay\{[^}]*--rd-accent:var\(--dsw-alias-brand-primary\)/u, '令牌必须落在浮层根上')
+  assert.match(source, /--rd-accent-wash:color-mix\(in srgb,var\(--dsw-alias-brand-primary\) 12%,transparent\)/u)
 })
 
 test('面板控件复用包内既有类:按钮 rd-btn、开关 rd-switch、输入 rd-input', () => {
   const panelStart = source.indexOf('function Switch(')
-  const panelEnd = source.indexOf('// 搜索高亮:把命中的行切成 mark 片段')
+  const panelEnd = source.indexOf('// 模态外壳:遮罩 + role=dialog', panelStart)
   const body = source.slice(panelStart, panelEnd)
-  // 面板的每个可交互元素必须是包内既有类(btn/switch/field/input/tree/panel)或其后缀元素(__xxx)
+  assert.ok(body.length > 4000, '切片太短,说明还没找到重建出来的面板组件')
+  // 面板的每个可交互元素必须是包内既有类(btn/switch/field/input/tree/panel/scan/task/confirm/seg/pairs/form)
+  // 或其后缀元素(__xxx / --xxx)
   const classes = [...body.matchAll(/className: '([^'`]+)'/g)].map((match) => match[1].split(' ')[0])
   assert.ok(classes.length > 20, '面板里应当有成规模的控件类,取样太少说明切片错了')
   for (const name of classes) {

@@ -1,7 +1,7 @@
-// M4 悬浮球三态 UI 的纯逻辑单测:从 client.js 的 LOGIC 标记段求值,不起 DOM、不装 React。
-// 覆盖:状态汇总与计数、时长格式化、排序;视口夹取、贴边吸附、球心落点、浮层锚定、
-// 拖动位移判定;localStorage 归一化坐标的双向换算与坏数据容忍;侧滑窗宽度夹取;日志渲染。
-// 另外两条守卫:client.js 顶层只在 IIFE 书挡内声明,拖动/单击必须靠 movedRef 区分(单手势循环)。
+// M4 悬浮球 + M6 单容器展开态的纯逻辑单测:从 client.js 的 LOGIC 标记段求值,不起 DOM、不装 React。
+// 覆盖:状态汇总与计数、时长格式化、排序;视口夹取、贴边吸附、球心落点、展开卡片落点、
+// 拖动位移判定;localStorage 归一化坐标的双向换算与坏数据容忍;日志渲染。
+// 另外几条守卫:client.js 顶层只在 IIFE 书挡内声明,拖动/单击必须靠 movedRef 区分(单手势循环)。
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,15 +15,15 @@ const source = readFileSync(CLIENT, 'utf8')
 // 求值 client.js 的纯逻辑段。段内是字面量 + 函数声明,不含 IIFE,直接用 Function 构造:
 // 末尾显式列出要导出的名字,新增纯函数必须同步登记,漏登记即拿不到引用
 const EXPORTS = [
-  'FLOAT_MARGIN', 'FLOAT_EDGE_SNAP', 'FLOAT_DRAG_THRESHOLD', 'PEEK_GAP',
-  'DRAWER_DEFAULT_WIDTH', 'DRAWER_MAX_RATIO', 'DRAWER_MIN_WIDTH', 'LOG_LINES_LIMIT',
-  'ALIVE_STATES',
+  'FLOAT_MARGIN', 'FLOAT_EDGE_SNAP', 'FLOAT_DRAG_THRESHOLD', 'FLOAT_WIDTH', 'FLOAT_HEIGHT', 'FLOAT_GAP',
+  'RUN_ORDER_LIMIT', 'LOG_LINES_LIMIT', 'LOG_FONT_STEPS', 'LOG_FONT_DEFAULT',
+  'ALIVE_STATES', 'FLOAT_MODES', 'VIEWS',
   'toneOf', 'ballSummary', 'formatDuration', 'durationOfRun', 'orderRuns',
   'visualScaleOf', 'viewportOf', 'clampFloatPlacement', 'snapToEdges', 'ballPlacement', 'ballOf',
-  'anchorPlacement', 'isDragMoved',
+  'expandPlacement', 'isDragMoved',
   'EDGE_RATIO', 'quadrantOf', 'anchoredAxis', 'edgeBand',
   'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement', 'snapToEdgesOnly',
-  'clampDrawerWidth', 'renderLog',
+  'normalizeFloatPref', 'floatModeOf', 'viewOf', 'resolveOpenRun', 'stepFontSize', 'renderLog',
 ]
 
 function loadLogic() {
@@ -223,27 +223,35 @@ test('ballOf:落点换算成(球心, 球顶)', () => {
   assert.equal(L.ballOf(null), null)
 })
 
-// ---- 浮层锚定 ----
+// ---- 展开卡片落点:同一个浮动根换形状,卡片右缘与球对齐 ----
 
-test('anchorPlacement:球在右半屏时浮层放左侧', () => {
-  const placed = L.anchorPlacement({ ball: { x: 1200, y: 300 }, width: 304, viewport: VIEWPORT, peek: 288 })
-  assert.equal(placed.x, 1200 - 304 - L.PEEK_GAP)
-  assert.equal(placed.y, 300)
+test('expandPlacement:卡片右缘与球右缘对齐,竖直方向让出间距', () => {
+  const ball = { x: 1200, y: 200, width: 44, height: 44 }
+  assert.equal(L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT }).x, ball.x + ball.width - L.FLOAT_WIDTH)
+  assert.equal(L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT }).y, ball.y + L.FLOAT_GAP)
 })
 
-test('anchorPlacement:球在左半屏时浮层放右侧', () => {
-  const placed = L.anchorPlacement({ ball: { x: 100, y: 300 }, width: 304, viewport: VIEWPORT, peek: 288 })
-  assert.equal(placed.x, 100 + L.PEEK_GAP)
+test('expandPlacement:球贴左上时卡片被夹进边距,不越出视口', () => {
+  const ball = { x: 0, y: 0, width: 44, height: 44 }
+  const placed = L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport: VIEWPORT })
+  assert.equal(placed.x, L.FLOAT_MARGIN)
+  assert.ok(placed.y >= L.FLOAT_MARGIN)
+  assert.ok(placed.x + L.FLOAT_WIDTH <= VIEWPORT.width - L.FLOAT_MARGIN)
 })
 
-test('anchorPlacement:浮层高过球底时向上收回视口', () => {
-  const placed = L.anchorPlacement({ ball: { x: 100, y: 700 }, width: 304, viewport: VIEWPORT, peek: 288 })
-  assert.equal(placed.y, 800 - 288 - L.FLOAT_MARGIN)
+test('expandPlacement:球在底部时卡片向上收回视口内', () => {
+  const viewport = { width: 1280, height: 800 }
+  const ball = { x: 1000, y: 748, width: 44, height: 44 }
+  const placed = L.expandPlacement({ ball, width: L.FLOAT_WIDTH, height: L.FLOAT_HEIGHT, viewport })
+  assert.ok(placed.y >= L.FLOAT_MARGIN)
+  assert.ok(placed.y + L.FLOAT_HEIGHT <= viewport.height - L.FLOAT_MARGIN)
+  assert.ok(placed.x >= L.FLOAT_MARGIN && placed.x + L.FLOAT_WIDTH <= viewport.width - L.FLOAT_MARGIN)
 })
 
-test('anchorPlacement:贴右侧的球把浮层夹进左边距', () => {
-  const placed = L.anchorPlacement({ ball: { x: 1270, y: 300 }, width: 304, viewport: VIEWPORT, peek: 288 })
-  assert.ok(placed.x >= L.FLOAT_MARGIN && placed.x + 304 <= VIEWPORT.width - L.FLOAT_MARGIN)
+test('expandPlacement:缺输入返回 null,不猜落点', () => {
+  assert.equal(L.expandPlacement({ ball: null, width: 360, height: 480, viewport: VIEWPORT }), null)
+  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0, width: 44, height: 44 }, width: 360, height: 480, viewport: null }), null)
+  assert.equal(L.expandPlacement({ ball: { x: 0, y: 0, width: 44, height: 44 }, width: 0, height: 480, viewport: VIEWPORT }), null)
 })
 
 // ---- 拖动判定 ----
@@ -262,7 +270,45 @@ test('isDragMoved:缺坐标视为未拖动', () => {
   assert.equal(L.isDragMoved({ x: 0, y: 0 }, undefined), false)
 })
 
-// ---- 归一化坐标 ----
+// ---- 偏好容错:形态 + 日志子视图看的实例 + 工具条偏好 ----
+
+test('normalizeFloatPref:坏数据一律给默认值,顺序只留一条', () => {
+  assert.deepEqual(L.normalizeFloatPref(null), { order: [], autoScroll: true, fontSize: L.LOG_FONT_DEFAULT, float: null })
+  assert.deepEqual(L.normalizeFloatPref({ order: ['a#1', 'b#1'] }).order, ['a#1'], '展开态一次只看一条日志,顺序只留第一项')
+  assert.deepEqual(L.normalizeFloatPref({ order: ['a#1', 'b#1'] }).order.length, L.RUN_ORDER_LIMIT)
+  assert.equal(L.normalizeFloatPref({ autoScroll: false }).autoScroll, false)
+  assert.equal(L.normalizeFloatPref({ fontSize: 99 }).fontSize, L.LOG_FONT_STEPS.length - 1, '字号越界夹到最大档')
+  assert.equal(L.normalizeFloatPref({ fontSize: -3 }).fontSize, L.LOG_FONT_DEFAULT, '坏字号回默认档,不越界')
+})
+
+test('floatModeOf:只有明确的球形态回到球,历史形态一律展开', () => {
+  assert.equal(L.floatModeOf(null), 'ball')
+  assert.equal(L.floatModeOf({ mode: 'ball' }), 'ball')
+  assert.equal(L.floatModeOf({ mode: 'expanded' }), 'expanded')
+  assert.equal(L.floatModeOf({ mode: 'drawer' }), 'expanded', '历史的并排形态按展开态还原')
+  assert.equal(L.floatModeOf({ mode: 'peek' }), 'expanded')
+  assert.deepEqual([...L.FLOAT_MODES], ['ball', 'expanded'])
+})
+
+test('viewOf:有实例就进日志视图,没有就停在服务列表', () => {
+  assert.equal(L.viewOf(null), 'runs')
+  assert.equal(L.viewOf('a#1'), 'log')
+  assert.deepEqual([...L.VIEWS], ['runs', 'log'])
+})
+
+test('resolveOpenRun:实例还在就照旧,被重启代换则换到同配置最新一代', () => {
+  const runs = [
+    makeRun({ id: 'a#2', configId: 'a', createdAt: 3000 }),
+    makeRun({ id: 'a#1', configId: 'a', state: 'stopped', createdAt: 1000 }),
+    makeRun({ id: 'b#1', configId: 'b' }),
+  ]
+  assert.deepEqual(L.resolveOpenRun('b#1', 'expanded', runs), { view: 'log', runId: 'b#1' })
+  assert.deepEqual(L.resolveOpenRun('a#1', 'expanded', runs), { view: 'log', runId: 'a#1' }, '记着的那条还在就不能换')
+  assert.deepEqual(L.resolveOpenRun('a#9', 'expanded', runs), { view: 'log', runId: 'a#2' }, '被代换时跟到同配置最新一代')
+  assert.deepEqual(L.resolveOpenRun('a#9', 'ball', runs), { view: 'runs', runId: null }, '球形态不看日志')
+  assert.deepEqual(L.resolveOpenRun(null, 'expanded', runs), { view: 'runs', runId: null })
+  assert.deepEqual(L.resolveOpenRun('x#9', 'expanded', runs), { view: 'runs', runId: null }, '同配置一条都没有就回列表')
+})
 
 test('normalize/denormalize:往返误差不超过 1px', () => {
   const width = 44, height = 44
@@ -379,31 +425,14 @@ test('anchoredAxis:按落定事实决定贴哪条边,没有事实就不贴', () 
   assert.equal(L.anchoredAxis(0.5, 1280, 44), null)
 })
 
-// ---- 侧滑窗宽度 ----
+// ---- 字号档 ----
 
-test('clampDrawerWidth:默认 540,上限 90% 视口,下限 360', () => {
-  assert.equal(L.clampDrawerWidth(540, VIEWPORT), 540)
-  assert.equal(L.clampDrawerWidth(L.DRAWER_DEFAULT_WIDTH, VIEWPORT), L.DRAWER_DEFAULT_WIDTH)
-  assert.equal(L.clampDrawerWidth(5000, VIEWPORT), Math.floor(VIEWPORT.width * L.DRAWER_MAX_RATIO))
-  assert.equal(L.clampDrawerWidth(10, VIEWPORT), L.DRAWER_MIN_WIDTH)
-  assert.equal(L.clampDrawerWidth(Number.NaN, VIEWPORT), L.DRAWER_DEFAULT_WIDTH)
-  assert.equal(L.clampDrawerWidth(540, null), 540)
-})
-
-test('clampDrawerWidth:窄视口以 90% 上限为准,不再被最小宽度顶破', () => {
-  // 视口 320:上界 288 < 最小宽度 360,结果必须 <= 288
-  assert.equal(L.clampDrawerWidth(540, { width: 320, height: 600 }), 288)
-})
-
-test('clampDrawerWidth:上限取整方向向下,任何视口宽度下都不越过 90%', () => {
-  // D03 实测:375 视口下曾给出 338(90.13%),超出视口 0.5px。上限必须是整像素的向下取整
-  for (const width of [320, 360, 375, 414, 720, 1280]) {
-    const max = L.clampDrawerWidth(99999, { width, height: 800 })
-    assert.ok(max * 100 <= width * 90, `视口 ${width} 下上限 ${max} 越过 90%`)
-    assert.equal(max, Math.floor(width * L.DRAWER_MAX_RATIO))
-  }
-  // 实测值:375 视口下窗宽 337(89.87%),视口内的其余空间足够拖动与触摸
-  assert.equal(L.clampDrawerWidth(99999, { width: 375, height: 667 }), 337)
+test('stepFontSize:按档位走,两端停住不绕回', () => {
+  assert.equal(L.stepFontSize(L.LOG_FONT_DEFAULT, 1), L.LOG_FONT_DEFAULT + 1)
+  assert.equal(L.stepFontSize(L.LOG_FONT_DEFAULT, -1), L.LOG_FONT_DEFAULT - 1)
+  assert.equal(L.stepFontSize(L.LOG_FONT_STEPS.length - 1, 1), L.LOG_FONT_STEPS.length - 1, '最大档再点不动')
+  assert.equal(L.stepFontSize(0, -1), 0, '最小档再点不动')
+  assert.equal(L.stepFontSize(99, 0), L.LOG_FONT_STEPS.length - 1, '越界值先归位')
 })
 
 // ---- 日志渲染 ----
@@ -442,55 +471,61 @@ test('client.js 单击与拖动靠 movedRef 区分,拖动阈值走 isDragMoved',
   assert.match(source, /FLOAT_DRAG_THRESHOLD = 3/, '阈值常量必须落在 3px')
 })
 
-test('client.js 三种形态的落点分别走 clampFloatPlacement / ballPlacement / anchorPlacement', () => {
-  assert.match(source, /clampFloatPlacement\(\{ x: anchored\.x/, '球位必须夹取')
-  assert.match(source, /anchoredAxis\(saved\.x/, '视口变化后按归一化象限贴回边')
-  assert.match(source, /anchorPlacement\(\{ ball: ballCenter/, '浮层必须锚定在球旁')
+test('client.js 落点管线:球位夹取后展开卡片按球落点排,展开不复用球的拖动把手', () => {
+  assert.match(source, /const cardAt = ballBox === null \|\| viewport === null \? null : expandPlacement\(\{ ball: ballBox/, '展开态落点必须由球的落点派生')
+  assert.match(source, /clampFloatPlacement\(\{ x: ballAt\.x, y: ballAt\.y, width: ballSize\.width, height: ballSize\.height, viewport \}\)/u, '球形态落点必须夹取')
   assert.match(source, /normalizePlacement\(\{ \.\.\.placed/, '落点必须归一化后持久化')
   assert.match(source, /localStorage\.setItem\(PLACEMENT_KEY/, '位置必须写入 localStorage')
   assert.match(source, /PLACEMENT_KEY = 'rd-float-placement'/, '键名必须带插件前缀')
 })
 
-test('client.js 侧滑窗宽度由 clampDrawerWidth 收口,不遮罩', () => {
-  // M5 起宽度由并排布局下发:布局前逐窗夹取(clampDrawerWidth),布局后再收一次(clampDrawerWidth + count)
-  assert.match(source, /width: clampDrawerWidth\(widths\[run\.id\], viewport, \{ avoid, count: visibleRuns\.length \}\)/, '宽度必须经统一夹取')
-  assert.doesNotMatch(source, /\.rd-mask|backdrop-filter/, '侧滑窗不得引入遮罩层')
+test('client.js 单容器:整个浮层只有球与展开卡片两个形状,没有并排窗', () => {
+  // Given 一个浮动根两种形状/XOR 渲染
+  assert.match(source, /const floating = mode === FLOAT_MODES\[0\]/, '形态分流只有球与展开两支')
+  assert.match(source, /className: 'rd-float rd-float--card'/, '展开态是同一个浮动根的卡片形状')
+  assert.match(source, /className: 'rd-float rd-float--ball rd-float--' \+ tone/, '球形态复用同一个浮动根类名')
+  // Then 旧三窗实现的类名与函数全部消失,不留兼容层
+  assert.doesNotMatch(source, /rd-drawers?\b/, '侧滑窗类名必须彻底移除')
+  assert.doesNotMatch(source, /class name: 'rd-peek'|'rd-peek'/, '快速浮层类名必须彻底移除')
+  assert.doesNotMatch(source, /function QuickPeek\(|function LogDrawer\(|function ConfigPanel\(/, '旧组件必须删除')
+  assert.doesNotMatch(source, /layoutDrawers|openDrawerWindows|closeDrawerWindows|drawerFocusStack|clampDrawerWidth/, '旧布局函数必须删除')
   // overlay 根在地面层,规则里必须显式关掉指针事件;规则体到第一个换行(单行规则)为止
   const overlayStart = source.indexOf('.rd-overlay{')
   const overlayRule = source.slice(overlayStart, source.indexOf('\n', overlayStart))
   assert.ok(overlayRule.includes('--rd-accent'), 'overlay 根规则必须自带包局部 token')
   assert.ok(overlayRule.includes('pointer-events:none'), 'overlay 根必须 click-through')
   // 元素自身必须重新打开指针事件,否则 overlay 根的 none 会一路继承下去,浮层点不到
-  assert.match(source, /function QuickPeek\([\s\S]{0,800}className: 'rd-peek'/, '快速浮层根节点用 rd-peek')
-  assert.ok(/\.rd-peek\{[^\n]*pointer-events:auto/.test(source), '快速浮层自己接管指针事件')
-  assert.ok(/\.rd-drawer\{[^\n]*pointer-events:auto/.test(source), '侧滑窗自己接管指针事件')
+  assert.ok(/\.rd-float\{[^\n]*pointer-events:auto/.test(source), '浮动根自己接管指针事件')
+  // 模态是叠加层:遮罩与卡片都在同一层里,卡片不再接管整层指针事件
+  assert.ok(/\.rd-modal\{[^\n]*pointer-events:auto/.test(source), '模态遮罩接管指针事件')
 })
 
 // ---- 实测暴露的四个缺陷:D14 键盘 / 多标签 / 工具条类名 / 窄屏宽度(2026-12-09 隔离宿主实测) ----
 
-test('client.js 键盘焦点环:球与浮层/侧滑窗里的控件都必须自带可见焦点样式', () => {
+test('client.js 键盘焦点环:球与浮层里的控件都必须自带可见焦点样式', () => {
   // 浮层根是 pointer-events:none 的独立层,宿主全局的焦点样式到不了这里;不加自带规则,
   // Tab 到球时只有浏览器默认环(实测为空),键盘用户看不出焦点在哪
-  assert.match(source, /\.rd-ball:focus-visible\{outline:2px solid var\(--dsw-alias-state-business-primary\)/, '球必须有焦点环')
+  assert.match(source, /\.rd-float:focus-visible\{outline:2px solid var\(--dsw-alias-state-business-primary\)/, '球必须有焦点环')
   assert.match(source, /\.rd-overlay button:focus-visible[^{]*\{outline:2px solid var\(--dsw-alias-state-business-primary\)/, '浮层内按钮必须有焦点环')
-  assert.match(source, /\.rd-ball--covered\{visibility:hidden\}/, '球被侧滑窗压住时不得留在 Tab 链里')
   // 球是真实按钮:原生 Tab/Enter/Space 可激活,不许改成 div + 手写 role
   assert.match(source, /function FloatBall\(\{[\s\S]{0,1600}return h\('button', \{/, '球必须是真实 button')
 })
 
-test('client.js Esc 关闭浮层与侧滑窗:监听挂在形态切换上,且按形态分流', () => {
-  const start = source.indexOf("if (event.key !== 'Escape'")
-  assert.ok(start > 0, '缺少 Esc 处理')
-  const body = source.slice(start, start + 1600)
-  assert.match(body, /if \(mode === 'peek'\) \{\s*setMode\('ball'\)/, '浮层形态下 Esc 直接回球形态')
-  assert.match(body, /closeDrawerWindows\(/, '侧滑窗形态下 Esc 关窗')
-  // 依赖了就必须随形态重挂:闭包里读 mode,依赖数组漏掉 mode 会一直读到旧值。
-  // 设置面板与配置面板的开关也进依赖,否则监听器拿旧值判断"当前开着哪一层",Esc 会收错层
-  const effectEnd = source.indexOf('}, [mode, settingsOpen, panel.open])', start)
-  assert.ok(effectEnd > start, 'Esc 监听的 effect 必须依赖 mode / settingsOpen / panel.open')
-  assert.match(body, /if \(settingsOpen\) \{\s*setSettingsOpen\(false\)/, '设置面板开着时 Esc 只收设置面板')
-  // 搜索框里按 Esc 先给输入框(原生清空),不清窗
-  assert.match(body, /insideSearch/, '搜索框内的 Esc 不得被抢走')
+test('client.js Esc:模态先收一层,展开态后收成球', () => {
+  // 模态外壳在捕获阶段拦下 Esc 并停止传播,所以展开态的监听收不到
+  const modalStart = source.indexOf('function ModalShell(')
+  assert.ok(modalStart > 0, '缺少模态外壳')
+  const modalBody = source.slice(modalStart, modalStart + 2200)
+  assert.match(modalBody, /event\.key === 'Escape'/, '模态必须自己处理 Esc')
+  assert.match(modalBody, /event\.stopPropagation\(\)/, '模态处理 Esc 后必须停止传播,免得下层一起收')
+  // 展开态的 Esc 监听:按也要看形态分流,依赖数组必须带 mode
+  const start = source.indexOf("if (event.key !== 'Escape' || event.defaultPrevented) return")
+  assert.ok(start > 0, '缺少展开态的 Esc 处理')
+  const body = source.slice(start, start + 900)
+  assert.match(body, /setMode\(FLOAT_MODES\[0\]\)/, '展开态 Esc 回球形态')
+  assert.match(source, /\/\/ 键盘:Esc 收展开态[\s\S]{0,1200}\}, \[mode\]\)/, 'Esc 监听的 effect 必须依赖 mode')
+  // 搜索框里按 Esc 先给输入框(原生清空),不收起浮层
+  assert.match(body, /rd-log__search/, '搜索框内的 Esc 不得被抢走')
 })
 
 test('client.js 工具条按钮的类名不能被调用方传进来的追加类顶掉', () => {
@@ -507,8 +542,8 @@ test('client.js 球位跨标签同步:localStorage 的 storage 事件要能让�
   assert.match(source, /storedRef\.current = serializePlacement\(ratio\)/, '自己写出去的那一份要登记,免得回声重算')
   assert.match(source, /if \(raw === storedRef\.current\) return/, '自己写出去的回声必须忽略')
   // 形态存 sessionStorage:各标签独立,不跨页同步
-  assert.match(source, /sessionStorage\.setItem\(DRAWER_PREF_KEY/, '形态偏好必须存 sessionStorage')
-  assert.doesNotMatch(source, /localStorage\.setItem\(DRAWER_PREF_KEY/, '形态偏好不得写进 localStorage(会跨标签串形态)')
+  assert.match(source, /sessionStorage\.setItem\(FLOAT_PREF_KEY/, '形态偏好必须存 sessionStorage')
+  assert.doesNotMatch(source, /localStorage\.setItem\(FLOAT_PREF_KEY/, '形态偏好不得写进 localStorage(会跨标签串形态)')
 })
 
 test('snapToEdgesOnly:吸附带外原样保留,带内贴边,只有越出视口的才收回', () => {

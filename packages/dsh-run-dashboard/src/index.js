@@ -8,12 +8,12 @@ import { join } from 'node:path'
 import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
 import { resolveShell } from './lib/command.mjs'
-import { loadConfigs, saveConfigs } from './lib/config.mjs'
+import { loadConfigs, saveConfigs, configPath } from './lib/config.mjs'
 import { createRegistry } from './lib/registry.mjs'
 import { createSettingsStore, DEFAULT_SETTINGS } from './lib/settings.mjs'
 import { createRuntimePool, RUNTIME_FILE_ENV } from './lib/runtime.mjs'
 import { attachSection, createToolFace, registerToolFace } from './lib/toolface.mjs'
-import { resolveWorkspace } from './lib/workspace.mjs'
+import { createWorkspaceResolver } from './lib/workspace.mjs'
 import { API_PREFIX, createRouter, ROUTES } from './routes.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
@@ -29,6 +29,14 @@ const PLATFORM = `${process.platform}-${process.arch}`
 // 数据目录 env 覆盖:隔离宿主注入临时目录,防止测试写进生产 home(对齐 dsh-cron-board 先例)
 const DATA_DIR_ENV = 'DSH_RUN_DASHBOARD_DATA_DIR'
 const DEFAULT_DATA_DIR_NAME = 'dsh-run-dashboard'
+
+// 工具面转调 REST 时带上发起会话的 id(与 routes.mjs 同一头名)。同一字符串字面量只写一处
+const SESSION_HEADER = 'x-dsh-session-id'
+const requestSessionId = (req) => {
+  const raw = req?.headers?.[SESSION_HEADER]
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
 
 const sendJson = (res, status, payload) => {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
@@ -52,10 +60,10 @@ export function probeCapabilities(ctx) {
   }
 }
 
-// 工作目录与 shell:工作目录跟随宿主工作区(不再跟随进程启动目录),见 lib/workspace.mjs;
+// 工作目录跟随"当前会话打开的工作区",每次解析都实时走 lib/workspace.mjs 的解析器;
 // shell 优先采信宿主 subprocess 报的终端默认 shell,拿不到时按平台回落。
-async function resolveExecutionEnvironment(ctx, platform, { workspaceOption, env = process.env, logger = console } = {}) {
-  const resolved = resolveWorkspace(ctx, { option: workspaceOption, env, logger })
+async function resolveExecutionEnvironment(ctx, platform, { workspaceResolver, logger = console, sessionId = null } = {}) {
+  const resolved = await workspaceResolver.resolve({ sessionId })
   let shell
   try {
     const subprocess = typeof ctx.get === 'function' ? ctx.get('subprocess') : undefined
@@ -65,7 +73,14 @@ async function resolveExecutionEnvironment(ctx, platform, { workspaceOption, env
   } catch {
     // 终端环境探测失败不阻断:shell 回落值本身就是合法配置
   }
-  return { cwd: resolved.workspace, workspaceSource: resolved.source, workspaceReason: resolved.reason, shell: resolveShell(shell, platform), platform }
+  return {
+    cwd: resolved.workspace,
+    workspaceSource: resolved.source,
+    workspaceReason: resolved.reason,
+    sessionId: resolved.sessionId ?? null,
+    shell: resolveShell(shell, platform),
+    platform,
+  }
 }
 
 export function apply(ctx, options = {}) {
@@ -119,19 +134,23 @@ export function apply(ctx, options = {}) {
     bus.publish(frame)
   }
 
-  const environmentOf = async () => {
-    if (environment === null) {
-      environment = await resolveExecutionEnvironment(ctx, platform, {
-        workspaceOption: options.workspace,
-        env: process.env,
-        logger: console,
-      })
-    }
-    return environment
-  }
+  // 工作区解析器是唯一来源:缓存带 TTL 与显式失效,绝不永固定。
+  // 旧实现的 environment 一次解析终身复用,切工作区后仍扫旧目录、配置仍读写旧位置。
+  const workspaceResolver = createWorkspaceResolver(ctx, {
+    option: options.workspace,
+    env: process.env,
+    logger: console,
+  })
+
+  const environmentOf = async ({ sessionId = null } = {}) => await resolveExecutionEnvironment(ctx, platform, {
+    workspaceResolver,
+    logger: console,
+    sessionId,
+  })
 
   // 执行面只装配一次:REST 面与 Agent 工具面拿到同一个 registry 与同一套配置校验,
   // 两边因此不会各说各话(配置改了 id、并发名额、编译计划都只有一份实现)。
+  // 工作目录不进装配期快照:configs 每次调用现解析,当前会话变了读写位置就跟着变。
   const bootExecution = async (resolved) => {
     const registry = createRegistry({
       ctx,
@@ -144,10 +163,15 @@ export function apply(ctx, options = {}) {
       publish,
     })
     registry.startReconciler()
+    // 读盘位置每次现算:切工作区后配置落到新工作区,旧工作区的文件不受影响
+    const workspaceFor = async () => {
+      const current = await environmentOf()
+      return current.cwd
+    }
     const configs = {
-      load: () => loadConfigs(resolved.cwd, { platform }),
+      load: async () => await loadConfigs(await workspaceFor(), { platform }),
       // 落盘与读同一份校验:扫描结果与手工编辑走同一条写路径
-      save: (document) => saveConfigs(resolved.cwd, document, { platform }),
+      save: async (document) => await saveConfigs(await workspaceFor(), document, { platform }),
       capabilities: () => probeCapabilities(ctx),
       defaultShell: () => resolved.shell,
     }
@@ -157,9 +181,10 @@ export function apply(ctx, options = {}) {
       runtimes,
       dataDir,
       platform,
-      workspace: resolved.cwd,
       configs,
       defaults,
+      // 工作区与 shell 只在请求期读取一次:同一次请求里扫描、校验、启动看到同一个目录
+      environmentOf: async ({ sessionId } = {}) => await environmentOf({ sessionId }),
       maxConcurrent: settings.maxConcurrent,
       instanceLimit: settings.instanceLimit,
       // 设置改完立刻换表:新注册表接住全部在跑实例(不停进程、不丢日志游标),再回收旧表
@@ -170,6 +195,8 @@ export function apply(ctx, options = {}) {
       router,
       runtimes,
       configs,
+      environmentOf,
+      // 装配期快照只用于排障对照:健康面报的是请求期的实时值,不是这里的
       workspace: resolved.cwd,
       workspaceSource: resolved.workspaceSource,
       workspaceReason: resolved.workspaceReason,
@@ -285,7 +312,9 @@ export function apply(ctx, options = {}) {
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
           if (url.pathname === HEALTH_PATH && (req.method === 'GET' || req.method === 'HEAD')) {
-            const resolved = await environmentOf()
+            // 每次健康探测都实时解析:切工作区后这里必须立刻反映当下值,不能报装配期快照。
+            // 发起方会话经请求头传入(工具面转调时带);浏览器不带时按"无法确定"回落并告警
+            const resolved = await environmentOf({ sessionId: requestSessionId(req) })
             const capabilities = probeCapabilities(ctx)
             // 健康检查发生在 router 就绪前后两个阶段,并发统计要在实例存在时才有值
             const live = runtime === null ? null : runtime.registry
@@ -299,9 +328,13 @@ export function apply(ctx, options = {}) {
               platform: PLATFORM,
               dataDir,
               workspace: resolved.cwd,
-              // 工作目录从哪来:registry=宿主工作区服务, cwd=回落进程启动目录(此时 reason 说明原因)
+              // 工作目录从哪来:option/env 显式指定, session=当前会话 SessionHeader.cwd,
+              // cwd=回落进程启动目录(此时 reason 说明原因)
               workspaceSource: resolved.workspaceSource,
               workspaceReason: resolved.workspaceReason,
+              sessionId: resolved.sessionId,
+              // 配置读写位置与扫描锚点都跟随上面的 workspace,读方不必自己拼路径
+              configFile: configPath(resolved.cwd),
               defaultShell: resolved.shell,
               runtimeFile: runtimes.file,
               runtimeFileEnv: RUNTIME_FILE_ENV,

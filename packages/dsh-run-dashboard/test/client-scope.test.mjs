@@ -170,8 +170,11 @@ test('client.js 的 overlay 条目能真正渲染:三态任一形态都不抛 Re
   const overlay = findAll(tree, (node) => node.props?.className === 'rd-overlay' || node.props?.['data-slot'] === 'shell.overlay')[0]
   assert.ok(overlay !== undefined, '首屏必须产出 rd-overlay 根节点')
   // 首屏至少要有悬浮球(实例列表还没到时也渲染):它是最外层必须存在的交互面
-  const ball = findAll(tree, (node) => node.type === 'button' && String(node.props?.className ?? '').startsWith('rd-ball'))
+  const ball = findAll(tree, (node) => node.type === 'button' && String(node.props?.className ?? '').startsWith('rd-float rd-float--ball'))
   assert.ok(ball.length === 1, '首屏必须只渲染一颗悬浮球')
+  // 同一时刻只有一个浮动体:球在场时不允许出现展开卡片
+  const card = findAll(tree, (node) => String(node.props?.className ?? '').includes('rd-float--card'))
+  assert.equal(card.length, 0, '球形态下不得同时渲染展开卡片')
 
   // 状态推进:桩 React 的 setter 只记账,这里主动重渲染若干轮,覆盖窗/浮层/提示条等分支。
   // 每一轮都重新展开整棵树:内层组件(球 / 浮层 / 侧滑窗)都会真正被调用
@@ -182,13 +185,12 @@ test('client.js 的 overlay 条目能真正渲染:三态任一形态都不抛 Re
   }
 })
 
-test('client.js 对预置窗口偏好照样能渲染出多扇侧滑窗(不依赖宿主事件)', () => {
+test('client.js 对预置偏好照样能渲染出展开卡片与日志视图(不依赖宿主事件)', () => {
   const { win } = installDom()
-  // 预置 3 扇窗偏好:组件必须按偏好直接进入 drawer 形态并渲染并排布局
-  win.sessionStorage.setItem('rd-drawer', JSON.stringify({
-    mode: 'drawer',
-    order: ['svc-alpha#1', 'svc-beta#1', 'svc-gamma#1'],
-    widths: {},
+  // 预置展开态偏好:组件必须按偏好直接进入展开形态,并停在服务列表
+  win.sessionStorage.setItem('rd-float-pref', JSON.stringify({
+    mode: 'expanded',
+    order: ['svc-alpha#1'],
     autoScroll: true,
     fontSize: 1,
   }))
@@ -204,12 +206,21 @@ test('client.js 对预置窗口偏好照样能渲染出多扇侧滑窗(不依赖
     slots: { inject: (_name, factory) => { factory(); return () => {} }, register: (entry, component) => { if (entry.name === 'shell.overlay') Overlay = component; return () => {} } },
   })
   let tree
-  assert.doesNotThrow(() => { tree = fake.expand(fake.render(Overlay)) }, '带窗口偏好时渲染不得抛错')
+  assert.doesNotThrow(() => { tree = fake.expand(fake.render(Overlay)) }, '带形态偏好时渲染不得抛错')
   const root = findAll(tree, (node) => node.props?.className === 'rd-overlay')[0]
   assert.ok(root !== undefined, '必须产出 rd-overlay 根节点')
-  // 实例列表还没到(没有一个是列表里的 run):窗不占位,但空态提示必须出来
-  const gone = findAll(tree, (node) => node.props?.className === 'rd-peek' && node.props?.style?.left === 'auto')
-  assert.ok(gone.length === 1, '实例未到时给出"实例已不在列表中"的空态,而不是空白')
+  // 偏好是展开态:同一个浮动根换成卡片形状,球不再占位
+  const card = findAll(tree, (node) => String(node.props?.className ?? '').includes('rd-float--card'))
+  assert.equal(card.length, 1, '展开态只渲染一张卡片')
+  const ball = findAll(tree, (node) => String(node.props?.className ?? '').includes('rd-float--ball'))
+  assert.equal(ball.length, 0, '展开态下不得同时留着球')
+  // 实例列表还没到:卡片里给出空态文案,而不是空白面
+  const empty = findAll(tree, (node) => node.props?.className === 'rd-runs__empty' || node.props?.className === 'rd-modal__empty')
+  assert.ok(empty.length >= 1, '实例未到时给出空态文案,而不是空白')
+  // 卡片自身仍然声明不是模态(模态只在打开设置/配置时出现)
+  assert.equal(card[0].props['aria-modal'], 'false', '展开卡片不是模态')
+  const dialogs = findAll(tree, (node) => node.props?.role === 'dialog' && node.props?.['aria-modal'] === 'true')
+  assert.equal(dialogs.length, 0, '未打开模态时不得有 aria-modal 的对话框')
 })
 
 test('client.js 每次渲染都会把整棵树重建一遍,连续三轮不抛错(React 严格模式下的双调用)', () => {
@@ -284,14 +295,14 @@ test('client.js 组件体内每个引用的标识符都有声明:setSaved/layout
   }
 })
 
-test('client.js 渲染期不许在声明之前使用同名变量:ballCovered 这类块必须在 layout 之后', () => {
-  // TDZ 的常见形态:先写 const x = f(layout...),再在后面写 const layout = ...
+test('client.js 渲染期不许在声明之前使用同名变量:展开落点必须在球的落点之后', () => {
+  // TDZ 的常见形态:先写 const x = f(later...),再在后面写 const later = ...
   const renderStart = source.indexOf('function RunDashboardOverlay()')
   const body = source.slice(renderStart)
-  const layoutAt = body.indexOf('const layout = layoutDrawers(')
-  const coveredAt = body.indexOf('const ballCovered = ')
-  assert.ok(layoutAt > 0 && coveredAt > 0, '并排布局与"球被压住"判定都必须存在')
-  assert.ok(coveredAt > layoutAt, 'ballCovered 读了 layout,声明必须排在 layout 之后')
-  // 顺序判定要覆盖到渲染出口:判定结果必须真的传进 FloatBall
-  assert.match(body, /covered: ballCovered/, '被压住的球要把标记传给 FloatBall')
+  const boxAt = body.indexOf('const ballBox = ')
+  const cardAt = body.indexOf('const cardAt = ')
+  assert.ok(boxAt > 0 && cardAt > 0, '球的落点与展开卡片落点都必须存在')
+  assert.ok(cardAt > boxAt, 'cardAt 读了 ballBox,声明必须排在它之后')
+  // 顺序判定要覆盖到渲染出口:球的落点必须真的传给 FloatBall
+  assert.match(body, /h\(FloatBall, \{ key: 'ball', summary, drag, style: ballBox/, '球的落点要传给 FloatBall')
 })

@@ -63,7 +63,15 @@ async function boot(t, { configs, registryOptions, platform = 'win32' } = {}) {
     runtimes: null,
     dataDir: join(workspace, 'data'),
     platform,
-    workspace,
+    // 工作区在请求期由解析器给出;这里固定成临时工作区(等价于当前会话就打开着它)
+    environmentOf: async () => ({
+      cwd: workspace,
+      workspaceSource: 'session',
+      workspaceReason: '测试固定工作区',
+      shell: platform === 'win32' ? 'cmd.exe' : '/bin/sh',
+      sessionId: null,
+      platform,
+    }),
     configs: {
       load: () => loadConfigs(workspace, { platform }),
       save: (document) => saveConfigs(workspace, document, { platform }),

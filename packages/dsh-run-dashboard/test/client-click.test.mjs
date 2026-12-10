@@ -148,7 +148,7 @@ test('isTrueClickOn:命中球本身或球的子节点才算点球,其它一律�
 // ---- 源码守卫:缺陷形态不得回归 ----
 
 test('client.js 点球收窗改由命中测试判定,不再用球矩形的算数相交', () => {
-  const start = source.indexOf('球在 ③ 形态下被窗压住')
+  const start = source.indexOf('球在展开卡片下被压住')
   assert.ok(start > 0, '找不到"球被窗压住"的捕获监听')
   const listenerStart = source.indexOf('const listener = (event) => {', start)
   const listenerEnd = source.indexOf('root.addEventListener', listenerStart)
@@ -160,17 +160,20 @@ test('client.js 点球收窗改由命中测试判定,不再用球矩形的算数
   assert.doesNotMatch(body, /getBoundingClientRect\(\)/, '点球判定不得再用球矩形做坐标相交')
   assert.doesNotMatch(body, /event\.clientX >= hit\.left/, '点球判定不得再用四点比较')
   // 形态切换仍然保留
-  assert.match(body, /setMode\('ball'\)/, '确认是点球后仍要收回球形态')
+  assert.match(body, /setMode\(FLOAT_MODES\[0\]\)/, '确认是点球后仍要收回球形态')
 })
 
 test('client.js 面板 scrim 的关闭判定不得在形状不全的环境里退化成一律关闭', () => {
-  const start = source.indexOf("className: 'rd-panel__scrim'")
+  const start = source.indexOf("'data-scrim': '1'")
   assert.ok(start > 0, '找不到面板 scrim')
-  const end = source.indexOf('mode === \'peek\' && peekAt', start)
+  const end = source.indexOf("className: 'rd-modal__card'", start)
+  assert.ok(end > start, '找不到 scrim 与卡片的分界')
   // 注释里解释了为什么不用 composedPath,判"有没有这段代码"前先把注释剥掉
   const body = source.slice(start, end).replace(/\/\/[^\n]*/g, '')
   // 必须用命中测试确认这一点"真的是 scrim"
   assert.match(body, /elementAtPoint\(event\.clientX, event\.clientY\) !== event\.currentTarget\)\s*return/, 'scrim 必须用命中测试判定')
   // 回归防线:composedPath 缺失时会掉进"直接关面板"的分支
   assert.doesNotMatch(body, /composedPath/, '关闭判定不得依赖 composedPath 的可用性')
+  // 卡片自己吞掉指针事件,点卡片内的输入框不会冒到 scrim 上
+  assert.match(source, /onPointerDown: \(event\) => event\.stopPropagation\(\)/, '卡片必须吞掉指针事件')
 })

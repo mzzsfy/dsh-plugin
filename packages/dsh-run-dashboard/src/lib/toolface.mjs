@@ -20,6 +20,7 @@ import { resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { SCAN_LIMIT_MAX, SCAN_LIMIT_MIN } from '../routes.mjs'
+import { loadConfigs } from './config.mjs'
 import { SCAN_MAX_DEPTH, toPosixRelative } from './scan.mjs'
 import { expandVars } from './vars.mjs'
 
@@ -125,6 +126,13 @@ const boolField = (value, { name, fallback }) => {
 // 工具返回值统一是对象:成功带 ok:true,失败带 ok:false 与 error
 const ok = (value) => ({ ok: true, ...value })
 const fail = (error) => ({ ok: false, error: normalizeError(error) })
+
+// 发起工具调用的会话 id:宿主在 ToolExecutionInput 上注入 agent,agent.id 即该会话的 SessionId。
+// 拿不到(单测直调、非会话来源)时返回 null,由解析器回落到"最近活跃会话"
+const sessionIdOf = (exec) => {
+  const id = exec?.agent?.id
+  return typeof id === 'string' && id !== '' ? id : null
+}
 
 const requireId = (value, action) => {
   if (typeof value !== 'string' || value.trim() === '') throw bad(`${action} 需要 id`)
@@ -259,7 +267,13 @@ const latestOf = (runs) => runs.reduce((best, run) => (best === null || run.crea
  *   ensureRuntime 在建工具面时要求入口装配执行面,入口据此给出 registry/configs/router;
  *   createRouter 由入口注入,REST 面与工具面因此只有一份实现;
  *   userHome 只用于扫描根里的 ${userHome} 展开,缺省取当前用户目录;
+ *
+ * 工作区口径:工具调用带 agent(宿主按"代谁跑"注入,ToolExecutionInput.agent),
+ * agent.id 就是发起这次调用的会话 id。它经 run_dashboard 的内部通道传给 REST 面,
+ * 让扫描、配置读写与启动都锚到"这个会话打开的工作区",而不是猜最近哪条活跃会话。
  */
+export const SESSION_HEADER = 'x-dsh-session-id'
+
 export function createToolFace({
   registryOf,
   ensureRuntime,
@@ -296,7 +310,8 @@ export function createToolFace({
     return router
   }
 
-  // 执行面:注册表与配置读取都在这里,读面与写面共用同一份装配结果
+  // 执行面:注册表与配置读取都在这里,读面与写面共用同一份装配结果。
+  // sessionId 只影响调用方随后用哪个环境读配置,装配本身与工作区无关
   const executionOf = async (signal) => {
     assertLive(signal)
     const execution = await ensureRuntime()
@@ -305,8 +320,9 @@ export function createToolFace({
   }
 
   // 把工具调用的结果从 HTTP 响应形状里取回来:一行 JSON,不走网络。
-  // 不设超时:路由处理器本身不阻塞(它只是包一个异步处理器),拖住只会把真实错误藏起来
-  const callREST = async (method, path, body, signal) => {
+  // 不设超时:路由处理器本身不阻塞(它只是包一个异步处理器),拖住只会把真实错误藏起来。
+  // sessionId 是发起这次调用的会话:REST 面据此解析该会话的工作区
+  const callREST = async (method, path, body, signal, sessionId = null) => {
     let router
     try {
       router = await routerOf(signal)
@@ -321,9 +337,9 @@ export function createToolFace({
       method,
       url: path,
       headers: body === undefined
-        ? { host: 'tool.local' }
+        ? { host: 'tool.local', ...(sessionId === null ? {} : { [SESSION_HEADER]: sessionId }) }
         // 写路由要求 JSON 且同源:工具调用不是浏览器发起的跨源请求,同源头由这里补齐
-        : { host: 'tool.local', origin: 'http://tool.local', 'content-type': 'application/json' },
+        : { host: 'tool.local', origin: 'http://tool.local', 'content-type': 'application/json', ...(sessionId === null ? {} : { [SESSION_HEADER]: sessionId }) },
       async *[Symbol.asyncIterator]() {
         if (payload !== '') yield Buffer.from(payload, 'utf8')
       },
@@ -382,8 +398,8 @@ export function createToolFace({
     return relative === '.' || relative === '' ? null : relative
   }
 
-  async function runList({ signal, liveOnly = false, refresh = false } = {}) {
-    const execution = await executionOf(signal)
+  async function runList({ signal, sessionId = null, liveOnly = false, refresh = false } = {}) {
+    const execution = await executionOf(signal, sessionId)
     if (execution === null) return fail({ code: 'runner/channel', message: '运行看板执行面尚未装配' })
     // 装配之后再读注册表:一次列表调用之后表必然在,不会因为"先读后建"给出 null 计数
     const registry = execution.registry
@@ -401,15 +417,19 @@ export function createToolFace({
     const runs = registry.list()
     const filtered = liveOnly === true ? runs.filter((run) => !isTerminalState(run.state)) : runs
     let loaded
+    let resolved
     try {
-      loaded = await execution.configs.load()
+      // 配置从发起调用的那个会话的工作区读:list 看到的就是当前打开的工作区的配置
+      resolved = await execution.environmentOf({ sessionId })
+      loaded = await loadConfigs(resolved.cwd, { platform: resolved.platform })
     } catch (error) {
       return fail(normalizeError(error, 'toolface/internal', '读取运行配置失败'))
     }
     if (!loaded.ok) return fail(normalizeError(loaded.error, 'config/read', '读取运行配置失败'))
     const grouped = groupList({ configurations: loaded.value.configurations, runs: filtered })
     return ok({
-      workspace: execution.workspace,
+      workspace: resolved.cwd,
+      workspaceSource: resolved.workspaceSource,
       configFile: loaded.path,
       concurrency: registry.concurrency(),
       configurations: grouped.configurations,
@@ -417,9 +437,9 @@ export function createToolFace({
     })
   }
 
-  async function runStart({ id, signal }) {
+  async function runStart({ id, signal, sessionId = null }) {
     const configId = requireId(id, 'start')
-    const body = await withSignal(callREST('POST', '/api/run-dashboard/runs', { configId }, signal), signal)
+    const body = await withSignal(callREST('POST', '/api/run-dashboard/runs', { configId }, signal, sessionId), signal)
     if (body === undefined) return fail({ code: 'CANCELLED', message: '请求已取消' })
     // callREST 的非 2xx 已经是结构化失败:错误码原样传播(config/not-found 等)
     if (body.ok !== true) return body
@@ -435,9 +455,9 @@ export function createToolFace({
     })
   }
 
-  async function runStop({ id, signal }) {
+  async function runStop({ id, signal, sessionId = null }) {
     const runId = requireId(id, 'stop')
-    const body = await withSignal(callREST('POST', `/api/run-dashboard/runs/${encodeURIComponent(runId)}/stop`, {}, signal), signal)
+    const body = await withSignal(callREST('POST', `/api/run-dashboard/runs/${encodeURIComponent(runId)}/stop`, {}, signal, sessionId), signal)
     if (body === undefined) return fail({ code: 'CANCELLED', message: '请求已取消' })
     if (body.ok !== true) return body
     return ok({
@@ -501,11 +521,11 @@ export function createToolFace({
 
   // 扫描:转调 REST 的 POST /scan(只读、有界、建议 ID 去重都在那一处),
   // 再把建议压到工具面自己的条数上限——建议条目对模型是整段上下文,不该一次全给
-  async function runScan({ signal, workspace = null, maxProjects = null } = {}) {
+  async function runScan({ signal, sessionId = null, workspace = null, maxProjects = null } = {}) {
     const body = await callREST('POST', '/api/run-dashboard/scan', {
       ...(workspace === null ? {} : { workspace }),
       ...(maxProjects === null ? {} : { maxProjects }),
-    }, signal)
+    }, signal, sessionId)
     if (body.ok === false) return body
     const suggestions = Array.isArray(body.suggestions) ? body.suggestions : []
     const kept = suggestions.slice(0, SCAN_SUGGESTION_LIMIT)
@@ -575,7 +595,10 @@ export function createToolFace({
       }
       try {
         assertLive(exec?.signal)
-        const result = await entry.run(args ?? {}, exec?.signal)
+        // 发起这次调用的会话:agent.id 就是 SessionId(宿主按"代谁跑"注入 agent)。
+        // 它决定扫描、配置读写与启动锚到哪个工作区
+        const sessionId = sessionIdOf(exec)
+        const result = await entry.run(args ?? {}, { signal: exec?.signal, sessionId })
         assertLive(exec?.signal)
         return { action, ...result }
       } catch (error) {
@@ -589,7 +612,7 @@ export function createToolFace({
    * 读失败(配置损坏等)不抛:段落里说明原因即可,装配系统提示不能因为配置语法错误而失败。
    * 已经跑过实例的宿主(注册表已建)直接读,不额外拉起执行面。
    */
-  const summary = async () => {
+  const summary = async (sessionId = null) => {
     const registry = liveRegistry()
     const runs = registry === null ? [] : registry.list()
     const live = runs.filter((run) => LIVE_STATES.has(run.state))
@@ -603,7 +626,9 @@ export function createToolFace({
       const current = registry === null ? await ensureRuntime() : null
       if (current !== null && current !== undefined) {
         resolved = current.registry
-        const loaded = await current.configs.load()
+        // 配置文件位置也跟随当前会话:提示段说的路径必须与面板读写的是同一个
+        const environment = await current.environmentOf({ sessionId })
+        const loaded = await loadConfigs(environment.cwd, { platform: environment.platform })
         configFile = loaded.ok ? loaded.path : `${loaded.error.path ?? ''} (读取失败: ${loaded.error.message})`
       }
     } catch (error) {
@@ -677,20 +702,20 @@ function defineActions(ports) {
     list: {
       description: '列出全部配置与运行实例: configurations(配置 id/名称/是否声明/名下实例)与 runs(实例快照: id/configId/name/state/时长/退出码/排队位置/日志文件)。options.refresh=true 先做一次存活对账, options.liveOnly=true 只看未终结的实例。',
       params: { options: optionsParam('list 开关: refresh(布尔, 先对账) / liveOnly(布尔, 只看未终结实例)', 'list') },
-      run: async (args, signal) => {
+      run: async (args, { signal, sessionId }) => {
         const options = optionsOf(args.options, ['refresh', 'liveOnly'])
-        return await ports.runList({ signal, refresh: flagOf(options, 'refresh'), liveOnly: flagOf(options, 'liveOnly') })
+        return await ports.runList({ signal, sessionId, refresh: flagOf(options, 'refresh'), liveOnly: flagOf(options, 'liveOnly') })
       },
     },
     start: {
       description: '按配置 id 启动一个服务实例并返回 runId。只接受 workspace 配置里已声明的 configId, 不接受自由命令; 超过并发名额时进排队(state=queued, 带 queuePosition), 名额空出后自动启动, 不需要再调一次。',
       params: { id: { type: 'string', description: '要启动的配置 id, 取自 list 的 configurations[].configId' } },
-      run: async (args, signal) => await ports.runStart({ id: args.id, signal }),
+      run: async (args, { signal, sessionId }) => await ports.runStart({ id: args.id, signal, sessionId }),
     },
     stop: {
       description: '按 runId 停止一个实例, 幂等: 已终结返回 alreadyStopped=true, 还在排队返回 dequeued=true。返回时实例已是终态; 停止流程介入后的非 0 退出码不算失败。',
       params: { id: { type: 'string', description: '要停止的实例 id, 形如 <configId>#<seq>, 取自 list 或 start 的 runId' } },
-      run: async (args, signal) => await ports.runStop({ id: args.id, signal }),
+      run: async (args, { signal, sessionId }) => await ports.runStop({ id: args.id, signal, sessionId }),
     },
     log: {
       description: '按 runId 读实例输出日志, 返回 { runId, from, to, text, hasMore }。query 的 since 是字节游标: 首次不传(从 0 读), 续读把上次的 to 原样传回, 不重不漏; text 是原始字节(含 ANSI), from 是这一页真实起点(可能因整行对齐而略大于 since)。limit 是单页字节上限。非 0 的 since 会先做一次存活对账, 所以续读返回的 state 是当下状态。',
@@ -699,7 +724,7 @@ function defineActions(ports) {
         limit: { type: 'integer', description: `单页字节上限, 默认 ${LOG_PAGE_BYTES}, 上限同默认` },
         query: { type: 'string', description: '如 since=1024; 字段只有 since(字节游标, 0..MAX_SAFE_INTEGER)' },
       },
-      run: async (args, signal) => {
+      run: async (args, { signal }) => {
         const fields = parseQuery(args.query, ['since'])
         const since = intField(fields.since, { name: 'since', min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 })
         const limit = args.limit === undefined || args.limit === null ? logPageBytes : Number(args.limit)
@@ -711,24 +736,26 @@ function defineActions(ports) {
       params: {
         options: optionsParam(`scan 开关: workspace(扫描根, 相对路径按运行看板工作目录解析, 不得越出该目录) / maxProjects(${SCAN_LIMIT_MIN}..${SCAN_LIMIT_MAX})`, 'scan'),
       },
-      run: async (args, signal) => {
+      run: async (args, { signal, sessionId }) => {
         const options = optionsOf(args.options, ['workspace', 'maxProjects'])
-        const execution = await ports.executionOf(signal)
+        const execution = await ports.executionOf(signal, sessionId)
         if (execution === null) return fail({ code: 'runner/channel', message: '运行看板执行面尚未装配' })
-        const workspace = ports.scanRootOf(execution.workspace, textOf(options, 'workspace'))
+        // 扫描根锚到当前会话的工作区:切工作区后扫描自然跟着换
+        const resolved = await execution.environmentOf({ sessionId })
+        const workspace = ports.scanRootOf(resolved.cwd, textOf(options, 'workspace'))
         const maxProjects = options.maxProjects === undefined || options.maxProjects === null ? null : options.maxProjects
         if (maxProjects !== null && (!Number.isInteger(maxProjects) || maxProjects < SCAN_LIMIT_MIN || maxProjects > SCAN_LIMIT_MAX)) {
           throw bad(`options.maxProjects 须为 ${SCAN_LIMIT_MIN}..${SCAN_LIMIT_MAX} 的整数, 收到 ${maxProjects}`)
         }
-        return await ports.runScan({ signal, workspace, maxProjects })
+        return await ports.runScan({ signal, sessionId, workspace, maxProjects })
       },
     },
     runtimes: {
       description: '查看运行库池快照(按类型列出已登记的 node/java/python/dotnet)。配置里的 runtime 按 id 从这里解析, 解析不到即拒绝启动、绝不回落 PATH。options.refresh=true 绕过缓存重读池文件。',
       params: { options: optionsParam('runtimes 开关: refresh(布尔, 绕过缓存重读)', 'runtimes') },
-      run: async (args, signal) => {
+      run: async (args, { signal, sessionId }) => {
         const options = optionsOf(args.options, ['refresh'])
-        return await ports.runRuntimes({ signal, refresh: flagOf(options, 'refresh') })
+        return await ports.runRuntimes({ signal, sessionId, refresh: flagOf(options, 'refresh') })
       },
     },
   }

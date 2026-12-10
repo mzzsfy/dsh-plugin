@@ -80,16 +80,15 @@ test('开关契约:多选勾选用 track + thumb,原生 checkbox 视觉隐藏', 
   assert.match(SETTINGS_CSS, /input\[type="checkbox"\]:disabled \+ \.rd-set__switch__track/u)
 })
 
-test('面板不是模态:aria-modal=false,无遮罩类', () => {
+test('设置内容是模态里的正文:自己不是遮罩,外壳负责 aria-modal 与焦点', () => {
   // 用渲染出来的投影属性断言,而不是匹配源码字面量:源码里的引号风格与换行不该决定这条契约
   const tree = SettingsPanel({ React: fakeReact().React, api: null, onClose: () => {} })
-  assert.equal(tree.props['aria-modal'], 'false')
-  assert.equal(tree.props.role, 'dialog')
-  assert.doesNotMatch(SETTINGS_CSS, /backdrop|overlay-scrim/u)
-  // 侧滑形态:根节点占满浮层,面板贴右边;不用 fixed 子节点(它不参与父级尺寸,aside 会塌成 0 高)
-  assert.match(SETTINGS_CSS, /\.rd-set\{position:absolute;inset:0;pointer-events:none\}/u)
-  assert.match(SETTINGS_CSS, /\.rd-set__panel\{position:absolute;top:0;right:0;bottom:0/u)
-  assert.doesNotMatch(SETTINGS_CSS, /\.rd-set__panel\{position:fixed/u)
+  assert.equal(tree.props['aria-modal'], undefined, '模态语义只在外壳上,内容不重复声明')
+  assert.equal(tree.props.role, undefined, '内容不承担 dialog 角色')
+  assert.doesNotMatch(SETTINGS_CSS, /position:fixed|backdrop/u, '模态遮罩由外壳提供,内容不再自带遮罩')
+  // 内容是卡片里的一段:占满卡片剩余高度,滚动落在自己身上
+  assert.match(SETTINGS_CSS, /\.rd-set\{[^}]*display:flex/u)
+  assert.match(SETTINGS_CSS, /\.rd-set\{[^}]*min-height:0/u)
 })
 
 test('clampField:按服务端上下限夹取,非法输入给 null', () => {
@@ -228,8 +227,9 @@ test('SettingsPanel:首渲染不抛错,三个分区与关闭按钮都在', () =>
   }
   let closed = 0
   const node = SettingsPanel({ React, api, onClose: () => { closed += 1 } })
-  assert.equal(node.type, 'aside')
-  assert.equal(node.props['aria-modal'], 'false')
+  assert.equal(node.type, 'div')
+  assert.equal(node.props.className, 'rd-set')
+  assert.equal(node.props['aria-modal'], undefined, '内容不自带 aria-modal')
   const text = textOf(node)
   for (const tab of SETTINGS_TABS) assert.match(text, new RegExp(tab.label, 'u'))
   assert.match(text, /设置/u)

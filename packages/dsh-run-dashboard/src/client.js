@@ -1,11 +1,12 @@
 (() => {
-// 运行看板 client 半区:宿主 shell.overlay 里注册唯一条目,条目内是三态状态机
-//   ① 球 ──单击──► ② 快速浮层 ──点服务行──► ③ 侧滑窗
-//     ▲                │                        │
-//     └────单击─────────┴────────单击球──────────┘
-// 单手势循环,单击与双击不并存(DESIGN D7)。
+// 运行看板 client 半区:宿主 shell.overlay 里注册唯一条目,条目是单一浮动根,两种形态
+//   ① 球(状态色 + 计数) ──单击──► ② 展开卡片
+//     ▲                                │
+//     └────单击球 / Esc / 点空白处─────┘
+// 展开卡片内再分两个视图:服务列表 ⇄ 单条实例的日志。切换实例只换正文,容器不动。
+// 设置、运行配置、扫描结果、新建与编辑一律走模态:遮罩 + role=dialog + 焦点困住,同时只开一层。
 //
-// 数据面两半:M4 起用 REST `GET /runs` 拿实例列表(2s 一拍,页面隐藏时不拍),bus 的 state/log 帧
+// 数据面两半:用 REST `GET /runs` 拿实例列表(2s 一拍,页面隐藏时不拍),bus 的 state/log 帧
 // 到达即立刻补一拍;日志正文走 REST `since` 补齐,游标与 bus 帧同一坐标,断线不重不漏。
 // 拖动 / 夹取 / 贴边 / 持久化照 dsh-stock-assistant 的 useFloatingDrag + clampFloatPlacement,
 // 只换状态语义。无构建:createElement + 一次性样式注入;IIFE 书挡,顶层零词法声明。
@@ -35,36 +36,25 @@ const FLOAT_DRAG_THRESHOLD = 3
 const SCALE_EPSILON = 0.01
 // 位置偏好:归一化坐标(0-1),键名带插件前缀避免与股票插件撞键
 const PLACEMENT_KEY = 'rd-float-placement'
-// 快速浮层的尺寸契约:首帧按它夹取,量到之后按实测;宽高都比球大得多,给足余量
-const PEEK_FALLBACK = { width: 304, height: 288 }
-const PEEK_GAP = 12
-// 侧滑窗:DEFAULT_WIDTH 是规格值,上限是视口的 90%(拖宽即"全屏"),下限保证工具栏排得下。
-// 宽度含 1px 左边框:上限按 border-box 算,否则贴右摆放时右缘会溢出视口 1px
-const DRAWER_DEFAULT_WIDTH = 540
-const DRAWER_MAX_RATIO = 0.9
-const DRAWER_MIN_WIDTH = 360
-// 多窗并排(DESIGN 3.6 的"最多 3 个"):并排列数上限、窗与窗的视觉间距、
-// 空间不够时宽度下限逐级放宽的绝对下限(低于它工具条就要换行,并排意义消失)
-const DRAWER_MAX_WINDOWS = 3
-const DRAWER_GUTTER = 6
-const DRAWER_FLOOR_MIN = 240
-// 窗口顺序变更后,新窗与刚点到的那扇窗的 z-index 下限:栈顶要给点过的窗
-const DRAWER_Z_BASE = 1
+// 展开态卡片的尺寸契约:首帧按它夹取,量到之后按实测。展开态与球是同一个浮动根的两个形态,
+// 两者共用一个落点(锚定那次点击球时的球位),所以球与卡片不能同时占位
+const FLOAT_WIDTH = 360
+const FLOAT_HEIGHT = 480
+const FLOAT_GAP = 12
+// 偏好容错时的顺序上限:展开态一次只看一条日志,历史里记下的多窗顺序只留第一项
+const RUN_ORDER_LIMIT = 1
 // 淡出提示的存活时长:自增序号让它可重入(连点第四次也重新计时)
-const DRAWER_NOTICE_MS = 2400
+const NOTICE_MS = 2400
 // 字号档位:日志体的 px 与行高按 1.45 倍走,最大档不超过界面正文字号
 const LOG_FONT_STEPS = Object.freeze([11, 12, 13, 14])
 const LOG_FONT_DEFAULT = 1
-// 宿主右栏的宽度以 CSS 变量暴露;变量没定义时避让量为 0,这是宿主契约而非本包的兜底值
-const RIGHT_SIDEBAR_VAR = '--dsw-right-sidebar-width'
 // 列表轮询:页面可见时一拍;bus 帧到达会额外触发一拍
 const RUNS_POLL_MS = 2000
 // 日志体渲染上限:虚拟滚动留给 M5,这里按行数截尾,免得长跑服务把 DOM 撑爆
 const LOG_LINES_LIMIT = 2000
 const LOG_PAGE_LIMIT = 64
-// 侧滑窗的初始宽度与"当前打开哪个实例"是 UI 偏好而非数据,存在 sessionStorage:
-// 刷新页面后照旧,关掉宿主窗口即清
-const DRAWER_PREF_KEY = 'rd-drawer'
+// 形态与日志子视图是 UI 偏好而非数据,存在 sessionStorage:刷新页面后照旧,关掉宿主窗口即清
+const FLOAT_PREF_KEY = 'rd-float-pref'
 
 // 状态槽:ok / warn / danger 三色,其余归 idle(DESIGN 3.4 的状态机)
 const STATE_TONE = Object.freeze({ running: 'ok', starting: 'warn', queued: 'warn', stopping: 'warn', failed: 'danger', stopped: 'idle' })
@@ -86,8 +76,6 @@ const DURATION_UNITS = Object.freeze([
 const LIST_ORDER = Object.freeze({ running: 0, starting: 1, stopping: 2, queued: 3, failed: 4, stopped: 5 })
 // 归一化坐标的贴边带:离两端不足两成算贴着那条边,中间按反解值
 const EDGE_RATIO = 0.2
-// 侧滑窗可见行数下限:窗口再矮也要留出日志体
-const DRAWER_MIN_ROWS = 8
 // 代码详情页按钮(DESIGN 3.7):宿主唯一提供的文件级头部槽,与官方 open-in-app 并列
 const DOCUMENT_ACTIONS_SLOT = 'sidebar.right.tab.document.actions'
 // 语言判定必须与 host 半区 src/lib/fileaction.mjs 同表:client 无构建、不能 import,
@@ -121,160 +109,203 @@ const fileLanguageOf = (absolutePath) => FILE_LANGUAGES[extensionOf(absolutePath
 
 // 单个实例落在哪个语义槽:未知状态归 idle,不猜
 const toneOf = (state) => STATE_TONE[state] ?? 'idle'
-// 侧滑窗工具条的空闲提示:清空、导出都要说清"现在没东西可做",不是静默失败
+// 日志工具条的空闲提示:清空、导出都要说清"现在没东西可做",不是静默失败
 const EMPTY_PAIRS = Object.freeze({ clear: '没有日志可清', export: '没有日志可导出' })
+// 形态:球与展开态是同一个浮动根的两个形态,互斥;展开态内部再按 view 切服务列表与日志子视图
+const FLOAT_MODES = Object.freeze(['ball', 'expanded'])
+const VIEWS = Object.freeze(['runs', 'log'])
+// 模态层:设置 / 配置树 / 扫描勾选 / 新建编辑。同一时刻至多一层
+const MODALS = Object.freeze({
+  settings: Object.freeze({ title: '设置', label: '运行看板设置' }),
+  configs: Object.freeze({ title: '运行配置', label: '运行配置' }),
+  scan: Object.freeze({ title: '扫描结果', label: '扫描结果' }),
+  form: Object.freeze({ title: '运行配置', label: '运行配置表单' }),
+})
+// 实例从列表消失后日志子视图的回退:先回列表,不把一个没有实例的日志面留在屏幕上
+const RUN_GONE_TEXT = '实例已不在列表中'
+
+// 配置面板的结构契约:模态外壳只负责遮罩与焦点,内容按 view 分发到这几个主体。
+// 根属性与关闭按钮的 data 值在这里收口,模板与测试同源,改名字只改一处
+const PANEL_MARK = Object.freeze({ field: 'data-panel', name: 'configs', close: 'panel-close' })
+// 扫描勾选:每组一行、已存在于配置里的不可勾
+const SCAN_MARK = Object.freeze({ check: 'scan-check', save: 'scan-save', again: 'scan-again' })
+// 删除二次确认:确认态按钮保持实心底,避免和"取消"长成一模一样
+const CONFIRM_MARK = Object.freeze({ confirm: 'delete-confirm', cancel: 'delete-cancel' })
+// 配置树的四个动作 + 分组折叠标记
+const TREE_MARK = Object.freeze({
+  groupToggle: 'data-group-toggle',
+  edit: 'edit-config',
+  duplicate: 'duplicate-config',
+  delete: 'delete-config',
+  create: 'new-config',
+})
+// 表单提交 + 启动前任务的两个入口
+const FORM_MARK = Object.freeze({ save: 'form-save', beforeAdd: 'before-add' })
 /* LOGIC-END */
 
 /* SBUILD-BEGIN */
 // 包局部 token 层:overlay 条目脱离各栏容器, 必须自带 token;只引宿主 --dsw-alias-*,
 // 不留字面 fallback,规则内不写裸色值(暗色主题靠别名自动切换)
-const CSS = `
-.rd-overlay{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-shadow:var(--dsw-shadow-lv3);--rd-size-ball:${FLOAT_BALL_SIZE}px;position:fixed;inset:0;pointer-events:none;z-index:2147483647;font-size:12px;line-height:18px;color:var(--rd-text);font-family:inherit}
-.rd-overlay button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cursor:pointer}
-.rd-overlay button:disabled{opacity:.5;cursor:not-allowed}
-.rd-overlay *{box-sizing:border-box}
-.rd-ball{--rd-tone:var(--rd-text-dim);position:absolute;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:0;width:var(--rd-size-ball);height:var(--rd-size-ball);border-radius:50%;background:var(--rd-tone);color:var(--dsw-alias-bg-base);border:1px solid var(--rd-tone);box-shadow:var(--rd-shadow);pointer-events:auto;touch-action:none;user-select:none;z-index:3;transition:box-shadow .12s ease}
-/* 悬停环:环画在球外 3px,只画不接事件。伪元素若参与命中,命中区就被撑大 3px,
-   双击球时第二下会落进刚弹出的浮层,浮层把这一下当成"点在外面"而关掉自己 */
-.rd-ball::after{content:'';position:absolute;inset:-3px;border-radius:50%;box-shadow:0 0 0 3px var(--rd-bg-muted);opacity:0;pointer-events:none;transition:opacity .12s ease}
-.rd-ball:hover::after{opacity:1}
-.rd-ball--pending{visibility:hidden}
-.rd-ball--ok{--rd-tone:var(--rd-ok)}
-.rd-ball--warn{--rd-tone:var(--rd-warn)}
-.rd-ball--danger{--rd-tone:var(--rd-danger)}
-.rd-ball--idle{--rd-tone:var(--rd-bg-muted);background:var(--rd-bg);color:var(--rd-text-dim)}
-/* 键盘焦点环:浮层根是 pointer-events:none,宿主全局的焦点样式到不了这里,必须自带。
-   环画在球外 2px:球自己贴边摆放,内缩的环会被圆角吃掉一半 */
-.rd-ball:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
-.rd-overlay button:focus-visible,.rd-overlay [role="button"]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
-.rd-overlay .rd-drawer__grip:focus-visible{outline-offset:-1px}
-/* 球在侧滑窗形态下被窗挡住:形态仍是"三",此时球不参与 Tab,键盘操作窗口不是空转 */
-.rd-ball--covered{visibility:hidden}
-.rd-ball__mark{font-size:11px;line-height:11px;white-space:nowrap}
-.rd-ball__count{font-size:11px;line-height:12px;font-variant-numeric:tabular-nums}
-.rd-peek{position:absolute;z-index:2;display:flex;flex-direction:column;width:${PEEK_FALLBACK.width}px;max-height:${PEEK_FALLBACK.height}px;padding:6px;gap:2px;background:var(--rd-bg);border:1px solid var(--rd-border);border-radius:var(--rd-radius-md);box-shadow:var(--rd-shadow);pointer-events:auto;overflow:hidden}
-.rd-peek__head{display:flex;align-items:center;justify-content:space-between;padding:2px 6px 4px;color:var(--rd-text-dim);font-size:11px;line-height:16px}
-.rd-peek__list{display:flex;flex-direction:column;gap:2px;overflow-y:auto;min-height:0}
-.rd-peek__row{display:flex;align-items:center;gap:8px;min-height:28px;padding:0 6px;border-radius:var(--rd-radius-sm);text-align:left;width:100%}
-.rd-peek__row:hover{background:var(--rd-hover)}
-.rd-peek__name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text)}
-.rd-peek__dur{color:var(--rd-text-dim);font-variant-numeric:tabular-nums;font-family:var(--ds-font-family-code)}
-.rd-peek__foot{display:flex;gap:6px;padding-top:4px;border-top:.5px solid var(--rd-border)}
-.rd-peek__empty{padding:10px 6px;color:var(--rd-text-sub);text-align:center}
-.rd-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--rd-text-dim)}
-.rd-dot--ok{background:var(--rd-ok)}
-.rd-dot--warn{background:var(--rd-warn)}
-.rd-dot--danger{background:var(--rd-danger)}
-.rd-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:24px;padding:0 8px;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);white-space:nowrap}
-.rd-btn:hover{background:var(--rd-hover);color:var(--rd-text)}
-.rd-btn--icon{width:24px;height:24px;padding:0}
-.rd-btn--primary{background:var(--rd-accent);color:var(--dsw-alias-bg-base)}
-.rd-btn--primary:hover{background:var(--dsw-alias-button-primary-hover);color:var(--dsw-alias-bg-base)}
-.rd-btn--on{background:var(--rd-bg-muted);color:var(--rd-text)}
-.rd-drawers{position:fixed;inset:0;z-index:1;pointer-events:none}
-.rd-drawer{position:fixed;z-index:1;top:0;bottom:0;right:0;display:flex;flex-direction:column;background:var(--rd-bg);border-left:1px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto}
-.rd-drawer--active{border-left-color:var(--rd-accent)}
-.rd-drawer__grip{position:absolute;top:0;bottom:0;left:-3px;width:6px;cursor:col-resize;background:none;z-index:1;touch-action:none}
-.rd-drawer__grip:hover{background:var(--rd-accent);opacity:.4}
-.rd-drawer__head{display:flex;align-items:center;gap:8px;min-height:36px;padding:0 10px;border-bottom:.5px solid var(--rd-border)}
-.rd-drawer__name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text);font-size:13px}
-.rd-drawer__ord{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg-muted);color:var(--rd-text-sub);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}
-.rd-drawer__meta{color:var(--rd-text-dim);font-variant-numeric:tabular-nums;font-family:var(--ds-font-family-code)}
-.rd-drawer__bar{display:flex;align-items:center;gap:2px;min-height:32px;padding:0 6px;border-bottom:.5px solid var(--rd-border);flex-wrap:wrap;row-gap:2px}
-.rd-drawer__search{display:flex;align-items:center;gap:4px;flex:1;min-width:120px;height:22px;padding:0 6px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub)}
-.rd-drawer__search input{flex:1;min-width:0;height:18px;border:0;outline:0;background:none;color:var(--rd-text);font-family:inherit;font-size:12px}
-.rd-drawer__search input:focus-visible{outline:none}
-.rd-drawer__search:focus-within{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}
-.rd-drawer__hit{flex:none;color:var(--rd-text-dim);font-variant-numeric:tabular-nums;font-size:11px}
-.rd-font{display:inline-flex;align-items:center;gap:2px;flex:none}
-.rd-switch{position:relative;display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 4px;color:var(--rd-text-sub);cursor:pointer;white-space:nowrap}
-.rd-switch input[type="checkbox"]{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}
-.rd-switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}
-.rd-switch__thumb{position:absolute;top:1px;left:1px;width:13px;height:13px;border-radius:50%;background:var(--rd-bg);box-shadow:var(--rd-shadow);transition:transform .15s ease}
-.rd-switch input[type="checkbox"]:checked + .rd-switch__track{background:var(--rd-accent)}
-.rd-switch input[type="checkbox"]:checked + .rd-switch__track .rd-switch__thumb{transform:translateX(15px)}
-.rd-switch input[type="checkbox"]:focus-visible + .rd-switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
-.rd-switch input[type="checkbox"]:disabled + .rd-switch__track{opacity:.5}
-.rd-switch:not(:has(input[type="checkbox"]:disabled)):hover{color:var(--rd-text)}
-.rd-switch:has(input[type="checkbox"]:disabled){opacity:.5;cursor:not-allowed}
-.rd-drawer__log{flex:1;min-height:0;margin:0;padding:8px 10px;overflow:auto;background:var(--rd-bg-sub);color:var(--rd-text);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-.rd-drawer__log mark{background:color-mix(in srgb, var(--rd-warn) 40%, transparent);color:inherit;border-radius:2px}
-.rd-drawer__log [data-rd-current="1"]{background:color-mix(in srgb, var(--rd-accent) 16%, transparent);outline:1px solid color-mix(in srgb, var(--rd-accent) 45%, transparent);border-radius:2px}
-.rd-drawer__empty{padding:8px 10px;color:var(--rd-text-dim)}
-.rd-notice{position:fixed;z-index:4;right:16px;bottom:16px;max-width:360px;padding:6px 10px;border-radius:var(--rd-radius-sm);background:var(--rd-bg);border:1px solid var(--rd-border-strong);box-shadow:var(--rd-shadow);color:var(--rd-text);pointer-events:none}
-/* 代码详情页头部按钮:与宿主工具栏同一行,尺寸口径对齐工具条按钮(28px 高、6px 内边距) */
-.rd-runfile{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 8px;margin:0;border:1px solid var(--rd-border);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer}
-.rd-runfile:hover:not(:disabled){background:var(--rd-hover);border-color:var(--rd-border-strong);color:var(--rd-text)}
-.rd-runfile:focus-visible{outline:2px solid var(--rd-accent);outline-offset:1px}
-.rd-runfile:disabled{cursor:not-allowed;color:var(--rd-text-dim);border-color:var(--rd-border)}
-.rd-runfile[data-busy="1"]{color:var(--rd-warn)}
-.rd-runfile__mark{flex:none;font-size:10px;line-height:10px}
-/* ---- 配置管理面板(浮层内居中卡片,自带 token 作用域) ---- */
-.rd-panel__scrim{position:fixed;inset:0;background:transparent;pointer-events:auto;z-index:4}
-.rd-panel{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-accent-wash:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);--rd-danger-wash:color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;flex-direction:column;width:560px;max-width:calc(100vw - 32px);max-height:82vh;background:var(--rd-bg);border:1px solid var(--rd-border);border-radius:var(--rd-radius-lg);box-shadow:var(--rd-shadow);pointer-events:auto;color:var(--rd-text);z-index:5}
-.rd-panel__head{display:flex;align-items:center;gap:8px;min-height:40px;padding:0 12px;border-bottom:.5px solid var(--rd-border);flex:none}
-.rd-panel__title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:20px}
-.rd-panel__body{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow-y:auto}
-.rd-panel__foot{display:flex;align-items:center;gap:6px;padding:8px 12px;border-top:.5px solid var(--rd-border);flex:none}
-.rd-panel__foot .rd-panel__spacer{flex:1}
-.rd-panel__note{color:var(--rd-text-sub);font-size:12px;line-height:18px}
-.rd-panel__note--warn{color:var(--rd-warn)}
-.rd-panel__note--danger{color:var(--rd-danger)}
-.rd-panel__empty{padding:16px 4px;color:var(--rd-text-sub);text-align:center;font-size:13px;line-height:20px}
-.rd-panel__search{display:flex;align-items:center;gap:4px;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);flex:none}
-.rd-panel__search input{flex:1;min-width:0;height:22px;border:0;outline:0;background:none;color:var(--rd-text);font:inherit;font-size:12px}
-.rd-panel__search:focus-within{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}
-.rd-tree{display:flex;flex-direction:column;gap:2px}
-.rd-tree__group{border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm);overflow:hidden}
-.rd-tree__head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 8px;background:var(--rd-bg-muted);color:var(--rd-text-sub);text-align:left}
-.rd-tree__head:hover{color:var(--rd-text)}
-.rd-tree__chev{flex:none;width:12px;color:var(--rd-text-dim);font-size:11px;line-height:12px}
-.rd-tree__label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
-.rd-tree__count{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg);color:var(--rd-text-dim);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}
-.rd-tree__item{display:flex;align-items:center;gap:6px;min-height:36px;padding:4px 8px;border-top:.5px solid var(--rd-border)}
-.rd-tree__item:hover{background:var(--rd-hover)}
-.rd-tree__main{flex:1;min-width:0;display:flex;flex-direction:column;text-align:left}
-.rd-tree__name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text);font-size:12px;line-height:18px}
-.rd-tree__cmd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text-dim);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px}
-.rd-tree__acts{display:flex;align-items:center;gap:2px;flex:none;opacity:.75}
-.rd-tree__item:hover .rd-tree__acts,.rd-tree__acts:focus-within{opacity:1}
-.rd-scan__group{display:flex;flex-direction:column;gap:2px}
-.rd-scan__row{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm)}
-.rd-scan__row:hover{background:var(--rd-hover)}
-.rd-scan__row[data-exists="1"]{opacity:.6}
-.rd-scan__main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
-.rd-scan__name{color:var(--rd-text);font-size:12px;line-height:18px;overflow-wrap:anywhere}
-.rd-scan__meta{color:var(--rd-text-dim);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;overflow-wrap:anywhere}
-.rd-scan__tag{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg-muted);color:var(--rd-text-sub);font-size:11px;line-height:16px}
-.rd-form{display:flex;flex-direction:column;gap:10px}
-.rd-field{display:flex;flex-direction:column;gap:4px}
-.rd-field__label{color:var(--rd-text-sub);font-size:12px;line-height:18px}
-.rd-field__hint{color:var(--rd-text-dim);font-size:11px;line-height:16px}
-.rd-field__row{display:flex;gap:6px;align-items:center}
-.rd-input{flex:1;min-width:0;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);color:var(--rd-text);font:inherit;font-size:12px}
-.rd-input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}
-.rd-input--mono{font-family:var(--ds-font-family-code)}
-.rd-input--number{width:96px;flex:none}
-textarea.rd-input{height:auto;min-height:52px;padding:6px 8px;resize:vertical;line-height:18px}
-select.rd-input{padding-right:4px}
-.rd-seg{display:inline-flex;gap:2px;padding:2px;border-radius:var(--rd-radius-sm);background:var(--rd-bg-muted);flex:none}
-.rd-seg__opt{height:24px;padding:0 10px;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:12px;white-space:nowrap}
-.rd-seg__opt:hover{color:var(--rd-text)}
-.rd-seg__opt--on{background:var(--rd-accent);color:var(--dsw-alias-bg-base)}
-.rd-pairs{display:flex;flex-direction:column;gap:4px}
-.rd-pairs__row{display:flex;gap:4px;align-items:center}
-.rd-pairs__key{flex:none;width:140px}
-.rd-task{display:flex;flex-direction:column;gap:4px;padding:8px;border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub)}
-.rd-task__head{display:flex;align-items:center;gap:6px}
-.rd-task__title{flex:1;color:var(--rd-text-sub);font-size:12px;line-height:18px}
-.rd-btn--danger{color:var(--rd-danger)}
-.rd-btn--danger:hover{background:var(--rd-hover-danger);color:var(--rd-danger)}
-.rd-btn--confirm{background:var(--rd-danger);color:var(--dsw-alias-bg-base)}
-.rd-btn--confirm:hover{background:var(--rd-danger);color:var(--dsw-alias-bg-base);opacity:.9}
-.rd-confirm{display:flex;align-items:center;gap:6px;padding:8px;border-radius:var(--rd-radius-sm);background:var(--rd-danger-wash);color:var(--rd-text);font-size:12px;line-height:18px}
-.rd-confirm__text{flex:1;min-width:0}
-.rd-switch--inline{height:28px;gap:6px}
-`
+const CSS = [
+  ".rd-overlay{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);--rd-ball-size:44px;--rd-card-width:360px;--rd-card-height:480px;--rd-edge:8px;position:fixed;inset:0;pointer-events:none;z-index:2147483647;font-size:12px;line-height:18px;color:var(--rd-text);font-family:inherit}",
+  ".rd-overlay button{font:inherit;color:inherit;background:none;border:0;margin:0;padding:0;cursor:pointer}",
+  ".rd-overlay button:disabled{opacity:.5;cursor:not-allowed}",
+  ".rd-overlay *{box-sizing:border-box}",
+  "/* 唯一浮动根:球与展开态是同一元素的两个形态,由 position 与形状区分,不同时存在 */",
+  ".rd-float{position:absolute;pointer-events:auto;z-index:3}",
+  ".rd-float--ball{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:0;width:var(--rd-ball-size);height:var(--rd-ball-size);padding:0;border-radius:50%;background:var(--rd-tone);color:var(--dsw-alias-bg-base);border:1px solid var(--rd-tone);box-shadow:var(--rd-shadow);touch-action:none;user-select:none;transition:box-shadow .12s ease}",
+  ".rd-float--card{display:flex;flex-direction:column;width:min(var(--rd-card-width),calc(100vw - var(--rd-edge) * 2));max-height:min(var(--rd-card-height),calc(100vh - var(--rd-edge) * 2));background:var(--rd-bg);border:1px solid var(--rd-border);border-radius:var(--rd-radius-md);box-shadow:var(--rd-shadow);overflow:hidden}",
+  "/* 悬停环:环画在球外 3px,只画不接事件。伪元素若参与命中,命中区就被撑大 3px,",
+  "   点球时第二下会落进刚展开的卡片,卡片把这一下当成\"点在外面\"而收起自己 */",
+  ".rd-float--ball::after{content:'';position:absolute;inset:-3px;border-radius:50%;box-shadow:0 0 0 3px var(--rd-bg-muted);opacity:0;pointer-events:none;transition:opacity .12s ease}",
+  ".rd-float--ball:hover::after{opacity:1}",
+  ".rd-float--pending{visibility:hidden}",
+  ".rd-float--ok{--rd-tone:var(--rd-ok)}",
+  ".rd-float--warn{--rd-tone:var(--rd-warn)}",
+  ".rd-float--danger{--rd-tone:var(--rd-danger)}",
+  ".rd-float--idle{--rd-tone:var(--rd-bg-muted);background:var(--rd-bg);color:var(--rd-text-dim)}",
+  "/* 键盘焦点环:浮层根是 pointer-events:none,宿主全局的焦点样式到不了这里,必须自带。",
+  "   环画在球外 2px:球自己贴边摆放,内缩的环会被圆角吃掉一半 */",
+  ".rd-float:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}",
+  ".rd-overlay button:focus-visible,.rd-overlay [role=\"button\"]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+  ".rd-ball__mark{font-size:11px;line-height:11px;white-space:nowrap}",
+  ".rd-ball__count{font-size:11px;line-height:12px;font-variant-numeric:tabular-nums}",
+  "/* 展开态:头部 + 当前视图 + 底栏,视图占满中间,底栏常驻 */",
+  ".rd-float__head{display:flex;align-items:center;gap:6px;min-height:36px;padding:0 8px 0 10px;border-bottom:.5px solid var(--rd-border);flex:none}",
+  ".rd-float__title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text);font-size:13px;line-height:20px}",
+  ".rd-float__count{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg-muted);color:var(--rd-text-sub);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}",
+  ".rd-float__tools{display:flex;align-items:center;gap:2px;flex:none}",
+  ".rd-float__view{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}",
+  ".rd-float__foot{display:flex;align-items:center;gap:2px;min-height:34px;padding:4px 6px;border-top:.5px solid var(--rd-border);flex:none;flex-wrap:wrap;row-gap:2px}",
+  ".rd-float__spacer{flex:1}",
+  ".rd-runs{display:flex;flex-direction:column;gap:2px;padding:6px;overflow-y:auto;min-height:0}",
+  ".rd-runs__row{display:flex;align-items:center;gap:6px;min-height:32px;padding:0 4px 0 6px;border-radius:var(--rd-radius-sm)}",
+  ".rd-runs__row:hover{background:var(--rd-hover)}",
+  ".rd-runs__open{flex:1;min-width:0;display:flex;align-items:center;gap:8px;height:32px;text-align:left}",
+  ".rd-runs__name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text)}",
+  ".rd-runs__dur{flex:none;color:var(--rd-text-dim);font-variant-numeric:tabular-nums;font-family:var(--ds-font-family-code)}",
+  ".rd-runs__empty{padding:16px 8px;color:var(--rd-text-sub);text-align:center;font-size:13px;line-height:20px}",
+  ".rd-log{display:flex;flex-direction:column;min-height:0;flex:1}",
+  ".rd-log__tabs{display:flex;align-items:center;gap:2px;padding:4px 6px;border-bottom:.5px solid var(--rd-border);overflow-x:auto;flex:none}",
+  ".rd-log__tab{height:24px;padding:0 8px;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);white-space:nowrap;font-size:12px;line-height:16px}",
+  ".rd-log__tab:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  ".rd-log__tab--on{background:var(--rd-bg-muted);color:var(--rd-text)}",
+  ".rd-log__bar{display:flex;align-items:center;gap:2px;min-height:32px;padding:2px 6px;border-bottom:.5px solid var(--rd-border);flex-wrap:wrap;row-gap:2px;flex:none}",
+  ".rd-log__search{display:flex;align-items:center;gap:4px;flex:1;min-width:110px;height:22px;padding:0 6px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub)}",
+  ".rd-log__search input{flex:1;min-width:0;height:18px;border:0;outline:0;background:none;color:var(--rd-text);font-family:inherit;font-size:12px}",
+  ".rd-log__search input:focus-visible{outline:none}",
+  ".rd-log__search:focus-within{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}",
+  ".rd-log__hit{flex:none;color:var(--rd-text-dim);font-variant-numeric:tabular-nums;font-size:11px}",
+  ".rd-font{display:inline-flex;align-items:center;gap:2px;flex:none}",
+  ".rd-switch{position:relative;display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 4px;color:var(--rd-text-sub);cursor:pointer;white-space:nowrap}",
+  ".rd-switch input[type=\"checkbox\"]{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}",
+  ".rd-switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}",
+  ".rd-switch__thumb{position:absolute;top:1px;left:1px;width:13px;height:13px;border-radius:50%;background:var(--rd-bg);box-shadow:var(--rd-shadow);transition:transform .15s ease}",
+  ".rd-switch input[type=\"checkbox\"]:checked + .rd-switch__track{background:var(--rd-accent)}",
+  ".rd-switch input[type=\"checkbox\"]:checked + .rd-switch__track .rd-switch__thumb{transform:translateX(15px)}",
+  ".rd-switch input[type=\"checkbox\"]:focus-visible + .rd-switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+  ".rd-switch input[type=\"checkbox\"]:disabled + .rd-switch__track{opacity:.5}",
+  ".rd-switch:not(:has(input[type=\"checkbox\"]:disabled)):hover{color:var(--rd-text)}",
+  ".rd-switch:has(input[type=\"checkbox\"]:disabled){opacity:.5;cursor:not-allowed}",
+  ".rd-log__body{flex:1;min-height:0;margin:0;padding:8px 10px;overflow:auto;background:var(--rd-bg-sub);color:var(--rd-text);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;white-space:pre-wrap;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}",
+  ".rd-log__body mark{background:color-mix(in srgb, var(--rd-warn) 40%, transparent);color:inherit;border-radius:2px}",
+  ".rd-log__body [data-rd-current=\"1\"]{background:color-mix(in srgb, var(--rd-accent) 16%, transparent);outline:1px solid color-mix(in srgb, var(--rd-accent) 45%, transparent);border-radius:2px}",
+  ".rd-log__empty{padding:8px 10px;color:var(--rd-text-dim)}",
+  ".rd-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--rd-text-dim)}",
+  ".rd-dot--ok{background:var(--rd-ok)}",
+  ".rd-dot--warn{background:var(--rd-warn)}",
+  ".rd-dot--danger{background:var(--rd-danger)}",
+  ".rd-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:24px;padding:0 8px;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);white-space:nowrap}",
+  ".rd-btn:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  ".rd-btn--icon{width:24px;height:24px;padding:0}",
+  ".rd-btn--primary{background:var(--rd-accent);color:var(--dsw-alias-bg-base)}",
+  ".rd-btn--primary:hover{background:var(--dsw-alias-button-primary-hover);color:var(--dsw-alias-bg-base)}",
+  ".rd-btn--on{background:var(--rd-bg-muted);color:var(--rd-text)}",
+  ".rd-btn--danger{color:var(--rd-danger)}",
+  ".rd-btn--danger:hover{background:var(--rd-hover-danger);color:var(--rd-danger)}",
+  ".rd-btn--confirm{background:var(--rd-danger);color:var(--dsw-alias-bg-base)}",
+  ".rd-btn--confirm:hover{background:var(--rd-danger);color:var(--dsw-alias-bg-base);opacity:.9}",
+  ".rd-notice{position:fixed;z-index:4;right:16px;bottom:16px;max-width:360px;padding:6px 10px;border-radius:var(--rd-radius-sm);background:var(--rd-bg);border:1px solid var(--rd-border-strong);box-shadow:var(--rd-shadow);color:var(--rd-text);pointer-events:none}",
+  "/* 代码详情页头部按钮:与宿主工具栏同一行,尺寸口径对齐工具条按钮(28px 高、6px 内边距) */",
+  ".rd-runfile{--rd-accent:var(--dsw-alias-brand-primary);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-radius-sm:var(--dsw-radius-sm);display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 8px;margin:0;border:1px solid var(--rd-border);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer}",
+  ".rd-runfile:hover:not(:disabled){background:var(--rd-hover);border-color:var(--rd-border-strong);color:var(--rd-text)}",
+  ".rd-runfile:focus-visible{outline:2px solid var(--rd-accent);outline-offset:1px}",
+  ".rd-runfile:disabled{cursor:not-allowed;color:var(--rd-text-dim);border-color:var(--rd-border)}",
+  ".rd-runfile[data-busy=\"1\"]{color:var(--rd-warn)}",
+  ".rd-runfile__mark{flex:none;font-size:10px;line-height:10px}",
+  "/* ---- 模态:遮罩 + 居中卡片。遮罩接指针,卡片 aria-modal=true,焦点在卡片内循环 */",
+  ".rd-modal{position:fixed;inset:0;z-index:5;display:flex;align-items:center;justify-content:center;padding:24px;pointer-events:auto;background:color-mix(in srgb, var(--dsw-alias-label-primary) 45%, transparent);animation:rd-fade .15s ease-out}",
+  "@keyframes rd-fade{from{opacity:0}}",
+  ".rd-modal__card{display:flex;flex-direction:column;width:min(560px,calc(100vw - 32px));max-height:82vh;background:var(--rd-bg);border:1px solid var(--rd-border);border-radius:var(--rd-radius-lg);box-shadow:var(--rd-shadow);color:var(--rd-text);overflow:hidden}",
+  ".rd-modal__card:focus-visible{outline:none}",
+  ".rd-modal__card--wide{width:min(760px,calc(100vw - 32px))}",
+  ".rd-modal__head{display:flex;align-items:center;gap:8px;min-height:40px;padding:0 12px;border-bottom:.5px solid var(--rd-border);flex:none}",
+  ".rd-modal__title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:20px}",
+  ".rd-modal__body{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow-y:auto}",
+  ".rd-modal__note{color:var(--rd-text-sub);font-size:12px;line-height:18px}",
+  ".rd-modal__note--warn{color:var(--rd-warn)}",
+  ".rd-modal__note--danger{color:var(--rd-danger)}",
+  ".rd-modal__empty{padding:16px 4px;color:var(--rd-text-sub);text-align:center;font-size:13px;line-height:20px}",
+  ".rd-modal__search{display:flex;align-items:center;gap:4px;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);flex:none}",
+  ".rd-modal__search input{flex:1;min-width:0;height:22px;border:0;outline:0;background:none;color:var(--rd-text);font:inherit;font-size:12px}",
+  ".rd-modal__search:focus-within{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}",
+  ".rd-tree{display:flex;flex-direction:column;gap:2px}",
+  ".rd-tree__group{border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm);overflow:hidden}",
+  ".rd-tree__head{display:flex;align-items:center;gap:6px;width:100%;height:28px;padding:0 8px;background:var(--rd-bg-muted);color:var(--rd-text-sub);text-align:left}",
+  ".rd-tree__head:hover{color:var(--rd-text)}",
+  ".rd-tree__chev{flex:none;width:12px;color:var(--rd-text-dim);font-size:11px;line-height:12px}",
+  ".rd-tree__label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}",
+  ".rd-tree__count{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg);color:var(--rd-text-dim);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}",
+  ".rd-tree__item{display:flex;align-items:center;gap:6px;min-height:36px;padding:4px 8px;border-top:.5px solid var(--rd-border)}",
+  ".rd-tree__item:hover{background:var(--rd-hover)}",
+  ".rd-tree__main{flex:1;min-width:0;display:flex;flex-direction:column;text-align:left}",
+  ".rd-tree__name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text);font-size:12px;line-height:18px}",
+  ".rd-tree__cmd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text-dim);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px}",
+  ".rd-tree__acts{display:flex;align-items:center;gap:2px;flex:none;opacity:.75}",
+  ".rd-tree__item:hover .rd-tree__acts,.rd-tree__acts:focus-within{opacity:1}",
+  ".rd-scan__group{display:flex;flex-direction:column;gap:2px}",
+  ".rd-scan__row{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm)}",
+  ".rd-scan__row:hover{background:var(--rd-hover)}",
+  ".rd-scan__row[data-exists=\"1\"]{opacity:.6}",
+  ".rd-scan__main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}",
+  ".rd-scan__name{color:var(--rd-text);font-size:12px;line-height:18px;overflow-wrap:anywhere}",
+  ".rd-scan__meta{color:var(--rd-text-dim);font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;overflow-wrap:anywhere}",
+  ".rd-scan__tag{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg-muted);color:var(--rd-text-sub);font-size:11px;line-height:16px}",
+  ".rd-form{display:flex;flex-direction:column;gap:10px}",
+  ".rd-field{display:flex;flex-direction:column;gap:4px}",
+  ".rd-field__label{color:var(--rd-text-sub);font-size:12px;line-height:18px}",
+  ".rd-field__hint{color:var(--rd-text-dim);font-size:11px;line-height:16px}",
+  ".rd-field__row{display:flex;gap:6px;align-items:center}",
+  ".rd-input{flex:1;min-width:0;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);color:var(--rd-text);font:inherit;font-size:12px}",
+  ".rd-input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}",
+  ".rd-input--mono{font-family:var(--ds-font-family-code)}",
+  ".rd-input--number{width:96px;flex:none}",
+  "textarea.rd-input{height:auto;min-height:52px;padding:6px 8px;resize:vertical;line-height:18px}",
+  "select.rd-input{padding-right:4px}",
+  ".rd-seg{display:inline-flex;gap:2px;padding:2px;border-radius:var(--rd-radius-sm);background:var(--rd-bg-muted);flex:none}",
+  ".rd-seg__opt{height:24px;padding:0 10px;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:12px;white-space:nowrap}",
+  ".rd-seg__opt:hover{color:var(--rd-text)}",
+  ".rd-seg__opt--on{background:var(--rd-accent);color:var(--dsw-alias-bg-base)}",
+  ".rd-pairs{display:flex;flex-direction:column;gap:4px}",
+  ".rd-pairs__row{display:flex;gap:4px;align-items:center}",
+  ".rd-pairs__key{flex:none;width:140px}",
+  ".rd-task{display:flex;flex-direction:column;gap:4px;padding:8px;border:.5px solid var(--rd-border);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub)}",
+  ".rd-task__head{display:flex;align-items:center;gap:6px}",
+  ".rd-task__title{flex:1;color:var(--rd-text-sub);font-size:12px;line-height:18px}",
+  ".rd-confirm{display:flex;align-items:center;gap:6px;padding:8px;border-radius:var(--rd-radius-sm);background:var(--rd-danger-wash);color:var(--rd-text);font-size:12px;line-height:18px}",
+  ".rd-confirm__text{flex:1;min-width:0}",
+  ".rd-switch--inline{height:28px;gap:6px}",
+  ".rd-panel{display:flex;flex-direction:column;gap:8px;min-height:0;flex:1}",
+  ".rd-panel__search{display:flex;align-items:center;gap:6px;flex:none;height:28px;padding:0 8px;border:.5px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg-sub);color:var(--rd-text-dim)}",
+  ".rd-panel__search input{flex:1;min-width:0;height:24px;border:0;background:transparent;color:var(--rd-text);font:inherit;font-size:12px}",
+  ".rd-panel__search input:focus-visible{outline:none}",
+  ".rd-panel__search:focus-within{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:0}",
+  ".rd-panel__empty{padding:16px 4px;color:var(--rd-text-sub);text-align:center;font-size:13px;line-height:20px}",
+  ".rd-panel__note{color:var(--rd-text-sub);font-size:12px;line-height:18px}",
+  ".rd-panel__note--danger{color:var(--rd-danger)}",
+  ".rd-panel__foot{display:flex;align-items:center;gap:6px;flex:none;padding-top:6px}",
+  ".rd-panel__spacer{flex:1}",
+].join(String.fromCharCode(10))
 /* SBUILD-END */
 
 /* SETTINGS-BUILD-BEGIN */
@@ -289,79 +320,76 @@ const settingsBuild = (React, h) => {
     Object.freeze({ key: 'runtimes', label: '运行库' }),
     Object.freeze({ key: 'data', label: '数据' }),
   ])
-  const SETTINGS_CSS = `
-.rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}
-.rd-set *{box-sizing:border-box}
-/* 侧滑同风格:右侧贴边、无遮罩、背景可交互,不是模态。
-   根节点必须自己占满浮层:内部面板是 fixed,fixed 子节点不参与父级尺寸,
-   否则 aside 高度塌成 0(Playwright 与读屏都把整块判成不可见) */
-.rd-set{position:absolute;inset:0;pointer-events:none}
-.rd-set__panel{position:absolute;top:0;right:0;bottom:0;width:420px;max-width:92vw;display:flex;flex-direction:column;background:var(--rd-bg-sub);border-left:.5px solid var(--rd-border);box-shadow:var(--rd-shadow);pointer-events:auto;animation:rd-set-slide .16s ease-out}
-@keyframes rd-set-slide{from{transform:translateX(24px);opacity:0}}
-.rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}
-.rd-set__title{display:grid;gap:2px;min-width:0}
-.rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}
-.rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}
-.rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}
-.rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}
-.rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}
-.rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}
-.rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
-.rd-set__tab--on{color:var(--rd-text);border-bottom-color:var(--rd-accent);font-weight:600}
-.rd-set__card{background:var(--rd-card);border:.5px solid var(--rd-card-border);border-radius:var(--rd-radius-md);padding:10px 16px}
-.rd-set__card h3{margin:0 0 8px;font-size:14px;line-height:22px;font-weight:600}
-.rd-set__hint{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}
-.rd-set__hint--dim{color:var(--rd-text-dim)}
-.rd-set__row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;padding:8px 0;border-top:.5px solid var(--rd-border)}
-.rd-set__row:first-of-type{border-top:0}
-.rd-set__row-text{display:grid;gap:2px;min-width:0}
-.rd-set__row-label{font-size:14px;line-height:22px}
-.rd-set__row-desc{font-size:12px;line-height:18px;color:var(--rd-text-dim)}
-.rd-set__field{display:inline-flex;align-items:center;gap:8px;flex:none}
-.rd-set__input{width:72px;height:32px;padding:0 8px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:14px;text-align:right}
-.rd-set__input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
-.rd-set__unit{font-size:11px;line-height:16px;color:var(--rd-text-dim);white-space:nowrap}
-.rd-set__btn{height:32px;padding:0 12px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:transparent;color:var(--rd-text);font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}
-.rd-set__btn:hover:not(:disabled){background:var(--rd-hover)}
-.rd-set__btn--primary{background:var(--rd-accent);border-color:var(--rd-accent);color:var(--dsw-alias-bg-base)}
-.rd-set__btn--primary:hover:not(:disabled){background:var(--rd-accent-deep)}
-.rd-set__btn--danger{color:var(--rd-danger)}
-.rd-set__btn--danger:hover:not(:disabled){background:var(--rd-hover-danger)}
-.rd-set__btn:disabled{opacity:.5;cursor:not-allowed}
-.rd-set__list{display:grid;gap:2px}
-.rd-set__item{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;padding:6px 8px;border-radius:var(--rd-radius-sm)}
-.rd-set__item:hover{background:var(--rd-hover)}
-.rd-set__item--pick{cursor:pointer}
-.rd-set__item-main{display:grid;gap:2px;min-width:0}
-.rd-set__item-name{font-size:13px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rd-set__path{font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--rd-text-sub);word-break:break-all}
-.rd-set__badge{flex:none;display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:16px;color:var(--rd-text-sub);background:var(--rd-bg-muted)}
-.rd-set__badge--ok{color:var(--rd-ok);background:color-mix(in srgb,var(--rd-ok) 12%,transparent)}
-.rd-set__badge--warn{color:var(--rd-warn);background:color-mix(in srgb,var(--rd-warn) 12%,transparent)}
-.rd-set__badge--danger{color:var(--rd-danger);background:color-mix(in srgb,var(--rd-danger) 12%,transparent)}
-/* 多选行内的勾选用开关形态(track 胶囊 + thumb 圆点),原生 checkbox 保留但视觉隐藏 */
-.rd-set__switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer}
-.rd-set__switch input[type="checkbox"]{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);border:0}
-.rd-set__switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}
-.rd-set__switch__thumb{position:absolute;top:3px;left:3px;width:13px;height:13px;border-radius:50%;background:var(--dsw-alias-bg-base);transition:transform .15s ease}
-.rd-set__switch input[type="checkbox"]:checked + .rd-set__switch__track{background:var(--rd-accent)}
-.rd-set__switch input[type="checkbox"]:checked + .rd-set__switch__track > .rd-set__switch__thumb{transform:translateX(15px)}
-.rd-set__switch input[type="checkbox"]:focus-visible + .rd-set__switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}
-.rd-set__switch input[type="checkbox"]:disabled + .rd-set__switch__track{opacity:.5}
-.rd-set__switch:hover .rd-set__switch__track{box-shadow:0 0 0 3px var(--rd-bg-muted)}
-.rd-set__empty{padding:16px 0;text-align:center;font-size:14px;line-height:22px;color:var(--rd-text-sub)}
-.rd-set__error{margin:0;font-size:13px;line-height:20px;color:var(--rd-text)}
-.rd-set__error::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--rd-danger);vertical-align:middle}
-.rd-set__notice{margin:0;font-size:13px;line-height:20px;color:var(--rd-warn)}
-.rd-set__entry{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:28px;padding:0 8px;border:0;border-top:.5px solid var(--rd-border);background:transparent;color:var(--rd-text-sub);font:inherit;font-size:12px;cursor:pointer}
-.rd-set__entry:hover{background:var(--rd-hover);color:var(--rd-text)}
-/* 入口挂在浮层底栏里时跟着底栏走:去掉自身顶边框与整行宽度,与另外三个按钮同高 */
-.rd-peek__foot .rd-set__entry{flex:none;width:auto;height:24px;padding:0 8px;border-top:0;border-radius:var(--rd-radius-sm);justify-content:center;margin-left:auto}
-.rd-peek__foot .rd-set__entry:hover{background:var(--rd-hover)}
-.rd-peek__foot .rd-set__entry[aria-expanded="true"]{background:var(--rd-bg-muted);color:var(--rd-text)}
-.rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 16px;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}
-.rd-set__health b{font-weight:600;color:var(--rd-text-sub)}
-`
+  const SETTINGS_CSS = [
+  ".rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}",
+  ".rd-set *{box-sizing:border-box}",
+  "/* 模态内容:外壳(遮罩 + 卡片 + 焦点困住)由 client.js 的 ModalShell 提供,",
+  "   这里只负责卡片内部的骨架——头部、分区页签与滚动主体 */",
+  ".rd-set{flex:1 1 auto;min-height:0}",
+  ".rd-set__head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px;border-bottom:.5px solid var(--rd-border)}",
+  ".rd-set__title{display:grid;gap:2px;min-width:0}",
+  ".rd-set__title h2{margin:0;font-size:18px;line-height:26px;font-weight:600}",
+  ".rd-set__title p{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
+  ".rd-set__close{flex:none;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--rd-radius-sm);color:var(--rd-text-sub);font-size:16px;line-height:1}",
+  ".rd-set__close:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  ".rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}",
+  ".rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border)}",
+  ".rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer}",
+  ".rd-set__tab--on{color:var(--rd-text);border-bottom-color:var(--rd-accent);font-weight:600}",
+  ".rd-set__card{background:var(--rd-card);border:.5px solid var(--rd-card-border);border-radius:var(--rd-radius-md);padding:10px 16px}",
+  ".rd-set__card h3{margin:0 0 8px;font-size:14px;line-height:22px;font-weight:600}",
+  ".rd-set__hint{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
+  ".rd-set__hint--dim{color:var(--rd-text-dim)}",
+  ".rd-set__row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;padding:8px 0;border-top:.5px solid var(--rd-border)}",
+  ".rd-set__row:first-of-type{border-top:0}",
+  ".rd-set__row-text{display:grid;gap:2px;min-width:0}",
+  ".rd-set__row-label{font-size:14px;line-height:22px}",
+  ".rd-set__row-desc{font-size:12px;line-height:18px;color:var(--rd-text-dim)}",
+  ".rd-set__field{display:inline-flex;align-items:center;gap:8px;flex:none}",
+  ".rd-set__input{width:72px;height:32px;padding:0 8px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:var(--rd-bg);color:var(--rd-text);font:inherit;font-size:14px;text-align:right}",
+  ".rd-set__input:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+  ".rd-set__unit{font-size:11px;line-height:16px;color:var(--rd-text-dim);white-space:nowrap}",
+  ".rd-set__btn{height:32px;padding:0 12px;border:1px solid var(--rd-border-strong);border-radius:var(--rd-radius-sm);background:transparent;color:var(--rd-text);font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}",
+  ".rd-set__btn:hover:not(:disabled){background:var(--rd-hover)}",
+  ".rd-set__btn--primary{background:var(--rd-accent);border-color:var(--rd-accent);color:var(--dsw-alias-bg-base)}",
+  ".rd-set__btn--primary:hover:not(:disabled){background:var(--rd-accent-deep)}",
+  ".rd-set__btn--danger{color:var(--rd-danger)}",
+  ".rd-set__btn--danger:hover:not(:disabled){background:var(--rd-hover-danger)}",
+  ".rd-set__btn:disabled{opacity:.5;cursor:not-allowed}",
+  ".rd-set__list{display:grid;gap:2px}",
+  ".rd-set__item{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;padding:6px 8px;border-radius:var(--rd-radius-sm)}",
+  ".rd-set__item:hover{background:var(--rd-hover)}",
+  ".rd-set__item--pick{cursor:pointer}",
+  ".rd-set__item-main{display:grid;gap:2px;min-width:0}",
+  ".rd-set__item-name{font-size:13px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+  ".rd-set__path{font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--rd-text-sub);word-break:break-all}",
+  ".rd-set__badge{flex:none;display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;line-height:16px;color:var(--rd-text-sub);background:var(--rd-bg-muted)}",
+  ".rd-set__badge--ok{color:var(--rd-ok);background:color-mix(in srgb,var(--rd-ok) 12%,transparent)}",
+  ".rd-set__badge--warn{color:var(--rd-warn);background:color-mix(in srgb,var(--rd-warn) 12%,transparent)}",
+  ".rd-set__badge--danger{color:var(--rd-danger);background:color-mix(in srgb,var(--rd-danger) 12%,transparent)}",
+  "/* 多选行内的勾选用开关形态(track 胶囊 + thumb 圆点),原生 checkbox 保留但视觉隐藏 */",
+  ".rd-set__switch{display:inline-flex;align-items:center;gap:8px;cursor:pointer}",
+  ".rd-set__switch input[type=\"checkbox\"]{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);border:0}",
+  ".rd-set__switch__track{position:relative;flex:none;width:34px;height:19px;border-radius:999px;background:var(--rd-bg-muted);transition:background .15s ease}",
+  ".rd-set__switch__thumb{position:absolute;top:3px;left:3px;width:13px;height:13px;border-radius:50%;background:var(--dsw-alias-bg-base);transition:transform .15s ease}",
+  ".rd-set__switch input[type=\"checkbox\"]:checked + .rd-set__switch__track{background:var(--rd-accent)}",
+  ".rd-set__switch input[type=\"checkbox\"]:checked + .rd-set__switch__track > .rd-set__switch__thumb{transform:translateX(15px)}",
+  ".rd-set__switch input[type=\"checkbox\"]:focus-visible + .rd-set__switch__track{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+  ".rd-set__switch input[type=\"checkbox\"]:disabled + .rd-set__switch__track{opacity:.5}",
+  ".rd-set__switch:hover .rd-set__switch__track{box-shadow:0 0 0 3px var(--rd-bg-muted)}",
+  ".rd-set__empty{padding:16px 0;text-align:center;font-size:14px;line-height:22px;color:var(--rd-text-sub)}",
+  ".rd-set__error{margin:0;font-size:13px;line-height:20px;color:var(--rd-text)}",
+  ".rd-set__error::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--rd-danger);vertical-align:middle}",
+  ".rd-set__notice{margin:0;font-size:13px;line-height:20px;color:var(--rd-warn)}",
+  ".rd-set__entry{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:28px;padding:0 8px;border:0;background:transparent;color:var(--rd-text-sub);font:inherit;font-size:12px;cursor:pointer}",
+  ".rd-set__entry:hover{background:var(--rd-hover);color:var(--rd-text)}",
+  "/* 入口挂在展开卡片的底栏里:与另外三个按钮同高,模态打开时保持按下的视觉 */",
+  ".rd-float__foot .rd-set__entry{flex:none;width:auto;height:24px;padding:0 8px;border-radius:var(--rd-radius-sm);justify-content:center}",
+  ".rd-float__foot .rd-set__entry:hover{background:var(--rd-hover)}",
+  ".rd-float__foot .rd-set__entry[aria-expanded=\"true\"]{background:var(--rd-bg-muted);color:var(--rd-text)}",
+  ".rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 16px;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}",
+  ".rd-set__health b{font-weight:600;color:var(--rd-text-sub)}",
+].join(String.fromCharCode(10))
 
   function ensureSettingsStyle(document) {
     const doc = document ?? (typeof window === 'undefined' ? null : window.document)
@@ -386,14 +414,14 @@ const settingsBuild = (React, h) => {
       if (doFetch === null) throw new Error('当前环境没有 fetch')
       const headers = { ...(init.headers ?? {}) }
       if (init.body !== undefined) headers['content-type'] = 'application/json'
-      const response = await doFetch(`${base}${path}`, { credentials: 'same-origin', ...init, headers })
+      const response = await doFetch(base + path, { credentials: 'same-origin', ...init, headers })
       const text = await response.text()
       let body = null
       try { body = text === '' ? null : JSON.parse(text) } catch { body = text }
       if (!response.ok) {
-        const error = new Error(errorTextOf(body?.error) || `请求失败: ${response.status}`)
+        const error = new Error(errorTextOf(body?.error) || '请求失败: ' + response.status)
         error.status = response.status
-        error.code = body?.error?.code ?? `http/${response.status}`
+        error.code = body?.error?.code ?? 'http/' + response.status
         error.body = body
         throw error
       }
@@ -406,7 +434,7 @@ const settingsBuild = (React, h) => {
       readRuntimes: () => call('/runtimes'),
       detectRuntimes: () => call('/runtimes/detect?dryRun=1'),
       registerRuntime: (entry) => call('/runtimes', { method: 'POST', body: JSON.stringify(entry) }),
-      removeRuntime: (kind, id) => call(`/runtimes/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, {
+      removeRuntime: (kind, id) => call('/runtimes/' + encodeURIComponent(kind) + '/' + encodeURIComponent(id), {
         method: 'DELETE',
         headers: { 'content-type': 'application/json' },
       }),
@@ -427,8 +455,8 @@ const settingsBuild = (React, h) => {
       kind,
       entries: (Array.isArray(detected?.[kind]) ? detected[kind] : []).map((entry) => ({
         kind,
-        id: `${kind}${String(entry.version ?? 'unknown').split('.')[0]}`,
-        label: `${kind} ${entry.version ?? 'unknown'}`,
+        id: kind + String(entry.version ?? 'unknown').split('.')[0],
+        label: kind + ' ' + (entry.version ?? 'unknown'),
         path: entry.path,
         version: entry.version ?? null,
       })),
@@ -464,8 +492,9 @@ const settingsBuild = (React, h) => {
   }
 
   /**
-   * 设置面板:与侧滑窗同风格(右侧贴边、无遮罩遮罩),不是模态。
-   * `onClose` 由浮层提供;`api` 与 `runs` 缺省时面板自己拉。
+   * 设置面板的内容:由调用方的 ModalShell 套进遮罩与 dialog 卡片里,
+   * 因此这里既不带遮罩也不带 aria-modal(那一层由外壳承担)。
+   * onClose 由浮层提供,api 与 runs 缺省时面板自己拉
    */
   function SettingsPanel({ api, runs: runsProp, onClose } = {}) {
     const client = React.useMemo(() => api ?? createSettingsApi(), [api])
@@ -539,7 +568,7 @@ const settingsBuild = (React, h) => {
         const groups = filterUnregistered(groupDetected(body?.detected), pool ?? {})
         setDetected(groups)
         const initial = {}
-        for (const group of groups) for (const entry of group.entries) initial[`${entry.kind}/${entry.path}`] = true
+        for (const group of groups) for (const entry of group.entries) initial[entry.kind + '/' + entry.path] = true
         setPicked(initial)
         if (groups.length === 0) setNotice('本机没有探测到新的运行时')
       } catch (cause) {
@@ -553,7 +582,7 @@ const settingsBuild = (React, h) => {
       setBusy('register')
       setError('')
       try {
-        const chosen = detected.flatMap((group) => group.entries.filter((entry) => picked[`${entry.kind}/${entry.path}`] === true))
+        const chosen = detected.flatMap((group) => group.entries.filter((entry) => picked[entry.kind + '/' + entry.path] === true))
         for (const entry of chosen) {
           await client.registerRuntime({ kind: entry.kind, id: entry.id, path: entry.path, version: entry.version })
         }
@@ -561,7 +590,7 @@ const settingsBuild = (React, h) => {
         setPicked({})
         const body = await client.readRuntimes()
         setPool(body?.pool ?? {})
-        setNotice(`已登记 ${chosen.length} 条`)
+        setNotice('已登记 ' + chosen.length + ' 条')
       } catch (cause) {
         setError(cause?.message ?? String(cause))
       } finally {
@@ -570,7 +599,7 @@ const settingsBuild = (React, h) => {
     }
 
     const remove = async (kind, id) => {
-      setBusy(`remove:${kind}/${id}`)
+      setBusy('remove:' + kind + '/' + id)
       setError('')
       try {
         const body = await client.removeRuntime(kind, id)
@@ -587,7 +616,7 @@ const settingsBuild = (React, h) => {
       setError('')
       try {
         const body = await client.clearHistory()
-        setNotice(`已清空 ${body?.cleared?.length ?? 0} 条历史记录`)
+        setNotice('已清空 ' + (body?.cleared?.length ?? 0) + ' 条历史记录')
       } catch (cause) {
         setError(cause?.message ?? String(cause))
       } finally {
@@ -602,7 +631,7 @@ const settingsBuild = (React, h) => {
         role: 'tab',
         'data-tab': item.key,
         'aria-selected': tab === item.key ? 'true' : 'false',
-        className: `rd-set__tab${tab === item.key ? ' rd-set__tab--on' : ''}`,
+        className: 'rd-set__tab' + (tab === item.key ? ' rd-set__tab--on' : ''),
         onClick: () => setTab(item.key),
       }, item.label)))
 
@@ -629,12 +658,12 @@ const settingsBuild = (React, h) => {
     const concurrencyPane = settings === null ? null : h(React.Fragment, null,
       h('div', { className: 'rd-set__card' },
         h('h3', null, '并发上限'),
-        fieldOf('全局实例上限', `同时运行的服务数上限, ${settings.limits.maxConcurrent.min}-${settings.limits.maxConcurrent.max}`, 'maxConcurrent', settings.limits.maxConcurrent),
-        fieldOf('单配置实例上限', `同一配置最多几份实例, ${settings.limits.instanceLimit.min}-${settings.limits.instanceLimit.max};配置自身可覆盖`, 'instanceLimit', settings.limits.instanceLimit)),
+        fieldOf('全局实例上限', '同时运行的服务数上限, ' + settings.limits.maxConcurrent.min + '-' + settings.limits.maxConcurrent.max, 'maxConcurrent', settings.limits.maxConcurrent),
+        fieldOf('单配置实例上限', '同一配置最多几份实例, ' + settings.limits.instanceLimit.min + '-' + settings.limits.instanceLimit.max + ';配置自身可覆盖', 'instanceLimit', settings.limits.instanceLimit)),
       h('div', { className: 'rd-set__row' },
         h('div', { className: 'rd-set__row-text' },
           h('span', { className: 'rd-set__row-label', 'data-applied': settings.applied === true ? '1' : '0' }, settings.applied === true ? '当前生效值' : '尚未生效'),
-          h('span', { className: 'rd-set__row-desc' }, `运行中: ${settings.active.maxConcurrent} / 已保存: ${settings.settings.maxConcurrent}`)),
+          h('span', { className: 'rd-set__row-desc' }, '运行中: ' + settings.active.maxConcurrent + ' / 已保存: ' + settings.settings.maxConcurrent)),
         h('button', {
           type: 'button',
           className: 'rd-set__btn rd-set__btn--primary',
@@ -646,16 +675,16 @@ const settingsBuild = (React, h) => {
     const runtimeRows = (kind) => {
       const entries = Array.isArray(pool?.[kind]) ? pool[kind] : []
       if (entries.length === 0) return h('p', { className: 'rd-set__hint rd-set__hint--dim' }, '未登记')
-      return h('div', { className: 'rd-set__list' }, ...entries.map((entry) => h('div', { key: `${kind}/${entry.id}`, className: 'rd-set__item', 'data-runtime': `${kind}/${entry.id}` },
+      return h('div', { className: 'rd-set__list' }, ...entries.map((entry) => h('div', { key: kind + '/' + entry.id, className: 'rd-set__item', 'data-runtime': kind + '/' + entry.id },
         h('div', { className: 'rd-set__item-main' },
-          h('span', { className: 'rd-set__item-name' }, `${entry.label ?? entry.id}${entry.version === null || entry.version === undefined ? '' : ` · ${entry.version}`}`),
+          h('span', { className: 'rd-set__item-name' }, (entry.label ?? entry.id) + (entry.version === null || entry.version === undefined ? '' : ' · ' + entry.version)),
           h('span', { className: 'rd-set__path' }, entry.path)),
         h('button', {
           type: 'button',
           className: 'rd-set__btn rd-set__btn--danger',
           disabled: busy !== '',
           title: '从运行库池注销',
-          'aria-label': `注销 ${entry.id}`,
+          'aria-label': '注销 ' + entry.id,
           onClick: () => void remove(kind, entry.id),
         }, '注销'))))
     }
@@ -665,16 +694,16 @@ const settingsBuild = (React, h) => {
       h('h3', null, '探测到的运行库'),
       h('p', { className: 'rd-set__hint' }, '勾选后登记进运行库池,同一路径已登记的不再列出'),
       h('div', { className: 'rd-set__list' }, ...detected.flatMap((group) => group.entries.map((entry) => {
-        const key = `${entry.kind}/${entry.path}`
+        const key = entry.kind + '/' + entry.path
         return h('label', { key, className: 'rd-set__item', 'data-detected': key },
           h('div', { className: 'rd-set__item-main' },
-            h('span', { className: 'rd-set__item-name' }, `${entry.kind} ${entry.version ?? ''}`),
+            h('span', { className: 'rd-set__item-name' }, entry.kind + ' ' + (entry.version ?? '')),
             h('span', { className: 'rd-set__path' }, entry.path)),
           h('span', { className: 'rd-set__switch' },
             h('input', {
               type: 'checkbox',
               checked: picked[key] === true,
-              'aria-label': `登记 ${entry.path}`,
+              'aria-label': '登记 ' + entry.path,
               onChange: (event) => {
                 const checked = event.target.checked
                 setPicked((prev) => ({ ...prev, [key]: checked }))
@@ -712,8 +741,8 @@ const settingsBuild = (React, h) => {
         h('h3', null, '运行历史'),
         h('div', { className: 'rd-set__row' },
           h('div', { className: 'rd-set__row-text' },
-            h('span', { className: 'rd-set__row-label' }, `${runs.total} 条记录`),
-            h('span', { className: 'rd-set__row-desc' }, `已结束 ${runs.terminal} · 在跑或排队 ${runs.live};清空只摘已结束的,落盘日志保留`)),
+            h('span', { className: 'rd-set__row-label' }, runs.total + ' 条记录'),
+            h('span', { className: 'rd-set__row-desc' }, '已结束 ' + runs.terminal + ' · 在跑或排队 ' + runs.live + ';清空只摘已结束的,落盘日志保留')),
           h('button', { type: 'button', className: 'rd-set__btn rd-set__btn--danger', disabled: busy !== '', onClick: () => void clearHistory() }, busy === 'history' ? '清空中…' : '清空历史'))))
 
     const paneOf = { concurrency: concurrencyPane, runtimes: runtimesPane, data: dataPane }[tab]
@@ -723,27 +752,26 @@ const settingsBuild = (React, h) => {
       health.dataDir === undefined ? null : ['数据', health.dataDir],
     ].filter(Boolean)
 
-    return h('aside', { className: 'rd-set', role: 'dialog', 'aria-modal': 'false', 'aria-label': '运行看板设置', 'data-slot': 'run-dashboard-settings' },
-      h('div', { className: 'rd-set__panel' },
-        h('div', { className: 'rd-set__head' },
-          h('div', { className: 'rd-set__title' },
-            h('h2', null, '设置'),
-            h('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
-          h('button', {
-            type: 'button',
-            className: 'rd-set__close',
-            'data-action': 'close-settings',
-            'aria-label': '关闭设置',
-            onClick: () => { if (typeof onClose === 'function') onClose() },
-          }, '✕')),
-        healthText === null ? null : h('p', { className: 'rd-set__health', 'data-health': '1' },
-          ...healthText.flatMap(([label, value]) => [h('span', { key: label }, h('b', null, label + ' '), String(value))])),
-        h('div', { className: 'rd-set__body' },
-          tabBar,
-          loading ? h('p', { className: 'rd-set__hint' }, '加载中…') : null,
-          error === '' ? null : h('p', { className: 'rd-set__error', role: 'alert', 'data-settings-error': '1' }, error),
-          notice === '' ? null : h('p', { className: 'rd-set__notice', role: 'status', 'data-settings-notice': '1' }, notice),
-          loading ? null : paneOf)))
+    return h('div', { className: 'rd-set', 'data-slot': 'run-dashboard-settings' },
+      h('div', { className: 'rd-set__head' },
+        h('div', { className: 'rd-set__title' },
+          h('h2', null, '设置'),
+          h('p', null, '并发上限、运行库池与数据目录;改动即刻保存')),
+        h('button', {
+          type: 'button',
+          className: 'rd-set__close',
+          'data-action': 'close-settings',
+          'aria-label': '关闭设置',
+          onClick: () => { if (typeof onClose === 'function') onClose() },
+        }, '✕')),
+      healthText === null ? null : h('p', { className: 'rd-set__health', 'data-health': '1' },
+        ...healthText.flatMap(([label, value]) => [h('span', { key: label }, h('b', null, label + ' '), String(value))])),
+      h('div', { className: 'rd-set__body' },
+        tabBar,
+        loading ? h('p', { className: 'rd-set__hint' }, '加载中…') : null,
+        error === '' ? null : h('p', { className: 'rd-set__error', role: 'alert', 'data-settings-error': '1' }, error),
+        notice === '' ? null : h('p', { className: 'rd-set__notice', role: 'status', 'data-settings-notice': '1' }, notice),
+        loading ? null : paneOf))
   }
 
   return {
@@ -844,7 +872,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const total = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0
       const [hours, minutes, seconds] = [Math.floor(total / 3600), Math.floor((total % 3600) / 60), total % 60]
       const pad = (value) => String(value).padStart(2, '0')
-      return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : minutes > 0 ? `${minutes}:${pad(seconds)}` : `${seconds}s`
+      if (hours > 0) return hours + ':' + pad(minutes) + ':' + pad(seconds)
+      if (minutes > 0) return minutes + ':' + pad(seconds)
+      return seconds + 's'
     }
 
     // 实例的时长(毫秒):起点是 startedAt,没有就用 createdAt;终点是 endedAt,活着就取 now
@@ -935,21 +965,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     function ballOf(box) {
       if (!box) return null
       return { x: box.x + box.width / 2, y: box.y }
-    }
-
-    // 浮层锚定在球旁:右半屏的球把浮层放左侧,左半屏放右侧;竖直方向按球顶对齐,再夹进视口。
-    // 返回左上角,与 clampFloatPlacement 同一坐标空间
-    function anchorPlacement({ ball, width, viewport, peek, gap = PEEK_GAP }) {
-      if (!ball || !viewport || !(width > 0)) return null
-      const placeLeft = ball.x > viewport.width / 2
-      const x = placeLeft ? ball.x - width - gap : ball.x + gap
-      const y = ball.y
-      const maxX = viewport.width - width - FLOAT_MARGIN
-      const maxY = viewport.height - peek - FLOAT_MARGIN
-      return {
-        x: Math.min(Math.max(FLOAT_MARGIN, x), Math.max(FLOAT_MARGIN, maxX)),
-        y: Math.min(Math.max(FLOAT_MARGIN, y), Math.max(FLOAT_MARGIN, maxY)),
-      }
     }
 
     // 拖动判定:松手前的位移超过阈值才算拖动,否则这次手势是单击
@@ -1048,168 +1063,72 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return null
     }
 
-    // ---- 纯逻辑:多窗并排(DESIGN 3.6 / G2 并排对比) ----
-    // 窗口是有序集合:数组顺序即自左向右的摆放顺序,下标越大越靠右、z-index 越高。
+    // ---- 纯逻辑:单容器形态 ----
+    // 一个浮动根,两个形态互斥:球(collapsed)与展开卡片。展开卡片里再按 view 切两个视图:
+    // 服务列表(runs)与某条实例的日志(log)。日志是展开态的子视图,不是第二扇窗
 
-    // 宽度上限:视口的 90% 减掉避让量;避让吃掉上限时退回视口 90%——
-    // 避让是"别压到右栏底下"的偏好,不能把宽度上限算成 0
-    function drawerMaxWidth(viewport, avoid = 0) {
-      const span = Number(viewport?.width ?? 0)
-      const ratioMax = Math.floor(span * DRAWER_MAX_RATIO)
-      if (!(ratioMax > 0)) return DRAWER_DEFAULT_WIDTH
-      const shifted = ratioMax - (Number.isFinite(avoid) && avoid > 0 ? avoid : 0)
-      const max = shifted > 0 ? shifted : ratioMax
-      // 取向下的整像素:上限是"不超过视口的这一份额",取整不能把最后一像素让到线外
-      return Math.min(max, span)
-    }
-
-    // 并排时每扇窗的宽度下限:装得下就按设计下限,装不下就逐级放宽,最后一档仍不够就让出分摊值
-    function drawerFloorOf(available, count) {
-      if (!(count > 0)) return DRAWER_MIN_WIDTH
-      const even = Math.floor(Math.max(0, available) / count)
-      return Math.max(DRAWER_FLOOR_MIN, Math.min(DRAWER_MIN_WIDTH, even))
-    }
-
-    // 宽度夹取:单窗时是"设计下限到上限";并排时下限取分摊值,保证几扇窗同时在视口内。
-    // 上限与下限打架(视口极窄)时以上限为准
-    function clampDrawerWidth(width, viewport, options = {}) {
-      const max = drawerMaxWidth(viewport, options.avoid)
-      const count = Math.max(1, Number(options.count) || 1)
-      const floor = Math.min(drawerFloorOf(max - DRAWER_GUTTER * (count - 1), count), max)
-      const value = Number.isFinite(width) ? width : DRAWER_DEFAULT_WIDTH
-      return Math.round(Math.min(max, Math.max(floor, value)))
-    }
-
-    // 横向可用跨度:贴右摆放时让出右栏
-    const drawerSpanOf = (viewport, avoid = 0) => Math.max(0, Number(viewport?.width ?? 0) - (Number.isFinite(avoid) && avoid > 0 ? avoid : 0))
-
-    // 并排布局:窗序自左向右、整组贴右缘(让出避让量),相邻窗留 DRAWER_GUTTER。
-    // 横向装不下时按比例压缩,各窗不小于 1px,不产生负宽度。
-    // 落位从右缘往前推:最后一扇的右缘恒等于可用跨度,取整误差只会落在最左那扇的左缘。
-    // 正在被拖的那一扇(pinId)先按它自己想要的宽度落定,余下的宽度才按比例分给其余窗——
-    // 否则一边拖一边全组重算比例,被拖的那扇会越拖越窄(拖宽的手势反而把窗缩小)
-    function layoutDrawers({ entries = [], viewport, avoid = 0, gutter = DRAWER_GUTTER, pinId = null } = {}) {
-      const list = Array.isArray(entries) ? entries : []
-      const rawOf = (entry) => (Number.isFinite(entry?.width) ? Math.max(0, entry.width) : 0)
-      const span = drawerSpanOf(viewport, avoid)
-      const gaps = gutter * Math.max(0, list.length - 1)
-      const available = Math.max(0, span - gaps)
-      // 被固定的那扇:宽度取它自己的愿望值,但不超过整组可用空间
-      const pinnedIndex = pinId === null || pinId === undefined ? -1 : list.findIndex((entry) => entry?.id === pinId)
-      const pinWidth = pinnedIndex < 0 ? 0 : Math.min(rawOf(list[pinnedIndex]), available)
-      const restTotal = list.reduce((sum, entry, index) => sum + (index === pinnedIndex ? 0 : rawOf(entry)), 0)
-      const restAvailable = Math.max(0, available - pinWidth)
-      const squeeze = restTotal > restAvailable && restTotal > 0 ? restAvailable / restTotal : 1
-      // 先定每扇的整数宽度;只有发生压缩时才把取整丢掉的像素补给最左那扇,
-      // 保证压缩后整组总宽严格等于可用跨度。没压缩时按各窗自己的宽度摆,不吃满可用空间
-      const squeezed = squeeze < 1
-      const widths = list.map((entry, index) => (index === pinnedIndex
-        ? pinWidth
-        : Math.max(1, Math.floor(rawOf(entry) * squeeze))))
-      if (squeezed) {
-        const used = widths.reduce((sum, width) => sum + width, 0)
-        const slack = available - used
-        if (widths.length > 0 && slack > 0) {
-          // 余量优先补给没被固定的一扇,全都被固定时才补最左那扇
-          const filler = widths.findIndex((_, index) => index !== pinnedIndex)
-          widths[filler < 0 ? 0 : filler] += slack
-        }
+    // 偏好容错:坏字段逐项回落默认,不让一个坏条目拖垮整块界面。
+    // 历史偏好里的多窗顺序只保留第一项——同时只开一条日志是单容器的不变式
+    function normalizeFloatPref(raw) {
+      const ids = Array.isArray(raw?.order) ? raw.order.filter((id) => typeof id === 'string' && id !== '') : []
+      const order = [...new Set(ids)].slice(0, RUN_ORDER_LIMIT)
+      const floatX = Number(raw?.floatX)
+      const floatY = Number(raw?.floatY)
+      return {
+        order,
+        autoScroll: raw?.autoScroll !== false,
+        fontSize: Number.isFinite(raw?.fontSize) ? stepFontSize(raw.fontSize) : LOG_FONT_DEFAULT,
+        float: Number.isFinite(floatX) && Number.isFinite(floatY) ? { x: floatX, y: floatY } : null,
       }
-      const boxes = []
-      let right = span
-      for (let index = list.length - 1; index >= 0; index -= 1) {
-        const width = widths[index]
-        boxes.unshift({ id: list[index]?.id, index, width, left: Math.max(0, right - width), right: Math.max(0, right) })
-        right -= width + gutter
+    }
+
+    // 偏好原文 → 首帧形态。展开态要求"记着的实例还在列表里"由调用方在数据到位后复核,
+    // 这里只做形状归一:历史遗留的 drawer 一律收成展开态
+    function floatModeOf(raw) {
+      if (raw?.mode === 'expanded' || raw?.mode === 'drawer') return 'expanded'
+      if (raw?.mode === 'peek') return 'expanded'
+      return FLOAT_MODES[0]
+    }
+
+    // 展开态内部看哪个视图:有记着的实例才进日志,否则就是服务列表
+    function viewOf(openId) {
+      return typeof openId === 'string' && openId !== '' ? VIEWS[1] : VIEWS[0]
+    }
+
+    // 把"展开态此刻该看哪条实例"收敛到一条:记着的那条不在列表里(重启换了新实例/超出历史保留)时,
+    // 换成同 configId 的最新实例;再找不到就回服务列表,不把空日志面留在屏幕上
+    function resolveOpenRun(openId, mode, runs) {
+      if (mode !== 'expanded') return { view: VIEWS[0], runId: null }
+      const wanted = typeof openId === 'string' && openId !== '' ? openId : null
+      if (wanted === null) return { view: VIEWS[0], runId: null }
+      const records = Array.isArray(runs) ? runs.map((run) => String(run?.id ?? '')) : []
+      if (records.includes(wanted)) return { view: VIEWS[1], runId: wanted }
+      const configId = wanted.split('#')[0]
+      const newest = (Array.isArray(runs) ? runs : [])
+        .filter((run) => typeof run?.id === 'string' && run.configId === configId && run.id.startsWith(configId + '#'))
+        .sort((left, right) => (right?.createdAt ?? 0) - (left?.createdAt ?? 0))[0]
+      return newest === undefined ? { view: VIEWS[0], runId: null } : { view: VIEWS[1], runId: newest.id }
+    }
+
+    // 球 → 展开卡片:卡片落在球的落点上,再按卡片尺寸夹进视口(球贴右下角时卡片向左上展开)
+    function expandPlacement({ ball, width, height, viewport, gap = FLOAT_GAP }) {
+      if (!ball || !viewport || !(width > 0) || !(height > 0)) return null
+      const raw = {
+        x: ball.x + ball.width - width,
+        y: ball.y + gap,
       }
-      return boxes
-    }
-
-    // 打开:已在并排里就只聚焦(不重复开、不改顺序);未满追加到最右;
-    // 已满则把最旧的一扇(队首)换成新窗,replaced 告知调用方被替换的是谁
-    function openDrawerWindows(order, runId, limit = DRAWER_MAX_WINDOWS) {
-      const list = Array.isArray(order) ? order.filter((id) => typeof id === 'string' && id !== '') : []
-      if (typeof runId !== 'string' || runId === '') return { order: list, changed: false, focus: null, replaced: null }
-      if (list.includes(runId)) return { order: list, changed: false, focus: runId, replaced: null }
-      const room = Math.max(1, Number(limit) || 1)
-      const overflow = list.length + 1 - room
-      const replaced = overflow > 0 ? list[0] ?? null : null
-      return { order: [...list.slice(Math.max(0, overflow)), runId], changed: true, focus: runId, replaced }
-    }
-
-    // 聚焦:横向摆放顺序原样保留(并排对比的列位不能因为点一下就跳),只把被点的那扇
-    // 排到序列末尾拿最高 z-index。返回值只用于 z 序与层叠,不参与左右落位
-    function drawerFocusStack(order, runId) {
-      const list = Array.isArray(order) ? order : []
-      return list.includes(runId) ? [...list.filter((id) => id !== runId), runId] : list.slice()
-    }
-
-    // 关闭:移出顺序,其余窗的相对次序不变
-    function closeDrawerWindows(order, runId) {
-      return (Array.isArray(order) ? order : []).filter((id) => id !== runId)
-    }
-
-    // z-index 随顺序单调递增,栈顶(队尾)最高
-    const drawerZOf = (order, runId) => {
-      const at = (Array.isArray(order) ? order : []).indexOf(runId)
-      return at < 0 ? DRAWER_Z_BASE : DRAWER_Z_BASE + at
-    }
-
-    // 栈顶那一扇:聚焦栈里最后一个仍在可见集合中的 id。聚焦栈可能残留已关掉/被替换的窗,
-    // 所以按可见集合过滤后再取尾
-    const drawerTopOf = (stack, visibleIds) => {
-      const seen = Array.isArray(visibleIds) ? visibleIds : []
-      const order = Array.isArray(stack) ? stack : []
-      for (let index = order.length - 1; index >= 0; index -= 1) {
-        if (seen.includes(order[index])) return order[index]
-      }
-      return null
-    }
-
-    // 聚焦栈归一:可见集合里的窗一个不落都能拿到 z 序(新出现的接在末尾),
-    // 已经不可见的去掉,避免栈无限增长
-    const normalizeFocusStack = (stack, visibleIds) => {
-      const seen = Array.isArray(visibleIds) ? visibleIds : []
-      const order = (Array.isArray(stack) ? stack : []).filter((id) => seen.includes(id))
-      for (const id of seen) if (!order.includes(id)) order.push(id)
-      return order
-    }
-
-    // 窗口标题上的位置序号:"2/3" 让用户知道自己在看第几扇、一共几扇
-    const drawerLabelOf = (order, runId) => {
-      const list = Array.isArray(order) ? order : []
-      const at = list.indexOf(runId)
-      return at < 0 ? '' : `${at + 1}/${list.length}`
-    }
-
-    // 拖宽:窗左缘往左拖(x 变小)是变宽。并排时相邻窗让出的空间已由布局收回,
-    // 这里只夹单窗上下限
-    function drawerWidthFromDrag({ startWidth, startX, x, viewport, avoid = 0, count = 1 }) {
-      const delta = (Number.isFinite(startX) ? startX : 0) - (Number.isFinite(x) ? x : 0)
-      const base = Number.isFinite(startWidth) ? startWidth : DRAWER_DEFAULT_WIDTH
-      return clampDrawerWidth(base + delta, viewport, { avoid, count })
-    }
-
-    // 右栏避让:读宿主右栏宽度变量。变量没定义、宿主没设、读到非正值都按 0,
-    // 不出字面 fallback——读不到就贴视口边缘
-    function rightSidebarAvoid(readVar) {
-      if (typeof readVar !== 'function') return 0
-      let raw = ''
-      try {
-        raw = readVar()
-      } catch {
-        return 0
-      }
-      const value = Number.parseFloat(String(raw ?? ''))
-      return Number.isFinite(value) && value > 0 ? value : 0
+      return clampFloatPlacement({ x: raw.x, y: raw.y, width, height, viewport })
     }
 
     // ---- 纯逻辑:工具条(导出 / 搜索 / 字号) ----
 
+    // 导出文件名里要替换掉的字符:文件系统不接受的那几个,外加空白
+    const UNSAFE_FILE_CHARS = new RegExp('[\\\\/:*?"<>|\\s]+', 'gu')
+
     // 导出文件名:文件系统不接受的字符换成下划线,首尾的点与下划线去掉
     function exportFileName(run) {
       const raw = String(run?.name ?? run?.configId ?? run?.id ?? 'run')
-      const safe = raw.replace(/[\\/:*?"<>|\s]+/gu, '_').replace(/^[._]+/u, '').replace(/[._]+$/u, '').slice(0, 80)
+      const safe = raw.replace(UNSAFE_FILE_CHARS, '_').replace(/^[._]+/u, '').replace(/[._]+$/u, '').slice(0, 80)
       return (safe === '' ? 'run' : safe) + '.log'
     }
 
@@ -1261,45 +1180,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     const fontSizeOf = (index) => LOG_FONT_STEPS[Number.isFinite(index) ? Math.min(LOG_FONT_STEPS.length - 1, Math.max(0, Math.round(index))) : LOG_FONT_DEFAULT]
-
-    // 偏好容错:坏字段回落默认值,不让一个坏条目拖垮整排窗
-    function normalizeDrawerPref(raw) {
-      const ids = Array.isArray(raw?.order) ? raw.order.filter((id) => typeof id === 'string' && id !== '') : []
-      const order = [...new Set(ids)].slice(0, DRAWER_MAX_WINDOWS)
-      const widths = raw?.widths !== null && typeof raw?.widths === 'object' ? raw.widths : {}
-      const cleanWidths = {}
-      for (const id of order) {
-        if (Number.isFinite(widths[id]) && widths[id] > 0) cleanWidths[id] = Math.round(widths[id])
-      }
-      const floatX = Number(raw?.floatX)
-      const floatY = Number(raw?.floatY)
-      return {
-        order,
-        widths: cleanWidths,
-        autoScroll: raw?.autoScroll !== false,
-        fontSize: Number.isFinite(raw?.fontSize) ? stepFontSize(raw.fontSize, 0) : LOG_FONT_DEFAULT,
-        float: Number.isFinite(floatX) && Number.isFinite(floatY) ? { x: floatX, y: floatY } : null,
-      }
-    }
-
-    // 重启后旧实例不在列表里、同 configId 有了新实例:把窗换成新实例(取最新一代),位置与顺序不动
-    function adoptReplacementRuns(order, runs) {
-      const list = Array.isArray(order) ? order : []
-      const records = Array.isArray(runs) ? runs : []
-      return list.map((runId) => {
-        const known = records.find((run) => run?.id === runId)
-        if (known !== undefined) return runId
-        const renamed = records.find((run) => run?.previousId === runId || run?.restartedFrom === runId)
-        if (renamed !== undefined) return renamed.id
-        // 没有显式前身字段时按同 configId 的最新实例认领;配置 id 只由已知记录反推,
-        // 反推不到就原样保留,集合不缩水
-        const configId = String(runId).split('#')[0]
-        const newest = records
-          .filter((run) => run?.configId !== undefined && run.configId === configId && String(run.id).startsWith(configId + '#'))
-          .sort((left, right) => (right?.createdAt ?? 0) - (left?.createdAt ?? 0))[0]
-        return newest?.id ?? runId
-      })
-    }
 
     // 高亮切段:命中处切成 {hit, text} 片段,查询为空或没有命中就整行一段。
     // 只切一次(同一行内不相邻的多处命中由调用方按 query 逐处渲染),大小写不敏感
@@ -1374,7 +1254,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     // 面板打开时的初始勾选:一律不勾(默认全不勾是硬要求),已存在的同名项也不勾
     const initialScanSelection = () => new Set()
 
-    // 一条建议能不能勾:已存在(同名配置已落盘)的不可勾,面板里显示"已存在"
+    // 一条建议能不能勾:已存在(同名配置已落盘)的不可勾,面板里标为已存在
     const isSelectable = (suggestion) => suggestion?.exists !== true && suggestion?.id !== undefined && suggestion?.id !== null
 
     // 勾选 → 可提交的建议列表。保持扫描器给出的顺序,过滤掉不可勾项
@@ -1383,7 +1263,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return (Array.isArray(suggestions) ? suggestions : []).filter((item) => chosen.has(scanKeyOf(item)) && isSelectable(item))
     }
 
-    // 勾选切换:不可勾项点了也不改(避免"界面上没反应"的沉默),返回新的集合
+    // 勾选切换:不可勾项点了也不改(避免界面上没反应的沉默),返回新的集合
     function toggleScanSelection(selection, suggestion) {
       const next = new Set(selection instanceof Set ? selection : [])
       const key = scanKeyOf(suggestion)
@@ -1397,15 +1277,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     function scanSummaryText({ suggestions, selection, truncated, workspace }) {
       const list = Array.isArray(suggestions) ? suggestions : []
       const chosen = selection instanceof Set ? selection.size : 0
-      const parts = [`扫描到 ${list.length} 条建议`, `已选 ${chosen}`]
-      if (list.some((item) => item?.exists === true)) parts.push(`已存在 ${list.filter((item) => item.exists === true).length}`)
+      const parts = ['扫描到 ' + list.length + ' 条建议', '已选 ' + chosen]
+      if (list.some((item) => item?.exists === true)) parts.push('已存在 ' + list.filter((item) => item.exists === true).length)
       const text = parts.join(' · ')
-      return truncated ? `${text} · 结果被截断, 建议缩小扫描范围` : text
+      return truncated ? text + ' · 结果被截断, 建议缩小扫描范围' : text
     }
 
-    // 配置树:按"所属分组"折叠,组内按分组排序键与名字排序。
-    // 分组优先用配置显式声明的 group,没声明时退回 type(node/java/... 之外的 type 按名字),
-    // 都没有的进"未分组"。open 是折叠状态的同步投影(用于筛选时的默认展开)
+    // 配置树:按所属分组折叠,组内按分组排序键与名字排序。
+    // 分组优先用配置显式声明的 group,没声明时退回 type,
+    // 都没有的进未分组。open 是折叠状态的同步投影(用于筛选时的默认展开)
     function groupConfigurations(configurations) {
       const groups = new Map()
       for (const entry of Array.isArray(configurations) ? configurations : []) {
@@ -1441,7 +1321,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         .filter((group) => group.items.length > 0)
     }
 
-    // 折叠状态:默认按分组名记住"是否展开",未记录的一律展开(新配置不该躲在折叠里)
+    // 折叠状态:默认按分组名记住是否展开,未记录的一律展开(新配置不该躲在折叠里)
     const isGroupOpen = (open, group) => open?.[group] !== false
 
     // 在折叠状态上翻转一组,返回新对象(不修改入参)。未记录视为展开,翻转即关闭
@@ -1452,8 +1332,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // ---- 纯逻辑:点击归属 ----
-    // 某个屏幕点"真的是"被点到了哪个元素。被忽略的那一个元素要先从命中测试里摘掉:
-    // 它不是候选(例如窗压住球时那颗看不见的球),它在该点的覆盖只能说明"上面压着层"。
+    // 某个屏幕点真正落在哪个元素上。被忽略的那一个元素要先从命中测试里摘掉:
+    // 它不是候选(例如窗压住球时那颗看不见的球),它在该点的覆盖只能说明上面压着层。
     // 局部摘除靠 visibility:hidden,元素自己的可见性读到内联值后必须还原,免得改坏渲染
     function elementAtPoint(x, y, ignore = null) {
       const doc = typeof document === 'undefined' ? null : document
@@ -1554,7 +1434,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     // 表单草稿 → 提交给 REST 的配置对象。空字段一律不写(让服务端默认值生效):
     //   - 两种命令形态互斥,按 mode 只写一种;
-    //   - env 空键丢弃(用户点"+ 环境变量"留空是常态),键重复时后写的赢;
+    //   - env 空键丢弃(用户点新增环境变量后留空是常态),键重复时后写的赢;
     //   - instanceLimit 必须能解析成正整数,否则不写;
     //   - build 开关关闭时不写 build;beforeRun 为空数组时不写
     function configurationFromDraft(draft) {
@@ -1625,7 +1505,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 表单校验:返回第一条错误文案,空串表示可提交。规则与服务端一致,但更早、更具体地说出来。
-    // 服务端仍是唯一权威(saveConfigs 内部再校验一次),这里只为了避免"点保存才报错"的往返
+    // 服务端仍是唯一权威(保存时再校验一次),这里只为了避免点保存才报错的那一次往返
     function draftErrorOf(draft) {
       const id = String(draft?.id ?? '').trim()
       if (id === '') return '请填写 id'
@@ -1647,7 +1527,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const value = String(pair?.value ?? '')
         if (key === '' && value === '') continue
         if (key === '') return '环境变量缺少名称'
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) return `环境变量名不合法: ${key}`
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) return '环境变量名不合法: ' + key
       }
       const limit = String(draft?.instanceLimit ?? '').trim()
       if (limit !== '' && !(/^\d+$/u.test(limit) && Number(limit) > 0)) return '实例上限必须是正整数'
@@ -1661,7 +1541,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
       for (const [index, task] of (Array.isArray(draft?.beforeRun) ? draft.beforeRun : []).entries()) {
         const filled = task?.mode === 'shell' ? String(task?.shellCommand ?? '').trim() !== '' : String(task?.command ?? '').trim() !== ''
-        if (!filled) return `第 ${index + 1} 条启动前任务缺少命令`
+        if (!filled) return '第 ' + (index + 1) + ' 条启动前任务缺少命令'
       }
       return ''
     }
@@ -1670,16 +1550,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     function duplicateDraftOf(configurations, entry) {
       const known = new Set((Array.isArray(configurations) ? configurations : []).map((item) => item?.id))
       const stem = String(entry?.id ?? 'config').replace(/-copy\d*$/u, '')
-      let id = `${stem}-copy`
-      for (let n = 2; known.has(id); n += 1) id = `${stem}-copy${n}`
+      let id = stem + '-copy'
+      for (let n = 2; known.has(id); n += 1) id = stem + '-copy' + n
+      const copyOrder = id === stem + '-copy' ? '' : ' ' + id.slice(stem.length + 5)
       const draft = draftOfConfiguration(entry)
-      return { ...draft, id, name: `${entry?.name ?? entry?.id ?? id} (副本${id === `${stem}-copy` ? '' : ` ${id.slice(stem.length + 5)}`})` }
+      return { ...draft, id, name: (entry?.name ?? entry?.id ?? id) + ' (副本' + copyOrder + ')' }
     }
 
     // 保存后的提示文案:新建、改名、编辑三种结果的措辞分开,用户从提示就能确认动作生效
     function savedTextOf(draft, previousId) {
       const verb = previousId === null || previousId === undefined ? '已新建配置' : previousId === draft?.id ? '已保存配置' : '已改名并保存'
-      return `${verb}: ${draft?.name || draft?.id}`
+      return verb + ': ' + (draft?.name || draft?.id)
     }
 
     /* LOGIC-END */
@@ -1743,7 +1624,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           const id = String(entry?.id ?? entry?.name ?? '')
           if (id === '') continue
           const label = String(entry?.label ?? entry?.displayName ?? entry?.version ?? id)
-          options.push({ key: id, kind, id, label: `${label} (${kind})` })
+          options.push({ key: id, kind, id, label: label + ' (' + kind + ')' })
         }
       }
       return options
@@ -1754,7 +1635,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const listeners = new Set()
       let snapshot = { runs: [], concurrency: null, status: 'idle', error: '' }
       let timer = null
-      // 在途请求:重复触发复用同一个 promise,调用方 await 它就能等到"这次拉取真的落到快照上"
+      // 在途请求:重复触发复用同一个 promise,调用方 await 它就能等到这次拉取真的落到快照上
       let inflight = null
       let disposed = false
       const emit = () => { for (const listener of listeners) listener(snapshot) }
@@ -1793,7 +1674,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           }
         },
         getSnapshot: () => snapshot,
-        // 等待这次拉取落地再返回:重启等"新实例换窗"的动作必须在拿到新快照之后才能判定
+        // 等待这次拉取落地再返回:重启等需要看新实例的动作必须在拿到新快照之后才能判定
         refresh: () => load(),
         dispose() {
           disposed = true
@@ -1804,7 +1685,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
     }
 
-    // 日志缓存:每个 run 一份"已收到的最大字节"游标与已渲染文本。
+    // 日志缓存:每个 run 一份已收到的最大字节游标与已渲染文本。
     // bus 帧与 REST 补齐共用这一坐标,断线重连以它作 since 补齐,不重不漏
     const cursors = new Map()
     const logs = new Map()
@@ -1831,7 +1712,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return frame.to - from
     }
 
-    // 一段文本里"字节数不超过 skipBytes"的最长前缀对应的 UTF-16 长度
+    // 一段文本里字节数不超过 skipBytes 的最长前缀对应的 UTF-16 长度
     function bytesToSkip(text, skipBytes) {
       let bytes = 0
       let index = 0
@@ -1871,7 +1752,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     // 清空:只清本地渲染缓存,不动服务端缓冲,也不丢游标——
-    // 游标留在"已收到的最大字节",之后的帧接着它拼,不会把已清的内容再灌回来
+    // 游标留在已收到的最大字节位置,之后的帧接着它拼,不会把已清的内容再灌回来
     const clearLog = (runId) => { logs.delete(runId) }
 
     // 导出:文本走 Blob + 临时链接下载。会话里临时给 navigator.clipboard 打桩的场景
@@ -1967,7 +1848,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return false
     }
 
-    // 扫描:调扫描接口拿建议并交给面板。面板负责勾选与落盘,这里只做"扫描不可用"的降级说明
+    // 扫描:调扫描接口拿建议并交给面板。面板负责勾选与落盘,这里只做扫描不可用时的降级说明
     async function scanProjects() {
       const result = await apiSend('POST', SCAN_PATH, {})
       if (!result.ok) return { ok: false, error: errorTextOf(result.error) }
@@ -1992,22 +1873,24 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     const dot = (state) => h('span', { className: 'rd-dot rd-dot--' + toneOf(state), 'aria-hidden': true })
 
-    // ① 球:状态色 + 计数,兼作拖动把手与三态循环的唯一开关
-    function FloatBall({ summary, drag, style, pending, covered, ballRef, onClick }) {
+    // ① 球:状态色 + 计数,兼作拖动把手;点一下把同一个浮动根展开成卡片
+    function FloatBall({ summary, drag, style, pending, ballRef, onClick }) {
       const { tone, count, live } = summary
       // 字面文案要说清三件事:失败的数、在跑的数、以及点下去会发生什么
       const label = tone === 'idle'
         ? '没有实例在跑, 点击打开'
         : tone === 'danger'
-          ? `${count} 个实例失败, ${live} 个实例在跑, 点击打开`
-          : `${live} 个实例在跑, 点击打开`
+          ? count + ' 个实例失败, ' + live + ' 个实例在跑, 点击打开'
+          : live + ' 个实例在跑, 点击打开'
       return h('button', {
         type: 'button',
-        className: 'rd-ball rd-ball--' + tone + (pending ? ' rd-ball--pending' : '') + (covered ? ' rd-ball--covered' : ''),
+        // role 落在浮动根上:球与卡片是同一个元素的两个形态,无障碍树里只有它一个
+        className: 'rd-float rd-float--ball rd-float--' + tone + (pending ? ' rd-float--pending' : ''),
         style: { left: style.x + 'px', top: style.y + 'px' },
         ref: ballRef,
-        'aria-label': `运行看板: ${label}`,
-        title: `运行看板 · ${label.split(', 点击打开')[0]}`,
+        'aria-label': '运行看板: ' + label,
+        'aria-expanded': 'false',
+        title: '运行看板 · ' + label.split(', 点击打开')[0],
         onPointerDown: drag.onPointerDown,
         onPointerMove: drag.onPointerMove,
         onPointerUp: drag.onPointerUp,
@@ -2019,52 +1902,170 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       tone === 'idle' ? null : h('span', { className: 'rd-ball__count' }, count))
     }
 
-    // ② 快速浮层:每服务一行(名称 + 状态点 + 时长 + 启停),底部新建与扫描
-    function QuickPeek({ runs, concurrency, now, style, onOpen, onCreate, onScan, onToggle, onConfigs, onSettings, settingsOpen, onCloseSettings }) {
+    // 展开态头部:返回(只在日志子视图出现)+ 标题 + 服务计数 + 设置 / 收起 / 关闭
+    function FloatHeader({ view, runName, total, concurrency, settingsOpen, onBack, onSettings, onCollapse, onClose }) {
+      const title = view === 'log' ? (runName ?? '日志') : '运行看板'
+      const count = view === 'log' ? null : String(total)
+      return h('div', { className: 'rd-float__head' },
+        view === 'log' ? h('button', { type: 'button', className: 'rd-btn rd-btn--icon rd-float__back', 'data-action': 'back', 'aria-label': '返回服务列表', title: '返回服务列表', onClick: onBack }, '‹') : null,
+        h('span', { className: 'rd-float__title', title }, title),
+        count === null ? null : h('span', { className: 'rd-float__count', 'data-count': count }, count),
+        concurrency?.queued > 0 ? h('span', { className: 'rd-float__count' }, '排队 ' + concurrency.queued) : null,
+        concurrency ? h('span', { className: 'rd-float__count', title: '运行中的实例 / 并发上限' }, concurrency.running + '/' + concurrency.limit) : null,
+        h('div', { className: 'rd-float__tools' },
+          h(SettingsEntryButton, { onOpen: onSettings, active: settingsOpen }),
+          h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'data-action': 'collapse', 'aria-label': '收起为悬浮球', title: '收起为悬浮球', onClick: onCollapse }, '▾'),
+          h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'data-action': 'close-float', 'aria-label': '关闭运行看板', title: '关闭', onClick: onClose }, '✕')))
+    }
+
+    // 展开态的主体之一:服务列表。每行名称 + 状态点 + 时长 + 启停,点名称进这条实例的日志
+    function FloatRuns({ runs, emptyText, now, onOpen, onToggle }) {
       const ordered = orderRuns(runs)
-      return h('div', {
-        className: 'rd-peek',
-        style: { left: style.x + 'px', top: style.y + 'px' },
-        role: 'dialog',
-        'aria-label': '运行看板快速浮层',
-        // 浮层内部的光标与拖动互不相干:按下球以外的地方不该开始拖
-        onPointerDown: (event) => event.stopPropagation(),
-      },
-      h('div', { className: 'rd-peek__head' },
-        h('span', null, concurrency ? `运行 ${concurrency.running}/${concurrency.limit}` : '运行看板'),
-        concurrency?.queued > 0 ? h('span', null, `排队 ${concurrency.queued}`) : null),
-      ordered.length === 0
-        ? h('div', { className: 'rd-peek__empty' }, '还没有实例。底部「新建」或「扫描」开始。')
-        : h('div', { className: 'rd-peek__list' }, ...ordered.map((run) => {
+      if (ordered.length === 0) return h('div', { className: 'rd-float__view' }, h('div', { className: 'rd-runs' }, h('div', { className: 'rd-runs__empty', 'data-empty': '1' }, emptyText)))
+      return h('div', { className: 'rd-float__view' },
+        h('div', { className: 'rd-runs', role: 'list', 'aria-label': '服务列表' }, ...ordered.map((run) => {
           const alive = ALIVE_STATES.includes(run.state)
-          return h('div', { key: run.id, className: 'rd-peek__row' },
+          const name = run.name ?? run.configId
+          return h('div', { key: run.id, className: 'rd-runs__row', role: 'listitem', 'data-run': run.id },
             h('button', {
               type: 'button',
-              className: 'rd-peek__name',
-              title: `${run.name ?? run.configId} · ${STATE_TEXT[run.state] ?? run.state}`,
+              className: 'rd-runs__open',
+              'data-action': 'open-log',
+              title: name + ' · ' + (STATE_TEXT[run.state] ?? run.state) + ' · 点击查看日志',
               onClick: () => onOpen(run.id),
-            }, h('span', { className: 'rd-peek__name', style: { padding: 0 } }, run.name ?? run.configId)),
+            },
             dot(run.state),
-            h('span', { className: 'rd-peek__dur' }, formatDuration(durationOfRun(run, now))),
+            h('span', { className: 'rd-runs__name' }, name),
+            h('span', { className: 'rd-runs__dur' }, formatDuration(durationOfRun(run, now)))),
             h('button', {
               type: 'button',
               className: 'rd-btn rd-btn--icon' + (alive ? ' rd-btn--on' : ''),
-              'aria-label': alive ? `停止 ${run.name ?? run.configId}` : `启动 ${run.name ?? run.configId}`,
+              'data-action': alive ? 'stop-run' : 'start-run',
+              'aria-label': alive ? '停止 ' + name : '启动 ' + name,
               title: alive ? '停止' : '启动',
               onClick: () => onToggle(run),
             }, alive ? '■' : '▶'))
-        })),
-      h('div', { className: 'rd-peek__foot' },
-        h('button', { type: 'button', className: 'rd-btn rd-btn--primary', onClick: onCreate }, '+ 新建'),
-        h('button', { type: 'button', className: 'rd-btn', onClick: onScan }, '⟳ 扫描'),
-        h('button', { type: 'button', className: 'rd-btn', onClick: onConfigs ?? (() => {}) }, '☰ 配置'),
-        // 设置入口与上面三个并列;浮层是纵向布局,入口自带整行底栏样式
-        h(SettingsEntryButton, { onOpen: onSettings ?? (() => {}), active: settingsOpen === true })))
+        })))
     }
 
-    // ---- 配置面板:配置树(分组折叠 + 搜索 + 增删改复制)/ 扫描勾选 / 编辑表单 / 删除确认 ----
+    // 当前命中行的选择器:命中跳转只管这一条,标记由渲染时写在 data-rd-current 上
+    const CURRENT_HIT_QUERY = '[data-rd-current]'
 
-    // 开关控件:与工具条同一结构(label.switch > input + track > thumb),`data-field` 供自动化定位
+    // 展开态的主体之二:日志子视图。实例切换器 + 工具条(停止 / 重启 / 清空 / 导出 /
+    // 搜索上下跳 / 自动滚动 / 字号)+ 日志体。切换实例只换一份正文,不新增容器
+    function FloatLog({
+      runs, runId, text, autoScroll, query, hit, fontSize, now,
+      onSelect, onToggle, onRestart, onClear, onExport, onAutoScroll, onQuery, onHit, onFont,
+    }) {
+      const logRef = React.useRef(null)
+      const run = runs.find((entry) => entry.id === runId) ?? null
+      const body = text ?? ''
+      const lines = React.useMemo(() => (body === '' ? [] : body.split('\n')), [body])
+      // 命中行号表:搜索、跳转与命中计数共用这一份
+      const hits = React.useMemo(() => searchLog(lines, query).rows, [lines, query])
+      // 跳转到当前命中期间挂起吸底:否则日志一刷就把视图拽回底部,跳过去的位置立刻丢掉
+      const hitLine = hit >= 0 && hit < hits.length ? hits[hit] : -1
+      const followSuspended = hitLine >= 0
+      // 吸底:只有用户没把日志滚上去时才跟着尾巴走;开关关掉或已经被拖离底部即不跟
+      React.useLayoutEffect(() => {
+        const element = logRef.current
+        if (element === null || autoScroll !== true || followSuspended) return
+        const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 4
+        if (!atBottom) return
+        element.scrollTop = element.scrollHeight
+      }, [lines.length, autoScroll, followSuspended, runId])
+      // 跳转到第几条命中:命中行滚动到日志体中上部,并打上当前命中的标记
+      React.useLayoutEffect(() => {
+        if (!followSuspended) return
+        const element = logRef.current
+        const target = element?.querySelector(CURRENT_HIT_QUERY)
+        if (element === null || target === null || target === undefined) return
+        element.scrollTop = Math.max(0, target.offsetTop - element.clientHeight / 3)
+      }, [hit, hits.length, query, followSuspended, runId])
+      const alive = run !== null && ALIVE_STATES.includes(run.state)
+      const name = run?.name ?? run?.configId ?? runId
+      // 工具条按钮:props 先展开再落基础类名,调用方追加的类不能把 rd-btn 的尺寸口径顶掉
+      const barButton = (props, text) => h('button', {
+        ...props,
+        type: 'button',
+        className: 'rd-btn' + (props.className === undefined ? '' : ' ' + props.className),
+      }, text)
+      return h('div', { className: 'rd-log', 'data-run-view': runId },
+        // 实例切换器:实例多于一个时才出现,切换只换正文
+        runs.length > 1
+          ? h('div', { className: 'rd-log__tabs', role: 'tablist', 'aria-label': '切换实例' }, ...runs.map((entry) => h('button', {
+            key: entry.id,
+            type: 'button',
+            role: 'tab',
+            className: 'rd-log__tab' + (entry.id === runId ? ' rd-log__tab--on' : ''),
+            'data-run-tab': entry.id,
+            'aria-selected': entry.id === runId ? 'true' : 'false',
+            onClick: () => onSelect(entry.id),
+          }, dot(entry.state), h('span', null, entry.name ?? entry.configId))))
+          : null,
+        h('div', { className: 'rd-log__bar' },
+          barButton({ label: '停止', 'data-action': 'stop-run', disabled: !alive, onClick: run === null ? null : () => onToggle(run) }, '停止'),
+          barButton({ label: '重启', 'data-action': 'restart', onClick: run === null ? null : () => onRestart(run) }, '重启'),
+          barButton({ label: '清空', 'data-action': 'clear-log', onClick: run === null ? null : () => onClear(run) }, '清空'),
+          barButton({ label: '导出', 'data-action': 'export-log', onClick: run === null ? null : () => onExport(run) }, '导出'),
+          h('label', { className: 'rd-log__search' },
+            h('span', { 'aria-hidden': true }, '⌕'),
+            h('input', {
+              type: 'search',
+              value: query,
+              placeholder: '搜索日志',
+              'data-field': 'log-search',
+              'aria-label': '搜索日志',
+              onChange: (event) => onQuery(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key !== 'Enter') return
+                event.preventDefault()
+                onHit(event.shiftKey ? -1 : 1)
+              },
+            }),
+            query !== '' ? h('span', { className: 'rd-log__hit' }, String(hits.length)) : null),
+          barButton({ className: 'rd-btn--icon', label: '上一处命中', 'data-action': 'hit-prev', disabled: hits.length === 0, onClick: () => onHit(-1) }, '↑'),
+          barButton({ className: 'rd-btn--icon', label: '下一处命中', 'data-action': 'hit-next', disabled: hits.length === 0, onClick: () => onHit(1) }, '↓'),
+          h('label', { className: 'rd-switch' },
+            h('input', { type: 'checkbox', checked: autoScroll === true, 'data-field': 'auto-scroll', 'aria-label': '自动滚动', onChange: (event) => onAutoScroll(event.target.checked) }),
+            h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+            h('span', null, '自动滚动')),
+          h('span', { className: 'rd-font' },
+            barButton({ className: 'rd-btn--icon', label: '字号变小', 'data-action': 'font-smaller', onClick: () => onFont(-1) }, 'A-'),
+            barButton({ className: 'rd-btn--icon', label: '字号变大', 'data-action': 'font-larger', onClick: () => onFont(1) }, 'A+'))),
+        h('pre', {
+          className: 'rd-log__body',
+          ref: logRef,
+          'data-font-size': fontSize,
+          'aria-label': name + ' 的日志',
+          style: { fontSize: LOG_FONT_STEPS[fontSize] + 'px', lineHeight: Math.round(LOG_FONT_STEPS[fontSize] * 1.45) + 'px' },
+        },
+        lines.length === 0
+          ? h('span', { className: 'rd-log__empty' }, '暂无输出')
+          : lines.map((line, index) => h('span', {
+            key: index,
+            className: 'rd-log__line',
+            'data-rd-current': hitLine === index ? '1' : undefined,
+          }, highlightedLine(line, query), '\n'))),
+        run === null ? h('div', { className: 'rd-modal__empty' }, RUN_GONE_TEXT) : null,
+        h('div', { className: 'rd-log__bar' },
+          h('span', { className: 'rd-log__hit', 'data-state': run?.state }, STATE_TEXT[run?.state] ?? (run === null ? '' : String(run.state))),
+          run === null ? null : h('span', { className: 'rd-log__hit' }, formatDuration(durationOfRun(run, now)))))
+    }
+
+    // 展开态底栏:新建 / 扫描 / 配置。设置入口在头部,日志子视图里也点得到
+    function FloatFoot({ busy, onCreate, onScan, onConfigs }) {
+      return h('div', { className: 'rd-float__foot' },
+        h('button', { type: 'button', className: 'rd-btn rd-btn--primary', 'data-action': 'new-config', disabled: busy === true, onClick: onCreate }, '+ 新建'),
+        h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan', disabled: busy === true, onClick: onScan }, '⟳ 扫描'),
+        h('button', { type: 'button', className: 'rd-btn', 'data-action': 'open-configs', onClick: onConfigs }, '☰ 配置'),
+        h('span', { className: 'rd-float__spacer' }))
+    }
+
+    // ---- 配置模态的内容:配置树 / 扫描勾选 / 新建编辑表单 / 删除确认 ----
+    // 外壳(遮罩 + 卡片 + 焦点困住)一律由 ModalShell 提供,这里只产出正文与底栏。
+
+    // 开关控件:与日志工具条同一结构(label.rd-switch > input + track > thumb),data-field 供自动化定位
     function Switch({ checked, onChange, label, disabled, field }) {
       return h('label', { className: 'rd-switch rd-switch--inline' },
         h('input', {
@@ -2079,12 +2080,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         h('span', null, label))
     }
 
-    // 单行输入:label 作为可见标签,data-field 供自动化定位(值只从这里写进表单状态)
+    // 单行输入:label 作为可见标签,data-field 供自动化定位
     function FieldInput({ label, value, onChange, placeholder, field, hint, mono, type }) {
       return h('label', { className: 'rd-field' },
         h('span', { className: 'rd-field__label' }, label),
         h('input', {
-          className: 'rd-input' + (mono ? ' rd-input--mono' : ''),
+          className: 'rd-input' + (mono === true ? ' rd-input--mono' : ''),
           type: type ?? 'text',
           value: value ?? '',
           placeholder: placeholder ?? '',
@@ -2095,9 +2096,164 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         hint === undefined ? null : h('span', { className: 'rd-field__hint' }, hint))
     }
 
-    // 配置树:按分组折叠渲染。每组头部显示 "分组名 + 条数",组内每条是"名称 + 命令摘要"与操作按钮
+    // 命令形态:结构化(命令 + 参数)与整行命令互斥,mode 决定写哪一边
+    function CommandFields({ draft, onChange, prefix, allowShell = true }) {
+      const seg = (mode, label) => h('button', {
+        type: 'button',
+        className: 'rd-seg__opt' + (draft.mode === mode ? ' rd-seg__opt--on' : ''),
+        'data-action': prefix + '-mode-' + mode,
+        'aria-pressed': draft.mode === mode ? 'true' : 'false',
+        onClick: () => onChange({ mode }),
+      }, label)
+      return h('div', { className: 'rd-form' },
+        allowShell === true
+          ? h('div', { className: 'rd-field__row' },
+            h('span', { className: 'rd-field__label', style: { flex: 'none' } }, '运行方式'),
+            h('div', { className: 'rd-seg' }, seg('command', '命令 + 参数'), seg('shell', '整行命令')))
+          : null,
+        draft.mode === 'shell'
+          ? h('label', { className: 'rd-field' },
+            h('span', { className: 'rd-field__label' }, '命令(整行)'),
+            h('textarea', {
+              className: 'rd-input rd-input--mono',
+              value: draft.shellCommand ?? '',
+              placeholder: '例: npm run dev -- --port 3000',
+              'data-field': prefix + '-shell',
+              'aria-label': '命令(整行)',
+              onChange: (event) => onChange({ shellCommand: event.target.value }),
+            }))
+          : h('div', { className: 'rd-form' },
+            h(FieldInput, {
+              label: '命令',
+              value: draft.command ?? '',
+              placeholder: '例: npm / java / ./gradlew',
+              field: prefix + '-command',
+              mono: true,
+              onChange: (command) => onChange({ command }),
+            }),
+            h('label', { className: 'rd-field' },
+              h('span', { className: 'rd-field__label' }, '参数(每行一个)'),
+              h('textarea', {
+                className: 'rd-input rd-input--mono',
+                value: (draft.args ?? []).join(String.fromCharCode(10)),
+                placeholder: 'run' + String.fromCharCode(10) + 'dev',
+                'data-field': prefix + '-args',
+                'aria-label': '参数(每行一个)',
+                onChange: (event) => onChange({ args: arrayOfLines(event.target.value, { trim: false }) }),
+              }))))
+    }
+
+    // 键值对编辑(环境变量):每行 key + value + 删除,末尾一个添加入口
+    function PairEditor({ pairs, onChange, label, field }) {
+      const update = (index, patch) => {
+        const next = pairs.slice()
+        next[index] = { ...next[index], ...patch }
+        onChange(next)
+      }
+      return h('div', { className: 'rd-field' },
+        h('span', { className: 'rd-field__label' }, label),
+        h('div', { className: 'rd-pairs' },
+          pairs.length === 0
+            ? h('span', { className: 'rd-field__hint' }, '暂无, 按需添加')
+            : pairs.map((pair, index) => h('div', { key: index, className: 'rd-pairs__row', 'data-pair': String(index) },
+              h('input', {
+                className: 'rd-input rd-input--mono rd-pairs__key',
+                value: pair.key ?? '',
+                placeholder: 'NAME',
+                'data-field': field + '-key-' + index,
+                'aria-label': label + '名称 ' + (index + 1),
+                onChange: (event) => update(index, { key: event.target.value }),
+              }),
+              h('input', {
+                className: 'rd-input rd-input--mono',
+                value: pair.value ?? '',
+                placeholder: 'value',
+                'data-field': field + '-value-' + index,
+                'aria-label': label + '值 ' + (index + 1),
+                onChange: (event) => update(index, { value: event.target.value }),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'rd-btn rd-btn--icon rd-btn--danger',
+                'data-action': 'pair-remove',
+                'aria-label': '删除该项',
+                title: '删除该项',
+                onClick: () => onChange(pairs.filter((_, at) => at !== index)),
+              }, '✕')))),
+        h('div', null, h('button', {
+          type: 'button',
+          className: 'rd-btn',
+          'data-action': field + '-add',
+          onClick: () => onChange([...pairs, { key: '', value: '' }]),
+        }, '+ 添加')))
+    }
+
+    // 启动前任务:串行执行,可声明失败是否继续
+    function BeforeRunEditor({ tasks, onChange }) {
+      const update = (index, patch) => {
+        const next = tasks.slice()
+        next[index] = { ...next[index], ...patch }
+        onChange(next)
+      }
+      return h('div', { className: 'rd-field' },
+        h('span', { className: 'rd-field__label' }, '启动前任务(按顺序执行, 在编译之前)'),
+        tasks.length === 0 ? h('span', { className: 'rd-field__hint' }, '暂无。需要先跑迁移/生成代码时再添加') : null,
+        tasks.map((task, index) => h('div', { key: index, className: 'rd-task', 'data-before-task': String(index) },
+          h('div', { className: 'rd-task__head' },
+            h('span', { className: 'rd-task__title' }, '任务 ' + (index + 1)),
+            h('button', {
+              type: 'button',
+              className: 'rd-btn rd-btn--icon rd-btn--danger',
+              'data-action': 'before-remove',
+              'aria-label': '删除任务 ' + (index + 1),
+              title: '删除该任务',
+              onClick: () => onChange(tasks.filter((_, at) => at !== index)),
+            }, '✕')),
+          h(FieldInput, {
+            label: '任务名(可选)',
+            value: task.name ?? '',
+            field: 'before-name-' + index,
+            onChange: (name) => update(index, { name }),
+          }),
+          h(CommandFields, {
+            draft: { mode: task.mode ?? 'command', command: task.command ?? '', args: task.args ?? [], shellCommand: task.shellCommand ?? '' },
+            prefix: 'before-' + index,
+            onChange: (patch) => update(index, patch),
+          }),
+          h('div', { className: 'rd-field__row' },
+            h(FieldInput, {
+              label: '工作目录',
+              value: task.cwd ?? '',
+              placeholder: '留空跟随配置 cwd',
+              field: 'before-cwd-' + index,
+              mono: true,
+              onChange: (cwd) => update(index, { cwd }),
+            }),
+            h(FieldInput, {
+              label: '超时(ms)',
+              value: task.timeoutMs ?? '',
+              placeholder: '120000',
+              field: 'before-timeout-' + index,
+              type: 'number',
+              onChange: (timeoutMs) => update(index, { timeoutMs }),
+            })),
+          h(Switch, {
+            checked: task.continueOnError === true,
+            label: '失败也继续启动',
+            field: 'before-continue-' + index,
+            onChange: (checked) => update(index, { continueOnError: checked }),
+          }))),
+        h('div', null, h('button', {
+          type: 'button',
+          className: 'rd-btn',
+          'data-action': FORM_MARK.beforeAdd,
+          onClick: () => onChange([...tasks, { name: '', mode: 'command', command: '', args: [], shellCommand: '', cwd: '', timeoutMs: '', continueOnError: false }]),
+        }, '+ 添加启动前任务')))
+    }
+
+    // 配置树:按分组折叠,组内每条"名称 + 命令摘要"与编辑 / 复制 / 删除
     function ConfigTree({ tree, open, query, onQuery, onToggleGroup, onStart, onEdit, onDuplicate, onDelete, onNew, onScan, busy }) {
-      return h('div', { className: 'rd-tree', 'data-section': 'configs' },
+      return h('div', { className: 'rd-panel rd-tree', 'data-section': 'configs' },
         h('label', { className: 'rd-panel__search' },
           h('span', { 'aria-hidden': true }, '⌕'),
           h('input', {
@@ -2117,44 +2273,46 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 type: 'button',
                 className: 'rd-tree__head',
                 'aria-expanded': opened ? 'true' : 'false',
-                'data-group-toggle': group.group || '',
+                [TREE_MARK.groupToggle]: group.group || '',
                 onClick: () => onToggleGroup(group.group),
               },
               h('span', { className: 'rd-tree__chev', 'aria-hidden': true }, opened ? '▾' : '▸'),
               h('span', { className: 'rd-tree__label' }, group.label),
               h('span', { className: 'rd-tree__count' }, String(group.items.length))),
-              opened ? group.items.map((entry) => h('div', { key: entry.id, className: 'rd-tree__item', 'data-config': entry.id },
-                h('button', {
-                  type: 'button',
-                  className: 'rd-tree__main',
-                  title: `启动 ${entry.name ?? entry.id}`,
-                  'data-action': 'start-config',
-                  onClick: () => onStart(entry),
-                },
-                h('span', { className: 'rd-tree__name' }, entry.name ?? entry.id),
-                h('span', { className: 'rd-tree__cmd' }, commandSummaryOf(entry.run) || '(未声明命令)')),
-                h('span', { className: 'rd-tree__acts' },
-                  barButton({ className: 'rd-btn--icon', label: '编辑', 'data-action': 'edit-config', onClick: () => onEdit(entry) }, '✎'),
-                  barButton({ className: 'rd-btn--icon', label: '复制', 'data-action': 'duplicate-config', onClick: () => onDuplicate(entry) }, '⧉'),
-                  barButton({ className: 'rd-btn--icon rd-btn--danger', label: '删除', 'data-action': 'delete-config', onClick: () => onDelete(entry) }, '✕')))) : null)
+              opened
+                ? group.items.map((entry) => h('div', { key: entry.id, className: 'rd-tree__item', 'data-config': entry.id },
+                  h('button', {
+                    type: 'button',
+                    className: 'rd-tree__main',
+                    title: '启动 ' + (entry.name ?? entry.id),
+                    'data-action': 'start-config',
+                    onClick: () => onStart(entry),
+                  },
+                  h('span', { className: 'rd-tree__name' }, entry.name ?? entry.id),
+                  h('span', { className: 'rd-tree__cmd' }, commandSummaryOf(entry.run) || '(未声明命令)')),
+                  h('span', { className: 'rd-tree__acts' },
+                    h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'aria-label': '编辑', title: '编辑', 'data-action': TREE_MARK.edit, onClick: () => onEdit(entry) }, '✎'),
+                    h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'aria-label': '复制', title: '复制', 'data-action': TREE_MARK.duplicate, onClick: () => onDuplicate(entry) }, '⧉'),
+                    h('button', { type: 'button', className: 'rd-btn rd-btn--icon rd-btn--danger', 'aria-label': '删除', title: '删除', 'data-action': TREE_MARK.delete, onClick: () => onDelete(entry) }, '✕'))))
+                : null)
           }),
-        h('div', { className: 'rd-panel__foot', style: { borderTop: 'none', padding: 0 } },
-          h('button', { type: 'button', className: 'rd-btn rd-btn--primary', 'data-action': 'new-config', onClick: onNew, disabled: busy === true }, '+ 新建'),
-          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan', onClick: onScan, disabled: busy === true }, '⟳ 扫描'),
+        h('div', { className: 'rd-panel__foot' },
+          h('button', { type: 'button', className: 'rd-btn rd-btn--primary', 'data-action': TREE_MARK.create, disabled: busy === true, onClick: onNew }, '+ 新建'),
+          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan', disabled: busy === true, onClick: onScan }, '⟳ 扫描'),
           h('span', { className: 'rd-panel__spacer' })))
     }
 
-    // 扫描结果面板:按类型分组,每条显示"名称 + 命令 + cwd",默认全不勾,已存在的显示"已存在"且开关禁用
+    // 扫描结果:按类型分组,默认全不勾,已存在的显示"已存在"且开关禁用
     function ScanPanel({ scan, selection, onToggle, onClose, onSave, onRescan, busy, error }) {
       const groups = groupSuggestions(scan.suggestions)
       const chosen = selectedSuggestions(scan.suggestions, selection)
-      return h('div', { className: 'rd-panel__body', 'data-section': 'scan' },
+      return h('div', { className: 'rd-panel', 'data-section': 'scan' },
         h('div', { className: 'rd-panel__note', 'data-scan-summary': '1' }, scanSummaryText({ suggestions: scan.suggestions, selection, truncated: scan.truncated })),
-        scan.workspace === '' ? null : h('div', { className: 'rd-panel__note' }, `扫描范围: ${scan.workspace}`),
+        scan.workspace === '' ? null : h('div', { className: 'rd-panel__note' }, '扫描范围: ' + scan.workspace),
         scan.suggestions.length === 0
           ? h('div', { className: 'rd-panel__empty' }, '这个工作区里没有找到可运行的工程(需要 package.json / pom.xml / go.mod / Cargo.toml / *.csproj 等清单)')
           : groups.map((group) => h('div', { key: group.kind || '~', className: 'rd-scan__group', 'data-scan-group': group.kind || '' },
-            h('div', { className: 'rd-field__label' }, `${group.label} · ${group.items.length}`),
+            h('div', { className: 'rd-field__label' }, group.label + ' · ' + group.items.length),
             group.items.map((item) => h('div', {
               key: scanKeyOf(item),
               className: 'rd-scan__row',
@@ -2166,180 +2324,34 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 type: 'checkbox',
                 checked: selection.has(scanKeyOf(item)) && isSelectable(item),
                 disabled: !isSelectable(item),
-                'data-field': 'scan-check',
-                'aria-label': `选择 ${item.name ?? item.id}`,
+                'data-field': SCAN_MARK.check,
+                'aria-label': '选择 ' + (item.name ?? item.id),
                 onChange: () => onToggle(item),
               }),
               h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' }))),
             h('div', { className: 'rd-scan__main' },
               h('span', { className: 'rd-scan__name' }, item.name ?? item.id),
-              h('span', { className: 'rd-scan__meta' }, `命令: ${commandSummaryOf(item.run, COMMAND_SUMMARY_LIMIT * 2) || '-'}`),
-              h('span', { className: 'rd-scan__meta' }, `目录: ${item.cwd ?? '-'}`)),
+              h('span', { className: 'rd-scan__meta' }, '命令: ' + (commandSummaryOf(item.run, COMMAND_SUMMARY_LIMIT * 2) || '-')),
+              h('span', { className: 'rd-scan__meta' }, '目录: ' + (item.cwd ?? '-'))),
             item.exists === true ? h('span', { className: 'rd-scan__tag' }, '已存在') : null)))),
-        error === '' ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-scan-error': '1' }, error),
-        h('div', { className: 'rd-panel__foot', style: { borderTop: 'none', padding: 0 } },
+        error === '' || error === undefined ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-scan-error': '1' }, error),
+        h('div', { className: 'rd-panel__foot' },
           h('span', { className: 'rd-panel__spacer' }),
           h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan-close', onClick: onClose }, '关闭'),
-          h('button', { type: 'button', className: 'rd-btn', 'data-action': 'scan-again', onClick: onRescan, disabled: busy === true }, '⟳ 重新扫描'),
+          h('button', { type: 'button', className: 'rd-btn', 'data-action': SCAN_MARK.again, onClick: onRescan, disabled: busy === true }, '⟳ 重新扫描'),
           h('button', {
             type: 'button',
             className: 'rd-btn rd-btn--primary',
-            'data-action': 'scan-save',
+            'data-action': SCAN_MARK.save,
             disabled: busy === true || chosen.length === 0,
             onClick: onSave,
-          }, busy === true ? '保存中…' : `保存选中的 ${chosen.length} 条`)))
+          }, busy === true ? '保存中…' : '保存选中的 ' + chosen.length + ' 条')))
     }
 
-    // 键值对编辑(环境变量):每行 key=输入 + value=输入 + 删除;末尾一个"+ 添加"
-    function PairEditor({ pairs, onChange, label, field }) {
-      const update = (index, patch) => {
-        const next = pairs.slice()
-        next[index] = { ...next[index], ...patch }
-        onChange(next)
-      }
-      return h('div', { className: 'rd-field' },
-        h('span', { className: 'rd-field__label' }, label),
-        h('div', { className: 'rd-pairs' },
-          pairs.length === 0 ? h('span', { className: 'rd-field__hint' }, '暂无, 按需添加') : pairs.map((pair, index) => h('div', { key: index, className: 'rd-pairs__row', 'data-pair': String(index) },
-            h('input', {
-              className: 'rd-input rd-input--mono rd-pairs__key',
-              value: pair.key ?? '',
-              placeholder: 'NAME',
-              'data-field': `${field}-key-${index}`,
-              'aria-label': `${label}名称 ${index + 1}`,
-              onChange: (event) => update(index, { key: event.target.value }),
-            }),
-            h('input', {
-              className: 'rd-input rd-input--mono',
-              value: pair.value ?? '',
-              placeholder: 'value',
-              'data-field': `${field}-value-${index}`,
-              'aria-label': `${label}值 ${index + 1}`,
-              onChange: (event) => update(index, { value: event.target.value }),
-            }),
-            barButton({ className: 'rd-btn--icon rd-btn--danger', label: '删除该项', 'data-action': 'pair-remove', onClick: () => onChange(pairs.filter((_, at) => at !== index)) }, '✕')))),
-        h('div', null, h('button', {
-          type: 'button',
-          className: 'rd-btn',
-          'data-action': `${field}-add`,
-          onClick: () => onChange([...pairs, { key: '', value: '' }]),
-        }, '+ 添加')))
-    }
-
-    // 命令形态切换:结构化(command + args)与整行(shellCommand)互斥,由 mode 决定写哪一边
-    function CommandFields({ draft, onChange, prefix, allowShell = true }) {
-      const seg = (mode, label) => h('button', {
-        type: 'button',
-        className: 'rd-seg__opt' + (draft.mode === mode ? ' rd-seg__opt--on' : ''),
-        'data-action': `${prefix}-mode-${mode}`,
-        'aria-pressed': draft.mode === mode ? 'true' : 'false',
-        onClick: () => onChange({ mode }),
-      }, label)
-      return h('div', { className: 'rd-form' },
-        allowShell
-          ? h('div', { className: 'rd-field__row' },
-            h('span', { className: 'rd-field__label', style: { flex: 'none' } }, '运行方式'),
-            h('div', { className: 'rd-seg' }, seg('command', '命令 + 参数'), seg('shell', '整行命令')))
-          : null,
-        draft.mode === 'shell'
-          ? h('label', { className: 'rd-field' },
-            h('span', { className: 'rd-field__label' }, '命令(整行)'),
-            h('textarea', {
-              className: 'rd-input rd-input--mono',
-              value: draft.shellCommand ?? '',
-              placeholder: '例: npm run dev -- --port 3000',
-              'data-field': `${prefix}-shell`,
-              'aria-label': '命令(整行)',
-              onChange: (event) => onChange({ shellCommand: event.target.value }),
-            }))
-          : h('div', { className: 'rd-form' },
-            h(FieldInput, {
-              label: '命令',
-              value: draft.command ?? '',
-              placeholder: '例: npm / java / ./gradlew',
-              field: `${prefix}-command`,
-              mono: true,
-              onChange: (command) => onChange({ command }),
-            }),
-            h('label', { className: 'rd-field' },
-              h('span', { className: 'rd-field__label' }, '参数(每行一个)'),
-              h('textarea', {
-                className: 'rd-input rd-input--mono',
-                value: (draft.args ?? []).join('\n'),
-                placeholder: 'run\n dev',
-                'data-field': `${prefix}-args`,
-                'aria-label': '参数(每行一个)',
-                onChange: (event) => onChange({ args: event.target.value.split('\n').map((line) => line.replace(/\s+$/u, '')).filter((line) => line.trim() !== '') }),
-              }))))
-    }
-
-    // 启动前任务编辑:IDEA Before launch tasks 的同构形态(串行、可声明失败是否继续)
-    function BeforeRunEditor({ tasks, onChange }) {
-      const update = (index, patch) => {
-        const next = tasks.slice()
-        next[index] = { ...next[index], ...patch }
-        onChange(next)
-      }
-      return h('div', { className: 'rd-field' },
-        h('span', { className: 'rd-field__label' }, '启动前任务(按顺序执行, 在编译之前)'),
-        tasks.length === 0 ? h('span', { className: 'rd-field__hint' }, '暂无。需要先跑迁移/生成代码时再添加') : null,
-        tasks.map((task, index) => h('div', { key: index, className: 'rd-task', 'data-before-task': String(index) },
-          h('div', { className: 'rd-task__head' },
-            h('span', { className: 'rd-task__title' }, `任务 ${index + 1}`),
-            h('button', {
-              type: 'button',
-              className: 'rd-btn rd-btn--icon rd-btn--danger',
-              'data-action': 'before-remove',
-              'aria-label': `删除任务 ${index + 1}`,
-              title: '删除该任务',
-              onClick: () => onChange(tasks.filter((_, at) => at !== index)),
-            }, '✕')),
-          h(FieldInput, {
-            label: '任务名(可选)',
-            value: task.name ?? '',
-            field: `before-name-${index}`,
-            onChange: (name) => update(index, { name }),
-          }),
-          h(CommandFields, {
-            draft: { mode: task.mode ?? 'command', command: task.command ?? '', args: task.args ?? [], shellCommand: task.shellCommand ?? '' },
-            prefix: `before-${index}`,
-            onChange: (patch) => update(index, patch),
-          }),
-          h('div', { className: 'rd-field__row' },
-            h(FieldInput, {
-              label: '工作目录',
-              value: task.cwd ?? '',
-              placeholder: '留空跟随配置 cwd',
-              field: `before-cwd-${index}`,
-              mono: true,
-              onChange: (cwd) => update(index, { cwd }),
-            }),
-            h(FieldInput, {
-              label: '超时(ms)',
-              value: task.timeoutMs ?? '',
-              placeholder: '120000',
-              field: `before-timeout-${index}`,
-              type: 'number',
-              onChange: (timeoutMs) => update(index, { timeoutMs }),
-            })),
-          h(Switch, {
-            checked: task.continueOnError === true,
-            label: '失败也继续启动',
-            field: `before-continue-${index}`,
-            onChange: (checked) => update(index, { continueOnError: checked }),
-          }))),
-        h('div', null, h('button', {
-          type: 'button',
-          className: 'rd-btn',
-          'data-action': 'before-add',
-          onClick: () => onChange([...tasks, { name: '', mode: 'command', command: '', args: [], shellCommand: '', cwd: '', timeoutMs: '', continueOnError: false }]),
-        }, '+ 添加启动前任务')))
-    }
-
-    // 新建 / 编辑表单:字段与配置 schema 一一对应,校验错误就地显示在底部
+    // 新建 / 编辑表单:字段与配置 schema 一一对应,校验错误就地显示在底栏上方
     function ConfigForm({ draft, onChange, onCancel, onSave, mode, error, busy, runtimeOptions }) {
       const set = (patch) => onChange({ ...draft, ...patch })
-      return h('div', { className: 'rd-panel__body', 'data-section': 'form' },
+      return h('div', { className: 'rd-panel', 'data-section': 'form' },
         h('div', { className: 'rd-form' },
           h('div', { className: 'rd-field__row' },
             h(FieldInput, { label: '名称', value: draft.name, placeholder: '显示名', field: 'cfg-name', onChange: (name) => set({ name }) }),
@@ -2417,7 +2429,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 })),
               h(FieldInput, {
                 label: '产物(每行一个, 相对编译目录)',
-                value: (draft.build?.outputs ?? []).join('\n'),
+                value: (draft.build?.outputs ?? []).join(String.fromCharCode(10)),
                 placeholder: 'target/classes',
                 field: 'cfg-build-outputs',
                 mono: true,
@@ -2425,202 +2437,106 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               }))
             : null,
           h(BeforeRunEditor, { tasks: draft.beforeRun ?? [], onChange: (beforeRun) => set({ beforeRun }) })),
-        error === '' ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-form-error': '1' }, error),
-        h('div', { className: 'rd-panel__foot', style: { borderTop: 'none', padding: 0 } },
+        error === '' || error === undefined ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-form-error': '1' }, error),
+        h('div', { className: 'rd-panel__foot' },
           h('span', { className: 'rd-panel__spacer' }),
           h('button', { type: 'button', className: 'rd-btn', 'data-action': 'form-cancel', onClick: onCancel }, '取消'),
           h('button', {
             type: 'button',
             className: 'rd-btn rd-btn--primary',
-            'data-action': 'form-save',
+            'data-action': FORM_MARK.save,
             disabled: busy === true,
             onClick: onSave,
           }, busy === true ? '保存中…' : (mode === 'edit' ? '保存' : '创建'))))
     }
 
-    // 删除确认:二次确认形态。危险按钮进入确认态后保持实心底 + 反白字
+    // 删除确认:两步。点删除先进入确认态,再点才真删;取消不改数据
     function DeleteConfirm({ entry, onCancel, onConfirm, busy }) {
       return h('div', { className: 'rd-confirm', 'data-section': 'delete-confirm' },
-        h('span', { className: 'rd-confirm__text' }, `删除配置「${entry?.name ?? entry?.id}」?这一步不可撤销`),
-        h('button', { type: 'button', className: 'rd-btn', 'data-action': 'delete-cancel', onClick: onCancel, disabled: busy === true }, '取消'),
-        h('button', { type: 'button', className: 'rd-btn rd-btn--confirm', 'data-action': 'delete-confirm', onClick: onConfirm, disabled: busy === true }, DELETE_CONFIRM_TEXT))
+        h('span', { className: 'rd-confirm__text' }, '删除配置「' + (entry?.name ?? entry?.id) + '」? 这一步不可撤销'),
+        h('button', { type: 'button', className: 'rd-btn', 'data-action': CONFIRM_MARK.cancel, disabled: busy === true, onClick: onCancel }, '取消'),
+        h('button', { type: 'button', className: 'rd-btn rd-btn--confirm', 'data-action': CONFIRM_MARK.confirm, disabled: busy === true, onClick: onConfirm }, DELETE_CONFIRM_TEXT))
     }
 
-    // 面板外壳:标题 + 主体 + 错误位。三种视图(树/扫描/表单)共用同一个壳,视觉一致
-    function ConfigPanel({ title, onClose, children }) {
+    // 模态外壳:遮罩 + role=dialog + aria-modal=true + Esc 关闭 + 焦点困住 + 关闭后焦点还原。
+    // 遮罩点击用命中测试确认这一点真的是遮罩,不靠事件目标形状
+    function ModalShell({ scope, title, wide, busy, onClose, children }) {
+      const cardRef = React.useRef(null)
+      const restoreRef = React.useRef(null)
+      const closeRef = React.useRef(onClose)
+      closeRef.current = onClose
+      React.useEffect(() => {
+        restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+        // 卡片挂载后把焦点移进来:aria-modal 的焦点困住从这里起算
+        const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => cardRef.current?.focus?.({ preventScroll: true })) : null
+        return () => {
+          if (frame !== null) cancelAnimationFrame(frame)
+          restoreRef.current?.focus?.({ preventScroll: true })
+        }
+      }, [])
+      React.useEffect(() => {
+        const listener = (event) => {
+          if (event.key === 'Escape') {
+            // 只关这一层:拦在捕获阶段并停止传播,免得宿主的 Esc 处理把下层界面一起收掉
+            event.preventDefault()
+            event.stopPropagation()
+            closeRef.current()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const card = cardRef.current
+          if (card === null || card === undefined) return
+          const focusables = [...card.querySelectorAll(FOCUSABLE_QUERY)]
+            .filter((node) => node.disabled !== true && node.offsetParent !== null)
+          if (focusables.length === 0) return
+          const first = focusables[0]
+          const last = focusables[focusables.length - 1]
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault()
+            last.focus()
+            return
+          }
+          if (!event.shiftKey && (document.activeElement === last || document.activeElement === card)) {
+            event.preventDefault()
+            first.focus()
+          }
+        }
+        document.addEventListener('keydown', listener, true)
+        return () => document.removeEventListener('keydown', listener, true)
+      }, [])
+      const meta = MODALS[scope] ?? MODALS.configs
       return h('div', {
-        className: 'rd-panel',
+        className: 'rd-modal',
+        'data-modal': scope,
+        'data-scrim': '1',
+        // 遮罩自身接指针:命中测试确认是遮罩本身才关,卡片内的点击一律不关
+        onPointerDown: (event) => {
+          if (event.target !== event.currentTarget) return
+          if (elementAtPoint(event.clientX, event.clientY) !== event.currentTarget) return
+          onClose()
+        },
+      },
+      h('div', {
+        className: 'rd-modal__card' + (wide ? ' rd-modal__card--wide' : ''),
         role: 'dialog',
-        'aria-label': title,
-        'data-panel': 'configs',
+        'aria-modal': 'true',
+        'aria-busy': busy === true ? 'true' : 'false',
+        'aria-label': title ?? meta.label,
+        tabIndex: -1,
+        'data-scope': scope,
+        [PANEL_MARK.field]: PANEL_MARK.name,
         onPointerDown: (event) => event.stopPropagation(),
       },
-      h('div', { className: 'rd-panel__head' },
-        h('span', { className: 'rd-panel__title' }, title),
-        h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'data-action': 'panel-close', 'aria-label': '关闭', title: '关闭', onClick: onClose }, '✕')),
-      children)
+      h('div', { className: 'rd-modal__head' },
+        h('span', { className: 'rd-modal__title' }, title ?? meta.title),
+        h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'data-action': PANEL_MARK.close, 'aria-label': '关闭', title: '关闭', onClick: onClose }, '✕')),
+      children))
     }
 
-    // 搜索高亮:把命中的行切成 mark 片段。查询为空时整行原样
-    function highlightedLine(line, query) {
-      return splitMatches(line, query).map((part, index) => (part.hit ? h('mark', { key: index }, part.text) : part.text))
-    }
-
-    // 工具条按钮:文本 + aria-label + title 三处同源,指针与读屏都点得到。
-    // props 必须在基础类名之前展开:className 不能被调用方传进来的追加类整个顶掉,
-    // 否则按钮丢了 .rd-btn 的尺寸口径(宽度塌成内容宽、鼠标形状也不是手)
-    const barButton = (props, text) => h('button', {
-      type: 'button',
-      ...props,
-      className: 'rd-btn' + (props.className ? ' ' + props.className : ''),
-      'aria-label': props.label,
-      title: props.label,
-      children: undefined,
-    }, text)
-
-    // ③ 侧滑窗:右侧滑入、不遮罩、左边缘可拖宽。并排时由布局给 left/z-index/宽度,
-    // 工具条:停止 / 重启 / 清空 / 导出 / 搜索(上/下跳转)/ 自动滚动 / 字号
-    function LogDrawer({
-      run, text, width, left, zIndex, index, total, autoScroll, query, hit, fontSize, now, active,
-      onWidth, onClose, onFocus, onToggle, onRestart, onClear, onExport,
-      onAutoScroll, onQuery, onHit, onFont, onResizing,
-    }) {
-      const logRef = React.useRef(null)
-      // 指针捕获打在左边缘把手上,指针处理挂在把手节点上;把手没挂上时指针事件仍然冒泡到窗根
-      const gripRef = React.useRef(null)
-      const dragRef = React.useRef(null)
-      const body = text ?? ''
-      const lines = React.useMemo(() => (body === '' ? [] : body.split('\n')), [body])
-      // 命中行号表:搜索、跳转与"第几条"计数共用这一份
-      const hits = React.useMemo(() => searchLog(lines, query).rows, [lines, query])
-      // 跳转到当前命中期间挂起吸底:否则日志一刷就把视图拽回底部,跳过去的位置立刻丢掉。
-      // hit 是"本窗内的第几条命中":-1 表示当前命中不在这扇窗(或还没开始跳)
-      const hitLine = hit >= 0 && hit < hits.length ? hits[hit] : -1
-      const followSuspended = hitLine >= 0
-      // 吸底:只有用户没把日志滚上去时才跟着尾巴走;开关关掉或已经被拖离底部即不跟
-      React.useLayoutEffect(() => {
-        const element = logRef.current
-        if (element === null || autoScroll !== true || followSuspended) return
-        const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 4
-        if (!atBottom) return
-        element.scrollTop = element.scrollHeight
-      }, [lines.length, autoScroll, followSuspended])
-      // 跳转到第几条命中:命中行滚动到日志体中上部,并打上当前命中的标记
-      React.useLayoutEffect(() => {
-        if (!followSuspended) return
-        const element = logRef.current
-        const target = element?.querySelector('[data-rd-current="1"]')
-        if (element === null || target === null || target === undefined) return
-        element.scrollTop = Math.max(0, target.offsetTop - element.clientHeight / 3)
-      }, [hit, hits.length, query, followSuspended])
-      const alive = ALIVE_STATES.includes(run.state)
-      // 视线提示:拖动中把光标与选择都钉住,免得拖到日志体上选中一片文字
-      const beginResize = (event) => {
-        if (event.button !== 0) return
-        onFocus(run.id)
-        dragRef.current = { startX: event.clientX, startWidth: width }
-        // 告诉布局"这一扇正在被拖":它按愿望值落定,其余窗让位,免得边拖边缩
-        onResizing(run.id)
-        const node = gripRef.current ?? event.currentTarget
-        try {
-          node.setPointerCapture?.(event.pointerId)
-        } catch {
-          // 捕获失败(节点不支持或指针已失效)时拖动仍走窗根的冒泡路径
-        }
-        event.preventDefault()
-      }
-      const moveResize = (event) => {
-        const drag = dragRef.current
-        if (drag === null) return
-        onWidth(drawerWidthFromDrag({ startWidth: drag.startWidth, startX: drag.startX, x: event.clientX }))
-      }
-      const endResize = (event) => {
-        if (dragRef.current === null) return
-        dragRef.current = null
-        onResizing(null)
-        const node = gripRef.current ?? event.currentTarget
-        try {
-          node.releasePointerCapture?.(event.pointerId)
-        } catch {
-          // 没有捕获成功就没什么可释放
-        }
-      }
-      const classes = 'rd-drawer' + (active ? ' rd-drawer--active' : '')
-      return h('aside', {
-        className: classes,
-        style: { width: width + 'px', left: left + 'px', zIndex },
-        role: 'complementary',
-        'aria-label': `${run.name ?? run.configId} 日志`,
-        'data-run': run.id,
-        'data-z': zIndex,
-        onPointerDown: () => onFocus(run.id),
-        // 指针被捕获在把手上时事件仍冒泡到这里;两个入口共用同一份拖动状态,重复调用是空操作
-        onPointerMove: moveResize,
-        onPointerUp: endResize,
-        onPointerCancel: endResize,
-      },
-      h('button', {
-        type: 'button',
-        className: 'rd-drawer__grip',
-        ref: gripRef,
-        'aria-label': '拖动调整宽度',
-        title: '拖动调整宽度',
-        onPointerDown: beginResize,
-        onPointerMove: moveResize,
-        onPointerUp: endResize,
-        onPointerCancel: endResize,
-      }),
-      h('div', { className: 'rd-drawer__head' },
-        dot(run.state),
-        h('span', { className: 'rd-drawer__name', title: run.id }, run.name ?? run.configId),
-        total > 1 ? h('span', { className: 'rd-drawer__ord' }, `${index + 1}/${total}`) : null,
-        h('span', { className: 'rd-drawer__meta' }, STATE_TEXT[run.state] ?? run.state),
-        h('span', { className: 'rd-drawer__meta' }, formatDuration(durationOfRun(run, now))),
-        h('button', { type: 'button', className: 'rd-btn rd-btn--icon', 'aria-label': '关闭', title: '关闭', onClick: onClose }, '✕')),
-      h('div', { className: 'rd-drawer__bar' },
-        barButton({ label: '停止', disabled: !alive, onClick: () => onToggle(run) }, '停止'),
-        barButton({ label: '重启', onClick: () => onRestart(run) }, '重启'),
-        barButton({ label: '清空', onClick: () => onClear(run) }, '清空'),
-        barButton({ label: '导出', onClick: () => onExport(run) }, '导出'),
-        h('label', { className: 'rd-drawer__search' },
-          h('span', { 'aria-hidden': true }, '⌕'),
-          h('input', {
-            type: 'search',
-            value: query,
-            placeholder: '搜索日志',
-            'aria-label': '搜索日志',
-            onChange: (event) => onQuery(event.target.value),
-            onKeyDown: (event) => {
-              if (event.key !== 'Enter') return
-              event.preventDefault()
-              onHit(event.shiftKey ? -1 : 1)
-            },
-          }),
-          query !== '' ? h('span', { className: 'rd-drawer__hit' }, `${hits.length}`) : null),
-        barButton({ className: 'rd-btn--icon', label: '上一处命中', disabled: hits.length === 0, onClick: () => onHit(-1) }, '↑'),
-        barButton({ className: 'rd-btn--icon', label: '下一处命中', disabled: hits.length === 0, onClick: () => onHit(1) }, '↓'),
-        h('label', { className: 'rd-switch' },
-          h('input', { type: 'checkbox', checked: autoScroll === true, onChange: (event) => onAutoScroll(event.target.checked) }),
-          h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
-          h('span', null, '自动滚动')),
-        h('span', { className: 'rd-font' },
-          barButton({ className: 'rd-btn--icon', label: '字号变小', onClick: () => onFont(-1) }, 'A-'),
-          barButton({ className: 'rd-btn--icon', label: '字号变大', onClick: () => onFont(1) }, 'A+'))),
-      h('pre', {
-        className: 'rd-drawer__log',
-        ref: logRef,
-        'data-font-size': fontSize,
-        style: { fontSize: LOG_FONT_STEPS[fontSize] + 'px', lineHeight: Math.round(LOG_FONT_STEPS[fontSize] * 1.45) + 'px' },
-      },
-      lines.length === 0
-        ? h('span', { className: 'rd-drawer__empty' }, '暂无输出')
-        : lines.map((line, index) => h('span', {
-          key: index,
-          className: 'rd-drawer__line',
-          'data-rd-current': hitLine === index ? '1' : undefined,
-        }, highlightedLine(line, query), '\n')))
-      )
-    }
+    // 模态里可聚焦的控件集合:焦点困住的 Tab 循环只在这批节点里走。
+    // 除末位的 tabindex 例外外一律用双引号,免得选择器里混两种引号
+    const FOCUSABLE_QUERY = ['button', 'input', 'select', 'textarea', 'a[href]', '[tabindex]'].join(', ')
+    const isFocusable = (node) => node.getAttribute?.('tabindex') !== '-1'
 
     // 一次性提示:有统一 toast 就走它否则控制台
     function showToast(message) {
@@ -2666,6 +2582,25 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
     }
 
+    // 偏好读与写:坏数据一律当没存过,sessionStorage 不可用只是丢了刷新后的形态
+    function readFloatPref() {
+      try {
+        const parsed = JSON.parse(window.sessionStorage.getItem(FLOAT_PREF_KEY) ?? 'null')
+        return { mode: floatModeOf(parsed), ...normalizeFloatPref(parsed) }
+      } catch {
+        return { mode: FLOAT_MODES[0], ...normalizeFloatPref(null) }
+      }
+    }
+
+    // 只存形态、日志子视图看的是哪条实例与工具条偏好;球位另存 localStorage
+    function writeFloatPref(mode, openId, autoScroll, fontSize) {
+      try {
+        window.sessionStorage.setItem(FLOAT_PREF_KEY, JSON.stringify({ mode, order: openId === null ? [] : [openId], autoScroll, fontSize }))
+      } catch {
+        // 存储不可用:形态只在本次会话内生效
+      }
+    }
+
     function RunDashboardOverlay() {
       const feedRefLocal = React.useRef(null)
       const feed = React.useMemo(() => {
@@ -2674,28 +2609,18 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return created
       }, [])
       const state = React.useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot)
-      // 形态与侧滑窗偏好:刷新页面后回到同一排窗,关掉宿主窗口才清
-      const pref = React.useMemo(() => readDrawerPref(), [])
+      // 唯一浮动根的两个形态:ball / expanded。刷新页面后回到同一形态,关掉宿主窗口才清
+      const pref = React.useMemo(() => readFloatPref(), [])
       const [mode, setMode] = React.useState(pref.mode)
-      // 并排的窗是有序 id 列表:数组顺序就是自左向右的摆放顺序。它是"列位",不随聚焦变化。
-      // 连开好几扇时一律走函数式更新:闭包里的 order 停在上一次渲染
-      const [order, setOrder] = React.useState(pref.order)
-      // 聚焦栈:被点过的那扇排到末尾拿最高 z-index。与 order 分开存,点一下不会让并排的窗换位
-      const [focusStack, setFocusStack] = React.useState(pref.order)
-      // 每扇窗自己的宽度:拖动只改这一扇,邻居让出的空间由布局收回
-      const [widths, setWidths] = React.useState(pref.widths)
-      // 正在被拖宽的那一扇:布局据此把它钉在自己的愿望值上,其余窗让位
-      const [resizing, setResizing] = React.useState(null)
-      // 拖动进行中的布局快照与松手时待写回的宽度
-      const liveLayoutRef = React.useRef([])
-      const settledRef = React.useRef(null)
-      // 本次页面里打开过侧滑窗吗:偏好是"上次停在侧滑窗"时,先确认实例还在,再按偏好还原
-      const returnedRef = React.useRef(false)
+      // 日志子视图看的是哪条实例;null 表示停在服务列表
+      const [openId, setOpenId] = React.useState(pref.order[0] ?? null)
+      // 视图由 openId 派生:有实例就进日志,没有就回列表,不需要第三个布尔位
+      const view = viewOf(openId)
       const [autoScroll, setAutoScroll] = React.useState(pref.autoScroll)
       const [fontSize, setFontSize] = React.useState(pref.fontSize)
       const [query, setQuery] = React.useState('')
       const [hit, setHit] = React.useState(0)
-      // 第 4 个窗的提示:自增键让重复提示可重入,计时到点自动消失
+      // 提示条:自增键让重复提示可重入,计时到点自动消失
       const [notice, setNotice] = React.useState(null)
       const [saved, setSaved] = React.useState(() => {
         try {
@@ -2706,7 +2631,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }
       })
       const [box, setBox] = React.useState(null)
-      const [peekBox, setPeekBox] = React.useState(null)
+      const [cardBox, setCardBox] = React.useState(null)
       const [now, setNow] = React.useState(() => Date.now())
       const [, setLogTick] = React.useState(0)
       // 拖动进行中的实时落点与落定后的落点:拖动结束前 DOM 由指针处理直接写,
@@ -2716,64 +2641,28 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [ballAt, setBallAt] = React.useState(null)
       const rootRef = React.useRef(null)
       const ballRef = React.useRef(null)
-      const peekRef = React.useRef(null)
+      const cardRef = React.useRef(null)
       // 帧指向这个 feed:bus 状态帧到达时触发一拍刷新
       feedRef = feed
 
-      // 侧滑窗偏好的读与写:坏数据一律当没存过,sessionStorage 不可用只是丢了刷新后的形态
-    function readDrawerPref() {
-      try {
-        const parsed = JSON.parse(window.sessionStorage.getItem(DRAWER_PREF_KEY) ?? 'null')
-        const normalized = normalizeDrawerPref(parsed)
-        const hasWindows = normalized.order.length > 0
-        const mode = parsed?.mode === 'drawer' && hasWindows ? 'drawer' : hasWindows && parsed?.mode === 'peek' ? 'peek' : 'ball'
-        return {
-          mode,
-          // 只有侧滑窗形态才有"回到哪排窗"可言
-          resume: mode === 'drawer',
-          ...normalized,
-        }
-      } catch {
-        return { mode: 'ball', resume: false, ...normalizeDrawerPref(null) }
-      }
-    }
-
-    function writeDrawerPref(mode, order, widths, autoScroll, fontSize) {
-      try {
-        window.sessionStorage.setItem(DRAWER_PREF_KEY, JSON.stringify({ mode, order, widths, autoScroll, fontSize }))
-      } catch {
-        // 存储不可用:形态只在本次会话内生效
-      }
-    }
-
-    // 秒表:只要球上或浮层里有活着的实例就走动,全停且侧滑窗关闭时停拍
       const runs = state.runs
       const alive = runs.some((run) => ALIVE_STATES.includes(run.state))
-      const clockOn = alive || mode !== 'ball'
+      // 秒表:球上或展开态里有活着的实例就走动,全关时停拍
+      const clockOn = alive || mode !== FLOAT_MODES[0]
       React.useEffect(() => {
         if (!clockOn) return
         const timer = setInterval(() => setNow(Date.now()), 1000)
         return () => clearInterval(timer)
       }, [clockOn])
-      React.useEffect(() => {
-        writeDrawerPref(mode, order, widths, autoScroll, fontSize)
-      }, [mode, order, widths, autoScroll, fontSize])
-      // 打开集合的同步副本:同一个事件里连开几扇时,state 还没刷新,回调闭包读到的是旧数组。
-      // 初值取本次挂载读到的偏好集合,首帧之前就点开窗也不会把已记着的窗冲掉
-      const openOrderRef = React.useRef(pref.order)
-      // order 的同步副本:布局与聚焦都按"当前真正的窗集合"算,不等下一次渲染
-      const orderRef = React.useRef(order)
-      orderRef.current = order
-      // 偏好回写门:这是本次乘载读到的偏好,实例列表还没到时别拿中间状态回写,
-      // 否则第二扇窗一开就会把第一扇冲掉;用户一动(点球、开窗)就放行
+      // 偏好回写门:这是本次挂载读到的偏好,实例列表还没到时别拿中间状态回写
       const prefsApplied = React.useRef(false)
       React.useEffect(() => {
         if (!prefsApplied.current) {
           if (state.status !== 'ok') return
           prefsApplied.current = true
         }
-        writeDrawerPref(mode, order, widths, autoScroll, fontSize)
-      }, [mode, order, widths, autoScroll, fontSize, state.status])
+        writeFloatPref(mode, openId, autoScroll, fontSize)
+      }, [mode, openId, autoScroll, fontSize, state.status])
       // 日志缓存变化:代次计数驱动重渲染
       React.useEffect(() => {
         const listener = () => setLogTick((tick) => tick + 1)
@@ -2783,71 +2672,54 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       React.useEffect(() => () => {
         if (feedRef === feed) feedRef = null
       }, [feed])
-      // 提示条与"没有可清/可导的日志":到点自动消失
+      // 提示条与没有可清可导日志的提示:到点自动消失
       React.useEffect(() => {
         if (notice === null) return
-        const timer = setTimeout(() => setNotice(null), DRAWER_NOTICE_MS)
+        const timer = setTimeout(() => setNotice(null), NOTICE_MS)
         return () => clearTimeout(timer)
       }, [notice])
-      // 刷新后回到上次那排窗:偏好里那些实例已经结束,就停回球形态,不留空态。
-      // 列表还没到时不动手:实例数据可能只是还没补齐
+      // 记着的那条实例已经不在列表里(超出历史保留):实例列表到位后回服务列表,不留空日志面
+      const resumedRef = React.useRef(false)
       React.useEffect(() => {
-        if (returnedRef.current || !pref.resume || state.status !== 'ok') return
+        if (resumedRef.current || state.status !== 'ok') return
         if (!runs.some((run) => run !== null && run !== undefined)) return
-        returnedRef.current = true
-        const listed = order.some((runId) => runs.some((run) => run.id === runId))
-        if (listed) return
-        setMode('ball')
-        setOrder(() => []); setFocusStack(() => [])
-      }, [pref, state.status, runs, order])
-      // 偏好里记着窗,但那些实例已经不在列表里(超出历史保留):退回快速浮层,不让界面停在空态。
-      // 只看"有没有活着的实例":列表刚到时实例数据还没补齐,判空会把刚开的窗清掉
+        resumedRef.current = true
+        if (openId !== null && runs.every((run) => run.id !== openId)) setOpenId(null)
+      }, [state.status, runs.length, openId])
+      // 当前视图真的要看的实例:记着的那条被重启代换了就换成同配置的最新一代
+      const resolved = resolveOpenRun(openId, mode, runs)
+      const openRun = resolved.runId === null ? null : runs.find((run) => run.id === resolved.runId) ?? null
+      // 日志补齐:进入某条实例的日志视图时补齐历史日志,之后由 bus 增量接续
       React.useEffect(() => {
-        if (mode !== 'drawer' || !returnedRef.current || state.status !== 'ok') return
-        if (order.some((runId) => runs.some((run) => run.id === runId))) return
-        const anyListed = runs.some((run) => run !== null && run !== undefined)
-        if (anyListed) {
-          setMode('peek')
-          setOrder(() => []); setFocusStack(() => [])
-          return
-        }
-        if (order.length === 0) return
-        setMode('peek')
-        setOrder(() => []); setFocusStack(() => [])
-      }, [mode, order, state.status, runs])
-      // 每扇窗首次出现时补齐历史日志,之后由 bus 增量接续
-      React.useEffect(() => {
+        if (openRun === null) return
         let cancelled = false
-        for (const runId of order) {
-          catchUp(runId)
-            .then(() => { if (!cancelled) bumpLogs() })
-            .catch((error) => console.warn(LOG_TAG + '日志补齐失败', error))
-        }
+        catchUp(openRun.id)
+          .then(() => { if (!cancelled) bumpLogs() })
+          .catch((error) => console.warn(LOG_TAG + '日志补齐失败', error))
         return () => { cancelled = true }
-      }, [order.join('\u0000')])
-      // 测量:球与浮层的实际尺寸进 state,视口每次渲染现读,缩窗口后 reposition 立刻生效
+      }, [openRun?.id])
+      // 测量:球与卡片的实际尺寸进 state,视口每次渲染现读,缩窗口后落点立刻生效
       React.useEffect(() => {
         const measure = () => {
-          const ballEl = ballRef.current
-          if (ballEl) setBox((current) => {
-            const width = ballEl.offsetWidth || FLOAT_BALL_SIZE
-            const height = ballEl.offsetHeight || FLOAT_BALL_SIZE
-            return current && current.width === width && current.height === height ? current : { width, height }
-          })
-          const peekEl = peekRef.current
-          if (peekEl) setPeekBox((current) => {
-            const width = peekEl.offsetWidth || PEEK_FALLBACK.width
-            const height = peekEl.offsetHeight || PEEK_FALLBACK.height
-            return current && current.width === width && current.height === height ? current : { width, height }
-          })
+          const node = mode === FLOAT_MODES[0] ? ballRef.current : cardRef.current
+          if (node === null || node === undefined) return
+          if (mode === FLOAT_MODES[0]) {
+            const width = node.offsetWidth || FLOAT_BALL_SIZE
+            const height = node.offsetHeight || FLOAT_BALL_SIZE
+            setBox((current) => (current && current.width === width && current.height === height ? current : { width, height }))
+            return
+          }
+          const width = node.offsetWidth || FLOAT_WIDTH
+          const height = node.offsetHeight || FLOAT_HEIGHT
+          setCardBox((current) => (current && current.width === width && current.height === height ? current : { width, height }))
         }
-        // 首帧的 ref 还没挂上:先排一帧再量,量不到就一直没有尺寸,球会一直等着量测
+        // 首帧的 ref 还没挂上:先排一帧再量,量不到就一直没有尺寸
         measure()
         const frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(measure) : null
         const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
         if (observer) {
           if (ballRef.current) observer.observe(ballRef.current)
-          if (peekRef.current) observer.observe(peekRef.current)
+          if (cardRef.current) observer.observe(cardRef.current)
           observer.observe(document.documentElement)
         }
         window.addEventListener('resize', measure)
@@ -2857,10 +2729,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           window.removeEventListener('resize', measure)
         }
       }, [mode])
-      // 视口变化时把球收回来:外接窗口缩小后球不能停在可视区外
+      // 视口变化后靠重渲染重新落位;除 window resize 外还跟 documentElement 的 ResizeObserver 走
       React.useEffect(() => {
-        // 视口变化后靠重渲染重新落位;宿主里的浮层在浏览器 resize 前后读数可能同构,
-        // 所以除 window resize 外还跟 documentElement 的 ResizeObserver 走
         const onViewportMode = () => setNow(Date.now())
         window.addEventListener('resize', onViewportMode)
         const viewportObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(onViewportMode) : null
@@ -2881,16 +2751,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const height = ballElement.offsetHeight || rect.height / scale
         // 落点取 DOM 当前值:拖动过程写的是布局 px,而 getBoundingClientRect 带着视觉缩放
         const body = { x: rect.left / scale, y: rect.top / scale, width, height }
-        // 落定后的位置是"用户亲手放的":只贴边吸附这一步,不再重新贴象限、也不吃视口夹取。
-        // 视口没变的前提下夹取是空操作;视口真变窄时由下一次渲染按新视口夹回可视区
+        // 落定后的位置是用户亲手放的:只贴边吸附这一步,不再重新贴象限、也不吃视口夹取
         const snapped = viewport ? snapToEdgesOnly(body) : body
         const placed = snapped
         ballElement.style.left = placed.x + 'px'
         ballElement.style.top = placed.y + 'px'
-        // 落点同时进 React 状态,并每次进视口重渲染都夹一遍:窗口缩小后球不会停在可视区外
         movedBoxRef.current = placed
         setBallAt(placed)
-        // 这条轴到底真的贴边没有:归一化坐标落进贴边带就分不清"贴边"与"边缘中部",
+        // 这条轴到底真的贴边没有:归一化坐标落进贴边带就分不清贴边与边缘中部,
         // 事实只能在这里记下来(见 anchoredAxis)
         placeRecordRef.current = viewport === null || viewport === undefined ? null : {
           x: placed.x <= FLOAT_MARGIN ? -1 : placed.x + width >= viewport.width - FLOAT_MARGIN ? 1 : 0,
@@ -2982,22 +2850,16 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       // 顺序错了会用近似尺寸落位,而落位结果又要写回偏好,等于把用户存下的坐标改写掉
       const measured = box !== null
       const ballSize = box ?? { width: FLOAT_BALL_SIZE, height: FLOAT_BALL_SIZE }
-      // 量测晚一两帧到位属常态:只在"有存下的坐标、且首帧还没量到"这一小段藏球,
-      // 让球等真实尺寸再落位;量测缺席(宿主布局里量不到)时退回契约尺寸,不能让球一直不出现
       const pending = !measured && saved !== null && ballAt === null
       // 球位:有归一化坐标就按当前视口反解,没有就贴右下角(与 DESIGN 的初值一致)
       const restore = saved === null || viewport === null ? null : denormalizePlacement({ ratio: saved, width: ballSize.width, height: ballSize.height, viewport })
-      // 反解值只在象限居中时使用:贴着边的轴由 anchoredAxis 直接贴边
-      // 这次落位要把归一化坐标写回去吗:没有偏好(首帧或用户清过存储)时,窗口缩小时夹取
-      // 与刷新恢复都依赖这份坐标,所以在球真正上场之后补记一次;拖动落定的落点不需要再记
+      // 这次落位要把归一化坐标写回去吗:没有偏好(首帧或用户清过存储)时补记一次
       const persistRef = React.useRef(saved === null)
       // 本标签页写进存储的原文:用来认掉自己写出去的回声
       const storedRef = React.useRef(null)
-      // 拖动落点是否由本次拖动直接写入:拖动中的每帧由指针处理写 DOM,松手后 settle 写落点,
-      // 只有这两个阶段才该跳过"按存储坐标重算"
+      // 拖动落点是否由本次拖动直接写入:拖动中的每帧由指针处理写 DOM,松手后 settle 写落点
       const liveDragRef = React.useRef(false)
-      // 上一次拖动落定时这条轴的贴边事实:归一化坐标落进贴边带后无法自证是"贴边"还是"边缘中部",
-      // 只能靠拖动当时记下的事实;视口变了就不再适用(那时本来就该按新视口重贴)
+      // 上一次拖动落定时这条轴的贴边事实:归一化坐标落进贴边带后无法自证是贴边还是边缘中部
       const placeRecordRef = React.useRef(null)
       const record = placeRecordRef.current !== null && viewport !== null
         && placeRecordRef.current.viewportWidth === viewport.width
@@ -3007,9 +2869,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const ballAnchor = saved === null || viewport === null
         ? { x: (viewport?.width ?? 0) - FLOAT_MARGIN - ballSize.width, y: (viewport?.height ?? 0) - FLOAT_MARGIN - ballSize.height }
         : restore
-      // 视口变了(窗口缩放)而用户没拖动过:归一化坐标按新跨度反解会把"靠右"变成"靠中间",
-      // 所以按归一化坐标的象限把球贴回那条边;拖动落定后的落点以像素为准,不再重贴
-      const quadrant = quadrantOf(saved)
+      // 视口变了(窗口缩放)而用户没拖动过:按归一化坐标的象限把球贴回那条边;
+      // 拖动落定后的落点以像素为准,不再重贴
       const anchored = saved === null || liveDragRef.current ? ballAnchor : {
         x: anchoredAxis(saved.x, viewport?.width, ballSize.width, record?.x ?? null) ?? restore?.x,
         y: anchoredAxis(saved.y, viewport?.height, ballSize.height, record?.y ?? null) ?? restore?.y,
@@ -3022,41 +2883,98 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const ballBox = ballAt === null || viewport === null
         ? ballAt ?? computed
         : clampFloatPlacement({ x: ballAt.x, y: ballAt.y, width: ballSize.width, height: ballSize.height, viewport })
-
-      const ballCenter = ballOf({ ...ballBox, width: ballSize.width, height: ballSize.height })
-      const peekSize = peekBox ?? PEEK_FALLBACK
-      const peekAt = mode === 'peek' && viewport ? anchorPlacement({ ball: ballCenter, width: peekSize.width, viewport, peek: peekSize.height }) : null
+      // 展开态落在球的落点上:同一根换了形状,再按卡片尺寸夹进视口
+      const cardSize = cardBox ?? { width: FLOAT_WIDTH, height: FLOAT_HEIGHT }
+      const cardAt = ballBox === null || viewport === null ? null : expandPlacement({ ball: ballBox, width: cardSize.width, height: cardSize.height, viewport })
 
       const summary = ballSummary(runs)
-      // 配置面板与设置面板的开关:必须早于 onBallClick 与 Esc 监听声明。
-      // 点球收起浮层时要顺手收掉设置面板,否则会留下没有入口的孤儿面板
+      // 配置面板(模态)与设置模态:同一时刻至多一层
       const [panel, setPanel] = React.useState(INITIAL_PANEL)
       const [settingsOpen, setSettingsOpen] = React.useState(false)
-      // 单手势循环:球在 ① ↔ ② 之间切;③ 时点球回到 ①
+
+      const expand = () => {
+        prefsApplied.current = true
+        setMode(FLOAT_MODES[1])
+      }
+      const collapse = () => {
+        prefsApplied.current = true
+        setMode(FLOAT_MODES[0])
+        setOpenId(null)
+        setQuery('')
+      }
+      // 点球:球形态 → 展开;展开态里点球(球被卡片盖住时的捕获路径)是收起
       const onBallClick = () => {
         // 拖动松手后的合成 click:不改形态,标记复位即可(位置已在 settle 里落定)
         if (drag.movedRef.current) {
           drag.movedRef.current = false
           return
         }
-        // 用户动手了:从此偏好以界面为准,回写闸门打开(与 setMode 同一次事件,顺序稳定)
-        prefsApplied.current = true
-        // ③ → ① 一律回球形态:窗口开着时点球是"收起",不能把窗口留在原地只换个形态。
-        // 设置面板同理:它属于浮层,收起浮层时必须一起收,否则会留下一个没有入口的孤儿面板。
-        // 更新函数必须是纯的(React 可能重复执行),所以先读当前形态再决定要不要收面板
-        const nextMode = mode === 'ball' ? 'peek' : 'ball'
-        if (nextMode === 'ball') setSettingsOpen(false)
-        setMode(nextMode)
+        if (mode === FLOAT_MODES[0]) expand()
+        else collapse()
       }
-      // 键盘:Esc 关闭浮层与侧滑窗。没有弹窗形态时不动手,免得把别的组件的 Esc 抢走
+      // 从服务列表点进某条实例的日志:只换视图,不新增容器
+      const openLog = (runId) => {
+        prefsApplied.current = true
+        setOpenId(runId)
+        setQuery('')
+        setHit(0)
+      }
+      // 日志视图的实例切换器:同一份正文换一条,容器不动
+      const selectLog = (runId) => {
+        prefsApplied.current = true
+        setOpenId(runId)
+        setQuery('')
+        setHit(0)
+      }
+      const backToRuns = () => {
+        prefsApplied.current = true
+        setOpenId(null)
+        setQuery('')
+      }
+      // 球在展开卡片下被压住时,点球位直接收成球形态:卡片盖住球,点击落在卡片上,
+      // 但用户的意图是"收起来"。判定用命中测试(摘掉球之后这一点上是不是它),不做矩形相交
       React.useEffect(() => {
-        if (mode === 'ball' && panel.open !== true && settingsOpen !== true) return
+        const root = rootRef.current
+        if (root === null || root === undefined) return
+        const listener = (event) => {
+          if (event.target?.closest?.('.rd-float--card') === null || event.target?.closest?.('.rd-float--card') === undefined) return
+          const ballElement = ballRef.current
+          if (ballElement === null || ballElement === undefined) return
+          if (!isTrueClickOn(elementAtPoint(event.clientX, event.clientY, ballElement), ballElement)) return
+          prefsApplied.current = true
+          setMode(FLOAT_MODES[0])
+        }
+        root.addEventListener('pointerdown', listener, true)
+        return () => root.removeEventListener('pointerdown', listener, true)
+      }, [])
+      // 展开态下点空白处收起成球。球自身与卡片内的点击不算空白;模态打开时点空白由遮罩处理。
+      // 命中判定用 elementFromPoint:看这一层上到底是什么,不做矩形四点比较
+      React.useEffect(() => {
+        if (mode !== FLOAT_MODES[1]) return
+        const listener = (event) => {
+          if (panel.open === true || settingsOpen === true) return
+          const target = event.target
+          if (target === null || target === undefined) return
+          if (typeof target.closest === 'function' && (target.closest('.rd-float--card') !== null || target.closest('.rd-float--ball') !== null)) return
+          if (typeof target.closest === 'function' && target.closest('.rd-modal') !== null) return
+          const hit = elementAtPoint(event.clientX, event.clientY)
+          if (hit === null) return
+          if (typeof hit.closest === 'function' && (hit.closest('.rd-float') !== null && hit.closest('.rd-float') !== undefined)) return
+          if (typeof hit.closest === 'function' && hit.closest('.rd-modal') !== null) return
+          prefsApplied.current = true
+          setMode(FLOAT_MODES[0])
+          setOpenId(null)
+        }
+        document.addEventListener('pointerdown', listener, true)
+        return () => document.removeEventListener('pointerdown', listener, true)
+      }, [mode, panel.open, settingsOpen])
+      // 键盘:Esc 收展开态。模态开着时由 ModalShell 自己在捕获阶段拦下并停止传播,这里收不到
+      React.useEffect(() => {
+        if (mode !== FLOAT_MODES[1]) return
         const listener = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented) return
-          // 侧滑窗里正在输入搜索词:Escape 先交给输入框自己(它原生会清空输入),不清窗
-          const insideSearch = event.target?.closest?.('.rd-drawer__search')
-          if (insideSearch !== null && insideSearch !== undefined) return
-          // 焦点被指向浮层之外的节点(刚开窗时焦点会掉到 body)也算这一层的 Esc:
+          // 日志视图里正在输入搜索词:Escape 先交给输入框自己(它原生会清空输入)
+          if (event.target?.closest?.('.rd-log__search') !== null && event.target?.closest?.('.rd-log__search') !== undefined) return
           // 只有焦点明确落在宿主某个控件里时才让出去,免得抢走别人的 Esc
           const active = document.activeElement
           const focusElsewhere = active !== null && active !== document.body && !active.closest?.('.rd-overlay')
@@ -3064,104 +2982,16 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           event.preventDefault()
           event.stopPropagation()
           prefsApplied.current = true
-          // 设置面板开着时 Esc 只收设置:它是最上面的一层,收掉后浮层与侧滑窗保持原样
-          if (settingsOpen) {
-            setSettingsOpen(false)
-            return
-          }
-          // 形态与窗集合分开处理:浮层形态下只有"关浮层"一件事,窗是空的
-          if (mode === 'peek') {
-            setMode('ball')
-            return
-          }
-          // 侧滑窗形态:还有别的窗就只关这一扇(与界面上的 ✕ 同一口径),最后一扇关掉回快速浮层
-          const current = orderRef.current
-          if (current.length <= 1) {
-            setOrder(() => [])
-            setFocusStack(() => [])
-            setMode('peek')
-            return
-          }
-          // 关哪一扇:焦点所在的那扇,焦点不在窗里时关栈顶
-          const focused = (event.target?.closest?.('.rd-drawer') ?? document.querySelector('.rd-drawer.rd-drawer--active'))?.getAttribute?.('data-run')
-          const target = focused ?? current[current.length - 1]
-          setOrder((list) => closeDrawerWindows(list, target))
-          setFocusStack((stack) => closeDrawerWindows(stack, target))
+          setMode(FLOAT_MODES[0])
+          setOpenId(null)
         }
         document.addEventListener('keydown', listener)
         return () => document.removeEventListener('keydown', listener)
-      // settingsOpen 与 panel.open 必须进依赖:监听器闭包只认绑定那一刻的值,
-      // 少一项就会拿旧值判断"当前开着哪一层",Esc 于是收错层
-      }, [mode, settingsOpen, panel.open])
-      // 球在 ③ 形态下被窗压住:此刻点球实际点到的是窗。用捕获监听把这次点击理解为
-      // "回到球形态",否则点球看起来没反应,用户被迫拖开窗才能点球。
-      // 判定必须看"哪一层真的在那个点上",不能只看球矩形的算数相交:窗盖住球时,
-      // 窗内凡落在球矩形里的元素(日志体右下角、滚动条附近、空闲的工具条留白)都会满足
-      // 坐标条件,一次正常点击就被当成点球而把窗收掉——这是"首次点击被页面状态吃掉"的根因。
-      // 命中测试按覆盖标记跳过球:窗盖住球时球本来就看不见,它在该点一定被覆盖(冒烟等
-      // 任何东西叠在上面也一样),此时这次点击属于上层,不属于球
-      React.useEffect(() => {
-        const root = rootRef.current
-        if (root === null || root === undefined) return
-        const listener = (event) => {
-          const drawer = event.target?.closest?.('.rd-drawer')
-          if (drawer === null || drawer === undefined) return
-          const ballElement = ballRef.current
-          if (ballElement === null || ballElement === undefined) return
-          if (!isTrueClickOn(elementAtPoint(event.clientX, event.clientY, ballElement), ballElement)) return
-          prefsApplied.current = true
-          setMode('ball')
-        }
-        root.addEventListener('pointerdown', listener, true)
-        return () => root.removeEventListener('pointerdown', listener, true)
-      }, [])
-      // 打开:已在并排里就只聚焦(不重复开);满三扇时替换最旧的一扇并给出提示。
-      // 三种打开路径(浮层点行 / 球面点球 / 代码页按钮)都收敛到这一个入口。
-      // 必须立刻置 drawer 形态:从浮层进侧滑窗时若停在 ball 形态,下一次单击球会把形态推回 peek,
-      // 刚开的窗看起来"没开出来"
-      // 顺序以函数式更新为准:一次页面里可能连着开好几扇,闭包里的 order 只反映上一次渲染
-      const openDrawer = (runId) => {
-        const next = openDrawerWindows(Array.isArray(openOrderRef.current) ? openOrderRef.current : [], runId)
-        // 已在并排里:列位一律不动(只把它提到聚焦栈顶);新开或被替换的:列位追加到最右
-        const merged = next.changed ? next.order : (Array.isArray(openOrderRef.current) ? openOrderRef.current : [])
-        const replaced = next.replaced
-        // 打开集合自己留一份同步副本:setOrder 之后闭包里的 order 还是旧数组,
-        // 连着开两扇时第二次会从空集合起算
-        openOrderRef.current = merged
-        setOrder(() => merged)
-        // 刚打开/刚点到的这扇就是焦点,替换发生后被替换者自然从聚焦栈里消失
-        setFocusStack((current) => drawerFocusStack(current, runId))
-        setMode('drawer')
-        prefsApplied.current = true
-        setQuery('')
-        setHit(0)
-        if (replaced !== null) {
-          const replacedRun = runs.find((run) => run.id === replaced)
-          const openedRun = runs.find((run) => run.id === runId)
-          const message = `并排最多 ${DRAWER_MAX_WINDOWS} 个窗,已用「${openedRun?.name ?? runId}」替换最旧的「${replacedRun?.name ?? replaced}」`
-          setNotice(showNotice(message))
-        }
-      }
-      // 关闭单扇:其余窗次序不变,布局按新集合重算;关掉最后一扇回快速浮层
-      const closeDrawer = (runId) => {
-        prefsApplied.current = true
-        setFocusStack((current) => closeDrawerWindows(current, runId))
-        setOrder((current) => {
-          const rest = closeDrawerWindows(current, runId)
-          if (rest.length === 0) setMode('peek')
-          return rest
-        })
-      }
-      // 点到哪扇就把哪扇提到栈顶。摆放顺序(order)不动——并排对比靠的就是列位稳定;
-      // 只有 z 序跟着聚焦走,保证切换时被点的那扇压在相邻窗之上。
-      // 基底必须是归一后的栈:初值来自上次会话的偏好,里面的 id 可能已被新实例替换,
-      // 拿过期栈做 drawerFocusStack 会"找不到就不动",点一扇窗等于什么都没发生
-      const focusDrawer = (runId) => { setFocusStack((current) => drawerFocusStack(normalizeFocusStack(current, orderRef.current), runId)) }
-      const closeAllDrawers = () => { setOrder(() => []); setFocusStack(() => []); setMode('peek') }
+      }, [mode])
+
       const restart = async (run) => {
         // 先停:停下来的实例落终态后才能用同一个 configId 再启。
-        // 服务端拒绝"旧实例还活着就重启",所以这里要等列表里它真的不在运行时态,
-        // 不能刚发完 stop 就发 start——那一次 start 会被判为非法并返回 400
+        // 服务端拒绝旧实例还活着时重启,所以这里要等列表里它真的不在运行时态
         if (ALIVE_STATES.includes(run.state)) {
           await toggleRun(run)
           const confirmed = await waitRunSettled(run.id)
@@ -3173,13 +3003,18 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           .filter((entry) => entry.configId === run.configId && entry.id !== run.id)
           .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))[0]
         if (next === undefined) return
-        // 重启产生新实例:窗跟着换过去,列位与聚焦次序都不动
-        setOrder((current) => current.map((runId) => (runId === run.id ? next.id : runId)))
-        setFocusStack((current) => current.map((runId) => (runId === run.id ? next.id : runId)))
+        // 重启产生新实例:日志视图跟着换过去,视图与容器都不动
+        setOpenId((current) => (current === run.id ? next.id : current))
         // 上一代实例已结束,清掉它的日志与游标,新实例从 0 号字节重新补齐
         logs.delete(run.id)
         cursors.delete(run.id)
         bumpLogs()
+      }
+      // 日志行拆分:渲染与搜索共用同一份口径。缓存保留行尾换行(增量拼接的边界),
+      // 这里统一收掉尾部空白,免得尾部多出一个只含空白的行把命中与行号算进去
+      const linesOf = (runId) => {
+        const text = trimLogTail(logs.get(runId) ?? '')
+        return text === '' ? [] : text.split('\n')
       }
       const clearOne = (run) => {
         if (linesOf(run.id).length === 0) {
@@ -3193,34 +3028,84 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const ok = await downloadLog({ text: linesOf(run.id).join('\n'), name: exportFileName(run) })
         showToast(ok ? `已导出 ${exportFileName(run)}` : EMPTY_PAIRS.export)
       }
+      // 搜索跳转的行号表:只算当前这条实例,展开态一次只看一条日志
+      const needle = String(query ?? '').toLowerCase()
+      const hitRows = openRun === null || needle === '' ? [] : searchLog(linesOf(openRun.id), needle).rows
+      const stepSearch = (delta) => {
+        if (hitRows.length === 0) return
+        // 命中表会随新日志变长或变短,越界值由 stepHit 归位后再走一步
+        setHit((current) => Math.max(0, stepHit(hitRows.length, current, delta)))
+      }
+      const onQuery = (value) => {
+        setQuery(value)
+        setHit(0)
+      }
+      const ballTip = mode === FLOAT_MODES[0] ? { kind: 'rect', left: ballBox.x, top: ballBox.y, width: ballSize.width, height: ballSize.height } : null
+      const noRunsTip = state.status === 'error' ? '运行列表不可用: ' + state.error : runs.length === 0 ? '还没有实例,点球打开看板' : ''
+      // 首次落位后补记归一化坐标:球真正上场(尺寸已量到)且没有偏好时才写,之后不再覆盖用户拖动结果
+      React.useEffect(() => {
+        if (!persistRef.current || ballBox === null || !measured) return
+        persistRef.current = false
+        const ratio = normalizePlacement({ ...ballBox, width: ballSize.width, height: ballSize.height, viewport })
+        if (ratio === null) return
+        storedRef.current = serializePlacement(ratio)
+        placeRecordRef.current = null
+        setSaved(ratio)
+        try {
+          window.localStorage.setItem(PLACEMENT_KEY, serializePlacement(ratio))
+        } catch {
+          // 存储不可用:本次会话内仍按默认锚定工作
+        }
+      }, [ballBox, measured, ballSize.width, ballSize.height, viewport?.width, viewport?.height])
+      // 多标签同看板:球位存 localStorage,别的标签拖了球,本标签按同一份归一化坐标跟着落位
+      React.useEffect(() => {
+        const read = (event) => {
+          if (event.key !== null && event.key !== PLACEMENT_KEY) return
+          let raw = null
+          try {
+            raw = event.key === null ? window.localStorage.getItem(PLACEMENT_KEY) : event.newValue
+          } catch {
+            return
+          }
+          // 本页自己写出去的那一份:落点与存储已经一致,不必再反解
+          if (raw === storedRef.current) return
+          const ratio = parsePlacement(raw)
+          // 别的标签清掉了偏好:落点交回默认锚定
+          if (ratio === null) {
+            storedRef.current = null
+            setSaved(null)
+            setBallAt(null)
+            return
+          }
+          storedRef.current = raw
+          placeRecordRef.current = null
+          setSaved(ratio)
+          setBallAt(null)
+          movedBoxRef.current = null
+        }
+        window.addEventListener('storage', read)
+        return () => window.removeEventListener('storage', read)
+      }, [])
 
-      // ---- 配置面板的行为:打开 / 扫描 / 保存勾选 / 新建 / 编辑 / 复制 / 删除 ----
-      // 面板状态整体放一个 state:它是一组互相牵制的字段(view 决定渲染哪一块),拆成多个 state
-      // 会让"关面板"这类动作漏掉某几项。(panel 与 settingsOpen 已上移到 onBallClick 之前声明)
-      // 同步副本:一次事件里连续两次写面板(扫描结果 → 勾选表)时,闭包里的 panel 停在上一次渲染
+      // ---- 配置面板(模态)的行为:打开 / 扫描 / 保存勾选 / 新建 / 编辑 / 复制 / 删除 ----
+      // 面板状态整体放一个 state:它是一组互相牵制的字段(view 决定渲染哪一块)
       const panelRef = React.useRef(INITIAL_PANEL)
       panelRef.current = panel
       const patchPanel = (patch) => setPanel((current) => ({ ...current, ...patch }))
-
-      // 打开配置树:先拉配置快照与运行库池,失败只显示错误不阻断(空树仍可新建)
       const openPanel = async () => {
         prefsApplied.current = true
-        // 从浮层进入:面板开着时球形态保持可见(Esc 与面板关闭按钮都能退出)
+        setSettingsOpen(false)
         patchPanel({ ...INITIAL_PANEL, open: true, busy: true })
         const data = await loadPanelData()
-        setPanel((current) => current.open
-          ? { ...current, busy: false, ...data }
-          : current)
+        setPanel((current) => current.open ? { ...current, busy: false, ...data } : current)
       }
       const closePanel = () => {
         setPanel({ ...INITIAL_PANEL })
       }
-      // 重新读配置快照(保存成功后刷新列表):不重置视图与其他状态
       const refreshConfigs = async () => {
         const data = await loadPanelData()
         setPanel((current) => ({ ...current, ...data }))
       }
-
       // 扫描:结果进面板的 scan 视图,默认全不勾。失败把错误写在面板底部,不弹窗
       const runScan = async () => {
         patchPanel({ busy: true, error: '' })
@@ -3235,15 +3120,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           ? { ...current, busy: false, view: 'scan', scan: result, selection: initialScanSelection(), error: '' }
           : current)
       }
-      // 扫描入口:面板没开就先打开再扫(便捷入口与浮层里的「扫描」同一条路径)
       const scanFromPanel = async () => {
         if (panelRef.current.open !== true) await openPanel()
+        else await refreshConfigs()
         await runScan()
       }
       const toggleScanItem = (item) => {
         setPanel((current) => ({ ...current, selection: toggleScanSelection(current.selection, item) }))
       }
-      // 保存勾选:整批提交,同名的一律由服务端跳过;结果如实汇报"新增几条、跳过几条"
       const saveScanSelection = async () => {
         const current = panelRef.current
         const chosen = selectedSuggestions(current.scan?.suggestions ?? [], current.selection)
@@ -3260,7 +3144,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         await refreshConfigs()
         setPanel((view) => view.open ? { ...view, busy: false, view: 'tree', scan: null, selection: new Set() } : view)
       }
-
       // 新建 / 编辑:表单视图。editingId 为 null 表示新建
       const openCreate = () => {
         patchPanel({ view: 'form', draft: blankConfigurationDraft(), editingId: null, draftError: '', error: '' })
@@ -3271,7 +3154,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const updateDraft = (draft) => {
         patchPanel({ draft, draftError: draftErrorOf(draft) })
       }
-      // 保存表单:新建走 POST /configs,编辑走 PATCH /configs/<id>(id 变了等于重命名主键)
       const saveDraft = async () => {
         const current = panelRef.current
         const draft = current.draft
@@ -3295,7 +3177,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         await refreshConfigs()
         setPanel((view) => view.open ? { ...view, busy: false, view: 'tree', draft: null, editingId: null } : view)
       }
-      // 复制:直接落盘再加一条,toast 说明新 id;失败只提示不切视图
       const duplicateConfig = async (entry) => {
         patchPanel({ busy: true, error: '' })
         const result = await apiSend('POST', CONFIGS_PATH + '/' + encodeURIComponent(entry.id), {})
@@ -3307,7 +3188,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         await refreshConfigs()
         patchPanel({ busy: false })
       }
-      // 删除是两步:先在树里选中一条(pendingDelete),再在确认条上点"确认删除"
+      // 删除是两步:先在树里选中一条(pendingDelete),再在确认条上点确认删除
       const askDelete = (entry) => {
         patchPanel({ pendingDelete: entry, error: '' })
       }
@@ -3328,7 +3209,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         await refreshConfigs()
         patchPanel({ busy: false, pendingDelete: null })
       }
-      // 从树里启动一条配置:等同浮层行的启停,但只做"启动"(树里不显示停止按钮)
+      // 从树里启动一条配置:等同列表行的启停,但只做启动(树里不显示停止按钮)
       const startConfig = async (entry) => {
         const started = await toggleRun({ id: '', configId: entry.id, state: 'stopped' })
         feed.refresh()
@@ -3337,291 +3218,64 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         if (runId !== '') closePanel()
       }
       const panelTree = filterConfigTree(groupConfigurations(panel.configurations), panel.query)
+      const modalScope = settingsOpen ? 'settings' : panel.open !== true ? null : panel.view === 'scan' ? 'scan' : panel.view === 'form' ? 'form' : 'configs'
+      const modalTitle = modalScope === 'configs'
+        ? '运行配置'
+        : modalScope === 'form'
+          ? (panel.editingId === null ? '新建运行配置' : `编辑配置 — ${panel.editingId}`)
+          : modalScope === 'scan' ? '扫描结果 — 勾选后保存' : undefined
+      const closeModal = () => {
+        if (settingsOpen) setSettingsOpen(false)
+        else closePanel()
+      }
 
-      // 右栏避让:每帧现读宿主变量,右栏拖宽后窗跟着让位
-      const avoid = rightSidebarAvoid(() => (typeof getComputedStyle === 'function'
-        ? getComputedStyle(document.documentElement).getPropertyValue(RIGHT_SIDEBAR_VAR).trim()
-        : ''))
-      // 参与布局的窗:实例还在列表里的那几扇(实例被历史裁掉的窗不占位)
-      const visibleRuns = order.map((runId) => runs.find((run) => run.id === runId)).filter(Boolean)
-      // 聚焦栈按可见集合归一:新出现的窗补进栈尾,已消失的窗移出(不写回 state,渲染期只读)
-      const focusStackLive = normalizeFocusStack(focusStack, visibleRuns.map((run) => run.id))
-      const layout = layoutDrawers({
-        entries: visibleRuns.map((run) => ({ id: run.id, width: clampDrawerWidth(widths[run.id], viewport, { avoid, count: visibleRuns.length }) })),
-        viewport,
-        avoid,
-        pinId: resizing,
-      })
-      // 缩窗口或右栏变宽后,记录下来的宽度也要收回上限,否则拖动一次会跳回旧值
-      const layoutKey = layout.map((entry) => entry.width).join('/')
-      // 球在侧滑窗形态下被窗压住:此时按球只是"退回球形态"的手势,键盘上却会落到一个看不见的
-      // 目标上。按并排列位算横向交集(留一圈边距做容差),被压住就不给焦点
-      const ballCovered = mode === 'drawer' && ballBox !== null && (() => {
-        const center = ballBox.x + ballSize.width / 2
-        return layout.some((boxed) => center >= boxed.left - FLOAT_MARGIN && center <= boxed.left + boxed.width + FLOAT_MARGIN)
-      })()
-      React.useEffect(() => {
-        if (visibleRuns.length === 0 || viewport === null) return
-        setWidths((current) => {
-          let changed = false
-          const next = { ...current }
-          for (const run of visibleRuns) {
-            const clamped = clampDrawerWidth(current[run.id], viewport, { avoid, count: visibleRuns.length })
-            if (clamped !== current[run.id]) {
-              next[run.id] = clamped
-              changed = true
-            }
-          }
-          return changed ? next : current
-        })
-      }, [layoutKey, avoid, viewport?.width])
-      // 拖动结束:把拖动期间那份布局的实际宽度写回偏好,再解除固定。
-      // 拖动期间被拖的那扇按愿望值落定、邻居已让位,这份宽度就是用户看到的最终画面;
-      // 若直接按"未固定"的比例重算,窗会在松手瞬间缩回去——拖了等于白拖
-      liveLayoutRef.current = resizing === null ? liveLayoutRef.current : layout
-      React.useEffect(() => {
-        if (resizing !== null) return
-        const settled = settledRef.current
-        settledRef.current = null
-        if (settled === null) return
-        setWidths((current) => {
-          let changed = false
-          const next = { ...current }
-          for (const boxed of settled) {
-            if (boxed.width !== current[boxed.id]) {
-              next[boxed.id] = boxed.width
-              changed = true
-            }
-          }
-          return changed ? next : current
-        })
-      }, [resizing])
-      const onDrawerWidth = (runId, width) => {
-        setWidths((current) => ({ ...current, [runId]: clampDrawerWidth(width, viewport, { avoid, count: Math.max(1, visibleRuns.length) }) }))
+      const openSettings = () => {
+        prefsApplied.current = true
+        closePanel()
+        setSettingsOpen(true)
       }
-      // 日志行拆分:窗内渲染与跨窗跳转共用同一份口径。缓存保留行尾换行(增量拼接的边界),
-      // 这里统一收掉尾部空白,免得尾部多出一个只含空白的行把命中与行号算进去
-      const linesOf = (runId) => {
-        const text = trimLogTail(logs.get(runId) ?? '')
-        return text === '' ? [] : text.split('\n')
-      }
-      // 搜索跳转的行号表
-      const needle = String(query ?? '').toLowerCase()
-      const hitRows = needle === ''
-        ? []
-        : order.reduce((list, runId) => list.concat(searchLog(linesOf(runId), needle).rows), [])
-      // 跨窗跳转:全局命中表 hitRows 把各窗的命中行号按窗序拼起来,hit 是这张表的下标。
-      // 窗内渲染需要的是"本窗第几条命中",由每窗在表里的起点换算
-      const hitOffsets = (() => {
-        const offsets = new Map()
-        let offset = 0
-        for (const runId of order) {
-          offsets.set(runId, offset)
-          offset += searchLog(linesOf(runId), needle).rows.length
-        }
-        return offsets
-      })()
-      // 某扇窗当前该点亮第几条命中;当前命中不在这扇窗时给 -1
-      const localHitOf = (runId) => {
-        if (hitRows.length === 0) return -1
-        const start = hitOffsets.get(runId) ?? 0
-        const within = hit - start
-        return within >= 0 && within < searchLog(linesOf(runId), needle).rows.length ? within : -1
-      }
-      const stepSearch = (delta) => {
-        if (hitRows.length === 0) return
-        // 命中表会随新日志变长或变短,越界值由 stepHit 归位后再走一步
-        setHit((current) => Math.max(0, stepHit(hitRows.length, current, delta)))
-      }
-      const onQuery = (value) => {
-        setQuery(value)
-        setHit(0)
-      }
-      const ballTip = mode === 'ball' ? { kind: 'rect', left: ballBox.x, top: ballBox.y, width: ballSize.width, height: ballSize.height } : null
-      const noRunsTip = state.status === 'error' ? '运行列表不可用: ' + state.error : runs.length === 0 ? '还没有实例,点球打开快速浮层' : ''
-      // 首次落位后补记归一化坐标:球真正上场(尺寸已量到)且没有偏好时才写,之后不再覆盖用户拖动结果。
-      // 依赖里必须带 ballBox:量测前后 ballBox 是不同对象、坐标也可能不同,只按"是否为空"当依赖
-      // 会让首次落得的坐标永远补记不上(M4 起就是这样,球位只在拖动时才第一次进存储)
-      React.useEffect(() => {
-        if (!persistRef.current || ballBox === null || !measured) return
-        persistRef.current = false
-        const ratio = normalizePlacement({ ...ballBox, width: ballSize.width, height: ballSize.height, viewport })
-        if (ratio === null) return
-        storedRef.current = serializePlacement(ratio)
-        // 首帧落位不是拖动结果:清掉可能残留的贴边事实
-        placeRecordRef.current = null
-        setSaved(ratio)
-        try {
-          window.localStorage.setItem(PLACEMENT_KEY, serializePlacement(ratio))
-        } catch {
-          // 存储不可用:本次会话内仍按默认锚定工作
-        }
-      }, [ballBox, measured, ballSize.width, ballSize.height, viewport?.width, viewport?.height])
-      // 多标签同看板:球位存 localStorage,别的标签拖了球,本标签按同一份归一化坐标跟着落位。
-      // 形态存 sessionStorage,天然各页独立,这里不跨页同步;存储不可用时这段监听整个不存在
-      React.useEffect(() => {
-        const read = (event) => {
-          if (event.key !== null && event.key !== PLACEMENT_KEY) return
-          let raw = null
-          try {
-            raw = event.key === null ? window.localStorage.getItem(PLACEMENT_KEY) : event.newValue
-          } catch {
-            return
-          }
-          // 本页自己写出去的那一份:落点与存储已经一致,不必再反解
-          if (raw === storedRef.current) return
-          const ratio = parsePlacement(raw)
-          // 别的标签清掉了偏好:落点交回默认锚定
-          if (ratio === null) {
-            storedRef.current = null
-            setSaved(null)
-            setBallAt(null)
-            return
-          }
-          storedRef.current = raw
-          // 别的标签拖出来的落点没有本页的贴边事实,按归一化坐标落位即可
-          placeRecordRef.current = null
-          setSaved(ratio)
-          setBallAt(null)
-          movedBoxRef.current = null
-        }
-        window.addEventListener('storage', read)
-        return () => window.removeEventListener('storage', read)
-      }, [])
 
-      return h('div', { className: 'rd-overlay', 'data-slot': OVERLAY_SLOT, ref: rootRef },
-        ballBox
-          ? h(FloatBall, { key: 'ball', summary, drag, style: ballBox, pending, covered: ballCovered, ballRef, onClick: onBallClick })
-          : null,
-        // 面板外的点击:面板是浮层里的卡片,点卡片外即关(删除确认先撤)。放在独立容器里,
-        // 由容器自身的点击处理收口,不依赖事件冒泡路径上有没有别的元素
-        panel.open
+      // 唯一浮动根:球与卡片二选一渲染,同一时刻页面上只有一个浮动体
+      const floating = mode === FLOAT_MODES[0]
+        ? (ballBox
+          ? h(FloatBall, { key: 'ball', summary, drag, style: ballBox, pending, ballRef, onClick: onBallClick })
+          : null)
+        : (cardAt
           ? h('div', {
-            key: 'panel-scrim',
-            className: 'rd-panel__scrim',
-            'aria-hidden': true,
-            // 与 scrim 自己的点击不同:宿主 exporter 会在冒泡路径上合成 click,触发点可能落在面板内部,
-            // 所以先用命中测试确认这一点"真的是 scrim"。composedPath 缺 indexOf 一类形状不全的
-            // 环境与空路径一律按"不确定"处理:不确定就不关面板,免得把面板内的正常点击吃成关面板
-            onPointerDown: (event) => {
-              event.stopPropagation()
-              event.preventDefault()
-              if (elementAtPoint(event.clientX, event.clientY) !== event.currentTarget) return
-              if (panelRef.current.pendingDelete !== null) setPanel((current) => ({ ...current, pendingDelete: null }))
-              else setPanel({ ...INITIAL_PANEL })
-            },
-          })
-          : null,
-        mode === 'peek' && peekAt
-          ? h('div', { key: 'peek', ref: peekRef }, h(QuickPeek, {
-            runs,
-            concurrency: state.concurrency,
-            now,
-            style: peekAt,
-            onOpen: openDrawer,
-            onCreate: () => { void openPanel().then(() => openCreate()) },
-            onScan: () => { void scanFromPanel() },
-            onToggle: (run) => { void toggleRun(run) },
-            onConfigs: () => { void openPanel() },
-            // 设置入口与配置面板互斥:两个右侧面板同时开会让 Escape 归属不明,
-            // 打开设置先收掉配置面板
-            onSettings: () => {
-              setPanel({ ...INITIAL_PANEL })
-              setSettingsOpen(true)
-            },
-            settingsOpen,
-            onCloseSettings: () => setSettingsOpen(false),
-          }))
-          : null,
-        // 设置面板:挂在浮层根内继承 --rd-* 令牌,自身右侧贴边、无遮罩,不是模态
-        settingsOpen
-          ? h(SettingsPanel, { key: 'settings', runs, onClose: () => setSettingsOpen(false) })
-          : null,
-        // 配置面板:与三态并列的第四层,关掉回到原来的形态。Esc 由下面的监听统一处理
-        panel.open
-          ? h(ConfigPanel, {
-            title: panel.view === 'scan'
-              ? '扫描结果 — 勾选后保存'
-              : panel.view === 'form'
-                ? (panel.editingId === null ? '新建运行配置' : `编辑配置 — ${panel.editingId}`)
-                : '运行配置',
-            onClose: closePanel,
+            key: 'card',
+            className: 'rd-float rd-float--card',
+            'data-mode': 'expanded',
+            'data-view': view,
+            style: { left: cardAt.x + 'px', top: cardAt.y + 'px' },
+            ref: cardRef,
+            role: 'dialog',
+            'aria-modal': 'false',
+            'aria-label': '运行看板',
+            'data-float': 'expanded',
+            onPointerDown: (event) => event.stopPropagation(),
           },
-          panel.pendingDelete === null ? null : h(DeleteConfirm, {
-            entry: panel.pendingDelete,
-            busy: panel.busy,
-            onCancel: cancelDelete,
-            onConfirm: () => { void confirmDelete() },
+          h(FloatHeader, {
+            view,
+            runName: openRun === null ? null : (openRun.name ?? openRun.configId),
+            total: runs.length,
+            concurrency: state.concurrency,
+            settingsOpen,
+            onBack: backToRuns,
+            onSettings: openSettings,
+            onCollapse: collapse,
+            onClose: collapse,
           }),
-          panel.view === 'scan'
-            ? h(ScanPanel, {
-              scan: panel.scan ?? { suggestions: [], truncated: false, workspace: '' },
-              selection: panel.selection,
-              busy: panel.busy,
-              error: panel.error,
-              onToggle: toggleScanItem,
-              onClose: closePanel,
-              onRescan: () => { void runScan() },
-              onSave: () => { void saveScanSelection() },
-            })
-            : panel.view === 'form'
-              ? h(ConfigForm, {
-                draft: panel.draft ?? blankConfigurationDraft(),
-                mode: panel.editingId === null ? 'create' : 'edit',
-                error: panel.draftError,
-                busy: panel.busy,
-                runtimeOptions: panel.runtimeOptions,
-                onChange: updateDraft,
-                onCancel: () => patchPanel({ view: 'tree', draft: null, editingId: null, draftError: '' }),
-                onSave: () => { void saveDraft() },
-              })
-              : h('div', { className: 'rd-panel__body' },
-                panel.error === '' ? null : h('div', { className: 'rd-panel__note rd-panel__note--danger', 'data-panel-error': '1' }, panel.error),
-                panel.busy && panel.configurations.length === 0
-                  ? h('div', { className: 'rd-panel__empty' }, '加载中…')
-                  : h(ConfigTree, {
-                    tree: panelTree,
-                    open: panel.openGroups,
-                    query: panel.query,
-                    busy: panel.busy,
-                    onQuery: (query) => patchPanel({ query }),
-                    onToggleGroup: (group) => patchPanel({ openGroups: toggleGroupOpen(panel.openGroups, group) }),
-                    onStart: (entry) => { void startConfig(entry) },
-                    onEdit: openEdit,
-                    onDuplicate: (entry) => { void duplicateConfig(entry) },
-                    onDelete: askDelete,
-                    onNew: openCreate,
-                    onScan: () => { void runScan() },
-                  }),
-                panel.configPath === '' ? null : h('div', { className: 'rd-panel__note' }, `配置文件: ${panel.configPath}`)))
-          : null,
-        // 窗之间中断:少于三扇时,窗与窗之间的空隙必须能点到底下的界面。
-        // overlay 根是 click-through,直接塞进去的 aside 却是 auto——它会盖住整行,所以用容器明令穿透
-        mode === 'drawer'
-          ? h('div', { className: 'rd-drawers', style: { zIndex: DRAWER_Z_BASE } }, layout.map((boxed) => {            const run = visibleRuns.find((entry) => entry.id === boxed.id)
-            if (run === undefined) return null
-            // 列位序号取自摆放顺序;是否为栈顶看聚焦栈——两者分离,连点同一扇不会让它换位
-            const index = visibleRuns.indexOf(run)
-            const topId = drawerTopOf(focusStackLive, visibleRuns.map((entry) => entry.id))
-            return h(LogDrawer, {
-              key: run.id,
-              run,
-              text: linesOf(run.id).join('\n'),
-              width: boxed.width,
-              left: boxed.left,
-              zIndex: drawerZOf(focusStackLive, run.id) + DRAWER_Z_BASE,
-              index,
-              total: visibleRuns.length,
-              active: run.id === topId,
+          view === 'log' && openRun !== null
+            ? h(FloatLog, {
+              runs: orderRuns(runs),
+              runId: openRun.id,
+              text: linesOf(openRun.id).join('\n'),
               autoScroll,
               query,
-              // 跨窗顺序跳转:本窗第几条由全局命中下标减去本窗在命中表里的起点得到
-              hit: localHitOf(run.id),
+              hit,
               fontSize,
               now,
-              onWidth: (next) => onDrawerWidth(run.id, next),
-              onClose: () => closeDrawer(run.id),
-              onFocus: focusDrawer,
+              onSelect: selectLog,
               onToggle: (target) => { void toggleRun(target) },
               onRestart: (target) => { void restart(target) },
               onClear: clearOne,
@@ -3630,20 +3284,86 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               onQuery,
               onHit: stepSearch,
               onFont: (delta) => setFontSize((current) => stepFontSize(current, delta)),
-              onResizing: (runId) => {
-                // 松手:把拖动期间的布局交给下面的 effect 写回偏好,再解除固定
-                if (runId === null) settledRef.current = liveLayoutRef.current
-                setResizing(runId)
-              },
             })
+            : h(FloatRuns, {
+              runs,
+              now,
+              emptyText: state.status === 'error' ? '运行列表不可用: ' + state.error : '还没有实例。底部「新建」或「扫描」开始。',
+              onOpen: openLog,
+              onToggle: (target) => { void toggleRun(target) },
+            }),
+          h(FloatFoot, {
+            busy: panel.busy === true || settingsOpen,
+            onCreate: () => { void openPanel().then(() => openCreate()) },
+            onScan: () => { void scanFromPanel() },
+            onConfigs: () => { void openPanel() },
           }))
-          : null,
-        mode === 'drawer' && visibleRuns.length === 0
-          ? h('div', { key: 'gone', className: 'rd-peek', style: { right: '12px', top: '12px', left: 'auto' } },
-            h('div', { className: 'rd-peek__empty' }, '实例已不在列表中'),
-            h('div', { className: 'rd-peek__foot' }, h('button', { type: 'button', className: 'rd-btn', onClick: closeAllDrawers }, '返回列表')))
-          : null,
-        notice === null ? null : h('div', { key: notice.key, className: 'rd-notice', role: 'status', 'aria-live': 'polite' }, notice.text),
+          : null)
+
+      // 模态:同一时刻至多一层。外壳给遮罩、aria-modal 与焦点困住,内容由各方组件提供
+      const modal = modalScope === null ? null : h(ModalShell, {
+        key: modalScope,
+        scope: modalScope,
+        title: modalTitle,
+        wide: modalScope !== 'settings',
+        busy: settingsOpen ? false : panel.busy,
+        onClose: closeModal,
+      },
+      settingsOpen ? h(SettingsPanel, { runs, onClose: closeModal }) : null,
+      modalScope === 'configs' || modalScope === 'scan' || modalScope === 'form'
+        ? (panel.pendingDelete === null ? null : h(DeleteConfirm, {
+          entry: panel.pendingDelete,
+          busy: panel.busy,
+          onCancel: cancelDelete,
+          onConfirm: () => { void confirmDelete() },
+        }),
+        panel.view === 'scan'
+          ? h(ScanPanel, {
+            scan: panel.scan ?? { suggestions: [], truncated: false, workspace: '' },
+            selection: panel.selection,
+            busy: panel.busy,
+            error: panel.error,
+            onToggle: toggleScanItem,
+            onClose: closeModal,
+            onRescan: () => { void runScan() },
+            onSave: () => { void saveScanSelection() },
+          })
+          : panel.view === 'form'
+            ? h(ConfigForm, {
+              draft: panel.draft ?? blankConfigurationDraft(),
+              mode: panel.editingId === null ? 'create' : 'edit',
+              error: panel.draftError,
+              busy: panel.busy,
+              runtimeOptions: panel.runtimeOptions,
+              onChange: updateDraft,
+              onCancel: () => patchPanel({ view: 'tree', draft: null, editingId: null, draftError: '' }),
+              onSave: () => { void saveDraft() },
+            })
+            : h('div', { className: 'rd-modal__body' },
+              panel.error === '' ? null : h('div', { className: 'rd-modal__note rd-modal__note--danger', 'data-panel-error': '1' }, panel.error),
+              panel.busy && panel.configurations.length === 0
+                ? h('div', { className: 'rd-modal__empty' }, '加载中…')
+                : h(ConfigTree, {
+                  tree: panelTree,
+                  open: panel.openGroups,
+                  query: panel.query,
+                  busy: panel.busy,
+                  onQuery: (query) => patchPanel({ query }),
+                  onToggleGroup: (group) => patchPanel({ openGroups: toggleGroupOpen(panel.openGroups, group) }),
+                  onStart: (entry) => { void startConfig(entry) },
+                  onEdit: openEdit,
+                  onDuplicate: (entry) => { void duplicateConfig(entry) },
+                  onDelete: askDelete,
+                  onNew: openCreate,
+                  onScan: () => { void runScan() },
+                }),
+              panel.configPath === '' ? null : h('div', { className: 'rd-modal__note' }, `配置文件: ${panel.configPath}`)))
+        : null)
+
+      return h('div', { className: 'rd-overlay', 'data-slot': OVERLAY_SLOT, ref: rootRef },
+        floating,
+        modal,
+        notice === null ? null : h('div', { key: notice.key + '', className: 'rd-notice', role: 'status', 'aria-live': 'polite' }, notice.text),
         Tooltip && ballTip && noRunsTip !== '' ? h(Tooltip, { anchor: ballTip }, noRunsTip) : null)
     }
 
@@ -3667,7 +3387,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
     }
 
-    // bus 装配:common-tools 缺 client 半区时退化为"只走 REST 补齐",不抛错
+    // bus 装配:common-tools 缺 client 半区时退化为只走 REST 补齐,不抛错
     function mountBus(ctx) {
       const client = require('@mzzsfy/dsh-common-tools/client')
       const bus = client.setupCommonTools(ctx)
@@ -3711,10 +3431,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       if (tip !== null) console.info(LOG_TAG + message)
     }
 
-    /**
+    /*
      * 详情页头部的运行按钮。props 由宿主按 list 槽契约给:
      * owner.absolutePath(执行环境内的绝对路径)与 scope=session 的 sessionId。
-     * 语言不认识时按钮仍在场但禁用,title 说明原因——"为什么点不了"必须能自证。
+     * 语言不认识时按钮仍在场但禁用,title 说明原因:为什么点不了必须能自证。
      */
     function RunCurrentFileAction(props) {
       const absolutePath = typeof props?.absolutePath === 'string' ? props.absolutePath : ''
@@ -3799,14 +3519,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       __testing: {
         onFrame, appendLog, catchUp, cursors, bytesToSkip,
         ballSummary, toneOf, formatDuration, durationOfRun, orderRuns,
-        visualScaleOf, clampFloatPlacement, snapToEdges, ballPlacement, ballOf, anchorPlacement, isDragMoved,
+        visualScaleOf, clampFloatPlacement, snapToEdges, ballPlacement, ballOf, isDragMoved,
         normalizePlacement, denormalizePlacement, parsePlacement, serializePlacement,
-        clampDrawerWidth, renderLog,
+        normalizeFloatPref, floatModeOf, viewOf, resolveOpenRun, expandPlacement,
+        searchLog, stepHit, stepFontSize, renderLog, exportFileName,
         elementAtPoint, isTrueClickOn,
         extensionOf, fileLanguageOf, FileAction: RunCurrentFileAction, startFileRun,
         constants: {
-          FLOAT_MARGIN, FLOAT_EDGE_SNAP, FLOAT_DRAG_THRESHOLD, PEEK_GAP,
-          DRAWER_DEFAULT_WIDTH, DRAWER_MAX_RATIO, DRAWER_MIN_WIDTH, PLACEMENT_KEY,
+          FLOAT_MARGIN, FLOAT_EDGE_SNAP, FLOAT_DRAG_THRESHOLD,
+          FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_GAP, PLACEMENT_KEY, FLOAT_PREF_KEY, RUN_ORDER_LIMIT,
           DOCUMENT_ACTIONS_SLOT, FILE_LANGUAGES,
         },
       },

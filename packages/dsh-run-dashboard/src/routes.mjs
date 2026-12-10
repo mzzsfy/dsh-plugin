@@ -39,6 +39,16 @@ export const SCAN_LIMIT_MAX = 2000
 export const LOG_PAGE_BYTES = 256 * 1024
 export const BODY_LIMIT_BYTES = 64 * 1024
 
+// 工具面转调 REST 时带上发起会话的 id(见 lib/toolface.mjs 的 SESSION_HEADER):
+// 工具调用发生在某个会话里,扫描/配置/启动都必须锚到那个会话的工作区。
+// 浏览器请求不带这个头,按"最近活跃会话"解析。
+const SESSION_HEADER = 'x-dsh-session-id'
+const sessionIdOf = (req) => {
+  const raw = req?.headers?.[SESSION_HEADER]
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
 const sendJson = (res, status, payload) => {
   if (res.writableEnded) return
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
@@ -98,9 +108,11 @@ const expandContext = (config, fallback) => ({
 })
 
 /**
- * @param options - `{ ctx, registry, configs, runtimes, dataDir, platform, workspace, settingsFile,
+ * @param options - `{ ctx, registry, configs, runtimes, dataDir, platform, environmentOf, settingsFile,
  *   defaults, maxConcurrent, instanceLimit, logger }`
  *   runtimes 是可选的运行库池(createRuntimePool 的返回);缺失时 /runtimes 回 503。
+ *   environmentOf 由宿主注入,每次请求现解析当前会话工作区;工作区不再是建期快照,
+ *   因此扫描、配置读写、启动全都跟随当下打开的会话。缺省时回落到进程启动目录(纯测试)。
  *   defaults 是设置文件缺失/字段非法时的回退值;maxConcurrent / instanceLimit 是注册表建期拿到的生效值,
  *   只用于回报 active 与 applied(两者不等说明落盘值尚未在运行期生效)。
  *   onSettingsChanged(settings) 由宿主注入:落盘成功后换表,返回 `{ ok }` 或 `{ ok:false, error }`。
@@ -112,7 +124,7 @@ export function createRouter({
   runtimes = null,
   dataDir,
   platform = process.platform,
-  workspace,
+  environmentOf = null,
   settingsFile,
   defaults = { maxConcurrent: DEFAULT_MAX_CONCURRENT, instanceLimit: DEFAULT_INSTANCE_LIMIT },
   maxConcurrent = defaults.maxConcurrent,
@@ -125,27 +137,39 @@ export function createRouter({
   // defaults 在这里传下去:文件缺失或字段非法时回落到调用方给的默认值,而不是常量
   const settingsStore = createSettingsStore({ dataDir, file: settingsFile, defaults, logger })
 
+  // 工作区每次现解析:同一次请求内只解析一次,扫描、校验与启动看到同一个目录。
+  // 拿不到环境(纯测试装配)时回落进程启动目录。
+  const environmentNow = async (sessionId = null) => {
+    if (typeof environmentOf !== 'function') {
+      return { cwd: process.cwd(), workspaceSource: 'cwd', workspaceReason: '未注入工作区解析器', shell: null, sessionId }
+    }
+    return await environmentOf({ sessionId })
+  }
+
   const resolveCwd = (raw, context) => {
     const expanded = expandVars(raw ?? '${workspace}', context)
     return isAbsolute(expanded) ? expanded : resolve(context.workspace, expanded)
   }
 
-  async function handleHealth(res) {
+  async function handleHealth(res, sessionId = null) {
     const capabilities = configs.capabilities()
+    const resolved = await environmentNow(sessionId)
     sendJson(res, 200, {
       ok: true,
       plugin: '@mzzsfy/dsh-run-dashboard',
       phase: 'execution',
       platform,
       dataDir,
-      workspace,
+      workspace: resolved.cwd,
+      workspaceSource: resolved.workspaceSource,
+      workspaceReason: resolved.workspaceReason,
       defaultShell: configs.defaultShell(),
       capabilities,
       enabled: capabilities.spawnTerminal,
       concurrency: registry.concurrency(),
       runs: registry.list(),
-      // 工作区配置位置随宿主 cwd 走;响应里带上,UI 与排障不用再猜是哪个文件
-      configFile: configPath(workspace),
+      // 工作区配置位置随当前会话走;响应里带上,UI 与排障不用再猜是哪个文件
+      configFile: configPath(resolved.cwd),
     })
   }
 
@@ -156,13 +180,17 @@ export function createRouter({
     if (typeof configId !== 'string' || configId === '') {
       return fail(res, { code: 'request/config-id', message: 'configId 必须是非空字符串' })
     }
-    const loaded = await configs.load()
+    // 先定工作区,再按它读配置:配置 id 只在当前会话的工作区里有意义
+    const resolved = await environmentNow(sessionIdOf(req))
+    const loaded = await loadConfigs(resolved.cwd, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
     const config = loaded.value.configurations.find((entry) => entry.id === configId)
     if (config === undefined) {
       return fail(res, { code: 'config/not-found', message: `配置不存在: ${configId}` }, 404)
     }
-    return startFromConfiguration(req, res, config, { instanceLimit: config.instanceLimit })
+    // 启动语义按"当下打开的工作区":${workspace} 展开、相对 cwd 解析、编译计划都锚在这里。
+    // 实例一旦入队,registry 就冻结它的 spec/cwd/env,之后切换工作区不影响已提交的实例
+    return startFromConfiguration(req, res, config, { instanceLimit: config.instanceLimit, workspace: resolved.cwd })
   }
 
   /**
@@ -170,7 +198,7 @@ export function createRouter({
    * 两条入口共用这一段,启动语义只写一份。
    * @param overrides - `{ instanceLimit }`:瞬时配置不进配置文件,实例上限只能由调用方给
    */
-  async function startFromConfiguration(req, res, config, { instanceLimit } = {}) {
+  async function startFromConfiguration(req, res, config, { instanceLimit, workspace } = {}) {
     const context = expandContext(config, { workspace, userHome })
     // 运行库按 id 解析,解析不到就是拒绝理由——绝不回落 PATH
     let runtime
@@ -204,7 +232,7 @@ export function createRouter({
    * 所在目录或它的上级(工程根包住这个文件),且有 build.outputs。命不中就返回 undefined,
    * 交给目录探测;实测优先于猜测,声明优先于探测。
    */
-  const declaredCompiledDir = (configurations, directory) => {
+  const declaredCompiledDir = (configurations, directory, workspace) => {
     const roots = configurations
       .filter((entry) => Array.isArray(entry.build?.outputs) && typeof entry.build.outputs[0] === 'string' && entry.build.outputs[0] !== '')
       .map((entry) => ({ outputs: entry.build.outputs, cwd: resolveCwd(entry.cwd, { workspace, userHome }) }))
@@ -237,10 +265,12 @@ export function createRouter({
     if (!probe.ok) return fail(res, probe.error)
     if (probe.kind === 'directory') return fail(res, { code: 'file/not-file', message: `不是文件, 是目录: ${absolutePath}` })
     if (probe.kind === 'other') return fail(res, { code: 'file/not-file', message: `不是普通文件: ${absolutePath}` })
+    // 当前工作区只解析一次:工程内声明的编译产物与命令投影看到同一个目录
+    const resolved = await environmentNow(sessionIdOf(req))
     // 工程内配置过的编译产物优先于目录探测:编译根写在配置里,探测只看得到默认位置
-    const loaded = await configs.load()
-    const declared = loaded.ok ? declaredCompiledDir(loaded.value.configurations, probe.directory) : undefined
-    const spec = await runSpecOf(absolutePath, { workspace, classpath: declared, isDirectory: directoryProbe(probe.directory) })
+    const loaded = await loadConfigs(resolved.cwd, { platform })
+    const declared = loaded.ok ? declaredCompiledDir(loaded.value.configurations, probe.directory, resolved.cwd) : undefined
+    const spec = await runSpecOf(absolutePath, { workspace: resolved.cwd, classpath: declared, isDirectory: directoryProbe(probe.directory) })
     if (!spec.ok) return fail(res, spec.error)
     const config = {
       // 瞬时配置不进配置文件,id 只用于实例归属(停止、日志、并排窗都按 configId 找)
@@ -252,7 +282,7 @@ export function createRouter({
       run: spec.value.run,
     }
     // 瞬时配置的实例上限恒为 1:同一个文件再点一次是"先停再启",不叠加常驻进程
-    return startFromConfiguration(req, res, config, { instanceLimit: 1 })
+    return startFromConfiguration(req, res, config, { instanceLimit: 1, workspace: resolved.cwd })
   }
 
   /**
@@ -321,9 +351,18 @@ export function createRouter({
     })
   }
 
-  function handleCollection(res, url) {
+  async function handleCollection(res, url, sessionId = null) {
     const grouped = url.searchParams.get('group') === 'config'
-    const base = { ok: true, runs: registry.list(), dataDir, workspace, configFile: configPath(workspace), concurrency: registry.concurrency() }
+    const resolved = await environmentNow(sessionId)
+    const base = {
+      ok: true,
+      runs: registry.list(),
+      dataDir,
+      workspace: resolved.cwd,
+      workspaceSource: resolved.workspaceSource,
+      configFile: configPath(resolved.cwd),
+      concurrency: registry.concurrency(),
+    }
     if (!grouped) return sendJson(res, 200, base)
     return sendJson(res, 200, { ...base, ...registry.grouped() })
   }
@@ -351,10 +390,18 @@ export function createRouter({
     })
   }
 
-  async function handleConfigs(res) {
-    const loaded = await configs.load()
+  async function handleConfigs(res, sessionId = null) {
+    const resolved = await environmentNow(sessionId)
+    const loaded = await loadConfigs(resolved.cwd, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
-    sendJson(res, 200, { ok: true, ...loaded.value, path: loaded.path, exists: loaded.exists })
+    sendJson(res, 200, {
+      ok: true,
+      ...loaded.value,
+      path: loaded.path,
+      exists: loaded.exists,
+      workspace: resolved.cwd,
+      workspaceSource: resolved.workspaceSource,
+    })
   }
 
   // ---- 单条配置的增删改(IDEA Run Configuration 的同构面) ----
@@ -367,10 +414,12 @@ export function createRouter({
     return decodeSegment(tail)
   }
 
-  const readDocument = async () => {
-    const loaded = await configs.load()
+  // 读整份配置。读的工作区必须原样带到写:读 A 写的却是 B,就会把 B 的配置冲掉
+  const readDocument = async (sessionId = null) => {
+    const resolved = await environmentNow(sessionId)
+    const loaded = await loadConfigs(resolved.cwd, { platform })
     if (!loaded.ok) return { error: loaded.error, status: 400 }
-    return { document: loaded.value, path: loaded.path }
+    return { document: loaded.value, path: loaded.path, workspace: resolved.cwd, platform }
   }
 
   async function handleConfigCreate(req, res, payload) {
@@ -378,13 +427,13 @@ export function createRouter({
     if (entry === null || typeof entry !== 'object') {
       return fail(res, { code: 'request/configuration', message: '请求体须为 { configuration: {...} }' })
     }
-    const current = await readDocument()
+    const current = await readDocument(sessionIdOf(req))
     if (current.error !== undefined) return fail(res, current.error, current.status)
     const configurations = current.document.configurations
     if (configurations.some((existing) => existing.id === entry.id)) {
       return fail(res, { code: 'config/duplicate', message: `配置已存在: ${entry.id}` }, 409)
     }
-    const saved = await configs.save({ version: CONFIG_VERSION, configurations: [...configurations, entry] })
+    const saved = await saveConfigs(current.workspace, { version: CONFIG_VERSION, configurations: [...configurations, entry] }, { platform })
     if (!saved.ok) return fail(res, saved.error)
     const created = saved.value.configurations.find((item) => item.id === entry.id)
     return sendJson(res, 201, { ok: true, configuration: created, ...saved.value, path: saved.path })
@@ -399,7 +448,7 @@ export function createRouter({
     if (entry === null || typeof entry !== 'object') {
       return fail(res, { code: 'request/configuration', message: '请求体须为 { configuration: {...} }' })
     }
-    const current = await readDocument()
+    const current = await readDocument(sessionIdOf(req))
     if (current.error !== undefined) return fail(res, current.error, current.status)
     const configurations = current.document.configurations
     const index = configurations.findIndex((existing) => existing.id === configId)
@@ -408,21 +457,21 @@ export function createRouter({
     if (taken) return fail(res, { code: 'config/duplicate', message: `配置已存在: ${entry.id}` }, 409)
     const next = configurations.slice()
     next[index] = entry
-    const saved = await configs.save({ version: CONFIG_VERSION, configurations: next })
+    const saved = await saveConfigs(current.workspace, { version: CONFIG_VERSION, configurations: next }, { platform })
     if (!saved.ok) return fail(res, saved.error)
     const updated = saved.value.configurations[index]
     return sendJson(res, 200, { ok: true, configuration: updated, ...saved.value, path: saved.path, previousId: configId })
   }
 
-  async function handleConfigDelete(res, configId) {
-    const current = await readDocument()
+  async function handleConfigDelete(req, res, configId) {
+    const current = await readDocument(sessionIdOf(req))
     if (current.error !== undefined) return fail(res, current.error, current.status)
     const configurations = current.document.configurations
     const remaining = configurations.filter((existing) => existing.id !== configId)
     if (remaining.length === configurations.length) {
       return fail(res, { code: 'config/not-found', message: `配置不存在: ${configId}` }, 404)
     }
-    const saved = await configs.save({ version: CONFIG_VERSION, configurations: remaining })
+    const saved = await saveConfigs(current.workspace, { version: CONFIG_VERSION, configurations: remaining }, { platform })
     if (!saved.ok) return fail(res, saved.error)
     return sendJson(res, 200, { ok: true, id: configId, ...saved.value, path: saved.path })
   }
@@ -431,7 +480,7 @@ export function createRouter({
   async function handleConfigDuplicate(req, res, configId) {
     const body = await readJsonBody(req)
     if (body.error !== undefined) return fail(res, body.error)
-    const current = await readDocument()
+    const current = await readDocument(sessionIdOf(req))
     if (current.error !== undefined) return fail(res, current.error, current.status)
     const configurations = current.document.configurations
     const source = configurations.find((existing) => existing.id === configId)
@@ -442,7 +491,7 @@ export function createRouter({
     for (let n = 2; known.has(id); n += 1) id = `${stem}-copy${n}`
     const name = `${source.name ?? source.id} (副本${id === `${stem}-copy` ? '' : ` ${id.slice(stem.length + 5)}`})`
     const copy = { ...source, id, name }
-    const saved = await configs.save({ version: CONFIG_VERSION, configurations: [...configurations, copy] })
+    const saved = await saveConfigs(current.workspace, { version: CONFIG_VERSION, configurations: [...configurations, copy] }, { platform })
     if (!saved.ok) return fail(res, saved.error)
     const created = saved.value.configurations.find((item) => item.id === id)
     return sendJson(res, 201, { ok: true, configuration: created, from: configId, ...saved.value, path: saved.path })
@@ -453,6 +502,9 @@ export function createRouter({
     const body = await readJsonBody(req)
     if (body.error !== undefined) return fail(res, body.error)
     const value = body.value ?? {}
+    // 扫描根锚到当前会话的工作区:切工作区后扫描自然跟到新目录,不用重启插件
+    const resolved = await environmentNow(sessionIdOf(req))
+    const workspace = resolved.cwd
     const target = typeof value.workspace === 'string' && value.workspace.trim() !== ''
       ? resolve(workspace, expandVars(value.workspace, { workspace, userHome }))
       : workspace
@@ -463,7 +515,7 @@ export function createRouter({
       : SCAN_LIMIT_MAX
     const maxDepth = Number.isInteger(value.maxDepth) ? Math.min(8, Math.max(1, value.maxDepth)) : undefined
     const scanned = await scanProject(target, { maxProjects, ...(maxDepth === undefined ? {} : { maxDepth }) })
-    const loaded = await configs.load()
+    const loaded = await loadConfigs(workspace, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
     // 同名不覆盖:已存在的 id 在建议列表里标出来,UI 默认不勾,落盘时也再拦一次。
     // 目录一律锚到运行看板的工作目录:扫描根可能是任意子目录,而配置里的 ${workspace} 是工作目录
@@ -475,6 +527,8 @@ export function createRouter({
       ok: true,
       ...scanned,
       suggestions,
+      workspace,
+      workspaceSource: resolved.workspaceSource,
       configFile: configPath(workspace),
       existing: [...existing],
     })
@@ -493,14 +547,16 @@ export function createRouter({
     // 单条新建先认:表单提交与扫描批量是同一个入口的两条分支,suggestions 分支保持原行为
     if (value.configuration !== undefined) return handleConfigCreate(req, res, body.value)
     if (value.document !== undefined) {
-      const saved = await configs.save(value.document)
+      const workspace = (await environmentNow(sessionIdOf(req))).cwd
+      const saved = await saveConfigs(workspace, value.document, { platform })
       if (!saved.ok) return fail(res, saved.error)
       return sendJson(res, 200, { ok: true, ...saved.value, path: saved.path, added: [], skipped: [] })
     }
     if (!Array.isArray(value.suggestions)) {
       return fail(res, { code: 'request/suggestions', message: 'suggestions 必须是数组(或给 document 整份替换)' })
     }
-    const loaded = await configs.load()
+    const workspace = (await environmentNow(sessionIdOf(req))).cwd
+    const loaded = await loadConfigs(workspace, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
     const existing = loaded.value.configurations
     const known = new Set(existing.map((entry) => entry.id))
@@ -518,7 +574,7 @@ export function createRouter({
       known.add(candidate.id)
       added.push(candidate)
     }
-    const saved = await configs.save({ version: CONFIG_VERSION, configurations: [...existing, ...added] })
+    const saved = await saveConfigs(workspace, { version: CONFIG_VERSION, configurations: [...existing, ...added] }, { platform })
     if (!saved.ok) return fail(res, saved.error)
     return sendJson(res, added.length === 0 ? 200 : 201, {
       ok: true,
@@ -663,9 +719,9 @@ export function createRouter({
     const pathname = url.pathname.replace(/\/+$/u, '') || '/'
     const method = String(req.method ?? 'GET').toUpperCase()
 
-    if (pathname === ROUTES.health && (method === 'GET' || method === 'HEAD')) return handleHealth(res)
+    if (pathname === ROUTES.health && (method === 'GET' || method === 'HEAD')) return handleHealth(res, sessionIdOf(req))
     if (pathname === ROUTES.configs) {
-      if (method === 'GET') return handleConfigs(res)
+      if (method === 'GET') return handleConfigs(res, sessionIdOf(req))
       if (method === 'POST') return handleConfigsWrite(req, res)
       return fail(res, { code: 'request/method', message: '不支持的方法' }, 405)
     }
@@ -674,7 +730,7 @@ export function createRouter({
     if (configurationId !== null) {
       if (configurationId === '') return fail(res, { code: 'request/path', message: '配置 id 不是合法的 URL 编码' })
       if (method === 'PATCH' || method === 'PUT') return handleConfigUpdate(req, res, configurationId)
-      if (method === 'DELETE') return handleConfigDelete(res, configurationId)
+      if (method === 'DELETE') return handleConfigDelete(req, res, configurationId)
       if (method === 'POST') return handleConfigDuplicate(req, res, configurationId)
       return fail(res, { code: 'request/method', message: '只能 PATCH / DELETE / POST(复制)' }, 405)
     }
@@ -722,7 +778,7 @@ export function createRouter({
     if (matched !== null) {
       // 编码不合法或为空段:形状认得但没有合法 id,按实例不存在收敛,不进任何处理器
       if (matched.runId === null) return fail(res, { code: 'request/path', message: '实例 id 不是合法的 URL 编码' })
-      if (matched.kind === 'collection' && method === 'GET') return handleCollection(res, url)
+      if (matched.kind === 'collection' && method === 'GET') return handleCollection(res, url, sessionIdOf(req))
       if (matched.kind === 'collection' && method === 'POST') return handleStart(req, res)
       // /runs/file 必须先于 collection 之外的段匹配:file 形状固定,不与实例 id 抢
       if (matched.kind === 'file' && method === 'POST') return handleRunFile(req, res)

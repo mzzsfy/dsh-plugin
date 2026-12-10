@@ -73,7 +73,16 @@ async function boot(t, { connection, configs, runtimeFile, runtimeEntries, regis
     runtimes,
     dataDir: join(workspace, 'data'),
     platform,
-    workspace,
+    // 工作区在请求期由解析器给出:这里固定成临时工作区,等价于"当前会话就打开着它"。
+    // 工作区会随会话切换的用例自己注入会变的 environmentOf
+    environmentOf: async () => ({
+      cwd: workspace,
+      workspaceSource: 'session',
+      workspaceReason: '测试固定工作区',
+      shell: platform === 'win32' ? 'cmd.exe' : '/bin/sh',
+      sessionId: null,
+      platform,
+    }),
     // 设置文件缺省落在 <workspace>/data/settings.json,测试之间天然隔离;
     // 需要给损坏文件夹具时由用例显式指定路径
     ...(settingsFile === undefined ? {} : { settingsFile }),

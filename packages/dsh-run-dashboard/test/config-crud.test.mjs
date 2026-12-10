@@ -73,7 +73,15 @@ async function boot(t, { configs, exitFor, connection, platform = 'win32' } = {}
     runtimes,
     dataDir: join(workspace, 'data'),
     platform,
-    workspace,
+    // 工作区在请求期由解析器给出;这里固定成临时工作区(等价于当前会话就打开着它)
+    environmentOf: async () => ({
+      cwd: workspace,
+      workspaceSource: 'session',
+      workspaceReason: '测试固定工作区',
+      shell: platform === 'win32' ? 'cmd.exe' : '/bin/sh',
+      sessionId: null,
+      platform,
+    }),
     configs: {
       load: async () => loadConfigs(workspace, { platform }),
       save: async (document) => (await import('../src/lib/config.mjs')).saveConfigs(workspace, document, { platform }),
