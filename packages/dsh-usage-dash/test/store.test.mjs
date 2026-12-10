@@ -482,6 +482,34 @@ test('并发 markSeenSessions 不丢 id', async () => {
   assert.deepEqual([...(await store.seenSessions())].sort(), ['a', 'b', 'c'])
 })
 
+// 单布局存储的每次写入都重发布整份文档:没有新 id 的标记写必须整体跳过,
+// 否则回扫每批都会用上万条游标重写一遍全量行
+test('markSeenSessions 只在出现新 id 时写游标', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  await store.markSeenSessions(['a', 'b'])
+  assert.equal(domain.stats.globalSets, 1)
+  await store.markSeenSessions(['a'])
+  await store.markSeenSessions(['b', 'a'])
+  await store.markSeenSessions([])
+  assert.equal(domain.stats.globalSets, 1, '已收录 id 不触发写入')
+  await store.markSeenSessions(['a', 'c'])
+  assert.equal(domain.stats.globalSets, 2, '出现新 id 即写一次')
+  assert.deepEqual([...(await store.seenSessions())].sort(), ['a', 'b', 'c'])
+})
+
+// id 形态归一是 markSeen 的既有契约:裸 uuid 与带前缀形态视为同一会话
+test('markSeenSessions 归一后判定新旧:裸 uuid 与带前缀不算新 id', async () => {
+  const domain = fakeDomain()
+  const store = makeStore(domain)
+  const bare = 'a3082520-d52e-43ab-a7be-bc5b1d5d236d'
+  await store.markSeenSessions([`session-${bare}`])
+  assert.equal(domain.stats.globalSets, 1)
+  await store.markSeenSessions([bare])
+  assert.equal(domain.stats.globalSets, 1)
+  assert.deepEqual(domain.global.get().backfilledSessions, [`session-${bare}`])
+})
+
 test('会话 id 形态迁移:索引列补前缀去重,游标与实时边界同步归一', async () => {
   const domain = fakeDomain()
   const store = makeStore(domain)

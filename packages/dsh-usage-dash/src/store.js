@@ -32,8 +32,10 @@ const MINUTE_BUCKET_SPAN_MS = MINUTE_BUCKET_SPAN_MINUTES * MS_PER_MINUTE
 export const HOUR_RETENTION_DAYS = 15
 export const MINUTE_RETENTION_MAX_DAYS = 7
 
-// 写合并周期:pending 样本最长延迟该时长落盘;统计可由会话重扫重建,容忍窗口内丢失
-export const FLUSH_INTERVAL_MS = 2000
+// 写合并周期:pending 样本最长延迟该时长落盘;统计可由会话重扫重建,容忍窗口内丢失。
+// 单布局存储域每次持久化写都全量重发布 unit 文档,周期直接决定整份文档的重写次数,
+// 而一次 flush 的真实内容只是脏行(数十 KB 级)
+export const FLUSH_INTERVAL_MS = 20 * 1000
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const PAD_WIDTH = 2
@@ -734,9 +736,18 @@ export class UsageStore {
   markSeenSessions(ids) {
     return this.enqueueGlobalWrite(async () => {
       const cursor = this.requireCursor()
-      const seen = new Set(cursor.backfilledSessions ?? [])
       // 游标与回扫目标必须同一 id 形态,否则永远不相交,每轮 boot 全量重扫
-      for (const id of ids) seen.add(normalizeSessionId(id))
+      const incoming = [...new Set([...ids].map(normalizeSessionId))]
+      const seen = new Set(cursor.backfilledSessions ?? [])
+      let added = false
+      for (const id of incoming) {
+        if (seen.has(id)) continue
+        seen.add(id)
+        added = true
+      }
+      // 没有新 id 时不写:单布局存储的每次写入都重发布整份文档,空写一次等于
+      // 把上万条游标连同全部行重写一遍
+      if (!added) return
       await this.writeGlobal([...seen], cursor.liveFirstSeq ?? {}, cursor.subagentIndexVersion ?? 0, cursor.sessionIdFormatVersion ?? 0)
     })
   }
