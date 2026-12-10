@@ -191,10 +191,13 @@ test('client.js 模态:遮罩 + role=dialog + aria-modal + Esc + 焦点困住', 
   assert.match(source, /'aria-modal': 'false'/, '展开卡片是普通浮层,不是模态')
 })
 
-test('client.js 模态同一时刻至多一层:设置与配置面板互斥', () => {
-  assert.match(source, /const modalScope = settingsOpen \? 'settings' : panel\.open !== true \? null/, '两层开关派生出一个模态作用域')
-  assert.match(source, /const openSettings = \(\) => \{[\s\S]{0,120}closePanel\(\)/, '打开设置先收配置面板')
-  assert.match(source, /const openPanel = async \(\) => \{[\s\S]{0,120}setSettingsOpen\(false\)/, '打开配置面板先收设置')
+test('client.js 模态同一时刻至多一层:设置开关派生唯一模态作用域', () => {
+  // 配置编辑整块搬进设置页后,模态只剩设置一层:作用域由 settingsOpen 单向派生,
+  // 不再有"设置 / 配置面板互斥"这层判断
+  assert.match(source, /const modal = settingsOpen\s*\n?\s*\? h\(ModalShell, \{/, '模态由设置开关单独派生')
+  assert.match(source, /scope: 'settings'/, '模态作用域只有一个值')
+  assert.doesNotMatch(source, /modalScope/, '两层模态的选择器必须删干净')
+  assert.doesNotMatch(source, /panel\.open/, '配置面板的状态必须删干净')
 })
 
 test('client.js 日志缓存不得在拼接链上 trim:行尾换行是下一帧的边界', () => {

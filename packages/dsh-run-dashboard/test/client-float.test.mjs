@@ -532,12 +532,13 @@ test('client.js Esc:模态先收一层,展开态后收成球', () => {
   const modalBody = source.slice(modalStart, modalStart + 2200)
   assert.match(modalBody, /event\.key === 'Escape'/, '模态必须自己处理 Esc')
   assert.match(modalBody, /event\.stopPropagation\(\)/, '模态处理 Esc 后必须停止传播,免得下层一起收')
-  // 展开态的 Esc 监听:按也要看形态分流,依赖数组必须带 mode
+  // 展开态的 Esc 监听:按也要看形态分流,依赖数组必须带 mode;候选列表开着时先收它
   const start = source.indexOf("if (event.key !== 'Escape' || event.defaultPrevented) return")
   assert.ok(start > 0, '缺少展开态的 Esc 处理')
   const body = source.slice(start, start + 900)
   assert.match(body, /setMode\(FLOAT_MODES\[0\]\)/, '展开态 Esc 回球形态')
-  assert.match(source, /\/\/ 键盘:Esc 收展开态[\s\S]{0,1200}\}, \[mode\]\)/, 'Esc 监听的 effect 必须依赖 mode')
+  assert.match(source, /setPickerOpen\(\(current\) => \{/, '候选列表开着时 Esc 先收列表')
+  assert.match(source, /\/\/ 键盘:Esc 收展开态或候选列表[\s\S]{0,1600}\}, \[mode, settingsOpen, pickerOpen\]\)/, 'Esc 监听的 effect 必须依赖 mode / settingsOpen / pickerOpen')
   // 搜索框里按 Esc 先给输入框(原生清空),不收起浮层
   assert.match(body, /rd-log__search/, '搜索框内的 Esc 不得被抢走')
 })
@@ -576,4 +577,22 @@ test('snapToEdgesOnly:吸附带外原样保留,带内贴边,只有越出视口�
   const ratio = L.normalizePlacement({ ...spot, viewport })
   const back = L.denormalizePlacement({ ratio, width: 44, height: 44, viewport })
   assert.ok(Math.abs(back.x - spot.x) <= 1 && Math.abs(back.y - spot.y) <= 1, '反解必须与落点一致')
+})
+
+test('候选列表的底栏不进滚动区:rd-pick 有 max-height,底栏塞进去会被裁掉看不到「启动」', () => {
+  // 实测缺陷:FloatPicker 自带一份 rd-float__foot 塞在 rd-pick 内,而 rd-pick 是
+  // max-height:180px 的滚动容器,底栏随滚动内容一起被卡片 overflow:hidden 裁掉 118px,
+  // 用户打开「已有配置」根本看不到「启动」按钮。底栏必须只属于卡片。
+  const picker = source.slice(source.indexOf('function FloatPicker'), source.indexOf('function ModalShell'))
+  assert.ok(picker.length > 0, '必须能定位 FloatPicker')
+  assert.ok(!picker.includes('rd-float__foot'), 'FloatPicker 内不得再出现底栏')
+  assert.ok(picker.includes("className: 'rd-pick'"), 'FloatPicker 根节点仍是滚动容器 rd-pick')
+
+  const foot = source.slice(source.indexOf('function FloatFoot'), source.indexOf('function FloatPicker'))
+  assert.ok(foot.includes('pickerOpen'), '底栏必须知道 picker 是否打开')
+  assert.ok(foot.includes("'data-action': 'picker-start'"), 'picker 模式下底栏提供启动按钮')
+  assert.ok(foot.includes("'data-action': 'picker-close'"), 'picker 模式下底栏提供取消按钮')
+  // rd-pick 仍在卡片内、且不再包含底栏
+  const card = source.slice(source.indexOf('pickerOpen ? h(FloatPicker'), source.indexOf('h(FloatFoot,'))
+  assert.ok(!card.includes('rd-float__foot'), '卡片里 picker 与底栏必须是兄弟关系')
 })

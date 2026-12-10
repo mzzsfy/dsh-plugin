@@ -185,6 +185,17 @@ test('client.js 的 overlay 条目能真正渲染:三态任一形态都不抛 Re
   }
 })
 
+test('悬浮球挑配置时命令摘要取自设置模块:段内实现改名后不得留下未定义的裸名', () => {
+  // 实测缺陷:commandSummaryOf 移进 SETTINGS-BUILD 段后随镜像改名为 SET_commandSummaryOf,
+  // 悬浮球的 FloatPicker 仍写裸名,打开「已有配置」就 ReferenceError,整个 overlay 从槽里掉下去。
+  // 这条只锁住"段内实现已由骨架导出、且只经解构引用"这一形态,渲染期另有用例覆盖。
+  const block = source.slice(source.indexOf('/* SETTINGS-BUILD-BEGIN */'), source.indexOf('/* SETTINGS-BUILD-END */'))
+  assert.match(block, /commandSummaryOf: SET_commandSummaryOf,/u, '骨架必须把段内的命令摘要递出来')
+  const outside = source.slice(source.indexOf('/* SETTINGS-BUILD-END */'))
+  // 段外调用是合法的,前提是先从 settingsModule 解构;少了这句解构就是 ReferenceError
+  assert.match(outside, /const \{[^}]*commandSummaryOf[^}]*\} = settingsModule/u, '段外调用前必须从 settingsModule 解构')
+})
+
 test('client.js 对预置偏好照样能渲染出展开卡片与日志视图(不依赖宿主事件)', () => {
   const { win } = installDom()
   // 预置展开态偏好:组件必须按偏好直接进入展开形态,并停在服务列表
@@ -268,11 +279,21 @@ test('client.js 组件体内每个引用的标识符都有声明:setSaved/layout
       if (/^[A-Za-z_$][\w$]*$/.test(clean)) declared.add(clean)
     }
   }
+  // 其余具名函数的形参:const f = (a, b = 1) => … / const f = async (a) => …
+  for (const match of body.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(([^)]*)\)/g)) {
+    declared.add(match[1])
+    for (const param of match[2].split(',')) {
+      const clean = param.trim().split('=')[0].trim()
+      if (/^[A-Za-z_$][\w$]*$/.test(clean)) declared.add(clean)
+    }
+  }
+  // 箭头函数的形参同样算声明:无括号单参、括号多参、带默认值的形参都要登记
   for (const match of body.matchAll(/\(([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\)\s*=>/g)) {
     for (const name of match[1].split(',')) declared.add(name.trim())
   }
+  for (const match of body.matchAll(/\(?\s*([A-Za-z_$][\w$]*)\s*(?:=\s*[^,)]*)?\s*\)?\s*=>/g)) declared.add(match[1])
   for (const match of body.matchAll(/(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=/g)) declared.add(match[1])
-  const KNOWN_GLOBALS = new Set(['React', 'Math', 'JSON', 'String', 'Number', 'Boolean', 'Object', 'Array', 'Date', 'Set', 'Map', 'if', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'function', 'new', 'Promise', 'encodeURIComponent', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'ResizeObserver', 'document', 'window', 'structuredClone', 'getComputedStyle', 'async', 'await', 'void', 'delete', 'in', 'of', 'instanceof'])
+  const KNOWN_GLOBALS = new Set(['React', 'Math', 'JSON', 'String', 'Number', 'Boolean', 'Object', 'Array', 'Date', 'Set', 'Map', 'Error', 'if', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'function', 'new', 'Promise', 'encodeURIComponent', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'ResizeObserver', 'document', 'window', 'structuredClone', 'getComputedStyle', 'async', 'await', 'void', 'delete', 'in', 'of', 'instanceof'])
   // 同模块内其他作用域的声明:顶层常量/函数与 factory 内组件之外的纯函数,都从整份源码登记
   for (const match of source.matchAll(/^\s*(?:export\s+)?(?:const|let|var|function)\s+([A-Za-z_$][\w$]*)/gm)) declared.add(match[1])
   for (const match of source.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) declared.add(match[1])

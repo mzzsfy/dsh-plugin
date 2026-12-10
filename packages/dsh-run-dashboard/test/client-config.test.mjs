@@ -21,6 +21,8 @@ const EXPORTS = [
   'runFormOf', 'blankConfigurationDraft', 'draftOfConfiguration', 'configurationFromDraft', 'arrayOfLines',
   'draftErrorOf', 'duplicateDraftOf', 'savedTextOf',
 ]
+// 运行时由内层同名声明遮蔽:镜像段与顶层段各有一份,导出取镜像段那份
+const TOP_LEVEL = new Set(['MODULE_ID', 'STYLE_ID', 'LOG_TAG', 'OVERLAY_SLOT', 'API_PREFIX', 'EMPTY_PAIRS', 'FLOAT_MODES', 'VIEWS', 'MODALS', 'CONFIGS_PATH', 'PANEL_MARK', 'RUN_GONE_TEXT', 'FORM_MARK'])
 
 function loadLogic() {
   const segments = []
@@ -34,7 +36,16 @@ function loadLogic() {
     at = end
   }
   assert.ok(segments.length >= 2, 'client.js 应有顶层常量段与 factory 内纯函数段两段 LOGIC')
-  return new Function(`${segments.join('\n')}\nreturn { ${EXPORTS.join(', ')} }`)()
+  // 配置编辑整块搬到了设置页:纯逻辑现在住在 SETTINGS-BUILD 镜像段里,标识符带 SET_ 前缀。
+  // 镜像段是工厂壳,纯逻辑在它的闭包里,因此要在工厂返回块里额外导出这些名字
+  const mirrored = source.slice(source.indexOf('/* SETTINGS-BUILD-BEGIN */'), source.indexOf('/* SETTINGS-BUILD-END */'))
+  const unmark = (text) => text.replace(/\bSET_/gu, '').replace(/\bDEFAULT_ENV_KIND\b/gu, 'DEFAULT_ENVIRONMENT_KIND')
+  const body = unmark(mirrored)
+  const marker = '  return {\n    SETTINGS_TABS,'
+  assert.ok(body.includes(marker), '镜像工厂的返回块结构变了,测试装配需要同步')
+  const patched = body.replace(marker, '  return {\n    ' + EXPORTS.join(', ') + ',\n    SETTINGS_TABS,')
+  const factory = new Function(`${segments.join('\n')}\n${patched}\nreturn settingsBuild`)
+  return factory()(null, 'test-module', '/api/run-dashboard')
 }
 
 const L = loadLogic()
@@ -192,6 +203,7 @@ test('draftOfConfiguration:双向往返不丢字段', () => {
     readyPattern: 'Started',
     isService: true,
     instanceLimit: 3,
+    environment: { kind: 'wslc', image: 'node:22', workdir: '/src', memory: '400m' },
     build: { command: './mvnw', args: ['package'], cwd: '${workspace}/svc', timeoutMs: 300000, outputs: ['target'] },
     beforeRun: [{ command: 'node', args: ['migrate.js'], continueOnError: true, timeoutMs: 60000, name: '迁移' }],
   }
@@ -199,6 +211,10 @@ test('draftOfConfiguration:双向往返不丢字段', () => {
   assert.equal(draft.mode, 'command')
   assert.deepEqual(draft.args, ['-jar', 'app.jar'])
   assert.deepEqual(draft.env, [{ key: 'PORT', value: '8080' }, { key: 'MODE', value: 'dev' }])
+  // 运行环境随配置走:kind 与它自己的字段面一起往返
+  assert.equal(draft.environment.kind, 'wslc')
+  assert.equal(draft.environment.image, 'node:22')
+  assert.equal(draft.environment.memory, '400m')
   assert.equal(draft.buildEnabled, true)
   assert.equal(draft.build.timeoutMs, '300000')
   assert.deepEqual(draft.build.outputs, ['target'])
@@ -416,94 +432,97 @@ test('面板组件体:五种视图轮换渲染都不抛错,且有稳定的定位
   assert.ok(tree !== undefined)
 })
 
-test('面板结构守卫:标题 / 关闭按钮 / 视图分发 / 扫描与表单的入口都在同一个壳里', () => {
+test('设置模态结构守卫:设置页只有一个壳,标题与关闭按钮归外壳', () => {
   const start = source.indexOf('function ModalShell(')
   const body = source.slice(start, source.indexOf('// 一次性提示', start))
   assert.match(body, /\[PANEL_MARK\.field\]: PANEL_MARK\.name/, '模态卡片必须带稳定定位属性')
   assert.match(body, /'data-action': PANEL_MARK\.close/)
   assert.match(body, /role: 'dialog'/, '卡片承担 dialog 角色')
-  assert.match(body, /'aria-modal': 'true'/, '配置面板是模态')
-  assert.match(source, /PANEL_MARK = Object\.freeze\(\{ field: 'data-panel', name: 'configs'/, '定位属性值只有一个事实源')
-  // 渲染出口:同一个模态外壳里按 view 分发三种主体,三条分支都要在
-  const outlet = source.slice(source.indexOf('const modalBody = '), source.indexOf("return h('div', { className: 'rd-overlay'"))
-  assert.match(outlet, /panel\.view === 'scan'/)
-  assert.match(outlet, /panel\.view === 'form'/)
-  assert.match(outlet, /h\(ConfigTree, \{/)
-  assert.match(outlet, /h\(DeleteConfirm, \{/, '删除确认与主体同层,覆盖在卡片里')
+  assert.match(body, /'aria-modal': 'true'/, '设置页是模态')
+  assert.match(source, /PANEL_MARK = Object\.freeze\(\{ field: 'data-panel', name: 'settings'/, '定位属性值只有一个事实源')
+  // 渲染出口:模态只挂设置面板,不再有配置树 / 扫描 / 表单三条视图分支
+  const outlet = source.slice(source.indexOf('const modal = settingsOpen'), source.indexOf("return h('div', { className: 'rd-overlay'"))
+  assert.match(outlet, /h\(SettingsPanel, \{/, '模态正文就是设置面板')
+  assert.doesNotMatch(outlet, /panel\.view === 'scan'/, '配置树 / 扫描视图已迁进设置页')
+  assert.doesNotMatch(source, /h\(ConfigTree, \{/, '悬浮球侧不再有配置树')
 })
 
-test('扫描面板结构守卫:勾选开关走 rd-switch,toggle 只改勾选,已存在不可勾', () => {
-  const start = source.indexOf('function ScanPanel(')
-  const body = source.slice(start, start + 5000)
-  assert.match(body, /'data-field': SCAN_MARK\.check/)
-  assert.match(body, /disabled: !isSelectable\(item\)/)
-  assert.match(body, /'data-action': SCAN_MARK\.save/)
-  assert.match(body, /'data-action': SCAN_MARK\.again/, '关闭面板后可重新扫描')
-  assert.match(body, /rd-switch__track/)
-  assert.match(body, /rd-switch__thumb/)
-  // 已存在的条目标"已存在"并置灰:判定只有 isSelectable 一个来源
-  assert.match(body, /item\.exists === true \? h\('span', \{ className: 'rd-scan__tag' \}, '已存在'\)/)
+test('设置页的配置项分区:新建 / 扫描 / 编辑 / 复制 / 删除都在场,勾选走开关', () => {
+  // 配置项分区由 ConfigTree 与 ScanPanel 两个组件承载,用例切片取这两个组件的定义
+  const tree = source.slice(source.indexOf('function SET_ConfigTree('), source.indexOf('function SET_ScanPanel(', source.indexOf('function SET_ConfigTree(')))
+  const scan = source.slice(source.indexOf('function SET_ScanPanel('), source.indexOf('function SET_ConfigForm(', source.indexOf('function SET_ScanPanel(')))
+  const panel = tree + scan
+  assert.ok(panel.length > 8000, '设置页切片太短,说明还没找到重建出来的面板')
+  for (const action of ['new-config', 'edit-config', 'duplicate-config', 'delete-config', 'scan-save', 'scan-again']) {
+    assert.match(panel, new RegExp(`'data-action': '${action}'`, 'u'), `设置页缺少 ${action} 入口`)
+  }
+  // 扫描条目的勾选用开关三件套,已存在的不可勾
+  assert.match(panel, /'data-field': 'scan-check'/)
+  assert.match(panel, /disabled: !isSelectable\(item\)/)
+  assert.match(panel, /rd-set__switch__track/)
+  assert.match(panel, /rd-set__switch__thumb/)
+  // 已存在的条目标"已存在":判定只有 isSelectable 一个来源
+  assert.match(panel, /item\.exists === true \? create\('span', \{ className: 'rd-set__badge' \}, '已存在'\)/)
   assert.match(source, /const isSelectable = \(suggestion\) => suggestion\?\.exists !== true/)
 })
 
-test('删除确认结构守卫:二次确认按钮保持实心底', () => {
-  const start = source.indexOf('function DeleteConfirm(')
-  const body = source.slice(start, start + 1400)
-  assert.match(body, /'data-action': CONFIRM_MARK\.confirm/)
-  assert.match(body, /'data-action': CONFIRM_MARK\.cancel/)
-  assert.match(body, /DELETE_CONFIRM_TEXT/)
-  const cssStart = source.indexOf('.rd-btn--confirm{')
-  assert.ok(cssStart > 0, '确认态必须有专用样式')
-  const css = source.slice(cssStart, cssStart + 240)
-  assert.match(css, /background:var\(--rd-danger\)/)
-  assert.match(css, /color:var\(--dsw-alias-bg-base\)/)
-  assert.match(css, /:hover\{background:var\(--rd-danger\)/, ':hover 不得回退成 wash 底')
+test('删除确认在设置页里:二次确认点才真正删除,取消回原样', () => {
+  const panel = source.slice(source.indexOf('function SET_DeleteConfirm('), source.indexOf('function SET_ConfigTree('))
+  assert.match(panel, /'data-action': 'delete-confirm'/)
+  assert.match(panel, /'data-action': 'delete-cancel'/)
+  // 二次确认文案是常量,不在模板里各写一遍
+  assert.match(source, /SET_DELETE_CONFIRM_TEXT = '确认删除'/)
+  // 删除入口先立待删项,不直接发请求:手滑即删在这里被挡住
+  assert.match(source, /const \[pendingDelete, setPendingDelete\] = React\.useState\(null\)/)
+  assert.match(source, /onDelete: \(entry\) => \{\n\s*setPendingDelete\(entry\)/)
 })
 
-test('表单结构守卫:必填字段的 data-field 齐全,可被自动化逐格填表', () => {
+test('配置表单:必填字段的 data-field 齐全,可被自动化逐格填表', () => {
+  // 命令字段由 CommandFields 生成,前缀是 cfg:两种形态各一个定位属性
   const fields = ['cfg-name', 'cfg-id', 'cfg-type', 'cfg-group', 'cfg-cwd', 'cfg-runtime', 'cfg-ready', 'cfg-limit', 'cfg-env', 'cfg-build-on', 'cfg-service']
   for (const field of fields) {
-    assert.match(source, new RegExp(`field: '${field}'|'data-field': ['\`]?${field}`, 'u'), `表单缺少 ${field} 的定位属性`)
+    assert.match(source, new RegExp(`field: '${field}'|'data-field': '${field}'`, 'u'), `表单缺少 ${field} 的定位属性`)
   }
   // 键值对与启动前任务是逐个下标的:下标用字符串拼接,便于测试直接断言
-  assert.match(source, /'data-field': field \+ '-key-' \+ index/)
-  assert.match(source, /'data-field': field \+ '-value-' \+ index/)
-  assert.match(source, /'data-action': FORM_MARK\.save/)
-  assert.match(source, /'data-action': prefix \+ '-mode-' \+ mode/, '两种命令形态各一个切换按钮')
+  assert.match(source, /'data-field': field \+ "-" \+ column\.key \+ "-" \+ index/)
+  assert.match(source, /'data-action': prefix \+ "-mode-" \+ mode/u, '两种命令形态各一个入口')
+  assert.match(source, /'data-field': prefix \+ "-args"/u, '参数逐个一行,带定位属性')
+  assert.match(source, /'data-field': prefix \+ "-shell"/u, '整行命令一个输入框')
   assert.match(source, /seg\('command', '命令 \+ 参数'\)/)
   assert.match(source, /seg\('shell', '整行命令'\)/)
-  assert.match(source, /'data-action': FORM_MARK\.beforeAdd/, '启动前任务要有添加入口')
-  assert.match(source, /field: 'before-continue-' \+ index/, '每个任务有"失败也继续"开关')
+  assert.match(source, /'data-action': 'before-add'/, '启动前任务要有添加入口')
+  assert.match(source, /field: "before-continue-" \+ index/u, '每个任务有"失败也继续"开关')
 })
 
-test('配置树结构守卫:分组头部可折叠,每条有编辑 / 复制 / 删除三个操作', () => {
-  const start = source.indexOf('function ConfigTree(')
-  const body = source.slice(start, start + 5000)
-  assert.match(body, /\[TREE_MARK\.groupToggle\]: group\.group/)
-  assert.match(body, /aria-expanded/)
-  assert.match(body, /'data-action': TREE_MARK\.edit/)
-  assert.match(body, /'data-action': TREE_MARK\.duplicate/)
-  assert.match(body, /'data-action': TREE_MARK\.delete/)
-  assert.match(body, /'data-action': TREE_MARK\.create/)
+test('配置树:分组头部可折叠,每条有编辑 / 复制 / 删除三个操作', () => {
+  const start = source.indexOf('function SET_ConfigTree(')
+  const body = source.slice(start, start + 6000)
+  assert.match(body, /'data-group': group\.group/)
+  assert.match(body, /'aria-expanded'/)
+  assert.match(body, /'data-action': 'edit-config'/)
+  assert.match(body, /'data-action': 'duplicate-config'/)
+  assert.match(body, /'data-action': 'delete-config'/)
+  assert.match(body, /'data-action': 'new-config'/)
   assert.match(body, /commandSummaryOf\(entry\.run\)/)
 })
 
-test('浮层与面板接线:新建、扫描、配置三个入口都在展开态的底栏上', () => {
+test('悬浮球只留运行与查看:底栏是新建任务与已有配置,配置编辑全在设置页', () => {
   const start = source.indexOf('function FloatFoot(')
-  const body = source.slice(start, source.indexOf('// ---- 配置模态的内容', start))
-  assert.match(body, /onClick: onCreate/)
-  assert.match(body, /onClick: onScan/)
-  assert.match(body, /onClick: onConfigs/)
-  // 渲染出口把三者接到面板动作上,而不是旧的"尚未实现"提示
+  const body = source.slice(start, source.indexOf('// 候选列表:从已保存的配置里挑一条启动', start))
+  assert.match(body, /onClick: onCreate/, '新建任务入口')
+  assert.match(body, /onClick: onPicker/, '已有配置的启动入口')
+  // 就地编辑的旧入口全部消失:新建 / 扫描 / 配置三个底栏按钮不再存在
+  assert.doesNotMatch(body, /onScan|onConfigs/)
+  assert.doesNotMatch(source, /'data-action': 'new-config', disabled: busy === true, onClick: onCreate/)
   assert.doesNotMatch(source, /新建配置尚未实现/)
-  assert.match(source, /onCreate: \(\) => \{ void openPanel\(\)\.then\(\(\) => openCreate\(\)\) \}/)
-  // 底栏只在展开态出现,球形态下不占位
   assert.match(source, /h\(FloatFoot, \{/, '底栏挂在展开卡片里')
   assert.match(source, /view === 'log' && openRun !== null/, '两种视图都在同一个卡片内')
+  // 新建任务落到设置页:先开设置,再给它一份空草稿
+  assert.match(source, /onCreate: \(\) => openSettings\(\(blank\) => setDraft\(blank\)\)/)
 })
 
 test('面板样式:只用 --rd-* 与宿主槽位,含开关轨道与 thumb 尺寸契约', () => {
-  const cssStart = source.indexOf('.rd-panel{')
+  const cssStart = source.indexOf('.rd-overlay{')
   const cssEnd = source.indexOf('/* SBUILD-END */')
   const css = source.slice(cssStart, cssEnd)
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/, '规则内禁止裸 hex')
@@ -513,19 +532,19 @@ test('面板样式:只用 --rd-* 与宿主槽位,含开关轨道与 thumb 尺寸
   assert.match(source, /--rd-accent-wash:color-mix\(in srgb,var\(--dsw-alias-brand-primary\) 12%,transparent\)/u)
 })
 
-test('面板控件复用包内既有类:按钮 rd-btn、开关 rd-switch、输入 rd-input', () => {
-  const panelStart = source.indexOf('function Switch(')
-  const panelEnd = source.indexOf('// 模态外壳:遮罩 + role=dialog', panelStart)
-  const body = source.slice(panelStart, panelEnd)
-  assert.ok(body.length > 4000, '切片太短,说明还没找到重建出来的面板组件')
-  // 面板的每个可交互元素必须是包内既有类(btn/switch/field/input/tree/panel/scan/task/confirm/seg/pairs/form)
-  // 或其后缀元素(__xxx / --xxx)
-  const classes = [...body.matchAll(/className: '([^'`]+)'/g)].map((match) => match[1].split(' ')[0])
-  assert.ok(classes.length > 20, '面板里应当有成规模的控件类,取样太少说明切片错了')
+test('设置页控件复用包内既有类:按钮 rd-set__btn、开关 rd-set__switch、输入 rd-set__input', () => {
+  const start = source.indexOf('function SET_Switch(')
+  const end = source.indexOf('function SET_SettingsPanel(')
+  const body = source.slice(start, end)
+  assert.ok(body.length > 4000, '切片太短,说明还没找到重建出来的设置页组件')
+  // 设置页的可交互元素只认 rd-set__* 一族,不引入第二套控件类
+  const classes = [...body.matchAll(/className: '([^'`]+)'/gu)].map((match) => match[1].split(' ')[0])
+  assert.ok(classes.length > 20, '设置页里应当有成规模的控件类,取样太少说明切片错了')
   for (const name of classes) {
-    assert.match(name, /^rd-(btn|switch|field|input|tree|panel|scan|task|confirm|seg|pairs|form)(__[a-z-]+)?(--[a-z-]+)?$/u, `未登记的控件类 ${name}`)
+    assert.match(name, /^rd-(set|btn|float|pick)(__[a-z-]+)*(--[a-z-]+)?$/u, `未登记的控件类 ${name}`)
   }
   // 开关结构:label > input + track > thumb,三件套齐
-  assert.ok(classes.includes('rd-switch'), '面板开关必须复用 rd-switch 结构')
-  assert.ok(classes.includes('rd-btn'), '面板按钮必须复用 rd-btn')
+  assert.ok(classes.includes('rd-set__switch'), '设置页开关必须复用统一的开关结构')
+  assert.ok(classes.includes('rd-set__btn'), '设置页按钮必须复用统一的按钮类')
 })
+

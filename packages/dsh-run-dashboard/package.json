@@ -25,7 +25,8 @@
     }
   },
   "scripts": {
-    "test": "node --test \"test/*.test.mjs\""
+    "test": "node --test \"test/*.test.mjs\"",
+    "measure:log-buffer": "node scripts/measure-log-buffer.mjs"
   },
   "publishConfig": {
     "access": "public",
