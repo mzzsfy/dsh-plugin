@@ -3,7 +3,8 @@
 //
 // 这里同时守两件事:
 //   1. 镜像 parity —— 段内内容必须与 src/client-settings.js 逐字同源(仓库规约禁止双实现各写一套);
-//   2. 悬浮球侧的接线 —— 设置入口只出现在展开卡片,配置编辑的入口全部落在设置模态里。
+//   2. 设置分区的接线 —— 分区经 settings.section 插槽注册,渲染时经上下文取到实现本体;
+//      悬浮球侧不再有任何设置入口。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -17,6 +18,7 @@ const API_PREFIX = '/api/run-dashboard'
 // ---- 最小 React 替身:只够跑本文件用到的 hooks 与 createElement ----
 function createHarness() {
   const context = { state: [], cursor: 0, refs: [] }
+  const contexts = new WeakMap()
   const React = {
     createElement: (type, props, ...children) => ({
       type,
@@ -38,6 +40,13 @@ function createHarness() {
     useCallback(factory) { return factory },
     useEffect() {},
     useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot() },
+    // 设置分区的实现挂在上下文上:工厂实例化时就要建上下文,桩 React 必须提供
+    createContext(defaultValue) {
+      const context = { defaultValue }
+      contexts.set(context, defaultValue)
+      return context
+    },
+    useContext(context) { return contexts.get(context) ?? context?.defaultValue },
   }
   const render = (component, props) => {
     context.cursor = 0
@@ -104,41 +113,35 @@ test('运行环境字段面在镜像里同源:kind 与字段表逐字一致', ()
   assert.equal(specOf(body), specOf(SETTINGS_SOURCE), '五种运行环境的 kind 顺序必须两边同源')
 })
 
-test('入口按钮:挂在展开卡片头部,点开回调 onOpen', () => {
-  const { React, render } = createHarness()
-  const build = loadBuild()
-  const mod = build(React, MODULE_ID, API_PREFIX)
-  let opened = 0
-  const node = render(mod.SettingsEntryButton, { h: (type, props, ...children) => React.createElement(type, props, ...children), onOpen: () => { opened += 1 }, active: false })
-  assert.equal(node.type, 'button')
-  assert.equal(node.props.className, 'rd-set__entry')
-  assert.equal(node.props['aria-haspopup'], 'dialog')
-  node.props.onClick()
-  assert.equal(opened, 1)
-  // 悬浮球里只有这一个配置入口,且它是"打开设置"而不是就地编辑
-  assert.equal(CLIENT_SOURCE.split("className: 'rd-set__entry'").length - 1, 1, '设置入口只应有一处定义')
-  assert.doesNotMatch(CLIENT_SOURCE, /data-action: 'open-configs'/u, '悬浮球的就地配置入口必须删掉')
-  assert.doesNotMatch(CLIENT_SOURCE, /data-action: 'scan'/u, '悬浮球的扫描入口必须删掉')
-})
-
-test('设置面板:首帧渲染成模态正文,四页签都在', () => {
+test('设置分区:直接渲染实现本体,四页签都在', () => {
   const { React, render } = createHarness()
   const build = loadBuild()
   const mod = build(React, MODULE_ID, API_PREFIX)
   const h = (type, props, ...children) => React.createElement(type, props, ...children)
+  // 分区挂在宿主设置页的 React 根里,那份 React 未必是本模块注入的同一副本,
+  // 所以入口不经 Context:注册进插槽的 SettingsPanel 直接就是实现本体
+  assert.equal(mod.createSettingsContext, undefined, '不得有跨 React 副本的上下文机制')
+  assert.doesNotMatch(CLIENT_SOURCE, /__settingsContext/u, 'Client 半区不得挂设置上下文')
   const node = render(mod.SettingsPanel, { h, React, api: null })
   assert.equal(node.type, 'div')
   assert.equal(node.props.className, 'rd-set')
-  // 模态语义由外层的 ModalShell 承担,内容自己不再声明 aria-modal
-  assert.equal(node.props['aria-modal'], undefined, '模态内容不自带 aria-modal')
-  assert.equal(node.props['data-slot'], 'run-dashboard-settings', '内容给一个稳定插槽名,外壳按它挂')
+  // 分区不是模态:遮罩、dialog 角色与焦点困住都随 ModalShell 一起删除
+  assert.equal(node.props['aria-modal'], undefined, '分区不自带 aria-modal')
+  assert.equal(node.props.role, undefined, '分区不承担 dialog 角色')
+  assert.equal(node.props['data-slot'], 'run-dashboard-settings', '分区给一个稳定插槽名')
   const tabs = mod.SETTINGS_TABS.map((tab) => tab.label)
   assert.deepEqual(tabs, ['运行环境', '运行配置', '运行配置项', '数据'])
+  // 悬浮窗里没有任何设置入口:入口按钮组件与它的样式都已删除
+  assert.equal(mod.SettingsEntryButton, undefined, '入口按钮组件必须删除')
+  assert.doesNotMatch(CLIENT_SOURCE, /rd-set__entry/u, '入口按钮样式必须删除')
+  assert.doesNotMatch(CLIENT_SOURCE, /data-action: 'open-configs'/u, '悬浮球的就地配置入口必须删掉')
+  assert.doesNotMatch(CLIENT_SOURCE, /data-action: 'scan'/u, '悬浮球的扫描入口必须删掉')
 })
 
 test('createSettingsApi:写方法补 JSON content-type,失败带状态码与错误体', async () => {
   const build = loadBuild()
-  const mod = build(null, MODULE_ID, API_PREFIX)
+  // 纯数据层不需要 React:给一个只够建上下文的桩(工厂实例化时会建一次)
+  const mod = build({ createContext: (defaultValue) => ({ defaultValue }) }, MODULE_ID, API_PREFIX)
   const seen = []
   const fetchImpl = async (url, init) => {
     seen.push({ url, init })
@@ -170,7 +173,9 @@ test('createSettingsApi:写方法补 JSON content-type,失败带状态码与错�
 
 test('client.js 的样式注入带 data-plugin,且 settings 样式另有一个注入点', () => {
   const injections = CLIENT_SOURCE.split("createElement('style')").length - 1
+  // 两个样式表各按自己的包名常量补标记:浮层用 MODULE_ID,分区段用 SETTINGS_MODULE_ID
   const marked = CLIENT_SOURCE.split("setAttribute('data-plugin', MODULE_ID)").length - 1
+    + CLIENT_SOURCE.split("setAttribute('data-plugin', SETTINGS_MODULE_ID)").length - 1
   assert.ok(marked >= injections, '每个样式注入点都必须自带 data-plugin 标记')
   const build = CLIENT_SOURCE.slice(CLIENT_SOURCE.indexOf('/* SETTINGS-BUILD-BEGIN */'), CLIENT_SOURCE.indexOf('/* SETTINGS-BUILD-END */'))
   assert.match(build, /SETTINGS_STYLE_ID/, '设置样式走独立 style 节点')

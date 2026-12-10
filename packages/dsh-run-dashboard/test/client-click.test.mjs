@@ -163,17 +163,13 @@ test('client.js 点球收窗改由命中测试判定,不再用球矩形的算数
   assert.match(body, /setMode\(FLOAT_MODES\[0\]\)/, '确认是点球后仍要收回球形态')
 })
 
-test('client.js 面板 scrim 的关闭判定不得在形状不全的环境里退化成一律关闭', () => {
-  const start = source.indexOf("'data-scrim': '1'")
-  assert.ok(start > 0, '找不到面板 scrim')
-  const end = source.indexOf("className: 'rd-modal__card'", start)
-  assert.ok(end > start, '找不到 scrim 与卡片的分界')
-  // 注释里解释了为什么不用 composedPath,判"有没有这段代码"前先把注释剥掉
-  const body = source.slice(start, end).replace(/\/\/[^\n]*/g, '')
-  // 必须用命中测试确认这一点"真的是 scrim"
-  assert.match(body, /elementAtPoint\(event\.clientX, event\.clientY\) !== event\.currentTarget\)\s*return/, 'scrim 必须用命中测试判定')
-  // 回归防线:composedPath 缺失时会掉进"直接关面板"的分支
-  assert.doesNotMatch(body, /composedPath/, '关闭判定不得依赖 composedPath 的可用性')
-  // 卡片自己吞掉指针事件,点卡片内的输入框不会冒到 scrim 上
-  assert.match(source, /onPointerDown: \(event\) => event\.stopPropagation\(\)/, '卡片必须吞掉指针事件')
+test('悬浮窗里没有任何遮罩:设置页搬去宿主设置页后,浮层不再有 scrim', () => {
+  // 旧形态:模态遮罩自己接指针、用命中测试判定"点的是不是遮罩本身"。设置页搬走后遮罩整块删了,
+  // 这条用例改成守"删干净"——留一半遮罩比全删更糟
+  assert.doesNotMatch(source, /'data-scrim'/, '遮罩标记必须删干净')
+  assert.doesNotMatch(source, /rd-modal/, '模态节点与样式名必须删干净')
+  assert.doesNotMatch(source, /composedPath/, '旧的关闭判定不得残留')
+  // 展开态点空白收成球仍然走命中测试,不做矩形四点比较(这条是真正的用户交互契约)
+  assert.match(source, /const hit = elementAtPoint\(event\.clientX, event\.clientY\)/, '空白处收起必须用命中测试')
 })
+

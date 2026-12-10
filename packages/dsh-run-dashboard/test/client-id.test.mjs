@@ -24,9 +24,12 @@ test('client.js 注册 id 为完整包名', () => {
 
 test('client.js 样式注入自带 data-plugin', () => {
   const source = readFileSync(CLIENT, 'utf8')
+  // 两个样式表:浮层样式(顶层 MODULE_ID)与设置分区样式(镜像段内,与独立模块同源)
   const injections = source.split("createElement('style')").length - 1
   assert.ok(injections > 0, 'client.js 无样式注入点')
-  const marked = source.split('setAttribute(\'data-plugin\', MODULE_ID)').length - 1
+  // 标记按各自的包名常量补:浮层用 MODULE_ID,分区用 SETTINGS_MODULE_ID,复用与新建两条路径各一次
+  const marked = source.split("setAttribute('data-plugin', MODULE_ID)").length - 1
+    + source.split("setAttribute('data-plugin', SETTINGS_MODULE_ID)").length - 1
   assert.ok(marked >= injections, '每个样式注入点都必须自带 data-plugin(值=注册包名), 防宿主 claimStyles 误归属后随他插件 HMR 整批误删')
 })
 

@@ -2,7 +2,7 @@
 //
 // 为什么配置编辑整块搬到这里而不是留在 client.js:
 //   悬浮球只承担"运行(启停)、查看(状态/日志)、新建任务",配置的增删改与运行环境属于低频操作,
-//   塞进 360px 的悬浮卡片既挤又要点好几层。搬到设置页后两边各司其职,本文件因此也承载
+//   塞进 360px 的悬浮卡片既挤又要点好几层。搬进宿主设置页后两边各司其职,本文件因此也承载
 //   配置树 / 扫描勾选 / 表单 / 删除确认这套完整能力。
 //
 // 为什么本文件自带一份纯逻辑而不是从 client.js import:
@@ -11,11 +11,11 @@
 //   client.js 通过 SETTINGS-BUILD 段逐字镜像本文件(由 test/client-wire.test.mjs 锁住)。
 //
 // 接入方式:
-//   1. 样式:ensureSettingsStyle(document) 或把 SETTINGS_CSS 并进主样式(都必须带 data-plugin 标记);
-//   2. 入口:在展开卡片底栏渲染 SettingsEntryButton({ onOpen });
-//   3. 面板:SettingsPanel({ api, onClose, onDraftChange }),由 client.js 的 ModalShell 套在 .rd-modal 里;
-//      标题与关闭按钮归外壳(继承 --rd-* 令牌);Esc / 遮罩 / 焦点困住由 ModalShell 统一负责;
-//   4. 数据:createSettingsApi({ base }),base 缺省取当前 origin。
+//   1. 样式:ensureSettingsStyle(document) 在插件 apply 时注入一次(必须带 data-plugin 标记);
+//   2. 分区:插件把 SettingsPanel 注册进宿主设置页的 settings.section 插槽,分区标签由插槽条目给;
+//   3. 数据:createSettingsApi({ base }),base 缺省取当前 origin;配置快照由调用方传入的
+//      configs 单一实体(订阅 + refresh)持有,悬浮球的候选列表读同一份;
+//   4. 实例列表:调用方传入 runs(宿主设置页与悬浮球是两个 React 根,不共享 state)。
 //
 // 视觉:只用宿主 --dsw-alias-* 语义别名(L1 设置密度:14/22 正文、32 控件、radius-md 容器),
 // 不写裸 hex、不给 var() 加 fallback。
@@ -73,15 +73,15 @@ export const DEFAULT_MEMORY = '400m'
 // 远端 docker 的 ssh 主机地址;与 config.mjs 的 SSH_HOST_ADDRESS 同形
 export const SSH_HOST_PATTERN = /^(ssh:\/\/)?([A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*(:\d{1,5})?$/u
 
-// 与宿主别名同值的局部令牌:值只引用别名,不写 fallback
+// 与宿主别名同值的局部令牌:值只引用别名,不写 fallback。
+// 分区挂在宿主设置页里,不在浮层作用域内(浮层的 --rd-* 在那棵树外面到不了),
+// 所以令牌必须在这一层根节点上重挂一份,分区内部的一切只读它
 export const SETTINGS_CSS = [
   ".rd-set{--rd-accent:var(--dsw-alias-brand-primary);--rd-accent-deep:var(--dsw-alias-button-primary-hover);--rd-accent-wash:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);--rd-ok:var(--dsw-alias-state-success-primary);--rd-warn:var(--dsw-alias-state-warn-primary);--rd-danger:var(--dsw-alias-state-error-primary);--rd-danger-wash:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);--rd-card:var(--dsw-alias-bg-layer-1);--rd-card-border:var(--dsw-alias-border-l2);--rd-bg:var(--dsw-alias-bg-layer-1);--rd-bg-sub:var(--dsw-alias-bg-layer-2);--rd-bg-muted:var(--dsw-alias-bg-module-platform);--rd-border:var(--dsw-alias-border-l2);--rd-border-strong:var(--dsw-alias-border-l3);--rd-text:var(--dsw-alias-label-primary);--rd-text-sub:var(--dsw-alias-label-secondary);--rd-text-dim:var(--dsw-alias-label-tertiary);--rd-hover:var(--dsw-alias-interactive-bg-hover);--rd-hover-danger:var(--dsw-alias-interactive-bg-hover-danger);--rd-radius-sm:var(--dsw-radius-sm);--rd-radius-md:var(--dsw-radius-md);--rd-radius-lg:var(--dsw-radius-lg);--rd-shadow:var(--dsw-shadow-lv3);display:flex;flex-direction:column;gap:16px;color:var(--rd-text);font-size:14px;line-height:22px}",
   ".rd-set *{box-sizing:border-box}",
-  "/* 模态内容:外壳(遮罩 + 卡片 + 焦点困住)由 client.js 的 ModalShell 提供,",
-  "   这里只负责卡片内部的骨架——分区页签与滚动主体 */",
-  ".rd-set{flex:1 1 auto;min-height:0}",
-  ".rd-set__note{margin:0;padding:12px 16px 0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
-  ".rd-set__body{flex:1 1 auto;min-height:0;overflow:auto;padding:16px;display:grid;gap:16px;align-content:start}",
+  "/* 分区根:标题由插槽条目给,这里只补一句分区说明与页签主体 */",
+  ".rd-set__note{margin:0;font-size:13px;line-height:20px;color:var(--rd-text-sub)}",
+  ".rd-set__body{display:grid;gap:16px;align-content:start}",
   ".rd-set__tabs{display:flex;gap:24px;border-bottom:.5px solid var(--rd-border);overflow-x:auto}",
   ".rd-set__tab{padding:8px 2px;border:0;border-bottom:2px solid transparent;background:none;color:var(--rd-text-sub);font:inherit;font-size:13px;line-height:20px;cursor:pointer;white-space:nowrap}",
   ".rd-set__tab--on{color:var(--rd-text);border-bottom-color:var(--rd-accent);font-weight:600}",
@@ -130,13 +130,7 @@ export const SETTINGS_CSS = [
   ".rd-set__error{margin:0;font-size:13px;line-height:20px;color:var(--rd-text)}",
   ".rd-set__error::before{content:'';display:inline-block;width:6px;height:6px;margin-right:8px;border-radius:50%;background:var(--rd-danger);vertical-align:middle}",
   ".rd-set__notice{margin:0;font-size:13px;line-height:20px;color:var(--rd-warn)}",
-  ".rd-set__entry{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:28px;padding:0 8px;border:0;background:transparent;color:var(--rd-text-sub);font:inherit;font-size:12px;cursor:pointer}",
-  ".rd-set__entry:hover{background:var(--rd-hover);color:var(--rd-text)}",
-  "/* 入口挂在展开卡片的底栏里:与另外几个按钮同高,模态打开时保持按下的视觉 */",
-  ".rd-float__foot .rd-set__entry{flex:none;width:auto;height:24px;padding:0 8px;border-radius:var(--rd-radius-sm);justify-content:center}",
-  ".rd-float__foot .rd-set__entry:hover{background:var(--rd-hover)}",
-  ".rd-float__foot .rd-set__entry[aria-expanded=\"true\"]{background:var(--rd-bg-muted);color:var(--rd-text)}",
-  ".rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 16px;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}",
+  ".rd-set__health{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;padding:8px 0;border-bottom:.5px solid var(--rd-border);font-size:11px;line-height:16px;color:var(--rd-text-dim)}",
   ".rd-set__health b{font-weight:600;color:var(--rd-text-sub)}",
   "/* 运行环境:kind 选择是一行分段控件,字段区按 kind 整体替换(不同 kind 的字段面不同,不并排铺开) */",
   ".rd-set__kinds{display:flex;flex-wrap:wrap;gap:4px}",
@@ -239,6 +233,54 @@ export function createSettingsApi({ base = SETTINGS_API_BASE, fetchImpl } = {}) 
     readEnvironments: () => call('/environments'),
     readImages: (bin, host = '') => call('/environments/images?bin=' + encodeURIComponent(bin) + (host === '' ? '' : '&host=' + encodeURIComponent(host))),
     testHosts: (hosts) => call('/environments/test', { method: 'POST', body: JSON.stringify({ hosts }) }),
+  }
+}
+
+/**
+ * 配置名单实体:一份快照 + 订阅 + 显式刷新。
+ * 宿主设置页与悬浮窗是两个独立的 React 根,不共享 state,所以配置名单必须有一个
+ * 放在两棵树外面的持有者——谁改了配置就 refresh 一次,两棵树的订阅方在同一次 emit 里拿到同一份值。
+ * 不轮询:配置只在用户动作里变,变化的时刻就在本进程里,不需要按时间对齐。
+ * 读失败不覆写快照(空名单会把用户已经看到的配置全部抹掉),只记错误并把失败抛给调用方。
+ * @param options - { read }:read 返回 { configurations, path }
+ */
+export function createConfigsStore({ read } = {}) {
+  const listeners = new Set()
+  let snapshot = { configurations: [], path: '', status: 'idle', error: '' }
+  let inflight = null
+  const emit = () => { for (const listener of listeners) listener(snapshot) }
+  const refresh = () => {
+    if (inflight !== null) return inflight
+    inflight = Promise.resolve()
+      .then(() => read())
+      .then((body) => {
+        snapshot = {
+          configurations: Array.isArray(body?.configurations) ? body.configurations : [],
+          path: String(body?.path ?? ''),
+          status: 'ok',
+          error: '',
+        }
+        return snapshot
+      })
+      .catch((error) => {
+        const message = String(error?.message ?? error)
+        snapshot = { ...snapshot, status: 'error', error: message }
+        emit()
+        throw error
+      })
+      .finally(() => {
+        inflight = null
+        emit()
+      })
+    return inflight
+  }
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    getSnapshot: () => snapshot,
+    refresh,
   }
 }
 
@@ -879,22 +921,6 @@ export function savedTextOf(draft, previousId) {
 
 // ---- 组件(React 由调用方注入,本文件不自带 React) ----
 
-/**
- * 快速浮层底部的设置入口。
- * @param props - { h, React, onOpen, active };h 是 createElement 包装(缺省用 React.createElement)
- */
-export function SettingsEntryButton({ h, onOpen, active = false } = {}) {
-  return h('button', {
-    type: 'button',
-    className: 'rd-set__entry',
-    'data-action': 'settings',
-    'aria-haspopup': 'dialog',
-    'aria-expanded': active ? 'true' : 'false',
-    title: '运行环境、运行配置与配置项',
-    onClick: onOpen,
-  }, h('span', { 'aria-hidden': 'true' }, '⚙'), h('span', null, '设置'))
-}
-
 // 开关控件:label > input[type=checkbox] + track > thumb,原生 checkbox 视觉隐藏
 function Switch({ create, checked, onChange, label, disabled, field }) {
   return create('label', { className: 'rd-set__switch' },
@@ -1379,20 +1405,36 @@ function ScanPanel({ create, scan, selection, onToggle, onClose, onSave, onResca
 }
 
 /**
- * 设置面板的内容:由调用方的 ModalShell 套进遮罩与 dialog 卡片里,
- * 因此这里既不带遮罩也不带 aria-modal(那一层由外壳承担)。
+ * 宿主设置页的「运行看板」分区。根节点就是分区本身,不带遮罩、不带 dialog 语义,
+ * 分区标签由插槽条目给,这里只补分区内部骨架。
  *
- * 数据只有一份:配置项由本面板从 REST 读、写,再经 onDraftChange 把"正在编辑的草稿"报给宿主。
- * 悬浮球的「新建任务」据此列出可选配置 —— 两边不各自请求一份互相打架的列表。
+ * 数据只有一份:配置快照由调用方传入的 configs 实体持有(悬浮球挑配置读同一份),
+ * 分区只负责改,改完调 configs.refresh() 让两棵树一起刷到新值。
  *
- * @param props - { h, React, api, runs, onDraftChange }
+ * @param props - { h, React, api, configs, runs }
  *   - api:缺省 createSettingsApi()
- *   - runs:悬浮球当前的实例列表(数据分区展示历史摘要)
- *   - onDraftChange(draft|null):正在编辑的配置草稿或 null,宿主据此开/关「新建任务」
+ *   - configs:配置名单实体 { subscribe, getSnapshot, refresh },缺省本分区自建一份
+ *   - runs:实例列表(本分区的宿主数据源按需轮询,不依赖悬浮球是否挂着)
  */
-export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
+export function SettingsPanel(props = {}) {
+  // 分区由工厂里的实现本体直接渲染。不绕 useContext:分区跑在宿主设置页的 React 根里,
+  // 那份 React 可能不是本模块注入的同一个副本,跨副本读 Context 会读到 null 并直接崩
+  return SettingsPanelImpl(props)
+}
+
+// 分区的实现本体:组件体里的 SET_* 名字太多,逐个列进 props 不现实
+export function SettingsPanelImpl({ h, React, api, configs, runs } = {}) {
   const create = h
   const client = React.useMemo(() => api ?? createSettingsApi(), [api])
+  // 配置名单:调用方给了共享实体就用它,没给就自建——两条路读的是同一批 REST,写入后都 refresh
+  const store = React.useMemo(() => configs ?? createConfigsStore({
+    read: () => createSettingsApi({ base: SETTINGS_API_BASE }).readConfigs(),
+  }), [configs])
+  const storeState = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+  const configsRef = React.useRef(configs)
+  // 实例列表快照:父组件每拍给一份新数组,这里只留最新一份给历史摘要用
+  const runsRef = React.useRef(Array.isArray(runs) ? runs : [])
+  runsRef.current = Array.isArray(runs) ? runs : []
   const [tab, setTab] = React.useState(SETTINGS_TABS[0].key)
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState('')
@@ -1407,8 +1449,7 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
   const [picked, setPicked] = React.useState({})
   const [busy, setBusy] = React.useState('')
   const [environments, setEnvironments] = React.useState(null)
-  // 配置项:配置快照 + 面板内三态(tree / scan / form)+ 编辑对象与删除确认
-  const [configs, setConfigs] = React.useState([])
+  // 配置项:面板内三态(tree / scan / form)+ 编辑对象与删除确认
   const [configPath, setConfigPath] = React.useState('')
   const [view, setView] = React.useState('tree')
   const [query, setQuery] = React.useState('')
@@ -1420,22 +1461,20 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
   const [scan, setScan] = React.useState(null)
   const [selection, setSelection] = React.useState(() => initialScanSelection())
   const panelRef = React.useRef({})
-  panelRef.current = { view, draft, editingId, scan, selection, configs, pendingDelete }
+  panelRef.current = { view, draft, editingId, scan, selection, pendingDelete }
 
-  // 草稿对外广播:宿主用它决定「新建任务」是否可用;卸载时收回,免得悬浮球停在一份过期的草稿上
-  const notifyDraft = React.useCallback((next) => {
-    if (typeof onDraftChange === 'function') onDraftChange(next)
-  }, [onDraftChange])
-  React.useEffect(() => () => {
-    if (typeof onDraftChange === 'function') onDraftChange(null)
-  }, [onDraftChange])
+  // 配置快照:共享实体的最新一帧 + 这份快照上出现的配置文件路径。
+  // 路径随名单一起落地:它挂在 configs 之外的 REST 字段上,由同一拍写入
+  const configsList = storeState.configurations
+  React.useEffect(() => {
+    if (storeState.path !== '') setConfigPath(storeState.path)
+  }, [storeState.path])
 
-  // 配置快照:设置页保存后立刻重读,悬浮球随后一拍拿到同一份磁盘配置
+  // 保存 / 复制 / 删除之后统一走这里:刷共享实体,悬浮球的候选列表下一拍就是同一份磁盘配置
   const loadConfigs = React.useCallback(async () => {
-    const body = await client.readConfigs()
-    setConfigs(Array.isArray(body?.configurations) ? body.configurations : [])
-    setConfigPath(String(body?.path ?? ''))
-  }, [client])
+    await store.refresh()
+    return store.getSnapshot()
+  }, [store])
 
   const load = React.useCallback(async () => {
     setLoading(true)
@@ -1464,6 +1503,12 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
   }, [client, loadConfigs])
 
   React.useEffect(() => { void load() }, [load])
+  // 每次进入分区都重拉配置名单:另一个标签页或别的入口改过配置,分区的首次快照不能是旧的
+  React.useEffect(() => {
+    if (configsRef.current === undefined || configsRef.current === null) return undefined
+    void configsRef.current.refresh().catch(() => {})
+    return undefined
+  }, [])
 
   const saveSettings = async () => {
     if (settings === null) return
@@ -1570,7 +1615,6 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
     setError('')
     setPendingDelete(null)
     panelRef.current = { ...panelRef.current, view: 'form', draft: next, editingId: null }
-    notifyDraft(next)
   }
   const openEdit = (entry) => {
     const next = draftOfConfiguration(entry)
@@ -1581,13 +1625,11 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
     setError('')
     setPendingDelete(null)
     panelRef.current = { ...panelRef.current, view: 'form', draft: next, editingId: entry.id }
-    notifyDraft(next)
   }
   const updateDraft = (next) => {
     setDraft(next)
     setDraftError(draftErrorOf(next))
     panelRef.current = { ...panelRef.current, draft: next }
-    notifyDraft(next)
   }
   const closeForm = () => {
     setView('tree')
@@ -1595,7 +1637,6 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
     setEditingId(null)
     setDraftError('')
     panelRef.current = { ...panelRef.current, view: 'tree', draft: null, editingId: null }
-    notifyDraft(null)
   }
   const saveDraft = async () => {
     const current = panelRef.current
@@ -1614,9 +1655,7 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
     try {
       if (previousId === null || previousId === undefined) await client.createConfig(entry)
       else await client.updateConfig(previousId, entry)
-      const body = await client.readConfigs()
-      setConfigs(Array.isArray(body?.configurations) ? body.configurations : [])
-      setConfigPath(String(body?.path ?? ''))
+      await loadConfigs()
       setNotice(savedTextOf(form, previousId))
       closeForm()
     } catch (cause) {
@@ -1668,7 +1707,6 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
       setSelection(initialScanSelection())
       setView('scan')
       panelRef.current = { ...panelRef.current, view: 'scan' }
-      notifyDraft(null)
     } catch (cause) {
       setScan({ suggestions: [], truncated: false, workspace: '' })
       setView('scan')
@@ -1837,7 +1875,7 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
 
   // 分区三:运行配置项(配置树 / 扫描 / 表单 / 删除确认)
   const distros = Array.isArray(environments?.distros) ? environments.distros : []
-  const tree = filterConfigTree(groupConfigurations(configs), query)
+  const tree = filterConfigTree(groupConfigurations(configsList), query)
   const configsPane = create(React.Fragment, null,
     view === 'form'
       ? create('div', { className: 'rd-set__card' },
@@ -1899,7 +1937,7 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
           configPath === '' ? null : create('p', { className: 'rd-set__hint rd-set__hint--dim' }, "配置文件: " + configPath)))
 
   // 分区四:数据目录、运行历史、健康信息
-  const history = summarizeRuns(runs)
+  const history = summarizeRuns(runsRef.current)
   const dataPane = create(React.Fragment, null,
     create('div', { className: 'rd-set__card', 'data-section': 'data' },
       create('h3', null, '数据目录'),
@@ -1921,7 +1959,7 @@ export function SettingsPanel({ h, React, api, runs, onDraftChange } = {}) {
   ].filter(Boolean)
 
   return create('div', { className: 'rd-set', 'data-slot': 'run-dashboard-settings' },
-    // 标题与关闭按钮由模态外壳给,这里只保留一句说明,免得同一个模态出现两层表头
+    // 分区标题由插槽条目给,这里只留一句说明:哪些事在这里改,哪些事归悬浮球
     create('p', { className: 'rd-set__note' }, '运行环境、运行配置与配置项都在这里改;悬浮球只管运行与查看'),
     healthText === null ? null : create('p', { className: 'rd-set__health', 'data-health': '1' },
       ...healthText.flatMap(([label, value]) => [create('span', { key: label }, create('b', null, label + " "), String(value))])),

@@ -24,8 +24,12 @@ function createFakeReact() {
     return index
   }
   const queue = []
+  // 设置区域的实现挂在上下文上:桩 React 必须提供 createContext/useContext 才能求值 factory
+  const contexts = new WeakMap()
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity).filter((item) => item !== null && item !== undefined && item !== false) }),
+    createContext(defaultValue) { const context = { defaultValue }; contexts.set(context, defaultValue); return context },
+    useContext(context) { return contexts.get(context) ?? context?.defaultValue },
     useRef(initial) { const index = slotAt({ current: initial }); return slots[index] },
     useState(initial) {
       const index = slotAt(initial)

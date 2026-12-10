@@ -11,7 +11,8 @@ import assert from 'node:assert/strict'
 
 const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const CLIENT = join(PKG_ROOT, 'src', 'client.js')
-const source = readFileSync(CLIENT, 'utf8')
+// 源码统一成 LF:Windows 上 writeFile 落的是 CRLF,按多行字面量定位会找不到标记
+const source = readFileSync(CLIENT, 'utf8').split(String.fromCharCode(13) + String.fromCharCode(10)).join(String.fromCharCode(10))
 
 const EXPORTS = [
   'COMMAND_SUMMARY_LIMIT', 'KIND_ORDER', 'KIND_LABEL',
@@ -41,11 +42,14 @@ function loadLogic() {
   const mirrored = source.slice(source.indexOf('/* SETTINGS-BUILD-BEGIN */'), source.indexOf('/* SETTINGS-BUILD-END */'))
   const unmark = (text) => text.replace(/\bSET_/gu, '').replace(/\bDEFAULT_ENV_KIND\b/gu, 'DEFAULT_ENVIRONMENT_KIND')
   const body = unmark(mirrored)
-  const marker = '  return {\n    SETTINGS_TABS,'
+  // 导出块前面的三行是设置上下文的绑定(实现在上下文里),纯逻辑仍挂在返回块上
+  const marker = '  return {' + String.fromCharCode(10) + '    SETTINGS_TABS,'
   assert.ok(body.includes(marker), '镜像工厂的返回块结构变了,测试装配需要同步')
-  const patched = body.replace(marker, '  return {\n    ' + EXPORTS.join(', ') + ',\n    SETTINGS_TABS,')
+  const patched = body.replace(marker, '  return {' + String.fromCharCode(10) + '    ' + EXPORTS.join(', ') + ',' + String.fromCharCode(10) + '    SETTINGS_TABS,')
   const factory = new Function(`${segments.join('\n')}\n${patched}\nreturn settingsBuild`)
-  return factory()(null, 'test-module', '/api/run-dashboard')
+  // 纯逻辑不需要 React:给一个只够建上下文的桩,设置上下文在装配期就会建一次
+  const stubReact = { createContext: (defaultValue) => ({ defaultValue }) }
+  return factory()(stubReact, 'test-module', '/api/run-dashboard')
 }
 
 const L = loadLogic()
@@ -340,6 +344,7 @@ function installDom() {
 
 // 极简桩 React:函数组件调用 + createElement 产树。hooks 只实现渲染期需要的那几个
 function createFakeReact() {
+  const contexts = new WeakMap()
   let slots = []
   let cursor = 0
   const beginRender = () => { cursor = 0 }
@@ -362,6 +367,13 @@ function createFakeReact() {
     },
     useMemo: (factory) => factory(),
     useCallback: (callback) => callback,
+    // 设置区域的实现挂在上下文上:桩 React 必须提供 createContext/useContext 才能求值 factory
+    createContext(defaultValue) {
+      const context = { defaultValue }
+      contexts.set(context, defaultValue)
+      return context
+    },
+    useContext: (context) => contexts.get(context) ?? context?.defaultValue,
     useEffect: () => {},
     useLayoutEffect: () => {},
     useSyncExternalStore(_subscribe, getSnapshot) {
@@ -432,19 +444,18 @@ test('面板组件体:五种视图轮换渲染都不抛错,且有稳定的定位
   assert.ok(tree !== undefined)
 })
 
-test('设置模态结构守卫:设置页只有一个壳,标题与关闭按钮归外壳', () => {
-  const start = source.indexOf('function ModalShell(')
-  const body = source.slice(start, source.indexOf('// 一次性提示', start))
-  assert.match(body, /\[PANEL_MARK\.field\]: PANEL_MARK\.name/, '模态卡片必须带稳定定位属性')
-  assert.match(body, /'data-action': PANEL_MARK\.close/)
-  assert.match(body, /role: 'dialog'/, '卡片承担 dialog 角色')
-  assert.match(body, /'aria-modal': 'true'/, '设置页是模态')
-  assert.match(source, /PANEL_MARK = Object\.freeze\(\{ field: 'data-panel', name: 'settings'/, '定位属性值只有一个事实源')
-  // 渲染出口:模态只挂设置面板,不再有配置树 / 扫描 / 表单三条视图分支
-  const outlet = source.slice(source.indexOf('const modal = settingsOpen'), source.indexOf("return h('div', { className: 'rd-overlay'"))
-  assert.match(outlet, /h\(SettingsPanel, \{/, '模态正文就是设置面板')
-  assert.doesNotMatch(outlet, /panel\.view === 'scan'/, '配置树 / 扫描视图已迁进设置页')
-  assert.doesNotMatch(source, /h\(ConfigTree, \{/, '悬浮球侧不再有配置树')
+test('设置页不在悬浮窗里:没有模态外壳,分区由宿主设置页插槽注册', () => {
+  // 模态外壳随设置页离开悬浮窗而删除:遮罩 / role=dialog / 焦点困住这些都不该再出现
+  assert.doesNotMatch(source, /function ModalShell\(/, '模态外壳必须删干净')
+  assert.doesNotMatch(source, /rd-modal/, '模态样式与节点名必须删干净')
+  assert.doesNotMatch(source, /\.rd-modal\{/, '遮罩样式必须删干净')
+  // 分区以插槽条目注册:name / id / order / label 四项由常量给出,order 排在既有两个分区之后
+  assert.match(source, /SETTINGS_SECTION_SLOT = 'settings\.section'/, '分区插槽名只有一个事实源')
+  assert.match(source, /slot: SETTINGS_SECTION_SLOT,[\s\S]{0,120}order: SETTINGS_SECTION_ORDER,[\s\S]{0,60}label: SETTINGS_SECTION_LABEL,/, '分区条目必须带 order 与 label')
+  assert.match(source, /const SETTINGS_SECTION_ORDER = 47/, '分区顺序排在 maintain(45)与 session-manager(46)之后')
+  assert.match(source, /mountSettingsSection\(ctx\), 'run-dashboard settings section'/, '分区挂载必须有独立的 effect')
+  // 配置编辑整块在分区里,悬浮球侧只剩启动
+  assert.doesNotMatch(source, /h\(ConfigTree, \{/, '悬浮球侧不得有配置树')
 })
 
 test('设置页的配置项分区:新建 / 扫描 / 编辑 / 复制 / 删除都在场,勾选走开关', () => {
@@ -506,7 +517,7 @@ test('配置树:分组头部可折叠,每条有编辑 / 复制 / 删除三个操
   assert.match(body, /commandSummaryOf\(entry\.run\)/)
 })
 
-test('悬浮球只留运行与查看:底栏是新建任务与已有配置,配置编辑全在设置页', () => {
+test('悬浮球只留运行与查看:底栏是新建任务与已有配置,没有任何设置入口', () => {
   const start = source.indexOf('function FloatFoot(')
   const body = source.slice(start, source.indexOf('// 候选列表:从已保存的配置里挑一条启动', start))
   assert.match(body, /onClick: onCreate/, '新建任务入口')
@@ -517,8 +528,12 @@ test('悬浮球只留运行与查看:底栏是新建任务与已有配置,配置
   assert.doesNotMatch(source, /新建配置尚未实现/)
   assert.match(source, /h\(FloatFoot, \{/, '底栏挂在展开卡片里')
   assert.match(source, /view === 'log' && openRun !== null/, '两种视图都在同一个卡片内')
-  // 新建任务落到设置页:先开设置,再给它一份空草稿
-  assert.match(source, /onCreate: \(\) => openSettings\(\(blank\) => setDraft\(blank\)\)/)
+  // 新建任务直接打开候选列表:配置在宿主设置页里建,悬浮球不再兜着一份草稿
+  assert.match(source, /onCreate: openPicker,/, '新建任务落到候选列表')
+  // 设置相关的残留一律不许出现
+  for (const gone of ['settingsOpen', 'SettingsEntryButton', 'rd-set__entry', 'onSettings', 'start-draft', 'data-action\': \'settings\'']) {
+    assert.doesNotMatch(source, new RegExp(gone), '悬浮窗里不得残留 ' + gone)
+  }
 })
 
 test('面板样式:只用 --rd-* 与宿主槽位,含开关轨道与 thumb 尺寸契约', () => {

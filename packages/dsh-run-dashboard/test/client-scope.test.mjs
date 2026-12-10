@@ -26,10 +26,18 @@ function createFakeReact() {
     if (!(index in slots)) slots[index] = typeof init === 'function' ? init() : init
     return { index }
   }
+  // 设置区域的实现挂在上下文上:桩 React 必须提供 createContext/useContext 才能求值 factory
+  const contexts = new WeakMap()
   const React = {
     createElement(type, props, ...children) {
       return { type, props: props ?? {}, children: children.flat(Infinity).filter((item) => item !== null && item !== undefined && item !== false) }
     },
+    createContext(defaultValue) {
+      const context = { defaultValue }
+      contexts.set(context, defaultValue)
+      return context
+    },
+    useContext(context) { return contexts.get(context) ?? context?.defaultValue },
     useRef(initial) {
       const slot = slotAt({ current: initial })
       return slots[slot.index]
@@ -226,7 +234,7 @@ test('client.js 对预置偏好照样能渲染出展开卡片与日志视图(不
   const ball = findAll(tree, (node) => String(node.props?.className ?? '').includes('rd-float--ball'))
   assert.equal(ball.length, 0, '展开态下不得同时留着球')
   // 实例列表还没到:卡片里给出空态文案,而不是空白面
-  const empty = findAll(tree, (node) => node.props?.className === 'rd-runs__empty' || node.props?.className === 'rd-modal__empty')
+  const empty = findAll(tree, (node) => node.props?.className === 'rd-runs__empty')
   assert.ok(empty.length >= 1, '实例未到时给出空态文案,而不是空白')
   // 卡片自身仍然声明不是模态(模态只在打开设置/配置时出现)
   assert.equal(card[0].props['aria-modal'], 'false', '展开卡片不是模态')

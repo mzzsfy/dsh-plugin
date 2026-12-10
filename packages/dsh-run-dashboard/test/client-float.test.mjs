@@ -510,8 +510,8 @@ test('client.js 单容器:整个浮层只有球与展开卡片两个形状,没�
   assert.ok(overlayRule.includes('pointer-events:none'), 'overlay 根必须 click-through')
   // 元素自身必须重新打开指针事件,否则 overlay 根的 none 会一路继承下去,浮层点不到
   assert.ok(/\.rd-float\{[^\n]*pointer-events:auto/.test(source), '浮动根自己接管指针事件')
-  // 模态是叠加层:遮罩与卡片都在同一层里,卡片不再接管整层指针事件
-  assert.ok(/\.rd-modal\{[^\n]*pointer-events:auto/.test(source), '模态遮罩接管指针事件')
+  // 模态遮罩已随设置页离开悬浮窗而删除:这一层不剩任何接管指针事件的叠加层
+  assert.ok(!/\.rd-modal\{/.test(source), '模态遮罩样式必须删干净')
 })
 
 // ---- 实测暴露的四个缺陷:D14 键盘 / 多标签 / 工具条类名 / 窄屏宽度(2026-12-09 隔离宿主实测) ----
@@ -525,20 +525,19 @@ test('client.js 键盘焦点环:球与浮层里的控件都必须自带可见焦
   assert.match(source, /function FloatBall\(\{[\s\S]{0,1600}return h\('button', \{/, '球必须是真实 button')
 })
 
-test('client.js Esc:模态先收一层,展开态后收成球', () => {
-  // 模态外壳在捕获阶段拦下 Esc 并停止传播,所以展开态的监听收不到
-  const modalStart = source.indexOf('function ModalShell(')
-  assert.ok(modalStart > 0, '缺少模态外壳')
-  const modalBody = source.slice(modalStart, modalStart + 2200)
-  assert.match(modalBody, /event\.key === 'Escape'/, '模态必须自己处理 Esc')
-  assert.match(modalBody, /event\.stopPropagation\(\)/, '模态处理 Esc 后必须停止传播,免得下层一起收')
+test('client.js Esc:先收候选列表,再收展开态;焦点在宿主设置页时让出去', () => {
+  // 设置页不再是这一层的模态(Esc 不再有"先收模态"这一步):模态外壳随设置页离开而删除
+  assert.doesNotMatch(source, /function ModalShell\(/, '模态外壳必须删干净')
   // 展开态的 Esc 监听:按也要看形态分流,依赖数组必须带 mode;候选列表开着时先收它
   const start = source.indexOf("if (event.key !== 'Escape' || event.defaultPrevented) return")
   assert.ok(start > 0, '缺少展开态的 Esc 处理')
   const body = source.slice(start, start + 900)
   assert.match(body, /setMode\(FLOAT_MODES\[0\]\)/, '展开态 Esc 回球形态')
   assert.match(source, /setPickerOpen\(\(current\) => \{/, '候选列表开着时 Esc 先收列表')
-  assert.match(source, /\/\/ 键盘:Esc 收展开态或候选列表[\s\S]{0,1600}\}, \[mode, settingsOpen, pickerOpen\]\)/, 'Esc 监听的 effect 必须依赖 mode / settingsOpen / pickerOpen')
+  // 设置页不在这一层:
+  // settingsOpen 随设置页离开悬浮窗而删除,依赖只剩形态与候选列表开关
+  assert.match(source, /\}, \[mode, pickerOpen\]\)/, 'Esc 监听的 effect 必须依赖 mode / pickerOpen')
+  assert.doesNotMatch(source, /\[mode, settingsOpen, pickerOpen\]/, 'settingsOpen 必须从依赖里删掉')
   // 搜索框里按 Esc 先给输入框(原生清空),不收起浮层
   assert.match(body, /rd-log__search/, '搜索框内的 Esc 不得被抢走')
 })

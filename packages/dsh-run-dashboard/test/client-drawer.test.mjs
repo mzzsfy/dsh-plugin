@@ -175,30 +175,29 @@ test('client.js 日志子视图是展开态的一部分,不是新窗口', () => 
   assert.match(source, /'data-run-tab': entry\.id/, '切换器按实例给 data 标记')
 })
 
-test('client.js 模态:遮罩 + role=dialog + aria-modal + Esc + 焦点困住', () => {
-  const start = source.indexOf('function ModalShell(')
-  assert.ok(start > 0, '缺少模态外壳')
-  const body = source.slice(start, source.indexOf('// 一次性提示', start))
-  assert.match(body, /className: 'rd-modal__card'/, '模态卡片')
-  assert.match(body, /role: 'dialog'/, '卡片必须是 dialog')
-  assert.match(body, /'aria-modal': 'true'/, '模态必须声明 aria-modal')
-  assert.match(body, /'data-scrim'/, '遮罩必须可被命中测试识别')
-  assert.match(body, /elementAtPoint\(event\.clientX, event\.clientY\)/, '遮罩点击必须走命中测试,不做四点比较')
-  assert.match(body, /event\.key === 'Escape'/, 'Esc 关闭')
-  assert.match(body, /'Tab'/, 'Tab 焦点困住')
-  assert.match(body, /restoreRef\.current\?\.focus/, '关闭后焦点还原')
-  // 浮动体不是模态
+test('client.js 模态外壳已移除:设置页是宿主设置页的独立分区', () => {
+  // Given 设置页已在宿主设置页里(settings.section),悬浮窗只剩球与卡片
+  assert.doesNotMatch(source, /function ModalShell\(/, '模态外壳必须删干净')
+  assert.doesNotMatch(source, /FOCUSABLE_QUERY/, '焦点困住是模态外壳的配套,必须一起删')
+  assert.doesNotMatch(source, /'aria-modal': 'true'/, '悬浮窗里不再有 aria-modal 的对话框')
+  // Then 浮动体仍然是普通浮层而不是模态
   assert.match(source, /'aria-modal': 'false'/, '展开卡片是普通浮层,不是模态')
+  // 分区由插槽注入,与悬浮层的 overlay 并列,各走一个 effect
+  assert.match(source, /mountSettingsSection\(ctx\), 'run-dashboard settings section'/, '分区注册是独立 effect')
 })
 
-test('client.js 模态同一时刻至多一层:设置开关派生唯一模态作用域', () => {
-  // 配置编辑整块搬进设置页后,模态只剩设置一层:作用域由 settingsOpen 单向派生,
-  // 不再有"设置 / 配置面板互斥"这层判断
-  assert.match(source, /const modal = settingsOpen\s*\n?\s*\? h\(ModalShell, \{/, '模态由设置开关单独派生')
-  assert.match(source, /scope: 'settings'/, '模态作用域只有一个值')
+
+test('client.js 设置开关与模态作用域全部删除:悬浮窗不再派生任何模态', () => {
+  // 配置编辑整块搬去宿主设置页后,悬浮窗里没有"开哪一层"这回事
+  assert.doesNotMatch(source, /settingsOpen/, '设置开关必须删干净')
+  assert.doesNotMatch(source, /const modal/, '模态渲染出口必须删干净')
   assert.doesNotMatch(source, /modalScope/, '两层模态的选择器必须删干净')
   assert.doesNotMatch(source, /panel\.open/, '配置面板的状态必须删干净')
+  // 分区条目带 order 与标签,order 排在 maintain(45)与 session-manager(46)之后
+  assert.match(source, /const SETTINGS_SECTION_ORDER = 47/, '分区顺序 47')
+  assert.match(source, /const SETTINGS_SECTION_LABEL = '运行看板'/, '分区标签')
 })
+
 
 test('client.js 日志缓存不得在拼接链上 trim:行尾换行是下一帧的边界', () => {
   // renderLog 是增量拼接的基底,尾部空白被吃掉后下一帧会把行粘在一起(实测丢失换行)

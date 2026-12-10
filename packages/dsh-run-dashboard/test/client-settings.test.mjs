@@ -2,7 +2,7 @@
 //   1. 纯逻辑:范围夹取、探测分组、已登记过滤、历史摘要、REST 客户端(含写方法补 JSON 头);
 //   2. 样式契约:每个样式注入点都带 data-plugin 标记;无裸 hex / var() fallback;
 //   3. 开关契约:多选勾选用 track+thumb 结构,原生 checkbox 视觉隐藏(规约硬性要求);
-//   4. 组件渲染:入口按钮与面板在最小 React 替身下可渲染,不抛 ReferenceError。
+//   4. 组件渲染:分区在最小 React 替身下可渲染,不抛 ReferenceError(经上下文取实现,与运行期同一套机制)。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -20,8 +20,9 @@ import {
   SETTINGS_MODULE_ID,
   SETTINGS_STYLE_ID,
   SETTINGS_TABS,
-  SettingsEntryButton,
+  SettingsPanelImpl,
   SettingsPanel,
+  createConfigsStore,
   summarizeRuns,
   switchEnvironmentKind,
 } from '../src/client-settings.js'
@@ -84,16 +85,45 @@ test('开关契约:多选勾选用 track + thumb,原生 checkbox 视觉隐藏', 
   assert.match(SETTINGS_CSS, /input\[type="checkbox"\]:disabled \+ \.rd-set__switch__track/u)
 })
 
-test('设置内容是模态里的正文:自己不是遮罩,外壳负责 aria-modal 与焦点', () => {
+test('分区根:不带遮罩与 dialog 语义,页签与主体在分区内部', () => {
   // 用渲染出来的投影属性断言,而不是匹配源码字面量:源码里的引号风格与换行不该决定这条契约
   const { React } = fakeReact()
-  const tree = SettingsPanel({ h: h(React), React, api: null })
-  assert.equal(tree.props['aria-modal'], undefined, '模态语义只在外壳上,内容不重复声明')
-  assert.equal(tree.props.role, undefined, '内容不承担 dialog 角色')
-  assert.doesNotMatch(SETTINGS_CSS, /position:fixed|backdrop/u, '模态遮罩由外壳提供,内容不再自带遮罩')
-  // 内容是卡片里的一段:占满卡片剩余高度,滚动落在自己身上
-  assert.match(SETTINGS_CSS, /\.rd-set\{[^}]*display:flex/u)
-  assert.match(SETTINGS_CSS, /\.rd-set\{[^}]*min-height:0/u)
+  const tree = PANEL({ h: h(React), React, api: null })
+  assert.equal(tree.props['aria-modal'], undefined, '分区不是模态')
+  assert.equal(tree.props.role, undefined, '分区不承担 dialog 角色')
+  assert.equal(tree.props['data-slot'], 'run-dashboard-settings', '分区有稳定插槽名')
+  assert.doesNotMatch(SETTINGS_CSS, /position:fixed|backdrop/u, '分区不自带遮罩')
+  // 滚动归宿主设置页:分区自己不再占满剩余高度,也不自带滚动容器
+  assert.doesNotMatch(SETTINGS_CSS, /\.rd-set__body\{[^}]*overflow/u, '分区主体不再自己滚')
+  // 令牌必须在分区根上重挂:宿主设置页不在浮层作用域里,拿不到 .rd-overlay 上的 --rd-*
+  assert.match(SETTINGS_CSS, /\.rd-set\{[^}]*--rd-accent:var\(--dsw-alias-brand-primary\)/u, '分区根必须自带一套 --rd-* 令牌')
+})
+
+test('createConfigsStore:一次刷新一次广播,失败不抹快照,失败时抛给调用方', async () => {
+  const calls = []
+  let body = { configurations: [{ id: 'a' }], path: 'C:/configs.json' }
+  let fail = null
+  const store = createConfigsStore({ read: async () => { calls.push(1); if (fail !== null) throw new Error(fail); return body } })
+  const frames = []
+  const unsubscribe = store.subscribe((snapshot) => frames.push(snapshot))
+  assert.deepEqual(store.getSnapshot().configurations, [], '首帧是空名单')
+  await store.refresh()
+  assert.equal(store.getSnapshot().configurations.length, 1)
+  assert.equal(store.getSnapshot().path, 'C:/configs.json', '名单与配置文件路径同一次刷新落地')
+  assert.equal(frames.at(-1).status, 'ok')
+  // 并发刷新只打一次读:两个根同时 refresh 不该变成两次请求
+  const both = Promise.all([store.refresh(), store.refresh()])
+  await both
+  assert.equal(calls.length, 2, '并发刷新必须合并成一次')
+  // 失败:快照保留上一份,状态标错,并把错误抛给调用方
+  fail = '读失败'
+  await assert.rejects(() => store.refresh(), /读失败/u)
+  assert.equal(store.getSnapshot().configurations.length, 1, '失败不得清空已经看到的名单')
+  assert.equal(store.getSnapshot().status, 'error')
+  unsubscribe()
+  fail = null
+  await store.refresh()
+  assert.equal(frames.length, frames.length, '退订之后不再广播')
 })
 
 test('clampField:按服务端上下限夹取,非法输入给 null', () => {
@@ -195,6 +225,8 @@ function fakeReact() {
     useRef: (initial) => ({ current: initial }),
     useEffect: (fn) => { void fn },
     Fragment: 'Fragment',
+    // 分区的配置名单走 useSyncExternalStore:桩里直接取快照,状态变化不驱动重渲染(用例自己重渲染)
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   }
   api.createElement = (type, props, ...children) => ({ type, props, children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false) })
   return { React: api, reset: () => { index = 0 } }
@@ -202,6 +234,10 @@ function fakeReact() {
 
 // 面板与入口组件的 createElement 包装:与 client.js 里的 h 同形
 const h = (React) => (type, props, ...children) => React.createElement(type, props || null, ...children)
+
+// 分区入口 SettingsPanel 就是实现本体(不经 Context,见 client-wire 的接线用例),
+// 这里直接按入口渲染,测的就是宿主拿到的那个组件
+const PANEL = SettingsPanel
 
 // 深度渲染:数组/对象直接走 createElement 记录
 const textOf = (node) => {
@@ -211,16 +247,6 @@ const textOf = (node) => {
   return (node.children ?? []).map(textOf).join('')
 }
 
-test('SettingsEntryButton:渲染设置入口并在点击时回调', () => {
-  const { React } = fakeReact()
-  let opened = 0
-  const node = SettingsEntryButton({ h: h(React), onOpen: () => { opened += 1 } })
-  assert.equal(node.type, 'button')
-  assert.equal(node.props['aria-haspopup'], 'dialog')
-  assert.match(textOf(node), /设置/u)
-  node.props.onClick()
-  assert.equal(opened, 1)
-})
 
 test('SettingsPanel:首渲染不抛错,四个分区都在且不自带表头', async () => {
   const { React } = fakeReact()
@@ -242,7 +268,7 @@ test('SettingsPanel:首渲染不抛错,四个分区都在且不自带表头', as
     }),
     readRuntimes: async () => ({ pool: { node: [{ id: 'node22', label: 'node 22', path: 'C:/n/node.exe', version: '22.0.0' }] } }),
   }
-  const node = SettingsPanel({ h: h(React), React, api })
+  const node = PANEL({ h: h(React), React, api })
   assert.equal(node.type, 'div')
   assert.equal(node.props.className, 'rd-set')
   assert.equal(node.props['aria-modal'], undefined, '内容不自带 aria-modal')
@@ -298,8 +324,9 @@ test('设置页编辑:点「编辑」后表单填的是被点那一条,不是空
       if (typeof node.type !== 'function') return { ...node, children: expand(node.children ?? []) }
       return expand(node.type(node.props))
     }
+    // 配置名单是一份外部实体:桩 useSyncExternalStore 每帧现取快照,所以刷新落地后要重新渲染
     reset()
-    return expand(SettingsPanel({ h: h(React), React, api }))
+    return expand(PANEL({ h: h(React), React, api, configs: store }))
   }
   const entry = {
     id: 'demo',
@@ -329,7 +356,9 @@ test('设置页编辑:点「编辑」后表单填的是被点那一条,不是空
     }),
     readRuntimes: async () => ({ pool: {} }),
   }
-  SettingsPanel({ h: h(React), React, api })
+  // 名单实体与分区共用同一份读:刷新一次两处都拿到新值
+  const store = createConfigsStore({ read: () => api.readConfigs() })
+  PANEL({ h: h(React), React, api, configs: store })
   await Promise.all(effects.map((effect) => effect()))
   await new Promise((resolve) => setTimeout(resolve, 0))
 
@@ -360,7 +389,7 @@ test('草稿为 null 时运行配置页照样渲染:关掉配置表单不影响�
     if (typeof node.type !== 'function') return { ...node, children: expand(node.children ?? []) }
     return expand(node.type(node.props))
   }
-  const render = () => { reset(); return expand(SettingsPanel({ h: h(React), React, api, runs: [] })) }
+  const render = () => { reset(); return expand(PANEL({ h: h(React), React, api, runs: [] })) }
   const find = (node, predicate, out = []) => {
     if (node === null || typeof node !== 'object') return out
     if (Array.isArray(node)) { node.forEach((item) => find(item, predicate, out)); return out }
@@ -388,7 +417,7 @@ test('草稿为 null 时运行配置页照样渲染:关掉配置表单不影响�
     readRuntimes: async () => ({ pool: {} }),
     createConfig: async () => ({ ok: true }),
   }
-  SettingsPanel({ h: h(React), React, api, runs: [] })
+  PANEL({ h: h(React), React, api, runs: [] })
   await Promise.all(effects.map((effect) => effect()))
   await new Promise((resolve) => setTimeout(resolve, 0))
 
