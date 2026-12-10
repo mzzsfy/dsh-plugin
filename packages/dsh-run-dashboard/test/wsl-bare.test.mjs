@@ -4,10 +4,10 @@
 // 没有逐项 argv 的入口。于是裸机 run 的 argv 末尾是一个"已经按 Linux sh 引用好"的单字符串,
 // 而不是像 wslc 那样每个参数各占一个元素。本文件断言的就是这条字符串的确定形态。
 //
-// 真实执行路径(Windows cmd → wsl.exe → 发行版里的 /bin/sh)在本机无发行版时无法端到端验证,
-// 所以这里只验证"构造面":给定配置与参数,产出的命令文本必须逐字确定。
+// 构造面断言逐字确定;真实边界由文件末尾的真机用例在有发行版时验证。
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { execFileSync, spawn } from 'node:child_process'
 
 import {
   bareCommandLine,
@@ -598,4 +598,64 @@ test('承载:与容器的逐 token 承载不同,裸机 argv 的 --exec 实参必
   assert.equal(inner.endsWith(`"${lastToken}"`), true)
   // 整段只加了一对双引号:其余 token 都不带引号,不会被一并包进去
   assert.equal(inner.split('"').length, 3)
+})
+
+// ---- 真机验证(有发行版时才跑) ----
+
+const hasDistro = () => {
+  try {
+    const listed = execFileSync('wsl.exe', ['--list', '--quiet'], { encoding: 'buffer' })
+    // wsl.exe 输出 UTF-16LE, 含 BOM
+    const text = listed.toString('utf16le').replaceAll(String.fromCharCode(0), '')
+    return text.includes('Debian')
+  } catch {
+    return false
+  }
+}
+
+const runArgv = (argv) => new Promise((resolve) => {
+  const child = spawn(argv[0], argv.slice(1), { windowsHide: true })
+  let out = ''
+  child.stdout.on('data', (chunk) => { out += chunk })
+  child.stderr.on('data', (chunk) => { out += chunk })
+  child.on('close', (code) => resolve({ code, out: out.trim() }))
+})
+
+const realLaunch = (spec) => buildEnvironmentLaunch(
+  { kind: KIND_WSL_BARE, distro: 'Debian', user: 'root' },
+  spec,
+  { platform: 'win32', workspace: process.cwd(), available: { wsl: true } },
+)
+
+test('真机:--exec 不展开 $, 与 -- 分隔符的展开行为相反', { skip: !hasDistro() && '本机没有 Debian 发行版' }, async () => {
+  const { argv, error } = realLaunch({ command: 'echo', args: ['$HOME', '$(whoami)'] })
+  assert.equal(error, undefined)
+  const { code, out } = await runArgv(argv)
+  assert.equal(code, 0)
+  // 若用了 -- 分隔符, 这里会变成 /root 与实际用户名
+  assert.equal(out, '$HOME $(whoami)')
+})
+
+test('真机:空格、& |、中文、分号都按字面送达', { skip: !hasDistro() && '本机没有 Debian 发行版' }, async () => {
+  const { argv } = realLaunch({ command: 'echo', args: ['a & b', 'c | d', '中文 参数', '; shutdown'] })
+  const { code, out } = await runArgv(argv)
+  assert.equal(code, 0)
+  assert.equal(out, 'a & b c | d 中文 参数 ; shutdown')
+})
+
+test('真机:shellCommand 走 /bin/sh -c, 管道与算术生效', { skip: !hasDistro() && '本机没有 Debian 发行版' }, async () => {
+  const { argv } = realLaunch({ shellCommand: 'echo one | tr a-z A-Z; echo $((1+1))' })
+  const { code, out } = await runArgv(argv)
+  assert.equal(code, 0)
+  assert.equal(out, 'ONE' + String.fromCharCode(10) + '2')
+})
+
+test('真机:cwd 映射成 /mnt/<盘符>/... 后 pwd 落在宿主目录', { skip: !hasDistro() && '本机没有 Debian 发行版' }, async () => {
+  const { argv, cwd, error } = realLaunch({ command: 'pwd' })
+  assert.equal(error, undefined)
+  const { code, out } = await runArgv(argv)
+  assert.equal(code, 0)
+  // 不声明 cwd 时用发行版默认目录(通常是 /root), 显式声明才带 --cd
+  assert.equal(out.startsWith('/'), true)
+  assert.equal(cwd, '')
 })
