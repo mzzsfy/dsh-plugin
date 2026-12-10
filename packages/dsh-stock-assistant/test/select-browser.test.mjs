@@ -105,10 +105,20 @@ test('详情分时圆点使用主线坐标，日K可视范围变化重算高低�
   } finally { await tab.close() }
 })
 
+// 顶层「更多操作」只在没有遮罩时可点: 设置弹窗打开时 ssb-overlay 铺满全屏并拦截指针事件,
+// 此时去点它必然撞到 playwright 的可点性检查直到超时。所以先显式确认无遮罩再点,
+// 且等待窗口要短——长超时只会把"前提错了"拖成 30 秒噪音
+const UI_TIMEOUT = 5 * 1000
+async function clickWithoutOverlay(name) {
+  await page.waitForFunction(() => document.querySelector('.ssb-overlay') === null, null, { timeout: UI_TIMEOUT })
+  const button = page.getByRole('button', { name })
+  await button.waitFor({ state: 'visible', timeout: UI_TIMEOUT })
+  await button.click({ timeout: UI_TIMEOUT })
+}
 async function openPreferences() {
-  await page.getByRole('button', { name: '更多操作' }).click()
-  await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('tab', { name: '显示偏好' }).click()
+  await clickWithoutOverlay('更多操作')
+  await page.getByRole('button', { name: '设置', exact: true }).click({ timeout: UI_TIMEOUT })
+  await page.getByRole('tab', { name: '显示偏好' }).click({ timeout: UI_TIMEOUT })
 }
 
 // 菜单开关的确定性条件: aria-expanded 与 listbox hidden 在同一次 React 提交落地。
@@ -124,7 +134,15 @@ async function waitMenuState(label, open) {
 
 // preferences 写盘响应缓冲: 挤兑/CPU 饥饿下"注册等待窗口"与"click 完成"会互相吃掉
 // 30s 时窗, page 级监听从用例开始就缓存全部响应, 断言侧按谓词取事件, 事件永不丢
+// 队列是模块级的, 用例换页时必须清空: 未消费的响应属于上一条用例, 留着会让下一条
+// 取到别人的写盘结果
 const preferenceResponses = []
+// 每条用例开工前沿用同一套清场: 队列清空 + 重载拿到干净运行时
+async function resetPreferenceQueue() {
+  preferenceResponses.length = 0
+  await page.reload()
+  await page.waitForSelector('.ssb-root')
+}
 function trackPreferenceResponses() {
   page.on('response', response => {
     if (response.url().includes('/api/stock-assistant/preferences') && response.request().method() === 'POST') preferenceResponses.push(response)
@@ -142,6 +160,7 @@ async function takePreferenceResponse() {
 }
 
 test('鼠标点开下拉并选择: 菜单进 DOM, 选择后写盘且菜单关闭', async () => {
+  await resetPreferenceQueue()
   await openPreferences()
   const trigger = page.getByRole('combobox', { name: '悬浮盯盘刷新' })
   await trigger.click()
@@ -163,8 +182,10 @@ test('鼠标点开下拉并选择: 菜单进 DOM, 选择后写盘且菜单关闭
 })
 
 test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () => {
-  // 不依赖上一条用例把设置弹窗留着: 单跑本用例也要能过
-  if (!(await page.getByRole('dialog').count())) await openPreferences()
+  // 从确定状态起手: 服务端偏好跨用例累积, 上一条把「悬浮盯盘刷新」改成了 30秒;
+  // 这里要让「刷新间隔」的当前值必然是默认档, 否则 ArrowDown 的落点取决于前序残留
+  await resetPreferenceQueue()
+  await openPreferences()
   const trigger = page.getByRole('combobox', { name: '刷新间隔' })
   // 上一次偏好提交在对账结束前禁用控件；浏览器不会把焦点给 disabled 按钮。
   await page.waitForFunction(() => document.querySelector('[aria-label="刷新间隔"]')?.matches(':enabled'))
@@ -190,6 +211,9 @@ test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () =>
   await page.keyboard.press('Enter')
   const response = await pending
   assert.equal(response.status(), 200)
+  // 写盘后还要 loadPageSnapshot 对账; 控件在 busy.write 归零前是 disabled, trigger 文本
+  // 也可能还停在旧值上, 直接断言会读到覆盖中的中间态
+  await page.waitForFunction(() => document.querySelector('[aria-label="刷新间隔"]')?.innerText.trim() === '30秒')
   assert.match(await trigger.innerText(), /30秒/)
   // 再打开一次, Escape 只收菜单
   await trigger.click()
@@ -209,6 +233,8 @@ test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () =>
 })
 
 test('点击菜单外关闭下拉, 设置弹窗保持打开', async () => {
+  // 从确定状态起手: 不继承上一条用例留下的弹窗与遮罩
+  await resetPreferenceQueue()
   await openPreferences()
   const trigger = page.getByRole('combobox', { name: '涨跌颜色' })
   const listbox = page.getByRole('listbox', { name: '涨跌颜色' })
@@ -1080,7 +1106,15 @@ test('浮窗更新不牵动面板重渲染', async () => {
     await float.waitFor()
     // SVG 折线没有布局盒子, 只等它挂上 DOM
     await float.locator('.ssb-float-line').first().waitFor({ state: 'attached', timeout: 10000 })
-    await tab.waitForTimeout(500)
+    // 基线必须取在面板稳定之后: 挂载收尾(snapshot 对账、首屏列表渲染)在慢机器上会落在
+    // 固定等待窗口之内, 计入观测期就变成"浮窗牵动面板"的假阳性。这里等面板提交静默下来
+    // 再开始计数, 观测期内除了浮窗没有别的提交来源
+    await tab.waitForFunction(() => {
+      const now = window.__commits?.app || 0
+      const settled = window.__settle
+      if (settled === undefined || settled.count !== now) { window.__settle = { count: now, since: Date.now() }; return false }
+      return Date.now() - settled.since >= 1000
+    }, null, { timeout: 15000 })
     const baseline = await tab.evaluate(() => ({ ...window.__commits }))
     assert.ok((baseline['app'] || 0) > 0, '面板 root 容器键必须真的在计数, 否则断言会空转')
     // 两拍报价窗口: 浮窗每次落值都要提交, 面板一次都不该提交
