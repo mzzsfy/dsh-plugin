@@ -204,17 +204,19 @@ function validateBeforeRun(tasks, path, errors) {
 
 // 运行环境字段白名单:未列出的字段整条拒绝,避免"写了但没人读"的配置。
 // 容器字段与 wsl-bare 字段合在一张表里,各自的分支再按 kind 收紧:
-// image/workdir/volumes/ports/memory/host/removeOnStop 属于容器;distro/user/cwd 只属于 wsl-bare
+// image/workdir/volumes/ports/memory/host/removeOnStop/name 属于容器;distro/user/cwd 只属于 wsl-bare
 const ENVIRONMENT_KEYS = Object.freeze([
-  'kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host', 'removeOnStop', 'distro', 'user', 'cwd',
+  'kind', 'image', 'workdir', 'volumes', 'ports', 'memory', 'env', 'host', 'removeOnStop', 'name', 'distro', 'user', 'cwd',
 ])
 // local 与 wsl-bare 都不消费容器字段:wsl-bare 用发行版里已装的工具链,没有镜像、挂载、内存与端口概念
-const CONTAINER_ONLY_KEYS = Object.freeze(['image', 'workdir', 'volumes', 'ports', 'memory', 'host', 'removeOnStop'])
+const CONTAINER_ONLY_KEYS = Object.freeze(['image', 'workdir', 'volumes', 'ports', 'memory', 'host', 'removeOnStop', 'name'])
 // wsl-bare 专属字段(容器环境与本地环境里写了没人读)
 const BARE_ONLY_KEYS = Object.freeze(['distro', 'user', 'cwd'])
 // 容器路径必须是绝对路径;挂载目标与工作目录都在容器内,不是宿主路径
 const CONTAINER_ABSOLUTE = /^\/[^/]/u
-const DOCKER_HOST = /^(ssh|tcp|unix|npipe|http|https):\/\/?/u
+// 远端 docker 的主机地址只认 ssh 语义:本机的 docker CLI 不是运行前提,见 environment.mjs 的 parseSshHost
+const SSH_HOST_ADDRESS = /^(ssh:\/\/)?([A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*(:\d{1,5})?$/u
+const CONTAINER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u
 const WSL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
 const WSL_USER = /^[A-Za-z_][A-Za-z0-9._-]*\$?$/u
 
@@ -279,11 +281,17 @@ function validateEnvironment(environment, path, errors) {
       && Object.entries(environment.env).every(([key, value]) => isEnvName(key) && typeof value === 'string')
     if (!valid) errors.push({ path: `${path}.env`, code: 'config/type', message: 'environment.env 必须是字符串键值对' })
   }
+  // 容器名是停止时清容的唯一凭据:不受约束的名字会把 `docker rm -f` 指向别人的容器。
+  // 空串按"没声明"处理:归一后的容器环境恒带 name 字段(缺省空串),落盘再读回来不能因此不合法
+  if (environment.name !== undefined && environment.name !== ''
+    && !(typeof environment.name === 'string' && CONTAINER_NAME.test(environment.name))) {
+    errors.push({ path: `${path}.name`, code: 'config/type', message: 'name 必须是 1-64 位字母数字或 _ . -(以字母数字开头), 缺省按实例 id 生成' })
+  }
   // 只有远程环境消费 host;挂载源是远程主机上的路径,与宿主路径没有换算关系。
   // 空串按"没声明"处理:归一后的容器环境恒带 host 字段(缺省空串),落盘再读回来不能因此不合法
   if (environment.kind === KIND_DOCKER_REMOTE) {
-    if (!(typeof environment.host === 'string' && DOCKER_HOST.test(environment.host))) {
-      errors.push({ path: `${path}.host`, code: 'config/environment-host', message: 'docker-remote 必须声明 host(ssh:// / tcp:// 等 docker 主机地址)' })
+    if (!(typeof environment.host === 'string' && SSH_HOST_ADDRESS.test(environment.host))) {
+      errors.push({ path: `${path}.host`, code: 'config/environment-host', message: 'docker-remote 必须声明 ssh 主机地址(ssh://user@server 或 user@server[:端口]): 命令经 ssh 在远端执行 docker' })
     }
   } else if (environment.host !== undefined && environment.host !== '') {
     errors.push({ path: `${path}.host`, code: 'config/environment-host', message: `kind=${environment.kind} 不消费 host, 只有 docker-remote 需要` })

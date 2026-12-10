@@ -5,9 +5,15 @@
 //   wslc          本机 WSL 容器(docker CLI 兼容),镜像与容器都在 WSL 会话里;
 //   wsl-bare      WSL 发行版裸机 run:直接 `wsl.exe -d <发行版> --exec <命令>`,用发行版里已装好的工具链。
 //                 **不是容器**:没有镜像、没有挂载、没有内存与端口,宿主文件经 `/mnt/<盘符>` 天然可见;
-//   docker-local  本机 docker CLI 引擎;
-//   docker-remote 远程 docker 引擎,只经 `-H <host>` 连过去——**不上远程机器直接跑命令**,
-//                 因此所有挂载与工作目录都是远程主机上的路径,不做任何本机路径换算。
+//   docker-local  本机 docker CLI 引擎;**不接受 host**,命令只在本机跑;
+//   docker-remote 远端 docker 引擎,命令形态是 `<ssh> [-p 端口] <主机> [--] <docker> run ...`,即
+//                 **远端执行 docker**,不要求本机装 docker CLI。挂载与工作目录都是远端主机上的路径,不做本机路径换算。
+//
+// 为什么 docker-remote 不走 `docker -H ssh://user@server`:那条路要求本机有 docker CLI 作客户端,
+// 而本机(Windows)往往只装了 WSL 的容器工具、没有 docker CLI,配置在启动期就被 `docker 不存在` 拒掉。
+// 远端执行形态把这些客户端软件要求全部消掉:ssh 是 OpenSSH 自带的,容器照旧在远端跑,日志经 ssh 的 stdout 流回。
+// 代价是停止语义不同:杀宿主侧 ssh 进程**不会**停掉远端容器(docker run 是无 tty 的子进程,不共享 ssh 的会话信号),
+// 所以默认 removeOnStop 必须由调用方在停止时显式清容器,见 stopRemoveArgv。
 //
 // 安全边界(容器命令的唯一形态):
 //   `<bin> run ... <image> <command> <arg>...`
@@ -15,6 +21,8 @@
 //   不拼进任何 shell 字符串:分号、$()、反引号都没有第二层解析的机会。
 //   代价是整串命令(shellCommand)需要一层 sh 入口:
 //   `/bin/sh -c `exec "$@"` _ <命令>`——命令整体只占一个位置参数,sh 只负责把它当脚本正文执行。
+//   docker-remote 多一层承载:ssh 在远端执行时把 argv 交给远端用户的登录 shell 再解析一遍,
+//   于是容器 argv 要先按远端 sh 规则逐项引用(见 remoteCommandLine),远端 shell 还原出与这里逐字相同的 argv。
 //
 // 裸机 run 的安全边界不同,原因在 wsl.exe 自己的接口上:
 //   `--exec, -e <CommandLine>` 接收的是**一整条命令行字符串**(单数),不存在逐项 argv 的入口。
@@ -44,12 +52,15 @@ export const SHELL_ENTRY = Object.freeze(['/bin/sh', '-c', 'exec "$@"', '_'])
 export const WSLC_BIN = 'wslc'
 export const WSL_BIN = 'wsl'
 export const DOCKER_BIN = 'docker'
+export const SSH_BIN = 'ssh'
+// ssh 自己的日志走 stderr,不并进容器的 stdout:容器输出是"容器在说话",ssh 的诊断是"承载层在说话"
+export const SSH_LOG_LEVEL = 'ERROR'
 // 未装容器运行时的提示:必须指向"该装什么",不能回落本机跑
 export const RUNTIME_HINT = Object.freeze({
   [KIND_WSLC]: '未找到 wslc 命令: 请安装 WSL(含 wslc, 见 dev-container skill), 运行 `wslc --version` 自检',
   [KIND_WSL_BARE]: '未找到 wsl.exe 命令: 裸机 run 需要 WSL, 请运行 `wsl --install` 安装 WSL 与发行版, 再用 `wsl -l -v` 自检',
   [KIND_DOCKER_LOCAL]: '未找到 docker 命令: 请安装 Docker CLI 或 Docker Engine, 运行 `docker --version` 自检',
-  [KIND_DOCKER_REMOTE]: '未找到 docker 命令: 远程 docker 环境需要本机 docker CLI 作客户端, 运行 `docker --version` 自检',
+  [KIND_DOCKER_REMOTE]: '未找到 ssh 命令: 远程 docker 环境经 ssh 在远端执行 docker, 请确认 OpenSSH 客户端已安装且该主机已配好免密登录, 运行 `ssh <主机> docker --version` 自检',
 })
 
 // wsl-bare 不消费的容器字段:出现即配置错误,而不是静默忽略
@@ -86,7 +97,7 @@ export function normalizeEnvironment(raw, context = {}) {
     }
   }
   if (!isContainerKind(kind)) return { kind }
-  return {
+  const normalized = {
     ...raw,
     kind,
     image: typeof raw.image === 'string' ? raw.image : '',
@@ -96,8 +107,13 @@ export function normalizeEnvironment(raw, context = {}) {
     memory: isNonEmptyString(raw.memory) ? raw.memory : DEFAULT_CONTAINER_MEMORY,
     env: envOf(raw.env),
     host: isNonEmptyString(raw.host) ? raw.host : '',
+    // 容器名缺省由调用方按容器 id 补(containerNameFor):没有名字就清不掉自己起的容器
+    name: isNonEmptyString(raw.name) ? raw.name.trim() : '',
     removeOnStop: raw.removeOnStop !== false,
   }
+  // wslc 与本机 docker 既不消费 host:它们不读 DOCKER_HOST,写了只会让人以为命令跑到了远端
+  if (kind !== KIND_DOCKER_REMOTE) delete normalized.host
+  return normalized
 }
 
 // 宿主侧的绝对路径:Windows 认盘符与 UNC,posix 认分隔符开头
@@ -287,23 +303,190 @@ const WINDOWS_CMD_META = /[\s"%^&|<>()!]/u
 // 承载变量名:只用字母数字下划线,避免 % 变量引用本身的歧义
 export const CMDLINE_VAR = 'RD_CARRIER'
 
+// ---- docker-remote 的主机地址 ----
+
+// ssh 的主机段:主机名或 IPv4。拒绝 `-` 开头(会被当成 ssh 选项)、拒绝 `/` 与 `\`
+// (隧道语法要么是 `ssh://user@server` 的认定,要么是同一条 argv 里的另一个元素,都不是地址的一部分)
+export const SSH_HOST = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/u
+export const SSH_USER = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/u
+export const REMOTE_PORT_MAX = 65535
+
+/**
+ * 主机地址归一:`ssh://user@server`、`ssh://user@server:2222`、`ssh://server` 与裸 `server` 都接受。
+ *
+ * 只认 ssh 语义。tcp:// 之类的地址没有本地客户端可以承载,留着只会让人以为能用——
+ * 这类地址在构造命令时以 `environment/host` 拒绝并说明改用 ssh。
+ * @returns `{ ok: true, user, host, port }` 或 `{ ok: false, code, message }`
+ */
+export function parseSshHost(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return { ok: false, code: 'environment/host', message: '远程 docker 环境必须声明 host(ssh://user@server 或 server)' }
+  const body = text.startsWith('ssh://') ? text.slice('ssh://'.length) : (text.includes('://') ? null : text)
+  if (body === null) {
+    return {
+      ok: false,
+      code: 'environment/host',
+      message: `远程 docker 环境只支持 ssh 地址(ssh://user@server 或 server), 无法承载 ${JSON.stringify(text)}: 本机的 docker CLI 不是运行前提`,
+    }
+  }
+  if (body.includes('/') || body.endsWith(':')) {
+    return { ok: false, code: 'environment/host', message: `远程 docker 环境的 host 不接受路径或空端口: ${JSON.stringify(text)}` }
+  }
+  const at = body.lastIndexOf('@')
+  const user = at >= 0 ? body.slice(0, at) : ''
+  const rest = at >= 0 ? body.slice(at + 1) : body
+  // IPv6 字面量没有实现:裸冒号会被 ssh 当成端口段而误切,宁可拒绝也不要切错
+  const parts = rest.split(':')
+  const host = parts[0] ?? ''
+  const portText = parts.length > 1 ? parts[1] : ''
+  if (at >= 0 && !SSH_USER.test(user)) {
+    return { ok: false, code: 'environment/host', message: `远程 docker 环境的用户名不合法: ${JSON.stringify(text)}` }
+  }
+  if (!SSH_HOST.test(host)) {
+    return { ok: false, code: 'environment/host', message: `远程 docker 环境的主机名不合法(不接受 IPv6 字面量与以 - 开头的值): ${JSON.stringify(text)}` }
+  }
+  if (parts.length > 2) {
+    return { ok: false, code: 'environment/host', message: `远程 docker 环境的主机段格式不认识: ${JSON.stringify(text)}` }
+  }
+  if (parts.length === 2) {
+    if (!/^\d+$/u.test(portText) || Number(portText) < 1 || Number(portText) > REMOTE_PORT_MAX) {
+      return { ok: false, code: 'environment/host', message: `远程 docker 环境的端口必须是 1-${REMOTE_PORT_MAX}: ${JSON.stringify(text)}` }
+    }
+  }
+  return { ok: true, user, host, port: parts.length === 2 ? Number(portText) : null }
+}
+
+/**
+ * docker-remote 容器命令的前缀:`<ssh> -o BatchMode=yes -o LogLevel=ERROR [-p 端口] <user@host> --`。
+ *
+ * BatchMode 是硬要求:容器命令从不该等密码提示,等密码的 PTY 会让停止阶梯空转到超时。
+ * `--` 之后的 `docker` 是远端命令名的开头,于是形如 `-l` 的主机名不会被 ssh 当成选项。
+ * @returns `{ ok: true, argv: string[] }` 或 `{ ok: false, code, message }`
+ */
+export function sshPrefix(rawHost) {
+  const parsed = parseSshHost(rawHost)
+  if (parsed.ok !== true) return parsed
+  const destination = parsed.user === '' ? parsed.host : `${parsed.user}@${parsed.host}`
+  return {
+    ok: true,
+    argv: [SSH_BIN, '-o', 'BatchMode=yes', '-o', `LogLevel=${SSH_LOG_LEVEL}`, ...(parsed.port === null ? [] : ['-p', String(parsed.port)]), destination, '--'],
+  }
+}
+
+/**
+ * 远端 shell 引用的白名单:与 BARE_SAFE_TOKEN 同一套判据,两条路径都在"再经一层 sh 还原 argv"的场景里。
+ * 定义在 BARE_SAFE_TOKEN 之后(常量初始化顺序),引用方是 quoteForRemoteSh。
+ */
+export const REMOTE_SAFE_TOKEN = BARE_SAFE_TOKEN
+
+// 远端 shell 的单 token 引用:白名单之外一律单引号包裹,内部单引号写成 '\''
+export function quoteForRemoteSh(token) {
+  const text = String(token)
+  if (REMOTE_SAFE_TOKEN.test(text)) return text
+  return `'${text.replace(/'/gu, `'\\''`)}'`
+}
+
+/**
+ * 远端命令行:ssh 把 `--` 之后的词交给远端用户的登录 shell,**由 shell 再解析一次**。
+ * 所以 `<docker> run ...` 的每一项都要先按远端 sh 规则引用,sh 还原出与这里逐字相同的 argv——
+ * 这也正是容器命令里的分号、$()、& 在远端 shell 里不得生效的理由:它们已经在单引号里。
+ */
+export function remoteCommandLine(argv) {
+  return argv.map(quoteForRemoteSh).join(' ')
+}
+
+/**
+ * 停止一个容器:`<ssh ...> -- docker rm -f <name>`。
+ *
+ * docker-remote 必须显式清容器:宿主侧的 ssh 进程被杀之后,远端那个 docker run 是被 ssh 丢弃的子进程,
+ * 并不共享会话信号,容器**会继续跑**。`docker run --rm` 只在 docker run 自己正常退出时才清理。
+ * @returns `{ ok: true, argv }` 或 `{ ok: false, code, message }`
+ */
+export function stopRemoveArgv(environment) {
+  const normalized = normalizeEnvironment(environment)
+  if (normalized.kind !== KIND_DOCKER_REMOTE) {
+    return { ok: false, code: 'environment/kind', message: `stopRemoveArgv 只服务 docker-remote, 当前是 ${normalized.kind}` }
+  }
+  const prefix = sshPrefix(normalized.host)
+  if (prefix.ok !== true) return prefix
+  // 归一不 trim 名字:清理命中的必须与启动时 `--name` 里的那串完全一致
+  const name = typeof environment?.name === 'string' ? environment.name : ''
+  if (!CONTAINER_NAME.test(name)) {
+    return { ok: false, code: 'environment/name', message: `docker-remote 停止时必须给出合法的容器名(name): ${JSON.stringify(name)}` }
+  }
+  return { ok: true, argv: [...prefix.argv, DOCKER_BIN, 'rm', '-f', name] }
+}
+
+// 远端(远端主机)绝对路径:只认 `/` 开头且不是 UNC(`//server/share` 没有自然的远端含义)
+const isRemoteAbsolute = (path) => typeof path === 'string' && path.startsWith('/') && !UNC_PATH.test(path)
+
+/**
+ * 远端容器清容 argv 的形态判定。
+ * @returns 该 kind 是否走"ssh 远端执行"通道
+ */
+export const isRemoteDockerKind = (kind) => kind === KIND_DOCKER_REMOTE
+
+/**
+ * stopRemoveArgv 的合法目标:名字必须与启动时 `--name` 里那串完全一致,不做空白归一。
+ * 理由:名字会进 `docker rm -f <name>`,带空白或分号的名字在远端 shell 里会变成两个参数或两条命令。
+ */
+export const isContainerName = (name) => typeof name === 'string' && CONTAINER_NAME.test(name)
+
+// ---- 容器退出后的自清理 ----
+//
+// 清容器只按容器自己的 name 做(强约束见 CONTAINER_NAME),不扫前缀、不碰别人的容器:
+// 远端主机是共享的真实机器,按前缀批量删除是不可接受的副作用。
+// 停止语义:宿主侧的进程被杀时(docker run 被中断、ssh 被丢弃)两条命令都来不及收尾,
+// 所以 docker-remote 的停止必须显式调 stopRemoveArgv,见该函数。
+export const CONTAINER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/u
+// 前缀:自建容器的命名空间,只用于人眼区分与默认名,不做任何批量删除
+export const CONTAINER_NAME_PREFIX = 'rd-'
+const NAME_TOKEN = /[^A-Za-z0-9_.-]/gu
+
+/**
+ * 自建容器的默认名:调用方没给 name 时由容器 id 与镜像生成,保证同一容器多次重启仍然只清自己。
+ * 形如 `rd-<容器 id>-<镜像主段>`,超过 docker 的 64 字符上限时截断。
+ */
+export function containerNameFor(containerId, image) {
+  const id = String(containerId ?? '').replace(NAME_TOKEN, '-').replace(/^-+/u, '')
+  // 镜像名只取最后一个 / 之后的段,再去掉 tag:registry.local:5000/team/app:1.0 的主段是 app
+  const lastSegment = String(image ?? '').split('@')[0].split('/').pop() ?? ''
+  const imagePart = lastSegment.split(':')[0]
+  const base = `${CONTAINER_NAME_PREFIX}${id === '' ? 'run' : id}-${imagePart}`.replace(NAME_TOKEN, '-')
+  return CONTAINER_NAME.test(base) ? base : base.slice(0, 64).replace(/-+$/u, '')
+}
+
 // ---- 环境 → 启动描述 ----
 
 const volumeFlag = (volume) => `${volume.host}:${volume.container}${volume.readonly === true ? ':ro' : ''}`
 
-// 内层命令行的单 token 引用:一轮实测后的结论 —— cmd 对 `set "X=..."` 右端值不做二次解析,
-// 加 ^ 只会在变量值里留下多余的 ^(inner cmd 把它当普通字符发给子进程)。所以:
-//   需要引用的 token 直接写成 "..."(内层按 MSVCRT 规则解析,含空格即一个参数),
-//   引号本身写成 ""(同样的 MSVCRT 规则),& | < > ( ) 在引号内不再有语法意义。
-// 批处理会把 % 当变量引用起始符,裸 token 里的 % 必须先写成 %%;引号内的 % 同样会被展开,
-// 所以转义对两种形态都要做(实测 `100%` 原样进 .bat 会吞掉后续字符)。
+// 单 token 引用:白名单之外一律写成 "..."(内层按 MSVCRT 规则解析,含空格即一个参数),
+// 引号本身写成 ""(同样的 MSVCRT 规则)。批处理把 % 当变量引用起始符,
+// 裸 token 里的 % 必须先写成 %%;引号内的 % 同样会被展开,所以转义对两种形态都要做
+// (实测 `100%` 原样进 .bat 会吞掉后续字符)。
 const SIMPLE_TOKEN = /^[A-Za-z0-9_./:=+@^,-]+$/u
+// cmd 语法的元字符:空白靠引用、其余靠 ^ 逐字符转义,引号内原样保留
+const CMD_META = /([()%!^"<>&|])/gu
+// MSVCRT 的引号规则:末尾反斜杠交付时必须是偶数个,否则会吞掉收尾引号
+//
+// 为什么不能用 ^ 转义引号内字符(实测结论,两次):批处理文件里一条含双引号的行,cmd 先按 ^ 去转义、
+// 再按引号切段,于是 `"echo 'a ^& b'"` 交付给子进程的正文是 `a ^& b` —— ^ 留在了参数里。
+// 所以引号内只能靠 MSVCRT 规则交付原字符,不加任何 ^。
+const escapeForCmd = (text) => text
+  .replace(/(\\*)"/gu, '$1$1\\"')
+  .replace(/(\\+)$/u, '$1$1')
 const windowsToken = (token) => {
   // 先按批处理规则转义 %,再做引用判定:写成 %% 之后 token 的可见形态才正确
   const escaped = token.replaceAll(PERCENT, PERCENT + PERCENT)
   if (SIMPLE_TOKEN.test(escaped)) return escaped
-  return `${QUOTE}${escaped.replaceAll(QUOTE, DOUBLE_QUOTE)}${QUOTE}`
+  return `${QUOTE}${escapeForCmd(escaped)}${QUOTE}`
 }
+// 批处理正文里裸露(不在任何引号内)的元字符:外层按"引号开关"扫描,引号内交给 MSVCRT
+const BARE_CMD_META = /([&|<>()])/gu
+const caretEscapeOutsideQuotes = (line) => line.split('"').map((segment, index) => (
+  // 奇数段在引号内:原样;偶数段在引号外:& | < > ( ) 逐字符加 ^
+  index % 2 === 1 ? segment : segment.replace(BARE_CMD_META, (character) => `${CARET}${character}`)
+)).join('"')
 
 const PERCENT = String.fromCharCode(37)
 // --exec 之后的那一条命令行:整段包一层双引号,百分号与外层引号按 cmd 规则转义
@@ -322,14 +505,16 @@ const DOUBLE_QUOTE = QUOTE + QUOTE
  *
  * @param environment - 运行环境声明(裸配置或已归一的都接受,内部会再归一)
  * @param spec        - `{ command, args[] }` 或 `{ shellCommand }`(已展开变量)
- * @param options     - `{ platform, workspace, env, available }`
- *   available: `{ wslc: boolean, docker: boolean }`,缺省视为已安装。
+ * @param options     - `{ platform, workspace, env, available, containerId }`
+ *   available: `{ wslc: boolean, docker: boolean, ssh: boolean }`,缺省视为已安装。
+ *   containerId: 容器 id,用于生成缺省容器名(没有名字就清不掉自己起的容器)。
  * @returns 本地环境 `{ kind: 'local', argv }`;
- *   容器环境 `{ kind, argv, windows?, container, memory }` —— argv 是容器命令的完整 argv,
- *   windows 存在时表示宿主侧要经两层 cmd 载体执行(见 runner.mjs)
+ *   容器环境 `{ kind, argv, consoleLine, image, name, memory, container, remote }` —— argv 是宿主侧完整 argv,
+ *   非本地宿主(Windows)要经 .bat 载体执行(见 runner.mjs);remote 存在时表示远端执行形态,argv 形如
+ *   `<ssh ...> -- <docker run ...>`,remote 里另带拆解好的远端命令形态
  * @returns 或 `{ error }`
  */
-export function buildEnvironmentLaunch(environment, spec, { platform = process.platform, workspace, env = {}, available = {} } = {}) {
+export function buildEnvironmentLaunch(environment, spec, { platform = process.platform, workspace, env = {}, available = {}, containerId = '' } = {}) {
   const normalized = normalizeEnvironment(environment, { workspace })
   if (normalized.kind === KIND_WSL_BARE) {
     return buildWslBareLaunch(normalized, environment, spec, { platform, workspace, env, available })
@@ -337,58 +522,112 @@ export function buildEnvironmentLaunch(environment, spec, { platform = process.p
   if (!isContainerKind(normalized.kind)) {
     return { kind: KIND_LOCAL, argv: [spec?.command ?? '', ...(Array.isArray(spec?.args) ? spec.args : [])] }
   }
-  const bin = normalized.kind === KIND_WSLC ? WSLC_BIN : DOCKER_BIN
-  const toolPresent = normalized.kind === KIND_WSLC ? available.wslc !== false : available.docker !== false
-  if (!toolPresent) return { error: { code: 'runtime/unavailable', message: RUNTIME_HINT[normalized.kind] } }
   if (!isNonEmptyString(normalized.image)) {
     return { error: { code: 'environment/image', message: `${normalized.kind} 环境必须声明 image` } }
   }
+  // 容器名是清理的唯一凭据,必须在构造期定下来并受严格规则约束。
+  // 声明名不做 trim:名字会进 `--name` 与随后的 `docker rm -f`,归一会让停止时清错目标或清不到
+  const name = typeof environment?.name === 'string' && environment.name !== ''
+    ? environment.name
+    : containerNameFor(containerId, normalized.image)
+  if (!CONTAINER_NAME.test(name)) {
+    return { error: { code: 'environment/name', message: `容器名必须匹配 ${CONTAINER_NAME.source}(1-64 位字母数字或 _ . -): ${JSON.stringify(name)}` } }
+  }
+  // 远端执行形态不需要本机 docker CLI,只需要 ssh;本机形态才探 docker
+  const remotePrefix = normalized.kind === KIND_DOCKER_REMOTE ? sshPrefix(normalized.host) : null
+  if (remotePrefix !== null && remotePrefix.ok !== true) return { error: { code: remotePrefix.code, message: remotePrefix.message } }
+  const toolPresent = normalized.kind === KIND_WSLC
+    ? available.wslc !== false
+    : (normalized.kind === KIND_DOCKER_REMOTE ? available.ssh !== false : available.docker !== false)
+  if (!toolPresent) return { error: { code: 'runtime/unavailable', message: RUNTIME_HINT[normalized.kind] } }
   // 没声明 volumes 时把工作区挂到 workdir:否则容器里的 /src 是空的, 任何人都跑不起来,
   // 而错误会在容器启动后才以"文件不存在"的形式出现, 与配置无关更像环境坏了。
-  // 远程 docker 不补默认值——那里的 host 侧路径是远程主机的, 本机工作区挂不进去。
-  const declared = normalized.volumes.length > 0 || normalized.kind === KIND_DOCKER_REMOTE
+  // 远端 docker 不补默认值——那里的 host 侧路径是远端主机的, 本机工作区挂不进去。
+  const remotePaths = normalized.kind === KIND_DOCKER_REMOTE
+  const declared = normalized.volumes.length > 0 || remotePaths
     ? normalized.volumes
     : [{ host: workspace, container: normalized.workdir }]
-  const volumes = declared.map((volume) => ({ ...volume, host: resolveVolumeHost(volume?.host, { platform, workspace }) }))
+  // 远端形态的挂载源是远端机器上的路径,按本机(Windows)规则 resolve 只会把它改写成 C:\... ,
+  // 于是本来合法的 /srv/app 变成一条本机路径。远端路径只做"相对路径按 workspace 拼接"这一件事。
+  // 本机盘符路径(C:/...)不是远端的相对路径:原样留着,交给后面的远端绝对路径判定去拒,
+  // 否则它会被拼到 workspace 后面,变成一条看起来合法、实际不存在的路径。
+  const volumes = declared.map((volume) => {
+    if (!remotePaths) return { ...volume, host: resolveVolumeHost(volume?.host, { platform, workspace }) }
+    const raw = volume?.host
+    if (!isNonEmptyString(raw)) return { ...volume, host: null }
+    if (raw.startsWith('/') || DRIVE_PATH.test(raw)) return { ...volume, host: raw }
+    return { ...volume, host: isNonEmptyString(workspace) ? `${workspace.replace(/\/+$/u, '')}/${raw}` : raw }
+  })
   if (volumes.some((volume) => volume.host === null || !isNonEmptyString(volume.container))) {
     return { error: { code: 'environment/volume', message: 'volumes 每项都需要 host 与 container, host 无法解析成绝对路径时不构造命令' } }
   }
-  // 挂载源只认宿主机绝对路径:相对路径依赖进程启动目录,换个入口就会漂
-  const relative = volumes.find((volume) => !isHostAbsolute(volume.host, platform))
+  // 挂载源只认宿主机绝对路径:相对路径依赖进程启动目录,换个入口就会漂。
+  // 远端形态的"宿主机"是远端机器(一律 posix):这里不用 isHostAbsolute 的 posix 分支判,
+  // 因为 posix 分支把 C:/Users/me 也算绝对路径,而它在远端根本不存在。远端只认 `/` 开头且不是 UNC。
+  const relative = remotePaths
+    ? volumes.find((volume) => !isRemoteAbsolute(volume.host))
+    : volumes.find((volume) => !isHostAbsolute(volume.host, platform))
   if (relative !== undefined) {
-    return { error: { code: 'environment/volume', message: `volumes 的 host 必须是绝对路径: ${JSON.stringify(relative.host)}` } }
+    return {
+      error: {
+        code: 'environment/volume',
+        message: remotePaths
+          ? `docker-remote 的挂载源是远端主机上的路径, 必须是远端绝对路径(如 /srv/app): ${JSON.stringify(relative.host)}`
+          : `volumes 的 host 必须是绝对路径: ${JSON.stringify(relative.host)}`,
+      },
+    }
   }
-  const host = normalized.kind === KIND_DOCKER_REMOTE ? normalized.host : ''
-  if (normalized.kind === KIND_DOCKER_REMOTE && host === '') {
-    return { error: { code: 'environment/host', message: '远程 docker 环境必须声明 host(ssh://user@server 或 tcp://address:port)' } }
-  }
-  const tokens = [bin, 'run']
-  if (host !== '') tokens.push('-H', host)
-  // --rm 由 removeOnStop 决定:退出即清理,与"终止 PTY 即停容器"的前台模型配套
-  if (normalized.removeOnStop === true) tokens.push('--rm')
-  // 容器内存必须显式给:不写就吃满宿主机,wslc 会告警并退回无限制
-  tokens.push('--memory', normalized.memory)
-  for (const volume of volumes) tokens.push('-v', volumeFlag(volume))
+  // 端口必须在拼命令之前校验:停在 run 中途的半条命令不是可执行的东西
   for (const port of normalized.ports) {
     if (!Number.isInteger(port?.host) || !Number.isInteger(port?.container)) {
       return { error: { code: 'environment/ports', message: 'ports 每项都需要整数 host 与 container' } }
     }
-    tokens.push('-p', `${port.host}:${port.container}`)
   }
+  const tokens = [remotePaths ? DOCKER_BIN : (normalized.kind === KIND_WSLC ? WSLC_BIN : DOCKER_BIN), 'run']
+  // --rm 由 removeOnStop 决定:容器正常退出即清理。异常退出(中断、宿主侧进程被杀)由尾部 trap 兜底
+  if (normalized.removeOnStop === true) tokens.push('--rm')
+  // 容器内存必须显式给:不写就吃满宿主机,wslc 会告警并退回无限制
+  tokens.push('--memory', normalized.memory, '--name', name)
+  for (const volume of volumes) tokens.push('-v', volumeFlag(volume))
+  for (const port of normalized.ports) tokens.push('-p', `${port.host}:${port.container}`)
   // 配置级 env 先入、环境级 env 覆盖:同键时容器声明更接近"容器该看到的样子"
   for (const [key, value] of Object.entries({ ...env, ...normalized.env })) tokens.push('-e', `${key}=${String(value)}`)
   tokens.push('-w', normalized.workdir, normalized.image)
+  // 退出清容只对远端形态有意义:它由远端 shell 执行,与那条远端命令同处一台机器。
+  // 尾部清容必须留在远端命令里而不是只靠宿主回调:宿主的 PTY 句柄在重启或会话丢弃时可能根本不结算,
+  // 挂在句柄结算上的清理就永远不执行,容器成孤儿。这一段不依赖宿主进程活着。
+  //
+  // 但清容不能让远端交回容器的退出码变成清容命令的退出码:先把码存进 rc,清完再 exit $rc。
+  // 实测(`; docker rm -f` 直接拼接)镜像不存在时退出码在 0 与 1 之间摇摆,实例状态机的 failed/stopped 判据会跟着错。
   const command = containerCommandOf(spec)
-  const argv = [...tokens, ...containerTail(command)]
+  const inner = [...tokens, ...containerTail(command)]
+  const removeCommand = `${DOCKER_BIN} rm -f ${quoteForRemoteSh(name)} >/dev/null 2>&1`
+  const argv = remotePaths
+    ? [...remotePrefix.argv, `${remoteCommandLine(inner)}; rc=$?; ${removeCommand}; exit $rc`]
+    : inner
+  const lineOf = (list) => list.map((token) => (/\s/u.test(token) ? JSON.stringify(token) : token)).join(' ')
   return {
     kind: normalized.kind,
-    bin,
+    bin: argv[0],
     argv,
-    host,
+    consoleLine: lineOf(argv),
+    image: normalized.image,
+    name,
     memory: normalized.memory,
-    // Windows 的承载形态(变量 + .bat 正文)由 buildWindowsCarrier 展开,启动面按平台取用
+    // Windows 的承载形态(直接命令行写进 .bat 正文)由 buildWindowsCarrier 展开,启动面按平台取用
     container: command,
-    consoleLine: argv.map((token) => (/\s/u.test(token) ? JSON.stringify(token) : token)).join(' '),
+    ...(remotePaths
+      ? {
+        remote: {
+          host: normalized.host,
+          prefix: [...remotePrefix.argv],
+          argv: inner,
+          commandLine: remoteCommandLine(inner),
+          // 退出清容:与 argv 尾部同一条,只用于报告与核对,不在宿主侧另拼一份
+          removeOnExit: removeCommand,
+        },
+      }
+      : {}),
   }
 }
 
@@ -521,10 +760,13 @@ export function buildWindowsCarrier(argv, { varName = CMDLINE_VAR, chunk = CARRI
   //
   // 变量形态 `set "V=... "a & b" ..."` 在这里是错的:值里的内层双引号会提前闭合外层 `set "..."`
   // 的引号,`&` 于是逃出去被当成命令分隔符(实测 `set "V=echo "a & b""` 会执行两条命令)。
-  // `^` 转义在引号内同样不生效。实测唯一全保真的形态是把每条参数各自用双引号包住、直接交给 exe:
-  // 引号内的 `& | < >` 不再分段,`%` 按批处理规则写成 `%%`。
+  // 实测全保真的形态是把每条参数各自用双引号包住、直接交给 exe,再单独处理"引号外面裸露的元字符":
+  // docker-remote 的远端命令整段只占一个元素,它内部还有单引号与 `;`,外层引号内的那部分交给 MSVCRT,
+  // 但**引号之前**的前缀(例如 `where ssh >nul` 之外的情形)以及末尾引号之后的 `; docker rm -f`
+  // 都在引号外:那里的 `& | < > ( )` 必须写成 `^x`,否则会把一条命令拆成两条。
   const inner = argv.map(windowsToken).join(' ')
-  return { bin: argv[0], inner, varName, env: {}, lines: [`where ${argv[0]} >nul 2>nul`, inner, 'exit /b %ERRORLEVEL%'] }
+  const guarded = caretEscapeOutsideQuotes(inner)
+  return { bin: argv[0], inner: guarded, varName, env: {}, lines: [`where ${argv[0]} >nul 2>nul`, guarded, 'exit /b %ERRORLEVEL%'] }
 }
 
 // 单个分块长度上限:远小于最小终端列宽(120),留足转义膨胀的余量
@@ -654,10 +896,25 @@ const versionOf = (text) => {
 }
 
 /**
+ * 探测 ssh 是否可用:`ssh -V`。OpenSSH 把版本行打在 stderr 上、退出码 0,而 runTool 合并两个流,
+ * 所以正文照常能读到。docker-remote 的唯一本机依赖就是它:远端 docker 由远端机器提供。
+ * @returns `{ available, version, error? }`
+ */
+export async function probeSsh({ spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
+  if (typeof spawnImpl !== 'function') return { available: false, version: null, error: '缺少 spawn 实现' }
+  const result = await runTool(spawnImpl, [SSH_BIN, '-V'], { platform, timeoutMs })
+  if (!result.ok) {
+    const missing = /ENOENT|not found|不是内部或外部命令|无法将/iu.test(String(result.error ?? ''))
+    return { available: false, version: null, error: missing ? RUNTIME_HINT[KIND_DOCKER_REMOTE] : (result.error ?? String(result.text ?? '').trim()) }
+  }
+  return { available: true, version: versionOf(result.text) }
+}
+
+/**
  * 探测 wslc / wsl / docker 是否可用。一次 `--version` 同时回答"装没装"与"什么版本":
  * 命令不存在、超时、非 0 退出都算不可用,并附上该装什么的提示。
- * wsl.exe 走 readWsl:它的输出是 UTF-16LE,与另外两个 CLI 的解码规则不同。
- * @returns `{ wslc, wsl, docker }`,每项 `{ available, version, error? }`
+ * wsl.exe 走 readWsl:它的输出是 UTF-16LE;ssh 走 probeSsh:版本打在 stderr 上。两者的解码规则与另外两个 CLI 不同。
+ * @returns `{ wslc, wsl, docker, ssh }`,每项 `{ available, version, error? }`
  */
 export async function probeContainerTools({ spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   const probeOne = async (bin, kind) => {
@@ -676,17 +933,19 @@ export async function probeContainerTools({ spawnImpl, platform = process.platfo
     }
     return { available: true, version: versionOf(text), raw: text }
   }
-  const [wslc, wsl, docker] = await Promise.all([
+  const [wslc, wsl, docker, ssh] = await Promise.all([
     probeOne(WSLC_BIN, KIND_WSLC),
     probeWsl(),
     probeOne(DOCKER_BIN, KIND_DOCKER_LOCAL),
+    probeSsh({ spawnImpl, platform, timeoutMs }),
   ])
-  return { wslc, wsl, docker }
+  return { wslc, wsl, docker, ssh }
 }
 
 /**
  * 容器的启动前置可用性:容器工具链 + 发行版清单,一次探测填满 buildEnvironmentLaunch 的 available。
  * 发行版清单只在声明了 distro 时才真正需要,探测失败按空清单处理(构建期会因此报环境不存在)。
+ * ssh 是 docker-remote 的唯一本机依赖:远端 docker 由远端机器提供。
  */
 export async function probeAvailability({ spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   const [tools, distros] = await Promise.all([
@@ -697,6 +956,7 @@ export async function probeAvailability({ spawnImpl, platform = process.platform
     wslc: tools.wslc.available,
     wsl: tools.wsl.available,
     docker: tools.docker.available,
+    ssh: tools.ssh.available,
     wslDistros: distros.distros,
   }
 }
@@ -720,25 +980,47 @@ export function parseImages(text) {
 }
 
 /**
- * 列出某个容器工具的镜像。远程 docker 走 `-H`;wslc 不读 DOCKER_HOST,因此不接受 host。
+ * 列出某个容器工具的镜像。docker 带 host 时一律走 ssh 远端执行形态(`ssh <主机> -- docker images ...`),
+ * 不再用 `docker -H`:本机不需要 docker CLI,镜像清单与运行动作走同一条通道。
+ * wslc 不读 DOCKER_HOST,因此不接受 host。
  * @returns `{ available, images, error? }`
  */
 export async function listImages(bin, { host = '', spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS, limit = IMAGE_LIST_LIMIT } = {}) {
   if (bin !== WSLC_BIN && bin !== DOCKER_BIN) return { available: false, images: [], error: `不支持的容器工具: ${bin}` }
-  const argv = [bin, ...(bin === DOCKER_BIN && host !== '' ? ['-H', host] : []), 'images', '--format', '{{.Repository}}:{{.Tag}}\t{{.ID}}']
-  const result = await runTool(spawnImpl, argv, { platform, timeoutMs })
+  const inner = [bin, 'images', '--format', '{{.Repository}}:{{.Tag}}\t{{.ID}}']
+  // wslc 不读 DOCKER_HOST,也没有远端执行口:带 host 是调用方错误,不是可忽略的噪音
+  if (bin === WSLC_BIN && host !== '') {
+    return { available: false, images: [], error: `wslc 不支持远端执行(收到 host ${JSON.stringify(host)}), 远程镜像请用 docker 远端环境查看` }
+  }
+  // 本地形态直接执行 docker;远端形态走 ssh,ssh 返回里 "ok" 是 ssh 自己的语义
+  const argv = host === '' ? inner : sshCommand(host, inner)
+  if (host !== '' && argv.ok !== true) return { available: false, images: [], error: argv.message }
+  const result = await runTool(spawnImpl, host === '' ? argv : argv.value, { platform, timeoutMs })
   if (!result.ok) return { available: false, images: [], error: result.error ?? String(result.text ?? '').trim() }
   return { available: true, images: parseImages(result.text).slice(0, limit) }
 }
 
+// 远端命令的合法地址形态:归一一遍再拼 ssh 前缀,非法地址在这里就以文本原因返回
+function sshCommand(host, argv) {
+  const prefix = sshPrefix(host)
+  if (prefix.ok !== true) return prefix
+  return { ok: true, value: [...prefix.argv, remoteCommandLine(argv)] }
+}
+
 /**
- * 逐个测试远程 docker 主机连通性:一次 `-H <host> version`。
- * 本机没有 docker CLI 时如实回 not-installed 提示,而不是逐个超时。
+ * 逐个测试远程 docker 主机连通性:一次 `ssh <主机> -- docker version --format ...`。
+ * 本机没有 ssh 时如实回 not-installed 提示,而不是逐个超时;
+ * 地址不合法(非 ssh 形态)直接回地址错误,不起进程。
  */
 export async function testRemoteHosts(hosts, { spawnImpl, platform = process.platform, timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   const results = []
   for (const host of Array.isArray(hosts) ? hosts : []) {
-    const result = await runTool(spawnImpl, [DOCKER_BIN, '-H', String(host), 'version', '--format', '{{.Server.Version}}'], { platform, timeoutMs })
+    const argv = sshCommand(host, [DOCKER_BIN, 'version', '--format', '{{.Server.Version}}'])
+    if (argv.ok !== true) {
+      results.push({ host: String(host), ok: false, error: argv.message })
+      continue
+    }
+    const result = await runTool(spawnImpl, argv.value, { platform, timeoutMs })
     if (!result.ok) {
       const missing = /ENOENT|not found|不是内部或外部命令/iu.test(String(result.error ?? ''))
       results.push({ host: String(host), ok: false, error: missing ? RUNTIME_HINT[KIND_DOCKER_REMOTE] : (result.error ?? String(result.text ?? '').trim()) })

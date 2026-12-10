@@ -8,7 +8,11 @@ import { rm } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { buildLaunch, createBatchScriptPath, resolveShell, writeBatchScript } from './command.mjs'
-import { buildBareCommandLine, buildEnvironmentLaunch, buildWindowsCarrier, KIND_LOCAL, KIND_WSL_BARE } from './environment.mjs'
+import { buildBareCommandLine, buildEnvironmentLaunch, buildWindowsCarrier, KIND_LOCAL, KIND_WSL_BARE, stopRemoveArgv } from './environment.mjs'
+
+export const LOCAL_KIND = KIND_LOCAL
+// 停止之后清容器:远端形态的容器不随宿主侧 ssh 进程消失,必须显式删
+export const REMOVE_TIMEOUT_MS = 15000
 
 // 层级 1 窗口。Windows 上 cmd 不把 ^C 交给子进程,这一层基本必然超时后进 terminate,
 // 所以窗口取"够真能收 SIGINT 的进程反应"的量级,不能按人的耐心给几秒。
@@ -42,10 +46,10 @@ const settle = (promise) => Promise.resolve(promise).then(
  * 起一条 run。
  * @param ctx - 宿主上下文;执行通道按使用点从 ctx.get('subprocess') 取,不缓存
  * @param spec - `{ command, args[] }` 或 `{ shellCommand }`(已展开变量)
- * @param options - `{ cwd, env, platform, shell, graceMs, terminateTimeoutMs, environment, available }`
+ * @param options - `{ cwd, env, platform, shell, graceMs, terminateTimeoutMs, environment, available, containerId }`
  *   environment 缺省或 kind=local 时与引入容器环境之前完全一致;
- *   容器环境(environment.mjs)在构造期就展开成完整 argv,Windows 上另经 cmd 载体分层。
- * @returns `{ handle, file, argv, commandLine, container? }`;构造失败返回 `{ error }`
+ *   容器环境(environment.mjs)在构造期就展开成完整 argv,非本地宿主(Windows)上另经 .bat 载体分层。
+ * @returns `{ handle, file, argv, commandLine, container?, name?, kind?, cleanup? }`;构造失败返回 `{ error }`
  */
 export async function start(ctx, spec, {
   cwd,
@@ -56,13 +60,14 @@ export async function start(ctx, spec, {
   terminateTimeoutMs = DEFAULT_TERMINATE_TIMEOUT_MS,
   environment,
   available,
+  containerId = '',
 } = {}) {
   const subprocess = typeof ctx.get === 'function' ? ctx.get('subprocess') : undefined
   if (typeof subprocess?.spawnTerminal !== 'function') {
     return { error: { code: 'runner/channel', message: '宿主缺 subprocess.spawnTerminal 能力' } }
   }
   // 环境构造失败(缺二进制、缺 image、挂载源不是绝对路径)是启动拒绝理由,绝不回落本机跑
-  const described = buildEnvironmentLaunch(environment, spec, { platform, workspace: cwd, env, available })
+  const described = buildEnvironmentLaunch(environment, spec, { platform, workspace: cwd, env, available, containerId })
   if (described.error !== undefined) return { error: described.error }
   const prepared = platform === 'win32' ? prepareWindows(described, spec, { shell }) : preparePosix(described, spec, { shell })
   if (prepared.error !== undefined) return { error: prepared.error }
@@ -89,12 +94,21 @@ export async function start(ctx, spec, {
     })
     const cleanup = () => { if (scriptWritten) void rm(scriptPath, { force: true }).catch(() => {}) }
     handle.done.then(cleanup, cleanup)
+    // 远端容器在容器退出之后由远端 shell 自己删(清容命令已拼在 ssh 的远端命令行尾部,见 environment.mjs);
+    // 这里再补一道,只为覆盖"docker run 被中断、远端尾部没执行到"的路径——删不存在的容器是 no-op
+    if (described.remote !== undefined) {
+      const settleRemove = () => { void removeOnExit(described, subprocess) }
+      handle.done.then(settleRemove, settleRemove)
+    }
     return {
       handle,
       file: prepared.file,
       argv: prepared.report.argv,
       commandLine: prepared.report.commandLine,
-      ...(described.kind === KIND_LOCAL ? {} : { container: described.container }),
+      kind: described.kind,
+      ...(described.kind === KIND_LOCAL
+        ? {}
+        : { container: described.container, name: described.name, cleanup: described.kind === 'docker-remote' ? remoteCleanup(described, subprocess) : undefined }),
     }
   } catch (error) {
     if (scriptWritten) await rm(scriptPath, { force: true }).catch(() => {})
@@ -111,6 +125,79 @@ function preparePosix(described, spec, { shell }) {
     return localPlan(launch, {})
   }
   return { file: described.argv[0], argv: [...described.argv], env: {}, report: { argv: [described.consoleLine], commandLine: described.consoleLine } }
+}
+
+/**
+ * docker-remote 的停止清理:`<ssh ...> -- docker rm -f <name>`。
+ *
+ * 远端容器在宿主侧 ssh 进程被杀之后**仍在跑**(docker run 无 tty,不共享会话信号,见 environment.mjs),
+ * 所以停止流程的最后一件事必须落在远端。这里返回的执行器挂在启动结果上,由调用方在 stop() 之后调用。
+ * 清理本身只用一次 ssh 调用,超时由 removeTimeoutMs 收敛:清理失败要如实回原因,不能静默吞掉。
+ * @returns `(options?) => Promise<{ ok, code?, error? }>`
+ */
+function remoteCleanup(described, subprocess) {
+  return async ({ timeoutMs = REMOVE_TIMEOUT_MS } = {}) => {
+    const planned = stopRemoveArgv({ kind: described.kind, host: described.remote?.host, name: described.name })
+    if (planned.ok !== true) return { ok: false, error: planned.message }
+    // 清理是"一次性命令",不占 PTY 交互:用 spawnTerminal 的统一通道保持宿主适配面只有一个
+    let handle
+    try {
+      handle = await subprocess.spawnTerminal({
+        argv: planned.argv,
+        cwd: undefined,
+        env: {},
+        cols: PTY_COLS,
+        rows: PTY_ROWS,
+        terminalType: PTY_TERMINAL_TYPE,
+        shellActivity: false,
+        graceMs: TERMINATE_GRACE_MS,
+      })
+    } catch (error) {
+      return { ok: false, error: `远端清理启动失败: ${String(error && error.message || error)}` }
+    }
+    const race = await Promise.race([
+      Promise.resolve(handle.done).then(
+        (value) => ({ settled: true, value }),
+        () => ({ settled: true, value: null }),
+      ),
+      delay(timeoutMs).then(() => ({ settled: false })),
+    ])
+    if (!race.settled) {
+      // 超时同样要走停止阶梯,否则清理进程会留在宿主里
+      try { await stop(handle, { graceMs: DEFAULT_GRACE_MS, terminateTimeoutMs: TIMEOUT_CLEANUP_GRACE }) } catch { /* 已退出 */ }
+      return { ok: false, error: `远端容器清理超时 ${timeoutMs}ms` }
+    }
+    const exitCode = Number(race.value?.exitCode ?? NaN)
+    return { ok: Number.isNaN(exitCode) || exitCode === 0, code: Number.isNaN(exitCode) ? null : exitCode }
+  }
+}
+
+const TIMEOUT_CLEANUP_GRACE = 2000
+
+/**
+ * 远端容器的退出清容。ssh 的远端命令行尾部已经拼了 `docker rm -f <name>`(见 environment.mjs),
+ * 正常退出时远端 shell 自己就清完了;这里再加一道是因为 docker run 被中断时远端 shell 收不到退出码,
+ * 尾部那条命令不会执行。删一个不存在的容器是 no-op,所以两道清理可以并存。
+ * 失败只记日志:清容失败不该再改一次任务状态。
+ */
+async function removeOnExit(described, subprocess) {
+  try {
+    const planned = stopRemoveArgv({ kind: described.kind, host: described.remote?.host, name: described.name })
+    if (planned.ok !== true) return
+    const cleanupHandle = await subprocess.spawnTerminal({
+      argv: planned.argv,
+      cwd: undefined,
+      env: {},
+      cols: PTY_COLS,
+      rows: PTY_ROWS,
+      terminalType: PTY_TERMINAL_TYPE,
+      shellActivity: false,
+      graceMs: TERMINATE_GRACE_MS,
+    })
+    void cleanupHandle.done
+  } catch {
+    // 清容失败不改任务状态:下一次启动按容器名复用同一个名字,并不会因此冲突
+  }
 }
 
 // 本地环境的启动计划:env 原样透传(调用方本来就传了一份,v 依赖它),只有载体才追加变量

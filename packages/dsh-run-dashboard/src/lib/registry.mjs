@@ -15,7 +15,7 @@ import { join } from 'node:path'
 
 import { BEFORE_RUN_LOG_PREFIX, buildErrorOf, createBuildLogDecorator, inspectOutputs, runBuild } from './build.mjs'
 import { createBroadcaster } from './broadcast.mjs'
-import { createOutputBuffer, DEFAULT_TAIL_LINES } from './output.mjs'
+import { createOutputBuffer, DEFAULT_LOG_BUFFER_BYTES } from './output.mjs'
 import { createConcurrencyGate, DEFAULT_INSTANCE_LIMIT, DEFAULT_MAX_CONCURRENT, instanceLimitOf } from './queue.mjs'
 import { DEFAULT_GRACE_MS, DEFAULT_TERMINATE_TIMEOUT_MS, observe, start, stop } from './runner.mjs'
 
@@ -159,8 +159,11 @@ const buildFactsOf = (record) => {
 /**
  * 建注册表。
  * @param options - `{ ctx, dataDir, platform, shell, graceMs, terminateTimeoutMs, reconcileMs,
- *                     maxConcurrent, instanceLimit, historyLimit, tailLines, publish, logger }`
+ *                     maxConcurrent, instanceLimit, historyLimit, logBufferBytes, publish, logger }`
  *   maxConcurrent 是全局并发上限;instanceLimit 是单配置默认上限,配置自身可覆盖。
+ *   logBufferBytes 是每条 run 的内存日志缓冲容量:由调用方从设置读出后传进来,
+ *   本模块不读设置文件。容量在建实例那一刻冻结,改设置只影响之后新建的实例——
+ *   中途换容量会让已存在的缓冲丢掉一半日志。
  *   publish 缺省为空投递:纯测试或不需要 bus 的场景不建连接。
  */
 export function createRegistry({
@@ -174,7 +177,7 @@ export function createRegistry({
   maxConcurrent = DEFAULT_MAX_CONCURRENT,
   instanceLimit = DEFAULT_INSTANCE_LIMIT,
   historyLimit = DEFAULT_HISTORY_LIMIT,
-  tailLines = DEFAULT_TAIL_LINES,
+  logBufferBytes = DEFAULT_LOG_BUFFER_BYTES,
   publish = () => {},
   logger = console,
 } = {}) {
@@ -342,6 +345,8 @@ export function createRegistry({
       terminateTimeoutMs,
       environment: record.environment,
       available: record.available,
+      // 容器名由实例 id 派生:停机与清容都只认这个名字,不碰同一台机器上别人的容器
+      containerId: record.id,
     })
     if (launchResult.error !== undefined) {
       record.spawnError = launchResult.error
@@ -354,6 +359,8 @@ export function createRegistry({
     record.handle = launchResult.handle
     record.shell = launchResult.shell
     record.argv = launchResult.argv
+    // 远端 docker 的容器不随宿主侧进程消失:停止时要用这条清理把远端容器删掉
+    record.remoteCleanup = typeof launchResult.cleanup === 'function' ? launchResult.cleanup : null
     record.handle.output.on('data', (chunk) => record.buffer.write(chunk))
     // 先挂退出结算再等落盘:openSink 会 await,这个间隙里进程完全可能已经退出。
     // 顺序反了就是"退出结算永远没装上、状态永远 running"——等待方(工具面/面板)会一直挂着
@@ -581,7 +588,7 @@ export function createRegistry({
       // 在途编译的句柄:停止流程据此能中止编译(否则用户点了停止,编译还在吃 CPU)
       buildHandle: null,
       buildFlow: null,
-      buffer: createOutputBuffer({ runId: id, dataDir, tailLines }),
+      buffer: createOutputBuffer({ runId: id, dataDir, bufferBytes: logBufferBytes }),
     })
     broadcaster.attach(record.id)
     if (acquired.granted !== true) {
@@ -645,6 +652,8 @@ export function createRegistry({
       })
       record.interruptDelivered = ladder.signalDelivered || record.interruptDelivered
       record.tier = ladder.lastTier
+      // 远端容器显式清理:杀宿主侧 ssh 不会停掉远端容器,必须在这里补一刀
+      if (record.remoteCleanup !== null) await record.remoteCleanup()
       // 先定终态与原因,再结算:finish 对已终态记录只补退出事实,不会覆盖停止语义
       if (ladder.state === 'killed') record.reason = 'killed'
       await finish(record, null)
