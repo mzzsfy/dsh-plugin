@@ -1,5 +1,5 @@
-// 板块云图: 直接嵌入成熟站点。自研那套画不出来, 面积口径、板块归档、缩放平移、悬浮检视器
-// 都不是几天能做对的东西, 嵌进去比画一张看不懂的图更有价值
+// 板块云图: 直接嵌入成熟站点。自研那套画不出来——板块归档、色阶分档、字号分档、
+// 悬浮检视器、缩放平移, 每一样都不是几天能做对的, 嵌进去比画一张看不懂的图有价值
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -45,52 +45,39 @@ const textOf = node => {
   return ''
 }
 
-const view = (extra = {}) => ({ view: 'flow', flowMarket: 'XSHG', ...extra })
-const runtime = () => ({ updateView() {}, loadFlow() {} })
+const render = () => load().__testing.FlowView({})
 
 test('CF01 云图渲染成嵌入框, 不再自己画', () => {
-  const { FlowView } = load().__testing
-  const tree = FlowView({ runtime: runtime(), state: { view: view(), busy: {} } })
-  const frames = nodesOfType(tree, 'iframe')
+  const frames = nodesOfType(render(), 'iframe')
   assert.equal(frames.length, 1, '恰好一个嵌入框')
   assert.match(frames[0].props.src, /^https:\/\//, '指向外部站点')
 })
 
-test('CF02 市场切换换的是站内地址, 不是假按钮', () => {
-  const { FlowView, flowCloudUrlOf } = load().__testing
-  const cn = nodesOfType(FlowView({ runtime: runtime(), state: { view: view(), busy: {} } }), 'iframe')[0].props.src
-  const hk = nodesOfType(FlowView({ runtime: runtime(), state: { view: view({ flowMarket: 'XHKG' }), busy: {} } }), 'iframe')[0].props.src
-  assert.notEqual(cn, hk, '两个市场指向不同页面')
-  assert.equal(cn, flowCloudUrlOf('XSHG'))
-  assert.equal(hk, flowCloudUrlOf('XHKG'))
-})
-
-test('CF03 沪深共用一套页面: 同一个站点不会因为交易所不同而不同', () => {
-  const { flowCloudUrlOf } = load().__testing
-  assert.equal(flowCloudUrlOf('XSHG'), flowCloudUrlOf('XSHE'), '沪深是同一张 A 股全图')
-})
-
-test('CF04 未知市场退回 A 股全图, 不给死链', () => {
-  const { flowCloudUrlOf } = load().__testing
-  const fallback = flowCloudUrlOf('XSHG')
-  assert.equal(flowCloudUrlOf('XNAS'), fallback)
-  assert.equal(flowCloudUrlOf(undefined), fallback)
-})
-
-test('CF05 说清数据来自哪里, 并给出整屏入口', () => {
-  const { FlowView } = load().__testing
-  const tree = FlowView({ runtime: runtime(), state: { view: view(), busy: {} } })
+test('CF02 面板不再摆自己的市场与口径按钮: 站内已有同一套', () => {
+  const tree = render()
+  // 市场切换、面积口径都由站内页面负责, 面板再摆一遍就是两套说法互相打脸
+  const buttons = nodesOfType(tree, 'button')
+  assert.equal(buttons.length, 0, '面板没有按钮')
   const text = textOf(tree)
-  assert.match(text, /dapanyuntu/, '标注来源站点')
-  const links = nodesOfType(tree, 'a')
-  assert.ok(links.some(a => a.props.target === '_blank'), '能新窗口打开')
+  assert.ok(!/A 股|港股|沪市|深市|成交额|成交量|成分股/.test(text), '不重复站内的切换项')
 })
 
-test('CF06 嵌入框高度跟随可用空间, 不写死', () => {
+test('CF03 图要吃满可用高度, 高度不写死', () => {
   const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
   const { FLOW_MIN_H } = load().__testing
   assert.ok(FLOW_MIN_H > 0, '有高度下限')
   // 写死高度会让图只露出顶上一条, 用户还得滚页面去凑
-  assert.match(source, /\.ssb-flow-embed\s*\{[^}]*height:calc\(100vh/, '高度按视口算')
-  assert.match(source, /\.ssb-flow-frame\s*\{[^}]*flex:1/, '嵌入框撑满剩余空间')
+  assert.match(source, /\.ssb-flow-embed\s*\{[^}]*flex:1/, '嵌入区撑满剩余高度')
+  assert.match(source, /\.ssb-flow-frame\s*\{[^}]*height:100%/, '嵌入框填满嵌入区')
+  // 标题行与工具栏都会从图那里抢高度, 图本身才是这个面板的内容
+  assert.doesNotMatch(source, /\.ssb-flow-bar\s*\{/, '没有工具栏')
+  assert.ok(!/板块云图<\/h2>/.test(source), '没有标题行')
+})
+
+test('CF04 说清数据来自哪里, 并给出整屏入口', () => {
+  const tree = render()
+  const { FLOW_CLOUD_URL } = load().__testing
+  assert.match(textOf(tree), /dapanyuntu/, '标注来源站点')
+  const links = nodesOfType(tree, 'a')
+  assert.ok(links.some(a => a.props.target === '_blank' && a.props.href === FLOW_CLOUD_URL), '能新窗口打开同一页')
 })

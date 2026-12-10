@@ -3621,48 +3621,30 @@ window.__ModuleLoader__.load({
           feed && !items.length ? h('p', { className: 'ssb-muted' }, '暂无新快讯。') : null))
     }
     // 板块只覆盖沪深: 其他市场没有免凭据来源, 这里不列出来, 免得给用户一个必然空的入口
-    // 云图站只分 A 股与港股两套页面, 沪深共用一套: 拆成两个按钮也是同一个页面, 是假按钮
-    const FLOW_MARKETS = [['XSHG', 'A 股'], ['XHKG', '港股']]
-    const FLOW_MARKET_LABELS = new Map(FLOW_MARKETS)
-    const marketLabelOf = market => FLOW_MARKET_LABELS.get(market) ?? market
+    // 云图站自己有 A 股/港股/ETF/可转债的切换, 面板不再重复摆一套市场按钮
+    const FLOW_CLOUD_URL = 'https://beta.dapanyuntu.com/?u=cn'
     const pctTextOf = value => Number.isFinite(value) ? `${signed(value.toFixed(2))}%` : '—'
     // 面积口径: 成分股数不是"规模", 成交额才是。让用户自己选看哪个维度
     // 云图交给专门的站点: 板块归档、面积口径、缩放平移、悬浮检视器都是别人做得很成熟的东西,
     // 自己从零画一张只会得到一张看得见但读不懂的图。这里只负责把站内地址摆进面板
     // 面板很矮时也得留出能看图的下限, 否则云图被压成一条缝
     const FLOW_MIN_H = 420
-    // 站内地址随市场切换: 云图站按市场分页面, 沪深共用 A 股全图, 港股另一套
-    const FLOW_CLOUD_MARKETS = new Map([
-      ['XSHG', 'https://beta.dapanyuntu.com/?u=cn'],
-      ['XSHE', 'https://beta.dapanyuntu.com/?u=cn'],
-      ['XHKG', 'https://beta.dapanyuntu.com/?u=hk'],
-    ])
-    // 认不出的市场给 A 股全图: 给个能看的默认页, 别让用户对着死链发愣
-    const flowCloudUrlOf = market => FLOW_CLOUD_MARKETS.get(market) ?? FLOW_CLOUD_MARKETS.get('XSHG')
 
-    function FlowView({ runtime, state }) {
-      const { view } = state
-      const market = FLOW_CLOUD_MARKETS.has(view.flowMarket) ? view.flowMarket : 'XSHG'
-      const url = flowCloudUrlOf(market)
+    function FlowView() {
+      // 市场切换交给站内页面自己做: 它左侧就有 A 股/港股/ETF/可转债, 面板再摆一套是重复
       return h('section', { className: 'ssb-flow-view', style: { '--ssb-flow-min-h': `${FLOW_MIN_H}px` } },
-        h('div', { className: 'ssb-panel-head' }, h('h2', null, '板块云图'),
-          h('div', { className: 'ssb-toolbar' },
-            ...FLOW_MARKETS.map(([id, label]) => h(Button, { key: id, primary: market === id, 'aria-pressed': market === id, onClick: () => runtime.updateView({ flowMarket: id }) }, label)),
-            // 云图站自带缩放、筛选与检视器, 在新标签页打开才能用满屏幕
-            h('a', { className: 'ssb-flow-open', href: url, target: '_blank', rel: 'noreferrer noopener' }, '新窗口打开'),
-            h(Button, { onClick: () => runtime.updateView({ view: 'list' }) }, '返回自选'))),
-        h('div', { className: 'ssb-panel-body ssb-flow-embed' },
-          // 嵌入第三方站点: 面积口径、板块归档、悬浮详情都由站点自己负责,
-          // 这里只给一个够大的框, 并把来源说清楚
+        h('div', { className: 'ssb-flow-embed' },
           h('iframe', {
             className: 'ssb-flow-frame',
-            src: url,
+            src: FLOW_CLOUD_URL,
             title: '板块云图',
             loading: 'lazy',
             referrerPolicy: 'no-referrer',
             allow: 'fullscreen',
-          }),
-          h('p', { className: 'ssb-muted ssb-flow-source' }, '数据与图形来自大盘云图（dapanyuntu.com），点击右上角「新窗口打开」可用满整屏。')))
+          })),
+        h('div', { className: 'ssb-flow-foot' },
+          h('span', { className: 'ssb-muted' }, '数据与图形来自大盘云图（dapanyuntu.com）'),
+          h('a', { className: 'ssb-flow-open', href: FLOW_CLOUD_URL, target: '_blank', rel: 'noreferrer noopener' }, '新窗口打开')))
     }
     function BrowseView({ runtime, state }) {
       const { view, busy, data } = state
@@ -4334,13 +4316,13 @@ window.__ModuleLoader__.load({
 .ssb-kline-tip-time { color:var(--ssb-text); }.ssb-kline-skeleton { height:340px; border:1px dashed var(--ssb-border); border-radius:var(--ssb-radius-sm); display:flex; align-items:center; justify-content:center; color:var(--ssb-text-sub); margin-bottom:8px; }
 .ssb-detail-grid { display:grid; grid-template-columns:minmax(0,1fr) 240px; gap:16px; align-items:start; }.ssb-detail-side { min-width:0; }.ssb-detail-side .ssb-facts { grid-template-columns:auto minmax(0,1fr); gap:6px 12px; }.ssb-detail-side .ssb-facts dt { white-space:nowrap; }
 .ssb-empty { padding:48px 16px; color:var(--ssb-text-sub); text-align:center; font-size:14px; }.ssb-banner { border:1px solid var(--ssb-border); border-left:3px solid var(--ssb-warn); border-radius:var(--ssb-radius-sm); padding:12px; margin:12px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }.ssb-banner-ok { border-left-color:var(--ssb-ok); }.ssb-error { border-left-color:var(--ssb-danger); }.ssb-banner-floating { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:80; width:min(720px,92vw); margin:0; background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); }.ssb-banner p { margin:0; }.ssb-search-view,.ssb-info-view,.ssb-flow-view { max-width:760px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg); padding-bottom:4px; }
-/* 云图: 嵌入第三方站点。框要够大, 站内自带缩放与检视器 */
-.ssb-flow-view { max-width:none; }
-/* 云图要在面板里占满可用高度: 写死高度会让图只露出顶上一条, 用户还得滚页面去凑 */
-.ssb-flow-embed { padding:0; display:flex; flex-direction:column; height:calc(100vh - 14rem); min-height:var(--ssb-flow-min-h); }
-.ssb-flow-frame { display:block; width:100%; flex:1; min-height:0; border:0; }
-.ssb-flow-source { margin:8px 16px; }
-.ssb-flow-open { align-self:center; font-size:13px; color:var(--ssb-accent); }
+/* 云图: 嵌入第三方站点, 整块面板就是一张图, 不再给它加标题行 */
+.ssb-flow-view { max-width:none; padding:0; border:0; background:transparent; display:flex; flex-direction:column; height:100%; }
+/* 图要吃掉除底部一行以外的全部高度: 写死高度会让图只露出顶上一条 */
+.ssb-flow-embed { flex:1; min-height:var(--ssb-flow-min-h); display:flex; }
+.ssb-flow-frame { display:block; width:100%; height:100%; border:0; }
+.ssb-flow-foot { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 12px; font-size:12px; }
+.ssb-flow-open { font-size:12px; color:var(--ssb-accent); }
 /* 快讯: 时间是等宽数字的窄列, 标题占满剩余宽度, 原文链接贴右; 重要条目只加粗不换色, 避免与涨跌色混淆 */
 .ssb-info-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }
 .ssb-info-row { display:flex; align-items:flex-start; gap:12px; padding:10px 0; border-top:.5px solid var(--ssb-border); }.ssb-info-row:first-child { border-top:0; }
@@ -4456,7 +4438,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { flowCloudUrlOf, FLOW_MIN_H, createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { FLOW_CLOUD_URL, FLOW_MIN_H, createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })
