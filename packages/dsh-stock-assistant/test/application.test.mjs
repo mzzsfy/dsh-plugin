@@ -479,3 +479,14 @@ test('存量配置缺 flow 路由时启动补齐', async () => {
   await second.close()
   await rm(dir, { recursive: true, force: true })
 })
+
+// 字号偏好必须真的能存下来: 否则下拉框点完刷新就弹回去
+test('悬浮窗字号偏好可写入并在快照里读到', async () => {
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [], env: {}, now: () => 1000 })
+  assert.equal(app.snapshot().control.preferences.floatFontScale, 1, '默认 1 倍')
+  await app.preferences({ ...operation(), expectedRevision: app.snapshot().control.revision, payload: { floatFontScale: 1.5 } })
+  assert.equal(app.snapshot().control.preferences.floatFontScale, 1.5, '写进去读得回')
+  // 不在档位里的值必须拒绝, 不能存进来后再渲染成奇怪的字号
+  await assert.rejects(app.preferences({ ...operation(2), expectedRevision: app.snapshot().control.revision, payload: { floatFontScale: 9 } }))
+  await app.close()
+})

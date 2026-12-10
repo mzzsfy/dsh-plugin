@@ -33,7 +33,8 @@ test('夹取口径与样式声明一致', () => {
   assert.equal(FLOAT_WIDTH, 288)
   assert.equal(FLOAT_HEIGHT, 210)
   assert.match(source, /.ssb-float {[^}]*right:24px; bottom:24px/, '无坐标时靠样式锚在右下角')
-  assert.match(source, /.ssb-float {[^}]*width:288px/, '默认宽度与 FLOAT_WIDTH 同源')
+  // 宽度随字号缩放, 但基准值必须仍是 FLOAT_WIDTH: 夹取用常量算, 样式用变量乘, 两者不能各说各话
+  assert.match(source, new RegExp(String.raw`\.ssb-float \{[^}]*width:calc\(` + FLOAT_WIDTH + String.raw`px \* var\(--ssb-float-fs, 1\)\)`), '默认宽度与 FLOAT_WIDTH 同源')
 })
 
 test('保存坐标在视口内时原样放置', () => {
@@ -109,9 +110,11 @@ const state = {
   },
 }
 const runtimeStub = { getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, trendContext: () => 'test', getTrend: () => null, openDetail() {} }
+// 只取定位部分: 同一个 style 里还有字号缩放等与落点无关的变量, 不该影响落点断言
 const positionOf = html => {
   const tag = /<div[^>]*role="complementary"[^>]*>/.exec(html)?.[0] || ''
-  return /style="([^"]*)"/.exec(tag)?.[1] || ''
+  const style = /style="([^"]*)"/.exec(tag)?.[1] || ''
+  return style.split(';').map(part => part.trim()).filter(part => part && !part.startsWith('--')).join(';')
 }
 function renderFloat(pref) {
   const { FloatingTicker, __store: store } = loadClient(viewport)

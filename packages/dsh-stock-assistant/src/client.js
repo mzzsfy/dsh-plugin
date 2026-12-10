@@ -2992,8 +2992,12 @@ window.__ModuleLoader__.load({
     }
     // 悬浮窗自己的快慢档位: 只影响这个窗口的请求节奏, 与列表刷新间隔各管各的
     const FLOAT_INTERVALS = [3, 5, 10, 15, 30], FLOAT_FALLBACK_SECONDS = 10
+    // 字号档位与宿主 schema 同源: 这里只负责展示与兜底, 合法性由宿主把关
+    const FLOAT_FONT_SCALES = [0.85, 1, 1.15, 1.3, 1.5, 1.75]
     // 档位归一: 定时器、按钮文案与陈旧判定共用同一份取值, 避免非法存量值让三者各说各话
     const floatIntervalOf = floatSeconds => FLOAT_INTERVALS.includes(Number(floatSeconds)) ? Number(floatSeconds) : FLOAT_FALLBACK_SECONDS
+    // 悬浮窗字号缩放: 非法值退回 1 倍, 否则整块字号会变成 NaN 而全部失效
+    const floatFontOf = scale => FLOAT_FONT_SCALES.includes(Number(scale)) ? Number(scale) : 1
     // 轮询节奏: 全部收市后压到一分钟一拍
     const floatPollDelay = (floatSeconds, quiet) => {
       const base = floatIntervalOf(floatSeconds) * 1000
@@ -3400,6 +3404,9 @@ window.__ModuleLoader__.load({
       const floatBox = useFloatBox(floatRef, open, collapsed ? 'mini' : 'card')
       // 悬浮窗节奏取自独立偏好, 列表间隔不再参与
       const floatRefresh = floatIntervalOf(state.data?.control?.preferences?.floatRefreshSeconds)
+      // 悬浮窗字号缩放: 位置/尺寸不受影响, 只放大文字与行高 —— 球和窗口都是固定像素布局,
+      // 整体 scale 会把可用区域一起缩掉
+      const floatFont = floatFontOf(state.data?.control?.preferences?.floatFontScale)
       // 本地报价只在产生它的宿主和路由代际内参与择优。
       const ownQuotes = fetched && fetched.epoch === epoch && fetched.revision === revision ? fetched.quotes : null
       const entryOf = id => {
@@ -3538,11 +3545,11 @@ window.__ModuleLoader__.load({
       const tipPct = tipQuote?.last == null || tipQuote?.previousClose == null ? finiteOr(tipQuote?.changePct) : ratioPctOf(tipQuote.last, tipQuote.previousClose)
       // 缩小形态: 只留当前标的的现价与涨跌幅; 展开回到球现在的位置, 而不是缩小前的旧坐标。
       // 悬停卡片与列表行同源, 缩小后仍能读到今高/今低/昨收与成本盈亏
-      if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: ballStyle, current, last: ballLast, pct: ballPct, stale, error,
+      if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: { ...ballStyle, '--ssb-float-fs': String(floatFont) }, current, last: ballLast, pct: ballPct, stale, error,
         tip: ballTip, tipLines: securityId ? quoteTipLines({ quote: ballQuote, marks: items[securityId]?.marks, scale: items[securityId]?.priceScale, rolling: !!state.data?.markets?.[items[securityId]?.exchange]?.continuous }) : [],
         onTip: setBallTip, onLeave: () => setBallTip(null),
         onExpand: () => { setBallTip(null); update(ballPlaced ? { collapsed: false, x: ballPlaced.x, y: ballPlaced.y, ball: null, ballAnchor: null } : { collapsed: false }) } })
-      return h('div', { ref: floatRef, className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: position, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
+      return h('div', { ref: floatRef, className: `ssb-float${greenUp}${alerting ? ' ssb-float-alerting' : ''}`, role: 'complementary', 'aria-label': '悬浮盯盘', style: { ...position, '--ssb-float-fs': String(floatFont) }, onPointerDown: drag.onPointerDown, onPointerMove: drag.onPointerMove, onPointerUp: drag.onPointerUp, onPointerCancel: drag.onPointerUp },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
         prefError ? h('div', { className: 'ssb-banner ssb-error', role: 'alert', style: { margin: '0 12px' } }, prefError, h(Button, { onClick: clearPrefError }, '关闭')) : null,
         h(FloatHeader, { mode, picker, current, picked, onMode: next => update({ mode: next }), onPicker: setPicker, onClose: () => update({ open: false }), onCollapse: collapseNow }),
@@ -4084,6 +4091,8 @@ window.__ModuleLoader__.load({
         h(React.Fragment, null, h('h3', null, '显示偏好（即改即存）'), h('div', { className: 'ssb-toolbar' },
           h('div', { className: 'ssb-field' }, h('span', null, '刷新间隔'), h(Select, { value: saved.preferences.refreshSeconds, label: '刷新间隔', disabled: state.busy.write || state.busy.configuration, options: [15, 30, 60].map(n => ({ value: n, label: `${n}秒` })), onChange: value => quiet(() => runtime.preferences({ refreshSeconds: value }))() })),
           h('div', { className: 'ssb-field' }, h('span', null, '悬浮盯盘刷新'), h(Select, { value: saved.preferences.floatRefreshSeconds ?? FLOAT_FALLBACK_SECONDS, label: '悬浮盯盘刷新', disabled: state.busy.write || state.busy.configuration, options: FLOAT_INTERVALS.map(n => ({ value: n, label: `${n}秒` })), onChange: value => quiet(() => runtime.preferences({ floatRefreshSeconds: value }))() })),
+          // 字号档位带上百分比, 用户不用猜"1.15 倍"是多大
+          h('div', { className: 'ssb-field' }, h('span', null, '悬浮盯盘字号'), h(Select, { value: saved.preferences.floatFontScale ?? 1, label: '悬浮盯盘字号', disabled: state.busy.write || state.busy.configuration, options: FLOAT_FONT_SCALES.map(n => ({ value: n, label: `${Math.round(n * 100)}%` })), onChange: value => quiet(() => runtime.preferences({ floatFontScale: value }))() })),
           h('div', { className: 'ssb-field' }, h('span', null, '涨跌颜色'), h(Select, { value: saved.preferences.colorMode, label: '涨跌颜色', disabled: state.busy.write || state.busy.configuration, options: [{ value: 'red-up', label: '红涨绿跌' }, { value: 'green-up', label: '绿涨红跌' }], onChange: value => quiet(() => runtime.preferences({ colorMode: value }))() }))),
         // 工具默认不进模型工具清单: 默认关闭, 用户显式打开后才注册
         h('div', { className: 'ssb-toolbar' }, h('div', { className: 'ssb-field' },
@@ -4126,7 +4135,7 @@ window.__ModuleLoader__.load({
 [data-ds-dark-theme] .ssb-root,[data-ds-dark-theme] .ssb-float-root { --ssb-chart-ma-fast: hsl(45 96% 58%); --ssb-chart-ma-mid: hsl(280 90% 72%); --ssb-chart-ma-slow: hsl(189 90% 58%); --ssb-chart-ma-long: hsl(239 88% 76%); --ssb-chart-ema: hsl(330 85% 68%); --ssb-chart-boll-mid: hsl(217 92% 68%); --ssb-chart-boll-rail: hsl(213 94% 80%); --ssb-chart-bbi: hsl(160 80% 56%); --ssb-chart-mavol-fast: hsl(120 90% 60%); --ssb-chart-mavol-slow: hsl(74 80% 48%); --ssb-chart-cost: hsl(20 95% 58%); --ssb-chart-target: hsl(305 85% 70%); --ssb-chart-guide: hsl(215 20% 72%); --ssb-chart-separator: hsl(220 18% 88%); }
 /* 悬浮盯盘挂在 body 上, 与面板同源取色但不需要面板的整屏布局 */
 .ssb-root { height:100%; min-width:0; overflow:auto; color:var(--ssb-text); background:var(--ssb-bg); font:inherit; font-size:13px; line-height:20px; }
-.ssb-float-root { color:var(--ssb-text); font:inherit; font-size:13px; line-height:20px; }
+.ssb-float-root { color:var(--ssb-text); font:inherit; font-size:calc(14px * var(--ssb-float-fs, 1)); line-height:20px; }
 .ssb-root *,.ssb-float-root * { box-sizing:border-box; }
 .ssb-page { height:100%; max-width:1280px; margin:0 auto; display:flex; flex-direction:column; padding:24px; }
 .ssb-page > :not(.ssb-content) { flex-shrink:0; }
@@ -4190,7 +4199,7 @@ window.__ModuleLoader__.load({
    不动共享组件, 也不影响其他插件的长提示 */
 .dct-tip:has(> .ssb-row-tip) { overflow: visible; }
 /* 离线兜底提示: 图下方一行小字, 说清这条线是当日缓存与补了几个点, 不抢图的视线 */
-.ssb-float-offline { margin:4px 0 0; font-size:11px; line-height:1.4; color:var(--ssb-text-dim); }
+.ssb-float-offline { margin:4px 0 0; font-size:calc(12px * var(--ssb-float-fs, 1)); line-height:1.4; color:var(--ssb-text-dim); }
 .ssb-table th.ssb-number { text-align:right; }.ssb-table th.ssb-col-status { text-align:right; }
 .ssb-table td { vertical-align:middle; padding-top:8px; padding-bottom:8px; }.ssb-table td:first-child { max-width:240px; }
 .ssb-stock-name { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
@@ -4257,7 +4266,7 @@ window.__ModuleLoader__.load({
 .ssb-kv { display:inline-flex; gap:4px; white-space:nowrap; }
 /* 悬浮盯盘: 固定右下角, 尺寸以 4px 刻度, 只做轻边框分层不挂阴影。
    字号收一号后 288 宽即可容纳名称与两列读数, 代号已退出列表行, 不再占宽度 */
-.ssb-float { position:fixed; right:24px; bottom:24px; z-index:60; width:288px; max-height:calc(100vh - 48px); display:flex; flex-direction:column; gap:8px; padding:12px; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); font-size:11px; }
+.ssb-float { position:fixed; right:24px; bottom:24px; z-index:60; width:calc(288px * var(--ssb-float-fs, 1)); max-height:calc(100vh - 48px); display:flex; flex-direction:column; gap:8px; padding:12px; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-lg); box-shadow:var(--dsw-shadow-lv3); font-size:calc(12px * var(--ssb-float-fs, 1)); }
 /* 缩成球: 只留当前标的的现价与涨跌幅, 点一下回到完整悬浮窗; 球本身就是拖动把手 */
 .ssb-float-mini { width:auto; padding:0; gap:0; background:transparent; border:0; box-shadow:none; }
 .ssb-float-ball { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:34px; padding:0 8px 0 12px; font:inherit; background:var(--ssb-bg); border:1px solid var(--ssb-border); border-radius:999px; box-shadow:var(--dsw-shadow-lv3); cursor:grab; touch-action:none; }
@@ -4268,8 +4277,8 @@ window.__ModuleLoader__.load({
 .ssb-float-ball:focus-visible { outline:2px solid var(--ssb-accent); outline-offset:2px; }
 .ssb-float-ball-quote { display:flex; align-items:center; gap:8px; }
 /* 涨跌由涨跌幅那一段报色并独占一颗浅底胶囊, 现价留正文色: 两段同色会把"值"和"幅度"糊成一片 */
-.ssb-float-ball-price { color:var(--ssb-text); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:13px; line-height:1; }
-.ssb-float-ball-pct { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:10px; line-height:1; padding:3px 7px; border-radius:999px; background:color-mix(in srgb, currentColor 12%, transparent); }
+.ssb-float-ball-price { color:var(--ssb-text); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:calc(14px * var(--ssb-float-fs, 1)); line-height:1; }
+.ssb-float-ball-pct { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; font-size:calc(11.5px * var(--ssb-float-fs, 1)); line-height:1; padding:3px 7px; border-radius:999px; background:color-mix(in srgb, currentColor 12%, transparent); }
 /* 陈旧或更新失败时在价格前点一个告警色圆点: 球面不写字, 但不能让旧价看着像实时 */
 .ssb-float-ball-stale::before,.ssb-float-ball-error::before { content:''; width:6px; height:6px; border-radius:50%; flex:0 0 auto; }
 .ssb-float-ball-stale::before { background:var(--ssb-warn); }
@@ -4281,25 +4290,25 @@ window.__ModuleLoader__.load({
 /* 身份区独占剩余宽度, 工具区固定不伸缩: 名称是唯一可伸缩项, 只有它该让位 */
 .ssb-float-id { display:flex; align-items:baseline; gap:6px; flex:1 1 auto; min-width:0; }
 .ssb-float-tools { display:flex; align-items:center; gap:4px; flex:0 0 auto; }
-.ssb-float-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; font-weight:500; }
-.ssb-float-icon { width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; font:inherit; font-size:12px; line-height:1; color:var(--ssb-text-sub); background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
+.ssb-float-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:calc(13px * var(--ssb-float-fs, 1)); font-weight:500; }
+.ssb-float-icon { width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; font:inherit; font-size:calc(13px * var(--ssb-float-fs, 1)); line-height:1; color:var(--ssb-text-sub); background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
 .ssb-float-icon:hover { color:var(--ssb-text); background:var(--ssb-accent-wash); }
 /* 菜单展开时入口保持高亮: 浮层与触发点要有视觉连接 */
 .ssb-float-menu-open { color:var(--ssb-text); background:var(--ssb-accent-wash); }
 /* 二级菜单: 右对齐挂在 ⋯ 下, 浮在内容之上, 不参与标题条宽度分配 */
 .ssb-float-menu { position:absolute; right:0; top:calc(100% + 4px); z-index:3; min-width:172px; display:flex; flex-direction:column; gap:2px; padding:4px; background:var(--ssb-bg-sub); border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); box-shadow:var(--dsw-shadow-lv3); cursor:default; }
-.ssb-float-menu-item { display:flex; align-items:center; gap:8px; padding:6px 8px; font:inherit; font-size:11px; color:var(--ssb-text); text-align:left; background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
+.ssb-float-menu-item { display:flex; align-items:center; gap:8px; padding:6px 8px; font:inherit; font-size:calc(12px * var(--ssb-float-fs, 1)); color:var(--ssb-text); text-align:left; background:transparent; border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
 .ssb-float-menu-item:hover { background:var(--ssb-hover); }
 .ssb-float-menu-item svg { flex:0 0 auto; color:var(--ssb-text-sub); }
 .ssb-float-menu-item.ssb-float-menu-danger { color:var(--ssb-danger); }
 .ssb-float-menu-item.ssb-float-menu-danger svg { color:var(--ssb-danger); }
-.ssb-float-menu-meta { margin-left:auto; font-size:10px; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; }
+.ssb-float-menu-meta { margin-left:auto; font-size:calc(11.5px * var(--ssb-float-fs, 1)); color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; }
 .ssb-float-menu-sep { height:1px; margin:4px; background:var(--ssb-border); }
 .ssb-float-quote { display:flex; align-items:baseline; gap:8px; }
-.ssb-float-price { font-size:18px; line-height:1.3; font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }
-.ssb-float-pct { font-size:11px; }
+.ssb-float-price { font-size:calc(19px * var(--ssb-float-fs, 1)); line-height:1.3; font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }
+.ssb-float-pct { font-size:calc(12px * var(--ssb-float-fs, 1)); }
 /* 持仓盈亏: 设了成本才出现, 靠右收在行情读数之后; 方向色沿用 .ssb-up/.ssb-down, 无方向才用次要文字色 */
-.ssb-float-pl { margin-left:auto; font-size:10px; }
+.ssb-float-pl { margin-left:auto; font-size:calc(11.5px * var(--ssb-float-fs, 1)); }
 .ssb-float-spark { width:100%; height:88px; display:block; }
 /* 分时悬停: 光标线、标记线与读出浮层 */
 .ssb-float-spark-wrap { position:relative; cursor:crosshair; user-select:none; touch-action:pan-y; }
@@ -4309,14 +4318,14 @@ window.__ModuleLoader__.load({
 .ssb-float-markline-target { stroke:var(--ssb-chart-target); }
 .ssb-float-cursor { stroke:var(--ssb-text-sub); stroke-width:1; vector-effect:non-scaling-stroke; opacity:.55; }
 .ssb-float-dot { fill:var(--ssb-text); }
-.ssb-float-hover { position:absolute; top:2px; right:44px; z-index:2; pointer-events:none; display:flex; align-items:baseline; gap:4px; padding:2px 4px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); font-size:10px; color:var(--ssb-text-sub); font-variant-numeric:tabular-nums; }
-.ssb-float-hover strong { font-size:11px; font-weight:600; }
+.ssb-float-hover { position:absolute; top:2px; right:44px; z-index:2; pointer-events:none; display:flex; align-items:baseline; gap:4px; padding:2px 4px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); font-size:calc(11.5px * var(--ssb-float-fs, 1)); color:var(--ssb-text-sub); font-variant-numeric:tabular-nums; }
+.ssb-float-hover strong { font-size:calc(12px * var(--ssb-float-fs, 1)); font-weight:600; }
 /* 右侧价格刻度: 每个价位配一个实心小点, 只给数字看不出对应位置 */
-.ssb-float-axis { position:absolute; top:0; right:0; bottom:0; width:40px; pointer-events:none; font-size:10px; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; font-family:var(--ds-font-family-code); }
+.ssb-float-axis { position:absolute; top:0; right:0; bottom:0; width:40px; pointer-events:none; font-size:calc(11.5px * var(--ssb-float-fs, 1)); color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; font-family:var(--ds-font-family-code); }
 .ssb-float-tick { position:absolute; right:36px; width:6px; height:2px; border-radius:999px; background:var(--ssb-text-sub); transform:translateY(-50%); }
 .ssb-float-tick-value { position:absolute; right:1px; transform:translateY(-50%); white-space:nowrap; }
 /* 标记价常驻行: 图外再给一份完整清单, 范围外的标记也能看到 */
-.ssb-float-marks { display:flex; flex-wrap:wrap; gap:2px 8px; font-size:10px; font-variant-numeric:tabular-nums; font-family:var(--ds-font-family-code); }
+.ssb-float-marks { display:flex; flex-wrap:wrap; gap:2px 8px; font-size:calc(11.5px * var(--ssb-float-fs, 1)); font-variant-numeric:tabular-nums; font-family:var(--ds-font-family-code); }
 /* 列表悬停浮层用 fixed 定位, 列表容器的 overflow:auto 裁不到它 */
 /* 曲线用 currentColor 取色: 有涨跌时由 .ssb-up/.ssb-down 决定, 只在两者都没有时退回次要文字色 */
 .ssb-float-chart:not(.ssb-up):not(.ssb-down) { color:var(--ssb-text-sub); }
@@ -4327,7 +4336,7 @@ window.__ModuleLoader__.load({
 .ssb-float-foot { display:flex; align-items:center; gap:8px; }
 /* 翻页贴着序号: 「第几只」与「上一只/下一只」是同一件事, 底部给它们一组的位置 */
 .ssb-float-nav { display:flex; align-items:center; gap:2px; flex:1 1 auto; min-width:0; }
-.ssb-float-stamp { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:10px; color:var(--ssb-text-sub); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }
+.ssb-float-stamp { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:calc(11.5px * var(--ssb-float-fs, 1)); color:var(--ssb-text-sub); font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }
 /* 陈旧只给一个圆点: 告警色作 10px 正文在亮色主题上对比度不足, 颜色不当唯一信号, 文案由 aria-label 与 title 承担 */
 .ssb-float-stamp-stale::before { content:''; display:inline-block; width:6px; height:6px; margin-right:4px; border-radius:50%; background:var(--ssb-warn); vertical-align:middle; }
 /* 铃铛是开关不是动作: 打开后填实并取主色, 空心时与其它图标同色; 与右侧两个按钮成组, 不夹在时刻后面 */
@@ -4359,16 +4368,16 @@ window.__ModuleLoader__.load({
 .ssb-float-row-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* 代码用小号淡字: 只说清"是哪只", 不跟名称抢注意力 */
 /* 代号只在标题与悬停卡片上出现, 压到最小的可读字号, 不跟名称抢注意力 */
-.ssb-float-code { flex:none; font-size:8px; font-weight:400; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; }
-.ssb-float-count { flex:none; align-self:center; min-width:16px; padding:0 6px; border-radius:999px; background:var(--ssb-bg-muted); color:var(--ssb-text-sub); font-size:10px; line-height:16px; text-align:center; font-variant-numeric:tabular-nums; }
-.ssb-float-row-price { font-size:11px; }
-.ssb-float-row-pct { width:52px; text-align:right; font-size:10px; }
+.ssb-float-code { flex:none; font-size:calc(9.5px * var(--ssb-float-fs, 1)); font-weight:400; color:var(--ssb-text-dim); font-variant-numeric:tabular-nums; }
+.ssb-float-count { flex:none; align-self:center; min-width:16px; padding:0 6px; border-radius:999px; background:var(--ssb-bg-muted); color:var(--ssb-text-sub); font-size:calc(11.5px * var(--ssb-float-fs, 1)); line-height:16px; text-align:center; font-variant-numeric:tabular-nums; }
+.ssb-float-row-price { font-size:calc(12px * var(--ssb-float-fs, 1)); }
+.ssb-float-row-pct { width:calc(52px * var(--ssb-float-fs, 1)); text-align:right; font-size:calc(11.5px * var(--ssb-float-fs, 1)); }
 /* 列表模式一行三列: 名称/现价/当日涨跌, 每只票固定一行, 不换行; 代号进悬停卡片 */
 /* 返回: 图标 + 主色浅底, 一眼是「可点的动作」而不是灰色装饰。不用橙/红: 本包语义里橙=告警、红=危险,
    导航动作染成那两色会被读成破坏性操作。只在图形模式出现, 不占列表模式的标题条 */
 .ssb-float-back { width:20px; height:20px; display:inline-flex; align-items:center; justify-content:center; padding:0; font:inherit; color:var(--ssb-accent); background:var(--ssb-accent-wash); border:0; border-radius:var(--ssb-radius-sm); cursor:pointer; }
 .ssb-float-back:hover { color:var(--ssb-on-accent); background:var(--ssb-accent); }
-.ssb-float-picker .ssb-switch { font-size:10px; }
+.ssb-float-picker .ssb-switch { font-size:calc(11.5px * var(--ssb-float-fs, 1)); }
 .ssb-dot { display:inline-block; width:6px; height:6px; border-radius:50%; background:var(--ssb-ok); flex:0 0 auto; }.ssb-dot.ssb-dot-warn { background:var(--ssb-warn); }.ssb-dot.ssb-dot-danger { background:var(--ssb-danger); }.ssb-dot.ssb-dot-idle { background:var(--ssb-text-dim); }
 .ssb-facts { display:grid; grid-template-columns:1fr 1fr; gap:8px; border-top:1px solid var(--ssb-border); padding-top:16px; margin-top:16px; }.ssb-mark-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }.ssb-mark-row { display:grid; grid-template-columns:44px minmax(0,1fr) 72px auto; align-items:center; gap:8px; min-height:32px; border-bottom:1px solid var(--ssb-border); }.ssb-mark-row:last-child { border-bottom:0; }.ssb-mark-row .ssb-number { justify-self:end; }.ssb-mark-row .ssb-button { min-height:24px; padding:2px 8px; border-color:transparent; }.ssb-mark-row .ssb-button:hover { background:color-mix(in srgb, var(--ssb-danger) 10%, transparent); }.ssb-mark-kind { color:var(--ssb-text-sub); font-size:11px; }.ssb-mark-pct { justify-self:end; font-variant-numeric:tabular-nums; }.ssb-credential { display:grid; gap:8px; justify-items:start; }.ssb-credential .ssb-field { width:100%; }.ssb-credential-actions { display:flex; align-items:center; gap:8px; }.ssb-facts dt { color:var(--ssb-text-sub); }.ssb-facts dd { margin:0; text-align:right; overflow-wrap:anywhere; font-family:var(--ds-font-family-code); }.ssb-detail-forms { display:grid; gap:12px; border-top:1px solid var(--ssb-border); padding-top:16px; margin-top:16px; }.ssb-forms-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }.ssb-forms-head h3 { margin:0; font-size:12px; font-weight:600; color:var(--ssb-text-sub); }.ssb-forms-actions { margin:0; }.ssb-forms-body { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px 32px; align-items:start; }.ssb-form-block { display:grid; gap:8px; align-content:start; min-width:0; max-width:480px; }.ssb-form-block h4 { margin:0; font-size:11px; font-weight:400; color:var(--ssb-text-dim); }.ssb-inline-form { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }.ssb-inline-field { display:flex; align-items:center; gap:8px; min-width:0; }.ssb-field-label { flex:0 0 auto; color:var(--ssb-text-sub); font-size:12px; }.ssb-root .ssb-inline-form input { min-height:28px; padding:4px 8px; font-size:12px; }.ssb-input-num { width:112px; }.ssb-input-group,.ssb-input-alias { width:168px; }.ssb-form-hint { margin:0; color:var(--ssb-text-dim); font-size:11px; }.ssb-form-error { color:var(--ssb-text-sub); font-size:11px; }.ssb-seg { display:inline-flex; height:28px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-sm); overflow:hidden; background:var(--ssb-bg); }.ssb-seg-opt { border:0; background:transparent; color:var(--ssb-text-sub); font:inherit; font-size:12px; padding:0 10px; cursor:pointer; transition:background .15s; }.ssb-seg-opt + .ssb-seg-opt { border-left:1px solid var(--ssb-border); }.ssb-seg-opt:hover { background:var(--dsw-alias-interactive-bg-hover); }.ssb-seg-opt.ssb-seg-on { background:var(--ssb-accent-wash); color:var(--ssb-accent); font-weight:500; }
 .ssb-settings-head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; }.ssb-settings-intro { min-width:0; display:grid; gap:6px; }.ssb-settings-intro p { margin:0; }
@@ -4435,16 +4444,24 @@ window.__ModuleLoader__.load({
 .ssb-kline-tip-time { color:var(--ssb-text); }.ssb-kline-skeleton { height:340px; border:1px dashed var(--ssb-border); border-radius:var(--ssb-radius-sm); display:flex; align-items:center; justify-content:center; color:var(--ssb-text-sub); margin-bottom:8px; }
 .ssb-detail-grid { display:grid; grid-template-columns:minmax(0,1fr) 240px; gap:16px; align-items:start; }.ssb-detail-side { min-width:0; }.ssb-detail-side .ssb-facts { grid-template-columns:auto minmax(0,1fr); gap:6px 12px; }.ssb-detail-side .ssb-facts dt { white-space:nowrap; }
 .ssb-empty { padding:48px 16px; color:var(--ssb-text-sub); text-align:center; font-size:14px; }.ssb-banner { border:1px solid var(--ssb-border); border-left:3px solid var(--ssb-warn); border-radius:var(--ssb-radius-sm); padding:12px; margin:12px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }.ssb-banner-ok { border-left-color:var(--ssb-ok); }.ssb-error { border-left-color:var(--ssb-danger); }.ssb-banner-floating { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:80; width:min(720px,92vw); margin:0; background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); }.ssb-banner p { margin:0; }.ssb-search-view,.ssb-info-view,.ssb-flow-view { max-width:760px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg); padding-bottom:4px; }
-/* 云图: 弹性行布局, 块的宽高一起随权重变; 权重已由数据侧压过, 这里只负责铺满一行 */
-.ssb-flow-grid { position:relative; width:100%; height:520px; }
-.ssb-flow-tile { position:absolute; box-sizing:border-box; overflow:hidden; border:1px solid var(--ssb-bg); border-radius:2px; }
+/* 云图: 绝对定位铺满, 面积严格等于权重占比 —— flex 会把每行撑满, 面积就跟权重无关了 */
+.ssb-flow-view { max-width:none; }
+.ssb-flow-grid { position:relative; width:100%; height:560px; }
+/* 板块色就是它的涨跌幅: 云图靠面积+颜色两个维度读盘, 只给文字上色等于没有颜色维度 */
+.ssb-flow-tile { position:absolute; box-sizing:border-box; overflow:hidden; border-radius:2px; background:color-mix(in srgb,var(--ssb-text-dim) 22%,transparent); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px; }
+/* 底板取涨跌色本身(容器不留 color, currentColor 就是 ssb-up/down 给的色), 文字单独压白 */
+.ssb-flow-tile.ssb-up::before, .ssb-flow-tile.ssb-down::before { content:''; position:absolute; inset:0; background:currentColor; opacity:.9; }
+.ssb-flow-tile > .ssb-flow-name, .ssb-flow-tile > .ssb-flow-pct { color:#fff; }
 /* 内层个股铺满行业块: 行业色只是底, 个股各自按涨跌上色 */
 .ssb-flow-inner { position:absolute; inset:0; }
-.ssb-flow-stock { position:absolute; box-sizing:border-box; border:1px solid rgb(0 0 0 / 25%); display:flex; align-items:center; justify-content:center; overflow:hidden; font-size:11px; color:#fff; }
-/* 行业名压在最上层: 个股铺进来后不能被遮掉 */
-.ssb-flow-name, .ssb-flow-pct { position:relative; z-index:1; text-shadow:0 1px 2px rgb(0 0 0 / 55%); }
-.ssb-flow-name { font-size:12px; line-height:16px; text-align:center; word-break:break-all; }
-.ssb-flow-pct { font-size:11px; line-height:16px; opacity:.85; }
+.ssb-flow-stock { position:absolute; box-sizing:border-box; border:1px solid color-mix(in srgb,var(--ssb-bg) 60%,transparent); display:flex; align-items:center; justify-content:center; overflow:hidden; font-size:10px; }
+.ssb-flow-stock.ssb-up::before, .ssb-flow-stock.ssb-down::before { content:''; position:absolute; inset:0; background:currentColor; opacity:.95; }
+.ssb-flow-stock > .ssb-flow-stock-name { color:#fff; }
+/* 行业名压在最上层: 个股铺进来后不能被遮掉; 不换行不拆字, 挤不下就省略 */
+.ssb-flow-name, .ssb-flow-pct { position:relative; z-index:1; max-width:100%; padding:0 4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-shadow:0 1px 2px rgb(0 0 0 / 45%); }
+.ssb-flow-name { font-size:12px; line-height:16px; font-weight:600; }
+.ssb-flow-pct { font-size:11px; line-height:15px; font-variant-numeric:tabular-nums; }
+.ssb-flow-stock-name { font-size:10px; line-height:12px; padding:0 2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-shadow:0 1px 2px rgb(0 0 0 / 45%); }
 /* 快讯: 时间是等宽数字的窄列, 标题占满剩余宽度, 原文链接贴右; 重要条目只加粗不换色, 避免与涨跌色混淆 */
 .ssb-info-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }
 .ssb-info-row { display:flex; align-items:flex-start; gap:12px; padding:10px 0; border-top:.5px solid var(--ssb-border); }.ssb-info-row:first-child { border-top:0; }
@@ -4560,7 +4577,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, treemapLayout, mergeTinyWeights, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, treemapLayout, mergeTinyWeights, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

@@ -168,3 +168,15 @@ test('刷新证券的对象形态拒绝与市场不符的代码', () => {
   assert.equal(refreshSecuritiesSchema.safeParse([{ id: 'XNAS:equity:aapl', exchange: 'XNAS', code: 'aapl' }]).success, false, '美股代码大写')
   assert.equal(refreshSecuritiesSchema.safeParse([{ id: 'XSHG:equity:600519', exchange: 'XNAS', code: '600519' }]).success, false, '身份与市场不一致')
 })
+
+// 悬浮窗字号要能调: 默认值不能动, 否则老用户升级后字号突变
+test('悬浮窗字号有偏好字段, 默认沿用现状', async () => {
+  const { preferencesSchema, DEFAULT_FLOAT_FONT_SCALE, FLOAT_FONT_SCALES } = await import('../src/schemas.mjs')
+  assert.ok(FLOAT_FONT_SCALES.includes(DEFAULT_FLOAT_FONT_SCALE), '默认值在可选档位里')
+  assert.equal(DEFAULT_FLOAT_FONT_SCALE, 1, '默认就是 1 倍, 升级不改变观感')
+  // 缺字段时归一成默认值, 存量配置读得进来
+  const parsed = preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up' })
+  assert.equal(parsed.floatFontScale, DEFAULT_FLOAT_FONT_SCALE)
+  // 非法档位必须拒, 不能写进配置后渲染成更大或更小
+  assert.throws(() => preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up', floatFontScale: 7 }))
+})

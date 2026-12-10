@@ -128,3 +128,18 @@ test('CF09 行业块内按个股市值铺个股', async () => {
   assert.ok(stocks.length === 2, '两只个股各一块')
   assert.ok(Math.abs(area(stocks[0]) / area(stocks[1]) - 3) < 0.01, '面积比等于市值比 3:1')
 })
+
+// 云图靠面积和颜色两个维度读盘。样式退化成"只有边框没有底色"或"文字被拆成竖排",
+// 图形就废了, 而单测数字全绿也发现不了 —— 这条锁住样式本身的几个要害
+test('CF10 云图样式: 有底色、不拆字、不裁切文字', () => {
+  const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
+  const block = source.slice(source.indexOf('/* 云图: 绝对定位铺满'), source.indexOf('/* 快讯: 时间是等宽数字的窄列'))
+  assert.ok(block.length > 0, '找得到云图样式段')
+  // 涨跌两个方向都要有底板, 否则块是透明的, 只剩边框
+  assert.match(block, /\.ssb-flow-tile\.ssb-up::before[^{]*\{[^}]*background:currentColor/, '涨块有底色')
+  assert.match(block, /\.ssb-flow-tile\.ssb-down::before[^{]*\{[^}]*background:currentColor/, '跌块有底色')
+  // 拆字会让"玻璃行业"变成竖排, 块再大也读不出来
+  assert.doesNotMatch(block, /word-break:\s*break-all/, '行业名不能拆字')
+  assert.match(block, /white-space:nowrap/, '行业名不换行')
+  assert.doesNotMatch(block, /flex:1 1 96px/, '不能再回到 flex 均分布局, 那样面积维度会消失')
+})

@@ -1081,3 +1081,20 @@ test('极小价格的两点仍能算出涨跌幅', async () => {
   const ratio = Number(far.last) / Number(far.previousClose)
   assert.ok(Math.abs(ratio - 1.3256) < 1e-9, '两点各自可读时比值仍是真值')
 })
+
+// 字号要真的跟着设置变: 只写进偏好不接进样式, 用户改了也看不出变化
+test('悬浮窗字号由偏好驱动, 非法值退回 1 倍', async () => {
+  const { plugin } = await loadClientWithReact()
+  const { floatFontOf } = plugin.__testing
+  assert.equal(floatFontOf(1), 1, '默认 1 倍')
+  assert.equal(floatFontOf(1.5), 1.5, '放大档位')
+  // 缺失或非法值退回 1 倍, 不能让悬浮窗字号变成 NaN
+  for (const bad of [undefined, null, 'big', NaN, 0, -1]) assert.equal(floatFontOf(bad), 1, `非法值 ${String(bad)} 退回 1 倍`)
+})
+
+test('悬浮窗样式里的字号全部走缩放变量', async () => {
+  const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
+  // 悬浮窗相关的裸 px 字号必须清零: 漏一处就有一处不跟着调
+  const bare = source.split(String.fromCharCode(10)).filter(line => /^\s*\.ssb-float/.test(line) && /font-size:[0-9.]+px/.test(line))
+  assert.deepEqual(bare, [], `这些行还是硬编码字号: ${bare.join(' | ')}`)
+})
