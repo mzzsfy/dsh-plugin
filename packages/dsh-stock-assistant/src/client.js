@@ -3627,7 +3627,26 @@ window.__ModuleLoader__.load({
     const pctTextOf = value => Number.isFinite(value) ? `${signed(value.toFixed(2))}%` : '—'
     // 面积口径: 成分股数不是"规模", 成交额才是。让用户自己选看哪个维度
     // 画布尺寸: treemap 按像素切分, 与 CSS 里的高度保持一致
-    const FLOW_CANVAS_W = 900, FLOW_CANVAS_H = 520
+    // 画布高度固定, 宽度取容器实测值: 写死宽度会让布局与容器对不上, 右侧留白、文字被裁
+    const FLOW_CANVAS_H = 560
+    // 量不到宽度(首帧/无 DOM 环境)时用这个兜底: 按 0 宽布局会把所有块算到同一处
+    const FLOW_FALLBACK_W = 900
+    const useFlowWidth = () => {
+      const ref = React.useRef(null)
+      const [width, setWidth] = React.useState(FLOW_FALLBACK_W)
+      React.useEffect(() => {
+        const node = ref.current
+        if (!node) return undefined
+        const follow = () => { if (node.clientWidth > 0) setWidth(node.clientWidth) }
+        follow()
+        // 面板会随侧栏开合改宽度, 只用首帧宽度会在折叠时把图撑出容器
+        if (typeof ResizeObserver === 'undefined') return undefined
+        const observer = new ResizeObserver(follow)
+        observer.observe(node)
+        return () => observer.disconnect()
+      }, [])
+      return [ref, width]
+    }
     const FLOW_SIZES = [['amount', '成交额'], ['volume', '成交量'], ['count', '成分股']]
     const FLOW_SIZE_KEYS = FLOW_SIZES.map(([key]) => key)
     // 某个口径整列都缺时按顺序退回: 全部画成 0 面积等于图消失
@@ -3645,102 +3664,204 @@ window.__ModuleLoader__.load({
       const total = values.reduce((sum, value) => sum + value, 0)
       return items.map((item, index) => ({ ...item, sizeKey: key, weight: total > 0 ? values[index] / total : 1 / items.length }))
     }
-    // squarified treemap: 按面积比例切矩形, 每行取最接近正方形的切法。
-    // flex 布局做不出真云图 —— 弹性盒子会把每行撑满, 最后所有块一样大, 面积维度等于没有
-    // 小于这个边长的块肉眼看不见, 只会把大块切出锯齿: 把它们并进同一块
-    const FLOW_MIN_SIDE = 2
-    // 被并进来的小块合成一块, 用一个不会与真实板块冲突的 code
-    const FLOW_OTHERS_CODE = '__others__'
-    // 权重过分倾斜时(49 个板块里既有 1400 亿也有 5 亿), 逐块切会得到一堆看不见的碎条。
-    // 先把太小的权重并入最后一块, 保证每个可见块都有可读面积
-    const mergeTinyWeights = (weights, width, height) => {
-      const total = weights.reduce((sum, value) => sum + value, 0)
-      if (!(total > 0) || !(width > 0) || !(height > 0)) return weights
-      // 判断依据是"能分到多长的一条边": 面积够但被切成长条一样看不见
-      const minShare = FLOW_MIN_SIDE / Math.max(width, height)
-      const big = [], small = []
-      for (const weight of weights) (weight / total >= minShare ? big : small).push(weight)
-      if (!small.length) return weights
-      // 全部都很小(例如内层很多微盘股)时不能合并到只剩一块, 那等于没有内容
-      if (!big.length) return weights
-      const merged = small.reduce((sum, value) => sum + value, 0)
-      return [...big, merged]
-    }
-    const treemapLayout = (weights, width, height) => {
+// 云图几何与绘制: 只算坐标与像素, 不碰 DOM。
+    // 用 canvas 而不是嵌套 div —— 个股动辄几百上千块, DOM 方案下每块都是节点,
+    // 亚像素舍入会在块之间露白缝, 文字只能靠猜宽, 缩放平移更无从下手。
+    // 这里一次算清几何、一次画完, 命中测试直接在几何上做
+    const CLOUD_OTHERS = '__others__'
+    // 块小到看不见时并进相邻块: 逐块切会得到一堆碎条, 还把大块啃出锯齿
+    const CLOUD_MIN_SIDE = 2
+    // 能读出字的最小尺寸: 再小就只留颜色, 详情走悬浮提示
+    const CLOUD_LABEL_MIN_W = 34, CLOUD_LABEL_MIN_H = 26
+    // 市值单位是万元, 以元展示
+    const MARKET_CAP_YUAN = 10000
+    // squarified treemap: 沿短边成行, 行长变差前收手, 切出的块尽量接近正方形。
+    // 最后一格吃剩余空间, 逐块累加的舍入误差全由它吸收, 否则相邻块之间必留一条缝
+    const squarify = (weights, width, height) => {
       const total = weights.reduce((sum, value) => sum + value, 0)
       if (!(total > 0) || !(width > 0) || !(height > 0)) return weights.map(() => ({ x: 0, y: 0, w: 0, h: 0 }))
       const areas = weights.map(value => value / total * width * height)
       const out = new Array(weights.length)
       let x = 0, y = 0, w = width, h = height, index = 0
       while (index < areas.length) {
-        // 短的边决定这一行的方向: 沿短边切出来的块更接近正方形
         const side = Math.min(w, h)
-        let row = [index], rowSum = areas[index]
+        const row = [index]
+        let rowSum = areas[index]
         let best = Math.max(rowSum / side, (side * side) / rowSum)
-        // 逐个尝试并入当前行, 长宽比变差就收手
         while (index + row.length < areas.length) {
-          const next = areas[index + row.length]
-          const nextSum = rowSum + next
+          const nextSum = rowSum + areas[index + row.length]
           const worst = Math.max(nextSum / side, (side * side) / nextSum)
           if (worst > best) break
           row.push(index + row.length)
           rowSum = nextSum
           best = worst
         }
-        const thickness = rowSum / side
+        const horizontal = w >= h
+        // 行厚不能超过剩余空间, 否则这一行会顶出容器
+        const thickness = Math.max(0, Math.min(rowSum / side, horizontal ? w : h))
         let offset = 0
-        for (const i of row) {
-          const length = areas[i] / thickness
-          if (w >= h) out[i] = { x: x + offset, y, w: thickness, h: length }
-          else out[i] = { x, y: y + offset, w: length, h: thickness }
+        for (let k = 0; k < row.length; k += 1) {
+          const i = row[k]
+          const length = k === row.length - 1 ? Math.max(0, side - offset) : Math.min(areas[i] / thickness, side - offset)
+          out[i] = horizontal ? { x: x + offset, y, w: thickness, h: length } : { x, y: y + offset, w: length, h: thickness }
           offset += length
         }
-        if (w >= h) { x += thickness; w -= thickness } else { y += thickness; h -= thickness }
+        if (horizontal) { x += thickness; w -= thickness } else { y += thickness; h -= thickness }
         index += row.length
       }
       return out
     }
-    // 板块云图: 面积=成分股数, 颜色=涨跌幅。只有沪深有来源, 其他市场明说没有
-    // 双层云图: 外层行业按面积切, 内层个股按市值切
-    // 内层: 个股市值决定面积, 没有市值退回成交额, 再没有就等分 —— 不能让它们消失
-    const flowStockCells = (stocks, box) => {
-      const sizes = stocks.map(item => item.marketCap > 0 ? item.marketCap : (item.amount ?? 0))
-      const total = sizes.reduce((sum, value) => sum + value, 0)
-      const weights = total > 0 ? sizes.map(value => value / total) : sizes.map(() => 1 / sizes.length)
-      const cells = treemapLayout(weights, box.w, box.h)
-      return stocks.map((item, index) => h('div', {
-        key: item.id,
-        className: `ssb-flow-stock ssb-number${toneClass(item.changePct)}`,
-        style: { left: `${cells[index].x}px`, top: `${cells[index].y}px`, width: `${cells[index].w}px`, height: `${cells[index].h}px` },
-        title: `${item.name} · ${pctTextOf(item.changePct)}${Number.isFinite(item.marketCap) ? ` · 市值 ${formatAmount(item.marketCap * MARKET_CAP_UNIT)}` : ''}`,
-      }, cells[index].w > FLOW_STOCK_LABEL_W && cells[index].h > FLOW_STOCK_LABEL_H ? h('span', { className: 'ssb-flow-stock-name' }, item.name) : null))
+    // 太小的板块并成一块: 判断依据是能分到多长的一条边, 面积够但被切成窄条一样看不见
+    const mergeTinyWeights = (weights, width, height) => {
+      const total = weights.reduce((sum, value) => sum + value, 0)
+      if (!(total > 0) || !(width > 0) || !(height > 0)) return weights
+      const minShare = CLOUD_MIN_SIDE / Math.max(width, height)
+      const big = [], small = []
+      for (const weight of weights) (weight / total >= minShare ? big : small).push(weight)
+      // 全都小或全都不小: 合并等于没有内容, 原样返回
+      if (!small.length || !big.length) return weights
+      return [...big, small.reduce((sum, value) => sum + value, 0)]
     }
-    // 上游市值单位是万元, 展示统一成元
-    const MARKET_CAP_UNIT = 10000
-    // 块太小时不写名字: 挤在里面只会糊成一团, 悬浮提示仍然给得出
-    const FLOW_STOCK_LABEL_W = 54, FLOW_STOCK_LABEL_H = 30
-
-    function FlowGrid({ board, tiles }) {
-      // 太小的板块并成一块, 否则 49 个板块里那十几个微小的会被切成看不见的碎条,
-      // 还把相邻的大块啃出锯齿。合并后仍是一块可见面积, 悬浮能看到是哪些
-      const merged = mergeTinyWeights(tiles.map(tile => tile.weight), FLOW_CANVAS_W, FLOW_CANVAS_H)
-      const shown = merged.length === tiles.length ? tiles : [...tiles.slice(0, merged.length - 1), {
-        code: FLOW_OTHERS_CODE, name: `其他 ${tiles.length - merged.length + 1} 个`, changePct: null, weight: merged[merged.length - 1], others: tiles.slice(merged.length - 1),
-      }]
-      const boxes = treemapLayout(shown.map(tile => tile.weight), FLOW_CANVAS_W, FLOW_CANVAS_H)
-      return h('div', { className: 'ssb-flow-grid', 'aria-label': '板块涨跌云图' }, shown.map((tile, index) => {
-        const box = boxes[index]
-        const stocks = board.members?.[tile.code] ?? []
-        return h('div', {
-          key: tile.code,
-          className: `ssb-flow-tile ssb-number${toneClass(tile.changePct)}`,
-          style: { left: `${box.x}px`, top: `${box.y}px`, width: `${box.w}px`, height: `${box.h}px` },
-          title: `${tile.name}${Number.isFinite(tile.count) ? ` · ${tile.count} 只` : ''} · ${pctTextOf(tile.changePct)}`,
-        },
-        stocks.length ? h('div', { className: 'ssb-flow-inner' }, flowStockCells(stocks, box)) : null,
-        h('span', { className: 'ssb-flow-name' }, tile.name),
-        h('span', { className: 'ssb-flow-pct' }, pctTextOf(tile.changePct)))
-      }))
+    // 合并块的涨跌按权重加权, 没有涨跌时给平盘 0 而不是 null —— 没有色就没有底板
+    const weightedPctOf = items => {
+      const known = items.filter(item => Number.isFinite(item.changePct))
+      const weight = known.reduce((sum, item) => sum + (Number.isFinite(item.weight) ? item.weight : 0), 0)
+      if (!(weight > 0)) return 0
+      return known.reduce((sum, item) => sum + item.changePct * item.weight, 0) / weight
+    }
+    const mergeSectors = (sectors, width, height) => {
+      const merged = mergeTinyWeights(sectors.map(s => s.weight), width, height)
+      if (merged.length === sectors.length) return sectors
+      const kept = sectors.slice(0, merged.length - 1)
+      const rest = sectors.slice(merged.length - 1)
+      return [...kept, { code: CLOUD_OTHERS, name: `其他 ${rest.length} 个`, changePct: weightedPctOf(rest), weight: merged[merged.length - 1], others: rest }]
+    }
+    // 外层板块按权重切, 内层个股按市值切。内层坐标平移回画布坐标系, 命中测试不必关心嵌套
+    const layoutCloud = ({ sectors, members, width, height }) => {
+      const prepared = mergeSectors(sectors.map(tile => ({
+        code: tile.code,
+        name: tile.name,
+        changePct: Number.isFinite(tile.changePct) ? tile.changePct : null,
+        // 权重优先用上游算好的占比; 没给就按成交额自己归一, 口径与流图一致
+        weight: Number.isFinite(tile.weight) && tile.weight > 0
+          ? tile.weight
+          : (Number.isFinite(tile.amount) && tile.amount > 0 ? tile.amount : 0),
+      })), width, height)
+      const boxes = squarify(prepared.map(s => s.weight), width, height)
+      const tiles = prepared.map((sector, index) => ({ ...sector, ...boxes[index] }))
+      const stocks = []
+      for (const tile of tiles) {
+        const list = members?.[tile.code] ?? []
+        if (!list.length) continue
+        // 没有市值退回成交额, 再没有就等分 —— 不能让这些票凭空消失
+        const sizes = list.map(item => Number.isFinite(item.marketCap) && item.marketCap > 0 ? item.marketCap : (Number.isFinite(item.amount) && item.amount > 0 ? item.amount : 0))
+        const sum = sizes.reduce((acc, value) => acc + value, 0)
+        const cells = squarify(sum > 0 ? sizes : sizes.map(() => 1), tile.w, tile.h)
+        list.forEach((item, index) => stocks.push({
+          id: item.id,
+          code: tile.code,
+          name: item.name,
+          changePct: Number.isFinite(item.changePct) ? item.changePct : null,
+          marketCap: item.marketCap,
+          x: tile.x + cells[index].x,
+          y: tile.y + cells[index].y,
+          w: cells[index].w,
+          h: cells[index].h,
+        }))
+      }
+      return { tiles, stocks, width, height }
+    }
+    // 个股压在板块之上, 所以先查个股: 反过来点内层永远只能拿到板块
+    const hitTest = (plan, x, y) => {
+      for (const cell of plan.stocks) if (x >= cell.x && x < cell.x + cell.w && y >= cell.y && y < cell.y + cell.h) return cell
+      for (const cell of plan.tiles) if (x >= cell.x && x < cell.x + cell.w && y >= cell.y && y < cell.y + cell.h) return cell
+      return null
+    }
+    const cloudPctText = pct => Number.isFinite(pct) ? `${signed(pct.toFixed(2))}%` : '—'
+    const fitsCloudLabel = (cell, text) => cell.h >= CLOUD_LABEL_MIN_H && cell.w >= Math.max(CLOUD_LABEL_MIN_W, String(text ?? '').length * 11 + 4)
+    const paintCloud = (ctx, plan, { dpr = 1, theme } = {}) => {
+      const scale = dpr > 0 ? dpr : 1
+      ctx.canvas.width = Math.round(plan.width * scale)
+      ctx.canvas.height = Math.round(plan.height * scale)
+      ctx.save()
+      ctx.scale(scale, scale)
+      const colorOf = pct => !Number.isFinite(pct) ? theme.flat : pct > 0 ? theme.up : pct < 0 ? theme.down : theme.flat
+      // 先铺板块再用个股覆盖: 没有成分股的板块保留自身颜色
+      for (const tile of plan.tiles) {
+        ctx.fillStyle = colorOf(tile.changePct)
+        ctx.fillRect(tile.x, tile.y, tile.w, tile.h)
+      }
+      for (const cell of plan.stocks) {
+        ctx.fillStyle = colorOf(cell.changePct)
+        ctx.fillRect(cell.x, cell.y, cell.w, cell.h)
+      }
+      // 描边只画板块边界: 个股之间靠颜色差自己分辨, 逐块描边会在密集区织成一张白网,
+      // 把本来就看不清的色块彻底糊掉
+      ctx.strokeStyle = theme.border
+      ctx.lineWidth = 1
+      for (const tile of plan.tiles) ctx.strokeRect(tile.x + 0.5, tile.y + 0.5, Math.max(0, tile.w - 1), Math.max(0, tile.h - 1))
+      ctx.fillStyle = theme.text
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      for (const cell of plan.stocks) {
+        if (!fitsCloudLabel(cell, cell.name)) continue
+        ctx.font = '11px system-ui, sans-serif'
+        ctx.fillText(cell.name, cell.x + cell.w / 2, cell.y + cell.h / 2)
+      }
+      for (const tile of plan.tiles) {
+        if (!fitsCloudLabel(tile, tile.name)) continue
+        ctx.font = '600 12px system-ui, sans-serif'
+        ctx.fillText(tile.name, tile.x + tile.w / 2, tile.y + tile.h / 2 - 8)
+        ctx.font = '11px system-ui, sans-serif'
+        ctx.fillText(cloudPctText(tile.changePct), tile.x + tile.w / 2, tile.y + tile.h / 2 + 8)
+      }
+      ctx.restore()
+    }
+    const cloudThemeOf = node => {
+      const style = node && typeof getComputedStyle === 'function' ? getComputedStyle(node) : null
+      const read = name => style?.getPropertyValue(name)?.trim()
+      return {
+        up: read('--ssb-danger') || '#d9434a',
+        down: read('--ssb-ok') || '#2f9e5f',
+        flat: read('--ssb-text-dim') || '#999999',
+        text: '#ffffff',
+        border: 'rgba(0, 0, 0, 0.35)',
+      }
+    }
+    // 悬浮与下钻共用一份命中: 鼠标位置换算成画布坐标再查
+    function FlowCanvas({ plan, onPick }) {
+      const ref = React.useRef(null)
+      const [tip, setTip] = React.useState(null)
+      const hoverRef = React.useRef(null)
+      React.useEffect(() => {
+        const ctx = ref.current?.getContext?.('2d')
+        if (!ctx) return
+        paintCloud(ctx, plan, { dpr: Math.max(1, globalThis.devicePixelRatio || 1), theme: cloudThemeOf(ref.current) })
+      }, [plan])
+      const at = event => {
+        const box = ref.current.getBoundingClientRect()
+        // 画布按 CSS 尺寸布局、按 dpr 放大像素, 所以坐标要用 CSS 尺寸换算回逻辑坐标
+        return { x: (event.clientX - box.left) * (plan.width / box.width), y: (event.clientY - box.top) * (plan.height / box.height) }
+      }
+      const describe = cell => `${cell.name} · ${cloudPctText(cell.changePct)}${Number.isFinite(cell.marketCap) ? ` · 市值 ${formatAmount(cell.marketCap * MARKET_CAP_YUAN)}` : ''}`
+      return h('div', { className: 'ssb-flow-canvas-wrap' },
+        h('canvas', {
+          ref,
+          className: 'ssb-flow-canvas',
+          'aria-label': '板块涨跌云图',
+          style: { width: `${plan.width}px`, height: `${plan.height}px` },
+          onMouseMove: event => {
+            const spot = at(event)
+            const cell = hitTest(plan, spot.x, spot.y)
+            hoverRef.current = cell
+            setTip(cell ? { text: describe(cell), x: spot.x, y: spot.y } : null)
+          },
+          onMouseLeave: () => { hoverRef.current = null; setTip(null) },
+          // 点板块下钻到个股, 点个股没有更深一层
+          onClick: () => { const cell = hoverRef.current; if (cell && cell.code !== CLOUD_OTHERS && !cell.id) onPick(cell.code) },
+        }),
+        // 几百个块里大多数写不下名字, 只有靠悬浮才能认出是哪只票
+        tip ? h('div', { className: 'ssb-flow-tip', style: { left: `${tip.x + 12}px`, top: `${tip.y + 12}px` } }, tip.text) : null)
     }
 
     function FlowView({ runtime, state }) {
@@ -3749,17 +3870,23 @@ window.__ModuleLoader__.load({
       const market = view.flowMarket || 'XSHG'
       const refresh = () => runtime.loadFlow(market)
       React.useEffect(() => { if (!board || board.market !== market) refresh() }, [market])
+      const [gridRef, gridWidth] = useFlowWidth()
       const sizeKey = view.flowSize || 'amount'
       const tiles = board?.market === market && board.items?.length ? flowTiles(board.items, sizeKey) : []
+      // 下钻: 选中的板块独占整张图, 内层铺它的个股。没有成分股就没法下钻, 点了当没点
+      const drilled = view.flowSector ? tiles.find(tile => tile.code === view.flowSector) : null
+      const scope = drilled && board.members?.[drilled.code]?.length ? [drilled] : tiles
       // 面积口径由数据决定: 整列缺数据时会退回上一个可用口径, 提示里要说清实际用的是哪个
       const usedSize = tiles[0]?.sizeKey ?? sizeKey
       const sizeLabel = FLOW_SIZES.find(([key]) => key === usedSize)?.[1] ?? ''
-      return h('section', { className: 'ssb-flow-view' },
+      return h('section', { className: 'ssb-flow-view', ref: gridRef },
         h('div', { className: 'ssb-panel-head' }, h('h2', null, '板块云图'),
           h('div', { className: 'ssb-toolbar' },
             ...FLOW_MARKETS.map(([id, label]) => h(Button, { key: id, primary: market === id, 'aria-pressed': market === id, onClick: () => runtime.updateView({ flowMarket: id }) }, label)),
             // 面积口径: 换一个维度看同一批板块, 成分股数看的是广度, 成交额看的是资金
             ...FLOW_SIZES.map(([key, label]) => h(Button, { key, primary: usedSize === key, 'aria-pressed': usedSize === key, title: `面积代表${label}`, onClick: () => runtime.updateView({ flowSize: key }) }, label)),
+            // 下钻后必须给一条退路, 否则进去就出不来
+            drilled ? h(Button, { onClick: () => runtime.updateView({ flowSector: null }) }, '返回全部板块') : null,
             h(Button, { disabled: busy.write || view.flowFetching, onClick: quiet(refresh) }, view.flowFetching ? '刷新中…' : '刷新'),
             h(Button, { onClick: () => runtime.updateView({ view: 'list' }) }, '返回自选'))),
         h('div', { className: 'ssb-panel-body' },
@@ -3770,7 +3897,7 @@ window.__ModuleLoader__.load({
           board?.unavailable ? h('p', { className: 'ssb-muted' }, `${marketLabelOf(board.market)}暂无板块数据：当前没有可用的板块来源。`) : null,
           // 真云图 = 双层嵌套: 外层按板块切矩形, 内层再按个股市值切分。
           // 单层平铺看不出"行业涨但只有一只涨", 而那正是云图存在的意义
-          tiles.length ? h(FlowGrid, { board, tiles, view }) : null,
+          tiles.length ? h(FlowCanvas, { plan: layoutCloud({ sectors: scope, members: board.members, width: gridWidth, height: FLOW_CANVAS_H }), onPick: code => runtime.updateView({ flowSector: code }) }) : null,
           board?.market === market && !tiles.length && !board.unavailable && !board.error
             ? h('p', { className: 'ssb-muted' }, view.flowFetching ? '正在获取板块数据…' : '点击「刷新」获取板块数据。') : null))
     }
@@ -4444,24 +4571,12 @@ window.__ModuleLoader__.load({
 .ssb-kline-tip-time { color:var(--ssb-text); }.ssb-kline-skeleton { height:340px; border:1px dashed var(--ssb-border); border-radius:var(--ssb-radius-sm); display:flex; align-items:center; justify-content:center; color:var(--ssb-text-sub); margin-bottom:8px; }
 .ssb-detail-grid { display:grid; grid-template-columns:minmax(0,1fr) 240px; gap:16px; align-items:start; }.ssb-detail-side { min-width:0; }.ssb-detail-side .ssb-facts { grid-template-columns:auto minmax(0,1fr); gap:6px 12px; }.ssb-detail-side .ssb-facts dt { white-space:nowrap; }
 .ssb-empty { padding:48px 16px; color:var(--ssb-text-sub); text-align:center; font-size:14px; }.ssb-banner { border:1px solid var(--ssb-border); border-left:3px solid var(--ssb-warn); border-radius:var(--ssb-radius-sm); padding:12px; margin:12px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }.ssb-banner-ok { border-left-color:var(--ssb-ok); }.ssb-error { border-left-color:var(--ssb-danger); }.ssb-banner-floating { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:80; width:min(720px,92vw); margin:0; background:var(--ssb-bg); box-shadow:var(--dsw-shadow-lv3); }.ssb-banner p { margin:0; }.ssb-search-view,.ssb-info-view,.ssb-flow-view { max-width:760px; border:1px solid var(--ssb-border); border-radius:var(--ssb-radius-md); background:var(--ssb-bg); padding-bottom:4px; }
-/* 云图: 绝对定位铺满, 面积严格等于权重占比 —— flex 会把每行撑满, 面积就跟权重无关了 */
+/* 云图: canvas 绘制。几何与像素由 paintCloud 一次算完, 这里只负责尺寸与悬浮层 */
 .ssb-flow-view { max-width:none; }
-.ssb-flow-grid { position:relative; width:100%; height:560px; }
-/* 板块色就是它的涨跌幅: 云图靠面积+颜色两个维度读盘, 只给文字上色等于没有颜色维度 */
-.ssb-flow-tile { position:absolute; box-sizing:border-box; overflow:hidden; border-radius:2px; background:color-mix(in srgb,var(--ssb-text-dim) 22%,transparent); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px; }
-/* 底板取涨跌色本身(容器不留 color, currentColor 就是 ssb-up/down 给的色), 文字单独压白 */
-.ssb-flow-tile.ssb-up::before, .ssb-flow-tile.ssb-down::before { content:''; position:absolute; inset:0; background:currentColor; opacity:.9; }
-.ssb-flow-tile > .ssb-flow-name, .ssb-flow-tile > .ssb-flow-pct { color:#fff; }
-/* 内层个股铺满行业块: 行业色只是底, 个股各自按涨跌上色 */
-.ssb-flow-inner { position:absolute; inset:0; }
-.ssb-flow-stock { position:absolute; box-sizing:border-box; border:1px solid color-mix(in srgb,var(--ssb-bg) 60%,transparent); display:flex; align-items:center; justify-content:center; overflow:hidden; font-size:10px; }
-.ssb-flow-stock.ssb-up::before, .ssb-flow-stock.ssb-down::before { content:''; position:absolute; inset:0; background:currentColor; opacity:.95; }
-.ssb-flow-stock > .ssb-flow-stock-name { color:#fff; }
-/* 行业名压在最上层: 个股铺进来后不能被遮掉; 不换行不拆字, 挤不下就省略 */
-.ssb-flow-name, .ssb-flow-pct { position:relative; z-index:1; max-width:100%; padding:0 4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-shadow:0 1px 2px rgb(0 0 0 / 45%); }
-.ssb-flow-name { font-size:12px; line-height:16px; font-weight:600; }
-.ssb-flow-pct { font-size:11px; line-height:15px; font-variant-numeric:tabular-nums; }
-.ssb-flow-stock-name { font-size:10px; line-height:12px; padding:0 2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-shadow:0 1px 2px rgb(0 0 0 / 45%); }
+.ssb-flow-canvas-wrap { position:relative; }
+.ssb-flow-canvas { display:block; width:100%; cursor:pointer; }
+/* 悬浮详情: 几百个块里大多数写不下名字, 只有靠它才能认出是哪只票 */
+.ssb-flow-tip { position:absolute; z-index:3; pointer-events:none; padding:4px 8px; border-radius:var(--ssb-radius-sm); background:var(--ssb-bg); border:1px solid var(--ssb-border); box-shadow:var(--dsw-shadow-lv3); color:var(--ssb-text); font-size:12px; line-height:16px; white-space:nowrap; }
 /* 快讯: 时间是等宽数字的窄列, 标题占满剩余宽度, 原文链接贴右; 重要条目只加粗不换色, 避免与涨跌色混淆 */
 .ssb-info-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; }
 .ssb-info-row { display:flex; align-items:flex-start; gap:12px; padding:10px 0; border-top:.5px solid var(--ssb-border); }.ssb-info-row:first-child { border-top:0; }
@@ -4577,7 +4692,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, treemapLayout, mergeTinyWeights, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { layoutCloud, hitTest, paintCloud, cloudPctText, CLOUD_OTHERS, createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, flowTiles, FLOW_SIZES, mergeTinyWeights, weightedPctOf, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

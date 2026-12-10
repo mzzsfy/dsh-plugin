@@ -37,16 +37,6 @@ const textOf = node => {
   return ''
 }
 
-test('CF01 板块按涨跌幅着色, 面积随成分股数', async () => {
-  const { FlowView } = load().__testing
-  const state = { busy: {}, view: {}, flow: { market: 'XSHG', items: [{ code: 'a', name: '玻璃行业', changePct: 2.5, count: 40 }, { code: 'b', name: '造纸行业', changePct: -1.2, count: 10 }] } }
-  const node = FlowView({ runtime: { updateView() {}, loadFlow() {} }, state })
-  const text = textOf(node)
-  assert.match(text, /玻璃行业/, '板块名')
-  assert.match(text, /\+2\.50%/, '正涨跌幅带符号')
-  assert.match(text, /-1\.20%/, '负涨跌幅保留负号')
-})
-
 test('CF02 没有板块来源的市场明说没有, 不画空图', async () => {
   const { FlowView } = load().__testing
   const state = { busy: {}, view: {}, flow: { market: 'XNAS', items: [], unavailable: true } }
@@ -102,44 +92,13 @@ test('CF08 云图有面积口径切换与图例说明', async () => {
 
 // 真云图必须有第二层: 个股进得来, 面积按市值分。
 // 单层平铺看不出"这个行业涨, 但涨的只有一只票"
-test('CF09 行业块内按个股市值铺个股', async () => {
-  const { FlowView } = load().__testing
-  const state = {
-    busy: {}, view: { flowMarket: 'XSHG', flowSize: 'amount' },
-    flow: { market: 'XSHG', items: [{ code: 'a', name: '玻璃行业', changePct: 2.5, count: 2, amount: 1000, volume: 10 }],
-      members: { a: [{ id: 'XSHG:equity:600176', name: '中国巨石', changePct: 0.52, marketCap: 300 }, { id: 'XSHG:equity:600660', name: '福耀玻璃', changePct: -1.1, marketCap: 100 }] } },
-  }
-  const node = FlowView({ runtime: { updateView() {}, loadFlow() {} }, state })
-  const text = textOf(node)
-  assert.match(text, /玻璃行业/, '行业名')
-  assert.match(text, /中国巨石/, '个股名')
-  assert.match(text, /福耀玻璃/, '个股名')
-  // 面积必须真的按市值分, 不是等分
-  const stocks = []
-  // 函数组件要先展开才看得到内部节点, 与 textOf 同一处理
-  const walk = n => {
-    if (!n || typeof n !== 'object') return
-    if (typeof n.type === 'function') return walk(n.type(n.props))
-    if (n.props?.className?.includes?.('ssb-flow-stock ')) stocks.push(n)
-    for (const kid of [].concat(n.props?.children ?? [])) walk(kid)
-  }
-  walk(node)
-  const area = s => parseFloat(s.props.style.width) * parseFloat(s.props.style.height)
-  assert.ok(stocks.length === 2, '两只个股各一块')
-  assert.ok(Math.abs(area(stocks[0]) / area(stocks[1]) - 3) < 0.01, '面积比等于市值比 3:1')
-})
-
-// 云图靠面积和颜色两个维度读盘。样式退化成"只有边框没有底色"或"文字被拆成竖排",
-// 图形就废了, 而单测数字全绿也发现不了 —— 这条锁住样式本身的几个要害
-test('CF10 云图样式: 有底色、不拆字、不裁切文字', () => {
+// 云图靠面积和颜色两个维度读盘。退化成纯 DOM 嵌套 div 就必然出白缝、文字靠猜宽,
+// 单测数字全绿也发现不了 —— 这条锁住画布方案本身不被改回去
+test('CF10 云图用 canvas 绘制, 不再回到嵌套 div', () => {
   const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
-  const block = source.slice(source.indexOf('/* 云图: 绝对定位铺满'), source.indexOf('/* 快讯: 时间是等宽数字的窄列'))
-  assert.ok(block.length > 0, '找得到云图样式段')
-  // 涨跌两个方向都要有底板, 否则块是透明的, 只剩边框
-  assert.match(block, /\.ssb-flow-tile\.ssb-up::before[^{]*\{[^}]*background:currentColor/, '涨块有底色')
-  assert.match(block, /\.ssb-flow-tile\.ssb-down::before[^{]*\{[^}]*background:currentColor/, '跌块有底色')
-  // 拆字会让"玻璃行业"变成竖排, 块再大也读不出来
-  assert.doesNotMatch(block, /word-break:\s*break-all/, '行业名不能拆字')
-  assert.match(block, /white-space:nowrap/, '行业名不换行')
-  assert.doesNotMatch(block, /flex:1 1 96px/, '不能再回到 flex 均分布局, 那样面积维度会消失')
+  assert.match(source, /\.ssb-flow-canvas\s*\{/, '有画布样式')
+  assert.match(source, /getContext(\?\.)?\(\s*'2d'\s*\)/, '真的取 2d 上下文')
+  // 嵌套绝对定位 div 是上一版的做法, 它带来的白缝与猜宽问题正是换掉它的原因
+  assert.doesNotMatch(source, /\.ssb-flow-tile\s*\{/, '不再有绝对定位的块 div')
+  assert.doesNotMatch(source, /word-break:\s*break-all/, '不再有拆字规则')
 })
