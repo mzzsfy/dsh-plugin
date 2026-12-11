@@ -251,31 +251,23 @@ export function createEngine({
       case 'completed': {
         // 末条 assistant 没有可见文本:回合是在没交代的情况下收尾的,按空回合处理
         const answered = tailAssistantText(events, turn).trim() !== ''
-        // 关闭结案强制:present/标记仍算结案,交代过就算完成,只保留空回合恢复
+        // 关闭结案强制:末行标记仍算结案,交代过就算完成,只保留空回合恢复
         if (!config.enforceClosure) {
-          if (closureVerdict(events, turn, { enforce: false }).closed) return { closed: true }
+          if (closureVerdict(events, turn).closed) return { closed: true }
           if (answered) return { closed: true }
           return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
         }
-        const verdict = closureVerdict(events, turn)
-        if (verdict.closed) return { closed: true }
-        // 有有效文件写入时结案规则优先:没 present 就必须提醒,不能被空回合开关跳过
-        if (!answered && verdict.reason !== 'file-write-requires-present') {
+        if (closureVerdict(events, turn).closed) return { closed: true }
+        if (!answered) {
           return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
         }
-        // 系统发起的回合(子 agent 回灌、后台任务、定时唤醒)不追纯文本结案:
+        // 系统发起的回合(子 agent 回灌、后台任务、定时唤醒)不追结案标记:
         // 那个回合本来就是被事件拉起来的,没交代也不代表任务停住。
-        // 但写文件不交付是硬约束,与人发起的回合同一口径。
-        if (turnInitiator(events, turn) !== 'user') {
-          return verdict.reason === 'file-write-requires-present'
-            ? { reason: 'closure', text: config.closureText }
-            : undefined
-        }
+        if (turnInitiator(events, turn) !== 'user') return undefined
         return { reason: 'closure', text: config.closureText }
       }
       case 'error': {
-        // 失败回合是被打断的,不是模型自愿收尾:present 只是中途交付,
-        // 用它判结案会让"交付过一份文件之后报错"永远静默。只有末行标记才算声明。
+        // 失败回合是被打断的,不是模型自愿收尾,只有末行标记才算声明。
         if (declaredClosure(events, turn)) return { closed: true }
         const failure = parseFailureFacts(reason.error)
         if (failure === undefined) {

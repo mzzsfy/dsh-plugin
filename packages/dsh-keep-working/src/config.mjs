@@ -35,7 +35,7 @@ export const DEFAULTS = Object.freeze({
   /** 两次提醒之间至少要有的工具调用次数,防止大输入大输出把提醒挤成连发。 */
   closureReminderToolCalls: 20,
   closureText:
-    '[keepWork] 必须结案方式三选一: 任务阻塞时，末行单独写 TASK_BLOCKED: 原因,改过文件结案使用 present并总结,未改文件末行单独写 TASK_DONE',
+    '[keepWork] 必须结案方式二选一: 任务阻塞时，末行单独写 TASK_BLOCKED: 原因,任务完成时末行单独写 TASK_DONE',
 })
 
 const numberOr = (value, fallback) =>

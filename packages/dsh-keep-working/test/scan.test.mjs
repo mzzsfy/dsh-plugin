@@ -718,7 +718,7 @@ test('上一回合的 done 不当作新回合的结案', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('写入且无可见回答的正常结束会话仍要 present', async () => {
+test('写入且无可见回答的正常结束会话仍按空回合恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -741,7 +741,7 @@ test('写入且无可见回答的正常结束会话仍要 present', async () => 
   })
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
-  assert.match(h.sent[0].message.content[0].text, /present|TASK_DONE/)
+  assert.match(h.sent[0].message.content[0].text, /没有可见输出/)
 })
 
 test('写入但有可见回答的会话重启不恢复', async () => {
@@ -770,7 +770,7 @@ test('写入但有可见回答的会话重启不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('末步只剩思考的会话重启仍恢复:写入过要 present', async () => {
+test('末步只剩思考的会话重启仍恢复:写入过也按空回合', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -794,7 +794,7 @@ test('末步只剩思考的会话重启仍恢复:写入过要 present', async ()
     scanDirectory: () => undefined,
   })
   assert.equal(result.resumed, 1)
-  assert.match(textOf(h.sent[0]), /present|TASK_DONE/)
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('末步只剩思考的会话重启仍恢复:没写文件按空回合', async () => {
@@ -1387,7 +1387,7 @@ test('空回合恢复开关关闭时重启扫描不补发', async () => {
   }
 })
 
-test('关闭结案强制后重启扫描不再补 present 提醒', async () => {
+test('关闭结案强制后重启扫描不再补结案提醒', async () => {
   const writeSilentTail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -1409,8 +1409,8 @@ test('关闭结案强制后重启扫描不再补 present 提醒', async () => {
     })
     assert.equal(result.resumed, expected, label)
     assert.equal(h.sent.length, expected, label)
-    if (label === '关闭强制但开空回合') {
-      assert.equal(textOf(h.sent[0]), DEFAULTS.continueTextSilent, '不得再发结案提醒文案')
+    if (expected === 1) {
+      assert.equal(textOf(h.sent[0]), DEFAULTS.continueTextSilent, '关闭强制后一律按空回合文案补发')
     }
   }
 })

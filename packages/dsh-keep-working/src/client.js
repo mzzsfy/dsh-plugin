@@ -345,7 +345,7 @@ window.__ModuleLoader__.load({
           switchRow(
             'enforceClosure',
             '强制结案标记',
-            '末行声明 TASK_BLOCKED 可停止补发。任务做完后，未改文件用 TASK_DONE，改过文件用 present。关闭后不补发结案提醒，系统提示词不变。',
+            '末行单独写 TASK_DONE 结案，声明 TASK_BLOCKED: 原因 可停止补发。关闭后不补发结案提醒，系统提示词不变。',
             config.enforceClosure !== false,
             (next) => patch('enforceClosure', next),
           ),

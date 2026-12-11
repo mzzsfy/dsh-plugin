@@ -140,7 +140,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   }
   const engine = createEngine({
     ctx,
-    config: resolveConfig(overrides),
+    config: resolveConfig(overrides ?? {}),
     timers,
     now: () => time,
     createUserMessage: (options) => {
@@ -564,7 +564,7 @@ test('恢复故障注入：离线探测同步抛错仍可投递', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('S1 有文件写入且无 present:登记一次并发送结案提醒', async () => {
+test('S1 有文件写入且末行无标记:登记一次并发送结案提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -588,16 +588,16 @@ test('S2 末行 TASK_DONE:不发送', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('S2c 任何写入后标记结案:仍提醒', async () => {
+test('S2c 写入后末行 TASK_DONE:结案,不提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(toolCall(2, TURN, 'write', JSON.stringify({ file_path: 'C:/tmp/restart-watchdog.ps1' })))
   h.emit(assistant(3, TURN, '完成\nTASK_DONE'))
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
-  assert.equal(h.timers.count(), 1)
+  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent.length, 0)
 })
 
 test('S2d enforceClosure 关闭:正常结束即结案,不补结案提醒', async () => {
@@ -611,7 +611,7 @@ test('S2d enforceClosure 关闭:正常结束即结案,不补结案提醒', async
   assert.equal(h.sent.length, 0)
 })
 
-test('S2e enforceClosure 关闭:写文件后没有 present 也不提醒', async () => {
+test('S2e enforceClosure 关闭:写文件后没标记也不提醒', async () => {
   const h = createHarness({ config: { enforceClosure: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -650,15 +650,15 @@ test('S2f enforceClosure 关闭:空回合仍由空回合开关决定', async () 
   assert.equal(off.timers.count(), 0)
 })
 
-test('S2g enforceClosure 关闭:present-only 回合仍算结案', async () => {
+test('S2g enforceClosure 关闭:present-only 回合仍按空回合处理', async () => {
   const h = createHarness({ config: { enforceClosure: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(presented(2, TURN))
   await h.emit(turnEnd(3, TURN, { kind: 'completed' }))
-  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.sent.length, 0, '已交付的回合不得被当成空回合补发')
+  assert.equal(h.sent.length, 1, '末条无文本,交不交付都不算交代')
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('S3 子会话:不发送', async () => {
@@ -764,7 +764,7 @@ test('S5 用户中途插话:回合仍未结案,照常补提醒', async () => {
   assert.match(textOf(h.sent[0]), /TASK_DONE/)
 })
 
-test('S5a 插话后末条只剩思考:写入过就要 present', async () => {
+test('S5a 插话后末条只剩思考:写入过也按空回合恢复', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -775,7 +775,7 @@ test('S5a 插话后末条只剩思考:写入过就要 present', async () => {
   await h.emit(turnEnd(6, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.match(textOf(h.sent[0]), /TASK_DONE/)
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('S5b 插话且回合无可见输出:按空回合补发', async () => {
@@ -790,7 +790,7 @@ test('S5b 插话且回合无可见输出:按空回合补发', async () => {
   assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
-test('S5c 末条只剩思考:前面交代过也不算回答,写入后仍要 present', async () => {
+test('S5c 末条只剩思考:前面交代过也不算回答,写入过照样按空回合恢复', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -800,7 +800,7 @@ test('S5c 末条只剩思考:前面交代过也不算回答,写入后仍要 pres
   await h.emit(turnEnd(5, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.match(textOf(h.sent[0]), /TASK_DONE/)
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('S5d 末条只剩思考且没写文件:按空回合补发', async () => {
@@ -1513,7 +1513,7 @@ test('S15 无可见输出的回合:发送 silent 文案', async () => {
   assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
-test('S17 present 之后又写文件:仍需提醒', async () => {
+test('S17 交付之后又写文件且末行无标记:仍需提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1527,7 +1527,7 @@ test('S17 present 之后又写文件:仍需提醒', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('S17b present 之后只改交付文件之外的补充文档:已结案,不提醒', async () => {
+test('S17b 交付之后写补充文档且末行 TASK_DONE:结案,不提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1535,14 +1535,14 @@ test('S17b present 之后只改交付文件之外的补充文档:已结案,不�
   h.emit(presented(3, TURN))
   h.emit(toolCall(4, TURN, 'edit', '{"file_path":"docs/b.md"}'))
   h.emit(toolCall(5, TURN, 'edit', '{"file_path":".work/plan.md"}'))
-  h.emit(assistant(6, TURN, '补充文档已同步,可以复测'))
+  h.emit(assistant(6, TURN, '补充文档已同步,可以复测\nTASK_DONE'))
   await h.emit(turnEnd(7, TURN, { kind: 'completed' }))
   assert.equal(h.timers.count(), 0)
   h.timers.flush()
   assert.equal(h.sent.length, 0)
 })
 
-test('S17c present 之后改到交付文件本身:交付过期,仍提醒', async () => {
+test('S17c 交付之后改到交付文件本身,末行无标记:仍提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1698,15 +1698,14 @@ test('S18 插件补发的回合里用户插话:未结案仍补提醒', async () 
   assert.equal(h.sent.length, 2, '插话不是结案凭据,提醒照发')
 })
 
-test('S19 空回合开关关闭但有有效写入:仍要求 present', async () => {
+test('S19 空回合开关关闭且写了文件:空回合不补发', async () => {
   const h = createHarness({ config: { resumeSilentTurns: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(toolCall(2, TURN, 'write'))
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
   h.timers.flush()
-  assert.equal(h.sent.length, 1, '文件已改就不能被空回合开关跳过')
-  assert.match(textOf(h.sent[0]), /TASK_DONE/)
+  assert.equal(h.sent.length, 0, '改没改文件不影响空回合开关')
 })
 
 // 排队输入面:失败类终态不唤醒 durable inbox,队列里排着的是人的指令,必须插队跑掉
@@ -1875,7 +1874,7 @@ test('E-Q8 队列里只剩本插件挂起的唤醒:不空唤醒,补一条真正�
   assert.match(textOf(h.sent[0]), /^继续。/)
 })
 
-test('S14b 系统发起的回合写了文件却没交付:仍要提醒', async () => {
+test('S14b 系统发起的回合写了文件却没交付:不提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1, 'subagent-settled'))
@@ -1883,8 +1882,7 @@ test('S14b 系统发起的回合写了文件却没交付:仍要提醒', async ()
   h.emit(assistant(3, TURN, '改完了,等下继续'))
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
   h.timers.flush()
-  assert.equal(h.sent.length, 1, '写文件不交付是硬约束,与谁发起回合无关')
-  assert.match(textOf(h.sent[0]), /\[keepWork\]/)
+  assert.equal(h.sent.length, 0, '系统发起的回合只追末行标记,不追结案义务')
 })
 
 test('S14c 系统发起的回合写了文件并已交付:不提醒', async () => {

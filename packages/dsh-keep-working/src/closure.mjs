@@ -1,74 +1,15 @@
 /**
  * 结案判定:纯函数层,不依赖宿主服务。
  *
- * 判定对象是一个 turn 的事件切片。结案凭据有两种:
- * - present:本回合成功交付文件;交付之后改到交付文件本身才算过期
- * - marker:末行独占 TASK_DONE 或 TASK_BLOCKED: ...
- *
- * 有文件写入时,成功结案需要 present。末条显式声明阻塞时停止自动恢复。
+ * 判定对象是一个 turn 的事件切片。结案凭据只有末行标记:
+ * TASK_DONE 表示完成,TASK_BLOCKED: ... 表示受阻。
+ * 交付(present)不参与判定:改没改文件不改变结案口径。
  */
 
 export const DONE_MARKER = 'TASK_DONE'
 export const BLOCKED_PREFIX = 'TASK_BLOCKED'
 
 const BLOCKED_LINE = new RegExp(`^${BLOCKED_PREFIX}:\\s*\\S.*$`)
-
-/** 宿主写文件的工具名;新增写入面时在此登记。 */
-export const FILE_WRITE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'str_replace_editor'])
-
-/** 写文件工具里携带目标路径的参数字段。 */
-const WRITE_PATH_FIELDS = ['file_path', 'path', 'target_file']
-
-/** 交付路径归一:统一分隔符与结尾斜杠;Windows 语义大小写不敏感,盘符路径统一小写。 */
-export function normalizePath(value) {
-  if (typeof value !== 'string') return ''
-  const unified = value.replace(/\\/g, '/').replace(/\/+$/, '')
-  return /^[a-zA-Z]:\//.test(unified) ? unified.toLowerCase() : unified
-}
-
-/** 工具参数:宿主存字符串,个别来源存对象。 */
-function parseArguments(call) {
-  const raw = call?.data?.arguments
-  if (typeof raw !== 'string') return raw !== null && typeof raw === 'object' ? raw : undefined
-  try { return JSON.parse(raw) } catch { return undefined }
-}
-
-/** 补丁文本里的目标路径头。 */
-function patchTargets(text) {
-  if (typeof text !== 'string') return []
-  const paths = []
-  for (const line of text.split('\n')) {
-    const match = /^\*\*\* (?:Update|Add|Delete) File: (.+)$/.exec(line.trim())
-    if (match !== null) paths.push(match[1].trim())
-  }
-  return paths
-}
-
-/** 一次写入调用的目标路径;空数组表示参数不可解析。 */
-export function writeTargets(call) {
-  const args = parseArguments(call)
-  if (args === undefined) return []
-  if (call?.data?.name === 'apply_patch') {
-    return [...patchTargets(args.patch), ...patchTargets(args.input), ...patchTargets(args.content)]
-  }
-  const paths = []
-  for (const field of WRITE_PATH_FIELDS) {
-    if (typeof args[field] === 'string') paths.push(args[field])
-  }
-  return paths
-}
-
-/** 交付过的文件路径集合。 */
-function deliveredPaths(presents) {
-  const paths = new Set()
-  for (const event of presents) {
-    for (const file of event?.data?.files ?? []) {
-      const path = normalizePath(file?.path)
-      if (path !== '') paths.add(path)
-    }
-  }
-  return paths
-}
 
 /** 取 assistant 消息里的可见文本,工具块不计入。 */
 export function assistantText(message) {
@@ -195,47 +136,12 @@ export function humanJoinedTurn(events, turn, excludeIds) {
   return false
 }
 
-const isFileWrite = (event) => event?.type === 'tool/call' && FILE_WRITE_TOOLS.has(event.data?.name)
-
-/** 只读子命令:编辑器工具的 view 不改文件,不该逼出交付。 */
-function isReadOnlyCall(call) {
-  if (call?.data?.name !== 'str_replace_editor') return false
-  try {
-    return JSON.parse(call.data?.arguments ?? '{}')?.command === 'view'
-  } catch {
-    return false
-  }
-}
-
-/**
- * 本回合真正改动过文件的调用。
- *
- * 失败的写(沙箱拒绝、审批驳回、参数错误)没有产生改动,按结果消息自带的 callId
- * 精确剔除;没有 callId 的旧日志退化为不剔除,宁可多要求一次 present。
- */
-function effectiveWrites(slice) {
-  const failed = new Set()
-  for (const event of slice) {
-    if (event?.type !== 'tool/result' || event.data?.message?.isError !== true) continue
-    const callId = event.data?.message?.toolCallId ?? event.data?.message?.source?.callId
-    if (callId !== undefined) failed.add(callId)
-  }
-  return slice.filter((event) => {
-    if (isReadOnlyCall(event)) return false
-    if (event?.type === 'tool/ptc-dispatch') {
-      return event.data?.isError === false && FILE_WRITE_TOOLS.has(event.data.name)
-    }
-    return isFileWrite(event) && !failed.has(event.data?.callId)
-  })
-}
-
 /**
  * 回合是否显式声明结案。
  *
- * 只认最后一条 assistant 消息的末行标记:present 是"这一步交付过文件",不是
- * "任务走完了";早先 step 写过标记、之后又继续调用工具,说明模型自己也没把它
- * 当终点。失败类终态(报错、截断、宿主拒绝)的回合是被打断的,交付物不能证明
- * 过程完整,只有模型最后写下的 TASK_DONE / TASK_BLOCKED 才算声明。
+ * 只认最后一条 assistant 消息的末行标记:早先 step 写过标记、之后又继续调用工具,
+ * 说明模型自己也没把它当终点。失败类终态(报错、截断、宿主拒绝)的回合是被打断的,
+ * 只有模型最后写下的 TASK_DONE / TASK_BLOCKED 才算声明。
  */
 export function declaredClosure(events, turn) {
   const text = tailAssistantText(events, turn)
@@ -243,47 +149,13 @@ export function declaredClosure(events, turn) {
 }
 
 /**
- * 交付过期:present 之后改到被交付的文件本身。
- *
- * 参数不可解析时按过期处理,宁可多要求一次交付;交付之外的补充编辑
- * (计划文件、另一份文档)不算过期。
- */
-function presentStale(presents, afterPresent) {
-  if (afterPresent.length === 0) return false
-  const delivered = deliveredPaths(presents)
-  // 交付清单缺失(旧日志)时无法判断改的是不是交付物,按过期处理
-  if (delivered.size === 0) return true
-  return afterPresent.some((event) => {
-    const targets = writeTargets(event)
-    if (targets.length === 0) return true
-    return targets.some((target) => delivered.has(normalizePath(target)))
-  })
-}
-
-/**
  * 结案判定;reason 供日志与提醒文案选择。
  *
- * enforce=false 时不再要求写文件后必须 present,只有标记或 present 才算结案凭据,
- * 供“关闭结案强制”后按普通回合处理。
+ * 末行标记是唯一凭据。末条只有思考或工具调用、没有可见文本时按空回合处理,
+ * 由调用方决定是否补发。
  */
-export function closureVerdict(events, turn, { enforce = true } = {}) {
-  const slice = turnSlice(events, turn)
-  const writes = effectiveWrites(slice)
-  const presents = slice.filter(
-    (event) => event?.type === 'deliverables/presented' && event.data?.turn === turn,
-  )
-  const lastPresent = presents.at(-1)
-  const afterPresent = lastPresent === undefined ? [] : writes.filter((event) => event.seq > lastPresent.seq)
-  if (lastPresent !== undefined && !presentStale(presents, afterPresent)) {
-    // 交付之后的补充编辑:交待过就算收尾,没交代按空回合处理
-    if (afterPresent.length === 0 || tailAssistantText(slice, turn).trim() !== '') {
-      return { closed: true, reason: 'present' }
-    }
-    return { closed: false, reason: 'no-signal' }
-  }
-  const marker = matchMarker(tailAssistantText(slice, turn))
-  if (marker === 'blocked') return { closed: true, reason: 'marker' }
-  if (enforce && writes.length > 0) return { closed: false, reason: 'file-write-requires-present' }
-  if (marker === 'done') return { closed: true, reason: 'marker' }
+export function closureVerdict(events, turn) {
+  const marker = matchMarker(tailAssistantText(events, turn))
+  if (marker !== null) return { closed: true, reason: 'marker' }
   return { closed: false, reason: 'no-signal' }
 }

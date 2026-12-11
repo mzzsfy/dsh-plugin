@@ -72,8 +72,8 @@ export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events
   const turn = openTurn ? lastStart.data.turn : lastEnd.data.turn
   // 被宿主打断的回合不认任何结案凭据:可能杀在工具中途,标记与交付都不能证明过程完整
   const interruptedLike = openTurn || reason.kind === 'interrupted' || isHostCancel(reason)
-  // 与实时路径同一判定:present 只对正常结束的回合算结案,交付后再改到交付文件则过期
-  const verdict = turn === undefined ? undefined : closureVerdict(events, turn, { enforce: config.enforceClosure })
+  // 与实时路径同一判定:只认末行标记
+  const verdict = turn === undefined ? undefined : closureVerdict(events, turn)
   if (!interruptedLike && verdict?.closed === true && reason.kind === 'completed' && declared === undefined) return 'skip:已结案'
   if (!interruptedLike && turn !== undefined && declaredClosure(events, turn) && declared === undefined) return 'skip:已结案'
   if (openTurn) return 'resume:interrupted'
@@ -82,9 +82,6 @@ export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events
   switch (reason.kind) {
     case 'completed': {
       if (tailAssistantText(events, lastEnd.data.turn).trim() !== '') return 'skip:有可见回答'
-      if (closureVerdict(events, lastEnd.data.turn, { enforce: config.enforceClosure }).reason === 'file-write-requires-present') {
-        return 'resume:closure'
-      }
       return config.resumeSilentTurns ? 'resume:silent' : 'skip:无可见输出'
     }
     case 'error': {
@@ -149,7 +146,6 @@ export function coldResumeReason(events, verdict, view, config) {
 /**
  * 目标续跑的切面标记:恢复文案要落在"这不等于结案"的切面上。
  *
- * 冷读的观察面未投影时看不到 `deliverables/presented`,结案凭据只剩日志自带的标记;
  * 标记按同一尾态时间落盘,不改原日志的判定口径。
  */
 function goalBoundary(events) {
@@ -225,7 +221,7 @@ function skipFacts(events, config) {
   const boundary = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
   if (boundary?.type !== 'turn/end') return 'open-turn'
   const turn = boundary.data?.turn
-  const verdict = turn === undefined ? undefined : closureVerdict(events, turn, { enforce: config.enforceClosure })
+  const verdict = turn === undefined ? undefined : closureVerdict(events, turn)
   return [
     boundary.data?.reason?.kind ?? 'unknown',
     `文本${tailAssistantText(events, turn).trim() === '' ? '无' : '有'}`,

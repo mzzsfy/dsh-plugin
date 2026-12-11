@@ -29,16 +29,13 @@ export const inject = ['agents', 'systemPrompt', 'sessionQuery']
 export const SECTION_NAME = 'keep-working:closure'
 
 export const PROMPT_TEXT =
-  `[keepWork]任务未完成且能继续，必须继续。
-结束本回合必须三选一：
+  `[keepWork]结束本回合必须二选一：
 受阻 → 末行单独写 TASK_BLOCKED: 实际原因
-已完成，本回合改过文件（含源文件）→ 必须用 present 成功交付，再总结。再改已交付文件，必须重新 present。
-已完成，本回合未改文件 → 正常回答，最后一行单独写 TASK_DONE
-present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。`
+已完成 → 正常总结，最后一行单独写 TASK_DONE`
 
 /**
- * 结案段落必须排在宿主的文件引用建议之后:那段写着"不要只为列出源文件调
- * present",结案规则压在它后面才不会被读成例外。
+ * 结案段落排在宿主的文件引用建议之后:宿主那段写着"不要只为列出源文件调
+ * present",结案规则与它无关,但要压在它之后才不会被宿主那句读成优先规则。
  */
 export function buildSection(systemPrompt) {
   return {

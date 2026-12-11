@@ -16,30 +16,24 @@ test('结案段落排在文件引用建议之后', () => {
   assert.ok(section.order > FILE_REFERENCE_ORDER, '结案规则必须压在被覆盖的建议之后')
 })
 
-test('受阻与未改文件的末行示例能直接用于结案', () => {
+test('受阻与完成的末行示例能直接用于结案', () => {
   const { text } = buildSection(systemPrompt)
-  for (const [branch, expected] of [['受阻', 'blocked'], ['未改文件', 'done']]) {
+  for (const [branch, expected] of [['受阻', 'blocked'], ['已完成', 'done']]) {
     const line = text.split('\n').find((line) => line.includes(branch))
     const example = line?.match(/(?:末行|最后一行)单独写\s+(.+)$/u)?.[1]
     assert.equal(matchMarker(example), expected, `${branch}分支须提供独占末行的标记`)
   }
 })
 
-test('改过源文件也须用 present 成功交付后再总结', () => {
-  assert.match(buildSection(systemPrompt).text, /改过文件.*源文件.*必须.*present.*成功交付.*总结/u)
-})
-
-test('结案提示显式覆盖宿主对源文件调用 present 的限制', () => {
+test('提示词不再要求 present 交付', () => {
   const { text } = buildSection(systemPrompt)
-  assert.ok(text.includes('present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束'))
+  assert.equal(/present/i.test(text), false, '改没改文件不影响结案口径')
+  assert.equal(/三选一/u.test(text), false)
 })
 
-test('再改已交付文件须重新 present', () => {
-  assert.match(buildSection(systemPrompt).text, /再改.*已交付文件.*重新.*present/u)
-})
-
-test('默认结案提醒与新标记一致', () => {
+test('默认结案提醒与标记一致', () => {
   for (const marker of ['TASK_DONE', 'TASK_BLOCKED: 原因']) {
     assert.ok(DEFAULTS.closureText.includes(marker), `缺少 ${marker}`)
   }
+  assert.equal(DEFAULTS.closureText.includes('present'), false)
 })
