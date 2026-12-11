@@ -1952,3 +1952,71 @@ test('S24 会话事件读取失败:短退避重试,不放弃本回合', async ()
   h.timers.flush()
   assert.equal(h.sent.length, 1, '重试成功后照常恢复')
 })
+
+// 上游报错会让宿主 disarm 目标,此后 driver 不再排轮。续跑必须靠"先探首 token,
+// 通了再补一条目标轮",不能只补一句「继续」——那只会跑一个不属于目标的回合。
+function driftedGoalHarness() {
+  // resumeUnavailable 模拟宿主拒绝重新武装(额度用尽、状态竞争):只有这时才该走探针
+  const goal = { id: 'g1', revision: 5, phase: 'active', activation: 'disarmed', roundsStarted: 3, maxGoalRounds: 9, objective: '把看板改好' }
+  const calls = { resume: [], edit: [] }
+  let resumeUnavailable = false
+  const goals = {
+    get: () => ({ ...goal }),
+    resume: () => {
+      calls.resume.push(1)
+      if (resumeUnavailable) throw new Error('GOAL_INVALID_TRANSITION')
+    },
+    edit: (_agent, ref, request) => {
+      calls.edit.push({ ref, request })
+      goal.maxGoalRounds = request.maxGoalRounds
+      return { ...goal, revision: goal.revision + 1 }
+    },
+  }
+  const h = createHarness({ goals, config: { cooldownMs: 0 } })
+  return { h, goal, calls, refuseResume: () => { resumeUnavailable = true } }
+}
+
+test('目标重新武装失败:改发首 token 探针,不补恢复消息', async () => {
+  const { h, refuseResume } = driftedGoalHarness()
+  refuseResume()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent[0].source.kind, 'keep-working:probe')
+  assert.match(textOf(h.sent[0]), /探针/)
+})
+
+test('探针回合跑完就补目标轮,带上宿主要的目标来源与轮次', async () => {
+  const { h, refuseResume } = driftedGoalHarness()
+  refuseResume()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  const probe = h.sent[0]
+  await h.emit(turnStart(3, TURN + 1))
+  await h.emit(userMessage(4, 'user', probe.id))
+  await h.emit(assistant(5, TURN + 1, '链路正常'))
+  await h.emit(turnEnd(6, TURN + 1, { kind: 'completed' }))
+  assert.equal(h.sent.length, 2)
+  const round = h.sent[1]
+  assert.deepEqual(round.source, { kind: 'goal', goalId: 'g1', revision: 5, round: 4 })
+  assert.match(textOf(round), /把看板改好/)
+  assert.deepEqual(round.content[0].text.includes('把看板改好'), true)
+})
+
+test('目标额度用满:先扩一轮再补目标轮', async () => {
+  const { h, calls, goal, refuseResume } = driftedGoalHarness()
+  refuseResume()
+  goal.roundsStarted = goal.maxGoalRounds
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  const probe = h.sent[0]
+  await h.emit(turnStart(3, TURN + 1))
+  await h.emit(userMessage(4, 'user', probe.id))
+  await h.emit(assistant(5, TURN + 1, '继续'))
+  await h.emit(turnEnd(6, TURN + 1, { kind: 'completed' }))
+  assert.deepEqual(calls.edit, [{ ref: { id: 'g1', revision: 5 }, request: { maxGoalRounds: 10 } }])
+  assert.deepEqual(h.sent[1].source, { kind: 'goal', goalId: 'g1', revision: 6, round: 10 })
+})

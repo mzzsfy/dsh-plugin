@@ -49,6 +49,44 @@ export function rearmGoal(ctx, agent, config, observedView, tail = '') {
 }
 
 /**
+ * 续跑资格判据。
+ *
+ * 只有 `armed` 的目标会被 driver 排下一轮;`disarmed` 的目标从此不再有人驱动,
+ * 宿主在每回合报错后都会把它 disarm,所以"目标还在却停摆"的正常落点就是它。
+ */
+export function goalDrivable(view) {
+  return view?.phase === 'active' && view.activation === 'armed'
+}
+
+/**
+ * 目标轮消息的来源标记:宿主按它把这一轮记成目标的第 `round` 轮。
+ *
+ * 插件替 driver 排轮时必须带上完整的来源,否则宿主既不记轮次,pre-step 也会把
+ * 这条消息当成插队输入,目标永远等不到下一轮。
+ */
+export function goalRoundSource(view, round) {
+  return { kind: 'goal', goalId: view.id, revision: view.revision, round }
+}
+
+/**
+ * 为目标的下一轮扩一个轮次额度。
+ *
+ * 宿主的严格 fold 要求目标轮恰好是 `roundsStarted + 1` 且不超过 `maxGoalRounds`;
+ * 额度用满时只能先加额度。加一之后若提前结束,`roundsStarted < maxGoalRounds` 不会
+ * 触发宿主的轮数校验,残留的空额度无害。
+ */
+export function extendGoalRounds(ctx, agent, view) {
+  const goals = ctx.get('goals')
+  if (goals?.edit === undefined) return undefined
+  try {
+    return goals.edit(agent, { id: view.id, revision: view.revision }, { maxGoalRounds: view.maxGoalRounds + 1 })
+  } catch (error) {
+    try { ctx.logger?.warn?.(`[keep-working] 目标额度扩展失败 ${agent?.id}: ${String(error)}`) } catch {}
+    return undefined
+  }
+}
+
+/**
  * 目标是否需要下一轮。
  *
  * - `active`:没做完,重启后没人接,必须恢复
