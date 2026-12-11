@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 
 import { MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS, MAX_MINUTE_SPAN_DAYS, MAX_RANGE_SPAN_DAYS, registerUsageRoutes } from '../src/routes.js'
-import { DEFAULT_MINUTE_RETENTION_DAYS, SUBAGENT_INDEX_VERSION, hourKey, minuteKey } from '../src/store.js'
+import { DEFAULT_MINUTE_RETENTION_DAYS, HOUR_RETENTION_DAYS, SUBAGENT_INDEX_VERSION, hourKey, minuteKey } from '../src/store.js'
 import { syntheticWorkspaceId } from '../src/workspace-id.js'
 import { CLIENT_BODY } from './client-eval.mjs'
 
@@ -391,12 +391,12 @@ const hourBucketAt = (offsetHours) => hourKey(
   new Date(2026, 0, 1 + Math.floor(offsetHours / HOURS_PER_DAY), offsetHours % HOURS_PER_DAY).getTime(),
 )
 
-test('hours 跨度上限为闭区间 361 槽(15 天 + 端点):361 放行,362 拒绝', () => {
-  assert.equal(MAX_HOUR_SLOTS, 361)
+test('hours 跨度上限为闭区间槽数(保留期 + 端点):恰好放行,多一槽拒绝', () => {
+  assert.equal(MAX_HOUR_SPAN_DAYS, HOUR_RETENTION_DAYS)
   assert.equal(MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS * HOURS_PER_DAY + 1)
 })
 
-test('hours 恰好 361 槽放行,362 槽拒绝', async () => {
+test('hours 恰好上限槽数放行,多一槽拒绝', async () => {
   const { routes } = mount()
   const from = hourBucketAt(0)
   const ok = await invokeJson(routes, PATH_HOURS, { payload: { from, to: hourBucketAt(MAX_HOUR_SLOTS - 1) } })
@@ -407,12 +407,12 @@ test('hours 恰好 361 槽放行,362 槽拒绝', async () => {
   assert.match(parsed.error.message, new RegExp(`span exceeds ${MAX_HOUR_SPAN_DAYS} days`))
 })
 
-// U1 端到端:客户端 15d 预设(361 槽)必须被真实路由接受——旧上限 360 使它恒 400
-test('客户端 15d 预设请求端到端放行且槽数为 361', async () => {
+// U1 端到端:客户端最长预设必须被真实路由接受,与保留期上限同源
+test('客户端最长小时预设请求端到端放行且槽数为上限', async () => {
   const now = new Date(2026, 0, 15, 12, 0)
-  const request = clientCore.resolveHourRange('15d', now)
-  assert.ok(request, '15d 预设可解析')
-  assert.equal(countHourSlots(request.from, request.to), 361)
+  const request = clientCore.resolveHourRange('30d', now)
+  assert.ok(request, '30d 预设可解析')
+  assert.equal(countHourSlots(request.from, request.to), MAX_HOUR_SLOTS)
   const { routes } = mount()
   const res = await invokeJson(routes, PATH_HOURS, { payload: request })
   const parsed = JSON.parse(res.body)

@@ -215,7 +215,7 @@ test('A4 非法时区名回退浏览器本地时区,不抛错', () => {
 test('预设定义表覆盖三视图', () => {
   assert.deepEqual(OVERVIEW_DAY_PRESETS, ['7', '30', '90', '360'])
   assert.deepEqual(DAY_PRESETS, ['7', '30', '90'])
-  assert.deepEqual(HOUR_PRESETS, ['24h', '3d', '7d', '15d'])
+  assert.deepEqual(HOUR_PRESETS, ['24h', '3d', '7d', '30d'])
   assert.deepEqual(MINUTE_PRESETS, ['3h', '24h', '3d', '7d'])
 })
 
@@ -269,11 +269,12 @@ const hourSlotCount = (range) => {
   return (Date.UTC(...parts(range.to)) - Date.UTC(...parts(range.from))) / (60 * 60 * 1000) + 1
 }
 
-test('U1 时段范围闭区间槽数不超过 361:15d 预设与自定义钳制同口径', () => {
-  // Given 15 天预设与超 15 天的自定义段 When 解析 Then 槽数均为 361(含两端桶)
-  assert.equal(hourSlotCount(resolveHourRange('15d', NOW)), 361)
+test('U1 时段范围闭区间槽数与保留期同源:30d 预设即上限槽数', () => {
+  // Given 30 天预设与整 30 天自定义段 When 解析 Then 槽数均为保留期上限(含两端桶)
+  const maxSlots = 30 * 24 + 1
+  assert.equal(hourSlotCount(resolveHourRange('30d', NOW)), maxSlots)
   assert.equal(hourSlotCount(resolveHourRange('7d', NOW)), 169)
-  assert.equal(hourSlotCount(resolveHourCustomRange('2026-02-20T00:00', CUSTOM_TO)), 361)
+  assert.equal(hourSlotCount(resolveHourCustomRange('2026-02-13T14:00', CUSTOM_TO)), maxSlots)
 })
 
 test('hour 自定义范围两端 floor 到所在小时桶', () => {
@@ -283,14 +284,14 @@ test('hour 自定义范围两端 floor 到所在小时桶', () => {
 })
 
 test('hour 自定义跨度超保留期钳起点,临界窗经 floor 与原窗输出等价', () => {
-  // Given 跨度 16 天 When 解析 Then 起点钳到终点前 15 天整点;15 天余零头的窗钳后 floor 输出不变
+  // Given 跨度超保留期 When 解析 Then 起点钳到终点前保留期的整点;恰为保留期的窗钳后输出不变
   assert.deepEqual(
-    resolveHourCustomRange('2026-02-27T00:00', '2026-03-15T14:10'),
-    { from: '2026-02-28T14', to: '2026-03-15T14' },
+    resolveHourCustomRange('2026-01-30T00:00', '2026-03-15T14:10'),
+    { from: '2026-02-13T14', to: '2026-03-15T14' },
   )
   assert.deepEqual(
-    resolveHourCustomRange('2026-02-28T14:00', '2026-03-15T14:10'),
-    { from: '2026-02-28T14', to: '2026-03-15T14' },
+    resolveHourCustomRange('2026-02-13T14:00', '2026-03-15T14:10'),
+    { from: '2026-02-13T14', to: '2026-03-15T14' },
   )
 })
 
@@ -381,8 +382,8 @@ test('resolvePointQuery 自定义输入不完整返回 null', () => {
 })
 
 test('maxSlotsFor custom 挡取保留期桶数上限', () => {
-  // Given 自定义挡受保留期钳制 When 取渲染上限 Then 小时为 15 天小时桶数,分钟为 7 天 10 分钟桶数
-  assert.equal(maxSlotsFor('hour', 'custom'), 15 * 24 + 1)
+  // Given 自定义挡受保留期钳制 When 取渲染上限 Then 小时与保留期同源,分钟为 7 天 10 分钟桶数
+  assert.equal(maxSlotsFor('hour', 'custom'), 30 * 24 + 1)
   assert.equal(maxSlotsFor('minute', 'custom'), (7 * 24 * 60) / 10 + 1)
 })
 
@@ -396,7 +397,7 @@ test('每视图渲染上限等于闭区间桶数', () => {
   assert.equal(maxSlotsFor('hour', '24h'), 25)
   assert.equal(maxSlotsFor('hour', '3d'), 73)
   assert.equal(maxSlotsFor('hour', '7d'), 169)
-  assert.equal(maxSlotsFor('hour', '15d'), 361)
+  assert.equal(maxSlotsFor('hour', '30d'), 721)
   assert.equal(maxSlotsFor('minute', '3h'), 19)
   assert.equal(maxSlotsFor('minute', '24h'), 145)
   assert.equal(maxSlotsFor('minute', '3d'), 433)
@@ -446,7 +447,7 @@ test('translateWith zh/en 占位替换与缺键回退键名', () => {
 test('createTranslator 与纯查表同构', () => {
   const enT = createTranslator(MESSAGES_EN)
   assert.equal(enT('rangeCustom'), 'Custom')
-  assert.equal(enT('hourPreset.15d'), '15 days')
+  assert.equal(enT('hourPreset.30d'), '30 days')
   assert.equal(enT('minutePreset.7d'), '7 days')
   assert.equal(enT('missing.key'), 'missing.key')
 })

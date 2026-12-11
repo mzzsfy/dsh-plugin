@@ -265,21 +265,11 @@ export class SingleDocument {
  * @param root - 根目录(见 {@link usageStoreRoot})。
  */
 export async function openUsageStorage(root) {
-  const buckets = new DayShardedTable(
-    join(root, 'buckets'),
-    (key) => bucketShardOf(key),
-    'buckets',
-  )
-  const sessions = new DayShardedTable(
-    join(root, 'sessions'),
-    (key) => bucketShardOf(key),
-    'sessions',
-  )
-  const minute = new DayShardedTable(
-    join(root, 'minute'),
-    (key) => bucketShardOf(key),
-    'minute',
-  )
+  // 天级历史只读,十天一块只为压小文件数;时/分级的活跃分片天天在写,
+  // 合块会让每次 flush 重写整块,也让过期清理无法整份删除
+  const buckets = new DayShardedTable(join(root, 'buckets'), (key) => shardOf(key, BLOCK_DAYS), 'buckets')
+  const sessions = new DayShardedTable(join(root, 'sessions'), (key) => shardOf(key, BLOCK_DAYS), 'sessions')
+  const minute = new DayShardedTable(join(root, 'minute'), (key) => shardOf(key, 1), 'minute')
   const cursor = new SingleDocument(join(root, 'cursor.json'))
   const backup = new SingleDocument(join(root, 'backup.json'))
   await Promise.all([buckets.load(), sessions.load(), minute.load(), cursor.load(), backup.load()])
@@ -290,34 +280,45 @@ export async function openUsageStorage(root) {
  * 行键 → 分片名。
  *
  * 各行键形如 `<粒度>|<工作区>|<桶串>|<provider>|<model>`,桶串前可能没有工作区段。
- * 取第一个形如日期的段,按 10 天一块归档:同一天的行永远落在同一分片,
- * 分片数因此只有天数的十分之一。
+ * 取第一个形如日期的段,按该粒度的自然块长归档:同一天的行永远落在同一分片。
  *
- * 分片粒度取 10 天而不是 1 天,因为分片内是整份替换:
- * - 当天数据只改它所在的那一个分片,写入量与 1 天一块相同(都是该分片的大小)
- * - 跨过块边界后旧分片不再被写入,只读
- * 代价是分片大小约 10 倍(实测一天约 1.2KB,10 天约 12KB),写入字节数增加,
- * 但 fsync 是固定开销(约 50ms,与文件大小基本无关),所以单次 flush 耗时不涨。
+ * 天级按十天一块:分片内是整份替换,跨过块边界后旧分片不再被写入,只读;
+ * 代价是分片大小约 10 倍(实测一天约 1.2KB),但 fsync 是固定开销(约 50ms,
+ * 与文件大小基本无关),单次 flush 耗时不涨。
+ * 时/分级的留存期短(数十天内),活跃分片天天在写,必须按天一块:
+ * 合块会让当天 flush 重写整个十天块,过期清理也无法整份删除文件。
  */
-export function bucketShardOf(key) {
-  for (const segment of decodeKey(key).split('|')) {
-    if (/^\d{4}-\d{2}-\d{2}/.test(segment)) return `d${blockOf(segment)}`
+export function shardOf(key) {
+  const logical = decodeKey(key)
+  for (const segment of logical.split('|')) {
+    if (/^\d{4}-\d{2}-\d{2}/.test(segment)) return `d${blockOf(segment, blockDaysOf(logical))}`
   }
   return 'd-unknown'
 }
 
 /**
- * 日期串 → 所属十天块的标识(块按自 2020-01-01 起的第几个 10 天编号)。
- * @param bucket - `YYYY-MM-DD` 开头的桶串。
- * @returns 块标识,如 `2252`。
+ * 粒度 → 每块天数。
+ * @param logicalKey - 逻辑行键,首段是粒度标识。
  */
-function blockOf(bucket) {
-  const date = Date.parse(`${bucket.slice(0, 10)}T00:00:00Z`)
-  const days = Math.floor((date - Date.parse('2020-01-01T00:00:00Z')) / 86_400_000)
-  return String(Math.floor(days / BLOCK_DAYS))
+function blockDaysOf(logicalKey) {
+  return logicalKey.startsWith(`${GRANULARITY_DAILY}|`) ? BLOCK_DAYS : 1
 }
 
+/**
+ * 日期串 → 所属块的标识(块按自 2020-01-01 起的第几个 `blockDays` 天编号)。
+ * @param bucket - `YYYY-MM-DD` 开头的桶串。
+ * @param blockDays - 每块天数。
+ * @returns 块标识,如 `2252`。
+ */
+function blockOf(bucket, blockDays) {
+  const date = Date.parse(`${bucket.slice(0, 10)}T00:00:00Z`)
+  const days = Math.floor((date - Date.parse('2020-01-01T00:00:00Z')) / 86_400_000)
+  return String(Math.floor(days / blockDays))
+}
+
+// 天级历史每块天数:短留存粒度按天分片,见 shardOf
 const BLOCK_DAYS = 10
+const GRANULARITY_DAILY = 'D'
 
 // 旧域的行键是 __enc-<hex> 形态(per-record 文件名做路径安全编码),新存储按逻辑键存;
 // 搬迁时传入的是编码键,取日期段前先还原

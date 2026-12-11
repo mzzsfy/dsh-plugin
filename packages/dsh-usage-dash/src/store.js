@@ -30,8 +30,8 @@ export const MINUTE_BUCKET_SPAN_MINUTES = 10
 const MS_PER_MINUTE = 60 * 1000
 const MINUTE_BUCKET_SPAN_MS = MINUTE_BUCKET_SPAN_MINUTES * MS_PER_MINUTE
 
-// 保留上限:小时桶固定 15 天,分钟桶可配置但最大 7 天(与分钟视图选择上限一致)
-export const HOUR_RETENTION_DAYS = 15
+// 保留上限:小时桶固定 30 天,分钟桶可配置但最大 7 天(与分钟视图选择上限一致)
+export const HOUR_RETENTION_DAYS = 30
 export const MINUTE_RETENTION_MAX_DAYS = 7
 
 // 写合并周期:pending 样本最长延迟该时长落盘;统计可由会话重扫重建,容忍窗口内丢失。
@@ -943,7 +943,7 @@ export class UsageStore {
     await this.storage.minute.flush()
   }
 
-  // 小时桶保留固定 15 天,无配置项;会话索引小时行同窗口清理
+  // 小时桶保留期固定,无配置项;会话索引小时行同窗口清理
   async pruneHours() {
     await this.ready
     const table = this.requireTable()

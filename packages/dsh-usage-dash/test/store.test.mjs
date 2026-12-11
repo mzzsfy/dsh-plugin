@@ -29,7 +29,7 @@ import {
   rowKey,
   sharedStore,
 } from '../src/store.js'
-import { bucketShardOf, openUsageStorage } from '../src/usage-storage.js'
+import { shardOf, openUsageStorage } from '../src/usage-storage.js'
 
 // 每个用例独立临时根:存储是文件系统状态,用例之间不能共享
 const roots = []
@@ -255,7 +255,7 @@ test('保留窗口为 0 时分钟桶全部清理', async () => {
   assert.equal((await store.rangeRows('M', '2026-08-01T00:00', '2026-08-10T23:59')).length, 0)
 })
 
-test('pruneHours 固定 15 天窗口清理小时桶且不碰其他粒度', async () => {
+test('pruneHours 按保留期窗口清理小时桶且不碰其他粒度', async () => {
   const root = freshRoot()
   const now = local(2026, 8, 20, 12, 0)
   const store = makeStore({ root, now: () => now })
@@ -264,12 +264,13 @@ test('pruneHours 固定 15 天窗口清理小时桶且不碰其他粒度', async
     rowKey(GRANULARITY_HOURLY, WORKSPACE_UNKNOWN, bucket, 'a', 'm'),
     { bucket, workspaceId: WORKSPACE_UNKNOWN, provider: 'a', model: 'm', inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, requests: 0, turns: 0, lastSeen: 1 },
   )
-  putH('2026-08-01T10')
+  // 保留期外一天、期内一天,边界由常量推导
+  putH('2026-07-01T10')
   putH('2026-08-19T10')
   store.storage.buckets.put(rowKey(GRANULARITY_DAILY, WORKSPACE_UNKNOWN, '2026-08-01', 'a', 'm'),
     { bucket: '2026-08-01', workspaceId: WORKSPACE_UNKNOWN, provider: 'a', model: 'm', inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, requests: 0, turns: 0, lastSeen: 1 })
   await store.pruneHours()
-  assert.deepEqual((await store.rangeRows('H', '2026-08-01T00', '2026-08-20T23')).map((r) => r.bucket), ['2026-08-19T10'])
+  assert.deepEqual((await store.rangeRows('H', '2026-07-01T00', '2026-08-20T23')).map((r) => r.bucket), ['2026-08-19T10'])
   assert.equal((await store.rangeRows('D', '2026-08-01', '2026-08-01')).length, 1, '日档永久保留')
 })
 
@@ -283,7 +284,7 @@ test('分钟保留天数归一:非法回落默认,超上限截断,0 保留', () 
 
 test('每分钟桶跨度与上限常量符合约定', () => {
   assert.equal(MINUTE_BUCKET_SPAN_MINUTES, 10)
-  assert.equal(HOUR_RETENTION_DAYS, 15)
+  assert.equal(HOUR_RETENTION_DAYS, 30)
   assert.equal(MINUTE_RETENTION_MAX_DAYS, 7)
 })
 
@@ -296,18 +297,22 @@ test('分片按日期十天一块:同一天的行永远落同一文件,分片数
     'D|2026-08-02|a|m',
     'M|w|2026-12-04T01:00|p|m',
   ]
-  const shards = keys.map((key) => bucketShardOf(key))
-  assert.equal(shards[0], shards[1], '同一天的不同粒度同片')
+  const shards = keys.map((key) => shardOf(key))
+  // 天级十天一块,时/分级按天一块:同日的 D 与 H 分属不同分片
+  assert.notEqual(shards[0], shards[1], '天级与小时级按不同块长归档')
   assert.notEqual(shards[0], shards[2], '不同十天块不同片')
+  assert.equal(shardOf('H|w|2026-12-11T10|p|m'), shardOf('H|w|2026-12-11T23|p|m'), '同一小时级日落在同片')
+  assert.notEqual(shardOf('H|w|2026-12-11T10|p|m'), shardOf('H|w|2026-12-12T10|p|m'), '相邻日的小时级不同片')
+  assert.notEqual(shardOf('M|w|2026-12-04T01:00|p|m'), shardOf('M|w|2026-12-05T01:00|p|m'), '相邻日的分钟级不同片')
   // 十天一块:相邻块之间恰好跨 10 天
-  const a = Number(bucketShardOf('D|w|2026-01-01|p|m').slice(1))
-  const b = Number(bucketShardOf('D|w|2026-01-11|p|m').slice(1))
+  const a = Number(shardOf('D|w|2026-01-01|p|m').slice(1))
+  const b = Number(shardOf('D|w|2026-01-11|p|m').slice(1))
   assert.equal(b - a, 1, '1 月 1 日与 1 月 11 日分属相邻块')
 })
 
 test('分片可识别 per-record 时代的编码键:搬迁旧数据时能正确落片', () => {
   const logical = 'D|(workspace-unknown)|2026-08-02|deepseek|deepseek-chat'
-  assert.equal(bucketShardOf(encodePerRecordKey(logical)), bucketShardOf(logical))
+  assert.equal(shardOf(encodePerRecordKey(logical)), shardOf(logical))
 })
 
 // ---------- 游标 ----------

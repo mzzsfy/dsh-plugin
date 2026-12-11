@@ -7,10 +7,10 @@
 const DAY_PRESETS = ['7', '30', '90']
 const LONG_DAY_PRESET = '360'
 const OVERVIEW_DAY_PRESETS = [...DAY_PRESETS, LONG_DAY_PRESET]
-const HOUR_PRESETS = ['24h', '3d', '7d', '15d']
+const HOUR_PRESETS = ['24h', '3d', '7d', '30d']
 const MINUTE_PRESETS = ['3h', '24h', '3d', '7d']
 
-const HOUR_PRESET_HOURS = { '24h': 24, '3d': 3 * 24, '7d': 7 * 24, '15d': 15 * 24 }
+const HOUR_PRESET_HOURS = { '24h': 24, '3d': 3 * 24, '7d': 7 * 24, '30d': 30 * 24 }
 const MINUTE_PRESET_MINUTES = { '3h': 3 * 60, '24h': 24 * 60, '3d': 3 * 24 * 60, '7d': 7 * 24 * 60 }
 
 const DEFAULT_RANGE = '30'
@@ -156,9 +156,9 @@ function resolveMinuteRange(presetId, now = new Date(), timeZone) {
   return { from: formatWallMinute(from - minutes * MS_PER_MINUTE), to: formatWallMinute(wallNow) }
 }
 
-// 自定义挡 id 与时/分自定义跨度上限(与数据保留期一致:小时桶固定 15 天,分钟桶上限 7 天)
+// 自定义挡 id 与时/分自定义跨度上限(与数据保留期一致:小时桶固定 30 天,分钟桶上限 7 天)
 const CUSTOM_RANGE_ID = 'custom'
-const HOUR_CUSTOM_MAX_HOURS = 15 * 24
+const HOUR_CUSTOM_MAX_HOURS = 30 * 24
 const MINUTE_CUSTOM_MAX_MINUTES = 7 * 24 * 60
 // 选中自定义挡且无历史输入时的预填窗口
 const POINT_CUSTOM_DEFAULT_HOURS = 24
@@ -810,7 +810,7 @@ const MESSAGES_ZH = {
   'hourPreset.24h': '24 小时',
   'hourPreset.3d': '3 天',
   'hourPreset.7d': '7 天',
-  'hourPreset.15d': '15 天',
+  'hourPreset.30d': '30 天',
   'minutePreset.3h': '3 小时',
   'minutePreset.24h': '24 小时',
   'minutePreset.3d': '3 天',
@@ -1212,7 +1212,7 @@ const MESSAGES_EN = {
   'hourPreset.24h': '24 hours',
   'hourPreset.3d': '3 days',
   'hourPreset.7d': '7 days',
-  'hourPreset.15d': '15 days',
+  'hourPreset.30d': '30 days',
   'minutePreset.3h': '3 hours',
   'minutePreset.24h': '24 hours',
   'minutePreset.3d': '3 days',
