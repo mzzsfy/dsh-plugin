@@ -16,7 +16,7 @@ import {
 import { isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
-import { extendGoalRounds, goalDrivable, goalOwnsRecovery, goalRoundSource, REJECTED_BLOCK_CODE, rearmGoal } from './goal.mjs'
+import { extendGoalRounds, goalDrivable, goalOwnsRecovery, goalRoundSource, rearmGoal } from './goal.mjs'
 import { renderGoalRound } from './goal-round.mjs'
 import { pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
@@ -663,7 +663,7 @@ export function createEngine({
     } catch {
       return
     }
-    if (view?.phase !== 'blocked' || view.id !== goalId || view.blockedReason?.code !== REJECTED_BLOCK_CODE) return
+    if (view?.phase !== 'blocked' || view.id !== goalId) return
     if (!rearmGoal(ctx, agent, config, view)) return
     if (state.pending === decision) {
       cancelPending(state, '已交回 goal 驱动')
@@ -831,11 +831,6 @@ export function createEngine({
         return false
       }
       const rearmed = rearmGoal(ctx, agent, config, view)
-      // 非预检拒绝的阻塞是目标自己的结案声明,等人开口再推进
-      if (!rearmed && view.phase === 'blocked' && view.blockedReason?.code !== REJECTED_BLOCK_CODE) {
-        log(`${session.id}: 目标阻塞码 ${view.blockedReason?.code},等待人工`)
-        return true
-      }
       if (rearmed) {
         cancelGoalRetry(state, '已交回 goal 驱动')
         state.lastGoalResumeAt = now()

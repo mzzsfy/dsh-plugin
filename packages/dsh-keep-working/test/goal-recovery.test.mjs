@@ -81,8 +81,8 @@ test('目标状态:完成不恢复,暂停与其余状态都要恢复', () => {
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, resolveConfig({ resumePausedGoals: false })), false)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'active' }, config), true)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }, config), true)
-  // 非预检拒绝的阻塞是模型在本回合末行的结案声明,原样保留等人开口
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), false)
+  // 目标还在就还要人继续做:阻塞同样要恢复
+  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), true)
 })
 
 test('冷扫:有目标且尾巴被中断 → 按中断原因恢复', () => {
@@ -122,7 +122,7 @@ test('目标视图:clear 之后不带目标', () => {
   assert.equal(goalViewOf([goalChange(1, 'active')]).phase, 'active')
 })
 
-test('接回目标:只武装没人驱动的目标,模型声明过阻塞的留给人', () => {
+test('接回目标:active 与 blocked 都接回,complete 不碰', () => {
   const resumed = []
   let view = { id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input' } }
   const ctx = {
@@ -132,8 +132,6 @@ test('接回目标:只武装没人驱动的目标,模型声明过阻塞的留给
     } : undefined,
   }
   const agent = { id: 's1' }
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), false)
-  view = { id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }
   assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), true)
   view = { id: 'g1', revision: 2, phase: 'active', activation: 'disarmed' }
   assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), true)

@@ -1299,7 +1299,7 @@ test('S11g 目标已暂停且关闭接回:不接管也不补消息', async () =>
   assert.equal(h.sent.length, 0, '关掉接回后暂停按人工决定处理')
 })
 
-test('S11h 非预检拒绝的阻塞码:不接管也不补消息', async () => {
+test('S11h 模型自述受阻的目标:目标还在就接回 driver', async () => {
   let resumes = 0
   const goals = {
     get: () => ({ id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'model-reported', message: '缺凭据' } }),
@@ -1312,8 +1312,8 @@ test('S11h 非预检拒绝的阻塞码:不接管也不补消息', async () => {
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
   h.timers.flush()
-  assert.equal(resumes, 0)
-  assert.equal(h.sent.length, 0, '模型自述受阻等人处理')
+  assert.equal(resumes, 1)
+  assert.equal(h.sent.length, 0, '交回 driver 后不再补普通消息')
 })
 
 test('S11i 全局暂停:blocked 不接回也不补消息', async () => {

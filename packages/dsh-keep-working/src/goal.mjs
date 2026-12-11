@@ -8,9 +8,6 @@
 
 import { isHostCancel } from './cancel.mjs'
 
-/** 宿主基础设施拒绝(维护闸门、归档竞争)写下的阻塞码;模型自述阻塞不走这里。 */
-export const REJECTED_BLOCK_CODE = 'prompt-rejected'
-
 /**
  * 续跑资格判据。
  *
@@ -35,7 +32,8 @@ export function goalOwnsRecovery(view) {
  * 已读到目标时复用同一切面,避免校验与接回命中不同目标。
  *
  * 只把"没人驱动"的目标交回 driver:目标一旦回到 `active` 且武装,后续轮次由 driver
- * 自己排。`blocked` 是模型在本回合末行的结案声明,原样保留等下一次人开口。
+ * 自己排。模型声明过受阻的目标(`TASK_BLOCKED` 落成的 blocked)同样交回——目标还在,
+ * 它就还要人继续做;人真要收手会去暂停或完成,那才是收手凭据。
  */
 export function rearmGoal(ctx, agent, config, observedView) {
   if (!config.resumeGoals) return false
@@ -54,8 +52,7 @@ export function rearmGoal(ctx, agent, config, observedView) {
       goals.resume(agent, ref)
       return true
     }
-    // 预检拒绝不是模型声明受阻:不重新武装就永远停在 blocked,人工不点就没有下一轮
-    if (view.phase === 'blocked' && view.blockedReason?.code === REJECTED_BLOCK_CODE) {
+    if (view.phase === 'blocked') {
       goals.resume(agent, ref)
       return true
     }
@@ -98,8 +95,7 @@ export function extendGoalRounds(ctx, agent, view) {
  * 目标是否需要下一轮(冷启动扫描口径)。
  *
  * - `active`:没做完,重启后没人接,必须恢复
- * - `blocked`:`prompt-rejected` 是基础设施拒绝,同样恢复;其余阻塞码是模型在本回合
- *   末行写下的 `TASK_BLOCKED` 声明,原样保留,等下一次人开口
+ * - `blocked`:目标还在就还要人继续做;人真要收手会去暂停或完成,那才是收手凭据
  * - `paused`:打断后的落点,继续跑
  * - `complete`:已完成,不恢复
  */
@@ -107,7 +103,6 @@ export function goalResumable(view, config) {
   if (view === undefined || view.revision === undefined) return false
   if (view.phase === 'complete') return false
   if (view.phase === 'paused') return config.resumePausedGoals === true
-  if (view.phase === 'blocked') return view.blockedReason?.code === REJECTED_BLOCK_CODE
   return true
 }
 
