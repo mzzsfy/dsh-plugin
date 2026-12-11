@@ -104,10 +104,12 @@ export class DayShardedTable {
    * @param shardOf - 从逻辑键推出分片名。
    * @param name - 表名,仅用于错误信息。
    */
-  constructor(dir, shardOf, name) {
+  constructor(dir, shardOf, name, now = Date.now) {
     this.dir = dir
-    this.shardOf = shardOf
     this.name = name
+    /** @type {() => number} 判定「今天」用的时钟,测试可注入 */
+    this.now = now
+    this.shardOf = (key) => shardOf(key, this.now())
     /** @type {Map<string, Map<string, unknown>>} 分片名 → 行 */
     this.shards = new Map()
     /** @type {Set<string>} 本次会话里被改动的分片 */
@@ -140,7 +142,16 @@ export class DayShardedTable {
   }
 
   get(key) {
-    return this.shards.get(this.shardOf(key))?.get(key)
+    const shard = this.#shardHolding(key)
+    return this.shards.get(shard)?.get(key)
+  }
+
+  /** 行所在分片:合并会把行搬进块,不能只按 shardOf 重算。 */
+  #shardHolding(key) {
+    const direct = this.shardOf(key)
+    if (this.shards.get(direct)?.has(key)) return direct
+    for (const [shard, rows] of this.shards) if (rows.has(key)) return shard
+    return direct
   }
 
   /**
@@ -164,7 +175,8 @@ export class DayShardedTable {
     const failure = this.onWrite?.(key)
     if (failure) throw failure
     this.puts = (this.puts ?? 0) + 1
-    const shard = this.shardOf(key)
+    // 行已并进块时留在原块:换个分片写会让同一个键在两处各存一份
+    const shard = this.#shardHolding(key)
     let rows = this.shards.get(shard)
     if (rows === undefined) {
       rows = new Map()
@@ -176,7 +188,7 @@ export class DayShardedTable {
 
   /** 删除一行。 */
   delete(key) {
-    const shard = this.shardOf(key)
+    const shard = this.#shardHolding(key)
     const rows = this.shards.get(shard)
     if (rows === undefined || !rows.has(key)) return false
     rows.delete(key)
@@ -193,6 +205,8 @@ export class DayShardedTable {
 
   /** 把脏分片各写一次;空分片直接删文件。 */
   async flush() {
+    // 先归并已结束的日文件,再取脏表:归并会新增脏块,顺序反了就漏写
+    await this.#closeFinishedDays()
     const pending = [...this.dirty]
     this.dirty.clear()
     for (const shard of pending) {
@@ -203,9 +217,41 @@ export class DayShardedTable {
         await rm(path, { force: true })
         continue
       }
-      // 桶日期不因写入而改变,所以同一个分片文件只会被当前正在累积的日期改写;
-      // 历史日文件在首次落盘后不会再进入 dirty
       await writeJson(path, Object.fromEntries(rows))
+    }
+  }
+
+  /**
+   * 把已结束的日文件并进所属十天块并删除日文件。
+   *
+   * 只有当天那个日文件会天天被写;往前的日期已成定局,留在日文件里只会让文件数
+   * 一天涨一个。并块后历史块终生只被写这一次。
+   */
+  async #closeFinishedDays() {
+    if (this.closedDays === undefined) this.closedDays = new Set()
+    const today = dayKeyOf(this.now())
+    for (const shard of [...this.shards.keys()]) {
+      if (!shard.startsWith(DAY_SHARD_PREFIX)) continue
+      const date = shard.slice(DAY_SHARD_PREFIX.length)
+      // 当天的文件保持日粒度:它今天还会被写,提前并块等于把当天数据塞进块里
+      if (date >= today) continue
+      const block = `${BLOCK_SHARD_PREFIX}${blockOf(date, BLOCK_DAYS)}`
+      const rows = this.shards.get(shard)
+      let target = this.shards.get(block)
+      if (target === undefined) {
+        target = new Map()
+        this.shards.set(block, target)
+      }
+      for (const [key, row] of rows) target.set(key, row)
+      this.shards.delete(shard)
+      this.dirty.delete(shard)
+      this.dirty.add(block)
+      // 日文件已并走:删文件,失败也继续(下次启动重试)
+      try {
+        await rm(join(this.dir, `${shard}.json`), { force: true })
+      } catch {
+        this.closedDays.add(shard)
+      }
     }
   }
 
@@ -264,12 +310,11 @@ export class SingleDocument {
  * 打开整个用量存储:载入全部分片,返回可直接使用的表集合。
  * @param root - 根目录(见 {@link usageStoreRoot})。
  */
-export async function openUsageStorage(root) {
-  // 天级历史只读,十天一块只为压小文件数;时/分级的活跃分片天天在写,
-  // 合块会让每次 flush 重写整块,也让过期清理无法整份删除
-  const buckets = new DayShardedTable(join(root, 'buckets'), (key) => shardOf(key, BLOCK_DAYS), 'buckets')
-  const sessions = new DayShardedTable(join(root, 'sessions'), (key) => shardOf(key, BLOCK_DAYS), 'sessions')
-  const minute = new DayShardedTable(join(root, 'minute'), (key) => shardOf(key, 1), 'minute')
+export async function openUsageStorage(root, now = Date.now) {
+  // 天级历史永久保留,当天块暂存(见 shardOf);时/分级按天一块,过期即整份删文件
+  const buckets = new DayShardedTable(join(root, 'buckets'), shardOf, 'buckets', now)
+  const sessions = new DayShardedTable(join(root, 'sessions'), shardOf, 'sessions', now)
+  const minute = new DayShardedTable(join(root, 'minute'), shardOf, 'minute', now)
   const cursor = new SingleDocument(join(root, 'cursor.json'))
   const backup = new SingleDocument(join(root, 'backup.json'))
   await Promise.all([buckets.load(), sessions.load(), minute.load(), cursor.load(), backup.load()])
@@ -280,35 +325,43 @@ export async function openUsageStorage(root) {
  * 行键 → 分片名。
  *
  * 各行键形如 `<粒度>|<工作区>|<桶串>|<provider>|<model>`,桶串前可能没有工作区段。
- * 取第一个形如日期的段,按该粒度的自然块长归档:同一天的行永远落在同一分片。
+ * 取第一个形如日期的段,按该粒度的自然块长归档。
  *
- * 天级按十天一块:分片内是整份替换,跨过块边界后旧分片不再被写入,只读;
- * 代价是分片大小约 10 倍(实测一天约 1.2KB),但 fsync 是固定开销(约 50ms,
- * 与文件大小基本无关),单次 flush 耗时不涨。
- * 时/分级的留存期短(数十天内),活跃分片天天在写,必须按天一块:
- * 合块会让当天 flush 重写整个十天块,过期清理也无法整份删除文件。
+ * 天级每天一个文件:只有当天那个文件会被写,其余成定局后只读;
+ * 一天一个文件也让跨天、重启、多实例各自只碰自己那天,不存在共享暂存状态。
+ * 时/分级的留存期短(数十天内),同样按天一块:过期即整份删文件。
  */
 export function shardOf(key) {
   const logical = decodeKey(key)
   for (const segment of logical.split('|')) {
-    if (/^\d{4}-\d{2}-\d{2}/.test(segment)) return `d${blockOf(segment, blockDaysOf(logical))}`
+    if (!/^\d{4}-\d{2}-\d{2}/.test(segment)) continue
+    return DAY_SHARD_PREFIX + segment.slice(0, 10)
   }
   return 'd-unknown'
 }
 
+// 旧域的行键是 __enc-<hex> 形态(per-record 文件名做路径安全编码),新存储按逻辑键存;
+// 搬迁时传入的是编码键,取日期段前先还原
+// 分片名前缀:日文件按天、块文件按十天块
+const DAY_SHARD_PREFIX = 'day-'
+const BLOCK_SHARD_PREFIX = 'd'
+// 天级历史每块天数
+const BLOCK_DAYS = 10
+
 /**
- * 粒度 → 每块天数。
- * @param logicalKey - 逻辑行键,首段是粒度标识。
+ * 本地日期的 `YYYY-MM-DD` 形态。
+ * @param now - 毫秒时间戳。
  */
-function blockDaysOf(logicalKey) {
-  return logicalKey.startsWith(`${GRANULARITY_DAILY}|`) ? BLOCK_DAYS : 1
+function dayKeyOf(now) {
+  const date = new Date(now)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
 /**
- * 日期串 → 所属块的标识(块按自 2020-01-01 起的第几个 `blockDays` 天编号)。
- * @param bucket - `YYYY-MM-DD` 开头的桶串。
+ * 日期串 → 所属十天块编号。
+ * @param bucket - 以日期开头的桶串。
  * @param blockDays - 每块天数。
- * @returns 块标识,如 `2252`。
  */
 function blockOf(bucket, blockDays) {
   const date = Date.parse(`${bucket.slice(0, 10)}T00:00:00Z`)
@@ -316,12 +369,6 @@ function blockOf(bucket, blockDays) {
   return String(Math.floor(days / blockDays))
 }
 
-// 天级历史每块天数:短留存粒度按天分片,见 shardOf
-const BLOCK_DAYS = 10
-const GRANULARITY_DAILY = 'D'
-
-// 旧域的行键是 __enc-<hex> 形态(per-record 文件名做路径安全编码),新存储按逻辑键存;
-// 搬迁时传入的是编码键,取日期段前先还原
 const ENCODED_KEY_RE = /^__enc-(?:[0-9a-f]{2})+$/
 function decodeKey(key) {
   if (!ENCODED_KEY_RE.test(key)) return key

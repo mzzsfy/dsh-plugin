@@ -560,7 +560,7 @@ export class UsageStore {
     // 存量数据在宿主存储域里(旧版把行写在那里),启动时一次性搬进来:
     // 读旧域是单次读(毫秒级),写新存储是每天一次整份替换(一年 365 次 fsync)。
     // 搬迁放后台,ready 不等它,面板照常可用
-    this.storage = await openUsageStorage(usageStoreRoot(this.rootOverride))
+    this.storage = await openUsageStorage(usageStoreRoot(this.rootOverride), this.now)
     this.table = this.storage.buckets
     this.sessionTable = this.storage.sessions
     this.minuteTable = this.storage.minute

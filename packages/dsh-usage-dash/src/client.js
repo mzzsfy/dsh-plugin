@@ -17,8 +17,8 @@ const DEFAULT_RANGE = '30'
 const DEFAULT_HOUR_PRESET = '24h'
 const DEFAULT_MINUTE_PRESET = '3h'
 
-// 天视图渲染上限;时/分上限 = 闭区间桶数(hour N+1 槽,minute N/10+1 槽)
-const DAY_MAX_SLOTS = 180
+// 天视图渲染上限,与后端跨度硬上限同源:天级数据永久保留,自定义挡可取到该上限
+const DAY_MAX_SLOTS = 720
 const API_PREFIX = '/api/usage-dash/'
 const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', reset: 'reset', restore: 'restore', pricing: 'pricing' }
 // 成本控制端点名:四模块共用一张表,各模块只取自己需要的键,避免并行改动同一常量

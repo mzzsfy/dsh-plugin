@@ -290,24 +290,13 @@ test('每分钟桶跨度与上限常量符合约定', () => {
 
 // ---------- 分片 ----------
 
-test('分片按日期十天一块:同一天的行永远落同一文件,分片数只有天数的十分之一', async () => {
-  const keys = [
-    'D|w|2026-12-11|p|m',
-    'H|w|2026-12-11T10|p|m',
-    'D|2026-08-02|a|m',
-    'M|w|2026-12-04T01:00|p|m',
-  ]
-  const shards = keys.map((key) => shardOf(key))
-  // 天级十天一块,时/分级按天一块:同日的 D 与 H 分属不同分片
-  assert.notEqual(shards[0], shards[1], '天级与小时级按不同块长归档')
-  assert.notEqual(shards[0], shards[2], '不同十天块不同片')
-  assert.equal(shardOf('H|w|2026-12-11T10|p|m'), shardOf('H|w|2026-12-11T23|p|m'), '同一小时级日落在同片')
-  assert.notEqual(shardOf('H|w|2026-12-11T10|p|m'), shardOf('H|w|2026-12-12T10|p|m'), '相邻日的小时级不同片')
-  assert.notEqual(shardOf('M|w|2026-12-04T01:00|p|m'), shardOf('M|w|2026-12-05T01:00|p|m'), '相邻日的分钟级不同片')
-  // 十天一块:相邻块之间恰好跨 10 天
-  const a = Number(shardOf('D|w|2026-01-01|p|m').slice(1))
-  const b = Number(shardOf('D|w|2026-01-11|p|m').slice(1))
-  assert.equal(b - a, 1, '1 月 1 日与 1 月 11 日分属相邻块')
+test('分片按日期一天一个文件:三粒度同日同片,跨日换文件', () => {
+  // 平时天级也是日文件,十天块只在合并时产生(见 closeFinishedDays)
+  assert.equal(shardOf('D|w|2026-12-11|p|m'), 'day-2026-12-11')
+  assert.equal(shardOf('H|w|2026-12-11T10|p|m'), 'day-2026-12-11')
+  assert.equal(shardOf('M|w|2026-12-11T01:00|p|m'), 'day-2026-12-11')
+  assert.equal(shardOf('D|2026-08-02|a|m'), 'day-2026-08-02', '无工作区段的键同样按日期落片')
+  assert.notEqual(shardOf('H|w|2026-12-11T10|p|m'), shardOf('H|w|2026-12-12T10|p|m'), '相邻日不同片')
 })
 
 test('分片可识别 per-record 时代的编码键:搬迁旧数据时能正确落片', () => {
