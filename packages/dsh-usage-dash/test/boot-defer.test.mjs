@@ -210,6 +210,24 @@ test('backfill:每个会话结束后让出一次事件循环', async () => {
   assert.equal(store.state.seen.size, 5)
 })
 
+test('backfill:无用量样本的会话也写会话索引行,不能被整轮漏掉', async () => {
+  // Given 只有工具事件、没产出任何 token 样本的会话 When 回扫 Then 索引里仍有这些会话。
+  // 只按 sample 写索引会让「会话数量」系统性偏少——本机实测 6481 个已扫会话只落了 2027 行
+  const store = fakeStore()
+  const collector = new UsageCollector({ sessions: { list: () => [] } }, store)
+  const reader = {
+    async list() {
+      return [{ id: 'no-token', derived: true }]
+    },
+    async readLog() {
+      return { inheritedEventCount: 0, events: [{ time: Date.UTC(2026, 11, 10, 9), type: 'tool/call' }], derived: true }
+    },
+  }
+  await collector.backfill(reader, { list: () => [] })
+  const subagentRows = store.state.index.filter(([id, , column]) => id === 'no-token' && column === 'subagent')
+  assert.equal(subagentRows.length, 1, '无样本的子会话仍要落一条 subagent 索引行')
+})
+
 test('indexSessions:每个会话结束后让出一次事件循环', async () => {
   const store = fakeStore()
   const collector = new UsageCollector({ sessions: { list: () => [] } }, store)

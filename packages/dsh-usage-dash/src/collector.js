@@ -80,6 +80,15 @@ const LOG_DETAIL_MAX_CHARS = 500
 // 让出事件循环:回扫是同步解析 + zstd 解压,不主动让步就一直占满主线程
 const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve))
 
+// 会话首个事件的时间:无用量样本的会话靠它决定落哪一天的会话索引行
+function firstEventTime(events) {
+  for (const event of events ?? []) {
+    const time = Number(event?.time)
+    if (Number.isFinite(time) && time > 0) return time
+  }
+  return undefined
+}
+
 // 单片时长上限:按事件数记账在密集日志上一片可达百毫秒,乘并发数就是请求要等的
 // 时间;按时间记账只约束折叠循环的单片。尾部(偶发 1s 级)在切片之外——宿主整档
 // 解码与 major GC 不可切分,片长调它不动,故不追求更小
@@ -772,6 +781,7 @@ export class UsageCollector {
             const inheritedCut = inspection.inheritedEventCount
             const derived = inspection.derived === true
             if (derived) scannedSubagents += 1
+            let sawSample = false
             let sliceStart = performance.now()
             for (const event of inspection.events) {
               if (signal?.aborted) return
@@ -795,7 +805,15 @@ export class UsageCollector {
                 if (!sample.turn) sample.model = route || undefined
                 await this.store.record(sample, { workspaceId })
                 await this.store.recordSession(header.id, sample.time, { workspaceId, subagent: derived })
+                sawSample = true
               }
+            }
+            // 会话本身要进索引,与它有没有产出 token 无关:只跑工具/被中断/空回合的
+            // 会话一样占一个会话位,漏记会让「会话数量」系统性偏少。没有样本时用
+            // 会话首个事件的时间落桶,取不到就跳过(无从判断归属哪一天)
+            if (!sawSample) {
+              const first = firstEventTime(inspection.events)
+              if (first !== undefined) await this.store.recordSession(header.id, first, { workspaceId, subagent: derived })
             }
             completed.push(header.id)
             if (completed.length >= MARK_BATCH) await flushCompleted()
@@ -890,6 +908,7 @@ export class UsageCollector {
             const fold = new UsageFold()
             const inheritedCut = inspection.inheritedEventCount
             const workspaceId = this.workspaceOf(target.id, inspection.header ?? headersById.get(target.id), headersById)
+            let sawSample = false
             let sliceStart = performance.now()
             for (const event of inspection.events) {
               if (signal?.aborted) return
@@ -900,7 +919,15 @@ export class UsageCollector {
               }
               if (inheritedCut > 0 && typeof event.seq === 'number' && event.seq < inheritedCut) continue
               const sample = fold.fold(event)
-              if (sample) await this.store.recordSession(target.id, sample.time, { workspaceId, subagent })
+              if (sample) {
+                await this.store.recordSession(target.id, sample.time, { workspaceId, subagent })
+                sawSample = true
+              }
+            }
+            // 与 backfill 同口径:无用量样本的会话也要占会话位
+            if (!sawSample) {
+              const first = firstEventTime(inspection.events)
+              if (first !== undefined) await this.store.recordSession(target.id, first, { workspaceId, subagent })
             }
             this.#state.scannedSessions += 1
           } catch (error) {
