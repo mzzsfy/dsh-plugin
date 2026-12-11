@@ -1078,6 +1078,14 @@ const blockedTail = [
   turnEnd(4, TURN, { kind: 'blocked' }),
 ]
 
+/** 模型在本回合末行写下阻塞声明:目标落到 blocked,等人开口再推进。 */
+const declaredBlockedTail = [
+  turnStart(1, TURN),
+  userMessage(2),
+  assistant(3, TURN, '等子 agent 回报\nTASK_BLOCKED: 等子 agent 回报'),
+  turnEnd(4, TURN, { kind: 'completed' }),
+]
+
 test('宿主预检拒绝(blocked)按中断恢复', async () => {
   const h = createHarness({ records: [record('s1', blockedTail)] })
   const result = await scanStoredSessions({
@@ -1132,16 +1140,16 @@ test('预检拒绝落下的 blocked 目标重新武装,不再补消息', async (
     scanDirectory: () => undefined,
   })
   assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 2 } }])
-  assert.equal(h.sent.length, 1, '补消息之外仍要交回 driver')
+  assert.equal(h.sent.length, 0, '交给 driver 后不再补消息')
 })
 
-test('非预检拒绝的 blocked 目标:目标还要做,交回目标驱动并补消息', async () => {
+test('非预检拒绝的 blocked 目标:模型声明过阻塞,等人工开口', async () => {
   const resumedGoals = []
   const goals = {
     get: () => ({ id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input', message: '缺凭据' } }),
     resume: (agent, ref) => resumedGoals.push({ agent: agent.id, ref }),
   }
-  const h = createHarness({ records: [record('s1', blockedTail)], goals })
+  const h = createHarness({ records: [record('s1', declaredBlockedTail)], goals })
   await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig({ resumeGoals: true }),
@@ -1149,8 +1157,8 @@ test('非预检拒绝的 blocked 目标:目标还要做,交回目标驱动并补
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 2 } }])
-  assert.equal(h.sent.length, 1, '目标接回之外还要补一条消息点火')
+  assert.deepEqual(resumedGoals, [])
+  assert.equal(h.sent.length, 0, '阻塞是模型自己的结案声明,不再点火')
 })
 
 test('goal 失活时重新武装', async () => {

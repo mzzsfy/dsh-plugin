@@ -81,8 +81,8 @@ test('目标状态:完成不恢复,暂停与其余状态都要恢复', () => {
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, resolveConfig({ resumePausedGoals: false })), false)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'active' }, config), true)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }, config), true)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), true)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked' }, config, '做不下去\nTASK_BLOCKED: 缺凭据'), false)
+  // 非预检拒绝的阻塞是模型在本回合末行的结案声明,原样保留等人开口
+  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), false)
 })
 
 test('冷扫:有目标且尾巴被中断 → 按中断原因恢复', () => {
@@ -122,21 +122,25 @@ test('目标视图:clear 之后不带目标', () => {
   assert.equal(goalViewOf([goalChange(1, 'active')]).phase, 'active')
 })
 
-test('接回目标:未声明受阻的 blocked 目标可以重新武装,声明过的保持 blocked', () => {
+test('接回目标:只武装没人驱动的目标,模型声明过阻塞的留给人', () => {
   const resumed = []
+  let view = { id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input' } }
   const ctx = {
     get: (name) => name === 'goals' ? {
-      get: () => ({ id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input' } }),
+      get: () => view,
       resume: (_agent, ref) => resumed.push(ref),
     } : undefined,
   }
   const agent = { id: 's1' }
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true }), undefined, '继续推进'), true)
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true }), undefined, '做不下去\nTASK_BLOCKED: 缺凭据'), false)
-  assert.deepEqual(resumed, [{ id: 'g1', revision: 2 }])
+  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), false)
+  view = { id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }
+  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), true)
+  view = { id: 'g1', revision: 2, phase: 'active', activation: 'disarmed' }
+  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), true)
+  assert.deepEqual(resumed, [{ id: 'g1', revision: 2 }, { id: 'g1', revision: 2 }])
 })
 
-test('冷扫:有目标且尾巴被中断 → 先补消息,再交回 driver', async () => {
+test('冷扫:有目标且尾巴被中断 → 先交给目标驱动,不补普通消息', async () => {
   const order = []
   const goals = {
     get: () => ({ id: 'g1', revision: 5, phase: 'active', activation: 'disarmed' }),
@@ -148,8 +152,8 @@ test('冷扫:有目标且尾巴被中断 → 先补消息,再交回 driver', asy
     ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
     now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
   })
-  assert.deepEqual(order, ['send:s1', 'resume:s1:5'], '消息先落队列,再武装目标')
-  assert.equal(h.sent.length, 1)
+  assert.deepEqual(order, ['resume:s1:5'], '先武装目标,driver 自己排下一轮')
+  assert.equal(h.sent.length, 0)
 })
 
 /** 带目标、尾巴是一轮结束的会话:窗口内只要没被人手动打断,目标都该接回。 */
@@ -184,7 +188,7 @@ for (const [label, events] of Object.entries(goalTails)) {
       ctx: h.ctx, config, createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now, scanDirectory: () => undefined, teams: ['s1'],
     })
-    assert.equal(h.sent.length, 1, `${label}:窗口内目标要补消息`)
+    assert.equal(h.sent.length, 0, `${label}:目标交给 driver,不补普通消息`)
   })
 }
 

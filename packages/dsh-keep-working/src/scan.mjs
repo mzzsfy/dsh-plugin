@@ -9,7 +9,7 @@ import { closureVerdict, declaredClosure, tailAssistantText } from './closure.mj
 import { isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
-import { goalResumable, interruptedBoundary, rearmGoal, REJECTED_BLOCK_CODE } from './goal.mjs'
+import { goalOwnsRecovery, goalResumable, interruptedBoundary, rearmGoal } from './goal.mjs'
 import { pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { appendFileSync, readdirSync, statSync } from 'node:fs'
@@ -129,7 +129,7 @@ export function endsCompleted(events) {
 export function coldResumeReason(events, verdict, view, config) {
   if (view === undefined || view.revision === undefined) return verdict.startsWith('resume') ? verdict : undefined
   const boundary = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
-  if (!goalResumable(view, config, boundary?.data?.tail ?? '')) return undefined
+  if (!goalResumable(view, config)) return undefined
   // 人手动打断是人的决定:目标是长期任务,这一档先不接
   if (boundary?.type === 'turn/end' && boundary.data?.reason?.kind === 'aborted' &&
     !isHostCancel(boundary.data.reason)) return undefined
@@ -174,12 +174,6 @@ export function goalViewOf(events) {
     else if (change.goal !== undefined) view = structuredClone(change.goal)
   }
   return view
-}
-
-/** 尾巴末条 assistant 的可见文本,供"是否声明受阻"这类判定使用。 */
-export function tailTextOf(events) {
-  const boundary = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
-  return boundary?.type === 'turn/end' ? (boundary.data?.tail ?? '') : ''
 }
 
 /**
@@ -239,32 +233,31 @@ function skipFacts(events, config) {
  */
 const isDriving = (agent) => agent?.status === 'running'
 
-function goalOwnsRecovery(ctx, agent, config) {
+function goalDrivenNow(ctx, agent) {
   let view
   try {
     view = ctx.get('goals')?.get(agent)
   } catch {
     return false
   }
-  // 暂停与 active 同为待接回状态:打断后的默认落点没人接手会话就停在那里
-  return (view?.phase === 'active' && view.activation === 'armed') ||
-    (view?.phase === 'paused' && config.resumeGoals && config.resumePausedGoals) ||
-    (view?.phase === 'blocked' && view.blockedReason?.code !== REJECTED_BLOCK_CODE)
+  return goalOwnsRecovery(view)
 }
 
-/** 交回目标驱动:目标没拉到 driver 就没有下一轮资格。 */
-function rearmForGoal(ctx, agent, config, events, fired) {
+/**
+ * 交回目标驱动:目标没拉到 driver 就没有下一轮资格。
+ *
+ * 先武装再补消息:反过来会在同一个空窗里出现两个驱动源,driver 看到"已经有人叫它
+ * 继续"就不再排轮。
+ */
+function rearmForGoal(ctx, agent, config) {
   let view
   try {
     view = ctx.get('goals')?.get(agent)
   } catch {
-    view = undefined
-  }
-  if (view === undefined) {
-    if (fired === true) trace(`会话 ${agent.id} 没有目标,只补了消息`)
     return false
   }
-  return rearmGoal(ctx, agent, config, view, tailTextOf(events))
+  if (view === undefined) return false
+  return rearmGoal(ctx, agent, config, view)
 }
 
 /** 把存储会话恢复为 live agent;reused 表示判定期间会话已被客户端打开物化。 */
@@ -685,7 +678,7 @@ export async function scanStoredSessions({
       trace(`接管恢复跳过 ${sessionId}: 已归档`)
       return 'drop'
     }
-    if (!verdict.startsWith('resume') || (inbox.count === 0 && goalOwnsRecovery(ctx, agent, config))) {
+    if (!verdict.startsWith('resume') || (inbox.count === 0 && goalDrivenNow(ctx, agent))) {
       trace(`接管恢复跳过 ${sessionId}: 尾态或驱动方已变(${verdict})`)
       return 'drop'
     }
@@ -841,6 +834,7 @@ export async function scanStoredSessions({
     let observation
     let recoverableEvents
     let messageId
+    let observedCursor
     try {
       observation = await query.observeSession(sessionId, { projectionMode: 'none', signal })
       if (!active()) return stop()
@@ -948,13 +942,25 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      // 判定期间会话被客户端打开或被别的驱动方接管:正在跑回合则让路,空闲仍补恢复消息
+      // 判定期间会话被客户端打开或被别的驱动方接管:正在跑回合则让路;
+      // 空闲的 live agent 与刚物化出来的没有区别,照样要判定后补消息
       if (isDriving(agent)) {
         trace(`会话 ${sessionId} 正在跑回合,跳过恢复`)
         adjudicated = true
         continue
       }
-      if (materialized.reused) trace(`会话 ${sessionId} 已 live 且空闲,直接补恢复消息`)
+      if (observedCursor === undefined) observedCursor = events.at(-1)?.seq
+      if (isSessionArchived(ctx, sessionId)) {
+        adjudicated = true
+        continue
+      }
+      if (inbox.count === 0 && rearmForGoal(ctx, agent, config)) {
+        result.resumed += 1
+        adjudicated = true
+        trace(`已交回 goal 驱动 ${sessionId}`)
+        diagnostic('info', `[keep-working] 重启恢复 (goal) ${sessionId}`)
+        continue
+      }
       const message = resumeMessage(createUserMessage, config, verdict, inbox)
       if (!active()) return stop()
       messageId = message.id
@@ -973,14 +979,10 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      // 消息先落队列,再把目标交回 driver:driver 看到的是"已经有人叫它继续",
-      // 不会在同一个空窗里另起一轮;反过来先武装后补消息会短暂出现两个驱动源。
-      const goalResumed = inbox.count === 0 && rearmForGoal(ctx, agent, config, recoverableEvents, true)
       result.resumed += 1
       adjudicated = true
-      if (goalResumed === true) trace(`已补消息并交回 goal 驱动 ${sessionId}`)
-      else trace(`已恢复 ${sessionId}`)
-      diagnostic('info', `[keep-working] 重启恢复 ${goalResumed === true ? '(goal) ' : ''}${sessionId}`)
+      trace(`已恢复 ${sessionId}`)
+      diagnostic('info', `[keep-working] 重启恢复 ${sessionId}`)
     } catch (error) {
       if (!active()) return stop()
       trace(`处理失败 ${sessionId ?? '?'}: ${error instanceof Error ? error.message : String(error)}`)

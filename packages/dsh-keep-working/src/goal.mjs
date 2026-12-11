@@ -6,14 +6,38 @@
  * 其余毁自进程的中断一律恢复;中止原因才是人收手的凭据。
  */
 
-import { matchMarker } from './closure.mjs'
 import { isHostCancel } from './cancel.mjs'
 
 /** 宿主基础设施拒绝(维护闸门、归档竞争)写下的阻塞码;模型自述阻塞不走这里。 */
 export const REJECTED_BLOCK_CODE = 'prompt-rejected'
 
-/** 已读到目标时复用同一切面,避免校验与接回命中不同目标。`tail` 是尾巴的末条可见文本。 */
-export function rearmGoal(ctx, agent, config, observedView, tail = '') {
+/**
+ * 续跑资格判据。
+ *
+ * 只有 `armed` 的目标会被 driver 排下一轮;`disarmed` 的目标从此不再有人驱动,
+ * 宿主在每回合报错后都会把它 disarm,所以"目标还在却停摆"的正常落点就是它。
+ */
+export function goalDrivable(view) {
+  return view?.phase === 'active' && (view.activation === undefined || view.activation === 'armed')
+}
+
+/**
+ * 目标是不是靠本插件排轮才走得下去的。
+ *
+ * driver 只驱动 active 且已武装的目标,其余"目标还在"的状态都等于没人驱动,必须由
+ * 本插件补下一轮(见 sendGoalProbe)。`paused` 由 handBackToGoal 自己按开关判定。
+ */
+export function goalOwnsRecovery(view) {
+  return goalDrivable(view)
+}
+
+/**
+ * 已读到目标时复用同一切面,避免校验与接回命中不同目标。
+ *
+ * 只把"没人驱动"的目标交回 driver:目标一旦回到 `active` 且武装,后续轮次由 driver
+ * 自己排。`blocked` 是模型在本回合末行的结案声明,原样保留等下一次人开口。
+ */
+export function rearmGoal(ctx, agent, config, observedView) {
   if (!config.resumeGoals) return false
   const goals = ctx.get('goals')
   if (goals === undefined) return false
@@ -35,27 +59,11 @@ export function rearmGoal(ctx, agent, config, observedView, tail = '') {
       goals.resume(agent, ref)
       return true
     }
-    // 其余阻塞码是"没它做不下去"的判断,不是人的决定:复核尾巴没声明受阻就交回,
-    // 让模型带着上一次的阻塞说明继续,而不是等一个可能永远不来的人
-    if (view.phase === 'blocked' && matchMarker(tail) !== 'blocked') {
-      goals.resume(agent, ref)
-      return true
-    }
     return false
   } catch (error) {
     try { ctx.logger?.warn?.(`[keep-working] goal 恢复失败 ${agent?.id}: ${String(error)}`) } catch {}
     return false
   }
-}
-
-/**
- * 续跑资格判据。
- *
- * 只有 `armed` 的目标会被 driver 排下一轮;`disarmed` 的目标从此不再有人驱动,
- * 宿主在每回合报错后都会把它 disarm,所以"目标还在却停摆"的正常落点就是它。
- */
-export function goalDrivable(view) {
-  return view?.phase === 'active' && view.activation === 'armed'
 }
 
 /**
@@ -87,20 +95,19 @@ export function extendGoalRounds(ctx, agent, view) {
 }
 
 /**
- * 目标是否需要下一轮。
+ * 目标是否需要下一轮(冷启动扫描口径)。
  *
  * - `active`:没做完,重启后没人接,必须恢复
- * - `blocked`:`prompt-rejected` 是基础设施拒绝,同样恢复;其余阻塞码是"模型或人说
- *   做不下去"的判断,但要以尾巴里的 `TASK_BLOCKED` 声明为准——没声明就不算数
- * - `paused` / `complete`:人的决定或已完成,不恢复
+ * - `blocked`:`prompt-rejected` 是基础设施拒绝,同样恢复;其余阻塞码是模型在本回合
+ *   末行写下的 `TASK_BLOCKED` 声明,原样保留,等下一次人开口
+ * - `paused`:打断后的落点,继续跑
+ * - `complete`:已完成,不恢复
  */
-export function goalResumable(view, config, tailText = '') {
+export function goalResumable(view, config) {
   if (view === undefined || view.revision === undefined) return false
   if (view.phase === 'complete') return false
   if (view.phase === 'paused') return config.resumePausedGoals === true
-  if (view.phase === 'blocked') {
-    return view.blockedReason?.code === REJECTED_BLOCK_CODE || matchMarker(tailText) !== 'blocked'
-  }
+  if (view.phase === 'blocked') return view.blockedReason?.code === REJECTED_BLOCK_CODE
   return true
 }
 

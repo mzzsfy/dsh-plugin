@@ -16,7 +16,7 @@ import {
 import { isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
-import { extendGoalRounds, goalDrivable, goalRoundSource, REJECTED_BLOCK_CODE, rearmGoal } from './goal.mjs'
+import { extendGoalRounds, goalDrivable, goalOwnsRecovery, goalRoundSource, REJECTED_BLOCK_CODE, rearmGoal } from './goal.mjs'
 import { renderGoalRound } from './goal-round.mjs'
 import { pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
@@ -254,7 +254,7 @@ export function createEngine({
         // 关闭结案强制:末行标记仍算结案,交代过就算完成,只保留空回合恢复
         if (!config.enforceClosure) {
           if (closureVerdict(events, turn).closed) return { closed: true }
-          if (answered) return { closed: true }
+          if (answered) return { closed: true, goalDriven: true }
           return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
         }
         if (closureVerdict(events, turn).closed) return { closed: true }
@@ -264,7 +264,8 @@ export function createEngine({
         // 系统发起的回合(子 agent 回灌、后台任务、定时唤醒)不追结案标记:
         // 那个回合本来就是被事件拉起来的,没交代也不代表任务停住。
         if (turnInitiator(events, turn) !== 'user') return undefined
-        return { reason: 'closure', text: config.closureText }
+        // 交代过但没有结案标记:目标还在就继续,goalDriven 让续跑走目标轮而不是普通提醒
+        return { reason: 'closure', text: config.closureText, goalDriven: true }
       }
       case 'error': {
         // 失败回合是被打断的,不是模型自愿收尾,只有末行标记才算声明。
@@ -412,8 +413,10 @@ export function createEngine({
 
     function deliver(agent, latest, cursor) {
       if (!canSubmit(agent, cursor)) return
+      // 目标已交给 driver 时不再补第二条消息,队列里的输入留给 driver 排的下一轮
       const goal = latest && latest.queued !== true ? ctx.get('goals')?.get(agent) : undefined
-      if (latest === undefined || latest.closed === true || goalOwnsRecovery(goal, true)) {
+      if (latest === undefined || latest.closed === true || goalOwnsRecovery(goal) ||
+          (goal?.phase === 'paused' && !config.resumePausedGoals)) {
         finish()
         return
       }
@@ -575,6 +578,8 @@ export function createEngine({
         state.version += 1
         cancelPending(state, '新回合开始')
         finishRecovery(state)
+        // 探针消息没被消费:回合不是它发起的,续跑判定不能把它当成本回合输入
+        state.probeIds.clear()
         return
       case 'turn/end': {
         state.version += 1
@@ -670,22 +675,11 @@ export function createEngine({
   }
 
   /**
-   * 目标续跑:先由探针确认链路能产出首 token,再补一条目标轮把 driver 拉回来。
+   * 目标还在、已经没人驱动时返回 agent,其余一律不插手。
    *
-   * 上游失败(政策拦截、余额、鉴权)会让宿主 disarm 目标,此后 driver 不再排任何
-   * 一轮;而链路是否恢复只有真的走一次才知道。探针是一句空话,能出首 token 就说明
-   * 通了,随即补目标轮;不通就按冷却反复探,直到目标被接回或落到该人工处理的状态。
-   */
-  const GOAL_PROBE_TEXT =
-    '[keepWork] 目标续跑探针:上一轮被错误中断,目标仍在。确认链路可用后继续执行目标,不必回应本条探针'
-  /** 探针消息来源:与真人输入、插队唤醒都分开,冷却判定只认它。 */
-  const PROBE_SOURCE = 'keep-working:probe'
-
-  /**
-   * 处于"目标还在、但已没人驱动"的会话返回 agent,其余一律不插手。
-   *
-   * `beyondProbe` 供探针回合复用:那一轮的冷却正是探针自己写下的,再拦一次就让
-   * 刚探通的链路永远补不上目标轮。
+   * 宿主在每回合报错后都会 disarm 目标,`resume` 在额度用尽时也会被拒绝;这两种
+   * 情况下 driver 都不再排轮,目标就永久停摆。续跑因此走两条路:先试交回 driver,
+   * 交不回就自己补一条带 `source.kind='goal'` 的目标轮,宿主按它记轮次。
    */
   function goalResumeTarget(session, { beyondProbe = false } = {}) {
     if (disposed || config.paused || !config.resumeGoals || isSubagent(session)) return undefined
@@ -699,7 +693,9 @@ export function createEngine({
     } catch {
       return undefined
     }
-    if (view === undefined || view.phase !== 'active' || goalDrivable(view)) return undefined
+    if (view === undefined || view.phase === 'complete' || view.phase === 'paused') return undefined
+    // 已武装交给 driver,别和它抢;driver 随后报的错误由它自己处理后仍是 disarmed 再回来
+    if (goalDrivable(view)) return undefined
     if (beyondProbe) return { agent, view }
     const state = stateOf(session.id)
     if (state.lastGoalResumeAt !== 0 && Math.max(0, now() - state.lastGoalResumeAt) < config.cooldownMs) {
@@ -708,47 +704,73 @@ export function createEngine({
     return { agent, view }
   }
 
+  /** 目标轮号:宿主只认 `roundsStarted + 1`,额度用满时先扩一轮再取。 */
+  function goalRoundOf(agent, view) {
+    if (!Number.isSafeInteger(view.roundsStarted) || !Number.isSafeInteger(view.maxGoalRounds)) {
+      throw new Error('目标缺少轮次信息')
+    }
+    if (view.roundsStarted < view.maxGoalRounds) return { view, round: view.roundsStarted + 1 }
+    const extended = extendGoalRounds(ctx, agent, view)
+    if (extended === undefined) throw new Error('目标额度扩展失败')
+    return { view: extended, round: extended.roundsStarted + 1 }
+  }
+
   function sendGoalProbe(session) {
     const target = goalResumeTarget(session)
     if (target === undefined) return false
+    // 先武装没人驱动的目标:交回 driver 后它自己排下一轮,不必替它算轮号
+    rearmGoal(ctx, target.agent, config, target.view)
+    // 两条续跑路径都从目标轮的绝对轮号出发:额度用满时先扩一轮,才排得出合法的下一轮
+    let message = goalRoundMessage(target.agent, target.view, { extend: true })
+    if (message === undefined) return false
     const state = stateOf(session.id)
-    let message
-    try {
-      message = createUserMessage({ content: [{ type: 'text', text: GOAL_PROBE_TEXT }], source: { kind: PROBE_SOURCE } })
-    } catch (error) {
-      log(`${session.id}: 探针消息构造失败 ${error.message}`)
-      return false
-    }
     rememberSent(state, message.id)
     rememberProbe(state, message.id)
     try {
       target.agent.followup(message)
     } catch (error) {
-      log(`${session.id}: 首 token 探针投递失败 ${error.message}`)
+      log(`${session.id}: 目标续跑轮投递失败 ${error.message}`)
       return false
     }
     state.lastGoalResumeAt = now()
-    log(`${session.id}: 目标未武装,已发首 token 探针`)
+    log(`${session.id}: 目标未武装,已续跑目标`)
     return true
   }
 
-  /** 探针出过首 token 之后执行:先扩额度拿到合法的轮次号,再补一条目标轮。 */
+  /** 目标轮消息:id 由调用方登记,构造失败返回 undefined。 */
+  function goalRoundMessage(agent, view, { extend = false } = {}) {
+    let wheel
+    try {
+      wheel = extend ? goalRoundOf(agent, view) : { view, round: view.roundsStarted + 1 }
+    } catch (error) {
+      log(`目标轮号不可用: ${error.message}`)
+      return undefined
+    }
+    if (!Number.isSafeInteger(wheel.round) || wheel.round < 1) return undefined
+    try {
+      return createUserMessage({
+        content: [{ type: 'text', text: renderGoalRound(wheel.view, wheel.round) }],
+        source: goalRoundSource(wheel.view, wheel.round),
+      })
+    } catch (error) {
+      log(`目标轮构造失败: ${error.message}`)
+      return undefined
+    }
+  }
+
+  /** 探针出过首 token 之后执行:探针回合正常结算,按目标轮口径补下一轮。 */
   function resumeGoalRound(session, { probedTurn } = {}) {
     const target = goalResumeTarget(session, { beyondProbe: true })
     if (target === undefined) return false
-    let { view } = target
-    if (view.roundsStarted >= view.maxGoalRounds) {
-      const extended = extendGoalRounds(ctx, target.agent, view)
-      if (extended === undefined) return false
-      view = extended
-    }
-    const round = view.roundsStarted + 1
+    let round
     const state = stateOf(session.id)
     let message
     try {
+      const wheel = goalRoundOf(target.agent, target.view)
+      round = wheel.round
       message = createUserMessage({
-        content: [{ type: 'text', text: renderGoalRound(view, round) }],
-        source: goalRoundSource(view, round),
+        content: [{ type: 'text', text: renderGoalRound(wheel.view, round) }],
+        source: goalRoundSource(wheel.view, round),
       })
     } catch (error) {
       log(`${session.id}: 目标轮构造失败 ${error.message}`)
@@ -768,13 +790,9 @@ export function createEngine({
   }
 
   /**
-   * 目标接回:能直接交回 driver 就交回,交不回(已 disarm、额度用满)就靠探针
-   * 确认链路后再补目标轮。返回 true 表示这一轮已经有人负责收尾,不再补恢复消息。
+   * 目标接回:能直接交回 driver 就交回,交不回(已 disarm、额度用满)就补一条
+   * 目标轮把 driver 拉回来。返回 true 表示这一轮已经有人负责收尾,不再补恢复消息。
    */
-  function goalOwnsRecovery(view) {
-    return goalDrivable(view) || view?.phase === 'paused'
-  }
-
   function handBackToGoal(session, state, decision) {
     if (disposed || config.paused) return false
     if (isSubagent(session)) return true
@@ -795,36 +813,42 @@ export function createEngine({
     // 目标已完结:没有驱动方,按普通回合处理
     if (view === undefined || view.phase === 'complete') return false
     // driver 还在驱动:补消息会抢方向
-    if (goalDrivable(view)) {
+    if (goalOwnsRecovery(view)) {
       log(`${session.id}: 目标 active 且已武装,交回 driver`)
       return true
-    }
-    // active 但已 disarm(宿主在报错后收回续跑资格):拉得回来就直接交给 driver,
-    // 拉不回来才走探针 —— resume 在额度用尽或状态竞争时会被宿主拒绝
-    if (view.phase === 'active') {
-      const elapsedActive = Math.max(0, now() - state.lastGoalResumeAt)
-      if (state.lastGoalResumeAt !== 0 && elapsedActive < config.cooldownMs) {
-        log(`${session.id}: 目标接回冷却中,改发首 token 探针`)
-        return false
-      }
-      if (rearmGoal(ctx, agent, config, view)) {
-        cancelGoalRetry(state, '已交回 goal 驱动')
-        state.lastGoalResumeAt = now()
-        state.consecutive = 0
-        log(`${session.id}: 已重新武装并交回 goal 驱动`)
-        return true
-      }
-      log(`${session.id}: 目标重新武装失败,改发首 token 探针`)
-      return false
     }
     // 暂停是打断后的默认落点,不是人工决定:接回目标驱动
     if (view.phase === 'paused' && !config.resumePausedGoals) {
       log(`${session.id}: 目标已暂停,不接管`)
       return true
     }
-    // 非预检拒绝的阻塞是模型或人的判断,等人处理
-    if (view.phase === 'blocked' && view.blockedReason?.code !== REJECTED_BLOCK_CODE) {
-      log(`${session.id}: 目标阻塞码 ${view.blockedReason?.code},等待人工`)
+    // active 但已 disarm(宿主在报错后收回续跑资格):拉得回来就直接交给 driver,
+    // 拉不回来才按目标轮续跑 —— resume 在额度用尽或状态竞争时会被宿主拒绝
+    if (view.phase === 'active' || view.phase === 'blocked') {
+      const elapsedActive = Math.max(0, now() - state.lastGoalResumeAt)
+      if (state.lastGoalResumeAt !== 0 && elapsedActive < config.cooldownMs) {
+        log(`${session.id}: 目标接回冷却中,改按目标轮续跑`)
+        return false
+      }
+      const rearmed = rearmGoal(ctx, agent, config, view)
+      // 非预检拒绝的阻塞是目标自己的结案声明,等人开口再推进
+      if (!rearmed && view.phase === 'blocked' && view.blockedReason?.code !== REJECTED_BLOCK_CODE) {
+        log(`${session.id}: 目标阻塞码 ${view.blockedReason?.code},等待人工`)
+        return true
+      }
+      if (rearmed) {
+        cancelGoalRetry(state, '已交回 goal 驱动')
+        state.lastGoalResumeAt = now()
+        state.consecutive = 0
+        log(`${session.id}: 已重新武装并交回 goal 驱动`)
+        return true
+      }
+      log(`${session.id}: 目标重新武装失败,改按目标轮续跑`)
+      return false
+    }
+    // 暂停是打断后的默认落点,不是人工决定:接回目标驱动
+    if (view.phase === 'paused' && !config.resumePausedGoals) {
+      log(`${session.id}: 目标已暂停,不接管`)
       return true
     }
     const elapsed = Math.max(0, now() - state.lastGoalResumeAt)
@@ -844,6 +868,7 @@ export function createEngine({
     return true
   }
 
+  /** 回合结束后的裁决:显式回合事件与冷扫接管共用,`event` 缺省表示冷扫。 */
   async function observeTurnEnd(session, state, event, version, attempt = 0) {
     const current = () => !disposed && !config.paused && state.version === version
     if (!current()) return
@@ -870,6 +895,7 @@ export function createEngine({
     }
   }
 
+
   /** 这一回合是不是探针回合:探针消息发出后,首发消息就是它。 */
   /** 状态里记下最近一次探针消息,回合结束靠它认领。 */
   function rememberProbe(state, messageId) {
@@ -890,10 +916,16 @@ export function createEngine({
   function handleTurnEnd(session, state, event, events, dueAt, allowExistingGoalHandoff) {
     const turn = event.data?.turn
     const reason = event.data?.reason ?? {}
-    // 探针回合:能走到回合结束说明首 token 已经产出,链路可用,立即补目标轮
+    // 探针回合:能走到回合结束说明首 token 已经产出。正常结算就按目标轮补下一轮;
+    // 结算方式没变(报错、中断)说明问题不在链路一次性,按目标口径重新决定,
+    // 不能因为"这一轮是探针"就吞掉后续恢复。
     if (probeTurnOf(events, turn, state)) {
-      resumeGoalRound(session, { probedTurn: turn })
-      return
+      if (reason.kind === 'completed') {
+        if (resumeGoalRound(session, { probedTurn: turn })) return
+        schedule(session, state, latestDecision(event, state, events), events, dueAt)
+        return
+      }
+      state.probeIds.clear()
     }
     if (reason.kind === 'aborted' && !isHostCancel(reason)) cancelGoalRetry(state, '用户中断')
     // 真人一开口就恢复额度:封顶不能把活人挡在外面。
@@ -916,8 +948,7 @@ export function createEngine({
       finishRecovery(state)
       return
     }
-    // 目标没能交回 driver:先问链路能不能产出首 token,通了再补目标轮。
-    // 走到这里说明重新武装已被宿主拒绝,再补普通恢复消息也只是跑一个不属于目标的回合。
+    // 目标没能交回 driver:补一条目标轮把 driver 拉回来,而不是跑一个不属于目标的回合。
     if (decision?.goalDriven === true && allowExistingGoalHandoff && sendGoalProbe(session)) {
       finishRecovery(state)
       return
