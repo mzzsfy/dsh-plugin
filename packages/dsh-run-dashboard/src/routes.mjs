@@ -199,6 +199,7 @@ export function createRouter({
       workspaceReason: resolved.workspaceReason,
       defaultShell: configs.defaultShell(),
       capabilities,
+      // 能不能跑要看两件事: 宿主有终端能力, 且当前会话有工作区。缺一不可, 否则 UI 会以为可用
       enabled: capabilities.spawnTerminal && usable,
       concurrency: registry.concurrency(),
       runs: registry.list(),

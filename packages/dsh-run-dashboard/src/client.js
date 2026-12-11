@@ -2730,7 +2730,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     // 直接粘在上一行末尾(实测就是这么丢的换行)。收尾留白交给 trimLogTail
     function renderLog(text, limit = LOG_LINES_LIMIT) {
       const cleaned = String(text ?? '').replace(ANSI_PATTERN, '').replace(/\r\n/gu, '\n').replace(/\r/gu, '\n')
-      const lines = cleaned.split('\n')
+      // PTY 清屏是"定位 + 灌满空格", 剥掉控制序列后只剩整行空格。这类行没有信息,
+      // 留着会把业务输出的开头挤出视野, 因此按空行处理。只折叠纯空白行, 不动行内缩进
+      const lines = cleaned.split('\n').map((line) => (/^[ \t]*$/u.test(line) ? '' : line))
       return (lines.length > limit ? lines.slice(lines.length - limit) : lines).join('\n')
     }
 

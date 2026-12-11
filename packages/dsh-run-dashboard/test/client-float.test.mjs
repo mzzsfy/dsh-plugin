@@ -476,6 +476,13 @@ test('renderLog:任意 ESC 残留都会被清掉', () => {
   assert.equal(L.renderLog(noisy).includes('\u001B'), false)
 })
 
+// PTY 清屏是"定位 + 灌满空格", 剥掉控制序列后只剩整行空格, 不该占着日志开头
+test('renderLog:纯空白行折叠成空行, 行内缩进保留', () => {
+  assert.equal(L.renderLog('\u001B[1;1H' + ' '.repeat(200) + '\ntick 1'), '\ntick 1')
+  assert.equal(L.renderLog('     \n   \ntick 2'), '\n\ntick 2')
+  assert.equal(L.renderLog('  indented  '), '  indented  ', '行内有内容时不动空白')
+})
+
 // 吸底判定: 只看"当前是否贴底"这件事本身, 与何时调用无关
 test('isScrolledToBottom:贴底、差一点、离开底部', () => {
   const base = { scrollHeight: 4000, clientHeight: 300 }

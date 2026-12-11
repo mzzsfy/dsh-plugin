@@ -49,7 +49,7 @@ function fakeSubprocess() {
   }
 }
 
-async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions, platform = 'win32', settingsFile, defaults, maxConcurrent, instanceLimit, onSettingsChanged } = {}) {
+async function boot(t, { connection, configs, runtimeFile, runtimeEntries, registryOptions, platform = 'win32', settingsFile, defaults, maxConcurrent, instanceLimit, onSettingsChanged, environmentOf: injectedEnvironment } = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'rd-routes-'))
   t.after(() => rm(workspace, { recursive: true, force: true }))
   if (configs !== undefined) {
@@ -76,7 +76,7 @@ async function boot(t, { connection, configs, runtimeFile, runtimeEntries, regis
     platform,
     // 工作区在请求期由解析器给出:这里固定成临时工作区,等价于"当前会话就打开着它"。
     // 工作区会随会话切换的用例自己注入会变的 environmentOf
-    environmentOf: async () => ({
+    environmentOf: injectedEnvironment ?? (async () => ({
       ok: true,
       cwd: workspace,
       workspaceSource: 'session',
@@ -84,7 +84,7 @@ async function boot(t, { connection, configs, runtimeFile, runtimeEntries, regis
       shell: platform === 'win32' ? 'cmd.exe' : '/bin/sh',
       sessionId: null,
       platform,
-    }),
+    })),
     // 设置文件缺省落在 <workspace>/data/settings.json,测试之间天然隔离;
     // 需要给损坏文件夹具时由用例显式指定路径
     ...(settingsFile === undefined ? {} : { settingsFile }),
@@ -435,6 +435,28 @@ test('健康路由:执行面就绪时回报 workspace 与默认 shell', async (t
   const response = await json(port, `${API}/health`)
   assert.equal(response.status, 200)
   assert.equal(response.body.capabilities.spawnTerminal, true)
+  assert.equal(response.body.enabled, true)
+})
+
+// 能跑要求两件事同时成立: 宿主有终端能力, 且当前会话有工作区。
+// 缺工作区却报 enabled, UI 会当成可用, 用户点下去才撞 409
+test('工作区取不到时健康路由如实回报不可用', async (t) => {
+  const { port } = await boot(t, {
+    environmentOf: async () => ({ ok: false, cwd: null, workspaceSource: null, workspaceReason: '测试: 没有会话', shell: null, sessionId: null }),
+  })
+  const health = await json(port, `${API}/health`)
+  assert.equal(health.status, 200)
+  assert.equal(health.body.workspace, null)
+  assert.equal(health.body.configFile, null)
+  assert.equal(health.body.enabled, false)
+  assert.match(health.body.workspaceReason, /没有会话/u)
+
+  // 需要工作区的路由一律 409, 不拿别的目录顶替
+  for (const path of [`${API}/configs`, `${API}/runs`]) {
+    const response = await json(port, path)
+    assert.equal(response.status, 409, path)
+    assert.equal(response.body.error.code, 'workspace/unavailable', path)
+  }
 })
 
 test('未知路径回 404 JSON;SSE 路由已删除', async (t) => {
