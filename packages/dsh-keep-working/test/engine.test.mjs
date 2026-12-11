@@ -1811,15 +1811,14 @@ test('E-Q5c 宿主级取消且队列有人的指令:插队唤醒', async () => {
   }
 })
 
-test('E-Q5d aborted 缺嵌套 reason:不唤醒', async () => {
+test('E-Q5d aborted 缺嵌套 reason:按宿主中断唤醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(queueAppend(2, 'next-turn'))
   await h.emit(turnEnd(3, TURN, { kind: 'aborted' }))
-  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.steered.length, 0, '识别不出取消来源时按用户决定处理')
+  assert.equal(h.steered.length, 1, '只有 reason.user 算用户主动停,其余一律恢复')
 })
 
 test('E-Q6 正常结案 + 排队输入:宿主自己会续跑,不重复唤醒', async () => {

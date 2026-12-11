@@ -60,11 +60,12 @@ function stubHost({ records, goals, onSend }) {
   return { ctx, sent, agents }
 }
 
-test('尾巴终态:人点停止、父 agent 释放都不算中断', () => {
+test('尾巴终态:只有人点停止不算中断', () => {
   assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'completed' })), undefined)
   assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'user' } })), undefined)
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'parent' } })), undefined)
+  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'parent' } })), 'parent')
   assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'disposed' } })), 'disposed')
+  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted' })), 'aborted')
   assert.equal(interruptedBoundary(turnStart(1, TURN)), 'open-turn')
 })
 
