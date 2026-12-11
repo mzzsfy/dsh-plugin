@@ -7123,7 +7123,7 @@ ${HUD_CSS}
     const editsFallback = (editor) => Boolean(editor) && !editor.creating
       && editor.before.some(rule => editor.slots.includes(rule[DRAFT_SLOT]) && rule.model === MODEL_UNROUTED)
 
-    function PricingModelForm({ layers, suggestions, configuredModels, creating, canSetInitialFallback, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canSave, canDone, onCancel, onSave, onDone, onRemove }) {
+    function PricingModelForm({ layers, suggestions, configuredModels, creating, canSetInitialFallback, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canDone, onCancel, onDone, onRemove }) {
       const anchor = layers[0]
       const slot = anchor[DRAFT_SLOT]
       const modelError = errors.get(`${slot}.model`)
@@ -7158,7 +7158,6 @@ ${HUD_CSS}
             tone: 'danger', showLabel: true, disabled: saving || pricingWriteUncertain, onConfirm: onRemove }) : null,
           h('div', { className: 'ud-pricing-actions' },
             h('button', { type: 'button', className: 'ud-btn', disabled: saving, onClick: onCancel }, t('pricing.cancel')),
-            h('button', { type: 'button', className: 'ud-btn', disabled: saving || !canSave, onClick: onSave }, t('pricing.save')),
             h('button', { type: 'button', className: 'ud-btn ud-btn--primary', disabled: !canDone, onClick: onDone }, t('pricing.done')))))
     }
 
@@ -7259,7 +7258,7 @@ ${HUD_CSS}
         if (!aliveRef.current) return null
         setSaving(true)
         try {
-          // 首写结果未知且用户撤回原价：先确认是否真的需要补偿，不能只为兜底再写一次。
+          // 上次写入结果未知且用户已撤回原价:先读回确认到底落没落盘,再决定要不要补偿
           if (pricingWriteUncertain && entry.beforeFallbackKey === publishedPricingKey(committed.current)) {
             const value = await fetchEditorPricing(true)
             if (!value) throw new Error(t('pricingUnavailable'))
@@ -7280,7 +7279,14 @@ ${HUD_CSS}
             setRules(previous => previous.some(rule => rule.model === MODEL_UNROUTED) || !previous.length
               ? previous : [...previous, fallback])
           }
-          const result = await requestPost(ENDPOINTS.pricing, { rules: entry.rules })
+          let result
+          try {
+            result = await requestPost(ENDPOINTS.pricing, { rules: entry.rules })
+          } catch (error) {
+            // 请求没拿到回包:写入结果未知,下次提交前必须先读回核对
+            pricingWriteUncertain = true
+            throw error
+          }
           pricingWriteUncertain = !result.ok || !validPricing(result.value)
           if (pricingWriteUncertain) throw new Error(result.message || t('pricing.invalidResponse'))
           committed.current = result.value.rules
@@ -7460,10 +7466,11 @@ ${HUD_CSS}
             editRules((previous) => applyCurrencyToRules(previous, symbol))
           },
         }, symbol)))
+      // 失败只报原因:重试仍走「完成」(表单内)或工具栏「保存」(列表),不额外加第三个入口
       const saveFeedback = saveError !== ''
         ? h('div', { className: 'ud-pricing-line' },
           h('span', { className: 'ud-error', role: 'alert' }, t('pricing.saveFailed'), ` · ${saveError}`),
-          h('button', { type: 'button', className: 'ud-btn', disabled: saving || !dirty, onClick: saveDraft }, t('pricing.save')),
+          !ruleEditor ? h('button', { type: 'button', className: 'ud-btn', disabled: saving || !dirty, onClick: saveDraft }, t('pricing.save')) : null,
           !ruleEditor ? h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: closeRuleEditor }, t('pricing.discardUnsaved')) : null)
         : null
       const listValidation = !ruleEditor && (validationMessage || errors.size > 0)
@@ -7493,10 +7500,8 @@ ${HUD_CSS}
       const editorProps = ruleEditor && {
         creating: ruleEditor.creating, canSetInitialFallback, fallbackLocked: editsFallback(ruleEditor),
         currency, errors, t, saving, validationMessage, saveFeedback, actions,
-        // 有改动就能点保存:校验交给点击后的提示,不在输入途中提前禁按钮
-        canSave: Boolean(dirty) && !saving,
         canDone: !saving,
-        onCancel: closeRuleEditor, onSave: saveDraft, onDone: finishEditor, onRemove: removeActive,
+        onCancel: closeRuleEditor, onDone: finishEditor, onRemove: removeActive,
       }
       const editorPanel = !status && ruleEditor && activeLayers.length ? h(PricingModelForm, {
         ...editorProps, layers: activeLayers, suggestions, configuredModels: configuredBeforeEdit,
