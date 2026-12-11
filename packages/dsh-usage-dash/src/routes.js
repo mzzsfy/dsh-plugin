@@ -35,7 +35,7 @@ const MS_PER_HOUR = 60 * 60 * 1000
 const MS_PER_MINUTE = 60 * 1000
 const MINUTES_PER_HOUR = 60
 const HOURS_PER_DAY = 24
-export const MAX_RANGE_SPAN_DAYS = 366
+export const MAX_RANGE_SPAN_DAYS = 720
 // 跨度硬上限按粒度:H 与小时保留期同源;M 取 MAX_SLOTS 可枚举上限(13 天,
 // 保留期外查询仍由 coveredFrom/coveredTo 标注,不因配置调小而拒绝)。
 // 按桶键数校验,不物化桶序列,超限即 400(单请求不可拖垮宿主堆)
