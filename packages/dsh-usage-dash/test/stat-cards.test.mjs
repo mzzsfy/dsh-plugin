@@ -9,7 +9,7 @@ const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', 
 const nodes = (node) => (!node || typeof node !== 'object' ? [] : [node, ...(node.children ?? []).flatMap(nodes)])
 const text = (node) => (typeof node === 'string' ? node : (node?.children ?? []).map(text).join(''))
 
-function renderCards(stats) {
+function renderCards(stats, costCurrency = '') {
   let factory
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity).filter((x) => x != null && x !== false) }),
@@ -26,7 +26,7 @@ function renderCards(stats) {
   const source = CLIENT_SOURCE.replace("inject: ['slots', 'locale', 'configForms'],", "__test: { StatCards }, inject: ['slots', 'locale', 'configForms'],")
   new Function('window', 'localStorage', source)(window, { getItem: () => null, setItem() {} })
   const { StatCards } = factory((name) => (name === 'react' ? React : {})).__test
-  return StatCards({ stats, t: core.createTranslator(core.MESSAGES_ZH) })
+  return StatCards({ stats, costCurrency, t: core.createTranslator(core.MESSAGES_ZH) })
 }
 
 const cardByLabel = (tree, label) => nodes(tree).find((node) => node.props?.label === label)
@@ -89,4 +89,37 @@ test('Given 索引未就绪或没有子代理会话 When 渲染 Then 不显示�
 test('Given 中英文案 When 读取子代理计数键 Then 两侧均已定义', () => {
   assert.equal(typeof core.MESSAGES_ZH.subagentCount, 'string')
   assert.equal(typeof core.MESSAGES_EN.subagentCount, 'string')
+})
+
+test('Given 已配置定价 When 渲染 Then Tokens 卡数值行右侧带每百万 token 单价小字', () => {
+  const card = cardByLabel(renderCards({ ...BASE_STATS, tokens: 2_000_000, cost: 4 }, '¥'), core.MESSAGES_ZH.tokens)
+  const row = card.children[0]
+  assert.equal(row.props.className, 'ud-card-value-row', '单价与主数值同一行')
+  assert.match(text(row), /2\.00M/, '主数值仍是缩写 token 数')
+  assert.match(text(row), /¥2\.000\/M/, '单价 = 费用 / (token / 1M),写法同模型均价')
+  const side = row.children.at(-1)
+  assert.equal(side.props.className, 'ud-card-side ud-card-side--tip', '与子智能体侧注同形态小字')
+  assert.equal(side.props.text, core.MESSAGES_ZH.unitPriceHint, '口径走自绘悬浮提示')
+})
+
+test('Given 单价不足一元 When 渲染 Then 保留三位小数不补零', () => {
+  const card = cardByLabel(renderCards({ ...BASE_STATS, tokens: 43_000_000_000, cost: 2709 }, '¥'), core.MESSAGES_ZH.tokens)
+  assert.match(text(card.children[0]), /¥0\.063\/M/)
+})
+
+test('Given 多币种规则 When 渲染 Then 单价沿用全局货币符号', () => {
+  const card = cardByLabel(renderCards({ ...BASE_STATS, tokens: 1_000_000, cost: 1.5 }, '$'), core.MESSAGES_ZH.tokens)
+  assert.match(text(card.children[0]), /\$1\.500\/M/)
+})
+
+test('Given 未配置定价或零用量 When 渲染 Then 不渲染单价小字', () => {
+  const unpriced = cardByLabel(renderCards(BASE_STATS), core.MESSAGES_ZH.tokens)
+  assert.doesNotMatch(text(unpriced), /\/M$/)
+  const zeroTokens = cardByLabel(renderCards({ ...BASE_STATS, tokens: 0, cost: 0 }, '¥'), core.MESSAGES_ZH.tokens)
+  assert.doesNotMatch(text(zeroTokens), /\/M$/)
+})
+
+test('Given 中英文案 When 读取单价口径键 Then 两侧均已定义', () => {
+  assert.equal(typeof core.MESSAGES_ZH.unitPriceHint, 'string')
+  assert.equal(typeof core.MESSAGES_EN.unitPriceHint, 'string')
 })

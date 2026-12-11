@@ -759,6 +759,7 @@ const MESSAGES_ZH = {
   sessions: '会话数量',
   sessionsHint: '时间窗口内产生过用量的真实会话数,不含子智能体会话;同一窗口内的子智能体派生会话另列在数值右侧,其用量已计入上方总量',
   subagentCount: '子智能体',
+  unitPriceHint: '按当前时间范围内的估算费用折算每百万 token 单价,含未缓存输入、缓存命中、缓存写入与输出,口径与费用估算及模型均价一致',
   requests: '请求数量',
   activeDays: '活跃天数',
   cacheRate: '平均缓存命中率',
@@ -1160,6 +1161,7 @@ const MESSAGES_EN = {
   sessions: 'Sessions',
   sessionsHint: 'Distinct real sessions with usage in the range; subagent sessions excluded. Subagent sessions in the same range are listed beside the value, their usage is already counted in the totals above',
   subagentCount: 'subagents',
+  unitPriceHint: 'Estimated cost in the range per million tokens (uncached input, cache-read, cache-write, output), same basis as the cost estimate and the model average price',
   requests: 'Requests',
   activeDays: 'Active days',
   cacheRate: 'Avg cache-hit rate',
@@ -4297,6 +4299,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-card-value-row{display:flex;align-items:baseline;gap:6px;min-width:0}
 .ud-card-value-row>.ud-card-value{flex:1 1 auto;min-width:0}
 .ud-card-side{flex:none;font-size:11px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.ud-card-side--tip{align-self:center;border-bottom:.5px dashed var(--dsw-alias-border-l2)}
 .ud-card-icon{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
 .ud-card-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .ud-card-value{font-size:${FIT_MAX_SIZE}px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
@@ -4811,6 +4814,8 @@ ${HUD_CSS}
     function StatCards({ stats, costCurrency = '', t = defaultT }) {
       // 子代理计数只在索引就绪时展示:未补建的历史库读到的 0 不是真相
       const subagents = stats.subagentIndexed === true ? Number(stats.subagentSessions ?? 0) : 0
+      // 单价与费用同源:没有费用估算就没有单价;口径与模型列表「均价」一致(每百万 token)
+      const unitPrice = avgPriceText(stats.cost, stats.tokens, costCurrency)
       return h('div', { className: 'ud-cards' },
         h(Card, { key: 'tokens', icon: ICONS.coins, label: t('tokens'), hint: `${t('tokensHint')} · ${formatTokens(stats.tokens)} tok`,
           head: stats.cost !== undefined
@@ -4819,7 +4824,16 @@ ${HUD_CSS}
                 text: costTitleText(t, stats.unpriced ?? 0),
               }, `≈ ${formatCost(stats.cost, costCurrency)}`)
             : null },
-          h(FitText, null, formatTokensCompact(stats.tokens))),
+          // 单价与主数值同排:小字侧注,与子智能体侧注同一形态
+          h('div', { key: 'value', className: 'ud-card-value-row' },
+            h(FitText, null, formatTokensCompact(stats.tokens)),
+            unitPrice
+              ? h(HintText, {
+                  key: 'unit',
+                  className: 'ud-card-side ud-card-side--tip',
+                  text: t('unitPriceHint'),
+                }, unitPrice)
+              : null)),
         h(Card, { key: 'sessions', icon: ICONS.sessions, label: t('sessions'), hint: t('sessionsHint') },
           // 子代理计数与主数值同排:挤在卡片头部会把 label 压到换行,窄面板尤甚。
           // 口径提示走整卡 hint,不叠第二层悬浮提示
