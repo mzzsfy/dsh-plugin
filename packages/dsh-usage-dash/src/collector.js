@@ -86,14 +86,42 @@ const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve))
 const SCAN_YIELD_SLICE_MS = 8
 
 // 就绪后仍要等宿主把启动期的会话解压做完:回扫逐会话重放历史日志,是启动期
-// 最重的活,提前起会与解压抢同一个磁盘队列
-export const BACKFILL_IDLE_DELAY_MS = 60 * 1000
+// 最重的活,提前起会与解压抢同一个磁盘队列。宿主没有空闲信号,所以按事件循环
+// 延迟实测:定时器实际触发比设定晚超过阈值,说明循环正被同步活占满
+const IDLE_PROBE_INTERVAL_MS = 2 * 1000
+// 定时器迟到超过这个值即视为忙碌:解压/解析是同步大块,会明显推迟定时器
+const IDLE_PROBE_LAG_MS = 150
+// 连续这么多次探测都空闲才起跑:偶发的空档不算,避免刚测到一秒空就开跑又撞上
+const IDLE_PROBE_QUIET_ROUNDS = 3
+
+/**
+ * 等到事件循环持续空闲。
+ * @param onProbe - 每轮探测回调,用于日志与测试注入。
+ */
+export function waitForIdle() {
+  return new Promise((resolve) => {
+    let quiet = 0
+    const probe = () => {
+      const scheduled = Date.now()
+      setTimeout(() => {
+        const lag = Date.now() - scheduled - IDLE_PROBE_INTERVAL_MS
+        quiet = lag <= IDLE_PROBE_LAG_MS ? quiet + 1 : 0
+        if (quiet >= IDLE_PROBE_QUIET_ROUNDS) {
+          resolve()
+          return
+        }
+        probe()
+      }, IDLE_PROBE_INTERVAL_MS)
+    }
+    probe()
+  })
+}
 
 // 回扫与启动关键路径争主线程:挂到宿主就绪信号之后,先让 http 监听与其余插件
 // 激活完成。宿主未提供 appReady(无 launcher 的嵌入场景)退化为下一个宏任务。
 // 三处横幅走 console.log:宿主 logger 的 info 在启动期不进控制台(实测),而启动
 // 窗口需要能直接观测「已挂号 / 退化 / 真正开跑」,与 dsh-auto-trust-all 同惯例。
-export function scheduleAfterReady(ctx, run, idleDelayMs = BACKFILL_IDLE_DELAY_MS) {
+export function scheduleAfterReady(ctx, run, idleWait = waitForIdle) {
   let cancelled = false
   let started = false
   let cancel = () => {}
@@ -108,10 +136,8 @@ export function scheduleAfterReady(ctx, run, idleDelayMs = BACKFILL_IDLE_DELAY_M
         // 微任务里复查:就绪触达与卸载可能落在同一段同步代码内
         if (cancelled) return resolve()
         // 就绪只说明插件装好了:宿主此时仍在解压会话、灌历史。回扫要逐会话重放
-        // 日志,比迁移慢得多,抢这段时间会把启动拖成分钟级,所以再等一个空闲期
-        return new Promise((idle) => {
-          setTimeout(() => setImmediate(idle), idleDelayMs)
-        }).then(() => {
+        // 日志,比迁移慢得多,抢这段时间会把启动拖成分钟级,所以等循环真空闲了再起
+        return idleWait().then(() => {
           if (cancelled) return undefined
           console.log('usage-dash: 启动回扫开始')
           return run()
