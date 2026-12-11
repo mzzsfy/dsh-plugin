@@ -295,6 +295,7 @@ test('发送失败后目标被换成暂停的新目标，不补文本', async ()
   const h = createHarness({
     // id 变了等于人换了目标:旧目标的待补消息作废
     goals: { get: () => paused ? { phase: 'paused', revision: 1, id: 'g2', roundsStarted: 0, maxGoalRounds: 9 } : undefined },
+    config: { resumePausedGoals: false },
     injectFault(stage) {
       if (stage === 'followup' && !paused) throw new Error('send unavailable')
     },
@@ -1264,7 +1265,7 @@ test('S11p goals.get 抛错:延迟至可复核后补消息，不修改目标', a
   assert.equal(h.sent.length, 1)
 })
 
-test('S11g 目标已暂停:不接管也不补消息', async () => {
+test('S11g 目标已暂停:默认接回目标驱动', async () => {
   let resumes = 0
   const goals = {
     get: () => ({ id: 'g1', revision: 3, phase: 'paused' }),
@@ -1277,30 +1278,25 @@ test('S11g 目标已暂停:不接管也不补消息', async () => {
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
   h.timers.flush()
-  assert.equal(resumes, 0, '暂停是人按下的,等他恢复')
-  assert.equal(h.sent.length, 0)
+  assert.equal(resumes, 1, '打断后的默认落点是暂停,没人接回就永远停在那里')
+  assert.equal(h.sent.length, 0, '目标已重新武装,不需要补消息')
 })
 
-test('S11g 目标已暂停:接回冷却也让位,不排目标轮', async () => {
+test('S11g 目标已暂停且关闭接回:不接管也不补消息', async () => {
   let resumes = 0
-  let rounds = 0
   const goals = {
-    get: () => ({ id: 'g1', revision: 3, phase: 'paused', roundsStarted: 3, maxGoalRounds: 9, objective: '把看板改好' }),
+    get: () => ({ id: 'g1', revision: 3, phase: 'paused' }),
     resume: () => {
       resumes += 1
     },
-    edit: () => {
-      rounds += 1
-    },
   }
-  const h = createHarness({ goals })
+  const h = createHarness({ goals, config: { resumePausedGoals: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
   h.timers.flush()
   assert.equal(resumes, 0)
-  assert.equal(rounds, 0, '暂停不扩额度,也不排目标轮')
-  assert.equal(h.sent.length, 0, '暂停是人按下的,等他恢复')
+  assert.equal(h.sent.length, 0, '关掉接回后暂停按人工决定处理')
 })
 
 test('S11h 模型自述受阻的目标:目标还在就接回 driver', async () => {

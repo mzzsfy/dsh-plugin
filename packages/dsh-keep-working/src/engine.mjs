@@ -416,7 +416,7 @@ export function createEngine({
       // 目标已交给 driver 时不再补第二条消息,队列里的输入留给 driver 排的下一轮
       const goal = latest && latest.queued !== true ? ctx.get('goals')?.get(agent) : undefined
       if (latest === undefined || latest.closed === true || goalOwnsRecovery(goal) ||
-          goal?.phase === 'paused') {
+          (goal?.phase === 'paused' && !config.resumePausedGoals)) {
         finish()
         return
       }
@@ -831,8 +831,8 @@ export function createEngine({
       log(`${session.id}: 目标 active 且已武装,交回 driver`)
       return true
     }
-    // 暂停是人按下的:目标原样留着等他恢复,不替他拉起
-    if (view.phase === 'paused') {
+    // 暂停是打断后的默认落点,不是人工决定:接回目标驱动
+    if (view.phase === 'paused' && !config.resumePausedGoals) {
       log(`${session.id}: 目标已暂停,不接管`)
       return true
     }

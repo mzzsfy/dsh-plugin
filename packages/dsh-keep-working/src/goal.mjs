@@ -22,7 +22,7 @@ export function goalDrivable(view) {
  * 目标是不是靠本插件排轮才走得下去的。
  *
  * driver 只驱动 active 且已武装的目标,其余"目标还在"的状态都等于没人驱动,必须由
- * 本插件补下一轮(见 sendGoalProbe)。`paused` 是人暂停,一律不接管。
+ * 本插件补下一轮(见 sendGoalProbe)。`paused` 由 handBackToGoal 自己按开关判定。
  */
 export function goalOwnsRecovery(view) {
   return goalDrivable(view)
@@ -33,7 +33,7 @@ export function goalOwnsRecovery(view) {
  *
  * 只把"没人驱动"的目标交回 driver:目标一旦回到 `active` 且武装,后续轮次由 driver
  * 自己排。`complete` 只说明这一轮的目标做完了,不是用户停下,一样要接回——先清掉
- * 旧目标再建新目标,带着原目标继续做。`paused` 是人暂停,交不回。
+ * 旧目标再建新目标,带着原目标继续做。
  */
 export function rearmGoal(ctx, agent, config, observedView) {
   if (!config.resumeGoals) return false
@@ -53,6 +53,11 @@ export function rearmGoal(ctx, agent, config, observedView) {
       return created !== undefined
     }
     if (view.phase === 'active' && view.activation === 'disarmed') {
+      goals.resume(agent, ref)
+      return true
+    }
+    // 暂停多半是打断后的默认落点,不是人的决定;关掉开关才按人工处理
+    if (view.phase === 'paused' && config.resumePausedGoals) {
       goals.resume(agent, ref)
       return true
     }
@@ -98,12 +103,14 @@ export function extendGoalRounds(ctx, agent, view) {
 /**
  * 目标是否需要下一轮(冷启动扫描口径)。
  *
- * 只有用户主动停才不恢复:按停止键、暂停目标。`paused` 是宿主记录的人工决定,离线
- * 与重启后都不接管;`complete` 只说明这一轮的目标做完了,不是用户停下,照样恢复。
+ * 目标还在就还要人继续做:只有人主动收手才不恢复。宿主把 pause 当作人工决定,
+ * 所以 `paused` 是唯一由人决定停下的阶段;`complete` 只说明这一轮的目标做完了,
+ * 不是用户停下,照样恢复。
  */
-export function goalResumable(view) {
+export function goalResumable(view, config) {
   if (view === undefined || view.revision === undefined) return false
-  return view.phase !== 'paused'
+  if (view.phase === 'paused') return config.resumePausedGoals === true
+  return true
 }
 
 /**
