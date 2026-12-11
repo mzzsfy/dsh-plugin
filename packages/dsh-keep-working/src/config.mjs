@@ -16,7 +16,6 @@ export const DEFAULTS = Object.freeze({
   /** 启动扫描只看最近一小时被写过的会话,有目标和普通会话同一口径。 */
   freshMs: 60 * 60_000,
   resumeGoals: true,
-  resumePausedGoals: true,
   resumeSilentTurns: true,
   pauseWhenOffline: true,
   offlineCheckMs: 15_000,
@@ -84,7 +83,6 @@ export function resolveConfig(input = {}, overrides = undefined) {
     scanLimit: Math.max(1, numberOr(value.scanLimit, DEFAULTS.scanLimit)),
     freshMs: clamp(numberOr(value.freshMs, DEFAULTS.freshMs), 0, MAX_FRESH_MS),
     resumeGoals: booleanOr(value.resumeGoals, DEFAULTS.resumeGoals),
-    resumePausedGoals: booleanOr(value.resumePausedGoals, DEFAULTS.resumePausedGoals),
     resumeSilentTurns: booleanOr(value.resumeSilentTurns, DEFAULTS.resumeSilentTurns),
     pauseWhenOffline: booleanOr(value.pauseWhenOffline, DEFAULTS.pauseWhenOffline),
     offlineCheckMs: clamp(numberOr(value.offlineCheckMs, DEFAULTS.offlineCheckMs), 1_000, MAX_TIMEOUT_MS),

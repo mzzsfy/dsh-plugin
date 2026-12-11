@@ -113,7 +113,6 @@ export const Config = z
     scanLimit: z.number().default(DEFAULTS.scanLimit).volatile(),
     freshMs: z.number().default(DEFAULTS.freshMs).volatile(),
     resumeGoals: z.boolean().default(DEFAULTS.resumeGoals).volatile(),
-    resumePausedGoals: z.boolean().default(DEFAULTS.resumePausedGoals).volatile(),
     resumeSilentTurns: z.boolean().default(DEFAULTS.resumeSilentTurns).volatile(),
     pauseWhenOffline: z.boolean().default(DEFAULTS.pauseWhenOffline).volatile(),
     offlineCheckMs: z.number().default(DEFAULTS.offlineCheckMs).volatile(),
