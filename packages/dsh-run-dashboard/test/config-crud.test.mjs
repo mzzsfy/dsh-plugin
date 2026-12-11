@@ -75,6 +75,7 @@ async function boot(t, { configs, exitFor, connection, platform = 'win32' } = {}
     platform,
     // 工作区在请求期由解析器给出;这里固定成临时工作区(等价于当前会话就打开着它)
     environmentOf: async () => ({
+      ok: true,
       cwd: workspace,
       workspaceSource: 'session',
       workspaceReason: '测试固定工作区',

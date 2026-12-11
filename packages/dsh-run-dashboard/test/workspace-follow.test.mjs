@@ -79,7 +79,7 @@ async function boot(t) {
   const environmentOf = async ({ sessionId = null } = {}) => {
     const workspace = sessionId === null ? process.cwd() : workspaceOfSession[sessionId]
     if (workspace === undefined) throw new Error(`未知会话 ${sessionId}`)
-    return { cwd: workspace, workspaceSource: 'session', workspaceReason: '测试', shell: 'cmd.exe', sessionId, platform: PLATFORM }
+    return { ok: true, cwd: workspace, workspaceSource: 'session', workspaceReason: '测试', shell: 'cmd.exe', sessionId, platform: PLATFORM }
   }
   const router = createRouter({
     ctx,
@@ -356,6 +356,7 @@ test('守卫: 排队中的实例保持入队时的 cwd,不随切换而变', asyn
     dataDir: join(root, 'data'),
     platform: PLATFORM,
     environmentOf: async ({ sessionId = null } = {}) => ({
+      ok: true,
       cwd: workspaceOfSession[sessionId] ?? process.cwd(),
       workspaceSource: 'session',
       workspaceReason: '测试',

@@ -24,7 +24,7 @@ const EXPORTS = [
   'EDGE_RATIO', 'quadrantOf', 'anchoredAxis', 'edgeBand',
   'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement', 'snapToEdgesOnly',
   'normalizeFloatPref', 'floatModeOf', 'viewOf', 'resolveOpenRun', 'stepFontSize', 'renderLog',
-  'isScrolledToBottom',
+  'isScrolledToBottom', 'runLabels', 'STATE_SHORT', 'STATE_TEXT',
 ]
 
 function loadLogic() {
@@ -484,6 +484,36 @@ test('isScrolledToBottom:贴底、差一点、离开底部', () => {
   assert.equal(L.isScrolledToBottom({ ...base, scrollTop: 3690 }), false, '超出容差')
   assert.equal(L.isScrolledToBottom({ scrollHeight: 4000, clientHeight: 300, scrollTop: 0 }), false, '在顶部')
   assert.equal(L.isScrolledToBottom({ scrollHeight: 200, clientHeight: 300, scrollTop: 0 }), true, '内容不足一屏')
+})
+
+// 同一配置并存多个实例时只显示配置名会让两行完全一样, 无法指认
+test('runLabels:重名实例补 #序号, 单实例保持原名', () => {
+  const single = [{ id: 'a#1', name: '甲' }, { id: 'b#1', name: '乙' }]
+  assert.deepEqual([...L.runLabels(single).values()], ['甲', '乙'], '不同名不加序号')
+
+  const dup = [{ id: 'api#1', name: '接口' }, { id: 'api#2', name: '接口' }, { id: 'web#1', name: '前端' }]
+  const labels = L.runLabels(dup)
+  assert.equal(labels.get('api#1'), '接口 #1')
+  assert.equal(labels.get('api#2'), '接口 #2')
+  assert.equal(labels.get('web#1'), '前端', '唯一的那个不加序号')
+})
+
+test('runLabels: id 尾段不是数字时不硬凑序号', () => {
+  const weird = [{ id: 'x', name: '同名' }, { id: 'y', name: '同名' }]
+  const labels = L.runLabels(weird)
+  assert.equal(labels.get('x'), '同名')
+  assert.equal(labels.get('y'), '同名')
+})
+
+test('runLabels: 空与非法输入不抛错', () => {
+  assert.equal(L.runLabels(undefined).size, 0)
+  assert.equal(L.runLabels([]).size, 0)
+})
+
+// 状态不能只靠 8px 圆点的颜色表达
+test('STATE_SHORT 覆盖全部状态且与 STATE_TEXT 一一对应', () => {
+  assert.deepEqual(Object.keys(L.STATE_SHORT).sort(), Object.keys(L.STATE_TEXT).sort())
+  for (const value of Object.values(L.STATE_SHORT)) assert.ok(value.length > 0)
 })
 
 test('renderLog:超过行数上限只留尾巴', () => {

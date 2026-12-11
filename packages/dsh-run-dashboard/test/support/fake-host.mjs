@@ -2,6 +2,7 @@
 // 对齐 @deepseek-ai/dsh-host-webserver 0.2.x 的 match() 顺序与本包实际消费的 ctx 接口。
 import http from 'node:http'
 import { once } from 'node:events'
+import process from 'node:process'
 
 export class FakeWebServer {
   exact = new Map()
@@ -54,10 +55,19 @@ export class FakeWebServer {
   }
 }
 
+// 宿主替身的默认会话: 插件只在"当前会话有工作区"时才提供功能, 没有会话即停用。
+// 没显式给 sessionQuery 的用例需要一个活跃会话, 否则健康面与配置面一律 409
+const SESSION_STUB = {
+  listSessions: async () => [{
+    header: { id: 'stub-session', cwd: process.cwd(), createdAt: 1 },
+    live: true,
+    persisted: true,
+  }],
+}
 // ctx 替身: effect 立即执行并记录 disposer, get 只解析注入的服务表
 export function makeCtx(webServer, { services = {}, connection } = {}) {
   const effects = []
-  const registry = { ...services, connection, webServer }
+  const registry = { sessionQuery: SESSION_STUB, ...services, connection, webServer }
   return {
     effects,
     webServer,
@@ -73,8 +83,15 @@ export function makeCtx(webServer, { services = {}, connection } = {}) {
   }
 }
 
+// 请求辅助: 默认带上宿主注入的会话头。会话由前台指明时插件才认工作区,
+// 不带该头的请求按"未指明发起会话"处理, 与真实宿主行为一致
+export const STUB_SESSION_ID = 'stub-session'
+
 export const json = async (port, path, init) => {
-  const response = await fetch(`http://127.0.0.1:${port}${path}`, init)
+  const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    ...init,
+    headers: { 'x-dsh-session-id': STUB_SESSION_ID, ...(init?.headers ?? {}) },
+  })
   const text = await response.text()
   let body = null
   try { body = text === '' ? null : JSON.parse(text) } catch { body = text }

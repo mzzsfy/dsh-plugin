@@ -90,7 +90,7 @@ const SCRIPT_ID = /[^A-Za-z0-9._:-]+/gu
 // 建议配置的 id 前缀按工程类型区分:同一目录有两套工程时不会互相顶掉
 const KIND_PREFIX = Object.freeze({ node: 'npm', java: 'java', python: 'python', go: 'go', cargo: 'cargo', dotnet: 'dotnet' })
 // 建议配置 → 正式配置时保留的字段,扫描注记(kind/source/enabled)不进配置文件
-const CONFIG_KEYS = Object.freeze(['id', 'name', 'type', 'mainClass', 'cwd', 'env', 'runtime', 'readyPattern', 'isService', 'stopSignal', 'build', 'run'])
+const CONFIG_KEYS = Object.freeze(['id', 'name', 'type', 'mainClass', 'cwd', 'env', 'runtime', 'readyPattern', 'isService', 'stopSignal', 'build', 'run', 'environment', 'instanceLimit'])
 
 // 工作目录内部的相对路径一律用 / 分隔,配置在任何平台上都能读
 export const toPosixRelative = (from, to) => relative(from, to).split(sep).join('/')

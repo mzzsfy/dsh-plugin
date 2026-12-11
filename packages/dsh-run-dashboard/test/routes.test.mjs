@@ -77,6 +77,7 @@ async function boot(t, { connection, configs, runtimeFile, runtimeEntries, regis
     // 工作区在请求期由解析器给出:这里固定成临时工作区,等价于"当前会话就打开着它"。
     // 工作区会随会话切换的用例自己注入会变的 environmentOf
     environmentOf: async () => ({
+      ok: true,
       cwd: workspace,
       workspaceSource: 'session',
       workspaceReason: '测试固定工作区',

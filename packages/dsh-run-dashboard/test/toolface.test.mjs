@@ -86,6 +86,7 @@ async function bootFace(t, { configs, registryOptions, withRuntime = true, withR
     // 工作区在请求期由解析器给出;固定成临时工作区(等价于当前会话就打开着它)。
     // 工具面会把发起调用的会话 id 传给 REST,这里不区分会话,一律落到同一目录
     const environmentOf = async ({ sessionId = null } = {}) => ({
+      ok: true,
       cwd: workspace,
       workspaceSource: 'session',
       workspaceReason: '测试固定工作区',

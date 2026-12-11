@@ -73,6 +73,9 @@ const STATE_TONE = Object.freeze({ running: 'ok', starting: 'warn', queued: 'war
 // 球面字形:实心=有在跑,半实心=有在编译/排队,感叹号=有失败,空心=全停
 const STATE_MARK = Object.freeze({ running: '●', warn: '◐', danger: '● !', idle: '○' })
 const STATE_TEXT = Object.freeze({ running: '运行中', starting: '启动中', queued: '排队中', stopping: '停止中', failed: '已失败', stopped: '已停止' })
+// 列表行的状态标签:只靠 8px 圆点的颜色表达状态, 色觉差异与低分辨率下都读不出来。
+// 这里用两字缩写, 与 STATE_TEXT 一一对应, 不引入新的状态词
+const STATE_SHORT = Object.freeze({ running: '运行', starting: '启动', queued: '排队', stopping: '停止', failed: '失败', stopped: '已停' })
 // 球面计数只数"活着"的实例:终态不进计数,失败单独用红色与感叹号占位
 const ALIVE_STATES = Object.freeze(['queued', 'starting', 'running', 'stopping'])
 // 重启前的等待:服务端拒绝"旧实例还活着就再启",要等到它落终态。
@@ -158,6 +161,9 @@ const CSS = [
   ".rd-float__count{flex:none;padding:0 6px;border-radius:999px;background:var(--rd-bg-muted);color:var(--rd-text-sub);font-size:11px;line-height:16px;font-variant-numeric:tabular-nums}",
   ".rd-float__tools{display:flex;align-items:center;gap:2px;flex:none}",
   ".rd-float__view{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}",
+  // 列表视图给个下限: 实例少时卡片塌成一条, 展开/收起与切换实例时位置又跟着变,
+  // 用户的空间记忆每次都要重建。下限只影响列表, 日志视图仍按可用高度撑满
+  ".rd-runs-view{min-height:min(calc(var(--rd-card-height) * .55),55vh)}",
   ".rd-float__foot{display:flex;align-items:center;gap:2px;min-height:34px;padding:4px 6px;border-top:.5px solid var(--rd-border);flex:none;flex-wrap:wrap;row-gap:2px}",
   ".rd-float__spacer{flex:1}",
   ".rd-pick{display:flex;flex-direction:column;flex:none;border-top:.5px solid var(--rd-border);max-height:180px;overflow-y:auto}",
@@ -175,6 +181,11 @@ const CSS = [
   ".rd-runs__open{flex:1;min-width:0;display:flex;align-items:center;gap:8px;height:32px;text-align:left}",
   ".rd-runs__name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text)}",
   ".rd-runs__dur{flex:none;color:var(--rd-text-dim);font-variant-numeric:tabular-nums;font-family:var(--ds-font-family-code)}",
+  // 状态标签与圆点同色, 但带文字: 色觉差异下也能读出状态。宽度固定让时长列对齐
+  ".rd-runs__state{flex:none;width:2.2em;font-size:11px;line-height:16px;color:var(--rd-text-dim)}",
+  ".rd-runs__state[data-state=\"running\"]{color:var(--rd-ok)}",
+  ".rd-runs__state[data-state=\"starting\"],.rd-runs__state[data-state=\"queued\"],.rd-runs__state[data-state=\"stopping\"]{color:var(--rd-warn)}",
+  ".rd-runs__state[data-state=\"failed\"]{color:var(--rd-danger)}",
   ".rd-runs__empty{padding:16px 8px;color:var(--rd-text-sub);text-align:center;font-size:13px;line-height:20px}",
   ".rd-log{display:flex;flex-direction:column;min-height:0;flex:1}",
   ".rd-log__tabs{display:flex;align-items:center;gap:2px;padding:4px 6px;border-bottom:.5px solid var(--rd-border);overflow-x:auto;flex:none}",
@@ -2368,6 +2379,29 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       })
     }
 
+    // 实例显示名: 同一配置可以并存多个实例, 只显示配置名会让两行完全一样(时长不同但无法指认)。
+    // 只在重名时补 #序号, 单实例保持原名不动——多数场景下序号是噪音。
+    // 序号取实例 id 的尾段, 与注册表的 `${configId}#${seq}` 口径一致
+    function runLabels(runs) {
+      const list = Array.isArray(runs) ? runs : []
+      const counts = new Map()
+      for (const run of list) {
+        const key = run?.name ?? run?.configId ?? ''
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+      const labels = new Map()
+      for (const run of list) {
+        const base = run?.name ?? run?.configId ?? ''
+        if ((counts.get(base) ?? 0) < 2) {
+          labels.set(run?.id, base)
+          continue
+        }
+        const seq = String(run?.id ?? '').split('#').pop()
+        labels.set(run?.id, /^\d+$/u.test(seq) ? `${base} #${seq}` : base)
+      }
+      return labels
+    }
+
     // ---- 纯逻辑:悬浮几何(照股票插件的口径) ----
 
     // 页面缩放(CSS zoom / transform)不改布局视口,只放大视觉尺寸:两者之比就是缩放比。
@@ -3206,11 +3240,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     // 展开态的主体之一:服务列表。每行名称 + 状态点 + 时长 + 启停,点名称进这条实例的日志
     function FloatRuns({ runs, emptyText, now, onOpen, onToggle }) {
       const ordered = orderRuns(runs)
-      if (ordered.length === 0) return h('div', { className: 'rd-float__view' }, h('div', { className: 'rd-runs' }, h('div', { className: 'rd-runs__empty', 'data-empty': '1' }, emptyText)))
-      return h('div', { className: 'rd-float__view' },
+      if (ordered.length === 0) return h('div', { className: 'rd-float__view rd-runs-view' }, h('div', { className: 'rd-runs' }, h('div', { className: 'rd-runs__empty', 'data-empty': '1' }, emptyText)))
+      const labels = runLabels(ordered)
+      return h('div', { className: 'rd-float__view rd-runs-view' },
         h('div', { className: 'rd-runs', role: 'list', 'aria-label': '服务列表' }, ...ordered.map((run) => {
           const alive = ALIVE_STATES.includes(run.state)
-          const name = run.name ?? run.configId
+          const name = labels.get(run.id) ?? run.name ?? run.configId
           return h('div', { key: run.id, className: 'rd-runs__row', role: 'listitem', 'data-run': run.id },
             h('button', {
               type: 'button',
@@ -3221,6 +3256,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             },
             dot(run.state),
             h('span', { className: 'rd-runs__name' }, name),
+            h('span', { className: 'rd-runs__state', 'data-state': run.state }, STATE_SHORT[run.state] ?? STATE_TEXT[run.state] ?? run.state),
             h('span', { className: 'rd-runs__dur' }, formatDuration(durationOfRun(run, now)))),
             h('button', {
               type: 'button',
@@ -3301,7 +3337,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             'data-run-tab': entry.id,
             'aria-selected': entry.id === runId ? 'true' : 'false',
             onClick: () => onSelect(entry.id),
-          }, dot(entry.state), h('span', null, entry.name ?? entry.configId))))
+          }, dot(entry.state), h('span', null, runLabels(runs).get(entry.id) ?? entry.name ?? entry.configId))))
           : null,
         h('div', { className: 'rd-log__bar' },
           barButton({ label: '停止', 'data-action': 'stop-run', disabled: !alive, onClick: run === null ? null : () => onToggle(run) }, '停止'),

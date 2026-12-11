@@ -8,21 +8,18 @@
 //     再经内部请求头 x-dsh-session-id 传给 REST 面。REST 拿不到发起方会话时不猜:
 //     多会话并存时"最近活跃"那条会顶替发起方的真实工作区,把 A 的配置写进 B 的目录。
 //
-// 解析链(逐级回落,任何一级拿到即止):
+// 解析链: 只有两级能给出答案, 都拿不到就失败。
 //   1. options.workspace —— 调用方显式指定(测试与多工位隔离);
-//   2. env DSH_RUN_DASHBOARD_WORKSPACE —— 部署侧显式钉住;
-//   3. 当前会话的 SessionHeader.cwd —— 主路径;
-//   4. process.cwd() —— 兜底,必须告警说明落点与原因。
+//   2. 当前会话的 SessionHeader.cwd —— 唯一的产品路径。
+// 取不到时返回 { ok: false }, 由调用方拒绝服务并告知原因。
+// 旧实现还会回落到 env DSH_RUN_DASHBOARD_WORKSPACE 与 process.cwd():
+// 前者要用户手工钉一个本该自动取到的值, 后者会把配置写进进程启动目录而不是用户打开的工程——
+// 两者都是拿错误答案替代"没有答案", 已删除。
 //
 // workspaceRegistry.list()[0] 不是工作区真相(它是注册表顺序),已删除该路径。
-import { env as processEnv } from 'node:process'
-
-export const WORKSPACE_ENV = 'DSH_RUN_DASHBOARD_WORKSPACE'
 export const WORKSPACE_SOURCES = Object.freeze({
   option: 'option',
-  env: 'env',
   session: 'session',
-  cwd: 'cwd',
 })
 
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null)
@@ -36,12 +33,10 @@ export const SESSION_CACHE_MS = 30 * 1000
  * 建一个带失效条件的工作区解析器:缓存 `listSessions()` 的挑选结果,
  * 命中条件 = key 相同且未过期。任何一级失败都向下回落,不抛。
  * @param ctx - 宿主上下文;允许为 null(纯测试)
- * @param options - `{ option, env, cwd, logger, ttlMs, now }`
+ * @param options - `{ option, logger, ttlMs, now }`
  */
 export function createWorkspaceResolver(ctx, {
   option = null,
-  env = processEnv,
-  cwd = process.cwd(),
   logger = console,
   ttlMs = SESSION_CACHE_MS,
   now = () => Date.now(),
@@ -51,25 +46,21 @@ export function createWorkspaceResolver(ctx, {
 
   const resolve = async ({ sessionId = null } = {}) => {
     const asked = textOf(option)
-    if (asked !== null) return { workspace: asked, source: WORKSPACE_SOURCES.option, reason: '插件配置显式指定', sessionId }
-    const fromEnv = textOf(env?.[WORKSPACE_ENV])
-    if (fromEnv !== null) return { workspace: fromEnv, source: WORKSPACE_SOURCES.env, reason: `${WORKSPACE_ENV} 显式指定`, sessionId }
+    if (asked !== null) return { ok: true, workspace: asked, source: WORKSPACE_SOURCES.option, reason: '插件配置显式指定', sessionId }
 
     const key = sessionId ?? 'any'
     const stamp = now()
-    if (cached !== null && cached.key === key && stamp - cached.at < ttlMs) return { ...cached.value }
+    if (cached !== null && cached.key === key && stamp - cached.at < ttlMs) return { ...cached.value, sessionId }
     // 命中窗口外一律重算:会话可能已切换,工作区随会话变
-    // 各级失败原因收在 notes 里,由兜底合成一条告警,不逐级刷屏
     const notes = []
     const fromSession = await sessionWorkspaceOf(ctx, sessionId, notes)
-    let value
-    if (fromSession !== null) {
-      value = fromSession
-    } else {
-      // 兜底必须说清落点与原因
-      const reason = notes.length === 0 ? '宿主未提供会话语料' : notes.join('; ')
-      logger?.warn?.(`[run-dashboard] 取不到当前会话工作区(${reason}), 回落到进程启动目录 ${cwd}:配置与扫描都会落在这里, 请在插件配置 workspace 或 env ${WORKSPACE_ENV} 显式指定工程目录`)
-      value = { workspace: cwd, source: WORKSPACE_SOURCES.cwd, reason }
+    const value = fromSession !== null
+      ? { ...fromSession, ok: true }
+      // 取不到就是取不到:不拿进程启动目录顶替, 也不建议用户用环境变量补。
+      // 顶替会让配置与扫描落到一个用户没打开的目录, 而环境变量是把同一个问题推给用户手工解决
+      : { ok: false, workspace: null, source: null, reason: notes.length === 0 ? '宿主未提供会话语料' : notes.join('; ') }
+    if (value.ok !== true) {
+      logger?.warn?.(`[run-dashboard] 取不到当前会话工作区(${value.reason}), 运行看板的面板与扫描停用, 等宿主给出会话工作区`)
     }
     cached = { key, at: stamp, value }
     return { ...value, sessionId }

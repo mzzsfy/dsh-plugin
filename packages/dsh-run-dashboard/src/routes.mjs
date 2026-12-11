@@ -159,12 +159,22 @@ export function createRouter({
   const settingsStore = createSettingsStore({ dataDir, file: settingsFile, defaults, logger })
 
   // 工作区每次现解析:同一次请求内只解析一次,扫描、校验与启动看到同一个目录。
-  // 拿不到环境(纯测试装配)时回落进程启动目录。
+  // 解析不到时不拿别的目录顶替: 配置与扫描都按工作区落盘, 顶替等于把用户没打开的目录当成工程目录
   const environmentNow = async (sessionId = null) => {
     if (typeof environmentOf !== 'function') {
-      return { cwd: process.cwd(), workspaceSource: 'cwd', workspaceReason: '未注入工作区解析器', shell: null, sessionId }
+      return { ok: false, cwd: null, workspaceSource: null, workspaceReason: '未注入工作区解析器', shell: null, sessionId }
     }
     return await environmentOf({ sessionId })
+  }
+
+  // 需要工作区的请求统一先过这道: 拿不到就 409 并说清原因, 不继续往下走
+  const requireEnvironment = async (res, sessionId = null) => {
+    const resolved = await environmentNow(sessionId)
+    if (resolved.ok !== true) {
+      fail(res, { code: 'workspace/unavailable', message: `取不到当前会话的工作区, 运行看板停用: ${resolved.workspaceReason ?? '未知原因'}` }, 409)
+      return null
+    }
+    return resolved
   }
 
   const resolveCwd = (raw, context) => {
@@ -175,6 +185,9 @@ export function createRouter({
   async function handleHealth(res, sessionId = null) {
     const capabilities = configs.capabilities()
     const resolved = await environmentNow(sessionId)
+    // 健康查询本身要能回答"为什么不能跑":工作区缺失时如实回 200 + workspace=null,
+    // 而不是给一个假目录让 UI 以为可用
+    const usable = resolved.ok === true
     sendJson(res, 200, {
       ok: true,
       plugin: '@mzzsfy/dsh-run-dashboard',
@@ -186,11 +199,11 @@ export function createRouter({
       workspaceReason: resolved.workspaceReason,
       defaultShell: configs.defaultShell(),
       capabilities,
-      enabled: capabilities.spawnTerminal,
+      enabled: capabilities.spawnTerminal && usable,
       concurrency: registry.concurrency(),
       runs: registry.list(),
       // 工作区配置位置随当前会话走;响应里带上,UI 与排障不用再猜是哪个文件
-      configFile: configPath(resolved.cwd),
+      configFile: usable ? configPath(resolved.cwd) : null,
     })
   }
 
@@ -202,7 +215,8 @@ export function createRouter({
       return fail(res, { code: 'request/config-id', message: 'configId 必须是非空字符串' })
     }
     // 先定工作区,再按它读配置:配置 id 只在当前会话的工作区里有意义
-    const resolved = await environmentNow(sessionIdOf(req))
+    const resolved = await requireEnvironment(res, sessionIdOf(req))
+    if (resolved === null) return
     const loaded = await loadConfigs(resolved.cwd, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
     const config = loaded.value.configurations.find((entry) => entry.id === configId)
@@ -323,7 +337,8 @@ export function createRouter({
     if (probe.kind === 'directory') return fail(res, { code: 'file/not-file', message: `不是文件, 是目录: ${absolutePath}` })
     if (probe.kind === 'other') return fail(res, { code: 'file/not-file', message: `不是普通文件: ${absolutePath}` })
     // 当前工作区只解析一次:工程内声明的编译产物与命令投影看到同一个目录
-    const resolved = await environmentNow(sessionIdOf(req))
+    const resolved = await requireEnvironment(res, sessionIdOf(req))
+    if (resolved === null) return
     // 工程内配置过的编译产物优先于目录探测:编译根写在配置里,探测只看得到默认位置
     const loaded = await loadConfigs(resolved.cwd, { platform })
     const declared = loaded.ok ? declaredCompiledDir(loaded.value.configurations, probe.directory, resolved.cwd) : undefined
@@ -410,7 +425,8 @@ export function createRouter({
 
   async function handleCollection(res, url, sessionId = null) {
     const grouped = url.searchParams.get('group') === 'config'
-    const resolved = await environmentNow(sessionId)
+    const resolved = await requireEnvironment(res, sessionId)
+    if (resolved === null) return
     const base = {
       ok: true,
       runs: registry.list(),
@@ -448,7 +464,8 @@ export function createRouter({
   }
 
   async function handleConfigs(res, sessionId = null) {
-    const resolved = await environmentNow(sessionId)
+    const resolved = await requireEnvironment(res, sessionId)
+    if (resolved === null) return
     const loaded = await loadConfigs(resolved.cwd, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
     sendJson(res, 200, {
@@ -474,6 +491,7 @@ export function createRouter({
   // 读整份配置。读的工作区必须原样带到写:读 A 写的却是 B,就会把 B 的配置冲掉
   const readDocument = async (sessionId = null) => {
     const resolved = await environmentNow(sessionId)
+    if (resolved.ok !== true) return { error: { code: 'workspace/unavailable', message: `取不到当前会话的工作区: ${resolved.workspaceReason ?? '未知原因'}` }, status: 409 }
     const loaded = await loadConfigs(resolved.cwd, { platform })
     if (!loaded.ok) return { error: loaded.error, status: 400 }
     return { document: loaded.value, path: loaded.path, workspace: resolved.cwd, platform }
@@ -560,7 +578,8 @@ export function createRouter({
     if (body.error !== undefined) return fail(res, body.error)
     const value = body.value ?? {}
     // 扫描根锚到当前会话的工作区:切工作区后扫描自然跟到新目录,不用重启插件
-    const resolved = await environmentNow(sessionIdOf(req))
+    const resolved = await requireEnvironment(res, sessionIdOf(req))
+    if (resolved === null) return
     const workspace = resolved.cwd
     const target = typeof value.workspace === 'string' && value.workspace.trim() !== ''
       ? resolve(workspace, expandVars(value.workspace, { workspace, userHome }))
@@ -604,15 +623,18 @@ export function createRouter({
     // 单条新建先认:表单提交与扫描批量是同一个入口的两条分支,suggestions 分支保持原行为
     if (value.configuration !== undefined) return handleConfigCreate(req, res, body.value)
     if (value.document !== undefined) {
-      const workspace = (await environmentNow(sessionIdOf(req))).cwd
-      const saved = await saveConfigs(workspace, value.document, { platform })
+      const resolved = await requireEnvironment(res, sessionIdOf(req))
+      if (resolved === null) return
+      const saved = await saveConfigs(resolved.cwd, value.document, { platform })
       if (!saved.ok) return fail(res, saved.error)
       return sendJson(res, 200, { ok: true, ...saved.value, path: saved.path, added: [], skipped: [] })
     }
     if (!Array.isArray(value.suggestions)) {
       return fail(res, { code: 'request/suggestions', message: 'suggestions 必须是数组(或给 document 整份替换)' })
     }
-    const workspace = (await environmentNow(sessionIdOf(req))).cwd
+    const resolved = await requireEnvironment(res, sessionIdOf(req))
+    if (resolved === null) return
+    const workspace = resolved.cwd
     const loaded = await loadConfigs(workspace, { platform })
     if (!loaded.ok) return fail(res, loaded.error)
     const existing = loaded.value.configurations

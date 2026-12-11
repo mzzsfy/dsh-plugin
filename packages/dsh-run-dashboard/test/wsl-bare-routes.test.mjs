@@ -94,6 +94,7 @@ async function boot(t, { configs, platform = 'win32' }) {
     dataDir: join(workspace, 'data'),
     platform,
     environmentOf: async () => ({
+      ok: true,
       cwd: workspace,
       workspaceSource: 'session',
       workspaceReason: '测试固定工作区',

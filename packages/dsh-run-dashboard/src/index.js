@@ -74,6 +74,7 @@ async function resolveExecutionEnvironment(ctx, platform, { workspaceResolver, l
     // 终端环境探测失败不阻断:shell 回落值本身就是合法配置
   }
   return {
+    ok: resolved.ok === true,
     cwd: resolved.workspace,
     workspaceSource: resolved.source,
     workspaceReason: resolved.reason,
@@ -337,13 +338,13 @@ export function apply(ctx, options = {}) {
               platform: PLATFORM,
               dataDir,
               workspace: resolved.cwd,
-              // 工作目录从哪来:option/env 显式指定, session=当前会话 SessionHeader.cwd,
-              // cwd=回落进程启动目录(此时 reason 说明原因)
+              // 工作目录只有两种来源: option 显式指定, 或当前会话 SessionHeader.cwd。
+              // 取不到时 workspace 为 null 且 ok=false, 下面的字段如实留空
               workspaceSource: resolved.workspaceSource,
               workspaceReason: resolved.workspaceReason,
               sessionId: resolved.sessionId,
               // 配置读写位置与扫描锚点都跟随上面的 workspace,读方不必自己拼路径
-              configFile: configPath(resolved.cwd),
+              configFile: resolved.ok === true ? configPath(resolved.cwd) : null,
               defaultShell: resolved.shell,
               runtimeFile: runtimes.file,
               runtimeFileEnv: RUNTIME_FILE_ENV,

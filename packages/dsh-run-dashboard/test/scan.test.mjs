@@ -260,6 +260,24 @@ test('node:每个建议都能过配置校验(生成的配置必须直接可用)'
   }
 })
 
+// 落盘只保留登记过的字段, 漏登记就会把调用方给的值静默丢掉
+test('toConfiguration:保留运行环境与实例上限', () => {
+  const out = toConfiguration({
+    id: 'x', name: 'n',
+    run: { shellCommand: 'echo hi' },
+    environment: { kind: 'wslc', image: 'node:22-alpine' },
+    instanceLimit: 3,
+  })
+  assert.deepEqual(out.environment, { kind: 'wslc', image: 'node:22-alpine' })
+  assert.equal(out.instanceLimit, 3)
+})
+
+test('toConfiguration:未给的字段不凭空写入', () => {
+  const out = toConfiguration({ id: 'y', name: 'm', run: { shellCommand: 'echo' } })
+  assert.equal('instanceLimit' in out, false)
+  assert.equal('environment' in out, false)
+})
+
 test('scanProject:本仓库自己 → 识别出 node 配置,且不进入依赖目录', async (t) => {
   const root = await layout(t, [
     ['package.json', PACKAGE_JSON],

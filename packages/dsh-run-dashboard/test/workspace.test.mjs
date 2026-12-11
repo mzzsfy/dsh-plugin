@@ -8,7 +8,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { createWorkspaceResolver, resolveWorkspace, WORKSPACE_ENV, WORKSPACE_SOURCES, SESSION_CACHE_MS } from '../src/lib/workspace.mjs'
+import { createWorkspaceResolver, resolveWorkspace, WORKSPACE_SOURCES, SESSION_CACHE_MS } from '../src/lib/workspace.mjs'
 
 const quiet = { warn() {}, info() {}, error() {} }
 const logOf = () => {
@@ -23,21 +23,27 @@ const ctxWith = (services) => ({ get: (name) => services[name] })
 
 const queryOf = (records) => ({ listSessions: async () => records })
 
-test('优先级:options > env > 当前会话 header.cwd > cwd', async () => {
+test('优先级:options > 当前会话 header.cwd', async () => {
   const ctx = ctxWith({ sessionQuery: queryOf([session({ id: 's1', cwd: 'D:/session-proj' })]) })
-  const env = { [WORKSPACE_ENV]: 'D:/env-proj' }
   assert.deepEqual(
-    (({ workspace, source }) => ({ workspace, source }))(await resolveWorkspace(ctx, { option: 'D:/opt-proj', env, logger: quiet })),
-    { workspace: 'D:/opt-proj', source: WORKSPACE_SOURCES.option },
+    (({ ok, workspace, source }) => ({ ok, workspace, source }))(await resolveWorkspace(ctx, { option: 'D:/opt-proj', logger: quiet })),
+    { ok: true, workspace: 'D:/opt-proj', source: WORKSPACE_SOURCES.option },
   )
   assert.deepEqual(
-    (({ workspace, source }) => ({ workspace, source }))(await resolveWorkspace(ctx, { env, logger: quiet })),
-    { workspace: 'D:/env-proj', source: WORKSPACE_SOURCES.env },
+    (({ ok, workspace, source }) => ({ ok, workspace, source }))(await resolveWorkspace(ctx, { sessionId: 's1', logger: quiet })),
+    { ok: true, workspace: 'D:/session-proj', source: WORKSPACE_SOURCES.session },
   )
-  assert.deepEqual(
-    (({ workspace, source }) => ({ workspace, source }))(await resolveWorkspace(ctx, { env: {}, sessionId: 's1', logger: quiet })),
-    { workspace: 'D:/session-proj', source: WORKSPACE_SOURCES.session },
-  )
+})
+
+// 环境变量是本该自动取得的值的手工替代品, 保留它等于允许用户替插件猜
+test('env DSH_RUN_DASHBOARD_WORKSPACE 不再参与解析', async () => {
+  const ctx = ctxWith({ sessionQuery: queryOf([session({ id: 's1', cwd: 'D:/session-proj' })]) })
+  const resolved = await resolveWorkspace(ctx, {
+    env: { DSH_RUN_DASHBOARD_WORKSPACE: 'D:/env-proj' },
+    logger: quiet,
+  })
+  assert.equal(resolved.ok, false)
+  assert.equal(resolved.workspace, null)
 })
 
 test('workspaceRegistry.list()[0] 不再参与解析:注册表顺序不是工作区真相', async () => {
@@ -47,7 +53,7 @@ test('workspaceRegistry.list()[0] 不再参与解析:注册表顺序不是工作
     workspace: { list: () => [{ path: 'D:/alias-first' }] },
     sessionQuery: queryOf([session({ id: 's1', cwd: 'D:/real-session' })]),
   })
-  const resolved = await resolveWorkspace(ctx, { env: {}, sessionId: 's1', logger: quiet })
+  const resolved = await resolveWorkspace(ctx, { sessionId: 's1', logger: quiet })
   assert.equal(resolved.workspace, 'D:/real-session')
   assert.equal(resolved.source, WORKSPACE_SOURCES.session)
 })
@@ -59,13 +65,13 @@ test('sessionId 精确匹配:指定会话的工作区,不被最新会话顶替',
       session({ id: 'older', cwd: 'D:/older', createdAt: 100 }),
     ]),
   })
-  const resolved = await resolveWorkspace(ctx, { env: {}, sessionId: 'older', logger: quiet })
+  const resolved = await resolveWorkspace(ctx, { sessionId: 'older', logger: quiet })
   assert.equal(resolved.workspace, 'D:/older')
   assert.equal(resolved.source, WORKSPACE_SOURCES.session)
   assert.equal(resolved.sessionId, 'older')
 })
 
-test('指定会话不存在或没有 cwd 时向下回落并告警,不静默用别的会话', async () => {
+test('指定会话不存在或没有 cwd 时解析失败并告警,不拿别的目录顶替', async () => {
   const cases = [
     { records: [session({ id: 'other', cwd: 'D:/other' })], sessionId: 'missing' },
     { records: [{ header: { id: 'nocwd', createdAt: 5 }, live: true }], sessionId: 'nocwd' },
@@ -73,17 +79,18 @@ test('指定会话不存在或没有 cwd 时向下回落并告警,不静默用�
   for (const entry of cases) {
     const logger = logOf()
     const resolved = await resolveWorkspace(ctxWith({ sessionQuery: queryOf(entry.records) }), {
-      env: {}, cwd: 'D:/fallback', sessionId: entry.sessionId, logger,
+      sessionId: entry.sessionId, logger,
     })
-    assert.equal(resolved.workspace, 'D:/fallback')
-    assert.equal(resolved.source, WORKSPACE_SOURCES.cwd)
-    assert.equal(logger.lines.length, 1, '回落必须且只打一条告警')
+    assert.equal(resolved.ok, false)
+    assert.equal(resolved.workspace, null, '失败时不给任何目录')
+    assert.equal(logger.lines.length, 1, '失败必须且只打一条告警')
+    assert.match(logger.lines[0], /停用/u, '告警要说清功能停用')
   }
 })
 
 // 多会话并存时"最近活跃的那条"会顶替发起方的真实工作区,把 A 的配置写进 B 的目录。
-// 因此没有发起方会话时显式回落并告警,而不是猜
-test('无 sessionId 且多会话活跃时回落并告警,不猜最近活跃会话', async () => {
+// 因此没有发起方会话时明确失败,而不是猜
+test('无 sessionId 且多会话活跃时失败,不猜最近活跃会话', async () => {
   const logger = logOf()
   const resolved = await resolveWorkspace(ctxWith({
     sessionQuery: queryOf([
@@ -91,11 +98,10 @@ test('无 sessionId 且多会话活跃时回落并告警,不猜最近活跃会�
       session({ id: 'b', cwd: 'D:/b', createdAt: 30 }),
       session({ id: 'persisted', cwd: 'D:/persisted', createdAt: 99, live: false }),
     ]),
-  }), { env: {}, cwd: 'D:/fallback', logger })
-  assert.equal(resolved.workspace, 'D:/fallback')
-  assert.equal(resolved.source, WORKSPACE_SOURCES.cwd)
+  }), { logger })
+  assert.equal(resolved.ok, false)
+  assert.equal(resolved.workspace, null)
   assert.equal(logger.lines.length, 1)
-  assert.match(logger.lines[0], /D:\/fallback/u)
   assert.match(logger.lines[0], /D:\/a|D:\/b/u, '告警应说明存在多个候选会话')
 })
 
@@ -104,7 +110,7 @@ test('缓存必须失效:切换会话后不得继续返回上一个会话的工�
   let records = [session({ id: 'sA', cwd: 'D:/A', createdAt: 10 })]
   const ctx = ctxWith({ sessionQuery: { listSessions: async () => records } })
   let clock = 0
-  const resolver = createWorkspaceResolver(ctx, { env: {}, logger: quiet, now: () => clock })
+  const resolver = createWorkspaceResolver(ctx, { logger: quiet, now: () => clock })
 
   assert.equal((await resolver.resolve({ sessionId: 'sA' })).workspace, 'D:/A')
   // 同一个会话的工作区被改写(会话 cwd 不变,但语料被换掉等价于解析结果变化)
@@ -129,7 +135,7 @@ test('缓存按调用方隔离:不同会话各自缓存,互不污染', async () 
       session({ id: 'sB', cwd: 'D:/B', createdAt: 20 }),
     ]),
   })
-  const resolver = createWorkspaceResolver(ctx, { env: {}, logger: quiet })
+  const resolver = createWorkspaceResolver(ctx, { logger: quiet })
   assert.equal((await resolver.resolve({ sessionId: 'sA' })).workspace, 'D:/A')
   assert.equal((await resolver.resolve({ sessionId: 'sB' })).workspace, 'D:/B')
   assert.equal((await resolver.resolve({ sessionId: 'sA' })).workspace, 'D:/A')
@@ -147,20 +153,20 @@ test('服务形状容错:缺服务 / listSessions 抛错 / 空语料 / 无 cwd �
     null,
   ]
   for (const ctx of cases) {
-    const result = await resolveWorkspace(ctx, { env: {}, cwd: 'D:/fallback', logger: quiet })
-    assert.equal(result.workspace, 'D:/fallback')
-    assert.equal(result.source, WORKSPACE_SOURCES.cwd)
-    assert.ok(typeof result.reason === 'string' && result.reason !== '', '回落必须带原因')
+    const result = await resolveWorkspace(ctx, { logger: quiet })
+    assert.equal(result.ok, false, '任何一级取不到都不给目录')
+    assert.equal(result.workspace, null)
+    assert.ok(typeof result.reason === 'string' && result.reason !== '', '失败必须带原因')
   }
 })
 
-test('回落进程启动目录时必须打日志,日志里带落点与原因', async () => {
+test('取不到工作区时必须打日志,日志里带原因且说明停用', async () => {
   const logger = logOf()
-  const result = await resolveWorkspace(ctxWith({}), { env: {}, cwd: 'D:/host-launch-dir', logger })
-  assert.equal(result.source, WORKSPACE_SOURCES.cwd)
+  const result = await resolveWorkspace(ctxWith({}), { logger })
+  assert.equal(result.ok, false)
   assert.equal(logger.lines.length, 1, '只打一条告警,不刷屏')
   assert.match(logger.lines[0], /\[run-dashboard\]/)
-  assert.match(logger.lines[0], /D:\/host-launch-dir/)
+  assert.match(logger.lines[0], /停用/u)
   assert.match(logger.lines[0], /sessionQuery/)
 })
 
@@ -168,14 +174,14 @@ test('拿到会话工作区时不打告警', async () => {
   const logger = logOf()
   const result = await resolveWorkspace(
     ctxWith({ sessionQuery: queryOf([session({ id: 's1', cwd: 'D:/proj' })]) }),
-    { env: {}, cwd: 'D:/x', sessionId: 's1', logger },
+    { sessionId: 's1', logger },
   )
   assert.equal(result.source, WORKSPACE_SOURCES.session)
   assert.deepEqual(logger.lines, [])
 })
 
-test('空白字符串按未提供处理:option 与 env 的空串都不生效', async () => {
+test('空白字符串按未提供处理:option 的空串不生效', async () => {
   const ctx = ctxWith({ sessionQuery: queryOf([session({ id: 's1', cwd: 'D:/proj' })]) })
-  const resolved = await resolveWorkspace(ctx, { option: '   ', env: { [WORKSPACE_ENV]: '  ' }, sessionId: 's1', logger: quiet })
+  const resolved = await resolveWorkspace(ctx, { option: '   ', sessionId: 's1', logger: quiet })
   assert.equal(resolved.source, WORKSPACE_SOURCES.session)
 })
