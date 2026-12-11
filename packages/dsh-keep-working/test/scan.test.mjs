@@ -1974,6 +1974,71 @@ test('宿主普通会话控制器可用时，不向插件 fiber 申请 agent own
   assert.equal(h.sent.length, 1)
 })
 
+test('控制器返回 { agent } 外壳时补的是真实 agent,不能把外壳当 agent 用', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const get = h.ctx.get
+  h.ctx.get = (name) => name === 'sessionController' ? {
+    // 宿主契约:成功回 { agent },失败回 { error };agent 只进注册表
+    resolveAgent: async (id) => {
+      const agent = { status: 'idle', followup: (message) => h.sent.push({ message, via: 'followup' }) }
+      h.agentsById.set(id, agent)
+      return { agent }
+    },
+  } : get(name)
+  await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(h.sent.map((entry) => entry.via), ['followup'], '投递必须落到真 agent 的 followup')
+})
+
+test('控制器回 { error } 时按失败处理并保留重排', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const get = h.ctx.get
+  h.ctx.get = (name) => name === 'sessionController' ? {
+    resolveAgent: async () => ({ error: new Error('gateway/internal: resume failed') }),
+  } : get(name)
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+})
+
+test('preset 挂载的返回值是发布提交而非 agent,setup 不得把它交回去', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail, { agentPreset: 'fast' })] })
+  const get = h.ctx.get
+  const setupArgs = []
+  h.ctx.get = (name) => {
+    if (name === 'agentPresets') {
+      return {
+        resolve: async (id) => ({ id }),
+        // 真实实现回 { id },宿主随后调用 setupCommit?.commit 时会炸
+        mount: async () => ({ id: 'fast' }),
+      }
+    }
+    return get(name)
+  }
+  const baseAgents = h.ctx.agents
+  h.ctx.agents = {
+    ...baseAgents,
+    resume: async ({ resumeSessionId, setup }) => {
+      const commit = await setup?.({ id: resumeSessionId }, {})
+      setupArgs.push(commit)
+      if (typeof commit?.commit === 'function') throw new TypeError('setupCommit?.commit is not a function')
+      return baseAgents.resume({ resumeSessionId })
+    },
+  }
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(setupArgs, [undefined], 'setup 只等待挂载,不回传任何提交对象')
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
+})
+
 // 有目标的会话不看结案标记:尾巴被中断就得恢复。暂停是打断后的默认落点,同样接回。
 // 旧口径的"已武装就不抢"作废——重启后目标一律 disarmed,重启扫描从不补消息给目标会话。
 for (const [view, expected] of [

@@ -291,11 +291,18 @@ async function materialize(ctx, sessionId, presetId, inFlight, canResume) {
   if (live !== undefined) return { agent: live, reused: true }
   const pending = hostOwnsAgent
     ? Promise.resolve(controller.resolveAgent(sessionId)).then((result) => {
+      // 宿主控制器回的是 { agent } / { error }:错误必须抛,成功不能把外壳当 agent 用
       if (result?.error !== undefined) throw result.error
+      if (result?.agent === undefined) throw new Error('物化失败: 宿主控制器未返回 agent')
     })
     : ctx.agents.resume({
       resumeSessionId: sessionId,
-      ...(resolved === undefined ? {} : { setup: (agentCtx) => presets.mount(agentCtx, resolved.id) }),
+      // setup 的返回值是"发布前提交",不是 agent;preset 挂载只能等它,不能当作提交交回去
+      ...(resolved === undefined ? {} : {
+        setup: async (agentCtx) => {
+          await presets.mount(agentCtx, resolved.id)
+        },
+      }),
     })
   inFlight?.set(sessionId, pending)
   try {
