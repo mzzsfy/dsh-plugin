@@ -152,7 +152,8 @@ test('client.js 的 overlay 条目能真正渲染:三态任一形态都不抛 Re
     if (name === 'react') return fake.React
     throw new Error('宿主未提供模块: ' + name)
   })
-  assert.deepEqual(module.inject, ['slots'], '只注入 slots')
+  // sessions 用于认出主视图会话: 全局槽拿不到 sessionId, 工作区必须由前台指明
+  assert.deepEqual(module.inject, ['slots', 'sessions'], '注入槽与会话两路服务')
 
   // 槽服务:把 overlay 组件注册下来,拿到组件本身。
   // inject 的语义是"宿主侧该槽就绪后回调",这里立即回调以模拟槽可用。

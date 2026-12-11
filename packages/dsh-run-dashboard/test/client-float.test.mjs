@@ -24,7 +24,7 @@ const EXPORTS = [
   'EDGE_RATIO', 'quadrantOf', 'anchoredAxis', 'edgeBand',
   'normalizePlacement', 'denormalizePlacement', 'parsePlacement', 'serializePlacement', 'snapToEdgesOnly',
   'normalizeFloatPref', 'floatModeOf', 'viewOf', 'resolveOpenRun', 'stepFontSize', 'renderLog',
-  'isScrolledToBottom', 'runLabels', 'STATE_SHORT', 'STATE_TEXT',
+  'isScrolledToBottom', 'runLabels', 'STATE_SHORT', 'STATE_TEXT', 'mainSessionOf',
 ]
 
 function loadLogic() {
@@ -514,6 +514,26 @@ test('runLabels: 空与非法输入不抛错', () => {
 test('STATE_SHORT 覆盖全部状态且与 STATE_TEXT 一一对应', () => {
   assert.deepEqual(Object.keys(L.STATE_SHORT).sort(), Object.keys(L.STATE_TEXT).sort())
   for (const value of Object.values(L.STATE_SHORT)) assert.ok(value.length > 0)
+})
+
+// 主视图会话 = 被主视图持有的那条; 悬浮层与设置分区都是全局槽, 只能靠它认出发起方
+test('mainSessionOf:只认 retainedBy.mainView 大于零的那条', () => {
+  const state = {
+    byId: {
+      a: { id: 'a', retainedBy: { mainView: 0 } },
+      b: { id: 'b', retainedBy: { mainView: 2 } },
+      c: { id: 'c', retainedBy: { sidebar: 1 } },
+    },
+  }
+  assert.equal(L.mainSessionOf(state), 'b')
+})
+
+test('mainSessionOf:没有主视图会话或语料异常时返回 null, 不猜', () => {
+  assert.equal(L.mainSessionOf({ byId: { a: { id: 'a', retainedBy: { mainView: 0 } } } }), null)
+  assert.equal(L.mainSessionOf({ byId: {} }), null)
+  assert.equal(L.mainSessionOf(undefined), null)
+  assert.equal(L.mainSessionOf({ byId: null }), null)
+  assert.equal(L.mainSessionOf({ byId: { a: null } }), null)
 })
 
 test('renderLog:超过行数上限只留尾巴', () => {

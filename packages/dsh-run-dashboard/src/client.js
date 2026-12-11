@@ -19,6 +19,8 @@ const STYLE_ID = 'dsh-run-dashboard-style'
 const LOG_TAG = '[dsh-run-dashboard] '
 const OVERLAY_SLOT = 'shell.overlay'
 const API_PREFIX = '/api/run-dashboard'
+// 与 host 侧 sessionIdOf 读的是同一个头: 工具面由宿主注入, 浏览器面由客户端自己填
+const SESSION_HEADER = 'x-dsh-session-id'
 const RUNS_PATH = API_PREFIX + '/runs'
 // 终端控制序列:CSI(颜色/光标)与 OSC(标题等)。协议文本保留原样以保证游标字节精确,
 // 剥离只发生在渲染这一侧
@@ -2402,6 +2404,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return labels
     }
 
+    // 主视图会话:retainedBy.mainView 记录它被主视图持有的次数, 大于零即当前展示的那条。
+    // 没有就返回 null, 不挑"最近活跃"——那会把 A 的配置写进 B 的目录
+    function mainSessionOf(state) {
+      const byId = state?.byId
+      if (byId === null || typeof byId !== 'object') return null
+      for (const row of Object.values(byId)) {
+        if (row !== null && typeof row === 'object' && (row.retainedBy?.mainView ?? 0) > 0) return row.id ?? null
+      }
+      return null
+    }
+
     // ---- 纯逻辑:悬浮几何(照股票插件的口径) ----
 
     // 页面缩放(CSS zoom / transform)不改布局视口,只放大视觉尺寸:两者之比就是缩放比。
@@ -2960,9 +2973,35 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     // ---- 数据面:实例列表与日志 ----
 
-    const api = (path, init) => fetch(path, { credentials: 'same-origin', headers: { accept: 'application/json' }, ...init })
+    // 当前会话 id:宿主只对会话内的槽下发 sessionId, 而悬浮层与设置分区都是全局槽,
+    // 拿不到发起方身份。这里由客户端自己从 sessions.list 认出主视图正在显示的那条会话,
+    // 随请求头回传给 REST 面——工作区必须由前台指明, 宿主不猜。
+    let activeSessionId = null
+
+    const setActiveSessionId = (value) => {
+      activeSessionId = typeof value === 'string' && value !== '' ? value : null
+    }
+
+    const api = (path, init) => fetch(path, {
+      credentials: 'same-origin',
+      headers: {
+        accept: 'application/json',
+        ...(activeSessionId === null ? {} : { [SESSION_HEADER]: activeSessionId }),
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    })
       .then(async (response) => {
-        if (!response.ok) throw new Error('HTTP ' + response.status)
+        if (!response.ok) {
+          // 409 是"取不到工作区"的可读结局, 把宿主给的原因带到调用方, 便于 UI 直说
+          if (response.status === 409) {
+            const body = await response.json().catch(() => null)
+            const error = new Error(body?.error?.message ?? 'HTTP 409')
+            error.unavailable = true
+            throw error
+          }
+          throw new Error('HTTP ' + response.status)
+        }
         return response.json()
       })
 
@@ -4200,11 +4239,30 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sessions'],
       apply(ctx) {
         ensureStyle(document)
         // 设置页样式是独立节点(独立 style id),与主样式分开注入,互不覆盖
         settingsModule.ensureSettingsStyle(document)
+        // 会话归属:全局槽拿不到 sessionId, 由客户端认出主视图会话并随请求回传。
+        // 缺 sessions 服务时留空, 宿主据此停用面板与扫描, 不猜
+        ctx.effect(() => {
+          const sessions = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined
+          const list = sessions?.list
+          if (typeof list?.getSnapshot !== 'function' || typeof list?.subscribe !== 'function') {
+            setActiveSessionId(null)
+            return () => {}
+          }
+          const sync = () => {
+            try {
+              setActiveSessionId(mainSessionOf(list.getSnapshot()))
+            } catch {
+              setActiveSessionId(null)
+            }
+          }
+          sync()
+          return list.subscribe(sync)
+        }, 'run-dashboard session binding')
         ctx.effect(() => mountOverlay(ctx), 'run-dashboard overlay')
         // 设置分区:缺槽时这里只告警不抛错,悬浮层不受影响
         ctx.effect(() => mountSettingsSection(ctx), 'run-dashboard settings section')
@@ -4227,7 +4285,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         normalizePlacement, denormalizePlacement, parsePlacement, serializePlacement,
         normalizeFloatPref, floatModeOf, viewOf, resolveOpenRun, expandPlacement,
         searchLog, stepHit, stepFontSize, renderLog, exportFileName,
-        isScrolledToBottom,
+        isScrolledToBottom, mainSessionOf,
         elementAtPoint, isTrueClickOn,
         extensionOf, fileLanguageOf, FileAction: RunCurrentFileAction, startFileRun,
         // 设置区域:装配与跨根同步要用到的实体与组件入口
