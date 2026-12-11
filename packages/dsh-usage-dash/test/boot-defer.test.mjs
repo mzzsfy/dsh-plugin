@@ -4,7 +4,11 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { UsageCollector, scheduleAfterReady } from '../src/collector.js'
+import { UsageCollector, scheduleAfterReady as scheduleAfterReadyReal } from '../src/collector.js'
+
+// 排期用例只验证「就绪前不起、就绪后起一次」,空闲等待在生产由常量给足;
+// 这里取 0 让用例在毫秒级跑完
+const scheduleAfterReady = (ctx, run) => scheduleAfterReadyReal(ctx, run, 0)
 
 // 被测横幅走 console.log:用例内静音,免测试输出被启动日志淹没
 const originalLog = console.log

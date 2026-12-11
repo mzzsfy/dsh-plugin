@@ -335,6 +335,10 @@ export function apply(ctx, config) {
   })
   const bootScan = async () => {
     await store.readyPromise()
+    // 先迁移再回扫,串行不并发:迁移是几千行带 fsync 的写,回扫是逐会话重放日志,
+    // 两者同时跑会抢同一个磁盘队列,谁也快不了。迁移快、回扫慢,所以迁移在前
+    const migration = await store.startMigration()
+    if (migration?.state !== undefined) ctx.logger?.info?.(`usage-dash: 旧库迁移 ${migration.state}`)
     await store.pruneMinutes()
     await store.pruneHours()
     // 会话 id 形态先归一,再拿游标去比目标集;顺序反了会全量重扫一轮

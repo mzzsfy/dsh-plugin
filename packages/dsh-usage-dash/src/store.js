@@ -359,7 +359,7 @@ function isMissingRecord(err) {
 
 // 迁移一次写几千个小文档:并发度固定,避免压垮文件系统队列,又不必逐条等 fsync
 const LEGACY_WRITE_CONCURRENCY = 16
-
+// 迁移推迟到宿主启动完成之后:启动阶段会话解压占满磁盘,抢 I/O 会拖慢整个 dsh
 
 // 分钟域 single v1 → per-record v2。老文件里的键含 | / ( ),不能直接交给宿主 bootstrap
 // (它按原始键建目录,不做路径安全检查,含 / 的键直接 ENOENT)。这里读出快照、按落盘键
@@ -521,6 +521,7 @@ export class UsageStore {
     this.flushIntervalMs = options.flushIntervalMs ?? FLUSH_INTERVAL_MS
     // flush 行级失败上抛缝:采集器注入后接入扫描异常日志
     this.onFlushError = options.onFlushError
+    // 迁移排期注入:测试用它同步控制起跑时刻,生产走默认延迟
     this.table = null
     this.sessionTable = null
     this.minuteTable = null
@@ -617,7 +618,27 @@ export class UsageStore {
       && (cursor?.backfilledSessions?.length ?? 0) === 0 && (
         !this.table.keys().next().done || !this.minuteTable?.keys().next().done
       )
-    if (this.legacySnapshot?.state === 'read') this.migrationTask = this.flushLegacySnapshot()
+    if (this.legacySnapshot?.state === 'read') this.migrationTask = this.scheduleLegacyMigration()
+  }
+
+  // 迁移不能跟启动抢磁盘:宿主启动期在解压会话、灌历史,迁移是几千行带 fsync 的写。
+  // 由 startMigration() 显式放行(接线方在宿主就绪并空闲后调用),面板在迁移期间
+  // 照常可用——读的是新布局,这里只是推迟写入
+  scheduleLegacyMigration() {
+    return new Promise((resolve) => {
+      this.migrationStart = () => { this.flushLegacySnapshot().then(resolve, resolve) }
+    })
+  }
+
+  // 放行迁移。未挂旧库时立即返回,不改变状态
+  async startMigration() {
+    // 排期钩子在 ready 完成时才会装上:先等它,否则提前调用会等一个永远不会来的放行
+    await this.ready
+    const start = this.migrationStart
+    if (start === undefined) return this.migrationPromise()
+    this.migrationStart = undefined
+    start()
+    return this.migrationPromise()
   }
 
   // 把启动时读到的老库快照写进新布局,写完再清老库。整个流程在后台:

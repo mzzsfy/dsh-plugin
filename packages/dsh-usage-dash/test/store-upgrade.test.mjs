@@ -75,7 +75,7 @@ test('升级:真实宿主下老单文件库的全部行、会话索引与游标�
   try {
     seedLegacy(root)
     const { store, facility } = makeStore(root)
-    await store.migrationPromise()
+    await store.startMigration()
 
     assert.equal(store.degradation, undefined)
     assert.equal(store.legacyMigration.state, 'migrated', JSON.stringify(store.legacyMigration))
@@ -92,7 +92,7 @@ test('升级:真实宿主下老单文件库的全部行、会话索引与游标�
 
     // 老库已清空:重启不会再搬一次,行数与游标保持不变
     const restarted = makeStore(root)
-    await restarted.store.migrationPromise()
+    await restarted.store.startMigration()
     assert.equal(restarted.store.legacyMigration.state, 'none', '旧库已清空,重启不再迁移')
     assert.equal((await restarted.store.rangeRows('D', '2026-01-01', '2026-12-31')).length, 1)
     assert.equal((await restarted.store.seenSessions()).size, 2)
@@ -113,7 +113,7 @@ test('升级:没有 storage 服务时降级为不迁移,主域照常可用且不
     )
     // 不传 storage:迁移无从下手,但主域必须照常打开
     const store = new UsageStore(facility, { now: () => Date.now(), root: join(root, 'local') })
-    await store.migrationPromise()
+    await store.startMigration()
     assert.equal(store.degradation, undefined)
     assert.equal(store.legacyMigration.state, 'none')
     assert.equal(store.legacyMigration.detail, 'storage service has no kv facet')
@@ -141,7 +141,7 @@ test('升级:分钟域从 single 换成 per-record 时存量 M 行必须搬到�
       }),
     )
     const { store, facility } = makeStore(root)
-    await store.migrationPromise()
+    await store.startMigration()
     assert.equal(store.degradation, undefined)
     assert.equal(store.legacyMigration.state, 'migrated')
     assert.equal(store.legacyMigration.minute, 'read', '老分钟文件被读进同一份快照')

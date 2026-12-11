@@ -85,11 +85,15 @@ const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve))
 // 解码与 major GC 不可切分,片长调它不动,故不追求更小
 const SCAN_YIELD_SLICE_MS = 8
 
+// 就绪后仍要等宿主把启动期的会话解压做完:回扫逐会话重放历史日志,是启动期
+// 最重的活,提前起会与解压抢同一个磁盘队列
+export const BACKFILL_IDLE_DELAY_MS = 60 * 1000
+
 // 回扫与启动关键路径争主线程:挂到宿主就绪信号之后,先让 http 监听与其余插件
 // 激活完成。宿主未提供 appReady(无 launcher 的嵌入场景)退化为下一个宏任务。
 // 三处横幅走 console.log:宿主 logger 的 info 在启动期不进控制台(实测),而启动
 // 窗口需要能直接观测「已挂号 / 退化 / 真正开跑」,与 dsh-auto-trust-all 同惯例。
-export function scheduleAfterReady(ctx, run) {
+export function scheduleAfterReady(ctx, run, idleDelayMs = BACKFILL_IDLE_DELAY_MS) {
   let cancelled = false
   let started = false
   let cancel = () => {}
@@ -103,8 +107,15 @@ export function scheduleAfterReady(ctx, run) {
       Promise.resolve().then(() => {
         // 微任务里复查:就绪触达与卸载可能落在同一段同步代码内
         if (cancelled) return resolve()
-        console.log('usage-dash: 启动回扫开始')
-        return run()
+        // 就绪只说明插件装好了:宿主此时仍在解压会话、灌历史。回扫要逐会话重放
+        // 日志,比迁移慢得多,抢这段时间会把启动拖成分钟级,所以再等一个空闲期
+        return new Promise((idle) => {
+          setTimeout(() => setImmediate(idle), idleDelayMs)
+        }).then(() => {
+          if (cancelled) return undefined
+          console.log('usage-dash: 启动回扫开始')
+          return run()
+        })
       }).then(resolve, reject)
     }
     const ready = ctx.get?.('appReady')
