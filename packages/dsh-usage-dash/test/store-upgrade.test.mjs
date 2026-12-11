@@ -66,7 +66,8 @@ function makeStore(root) {
     { storage, emit() {}, logger: { warn() {}, error() {} } },
     { backend: 'json' },
   )
-  return { store: new UsageStore(facility, { now: () => Date.now(), storage }), facility }
+  // 本地存储的根必须与宿主库同在一个临时目录:不传会落到真实的 ~/.dsh/usage-dash
+  return { store: new UsageStore(facility, { now: () => Date.now(), storage, root: join(root, 'local') }), facility }
 }
 
 test('升级:真实宿主下老单文件库的全部行、会话索引与游标都迁移到新域,且老文件被清空', async () => {
@@ -74,10 +75,10 @@ test('升级:真实宿主下老单文件库的全部行、会话索引与游标�
   try {
     seedLegacy(root)
     const { store, facility } = makeStore(root)
-    await store.readyPromise()
+    await store.migrationPromise()
 
     assert.equal(store.degradation, undefined)
-    assert.equal(store.legacyMigration.state, 'migrated')
+    assert.equal(store.legacyMigration.state, 'migrated', JSON.stringify(store.legacyMigration))
     assert.equal(store.legacyMigration.rows, 4)
     assert.equal((await store.rangeRows('M', '2026-01-01T00:00', '2026-12-31T23:59')).length, 1)
     assert.equal((await store.rangeRows('H', '2026-01-01T00:00', '2026-12-31T23:59')).length, 1)
@@ -91,8 +92,8 @@ test('升级:真实宿主下老单文件库的全部行、会话索引与游标�
 
     // 老库已清空:重启不会再搬一次,行数与游标保持不变
     const restarted = makeStore(root)
-    await restarted.store.readyPromise()
-    assert.equal(restarted.store.legacyMigration.rows, 0)
+    await restarted.store.migrationPromise()
+    assert.equal(restarted.store.legacyMigration.state, 'none', '旧库已清空,重启不再迁移')
     assert.equal((await restarted.store.rangeRows('D', '2026-01-01', '2026-12-31')).length, 1)
     assert.equal((await restarted.store.seenSessions()).size, 2)
     await restarted.facility.closeAll()
@@ -111,10 +112,11 @@ test('升级:没有 storage 服务时降级为不迁移,主域照常可用且不
       { backend: 'json' },
     )
     // 不传 storage:迁移无从下手,但主域必须照常打开
-    const store = new UsageStore(facility, { now: () => Date.now() })
-    await store.readyPromise()
+    const store = new UsageStore(facility, { now: () => Date.now(), root: join(root, 'local') })
+    await store.migrationPromise()
     assert.equal(store.degradation, undefined)
-    assert.equal(store.legacyMigration.state, 'unavailable')
+    assert.equal(store.legacyMigration.state, 'none')
+    assert.equal(store.legacyMigration.detail, 'storage service has no kv facet')
     await facility.closeAll()
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -139,10 +141,10 @@ test('升级:分钟域从 single 换成 per-record 时存量 M 行必须搬到�
       }),
     )
     const { store, facility } = makeStore(root)
-    await store.readyPromise()
+    await store.migrationPromise()
     assert.equal(store.degradation, undefined)
-    assert.equal(store.legacyMigration.minute.state, 'migrated')
-    assert.equal(store.legacyMigration.minute.rows, 2)
+    assert.equal(store.legacyMigration.state, 'migrated')
+    assert.equal(store.legacyMigration.minute, 'read', '老分钟文件被读进同一份快照')
     assert.equal((await store.rangeRows('M', '2026-01-01T00:00', '2026-12-31T23:59')).length, 2)
     await facility.closeAll()
   } finally {
