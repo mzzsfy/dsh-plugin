@@ -7701,6 +7701,8 @@ ${HUD_CSS}
 
     function RebuildButton({ machineRef, busy, onError, t = defaultT, danger = false }) {
       const [armed, setArmed] = useState(false)
+      // 确认后到 restart 生效之间请求还在飞,busy 尚未置位:不本地锁住就能连点发多次 reset
+      const [sending, setSending] = useState(false)
       const armedTimerRef = useRef(null)
 
       useEffect(() => () => {
@@ -7708,15 +7710,18 @@ ${HUD_CSS}
       }, [])
 
       const rebuild = async () => {
+        if (sending) return
         if (!armed) {
           setArmed(true)
           armedTimerRef.current = setTimeout(() => setArmed(false), REBUILD_CONFIRM_MS)
           return
         }
         setArmed(false)
+        setSending(true)
         const result = await requestPost(ENDPOINTS.reset)
         if (!result.ok) {
           onError(result.message)
+          setSending(false)
           return
         }
         machineRef.current?.restart()
@@ -7724,7 +7729,7 @@ ${HUD_CSS}
 
       return h('button', {
         className: cx('ud-btn ud-btn--text', danger && 'ud-btn--danger-text'),
-        disabled: busy, onClick: rebuild,
+        disabled: busy || sending, onClick: rebuild,
       }, armed ? t('rebuildConfirm') : t('rebuild'))
     }
 

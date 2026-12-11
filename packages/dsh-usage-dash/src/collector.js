@@ -148,7 +148,6 @@ export function scheduleAfterReady(ctx, run, idleWait = waitForIdle) {
         // 日志,比迁移慢得多,抢这段时间会把启动拖成分钟级,所以等循环真空闲了再起
         return idleWait().then(() => {
           if (cancelled) return undefined
-          console.log('usage-dash: 启动回扫开始')
           return run()
         })
       }).then(resolve, reject)
@@ -158,7 +157,7 @@ export function scheduleAfterReady(ctx, run, idleWait = waitForIdle) {
       console.log('usage-dash: 宿主 appReady.onReady 不可用,启动回扫退化为下一个宏任务')
       setImmediate(start)
     } else {
-      // 已 commit 的宿主(热重载)会同步回调,紧接一行就是「启动回扫开始」属预期
+      // 已 commit 的宿主(热重载)会同步回调,紧接一行就是回扫起步属预期
       console.log('usage-dash: 启动回扫挂到宿主就绪信号')
       try {
         cancel = ready.onReady(start) ?? (() => {})
