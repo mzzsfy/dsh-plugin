@@ -31,7 +31,8 @@ async function rpc(method, request) {
 function readCookie() {
   return readFileSync(COOKIE, 'utf8')
     .split(/\r?\n/)
-    .filter((line) => line && !line.startsWith('#'))
+    // HttpOnly cookie 行以 # 开头,只跳过注释性表头,其余按 tab 分隔解析
+    .filter((line) => line && !/^#\s/.test(line) && !line.startsWith('#Netscape') && !line.startsWith('# https'))
     .map((line) => line.split('\t'))
     .filter((parts) => parts.length >= 7)
     .map((parts) => `${parts[5]}=${parts[6]}`)
