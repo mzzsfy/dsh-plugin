@@ -693,7 +693,7 @@ export function createEngine({
     } catch {
       return undefined
     }
-    if (view === undefined || view.phase === 'complete' || view.phase === 'paused') return undefined
+    if (view === undefined || view.phase === 'paused') return undefined
     // 已武装交给 driver,别和它抢;driver 随后报的错误由它自己处理后仍是 disarmed 再回来
     if (goalDrivable(view)) return undefined
     if (beyondProbe) return { agent, view }
@@ -762,16 +762,30 @@ export function createEngine({
   function resumeGoalRound(session, { probedTurn } = {}) {
     const target = goalResumeTarget(session, { beyondProbe: true })
     if (target === undefined) return false
-    let round
     const state = stateOf(session.id)
+    let round
     let message
+    const view = target.view
     try {
-      const wheel = goalRoundOf(target.agent, target.view)
-      round = wheel.round
-      message = createUserMessage({
-        content: [{ type: 'text', text: renderGoalRound(wheel.view, round) }],
-        source: goalRoundSource(wheel.view, round),
-      })
+      // 目标这一轮已经被标成 complete:宿主不接受它的下一轮,续跑要落在新目标上
+      if (view.phase === 'complete') {
+        const fresh = rearmGoal(ctx, target.agent, config, view)
+        if (!fresh) return false
+        const created = ctx.get('goals')?.get(target.agent)
+        if (created === undefined) return false
+        round = created.roundsStarted + 1
+        message = createUserMessage({
+          content: [{ type: 'text', text: renderGoalRound(created, round) }],
+          source: goalRoundSource(created, round),
+        })
+      } else {
+        const wheel = goalRoundOf(target.agent, view)
+        round = wheel.round
+        message = createUserMessage({
+          content: [{ type: 'text', text: renderGoalRound(wheel.view, round) }],
+          source: goalRoundSource(wheel.view, round),
+        })
+      }
     } catch (error) {
       log(`${session.id}: 目标轮构造失败 ${error.message}`)
       return false
@@ -810,8 +824,8 @@ export function createEngine({
     } catch {
       return false
     }
-    // 目标已完结:没有驱动方,按普通回合处理
-    if (view === undefined || view.phase === 'complete') return false
+    // 目标已清空:没有驱动方,按普通回合处理
+    if (view === undefined) return false
     // driver 还在驱动:补消息会抢方向
     if (goalOwnsRecovery(view)) {
       log(`${session.id}: 目标 active 且已武装,交回 driver`)
@@ -840,11 +854,6 @@ export function createEngine({
       }
       log(`${session.id}: 目标重新武装失败,改按目标轮续跑`)
       return false
-    }
-    // 暂停是打断后的默认落点,不是人工决定:接回目标驱动
-    if (view.phase === 'paused' && !config.resumePausedGoals) {
-      log(`${session.id}: 目标已暂停,不接管`)
-      return true
     }
     const elapsed = Math.max(0, now() - state.lastGoalResumeAt)
     if (state.lastGoalResumeAt !== 0 && elapsed < config.cooldownMs) {

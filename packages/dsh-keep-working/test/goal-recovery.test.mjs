@@ -75,13 +75,11 @@ test('尾巴终态:报错、截断、宿主拒绝都算中断', () => {
   assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'interrupted' })), 'interrupted')
 })
 
-test('目标状态:完成不恢复,暂停与其余状态都要恢复', () => {
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'complete' }, config), false)
+test('目标状态:只有人主动暂停才不恢复', () => {
+  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'complete' }, config), true)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, config), true)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, resolveConfig({ resumePausedGoals: false })), false)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'active' }, config), true)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }, config), true)
-  // 目标还在就还要人继续做:阻塞同样要恢复
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), true)
 })
 
@@ -100,11 +98,11 @@ test('冷扫:有目标、尾巴已结案但没人交接 → 交回目标驱动',
   assert.equal(coldResumeReason(events, 'skip:已结案', goalViewOf(events), config), 'resume:goal:handoff')
 })
 
-test('冷扫:目标已完成不恢复,已 pause 仍接回', () => {
+test('冷扫:目标已完成仍接回,已 pause 不接', () => {
   const completedGoal = [turnStart(1, TURN), goalChange(2, 'complete'), completed(3)]
-  assert.equal(coldResumeReason(completedGoal, 'skip:已结案', goalViewOf(completedGoal), config), undefined)
+  assert.equal(coldResumeReason(completedGoal, 'skip:已结案', goalViewOf(completedGoal), config), 'resume:goal:handoff')
   const pausedGoal = [turnStart(1, TURN), goalChange(2, 'paused'), completed(3)]
-  assert.equal(coldResumeReason(pausedGoal, 'skip:已结案', goalViewOf(pausedGoal), config), 'resume:goal:handoff')
+  assert.equal(coldResumeReason(pausedGoal, 'skip:已结案', goalViewOf(pausedGoal), resolveConfig({ resumePausedGoals: false })), undefined)
 })
 
 test('冷扫:没有目标的会话仍按尾态口径', () => {

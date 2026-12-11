@@ -32,8 +32,8 @@ export function goalOwnsRecovery(view) {
  * 已读到目标时复用同一切面,避免校验与接回命中不同目标。
  *
  * 只把"没人驱动"的目标交回 driver:目标一旦回到 `active` 且武装,后续轮次由 driver
- * 自己排。模型声明过受阻的目标(`TASK_BLOCKED` 落成的 blocked)同样交回——目标还在,
- * 它就还要人继续做;人真要收手会去暂停或完成,那才是收手凭据。
+ * 自己排。`complete` 只说明这一轮的目标做完了,不是用户停下,一样要接回——先清掉
+ * 旧目标再建新目标,带着原目标继续做。
  */
 export function rearmGoal(ctx, agent, config, observedView) {
   if (!config.resumeGoals) return false
@@ -43,6 +43,15 @@ export function rearmGoal(ctx, agent, config, observedView) {
     const view = observedView ?? goals.get(agent)
     if (view === undefined || view.revision === undefined) return false
     const ref = { id: view.id, revision: view.revision }
+    if (view.phase === 'complete') {
+      // 宿主不让 complete 目标回到 active:清掉再建,目标是长期任务,做完了还有下一轮
+      goals.clear(agent, ref)
+      const created = goals.create(agent, {
+        objective: view.objective,
+        maxGoalRounds: view.maxGoalRounds,
+      })
+      return created !== undefined
+    }
     if (view.phase === 'active' && view.activation === 'disarmed') {
       goals.resume(agent, ref)
       return true
@@ -94,14 +103,12 @@ export function extendGoalRounds(ctx, agent, view) {
 /**
  * 目标是否需要下一轮(冷启动扫描口径)。
  *
- * - `active`:没做完,重启后没人接,必须恢复
- * - `blocked`:目标还在就还要人继续做;人真要收手会去暂停或完成,那才是收手凭据
- * - `paused`:打断后的落点,继续跑
- * - `complete`:已完成,不恢复
+ * 目标还在就还要人继续做:只有人主动收手才不恢复。宿主把 pause 当作人工决定,
+ * 所以 `paused` 是唯一由人决定停下的阶段;`complete` 只说明这一轮的目标做完了,
+ * 不是用户停下,照样恢复。
  */
 export function goalResumable(view, config) {
   if (view === undefined || view.revision === undefined) return false
-  if (view.phase === 'complete') return false
   if (view.phase === 'paused') return config.resumePausedGoals === true
   return true
 }
