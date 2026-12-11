@@ -6,13 +6,11 @@
 // 按 facility 弱关联缓存,防 HMR 热重载换 facility 后旧实例泄漏或撞单开守卫;
 // 同名域被上一代遗留占用时降级(不关闭占用者),不争单开守卫。
 
-// descriptorOf 用于绕开域层直接读老库:宿主按 name 独占句柄,同名 v1 域开不出来
-import { defineDomain, descriptorOf, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 
 import { PROVIDER_UNSET, splitRequestSegments } from './pricing.js'
 import { normalizeSessionId } from './session-id.js'
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { openUsageStorage, usageStoreRoot } from './usage-storage.js'
 
@@ -209,78 +207,8 @@ export const SUBAGENT_INDEX_VERSION = 1
 // 会话 id 形态迁移版本:历史索引行混入过裸 uuid,与宿主带前缀形态并存会重复计数
 export const SESSION_ID_FORMAT_VERSION = 1
 
-// per-record v2 主域:本地存储启用前的形态,存量数据还在这些目录里,启动时读一次
-export const usageStatsDomain = defineDomain({
-  name: DOMAIN_NAME,
-  version: 2,
-  layout: 'per-record',
-  tables: {
-    [TABLE_BUCKETS]: domainTable(usageRowSchema),
-    [TABLE_SESSIONS]: domainTable(sessionRowSchema),
-  },
-  global: {
-    schema: z.object({
-      subagentIndexVersion: z.number().default(0),
-      sessionIdFormatVersion: z.number().default(0),
-    }),
-    initial: { subagentIndexVersion: 0, sessionIdFormatVersion: 0 },
-  },
-})
-
-// per-record v2 分钟域:只承载 M 行
-export const usageMinuteDomain = defineDomain({
-  name: MINUTE_DOMAIN_NAME,
-  version: 2,
-  layout: 'per-record',
-  tables: {
-    [TABLE_BUCKETS]: domainTable(usageRowSchema),
-  },
-})
-
-// 游标域:本地存储启用前回扫游标与实时边界住在这里(single v1 文件)
-export const usageCursorDomain = defineDomain({
-  name: CURSOR_DOMAIN_NAME,
-  version: 1,
-  tables: {},
-  global: {
-    schema: z.object({
-      backfilledSessions: z.array(z.string()),
-      liveFirstSeq: z.record(z.string(), z.number()).optional(),
-      subagentIndexVersion: z.number().default(0),
-      sessionIdFormatVersion: z.number().default(0),
-    }),
-    initial: { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0 },
-  },
-})
-
-// 单文件老库(本地存储启用前唯一的存储):启动时由 readLegacySnapshot 读一次并搬到本地。
-// 这两个定义只用于开旧 unit 的描述符,新写入一律走 usage-storage.js
-export const usageLegacyDomain = defineDomain({
-  name: DOMAIN_NAME,
-  version: 1,
-  tables: {
-    [TABLE_BUCKETS]: domainTable(usageRowSchema),
-    [TABLE_SESSIONS]: domainTable(sessionRowSchema),
-  },
-  global: {
-    schema: z.object({
-      backfilledSessions: z.array(z.string()).default([]),
-      liveFirstSeq: z.record(z.string(), z.number()).default({}),
-      subagentIndexVersion: z.number().default(0),
-      sessionIdFormatVersion: z.number().default(0),
-    }),
-    initial: { backfilledSessions: [], liveFirstSeq: {}, subagentIndexVersion: 0, sessionIdFormatVersion: 0 },
-  },
-})
-
-// 分钟域的老形态:single 布局 v1,只用于把存量 M 行搬到本地存储
-export const usageMinuteLegacyDomain = defineDomain({
-  name: MINUTE_DOMAIN_NAME,
-  version: 1,
-  tables: {
-    [TABLE_BUCKETS]: domainTable(usageRowSchema),
-  },
-})
+// 单文件老库全是 v1:本地存储启用前只有这一代布局,不需要兼容更高版本
+const LEGACY_UNIT_VERSION = 1
 
 // 行键一律编码后落盘:三个域都是 per-record 布局,键即文件名
 export function rowKey(g, workspaceId, bucket, provider, model) {
@@ -455,215 +383,10 @@ function resolveKvFacet(storage) {
   return undefined
 }
 
-// 单文件老库读快照。宿主按 unit name 独占句柄,迁移期间只能用 kv facet 直接开。
-// 存量数据可能停在两种形态:v2 per-record 目录(上一版迁过去的)或 v1 单文件,
-// 两代都试一遍;v2 优先,它才是最新一次迁移的落点
-
-// 单文件老库的直接解析结果。宿主按「unit name + 版本」开门,目录已升级时会拒绝读旧版
-// 单文件,而文件本身完好;这里绕开版本机制,让能读的数据不被挡在门外
-function readLegacySingleFile(storageService) {
-  const path = legacyStoragesRoot(storageService)
-  if (typeof path !== 'string') return undefined
-  const file = join(path, `${DOMAIN_NAME}.json`)
-  if (!existsSync(file)) return undefined
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'))
-  } catch {
-    // 连 JSON 都不是:文件在但读不了,算损坏
-    return { broken: true }
-  }
-}
-
-function countLegacyFileRows(parsed) {
-  if (parsed === undefined || parsed.broken) return 0
-  return Object.values(parsed?.tables ?? {}).reduce((sum, table) => sum + Object.keys(table ?? {}).length, 0)
-}
-
-async function openLegacyUnit(facet, defining, storageService) {
-  let lastError
-  let openedOnce = false
-  for (let index = 0; index < defining.length; index += 1) {
-    let unit
-    try {
-      unit = await facet.open(descriptorOf(defining[index]))
-    } catch (err) {
-      // 版本不符也是「这代形态没有数据」:继续试下一形态
-      lastError = err
-      continue
-    }
-    openedOnce = true
-    const snapshot = await unit.loadAll()
-    const rows = Object.values(snapshot?.tables ?? {}).reduce((sum, table) => sum + Object.keys(table ?? {}).length, 0)
-    const cursorRows = (snapshot?.global?.backfilledSessions ?? []).length
-    if (rows > 0 || cursorRows > 0) return { unit, snapshot }
-    // 空的这一代必须先关掉:宿主按 name 持有句柄,不关会让下一代读到同一份空结构
-    await unit?.close()
-  }
-  // 宿主全读不出来时直接解析文件:能读就别判损坏
-  const parsed = readLegacySingleFile(storageService)
-  if (countLegacyFileRows(parsed) > 0) return { fileSnapshot: parsed }
-  if (parsed?.broken) return { error: '旧库文件存在但无法解析(内容损坏)' }
-  // 文件在、能解析、但没有行:只有「本插件写作的版本」才算真的空。
-  // 认不出的版本(将来被其他版本改过)不能当成全新安装
-  const version = parsed?.unit?.version
-  const known = version === undefined || defining.some((domain) => domain.version === version)
-  if (parsed !== undefined && !known) {
-    return { error: `旧库版本 ${version} 无法识别,拒绝把可能存在的历史当成空库` }
-  }
-  if (openedOnce) return { missing: true, detail: 'legacy layouts are empty' }
-  const detail = lastError instanceof Error ? lastError.message : String(lastError)
-  const missing = lastError?.code === 'ENOENT' || /ENOENT|no such file|not found/i.test(detail)
-  return missing ? { missing: true, detail } : { error: detail }
-}
-
-async function readLegacySnapshot(facet, storageService) {
-  if (facet === undefined) return { state: 'none', detail: 'storage service has no kv facet' }
-  const opened = await openLegacyUnit(facet, [usageStatsDomain, usageLegacyDomain], storageService)
-  if (opened.missing) return { state: 'none', detail: opened.detail }
-  if (opened.error !== undefined) return { state: 'blocked', detail: opened.error }
-  const unit = opened.unit
-  try {
-    // 宿主读不出来时用的是直接解析的文件快照,两者结构相同
-    const snapshot = opened.snapshot ?? await unit.loadAll()
-    // 读出来就按目标域分好组:写回时直接扫列表,不必再逐键判粒度
-    const main = []
-    const minute = []
-    for (const [key, row] of Object.entries(snapshot?.tables?.[TABLE_BUCKETS] ?? {})) {
-      if (key.startsWith(MINUTE_KEY_PREFIX)) minute.push([encodePerRecordKey(key), row])
-      else main.push([encodePerRecordKey(key), row])
-    }
-    const sessions = Object.entries(snapshot?.tables?.[TABLE_SESSIONS] ?? {}).map(([key, row]) => [encodePerRecordKey(key), row])
-    const global = snapshot?.global ?? {}
-    return {
-      state: 'read',
-      buckets: { main, minute },
-      sessions,
-      global: {
-        backfilledSessions: Array.isArray(global.backfilledSessions) ? global.backfilledSessions : [],
-        liveFirstSeq: global.liveFirstSeq ?? {},
-        subagentIndexVersion: global.subagentIndexVersion ?? 0,
-        sessionIdFormatVersion: global.sessionIdFormatVersion ?? 0,
-      },
-    }
-  } catch (err) {
-    return { state: 'unreadable', detail: err instanceof Error ? err.message : String(err) }
-  } finally {
-    await unit?.close()
-  }
-}
-
-// 回扫游标:上一版把它单独放在 usage_stats_sessions 域里,行数据搬走后游标仍在那里。
-// 游标是唯一不幂等的数据(丢了只会重扫,但代价是整库重读),必须一并搬过来
-async function readCursorLegacySnapshot(facet) {
-  if (facet === undefined) return { state: 'unavailable' }
-  const opened = await openLegacyUnit(facet, [usageCursorDomain])
-  if (opened.missing) return { state: 'none' }
-  if (opened.error !== undefined) return { state: 'blocked', detail: opened.error }
-  const unit = opened.unit
-  try {
-    const snapshot = await unit.loadAll()
-    const global = snapshot?.global ?? {}
-    if (!Array.isArray(global.backfilledSessions) || global.backfilledSessions.length === 0) return { state: 'none' }
-    return {
-      state: 'read',
-      backfilledSessions: global.backfilledSessions,
-      liveFirstSeq: global.liveFirstSeq ?? {},
-      subagentIndexVersion: global.subagentIndexVersion ?? 0,
-      sessionIdFormatVersion: global.sessionIdFormatVersion ?? 0,
-    }
-  } catch (err) {
-    return { state: 'unreadable', detail: err instanceof Error ? err.message : String(err) }
-  } finally {
-    await unit?.close()
-  }
-}
-
-// 分钟域快照:升级前是 single v1,搬进 per-record v2 后老文件留在原地。
-// 读它同样要在开新域之前——同名 unit 只能有一个句柄
-async function readMinuteLegacySnapshot(facet) {
-  if (facet === undefined) return { state: 'unavailable', main: [], minute: [] }
-  const opened = await openLegacyUnit(facet, [usageMinuteDomain, usageMinuteLegacyDomain])
-  if (opened.missing) return { state: 'none', main: [], minute: [] }
-  if (opened.error !== undefined) return { state: 'blocked', detail: opened.error, main: [], minute: [] }
-  const unit = opened.unit
-  try {
-    const snapshot = opened.snapshot ?? await unit.loadAll()
-    const rows = Object.entries(snapshot?.tables?.[TABLE_BUCKETS] ?? {}).map(([key, row]) => [encodePerRecordKey(key), row])
-    return { state: 'read', main: [], minute: rows }
-  } catch (err) {
-    return { state: 'unreadable', detail: err instanceof Error ? err.message : String(err), main: [], minute: [] }
-  } finally {
-    await unit?.close()
-  }
-}
-
-// 老库快照的总行数:迁移进度与结论都用它
-function countSnapshotRows(snapshot) {
-  return snapshot.buckets.main.length + snapshot.buckets.minute.length + snapshot.sessions.length
-}
-
-
-async function clearLegacySnapshot(facet, storageService) {
-  const clearTables = async (domain) => {
-    let unit
-    try {
-      unit = await facet.open(descriptorOf(domain))
-    } catch {
-      // 老文件不存在是常态(全新安装、已清过),不算失败
-      return true
-    }
-    try {
-      const snapshot = await unit.loadAll()
-      const bucketKeys = Object.keys(snapshot?.tables?.[TABLE_BUCKETS] ?? {})
-      const sessionKeys = Object.keys(snapshot?.tables?.[TABLE_SESSIONS] ?? {})
-      if (bucketKeys.length > 0) await unit.deleteRecords(TABLE_BUCKETS, bucketKeys)
-      if (sessionKeys.length > 0) await unit.deleteRecords(TABLE_SESSIONS, sessionKeys)
-      // 单文件老库的游标与行同住 global:只删表会让游标留着,下次启动又判定「有老库」
-      const global = snapshot?.global ?? {}
-      if ((global.backfilledSessions ?? []).length > 0) {
-        await unit.setGlobal({ ...global, backfilledSessions: [], liveFirstSeq: {} })
-      }
-      return true
-    } catch {
-      return false
-    } finally {
-      await unit?.close()
-    }
-  }
-  // 游标域没有表,清空只需把 id 列表写成空
-  const clearCursor = async () => {
-    let unit
-    try {
-      unit = await facet.open(descriptorOf(usageCursorDomain))
-    } catch {
-      return true
-    }
-    try {
-      const snapshot = await unit.loadAll()
-      const global = snapshot?.global ?? {}
-      if ((global.backfilledSessions ?? []).length === 0) return true
-      await unit.setGlobal({ ...global, backfilledSessions: [], liveFirstSeq: {} })
-      return true
-    } catch {
-      return false
-    } finally {
-      await unit?.close()
-    }
-  }
-  // 两代形态都清:上一版留下的是 v2 目录,更早的是 v1 单文件
-  const results = []
-  for (const domain of [usageStatsDomain, usageLegacyDomain, usageMinuteDomain, usageMinuteLegacyDomain]) {
-    results.push(await clearTables(domain))
-  }
-  results.push(await clearCursor())
-  results.push(...sweepLegacyDirs(storageService))
-  return results.every(Boolean)
-}
-
-// loadAll 会滤掉超出留存期的行,这些文件 deleteRecords 删不到,旧目录里就永远剩几行,
-// 下次启动又会把空游标搬一遍。这里按目录实际文件收尾
-// 旧域所在的存储根:优先问后端本身(它记着自己的根目录),问不到再按插件数据目录推算
-// 旧域所在的存储根:优先问后端本身(它记着自己的根),问不到再按插件数据目录推算
+// 单文件老库是本地存储启用前唯一的存储,也是唯一要搬的旧形态。
+// 宿主按「unit name + 版本」开门,版本对不上会拒绝,所以直接解析文件:
+// 文件格式由本插件写入,解析比开句柄更简单可靠,也不占用宿主的句柄
+// 旧库所在的存储根:优先问后端本身(它记着自己的根),问不到再按插件数据目录推算
 function legacyStoragesRoot(storageService) {
   const registry = storageService?.backend
   for (const name of [...(registry?.names?.() ?? []), ...STORAGE_BACKEND_NAMES]) {
@@ -677,26 +400,118 @@ function legacyStoragesRoot(storageService) {
   return join(dirname(usageStoreRoot()), 'storages')
 }
 
-function sweepLegacyDirs(storageService) {
-  const storages = legacyStoragesRoot(storageService)
-  if (storages === undefined) return [true]
-  const outcomes = []
-  for (const name of [DOMAIN_NAME, MINUTE_DOMAIN_NAME]) {
-    const dir = join(storages, name)
-    for (const table of [TABLE_BUCKETS, TABLE_SESSIONS]) {
-      const tableDir = join(dir, table)
-      if (!existsSync(tableDir)) continue
-      for (const file of readdirSync(tableDir)) {
-        if (!file.endsWith('.json')) continue
-        try {
-          rmSync(join(tableDir, file), { force: true })
-        } catch {
-          outcomes.push(false)
-        }
-      }
+function readLegacySingleFile(storageService, domainName) {
+  const path = legacyStoragesRoot(storageService)
+  if (typeof path !== 'string') return undefined
+  const file = join(path, `${domainName}.json`)
+  if (!existsSync(file)) return undefined
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    // 连 JSON 都不是:文件在但读不了,算损坏
+    return { broken: true }
+  }
+}
+
+async function readLegacySnapshot(facet, storageService) {
+  if (facet === undefined) return { state: 'none', detail: 'storage service has no kv facet' }
+  const parsed = readLegacySingleFile(storageService, DOMAIN_NAME)
+  if (parsed === undefined) return { state: 'none', detail: 'no legacy file' }
+  if (parsed.broken) return { state: 'blocked', detail: '旧库文件存在但无法解析(内容损坏)' }
+  // 本插件只写过 v1;认不出的版本不能当成全新安装,否则历史会被悄悄跳过
+  const version = parsed?.unit?.version
+  if (version !== undefined && version !== LEGACY_UNIT_VERSION) {
+    return { state: 'blocked', detail: `旧库版本 ${version} 无法识别,拒绝把可能存在的历史当成空库` }
+  }
+  // 读出来就按目标域分好组:写回时直接扫列表,不必再逐键判粒度
+  const main = []
+  const minute = []
+  for (const [key, row] of Object.entries(parsed?.tables?.[TABLE_BUCKETS] ?? {})) {
+    if (key.startsWith(MINUTE_KEY_PREFIX)) minute.push([encodePerRecordKey(key), row])
+    else main.push([encodePerRecordKey(key), row])
+  }
+  const sessions = Object.entries(parsed?.tables?.[TABLE_SESSIONS] ?? {}).map(([key, row]) => [encodePerRecordKey(key), row])
+  const global = parsed?.global ?? {}
+  return {
+    state: 'read',
+    buckets: { main, minute },
+    sessions,
+    global: {
+      backfilledSessions: Array.isArray(global.backfilledSessions) ? global.backfilledSessions : [],
+      liveFirstSeq: global.liveFirstSeq ?? {},
+      subagentIndexVersion: global.subagentIndexVersion ?? 0,
+      sessionIdFormatVersion: global.sessionIdFormatVersion ?? 0,
+    },
+  }
+}
+
+// 回扫游标:上一版把它单独放在 usage_stats_sessions 文件里。游标是唯一不幂等的数据,
+// 丢了只会重扫,但代价是整库重读,必须一并搬过来
+async function readCursorLegacySnapshot(facet, storageService) {
+  if (facet === undefined) return { state: 'unavailable' }
+  const parsed = readLegacySingleFile(storageService, CURSOR_DOMAIN_NAME)
+  if (parsed === undefined) return { state: 'none' }
+  if (parsed.broken) return { state: 'unreadable', detail: '游标文件无法解析' }
+  const global = parsed?.global ?? {}
+  if (!Array.isArray(global.backfilledSessions) || global.backfilledSessions.length === 0) return { state: 'none' }
+  return {
+    state: 'read',
+    backfilledSessions: global.backfilledSessions,
+    liveFirstSeq: global.liveFirstSeq ?? {},
+    subagentIndexVersion: global.subagentIndexVersion ?? 0,
+    sessionIdFormatVersion: global.sessionIdFormatVersion ?? 0,
+  }
+}
+
+// 分钟域快照:与主库同代的单文件(usage_stats_minute.json),M 行曾被写在那里
+async function readMinuteLegacySnapshot(facet, storageService) {
+  if (facet === undefined) return { state: 'unavailable', main: [], minute: [] }
+  const parsed = readLegacySingleFile(storageService, MINUTE_DOMAIN_NAME)
+  if (parsed === undefined) return { state: 'none', main: [], minute: [] }
+  if (parsed.broken) return { state: 'blocked', detail: '分钟库文件无法解析', main: [], minute: [] }
+  const rows = Object.entries(parsed?.tables?.[TABLE_BUCKETS] ?? {}).map(([key, row]) => [encodePerRecordKey(key), row])
+  return { state: 'read', main: [], minute: rows }
+}
+
+// 老库快照的总行数:迁移进度与结论都用它
+function countSnapshotRows(snapshot) {
+  return snapshot.buckets.main.length + snapshot.buckets.minute.length + snapshot.sessions.length
+}
+
+
+// 迁移成功后清空单文件老库:删掉行与游标、只留空骨架。
+// 不清会让下次启动再判「有老库」,把空游标盖掉真实游标
+function clearLegacySnapshot(storageService) {
+  const path = legacyStoragesRoot(storageService)
+  if (typeof path !== 'string') return true
+  let cleared = true
+  for (const name of [DOMAIN_NAME, MINUTE_DOMAIN_NAME, CURSOR_DOMAIN_NAME]) {
+    const file = join(path, `${name}.json`)
+    if (!existsSync(file)) continue
+    let parsed
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'))
+    } catch {
+      // 已损坏的文件不在这里处理:读不动就说明本轮迁移也没读过它
+      continue
+    }
+    const global = parsed?.global ?? {}
+    const emptied = {
+      ...parsed,
+      global: {
+        ...global,
+        backfilledSessions: [],
+        liveFirstSeq: {},
+      },
+      tables: Object.fromEntries(Object.keys(parsed?.tables ?? {}).map((table) => [table, {}])),
+    }
+    try {
+      writeFileSync(file, JSON.stringify(emptied))
+    } catch {
+      cleared = false
     }
   }
-  return outcomes.length === 0 ? [true] : outcomes
+  return cleared
 }
 
 export class UsageStore {
@@ -752,7 +567,7 @@ export class UsageStore {
     this.cursorDocument = this.storage.cursor
     this.backupDocument = this.storage.backup
     this.legacySnapshot = await readLegacySnapshot(resolveKvFacet(storage), storage)
-    const minuteLegacy = await readMinuteLegacySnapshot(resolveKvFacet(storage))
+    const minuteLegacy = await readMinuteLegacySnapshot(resolveKvFacet(storage), storage)
     // 主域没读到但分钟域有数据:只补行,不覆盖已经读到的 global
     // (游标在迁移后会被清成空列表,这里若整体重置会把空游标当成新游标)
     if (this.legacySnapshot.state !== 'read' && minuteLegacy.state === 'read') {
@@ -760,7 +575,7 @@ export class UsageStore {
     }
     if (this.legacySnapshot.state === 'read') this.legacySnapshot.minuteState = minuteLegacy.state
     // 行数据搬走后游标还单独住在旧域里:优先用游标域的,它才是最新的一份
-    const cursorLegacy = await readCursorLegacySnapshot(resolveKvFacet(storage))
+    const cursorLegacy = await readCursorLegacySnapshot(resolveKvFacet(storage), storage)
     if (cursorLegacy.state === 'read') {
       if (this.legacySnapshot.state !== 'read') {
         this.legacySnapshot = { state: 'read', buckets: { main: [], minute: [] }, sessions: [], global: {} }
@@ -833,7 +648,7 @@ export class UsageStore {
       await this.writeGlobal(cursor.backfilledSessions ?? [], cursor.liveFirstSeq ?? {}, cursor.subagentIndexVersion ?? 0, cursor.sessionIdFormatVersion ?? 0)
       // 先落盘再清旧域:中途失败下次启动重读旧域重来,行按键覆盖不重复计数
       await this.flushAll()
-      const cleared = await clearLegacySnapshot(resolveKvFacet(this.storageService), this.storageService)
+      const cleared = clearLegacySnapshot(this.storageService)
       this.legacyMigration = cleared
         ? { state: 'migrated', rows: total, minute: snapshot.minuteState }
         : { state: 'migrated-unswept', rows: total, minute: snapshot.minuteState, detail: 'legacy unit could not be cleared; it is re-read on next start' }
