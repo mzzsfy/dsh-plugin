@@ -13,9 +13,10 @@ export const DEFAULTS = Object.freeze({
   backoffMaxMs: 5 * 60_000,
   scanOnBoot: true,
   scanLimit: 8,
-  freshMs: 30 * 60_000,
+  /** 启动扫描只看最近一小时被写过的会话,有目标和普通会话同一口径。 */
+  freshMs: 60 * 60_000,
   resumeGoals: true,
-  resumePausedGoals: false,
+  resumePausedGoals: true,
   resumeSilentTurns: true,
   pauseWhenOffline: true,
   offlineCheckMs: 15_000,

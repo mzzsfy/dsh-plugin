@@ -675,9 +675,9 @@ export function createEngine({
    * blocked 回合的目标接回:目标仍归 driver 或人已暂停时不补消息,能接回就接回,
    * 接不回按普通中断补消息(冷却与异常都不能把会话留在无人驱动的状态)。
    */
-  function goalOwnsRecovery(view, respectPause = !config.resumePausedGoals) {
+  function goalOwnsRecovery(view) {
     return (view?.phase === 'active' && view.activation !== 'disarmed') ||
-      (respectPause && view?.phase === 'paused') ||
+      view?.phase === 'paused' ||
       (view?.phase === 'blocked' && view.blockedReason?.code !== REJECTED_BLOCK_CODE)
   }
 
@@ -700,11 +700,12 @@ export function createEngine({
     }
     // 目标已完结:没有驱动方,按普通回合处理
     if (view === undefined || view.phase === 'complete') return false
-    // driver 还在驱动,或人已暂停:补消息会抢方向
+    // driver 还在驱动:补消息会抢方向
     if (view.phase === 'active' && view.activation !== 'disarmed') {
       log(`${session.id}: 目标 active 且已武装,交回 driver`)
       return true
     }
+    // 暂停是打断后的默认落点,不是人工决定:接回目标驱动
     if (view.phase === 'paused' && !config.resumePausedGoals) {
       log(`${session.id}: 目标已暂停,不接管`)
       return true

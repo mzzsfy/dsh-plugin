@@ -25,7 +25,7 @@ export function rearmGoal(ctx, agent, config, observedView, tail = '') {
       goals.resume(agent, ref)
       return true
     }
-    // 暂停是人的决定,只有显式开启才接管
+    // 暂停多半是打断后的默认落点,不是人的决定;关掉开关才按人工处理
     if (view.phase === 'paused' && config.resumePausedGoals) {
       goals.resume(agent, ref)
       return true

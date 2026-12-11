@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 import { resolveConfig } from '../src/config.mjs'
 import { goalResumable, interruptedBoundary, rearmGoal } from '../src/goal.mjs'
-import { coldResumeReason, goalViewOf, scanStoredSessions } from '../src/scan.mjs'
+import { coldResumeReason, goalViewOf, scanStoredSessions, tailVerdict } from '../src/scan.mjs'
 
 const TURN = 7
 const event = (seq, type, data) => ({ seq, time: seq, type, data })
@@ -75,9 +75,10 @@ test('尾巴终态:报错、截断、宿主拒绝都算中断', () => {
   assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'interrupted' })), 'interrupted')
 })
 
-test('目标状态:完成与暂停不恢复,其余都要恢复', () => {
+test('目标状态:完成不恢复,暂停与其余状态都要恢复', () => {
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'complete' }, config), false)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, config), false)
+  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, config), true)
+  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, resolveConfig({ resumePausedGoals: false })), false)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'active' }, config), true)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'prompt-rejected' } }, config), true)
   assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), true)
@@ -99,11 +100,11 @@ test('冷扫:有目标、尾巴已结案但没人交接 → 交回目标驱动',
   assert.equal(coldResumeReason(events, 'skip:已结案', goalViewOf(events), config), 'resume:goal:handoff')
 })
 
-test('冷扫:目标已完成或已 pause → 不恢复', () => {
-  for (const phase of ['complete', 'paused']) {
-    const events = [turnStart(1, TURN), goalChange(2, phase), completed(3)]
-    assert.equal(coldResumeReason(events, 'skip:已结案', goalViewOf(events), config), undefined, phase)
-  }
+test('冷扫:目标已完成不恢复,已 pause 仍接回', () => {
+  const completedGoal = [turnStart(1, TURN), goalChange(2, 'complete'), completed(3)]
+  assert.equal(coldResumeReason(completedGoal, 'skip:已结案', goalViewOf(completedGoal), config), undefined)
+  const pausedGoal = [turnStart(1, TURN), goalChange(2, 'paused'), completed(3)]
+  assert.equal(coldResumeReason(pausedGoal, 'skip:已结案', goalViewOf(pausedGoal), config), 'resume:goal:handoff')
 })
 
 test('冷扫:没有目标的会话仍按尾态口径', () => {
@@ -149,4 +150,69 @@ test('冷扫:有目标且尾巴被中断 → 先补消息,再交回 driver', asy
   })
   assert.deepEqual(order, ['send:s1', 'resume:s1:5'], '消息先落队列,再武装目标')
   assert.equal(h.sent.length, 1)
+})
+
+/** 带目标、尾巴是一轮结束的会话:窗口内只要没被人手动打断,目标都该接回。 */
+const goalTails = {
+  结案: [turnStart(1, TURN), goalChange(2, 'active'), completed(3, '做完一半')],
+  有可见回答: [turnStart(1, TURN), goalChange(2, 'active'), completed(3, '正在处理,先说明进度')],
+  无可见输出: [
+    turnStart(1, TURN), goalChange(2, 'active'), event(3, 'assistant/message', {
+      turn: TURN, step: 1, message: { role: 'assistant', content: [{ type: 'reasoning', text: '还在想' }] }, stream: [],
+    }),
+    turnEnd(4, TURN, { kind: 'completed' }, ''),
+  ],
+  永久错误: [
+    turnStart(1, TURN), goalChange(2, 'active'),
+    turnEnd(3, TURN, { kind: 'error', error: { message: 'quota exhausted', code: 'QUOTA' } }),
+  ],
+}
+
+/** 目标服务:一个可重新武装的 active 目标。 */
+const activeGoal = {
+  get: () => ({ id: 'g1', revision: 5, phase: 'active', activation: 'disarmed' }),
+  resume: () => true,
+}
+
+for (const [label, events] of Object.entries(goalTails)) {
+  test(`冷扫:目标会话窗口内(${label})仍要接回`, async () => {
+    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals: activeGoal })
+    const config = resolveConfig({ classify: true })
+    // 静默接近一小时:仍在启动扫描的同一时间窗口内
+    const now = () => events.at(-1).time + config.freshMs - 60_000
+    await scanStoredSessions({
+      ctx: h.ctx, config, createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now, scanDirectory: () => undefined, teams: ['s1'],
+    })
+    assert.equal(h.sent.length, 1, `${label}:窗口内目标要补消息`)
+  })
+}
+
+test('冷扫:目标会话静默超过一小时 → 不恢复', () => {
+  const events = goalTails.结案
+  const config = resolveConfig()
+  const nowTime = events.at(-1).time + config.freshMs + 1
+  const verdict = tailVerdict(events, nowTime, config)
+  assert.equal(verdict, 'skip:超出时间窗口')
+  // 超窗口优先:目标还静默着就不接
+  assert.equal(coldResumeReason(events, verdict, goalViewOf(events), config), undefined)
+  assert.equal(resolveConfig().freshMs, 60 * 60_000)
+})
+
+test('冷扫:目标会话被人手动打断 → 窗口内也不恢复', async () => {
+  const events = [turnStart(1, TURN), goalChange(2, 'active'), turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'user' } })]
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals: activeGoal })
+  const config = resolveConfig()
+  await scanStoredSessions({
+    ctx: h.ctx, config, createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => events.at(-1).time + 60_000, scanDirectory: () => undefined, teams: ['s1'],
+  })
+  assert.equal(h.sent.length, 0)
+})
+
+test('冷扫:窗口的边界是有没有动静,不是有没有目标', () => {
+  const events = [turnStart(1, TURN), completed(3, '做完一半')]
+  const inside = events.at(-1).time + 50 * 60_000
+  assert.notEqual(tailVerdict(events, inside, config), 'skip:超出时间窗口', '一小时内动过就算新鲜')
+  assert.equal(tailVerdict(events, inside + 15 * 60_000, config), 'skip:超出时间窗口')
 })
