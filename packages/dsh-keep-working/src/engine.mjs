@@ -693,7 +693,7 @@ export function createEngine({
     } catch {
       return undefined
     }
-    if (view === undefined || view.phase === 'paused') return undefined
+    if (view === undefined) return undefined
     // 已武装交给 driver,别和它抢;driver 随后报的错误由它自己处理后仍是 disarmed 再回来
     if (goalDrivable(view)) return undefined
     if (beyondProbe) return { agent, view }
