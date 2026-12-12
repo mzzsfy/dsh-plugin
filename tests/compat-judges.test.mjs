@@ -42,6 +42,13 @@ test('activation判定_折叠变异锁', t => {
   assert.equal(judgeActivationSnapshot({ liveAll: true }), false, 'findingsCount 缺失折叠为 0 即假绿(M3)')
   assert.equal(judgeActivationSnapshot(null), false)
   assert.equal(judgeActivationSnapshot(undefined), false)
+  // findings 面不可得(= 该源不产出 findings):只判 liveAll,但 liveAll 仍须为真
+  assert.equal(judgeActivationSnapshot({ liveAll: true, findingsAvailable: false, findingsCount: -1 }), true)
+  assert.equal(judgeActivationSnapshot({ liveAll: false, findingsAvailable: false, findingsCount: -1 }), false)
+  // findingsAvailable=true 必须回到 findingsCount===0 硬门槛,-1 不得因"声明可用"而放行
+  assert.equal(judgeActivationSnapshot({ liveAll: true, findingsAvailable: true, findingsCount: -1 }), false)
+  assert.equal(judgeActivationSnapshot({ liveAll: true, findingsAvailable: true, findingsCount: 2 }), false)
+  assert.equal(judgeActivationSnapshot({ liveAll: true, findingsAvailable: null, findingsCount: -1 }), false, 'null 不等于 false,不得当降级放行')
 })
 
 test('上游留档判定_ambient放松变异锁', t => {
@@ -131,5 +138,8 @@ test('终局判定_crashOnly与full合取', t => {
     assert.equal(judgeFinal({ ...full, [key]: bad }), false, `full 口径 ${key} 劣化必须 FAIL(M1 汇总恒真锁)`)
   }
   assert.equal(judgeFinal({ ...full, crashOnly: true, llm: null, activation: null }), true, '基线口径只判不崩溃三联')
+  // findings 不可得(full 走宿主清单源):liveAll 为真即过,降级本身不阻断
+  assert.equal(judgeFinal({ ...full, activation: { liveAll: true, findingsAvailable: false, findingsCount: -1, source: 'plugin-inventory' } }), true)
+  assert.equal(judgeFinal({ ...full, activation: { liveAll: false, findingsAvailable: false, findingsCount: -1, source: 'plugin-inventory' } }), false)
   assert.equal(judgeFinal({ ...full, crashOnly: true, browserOk: false }), false)
 })
