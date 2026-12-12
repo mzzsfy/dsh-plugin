@@ -16,6 +16,15 @@ node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test
 
 传一个或多个 `packages/` 下的目录名，用空格分隔。重复目录只处理一次。若两个选中目录的 `package.json` 声明相同的 npm `name`，整批拒绝发布。`all` 表示全仓，不能与包名混用。脚本只按选中范围内 manifest 的 `dependencies` 排序，库先于消费方，范围外的依赖不会自动加入。
 
+### 确定发版范围：只认线上版本,不认 tag 与记忆
+
+**判断一个包要不要发,唯一可靠的依据是"本地 manifest 版本 与 registry 线上最新版本"的实测比对。tag 和记忆都不能用来定范围。**
+
+- **禁止把 tag 当事实源推论"已发布"。** tag 是本地记录,不是 registry 状态。上传失败、认证中断、写 tag 失败都会留下"tag 打过了但线上没有"的状态;反过来开发过程中顺手改高的 manifest 版本又会让"tag 之后无改动"看起来像没事。两种情况 tag 都和真相不符。
+- **禁止凭记忆或对话上下文判断。** 之前认定某包"刚发过""没改过"而跳过,已经反复漏包(settings-nav-icons 0.6.3、turn-notify 0.17.0 与 0.18.1、usage-dash 0.19.2→0.20.0 攒了 18 个提交才被发现)。记忆会过期,压缩后的上下文尤其不可信。
+- **实测口径**:逐个包查 `npm view @mzzsfy/<包> version --registry https://registry.npmjs.org`(未发布则无输出),与本包 `package.json` 的 `version` 比。**本地 > 线上 = 有未发的提交**,无论 tag 是否指向当前 HEAD、无论工作区是否干净。本地 = 线上时才有资格讨论"tag 之后有没有新提交"。
+- **范围核对要全量。** 用户说"检查一下"时,对 `packages/*/package.json` 全部执行上面的比对,不做任何预筛;发现本地高于线上就列入待发,并逐包看 tag 之后的提交确定升位档次。
+
 ### 确定各包版本
 
 | 本地版本与线上版本 | 准备动作 |

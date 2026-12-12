@@ -55,6 +55,7 @@
 AI 会话发版一律在 `terminal` 直接运行 `node scripts/publish.mjs <包名...|all> [--bump patch|minor|major]`。**禁止任何登录态预检**，包括 `npm whoami`、凭据探测或比对、事先执行 `npm view`。本地 registry 指向镜像也不构成预检或改 registry 的理由。
 
 - 用空格分隔一个或多个 `packages/` 目录名，重复只处理一次，仅在选中范围内依赖优先。`all` 单独使用。每个指定的待发包须通过有效的 `npm test`，只有 `all` 先跑全仓聚合门。显式 `--bump` 对范围内本地等于线上的包统一强制升位，即使 tag 后没有改动。各包升位不同时，先分别提交目标版本，再不带 `--bump` 一起发布。
+- **选范围只认线上版本，不认 tag 与记忆。** 逐包用 `npm view @mzzsfy/<包> version --registry https://registry.npmjs.org` 与本包 manifest 比对：本地高于线上即有未发提交，必须列入待发，无论 tag 是否在 HEAD、工作区是否干净。tag 只是本地记录，上传失败、认证中断、写 tag 失败都会让"tag 存在"与"线上存在"脱节；凭记忆认定"刚发过"已多次漏包。用户要求检查时对全部 `packages/*/package.json` 执行比对，不做预筛。
 - 先为整批完成版本查询、测试、按需升位与提交、打包和留证。准备失败时本次零上传，但可能已有本地版本提交，修复后须逐包核对哪些仍需升位。整批准备通过后，按依赖序连续交互式上传各包已留证的 `.tgz`。每包成功立即将本地 tag 打在该包打包时记录的 commit 上，整批上传结束后才回读 registry。
 - 按 npm 提示由人在浏览器完成认证。同一 IP、同一凭据下，网页选择五分钟内记住操作能否复用由 npm 决定，不承诺一次认证可发固定数量的包。
 - 上传失败、认证中断或写 tag 失败时，立即停止后续上传，已上传的包不回滚。已知上传成功或线上已有同版本，但缺本地 tag 时，等该版本在线可读后，按 `release.json` 核对 registry tarball 的 SHA-512，确认输出中指定的打包 commit 后恢复 tag。本地已有待发版本 tag、registry 仍显示旧版本或 404 时停止，等该版本在线可见。整批已准备后按**原范围去掉 `--bump`** 重跑，避免已上传的包再次升版。详见[发布规约](DEVELOPMENT/structure-and-release.md)。
