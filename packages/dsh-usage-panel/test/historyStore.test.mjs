@@ -158,14 +158,13 @@ test('场景: 键后缀无对应档位(残缺键/未知档)按损坏处理', asy
   }
 })
 
-test('场景: 各档位合法声明正常加载(5h=10m,7d/month/balance=1h)', async () => {
+test('场景: 各档位合法声明正常加载(5h=10m,7d/balance=1h)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
   const file = join(dir, 'history.json')
   const body = JSON.stringify({
     sequences: {
       'acct-1:5h': { granularity: '10m', points: [{ t: 1, v: 2 }] },
       'acct-1:7d': { granularity: '1h', points: [] },
-      'acct-1:month': { granularity: '1h', points: [] },
       'acct-1:balance': { granularity: '1h', points: [] },
     },
   })
@@ -175,7 +174,7 @@ test('场景: 各档位合法声明正常加载(5h=10m,7d/month/balance=1h)', as
     await store.ensure()
     assert.equal(store.broken, false)
     assert.deepEqual(Object.keys(store.sequences).sort(),
-      ['acct-1:5h', 'acct-1:7d', 'acct-1:balance', 'acct-1:month'])
+      ['acct-1:5h', 'acct-1:7d', 'acct-1:balance'])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

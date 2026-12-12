@@ -28,8 +28,12 @@ test('场景1 DeepSeek 余额:双币种 balance_infos 解析', () => {
   const reading = parseDeepSeek(body)
   assert.equal(reading.kind, 'balance')
   assert.equal(reading.entries.length, 2)
-  assert.deepEqual(reading.entries[0], { currency: 'CNY', total: 110, granted: 2, toppedUp: 108, isAvailable: true })
-  assert.deepEqual(reading.entries[1], { currency: 'USD', total: 15.3, granted: 0, toppedUp: 15.3, isAvailable: true })
+  assert.deepEqual(reading.entries[0], {
+    currency: 'CNY', total: 110, used: null, remaining: 110, granted: 2, toppedUp: 108, isAvailable: true,
+  })
+  assert.deepEqual(reading.entries[1], {
+    currency: 'USD', total: 15.3, used: null, remaining: 15.3, granted: 0, toppedUp: 15.3, isAvailable: true,
+  })
 })
 
 test('场景1b DeepSeek 余额:is_available=false 透传,缺省赠送/充值字段为 null', () => {

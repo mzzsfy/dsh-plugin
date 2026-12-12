@@ -1,11 +1,10 @@
-// 历史快照纯逻辑层:序列键映射 / 档位对齐去重 / 时间修剪 / 硬上限 / 月窗口聚合。
+// 历史快照纯逻辑层:序列键映射 / 档位对齐去重 / 时间修剪 / 硬上限。
 // 数据结构与落盘 history.json 一致:{ [账号id:序列键]: { granularity, points: [{t, v}] } }。
 
 // 窗口 label <-> 序列键后缀 <-> 采样档位,设计文档映射表。
 export const SEQUENCE_TIERS = {
   '5h': '10m',
   '7d': '1h',
-  month: '1h',
   balance: '1h',
 }
 
@@ -27,7 +26,7 @@ export const HARD_POINT_CAP = {
   '1h': 2 * RETENTION_POINTS['1h'],
 }
 
-const LABEL_TO_SUFFIX = { '5小时': '5h', '7天': '7d', 月: 'month' }
+const LABEL_TO_SUFFIX = { '5小时': '5h', '7天': '7d' }
 
 export function labelToSuffix(label) {
   return Object.prototype.hasOwnProperty.call(LABEL_TO_SUFFIX, label) ? LABEL_TO_SUFFIX[label] : null
@@ -112,16 +111,4 @@ export function readingToSnapshots(reading) {
     return Number.isFinite(value) ? [{ suffix: 'balance', value, tier: SEQUENCE_TIERS.balance }] : []
   }
   return []
-}
-
-// 月窗口聚合:从账号余额序列取当月日历月的点重建月序列(v2 新增序列,host 按快照产出)。
-// 月界取宿主本地时区月初零点。
-export function buildMonthSequence(store, accountId, now) {
-  const balance = store[accountId + ':balance']
-  if (!balance) return
-  const nowDate = new Date(now)
-  const monthStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime()
-  const points = balance.points
-    .filter((point) => point.t >= monthStart && point.t < now)
-  store[accountId + ':month'] = { granularity: SEQUENCE_TIERS.month, points: points.map((p) => ({ ...p })) }
 }
