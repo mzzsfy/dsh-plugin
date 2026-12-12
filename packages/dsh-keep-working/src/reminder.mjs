@@ -95,6 +95,8 @@ export function attachReminder({ ctx, createUserMessage, readConfig }) {
           if (decision?.kind === 'reject') return decision
           const config = readConfig()
           if (config.enforceClosure !== true || config.paused === true) return decision
+          // 运行中注入默认关闭:每个观测点先看这道闸门
+          if (config.closureReminder !== true) return decision
           const threshold = config.closureReminderTokens
           if (!(threshold > 0)) return decision
           if (isDerivedSessionHeader(agent.session?.header)) return decision

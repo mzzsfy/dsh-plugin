@@ -29,6 +29,8 @@ export const DEFAULTS = Object.freeze({
   continueTextSilent: '继续。上一轮没有可见输出,直接说明结果或继续执行。',
   continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
   restartText: '继续,dsh已重启',
+  /** 运行中注入提示词:默认关闭,长回合不打断模型自己的节奏。 */
+  closureReminder: false,
   closureReminderTokens: 30_000,
   /** 起注水位:表面计量到此值后才开始累计增量,之前一律不注入。 */
   closureReminderFloorTokens: 60_000,
@@ -100,6 +102,7 @@ export function resolveConfig(input = {}, overrides = undefined) {
     continueTextSilent: textOr(value.continueTextSilent, DEFAULTS.continueTextSilent),
     continueTextInterrupted: textOr(value.continueTextInterrupted, DEFAULTS.continueTextInterrupted),
     restartText: textOr(value.restartText, DEFAULTS.restartText),
+    closureReminder: booleanOr(value.closureReminder, DEFAULTS.closureReminder),
     closureReminderTokens: clamp(numberOr(value.closureReminderTokens, DEFAULTS.closureReminderTokens), 0, MAX_REMINDER_TOKENS),
     closureReminderFloorTokens: clamp(
       numberOr(value.closureReminderFloorTokens, DEFAULTS.closureReminderFloorTokens),

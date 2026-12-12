@@ -350,6 +350,13 @@ window.__ModuleLoader__.load({
             (next) => patch('enforceClosure', next),
           ),
           switchRow(
+            'closureReminder',
+            '运行中注入提示词',
+            '长回合里按 token 增量把结案规则重新投放到模型眼前。关闭后只在系统提示词里下发一次，中途不打断。',
+            config.closureReminder === true,
+            (next) => patch('closureReminder', next),
+          ),
+          switchRow(
             'scanOnBoot',
             '重启后接着跑',
             '宿主启动时扫描上次没结案的会话',
