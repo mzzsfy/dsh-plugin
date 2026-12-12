@@ -2,7 +2,9 @@
 // 宿主安装 → 隔离 profile → 杀旧进程 → boot(等就绪 + 取 token)→ HTTP 冒烟 →
 // activation live + diagnostics findings 0 → 浏览器渲染探针 → 进程收尾。
 // 判定门槛两档:缺省 = 完全适配(正常访问 + activation live + diagnostics findings 0 +
-// 页面渲染工作区文案且无 Failed to load plugins + LLM 链路 + 无行级加载失败);
+// 页面渲染工作区文案且无 Failed to load plugins + LLM 链路 + 无行级加载失败)。
+// findings 只存在于 dsh-market 面:该面缺席时改读宿主 Loader 清单,checks.activation
+// 记 findingsAvailable=false 且只判 liveAll(降级痕迹留档,不折叠成"零发现")。
 // --crash-only = 不崩溃(正常访问 + 页面渲染且无 Failed to load plugins +
 // 无行级加载失败,跳过模拟器/activation/LLM——窗口基线槽口径)。
 // 用法:node scripts/compat/run.mjs --version <v> [--port N] [--host-dir PATH] [--work-root PATH]
@@ -22,7 +24,8 @@ import { dismissOnboardingEval, verifyTypedEval, newSessionEval, ONBOARDING_CLEA
 import { judgeUpstreamSeen, judgeRoundtrip, judgeImportFailures, judgeFinal } from './compat-judges.mjs'
 import { probeHostGate } from './gate-probe.mjs'
 import { PLATFORM_GATED_BUNDLES, COMPAT_CHAT_MESSAGE, COMPAT_ANTHROPIC_MESSAGE } from './compat-criteria.mjs'
-import { mintSessionCookie, probeActivation } from './activation-probe.mjs'
+import { mintSessionCookie } from './activation-probe.mjs'
+import { readActivation } from './activation-source.mjs'
 import { catalogProbeEval, resolveCatalog } from './catalog-probe.mjs'
 
 const BOOT_TIMEOUT_MS = 150 * 1000
@@ -719,7 +722,8 @@ async function main() {
     checks.page = pageRes !== null && (pageRes.status === 200 || (pageRes.status >= 300 && pageRes.status < 400))
 
     // activation 与 gate 共用同一会话 cookie:token URL 只负责铸 cookie,宿主
-    // 0.2.3-alpha.2 起 /dsh-market/installed 不再接受 token 查询参数
+    // 0.2.3-alpha.2 起 /dsh-market/installed 不再接受 token 查询参数。
+    // 源按优先级降级(dshmarket → 宿主 Loader 清单),实际使用的源记在 source
     let sessionCookie = ''
     if (!args.crashOnly) {
       sessionCookie = await mintSessionCookie(base, token)
@@ -728,9 +732,23 @@ async function main() {
       const expectedLive = process.platform === 'win32'
         ? profile.bundleNames
         : profile.bundleNames.filter((name) => !PLATFORM_GATED_BUNDLES.includes(name))
-      checks.activation = await probeActivation({ base, token, cookie: sessionCookie, bundleNames: expectedLive, workDir })
-      const evidence = checks.activation.bodySample === '' ? '' : ` 响应体前 ${checks.activation.bodySample.length} 字: ${checks.activation.bodySample.replace(/\s+/g, ' ')}`
-      log(`[${args.version}] activation live=${checks.activation.liveAll} findings=${checks.activation.findingsCount} auth=${checks.activation.auth} status=${checks.activation.status}${evidence}`)
+      checks.activation = await readActivation({
+        base,
+        token,
+        cookie: sessionCookie,
+        bundleNames: expectedLive,
+        workDir,
+      })
+      const evidence = checks.activation.bodySample ? ` 响应体前 ${checks.activation.bodySample.length} 字: ${checks.activation.bodySample.replace(/\s+/g, ' ')}` : ''
+      const failedEntries = (checks.activation.failedEntries ?? []).map((entry) => entry.moduleName).join(',')
+      // findings 面不可得时单列一行,让"这一维是空白而不是通过"在日志里可见
+      const findingsText = checks.activation.findingsAvailable === false
+        ? `findings=不可得(该源无 findings 面,只判 liveAll)`
+        : `findings=${checks.activation.findingsCount}`
+      log(`[${args.version}] activation live=${checks.activation.liveAll} ${findingsText} source=${checks.activation.source ?? '(无)'} status=${checks.activation.status ?? '-'}${failedEntries === '' ? '' : ` failedEntries=${failedEntries}`}${evidence}`)
+      for (const attempt of checks.activation.attempts ?? []) {
+        log(`[${args.version}]   activation 源 ${attempt.source} ${attempt.ok ? 'OK' : 'SKIP'} ${attempt.reason ?? ''} status=${attempt.status ?? '-'}`.replace(/\s+/g, ' '))
+      }
     }
     checks.browser = await runBrowserProbe(
       fileURLToPath(new URL('./browser-probe.mjs', import.meta.url)),
