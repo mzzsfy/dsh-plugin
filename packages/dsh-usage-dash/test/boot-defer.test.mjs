@@ -4,7 +4,12 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { UsageCollector, scheduleAfterReady } from '../src/collector.js'
+import { UsageCollector, scheduleAfterReady as scheduleAfterReadyReal } from '../src/collector.js'
+import { waitForIdle } from '../src/collector.js'
+
+// 排期用例只验证「就绪前不起、就绪后起一次」;空闲探测单独有waitForIdle 的用例,
+// 这里给个立即完成的替身,让这些用例在毫秒级跑完
+const scheduleAfterReady = (ctx, run) => scheduleAfterReadyReal(ctx, run, () => Promise.resolve())
 
 // 被测横幅走 console.log:用例内静音,免测试输出被启动日志淹没
 const originalLog = console.log
@@ -205,6 +210,24 @@ test('backfill:每个会话结束后让出一次事件循环', async () => {
   assert.equal(store.state.seen.size, 5)
 })
 
+test('backfill:无用量样本的会话也写会话索引行,不能被整轮漏掉', async () => {
+  // Given 只有工具事件、没产出任何 token 样本的会话 When 回扫 Then 索引里仍有这些会话。
+  // 只按 sample 写索引会让「会话数量」系统性偏少——本机实测 6481 个已扫会话只落了 2027 行
+  const store = fakeStore()
+  const collector = new UsageCollector({ sessions: { list: () => [] } }, store)
+  const reader = {
+    async list() {
+      return [{ id: 'no-token', derived: true }]
+    },
+    async readLog() {
+      return { inheritedEventCount: 0, events: [{ time: Date.UTC(2026, 11, 10, 9), type: 'tool/call' }], derived: true }
+    },
+  }
+  await collector.backfill(reader, { list: () => [] })
+  const subagentRows = store.state.index.filter(([id, , column]) => id === 'no-token' && column === 'subagent')
+  assert.equal(subagentRows.length, 1, '无样本的子会话仍要落一条 subagent 索引行')
+})
+
 test('indexSessions:每个会话结束后让出一次事件循环', async () => {
   const store = fakeStore()
   const collector = new UsageCollector({ sessions: { list: () => [] } }, store)
@@ -311,4 +334,21 @@ test('scheduleAfterReady:注册抛错时退化为宏任务且只跑一次', asyn
   await boot.promise
   await tick()
   assert.equal(runs, 1)
+})
+
+test('waitForIdle:循环被同步大块占住时一直不放行,空下来才放行', async () => {
+  // Given 一段持续占用主线程的同步活(等价宿主解压) When 等空闲 Then 期间不放行
+  let released = false
+  const waiter = waitForIdle().then(() => { released = true })
+  const busyUntil = Date.now() + 900
+  const block = () => {
+    const spin = Date.now() + 300
+    while (Date.now() < spin) { /* 同步占满,定时器会被推迟 */ }
+    if (Date.now() < busyUntil) setImmediate(block)
+  }
+  block()
+  await tick()
+  assert.equal(released, false, '忙碌期不得放行')
+  await waiter
+  assert.equal(released, true, '循环空下来后放行')
 })

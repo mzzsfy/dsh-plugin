@@ -12,8 +12,9 @@ import { finnhub } from './providers/finnhub.mjs'
 import { binance } from './providers/binance.mjs'
 import { lbank } from './providers/lbank.mjs'
 import { openState, digest } from './state.mjs'
-import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, tickPeriodMs } from './schemas.mjs'
+import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, FLOW_ROUTE_MIGRATION, FLOW_MARKET_LIST, tickPeriodMs } from './schemas.mjs'
 import { createWatchlistService } from './service.mjs'
+import { mergePortfolio, exportPortfolio } from './portfolio.mjs'
 import { createBudget } from './budget.mjs'
 import { createUsSymbols } from './us-symbols.mjs'
 import { createExecutor, routeTimeoutMs, requestBudgetMs, groupGapMs, UPSTREAM_TIMEOUT_MS, EXECUTOR_CONCURRENCY } from './executor.mjs'
@@ -116,7 +117,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       const undici = await import('undici')
       if (typeof undici.fetch === 'function') { proxyFactory = url => new undici.ProxyAgent(url); proxyFetch = (...args) => undici.fetch(...args) }
     } catch {}
-    executor = createExecutor({ registry, budget, env, resolveCredential, fetch, proxyFetch, now, timers, usSymbols, proxyFactory, tickPeriodMs: () => tickPeriodMs(state.get().preferences) })
+    executor = createExecutor({ registry, budget, env, resolveCredential, fetch, proxyFetch, now, timers, usSymbols, proxyFactory, tickPeriodMs: () => tickPeriodMs(state.get().preferences), recordLog: () => state.get().preferences.requestLog === true, requestLogs: state.requestLogs, saveRequestLog: state.saveRequestLog })
     getControl = state.get
     // 路由状态跟随已落盘的配置版本，在第一次读取新配置前切代。
     let routerRevision = getControl().routingRevision
@@ -163,6 +164,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 存量配置升级: 分时能力独立后没有 trend 路由的库在打开时补齐。
     // 补齐失败不该让整个面板躺下(面板可用性高于分时), 记下原因继续, 与目录预热同构
     try { await ensureTrendRoutes() } catch (e) { ensureError = { message: `分时来源补齐失败：${e.message}`, at: now() } }
+    try { await ensureFlowRoutes() } catch (e) { ensureError = { message: `板块来源补齐失败：${e.message}`, at: now() } }
     await refreshCredentialPresence(false)
     // 自选行情只需要对应市场的日历；证券目录由明确的浏览或手动请求触发。
     ensureCaches = () => {
@@ -273,7 +275,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
             assertSourceReady(probe.capability, probe.instance.id, routingRevision)
           }
           beforeDispatch()
-          const result = await executor.run(probe.instance, probe.capability, { market: probe.market, instrument: probe.route.instrument }, { probe: true, foregroundProbe: true, signal: limiter.signal, beforeDispatch })
+          const result = await executor.run(probe.instance, probe.capability, { market: probe.market }, { probe: true, foregroundProbe: true, signal: limiter.signal, beforeDispatch })
           // 探针必须由同名能力的端点产出: 适配器拿别的能力冒充(漏实现分支)时不能当就绪, 且要说清是谁被验了
           const ready = result?.status === 'ready' && result.capability === probe.capability
           results[index] = { key: probe.key, providerInstanceId: probe.instance.id, capability: probe.capability, market: probe.market, status: ready ? 'ready' : 'unavailable', ms: now() - startedAt, ...(ready ? {} : { error: { code: 'PROBE_MISMATCH', message: `探针校验的是${result?.capability ?? '未知'}能力` } }) }
@@ -411,6 +413,15 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       throw e
     }
   }
+  // 快讯是全局能力: 路由的市场字段只是占位, 选择时按配置里唯一那条 info 路由自己的市场取,
+  // 否则用户把它配到别的市场上就会被"沪深没配"误判成未配置
+  function infoRoute() {
+    const control = state.get(), route = control.routes.find(r => r.capability === 'info')
+    if (!route) fail('NO_ROUTE', '未配置快讯来源：请在设置的能力路由里为快讯指定来源', 422)
+    const instance = control.providers.find(p => p.id === route.primaryInstanceId)
+    if (!instance || instance.enabled === false) fail('NO_ROUTE', '快讯来源已禁用：请在设置里启用或改指其他来源', 422)
+    return { route, instance }
+  }
   // 分时拆成独立能力之前的存量配置没有 trend 路由: 打开时按适配器能力声明补齐, 优先沿用该市场 K 线的来源。
   // 不能假设某个具体来源: 谁声明了 trend 且覆盖该市场, 谁才有资格承接下来。
   async function ensureTrendRoutes() {
@@ -430,7 +441,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
         const kline = control.routes.find(r => r.market === market && r.capability === 'kline')
         const order = [kline?.primaryInstanceId, ...control.providers.map(p => p.id)].filter(Boolean)
         const target = order.map(id => control.providers.find(p => p.id === id)).find(instance => instance?.enabled !== false && capable(instance, market))
-        if (target) missing.push({ id: `${market.toLowerCase()}-trend`, capability: 'trend', market, instrument: MARKET_META[market].instrument, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+        if (target) missing.push({ id: `${market.toLowerCase()}-trend`, capability: 'trend', market, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
         continue
       }
       // 主源不该是唯一来源: 分时只有一个来源时, 它一断就整块空白。把其它声明分时的实例登记为网络失败后的备源
@@ -447,6 +458,27 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       return spare ? { ...route, fallbackInstanceIds: [...route.fallbackInstanceIds, spare.fallback], failoverMode: 'network' } : route
     }
     await state.mutate({ operationId: randomUUID(), expectedRevision: control.revision, action: 'trend-routes', payload: { added: missing.map(r => r.id), spared: spares.map(s => s.id) } }, current => ({ ...current, routeMigration: TREND_ROUTE_MIGRATION, routes: [...current.routes.map(patch), ...missing], routingRevision: missing.length || spares.length ? current.routingRevision + 1 : current.routingRevision }))
+  }
+
+  // 板块云图上线前的存量配置没有 flow 路由: 新能力只出现在 defaultConfig 里, 已固化的用户配置
+  // 永远补不上, 云图点开就是一片空白。按适配器的能力声明补齐, 与分时那次迁移同一套做法
+  async function ensureFlowRoutes() {
+    const control = state.get()
+    if (control.routeMigration >= FLOW_ROUTE_MIGRATION) return
+    const declared = registry.descriptors()
+    const capable = (instance, market) => {
+      const descriptor = declared.find(d => d.adapterId === instance.adapterId)
+      return supportsTarget(descriptor, 'flow', market)
+    }
+    const missing = []
+    for (const market of FLOW_MARKET_LIST) {
+      if (control.routes.some(r => r.market === market && r.capability === 'flow')) continue
+      const target = control.providers.map(p => p).find(instance => instance.enabled !== false && capable(instance, market))
+      if (target) missing.push({ id: `${market.toLowerCase()}-flow`, capability: 'flow', market, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+    }
+    // 一条也补不出来说明只是暂时没有板块源: 不烧迁移标记, 之后装上能声明 flow 的源还能自动补
+    if (!missing.length) return
+    await state.mutate({ operationId: randomUUID(), expectedRevision: control.revision, action: 'flow-routes', payload: { added: missing.map(r => r.id) } }, current => ({ ...current, routeMigration: FLOW_ROUTE_MIGRATION, routes: [...current.routes, ...missing], routingRevision: current.routingRevision + 1 }))
   }
 
   // 分时离线兜底: 只续在当日真实分时后面。
@@ -589,6 +621,34 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       generation.assertCurrent()
       return response(result, generation.epoch)
     },
+    // 7×24 快讯: 不绑证券也不绑市场, 走 info 路由那一个来源。
+    // 与 K 线同规走执行器(预算/冷却/超时都在里面), 但不参与任何行情降级判断
+    // 板块云图: 只有建了 flow 路由的市场才有来源; 没路由说明这个市场根本没有板块数据,
+    // 要明确告诉调用方, 不能回空表让它画一张看起来"市场全平"的空图
+    async flow(input = {}, signal) {
+      assertLive()
+      const market = input.market
+      const { routingRevision } = state.get()
+      const route = state.get().routes.find(r => r.capability === 'flow' && r.market === market)
+      if (!route) fail('NO_ROUTE', `${market} 暂无板块数据来源`, 422)
+      const { instance } = selectRoute('flow', market)
+      const result = await executor.run(instance, 'flow', { market, routingRevision }, { signal, deadline: deadlineOf(), beforeDispatch: () => {
+        if (routingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '板块来源已变化，请重新刷新', 409)
+        assertSourceReady('flow', instance.id, routingRevision)
+      } })
+      return { ...result, market, source: result.providerInstanceId, routingRevision, routeId: route.id }
+    },
+    async info(input = {}, signal) {
+      assertLive()
+      const { route, instance } = infoRoute()
+      const { routingRevision } = state.get()
+      const since = Number.isFinite(input.since) ? Number(input.since) : null
+      const result = await executor.run(instance, 'info', { since }, { signal, deadline: deadlineOf(), beforeDispatch: () => {
+        if (routingRevision !== state.get().routingRevision) fail('ROUTE_CONFLICT', '快讯来源已变化，请重新刷新', 409)
+        assertSourceReady('info', instance.id, routingRevision)
+      } })
+      return { ...result, source: result.providerInstanceId, routingRevision, routeId: route.id }
+    },
     async browse(input, signal) {
       assertLive()
       if (!MARKET_META[input.market]) fail('INVALID_REQUEST', '市场参数无效')
@@ -629,6 +689,27 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       assertLive()
       if (input.expectedServerEpoch !== undefined && input.expectedServerEpoch !== serverEpoch) fail('REVISION_CONFLICT', '服务已重启，请核对凭据状态', 409)
       return state.accept({ operationId: input.operationId ?? randomUUID(), action: 'credential', payload: { ref: input.ref, value: input.value, expectedRoutingRevision: input.expectedRoutingRevision } }, () => writeCredential(input))
+    },
+    // 组合导出: 只读快照, 不占写队列; 凭据与数据源配置不在控制记录里, 天然不会泄漏
+    exportPortfolio() {
+      assertLive()
+      return exportPortfolio(state.get())
+    },
+    // 组合导入: 文件解析与合并由 portfolio.mjs 的纯函数完成, 这里只负责把它交给同一条写队列落库
+    async mergePortfolio(file) {
+      assertLive()
+      const operation = { operationId: randomUUID(), expectedRevision: state.get().revision, action: 'portfolio', payload: {} }
+      // 回执在 updater 外捕获: 写队列只吃"新控制记录", 差异计数得单独带出来
+      const receipt = { added: 0, updated: 0, unchanged: 0, addedIds: [], updatedIds: [] }
+      const merged = await state.accept(operation, async () => {
+        const result = state.mutate(operation, current => {
+          const next = mergePortfolio(current, file)
+          Object.assign(receipt, next.receipt)
+          return next.control
+        })
+        collector.reconcile(); return result
+      })
+      return { ...merged, receipt }
     },
     async preferences(operation) {
       assertLive()
@@ -680,7 +761,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       // 回切前按路由自身的能力探测一次。
       let checked
       try {
-        checked = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, foregroundProbe: true, signal, beforeDispatch })
+        checked = await executor.run(instance, route.capability, { market: route.market }, { probe: true, foregroundProbe: true, signal, beforeDispatch })
       } catch (e) {
         if (signal?.aborted) throw e
         assertCurrent()

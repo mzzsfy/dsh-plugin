@@ -19,7 +19,8 @@ export function createRegistry(providers = []) {
     descriptors: () => [...entries.values()].map(p => p.descriptor),
     validate(instance, route) {
       const d = get(instance.adapterId).descriptor
-      if (!supportsTarget(d, route.capability, route.market) || !d.instruments.includes(route.instrument)) fail('UNSUPPORTED_CAPABILITY', '数据源不支持目标能力或市场', 422)
+      // 品种不参与路由分派, 这里只校验能力与市场覆盖
+      if (!supportsTarget(d, route.capability, route.market)) fail('UNSUPPORTED_CAPABILITY', '数据源不支持目标能力或市场', 422)
     },
   }
 }

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createApplication } from '../src/application.mjs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
@@ -364,4 +364,129 @@ test('S5b 浏览目录连续失败按指数退避，退避窗口内不再回源'
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(calls, 3)
   await attempt(1, 4)
+})
+
+// 上游限速常表现为直接断开, 只凭"成功率"分不清是并发过高还是网络差。
+// 每条请求带"本分钟内第几次"与"距上一条多久", 日志本身就能判定是否打太密
+test('请求日志带频率台账: 本分钟计数递增, 相邻条带间隔', async () => {
+  let now = 1000
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  const config = { providers: [provider('ts-one', 'fake')], routes: [route(), route('ts-one', 'XSHG', 'catalog')] }
+  const checked = await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  now += 1000
+  await app.configuration({ ...operation(), payload: config, checkIds: [checked.checkId] })
+  // 冻结时钟下同毫秒连探三次: 三条请求必然落在同一分钟内, 且间隔为 0 也要记成数字而不是缺省
+  // 日志默认关, 这条用例要验证台账本身, 先显式打开
+  await app.preferences({ ...operation(2, app.snapshot().control.revision), payload: { requestLog: true } })
+  // 探针不走 executor 的通用路径, 这里用目录同步驱动真实的 executor 请求
+  // 一次同步里有多条请求(目录+日历), 足够验证台账递增
+  await syncCatalog(app, 'XSHG')
+  const log = app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
+  assert.ok(log.length >= 1, '有请求记录')
+  // 日志倒序: 越靠前越新, 计数必须逐条连续递减
+  const counts = log.map(r => r.perMinute)
+  if (counts.length > 1) assert.deepEqual(counts, counts.map((_, i) => counts[0] - i), '本分钟计数逐条连续')
+  // 间隔是数字(冻结时钟下可为 0), 不能用缺省冒充"没算出来"; 只有首条没有前序可算
+  if (log.length > 1) assert.equal(typeof log[0].gapBefore, 'number', '最新一条带与上一条的间隔')
+  if (log.length > 1) assert.equal(log[log.length - 1].gapBefore, null, '最早一条没有前序')
+  await app.close()
+})
+
+// 请求日志本身有成本(每条带堆栈外的字段与截断), 且会把用户在用哪些源、请求多密暴露在快照里。
+// 默认关: 排障时显式开启, 不能让它默认影响所有人
+test('请求日志默认关闭, 开启后才有记录', async () => {
+  let now = 1000
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  const config = { providers: [provider('ts-one', 'fake')], routes: [route(), route('ts-one', 'XSHG', 'catalog')] }
+  const checked = await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  now += 1000
+  await app.configuration({ ...operation(), payload: config, checkIds: [checked.checkId] })
+  assert.equal(app.snapshot().control.preferences.requestLog, false, '默认关闭')
+  await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  assert.deepEqual(app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests, [], '关闭时不记录')
+  await app.preferences({ ...operation(2, app.snapshot().control.revision), payload: { requestLog: true } })
+  assert.equal(app.snapshot().control.preferences.requestLog, true)
+  await app.providerCheck({ ...config, capabilities: ['quotes'] })
+  assert.ok(app.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests.length > 0, '开启后记录')
+  await app.close()
+})
+
+// 开关必须真的挂在设置页上, 否则用户没有开启它的入口, 日志永远是空的
+test('设置页渲染请求日志开关', async () => {
+  const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
+  assert.match(source, /记录请求日志（排障用/, '有开关文案')
+  assert.match(source, /preferences\(\{ requestLog: value \}\)/, '开关写到偏好')
+})
+
+// 日志要跨重启存活: DSH 会反复重启, 只放内存等于每次都被清空, 排查时限什么都没了
+test('请求日志落盘, 重启后仍在', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-reqlog-'))
+  const backend = new JsonStorageBackend(dir)
+  const facility = new DomainFacility({ storage: { backend: { get: () => backend } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'isolated' })
+  const fake = { descriptor: { adapterId: 'fake', capabilities: ['quotes', 'catalog'], markets: ['XSHG'], instruments: ['equity'], maxQuoteBatch: 20 }, async probe() { return { status: 'ready' } }, async catalog() { return { items: [security], complete: true } }, async calendar() { return { items: [] } }, async quotes() { return { items: [] } } }
+  const open = async now => createApplication({ storageDomain: facility, providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fake' }, now: () => now })
+  let now = 1000
+  const first = await open(now)
+  await first.configuration({ ...operation(), payload: { providers: [provider('ts-one', 'fake')], routes: [route(), route('ts-one', 'XSHG', 'catalog')] } })
+  await first.preferences({ ...operation(2, first.snapshot().control.revision), payload: { requestLog: true } })
+  await first.sync({ market: 'XSHG', expectedRoutingRevision: first.snapshot().routingRevision })
+  await waitForCatalog(first, 'XSHG', e => e.complete && !e.syncing)
+  const before = first.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
+  assert.ok(before.length > 0, '先有记录')
+  await first.close()
+  // 重启: 换一个应用实例读同一份磁盘
+  const second = await open(now + 5000)
+  const after = second.snapshot().providerStatus.find(s => s.id === 'ts-one').recentRequests
+  assert.equal(after.length, before.length, '重启后条数不变')
+  assert.equal(after[0].perMinute, before[0].perMinute, '频率台账内容保留')
+  await second.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+// 存量用户的文件是 version 1, 只有控制表。加表升版后必须还能打开, 不能因为版本不符把人挡在门外
+test('真实 version 1 存量文件升级后照常打开', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-v1-'))
+  const { initialControl } = await import('../src/schemas.mjs')
+  const legacy = { unit: { name: 'stock_assistant', version: 1 }, tables: { control: { root: initialControl() } } }
+  await writeFile(join(dir, 'stock_assistant.json'), JSON.stringify(legacy))
+  const backend = new JsonStorageBackend(dir)
+  const facility = new DomainFacility({ storage: { backend: { get: () => backend } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'isolated' })
+  const app = await createApplication({ storageDomain: facility, providers: [], env: {}, now: () => 1000 })
+  assert.equal(app.snapshot().control.revision, 0, '旧文件读得出来')
+  await app.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+// 存量配置里没有 flow 路由: 新能力只在 defaultConfig 里出现, 已固化的用户配置永远补不上,
+// 结果就是云图点开一片空白。按能力声明补齐, 与分时那次迁移同一套做法
+test('存量配置缺 flow 路由时启动补齐', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'stock-flow-mig-'))
+  const facility = () => new DomainFacility({ storage: { backend: { get: () => new JsonStorageBackend(dir) } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'isolated' })
+  const sina = { descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog', 'flow'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'], flow: ['XSHG', 'XSHE'] }, markets: ['XSHG', 'XSHE'], instruments: ['equity'], maxQuoteBatch: 40 }, async probe() { return { status: 'ready' } }, async catalog() { return { items: [security], complete: true } }, async calendar() { return { items: [] } }, async quotes() { return { items: [] } }, async flow() { return { items: [] } } }
+  const first = await createApplication({ storageDomain: facility(), providers: [sina], env: {}, now: () => 1000 })
+  await first.configuration({ ...operation(), payload: { providers: [{ ...provider('sn-one', 'sina'), credentialRef: null }], routes: [route('sn-one', 'XSHG', 'catalog')] } })
+  await first.close()
+  // 存量文件里把迁移标记压回旧值, 模拟云图上线前保存的配置
+  const file = join(dir, 'stock_assistant.json'), raw = JSON.parse(await readFile(file, 'utf8'))
+  raw.tables.control.root.routes = raw.tables.control.root.routes.filter(r => r.capability !== 'flow')
+  raw.tables.control.root.routeMigration = 2
+  await writeFile(file, JSON.stringify(raw))
+  const second = await createApplication({ storageDomain: facility(), providers: [sina], env: {}, now: () => 1000 })
+  const flows = second.snapshot().control.routes.filter(r => r.capability === 'flow')
+  assert.deepEqual(flows.map(r => r.market).sort(), ['XSHE', 'XSHG'], '沪深各补一条')
+  assert.ok(flows.every(r => r.primaryInstanceId === 'sn-one'), '沿用声明了 flow 的来源')
+  assert.equal(second.snapshot().control.routeMigration, 3, '迁移标记推进')
+  await second.close()
+  await rm(dir, { recursive: true, force: true })
+})
+
+// 字号偏好必须真的能存下来: 否则下拉框点完刷新就弹回去
+test('悬浮窗字号偏好可写入并在快照里读到', async () => {
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [], env: {}, now: () => 1000 })
+  assert.equal(app.snapshot().control.preferences.floatFontScale, 1, '默认 1 倍')
+  await app.preferences({ ...operation(), expectedRevision: app.snapshot().control.revision, payload: { floatFontScale: 1.5 } })
+  assert.equal(app.snapshot().control.preferences.floatFontScale, 1.5, '写进去读得回')
+  // 不在档位里的值必须拒绝, 不能存进来后再渲染成奇怪的字号
+  await assert.rejects(app.preferences({ ...operation(2), expectedRevision: app.snapshot().control.revision, payload: { floatFontScale: 9 } }))
+  await app.close()
 })

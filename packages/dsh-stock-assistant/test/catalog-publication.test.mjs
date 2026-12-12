@@ -36,7 +36,17 @@ for (const [description, invalid] of [
   assert.equal(result.syncing, false)
   assert.ok(result.syncError)
 })
-for (const invalid of [page([600003], 5), page([600002, 600003], 5), page([600003, 600004], 5, false, { valid: false })]) {
+// 只列分页模式真能产出的失效形态: 短页与重页。
+// 适配器在分页模式下不产出 valid 字段(那是单页模式的), 用 valid:false 构造"无效页"是在测不存在的协议
+// 单页模式同样要认 valid: 它承载"行数够但身份不合规"这类 catalog 层看不见的失效
+test('单页模式下 valid:false 不发布', async t => {
+  const { catalog, run } = await setup(t, [page([600009], 1, true), page([600001, 600002], 2, true, { valid: false })])
+  await run()
+  assert.equal((await run()).ok, false)
+  assert.deepEqual((await catalog.browse({ market })).items.map(s => s.code), ['600009'], '坏批次不能覆盖已有快照')
+})
+
+for (const invalid of [page([600003], 5), page([600002, 600003], 5)]) {
   test(`缺页/重复/无效页重试原游标 ${JSON.stringify([invalid.items.map(s => s.code), invalid.valid])}`, async t => {
     const { catalog, run, cursors } = await setup(t, [page([600001, 600002], 5), invalid, page([600003, 600004], 5), page([600005], 5, true)])
     assert.equal((await run()).ok, false)
@@ -131,4 +141,14 @@ test('超出页数硬上限不发布、不跨多次续翻绕过上限', async t 
   assert.equal((await run()).ok, false)
   assert.equal(cursors[n], 0)
   assert.ok(cursors.every(i => i < 100))
+})
+
+// 自动重试期间 syncing 恒为真, 若失败原因只在"没在重试"时可见, 界面就只剩一句"同步中",
+// 用户看不出是来源不可达, 只能一直等
+test('重试期间仍报上次失败原因, 但不再给"马上就好"的等待毫秒', async t => {
+  const { catalog, run } = await setup(t, [page([600001, 600002], 3), new Error('source down')])
+  await run()
+  const failed = await catalog.browse({ market })
+  assert.ok(failed.syncError, '失败原因可见')
+  assert.ok(failed.retryAfterMs >= 0)
 })

@@ -17,7 +17,8 @@ function clientLogic() {
     section
       + '; return { computeTrendGeometry, computeDiffSeries, summaryOf, formatTrendValue, formatTrendDelta,'
       + ' formatAxisTime, formatAgo, formatDuration, unitOfSequence, buildOverview,'
-      + ' forecastQuota, forecastBalance, forecastNotes, buildTrendCsv, formatResetCountdown, activeTrendPoint };',
+      + ' forecastQuota, forecastBalance, forecastNotes, buildTrendCsv, formatResetCountdown, activeTrendPoint,'
+      + ' cycleAverages, balanceAmountText };',
   )()
 }
 
@@ -104,6 +105,9 @@ test('时间格式:轴标签按跨度切换时分与月日,相对时间按区间
   assert.equal(logic.formatDuration(30 * 60 * 1000), '30 分钟')
   assert.equal(logic.formatDuration(5 * HOUR), '5 小时')
   assert.equal(logic.formatDuration(3 * DAY), '3 天')
+  // 超一年归入年量级,避免"1354.6 天"这类无法感知的数字
+  assert.equal(logic.formatDuration(2 * 365 * DAY), '2 年')
+  assert.equal(logic.formatDuration(1354 * DAY), '3.7 年')
 })
 
 test('额度倒计时:单一「后重置」后缀,过期显示已可重置', () => {
@@ -128,7 +132,7 @@ test('序列单位:额度窗口按 remaining/limit 判别计数,余额按币种,
   assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'CNY', remaining: 8.05 }] }, 'balance'), {
     kind: 'money', currency: 'CNY', symbol: '¥',
   })
-  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'USD' }] }, 'month'), {
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'USD' }] }, 'balance'), {
     kind: 'money', currency: 'USD', symbol: '$',
   })
   assert.deepEqual(logic.unitOfSequence(null, '5h'), { kind: 'number' })
@@ -206,28 +210,39 @@ test('额度预测:计数单位按 limit 换算利用率', () => {
   assert.ok(Math.abs(forecast.hoursToFull - 4) < 1e-9)
 })
 
-test('余额预测:近 7 天负斜率换算出可用天数,平盘为 flat', () => {
+test('余额预测:负向差额累加为消耗,充值不稀释日均', () => {
   const now = 10 * DAY
   const points = [
     { t: now - 7 * DAY, v: 10 },
     { t: now, v: 5 },
   ]
-  const forecast = logic.forecastBalance(points, { remaining: 5, now })
+  const forecast = logic.forecastBalance(points, { available: 5, now })
   assert.equal(forecast.kind, 'burn')
   assert.ok(Math.abs(forecast.perDay - (-5 / 7)) < 1e-9)
   assert.ok(Math.abs(forecast.daysLeft - 7) < 1e-9)
-  assert.equal(logic.forecastBalance([{ t: now - DAY, v: 5 }, { t: now, v: 5 }], { remaining: 5, now }).kind, 'flat')
+  // 充值造成的正向跳变不计入消耗:两段各消耗 5,共 10,不被 100 的充值稀释
+  const toppedUp = [
+    { t: now - 7 * DAY, v: 10 },
+    { t: now - 4 * DAY, v: 5 },
+    { t: now - 4 * DAY + HOUR, v: 105 },
+    { t: now, v: 100 },
+  ]
+  const afterTopUp = logic.forecastBalance(toppedUp, { available: 100, now })
+  assert.equal(afterTopUp.kind, 'burn')
+  assert.ok(Math.abs(afterTopUp.perDay - (-10 / 7)) < 1e-9, 'perDay=' + afterTopUp.perDay)
+  assert.ok(afterTopUp.daysLeft > 60, 'daysLeft=' + afterTopUp.daysLeft)
+  assert.equal(logic.forecastBalance([{ t: now - DAY, v: 5 }, { t: now, v: 5 }], { available: 5, now }).kind, 'flat')
 })
 
-test('余额预测:余额归零或未知时仍保持 burn 方向,不伪造可用天数', () => {
+test('余额预测:可用金额归零或缺失时仍保持 burn 方向,不伪造可用天数', () => {
   const now = 10 * DAY
   const points = [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }]
-  const zero = logic.forecastBalance(points, { remaining: 0, now })
+  const zero = logic.forecastBalance(points, { available: 0, now })
   assert.equal(zero.kind, 'burn')
   assert.equal(zero.daysLeft, 0)
   assert.ok(zero.perDay < 0)
-  for (const remaining of [null, undefined]) {
-    const forecast = logic.forecastBalance(points, { remaining, now })
+  for (const available of [null, undefined]) {
+    const forecast = logic.forecastBalance(points, { available, now })
     assert.equal(forecast.kind, 'burn')
     assert.equal(forecast.daysLeft, null)
     assert.ok(forecast.perDay < 0)
@@ -253,6 +268,29 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
   assert.equal(quotaNote.kind, 'warn')
   assert.match(quotaNote.text, /5小时/)
   assert.match(quotaNote.text, /触顶/)
+  // items 供卡片分行渲染:每个窗口一项,标注是否早于重置
+  assert.equal(quotaNote.items.length, 1)
+  assert.equal(quotaNote.items[0].label, '5小时')
+  assert.equal(quotaNote.items[0].warn, true)
+
+  // 用量预估常显:安全态也返回 info,文案给出距触顶时长
+  const safeAccount = {
+    name: 'A2',
+    last: {
+      ok: true,
+      queriedAt: now,
+      reading: {
+        kind: 'quota',
+        windows: [{ label: '5小时', utilization: 10, resetsAt: new Date(now + 4 * HOUR).toISOString() }],
+      },
+    },
+  }
+  const safeNote = logic.forecastNotes(safeAccount, {
+    '5h': { points: [{ t: now - HOUR, v: 1 }, { t: now, v: 10 }] },
+  }, now)
+  assert.equal(safeNote.kind, 'info')
+  assert.equal(safeNote.items[0].warn, false)
+  assert.match(safeNote.text, /触顶/)
 
   const balanceAccount = {
     name: 'B',
@@ -281,7 +319,9 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(unknownNote.kind, 'info')
-  assert.match(unknownNote.text, /剩余余额未知/)
+  // 可用金额缺失时只报日均消耗,不再输出自相矛盾的"剩余余额未知"
+  assert.equal(unknownNote.text, '近 7 天日均 -¥0.71')
+  assert.doesNotMatch(unknownNote.text, /未知/)
 
   const emptyBalanceAccount = {
     name: 'D',
@@ -313,4 +353,70 @@ test('CSV 导出:表头、首行空差值、后续行差值与列转义', () => 
   assert.equal(lines[1].split(',').slice(1).join(','), '"46%",""')
   assert.equal(lines[2].split(',').slice(1).join(','), '"47.5%","+1.5%"')
   assert.equal(lines[1].split(',')[0].startsWith('"') && lines[1].split(',')[0].endsWith('"'), true)
+})
+
+test('窗口均值:5 小时窗固定切片取峰值,只取超 10% 的最近 10 个窗口', () => {
+  const now = 100 * DAY
+  const slice = 5 * HOUR
+  const points = []
+  const targets = [5, 12, 18, 25, 30, 35, 40, 45, 50, 55, 60, 70]
+  targets.forEach((target, index) => {
+    const start = now - (targets.length - index) * slice
+    points.push({ t: start + 10 * 60 * 1000, v: 0 })
+    points.push({ t: start + slice - 10 * 60 * 1000, v: target })
+  })
+  const result = logic.cycleAverages(points, { suffix: '5h', unit: { kind: 'pct' }, now })
+  // 超 10% 的窗口 12..70 共 11 个,取最近 10 个
+  assert.equal(result.count, 10)
+  const picked = [18, 25, 30, 35, 40, 45, 50, 55, 60, 70]
+  const expected = picked.reduce((acc, value) => acc + value, 0) / picked.length
+  assert.ok(Math.abs(result.avg - expected) < 1e-9, 'avg=' + result.avg)
+})
+
+test('窗口均值:7 天窗固定切片取峰值,窗口内部假重置不影响', () => {
+  const now = 40 * DAY
+  const slice = 7 * DAY
+  const targets = [46, 67, 100, 69]
+  const points = []
+  targets.forEach((target, index) => {
+    const start = now - (targets.length - index) * slice
+    points.push({ t: start + HOUR, v: 1 })
+    points.push({ t: start + 2 * DAY, v: Math.round(target * 0.5) })
+    points.push({ t: start + 2 * DAY + HOUR, v: 0 })
+    points.push({ t: start + 6 * DAY, v: target })
+  })
+  const week = logic.cycleAverages(points, { suffix: '7d', unit: { kind: 'pct' }, now })
+  assert.equal(week.count, 4)
+  const expected = (46 + 67 + 100 + 69) / 4
+  assert.ok(Math.abs(week.avg - expected) < 1e-9, 'avg=' + week.avg)
+})
+
+test('窗口均值:计数单位按 limit 换算,无超阈值窗口时为 null', () => {
+  const now = 20 * DAY
+  const slice = 5 * HOUR
+  // 剩余额从 100 降到 70 即利用率 30%
+  const points = [
+    { t: now - 2 * slice + slice * 0.2, v: 100 },
+    { t: now - 2 * slice + slice * 0.8, v: 70 },
+    { t: now - slice + slice * 0.2, v: 100 },
+    { t: now - slice + slice * 0.8, v: 70 },
+  ]
+  const result = logic.cycleAverages(points, { suffix: '5h', unit: { kind: 'count', limit: 100 }, now })
+  assert.equal(result.count, 2)
+  assert.ok(Math.abs(result.avg - 30) < 1e-9, 'avg=' + result.avg)
+  // 利用率仅 5%,低于阈值
+  assert.equal(logic.cycleAverages(
+    [{ t: now - slice + HOUR, v: 100 }, { t: now - HOUR, v: 95 }],
+    { suffix: '5h', unit: { kind: 'count', limit: 100 }, now },
+  ), null)
+})
+
+test('余额主文案:相等时不重复显示,不同与缺失各有口径', () => {
+  const f = (v) => Number(v).toFixed(2)
+  // 充值型余额(DeepSeek):余与总相等,只显示一次
+  assert.equal(logic.balanceAmountText({ remaining: 4876.67, total: 4876.67 }, '¥', f), '余额 ¥4876.67')
+  // 额度型余额(OpenRouter):可用与总额不同,同时给出
+  assert.equal(logic.balanceAmountText({ remaining: 12.5, total: 20 }, '¥', f), '余 ¥12.50 / 总 ¥20.00')
+  // 只有总额时按余额显示
+  assert.equal(logic.balanceAmountText({ remaining: null, total: 8.05 }, '¥', f), '余额 ¥8.05')
 })

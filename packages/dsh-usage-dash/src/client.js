@@ -7,18 +7,18 @@
 const DAY_PRESETS = ['7', '30', '90']
 const LONG_DAY_PRESET = '360'
 const OVERVIEW_DAY_PRESETS = [...DAY_PRESETS, LONG_DAY_PRESET]
-const HOUR_PRESETS = ['24h', '3d', '7d', '15d']
+const HOUR_PRESETS = ['24h', '3d', '7d', '30d']
 const MINUTE_PRESETS = ['3h', '24h', '3d', '7d']
 
-const HOUR_PRESET_HOURS = { '24h': 24, '3d': 3 * 24, '7d': 7 * 24, '15d': 15 * 24 }
+const HOUR_PRESET_HOURS = { '24h': 24, '3d': 3 * 24, '7d': 7 * 24, '30d': 30 * 24 }
 const MINUTE_PRESET_MINUTES = { '3h': 3 * 60, '24h': 24 * 60, '3d': 3 * 24 * 60, '7d': 7 * 24 * 60 }
 
 const DEFAULT_RANGE = '30'
 const DEFAULT_HOUR_PRESET = '24h'
 const DEFAULT_MINUTE_PRESET = '3h'
 
-// 天视图渲染上限;时/分上限 = 闭区间桶数(hour N+1 槽,minute N/10+1 槽)
-const DAY_MAX_SLOTS = 180
+// 天视图渲染上限,与后端跨度硬上限同源:天级数据永久保留,自定义挡可取到该上限
+const DAY_MAX_SLOTS = 720
 const API_PREFIX = '/api/usage-dash/'
 const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', reset: 'reset', restore: 'restore', pricing: 'pricing' }
 // 成本控制端点名:四模块共用一张表,各模块只取自己需要的键,避免并行改动同一常量
@@ -156,9 +156,9 @@ function resolveMinuteRange(presetId, now = new Date(), timeZone) {
   return { from: formatWallMinute(from - minutes * MS_PER_MINUTE), to: formatWallMinute(wallNow) }
 }
 
-// 自定义挡 id 与时/分自定义跨度上限(与数据保留期一致:小时桶固定 15 天,分钟桶上限 7 天)
+// 自定义挡 id 与时/分自定义跨度上限(与数据保留期一致:小时桶固定 30 天,分钟桶上限 7 天)
 const CUSTOM_RANGE_ID = 'custom'
-const HOUR_CUSTOM_MAX_HOURS = 15 * 24
+const HOUR_CUSTOM_MAX_HOURS = 30 * 24
 const MINUTE_CUSTOM_MAX_MINUTES = 7 * 24 * 60
 // 选中自定义挡且无历史输入时的预填窗口
 const POINT_CUSTOM_DEFAULT_HOURS = 24
@@ -330,6 +330,7 @@ const GUARD_MESSAGES_ZH = {
   guardSave: '保存',
   guardSaving: '保存中…',
   guardSaved: '已保存',
+  guardDiscard: '取消修改',
   guardSaveFailed: '保存失败',
   guardUnavailable: '预算设置不可用',
   guardInvalidLimit: '请输入不小于 0 的数字',
@@ -430,6 +431,9 @@ const HUD_MESSAGES_ZH = {
   cycleKindRolling: '滚动天数',
   cycleStartDay: '账单日(每月第几天)',
   cycleDays: '周期天数',
+  cycleSave: '保存',
+  cycleSaving: '保存中…',
+  cycleDiscard: '取消修改',
   cycleSaveFailed: '计费周期保存失败',
   cycleInvalidValue: '请输入 {min}-{max} 之间的整数',
   featureToggleFailed: '开关保存失败,宿主设置服务可能不可用',
@@ -502,6 +506,7 @@ const GUARD_MESSAGES_EN = {
   guardSave: 'Save',
   guardSaving: 'Saving…',
   guardSaved: 'Saved',
+  guardDiscard: 'Discard changes',
   guardSaveFailed: 'Save failed',
   guardUnavailable: 'Budget settings unavailable',
   guardInvalidLimit: 'Enter a number no less than 0',
@@ -602,6 +607,9 @@ const HUD_MESSAGES_EN = {
   cycleKindRolling: 'Rolling days',
   cycleStartDay: 'Billing day (day of month)',
   cycleDays: 'Cycle length (days)',
+  cycleSave: 'Save',
+  cycleSaving: 'Saving…',
+  cycleDiscard: 'Discard changes',
   cycleSaveFailed: 'Failed to save billing cycle',
   cycleInvalidValue: 'Enter an integer between {min} and {max}',
   featureToggleFailed: 'Failed to save the switch; the settings service may be unavailable',
@@ -759,6 +767,7 @@ const MESSAGES_ZH = {
   sessions: '会话数量',
   sessionsHint: '时间窗口内产生过用量的真实会话数,不含子智能体会话;同一窗口内的子智能体派生会话另列在数值右侧,其用量已计入上方总量',
   subagentCount: '子智能体',
+  unitPriceHint: '按当前时间范围内的估算费用折算每百万 token 单价,含未缓存输入、缓存命中、缓存写入与输出,口径与费用估算及模型均价一致',
   requests: '请求数量',
   activeDays: '活跃天数',
   cacheRate: '平均缓存命中率',
@@ -809,7 +818,7 @@ const MESSAGES_ZH = {
   'hourPreset.24h': '24 小时',
   'hourPreset.3d': '3 天',
   'hourPreset.7d': '7 天',
-  'hourPreset.15d': '15 天',
+  'hourPreset.30d': '30 天',
   'minutePreset.3h': '3 小时',
   'minutePreset.24h': '24 小时',
   'minutePreset.3d': '3 天',
@@ -917,7 +926,7 @@ const MESSAGES_ZH = {
   replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
   replaceSpeedReading: '最近{speed}',
   replaceSpeedUnavailable: '最近速度 —',
-  requestSpeedCoverage: '{valid}/{total} 条可信',
+  requestSpeedCoverage: '{valid}/{total}可信',
   requestAverageElapsedHint: '从请求开始到完成的平均用时，包含首字前的等待、输出及收尾。只统计有有效全程用时的已完成请求。',
   requestThroughputHint: '用输出 token 总数除以全程用时总和。只纳入同时有输出用量和有效全程用时的请求，包括明确上报零输出的请求。',
   requestFirstTokenHint: '从请求开始到收到首个输出的平均时间。缺少首字时间的请求不参与。',
@@ -1005,11 +1014,9 @@ const MESSAGES_ZH = {
   'pricing.createRule': '新增规则',
   'pricing.done': '完成',
   'pricing.cancel': '取消',
-  'pricing.pending': '等待自动保存',
-  'pricing.saving': '正在保存…',
-  'pricing.saved': '已保存',
+  'pricing.save': '保存',
+  'pricing.saving': '保存中…',
   'pricing.saveFailed': '保存失败',
-  'pricing.retrySave': '重试保存',
   'pricing.discardUnsaved': '丢弃本次未保存的规则',
   'pricing.now': '此刻',
   'pricing.snapshot': '所选快照',
@@ -1160,6 +1167,7 @@ const MESSAGES_EN = {
   sessions: 'Sessions',
   sessionsHint: 'Distinct real sessions with usage in the range; subagent sessions excluded. Subagent sessions in the same range are listed beside the value, their usage is already counted in the totals above',
   subagentCount: 'subagents',
+  unitPriceHint: 'Estimated cost in the range per million tokens (uncached input, cache-read, cache-write, output), same basis as the cost estimate and the model average price',
   requests: 'Requests',
   activeDays: 'Active days',
   cacheRate: 'Avg cache-hit rate',
@@ -1210,7 +1218,7 @@ const MESSAGES_EN = {
   'hourPreset.24h': '24 hours',
   'hourPreset.3d': '3 days',
   'hourPreset.7d': '7 days',
-  'hourPreset.15d': '15 days',
+  'hourPreset.30d': '30 days',
   'minutePreset.3h': '3 hours',
   'minutePreset.24h': '24 hours',
   'minutePreset.3d': '3 days',
@@ -1406,11 +1414,9 @@ const MESSAGES_EN = {
   'pricing.createRule': 'New rule',
   'pricing.done': 'Done',
   'pricing.cancel': 'Cancel',
-  'pricing.pending': 'Waiting to autosave',
+  'pricing.save': 'Save',
   'pricing.saving': 'Saving…',
-  'pricing.saved': 'Saved',
   'pricing.saveFailed': 'Save failed',
-  'pricing.retrySave': 'Retry save',
   'pricing.discardUnsaved': 'Discard unsaved rule changes',
   'pricing.now': 'Now',
   'pricing.snapshot': 'Selected snapshot',
@@ -2970,12 +2976,30 @@ function formatCost(value, currency, decimals = COST_DECIMALS) {
 const COST_CENT_SCALE = 100
 const COST_MICRO_SCALE = COST_CENT_SCALE * COST_CENT_SCALE
 
-// 金额轴紧凑读数:千以上 k/M 一位小数,分上取两位内,分下四位(微观阈值与 formatCost 同源)
+// 金额轴紧凑读数:不足千原样保留两位小数(不带单位),千以上按 K/M/B/T 自适应单位;
+// 当前单位仍容得下三位整数就不升级,只有进位到四位数才进下一级单位
+const COST_UNIT_DECIMALS = 2
+const COST_UNIT_SCALE = 10 ** COST_UNIT_DECIMALS
+// 带单位形态至少两位整数,再小说明当前单位过小
+const COST_UNIT_MIN = 100
 function formatCostCompact(value, currency) {
-  if (value >= COMPACT_BASE ** 2) return `${currency}${(value / COMPACT_BASE ** 2).toFixed(DECIMAL_DIGITS)}M`
-  if (value >= COMPACT_BASE) return `${currency}${(value / COMPACT_BASE).toFixed(DECIMAL_DIGITS)}k`
-  if (value >= COST_MICRO_THRESHOLD) return `${currency}${Math.round(value * COST_CENT_SCALE) / COST_CENT_SCALE}`
-  return `${currency}${Math.round(value * COST_MICRO_SCALE) / COST_MICRO_SCALE}`
+  const abs = Math.abs(value)
+  const sign = value < 0 ? '-' : ''
+  if (abs < COMPACT_BASE) {
+    if (abs >= COST_MICRO_THRESHOLD) return `${sign}${currency}${Math.round(value * COST_CENT_SCALE) / COST_CENT_SCALE}`
+    return `${currency}${Math.round(value * COST_MICRO_SCALE) / COST_MICRO_SCALE}`
+  }
+  // 单位从 K 起逐级上抬:只有再大一个数量级也用不进当前单位时才升级
+  let index = 0
+  while (index < COMPACT_UNITS.length - 1 && abs >= COMPACT_UNITS[index + 1].base * COST_UNIT_MIN) index += 1
+  let scaled = Math.round((abs / COMPACT_UNITS[index].base) * COST_UNIT_SCALE) / COST_UNIT_SCALE
+  // 进位到四位数时进一级单位,不出现 1000.00K;最高档已无单位可进,钳在三位整数内
+  if (scaled >= COMPACT_BASE && index < COMPACT_UNITS.length - 1) {
+    index += 1
+    scaled = Math.round((abs / COMPACT_UNITS[index].base) * COST_UNIT_SCALE) / COST_UNIT_SCALE
+  }
+  const bounded = scaled >= COMPACT_BASE ? COMPACT_BASE - 1 / COST_UNIT_SCALE : scaled
+  return `${sign}${currency}${bounded.toFixed(COST_UNIT_DECIMALS)}${COMPACT_UNITS[index].suffix}`
 }
 
 // 模型均价:费用折算每百万 token 单价;无费用(cost 恒正数才有效,0 视为未配价)或零 token 无均价
@@ -3985,10 +4009,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     // 价格规则内存缓存单例:TTL 内直读,失败回退旧值待下次重试;禁 localStorage 持久化价格
     const PRICING_CACHE_TTL_MS = 5 * 60 * 1000
-    const PRICING_AUTOSAVE_DELAY = MS_PER_SECOND / 2
     let cached = null
     let pricingFlight = null
-    const drainingPricingEditors = new Set()
     // 最近一次取价失败原因:transport(请求失败或存储降级 503)与 invalid(回包结构非法)后果不同,
     // 只有后者才值得提供清空自救,前者重载即可,不能让瞬时失败诱导删表
     let pricingFailure = null
@@ -4279,6 +4301,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-card-value-row{display:flex;align-items:baseline;gap:6px;min-width:0}
 .ud-card-value-row>.ud-card-value{flex:1 1 auto;min-width:0}
 .ud-card-side{flex:none;font-size:11px;line-height:16px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.ud-card-side--tip{align-self:center;border-bottom:.5px dashed var(--dsw-alias-border-l2)}
 .ud-card-icon{display:inline-flex;color:var(--dsw-alias-label-tertiary)}
 .ud-card-label{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .ud-card-value{font-size:${FIT_MAX_SIZE}px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
@@ -4660,8 +4683,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-request-summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;padding:8px 20px;border-bottom:.5px solid var(--dsw-alias-border-l2)}
 .ud-request-metric{display:flex;flex-direction:column;min-width:0;padding:6px 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);cursor:help}
 .ud-request-metric:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
-.ud-request-metric-label{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
+.ud-request-metric-label{display:flex;align-items:baseline;gap:6px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
 .ud-request-metric-value{font-size:14px;line-height:20px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ud-request-metric-detail{flex:none;margin-left:auto;white-space:nowrap}
 .ud-request-table-wrap{overflow:auto;min-height:0}
 .ud-request-table{width:100%;min-width:${REQUEST_TABLE_MIN_WIDTH}px;border-collapse:collapse;table-layout:fixed}
 .ud-request-table th{position:sticky;top:0;z-index:1;background:var(--dsw-alias-bg-layer-1);font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-tertiary);text-align:left;padding:8px 8px;border-bottom:.5px solid var(--dsw-alias-border-l2);white-space:nowrap}
@@ -4792,6 +4816,8 @@ ${HUD_CSS}
     function StatCards({ stats, costCurrency = '', t = defaultT }) {
       // 子代理计数只在索引就绪时展示:未补建的历史库读到的 0 不是真相
       const subagents = stats.subagentIndexed === true ? Number(stats.subagentSessions ?? 0) : 0
+      // 单价与费用同源:没有费用估算就没有单价;口径与模型列表「均价」一致(每百万 token)
+      const unitPrice = avgPriceText(stats.cost, stats.tokens, costCurrency)
       return h('div', { className: 'ud-cards' },
         h(Card, { key: 'tokens', icon: ICONS.coins, label: t('tokens'), hint: `${t('tokensHint')} · ${formatTokens(stats.tokens)} tok`,
           head: stats.cost !== undefined
@@ -4800,7 +4826,16 @@ ${HUD_CSS}
                 text: costTitleText(t, stats.unpriced ?? 0),
               }, `≈ ${formatCost(stats.cost, costCurrency)}`)
             : null },
-          h(FitText, null, formatTokensCompact(stats.tokens))),
+          // 单价与主数值同排:小字侧注,与子智能体侧注同一形态
+          h('div', { key: 'value', className: 'ud-card-value-row' },
+            h(FitText, null, formatTokensCompact(stats.tokens)),
+            unitPrice
+              ? h(HintText, {
+                  key: 'unit',
+                  className: 'ud-card-side ud-card-side--tip',
+                  text: t('unitPriceHint'),
+                }, unitPrice)
+              : null)),
         h(Card, { key: 'sessions', icon: ICONS.sessions, label: t('sessions'), hint: t('sessionsHint') },
           // 子代理计数与主数值同排:挤在卡片头部会把 label 压到换行,窄面板尤甚。
           // 口径提示走整卡 hint,不叠第二层悬浮提示
@@ -5807,9 +5842,10 @@ ${HUD_CSS}
           ].map(([key, value, detail]) => h(HintText, {
             key, tag: 'div', className: 'ud-request-metric', tipClassName: 'ud-request-metric-hint', text: t(`${key}Hint`),
           },
-            h('span', { className: 'ud-request-metric-label' }, t(key)),
-            h('span', { className: 'ud-request-metric-value' }, value),
-            detail ? h('span', { className: 'ud-request-metric-label' }, detail) : null))),
+            h('span', { className: 'ud-request-metric-label' },
+              t(key),
+              detail ? h('span', { className: 'ud-request-metric-detail' }, detail) : null),
+            h('span', { className: 'ud-request-metric-value' }, value)))),
         h('div', { className: 'ud-request-table-wrap' },
           h('table', { className: 'ud-request-table' },
             h('colgroup', null,
@@ -6989,72 +7025,6 @@ ${HUD_CSS}
     const DRAFT_SLOT = Symbol('pricing draft slot')
     const AUTO_FALLBACK = Symbol('pricing fallback added on save')
 
-    function createPricingAutosave({ write, onStatus, delay }) {
-      let baseline, intent, flight, timer
-      let failed = false, disposed = false
-      const status = (...args) => { if (!disposed) onStatus(...args) }
-      const disarm = () => { clearTimeout(timer); timer = undefined }
-      // 补兜底不是单独的修改；防抖期间改回原价时，即使旧表没有兜底也不写入。
-      const atBaseline = entry => entry.key === baseline || (entry.beforeFallbackKey != null && entry.beforeFallbackKey === baseline)
-
-      // 空闲时才与已落盘的键去重：在飞的写可能马上覆盖这个基线。
-      function start() {
-        if (flight || !intent || failed || timer !== undefined) return
-        if (atBaseline(intent)) { intent = undefined; status('idle'); return }
-        const entry = intent
-        const current = flight = { key: entry.key }
-        current.done = (async () => {
-          let ok = true, message
-          try { baseline = (await write(entry)) ?? entry.key }
-          catch (error) {
-            // 回包可能在落盘后丢失，下一次提交须重新确认服务端的值。
-            baseline = undefined
-            ok = false
-            message = error?.message ?? String(error)
-          }
-          flight = undefined
-          if (intent?.key === entry.key) {
-            if (ok) { intent = undefined; status('saved') }
-            else { failed = true; status('error', message) }
-          }
-          start()
-        })()
-        if (flight === current) status('saving')
-      }
-
-      async function drain() {
-        disarm()
-        start()
-        while (flight) {
-          await flight.done
-          disarm()
-          start()
-        }
-        return intent === undefined
-      }
-
-      return {
-        setBaseline(key) { baseline = key },
-        schedule(entry) {
-          if (disposed || (failed && entry && entry.key === intent?.key)) return
-          disarm()
-          intent = entry
-          failed = false
-          if (!entry) { status('idle'); return }
-          if (flight?.key === entry.key) { status('saving'); return }
-          if (!flight && atBaseline(entry)) { intent = undefined; status('saved'); return }
-          timer = setTimeout(() => { timer = undefined; start() }, delay)
-          status('pending')
-        },
-        flush() { if (!disposed) failed = false; return drain() },
-        cancel() {
-          if (disposed) return
-          disarm(); intent = undefined; failed = false; status('idle')
-        },
-        dispose() { disposed = true; return drain() },
-      }
-    }
-
     function pricingDraftOf(rules, allocateSlot) {
       return normalizePricingRules(copyRules(rules)).map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
     }
@@ -7153,7 +7123,7 @@ ${HUD_CSS}
     const editsFallback = (editor) => Boolean(editor) && !editor.creating
       && editor.before.some(rule => editor.slots.includes(rule[DRAFT_SLOT]) && rule.model === MODEL_UNROUTED)
 
-    function PricingModelForm({ layers, suggestions, configuredModels, creating, canSetInitialFallback, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, onCancel, onDone, onRemove }) {
+    function PricingModelForm({ layers, suggestions, configuredModels, creating, canSetInitialFallback, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canDone, onCancel, onDone, onRemove }) {
       const anchor = layers[0]
       const slot = anchor[DRAFT_SLOT]
       const modelError = errors.get(`${slot}.model`)
@@ -7188,7 +7158,7 @@ ${HUD_CSS}
             tone: 'danger', showLabel: true, disabled: saving || pricingWriteUncertain, onConfirm: onRemove }) : null,
           h('div', { className: 'ud-pricing-actions' },
             h('button', { type: 'button', className: 'ud-btn', disabled: saving, onClick: onCancel }, t('pricing.cancel')),
-            h('button', { type: 'button', className: 'ud-btn ud-btn--primary', disabled: saving, onClick: onDone }, t('pricing.done')))))
+            h('button', { type: 'button', className: 'ud-btn ud-btn--primary', disabled: !canDone, onClick: onDone }, t('pricing.done')))))
     }
 
     function PricingEditor({ t = defaultT, publishedRules, observed = EMPTY_PRICING_ROWS, open = true, timeZone }) {
@@ -7249,18 +7219,17 @@ ${HUD_CSS}
       const [rules, setRules] = useState(null)
       const [loadedRules, setLoadedRules] = useState(null)
       const [ruleEditor, setRuleEditor] = useState(null)
-      const [saveState, setSaveState] = useState('idle')
       const [saveError, setSaveError] = useState('')
       const [dirty, setDirty] = useState(false)
       const [checking, setChecking] = useState(false)
       const [saving, setSaving] = useState(false)
-      const writer = useRef(null)
       const committed = useRef([])
       const nextSlotRef = useRef(0)
       const allocateSlot = useCallback(() => `slot:${nextSlotRef.current++}`, [])
+      const editedAtRef = useRef(0)
       const editRules = useCallback((updater) => {
+        editedAtRef.current += 1
         setDirty(true)
-        setChecking(true)
         setRules(updater)
       }, [])
       const activeLayers = ruleEditor ? rules.filter((rule) => ruleEditor.slots.includes(rule[DRAFT_SLOT])) : []
@@ -7284,74 +7253,69 @@ ${HUD_CSS}
         addDefault: () => addLayer(defaultPricingRule(currency)),
       }
       const aliveRef = useRef(false)
+      // 写入是有意动作:只在点「保存」或「完成」时发整表,输入过程中绝不落盘
+      const writeOnce = async (entry) => {
+        if (!aliveRef.current) return null
+        setSaving(true)
+        try {
+          // 上次写入结果未知且用户已撤回原价:先读回确认到底落没落盘,再决定要不要补偿
+          if (pricingWriteUncertain && entry.beforeFallbackKey === publishedPricingKey(committed.current)) {
+            const value = await fetchEditorPricing(true)
+            if (!value) throw new Error(t('pricingUnavailable'))
+            committed.current = value.rules
+            const actualKey = publishedPricingKey(value.rules)
+            if (actualKey === entry.beforeFallbackKey) {
+              if (aliveRef.current) {
+                setLoadedRules(value.rules)
+                setRules(previous => previous.filter(rule => !rule[AUTO_FALLBACK]))
+              }
+              return actualKey
+            }
+          }
+          // 草稿可能刚经过权威读回；只在实际发出整表时同步该次提交的兜底槽位。
+          if (entry.beforeFallbackKey != null) {
+            const fallback = { ...entry.rules.find(rule => rule.model === MODEL_UNROUTED),
+              [DRAFT_SLOT]: allocateSlot(), [AUTO_FALLBACK]: true }
+            setRules(previous => previous.some(rule => rule.model === MODEL_UNROUTED) || !previous.length
+              ? previous : [...previous, fallback])
+          }
+          let result
+          try {
+            result = await requestPost(ENDPOINTS.pricing, { rules: entry.rules })
+          } catch (error) {
+            // 请求没拿到回包:写入结果未知,下次提交前必须先读回核对
+            pricingWriteUncertain = true
+            throw error
+          }
+          pricingWriteUncertain = !result.ok || !validPricing(result.value)
+          if (pricingWriteUncertain) throw new Error(result.message || t('pricing.invalidResponse'))
+          committed.current = result.value.rules
+          applyPricingValue(result.value, true)
+          hudRefresh({ force: true }).catch(() => {})
+          if (aliveRef.current) {
+            setLoadedRules(result.value.rules)
+            // 只回填已确认、且发送后未再编辑的价格，保留焦点和在途的新输入。
+            const filled = new Map(entry.draft.filter(rule => rule.price.cacheRead === '' || rule.price.cacheWrite === '')
+              .map(rule => [rule[DRAFT_SLOT], rule.price]))
+            setRules(previous => previous.map(rule => {
+              if (filled.get(rule[DRAFT_SLOT]) !== rule.price) return rule
+              const price = { ...rule.price }
+              for (const key of ['cacheRead', 'cacheWrite']) if (price[key] === '') price[key] = Number(price.input)
+              return { ...rule, price }
+            }).sort(fallbackLast))
+          }
+          return publishedPricingKey(result.value.rules)
+        } finally {
+          // 卸载后不再写卸载状态,迟到的回包只更新落盘基线
+          if (aliveRef.current) setSaving(false)
+        }
+      }
       useLayoutEffect(() => {
         aliveRef.current = true
-        const queue = createPricingAutosave({
-          delay: PRICING_AUTOSAVE_DELAY,
-          write: async (entry) => {
-            if (aliveRef.current) setSaving(true)
-            // 首写结果未知且用户撤回原价：先确认是否真的需要补偿，不能只为兜底再写一次。
-            if (pricingWriteUncertain && entry.beforeFallbackKey === publishedPricingKey(committed.current)) {
-              const value = await fetchEditorPricing(true)
-              if (!value) {
-                if (aliveRef.current) setSaving(false)
-                throw new Error(t('pricingUnavailable'))
-              }
-              committed.current = value.rules
-              const actualKey = publishedPricingKey(value.rules)
-              if (actualKey === entry.beforeFallbackKey) {
-                if (aliveRef.current) {
-                  setSaving(false)
-                  setLoadedRules(value.rules)
-                  setRules(previous => previous.filter(rule => !rule[AUTO_FALLBACK]))
-                }
-                return actualKey
-              }
-            }
-            // 草稿可能刚经过权威读回；只在实际发出整表时同步该次提交的兜底槽位。
-            if (aliveRef.current && entry.beforeFallbackKey != null) {
-              const fallback = { ...entry.rules.find(rule => rule.model === MODEL_UNROUTED),
-                [DRAFT_SLOT]: allocateSlot(), [AUTO_FALLBACK]: true }
-              setRules(previous => previous.some(rule => rule.model === MODEL_UNROUTED) || !previous.length
-                ? previous : [...previous, fallback])
-            }
-            const result = await requestPost(ENDPOINTS.pricing, { rules: entry.rules })
-            if (aliveRef.current) setSaving(false)
-            pricingWriteUncertain = !result.ok || !validPricing(result.value)
-            if (pricingWriteUncertain) throw new Error(result.message || t('pricing.invalidResponse'))
-            committed.current = result.value.rules
-            applyPricingValue(result.value, true)
-            hudRefresh({ force: true }).catch(() => {})
-            if (aliveRef.current) {
-              setLoadedRules(result.value.rules)
-              // 只回填已确认、且发送后未再编辑的价格，保留焦点和在途的新输入。
-              const filled = new Map(entry.draft.filter(rule => rule.price.cacheRead === '' || rule.price.cacheWrite === '')
-                .map(rule => [rule[DRAFT_SLOT], rule.price]))
-              setRules(previous => previous.map(rule => {
-                if (filled.get(rule[DRAFT_SLOT]) !== rule.price) return rule
-                const price = { ...rule.price }
-                for (const key of ['cacheRead', 'cacheWrite']) if (price[key] === '') price[key] = Number(price.input)
-                return { ...rule, price }
-              }).sort(fallbackLast))
-            }
-          },
-          onStatus: (state, message) => {
-            setSaveState(state)
-            setSaveError(message || '')
-          },
-        })
-        writer.current = queue
-        return () => {
-          aliveRef.current = false
-          const drain = queue.dispose()
-          drainingPricingEditors.add(drain)
-          drain.then(() => drainingPricingEditors.delete(drain))
-        }
+        return () => { aliveRef.current = false }
       }, [])
       const restorePublished = (rows) => {
         committed.current = rows
-        writer.current.cancel()
-        writer.current.setBaseline(publishedPricingKey(rows))
         setDirty(false)
         setChecking(false)
         setCurrency(aggregateCurrencyOf(rows) || CURRENCIES[0])
@@ -7362,8 +7326,6 @@ ${HUD_CSS}
       useEffect(() => {
         let alive = true
         const load = async () => {
-          // 同窗重开须等卸载中的队列全部落定，再取编辑基线。
-          if (drainingPricingEditors.size) await Promise.all(drainingPricingEditors)
           if (!alive) return
           const value = await fetchEditorPricing(loadAttempt > 0)
           if (!alive) return
@@ -7389,17 +7351,18 @@ ${HUD_CSS}
         [dirty, checking, rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback])
       const errors = checking && change ? change.errors : new Map()
       const validationMessage = checking && change?.issue ? t(change.issue, { model: change.model }) : ''
-      useLayoutEffect(() => {
-        if (dirty) writer.current.schedule(confirmInitialFallback ? null : change?.entry ?? null)
-      }, [change, dirty, confirmInitialFallback])
-      const busyList = !ruleEditor && (saving || saveState === 'pending' || saveState === 'error')
+      // 点保存/完成时才算一次「检查」:此前既不报错也不写
+      const pendingChange = dirty && rules
+        ? preparePricingChange(rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback, editsFallback(ruleEditor))
+        : null
+      // checking 只表示「已点过保存/完成、结果显示中」,不是忙碌态:校验失败后用户仍可改可再点
+      const busyList = !ruleEditor && saving
 
       const currentRules = publishedRules ?? loadedRules ?? EMPTY_PRICING_ROWS
       const clockValue = formatDateTimeInput(new Date(now), timeZone)
       const moment = new PricingWallDate(`${snapshot || clockValue}Z`)
       const beginEditing = (layers, creating) => {
         if (busyList) return
-        writer.current.cancel()
         setDirty(false)
         setChecking(false)
         setRuleEditor({ slots: layers.map((rule) => rule[DRAFT_SLOT]), creating, before: rules, origin: tab })
@@ -7425,21 +7388,43 @@ ${HUD_CSS}
         if (ruleEditor?.origin) chooseTab(ruleEditor.origin)
         setRuleEditor(null)
         if (pricingWriteUncertain) {
-          writer.current.cancel()
           setDirty(false)
           setChecking(false)
           setPhase(null)
           setLoadAttempt(attempt => attempt + 1)
         } else restorePublished(committed.current)
       }
-      const finishEditor = async () => {
-        if (!dirty && !ruleEditor.creating) { closeRuleEditor(); return }
-        setChecking(true)
-        if (!change?.entry) return
-        if (confirmInitialFallback) writer.current.schedule(change.entry)
-        if (!dirty || await writer.current.flush()) {
-          if (aliveRef.current) closeRuleEditor()
+      // 保存与完成共用一条路径:检查通过才写一次,成功后收尾(可顺带关表单)
+      const commit = async (entry, done) => {
+        const startedAt = editedAtRef.current
+        try {
+          await writeOnce(entry)
+        } catch (error) {
+          if (aliveRef.current) setSaveError(error?.message ?? String(error))
+          return
         }
+        // 卸载后不再回写任何状态,避免迟到的回包把已关闭的表单重新点亮
+        if (!aliveRef.current) return
+        // 发送之后又改过草稿就不能清脏,否则这批改动会被当成已保存
+        const editedDuring = editedAtRef.current !== startedAt
+        if (!editedDuring) { setDirty(false); setSaveError('') }
+        setChecking(false)
+        setSaving(false)
+        if (done && !editedDuring) closeRuleEditor()
+      }
+      // 列表页的「保存」:草稿有效就写一次,无效只显错误
+      const saveDraft = () => {
+        setChecking(true)
+        if (!pendingChange?.entry) return
+        void commit(pendingChange.entry, false)
+      }
+      // 完成:有未保存改动就先写一次再收尾,没有改动直接关表单;校验不通过留在表单里
+      const finishEditor = async () => {
+        if (!dirty) { closeRuleEditor(); return }
+        setChecking(true)
+        const entry = pendingChange?.entry
+        if (!entry) return
+        await commit(entry, true)
       }
       const removeActive = () => {
         editRules(previous => previous.filter(rule => !ruleEditor.slots.includes(rule[DRAFT_SLOT])))
@@ -7481,19 +7466,27 @@ ${HUD_CSS}
             editRules((previous) => applyCurrencyToRules(previous, symbol))
           },
         }, symbol)))
-      const saveFeedback = saveState === 'error'
+      // 失败只报原因:重试仍走「完成」(表单内)或工具栏「保存」(列表),不额外加第三个入口
+      const saveFeedback = saveError !== ''
         ? h('div', { className: 'ud-pricing-line' },
-          h('span', { className: 'ud-error', role: 'alert' }, t('pricing.saveFailed'), saveError ? ` · ${saveError}` : null),
-          h('button', { type: 'button', className: 'ud-btn', onClick: confirmInitialFallback ? finishEditor : () => writer.current.flush() }, t('pricing.retrySave')),
+          h('span', { className: 'ud-error', role: 'alert' }, t('pricing.saveFailed'), ` · ${saveError}`),
+          !ruleEditor ? h('button', { type: 'button', className: 'ud-btn', disabled: saving || !dirty, onClick: saveDraft }, t('pricing.save')) : null,
           !ruleEditor ? h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: closeRuleEditor }, t('pricing.discardUnsaved')) : null)
-        : saveState === 'idle' ? null : h('span', { className: 'ud-pricing-note', role: 'status' }, t(`pricing.${saveState}`))
+        : null
       const listValidation = !ruleEditor && (validationMessage || errors.size > 0)
         ? h('p', { className: 'ud-error', role: 'alert' }, validationMessage || t('pricing.validationSummary')) : null
       const controls = h('div', { className: 'ud-pricing-toolbar' }, tabList,
         tab === 'rules' && !ruleEditor && !status ? h(React.Fragment, null,
           h('button', { type: 'button', className: 'ud-btn ud-pricing-create', disabled: busyList, onClick: openCreateRule },
             h(Icon, { paths: ICONS.plus }), t('pricing.createRule')),
-          h('div', { className: 'ud-pricing-actions' }, clockToggle, currencyPicker)) : null)
+          h('div', { className: 'ud-pricing-actions' }, clockToggle, currencyPicker),
+          // 列表页有未保存改动才出现保存入口,无改动时不占位
+          dirty || checking
+            ? h('button', {
+              type: 'button', className: 'ud-btn ud-pricing-save',
+              disabled: saving, onClick: saveDraft,
+            }, saving ? t('pricing.saving') : t('pricing.save'))
+            : null) : null)
       const listPanel = h(PricingRules, {
         analysis, rules: rules ?? [], moment, t, query: ruleQuery, onQuery: setRuleQuery,
         onEditRule: busyList ? undefined : openEditRule, onCopyGroup: busyList ? undefined : copyGroup,
@@ -7507,6 +7500,7 @@ ${HUD_CSS}
       const editorProps = ruleEditor && {
         creating: ruleEditor.creating, canSetInitialFallback, fallbackLocked: editsFallback(ruleEditor),
         currency, errors, t, saving, validationMessage, saveFeedback, actions,
+        canDone: !saving,
         onCancel: closeRuleEditor, onDone: finishEditor, onRemove: removeActive,
       }
       const editorPanel = !status && ruleEditor && activeLayers.length ? h(PricingModelForm, {
@@ -7667,6 +7661,8 @@ ${HUD_CSS}
 
     function RebuildButton({ machineRef, busy, onError, t = defaultT, danger = false }) {
       const [armed, setArmed] = useState(false)
+      // 确认后到 restart 生效之间请求还在飞,busy 尚未置位:不本地锁住就能连点发多次 reset
+      const [sending, setSending] = useState(false)
       const armedTimerRef = useRef(null)
 
       useEffect(() => () => {
@@ -7674,15 +7670,18 @@ ${HUD_CSS}
       }, [])
 
       const rebuild = async () => {
+        if (sending) return
         if (!armed) {
           setArmed(true)
           armedTimerRef.current = setTimeout(() => setArmed(false), REBUILD_CONFIRM_MS)
           return
         }
         setArmed(false)
+        setSending(true)
         const result = await requestPost(ENDPOINTS.reset)
         if (!result.ok) {
           onError(result.message)
+          setSending(false)
           return
         }
         machineRef.current?.restart()
@@ -7690,7 +7689,7 @@ ${HUD_CSS}
 
       return h('button', {
         className: cx('ud-btn ud-btn--text', danger && 'ud-btn--danger-text'),
-        disabled: busy, onClick: rebuild,
+        disabled: busy || sending, onClick: rebuild,
       }, armed ? t('rebuildConfirm') : t('rebuild'))
     }
 
@@ -8497,7 +8496,9 @@ ${HUD_CSS}
       const [open, setOpen] = useState(false)
       const [loaded, setLoaded] = useState(false)
       const [status, setStatus] = useState(null)
+      // 草稿与已落盘配置分开:未点保存的编辑只改草稿,任何时刻都不写宿主
       const [draft, setDraft] = useState(null)
+      const [persisted, setPersisted] = useState(null)
       const [errors, setErrors] = useState({})
       const [saving, setSaving] = useState(false)
       const [saved, setSaved] = useState(false)
@@ -8514,6 +8515,8 @@ ${HUD_CSS}
       const GUARD_SAVED_NOTICE_MS = 3 * 1000
       const PERCENT_SCALE = 100
       const PERCENT_TEXT_DECIMALS = 2
+      // 草稿字段全集:脏判定与整体复位都按这份键集合走
+      const GUARD_DRAFT_KEYS = ['dailyLimit', 'dailyAction', 'monthlyLimit', 'monthlyAction', 'degradeModel', 'warnPercent', 'notify']
 
       // 限额原值呈现(0 即该档未启用);阈值按百分比呈现
       const limitText = (value) => String(Number.isFinite(value) ? value : 0)
@@ -8561,13 +8564,17 @@ ${HUD_CSS}
           : { error: 'guardInvalidPercent' }
       }
 
-      const applyPayload = (value) => {
+      // 回读只同步已落盘配置;retainDraft 时保留用户正在改的草稿,取消与保存才换草稿
+      const applyPayload = (value, retainDraft = false) => {
         if (!value || typeof value !== 'object') return false
         const next = normalizeConfig(value.config)
         setStatus(value.status ?? null)
-        setDraft(draftOf(next))
-        // 回读到新配置即视为已恢复:旧字段的校验错误不能留着
-        setErrors({})
+        setPersisted({ config: next, text: draftOf(next) })
+        if (!retainDraft) {
+          setDraft(draftOf(next))
+          // 回读到新配置即视为已恢复:旧字段的校验错误不能留着
+          setErrors({})
+        }
         return true
       }
 
@@ -8601,6 +8608,7 @@ ${HUD_CSS}
       }, [snapshot])
 
       const save = async () => {
+        if (!draft) return
         const daily = parseLimit(draft.dailyLimit)
         const monthly = parseLimit(draft.monthlyLimit)
         const percent = parsePercent(draft.warnPercent)
@@ -8612,29 +8620,42 @@ ${HUD_CSS}
         setSaved(false)
         setFailure('')
         if (Object.keys(found).length > 0) return
+        const config = {
+          warnRatio: percent.value / PERCENT_SCALE,
+          daily: { limit: daily.value, action: draft.dailyAction },
+          monthly: { limit: monthly.value, action: draft.monthlyAction },
+          degradeModel: draft.degradeModel.trim(),
+          notify: draft.notify,
+        }
         setSaving(true)
-        const result = await requestPost(COST_ENDPOINTS.budget, {
-          budget: {
-            warnRatio: percent.value / PERCENT_SCALE,
-            daily: { limit: daily.value, action: draft.dailyAction },
-            monthly: { limit: monthly.value, action: draft.monthlyAction },
-            degradeModel: draft.degradeModel.trim(),
-            notify: draft.notify,
-          },
-        })
+        const result = await requestPost(COST_ENDPOINTS.budget, { budget: config })
         if (!aliveRef.current) return
         setSaving(false)
         if (!result.ok) {
           setFailure(result.message || t('guardSaveFailed'))
           return
         }
+        // 写入即成功:以提交的组合作为新基线,不拿回读去覆盖用户此刻的输入
+        setPersisted({ config, text: draftOf(config) })
         setSaved(true)
         if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
         savedTimerRef.current = setTimeout(() => setSaved(false), GUARD_SAVED_NOTICE_MS)
         // POST 只回配置,状态读数要再取一次才能就地刷新;摘要条按新限额决定显示与否
-        await load()
+        const refreshed = await requestGet(COST_ENDPOINTS.budget)
+        if (aliveRef.current && refreshed.ok) applyPayload(refreshed.value, true)
         hudRefresh({ force: true }).catch(() => {})
       }
+
+      const discard = () => {
+        if (!persisted) return
+        setDraft({ ...persisted.text })
+        setErrors({})
+        setSaved(false)
+        setFailure('')
+      }
+
+      // 草稿一旦偏离已落盘配置就说明有未保存修改:保存/取消据此置灰,不靠比较每个字段
+      const dirty = Boolean(draft && persisted) && GUARD_DRAFT_KEYS.some((key) => String(draft[key]) !== String(persisted.text[key]))
 
       const budgetOf = (scope) => (Array.isArray(status?.budgets)
         ? status.budgets.find((item) => item.scope === scope)
@@ -8763,9 +8784,13 @@ ${HUD_CSS}
               }),
               h('div', { className: 'ud-guard-actions' },
                 h('button', {
-                  type: 'button', className: 'ud-btn ud-btn--text', disabled: saving,
+                  type: 'button', className: 'ud-btn ud-btn--text', disabled: saving || !dirty,
                   onClick: () => { void save() },
                 }, saving ? t('guardSaving') : t('guardSave')),
+                h('button', {
+                  type: 'button', className: 'ud-btn ud-btn--text', disabled: saving || !dirty,
+                  onClick: discard,
+                }, t('guardDiscard')),
                 saved ? h('span', { className: 'ud-guard-saved' }, t('guardSaved')) : null))
           : null))
     }
@@ -9249,7 +9274,7 @@ ${HUD_CSS}
     }
 
     // 用量摘要进设置页:侧栏不再挂入口,主区也不再占一个面板插槽
-    // 计费周期:套餐口径由用户填,默认自然月;改动即写宿主并强制刷一次摘要
+    // 计费周期:套餐口径由用户填,默认自然月;草稿只在点保存后写宿主,成功即强制刷一次摘要
     const CYCLE_KIND_OPTIONS = ['calendar', 'monthly', 'rolling']
     const CYCLE_KIND_LABEL_KEYS = {
       calendar: 'cycleKindCalendar',
@@ -9267,104 +9292,118 @@ ${HUD_CSS}
       const [failure, setFailure] = useState('')
       // 字段校验与请求失败分开:前者决定 aria-invalid,后者只提示
       const [fieldError, setFieldError] = useState('')
+      // 草稿是数字串、失焦才校验;未点保存不写宿主,任何时刻改值都不落盘
       const [draft, setDraft] = useState({})
+      const [saving, setSaving] = useState(false)
       // 组件可能在保存途中被收起:所有异步回写先判存活
       const aliveRef = useRef(true)
-      // 写入串成一条链,避免连续改两项时旧响应覆盖新状态
-      const writeChainRef = useRef(Promise.resolve())
-      // 最后真正落盘的一份:排队写入以它为基底,回滚也只回到它
-      const persistedRef = useRef(null)
-      // 队列里出现过失败:后续成功不要把它当成整体成功去清错误
-      const saveFailedRef = useRef(false)
-      const settle = (next) => {
-        persistedRef.current = next
-        setConfig(next.config)
-        setRange(next.range)
-      }
       useEffect(() => {
         aliveRef.current = true
         requestGet(COST_ENDPOINTS.cycle).then((result) => {
           if (!aliveRef.current || !result.ok) return
-          settle({ config: result.value?.config ?? null, range: result.value?.window ?? null })
+          setConfig(result.value?.config ?? null)
+          setRange(result.value?.window ?? null)
         })
         return () => {
           aliveRef.current = false
         }
       }, [])
-      const save = (patch) => {
-        const base = persistedRef.current?.config ?? config ?? {}
-        // 乐观显示在当前界面值上叠加:前一条未确认的改动不会被本条覆盖掉
-        setConfig((previous) => ({ ...(previous ?? base), ...patch }))
-        const write = () => requestPost(COST_ENDPOINTS.cycle, { cycle: { ...(persistedRef.current?.config ?? base), ...patch } })
-          .then((result) => {
-            if (!result.ok) {
-              saveFailedRef.current = true
-              if (!aliveRef.current) return
-              // 回到已落盘的值,而不是上一次未确认的乐观值
-              settle(persistedRef.current ?? { config: base, range: null })
-              setFailure(t('cycleSaveFailed'))
-              return
-            }
-            // 落盘基线无论组件存亡都要更新:卸载后排队中的写仍以真实值为基底
-            const next = { config: result.value?.config ?? { ...(persistedRef.current?.config ?? base), ...patch }, range: result.value?.window ?? null }
-            persistedRef.current = next
-            if (!aliveRef.current) return
-            setConfig(next.config)
-            setRange(next.range)
-            if (!saveFailedRef.current) setFailure('')
-            hudRefresh({ force: true }).catch(() => {})
-          })
-        writeChainRef.current = writeChainRef.current.then(write, write)
-      }
       if (config === null) return null
-      // 数字输入用字符串草稿:失焦才校验并提交,避免逐键把中间态写进设置
-      const numberInput = (label, field, min, max) => {
-        const shown = draft[field] === undefined ? String(config[field]) : draft[field]
-        const patchDraft = (value) => setDraft((previous) => ({ ...previous, [field]: value }))
-        return h('input', {
-          key: field,
-          className: 'ud-input ud-cycle-num',
-          type: 'number',
-          min,
-          max,
-          value: shown,
-          'aria-label': label,
-          'aria-invalid': fieldError === '' ? undefined : 'true',
-          title: label,
-          onChange: (event) => patchDraft(event.target.value),
-          onBlur: (event) => {
-            const raw = event.target.value.trim()
-            const parsed = Number(raw)
-            if (raw === '' || !Number.isInteger(parsed) || parsed < min || parsed > max) {
-              // 保留草稿:让用户看到自己输错的值,而不是跳回旧值再加一句报错
-              patchDraft(raw)
-              setFieldError(t('cycleInvalidValue', { min, max }))
-              return
-            }
-            patchDraft(undefined)
-            setFieldError('')
-            // 没改动就别写:每次写入都会产生一次配置修订与窗口重算
-            const current = (persistedRef.current?.config ?? config)[field]
-            if (parsed === current) {
-              setFailure('')
-              return
-            }
-            save({ [field]: parsed })
-          },
-        })
+      // 草稿未覆盖的字段回落到已落盘配置
+      const shownOf = (field) => (draft[field] === undefined ? config[field] : draft[field])
+      const patchDraft = (patch) => setDraft((previous) => ({ ...previous, ...patch }))
+      // 组装待提交的完整配置:校验失败的字段返回错误文案,不产生写请求
+      const buildConfig = () => {
+        const kind = shownOf('kind')
+        const next = { ...config, kind }
+        const numeric = (field, min, max) => {
+          const raw = String(shownOf(field) ?? '').trim()
+          const parsed = Number(raw)
+          if (raw === '' || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+            return t('cycleInvalidValue', { min, max })
+          }
+          next[field] = parsed
+          return ''
+        }
+        const issue = kind === 'monthly' ? numeric('startDay', CYCLE_START_DAY_MIN, CYCLE_START_DAY_MAX)
+          : kind === 'rolling' ? numeric('days', CYCLE_DAYS_MIN, CYCLE_DAYS_MAX) : ''
+        return { next, issue }
       }
+      const { issue } = buildConfig()
+      const error = fieldError !== '' ? fieldError : issue !== '' ? issue : failure
+      const save = async () => {
+        const attempt = buildConfig()
+        if (attempt.issue !== '') {
+          setFieldError(attempt.issue)
+          return
+        }
+        setFieldError('')
+        setFailure('')
+        setSaving(true)
+        const result = await requestPost(COST_ENDPOINTS.cycle, { cycle: attempt.next })
+        if (!aliveRef.current) return
+        setSaving(false)
+        if (!result.ok) {
+          // 草稿留在界面上,用户可直接重试;已落盘的配置不动
+          setFailure(t('cycleSaveFailed'))
+          return
+        }
+        setConfig(result.value?.config ?? attempt.next)
+        setRange(result.value?.window ?? null)
+        setDraft({})
+        hudRefresh({ force: true }).catch(() => {})
+      }
+      const discard = () => {
+        setDraft({})
+        setFieldError('')
+        setFailure('')
+      }
+      const pending = Object.keys(draft).length > 0
+      // 数字输入用字符串草稿:失焦才校验,改值本身不提交
+      const numberInput = (label, field, min, max) => h('input', {
+        key: field,
+        className: 'ud-input ud-cycle-num',
+        type: 'number',
+        min,
+        max,
+        value: shownOf(field),
+        'aria-label': label,
+        'aria-invalid': error === '' ? undefined : 'true',
+        title: label,
+        onChange: (event) => patchDraft({ [field]: event.target.value }),
+        onBlur: (event) => {
+          const raw = event.target.value.trim()
+          const parsed = Number(raw)
+          if (raw === '' || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+            // 保留草稿:让用户看到自己输错的值,而不是跳回旧值再加一句报错
+            patchDraft({ [field]: raw })
+            setFieldError(t('cycleInvalidValue', { min, max }))
+            return
+          }
+          patchDraft({ [field]: String(parsed) })
+          setFieldError('')
+        },
+      })
       return h('div', { className: 'ud-cycle' },
         h('span', { className: 'ud-cycle-label' }, t('cycleLabel')),
         h('select', {
           className: 'ud-input ud-cycle-kind',
-          value: config.kind,
+          value: shownOf('kind'),
           'aria-label': t('cycleLabel'),
-          onChange: (event) => save({ kind: event.target.value }),
+          onChange: (event) => patchDraft({ kind: event.target.value }),
         }, CYCLE_KIND_OPTIONS.map((kind) => h('option', { key: kind, value: kind }, t(CYCLE_KIND_LABEL_KEYS[kind])))),
-        config.kind === 'monthly' ? numberInput(t('cycleStartDay'), 'startDay', CYCLE_START_DAY_MIN, CYCLE_START_DAY_MAX) : null,
-        config.kind === 'rolling' ? numberInput(t('cycleDays'), 'days', CYCLE_DAYS_MIN, CYCLE_DAYS_MAX) : null,
+        shownOf('kind') === 'monthly' ? numberInput(t('cycleStartDay'), 'startDay', CYCLE_START_DAY_MIN, CYCLE_START_DAY_MAX) : null,
+        shownOf('kind') === 'rolling' ? numberInput(t('cycleDays'), 'days', CYCLE_DAYS_MIN, CYCLE_DAYS_MAX) : null,
+        h('button', {
+          type: 'button', className: 'ud-btn ud-btn--text', disabled: saving || !pending,
+          onClick: () => { void save() },
+        }, saving ? t('cycleSaving') : t('cycleSave')),
+        h('button', {
+          type: 'button', className: 'ud-btn ud-btn--text', disabled: saving || !pending,
+          onClick: discard,
+        }, t('cycleDiscard')),
         range ? h('span', { className: 'ud-cycle-range' }, `${range.from} ~ ${range.to}`) : null,
-        (fieldError !== '' ? fieldError : failure) === '' ? null : h('span', { className: 'ud-cycle-error', role: 'alert' }, fieldError !== '' ? fieldError : failure))
+        error === '' ? null : h('span', { className: 'ud-cycle-error', role: 'alert' }, error))
     }
 
     function HudSummaryBody({ t = defaultT }) {

@@ -57,7 +57,7 @@ export async function networkFixture(t) {
   cleanup.push(() => guard.mock.restore())
   const routes = new Map(), upgrades = new Map()
   const register = table => definition => { table.set(definition.path, definition); return () => table.delete(definition.path) }
-  const ctx = { storageDomain, fiber: { entry: { options: { name: STOCK } } }, webServer: { register: register(routes), registerUpgrade: register(upgrades) }, effect(fn) { const off = fn(); cleanup.push(off); return off }, logger: { warn: msg => console.warn(msg) } }
+  const ctx = { storageDomain, fiber: { entry: { options: { name: STOCK } } }, webServer: { register: register(routes), registerUpgrade: register(upgrades) }, effect(fn) { const off = fn(); cleanup.push(off); return off }, inject(names, factory) { const off = factory(this); cleanup.push(off); return off }, logger: { warn: msg => console.warn(msg) } }
   await apply(ctx)
   assert.ok(routes.has('/api/stock-assistant/snapshot') && upgrades.has('/api/bus/ws'), '插件路由与共享 WS 必须真正装载')
   const bus = setupCommonTools(ctx)

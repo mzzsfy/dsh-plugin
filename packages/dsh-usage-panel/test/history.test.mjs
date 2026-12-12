@@ -12,7 +12,6 @@ import {
   appendPoint,
   pruneSequence,
   readingToSnapshots,
-  buildMonthSequence,
   newSequenceStore,
 } from '../src/history.mjs'
 
@@ -23,16 +22,16 @@ const HOUR = 60 * MIN
 test('场景: 窗口 label 与序列键后缀映射', () => {
   assert.equal(labelToSuffix('5小时'), '5h')
   assert.equal(labelToSuffix('7天'), '7d')
-  assert.equal(labelToSuffix('月'), 'month')
+  // 月序列是余额当月部分的复制,不单独成图,故不再映射
+  assert.equal(labelToSuffix('月'), null)
   assert.equal(labelToSuffix('未知窗口'), null)
 })
 
 test('场景: 序列档位映射', () => {
   assert.equal(granularityOf('5h'), '10m')
   assert.equal(granularityOf('7d'), '1h')
-  assert.equal(granularityOf('month'), '1h')
   assert.equal(granularityOf('balance'), '1h')
-  assert.equal(Object.keys(SEQUENCE_TIERS).length, 4)
+  assert.equal(Object.keys(SEQUENCE_TIERS).length, 3)
 })
 
 test('场景: 时间就近对齐到最近档', () => {
@@ -138,40 +137,6 @@ test('场景: 窗口 remaining 与 utilization 均缺失不产出 0 快照', () 
 
 test('场景: 余额 remaining 与 total 均缺失不产出 0 快照', () => {
   assert.deepEqual(readingToSnapshots({ kind: 'balance', entries: [{ currency: 'USD', remaining: null, total: null }] }), [])
-})
-
-test('场景: 月窗口按余额快照聚合当月日历月', () => {
-  const store = newSequenceStore()
-  appendPoint(store, 'acct-1:balance', Date.UTC(2026, 0, 3, 0, 0), 100)
-  appendPoint(store, 'acct-1:balance', Date.UTC(2026, 0, 5, 0, 0), 80)
-  appendPoint(store, 'acct-1:balance', Date.UTC(2025, 11, 20, 0, 0), 150)
-  const now = Date.UTC(2026, 0, 6, 0, 0)
-  buildMonthSequence(store, 'acct-1', now)
-  const month = store['acct-1:month']
-  assert.ok(month)
-  assert.equal(month.granularity, '1h')
-  assert.deepEqual(month.points, [
-    { t: Date.UTC(2026, 0, 3, 0, 0), v: 100 },
-    { t: Date.UTC(2026, 0, 5, 0, 0), v: 80 },
-  ], '仅保留当月日历月的余额点,跨月点剔除')
-})
-
-test('场景: 月窗口档内对齐去重与留存同规则', () => {
-  const store = newSequenceStore()
-  appendPoint(store, 'acct-1:balance', Date.UTC(2026, 0, 3, 0, 30), 100)
-  const now = Date.UTC(2026, 0, 4, 0, 0)
-  buildMonthSequence(store, 'acct-1', now)
-  assert.deepEqual(store['acct-1:month'].points, [{ t: Date.UTC(2026, 0, 3, 1, 0), v: 100 }])
-})
-
-test('场景: 月窗口月界取本地时区月初零点,跨月点剔除', () => {
-  const store = newSequenceStore()
-  const monthStart = new Date(2026, 2, 1).getTime()
-  const beforeMonth = monthStart - HOUR
-  appendPoint(store, 'acct-1:balance', beforeMonth, 10)
-  appendPoint(store, 'acct-1:balance', monthStart, 20)
-  buildMonthSequence(store, 'acct-1', monthStart + HOUR)
-  assert.deepEqual(store['acct-1:month'].points, [{ t: monthStart, v: 20 }], '上月末尾点不进本月窗口')
 })
 
 test('场景: 粒度毫秒与留存点数表', () => {

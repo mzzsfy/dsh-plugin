@@ -182,7 +182,10 @@ export function createCatalog({ state, getControl = state.get, router, executor,
       if (items.some(s => !securitySchema.safeParse(s).success || s.exchange !== market)) fail('BAD_PAYLOAD', '目录来源返回不受支持的证券身份', 502)
       const width = build?.width ?? items.length, count = seen.size + items.length
       const ids = new Set(items.map(s => s.id))
-      // 所有条件检查通过后才接纳整页。短页、重页、空页一律不能推进断点。
+      // 所有条件检查通过后才接纳整页: 短页、重页、空页一律不能推进断点。
+      // 短页判定用首轮宽度当基准: 上游按固定页宽分页, 最后一页之外给不满就是被截断了。
+      // valid 由适配器给出, 分页与单页模式都必须产出 —— 它承载的是"行数够但身份不合规"这类
+      // 本层看不见的失效(上游混入别的市场的行, 被适配器丢掉了)
       if (page.valid === false || ids.size !== items.length || items.some(s => seen.has(s.id)) || items.length !== Math.min(width, total - seen.size) || !items.length && (total !== 0 || cursor !== 0) || (page.complete === true) !== (count === total)) incomplete('来源未返回完整且不重复的目录页')
       const accepted = [...(build?.items ?? []), ...items]
       if (page.complete === true) {
@@ -223,7 +226,9 @@ export function createCatalog({ state, getControl = state.get, router, executor,
           if (!Array.isArray(batch.items) || capability === 'catalog' && batch.items.some(s => !securitySchema.safeParse(s).success || s.exchange !== market) || capability === 'calendar' && batch.items.some(d => !/^\d{4}-\d{2}-\d{2}$/.test(d.date) || typeof d.isOpen !== 'boolean')) fail('BAD_PAYLOAD', '来源返回不受支持的证券身份', 502)
           const items = batch.items
           if (capability === 'calendar' && batch.complete === false) fail('INCOMPLETE_CALENDAR', '来源未返回完整交易日历，未更新缓存', 502)
-          if (capability === 'catalog' && (batch.complete !== true || new Set(items.map(s => s.id)).size !== items.length || batch.total !== undefined && items.length !== batch.total)) incomplete('来源未返回完整且不重复的目录，未更新缓存')
+          // valid 与分页分支同义: 适配器丢弃过身份不合规的行时, 行数看起来可能仍对得上,
+          // 但它已经是残缺目录, 不能写进正式快照
+          if (capability === 'catalog' && (batch.valid === false || batch.complete !== true || new Set(items.map(s => s.id)).size !== items.length || batch.total !== undefined && items.length !== batch.total)) incomplete('来源未返回完整且不重复的目录，未更新缓存')
           await state.cache.put(`${capability}:${selected.instance.id}:${market}`, { kind: capability, source: selected.instance.id, fetchedAt: now(), payload: { routingRevision: revision, market, complete: batch.complete ?? true, items } })
           if (capability === 'calendar') marketStateCache.clear()
           setBounded(syncAttempts, `${capability}:${market}`, { ok: true, at: now(), revision, failures: 0 }, SYNC_ATTEMPT_LIMIT)
@@ -249,14 +254,17 @@ export function createCatalog({ state, getControl = state.get, router, executor,
   const officialOf = (market, capability) => records(capability).find(r => r.payload.market === market)
   const viewOf = (market, capability, official, build) => {
     const attempt = attemptOf(market, capability), syncing = !!currentFlight(market, capability)
-    const failed = !syncing && attempt?.ok === false
+    // 失败原因不能只在"没在重试"时可见: 自动重试期间 syncing 恒为真, 界面就只剩一句"同步中",
+    // 用户看不到"来源不可达"这种决定性信息, 只能一直等。所以本轮的失败要跟着 syncing 一起报
+    const failed = attempt?.ok === false
     return {
       market, capability, source: build?.source ?? official?.source ?? getControl().routes?.find(r => r.market === market && r.capability === capability)?.primaryInstanceId ?? null,
       complete: official?.payload.complete === true, fetchedAt: official?.fetchedAt ?? null,
       stale: !!official && now() - official.fetchedAt >= (capability === 'calendar' ? CALENDAR_TTL : CATALOG_TTL),
       syncing, progress: build ? { loaded: build.payload.items.length, total: build.payload.total } : null,
       syncError: failed ? attempt.error : null, syncAttemptAt: failed ? attempt.at : null,
-      retryAfterMs: failed ? retryWait(attempt, false) : 0,
+      // 重试中不带等待毫秒: 那会让界面以为"再过 N 秒就好", 而实际要等的是源恢复
+      retryAfterMs: failed && !syncing ? retryWait(attempt, false) : 0,
     }
   }
   return {

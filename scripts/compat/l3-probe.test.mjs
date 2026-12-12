@@ -12,7 +12,7 @@ import {
   matchField,
   readPath,
 } from './l3-assert.mjs'
-import { EXTERNAL_SUPPLY_HIDDEN_BROKEN, classifyNavCells, isExternalSupplyCell, isGearSvg } from './l3-checks.mjs'
+import { EXTERNAL_SUPPLY_HIDDEN_BROKEN, classifyNavCells, isExternalSupplyCell, isGearSvg, matchesWhitelistHint } from './l3-checks.mjs'
 import { countNonHostConsole, judgePackage } from './l3-run.mjs'
 
 test('readPath 读嵌套字段、数组下标,缺失返回 undefined', () => {
@@ -302,6 +302,53 @@ test('judgePackage #3:普通齿轮未被接管仍判失败(残差口径未被放
   assert.equal(check.ok, false)
   assert.deepEqual(check.actual.residual, ['漏接管分区'])
   assert.equal(check.findings.length, 0)
+})
+
+test('matchesWhitelistHint 认产品现行/历史两版文案,拒绝放宽语义与无否定句式', () => {
+  // 2ba11b9 起的现行文案与 bd79373 的上一版文案,语义同为「白名单不放宽兼容门槛」
+  assert.equal(matchesWhitelistHint('安全模式升级时保留选中的插件；白名单不会豁免兼容检查。'), true)
+  assert.equal(matchesWhitelistHint('保留旧版设置；当前不参与升级，也不能绕过插件兼容检查。'), true)
+  assert.equal(matchesWhitelistHint('白名单也不能豁免兼容性检查。'), true)
+  // 只是提到兼容检查、没有豁免否定,不算通过
+  assert.equal(matchesWhitelistHint('安全模式升级时保留选中的插件。'), false)
+  assert.equal(matchesWhitelistHint('升级前会执行兼容检查。'), false)
+  // 放宽语义(受/无关)与旧版「不被自动禁用」句式不得误判为通过
+  assert.equal(matchesWhitelistHint('白名单插件不受兼容检查约束。'), false)
+  assert.equal(matchesWhitelistHint('白名单与兼容检查无关。'), false)
+  assert.equal(matchesWhitelistHint('勾选即保存;白名单插件不会被安全模式自动禁用。不兼容时安全模式不可用。'), false)
+  assert.equal(matchesWhitelistHint(null), false)
+})
+
+// maintain #12 夹具:取自 .compat/0.2.2-rc.5/l3-dsh-maintain.json 的 c12-fields 实采值
+const c12Rows = (whiteHint) => [
+  { label: '轮询间隔', ph: '21600', unit: '秒', hint: '0 表示仅手动检查|最小生效粒度 60 秒', boxes: 0 },
+  { label: '镜像地址', ph: 'https://registry.npmjs.org', unit: null, hint: '', boxes: 0 },
+  { label: '安全模式白名单', ph: null, unit: null, hint: whiteHint, boxes: 20 },
+]
+const c12Results = (whiteHint) => [
+  { name: 'c12-fields', ok: true, value: c12Rows(whiteHint) },
+  { name: 'panel-scan', ok: true, value: { failBanner: false, panel: true, counts: {}, textHits: {} } },
+]
+const maintainChecks = (whiteHint) => judgePackage('dsh-maintain', {
+  results: c12Results(whiteHint),
+  consoleErrors: [],
+  consoleDetails: [],
+}).checks
+
+test('maintain #12:产品现行文案(白名单不会豁免兼容检查)判通过', () => {
+  const check = maintainChecks('安全模式升级时保留选中的插件；白名单不会豁免兼容检查。').find((entry) => entry.id === 12)
+  assert.equal(check.ok, true)
+})
+
+test('maintain #12:上一版文案(不能绕过插件兼容检查)同样判通过', () => {
+  const check = maintainChecks('保留旧版设置；当前不参与升级，也不能绕过插件兼容检查。').find((entry) => entry.id === 12)
+  assert.equal(check.ok, true)
+})
+
+test('maintain #12:hint 缺少「不豁免兼容检查」语义时判失败', () => {
+  const check = maintainChecks('安全模式升级时保留选中的插件。').find((entry) => entry.id === 12)
+  assert.equal(check.ok, false)
+  assert.match(check.expected, /不豁免兼容检查/)
 })
 
 test('countNonHostConsole 剔除 /login 噪声、负例探针 URL 与登记噪声文本', () => {

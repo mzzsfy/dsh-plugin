@@ -1,4 +1,4 @@
-// 启动扫描重试节奏:1s→60s 指数退避,freshMs 只当总窗口
+// 启动扫描只跑一轮:不再按 1s→60s 退避重扫目录
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
@@ -59,22 +59,66 @@ function createContext(query) {
   }
 }
 
-test('启动扫描按 1s→60s 指数退避,且不越过 freshMs 总窗口', async () => {
+test('启动扫描只跑一轮:服务未就绪也不重扫目录', async () => {
   const clock = createClock()
   const realSetTimeout = globalThis.setTimeout
   const realClearTimeout = globalThis.clearTimeout
   const realNow = Date.now
-  const { ctx, effects } = createContext({ listSessions: async () => [], observeSession: async () => undefined })
+  let lists = 0
+  const { ctx, effects } = createContext({
+    listSessions: async () => {
+      lists += 1
+      return []
+    },
+    observeSession: async () => undefined,
+  })
   globalThis.setTimeout = clock.setTimeout
   globalThis.clearTimeout = clock.clearTimeout
   Date.now = clock.now
   try {
-    // 首轮永远重试(全量回退空列表可能只是服务未就绪),窗口设为 120s
     await apply(ctx, { scanOnBoot: true, freshMs: 120_000 })
     const delays = []
-    // 冷启动延迟 + 退避序列;最后一跳按剩余窗口截断
     while (clock.timers.size > 0) delays.push(await clock.runNext())
-    assert.deepEqual(delays, [5_000, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 52_000])
+    assert.deepEqual(delays, [5_000], '冷启动只排一次扫描,失败不再退避重试')
+    assert.equal(lists, 1)
+  } finally {
+    for (const dispose of effects) dispose?.()
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+    Date.now = realNow
+  }
+})
+
+test('设置更新不重开已收工的一轮,只有重新开启扫描才重开', async () => {
+  const clock = createClock()
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const realNow = Date.now
+  let lists = 0
+  const listeners = new Map()
+  const { ctx, effects } = createContext({
+    listSessions: async () => {
+      lists += 1
+      return []
+    },
+    observeSession: async () => undefined,
+  })
+  ctx.on = (name, handler) => {
+    listeners.set(name, handler)
+    return () => listeners.delete(name)
+  }
+  globalThis.setTimeout = clock.setTimeout
+  globalThis.clearTimeout = clock.clearTimeout
+  Date.now = clock.now
+  try {
+    await apply(ctx, { scanOnBoot: true, freshMs: 120_000 })
+    await clock.runNext()
+    assert.equal(lists, 1)
+    assert.equal(clock.timers.size, 0, '一轮之后不再留定时器')
+
+    listeners.get('loader/volatile-update')?.()
+    await Promise.resolve()
+    assert.equal(clock.timers.size, 0, '普通设置更新不得重开已经收工的一轮')
   } finally {
     for (const dispose of effects) dispose?.()
     globalThis.setTimeout = realSetTimeout

@@ -15,7 +15,7 @@ import {
   parseNewApi,
   extractCustom,
 } from './parsers.mjs'
-import { readingToSnapshots, appendPoint, buildMonthSequence, newSequenceStore } from './history.mjs'
+import { readingToSnapshots, appendPoint, newSequenceStore } from './history.mjs'
 import { withRouteGate } from './route-gate.mjs'
 import { createHistoryStore } from './historyStore.mjs'
 import { createAtomicWriter } from './atomicFile.mjs'
@@ -749,7 +749,6 @@ export function apply(ctx, configRef) {
     for (const snap of snaps) {
       appendPoint(history, account.id + ':' + snap.suffix, queriedAt, snap.value, queriedAt)
     }
-    buildMonthSequence(history, account.id, queriedAt)
     return persistHistory()
   }
 

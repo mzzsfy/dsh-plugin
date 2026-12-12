@@ -229,11 +229,13 @@ export async function scanListeningPorts(options = {}) {
 
 export async function probeTcpPort(port, options = {}) {
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS
+  // 缺省主机交给 Node 做地址族自动选择, 本机双栈应用与远端目标走同一条路径
+  const host = options.host ?? 'localhost'
   const checkedAt = new Date().toISOString()
   const startedAt = Date.now()
   return await new Promise((resolve) => {
     let settled = false
-    const socket = net.connect({ host: 'localhost', port, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 })
+    const socket = net.connect({ host: host === '' ? 'localhost' : host, port, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 250 })
     const finish = (result) => {
       if (settled) return
       settled = true

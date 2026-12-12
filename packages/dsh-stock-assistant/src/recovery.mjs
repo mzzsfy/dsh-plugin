@@ -19,7 +19,7 @@ export function createRecovery({ getConfig, router, executor, canProbe = () => t
         let ready = false, failure
         const current = () => getConfig().routingRevision === routingRevision && router.selections()[route.id]?.routeEpoch === epoch
         try {
-          const result = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, signal, deadline: deadlineOf(), beforeDispatch: () => {
+          const result = await executor.run(instance, route.capability, { market: route.market }, { probe: true, signal, deadline: deadlineOf(), beforeDispatch: () => {
             if (!current() || !canProbe(route, instance, routingRevision)) throw new StockError('CANCELLED', '回探目标已变化', 503, { local: true })
           } })
           // 探针必须由同名能力产出。

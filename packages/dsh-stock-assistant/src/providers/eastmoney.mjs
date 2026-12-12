@@ -8,6 +8,7 @@ const DEFAULT_ENDPOINTS = {
   search: 'https://searchapi.eastmoney.com/api/suggest/get',
   kline: 'https://push2his.eastmoney.com/api/qt/stock/kline/get',
   trend: 'https://push2his.eastmoney.com/api/qt/stock/trends2/get',
+  info: 'https://np-listapi.eastmoney.com/comm/web/getFastNewsList',
 }
 const endpointOf = (ctx, key) => ctx.endpoints?.[key] || DEFAULT_ENDPOINTS[key]
 // suggest 接口的公开站点参数(不是本插件凭据), 两处调用必须同源
@@ -24,8 +25,9 @@ function usSecidPrefixes(security, ctx) {
 const secidFor = (security, ctx) => isUSExchange(security.exchange) ? `${usSecidPrefixes(security, ctx)[0]}.${security.code}` : `${SECID_PREFIX[security.exchange]}.${security.code}`
 // klt 周期映射(实测): 日101/周102/月103; trends2 无 klt。
 const KLT = { '1d': 101, '1w': 102, '1M': 103 }
-// 目录 fs 按市场给出; 英股 m:155 含债券与结构性产品, 加 t:1 只取股票; 日韩不支持 t: 细分, 全量即股票
-const LIST_FS = { XSHG: 'm:1+t:2,m:1+t:23', XSHE: 'm:0+t:6,m:0+t:80', XHKG: 'm:116+t:3,m:116+t:4', XNAS: 'm:105+t:1', XNYS: 'm:106+t:1,m:107+t:1', XJPX: 'm:176', XKRX: 'm:177', XLON: 'm:155+t:1' }
+// 目录 fs 按市场给出; 英股 m:155 含债券与结构性产品, 加 t:1 只取股票; 日韩不支持 t: 细分, 全量即股票。
+// 沪深两支把基金分类一并收进目录(t:1 股票/t:2 基金/t:23 指数与 ETF; 深市基金在 t:6/t:80), 按代码形态收录, 不做品种筛选
+const LIST_FS = { XSHG: 'm:1+t:1,m:1+t:2,m:1+t:23', XSHE: 'm:0+t:6,m:0+t:80', XHKG: 'm:116+t:3,m:116+t:4', XNAS: 'm:105+t:1', XNYS: 'm:106+t:1,m:107+t:1', XJPX: 'm:176', XKRX: 'm:177', XLON: 'm:155+t:1' }
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const isCount = value => (typeof value === 'number' || typeof value === 'string' && /^\d+$/.test(value)) && Number.isSafeInteger(Number(value)) && Number(value) >= 0
 
@@ -46,26 +48,18 @@ function validateStatus(body) {
   if (Number(body.rc) !== 0) throw new StockError('NETWORK', '东财未能处理请求', 502, { retryable: true })
 }
 
-// Classify 是按市场的类型串(AStock/HK/JPX/KRX/LSE 等), 非股票只有债券与基金是显式类型;
-// 英股债券的 Classify 同样是 LSE, 只能靠 SecurityTypeName 的中文类别排除。
-// 三板(NEEQ)共用深市市场号, 收进来会被当成深 A, 一并排除。
-const NON_EQUITY_CLASSIFY = /bond|fund|warrant|option|neeq|index/i
-const NON_EQUITY_TYPE = /债券|权证|票据|期权|三板|指数/
-// 搜索仍收录 ETF。未提供 Classify 的来源沿用市场号及代码校验, 此时中文类别不参与判断(历史契约要求保留这类行)。
-const isSearchInstrument = row => row.Classify == null || row.Classify === '' || typeof row.Classify === 'string' && !NON_EQUITY_CLASSIFY.test(row.Classify.trim()) && !NON_EQUITY_TYPE.test(String(row.SecurityTypeName ?? ''))
+// 搜索联想只按代码形态与市场号校验, 不做品种筛选: 沪深 ETF 在场内与股票同一代码空间,
+// 上游把它们标成 Fund/基金, 港股则根本没有可判别的品种字段(ETF 与权证同为 HK/港股, 只靠名称区分)。
+// 任何按品类或名称的筛选都会把 513130 这类票挡在候选之外, 而同号证券由交易所与代码天然区分。
+// 形态不符的行照旧丢弃; 来源原样给出数据行(含畸形行)时就不再判结构异常, 只有整表一个对象都没有才算来源坏了
 function suggestRows(body) {
   const table = body.QuotationCodeTable
   if (table === null) return []
   if (isObject(table)) {
     if (table.Data === null) return []
     if (Array.isArray(table.Data)) {
-      const rows = table.Data.filter(row => {
-        if (!isObject(row) || !isCount(row.MktNum) || typeof row.Code !== 'string' || !row.Code.trim() || typeof row.Name !== 'string' || !row.Name.trim()) return false
-        if (row.Classify != null && typeof row.Classify !== 'string') return false
-        const meta = MARKET_META[EXCHANGE_BY_PREFIX[row.MktNum]]
-        return !meta || !isSearchInstrument(row) || meta.codePattern.test(row.Code)
-      })
-      if (!table.Data.length || rows.length) return rows
+      const rows = table.Data.filter(row => isObject(row) && isCount(row.MktNum) && typeof row.Code === 'string' && row.Code.trim() !== '' && typeof row.Name === 'string' && row.Name.trim() !== '' && (row.Classify == null || typeof row.Classify === 'string') && (MARKET_META[EXCHANGE_BY_PREFIX[row.MktNum]]?.codePattern.test(row.Code) ?? true))
+      if (!table.Data.length || rows.length || table.Data.some(row => isObject(row))) return rows
     }
   }
   throw new StockError('BAD_PAYLOAD', '搜索字段结构异常', 502)
@@ -127,7 +121,7 @@ async function getJson(ctx, url) {
   return body
 }
 export const eastmoney = {
-  descriptor: { adapterId: 'eastmoney', capabilities: ['quotes', 'catalog', 'search', 'kline', 'trend'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'], instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '东方财富公开接口：免凭据，八市场目录，行情/K线/分时/搜索，非官方无SLA', endpointKeys: [{ key: 'quotes', label: '行情批量' }, { key: 'list', label: '证券目录' }, { key: 'search', label: '搜索联想' }, { key: 'kline', label: 'K线历史' }, { key: 'trend', label: '分时' }] },
+  descriptor: { adapterId: 'eastmoney', capabilities: ['quotes', 'catalog', 'search', 'kline', 'trend', 'info'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON'], instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '东方财富公开接口：免凭据，八市场目录，行情/K线/分时/搜索/快讯，非官方无SLA', endpointKeys: [{ key: 'quotes', label: '行情批量' }, { key: 'list', label: '证券目录' }, { key: 'search', label: '搜索联想' }, { key: 'kline', label: 'K线历史' }, { key: 'trend', label: '分时' }, { key: 'info', label: '7×24 快讯' }] },
   async probe(request, ctx) {
     if (request.capability === 'catalog' || request.capability === 'search') {
       // 探针词按市场用代表证券代码(茅台/平安只对沪深有效, 其他市场返回 0 项会误判 denied)。
@@ -237,7 +231,9 @@ export const eastmoney = {
       complete = items.length === total && !hasDrift && !dropped
       if (items.length >= total || diff.length === 0) break
     }
-    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], complete, total }
+    // valid 在分页模式下同样要产出: 上游给了行但身份不合规(混入别的市场/代码形态不符)时,
+    // 行数看起来是够的, 只有 dropped 能指出这一页不能用; catalog 据此拒页并重试原游标
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], valid: !dropped, complete, total }
   },
   async search(request, ctx) {
     // 不限市场时扩大候选量: 单次响应要覆盖调用方负责的多个市场
@@ -248,7 +244,7 @@ export const eastmoney = {
     for (const row of suggestRows(body)) {
       const exchange = EXCHANGE_BY_PREFIX[row?.MktNum]
       const meta = MARKET_META[exchange]
-      if (!meta || (request.market && exchange !== request.market) || !isSearchInstrument(row)) continue
+      if (!meta || (request.market && exchange !== request.market)) continue
       if (typeof row.Code !== 'string' || !meta.codePattern.test(row.Code) || typeof row.Name !== 'string' || !row.Name.trim()) continue
       if (isUSExchange(exchange)) ctx.usSymbols?.set(`US:${row.Code}`, usSymbolOf(row, ctx.now()))
       items.push(makeSecurity(exchange, row.Code, row.Name, { cnspell: typeof row.PinYin === 'string' ? row.PinYin.toLowerCase() : '', catalogSource: request.providerInstanceId }))
@@ -282,8 +278,34 @@ export const eastmoney = {
   async resolveUsSecid(request, ctx) {
     const url = `${endpointOf(ctx, 'search')}?input=${encodeURIComponent(request.code)}&type=14&token=${SUGGEST_TOKEN}&count=5`
     const body = await getJson(ctx, url)
-    const row = suggestRows(body).find(r => r?.Code === request.code && marketMatchesUS(request.market, r.MktNum) && isSearchInstrument(r))
+    const row = suggestRows(body).find(r => r?.Code === request.code && marketMatchesUS(request.market, r.MktNum))
     return row ? usSymbolOf(row, ctx.now()) : null
+  },
+  // 7×24 快讯: 与行情共用实例与预算, 但条目不携带证券身份, 因此不进任何行情路由的降级判断。
+  // since 按来源时间做增量: 上游一次只给最新一页, 客户端断线重连后靠它补齐而不是全量重拉
+  async info(request, ctx) {
+    const body = await getJson(ctx, `${endpointOf(ctx, 'info')}?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=50&req_trace=${Date.now()}`)
+    const rows = body?.data?.fastNewsList
+    if (!Array.isArray(rows) || rows.some(row => row === null || typeof row !== 'object' || typeof row.code !== 'string' || typeof row.showTime !== 'string' || typeof row.title !== 'string')) {
+      throw new StockError('BAD_PAYLOAD', '快讯字段结构异常', 502)
+    }
+    const items = rows.map(row => {
+      const at = zonedUnixSeconds(row.showTime, SOURCE_ZONE)
+      if (at === null) throw new StockError('BAD_PAYLOAD', '快讯时间字段异常', 502)
+      return {
+        id: row.code, at,
+        title: row.title.trim(),
+        digest: typeof row.digest === 'string' ? row.digest.trim() : '',
+        url: typeof row.url_unique === 'string' && /^https?:\/\//.test(row.url_unique) ? row.url_unique : null,
+        // 来源用 titleColor 区分重要性: 只把"非 0"当作重要, 缺字段时按普通处理, 不猜测
+        important: row.titleColor != null && String(row.titleColor) !== '0',
+      }
+    }).filter(item => item.title)
+    const since = Number.isFinite(request.since) ? Number(request.since) : null
+    const fresh = since === null ? items : items.filter(item => item.at > since)
+    // 倒序由来源保证, 这里再排一次: since 过滤后顺序不能依赖上游
+    fresh.sort((a, b) => b.at - a.at)
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items: fresh }
   },
   async trend(request, ctx) {
     const body = await this.withUsFallback(request, ctx, secid => `${endpointOf(ctx, 'trend')}?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=${TREND_FIELDS}&iscr=0&ndays=1`, 'trends', '分时')

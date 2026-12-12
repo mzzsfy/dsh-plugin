@@ -8,11 +8,13 @@ export function judgeProbeText(text) {
   return WORKSPACE_TEXT.test(text) && !text.includes(FAIL_BANNER)
 }
 
-// activation 快照判定:全 live 且 findings 0(语义 = run.mjs:207/:649 的精确形态,
-// findingsCount 缺失即 false,禁止 ?? 折叠)
+// activation 快照判定。findings 面只在 dsh-market 存在;宿主清单源固定
+// findingsAvailable=false,此时只判 liveAll(降级痕迹由 result.json 的
+// findingsAvailable/source 承担,不在这里折叠成通过)。
+// findingsAvailable 缺省按 true:findingsCount 缺失或非 0 仍为 false,禁止 ?? 折叠(M3)
 export function judgeActivationSnapshot(snapshot) {
-  return snapshot !== null && snapshot !== undefined
-    && snapshot.liveAll === true && snapshot.findingsCount === 0
+  if (snapshot === null || snapshot === undefined || snapshot.liveAll !== true) return false
+  return snapshot.findingsAvailable === false || snapshot.findingsCount === 0
 }
 
 // 上游留档判定:任一请求行命中对话通道前缀(ambient GET /models 不算)。

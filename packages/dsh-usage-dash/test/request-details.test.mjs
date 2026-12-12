@@ -83,7 +83,11 @@ test('最近请求的六张汇总卡分别提示统计口径，速度显示可�
     assert.match(cards[index].props.text, hint)
     assert.equal(cards[index].props.tipClassName, 'ud-request-metric-hint')
   }
-  assert.equal(cards[3].children[2].children[0], '1/1 条可信')
+  // 可信计数跟在标题「速度」后面同一行,读数行只留速度本身
+  assert.equal(cards[3].children[0].children.length, 2)
+  assert.equal(cards[3].children[0].children[1].children[0], '1/1可信')
+  assert.equal(cards[3].children[0].children[1].props.className, 'ud-request-metric-detail')
+  assert.equal(cards[3].children[1].children[0], '8 tok/s')
 })
 
 test('详情速度只给低可信估值添加星号与说明，缺数据时显示占位', () => {
@@ -123,7 +127,7 @@ test('低可信请求各按同模型可信均速计算权重，模型无可信�
   assert.ok(Math.abs(summarizeRequests([...rows].reverse(), []).speed - expected) < 1e-9)
   const speedCard = renderSummary(rows)[3]
   assert.equal(speedCard.children[1].children[0], '375 tok/s')
-  assert.equal(speedCard.children[2].children[0], '3/6 条可信')
+  assert.equal(speedCard.children[0].children[1].children[0], '3/6可信')
 })
 
 test('对数权重使均速接近舍入边界时，详情与底栏按同一投影顺序汇总', () => {

@@ -32,7 +32,9 @@ test('S01 港美报价按各自列义解析,币种随市场派生', async () => 
   assert.equal(us.volume, '17954387')
   assert.equal(us.amount, null, '美股来源不给成交额')
   assert.equal(us.amountUnit, 'USD')
-  assert.equal(us.quoteAt, '2026-11-05T15:27:35.000Z')
+  // 美股端点回的是美东墙上时间: f[3] 的 23:27:35 与同行的 "Nov 05 10:27AM EST" 相差 13 小时,
+  // 按 +08:00 读会把时刻算早十几个小时, 让延迟判定误报成实时
+  assert.equal(us.quoteAt, '2026-11-06T04:27:35.000Z', '美股时间按美东解析')
 })
 
 test('S02 沪深列义不因多市场改造而漂移', async () => {

@@ -30,8 +30,10 @@ function makeTunnelsApi() {
     async listPorts() {
       return { supported: true, scannedAt: 't', items: [{ port: 8090, process: 'collectord.exe', dev: true, tunnelNames: [] }] }
     },
-    async probePort(port) {
+    async probePort(port, host) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'port 须为 1..65535 整数' }
+      // 远端目标一律判离线: 真探本机会把「host 没被透传」这个缺陷掩盖成 listening
+      if (host !== undefined && host !== '') return { ok: true, listening: false, health: { state: 'offline', host } }
       return { ok: true, listening: port === 8090, health: { state: port === 8090 ? 'online' : 'offline' } }
     },
     close({ name }) {
@@ -151,6 +153,10 @@ test('GET ports 与 probe 透传业务面', async () => {
   const probe = await call(api, 'GET', '/api/tunnel/probe?port=8090')
   assert.equal(probe.status, 200)
   assert.equal(probe.payload.listening, true)
+  const remote = await call(api, 'GET', '/api/tunnel/probe?port=8090&host=10.0.0.5')
+  assert.equal(remote.status, 200)
+  assert.equal(remote.payload.health.host, '10.0.0.5', 'host 必须透传到业务面, 否则远端探活退化成探本机')
+  assert.equal(remote.payload.listening, false)
   const bad = await call(api, 'GET', '/api/tunnel/probe?port=70000')
   assert.equal(bad.status, 400)
   assert.match(bad.payload.error, /1..65535/)

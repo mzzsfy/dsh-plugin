@@ -1,7 +1,7 @@
 // 雪球公开行情接口适配器:quotes(沪深港美)。
 // 与新浪/东财的差别:同一请求可混装多市场,且额外给出换手率/振幅/市值/总股本。
 // 接口需要 xq_a_token cookie,匿名访问首页即可拿到,本适配器惰性获取并按 TTL 缓存。
-import { normalizeQuote, numberOrNull, StockError } from '../market-model.mjs'
+import { normalizeQuote, numberOrNull, MARKET_META, StockError } from '../market-model.mjs'
 const ENDPOINT = 'https://stock.xueqiu.com/v5/stock/batch/quote.json'
 const HOME = 'https://www.xueqiu.com/'
 const HEADERS = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' }
@@ -63,7 +63,9 @@ export const xueqiu = {
         securityId: security.id, providerInstanceId: request.providerInstanceId, adapterId: 'xueqiu', providerSymbol: row.symbol,
         last: row.current, previousClose: row.last_close, open: row.open, high: row.high, low: row.low,
         volume: volume === null ? null : String(Math.round(volume)), volumeUnit: 'share',
-        amount: amount === null ? null : String(Math.round(amount)), amountUnit: String(row.currency || ''),
+        // 币种从市场派生, 不取上游行内字段: 雪球多市场混装时该列可能整行为空,
+        // 而东财/腾讯/新浪都是按 MARKET_META 派生, 这里取上游会造成来源之间的口径分裂
+        amount: amount === null ? null : String(Math.round(amount)), amountUnit: MARKET_META[security.exchange]?.currency ?? null,
         quoteAt: stamp === null ? null : new Date(stamp).toISOString(), timestampKind: 'trade',
         receivedAt: ctx.now(), delayKind: 'unknown', delaySeconds: null, securityState: 'unknown',
         turnoverRate: numberOrNull(row.turnover_rate),

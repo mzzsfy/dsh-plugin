@@ -1,4 +1,4 @@
-import { fail, MARKET_META } from './market-model.mjs'
+import { fail } from './market-model.mjs'
 // 回探节奏: 面板活跃时每隔这么久把所有已降级路由的上级探一遍
 export const RECOVERY_PROBE_MS = 5 * 60 * 1000
 // 探测退避上限: 一个实例连续探不通时, 间隔按倍数涨到这么久就不再涨
@@ -34,9 +34,9 @@ export function createRouter(getConfig, now = Date.now, changed = () => {}) {
   }
   function find(id) { return getConfig().routes.find(r => r.id === id) || fail('NO_ROUTE', '未配置此数据路由', 422) }
   return {
-    // 市场决定证券类型: 调用方只给市场时按 MARKET_META 派生, 股票路径的既有两参调用无需改动
-    select(capability, market, instrument = MARKET_META[market]?.instrument) {
-      const config = getConfig(), route = config.routes.find(r => r.capability === capability && r.market === market && r.instrument === instrument)
+    // 路由只按能力与市场分派: 同一交易所内的股票与场内基金共用代码空间, 品种标签不参与选择
+    select(capability, market) {
+      const config = getConfig(), route = config.routes.find(r => r.capability === capability && r.market === market)
       if (!route) fail('NO_ROUTE', '未配置该市场的数据来源', 422)
       const selected = state(route), instance = config.providers.find(p => p.id === selected.providerInstanceId)
       if (!instance) fail('NO_ROUTE', '引用的数据源不存在', 422)

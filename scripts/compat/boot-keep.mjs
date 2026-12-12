@@ -296,6 +296,7 @@ async function bootOnce() {
       DSH_CRON_BOARD_DATA_DIR: join(workDir, 'data', 'cron-board'),
       DSH_USAGE_PANEL_DATA_DIR: join(workDir, 'data', 'usage-panel'),
       DSH_HISTORY_CACHE_DIR: join(workDir, 'data', 'context-manager-history'),
+      DSH_RUN_DASHBOARD_DATA_DIR: join(workDir, 'data', 'run-dashboard'),
       // gateway LLM 链路凭据:apiKeyEnv 引用名 ECHO_KEY 走进程 env 通道(run.mjs 同款)
       ECHO_KEY: 'echo-compat',
     }),

@@ -1,6 +1,6 @@
 // 币安公开行情适配器:quotes/catalog/kline/trend。免凭据, 官方域名下的公开接口, 无正式合同与SLA;
 // 默认走 data-api.binance.vision(只读行情域, 在 api.binance.com 不可达的网络里仍可用), 可由实例 endpoints 覆盖。
-import { normalizeQuote, makeSecurity, StockError, priceScaleAllowed, MARKET_META } from '../market-model.mjs'
+import { normalizeQuote, makeSecurity, StockError, priceScaleAllowed, priceScaleOf, MARKET_META } from '../market-model.mjs'
 const DEFAULT_ENDPOINTS = {
   quotes: 'https://data-api.binance.vision/api/v3/ticker/24hr',
   symbols: 'https://data-api.binance.vision/api/v3/ticker/price',
@@ -29,6 +29,8 @@ function scaleOfTick(tickSize) {
   if (!priceScaleAllowed(MARKET_META[MARKET], scale)) throw new StockError('BAD_PAYLOAD', '交易对精度超出市场范围', 502)
   return scale
 }
+// 报价精度是合约可交易粒度, 展示位按价格量级分档: 直接照抄 8 位会把 BTC 读成一串没意义的分位小数
+const displayScaleOfTick = tickSize => priceScaleOf(MARKET_META[MARKET], scaleOfTick(tickSize))
 function assertSymbol(code) {
   if (!MARKET_META[MARKET].codePattern.test(code)) throw new StockError('INVALID_PARAM', '币安交易对代码无效', 400)
   return code
@@ -125,8 +127,8 @@ export const binance = {
         if (row.status !== 'TRADING' || row.quoteAsset !== 'USDT' || row.isSpotTradingAllowed === false) continue
         if (Array.isArray(row.permissions) && row.permissions.length && !row.permissions.includes('SPOT')) continue
         if (!batch.includes(row.symbol)) continue
-        const priceScale = scaleOfTick(row.filters?.find(filter => filter.filterType === 'PRICE_FILTER')?.tickSize)
-        items.set(row.symbol, makeSecurity(MARKET, row.symbol, `${row.baseAsset}/USDT`, { priceScale, catalogSource: request.providerInstanceId }))
+        const tickScale = displayScaleOfTick(row.filters?.find(filter => filter.filterType === 'PRICE_FILTER')?.tickSize)
+        items.set(row.symbol, makeSecurity(MARKET, row.symbol, `${row.baseAsset}/USDT`, { priceScale: tickScale, catalogSource: request.providerInstanceId }))
       }
     }
     // 交易对随时可能下架: 缺失批次不是错误, 但全空说明来源形态已变

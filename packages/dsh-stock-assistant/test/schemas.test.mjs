@@ -14,11 +14,21 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   assert.equal(control.providers.length, 6, '四个股票免凭据源 + 币安 + LBank')
   assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['binance', 'eastmoney', 'lbank', 'sina', 'tencent', 'xueqiu'])
   for (const p of control.providers) { assert.equal(p.credentialRef, null, '默认实例不需要凭据'); assert.ok(p.budget.requestsPerMinute > 0) }
-  assert.equal(control.routes.length, EQUITY.length * 5 + 8, '股票五能力 + 两个虚拟币市场各四能力')
+  // 板块只有新浪有沪深这一份数据: 两条市场路由, 其他市场没有板源因而不建路由
+  assert.equal(control.routes.length, EQUITY.length * 5 + 8 + 1 + 2, '股票五能力 + 两个虚拟币市场各四能力 + 一条全局快讯 + 沪深各一条板块')
+  const flowRoutes = control.routes.filter(route => route.capability === 'flow')
+  assert.deepEqual(flowRoutes.map(r => r.market).sort(), ['XSHE', 'XSHG'], '板块只覆盖沪深')
+  assert.deepEqual(flowRoutes.map(r => r.primaryInstanceId), ['sn-backup', 'sn-backup'])
+  // 快讯是全局能力: 不绑市场, 一个实例一条, 主源是东财
+  const infoRoutes = control.routes.filter(route => route.capability === 'info')
+  assert.equal(infoRoutes.length, 1, '快讯只有一条全局路由')
+  assert.equal(control.providers.find(p => p.id === infoRoutes[0].primaryInstanceId)?.adapterId, 'eastmoney')
+  assert.equal(infoRoutes[0].failoverMode, 'off')
   for (const m of EQUITY) for (const capability of ['search', 'quotes', 'kline', 'trend', 'catalog']) {
     const r = control.routes.find(route => route.market === m && route.capability === capability)
     assert.ok(r, `${m} 缺 ${capability} 路由`)
-    assert.equal(r.instrument, 'equity')
+    // 路由只按能力与市场分派: 同市场的股票与场内 ETF 共用一条, 不写品种
+    assert.equal(r.instrument, undefined)
     const expected = capability === 'catalog' && (m === 'XSHG' || m === 'XSHE') ? 'sina' : 'eastmoney'
     assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, expected, `${m}/${capability} 主源`)
   }
@@ -27,7 +37,7 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   for (const [market, adapterId] of Object.entries(cryptoSourceOf)) for (const capability of ['catalog', 'quotes', 'kline', 'trend']) {
     const r = control.routes.find(route => route.market === market && route.capability === capability)
     assert.ok(r, `${market} 缺 ${capability} 路由`)
-    assert.equal(r.instrument, 'crypto')
+    assert.equal(r.instrument, undefined)
     assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, adapterId, `${market}/${capability} 主源`)
   }
   assert.ok(!control.routes.some(route => ['BINANCE', 'LBANK'].includes(route.market) && (route.capability === 'search' || route.capability === 'calendar')))
@@ -70,8 +80,9 @@ test('marketSchema 全市场且 routeSchema 引用同源', () => {
   assert.deepEqual(marketSchema.options, markets)
   for (const m of markets) assert.doesNotThrow(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', m, 'quotes'), primaryInstanceId: 'ts-one' }] }))
   assert.throws(() => parseConfiguration({ providers: [provider()], routes: [route('ts-one', 'XAMEX', 'quotes')] }))
-  // 证券类型必须与市场匹配: 股票市场配不了 crypto 路由
-  assert.throws(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', 'XSHG', 'quotes'), instrument: 'crypto' }] }))
+  // 路由不按品种分叉: 快照里残留任意品种标签都能读入, 同一市场也不能出现第二条同能力路由
+  assert.doesNotThrow(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', 'XSHG', 'quotes'), instrument: 'crypto' }] }))
+  assert.throws(() => parseConfiguration({ providers: [provider()], routes: [route('ts-one', 'XSHG', 'quotes'), { ...route('ts-one', 'XSHG', 'quotes'), id: 'xshg-quotes-2' }] }), e => e.code === 'DUPLICATE_ROUTE')
 })
 
 test('kline 路由允许备源而 catalog 仍拒绝', () => {
@@ -123,11 +134,14 @@ test('K8 parseConfiguration 错误透出首个问题路径与全部 issue', () =
   }
 })
 
-// 只有控制记录进存储, 派生数据全放内存: 单文件因此只有一条十几 KB 的记录
-test('存储只声明控制表, 派生数据不进存储', async () => {
+// 只有控制记录与请求日志进存储: 前者是用户配置, 后者要跨重启存活供排障; 派生数据全放内存
+test('存储声明控制表与请求日志表, 派生数据不进存储', async () => {
   const { domainSpec } = await import('../src/schemas.mjs')
   assert.equal(domainSpec.layout, 'single')
-  assert.deepEqual(Object.keys(domainSpec.tables), ['control'])
+  assert.deepEqual(Object.keys(domainSpec.tables), ['control', 'request_log'])
+  // 加表必须升版本并声明兼容旧版, 否则存量文件会被判为版本不符而打不开
+  assert.equal(domainSpec.version, 2)
+  assert.deepEqual(domainSpec.compatibleVersions, [1])
   assert.equal(domainSpec.invalidRecords, undefined, 'single 布局没有坏记录跳过能力, 别写无效声明')
 })
 
@@ -155,4 +169,16 @@ test('刷新证券的对象形态拒绝与市场不符的代码', () => {
   assert.equal(refreshSecuritiesSchema.safeParse([{ id: 'XSHG:equity:abc', exchange: 'XSHG', code: 'abc' }]).success, false, '沪深代码只能是数字')
   assert.equal(refreshSecuritiesSchema.safeParse([{ id: 'XNAS:equity:aapl', exchange: 'XNAS', code: 'aapl' }]).success, false, '美股代码大写')
   assert.equal(refreshSecuritiesSchema.safeParse([{ id: 'XSHG:equity:600519', exchange: 'XNAS', code: '600519' }]).success, false, '身份与市场不一致')
+})
+
+// 悬浮窗字号要能调: 默认值不能动, 否则老用户升级后字号突变
+test('悬浮窗字号有偏好字段, 默认沿用现状', async () => {
+  const { preferencesSchema, DEFAULT_FLOAT_FONT_SCALE, FLOAT_FONT_SCALES } = await import('../src/schemas.mjs')
+  assert.ok(FLOAT_FONT_SCALES.includes(DEFAULT_FLOAT_FONT_SCALE), '默认值在可选档位里')
+  assert.equal(DEFAULT_FLOAT_FONT_SCALE, 1, '默认就是 1 倍, 升级不改变观感')
+  // 缺字段时归一成默认值, 存量配置读得进来
+  const parsed = preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up' })
+  assert.equal(parsed.floatFontScale, DEFAULT_FLOAT_FONT_SCALE)
+  // 非法档位必须拒, 不能写进配置后渲染成更大或更小
+  assert.throws(() => preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up', floatFontScale: 7 }))
 })

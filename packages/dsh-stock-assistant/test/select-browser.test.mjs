@@ -105,10 +105,20 @@ test('详情分时圆点使用主线坐标，日K可视范围变化重算高低�
   } finally { await tab.close() }
 })
 
+// 顶层「更多操作」只在没有遮罩时可点: 设置弹窗打开时 ssb-overlay 铺满全屏并拦截指针事件,
+// 此时去点它必然撞到 playwright 的可点性检查直到超时。所以先显式确认无遮罩再点,
+// 且等待窗口要短——长超时只会把"前提错了"拖成 30 秒噪音
+const UI_TIMEOUT = 5 * 1000
+async function clickWithoutOverlay(name) {
+  await page.waitForFunction(() => document.querySelector('.ssb-overlay') === null, null, { timeout: UI_TIMEOUT })
+  const button = page.getByRole('button', { name })
+  await button.waitFor({ state: 'visible', timeout: UI_TIMEOUT })
+  await button.click({ timeout: UI_TIMEOUT })
+}
 async function openPreferences() {
-  await page.getByRole('button', { name: '更多操作' }).click()
-  await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('tab', { name: '显示偏好' }).click()
+  await clickWithoutOverlay('更多操作')
+  await page.getByRole('button', { name: '设置', exact: true }).click({ timeout: UI_TIMEOUT })
+  await page.getByRole('tab', { name: '显示偏好' }).click({ timeout: UI_TIMEOUT })
 }
 
 // 菜单开关的确定性条件: aria-expanded 与 listbox hidden 在同一次 React 提交落地。
@@ -124,7 +134,15 @@ async function waitMenuState(label, open) {
 
 // preferences 写盘响应缓冲: 挤兑/CPU 饥饿下"注册等待窗口"与"click 完成"会互相吃掉
 // 30s 时窗, page 级监听从用例开始就缓存全部响应, 断言侧按谓词取事件, 事件永不丢
+// 队列是模块级的, 用例换页时必须清空: 未消费的响应属于上一条用例, 留着会让下一条
+// 取到别人的写盘结果
 const preferenceResponses = []
+// 每条用例开工前沿用同一套清场: 队列清空 + 重载拿到干净运行时
+async function resetPreferenceQueue() {
+  preferenceResponses.length = 0
+  await page.reload()
+  await page.waitForSelector('.ssb-root')
+}
 function trackPreferenceResponses() {
   page.on('response', response => {
     if (response.url().includes('/api/stock-assistant/preferences') && response.request().method() === 'POST') preferenceResponses.push(response)
@@ -142,6 +160,7 @@ async function takePreferenceResponse() {
 }
 
 test('鼠标点开下拉并选择: 菜单进 DOM, 选择后写盘且菜单关闭', async () => {
+  await resetPreferenceQueue()
   await openPreferences()
   const trigger = page.getByRole('combobox', { name: '悬浮盯盘刷新' })
   await trigger.click()
@@ -163,8 +182,10 @@ test('鼠标点开下拉并选择: 菜单进 DOM, 选择后写盘且菜单关闭
 })
 
 test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () => {
-  // 不依赖上一条用例把设置弹窗留着: 单跑本用例也要能过
-  if (!(await page.getByRole('dialog').count())) await openPreferences()
+  // 从确定状态起手: 服务端偏好跨用例累积, 上一条把「悬浮盯盘刷新」改成了 30秒;
+  // 这里要让「刷新间隔」的当前值必然是默认档, 否则 ArrowDown 的落点取决于前序残留
+  await resetPreferenceQueue()
+  await openPreferences()
   const trigger = page.getByRole('combobox', { name: '刷新间隔' })
   // 上一次偏好提交在对账结束前禁用控件；浏览器不会把焦点给 disabled 按钮。
   await page.waitForFunction(() => document.querySelector('[aria-label="刷新间隔"]')?.matches(':enabled'))
@@ -190,6 +211,9 @@ test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () =>
   await page.keyboard.press('Enter')
   const response = await pending
   assert.equal(response.status(), 200)
+  // 写盘后还要 loadPageSnapshot 对账; 控件在 busy.write 归零前是 disabled, trigger 文本
+  // 也可能还停在旧值上, 直接断言会读到覆盖中的中间态
+  await page.waitForFunction(() => document.querySelector('[aria-label="刷新间隔"]')?.innerText.trim() === '30秒')
   assert.match(await trigger.innerText(), /30秒/)
   // 再打开一次, Escape 只收菜单
   await trigger.click()
@@ -209,6 +233,8 @@ test('键盘打开与选择, Escape 只关菜单不关设置弹窗', async () =>
 })
 
 test('点击菜单外关闭下拉, 设置弹窗保持打开', async () => {
+  // 从确定状态起手: 不继承上一条用例留下的弹窗与遮罩
+  await resetPreferenceQueue()
   await openPreferences()
   const trigger = page.getByRole('combobox', { name: '涨跌颜色' })
   const listbox = page.getByRole('listbox', { name: '涨跌颜色' })
@@ -435,6 +461,16 @@ test('自选行情列保持间距，窄面板将次要指标放到下一行', as
     await list.locator('.ssb-row-sub').waitFor()
     assert.match(await list.locator('.ssb-row-sub').textContent(), /开3503\.52高3544\.60低3476\.65/)
     assert.equal(await list.evaluate(node => node.scrollWidth - node.clientWidth), 0)
+    // 收窄档不再给表头, 只剩读数: 涨跌幅胶囊必须包住自己的数字, 右沿停在列沿、不越到涨跌额列上
+    const pct = await list.evaluate(node => {
+      const cell = node.querySelector('.ssb-row-main .ssb-cell-pct')
+      const pill = cell.querySelector('.ssb-pill') || cell
+      const change = node.querySelector('.ssb-row-main .ssb-cell-change')
+      return { pillWidth: pill.getBoundingClientRect().width, cellWidth: cell.getBoundingClientRect().width, gap: change.getBoundingClientRect().left - cell.getBoundingClientRect().right, self: cell.scrollWidth - cell.clientWidth }
+    })
+    assert.ok(pct.pillWidth <= pct.cellWidth, `涨跌幅胶囊不得宽于自己的列：${pct.pillWidth} > ${pct.cellWidth}`)
+    assert.ok(pct.gap >= 7, `涨跌幅与涨跌额之间要留气口：${pct.gap}`)
+    assert.ok(pct.self <= 0, '涨跌幅列自身不溢出')
     await page.setViewportSize({ width: 320, height: 900 })
     assert.ok((await list.getByRole('button', { name: /上证指数/ }).boundingBox()).width >= 80, '极窄面板仍给证券名留出空间')
     assert.equal(await list.getByText('涨跌额-7.67', { exact: true }).isVisible(), true, '涨跌额在次要行仍可见')
@@ -1070,7 +1106,15 @@ test('浮窗更新不牵动面板重渲染', async () => {
     await float.waitFor()
     // SVG 折线没有布局盒子, 只等它挂上 DOM
     await float.locator('.ssb-float-line').first().waitFor({ state: 'attached', timeout: 10000 })
-    await tab.waitForTimeout(500)
+    // 基线必须取在面板稳定之后: 挂载收尾(snapshot 对账、首屏列表渲染)在慢机器上会落在
+    // 固定等待窗口之内, 计入观测期就变成"浮窗牵动面板"的假阳性。这里等面板提交静默下来
+    // 再开始计数, 观测期内除了浮窗没有别的提交来源
+    await tab.waitForFunction(() => {
+      const now = window.__commits?.app || 0
+      const settled = window.__settle
+      if (settled === undefined || settled.count !== now) { window.__settle = { count: now, since: Date.now() }; return false }
+      return Date.now() - settled.since >= 1000
+    }, null, { timeout: 15000 })
     const baseline = await tab.evaluate(() => ({ ...window.__commits }))
     assert.ok((baseline['app'] || 0) > 0, '面板 root 容器键必须真的在计数, 否则断言会空转')
     // 两拍报价窗口: 浮窗每次落值都要提交, 面板一次都不该提交
@@ -1100,11 +1144,12 @@ test('标记保存失败时保留草稿并在原处报错', async () => {
     await page.route(`${base}watchlist`, handler => handler.fulfill({ status: 500, json: { ok: false, error: { code: 'STORAGE_WRITE_FAILED', message: '写入失败' } } }))
     await page.reload()
     await page.locator('.ssb-row').first().click()
-    const form = page.locator('.ssb-overlay .ssb-inline-form').first()
+    // 详情有多个表单块, 按区块定位而不是按出现顺序取首个: 顺序会随界面增删而变
+    const form = page.locator('.ssb-overlay .ssb-block-marks .ssb-inline-form')
     await form.locator('.ssb-input-num').fill('1428')
     await form.getByRole('button', { name: '添加标记' }).click()
     // 就地提示: 顶部横幅在抽屉之下, 用户看不到
-    const markError = page.locator('.ssb-overlay .ssb-form-error').first()
+    const markError = page.locator('.ssb-overlay .ssb-block-marks .ssb-form-error')
     await markError.waitFor({ timeout: 5000 })
     assert.equal(await form.locator('.ssb-input-num').inputValue(), '1428', '失败必须保留草稿')
     assert.match(await markError.innerText(), /写入失败|标记保存失败/)
@@ -1113,13 +1158,40 @@ test('标记保存失败时保留草稿并在原处报错', async () => {
     await page.unroute(`${base}watchlist`)
     await page.route(`${base}watchlist`, handler => handler.fulfill({ json: { ok: true, data: { revision: 2, unchanged: false } } }))
     await form.getByRole('button', { name: '添加标记' }).click()
-    await page.waitForFunction(() => document.querySelector('.ssb-overlay .ssb-inline-form .ssb-input-num')?.value === '', null, { timeout: 5000 })
+    await page.waitForFunction(() => document.querySelector('.ssb-overlay .ssb-block-marks .ssb-input-num')?.value === '', null, { timeout: 5000 })
     assert.equal(await page.locator('.ssb-overlay .ssb-form-error').count(), 0, '成功后错误提示必须消失')
     // 抽屉里的图表要宿主内置组件, 夹具没有: 只断言与标记无关的异常为零
     assert.deepEqual(errors.filter(message => !/Unexpected token|图表/.test(message)), [])
   } finally {
     await page.unroute(`${base}snapshot`).catch(() => {})
     await page.unroute(`${base}watchlist`).catch(() => {})
+    await page.reload()
+  }
+})
+
+test('品种徽标: 场内 ETF 带徽标, 同市场股票不带', async () => {
+  const base = '**/api/stock-assistant/'
+  const etf = { id: 'XSHG:equity:513130', exchange: 'XSHG', code: '513130', officialName: '恒生科技ETF华泰柏瑞', currency: 'CNY', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const stock = { id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519', officialName: '贵州茅台', currency: 'CNY', priceScale: 2, timezone: 'Asia/Shanghai' }
+  let routingRevision = 0
+  try {
+    await page.route(`${base}snapshot`, async handler => {
+      const response = await handler.fetch(), body = await response.json()
+      routingRevision = body.data.routingRevision
+      await handler.fulfill({ response, json: body })
+    })
+    await page.route(`${base}search*`, handler => handler.fulfill({ json: { ok: true, data: { items: [etf, stock], catalogs: [], routingRevision } } }))
+    await page.getByRole('button', { name: '搜索' }).first().click()
+    await page.locator('.ssb-search-input, input[type="search"]').first().fill('恒生')
+    const rows = page.locator('.ssb-candidate')
+    await rows.first().waitFor({ timeout: 5000 })
+    // ETF 与股票共用代码空间, 只能靠徽标区分; 港股无法从代码空间判别品种, 由 species 用例守住不退化成猜测
+    assert.equal(await rows.filter({ hasText: '513130' }).locator('.ssb-species').innerText(), 'ETF')
+    assert.equal(await rows.filter({ hasText: '600519' }).locator('.ssb-species').count(), 0, '普通股票不带徽标')
+  } finally {
+    for (const path of [`${base}search*`, `${base}snapshot`]) await page.unroute(path).catch(() => {})
+    // 共享页面上的视图切换必须显式刷新回收, 否则后续用例停在搜索页找不到列表元素
+    await page.keyboard.press('Escape').catch(() => {})
     await page.reload()
   }
 })

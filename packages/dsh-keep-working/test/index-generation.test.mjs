@@ -559,10 +559,13 @@ test('新代扫到空目录时仍等待旧代在途 resume', async () => {
 
     finishResume()
     await firstScan
-    assert.equal(harness.clock.timers.size, 1, '仍有在途 resume 时，权威空目录不能让扫描收工')
+    assert.equal(harness.clock.timers.size, 0, '一轮扫完不再排队重扫')
+    // 前代物化落地后 agent 已空闲,下一次扫描(运行期或重启)按空闲会话补投
+    harness.restart()
+    await harness.start()
     await harness.clock.runNext()
     assert.equal(harness.state.resumeCalls, 1)
-    assert.equal(harness.followups.length, 1, '新代必须补投已物化 agent 的恢复消息')
+    assert.equal(harness.followups.length, 1, '已物化 agent 的恢复消息不得丢')
   })
 })
 
@@ -622,6 +625,8 @@ test('跨 apply 在途 resume 单飞: 旧代未收敛时新代不得重复 resum
 
     resolveResume()
     await firstScan
+    harness.restart()
+    await harness.start()
     await harness.clock.runNext()
     assert.equal(harness.state.resumeCalls, 1, '旧代收敛后仍只允许一次 resume')
     assert.equal(harness.followups.length, 1, '旧代物化的 agent 必须由新代补投')
@@ -698,11 +703,13 @@ test('HMR 两代重叠: 旧代最终 dispose 不得清空新代仍在等待的 i
       assert.equal(shared.state.resumeCalls, 1, '新代必须等待旧代在途 resume')
       oldGen.ctx.fiber.state = 5
       oldGen.dispose()
-      await newGen.clock.runNext()
-      assert.equal(shared.state.resumeCalls, 1, '旧代最终 dispose 不得清空新代仍在等待的 in-flight resume')
+      assert.equal(__test.streams(shared.home)?.inFlight, 1, '旧代最终 dispose 不得清空新代仍在等待的 in-flight resume')
       resolveOld()
       await oldScan
+      // 旧代物化落地后由新代下一轮扫描补投
+      await newGen.start()
       await newGen.clock.runNext()
+      assert.equal(shared.followups.length, 1, '旧代物化的 agent 必须由新代补投')
     } finally {
       newGen.dispose()
     }

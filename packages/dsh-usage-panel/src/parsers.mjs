@@ -77,9 +77,12 @@ function balanceEntry(currency, total, isAvailable, info) {
     const parsed = toStrictNumber(value)
     return Number.isFinite(parsed) ? parsed : null
   }
+  // total_balance 即可用金额,同时写入 remaining 让下游余额预测拿到可用口径
   return {
     currency,
     total,
+    used: null,
+    remaining: Number.isFinite(total) ? total : null,
     granted: numOrNull(info && info.granted_balance),
     toppedUp: numOrNull(info && info.topped_up_balance),
     isAvailable,

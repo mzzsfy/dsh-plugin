@@ -20,6 +20,7 @@ import {
 const entryOf = (index, patch = {}) => ({
   at: `2026-11-23T10:00:0${index}.000Z`,
   tunnel: 'app',
+  targetHost: '',
   targetPort: 8080,
   kind: 'http',
   method: 'GET',

@@ -82,7 +82,7 @@ function createFakeTimers(clock) {
   }
 }
 
-function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable, injectFault, resolveAgent, journal, journalState } = {}) {
+function createHarness({ origin, header, config: overrides, probe, observe, onObserve, goals, archived = [], isAgentAvailable, injectFault, resolveAgent, journal, journalState, childAwaiting } = {}) {
   let time = START_TIME
   const events = []
   const sent = []
@@ -140,7 +140,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   }
   const engine = createEngine({
     ctx,
-    config: resolveConfig(overrides),
+    config: resolveConfig(overrides ?? {}),
     timers,
     now: () => time,
     createUserMessage: (options) => {
@@ -148,6 +148,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
       return { id: `auto-${++messages}`, ...options }
     },
     probe,
+    childAwaiting,
     journal,
     journalState,
   })
@@ -184,6 +185,10 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
 }
 
 const textOf = (message) => message.content.map((block) => block.text).join('')
+
+// 队列唤醒的文案不承载指令:它只把队列带起来,要做什么由队列里的消息自己说明
+const isWake = (message) => /^\[keepWork\] 唤醒/.test(textOf(message)) &&
+  message.source.kind.startsWith('keep-working:')
 
 async function drainRecovery(h, limit = 25) {
   for (let index = 0; index < limit && h.timers.count() > 0; index += 1) {
@@ -285,10 +290,12 @@ test('恢复故障注入：观察恢复后只补文本，不重新武装目标',
   assert.equal(h.sent.length, 1)
 })
 
-test('发送失败后目标被真人暂停，不补文本', async () => {
+test('发送失败后目标被换成暂停的新目标，不补文本', async () => {
   let paused = false
   const h = createHarness({
-    goals: { get: () => paused ? { phase: 'paused' } : undefined },
+    // id 变了等于人换了目标:旧目标的待补消息作废
+    goals: { get: () => paused ? { phase: 'paused', revision: 1, id: 'g2', roundsStarted: 0, maxGoalRounds: 9 } : undefined },
+    config: { resumePausedGoals: false },
     injectFault(stage) {
       if (stage === 'followup' && !paused) throw new Error('send unavailable')
     },
@@ -382,7 +389,7 @@ for (const boundary of ['新回合', '排队输入']) {
     await drainRecovery(h)
     assert.equal(injected, true)
     assert.deepEqual(h.sent, [])
-    assert.deepEqual(h.steered.map(textOf), boundary === '排队输入' ? ['继续'] : [])
+    assert.deepEqual(h.steered.map(isWake), boundary === '排队输入' ? [true] : [])
   })
 }
 
@@ -520,7 +527,7 @@ test('发送前发现真人输入滞留时改用 steer 唤醒', async () => {
   await h.emit(queueAppend(1, 'next-turn', '真人插话'))
   await drainRecovery(h)
   assert.deepEqual(h.sent, [])
-  assert.deepEqual(h.steered.map(textOf), ['继续'])
+  assert.deepEqual(h.steered.map(isWake), [true])
 })
 
 for (const [label, newer] of [
@@ -559,7 +566,7 @@ test('恢复故障注入：离线探测同步抛错仍可投递', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('S1 有文件写入且无 present:登记一次并发送结案提醒', async () => {
+test('S1 有文件写入且末行无标记:登记一次并发送结案提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -583,16 +590,16 @@ test('S2 末行 TASK_DONE:不发送', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('S2c 任何写入后标记结案:仍提醒', async () => {
+test('S2c 写入后末行 TASK_DONE:结案,不提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(toolCall(2, TURN, 'write', JSON.stringify({ file_path: 'C:/tmp/restart-watchdog.ps1' })))
   h.emit(assistant(3, TURN, '完成\nTASK_DONE'))
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
-  assert.equal(h.timers.count(), 1)
+  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent.length, 0)
 })
 
 test('S2d enforceClosure 关闭:正常结束即结案,不补结案提醒', async () => {
@@ -606,7 +613,7 @@ test('S2d enforceClosure 关闭:正常结束即结案,不补结案提醒', async
   assert.equal(h.sent.length, 0)
 })
 
-test('S2e enforceClosure 关闭:写文件后没有 present 也不提醒', async () => {
+test('S2e enforceClosure 关闭:写文件后没标记也不提醒', async () => {
   const h = createHarness({ config: { enforceClosure: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -645,15 +652,15 @@ test('S2f enforceClosure 关闭:空回合仍由空回合开关决定', async () 
   assert.equal(off.timers.count(), 0)
 })
 
-test('S2g enforceClosure 关闭:present-only 回合仍算结案', async () => {
+test('S2g enforceClosure 关闭:present-only 回合仍按空回合处理', async () => {
   const h = createHarness({ config: { enforceClosure: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(presented(2, TURN))
   await h.emit(turnEnd(3, TURN, { kind: 'completed' }))
-  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.sent.length, 0, '已交付的回合不得被当成空回合补发')
+  assert.equal(h.sent.length, 1, '末条无文本,交不交付都不算交代')
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('S3 子会话:不发送', async () => {
@@ -759,7 +766,7 @@ test('S5 用户中途插话:回合仍未结案,照常补提醒', async () => {
   assert.match(textOf(h.sent[0]), /TASK_DONE/)
 })
 
-test('S5a 插话后末条只剩思考:写入过就要 present', async () => {
+test('S5a 插话后末条只剩思考:写入过也按空回合恢复', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -770,7 +777,7 @@ test('S5a 插话后末条只剩思考:写入过就要 present', async () => {
   await h.emit(turnEnd(6, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.match(textOf(h.sent[0]), /TASK_DONE/)
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('S5b 插话且回合无可见输出:按空回合补发', async () => {
@@ -785,7 +792,7 @@ test('S5b 插话且回合无可见输出:按空回合补发', async () => {
   assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
-test('S5c 末条只剩思考:前面交代过也不算回答,写入后仍要 present', async () => {
+test('S5c 末条只剩思考:前面交代过也不算回答,写入过照样按空回合恢复', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -795,7 +802,7 @@ test('S5c 末条只剩思考:前面交代过也不算回答,写入后仍要 pres
   await h.emit(turnEnd(5, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.match(textOf(h.sent[0]), /TASK_DONE/)
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('S5d 末条只剩思考且没写文件:按空回合补发', async () => {
@@ -1021,7 +1028,7 @@ test('S11e blocked 且目标被预检拒绝:交回 driver,不补消息', async (
   assert.equal(h.sent.length, 0)
 })
 
-test('S11f 目标接回冷却:先补消息,冷却到点自动再接一次', async () => {
+test('S11f 目标接回冷却:冷却期内按目标轮续跑,到点不再重新武装', async () => {
   const goal = { id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }
   let resumes = 0
   const goals = {
@@ -1039,17 +1046,17 @@ test('S11f 目标接回冷却:先补消息,冷却到点自动再接一次', asyn
   await blockedTurn(1)
   assert.equal(resumes, 1)
   assert.equal(h.sent.length, 0, '接回成功时不补消息')
-  // 冷却期内再次被拒:不重复武装,但必须补消息,不能停在无人驱动的状态
+  // 冷却期内再次被拒:不重复武装,但必须把这一轮补上,不能停在无人驱动的状态
   h.advanceTo(h.now() + 1_000)
   await blockedTurn(2)
   assert.equal(resumes, 1, '冷却期内不得反复重新武装')
   h.timers.flush()
   assert.equal(h.sent.length, 1, '冷却期内的 blocked 必须回落补消息')
-  assert.equal(resumes, 2, '冷却到点必须自动再接一次,不等下一次阻塞事件')
+  assert.equal(resumes, 1, '补过消息后不再另排一次接回,目标轮已经由宿主接手')
 })
 
-async function goalCooldownHarness(overrides = {}) {
-  const goal = { id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }
+async function goalWheelHarness(overrides = {}) {
+  const goal = { id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' }, roundsStarted: 2, maxGoalRounds: 9 }
   const resumed = []
   const h = createHarness({
     ...overrides,
@@ -1062,8 +1069,8 @@ async function goalCooldownHarness(overrides = {}) {
   return { ...h, goal, resumed }
 }
 
-test('冷却中的目标接回顺延后也不重新武装替换目标', async () => {
-  const h = await goalCooldownHarness()
+test('冷却中再次阻塞:补的恢复消息带走原目标引用,替换目标不会被拉起来', async () => {
+  const h = await goalWheelHarness()
   h.agent.status = 'running'
   h.advanceTo(START_TIME + 20_000)
   h.timers.flush(h.now())
@@ -1074,58 +1081,50 @@ test('冷却中的目标接回顺延后也不重新武装替换目标', async ()
   assert.deepEqual(h.resumed, [{ id: 'g1', revision: 3 }])
 })
 
-test('目标定时接回成功只取消本次裁决尚未发送的 fallback', async () => {
-  const h = await goalCooldownHarness({ config: { graceMs: 30_000 } })
+test('补过恢复消息后不再排接回定时器', async () => {
+  const h = await goalWheelHarness({ config: { graceMs: 30_000 } })
   h.goal.revision += 1
   h.timers.flush()
-  assert.deepEqual(h.resumed, [{ id: 'g1', revision: 3 }, { id: 'g1', revision: 4 }])
-  assert.equal(h.sent.length, 0)
+  assert.deepEqual(h.resumed, [{ id: 'g1', revision: 3 }])
+  assert.equal(h.sent.length, 1)
 })
 
-test('再次收到同一目标的 blocked 裁决时，接回关联最新 fallback', async () => {
-  const h = await goalCooldownHarness({ config: { graceMs: 30_000 } })
+test('同一目标再次 blocked 只补一条恢复消息', async () => {
+  const h = await goalWheelHarness({ config: { graceMs: 30_000 } })
   await h.emit(turnEnd(2, 3, { kind: 'blocked' }))
   h.timers.flush()
-  assert.equal(h.resumed.length, 2)
-  assert.equal(h.sent.length, 0)
-})
-
-test('目标定时接回成功不取消另一回合的中断恢复', async () => {
-  const h = await goalCooldownHarness({ config: { graceMs: 30_000 } })
-  await h.emit(turnEnd(2, 3, { kind: 'interrupted' }))
-  h.timers.flush()
-  assert.equal(h.resumed.length, 2)
+  assert.equal(h.resumed.length, 1)
   assert.equal(h.sent.length, 1)
-  assert.match(textOf(h.sent[0]), /结果未知/)
 })
 
-test('目标定时接回成功后，本次 fallback 的在途离线探测作废', async () => {
+test('目标在接回冷却中再次阻塞:只补一条恢复消息', async () => {
+  const h = await goalWheelHarness({ config: { graceMs: 30_000 } })
+  await h.emit(turnEnd(2, 3, { kind: 'blocked' }))
+  h.timers.flush()
+  assert.equal(h.resumed.length, 1, '冷却中不重复武装')
+  assert.equal(h.sent.length, 1)
+})
+
+test('目标接回的恢复消息也走离线探测', async () => {
   const probe = Promise.withResolvers()
-  const h = await goalCooldownHarness({ probe: () => probe.promise })
+  const h = await goalWheelHarness({ probe: () => probe.promise })
   h.advanceTo(h.timers.nextAt())
   h.timers.flush(h.now())
-  h.advanceTo(h.timers.nextAt())
-  h.timers.flush(h.now())
-  assert.equal(h.resumed.length, 2)
-  assert.equal(h.engine.ownsRecovery('s1'), false)
+  assert.equal(h.sent.length, 0, '离线时挂起')
   probe.resolve(true)
   await probe.promise
-  assert.equal(h.sent.length, 0)
-})
-
-test('目标定时接回成功后，本次 fallback 不因 live agent 恢复而补发', async () => {
-  let available = true
-  const h = await goalCooldownHarness({ isAgentAvailable: () => available })
-  available = false
-  h.advanceTo(h.timers.nextAt())
-  h.timers.flush(h.now())
-  available = true
   h.timers.flush()
-  assert.equal(h.resumed.length, 2)
-  assert.equal(h.sent.length, 0)
+  assert.equal(h.sent.length, 1)
 })
 
-test('S11q 用户中断后撤销冷却中的目标接回', async () => {
+test('冷却中的目标按普通消息补一次,不越权重排目标轮', async () => {
+  const h = await goalWheelHarness()
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent[0].source.kind, 'user', '目标刚被武装过,留给 driver 排轮')
+})
+
+test('S11q 用户中断后撤销待补的目标消息', async () => {
   const goal = { id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }
   let resumes = 0
   const goals = {
@@ -1142,10 +1141,10 @@ test('S11q 用户中断后撤销冷却中的目标接回', async () => {
   }
   await blockedTurn(1)
   assert.equal(resumes, 1)
-  // 冷却期内第二次被拒:排下补消息与到点接回的定时器
+  // 冷却期内第二次被拒:排下补消息的定时器
   h.advanceTo(h.now() + 1_000)
   await blockedTurn(2)
-  // 人点停止:冷却中的接回必须作废,不能再把目标拉起来
+  // 人点停止:待补的消息必须作废,不能再把目标拉起来
   await h.emit(turnStart(30, 3))
   await h.emit(userMessage(31))
   await h.emit(turnEnd(32, 3, { kind: 'aborted', reason: { kind: 'user' } }))
@@ -1154,7 +1153,7 @@ test('S11q 用户中断后撤销冷却中的目标接回', async () => {
   assert.equal(h.sent.length, 0, '中断后既不补消息也不接回')
 })
 
-test('S11r 宿主级取消不撤销目标接回:重启中断后仍交回 driver', async () => {
+test('S11r 宿主级取消不撤销目标续跑:重启中断后仍交回 driver', async () => {
   const goal = { id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }
   let resumes = 0
   const goals = {
@@ -1172,15 +1171,16 @@ test('S11r 宿主级取消不撤销目标接回:重启中断后仍交回 driver'
   await blockedTurn(1)
   h.advanceTo(h.now() + 1_000)
   await blockedTurn(2)
-  // 宿主重启:不是人的决定,冷却到点仍必须接回,不能被撤销
+  // 宿主重启:不是人的决定,必须照样把目标拉回来,不能被撤销
   await h.emit(turnStart(30, 3))
   await h.emit(userMessage(31))
   await h.emit(turnEnd(32, 3, { kind: 'aborted', reason: { kind: 'disposed' } }))
   h.timers.flush()
-  assert.equal(resumes, 2, '宿主级取消后接回不得被撤销')
+  assert.equal(resumes, 1, '冷却中那次不武装')
+  assert.equal(h.sent.length, 1, '宿主级取消后目标仍要靠这一轮接回来')
 })
 
-test('S11s 接回定时器到点时回合在跑:顺延而不是抢方向', async () => {
+test('S11s 目标接回时回合在跑:让路,不抢方向', async () => {
   const goal = { id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }
   let resumes = 0
   const goals = {
@@ -1198,20 +1198,19 @@ test('S11s 接回定时器到点时回合在跑:顺延而不是抢方向', async
   await blockedTurn(1)
   h.advanceTo(h.now() + 1_000)
   await blockedTurn(2)
-  // 到点时有人正在跑回合:不能改目标态,顺延一个冷却窗口
+  // 到点时有人正在跑回合:不能改目标态,也不能投递
   h.agent.status = 'running'
   h.timers.flush()
   assert.equal(resumes, 1, '回合进行中不得 rearm')
   assert.deepEqual(h.sent, [], '回合进行中也不能投递 fallback')
-  // 先让目标接回，已排队的同回合重试必须取消。
   h.agent.status = 'idle'
   await drainRecovery(h)
-  assert.equal(resumes, 2)
+  assert.equal(resumes, 1)
   assert.ok(h.sent.length <= 1)
 })
 
-test('目标接回顺延时即使热更为零冷却也不会立即反复重试', async () => {
-  const h = await goalCooldownHarness()
+test('回合进行中即使热更为零冷却也不会反复重试', async () => {
+  const h = await goalWheelHarness()
   h.engine.updateConfig(resolveConfig({ cooldownMs: 0 }))
   h.agent.status = 'running'
   h.advanceTo(START_TIME + 20_000)
@@ -1221,7 +1220,8 @@ test('目标接回顺延时即使热更为零冷却也不会立即反复重试',
   h.agent.status = 'idle'
   h.advanceTo(h.timers.nextAt())
   h.timers.flush(h.now())
-  assert.equal(h.resumed.length, 2, '再次空闲后仍接回原目标')
+  assert.equal(h.resumed.length, 1, '待补消息不需要再武装一次目标')
+  assert.equal(h.sent.length, 0, '目标轮交给目标驱动,不再补普通恢复消息')
 })
 
 test('S11n 目标仍由 driver 驱动:不接管也不补消息', async () => {
@@ -1265,7 +1265,7 @@ test('S11p goals.get 抛错:延迟至可复核后补消息，不修改目标', a
   assert.equal(h.sent.length, 1)
 })
 
-test('S11g 目标已暂停:不接管也不补消息', async () => {
+test('S11g 目标已暂停:默认接回目标驱动', async () => {
   let resumes = 0
   const goals = {
     get: () => ({ id: 'g1', revision: 3, phase: 'paused' }),
@@ -1278,11 +1278,28 @@ test('S11g 目标已暂停:不接管也不补消息', async () => {
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
   h.timers.flush()
-  assert.equal(resumes, 0)
-  assert.equal(h.sent.length, 0, '暂停是人的决定,不得补消息')
+  assert.equal(resumes, 1, '打断后的默认落点是暂停,没人接回就永远停在那里')
+  assert.equal(h.sent.length, 0, '目标已重新武装,不需要补消息')
 })
 
-test('S11h 非预检拒绝的阻塞码:不接管也不补消息', async () => {
+test('S11g 目标已暂停且关闭接回:不接管也不补消息', async () => {
+  let resumes = 0
+  const goals = {
+    get: () => ({ id: 'g1', revision: 3, phase: 'paused' }),
+    resume: () => {
+      resumes += 1
+    },
+  }
+  const h = createHarness({ goals, config: { resumePausedGoals: false } })
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
+  h.timers.flush()
+  assert.equal(resumes, 0)
+  assert.equal(h.sent.length, 0, '关掉接回后暂停按人工决定处理')
+})
+
+test('S11h 模型自述受阻的目标:目标还在就接回 driver', async () => {
   let resumes = 0
   const goals = {
     get: () => ({ id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'model-reported', message: '缺凭据' } }),
@@ -1295,8 +1312,8 @@ test('S11h 非预检拒绝的阻塞码:不接管也不补消息', async () => {
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'blocked' }))
   h.timers.flush()
-  assert.equal(resumes, 0)
-  assert.equal(h.sent.length, 0, '模型自述受阻等人处理')
+  assert.equal(resumes, 1)
+  assert.equal(h.sent.length, 0, '交回 driver 后不再补普通消息')
 })
 
 test('S11i 全局暂停:blocked 不接回也不补消息', async () => {
@@ -1359,8 +1376,9 @@ test('S11l 目标已完结:blocked 按普通中断补消息', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('S11m 接回抛错:回落补消息', async () => {
+test('S11m 目标重建失败:回落补消息', async () => {
   const goals = {
+    // 缺轮次信息的旧投影:目标轮算不出轮号,只能补普通消息
     get: () => ({ id: 'g1', revision: 3, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }),
     resume: () => {
       throw new Error('round budget exhausted')
@@ -1443,13 +1461,11 @@ test('只读查询识别在途观察与只剩定时器的读取重试', async ()
   assert.equal(h.engine.ownsRecovery('s1'), true, '无观察结果不等于已裁决')
 })
 
-test('只读查询识别只剩目标接回定时器的会话', async () => {
-  const h = await goalCooldownHarness()
-  h.advanceTo(h.timers.nextAt())
-  h.timers.flush(h.now())
+test('只读查询识别只剩待补消息的会话', async () => {
+  const h = await goalWheelHarness()
+  assert.equal(h.engine.ownsRecovery('s1'), true, '冷却中的补发仍然持有恢复权')
+  await drainRecovery(h)
   assert.equal(h.sent.length, 1)
-  assert.equal(h.engine.ownsRecovery('s1'), true)
-  h.timers.flush()
   assert.equal(h.engine.ownsRecovery('s1'), false)
 })
 
@@ -1491,7 +1507,7 @@ test('S15 无可见输出的回合:发送 silent 文案', async () => {
   assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
-test('S17 present 之后又写文件:仍需提醒', async () => {
+test('S17 交付之后又写文件且末行无标记:仍需提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1505,7 +1521,7 @@ test('S17 present 之后又写文件:仍需提醒', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('S17b present 之后只改交付文件之外的补充文档:已结案,不提醒', async () => {
+test('S17b 交付之后写补充文档且末行 TASK_DONE:结案,不提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1513,14 +1529,14 @@ test('S17b present 之后只改交付文件之外的补充文档:已结案,不�
   h.emit(presented(3, TURN))
   h.emit(toolCall(4, TURN, 'edit', '{"file_path":"docs/b.md"}'))
   h.emit(toolCall(5, TURN, 'edit', '{"file_path":".work/plan.md"}'))
-  h.emit(assistant(6, TURN, '补充文档已同步,可以复测'))
+  h.emit(assistant(6, TURN, '补充文档已同步,可以复测\nTASK_DONE'))
   await h.emit(turnEnd(7, TURN, { kind: 'completed' }))
   assert.equal(h.timers.count(), 0)
   h.timers.flush()
   assert.equal(h.sent.length, 0)
 })
 
-test('S17c present 之后改到交付文件本身:交付过期,仍提醒', async () => {
+test('S17c 交付之后改到交付文件本身,末行无标记:仍提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1676,20 +1692,19 @@ test('S18 插件补发的回合里用户插话:未结案仍补提醒', async () 
   assert.equal(h.sent.length, 2, '插话不是结案凭据,提醒照发')
 })
 
-test('S19 空回合开关关闭但有有效写入:仍要求 present', async () => {
+test('S19 空回合开关关闭且写了文件:空回合不补发', async () => {
   const h = createHarness({ config: { resumeSilentTurns: false } })
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(toolCall(2, TURN, 'write'))
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
   h.timers.flush()
-  assert.equal(h.sent.length, 1, '文件已改就不能被空回合开关跳过')
-  assert.match(textOf(h.sent[0]), /TASK_DONE/)
+  assert.equal(h.sent.length, 0, '改没改文件不影响空回合开关')
 })
 
 // 排队输入面:失败类终态不唤醒 durable inbox,队列里排着的是人的指令,必须插队跑掉
 
-test('E-Q1 报错回合有排队输入:插队唤醒「继续」,不发错误文案', async () => {
+test('E-Q1 报错回合有排队输入:插队唤醒,不发错误文案也不追加指令', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1698,7 +1713,7 @@ test('E-Q1 报错回合有排队输入:插队唤醒「继续」,不发错误文�
   h.timers.flush()
   assert.equal(h.sent.length, 0, '有排队输入时不得先发错误文案')
   assert.equal(h.steered.length, 1, '排队输入必须插队唤醒,不能追加到队尾')
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true, '唤醒不携带指令,由队列内容承载要做什么')
 })
 
 test('E-Q1b blocked 回合的真人队列优先于目标接回', async () => {
@@ -1713,7 +1728,7 @@ test('E-Q1b blocked 回合的真人队列优先于目标接回', async () => {
   await h.emit(turnEnd(3, TURN, { kind: 'blocked' }))
   h.timers.flush()
   assert.deepEqual(resumed, [])
-  assert.deepEqual(h.steered.map(textOf), ['继续'])
+  assert.deepEqual(h.steered.map(isWake), [true])
 })
 
 test('E-Q2 连续上限用尽后排队输入仍插队唤醒', async () => {
@@ -1733,7 +1748,7 @@ test('E-Q2 连续上限用尽后排队输入仍插队唤醒', async () => {
   h.timers.flush()
   assert.equal(h.sent.length, 1, '封顶只封自动恢复')
   assert.equal(h.steered.length, 1, '人的排队指令不能被连续上限锁死在队列里')
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true)
 })
 
 test('E-Q3 next-step 只有运行时上下文:不算排队,仍发错误文案', async () => {
@@ -1748,7 +1763,7 @@ test('E-Q3 next-step 只有运行时上下文:不算排队,仍发错误文案', 
   assert.match(textOf(h.sent[0]), /^继续。/)
 })
 
-test('E-Q4 中断回合有排队输入:插队「继续」而不是中断文案', async () => {
+test('E-Q4 中断回合有排队输入:插队唤醒而不是中断文案', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1757,7 +1772,7 @@ test('E-Q4 中断回合有排队输入:插队「继续」而不是中断文案',
   h.timers.flush()
   assert.equal(h.sent.length, 0)
   assert.equal(h.steered.length, 1)
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true)
 })
 
 test('E-Q5 用户主动取消但队列里还有人的指令:不唤醒,队列留给用户', async () => {
@@ -1792,19 +1807,18 @@ test('E-Q5c 宿主级取消且队列有人的指令:插队唤醒', async () => {
     h.timers.flush()
     assert.equal(h.sent.length, 0, `${kind} 走排队唤醒,不发原因文案`)
     assert.equal(h.steered.length, 1, `${kind} 取消后队列必须有人 claim`)
-    assert.equal(textOf(h.steered[0]), '继续')
+    assert.equal(isWake(h.steered[0]), true)
   }
 })
 
-test('E-Q5d aborted 缺嵌套 reason:不唤醒', async () => {
+test('E-Q5d aborted 缺嵌套 reason:按宿主中断唤醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
   h.emit(queueAppend(2, 'next-turn'))
   await h.emit(turnEnd(3, TURN, { kind: 'aborted' }))
-  assert.equal(h.timers.count(), 0)
   h.timers.flush()
-  assert.equal(h.steered.length, 0, '识别不出取消来源时按用户决定处理')
+  assert.equal(h.steered.length, 1, '只有 reason.user 算用户主动停,其余一律恢复')
 })
 
 test('E-Q6 正常结案 + 排队输入:宿主自己会续跑,不重复唤醒', async () => {
@@ -1828,10 +1842,32 @@ test('E-Q7 结案标记存在但队列里有真人指令:标记不能让队列�
   await h.emit(turnEnd(4, TURN, { kind: 'error', error: { code: 'UNKNOWN', message: 'socket hang up' } }))
   h.timers.flush()
   assert.equal(h.steered.length, 1, '队列里排着人的指令,结案标记也不能替代唤醒')
-  assert.equal(textOf(h.steered[0]), '继续')
+  assert.equal(isWake(h.steered[0]), true)
 })
 
-test('S14b 系统发起的回合写了文件却没交付:仍要提醒', async () => {
+test('E-Q8 队列里只剩本插件挂起的唤醒:不空唤醒,补一条真正的恢复文案', async () => {
+  // 重启时没有宿主,冷扫只能先把「继续」落进 durable inbox;下一代接管时应把它换成按尾态的文案
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn',
+    start: 0,
+    inserted: [{
+      id: 'q-wake',
+      role: 'user',
+      source: { kind: 'keep-working:wake' },
+      content: [{ type: 'text', text: '[keepWork] 唤醒:队列里已有待处理的用户消息' }],
+    }],
+  }))
+  await h.emit(turnEnd(3, TURN, { kind: 'error', error: { code: 'UNKNOWN', message: 'socket hang up' } }))
+  h.timers.flush()
+  assert.equal(h.steered.length, 0, '队列里没有别人的内容,再插空唤醒等于自己叫醒自己')
+  assert.equal(h.sent.length, 1)
+  assert.match(textOf(h.sent[0]), /^继续。/)
+})
+
+test('S14b 系统发起的回合写了文件却没交付:不提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1, 'subagent-settled'))
@@ -1839,8 +1875,7 @@ test('S14b 系统发起的回合写了文件却没交付:仍要提醒', async ()
   h.emit(assistant(3, TURN, '改完了,等下继续'))
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
   h.timers.flush()
-  assert.equal(h.sent.length, 1, '写文件不交付是硬约束,与谁发起回合无关')
-  assert.match(textOf(h.sent[0]), /\[keepWork\]/)
+  assert.equal(h.sent.length, 0, '系统发起的回合只追末行标记,不追结案义务')
 })
 
 test('S14c 系统发起的回合写了文件并已交付:不提醒', async () => {
@@ -1907,4 +1942,104 @@ test('S24 会话事件读取失败:短退避重试,不放弃本回合', async ()
   await new Promise((resolve) => setImmediate(resolve))
   h.timers.flush()
   assert.equal(h.sent.length, 1, '重试成功后照常恢复')
+})
+
+// 上游报错会让宿主 disarm 目标,driver 此后不再排轮;`resume` 在额度用尽时也会被拒。
+// 续跑只能自己补一条带 `source.kind='goal'` 的目标轮,宿主才会记轮次并让 driver 接手。
+function driftedGoalHarness(config = {}) {
+  // resumeUnavailable 模拟宿主拒绝重新武装(额度用尽、状态竞争)
+  const goal = { id: 'g1', revision: 5, phase: 'active', activation: 'disarmed', roundsStarted: 3, maxGoalRounds: 9, objective: '把看板改好' }
+  const calls = { resume: [], edit: [] }
+  let resumeUnavailable = false
+  const goals = {
+    get: () => ({ ...goal }),
+    resume: () => {
+      calls.resume.push(1)
+      if (resumeUnavailable) throw new Error('GOAL_INVALID_TRANSITION')
+    },
+    edit: (_agent, ref, request) => {
+      calls.edit.push({ ref, request })
+      goal.maxGoalRounds = request.maxGoalRounds
+      return { ...goal, revision: goal.revision + 1 }
+    },
+  }
+  const h = createHarness({ goals, config: { cooldownMs: 0, ...config } })
+  return { h, goal, calls, refuseResume: () => { resumeUnavailable = true } }
+}
+
+test('目标重新武装失败:直接按下一轮目标轮续跑,不补普通恢复消息', async () => {
+  const { h, calls, refuseResume } = driftedGoalHarness()
+  refuseResume()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  assert.ok(calls.resume.length >= 1, '先试一次重新武装')
+  assert.equal(h.sent.length, 1)
+  assert.deepEqual(h.sent[0].source, { kind: 'goal', goalId: 'g1', revision: 5, round: 4 })
+  assert.match(textOf(h.sent[0]), /把看板改好/, '目标轮带上目标原文')
+  assert.doesNotMatch(textOf(h.sent[0]), /结果未知/, '不能退化成普通中断文案')
+})
+
+test('目标轮正常跑完:目标仍没人驱动时补下一轮目标轮', async () => {
+  const { h, refuseResume } = driftedGoalHarness()
+  refuseResume()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  const round = h.sent[0]
+  await h.emit(turnStart(3, TURN + 1))
+  await h.emit(userMessage(4, 'user', round.id))
+  await h.emit(assistant(5, TURN + 1, '继续推进目标'))
+  await h.emit(turnEnd(6, TURN + 1, { kind: 'completed' }))
+  assert.equal(h.sent.length, 2, '目标轮正常结算后按目标口径补下一轮')
+  assert.deepEqual(h.sent[1].source, { kind: 'goal', goalId: 'g1', revision: 5, round: 4 })
+  assert.match(textOf(h.sent[1]), /把看板改好/, '目标仍没人驱动时续跑文案保持目标口径')
+})
+
+test('目标轮报错:按错误口径重新决定,不吞掉后续恢复', async () => {
+  const { h, refuseResume } = driftedGoalHarness({ graceMs: 0 })
+  refuseResume()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  const round = h.sent[0]
+  // 探针回合报错:链路没通,不能当成目标轮正常结算
+  await h.emit(turnStart(3, TURN + 1))
+  await h.emit(userMessage(4, 'user', round.id))
+  await h.emit(turnEnd(5, TURN + 1, { kind: 'error', error: { code: 'SERVER', message: '503' } }))
+  assert.equal(h.sent.length, 2, '探针回合失败仍按错误口径续跑')
+  assert.equal(h.sent[1].source.kind, 'goal')
+})
+
+test('目标额度用满:先扩一轮再补目标轮', async () => {
+  const { h, calls, goal, refuseResume } = driftedGoalHarness()
+  refuseResume()
+  goal.roundsStarted = goal.maxGoalRounds
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  // 先试武装:额度用满被宿主拒;随后只能补目标轮,顺手扩一轮拿到合法轮号
+  assert.deepEqual(calls.edit, [{ ref: { id: 'g1', revision: 5 }, request: { maxGoalRounds: 10 } }])
+  assert.equal(h.sent.length, 1)
+  assert.match(textOf(h.sent[0]), /轮次: 10\/10/, '额度扩到 10 后才排得出第 10 轮')
+})
+
+test('目标 armed 但回合报错:照常交回 driver,不抢一轮', async () => {
+  const { h, calls, goal } = driftedGoalHarness()
+  goal.activation = 'armed'
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  assert.equal(calls.resume.length, 0)
+  assert.equal(h.sent.length, 0, 'driver 自己会排下一轮')
+})
+
+test('目标 blocked 且声明过阻塞:人开口前不续跑', async () => {
+  const { h, goal } = driftedGoalHarness()
+  goal.phase = 'blocked'
+  goal.blockedReason = { code: 'model-reported', message: '等子 agent 回报' }
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } }))
+  assert.equal(h.sent.length, 0)
 })

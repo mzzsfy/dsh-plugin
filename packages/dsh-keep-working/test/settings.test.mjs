@@ -36,6 +36,15 @@ test('面板未暴露的字段仍由 cordis 配置决定', () => {
   assert.equal(resolved.backoffFactor, 3)
 })
 
+test('增量提醒的参数不进面板,只走 cordis 配置', () => {
+  for (const key of ['closureReminderTokens', 'closureReminderFloorTokens', 'closureReminderToolCalls']) {
+    assert.equal(PANEL_FIELDS.includes(key), false, `${key} 不应出现在面板字段里`)
+  }
+  const resolved = resolveConfig({ closureReminderFloorTokens: 80_000, closureReminderToolCalls: 5 }, {})
+  assert.equal(resolved.closureReminderFloorTokens, 80_000)
+  assert.equal(resolved.closureReminderToolCalls, 5)
+})
+
 test('设置命名空间稳定', () => {
   assert.equal(NAMESPACE, 'keep-working')
 })

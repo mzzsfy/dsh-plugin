@@ -174,8 +174,10 @@ window.__ModuleLoader__.load({
     }
 
     // ---- 趋势图与总览纯逻辑:不触碰 DOM,client 与测试共用同一实现 ----
-    const HOUR_MS = 60 * 60 * 1000
+    const MINUTE_MS = 60 * 1000
+    const HOUR_MS = 60 * MINUTE_MS
     const DAY_MS = 24 * HOUR_MS
+    const PERCENT_BASE = 100
     const PCT_BASE = 100
     const TREND_PAD = { left: 38, right: 8, top: 10, bottom: 20 }
     const TREND_CURRENCY_SYMBOLS = { CNY: '¥', USD: '$', EUR: '€' }
@@ -191,6 +193,21 @@ window.__ModuleLoader__.load({
       if (typeof value === 'string' && value.trim() !== '') {
         const parsed = Number(value)
         return Number.isFinite(parsed) ? parsed : null
+      }
+      return null
+    }
+
+    // 序列值 -> 利用率百分比。pct 口径原值即百分比;count 口径右侧额按 limit 换算。
+    // 计数单位在序列里存的是剩余额,利用率 = (limit - remaining) / limit
+    function utilizationOf(value, unit) {
+      const number = trendNumber(value)
+      if (number === null) return null
+      const kind = unit && unit.kind ? unit.kind : 'pct'
+      if (kind === 'pct') return number
+      if (kind === 'count') {
+        const limit = trendNumber(unit.limit)
+        if (limit === null || limit <= 0) return null
+        return ((limit - number) / limit) * PERCENT_BASE
       }
       return null
     }
@@ -281,10 +298,10 @@ window.__ModuleLoader__.load({
       return String(rounded)
     }
 
-    // 序列单位:余额/月按币种,额度窗口有 remaining+limit 按计数,否则按利用率百分比
+    // 序列单位:余额按币种,额度窗口有 remaining+limit 按计数,否则按利用率百分比
     function unitOfSequence(reading, suffix) {
       if (!reading || typeof reading !== 'object') return { kind: 'number' }
-      if (suffix === 'balance' || suffix === 'month') {
+      if (suffix === 'balance') {
         const entry = Array.isArray(reading.entries) ? reading.entries[0] : null
         if (!entry) return { kind: 'number' }
         const currency = typeof entry.currency === 'string' && entry.currency.length > 0 ? entry.currency : 'USD'
@@ -374,9 +391,24 @@ window.__ModuleLoader__.load({
     function formatDuration(ms) {
       const value = Number(ms)
       if (!Number.isFinite(value) || value <= 0) return '0 分钟'
-      if (value < HOUR_MS) return Math.max(1, Math.round(value / (60 * 1000))) + ' 分钟'
+      if (value < HOUR_MS) return Math.max(1, Math.round(value / MINUTE_MS)) + ' 分钟'
       if (value < DAY_MS) return trimNumber(value / HOUR_MS, 1) + ' 小时'
+      // 超过一年换成年的量级,避免"1354.6 天"这类无法感知的数字
+      if (value >= 365 * DAY_MS) return trimNumber(value / (365 * DAY_MS), 1) + ' 年'
       return trimNumber(value / DAY_MS, 1) + ' 天'
+    }
+
+    // 余额主文案:「余 X / 总 Y」只在两个数真的不同时才有信息量;充值型余额两者相等,
+    // 显示两遍是冗余,统一收敛成「余额 X」。金额已由调用方格式化,本函数只判口径
+    function balanceAmountText(entry, symbol, format) {
+      const render = typeof format === 'function' ? format : (value) => String(value)
+      const hasTotal = entry.total !== null && entry.total !== undefined
+      const hasRemaining = entry.remaining !== null && entry.remaining !== undefined
+      if (hasRemaining && hasTotal && entry.remaining !== entry.total) {
+        return '余 ' + symbol + render(entry.remaining) + ' / 总 ' + symbol + render(entry.total)
+      }
+      if (hasRemaining) return '余额 ' + symbol + render(entry.remaining)
+      return '余额 ' + symbol + render(entry.total)
     }
 
     // 额度行倒计时:与 fmtRelative 同口径,但直接以「后重置」结尾,避免重复后缀
@@ -386,8 +418,9 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(target) || !Number.isFinite(current)) return null
       const delta = target - current
       if (delta <= 0) return '已可重置'
-      if (delta < HOUR_MS) return Math.max(1, Math.round(delta / (60 * 1000))) + '分钟后重置'
-      if (delta < DAY_MS) return Math.round(delta / HOUR_MS) + '小时后重置'
+      // 先按最大单位取整,再回落到细单位:59.9 分钟应显示 1 小时而不是 60 分钟
+      if (delta < HOUR_MS - MINUTE_MS / 2) return Math.max(1, Math.round(delta / MINUTE_MS)) + '分钟后重置'
+      if (delta < DAY_MS - HOUR_MS / 2) return Math.max(1, Math.round(delta / HOUR_MS)) + '小时后重置'
       return Math.round(delta / DAY_MS) + '天后重置'
     }
 
@@ -492,7 +525,61 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // 余额近 7 天日均变化;负斜率换算剩余可用天数
+    // 窗口切片时长:5 小时窗切 5 小时,7 天窗切 7 天;月窗按日历月
+    const CYCLE_MS = { '5h': 5 * HOUR_MS, '7d': 7 * DAY_MS }
+    // 5 小时窗取最近若干窗口
+    const CYCLE_SAMPLE_LIMIT = 10
+    // 窗口峰值不超过该百分比视为无用量,不参与均值
+    const CYCLE_MIN_USAGE_PCT = 10
+
+    // 窗口用量均值:以当前时刻为锚向前按固定时长切片,每个窗口取段内最高利用率。
+    // 配额利用率单调爬升且重置前最高,故窗口峰值即该窗口的累计用量,与重置卡位置无关
+    function cycleAverages(points, options) {
+      const settings = options || {}
+      const suffix = settings.suffix
+      const now = Number(settings.now)
+      if (!Number.isFinite(now)) return null
+      const unit = settings.unit || { kind: 'pct' }
+      const series = (Array.isArray(points) ? points : [])
+        .filter((point) => point && Number.isFinite(point.t) && point.t <= now)
+        .map((point) => ({ t: point.t, pct: utilizationOf(point.v, unit) }))
+        .filter((point) => point.pct !== null)
+        .sort((a, b) => a.t - b.t)
+      if (series.length < 2) return null
+      const peaks = slicePeaks(series, suffix, now)
+      const accepted = peaks.filter((peak) => peak > CYCLE_MIN_USAGE_PCT)
+      if (accepted.length === 0) return null
+      const picked = suffix === '5h' ? accepted.slice(Math.max(0, accepted.length - CYCLE_SAMPLE_LIMIT)) : accepted
+      const sum = picked.reduce((acc, value) => acc + value, 0)
+      return { avg: sum / picked.length, count: picked.length }
+    }
+
+    // 固定切片取峰值。月窗按本地日历月,当月与本序列首月都不完整,不计入;
+    // 其余窗口以 now 为右边界向前切,至少两个点的切片才构成一次窗口
+    function slicePeaks(series, suffix, now) {
+      const duration = CYCLE_MS[suffix]
+      if (!duration) return []
+      const peaks = []
+      let end = now
+      while (end > series[0].t) {
+        const bucket = series.filter((point) => point.t > end - duration && point.t <= end)
+        if (bucket.length >= 2) peaks.push(Math.max(...bucket.map((point) => point.pct)))
+        end -= duration
+      }
+      return peaks.reverse()
+    }
+
+    // 余额可用金额口径:remaining 优先,缺失时回落 total。
+    // 各平台解析只保证其中一项有值,统一在此收敛,避免下游各自判断导致口径不一致
+    function availableAmountOf(entry) {
+      if (!entry) return null
+      const remaining = trendNumber(entry.remaining)
+      if (remaining !== null) return remaining
+      return trendNumber(entry.total)
+    }
+
+    // 余额近 7 天日均消耗。相邻点的负向差额累加为消耗,正向跳变视为充值/退款不计入,
+    // 避免一笔充值把日均稀释成接近零
     function forecastBalance(points, options) {
       const settings = options || {}
       const now = Number(settings.now)
@@ -500,33 +587,44 @@ window.__ModuleLoader__.load({
       const cutoff = now - 7 * DAY_MS
       const windowPoints = (Array.isArray(points) ? points : [])
         .filter((point) => point && Number.isFinite(point.t) && point.t >= cutoff && point.t <= now)
+        .filter((point) => trendNumber(point.v) !== null)
+        .sort((a, b) => a.t - b.t)
       if (windowPoints.length < 2) return null
       const first = windowPoints[0]
       const last = windowPoints[windowPoints.length - 1]
       const days = (last.t - first.t) / DAY_MS
       if (!(days * 24 >= FORECAST_MIN_OBSERVATION_HOURS)) return null
-      const firstValue = trendNumber(first.v)
-      const lastValue = trendNumber(last.v)
-      if (firstValue === null || lastValue === null) return null
-      const perDay = (lastValue - firstValue) / days
-      if (Math.abs(perDay) < BALANCE_FLAT_PER_DAY) return { kind: 'flat', perDay: 0, daysLeft: null }
-      if (perDay < 0) {
-        const remaining = trendNumber(settings.remaining)
-        return {
-          kind: 'burn',
-          perDay,
-          daysLeft: remaining === null ? null : Math.max(0, remaining / -perDay),
-        }
+      let spent = 0
+      let recharged = 0
+      for (let index = 1; index < windowPoints.length; index += 1) {
+        const delta = trendNumber(windowPoints[index].v) - trendNumber(windowPoints[index - 1].v)
+        if (delta < 0) spent -= delta
+        else recharged += delta
       }
-      return { kind: 'gain', perDay, daysLeft: null }
+      const perDay = -spent / days
+      if (Math.abs(perDay) < BALANCE_FLAT_PER_DAY) {
+        return { kind: 'flat', perDay: 0, daysLeft: null, spent, recharged }
+      }
+      const available = trendNumber(settings.available)
+      return {
+        kind: 'burn',
+        perDay,
+        daysLeft: available === null ? null : Math.max(0, available / -perDay),
+        spent,
+        recharged,
+      }
     }
 
     // 卡片预测提示:额度只报"重置前触顶"风险,余额报近 7 天日均消耗
+    // 卡片预测提示:额度只报"重置前触顶"风险,余额报近 7 天日均消耗。
+    // 返回 { kind, text, items }:items 供多窗口分行展示,text 为合并后的单行文案
     function forecastNotes(account, sequences, now) {
       const last = account && account.last
       if (!last || last.ok !== true || !last.reading) return null
       const reading = last.reading
       if (reading.kind === 'quota') {
+        let risk = null
+        const items = []
         for (const window of Array.isArray(reading.windows) ? reading.windows : []) {
           const suffix = window && window.label === '5小时' ? '5h' : window && window.label === '7天' ? '7d' : null
           if (suffix === null) continue
@@ -539,11 +637,23 @@ window.__ModuleLoader__.load({
             currentUtilization: window.utilization,
             now,
           })
-          if (forecast && forecast.kind === 'warn') {
-            return {
-              kind: 'warn',
-              text: window.label + ':按当前速率约 ' + formatDuration(forecast.hoursToFull * HOUR_MS) + '后触顶,早于重置',
-            }
+          if (!forecast || forecast.hoursToFull === null || forecast.hoursToFull === undefined) continue
+          const warn = forecast.kind === 'warn'
+          // 两项结论都以"距触顶时长"为核心,早于/晚于重置只作补充,避免重复罗列
+          const full = '按当前速率约 ' + formatDuration(forecast.hoursToFull * HOUR_MS) + '后触顶'
+          if (warn && risk === null) risk = window.label + ':' + full + ',早于重置'
+          items.push({
+            label: window.label,
+            warn,
+            text: full + (warn ? ' · 早于重置' : ''),
+          })
+        }
+        // 用量预估常显;文案只保留距触顶时长,缩略语足够表达
+        if (items.length > 0) {
+          return {
+            kind: risk !== null ? 'warn' : 'info',
+            text: items.map((item) => item.label + ' ' + item.text).join(';'),
+            items,
           }
         }
         return null
@@ -552,20 +662,19 @@ window.__ModuleLoader__.load({
         const entry = Array.isArray(reading.entries) ? reading.entries[0] : null
         const sequence = sequences && sequences.balance
         if (!entry || !sequence || !Array.isArray(sequence.points)) return null
-        const forecast = forecastBalance(sequence.points, { remaining: entry.remaining, now })
+        const forecast = forecastBalance(sequence.points, { available: availableAmountOf(entry), now })
         if (forecast === null) return null
         const symbol = Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, entry.currency)
           ? TREND_CURRENCY_SYMBOLS[entry.currency]
           : (entry.currency || '') + ' '
         if (forecast.kind === 'burn') {
           const text = '近 7 天日均 -' + symbol + Math.abs(forecast.perDay).toFixed(2)
-          if (forecast.daysLeft === null) return { kind: 'info', text: text + ',剩余余额未知' }
+          // 可用金额缺失时不估算天数,只报日均消耗
+          if (forecast.daysLeft === null) return { kind: 'info', text }
           if (forecast.daysLeft === 0) return { kind: 'info', text: text + ',余额已耗尽' }
           return { kind: 'info', text: text + ',余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS) }
         }
-        if (forecast.kind === 'gain') {
-          return { kind: 'info', text: '近 7 天日均 +' + symbol + Math.abs(forecast.perDay).toFixed(2) }
-        }
+        // 无负向差额时余额回升只可能来自充值/退款,不构成消耗结论
         return { kind: 'info', text: '近 7 天余额无变化' }
       }
       return null
@@ -809,19 +918,29 @@ const CSS = [
   '.up-badge[data-type="minimax"] { color:var(--up-warn); background:color-mix(in srgb,var(--up-warn) 10%,transparent); }',
   '.up-badge[data-type="newapi"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
   '.up-badge[data-type="zhipu"] { color:var(--up-accent); background:var(--up-accent-wash); }',
-  // ---- 读数行:标签 + 进度条 + 等宽数字 ----
-  '.up-reading { display:flex; flex-direction:column; gap:8px; }',
-  '.up-row { display:flex; align-items:center; gap:12px; position:relative; min-height:28px; }',
-  '.up-row__label { width:var(--up-label-w); flex:none; font-size:13px; line-height:20px; color:var(--up-text-sub); white-space:nowrap; }',
-  '.up-bar { flex:1; min-width:120px; max-width:320px; height:8px; border-radius:999px; overflow:hidden; flex:none;',
-  '  background:var(--up-bg-muted); }',
+  // ---- 读数行:标签 + 进度条 + 等宽数字 + 重置时间 ----
+  '.up-reading { display:flex; flex-direction:column; gap:10px; }',
+  // 标签 | 限量宽进度条 | 百分比 | 重置时间;右侧两列左对齐,避免进度条被拉满误导占比
+  '.up-row { display:grid; grid-template-columns:var(--up-label-w) clamp(96px,32%,200px) 44px 1fr;',
+  '  align-items:center; gap:12px; position:relative; min-height:24px; }',
+  '.up-row__label { font-size:13px; line-height:20px; color:var(--up-text-sub); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
+  // 无进度条的余额行:标签定宽 + 金额占满剩余宽度,金额不换行
+  '.up-row--plain { display:flex; gap:12px; align-items:baseline; }',
+  '.up-row--plain .up-row__label { flex:none; width:var(--up-label-w); }',
+  '.up-amount { flex:1; min-width:0; font-variant-numeric:tabular-nums; white-space:nowrap; }',
+  '.up-bar { height:6px; border-radius:999px; overflow:hidden; background:var(--up-bg-muted); }',
   '.up-bar__fill { display:block; height:100%; border-radius:999px; background:var(--up-ok);',
   '  transition:width 0.4s ease; }',
   '.up-bar__fill--warn { background:var(--up-warn); }',
   '.up-bar__fill--crit { background:var(--up-danger); }',
-  '.up-pct { font-variant-numeric:tabular-nums; font-weight:600; font-size:13px; line-height:20px; min-width:44px; text-align:right; }',
-  '.up-row__reset { color:var(--up-text-dim); font-size:11px; line-height:16px; white-space:nowrap; flex:none; }',
-  '.up-forecast { color:var(--up-text-sub); font-size:12px; line-height:18px; padding-left:calc(var(--up-label-w) + 12px); }',
+  '.up-pct { font-variant-numeric:tabular-nums; font-weight:600; font-size:13px; line-height:20px; text-align:right; }',
+  '.up-row__reset { color:var(--up-text-dim); font-size:11px; line-height:16px; white-space:nowrap; text-align:left; }',
+  '.up-forecast { display:flex; flex-wrap:wrap; gap:4px 16px; color:var(--up-text-sub); font-size:12px; line-height:18px;',
+  '  padding-left:var(--up-label-w); }',
+  '.up-forecast__item { white-space:nowrap; }',
+  '.up-forecast__item-label { color:var(--up-text-dim); }',
+  '.up-forecast__item--warn { color:var(--up-warn); }',
+  '.up-forecast__item--warn .up-forecast__item-label { color:var(--up-warn); }',
   '.up-forecast--warn { color:var(--up-warn); }',
   // ---- 数字与状态色 ----
   '.up-meta { color:var(--up-text-sub); font-size:12px; line-height:18px; }',
@@ -842,10 +961,14 @@ const CSS = [
   '  box-shadow:var(--dsw-shadow-lv3); }',
   '.up-trend__chart { margin:4px 0 8px; }',
   '.up-trend__chart:last-child { margin-bottom:0; }',
-  '.up-trend__head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px; }',
-  '.up-trend__title { font-weight:600; font-size:12px; line-height:18px; }',
+  '.up-trend__head { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:2px; }',
+  '.up-trend__title { font-weight:600; font-size:12px; line-height:18px; color:var(--up-text-sub); }',
   '.up-trend__value { font-weight:600; font-size:16px; line-height:24px; font-variant-numeric:tabular-nums; }',
   '.up-trend__delta { color:var(--up-text-sub); font-size:11px; line-height:16px; }',
+  '.up-trend__meta { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:4px; }',
+  '.up-trend__cycle { color:var(--up-text-sub); font-size:11px; line-height:16px; cursor:help; }',
+  '.up-trend__cycle b { font-weight:600; font-variant-numeric:tabular-nums; }',
+  '.up-trend__cycle-sub { color:var(--up-text-dim); }',
   '.up-chart { position:relative; }',
   '.up-chart svg { display:block; width:100%; height:auto; overflow:visible; }',
   '.up-chart__axis { fill:var(--up-text-dim); font-size:11px; font-variant-numeric:tabular-nums; }',
@@ -966,7 +1089,6 @@ const TYPE_LABELS = {
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
 const WARN_PCT = 70
 const CRIT_PCT = 90
-const PERCENT_BASE = 100
 
 const NEWAPI_EXAMPLE_HEADERS = { Authorization: 'Bearer sk-你的key' }
 const NEWAPI_EXAMPLE_EXTRACT = {
@@ -1086,7 +1208,7 @@ function ReadingRow(props) {
     setAnchor({ kind: 'rect', left: rect.left, top: rect.top, width: rect.width, height: rect.height })
   }
   return h('div', {
-    className: 'up-row',
+    className: props.className || 'up-row',
     onMouseEnter: setFrom,
     onMouseLeave: () => setAnchor(null),
     onFocus: setFrom,
@@ -1103,17 +1225,12 @@ function BalanceReading(props) {
   const rows = entries.map((entry, index) => {
     const sym = currencySymbol(entry.currency)
     const tipLines = []
-    let main
-    if (entry.remaining !== null && entry.remaining !== undefined) {
-      main = '余 ' + sym + fmtMoney(entry.remaining) +
-        (entry.total !== null && entry.total !== undefined ? ' / 总 ' + sym + fmtMoney(entry.total) : '')
-      if (entry.used !== null && entry.used !== undefined) {
-        tipLines.push('已用 ' + sym + fmtMoney(entry.used))
-        if (entry.total > 0) tipLines.push('已用 ' + fmtPctPrecise((entry.used / entry.total) * PERCENT_BASE) + ' 的额度')
-      }
-    } else {
-      main = '余额 ' + sym + fmtMoney(entry.total)
+    // 已用明细只在真正用掉一部分额度时才有意义
+    if (entry.used !== null && entry.used !== undefined && entry.total > 0 && entry.used !== entry.total) {
+      tipLines.push('已用 ' + sym + fmtMoney(entry.used))
+      tipLines.push('已用 ' + fmtPctPrecise((entry.used / entry.total) * PERCENT_BASE) + ' 的额度')
     }
+    const main = balanceAmountText(entry, sym, fmtMoney)
     const extra = []
     if (entry.granted !== null && entry.granted !== undefined) extra.push('赠送 ' + sym + fmtMoney(entry.granted))
     if (entry.toppedUp !== null && entry.toppedUp !== undefined) extra.push('充值 ' + sym + fmtMoney(entry.toppedUp))
@@ -1123,7 +1240,9 @@ function BalanceReading(props) {
       entry.used !== null && entry.used !== undefined
       ? (entry.used / entry.total) * PERCENT_BASE
       : null
-    return h(ReadingRow, { key: String(index), lines: [main].concat(tipLines) },
+    // 无进度条时只有标签 + 金额两段,不能用读数行的四列网格,否则金额被压进窄列换行
+    const rowClass = usedPct !== null ? 'up-row' : 'up-row up-row--plain'
+    return h(ReadingRow, { key: String(index), className: rowClass, lines: [main].concat(tipLines) },
       h('span', { className: 'up-row__label' }, entry.currency),
       usedPct !== null
         ? h('span', { className: 'up-bar' },
@@ -1159,7 +1278,10 @@ function QuotaReading(props) {
       h('span', { className: 'up-bar' },
         h('span', { className: 'up-bar__fill' + fillClass(win.utilization), style: { width: barWidth(win.utilization) } })),
       h('span', { className: 'up-pct ' + pctClass(win.utilization) }, fmtPct(win.utilization)),
-      resetText !== null ? h('span', { className: 'up-row__reset', title: fmtTimeFull(resetAt) }, resetText) : null,
+      h('span', {
+        className: 'up-row__reset',
+        title: resetText === null ? '无重置时间' : '重置于 ' + fmtTimeFull(resetAt) + '(' + resetText + ')',
+      }, resetText === null ? '' : resetText.replace('重置', '')),
     )
   })
   return h('div', { className: 'up-reading' }, rows)
@@ -1181,6 +1303,21 @@ const LEVEL_LABELS = { pro: 'Pro', max: 'Max' }
 function levelLabel(value) {
   const key = String(value).toLowerCase()
   return Object.prototype.hasOwnProperty.call(LEVEL_LABELS, key) ? LEVEL_LABELS[key] : String(value)
+}
+
+// 预测行:多窗口各占一项,用间隔点分隔;预警项单独高亮
+function ForecastLine(props) {
+  const forecast = props.forecast
+  const items = Array.isArray(forecast.items) ? forecast.items : null
+  const className = 'up-forecast' + (forecast.kind === 'warn' ? ' up-forecast--warn' : '')
+  if (items === null) {
+    return h('div', { className }, h('span', { className: 'up-forecast__item' }, forecast.text))
+  }
+  return h('div', { className, title: forecast.text },
+    items.map((item, index) => h('span', {
+      key: String(index),
+      className: 'up-forecast__item' + (item.warn ? ' up-forecast__item--warn' : ''),
+    }, h('span', { className: 'up-forecast__item-label' }, item.label), ' ' + item.text)))
 }
 
 function AccountCard(props) {
@@ -1221,9 +1358,7 @@ function AccountCard(props) {
       }, armed ? '确认删除' : '删除'),
     ),
     h('div', { className: 'up-card__row' }, h(ReadingView, { last: account.last })),
-    forecast !== null
-      ? h('div', { className: 'up-forecast' + (forecast.kind === 'warn' ? ' up-forecast--warn' : '') }, forecast.text)
-      : null,
+    forecast !== null ? h(ForecastLine, { forecast }) : null,
     h(TrendPopover, { accountName: account.name, reading, sequences: props.sequences || {} }),
   )
 }
@@ -1438,10 +1573,10 @@ const SPARK_HEIGHT = 96
 const DETAIL_WIDTH = 620
 const DETAIL_HEIGHT = 190
 const HOVER_WINDOW_POINTS = 24
+// 趋势序列:余额卡的月序列是余额序列当月部分的复制,不单独成图
 const TREND_SEQUENCE_META = {
-  '5h': { label: '5 小时滚动', short: true },
-  '7d': { label: '7 天', short: false },
-  month: { label: '月', short: false },
+  '5h': { label: '5 小时滚动', short: true, cycle: true, sliceLabel: '5 小时' },
+  '7d': { label: '7 天', short: false, cycle: true, sliceLabel: '7 天' },
   balance: { label: '余额', short: false },
 }
 
@@ -1484,6 +1619,14 @@ function TrendChart(props) {
       ? ''
       : '较前值 ' + formatTrendDelta(latestDelta, unit)
   const duration = last !== null && chartPoints.length > 1 ? last.t - chartPoints[0].t : 0
+  const cycle = props.cycle || null
+  const cycleText = cycle === null ? null : fmtPctPrecise(cycle.avg)
+  // 无窗口均值但该序列属于可统计窗口时给出原因提示,避免用户以为功能缺失
+  const cycleHint = cycle === null && props.cycleEnabled === true ? '窗口平均用量:暂无超过阈值的完整窗口' : null
+  const cycleTitle = cycle === null
+    ? null
+    : '最近 ' + cycle.count + ' 个 ' + (props.cycleLabel || '窗口') + ':每个窗口取段内最高用量再平均,'
+      + '仅统计最高用量超过 ' + CYCLE_MIN_USAGE_PCT + '% 的窗口'
   const modeButton = h('button', {
     className: 'up-btn up-btn--small',
     'aria-pressed': mode === 'diff',
@@ -1524,6 +1667,15 @@ function TrendChart(props) {
       modeButton,
       detailButton,
     ),
+    (cycleText !== null || cycleHint !== null)
+      ? h('div', { className: 'up-trend__meta' },
+          cycleText !== null
+            ? h('span', { className: 'up-trend__cycle', title: cycleTitle },
+                '最近 ', h('b', null, cycle.count), ' 个窗口平均用量 ', h('b', null, cycleText))
+            : null,
+          cycleHint !== null ? h('span', { className: 'up-trend__cycle-sub' }, cycleHint) : null,
+        )
+      : null,
     h('div', { className: 'up-chart' },
       h('svg', {
         viewBox: '0 0 ' + width + ' ' + height,
@@ -1684,6 +1836,7 @@ function DetailDialog(props) {
 function TrendPopover(props) {
   const { sequences } = props
   const [detail, setDetail] = useState(null)
+  const now = Date.now()
   const charts = Object.keys(TREND_SEQUENCE_META)
     .map((suffix) => ({ suffix, meta: TREND_SEQUENCE_META[suffix] }))
     .filter((item) => sequences[item.suffix] && sequences[item.suffix].points)
@@ -1691,11 +1844,17 @@ function TrendPopover(props) {
       const all = sequences[item.suffix].points
       const points = all.slice(Math.max(0, all.length - HOVER_WINDOW_POINTS))
       if (points.length < 2) return null
+      const unit = unitOfSequence(props.reading, item.suffix)
+      // 窗口均值只对额度窗口序列有意义(余额序列是存量而非窗口用量)
+      const cycle = item.meta.cycle === true ? cycleAverages(all, { suffix: item.suffix, unit, now }) : null
       return h(TrendChart, {
         key: item.suffix,
         label: item.meta.label,
         points,
-        unit: unitOfSequence(props.reading, item.suffix),
+        unit,
+        cycle,
+        cycleEnabled: item.meta.cycle === true,
+        cycleLabel: item.meta.sliceLabel,
         onDetail: () => setDetail({ suffix: item.suffix }),
       })
     })

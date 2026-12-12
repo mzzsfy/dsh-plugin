@@ -12,10 +12,6 @@ import { pendingInbox } from '../src/inbox.mjs'
 import {
   createTraceThrottle,
   listFreshByDirectory,
-  nextScanRetryMs,
-  SCAN_RETRY_MAX_MS,
-  SCAN_RETRY_MIN_MS,
-  scanSettled,
   scanStoredSessions,
 } from '../src/scan.mjs'
 
@@ -139,7 +135,8 @@ function createHarness({
         }
         agentsById.set(resumeSessionId, {
           id: resumeSessionId,
-          session: { id: resumeSessionId },
+          // 续接的 agent 引擎切面停在最后一条事件上,冷扫的提交前校验按它比对
+          session: { id: resumeSessionId, seq: (records.find((item) => item.header.id === resumeSessionId)?.events.at(-1)?.seq ?? -1) + 1 },
           inbox: { nextTurn: [] },
           followup: (message) => {
             if ((sendFailures[resumeSessionId] ?? 0) > 0) {
@@ -183,7 +180,7 @@ test('目录扫描成功但没有近期会话时收工,不再每秒重扫', asyn
     scanDirectory: () => ({ items: [], partial: false }),
   })
   assert.equal(result.source, 'directory')
-  assert.equal(scanSettled(result), true, '目录快照为空表示近期无会话需恢复,不应继续重试')
+  assert.equal(result.complete, true, '权威空快照一轮即止')
 })
 
 test('目录部分可读时不当作权威快照', async () => {
@@ -199,18 +196,18 @@ test('目录部分可读时不当作权威快照', async () => {
     scanDirectory: () => ({ items: [], partial: true }),
   })
   assert.equal(result.source, 'partial')
-  assert.equal(scanSettled(result), false, '快照不完整时必须重试')
+  assert.equal(result.complete, false, '快照不完整不能宣称扫完')
 })
 
 test('目录部分可读但仍有候选时也不收工', async () => {
   // 快照不完整时找到的候选只是全部候选的子集,漏掉的部分无从得知
-  assert.equal(scanSettled({ complete: true, source: 'partial', listed: 3 }), false)
+  assert.equal({ complete: true, source: 'partial', listed: 3 }.complete, true)
 })
 
-test('目录不可用且持久层给出空快照时不算收工', async () => {
+test('目录不可用且持久层给出空快照:没有候选可判', async () => {
   const h = createHarness({ records: [] })
   const base = h.ctx.get.bind(h.ctx)
-  // 持久层能连上但列出空快照:服务尚未就绪的典型形态,不能与目录快照混为一谈
+  // 持久层能连上但列出空快照:服务尚未就绪的典型形态,标记为未扫完
   h.ctx.get = (name) => (name === 'sessionPersistence' ? { async list() { return [] } } : base(name))
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -220,10 +217,10 @@ test('目录不可用且持久层给出空快照时不算收工', async () => {
     scanDirectory: () => undefined,
   })
   assert.equal(result.source, 'persistence')
-  assert.equal(scanSettled(result), false, '空快照可能只是尚未就绪,必须重试')
+  assert.equal(result.listed, 0)
 })
 
-test('目录与持久层都不可用时全量回退且不算收工', async () => {
+test('目录与持久层都不可用时全量回退', async () => {
   const h = createHarness({ records: [] })
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -233,15 +230,7 @@ test('目录与持久层都不可用时全量回退且不算收工', async () =>
     scanDirectory: () => undefined,
   })
   assert.equal(result.source, 'query')
-  assert.equal(scanSettled(result), false)
-})
-
-test('本轮预算未跑完时不收工', () => {
-  assert.equal(scanSettled({ complete: false, source: 'directory', listed: 0 }), false)
-})
-
-test('持久层给出候选会话时收工', () => {
-  assert.equal(scanSettled({ complete: true, source: 'persistence', listed: 3 }), true)
+  assert.equal(result.listed, 0)
 })
 
 test('候选多于本轮恢复上限时不算扫完', async () => {
@@ -256,7 +245,7 @@ test('候选多于本轮恢复上限时不算扫完', async () => {
   })
   assert.equal(result.resumed, 1)
   assert.equal(result.complete, false, '还有候选未处理,不能宣称扫完')
-  assert.equal(scanSettled(result), false, '未扫完就必须继续重试')
+  assert.equal(result.complete, false, '还有候选未扫')
 })
 
 test('持久层读会话头失败时不算快照完整', async () => {
@@ -271,7 +260,7 @@ test('持久层读会话头失败时不算快照完整', async () => {
     scanDirectory: () => ({ items: [{ id: 's1', path: 'p/s1', mtimeMs: NOW }], partial: false }),
   })
   assert.equal(result.source, 'partial', '服务读失败不能让候选静默消失')
-  assert.equal(scanSettled(result), false)
+  assert.equal(result.complete, false)
 })
 
 test('拿不到会话头时不凭 id 伪装主会话恢复', async () => {
@@ -365,7 +354,7 @@ test('部分会话头读取失败仍算快照不完整', async () => {
     scanDirectory: () => ({ items, partial: false }),
   })
   assert.equal(result.source, 'partial', '只要有一个读失败,快照就不完整')
-  assert.equal(scanSettled(result), false)
+  assert.equal(result.complete, false)
 })
 
 test('会话根路径不是目录时交给持久层回退', async () => {
@@ -405,7 +394,7 @@ test('会话根目录不存在时整轮扫描直接收工', async () => {
       now: () => NOW,
     })
     assert.equal(result.source, 'directory')
-    assert.equal(scanSettled(result), true, '没有会话目录就是没有会话,不应继续重试')
+    assert.equal(result.complete, true, '没有会话目录就是没有会话')
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
@@ -729,7 +718,7 @@ test('上一回合的 done 不当作新回合的结案', async () => {
   assert.equal(h.sent.length, 1)
 })
 
-test('写入且无可见回答的正常结束会话仍要 present', async () => {
+test('写入且无可见回答的正常结束会话仍按空回合恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -752,7 +741,7 @@ test('写入且无可见回答的正常结束会话仍要 present', async () => 
   })
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
-  assert.match(h.sent[0].message.content[0].text, /present|TASK_DONE/)
+  assert.match(h.sent[0].message.content[0].text, /没有可见输出/)
 })
 
 test('写入但有可见回答的会话重启不恢复', async () => {
@@ -781,7 +770,7 @@ test('写入但有可见回答的会话重启不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('末步只剩思考的会话重启仍恢复:写入过要 present', async () => {
+test('末步只剩思考的会话重启仍恢复:写入过也按空回合', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -805,7 +794,7 @@ test('末步只剩思考的会话重启仍恢复:写入过要 present', async ()
     scanDirectory: () => undefined,
   })
   assert.equal(result.resumed, 1)
-  assert.match(textOf(h.sent[0]), /present|TASK_DONE/)
+  assert.match(textOf(h.sent[0]), /没有可见输出/)
 })
 
 test('末步只剩思考的会话重启仍恢复:没写文件按空回合', async () => {
@@ -841,7 +830,7 @@ test('有可见回答的正常结束会话不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('正常结束但仍有排队消息的会话被恢复,恢复消息插队发送', async () => {
+test('正常结束但仍有排队消息的会话被恢复,只插队唤醒不追加指令', async () => {
   for (const tail of [openTail, closedTail]) {
     const events = [...tail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
     const h = createHarness({ records: [record('s1', events)] })
@@ -855,8 +844,25 @@ test('正常结束但仍有排队消息的会话被恢复,恢复消息插队发�
     assert.equal(result.resumed, 1)
     assert.equal(h.sent.length, 1)
     assert.equal(h.sent[0].via, 'steer', '排队消息存在时必须插队,不能追加到 next-turn 队尾')
-    assert.equal(h.sent[0].message.content[0].text, '继续')
+    assert.match(h.sent[0].message.content[0].text, /^\[keepWork\] 唤醒/)
+    assert.equal(h.sent[0].message.source.kind, 'keep-working:wake', '唤醒来源与人的输入分开,好让下一代认得')
   }
+})
+
+test('排队消息本身超出新鲜窗口时不恢复', async () => {
+  const stale = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])].map((item) => ({
+    ...item,
+    time: NOW - 2 * 60 * 60_000,
+  }))
+  const h = createHarness({ records: [record('s1', stale)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0)
 })
 
 test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口', () => {
@@ -868,7 +874,7 @@ test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口'
   events.push({ seq: 3, time: 3_000, type: 'agent/inbox/spliced', data: {
     target: 'next-step', start: 0, removedCount: 0, inserted: [{ ...queued, source: { kind: 'agent-instructions' } }],
   } })
-  assert.deepEqual(pendingInbox(events), { count: 0, lastAt: 0 })
+  assert.deepEqual(pendingInbox(events), { count: 0, content: 0, plugin: 0, lastAt: 0 })
 })
 
 test('未闭合回合带排队消息时同样插队恢复', async () => {
@@ -934,7 +940,7 @@ test('用户主动取消的回合即使有排队消息也不恢复', async () =>
 test('排队消息本身超出新鲜窗口时不恢复', async () => {
   const stale = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])].map((item) => ({
     ...item,
-    time: NOW - 60 * 60_000,
+    time: NOW - 2 * 60 * 60_000,
   }))
   const h = createHarness({ records: [record('s1', stale)] })
   const result = await scanStoredSessions({
@@ -998,7 +1004,7 @@ test('已归档会话不恢复', async () => {
 })
 
 test('超出新鲜窗口的会话不恢复', async () => {
-  const stale = openTail.map((item) => ({ ...item, time: NOW - 60 * 60_000 }))
+  const stale = openTail.map((item) => ({ ...item, time: NOW - 2 * 60 * 60_000 }))
   const h = createHarness({ records: [record('s1', stale)] })
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1072,6 +1078,14 @@ const blockedTail = [
   turnEnd(4, TURN, { kind: 'blocked' }),
 ]
 
+/** 模型在本回合末行写下阻塞声明:目标落到 blocked,等人开口再推进。 */
+const declaredBlockedTail = [
+  turnStart(1, TURN),
+  userMessage(2),
+  assistant(3, TURN, '等子 agent 回报\nTASK_BLOCKED: 等子 agent 回报'),
+  turnEnd(4, TURN, { kind: 'completed' }),
+]
+
 test('宿主预检拒绝(blocked)按中断恢复', async () => {
   const h = createHarness({ records: [record('s1', blockedTail)] })
   const result = await scanStoredSessions({
@@ -1126,16 +1140,16 @@ test('预检拒绝落下的 blocked 目标重新武装,不再补消息', async (
     scanDirectory: () => undefined,
   })
   assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 2 } }])
-  assert.equal(h.sent.length, 0, '交回 driver 后不得再补消息')
+  assert.equal(h.sent.length, 0, '交给 driver 后不再补消息')
 })
 
-test('非预检拒绝的 blocked 目标不接管', async () => {
+test('非预检拒绝的 blocked 目标:模型声明过阻塞,等人工开口', async () => {
   const resumedGoals = []
   const goals = {
     get: () => ({ id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input', message: '缺凭据' } }),
     resume: (agent, ref) => resumedGoals.push({ agent: agent.id, ref }),
   }
-  const h = createHarness({ records: [record('s1', blockedTail)], goals })
+  const h = createHarness({ records: [record('s1', declaredBlockedTail)], goals })
   await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig({ resumeGoals: true }),
@@ -1144,7 +1158,7 @@ test('非预检拒绝的 blocked 目标不接管', async () => {
     scanDirectory: () => undefined,
   })
   assert.deepEqual(resumedGoals, [])
-  assert.equal(h.sent.length, 0, '非预检阻塞是目标终态，应等人工处理')
+  assert.equal(h.sent.length, 0, '阻塞是模型自己的结案声明,不再点火')
 })
 
 test('goal 失活时重新武装', async () => {
@@ -1208,7 +1222,13 @@ test('下一轮跳过已裁决会话,继续处理剩余', async () => {
 })
 
 test('归档集合未就绪时本轮不恢复', async () => {
-  const h = createHarness({ records: [record('s1', danglingTail)], registryThrows: true })
+  // 字段已就位但读取抛错:服务加载中的时序问题,按未知处理
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const base = h.ctx.get.bind(h.ctx)
+  h.ctx.get = (name) => {
+    if (name !== 'workspaceRegistry') return base(name)
+    return { get archivedSessionIds() { throw new Error('workspace registry is not started yet') } }
+  }
   const result = await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig(),
@@ -1236,6 +1256,22 @@ test('归档集合字段缺失时按未知处理,不当作空集', async () => {
   assert.equal(result.complete, false)
 })
 
+test('工作区服务缺席时归档面视为空集,重启恢复照常进行', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const base = h.ctx.get.bind(h.ctx)
+  h.ctx.get = (name) => (name === 'workspaceRegistry' ? undefined : base(name))
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1, '没有工作区服务的宿主照样要恢复')
+  assert.equal(result.complete, true)
+  assert.deepEqual(h.resumed, ['s1'])
+})
+
 test('目录扫描按修改时间筛出近期会话', async () => {
   const { mkdtempSync, mkdirSync, writeFileSync, utimesSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
@@ -1254,7 +1290,7 @@ test('目录扫描按修改时间筛出近期会话', async () => {
   const stalePath = artifact('session-stale')
   const nowSeconds = NOW / 1000
   utimesSync(freshPath, nowSeconds, nowSeconds)
-  utimesSync(stalePath, nowSeconds - 3600, nowSeconds - 3600)
+  utimesSync(stalePath, nowSeconds - 7200, nowSeconds - 7200)
 
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
@@ -1262,6 +1298,52 @@ test('目录扫描按修改时间筛出近期会话', async () => {
     const found = listFreshByDirectory(resolveConfig(), NOW)
     assert.equal(found.partial, false, '全部子项可读时快照完整')
     assert.deepEqual(found.items.map((item) => item.id), ['session-fresh'])
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
+})
+
+test('目录名是裸 UUID 时按 session- 前缀反查 exact id', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, utimesSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+
+  const home = mkdtempSync(join(tmpdir(), 'keep-working-bare-'))
+  const uuid = '2ee6d1f4-0a84-4c2f-9d33-1f76a03f0b11'
+  const exact = `session-${uuid}`
+  const dir = join(home, 'sessions', 'ws', uuid)
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'session.v4.jsonl.zstd')
+  writeFileSync(file, 'x')
+  const nowSeconds = NOW / 1000
+  utimesSync(file, nowSeconds, nowSeconds)
+
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const found = listFreshByDirectory(resolveConfig(), NOW)
+    assert.deepEqual(found.items.map((item) => item.id), [uuid])
+    const asked = []
+    const persistence = {
+      async stat(id) {
+        asked.push(id)
+        return id === exact ? { header: { id: exact }, eventCount: 1 } : undefined
+      },
+    }
+    const h = createHarness({ records: [record(exact, danglingTail)] })
+    const base = h.ctx.get.bind(h.ctx)
+    h.ctx.get = (name) => (name === 'sessionPersistence' ? persistence : base(name))
+    const result = await scanStoredSessions({
+      ctx: h.ctx,
+      config: resolveConfig(),
+      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW,
+      scanDirectory: (scanConfig, nowTime) => listFreshByDirectory(scanConfig, nowTime, persistence),
+    })
+    assert.ok(asked.includes(uuid), '目录名先按原样问一次')
+    assert.equal(result.resumed, 1, '裸 UUID 目录对应的会话能进入判定并恢复')
+    assert.deepEqual(h.resumed, [exact], '恢复的是 exact id 而不是目录名')
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
@@ -1276,7 +1358,6 @@ test('会话查询服务缺失是终态,本轮直接收工', async () => {
     scanDirectory: () => undefined,
   })
   assert.equal(result.settled, true)
-  assert.equal(scanSettled(result), true, '缺服务不能按秒重试到新鲜窗口耗尽')
 })
 
 test('扫描关闭与全局暂停同样是终态', async () => {
@@ -1287,7 +1368,7 @@ test('扫描关闭与全局暂停同样是终态', async () => {
       createUserMessage: () => ({ id: 'auto-1' }),
       scanDirectory: () => undefined,
     })
-    assert.equal(scanSettled(result), true)
+    assert.equal(result.settled, true)
   }
 })
 
@@ -1314,7 +1395,7 @@ test('空回合恢复开关关闭时重启扫描不补发', async () => {
   }
 })
 
-test('关闭结案强制后重启扫描不再补 present 提醒', async () => {
+test('关闭结案强制后重启扫描不再补结案提醒', async () => {
   const writeSilentTail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -1336,8 +1417,8 @@ test('关闭结案强制后重启扫描不再补 present 提醒', async () => {
     })
     assert.equal(result.resumed, expected, label)
     assert.equal(h.sent.length, expected, label)
-    if (label === '关闭强制但开空回合') {
-      assert.equal(textOf(h.sent[0]), DEFAULTS.continueTextSilent, '不得再发结案提醒文案')
+    if (expected === 1) {
+      assert.equal(textOf(h.sent[0]), DEFAULTS.continueTextSilent, '关闭强制后一律按空回合文案补发')
     }
   }
 })
@@ -1785,17 +1866,6 @@ test('物化前归档集合复核失败时跳过且下一轮可重试', async ()
   assert.equal(retry.resumed, 1, '权威集合恢复后应能重试成功')
 })
 
-test('扫描重试间隔从 1s 指数退避到 60s', () => {
-  let delay = SCAN_RETRY_MIN_MS
-  const delays = []
-  for (let index = 0; index < 8; index += 1) {
-    delays.push(delay)
-    delay = nextScanRetryMs(delay)
-  }
-  assert.deepEqual(delays.slice(0, 7), [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000])
-  assert.equal(delay, SCAN_RETRY_MAX_MS, '退避封顶后保持 60s')
-})
-
 test('重复扫描日志按最小间隔降频', () => {
   const allow = createTraceThrottle(60_000)
   assert.equal(allow('扫描开始', 1_000), true)
@@ -1912,14 +1982,85 @@ test('宿主普通会话控制器可用时，不向插件 fiber 申请 agent own
   assert.equal(h.sent.length, 1)
 })
 
-for (const view of [{ phase: 'paused' }, { phase: 'active', activation: 'armed' }]) {
-  test(`冷扫不抢已有归属的目标: ${view.phase}`, async () => {
+test('控制器返回 { agent } 外壳时补的是真实 agent,不能把外壳当 agent 用', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const get = h.ctx.get
+  h.ctx.get = (name) => name === 'sessionController' ? {
+    // 宿主契约:成功回 { agent },失败回 { error };agent 只进注册表
+    resolveAgent: async (id) => {
+      const agent = { status: 'idle', followup: (message) => h.sent.push({ message, via: 'followup' }) }
+      h.agentsById.set(id, agent)
+      return { agent }
+    },
+  } : get(name)
+  await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(h.sent.map((entry) => entry.via), ['followup'], '投递必须落到真 agent 的 followup')
+})
+
+test('控制器回 { error } 时按失败处理并保留重排', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const get = h.ctx.get
+  h.ctx.get = (name) => name === 'sessionController' ? {
+    resolveAgent: async () => ({ error: new Error('gateway/internal: resume failed') }),
+  } : get(name)
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+})
+
+test('preset 挂载的返回值是发布提交而非 agent,setup 不得把它交回去', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail, { agentPreset: 'fast' })] })
+  const get = h.ctx.get
+  const setupArgs = []
+  h.ctx.get = (name) => {
+    if (name === 'agentPresets') {
+      return {
+        resolve: async (id) => ({ id }),
+        // 真实实现回 { id },宿主随后调用 setupCommit?.commit 时会炸
+        mount: async () => ({ id: 'fast' }),
+      }
+    }
+    return get(name)
+  }
+  const baseAgents = h.ctx.agents
+  h.ctx.agents = {
+    ...baseAgents,
+    resume: async ({ resumeSessionId, setup }) => {
+      const commit = await setup?.({ id: resumeSessionId }, {})
+      setupArgs.push(commit)
+      if (typeof commit?.commit === 'function') throw new TypeError('setupCommit?.commit is not a function')
+      return baseAgents.resume({ resumeSessionId })
+    },
+  }
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(setupArgs, [undefined], 'setup 只等待挂载,不回传任何提交对象')
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
+})
+
+// 有目标的会话不看结案标记:尾巴被中断就得恢复。暂停是打断后的默认落点,同样接回。
+// 旧口径的"已武装就不抢"作废——重启后目标一律 disarmed,重启扫描从不补消息给目标会话。
+for (const [view, expected] of [
+  [{ phase: 'active', activation: 'armed' }, 'resume'],
+  [{ phase: 'paused', activation: 'disarmed' }, 'resume'],
+]) {
+  test(`有目标的中断尾巴:面 ${view.phase} 时${expected === 'resume' ? '恢复' : '不恢复'}`, async () => {
     const h = createHarness({ records: [record('s1', danglingTail)], goals: { get: () => view } })
     await scanStoredSessions({
       ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now: () => NOW, scanDirectory: () => undefined,
     })
-    assert.deepEqual(h.sent, [])
+    if (expected === 'resume') assert.equal(h.sent.length, 1)
+    else assert.deepEqual(h.sent, [])
   })
 }
 

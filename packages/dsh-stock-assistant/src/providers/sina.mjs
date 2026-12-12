@@ -3,6 +3,54 @@ import { normalizeQuote, numberOrNull, parseQuoteTime, makeSecurity, securityId,
 const ENDPOINT = 'https://hq.sinajs.cn/list='
 const CATALOG_ENDPOINT = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.'
 const HEADERS = { Referer: 'https://finance.sina.com.cn/', 'User-Agent': 'Mozilla/5.0' }
+// 行业板块只有沪深这份数据, 其他市场没有对应来源: 明确拒绝, 不回空表
+const FLOW_MARKETS = new Set(['XSHG', 'XSHE'])
+const FLOW_URL = 'https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php'
+// 板块行是逗号分隔的定长表, 列义由来源固定
+const FLOW_COL = { code: 0, name: 1, count: 2, changePct: 5, volume: 6, amount: 7 }
+const FLOW_BODY = /=\s*(\{[\s\S]*\})/
+// 空字段与缺字段一律给 null: Number('') 是 0, 直接用会把"没给"画成"零"
+// 板块成分股: 板块级接口只给汇总, 个股明细与市值要走成分股接口, node 参数就是板块 key
+const MEMBERS_URL = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData'
+const MEMBERS_PAGE_SIZE = 100, MEMBERS_PAGE_LIMIT = 1
+// 全部板块都要拉成分股: 只拉一部分的话, 没拉的那些在图上只剩一块纯色,
+// 既看不出结构也点不进下一层。并发拉全部只需几百毫秒, 省这点请求不值得
+// 成分股返回的 symbol 带交易所前缀: sh/sz 决定个股属于哪个市场
+const FLOW_MARKET_OF = symbol => String(symbol ?? '').startsWith('sh') ? 'XSHG' : 'XSHE'
+
+const numericOrNull = value => {
+  // 板块接口给字符串, 成分股接口给数字, 两种都认; 非数字类型不能落到 trim 上
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (!text) return null
+  const parsed = Number(text)
+  return Number.isFinite(parsed) ? parsed : null
+}
+// 成分股: 云图第二层要个股的市值与涨跌。一次拉全部板块的个股会把额度打爆,
+// 所以只取成交额靠前的若干板块 —— 它们在图上本来就占大部分面积
+// 板块动辄几十个, 逐个 await 会让整张图等到超时; 并发拉, 但限流免得打爆上游
+const MEMBERS_CONCURRENCY = 8
+async function membersOf(items, ctx) {
+  const groups = {}
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < items.length) {
+      const sector = items[cursor]
+      cursor += 1
+      try {
+        const detail = await sina.members({ sector: sector.code }, ctx)
+        groups[sector.code] = detail.items
+      } catch (e) {
+        // 单个板块拉不到不该毁掉整张图: 那一块只显示行业自身
+        if (ctx.signal?.aborted) throw e
+        groups[sector.code] = []
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(MEMBERS_CONCURRENCY, items.length) }, worker))
+  return groups
+}
 // 报价前缀与币种随市场派生(单一事实源);美股代码在来源侧是小写
 const BY_MARKET = {
   XSHG: { prefix: 'sh', currency: 'CNY' },
@@ -68,8 +116,12 @@ const FIELD_MAP = {
 }
 const kindOf = providerSymbol => providerSymbol.startsWith('rt_hk') ? 'hk' : providerSymbol.startsWith('gb_') ? 'us' : 'cn'
 const MIN_FIELDS = { cn: 32, hk: 20, us: 28 }
+// 美东标准时 UTC-5。夏令时期间真实偏移是 UTC-4, 差一小时仍在"延迟判定"的安全范围内(阈值 90 秒),
+// 但会在盘前盘后把时刻算早一小时; 这里按标准时取, 与 MARKET_META 的时区标签保持一致
+const NET_OFFSET_MINUTES = -5 * 60
+const US_EXCHANGES = new Set(['XNAS', 'XNYS'])
 export const sina = {
-  descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'] }, instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情与沪深目录' },
+  descriptor: { adapterId: 'sina', capabilities: ['quotes', 'catalog', 'flow'], markets: ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS'], capabilityMarkets: { catalog: ['XSHG', 'XSHE'], flow: ['XSHG', 'XSHE'] }, instruments: ['equity'], maxQuoteBatch: 60, pagedCatalog: true, credential: 'none', description: '新浪公开接口：免凭据，沪深港美行情、沪深目录与沪深行业板块' },
   async probe(request, ctx) {
     if (request.capability === 'catalog') {
       if (!CATALOG_NODES[request.market]) throw new StockError('UNSUPPORTED_CAPABILITY', '新浪目录只覆盖沪深', 422)
@@ -122,6 +174,80 @@ export const sina = {
     const done = single ? lastFetched * PAGE_SIZE >= total : items.length === total
     return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), items, errors: [], valid: !hasGap, complete: !hasGap && done, total }
   },
+  // 行业板块: 新浪一次返回全部板块, 不需要分页。只有沪深有这份数据, 其他市场明确拒绝,
+  // 不能回空表——空表会被当成"这个市场今天全平", 而实际是根本没有来源
+  // 板块成分股: 云图第二层要的是个股的市值与涨跌, 板块级接口给不了
+  async members(request, ctx) {
+    const sector = request.sector
+    if (typeof sector !== 'string' || !sector) throw new StockError('INVALID_REQUEST', '缺少板块标识', 400)
+    const rows = []
+    for (let page = 1; page <= MEMBERS_PAGE_LIMIT; page += 1) {
+      // 按市值倒序取第一页: 云图里大票本来就占大部分面积, 长尾再翻页只是拖慢整图
+      const url = `${MEMBERS_URL}?page=${page}&num=${MEMBERS_PAGE_SIZE}&sort=mktcap&asc=0&node=${encodeURIComponent(sector)}`
+      let response
+      try { response = await ctx.fetch(url, { signal: ctx.signal, headers: HEADERS, redirect: 'error' }) }
+      catch (e) {
+        if (e?.name === 'AbortError' || ctx.signal?.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
+        if (e instanceof StockError) throw e
+        throw new StockError('NETWORK', '无法连接板块成分来源', 502, { retryable: true })
+      }
+      if (!response.ok) { response.body?.cancel().catch(() => {}); throw new StockError('NETWORK', '板块成分来源暂不可用', 502, { retryable: true }) }
+      let page_rows
+      try { page_rows = await response.json() } catch { throw new StockError('BAD_PAYLOAD', '成分股响应不是合法 JSON', 502) }
+      // 空页是正常结束: 上游没有总数, 只能翻到没有为止
+      if (!Array.isArray(page_rows) || !page_rows.length) break
+      rows.push(...page_rows)
+      if (page_rows.length < MEMBERS_PAGE_SIZE) break
+    }
+    const items = rows.flatMap(row => {
+      const code = row?.code, name = row?.name
+      if (!code || !name) return []
+      // 市值缺失时置 null: 没有市值就画不出面积, 由上层决定是跳过还是退回别的口径
+      const marketCap = numericOrNull(row.nmc) ?? numericOrNull(row.mktcap)
+      const changePct = numericOrNull(row.changepercent)
+      if (changePct === null) return []
+      return [{ id: `${FLOW_MARKET_OF(row.symbol)}:equity:${code}`, exchange: FLOW_MARKET_OF(row.symbol), code, name, marketCap, changePct, amount: numericOrNull(row.amount) }]
+    })
+    return { sector, items }
+  },
+  async flow(request, ctx) {
+    const market = request.market
+    if (!FLOW_MARKETS.has(market)) throw new StockError('UNSUPPORTED_MARKET', `新浪板块只提供沪深市场，不提供 ${market}`, 400)
+    let response
+    try { response = await ctx.fetch(FLOW_URL, { signal: ctx.signal, headers: HEADERS, redirect: 'error' }) }
+    catch (e) {
+      if (e?.name === 'AbortError' || ctx.signal?.aborted) throw new StockError('CANCELLED', '请求已取消', 503)
+      if (e instanceof StockError) throw e
+      throw new StockError('NETWORK', '无法连接板块来源', 502, { retryable: true })
+    }
+    if (!response.ok) { response.body?.cancel().catch(() => {}); throw new StockError('NETWORK', '板块来源暂不可用', 502, { retryable: true }) }
+    // 板块名称是 GBK: 用 utf8 解出来是乱码, 且不会报错, 只能靠显式解码
+    const text = new TextDecoder('gbk').decode(await response.arrayBuffer())
+    const parsed = FLOW_BODY.exec(text)
+    if (!parsed) throw new StockError('BAD_PAYLOAD', '板块响应结构异常', 502)
+    let table
+    try { table = JSON.parse(parsed[1]) } catch { throw new StockError('BAD_PAYLOAD', '板块响应不是合法 JSON', 502) }
+    const items = Object.values(table).flatMap(row => {
+      const cols = typeof row === 'string' ? row.split(',') : []
+      const code = cols[FLOW_COL.code], name = cols[FLOW_COL.name]
+      if (!code || !name) return []
+      // Number('') 是 0: 空字段必须先挡掉, 否则"没给涨跌幅"会被读成"平盘",
+      // 在云图里画出一个其实没数据的平静板块
+      const pctText = (cols[FLOW_COL.changePct] ?? '').trim()
+      if (!pctText) return []
+      const changePct = Number(pctText)
+      if (!Number.isFinite(changePct)) return []
+      // 成分股数缺省时置 null, 不能退成 0: 0 只还留在协议面上, 由客户端决定怎么画
+      const countText = (cols[FLOW_COL.count] ?? '').trim()
+      const count = countText ? Number(countText) : null
+      // 成交额/成交量是面积的备选口径: 它们缺失时同样置 null, 让界面能退回别的口径而不是画成 0 面积
+      const amount = numericOrNull(cols[FLOW_COL.amount])
+      const volume = numericOrNull(cols[FLOW_COL.volume])
+      return [{ code, name, changePct, count: Number.isFinite(count) ? count : null, amount, volume }]
+    })
+    return { providerInstanceId: request.providerInstanceId, fetchedAt: ctx.now(), market, items, members: await membersOf(items, ctx) }
+  },
+
   async quotes(request, ctx) {
     const symbols = new Map(request.securities.map(s => [symbolOf(s), s]))
     let response
@@ -155,7 +281,8 @@ export const sina = {
         securityId: security.id, providerInstanceId: request.providerInstanceId, adapterId: 'sina', providerSymbol,
         last: mapped.last, previousClose: mapped.previousClose, open: mapped.open, high: mapped.high, low: mapped.low,
         volume: count(mapped.volume), volumeUnit: 'share', amount: count(mapped.amount), amountUnit: BY_MARKET[security.exchange].currency,
-        quoteAt: parseQuoteTime(mapped.quoteAt), timestampKind: 'trade',
+        // 美股端点回的是美东墙上时间(f[3] 与同行的 EST 列互相印证差 13 小时), 不能按默认 +08:00 读
+        quoteAt: parseQuoteTime(mapped.quoteAt, US_EXCHANGES.has(security.exchange) ? NET_OFFSET_MINUTES : undefined), timestampKind: 'trade',
         receivedAt: ctx.now(), delayKind: 'unknown', delaySeconds: null, securityState: 'unknown',
       }))
     }

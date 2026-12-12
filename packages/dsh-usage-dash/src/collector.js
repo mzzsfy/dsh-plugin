@@ -80,16 +80,57 @@ const LOG_DETAIL_MAX_CHARS = 500
 // 让出事件循环:回扫是同步解析 + zstd 解压,不主动让步就一直占满主线程
 const yieldToLoop = () => new Promise((resolve) => setImmediate(resolve))
 
+// 会话首个事件的时间:无用量样本的会话靠它决定落哪一天的会话索引行
+function firstEventTime(events) {
+  for (const event of events ?? []) {
+    const time = Number(event?.time)
+    if (Number.isFinite(time) && time > 0) return time
+  }
+  return undefined
+}
+
 // 单片时长上限:按事件数记账在密集日志上一片可达百毫秒,乘并发数就是请求要等的
 // 时间;按时间记账只约束折叠循环的单片。尾部(偶发 1s 级)在切片之外——宿主整档
 // 解码与 major GC 不可切分,片长调它不动,故不追求更小
 const SCAN_YIELD_SLICE_MS = 8
 
+// 就绪后仍要等宿主把启动期的会话解压做完:回扫逐会话重放历史日志,是启动期
+// 最重的活,提前起会与解压抢同一个磁盘队列。宿主没有空闲信号,所以按事件循环
+// 延迟实测:定时器实际触发比设定晚超过阈值,说明循环正被同步活占满
+const IDLE_PROBE_INTERVAL_MS = 2 * 1000
+// 定时器迟到超过这个值即视为忙碌:解压/解析是同步大块,会明显推迟定时器
+const IDLE_PROBE_LAG_MS = 150
+// 连续这么多次探测都空闲才起跑:偶发的空档不算,避免刚测到一秒空就开跑又撞上
+const IDLE_PROBE_QUIET_ROUNDS = 3
+
+/**
+ * 等到事件循环持续空闲。
+ * @param onProbe - 每轮探测回调,用于日志与测试注入。
+ */
+export function waitForIdle() {
+  return new Promise((resolve) => {
+    let quiet = 0
+    const probe = () => {
+      const scheduled = Date.now()
+      setTimeout(() => {
+        const lag = Date.now() - scheduled - IDLE_PROBE_INTERVAL_MS
+        quiet = lag <= IDLE_PROBE_LAG_MS ? quiet + 1 : 0
+        if (quiet >= IDLE_PROBE_QUIET_ROUNDS) {
+          resolve()
+          return
+        }
+        probe()
+      }, IDLE_PROBE_INTERVAL_MS)
+    }
+    probe()
+  })
+}
+
 // 回扫与启动关键路径争主线程:挂到宿主就绪信号之后,先让 http 监听与其余插件
 // 激活完成。宿主未提供 appReady(无 launcher 的嵌入场景)退化为下一个宏任务。
 // 三处横幅走 console.log:宿主 logger 的 info 在启动期不进控制台(实测),而启动
 // 窗口需要能直接观测「已挂号 / 退化 / 真正开跑」,与 dsh-auto-trust-all 同惯例。
-export function scheduleAfterReady(ctx, run) {
+export function scheduleAfterReady(ctx, run, idleWait = waitForIdle) {
   let cancelled = false
   let started = false
   let cancel = () => {}
@@ -103,8 +144,12 @@ export function scheduleAfterReady(ctx, run) {
       Promise.resolve().then(() => {
         // 微任务里复查:就绪触达与卸载可能落在同一段同步代码内
         if (cancelled) return resolve()
-        console.log('usage-dash: 启动回扫开始')
-        return run()
+        // 就绪只说明插件装好了:宿主此时仍在解压会话、灌历史。回扫要逐会话重放
+        // 日志,比迁移慢得多,抢这段时间会把启动拖成分钟级,所以等循环真空闲了再起
+        return idleWait().then(() => {
+          if (cancelled) return undefined
+          return run()
+        })
       }).then(resolve, reject)
     }
     const ready = ctx.get?.('appReady')
@@ -112,7 +157,7 @@ export function scheduleAfterReady(ctx, run) {
       console.log('usage-dash: 宿主 appReady.onReady 不可用,启动回扫退化为下一个宏任务')
       setImmediate(start)
     } else {
-      // 已 commit 的宿主(热重载)会同步回调,紧接一行就是「启动回扫开始」属预期
+      // 已 commit 的宿主(热重载)会同步回调,紧接一行就是回扫起步属预期
       console.log('usage-dash: 启动回扫挂到宿主就绪信号')
       try {
         cancel = ready.onReady(start) ?? (() => {})
@@ -735,6 +780,7 @@ export class UsageCollector {
             const inheritedCut = inspection.inheritedEventCount
             const derived = inspection.derived === true
             if (derived) scannedSubagents += 1
+            let sawSample = false
             let sliceStart = performance.now()
             for (const event of inspection.events) {
               if (signal?.aborted) return
@@ -758,7 +804,15 @@ export class UsageCollector {
                 if (!sample.turn) sample.model = route || undefined
                 await this.store.record(sample, { workspaceId })
                 await this.store.recordSession(header.id, sample.time, { workspaceId, subagent: derived })
+                sawSample = true
               }
+            }
+            // 会话本身要进索引,与它有没有产出 token 无关:只跑工具/被中断/空回合的
+            // 会话一样占一个会话位,漏记会让「会话数量」系统性偏少。没有样本时用
+            // 会话首个事件的时间落桶,取不到就跳过(无从判断归属哪一天)
+            if (!sawSample) {
+              const first = firstEventTime(inspection.events)
+              if (first !== undefined) await this.store.recordSession(header.id, first, { workspaceId, subagent: derived })
             }
             completed.push(header.id)
             if (completed.length >= MARK_BATCH) await flushCompleted()
@@ -853,6 +907,7 @@ export class UsageCollector {
             const fold = new UsageFold()
             const inheritedCut = inspection.inheritedEventCount
             const workspaceId = this.workspaceOf(target.id, inspection.header ?? headersById.get(target.id), headersById)
+            let sawSample = false
             let sliceStart = performance.now()
             for (const event of inspection.events) {
               if (signal?.aborted) return
@@ -863,7 +918,15 @@ export class UsageCollector {
               }
               if (inheritedCut > 0 && typeof event.seq === 'number' && event.seq < inheritedCut) continue
               const sample = fold.fold(event)
-              if (sample) await this.store.recordSession(target.id, sample.time, { workspaceId, subagent })
+              if (sample) {
+                await this.store.recordSession(target.id, sample.time, { workspaceId, subagent })
+                sawSample = true
+              }
+            }
+            // 与 backfill 同口径:无用量样本的会话也要占会话位
+            if (!sawSample) {
+              const first = firstEventTime(inspection.events)
+              if (first !== undefined) await this.store.recordSession(target.id, first, { workspaceId, subagent })
             }
             this.#state.scannedSessions += 1
           } catch (error) {

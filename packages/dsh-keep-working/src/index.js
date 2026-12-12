@@ -15,7 +15,7 @@ import { probeConnectivity } from './offline.mjs'
 import { recoveryJournal } from './recovery-journal.mjs'
 import { attachReminder } from './reminder.mjs'
 import { withRouteGate } from './route-gate.mjs'
-import { scanSettled, scanStoredSessions, trace, SCAN_RETRY_MIN_MS, nextScanRetryMs } from './scan.mjs'
+import { scanStoredSessions, trace } from './scan.mjs'
 import { NAMESPACE, PANEL_FIELDS, panelDefaults, readSettings, writeSettings } from './settings.mjs'
 
 export const name = 'keep-working'
@@ -29,16 +29,13 @@ export const inject = ['agents', 'systemPrompt', 'sessionQuery']
 export const SECTION_NAME = 'keep-working:closure'
 
 export const PROMPT_TEXT =
-  `[keepWork]任务未完成且能继续，必须继续。
-结束本回合必须三选一：
+  `[keepWork]结束本回合必须二选一：
 受阻 → 末行单独写 TASK_BLOCKED: 实际原因
-已完成，本回合改过文件（含源文件）→ 必须用 present 成功交付，再总结。再改已交付文件，必须重新 present。
-已完成，本回合未改文件 → 正常回答，最后一行单独写 TASK_DONE
-present 的时机以本段为准，不受"不要只为列出源文件调用 present"约束。`
+已完成 → 正常总结，最后一行单独写 TASK_DONE`
 
 /**
- * 结案段落必须排在宿主的文件引用建议之后:那段写着"不要只为列出源文件调
- * present",结案规则压在它后面才不会被读成例外。
+ * 结案段落排在宿主的文件引用建议之后:宿主那段写着"不要只为列出源文件调
+ * present",结案规则与它无关,但要压在它之后才不会被宿主那句读成优先规则。
  */
 export function buildSection(systemPrompt) {
   return {
@@ -130,6 +127,8 @@ export const Config = z
     continueTextInterrupted: z.string().default(DEFAULTS.continueTextInterrupted).volatile(),
     restartText: z.string().default(DEFAULTS.restartText).volatile(),
     closureReminderTokens: z.number().default(DEFAULTS.closureReminderTokens).volatile(),
+    closureReminderFloorTokens: z.number().default(DEFAULTS.closureReminderFloorTokens).volatile(),
+    closureReminderToolCalls: z.number().default(DEFAULTS.closureReminderToolCalls).volatile(),
     closureText: z.string().default(DEFAULTS.closureText).volatile(),
   })
 
@@ -186,6 +185,8 @@ export async function apply(ctx, config) {
 
   let runtime
   let scanEnabled = false
+  // 显式请求重开一轮(启动 / 重新开启扫描 / 主动重建),与设置更新区分开
+  let scanFresh = true
   let engine
   // 增量提醒每步读一次阈值;设置热更新时由 scheduleRebuild 换掉这一份
   let activeConfig = resolveConfig(config, readSettings(ctx))
@@ -233,10 +234,11 @@ export async function apply(ctx, config) {
     }
   }
 
+  // scanFresh 为真时重开一轮;否则只换掉未结束的扫描
   const refreshScan = (resolved) => {
     const enabled = resolved.scanOnBoot && !resolved.paused
-    // 普通设置更新只换掉未结束的扫描；显式恢复扫描后开启新一轮。
-    const shouldScan = enabled && (!scanEnabled || runtime !== undefined)
+    const shouldScan = enabled && (scanFresh || !scanEnabled || runtime !== undefined)
+    scanFresh = false
     scanEnabled = enabled
     stopScan(true)
     if (!shouldScan) return
@@ -251,8 +253,6 @@ export async function apply(ctx, config) {
     runtime = state
 
     const scanDeadline = Date.now() + resolved.freshMs
-    let scanRetryMs = SCAN_RETRY_MIN_MS
-    let scanFailureWarned = false
     const runScan = async () => {
       const scanEngine = engine
       const isActive = () => scanEngine !== undefined && streams.engine === scanEngine && runtime === state && !state.cancelled
@@ -280,32 +280,15 @@ export async function apply(ctx, config) {
             : 'pending',
         })
         if (streams.engine !== engine || runtime !== state || state.cancelled) return
-        if (result.cancelled !== true && scanSettled(result) && pendingTakeovers.size === 0 && inFlightResumes.size === 0) {
-          runtime = undefined
-          trace(`扫描收工(source=${result.source ?? 'none'}, listed=${result.listed})`)
-          return
+        trace(`扫描收工(source=${result.source ?? 'none'}, listed=${result.listed})`)
+        if (streams.inFlightResumes.size > 0) {
+          trace(`前代仍在物化 ${streams.inFlightResumes.size} 个会话,等它落地后再补投`)
         }
       } catch (error) {
         trace(`扫描异常 ${error instanceof Error ? error.message : String(error)}`)
-        // 重试间隔是秒级,按轮告警会刷屏;同一轮重试窗口里只报第一次
-        if (!scanFailureWarned) {
-          scanFailureWarned = true
-          try { ctx.logger?.warn?.(`[keep-working] 启动扫描失败: ${error instanceof Error ? error.message : String(error)}`) } catch {}
-        }
+        try { ctx.logger?.warn?.(`[keep-working] 启动扫描失败: ${error instanceof Error ? error.message : String(error)}`) } catch {}
       }
-      if (streams.engine !== engine || runtime !== state || state.cancelled) return
-      // freshMs 只是总窗口;重试间隔独立指数退避,最后一次也不越过窗口。
-      // 待接管投递失败同样走这条节奏:失败项会留在表中,按 0ms 立即重扫会变成无限自旋。
-      const remaining = scanDeadline - Date.now()
-      if (remaining <= 0) {
-        // 窗口耗尽仍未投出:放弃本批待接管,下一窗口不得凭过期项补投
-        pendingTakeovers.clear()
-        runtime = undefined
-        return
-      }
-      state.scanTimer = setTimeout(runScan, Math.min(scanRetryMs, remaining))
-      state.scanTimer.unref?.()
-      scanRetryMs = nextScanRetryMs(scanRetryMs)
+      if (runtime === state) runtime = undefined
     }
     state.scanTimer = setTimeout(runScan, SCAN_DELAY_MS)
     state.scanTimer.unref?.()
@@ -353,7 +336,7 @@ export async function apply(ctx, config) {
       if (ctx.fiber?.state !== FIBER_STATE_ACTIVE) return
       try {
         activeConfig = resolveConfig(config, readSettings(ctx))
-        engine.updateConfig(activeConfig)
+        engine.updateConfig(resolveConfig(config, readSettings(ctx)))
         refreshScan(activeConfig)
       } catch (error) {
         // 渲染期异常不能冒成未捕获异常拖垮宿主,保留告警并停下自动恢复

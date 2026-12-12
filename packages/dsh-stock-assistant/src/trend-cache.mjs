@@ -60,6 +60,8 @@ export function createTrendCache({ table, now = Date.now }) {
           throw new StockError(code, message, status, { retryable, routeEpoch, retryAfterMs: previous.nextAt - at })
         }
         if (previous.result) return previous.result
+        // 上一拍确认过为空: 同一窗口内继续回空, 不重复打上游
+        if (previous.empty) return previous.empty
         throw cooling(previous.nextAt - at)
       }
       for (const [windowId, window] of windows) {
@@ -87,9 +89,13 @@ export function createTrendCache({ table, now = Date.now }) {
           if (controller.signal.aborted) throw cancelled()
           const result = await fetchTrend(controller.signal, moveTo)
           if (controller.signal.aborted) throw cancelled()
-          // 空响应只占刷新窗口。非空结果(含盘前上一交易日)可在同一窗口内复用；
+          // 空响应只占刷新窗口、不进结果位: 把空结果存进缓存等于"一分钟内不再回源",
+          // 上游抖一下就会变成整分钟空图。非空结果(含盘前上一交易日)才可在同一窗口内复用；
           // 只有属于当天的完整真分时才写离线表。
-          if (!result.candles?.length || (!result.offline && result.complete !== false)) window.result = result
+          // 空结果记成"本窗口内已知为空": 窗口期内直接回空数组而不是抛冷却错误,
+          // 因为"取到 0 条"是有效响应, 不是限流; 但它不进结果位, 下一窗口一定会重新回源
+          if (result.candles?.length) { if (!result.offline && result.complete !== false) window.result = result }
+          else window.empty = result
           return result
         } catch (error) {
           window.error = error

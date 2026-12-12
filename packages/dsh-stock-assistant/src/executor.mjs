@@ -61,16 +61,32 @@ async function untilAbort(work, signal) {
     signal.removeEventListener('abort', abort)
   }
 }
-export function createExecutor({ registry, budget, env = process.env, resolveCredential = async ref => env[ref], fetch: fetchImpl = globalThis.fetch, proxyFetch = null, now = Date.now, timers = globalThis, usSymbols = new Map(), proxyFactory = null, tickPeriodMs = () => 0, tickCapabilities = ['quotes', 'kline', 'trend'] }) {
+export function createExecutor({ registry, budget, env = process.env, resolveCredential = async ref => env[ref], fetch: fetchImpl = globalThis.fetch, proxyFetch = null, now = Date.now, timers = globalThis, usSymbols = new Map(), proxyFactory = null, tickPeriodMs = () => 0, tickCapabilities = ['quotes', 'kline', 'trend'], recordLog = () => false, requestLogs = new Map(), saveRequestLog = () => {} }) {
   const queues = new Map(), controllers = new Set(), starts = new Map()
-  const requestLogs = new Map(), proxies = new Map()
+  const proxies = new Map()
   let stopped = false, running = 0
   // probe 标记只给后台探测用: 界面上的"最近请求"只该反映用户请求
+  // 频率台账: 上游限速常表现为直接断开连接而不是回 429, 事后只有"成功率"看不出是并发过高还是网络差。
+  // 每条记录带上"与上一条的间隔"和"本分钟内该实例已发数", 用日志就能判定是不是打太密。
+  // 这两个量必须按"发出时刻"算: 按完成时刻算的话, 慢请求会被记成稀疏, 并行请求会互相穿插,
+  // 恰好把"打太密"这个要判定的东西算没
+  const minuteCounts = new Map(), lastIssuedAt = new Map()
   const record = (instanceId, label, status, startedAt, probe = false, message = null) => {
+    // 默认不记: 请求日志只为排障而存在, 平时既占快照体积, 也把用户在用哪些源、请求多密写进快照
+    if (!recordLog()) return
     const log = requestLogs.get(instanceId) || []
-    log.unshift({ at: now(), label, status, ms: Math.max(0, now() - startedAt), ...(message ? { message: redactSecrets(message) } : {}), ...(probe ? { probe: true } : {}) })
+    const at = now(), bucket = Math.floor(startedAt / BUDGET_MINUTE_MS)
+    const seen = minuteCounts.get(instanceId)
+    const perMinute = seen && seen.bucket === bucket ? seen.count + 1 : 1
+    // 同一分钟内并发发出的两条, 计数要累计; 跨分钟则重新起算
+    minuteCounts.set(instanceId, { bucket, count: perMinute })
+    const gapBefore = lastIssuedAt.has(instanceId) ? Math.max(0, startedAt - lastIssuedAt.get(instanceId)) : null
+    // 乱序完成时, 先发出但后完成的那条不该把"上一条"改成自己的发出时刻
+    if (gapBefore === null || startedAt >= lastIssuedAt.get(instanceId)) lastIssuedAt.set(instanceId, startedAt)
+    log.unshift({ at, label, status, ms: Math.max(0, at - startedAt), perMinute, ...(gapBefore === null ? {} : { gapBefore }), ...(message ? { message: redactSecrets(message) } : {}), ...(probe ? { probe: true } : {}) })
     if (log.length > REQUEST_LOG_LIMIT) log.length = REQUEST_LOG_LIMIT
     requestLogs.set(instanceId, log)
+    saveRequestLog(instanceId, log)
   }
   // 实例代理 dispatcher: 按代理 URL 惰性创建缓存(多实例共享同代理不重复建); proxyFactory 由宿主注入(undici ProxyAgent)
   // dispatcher 是 undici 的私有契约, Node 内置 fetch 与 userland undici 版本错位时会直接 502:
@@ -271,6 +287,9 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
               if (response.status === 429 || (response.status === 503 && retryAfter)) {
                 const retryAfterMs = retryDelay(retryAfter, now, capability === 'trend' ? MAX_RETRY_AFTER_MS : Number.MAX_SAFE_INTEGER)
                 // 先登记物理反馈，再交上层；分页或探针可能自行捕获、推迟传播该错误。
+                // 分时不冻结额度组: 它每次刷新都按来源单独冷却(coolSource), 再冻整组会让同组的
+                // 报价/K 线连带停摆。前提是分时实例独占自己的 quotaGroup —— 若有人把分时与报价
+                // 配进同一组, 这里的豁免就不再成立, 账号级 429 挡不住同组其他实例继续打上游
                 if (capability !== 'trend') budget.block?.(instance, retryAfterMs)
                 cancelBody(response)
                 httpLimitError = new StockError('RATE_LIMIT', '来源请求额度受限', 429, { retryable: true, retryAfterMs })
@@ -324,7 +343,8 @@ export function createExecutor({ registry, budget, env = process.env, resolveCre
       controllers.clear()
       // 代理 dispatcher 持有 socket 池: 插件禁用/热重载后不关只会等到进程退出
       for (const d of proxies.values()) { try { d.close?.() } catch { } }
-      proxies.clear(); queues.clear(); starts.clear(); requestLogs.clear(); tickOpenedAt.clear()
+      // 请求日志不在这里清: 它由外部持有并落盘, 跨重启存在, 关闭执行器不该抹掉排查依据
+      proxies.clear(); queues.clear(); starts.clear(); tickOpenedAt.clear(); minuteCounts.clear(); lastIssuedAt.clear()
     },
   }
 }

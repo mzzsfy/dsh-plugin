@@ -31,6 +31,11 @@ function fakeDomain() {
     async delete(key) {
       return map.delete(key)
     },
+    async deleteMany(keys) {
+      let removed = 0
+      for (const key of keys) if (map.delete(key)) removed += 1
+      return removed
+    },
     async update(key, fn) {
       // 与宿主 storage-domain 缺键报错同形,匹配 /no record .* to update/
       if (!map.has(key)) throw new Error(`domain 'usage_stats' table '${name}' has no record '${key}' to update`)
@@ -105,6 +110,19 @@ function fakeCtx(sessions, persistence) {
 }
 
 const dayMs = 24 * 60 * 60 * 1000
+// 本地存储的根:同一轮「重启」必须复用同一目录,不同用例各用新目录
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+const roots = []
+let currentRoot = ''
+function nextRoot() {
+  currentRoot = mkdtempSync(join(tmpdir(), 'reset-live-'))
+  roots.push(currentRoot)
+  return currentRoot
+}
+process.on('exit', () => { for (const root of roots) rmSync(root, { recursive: true, force: true }) })
+
 const NOW = local(2026, 8, 2, 12, 0)
 const T = local(2026, 8, 2, 10, 0)
 // 实时起点之前的日志段(已被上一次回扫/上一 boot 折进表):100
@@ -138,7 +156,7 @@ const readDayInput = async (store) => sumInput(await store.rangeRows('D', dayKey
 async function bootWithHistory() {
   const domain = fakeDomain()
   domain.seedCursor({ backfilledSessions: ['s1'], liveFirstSeq: { s1: 3 } })
-  const store = new UsageStore(facilityOf(domain), { now: () => NOW })
+  const store = new UsageStore(facilityOf(domain), { now: () => NOW, root: nextRoot() })
   await store.readyPromise()
   await store.record({ time: T, inputTokens: HISTORY_INPUT, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 })
   await store.flushNow()
@@ -179,7 +197,7 @@ test('重建结果跨重启保持:新 store 读同一域仍是 100+50,游标已�
   await store.flushNow()
 
   // 重启:同一存储域上新建 store 与采集器,模拟宿主重载插件
-  const restarted = new UsageStore(facilityOf(domain), { now: () => NOW })
+  const restarted = new UsageStore(facilityOf(domain), { now: () => NOW, root: currentRoot })
   await restarted.readyPromise()
   assert.equal(await readDayInput(restarted), expectedInput(), '落盘的实时读数不得被重建放大')
 

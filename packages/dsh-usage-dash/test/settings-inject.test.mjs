@@ -5,6 +5,9 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { CLIENT_BODY } from './client-eval.mjs'
 
@@ -17,6 +20,10 @@ before(() => {
 after(() => {
   console.log = originalLog
 })
+
+// 本文件经真实插件入口 apply 装载,入口会解析插件数据目录:必须指到临时 home,
+// 否则测试写生产 ~/.dsh/usage-dash
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'usage-settings-home-'))
 
 const { apply } = await import('../src/index.js')
 // client 半区出厂默认值:与宿主 SETTINGS_SCHEMA.statsLine 默认逐项对拍(双实现同源)

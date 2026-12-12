@@ -31,8 +31,9 @@ test('U04 键盘导航期间冻结行序并继续更新数字', async () => {
 })
 test('UI01 自选列表呈现同源价格、涨跌符号与未知延迟', async () => {
   const { plugin } = await loadClient({ modules: { react: React } })
-  const runtime = { getSnapshot: () => ({ view: { view: 'list', sort: 'manual' }, busy: {}, data: { control: { revision: 1, watchlist: { order: ['XSHG:equity:600519'], items: { 'XSHG:equity:600519': { id: 'XSHG:equity:600519', officialName: '贵州茅台', code: '600519', exchange: 'XSHG' } } }, preferences: { colorMode: 'red-up' } }, quotes: { 'XSHG:equity:600519': { health: 'ok', quote: { last: '10.00', changePct: '25.00', providerInstanceId: 'a', delayKind: 'unknown' } } } } }), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }
+  const runtime = { getSnapshot: () => ({ view: { view: 'list', sort: 'manual' }, busy: {}, data: { control: { revision: 1, watchlist: { order: ['XSHG:equity:600519'], items: { 'XSHG:equity:600519': { id: 'XSHG:equity:600519', officialName: '贵州茅台', code: '600519', exchange: 'XSHG' } } }, preferences: { colorMode: 'red-up' } }, quotes: { 'XSHG:equity:600519': { health: 'ok', quote: { last: '10.00', previousClose: '8.00', change: '2.00', changePct: '25.00', providerInstanceId: 'a', delayKind: 'unknown' } } } } }), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 }
   const html = renderToStaticMarkup(React.createElement(plugin.__testing.StockPage, { runtime, layout: {} }))
+  // 涨跌幅由现价与昨收现算: (10.00-8.00)/8.00 = +25.00%
   assert.match(html, /贵州茅台/); assert.match(html, /10\.00/); assert.match(html, /\+25\.00%/); assert.match(html, /延迟未知/)
   assert.match(html, /data-plugin="@mzzsfy\/dsh-stock-assistant"/)
 })

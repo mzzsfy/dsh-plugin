@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { fail, parseSecurityId, MARKET_META } from './market-model.mjs'
-import { securitySchema, marksSchema, tagName, MAX_TAGS } from './schemas.mjs'
+import { securitySchema, marksSchema, tagName, MAX_TAGS, MAX_QUANTITY } from './schemas.mjs'
 // 自选身份八市场: parseSecurityId 是唯一事实源(市场/代码形态随 MARKET_META)
 const securityId = z.string().refine(v => { try { parseSecurityId(v); return true } catch { return false } })
 // 标签输入先归一(trim/去空/去重), 再按存储规则校验: 空白条目等于没填, 不因输入框残留空格就拒绝整次操作
@@ -17,6 +17,8 @@ const payloads = {
   restore: z.strictObject({ removeOperationId: z.uuid() }),
   alias: z.strictObject({ securityId, alias: z.string().refine(s => [...s].length <= 30) }),
   marks: z.strictObject({ securityId, marks: marksSchema }),
+  // 持仓数量整值替换, null 表示清除。与 marks 同语义: 一次提交即终态, 不出现半更新
+  quantity: z.strictObject({ securityId, quantity: z.number().int().positive().max(MAX_QUANTITY).nullable() }),
   // 标签整组替换: 与 marks 同一语义, 协议面只有一个操作, 不出现半更新的中间态
   tags: z.strictObject({ securityId, tags: tagList }),
   tagRename: z.strictObject({ from: tagValue, to: tagValue }),
@@ -30,7 +32,7 @@ export function createWatchlistService(state, resolveSecurity, now = Date.now) {
   return {
     async execute(operation) {
       const parsed = payloads[operation.action]?.safeParse(operation.payload)
-      if (!parsed?.success) fail('INVALID_OPERATION', '自选操作参数无效')
+      if (!parsed?.success) fail('INVALID_OPERATION', operation.action === 'quantity' ? '持仓数量无效' : '自选操作参数无效')
       const p = parsed.data
       return state.mutate(operation, control => {
         const w = control.watchlist, item = w.items[p.securityId]
@@ -54,7 +56,7 @@ export function createWatchlistService(state, resolveSecurity, now = Date.now) {
           const marketTag = MARKET_META[security.exchange].tag
           const marketPeers = w.order.filter(id => w.items[id].exchange === security.exchange)
           const keepMarketTag = !marketPeers.length || marketPeers.some(id => w.items[id].tags.includes(marketTag))
-          w.items[p.securityId] = { ...security, alias: '', pinned: false, marks: [], tags: keepMarketTag ? [marketTag] : [] }; w.order.push(p.securityId)
+          w.items[p.securityId] = { ...security, alias: '', pinned: false, marks: [], quantity: null, tags: keepMarketTag ? [marketTag] : [] }; w.order.push(p.securityId)
         } else if (operation.action === 'restore') {
           const deleted = control.operations.find(o => o.id === p.removeOperationId && o.action === 'remove')
           const restore = deleted?.result.restore
@@ -90,6 +92,7 @@ export function createWatchlistService(state, resolveSecurity, now = Date.now) {
             w.order.splice(i, 1); delete w.items[p.securityId]
           } else if (operation.action === 'alias') item.alias = p.alias.trim()
           else if (operation.action === 'marks') item.marks = p.marks
+          else if (operation.action === 'quantity') item.quantity = p.quantity
           else if (operation.action === 'pin') {
             if (item.pinned === p.pinned) return control
             w.order = w.order.filter(id => id !== item.id); item.pinned = p.pinned

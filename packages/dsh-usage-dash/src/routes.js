@@ -35,14 +35,14 @@ const MS_PER_HOUR = 60 * 60 * 1000
 const MS_PER_MINUTE = 60 * 1000
 const MINUTES_PER_HOUR = 60
 const HOURS_PER_DAY = 24
-export const MAX_RANGE_SPAN_DAYS = 366
-// 跨度硬上限按粒度:H 与 15 天保留期同源;M 取 MAX_SLOTS 可枚举上限(13 天,
+export const MAX_RANGE_SPAN_DAYS = 720
+// 跨度硬上限按粒度:H 与小时保留期同源;M 取 MAX_SLOTS 可枚举上限(13 天,
 // 保留期外查询仍由 coveredFrom/coveredTo 标注,不因配置调小而拒绝)。
 // 按桶键数校验,不物化桶序列,超限即 400(单请求不可拖垮宿主堆)
 const MINUTE_SLOTS_PER_DAY = HOURS_PER_DAY * (MINUTES_PER_HOUR / MINUTE_BUCKET_SPAN_MINUTES)
 export const MAX_HOUR_SPAN_DAYS = HOUR_RETENTION_DAYS
 export const MAX_MINUTE_SPAN_DAYS = Math.floor(MAX_SLOTS / MINUTE_SLOTS_PER_DAY)
-// 桶串闭区间含两端桶:N 天跨度 = N*24 小时差 + 端点槽;保留 15 天即 361 槽
+// 桶串闭区间含两端桶:N 天跨度 = N*24 小时差 + 端点槽
 export const MAX_HOUR_SLOTS = MAX_HOUR_SPAN_DAYS * HOURS_PER_DAY + 1
 const MAX_MINUTE_SLOTS = MAX_MINUTE_SPAN_DAYS * MINUTE_SLOTS_PER_DAY
 const MAX_JSON_BODY_BYTES = 64 * 1024
@@ -363,6 +363,8 @@ const statusHandler = (deps) => async (req, res) => {
       backup: deps.store.backupInfo(),
       legacyRows: data.legacyRows ?? 0,
       needsRebuild: (data.legacyRows ?? 0) > 0,
+      // 老单文件库的迁移结论:迁移失败时面板行数是空的,不给出口就无从判断
+      legacyMigration: data.legacyMigration,
       // 桶键按宿主本地日历聚合;面板必须用同一 IANA 时区生成 from/to,
       // 否则宿主 UTC、浏览器 +8 时日/小时/热力图日界整体平移
       timeZone: deps.timeZone,

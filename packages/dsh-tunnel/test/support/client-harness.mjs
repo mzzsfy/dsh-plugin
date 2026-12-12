@@ -6,7 +6,7 @@ const source = readFileSync(new URL('../../src/client.js', import.meta.url), 'ut
 export const PKG = '@mzzsfy/dsh-tunnel'
 export const tick = () => new Promise((resolve) => setImmediate(resolve))
 
-const SLOT_BUCKETS = ['main', 'sidebar.panellist', 'settings.plugin.item', 'plugins.bundle.config', 'settings.section', 'shell.bottom']
+const SLOT_BUCKETS = ['main', 'sidebar.panellist', 'settings.plugin.item', 'plugins.bundle.config', 'settings.section', 'shell.bottom', 'shell.overlay']
 
 function attachRefs(element) {
   if (element === null || typeof element !== 'object') return
@@ -17,6 +17,27 @@ function attachRefs(element) {
 }
 
 export function createClientHarness(options = {}) {
+  // 每个夹具独立一份 fetch 替身: 不能在 new Function 里内联, 否则模块顶层会去用宿主真实 fetch
+  const routeFetch = async (url, init = {}) => {
+    state.requests.push({ url, method: init.method ?? 'GET', body: init.body === undefined ? undefined : JSON.parse(init.body) })
+    let payload = { ok: true }
+    if (url === '/api/tunnel/stop') {
+      if (state.stopFailure !== undefined) return { ok: false, status: 400, json: async () => ({ error: state.stopFailure }) }
+      payload = { ok: true, ...state.stopResult }
+    } else if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
+    else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
+    else if (url === '/api/tunnel/ui-settings') payload = { ok: true, ui: { aiTools: true, ...state.ui, ...(init.body === undefined ? {} : JSON.parse(init.body)) } }
+    else if (url.startsWith('/api/tunnel/logs/clear')) payload = { ok: true, cleared: (state.logItems ?? []).length }
+    else if (url.startsWith('/api/tunnel/logs/')) {
+      const id = Number(url.slice('/api/tunnel/logs/'.length))
+      const item = (state.logItems ?? []).find((row) => row.id === id)
+      if (item === undefined) return { ok: false, status: 400, json: async () => ({ error: '日志不存在' }) }
+      payload = { ok: true, item }
+    } else if (url.startsWith('/api/tunnel/logs')) payload = { ok: true, limit: 500, total: (state.logItems ?? []).length, returned: (state.logItems ?? []).length, items: state.logItems ?? [], summary: state.logSummary ?? {} }
+    else if (url.startsWith('/api/tunnel/ports')) payload = { supported: true, scannedAt: '2026-11-15T10:00:00.000Z', items: state.ports }
+    else if (url.startsWith('/api/tunnel/probe')) payload = { ok: true, listening: true, health: { state: 'online' } }
+    return { ok: true, status: 200, json: async () => payload }
+  }
   const state = {
     definition: null,
     rows: options.rows ?? [],
@@ -28,6 +49,8 @@ export function createClientHarness(options = {}) {
     ui: options.ui ?? {},
     requests: [],
     toasts: [],
+    storage: new Map(),
+    bottomOccupied: options.bottomOccupied ?? false,
     buckets: new Map(SLOT_BUCKETS.map((name) => [name, new Set()])),
     subscriptions: new Set(),
     docListeners: new Map(),
@@ -42,6 +65,8 @@ export function createClientHarness(options = {}) {
 
   const document = {
     visibilityState: state.visibilityState,
+    // 悬浮位尺寸测量读节点: 固定给一个非零盒, 让胶囊有可夹取的尺寸
+    documentElement: { clientWidth: options.innerWidth ?? 1280, clientHeight: options.innerHeight ?? 800 },
     querySelector: () => null,
     getElementById: () => ({ textContent: '', setAttribute() {} }),
     createElement: () => ({ style: {}, setAttribute() {}, select() {}, id: '', textContent: '' }),
@@ -63,6 +88,7 @@ export function createClientHarness(options = {}) {
       const hooks = state.currentHooks
       const slot = hooks.index++
       if (!(slot in hooks.states)) hooks.states[slot] = typeof initial === 'function' ? initial() : initial
+      // 替身不调度重渲染: 写入照实落到 hook 槽, 下一次渲染就能读到新值
       return [hooks.states[slot], (next) => {
         hooks.states[slot] = typeof next === 'function' ? next(hooks.states[slot]) : next
       }]
@@ -125,35 +151,27 @@ export function createClientHarness(options = {}) {
   const window = {
     __ModuleLoader__: { load: (value) => { state.definition = value } },
     location: options.location ?? { protocol: 'http:', hostname: '127.0.0.1', port: '3080', origin: 'http://127.0.0.1:3080' },
+    innerWidth: options.innerWidth ?? 1280,
+    innerHeight: options.innerHeight ?? 800,
+    addEventListener() {},
+    removeEventListener() {},
+    localStorage: {
+      getItem: (key) => state.storage.get(key) ?? null,
+      setItem: (key, value) => { state.storage.set(key, String(value)) },
+      removeItem: (key) => { state.storage.delete(key) },
+    },
   }
 
-  new Function('window', 'document', 'fetch', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'navigator', source)(
+  new Function('window', 'document', 'fetch', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'navigator', 'requestAnimationFrame', 'cancelAnimationFrame', source)(
     window,
     document,
-    async (url, init = {}) => {
-      state.requests.push({ url, method: init.method ?? 'GET', body: init.body === undefined ? undefined : JSON.parse(init.body) })
-      let payload = { ok: true }
-      if (url === '/api/tunnel/stop') {
-        if (state.stopFailure !== undefined) return { ok: false, status: 400, json: async () => ({ error: state.stopFailure }) }
-        payload = { ok: true, ...state.stopResult }
-      } else if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
-      else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
-      else if (url === '/api/tunnel/ui-settings') payload = { ok: true, ui: { aiTools: true, ...state.ui, ...(init.body === undefined ? {} : JSON.parse(init.body)) } }
-      else if (url.startsWith('/api/tunnel/logs/clear')) payload = { ok: true, cleared: (state.logItems ?? []).length }
-      else if (url.startsWith('/api/tunnel/logs/')) {
-        const id = Number(url.slice('/api/tunnel/logs/'.length))
-        const item = (state.logItems ?? []).find((row) => row.id === id)
-        if (item === undefined) return { ok: false, status: 400, json: async () => ({ error: '日志不存在' }) }
-        payload = { ok: true, item }
-      } else if (url.startsWith('/api/tunnel/logs')) payload = { ok: true, limit: 500, total: (state.logItems ?? []).length, returned: (state.logItems ?? []).length, items: state.logItems ?? [], summary: state.logSummary ?? {} }
-      else if (url.startsWith('/api/tunnel/ports')) payload = { supported: true, scannedAt: '2026-11-15T10:00:00.000Z', items: state.ports }
-      else if (url.startsWith('/api/tunnel/probe')) payload = { ok: true, listening: true, health: { state: 'online' } }
-      return { ok: true, status: 200, json: async () => payload }
-    },
+    routeFetch,
     () => 0,
     () => {},
     // 组件内的延时/轮询计时在替身里不落地: 只验证逻辑, 不让待办计时器吊住测试进程
     () => 0,
+    () => {},
+    (callback) => { callback(); return 0 },
     () => {},
     options.navigator ?? {},
   )
@@ -176,11 +194,15 @@ export function createClientHarness(options = {}) {
     },
     slots: {
       inject(name, fn) {
-        if (name !== 'settings.section' && name !== 'shell.bottom') return () => {}
+        if (!SLOT_BUCKETS.includes(name)) return () => {}
         const result = fn()
         return typeof result === 'function' ? result : () => result?.return?.()
       },
       register(options_, component) {
+        // 宿主 single 槽语义: 同优先级二次注册直接抛错; 夹具可用 bottomOccupied 模拟其它插件占位
+        if (options_.name === 'shell.bottom' && state.bottomOccupied) {
+          throw new Error(`single slot "shell.bottom" already has a registration at priority ${options_.priority ?? 0}`)
+        }
         const entry = { options: options_, component }
         state.buckets.get(options_.name).add(entry)
         return () => state.buckets.get(options_.name).delete(entry)
@@ -229,6 +251,8 @@ export function createClientHarness(options = {}) {
   function renderPass(name, entry) {
     state.pendingEffects = []
     const tree = renderTree(entry.component(), name)
+    // 组件常返回另一个组件(如状态条渲染包装层): 替身不含协调器, 这里补渲染一层, 让测试拿到最终 DOM 树
+    const resolved = typeof tree?.type === 'function' ? renderTree({ ...tree, type: tree.type({ ...tree.props }) }, name + '>0') : tree
     const effects = state.pendingEffects.splice(0)
     for (const effect of effects) {
       const hooks = hooksOf(effect.path)
@@ -241,7 +265,7 @@ export function createClientHarness(options = {}) {
       if (typeof previousCleanup === 'function') previousCleanup()
       hooks.effectCleanups[effect.slot] = effect.fn()
     }
-    return tree
+    return resolved
   }
 
   function bucketEntry(name, missing) {
@@ -278,7 +302,8 @@ export function createClientHarness(options = {}) {
       for (const subscription of [...state.subscriptions]) subscription.listener(null)
     },
     setUi(next) {
-      state.ui = next
+      // 与宿主一致: 偏好是增量合并, 不是整体替换
+      state.ui = { ...state.ui, ...next }
     },
     reset() {
       for (const subscription of [...state.subscriptions]) subscription.onReset?.()
@@ -296,6 +321,16 @@ export function createClientHarness(options = {}) {
     },
     renderBottom() {
       return renderBucket('shell.bottom', '底部状态条未注册')
+    },
+    renderFloat() {
+      return renderBucket('shell.overlay', '悬浮胶囊未注册')
+    },
+    overlayCount: () => state.buckets.get('shell.overlay').size,
+    occupyBottom() {
+      state.bottomOccupied = true
+    },
+    releaseBottom() {
+      state.bottomOccupied = false
     },
   }
 }

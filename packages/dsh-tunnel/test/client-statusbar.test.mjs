@@ -7,6 +7,11 @@ import { createClientHarness, tick } from './support/client-harness.mjs'
 
 const clientSource = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 
+// 落点偏好是一次 GET /status 之后的异步决定: 等到它落地(底栏被撤下)再断言
+async function settle(harness) {
+  for (let round = 0; round < 5; round += 1) await tick()
+}
+
 test('Given 插件激活 When 注册 Then 底部状态条与设置分区各一条, 旧入口为零', () => {
   const harness = createClientHarness()
   harness.activate()
@@ -133,4 +138,90 @@ test('Given 停止全部失败 When 点击底部停止 Then 提示错误且按�
   assert.match(harness.state.toasts[0].text, /系统繁忙/)
   const again = findByClass(harness.renderBottom(), 'tu-bottom__stop')
   assert.equal(again.props.disabled, false, '失败后必须允许重试')
+})
+
+test('Given 偏好为悬浮 When 激活 Then 只挂悬浮层, 底栏不注册(给其它插件让位)', async () => {
+  const harness = createClientHarness({ ui: { statusBarPosition: 'float' } })
+  harness.activate()
+  await settle(harness)
+  assert.equal(harness.bottomCount(), 0, '悬浮态不得占用 single 底栏槽')
+  assert.equal(harness.overlayCount(), 1)
+  assert.equal(harness.sectionCount(), 1)
+})
+
+test('Given 偏好为悬浮 When 底栏被其它插件占用 Then 激活不抛错且保持悬浮', async () => {
+  const harness = createClientHarness({
+    ui: { statusBarPosition: 'float' },
+    bottomOccupied: true,
+    rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],
+  })
+  harness.activate()
+  await settle(harness)
+  assert.equal(harness.bottomCount(), 0)
+  assert.equal(harness.overlayCount(), 1)
+  // 首帧还没量到尺寸: 观察器挂上后才出可见胶囊, 与真机首帧一致
+  harness.renderFloat()
+  await settle(harness)
+  const tree = harness.renderFloat()
+  assert.ok(findByClass(tree, 'tu-float__main'), '悬浮胶囊必须可点开详情')
+  assert.ok(findByClass(tree, 'tu-float__stop'), '悬浮胶囊必须保留停止全部')
+})
+
+test('Given 悬浮已让位 When 偏好改回底栏且底栏空出 Then 下一次总线下发即退回底栏', async () => {
+  const harness = createClientHarness({
+    ui: { statusBarPosition: 'float' },
+    rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],
+  })
+  harness.activate()
+  await settle(harness)
+  assert.equal(harness.overlayCount(), 1)
+  harness.setUi({ statusBarPosition: 'bottom' })
+  harness.publish()
+  await settle(harness)
+  assert.equal(harness.bottomCount(), 1, '底栏空着时必须让回')
+  assert.equal(harness.overlayCount(), 0, '同一时刻只挂一处')
+})
+
+test('Given 悬浮已让位 When 偏好改回底栏但底栏仍被占用 Then 继续悬浮不抛错', async () => {
+  const harness = createClientHarness({
+    ui: { statusBarPosition: 'float' },
+    rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],
+  })
+  harness.activate()
+  await settle(harness)
+  harness.occupyBottom()
+  harness.setUi({ statusBarPosition: 'bottom' })
+  harness.publish()
+  await settle(harness)
+  assert.equal(harness.bottomCount(), 0)
+  assert.equal(harness.overlayCount(), 1, '底栏被占用时退回底栏会顶掉别人, 必须继续悬浮')
+})
+
+test('Given 悬浮态 When 总线下发 Then 只读 /status 判占用, 不重复拉隧道列表', async () => {
+  const harness = createClientHarness({ ui: { statusBarPosition: 'float' } })
+  harness.activate()
+  await settle(harness)
+  const before = harness.requests.length
+  harness.publish()
+  await settle(harness)
+  const fresh = harness.requests.slice(before)
+  assert.equal(fresh.filter((request) => request.url === '/api/tunnel/status').length, 1)
+  assert.equal(fresh.some((request) => request.url === '/api/tunnel/tunnels'), false, '切换判定不得额外拉列表')
+})
+
+test('Given 底栏态 When 激活 Then 只读一次停靠偏好, 不订阅总线', async () => {
+  const plain = createClientHarness({})
+  plain.activate()
+  await settle(plain)
+  assert.deepEqual(plain.requests.map((request) => request.url), ['/api/tunnel/status'], '底栏态只读一次偏好')
+  assert.equal(plain.state.subscriptions.size, 0, '底栏态不订阅总线, 请求节奏与改动前一致')
+  assert.equal(plain.bottomCount(), 1)
+})
+
+test('Given 悬浮胶囊 When 源码检查 Then 挂 shell.overlay 且与底栏错开优先级', () => {
+  assert.match(clientSource, /name: 'shell\.overlay', id: SECTION_ID/)
+  assert.match(clientSource, /statusBarPriorityOf\(mount\)/)
+  assert.doesNotMatch(clientSource, /\{ name: 'shell\.bottom' \}/, '底栏注册必须带非默认优先级, 否则与其它插件同竞争力')
+  assert.match(clientSource, /tu-float/, '悬浮位样式必须带包前缀')
+  assert.match(clientSource, /pointer-events:auto/, '宿主悬浮层默认穿透, 胶囊必须自己领回指针事件')
 })

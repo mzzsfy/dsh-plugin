@@ -25,9 +25,10 @@ import { recentRequestsProjectionDefinition } from './recent-requests.js'
 import { HOST_TIME_ZONE, registerUsageRoutes } from './routes.js'
 import { DEFAULT_MINUTE_RETENTION_DAYS, MINUTE_RETENTION_MAX_DAYS, WORKSPACE_UNKNOWN, sharedStore } from './store.js'
 import { readSpent } from './summary.js'
-// 顶层 inject 仅声明 web profile 必然存在的四个服务;settings 在 apply 内
+// 顶层 inject 仅声明 web profile 必然存在的服务;settings 在 apply 内
 // 嵌套 inject(通道级静默不激活),构成干净禁用。
-export const inject = ['webServer', 'sessionPersistence', 'sessions', 'storageDomain']
+// storage 是存储服务本身,只用于绕开域层的 name 独占读取老单文件库(一次性迁移)
+export const inject = ['webServer', 'sessionPersistence', 'sessions', 'storageDomain', 'storage']
 
 export const name = 'dsh-usage-dash'
 
@@ -133,7 +134,7 @@ async function migrateProfilePricing({ ctx, editor, entry, pricingStore }) {
 }
 
 export function apply(ctx, config) {
-  const store = sharedStore(ctx.storageDomain)
+  const store = sharedStore(ctx.storageDomain, { storage: ctx.storage })
   const collector = new UsageCollector(ctx, store)
   // 工作区归属按会话查宿主注册表;缓存窗口只吸收连续事件查询,成员变化后自动刷新
   const WORKSPACE_CACHE_MS = 5000
@@ -334,6 +335,10 @@ export function apply(ctx, config) {
   })
   const bootScan = async () => {
     await store.readyPromise()
+    // 先迁移再回扫,串行不并发:迁移是几千行带 fsync 的写,回扫是逐会话重放日志,
+    // 两者同时跑会抢同一个磁盘队列,谁也快不了。迁移快、回扫慢,所以迁移在前
+    const migration = await store.startMigration()
+    if (migration?.state !== undefined) ctx.logger?.info?.(`usage-dash: 旧库迁移 ${migration.state}`)
     await store.pruneMinutes()
     await store.pruneHours()
     // 会话 id 形态先归一,再拿游标去比目标集;顺序反了会全量重扫一轮
