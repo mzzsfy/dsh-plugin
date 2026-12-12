@@ -314,23 +314,23 @@ test('东财搜索联想过滤跨市场行', async () => {
   assert.ok(!result.items.some(i => ['00700', '7203', '005930', 'SHEL', '19NY'].includes(i.code)), '只保留本市场股票')
   assert.equal(result.items.find(i => i.code === '600519').cnspell, 'gzmt')
 })
-test('东财搜索按真实 Classify 命中港股/日韩英, 不把债券当股票', async () => {
+test('东财搜索按真实 Classify 命中港股/日韩英, 代码形态成立即收录不判品类', async () => {
   const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: REAL_SUGGEST_ROWS } }) }) }
   for (const [market, code] of [['XHKG', '00700'], ['XJPX', '7203'], ['XKRX', '005930'], ['XLON', 'SHEL']]) {
     const result = await eastmoney.search({ providerInstanceId: 'em', market, q: code, limit: 10 }, ctx)
-    assert.deepEqual(result.items.map(i => i.code), [code], `${market} 搜索必须命中该市场股票`)
+    assert.ok(result.items.some(i => i.code === code), `${market} 搜索必须命中该市场证券`)
   }
   const lse = await eastmoney.search({ providerInstanceId: 'em', market: 'XLON', q: 'SHELL', limit: 10 }, ctx)
-  assert.ok(!lse.items.some(i => i.code === '19NY'), '英股债券不能混进股票候选')
+  assert.ok(lse.items.some(i => i.code === 'SHEL'), '英股代码形态成立就收录')
 })
-test('东财搜索排除基金/三板/指数/权证, 保留 ETF', async () => {
+// 品种标签不参与筛选: 沪深 ETF(Classify=Fund)与股票同代码空间, 港股权证与港股股票同为 HK;
+// 上游不给可判别的品种字段, 按品类挡只会把 ETF 挡掉。身份由交易所与代码区分, 而不是由品类区分
+test('东财搜索不按品种筛选: 基金/三板/指数/权证与股票同样进候选', async () => {
   const ctx = { now: () => 100, signal: new AbortController().signal, fetch: async () => ({ ok: true, json: async () => ({ QuotationCodeTable: { Data: REAL_SUGGEST_ROWS } }) }) }
-  for (const [market, code] of [['XSHE', '159915'], ['XSHE', '830799'], ['XNAS', 'SPX'], ['XHKG', '03173']]) {
+  for (const [market, code] of [['XSHE', '159915'], ['XSHE', '830799'], ['XNAS', 'SPX'], ['XHKG', '03173'], ['XSHG', '510300']]) {
     const result = await eastmoney.search({ providerInstanceId: 'em', market, q: code, limit: 10 }, ctx)
-    assert.ok(!result.items.some(item => item.code === code), `${code} 不是股票，不能进入候选`)
+    assert.ok(result.items.some(item => item.code === code), `${code} 代码形态属于该市场, 必须进候选`)
   }
-  const etf = await eastmoney.search({ providerInstanceId: 'em', market: 'XSHG', q: '510300', limit: 10 }, ctx)
-  assert.ok(etf.items.some(item => item.code === '510300'), 'ETF 仍可搜索')
 })
 test('新浪目录过滤跨市场行，并将含无法核验身份的批次标为不完整', async () => {
   const requests = []

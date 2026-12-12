@@ -199,19 +199,20 @@ for (const [capability, market, wrong] of [['trend', 'XNYS', '105'], ['kline', '
   })
 }
 
-test('东财 suggest 过滤显式指数与债券类别并保留 ETF 的候选契约', async () => {
+test('东财 suggest 只按代码形态与市场号收录候选, 品种标签不参与筛选', async () => {
   const { ctx } = context(() => ({ QuotationCodeTable: { Data: [
     { Code: '000001', MktNum: '1', Classify: 'Index', Name: '上证指数' },
     { Code: '012345', MktNum: '1', Classify: 'Bond', Name: '公司债' },
     { Code: '600519', MktNum: '1', Classify: 'ABStock', Name: '贵州茅台' },
+    { Code: '513130', MktNum: '1', Classify: 'Fund', Name: '恒生科技ETF华泰柏瑞' },
     { Code: 'SPY', MktNum: '107', Classify: 'ETF', Name: '标普500 ETF' },
     { Code: 'XXX', MktNum: '105', Classify: 'UsIndex', Name: '指数' },
     { Code: 'YYY', MktNum: '105', Classify: 'UsStock', Name: '股票' },
     { Code: 'ZZZ', MktNum: '106', Name: '无分类字段' },
   ] } }))
   const result = await eastmoney.search({ q: 'fixture', providerInstanceId: 'em' }, ctx)
-  assert.deepEqual(result.items.map(item => item.id), ['XSHG:equity:600519', 'XNYS:equity:SPY', 'XNAS:equity:YYY', 'XNYS:equity:ZZZ'])
-  assert.equal(ctx.usSymbols.has('US:XXX'), false)
+  // 六位数字在沪市成立就收录, ETF(Classify=Fund)与股票共用代码空间, 不做品种取舍
+  assert.deepEqual(result.items.map(item => item.id), ['XSHG:equity:000001', 'XSHG:equity:012345', 'XSHG:equity:600519', 'XSHG:equity:513130', 'XNYS:equity:SPY', 'XNAS:equity:XXX', 'XNAS:equity:YYY', 'XNYS:equity:ZZZ'])
   assert.equal(ctx.usSymbols.get('US:SPY').mktNum, '107')
 })
 
@@ -310,11 +311,12 @@ test('东财恒生指数用指数市场号，不受港股股票代码格式限�
   assert.equal(result.items[0]?.last, '4.76')
 })
 
-test('东财搜索非空表全为畸形行时不伪装无匹配，合法非股票仍过滤', async () => {
-  const { ctx } = context(() => ({ QuotationCodeTable: { Data: [null, { Code: '600519', MktNum: 1 }] } }))
+test('东财搜索非空表全为畸形行时不伪装无匹配，代码形态不符的行仍然丢弃', async () => {
+  const { ctx } = context(() => ({ QuotationCodeTable: { Data: [null, 42] } }))
   await assert.rejects(eastmoney.search({ q: '600519' }, ctx), { code: 'BAD_PAYLOAD' })
-  const { ctx: bond } = context(() => ({ QuotationCodeTable: { Data: [{ Code: 'AB12', MktNum: 1, Classify: 'Bond', Name: '债券' }] } }))
-  assert.deepEqual((await eastmoney.search({ q: 'AB12' }, bond)).items, [])
+  const { ctx: foreign } = context(() => ({ QuotationCodeTable: { Data: [{ Code: 'AB12', MktNum: 1, Classify: 'Bond', Name: '债券' }, { Code: '600519', Name: '贵州茅台', MktNum: 1 }, { MktNum: 1, Name: '缺代码' }] } }))
+  // 沪市代码形态只认六位数字: 英股形态与缺字段的行被丢弃, 命中行仍正常返回, 不判来源异常
+  assert.deepEqual((await eastmoney.search({ q: 'AB12' }, foreign)).items.map(item => item.code), ['600519'])
 })
 
 test('新浪总数端点明确返回零时完成空目录，不额外请求列表', async () => {

@@ -275,7 +275,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
             assertSourceReady(probe.capability, probe.instance.id, routingRevision)
           }
           beforeDispatch()
-          const result = await executor.run(probe.instance, probe.capability, { market: probe.market, instrument: probe.route.instrument }, { probe: true, foregroundProbe: true, signal: limiter.signal, beforeDispatch })
+          const result = await executor.run(probe.instance, probe.capability, { market: probe.market }, { probe: true, foregroundProbe: true, signal: limiter.signal, beforeDispatch })
           // 探针必须由同名能力的端点产出: 适配器拿别的能力冒充(漏实现分支)时不能当就绪, 且要说清是谁被验了
           const ready = result?.status === 'ready' && result.capability === probe.capability
           results[index] = { key: probe.key, providerInstanceId: probe.instance.id, capability: probe.capability, market: probe.market, status: ready ? 'ready' : 'unavailable', ms: now() - startedAt, ...(ready ? {} : { error: { code: 'PROBE_MISMATCH', message: `探针校验的是${result?.capability ?? '未知'}能力` } }) }
@@ -441,7 +441,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
         const kline = control.routes.find(r => r.market === market && r.capability === 'kline')
         const order = [kline?.primaryInstanceId, ...control.providers.map(p => p.id)].filter(Boolean)
         const target = order.map(id => control.providers.find(p => p.id === id)).find(instance => instance?.enabled !== false && capable(instance, market))
-        if (target) missing.push({ id: `${market.toLowerCase()}-trend`, capability: 'trend', market, instrument: MARKET_META[market].instrument, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+        if (target) missing.push({ id: `${market.toLowerCase()}-trend`, capability: 'trend', market, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
         continue
       }
       // 主源不该是唯一来源: 分时只有一个来源时, 它一断就整块空白。把其它声明分时的实例登记为网络失败后的备源
@@ -474,7 +474,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     for (const market of FLOW_MARKET_LIST) {
       if (control.routes.some(r => r.market === market && r.capability === 'flow')) continue
       const target = control.providers.map(p => p).find(instance => instance.enabled !== false && capable(instance, market))
-      if (target) missing.push({ id: `${market.toLowerCase()}-flow`, capability: 'flow', market, instrument: MARKET_META[market].instrument, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+      if (target) missing.push({ id: `${market.toLowerCase()}-flow`, capability: 'flow', market, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
     }
     // 一条也补不出来说明只是暂时没有板块源: 不烧迁移标记, 之后装上能声明 flow 的源还能自动补
     if (!missing.length) return
@@ -761,7 +761,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
       // 回切前按路由自身的能力探测一次。
       let checked
       try {
-        checked = await executor.run(instance, route.capability, { market: route.market, instrument: route.instrument }, { probe: true, foregroundProbe: true, signal, beforeDispatch })
+        checked = await executor.run(instance, route.capability, { market: route.market }, { probe: true, foregroundProbe: true, signal, beforeDispatch })
       } catch (e) {
         if (signal?.aborted) throw e
         assertCurrent()

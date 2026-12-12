@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { eastmoney } from '../src/providers/eastmoney.mjs'
-import { makeSecurity } from '../src/market-model.mjs'
+import { makeSecurity, parseSecurityId, securityId } from '../src/market-model.mjs'
 
 // 目录 fs 是来源侧的过滤规则: 场内 ETF/LOF 在沪深两市是不同的分类号, 漏一个就整类票进不了自选
 function fakeCatalog(rows) {
@@ -38,14 +38,32 @@ test('ETF02 场内 ETF 代码进目录并保持 equity 身份', async () => {
   assert.equal(sz.items[0].id, 'XSHE:equity:159915')
 })
 
-// 搜索里的 ETF 必须保留: 基金类过滤只该挡场外基金与债券, ETF 是场内可交易的权益品种
-test('ETF03 搜索保留场内 ETF、挡掉债券', async () => {
+// 搜索不做品种筛选: 沪深 ETF 的 Classify 实测是 Fund/基金(513130、513180 等), 与股票同代码空间,
+// 按品类挡就等于让 ETF 搜不到。同号证券由交易所与代码区分, 品种标签不参与身份
+test('ETF03 搜索收录场内 ETF, 品种标签不参与过滤', async () => {
   const body = { QuotationCodeTable: { Data: [
-    { MktNum: '1', Code: '510300', Name: '沪深300ETF', Classify: 'AStock', SecurityTypeName: 'ETF' },
-    { MktNum: '1', Code: '019999', Name: '某国债', Classify: 'Bond', SecurityTypeName: '债券' },
+    { MktNum: '1', Code: '510300', Name: '沪深300ETF华泰柏瑞', Classify: 'Fund', SecurityTypeName: '基金' },
+    { MktNum: '1', Code: '513130', Name: '恒生科技ETF华泰柏瑞', Classify: 'Fund', SecurityTypeName: '基金' },
+    { MktNum: '116', Code: '03032', Name: '恒生科技ETF', Classify: 'HK', SecurityTypeName: '港股' },
   ] } }
   const fetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body, clone: () => ({ text: async () => JSON.stringify(body) }), headers: new Map() })
-  const result = await eastmoney.search({ q: '300', market: 'XSHG', limit: 10, providerInstanceId: 'em' }, context(fetch))
-  assert.deepEqual(result.items.map(item => item.code), ['510300'])
-  assert.equal(result.items[0].id, 'XSHG:equity:510300')
+  const result = await eastmoney.search({ q: 'ETF', limit: 10, providerInstanceId: 'em' }, context(fetch))
+  assert.deepEqual(result.items.map(item => item.code), ['510300', '513130', '03032'])
+  assert.equal(result.items[1].id, 'XSHG:equity:513130')
+})
+// 场内 ETF 与股票共用代码空间, 代码形态校验通过即收录; 品种标签取市场默认值, 不影响身份
+test('ETF04 沪深 ETF 代码按本市场代码形态生成身份', () => {
+  for (const [market, code, name] of [['XSHG', '513130', '恒生科技ETF华泰柏瑞'], ['XSHE', '159915', '创业板ETF易方达'], ['XSHG', '510300', '沪深300ETF华泰柏瑞']]) {
+    assert.equal(makeSecurity(market, code, name).id, `${market}:equity:${code}`)
+  }
+})
+// 同号证券靠交易所区分, 不靠品种: 同一代码在两市场各是一个身份, 名称是否相同都不影响去重
+test('ETF05 同号不同市场是不同的证券身份', () => {
+  const sh = makeSecurity('XSHG', '600519', '贵州茅台')
+  const hk = makeSecurity('XHKG', '06005', '恒生科技ETF')
+  assert.notEqual(sh.id, hk.id)
+  assert.equal(securityId('XSHG', '600519'), 'XSHG:equity:600519')
+  assert.equal(securityId('XHKG', '06005'), 'XHKG:equity:06005')
+  const parsed = parseSecurityId(hk.id)
+  assert.deepEqual([parsed.exchange, parsed.code], ['XHKG', '06005'])
 })

@@ -27,7 +27,8 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   for (const m of EQUITY) for (const capability of ['search', 'quotes', 'kline', 'trend', 'catalog']) {
     const r = control.routes.find(route => route.market === m && route.capability === capability)
     assert.ok(r, `${m} 缺 ${capability} 路由`)
-    assert.equal(r.instrument, 'equity')
+    // 路由只按能力与市场分派: 同市场的股票与场内 ETF 共用一条, 不写品种
+    assert.equal(r.instrument, undefined)
     const expected = capability === 'catalog' && (m === 'XSHG' || m === 'XSHE') ? 'sina' : 'eastmoney'
     assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, expected, `${m}/${capability} 主源`)
   }
@@ -36,7 +37,7 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   for (const [market, adapterId] of Object.entries(cryptoSourceOf)) for (const capability of ['catalog', 'quotes', 'kline', 'trend']) {
     const r = control.routes.find(route => route.market === market && route.capability === capability)
     assert.ok(r, `${market} 缺 ${capability} 路由`)
-    assert.equal(r.instrument, 'crypto')
+    assert.equal(r.instrument, undefined)
     assert.equal(control.providers.find(p => p.id === r.primaryInstanceId)?.adapterId, adapterId, `${market}/${capability} 主源`)
   }
   assert.ok(!control.routes.some(route => ['BINANCE', 'LBANK'].includes(route.market) && (route.capability === 'search' || route.capability === 'calendar')))
@@ -79,8 +80,9 @@ test('marketSchema 全市场且 routeSchema 引用同源', () => {
   assert.deepEqual(marketSchema.options, markets)
   for (const m of markets) assert.doesNotThrow(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', m, 'quotes'), primaryInstanceId: 'ts-one' }] }))
   assert.throws(() => parseConfiguration({ providers: [provider()], routes: [route('ts-one', 'XAMEX', 'quotes')] }))
-  // 证券类型必须与市场匹配: 股票市场配不了 crypto 路由
-  assert.throws(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', 'XSHG', 'quotes'), instrument: 'crypto' }] }))
+  // 路由不按品种分叉: 快照里残留任意品种标签都能读入, 同一市场也不能出现第二条同能力路由
+  assert.doesNotThrow(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', 'XSHG', 'quotes'), instrument: 'crypto' }] }))
+  assert.throws(() => parseConfiguration({ providers: [provider()], routes: [route('ts-one', 'XSHG', 'quotes'), { ...route('ts-one', 'XSHG', 'quotes'), id: 'xshg-quotes-2' }] }), e => e.code === 'DUPLICATE_ROUTE')
 })
 
 test('kline 路由允许备源而 catalog 仍拒绝', () => {

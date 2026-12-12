@@ -1169,6 +1169,33 @@ test('标记保存失败时保留草稿并在原处报错', async () => {
   }
 })
 
+test('品种徽标: 场内 ETF 带徽标, 同市场股票不带', async () => {
+  const base = '**/api/stock-assistant/'
+  const etf = { id: 'XSHG:equity:513130', exchange: 'XSHG', code: '513130', officialName: '恒生科技ETF华泰柏瑞', currency: 'CNY', priceScale: 2, timezone: 'Asia/Shanghai' }
+  const stock = { id: 'XSHG:equity:600519', exchange: 'XSHG', code: '600519', officialName: '贵州茅台', currency: 'CNY', priceScale: 2, timezone: 'Asia/Shanghai' }
+  let routingRevision = 0
+  try {
+    await page.route(`${base}snapshot`, async handler => {
+      const response = await handler.fetch(), body = await response.json()
+      routingRevision = body.data.routingRevision
+      await handler.fulfill({ response, json: body })
+    })
+    await page.route(`${base}search*`, handler => handler.fulfill({ json: { ok: true, data: { items: [etf, stock], catalogs: [], routingRevision } } }))
+    await page.getByRole('button', { name: '搜索' }).first().click()
+    await page.locator('.ssb-search-input, input[type="search"]').first().fill('恒生')
+    const rows = page.locator('.ssb-candidate')
+    await rows.first().waitFor({ timeout: 5000 })
+    // ETF 与股票共用代码空间, 只能靠徽标区分; 港股无法从代码空间判别品种, 由 species 用例守住不退化成猜测
+    assert.equal(await rows.filter({ hasText: '513130' }).locator('.ssb-species').innerText(), 'ETF')
+    assert.equal(await rows.filter({ hasText: '600519' }).locator('.ssb-species').count(), 0, '普通股票不带徽标')
+  } finally {
+    for (const path of [`${base}search*`, `${base}snapshot`]) await page.unroute(path).catch(() => {})
+    // 共享页面上的视图切换必须显式刷新回收, 否则后续用例停在搜索页找不到列表元素
+    await page.keyboard.press('Escape').catch(() => {})
+    await page.reload()
+  }
+})
+
 test('搜索候选预览是按钮: 键盘聚焦后 Enter 进详情', async () => {
   const base = '**/api/stock-assistant/'
   const id = 'XSHG:equity:600519'

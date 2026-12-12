@@ -25,7 +25,8 @@ function usSecidPrefixes(security, ctx) {
 const secidFor = (security, ctx) => isUSExchange(security.exchange) ? `${usSecidPrefixes(security, ctx)[0]}.${security.code}` : `${SECID_PREFIX[security.exchange]}.${security.code}`
 // klt 周期映射(实测): 日101/周102/月103; trends2 无 klt。
 const KLT = { '1d': 101, '1w': 102, '1M': 103 }
-// 目录 fs 按市场给出; 英股 m:155 含债券与结构性产品, 加 t:1 只取股票; 日韩不支持 t: 细分, 全量即股票
+// 目录 fs 按市场给出; 英股 m:155 含债券与结构性产品, 加 t:1 只取股票; 日韩不支持 t: 细分, 全量即股票。
+// 沪深两支把基金分类一并收进目录(t:1 股票/t:2 基金/t:23 指数与 ETF; 深市基金在 t:6/t:80), 按代码形态收录, 不做品种筛选
 const LIST_FS = { XSHG: 'm:1+t:1,m:1+t:2,m:1+t:23', XSHE: 'm:0+t:6,m:0+t:80', XHKG: 'm:116+t:3,m:116+t:4', XNAS: 'm:105+t:1', XNYS: 'm:106+t:1,m:107+t:1', XJPX: 'm:176', XKRX: 'm:177', XLON: 'm:155+t:1' }
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const isCount = value => (typeof value === 'number' || typeof value === 'string' && /^\d+$/.test(value)) && Number.isSafeInteger(Number(value)) && Number(value) >= 0
@@ -47,26 +48,18 @@ function validateStatus(body) {
   if (Number(body.rc) !== 0) throw new StockError('NETWORK', '东财未能处理请求', 502, { retryable: true })
 }
 
-// Classify 是按市场的类型串(AStock/HK/JPX/KRX/LSE 等), 非股票只有债券与基金是显式类型;
-// 英股债券的 Classify 同样是 LSE, 只能靠 SecurityTypeName 的中文类别排除。
-// 三板(NEEQ)共用深市市场号, 收进来会被当成深 A, 一并排除。
-const NON_EQUITY_CLASSIFY = /bond|fund|warrant|option|neeq|index/i
-const NON_EQUITY_TYPE = /债券|权证|票据|期权|三板|指数/
-// 搜索仍收录 ETF。未提供 Classify 的来源沿用市场号及代码校验, 此时中文类别不参与判断(历史契约要求保留这类行)。
-const isSearchInstrument = row => row.Classify == null || row.Classify === '' || typeof row.Classify === 'string' && !NON_EQUITY_CLASSIFY.test(row.Classify.trim()) && !NON_EQUITY_TYPE.test(String(row.SecurityTypeName ?? ''))
+// 搜索联想只按代码形态与市场号校验, 不做品种筛选: 沪深 ETF 在场内与股票同一代码空间,
+// 上游把它们标成 Fund/基金, 港股则根本没有可判别的品种字段(ETF 与权证同为 HK/港股, 只靠名称区分)。
+// 任何按品类或名称的筛选都会把 513130 这类票挡在候选之外, 而同号证券由交易所与代码天然区分。
+// 形态不符的行照旧丢弃; 来源原样给出数据行(含畸形行)时就不再判结构异常, 只有整表一个对象都没有才算来源坏了
 function suggestRows(body) {
   const table = body.QuotationCodeTable
   if (table === null) return []
   if (isObject(table)) {
     if (table.Data === null) return []
     if (Array.isArray(table.Data)) {
-      const rows = table.Data.filter(row => {
-        if (!isObject(row) || !isCount(row.MktNum) || typeof row.Code !== 'string' || !row.Code.trim() || typeof row.Name !== 'string' || !row.Name.trim()) return false
-        if (row.Classify != null && typeof row.Classify !== 'string') return false
-        const meta = MARKET_META[EXCHANGE_BY_PREFIX[row.MktNum]]
-        return !meta || !isSearchInstrument(row) || meta.codePattern.test(row.Code)
-      })
-      if (!table.Data.length || rows.length) return rows
+      const rows = table.Data.filter(row => isObject(row) && isCount(row.MktNum) && typeof row.Code === 'string' && row.Code.trim() !== '' && typeof row.Name === 'string' && row.Name.trim() !== '' && (row.Classify == null || typeof row.Classify === 'string') && (MARKET_META[EXCHANGE_BY_PREFIX[row.MktNum]]?.codePattern.test(row.Code) ?? true))
+      if (!table.Data.length || rows.length || table.Data.some(row => isObject(row))) return rows
     }
   }
   throw new StockError('BAD_PAYLOAD', '搜索字段结构异常', 502)
@@ -251,7 +244,7 @@ export const eastmoney = {
     for (const row of suggestRows(body)) {
       const exchange = EXCHANGE_BY_PREFIX[row?.MktNum]
       const meta = MARKET_META[exchange]
-      if (!meta || (request.market && exchange !== request.market) || !isSearchInstrument(row)) continue
+      if (!meta || (request.market && exchange !== request.market)) continue
       if (typeof row.Code !== 'string' || !meta.codePattern.test(row.Code) || typeof row.Name !== 'string' || !row.Name.trim()) continue
       if (isUSExchange(exchange)) ctx.usSymbols?.set(`US:${row.Code}`, usSymbolOf(row, ctx.now()))
       items.push(makeSecurity(exchange, row.Code, row.Name, { cnspell: typeof row.PinYin === 'string' ? row.PinYin.toLowerCase() : '', catalogSource: request.providerInstanceId }))
@@ -285,7 +278,7 @@ export const eastmoney = {
   async resolveUsSecid(request, ctx) {
     const url = `${endpointOf(ctx, 'search')}?input=${encodeURIComponent(request.code)}&type=14&token=${SUGGEST_TOKEN}&count=5`
     const body = await getJson(ctx, url)
-    const row = suggestRows(body).find(r => r?.Code === request.code && marketMatchesUS(request.market, r.MktNum) && isSearchInstrument(r))
+    const row = suggestRows(body).find(r => r?.Code === request.code && marketMatchesUS(request.market, r.MktNum))
     return row ? usSymbolOf(row, ctx.now()) : null
   },
   // 7×24 快讯: 与行情共用实例与预算, 但条目不携带证券身份, 因此不进任何行情路由的降级判断。

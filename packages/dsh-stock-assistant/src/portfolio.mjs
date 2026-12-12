@@ -53,12 +53,13 @@ export function mergePortfolio(control, file) {
   const items = parsed.data.items.map((raw, index) => {
     const item = importItemSchema.safeParse(raw)
     if (!item.success) fail('INVALID_PORTFOLIO', `导入文件第 ${index + 1} 条证券无效：${item.error.issues[0].message}`, 422)
-    // 身份与元数据必须自洽: 市场决定证券类型/币种/时区/精度/代码形态, 文件只能提供前三个字段
+    // 身份与元数据必须自洽: 市场决定币种/时区/精度/代码形态, 文件只能提供前三个字段。
+    // 品种标签沿用文件里的值(它不承载约束), 存量文件与本地记录的标签保持一致
     const [exchange, instrument, code] = item.data.id.split(':')
     if (exchange !== item.data.exchange || code !== item.data.code) fail('INVALID_PORTFOLIO', `导入文件第 ${index + 1} 条证券身份不一致`, 422)
     const meta = MARKET_META[exchange]
-    if (!meta || instrument !== meta.instrument || !meta.codePattern.test(code)) fail('INVALID_PORTFOLIO', `导入文件第 ${index + 1} 条证券的市场或代码无效`, 422)
-    return { ...item.data, instrument: meta.instrument, currency: meta.currency, timezone: meta.timezone, priceScale: meta.priceScale, listingStatus: 'listed' }
+    if (!meta || !instrument || !meta.codePattern.test(code)) fail('INVALID_PORTFOLIO', `导入文件第 ${index + 1} 条证券的市场或代码无效`, 422)
+    return { ...item.data, instrument, currency: meta.currency, timezone: meta.timezone, priceScale: meta.priceScale, listingStatus: 'listed' }
   })
   const w = control.watchlist
   const order = [...w.order], map = { ...w.items }

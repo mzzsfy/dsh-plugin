@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { fail } from './market-model.mjs'
-import { MARKET_META, INSTRUMENTS, priceScaleAllowed } from './market-model.mjs'
+import { MARKET_META, INSTRUMENTS, priceScaleAllowed, parseSecurityId, instrumentOfId } from './market-model.mjs'
 const id = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/)
 // 用户标在图上并参与盈亏计算的价格点位。kind 决定它在盈亏里扮演什么角色:
 // cost 是持仓成本, target 是打算卖出的价
@@ -50,11 +50,10 @@ export const providerSchema = z.strictObject({
   proxy: proxyUrl.optional(),
 }).refine(p => p.credentialRef !== null || p.budget.requestsPerMinute !== null, '免凭据来源必须声明保守预算')
 export const routeSchema = z.strictObject({
-  id, capability, market: marketSchema, instrument: z.enum(INSTRUMENTS), primaryInstanceId: id,
+  id, capability, market: marketSchema, instrument: z.enum(INSTRUMENTS).optional(), primaryInstanceId: id,
   fallbackInstanceIds: z.array(id).max(MAX_FALLBACKS), failoverMode: z.enum(['off', 'network']), maxDelaySeconds: z.number().nonnegative().nullable(), acceptUnknownDelay: z.boolean(),
 }).superRefine((route, ctx) => {
-  // 市场决定证券类型: 股票市场只能配 equity 路由, 虚拟币市场只能配 crypto
-  if (route.instrument !== MARKET_META[route.market]?.instrument) ctx.addIssue({ code: 'custom', path: ['instrument'], message: '路由证券类型与该市场不符' })
+  // 路由只按能力与市场分派: 同一市场的股票与场内基金走同一条, instrument 只是该市场的默认标签, 不参与校验
   // 环里出现重复成员或主源自己: 三轮失败后"换源"其实没换, 只会白换代次丢掉在飞数据
   const ring = [route.primaryInstanceId, ...route.fallbackInstanceIds]
   if (new Set(ring).size !== ring.length) ctx.addIssue({ code: 'custom', path: ['fallbackInstanceIds'], message: '备用源不能重复，也不能与主源相同' })
@@ -77,15 +76,13 @@ export const klineQuerySchema = z.strictObject({
 // 应用层不再手写类型判断 —— 旧实现遇到 null 元素直接 TypeError 变成 500, 坏市场枚举也照发上游。
 const refreshSecuritySchema = z.union([
   z.string().max(64).refine(value => {
-    const parts = value.split(':')
-    const meta = MARKET_META[parts[0]]
-    return parts.length === 3 && meta !== undefined && parts[1] === meta.instrument && meta.codePattern.test(parts[2])
+    try { parseSecurityId(value); return true } catch { return false }
   }, '证券标识无效'),
   z.object({ id: z.string().min(1).max(64), exchange: marketSchema, code: z.string().min(1).max(24), officialName: z.string().min(1).max(100).optional(), priceScale: z.number().int().min(0).max(12).optional() })
-    // 代码形状与证券类型必须与市场一致: 否则 makeSecurity 抛普通 Error, 路由层会把它折叠成 500 而不是 400
+    // 身份只由交易所与代码确定: 品种标签不参与校验, 代码形状不合才是错
     .superRefine((value, ctx) => {
       const meta = MARKET_META[value.exchange]
-      if (value.id !== `${value.exchange}:${meta?.instrument}:${value.code}`) ctx.addIssue({ code: 'custom', message: '证券身份不一致' })
+      if (value.id !== `${value.exchange}:${instrumentOfId(value.id)}:${value.code}`) ctx.addIssue({ code: 'custom', message: '证券身份不一致' })
       if (!meta?.codePattern.test(value.code)) ctx.addIssue({ code: 'custom', message: '证券代码与市场不符' })
       // 逐对精度由调用方带来: 缺省时按市场默认值, 越界一律拒绝
       if (value.priceScale !== undefined && !priceScaleAllowed(meta, value.priceScale)) ctx.addIssue({ code: 'custom', message: '价格精度与市场不符' })
@@ -117,8 +114,8 @@ export const TICK_SAFETY_RATIO = 0.9
 export const tickPeriodMs = preferences => TICK_SAFETY_RATIO * 1000 * Math.min(preferences.refreshSeconds, preferences.floatRefreshSeconds)
 export const securitySchema = z.object({ id: z.string(), exchange: marketSchema, code: z.string(), officialName: z.string().min(1).max(100), instrument: z.enum(INSTRUMENTS), currency: z.string(), timezone: z.string(), priceScale: z.number().int(), listingStatus: z.string() }).superRefine((s, ctx) => {
   const meta = MARKET_META[s.exchange]
-  if (!meta || !meta.codePattern.test(s.code) || s.id !== `${s.exchange}:${meta.instrument}:${s.code}`) { ctx.addIssue({ code: 'custom', message: '证券身份不一致' }); return }
-  if (s.currency !== meta.currency || s.timezone !== meta.timezone || s.instrument !== meta.instrument) ctx.addIssue({ code: 'custom', message: '证券市场元数据与该市场不符' })
+  if (!meta || !meta.codePattern.test(s.code) || s.id !== `${s.exchange}:${instrumentOfId(s.id)}:${s.code}`) { ctx.addIssue({ code: 'custom', message: '证券身份不一致' }); return }
+  if (s.currency !== meta.currency || s.timezone !== meta.timezone) ctx.addIssue({ code: 'custom', message: '证券市场元数据与该市场不符' })
   // 精度按交易对下发(虚拟币 0~8 位), 股票市场仍是固定精度
   if (!priceScaleAllowed(meta, s.priceScale)) ctx.addIssue({ code: 'custom', message: '价格精度与市场不符' })
 })
@@ -147,7 +144,7 @@ export function parseConfiguration(value) {
   }
   const routeIds = new Set(), infoRoutes = new Set()
   for (const r of config.routes) {
-    const key = `${r.capability}:${r.market}:${r.instrument}`
+    const key = `${r.capability}:${r.market}`
     if (seen.has(key) || routeIds.has(r.id)) fail('DUPLICATE_ROUTE', '数据能力路由重复', 422)
     seen.add(key); routeIds.add(r.id)
     const targets = [r.primaryInstanceId, ...r.fallbackInstanceIds]
@@ -316,7 +313,8 @@ export const defaultConfig = () => {
   const sinaCatalogMarkets = new Set(['XSHG', 'XSHE'])
   // 报价备源按市场派: 沪深港走新浪(免cookie、单位已是股), 美股走雪球(时间戳是UTC毫秒, 与东财同口径)
   const quoteBackupOf = market => (market === 'XNAS' || market === 'XNYS' ? 'xq-backup' : ['XSHG', 'XSHE', 'XHKG'].includes(market) ? 'sn-backup' : null)
-  const route = (market, capability, primary, fallback = null) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, instrument: MARKET_META[market].instrument, primaryInstanceId: primary, fallbackInstanceIds: fallback ? [fallback] : [], failoverMode: fallback ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+  // 路由只按能力与市场分派, 不写 instrument: 该市场的股票与场内基金共用同一条路由
+  const route = (market, capability, primary, fallback = null) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, primaryInstanceId: primary, fallbackInstanceIds: fallback ? [fallback] : [], failoverMode: fallback ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
   const equityMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].instrument === 'equity')
   const cryptoMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].instrument === 'crypto')
   const routes = [

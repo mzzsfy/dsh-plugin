@@ -13,7 +13,9 @@ test('MARKET_META 全市场齐全且默认源全部实测通过', () => {
 test('虚拟币市场: 身份带 crypto, 精度按交易对覆盖, 越界回落到市场缺省', () => {
   assert.equal(securityId('BINANCE', 'BTCUSDT'), 'BINANCE:crypto:BTCUSDT')
   assert.throws(() => securityId('BINANCE', 'btcusdt'))
-  assert.throws(() => parseSecurityId('BINANCE:equity:BTCUSDT'))
+  // 品种段不承载约束: 同一交易所内的股票与场内基金共用代码空间, 标签由调用方给, 读取时只校验代码形态
+  assert.equal(parseSecurityId('BINANCE:equity:BTCUSDT').code, 'BTCUSDT')
+  assert.throws(() => parseSecurityId('BINANCE:equity:XXXX'))
   const btc = makeSecurity('BINANCE', 'BTCUSDT', 'BTC/USDT', { priceScale: 2 })
   assert.deepEqual({ id: btc.id, currency: btc.currency, timezone: btc.timezone, priceScale: btc.priceScale }, { id: 'BINANCE:crypto:BTCUSDT', currency: 'USDT', timezone: 'UTC', priceScale: 2 })
   // 越界精度回落到市场缺省, 不能把来源字段写进证券记录
@@ -66,7 +68,9 @@ test('parseSecurityId 正反例', () => {
   assert.deepEqual({ exchange: parsed.exchange, code: parsed.code }, { exchange: 'XHKG', code: '00700' })
   assert.equal(parsed.meta.currency, 'HKD')
   assert.throws(() => parseSecurityId('XHKG:equity:ABC'))
-  assert.throws(() => parseSecurityId('XSHG:bond:600519'))
+  // 第二段是品种标签, 任何非空标签都能读回; 代码形态不合才是错
+  assert.equal(parseSecurityId('XSHG:bond:600519').code, '600519')
+  assert.throws(() => parseSecurityId('XSHG:bond:ABC12'))
   assert.throws(() => parseSecurityId('garbage'))
 })
 

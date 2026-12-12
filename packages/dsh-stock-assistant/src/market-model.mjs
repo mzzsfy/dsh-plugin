@@ -154,18 +154,24 @@ export function sessionStateOf(exchange, nowMs) {
   return marketStateOf(exchange, nowMs).state
 }
 
+// 证券身份只用交易所与代码: 同号证券分属不同交易所时天然分开, 同交易所内的股票与场内基金共用身份空间。
+// instrument 缺省取该市场的默认标签, 调用方只有在明确知道品种时才需要传来。
 export function securityId(exchange, code, instrument = MARKET_META[exchange]?.instrument) {
   const meta = MARKET_META[exchange]
-  if (!meta || instrument !== meta.instrument || typeof code !== 'string' || !meta.codePattern.test(code)) throw new Error('不支持的证券身份')
+  if (!meta || typeof code !== 'string' || !meta.codePattern.test(code) || !instrument) throw new Error('不支持的证券身份')
   return `${exchange}:${instrument}:${code}`
 }
 
+// 身份的第二段是品种标签, 读取时只校验代码形态: 标签不承载约束, 存量记录里的任意标签都要能读回
 export function parseSecurityId(securityIdValue) {
   const parts = String(securityIdValue || '').split(':')
   const [exchange, instrument, code] = parts
-  if (parts.length !== 3 || instrument !== MARKET_META[exchange]?.instrument) throw new Error('不支持的证券身份')
-  return { exchange, instrument, code: securityId(exchange, code, instrument).split(':')[2], meta: MARKET_META[exchange] }
+  if (parts.length !== 3) throw new Error('不支持的证券身份')
+  securityId(exchange, code, instrument)
+  return { exchange, instrument, code, meta: MARKET_META[exchange] }
 }
+// 只取身份的品种段: 校验整串之前要先把 id 与 exchange/code 比对, 段数不足时整串解析会先抛错
+export const instrumentOfId = value => String(value || '').split(':')[1]
 // 定点基准按该证券的 priceScale: 股票市场固定 2/0 位, 虚拟币按交易对 tickSize/accuracy 逐对下发。
 // 来源允许多于 scale 位小数(美股常见三位, 币安统一 8 位), 超出部分四舍五入到 scale。
 // 极小价格的 JSON 数字会被序列化成指数记法(1.535e-8), 先展开成十进制再定点, 否则整条报价会当缺失丢掉
