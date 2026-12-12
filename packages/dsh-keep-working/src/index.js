@@ -126,6 +126,7 @@ export const Config = z
     continueTextSilent: z.string().default(DEFAULTS.continueTextSilent).volatile(),
     continueTextInterrupted: z.string().default(DEFAULTS.continueTextInterrupted).volatile(),
     restartText: z.string().default(DEFAULTS.restartText).volatile(),
+    closureReminder: z.boolean().default(DEFAULTS.closureReminder).volatile(),
     closureReminderTokens: z.number().default(DEFAULTS.closureReminderTokens).volatile(),
     closureReminderFloorTokens: z.number().default(DEFAULTS.closureReminderFloorTokens).volatile(),
     closureReminderToolCalls: z.number().default(DEFAULTS.closureReminderToolCalls).volatile(),

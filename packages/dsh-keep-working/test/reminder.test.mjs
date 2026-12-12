@@ -180,6 +180,7 @@ function makeHarness({ config = {}, header = { id: 'session-1' }, tokens = [0] }
     get: (name) => (name === 'tokenMeter' ? { measure: () => ({ totalTokens: tokens[0] }) } : undefined),
   }
   const resolved = {
+    closureReminder: true,
     closureReminderTokens: THRESHOLD,
     closureReminderFloorTokens: FLOOR,
     closureReminderToolCalls: TOOL_CALLS,
@@ -289,4 +290,10 @@ test('接线:阈值、开关与子会话三类拦截', async () => {
   zero.callTools(TOOL_CALLS)
   await zero.tick(999_999)
   assert.equal(zero.steered.length, 0, '阈值为 0 关闭')
+
+  const quiet = makeHarness({ config: { closureReminder: false } })
+  await quiet.tick(0)
+  quiet.callTools(TOOL_CALLS)
+  await quiet.tick(999_999)
+  assert.equal(quiet.steered.length, 0, '运行中注入默认关闭')
 })

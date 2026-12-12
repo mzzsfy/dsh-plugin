@@ -63,9 +63,16 @@ test('结案强制开关默认开启且可关闭', () => {
 })
 
 test('面板字段覆盖关键项', () => {
-  for (const key of ['paused', 'enforceClosure', 'graceMs', 'cooldownMs', 'maxConsecutive', 'closureText', 'restartText']) {
+  for (const key of ['paused', 'enforceClosure', 'closureReminder', 'graceMs', 'cooldownMs', 'maxConsecutive', 'closureText', 'restartText']) {
     assert.ok(PANEL_FIELDS.includes(key), `缺少 ${key}`)
   }
+})
+
+test('运行中注入提示词默认关闭,不随旧 profile 隐式打开', () => {
+  assert.equal(DEFAULTS.closureReminder, false)
+  assert.equal(panelDefaults().closureReminder, false)
+  assert.equal(resolveConfig({}, {}).closureReminder, false)
+  assert.equal(resolveConfig({}, { closureReminder: true }).closureReminder, true)
 })
 
 test('面板默认值来自 DEFAULTS', () => {

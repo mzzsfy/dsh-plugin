@@ -23,6 +23,7 @@ export const PANEL_FIELDS = [
   'restartText',
   'continueTextSilent',
   'continueTextMaxTokens',
+  'closureReminder',
   'closureText',
 ]
 

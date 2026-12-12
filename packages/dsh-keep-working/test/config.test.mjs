@@ -39,6 +39,12 @@ test('增量提醒阈值默认 30k,零表示关闭,超上界截断', () => {
   assert.equal(resolveConfig({ closureReminderTokens: -5 }).closureReminderTokens, 30_000)
 })
 
+test('运行中注入提示词默认关闭', () => {
+  assert.equal(resolveConfig({}).closureReminder, false)
+  assert.equal(resolveConfig({}, { closureReminder: true }).closureReminder, true)
+  assert.equal(resolveConfig({ closureReminder: true }, {}).closureReminder, true)
+})
+
 test('起注水位默认 60k,零表示不设水位', () => {
   assert.equal(resolveConfig({}).closureReminderFloorTokens, 60_000)
   assert.equal(resolveConfig({ closureReminderFloorTokens: 0 }).closureReminderFloorTokens, 0)

@@ -182,6 +182,15 @@ test('结案强制开关可见', () => {
   assert.equal(off.inputs.find((props) => props['aria-label'] === '强制结案标记')?.checked, false, '关闭后必须显示为关')
 })
 
+test('运行中注入提示词开关默认关闭', () => {
+  const tree = walk(loadPanel()())
+  const checkbox = tree.inputs.find((props) => props['aria-label'] === '运行中注入提示词')
+  assert.ok(checkbox, '缺少运行中注入提示词开关')
+  assert.equal(checkbox.checked, false, '未配置该字段时默认展示为关')
+  const on = walk(loadPanel({ ...CONFIG, closureReminder: true })())
+  assert.equal(on.inputs.find((props) => props['aria-label'] === '运行中注入提示词')?.checked, true, '开启后必须显示为开')
+})
+
 test('数值项按秒换算展示', () => {
   const Panel = loadPanel()
   const tree = walk(Panel())
