@@ -49,7 +49,7 @@ test('设置命名空间稳定', () => {
   assert.equal(NAMESPACE, 'keep-working')
 })
 
-test('默认不区分永久错误:全部重试', () => {
+test('默认永久错误也恢复:全部重试', () => {
   assert.equal(DEFAULTS.classify, false)
   assert.equal(resolveConfig({}, {}).classify, false)
   assert.equal(resolveConfig({}, { classify: true }).classify, true)

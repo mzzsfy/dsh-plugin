@@ -22,7 +22,8 @@ export function goalDrivable(view) {
  * 目标是不是靠本插件排轮才走得下去的。
  *
  * driver 只驱动 active 且已武装的目标,其余"目标还在"的状态都等于没人驱动,必须由
- * 本插件补下一轮(见 sendGoalProbe)。`paused` 由 handBackToGoal 自己按开关判定。
+ * 本插件补下一轮(见 sendGoalRound)。`paused` 由 handBackToGoal 自己按开关判定,
+ * `complete` 已经做完这一轮,不归本插件续。
  */
 export function goalOwnsRecovery(view) {
   return goalDrivable(view)

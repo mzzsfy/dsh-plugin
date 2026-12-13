@@ -1,0 +1,105 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { resolveConfig } from '../src/config.mjs'
+import { createEngine } from '../src/engine.mjs'
+
+const START = 1_000_000
+const TURN = 1
+const event = (seq, type, data) => ({ seq, time: seq, type, data })
+
+function harness({ maxGoalFailures = 3 } = {}) {
+  const events = []
+  const sent = []
+  const handlers = new Map()
+  const resumed = []
+  const goal = {
+    id: 'g1',
+    revision: 3,
+    phase: 'blocked',
+    blockedReason: { code: 'prompt-rejected', message: 'x' },
+    roundsStarted: 1,
+    maxGoalRounds: 9,
+    objective: '把仓库里所有 TODO 清掉并给出验证报告',
+  }
+  const session = { id: 's1', header: {}, events, get seq() { return (events.at(-1)?.seq ?? -1) + 1 } }
+  const agent = {
+    id: 's1',
+    session,
+    inbox: { nextTurn: [] },
+    status: 'idle',
+    followup: (message) => sent.push(message),
+  }
+  const ctx = {
+    agents: { get: () => agent, list: () => [agent] },
+    on: (name, handler) => {
+      handlers.set(name, handler)
+      return () => handlers.delete(name)
+    },
+    get: (name) => {
+      if (name === 'sessionQuery') {
+        return { observeSession: async () => ({ header: session.header, events: [...events], [Symbol.dispose]() {} }) }
+      }
+      if (name === 'goals') {
+        return {
+          get: () => ({ ...goal }),
+          resume: (_agent, ref) => resumed.push(ref),
+          clear: () => {},
+          create: () => undefined,
+        }
+      }
+      return undefined
+    },
+    logger: { info() {}, warn() {} },
+  }
+  const engine = createEngine({
+    ctx,
+    config: resolveConfig({ maxGoalFailures, graceMs: 0, cooldownMs: 0 }),
+    timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) },
+    createUserMessage: (input) => ({ id: `auto-${sent.length + 1}`, ...input }),
+  })
+  engine.attach()
+  const emit = (item) => {
+    events.push(item)
+    return handlers.get('session/event')?.(session, item)
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
+  // 空回合报错:网关在流式之前就拒了,既没有文本也没有流式响应
+  const failedTurn = async (turn, reason = { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long' } }) => {
+    await emit(event(turn * 10, 'turn/start', { turn }))
+    await emit(event(turn * 10 + 1, 'user/message', { id: `m-${turn}`, source: { kind: 'user' }, content: [] }))
+    await emit(event(turn * 10 + 2, 'turn/end', { turn, reason }))
+    await settle()
+  }
+  return { engine, emit, settle, failedTurn, sent, resumed, agent, goal, logs: [] }
+}
+
+test('目标连续零产出到顶:停手等人工,不再一轮接一轮', async () => {
+  const h = harness({ maxGoalFailures: 3 })
+  let turn = 1
+  for (; turn <= 3; turn += 1) await h.failedTurn(turn)
+  const before = h.sent.length
+  for (; turn <= 8; turn += 1) await h.failedTurn(turn)
+  assert.equal(h.sent.length, before, '零产出到顶后不得再投递目标轮')
+})
+
+test('目标有产出的回合清零失败计数:长任务不会被总量挡住', async () => {
+  const h = harness({ maxGoalFailures: 2 })
+  for (let turn = 1; turn <= 6; turn += 1) {
+    if (turn % 3 === 0) {
+      await h.emit(event(turn * 10, 'turn/start', { turn }))
+      await h.emit(event(turn * 10 + 1, 'user/message', { id: `m-${turn}`, source: { kind: 'user' }, content: [] }))
+      await h.emit(event(turn * 10 + 2, 'assistant/message', {
+        turn,
+        step: 1,
+        message: { role: 'assistant', content: [{ type: 'text', text: '完成一批,继续' }] },
+        stream: [],
+      }))
+      await h.emit(event(turn * 10 + 3, 'turn/end', { turn, reason: { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'x' } } }))
+      await h.settle()
+      continue
+    }
+    await h.failedTurn(turn)
+  }
+  console.log('SENT', h.sent.map((m) => m.source.kind + ':' + (m.source.round ?? '-')))
+  assert.ok(h.resumed.length >= 4, '穿插产出后仍然继续推进')
+})

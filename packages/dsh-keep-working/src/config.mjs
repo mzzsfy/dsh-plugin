@@ -17,6 +17,8 @@ export const DEFAULTS = Object.freeze({
   freshMs: 60 * 60_000,
   resumeGoals: true,
   resumePausedGoals: true,
+  /** 目标回合连败上限:连续这么多个回合零产出(报错、无首字、目标没起轮)就停下。 */
+  maxGoalFailures: 3,
   resumeSilentTurns: true,
   pauseWhenOffline: true,
   offlineCheckMs: 15_000,
@@ -87,6 +89,7 @@ export function resolveConfig(input = {}, overrides = undefined) {
     freshMs: clamp(numberOr(value.freshMs, DEFAULTS.freshMs), 0, MAX_FRESH_MS),
     resumeGoals: booleanOr(value.resumeGoals, DEFAULTS.resumeGoals),
     resumePausedGoals: booleanOr(value.resumePausedGoals, DEFAULTS.resumePausedGoals),
+    maxGoalFailures: Math.max(1, numberOr(value.maxGoalFailures, DEFAULTS.maxGoalFailures)),
     resumeSilentTurns: booleanOr(value.resumeSilentTurns, DEFAULTS.resumeSilentTurns),
     pauseWhenOffline: booleanOr(value.pauseWhenOffline, DEFAULTS.pauseWhenOffline),
     offlineCheckMs: clamp(numberOr(value.offlineCheckMs, DEFAULTS.offlineCheckMs), 1_000, MAX_TIMEOUT_MS),

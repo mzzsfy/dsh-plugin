@@ -573,7 +573,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
   assert.equal(truncatedRun.sent[0].message.content[0].text, DEFAULTS.continueTextMaxTokens)
 })
 
-test('冷启动错误回合:默认重试,开启区分永久错误后只跳过请求结构错误', async () => {
+test('冷启动错误回合:默认重试,开启永久错误不自动恢复后只跳过请求结构错误', async () => {
   const errorTail = (code, message) => [
     turnStart(1, TURN),
     userMessage(2),
