@@ -170,3 +170,21 @@ export async function readActivation({
     attempts,
   }
 }
+
+/**
+ * L3 单包观测面:与 run.mjs 共用同一 readActivation 源链(dsh-market → 宿主清单),
+ * 期望集只含被测包、轮询只一轮(单包机检在浏览器侧已等页面稳定)。findings 口径与
+ * 判定分支由源声明决定,不在 l3 侧另立一套;全源失败返回 source=null + attempts。
+ * @param {{base:string, token?:string, cookie?:string, pkg:string, workDir:string}} input
+ */
+export async function readL3Activation({ base, token = '', cookie = '', pkg, workDir }) {
+  return readActivation({
+    base,
+    token,
+    cookie,
+    bundleNames: [pkg],
+    workDir,
+    pollMs: 0,
+    maxAttempts: 1,
+  })
+}

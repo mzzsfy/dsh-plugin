@@ -12,7 +12,7 @@ import {
   matchField,
   readPath,
 } from './l3-assert.mjs'
-import { EXTERNAL_SUPPLY_HIDDEN_BROKEN, classifyNavCells, isExternalSupplyCell, isGearSvg, matchesWhitelistHint } from './l3-checks.mjs'
+import { EXTERNAL_SUPPLY_HIDDEN_BROKEN, buildSteps, classifyNavCells, isExternalSupplyCell, isGearSvg, matchesWhitelistHint } from './l3-checks.mjs'
 import { countNonHostConsole, judgePackage } from './l3-run.mjs'
 
 test('readPath 读嵌套字段、数组下标,缺失返回 undefined', () => {
@@ -361,4 +361,112 @@ test('countNonHostConsole 剔除 /login 噪声、负例探针 URL 与登记噪�
   assert.equal(countNonHostConsole(details, 4, ['/api/session-manager/auto-archive'], ['useFloatingTrend is not defined']), 1)
   assert.equal(countNonHostConsole(details, 4), 3)
   assert.equal(countNonHostConsole(undefined, 7), 7)
+})
+
+// activation 步骤回归:采集面与 run.mjs 的 readActivation 同源(页面内只回传原始清单,
+// Node 侧判定),0.3 宿主拒装 dshmarket 时不再依赖 /dsh-market/installed。
+// Given 0.3 形态宿主清单(dsh-market 面缺席) When 执行 activation 步采集 Then 回传原始
+// entries 且步骤不产生判定字段;Given 同一采集值 When judgePackage Then 走 plugin-inventory
+// 快照(liveAll 真值 + findingsAvailable=false + findingsCount=-1),liveOk=true、
+// findingsOk=false(该源无 findings 面)、core 只按 liveAll 口径通过,且 source/attempts 留痕
+const inventorySnapshot = (moduleName) => ({
+  raw: 'inventory',
+  status: 200,
+  entries: [
+    { entryId: 'include:cordis', moduleName: 'cordis', enabled: true, fiberPhase: 'active' },
+    { entryId: `include:${moduleName}`, moduleName, enabled: true, fiberPhase: 'active' },
+  ],
+})
+
+const verdictWith = (activation) => judgePackage('dsh-shared-terminal', {
+  results: [
+    { name: 'open-entry', ok: true, value: {} },
+    {
+      name: 'panel-scan',
+      ok: true,
+      value: { failBanner: false, panel: true, counts: {}, textHits: { 接管输入: true } },
+    },
+    { name: 'activation', ok: true, value: activation },
+  ],
+  consoleErrors: [],
+  consoleDetails: [],
+})
+
+test('judgePackage:activation 走宿主清单快照时只判 liveAll,降级痕迹进 verdict', () => {
+  const verdict = verdictWith(inventorySnapshot('@mzzsfy/dsh-shared-terminal'))
+  assert.equal(verdict.activation.source, 'plugin-inventory')
+  assert.equal(verdict.activation.findingsAvailable, false)
+  assert.equal(verdict.activation.findingsCount, -1)
+  // 页内采集折影只见清单源;完整双源 attempts 由源层 readL3Activation 注入(见下一用例)
+  assert.deepEqual(verdict.activation.attempts.map((a) => [a.source, a.ok]), [['plugin-inventory', true]])
+  assert.equal(verdict.liveOk, true)
+  assert.equal(verdict.findingsOk, false)
+  assert.equal(verdict.core, true, 'findings 不可得时 core 只按 liveAll 口径')
+})
+
+test('judgePackage:页内清单采集失败(非 200/无 entries)按 no-evidence 记,不伪造命中源', () => {
+  for (const collected of [
+    { raw: 'inventory', status: 500, entries: null },
+    { raw: 'inventory', status: 200, entries: null },
+    { raw: 'inventory', status: 0, entries: null, error: 'TypeError' },
+  ]) {
+    const verdict = verdictWith(collected)
+    assert.equal(verdict.activation.source, null)
+    assert.equal(verdict.activation.liveAll, false)
+    assert.equal(verdict.liveOk, false)
+    assert.equal(verdict.core, false)
+    assert.deepEqual(verdict.activation.attempts.map((a) => [a.source, a.ok, a.reason]), [
+      ['plugin-inventory', false, 'no-evidence'],
+    ])
+  }
+})
+
+test('judgePackage:清单缺被测包时 liveAll=false 判失败,不静默通过', () => {
+  const verdict = verdictWith(inventorySnapshot('@mzzsfy/dsh-keep-working'))
+  assert.equal(verdict.activation.source, 'plugin-inventory')
+  assert.equal(verdict.activation.liveAll, false)
+  assert.equal(verdict.liveOk, false)
+  assert.equal(verdict.core, false)
+})
+
+test('judgePackage:全源失败(source=null)时注入快照保留 attempts 并判失败', () => {
+  // readL3Activation 全源失败的 fail-closed 返回(activation 参数注入路径)
+  const verdict = judgePackage('dsh-shared-terminal', {
+    results: [],
+    consoleErrors: [],
+    consoleDetails: [],
+  }, {
+    activation: {
+    liveAll: false,
+    notLive: ['@mzzsfy/dsh-shared-terminal'],
+    live: [],
+    findingsAvailable: false,
+    findingsCount: -1,
+    findingsSample: [],
+    source: null,
+    attempts: [
+      { source: 'dsh-market', ok: false, reason: 'no-evidence', status: 404, bodySample: '' },
+      { source: 'plugin-inventory', ok: false, reason: 'no-evidence', status: 404, bodySample: '' },
+    ],
+    },
+  })
+  assert.equal(verdict.activation.source, null)
+  assert.equal(verdict.activation.attempts.length, 2)
+  assert.equal(verdict.liveOk, false)
+  assert.equal(verdict.core, false)
+})
+
+test('buildSteps:activation 步不含页面内 /dsh-market/installed 取数,采集由页内清单 RPC 承担', () => {
+  const steps = buildSteps('dsh-shared-terminal', { workDir: '.compat/0.3.0-rc.2' })
+  const step = steps.find((entry) => entry.name === 'activation')
+  assert.notEqual(step, undefined)
+  assert.notEqual(step.eval, undefined, 'activation 步仍是页面内采集(eval 由 l3-probe 求值)')
+  assert.equal(String(step.eval).includes('/dsh-market/installed'), false)
+})
+
+test('buildSteps:activation 页内采集请求宿主清单 RPC 且携带鉴权信封', () => {
+  const steps = buildSteps('dsh-shared-terminal', { workDir: '.compat/0.3.0-rc.2' })
+  const step = steps.find((entry) => entry.name === 'activation')
+  assert.equal(String(step.eval).includes('pluginInventory/list'), true)
+  assert.equal(String(step.eval).includes('client-request'), true)
 })

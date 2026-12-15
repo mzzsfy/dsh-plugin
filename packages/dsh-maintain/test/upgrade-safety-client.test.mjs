@@ -9,6 +9,7 @@ const source = clientSource()
 const installDisabled = extractLogic('installDisabled')
 const canStartInstall = extractLogic('canStartInstall', { installDisabled })
 const preflightSummaryLine = extractLogic('preflightSummaryLine')
+const orderPreflightChecks = extractLogic('orderPreflightChecks')
 const dialogSource = source.slice(source.indexOf('function UpgradeDialog('), source.indexOf('// release 正文'))
 const preflightUrl = '/api/maintain/preflight'
 const targetVersion = '2.0.0'
@@ -56,7 +57,7 @@ function mountDialog(status = {}) {
       }
     },
     switchToggle: loadFunction('function switchToggle(', '// 安装确认弹窗', { h }),
-    buildInstallChangeLine: () => '', canStartInstall, preflightSummaryLine, PREFLIGHT_URL: preflightUrl,
+    buildInstallChangeLine: () => '', canStartInstall, preflightSummaryLine, orderPreflightChecks, PREFLIGHT_URL: preflightUrl,
     post(url, payload) {
       const request = deferred()
       requests.push({ url, payload, resolve: request.resolve, reject: request.reject })
@@ -304,6 +305,18 @@ test('普通预检未知时不可提交；只有兼容性警告时可安装', ()
   assert.match(preflightSummaryLine(null), /尚未检查/)
   assert.equal(canStartInstall(status, {}, false, { ...PASS, pluginSummary: { block: 0, warn: 2 } }), true)
   assert.equal(canStartInstall(status, {}, false, { ...BLOCKED, okWithSafeMode: true }), false)
+})
+
+test('预检项排序：阻断置顶，其次注意，通过置底且同级保持原顺序', () => {
+  const checks = [
+    { id: 'a', status: 'pass' },
+    { id: 'b', status: 'warn' },
+    { id: 'c', status: 'pass' },
+    { id: 'd', status: 'block' },
+    { id: 'e', status: 'warn' },
+    { id: 'f', status: 'block' },
+  ]
+  assert.deepEqual(orderPreflightChecks(checks).map((check) => check.id), ['d', 'f', 'b', 'e', 'a', 'c'])
 })
 
 // Given 冷安全模式遗留两个禁用插件，When 点第二项，Then 请求只带该项名称。

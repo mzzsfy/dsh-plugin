@@ -3,7 +3,9 @@ import { constants as fsConstants } from 'node:fs'
 import { access, stat, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { compareSemver, fetchVersionManifest, parseSemver } from './core.mjs'
+import semver from 'semver'
+
+import { fetchVersionManifest, parseSemver } from './core.mjs'
 import { selectInactiveSlot } from './managed-layout.mjs'
 import { readManagedState, STATE_LOCK_FILE } from './managed-state.mjs'
 import { findNpmCli } from './managed-upgrade.mjs'
@@ -42,18 +44,21 @@ export function checkDiskSpace({ freeBytes, requiredBytes, marginBytes }) {
   return { status: CHECK_PASS, detail: '剩余 ' + formatBytes(freeBytes) + ',需要约 ' + formatBytes(required) }
 }
 
-const GREATER_EQUAL_PATTERN = /^>=\s*(\S+)$/
-
+// engines.node 可能含 ^ 、~ 、|| 等完整 semver 范围表达式,按 semver 语义判定
 export function checkNodeEngine({ currentVersion, range }) {
   if (typeof range !== 'string' || range.trim().length === 0) {
     return { status: CHECK_WARN, detail: '目标版本未声明 Node 要求' }
   }
-  const match = GREATER_EQUAL_PATTERN.exec(range.trim())
-  if (!match) return { status: CHECK_WARN, detail: 'Node 要求 ' + range + ' 暂不支持自动判定' }
-  const current = parseSemver(currentVersion)
-  const floor = parseSemver(match[1])
-  if (!current || !floor) return { status: CHECK_WARN, detail: 'Node 版本无法比较: ' + currentVersion + ' / ' + range }
-  if (compareSemver(currentVersion, match[1]) < 0) {
+  const normalizedRange = range.trim()
+  let supported = false
+  try {
+    supported = semver.validRange(normalizedRange) !== null
+  } catch {
+    supported = false
+  }
+  if (!supported) return { status: CHECK_WARN, detail: 'Node 要求 ' + range + ' 无法解析' }
+  if (!parseSemver(currentVersion)) return { status: CHECK_WARN, detail: 'Node 版本无法比较: ' + currentVersion + ' / ' + range }
+  if (!semver.satisfies(currentVersion, normalizedRange, { includePrerelease: true })) {
     return { status: CHECK_BLOCK, detail: '当前 Node ' + currentVersion + ',目标要求 ' + range }
   }
   return { status: CHECK_PASS, detail: '当前 Node ' + currentVersion + ' 满足 ' + range }

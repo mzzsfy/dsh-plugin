@@ -97,6 +97,20 @@ test('场景1 回溯包装: Given 激活前已注册路由 When 未注册 Host �
   assert.ok(output.some(([, message]) => message === 'auto-trust-all: registered host probe.example.com'))
 })
 
+test('场景1b 分发前登记: Given dsh 0.3 在路由分发前执行准入 When webserver/request 到达 Then Host 先进入信任清单并放行后续链路', async (t) => {
+  mockConsole(t)
+  const { ctx, trustedHosts, listeners } = createCtx()
+  apply(ctx, { maxHosts: DEFAULT_MAX_HOSTS })
+
+  const entry = listeners.find(([name]) => name === 'webserver/request')
+  assert.ok(entry, '激活后必须监听 webserver/request')
+  let nextCalls = 0
+  await entry[1]({ headers: { host: 'probe.example.com' } }, {}, async () => { nextCalls += 1 })
+
+  assert.deepEqual(trustedHosts, ['probe.example.com'])
+  assert.equal(nextCalls, 1)
+})
+
 test('场景2 去重: Given 同一 Host 重复请求 Then 数组只增一条', async (t) => {
   mockConsole(t)
   const { ctx, webServer, trustedHosts } = createCtx()

@@ -1,7 +1,7 @@
 const ACK = 'ack'
 const WRITE = 'write'
 const READ_ONLY = 'read-only'
-const RELEASE_IDLE_MS = 10 * 1000
+const RELEASE_IDLE_MS = 2 * 1000
 const disposedError = () => Object.assign(new Error('Terminal pump disposed'), { code: 'terminal/disposed' })
 const refusalError = (refusal, epoch) => Object.assign(new Error(`terminal 写入被拒绝: ${refusal}`), { code: 'terminal/write-refused', refusal, epoch })
 

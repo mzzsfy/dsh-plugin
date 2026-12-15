@@ -8,7 +8,7 @@ DeepSeek Harness web 入口插件:动态信任所有实际到达的 Host——`d
 
 ## 功能
 
-- **动态信任**:包装 webServer 函数型路由处理器(exact / prefix / upgrade,以及 fallback 的 handler 形态;0.2.2 起 fallback 亦可为 `{ resource }` 资源对象,资源由宿主 `readResource`/HTTP 分发直接消费,非函数不参与包装,本条信任登记对其无意义),含激活前已注册与后续新注册,请求到达即提取 Host 头(与官方信任闸门同构的 WHATWG 解析:小写、去端口、IPv6 保留方括号),去重后写入 `connection` 服务实例的 `trustedHosts` 数组——各代宿主(0.2.0 线 / 0.2.1 线 / 0.2.2 线)的 `/api` 信任闸门都实时读它,无需重启;`webRuntime.trustedHosts` 在场时同步镜像(0.2.0 线同构自守卫插件读它,0.2.1 及以后线宿主已移除该服务,缺席即静默降级)。泛域名(`*.example.com`)等无法枚举的入口不再需要改启动命令。
+- **动态信任**:包装 webServer 函数型路由处理器(exact / prefix / upgrade,以及 fallback 的 handler 形态),含激活前已注册与后续新注册,请求到达即提取 Host 头(与官方信任闸门同构的 WHATWG 解析:小写、去端口、IPv6 保留方括号),去重后写入 `connection` 服务实例的 `trustedHosts` 数组——0.2.x 线的 `/api` 信任闸门实时读它,无需重启;dsh 0.3 起路由准入发生在 handler/resource 之前,额外监听 `webserver/request` waterfall,在路由查找与准入前把 Host 登记进同一数组。`webRuntime.trustedHosts` 在场时同步镜像(0.2.0 线同构自守卫插件读它,0.2.1 及以后线宿主已移除该服务,缺席即静默降级)。泛域名(`*.example.com`)等无法枚举的入口不再需要改启动命令。
 - **LRU 容量**:注册域名容量 `maxHosts` 默认 100(上界 4096),超出按最久未访问淘汰,活跃入口不易被挤出;淘汰同步作用于两类数组,内存总量恒定有界。官方初始条目(部署派生的局域网 IP 等)与 loopback(`localhost` / `[::1]` / `127.x`——官方闸门对其恒放行,登记零增益;`*.localhost` 官方不放行,照常登记)不参与记账。淘汰只撤本插件实际推入的条目,他方写入的同名条目不越权删除;数组换代(宿主重建信任数组)时动态条目按 LRU 记账回填新数组。
 - **换代撤销**:跨代归属表(域名 -> 拥有该条目的代号令牌)**按宿主实例(webServer)分区**——同一实例内的换代(行级 config 变更、市场启停、同包双行重叠)共用一张表,双实例/多工位并存时各自一张,任一代只撤销自己实例的条目;新代接管时把前代仍持有的条目从两类数组移除并输出 `auto-trust-all: revoked host <域名>`,本代从零记账——旧动态信任不留存至重启,`maxHosts` 始终约束实际在位条目。撤销只作用于本插件实际登记过的条目(按数组台账或跨代归属与记账识别;宿主重建数组后无需新请求触发重记亦可撤销),他方写入的同名条目不越权删除。
 - **console 输出**:启动时输出一行状态横幅(绑定、容量、既有信任条目、镜像形态);此后每次注册输出 `auto-trust-all: registered host <域名>`、每次淘汰输出 `auto-trust-all: evicted host <域名>`、每次换代撤销前代条目输出 `auto-trust-all: revoked host <域名>`,直接 grep dsh console 即可做入口审计。
@@ -73,7 +73,7 @@ bundle patch 经 dev-link 维护的 hmr 覆盖行保存约 5 秒防抖窗口热�
 
 ## dsh 版本兼容
 
-同一版本覆盖 0.2.0 线、0.2.1 线及 0.2.2 线宿主(共同契约:`connection.trustedHosts` 实时数组 + webServer 路由包装,均为各代源码核实的形态;`webRuntime` 镜像仅 0.2.0 线可用);0.2.1-rc.5 与 0.2.2-rc.1 线经隔离实测(横幅/注册/401/403/淘汰自愈/激活 live),0.2.0 线沿用既有登记。manifest `dsh.hostMin = 0.2.0-rc.2` 为本包验证过的最低宿主代际(dev-link / compat 装载层按其过滤);各线实测状态与登记见 manifest `dsh.compatibility.dshReleases`。**注意**:自本版本起 bundle patch 不再翻转 web 默认绑定——依赖旧版"零参数监听 0.0.0.0"的部署需按上文「绑定不干预」在部署层显式配置监听。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)与本包 `兼容性测试.md`。
+同一版本覆盖 0.2.0 线、0.2.1 线、0.2.2 线及 0.3.0-rc.2 宿主(共同契约:`connection.trustedHosts` 实时数组 + webServer 路由包装;0.3 新增 `webserver/request` 分发前登记,因为该线在路由分发前完成 Host/Origin 准入);0.2.1-rc.5 与 0.2.2-rc.1 线经隔离实测(横幅/注册/401/403/淘汰自愈/激活 live),0.3.0-rc.2 在本机热重载实测(外部域名 Host 由 403 转为 401 与 302 /login),0.2.0 线沿用既有登记。manifest `dsh.hostMin = 0.2.0-rc.2` 为本包验证过的最低宿主代际(dev-link / compat 装载层按其过滤);各线实测状态与登记见 manifest `dsh.compatibility.dshReleases`。**注意**:自本版本起 bundle patch 不再翻转 web 默认绑定——依赖旧版"零参数监听 0.0.0.0"的部署需按上文「绑定不干预」在部署层显式配置监听。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)与本包 `兼容性测试.md`。
 
 ## 开发
 

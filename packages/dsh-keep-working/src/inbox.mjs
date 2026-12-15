@@ -32,7 +32,7 @@ const isWake = (message) => message?.source?.kind === WAKE_SOURCE
  * next-turn 全部算待处理输入;next-step 只算真人插话——其余是运行时上下文注入,
  * 不该凭它拉起整轮。
  */
-export function pendingInbox(events) {
+function foldQueues(events) {
   const queues = { 'next-turn': [], 'next-step': [] }
   for (const event of events) {
     if (event?.type !== 'agent/inbox/spliced') continue
@@ -49,8 +49,14 @@ export function pendingInbox(events) {
     const at = Number.isFinite(event.time) ? event.time : 0
     queues[data.target] = [...queue.slice(0, start), ...inserted.map((message) => ({ message, at })), ...queue.slice(start + removed)]
   }
+  return queues
+}
+
+export function pendingInbox(events, ignoreId = undefined) {
+  const queues = foldQueues(events)
   const steering = queues['next-step'].filter(({ message }) => message?.source?.kind === 'user')
   const pending = [...queues['next-turn'], ...steering]
+    .filter(({ message }) => ignoreId === undefined || message?.id !== ignoreId)
   const mine = pending.filter(({ message }) => isWake(message)).length
   return {
     count: pending.length,
@@ -58,4 +64,12 @@ export function pendingInbox(events) {
     plugin: mine,
     lastAt: pending.reduce((last, { at }) => Math.max(last, at), 0),
   }
+}
+
+/** 消息是否仍在 durable inbox 里等待被消费。 */
+export function hasPendingMessage(events, messageId) {
+  if (typeof messageId !== 'string') return false
+  const queues = foldQueues(events)
+  return [...queues['next-turn'], ...queues['next-step']]
+    .some(({ message }) => message?.id === messageId)
 }

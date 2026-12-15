@@ -232,8 +232,19 @@ window.__ModuleLoader__.load({
       const result = parse(raw)
       const terminalId = settled && !block.isError && result?.ok === true && typeof result.terminal_id === 'string' ? result.terminal_id : undefined
       const canOpen = args?.action === 'open' && terminalId !== undefined && typeof props.sessionId === 'string'
-      const navigate = (signal = lifetime.current?.signal) => props.openTerminal(sessionIdOf(props), terminalId, () => signal !== undefined && !signal.aborted)
-        .catch((cause) => { if (signal && !signal.aborted) setError(String(cause?.message ?? cause)) })
+      // 自动打开面板是工具结果的副作用,不是用户操作:宿主终端面板的 view 在可见且可写时
+      // 会自己 focus() 抢走聊天输入焦点;打开前挂守卫,等它晚到的 focusin 再还回原焦点。
+      const navigate = (signal = lifetime.current?.signal, restore = false) => {
+        const previous = restore && typeof document !== 'undefined' ? document.activeElement : undefined
+        const stopGuard = restore ? restoreFocus(previous) : () => {}
+        const open = () => props.openTerminal(sessionIdOf(props), terminalId, () => signal !== undefined && !signal.aborted)
+        return open()
+          .then((opened) => { if (!opened) stopGuard(); return opened })
+          .catch((cause) => {
+            stopGuard()
+            if (signal && !signal.aborted) setError(String(cause?.message ?? cause))
+          })
+      }
       // wait 手动打断:POST 宿主 skip 路由,abort 同键全部 pending wait(结果以 skipped 落卡)
       const canSkip = model.waiting === true && typeof props.sessionId === 'string' && typeof args?.terminal_id === 'string'
       const skipWait = async () => {
@@ -254,7 +265,7 @@ window.__ModuleLoader__.load({
         lifetime.current = controller
         const key = `${props.sessionId}:${terminalId}`
         if (canOpen && !openedTerminals.has(key)) {
-          void navigate(controller.signal).then((opened) => { if (opened) rememberOpened(key) })
+          void navigate(controller.signal, true).then((opened) => { if (opened) rememberOpened(key) })
         }
         return () => controller.abort()
       }, [canOpen, terminalId, props.sessionId, props.callId])
@@ -353,10 +364,13 @@ window.__ModuleLoader__.load({
     // 宿主在附着结束时只清 controller,不把 writable 交还 UI(宿主按 controller===follower 判定);
     // UI 只读时跳过 fitScreen,窗口或侧栏变矮后底部被 overflow:hidden 裁掉且不可滚。
     // 无控制者时点宿主「接管输入」,UI 重新附着后由宿主自己按容器重算几何。
-    const HEAL_INTERVAL_MS = 6 * 1000
+    const HEAL_INTERVAL_MS = 2 * 1000
     const HEAL_COOLDOWN_MS = 5 * 1000
     const HEAL_OVERFLOW_PX = 2
     const HEAL_SESSIONS_MAX = 64
+    const RECLAIM_RETRY_MS = 2 * 1000
+    const FOCUS_RESTORE_WINDOW_MS = 10 * 1000
+    const FOCUS_GESTURE_MS = 500
     // 查询不能拖住巡检:挂起的请求会让后续轮次被 running 守卫全部跳过
     const HEAL_QUERY_TIMEOUT_MS = 3 * 1000
 
@@ -381,17 +395,77 @@ window.__ModuleLoader__.load({
       return content.height - box.height - status > HEAL_OVERFLOW_PX || content.width - box.width > HEAL_OVERFLOW_PX
     }
 
-    const inTerminal = (el) => typeof el?.closest === 'function' && el.closest('[data-sidebar-terminal]') !== null
+    // Better Sidebar 的底部终端也渲染 xterm,但不带宿主的 data-sidebar-terminal 标记
+    const inTerminal = (el) => typeof el?.closest === 'function'
+      && el.closest('[data-sidebar-terminal], [data-dsh-bottom-terminal], .xterm') !== null
 
     // 接管的副作用是宿主把焦点拉到终端;用户原本在别处时,下一帧把焦点还回去
     const restoreFocus = (previous) => {
-      if (previous === null || previous === undefined || previous.isConnected === false || inTerminal(previous)) return
-      const restore = () => {
-        if (previous.isConnected === false || !inTerminal(document.activeElement)) return
-        previous.focus?.({ preventScroll: true })
+      if (previous === null || previous === undefined || previous.isConnected === false || inTerminal(previous)) return () => {}
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return () => {}
+      let stopped = false
+      let lastOutside = previous
+      let timer
+      const stop = () => {
+        if (stopped) return
+        stopped = true
+        document.removeEventListener('focusin', onFocus, true)
+        document.removeEventListener('pointerdown', onPointer, true)
+        document.removeEventListener('keydown', onKeyDown, true)
+        clearTimeout(timer)
       }
+      const restore = () => {
+        if (stopped) return
+        if (!inTerminal(document.activeElement)) return
+        if (lastOutside.isConnected === false) return stop()
+        lastOutside.focus?.({ preventScroll: true })
+        // 原焦点是 body 这类不可聚焦元素时 focus() 无效,至少把焦点从终端移开
+        if (inTerminal(document.activeElement)) document.activeElement.blur?.()
+        stop()
+      }
+      const onFocus = (event) => {
+        if (inTerminal(event.target)) return restore()
+        if (event.target?.isConnected !== false) lastOutside = event.target
+      }
+      const onPointer = (event) => { if (inTerminal(event.target)) stop() }
+      const onKeyDown = (event) => {
+        if (inTerminal(event.target)) stop()
+        else if (event.target?.isConnected !== false) lastOutside = event.target
+      }
+      document.addEventListener('focusin', onFocus, true)
+      document.addEventListener('pointerdown', onPointer, true)
+      document.addEventListener('keydown', onKeyDown, true)
+      timer = setTimeout(stop, FOCUS_RESTORE_WINDOW_MS)
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore)
       else restore()
+      return stop
+    }
+
+    // 宿主/Terminal 在状态变化后会用 useEffect 调 xterm 隐藏 textarea 的 focus(),焦点会被抢走。
+    // 除用户自己点/敲终端(pointerdown/keydown 命中终端,短窗口内放行)外,一律吞掉这次程序化聚焦;
+    // 焦点不再先被抢走再还回来,而是从一开始就不移动。
+    const installTerminalFocusGuard = () => {
+      const proto = typeof HTMLTextAreaElement !== 'undefined' ? HTMLTextAreaElement.prototype : undefined
+      const canPatch = proto !== undefined && typeof proto.focus === 'function'
+        && typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+      if (!canPatch) return () => {}
+      const original = proto.focus
+      let allowedUntil = 0
+      const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now()
+      const onGesture = (event) => { if (inTerminal(event.target)) allowedUntil = now() + FOCUS_GESTURE_MS }
+      const patched = function (...args) {
+        if (typeof this?.classList?.contains === 'function' && this.classList.contains('xterm-helper-textarea')
+          && !inTerminal(document.activeElement) && now() > allowedUntil) return
+        return original.apply(this, args)
+      }
+      proto.focus = patched
+      document.addEventListener('pointerdown', onGesture, true)
+      document.addEventListener('keydown', onGesture, true)
+      return () => {
+        document.removeEventListener('pointerdown', onGesture, true)
+        document.removeEventListener('keydown', onGesture, true)
+        if (proto.focus === patched) proto.focus = original
+      }
     }
 
     // 状态栏按钮随终端状态变化:退出态是「新建终端」,按位置取会误建终端
@@ -426,7 +500,94 @@ window.__ModuleLoader__.load({
       return state?.attached !== false
     }
 
-    function healReadOnly(ctx) {
+    // 宿主只读态不会因为泵释放自动归还 writable:UI 的 view 会一直停在只读,
+    // 几何不重算、底部被裁,且 Better Sidebar 底部终端根本没有「接管输入」按钮。
+    // 记录每个终端 view 的 writable 转换,确认是被插件泵挤掉后在泵释放时直接 connect() 抢回。
+    function createViewTracker() {
+      const tracked = new Map()
+      const lifecycle = new AbortController()
+      let stopped = false
+      const keyOf = (sessionId, key) => `${sessionId}\u0000${String(key)}`
+      const note = (sessionId, key, view) => {
+        if (stopped || view === null || typeof view !== 'object' || typeof view.state?.getSnapshot !== 'function') return view
+        const id = keyOf(sessionId, key)
+        const existing = tracked.get(id)
+        if (existing?.view === view) return view
+        existing?.unsubscribe?.()
+        const entry = {
+          sessionId,
+          view,
+          displaced: false,
+          verifyToken: undefined,
+          checking: false,
+          attemptedAt: 0,
+          previousWritable: view.state.getSnapshot()?.writable === true,
+          unsubscribe: undefined,
+        }
+        if (typeof view.state.subscribe === 'function') {
+          entry.unsubscribe = view.state.subscribe(() => {
+            if (stopped) return
+            const state = view.state.getSnapshot()
+            const writable = state?.writable === true
+            if (entry.previousWritable === true && !writable && state?.phase === 'connected' && state?.info?.state === 'running') {
+              // 先确认是插件的泵拿走了控制权,而不是另一个窗口接管;确认前不抢回
+              const token = {}
+              entry.verifyToken = token
+              pumpAttached(sessionId, lifecycle.signal).then((attached) => {
+                if (stopped || entry.verifyToken !== token) return
+                entry.displaced = attached === true
+              }).catch(() => { if (entry.verifyToken === token) entry.displaced = false })
+            }
+            if (writable) { entry.displaced = false; entry.verifyToken = undefined }
+            entry.previousWritable = writable
+          })
+        }
+        tracked.set(id, entry)
+        return view
+      }
+      const reclaim = async () => {
+        if (stopped) return
+        for (const entry of tracked.values()) {
+          if (!entry.displaced || entry.checking) continue
+          const state = entry.view.state.getSnapshot()
+          if (state?.writable === true) { entry.displaced = false; continue }
+          if (state?.phase !== 'connected' || state?.info?.state !== 'running') continue
+          if (typeof entry.view.connect !== 'function') continue
+          if (Date.now() - entry.attemptedAt < RECLAIM_RETRY_MS) continue
+          entry.checking = true
+          try {
+            if (await pumpAttached(entry.sessionId, lifecycle.signal)) continue
+            if (stopped) return
+            const current = entry.view.state.getSnapshot()
+            if (!entry.displaced || current?.writable === true || current?.phase !== 'connected' || current?.info?.state !== 'running') continue
+            entry.attemptedAt = Date.now()
+            const previous = typeof document === 'undefined' ? undefined : document.activeElement
+            entry.view.connect()
+            restoreFocus(previous)
+          } catch {
+            // 重附着失败留给下一个 tick 重试
+          } finally {
+            entry.checking = false
+          }
+        }
+      }
+      const dispose = () => {
+        stopped = true
+        lifecycle.abort()
+        for (const entry of tracked.values()) entry.unsubscribe?.()
+        tracked.clear()
+      }
+      // 同一页面里已有可写视图时,DOM 自愈不得再点击接管,否则两个视图会互抢控制权
+      const hasWritable = () => {
+        for (const entry of tracked.values()) {
+          if (entry.view.state.getSnapshot()?.writable === true) return true
+        }
+        return false
+      }
+      return { note, reclaim, hasWritable, dispose }
+    }
+
+    function healReadOnly(ctx, tracker) {
       if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function' || typeof setInterval !== 'function') return () => {}
       const healed = new Map()
       const lifecycle = typeof AbortController === 'function' ? new AbortController() : undefined
@@ -441,9 +602,14 @@ window.__ModuleLoader__.load({
       // 每轮重扫 DOM:宿主 tab 可随时增删,缓存 root 会拿到已卸载的节点
       const tick = async () => {
         if (stopped || running || document.hidden === true) return
+        // 多窗口同时打开同一终端时,只有前台窗口可以自动接管:否则两个可写视图会互相
+        // 点击「接管输入」/connect() 反复抢控制权,几何和焦点跟着来回跳
+        if (typeof document.hasFocus === 'function' && document.hasFocus() === false) return
         running = true
         try {
+          const someoneWritable = tracker?.hasWritable?.() === true
           for (const root of document.querySelectorAll('[data-sidebar-terminal]')) {
+            if (someoneWritable) break
             const button = takeoverButton(root)
             if (button === undefined || !visibleRoot(root) || !clipped(root)) continue
             const sessionId = ctx.sidebarRight.mounted?.getSnapshot()
@@ -461,6 +627,7 @@ window.__ModuleLoader__.load({
             fresh.click()
             restoreFocus(previous)
           }
+          await tracker.reclaim()
         } catch {
           // 自愈是宿主行为的兜底,失败不得影响渲染
         } finally {
@@ -478,6 +645,8 @@ window.__ModuleLoader__.load({
     return {
       inject: ['remote', 'remote.terminal', 'slots', 'sidebarRight', 'webTerminals', 'locale'],
       apply(ctx) {
+        const viewTracker = createViewTracker()
+        ctx.effect(() => installTerminalFocusGuard(), 'shared-terminal terminal focus guard')
         // Session terminal 复用:同一官方 sidebar xterm,用户可输入并查看当前屏幕。
         // 宿主的 terminal tab 是 multiple 类型:openTabIn 每次生成新随机 contentId 并新建 tab,
         // 于是每次重渲染(刷新、切会话)都多出一个指向同一终端的窗口,越用越卡。
@@ -498,11 +667,17 @@ window.__ModuleLoader__.load({
           if (typeof original !== 'function') return () => {}
           const view = original.bind(holder)
           const patched = (sessionId, key, contentId, terminalId, shellPath) => {
-            if (contentId !== undefined) return view(sessionId, key, contentId, terminalId, shellPath)
-            const tab = ctx.sidebarRight.openTabs?.getSnapshot().find((item) => item.sessionId === sessionId && item.tabId === key)
-            if (tab === undefined || tab.kind !== 'terminal') return view(sessionId, key, contentId, terminalId, shellPath)
-            const fill = terminalId ?? (tab.contentId.startsWith(PANEL_PREFIX) ? tab.contentId.slice(PANEL_PREFIX.length) : undefined)
-            return view(sessionId, key, tab.contentId, fill, shellPath)
+            let result
+            if (contentId !== undefined) result = view(sessionId, key, contentId, terminalId, shellPath)
+            else {
+              const tab = ctx.sidebarRight.openTabs?.getSnapshot().find((item) => item.sessionId === sessionId && item.tabId === key)
+              if (tab === undefined || tab.kind !== 'terminal') result = view(sessionId, key, contentId, terminalId, shellPath)
+              else {
+                const fill = terminalId ?? (tab.contentId.startsWith(PANEL_PREFIX) ? tab.contentId.slice(PANEL_PREFIX.length) : undefined)
+                result = view(sessionId, key, tab.contentId, fill, shellPath)
+              }
+            }
+            return viewTracker.note(sessionId, key, result)
           }
           holder.view = patched
           return () => {
@@ -567,7 +742,10 @@ window.__ModuleLoader__.load({
           document.head.appendChild(style)
           return () => style.remove()
         }, 'shared-terminal styles')
-        ctx.effect(() => healReadOnly(ctx), 'shared-terminal read-only healing')
+        ctx.effect(() => {
+          const stop = healReadOnly(ctx, viewTracker)
+          return () => { stop(); viewTracker.dispose() }
+        }, 'shared-terminal read-only healing')
       },
     }
   },

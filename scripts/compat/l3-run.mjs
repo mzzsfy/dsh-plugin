@@ -2,12 +2,18 @@
 // 每包落 .compat/<version>/l3-<pkg>.json(原始步骤)+ l3-<pkg>.verdict.json(判定)+ l3-<pkg>.png(截图)。
 // 用法:node scripts/compat/l3-run.mjs <version> <port> <token> [pkg ...]
 // 约束:只读步骤(页面求值 / 导航点击 / 只读 GET 或读查询 POST / 截图),不发起升级、安装、外部写操作。
+// activation 观测与 run.mjs 同源(readActivation:dsh-market → 宿主清单),从页面外的
+// Node 面直连宿主:页面内清单采集只作跨面旁证;findings 不可得时只判 liveAll(2026-12-12 口径)。
 import { writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { L3_BASE, buildSteps, judgeChecks } from './l3-checks.mjs'
+import { mintSessionCookie } from './activation-probe.mjs'
+import { readL3Activation } from './activation-source.mjs'
+import { judgeActivationSnapshot } from './compat-judges.mjs'
+import { PLATFORM_GATED_BUNDLES } from './compat-criteria.mjs'
 
 const PROBE_MAX_BUFFER = 20 * 1024 * 1024
 
@@ -23,11 +29,30 @@ export function countNonHostConsole(details, fallbackCount, allowUrls = [], allo
   }).length
 }
 
-export function judgePackage(pkg, parsed, { consoleDetails } = {}) {
+// activation 快照:源层 readL3Activation 的结果(注入)优先;缺省时由页面内清单采集值
+// 折影(与 plugin-inventory 源同口径:live 投影 + findings 不可得声明),无采集值记 null
+export function buildActivationSnapshot(collected, pkg) {
+  if (collected === null || collected === undefined) return null
+  if (collected.raw === 'inventory') {
+    // L3_BASE 键是短名,清单条目是全名;折影前补仓库作用域
+    const moduleName = pkg.startsWith('@') ? pkg : `@mzzsfy/${pkg}`
+    // 采集失败(状态非 200 或无 entries)不能折成"该源命中且未 live",按 no-evidence 记
+    if (collected.status !== 200 || !Array.isArray(collected.entries)) {
+      return { liveAll: false, notLive: [moduleName], live: [], findingsAvailable: false, findingsCount: -1, findingsSample: [], status: collected.status ?? 0, source: null, attempts: [{ source: 'plugin-inventory', ok: false, reason: 'no-evidence', status: collected.status ?? 0 }] }
+    }
+    const entries = collected.entries
+    const livePackages = new Set(entries.filter((entry) => entry?.fiberPhase === 'active').map((entry) => String(entry.moduleName ?? '')))
+    const isLive = livePackages.has(moduleName) || [...livePackages].some((name) => name.startsWith(`${moduleName}/`))
+    return { liveAll: isLive, notLive: isLive ? [] : [moduleName], live: isLive ? [moduleName] : [], findingsAvailable: false, findingsCount: -1, findingsSample: [], entriesCount: entries.length, status: collected.status ?? 0, source: 'plugin-inventory', attempts: [{ source: 'plugin-inventory', ok: true, status: collected.status ?? 0 }] }
+  }
+  return null
+}
+
+export function judgePackage(pkg, parsed, { consoleDetails, activation = null } = {}) {
   const stepValue = (name) => parsed.results.find((result) => result.name === name)?.value ?? null
   const stepResult = (name) => parsed.results.find((result) => result.name === name)
   const scan = stepValue('panel-scan')
-  const act = stepValue('activation')
+  const act = activation ?? buildActivationSnapshot(stepValue('activation'), pkg)
   const cfg = L3_BASE[pkg] ?? {}
   const apiResults = [...(cfg.apis ?? []), ...(cfg.customApis ?? [])].map((api) => {
     const step = stepResult(`api-${api.name}`)
@@ -50,14 +75,16 @@ export function judgePackage(pkg, parsed, { consoleDetails } = {}) {
     cfg.consoleNoiseText ?? [],
   )
   const consoleOk = consoleNonLogin === 0
-  const liveOk = act ? act.mine.length > 0 && act.mine.every(([, state]) => state === 'live') : false
-  const findingsOk = act ? act.findingsCount === 0 : false
+  const liveOk = act?.liveAll === true
+  const findingsOk = act?.findingsAvailable === true && act.findingsCount === 0
   const panelOk = scan?.panel ?? null
   const countsOk = scan
     ? Object.values(scan.counts).every((count) => (count.expect === null ? count.value > 0 : count.value === count.expect))
     : false
   const textOk = scan ? Object.values(scan.textHits).filter(Boolean).length : 0
-  const core = bannerOk && consoleOk && liveOk && findingsOk
+  // 判定口径与 run.mjs 同源:judgeActivationSnapshot 只看 liveAll 与"源是否声明 findings",
+  // findings 不可得时只判 liveAll;liveOk/findingsOk 作为分解字段随 verdict 留档
+  const core = bannerOk && consoleOk && act !== null && judgeActivationSnapshot(act)
   const checks = judgeChecks(pkg, parsed.results)
   return {
     pkg,
@@ -80,12 +107,15 @@ export function judgePackage(pkg, parsed, { consoleDetails } = {}) {
   }
 }
 
-function main() {
+async function main() {
   const [version, port, token, ...only] = process.argv.slice(2)
   if (!version || !port || !token) throw new Error('用法: l3-run.mjs <version> <port> <token> [pkg ...]')
   const packages = only.length > 0 ? only : Object.keys(L3_BASE)
   const workDir = join('.compat', version)
   const summary = []
+  const cookie = await mintSessionCookie(`http://127.0.0.1:${port}`, token)
+  const base = `http://127.0.0.1:${port}`
+  console.log(`会话 cookie ${cookie === '' ? '未取得(activation 将回退 token 查询)' : '已铸'}`)
   for (const pkg of packages) {
     if (!L3_BASE[pkg]) {
       console.log(`${pkg} SKIP 无步骤配置`)
@@ -110,11 +140,16 @@ function main() {
       summary.push({ pkg, core: false, reason: 'l3-probe 无输出' })
       continue
     }
-    const verdict = judgePackage(pkg, parsed)
+    const pkgFull = `@mzzsfy/${pkg}`
+    const activation = process.platform === 'win32' || !PLATFORM_GATED_BUNDLES.includes(pkgFull)
+      ? await readL3Activation({ base, token, cookie, pkg: pkgFull, workDir })
+      : null
+    const verdict = judgePackage(pkg, parsed, { activation })
     writeFileSync(join(workDir, `l3-${pkg}.verdict.json`), JSON.stringify(verdict, null, 2), 'utf8')
     const pass = verdict.checks.filter((check) => check.ok).map((check) => `#${check.id}`).join(',') || '-'
     const fail = verdict.checks.filter((check) => !check.ok).map((check) => `#${check.id}`).join(',') || '-'
-    const line = `${pkg} core=${verdict.core ? 'ok' : 'FAIL'} console=${verdict.consoleNonLogin}/${verdict.consoleTotal} banner=${verdict.bannerOk ? 'clean' : 'FAILED'} live=${verdict.liveOk ? 'live' : 'not-live'} findings=${verdict.activation?.findingsCount ?? 'n/a'} panel=${verdict.panelOk === null ? '-' : (verdict.panelOk ? 'visible' : 'MISS')} counts=${verdict.countsOk ? 'ok' : 'MISS'} text=${Object.values(verdict.textHits).filter(Boolean).length}/${Object.keys(verdict.textHits).length} api=${verdict.api.map((api) => `${api.name}:${api.status ?? 'n/a'}`).join(',') || '-'} checks+${pass} checks-${fail}`
+    const findingsText = verdict.activation?.findingsAvailable === false ? 'findings=不可得(该源无 findings 面,只判 liveAll)' : `findings=${verdict.activation?.findingsCount ?? 'n/a'}`
+    const line = `${pkg} core=${verdict.core ? 'ok' : 'FAIL'} console=${verdict.consoleNonLogin}/${verdict.consoleTotal} banner=${verdict.bannerOk ? 'clean' : 'FAILED'} live=${verdict.liveOk ? 'live' : 'not-live'} ${findingsText} source=${verdict.activation?.source ?? 'n/a'} panel=${verdict.panelOk === null ? '-' : (verdict.panelOk ? 'visible' : 'MISS')} counts=${verdict.countsOk ? 'ok' : 'MISS'} text=${Object.values(verdict.textHits).filter(Boolean).length}/${Object.keys(verdict.textHits).length} api=${verdict.api.map((api) => `${api.name}:${api.status ?? 'n/a'}`).join(',') || '-'} checks+${pass} checks-${fail}`
     console.log(line)
     summary.push(verdict)
   }
@@ -125,4 +160,9 @@ function main() {
 }
 
 // 仅在直接执行时跑批;被单测 import 时不触发
-if (process.argv[1] === fileURLToPath(import.meta.url)) main()
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(`[l3-run] ${error.message}`)
+    process.exitCode = 1
+  })
+}

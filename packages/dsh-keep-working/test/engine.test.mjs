@@ -94,7 +94,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   const session = { id: 's1', header: header ?? (origin === undefined ? {} : { origin }), events,
     get seq() { return (events.at(-1)?.seq ?? -1) + 1 },
   }
-  const agent = {
+  const makeAgent = () => ({
     id: 's1',
     session,
     inbox: { nextTurn: [] },
@@ -106,7 +106,9 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
       injectFault?.('steer', message, events)
       steered.push(message)
     },
-  }
+  })
+  let liveAgent = makeAgent()
+  const agent = liveAgent
   const query = {
     observeSession: async (id, options) => {
       onObserve?.(id, options)
@@ -118,9 +120,9 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
     agents: {
       get: (id) => {
         injectFault?.('agent')
-        return id === 's1' && (isAgentAvailable?.() ?? true) ? agent : undefined
+        return id === 's1' && liveAgent !== undefined && (isAgentAvailable?.() ?? true) ? liveAgent : undefined
       },
-      list: () => [agent],
+      list: () => (liveAgent === undefined ? [] : [liveAgent]),
     },
     logger: { info() { injectFault?.('log') }, warn() {} },
     on: (name, handler) => {
@@ -170,12 +172,18 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   return {
     engine,
     emit,
+    emitAgentDisposed: (target) => handlers.get('agent/disposed')?.({ agent: target }),
     sent,
     steered,
     timers,
     runTurn,
     session,
     agent,
+    replaceAgent: () => {
+      liveAgent = makeAgent()
+      return liveAgent
+    },
+    getLiveAgent: () => liveAgent,
     query,
     advanceTo: (value) => {
       time = value
@@ -198,7 +206,241 @@ async function drainRecovery(h, limit = 25) {
   }
 }
 
+const tickRecovery = async (h) => {
+  h.advanceTo(h.timers.nextAt())
+  h.timers.flush(h.now())
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
 const unknownFailure = { kind: 'error', error: { code: 'CUSTOM_UNHANDLED', message: 'fixture_unhandled' } }
+
+// Given 回合因宿主释放 agent 被 disposed 且旧 agent 仍在注册表,
+// When 宽限期到点,
+// Then 不得把续跑消息投给旧 agent;新 agent 上线后才投递一次。
+test('宿主释放窗口:不向正在销毁的 agent 补发,新 agent 上线后再补发', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'disposed' } }))
+  h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.sent.length, 0, '旧 agent 正在释放,消息入队也换不来回合')
+  assert.equal(h.steered.length, 0)
+  h.replaceAgent()
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.match(textOf(h.sent[0]), /结果未知/)
+})
+
+// Given 目标为 active 且 disarmed,回合因宿主释放 agent 被 disposed,
+// When 旧 agent 被新 agent 替换,
+// Then 优先重新武装目标交回 driver,不补普通恢复文案。
+test('宿主释放窗口里的目标会话:新 agent 上线后重新武装交回 driver', async () => {
+  let goal = {
+    id: 'g1', revision: 3, phase: 'active', activation: 'disarmed',
+    roundsStarted: 1, maxGoalRounds: 9, objective: '继续目标',
+  }
+  const resumed = []
+  const goals = {
+    get: () => ({ ...goal }),
+    resume: (agent, ref) => {
+      resumed.push({ agent, ref })
+      goal = { ...goal, revision: goal.revision + 1, activation: 'armed' }
+    },
+  }
+  const h = createHarness({ goals })
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  await h.emit(turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'disposed' } }))
+  h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(resumed.length, 0, '旧 agent 正在释放,不得对它重新武装')
+  assert.equal(h.sent.length, 0)
+  const fresh = h.replaceAgent()
+  await drainRecovery(h)
+  assert.equal(resumed.length, 1)
+  assert.equal(resumed[0].agent, fresh)
+  assert.deepEqual(resumed[0].ref, { id: 'g1', revision: 3 })
+  assert.equal(h.sent.length, 0, '目标交回 driver 后不再补普通消息')
+})
+
+// Given 宿主释放窗口里续跑消息已入队但没开回合,插件重启后从 journal 接回同一恢复,
+// When 复核发现消息仍在队列且 agent 空闲,
+// Then 补一次唤醒,不重复补一条文案。
+test('已入队但从未开回合:恢复复核补一次唤醒,不重复补文案', async () => {
+  const end = turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'disposed' } })
+  const history = [
+    turnStart(0, TURN),
+    userMessage(1),
+    end,
+    event(3, 'agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      inserted: [{ id: 'parked', source: { kind: 'user' }, content: [{ type: 'text', text: '继续。上一步结果未知,确认后继续。' }] }],
+    }),
+  ]
+  const h = createHarness({
+    observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
+    journal: {
+      list: () => [{ id: 's1', seq: 2, turn: TURN, dueAt: START_TIME, messageId: 'parked' }],
+      put() {},
+      remove() {},
+    },
+  })
+  await tickRecovery(h)
+  await tickRecovery(h)
+  assert.equal(h.sent.length, 0, '不得重复补一条文案')
+  assert.equal(h.steered.length, 1)
+  assert.equal(isWake(h.steered[0]), true, '队列里已有消息,只需一次空唤醒')
+})
+
+// Given 续跑消息已入队到空闲 agent,尚未开回合,
+// When 该 agent 被释放、替换 agent 上线,
+// Then 释放事件触发复核,对新 agent 补一次唤醒,不重复补文案。
+test('入队后 agent 被释放:释放事件触发复核并补一次唤醒', async () => {
+  const h = createHarness({
+    injectFault(phase, message, events) {
+      if (phase === 'followup') {
+        events.push(event(1, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] }))
+      }
+    },
+    journal: { list: () => [], put() {}, remove() {} },
+  })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.sent.length, 1)
+  const old = h.getLiveAgent()
+  h.replaceAgent()
+  h.emitAgentDisposed(old)
+  await tickRecovery(h)
+  assert.equal(h.sent.length, 1, '不得重复补文案')
+  assert.equal(h.steered.length, 1)
+  assert.equal(isWake(h.steered[0]), true)
+})
+
+// Given 目标为 active+disarmed,插件重启后 journal 里存着 disposed 边界的待补恢复(尚未入队),
+// When 已有一个空闲的新 agent 在跑,
+// Then 恢复路径也要重新武装目标交回 driver,不补普通恢复文案。
+test('journal 恢复 disposed 尾巴:已有新 agent 时仍交回目标 driver', async () => {
+  let resumed = 0
+  const goal = { id: 'g1', revision: 3, phase: 'active', activation: 'disarmed', objective: '继续' }
+  const history = [
+    turnStart(0, TURN),
+    userMessage(1),
+    turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'disposed' } }),
+    event(3, 'session/end-seed', {}),
+  ]
+  const h = createHarness({
+    observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
+    goals: { get: () => ({ ...goal }), resume: () => { resumed += 1 } },
+    journal: {
+      list: () => [{ id: 's1', seq: 2, turn: TURN, dueAt: START_TIME }],
+      put() {},
+      remove() {},
+    },
+  })
+  await tickRecovery(h)
+  assert.equal(resumed, 1)
+  assert.equal(h.sent.length, 0, '目标已交回 driver,不补普通文案')
+  assert.equal(h.steered.length, 0)
+})
+
+// Given 目标为 active+disarmed,恢复消息已在释放窗口里入队但没开回合,
+// When journal 恢复复核到这条消息仍躺着而新 agent 空闲,
+// Then 重新武装目标交回 driver,不重复补文案也不多发唤醒。
+test('admitted 恢复带目标:复核先重新武装交回 driver', async () => {
+  let resumed = 0
+  const goal = { id: 'g1', revision: 3, phase: 'active', activation: 'disarmed', objective: '继续' }
+  const history = [
+    turnStart(0, TURN),
+    userMessage(1),
+    turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'disposed' } }),
+    event(3, 'agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      inserted: [{ id: 'parked', source: { kind: 'user' }, content: [{ type: 'text', text: '继续。上一步结果未知,确认后继续。' }] }],
+    }),
+  ]
+  const h = createHarness({
+    observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
+    goals: { get: () => ({ ...goal }), resume: () => { resumed += 1 } },
+    journal: {
+      list: () => [{ id: 's1', seq: 2, turn: TURN, dueAt: START_TIME, messageId: 'parked' }],
+      put() {},
+      remove() {},
+    },
+  })
+  await tickRecovery(h)
+  await tickRecovery(h)
+  assert.equal(resumed, 1)
+  assert.equal(h.sent.length, 0)
+  assert.equal(h.steered.length, 0)
+})
+
+// Given 有真人排队输入,旧代补发的空 wake 在释放窗口里留在 durable inbox(未开回合),
+// When journal 恢复复核到它躺在 next-turn 且 agent 空闲,
+// Then 必须实际再发一次 wake 把队列带起来,不能因为已有插件 wake 就停手。
+test('admitted 的插件 wake 仍停在 inbox:复核必须实际再唤醒', async () => {
+  const wake = {
+    id: 'wake-1',
+    role: 'user',
+    source: { kind: 'keep-working:wake' },
+    content: [{ type: 'text', text: '[keepWork] 唤醒:队列里已有待处理的用户消息,本回合开始即进入下一步并直接按队列里的消息执行,不必回应本条唤醒' }],
+  }
+  const history = [
+    turnStart(0, TURN),
+    userMessage(1),
+    queueAppend(2, 'next-turn', '真人的指令'),
+    turnEnd(3, TURN, { kind: 'error', error: { code: 'SERVER', message: 'boom' } }),
+    event(4, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [wake] }),
+  ]
+  const h = createHarness({
+    observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
+    journal: {
+      list: () => [{ id: 's1', seq: 3, turn: TURN, dueAt: START_TIME, messageId: 'wake-1' }],
+      put() {},
+      remove() {},
+    },
+  })
+  await tickRecovery(h)
+  await tickRecovery(h)
+  assert.equal(h.sent.length, 0)
+  assert.equal(h.steered.length, 1)
+  assert.equal(isWake(h.steered[0]), true)
+})
+
+// Given 复核时 agent 尚不可用(也不可物化),
+// When 连续两次复核失败,
+// Then 按 2s、10s 退避,不永久 2s 重试。
+test('admitted 复核失败按 2s、10s 递增退避', async () => {
+  const end = turnEnd(2, TURN, unknownFailure)
+  const history = [
+    turnStart(0, TURN),
+    userMessage(1),
+    end,
+    event(3, 'agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      inserted: [{ id: 'parked', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] }],
+    }),
+  ]
+  const h = createHarness({
+    observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
+    isAgentAvailable: () => false,
+    journal: {
+      list: () => [{ id: 's1', seq: 2, turn: TURN, dueAt: START_TIME, messageId: 'parked' }],
+      put() {},
+      remove() {},
+    },
+  })
+  await tickRecovery(h)
+  assert.equal(h.timers.nextAt() - h.now(), 1_000)
+  await tickRecovery(h)
+  assert.equal(h.timers.nextAt() - h.now(), 2_000)
+  await tickRecovery(h)
+  assert.equal(h.timers.nextAt() - h.now(), 10_000)
+})
 
 for (const phase of ['archive', 'agent', 'message', 'followup', 'steer']) {
   test(`恢复故障注入：${phase} 连续抛未知错误后仍可补发一次`, async () => {
@@ -544,7 +786,7 @@ for (const [label, newer] of [
   })
 }
 
-test('恢复故障注入：宿主已入队后抛错，复核时不重复发送', async () => {
+test('恢复故障注入：宿主已入队后抛错，复核时只补一次唤醒不重复补文案', async () => {
   const accepted = []
   const h = createHarness({ injectFault(phase, message, events) {
     if (phase !== 'followup') return
@@ -555,7 +797,8 @@ test('恢复故障注入：宿主已入队后抛错，复核时不重复发送',
   await h.emit(turnEnd(0, TURN, unknownFailure))
   await drainRecovery(h)
   assert.equal(accepted.length, 1)
-  assert.equal(h.steered.length, 0)
+  assert.equal(h.steered.length, 1, '消息已入队但无回合,补一次唤醒')
+  assert.equal(isWake(h.steered[0]), true)
   assert.equal(h.timers.count(), 0)
 })
 
@@ -976,6 +1219,10 @@ test('S11 宿主重启取消:按 interrupted 恢复', async () => {
   h.emit(userMessage(1))
   await h.emit(turnEnd(2, TURN, { kind: 'aborted', reason: { kind: 'disposed' } }))
   h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.sent.length, 0, '旧 agent 正在释放')
+  h.replaceAgent()
+  await drainRecovery(h)
   assert.equal(h.sent.length, 1)
 })
 
@@ -987,6 +1234,9 @@ test('S11b 宿主重启取消即使末行 TASK_DONE:仍发送', async () => {
   await h.emit(turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'disposed' } }))
   assert.equal(h.timers.count(), 1)
   h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  h.replaceAgent()
+  await drainRecovery(h)
   assert.equal(h.sent.length, 1)
 })
 
@@ -1181,6 +1431,9 @@ test('S11r 宿主级取消不撤销目标续跑:重启中断后仍交回 driver'
   await h.emit(userMessage(31))
   await h.emit(turnEnd(32, 3, { kind: 'aborted', reason: { kind: 'disposed' } }))
   h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+  h.replaceAgent()
+  await drainRecovery(h)
   assert.equal(resumes, 1, '冷却中那次不武装')
   assert.equal(h.sent.length, 1, '宿主级取消后目标仍要靠这一轮接回来')
 })
@@ -1818,6 +2071,12 @@ test('E-Q5c 宿主级取消且队列有人的指令:插队唤醒', async () => {
     h.emit(queueAppend(2, 'next-turn'))
     await h.emit(turnEnd(3, TURN, { kind: 'aborted', reason: { kind } }))
     h.timers.flush()
+    if (kind === 'disposed') {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(h.steered.length, 0, '旧 agent 正在释放,不得向它插队')
+      h.replaceAgent()
+      await drainRecovery(h)
+    }
     assert.equal(h.sent.length, 0, `${kind} 走排队唤醒,不发原因文案`)
     assert.equal(h.steered.length, 1, `${kind} 取消后队列必须有人 claim`)
     assert.equal(isWake(h.steered[0]), true)

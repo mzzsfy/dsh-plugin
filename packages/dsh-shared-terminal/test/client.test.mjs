@@ -5,7 +5,7 @@ import vm from 'node:vm'
 import { setImmediate as settled } from 'node:timers/promises'
 
 const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
-function fixture({ tabs = [], params = {}, listed = async () => ({ ok: true, value: [{ id: 'term-a' }] }), fetchImpl = async () => ({ ok: true, json: async () => ({}) }), roots = [], storage = new Map(), binding = true } = {}) {
+function fixture({ tabs = [], params = {}, listed = async () => ({ ok: true, value: [{ id: 'term-a' }] }), fetchImpl = async () => ({ ok: true, json: async () => ({}) }), roots = [], storage = new Map(), binding = true, viewImpl, textAreaClass } = {}) {
   let definition, component
   const effects = [], calls = [], seen = [], refs = [], timers = []
   // 面板补查定时器走假时钟:禁用后是否还留待发回调、回调是否真被取消都可判定
@@ -42,6 +42,7 @@ function fixture({ tabs = [], params = {}, listed = async () => ({ ok: true, val
   // 宿主 view 的原始实现:包装必须可还原,断言以它为准
   const hostView = function view(sessionId, key, contentId, terminalId) {
     views.push([sessionId, key, contentId, terminalId])
+    if (typeof viewImpl === 'function') return viewImpl(sessionId, key, contentId, terminalId)
     return { state: { getSnapshot: () => ({}) }, refresh: () => refreshes.push([sessionId, key, contentId, terminalId]), dispose() {} }
   }
   const webTerminals = { view: hostView }
@@ -49,10 +50,24 @@ function fixture({ tabs = [], params = {}, listed = async () => ({ ok: true, val
   else if (typeof binding === 'function') webTerminals.bind = binding
   const remote = { terminal: { async list(sessionId) { seen.push(sessionId); return listed(sessionId) } } }
   // 自愈只扫 [data-sidebar-terminal];其余选择器由各用例的节点桩承担
+  const listeners = new Map()
   const documentStub = {
     createElement: () => ({ setAttribute: () => {}, remove: () => {}, style: {}, textContent: '' }),
     head: { appendChild: () => {} },
     querySelectorAll: (selector) => (selector === '[data-sidebar-terminal]' ? roots : []),
+    addEventListener(type, fn) {
+      const list = listeners.get(type) ?? []
+      list.push(fn)
+      listeners.set(type, list)
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) ?? []
+      const index = list.indexOf(fn)
+      if (index >= 0) list.splice(index, 1)
+      if (list.length === 0) listeners.delete(type)
+      else listeners.set(type, list)
+    },
+    emit(type, event) { for (const fn of [...(listeners.get(type) ?? [])]) fn(event) },
   }
   new vm.Script(source).runInNewContext({
     AbortController,
@@ -60,6 +75,7 @@ function fixture({ tabs = [], params = {}, listed = async () => ({ ok: true, val
     Date,
     fetch: fetchImpl,
     document: documentStub,
+    HTMLTextAreaElement: textAreaClass,
     sessionStorage: {
       getItem: (key) => (storage.has(key) ? storage.get(key) : null),
       setItem: (key, value) => { storage.set(key, String(value)) },
@@ -92,7 +108,7 @@ function fixture({ tabs = [], params = {}, listed = async () => ({ ok: true, val
   mount()
   return {
     calls, seen, views, webTerminals, plugin, hostView, binds, refreshes, localWrites, timeouts, cleared, intervalCleared,
-    document: documentStub, storage,
+    document: documentStub, listeners, storage,
     setSession(id) { mountedSession = id },
     render(props) { index = 0; return component(props) },
     // 面板创建按 PANEL_GAP_MS 串行,flush 要等队列走完
@@ -109,6 +125,20 @@ test('Given no terminal panel, When reopening result, Then a panel is opened at 
   app.render(props('open'))
   await app.flush()
   assert.equal(JSON.stringify([['reveal', 'session-a', 'dsh-resource://dsh-shared-terminal/panel/term-a', { kind: 'terminal', params: { terminalId: 'term-a' } }], ['navigate', 'session-a', 'tab-0', { address: 'dsh-resource://dsh-shared-terminal/panel/term-a', params: { terminalId: 'term-a' } }]]), JSON.stringify(app.calls), '新面板建好后要补写导航参数,否则 view 首帧拿不到 terminalId')
+})
+
+test('Given an auto-opened panel, When the host terminal focuses itself late, Then focus returns to the element before opening', async () => {
+  const focused = []
+  const previous = { isConnected: true, closest: () => null, focus: () => { focused.push('restored'); app.document.activeElement = previous } }
+  const terminalEl = { isConnected: true, closest: (selector) => (selector.includes('.xterm') ? {} : null) }
+  const app = fixture({ tabs: [], params: undefined })
+  app.document.activeElement = previous
+  app.render(props('open'))
+  await app.flush()
+  app.document.activeElement = terminalEl
+  app.document.emit('focusin', { target: terminalEl })
+  assert.deepEqual(focused, ['restored'], '工具结果自动打开面板不得抢走聊天输入焦点')
+  assert.equal(app.document.activeElement, previous)
 })
 
 test('Given the panel of this terminal is already open, When the result renders again, Then the same address is reopened', async () => {
@@ -462,6 +492,32 @@ test('Given the page is hidden, When healing ticks, Then no pump query is issued
   assert.deepEqual(app.queries, [], '后台标签页不得发查询')
 })
 
+test('Given the window lost focus, When healing ticks, Then no takeover or pump query happens', async () => {
+  const clicks = []
+  const app = healingFixture({ roots: [fakeRoot({ clicks })] })
+  app.document.hasFocus = () => false
+  await app.heal()
+  assert.deepEqual(clicks, [], '非前台窗口不得自动接管')
+  assert.deepEqual(app.queries, [], '非前台窗口不得发泵查询')
+})
+
+test('Given this page already has a writable terminal view, When healing ticks, Then DOM takeover is skipped', async () => {
+  const clicks = []
+  const tv = trackableView()
+  const queries = []
+  const app = fixture({
+    tabs: [{ sessionId: 'session-a', kind: 'terminal', tabId: 'tab', contentId: 'content' }],
+    params: { terminalId: 'term-a' },
+    roots: [fakeRoot({ clicks })],
+    fetchImpl: async (url, init) => { queries.push([url, JSON.parse(init?.body ?? '{}')]); return { ok: true, json: async () => ({ ok: true, attached: false }) } },
+    viewImpl: () => tv.view,
+  })
+  app.webTerminals.view('session-a', 'tab', 'content', 'term-a')
+  await app.heal()
+  assert.deepEqual(clicks, [], '已有可写视图时不得再点接管输入互抢控制权')
+  assert.deepEqual(queries, [])
+})
+
 test('Given the terminal has exited and the status bar only offers a new terminal, When healing ticks, Then it must not create one', async () => {
   const clicks = []
   const app = healingFixture({ roots: [fakeRoot({ clicks, buttonLabel: '新建终端' })] })
@@ -518,6 +574,104 @@ test('Given a pump query is still in flight, When the generation is disposed, Th
   release({ ok: true, json: async () => ({ ok: true, attached: false }) })
   await ticking
   assert.deepEqual(clicks, [], '卸载后迟到的泵结果不得再接管输入')
+})
+
+const trackableView = () => {
+  let snapshot = { phase: 'connected', writable: true, info: { state: 'running' }, environment: {} }
+  const subscribers = new Set()
+  const state = {
+    view: {
+      state: {
+        getSnapshot: () => snapshot,
+        subscribe: (fn) => { subscribers.add(fn); return () => subscribers.delete(fn) },
+      },
+      connect() { state.connects += 1 },
+      refresh() {},
+      dispose() {},
+    },
+    connects: 0,
+    set(next) {
+      snapshot = { ...snapshot, ...next }
+      for (const fn of [...subscribers]) fn()
+    },
+  }
+  return state
+}
+
+test('Given a pump displaced a writable view, When the pump detaches, Then the view reattaches and focus returns', async () => {
+  let attached = true
+  const focused = []
+  const previous = { isConnected: true, closest: () => null, focus: () => { focused.push('restored'); app.document.activeElement = previous } }
+  const terminalEl = { isConnected: true, closest: (selector) => (selector.includes('.xterm') ? {} : null) }
+  const tv = trackableView()
+  const app = fixture({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, attached }) }),
+    viewImpl: () => tv.view,
+  })
+  app.webTerminals.view('session-a', 'tab-a', 'content-a', 'term-a')
+  app.document.activeElement = previous
+  tv.set({ writable: false })
+  await settled()
+  await settled()
+  await app.heal()
+  assert.equal(tv.connects, 0, '泵仍附着时不得抢回控制权')
+  attached = false
+  await app.heal()
+  assert.equal(tv.connects, 1, '泵释放后须直接把 UI view 接回,否则只读态停留、几何不重算')
+  app.document.activeElement = terminalEl
+  app.document.emit('focusin', { target: terminalEl })
+  assert.deepEqual(focused, ['restored'], '自动重附着后的迟来 focusin 必须把焦点还给用户原元素')
+  assert.equal(app.document.activeElement, previous)
+})
+
+test('Given the host auto-focuses its terminal textarea, When no user gesture targeted the terminal, Then focus is not moved', async () => {
+  const focused = []
+  class FakeTextArea {}
+  FakeTextArea.prototype.classList = { contains: (name) => name === 'xterm-helper-textarea' }
+  FakeTextArea.prototype.focus = function () { focused.push(this) }
+  const app = fixture({ textAreaClass: FakeTextArea })
+  const textarea = new FakeTextArea()
+  textarea.focus()
+  assert.deepEqual(focused, [], '状态变化后的自动聚焦不得抢走聊天焦点')
+  const terminalEl = { closest: (selector) => (selector.includes('.xterm') ? {} : null) }
+  app.document.emit('pointerdown', { target: terminalEl })
+  textarea.focus()
+  assert.equal(focused.length, 1, '用户点击终端后允许终端获得焦点')
+  app.dispose()
+  focused.length = 0
+  textarea.focus()
+  assert.equal(focused.length, 1, '卸载后恢复宿主原始 focus 行为')
+})
+
+test('Given another window took the view while the pump is detached, When healing ticks, Then the view is not reclaimed', async () => {
+  const tv = trackableView()
+  const app = fixture({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, attached: false }) }),
+    viewImpl: () => tv.view,
+  })
+  app.webTerminals.view('session-a', 'tab-a', 'content-a', 'term-a')
+  tv.set({ writable: false })
+  await settled()
+  await settled()
+  await app.heal()
+  assert.equal(tv.connects, 0, '不是插件泵抢走的控制权,不得抢回')
+})
+
+test('Given the generation is disposed while displaced, When healing would reclaim, Then the stale view is left alone', async () => {
+  let attached = true
+  const tv = trackableView()
+  const app = fixture({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, attached }) }),
+    viewImpl: () => tv.view,
+  })
+  app.webTerminals.view('session-a', 'tab-a', 'content-a', 'term-a')
+  tv.set({ writable: false })
+  await settled()
+  await settled()
+  app.dispose()
+  attached = false
+  await app.heal()
+  assert.equal(tv.connects, 0, '卸载后不得再对旧 view 调用 connect')
 })
 
 test('Given the panel first frame runs before navigation lands, When the terminal view mounts, Then the layout contentId fills the gap', () => {

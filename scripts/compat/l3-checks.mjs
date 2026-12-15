@@ -2058,14 +2058,25 @@ const panelScan = (cfg) => `(() => {
   return { panel: cfg.panelSel ? !!document.querySelector(cfg.panelSel) : null, counts, textHits, failBanner: body.includes('Failed to load plugins'), textLen: body.length, sample: body.slice(0, 240) };
 })()`
 
-// 激活面:/dsh-market/installed 取本包 state 与 diagnostics findings
-const activationEval = (pkg) => `(async () => {
-  const res = await fetch('/dsh-market/installed');
-  const data = await res.json();
-  const activation = data.activation ?? {};
-  const findings = data.diagnostics?.findings ?? [];
-  const mine = Object.entries(activation).filter(([name]) => name.includes(${JSON.stringify(pkg)})).map(([name, v]) => [name, v?.state ?? null]);
-  return { status: res.status, mine, findingsCount: findings.length, findingsSample: findings.slice(0, 2) };
+// 激活面采集:页面内只读宿主 Loader 清单(pluginInventory/list 的 /api 共享通道,
+// 与 activation-source.mjs 的 plugin-inventory 源同面同信封),回传原始 entries,
+// 判定(live 投影/findings 可得性/源降级)在 Node 侧用同一 readActivation 口径完成;
+// /dsh-market/installed 面不在此读——0.3 宿主拒装 dshmarket 后恒 404。
+const activationEval = `(() => {
+  const rpcId = 'l3-activation-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+  const body = { type: 'client-request', rpcId, method: 'pluginInventory/list', path: '/api/pluginInventory/list', payload: { args: {} } };
+  return fetch('/api/pluginInventory/list', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    .then(async (res) => {
+      const text = await res.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { parsed = null; }
+      return {
+        raw: 'inventory',
+        status: res.status,
+        entries: Array.isArray(parsed?.result?.value?.entries) ? parsed.result.value.entries : null,
+      };
+    })
+    .catch((error) => ({ raw: 'inventory', status: 0, entries: null, error: String(error) }));
 })()`
 
 export function buildSteps(pkg, { workDir }) {
@@ -2076,7 +2087,7 @@ export function buildSteps(pkg, { workDir }) {
   return [
     { name: 'open-entry', eval: openEntry(cfg.open ?? null) },
     { name: 'panel-scan', eval: panelScan(scanCfg) },
-    { name: 'activation', eval: activationEval(pkg) },
+    { name: 'activation', eval: activationEval },
     ...(cfg.apis ?? []).map((api) => ({
       name: `api-${api.name}`,
       http: {

@@ -682,6 +682,17 @@ function preflightSummaryLine(preflight, safeMode = false) {
 }
 // LOGIC-END preflightSummaryLine
 
+// LOGIC-BEGIN orderPreflightChecks
+// 阻断置顶,其次注意,通过置底;同级保持后端顺序
+function orderPreflightChecks(checks) {
+  const rank = (status) => status === 'block' ? 0 : status === 'warn' ? 1 : 2
+  return checks
+    .map((check, index) => ({ check, index }))
+    .sort((a, b) => rank(a.check.status) - rank(b.check.status) || a.index - b.index)
+    .map(({ check }) => check)
+}
+// LOGIC-END orderPreflightChecks
+
 // 版本区:当前版本、通道切换、通道最新版、结论、检查时间与错误、刷新与升级。
 function VersionCard(props) {
   const status = props.status
@@ -1148,7 +1159,7 @@ function UpgradeDialog(props) {
         : null,
       preflight !== null && Array.isArray(preflight.checks)
         ? h('div', { className: 'dm-checks' },
-            preflight.checks.map((check) => h('div', { className: 'dm-check', key: check.id },
+            orderPreflightChecks(preflight.checks).map((check) => h('div', { className: 'dm-check', key: check.id },
               h('span', { className: 'dm-check__status dm-check__status--' + check.status }, check.status === 'pass' ? '通过' : check.status === 'warn' ? '注意' : '阻断'),
               h('div', { className: 'dm-check__body' },
                 h('div', null, check.label),

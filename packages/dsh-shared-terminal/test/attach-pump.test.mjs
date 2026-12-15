@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-const RELEASE_IDLE_MS = 10 * 1000
+const RELEASE_IDLE_MS = 2 * 1000
 const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // 0.2.1 attachment mock:refuseAttempts 内的附着对每帧回 read-only 拒绝并结束流(模拟被抢)

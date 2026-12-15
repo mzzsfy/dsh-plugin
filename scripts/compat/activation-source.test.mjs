@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { readActivation, ACTIVATION_SOURCES, ACTIVATION_SOURCE_TABLE, FINDINGS_UNAVAILABLE } from './activation-source.mjs'
+import { readActivation, readL3Activation, ACTIVATION_SOURCES, ACTIVATION_SOURCE_TABLE, FINDINGS_UNAVAILABLE } from './activation-source.mjs'
 import { judgeActivationSnapshot } from './compat-judges.mjs'
 
 const BUNDLES = ['@mzzsfy/dsh-alpha', '@mzzsfy/dsh-beta']
@@ -317,6 +317,59 @@ test('未知源名记为 unknown-source,不中断后续源', async () => {
     const result = await readActivation({ base, cookie: 'session=good', bundleNames: BUNDLES, workDir: dir, pollMs: 0, maxAttempts: 1, sources: ['nope', 'plugin-inventory'] })
     assert.equal(result.source, 'plugin-inventory')
     assert.deepEqual(result.attempts.map((a) => [a.source, a.ok, a.reason]), [['nope', false, 'unknown-source'], ['plugin-inventory', true, undefined]])
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// L3 单包观测:与 run.mjs 走同一 readActivation 面,期望集只含被测包
+test('L3 源可用:dsh-market 命中时单包 live 且 findings 真值', async () => {
+  const { dir } = workDir()
+  const { server, base } = await routes({
+    '/dsh-market/installed': { body: dshMarketBody(ALL_LIVE_MARKET) },
+  })
+  try {
+    const result = await readL3Activation({ base, cookie: 'session=good', pkg: '@mzzsfy/dsh-alpha', workDir: dir })
+    assert.equal(result.source, 'dsh-market')
+    assert.equal(result.liveAll, true)
+    assert.equal(result.findingsAvailable, true)
+    assert.equal(result.findingsCount, 0)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('L3 降级:dsh-market 缺席走宿主清单,findingsAvailable=false 且 attempts 留痕', async () => {
+  const { dir } = workDir()
+  const { server, base } = await routes({
+    '/dsh-market/installed': { status: 404, body: '' },
+    '/api/pluginInventory/list': { body: inventoryBody([entry('@mzzsfy/dsh-alpha')]) },
+  })
+  try {
+    const result = await readL3Activation({ base, cookie: 'session=good', pkg: '@mzzsfy/dsh-alpha', workDir: dir })
+    assert.equal(result.source, 'plugin-inventory')
+    assert.equal(result.liveAll, true)
+    assert.equal(result.findingsAvailable, false)
+    assert.equal(result.findingsCount, FINDINGS_UNAVAILABLE)
+    assert.deepEqual(result.attempts.map((a) => [a.source, a.ok]), [['dsh-market', false], ['plugin-inventory', true]])
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('L3 全源失败:source=null 且 liveAll=false,不抛错不静默通过', async () => {
+  const { dir } = workDir()
+  const { server, base } = await routes({})
+  try {
+    const result = await readL3Activation({ base, cookie: 'session=good', pkg: '@mzzsfy/dsh-alpha', workDir: dir })
+    assert.equal(result.source, null)
+    assert.equal(result.liveAll, false)
+    assert.equal(result.findingsAvailable, false)
+    assert.equal(result.findingsCount, FINDINGS_UNAVAILABLE)
+    assert.equal(result.attempts.length, ACTIVATION_SOURCES.length)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     rmSync(dir, { recursive: true, force: true })

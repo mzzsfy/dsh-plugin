@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-auto-trust-all",
   "description": "动态信任所有实际到达的 Host:包装 webServer 路由把 Host 头实时注册进 connection 信任数组(webRuntime 在场时镜像),泛域名入口免改启动命令;不干预监听绑定(由部署层 --host 或宿主缺省决定);认证层(原生 cookie 与 startup-auth 会话)原样保留;推荐与 dsh-web-startup-auth 搭配使用,便于远程开发与反向代理",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -24,7 +24,8 @@
         "0.2.1-alpha.2": "compatible",
         "0.2.1-rc.5": "compatible",
         "0.2.2-rc.1": "compatible",
-        "0.2.2-rc.3": "compatible"
+        "0.2.2-rc.3": "compatible",
+        "0.3.0-rc.2": "compatible"
       }
     },
     "hostMin": "0.2.0-rc.2"

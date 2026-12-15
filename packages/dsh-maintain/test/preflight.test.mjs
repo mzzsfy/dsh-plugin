@@ -108,10 +108,19 @@ test('checkDiskSpace:空间充足时 pass 并展示可读大小', () => {
   assert.match(result.detail, /KB|MB|GB/)
 })
 
-test('checkNodeEngine:>= 范围满足时 pass,不满足时 block,无法解析时 warn', () => {
+test('checkNodeEngine:支持完整 semver 范围表达式,含 ^、|| 组合与预发布语义', () => {
   assert.equal(checkNodeEngine({ currentVersion: '24.14.1', range: '>=24.9.0' }).status, CHECK_PASS)
   assert.equal(checkNodeEngine({ currentVersion: '22.0.0', range: '>=24.9.0' }).status, CHECK_BLOCK)
-  assert.equal(checkNodeEngine({ currentVersion: '24.14.1', range: '^24.0.0' }).status, CHECK_WARN)
+  assert.equal(checkNodeEngine({ currentVersion: '24.14.1', range: '^24.0.0' }).status, CHECK_PASS)
+  assert.equal(checkNodeEngine({ currentVersion: '24.14.1', range: '^24.22.3 || >=26.13.1' }).status, CHECK_BLOCK)
+  assert.equal(checkNodeEngine({ currentVersion: '26.13.1', range: '^24.22.3 || >=26.13.1' }).status, CHECK_PASS)
+  assert.equal(checkNodeEngine({ currentVersion: '24.10.0-rc.1', range: '>=24.9.0' }).status, CHECK_PASS)
+})
+
+test('checkNodeEngine:无法解析的范围表达式降级为 warn 并列明原文', () => {
+  const result = checkNodeEngine({ currentVersion: '24.14.1', range: 'not a range' })
+  assert.equal(result.status, CHECK_WARN)
+  assert.match(result.detail, /not a range/)
 })
 
 test('checkStateStatus:indeterminate block,awaiting-restart warn,其余 pass', () => {

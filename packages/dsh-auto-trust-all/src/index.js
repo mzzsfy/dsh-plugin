@@ -96,6 +96,7 @@ export function apply(ctx, config) {
   let activated = false
   let registerWarned = false
   let noticeTimer = null
+  let offRequest = null
 
   // 本代身份:归属表按它区分代际,接管时撤销他代条目,卸载时只撤仍属本代的条目
   const token = {}
@@ -313,6 +314,22 @@ export function apply(ctx, config) {
     }
     activated = true
 
+    // dsh 0.3 在路由分发前按 auth 策略裁决,Host/Origin 闸门发生在 handler 与
+    // resource 之前,路由包装器来不及登记;直接挂在分发前的 webserver/request
+    // waterfall 上,任意入口的 Host 在准入前进入信任数组。
+    offRequest = ctx.on('webserver/request', (request, response, next) => {
+      try {
+        latestActiveGeneration(webServer)?.registerHost(request)
+        registerWarned = false
+      } catch (error) {
+        if (!registerWarned) {
+          registerWarned = true
+          console.warn('auto-trust-all: 注册调用失败,恢复前不再提示: ' + (error instanceof Error ? error.message : String(error)))
+        }
+      }
+      return next()
+    })
+
     // 激活即记官方清单:两类数组里不属于任何代的现存条目由宿主自己维护,后续
     // 即便被宿主短暂移出而由本插件动态补位,宿主重建数组恢复同名时也不得当成
     // 动态残留撤销。仍在归属表或本插件写入台账里的条目不算官方——换代时数组
@@ -435,6 +452,8 @@ export function apply(ctx, config) {
   return () => {
     activated = true
     clearTimeout(noticeTimer)
+    offRequest?.()
+    offRequest = null
     generationsOf(webServer).delete(token)
     for (const hostname of owned.keys()) {
       if (ownership.get(hostname) !== token) continue
