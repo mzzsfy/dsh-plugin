@@ -88,6 +88,32 @@ test('resolveProbeCall:effort=off 时把模型的 off 映射改成 none,真正�
   assert.equal(model.thinkingLevelMap.off, null, '原模型不被改动')
 })
 
+test('resolveProbeCall:effort=low 强制覆盖模型映射,不依赖目录声明', async () => {
+  const calls = []
+  // 模型目录声明不支持 low(thinkingLevelMap.low=null),且非思考模型
+  const model = { id: 'm1', provider: 'p', reasoning: false, thinkingLevelMap: { low: null, high: 'high' } }
+  const models = { getModel: (p, id) => (p === 'p' && id === 'm1' ? model : undefined) }
+  const adapter = {
+    current: () => ({ profiles: new Map(), models }),
+    streamWithSnapshot: (options, snapshot) => {
+      const resolved = snapshot.models.getModel(options.provider, options.model)
+      calls.push({ via: 'streamWithSnapshot', low: resolved.thinkingLevelMap.low, reasoning: resolved.reasoning })
+      return 'low-stream'
+    },
+  }
+  const llm = {
+    adapters: new Map([['p', { provider: { id: 'p' }, adapter }]]),
+    directory: new Map(),
+  }
+  const stream = await resolveProbeCall(llm, 'p', 'm1').streamSimple({
+    provider: 'p', model: 'm1', reasoningEffort: 'low',
+  })
+  assert.equal(stream, 'low-stream')
+  assert.equal(calls[0].low, 'low')
+  assert.equal(calls[0].reasoning, true)
+  assert.equal(model.thinkingLevelMap.low, null, '原模型不被改动')
+})
+
 test('resolveProbeCall:无宿主 prepareCall 回退 adapter.prepareCall', async () => {
   const { llm, calls } = makeLlm({ prepareCall: undefined })
   const stream = await resolveProbeCall(llm, 'echo-openai', 'm1').streamSimple({ provider: 'echo-openai', model: 'm1' })

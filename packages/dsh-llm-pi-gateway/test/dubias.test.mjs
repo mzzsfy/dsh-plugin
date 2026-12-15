@@ -8,6 +8,7 @@ import {
   IDENTIFY_TOP,
   IDENTIFY_MAX_TOKENS,
   IDENTIFY_REASONING_EFFORT,
+  errorMessageOf,
   setDetectorForTest,
 } from '../src/dubias.mjs'
 
@@ -89,6 +90,62 @@ test('识别请求带推理关闭与受控输出预算', async () => {
   assert.equal(seen[0].temperature, 0)
   assert.equal(seen[0].maxTokens, IDENTIFY_MAX_TOKENS)
   assert.equal(seen[0].reasoningEffort, IDENTIFY_REASONING_EFFORT)
+})
+
+test('识别请求的思考等级可按请求覆盖,缺省仍为关闭', async () => {
+  const seen = []
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async (options) => {
+      seen.push(options)
+      return (async function* () { yield { type: 'text_delta', delta: '1' } })()
+    },
+  }
+  await identifyModel({ provider: 'newapi', model: 'auto', reasoningEffort: 'low' }, route)
+  assert.equal(seen.length, IDENTIFY_CHALLENGES)
+  assert.equal(seen[0].reasoningEffort, 'low')
+})
+
+test('上游错误事件的消息作为失败原因回显', async () => {
+  const notes = []
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const upstream = 'gpt-6.2-sol does not support reasoning effort "none"; use low, medium, high, xhigh or max'
+  const route = {
+    streamSimple: async () => (async function* () {
+      yield { type: 'error', reason: 'error', error: { errorMessage: upstream } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'zjy', model: 'gpt-6.2-sol' }, route, {
+    onSample: (index, note) => notes.push({ index, ...note }),
+  })
+  assert.match(notes[0].reason, /reasoning effort "none"/)
+  assert.equal(outcome.error, upstream)
+})
+
+test('宿主 finish 事件里的失败消息也回显', async () => {
+  const notes = []
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const upstream = 'gpt-6.2-sol does not support reasoning effort "none"'
+  const route = {
+    streamSimple: async () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: upstream, code: 'PI_AI_ERROR' } } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'zjy', model: 'gpt-6.2-sol' }, route, {
+    onSample: (index, note) => notes.push({ index, ...note }),
+  })
+  assert.match(notes[0].reason, /does not support reasoning effort/)
+  assert.equal(outcome.error, upstream)
+})
+
+test('上游错误消息从 JSON 响应体里取 message', () => {
+  const raw = '400: {"message":"gpt-6.2-sol does not support reasoning effort \\"none\\"","type":"invalid_request_error"}'
+  assert.equal(errorMessageOf(raw), 'gpt-6.2-sol does not support reasoning effort "none"')
+  assert.equal(errorMessageOf('普通错误'), '普通错误')
+  assert.equal(errorMessageOf('400: {"type":"invalid_request_error"}'), '400: {"type":"invalid_request_error"}')
 })
 
 test('回答不含整数时返回 unscorable 并说明原因', async () => {

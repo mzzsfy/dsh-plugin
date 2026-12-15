@@ -225,6 +225,27 @@ test('识别路由:stream 为真时按 SSE 推出挑战、片段与评分', asyn
   assert.match(result, /glm-5\.3-flash/)
 })
 
+test('识别路由:分析请求体里的思考等级并透传给 identify', async () => {
+  const server = makeServer()
+  const seen = []
+  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  registerFingerprintRoutes(ctx, makeDeps({
+    identify: async (req) => {
+      seen.push(req.reasoningEffort)
+      return { decision: 'scored', predictionName: 'glm-5.3-flash', top: [] }
+    },
+  }))
+  const res = makeRes()
+  await server.handler(IDENTIFY_PATH)(makeReq({
+    method: 'POST',
+    url: IDENTIFY_PATH,
+    headers: { 'content-type': 'application/json' },
+    body: { provider: 'echo-openai', model: 'm1', reasoningEffort: 'low' },
+  }), res)
+  assert.equal(res.status, 200)
+  assert.deepEqual(seen, ['low'])
+})
+
 test('识别路由:缺少 provider/model 时 400,未注入 identify 时 501', async () => {
   const server = makeServer()
   const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })

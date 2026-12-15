@@ -104,7 +104,8 @@ export async function identifyModel(req, route, hooks = {}) {
     })),
   }
   if (usable.length === 0) {
-    return { ...fields, decision: 'unscorable', error: '模型没有按挑战格式返回整数序列' }
+    const upstreamError = samples.find((sample) => sample.errorMessage)?.errorMessage
+    return { ...fields, decision: 'unscorable', error: upstreamError || '模型没有按挑战格式返回整数序列' }
   }
   const analysis = loaded.analyze(usable)
   return {
@@ -137,14 +138,16 @@ function emptyReason(sample) {
   if (sample.stopReason === 'aborted' || sample.stopReason === 'abort') {
     return '生成被中断'
   }
-  if (sample.stopReason === 'error') return '上游返回错误'
+  if (sample.stopReason === 'error') {
+    return sample.errorMessage ? `上游返回错误：${sample.errorMessage}` : '上游返回错误'
+  }
   return '模型没有返回整数序列'
 }
 
 /** 发一次挑战并解析数字。 */
 async function askOnce(req, route, challenge, sdk, index, hooks) {
-  const { text, stopReason, reasoningChars } = await ask(req, route, challenge.prompt, index, hooks)
-  return { text, stopReason, reasoningChars, numbers: sdk.parseNumbers(text) }
+  const { text, stopReason, reasoningChars, errorMessage } = await ask(req, route, challenge.prompt, index, hooks)
+  return { text, stopReason, reasoningChars, errorMessage, numbers: sdk.parseNumbers(text) }
 }
 
 /** 经宿主 route 发一条挑战提示,返回拼接后的回答文本与结束原因。 */
@@ -156,7 +159,7 @@ async function ask(req, route, prompt, index, hooks) {
     sessionId: `llm-fp-identify-${Date.now().toString(36)}-${index}`,
     maxTokens: IDENTIFY_MAX_TOKENS,
     temperature: IDENTIFY_TEMPERATURE,
-    reasoningEffort: IDENTIFY_REASONING_EFFORT,
+    reasoningEffort: req.reasoningEffort ?? IDENTIFY_REASONING_EFFORT,
   }
   hooks.onRequest?.(index, {
     provider: options.provider,
@@ -173,6 +176,7 @@ async function ask(req, route, prompt, index, hooks) {
   let text = ''
   let stopReason = ''
   let reasoningChars = 0
+  let errorMessage = ''
   for await (const event of stream) {
     const delta = textOf(event)
     if (delta.length > 0) {
@@ -185,9 +189,40 @@ async function ask(req, route, prompt, index, hooks) {
       hooks.onReasoning?.(index, thought)
     }
     if (event?.type === 'done' && typeof event.message?.stopReason === 'string') stopReason = event.message.stopReason
-    if (event?.type === 'finish' && typeof event.reason?.kind === 'string') stopReason = event.reason.kind
+    if (event?.type === 'finish') {
+      if (typeof event.reason?.kind === 'string') stopReason = event.reason.kind
+      const failure = event.reason?.failure?.message
+      if (typeof failure === 'string' && failure.length > 0) errorMessage = errorMessageOf(failure)
+    }
+    if (event?.type === 'error') {
+      stopReason = 'error'
+      errorMessage = errorTextOf(event.error)
+    }
   }
-  return { text, stopReason, reasoningChars }
+  return { text, stopReason, reasoningChars, errorMessage }
+}
+
+/** 上游错误常把响应体塞进消息(如 `400: {"message":...}`);有 message 字段就只取它。 */
+export function errorMessageOf(text) {
+  if (typeof text !== 'string') return ''
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start === -1 || end <= start) return text
+  try {
+    const body = JSON.parse(text.slice(start, end + 1))
+    if (typeof body?.message === 'string' && body.message.length > 0) return body.message
+  } catch {
+    // 不是 JSON 就原样返回
+  }
+  return text
+}
+
+/** 从错误事件里取可读消息,界面直接展示给用户。 */
+function errorTextOf(error) {
+  if (typeof error === 'string') return errorMessageOf(error)
+  if (typeof error?.errorMessage === 'string') return errorMessageOf(error.errorMessage)
+  if (typeof error?.message === 'string') return errorMessageOf(error.message)
+  return ''
 }
 
 /** 从协议事件里取流式文本片段(兼容 pi-ai 与 dsh-llm 两套事件)。 */

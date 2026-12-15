@@ -26,12 +26,12 @@ export function resolveProbeCall(llm, provider, model) {
     model,
     api: modelInfoOf(llm, provider, model)?.api,
     streamSimple: async (options) => {
-      // 关闭思考:宿主把 effort='off' 翻译成「不传 reasoning 字段」,上游对不传的请求
-      // 默认开启思考;要真正关掉得显式发 reasoning_effort=none,而那只能由 pi-ai 从
-      // 模型的 thinkingLevelMap.off 得到。这里给模型一份 off='none' 的克隆。
-      if (options?.reasoningEffort === 'off') {
-        const offStream = await streamWithOffDisabled(adapter, options, provider, model)
-        if (offStream !== null) return offStream
+      // 识别请求的思考等级强制覆盖:不看模型目录声明是否支持,直接给模型一份
+      // thinkingLevelMap 克隆——off 映射到 none(宿主对 off 会不传字段,上游默认思考),
+      // 其他等级按原值下发。
+      if (options?.reasoningEffort !== undefined) {
+        const forcedStream = await streamWithForcedEffort(adapter, options, provider, model)
+        if (forcedStream !== null) return forcedStream
       }
       if (typeof llm.prepareCall === 'function') {
         // 宿主 prepareCall 的 stream(options) 要求 options 与解析后的 config 严格相等;
@@ -55,17 +55,27 @@ export function resolveProbeCall(llm, provider, model) {
   }
 }
 
+// 强制下发时 off 的线上值:宿主对 off 不传字段,只有 none 才真正关掉思考。
+const FORCED_WIRE_EFFORT = { off: 'none' }
+
 /**
- * 用「off 映射到 none」的模型克隆走 adapter 的 streamWithSnapshot;拿不到内部入口时返回 null,
+ * 用「思考等级映射到 wire 值」的模型克隆走 adapter 的 streamWithSnapshot;拿不到内部入口时返回 null,
  * 由调用方回退到宿主 prepareCall。
  */
-async function streamWithOffDisabled(adapter, options, provider, model) {
+async function streamWithForcedEffort(adapter, options, provider, model) {
   if (typeof adapter.current !== 'function' || typeof adapter.streamWithSnapshot !== 'function') return null
   const snapshot = adapter.current()
   if (snapshot?.models?.getModel === undefined) return null
   const original = snapshot.models.getModel(provider, model)
   if (original === undefined || original === null) return null
-  const cloned = { ...original, thinkingLevelMap: { ...original.thinkingLevelMap, off: 'none' } }
+  const effort = options.reasoningEffort
+  const wire = FORCED_WIRE_EFFORT[effort] ?? effort
+  // 强制覆盖:即使模型目录声明不支持该等级(映射为 null)或非思考模型,也按请求下发
+  const cloned = {
+    ...original,
+    reasoning: true,
+    thinkingLevelMap: { ...original.thinkingLevelMap, [effort]: wire },
+  }
   const proxied = new Proxy(snapshot.models, {
     get(target, key) {
       if (key === 'getModel') return (p, id) => (p === provider && id === model ? cloned : target.getModel(p, id))

@@ -1,6 +1,8 @@
 // 模型指纹检测路由:被动快照 + 显式 POST 触发的识别(会真实调用上游并计费)。
 // 路由复用宿主连接闸门,不新增认证层;写请求走宿主闸门 + 同源 + JSON 三重闸门。
 
+import { errorMessageOf } from './dubias.mjs'
+
 const ROUTE_PREFIX = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_ROUTE = `${ROUTE_PREFIX}/identify`
 const REFRESH_ROUTE = `${ROUTE_PREFIX}/refresh`
@@ -58,7 +60,7 @@ async function streamIdentify(res, resolved, identify) {
       send('result', {
         key: entry.key,
         ...entry.item,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessageOf(error instanceof Error ? error.message : String(error)),
       })
     }
   }))
@@ -159,7 +161,9 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         }
         const resolved = targets.map((item) => {
           const target = resolveCall(item.provider, item.model)
-          return target === null ? null : { key: `${item.provider}/${item.model}`, item, target }
+          return target === null
+            ? null
+            : { key: `${item.provider}/${item.model}`, item: { ...item, reasoningEffort: body.reasoningEffort }, target }
         })
         const unavailable = resolved.filter((entry) => entry === null).length > 0
           ? targets.filter((_, index) => resolved[index] === null)
@@ -177,13 +181,13 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           try {
             results.push({ ...entry.item, ...(await identify(entry.item, entry.target)) })
           } catch (error) {
-            results.push({ ...entry.item, error: error instanceof Error ? error.message : String(error) })
+            results.push({ ...entry.item, error: errorMessageOf(error instanceof Error ? error.message : String(error)) })
           }
         }
         sendJson(res, 200, { results })
         return
       } catch (error) {
-        sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) })
+        sendJson(res, 502, { error: errorMessageOf(error instanceof Error ? error.message : String(error)) })
         return
       }
     }
@@ -197,7 +201,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         sendJson(res, 200, outcome)
         return
       } catch (error) {
-        sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) })
+        sendJson(res, 502, { error: errorMessageOf(error instanceof Error ? error.message : String(error)) })
         return
       }
     }

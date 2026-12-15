@@ -95,6 +95,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         },
         modelChip: { display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 8, fontSize: 12 },
         select: { width: 14, height: 14, margin: 0, cursor: 'pointer' },
+        selectControl: {
+          height: 28, padding: '0 6px', borderRadius: RADIUS_SM, border: `0.5px solid ${BORDER}`,
+          background: 'transparent', color: TEXT, font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: 'pointer',
+        },
       }
 
       async function requestJson(url, options) {
@@ -216,6 +220,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         not_model: '不像语言模型回答',
       }
 
+      // 思考等级:off 在插件层发 reasoning_effort=none(真正关闭思考),low 供不支持 none 的模型使用
+      const REASONING_EFFORT_OPTIONS = [
+        { value: 'off', label: 'off' },
+        { value: 'low', label: 'low' },
+      ]
+
       // 单个挑战框:提示词与实时输出,可展开收起;输出框跟随滚动
       function ChallengeBox({ slot, hasResult }) {
         const h = React.createElement
@@ -280,14 +290,18 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const samples = result?.samples ?? []
         const valid = samples.filter((sample) => (sample.numbers ?? 0) > 0).length
         const noConfidence = result !== undefined && result !== null && result.decision !== 'scored'
+        const failure = run.error ?? result?.error
         return h('section', { style: { ...UI.resultCard, marginTop: 12 }, 'aria-label': '模型识别结果' },
           h('div', { style: UI.resultHead },
             h('span', { style: UI.resultTitle }, run.key),
             result?.decision
               ? h('span', { style: UI.badge(result.decision === 'scored' ? OK : WARN) },
                 DECISION_LABELS[result.decision] ?? result.decision)
-              : null,
-            run.error ? h('span', { style: UI.badge(WARN) }, run.error) : null),
+              : null),
+          failure
+            ? h('p', { style: { ...UI.notice, margin: '0 0 8px', color: WARN, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
+              `失败原因：${failure}`)
+            : null,
           result
             ? h('p', { style: UI.verdict },
               result.predictionName ? `最像：${result.predictionName}` : '参考库没有给出排名')
@@ -321,7 +335,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             : null)
       }
 
-      function FingerprintBody({ state, providerId, onIdentify, onToggle, onToggleAll, onRefresh, onUpdateLibrary }) {
+      function FingerprintBody({ state, providerId, onIdentify, onToggle, onToggleAll, onRefresh, onUpdateLibrary, onReasoningEffortChange }) {
         const h = React.createElement
         const sub = (extra, children) => h('p', { style: { ...UI.sub, ...(extra ?? {}) } }, children)
         if (state.error) {
@@ -348,10 +362,19 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             h(Button, {
               style: UI.btnSmall,
               disabled: state.busy || selected.size === 0,
-              onClick: () => onIdentify(selected),
+              onClick: () => onIdentify(selected, state.reasoningEffort),
             }, state.busy ? '识别中…' : `识别所选（${selected.size}）`),
             h('span', { style: { ...UI.sub, margin: 0 } }, `共 ${models.length} 个模型`),
             h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 } },
+              h('span', { style: { ...UI.sub, margin: 0 } }, '思考等级'),
+              h('select', {
+                style: UI.selectControl,
+                value: state.reasoningEffort,
+                disabled: state.busy,
+                'aria-label': '思考等级',
+                onChange: (event) => onReasoningEffortChange?.(event.target.value),
+              },
+              REASONING_EFFORT_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label))),
               h('span', { style: { ...UI.sub, margin: 0 } }, `库版本:${state.builtAt ?? '未知'}`),
               h(Button, { style: UI.btnSmall, onClick: () => void onUpdateLibrary?.(), disabled: state.busy }, '更新'))),
           models.length === 0
@@ -390,7 +413,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                   h(Button, {
                     style: UI.btnSmall,
                     disabled: state.busy,
-                    onClick: () => onIdentify(new Set([rowKey(entry)])),
+                    onClick: () => onIdentify(new Set([rowKey(entry)]), state.reasoningEffort),
                   }, '识别')))))),
           runs.map((run) => h(IdentifyRun, { key: run.key, run })))
       }
@@ -407,7 +430,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           key: run.key,
           failed,
           verdict: failed
-            ? (run?.error ? `失败：${run.error}` : '失败')
+            ? ((run?.error ?? result?.error) ? `失败：${run?.error ?? result?.error}` : '失败')
             : `${result.predictionName}${pct}`,
           at: run?.finishedAt ?? run?.startedAt ?? null,
         }
@@ -477,7 +500,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       function FingerprintModal({ provider, onClose }) {
         const h = React.createElement
         const [state, setState] = React.useState({
-          busy: false, providers: [], builtAt: null, updating: false,
+          busy: false, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
           runs: [], history: historyByProvider.get(provider.provider) ?? {},
           selected: new Set(), error: null, notice: null,
         })
@@ -490,7 +513,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           }
         }, [])
         React.useEffect(() => { void load() }, [load])
-        const identify = React.useCallback(async (keys) => {
+        const identify = React.useCallback(async (keys, reasoningEffort) => {
           const targets = [...keys].map((key) => {
             const [provider, model] = key.split('/')
             return { provider, model }
@@ -511,7 +534,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             const response = await fetch(IDENTIFY_PATH, {
               method: 'POST',
               headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-              body: JSON.stringify({ targets, stream: true }),
+              body: JSON.stringify({ targets, stream: true, reasoningEffort }),
             })
             if (!response.ok || response.body === null) {
               throw new Error(`HTTP ${response.status}`)
@@ -575,6 +598,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             return { ...prev, selected: next }
           })
         }, [])
+        const setReasoningEffort = React.useCallback((value) => {
+          setState((prev) => ({ ...prev, reasoningEffort: value }))
+        }, [])
         return h('div', { style: UI.modal, role: 'dialog', 'aria-modal': 'true', onClick: onClose },
           h('div', { style: UI.card, onClick: (event) => event.stopPropagation() },
             h('div', { style: UI.head },
@@ -588,6 +614,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               onToggleAll: toggleAll,
               onRefresh: () => void load(),
               onUpdateLibrary: updateLibrary,
+              onReasoningEffortChange: setReasoningEffort,
             })),
           state.updating ? h('div', { style: UI.overlay, role: 'status' }, '正在更新参考库…') : null)
       }
