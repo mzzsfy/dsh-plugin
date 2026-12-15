@@ -7,12 +7,13 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
 
 async function loadClient() {
   let plugin
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return plugin
 }

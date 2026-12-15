@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 // 悬浮窗拆分后的各块:
 //   Given 自选横跨多个标签且含置顶
@@ -17,7 +18,7 @@ async function load() {
   let plugin
   const store = new Map()
   const localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)) }
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, localStorage, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return { ...plugin.__testing, __store: store }
 }
@@ -143,7 +144,7 @@ test('选择器空态也给出口, 不必回菜单退出', async () => {
 
 test('二级菜单与底栏各自接父层回调', async () => {
   const { FloatMenu, FloatFoot } = await load()
-  const step = () => {}, bell = () => {}, live = () => {}, detail = () => {}
+  const step = () => {}, bell = () => {}, jump = () => {}, live = () => {}, detail = () => {}
   const pick = () => {}, close = () => {}
   // 二级菜单只放低频动作: 缩小留在标题条一键可达, 不能被收进来
   const menu = FloatMenu({ picker: false, picked: order, onPicker: pick, onClose: close })
@@ -154,15 +155,17 @@ test('二级菜单与底栏各自接父层回调', async () => {
   // 收起菜单与归还焦点由标题条的 dismiss 负责, 菜单本身只是按钮: 展开态与 Esc/点外面由浏览器用例守
   const done = FloatMenu({ picker: true, picked: order, onPicker: () => {}, onClose: () => {} })
   assert.equal(done.props.children.filter(child => child.props?.role === 'menuitem')[0].props.children[1], '完成选择', '选择器开着时首项改成完成')
-  const foot = FloatFoot({ mode: 'kline', securityId: order[1], picked: order, current: items[order[1]], stamp: Date.now(), stale: false, alertOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onLive: live, onDetail: detail, onStep: step })
-  const [nav, bellButton, liveButton, detailButton] = foot.props.children
+  const foot = FloatFoot({ mode: 'kline', securityId: order[1], picked: order, current: items[order[1]], stamp: Date.now(), stale: false, alertOn: false, jumpOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onJump: jump, onLive: live, onDetail: detail, onStep: step })
+  const [nav, bellButton, jumpButton, liveButton, detailButton] = foot.props.children
   assert.equal(bellButton.props.onClick, bell)
+  assert.equal(jumpButton.props.onClick, jump, '暴涨暴跌开关接父层回调')
+  assert.match(jumpButton.props['aria-label'], /暴涨暴跌通知/, '开关自带可读名称')
   assert.equal(liveButton.props.onClick, live, '播放/暂停按钮接的是父层回调')
   assert.equal(detailButton.props.onClick, detail)
   assert.equal(nav.props.children[0].props['aria-label'], '上一只', '翻页贴着序号的左端')
   assert.match(nav.props.children[1].props.className, /ssb-float-stamp/, '中间是序号与时刻')
   assert.equal(nav.props.children[2].props['aria-label'], '下一只')
-  const listFoot = FloatFoot({ mode: 'list', securityId: order[1], picked: order, current: items[order[1]], stamp: null, stale: false, alertOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onLive: live, onDetail: detail, onStep: step })
+  const listFoot = FloatFoot({ mode: 'list', securityId: order[1], picked: order, current: items[order[1]], stamp: null, stale: false, alertOn: false, jumpOn: false, error: '', liveOn: true, refresh: 15, onBell: bell, onJump: jump, onLive: live, onDetail: detail, onStep: step })
   const listNav = listFoot.props.children[0].props.children.filter(Boolean)
   assert.equal(listNav.length, 1, '列表模式没有翻页')
   assert.match(listNav[0].props.className, /ssb-float-stamp/)

@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { createApplication } from '../src/application.mjs'
 import { registerRoutes } from '../src/routes.mjs'
@@ -24,9 +25,12 @@ const publish = payload => {
 const app = await createApplication({ storageDomain: memoryStorage(), providers: [fake], env: { DSH_STOCK_TUSHARE_TOKEN: 'fixture-only' }, publish })
 registerRoutes({ register: r => { routes.set(r.path, r.handler); return () => routes.delete(r.path) } }, app)
 const clientUrl = new URL('../src/client.js', import.meta.url)
+// 判定器是 ESM: 页面侧要的是同源同一份实现, 打成一个暴露成全局的 IIFE
+
 const commonClient = await readFile(new URL('../../dsh-common-tools/src/client.js', import.meta.url), 'utf8')
 const react = await build({ stdin: { contents: "import React from 'react'; import {createRoot} from 'react-dom/client'; window.React=React; window.createRoot=createRoot", resolveDir: new URL('..', import.meta.url).pathname.replace(/^\/(\w:)/, '$1') }, bundle: true, write: false, format: 'iife' })
 const bootstrap = `
+// 模块表按名惰性取值: 判定器脚本在客户端之前才就位, 提前拷贝会拿到 undefined
 const modules={ react:window.React, 'react-dom/client':{createRoot:window.createRoot} };let cleanup=[];
 window.__ModuleLoader__={load(entry){modules[entry.id]=entry.factory(name=>modules[name])}};
 `
@@ -54,6 +58,7 @@ const server = http.createServer(async (req, res) => {
   if (path === '/fixture/react.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(react.outputFiles[0].text) }
   if (path === '/fixture/common.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(commonClient) }
   if (path === '/fixture/client.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(await readFile(clientUrl, 'utf8')) }
+  // 客户端按调用约定 require 判定器模块: 夹具里用 ESM 转成全局, 与真实宿主同源同实现
   if (path === '/fixture/events') { res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }); res.write(':connected\n\n'); listeners.add(res); req.on('close', () => listeners.delete(res)); return }
   if (path === '/fixture/demand') { let text = ''; for await (const chunk of req) text += chunk; app.demand(JSON.parse(text)); return res.end('{}') }
   if (path === '/fixture/counts') { res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify(counts)) }

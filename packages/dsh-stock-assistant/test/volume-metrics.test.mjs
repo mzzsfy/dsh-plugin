@@ -9,12 +9,13 @@ import { tencent } from '../src/providers/tencent.mjs'
 import { sina } from '../src/providers/sina.mjs'
 import { xueqiu } from '../src/providers/xueqiu.mjs'
 import { makeSecurity } from '../src/market-model.mjs'
+import { MODULES } from './client-modules.mjs'
 
 // client 的量能函数是纯函数, 只经顶层 vm 求值即可取到; 详情渲染需要真 React
 async function loadClient() {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: () => {}, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return plugin.__testing
 }

@@ -40,6 +40,7 @@ function mountDialog(status = {}) {
   let effectIndex
   const scope = {
     h,
+    Tooltip: () => null,
     useState(initial) {
       const index = stateIndex++
       if (!(index in state)) state[index] = initial

@@ -8,6 +8,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { summarizePositions } from '../src/position.mjs'
+import { MODULES } from './client-modules.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -23,7 +24,7 @@ Object.assign(React, {
 function loadClient() {
   const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
   let plugin
-  const win = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => (name === 'react' ? React : {})) } } }
+  const win = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window: win, React, Date, Math, JSON, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, crypto, URLSearchParams, Blob: globalThis.Blob, URL: globalThis.URL, TextDecoder, console })
   return plugin.__testing
 }
@@ -106,7 +107,7 @@ test('PP10 削弱客户端 numeric 后对拍必然失败', () => {
   const weakened = source.replace('const base = numeric(row.cost) ?? costBaseOf(row.marks)', 'const base = (Number.isFinite(row.cost) ? row.cost : null) ?? costBaseOf(row.marks)')
   assert.notEqual(weakened, source, '注入点必须存在于源码里, 否则这条自检是空的')
   const plugin = {}
-  const win = { __ModuleLoader__: { load: entry => { plugin.value = entry.factory(name => (name === 'react' ? React : {})) } } }
+  const win = { __ModuleLoader__: { load: entry => { plugin.value = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(weakened, { window: win, React, Date, Math, JSON, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, crypto, URLSearchParams, Blob: globalThis.Blob, URL: globalThis.URL, TextDecoder, console })
   const rows = [{ id: 'a', currency: 'CNY', quantity: 100, cost: '10.5', last: '12.25' }]
   assert.notDeepEqual(plain(plugin.value.__testing.summarizePositionsClient(rows)), plain(summarizePositions(rows)), '削弱后必须对不上')

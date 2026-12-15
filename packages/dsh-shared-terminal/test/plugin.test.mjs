@@ -42,6 +42,7 @@ test('Given each tested Controller runtime, When installing, Then one terminal t
     ['0.2.3-alpha.4', attachEra],
     ['0.3.0-alpha.1', attachEra],
     ['0.3.0-rc.1', attachEra],
+    ['0.3.0-rc.2', attachEra],
   ]) {
     const fixture = context(controller)
     registerTerminalTool(fixture.ctx, { version, defineTool })

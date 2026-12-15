@@ -31,7 +31,7 @@ function render(options = {}) {
   const noop = () => {}
   const names = Object.keys(core)
   // 悬浮包装件在整源求值区之外(组件区),测试只关心文本与结构,用保留类名与子节点的桩
-  const HintText = (props) => h('span', { className: props.className }, props.children)
+  const HintText = (props) => { capture.hint = true; return h('span', { className: props.className }, props.children) }
   const component = new Function(...names, 'React', 'h', 'useState', 'useEffect', 'useLayoutEffect', 'useRef', 'statsLineState', 'defaultT', 'usePricing', 'useUsageDialogTarget', 'useSpeedDialogTarget', 'useSpeedCapsulePatch', 'createPortal', 'HintText', 'useChat', 'useMemo', 'useCallback', 'CostPopover', 'CostBreakdownBody', `return (${source})`)(...Object.values(core), React, h, useState, noop, noop, () => ({ current: null }), { get: () => prefs }, core.createTranslator(core.MESSAGES_ZH), () => ({ rules: pricing }), () => target, () => speedTarget, (ref, text) => { capture.text = text }, (content, container) => ({ type: 'portal', props: { container }, children: [content].flat(Infinity) }), HintText, (selector) => selector({ legacy: { nodes } }), (fn) => fn(), (fn) => fn, COST_POPOVER, COST_BODY)
   return component({
     useProjection: (key) => (key === 'usageDashModelUsage' ? modelUsage : key === 'usageDashRecentRequests' ? recentSpeed : value),
@@ -254,8 +254,9 @@ test('Given 投影尚未就绪 When 查看最近速度 Then 不使用宿主节�
 const panelNode = (tree) => nodes(tree).find((node) => node.type === 'cost-popover')
 const bodyNode = (tree) => nodes(tree).find((node) => node.type === 'cost-body')
 
-test('Given 费用可显示 When 渲染底栏 Then 费用是 aria-haspopup 按钮且默认收起', () => {
-  const tree = render({ target: null })
+test('Given 费用可显示 When 渲染底栏 Then 费用是 aria-haspopup 按钮、默认收起且不挂悬停气泡', () => {
+  const capture = {}
+  const tree = render({ target: null, capture })
   const button = nodes(tree).find((node) => node.type === 'button' && node.props['aria-haspopup'] === 'dialog')
   assert.ok(button, '费用条目应以展开按钮呈现')
   assert.equal(button.props['aria-expanded'], false)
@@ -263,6 +264,9 @@ test('Given 费用可显示 When 渲染底栏 Then 费用是 aria-haspopup 按�
   assert.equal(button.props.type, 'button')
   assert.match(button.props['aria-label'], /费用 ≈ ¥0\.0020/)
   assert.equal(panelNode(tree), undefined)
+  // 官方底栏可点胶囊只有底色反馈:悬停再浮一层说明文字会让读数读成不可点
+  assert.notEqual(capture.hint, true, '费用条目不得挂 HintText 悬停提示')
+  assert.equal(capture.text ?? undefined, undefined, '除非替换官方速度胶囊,否则不写入胶囊文本')
 })
 
 test('Given 点击费用 When 展开 Then 面板挂载且按钮 aria-expanded 为真', () => {

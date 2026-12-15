@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 async function loadPlugin() {
   let plugin
@@ -14,7 +15,7 @@ async function loadPlugin() {
   const listeners = new Map()
   const dispatched = []
   const window = {
-    __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } },
+    __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } },
     addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]) },
     removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter(item => item !== fn)) },
     dispatchEvent(event) { dispatched.push(event.type); for (const fn of [...(listeners.get(event.type) || [])]) fn(event); return true },

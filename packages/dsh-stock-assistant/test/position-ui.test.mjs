@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
+import { MODULES } from './client-modules.mjs'
 
 const React = {
   createElement: (type, props, ...children) => ({ type, props: { ...props, children: children.length ? children : props?.children } }),
@@ -17,7 +18,8 @@ const React = {
 async function load() {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const modules = { ...MODULES, react: React }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => modules[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: () => {}, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return plugin.__testing
 }

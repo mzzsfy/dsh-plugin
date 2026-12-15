@@ -314,7 +314,12 @@ export async function apply(ctx, config) {
     streams.engine = engine
     engine.attach()
     ctx.effect(
-      () => attachReminder({ ctx, createUserMessage, readConfig: () => activeConfig }),
+      () => attachReminder({
+        ctx,
+        createUserMessage,
+        readConfig: () => config,
+        readOverrides: () => readSettings(ctx),
+      }),
       'keep-working reminder',
     )
     refreshScan(resolved)

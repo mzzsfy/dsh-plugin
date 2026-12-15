@@ -19,6 +19,7 @@ const clientAssets = async () => {
   modules['@mzzsfy/dsh-common-tools'].setupCommonTools({...ctx,fiber:{entry:{options:{name:${JSON.stringify(PEER)}}}}}).subscribe(()=>{});
   window.unmountFixture=()=>{root.unmount();for(const off of stop.reverse())off?.()}`
   const html = `<!doctype html><meta charset=utf-8><style>html,body,main{height:100%;margin:0}</style><main></main><script src="/react.js"></script><script>window.__ModuleLoader__={load(e){modules[e.id]=e.factory(n=>modules[n]);modules[e.id+'/client']=modules[e.id]}}</script><script src="/common.js"></script><script src="/stock.js"></script><script>${setup}</script>`
+  // 判定器是 ESM: 打成一个暴露成全局的 IIFE, 与真实宿主同源同一份实现
   return new Map([['/', ['text/html', html]], ['/react.js', ['application/javascript', react.outputFiles[0].text]], ['/common.js', ['application/javascript', await readFile(new URL('../../dsh-common-tools/src/client.js', import.meta.url))]], ['/stock.js', ['application/javascript', await readFile(new URL('../src/client.js', import.meta.url))]]])
 }
 let assets

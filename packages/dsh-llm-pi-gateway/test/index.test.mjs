@@ -55,8 +55,8 @@ function makeHarness(llm) {
   }
 }
 
-test('插件契约:inject 声明 llm 依赖,Config/apply 导出形态稳定', () => {
-  assert.deepEqual(inject, ['llm'])
+test('插件契约:inject 声明 llm 与 webServer 依赖,Config/apply 导出形态稳定', () => {
+  assert.deepEqual(inject, ['llm', 'webServer'])
   assert.equal(typeof apply, 'function')
   assert.equal(typeof Config, 'function')
   // 新旧 schemastery 对空节的解析形态不同(有 volatile 时会剥掉 volatile 字段),

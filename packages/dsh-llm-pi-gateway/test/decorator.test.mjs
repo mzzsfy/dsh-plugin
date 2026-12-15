@@ -43,6 +43,29 @@ test('原型 patch 后,anthropic 请求注入派生标记', () => {
   assert.equal(consumed[0].options.metadata.user_id, deriveMarker('session-a'))
 })
 
+test('被动观测器:拿到返回值并按 (provider, model, api) 标记路由', () => {
+  const seen = []
+  const { Adapter, models } = makeParts()
+  const adapter = new Adapter()
+  const observe = (req, value) => {
+    seen.push({ req, value })
+    return value
+  }
+  assert.equal(patchAdapterPrototype(adapter, baseInject(), () => true, observe), true)
+  adapter.streamWithSnapshot({ sessionId: 'session-a', provider: 'echo-anthropic', api: 'anthropic-messages' }, { models })
+  assert.equal(seen.length, 1)
+  assert.deepEqual(seen[0].req, { provider: 'echo-anthropic', model: 'claude-x', api: 'anthropic-messages' })
+  assert.equal(seen[0].value, 'stream')
+})
+
+test('被动观测器缺席时返回值原样透传', () => {
+  const { Adapter, models, consumed } = makeParts()
+  const adapter = new Adapter()
+  assert.equal(patchAdapterPrototype(adapter, baseInject()), true)
+  adapter.streamWithSnapshot({ sessionId: 'session-a' }, { models })
+  assert.equal(consumed.length, 1)
+})
+
 test('原型级一次覆盖存量与未来实例;同 Models 实例幂等', () => {
   const { Adapter, models } = makeParts()
   const adapter = new Adapter()

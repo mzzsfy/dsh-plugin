@@ -4,12 +4,13 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 // 只测渲染与纯函数, 不推进定时器: 真实定时器就够
 async function load() {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return plugin
 }

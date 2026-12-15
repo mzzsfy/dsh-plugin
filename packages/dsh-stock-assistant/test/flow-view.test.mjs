@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
+import { MODULES } from './client-modules.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 function React() {}
@@ -21,7 +22,7 @@ Object.assign(React, {
 function load() {
   const source = fs.readFileSync(path.join(here, '../src/client.js'), 'utf8')
   let plugin
-  const win = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => (name === 'react' ? React : {})) } } }
+  const win = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window: win, React, Date, Math, JSON, setTimeout, clearTimeout, setInterval, clearInterval, AbortController, crypto, URLSearchParams, Blob: globalThis.Blob, URL: globalThis.URL, TextDecoder, console })
   return plugin
 }

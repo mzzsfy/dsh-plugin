@@ -1,1 +1,4 @@
 test/_repro-*.mjs
+# 手工验证脚本与演示截图工具: 依赖本地夹具与浏览器, 不进版本库
+.verify-*.mjs
+test/demo-shot.mjs

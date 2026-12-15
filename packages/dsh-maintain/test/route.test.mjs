@@ -17,7 +17,7 @@ import { runPreflight } from '../src/preflight.mjs'
 import { activateInstallation, createLayout, writeEntry } from '../src/managed-layout.mjs'
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 const TEST_RUNTIME_MANIFEST = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json')
@@ -263,6 +263,20 @@ test('upgrade:启动、状态查询和弹窗预检均不写文件，开始安装
   assert.ok(guide.includes(root))
   assert.match(guide, /默认空数组 \[\].*替换/)
   assert.match(guide, /同一组件若被其他层引入仍可能加载/)
+})
+
+// 展示态折叠为符号路径,绝对路径只经 rescueHome 供终端执行
+test('status:救援目录展示态按默认/配置目录分别折叠为符号名', async () => {
+  const defaultHome = join(homedir(), '.dsh')
+  const withDefault = makeCtx({ home: defaultHome, services: IDLE_SERVICES, dependencies: DEPS() })
+  const defaultStatus = await get(withDefault.routes, '/api/maintain/status')
+  assert.equal(defaultStatus.payload.rescueHome, defaultHome)
+  assert.equal(defaultStatus.payload.rescueHomeDisplay, '~/.dsh')
+  assert.ok(!defaultStatus.payload.rescueHomeDisplay.includes(homedir()))
+
+  const withCustom = makeCtx({ home: join(tmpdir(), 'maintain-custom-home'), services: IDLE_SERVICES, dependencies: DEPS() })
+  const customStatus = await get(withCustom.routes, '/api/maintain/status')
+  assert.equal(customStatus.payload.rescueHomeDisplay, '$DSH_HOME')
 })
 
 test('upgrade:每次开始安装都更新现有救援指南', async (t) => {

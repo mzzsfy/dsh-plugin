@@ -7,12 +7,13 @@ import vm from 'node:vm'
 import React from 'react'
 import { snapshotFixture } from './client-snapshot-fixture.mjs'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 async function loadPlugin(options = {}) {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
   const clock = createTestClock()
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, {
     window, console, AbortController, URLSearchParams, crypto: globalThis.crypto,
     fetch: options.fetch ?? globalThis.fetch,

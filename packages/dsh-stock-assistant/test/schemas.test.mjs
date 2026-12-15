@@ -182,3 +182,15 @@ test('悬浮窗字号有偏好字段, 默认沿用现状', async () => {
   // 非法档位必须拒, 不能写进配置后渲染成更大或更小
   assert.throws(() => preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up', floatFontScale: 7 }))
 })
+
+// 异动提醒灵敏度: 存进控制记录才能跨设备同步, 缺字段的老配置要能原样读进来
+test('异动提醒灵敏度有偏好字段, 默认基准档', async () => {
+  const { preferencesSchema, DEFAULT_JUMP_SENSITIVITY, JUMP_SENSITIVITY_MIN, JUMP_SENSITIVITY_MAX } = await import('../src/schemas.mjs')
+  assert.ok(DEFAULT_JUMP_SENSITIVITY >= JUMP_SENSITIVITY_MIN && DEFAULT_JUMP_SENSITIVITY <= JUMP_SENSITIVITY_MAX, '默认值在刻度内')
+  // 默认落在刻度中点: 0 端最保守、1 端最灵敏, 中点对应基准实测的调参, 升级不改变提醒频率
+  assert.deepEqual([DEFAULT_JUMP_SENSITIVITY, JUMP_SENSITIVITY_MIN, JUMP_SENSITIVITY_MAX], [0.5, 0.1, 1])
+  assert.equal(preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up' }).jumpSensitivity, DEFAULT_JUMP_SENSITIVITY, '缺字段归一成默认')
+  for (const value of [0.1, 0.3, 0.5, 0.7, 1]) assert.equal(preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up', jumpSensitivity: value }).jumpSensitivity, value)
+  // 半步、越界与非数字都要拒: 存进来的必须是滑块真能停住的档位
+  for (const value of [0, -0.1, 1.2, 0.35, Number.NaN]) assert.throws(() => preferencesSchema.parse({ refreshSeconds: 15, colorMode: 'red-up', jumpSensitivity: value }), `${value} 必须拒`)
+})

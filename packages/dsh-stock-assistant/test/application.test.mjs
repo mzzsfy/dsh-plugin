@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json'
 import { openState } from '../src/state.mjs'
-import { initialControl } from '../src/schemas.mjs'
+import { initialControl, DEFAULT_JUMP_SENSITIVITY } from '../src/schemas.mjs'
 import { memoryStorage, operation, syncCatalog, waitForCatalog } from './helpers.mjs'
 import { provider, route } from './helpers.mjs'
 import { makeSecurity, StockError } from '../src/market-model.mjs'
@@ -488,5 +488,15 @@ test('悬浮窗字号偏好可写入并在快照里读到', async () => {
   assert.equal(app.snapshot().control.preferences.floatFontScale, 1.5, '写进去读得回')
   // 不在档位里的值必须拒绝, 不能存进来后再渲染成奇怪的字号
   await assert.rejects(app.preferences({ ...operation(2), expectedRevision: app.snapshot().control.revision, payload: { floatFontScale: 9 } }))
+  await app.close()
+})
+
+// 灵敏度不是排障开关: 存不下来就等于每次刷新都回到默认档
+test('异动提醒灵敏度可写入并在快照里读到', async () => {
+  const app = await createApplication({ storageDomain: memoryStorage(), providers: [], env: {}, now: () => 1000 })
+  assert.equal(app.snapshot().control.preferences.jumpSensitivity, DEFAULT_JUMP_SENSITIVITY, '默认档')
+  await app.preferences({ ...operation(), expectedRevision: app.snapshot().control.revision, payload: { jumpSensitivity: 0.4 } })
+  assert.equal(app.snapshot().control.preferences.jumpSensitivity, 0.4, '写进去读得回')
+  await assert.rejects(app.preferences({ ...operation(2), expectedRevision: app.snapshot().control.revision, payload: { jumpSensitivity: 0.45 } }), '半步与越界一律拒')
   await app.close()
 })

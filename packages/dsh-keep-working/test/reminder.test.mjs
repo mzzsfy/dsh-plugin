@@ -297,3 +297,54 @@ test('接线:阈值、开关与子会话三类拦截', async () => {
   await quiet.tick(999_999)
   assert.equal(quiet.steered.length, 0, '运行中注入默认关闭')
 })
+
+// 面板写入落到 cordis 配置行的 volatile 覆盖层,运行中的 agent 仍挂着上一次 apply
+// 注册的 pre-step;读数必须每步现取,不能由注册时刻的闭包固定。
+test('接线:开关在装配之后再关闭,同一批 agent 立即停止注入', async () => {
+  const STATIC = { enforceClosure: true, closureReminder: true, closureReminderTokens: THRESHOLD, closureText: '收紧' }
+  // 面板覆盖层:装配时开关是开的,之后同一批 agent 上把它关掉
+  let overrides = { closureReminderFloorTokens: 0, closureReminderToolCalls: 0 }
+  const created = []
+  const session = { id: 'session-1', header: { id: 'session-1' } }
+  const steered = []
+  const agent = { session, steer: (message) => steered.push(message) }
+  agent.ctx = {
+    effect: (factory) => factory(),
+    on: (name, handler) => {
+      agent.listeners ??= new Map()
+      agent.listeners.set(name, handler)
+      return () => agent.listeners.delete(name)
+    },
+  }
+  // 计量随每次观测增长: 判据比的是相对上一次基准的增量, 恒定值永远不越过水位
+  let totalTokens = 1_000
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    on: (name, handler) => {
+      created.push({ name, handler })
+      return () => {}
+    },
+    get: (name) => (name === 'tokenMeter' ? { measure: () => ({ totalTokens }) } : undefined),
+  }
+  attachReminder({
+    ctx,
+    createUserMessage: (payload) => payload,
+    readConfig: () => STATIC,
+    readOverrides: () => overrides,
+  })
+  created.find((entry) => entry.name === 'agent/created').handler({ agent })
+  const preStep = agent.listeners.get('agent/pre-step')
+  const step = async (grow = 0) => {
+    totalTokens += grow
+    return preStep({ agent }, async () => ({ kind: 'enter', messages: [] }))
+  }
+  // 先落基准(首次只记水位不叫),再走一步就会越过水位叫出来
+  await step()
+  await step(THRESHOLD + 1)
+  assert.ok(steered.length >= 1, '开关开着时必须注入, 否则本用例证明不了"关掉之后不注入"')
+  const afterOpen = steered.length
+  // 关掉之后同一 agent 再走几步:开关若读的是装配时刻的闭包, 这里会继续注入
+  overrides = { ...overrides, closureReminder: false }
+  for (let index = 0; index < 3; index++) await step(THRESHOLD + 1)
+  assert.equal(steered.length, afterOpen, '关掉之后同一 agent 不再注入')
+})

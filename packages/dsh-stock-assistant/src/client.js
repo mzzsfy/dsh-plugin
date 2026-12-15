@@ -1,6 +1,226 @@
 window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-stock-assistant',
   factory(require) {
+    // 判定器与文案来自客户端模块, 装载器按调用约定把它们注入进来(与内置模块同一入口, 不额外占包导出)
+    // ---- 异动判据(内联) ----
+    // 宿主 client 装载器只认平台种子、已装载模块与已注册包工厂三种来源, 包内相对 .mjs 不在其中:
+    // 拆成独立文件会让整个包以 "missed the module table" 装载失败, 判定器必须留在本 factory 内。
+    // 异动判据: 先看"这一拍相对它自己的常态有多快", 再看"这段行情整体走得有多异常"。
+    // 一拍的对数收益除以其常态尺度与时间的开方, 得到瞬时针速比; 整段累计收益除以同一尺度与段时长开方, 得到整段均速比。
+    // 前者防单笔毛刺(一拍要够大), 后者防慢火(整段要够异常); 再看绝对幅度兜底, 三条同时成立才值得叫人。
+    const MAD_TO_SIGMA = 1.4826
+    const SAMPLE_FLOOR = 1e-5
+    // 采样间隔未知时的兜底: 悬浮盯盘最短轮询间隔就是这一档, 只在第一拍归一时用
+    const DEFAULT_SPACING = 10 * 1000
+
+    const median = values => {
+      const sorted = [...values].sort((a, b) => a - b)
+      const middle = sorted.length >> 1
+      return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+    }
+    // 常态每拍成交量: 用每一拍的增量本身, 不用相邻样本相减。
+    // 价格持平的拍不进样本(没有价差可判), 但它带来的成交量必须按拍计入, 否则样本间的差值会跨越多拍, 基线被放大整数倍。
+    // 取中位数而不是均值, 免得异动段自己的大单把基线抬起来
+    const medianBursts = bursts => {
+      const known = bursts.filter(value => value !== null && value >= 0)
+      return known.length ? median(known) : null
+    }
+    const madOf = values => {
+      const middle = median(values)
+      return median(values.map(value => Math.abs(value - middle)))
+    }
+
+    // 常态尺度: 中位数绝对偏差换成标准差; 样本少时它会被极端值压塌, 用均方根打底(取一半)
+    const scaleOf = values => {
+      if (values.length < 3) return NaN
+      const rms = Math.sqrt(values.reduce((sum, value) => sum + value * value, 0) / values.length)
+      return Math.max(MAD_TO_SIGMA * madOf(values), rms * 0.5, SAMPLE_FLOOR)
+    }
+
+    const JUMP_DEFAULTS = {
+      // 常态尺度看多少拍: 多看几眼才认得出"这一段比它自己平时异常", 太短会跟着行情自身一起变大
+      scaleTicks: 24,
+      // 瞬时针速比: 这一拍相对常态要快多少倍
+      momentum: 1,
+      // 整段均速比: 整段累计偏离相对"这么多时间本该有的抖动"要异常多少倍
+      velocity: 2,
+      // 触发幅度底线: 涨幅太小的抖动不值得叫人, 也挡住低波动品种在小数位上的来回
+      trigger: 0.025,
+      // 常态尺度下限: 一个最小变动价位的报价本身就带量化噪声, 不能让它把尺度压到近乎为零
+      floorScale: 0.0005,
+      // 同一段行情只算一次, 段内异动拍之间允许的最大空档
+      segmentGap: 5 * 60 * 1000,
+      // 涨幅回吐到触发幅度的一半, 这段行情就算走完了
+      fadeRatio: 0.5,
+      // 量能确认: 这一段的成交量相对自身常态要放大多少倍。价格跳变必须有人真的在买卖,
+      // 只靠价格的异动常常是流动性瞬间缺失(空价)造成的假象, 这是价格判据自己看不出来的
+      volumeRatio: 1.5,
+      // 量能基线看多少拍: 与常态尺度同一批样本, 少于此数就不做量能确认
+      volumeTicks: 24,
+      // 确认时长: 越线后再撑这么久才叫人, 拉一下就走的不算
+      holdTime: 15 * 1000,
+      cooldown: 15 * 60 * 1000,
+    }
+
+    const stepMinutes = (at, previousAt, spacing) => Math.max(spacing, at - previousAt) / 60_000
+
+    // ---- 灵敏度: 用户只调一个数, 它要同时管住"多大才算事"与"多久算急" ----
+    // 刻度是 0.1…1, 步进 0.1, 默认 0.5。0.1 端最保守、1 端最灵敏, 单调且没有"调了等于没调"的死区。
+    // 不设 0: 滑块拖到最左就归零看着像"关掉灵敏度", 实际判定器仍在工作, 0.1 起更贴合直觉
+    const JUMP_SENSITIVITY = { min: 0.1, max: 1, step: 0.1, default: 0.5 }
+    // 刻度换算: 浮点步进会留下 0.30000000000000004 这类尾巴, 先归到刻度再参与计算
+    const TICKS_PER_UNIT = 1 / JUMP_SENSITIVITY.step
+    const normalizeSensitivity = value => Math.min(JUMP_SENSITIVITY.max, Math.max(JUMP_SENSITIVITY.min, Math.round(Number(value) * TICKS_PER_UNIT) / TICKS_PER_UNIT))
+    // 幅度底线随灵敏度指数变化: 刻度 1 降到五分之一, 0.1 抬到三倍。两端落在实测可用区间的边界上
+    const TRIGGER_SPAN = Math.log(3), SENSITIVITY_MIDDLE = 0.5
+    const sensitivityTrigger = level => JUMP_DEFAULTS.trigger * Math.exp((SENSITIVITY_MIDDLE - normalizeSensitivity(level)) * TRIGGER_SPAN)
+    // 速度门槛与冷却按线性走: 迟钝一端多要三成异常度, 灵敏一端少要三成; 冷却从 0 到加倍
+    const VELOCITY_SPAN = 1.2, COOLDOWN_SPAN = 15 * 60 * 1000
+    const sensitivityConfig = (level = JUMP_SENSITIVITY.default) => {
+      const scaled = normalizeSensitivity(level)
+      const dull = SENSITIVITY_MIDDLE - scaled
+      return {
+        trigger: sensitivityTrigger(scaled),
+        velocity: JUMP_DEFAULTS.velocity + dull * VELOCITY_SPAN,
+        cooldown: JUMP_DEFAULTS.cooldown + dull * COOLDOWN_SPAN,
+      }
+    }
+
+    const VERY_LATE_LIMIT = 10, SECONDS_PER_MINUTE = 60
+    // 回放: 一条匀速斜坡(rate 每秒涨幅)在某一档灵敏度下多久叫出来, 不叫返回 null。
+    // 斜坡上常态尺度恒为零, 因此它测的是"门槛多久被走到", 不含真实行情里噪声帮忙的成分
+    const RAMP_MAX_MINUTES = 60
+    const MILLIS_PER_SECOND = 1000
+    const RAMP_STEP_MS = 10 * 1000
+    const rampFireAt = (level, rate) => {
+      const detector = createJumpDetector({ ...sensitivityConfig(level), spacing: RAMP_STEP_MS })
+      for (let index = 0; index <= Math.round(RAMP_MAX_MINUTES * SECONDS_PER_MINUTE * MILLIS_PER_SECOND / RAMP_STEP_MS); index++) {
+        if (detector.feed({ at: index * RAMP_STEP_MS, price: 10 * Math.exp(rate * index * RAMP_STEP_MS / MILLIS_PER_SECOND) })?.fire) return index * RAMP_STEP_MS / MILLIS_PER_SECOND
+      }
+      return null
+    }
+    const MINUTES_TEXT = ['零分钟', '一分钟', '两分钟', '三分钟', '四分钟', '五分钟', '六分钟', '七分钟', '八分钟', '九分钟']
+    const minutesText = count => MINUTES_TEXT[count] ?? `${count} 分钟`
+    const verdictText = seconds => seconds == null ? '不叫'
+      : seconds <= SECONDS_PER_MINUTE ? '一分钟内就叫'
+        : seconds <= VERY_LATE_LIMIT * SECONDS_PER_MINUTE ? `${minutesText(Math.floor(seconds / SECONDS_PER_MINUTE))}内叫`
+          : '太慢'
+    const TRAVEL_PCT = 0.05
+    const RAMP_SPAN_SECONDS = 2 * 60
+    // 达到触发点的用时: 幅度地板除以参考斜率。它回答"至少等多久", 与叫响时刻分开写
+    const travelSeconds = level => Math.round(sensitivityTrigger(level) / (Math.log1p(TRAVEL_PCT) / RAMP_SPAN_SECONDS))
+    // 文案说两件事: 这一档会拦住哪些行情、达到触发点后多久叫。
+    // 用户关心的是延迟与漏报, 不是内部阈值; 两句话各按行显示, 不并成一条长串
+    const SENSITIVITY_STEPS = Array.from({ length: Math.round((JUMP_SENSITIVITY.max - JUMP_SENSITIVITY.min) / JUMP_SENSITIVITY.step) + 1 }, (_, index) => normalizeSensitivity(JUMP_SENSITIVITY.min + index * JUMP_SENSITIVITY.step))
+    function sensitivityLines(level = JUMP_SENSITIVITY.default) {
+      const scaled = normalizeSensitivity(level)
+      // 更迟钝一档的地板与本档的地板就是这一档的覆盖区间: 超过本档地板才叫, 越过迟钝档地板才算偏大
+      const duller = SENSITIVITY_STEPS[SENSITIVITY_STEPS.indexOf(scaled) + 1]
+      const threshold = sensitivityTrigger(scaled) * 100, ceiling = duller === undefined ? null : sensitivityTrigger(duller) * 100
+      const fire = rampFireAt(scaled, Math.log1p(TRAVEL_PCT) / RAMP_SPAN_SECONDS)
+      const reach = `涨跌 ${TRAVEL_PCT * 100}%（${threshold.toFixed(1)}% 以上就够）`
+      const scope = ceiling == null ? `什么都叫（${threshold.toFixed(1)}% 以上就够）` : `偏大异动才叫（${ceiling.toFixed(1)}% 以上）`
+      return [scope, `${reach}，${fire == null ? '叫不出来' : verdictText(fire)}`]
+    }
+
+    function createJumpDetector(options = {}) {
+      const config = { ...JUMP_DEFAULTS, ...options }
+      const spacing = config.spacing ?? DEFAULT_SPACING
+      // 每拍增量流: 与样本分开维护, 价格持平的拍也计入, 这样"每拍成交量"的口径才一致
+      const pushBurst = value => {
+        bursts.push(value)
+        if (bursts.length > config.volumeTicks * 2) bursts.shift()
+      }
+      let samples = [], bursts = [], segment = null, firedAt = -Infinity
+      const reset = () => { samples = []; bursts = []; segment = null; firedAt = -Infinity }
+      return {
+        get segment() { return { ...segment } },
+        get firedAt() { return firedAt },
+        reset,
+        // 返回 fire 表示这次异动确认成立, 调用方负责去重与展示; 其余返回值只供测试观察
+        feed({ at, price, volume }) {
+          const previous = samples.at(-1)
+          if (!Number.isSafeInteger(at) || !(price > 0) || (previous && at <= previous.at)) return null
+          // 成交量可以是缺失的(finnhub 不给量): 缺量的行情不做量能确认, 只按价格判
+          const lot = Number.isFinite(volume) && volume >= 0 ? volume : null
+          // 价格没动的拍不参与价差判定, 但它带来的成交量必须留在累计量里:
+          // 直接丢掉这一拍, 下次进样本时 volume 会一次跳过多拍的增量, 基线被放大成整数倍, 真实异动被误拦
+          if (previous && previous.price === price) {
+            if (lot !== null && previous.volume !== null) pushBurst(lot - previous.volume)
+            previous.volume = lot
+            return null
+          }
+          if (!previous) {
+            samples.push({ at, price, ratio: 0, volume: lot })
+            return null
+          }
+          const ratio = Math.log(price / previous.price)
+          const minutes = stepMinutes(at, previous.at, spacing) / 60_000
+          const control = samples.slice(-config.scaleTicks).map(sample => Math.abs(sample.ratio))
+          // 累计成交量取相邻两拍之差才是"这一拍成交了多少"; 相减为负说明跨了交易日或来源重置, 这一拍作废
+          const burst = lot === null || previous.volume === null ? null : lot - previous.volume
+          pushBurst(burst)
+          samples.push({ at, price, ratio, volume: lot })
+          if (samples.length > config.scaleTicks * 2) samples.shift()
+          // 报价的量化误差会混进常态尺度, 一位小数的品种干脆踩到地板, 抬高门限让它主要靠幅度与念速判
+          const scale = Math.max(scaleOf(control), config.floorScale)
+          if (!Number.isFinite(scale)) return null
+          const instant = Math.abs(ratio) / (scale * Math.sqrt(minutes))
+          const dir = Math.sign(ratio)
+          // 段: 同向异动拍连着来的那一串行情; 反向、空档过长或回吐过多都算这段走完
+          if (segment) {
+            const run = Math.log(segment.peakPrice / segment.fromPrice) * segment.dir
+            const now = Math.log(price / segment.fromPrice) * segment.dir
+            const faded = run - now >= config.trigger * config.fadeRatio
+            if (segment.dir !== dir || at - segment.lastMove > config.segmentGap || faded) segment = null
+          }
+          if (instant > config.momentum) {
+            // 基线必须取"段开始之前"的样本: 取最后若干拍会把刚起步的异动量也算进常态, 门槛被自己抬高
+            if (!segment) segment = { dir, fromAt: at, fromPrice: price, peakPrice: price, lastMove: at, confirmFrom: null, ticks: 0, volume: 0, volumeBase: medianBursts(bursts.slice(-config.volumeTicks - 1, -1)) }
+            segment.lastMove = at
+            if (dir > 0 ? price > segment.peakPrice : price < segment.peakPrice) segment.peakPrice = price
+          }
+          if (!segment) return null
+          // 段内累计成交量只数走出来的那几拍; 丢量的拍把整段降级为"无量", 不能拿一半的量去比常态
+          segment.ticks += 1
+          segment.volume = segment.volume === null || burst === null || burst < 0 ? null : segment.volume + burst
+          const gain = Math.log(segment.peakPrice / segment.fromPrice)
+          const travel = Math.abs(gain)
+          // 幅度带方向: 涨为正、跌为负
+          const growth = travel * segment.dir
+          const minutesTotal = Math.max(spacing, at - segment.fromAt) / 60_000
+          const velocity = travel / (scale * Math.sqrt(minutesTotal))
+          // 量能比: 段内每拍平均成交量 / 常态每拍成交量。缺量(来源不给 volume 或样本不足)时不拦
+          const volumeRatio = segment.volume !== null && segment.volumeBase !== null && segment.volumeBase > 0 ? segment.volume / segment.ticks / segment.volumeBase : null
+          const volumeOk = volumeRatio === null || volumeRatio >= config.volumeRatio
+          const qualified = instant > config.momentum && travel > config.trigger && velocity > config.velocity && volumeOk
+          segment.confirmFrom = qualified ? segment.confirmFrom ?? at : null
+          const settled = segment.confirmFrom != null && at - segment.confirmFrom >= config.holdTime && at - firedAt >= config.cooldown
+          const verdict = { dir, growth, fire: false, instant, velocity, volumeRatio }
+          if (!settled) return verdict
+          firedAt = at
+          // 叫完这段就作废: 同一波行情的后续拍不该再叫人, 冷却期也从下一次异动重新算
+          const event = { dir: segment.dir, growth, fromPrice: segment.fromPrice, toPrice: segment.peakPrice, fromAt: segment.fromAt, toAt: at }
+          segment = null
+          return { ...verdict, fire: true, event }
+        },
+      }
+    }
+
+    // 文案: 名称 + 现价 + 这一段涨跌多少 + 起点价与时刻 + 区间长度
+    // 价格与时刻的渲染由调用方注入: 悬浮窗与列表用的是同一份精度与时钟口径
+    function jumpAlertText({ name, event, price, clock }) {
+      const pct = `${event.dir > 0 ? '+' : ''}${(event.growth * 100).toFixed(2)}%`
+      const seconds = Math.max(0, Math.round((event.toAt - event.fromAt) / 1000))
+      const span = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`
+      const from = `${price(event.fromPrice)}${clock ? ` (${clock(event.fromAt)})` : ''}`
+      return {
+        kind: event.dir > 0 ? 'surge' : 'plunge',
+        title: `${event.dir > 0 ? '暴涨' : '暴跌'}提醒 · ${name}`,
+        body: `${price(event.toPrice)}，${pct}（${from} → ${price(event.toPrice)}，${span}）`,
+      }
+    }
+
     const PANEL_ID = 'stock-assistant', BASE = '/api/stock-assistant', BROWSE_PAGE = 50, BROWSE_SYNC_POLL_MS = 5 * 1000
     // 缺时区元数据时的兜底: 沿用沪深口径, 虚拟币市场都必须由 MARKET_META 带到客户端
     const DEFAULT_TIMEZONE = 'Asia/Shanghai'
@@ -1521,6 +1741,14 @@ window.__ModuleLoader__.load({
     function Toggle({ label, checked, onChange, disabled = false }) {
       return h('label', { className: 'ssb-switch' }, h('input', { type: 'checkbox', checked, disabled, onChange: e => onChange(e.target.checked) }), h('span', { className: 'ssb-switch__track' }, h('span', { className: 'ssb-switch__thumb' })), h('span', null, label))
     }
+    // 刻度滑块: 原生 range 的拖动在浏览器里可用, 但它的外观各平台不一, 这里只借行为, 外观自绘。
+    // 值以刻度为准(步进 0.1 的浮点尾巴由调用方的归一函数收掉), 显示用一位小数
+    function Slider({ value, min, max, step, label, onChange, disabled = false }) {
+      const shown = Number(value).toFixed(1)
+      return h('span', { className: 'ssb-slider' },
+        h('input', { type: 'range', min, max, step, value: shown, disabled, 'aria-label': label, onChange: e => onChange(Number(e.target.value)) }),
+        h('span', { className: 'ssb-slider__value' }, shown))
+    }
     // 自绘下拉: 原生 select 的菜单不进 DOM, 自动化点不到也断言不了; 换成 listbox 后「打开→选择」全链路可测
     const DROPDOWN = { itemHeight: 28, padding: 8, gap: 4, maxHeight: 240, edge: 8 }
     // 菜单定位: 下方空间不够且上方更宽裕时向上弹, 左右夹在视口内; 高度取可用方向的空间
@@ -2806,7 +3034,7 @@ window.__ModuleLoader__.load({
       return [value, next => { writePref(key, { ...readPref(key, fallback), ...next }) }]
     }
     // ---- FloatingTicker: 悬浮盯盘, portal 到 body 常驻, 不随面板切换卸载 ----
-    function useFloatingPolling({ runtime, open, picked, items, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick, setFetched, setError }) {
+    function useFloatingPolling({ runtime, open, picked, items, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick, setFetched, setError, onSample }) {
       const pickedKey = [...picked].sort().join(',')
       const backoff = React.useRef({ key: '', until: 0 })
       React.useEffect(() => {
@@ -2834,6 +3062,8 @@ window.__ModuleLoader__.load({
               for (const error of errors) hold(error.retryAfterMs)
               setFetched({ epoch, revision, quotes: data.quotes })
               setError(errors.find(error => error.message)?.message || '')
+              // 异动判定只认"这一次取回来的报价": 与面板合并出的现值无关, 退避期间重复的同一笔也不会重复喂
+              if (onSample) onSample(data.quotes)
             }
           } catch (error) {
             if (current() && !error.cancelled) { hold(error.retryAfterMs); setError(error.message || '行情不可用') }
@@ -2842,7 +3072,7 @@ window.__ModuleLoader__.load({
         pull()
         const timer = setInterval(pull, delay)
         return () => { controller.abort(); clearInterval(timer) }
-      }, [runtime, open, pickedKey, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick])
+      }, [runtime, open, pickedKey, live, paused, floatSeconds, allQuiet, epoch, revision, retryTick, onSample])
     }
     function useChartPolling({ enabled, paused = false, runtime, securityId, context, trading = false, period = 'trend', reset }) {
       const owner = React.useRef(null)
@@ -3009,6 +3239,9 @@ window.__ModuleLoader__.load({
       const base = floatIntervalOf(floatSeconds) * 1000
       return quiet ? Math.max(base, 60 * 1000) : base
     }
+    // 异动采样: 判定器要按真实时间归一, 一拍相隔多久得由调用方说清; 轮询档位只当兜底,
+    // 实际间隔取相邻两次采样时刻之差——退避与卡顿拉长的空档不能算成"这段一直在动"
+    const floatSampleSpacing = floatSeconds => floatIntervalOf(floatSeconds) * 1000
     // 主序列是蜡烛还是面积, 决定重涂时该下发哪一组键名: 两组键名互不相通, 用错等于没涂
     function seriesPaintPlan(theme, isArea) {
       return isArea
@@ -3030,6 +3263,9 @@ window.__ModuleLoader__.load({
     // 标记价提醒默认关: 主动打扰必须由用户自己打开, 铃铛在悬浮窗底部
     const ALERT_PREF_KEY = 'ssb-float-alert'
     const ALERT_PREF_DEFAULT = { on: false }
+    // 暴涨暴跌通知单独一个开关, 同样默认关: 它比标记价更吵, 不该跟着标记价一起被打开
+    const JUMP_PREF_KEY = 'ssb-float-jump'
+    const JUMP_PREF_DEFAULT = { on: false }
     const ALERT_FLASH_MS = 5 * 1000
     // 刷新开关的两个图标: 形状即动作, 与其它悬浮窗按钮同一套图标语言
     const pauseIcon = () => h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'currentColor', 'aria-hidden': true, style: { display: 'block' } },
@@ -3058,6 +3294,10 @@ window.__ModuleLoader__.load({
     const bellIcon = filled => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
       h('path', { d: 'M8 2.2a4 4 0 0 0-4 4v3.1l-1 2.2h10l-1-2.2V6.2a4 4 0 0 0-4-4z', strokeLinejoin: 'round' }),
       h('path', { d: 'M6.5 13.2a1.5 1.5 0 0 0 3 0', fill: 'none', strokeLinecap: 'round' }))
+    // 异动图标: 一段折线冲到顶再塌下来, 形状直说"暴涨暴跌", 不做成感叹号那种通用爽文符号
+    const jumpIcon = on => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: on ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
+      h('path', { d: 'M2 12.4 5.6 7.2 8.4 9.6 14 2.6', strokeLinecap: 'round', strokeLinejoin: 'round' }),
+      h('path', { d: 'M14 2.6 10.2 3 13.6 6.4z', strokeLinejoin: 'round' }))
     const SPARK_WHEEL_RATE = 0.002, SPARK_WHEEL_LINE = 16, SPARK_WIDTH = 264, SPARK_HEIGHT = 88, SPARK_AXIS = 40
     // 分时曲线自绘: 只要一条折线加填充, 不值得为它再挂一个图表实例
     function Sparkline({ candles, preClose, marks, scale }) {
@@ -3355,7 +3595,7 @@ window.__ModuleLoader__.load({
         // 标记价常驻一行: 图里画得出的是范围内的横线, 范围外的用这行交代, 不必悬停才知道
         (current.marks || []).length ? h('div', { className: 'ssb-float-marks' }, ...(current.marks || []).map(mark => h('span', { key: mark.id, className: mark.kind === 'cost' ? 'ssb-legend-cost' : 'ssb-legend-target' }, `${mark.kind === 'cost' ? '成本' : '卖价'} ${priceTextOf(mark.price, current.priceScale)}`))) : null)
     }
-    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn, paused, refresh, onBell, onLive, onDetail, onStep }) {
+    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, jumpOn, error, liveOn, paused, refresh, onBell, onJump, onLive, onDetail, onStep }) {
       const stampTitle = stamp == null ? '尚未取到行情' : `${stale ? '行情未更新，' : ''}最近价时刻 ${timeText(stamp)}`
       const stampLabel = stamp == null ? `${picked.length} 只，尚未取到行情` : `${picked.length} 只，最近价时刻 ${timeText(stamp)}${stale ? '，数据已过时' : ''}`
       const refreshLabel = !picked.length ? '还没有勾选观测目标' : error ? `更新失败：${error}，点击重试` : paused ? '面板已暂停采集，浮窗同步停拍；在面板「更多」里恢复' : liveOn ? `行情每 ${refresh} 秒自动刷新，点击暂停` : '自动刷新已暂停，点击恢复'
@@ -3370,6 +3610,7 @@ window.__ModuleLoader__.load({
             `${mode === 'kline' && securityId ? `${picked.indexOf(securityId) + 1}/${picked.length}` : `${picked.length} 只`}${stamp == null ? '' : ` · ${clockText(stamp)}`}`),
           steppable ? nav(1, '下一只') : null),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-bell${alertOn ? ' on' : ''}`, 'aria-label': alertOn ? '关闭标记价提醒' : '开启标记价提醒', 'aria-pressed': alertOn, title: alertOn ? '标记价提醒已开启：现价穿越成本或卖价时通知' : '标记价提醒已关闭', onClick: onBell }, bellIcon(alertOn)),
+        h('button', { type: 'button', className: `ssb-float-icon ssb-float-jump${jumpOn ? ' on' : ''}`, 'aria-label': jumpOn ? '关闭暴涨暴跌通知' : '开启暴涨暴跌通知', 'aria-pressed': jumpOn, title: jumpOn ? '暴涨暴跌通知已开启：短时间内的急速涨跌会提醒' : '暴涨暴跌通知已关闭', onClick: onJump }, jumpIcon(jumpOn)),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-live${error ? ' ssb-float-live-error' : ''}`, 'aria-label': !picked.length ? '自动刷新不可用' : paused ? '面板已暂停采集' : error ? '重试自动刷新' : liveOn ? '暂停自动刷新' : '恢复自动刷新', 'aria-pressed': liveOn, title: refreshLabel, disabled: !picked.length || paused, onClick: onLive }, liveOn ? pauseIcon() : playIcon()),
         h('button', { type: 'button', className: 'ssb-float-icon', 'aria-label': '打开详情', title: securityId ? `打开 ${current?.alias || current?.officialName} 详情` : '还没有可打开的标的', disabled: !securityId, onClick: onDetail }, '⤢'))
     }
@@ -3423,7 +3664,44 @@ window.__ModuleLoader__.load({
       }
       const quoteOf = id => entryOf(id)?.quote
       const allQuiet = picked.every(id => QUIET_STATES.has(quoteOf(id)?.sessionState))
-      useFloatingPolling({ runtime, open, picked, items, live: floating.live, paused: state.paused, floatSeconds: floatRefresh, allQuiet, epoch, revision, retryTick, setFetched, setError: setQuoteError })
+      // 暴涨暴跌通知: 判定器按标的各存一份, 只喂"这一次取回来的成交价", 采样时刻用刚收到报价的那一刻
+      const [jump, setJump] = usePref(JUMP_PREF_KEY, JUMP_PREF_DEFAULT)
+      const jumpOn = jump.on === true
+      // 灵敏度跟着控制记录走: 改了要按新门槛重建判定器, 旧的常态样本不是新配置下攒的
+      const jumpLevel = normalizeSensitivity(state.data?.control?.preferences?.jumpSensitivity ?? JUMP_SENSITIVITY.default)
+      const jumpDetectors = React.useRef(new Map())
+      const jumpWanted = React.useRef(false)
+      const jumpSample = React.useCallback((quotes) => {
+        if (!jumpWanted.current || !quotes) return
+        const now = Date.now(), hub = typeof window === 'undefined' ? null : window.__dshNotify
+        for (const id of Object.keys(quotes)) {
+          // 报价格子与面板同源: 这里拿到的是带 health 的条目, 价在它的 quote 里
+          const quote = quotes[id]?.quote, target = items[id]
+          // 停牌、竞价撮合与收盘后的价格不是这一拍走出来的, 收市时更不该把整段缺口当成一次异动
+          if (!target || QUIET_STATES.has(quote?.sessionState) || quote?.sessionState === 'auction') continue
+          const price = finiteOr(quote?.last)
+          if (!Number.isFinite(price) || !(price > 0)) continue
+          // 累计成交量是当日总量, 判定器内部对相邻两拍做差; 来源不给量时传 undefined, 只按价格判
+          const volume = finiteOr(quote?.volume)
+          let detector = jumpDetectors.current.get(id)
+          if (!detector) { detector = createJumpDetector({ ...sensitivityConfig(jumpLevel), spacing: floatSampleSpacing(floatRefresh) }); jumpDetectors.current.set(id, detector) }
+          const verdict = detector.feed({ at: now, price, volume: Number.isFinite(volume) && volume >= 0 ? volume : undefined })
+          if (!verdict?.fire) continue
+          const name = target.alias || target.officialName
+          const digits = target.priceScale
+          deliverMarkAlert({
+            alert: jumpAlertText({ name, event: verdict.event, price: value => priceTextOf(value, digits), clock: value => clockText(value, now) }),
+            // 键带标的与方向: 桥接那边的去重表是共享的, 同一只票的暴涨与暴跌是两件事
+            key: `stock:jump:${id}:${verdict.dir > 0 ? 'up' : 'down'}:${verdict.event.fromAt}`,
+            hub, blink: startAlertBlink, flash: flashAlert, notify: sendBrowserNotification,
+          })
+        }
+      }, [items, floatRefresh, jumpLevel])
+      // 换档只在新一轮采样里生效: 采样进行中清空映射会让同一拍既喂新表又喂旧表
+      React.useEffect(() => { if (!jumpWanted.current) jumpDetectors.current.clear() }, [jumpLevel])
+      // 判定器只在该跟着刷新的时候吃数据: 关掉开关、收起窗口或暂停行情时一拍都不喂
+      jumpWanted.current = jumpOn && open && floating.live !== false && !!picked.length
+      useFloatingPolling({ runtime, open, picked, items, live: floating.live, paused: state.paused, floatSeconds: floatRefresh, allQuiet, epoch, revision, retryTick, setFetched, setError: setQuoteError, onSample: jumpSample })
       const trading = TRADING_STATES.includes(quoteOf(securityId)?.sessionState) || !quoteOf(securityId)?.sessionState
       React.useSyncExternalStore(runtime.subscribeTrend, runtime.trendRevision, runtime.trendRevision)
       // 缩成球时没有图: 分时停拍, 展开后按需重拉
@@ -3474,6 +3752,8 @@ window.__ModuleLoader__.load({
           }
         }
       }, [alertWatch, alertOn, open, floating.live])
+      // 关掉开关就清空判定器: 再打开时从当下的行情重新积累常态, 不拿关掉期间的缺口当异动
+      React.useEffect(() => { if (!jumpOn) jumpDetectors.current.clear() }, [jumpOn])
       // 卸载时清掉本组件的定时器与标题闪烁, 不能把降级提示留在宿主标题上
       React.useEffect(() => () => { clearTimeout(alertTimer.current); stopAlertBlink() }, [])
       // 切模式/开关面板时行浮层必须收掉: 列表已经不在, 留着就是一块幽灵卡片
@@ -3565,8 +3845,9 @@ window.__ModuleLoader__.load({
             ? h(FloatList, { picked, items, securityId, entryOf, onPick: id => update({ securityId: id }), onOpen: id => update({ mode: 'kline', securityId: id }), onTip: showRowTip, onLeave: () => setRowTip(null), onScroll: () => setRowTip(null) })
             : !current ? h('p', { className: 'ssb-muted' }, '未选择标的') : h(FloatChart, { securityId, current, candles, preClose: base, error, last, pct, offline: trendData?.offline }),
         h(FloatFoot, {
-          mode, securityId, picked, current, stamp, stale, alertOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
+          mode, securityId, picked, current, stamp, stale, alertOn, jumpOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
           onBell: () => { const next = !alertOn; alertStates.current = {}; setAlert({ on: next }); if (next) requestAlertPermission() },
+          onJump: () => { const next = !jumpOn; jumpDetectors.current.clear(); setJump({ on: next }); if (next) requestAlertPermission() },
           onLive: () => {
             if (!picked.length) return
             // 错误态下的按钮就是重试: 重新拉报价, 图形模式同时重校准分时
@@ -3799,7 +4080,7 @@ window.__ModuleLoader__.load({
       const field = (label, value, onChange, props = {}) => h('label', { className: 'ssb-field' }, h('span', null, label), h('input', { value: value ?? '', onChange: e => onChange(e.target.value), ...props }))
       const CAP_LABEL = { quotes: '报价', catalog: '证券目录', search: '远程搜索', calendar: '交易日历', kline: 'K线', trend: '分时', flow: '行业板块' }
       const tab = draft.tab || 'sources'
-      const TABS = [['sources', '数据源'], ['routes', '市场与能力'], ['display', '显示偏好']]
+      const TABS = [['sources', '数据源'], ['routes', '市场与能力'], ['display', '显示偏好'], ['other', '其他']]
       const adapters = state.data.adapters || []
       const providersOnly = settingsSavePayload('sources', draft, saved, adapters)
       const routesOnly = settingsSavePayload('routes', draft, saved, adapters)
@@ -3932,6 +4213,15 @@ window.__ModuleLoader__.load({
             advanced.length ? h('div', { className: 'ssb-route-advanced' }, ...advanced) : null) : null)
       })
       const configuredMarkets = new Set(draft.routes.map(r => r.market)).size
+      // 与显示无关的开关集中在这里: 显示偏好只留配色、刷新与字号, 用户找排版时不会被通知与排障选项干扰
+      const otherPane = state.data ? h(React.Fragment, null, h('h3', null, '通知与工具（即改即存）'),
+        h('div', { className: 'ssb-field ssb-field-wide' }, h('span', null, '异动提醒灵敏度'),
+          h(Slider, { value: saved.preferences.jumpSensitivity ?? JUMP_SENSITIVITY.default, min: JUMP_SENSITIVITY.min, max: JUMP_SENSITIVITY.max, step: JUMP_SENSITIVITY.step, label: '异动提醒灵敏度', disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ jumpSensitivity: value }))() }),
+          ...sensitivityLines(saved.preferences.jumpSensitivity ?? JUMP_SENSITIVITY.default).map((line, index) => h('span', { key: index, className: 'ssb-muted ssb-slider__hint' }, line))),
+        h('div', { className: 'ssb-toolbar' }, h('div', { className: 'ssb-field' },
+          h(Toggle, { label: '启用 AI 工具（让模型代查行情、代管自选）', checked: saved.preferences.toolEnabled === true, disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ toolEnabled: value }))() }),
+          h(Toggle, { label: '记录请求日志（排障用，判定是否被限速）', checked: saved.preferences.requestLog === true, disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ requestLog: value }))() }),
+          h('span', { className: 'ssb-muted' }, '关闭时模型看不到任何股票工具；打开后会向模型暴露一个股票工具（含行情、K线、快讯与自选读写）。')))) : null
       const pane = tab === 'sources' ? h(React.Fragment, null,
         !draft.providers.length ? h('div', { className: 'ssb-banner' }, '尚未配置任何数据源。点上方「应用推荐配置」一次装好内置的免凭据源（延迟未知、无SLA）。') : null,
         h('div', { className: 'ssb-section-head' }, h('h3', null, '数据源'), h(Button, { disabled: state.busy.configuration || draft.providers.length >= 8, onClick: () => { let n = 1; while (draft.providers.some(p => p.id === `ts-${n}`)) n++; change({ providers: [...draft.providers, defaultProvider(`ts-${n}`)] }) } }, '添加实例')),
@@ -3966,18 +4256,13 @@ window.__ModuleLoader__.load({
            return h('p', { key: `${c.market}:${c.capability}`, className: 'ssb-muted' }, `${BROWSE_MARKETS[c.market]} · ${CAP_LABEL[c.capability]} · ${status}${retry}${c.complete && (c.stale || c.syncing || c.syncError) ? ' · 保留旧缓存' : ''}`)
          })),
         ...Object.entries(state.data.routeSelections).filter(([id, selected]) => selected.providerInstanceId !== saved.routes.find(r => r.id === id)?.primaryInstanceId).map(([id, selected]) => h('div', { className: 'ssb-banner', key: id }, `${id}当前使用备用源 ${selected.providerInstanceId}。`, h(Button, { disabled: state.busy.switch, onClick: quiet(() => runtime.switchPrimary(id)) }, '检查并切回主源')))) :
+        tab === 'other' ? otherPane :
         h(React.Fragment, null, h('h3', null, '显示偏好（即改即存）'), h('div', { className: 'ssb-toolbar' },
           h('div', { className: 'ssb-field' }, h('span', null, '刷新间隔'), h(Select, { value: saved.preferences.refreshSeconds, label: '刷新间隔', disabled: state.busy.write || state.busy.configuration, options: [15, 30, 60].map(n => ({ value: n, label: `${n}秒` })), onChange: value => quiet(() => runtime.preferences({ refreshSeconds: value }))() })),
           h('div', { className: 'ssb-field' }, h('span', null, '悬浮盯盘刷新'), h(Select, { value: saved.preferences.floatRefreshSeconds ?? FLOAT_FALLBACK_SECONDS, label: '悬浮盯盘刷新', disabled: state.busy.write || state.busy.configuration, options: FLOAT_INTERVALS.map(n => ({ value: n, label: `${n}秒` })), onChange: value => quiet(() => runtime.preferences({ floatRefreshSeconds: value }))() })),
           // 字号档位带上百分比, 用户不用猜"1.15 倍"是多大
           h('div', { className: 'ssb-field' }, h('span', null, '悬浮盯盘字号'), h(Select, { value: saved.preferences.floatFontScale ?? 1, label: '悬浮盯盘字号', disabled: state.busy.write || state.busy.configuration, options: FLOAT_FONT_SCALES.map(n => ({ value: n, label: `${Math.round(n * 100)}%` })), onChange: value => quiet(() => runtime.preferences({ floatFontScale: value }))() })),
-          h('div', { className: 'ssb-field' }, h('span', null, '涨跌颜色'), h(Select, { value: saved.preferences.colorMode, label: '涨跌颜色', disabled: state.busy.write || state.busy.configuration, options: [{ value: 'red-up', label: '红涨绿跌' }, { value: 'green-up', label: '绿涨红跌' }], onChange: value => quiet(() => runtime.preferences({ colorMode: value }))() }))),
-        // 工具默认不进模型工具清单: 默认关闭, 用户显式打开后才注册
-        h('div', { className: 'ssb-toolbar' }, h('div', { className: 'ssb-field' },
-          h(Toggle, { label: '启用 AI 工具（让模型代查行情、代管自选）', checked: saved.preferences.toolEnabled === true, disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ toolEnabled: value }))() }),
-          // 默认关: 它只为排障存在, 平时会占快照体积并记录请求密度
-          h(Toggle, { label: '记录请求日志（排障用，判定是否被限速）', checked: saved.preferences.requestLog === true, disabled: state.busy.write || state.busy.configuration, onChange: value => quiet(() => runtime.preferences({ requestLog: value }))() }),
-          h('span', { className: 'ssb-muted' }, '关闭时模型看不到任何股票工具；打开后会向模型暴露一个股票工具（含行情、K线、快讯与自选读写）。'))))
+          h('div', { className: 'ssb-field' }, h('span', null, '涨跌颜色'), h(Select, { value: saved.preferences.colorMode, label: '涨跌颜色', disabled: state.busy.write || state.busy.configuration, options: [{ value: 'red-up', label: '红涨绿跌' }, { value: 'green-up', label: '绿涨红跌' }], onChange: value => quiet(() => runtime.preferences({ colorMode: value }))() }))))
       const controlRoutes = saved.routes || []
       const enabled = (saved.providers || []).filter(p => p.enabled).length
       const markets = new Set(controlRoutes.map(r => r.market)).size
@@ -4057,7 +4342,13 @@ window.__ModuleLoader__.load({
 .ssb-select-option { display:flex; align-items:center; min-height:28px; padding:4px 8px; border-radius:var(--ssb-radius-sm); font-size:13px; color:var(--ssb-text); white-space:nowrap; cursor:pointer; }
 .ssb-select-option-active { background:var(--ssb-hover); }
 .ssb-select-option[aria-selected="true"] { color:var(--ssb-accent); }
-.ssb-select-option[aria-selected="true"].ssb-select-option-active { background:var(--ssb-accent-wash); }.ssb-select-option-unavailable { color:var(--ssb-danger); cursor:default; }.ssb-select-value-invalid { color:var(--ssb-danger); }.ssb-field { display:flex; flex-direction:column; gap:6px; min-width:0; }.ssb-muted { color:var(--ssb-text-sub); }.ssb-code,.ssb-source { display:block; font-size:11px; }.ssb-code,.ssb-number { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }.ssb-code { color:var(--ssb-text-sub); margin-top:4px; }.ssb-small { font-size:13px; margin-left:12px; }
+.ssb-select-option[aria-selected="true"].ssb-select-option-active { background:var(--ssb-accent-wash); }.ssb-select-option-unavailable { color:var(--ssb-danger); cursor:default; }.ssb-select-value-invalid { color:var(--ssb-danger); }.ssb-field { display:flex; flex-direction:column; gap:6px; min-width:0; }
+/* 滑块要横向铺开才调得准, 独占一行; 数值贴在右端, 与其它读数同一套等宽数字 */
+.ssb-field-wide { flex:1 1 100%; max-width:520px; }
+.ssb-slider { display:flex; align-items:center; gap:8px; min-width:0; }
+.ssb-slider input { flex:1 1 auto; min-width:0; height:20px; margin:0; accent-color:var(--ssb-accent); cursor:pointer; }
+.ssb-slider__hint { font-size: 11px; }
+.ssb-slider__value { flex:0 0 auto; min-width:34px; text-align:right; font-variant-numeric:tabular-nums; font-family:var(--ds-font-family-code); color:var(--ssb-text-sub); }.ssb-muted { color:var(--ssb-text-sub); }.ssb-code,.ssb-source { display:block; font-size:11px; }.ssb-code,.ssb-number { font-family:var(--ds-font-family-code); font-variant-numeric:tabular-nums; }.ssb-code { color:var(--ssb-text-sub); margin-top:4px; }.ssb-small { font-size:13px; margin-left:12px; }
 .ssb-species { display:inline-block; margin-right:4px; padding:0 4px; border-radius:var(--ssb-radius-sm); border:1px solid var(--ssb-border); color:var(--ssb-text-sub); font-size:10px; line-height:14px; vertical-align:1px; }
 .ssb-content { display:flex; flex:1 0 0; min-height:min-content; }
 /* 确认层是窄模态, 与 880px 的设置模态分开定宽 */
@@ -4221,6 +4512,7 @@ window.__ModuleLoader__.load({
 /* 铃铛是开关不是动作: 打开后填实并取主色, 空心时与其它图标同色; 与右侧两个按钮成组, 不夹在时刻后面 */
 .ssb-float-bell { margin-left:auto; }
 .ssb-float-bell.on { color:var(--ssb-accent); }
+.ssb-float-jump.on { color:var(--ssb-accent); }
 /* 标记价被穿越时的瞬时高亮: 无通知插件可用的降级线路, 5 秒后由状态移除 */
 .ssb-float-alerting { border-color:var(--ssb-accent); animation:ssb-float-pulse 1s ease-in-out 3; }
 @keyframes ssb-float-pulse { 50% { box-shadow:0 0 0 4px var(--ssb-accent-wash), var(--dsw-shadow-lv3); } }
@@ -4445,7 +4737,7 @@ window.__ModuleLoader__.load({
           return () => { for (const stop of disposers.reverse()) stop() }
         }, 'stock-assistant main panel')
       },
-      __testing: { FLOW_CLOUD_URL, FLOW_MIN_H, createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
+      __testing: { FLOW_CLOUD_URL, FLOW_MIN_H, Slider, createPageRuntime, StockPage, SettingsView, Watchlist, InfoView, FlowView, BrowseView, FloatingTicker, FloatHeader, FloatMenu, FloatBall, FloatMini, FloatPicker, FloatList, FloatChart, FloatFoot, KlineView, Sparkline, Select, Detail, ConfirmRemoveDialog, dropdownPlacement, dragOrder, quiet, seriesMA, seriesEMA, seriesBoll, seriesBBI, seriesMAVOL, volumeBarPoints, trendAxis, ratioText, percentText, MAVOL_WINDOWS, readPref, writePref, subscribePref, LWC_LOAD_TIMEOUT_MS, klineKeyOf, klineShipPlan, klineViewportOf, applyKlineViewport, chartOptions, KLINE_HISTORY_LIMIT, KLINE_INITIAL_BARS, finiteOr, formatAmount, toneClass, priceTextOf, tagTabs, resolveTab, costBaseOf, costPlOf, positionRowsOf, summarizePositionsClient, markPct, QUIET_STATES, floatPollDelay, floatIntervalOf, floatFontOf, FLOAT_INTERVALS, FLOAT_FALLBACK_SECONDS, timestampOf, floatFreshness, priceTimeOf, clockText, staleAfter, markAlertOf, markAlertText, deliverMarkAlert, floatSampleSpacing, createJumpDetector, jumpAlertText, JUMP_DEFAULTS, scaleOf, JUMP_PREF_KEY, JUMP_PREF_DEFAULT, sensitivityConfig, sensitivityLines, normalizeSensitivity, JUMP_SENSITIVITY, sparkIndexAt, candleTimeText, quoteTipLines, crosshairTipLines, crosshairTimeText, timeKeyOf, crosshairTipStyle, sparkRangeOf, sparkTicksOf, sparkWindowOf, sparkZoomOf, sparkPanOf, sparkNormalizeOf, sparkFollowOf, seriesPaintPlan, sanitizeCandles, themeSignature, ensureLwc, clampFloatPlacement, ballPlacement, FLOAT_MARGIN, FLOAT_WIDTH, FLOAT_HEIGHT, FLOAT_DRAG_THRESHOLD, FLOAT_EDGE_SNAP, FLOAT_BALL_HEIGHT, routesForProviders, routesForAdapter, routesForAdapters, providerChangeDraft, settingsSavePayload, pruneDeniedTargets, CHECK_CAPABILITIES, summarizeRecommendedCheck, selectEntries, offlineText, offlinePrefix, floatReadout, PRICE_LINES_KEY, PRICE_LINES_MAX, PRICE_LINE_HIT_PX, AXIS_CLICK_SLOP_PX, roundPrice, nextLineId, normalizeLines, linesOf, addLine, moveLine, removeLine, lineAt, onPriceAxis, priceScaleMode, rangeExtremes, overlayOptions, guideLineOptions, createGuideInteractions },
     }
   },
 })

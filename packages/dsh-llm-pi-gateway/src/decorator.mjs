@@ -81,6 +81,16 @@ export function createMarkerInject(getConfig, onWarn = () => {}) {
 // 按 adapter 实例兑换活跃 owner:同一原型上的未授权实例没有 owner,不予注入
 const activeOwnerFor = (patch, adapter) => patch.owners.findLast((owner) => owner.adapter === adapter && owner.isActive())
 
+// 返回值观测器:未配置时为空操作。观测只装饰返回值,不改注入选项。
+const observeOf = (owner, req, value) => {
+  if (typeof owner.observe !== 'function' || req.provider === undefined) return value
+  try {
+    return owner.observe(req, value)
+  } catch {
+    return value
+  }
+}
+
 // streamWithSnapshot 每次调用构造绑定来源 adapter 的 Models facade;facade 的
 // streamSimple 每次重新解析活跃 owner,已保存的 facade 在 dispose 后旁路、reapply 后跟随新 owner
 const decorateModels = (models, patch, adapter) => {
@@ -93,7 +103,9 @@ const decorateModels = (models, patch, adapter) => {
         return (model, context, options) => {
           const owner = activeOwnerFor(patch, adapter)
           const nextOptions = owner === undefined ? options : owner.inject(options, model)
-          return streamSimple.call(target, model, context, nextOptions)
+          const stream = streamSimple.call(target, model, context, nextOptions)
+          if (owner === undefined) return stream
+          return observeOf(owner, { provider: options?.provider, model: model?.id, api: model?.api }, stream)
         }
       }
       const value = Reflect.get(target, property, target)
@@ -102,10 +114,11 @@ const decorateModels = (models, patch, adapter) => {
   })
 }
 
-// 去重键 = adapter + inject + isActive 引用;缺省 isActive 是模块级常量,省略参数的重复 patch 幂等
+// 去重键 = adapter + inject + observe + isActive 引用;缺省 isActive 是模块级常量,省略参数的重复 patch 幂等
 const addOwner = (patch, adapter, owner) => {
   patch.owners = patch.owners.filter((existing) => existing.isActive())
-  if (patch.owners.some((existing) => existing.adapter === adapter && existing.inject === owner.inject && existing.isActive === owner.isActive)) return
+  if (patch.owners.some((existing) => existing.adapter === adapter && existing.inject === owner.inject
+    && existing.observe === owner.observe && existing.isActive === owner.isActive)) return
   patch.owners.push({ adapter, ...owner })
 }
 
@@ -117,15 +130,16 @@ const addOwner = (patch, adapter, owner) => {
  * @param {object} adapter 官方注册的 adapter 实例
  * @param {(options: object, model: object) => object} inject 标记注入
  * @param {() => boolean} [isActive] 注入活性;还原后透传,缺省共用模块级常量
+ * @param {(req: object, value: unknown) => unknown} [observe] 返回值观测器(被动指纹),缺省不观测
  * @returns {boolean}
  */
-export function patchAdapterPrototype(adapter, inject, isActive = ALWAYS_ACTIVE) {
+export function patchAdapterPrototype(adapter, inject, isActive = ALWAYS_ACTIVE, observe) {
   if (adapter === null || typeof adapter !== 'object') return false
   const proto = Object.getPrototypeOf(adapter)
   if (proto === null || typeof proto !== 'object') return false
   let patch = prototypePatches.get(proto)
   if (patch !== undefined && patch.wrapper === proto.streamWithSnapshot) {
-    addOwner(patch, adapter, { inject, isActive })
+    addOwner(patch, adapter, { inject, isActive, observe })
     return true
   }
   const original = proto.streamWithSnapshot
@@ -141,7 +155,7 @@ export function patchAdapterPrototype(adapter, inject, isActive = ALWAYS_ACTIVE)
   } catch {
     return false
   }
-  addOwner(patch, adapter, { inject, isActive })
+  addOwner(patch, adapter, { inject, isActive, observe })
   patch.wrapper = wrapper
   prototypePatches.set(proto, patch)
   return true
@@ -166,7 +180,7 @@ export function ownerCount(adapter) {
  * @param {() => boolean} [isActive] 缺省共用模块级常量,与直接 patch 的缺省 owner 同引用
  * @returns {number} 已确保覆盖的注册 adapter 数(含既往已覆盖)
  */
-export function sweepRegisteredAdapters(llm, inject, isActive = ALWAYS_ACTIVE) {
+export function sweepRegisteredAdapters(llm, inject, isActive = ALWAYS_ACTIVE, observe) {
   if (!(llm?.adapters instanceof Map) || !(llm.directory instanceof Map)) return 0
   const officialRoutes = new Set([...llm.directory.values()]
     .filter((entry) => entry?.settingsNs === OFFICIAL_ROW_ID)
@@ -178,7 +192,7 @@ export function sweepRegisteredAdapters(llm, inject, isActive = ALWAYS_ACTIVE) {
     if (entry.provider?.id !== provider) continue
     const adapter = entry.adapter
     if (adapter === null || typeof adapter !== 'object') continue
-    if (patchAdapterPrototype(adapter, inject, isActive)) count += 1
+    if (patchAdapterPrototype(adapter, inject, isActive, observe)) count += 1
   }
   return count
 }

@@ -7,6 +7,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import z from '@deepseek-ai/schemastery'
@@ -85,6 +86,15 @@ const singleLine = (text) => String(text ?? '').replace(/[\r\n]+/g, ' ')
 function rescueCommand(profileName) {
   const target = profileName?.toLowerCase() === 'rescue' ? 'dsh-rescue' : 'rescue'
   return `dsh ${target} --from-default-profile web --no-open --port 3081`
+}
+
+// DSH 用户目录的展示写法:默认目录折叠为 ~/.dsh,显式配置的目录保留符号名,
+// 两者都不暴露机器绝对路径;绝对路径只经 rescueHome 供复制执行
+function rescueHomeDisplay(home) {
+  if (typeof home !== 'string' || home.length === 0) return null
+  const defaultHome = join(homedir(), '.dsh')
+  if (resolve(home) === resolve(defaultHome)) return '~/.dsh'
+  return '$DSH_HOME'
 }
 
 function rescueGuideText(home, command) {
@@ -784,6 +794,7 @@ export function apply(ctx, config, dependencies = {}) {
     return {
       packageName: TARGET_PACKAGE,
       rescueHome: ctx.profileContext?.home ?? null,
+      rescueHomeDisplay: rescueHomeDisplay(ctx.profileContext?.home),
       rescueCommand: suggestedRescueCommand,
       pid: process.pid,
       bootAt: BOOT_AT,

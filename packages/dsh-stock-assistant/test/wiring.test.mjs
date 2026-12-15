@@ -65,7 +65,8 @@ test('hook 的解构参数与调用处传的键必须一致', () => {
   const [definition, invocation] = calls
   assert.deepEqual(keysOf(invocation), keysOf(definition), '传参键集必须与解构键集完全一致')
   // 键集一致只保证调用与解构对齐; 参数被解构却没在函数体里用, 行为会静默消失(这个错漏到过线上)
-  const body = /function useFloatingPolling\(\{([^}]*)\}\)\s*\{([\s\S]*?)\n    \}\n/.exec(client)
+  // 行尾可能是 CRLF: \r?\n 收尾, 否则带嵌套调用(如 useCallback)的函数体定位不到
+  const body = /function useFloatingPolling\(\{([^}]*)\}\)\s*\{([\s\S]*?)\r?\n    \}\r?\n/.exec(client)
   assert.ok(body, '必须能定位 useFloatingPolling 的函数体')
   for (const key of keysOf(body[1])) {
     if (key === 'runtime' || key === 'setFetched' || key === 'setError') continue
@@ -85,7 +86,7 @@ test('标记线重涂按建线时记下的种类换色', () => {
 
 test('量副图两种形态都建, 量均线挂在量副图那一栏', () => {
   // 分时的分钟量原先只存在于十字线读数里, 图上没有柱; 只给蜡烛建量副图等于分时永远没有量
-  must(/volRef\.current = chart\.addSeries\(LWC\.HistogramSeries[^\n]*\}, 1\)\n\s*if \(wantTrend\)/, '量副图必须建在形态分支之前, 两种形态共用')
+  must(/volRef\.current = chart\.addSeries\(LWC\.HistogramSeries[^\n]*\}, 1\)\r?\n\s*if \(wantTrend\)/, '量副图必须建在形态分支之前, 两种形态共用')
   must(/mavol: MAVOL_WINDOWS\.map\(\(n, i\) => chart\.addSeries\(LWC\.LineSeries, overlayOptions\(theme\.MAVOL\[i\]\), 1\)\)/, '量均线必须挂 pane 1, 与量柱同轴')
   // 量柱数据只能有一个产出点: 首灌与重涂各写一套会在换主题后量柱与量均线错位
   must(/volRef\.current\?\.setData\(volumeBarPoints\(/, '量柱必须走统一产出函数')
@@ -165,6 +166,17 @@ test('标记价提醒必须经通知插件桥接, 铃铛是唯一开关', () => 
   must(/ssb-float-bell/, '开关是悬浮窗底部的铃铛')
   must(/price = finiteOr\(quoteOf\(id\)\?\.last\)/, '停牌没有 last 时不能 Number(null) 成 0')
   mustNot(/readPref\(FLOAT_KEY[^)]*\)\.open \? '关闭悬浮盯盘'/, '悬浮盯盘不再藏在更多菜单里')
+})
+
+test('异动判定器按控制记录里的灵敏度建, 换档即重建', () => {
+  // 灵敏度存在控制记录里(跨设备同步), 判定器必须读到它; 只在建判定器时传一次,
+  // 就会让用户改完档位后仍按旧门槛判, 直到窗口重开
+  must(/const jumpLevel = normalizeSensitivity\(state\.data\?\.control\?\.preferences\?\.jumpSensitivity/, '灵敏度必须从控制记录读')
+  must(/createJumpDetector\(\{ \.\.\.sensitivityConfig\(jumpLevel\)/, '建判定器时必须带上这档的门槛')
+  must(/\}, \[items, floatRefresh, jumpLevel\]\)/, '换档后采样回调要跟着换代')
+  must(/React\.useEffect\(\(\) => \{ if \(!jumpWanted\.current\) jumpDetectors\.current\.clear\(\) \}, \[jumpLevel\]\)/, '换档必须在空档期清空旧判定器')
+  must(/jumpSensitivity: value/, '设置页必须写这个字段')
+  mustNot(/jumpSensitivity[^\n]*localStorage/, '灵敏度不进浏览器本地偏好')
 })
 
 test('悬浮盯盘入口在主导航', () => {

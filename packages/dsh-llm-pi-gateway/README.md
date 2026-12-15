@@ -30,6 +30,24 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 上游亲和提取规则必须匹配实际字段。例如 `prompt_cache_key` 在请求体顶层，`metadata.prompt_cache_key` 无法提取它。字段到达上游只证明可供提取；实际路由亲和仍取决于上游规则、候选渠道和缓存状态。
 
+## 模型指纹检测
+
+被动观测：对经过 gateway 装饰的每次流式响应零额外请求地提取指纹——请求/响应 `model` 回显（不一致即标 `mismatch`）、响应 ID 家族（`chatcmpl:`/`msg_`/`uuid` 等，去掉长度只留形状）、`usage` 字段形状、`system_fingerprint`、停止原因。观测只读异步流、不消费也不改写内容，每 route 保留最近 32 条，进程内不落盘。
+
+模型识别：在「设置 → 模型」的 provider 编辑卡操作行（「取消」「保存」左侧）注入「指纹检测」按钮。宿主官方操作行没有扩展点，按钮由客户端 MutationObserver 补插（`data-dsh-llm-pi-gateway-fingerprint` 标记幂等、卸载时清理），浮层经宿主 keyed slot `settings.models.provider-card`（key = `llm-pi-ai`）承载。打开后列出该编辑卡对应 provider 的官方模型（不是全部 provider）；勾选模型后一次识别多个，界面实时显示每条挑战的提示词、请求参数（`max_tokens`/`temperature`/`reasoning_effort`）、模型思考内容与输出，最后给出最像的前三名。
+
+路由（均过宿主连接闸门；写请求另加同源与 JSON content-type 校验）：
+
+| 路由 | 方法 | 用途 |
+| --- | --- | --- |
+| `/api/dsh-llm-pi-gateway/fingerprint` | GET | 当前 route 的被动观测快照、可检测 provider/model 列表 |
+| `/api/dsh-llm-pi-gateway/fingerprint/identify` | POST | 模型识别：发 3 条随机整数挑战（约 300 个整数/条），离线参考库评分给出最像的前 3 名（body：`provider`、`model`；或 `targets` 数组同时识别多个模型，`stream: true` 走 SSE 逐条推送挑战、输出与评分） |
+| `/api/dsh-llm-pi-gateway/fingerprint/refresh` | POST | 强制更新参考库（删本地缓存后重新下载），返回参考库构建时间 |
+
+模型识别：`lmfpd-sdk` 生成「随机整数选择」挑战（292–332 个 1–355 的整数，随机语言措辞），经宿主 `llm.prepareCall` 走真实凭据发问（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`——关闭思考，否则推理预算会吞掉输出），收集回答文本交给 SDK 的离线检测参数（`shared_detector.bin`，参考库约 3.6MB，首次懒加载并缓存）评分，返回 `decision`（scored/partial/unscorable/not_model）、`predictionName`、前三名候选与证据说明。参考库含模型家族与显示名；更新参考库无需升级插件——接口会删缓存重新下载，SDK 也按 6 小时 TTL 后台检查更新。三条挑战并行发问（每模型 3 路并发），界面上每个模型一张卡、卡内 3 个框实时显示提示词与流式输出；模型表格可勾选多个模型一次识别。**每条挑战有 token 预算且会真实计费**，只在显式点击时触发。
+
+边界：指纹是证据，不是模型身份证明。黑盒 API 无法被证明为某个具体模型；`system_fingerprint` 与 token 计数都可被网关伪造，模型回显不一致只能作为告警，不能单独定案。`system_fingerprint`、响应 ID 家族、usage 字段形状等只在对应上游实际返回时才出现（如部分 DeepSeek 的 `/anthropic/messages` 端点不返回 `system_fingerprint`）。识别排名是参考库内的封闭集合排序，`probability` 只在库内模型之间比较，不是身份证明。
+
 ## 装饰边界
 
 通过 `llm.directory` 中 `settingsNs === 'llm-pi-ai'` 的 entry 识别官方 route，以 `entry.provider` 查询 adapter registration 并核对 registration `provider.id`。原型 wrapper 为有活跃 owner 的调用复制 snapshot；Models 可装饰时创建 Proxy facade，facade 的 `streamSimple` 每次调用重新解析该 adapter 实例的活跃 owner，因此已保存的旧 facade 在 owner dispose 后旁路、reapply 后跟随新 owner。无活跃 owner 的调用（同原型未授权实例、owner dispose 后）直接以原 options 与原 snapshot 调用原始方法，不复制 snapshot、不建 facade。同原型的未授权实例和不同原型共享 Models 的实例均保持隔离。
@@ -51,6 +69,12 @@ node scripts/compat/affinity-probe-3proto.mjs --host-dir <本机隔离宿主闭�
 ```
 
 该探针需要对应目录已安装 DSH 及其 pi-ai 依赖，通过真实官方 `PiAiAdapter`、Models 和 gateway 装饰器调用新起的 echo-upstream 随机端口实例，断言流以成功终态结束、同会话稳定、新会话隔离、开关、卸载、`none` 及显式头优先。请求 JSONL 与结果保留在输出的临时目录，模拟器在结束时退出。它使用手工构造的 provider fixture，不验证 Cordis 装配、GUI 或真实上游路由策略。
+
+模型指纹链路验证（真实 `PiAiAdapter` + gateway 观测器 + echo-upstream，断言被动观测落库、主动探针 2 次采样成功、上游请求计数）：
+
+```sh
+node scripts/compat/fingerprint-probe.mjs --host-dir <本机隔离宿主闭包目录,如 .compat/<版本>/dsh-host>
+```
 
 GUI 的隔离测试方法与覆盖边界见 [兼容性测试.md](./兼容性测试.md)。Compat runner 的 UI roundtrip 只证明当前 turn 的 fixture 回复已渲染、composer 清空且 UI error/alert 为空，不证明协议流完整终止；实际 adapter 探针另行检查成功终态。
 

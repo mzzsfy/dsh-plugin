@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { snapshotFixture } from './client-snapshot-fixture.mjs'
+import { MODULES } from './client-modules.mjs'
 
 const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
 const alpha = { id: 'XSHG:equity:600519', code: '600519', exchange: 'XSHG' }
@@ -29,7 +30,8 @@ function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDa
   let refIndex = 0, stateIndex = 0
   const window = new EventTarget()
   const document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
-  window.__ModuleLoader__ = { load: entry => { plugin = entry.factory(name => name === 'react' ? {
+  // react 要按用例替换掉部分 hook, 其余内置模块(判定器)取共享映射
+  const fakeReact = {
     ...React,
     useEffect: fn => effects.push(fn),
     // ref 要跨重渲染保留, 否则 lastAttempt 之类的轮询门槛在测试里根本不存在
@@ -40,7 +42,11 @@ function mount(mode, { trendFailure = false, quotes = snapshot.quotes, sessionDa
       return [states[index], next => { states[index] = typeof next === 'function' ? next(states[index]) : next }]
     },
     useSyncExternalStore: (_, read) => read(),
-  } : {}) } }
+    // 回调没有 this 语义: 返回原函数, 渲染期读成字段即可
+    useCallback: fn => fn,
+  }
+  const modules = { ...MODULES, react: fakeReact }
+  window.__ModuleLoader__ = { load: entry => { plugin = entry.factory(name => modules[name] ?? {}) } }
   const localStorage = {
     getItem: key => key === 'ssb-floating' ? JSON.stringify({ open: true, live: true, mode, ...(prefs.get(key) || {}) }) : prefs.get(key) ?? null,
     setItem: (key, value) => prefs.set(key, JSON.parse(value)),

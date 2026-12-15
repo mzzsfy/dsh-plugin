@@ -35,6 +35,11 @@ const COST_ENDPOINTS = {
 // 模型免折叠上限:条目不超它全展示,超过才折叠为 top(上限-1)+Other
 const GROUP_UNFOLDED_MAX = 5
 const OTHER_MODEL = '\u0000other'
+// 模型行色块边长,同时决定子行(无色块)的左内边距,使两档名称与读数落在同一竖向栅格
+const MODEL_SWATCH_SIZE = 10
+const MODEL_ROW_GAP = 8
+const MODEL_ROW_PADDING_INLINE = 4
+const SUBTEXT_INSET = MODEL_ROW_PADDING_INLINE + MODEL_SWATCH_SIZE + MODEL_ROW_GAP
 // 与服务端 store.js 的 WORKSPACE_UNKNOWN 同值;客户端不能 import 服务端模块
 const WORKSPACE_UNKNOWN_ID = '(workspace-unknown)'
 
@@ -951,7 +956,6 @@ const MESSAGES_ZH = {
   costDisplayDesc: '在信息栏、趋势悬浮与回合费用芯片中显示按当前费率估算的费用。',
   costTitle: '按当前费率对历史用量估算,精度为小时级',
   costUnpriced: '{n} 个小时桶未计价',
-  statsCostTitle: '按当前费率对会话累计 token 估算',
   'stats.cost': '费用 ≈ {cost}',
   costPanelTitle: '费用估算明细',
   costPanelOpen: '查看费用估算明细',
@@ -1351,7 +1355,6 @@ const MESSAGES_EN = {
   costDisplayDesc: 'Show costs estimated at current rates in the stats line, trend tooltips and the turn cost chip.',
   costTitle: 'Estimated at current rates over historical usage, hourly precision',
   costUnpriced: '{n} hour buckets unpriced',
-  statsCostTitle: 'Estimated at current rates over session token totals',
   'stats.cost': 'Cost ≈ {cost}',
   costPanelTitle: 'Cost estimate breakdown',
   costPanelOpen: 'Show the cost estimate breakdown',
@@ -2143,10 +2146,9 @@ function heatTipRows(cell, t, costDisplay, costCurrency) {
   ]
 }
 
-// 悬浮定位:鼠标事件跟随指针(右下偏移,越界换侧),键盘聚焦回落元素矩形(上方优先)。
-// 两种锚点共用夹取与箭头贴边逻辑。
+// 悬浮定位:鼠标事件跟随指针(偏移与越界换侧),键盘聚焦回落元素矩形(上方优先)。
+// 两种锚点共用同一间距、夹取与箭头贴边逻辑。
 const TIP_GAP_PX = 8
-const TIP_POINTER_OFFSET_PX = 14
 const TIP_MARGIN_PX = 8
 const TIP_ARROW_MIN_INSET_PX = 12
 const TIP_SIDE_TOP = 'top'
@@ -2186,11 +2188,10 @@ function tipPlacement(anchor, tipSize, bounds, options = {}) {
   const maxTop = Math.max(minTop, bounds.bottom - margin - tipSize.height)
   const arrowInset = Math.min(TIP_ARROW_MIN_INSET_PX, tipSize.width / 2)
   if (anchor.kind === 'point') {
-    const offset = options.offset ?? TIP_POINTER_OFFSET_PX
-    const rightLeft = anchor.x + offset
-    const leftLeft = anchor.x - offset - tipSize.width
-    const belowTop = anchor.y + offset
-    const aboveTop = anchor.y - offset - tipSize.height
+    const rightLeft = anchor.x + TIP_GAP_PX
+    const leftLeft = anchor.x - TIP_GAP_PX - tipSize.width
+    const belowTop = anchor.y + TIP_GAP_PX
+    const aboveTop = anchor.y - TIP_GAP_PX - tipSize.height
     const left = rightLeft + tipSize.width <= bounds.right - margin
       ? rightLeft
       : clampValue(leftLeft, minLeft, maxLeft)
@@ -3612,12 +3613,6 @@ function costTitleText(t, unpriced) {
   return unpriced > 0 ? `${base},${t('costUnpriced', { n: unpriced })}` : base
 }
 
-// 会话底栏费用口径标注:投影按模型聚合计价,未计价按模型计数
-function sessionCostTitleText(t, unpriced) {
-  const base = t('statsCostTitle')
-  return unpriced > 0 ? `${base},${t('costUnpricedModels', { n: unpriced })}` : base
-}
-
 // ===== 注入点B:回合费用芯片(官方动作行 assistant-actions 槽条目,赞踩/上下文跳转同排) =====
 // 排序取上下文插件条目(20)之后,贴近尾部用量/用时芯片一侧
 const TURN_COST_CHIP_ORDER = 20 + 10
@@ -4398,10 +4393,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-workspace-usage-search>svg{position:absolute;inset-inline-start:10px;color:var(--dsw-alias-label-secondary);pointer-events:none}
 .ud-workspace-usage-search .ud-input{height:28px;min-height:28px;padding-block:0;padding-inline-start:32px;font-size:13px;line-height:18px;appearance:none}
 .ud-workspace-usage-more{align-self:flex-start;height:28px;padding:0;font-size:12px;line-height:18px}
-.ud-model-row{display:flex;align-items:center;gap:8px;min-height:46px;padding:1px 4px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.ud-model-row{display:flex;align-items:center;gap:${MODEL_ROW_GAP}px;min-height:46px;padding:1px ${MODEL_ROW_PADDING_INLINE}px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .ud-model-row--expand{cursor:pointer}
 .ud-model-row--expand:hover{background:var(--dsw-alias-interactive-bg-hover)}
-.ud-model-swatch{width:10px;height:10px;border-radius:2px;flex:none}
+.ud-model-swatch{width:${MODEL_SWATCH_SIZE}px;height:${MODEL_SWATCH_SIZE}px;border-radius:2px;flex:none}
 .ud-model-id{display:flex;flex-direction:column;min-width:0;flex:1}
 .ud-model-name{font-size:14px;font-weight:500;color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ud-model-provider{font-size:12px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -4415,7 +4410,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-model-other{display:grid;grid-template-rows:0fr;transition:grid-template-rows .25s ease}
 .ud-model-other--open{grid-template-rows:1fr}
 .ud-model-other-list{overflow:hidden;min-height:0}
-.ud-model-row--sub{min-height:0;padding:4px 4px 4px 28px;background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 55%,transparent);border-bottom:none}
+/* 子行不加左内缩:读数三列必须与主行同一栅格对齐;归属用左侧竖线表达,不靠推挤列宽。
+   色块位换成等宽内边距,名称与读数因此仍与主行同列 */
+.ud-model-row--sub{min-height:0;padding:8px ${MODEL_ROW_PADDING_INLINE}px;background:color-mix(in srgb,var(--dsw-alias-bg-layer-2) 55%,transparent);border-bottom:none;box-shadow:inset 2px 0 0 var(--dsw-alias-border-l2);padding-inline-start:${SUBTEXT_INSET}px}
+.ud-model-row--sub .ud-model-name{font-weight:400;font-size:13px}
 .ud-switch{display:inline-flex;align-items:center;cursor:pointer;position:relative}
 /* 透明覆盖 label 而非几何隐藏:聚焦位置即点击位置,防聚焦 scroll-into-view 连锁滚动嵌套滚动容器(弹窗导航被滚走整屏空白) */
 .ud-switch input[type="checkbox"] { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
@@ -4628,12 +4626,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
   .ud-pricing-rule-bar{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:480px){.ud-pricing-dialog .ud-pricing-prices{grid-template-columns:repeat(2,minmax(0,1fr))}}
-/* dock 内并列条目:官方 pill 满宽不动,空间不足时高收缩因子让自身先收缩(min-width:0 配合 ellipsis),挤压力不转嫁官方 */
-.ud-statsline-root{--ud-dock-gap:0px;text-align:center;max-width:var(--dsh-chat-content-width);box-sizing:border-box;flex:0 999 auto;min-width:0;padding:0;font-size:var(--dsh-content-font-size-secondary);line-height:calc(20px + var(--dsh-content-font-delta-secondary));color:var(--dsw-alias-label-tertiary);white-space:nowrap;text-overflow:ellipsis;margin:0;margin-left:calc(0px - var(--ud-dock-gap));text-indent:var(--ud-dock-gap);display:block;overflow:hidden}
-/* 费用条目可点击:按钮形态复位,只保留官方胶囊的排版与截断 */
-.ud-cost-trigger{display:inline-block;vertical-align:baseline;max-width:100%;margin:0;padding:0;border:0;background:transparent;color:inherit;font:inherit;line-height:inherit;text-align:inherit;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ud-cost-trigger:hover{color:var(--dsw-alias-label-secondary)}
-.ud-cost-trigger:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px;border-radius:var(--dsw-radius-sm)}
+/* 费用条目镜像官方底栏胶囊(StatsPills 的 pill 形制):同内边距/圆角/字号,hover 与展开态落官方互动底色。
+   官方胶囊自带 8px 内边距,条目左缘内缩该值才能让文字起点与官方读数对齐(dock 间距补偿并入此值) */
+.ud-statsline-root{display:inline-flex;min-width:0;max-width:var(--dsh-chat-content-width);box-sizing:border-box;flex:0 999 auto;margin:0;margin-left:-8px;padding:0;font-size:calc(var(--dsh-content-font-size-secondary) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary));color:var(--dsw-alias-label-tertiary);white-space:nowrap;overflow:hidden}
+.ud-cost-trigger{display:inline-flex;align-items:center;box-sizing:border-box;max-width:100%;min-width:0;margin:0;padding:1px 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;font:inherit;font-variant-numeric:tabular-nums;line-height:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.ud-cost-trigger[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+@media (hover: hover){
+  .ud-cost-trigger:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+}
+.ud-cost-trigger:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 /* 展开面板:固定定位由脚本夹取,视觉与统一提示同一套语义色与尺寸标尺 */
 .ud-cost-panel{position:fixed;z-index:${TIP_Z_INDEX};box-sizing:border-box;width:min(420px,calc(100vw - 24px));max-height:60vh;overflow:auto;padding:14px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-2);box-shadow:var(--dsw-shadow-lv3);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums}
 /* 打开即脚本聚焦容器:不给非交互容器画焦点环,键盘进入时才显示 */
@@ -5250,6 +5251,56 @@ ${HUD_CSS}
         if (onHoverModel) onHoverModel(null)
       }
       const toggleOther = () => setExpandedOther((value) => !value)
+      // 「其他」展开子行复用主行读数:同一套金额/构成/均价/延迟/速度,口径统一为占全量总量,
+      // 差别只在名称弱化与左侧竖线;hover 联动仍挂哨兵(子行不是图例项)
+      const modelRow = (item, { sub = false } = {}) => {
+        const isOther = item.model === OTHER_MODEL
+        const speedText = modelSpeedText(item.speed)
+        const ttftText = modelTtftText(item.ttft)
+        const ioText = modelIoPercentText(item, t)
+        const avgText = avgPriceText(item.cost, item.tokens, costCurrency)
+        const percentText = formatPercent((item.tokens / total) * PERCENT_SCALE)
+        const tokensText = `${formatTokensCompact(item.tokens)} (${percentText})`
+        const costText = item.cost !== undefined ? `≈ ${formatCost(item.cost, costCurrency)}` : null
+        const metaParts = [
+          avgText,
+          ttftText,
+          speedText,
+        ].filter(Boolean)
+        const pickRow = (model) => ({
+          onMouseEnter: () => { setHover(model); if (onHoverModel) onHoverModel(model) },
+          onMouseLeave: clear,
+        })
+        return h('div', {
+          className: cx('ud-model-row', sub && 'ud-model-row--sub', !sub && isOther && 'ud-model-row--expand'),
+          onClick: !sub && isOther ? toggleOther : undefined,
+          ...pickRow(sub ? OTHER_MODEL : item.model),
+        },
+          // 子行不是图例项,不占色块(名称列靠左侧竖线表达归属)
+          sub
+            ? null
+            : h('i', { className: 'ud-model-swatch', style: { background: colorFor(item.model) } }),
+          h('div', { className: 'ud-model-id' },
+            isOther
+              ? h('span', { className: 'ud-model-name' }, displayName(item.model))
+              : [
+                  h('span', { className: 'ud-model-provider' }, providerOf(item.model)),
+                  h('span', { className: 'ud-model-name' }, modelNameOf(item.model)),
+                ]),
+          !sub && isOther
+            ? h('button', {
+                className: 'ud-model-toggle', 'aria-expanded': expandedOther, 'aria-label': t('other'),
+                onClick: (event) => {
+                  event.stopPropagation()
+                  toggleOther()
+                },
+              }, '›')
+            : null,
+          h('div', { className: 'ud-model-values' },
+            h(HintText, { className: 'ud-model-tokens', text: `${formatTokens(item.tokens)} (${percentText})` }, costText ? `${tokensText} · ${costText}` : tokensText),
+            ioText ? h('span', { className: 'ud-model-io' }, ioText) : null,
+            metaParts.length > 0 ? h('span', { className: 'ud-model-meta' }, metaParts.join(' · ')) : null))
+      }
       const tipSegment = tip ? segments.find((segment) => segment.model === tip.model) : null
       return h('div', { className: 'ud-section' },
         h('div', { className: 'ud-section-head' },
@@ -5284,56 +5335,12 @@ ${HUD_CSS}
           h('div', { className: 'ud-models' },
             models.map((item) => {
               const isOther = item.model === OTHER_MODEL
-              const speedText = modelSpeedText(item.speed)
-              const ttftText = modelTtftText(item.ttft)
-              const ioText = modelIoPercentText(item, t)
-              const avgText = avgPriceText(item.cost, item.tokens, costCurrency)
-              const percentText = formatPercent((item.tokens / total) * PERCENT_SCALE)
-              const tokensText = `${formatTokensCompact(item.tokens)} (${percentText})`
-              const costText = item.cost !== undefined ? `≈ ${formatCost(item.cost, costCurrency)}` : null
-              const metaParts = [
-                avgText,
-                ttftText,
-                speedText,
-              ].filter(Boolean)
               return h(React.Fragment, { key: item.model },
-                h('div', {
-                  className: cx('ud-model-row', isOther && 'ud-model-row--expand'),
-                  onClick: isOther ? toggleOther : undefined,
-                  onMouseEnter: () => { setHover(item.model); if (onHoverModel) onHoverModel(item.model) },
-                  onMouseLeave: clear,
-                },
-                  h('i', { className: 'ud-model-swatch', style: { background: colorFor(item.model) } }),
-                  h('div', { className: 'ud-model-id' },
-                    isOther
-                      ? h('span', { className: 'ud-model-name' }, displayName(item.model))
-                      : [
-                          h('span', { className: 'ud-model-provider' }, providerOf(item.model)),
-                          h('span', { className: 'ud-model-name' }, modelNameOf(item.model)),
-                        ]),
-                  isOther
-                    ? h('button', {
-                        className: 'ud-model-toggle', 'aria-expanded': expandedOther, 'aria-label': t('other'),
-                        onClick: (event) => {
-                          event.stopPropagation()
-                          toggleOther()
-                        },
-                      }, '›')
-                    : null,
-                  h('div', { className: 'ud-model-values' },
-                    h(HintText, { className: 'ud-model-tokens', text: `${formatTokens(item.tokens)} (${percentText})` }, costText ? `${tokensText} · ${costText}` : tokensText),
-                    ioText ? h('span', { className: 'ud-model-io' }, ioText) : null,
-                    h('span', { className: 'ud-model-meta' }, metaParts.join(' · ')))),
+                modelRow(item, {}),
                 isOther
                   ? h('div', { className: cx('ud-model-other', expandedOther && 'ud-model-other--open') },
                       h('div', { className: 'ud-model-other-list' },
-                        otherDetailItems(models).map((detail) => h('div', {
-                          key: detail.model, className: 'ud-model-row ud-model-row--sub',
-                          onMouseEnter: () => { setHover(OTHER_MODEL); if (onHoverModel) onHoverModel(OTHER_MODEL) }, onMouseLeave: clear,
-                        },
-                          h('span', { className: 'ud-model-name' }, detail.model),
-                          h('div', { className: 'ud-model-values' },
-                            h(HintText, { className: 'ud-model-tokens', text: `${formatTokens(detail.tokens)} tok` }, formatTokensCompact(detail.tokens)))))))
+                        otherDetailItems(models).map((detail) => modelRow(detail, { sub: true }))))
                   : null)
             }))),
         h(Tooltip, { anchor: tip ? tip.anchor : null },
@@ -6210,11 +6217,6 @@ ${HUD_CSS}
         ? t('replaceSpeedUnavailable')
         : t('replaceSpeedReading', { speed: recentSpeedReading })
       useSpeedCapsulePatch(speedAnchorRef, prefs.recentSpeed && prefs.replaceSpeed ? replacementSpeedText : null)
-      useLayoutEffect(() => {
-        const element = costRef.current
-        const dock = anchorRef.current?.closest('[data-slot="conversation.composer.dock"]')?.parentElement
-        if (element && dock) element.style.setProperty('--ud-dock-gap', getComputedStyle(dock).columnGap)
-      })
       const rows = buildUsageDialogRows(usage, prefs, t)
       const costItem = usage && (billedInputTokens(usage) > 0 || usage.outputTokens > 0)
         ? buildSessionCostItem(usage, modelUsage, pricingRules, prefs, t)
@@ -6247,12 +6249,10 @@ ${HUD_CSS}
       return h(React.Fragment, null,
         h('span', { ref: anchorRef, hidden: true }),
         h('span', { ref: speedAnchorRef, hidden: true }),
-        costItem !== null && h(HintText, {
-          innerRef: costRef,
+        // 不挂悬浮气泡:官方底栏可点的胶囊只有底色反馈,气泡浮在数据上方反而读成不可点
+        costItem !== null && h('div', {
+          ref: costRef,
           className: 'ud-statsline-root',
-          text: costOpen ? null : sessionCostTitleText(t, costItem.unpriced),
-          // 键盘停靠点交给内部按钮,包装件不再抢占 Tab
-          tabIndex: -1,
         }, h('button', {
           type: 'button',
           ref: costTriggerRef,

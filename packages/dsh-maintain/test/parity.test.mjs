@@ -67,6 +67,10 @@ test('升级弹窗提供可展开的救援命令说明', () => {
   assert.match(dialog, /先在宿主终端将 DSH_HOME 设为/)
   assert.match(dialog, /命令会清除同名救援 profile/)
   assert.match(dialog, /DSH_HOME/)
+  // 展示态用符号占位符,绝对路径只在悬停提示里出现
+  assert.match(dialog, /status\.rescueHomeDisplay/)
+  assert.match(dialog, /h\(Tooltip, \{ key: 'tip', anchor: homeTipAnchor/)
+  assert.match(dialog, /实际路径:/)
 })
 
 test('parity: buildInstallChangeLine 分支行为', () => {

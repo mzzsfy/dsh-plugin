@@ -11,7 +11,9 @@ window.__ModuleLoader__.load({
 
     // 面板反馈出口:公共依赖 @mzzsfy/dsh-common-tools,硬消费——装载行随本包
     // cordis.patch.yml 自带,模块表缺失即 factory 抛错,由装载层判定失败
-    const toast = require('@mzzsfy/dsh-common-tools/client').toast.show
+    const commonTools = require('@mzzsfy/dsh-common-tools/client')
+    const toast = commonTools.toast.show
+    const Tooltip = commonTools.Tooltip
 
     const notify = (text, kind) => {
       toast(text, { kind: kind === 'ok' ? 'ok' : 'error' })
@@ -42,6 +44,9 @@ const CSS = [
   '.dm-field__main { display:flex; flex-direction:column; gap:4px; min-width:0; }',
   '.dm-field__control { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }',
   '.dm-field__hint { color:var(--dm-text-sub); font-size:13px; line-height:20px; }',
+  // 悬浮提示锚点:下划线示意可悬停,焦点环沿用宿主语义色
+  '.dm-tip-target { cursor:help; text-decoration:underline dotted; text-underline-offset:3px; }',
+  '.dm-tip-target:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
   '.dm-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }',
   '.dm-meta { color:var(--dm-text-sub); font-size:12px; line-height:18px; }',
   '.dm-unit { color:var(--dm-text-dim); font-size:11px; line-height:18px; }',
@@ -1057,6 +1062,11 @@ function UpgradeDialog(props) {
   const [intent, setIntent] = useState({ safeMode: false })
   const [result, setResult] = useState(null)
   const [optionReport, setOptionReport] = useState(null)
+  const [homeTipAnchor, setHomeTipAnchor] = useState(null)
+  const homeTipFrom = (event) => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    setHomeTipAnchor({ kind: 'rect', left: rect.left, top: rect.top, width: rect.width, height: rect.height })
+  }
   const options = optionReport && optionReport.targetVersion === targetVersion ? optionReport.options : null
   const safeModeSupported = status.safeModeUpgradeAvailable === true
   const safeMode = safeModeSupported && intent.safeMode
@@ -1169,7 +1179,18 @@ function UpgradeDialog(props) {
         h('div', { className: 'dm-field__control' },
           h('span', null, '启动失败？救援命令：'),
           h('code', { className: 'dm-check__detail', style: { whiteSpace: 'nowrap', overflowX: 'auto', maxWidth: '100%' } }, status.rescueCommand || '救援命令不可用')),
-        h('div', { className: 'dm-dialog__hint' }, '先在宿主终端将 DSH_HOME 设为 ' + (status.rescueHome || '宿主实际用户目录（请检查启动配置）') + '。命令会清除同名救援 profile；先备份或改用不存在的名称。'),
+        h('div', { className: 'dm-dialog__hint' }, '先在宿主终端将 DSH_HOME 设为 ',
+          h('span', {
+            className: 'dm-tip-target',
+            tabIndex: 0,
+            onMouseEnter: homeTipFrom,
+            onMouseLeave: () => setHomeTipAnchor(null),
+            onFocus: homeTipFrom,
+            onBlur: () => setHomeTipAnchor(null),
+          }, status.rescueHomeDisplay || '宿主实际用户目录（请检查启动配置）'),
+          h(Tooltip, { key: 'tip', anchor: homeTipAnchor, panelSelector: '.dm-panel' },
+            '实际路径:' + (status.rescueHome || '宿主实际用户目录（请检查启动配置）')),
+          '。命令会清除同名救援 profile；先备份或改用不存在的名称。'),
         h('details', { className: 'dm-details' },
           h('summary', null, '展开救援说明'),
           h('div', { className: 'dm-check__detail' },
@@ -1241,8 +1262,7 @@ function ReleaseNotesDialog(props) {
         : null,
       state.phase === 'error'
         ? h('div', { className: 'dm-dialog__actions' },
-            h('button', { className: 'dm-btn', onClick: () => setAttempt(attempt + 1) }, '重试'),
-            h('a', { className: 'dm-link', href: RELEASES_PAGE_URL, target: '_blank', rel: 'noreferrer' }, 'GitHub 全部版本说明'))
+            h('button', { className: 'dm-btn', onClick: () => setAttempt(attempt + 1) }, '重试'))
         : null,
       data
         ? h('div', { className: 'dm-row' },
@@ -1258,6 +1278,8 @@ function ReleaseNotesDialog(props) {
             : h('div', { className: 'dm-meta' }, '该版本无发布说明'))
         : null,
       h('div', { className: 'dm-dialog__actions' },
+        // 源站兜底入口恒在:拉取失败时仍需可直达 releases 页
+        h('a', { className: 'dm-link', href: RELEASES_PAGE_URL, target: '_blank', rel: 'noreferrer' }, 'GitHub 全部版本说明'),
         h('button', { className: 'dm-btn', onClick: props.onClose }, '关闭'),
       ),
     ),

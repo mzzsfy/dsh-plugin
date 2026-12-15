@@ -4,19 +4,20 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 async function loadClient() {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => (name === 'react' ? React : {})) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return plugin
 }
 
 // 设置页必须给出默认关闭的开关: 用户无法从别处得知存在这个工具
-// 设置页按 tab 分区, 工具开关在「显示偏好」下
+// 设置页按 tab 分区, 工具开关与通知一起在「其他」下(显示偏好只放配色与刷新)
 function settingsHtml(plugin, preferences) {
-  const settingsDraft = { tab: 'display', providers: [], routes: [] }
+  const settingsDraft = { tab: 'other', providers: [], routes: [] }
   const state = {
     view: { view: 'list', overlay: 'settings', settingsDraft, recommendedCheck: null, query: '', selectedId: null, sort: 'manual' },
     busy: {}, candidates: [], composing: false, undo: null, error: '', errorCode: '',

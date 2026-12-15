@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 // 悬浮窗的屏内约束:
 //   Given 拖动落点写在 localStorage 的绝对坐标
@@ -18,7 +19,7 @@ function loadClient(viewportSize = null) {
   const store = new Map()
   const localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)) }
   const document = viewportSize ? { documentElement: { clientWidth: viewportSize.width, clientHeight: viewportSize.height } } : undefined
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, document, localStorage, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return { ...plugin.__testing, __store: store }
 }

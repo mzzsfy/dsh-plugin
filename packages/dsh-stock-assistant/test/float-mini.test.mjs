@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 
 // 悬浮盯盘的缩小形态:
 //   Given 悬浮窗已缩小且选中一只标的
@@ -21,7 +22,8 @@ async function load() {
   let plugin
   const store = new Map()
   const localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)) }
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : name === '@mzzsfy/dsh-common-tools/client' ? { Tooltip: ({ anchor, children }) => React.createElement('div', { className: 'stub-tooltip', 'data-anchor': JSON.stringify(anchor) }, children) } : {}) } } }
+  const modules = { ...MODULES, react: React, '@mzzsfy/dsh-common-tools/client': { Tooltip: ({ anchor, children }) => React.createElement('div', { className: 'stub-tooltip', 'data-anchor': JSON.stringify(anchor) }, children) } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => modules[name] ?? {}) } } }
   vm.runInNewContext(source, { window, localStorage, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   return { ...plugin.__testing, __store: store }
 }

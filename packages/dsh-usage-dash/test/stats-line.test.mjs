@@ -292,16 +292,30 @@ test('dock 注册 append 契约:order 排官方 pill(activity 0/usage 1)之后,�
   assert.ok(!CLIENT_BODY.includes('deriveStats'))
 })
 
-test('dock append 条目布局契约:官方 pill 满宽不受挤压,空间不足时增强条目先让位', () => {
+test('dock append 条目布局契约:镜像官方胶囊形制,官方 pill 满宽不受挤压,空间不足时增强条目先让位', () => {
   // 失效方式:回退为整行 width:100% 或去掉让位收缩/截断,官方胶囊被压缩或被溢出文本遮挡(独立环境实测 147→96px)
   const rule = CLIENT_BODY.match(/\.ud-statsline-root\{[^}]*\}/)?.[0]
   assert.ok(rule, '存在 .ud-statsline-root 规则')
   assert.ok(!/(^|[^-a-z])width:100%/.test(rule), '不再整行占满,dock 内为并列条目')
   assert.ok(!rule.includes('--dsh-composer-side-clearance'), '不再沿用整行侧边距')
   assert.ok(rule.includes('flex:0 999 auto'), '高收缩因子锁定,空间不足时先收缩自身,挤压亏损不由官方 pill 承担')
-  assert.ok(rule.includes('padding:0;'), '费用收缩到零时不留下固定内边距挤压官方胶囊')
-  assert.ok(rule.includes('--ud-dock-gap:0px'), '规则自带 0 兜底,首帧 JS 尚未写入内联值时不失效')
-  assert.ok(rule.includes('margin-left:calc(0px - var(--ud-dock-gap))') && rule.includes('text-indent:var(--ud-dock-gap)'), '抵消新增 flex gap，文字缩进提供可收缩间距')
+  assert.ok(rule.includes('padding:0;'), '条目自身不留内边距,内边距归胶囊按钮')
   assert.ok(rule.includes('min-width:0'), '允许收缩到零')
-  assert.ok(rule.includes('overflow:hidden') && rule.includes('white-space:nowrap') && rule.includes('text-overflow:ellipsis'), '收缩残态截断三件套在位,溢出不遮挡官方 pill')
+  assert.ok(rule.includes('overflow:hidden') && rule.includes('white-space:nowrap'), '收缩残态截断在位,溢出不遮挡官方 pill')
+  // 官方 pill 形制:同字号标尺、同圆角、同内边距,hover 与展开态落官方互动底色
+  assert.ok(rule.includes('font-size:calc(var(--dsh-content-font-size-secondary) - 1px)'), '字号对齐官方 pill')
+  const pill = CLIENT_BODY.match(/\.ud-cost-trigger\{[^}]*\}/)?.[0]
+  assert.ok(pill, '存在 .ud-cost-trigger 规则')
+  assert.ok(pill.includes('padding:1px 8px'), '内边距对齐官方 pill')
+  assert.ok(pill.includes('border-radius:var(--dsw-radius-sm)'), '圆角对齐官方 pill')
+  assert.ok(pill.includes('text-overflow:ellipsis'), '胶囊内文本可截断')
+  assert.ok(pill.includes('cursor:pointer'), '悬停手型')
+  const hover = CLIENT_BODY.match(/\.ud-cost-trigger:hover\{([^}]*)\}/)?.[1] ?? ''
+  assert.ok(hover.includes('background:var(--dsw-alias-interactive-bg-hover)'), 'hover 底色与官方 pill 一致')
+  const expanded = CLIENT_BODY.match(/\.ud-cost-trigger\[aria-expanded="true"\]\{([^}]*)\}/)?.[1] ?? ''
+  assert.ok(expanded.includes('background:var(--dsw-alias-interactive-bg-hover)'), '展开态底色与官方 pill 一致')
+  // 运行时不再读 dock 间距:补偿并入样式固定内缩,避免悬停时出现运行时抖动
+  assert.ok(!CLIENT_BODY.includes('--ud-dock-gap'), '不再经内联变量补偿 dock 间距')
 })
+
+

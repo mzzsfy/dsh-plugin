@@ -1,4 +1,4 @@
-// 悬浮定位纯函数:指针锚定(偏移 14px、越界翻侧、夹取、无箭头)与元素锚定(键盘聚焦兜底)、
+// 悬浮定位纯函数:指针锚定(偏移与越界翻侧、夹取、无箭头)与元素锚定(键盘聚焦兜底)、
 // 箭头贴边夹取。与 client.js 同源求值,不依赖 DOM。
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -79,34 +79,34 @@ test('tipAnchorRect:无元素时返回 null,焦点事件同样可用', () => {
 test('指针锚点:右下空位充足时放在指针右下方并偏移', () => {
   const out = core.tipPlacement({ kind: 'point', x: 100, y: 200 }, TIP, VIEWPORT)
   assert.equal(out.side, 'bottom')
-  assert.equal(out.left, 100 + 14)
-  assert.equal(out.top, 200 + 14)
+  assert.equal(out.left, 100 + 8)
+  assert.equal(out.top, 200 + 8)
   assert.equal(out.arrowX, null)
 })
 
 test('指针锚点:右侧放不下翻到左侧', () => {
   const out = core.tipPlacement({ kind: 'point', x: 1100, y: 200 }, TIP, VIEWPORT)
-  assert.equal(out.left, 1100 - 14 - 200)
+  assert.equal(out.left, 1100 - 8 - 200)
   assert.ok(out.left >= 8)
 })
 
 test('指针锚点:下方放不下翻到上方', () => {
   const out = core.tipPlacement({ kind: 'point', x: 100, y: 750 }, TIP, VIEWPORT)
   assert.equal(out.side, 'top')
-  assert.equal(out.top, 750 - 14 - 100)
+  assert.equal(out.top, 750 - 8 - 100)
 })
 
 test('指针锚点:右下双越界时两轴都翻转', () => {
   const out = core.tipPlacement({ kind: 'point', x: 1180, y: 780 }, TIP, VIEWPORT)
   assert.equal(out.side, 'top')
-  assert.equal(out.left, 1180 - 14 - 200)
-  assert.equal(out.top, 780 - 14 - 100)
+  assert.equal(out.left, 1180 - 8 - 200)
+  assert.equal(out.top, 780 - 8 - 100)
 })
 
 test('指针锚点:右侧放不下且左侧放得下时翻到左侧', () => {
   const narrow = { left: 0, top: 0, right: 300, bottom: 800 }
   const out = core.tipPlacement({ kind: 'point', x: 280, y: 100 }, TIP, narrow)
-  assert.equal(out.left, 280 - 14 - 200)
+  assert.equal(out.left, 280 - 8 - 200)
   assert.ok(out.left >= 8 && out.left + 200 <= 300 - 8)
 })
 

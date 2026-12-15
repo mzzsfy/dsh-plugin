@@ -5,11 +5,12 @@ import vm from 'node:vm'
 import React from 'react'
 import { snapshotFixture } from './client-snapshot-fixture.mjs'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MODULES } from './client-modules.mjs'
 async function loadClientWithReact() {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
   const clock = createTestClock()
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval, clearInterval: clock.clearInterval, crypto: globalThis.crypto })
   return { plugin, clock, window }
 }
@@ -783,7 +784,7 @@ test('M5.1 remove后snapshot回刷横幅不消失且8s后清除', async () => {
 test('M5.2 默认配置设置页全节点渲染无截断', async () => {
   let plugin
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
-  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => name === 'react' ? React : {}) } } }
+  const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(name => MODULES[name] ?? {}) } } }
   vm.runInNewContext(source, { window, console, fetch: globalThis.fetch, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })
   const { defaultConfig } = await import('../src/schemas.mjs')
   const saved = defaultConfig()

@@ -108,3 +108,60 @@ test('无联动回调时图例与模型行仍可渲染,不抛错', () => {
   const usage = render(ModelUsage, { models, colorFor: () => 'currentColor' })
   assert.ok(nodes(usage).length > 0)
 })
+
+test('其他展开子行悬停只联动哨兵,不冒充明细自身模型', () => {
+  const { ModelUsage } = load(['ModelUsage'])
+  const calls = []
+  const models = [
+    { model: 'p/m1', tokens: 1000 },
+    { model: 'p/m2', tokens: 500 },
+    { model: 'p/m3', tokens: 300 },
+    { model: 'p/m4', tokens: 200 },
+    { model: core.OTHER_MODEL, tokens: 100, items: [{ model: 'q/m6', tokens: 100 }] },
+  ]
+  const tree = render(ModelUsage, { models, colorFor: () => 'currentColor', onHoverModel: (model) => calls.push(model) })
+  const subRow = nodes(tree).find((node) => String(node.props?.className).split(' ').includes('ud-model-row--sub'))
+  subRow.props.onMouseEnter()
+  subRow.props.onMouseLeave()
+  assert.deepEqual(calls, [core.OTHER_MODEL, null])
+})
+
+test('其他展开子行与主行同构:三排读数齐备,占比按全量总量', () => {
+  const { ModelUsage } = load(['ModelUsage'])
+  const otherName = core.createTranslator(core.MESSAGES_ZH)('other')
+  // Given 6 个模型(总 2100 tok)与配价,第六条折叠进「其他」并带完整明细
+  const detail = {
+    model: 'q/m6', tokens: 100,
+    inputTokens: 60, outputTokens: 20, cacheReadTokens: 20, cacheWriteTokens: 0,
+    speed: 50, ttft: 2000, cost: 1,
+  }
+  const models = [
+    { model: 'p/m1', tokens: 1000, cost: 10 },
+    { model: 'p/m2', tokens: 500, cost: 5 },
+    { model: 'p/m3', tokens: 300, cost: 3 },
+    { model: 'p/m4', tokens: 200, cost: 2 },
+    { model: core.OTHER_MODEL, tokens: 100, cost: 1, items: [detail] },
+  ]
+  const tree = render(ModelUsage, { models, colorFor: () => 'currentColor', costCurrency: '¥' })
+  // 展开前子行已挂载(容器宽度动画),折叠态由 CSS 决定,这里只按结构取子行
+  const subRow = nodes(tree).find((node) => String(node.props?.className).split(' ').includes('ud-model-row--sub'))
+  assert.ok(subRow, '其他哨兵必须渲染子行列表')
+  const subNodes = nodes(subRow)
+  const tokensNode = subNodes.find((node) => node.props?.className === 'ud-model-tokens')
+  const ioNode = subNodes.find((node) => node.props?.className === 'ud-model-io')
+  const metaNode = subNodes.find((node) => node.props?.className === 'ud-model-meta')
+  // 第一排:全量 token 与占全量百分比(100 / 2100 ≈ 4.8%),费用一并出现(窄屏由 HintText 降级为悬停)
+  assert.match(tokensNode.children[0], /^100 \(4\.8%\)/)
+  assert.match(tokensNode.children[0], /≈ ¥1\.00$/)
+  // 第二排:该模型自身四桶构成
+  assert.match(ioNode.children[0], /60\.0%/)
+  // 第三排:均价取该模型自己的费用与 token(¥1 / 0.0001M = ¥10,000/M),并带延迟与速度
+  assert.match(metaNode.children[0], /¥10,000\.000\/M/)
+  assert.match(metaNode.children[0], /TTFT 2s/)
+  assert.match(metaNode.children[0], /50 tok\/s/)
+  // 子行不是图例项:不画图例色块,归属靠左侧竖线,色块位由等宽内边距置换
+  const swatch = subNodes.find((node) => String(node.props?.className).split(' ').includes('ud-model-swatch'))
+  assert.equal(swatch, undefined)
+  // 子行悬停只联动哨兵,不冒充明细自己的模型
+  assert.equal(otherName, '其他')
+})

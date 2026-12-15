@@ -11,6 +11,7 @@
  * 常驻,不算增量。表面计量比上次小是剪枝/压缩改写,重锚而不是让增量变负。
  */
 
+import { resolveConfig } from './config.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 
 /** 提醒消息的来源标记:不是真人输入,不参与回合发起、排队唤醒与连续计数。 */
@@ -67,8 +68,14 @@ function toolCounters() {
   return globalThis[TOOL_COUNTER]
 }
 
-/** 按 agent 挂载提醒;返回撤销函数。 */
-export function attachReminder({ ctx, createUserMessage, readConfig }) {
+/**
+ * 按 agent 挂载提醒;返回撤销函数。
+ *
+ * 这里只接收 cordis 静态配置:运行期配置(含面板覆盖)必须每步现读。挂载发生在 apply,
+ * 而面板写入只改配置行、不会重挂运行中的 agent,把读数交给挂载时刻的闭包等于开关失效。
+ */
+export function attachReminder({ ctx, createUserMessage, readConfig, readOverrides }) {
+  const currentConfig = () => resolveConfig(readConfig?.(), readOverrides?.())
   const states = new WeakMap()
   const disposers = new Map()
 
@@ -93,7 +100,7 @@ export function attachReminder({ ctx, createUserMessage, readConfig }) {
           const decision = await next()
           // 被拒的步骤没有进入请求,不消耗提醒额度
           if (decision?.kind === 'reject') return decision
-          const config = readConfig()
+          const config = currentConfig()
           if (config.enforceClosure !== true || config.paused === true) return decision
           // 运行中注入默认关闭:每个观测点先看这道闸门
           if (config.closureReminder !== true) return decision
