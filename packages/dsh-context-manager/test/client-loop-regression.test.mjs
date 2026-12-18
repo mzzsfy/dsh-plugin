@@ -267,6 +267,12 @@ function loadSlots({ documentStub, fetchStub, Observer }) {
 function createDocumentStub({ turnBubbles = [], withToolsRow = false } = {}) {
   const listeners = new Map()
   const createdButtons = []
+  const composerInput = {
+    tagName: 'DIV',
+    attrs: { 'data-composer-input': '' },
+    hasAttribute(name) { return name in this.attrs },
+    closest(selector) { return selector === '[data-composer-input]' ? this : null },
+  }
   const createNode = (tagName) => ({
     tagName,
     className: '',
@@ -282,6 +288,14 @@ function createDocumentStub({ turnBubbles = [], withToolsRow = false } = {}) {
     },
     getAttribute(name) {
       return name in this.attrs ? this.attrs[name] : null
+    },
+    hasAttribute(name) {
+      return name in this.attrs
+    },
+    closest(selector) {
+      const attrMatch = /^\[([^\]]+)\]$/.exec(selector)
+      if (attrMatch) return this.attrs[attrMatch[1]] !== undefined ? this : null
+      return null
     },
     addEventListener(type, handler) {
       if (!this.listeners[type]) this.listeners[type] = []
@@ -321,6 +335,7 @@ function createDocumentStub({ turnBubbles = [], withToolsRow = false } = {}) {
     officialAdd.nextSibling = null
   }
   return {
+    composerInput,
     documentElement: {},
     head: { appendChild() {} },
     body: { appendChild() {} },
@@ -681,6 +696,11 @@ async function mountHistory({ withToolsRow = false, buttonEnabled = true, settle
 }
 
 function pressAltUp(documentStub) {
+  documentStub.activeElement = documentStub.composerInput
+  pressAltUpRaw(documentStub)
+}
+
+function pressAltUpRaw(documentStub) {
   documentStub.fire('keydown', {
     altKey: true,
     ctrlKey: false,
@@ -692,6 +712,36 @@ function pressAltUp(documentStub) {
     stopPropagation() {},
   })
 }
+
+test('Alt+↑ 仅在官方输入框聚焦时打开历史浮层', async (t) => {
+  const { runtime, documentStub, requests } = await mountHistory()
+  t.after(() => runtime.unmount())
+  const otherEditable = {
+    tagName: 'DIV',
+    attrs: {},
+    isContentEditable: true,
+    hasAttribute: () => false,
+    closest: () => null,
+  }
+  documentStub.activeElement = otherEditable
+  pressAltUpRaw(documentStub)
+  await runtime.flush()
+  assert.equal(requests.length, 0, '其它 contenteditable 焦点不得打开历史浮层')
+  const nestedChild = {
+    tagName: 'SPAN',
+    attrs: {},
+    hasAttribute: () => false,
+    closest(selector) { return selector === '[data-composer-input]' ? documentStub.composerInput : null },
+  }
+  documentStub.activeElement = nestedChild
+  pressAltUpRaw(documentStub)
+  await runtime.flush()
+  assert.equal(requests.length, 2, '输入框内嵌套节点聚焦时也应打开历史浮层')
+  documentStub.activeElement = documentStub.composerInput
+  pressAltUpRaw(documentStub)
+  await runtime.flush()
+  assert.equal(requests.length, 2, '输入框根节点聚焦时打开历史浮层')
+})
 
 // 注入的历史按钮:点击经 toggleRef 走最新渲染闭包(与键盘快捷键的 R0 闭包不同,
 // 旧代令牌按渲染局部变量置位时旧定时器会在重开后复活)

@@ -798,3 +798,52 @@ test('index:model-catalog 路由经装配链收到 sessionController(传递契�
   assert.equal(res.payload.items.length, 1)
   assert.equal(res.payload.items[0].provider, 'p1')
 })
+
+test('index:运行历史分片目录经装配链生成(写入 runs/<jobId>/shard-*.json,不再有 runs.json)', async (t) => {
+  // Given 独立数据目录,全服务桩
+  const dir = await mkdtemp(join(tmpdir(), 'cron-board-idx-runs-'))
+  t.after(async () => {
+    process.env.DSH_CRON_BOARD_DATA_DIR = isolatedDataDir
+    // 运行终态可见后执行链仍有后台落盘,与目录删除竞态,有界重试消解
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  })
+  process.env.DSH_CRON_BOARD_DATA_DIR = dir
+  const { ctx, routes, intervals } = makeFullCtx()
+  const { apply: applyFresh } = await import('../src/index.js?' + Date.now())
+  applyFresh(ctx)
+  const handler = routes.get('/api/cron-board')
+  const post = (path, body) => {
+    const res = { status: null, payload: null }
+    res.writeHead = (status) => { res.status = status }
+    res.end = (text) => { res.payload = JSON.parse(text) }
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.url = 'http://localhost' + path
+    req.headers = { 'content-type': 'application/json' }
+    setTimeout(() => {
+      req.emit('data', Buffer.from(JSON.stringify(body)))
+      req.emit('end')
+    }, 80)
+    return handler(req, res).then(() => res)
+  }
+  // When 创建任务并触发一次 tick 执行
+  const created = await post('/api/cron-board/jobs', {
+    name: 'idx-runs', kind: 'shell',
+    command: `${process.execPath} -e "console.log('runs-marker')"`,
+    schedule: '* * * * *', enabled: true, nextRunAt: Date.now() - 100,
+  })
+  assert.equal(created.status, 200)
+  intervals[0].fn()
+  const record = await waitForRecord(() => pollRuns(handler))
+  assert.equal(record.status, 'success')
+  // Then 运行历史落在 runs/<jobId>/shard-000001.json,数据目录不再有 runs.json
+  const { readdir, readFile } = await import('node:fs/promises')
+  const top = await readdir(dir)
+  assert.equal(top.includes('runs.json'), false, '不再生成单文件 runs.json')
+  const jobDir = join(dir, 'runs', created.payload.id)
+  const shards = (await readdir(jobDir)).filter((name) => name.startsWith('shard-') && name.endsWith('.json'))
+  assert.ok(shards.length >= 1, '应生成分片文件')
+  const rows = JSON.parse(await readFile(join(jobDir, shards[0]), 'utf8'))
+  assert.ok(Array.isArray(rows))
+  assert.equal(rows[0].runId, record.runId)
+})

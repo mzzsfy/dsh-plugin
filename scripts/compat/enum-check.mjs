@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 发版前版本枚举自检:关注版本(dist-tags 的 alpha/next/latest)与
- * `dsh-shared-terminal` 的精确枚举逐位置求差,机械补齐后跑 L1。
+ * 已登记插件的精确枚举逐位置求差,机械补齐后跑 L1。
  *
  * 用法:
  *   node scripts/compat/enum-check.mjs [包名] [--versions a,b] [--check] [--repo <目录>]
@@ -22,16 +22,15 @@ import { dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compareSemver, parseSemver, fetchDistTags } from '../../packages/dsh-maintain/src/core.mjs'
 
-export const DEFAULT_PACKAGE = 'dsh-shared-terminal'
-
 const HOST_PACKAGE = '@deepseek-ai/dsh'
 const REGISTRY_BASE = 'https://registry.npmjs.org'
 const CHANNELS = ['alpha', 'next', 'latest']
 const DIST_TAGS_TIMEOUT_MS = 30 * 1000
 // 两代写模型分界:0.2.1-rc.2 起 Controller 移除 write,夹具用 attachEra
 const ATTACH_ERA_FLOOR = '0.2.1-rc.2'
-// README「dshReleases」段的语义起点:该段只列 0.2.1-rc.2 起的白名单;与夹具代际同值但语义独立
+// 夹具配置的语义起点:原 dsh-shared-terminal 白名单只列 0.2.1-rc.2 起的版本
 const RELEASES_FLOOR = '0.2.1-rc.2'
+const FIXTURE_PACKAGE = 'dsh-shared-terminal'
 const L1_TEST_TIMEOUT_MS = 30 * 60 * 1000
 const L1_SMOKE_TIMEOUT_MS = 10 * 60 * 1000
 
@@ -45,8 +44,10 @@ export class EnumCheckError extends Error {
 }
 
 // 各枚举位置的锚点与插入样式:新增/调整位置必须同步这里与包内文档
-const ENUMERATIONS = {
-  [DEFAULT_PACKAGE]: {
+// dsh-shared-terminal 已由官方持久终端工具替代并删除,无默认登记包;测试通过临时登记使用夹具配置。
+const ENUMERATIONS = {}
+const TEST_ENUMERATIONS = {
+  [FIXTURE_PACKAGE]: {
     locations: [
       {
         id: 'manifest.dshReleases',
@@ -132,6 +133,10 @@ function scanBacktickVersions(text) {
   return [...text.matchAll(/`([^`]+)`/g)].map((match) => ({ version: match[1], start: match.index, end: match.index + match[0].length }))
 }
 
+export function enumerationForTests(packageName) {
+  return TEST_ENUMERATIONS[packageName]
+}
+
 export function hasEnumeration(packageName) {
   return Object.prototype.hasOwnProperty.call(ENUMERATIONS, packageName)
 }
@@ -139,6 +144,18 @@ export function hasEnumeration(packageName) {
 function configFor(packageName) {
   if (!hasEnumeration(packageName)) throw new EnumCheckError(`包 ${packageName} 没有版本枚举登记,不适用本检查`)
   return ENUMERATIONS[packageName]
+}
+
+// 测试专用:临时登记一份夹具枚举位置配置,返回撤销函数,保持生产无默认登记包。
+export function registerEnumerationForTests(packageName, config) {
+  if (!packageName || !config) throw new EnumCheckError('registerEnumerationForTests 需要包名与配置')
+  const previous = hasEnumeration(packageName) ? ENUMERATIONS[packageName] : undefined
+  const existed = hasEnumeration(packageName)
+  ENUMERATIONS[packageName] = config
+  return () => {
+    if (!existed) delete ENUMERATIONS[packageName]
+    else ENUMERATIONS[packageName] = previous
+  }
 }
 
 function packageDir(repoRoot, packageName) {
@@ -451,7 +468,7 @@ export function normalizeVersions(raw) {
   return normalizeVersionList(list)
 }
 
-export function runL1(repoRoot, pkgDir) {
+export function runL1(repoRoot, pkgDir, { spawn = spawnSync } = {}) {
   const commands = [
     { label: 'node --test "test/*.test.mjs"', args: ['--test', 'test/*.test.mjs'], cwd: pkgDir, timeout: L1_TEST_TIMEOUT_MS },
     { label: 'node scripts/smoke-load.mjs', args: [join(repoRoot, 'scripts', 'smoke-load.mjs')], cwd: repoRoot, timeout: L1_SMOKE_TIMEOUT_MS },
@@ -502,57 +519,65 @@ export function parseArgs(argv) {
     else if (opts.packageName === null) opts.packageName = arg
     else throw new EnumCheckError(`多余参数: ${arg}`)
   }
-  opts.packageName ??= DEFAULT_PACKAGE
+  if (opts.packageName === null) {
+    throw new EnumCheckError(`需显式指定包名,已登记: ${Object.keys(ENUMERATIONS).join('、') || '（无）'}`)
+  }
   return opts
 }
 
-async function main(argv) {
-  const opts = parseArgs(argv)
-  if (!hasEnumeration(opts.packageName)) throw new EnumCheckError(`包 ${opts.packageName} 没有版本枚举登记,不适用本检查`)
-  const repoRoot = opts.repo === null ? SCRIPT_REPO_ROOT : resolve(opts.repo)
-  const pkgDir = packageDir(repoRoot, opts.packageName)
-  if (!existsSync(join(pkgDir, 'package.json'))) throw new EnumCheckError(`找不到包目录: ${pkgDir}`)
-  const hostVersions = opts.versions === null ? await resolveHostVersions() : normalizeVersions(opts.versions)
-  const enumerations = readEnumerations(repoRoot, opts.packageName)
-  const missing = computeMissing(hostVersions, enumerations)
+export async function runEnumCheck(argv, io = {}) {
+  const stdout = io.stdout ?? process.stdout
+  const stderr = io.stderr ?? process.stderr
+  const setExitCode = io.setExitCode ?? ((code) => { process.exitCode = code })
+  const spawn = io.spawn ?? spawnSync
+  try {
+    const opts = parseArgs(argv)
+    if (!hasEnumeration(opts.packageName)) throw new EnumCheckError(`包 ${opts.packageName} 没有版本枚举登记,不适用本检查`)
+    const repoRoot = opts.repo === null ? SCRIPT_REPO_ROOT : resolve(opts.repo)
+    const pkgDir = packageDir(repoRoot, opts.packageName)
+    if (!existsSync(join(pkgDir, 'package.json'))) throw new EnumCheckError(`找不到包目录: ${pkgDir}`)
+    const hostVersions = opts.versions === null ? await resolveHostVersions() : normalizeVersions(opts.versions)
+    const enumerations = readEnumerations(repoRoot, opts.packageName)
+    const missing = computeMissing(hostVersions, enumerations)
 
-  if (opts.check) {
-    console.log(JSON.stringify({ missing, changedFiles: [], inserted: [] }, null, 2))
-    if (missing.length > 0) {
-      process.stderr.write(`MISS  ${opts.packageName} 缺宿主版本: ${missing.join(', ')}\n`)
-      process.exitCode = 2
+    if (opts.check) {
+      stdout.write(JSON.stringify({ missing, changedFiles: [], inserted: [] }, null, 2) + '\n')
+      if (missing.length > 0) {
+        stderr.write(`MISS  ${opts.packageName} 缺宿主版本: ${missing.join(', ')}\n`)
+        setExitCode(2)
+      }
+      return
     }
-    return
-  }
-  if (missing.length === 0) {
-    console.log(JSON.stringify({ missing: [], changedFiles: [], inserted: [] }, null, 2))
-    return
-  }
+    if (missing.length === 0) {
+      stdout.write(JSON.stringify({ missing: [], changedFiles: [], inserted: [] }, null, 2) + '\n')
+      return
+    }
 
-  const result = applyInsertions(repoRoot, opts.packageName, hostVersions)
-  // 补齐后复检:半应用(例如状态未升级)必须在跑 L1 前暴露,不能靠第二次运行"看起来幂等"
-  const remaining = computeMissing(hostVersions, readEnumerations(repoRoot, opts.packageName))
-  if (remaining.length > 0) {
-    process.stderr.write(`FAIL  补齐后仍有未纳表版本: ${remaining.join(', ')}\n`)
-    console.log(JSON.stringify(result, null, 2))
-    process.exitCode = 1
-    return
-  }
-  const l1 = runL1(repoRoot, pkgDir)
-  if (!l1.ok) {
-    process.stderr.write('FAIL  补齐后 L1 未通过,改动保留供人工核对(不自动回滚):\n')
-    for (const failure of l1.failures) {
-      process.stderr.write(`\n[${failure.label}] exit ${failure.status ?? failure.signal}\n${failure.output}\n`)
+    const result = applyInsertions(repoRoot, opts.packageName, hostVersions)
+    // 补齐后复检:半应用(例如状态未升级)必须在跑 L1 前暴露,不能靠第二次运行"看起来幂等"
+    const remaining = computeMissing(hostVersions, readEnumerations(repoRoot, opts.packageName))
+    if (remaining.length > 0) {
+      stderr.write(`FAIL  补齐后仍有未纳表版本: ${remaining.join(', ')}\n`)
+      stdout.write(JSON.stringify(result, null, 2) + '\n')
+      setExitCode(1)
+      return
     }
+    const l1 = runL1(repoRoot, pkgDir, { spawn })
+    if (!l1.ok) {
+      stderr.write('FAIL  补齐后 L1 未通过,改动保留供人工核对(不自动回滚):\n')
+      for (const failure of l1.failures) {
+        stderr.write(`\n[${failure.label}] exit ${failure.status ?? failure.signal}\n${failure.output}\n`)
+      }
+    }
+    stdout.write(JSON.stringify(result, null, 2) + '\n')
+    if (!l1.ok) setExitCode(3)
+  } catch (error) {
+    stderr.write(`FAIL  ${error.message}\n`)
+    setExitCode(error instanceof EnumCheckError ? error.exitCode : 1)
   }
-  console.log(JSON.stringify(result, null, 2))
-  if (!l1.ok) process.exitCode = 3
 }
 
 const invokedDirectly = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) {
-  main(process.argv.slice(2)).catch((error) => {
-    process.stderr.write(`FAIL  ${error.message}\n`)
-    process.exitCode = error instanceof EnumCheckError ? error.exitCode : 1
-  })
+  runEnumCheck(process.argv.slice(2))
 }

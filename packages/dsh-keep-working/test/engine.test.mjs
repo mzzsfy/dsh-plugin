@@ -2029,6 +2029,85 @@ test('E-Q3 next-step 只有运行时上下文:不算排队,仍发错误文案', 
   assert.match(textOf(h.sent[0]), /^继续。/)
 })
 
+test('E-Q3b 报错回合 next-step 里漏着子 agent 回灌:插队空唤醒,不追加指令', async () => {
+  // 子 agent 的 completion notice / agent message 是 steer 输入,正常由步骤边界 claim;
+  // 回合以 error 结束时驱动已 idle,next-step 不会再被任何步骤 claim,必须空唤醒带起来
+  for (const sourceKind of ['subagent-settled', 'agent-message']) {
+    const h = createHarness()
+    h.emit(turnStart(0, TURN))
+    h.emit(userMessage(1))
+    h.emit(event(2, 'agent/inbox/spliced', {
+      target: 'next-step',
+      start: 0,
+      inserted: [{
+        id: `relay-${sourceKind}`,
+        role: 'user',
+        source: { kind: sourceKind },
+        content: [{ type: 'text', text: 'Background subagent worker finished' }],
+      }],
+    }))
+    await h.emit(turnEnd(3, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }))
+    h.timers.flush()
+    assert.equal(h.sent.length, 0, `${sourceKind}: 队列里有子 agent 回灌,不再补错误文案`)
+    assert.equal(h.steered.length, 1, `${sourceKind}: 必须插队唤醒`)
+    assert.equal(isWake(h.steered[0]), true, `${sourceKind}: 唤醒消息只带空唤醒,不掺指令`)
+  }
+})
+
+test('E-Q3c 报错回合 next-step 同时有子 agent 回灌与运行时上下文:按队列唤醒', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(contextAppend(2))
+  h.emit(event(3, 'agent/inbox/spliced', {
+    target: 'next-step',
+    start: 1,
+    inserted: [{
+      id: 'relay-1',
+      role: 'user',
+      source: { kind: 'subagent-settled' },
+      content: [{ type: 'text', text: 'Background subagent finished' }],
+    }],
+  }))
+  await h.emit(turnEnd(4, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }))
+  h.timers.flush()
+  assert.equal(h.steered.length, 1)
+  assert.equal(isWake(h.steered[0]), true)
+  assert.equal(h.sent.length, 0)
+})
+
+test('E-Q3d 报错回合 next-step 只有运行时上下文:仍发错误文案', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(contextAppend(2))
+  await h.emit(turnEnd(3, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }))
+  h.timers.flush()
+  assert.equal(h.steered.length, 0, '运行时上下文不是子 agent 回灌')
+  assert.equal(h.sent.length, 1)
+})
+
+test('E-Q3e 报错回合 only next-step 子 agent 回灌且末行已结案:仍空唤醒', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  h.emit(userMessage(1))
+  h.emit(assistant(2, TURN, '已完成\nTASK_DONE'))
+  h.emit(event(3, 'agent/inbox/spliced', {
+    target: 'next-step',
+    start: 0,
+    inserted: [{
+      id: 'relay-2',
+      role: 'user',
+      source: { kind: 'subagent-settled' },
+      content: [{ type: 'text', text: 'Background subagent finished' }],
+    }],
+  }))
+  await h.emit(turnEnd(4, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }))
+  h.timers.flush()
+  assert.equal(h.steered.length, 1, '结案标记不能替代唤醒')
+  assert.equal(isWake(h.steered[0]), true)
+})
+
 test('E-Q4 中断回合有排队输入:插队唤醒而不是中断文案', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))

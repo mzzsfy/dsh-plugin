@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { check, parsePatchRows, rangeMismatch } from '../scripts/check-common-tools.mjs'
@@ -72,10 +72,27 @@ test('Given 范围形态 When 校验 Then 只接受同 minor 且下限不高于�
   assert.match(rangeMismatch('0.4.0', '0.4.0'), /形态/)
 })
 
-test('Given 真实仓库 When 整检 Then 零问题且有十个消费方', () => {
+test('Given 真实仓库 When 整检 Then 零问题且消费方清单自洽', () => {
   const { problems, consumers } = check()
   assert.deepEqual(problems, [])
-  assert.equal(consumers.length, 10)
+  // 不写死数量: 从仓库现状独立推导"哪些包声明了依赖或引用了 common-tools", 与整检结果逐项对齐
+  const packagesRoot = new URL('../packages/', import.meta.url)
+  const derived = []
+  for (const dir of readdirSync(packagesRoot, { withFileTypes: true })) {
+    if (!dir.isDirectory() || dir.name === 'dsh-common-tools') continue
+    const manifestPath = new URL(`../packages/${dir.name}/package.json`, import.meta.url)
+    if (!existsSync(manifestPath)) continue
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    const declared = Boolean(manifest.dependencies?.['@mzzsfy/dsh-common-tools'])
+    const clientPath = new URL(`../packages/${dir.name}/src/client.js`, import.meta.url)
+    const source = existsSync(clientPath) ? readFileSync(clientPath, 'utf8') : ''
+    const patchPath = new URL(`../packages/${dir.name}/cordis.patch.yml`, import.meta.url)
+    const patchText = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
+    const hasRow = patchText.includes('@mzzsfy/dsh-common-tools')
+    if (declared || hasRow || source.includes('@mzzsfy/dsh-common-tools')) derived.push(dir.name)
+  }
+  assert.ok(derived.length > 0, '仓库里至少应有一个 common-tools 消费方')
+  assert.deepEqual([...consumers].sort(), derived.sort())
 })
 
 test('Given 声明要 patch 但文件不存在 When 整检 Then 报出装载行不会生效', t => {

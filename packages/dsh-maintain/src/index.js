@@ -49,6 +49,7 @@ import {
   updateProgressPhase,
 } from './progress.mjs'
 import { ONLINE_UPGRADE_DISABLED, runPreflight } from './preflight.mjs'
+import { readRecoveryView, recoverOperation, refusalOf, RecoveryRefusedError } from './recovery.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
 export const name = 'dsh-maintain'
@@ -268,6 +269,7 @@ export const API_PATHS = Object.freeze({
   SAFE_MODE_WHITELIST: '/api/maintain/safe-mode-whitelist',
   PLUGINS: '/api/maintain/plugins',
   UPGRADE: '/api/maintain/upgrade',
+  RECOVER: '/api/maintain/upgrade/recover',
   RECEIPT_ACK: '/api/maintain/upgrade/receipt-ack',
   PREFLIGHT: '/api/maintain/preflight',
   SAFE_MODE_RESTORE: '/api/maintain/safe-mode/restore',
@@ -645,6 +647,84 @@ export function apply(ctx, config, dependencies = {}) {
   const runPreflightImpl = typeof dependencies.runPreflight === 'function'
     ? dependencies.runPreflight
     : runPreflight
+  const recoveryDependencies = {
+    listProcessesImpl: typeof dependencies.listProcesses === 'function' ? dependencies.listProcesses : undefined,
+    readEvidence: typeof dependencies.readProcessEvidence === 'function' ? dependencies.readProcessEvidence : undefined,
+    bootTimeMs: dependencies.bootTimeMs,
+    now: dependencies.now,
+  }
+  async function currentRecovery(layout, profileId) {
+    if (!layout) return null
+    try {
+      return await readRecoveryView({
+        layout,
+        runningPackage: managedInstall.runningPackage ?? managedInstall.originalPackage,
+        profileId,
+        currentProcessPid: process.pid,
+        ...Object.fromEntries(Object.entries(recoveryDependencies).filter(([, value]) => value !== undefined)),
+      })
+    } catch (error) {
+      return { kind: 'blocked', operationId: null, summary: '无法读取恢复状态: ' + (error?.message ?? error), details: [], canRecover: false }
+    }
+  }
+  async function autoRecoverIfPossible(layout, profileId, { ownedUpgradeGate = false } = {}) {
+    const view = await currentRecovery(layout, profileId)
+    if (view?.kind !== 'recoverable' || view.canRecover !== true) return view
+    if (disposed || maintenance.recoverRunning || maintenance.restoringPlugins
+      || maintenance.restartChecking || maintenance.restartScheduled
+      || (!ownedUpgradeGate && (maintenance.upgrade.running || maintenance.upgradeStarting))) return null
+    maintenance.recoverRunning = true
+    try {
+      const confirmed = await currentRecovery(layout, profileId)
+      if (confirmed?.kind !== 'recoverable' || confirmed.canRecover !== true || confirmed.operationId !== view.operationId) return confirmed
+      const auto = await recoverOperation({
+        layout,
+        operationId: confirmed.operationId,
+        runningPackage: managedInstall.runningPackage ?? managedInstall.originalPackage,
+        profileId,
+        ...Object.fromEntries(Object.entries(recoveryDependencies).filter(([, value]) => value !== undefined)),
+      })
+      audit('recovery', 'auto-' + auto.recovery.kind, 'operationId=' + confirmed.operationId)
+      return auto.recovery
+    } catch (error) {
+      audit('recovery', 'auto-blocked', 'operationId=' + view.operationId + ' reason=' + singleLine(refusalOf(error).summary))
+      return refusalOf(error)
+    } finally {
+      maintenance.recoverRunning = false
+    }
+  }
+  async function runAutoRecovery(layout, profileId) {
+    if (disposed || maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.recoverRunning
+      || maintenance.restoringPlugins || maintenance.restartChecking || maintenance.restartScheduled) {
+      return null
+    }
+    const view = await currentRecovery(layout, profileId)
+    if (view?.kind !== 'recoverable' || view.canRecover !== true) return view
+    if (disposed || maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.recoverRunning
+      || maintenance.restoringPlugins || maintenance.restartChecking || maintenance.restartScheduled) {
+      return null
+    }
+    maintenance.recoverRunning = true
+    try {
+      const confirmed = await currentRecovery(layout, profileId)
+      if (confirmed?.kind !== 'recoverable' || confirmed.canRecover !== true || confirmed.operationId !== view.operationId) return confirmed
+      return await recoverOperation({
+        layout,
+        operationId: confirmed.operationId,
+        runningPackage: managedInstall.runningPackage ?? managedInstall.originalPackage,
+        profileId,
+        ...Object.fromEntries(Object.entries(recoveryDependencies).filter(([, value]) => value !== undefined)),
+      }).then((auto) => {
+        audit('recovery', 'auto-' + auto.recovery.kind, 'operationId=' + confirmed.operationId)
+        return auto.recovery
+      })
+    } catch (error) {
+      audit('recovery', 'auto-blocked', 'operationId=' + view.operationId + ' reason=' + singleLine(refusalOf(error).summary))
+      return refusalOf(error)
+    } finally {
+      maintenance.recoverRunning = false
+    }
+  }
   let layoutPromise = null
   async function getLayout() {
     if (managedInstall.error !== null) throw new Error(managedInstall.error)
@@ -789,6 +869,7 @@ export function apply(ctx, config, dependencies = {}) {
     const upgradeView = upgrade.running
       ? { running: true, last: visibleLast, progress, historical: false }
       : { running: false, last: visibleLast, historical: visibleLast?.historical === true }
+    const recovery = await currentRecovery(layout, profileId)
     const cfg = readSettings(ctx, config)
     const judged = judgeNow()
     return {
@@ -818,6 +899,7 @@ export function apply(ctx, config, dependencies = {}) {
       upgradePluginsAvailable: false,
       safeModeUpgradeAvailable: coldAvailable(),
       pluginUpgradeMode: 'disabled',
+      recovery,
       tags: snapshot.tags,
       channelLatest: judged.channelLatest,
       // 非法 semver 的 tag(远端可控)不得让安装按钮可用:宿主入口按精确版本拒绝
@@ -839,6 +921,19 @@ export function apply(ctx, config, dependencies = {}) {
 
   let disposed = false
   ctx.effect(() => () => { disposed = true }, 'dsh-maintain upgrade guard')
+  ctx.effect(() => {
+    let cancelled = false
+    void Promise.all([profileIdReady, runningVersionReady]).then(async ([profileId]) => {
+      if (!profileId || disposed || maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.recoverRunning
+        || maintenance.restoringPlugins || maintenance.restartChecking || maintenance.restartScheduled) return
+      const layout = await getLayout().catch(() => null)
+      if (!layout || disposed) return
+      await runAutoRecovery(layout, profileId)
+    }).catch((error) => {
+      console.warn('[dsh-maintain] 启动恢复失败: ' + singleLine(error?.message ?? error))
+    })
+    return () => { cancelled = true }
+  }, 'dsh-maintain startup recovery')
 
   function assertUpgradeAttached() {
     if (disposed) throw new Error('维护插件已卸载，已停止尚未提交的升级')
@@ -933,11 +1028,11 @@ export function apply(ctx, config, dependencies = {}) {
     return { ...plan, whitelist: [...new Set(whitelist)].sort(), explicit, capacityError }
   }
 
-  async function assertNoUnfinishedColdSelection(layout) {
+  function assertNoUnfinishedColdSelection(layout) {
     if (!layout) return
     try {
       const record = JSON.parse(readFileSync(join(layout.root, SAFE_MODE_FILE), 'utf8'))
-      if (record?.kind === 'cold') throw new Error('存在未处理的冷安全模式记录，请先处理后再升级')
+      if (record?.kind === 'cold') throw Object.assign(new Error('存在未处理的冷安全模式记录，请先处理后再升级'), { code: 'COLD_RECORD_PENDING' })
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error
     }
@@ -1405,9 +1500,9 @@ export function apply(ctx, config, dependencies = {}) {
           sendJson(res, 409, { error })
           return
         }
-        if (maintenance.restoringPlugins) {
-          audit('upgrade', 'rejected', 'reason=plugin-restore-running')
-          sendJson(res, 409, { error: '正在恢复插件，禁止升级' })
+        if (maintenance.restoringPlugins || maintenance.recoverRunning) {
+          audit('upgrade', 'rejected', 'reason=' + (maintenance.restoringPlugins ? 'plugin-restore-running' : 'recovery-running'))
+          sendJson(res, 409, { error: maintenance.restoringPlugins ? '正在恢复插件，禁止升级' : '正在恢复升级状态，禁止升级' })
           return
         }
         // 与重启调度双向互斥:restartScheduled 置位到进程终止的窗口内触发升级,
@@ -1456,6 +1551,17 @@ export function apply(ctx, config, dependencies = {}) {
         let environment
         try {
           if (!safeMode) await assertNoUnfinishedColdSelection(preflightLayout)
+        } catch (error) {
+          sendJson(res, 409, { error: error.message })
+          return
+        }
+        const pendingRecovery = await autoRecoverIfPossible(preflightLayout, profileId, { ownedUpgradeGate: true })
+        if (pendingRecovery?.kind === 'blocked' || pendingRecovery?.kind === 'recoverable') {
+          audit('upgrade', 'rejected', 'reason=recovery-pending')
+          sendJson(res, 409, { error: '存在待恢复的升级操作: ' + pendingRecovery.summary + '；请先恢复或核验', recovery: pendingRecovery, checks: [{ id: 'recovery', label: '升级恢复', status: 'block', detail: pendingRecovery.summary }, { id: 'lock', label: '升级锁', status: 'block', detail: 'upgrade.lock 残留，需恢复或人工核验' }] })
+          return
+        }
+        try {
           environment = await runPreflightImpl({
             targetVersion,
             layout: preflightLayout,
@@ -1566,6 +1672,59 @@ export function apply(ctx, config, dependencies = {}) {
       }),
     },
     {
+      path: API_PATHS.RECOVER,
+      handler: route('POST', async (req, res) => {
+        const body = await readJsonBody(req)
+        const operationId = typeof body.operationId === 'string' ? body.operationId.trim() : ''
+        if (operationId.length === 0) {
+          sendJson(res, 400, { error: 'operationId 不能为空' })
+          return
+        }
+        if (maintenance.recoverRunning) {
+          sendJson(res, 409, { error: '恢复正在进行中' })
+          return
+        }
+        if (maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.restartChecking || maintenance.restartScheduled) {
+          sendJson(res, 409, { error: '升级或重启进行中,禁止恢复' })
+          return
+        }
+        if (disposed) {
+          sendJson(res, 409, { error: '维护插件已卸载,已停止恢复' })
+          return
+        }
+        let layout
+        try { layout = await getLayout() } catch (error) {
+          sendJson(res, 409, { error: '受管安装不可用: ' + (error?.message ?? error) })
+          return
+        }
+        const profileId = await profileIdReady
+        maintenance.recoverRunning = true
+        try {
+          const result = await recoverOperation({
+            layout,
+            operationId,
+            runningPackage: managedInstall.runningPackage ?? managedInstall.originalPackage,
+            profileId,
+            ...Object.fromEntries(Object.entries(recoveryDependencies).filter(([, value]) => value !== undefined)),
+          })
+          audit('recovery', result.recovery.kind === 'recovered' ? 'recovered' : 'blocked', 'operationId=' + operationId)
+          const status = result.recovery.kind === 'recovered' ? 200 : 409
+          sendJson(res, status, { recovery: result.recovery, ...(status === 409 ? { error: result.recovery.summary } : {}) })
+        } catch (error) {
+          const recovery = refusalOf(error)
+          audit('recovery', 'blocked', 'operationId=' + operationId + ' reason=' + singleLine(recovery.summary))
+          if (error instanceof RecoveryRefusedError || error?.status === 409) {
+            sendJson(res, 409, { error: recovery.summary, recovery })
+            return
+          }
+          const busy = error?.code === 'STATE_LOCK_BUSY'
+          sendJson(res, busy ? 409 : 500, { error: error?.message ?? String(error), recovery })
+        } finally {
+          maintenance.recoverRunning = false
+        }
+      }),
+    },
+    {
       path: API_PATHS.PREFLIGHT,
       handler: route('POST', async (req, res) => {
         if (maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.restartScheduled || maintenance.restartChecking) {
@@ -1587,6 +1746,8 @@ export function apply(ctx, config, dependencies = {}) {
           try { layout = await getLayout() } catch (error) { layoutError = error?.message ?? String(error) }
         }
         let report
+        const profileId = await profileIdReady
+        const recoveryView = await currentRecovery(layout, profileId)
         try {
           report = await runPreflightImpl({
             targetVersion,
@@ -1599,6 +1760,7 @@ export function apply(ctx, config, dependencies = {}) {
             registryBase: readSettings(ctx, config).registryBase,
             requiredBytes: null,
             fetchVersionManifestImpl: fetchTargetManifest,
+            recovery: recoveryView,
           })
         } catch (error) {
           sendJson(res, 409, { error: '预检失败: ' + (error?.message ?? String(error)), checks: [] })
@@ -1606,7 +1768,6 @@ export function apply(ctx, config, dependencies = {}) {
         }
         let plan
         let reason = null
-        const profileId = await profileIdReady
         try {
           plan = await coldPlan(layout, profileId, whitelistOverride, { preview: true })
           reason = plan.capacityError
@@ -1628,20 +1789,25 @@ export function apply(ctx, config, dependencies = {}) {
           else if (safeMode && retained.length > 0) reason = '保留项与目标版本不兼容: ' + retained.map(row => row.name).join(', ')
         }
         const okWithSafeMode = Boolean(plan && !plan.capacityError && report.pluginScanAvailable === true && report.environmentOk === true && retained.length === 0)
+        const recoveryBlocked = Boolean(recoveryView && (recoveryView.kind === 'blocked' || recoveryView.kind === 'recoverable'))
+        const okWithSafeModeEffective = okWithSafeMode && !recoveryBlocked
         if (safeMode && plan) {
           const i = checks.findIndex(check => check.id === 'plugins')
           if (i !== -1) checks[i] = { ...checks[i], status: reason === null ? 'warn' : 'block', detail: reason ?? '安全模式将停用 ' + plan.disabled.length + ' 个第三方插件' }
         }
         if (safeMode && !plan && normalBlock === null) checks.push({ id: 'cold-plan', label: '冷启动选择', status: 'block', detail: reason })
+        if (recoveryBlocked) {
+          checks.push({ id: 'recovery', label: '升级恢复', status: 'block', detail: recoveryView.summary })
+        }
         const summary = Object.fromEntries(['pass', 'warn', 'block'].map(status => [status, checks.filter(check => check.status === status).length]))
         sendJson(res, 200, {
           ...report, checks, summary,
-          ok: safeMode ? okWithSafeMode : normalOk,
-          ...(safeMode ? { normalOk } : {}),
-          okWithSafeMode,
+          ok: safeMode ? okWithSafeModeEffective : normalOk && !recoveryBlocked,
+          ...(safeMode ? { normalOk: normalOk && !recoveryBlocked } : {}),
+          okWithSafeMode: okWithSafeModeEffective,
           safeMode: {
             available: Boolean(plan), reason, candidates: plan?.disabled ?? [], options: plan?.options ?? [], protected: [],
-            ...(okWithSafeMode && safeMode ? { fingerprint: coldFingerprint(profileId, targetVersion, plan) } : {}),
+            ...(okWithSafeModeEffective && safeMode ? { fingerprint: coldFingerprint(profileId, targetVersion, plan) } : {}),
           },
         })
       }),
@@ -1649,8 +1815,8 @@ export function apply(ctx, config, dependencies = {}) {
     {
       path: API_PATHS.SAFE_MODE_RESTORE,
       handler: route('POST', async (req, res) => {
-        if (maintenance.restoringPlugins || maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.restartScheduled || maintenance.restartChecking) {
-          sendJson(res, 409, { error: maintenance.restoringPlugins ? '正在恢复插件' : maintenance.restartChecking || maintenance.restartScheduled ? '重启已调度或正在核验,禁止恢复插件' : '升级进行中,禁止恢复插件' })
+        if (maintenance.restoringPlugins || maintenance.upgrade.running || maintenance.upgradeStarting || maintenance.restartScheduled || maintenance.restartChecking || maintenance.recoverRunning) {
+          sendJson(res, 409, { error: maintenance.restoringPlugins ? '正在恢复插件' : maintenance.recoverRunning ? '正在恢复升级状态' : maintenance.restartChecking || maintenance.restartScheduled ? '重启已调度或正在核验,禁止恢复插件' : '升级进行中,禁止恢复插件' })
           return
         }
         maintenance.restoringPlugins = true
@@ -1735,9 +1901,9 @@ export function apply(ctx, config, dependencies = {}) {
         const requestBody = rawBody ? parseJsonBody(rawBody) : {}
         // 与升级门闩互斥:升级子进程经 detached+unref 存活于宿主死后,
         // 重启后新宿主门闩归零会放行第二次升级,双 npm install 并发写全局目录
-        if (maintenance.restoringPlugins) {
-          audit('restart', 'rejected', 'reason=plugin-restore-running')
-          sendJson(res, 409, { error: '正在恢复插件，禁止重启' })
+        if (maintenance.restoringPlugins || maintenance.recoverRunning) {
+          audit('restart', 'rejected', 'reason=' + (maintenance.restoringPlugins ? 'plugin-restore-running' : 'recovery-running'))
+          sendJson(res, 409, { error: maintenance.restoringPlugins ? '正在恢复插件，禁止重启' : '正在恢复升级状态，禁止重启' })
           return
         }
         if (maintenance.upgrade.running || maintenance.upgradeStarting) {

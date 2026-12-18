@@ -9,6 +9,7 @@ const source = clientSource()
 const installDisabled = extractLogic('installDisabled')
 const canStartInstall = extractLogic('canStartInstall', { installDisabled })
 const preflightSummaryLine = extractLogic('preflightSummaryLine')
+const preflightRecoveryBlock = extractLogic('preflightRecoveryBlock')
 const orderPreflightChecks = extractLogic('orderPreflightChecks')
 const dialogSource = source.slice(source.indexOf('function UpgradeDialog('), source.indexOf('// release 正文'))
 const preflightUrl = '/api/maintain/preflight'
@@ -37,6 +38,7 @@ function mountDialog(status = {}) {
   const queuedEffects = []
   const requests = []
   const confirmations = []
+  const recoveries = []
   let stateIndex
   let effectIndex
   const scope = {
@@ -57,7 +59,8 @@ function mountDialog(status = {}) {
       }
     },
     switchToggle: loadFunction('function switchToggle(', '// 安装确认弹窗', { h }),
-    buildInstallChangeLine: () => '', canStartInstall, preflightSummaryLine, orderPreflightChecks, PREFLIGHT_URL: preflightUrl,
+    buildInstallChangeLine: () => '', canStartInstall, preflightSummaryLine, preflightRecoveryBlock, orderPreflightChecks, PREFLIGHT_URL: preflightUrl,
+    RecoveryCopyButton: () => null,
     post(url, payload) {
       const request = deferred()
       requests.push({ url, payload, resolve: request.resolve, reject: request.reject })
@@ -69,7 +72,8 @@ function mountDialog(status = {}) {
     stateIndex = 0
     effectIndex = 0
     return dialogNodes(dialog({ status: { channelLatest: targetVersion, ...status }, busy: {}, restarting: false,
-      onConfirm: (...args) => confirmations.push(args) }))
+      onConfirm: (...args) => confirmations.push(args),
+      onRecoverRecovery: (...args) => recoveries.push(args) }))
   }
   function commit() {
     const nodes = render()
@@ -77,7 +81,7 @@ function mountDialog(status = {}) {
     return nodes
   }
   commit()
-  return { render, commit, requests, confirmations }
+  return { render, commit, requests, confirmations, recoveries }
 }
 
 function dialogNodes(node) {

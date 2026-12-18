@@ -139,15 +139,29 @@ export function apply(ctx, config) {
 
   // tool_search 注册(折叠入口,隐式白名单 INV-12):行退场随 effect 注销,
   // 系统回到「没装本包」的世界;register 面或可见面(definitions 0.2.2+ /
-  // view 旧代际)缺失、注册条目形态不符 → 宿主代际漂移,注销并干净禁用
-  // (零动作)。检索面 = 模型本步准入面(definitions(scope, toolSet),宿主已
-  // 解析 when/restrict);旧代际无 toolSet,退回注册视图(view(scope).visible)。
+  // view 旧代际 / visible 0.3.x+)缺失、注册条目形态不符 → 宿主代际漂移,
+  // 注销并干净禁用(零动作)。检索面 = 0.2.2+ definitions(scope, toolSet);
+  // 0.3.x 无 toolSet,模型步内取 exec.toolStep.declarations,否则 getAll(scope)
+  // (root 声明面,与 0.2 的 definitions 同义);无 root 装配退回 visible(scope)
+  // 注册视图;更早代际退回注册视图(view(scope).visible)。
   const toolsService = ctx.get('tools')
   const visibleDefinitions = typeof toolsService?.definitions === 'function'
     ? (exec) => toolsService.definitions(exec?.agent, exec?.toolSet)
-    : typeof toolsService?.view === 'function'
-      ? (exec) => [...toolsService.view(exec?.agent).visible.values()]
-      : undefined
+    : typeof toolsService?.visible === 'function'
+      ? (exec) => {
+          const declarations = exec?.toolStep?.declarations
+          if (Array.isArray(declarations)) return declarations
+          try {
+            return toolsService.getAll(exec?.agent)
+          } catch (error) {
+            // 只兜「无 root 装配」;同名冲突等组合错误必须照常外抛
+            if (error?.name !== 'ToolRegistryUnavailableError') throw error
+            return [...toolsService.visible(exec?.agent).values()]
+          }
+        }
+      : typeof toolsService?.view === 'function'
+        ? (exec) => [...toolsService.view(exec?.agent).visible.values()]
+        : undefined
   if (typeof toolsService?.register === 'function' && visibleDefinitions !== undefined) {
     const searchTool = buildSearchTool((exec) => new Map(
       visibleDefinitions(exec).map((definition) => [definition.name, definition]),
@@ -166,7 +180,7 @@ export function apply(ctx, config) {
   } else {
     // 注册面是唯一必需项;可见面缺失同样无法工作。
     // apply 时层可能为空(形态不可判定),这里直接零动作,不留监听/装饰器
-    ctx.logger?.warn?.('tool-gate: tools.register 或可见面(definitions/view)缺失,宿主代际不符,干净禁用(零动作)')
+    ctx.logger?.warn?.('tool-gate: tools.register 或可见面(definitions/view/visible)缺失,宿主代际不符,干净禁用(零动作)')
     return
   }
   // ---- 降级折叠(INV-10):llm 服务软依赖,缺失 = 只打标不折叠 ----

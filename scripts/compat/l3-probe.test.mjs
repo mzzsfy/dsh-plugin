@@ -378,7 +378,7 @@ const inventorySnapshot = (moduleName) => ({
   ],
 })
 
-const verdictWith = (activation) => judgePackage('dsh-shared-terminal', {
+const verdictWith = (activation) => judgePackage('dsh-tunnel', {
   results: [
     { name: 'open-entry', ok: true, value: {} },
     {
@@ -393,7 +393,7 @@ const verdictWith = (activation) => judgePackage('dsh-shared-terminal', {
 })
 
 test('judgePackage:activation 走宿主清单快照时只判 liveAll,降级痕迹进 verdict', () => {
-  const verdict = verdictWith(inventorySnapshot('@mzzsfy/dsh-shared-terminal'))
+  const verdict = verdictWith(inventorySnapshot('@mzzsfy/dsh-tunnel'))
   assert.equal(verdict.activation.source, 'plugin-inventory')
   assert.equal(verdict.activation.findingsAvailable, false)
   assert.equal(verdict.activation.findingsCount, -1)
@@ -431,14 +431,14 @@ test('judgePackage:清单缺被测包时 liveAll=false 判失败,不静默通过
 
 test('judgePackage:全源失败(source=null)时注入快照保留 attempts 并判失败', () => {
   // readL3Activation 全源失败的 fail-closed 返回(activation 参数注入路径)
-  const verdict = judgePackage('dsh-shared-terminal', {
+  const verdict = judgePackage('dsh-tunnel', {
     results: [],
     consoleErrors: [],
     consoleDetails: [],
   }, {
     activation: {
     liveAll: false,
-    notLive: ['@mzzsfy/dsh-shared-terminal'],
+    notLive: ['@mzzsfy/dsh-tunnel'],
     live: [],
     findingsAvailable: false,
     findingsCount: -1,
@@ -457,7 +457,7 @@ test('judgePackage:全源失败(source=null)时注入快照保留 attempts 并�
 })
 
 test('buildSteps:activation 步不含页面内 /dsh-market/installed 取数,采集由页内清单 RPC 承担', () => {
-  const steps = buildSteps('dsh-shared-terminal', { workDir: '.compat/0.3.0-rc.2' })
+  const steps = buildSteps('dsh-tunnel', { workDir: '.compat/0.3.0-rc.2' })
   const step = steps.find((entry) => entry.name === 'activation')
   assert.notEqual(step, undefined)
   assert.notEqual(step.eval, undefined, 'activation 步仍是页面内采集(eval 由 l3-probe 求值)')
@@ -465,7 +465,7 @@ test('buildSteps:activation 步不含页面内 /dsh-market/installed 取数,采�
 })
 
 test('buildSteps:activation 页内采集请求宿主清单 RPC 且携带鉴权信封', () => {
-  const steps = buildSteps('dsh-shared-terminal', { workDir: '.compat/0.3.0-rc.2' })
+  const steps = buildSteps('dsh-tunnel', { workDir: '.compat/0.3.0-rc.2' })
   const step = steps.find((entry) => entry.name === 'activation')
   assert.equal(String(step.eval).includes('pluginInventory/list'), true)
   assert.equal(String(step.eval).includes('client-request'), true)

@@ -983,6 +983,7 @@ const MESSAGES_ZH = {
   subagentColOutput: '输出',
   subagentColCacheRead: '缓存读取',
   subagentColCacheWrite: '缓存写入',
+  subagentColHitRate: '缓存命中率',
   subagentColTotal: '合计 Token',
   subagentColCost: '费用',
   subagentTotal: '合计',
@@ -1382,6 +1383,7 @@ const MESSAGES_EN = {
   subagentColOutput: 'Output',
   subagentColCacheRead: 'Cache read',
   subagentColCacheWrite: 'Cache write',
+  subagentColHitRate: 'Cache hit rate',
   subagentColTotal: 'Total tokens',
   subagentColCost: 'Cost',
   subagentTotal: 'Total',
@@ -3438,6 +3440,9 @@ function subagentUsageViewOf(detail, t, currency) {
     output: formatBucket(row.buckets?.outputTokens),
     cacheRead: formatBucket(row.buckets?.cacheReadTokens),
     cacheWrite: formatBucket(row.buckets?.cacheWriteTokens),
+    hitRate: row.buckets === null
+      ? COST_PLACEHOLDER
+      : cacheRateText(row.buckets.cacheReadTokens, row.buckets.inputTokens + row.buckets.cacheWriteTokens),
     total: row.tokens === null ? COST_PLACEHOLDER : formatBucket(row.tokens),
     amount: row.cost === null ? COST_PLACEHOLDER : formatPanelCost(row.cost, currency),
     note: row.missing ? t('subagentMissingRow') : row.summaryOnly ? t('subagentSummaryOnly') : null,
@@ -4726,8 +4731,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-subagent-entry{display:inline-flex;align-items:center;gap:4px;margin:0;padding:0;border:0;background:transparent;color:var(--dsw-alias-state-business-primary);font:inherit;line-height:inherit;cursor:pointer;text-align:left}
 .ud-subagent-entry:hover{text-decoration:underline}
 .ud-subagent-entry:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px;border-radius:var(--dsw-radius-sm)}
-.ud-subagent-modal{width:min(920px,100%)}
-.ud-subagent-table{min-width:900px}
+.ud-subagent-modal{width:min(1000px,100%)}
+.ud-subagent-table{min-width:980px}
 .ud-subagent-table th:first-child,.ud-subagent-table td:first-child{width:auto}
 .ud-subagent-name{overflow:hidden;text-overflow:ellipsis}
 .ud-subagent-note{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:15px}
@@ -5915,7 +5920,7 @@ ${HUD_CSS}
           if (previous?.isConnected) previous.focus()
         }
       }, [])
-      const headers = ['subagentColTitle', 'subagentColModel', 'subagentColInput', 'subagentColOutput', 'subagentColCacheRead', 'subagentColCacheWrite', 'subagentColTotal', 'subagentColCost']
+      const headers = ['subagentColTitle', 'subagentColModel', 'subagentColInput', 'subagentColOutput', 'subagentColCacheRead', 'subagentColCacheWrite', 'subagentColHitRate', 'subagentColTotal', 'subagentColCost']
       return h('div', {
         className: 'ud-request-backdrop',
         onMouseDown: (event) => { if (event.target === event.currentTarget) closeRefValue.current?.() },
@@ -5941,7 +5946,7 @@ ${HUD_CSS}
         h('div', { className: 'ud-request-table-wrap' },
           h('table', { className: 'ud-request-table ud-subagent-table' },
             h('colgroup', null,
-              ['240px', '180px', '88px', '72px', '72px', '72px', '96px', '88px'].map((width, index) => h('col', { key: index, style: { width } }))),
+              ['200px', '132px', '88px', '72px', '72px', '72px', '80px', '96px', '88px'].map((width, index) => h('col', { key: index, style: { width } }))),
             h('thead', null, h('tr', null, headers.map((key) => h('th', { key, scope: 'col' }, t(key))))),
             h('tbody', null,
               view.rows.length > 0
@@ -5954,9 +5959,10 @@ ${HUD_CSS}
                     h('td', { className: 'ud-request-number' }, row.output),
                     h('td', { className: 'ud-request-number' }, row.cacheRead),
                     h('td', { className: 'ud-request-number' }, row.cacheWrite),
+                    h('td', { className: 'ud-request-number' }, row.hitRate),
                     h('td', { className: 'ud-request-number' }, row.total),
                     h('td', { className: 'ud-request-price' }, row.amount)))
-                : h('tr', null, h('td', { colSpan: 8, className: 'ud-request-empty' }, view.empty))))),
+                : h('tr', null, h('td', { colSpan: 9, className: 'ud-request-empty' }, view.empty))))),
         h('div', { className: 'ud-request-foot' },
           h('span', null, view.footnotes.length > 0 ? view.footnotes.join(' · ') : ''),
           h('span', null, `${t('subagentTotal')} ${view.totals.tokens} tok${view.totals.amount === COST_PLACEHOLDER ? '' : ` · ${view.totals.amount}`}`))))

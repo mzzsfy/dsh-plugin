@@ -27,7 +27,7 @@ import {
   producedEvidence,
 } from './goal-gate.mjs'
 import { renderGoalRound } from './goal-round.mjs'
-import { hasPendingMessage, pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
+import { hasPendingMessage, pendingAfterFailure, pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, tailInbox, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { resumeText, tailVerdict } from './scan.mjs'
 import { randomUUID } from 'node:crypto'
@@ -355,6 +355,11 @@ export function createEngine({
       // 队列里排着人的指令,结案标记也不能让队列躺着
       return { reason: 'queued', text: QUEUE_WAKE_TEXT, queued: true, wakeOnly: true }
     }
+    // next-step 里漏网的子 agent 回灌:失败回合已把驱动置 idle,没有步骤边界 claim 它,
+    // 下一次唤醒时作为 next-step 输入被同一批判取;空唤醒能把它带起来
+    if (pendingAfterFailure(events).content > 0) {
+      return { reason: 'queued', text: QUEUE_WAKE_TEXT, queued: true, wakeOnly: true }
+    }
     return decision
   }
 
@@ -481,7 +486,7 @@ export function createEngine({
         return
       }
       // 恢复消息自己也算 durable inbox 内容,只把它以外的排队输入当成人优先
-      if (pendingInbox(observed.events, recovery.messageId).content === 0) {
+      if (tailInbox(observed.events, recovery.messageId).content === 0) {
         const fallback = { reason: 'goal', text: config.continueTextInterrupted, goalDriven: true }
         if (handBackToGoal({ id: session.id, header: observed.header }, state, decision ?? fallback)) {
           finishRecovery(state)
@@ -525,7 +530,7 @@ export function createEngine({
     const verdict = tailVerdict(events, now(), config, undefined, false)
     if (!verdict.startsWith('resume:')) return undefined
     // 队列里还有别人的内容:只唤醒,不再追加恢复文案
-    if (verdict === 'resume:queued' && pendingInbox(events).content > 0) return undefined
+    if (verdict === 'resume:queued' && tailInbox(events).content > 0) return undefined
     return { reason: verdict, text: resumeText(config, verdict), queued: verdict === 'resume:queued' }
   }
 

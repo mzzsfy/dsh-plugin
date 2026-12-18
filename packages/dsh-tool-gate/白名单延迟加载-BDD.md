@@ -36,7 +36,7 @@ message 记录 tool-addition/tool-removal,dsh-llm 投影层处理会话一致性
   写入目标恒为 definition。打标/清标不改层成员资格,无需 emit
   `tools/change`,下一次 assemble 自然生效。
 - **INV-4 干净禁用**:宿主 `ctx.tools` 缺失、缺 `register` 或可见面
-  (`definitions` 0.2.2+ / `view` 旧代际)、或层内部结构
+  (`definitions` 0.2.2+ / `visible` 0.3.x+ / `view` 旧代际)、或层内部结构
   (`layers.global.tools`,NamedEntries Map + 条目形态可识别)与已知形态不符时,
   apply 打日志即返回,零动作不崩;宿主升级重构内部面后自愈路径 = 形态再探测。
   裸 definition 与 registration 包装同属已知形态,均正常工作;未知条目形态
@@ -84,10 +84,15 @@ message 记录 tool-addition/tool-removal,dsh-llm 投影层处理会话一致性
   路由,不读宿主 modelInfo/compat 内部面。
 - **INV-12 tool_search 隐式白名单**:折叠入口工具 `tool_search` 经
   `defineTool` 注册于主行全局层(effect 注销),收敛把它视作隐式白名单成员
-  永不打标;执行只读调用方本步可见面——模型步内 `exec.toolSet` 存在时用
+  永不打标;执行只读调用方本步可见面——0.2.2+ 模型步内 `exec.toolSet` 存在时用
   `tools.definitions(exec.agent, exec.toolSet)`(宿主已解析继承、restrict、
   同名遮蔽与条件注册 `when` 准入),程序化调用无 toolSet 时退回
-  `tools.view(exec.agent).visible`,无 agent 时仅全局视图。正则匹配
+  `tools.view(exec.agent).visible`,无 agent 时仅全局视图。0.3.x 无
+  `definitions`/`view`,改用 `tools.visible(exec.agent)`(Map 视图)与
+  `tools.getAll(exec.agent)`(root 声明面);模型步内 `exec.toolStep.declarations`
+  存在时以该声明集为准,无 toolStep 时先取 `getAll`(与 0.2 的 definitions
+  同义),仅无 root 装配(`ToolRegistryUnavailableError`)退回 `visible`,其它
+  组合错误照常外抛。正则匹配
   name+description,返回定义文本(name/description/parameters),模型据文本
   以正确名字与参数直接调用(宿主执行层按名查 registry,与请求 tools 列表
   无关;但请求 tools 必须含该名字,见 INV-10a)。无效 pattern 返回错误文本
@@ -128,8 +133,8 @@ message 记录 tool-addition/tool-removal,dsh-llm 投影层处理会话一致性
   停止打标」,等效临时停用而不动行。
 - `collapse`(volatile 布尔,默认 true):降级折叠总开关;false = 装饰器
   全量透传,行为回到「只打标」的旧世界(打标本身维持)。
-- 出厂白名单 = 官方核心工具集(read/edit/write/glob/grep/todo_write/
-  ask_user_question/present/web_search/skill/subagent/job_kill/read_image)
+- 出厂白名单 = 官方核心工具集(read/edit/write/glob/grep/skill/todo_write/
+  ask_user_question/subagent/job_kill/read_image)
   + 平台终端槽位:Windows = shell-select `shell` + 官方 `pwsh` 兜底,POSIX =
   官方 `bash`(shell-select 在 POSIX 全部行停用)。除 Windows `shell` 外,
   插件注入的工具不默认启用,出厂即延迟加载,用户按需勾选。

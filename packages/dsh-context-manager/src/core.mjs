@@ -19,7 +19,7 @@ export const HISTORY_SCOPES = ['prompts', 'session', 'workspace', 'global']
 export const HISTORY_PROMPTS_MAX = 100
 // 提取器输出格式版本:升级即令全部 extracts 指纹缓存失效重解压(自愈补齐新格式条目);
 // 已知边界——超 MAX_ARTIFACT 的巨产物会话对齐时直接跳过,其旧版条目不随升级补齐
-export const HISTORY_EXTRACT_VERSION = 2
+export const HISTORY_EXTRACT_VERSION = 3
 export const HISTORY_ALIGN_THROTTLE_MS = 30 * 1000
 export const HISTORY_STARTUP_DELAY_MS = 30 * 1000
 export const HISTORY_STARTUP_SCAN_LIMIT = 100
@@ -59,9 +59,10 @@ export function isSessionRunning({ agents, sessionId }) {
  * 从会话事件流提取人类输入:user/message(来源为用户本人,文本块按行拼接)与
  * command/run(斜杠命令,重组为 /name+args;args 是命令名后 verbatim rawInput,
  * 含分隔空白,recordInput: false 的命令无 args 产出裸命令名)。
- * 工具结果回填、插件注入与空白输入(纯图/空/纯空白)均不产出。
+ * 图片/文件附件块与文本块一起成条:用户带附件请求(纯图/纯文件/图文混合)也是
+ * 历史输入;无附件也无文本的空白消息仍跳过。工具结果回填与插件注入不产出。
  * @param events - readSession 返回的原始事件数组
- * @returns 条目 { text, at },时间取事件时间
+ * @returns 条目 { text, at, attachmentCount },时间取事件时间;无附件不携带附件数
  */
 export function extractUserInputs(events) {
   const entries = []
@@ -76,12 +77,16 @@ export function extractUserInputs(events) {
     if (event.type !== 'user/message') continue
     const message = event.data
     if (!message || !message.source || message.source.kind !== 'user') continue
-    const text = (message.content || [])
+    const content = message.content || []
+    const text = content
       .filter((block) => block && block.type === 'text' && block.text !== '')
       .map((block) => block.text)
       .join('\n')
-    if (text.trim() === '') continue
-    entries.push({ text, at: event.time })
+    const attachmentCount = content
+      .filter((block) => block && (block.type === 'image' || block.type === 'file'))
+      .length
+    if (text.trim() === '' && attachmentCount === 0) continue
+    entries.push({ text, at: event.time, ...(attachmentCount > 0 ? { attachmentCount } : {}) })
   }
   return entries
 }
@@ -94,11 +99,19 @@ export function extractUserInputs(events) {
  * 保护对输入里出现的每个 sid 无条件生效,故调用方必须先把已删除会话与子会话的
  * 条目从输入里剔除(host 半区批量对齐按会话清单做),否则已删除会话的开场提示词
  * 永远挤不掉。 */
+function historyEntryKey(entry) {
+  return entry.text === '' && entry.attachmentCount > 0
+    ? '\u0000' + entry.attachmentCount + '\u0000' + entry.at
+    : entry.text
+}
+
 export function aggregateInputs(entries, { limit, maxChars }) {
   const latestByText = new Map()
   for (const entry of entries || []) {
-    const known = latestByText.get(entry.text)
-    if (known === undefined || entry.at > known.at) latestByText.set(entry.text, entry)
+    // 纯附件条目 text 为空,按附件数+时间区分,避免不同图片/文件请求被合并成一条
+    const key = historyEntryKey(entry)
+    const known = latestByText.get(key)
+    if (known === undefined || entry.at > known.at) latestByText.set(key, entry)
   }
   const earliestBySid = new Map()
   for (const entry of latestByText.values()) {
@@ -107,9 +120,9 @@ export function aggregateInputs(entries, { limit, maxChars }) {
     if (known === undefined || entry.at < known.at) earliestBySid.set(entry.sid, entry)
   }
   const kept = [...latestByText.values()].sort((left, right) => right.at - left.at).slice(0, limit)
-  const keptTexts = new Set(kept.map((entry) => entry.text))
+  const keptTexts = new Set(kept.map((entry) => historyEntryKey(entry)))
   for (const first of earliestBySid.values()) {
-    if (!keptTexts.has(first.text)) kept.push(first)
+    if (!keptTexts.has(historyEntryKey(first))) kept.push(first)
   }
   return kept
     .sort((left, right) => right.at - left.at)
@@ -117,6 +130,7 @@ export function aggregateInputs(entries, { limit, maxChars }) {
       text: entry.text.slice(0, maxChars),
       at: entry.at,
       ...(entry.sid !== undefined ? { sid: entry.sid } : {}),
+      ...(entry.attachmentCount > 0 ? { attachmentCount: entry.attachmentCount } : {}),
     }))
 }
 
@@ -129,7 +143,11 @@ export function filterHistoryInputs(entries, query) {
   const list = Array.isArray(entries) ? entries : []
   const needle = String(query ?? '').trim().toLowerCase()
   if (needle === '') return list
-  return list.filter((entry) => String((entry && entry.text) ?? '').toLowerCase().includes(needle))
+  return list.filter((entry) => {
+    const text = String((entry && entry.text) ?? '')
+    if (text.toLowerCase().includes(needle)) return true
+    return entry && entry.attachmentCount > 0 && needle === '附件'
+  })
 }
 
 // ── 常用提示词:自定义顺序(拖动排序的持久化与投影) ──

@@ -623,28 +623,66 @@ test('N14: dispatch 预占中途失败,已落库 queued 记录回滚为 cancelle
   assert.equal(executor.status().queued, 0)
 })
 
-test('N14: create 成功后补写 logFile 失败,该记录同样纳入回滚', async (t) => {
+test('N14: 预占记录创建即携带 runId 与 logFile,创建后不再补写', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'cron-board-n14b-'))
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
   const store = await createStore({ dir: join(dir, 'data') })
   const logger = createLogger({ rootDir: join(dir, 'logs') })
   const executor = createExecutor({ store, logger, runner: { run: () => new Promise(() => {}) }, readMaxConcurrent: () => 1 })
   await store.jobs.create({ ...JOB_BASE, id: 'j-preempt-fail2' })
-  // Given 记录 create 成功,紧随其后的 logFile 补写失败(仅失败一次,回滚写恢复正常)
+  // Given 记录一次 create 的入参快照,以及 runs.update 的补丁清单
+  const rawCreate = store.runs.create.bind(store.runs)
+  let createArgs
+  store.runs.create = (data) => {
+    createArgs = data
+    return rawCreate(data)
+  }
   const rawUpdate = store.runs.update.bind(store.runs)
-  let failures = 1
+  const updatePatches = []
   store.runs.update = (id, patch) => {
-    if (failures > 0) { failures -= 1; return Promise.reject(new Error('补写失败')) }
+    updatePatches.push(patch)
     return rawUpdate(id, patch)
   }
   // When dispatch
-  await assert.rejects(() => executor.dispatch({ ...JOB_BASE, id: 'j-preempt-fail2' }, 'manual'), /补写失败/)
+  await executor.dispatch({ ...JOB_BASE, id: 'j-preempt-fail2' }, 'manual')
+  store.runs.create = rawCreate
   store.runs.update = rawUpdate
-  // Then create 出的那条记录也被回滚,不是永久 queued
-  const rows = store.runs.list('j-preempt-fail2')
+  // Then create 入参已含 runId 与对应日志路径,不再有「创建后补写 logFile」
+  assert.ok(typeof createArgs.runId === 'string' && createArgs.runId !== '', 'create 必须自带 runId')
+  assert.equal(createArgs.logFile, 'j-preempt-fail2/' + createArgs.runId + '.log')
+  assert.equal(updatePatches.some((patch) => patch && Object.hasOwn(patch, 'logFile')), false, '不应再有创建后回填 logFile 的写')
+  const preRunning = store.runs.list('j-preempt-fail2')
+  assert.equal(preRunning.length, 1)
+  assert.equal(preRunning[0].runId, createArgs.runId)
+  // 日志路径从创建起就完整,不再出现 pending.log 占位
+  assert.equal(createArgs.logFile.endsWith('pending.log'), false)
+})
+
+test('N14: 预占持久化失败时记录回滚收敛 cancelled 且队列不残留', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'cron-board-n14c-'))
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+  const store = await createStore({ dir: join(dir, 'data') })
+  const logger = createLogger({ rootDir: join(dir, 'logs') })
+  const executor = createExecutor({ store, logger, runner: { run: () => new Promise(() => {}) }, readMaxConcurrent: () => 1 })
+  await store.jobs.create({ ...JOB_BASE, id: 'j-preempt-fail3' })
+  // Given 第 1 次预占写成功,第 2 次创建写失败(多组合展开)
+  await store.envs.create({ name: 'X', value: '1\n2', multi: true, remarks: '', enabled: true })
+  const rawCreate = store.runs.create.bind(store.runs)
+  let created = 0
+  store.runs.create = (data) => {
+    created += 1
+    if (created === 2) return Promise.reject(new Error('磁盘写失败'))
+    return rawCreate(data)
+  }
+  // When dispatch
+  await assert.rejects(() => executor.dispatch({ ...JOB_BASE, id: 'j-preempt-fail3' }, 'manual'), /磁盘写失败/)
+  store.runs.create = rawCreate
+  // Then 已落库记录被回滚为 cancelled,不是 queued 孤儿
+  const rows = store.runs.list('j-preempt-fail3')
   assert.equal(rows.length, 1)
   assert.equal(rows[0].status, 'cancelled')
   assert.match(rows[0].message, /执行预占失败/)
+  assert.equal(executor.status().queued, 0)
 })
 
 test('N17: logSink.append 写入失败被吸收并留痕,不产生未处理 rejection', async (t) => {

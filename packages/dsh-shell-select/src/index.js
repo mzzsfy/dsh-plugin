@@ -141,6 +141,18 @@ export async function apply(ctx, config) {
       // 禁的,回滚会把它们翻成启用;若宿主在退场途中不重启,行树留下「启用但
       // 无 fiber」,guard 的 G-2 判据(任一行启用即非死态)反而挡住代挂。保持
       // 禁用态 + inactive 让 guard 在官方真退场后按死态代挂,声明态由重启收敛。
+      // 超时的行可能被 hmr 重建挂回 running(禁用态残留 fiber 永不自行退场):
+      // 死态判据要求官方行禁用停稳,残留 running 会挡住 guard 代挂,形成
+      // shell 真空死锁。再发一次强制 disabled 更新让宿主 Entry.update 的
+      // disabled 分支 dispose 残留 fiber,退场完成或失败都落 inactive 由 guard 兜底。
+      for (const entry of entries) {
+        if (entry.fiber?.uid == null) continue
+        try {
+          await entry.update({ disabled: true }, false, true)
+        } catch {
+          // 强制更新的失败不阻塞放弃分支:残留 running 由 guard 死态判据继续守
+        }
+      }
       ctx.logger.warn('shell-select: 官方行退场超时,放弃接管(官方仍在服务);重启后由行树声明态收敛')
       recordTakeover({ event: 'await-exit 退场超时,放弃挂载(落 inactive,官方退场后由 guard 代挂)' })
       setShellRequestSeam(false, generation)

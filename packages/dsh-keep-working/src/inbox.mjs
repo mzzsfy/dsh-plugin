@@ -24,6 +24,13 @@ export const WAKE_SOURCE = 'keep-working:wake'
 const isWake = (message) => message?.source?.kind === WAKE_SOURCE
 
 /**
+ * 子 agent 回灌:completion notice 与 agent message。这些是 steer 输入,由宿主
+ * 的步骤边界 claim;回合以失败类终态结束时驱动已经 idle,没有步骤边界去消费它们。
+ */
+const SUBAGENT_SOURCES = new Set(['subagent-settled', 'agent-message'])
+const isSubagentRelay = (message) => SUBAGENT_SOURCES.has(message?.source?.kind)
+
+/**
  * 重放会话日志里的 durable inbox 投影,得到仍在排队的输入。
  *
  * content 是队列里别人的内容(真人指令、运行时上下文等),plugin 是本插件自己挂起的
@@ -55,7 +62,11 @@ function foldQueues(events) {
 export function pendingInbox(events, ignoreId = undefined) {
   const queues = foldQueues(events)
   const steering = queues['next-step'].filter(({ message }) => message?.source?.kind === 'user')
-  const pending = [...queues['next-turn'], ...steering]
+  return summarize([...queues['next-turn'], ...steering], ignoreId)
+}
+
+function summarize(items, ignoreId) {
+  const pending = items
     .filter(({ message }) => ignoreId === undefined || message?.id !== ignoreId)
   const mine = pending.filter(({ message }) => isWake(message)).length
   return {
@@ -64,6 +75,36 @@ export function pendingInbox(events, ignoreId = undefined) {
     plugin: mine,
     lastAt: pending.reduce((last, { at }) => Math.max(last, at), 0),
   }
+}
+
+/**
+ * 失败类终态下确实还停在队列里的输入。
+ *
+ * next-turn 的输入会留着等下一次唤醒;next-step 的子 agent 回灌是 steer,正常情况下
+ * 由步骤边界 claim,但失败回合已经把驱动置 idle,step 边界不会再来——它们同样需要
+ * 一次唤醒才能进入下一步。这里只回答"有没有别人要跑",不把运行时上下文算进来。
+ */
+export function pendingAfterFailure(events, ignoreId = undefined) {
+  const queues = foldQueues(events)
+  const steering = queues['next-step']
+    .filter(({ message }) => message?.source?.kind === 'user' || isSubagentRelay(message))
+  return summarize([...queues['next-turn'], ...steering], ignoreId)
+}
+
+/** 尾部终态是否会让驱动停住(next-step 的输入失去步骤边界 claim)。 */
+export function isStoppedBoundary(events) {
+  const boundary = events.findLast((event) => event?.type === 'turn/start' || event?.type === 'turn/end')
+  return boundary?.type !== 'turn/end' || boundary.data?.reason?.kind !== 'completed'
+}
+
+/**
+ * 按尾部终态取"会留在队列里的输入":正常结束由宿主自己消费队列,只算常规口径;
+ * 失败类终态把 next-step 的子 agent 回灌也算进来。
+ */
+export function tailInbox(events, ignoreId = undefined) {
+  return isStoppedBoundary(events)
+    ? pendingAfterFailure(events, ignoreId)
+    : pendingInbox(events, ignoreId)
 }
 
 /** 消息是否仍在 durable inbox 里等待被消费。 */

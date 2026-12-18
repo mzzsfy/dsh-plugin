@@ -32,3 +32,21 @@ test('源码契约:重开浮层展开态复位,设置悬停说明同步展开语
   assert.ok(CLIENT_SRC.includes('点击顶栏范围标签展开选择'), '历史说明缺范围标签展开选择语义')
   assert.ok(CLIENT_SRC.includes('←/→ 切换范围'), '历史说明应保留键盘切换语义')
 })
+
+test('源码契约:历史行对带附件条目渲染附件徽标,无附件条目无徽标', () => {
+  assert.ok(CLIENT_SRC.includes('cx-hist__attach'), '应存在附件徽标样式与节点')
+  assert.ok(/item\.attachmentCount > 0[\s\S]{0,200}cx-hist__attach/.test(CLIENT_SRC),
+    '徽标渲染必须以 attachmentCount > 0 为条件')
+  assert.ok(CLIENT_SRC.includes("'附件×' + item.attachmentCount"), '徽标文案应显示附件数量')
+})
+
+test('源码契约:纯附件空文本行显示占位且不执行空草稿回填', () => {
+  assert.ok(CLIENT_SRC.includes("item.text === '' && item.attachmentCount > 0 ? '[附件]' : item.text"),
+    '空文本附件行应显示占位文本')
+  assert.ok(/function fill\(text\)\s*\{\s*\/\/[^\n]*\n\s*if \(text === ''\)/.test(CLIENT_SRC),
+    'fill 应在空文本时提前返回,避免 setDraft(空串) 清空草稿')
+  assert.ok(CLIENT_SRC.includes("onClick: item.text === '' ? undefined : () => fill(item.text)"),
+    '空文本附件行不应绑定点击回填')
+  assert.ok(CLIENT_SRC.includes("!inPrompts && item.text !== '' ? starButton(item) : null"),
+    '空文本附件行不应显示收藏星标(host 拒绝空文本收藏)')
+})

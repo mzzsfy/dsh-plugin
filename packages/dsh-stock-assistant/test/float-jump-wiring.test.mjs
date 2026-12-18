@@ -68,19 +68,40 @@ function mount({ jumpOn = false, priceOf = () => 10, sessionState = 'trading', j
     return { ok: true, json: async () => ({ ok: true, data: { serverEpoch: 'test', snapshotSeq: 1, routingRevision: 1, control, quotes: Object.fromEntries(picked.map(s => [s.id, { health: 'ok', quote: quote(10) }])) } }) }
   }
   const setInterval = (fn, delay) => { intervals.push({ fn, delay }); return fn }
-  vm.runInNewContext(source, { window, document, localStorage, console, fetch, AbortController, URLSearchParams, Date: Clock, setTimeout, clearTimeout, setInterval, clearInterval: fn => { const at = intervals.findIndex(item => item.fn === fn); if (at >= 0) intervals.splice(at, 1) }, crypto: globalThis.crypto })
+  vm.runInNewContext(source, { window, document, localStorage, console, fetch, AbortController, URLSearchParams, Date: Clock, Event, setTimeout, clearTimeout, setInterval, clearInterval: fn => { const at = intervals.findIndex(item => item.fn === fn); if (at >= 0) intervals.splice(at, 1) }, crypto: globalThis.crypto })
   const runtime = plugin.__testing.createPageRuntime({
     layout: { panelInfo: { getSnapshot: () => ({}), subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0 } },
     bus: { subscribe: () => () => {}, publish() {} },
     tools, document, fetch,
   })
   runtime.applySnapshot({ serverEpoch: 'test', snapshotSeq: 1, routingRevision: 1, control: { revision: 1, watchlist: { order: picked.map(s => s.id), items: Object.fromEntries(picked.map(s => [s.id, s])) }, preferences: { floatRefreshSeconds: 3, jumpSensitivity } }, quotes: {} })
-  const render = () => { refIndex = 0; stateIndex = 0; plugin.__testing.FloatingTicker({ runtime }) }
+  const render = () => {
+    refIndex = 0; stateIndex = 0
+    const tree = plugin.__testing.FloatingTicker({ runtime })
+    renderedTree = tree
+  }
+  let renderedTree = null
   render()
   let cleanups = effects.splice(0).map(run => run())
   tools.ready()
   const page = {
-    notifications, intervals, requests, prefs,
+    notifications, intervals, requests, prefs, tools,
+    // 底栏开关的真实点击回调: 从本轮渲染树里取 FloatFoot 的 onJump, 不绕开组件接线
+    clickJump() {
+      const children = renderedTree?.props?.children
+      const list = Array.isArray(children) ? children.flat(Infinity) : [children]
+      const foot = list.find(child => child?.type?.name === 'FloatFoot')
+      foot?.props?.onJump?.()
+    },
+    // 开关按钮元素: 调一次 FloatFoot 拿到它真正渲染出的按钮, 断言 aria 与图标形态
+    jumpButton() {
+      const children = renderedTree?.props?.children
+      const list = Array.isArray(children) ? children.flat(Infinity) : [children]
+      const foot = list.find(child => child?.type?.name === 'FloatFoot')
+      const tree = foot.type(foot.props)
+      const kids = Array.isArray(tree.props.children) ? tree.props.children.flat(Infinity) : [tree.props.children]
+      return kids.find(child => child?.type === 'button' && /ssb-float-jump/.test(child.props?.className))
+    },
     // 一次报价节拍: 时钟前进一个轮询间隔, 再触发定时器让真实轮询把这一拍喂进去
     get debug() { return { beat } },
     async tick(step = 3 * 1000) {
@@ -137,6 +158,35 @@ test('收市后的跳空不算异动', async t => {
   t.after(() => page.stop())
   for (let i = 0; i < 60; i++) await page.tick()
   assert.equal(page.notifications.length, 0, '收市不产生新的走势')
+})
+
+test('开关点击靠图标形态反馈: 开启是方底折线, 关闭是空心轮廓', async t => {
+  const page = mount({ jumpOn: false })
+  t.after(() => page.stop())
+  page.clickJump()
+  assert.equal(page.prefs.get('ssb-float-jump')?.on, true, '偏好已落盘')
+  page.rerun()
+  // 渲染出的开关按钮: 开启态带 on 类且换图形; 关闭态是空心描边
+  const onBtn = page.jumpButton()
+  assert.equal(onBtn.props['aria-pressed'], true)
+  assert.match(onBtn.props.className, /ssb-float-jump on/)
+  assert.equal(onBtn.props.children.props.fill, 'currentColor', '开启态图标以实心为主')
+  assert.equal(onBtn.props.children.props.children.length, 2, '开启态是方底 + 镂空折线两个 path')
+  page.clickJump()
+  assert.equal(page.prefs.get('ssb-float-jump')?.on, false)
+  page.rerun()
+  const offBtn = page.jumpButton()
+  assert.equal(offBtn.props['aria-pressed'], false)
+  assert.ok(!/ on\b/.test(offBtn.props.className), '关闭态不带 on 类')
+  assert.equal(offBtn.props.children.props.fill, 'none', '关闭态图标只留描边')
+})
+
+test('同一份缓存报价不重复喂判定器', async t => {
+  // 缓存命中时服务端返回整份相同的报价: 连续多拍价格与时刻都不变, 判定器只能吃到一次新样本
+  const page = mount({ jumpOn: true, priceOf: () => ({ [alpha.id]: 10, [beta.id]: 10 }) })
+  t.after(() => page.stop())
+  for (let i = 0; i < 5; i++) await page.tick()
+  assert.equal(page.notifications.length, 0, '重复样本不产生异动')
 })
 
 test('底栏有独立的暴涨暴跌开关, 默认关', async () => {

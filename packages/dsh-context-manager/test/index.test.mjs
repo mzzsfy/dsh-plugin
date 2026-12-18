@@ -376,6 +376,41 @@ test('历史输入路由:当前会话头取自活会话注册表,零全量清单
   })
 })
 
+test('历史输入路由:带附件的用户消息纳入历史输入并保留附件数,无附件条目不带该字段', skipMissingDeps, async () => {
+  await withHistoryCacheDir(async () => {
+    const imageText = {
+      type: 'user/message',
+      seq: 10,
+      time: 300,
+      data: { id: 'm10', role: 'user', source: { kind: 'user' }, content: [
+        { type: 'image', attachment: { attachmentId: 'a1' } },
+        { type: 'text', text: '看图' },
+      ] },
+    }
+    const onlyFile = {
+      type: 'user/message',
+      seq: 11,
+      time: 400,
+      data: { id: 'm11', role: 'user', source: { kind: 'user' }, content: [
+        { type: 'file', attachment: { name: 'a.xlsx' } },
+      ] },
+    }
+    const { handlers } = makeCtx({
+      headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+      agents: new Map(),
+      readSessions: {
+        s1: [userMessageEvent('普通输入', 100), imageText, onlyFile],
+      },
+    })
+    const res = await requestUntilAligned(handlers, '?sessionId=s1&scope=session')
+    assert.deepEqual(res.body.inputs, [
+      { text: '', at: 400, sid: 's1', attachmentCount: 1 },
+      { text: '看图', at: 300, sid: 's1', attachmentCount: 1 },
+      { text: '普通输入', at: 100, sid: 's1' },
+    ])
+  })
+})
+
 test('历史输入路由:工作区缓存已存在时,当前会话范围只做本会话聚焦对齐', skipMissingDeps, async () => {
   await withHistoryCacheDir(async (cacheDir) => {
     const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-nobulk-'))

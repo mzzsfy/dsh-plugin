@@ -207,12 +207,6 @@ export const L3_BASE = {
     apis: [],
     textHits: ['设置'],
   },
-  'dsh-shared-terminal': {
-    open: null,
-    apis: [],
-    textHits: ['接管输入'],
-    note: 'L3 主体在终端会话内,机检只覆盖页面与样式装载',
-  },
   'dsh-shell-select': {
     open: { settings: true, section: 'Shell 管理' },
     apis: [

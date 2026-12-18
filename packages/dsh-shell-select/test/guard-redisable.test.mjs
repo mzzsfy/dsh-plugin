@@ -210,7 +210,7 @@ test('重禁写入后 getter 开始抛错:不让位(执行器保持)', async () 
   assert.ok(log.some((msg) => msg.includes('不可信')))
 })
 
-// ── 执行器丢失自愈:主行 active 但执行器句柄不在场 → 代挂官方链 ──────────────
+// ── 执行器丢失自愈:主行 apply 的接管链断裂且执行器句柄不在场 → 代挂官方链 ──────────────
 
 test('执行器丢失超过宽限:代挂官方链恢复终端', async () => {
   // Given 主行 apply 已落定 active,执行器句柄因接管链断裂退役(写事务让位残留)
@@ -232,4 +232,26 @@ test('执行器丢失超过宽限:代挂官方链恢复终端', async () => {
   // When 轮询跨过宽限窗口；Then 代挂官方两行
   await new Promise((done) => setTimeout(done, 120))
   assert.equal(mountCalls, 2, '执行器不在场必须代挂官方链,不能留给用户重启')
+})
+
+test('apply 重挂 pending 期间执行器丢失超过宽限:同样代挂官方链', async () => {
+  // Given 主行 apply 已重入(旗标 pending)且执行器句柄不在场,官方行禁用停稳
+  // (与 active 路径同形,不能因 pending 被保守跳过而永久留成 shell 真空)
+  const rows = [
+    row({ id: MAIN_ROW_ID, disabled: false, running: true }),
+    row({ id: 'tool-pwsh', disabled: true }),
+    row({ id: 'pwsh-sandbox', disabled: true }),
+  ]
+  const { ctx } = stubCtx(rows)
+  let mountCalls = 0
+  ctx.plugin = async () => {
+    mountCalls += 1
+    return { dispose: async () => {} }
+  }
+  beginShellSelectApply()
+  retireShellSelectExecutorFiber()
+  await installGuard(ctx, { ...silent, sweepIntervalMs: 20, executorLossGraceMs: 0, timeouts: { load: 100, mount: 100 } })
+  // When 轮询跨过宽限窗口；Then 代挂官方两行
+  await new Promise((done) => setTimeout(done, 120))
+  assert.equal(mountCalls, 2, 'pending 超过宽限且执行器不在场必须代挂官方链')
 })

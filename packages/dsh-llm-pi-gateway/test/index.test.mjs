@@ -26,14 +26,40 @@ function makeHost({ registered = true } = {}) {
   return { llm, adapter, models, consumed }
 }
 
-// cordis 形态的假 ctx:on 返回注销器,effect 立即执行并留存其注销器
-function makeHarness(llm) {
+// cordis 形态的假 ctx:on 返回注销器,effect 立即执行并留存其注销器;
+// storageDomain 桩提供 open→单表读写,记录历史域在 dispose 时关闭
+function makeStorageDomain() {
+  const rows = new Map()
+  const closed = []
+  return {
+    rows,
+    closed,
+    async open(spec) {
+      return {
+        name: spec.name,
+        table: () => ({
+          get: (key) => rows.get(key),
+          entries: () => rows.entries(),
+          keys: () => rows.keys(),
+          size: rows.size,
+          put: async (key, value) => { rows.set(key, value) },
+          delete: async (key) => rows.delete(key),
+        }),
+        close: async () => { closed.push(spec.name) },
+      }
+    },
+  }
+}
+
+function makeHarness(llm, storageDomain = makeStorageDomain()) {
   const listeners = new Map()
   const effects = []
   const warn = []
   const info = []
   const ctx = {
     llm,
+    storageDomain,
+    get: (name) => (name === 'storageDomain' ? storageDomain : undefined),
     logger: { warn: (message) => warn.push(message), info: (message) => info.push(message) },
     on(event, handler, options) {
       listeners.set(event, [...(listeners.get(event) ?? []), { handler, options }])
@@ -43,7 +69,7 @@ function makeHarness(llm) {
   }
   const entries = (event) => listeners.get(event) ?? []
   return {
-    ctx, warn, info,
+    ctx, warn, info, storageDomain,
     emit(event, ...args) {
       for (const { handler } of entries(event)) handler(...args)
     },
@@ -55,8 +81,8 @@ function makeHarness(llm) {
   }
 }
 
-test('插件契约:inject 声明 llm 与 webServer 依赖,Config/apply 导出形态稳定', () => {
-  assert.deepEqual(inject, ['llm', 'webServer'])
+test('插件契约:inject 声明 llm、webServer 与 storageDomain 依赖,Config/apply 导出形态稳定', () => {
+  assert.deepEqual(inject, ['llm', 'webServer', 'storageDomain'])
   assert.equal(typeof apply, 'function')
   assert.equal(typeof Config, 'function')
   // 新旧 schemastery 对空节的解析形态不同(有 volatile 时会剥掉 volatile 字段),
@@ -171,6 +197,8 @@ test('dispose 后停止注入并注销监听,同进程 reapply 以新配置恢�
   const options = { sessionId: 'session-a' }
   host.adapter.streamWithSnapshot(options, { models: host.models })
   assert.equal(host.consumed.at(-1).options, options)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(harness.storageDomain.closed, ['llm_pi_gateway_fingerprint'], 'dispose 关闭历史域')
 
   await apply(harness.ctx, { sessionMarker: { enabled: true, prefix: 'again' } })
   host.adapter.streamWithSnapshot({ sessionId: 'session-a' }, { models: host.models })

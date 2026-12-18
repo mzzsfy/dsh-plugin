@@ -8,12 +8,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { applyInsertions, readEnumerations, resolveHostVersions } from './enum-check.mjs'
+import { applyInsertions, enumerationForTests, readEnumerations, registerEnumerationForTests, resolveHostVersions, runEnumCheck } from './enum-check.mjs'
 
-const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
 const SCRIPT = fileURLToPath(new URL('./enum-check.mjs', import.meta.url))
 const PACKAGE = 'dsh-shared-terminal'
 const FILES = ['package.json', 'src/index.js', 'test/plugin.test.mjs', 'README.md', '兼容性测试.md']
+
+const registerFixture = () => registerEnumerationForTests(PACKAGE, enumerationForTests(PACKAGE))
 
 const FIXTURE = {
   'package.json': `{
@@ -41,7 +42,7 @@ export const SUPPORTED_VERSIONS = Object.freeze(['0.2.0-rc.1', '0.2.0-rc.2', '0.
 const legacy = { owners: new Map() }
 const attachEra = { owners: new Map() }
 
-test('夹具:逐版本夹具行可枚举', () => {
+test('夹具:逐版本夹具行可枚举', async () => {
   for (const [version, controller] of [
     ['0.2.0-rc.1', legacy],
     ['0.2.0-rc.2', legacy],
@@ -70,6 +71,7 @@ test('夹具:逐版本夹具行可枚举', () => {
 }
 
 function makeFixture(overrides = {}) {
+  registerFixture()
   const root = mkdtempSync(join(tmpdir(), 'enum-check-'))
   const pkgDir = join(root, 'packages', PACKAGE)
   for (const [relative, content] of Object.entries({ ...FIXTURE, ...overrides })) {
@@ -91,21 +93,26 @@ function snapshot(root) {
 }
 
 function runCli(args) {
-  return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', timeout: 120 * 1000, windowsHide: true })
+  const undo = registerFixture()
+  const stdout = []
+  const stderr = []
+  const codes = []
+  const io = {
+    stdout: { write: (text) => { stdout.push(text) } },
+    stderr: { write: (text) => { stderr.push(text) } },
+    setExitCode: (code) => { codes.push(code) },
+  }
+  return runEnumCheck(args, io).then(() => {
+    undo()
+    return {
+      status: codes.at(-1) ?? 0,
+      stdout: stdout.join(''),
+      stderr: stderr.join(''),
+    }
+  })
 }
 
-test('真实包:七处枚举按锚点解析成功且已覆盖当前最大版本', () => {
-  const entries = readEnumerations(REPO_ROOT, PACKAGE)
-  assert.equal(entries.length, 7)
-  const sets = entries.filter((entry) => entry.location.kind !== 'upper-bound')
-  assert.equal(sets.length, 6)
-  for (const entry of sets) {
-    assert.ok(entry.versions.length > 10, `${entry.id} 版本数异常: ${entry.versions.length}`)
-    assert.ok(entry.versions.includes('0.2.3-alpha.3'), `${entry.id} 缺 0.2.3-alpha.3`)
-  }
-})
-
-test('缺项检测:补齐缺失版本、保持升序、输入重复只插一次', () => {
+test('--check:missing 退出码 2 且不改文件,已覆盖退出码 0', async () => {
   const root = makeFixture()
   try {
     const result = applyInsertions(root, PACKAGE, ['0.2.3-alpha.99', '0.2.1-rc.2', '0.2.3-alpha.99'])
@@ -144,7 +151,7 @@ test('缺项检测:补齐缺失版本、保持升序、输入重复只插一次'
   }
 })
 
-test('排序与去重:中间版本落在两个相邻版本之间,不产生重复条目', () => {
+test('排序与去重:中间版本落在两个相邻版本之间,不产生重复条目', async () => {
   const root = makeFixture()
   try {
     const result = applyInsertions(root, PACKAGE, ['0.2.2-rc.1', '0.2.2-rc.5', '0.2.2-rc.9'])
@@ -161,7 +168,7 @@ test('排序与去重:中间版本落在两个相邻版本之间,不产生重复
   }
 })
 
-test('幂等:同版本集合二次执行无改动、文件字节不变', () => {
+test('幂等:同版本集合二次执行无改动、文件字节不变', async () => {
   const root = makeFixture()
   try {
     applyInsertions(root, PACKAGE, ['0.2.3-alpha.99'])
@@ -174,7 +181,7 @@ test('幂等:同版本集合二次执行无改动、文件字节不变', () => {
   }
 })
 
-test('锚点缺失:报错说明位置已变,且不落盘', () => {
+test('锚点缺失:报错说明位置已变,且不落盘', async () => {
   const root = makeFixture({ 'README.md': '# 夹具\n\n白名单改版了,锚点不复存在。\n' })
   try {
     const before = snapshot(root)
@@ -185,7 +192,7 @@ test('锚点缺失:报错说明位置已变,且不落盘', () => {
   }
 })
 
-test('dshReleases 登记 unknown:升级为 compatible,不重复插键', () => {
+test('dshReleases 登记 unknown:升级为 compatible,不重复插键', async () => {
   const root = makeFixture({
     'package.json': FIXTURE['package.json'].replace(
       '        "0.2.3-alpha.3": "compatible"\n',
@@ -204,7 +211,7 @@ test('dshReleases 登记 unknown:升级为 compatible,不重复插键', () => {
   }
 })
 
-test('dshReleases 登记 incompatible:拒绝自动改为 compatible 且不落盘', () => {
+test('dshReleases 登记 incompatible:拒绝自动改为 compatible 且不落盘', async () => {
   const root = makeFixture({
     'package.json': FIXTURE['package.json'].replace(
       '        "0.2.3-alpha.3": "compatible"\n',
@@ -215,7 +222,7 @@ test('dshReleases 登记 incompatible:拒绝自动改为 compatible 且不落盘
     const before = snapshot(root)
     assert.throws(() => applyInsertions(root, PACKAGE, ['0.2.3-alpha.4']), /incompatible/)
     assert.deepEqual(snapshot(root), before)
-    const checked = runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.4', '--check'])
+    const checked = await runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.4', '--check'])
     assert.equal(checked.status, 1)
     assert.match(checked.stderr, /incompatible/)
   } finally {
@@ -239,11 +246,11 @@ test('dist-tags:三渠道去重,网络失败与缺渠道明确报错', async () 
   )
 })
 
-test('--check:missing 退出码 2 且不改文件,已覆盖退出码 0', () => {
+test('--check:missing 退出码 2 且不改文件,已覆盖退出码 0', async () => {
   const root = makeFixture()
   try {
     const before = snapshot(root)
-    const missing = runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.99', '--check'])
+    const missing = await runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.99', '--check'])
     assert.equal(missing.status, 2, missing.stderr)
     assert.deepEqual(JSON.parse(missing.stdout), {
       missing: ['0.2.3-alpha.99'],
@@ -252,7 +259,7 @@ test('--check:missing 退出码 2 且不改文件,已覆盖退出码 0', () => {
     })
     assert.deepEqual(snapshot(root), before)
 
-    const covered = runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.3', '--check'])
+    const covered = await runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.3', '--check'])
     assert.equal(covered.status, 0, covered.stderr)
     assert.deepEqual(JSON.parse(covered.stdout), { missing: [], changedFiles: [], inserted: [] })
   } finally {
@@ -260,10 +267,10 @@ test('--check:missing 退出码 2 且不改文件,已覆盖退出码 0', () => {
   }
 })
 
-test('补齐后 L1 通过:exit 0 且改动落盘', () => {
+test('补齐后 L1 通过:exit 0 且改动落盘', async () => {
   const root = makeFixture()
   try {
-    const result = runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.99'])
+    const result = await runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.99'])
     assert.equal(result.status, 0, result.stderr)
     assert.deepEqual(JSON.parse(result.stdout).inserted, ['0.2.3-alpha.99'])
     assert.match(readFixture(root, 'test/plugin.test.mjs'), /\['0\.2\.3-alpha\.99', attachEra\],/)
@@ -272,12 +279,12 @@ test('补齐后 L1 通过:exit 0 且改动落盘', () => {
   }
 })
 
-test('补齐后 L1 失败:exit 3 且保留已改文件', () => {
+test('补齐后 L1 失败:exit 3 且保留已改文件', async () => {
   const root = makeFixture({
-    'test/fail.test.mjs': "import test from 'node:test'\n\ntest('夹具故意失败', () => { throw new Error('boom') })\n",
+    'test/fail.test.mjs': "import test from 'node:test'\n\ntest('夹具故意失败', async () => { throw new Error('boom') })\n",
   })
   try {
-    const result = runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.99'])
+    const result = await runCli([PACKAGE, '--repo', root, '--versions', '0.2.3-alpha.99'])
     assert.equal(result.status, 3, JSON.stringify({ stdout: result.stdout, stderr: result.stderr }))
     assert.match(result.stderr, /L1 未通过/)
     assert.deepEqual(JSON.parse(result.stdout).inserted, ['0.2.3-alpha.99'])
@@ -287,11 +294,12 @@ test('补齐后 L1 失败:exit 3 且保留已改文件', () => {
   }
 })
 
-test('无枚举登记与非法 --versions:报错退出 1', () => {
+test('无枚举登记与非法 --versions:报错退出 1', async () => {
+  assert.equal((await runCli([])).status, 1)
   const root = makeFixture()
   try {
-    assert.equal(runCli(['dsh-other', '--repo', root, '--versions', '0.2.3-alpha.3', '--check']).status, 1)
-    assert.equal(runCli([PACKAGE, '--repo', root, '--versions', 'not-a-version', '--check']).status, 1)
+    assert.equal((await runCli(['dsh-other', '--repo', root, '--versions', '0.2.3-alpha.3', '--check'])).status, 1)
+    assert.equal((await runCli([PACKAGE, '--repo', root, '--versions', 'not-a-version', '--check'])).status, 1)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

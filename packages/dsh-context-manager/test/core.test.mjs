@@ -51,11 +51,29 @@ test('历史输入提取:tool 结果与 plugin 注入不产出', () => {
   assert.deepEqual(extractUserInputs([tool, plugin]), [])
 })
 
-test('历史输入提取:纯图与空文本跳过', () => {
+test('历史输入提取:纯图保留为带附件条目,空文本仍跳过', () => {
   const image = userEvent({ data: { content: [{ type: 'image', attachment: { id: 'a1' } }] } }, undefined, 100)
   const blank = userEvent(null, '', 200)
   const whitespace = userEvent(null, ' \n ', 300)
-  assert.deepEqual(extractUserInputs([image, blank, whitespace]), [])
+  assert.deepEqual(extractUserInputs([image, blank, whitespace]), [{ text: '', at: 100, attachmentCount: 1 }])
+})
+
+test('历史输入提取:纯文件保留为带附件条目,图文混合同时保留文本与附件数', () => {
+  const file = userEvent({ data: { content: [{ type: 'file', attachment: { name: 'a.xlsx' } }] } }, undefined, 100)
+  const mixed = userEvent({ data: { content: [
+    { type: 'image', attachment: { name: 'a.png' } },
+    { type: 'text', text: '看这个' },
+    { type: 'file', attachment: { name: 'b.pdf' } },
+  ] } }, undefined, 200)
+  assert.deepEqual(extractUserInputs([file, mixed]), [
+    { text: '', at: 100, attachmentCount: 1 },
+    { text: '看这个', at: 200, attachmentCount: 2 },
+  ])
+})
+
+test('历史输入提取:工具结果与插件注入即使含附件也不产出', () => {
+  const injected = userEvent({ data: { source: { kind: 'plugin', form: 'instructions' }, content: [{ type: 'image', attachment: { id: 'a1' } }, { type: 'text', text: '注入' }] } }, undefined, 100)
+  assert.deepEqual(extractUserInputs([injected]), [])
 })
 
 test('历史输入提取:多 text block 按行拼接为单条', () => {
@@ -172,6 +190,30 @@ test('历史输入聚合:无 sid 条目不触发首条保护', () => {
     { text: 'new', at: 2 },
   ], { limit: 1, maxChars: 100 })
   assert.deepEqual(merged, [{ text: 'new', at: 2 }])
+})
+
+test('历史输入聚合:附件数随条目保留,无附件条目不携带该字段', () => {
+  const result = aggregateInputs([
+    { text: '看图', at: 200, attachmentCount: 2 },
+    { text: '纯文本', at: 100 },
+  ], { limit: 10, maxChars: 100 })
+  assert.deepEqual(result, [
+    { text: '看图', at: 200, attachmentCount: 2 },
+    { text: '纯文本', at: 100 },
+  ])
+})
+
+test('历史输入聚合:两条纯附件空文本不合并,同数量不同时间的请求各自保留', () => {
+  const result = aggregateInputs([
+    { text: '', at: 100, attachmentCount: 1 },
+    { text: '', at: 200, attachmentCount: 2 },
+    { text: '', at: 300, attachmentCount: 1 },
+  ], { limit: 10, maxChars: 100 })
+  assert.deepEqual(result, [
+    { text: '', at: 300, attachmentCount: 1 },
+    { text: '', at: 200, attachmentCount: 2 },
+    { text: '', at: 100, attachmentCount: 1 },
+  ])
 })
 
 test('历史输入聚合:首条保护同样受 maxChars 截断', () => {

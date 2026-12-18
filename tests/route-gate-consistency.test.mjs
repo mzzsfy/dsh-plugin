@@ -1,5 +1,7 @@
-// 闸门一致性:15 份副本必须逐字节同源(避免各族语义漂移),并且每条路由注册点的
+// 闸门一致性:每份 route-gate.mjs 副本必须逐字节同源(避免各族语义漂移),并且每条路由注册点的
 // handler 都必须真的被闸门包装——"文件里出现两次闸门名字"不算接线,注释/空文件不算。
+// "哪些包该带副本"由现状结构性推导:有 HTTP 路由注册点(kind=route)的包必须带副本,
+// 只有 upgrade 面的包(common-tools)走内联 admit,不要求副本。数量不进断言,加减包自动适配。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -63,8 +65,26 @@ function audit(root, exceptions = REGISTRATION_EXCEPTIONS) {
 }
 
 test('每个有路由的包都带 route-gate.mjs,且副本逐字节一致', () => {
+  // 结构性推导"哪些包该带副本":有 route 类型注册点的包必须带,只有 upgrade 面的不要求
+  const scan = scanPackages(PACKAGES)
+  const missing = []
+  for (const [name, result] of scan) {
+    const hasRoute = result.registrations.some((registration) => registration.kind === 'route')
+    if (hasRoute && !result.hasRouteGateCopy) missing.push(name)
+  }
+  assert.deepEqual(missing, [], `以下包有路由注册点却没有 route-gate.mjs 副本: ${missing.join(', ')}`)
+
+  // 反向:带副本的包必须真的注册过路由,否则是死副本
+  const idle = []
+  for (const [name, result] of scan) {
+    const hasRoute = result.registrations.some((registration) => registration.kind === 'route')
+    if (result.hasRouteGateCopy && !hasRoute) idle.push(name)
+  }
+  assert.deepEqual(idle, [], `以下包只有 route-gate.mjs 副本而没有路由注册点: ${idle.join(', ')}`)
+
+  // 副本必须逐字节同源
   const all = copies()
-  assert.equal(all.length, 16, `副本数量 ${all.length},新增/删除包时必须同步更新本断言`)
+  assert.ok(all.length > 0, '至少应找到一份 route-gate.mjs 副本,否则扫描路径可能失效')
   const [first, ...rest] = all
   for (const item of rest) {
     assert.equal(item.text, first.text, `${item.name}/${item.dir}/route-gate.mjs 与 ${first.name} 不一致`)
@@ -143,7 +163,8 @@ test('每条路由注册点都必须接闸门:注释、空文件、只放副本�
   // 1) 真实仓库:逐条注册点审计(例外只允许 REGISTRATION_EXCEPTIONS 精确命中的面)
   const real = audit(PACKAGES)
   assert.deepEqual(real.problems, [], real.problems.join('\n'))
-  assert.equal(real.scan.size, 17, `扫描包数(16 副本包 + common-tools upgrade 面)${real.scan.size}`)
+  // 扫描包数不写死:它由"带了副本的包 + 直接注册过的包"推导而来,加减包自动适配
+  assert.ok(real.scan.size > 0, '扫描器没有扫到任何包,扫描路径可能失效')
   const common = real.scan.get('dsh-common-tools')
   assert.ok(common !== undefined, 'common-tools 的 registerUpgrade 面必须纳入扫描')
   const upgrades = common.registrations.filter((registration) => registration.kind === 'upgrade')

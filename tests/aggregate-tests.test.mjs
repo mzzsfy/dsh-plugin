@@ -241,14 +241,6 @@ test('discoverUnits_共享库改动_消费者闭包入列', () => {
   assert.ok(names.includes('dsh-common-tools'))
 })
 
-test('discoverUnits_自定义runner_整体执行不重建命令', () => {
-  const units = discoverUnits(repo, ['packages/dsh-shared-terminal/src/index.js'])
-  const st = units.find(u => u.name === 'dsh-shared-terminal')
-  assert.ok(st, 'shared-terminal 单元应在列')
-  // test script = "node test/run.mjs"(无 --test 锚点):原样整体执行,保留宿主定位/版本校验/NODE_PATH
-  assert.deepEqual(st.command, ['node', 'test/run.mjs'])
-})
-
 test('discoverUnits_非包改动清单_全量回退', () => {
   const full = discoverUnits(repo).map(u => u.name)
   const scoped = discoverUnits(repo, ['scripts/smoke-load.mjs']).map(u => u.name)

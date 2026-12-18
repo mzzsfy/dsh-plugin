@@ -4,6 +4,8 @@
 // 停止生命周期:stopAccepting 后 dispatch 拒绝;cancelQueued 清队;
 // abortActive 杀在途;settle 等活跃归零(插件卸载 await 收敛用)。
 
+import { randomUUID } from 'node:crypto'
+
 import { DEFAULT_MAX_EXPANSION, JOB_DELETING_REASON } from './config.mjs'
 import { expandEnvMatrix } from './env-expand.mjs'
 import { createShellRunner } from './shell-runner.mjs'
@@ -20,6 +22,7 @@ const SETTLE_POLL_MS = 20
 const CANCELLED_STOP_MESSAGE = '执行链停止,排队运行取消'
 const CANCELLED_JOB_MESSAGE = '任务已删除,排队运行取消'
 const CANCELLED_PREEMPT_MESSAGE = '执行预占失败,运行取消'
+const TRUNCATED_MESSAGE = '环境变量组合超出上限已截断'
 
 // 调度冲突:删除窗口 / 任务已删除 / 执行链已停止都是状态类拒绝,api 层按 409 回给调用方,
 // 不得收敛成「系统级错误」把真实原因吞掉
@@ -266,14 +269,20 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
           assertClaimable(job.id)
           // 归因随预占记录落库:cron 触发带上命中的表达式行,manual 不写(空数组也不写)
           const attribution = Array.isArray(meta.schedules) && meta.schedules.length > 0 ? { schedules: meta.schedules } : {}
-          const record = await store.runs.create({ jobId: job.id, trigger, status: 'queued', logFile: joinLog(job.id), ...attribution })
+          // runId 与日志路径在创建时即确定(不再创建后回填 logFile 触发第二次全量写);
+          // 截断告警同样随创建写入,新增 + 裁剪 + 路径 + 告警合并为一次原子持久化
+          const runId = randomUUID()
+          const record = await store.runs.create({
+            runId,
+            jobId: job.id,
+            trigger,
+            status: 'queued',
+            logFile: joinLog(job.id, runId),
+            ...attribution,
+            ...(expansion.truncated ? { message: TRUNCATED_MESSAGE } : {}),
+          })
           // 先登记再补写:create 成功后的任何失败都必须能回滚这条已落库记录
           records.push(record)
-          await store.runs.update(record.runId, { logFile: joinLog(job.id, record.runId) })
-          // 截断不静默:受影响运行记录直接带告警文案
-          if (expansion.truncated) {
-            await store.runs.update(record.runId, { message: '环境变量组合超出上限已截断' })
-          }
           // 预占期间的停止/删除态不入队(循环后统一补终态),避免内存队列残留永不执行的项
           if (!stopped && !refusing.has(job.id)) queue.push({ job, record, env: combinations[i], runnerFor })
         }
@@ -360,6 +369,5 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
 }
 
 function joinLog(jobId, runId) {
-  const name = runId === undefined ? 'pending' : runId + '.log'
-  return jobId + '/' + name
+  return jobId + '/' + runId + '.log'
 }

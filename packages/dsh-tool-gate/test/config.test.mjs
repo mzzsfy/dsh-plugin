@@ -9,17 +9,17 @@ test('出厂默认:核心工具白名单 + enabled + collapse', () => {
   assert.equal(config.collapse, true)
 })
 
-test('平台出厂白名单:跨平台只差终端工具,插件注入工具仅 Windows shell 例外', () => {
+test('平台出厂白名单:跨平台只差终端工具,官方核心含 skill,插件注入工具仅 Windows shell 例外', () => {
   const win = defaultAllowlistFor('win32')
   const linux = defaultAllowlistFor('linux')
   const darwin = defaultAllowlistFor('darwin')
   assert.deepEqual(win, [
-    'read', 'edit', 'write', 'shell', 'pwsh', 'glob', 'grep', 'todo_write',
-    'ask_user_question', 'present', 'web_search', 'skill', 'subagent', 'job_kill', 'read_image',
+    'read', 'edit', 'write', 'shell', 'pwsh', 'glob', 'grep', 'skill',
+    'todo_write', 'ask_user_question', 'subagent', 'job_kill', 'read_image',
   ])
   assert.deepEqual(linux, [
-    'read', 'edit', 'write', 'bash', 'glob', 'grep', 'todo_write',
-    'ask_user_question', 'present', 'web_search', 'skill', 'subagent', 'job_kill', 'read_image',
+    'read', 'edit', 'write', 'bash', 'glob', 'grep', 'skill', 'todo_write',
+    'ask_user_question', 'subagent', 'job_kill', 'read_image',
   ])
   assert.deepEqual(darwin, linux)
   // 终端槽位:Windows = shell-select 的 shell + 官方 pwsh;POSIX 只有官方 bash

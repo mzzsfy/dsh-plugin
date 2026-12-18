@@ -26,7 +26,6 @@ const DESC = {
   'dsh-llm-pi-gateway': 'PiAiAdapter 会话标记增强(纯 host)',
   'dsh-settings-nav-icons': '设置导航与市场卡片语义图标',
   'dsh-auto-trust-all': '动态信任所有到达 Host(纯 host)',
-  'dsh-shared-terminal': '共享交互式终端:AI 与用户共用 Session 终端',
   'dsh-stock-assistant': '股票工作台:八市场自选/搜索/K线/悬浮盯盘,免注册数据源',
   'dsh-cron-board': '定时任务看板:cron 调度脚本与会话任务,环境变量集中管理',
   'dsh-common-tools': '公共依赖库:WS 总线与 toast(非插件)',

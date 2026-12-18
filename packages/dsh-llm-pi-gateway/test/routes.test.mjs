@@ -9,6 +9,7 @@ import { createModelFingerprint } from '../src/fingerprint.mjs'
 const SNAPSHOT_PATH = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/identify'
 const REFRESH_PATH = '/api/dsh-llm-pi-gateway/fingerprint/refresh'
+const HISTORY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/history'
 
 function makeReq({ method = 'GET', url = SNAPSHOT_PATH, headers = {}, body } = {}) {
   const req = new EventEmitter()
@@ -145,7 +146,7 @@ test('注销器释放全部路由注册', () => {
   const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
   const dispose = registerFingerprintRoutes(ctx, makeDeps())
   dispose()
-  assert.deepEqual(server.disposed.sort(), [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH].sort())
+  assert.deepEqual(server.disposed.sort(), [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH].sort())
 })
 
 test('识别路由:注入 identify 时校验 provider/model 并透传结果', async () => {
@@ -281,4 +282,83 @@ test('刷新路由:调用注入的 refresh 并返回构建时间', async () => {
   assert.equal(res.status, 200)
   assert.equal(JSON.parse(res.body).builtAt, 'now')
   assert.equal(called, 1)
+})
+
+// 历史存储桩:putSummaries 写内存,镜像宿主 storageDomain 表的读快照
+function makeHistory() {
+  const rows = new Map()
+  return {
+    rows,
+    snapshot() {
+      const grouped = {}
+      for (const [key, value] of rows) {
+        const provider = key.slice(0, key.indexOf('/'))
+        ;(grouped[provider] ??= {})[key] = value
+      }
+      return grouped
+    },
+    async putSummaries(items) {
+      for (const item of items) rows.set(item.key, item)
+      return items
+    },
+  }
+}
+
+test('历史路由:GET/POST 走宿主持久化并进入快照汇总', async () => {
+  const server = makeServer()
+  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const history = makeHistory()
+  registerFingerprintRoutes(ctx, makeDeps({ history }))
+  const summary = { key: 'echo-openai/m1', failed: false, verdict: 'glm-5.3-flash (62%)', at: 1700000000000 }
+
+  const postRes = makeRes()
+  await server.handler(HISTORY_PATH)(makeReq({
+    method: 'POST', url: HISTORY_PATH,
+    headers: { 'content-type': 'application/json' },
+    body: { summaries: [summary] },
+  }), postRes)
+  assert.equal(postRes.status, 200)
+  assert.deepEqual(JSON.parse(postRes.body).history['echo-openai']['echo-openai/m1'], summary)
+  assert.deepEqual(history.rows.get('echo-openai/m1'), summary, '写入宿主存储')
+
+  const getRes = makeRes()
+  await server.handler(HISTORY_PATH)(makeReq({ url: HISTORY_PATH }), getRes)
+  assert.equal(getRes.status, 200)
+  assert.deepEqual(JSON.parse(getRes.body).history['echo-openai']['echo-openai/m1'], summary)
+
+  const snapRes = makeRes()
+  await server.handler(SNAPSHOT_PATH)(makeReq({ url: SNAPSHOT_PATH }), snapRes)
+  assert.deepEqual(JSON.parse(snapRes.body).history['echo-openai']['echo-openai/m1'], summary, '快照含历史')
+})
+
+test('历史路由:缺 key 摘要 400,未注入历史存储 501,写路由同源闸门生效', async () => {
+  const server = makeServer()
+  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  registerFingerprintRoutes(ctx, makeDeps({ history: makeHistory() }))
+  const bad = makeRes()
+  await server.handler(HISTORY_PATH)(makeReq({
+    method: 'POST', url: HISTORY_PATH,
+    headers: { 'content-type': 'application/json' },
+    body: { summaries: [{ failed: false }] },
+  }), bad)
+  assert.equal(bad.status, 400)
+
+  const cross = makeRes()
+  await server.handler(HISTORY_PATH)(makeReq({
+    method: 'POST', url: HISTORY_PATH,
+    headers: { 'content-type': 'application/json', host: 'example.com', origin: 'http://evil.test' },
+    body: { key: 'p/m', failed: false, verdict: 'x', at: null },
+  }), cross)
+  assert.equal(cross.status, 403)
+
+  const server2 = makeServer()
+  const ctx2 = makeCtx({ server: server2, connection: { requestRejection: () => undefined } })
+  registerFingerprintRoutes(ctx2, makeDeps())
+  const missing = makeRes()
+  await server2.handler(HISTORY_PATH)(makeReq({
+    method: 'POST', url: HISTORY_PATH,
+    headers: { 'content-type': 'application/json' },
+    body: { summaries: [{ key: 'p/m', failed: false, verdict: 'x', at: null }] },
+  }), missing)
+  assert.equal(missing.status, 501)
 })

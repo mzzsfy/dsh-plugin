@@ -90,7 +90,17 @@ function pluginSummary(pluginScan) {
   return { total: plugins.length, ok: count('ok'), warn: count('warn'), block: count('block') }
 }
 
-export function buildPreflightReport({ targetVersion, checks = [], pluginScan = null, now }) {
+export function buildPreflightReport({ targetVersion, checks = [], pluginScan = null, now, recovery = null }) {
+  let normalizedRecovery = null
+  if (recovery && typeof recovery === 'object' && typeof recovery.kind === 'string') {
+    normalizedRecovery = {
+      kind: recovery.kind,
+      operationId: recovery.operationId ?? null,
+      summary: String(recovery.summary ?? ''),
+      details: Array.isArray(recovery.details) ? recovery.details.filter((line) => typeof line === 'string') : [],
+      canRecover: recovery.canRecover === true,
+    }
+  }
   const scan = pluginScan && typeof pluginScan === 'object'
     ? pluginScan
     : { available: false, reason: '未执行插件扫描', plugins: [] }
@@ -123,6 +133,7 @@ export function buildPreflightReport({ targetVersion, checks = [], pluginScan = 
     plugins: Array.isArray(scan.plugins) ? scan.plugins : [],
     pluginSummary: summary,
     pluginScanAvailable: scan.available === true,
+    recovery: normalizedRecovery,
     safeMode: {
       available: false,
       reason: ONLINE_UPGRADE_DISABLED,
@@ -172,6 +183,7 @@ export async function runPreflight({
   readManagedStateImpl = readManagedState,
   scanPluginsImpl = scanProfilePlugins,
   selectInactiveSlotImpl = selectInactiveSlot,
+  recovery = null,
 } = {}) {
   const checks = []
   let layoutRootExists = false
@@ -246,5 +258,5 @@ export async function runPreflight({
   } catch (error) {
     pluginScan = { available: false, reason: error?.message ?? String(error), plugins: [] }
   }
-  return buildPreflightReport({ targetVersion, checks, pluginScan, now })
+  return buildPreflightReport({ targetVersion, checks, pluginScan, now, recovery })
 }

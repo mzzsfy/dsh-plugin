@@ -246,7 +246,7 @@ test('upgrade:启动、状态查询和弹窗预检均不写文件，开始安装
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const report = await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9' })
-    assert.equal(report.status, 200)
+    assert.equal(report.status, 200, JSON.stringify(report.payload))
     await assert.rejects(readFile(guidePath, 'utf8'), { code: 'ENOENT' })
   }
   const response = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
@@ -351,9 +351,9 @@ test('宿主清单损坏时插件仍挂载并以未知版本提供状态', async
   assert.equal(status.payload.runningVersion, null)
 })
 
-test('挂载:13 条路由注册,启动检查后快照就绪', async () => {
+test('挂载:14 条路由注册,启动检查后快照就绪', async () => {
   const { ctx, routes } = makeCtx()
-  assert.equal(routes.size, 13)
+  assert.equal(routes.size, 14)
   assert.deepEqual(
     [...routes.keys()].sort(),
     [
@@ -370,6 +370,7 @@ test('挂载:13 条路由注册,启动检查后快照就绪', async () => {
       '/api/maintain/status',
       '/api/maintain/upgrade',
       '/api/maintain/upgrade/receipt-ack',
+      '/api/maintain/upgrade/recover',
     ],
   )
   // 启动检查是异步链(mock fetch 微任务 + resolveHostVersion 真实文件读),
@@ -4044,4 +4045,178 @@ test('status:同一 operationId 的失败回执已读标记合并进进程内 la
   assert.equal(status.lastUpgrade.ok, false)
   assert.equal(status.lastUpgrade.error, error)
   assert.equal(status.lastUpgrade.receiptSeen, true)
+})
+
+test('recovery:status/preflight 暴露恢复视图,POST recover 收敛并释放锁', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maintain-route-recover-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const original = join(root, 'global', 'node_modules', '@deepseek-ai', 'dsh')
+  const layout = { ...LAYOUT_STUB, root: join(root, '.dsh-maintain'), prefix: join(root, 'global'), originalPackage: original, a: join(root, '.dsh-maintain', 'install-a'), b: join(root, '.dsh-maintain', 'install-b'), link: join(root, 'dsh_link') }
+  const runningInstall = { prefix: join(root, 'global'), originalPackage: original, runningPackage: original, runningVersion: '0.1.1', error: null }
+  await mkdir(original, { recursive: true })
+  await mkdir(layout.root, { recursive: true })
+  const operationId = 'op-recover-route'
+  const live = makeCtx({
+    services: IDLE_SERVICES,
+    dependencies: DEPS({
+      runningInstall,
+      runPreflight: async ({ recovery }) => ({ ...PREFLIGHT_OK, recovery: recovery ?? { kind: 'recoverable', operationId, summary: '可恢复', details: [], canRecover: true } }),
+      createLayout: async () => layout,
+      listProcesses: async () => [],
+      readProcessEvidence: async () => ({ operationId, stage: 'install', pid: 987654, processStartedAt: 1, roots: [{ pid: 987654, processStartedAt: 1 }] }),
+    }),
+  })
+  const routes = live.routes
+  await drainMicrotasks()
+  await realSleep(50)
+  // 启动恢复与升级门共用宿主内存门;先确认启动恢复未占位,再造现场走手工入口。
+  const statusBefore = (await get(routes, '/api/maintain/status')).payload
+  assert.equal(statusBefore.recovery, null, '启动阶段无残留时不创建恢复记录')
+  await writeFile(join(layout.root, 'state.json'), JSON.stringify({ operationId, phase: 'installing', targetVersion: '9.9.9', previousVersion: '0.1.1', originalPackage: original, runningPackage: original, startedAt: Date.now() }))
+  await writeFile(join(layout.root, 'upgrade.lock'), JSON.stringify({ operationId, pid: 987654, startedAt: Date.now() }))
+  await writeFile(join(layout.root, 'process-evidence.json'), JSON.stringify({ operationId, stage: 'install', pid: 987654, processStartedAt: 1, roots: [{ pid: 987654, processStartedAt: 1 }] }))
+  const status = (await get(routes, '/api/maintain/status')).payload
+  assert.ok(status.recovery, 'status 应带 recovery')
+  assert.equal(status.recovery.kind, 'recoverable', JSON.stringify(status.recovery))
+  assert.equal(status.recovery.canRecover, true)
+  const preflight = (await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9' })).payload
+  assert.ok(preflight.recovery, 'preflight 应带 recovery')
+  assert.equal(preflight.recovery.kind, 'recoverable')
+  assert.ok(preflight.checks.some((check) => check.id === 'recovery' && check.status === 'block'))
+  const wrong = await post(routes, '/api/maintain/upgrade/recover', { operationId: 'wrong-operation' })
+  assert.equal(wrong.status, 409)
+  const recovered = await post(routes, '/api/maintain/upgrade/recover', { operationId })
+  assert.equal(recovered.status, 200)
+  assert.equal(recovered.payload.recovery.kind, 'recovered')
+  const after = (await get(routes, '/api/maintain/status')).payload
+  assert.equal(after.recovery.kind, 'recovered')
+  await assert.rejects(lstat(join(layout.root, 'upgrade.lock')), { code: 'ENOENT' })
+  const again = await post(routes, '/api/maintain/upgrade/recover', { operationId })
+  assert.equal(again.status, 409)
+})
+
+async function makeRecoveryFixture(t, { lockPid = 987654, alive = false, skipSeed = false } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'maintain-auto-recover-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const prefix = join(root, 'global')
+  const original = join(prefix, 'node_modules', '@deepseek-ai', 'dsh')
+  const managedRoot = join(root, '.dsh-maintain')
+  const operationId = 'op-auto-recover'
+  const layout = {
+    ...LAYOUT_STUB,
+    root: managedRoot,
+    prefix,
+    originalPackage: original,
+    a: join(managedRoot, 'install-a'),
+    b: join(managedRoot, 'install-b'),
+    link: join(root, 'dsh_link'),
+  }
+  const runningInstall = { prefix, originalPackage: original, runningPackage: original, runningVersion: '0.1.1', error: null }
+  await mkdir(original, { recursive: true })
+  await mkdir(managedRoot, { recursive: true })
+  const state = { operationId, phase: 'installing', targetVersion: '9.9.9', previousVersion: '0.1.1', originalPackage: original, runningPackage: original, startedAt: Date.now() }
+  if (!skipSeed) {
+    await writeFile(join(managedRoot, 'state.json'), JSON.stringify(state))
+    await writeFile(join(managedRoot, 'upgrade.lock'), JSON.stringify({ operationId, pid: lockPid, startedAt: state.startedAt }))
+    await writeFile(join(managedRoot, 'process-evidence.json'), JSON.stringify({ operationId, stage: 'install', pid: 987654, processStartedAt: 1, roots: [{ pid: 987654, processStartedAt: 1 }] }))
+  }
+  const rows = alive ? [{ pid: lockPid, ppid: 1, startedAt: state.startedAt, commandLine: 'node' }] : []
+  const make = (dependencies = {}) => makeCtx({
+    services: IDLE_SERVICES,
+    dependencies: DEPS({ runningInstall, createLayout: async () => layout, listProcesses: async () => rows, ...dependencies }),
+  })
+  return { root, prefix, original, managedRoot, operationId, layout, runningInstall, make }
+}
+
+test('自动恢复:可恢复升级在开始安装前收敛并释放锁,不会并发写入', async (t) => {
+  const fixture = await makeRecoveryFixture(t)
+  const runner = makeRunnerStub()
+  const { routes } = fixture.make({
+    runManagedUpgrade: runner,
+    runPreflight: async () => PREFLIGHT_OK,
+  })
+  await drainMicrotasks()
+  // Given 可恢复升级状态, When 用户发起升级, Then 先释放旧锁并收敛状态再进入编排
+  const response = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
+  assert.equal(response.status, 200, JSON.stringify(response.payload))
+  assert.equal(runner.calls.length, 1)
+  assert.equal(JSON.parse(await readFile(join(fixture.managedRoot, 'state.json'), 'utf8')).operationId, fixture.operationId)
+  const recoveryArchive = JSON.parse(await readFile(join(fixture.managedRoot, 'recovery.json'), 'utf8'))
+  assert.equal(recoveryArchive.operationId, fixture.operationId)
+})
+
+test('自动恢复:启动结束后造可恢复锁,POST upgrade 前门闩放下时仍自动恢复', async (t) => {
+  const fixture = await makeRecoveryFixture(t, { skipSeed: true })
+  const runner = makeRunnerStub()
+  const { routes } = fixture.make({
+    runManagedUpgrade: runner,
+    runPreflight: async () => PREFLIGHT_OK,
+  })
+  await drainMicrotasks()
+  assert.equal((await get(routes, '/api/maintain/status')).payload.recovery, null)
+  await writeFile(join(fixture.managedRoot, 'state.json'), JSON.stringify({
+    operationId: fixture.operationId, phase: 'installing', targetVersion: '9.9.9',
+    previousVersion: '0.1.1', originalPackage: fixture.original,
+    runningPackage: fixture.original, startedAt: 1000,
+  }))
+  await writeFile(join(fixture.managedRoot, 'upgrade.lock'), JSON.stringify({
+    operationId: fixture.operationId, pid: 987654, startedAt: 1000,
+  }))
+  await writeFile(join(fixture.managedRoot, 'process-evidence.json'), JSON.stringify({
+    operationId: fixture.operationId, stage: 'install', pid: 987654,
+    processStartedAt: 1000, roots: [{ pid: 987654, processStartedAt: 1000 }],
+  }))
+  const response = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
+  assert.equal(response.status, 200, JSON.stringify(response.payload))
+  const archive = JSON.parse(await readFile(join(fixture.managedRoot, 'recovery.json'), 'utf8'))
+  assert.equal(archive.operationId, fixture.operationId)
+  assert.equal(JSON.parse(await readFile(join(fixture.managedRoot, 'state.json'), 'utf8')).recovery.operationId, fixture.operationId)
+  assert.equal(runner.calls.length, 1)
+})
+
+test('自动恢复:锁持有者存活时不得自动释放', async (t) => {
+  const fixture = await makeRecoveryFixture(t, { alive: true })
+  const runner = makeRunnerStub()
+  const { routes } = fixture.make({ runManagedUpgrade: runner, listProcesses: async () => [{ pid: 987654, ppid: 1, startedAt: Date.now(), commandLine: 'node' }], runPreflight: async () => { throw new Error('不得进入预检') } })
+  // Given 锁持有者仍存活, When 发起升级, Then 只能拒绝升级, 不回写 state
+  const response = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9' })
+  assert.equal(response.status, 409)
+  assert.equal(JSON.parse(await readFile(join(fixture.managedRoot, 'state.json'), 'utf8')).phase, 'installing')
+  assert.equal(runner.calls.length, 0)
+})
+
+test('自动恢复:并发升级请求不会并发自动恢复', async (t) => {
+  const fixture = await makeRecoveryFixture(t)
+  const runner = makeRunnerStub({ result: async () => { await new Promise((resolve) => setTimeout(resolve, 20)); return { operationId: 'op-auto-recover', switched: true, phase: 'awaiting-restart', slot: 'a', targetVersion: '9.9.9' } } })
+  const { routes } = fixture.make({ runManagedUpgrade: runner, runPreflight: async () => { await new Promise((resolve) => setTimeout(resolve, 20)); return PREFLIGHT_OK } })
+  // Given 待恢复的锁, When 两个升级请求同时到达, Then 仍只有一个开始安装
+  const [first, second] = await Promise.all([
+    post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false }),
+    post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false }),
+  ])
+  assert.deepEqual([first.status, second.status].sort(), [200, 409])
+  await waitForUpgradeResult(routes)
+  assert.equal(runner.calls.length, 1)
+})
+
+test('自动恢复:升级前诊断保持只读且状态查询不自动恢复', async (t) => {
+  const fixture = await makeRecoveryFixture(t)
+  const runner = makeRunnerStub()
+  let preflightView = null
+  const { routes } = fixture.make({
+    runManagedUpgrade: runner,
+    runPreflight: async ({ recovery }) => {
+      preflightView = recovery
+      return { ...PREFLIGHT_OK, recovery }
+    },
+  })
+  // Given 已有可恢复现场, When 只读取状态和预检, Then 两者只诊断不执行恢复
+  const status = (await get(routes, '/api/maintain/status')).payload
+  assert.ok(status.recovery)
+  assert.equal(status.recovery.operationId, fixture.operationId)
+  const preflight = await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9' })
+  assert.equal(preflight.status, 200)
+  assert.equal(preflight.payload.recovery?.operationId, fixture.operationId)
+  assert.equal(preflightView.operationId, fixture.operationId)
+  assert.equal(runner.calls.length, 0)
 })

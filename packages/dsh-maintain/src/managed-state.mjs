@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 export const SAFE_MODE_FILE = 'safe-mode.json'
 export const STATE_LOCK_FILE = 'state.json.lock'
+export const UPGRADE_LOCK_FILE = 'upgrade.lock'
+export const PROCESS_EVIDENCE_FILE = 'process-evidence.json'
 export const SAFE_MODE_MAX_ENTRIES = 100
 const PLUGIN_UPGRADE_MAX_ROWS = 100
 const FAILED_UPGRADE_PHASES = new Set(['failed', 'indeterminate', 'rolled-back'])
@@ -118,6 +120,33 @@ export async function readManagedState(layout) {
 
 export async function saveManagedState(layout, state) {
   return enqueueStateWrite(() => withStateLock(layout, () => writeJsonAtomicUnlocked(join(layout.root, 'state.json'), state)))
+}
+
+// 状态锁内读取-判定-写回的统一入口:防并发写覆盖,返回 null 表示调用方放弃。
+export async function updateManagedState(layout, decide) {
+  return enqueueStateWrite(() => withStateLock(layout, async () => {
+    const current = await readManagedState(layout)
+    const next = await decide(current)
+    if (!next) return null
+    await writeJsonAtomicUnlocked(join(layout.root, 'state.json'), next)
+    return next
+  }))
+}
+
+export async function readProcessEvidence(layout) {
+  if (!layout?.root) return null
+  return readJson(join(layout.root, PROCESS_EVIDENCE_FILE))
+}
+
+// 有结果返回 { updated:true, value }；decide 无动作返回 { updated:false }。
+export async function updateManagedStateResult(layout, decide) {
+  return enqueueStateWrite(() => withStateLock(layout, async () => {
+    const current = await readManagedState(layout)
+    const next = await decide(current)
+    if (!next) return { updated: false }
+    await writeJsonAtomicUnlocked(join(layout.root, 'state.json'), next)
+    return { updated: true, value: next }
+  }))
 }
 
 function ownsOperation(state, profileId) {

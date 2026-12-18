@@ -174,7 +174,7 @@ test('异动判定器按控制记录里的灵敏度建, 换档即重建', () => 
   must(/const jumpLevel = normalizeSensitivity\(state\.data\?\.control\?\.preferences\?\.jumpSensitivity/, '灵敏度必须从控制记录读')
   must(/createJumpDetector\(\{ \.\.\.sensitivityConfig\(jumpLevel\)/, '建判定器时必须带上这档的门槛')
   must(/\}, \[items, floatRefresh, jumpLevel\]\)/, '换档后采样回调要跟着换代')
-  must(/React\.useEffect\(\(\) => \{ if \(!jumpWanted\.current\) jumpDetectors\.current\.clear\(\) \}, \[jumpLevel\]\)/, '换档必须在空档期清空旧判定器')
+  must(/React\.useEffect\(\(\) => \{ if \(!jumpWanted\.current\) \{ jumpDetectors\.current\.clear\(\); jumpFeeds\.current\.clear\(\) \} \}, \[jumpLevel\]\)/, '换档必须在空档期清空旧判定器')
   must(/jumpSensitivity: value/, '设置页必须写这个字段')
   mustNot(/jumpSensitivity[^\n]*localStorage/, '灵敏度不进浏览器本地偏好')
 })

@@ -34,13 +34,16 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 被动观测：对经过 gateway 装饰的每次流式响应零额外请求地提取指纹——请求/响应 `model` 回显（不一致即标 `mismatch`）、响应 ID 家族（`chatcmpl:`/`msg_`/`uuid` 等，去掉长度只留形状）、`usage` 字段形状、`system_fingerprint`、停止原因。观测只读异步流、不消费也不改写内容，每 route 保留最近 32 条，进程内不落盘。
 
-模型识别：在「设置 → 模型」的 provider 编辑卡操作行（「取消」「保存」左侧）注入「指纹检测」按钮。宿主官方操作行没有扩展点，按钮由客户端 MutationObserver 补插（`data-dsh-llm-pi-gateway-fingerprint` 标记幂等、卸载时清理），浮层经宿主 keyed slot `settings.models.provider-card`（key = `llm-pi-ai`）承载。打开后列出该编辑卡对应 provider 的官方模型（不是全部 provider）；勾选模型后一次识别多个，界面实时显示每条挑战的提示词、请求参数（`max_tokens`/`temperature`/`reasoning_effort`）、模型思考内容与输出，最后给出最像的前三名。
+模型识别：在「设置 → 模型」的 provider 编辑卡操作行（「取消」「保存」左侧）注入「指纹检测」按钮。宿主官方操作行没有扩展点，按钮由客户端 MutationObserver 补插（`data-dsh-llm-pi-gateway-fingerprint` 标记幂等、卸载时清理），浮层经宿主 keyed slot `settings.models.provider-card`（key = `llm-pi-ai`）承载。打开后列出该编辑卡对应 provider 的全部官方模型（不是全部 provider，不截断），列表上方搜索框按模型 id 子串过滤（大小写不敏感），计数显示「匹配数/总数」，全选只作用于过滤后可见行、已勾选状态跨过滤保留；勾选模型后一次识别多个，界面实时显示每条挑战的提示词、请求参数（`max_tokens`/`temperature`/`reasoning_effort`）、模型思考内容与输出，最后给出最像的前三名。
+
+识别历史：每次识别（成功或失败）的摘要（`最像模型 (概率)` 或失败原因 + 时间）经 `/api/dsh-llm-pi-gateway/fingerprint/history` 写入宿主 `storageDomain` 的 `llm_pi_gateway_fingerprint` 域（`$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`），不再写浏览器 `localStorage`；页面刷新、宿主重启后列表的「上次识别」列仍在，逐模型增量更新不互相覆盖。存储域不可用时降级为空表、写操作报错，不影响指纹识别本身。
 
 路由（均过宿主连接闸门；写请求另加同源与 JSON content-type 校验）：
 
 | 路由 | 方法 | 用途 |
 | --- | --- | --- |
 | `/api/dsh-llm-pi-gateway/fingerprint` | GET | 当前 route 的被动观测快照、可检测 provider/model 列表 |
+| `/api/dsh-llm-pi-gateway/fingerprint/history` | GET/POST | 识别历史：GET 读当前摘要集合；POST 提交 `summaries` 数组持久化到宿主存储域，返回最新集合 |
 | `/api/dsh-llm-pi-gateway/fingerprint/identify` | POST | 模型识别：发 3 条随机整数挑战（约 300 个整数/条），离线参考库评分给出最像的前 3 名（body：`provider`、`model`；或 `targets` 数组同时识别多个模型，`stream: true` 走 SSE 逐条推送挑战、输出与评分） |
 | `/api/dsh-llm-pi-gateway/fingerprint/refresh` | POST | 强制更新参考库（删本地缓存后重新下载），返回参考库构建时间 |
 

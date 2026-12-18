@@ -166,6 +166,8 @@ const CSS = [
   '.cx-hist__row--on .cx-hist__text { color:var(--cx-accent); font-weight:500; }',
   '.cx-hist__row:focus-visible { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
   '.cx-hist__text { flex:1; min-width:0; color:inherit; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
+  '.cx-hist__attach { flex:none; padding:0 5px; border-radius:var(--cx-radius-sm); background:var(--cx-bg-muted);',
+  '  color:var(--cx-text-sub); font-size:11px; line-height:18px; }',
   '.cx-hist__time { flex:none; font-family:var(--ds-font-family-code); font-size:11px; line-height:18px;',
   '  color:var(--cx-text-dim); font-variant-numeric:tabular-nums; }',
   '.cx-hist__star { flex:none; border:0; border-radius:var(--cx-radius-sm); background:transparent; cursor:pointer;',
@@ -365,7 +367,11 @@ function filterHistoryInputs(entries, query) {
   const list = Array.isArray(entries) ? entries : []
   const needle = String(query ?? '').trim().toLowerCase()
   if (needle === '') return list
-  return list.filter((entry) => String((entry && entry.text) ?? '').toLowerCase().includes(needle))
+  return list.filter((entry) => {
+    const text = String((entry && entry.text) ?? '')
+    if (text.toLowerCase().includes(needle)) return true
+    return entry && entry.attachmentCount > 0 && needle === '附件'
+  })
 }
 
 // ── 常用提示词拖动排序:落位计算与数组移动(纯函数,单文件自包含)──
@@ -435,6 +441,21 @@ function findToolsRow(doc) {
     if (row && typeof row.className === 'string' && row.className.endsWith(TOOLS_ROW_SUFFIX)) return row
   }
   return null
+}
+
+// 官方输入框根节点属性(data-composer-input,宿主 composer 的 Lexical 可编辑面)
+const COMPOSER_INPUT_ATTRIBUTE = 'data-composer-input'
+
+// 焦点是否位于官方输入框内:快捷键只服务输入框,浮层关闭时其它区域按 Alt+↑ 不抢键
+function isComposerInputFocused(active) {
+  if (!active) return false
+  if (typeof active.hasAttribute === 'function' && active.hasAttribute(COMPOSER_INPUT_ATTRIBUTE)) return true
+  const closest = active.closest
+  if (typeof closest === 'function') return Boolean(closest('[' + COMPOSER_INPUT_ATTRIBUTE + ']'))
+  for (let node = active.parentElement; node; node = node.parentElement) {
+    if (typeof node.hasAttribute === 'function' && node.hasAttribute(COMPOSER_INPUT_ATTRIBUTE)) return true
+  }
+  return false
 }
 
 // 历史图标 svg(时钟回拨):fill 继承 currentColor,视觉重量与官方 14px 图标一致
@@ -920,6 +941,12 @@ function HistoryDock({ session, inputActions }) {
   }
 
   function fill(text) {
+    // 空文本条目不回填:setDraft('') 会清空用户当前草稿而无任何可见内容
+    if (text === '') {
+      syncView({ open: false })
+      setOpen(false)
+      return
+    }
     inputActionsRef.current.setDraft(text)
     syncView({ open: false })
     setOpen(false)
@@ -996,7 +1023,8 @@ function HistoryDock({ session, inputActions }) {
       const view = viewRef.current
       if (event.isComposing) return
       if (!view.open) {
-        if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowUp') {
+        if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowUp'
+          && isComposerInputFocused(document.activeElement)) {
           event.preventDefault()
           event.stopPropagation()
           openPopup()
@@ -1154,11 +1182,14 @@ function HistoryDock({ session, inputActions }) {
   const rowButton = (item, index) => h('button', {
     key: index + ':' + item.at,
     className: 'cx-hist__row' + (index === cursor ? ' cx-hist__row--on' : ''),
-    onClick: () => fill(item.text),
+    onClick: item.text === '' ? undefined : () => fill(item.text),
   },
-    h('span', { className: 'cx-hist__text', title: item.text }, item.text),
+    item.attachmentCount > 0
+      ? h('span', { className: 'cx-hist__attach', title: '带 ' + item.attachmentCount + ' 个附件' }, '附件×' + item.attachmentCount)
+      : null,
+    h('span', { className: 'cx-hist__text', title: item.text }, item.text === '' && item.attachmentCount > 0 ? '[附件]' : item.text),
     h('span', { className: 'cx-hist__time' }, fmtTime(item.at)),
-    !inPrompts ? starButton(item) : null,
+    !inPrompts && item.text !== '' ? starButton(item) : null,
   )
   // 编辑态行:key 用文本而非索引——常用范围内文本唯一,过滤后索引漂移不再重建
   // 行节点(重建会让编辑中的 input 卸载,未保存的修改静默丢失)。
@@ -3076,5 +3107,3 @@ function ContextPanel() {
     }
   },
 })
-
-

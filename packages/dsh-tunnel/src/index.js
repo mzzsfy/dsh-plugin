@@ -58,7 +58,7 @@ const PORT_DEFAULT = 80
 // 回环地址的字面量形态: 缺省主机(空串)、localhost、IPv4 回环段、IPv6 ::1
 const LOOPBACK_HOST_RE = /^(?:localhost|127(?:\.\d{1,3}){3}|::1)$/i
 
-// 工具入口: 单一工具名 + action 枚举, 与 shared-terminal 的 terminal 工具同构
+// 工具入口: 单一工具名 + action 枚举
 const TOOL_NAME = 'tunnel'
 const TOOL_ACTIONS = ['open', 'list', 'ports', 'probe', 'update', 'close', 'logs']
 const TOOL_PORTS_LIMIT_DEFAULT = 20

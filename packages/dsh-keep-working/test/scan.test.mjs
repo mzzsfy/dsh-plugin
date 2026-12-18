@@ -8,7 +8,7 @@ import { join } from 'node:path'
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'keep-working-test-'))
 
 import { DEFAULTS, resolveConfig } from '../src/config.mjs'
-import { pendingInbox } from '../src/inbox.mjs'
+import { pendingInbox, tailInbox } from '../src/inbox.mjs'
 import {
   createTraceThrottle,
   listFreshByDirectory,
@@ -877,6 +877,14 @@ test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口'
   assert.deepEqual(pendingInbox(events), { count: 0, content: 0, plugin: 0, lastAt: 0 })
 })
 
+test('tailInbox 失败终态把 next-step 子 agent 回灌计入,正常结束只算常规口径', () => {
+  const relay = { id: 'r1', role: 'user', content: [], source: { kind: 'subagent-settled' } }
+  const errorTail = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'error', error: { code: 'X', message: 'x' } }), inboxSpliced(5, 'next-step', [relay])]
+  assert.equal(tailInbox(errorTail).content, 1, '失败回合后回灌要算进队头')
+  const completedTail = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'completed' }), inboxSpliced(5, 'next-step', [relay])]
+  assert.equal(tailInbox(completedTail).content, 0, '正常结束由宿主自行消费,不计入')
+})
+
 test('未闭合回合带排队消息时同样插队恢复', async () => {
   const events = [...danglingTail, inboxSpliced(4, 'next-turn', [queuedMessage(4)])]
   const h = createHarness({ records: [record('s1', events)] })
@@ -917,6 +925,39 @@ test('next-step 的运行时上下文不算排队消息,真人插话才算', asy
   })
   assert.equal(steeringResult.resumed, 1)
   assert.equal(withSteering.sent[0].via, 'steer')
+})
+
+test('next-step 漏着子 agent 回灌时冷扫也认作排队输入并唤醒', async () => {
+  for (const sourceKind of ['subagent-settled', 'agent-message']) {
+    const relay = [{ id: `r-${sourceKind}`, role: 'user', content: [{ type: 'text', text: 'worker finished' }], source: { kind: sourceKind } }]
+    const events = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }), inboxSpliced(5, 'next-step', relay)]
+    const h = createHarness({ records: [record('s1', events)] })
+    const result = await scanStoredSessions({
+      ctx: h.ctx,
+      config: resolveConfig(),
+      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW,
+      scanDirectory: () => undefined,
+    })
+    assert.equal(result.resumed, 1, `${sourceKind}: 失败回合留下的 next-step 子 agent 回灌必须唤醒`)
+    assert.equal(h.sent[0].via, 'steer', `${sourceKind}: 空唤醒走插队`)
+    assert.match(textOf(h.sent[0]), /^\[keepWork\] 唤醒/)
+  }
+})
+
+test('next-step 只有运行时上下文时冷扫不唤醒', async () => {
+  const context = [{ id: 'c-1', role: 'user', content: [], source: { kind: 'runtime-context' } }]
+  const events = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }), inboxSpliced(5, 'next-step', context)]
+  const h = createHarness({ records: [record('s1', events)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1, '错误回合本身仍按错误口径恢复')
+  assert.equal(h.sent[0].via, 'followup', '运行时上下文不算排队输入,不改用空唤醒')
 })
 
 test('用户主动取消的回合即使有排队消息也不恢复', async () => {

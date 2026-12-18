@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, rm, realpath, stat } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm, realpath, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -8,6 +8,8 @@ import { runProcess } from './managed-process.mjs'
 import { saveManagedState } from './managed-state.mjs'
 
 export const MANAGED_TIMEOUT_MS = 10 * 60 * 1000
+const PROCESS_EVIDENCE_FILE = 'process-evidence.json'
+const EVIDENCE_TAIL_LIMIT = 16 * 1024
 
 // 候选验证超时:依赖树检查与CLI冒烟均为本地短操作,远短于安装时长
 const MANAGED_VALIDATE_TIMEOUT_MS = 60 * 1000
@@ -27,10 +29,10 @@ export async function findNpmCli(execPath = process.execPath) {
   throw new Error('当前Node旁未发现npm-cli.js，不使用任意PATH shell替代')
 }
 
-export async function installCandidate({ slot, version, registryBase, env, npmCli, nodePath = process.execPath, onOutput }) {
+export async function installCandidate({ slot, version, registryBase, env, npmCli, nodePath = process.execPath, onOutput, onProgress, stage = 'install', operationId = null, outputPath = null }) {
   const args = [npmCli || await findNpmCli(nodePath), 'install', '--prefix', slot, `@deepseek-ai/dsh@${version}`, '--no-audit', '--no-fund']
   if (registryBase) args.push('--registry', registryBase)
-  return runProcess({ executable: nodePath, args, cwd: slot, env, timeoutMs: MANAGED_TIMEOUT_MS, onOutput })
+  return runProcess({ executable: nodePath, args, cwd: slot, env, timeoutMs: MANAGED_TIMEOUT_MS, onOutput, onProgress, stage, operationId, outputPath })
 }
 
 export function createCandidateEnvironment(layout) {
@@ -74,7 +76,7 @@ export function createCandidateEnvironment(layout) {
 // 候选验证:依赖树完整性(npm ls)+ 候选CLI真实执行(--version,自然退出,不起服务)。
 // 切换前全局命令入口仍指向旧版,候选只能以 node 直接执行其 bin 验证;
 // 失败分支透传 timedOut/stillRunning,编排器据此决定锁保留语义
-export async function validateCandidate({ slot, candidatePackage, env, nodePath = process.execPath, npmCli }) {
+export async function validateCandidate({ slot, candidatePackage, env, nodePath = process.execPath, npmCli, onProgress, operationId = null, outputPath = null }) {
   const npm = npmCli || await findNpmCli(nodePath)
   const tree = await runProcess({
     executable: nodePath,
@@ -82,9 +84,13 @@ export async function validateCandidate({ slot, candidatePackage, env, nodePath 
     cwd: slot,
     env,
     timeoutMs: MANAGED_VALIDATE_TIMEOUT_MS,
+    stage: 'validate',
+    operationId,
+    outputPath,
+    onProgress,
   })
   if (!tree.ok) {
-    return { ok: false, stderrTail: tree.stderrTail || '依赖树检查失败', timedOut: tree.timedOut, stillRunning: tree.stillRunning }
+    return { ...tree, ok: false, error: tree.error, stderrTail: tree.stderrTail || '依赖树检查失败' }
   }
   const manifest = JSON.parse(await readFile(join(candidatePackage, 'package.json'), 'utf8'))
   const boot = await runProcess({
@@ -93,9 +99,13 @@ export async function validateCandidate({ slot, candidatePackage, env, nodePath 
     cwd: candidatePackage,
     env,
     timeoutMs: MANAGED_VALIDATE_TIMEOUT_MS,
+    stage: 'validate',
+    operationId,
+    outputPath,
+    onProgress,
   })
   if (!boot.ok) {
-    return { ok: false, stderrTail: boot.stderrTail || boot.stdoutTail || '候选CLI版本探针失败', timedOut: boot.timedOut, stillRunning: boot.stillRunning }
+    return { ...boot, ok: false, error: boot.error, stderrTail: boot.stderrTail || boot.stdoutTail || '候选CLI版本探针失败' }
   }
   return { ok: true }
 }
@@ -116,39 +126,124 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
   let switched = false
   let activationStarted = false
   let operationRecorded = false
+  let latestEvidence = null
+  const logDir = join(layout.root, 'log')
+  const outputPath = join(logDir, 'process-' + operationId + '.log')
+  const evidencePath = join(layout.root, PROCESS_EVIDENCE_FILE)
   const state = {
     operationId, targetVersion, previousVersion, prefix: layout.prefix, originalPackage: layout.originalPackage,
-    runningPackage, profileId, phase: 'accepted', startedAt: Date.now(), bin: layout.bin,
+    runningPackage, profileId, phase: 'accepted', startedAt: Date.now(), bin: layout.bin, outputPath,
+  }
+  const persistEvidence = async (evidence) => {
+    latestEvidence = evidence
+    state.processEvidence = evidence
+    const temp = evidencePath + '.' + randomUUID() + '.next'
+    try {
+      await mkdir(layout.root, { recursive: true })
+      await writeFile(temp, JSON.stringify(evidence, null, 2), 'utf8')
+      await rename(temp, evidencePath)
+    } catch {
+      try { await writeFile(evidencePath, JSON.stringify(evidence, null, 2), 'utf8') } catch {}
+      try { await rm(temp, { force: true }) } catch {}
+    }
+  }
+  const normalizeProcessEvidence = (result, stage) => {
+    if (!result || typeof result !== 'object') return null
+    const progress = Array.isArray(result.progress) ? result.progress.slice(-50) : []
+    const last = progress.at(-1) ?? null
+    const startedAt = Number.isFinite(result.startedAt) ? result.startedAt : null
+    const endedAt = Number.isFinite(result.endedAt) ? result.endedAt : Date.now()
+    const stdoutTail = String(result.stdoutTail ?? '').slice(-EVIDENCE_TAIL_LIMIT)
+    const stderrTail = String(result.stderrTail ?? '').slice(-EVIDENCE_TAIL_LIMIT)
+    const stillRunning = result.stillRunning === true
+    const timedOut = result.timedOut === true
+    const ok = result.ok === true
+    const error = result.error ?? (ok ? null : {
+      code: timedOut ? 'PROCESS_TIMEOUT' : stillRunning ? 'PROCESS_STILL_RUNNING' : (stderrTail || stdoutTail) ? 'PROCESS_EXIT' : 'PROCESS_OUTPUT',
+      phase: stage,
+      message: stderrTail || stdoutTail || (timedOut ? '阶段 ' + stage + ' 超时' : '阶段 ' + stage + ' 失败'),
+      outputPath: result.outputPath ?? outputPath,
+    })
+    if (error && !error.outputPath) error.outputPath = result.outputPath ?? outputPath
+    return {
+      operationId,
+      stage,
+      executable: result.executable ?? null,
+      argsTail: Array.isArray(result.argsTail) ? result.argsTail.slice(-4) : [],
+      pid: result.pid ?? null,
+      processStartedAt: result.processStartedAt ?? null,
+      startedAt,
+      endedAt,
+      durationMs: Number.isFinite(result.durationMs) ? result.durationMs : (startedAt === null ? null : Math.max(0, endedAt - startedAt)),
+      timeoutMs: result.timeoutMs ?? (stage === 'install' ? MANAGED_TIMEOUT_MS : stage === 'validate' ? MANAGED_VALIDATE_TIMEOUT_MS : null),
+      code: result.code ?? null,
+      signal: result.signal ?? null,
+      timedOut,
+      stillRunning,
+      stillRunningKnown: result.stillRunning !== undefined,
+      stillRunningConfirmed: result.stillRunningConfirmed === true,
+      residualPids: Array.isArray(result.residualPids) ? result.residualPids : [],
+      roots: Array.isArray(result.roots) ? result.roots : [],
+      outputPath: result.outputPath ?? outputPath,
+      stdoutTail,
+      stderrTail,
+      lastProgressAt: result.lastProgressAt ?? last?.at ?? null,
+      lastProgressText: result.lastProgressText ?? last?.text ?? '',
+      progress,
+      error,
+    }
   }
   const phase = async value => {
     state.phase = value
+    state.processEvidence = latestEvidence
+      ? { ...latestEvidence, phase: value }
+      : { ...(state.processEvidence ?? {}), operationId, phase: value, startedAt: state.startedAt, lastProgressAt: Date.now(), lastProgressText: '阶段 ' + value }
     await saveState(layout, state)
     operationRecorded = true
     onPhase({ ...state })
   }
   try {
-    await handle.writeFile(JSON.stringify({ operationId, pid: process.pid, startedAt: state.startedAt }))
+    await handle.writeFile(JSON.stringify({ operationId, pid: process.pid, startedAt: state.startedAt, role: 'upgrade' }))
     const slot = await selectInactiveSlot(layout, runningPackage)
     await phase('preparing')
     await clearInactiveSlot(layout, slot, runningPackage, { activePackages })
     await phase('installing')
     const candidateEnv = env ?? createCandidateEnvironment(layout)
     state.candidateHome = candidateEnv.HOME
-    const result = await install({ slot, version: targetVersion, registryBase, env: candidateEnv, nodePath, npmCli, onOutput })
+    const installStartedAt = Date.now()
+    const result = await install({
+      slot, version: targetVersion, registryBase, env: candidateEnv, nodePath, npmCli, onOutput,
+      onProgress: (event) => { if (event?.text) state.processEvidence = { ...(state.processEvidence ?? {}), lastProgressAt: event.at, lastProgressText: event.text, stage: 'install' } },
+      stage: 'install', operationId, outputPath,
+    })
     if (!result.ok) {
-      keepLock = result.timedOut === true || result.stillRunning === true
-      throw new Error(result.stderrTail || result.stdoutTail || 'npm安装失败')
+      const evidence = normalizeProcessEvidence({ ...result, startedAt: result.startedAt ?? installStartedAt, endedAt: result.endedAt ?? Date.now(), stage: 'install', operationId, outputPath }, 'install')
+      await persistEvidence(evidence)
+      const stillWriting = evidence.stillRunning === true || evidence.stillRunningConfirmed === true || evidence.residualPids.length > 0
+      keepLock = stillWriting || (!evidence.stillRunningKnown && (result.timedOut === true || result.stillRunning === true))
+      const message = evidence.error?.message || evidence.stderrTail || evidence.stdoutTail || 'npm安装失败'
+      throw Object.assign(new Error(message), { phase: 'installing', evidence, stillRunning: stillWriting, timedOut: evidence.timedOut, lockIsolated: stillWriting })
     }
     const pkg = join(slot, 'node_modules/@deepseek-ai/dsh')
     const manifest = JSON.parse(await readFile(join(pkg, 'package.json'), 'utf8'))
     if (manifest.name !== '@deepseek-ai/dsh' || manifest.version !== targetVersion || manifest.bin?.dsh !== layout.bin) throw new Error('候选版本或bin不符合精确安装目标')
     await phase('validating')
-    const validation = await validate({ slot, candidatePackage: pkg, targetVersion, env: candidateEnv, nodePath, npmCli })
+    const validateStartedAt = Date.now()
+    const validation = await validate({
+      slot, candidatePackage: pkg, targetVersion, env: candidateEnv, nodePath, npmCli,
+      onProgress: (event) => { if (event?.text) state.processEvidence = { ...(state.processEvidence ?? {}), lastProgressAt: event.at, lastProgressText: event.text, stage: 'validate' } },
+      operationId, outputPath,
+    })
     if (!validation || validation.ok !== true) {
-      keepLock = validation?.timedOut === true || validation?.stillRunning === true
-      throw new Error(validation?.stderrTail || validation?.stdoutTail || '候选验证失败')
+      const evidence = normalizeProcessEvidence({ ...validation, startedAt: validation?.startedAt ?? validateStartedAt, endedAt: validation?.endedAt ?? Date.now(), stage: 'validate', operationId, outputPath }, 'validate')
+      await persistEvidence(evidence)
+      const stillWriting = evidence.stillRunning === true || evidence.stillRunningConfirmed === true || evidence.residualPids.length > 0
+      keepLock = stillWriting || (!evidence.stillRunningKnown && (validation?.timedOut === true || validation?.stillRunning === true))
+      const message = evidence.error?.message || evidence.stderrTail || evidence.stdoutTail || '候选验证失败'
+      throw Object.assign(new Error(message), { phase: 'validating', evidence, stillRunning: stillWriting, timedOut: evidence.timedOut, lockIsolated: stillWriting })
     }
     // 最终核验不修改 profile；失败即中止，不切换安装链接。
+    const switchStartedAt = Date.now()
     await phase('pre-switch')
     await phase('ready-to-switch')
     let commitError
@@ -190,16 +285,59 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
       if (commitError && commitError !== error) {
         console.warn('[dsh-maintain] profile 写锁清理失败: ' + (error?.message ?? error))
       }
+      const switchError = commitError ?? error
+      const switchEvidence = {
+        operationId, stage: 'switch', executable: null, argsTail: [], pid: process.pid, processStartedAt: null,
+        startedAt: switchStartedAt, endedAt: Date.now(), durationMs: Math.max(0, Date.now() - switchStartedAt), timeoutMs: null,
+        code: null, signal: null, timedOut: false, stillRunning: false, stillRunningConfirmed: false, residualPids: [], roots: [],
+        outputPath, stdoutTail: '', stderrTail: '', lastProgressAt: Date.now(), lastProgressText: 'switch: ' + switchError.message,
+        progress: [{ at: Date.now(), text: 'switch: ' + switchError.message }], phase: state.phase, error: { code: 'PROCESS_SWITCH', phase: 'switch', message: switchError.message, outputPath },
+      }
+      await persistEvidence(switchEvidence)
+      switchError.evidence = switchEvidence
+      switchError.phase = state.phase
       throw commitError ?? error
     }
     onPhase({ ...state })
     return { ...state, slot: activated.slot, targetPackage: activated.candidatePackage, switched: true }
   } catch (error) {
     let requiresHostExit = keepLock || switched || error.indeterminate === true
-      || error.stillRunning === true || error.timedOut === true || error.rollbackFailed === true
+      || error.rollbackFailed === true
+      || (error.stillRunning === true && error.evidence?.stage !== 'install' && error.evidence?.stage !== 'validate')
     keepLock = requiresHostExit || error.stateLockReleaseFailed === true
     state.phase = keepLock ? 'indeterminate' : 'failed'
     state.error = error.message
+    state.processEvidence = {
+      ...(latestEvidence ?? {}),
+      operationId,
+      stage: latestEvidence?.stage ?? 'switch',
+      endedAt: latestEvidence?.endedAt ?? Date.now(),
+      error: latestEvidence?.error ?? { code: 'PROCESS_SWITCH', phase: state.phase, message: error.message, outputPath },
+      lastProgressText: latestEvidence?.lastProgressText ?? error.message,
+      lastProgressAt: latestEvidence?.lastProgressAt ?? Date.now(),
+    }
+    if (keepLock) {
+      state.lockIsolated = true
+      state.diagnosticLock = {
+        isolated: true,
+        operationId, pid: process.pid, startedAt: state.startedAt,
+        evidence: latestEvidence ? { stage: latestEvidence.stage, pid: latestEvidence.pid, stillRunning: latestEvidence.stillRunning, residualPids: latestEvidence.residualPids, lastProgressAt: latestEvidence.lastProgressAt, lastProgressText: latestEvidence.lastProgressText } : null,
+      }
+      try {
+        const isolatedLock = JSON.stringify({ operationId, pid: process.pid, startedAt: state.startedAt, role: 'upgrade', isolated: true, diagnostic: state.diagnosticLock })
+        try { await handle.truncate?.(0) } catch {}
+        try { await handle.writeFile(isolatedLock) } catch {}
+        try {
+          const content = JSON.parse(await readFile(lockPath, 'utf8'))
+          if (content?.isolated !== true) throw new Error('isolated lock not written')
+        } catch {
+          try { await rm(lockPath, { force: true }) } catch {}
+          const rewrite = await open(lockPath, 'wx')
+          await rewrite.writeFile(isolatedLock)
+          await rewrite.close()
+        }
+      } catch {}
+    }
     if (operationRecorded) {
       try {
         await saveState(layout, state)
@@ -215,6 +353,7 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
     error.switched = switched
     error.indeterminate = keepLock
     error.requiresHostExit = requiresHostExit
+    error.lockIsolated = keepLock
     throw error
   } finally {
     try { await handle.close() } catch (error) {

@@ -101,8 +101,8 @@ test('live 包路由 404 判失败(装载成功但路由未注册)', async () =>
     const result = await probeHostGate({
       base,
       cookie: 'session=good',
-      packages: ['dsh-shared-terminal'],
-      livePackages: new Set(['dsh-shared-terminal']),
+      packages: ['dsh-tunnel'],
+      livePackages: new Set(['dsh-tunnel']),
     })
     assert.equal(result.ok, false)
     assert.equal(result.rows[0].anon, 404)
@@ -121,7 +121,7 @@ test('非 live 包路由 404 跳过(--only 子集)', async () => {
     const result = await probeHostGate({
       base,
       cookie: 'session=good',
-      packages: ['dsh-shared-terminal'],
+      packages: ['dsh-tunnel'],
       livePackages: new Set(),
     })
     assert.equal(result.ok, true)

@@ -13,9 +13,23 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const IDENTIFY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/identify'
       const REFRESH_PATH = '/api/dsh-llm-pi-gateway/fingerprint/refresh'
       const SNAPSHOT_PATH = '/api/dsh-llm-pi-gateway/fingerprint'
-      const MAX_MODELS = 8
+      const HISTORY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/history'
       // 参考库评分要求三条挑战,前端先摆出三个空框,等后端挑战事件填提示词
       const CHALLENGE_COUNT = 3
+      // 模型搜索:按模型 id 子串匹配,大小写不敏感,去首尾空白;空查询返回原列表
+      const normalizeModelQuery = (query) => String(query ?? '').trim().toLowerCase()
+      const filterModels = (models, query) => {
+        const needle = normalizeModelQuery(query)
+        return needle.length === 0 ? models : models.filter((entry) => String(entry.id).toLowerCase().includes(needle))
+      }
+      // 列表行键 `<provider>/<model>` 拆回识别目标:模型名可含 `/`(如 deepseek/deepseek-r1),
+      // 只按第一个斜杠切 provider,其余整体是模型名
+      const parseModelKey = (key) => {
+        const slash = key.indexOf('/')
+        return slash === -1
+          ? { provider: key, model: '' }
+          : { provider: key.slice(0, slash), model: key.slice(slash + 1) }
+      }
       // 注入按钮的标记属性,用于幂等判重与卸载清理
       const BUTTON_ATTR = 'data-dsh-llm-pi-gateway-fingerprint'
       const ACTION_BUTTON_LABELS = ['取消', '保存']
@@ -98,6 +112,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         selectControl: {
           height: 28, padding: '0 6px', borderRadius: RADIUS_SM, border: `0.5px solid ${BORDER}`,
           background: 'transparent', color: TEXT, font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: 'pointer',
+        },
+        search: {
+          flex: '1 1 220px', minWidth: 0, height: 28, boxSizing: 'border-box', padding: '0 8px',
+          borderRadius: RADIUS_SM, border: `0.5px solid ${BORDER}`, background: MODAL_BG,
+          color: TEXT, font: 'inherit', fontSize: 12, lineHeight: '18px', outline: 'none',
         },
       }
 
@@ -318,7 +337,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 : `${item.familyName} · ${Math.round(item.probability * 100)}%`)))),
           h('div', { style: UI.challengeRow },
             (run.slots ?? []).map((slot) => h(ChallengeBox, {
-              key: `${run.startedAt ?? 0}-${slot.index}`,
+              key: `${run.runId ?? run.startedAt ?? 0}-${slot.index}`,
               slot,
               hasResult: result !== undefined && result !== null,
             }))),
@@ -352,7 +371,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const selected = state.selected ?? new Set()
         const runs = state.runs ?? []
         const rowKey = (entry) => `${entry.provider}/${entry.id}`
-        const visible = models.slice(0, MAX_MODELS)
+        // 搜索按模型 id 子串过滤:几百个模型的渠道也能定位目标
+        const [query, setQuery] = React.useState('')
+        const needle = normalizeModelQuery(query)
+        const visible = filterModels(models, query)
         const allChecked = visible.length > 0 && visible.every((entry) => selected.has(rowKey(entry)))
         return h('div', null,
           sub(null, '「识别」对勾选的模型各发 3 条随机整数挑战（约 300 个整数/条），实时显示每条挑战的提示词与输出，'
@@ -364,7 +386,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               disabled: state.busy || selected.size === 0,
               onClick: () => onIdentify(selected, state.reasoningEffort),
             }, state.busy ? '识别中…' : `识别所选（${selected.size}）`),
-            h('span', { style: { ...UI.sub, margin: 0 } }, `共 ${models.length} 个模型`),
+            h('input', {
+              type: 'search',
+              style: UI.search,
+              value: query,
+              disabled: state.busy,
+              placeholder: '搜索模型名（如 deepseek、claude）',
+              'aria-label': '搜索模型',
+              onChange: (event) => setQuery(event.target.value),
+            }),
+            h('span', { style: { ...UI.sub, margin: 0 } },
+              needle.length === 0 ? `共 ${models.length} 个模型` : `${visible.length}/${models.length} 个模型`),
             h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 } },
               h('span', { style: { ...UI.sub, margin: 0 } }, '思考等级'),
               h('select', {
@@ -379,6 +411,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               h(Button, { style: UI.btnSmall, onClick: () => void onUpdateLibrary?.(), disabled: state.busy }, '更新'))),
           models.length === 0
             ? sub(null, '未发现可检测的官方模型路由。')
+            : visible.length === 0
+              ? sub(null, `没有匹配「${query.trim()}」的模型。`)
             : h('table', { style: UI.table },
               h('thead', null, h('tr', null,
                 h('th', { style: UI.th },
@@ -415,7 +449,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                     disabled: state.busy,
                     onClick: () => onIdentify(new Set([rowKey(entry)]), state.reasoningEffort),
                   }, '识别')))))),
-          runs.map((run) => h(IdentifyRun, { key: run.key, run })))
+          runs.map((run) => h(IdentifyRun, { key: run.runId ?? run.key, run })))
       }
 
       // 上次识别结果摘要:每个模型一行,失败也列出来
@@ -472,63 +506,52 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return target
       }
 
-      // 每个模型的上次识别摘要按 provider 缓存:刷新页面后仍能看到,不经其他界面
-      const HISTORY_KEY = 'dsh-llm-pi-gateway:fingerprint-history'
-      const readHistoryStore = () => {
-        try {
-          const raw = globalThis.localStorage?.getItem(HISTORY_KEY)
-          const parsed = raw === null || raw === undefined ? null : JSON.parse(raw)
-          return parsed !== null && typeof parsed === 'object' ? parsed : {}
-        } catch {
-          return {}
-        }
-      }
-      const writeHistoryStore = (store) => {
-        try {
-          globalThis.localStorage?.setItem(HISTORY_KEY, JSON.stringify(store))
-        } catch {
-          // 存不了就只在本次页面内保留
-        }
-      }
-      const historyByProvider = { get: (provider) => readHistoryStore()[provider] ?? {} }
-      const saveHistory = (provider, history) => {
-        const store = readHistoryStore()
-        store[provider] = history
-        writeHistoryStore(store)
+      // 上次识别摘要由宿主存储域持久化(经 history 路由读写),不落浏览器本地存储
+      const historyOfProvider = (all, provider) => (all ?? {})[provider] ?? {}
+      const writeHistory = async (provider, changes) => {
+        const summaries = Object.values(changes).map((summary) => ({ ...summary, key: summary.key }))
+        if (summaries.length === 0) return {}
+        const body = await requestJson(HISTORY_PATH, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ summaries }),
+        })
+        return historyOfProvider(body.history, provider)
       }
 
       function FingerprintModal({ provider, onClose }) {
         const h = React.createElement
         const [state, setState] = React.useState({
           busy: false, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
-          runs: [], history: historyByProvider.get(provider.provider) ?? {},
+          runs: [], history: {},
           selected: new Set(), error: null, notice: null,
         })
         const load = React.useCallback(async () => {
           try {
             const body = await requestJson(SNAPSHOT_PATH)
-            setState((prev) => ({ ...prev, providers: body.providers ?? [], builtAt: body.builtAt ?? null, error: null }))
+            setState((prev) => ({
+              ...prev,
+              providers: body.providers ?? [],
+              builtAt: body.builtAt ?? null,
+              history: historyOfProvider(body.history, provider.provider),
+              error: null,
+            }))
           } catch (error) {
             setState((prev) => ({ ...prev, error: error instanceof Error ? error.message : String(error) }))
           }
-        }, [])
+        }, [provider.provider])
         React.useEffect(() => { void load() }, [load])
         const identify = React.useCallback(async (keys, reasoningEffort) => {
-          const targets = [...keys].map((key) => {
-            const [provider, model] = key.split('/')
-            return { provider, model }
-          })
+          const targets = [...keys].map(parseModelKey)
           setState((prev) => ({
             ...prev, busy: true, error: null, notice: `对 ${targets.length} 个模型各发 3 条挑战（会真实计费）…`,
-            // 增量:只为本次目标生成新 run,其余模型的上次结果保留
-            runs: [
-              ...prev.runs.filter((run) => !targets.some((target) => `${target.provider}/${target.model}` === run.key)),
-              ...targets.map((target) => ({
-                key: `${target.provider}/${target.model}`,
-                startedAt: Date.now(),
-                slots: Array.from({ length: CHALLENGE_COUNT }, (_, index) => ({ index, text: '', done: false })),
-              })),
-            ],
+            // 每次识别都从干净的结果区开始:上一轮的卡片、提示词与本地展开状态全部丢弃
+            runs: targets.map((target) => ({
+              key: `${target.provider}/${target.model}`,
+              runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+              startedAt: Date.now(),
+              slots: Array.from({ length: CHALLENGE_COUNT }, (_, index) => ({ index, text: '', done: false })),
+            })),
           }))
           try {
             const response = await fetch(IDENTIFY_PATH, {
@@ -544,31 +567,38 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             })
             setState((prev) => {
               const keys = new Set(targets.map((target) => `${target.provider}/${target.model}`))
-              const history = { ...(prev.history ?? {}) }
+              const changed = {}
               for (const run of prev.runs) {
                 if (!keys.has(run.key) || run.finishedAt === undefined) continue
-                history[run.key] = summaryOf(run)
+                changed[run.key] = summaryOf(run)
               }
-              saveHistory(provider.provider, history)
-              return { ...prev, history, busy: false, notice: '识别完成' }
+              void writeHistory(provider.provider, changed)
+                .then((history) => setState((prev) => ({ ...prev, history })))
+                .catch((error) => setState((prev) => ({
+                  ...prev,
+                  error: error instanceof Error ? error.message : String(error),
+                })))
+              return { ...prev, history: { ...(prev.history ?? {}), ...changed }, busy: false, notice: '识别完成' }
             })
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
             setState((prev) => {
-              const history = { ...(prev.history ?? {}) }
+              const changed = {}
               for (const target of targets) {
-                history[`${target.provider}/${target.model}`] = {
+                changed[`${target.provider}/${target.model}`] = {
                   key: `${target.provider}/${target.model}`,
                   failed: true,
                   verdict: `失败：${message}`,
                   at: Date.now(),
                 }
               }
-              saveHistory(provider.provider, history)
-              return { ...prev, history, busy: false, error: message }
+              void writeHistory(provider.provider, changed)
+                .then((history) => setState((prev) => ({ ...prev, history })))
+                .catch(() => {})
+              return { ...prev, history: { ...(prev.history ?? {}), ...changed }, busy: false, error: message }
             })
           }
-        }, [])
+        }, [provider.provider])
         const updateLibrary = React.useCallback(async () => {
           setState((prev) => ({ ...prev, busy: true, updating: true, error: null }))
           try {
@@ -690,6 +720,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return {
         // 浏览器 cordis loader 装载经裸名 id 取本记录
         inject: ['slots'],
+        __testing: { normalizeModelQuery, filterModels, parseModelKey, FingerprintBody, FingerprintModal, FingerprintSlot },
         apply(ctx) {
           // 模型设置页模型卡注入点:key = settingsNs(llm-pi-ai),官方 dispatch 时按该键命中
           ctx.slots.inject('settings.models.provider-card', () =>

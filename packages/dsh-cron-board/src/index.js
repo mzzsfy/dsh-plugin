@@ -406,6 +406,7 @@ export function apply(ctx, config) {
     disposed = true
     // scheduler.dispose 是异步的:必须等它把队列与在途运行的终态写排进写链,
     // 再排空写链,否则旧实例可能在卸载返回后继续落盘,覆盖新实例的 recover 结果
-    return Promise.resolve(schedulerRef.current.dispose?.()).then(() => runtimeRef?.store?.flush?.())
+    return Promise.resolve(schedulerRef.current.dispose?.())
+      .then(() => runtimeRef?.store?.flush?.())
   }, 'cron-board scheduler lifecycle')
 }

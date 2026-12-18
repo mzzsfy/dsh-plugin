@@ -86,10 +86,12 @@ test('Given 明细 When 生成视图 Then 表格列、合计与脚注完整', ()
   assert.deepEqual(view.rows[0], {
     key: 'B', title: '调研', model: 'p/m',
     input: '2,000', output: '1,000', cacheRead: '4,000', cacheWrite: '0',
-    total: '7,000', amount: '¥0.0060', note: null,
+    hitRate: '66.7%', total: '7,000', amount: '¥0.0060', note: null,
   })
   assert.equal(view.rows[1].model, '—')
+  assert.equal(view.rows[1].hitRate, '0.0%')
   assert.equal(view.rows[1].note, '仅摘要')
+  assert.equal(view.rows[2].hitRate, '—')
   assert.equal(view.rows[2].note, '未取到用量')
   assert.equal(view.totals.tokens, '7,400')
   assert.equal(view.totals.amount, '≈ ¥0.0060')

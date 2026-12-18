@@ -6,6 +6,7 @@ import { errorMessageOf } from './dubias.mjs'
 const ROUTE_PREFIX = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_ROUTE = `${ROUTE_PREFIX}/identify`
 const REFRESH_ROUTE = `${ROUTE_PREFIX}/refresh`
+const HISTORY_ROUTE = `${ROUTE_PREFIX}/history`
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 const SSE_CONTENT_TYPE = 'text/event-stream; charset=utf-8'
 const MAX_BODY_BYTES = 16 * 1024
@@ -13,6 +14,14 @@ const REJECTION_MIN = 400
 const REJECTION_MAX = 599
 const DEFAULT_REJECTION = 403
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const HISTORY_FIELD_ERROR = '摘要须含 key'
+
+// 历史路由的请求体:单个 summary 或 summaries 数组;缺 key 的条目不写
+function historyTargets(body) {
+  const list = Array.isArray(body.summaries) ? body.summaries : [body.summary ?? body]
+  return list.filter((item) => item !== null && typeof item === 'object'
+    && typeof item.key === 'string' && item.key.length > 0)
+}
 
 // 识别目标既可以单发 provider/model,也可以发 targets 数组(多模型同时识别)
 function identifyTargets(body) {
@@ -131,10 +140,10 @@ async function readJsonBody(req) {
 /**
  * 注册指纹路由(仅宿主 web 传输存在时生效)。
  * @param {object} ctx cordis 上下文
- * @param {{fingerprint: object, providersFor: () => object[] | Promise<object[]>, resolveCall: (provider: string, model: string) => object | null, identify?: (req: object, route: object) => Promise<object>, refresh?: () => Promise<object>}} deps
+ * @param {{fingerprint: object, providersFor: () => object[] | Promise<object[]>, resolveCall: (provider: string, model: string) => object | null, identify?: (req: object, route: object) => Promise<object>, refresh?: () => Promise<object>, history?: object}} deps
  * @returns {() => void} 注销器
  */
-export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, resolveCall, identify, refresh, builtAt }) {
+export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, resolveCall, identify, refresh, builtAt, history }) {
   const server = typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined
   if (server === undefined || typeof server.register !== 'function') return () => {}
   const handler = async (req, res) => {
@@ -144,8 +153,37 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
     if (url.pathname === ROUTE_PREFIX && (req.method === 'GET' || req.method === 'HEAD')) {
       const providers = await providersFor()
       const version = typeof builtAt === 'function' ? await Promise.resolve(builtAt()).catch(() => null) : null
-      sendJson(res, 200, { routes: fingerprint.snapshot(), providers, builtAt: version })
+      sendJson(res, 200, {
+        routes: fingerprint.snapshot(),
+        providers,
+        builtAt: version,
+        history: history?.snapshot?.() ?? {},
+      })
       return
+    }
+    if (url.pathname === HISTORY_ROUTE && req.method === 'GET') {
+      sendJson(res, 200, { history: history?.snapshot?.() ?? {} })
+      return
+    }
+    if (url.pathname === HISTORY_ROUTE && req.method === 'POST') {
+      if (typeof history?.putSummaries !== 'function') {
+        sendJson(res, 501, { error: '指纹历史持久化未启用' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const targets = historyTargets(body)
+        if (targets.length === 0) {
+          sendJson(res, 400, { error: HISTORY_FIELD_ERROR })
+          return
+        }
+        await history.putSummaries(targets)
+        sendJson(res, 200, { history: history.snapshot() })
+        return
+      } catch (error) {
+        sendJson(res, 502, { error: errorMessageOf(error instanceof Error ? error.message : String(error)) })
+        return
+      }
     }
     if (url.pathname === IDENTIFY_ROUTE && req.method === 'POST') {
       try {
@@ -207,7 +245,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
     }
     sendJson(res, 404, { error: 'not found' })
   }
-  const disposers = [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE].map((path) => server.register({ kind: 'exact', path, handler }))
+  const disposers = [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE, HISTORY_ROUTE].map((path) => server.register({ kind: 'exact', path, handler }))
   return () => {
     for (const dispose of disposers) if (typeof dispose === 'function') dispose()
   }

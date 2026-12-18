@@ -101,6 +101,9 @@ const CSS = [
   '.dm-check__status--block { color:var(--dm-danger); }',
   '.dm-check__body { min-width:0; overflow-wrap:anywhere; }',
   '.dm-check__detail { color:var(--dm-text-sub); font-size:12px; line-height:18px; }',
+  // ---- 升级恢复:诊断明细与状态提示 ----
+  '.dm-recovery { display:flex; flex-direction:column; gap:6px; }',
+  '.dm-recovery__details { margin:0; padding-left:18px; color:var(--dm-text-sub); font-size:12px; line-height:18px; overflow-wrap:anywhere; }',
   // ---- 安全模式白名单:当前插件全量勾选列表 ----
   '.dm-whitelist { display:flex; flex-direction:column; gap:1px; max-height:260px; overflow:auto; padding:6px 8px; border:.5px solid var(--dm-border); border-radius:var(--dm-radius-sm); background:var(--dm-bg-sub); }',
   '.dm-whitelist__item { display:flex; align-items:flex-start; gap:8px; padding:4px 0; font-size:13px; line-height:20px; }',
@@ -137,6 +140,7 @@ const REGISTRY_BASE_URL = '/api/maintain/registry-base'
 const SAFE_MODE_WHITELIST_URL = '/api/maintain/safe-mode-whitelist'
 const PLUGINS_URL = '/api/maintain/plugins'
 const UPGRADE_URL = '/api/maintain/upgrade'
+const RECOVER_URL = '/api/maintain/upgrade/recover'
 const RECEIPT_ACK_URL = '/api/maintain/upgrade/receipt-ack'
 const PREFLIGHT_URL = '/api/maintain/preflight'
 const SAFE_MODE_RESTORE_URL = '/api/maintain/safe-mode/restore'
@@ -523,7 +527,99 @@ function h(type, props) {
   return React.createElement.apply(React, [type, props || null].concat(children))
 }
 
-// 结论徽章:落后显示目标版本,未知给原因,最新为绿色。
+// 诊断信息脱敏:路径、令牌与网络地址在复制前打码,避免把本机隐私带出页面。
+// LOGIC-BEGIN redactRecoveryDetails
+function redactRecoveryDetails(lines) {
+  return (Array.isArray(lines) ? lines : [])
+    .filter((line) => typeof line === 'string' && line.length > 0)
+    .map((line) => line
+      .replace(/([A-Za-z]:\\[^\s:]+)|(\/(?:home|Users)\/[^/\s]+[^\s]*)/g, '<本机路径>')
+      .replace(/\b(?:bearer|token|password|secret|api[-_]?key)\b\s*[:=]\s*\S+/gi, '<已脱敏>')
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '<地址>'))
+}
+// LOGIC-END redactRecoveryDetails
+
+// 复制脱敏信息:优先 Clipboard API,降级 execCommand;失败返回 false。
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {}
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand?.('copy') === true
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+// 复制诊断信息按钮:复制前经脱敏函数处理,复制结果就地反馈。
+function RecoveryCopyButton(props) {
+  const [copied, setCopied] = useState(false)
+  const recovery = props.recovery
+  if (!recovery || typeof recovery !== 'object') return null
+  const payload = [recovery.summary, ...redactRecoveryDetails(recovery.details)].filter(Boolean).join('\n')
+  if (!payload) return null
+  const onCopy = async () => {
+    const ok = await copyText(payload)
+    setCopied(ok)
+    if (!ok && props.onCopyError) props.onCopyError()
+  }
+  return h('button', { className: 'dm-btn dm-btn--ghost', onClick: onCopy }, copied ? '已复制' : '复制脱敏信息')
+}
+
+// 恢复结论与详情:同一份状态同时供升级卡和预检弹窗使用。
+// LOGIC-BEGIN recoveryBody
+function recoveryBody(recovery, h, copyButton) {
+  if (!recovery || typeof recovery !== 'object') return null
+  const titles = { running: '恢复进行中', blocked: '升级恢复受阻', recoverable: '升级可恢复', recovered: '升级已恢复' }
+  const details = Array.isArray(recovery.details) ? recovery.details.filter((line) => typeof line === 'string' && line.length > 0) : []
+  return h('div', { className: 'dm-recovery', role: 'status', 'aria-live': 'polite' },
+    h('div', { className: 'dm-field__control' },
+      h('span', { className: 'dm-badge' }, titles[recovery.kind] || '升级状态'),
+      recovery.operationId ? h('span', { className: 'dm-meta' }, '操作 ' + recovery.operationId) : null,
+      copyButton ?? null),
+    recovery.summary ? h('div', { className: 'dm-field__hint' }, recovery.summary) : null,
+    details.length > 0
+      ? h('details', { className: 'dm-details' },
+          h('summary', null, '诊断详情'),
+          h('ul', { className: 'dm-recovery__details' }, details.map((line, index) => h('li', { key: index }, line))))
+      : null)
+}
+// LOGIC-END recoveryBody
+
+// 升级恢复卡:仅在有恢复记录时展示;修复动作交给宿主,页面只提供明确确认。
+// LOGIC-BEGIN recoveryCard
+function RecoveryCard(props) {
+  const recovery = props.status.recovery
+  if (!recovery || typeof recovery !== 'object') return null
+  const busy = Boolean(props.busy.recovery)
+  const recoverable = recovery.kind === 'recoverable' && recovery.canRecover === true && !props.restarting
+  const canRecover = recoverable && !busy
+  return h('div', { className: 'dm-card' },
+    h('div', { className: 'dm-card__head' },
+      h('span', { className: 'dm-card__title' }, '升级恢复'),
+      recoverable
+        ? h('div', { className: 'dm-card__actions' },
+            h('button', { className: 'dm-btn dm-btn--primary', disabled: !canRecover, onClick: props.onRecover },
+              busy ? '恢复中…' : '确认修复'))
+        : null),
+    recoveryBody(recovery, h, h(RecoveryCopyButton, { recovery })),
+    recoverable && !busy
+      ? h('div', { className: 'dm-field__hint' }, '确认后将清理中断的升级现场，修复完成前不会开始安装。')
+      : null)
+}
+// LOGIC-END recoveryCard
 function VerdictBadge(props) {
   const status = props.status
   if (status.verdict === VERDICT_OUTDATED) {
@@ -1065,6 +1161,30 @@ function switchToggle(props) {
 }
 
 // 安装确认弹窗:普通和安全模式各自预检,切换后不沿用旧报表。
+// LOGIC-BEGIN preflightRecoveryBlock
+// 预检阻断说明与恢复入口:预检弹窗与恢复卡共用同一渲染。
+function preflightRecoveryBlock(recovery, h, options) {
+  if (!recovery || typeof recovery !== 'object') return null
+  const busy = Boolean(options && options.busy)
+  const recoverable = recovery.kind === 'recoverable' && recovery.canRecover === true && !(options && options.restarting)
+  const canRecover = recoverable && !busy
+  return h('div', { className: 'dm-notice dm-notice--warn' },
+    h('div', { className: 'dm-field__control' },
+      h('span', null, recovery.kind === 'recoverable' ? '升级已中断，修复后才能重新安装。' : recovery.kind === 'blocked' ? '升级恢复受阻，请先处理下方原因。' : recovery.kind === 'running' ? '恢复进行中，请等待完成。' : '升级已恢复，可以重新检测。'),
+      recoverable
+        ? h('button', { className: 'dm-btn dm-btn--primary', disabled: !canRecover, onClick: options && options.onRecover },
+            busy ? '恢复中…' : '确认修复')
+        : null,
+      options && options.copyButton ? options.copyButton : null),
+    recovery.summary ? h('div', { className: 'dm-field__hint' }, recovery.summary) : null,
+    Array.isArray(recovery.details) && recovery.details.length > 0
+      ? h('details', { className: 'dm-details' },
+          h('summary', null, '诊断详情'),
+          h('ul', { className: 'dm-recovery__details' }, recovery.details.map((line, index) => h('li', { key: index }, line))))
+      : null)
+}
+// LOGIC-END preflightRecoveryBlock
+
 function UpgradeDialog(props) {
   const status = props.status
   const targetVersion = status.channelLatest
@@ -1072,6 +1192,7 @@ function UpgradeDialog(props) {
   const [autoRestart, setAutoRestart] = useState(true)
   const [intent, setIntent] = useState({ safeMode: false })
   const [result, setResult] = useState(null)
+  const [refreshNonce, setRefreshNonce] = useState(0)
   const [optionReport, setOptionReport] = useState(null)
   const [homeTipAnchor, setHomeTipAnchor] = useState(null)
   const homeTipFrom = (event) => {
@@ -1081,9 +1202,11 @@ function UpgradeDialog(props) {
   const options = optionReport && optionReport.targetVersion === targetVersion ? optionReport.options : null
   const safeModeSupported = status.safeModeUpgradeAvailable === true
   const safeMode = safeModeSupported && intent.safeMode
+  // 恢复结论变化(如修复成功/失败)时重新预检,避免停留在旧阻断结果。
+  const recoveryKey = status.recovery ? [status.recovery.kind, status.recovery.operationId, status.recovery.summary].join('\u0000') : ''
   useEffect(() => {
     const controller = new AbortController()
-    const request = { targetVersion, intent, safeMode }
+    const request = { targetVersion, intent, safeMode, nonce: refreshNonce }
     const payload = safeMode ? { targetVersion, safeMode: true } : { targetVersion }
     if (safeMode && intent.whitelist !== undefined) payload.safeModeWhitelist = intent.whitelist
     setResult(null)
@@ -1097,11 +1220,12 @@ function UpgradeDialog(props) {
         if (!controller.signal.aborted) setResult({ ...request, error: error?.message ?? String(error) })
       })
     return () => controller.abort()
-  }, [targetVersion, safeMode, intent])
+  }, [targetVersion, safeMode, intent, refreshNonce, recoveryKey])
   // 新意图首帧也必须禁提交,不能等 effect 清理旧报表。
-  const current = result?.targetVersion === targetVersion && result?.intent === intent && result?.safeMode === safeMode ? result : null
+  const current = result?.targetVersion === targetVersion && result?.intent === intent && result?.safeMode === safeMode && result?.nonce === refreshNonce ? result : null
   const preflight = current?.report ?? null
   const preflightError = current?.error ?? null
+  const recovery = preflight?.recovery ?? status.recovery ?? null
   const coldPreview = preflight?.safeMode
   const candidates = coldPreview?.candidates ?? []
   const selected = new Set(intent.whitelist ?? options?.filter(row => row.selected).map(row => row.name))
@@ -1114,8 +1238,15 @@ function UpgradeDialog(props) {
     })
   }
   const safeModeDisabled = !safeMode && preflight !== null && coldPreview?.available !== true
+  // 恢复未完成或受阻时,即使预检通过也不得越过恢复门禁开始安装(普通与安全模式均适用)。
+  // LOGIC-BEGIN recoveryBlocksInstall
+  function recoveryBlocksInstall(recovery) {
+    return recovery !== null && typeof recovery === 'object' && ['running', 'blocked', 'recoverable'].includes(recovery.kind)
+  }
+  // LOGIC-END recoveryBlocksInstall
   const startDisabled = preflightError !== null
     || (safeMode && intent.whitelist !== undefined && !Array.isArray(coldPreview?.options))
+    || recoveryBlocksInstall(recovery)
     || !canStartInstall(status, props.busy, props.restarting, preflight, safeMode)
   const restartAfterInstall = safeMode || autoRestart
   const finishLine = restartAfterInstall
@@ -1148,11 +1279,18 @@ function UpgradeDialog(props) {
           setIntent({ safeMode: true })
         } }, '恢复默认白名单') : null) : null,
       h('div', { className: 'dm-dialog__hint', 'aria-live': 'polite' }, '升级前检查:' + preflightSummaryLine(preflight, safeMode)),
+      preflightRecoveryBlock(recovery, h, { busy: props.busy?.recovery, restarting: props.restarting,
+        onRecover: () => props.onRecoverRecovery && props.onRecoverRecovery(recovery?.operationId),
+        copyButton: h(RecoveryCopyButton, { recovery, onCopyError: props.onCopyError }) }),
       preflightError !== null
-        ? h('div', { className: 'dm-notice dm-notice--error' },
-            '检查失败:' + preflightError,
-            h('button', { className: 'dm-btn dm-btn--ghost', onClick: () => setIntent(previous => ({ ...previous })) }, '重试'))
+        ? h('div', { className: 'dm-notice dm-notice--error' }, '检查失败:' + preflightError)
         : null,
+      h('div', { className: 'dm-field__control' },
+        h('button', {
+          className: 'dm-btn',
+          disabled: Boolean(props.busy?.refresh),
+          onClick: () => { setResult(null); setRefreshNonce((value) => value + 1) },
+        }, preflightError !== null ? '重试检测' : '重新检测')),
       preflight === null && preflightError === null
         ? h('div', { className: 'dm-skeleton', 'aria-busy': 'true' },
             [0, 1, 2].map((index) => h('div', { className: 'dm-skeleton__row', key: index })))
@@ -1622,6 +1760,29 @@ function MaintainApp() {
       .then(() => { restartPendingRef.current = false })
   }
 
+  function onRecover(operationId) {
+    if (!operationId) {
+      notify('缺少可恢复的升级操作标识', 'error')
+      return
+    }
+    markBusy('recovery', true)
+    post(RECOVER_URL, { operationId })
+      .then((result) => {
+        const recovery = result?.recovery ?? null
+        setStatus((previous) => previous === null ? previous : ({ ...previous, recovery }))
+        if (recovery?.kind === 'recovered') notify('升级已恢复，可重新检测后继续安装', 'ok')
+        else if (recovery) notify('恢复未完成：' + (recovery.summary || '请查看诊断详情'), 'error')
+        return load()
+      })
+      .catch((recoverError) => {
+        const recovery = recoverError?.payload?.recovery
+        if (recovery) setStatus((previous) => previous === null ? previous : ({ ...previous, recovery }))
+        notify('恢复失败:' + (recoverError && recoverError.message ? recoverError.message : String(recoverError)), 'error')
+        return load()
+      })
+      .then(() => markBusy('recovery', false))
+  }
+
   if (status === null) {
     return h('div', { className: 'dm-panel' },
       h('style', { 'data-plugin': '@mzzsfy/dsh-maintain', dangerouslySetInnerHTML: { __html: CSS } }),
@@ -1664,6 +1825,7 @@ function MaintainApp() {
       onReleaseNotes: () => { setRestartArmed(false); setNotesVersion(status.channelLatest) },
       onRestart,
     }),
+    h(RecoveryCard, { status, busy, restarting, onRecover: () => onRecover(status.recovery?.operationId) }),
     h(UpgradeCard, { status, restartArmed, restarting, activeWorkTotal, onRestart }),
     h(SafeModeCard, { status, busy, restarting, onRestore: onRestoreSafeMode }),
     h(OpsCard, { armed: restartArmed, restarting, activeWorkTotal, onRestart }),
@@ -1681,6 +1843,7 @@ function MaintainApp() {
       restarting,
       onCancel: () => setUpgradeDialogOpen(false),
       onConfirm: onUpgrade,
+      onRecoverRecovery: (operationId) => onRecover(operationId ?? status.recovery?.operationId),
     }) : null,
     notesOpenLive ? h(ReleaseNotesDialog, {
       version: notesVersion,

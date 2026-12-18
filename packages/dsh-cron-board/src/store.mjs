@@ -1,11 +1,19 @@
-// store:envs/jobs/runs 三份 JSON 的原子读写。读走内存缓存,写经进程内互斥链串行化,
-// 单次写 = 临时文件 + 改名(原子替换);坏文件备份 .bak 后拒绝该集合写入,防空 store 覆盖。
+// store:envs/jobs 两份 JSON 的原子读写 + 运行历史分片文件(runs/<jobId>/shard-N.json)。
+// 读走内存缓存,写经进程内互斥链串行化,单次写 = 临时文件 + 改名(原子替换);
+// 坏文件备份 .bak 后拒绝该集合写入,防空 store 覆盖。
 // 任务行把「配置版本」与「运行时状态」分开:只有配置写推进 updatedAt(客户端乐观锁基线),
 // 调度/执行回填走 updateRuntime 只记 runtimeUpdatedAt,活跃任务不会因运行态变化而编辑 409。
+// 运行历史不再单文件全量重写(见 Issue #19):按任务分片、按分片大小封口、热分片写入,
+// 旧 runs.json 首次启动一次性迁移为分片并改名 .bak。
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+
+import { createRunsStore, RUNS_KEEP_PER_JOB } from './runs-shards.mjs'
+import { validateRunRows, validateRunRowsText } from './runs-record.mjs'
+
+export { RUNS_KEEP_PER_JOB, validateRunRows }
 
 const BAK_SUFFIX = '.bak'
 const TMP_SUFFIX = '.tmp'
@@ -33,9 +41,6 @@ async function renameWithRetry(temp, file) {
     delay = Math.min(delay * 2, RETRY_MAX_MS)
   }
 }
-
-// 每任务运行记录元数据保留上限:超限裁最旧,防 runs.json 无界增长
-export const RUNS_KEEP_PER_JOB = 200
 
 function isMissing(error) {
   return Boolean(error) && error.code === 'ENOENT'
@@ -69,8 +74,12 @@ function createCollection({ file, link, idKey }) {
   async function persistLocked() {
     await mkdir(dirname(file), { recursive: true })
     const tmp = file + TMP_SUFFIX
-    await writeFile(tmp, JSON.stringify(rows), 'utf8')
+    const text = JSON.stringify(rows)
+    await writeFile(tmp, text, 'utf8')
     await renameWithRetry(tmp, file)
+    const name = basename(file)
+    link.persistCounts[name] = (link.persistCounts[name] ?? 0) + 1
+    link.persistBytes[name] = (link.persistBytes[name] ?? 0) + Buffer.byteLength(text, 'utf8')
   }
 
   return {
@@ -133,6 +142,7 @@ function createCollection({ file, link, idKey }) {
       })
       return row
     },
+    // 回填/终态语义:行存在则改写,行不存在即不写,不凭空造半条坏行
     async update(id, patch) {
       let updated
       await this.mutate((list) => {
@@ -197,15 +207,19 @@ function createCollection({ file, link, idKey }) {
 }
 
 export async function createStore({ dir }) {
-  const link = { chain: Promise.resolve() }
+  const link = { chain: Promise.resolve(), persistCounts: {}, persistBytes: {} }
   const makeFile = (name) => join(dir, name)
 
   const envsBase = createCollection({ file: makeFile('envs.json'), link, idKey: 'id' })
   const jobsBase = createCollection({ file: makeFile('jobs.json'), link, idKey: 'id' })
-  const runs = createCollection({ file: makeFile('runs.json'), link, idKey: 'runId' })
-  await Promise.all([envsBase.load(), jobsBase.load(), runs.load()])
-  // 孤儿运行记录回收:任务删除与运行清理跨两个集合文件,进程在中间退出会留下
-  // jobId 指向不存在任务的 run;加载时统一收敛,避免看板出现无主历史
+  const runsBase = createRunsStore({ dir, link })
+  await Promise.all([envsBase.load(), jobsBase.load(), runsBase.load])
+
+  // 旧单文件 runs.json 一次性迁移到分片目录(目录已有分片即跳过);成功后原名 .bak 留痕
+  await migrateLegacyRuns()
+
+  // 孤儿运行记录回收:任务已不存在则整目录丢弃(删除任务的连带清理已做,此处补上次中断的残留)。
+  // 任务集合为空而运行记录非空视为可疑(典型是 jobs.json 缺失),跳过防误清
   const prunedOrphans = await pruneOrphanRuns()
 
   // 文本导入:清空与批量追加在同一次 mutate 内完成(单次落盘,半导入不可回滚的场景不存在)
@@ -245,7 +259,7 @@ export async function createStore({ dir }) {
     },
   }
 
-  // 任务删除连带清除其运行记录(日志目录由调用方连带清理)
+  // 任务删除连带清除其运行历史目录
   const jobs = {
     get rows() {
       return jobsBase.rows
@@ -264,50 +278,63 @@ export async function createStore({ dir }) {
     async remove(id, expectedUpdatedAt) {
       const removed = await jobsBase.remove(id, expectedUpdatedAt)
       if (!removed) return false
-      await runs.mutate((list) => {
-        const keep = list.filter((row) => row.jobId !== id)
-        list.length = 0
-        list.push(...keep)
-      })
+      await runsBase.removeByJob(id)
       return true
     },
   }
 
-  // 运行记录创建:同一任务超出保留上限时裁掉最旧(数组头部新,尾部旧)
-  async function createRun(data) {
-    const row = await runs.create(data)
-    await runs.mutate((list) => {
-      const mine = list.filter((item) => item.jobId === row.jobId)
-      const excess = mine.length - RUNS_KEEP_PER_JOB
-      if (excess <= 0) return false
-      const staleIds = new Set(mine.slice(0, excess).map((item) => item.runId))
-      const keep = list.filter((item) => !(item.jobId === row.jobId && staleIds.has(item.runId)))
-      list.length = 0
-      list.push(...keep)
-    })
-    return row
+  // 旧 runs.json(数组)→ 分片:仅在分片目录为空时执行;成功即改名 .bak 保留;
+  // 损坏/非数组/校验失败保持原样并留痕,不静默丢弃
+  async function migrateLegacyRuns() {
+    const legacyFile = makeFile('runs.json')
+    let legacy
+    try {
+      legacy = JSON.parse(await readFile(legacyFile, 'utf8'))
+    } catch (error) {
+      if (isMissing(error)) return
+      process.stderr.write('[cron-board] 旧 runs.json 读取失败,跳过迁移: ' + String(error && error.message ? error.message : error) + '\n')
+      return
+    }
+    if (!Array.isArray(legacy) || legacy.length === 0) {
+      if (!Array.isArray(legacy)) {
+        process.stderr.write('[cron-board] 旧 runs.json 不是数组,跳过迁移(请人工检查)\n')
+      }
+      return
+    }
+    try {
+      if ((await runsBase.jobIds()).length > 0) return
+      const checked = validateRunRows(legacy)
+      if (!checked.ok) {
+        process.stderr.write('[cron-board] 旧 runs.json 校验失败,跳过迁移: ' + checked.errors.join('; ') + '\n')
+        return
+      }
+      for (const row of checked.rows) {
+        if (typeof row.jobId !== 'string' || row.jobId === '') continue
+        await runsBase.create(row)
+      }
+      await renameWithRetry(legacyFile, legacyFile + BAK_SUFFIX)
+    } catch (error) {
+      process.stderr.write('[cron-board] 旧 runs.json 迁移失败: ' + String(error && error.message ? error.message : error) + '\n')
+    }
   }
 
-  // 无主运行记录:任务已不存在则整行丢弃(集合损坏时不动,避免误删唯一现场)。
-  // 卫生工作:任何失败都只留痕,不让整个装配失败;任务集合为空而运行记录非空视为可疑
-  // (典型是 jobs.json 缺失),此时跳过,防止一次误判清空全部历史
   async function pruneOrphanRuns() {
-    if (jobsBase.broken || runs.broken) return 0
-    if (jobsBase.rows.length === 0 && runs.rows.length > 0) {
+    if (jobsBase.broken) return 0
+    const jobIds = await runsBase.jobIds()
+    if (jobIds.length === 0) return 0
+    if (jobsBase.rows.length === 0) {
       process.stderr.write('[cron-board] 任务集合为空但存在运行记录,跳过孤儿回收(疑似任务文件缺失)\n')
       return 0
     }
     try {
       const alive = new Set(jobsBase.rows.map((row) => row.id))
-      const orphans = runs.rows.filter((row) => !alive.has(row.jobId))
-      if (orphans.length === 0) return 0
-      const ids = new Set(orphans.map((row) => row.runId))
-      await runs.mutate((list) => {
-        const keep = list.filter((row) => !ids.has(row.runId))
-        list.length = 0
-        list.push(...keep)
-      })
-      return orphans.length
+      let pruned = 0
+      for (const jobId of jobIds) {
+        if (alive.has(jobId)) continue
+        pruned += runsBase.list(jobId).length
+        await runsBase.removeByJob(jobId)
+      }
+      return pruned
     } catch (error) {
       process.stderr.write('[cron-board] 孤儿运行记录回收失败: ' + String(error && error.message ? error.message : error) + '\n')
       return 0
@@ -317,24 +344,68 @@ export async function createStore({ dir }) {
   return {
     envs,
     jobs,
+    // 持久化观测:persistStats 为按集合/分片的落盘次数,runs 分片写入的字节量见 persistBytes
+    get persistStats() {
+      return { ...link.persistCounts }
+    },
+    get persistBytes() {
+      return { ...link.persistBytes }
+    },
     // 写链排空:等待已提交 mutate 全部结束(不报告写失败);卸载与测试清理前调用,缩小与删除的竞态面
     flush: () => link.chain.catch(() => {}),
+    // 兼容旧调用面:分片后端无数据库句柄,close 仅排空写链
+    async close() {
+      await link.chain.catch(() => {})
+    },
+    // 导入/导出/校验:与分片目录等价的 JSON 数组文本(备份、外部脚本、迁移用)
+    async importRunsJson(text, { replace = false } = {}) {
+      const checked = validateRunRowsText(text)
+      if (!checked.ok) return { ok: false, errors: checked.errors, imported: 0 }
+      if (replace) {
+        for (const jobId of await runsBase.jobIds()) await runsBase.removeByJob(jobId)
+      }
+      for (const row of checked.rows) {
+        if (typeof row.jobId !== 'string' || row.jobId === '') continue
+        await runsBase.create(row)
+      }
+      return { ok: true, errors: [], imported: checked.rows.length }
+    },
+    async exportRunsJson() {
+      return JSON.stringify(runsBase.rows)
+    },
+    validateRunsJson(text) {
+      return validateRunRowsText(text)
+    },
     // 启动期回收结果:供插件在装配后留痕(孤儿运行记录数)
     get orphanRunsPruned() {
       return prunedOrphans
     },
     runs: {
+      backend: 'shards',
       get rows() {
-        return runs.rows
+        return runsBase.rows
       },
       get broken() {
-        return runs.broken
+        return runsBase.broken
       },
-      list: (jobId) => (jobId ? runs.list((row) => row.jobId === jobId) : runs.list()),
-      get: (runId) => runs.get(runId),
-      create: createRun,
-      update: (runId, patch) => runs.update(runId, patch),
-      remove: (runId) => runs.remove(runId),
+      list: (jobId) => (jobId ? runsBase.list(jobId) : runsBase.list()),
+      get: (runId) => runsBase.get(runId),
+      create: (data) => runsBase.create(data),
+      update: (runId, patch) => runsBase.update(runId, patch),
+      remove: (runId) => runsBase.remove(runId),
+      // 时间索引读:分片后端按 createdAt 降序(最新在前)从任务记录派生
+      listByTime: (jobId, range = {}) => {
+        const from = Number.isFinite(range.from) ? range.from : 0
+        const to = Number.isFinite(range.to) ? range.to : Number.MAX_SAFE_INTEGER
+        const source = jobId ? runsBase.list(jobId) : runsBase.list()
+        return source
+          .filter((row) => {
+            const at = Number.isFinite(row.createdAt) ? row.createdAt : 0
+            return at >= from && at < to
+          })
+          .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+      },
     },
   }
 }
+

@@ -12,11 +12,9 @@ const CORE_HEAD = Object.freeze(['read', 'edit', 'write'])
 const CORE_TAIL = Object.freeze([
   'glob',
   'grep',
+  'skill',
   'todo_write',
   'ask_user_question',
-  'present',
-  'web_search',
-  'skill',
   'subagent',
   'job_kill',
   'read_image',

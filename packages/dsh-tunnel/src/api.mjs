@@ -55,7 +55,7 @@ function respondError(res, error, logSystem) {
 }
 
 // 读请求体: 超限只暂停流入并标记, 不销毁 socket——连接毁了 413 就送不出去;
-// 响应收尾(finish)后再销毁请求, 防已暂停的流入把 socket 挂住(shared-terminal 同构)
+// 响应收尾(finish)后再销毁请求, 防已暂停的流入把 socket 挂住
 function readBody(req, res) {
   return new Promise((resolve, reject) => {
     let size = 0

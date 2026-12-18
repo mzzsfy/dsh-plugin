@@ -10,6 +10,7 @@ import { createModelFingerprint } from './fingerprint.mjs'
 import { resolveProbeCall as resolveProbeCallFor } from './probe-call.mjs'
 import { identifyModel, refreshDetector, detectorBuiltAt } from './dubias.mjs'
 import { registerFingerprintRoutes } from './routes.mjs'
+import { createHistoryStore } from './history.mjs'
 
 export const name = 'llm-pi-gateway'
 
@@ -33,8 +34,9 @@ function volatileWrap(schema) {
 const unwrapVolatile = (value) => (typeof value?.get === 'function' ? value.get() : value)
 
 // 官方行注册 adapter 晚于本包 apply(装载序无保证),sweep + 事件是承载机制;
-// inject 声明 llm 依赖,保证可用性与禁用顺序;webServer 用于注册指纹路由
-export const inject = ['llm', 'webServer']
+// inject 声明 llm 依赖,保证可用性与禁用顺序;webServer 用于注册指纹路由;
+// storageDomain 承载识别历史(落盘在宿主 storages 域,跨重启保留)
+export const inject = ['llm', 'webServer', 'storageDomain']
 
 // llm 服务内部形态门槛(adapters 为 Map):版本漂移防御
 const hostShadowable = (llm) => llm !== null && typeof llm === 'object' && llm.adapters instanceof Map
@@ -86,6 +88,7 @@ export async function apply(ctx, config) {
   const warnOnce = (provider, message) => ctx.logger?.warn?.(message)
   const injectOptions = createMarkerInject(() => markerConfig, warnOnce)
   const fingerprint = createModelFingerprint()
+  const history = createHistoryStore(ctx.storageDomain)
   let active = true
   const isActive = () => active
   const sweep = () => sweepRegisteredAdapters(llm, injectOptions, isActive, fingerprint.observeStream)
@@ -96,6 +99,7 @@ export async function apply(ctx, config) {
   const offUpdate = ctx.on('loader/volatile-update', () => { markerConfig = readMarker() })
   const disposeRoutes = registerFingerprintRoutes(ctx, {
     fingerprint,
+    history,
     providersFor: () => directoryModels(llm),
     resolveCall: (provider, model) => (officialProviders(llm).has(provider) ? resolveProbeCallFor(llm, provider, model) : null),
     identify: (req, route, hooks) => identifyModel(req, route, hooks),
@@ -107,6 +111,10 @@ export async function apply(ctx, config) {
     offSweep?.()
     offUpdate?.()
     disposeRoutes()
+  })
+  // 历史域由本插件打开、本插件关闭:dispose 时释放后端单元
+  ctx.fiber.effect(() => () => {
+    void history.close()
   })
   ctx.logger?.info?.('llm-pi-gateway: 装饰器就绪(官方行自服务,Anthropic 标记与 Chat 会话头注入,模型指纹观测开启)')
   return undefined

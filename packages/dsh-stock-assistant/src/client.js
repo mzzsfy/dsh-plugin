@@ -3294,10 +3294,15 @@ window.__ModuleLoader__.load({
     const bellIcon = filled => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: filled ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
       h('path', { d: 'M8 2.2a4 4 0 0 0-4 4v3.1l-1 2.2h10l-1-2.2V6.2a4 4 0 0 0-4-4z', strokeLinejoin: 'round' }),
       h('path', { d: 'M6.5 13.2a1.5 1.5 0 0 0 3 0', fill: 'none', strokeLinecap: 'round' }))
-    // 异动图标: 一段折线冲到顶再塌下来, 形状直说"暴涨暴跌", 不做成感叹号那种通用爽文符号
-    const jumpIcon = on => h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: on ? 'currentColor' : 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
-      h('path', { d: 'M2 12.4 5.6 7.2 8.4 9.6 14 2.6', strokeLinecap: 'round', strokeLinejoin: 'round' }),
-      h('path', { d: 'M14 2.6 10.2 3 13.6 6.4z', strokeLinejoin: 'round' }))
+    // 异动图标: 一段折线冲到顶再塌下来, 形状直说"暴涨暴跌", 不做成感叹号那种通用爽文符号。
+    // 与铃铛、刷新开关一致: 开关只换图形, 不换底色; 开启是方底折线, 关闭是空心轮廓
+    const jumpIcon = on => on
+      ? h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: 'currentColor', stroke: 'none', 'aria-hidden': true, style: { display: 'block' } },
+        h('path', { d: 'M1.4 3.4c0-1 .8-1.8 1.8-1.8h9.6c1 0 1.8.8 1.8 1.8v9.2c0 1-.8 1.8-1.8 1.8H3.2c-1 0-1.8-.8-1.8-1.8z' }),
+        h('path', { d: 'M3.6 11.4 6.4 6.2l2.6 2.2 3.4-4.6', fill: 'none', stroke: 'var(--ssb-bg)', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+      : h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true, style: { display: 'block' } },
+        h('path', { d: 'M2 12.4 5.6 7.2 8.4 9.6 14 2.6', strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        h('path', { d: 'M14 2.6 10.2 3 13.6 6.4z', strokeLinejoin: 'round' }))
     const SPARK_WHEEL_RATE = 0.002, SPARK_WHEEL_LINE = 16, SPARK_WIDTH = 264, SPARK_HEIGHT = 88, SPARK_AXIS = 40
     // 分时曲线自绘: 只要一条折线加填充, 不值得为它再挂一个图表实例
     function Sparkline({ candles, preClose, marks, scale }) {
@@ -3670,6 +3675,8 @@ window.__ModuleLoader__.load({
       // 灵敏度跟着控制记录走: 改了要按新门槛重建判定器, 旧的常态样本不是新配置下攒的
       const jumpLevel = normalizeSensitivity(state.data?.control?.preferences?.jumpSensitivity ?? JUMP_SENSITIVITY.default)
       const jumpDetectors = React.useRef(new Map())
+      // 每只标的上一拍喂进去的报价指纹: 缓存命中时整份快照与上一拍逐字段相同, 重复喂会撑大变率甚至刷出假异动
+      const jumpFeeds = React.useRef(new Map())
       const jumpWanted = React.useRef(false)
       const jumpSample = React.useCallback((quotes) => {
         if (!jumpWanted.current || !quotes) return
@@ -3683,6 +3690,10 @@ window.__ModuleLoader__.load({
           if (!Number.isFinite(price) || !(price > 0)) continue
           // 累计成交量是当日总量, 判定器内部对相邻两拍做差; 来源不给量时传 undefined, 只按价格判
           const volume = finiteOr(quote?.volume)
+          // 同一份报价不重复喂: 指纹包含价格与来源时刻, 缓存命中返回的旧快照会被这一行挡掉
+          const fingerprint = `${price}|${quote?.quoteAt ?? ''}|${quote?.receivedAt ?? ''}|${quote?.volume ?? ''}`
+          if (jumpFeeds.current.get(id) === fingerprint) continue
+          jumpFeeds.current.set(id, fingerprint)
           let detector = jumpDetectors.current.get(id)
           if (!detector) { detector = createJumpDetector({ ...sensitivityConfig(jumpLevel), spacing: floatSampleSpacing(floatRefresh) }); jumpDetectors.current.set(id, detector) }
           const verdict = detector.feed({ at: now, price, volume: Number.isFinite(volume) && volume >= 0 ? volume : undefined })
@@ -3698,7 +3709,7 @@ window.__ModuleLoader__.load({
         }
       }, [items, floatRefresh, jumpLevel])
       // 换档只在新一轮采样里生效: 采样进行中清空映射会让同一拍既喂新表又喂旧表
-      React.useEffect(() => { if (!jumpWanted.current) jumpDetectors.current.clear() }, [jumpLevel])
+      React.useEffect(() => { if (!jumpWanted.current) { jumpDetectors.current.clear(); jumpFeeds.current.clear() } }, [jumpLevel])
       // 判定器只在该跟着刷新的时候吃数据: 关掉开关、收起窗口或暂停行情时一拍都不喂
       jumpWanted.current = jumpOn && open && floating.live !== false && !!picked.length
       useFloatingPolling({ runtime, open, picked, items, live: floating.live, paused: state.paused, floatSeconds: floatRefresh, allQuiet, epoch, revision, retryTick, setFetched, setError: setQuoteError, onSample: jumpSample })
@@ -3753,7 +3764,7 @@ window.__ModuleLoader__.load({
         }
       }, [alertWatch, alertOn, open, floating.live])
       // 关掉开关就清空判定器: 再打开时从当下的行情重新积累常态, 不拿关掉期间的缺口当异动
-      React.useEffect(() => { if (!jumpOn) jumpDetectors.current.clear() }, [jumpOn])
+      React.useEffect(() => { if (!jumpOn) { jumpDetectors.current.clear(); jumpFeeds.current.clear() } }, [jumpOn])
       // 卸载时清掉本组件的定时器与标题闪烁, 不能把降级提示留在宿主标题上
       React.useEffect(() => () => { clearTimeout(alertTimer.current); stopAlertBlink() }, [])
       // 切模式/开关面板时行浮层必须收掉: 列表已经不在, 留着就是一块幽灵卡片
@@ -3847,7 +3858,7 @@ window.__ModuleLoader__.load({
         h(FloatFoot, {
           mode, securityId, picked, current, stamp, stale, alertOn, jumpOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
           onBell: () => { const next = !alertOn; alertStates.current = {}; setAlert({ on: next }); if (next) requestAlertPermission() },
-          onJump: () => { const next = !jumpOn; jumpDetectors.current.clear(); setJump({ on: next }); if (next) requestAlertPermission() },
+          onJump: () => { const next = !jumpOn; jumpDetectors.current.clear(); jumpFeeds.current.clear(); setJump({ on: next }); if (next) requestAlertPermission() },
           onLive: () => {
             if (!picked.length) return
             // 错误态下的按钮就是重试: 重新拉报价, 图形模式同时重校准分时

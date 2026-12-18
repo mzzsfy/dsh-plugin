@@ -90,6 +90,10 @@ pwsh 链」从组合期静态声明改为「本包 apply 全部落定后的运�
   不回滚这批官方行:它们不是本代禁的,回滚会翻成启用;若宿主在退场途中不重启,
   行树留下「启用但无 fiber」,反而挡住 guard 的 G-2 判据。放弃后官方真退场即
   进入死态,由 guard 代挂官方两行恢复服务;声明态由重启收敛,不补挂不重试。
+  超时的残留行还要补一次强制禁用更新(`update({disabled:true}, false, true)`):
+  宿主 hmr 重建会把禁用行挂回 running,残留 fiber 永不自行退场,guard 死态
+  判据的「官方行禁用停稳」永不成立(shell 真空死锁,重启才解)。强制更新的
+  disabled 分支 dispose 残留 fiber;更新失败不阻塞放弃,guard 继续守。
 - **W-4** 挂载失败(ctx.plugin 抛错 / executor 激活异常 / 未激活 fiber):官方两行
   已退场,ctx.shell 真空——回滚启用官方两行令其复活;无论回滚成败主行落
   inactive(旧实现裸 await 永 pending,官方仍禁且 guard mainStalled=false 不代挂,
@@ -153,7 +157,10 @@ pwsh 链」从组合期静态声明改为「本包 apply 全部落定后的运�
   「卸代挂让位」,撤掉代挂服务而官方行并未复活——写事务重评表达式期实测。
   重禁失败(写事务重建行树中)或不可信都不退役执行器:只让本次保存由宿主判
   失败,终端能力不丢。主行 active 而执行器句柄不在场超过宽限窗口 = 接管链
-  断裂,由 `sweep` 代挂官方链,不留给用户重启。
+  断裂,由 `sweep` 代挂官方链,不留给用户重启。主行 apply 重入(pending)期间
+  执行器句柄同样不在场:若 pending 永远等不到 active(新一代 apply 中途卡死或
+  挂载未完成),官方行禁用停稳即形成 shell 真空——`sweep` 的 executorLost 判定
+  覆盖 active 与 pending(仅 inactive 豁免),超宽限即代挂官方链恢复服务。
 - **G-7** `guard-status` 路由注册容忍服务晚到:apply 时刻 `webServer` 未就绪时登记
   `ctx.inject(['webServer'], …)`,服务就绪即补注册——一次性 `ctx.get` 会永久丢注册,
   真机表现为带 cookie 也 404(无 cookie 被宿主 `/api` 闸门挡成 401)。路由 effect

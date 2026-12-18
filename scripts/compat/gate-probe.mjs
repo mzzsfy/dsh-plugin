@@ -14,7 +14,6 @@ export const GATE_TARGETS = [
   ['dsh-usage-panel', '/api/usage-panel/settings'],
   ['dsh-keep-working', '/api/keep-working/config'],
   ['dsh-tool-gate', '/api/tool-gate/state'],
-  ['dsh-shared-terminal', '/api/shared-terminal/pump'],
   ['dsh-turn-notify', '/api/turn-notify/sounds'],
   ['dsh-shell-select', '/api/shell-select/guard-status'],
   ['dsh-stock-assistant', '/api/stock-assistant/snapshot'],

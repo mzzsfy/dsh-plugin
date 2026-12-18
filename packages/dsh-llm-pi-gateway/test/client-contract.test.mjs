@@ -58,6 +58,28 @@ test('浮层只列当前 provider 的模型', () => {
   assert.match(source, /entry\.provider === providerId/)
 })
 
+test('识别历史走宿主后端持久化,不使用浏览器 localStorage', () => {
+  assert.doesNotMatch(source, /localStorage/)
+  assert.match(source, /HISTORY_PATH = '\/api\/dsh-llm-pi-gateway\/fingerprint\/history'/)
+  assert.match(source, /writeHistory\(/)
+  assert.match(source, /history: historyOfProvider\(body\.history, provider\.provider\)/)
+})
+
+test('模型列表搜索:按 id 子串过滤,不截断模型数量', () => {
+  assert.doesNotMatch(source, /MAX_MODELS/)
+  assert.match(source, /type: 'search'/)
+  assert.match(source, /'aria-label': '搜索模型'/)
+  assert.match(source, /toLowerCase\(\)\.includes\(needle\)/)
+  assert.match(source, /没有匹配「/)
+})
+
+test('多段模型名:行键只在第一个斜杠拆分,不用 split("/")', () => {
+  assert.doesNotMatch(source, /key\.split\('\/'\)/)
+  assert.match(source, /parseModelKey = \(key\) =>/)
+  assert.match(source, /key\.indexOf\('\/'\)/)
+  assert.match(source, /key\.slice\(slash \+ 1\)/)
+})
+
 test('保留 nav-icons 图标声明样板', () => {
   assert.match(source, /__navicIcons\.register\(NAV_ICON\)/)
   assert.match(source, /__navicIconQueue\.push\(NAV_ICON\)/)

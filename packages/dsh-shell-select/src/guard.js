@@ -344,11 +344,14 @@ export async function installGuard(ctx, {
 
   // 轮询兜底:边沿时序因宿主版本而异,周期全量扫描保证最终一致;mount/unmount 各自幂等
   let sweeping = false
-  // 执行器丢失自愈:主行 apply 已落定(active)却无执行器句柄,说明接管链断裂
-  // (执行器 fiber 意外退役),官方行又处于禁用停稳——不代挂只能重启宿主。
-  // 正常接管序列在 active 与挂载之间只隔 1-2 秒,按宽限窗口区分两者。
+  // 执行器丢失自愈:主行 apply 的接管链断裂(未落定 / active)且执行器句柄不在场,
+  // 说明执行器 fiber 意外退役或本代挂载未完成;官方行又处于禁用停稳——不代挂
+  // 只能重启宿主。正常接管序列在 active 与挂载之间只隔 1-2 秒,按宽限窗口
+  // 区分两种形态(apply 重挂在途时为 pending 而非 active,pending 同样可能
+  // 永远等不到 active,例如新一代 apply 中途失败;因此 pending 也纳入判定)。
   let executorGoneSince
-  const executorLost = () => shellSelectApplyState() === 'active' && shellSelectExecutorFiber.current === undefined
+  const mainApplyInFlight = () => shellSelectApplyState() !== 'inactive'
+  const executorLost = () => mainApplyInFlight() && shellSelectExecutorFiber.current === undefined
   const sweep = async () => {
     if (sweeping) return
     sweeping = true
@@ -360,7 +363,7 @@ export async function installGuard(ctx, {
         executorGoneSince ??= Date.now()
         if (Date.now() - executorGoneSince >= executorLossGraceMs && mounted.size === 0 && mounting === null) {
           recordTakeover({ event: 'executor-lost, 代挂官方链' })
-          ctx.logger.warn('shell-select/guard: 主行 active 但执行器不在场,接管链断裂;代挂官方 pwsh 链恢复终端')
+          ctx.logger.warn(`shell-select/guard: 主行接管链未落定(applyState=${shellSelectApplyState()})且执行器不在场,接管链断裂;代挂官方 pwsh 链恢复终端`)
           await mountOfficial()
         }
         return

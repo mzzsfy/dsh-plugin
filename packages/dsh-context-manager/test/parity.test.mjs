@@ -35,8 +35,9 @@ test('parity 历史搜索:子串/空白/空查询/非数组同输入同输出', 
     { text: '修复归档面板', at: 1 },
     { text: 'Fix Fork Anchor', at: 2 },
     { text: '无关条目', at: 3 },
+    { text: '', at: 4, attachmentCount: 2 },
   ]
-  for (const query of ['归档', 'fork', 'FIX', '  ', '', '不存在']) {
+  for (const query of ['归档', 'fork', 'FIX', '  ', '', '不存在', '附件']) {
     assert.deepEqual(mirror.filterHistoryInputs(rows, query), coreFilterHistoryInputs(rows, query))
   }
   assert.deepEqual(mirror.filterHistoryInputs(undefined, 'a'), coreFilterHistoryInputs(undefined, 'a'))

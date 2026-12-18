@@ -62,7 +62,7 @@ HTTP 面(`/api/tool-gate/*`,GUI 数据通道):`GET /state`、
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| `allowlist` | 官方核心工具集 + 平台终端工具 | 按工具名选择哪些工具预先提供完整说明。插件提供的工具默认按需加载，Windows 的 `shell` 例外。 |
+| `allowlist` | 官方核心工具集(含 `skill`) + 平台终端工具 | 按工具名选择哪些工具预先提供完整说明。插件提供的工具默认按需加载，Windows 的 `shell` 例外。 |
 | `enabled` | `true` | `false` = 还原全部原状并停止打标(临时停用,不动行) |
 | `collapse` | `true` | 降级折叠总开关(第三方路由请求改写) |
 
@@ -89,7 +89,9 @@ volatile 字段热改即时收敛(`loader/volatile-update`),不重启;新工具�
 
 按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.0-rc.1"`:支持的两种层条目形态
 已在 0.2.1-rc.3(裸 definition)与 0.2.2-rc.1(registration 包装)实机对账,
-两代际同一收敛/检索/还原链路。低于 hostMin 的宿主由 compat 装载层排除
+两代际同一收敛/检索/还原链路。0.3.x 起宿主移除可见面 `definitions()`/`view()`,
+改为 `visible(scope)` / `getAll(scope)`(模型步内 `exec.toolStep.declarations`
+取代旧 `toolSet`),已在 0.3.0-rc.2 隔离宿主对账(收敛/检索恢复)。低于 hostMin 的宿主由 compat 装载层排除
 (不装载);被强制加载(旧 profile 手工挂载,或宿主版本不可读时 dev-link
 跳过校验)时按形态探测:裸 definition 正常生效,未知形态干净禁用(打日志、
 零动作、不崩)。逐轮实测结论见

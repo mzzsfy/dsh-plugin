@@ -28,7 +28,6 @@ export const ICON_MAP = {
   'dsh-maintain': 'wrench',
   'dsh-session-manager': 'archive',
   'dsh-settings-nav-icons': 'tune',
-  'dsh-shared-terminal': 'cards',
   'dsh-shell-select': 'term',
   'dsh-stock-assistant': 'chart',
   'dsh-think-expand': 'spark',

@@ -10,7 +10,7 @@ import { isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
 import { isTransientFailure, parseFailureFacts } from './failure.mjs'
 import { goalOwnsRecovery, goalResumable, interruptedBoundary, rearmGoal } from './goal.mjs'
-import { pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
+import { tailInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { appendFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -47,7 +47,7 @@ export function trace(message) {
 }
 
 /** 尾部是否还有活;openTurn 表示回合没闭合,等同于被打断。 */
-export function tailVerdict(events, nowTime, config, inbox = pendingInbox(events), freshWindow = true) {
+export function tailVerdict(events, nowTime, config, inbox = tailInbox(events), freshWindow = true) {
   let lastEnd
   let lastStart
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -645,7 +645,7 @@ export async function scanStoredSessions({
         }
         observedEvents = events
         observedCursor = observation.cursor ?? events.at(-1)?.seq ?? -1
-        inbox = pendingInbox(events)
+        inbox = tailInbox(events)
         verdict = tailVerdict(events, now(), config, inbox, false)
       } finally {
         observation?.[Symbol.dispose]?.()
@@ -848,7 +848,7 @@ export async function scanStoredSessions({
         continue
       }
       result.scanned += 1
-      let inbox = pendingInbox(events)
+      let inbox = tailInbox(events)
       const goalView = goalViewOf(events)
       let verdict = tailVerdict(events, now(), config, inbox)
       trace(`会话 ${sessionId} 事件 ${events.length} 判定 ${verdict}${verdict.startsWith('skip') ? `(${skipFacts(events, config)})` : ''}`)
@@ -932,7 +932,7 @@ export async function scanStoredSessions({
           }
           recoverableEvents = latestEvents
           observedCursor = latestCursor
-          inbox = pendingInbox(latestEvents)
+          inbox = tailInbox(latestEvents)
           verdict = tailVerdict(latestEvents, now(), config, inbox, false)
         } finally {
           latest?.[Symbol.dispose]?.()

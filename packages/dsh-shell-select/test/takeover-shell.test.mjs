@@ -760,6 +760,10 @@ test('S10 await-exit 退场超时:放弃挂载落 inactive,官方退场后 guard
     // 放弃接管必须落 inactive:落 active 会让 guard 的 mainStalled 恒 false,
     // 官方行随后真退场后无人代挂(W-3)
     assert.equal(shellSelectApplyState(), 'inactive', '放弃接管必须落终态,不得宣称在服务')
+    // hmr 重建会把禁用行挂回 running(残留 fiber 永不自行退场),必须再发一次
+    // 强制禁用更新让宿主 Entry.update 的 disabled 分支 dispose 残留 fiber,
+    // 否则 guard 死态判据的官方行「禁用停稳」永不成立,shell 真空死锁
+    assert.equal(tool.fiber, undefined, '退场超时的残留 fiber 必须被强制 update 清掉')
     const tools = [{ name: 'pwsh' }, { name: 'shell' }]
     const out = await adapter.stream({ tools })
     assert.equal(out.tools, tools, '官方链仍在服务,不得剔除 pwsh')
