@@ -49,6 +49,8 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 模型识别：`lmfpd-sdk` 生成「随机整数选择」挑战（292–332 个 1–355 的整数，随机语言措辞），经宿主 `llm.prepareCall` 走真实凭据发问（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`——关闭思考，否则推理预算会吞掉输出），收集回答文本交给 SDK 的离线检测参数（`shared_detector.bin`，参考库约 3.6MB，首次懒加载并缓存）评分，返回 `decision`（scored/partial/unscorable/not_model）、`predictionName`、前三名候选与证据说明。参考库含模型家族与显示名；更新参考库无需升级插件——接口会删缓存重新下载，SDK 也按 6 小时 TTL 后台检查更新。三条挑战并行发问（每模型 3 路并发），界面上每个模型一张卡、卡内 3 个框实时显示提示词与流式输出；模型表格可勾选多个模型一次识别。**每条挑战有 token 预算且会真实计费**，只在显式点击时触发。
 
+识别耗时与吞吐：每条挑战以发问时刻到首个非空输出片段的毫秒数为首字延迟，以上游 `usage.outputTokens` 除以「总耗时 − 首字延迟」得到平均吞吐（tok/s，两位小数）。没有 `usage`、输出 token 为 0 或输出阶段耗时为 0 时吞吐为 `null`，界面显示 `—` 而不是 0；整条流没有输出片段时首字延迟也为 `null`。结果与每条 `sample` 事件都带 `ttftMs`/`speed`/`outputTokens`/`elapsedMs`，结果卡的均值来自各样本的算术平均，挑战框展示单样本首字与吞吐。
+
 边界：指纹是证据，不是模型身份证明。黑盒 API 无法被证明为某个具体模型；`system_fingerprint` 与 token 计数都可被网关伪造，模型回显不一致只能作为告警，不能单独定案。`system_fingerprint`、响应 ID 家族、usage 字段形状等只在对应上游实际返回时才出现（如部分 DeepSeek 的 `/anthropic/messages` 端点不返回 `system_fingerprint`）。识别排名是参考库内的封闭集合排序，`probability` 只在库内模型之间比较，不是身份证明。
 
 ## 装饰边界

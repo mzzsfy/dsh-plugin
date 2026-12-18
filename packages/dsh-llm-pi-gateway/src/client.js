@@ -98,6 +98,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           background: MODULE_BG, fontSize: 12, lineHeight: '18px', color: TEXT_SUB,
           borderBottom: `0.5px solid ${CARD_BORDER}`, cursor: 'pointer',
         },
+        challengeTiming: {
+          padding: '4px 10px', fontSize: 11, lineHeight: '16px', color: TEXT_SUB,
+          borderBottom: `0.5px solid ${CARD_BORDER}`,
+        },
         challengePrompt: {
           margin: 0, padding: '6px 10px', fontSize: 11, lineHeight: '16px', color: TEXT_SUB,
           whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 96, overflow: 'auto',
@@ -193,6 +197,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               numbers: payload.numbers,
               stopReason: payload.stopReason,
               elapsedMs: payload.elapsedMs,
+              ttftMs: payload.ttftMs ?? null,
+              speed: payload.speed ?? null,
               reasoningChars: payload.reasoningChars,
               reason: payload.reason,
             }
@@ -230,6 +236,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
       const stopReasonLabel = (reason) => STOP_REASON_LABELS[reason] ?? reason ?? ''
       const formatElapsed = (ms) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`)
+      // 服务端已给出每样本首字与吞吐,汇总卡直接取服务端平均值;缺失按未知显示
+      const formatFirstToken = (ms) => (typeof ms === 'number' && Number.isFinite(ms) ? formatElapsed(ms) : '—')
+      const formatThroughput = (speed) => (typeof speed === 'number' && Number.isFinite(speed) ? `${speed} tok/s` : '—')
 
       // 识别结论的中文标签(decision 是参考库评分口径)
       const DECISION_LABELS = {
@@ -268,6 +277,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const meta = slot.done
           ? `${stopReasonLabel(slot.stopReason)}${slot.elapsedMs !== undefined ? ` · ${formatElapsed(slot.elapsedMs)}` : ''}`
           : ''
+        const timing = slot.done
+          ? `首字 ${formatFirstToken(slot.ttftMs)} · 吞吐 ${formatThroughput(slot.speed)}`
+          : ''
         return h('div', { style: UI.challengeBox },
           h('div', { style: UI.challengeHead, onClick: () => setOpen(!open) },
             h('span', null, open ? '▾' : '▸'),
@@ -276,6 +288,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             h('span', { style: { marginLeft: 'auto', textAlign: 'right' } },
               h('span', null, output),
               meta.length > 0 ? h('span', { style: { marginLeft: 8 } }, meta) : null)),
+          timing.length > 0 ? h('div', { style: UI.challengeTiming }, timing) : null,
           open && slot.prompt
             ? h('div', null,
               h('div', { style: UI.challengeHead, onClick: () => setPromptOpen(!promptOpen) },
@@ -335,6 +348,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               (item.probability === null || item.probability === undefined
                 ? `${item.familyName} · 得分 ${Number(item.score ?? 0).toFixed(2)}`
                 : `${item.familyName} · ${Math.round(item.probability * 100)}%`)))),
+          result
+            ? h('p', { style: UI.notice },
+              `首字延迟 ${formatFirstToken(result.ttftMs)} · 平均吞吐 ${formatThroughput(result.speed)}`)
+            : null,
           h('div', { style: UI.challengeRow },
             (run.slots ?? []).map((slot) => h(ChallengeBox, {
               key: `${run.runId ?? run.startedAt ?? 0}-${slot.index}`,

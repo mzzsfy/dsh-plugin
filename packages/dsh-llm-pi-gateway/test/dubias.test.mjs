@@ -1,9 +1,10 @@
 // 模型识别(Dubias 参考库)测试:挑战生成、经 route 提问、评分结果整形。
 // 用假的 sdk 与假 stream 隔离真实网络与计费。
-import { test, afterEach } from 'node:test'
+import { test, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   identifyModel,
+  tokensPerSecond,
   IDENTIFY_CHALLENGES,
   IDENTIFY_TOP,
   IDENTIFY_MAX_TOKENS,
@@ -12,7 +13,10 @@ import {
   setDetectorForTest,
 } from '../src/dubias.mjs'
 
-afterEach(() => { setDetectorForTest(null) })
+afterEach(() => {
+  setDetectorForTest(null)
+  mock.timers.reset()
+})
 
 const fakeSdk = (overrides = {}) => {
   const asked = []
@@ -209,4 +213,104 @@ test('无有效样本时不评分', async () => {
   const outcome = await identifyModel({ provider: 'newapi', model: 'auto' }, route)
   assert.equal(outcome.decision, 'unscorable')
   assert.equal(seen.length, 0, '无有效样本时不评分')
+})
+
+// 计时夹钳:每条样本发问与取样时都读一次假时钟,串行完成,互不共享等待;
+// 脚本与假时钟同进,结果精确可判
+const timedStreamRoute = ({ script, usage, text = '1,2,3' }) => {
+  let sequence = 0
+  return {
+    streamSimple: async () => {
+      const steps = script[sequence]
+      sequence += 1
+      return (async function* () {
+        for (const step of steps) {
+          mock.timers.tick(step)
+          if (step === steps[0]) yield { type: 'text-delta', text }
+        }
+        if (usage !== undefined) yield { type: 'usage', usage }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+}
+
+test('首字延迟与平均吞吐:按输出片段与报告用量计算,结果卡带汇总均值', async () => {
+  mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const notes = []
+  const route = timedStreamRoute({ script: [[100, 750], [200, 500], [300, 250]], usage: { outputTokens: 30 } })
+  const outcome = await identifyModel({ provider: 'newapi', model: 'auto' }, route, {
+    onSample: (index, note) => notes.push(note),
+  })
+  // 假时钟串行推进,首字与结束时刻落在同一条时间轴上;每条样本的吞吐按自身耗时验算
+  const ttfts = outcome.samples.map((sample) => sample.ttftMs)
+  assert.ok(ttfts.every((value) => value > 0), '三条样本都有首字')
+  assert.equal(outcome.ttftMs, ttfts.reduce((total, value) => total + value, 0) / IDENTIFY_CHALLENGES, '汇总取样本均值')
+  for (const note of notes) {
+    assert.equal(note.outputTokens, 30)
+    assert.equal(note.speed, tokensPerSecond(note.outputTokens, note.elapsedMs - note.ttftMs))
+    assert.ok(note.elapsedMs > note.ttftMs, '总耗时大于首字等待')
+  }
+  assert.equal(outcome.speed, notes.reduce((total, note) => total + note.speed, 0) / IDENTIFY_CHALLENGES, '吞吐汇总取样本均值')
+  assert.equal(outcome.samples[0].ttftMs, ttfts[0])
+  assert.equal('firstTokenAt' in outcome.samples[0], false, '结果样本不带绝对时刻')
+})
+
+test('没有 usage 或输出数为 0 时不伪造吞吐', async () => {
+  mock.timers.enable({ apis: ['Date'], now: 2_000_000 })
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const noUsage = await identifyModel({ provider: 'newapi', model: 'auto' }, timedStreamRoute({ script: [[0, 100, 500], [0, 100, 500], [0, 100, 500]] }))
+  assert.ok(Number.isFinite(noUsage.ttftMs), '首字不依赖 usage')
+  assert.equal(noUsage.speed, null)
+  const zero = await identifyModel({ provider: 'newapi', model: 'auto' }, timedStreamRoute({ script: [[0, 100, 500], [0, 100, 500], [0, 100, 500]], usage: { outputTokens: 0 } }))
+  assert.equal(zero.speed, null)
+})
+
+test('单块响应首字与结束同毫秒时吞吐未知、首字为 0', async () => {
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  // 冻结时钟:发问、首字与流末同落一个毫秒,输出阶段耗时为 0 时吞吐必须未知
+  mock.timers.enable({ apis: ['Date'], now: 3_000_000 })
+  const route = {
+    streamSimple: async () => (async function* () {
+      yield { type: 'text-delta', text: '1,2,3' }
+      yield { type: 'usage', usage: { outputTokens: 5 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'newapi', model: 'auto' }, route)
+  assert.equal(outcome.ttftMs, 0)
+  assert.equal(outcome.speed, null)
+  assert.equal(outcome.samples[0].ttftMs, 0)
+  assert.equal(outcome.samples[0].speed, null)
+})
+
+test('整条流没有输出片段时首字为 null 且不参与均值', async () => {
+  mock.timers.enable({ apis: ['Date'], now: 3_000_000 })
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async () => (async function* () {
+      mock.timers.tick(100)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'newapi', model: 'auto' }, route)
+  assert.equal(outcome.ttftMs, null)
+  assert.equal(outcome.speed, null)
+  assert.equal(outcome.samples[0].ttftMs, null)
+  assert.equal(outcome.samples[0].speed, null)
+})
+
+test('tokensPerSecond 边界:非正 token、零或负耗时、非有限值返回 null', () => {
+  assert.equal(tokensPerSecond(30, 750), 40)
+  assert.equal(tokensPerSecond(1, 3), 333.33)
+  assert.equal(tokensPerSecond(0, 750), null)
+  assert.equal(tokensPerSecond(30, 0), null)
+  assert.equal(tokensPerSecond(30, -1), null)
+  assert.equal(tokensPerSecond(Number.NaN, 750), null)
+  assert.equal(tokensPerSecond(30, undefined), null)
 })

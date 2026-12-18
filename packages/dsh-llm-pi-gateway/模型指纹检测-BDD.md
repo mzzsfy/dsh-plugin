@@ -39,6 +39,15 @@
 - **And** 有效样本不足 3 条时 `decision` 为 `partial`（仅排名，无置信度），无整数回答时为 `unscorable`
 - **And** 结果区展示「最像」模型、前三名（家族与概率）、样本有效条数与参考库构建时间；每模型 3 个挑战框展示提示词与实时输出；排名是参考库内的封闭集合排序，不是身份证明
 
+### 识别耗时与吞吐
+
+- **Given** 某个模型开始识别
+- **When** 挑战流式返回
+- **Then** 服务端以发问时刻为起点、首个非空输出片段到达时刻计算该样本的首字延迟 `ttftMs`，以流末时刻计算总耗时 `elapsedMs`
+- **And** 平均吞吐 `speed` = 上游 `usage.outputTokens` ÷ (总耗时 − 首字延迟)，保留两位小数；没有 `usage`、输出 token 为 0 或输出阶段耗时为 0 时 `speed` 为 `null`，界面显示「—」而不是 0
+- **And** 整条流没有任何输出片段时 `ttftMs` 为 `null`，不参与平均；三条样本的 `ttftMs` 与 `speed` 各取有值样本的算术平均写入结果 `ttftMs`/`speed`
+- **And** 结果卡显示「首字延迟 Xms · 平均吞吐 Y tok/s」，每个挑战框显示该样本的「首字 … · 吞吐 …」；原始 `usage`/时间戳不随结果下发到界面以外的持久化
+
 ### 识别历史持久化
 
 - **Given** 宿主提供 `storageDomain`（`inject` 声明，`dsh-base` 自带 `storage-domain` + `storage-json`）

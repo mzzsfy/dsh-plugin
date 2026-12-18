@@ -226,6 +226,37 @@ test('识别路由:stream 为真时按 SSE 推出挑战、片段与评分', asyn
   assert.match(result, /glm-5\.3-flash/)
 })
 
+test('识别路由:SSE 的 sample 事件带首字与吞吐,结果事件带首字与平均吞吐', async () => {
+  const server = makeServer()
+  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  registerFingerprintRoutes(ctx, makeDeps({
+    identify: async (req, route, hooks) => {
+      hooks.onSample(0, { numbers: 3, stopReason: 'stop', elapsedMs: 850, ttftMs: 100, outputTokens: 30, speed: 40 })
+      return { decision: 'scored', predictionName: 'glm-5.3-flash', ttftMs: 100, speed: 40, top: [] }
+    },
+  }))
+  const res = makeRes()
+  await server.handler(IDENTIFY_PATH)(makeReq({
+    method: 'POST',
+    url: IDENTIFY_PATH,
+    headers: { 'content-type': 'application/json' },
+    body: { provider: 'echo-openai', model: 'm1', stream: true },
+  }), res)
+  const events = res.body.split('\n\n').filter((block) => block.includes('event:'))
+  const payloadOf = (name) => {
+    const block = events.find((item) => item.startsWith(`event: ${name}`))
+    return JSON.parse(/data: (.*)/.exec(block)[1])
+  }
+  const sample = payloadOf('sample')
+  assert.equal(sample.ttftMs, 100)
+  assert.equal(sample.speed, 40)
+  assert.equal(sample.outputTokens, 30)
+  assert.equal(sample.elapsedMs, 850)
+  const result = payloadOf('result')
+  assert.equal(result.ttftMs, 100)
+  assert.equal(result.speed, 40)
+})
+
 test('识别路由:分析请求体里的思考等级并透传给 identify', async () => {
   const server = makeServer()
   const seen = []

@@ -20,6 +20,10 @@ const MIN_NUMBERS = 1
 export const IDENTIFY_TOP = 3
 /** 参考库缓存多久后台检查一次更新(秒)。 */
 const REFRESH_TTL_SECONDS = 6 * 60 * 60
+/** 毫秒换算成秒的除数:首字与平均吞吐都按秒计。 */
+const MS_PER_SECOND = 1000
+/** 平均吞吐保留两位小数,避免原始浮点噪声上界面。 */
+const SPEED_DECIMALS = 100
 
 /** 参考库检测参数的固定缓存路径;刷新参考库时删掉它再加载。 */
 export const DUBIAS_CACHE = join(tmpdir(), 'dsh-llm-pi-gateway-lmfpd.bin')
@@ -78,25 +82,40 @@ export async function identifyModel(req, route, hooks = {}) {
   const challenges = sdk.generateChallenges(IDENTIFY_CHALLENGES)
   const samples = await Promise.all(challenges.map(async (challenge, index) => {
     hooks.onChallenge?.(index, challenge.prompt, challenge.expected_count)
-    const startedAt = Date.now()
-    const attempt = await askOnce(req, route, challenge, sdk, index, hooks)
-    const elapsedMs = Date.now() - startedAt
+    const startedAt = nowMs()
+    const attempt = await askOnce(req, route, challenge, sdk, index, hooks, startedAt)
+    // 结束时刻取自流末,不用收尾评测的时刻:样本间的总结与回调不摊进耗时
+    const elapsedMs = Math.max(0, attempt.finishedAt - startedAt)
+    // 没有首字(整条流无输出片段)的样本不参与首字与吞吐统计,不能伪造 0;
+    // 首字与结束同毫秒(非流式或单块返回)时输出阶段耗时为 0,吞吐未知
+    const speed = tokensPerSecond(attempt.outputTokens, elapsedMs - attempt.ttftMs)
     const empty = attempt.numbers.length < MIN_NUMBERS
     hooks.onSample?.(index, {
       numbers: attempt.numbers.length,
       stopReason: attempt.stopReason,
       elapsedMs,
+      ttftMs: attempt.ttftMs,
+      outputTokens: attempt.outputTokens,
+      speed,
       reasoningChars: attempt.reasoningChars,
       reason: empty ? emptyReason(attempt) : null,
     })
-    return { ...attempt, id: challenge.id, expected_count: challenge.expected_count, elapsedMs }
+    return {
+      ...attempt,
+      id: challenge.id,
+      expected_count: challenge.expected_count,
+      elapsedMs,
+      speed,
+    }
   }))
   const usable = samples
     .filter((sample) => sample.numbers.length >= MIN_NUMBERS)
     .map((sample) => ({ text: sample.text, expected_count: sample.expected_count }))
   const fields = {
     builtAt: loaded.builtAt,
-    samples: samples.map(({ text, ...rest }) => ({
+    ttftMs: averageOrNull(samples.map((sample) => sample.ttftMs)),
+    speed: averageOrNull(samples.map((sample) => sample.speed)),
+    samples: samples.map(({ text, firstTokenAt, finishedAt, ...rest }) => ({
       ...rest,
       numbers: rest.numbers.length,
       textChars: text.length,
@@ -129,6 +148,31 @@ export async function identifyModel(req, route, hooks = {}) {
 }
 
 /**
+ * 平均吞吐:报告的输出 token 数除以输出阶段耗时(总耗时减去首字等待)。
+ * 没有 token 数、没有有效输出阶段或 token 数为 0 时返回 null,界面按未知显示。
+ * @param {number} outputTokens 上游报告的输出 token 数
+ * @param {number} decodeMs 首个输出片段到流结束的毫秒数
+ * @returns {number | null} token/s,保留两位小数
+ */
+export function tokensPerSecond(outputTokens, decodeMs) {
+  if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null
+  if (!Number.isFinite(decodeMs) || decodeMs <= 0) return null
+  return Math.round((outputTokens / (decodeMs / MS_PER_SECOND)) * SPEED_DECIMALS) / SPEED_DECIMALS
+}
+
+/** 首字延迟与平均吞吐的样本均值:跳过 null/非有限值,无可用样本返回 null。 */
+function averageOrNull(values) {
+  const usable = values.filter((value) => typeof value === 'number' && Number.isFinite(value))
+  if (usable.length === 0) return null
+  return usable.reduce((total, value) => total + value, 0) / usable.length
+}
+
+/** 当前毫秒时刻;包一层便于测试固定时钟。 */
+function nowMs() {
+  return Date.now()
+}
+
+/**
  * 空样本的失败原因:把「预算耗尽/中断/没有数字」说清楚,界面直接展示。
  */
 function emptyReason(sample) {
@@ -145,9 +189,15 @@ function emptyReason(sample) {
 }
 
 /** 发一次挑战并解析数字。 */
-async function askOnce(req, route, challenge, sdk, index, hooks) {
-  const { text, stopReason, reasoningChars, errorMessage } = await ask(req, route, challenge.prompt, index, hooks)
-  return { text, stopReason, reasoningChars, errorMessage, numbers: sdk.parseNumbers(text) }
+async function askOnce(req, route, challenge, sdk, index, hooks, startedAt) {
+  const attempt = await ask(req, route, challenge.prompt, index, hooks)
+  return {
+    ...attempt,
+    numbers: sdk.parseNumbers(attempt.text),
+    ttftMs: attempt.firstTokenAt === null
+      ? null
+      : Math.max(0, Math.min(attempt.firstTokenAt, attempt.finishedAt) - startedAt),
+  }
 }
 
 /** 经宿主 route 发一条挑战提示,返回拼接后的回答文本与结束原因。 */
@@ -177,9 +227,12 @@ async function ask(req, route, prompt, index, hooks) {
   let stopReason = ''
   let reasoningChars = 0
   let errorMessage = ''
+  let firstTokenAt = null
+  let outputTokens = null
   for await (const event of stream) {
     const delta = textOf(event)
     if (delta.length > 0) {
+      if (firstTokenAt === null) firstTokenAt = nowMs()
       text += delta
       hooks.onDelta?.(index, delta)
     }
@@ -198,8 +251,9 @@ async function ask(req, route, prompt, index, hooks) {
       stopReason = 'error'
       errorMessage = errorTextOf(event.error)
     }
+    if (typeof event?.usage?.outputTokens === 'number') outputTokens = event.usage.outputTokens
   }
-  return { text, stopReason, reasoningChars, errorMessage }
+  return { text, stopReason, reasoningChars, errorMessage, firstTokenAt, outputTokens, finishedAt: nowMs() }
 }
 
 /** 上游错误常把响应体塞进消息(如 `400: {"message":...}`);有 message 字段就只取它。 */
