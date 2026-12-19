@@ -1,93 +1,152 @@
-// r24 L31/L50: 拖动写盘失败保留真实原因、回滚与读回后的基准。
+// r24 L31、L45、L49–50：从指针到请求、回显及下一次提交的基准。
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
-import { loadReact } from './helpers/real-dom.mjs'
-import {
-  WS_A,
-  SESSION_A,
-  config,
-  loadPlugin,
-  sessionsState,
-  workspacesState,
-} from './helpers/panel-harness.mjs'
+import { WS_A, WS_B, SESSION_A, SESSION_B, config, loadPlugin, sessionsState, workspacesState } from './helpers/panel-harness.mjs'
 
-const rowText = (plugin) => plugin.document.querySelector('.rd-list')?.textContent ?? ''
-const undoLines = (plugin) => [...plugin.document.querySelectorAll('[data-notice-kind="feedback"]')].map(node => node.textContent)
-const body = value => value ?? value?.textContent ?? ''
-const appBodyOf = plugin => [...plugin.document.querySelectorAll('.rd-float-panel')].map(node => node.textContent).join('')
-const writeOf = (plugin, path) => plugin.calls.filter(call => call.path === path && call.method !== 'GET')
-const stubDrag = (plugin, node, top, bottom) => {
-  const React = loadReact()
-  const propsKey = Object.keys(node).find(key => key.startsWith('__reactProps$'))
-  const onPointerDown = node[propsKey]?.onPointerDown
-  assert.equal(typeof onPointerDown, 'function')
-  return { React, onPointerDown }
-}
-
-test('跨组拖动第二步被服务端拒绝，真实撤销原因被保留而不会被伪装成运行被拒', async t => {
-  let fail = false
-  let externalWrites = 0
-  let authoritativeRevision = 7
-  const seenRevisions = []
+const board = async (t, { writable = true, reject = null } = {}) => {
+  const db = {
+    revision: 7, writable,
+    configs: [config('a', 0), config('x', 1000, { group: 'G' }), config('y', 2000)],
+    groups: [{ name: 'G', collapsed: false, lastOrder: 1000, createdSeq: 1 }],
+  }
   const plugin = await loadPlugin({
-    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
-    routes: ({ path, method, body }) => {
-      if (path === '/scan') return { ok: true, workspace: '/work/a', revision: 7, configs: [config('a', 0), config('x', 1000, { group: 'G' }), config('y', 2000)], groups: [{ name: 'G', collapsed: false, lastOrder: null, createdSeq: 1 }], runs: [] }
-      if (path === '/configs/group' && method === 'PATCH') {
-        return { ok: true, revision: 8 + externalWrites }
-      }
-      if (path === '/configs/order' && method === 'POST') {
-        const wanted = JSON.parse(String(body))
-        seenRevisions.push(wanted.expectedRevision)
-        if (fail) {
-          externalWrites = 1
-          authoritativeRevision = 9
-          return { ok: false, code: 'config/externally-modified', revision: authoritativeRevision }
-        }
-        return { ok: true, revision: wanted.expectedRevision + 1 }
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: ({ path, method, body, headers }) => {
+      if (path === '/scan') {
+        if (headers['x-dsh-workspace-id'] === WS_B.workspaceId) return { ok: true, workspace: WS_B.path, configs: [config('other', 0)], groups: [], revision: 42 }
+        return { ok: true, workspace: WS_A.path, ...structuredClone(db) }
       }
       if (path === '/runs') return { ok: true, runs: [] }
+      if (path === '/configs/order' && method === 'POST') {
+        const request = JSON.parse(body)
+        const failure = reject?.(db)
+        if (failure) return failure
+        if (request.expectedRevision !== db.revision) return { ok: false, code: 'config/conflict' }
+        for (const patch of request.orders) Object.assign(db.configs.find(item => item.configId === patch.configId), patch)
+        return { ok: true, revision: ++db.revision }
+      }
       return { ok: true }
     },
   })
   t.after(() => plugin.dispose())
-  await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  const row = id => plugin.document.querySelector(`.rd-row[data-config-id="${id}"]`)
-  const old = plugin.dom.window.HTMLElement.prototype.getBoundingClientRect
-  plugin.dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
-    const id = this.getAttribute?.('data-config-id')
-    if (id === 'a' || id === 'x' || id === 'y') return { top: id === 'a' ? 0 : id === 'x' ? 20 : 40, bottom: id === 'a' ? 20 : id === 'x' ? 40 : 60, left: 0, right: 200, width: 200, height: 20 }
-    return old.call(this)
+  const view = plugin.dom.window
+  const rows = () => [...plugin.document.querySelectorAll('.rd-list .rd-row, .rd-list .rd-group')]
+  const ids = () => rows().map(node => node.dataset.configId ?? node.dataset.groupName)
+  const proto = view.HTMLElement.prototype
+  const original = proto.getBoundingClientRect
+  proto.getBoundingClientRect = function () {
+    const index = rows().indexOf(this)
+    if (index === -1) return original.call(this)
+    const top = index * 20
+    return { top, bottom: top + 20, left: 0, right: 200, width: 200, height: 20 }
   }
-  const drag = async () => {
-    const { React, onPointerDown } = stubDrag(plugin, row('y'), 40, 60)
-    await React.act(async () => {
-      onPointerDown({ currentTarget: row('y'), target: row('y'), clientX: 100, clientY: 50, pointerId: 1, preventDefault() {}, stopPropagation() {} })
-      for (const y of [56, 25]) {
-        const move = new plugin.dom.window.Event('pointermove', { bubbles: true })
-        Object.defineProperty(move, 'clientX', { value: 100 })
-        Object.defineProperty(move, 'clientY', { value: y })
-        plugin.dom.window.dispatchEvent(move)
-      }
-      const up = new plugin.dom.window.Event('pointerup', { bubbles: true })
-      Object.defineProperty(up, 'clientX', { value: 100 })
-      Object.defineProperty(up, 'clientY', { value: 25 })
-      plugin.dom.window.dispatchEvent(up)
-    })
+  t.after(() => { proto.getBoundingClientRect = original })
+  const send = (type, y, element = view, id = 1) => {
+    const event = new view.MouseEvent(type, { clientX: 100, clientY: y, bubbles: true, button: 0 })
+    Object.defineProperty(event, 'pointerId', { value: id })
+    element.dispatchEvent(event)
   }
-  fail = true
-  await drag()
-  assert.equal(writeOf(plugin, '/configs/group').length, 1, '分组已写入')
-  assert.equal(writeOf(plugin, '/configs/order').length, 1, '排序失败一次')
-  assert.equal(plugin.pageSession.rejected, null, '面板拖动失败不记运行被拒')
-  assert.deepEqual(undoLines(plugin), ['本次操作已撤销：配置文件已被外部修改，请重新加载工作区'])
-  assert.equal(seenRevisions.at(-1), 9, '分组已经落盘，后续使用新版本而不是旧版本')
-  const failedRevision = seenRevisions.at(-1)
-  for (const offset of [1, 2]) {
-    await drag()
-    assert.equal(writeOf(plugin, '/configs/group').length, offset + 1, '仍使用公开拖动操作')
-    assert.equal(seenRevisions.at(-1), failedRevision, '重读后仍以磁盘最新版本提交')
+  const start = id => {
+    const node = rows()[ids().indexOf(id)]
+    send('pointerdown', node.getBoundingClientRect().top + 10, node)
   }
-  assert.deepEqual(undoLines(plugin), ['本次操作已撤销：配置文件已被外部修改，请重新加载工作区'], '重复失败合并为事件而非重复同文案')
+  const drag = (id, to) => plugin.React.act(async () => {
+    start(id)
+    send('pointermove', to)
+    send('pointerup', to)
+  })
+  const feedback = () => [...plugin.document.querySelectorAll('[data-notice-kind="feedback"]')].map(node => node.textContent)
+  const writes = () => plugin.calls.filter(call => call.method !== 'GET' && call.path.startsWith('/configs/'))
+  return { plugin, db, ids, rows, start, send, drag, feedback, writes }
+}
+
+test('ACC-LIST-42 跨组失败无部分写，重复同因只报一次撤销，重读后使用磁盘新修订', async t => {
+  let conflict = true
+  const { plugin, db, drag, ids, feedback, writes } = await board(t, { reject: db => {
+    if (!conflict) return null
+    db.revision = 9
+    return { ok: false, code: 'config/externally-modified', revision: db.revision }
+  } })
+  for (let i = 1; i <= 2; i++) {
+    await drag('y', 45)
+    assert.deepEqual(writes().map(call => call.path), Array(i).fill('/configs/order'), '每次松手只允许一次写入')
+    assert.deepEqual(JSON.parse(writes().at(-1).body), { expectedRevision: 7, orders: [{ configId: 'y', order: 500, group: 'G' }] })
+    assert.deepEqual(ids(), ['a', 'G', 'x', 'y'])
+    assert.deepEqual(feedback(), ['本次操作已撤销：配置文件已被外部修改，请重新加载工作区'])
+  }
+  assert.equal(db.configs[2].group, null)
+  conflict = false
+  await plugin.click(plugin.document.querySelector('[data-role="reload"]'))
+  assert.deepEqual(feedback(), [])
+  await drag('y', 45)
+  assert.equal(JSON.parse(writes().at(-1).body).expectedRevision, 9)
+  assert.deepEqual(ids(), ['a', 'G', 'y', 'x'])
+  assert.equal(db.revision, 10)
+  assert.equal(db.configs[2].group, 'G')
+})
+
+test('分组头改序网络中断只显示写入撤销，绝不新增运行被拒，重试后移动整组', async t => {
+  let offline = true
+  const { drag, ids, feedback, writes } = await board(t, { reject: () => { if (offline) throw new Error('offline') } })
+  await drag('G', 75)
+  assert.equal(writes().length, 1)
+  assert.deepEqual(feedback(), ['本次操作已撤销：网络连接失败，请重新加载工作区确认结果'])
+  assert.deepEqual(ids(), ['a', 'G', 'x', 'y'])
+  offline = false
+  await drag('G', 75)
+  assert.equal(writes().length, 2)
+  assert.deepEqual(ids(), ['a', 'y', 'G', 'x'])
+})
+
+test('拖动写盘遇到真实适配器 taskLabel-mismatch，给出重读指引而不是泛化的配置损坏', async t => {
+  const { drag, feedback } = await board(t, { reject: () => ({ ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch' }) })
+  await drag('y', 5)
+  assert.deepEqual(feedback(), ['本次操作已撤销：补充文件里的 taskLabel 与任务文件对不上，请重新加载工作区后重试'])
+})
+
+test('拖动指示跟随当前落点，取消与失焦都释放手势，下一次可正常写入', async t => {
+  const { plugin, start, send, rows, writes, drag, ids } = await board(t)
+  await plugin.React.act(async () => {
+    start('y')
+    send('pointermove', 45)
+    assert.ok(rows()[1].classList.contains('rd-group--drop-inside'))
+    send('pointermove', 5)
+    assert.ok(rows()[0].classList.contains('rd-row--drop-before'))
+    assert.equal(plugin.document.querySelector('.rd-group--drop-inside'), null)
+    send('pointermove', 120)
+    assert.ok(rows()[3].classList.contains('rd-row--drop-forbidden'))
+    assert.equal(plugin.document.querySelector('.rd-row--drop-before'), null)
+    send('pointercancel', 5)
+    send('pointerup', 5)
+    start('G')
+    send('pointermove', 75)
+    assert.ok(rows()[3].classList.contains('rd-row--drop-after'))
+    send('blur', 75)
+    send('pointerup', 75)
+  })
+  assert.equal(writes().length, 0)
+  assert.equal(plugin.document.querySelector('.rd-row--dragging, .rd-row--drop-after, .rd-row--drop-forbidden'), null)
+  await drag('y', 5)
+  assert.deepEqual(ids(), ['y', 'a', 'G', 'x'])
+})
+
+test('工作区不可写时，配置和整组拖动都不提交', async t => {
+  const { drag, writes } = await board(t, { writable: false })
+  await drag('y', 5)
+  await drag('G', 75)
+  assert.equal(writes().length, 0)
+})
+
+test('切到另一工作区后旧拖动的迟到失败不冒泡到新面板', async t => {
+  const { plugin, drag, feedback, ids } = await board(t, { reject: () => ({ ok: false, code: 'config/conflict' }) })
+  const release = plugin.hold('/configs/order')
+  await drag('y', 5)
+  assert.equal(plugin.calls.filter(c => c.path === '/configs/order').length, 1)
+  await plugin.React.act(async () => plugin.snapshots.sessions.set(sessionsState(SESSION_B)))
+  await plugin.click(plugin.document.querySelector('[data-role="reload"]'))
+  assert.deepEqual(ids(), ['other'])
+  await plugin.React.act(async () => release())
+  assert.deepEqual(feedback(), [])
+  assert.deepEqual(ids(), ['other'])
 })

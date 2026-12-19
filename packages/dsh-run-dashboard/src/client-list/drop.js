@@ -1,7 +1,6 @@
 // 拖动排序的纯函数层(需求 §2「拖动的落点取值」L40-L49、可拖动行清单 L412、拖动阈值 L397)。
 // 只算「这次松手会写出什么」,不碰 DOM、不发请求、不改入参;
-// 视图把结果交给 runAction:configs 走 /configs/group 与 /configs/order(同一次事务),
-// groups 随 /configs/order 的落盘把零成员分组的 lastOrder 一起改掉。
+// 分组归属、配置排序和零成员分组键随 /configs/order 在同一次事务里提交。
 //
 // 既有的 src/lib/order.mjs 缺两件事,在本文件补齐:
 //   1. spreadInsideGroup 在空间太挤时直接失败 —— 这里按需求 L46 把区间向右扩后重分配;
@@ -80,13 +79,18 @@ export function dropPlanOf({ configs = [], groups = [], dragId, target } = {}) {
 function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
   const dragged = configs.find((item) => item.configId === dragId.configId)
   if (dragged === undefined) return { ok: false, reason: 'not-found' }
-  const fromGroup = groupNameOfConfig(dragged)
+  const fromGroup = groups.some(group => group.name === dragged.group) ? groupNameOfConfig(dragged) : null
+  // 先拿出被拖的成员而非整个源组；最后一个成员离开时，源组留在旧键上。
+  const remaining = configs.filter(item => item !== dragged)
+  const emptied = lastOrderPatches({ beforeUnits, nextConfigs: remaining, groups })
+  const remainingUnits = buildUnits({ configs: remaining, groups: patchGroupRecords(groups, emptied) })
 
   if (target?.zone === 'group') {
     const group = groups.find((item) => item.name === target.group)
     if (group === undefined) return { ok: false, reason: 'group-not-found' }
-    const unit = beforeUnits.find((item) => item.kind === 'group' && item.name === group.name)
-    const members = unit?.members ?? []
+    const units = fromGroup === group.name ? beforeUnits : remainingUnits
+    const unit = units.find(item => item.kind === 'group' && item.name === group.name)
+    const members = orderedMembers(unit)
     const position = finite(target.position, members.length)
 
     // 自己原位:同一组且位置就是去掉自己之后的下标。
@@ -95,7 +99,9 @@ function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
       if (original >= 0 && position === original) return { ok: false, reason: 'no-change' }
     }
 
-    const placed = placeInsideGroup({ units: beforeUnits, groupName: group.name, dragged, position })
+    const single = fromGroup === group.name ? null : insertionOrder(units, unit, members, position)
+    const placed = single === null ? placeInsideGroup({ units, groupName: group.name, dragged, position })
+      : { orderIds: [dragged.configId], orders: [single] }
     if (placed === null) return { ok: false, reason: 'range-too-tight' }
     const orders = placed.orderIds.map((configId, index) => ({ configId, order: placed.orders[index] }))
     const moved = fromGroup === group.name ? [] : [{ configId: dragged.configId, group: group.name }]
@@ -114,15 +120,11 @@ function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
   }
 
   if (target?.zone === 'series') {
-    const position = seriesPositionOf({ units: beforeUnits, dragId, target })
+    const position = fromGroup === null ? seriesPositionOf({ units: beforeUnits, dragId, target })
+      : anchorIndexOf({ remaining: remainingUnits, anchor: target })
     if (position === null) return { ok: false, reason: 'bad-target' }
     if (position === 'no-change') return { ok: false, reason: 'no-change' }
-    // 落点位置是「去掉被拖单元之后」的下标:算键时序列也得去掉它(分组里的成员去掉整个组),
-    // 否则从首部往后拖时中点会错到被拖单元原来占的那一格(需求 L42)
-    const unitsForKey = fromGroup === null
-      ? beforeUnits.filter((unit) => !(unit.kind === 'config' && unit.config.configId === dragId.configId))
-      : beforeUnits.filter((unit) => !(unit.kind === 'group' && unit.name === fromGroup))
-    const key = keyAtPosition({ position, units: unitsForKey })
+    const key = keyAtPosition({ position, units: remainingUnits })
     if (key === null) return { ok: false, reason: 'range-too-tight' }
     const orders = [{ configId: dragged.configId, order: key }]
     const moved = fromGroup === null ? [] : [{ configId: dragged.configId, group: null }]
@@ -173,11 +175,27 @@ function planWholeGroup({ configs, groups, beforeUnits, dragId, target }) {
   })
 }
 
-// 规则 1 / 规则 4:拖进组内;成员全部在分组键区间内等距重编号。
+const orderedMembers = unit => [...unit.members].sort((a, b) => a.order - b.order || a.configId.localeCompare(b.configId, 'zh-Hans-CN'))
+
+// 跨组优先只给新成员取键。首位不能越过前一单元；末位之后没有成员时保留一步间隔。
+function insertionOrder(units, unit, members, position) {
+  const index = units.indexOf(unit)
+  const previous = units[index - 1]?.key
+  const next = units[index + 1]?.key
+  if (!members.length) return unit.key ?? (next == null ? 0 : next - ORDER_STEP)
+  const at = Math.max(0, Math.min(position, members.length))
+  const lo = members[at - 1]?.order ?? previous
+  const hi = members[at]?.order ?? (next > lo ? next : null)
+  const key = lo == null ? hi - ORDER_STEP : hi == null ? lo + ORDER_STEP : midpointKey(lo, hi)
+  if (!isSafeInt(key) || (lo != null && key - lo < 2) || (hi != null && hi - key < 2)) return null
+  return key
+}
+
+// 规则 1 / 规则 4:组内重排或插入区间太挤时，按显示次序等距分配。
 function placeInsideGroup({ units, groupName, dragged, position }) {
   const unit = units.find((item) => item.kind === 'group' && item.name === groupName)
   if (unit === undefined) return null
-  const memberIds = unit.members.map((item) => item.configId)
+  const memberIds = orderedMembers(unit).map((item) => item.configId)
   const withoutDragged = memberIds.filter((id) => id !== dragged.configId)
   const at = Math.max(0, Math.min(withoutDragged.length, finite(position, withoutDragged.length)))
   const orderIds = [...withoutDragged.slice(0, at), dragged.configId, ...withoutDragged.slice(at)]
@@ -268,8 +286,6 @@ function anchorIndexOf({ remaining, anchor }) {
   return hasAfter ? found + 1 : found
 }
 
-function positionIn() { return null }
-
 // 单元 id:接受 {kind:'config',configId} / {kind:'group',name};序列单元自己也有 config/named 两种形态。
 const dropKeyOfId = (id) => {
   if (id === null || id === undefined) return null
@@ -283,11 +299,6 @@ const unitKey = (unit) => {
   if (unit.kind === 'config') return `config:${unit.config?.configId}`
   if (unit.kind === 'group') return `group:${unit.name}`
   return null
-}
-
-// 分组成员的落点下标由所在组代表;这里保留一个整数结果即可。
-function groupMemberPosition({ units, dragId, target }) {
-  return seriesPositionOf({ units, dragId, target })
 }
 
 // 落点处的新键:序列端部加减一个大步长(空序列 0);两相邻单元之间取整数中点(规则 2)。
@@ -344,12 +355,11 @@ function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRe
   // 先把落点的配置与分组补丁合并成写盘后的状态,再按不变量校验。
   let finalOrders = orders
   let finalGroups = groups
-  const applyMoved = (list) => applyConfigs(list, configs)
-  let afterConfigs = applyOrders(applyMoved(nextConfigs), orders)
+  let afterConfigs = nextConfigs
   let afterGroups = patchGroupRecords(groupRecords, groups)
   let after = buildUnits({ configs: afterConfigs, groups: afterGroups })
   let renumbered = false
-  if (unitsAreSpaced(after) === false) {
+  if (unitsAreSpaced(after.filter(unit => unit.key !== null)) === false) {
     const all = renumberAll(after)
     const allOrders = [...all.configOrder.entries()].map(([configId, order]) => ({ configId, order }))
     const allGroups = afterGroups
@@ -372,9 +382,4 @@ function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRe
     after,
     renumbered,
   }
-}
-
-// 把「被拖配置的 group 变更」应用上去;null 表示移出分组。
-function applyConfigs(configs, moved) {
-  return applyGroups(configs, moved)
 }

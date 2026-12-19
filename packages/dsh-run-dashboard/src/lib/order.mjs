@@ -150,3 +150,30 @@ export function keyAtSeriesEnd({ units, atStart }) {
   const next = atStart ? edge - ORDER_STEP : edge + ORDER_STEP
   return isSafeInt(next) ? next : null
 }
+
+// 面板回显和锁内写盘共用同一批变更。移光时用旧键，仍有成员时用新的最小键。
+export function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] }) {
+  const wanted = new Map(orders.map(item => [item.configId, item]))
+  const moved = new Set()
+  const nextConfigs = configs.map(item => {
+    const patch = wanted.get(item.configId)
+    if (!patch) return item
+    const next = { ...item, order: patch.order }
+    if (patch.group !== undefined && patch.group !== (item.group ?? null)) {
+      moved.add(item.group)
+      moved.add(patch.group)
+      if (patch.group === null) delete next.group
+      else next.group = patch.group
+    }
+    return next
+  })
+  const positions = new Map(groupOrders.map(item => [item.name, item.lastOrder]))
+  const nextGroups = groups.map(group => {
+    if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) }
+    if (!moved.has(group.name)) return group
+    const current = nextConfigs.filter(item => item.group === group.name)
+    const members = current.length ? current : configs.filter(item => item.group === group.name)
+    return { ...group, lastOrder: Math.min(...members.map(item => item.order)) }
+  })
+  return { configs: nextConfigs, groups: nextGroups }
+}

@@ -44,8 +44,10 @@ const makeDragRoutes = ({ configs = [], groups = [], runs = [], revision = 7 } =
       if (payload.expectedRevision !== undefined && payload.expectedRevision !== null && payload.expectedRevision !== db.revision) {
         return { ok: false, code: 'config/conflict', revision: db.revision }
       }
-      const wanted = new Map(payload.orders.map((item) => [item.configId, item.order]))
-      db.configs = db.configs.map((item) => (wanted.has(item.configId) ? { ...item, order: wanted.get(item.configId) } : item))
+      const wanted = new Map(payload.orders.map((item) => [item.configId, item]))
+      db.configs = db.configs.map((item) => ({ ...item, ...wanted.get(item.configId) }))
+      const positions = new Map((payload.groupOrders ?? []).map(item => [item.name, item.lastOrder]))
+      db.groups = db.groups.map(item => positions.has(item.name) ? { ...item, lastOrder: positions.get(item.name) } : item)
       db.revision += 1
       return { ok: true, revision: db.revision }
     }
@@ -73,37 +75,20 @@ const withRects = (plugin, rects, t) => {
   t.after(() => { proto.getBoundingClientRect = original })
 }
 
-// 行拖动手势:pointerdown 走 React 挂的处理函数,move/up 派发到元素所在文档的 window
+// 与真实指针事件一致，浏览器补发的 click 由各场景单独验证。
 const dragRow = async (plugin, node, { from, moves = [], to, target = null }) => {
   const React = loadReact()
-  const props = Object.keys(node).find((key) => key.startsWith('__reactProps$'))
-  const onPointerDown = props === undefined ? undefined : node[props]?.onPointerDown
-  assert.equal(typeof onPointerDown, 'function', '行必须挂了 pointerdown 处理')
+  const view = plugin.dom.window
+  const send = (element, type, clientY) => {
+    const event = new view.MouseEvent(type, { bubbles: true, clientX: 100, clientY, button: 0 })
+    Object.defineProperty(event, 'pointerId', { value: 1 })
+    element.dispatchEvent(event)
+  }
   await React.act(async () => {
-    onPointerDown({
-      currentTarget: node,
-      target: target ?? node,
-      clientX: 100,
-      clientY: from,
-      pointerId: 1,
-      preventDefault () {},
-      stopPropagation () {},
-    })
-    for (const y of moves) {
-      const move = new plugin.dom.window.Event('pointermove', { bubbles: true })
-      Object.defineProperty(move, 'clientX', { value: 100 })
-      Object.defineProperty(move, 'clientY', { value: y })
-      if (target !== null) Object.defineProperty(move, 'target', { value: target })
-      plugin.dom.window.dispatchEvent(move)
-    }
-    const up = new plugin.dom.window.Event('pointerup', { bubbles: true })
-    Object.defineProperty(up, 'clientX', { value: 100 })
-    Object.defineProperty(up, 'clientY', { value: to })
-    if (target !== null) Object.defineProperty(up, 'target', { value: target })
-    plugin.dom.window.dispatchEvent(up)
+    send(node, 'pointerdown', from)
+    for (const y of moves) send(target ?? view, 'pointermove', y)
+    send(target ?? view, 'pointerup', to)
   })
-  await plugin.refresh()
-  await plugin.refresh()
 }
 
 const rowOf = (plugin, configId) =>
@@ -148,7 +133,7 @@ test('组内拖动:c2 拖到 c1 之前,只发一次批量改序且键满足间�
   assert.equal(rowOf(plugin, 'c2').getAttribute('aria-selected'), 'false', '拖动后的补发 click 不选中')
 })
 
-test('跨组拖动:组外配置拖进分组,PATCH group 且 order 只写被拖配置与目标组成员', async (t) => {
+test('ACC-LIST-03 跨组拖动:一次写入被拖配置的分组与排序，不改其余成员', async (t) => {
   const { db, routes } = makeDragRoutes({
     configs: [
       config('a', 0),
@@ -171,21 +156,16 @@ test('跨组拖动:组外配置拖进分组,PATCH group 且 order 只写被拖�
     ['rd-list', { top: 0, bottom: 1000 }],
   ]), t)
   await dragRow(plugin, rowOf(plugin, 'y'), { from: 90, moves: [96, 55], to: 55 })
-  const groups = bodiesOf(plugin, '/configs/group', 'PATCH')
-  assert.equal(groups.length, 1, '恰好一次分组变更')
-  assert.equal(groups[0].configId, 'y')
-  assert.equal(groups[0].group, 'G', 'y 被拖进 G')
-  const entries = bodiesOf(plugin, '/configs/order', 'POST')[0].orders
-  const byId = new Map(entries.map((item) => [item.configId, item.order]))
-  assert.equal(byId.has('a'), false, '分组外单元一个都不写')
-  assert.deepEqual([...byId.keys()].sort(), ['b', 'x', 'y'], '被拖配置与目标组成员重编号')
-  assert.ok(byId.get('x') < byId.get('y') && byId.get('y') < byId.get('b'), 'y 落在 x 与 b 之间')
+  assert.equal(writes(plugin).length, 1, '不允许先落分组再写排序')
+  assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[0].orders, [{ configId: 'y', group: 'G', order: 1250 }])
+  assert.deepEqual(db.configs.map(item => item.order), [0, 1000, 1500, 1250])
+  assert.deepEqual([...plugin.document.querySelectorAll('.rd-list .rd-row')].map(node => node.dataset.configId), ['a', 'x', 'y', 'b'])
   assert.equal(db.configs.find((item) => item.configId === 'y').group, 'G', '落盘后 y 的分组')
   const units = buildUnits({ configs: db.configs, groups: db.groups })
   assert.equal(unitsAreSpaced(units), true, '落盘后的序列满足间隔不变量')
 })
 
-test('序列落点:相邻单元之间取整数中点、最前取首键减大步长、最后取末键加大步长,移出分组改 group 为 null', async (t) => {
+test('序列落点:按每次提交后的真实行序和修订连续拖到中间、最前、最后', async (t) => {
   const { db, routes } = makeDragRoutes({
     configs: [config('c1', 0), config('c2', 2000), config('c3', 4000)],
     groups: [],
@@ -194,23 +174,27 @@ test('序列落点:相邻单元之间取整数中点、最前取首键减大步�
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  withRects(plugin, new Map([
-    ['c1', { top: 0, bottom: 20 }],
-    ['c2', { top: 20, bottom: 40 }],
-    ['c3', { top: 40, bottom: 60 }],
-    ['rd-list', { top: 0, bottom: 1000 }],
-  ]), t)
+  const rects = new Map([['rd-list', { top: 0, bottom: 1000 }]])
+  withRects(plugin, rects, t)
+  const layout = () => [...plugin.document.querySelectorAll('.rd-list .rd-row')].map((node, i) => {
+    rects.set(node.dataset.configId, { top: i * 20, bottom: (i + 1) * 20 })
+    return node.dataset.configId
+  })
+  assert.deepEqual(layout(), ['c1', 'c2', 'c3'])
   // c1 拖到 c3 上半区:锚在 c3 之前;去掉 c1 自身后的序列是 [c2(2000), c3(4000)],位置 1 = c2 之后
   // → newKey = floor((2000+4000)/2) = 3000
   await dragRow(plugin, rowOf(plugin, 'c1'), { from: 10, moves: [16, 45], to: 45 })
   assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[0].orders, [{ configId: 'c1', order: 3000 }])
   assert.equal(bodiesOf(plugin, '/configs/group', 'PATCH').length, 0, '本来没有分组,不发 group 请求')
-  // 此时次序 [c2(2000), c1(3000), c3(4000)]；最前 = 2000 - 1000，整份写盘后的键随实际排序结果取值。
+  assert.deepEqual(layout(), ['c2', 'c1', 'c3'])
   await dragRow(plugin, rowOf(plugin, 'c3'), { from: 50, moves: [44, 5], to: 5 })
-  assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[1].orders, [{ configId: 'c3', order: -1000 }])
-  // 次序变为 [c3, c2(2000), c1(3000)]；把 c3 拖到最后，末键 c1(3000) + 1000。
-  await dragRow(plugin, rowOf(plugin, 'c3'), { from: 10, moves: [16, 300], to: 300 })
-  assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[2].orders, [{ configId: 'c3', order: 3000 }])
+  assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[1].orders, [{ configId: 'c3', order: 1000 }])
+  assert.deepEqual(layout(), ['c3', 'c2', 'c1'])
+  await dragRow(plugin, rowOf(plugin, 'c3'), { from: 10, moves: [16, 55], to: 55 })
+  const requests = bodiesOf(plugin, '/configs/order', 'POST')
+  assert.deepEqual(requests[2].orders, [{ configId: 'c3', order: 4000 }])
+  assert.deepEqual(requests.map(body => body.expectedRevision), [7, 8, 9])
+  assert.deepEqual(layout(), ['c2', 'c1', 'c3'])
   const units = buildUnits({ configs: db.configs, groups: db.groups })
   assert.equal(unitsAreSpaced(units), true)
   assert.deepEqual(units.map((unit) => unit.config.configId), ['c2', 'c1', 'c3'], '三次落盘后的次序:c2 最前,c1 中间,c3 最后')
@@ -239,7 +223,7 @@ test('组内插入:有记录的运行中配置行可拖,插到两行之间只写
 
 test('隐藏配置行:开关打开后可拖到序列最后', async (t) => {
   const { routes } = makeDragRoutes({
-    configs: [config('c1', 0), config('c-h', 1000, { hidden: true })],
+    configs: [config('c1', 0), config('c-h', -1000, { hidden: true })],
     groups: [],
   })
   const plugin = await loadPlugin({ sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B), routes })
@@ -248,11 +232,11 @@ test('隐藏配置行:开关打开后可拖到序列最后', async (t) => {
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   await plugin.click(plugin.document.querySelector('[data-role="show-hidden"]'))
   withRects(plugin, new Map([
-    ['c1', { top: 0, bottom: 20 }],
-    ['c-h', { top: 20, bottom: 40 }],
+    ['c-h', { top: 0, bottom: 20 }],
+    ['c1', { top: 20, bottom: 40 }],
     ['rd-list', { top: 0, bottom: 1000 }],
   ]), t)
-  await dragRow(plugin, rowOf(plugin, 'c-h'), { from: 30, moves: [36, 100], to: 100 })
+  await dragRow(plugin, rowOf(plugin, 'c-h'), { from: 10, moves: [16, 35], to: 35 })
   assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[0].orders, [{ configId: 'c-h', order: 1000 }], '去掉自己后末键 0(c1),最后 = 0 + 大步长(1000)')
 })
 
@@ -322,14 +306,18 @@ test('禁止落点:末单元之下的空白与其他工作区区域松手零写�
     ['rd-list', { top: 0, bottom: 60 }],
     ['other-header', { top: 60, bottom: 80 }],
   ]), t)
-  // 末单元 b 之下、列表底缘之外:禁止,被拖行带禁止态
+  // 列表内部末行以下仍是空白，不是末端落点。
+  await dragRow(plugin, rowOf(plugin, 'a'), { from: 10, moves: [16, 50], to: 50 })
+  assert.equal(writes(plugin).length, 0)
   await dragRow(plugin, rowOf(plugin, 'a'), { from: 10, moves: [16, 80], to: 80 })
   assert.equal(writes(plugin).length, 0, '空白处松手零写盘')
   assert.equal(plugin.document.querySelector('.rd-row--drop-before'), null, '无插入指示线')
   assert.equal(plugin.document.querySelector('.rd-row--drop-after'), null, '无插入指示线')
   // 其他工作区分组头上松手:禁止
-  await dragRow(plugin, rowOf(plugin, 'b'), { from: 30, moves: [36, 70], to: 70, target: otherHead })
+  await dragRow(plugin, rowOf(plugin, 'b'), { from: 30, moves: [36, 5], to: 5, target: otherHead })
   assert.equal(writes(plugin).length, 0, '其他工作区区域松手零写盘')
+  await dragRow(plugin, rowOf(plugin, 'b'), { from: 30, moves: [36, 5], to: 5 })
+  assert.deepEqual(bodiesOf(plugin, '/configs/order', 'POST')[0].orders, [{ configId: 'b', order: -1000 }], '无效落点不锁死下一次合法拖动')
 })
 
 test('拖动阈值:同行微移不进入拖动、不选中、零写盘', async (t) => {
@@ -368,7 +356,7 @@ test('ACC-WS-92 拖动阈值只按位移、跨过之后的停顿与回落不退�
     ['rd-list', { top: 0, bottom: 1000 }],
   ]), t)
   // 跨过阈值后回落(又回到起点附近,位移总量仍大于阈值):进入拖动后不再退回点击,松手按落点写盘
-  await dragRow(plugin, rowOf(plugin, 'c2'), { from: 30, moves: [36, 22], to: 22 })
+  await dragRow(plugin, rowOf(plugin, 'c2'), { from: 30, moves: [36, 30, 5], to: 5 })
   assert.equal(writes(plugin).length, 1, '跨过阈值后的回落手仍按拖动写盘')
   assert.equal(bodiesOf(plugin, '/configs/order', 'POST')[0].orders.length, 1, '一次改序')
   assert.equal(rowOf(plugin, 'c2').getAttribute('aria-selected'), 'false', '拖动不触选中')

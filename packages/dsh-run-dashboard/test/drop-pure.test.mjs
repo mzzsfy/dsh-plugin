@@ -87,8 +87,8 @@ test('跨组拖动单个配置:只改被拖配置的 group 和 order,其余成�
   const orders = new Map(plan.orders.map((item) => [item.configId, item.order]))
   assert.equal(orders.has('b'), false, '原组其余成员一个都不写')
   assert.equal(orders.has('x'), false, '分组外的单元一个都不写')
-  assert.equal(orders.has('c'), true)
-  assert.ok(orders.get('a') < orders.get('c'), 'a 落在 c 之前')
+  assert.deepEqual([...orders.keys()], ['a'], '目标组原成员也不重写')
+  assert.ok(orders.get('a') > 2000 && orders.get('a') < 3000, 'a 在原组剩余的 b 与目标组 c 之间')
   assert.equal(JSON.stringify(configs), beforeConfigs, '不改入参')
   const { nextConfigs, nextGroups, units } = applyPlan({ configs, groups, plan })
   assert.equal(unitsAreSpaced(units), true)
@@ -117,9 +117,9 @@ test('原组最后一个成员被移走:lastOrder 取移走前的分组键,分�
   assert.deepEqual(unitNames(units), ['config:x', 'group:G', 'group:H', 'config:y', 'config:a'])
 })
 
-test('拖进组内位置:该组全体成员在分组键区间内等距重编号,区间外单元不动', () => {
+test('组内重排:该组全体成员按显示顺序在分组键区间内等距重编号,区间外单元不动', () => {
   const groups = [group('G')]
-  const configs = [config('x', 0), config('a', 1000, 'G'), config('b', 8000, 'G'), config('y', 12000)]
+  const configs = [config('x', 0), config('b', 8000, 'G'), config('a', 1000, 'G'), config('y', 9000, 'G'), config('z', 12000)]
   const plan = dropPlanOf({
     configs,
     groups,
@@ -127,13 +127,14 @@ test('拖进组内位置:该组全体成员在分组键区间内等距重编号,
     target: { zone: 'group', group: 'G', position: 1 },
   })
   assert.equal(plan.ok, true)
-  assert.deepEqual(plan.configs, [{ configId: 'y', group: 'G' }])
+  assert.deepEqual(plan.configs, [])
   const orders = new Map(plan.orders.map((item) => [item.configId, item.order]))
   assert.equal(orders.has('x'), false, '分组外的 x 不写')
   for (const configId of ['a', 'y', 'b']) {
     assert.ok(orders.get(configId) > 0 && orders.get(configId) < 12000, `${configId} 新 order 在分组区间 (0,12000) 内`)
   }
   assert.ok(orders.get('a') < orders.get('y') && orders.get('y') < orders.get('b'))
+  assert.deepEqual([orders.get('a'), orders.get('y'), orders.get('b')], [3000, 6000, 9000])
   const { units } = applyPlan({ configs, groups, plan })
   assert.equal(unitsAreSpaced(units), true)
   assert.equal(units[0].key, 0)
@@ -296,9 +297,10 @@ test('可拖动行:无记录配置/有记录配置(含运行中)/隐藏配置可
 test('落在自己原位:返回 no-change', () => {
   const configs = [config('a', 1000, 'G'), config('b', 2000, 'G'), config('c', 3000)]
   const groups = [group('G')]
-  const sameSeries = dropPlanOf({ configs, groups, dragId: cid('b'), target: { zone: 'series', before: cid('c') } })
-  assert.equal(sameSeries.ok, false)
-  assert.equal(sameSeries.reason, 'no-change')
+  const movedOut = dropPlanOf({ configs, groups, dragId: cid('b'), target: { zone: 'series', before: cid('c') } })
+  assert.equal(movedOut.ok, true, '拖至原组和下一单元之间是移出分组')
+  assert.deepEqual(movedOut.configs, [{ configId: 'b', group: null }])
+  assert.deepEqual(movedOut.orders, [{ configId: 'b', order: 2000 }])
   const sameGroup = dropPlanOf({ configs, groups, dragId: cid('b'), target: { zone: 'group', group: 'G', position: 1 } })
   assert.equal(sameGroup.ok, false)
   assert.equal(sameGroup.reason, 'no-change')
