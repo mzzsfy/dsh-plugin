@@ -1,0 +1,305 @@
+// 执行通道:把一条命令送进目标环境。第 4 节的唯一出处。
+//
+// 五种目标最后都归结为「在某个承载里跑一条命令」:
+//   local       —— 宿主 subprocess 直接起进程
+//   wsl-bare    —— wsl.exe -d <distro> sh -lc <cmd>
+//   wslc        —— wslc run --rm --memory <m> <image> sh -lc <cmd>
+//   docker-local —— docker run --rm <image> sh -lc <cmd>(本机 docker)
+//   docker-remote —— ssh <host> docker run --rm <image> sh -lc <cmd>
+//
+// 各段怎么拼(管道、重定向、&&)交给目标内的外壳;args 按目标自己的引号规则转义后追加。
+// 标准输入一律接空,不分配伪终端。
+
+import { existsSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+
+import { TARGET_REQUIRED } from './settings.mjs'
+
+// 容器类目标默认内存上限:构建与服务够用,又不至于把持有机拖垮
+export const CONTAINER_MEMORY = '1g'
+// 容器类目标的工作目录在镜像内,统一落在挂载点上
+export const CONTAINER_WORK_ROOT = '/work'
+export const supportsWslHost = (platform = process.platform) => platform === 'win32'
+// 容器内日志根目录:r24 L665 固定;按工作区标识分子目录,挂载宿主侧的固定目录
+export const CONTAINER_LOG_ROOT = '/var/log/dsh-run'
+// 持有机上承接容器内日志的固定目录(挂载目录的选法,见需求第 13 节实现契约)
+export const CONTAINER_LOG_HOST_DIR = '/var/log/dsh-run'
+
+// `target/unavailable` 的三种 reason(第 12 节封闭清单)。
+// 承载参数缺项说明这条目标不是能用的目标,按占位目标处理:它不可运行,也不回落到别的目标
+export const TARGET_UNAVAILABLE_REASON = Object.freeze({
+  DELETED: 'target-deleted',
+  SDK: 'sdk-unavailable',
+  PLACEHOLDER: 'placeholder',
+})
+
+// 这个 targetId 是不是迁移或同步留下的占位目标。settings 在读入时会把可用条目过滤掉,
+// 外部进程写进来的条目带着这些前缀,就说明它不是用户建的目标
+export const PLACEHOLDER_ID_PREFIXES = Object.freeze(['placeholder-', '__placeholder__'])
+
+export const isPlaceholderTargetId = (targetId) =>
+  typeof targetId === 'string' && PLACEHOLDER_ID_PREFIXES.some((prefix) => targetId.startsWith(prefix))
+
+/**
+ * 目标是否可用于启动。返回 {ok:true, target, sdk?} 或 {ok:false, reason, target?}
+ *
+ * 一个配置的 targetId 必须指向一个具体目标,没有「不指目标就跑在本机」这条回落:
+ * 迁移产生的不可用占位目标、缺必填参数的残目标都按 placeholder 拒绝
+ */
+export function resolveTarget(settings, targetId, instanceId = null) {
+  if (targetId === null || targetId === undefined || targetId === '') {
+    // 没有选择目标:按不绑 SDK 的 local 跑。本地 shell 就是它的工具链,
+    // SDK 绑定只在用户显式选了一个 local 目标时才有意义
+    const target = { targetId: null, type: 'local', name: 'local', sdkId: null }
+    return instanceId ? resolveLocalSdk(settings, target, instanceId) : { ok: true, target }
+  }
+  if (isPlaceholderTargetId(targetId)) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER }
+  const target = (settings?.targets ?? []).find((item) => item.targetId === targetId)
+  if (target === undefined) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.DELETED }
+
+  // 每种类型都有必填参数:缺一个就不是能用的目标,不能带着空字段去拉起
+  const missing = TARGET_REQUIRED[target.type] ?? []
+  for (const key of missing) {
+    const value = target[key]
+    if (typeof value !== 'string' || value.trim() === '') {
+      return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER, target, field: key }
+    }
+  }
+
+  if (target.type !== 'local') return { ok: true, target }
+
+  // 显式本机目标不绑 SDK 是合法配置:用本机系统环境;绑定了不存在的 SDK 仍拒绝
+  return resolveLocalSdk(settings, target, instanceId || target.sdkId)
+}
+
+function resolveLocalSdk(settings, target, sdkId) {
+  if (sdkId === null || sdkId === undefined || sdkId === '') return { ok: true, target, sdk: null }
+  const sdk = (settings.sdks ?? []).find((item) => item.sdkId === sdkId)
+  if (sdk === undefined) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target }
+  if (typeof sdk.binDir !== 'string' || sdk.binDir.trim() === '') return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target, sdk }
+  // bin 目录不存在是「此刻不可用」:用户装好之后同一个条目自动可用
+  if (existsSync(sdk.binDir) === false) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target, sdk }
+  return { ok: true, target, sdk }
+}
+
+// 安装实例决定唯一环境；只有系统命令直接指定环境。
+export function resolveConfigTarget(settings, config, hostPlatform = process.platform) {
+  const instance = config.sdkId ? settings?.sdks?.find(item => item.sdkId === config.sdkId) : null
+  if (config.sdkId && (!instance || (config.sdkProfileId && instance.type !== config.sdkProfileId))) {
+    return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK }
+  }
+  const targetId = instance ? instance.targetId ?? null : config.targetId
+  const resolved = resolveTarget(settings, targetId, config.sdkId)
+  if (!supportsWslHost(hostPlatform) && ['wsl-bare', 'wslc'].includes(resolved.target?.type)) {
+    return { ok: false, reason: 'platform-unsupported', target: resolved.target }
+  }
+  if (!resolved.ok || !instance || resolved.target.type === 'local') return resolved
+  if (!validEnvironmentBin(instance.binDir)) {
+    return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target: resolved.target }
+  }
+  return { ...resolved, sdk: instance }
+}
+
+export const validEnvironmentBin = path => typeof path === 'string' && path.startsWith('/') && !/[\0\r\n:]/.test(path)
+
+// 单参数转义:POSIX 用单引号包,内部的单引号折成 '\''
+export const posixQuote = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`
+
+export const cmdQuote = (value) => {
+  const text = String(value).replace(/%/g, '%%')
+  if (text === '') return '""'
+  const escaped = text.replaceAll('"', '""')
+  if (/[\s"&|<>^()%!,;=]/.test(text) === false) return escaped
+  return `"${escaped}"`
+}
+
+/**
+ * 把命令行与参数拼成一条 cmd 命令行。
+ * args 是按参数拼的,整体包起来,里面的外壳特殊字符不会被展开。
+ */
+export function composeWindowsCommand(command, args) {
+  const list = Array.isArray(args) ? args : []
+  if (list.length === 0) return command
+  return `${command} ${list.map(cmdQuote).join(' ')}`
+}
+
+/**
+ * Windows 本地目标的启动方式:把命令行写进一个临时 .cmd 文件,再让 cmd 执行这个文件。
+ *
+ * 为什么不用 `cmd /c <整条命令行>`:宿主 spawn 不支持 windowsVerbatimArguments,
+ * Node 会把参数里的双引号重写成 \" ,而 cmd 不认反斜杠转义——实测
+ * `node -e "process.exit(7)"` 的退出码恒为 0,而 failed-exit / failed-build 全靠退出码判定。
+ * 走文件时 cmd 只收到一个不含引号与特殊字符的路径,重写与否都不影响,
+ * 管道、重定向、&& 与引号规则全部保留,退出码如实是最后一条命令的。
+ */
+export function windowsScriptOf(composed) {
+  // 关掉回显,别的什么都不加:命令行原样执行
+  return `@echo off\r\n${composed}\r\n`
+}
+
+/**
+ * 把命令行与参数拼成一条完整命令。
+ * command 是完整命令行,args 是参数(整体包起来,不展开)。
+ */
+export function composeCommand({ command, args, platform }) {
+  if (platform === 'windows') return composeWindowsCommand(command, args)
+  const list = Array.isArray(args) ? args : []
+  const quoted = list.map(posixQuote).join(' ')
+  return quoted === '' ? command : `${command} ${quoted}`
+}
+
+
+/**
+ * 环境变量叠加:宿主环境 → SDK env + bin 到 PATH 最前 → 配置覆盖。
+ * 「同名」在 Windows 本地按不区分大小写比,POSIX 按字节比。
+ */
+export function mergeEnv({ base, sdk, overrides, platform }) {
+  const caseInsensitive = platform === 'windows'
+  const out = { ...base }
+  const setKey = (source, key, value) => {
+    if (caseInsensitive) {
+      // 覆盖时把旧拼写从环境里删掉,只留这次的拼写
+      for (const existing of Object.keys(out)) {
+        if (existing !== key && existing.toLowerCase() === key.toLowerCase()) delete out[existing]
+      }
+    }
+    source[key] = value
+  }
+  // SDK 层
+  if (sdk !== undefined && sdk !== null) {
+    for (const [key, value] of Object.entries(sdk.env ?? {})) setKey(out, key, value)
+  }
+  // 配置覆盖层
+  for (const [key, value] of Object.entries(overrides ?? {})) setKey(out, key, String(value))
+  // 最后一步:绑定的 SDK bin 目录前置到最终 PATH 最前面,不会被上面两层覆盖掉
+  if (sdk !== undefined && sdk !== null && typeof sdk.binDir === 'string' && sdk.binDir !== '') {
+    const pathKey = caseInsensitive
+      ? (Object.keys(out).find((key) => key.toLowerCase() === 'path') ?? 'PATH')
+      : 'PATH'
+    const current = out[pathKey] ?? ''
+    out[pathKey] = current === '' ? sdk.binDir : `${sdk.binDir}${platform === 'windows' ? ';' : ':'}${current}`
+  }
+  return out
+}
+
+/**
+ * 组装一次拉起所需的调用描述。
+ * @returns {kind:'direct', argv, env, cwd} 或 {kind:'carrier', argv, env, cwd}
+ *
+ * `instance` 是这次启动的承载实例标识,每次启动唯一生成(见 targets 里的 newCarrierInstance)。
+ * 容器类目标的一次启动事务——build、beforeRun、主命令——共用这一个标识,
+ * 所以它们在同一个承载实例里执行,杀树只杀那一棵,不销毁承载。
+ */
+export function buildInvocation({ target, sdk, composed, cwd, envOverrides, platform, hostEnv, instance, runId }) {
+  if (target.type === 'local') {
+    const env = mergeEnv({ base: hostEnv, sdk, overrides: envOverrides, platform })
+    if (platform === 'windows') {
+      // 命令行交给 cmd 解释,管道、重定向、&& 都能用。
+      // 传参经临时脚本,理由见 windowsScriptOf。
+      return { kind: 'windows-script', composed, env, cwd }
+    }
+    return { kind: 'direct', argv: ['sh', '-lc', composed], env, cwd }
+  }
+  // 承载类:宿主侧仍要带宿主环境,否则连 wslc / docker / ssh 本身都找不到
+  const hostEnvForCarrier = { ...hostEnv }
+  const inner = sdk?.binDir ? `export PATH=${posixQuote(sdk.binDir)}:"$PATH"; ${composed}` : composed
+  const hostCwd = typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+  // 配置声明的环境变量不展开进命令行,作为承载的环境变量传进去(宿主环境不整体透传)
+  const carrierEnv = mergeEnv({ base: hostEnvForCarrier, sdk: null, overrides: envOverrides, platform })
+  const carrier = typeof instance === 'string' && instance !== '' ? instance : runId
+  if (target.type === 'wsl-bare') {
+    const argv = ['wsl.exe', '-d', target.distro, '--cd', target.cwd]
+    if (typeof target.user === 'string' && target.user !== '') argv.push('-u', target.user)
+    argv.push('sh', '-lc', inner)
+    return { kind: 'carrier', argv, env: hostEnvForCarrier, cwd: hostCwd }
+  }
+  const carried = [...containerEnvArgs(envOverrides), ...dockerVolumeArgs(target, cwd), ...logMountArgs(target), ...dockerExtraArgs(target)]
+  if (target.type === 'wslc') {
+    const argv = ['wslc', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', target.cwd, target.image, 'sh', '-lc', inner]
+    return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
+  }
+  if (target.type === 'docker-local') {
+    const argv = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', target.cwd, target.image, 'sh', '-lc', inner]
+    return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
+  }
+  // docker-remote:命令经 SSH 送到持有机,由那边的 docker 执行
+  const remote = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', target.cwd, target.image, 'sh', '-lc', inner]
+  const argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target.sshHost, remote.map(posixQuote).join(' ')]
+  return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
+}
+
+// 一次启动事务的承载实例标识:每次启动唯一生成,不复用。
+// 上一轮运行遗留的承载残留不会与新一轮的承载重名,也不会抢占它
+export const newCarrierInstance = () => randomUUID().replace(/-/g, '')
+
+const carriedOf = (instance) => (typeof instance === 'string' ? instance : '')
+
+// 配置声明的环境变量传给承载:docker 走 -e 键(值由宿主环境带过去),
+// 这样值里带空格、引号也不会被外壳重新解释
+function containerEnvArgs(envOverrides) {
+  const out = []
+  for (const key of Object.keys(envOverrides ?? {})) {
+    if (key === '') continue
+    out.push('-e', key)
+  }
+  return out
+}
+
+// 容器类目标日志目录的挂载参数:把持有机上的固定目录绑进容器的日志根目录。
+// 容器内按 /var/log/dsh-run/<工作区标识>/ 写的文件落在持有机该目录下,容器重建后路径仍有效
+function logMountArgs(target) {
+  if (isContainerTargetType(target.type) === false) return []
+  return ['-v', `${CONTAINER_LOG_HOST_DIR}:${CONTAINER_LOG_ROOT}`]
+}
+
+function dockerVolumeArgs(target, cwd) {
+  const out = []
+  // 工作区挂进容器:本机路径对 docker.exe 可见
+  if (target.type !== 'docker-remote' && typeof cwd === 'string' && cwd !== '') out.push('-v', `${cwd}:${target.cwd}`)
+  for (const volume of target.volumes ?? []) out.push('-v', volume)
+  return out
+}
+
+// 容器命名:停止时靠这个名字找回承载并销毁。
+// 名字取承载实例标识,不取 runId——承载实例标识每次启动唯一生成,所以同一个 runId
+// 第二次启动的承载与第一次不同名,上一轮没清掉的残留不会被新一轮抢占
+export const CONTAINER_NAME_PREFIX = 'dsh-rd-'
+
+export const containerNameOf = (instance) => `${CONTAINER_NAME_PREFIX}${String(instance).replace(/[^a-zA-Z0-9]/g, '').slice(0, 40)}`
+
+/**
+ * 停止容器类目标:不能只杀本地的客户端进程,那只是断了连接,容器还在目标里跑。
+ * 按名字销毁承载,再确认它真的没了。
+ */
+export function stopCarrierArgv({ target, instance }) {
+  if (typeof instance !== 'string' || instance === '') return null
+  const name = containerNameOf(instance)
+  if (target.type === 'docker-remote') {
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target.sshHost, `docker rm -f ${posixQuote(name)}`]
+  }
+  if (target.type === 'docker-local') return ['docker', 'rm', '-f', name]
+  if (target.type === 'wslc') return ['wslc', 'rm', '-f', name]
+  return null
+}
+
+// 承载是否真的消失了:docker / wslc 的 inspect 查不到这个名字就是清掉了。
+// 容器类目标才需要问;其余目标没有可查的承载
+export function carrierInspectArgv({ target, instance }) {
+  if (typeof instance !== 'string' || instance === '') return null
+  const name = containerNameOf(instance)
+  if (target.type === 'docker-remote') {
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target.sshHost, `docker inspect ${posixQuote(name)}`]
+  }
+  if (target.type === 'docker-local') return ['docker', 'inspect', name]
+  if (target.type === 'wslc') return ['wslc', 'inspect', name]
+  return null
+}
+
+export const isContainerTargetType = (type) => type === 'wslc' || type === 'docker-local' || type === 'docker-remote'
+
+// volumes 与 ports 的 docker 参数。远程目标的卷由目标自己声明,不挂宿主工作区
+function dockerExtraArgs(target) {
+  const out = []
+  for (const port of target.ports ?? []) out.push('-p', port)
+  return out
+}

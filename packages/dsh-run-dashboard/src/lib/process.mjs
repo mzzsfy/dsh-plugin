@@ -1,0 +1,526 @@
+// 进程生命周期:拉起、输出捕获、停止阶梯。第 5 节与第 6 节的唯一出处。
+//
+// 执行通道是宿主 ctx.subprocess(dsh-subprocess 的 SubprocessRuntime):
+//   spawn(spec) 同步返回 SubprocessHandle,{ stdin, stdout, stderr, done, terminate, waitForExit }
+//   spec 要完整给:argv / cwd / stdio / graceMs(该 seam 不套默认值)
+// 终止只有 terminate() 一个动词,分层由调用方自己做(见下面的阶梯)。
+
+import { createLogWriter } from './log-writer.mjs'
+import { forwardOutput, rangeCleared } from './process-output.mjs'
+import { decodeBytes } from './log-reader.mjs'
+import { windowsScriptOf } from './targets.mjs'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+// runId → Windows 本地目标留下的临时脚本路径
+const scriptFiles = new Map()
+
+// 宿主给终止程序的宽限时长:超过它,provider 自己会升级
+export const PROVIDER_GRACE_MS = 5_000
+
+// 停止阶梯的默认时长:每种目标类型一个固定值。本地进程与容器的合理等待差一个量级。
+export const STOP_TIMINGS = Object.freeze({
+  local: { gracefulMs: 5_000, forceMs: 5_000 },
+  'wsl-bare': { gracefulMs: 5_000, forceMs: 5_000 },
+  wslc: { gracefulMs: 10_000, forceMs: 15_000 },
+  'docker-local': { gracefulMs: 10_000, forceMs: 15_000 },
+  'docker-remote': { gracefulMs: 10_000, forceMs: 15_000 },
+})
+
+export const timingsFor = (targetType) => STOP_TIMINGS[targetType] ?? STOP_TIMINGS.local
+
+/**
+ * 进程管理器。持有 runId → 运行实例的映射,负责拉起与停止。
+ * 所有对外的动作都返回结构化结果,不抛出。
+ */
+export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onWriterState, onFileReplaced }) {
+  /** @type {Map<string, object>} */
+  const handles = new Map()
+
+  // 时间可以是按目标分组的单源表，也可以直接给当前目标的时长。
+  const validTiming = (value) => {
+    const timing = value?.local ?? value
+    if (Number.isFinite(timing?.gracefulMs) && timing.gracefulMs > 0
+      && Number.isFinite(timing?.forceMs) && timing.forceMs > 0) return timing
+    return STOP_TIMINGS.local
+  }
+
+  const handleOf = (runId) => handles.get(runId) ?? null
+
+  // Windows 本地目标的命令行落成一个临时 .cmd,再让 cmd 执行这个文件。
+  // 准备阶段与主进程共用同一套物化逻辑,脚本按事务归并,事务结束统一删。
+  async function materializeInvocation(runId, invocation, slot = 'main') {
+    if (invocation.kind !== 'windows-script') return invocation
+    const dir = join(tmpdir(), 'dsh-rd-steps')
+    await mkdir(dir, { recursive: true })
+    const safeId = String(runId).replace(/[^a-zA-Z0-9]/g, '')
+    const file = join(dir, `${safeId}-${slot}-${process.pid}-${Date.now()}.cmd`)
+    await writeFile(file, windowsScriptOf(invocation.composed), 'utf8')
+    const list = scriptFiles.get(runId) ?? []
+    list.push(file)
+    scriptFiles.set(runId, list)
+    return {
+      kind: 'direct',
+      // /d 屏蔽注册表里的 AutoRun,避免每次启动先跑用户的自定义脚本
+      argv: ['cmd', '/d', '/s', '/c', file],
+      env: invocation.env,
+      cwd: invocation.cwd,
+    }
+  }
+
+  // 事务结束删掉它留下的临时脚本。
+  // Windows 上刚被执行的 .cmd 句柄释放有延迟,删不掉就重试几次,不留垃圾。
+  async function dropScriptFile(runId) {
+    const files = scriptFiles.get(runId)
+    if (files === undefined) return
+    scriptFiles.delete(runId)
+    await Promise.all(files.map((file) => rm(file, { force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {})))
+  }
+
+  // 准备阶段专用的 writer:把 build/beforeRun 的输出写进日志文件。
+  // 主进程拉起时接管同一个 writer,不能另开一个——两个 writer 各记各的写入位置会互相覆盖。
+  const prepareWriters = new Map()
+
+  function makeWriter(runId, file) {
+    return createLogWriter({
+      file,
+      // 失败那一路把「这次失败期间丢了多少」也带上,但恢复帧的认法是恢复那一路,
+      // 调用方只认 recovered 为真的那一次
+      onFailure: (info, state) => onWriterState?.(runId, { failed: true, recovered: false, ...info, ...state }),
+      // 恢复信息原样传上去:空洞三键只在恢复帧上出现,丢掉它们面板就收不到缺口提示
+      onRecovery: (hole, state) => onWriterState?.(runId, { failed: false, recovered: true, ...state, ...hole }),
+      // 写端先发现文件被换掉:读取侧要按新文件重建,不能继续写进没人读的旧 inode
+      onReplace: (info) => onFileReplaced?.(runId, info),
+    })
+  }
+
+  async function openPrepareWriter({ runId, logFile }) {
+    let writer = prepareWriters.get(runId)
+    if (writer !== undefined) return writer
+    if (handles.has(runId)) return handles.get(runId).writer
+    writer = makeWriter(runId, logFile)
+    await writer.openAtEnd()
+    prepareWriters.set(runId, writer)
+    return writer
+  }
+
+  // 落盘成功之后把同一段原始字节交给帧通道。落盘与分发必须共用同一次写入结果:
+  // 各记各的写入位置时,准备阶段的字节进了文件却没进当前代帧(共享窗口的 writtenPos 仍是 0)
+  function dispatchWritten(runId, bytes, result, writer) {
+    if (result.ok === false) return
+    // 旧代写端:文件被换掉之后旧句柄写进的是没人读的旧 inode,这段字节不属于当前代,
+    // 推进当前窗口会把新代的写入位置顶到前面去
+    if (writer?.stale?.() === true) return
+    onOutput?.(runId, { byteStart: result.byteStart, byteEnd: result.byteEnd, buffer: bytes, text: decodeBytes(bytes) })
+  }
+
+  // 准备阶段的输出追加进日志。没有 writer 时先开一个。
+  async function appendOutput(runId, chunk) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+    const handle = handleOf(runId)
+    const writer = handle !== null ? handle.writer : prepareWriters.get(runId)
+    if (writer === undefined) return
+    dispatchWritten(runId, bytes, await writer.write(bytes), writer)
+  }
+
+  // 准备阶段结束、又不拉起主进程(准备失败)时把 writer 关掉,别留着句柄
+  async function closePrepareWriter(runId) {
+    const writer = prepareWriters.get(runId)
+    if (writer === undefined) return
+    prepareWriters.delete(runId)
+    await writer.freeze()
+    await writer.close()
+  }
+
+    // 主命令拿不到时必须把准备段那个 writer 一起收掉,否则它的句柄一直开着、写入位置也悬空。
+    // 写入位置已经由主命令接管时什么都不做。
+    function discardPrepareWriter(runId) {
+      const writer = prepareWriters.get(runId)
+      if (writer === undefined) return null
+      prepareWriters.delete(runId)
+      void Promise.resolve(writer.freeze()).then(() => writer.close())
+      return writer
+    }
+
+  // 事务失败/取消:把这一段事务留下的 writer 放完、关掉,之后的输出不再进这一代
+  async function releaseWriter(runId) {
+    const writer = handles.get(runId)?.writer ?? prepareWriters.get(runId) ?? null
+    if (writer === null) return false
+    prepareWriters.delete(runId)
+    await writer.freeze()
+    await writer.close()
+    return true
+  }
+
+  // 拉一个进程。返回 { ok, pid } 或 { ok:false, reason }
+  // invocation 由 targets.mjs 组装:{kind, argv, env, cwd},五种目标同一条路径
+  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart }) {
+    if (handles.has(runId)) return { ok: false, reason: 'already-running' }
+    const file = logFile
+    // 准备阶段已经开过 writer 就接管它,保证整轮输出写进同一个位置
+    let writer = prepareWriters.get(runId)
+    if (writer !== undefined) {
+      prepareWriters.delete(runId)
+    } else {
+      writer = makeWriter(runId, file)
+      await writer.openAtEnd()
+    }
+
+    // Windows 本地目标:命令行落成临时脚本再交给 cmd,理由见 targets.mjs
+    const resolved = await materializeInvocation(runId, invocation)
+    let child
+    // 直接进程才预检可执行文件:承载类的命令由目标内的外壳解释,
+    // 找不到命令时外壳自己会往 stderr 写一行,那一行照常进日志
+    if (resolved.kind === 'direct' && typeof resolveExecutable === 'function') {
+      try {
+        await resolveExecutable(resolved.argv[0])
+      } catch (error) {
+        await writer.close()
+        discardPrepareWriter(runId)
+        return { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
+      }
+    }
+    if (canStart && !canStart()) {
+      await writer.close()
+      await dropScriptFile(runId)
+      return { ok: false, reason: 'cancelled' }
+    }
+    try {
+      child = spawnProcess({
+        argv: resolved.argv,
+        cwd: resolved.cwd,
+        stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+        graceMs: PROVIDER_GRACE_MS,
+        env: resolved.env,
+      })
+    } catch (error) {
+      await writer.close()
+      discardPrepareWriter(runId)
+      return { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
+    }
+
+    const handle = {
+      runId,
+      child,
+      writer,
+      pid: typeof child?.pid === 'number' ? child.pid : null,
+      // 这次启动的承载实例标识与目标:停止、探测、清理都靠它找回承载
+      instance: carrierInstance ?? null,
+      target: target ?? null,
+      stopRequested: false,
+      forceStage: 0,
+      // 强制停止在途:同一时刻只允许一条,后来的调用并进这一条
+      stopping: null,
+      // 强制停止信号有没有发出去过:超时自动升级与 stop 调用几乎同时到达时的仲裁看它
+      forceSent: false,
+      graceTimer: null,
+      observation: new AbortController(),
+      exited: false,
+      exitCode: null,
+      targetType,
+      stopCarrier,
+      exitWaiters: new Set(),
+      probeWaiters: new Set(),
+      probeResult: null,
+    }
+    handles.set(runId, handle)
+
+    const output = forwardOutput(child, (chunk) => appendOutput(runId, chunk))
+    handle.detach = output.detach
+
+    // 进程退出要等两条输出管道都 EOF 才算完:exit 事件先到,数据可能还在管道里。
+    // 直接 detach 会销毁管道,把最后的输出丢掉(短命进程最明显)。
+    // 退出判据:命令退出、管道读到 EOF、且宿主的管理范围清空。
+    // 只看命令退出是不够的——命令是 cmd 时,它拉起的子进程还活着、还握着管道,
+    // 管道永远等不到 EOF,记录就会停在「停止处理中」。
+    let drained = false
+    let exitedFacts = null
+    let rangeIsEmpty = false
+    const settleIfReady = () => {
+      if (!drained || exitedFacts === null || rangeIsEmpty === false) return
+      finish(exitedFacts.code, exitedFacts.signal)
+    }
+    void output.done.then(() => {
+      drained = true
+      settleIfReady()
+    })
+
+    const finish = (code, signal) => {
+      if (handle.exited) return
+      handle.exited = true
+      handle.exitCode = code
+      notifyProbes(handle, { state: 'exited', code })
+      clearTimeout(handle.graceTimer)
+      handle.graceTimer = null
+      handles.delete(runId)
+      void dropScriptFile(runId)
+      // 先把排队中的写入放完、关好文件,再通知调用方:
+      // 收到通知的一方会立刻去读日志,晚一步就看不到尾巴
+      void Promise.resolve(writer.freeze())
+        .then(() => writer.close())
+        .finally(async () => {
+          output.detach()
+          // 先让调用方把终态落好,再唤醒等退出的人:
+          // 他们醒来时会去读记录,读到的必须是落好的结果
+          try {
+            // 退出码拿不到时原样传 null:拿不到退出码不能当成正常退出(r24 L383)
+            await onExit?.(runId, { code: code ?? null, signal: signal ?? null, handle })
+          } finally {
+            for (const waiter of [...handle.exitWaiters]) waiter({ ok: true })
+            handle.exitWaiters.clear()
+          }
+        })
+    }
+
+    // 退出事实先记下来,等管道读干净再收尾
+    const onExited = (code, signal) => {
+      exitedFacts = { code, signal }
+      settleIfReady()
+    }
+
+    // done 是宿主给的命令退出事实;spawn 本身失败时它会 reject
+    if (child?.done !== undefined && typeof child.done.then === 'function') {
+      child.done.then(
+        (outcome) => onExited(outcome?.exitCode ?? null, outcome?.signal ?? null),
+        (error) => onExited(null, String(error?.code ?? 'spawn-failed')),
+      )
+    } else {
+      // 退化到 Node ChildProcess 形状(测试替身与老宿主)
+      if (typeof child?.on === 'function') {
+        child.on('exit', (code, signal) => onExited(code, signal))
+        child.on('error', (error) => onExited(null, String(error?.code ?? 'error')))
+      }
+    }
+    // 限时的是每个调用方的等待，不是进程树的寿命。失联也保留句柄供停止使用。
+    void rangeCleared(child, handle.observation.signal).then((empty) => {
+      if (handle.exited) return
+      if (!empty) return notifyProbes(handle, { state: 'unknown', code: null, reason: 'probe-error' })
+      rangeIsEmpty = true
+      settleIfReady()
+    })
+    return { ok: true, pid: handle.pid }
+  }
+
+  // 终止与观察必须指向宿主创建的同一范围。PID 可能已复用，不能用历史快照补杀。
+  function terminateChild(child, force) {
+    if (typeof child?.terminate === 'function') {
+      child.terminate()
+      return
+    }
+    if (typeof child?.kill === 'function') {
+      child.kill(force === true ? 'SIGKILL' : 'SIGTERM')
+      return
+    }
+    throw new Error('子进程不支持终止')
+  }
+
+  // 优雅停止:发起终止,超时自动升级为强制停止
+  async function stopGracefully(runId) {
+    const handle = handleOf(runId)
+    if (handle === null) return { ok: false, reason: 'not-running' }
+    // 强制停止已经在执行:优雅停止没有意义,调用方按「强制停止已经在执行中」处理
+    if (handle.stopping !== null) return { ok: false, reason: 'already-stopping' }
+    if (handle.stopRequested) return { ok: false, reason: 'already-stopping' }
+    handle.stopRequested = true
+    handle.forceStage = 0
+    const timing = validTiming(timings(handle.targetType))
+    try {
+      // 容器类目标先按名字销毁承载:只杀本地客户端断的只是连接,容器还在目标里跑
+      if (handle.stopCarrier !== undefined) {
+        await handle.stopCarrier()
+      }
+      terminateChild(handle.child)
+    } catch (error) {
+      return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
+    }
+    // 超时自动升级为强制停止。这一条不取消重启意图,重启事务继续等旧实例退出
+    // 截止时刻同时记在句柄上:调用方要在阻塞到期那一刻判断升级有没有发生
+    handle.gracefulDeadline = Date.now() + timing.gracefulMs
+    handle.graceTimer = setTimeout(() => {
+      handle.gracefulDeadline = null
+      void forceStop(runId)
+    }, timing.gracefulMs)
+    handle.graceTimer.unref?.()
+    return { ok: true }
+  }
+
+  // 强制停止。返回 { ok:true }(确认退出)/ { ok:false, reason:'force-timeout' } /
+  // { ok:false, reason:'not-running' }(不在管理里)/ { ok:false, reason:'signal-failed' }。
+  // 已经在执行的那一条强制停止在途时,后来的调用并进它,不另发信号、不另开探测
+  async function forceStop(runId) {
+    const handle = handleOf(runId)
+    if (handle === null) return { ok: false, reason: 'not-running' }
+    if (handle.stopping !== null) return handle.stopping
+    const inFlight = runForceStop(runId, handle)
+    handle.stopping = inFlight
+    try {
+      return await inFlight
+    } finally {
+      handle.stopping = null
+    }
+  }
+
+  async function runForceStop(runId, handle) {
+    handle.forceStage += 1
+    clearTimeout(handle.graceTimer)
+    handle.graceTimer = null
+    try {
+      handle.forceSent = true
+      if (handle.stopCarrier !== undefined) {
+        await handle.stopCarrier()
+      }
+      terminateChild(handle.child, true)
+    } catch (error) {
+      return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
+    }
+    if (handle.exited || !handles.has(runId)) return { ok: true }
+    const timing = validTiming(timings(handle.targetType))
+    return new Promise((resolve) => {
+      let settled = false
+      const settle = (result) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        handle.exitWaiters.delete(settle)
+        resolve(result)
+      }
+      const timer = setTimeout(() => settle({ ok: false, reason: 'force-timeout' }), timing.forceMs)
+      timer.unref?.()
+      // 多个调用可能同时等同一个进程退出:用集合,别让后来的覆盖掉先来的
+      handle.exitWaiters.add(settle)
+      if (handle.exited || !handles.has(runId)) settle({ ok: true })
+    })
+  }
+
+  // 只在启动时观察宿主一次。轮询方只订阅可撤销的本地通知，超时就摘掉。
+  function notifyProbes(handle, result) {
+    handle.probeResult = result
+    for (const wake of handle.probeWaiters) wake(result)
+    handle.probeWaiters.clear()
+  }
+
+  // 进程有没有退出、退出码是什么。宿主会话边界里的「探测」与 60 秒到期时的三分都用它:
+  //   'running' 管理里还有这个进程,而且宿主报告它还在
+  //   'exited'  本宿主观察到这一代的进程已退出
+  //   'unknown' 问不出结论(等待超时、宿主报错)
+  async function probeExit(runId, timeoutMs) {
+    const handle = handleOf(runId)
+    if (handle === null) {
+      // 本代退出后先移除句柄再推进终态。新宿主没有实例，不能凭句柄缺失作同样推断。
+      if (hasInstance?.(runId)) return { state: 'exited', code: null }
+      return { state: 'unknown', code: null, reason: '宿主已重启，无法确认旧进程是否退出' }
+    }
+    if (handle.exited) return { state: 'exited', code: handle.exitCode }
+    if (handle.probeResult !== null) return handle.probeResult
+    if (typeof handle.child?.waitForExit !== 'function' && typeof handle.child?.done?.then !== 'function') {
+      return { state: 'running', code: null }
+    }
+    const timeout = { state: 'unknown', code: null, reason: 'probe-timeout' }
+    if (timeoutMs <= 0) return timeout
+    return new Promise((resolve) => {
+      const wake = (result) => {
+        clearTimeout(timer)
+        handle.probeWaiters.delete(wake)
+        resolve(result)
+      }
+      const timer = setTimeout(() => wake(timeout), timeoutMs)
+      timer.unref?.()
+      handle.probeWaiters.add(wake)
+    })
+  }
+
+  // 承载清掉了没有:容器类目标按名字 inspect,查不到就是清掉了。
+  // 没有承载可查的目标(wsl-bare 与 local)恒为 clean;问不出结论时按「没清理完」处理,
+  // 宁可多留一条 cleanup 记录,也不把一个可能还在跑的容器说成已清理
+  async function carrierState({ target, instance }) {
+    return carrierProbe({ target, instance })
+  }
+
+  // 放弃确认:解除对进程的监听,停止收集输出,不改记录
+  function abandon(runId) {
+    const handle = handleOf(runId)
+    if (handle === null) return { ok: true }
+    clearTimeout(handle.graceTimer)
+    handle.observation.abort()
+    handle.exited = true
+    notifyProbes(handle, { state: 'exited', code: handle.exitCode })
+    // 不再收输出:先销毁管道,再把已经进队列的写入放完
+    handle.detach?.()
+    void Promise.resolve(handle.writer.freeze()).then(() => handle.writer.close())
+    handles.delete(runId)
+    void dropScriptFile(runId)
+    // 放弃确认也要叫醒等退出的人,否则他们的 Promise 永远挂着
+    for (const waiter of [...handle.exitWaiters]) waiter({ ok: true })
+    handle.exitWaiters.clear()
+    return { ok: true }
+  }
+
+  // 卸载时全部回收。顺序:先终止,等子进程真的退出,兜底再 detach 一次。
+  async function stopAll() {
+    const ids = [...handles.keys()]
+    const waits = []
+    for (const runId of ids) {
+      const handle = handleOf(runId)
+      if (handle === null) continue
+      clearTimeout(handle.graceTimer)
+      if (handle.stopping === null) {
+        if (handle.stopCarrier) waits.push(Promise.resolve(handle.stopCarrier()).catch(() => {}))
+        try {
+          terminateChild(handle.child, true)
+        } catch {
+          // 仍按未确认处理，不能阻断其他命令的回收。
+        }
+      }
+      if (handle.probeResult?.state === 'unknown') continue
+      const waiter = new Promise((resolve) => {
+        const settle = () => {
+          clearTimeout(timer)
+          handle.exitWaiters.delete(settle)
+          resolve()
+        }
+        const timer = setTimeout(settle, PROVIDER_GRACE_MS)
+        handle.exitWaiters.add(settle)
+      })
+      waits.push(waiter)
+    }
+    await Promise.all(waits)
+    for (const runId of [...handles.keys()]) {
+      const handle = handles.get(runId)
+      if (!handle) continue
+      handle.observation.abort()
+      handle.exited = true
+      notifyProbes(handle, { state: 'unknown', code: null, reason: 'probe-timeout' })
+      handle.detach?.()
+      await handle.writer.freeze()
+      await handle.writer.close()
+      for (const waiter of handle.exitWaiters) waiter({ ok: false, reason: 'force-timeout' })
+      handle.exitWaiters.clear()
+      handles.delete(runId)
+      await dropScriptFile(runId)
+    }
+  }
+
+  return {
+    start,
+    materializeInvocation,
+    openPrepareWriter,
+    appendOutput,
+    closePrepareWriter,
+    discardPrepareWriter,
+    releaseWriter,
+    stopGracefully,
+    forceStop,
+    probeExit,
+    carrierState,
+    // 强制停止在途?(alreadyStopping 的判据:不用等,已经在强制停止)
+    isStoppingByForce: (runId) => handleOf(runId)?.forceSent === true,
+    stopDeadlineOf: (runId) => handleOf(runId)?.gracefulDeadline ?? null,
+    abandon,
+    stopAll,
+    handleOf,
+    isRunning: (runId) => handles.has(runId),
+    activeCount: () => handles.size,
+    writerOf: (runId) => handles.get(runId)?.writer ?? null,
+  }
+}

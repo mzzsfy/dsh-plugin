@@ -1,0 +1,469 @@
+// 列表区的 React 视图:态栏(两个开关)、三维一组的行(配置/记录/孤儿/其他工作区)、
+// 其他工作区分组头、行右键菜单、删除与清理的二次确认。
+//
+// 视图只拿现成的模型与回调,不自己判可见性与按钮取值(那些在 visibility.js / menu.js);
+// 也不发请求:请求由面板的 runAction 统一发,失败就回滚并给「本次操作已撤销」。
+
+import { listText } from './format.js'
+
+const stop = (event) => {
+  event?.stopPropagation?.()
+}
+
+export function createListView({ React }) {
+  const h = React.createElement
+  const { useEffect, useRef } = React
+
+  // 态栏:列表区顶部一行,「显示全部隐藏配置」固定在这一行,与「重新加载工作区」不在同一条上。
+  // 开关的类名按插件 client 规约:<前缀>-switch > input + <前缀>-switch__track > <前缀>-switch__thumb
+  function ShowHiddenToggle({ checked, onChange }) {
+    return h(
+      'label',
+      { className: 'rd-switch rd-listbar__switch' },
+      h('input', {
+        type: 'checkbox',
+        'data-role': 'show-hidden',
+        'aria-label': listText.showHidden,
+        checked: checked === true,
+        onChange: (event) => onChange(event.target.checked === true),
+      }),
+      h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+      h('span', { className: 'rd-switch__label' }, listText.showHidden),
+    )
+  }
+
+  // 其他工作区分组头的「显示已停止」:按工作区各自独立
+  function ShowStoppedToggle({ checked, onChange }) {
+    return h(
+      'label',
+      { className: 'rd-switch rd-group__switch' },
+      h('input', {
+        type: 'checkbox',
+        'data-role': 'show-stopped',
+        'aria-label': listText.showStopped,
+        checked: checked === true,
+        onClick: stop,
+        onChange: (event) => onChange(event.target.checked === true),
+      }),
+      h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+      h('span', { className: 'rd-switch__label' }, listText.showStopped),
+    )
+  }
+
+  // 行的标识:记录行取 runId,配置行取 configId(没有记录的配置行不冒充 runId)
+  const idOfRow = (row) => row.record?.runId ?? row.config?.configId ?? null
+
+  // 一行:标签、徽章、辅助标记、可选失败标记、原始日志图标、右键菜单触发
+  // onRowPointerDown:拖动排序的按下入口(可拖性由面板判,视图只转交);
+  // suppressClick:拖动过的一次手势,浏览器松手后补发的 click 在这里被消费掉,不当成选中
+  function Row({ row, onSelect, onAction, onMenu, onRowPointerDown, suppressClick }) {
+    const record = row.record
+    const state = record?.state ?? 'idle'
+    const classes = ['rd-row']
+    if (row.selected === true) classes.push('rd-row--selected')
+    if (row.temp === true) classes.push('rd-row--temp')
+    if (row.hidden === true) classes.push('rd-row--hidden')
+    const title = row.title ?? row.label
+    return h(
+      'div',
+      {
+        className: classes.join(' '),
+        // 键只用可序列化的标识:未运行的配置行用 configId,记录行用 runId
+        'data-run-id': idOfRow(row),
+        'data-config-id': row.config?.configId ?? null,
+        'data-state': state,
+        'data-kind': row.kind,
+        role: 'option',
+        'aria-selected': row.selected === true,
+        tabIndex: 0,
+        title,
+        onPointerDown: onRowPointerDown === null || onRowPointerDown === undefined
+          ? undefined
+          : (event) => onRowPointerDown(row, event),
+        onClick: (event) => {
+          if (suppressClick?.(event) === true) {
+            event?.stopPropagation?.()
+            return
+          }
+          onSelect(row)
+        },
+        onDoubleClick: stop,
+        // 键盘激活:行声明了 tabIndex 与 option 角色,Enter/Space 触发选中(VS Code/IDEA 通行做法)
+        onKeyDown: (event) => {
+          if (event.target !== event.currentTarget) return
+          if (event?.key !== 'Enter' && event?.key !== ' ') return
+          event.preventDefault()
+          if (suppressClick?.(event) === true) return
+          onSelect(row)
+        },
+        onContextMenu: (event) => {
+          event.preventDefault()
+          onMenu(event)
+        },
+      },
+      record ? h('span', { className: 'rd-badge ' + row.badgeClass, title: row.badgeText, 'aria-label': row.badgeText }, h('span', { className: 'rd-dot' }), h('span', { className: 'rd-badge__text' }, row.badgeText)) : h('span', { className: 'rd-badge rd-badge--idle', 'aria-hidden': 'true' }, h('span', { className: 'rd-dot' })),
+      h('span', { className: 'rd-row__label', title: row.labelTitle ?? title }, row.label),
+      row.kind === 'orphan' && !row.inGroup && record?.group
+        ? h('span', { className: 'rd-row__aux', title: `原分组：${record.group}` }, record.group) : null,
+      row.aux === null || row.aux === undefined ? null : h('span', { className: 'rd-row__aux' }, row.aux),
+      row.failureTitle === null || row.failureTitle === undefined
+        ? null
+        : h('span', { className: 'rd-row__failed', title: row.failureTitle }, '!'),
+      row.queued === true ? h('span', { className: 'rd-muted' }, `排队 ${record?.queuePosition ?? ''}`) : null,
+      row.logWriteFailed === true ? h('span', { className: 'rd-warn', title: `已丢弃 ${record?.droppedBytes ?? 0} 字节` }, '日志写失败') : null,
+      h('span', { className: 'rd-row__spacer', 'aria-hidden': 'true' }),
+      row.selected ? h(RowActions, { row, onAction }) : null,
+      h('button', { type: 'button', className: 'rd-icon rd-row__more', 'data-role': 'row-more', 'aria-label': '更多操作', 'aria-haspopup': 'menu', title: '更多操作', onPointerDown: stop,
+        onClick: event => { stop(event); onMenu(event) },
+      }, '⋯'),
+    )
+  }
+
+  function LogMenu({ row, onLogFile, onLogCopy }) {
+    return h(
+            'div',
+            { className: 'rd-menu-log', onClick: stop },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'rd-menu__item', role: 'menuitem',
+                'data-role': 'open-log-file',
+                'data-open-state': row.logOpen?.armed === true ? 'armed' : 'idle',
+                disabled: row.logOpen?.pending === true,
+                title: row.logOpen?.title ?? '打开原始日志文件',
+                'aria-label': row.logOpen?.aria ?? '打开原始日志文件',
+                onClick: (event) => {
+                  event.stopPropagation()
+                  onLogFile(row)
+                },
+              },
+              row.logOpen?.label ?? (row.logOpen?.copyOnly ? '复制远程日志路径' : row.logOpen?.armed ? '再次点击打开日志' : row.logOpen?.pending ? '正在打开' : '打开原始日志文件'),
+            ),
+            row.logOpen?.failureTitle === null || row.logOpen?.failureTitle === undefined
+              ? null
+              : h(
+                  'div',
+                  {
+                    className: 'rd-row__logfail',
+                    role: 'status',
+                    title: row.logOpen.failureTitle,
+                  },
+                  h('span', { className: 'rd-row__logfail-text', 'data-role': 'open-log-failure' }, row.logOpen.failureText),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'rd-button',
+                      'data-role': 'copy-log-path',
+                      title: row.logOpen.pathCopyTitle,
+                      onClick: (event) => {
+                        event.stopPropagation()
+                        onLogCopy?.(row)
+                      },
+                    },
+                    '复制路径',
+                  ),
+                ),
+          )
+  }
+
+  // 详情区:列表区里选中那一行正下方展开的一块,带恰好三个运行按钮的工具栏(r24 §2 / L397)
+  // 工具栏按钮按 IDEA 运行工具条取形态:纯图标、左侧排开,含义靠悬停提示(aria-label 保留文字)
+  const RUN_ACTION_GLYPH = Object.freeze({
+    run: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 2L12 7L3 12Z" fill="currentColor"/></svg>',
+    restart: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M11.5 7A4.5 4.5 0 1 1 9.6 3.4"/><path d="M9.5 1.2L9.9 3.9L7.2 4.3" stroke-linecap="round"/></svg>',
+    stop: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1" fill="currentColor"/></svg>',
+  })
+
+  function RowActions({ row, onAction }) {
+    const buttons = row.buttons ?? []
+    const primary = buttons.some(b => b.id === 'restart' && b.enabled) || row.record?.state === 'running' ? 'restart' : 'run'
+    return h('span', { className: 'rd-detail__actions', onClick: stop, onPointerDown: stop },
+          ...buttons.filter(b => b.id === primary || b.id === 'stop').map((button) => {
+            const glyph = RUN_ACTION_GLYPH[button.id] ?? null
+            // 悬停提示:可用时是动作名,置灰时是那一句置灰原因(需求 §6 的 title 语义)
+            const tip = button.title ?? button.text
+            const props = {
+              type: 'button',
+              className: 'rd-button rd-icon-button',
+              'data-action': button.id,
+              'data-run-icon': button.id,
+              disabled: button.enabled !== true,
+              title: tip,
+              'aria-label': button.text,
+              onClick: (event) => {
+                event.stopPropagation()
+                onAction(row, button)
+              },
+            }
+            if (glyph !== null) props.dangerouslySetInnerHTML = { __html: glyph }
+            return h(
+              'span',
+              { key: button.id, className: 'rd-button__wrap' },
+              glyph === null ? h('button', props, button.text) : h('button', props),
+            )
+          }))
+  }
+
+  // 其他工作区分组头:标题两个数 + 开关;右键只有「移除空分组」
+  function OtherHeader({ group, collapsed, onToggle, onShowStopped, onMenu }) {
+    return h(
+      'div',
+      {
+        className: 'rd-group rd-group--other',
+        'data-role': 'other-header',
+        'data-workspace': group.path,
+        role: 'button',
+        tabIndex: 0,
+        'aria-expanded': collapsed !== true,
+        title: collapsed === true ? '展开分组' : '收起分组',
+        onClick: () => onToggle(group),
+        onKeyDown: (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return
+          event.preventDefault()
+          onToggle(group)
+        },
+        onContextMenu: (event) => {
+          event.preventDefault()
+          onMenu(group, event)
+        },
+      },
+      h('span', { className: 'rd-group__caret', 'aria-hidden': 'true' }, collapsed === true ? '▸' : '▾'),
+      h('span', { className: 'rd-group__title', title: group.title }, group.title),
+      h(ShowStoppedToggle, { checked: group.showStopped === true, onChange: (value) => onShowStopped(value) }),
+    )
+  }
+
+  // 右键菜单:按六种行取值;「打开菜单那一下」不换选择,点菜单项才换。
+  // 点击别处(捕获阶段)、Esc 都关闭;Esc 归菜单自己处理,不让它再传给面板。
+  // 键盘导航对齐 IDEA 菜单:打开即焦点在第一个可用项,↑↓/Home/End 在可用项间移动,Enter/Space 选中。
+  // 项按操作类别分组,组间画分隔线:只比较相邻两项自身的 group,组内相邻项之间不插线
+  const focusItemsOf = (root) => [...(root?.querySelectorAll?.('.rd-menu__item:not(:disabled)') ?? [])]
+  function groupChoices(menu, inline) {
+    const current = menu.target.inGroup
+    const items = inline ? [{ id: 'back', text: listText.menu.manageGroup, group: 'back', enabled: true }] : []
+    for (const { name, title } of menu.groups ?? []) {
+      items.push({ id: 'moveToGroup', name, text: title || name, group: 'groups', enabled: name !== current })
+    }
+    if (current) items.push({ id: 'moveOutGroup', text: listText.menu.moveOutGroup, group: 'actions', enabled: true })
+    items.push({ id: 'moveToNewGroup', text: listText.menu.moveToNewGroup, group: 'actions', enabled: true })
+    return items
+  }
+  const menuInset = 4
+  function flyoutSide(root) {
+    const rect = root.getBoundingClientRect()
+    const width = rect.width || root.offsetWidth || 196
+    const viewport = root.ownerDocument.defaultView.innerWidth
+    if (2 * (width + menuInset) > viewport) return 'inline'
+    if (rect.right + width + menuInset <= viewport) return 'right'
+    if (rect.left >= width + menuInset) return 'left'
+    return 'inline'
+  }
+  function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy }) {
+    const rootRef = useRef(null)
+    const subRef = useRef(null)
+    const mainHeight = useRef(0)
+    const [groupMenu, setGroupMenu] = React.useState(null)
+    const inGroups = menu !== null && menu === groupMenu?.menu
+
+
+    const inline = inGroups && groupMenu.side === 'inline'
+    const restoreGroup = useRef(false)
+    const showChoices = (hover = false) => {
+      if (inGroups) {
+        if (!hover) focusItemsOf(subRef.current)[0]?.focus()
+        return
+      }
+      const side = flyoutSide(rootRef.current)
+      if (hover && side === 'inline') return
+      restoreGroup.current = false
+      setGroupMenu({ menu, side, hover })
+    }
+    const back = () => {
+      restoreGroup.current = true
+      setGroupMenu(null)
+    }
+    useEffect(() => {
+      if (menu === null) return undefined
+      const doc = globalThis.document
+      // 菜单内的按下不算「点击别处」:真实浏览器的点击先派发 mousedown,
+      // 按菜单里那一下也关掉的话,紧随的 click 落在已卸载节点上,菜单项永远点不了
+      const onDocDown = (event) => {
+        if (rootRef.current?.contains(event.target) || subRef.current?.contains(event.target)) return
+        onClose()
+      }
+      const onKeyDown = (event) => {
+        if (event?.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+        event.preventDefault()
+        event.stopPropagation?.()
+        if (inGroups) back()
+        else onClose()
+      }
+      doc?.addEventListener?.('mousedown', onDocDown, true)
+      doc?.addEventListener?.('keydown', onKeyDown, true)
+      return () => {
+        doc?.removeEventListener?.('mousedown', onDocDown, true)
+        doc?.removeEventListener?.('keydown', onKeyDown, true)
+      }
+    }, [menu, onClose, inGroups])
+    React.useEffect(() => {
+      const root = rootRef.current
+      if (!root) {
+        setGroupMenu(null)
+        return
+      }
+      const position = () => {
+        const view = root.ownerDocument.defaultView
+        const clamp = (n, max) => Math.max(menuInset, Math.min(n, max - menuInset))
+        root.style.left = `${clamp(menu.x, view.innerWidth - root.offsetWidth)}px`
+        // 子菜单较短时沿用主菜单的上沿，不让新动作突然移到指针下。
+        if (!inline) mainHeight.current = root.offsetHeight
+        const height = Math.max(mainHeight.current, root.offsetHeight)
+        root.style.top = `${clamp(menu.y, view.innerHeight - height)}px`
+        if (!inGroups) return
+        // 内联时没有独立子菜单，仍需在回宽时重新判断方向。
+        const side = flyoutSide(root)
+        if (side !== groupMenu.side) {
+          setGroupMenu(value => value?.menu === menu ? { ...value, side } : value)
+          return
+        }
+        const sub = subRef.current
+        if (!sub) return
+        const parent = root.getBoundingClientRect()
+        const trigger = root.querySelector('[data-menu-item="manageGroup"]').getBoundingClientRect()
+        sub.style.left = `${side === 'right' ? parent.right - 1 : parent.left - sub.offsetWidth + 1}px`
+        sub.style.top = `${clamp(trigger.top - menuInset, view.innerHeight - sub.offsetHeight)}px`
+      }
+      if (!subRef.current && !restoreGroup.current) root.scrollTop = 0
+      position()
+      if (restoreGroup.current) {
+        root.querySelector('[data-menu-item="manageGroup"]')?.focus()
+        restoreGroup.current = false
+      } else if (!inGroups || !groupMenu.hover) {
+        focusItemsOf(inGroups && !inline ? subRef.current : root)[0]?.focus()
+      }
+      window.addEventListener('resize', position)
+      root.addEventListener('scroll', position)
+      return () => {
+        window.removeEventListener('resize', position)
+        root.removeEventListener('scroll', position)
+      }
+    })
+    if (menu === null) return null
+    const pick = item => {
+      if (item.id === 'manageGroup') return showChoices()
+      if (item.id === 'back') return back()
+      onPick(item)
+    }
+    const drawItems = (items, main) => {
+      const children = []
+      for (const original of items) {
+        const item = original.id === 'manageGroup' && !menu.groups?.length && !menu.target?.inGroup
+          ? { ...original, id: 'moveToNewGroup', text: listText.menu.moveToNewGroup } : original
+        if (children.length > 0 && item.group !== undefined && children.at(-1).props['data-group'] !== item.group) {
+          children.push(h('div', { key: `sep-${item.id}`, className: 'rd-menu__sep', role: 'separator' }))
+        }
+        children.push(h('button', {
+          key: item.name ? `${item.id}:${item.name}` : item.id,
+          type: 'button',
+          role: item.name ? 'menuitemradio' : 'menuitem',
+          'aria-checked': item.name ? !item.enabled : undefined,
+          'aria-label': item.id === 'back' ? '返回主菜单' : undefined,
+          'aria-haspopup': item.id === 'manageGroup' ? 'menu' : item.id === 'moveToNewGroup' ? 'dialog' : undefined,
+          'aria-expanded': item.id === 'manageGroup' ? inGroups : undefined,
+          'data-group-side': item.id === 'manageGroup' && inGroups ? groupMenu.side : undefined,
+          className: 'rd-menu__item',
+          'data-menu-item': item.id,
+          'data-group': item.group,
+          disabled: item.enabled !== true,
+          title: item.name ?? item.title ?? undefined,
+          onMouseEnter: main ? () => {
+            if (item.id === 'manageGroup' && item.enabled) showChoices(true)
+            else if (inGroups) setGroupMenu(null)
+          } : undefined,
+          onClick: () => pick(item),
+        }, item.name ? h('span', { className: 'rd-menu__name' }, item.text) : item.text))
+      }
+      return children
+    }
+    const onKeyDown = (event) => {
+      const key = event.key
+      if (key === 'ArrowRight' && event.target.dataset.menuItem === 'manageGroup') {
+        event.preventDefault()
+        return showChoices()
+      }
+      if (key === 'ArrowLeft' && inGroups) {
+        event.preventDefault()
+        return back()
+      }
+      const items = focusItemsOf(event.currentTarget)
+      const at = items.indexOf(event.target)
+      if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+        event.preventDefault()
+        if (items.length === 0) return
+        const next = key === 'Home' ? 0 : key === 'End' ? items.length - 1
+          : (Math.max(at, 0) + (key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+        items[next].focus()
+        return
+      }
+      if ((key === 'Enter' || key === ' ') && at >= 0) {
+        event.preventDefault()
+        event.stopPropagation()
+        event.target.click()
+      }
+    }
+    const common = { className: 'rd-menu', role: 'menu', onClick: stop, onContextMenu: event => event.preventDefault(), onKeyDown }
+    return h(React.Fragment, null,
+      h('div', { ...common, ref: rootRef, 'aria-label': inline ? listText.menu.manageGroup : '操作', 'data-role': 'row-menu' },
+        ...drawItems(inline ? groupChoices(menu, true) : menu.items, !inline),
+        !inline && logRow?.hasRecord ? h(LogMenu, { row: logRow, onLogFile, onLogCopy }) : null),
+      inGroups && !inline ? h('div', { ...common, ref: subRef, 'data-role': 'group-menu', 'data-side': groupMenu.side, 'aria-label': listText.menu.manageGroup },
+        ...drawItems(groupChoices(menu, false), false)) : null)
+  }
+
+  // 二次确认:清理记录、移除空分组。
+  // 新建分组需要输入名称，非破坏性动作不使用删除样式。
+  // 焦点:打开即落在输入框(有)或「取消」按钮(无)——回车是最容易误触的路径,
+  // 破坏性动作(删除/清理)不吃默认回车,用户必须显式 Tab 或点击确认
+  function Confirm({ prompt, onCancel, onConfirm, onInput }) {
+    const focusRef = useRef(null)
+    useEffect(() => {
+      if (prompt === null) return undefined
+      focusRef.current?.focus?.()
+      return undefined
+    }, [prompt !== null])
+    if (prompt === null) return null
+    return h(
+      'div',
+      { className: 'rd-confirm', role: 'alertdialog', 'data-role': 'confirm', 'aria-labelledby': 'rd-confirm-title' },
+      h('div', { className: 'rd-confirm__text', id: 'rd-confirm-title' }, prompt.text),
+      prompt.input === undefined
+        ? null
+        : h('input', {
+          ref: focusRef,
+          type: 'text',
+          className: 'rd-input',
+          'data-role': 'confirm-input',
+          'aria-label': prompt.input.placeholder,
+          placeholder: prompt.input.placeholder ?? undefined,
+          value: prompt.input.value,
+          onChange: (event) => onInput(event.target.value),
+          onKeyDown: (event) => {
+            if (event.key !== 'Enter' || event.nativeEvent?.isComposing || event.keyCode === 229) return
+            event.preventDefault()
+            onConfirm()
+          },
+        }),
+      ...(prompt.notes ?? []).map((note, index) => h('div', { key: `note-${index}`, className: 'rd-confirm__note' }, note)),
+      h(
+        'div',
+        { className: 'rd-confirm__actions' },
+        h('button', { type: 'button', className: prompt.input ? 'rd-button' : 'rd-button rd-button--danger', 'data-role': 'confirm-ok', onClick: onConfirm }, prompt.okText),
+        h('button', { type: 'button', ref: prompt.input === undefined ? focusRef : null, className: 'rd-button', 'data-role': 'confirm-cancel', onClick: onCancel }, '取消'),
+      ),
+    )
+  }
+
+  return { ShowHiddenToggle, ShowStoppedToggle, Row, OtherHeader, Menu, Confirm }
+}

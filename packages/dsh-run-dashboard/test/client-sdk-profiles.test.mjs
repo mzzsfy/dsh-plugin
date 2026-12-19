@@ -1,0 +1,274 @@
+// SDK 类型定义表单(UI-04):独立 /sdk-profiles 接口、按需加载、字段类型编辑与高级定义保留。
+
+import { test } from 'node:test'
+import assert from './helpers/dom-assert.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom as loadReactDOM, settleOnce } from './helpers/real-dom.mjs'
+import { createSettingsSection } from '../src/client-settings-view.js'
+import { createSdkProfiles, profileOfDraft, draftFromProfile } from '../src/client-sdk-profiles.js'
+
+let shared = null
+function rig() {
+  if (shared === null) {
+    enableAct()
+    shared = { dom: installDom(), React: loadReact(), ReactDOM: loadReactDOM(), roots: new Set() }
+  }
+  return shared
+}
+const disposeAll = async (view) => {
+  await view.dispose()
+  enableAct()
+}
+function createHarness({ sectionFactory, replyOf }) {
+  const { React, ReactDOM, dom } = rig()
+  const calls = []
+  const request = async (path, init = {}) => {
+    calls.push({ path, method: init.method ?? 'GET', body: init.body ?? null })
+    return replyOf(path, init)
+  }
+  const h = React.createElement
+  const hooks = { useState: React.useState, useEffect: React.useEffect, useCallback: React.useCallback }
+  const Component = typeof sectionFactory === 'function' ? sectionFactory({ h, hooks, request, toolIcon: () => null }) : sectionFactory({ h, hooks, request, toolIcon: () => null })
+  const host = dom.document.createElement('div')
+  dom.document.body.appendChild(host)
+  const root = ReactDOM.createRoot(host)
+  const refresh = () => settleOnce(React, 10)
+  const view = {
+    calls,
+    React,
+    dom,
+    host,
+    text: () => host.textContent ?? '',
+    button: (label) => [...host.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === label),
+    field: (name) => host.querySelector(`[data-settings="${name}"]`),
+    async mount() {
+      await React.act(async () => {
+        root.render(h(Component))
+        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+      })
+      await refresh()
+    },
+    async type(node, value) {
+      await React.act(async () => {
+        const win = dom.window
+        const proto = node.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype
+        Object.getOwnPropertyDescriptor(proto, 'value')?.set?.call(node, value)
+        node.dispatchEvent(new win.Event('input', { bubbles: true }))
+      })
+      await refresh()
+    },
+    async select(node, value) {
+      await React.act(async () => {
+        Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value')?.set?.call(node, value)
+        node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      })
+      await refresh()
+    },
+    async click(node) {
+      assert.ok(node !== null && node !== undefined, '要点击的节点存在')
+      await React.act(async () => {
+        node.click()
+        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+      })
+      await refresh()
+    },
+    async dispose() {
+      await React.act(async () => root.unmount())
+      host.remove()
+      disableAct()
+    },
+  }
+  return view
+}
+
+const goProfile = () => ({
+  schemaVersion: 1,
+  id: 'go',
+  name: 'Go',
+  version: { executable: 'go', args: ['version'] },
+  build: { executable: 'go', args: ['build', { spread: 'buildArgs' }, '-o', { field: 'output' }, { field: 'source' }] },
+  run: { executable: { field: 'output' }, args: [{ spread: 'programArgs' }] },
+  fields: [
+    { id: 'source', name: '源文件', type: 'path', requiredFor: ['build'] },
+    { id: 'output', name: '可执行文件', type: 'path', requiredFor: ['build', 'run'] },
+    { id: 'buildArgs', name: '编译参数', type: 'args', optional: true },
+    { id: 'programArgs', name: '程序参数', type: 'args', optional: true },
+  ],
+  xAdvanced: { keep: true },
+})
+
+function store(initial) {
+  let list = initial.map((item) => JSON.parse(JSON.stringify(item)))
+  return {
+    list: () => list,
+    replyOf: (path, init = {}) => {
+      if (path === '/sdk-profiles' && (init.method ?? 'GET') === 'GET') return { ok: true, sdkProfiles: list }
+      if (path === '/sdk-profiles' && init.method === 'POST') {
+        const profile = JSON.parse(init.body).profile
+        const index = list.findIndex((item) => item.id === profile.id)
+        if (index < 0) list.push(profile)
+        else list[index] = profile
+        return { ok: true, sdkProfiles: list }
+      }
+      if (path.startsWith('/sdk-profiles?') && init.method === 'DELETE') {
+        const id = new URLSearchParams(path.slice(path.indexOf('?') + 1)).get('profileId')
+        list = list.filter((item) => item.id !== id)
+        return { ok: true, sdkProfiles: list }
+      }
+      return { ok: false, reason: 'unexpected ' + path }
+    },
+  }
+}
+
+test('UI-04:进入 SDK 类型页才请求 /sdk-profiles,列表来自响应', async () => {
+  const s = store([goProfile()])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  assert.equal(view.calls.filter((call) => call.path === '/sdk-profiles').length, 1, '挂载后按需请求一次')
+  assert.match(view.text(), /Go · go/)
+  await disposeAll(view)
+})
+
+test('UI-04:新增普通 CLI 类型走独立 POST,字段增删与可选/必填可编辑', async () => {
+  const s = store([])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  await view.click(view.field('sdk-profile-add'))
+  await view.type(view.field('sdk-profile-name'), 'My CLI')
+  await view.type(view.field('sdk-profile-id'), 'my-cli')
+  await view.type(view.field('sdk-run-executable'), 'mycli')
+  await view.type(view.field('sdk-run-args'), 'run --name "a b"')
+  await view.click(view.field('sdk-field-add'))
+  await view.type(view.field('sdk-field-0-id'), 'source')
+  await view.type(view.field('sdk-field-0-name'), 'Source')
+  await view.select(view.field('sdk-field-0-type'), 'path')
+  await view.click(view.field('sdk-field-0-required-run'))
+  await view.click(view.field('sdk-field-0-optional'))
+  await view.click(view.field('sdk-field-add'))
+  await view.type(view.field('sdk-field-1-id'), 'programArgs')
+  await view.type(view.field('sdk-field-1-name'), 'Args')
+  await view.select(view.field('sdk-field-1-type'), 'args')
+  await view.click(view.field('sdk-field-1-optional'))
+  await view.click(view.field('sdk-profile-save'))
+  const save = view.calls.find((call) => call.path === '/sdk-profiles' && call.method === 'POST')
+  assert.ok(save !== undefined, '保存发 POST /sdk-profiles')
+  const profile = JSON.parse(save.body).profile
+  assert.equal(profile.id, 'my-cli')
+  assert.equal(profile.name, 'My CLI')
+  assert.deepEqual(profile.run, { executable: 'mycli', args: ['run', '--name', 'a b'] })
+  assert.deepEqual(profile.fields.map((field) => [field.id, field.type, field.optional === true]), [['source', 'path', true], ['programArgs', 'args', true]])
+  assert.equal(profile.fields[0].requiredFor.includes('run'), true)
+  assert.equal(s.list().length, 1)
+  assert.equal(view.field('sdk-profile-status').textContent, '已保存')
+  await disposeAll(view)
+})
+
+test('UI-04:枚举与开关字段按选择类型编辑,选项与参数片段随保存回写', async () => {
+  const s = store([])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  await view.click(view.field('sdk-profile-add'))
+  await view.type(view.field('sdk-profile-name'), 'Enum CLI')
+  await view.type(view.field('sdk-profile-id'), 'enum-cli')
+  await view.type(view.field('sdk-run-executable'), 'tool')
+  await view.click(view.field('sdk-field-add'))
+  await view.type(view.field('sdk-field-0-id'), 'mode')
+  await view.type(view.field('sdk-field-0-name'), '模式')
+  await view.select(view.field('sdk-field-0-type'), 'enum')
+  await view.click(view.field('sdk-field-0-options-edit'))
+  await view.type(view.field('sdk-field-0-options-editor').querySelector('textarea'), 'fast|快速|-O2\nsafe|安全|--safe "a b"')
+  await view.click(view.field('sdk-field-0-options-done'))
+  await view.click(view.field('sdk-field-add'))
+  await view.type(view.field('sdk-field-1-id'), 'verbose')
+  await view.type(view.field('sdk-field-1-name'), '详细')
+  await view.select(view.field('sdk-field-1-type'), 'switch')
+  await view.type(view.field('sdk-field-1-args'), '--verbose -v')
+  await view.click(view.field('sdk-profile-save'))
+  const profile = JSON.parse(view.calls.find((call) => call.path === '/sdk-profiles' && call.method === 'POST').body).profile
+  assert.deepEqual(profile.fields[0].options, [
+    { value: 'fast', name: '快速', args: ['-O2'] },
+    { value: 'safe', name: '安全', args: ['--safe', 'a b'] },
+  ])
+  assert.deepEqual(profile.fields[1].args, ['--verbose', '-v'])
+  await disposeAll(view)
+})
+
+test('UI-04:修改已有高级定义保留未知字段、命令引用与原型', async () => {
+  const s = store([goProfile()])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  await view.click(view.field('sdk-profile-go'))
+  assert.equal(view.field('sdk-profile-form') !== null, true, '选中后出现编辑表单')
+  assert.equal(view.field('sdk-run-executable').value, '{output}', '命令可执行文件引用按字段回显')
+  await view.type(view.field('sdk-profile-name'), 'Go 改名')
+  await view.click(view.field('sdk-profile-save'))
+  const saved = JSON.parse(view.calls.find((call) => call.path === '/sdk-profiles' && call.method === 'POST').body).profile
+  assert.equal(saved.name, 'Go 改名')
+  assert.deepEqual(saved.xAdvanced, { keep: true })
+  assert.deepEqual(saved.run, { executable: { field: 'output' }, args: [{ spread: 'programArgs' }] })
+  assert.deepEqual(saved.build, { executable: 'go', args: ['build', { spread: 'buildArgs' }, '-o', { field: 'output' }, { field: 'source' }] })
+  assert.deepEqual(saved.fields, goProfile().fields)
+  await disposeAll(view)
+})
+
+test('UI-04:删除类型带 profileId 查询串与确认框,取消不发请求', async () => {
+  const s = store([goProfile()])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  await view.click(view.field('sdk-profile-delete-go'))
+  assert.ok(view.field('sdk-profile-delete-confirm') !== null, '删除前确认')
+  const cancel = [...view.field('sdk-profile-delete-confirm').querySelectorAll('button')].find((node) => node.textContent === '取消')
+  await view.click(cancel)
+  assert.equal(view.calls.some((call) => call.method === 'DELETE'), false)
+  await view.click(view.field('sdk-profile-delete-go'))
+  await view.click(view.field('sdk-profile-delete-confirm-button'))
+  const call = view.calls.find((item) => item.method === 'DELETE')
+  assert.equal(call.path, '/sdk-profiles?profileId=go')
+  assert.equal(s.list().length, 0)
+  await disposeAll(view)
+})
+
+test('UI-04:校验失败按服务端 field/reason 定位并保留草稿', async () => {
+  const s = store([])
+  let reject = true
+  const view = createHarness({
+    sectionFactory: createSdkProfiles,
+    replyOf: (path, init) => {
+      if (path === '/sdk-profiles' && init.method === 'POST' && reject) {
+        return { ok: false, field: 'fields[0]', reason: '字段标识重复' }
+      }
+      return s.replyOf(path, init)
+    },
+  })
+  await view.mount()
+  await view.click(view.field('sdk-profile-add'))
+  await view.type(view.field('sdk-profile-name'), 'Bad')
+  await view.type(view.field('sdk-profile-id'), 'bad')
+  await view.type(view.field('sdk-run-executable'), 'bad')
+  await view.click(view.field('sdk-profile-save'))
+  assert.equal(view.field('sdk-profile-error').textContent, '字段标识重复')
+  assert.equal(view.field('sdk-profile-name').value, 'Bad', '失败不改草稿')
+  await disposeAll(view)
+})
+
+test('UI-04:唯一 SDK 页签内的命令模板直接成为安装版本的类型候选', async () => {
+  const s = store([goProfile()])
+  const view = createHarness({
+    sectionFactory: (deps) => createSettingsSection(deps),
+    replyOf: (path, init) => {
+      if (path === '/targets') return { ok: true, targets: [] }
+      if (path === '/sdks') return { ok: true, items: [] }
+      if (path === '/settings') return { ok: true, settings: { logMemoryLimitMiB: 16, min: 1, max: 256, default: 16 } }
+      if (path === '/environments') return { wsl: { available: false }, docker: { available: false }, remote: [] }
+      return s.replyOf(path, init)
+    },
+  })
+  await view.mount()
+  assert.equal(view.calls.some((call) => call.path === '/sdk-profiles'), false, '未进入 SDK 类型页不请求')
+  const tabs = [...view.host.querySelectorAll('[role="tab"]')].filter(node => /SDK|运行库/.test(node.textContent))
+  assert.deepEqual(tabs.map(tab => tab.textContent), ['SDK'])
+  await view.click(tabs[0])
+  assert.equal(view.calls.filter((call) => call.path === '/sdk-profiles' && call.method === 'GET').length, 1)
+  assert.equal(view.field('sdk-type').querySelector('option[value="go"]').textContent, 'Go')
+  assert.ok(view.field('sdk-templates').querySelector('summary'))
+  await disposeAll(view)
+})

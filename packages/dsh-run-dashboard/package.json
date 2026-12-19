@@ -1,0 +1,61 @@
+{
+  "name": "@mzzsfy/dsh-run-dashboard",
+  "description": "运行看板:配置分组与实时日志、排队统计的悬浮面板;宿主服务缺失时 host 与 client 半区均干净禁用",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "hostMin": "0.2.2-rc.1",
+    "client": {
+      "platform": "web"
+    },
+    "compatibility": {
+      "dshReleases": {}
+    }
+  },
+  "scripts": {
+    "pretest": "node scripts/build-client.mjs --check",
+    "test": "node --max-old-space-size=256 --test-concurrency=3 --test \"test/*.test.mjs\"",
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check",
+    "test:containers": "node scripts/test-containers.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "jsdom": "26.1.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mzzsfy/dsh-plugin.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.3"
+  },
+  "files": [
+    "src",
+    "test",
+    "cordis.patch.yml",
+    "README.md",
+    "兼容性测试.md",
+    "lib",
+    "scripts/build-client.mjs"
+  ]
+}
