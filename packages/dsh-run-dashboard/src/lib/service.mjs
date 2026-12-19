@@ -25,6 +25,7 @@ import { resolveProfileRun, sdkCatalog, sdkProfileOf } from '../model/sdk-profil
 import { normalizeDockerServer, dockerServerInvalidField, serverIdOf } from './docker-servers.mjs'
 import { probeDockerServer, spawnSshCommand, sshControl } from './ssh.mjs'
 import { sshHostProbe } from './ssh-host.mjs'
+import { localEnvironments } from './local-environments.mjs'
 import { executionPaths } from './remote-project.mjs'
 import { createProjectMappings } from './project-mapping.mjs'
 import { projectSnapshot } from './project-snapshot.mjs'
@@ -85,31 +86,6 @@ const STOP_POLL_MS = 50
 
 // 落盘闸门失败时的原因码:终结帧与返回都用它
 export const WRITE_FAILED = 'write-failed'
-
-// 探测本机有没有这个可执行文件。探测失败按没有处理,不抛出。
-// 用异步版本:同步调用会卡住事件循环,连正在跑的服务写日志都一起停。
-async function commandExists(name) {
-  try {
-    const probe = process.platform === 'win32' ? ['where', [name]] : ['which', [name]]
-    await run(probe[0], probe[1], { timeout: 5000, windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
-// 列出本机 WSL 发行版。用 `wsl -l -q` 的纯名称输出。
-async function listWslDistros() {
-  try {
-    const { stdout } = await run('wsl.exe', ['-l', '-q'], { encoding: 'utf16le', timeout: 10000, windowsHide: true })
-    return stdout
-      .split(/\r?\n/)
-      .map((line) => line.replace(/\0/g, '').trim())
-      .filter((line) => line !== '')
-  } catch {
-    return []
-  }
-}
 
 // 准入失败的错误码(在第 6 节按钮表与第 12 节动作表里都是这些)
 export const ERR = Object.freeze({
@@ -3028,12 +3004,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
 
-          const [hasWsl, hasDocker, hasWslc] = await Promise.all([
-            supportsWslHost() ? commandExists('wsl.exe') : Promise.resolve(false),
-            commandExists('docker'),
-            supportsWslHost() ? commandExists('wslc') : Promise.resolve(false),
-          ])
-          const distros = hasWsl ? await listWslDistros() : []
+          const local = localEnvironments({ run })
 
           const remoteTargets = args.localOnly ? [] : (loaded.settings.targets ?? []).filter(item => ['docker-remote', 'ssh'].includes(item.type))
           const remote = await Promise.all(
@@ -3047,16 +3018,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             }),
           )
 
-          // 三段都带 reason:可用时为 null,不可用时是那一档的原因
-          return okResult({
-            wsl: hasWsl ? { available: true, reason: null, distros } : { available: false, reason: 'wsl-missing', distros: [] },
-            docker: hasWslc
-              ? { available: true, reason: null, version: 'wslc' }
-              : hasDocker
-                ? { available: true, reason: null, version: 'docker' }
-                : { available: false, reason: 'docker-missing' },
-            remote,
-          })
+          return okResult({ ...await local, remote })
         }
         case 'settings.get': {
           const loaded = await settingsStore.read()
