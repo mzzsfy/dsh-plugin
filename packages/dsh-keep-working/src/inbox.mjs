@@ -77,6 +77,19 @@ export function pendingAfterFailure(events, ignoreId = undefined) {
   return summarize([...queues['next-turn'], ...steering], ignoreId)
 }
 
+/** durable inbox 中仍未被宿主 claim 的真人输入。 */
+export function hasPendingHuman(events) {
+  return pendingHumanIds(events).size > 0
+}
+
+/** 返回 durable inbox 中仍待处理真人消息的 ID。 */
+export function pendingHumanIds(events) {
+  const queues = foldQueues(events)
+  return new Set([...queues['next-turn'], ...queues['next-step']]
+    .map(({ message }) => message?.source?.kind === 'user' ? message.id : undefined)
+    .filter((id) => typeof id === 'string' && id !== ''))
+}
+
 /** 尾部终态是否会让驱动停住(next-step 的输入失去步骤边界 claim)。 */
 export function isStoppedBoundary(events) {
   const boundary = events.findLast((event) => event?.type === 'turn/start' || event?.type === 'turn/end')

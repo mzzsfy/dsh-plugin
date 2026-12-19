@@ -217,7 +217,7 @@ test('恢复文案:截断与空回合专用模板,其余重启文案', () => {
   }
 })
 
-test('冷扫 active:正常收尾(空白、可见、标记、排队、人停)全静默且零接触', async () => {
+test('冷扫 active:正常收尾除真人排队外静默且零接触', async () => {
   for (const [label, tail] of [
     ['无 assistant 收尾', [turnEnd(3, { kind: 'completed' })]],
     ['空白尾部', [assistantAt(3, '   '), turnEnd(4, { kind: 'completed' })]],
@@ -230,11 +230,12 @@ test('冷扫 active:正常收尾(空白、可见、标记、排队、人停)全�
     const events = [turnStart(1), goalChange(2, 'active'), ...tail]
     const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
     const result = await scan(h)
-    assert.equal(result.resumed, 0, label)
-    assert.equal(h.sent.length, 0, `${label}: driver 负责正常收尾`)
+    const humanQueue = label === '排队等消费'
+    assert.equal(result.resumed, humanQueue ? 1 : 0, label)
+    assert.equal(h.sent.length, humanQueue ? 1 : 0, `${label}: driver 负责正常收尾`)
     assert.deepEqual(h.goalWrites, [], `${label}: 不写目标`)
-    assert.equal(h.agents.size, 0, `${label}: 未物化 agent`)
-    assert.deepEqual(h.goalReads, [], `${label}: 视图走事件折叠,零读取`)
+    assert.equal(h.agents.size, humanQueue ? 1 : 0, `${label}: 未物化 agent`)
+    assert.equal(h.goalReads.length, humanQueue ? 2 : 0, `${label}: 仅真人排队时复核活动目标`)
   }
 })
 
@@ -416,7 +417,7 @@ test('冷扫无 goals 服务:事件折叠回退裁决,发送零目标写', async
   assert.match(h2.sent[0].message.content[0].text, /dsh已重启/)
 })
 
-test('跨代接管:active 复判出清陈旧条目,非 active 重放尾态投递', async () => {
+test('跨代接管:active 复判保留真人排队唤醒,非 active 重放尾态投递', async () => {
   const staleActive = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'completed' }), inboxSpliced(4, [queuedMessage(4)])]
   const h1 = stubHost({ records: [{ header: { id: 's1' }, events: staleActive }], noGoalsService: true })
   const pending1 = (await h1.ctx.agents.resume({ resumeSessionId: 's1' })).agent
@@ -424,8 +425,8 @@ test('跨代接管:active 复判出清陈旧条目,非 active 重放尾态投递
     sessionId: 's1', agent: pending1, inbox: { count: 1, content: 1, plugin: 0, lastAt: 4 }, verdict: 'resume:queued', at: 50,
   }]])
   const result1 = await scan(h1, { pendingTakeovers: takeovers1 })
-  assert.equal(result1.resumed, 0, 'active 正常收尾带队列不让陈旧条目复活')
-  assert.equal(h1.sent.length, 0)
+  assert.equal(result1.resumed, 1, 'active 正常收尾带真人排队应唤醒')
+  assert.equal(h1.sent.length, 1)
   assert.equal(takeovers1.size, 0, '复判剔除后条目出清')
   assert.deepEqual(h1.goalWrites, [])
 

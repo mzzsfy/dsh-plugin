@@ -101,6 +101,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   const makeAgent = () => ({
     id: 's1',
     session,
+    status: 'idle',
     inbox: {
       nextTurn: queued.nextTurn,
       nextStep: queued.nextStep,
@@ -185,6 +186,8 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
     events.push(item)
     return handlers.get('session/event')?.(session, item)
   }
+  // 宿主 agent/status:agent-scoped 派发,payload 带 agent 与 status;Session 无 events 属性
+  const emitStatus = (status) => handlers.get('agent/status')?.({ agent: liveAgent, status })
   // 插件 followup 启动的回合,首条 user/message 就是它投递的那条;
   // 夹具按真实事件序复用它,human=true 才模拟真人新回合
   const runTurn = async (seq, turn, text = '没结案', { human = false, flush = true } = {}) => {
@@ -198,6 +201,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
   return {
     engine,
     emit,
+    emitStatus,
     emitAgentDisposed: (target) => handlers.get('agent/disposed')?.({ agent: target }),
     sent,
     steered,
@@ -406,7 +410,7 @@ for (const phase of ['blocked', 'complete', 'paused', 'active']) {
       await drainRecovery(h)
       assert.deepEqual(h.sent.map(textOf), queued ? [] : ['[keepWork] 继续,dsh已重启'])
       if (!queued) assert.deepEqual(h.sent[0].source, { kind: 'keep-working:resume' })
-      assert.deepEqual(h.steered.map(isQueuedResume), queued && !(completed && phase === 'active') ? [true] : [])
+      assert.deepEqual(h.steered.map(isQueuedResume), queued ? [true] : [])
       assert.deepEqual(writes, phase === 'paused' ? [['resume', 's1', { id: 'g1', revision: 3 }]] : [])
       assert.equal(h.timers.count(), 0)
     })
@@ -728,6 +732,7 @@ test('恢复故障注入：启动时 journal 部分不可读、宿主查询未�
       remove() {},
     },
   })
+  assert.equal(h.timers.nextAt() - h.now(), 2_000, 'journal 首次读取失败从最短观察退避开始')
   h.session.events.push(end)
   await drainRecovery(h)
   assert.equal(h.sent.length, 1)
@@ -2373,7 +2378,7 @@ for (const [label, phase, text, config] of [
   ['paused 关闭强制结案', 'paused', '处理中', { enforceClosure: false }],
   ['paused 已结案', 'paused', '已完成\nTASK_DONE', {}],
 ]) {
-  test(`实时 completed：${label}，有队列本身不触发投递`, async () => {
+  test(`实时 completed：${label}，真人队列仅在 active 时唤醒`, async () => {
     const { goals, writes } = trackGoals(() => ({ id: 'g1', revision: 3, phase }))
     const h = createHarness({ goals, config })
     h.emit(turnStart(0, TURN))
@@ -2382,7 +2387,9 @@ for (const [label, phase, text, config] of [
     if (text !== undefined) h.emit(assistant(3, TURN, text))
     await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
     await drainRecovery(h)
-    assert.equal(h.sent.length + h.steered.length, 0)
+    assert.equal(h.sent.length, 0)
+    assert.equal(h.steered.length, phase === 'active' ? 1 : 0)
+    if (phase === 'active') assert.equal(isQueuedResume(h.steered[0]), true)
     assert.deepEqual(writes, [])
     assert.equal(h.timers.count(), 0)
   })
@@ -2614,6 +2621,220 @@ test('E-Q7 结案标记存在但队列里有真人指令:标记不能让队列�
   h.timers.flush()
   assert.equal(h.steered.length, 1, '队列里排着人的指令,结案标记也不能替代插队继续')
   assert.equal(isQueuedResume(h.steered[0]), true)
+})
+
+// 真人排队唤醒的空闲兜底:宿主在 agent 释放窗口吞掉唤醒时,真人 durable inbox 留在 live 队列,
+// 引擎在 agent 变 idle 后延迟 graceMs 复读权威事件,闸门全过才插队一次。
+// 宿主 Session 无 events 属性,agent/status 的游标只能取 session.seq - 1。
+const idleSettle = async (h) => {
+  h.timers.flush()
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
+// Given 真人 A 入队后 agent 才空闲, When 宽限期到点, Then 复读权威事件后只插队一次固定文案。
+test('空闲兜底:agent 变 idle 且 live inbox 有真人时插队一次', async () => {
+  const h = createHarness({ config: { graceMs: 0, cooldownMs: 0 } })
+  h.agent.status = 'running'
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  h.agent.status = 'idle'
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 1, '真人 A 卡在 live inbox,空闲后补一次唤醒')
+  assert.equal(isQueuedResume(h.steered[0]), true)
+  assert.equal(h.sent.length, 0, '有真人排队不追加普通恢复文案')
+  // 同一 id 不重发:再次 idle 复读时 A 已登记
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 1, '同一真人 id 不重复唤醒')
+  assert.equal(h.timers.count(), 0)
+})
+
+// Given 宿主已自行开新轮, When 宽限期到点复读, Then 观察到新 turn/start 即放弃。
+test('空闲兜底:宽限期内宿主已开新轮则不插队', async () => {
+  const h = createHarness({ config: { graceMs: 5_000, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  h.emitStatus('idle')
+  await h.emit(turnStart(3, TURN + 1))
+  await idleSettle(h)
+  assert.equal(h.steered.length, 0, '宿主自己开轮后不再插队')
+  assert.equal(h.timers.count(), 0)
+})
+
+// Given 用户主动停止, When agent 转为空闲, Then 不替人补唤醒。
+test('空闲兜底:用户主动停止后空闲不插队', async () => {
+  const h = createHarness({ config: { graceMs: 0, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  await h.emit(turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'user' } }))
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 0, '用户停止是人的决定,排队也不改变')
+  assert.equal(h.sent.length, 0)
+  assert.equal(h.timers.count(), 0)
+})
+
+// Given 用户主动停止后 agent 空闲, When 真人再次开口入队而宿主仍不开轮, Then 以新输入为准唤醒一次。
+test('空闲兜底:用户停止后真人再次入队则按新输入唤醒', async () => {
+  const h = createHarness({ config: { graceMs: 0, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  await h.emit(turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'user' } }))
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 0, '停止之后真人未再开口,不替人补唤醒')
+  await h.emit(event(4, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'b', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'b', source: { kind: 'user' }, content: [] })
+  await idleSettle(h)
+  assert.equal(h.steered.length, 1, '真人再次开口即撤销先前的停止决定')
+  assert.equal(isQueuedResume(h.steered[0]), true)
+})
+
+// Given 归档或子会话, When agent 转为空闲且 live inbox 有真人, Then 不投递。
+for (const [label, options] of [
+  ['已归档', { archived: ['s1'] }],
+  ['子会话', { origin: 'subagent' }],
+]) {
+  test(`空闲兜底:${label}会话不插队`, async () => {
+    const h = createHarness({ ...options, config: { graceMs: 0, cooldownMs: 0 } })
+    await h.emit(turnStart(0, TURN))
+    await h.emit(userMessage(1))
+    await h.emit(event(2, 'agent/inbox/spliced', {
+      target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+    }))
+    h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+    h.emitStatus('idle')
+    await idleSettle(h)
+    assert.equal(h.steered.length, 0, label)
+    assert.equal(h.timers.count(), 0)
+  })
+}
+
+// Given 插件暂停, When agent 转为空闲, Then 不排兜底定时器。
+test('空闲兜底:全局暂停不排定也不投递', async () => {
+  const h = createHarness({ config: { graceMs: 0, cooldownMs: 0, paused: true } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 0)
+  assert.equal(h.timers.count(), 0, '暂停时不排兜底定时器')
+})
+
+// Given 兜底已排定, When 宽限期内进入暂停, Then 取消定时器且解除暂停后不补投。
+test('空闲兜底:宽限期内进入暂停取消定时器', async () => {
+  const h = createHarness({ config: { graceMs: 5_000, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  h.emitStatus('idle')
+  assert.equal(h.timers.count(), 1, '兜底已排定')
+  h.engine.updateConfig(resolveConfig({ graceMs: 5_000, cooldownMs: 0, paused: true }))
+  assert.equal(h.timers.count(), 0, '暂停取消兜底定时器')
+  h.engine.updateConfig(resolveConfig({ graceMs: 5_000, cooldownMs: 0 }))
+  await idleSettle(h)
+  assert.equal(h.steered.length, 0, '解除暂停不补投已取消的兜底')
+  assert.equal(h.timers.count(), 0)
+})
+
+// Given 兜底排定期间新真人 B 入队, When 到点复读, Then A、B 仍全在队才按当前队列唤醒一次。
+test('空闲兜底:排定后新真人入队仍只唤醒一次', async () => {
+  const h = createHarness({ config: { graceMs: 5_000, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  h.emitStatus('idle')
+  await h.emit(event(3, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'b', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'b', source: { kind: 'user' }, content: [] })
+  await idleSettle(h)
+  assert.equal(h.steered.length, 1, '按到点时的权威队列只唤醒一次')
+  assert.equal(isQueuedResume(h.steered[0]), true)
+})
+
+// Given 同一真人 id 已被唤醒过, When 该 id 消费后退回再入队, Then 不再重复唤醒;
+// When 全新真人 C 入队, Then 兜底记录解除,C 可再唤醒一次。
+test('空闲兜底:新真人 id 解除已唤醒登记', async () => {
+  const h = createHarness({ config: { graceMs: 0, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'a', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'a', source: { kind: 'user' }, content: [] })
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 1)
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 1, '同一 id 不重发')
+  await h.emit(event(3, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0, inserted: [{ id: 'c', source: { kind: 'user' }, content: [] }],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'c', source: { kind: 'user' }, content: [] })
+  await idleSettle(h)
+  assert.equal(h.steered.length, 2, '全新真人解除登记后再唤醒一次')
+  assert.equal(isQueuedResume(h.steered[1]), true)
+  assert.equal(h.timers.count(), 0)
+})
+
+// Given 普通回合结束、无排队真人, When agent 转为空闲, Then 不新增 steer。
+test('空闲兜底:普通回合不新增 steer', async () => {
+  const h = createHarness()
+  await h.runTurn(0, TURN, '尚未结案', { flush: false })
+  h.emitStatus('idle')
+  await drainRecovery(h)
+  assert.equal(h.steered.length, 0, '无真人排队不走兜底')
+  assert.equal(h.sent.length, 1, '普通恢复照常')
+})
+
+// Given live inbox 只有插件自己的恢复消息或回灌, When agent 空闲, Then 不触发兜底。
+test('空闲兜底:live inbox 无真人时不排定', async () => {
+  const h = createHarness({ config: { graceMs: 0, cooldownMs: 0 } })
+  await h.emit(turnStart(0, TURN))
+  await h.emit(userMessage(1))
+  await h.emit(event(2, 'agent/inbox/spliced', {
+    target: 'next-turn', start: 0,
+    inserted: [
+      { id: 'r', source: { kind: 'keep-working:resume' }, content: [] },
+      { id: 'relay', source: { kind: 'agent-message' }, content: [] },
+    ],
+  }))
+  h.agent.inbox.nextTurn.push({ id: 'r', source: { kind: 'keep-working:resume' }, content: [] })
+  h.emitStatus('idle')
+  await idleSettle(h)
+  assert.equal(h.steered.length, 0)
+  assert.equal(h.timers.count(), 0)
 })
 
 const legacyWake = {

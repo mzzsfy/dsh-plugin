@@ -9,10 +9,10 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'keep-working-test-'))
 
 import { DEFAULTS, resolveConfig } from '../src/config.mjs'
 import { createEngine } from '../src/engine.mjs'
+import { listFreshByDirectory } from '../src/discovery.mjs'
 import { pendingAfterFailure, pendingInbox, tailInbox } from '../src/inbox.mjs'
 import {
   createTraceThrottle,
-  listFreshByDirectory,
   scanStoredSessions,
 } from '../src/scan.mjs'
 
@@ -119,7 +119,7 @@ function createHarness({
       if (name === 'goals') return goals
       if (name === 'workspaceRegistry') {
         if (registryThrows) throw new Error('workspace registry is not started yet')
-        return { archivedSessionIds: archivedRead === undefined ? archived : archivedRead() }
+        return { get archivedSessionIds() { return archivedRead === undefined ? archived : archivedRead() } }
       }
       return undefined
     },
@@ -286,13 +286,12 @@ test('会话根目录不存在时视为权威空快照', async () => {
   const { mkdtempSync: mkdtemp } = await import('node:fs')
   const { tmpdir: temp } = await import('node:os')
   const { join: joinPath } = await import('node:path')
-  const { listFreshByDirectory } = await import('../src/scan.mjs')
   // 新装或被清空:home 下没有 sessions 目录
   const home = mkdtemp(joinPath(temp(), 'keep-working-nodir-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const found = listFreshByDirectory(resolveConfig(), NOW)
+    const found = await listFreshByDirectory(resolveConfig(), NOW)
     assert.deepEqual(found.items, [])
     assert.equal(found.partial, false, '目录不存在等于没有会话,不是读取失败')
   } finally {
@@ -364,14 +363,13 @@ test('会话根路径不是目录时交给持久层回退', async () => {
   const { mkdtempSync: mkdtemp, writeFileSync } = await import('node:fs')
   const { tmpdir: temp } = await import('node:os')
   const { join: joinPath } = await import('node:path')
-  const { listFreshByDirectory } = await import('../src/scan.mjs')
   const home = mkdtemp(joinPath(temp(), 'keep-working-notdir-'))
   // sessions 是普通文件:ENOTDIR 不同于 ENOENT,不能当成"没有会话"
   writeFileSync(joinPath(home, 'sessions'), 'x')
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    assert.equal(listFreshByDirectory(resolveConfig(), NOW), undefined, '非 ENOENT 应回退持久层')
+    assert.equal(await listFreshByDirectory(resolveConfig(), NOW), undefined, '非 ENOENT 应回退持久层')
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
@@ -408,7 +406,6 @@ test('单个产物缺失不算快照不完整', async () => {
   const { mkdtempSync: mkdtemp, mkdirSync, writeFileSync } = await import('node:fs')
   const { tmpdir: temp } = await import('node:os')
   const { join: joinPath } = await import('node:path')
-  const { listFreshByDirectory } = await import('../src/scan.mjs')
   const home = mkdtemp(joinPath(temp(), 'keep-working-partial-'))
   const dir = joinPath(home, 'sessions', 'ws', 'session-a')
   mkdirSync(dir, { recursive: true })
@@ -417,7 +414,7 @@ test('单个产物缺失不算快照不完整', async () => {
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const found = listFreshByDirectory(resolveConfig(), NOW)
+    const found = await listFreshByDirectory(resolveConfig(), NOW)
     assert.equal(found.partial, false, '缺少 zstd 产物不代表目录不可读')
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
@@ -1247,7 +1244,8 @@ const markedError = [...closedDanglingTail, turnEnd(4, TURN, { kind: 'error' })]
 for (const [label, events, phase, via] of [
   ['新排队消息优先于已结案的尾态', queuedCompletion, 'paused', 'steer'],
   ['空回合仅余子回灌时插队', [...silentCompletion, stepInput(4, 'agent-message')], 'paused', 'steer'],
-  ['active 正常收尾即使有排队也跳过', queuedCompletion, 'active', undefined],
+  ['active 正常收尾真人排队允许插队', queuedCompletion, 'active', 'steer'],
+  ['active 正常收尾仅恢复输入不唤醒', [...closedTail, stepInput(5, 'keep-working:resume')], 'active', undefined],
   ['active 异常边界不因标记而跳过', markedError, 'active', 'followup'],
 ]) {
   test(`跨代接管重读尾态与目标:${label}`, async () => {
@@ -1414,7 +1412,6 @@ test('目录扫描按修改时间筛出近期会话', async () => {
   const { mkdtempSync, mkdirSync, writeFileSync, utimesSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
-  const { listFreshByDirectory } = await import('../src/scan.mjs')
 
   const home = mkdtempSync(join(tmpdir(), 'keep-working-dir-'))
   const artifact = (id) => {
@@ -1433,7 +1430,7 @@ test('目录扫描按修改时间筛出近期会话', async () => {
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const found = listFreshByDirectory(resolveConfig(), NOW)
+    const found = await listFreshByDirectory(resolveConfig(), NOW)
     assert.equal(found.partial, false, '全部子项可读时快照完整')
     assert.deepEqual(found.items.map((item) => item.id), ['session-fresh'])
   } finally {
@@ -1460,7 +1457,7 @@ test('目录名是裸 UUID 时按 session- 前缀反查 exact id', async () => {
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const found = listFreshByDirectory(resolveConfig(), NOW)
+    const found = await listFreshByDirectory(resolveConfig(), NOW)
     assert.deepEqual(found.items.map((item) => item.id), [uuid])
     const asked = []
     const persistence = {
@@ -1579,7 +1576,7 @@ test('第零代与多代际产物都能被目录扫描识别', async () => {
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const found = listFreshByDirectory(resolveConfig(), NOW)
+    const found = await listFreshByDirectory(resolveConfig(), NOW)
     assert.equal(found.partial, false)
     assert.deepEqual(found.items.map((item) => item.id).sort(), ['session-v3', 'session-v5', 'session-zero'])
   } finally {
@@ -1621,7 +1618,7 @@ test('目录冷启动识别 import-* 与裸 UUID 主会话', async () => {
   }
 })
 
-test('非会话产物不参与代际筛选,不遮蔽真实产物', () => {
+test('非会话产物不参与代际筛选,不遮蔽真实产物', async () => {
   const home = mkdtempSync(join(tmpdir(), 'keep-working-artifact-'))
   const nowSeconds = NOW / 1000
   const make = (sessionId, fileName) => {
@@ -1639,7 +1636,7 @@ test('非会话产物不参与代际筛选,不遮蔽真实产物', () => {
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const found = listFreshByDirectory(resolveConfig(), NOW)
+    const found = await listFreshByDirectory(resolveConfig(), NOW)
     assert.deepEqual(found.items.map((item) => item.id), ['session-real'])
     assert.match(found.items[0].path, /session\.jsonl\.zstd$/)
   } finally {
@@ -1767,6 +1764,51 @@ test('待接管项复核:agent 正在跑回合时让路并保留待重排', asyn
   assert.equal(result.resumed, 0)
   assert.equal(pendingTakeovers.has('s1'), true, '让路不是丢弃,下一轮空闲后再投')
   assert.equal(result.complete, false, '还有待接管项时不能宣称扫完')
+})
+
+test('待接管项连续三批让路仍在交接表:不计数、不进 failed,agent 空闲后正常接管', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  let delivered = 0
+  const agent = {
+    id: 's1',
+    session: { id: 's1' },
+    status: 'running',
+    inbox: { nextTurn: [] },
+    followup: () => {
+      delivered += 1
+    },
+    steer: () => {
+      delivered += 1
+    },
+  }
+  h.agentsById.set('s1', agent)
+  const entry = { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }
+  const pendingTakeovers = new Map([['s1', entry]])
+  const progress = {}
+  const scan = () => scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+    scanProgress: progress,
+  })
+  for (let batch = 1; batch <= 3; batch += 1) {
+    const result = await scan()
+    assert.equal(delivered, 0, `第 ${batch} 批运行中的会话不得被补投`)
+    assert.equal(pendingTakeovers.get('s1'), entry, `第 ${batch} 批让路不是丢弃,条目原样保留`)
+    assert.equal(progress.failed, undefined, '让路不是候选失败')
+    assert.equal(progress.queue.has('s1'), false, '让路不按候选重试排回队列')
+    assert.equal(result.complete, false, '还有待接管项时不能宣称扫完')
+  }
+  agent.status = 'idle'
+  const result = await scan()
+  assert.equal(delivered, 1, 'agent 空闲后按原条目接管投递')
+  assert.equal(result.resumed, 1)
+  assert.equal(result.complete, true)
+  assert.equal(pendingTakeovers.has('s1'), false)
+  assert.equal(progress.failed, undefined)
 })
 
 test('待接管项投递前重放:尾态已正常结案则不补', async () => {
@@ -1995,6 +2037,44 @@ test('物化前归档集合复核失败时跳过且下一轮可重试', async ()
     seen,
   })
   assert.equal(retry.resumed, 1, '权威集合恢复后应能重试成功')
+})
+
+test('归档集合中途连续三批未就绪:不计重试次数、不进 failed,就绪后按原候选恢复', async () => {
+  let reads = 0
+  const h = createHarness({
+    records: [record('s1', danglingTail)],
+    archivedRead: () => {
+      reads += 1
+      // 轮次开头的读取就绪;物化前复核(偶数次)连续三批未就绪
+      if (reads % 2 === 0 && reads <= 6) throw new Error('workspace registry is not started yet')
+      return []
+    },
+  })
+  const progress = {}
+  const seen = new Set()
+  const scan = () => scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    seen,
+    scanProgress: progress,
+  })
+  for (let batch = 1; batch <= 3; batch += 1) {
+    const result = await scan()
+    assert.equal(result.resumed, 0, `第 ${batch} 批未就绪不得恢复`)
+    assert.equal(result.waitForArchives, true, `第 ${batch} 批应交给归档退避而不是普通重试`)
+    assert.equal(result.retry, undefined, `第 ${batch} 批不按秒重扫`)
+    assert.equal(progress.failed, undefined, '环境未就绪不是候选失败')
+    assert.equal(seen.has('s1'), false, '未裁决的会话不能被跨轮去重吞掉')
+    assert.equal(progress.queue.has('s1'), true, '候选保留给下一轮,不重新发现')
+  }
+  const recovered = await scan()
+  assert.equal(recovered.resumed, 1, '归档集合就绪后按原候选正常恢复')
+  assert.equal(recovered.complete, true)
+  assert.equal(progress.failed, undefined)
+  assert.deepEqual(h.resumed, ['s1'])
 })
 
 test('重复扫描日志按最小间隔降频', () => {
@@ -2489,7 +2569,7 @@ test('followup 失败保留待重排,下一轮投递成功后才恢复 paused �
   assert.equal(pendingTakeovers.has('s1'), false)
 })
 
-test('物化后才发现 active,即使缺 revision 也跳过带队列的正常收尾', async () => {
+test('物化后才发现 active,即使缺 revision 也允许唤醒真人队列但不写目标', async () => {
   const resumedGoals = []
   const goals = {
     get: () => ({ phase: 'active', activation: 'disarmed' }),
@@ -2506,8 +2586,9 @@ test('物化后才发现 active,即使缺 revision 也跳过带队列的正常�
   })
   assert.deepEqual(h.resumed, ['s1'])
   assert.equal(result.complete, true)
-  assert.equal(result.resumed, 0, '正常收尾的队列交给 driver')
-  assert.equal(h.sent.length, 0)
+  assert.equal(result.resumed, 1, '正常收尾仅真人排队时允许插队唤醒')
+  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent[0].via, 'steer')
   assert.deepEqual(resumedGoals, [])
 })
 

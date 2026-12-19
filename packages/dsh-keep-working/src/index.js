@@ -47,6 +47,8 @@ export function buildSection(systemPrompt) {
 
 /** 冷启动等宿主服务就绪再扫,避免与 profile 装配抢时序。 */
 const SCAN_DELAY_MS = 5_000
+const RETRY_DELAYS_MS = [SCAN_DELAY_MS, 2 * SCAN_DELAY_MS]
+const ARCHIVE_DELAYS_MS = [...RETRY_DELAYS_MS, 4 * SCAN_DELAY_MS, 8 * SCAN_DELAY_MS, 60_000]
 
 /**
  * 交接状态按 DSH_HOME 分区。热重载会换模块，尚未落盘的撤销不能随旧模块丢失。
@@ -97,6 +99,14 @@ function pruneTakeovers(store, maxAgeMs, now = Date.now()) {
   for (const [sessionId, entry] of store) {
     if ((entry?.at ?? 0) < cutoff) store.delete(sessionId)
   }
+}
+
+function sameConfig(left, right) {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  const keys = Object.keys(left)
+  if (keys.length !== Object.keys(right).length) return false
+  return keys.every((key) => Object.is(left[key], right[key]))
 }
 
 /** 面板请求体上限,防止畸形请求撑爆内存。 */
@@ -162,6 +172,7 @@ export async function apply(ctx, config) {
   // 显式请求重开一轮(启动 / 重新开启扫描 / 主动重建),与设置更新区分开
   let scanFresh = true
   let engine
+  let appliedConfig
   const currentConfig = () => resolveConfig(config, readSettings(ctx))
   let section
   // 跨代交接:旧代 resume 在途时被设置重建打断,已物化 agent 的恢复消息由新代补投
@@ -195,6 +206,7 @@ export async function apply(ctx, config) {
   const stopRuntime = (final) => {
     const remaining = releaseOwnership(final)
     stopScan(!final || remaining > 0)
+    if (streams.stopScan === stopScan) streams.stopScan = undefined
     const activeEngine = engine
     const removeSection = section
     engine = undefined
@@ -221,17 +233,27 @@ export async function apply(ctx, config) {
       cancelled: false,
       abort: new AbortController(),
       seen: new Set(),
+      progress: {},
       handoffAllowed: false,
     }
     runtime = state
-
-    const scanDeadline = Date.now() + resolved.freshMs
+    let discoveryFailures = 0
+    let archiveWaits = 0
+    let scanned = 0
+    let resumed = 0
+    const schedule = (delay) => {
+      if (runtime !== state || state.cancelled || state.scanTimer !== undefined) return
+      state.scanTimer = setTimeout(runScan, delay)
+      state.scanTimer.unref?.()
+    }
     const runScan = async () => {
+      state.scanTimer = undefined
       const scanEngine = engine
       const isActive = () => scanEngine !== undefined && streams.engine === scanEngine && runtime === state && !state.cancelled
+      let scanResult
       if (!isActive()) return
       try {
-        const result = await scanStoredSessions({
+        scanResult = await scanStoredSessions({
           ctx,
           config: resolved,
           createUserMessage,
@@ -246,31 +268,47 @@ export async function apply(ctx, config) {
           },
           signal: state.abort.signal,
           isActive,
-          canDiscover: () => Date.now() <= scanDeadline,
           isRealtimeRecovering: (id, events) => scanEngine.ownsRecovery(id, events),
           recoverFromScan: (id, events, messageId, submit) => isActive()
             ? scanEngine.recoverFromScan(id, events, messageId, submit)
             : 'pending',
+          scanProgress: state.progress,
         })
-        if (streams.engine !== engine || runtime !== state || state.cancelled) return
-        trace(`扫描收工(source=${result.source ?? 'none'}, listed=${result.listed})`)
-        if (streams.inFlightResumes.size > 0) {
-          trace(`前代仍在物化 ${streams.inFlightResumes.size} 个会话,等它落地后再补投`)
-        }
       } catch (error) {
+        if (!isActive()) return
         trace(`扫描异常 ${error instanceof Error ? error.message : String(error)}`)
         try { ctx.logger?.warn?.(`[keep-working] 启动扫描失败: ${error instanceof Error ? error.message : String(error)}`) } catch {}
+        scanResult = { retryDiscovery: true, incompleteReason: '扫描异常', remaining: state.progress.queue?.size ?? 0 }
       }
-      if (runtime === state) runtime = undefined
+      if (!isActive()) return
+      scanned += scanResult.scanned ?? 0
+      resumed += scanResult.resumed ?? 0
+      let delay
+      if (scanResult.nextBatch) delay = 0
+      else if (scanResult.retry) delay = SCAN_DELAY_MS
+      else if (scanResult.waitForArchives) delay = ARCHIVE_DELAYS_MS[archiveWaits++]
+      else if (scanResult.retryDiscovery) delay = RETRY_DELAYS_MS[discoveryFailures++]
+      const continuing = delay !== undefined || scanResult.waitForResumes
+      const status = scanResult.complete ? '收工' : continuing ? '续批' : '未完成'
+      trace(`扫描${status}(source=${scanResult.source ?? 'none'}, listed=${scanResult.listed ?? 0}, scanned=${scanned}, resumed=${resumed}, remaining=${scanResult.remaining}, handoffs=${scanResult.handoffs ?? 0}, reason=${scanResult.incompleteReason ?? '完成'})`)
+      if (delay !== undefined) return schedule(delay)
+      if (scanResult.waitForResumes) {
+        // 等宿主物化落地(含拒绝)再排下一批,不轮询、不阻塞本轮,也给旧代留下登记交接项的时间。
+        const wake = () => schedule(0)
+        if (inFlightResumes.size) Promise.race(inFlightResumes.values()).then(wake, wake)
+        else wake()
+        return
+      }
+      runtime = undefined
     }
-    state.scanTimer = setTimeout(runScan, SCAN_DELAY_MS)
-    state.scanTimer.unref?.()
+    schedule(SCAN_DELAY_MS)
   }
 
   try {
     // Cordis 重启和最终卸载都在 UNLOADING 清理，只有最终卸载会事先清空 uid。
     ctx.effect(() => () => stopRuntime(!setupComplete || ctx.fiber?.uid === null), 'keep-working lifecycle')
     const resolved = currentConfig()
+    appliedConfig = resolved
     const promptApi = ctx.get('systemPrompt')
     if (typeof promptApi?.section === 'function' && typeof promptApi?.getSectionOrder === 'function') {
       section = promptApi.section(buildSection(promptApi))
@@ -282,6 +320,8 @@ export async function apply(ctx, config) {
     })
     streams.journalState ??= { changes: new Map(), cancelUnrestored: false }
     engine = createEngine({ ctx, config: resolved, createUserMessage, probe: probeConnectivity, journal, journalState: streams.journalState })
+    streams.stopScan?.(true)
+    streams.stopScan = stopScan
     streams.engine?.dispose()
     streams.engine = engine
     engine.attach()
@@ -314,6 +354,8 @@ export async function apply(ctx, config) {
       if (ctx.fiber?.state !== FIBER_STATE_ACTIVE) return
       try {
         const resolved = currentConfig()
+        if (sameConfig(appliedConfig, resolved)) return
+        appliedConfig = resolved
         engine.updateConfig(resolved)
         refreshScan(resolved)
       } catch (error) {

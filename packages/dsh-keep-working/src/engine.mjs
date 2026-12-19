@@ -19,7 +19,15 @@ import {
   messagesIn,
   producedEvidence,
 } from './goal-gate.mjs'
-import { hasPendingMessage, pendingAfterFailure, QUEUED_RESUME_TEXT, submitRecovery, RESUME_SOURCE } from './inbox.mjs'
+import {
+  hasPendingHuman,
+  hasPendingMessage,
+  pendingHumanIds,
+  pendingAfterFailure,
+  QUEUED_RESUME_TEXT,
+  submitRecovery,
+  RESUME_SOURCE,
+} from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { coldResumeReason, goalViewOf, resumeText, tailVerdict } from './scan.mjs'
 import { randomUUID } from 'node:crypto'
@@ -159,6 +167,9 @@ export function createEngine({
         seenHumanIds: new Set(),
         // 在途观察计数:回收闲置状态时不得删掉正在判定的会话
         busy: 0,
+        // 真人排队唤醒的空闲兜底:定时器与已唤醒的真人消息 id
+        fallbackTimer: undefined,
+        fallbackIds: new Set(),
       }
       states.set(sessionId, state)
       pruneStates(sessionId)
@@ -253,6 +264,8 @@ export function createEngine({
   function resetForHuman(sessionId, state, id) {
     state.seenHumanIds.add(id)
     state.reconciledSeq = undefined
+    // 新真人到来即解除兜底的已唤醒登记,避免同一集合永久命中而不唤醒
+    state.fallbackIds.clear()
     if (state.consecutive > 0) log(`${sessionId}: 用户介入,连续计数清零`)
     resetRecoveryCounters(state)
   }
@@ -382,6 +395,69 @@ export function createEngine({
     if (state.verifyTimer === undefined) return
     timers.clearTimeout(state.verifyTimer)
     state.verifyTimer = undefined
+  }
+
+  function clearHumanFallback(state) {
+    if (state.fallbackTimer === undefined) return
+    timers.clearTimeout(state.fallbackTimer)
+    state.fallbackTimer = undefined
+  }
+
+  const sameIds = (left, right) => left.size === right.size && [...left].every((id) => right.has(id))
+
+  const liveHumanIds = (agent) => new Set([...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])]
+    .filter((message) => message?.source?.kind === 'user')
+    .map((message) => message.id)
+    .filter((id) => typeof id === 'string' && id !== ''))
+
+  async function runHumanFallback(session, state, version, seq) {
+    state.fallbackTimer = undefined
+    // 观察游标不可信时不投:不能拿 -1 当基线,否则全部历史事件都会被当成新变化
+    if (disposed || config.paused || !Number.isSafeInteger(seq) || state.version !== version ||
+        state.recovery !== undefined || state.pending !== undefined || state.pendingTimer !== undefined) return
+    try {
+      const agent = ctx.agents.get(session.id)
+      if (agent === undefined || agent.status !== 'idle' || isSubagent(agent.session ?? session) || isSessionArchived(session.id)) return
+      const view = await observeSession(session.id)
+      if (disposed || config.paused || state.version !== version || state.recovery !== undefined ||
+          state.pending !== undefined || state.pendingTimer !== undefined) return
+      if (view === undefined || isDerivedSessionHeader(view.header)) return
+      if (ctx.agents.get(session.id) !== agent || agent.status !== 'idle' || isSessionArchived(session.id)) return
+      const humanIds = pendingHumanIds(view.events)
+      const inboxIds = liveHumanIds(agent)
+      if (humanIds.size === 0 || !sameIds(humanIds, inboxIds) || [...humanIds].every((id) => state.fallbackIds.has(id))) return
+      const cursor = Number.isSafeInteger(view.cursor) ? view.cursor : view.events.at(-1)?.seq
+      if (!Number.isSafeInteger(cursor) || !Number.isSafeInteger(agent.session?.seq) || agent.session.seq - 1 !== cursor) return
+      // 观察基线之后只要出现过新回合、恢复源入队、撤销 splice 或非宿主取消的收尾,就不是"卡住的真人唤醒"
+      if (view.events.some((item) => item.seq > seq && item.type === 'turn/start')) return
+      if (view.events.some((item) => item.seq > seq && item.type === 'user/message' && item.data?.source?.kind === RESUME_SOURCE)) return
+      if (view.events.some((item) => item.seq > seq && item.type === 'agent/inbox/spliced' &&
+          Number.isSafeInteger(item.data?.removedCount) && item.data.removedCount > 0 && (item.data.inserted?.length ?? 0) === 0)) return
+      if (view.events.some((item) => item.seq > seq && item.type === 'turn/end' &&
+          item.data?.reason?.kind === 'aborted' && !isHostCancel(item.data.reason))) return
+      // 用户主动停止晚于最后一批真人入队:排队是人的决定,不替人补唤醒;
+      // 停止之后真人又开口,则以新输入为准
+      const latest = boundaryOf(view.events)
+      if (latest?.type === 'turn/end' && latest.data?.reason?.kind === 'aborted' && !isHostCancel(latest.data.reason) &&
+          !view.events.some((item) => item.seq > latest.seq && item.type === 'agent/inbox/spliced' &&
+            item.data?.inserted?.some((message) => message?.source?.kind === 'user'))) return
+      const message = createUserMessage({ content: [{ type: 'text', text: QUEUED_RESUME_TEXT }], source: { kind: RESUME_SOURCE } })
+      submitRecovery(ctx, agent, message, true, config)
+      for (const id of humanIds) state.fallbackIds.add(id)
+    } catch {}
+  }
+
+  /** 宿主 Session 没有 events 属性,agent/status 的观察基线只能取下一序号减一。 */
+  const lastSeqOf = (agent) => Number.isSafeInteger(agent?.session?.seq) ? agent.session.seq - 1 : undefined
+
+  function scheduleHumanFallback(session, state, seq) {
+    if (disposed || config.paused || state.fallbackTimer !== undefined || state.recovery !== undefined ||
+        state.pending !== undefined || state.pendingTimer !== undefined) return
+    const agent = ctx.agents.get(session.id)
+    if (agent?.status !== 'idle' || isSubagent(agent.session ?? session) || liveHumanIds(agent).size === 0) return
+    const version = state.version
+    state.fallbackTimer = timers.setTimeout(() => void runHumanFallback(session, state, version, seq), config.graceMs)
+    state.fallbackTimer?.unref?.()
   }
 
   function scheduleAdmitVerify(session, state, recovery, delay, attempt = 0) {
@@ -543,8 +619,12 @@ export function createEngine({
     let view
     if (agent && agent !== state.dying && goals) view = goals.get(agent)
     if (view === undefined) view = goalViewOf(events)
-    // 活动目标正常收尾不归插件管;异常边界照常给出恢复决定
-    if (goalOwnsRecovery(view) && !isRecoveryBoundary(event)) return undefined
+    // 活动目标正常收尾通常不归插件管;但确有真人 durable inbox 时补一次 queued steer。
+    if (goalOwnsRecovery(view) && !isRecoveryBoundary(event)) {
+      const reason = event?.data?.reason ?? {}
+      if (reason.kind !== 'completed' || !hasPendingHuman(events)) return undefined
+      return { reason: 'queued', text: QUEUED_RESUME_TEXT, queued: true, wasActive: true }
+    }
     if (state.recovery?.cold) return coldDecision(events, view)
     return recoveryTail(event, events, view, snapshot)
   }
@@ -763,16 +843,19 @@ export function createEngine({
         for (const message of fresh) {
           resetForHuman(session.id, state, message.id)
         }
+        scheduleHumanFallback(session, state, event.seq)
         break
       }
       case 'turn/start':
         state.version += 1
+        clearHumanFallback(state)
         state.dying = undefined
         cancelPending(state, '新回合开始')
         finishRecovery(state)
         return
       case 'turn/end': {
         state.version += 1
+        clearHumanFallback(state)
         cancelPending(state, '回合结束')
         finishRecovery(state)
         const reason = event.data?.reason
@@ -883,7 +966,7 @@ export function createEngine({
     schedule(session, state, decision, events, dueAt)
   }
 
-  function restoreRecoveries() {
+  function restoreRecoveries(attempt = 0) {
     if (journalTimer !== undefined) timers.clearTimeout(journalTimer)
     journalTimer = undefined
     if (disposed || journal === undefined) return
@@ -900,7 +983,7 @@ export function createEngine({
       onReadError(error)
     }
     if (incomplete) {
-      journalTimer = timers.setTimeout(restoreRecoveries, retryDelay(OBSERVE_RETRY_MS.length))
+      journalTimer = timers.setTimeout(() => restoreRecoveries(attempt + 1), retryDelay(attempt))
       journalTimer?.unref?.()
     }
     const byId = new Map(entries.map((entry) => [entry.id, entry]))
@@ -981,9 +1064,11 @@ export function createEngine({
     if (unregister !== undefined) return unregister
     const offSession = ctx.on('session/event', onSessionEvent)
     const offDisposed = ctx.on?.('agent/disposed', onAgentDisposed)
+    const offStatus = ctx.on?.('agent/status', onAgentStatus)
     unregister = () => {
       offSession?.()
       offDisposed?.()
+      offStatus?.()
     }
     restoreRecoveries()
     return unregister
@@ -1000,12 +1085,20 @@ export function createEngine({
     }
   }
 
+  function onAgentStatus({ agent, status }) {
+    if (disposed || agent === undefined || status !== 'idle') return
+    const state = states.get(agent.id)
+    if (state === undefined) return
+    scheduleHumanFallback(agent.session, state, lastSeqOf(agent))
+  }
+
   function dispose() {
     disposed = true
     if (journalTimer !== undefined) timers.clearTimeout(journalTimer)
     if (cleanupTimer !== undefined) timers.clearTimeout(cleanupTimer)
     for (const state of states.values()) {
       clearAdmitVerify(state)
+      clearHumanFallback(state)
       cancelPending(state, '插件卸载')
     }
     states.clear()
@@ -1026,6 +1119,7 @@ export function createEngine({
     for (const state of states.values()) {
       state.version += 1
       clearAdmitVerify(state)
+      clearHumanFallback(state)
       cancelPending(state, '插件已暂停')
       const entry = state.recovery
       state.recovery = undefined
