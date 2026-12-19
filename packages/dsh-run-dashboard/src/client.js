@@ -2682,7 +2682,10 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           if (kind === null || seqOrderOf(frame.runSeq, seqRef.current) === 'stale') return
           // 终结帧结束的是这一代的输出帧流
           if (kind === 'end') {
-            if (frame.reason === 'cleared') return
+            if (['cleared', 'cancelled', 'interrupted'].includes(frame.reason) && !frame.instanceId) {
+              onGenerationRef.current(frame.runSeq, kind, frame)
+              return
+            }
             terminalSeq.current = frame.runSeq
             if (frame.reason === 'abandoned') stopFollow()
             if (typeof frame.instanceId === 'string' && frame.instanceId !== '') {
@@ -3074,6 +3077,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         selectedRunId: null,
         selectedWorkspacePath: null,
         selectedConfigId: null,
+        selectedDisplay: null,
         openLogRunId: null,
         // 行操作被拒的原因:只给当前选中对象那一条,保留到下一次重新读取(r24 L522)
         rejected: null,
@@ -3174,6 +3178,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           if (pageSession.runsReady === true) void replayRuns(++pageSession.replayToken)
         }
         pageSession.state = { ...pageSession.state, runs: next }
+        if (kind === 'end') correctSelection()
         bump()
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
@@ -3227,6 +3232,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           })
           if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = new Map()
           pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
+          if (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable) correctSelection()
           // 重新读取只丢弃已经不成立的结束提示,不补发(需求第 2 节)
           pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
             runs: pageSession.state.runs,
@@ -3307,6 +3313,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
               runsLoaded: true,
             }
             noteEndNotice(frame, before, next)
+            if (next !== before) correctSelection()
             bump()
           },
           error: () => {
@@ -3368,10 +3375,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         for (const frame of residue) {
           pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) }
         }
-        const selected = pageSession.openLogRunId
-        if (selected !== null && pageSession.state.runs.every((run) => run.runId !== selected)) {
-          pageSession.openLogRunId = null
-        }
+        if (read.ok || residue.length) correctSelection()
         bump()
       }, [])
       useEffect(() => {
@@ -4033,38 +4037,38 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const cancelRestartForPanel = async (record, label) => {
         return await commitConfig('restart', { runId: record.runId, configId: record.configId, label, cancelRestart: true })
       }
-      // 选择消失表:只对已加载工作区名下的选择生效,其他工作区的选中实例离开 running 时选择保留
-      const correctSelection = () => {
-        if (pageSession.selectedRunId === null && pageSession.selectedConfigId === null) return
-        const loaded = pageSession.state.loaded
-        const workspacePath = pageSession.selectedWorkspacePath
-        const stillThere = pageSession.selectedRunId === null
-          ? null
-          : pageSession.state.runs.find((run) => run.runId === pageSession.selectedRunId) ?? null
-        if (loaded === null || workspacePath !== loaded.path) {
-          // 其他工作区的选中实例:记录还在就什么都不动;记录被删才回到未选中
-          if (stillThere !== null || pageSession.selectedRunId === null) return
-          pageSession.selectedRunId = null
-          pageSession.openLogRunId = null
-          return
+      // 重读、重放和实时帧共用同一张选择表。只记住被选配置的展示名和归属，不跨工作区借用同 ID。
+      function correctSelection() {
+        const { workspacePath, runId, configId } = selectionOf(pageSession)
+        const { runs, configs, loaded, storeCorrupted, loadState } = pageSession.state
+        if (storeCorrupted || (runId === null && configId === null)) return
+        if (workspacePath === loaded?.path && loadState === 'ok') {
+          rememberDisplay(workspacePath, configs.find(item => item.configId === configId))
         }
+        const display = selectedDisplay()
         const next = nextSelection({
-          workspacePath,
-          runId: pageSession.selectedRunId,
-          configId: pageSession.selectedConfigId,
-          runs: pageSession.state.runs.filter((run) => run.workspace === workspacePath),
-          configIds: new Set(pageSession.state.configs.map((config) => config.configId)),
+          workspacePath, runId, configId,
+          runs: runs.filter(run => run.workspace === workspacePath),
+          configIds: new Set(display ? [configId] : []),
         })
         if (next === null) {
           pageSession.selectedWorkspacePath = null
           pageSession.selectedRunId = null
           pageSession.selectedConfigId = null
+          pageSession.selectedDisplay = null
           pageSession.openLogRunId = null
           return
         }
         pageSession.selectedRunId = next.runId
         pageSession.selectedConfigId = next.configId
         pageSession.openLogRunId = next.runId === null ? `${IDLE_PREFIX}${next.configId}` : next.runId
+      }
+      function rememberDisplay(workspace, config) {
+        pageSession.selectedDisplay = config ? { workspace, configId: config.configId, label: config.label ?? config.name ?? config.configId } : null
+      }
+      function selectedDisplay() {
+        const entry = pageSession.selectedDisplay
+        return entry?.workspace === pageSession.selectedWorkspacePath && entry?.configId === pageSession.selectedConfigId ? entry : null
       }
       // 点一行就是选中并打开日志;再点当前正选中的那一行不执行矩阵任何一行
       const selectRow = (row) => {
@@ -4084,6 +4088,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         if (same) return
         pageSession.selectedWorkspacePath = loaded.path
         pageSession.selectedConfigId = configId
+        rememberDisplay(loaded.path, row.config)
         if (row.record !== null) {
           pageSession.selectedRunId = row.record.runId
           pageSession.openLogRunId = row.record.runId
@@ -4192,6 +4197,14 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         pageSession.selectedRunId = record.runId
         pageSession.openLogRunId = record.runId
         pageSession.rejected = null
+        rememberDisplay(record.workspace, null)
+        if (record.workspace !== pageSession.state.loaded?.path && record.configId) {
+          const generation = pageGeneration
+          void fetchJson(`/runs/${encodeURIComponent(record.runId)}/display`, {}, pageSession.state.loaded?.id).then(result => {
+            if (generation !== pageGeneration || pageSession.selectedRunId !== record.runId || pageSession.state.loaded?.path === record.workspace) return
+            if (result?.ok && result.config?.configId === record.configId) rememberDisplay(record.workspace, result.config)
+          }).catch(() => {})
+        }
         bump()
       }
       // 结束提示的「查看详情」:选择切到这条记录、日志按打开流程加载、这一行临时显示,提示随之移除
@@ -4393,10 +4406,9 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true })
       const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0)
       const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
-      const idleLogConfig = openLogRun === null && typeof pageSession.openLogRunId === 'string' && isIdleRunId(pageSession.openLogRunId)
-        ? rows.configs.find((config) => config.configId === pageSession.openLogRunId.slice(IDLE_PREFIX.length)) ?? null
-        : null
-      const foreignLog = openLogRun !== null && openLogRun.workspace !== state.loaded?.path
+      const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath
+      const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path
+      const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? selectedDisplay() : null
       const openLogConfig = openLogRun === null || foreignLog ? null : displayConfigs.find((config) => config.configId === openLogRun.configId) ?? null
       const openLogLabel = openLogRun === null
         ? idleLogConfig?.label ?? null
@@ -5170,7 +5182,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
               tail: logTail,
               corrupted: storeCorrupted,
               onGeneration: reportGeneration,
-              label: foreignLog ? [openLogRun.workspace, openLogLabel].filter(Boolean).join(' · ') : openLogLabel,
+              label: foreignLog ? [logWorkspace, openLogLabel].filter(Boolean).join(' · ') : openLogLabel,
               noRecord: idleLogConfig !== null,
               // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
               onDeepOpen: (frozen) => {

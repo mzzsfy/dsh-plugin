@@ -6253,10 +6253,9 @@ ${confirmOverwriteText({
       return null;
     }
     if (configId === null || configId === void 0) return null;
-    if (configIds.has(configId)) return { workspacePath, runId: null, configId };
     const record = records.find((item) => item.configId === configId) ?? null;
     if (record !== null) return { workspacePath, runId: record.runId, configId: recordConfigOf(record) };
-    return null;
+    return configIds.has(configId) ? { workspacePath, runId: null, configId } : null;
   }
   var recordConfigOf = (record) => typeof record?.configId === "string" ? record.configId : null;
   function rejectOf({ configId, label, result }) {
@@ -10321,7 +10320,10 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             const kind = frameSourceOf(frame);
             if (kind === null || seqOrderOf(frame.runSeq, seqRef.current) === "stale") return;
             if (kind === "end") {
-              if (frame.reason === "cleared") return;
+              if (["cleared", "cancelled", "interrupted"].includes(frame.reason) && !frame.instanceId) {
+                onGenerationRef.current(frame.runSeq, kind, frame);
+                return;
+              }
               terminalSeq.current = frame.runSeq;
               if (frame.reason === "abandoned") stopFollow();
               if (typeof frame.instanceId === "string" && frame.instanceId !== "") {
@@ -10653,6 +10655,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           selectedRunId: null,
           selectedWorkspacePath: null,
           selectedConfigId: null,
+          selectedDisplay: null,
           openLogRunId: null,
           // 行操作被拒的原因:只给当前选中对象那一条,保留到下一次重新读取(r24 L522)
           rejected: null,
@@ -10747,6 +10750,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             if (pageSession.runsReady === true) void replayRuns(++pageSession.replayToken);
           }
           pageSession.state = { ...pageSession.state, runs: next };
+          if (kind === "end") correctSelection();
           bump();
         }, []);
         const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
@@ -10795,6 +10799,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             });
             if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = /* @__PURE__ */ new Map();
             pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
+            if (pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
               runs: pageSession.state.runs,
               loadedPath: pageSession.state.loaded?.path ?? null
@@ -10869,6 +10874,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                 runsLoaded: true
               };
               noteEndNotice(frame, before, next);
+              if (next !== before) correctSelection();
               bump();
             },
             error: () => {
@@ -10928,10 +10934,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           for (const frame of residue) {
             pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) };
           }
-          const selected = pageSession.openLogRunId;
-          if (selected !== null && pageSession.state.runs.every((run) => run.runId !== selected)) {
-            pageSession.openLogRunId = null;
-          }
+          if (read.ok || residue.length) correctSelection();
           bump();
         }, []);
         useEffect(() => {
@@ -11578,35 +11581,40 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const cancelRestartForPanel = async (record, label) => {
           return await commitConfig("restart", { runId: record.runId, configId: record.configId, label, cancelRestart: true });
         };
-        const correctSelection = () => {
-          if (pageSession.selectedRunId === null && pageSession.selectedConfigId === null) return;
-          const loaded = pageSession.state.loaded;
-          const workspacePath = pageSession.selectedWorkspacePath;
-          const stillThere = pageSession.selectedRunId === null ? null : pageSession.state.runs.find((run) => run.runId === pageSession.selectedRunId) ?? null;
-          if (loaded === null || workspacePath !== loaded.path) {
-            if (stillThere !== null || pageSession.selectedRunId === null) return;
-            pageSession.selectedRunId = null;
-            pageSession.openLogRunId = null;
-            return;
+        function correctSelection() {
+          const { workspacePath, runId, configId } = selectionOf(pageSession);
+          const { runs, configs, loaded, storeCorrupted: storeCorrupted2, loadState } = pageSession.state;
+          if (storeCorrupted2 || runId === null && configId === null) return;
+          if (workspacePath === loaded?.path && loadState === "ok") {
+            rememberDisplay(workspacePath, configs.find((item) => item.configId === configId));
           }
+          const display = selectedDisplay();
           const next = nextSelection({
             workspacePath,
-            runId: pageSession.selectedRunId,
-            configId: pageSession.selectedConfigId,
-            runs: pageSession.state.runs.filter((run) => run.workspace === workspacePath),
-            configIds: new Set(pageSession.state.configs.map((config) => config.configId))
+            runId,
+            configId,
+            runs: runs.filter((run) => run.workspace === workspacePath),
+            configIds: new Set(display ? [configId] : [])
           });
           if (next === null) {
             pageSession.selectedWorkspacePath = null;
             pageSession.selectedRunId = null;
             pageSession.selectedConfigId = null;
+            pageSession.selectedDisplay = null;
             pageSession.openLogRunId = null;
             return;
           }
           pageSession.selectedRunId = next.runId;
           pageSession.selectedConfigId = next.configId;
           pageSession.openLogRunId = next.runId === null ? `${IDLE_PREFIX}${next.configId}` : next.runId;
-        };
+        }
+        function rememberDisplay(workspace, config) {
+          pageSession.selectedDisplay = config ? { workspace, configId: config.configId, label: config.label ?? config.name ?? config.configId } : null;
+        }
+        function selectedDisplay() {
+          const entry = pageSession.selectedDisplay;
+          return entry?.workspace === pageSession.selectedWorkspacePath && entry?.configId === pageSession.selectedConfigId ? entry : null;
+        }
         const selectRow = (row) => {
           const loaded = pageSession.state.loaded;
           if (loaded === null && row.kind !== "other") return;
@@ -11619,6 +11627,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           if (same2) return;
           pageSession.selectedWorkspacePath = loaded.path;
           pageSession.selectedConfigId = configId;
+          rememberDisplay(loaded.path, row.config);
           if (row.record !== null) {
             pageSession.selectedRunId = row.record.runId;
             pageSession.openLogRunId = row.record.runId;
@@ -11718,6 +11727,15 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           pageSession.selectedRunId = record.runId;
           pageSession.openLogRunId = record.runId;
           pageSession.rejected = null;
+          rememberDisplay(record.workspace, null);
+          if (record.workspace !== pageSession.state.loaded?.path && record.configId) {
+            const generation = pageGeneration;
+            void fetchJson(`/runs/${encodeURIComponent(record.runId)}/display`, {}, pageSession.state.loaded?.id).then((result) => {
+              if (generation !== pageGeneration || pageSession.selectedRunId !== record.runId || pageSession.state.loaded?.path === record.workspace) return;
+              if (result?.ok && result.config?.configId === record.configId) rememberDisplay(record.workspace, result.config);
+            }).catch(() => {
+            });
+          }
           bump();
         };
         const viewEndNotice = (runId) => {
@@ -11901,8 +11919,9 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true });
         const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0);
         const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
-        const idleLogConfig = openLogRun === null && typeof pageSession.openLogRunId === "string" && isIdleRunId(pageSession.openLogRunId) ? rows.configs.find((config) => config.configId === pageSession.openLogRunId.slice(IDLE_PREFIX.length)) ?? null : null;
-        const foreignLog = openLogRun !== null && openLogRun.workspace !== state.loaded?.path;
+        const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath;
+        const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path;
+        const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? selectedDisplay() : null;
         const openLogConfig = openLogRun === null || foreignLog ? null : displayConfigs.find((config) => config.configId === openLogRun.configId) ?? null;
         const openLogLabel = openLogRun === null ? idleLogConfig?.label ?? null : openLogConfig?.label ?? (openLogRun.configLabel ?? openLogRun.configId ?? null);
         const columns = width >= LIST_MIN_WIDTH + LOG_MIN_WIDTH + SPLITTER_HEIGHT + 2;
@@ -12642,7 +12661,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                 tail: logTail,
                 corrupted: storeCorrupted,
                 onGeneration: reportGeneration,
-                label: foreignLog ? [openLogRun.workspace, openLogLabel].filter(Boolean).join(" · ") : openLogLabel,
+                label: foreignLog ? [logWorkspace, openLogLabel].filter(Boolean).join(" · ") : openLogLabel,
                 noRecord: idleLogConfig !== null,
                 // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
                 onDeepOpen: (frozen) => {

@@ -124,11 +124,10 @@ export function nextSelection({ workspacePath, runId, configId, runs = [], confi
     return null
   }
   if (configId === null || configId === undefined) return null
-  if (configIds.has(configId)) return { workspacePath, runId: null, configId }
-  // 选中的配置被删除:名下有未清理记录就切到那条,否则回到未选中
+  // 配置行出现第一条记录后改选它，包括断线期间的启动和删除配置后留下的孤儿。
   const record = records.find((item) => item.configId === configId) ?? null
   if (record !== null) return { workspacePath, runId: record.runId, configId: recordConfigOf(record) }
-  return null
+  return configIds.has(configId) ? { workspacePath, runId: null, configId } : null
 }
 
 const recordConfigOf = (record) => (typeof record?.configId === 'string' ? record.configId : null)
