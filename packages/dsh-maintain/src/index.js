@@ -70,6 +70,11 @@ export const RELEASE_NOTES_CACHE_MAX = 20
 // 响应发出到执行退出的延迟:保证浏览器收到回执并进入重启等待态,进程才离场;
 // 导出仅供测试计算延迟窗口等待时长
 export const RESTART_DELAY_MS = 2 * 1000
+// 退出前持久化屏障的单次等待上限,失败时让调用方保留重试机会。
+export const RESTART_FLUSH_TIMEOUT_MS = 5 * 1000
+// 持久化屏障的最多次数:路由受理阶段与退出窗口共用同一常量——pre-step 等待者已保证
+// 窗口内新领取的输入静止,一次变化后重刷即可稳定,受理与退出不该给出两套耐久口径
+export const RESTART_FLUSH_RETRIES = 3
 // 主动重启的退出码:取 sysexits EX_TEMPFAIL(临时失败,稍后重试),即"按计划离场、应当被拉起"。
 // 不能用 0——进程管理器按退出码决定是否拉起:systemd 默认 Restart=on-failure、
 // supervisord 默认 autorestart=unexpected + exitcodes=0 都把 0 视为正常退出而不重启,
@@ -291,6 +296,7 @@ function maintenanceGate(prefix) {
   const gate = {
     upgrade: { running: false, last: null, profileId: null },
     upgradeStarting: false, restoringPlugins: false, restartChecking: false, restartScheduled: false, active: false,
+    pauseWaiters: new Set(),
   }
   if (key !== null) maintenanceByPrefix.set(key, gate)
   return gate
@@ -565,6 +571,54 @@ export function apply(ctx, config, dependencies = {}) {
     ? dependencies.runningInstall
     : runningInstallForProcess(installAnchor)
   const maintenance = maintenanceGate(managedInstall.prefix)
+  // 共享门闩按安装前缀生存,HMR 换代时旧代等待者也必须收敛。
+  const pauseWaiters = maintenance.pauseWaiters ??= new Set()
+  const waiterOwner = {}
+  maintenance.flushEpoch ??= 0
+  ctx.effect(
+    () => ctx.on('agent/inbox/claimed', () => { maintenance.flushEpoch += 1 }),
+    'maintain claimed-input durability epoch',
+  )
+  ctx.effect(
+    () => ctx.on('session/event', (_session, event) => {
+      if (event?.type === 'agent/inbox/spliced') maintenance.flushEpoch += 1
+    }),
+    'maintain inbox-splice durability epoch',
+  )
+  function resumeNewTurns() {
+    maintenance.active = false
+    for (const waiter of [...pauseWaiters]) waiter.resume()
+  }
+  function cancelPausedTurns(error) {
+    for (const waiter of [...pauseWaiters]) {
+      if (waiter.owner === waiterOwner) waiter.cancel(error)
+    }
+  }
+  function waitForMaintenance(signal, next) {
+    return new Promise((resolve, reject) => {
+      const waiter = { owner: waiterOwner, resume: null, cancel: null }
+      const finish = (error) => {
+        if (!pauseWaiters.has(waiter)) return
+        pauseWaiters.delete(waiter)
+        signal.removeEventListener?.('abort', abort)
+        if (error !== undefined || signal.aborted) reject(error ?? signal.reason)
+        else resolve(Promise.resolve().then(next))
+      }
+      waiter.resume = () => finish()
+      waiter.cancel = (error) => finish(error)
+      const abort = () => finish(signal.reason ?? new Error('pre-step signal aborted'))
+      pauseWaiters.add(waiter)
+      signal.addEventListener?.('abort', abort, { once: true })
+      if (signal.aborted) abort()
+    })
+  }
+  function readSessionPersistence() {
+    try {
+      return { service: ctx.get('sessionPersistence'), error: null }
+    } catch (error) {
+      return { service: undefined, error }
+    }
+  }
   // 显式暂停契约(F08):维护态即"已切换/切换中、当前暂停、重启后可用";
   // pre-step 拒绝携带结构化说明,与 status 快照/审计同口径。
   // 宿主把 pre-step 作为事件派发(官方消费方一律 ctx.on),没有 hooks 服务面
@@ -585,6 +639,13 @@ export function apply(ctx, config, dependencies = {}) {
     () => ctx.on('agent/pre-step', ({ step, messages, signal }, next) => {
       if (!maintenance.active || signal.aborted) return next()
       if (!startsTurn(step) || isGoalRound(messages)) return next()
+      // 此时宿主已 claim。拒绝会直接丢弃输入;保持未开步,由宿主在中断恢复时退还原件。
+      const { service: persistence } = readSessionPersistence()
+      if (typeof persistence?.flush === 'function'
+          && Array.isArray(messages)
+          && messages.some(message => typeof message?.id === 'string' && message.id !== '')) {
+        return waitForMaintenance(signal, next)
+      }
       return Promise.resolve({ kind: 'reject', message: PAUSED_MESSAGE })
     }),
     'maintain pause gate',
@@ -920,7 +981,10 @@ export function apply(ctx, config, dependencies = {}) {
   }
 
   let disposed = false
-  ctx.effect(() => () => { disposed = true }, 'dsh-maintain upgrade guard')
+  ctx.effect(() => () => {
+    disposed = true
+    cancelPausedTurns(new Error('维护插件已卸载，已取消等待中的新回合'))
+  }, 'dsh-maintain upgrade guard')
   ctx.effect(() => {
     let cancelled = false
     void Promise.all([profileIdReady, runningVersionReady]).then(async ([profileId]) => {
@@ -976,9 +1040,37 @@ export function apply(ctx, config, dependencies = {}) {
     ? dependencies.exitHost
     : (code) => process.exit(code)
 
+  async function flushSessionsBeforeExit({ retries = RESTART_FLUSH_RETRIES } = {}) {
+    const { service: persistence, error: serviceError } = readSessionPersistence()
+    if (serviceError) return { ok: false, available: true, error: serviceError }
+    if (typeof persistence?.flush !== 'function') return { ok: true, available: false }
+    let lastError
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      const epoch = maintenance.flushEpoch
+      let timeout
+      try {
+        await Promise.race([
+          persistence.flush(),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error('sessionPersistence.flush 超时')), RESTART_FLUSH_TIMEOUT_MS)
+          }),
+        ])
+        if (epoch === maintenance.flushEpoch) return { ok: true, available: true }
+        lastError = new Error('flush 期间会话输入发生变化')
+      } catch (error) {
+        lastError = error
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout)
+      }
+    }
+    return { ok: false, available: true, error: lastError }
+  }
+
   // 宿主退出调度唯一入口:手动重启(HTTP 入口)与升级落定(内部入口)共用,
-  // 置双向互斥标记、留审计、延迟终止进程。调度窗口内升级被 409,手动重启幂等
-  function scheduleHostExit({ detail, delayMs, afterExit = () => {} }) {
+  // 置双向互斥标记、留审计、延迟终止进程。调度窗口内升级被 409,手动重启幂等。
+  // 手动重启的窗口屏障按 RESTART_FLUSH_RETRIES 有限重试:窗口内 splice/claim 只是让本轮
+  // 屏障作废,重刷即可稳定;只有真正耗尽才取消重启,耗尽即释放门闩允许再次发起
+  function scheduleHostExit({ detail, delayMs, afterExit = () => {}, protective = false }) {
     maintenance.restartScheduled = true
     maintenance.active = true
     audit('restart', 'triggered', detail + ' delayMs=' + delayMs)
@@ -988,7 +1080,25 @@ export function apply(ctx, config, dependencies = {}) {
     // 自动继续只认非人为中断(error/interrupted/max-tokens),重启后不会续跑;
     // 直接终止进程让日志停在 turn/start,下次启动由 interruptedTurnClosers 补 interrupted 后续跑
     setTimeout(async () => {
-      await drainManagedStateWrites()
+      let flushed
+      try {
+        await drainManagedStateWrites()
+        flushed = await flushSessionsBeforeExit({ retries: RESTART_FLUSH_RETRIES })
+      } catch (error) {
+        flushed = { ok: false, available: true, error }
+      }
+      // 手动重启耗尽重试:取消本次重启并释放门闩,维护态复位,等待者放行,允许重试
+      if (!flushed.ok && !protective) {
+        console.warn('[dsh-maintain] 重启前会话持久化失败,取消本次重启: ' + singleLine(flushed.error?.message ?? flushed.error))
+        audit('restart', 'flush-failed', detail)
+        maintenance.restartScheduled = false
+        resumeNewTurns()
+        return
+      }
+      if (!flushed.ok) {
+        console.warn('[dsh-maintain] 切槽后重启前会话持久化仍失败,执行保护性退出: ' + singleLine(flushed.error?.message ?? flushed.error))
+        audit('restart', 'flush-failed-protective-exit', detail)
+      }
       try { exitHost(RESTART_EXIT_CODE) } finally { afterExit() }
     }, delayMs)
   }
@@ -1188,11 +1298,11 @@ export function apply(ctx, config, dependencies = {}) {
         last.exitScheduled = false
         // 维护态随本次意图收尾解除:active 只表达"本进程暂停新回合",
         // 关闭自动重启时宿主继续服务,不清则 agent/pre-step 对每个新回合永久拒绝
-        maintenance.active = false
+        resumeNewTurns()
         audit('upgrade', 'switched-manual-restart', 'operationId=' + last.operationId + ' 自动重启已关闭,等待手动重启')
       } else {
         last.exitScheduled = true
-        scheduleHostExit({ detail: 'reason=managed-upgrade-switched operationId=' + last.operationId, delayMs: RESTART_DELAY_MS, afterExit: exitFence.resolve })
+        scheduleHostExit({ detail: 'reason=managed-upgrade-switched operationId=' + last.operationId, delayMs: RESTART_DELAY_MS, afterExit: exitFence.resolve, protective: true })
       }
     } catch (error) {
       last.ok = false
@@ -1204,9 +1314,9 @@ export function apply(ctx, config, dependencies = {}) {
       last.pending = false
       if (last.switched || error.requiresHostExit === true) {
         last.exitScheduled = true
-        scheduleHostExit({ detail: 'reason=post-switch-state-indeterminate operationId=' + (last.operationId ?? 'unknown'), delayMs: RESTART_DELAY_MS, afterExit: exitFence.resolve })
+        scheduleHostExit({ detail: 'reason=post-switch-state-indeterminate operationId=' + (last.operationId ?? 'unknown'), delayMs: RESTART_DELAY_MS, afterExit: exitFence.resolve, protective: true })
       } else {
-        maintenance.active = false
+        resumeNewTurns()
       }
       console.warn('[dsh-maintain] 受管升级失败: ' + singleLine(last.error))
       audit('upgrade', 'failed', 'phase=' + last.phase + ' error=' + singleLine(last.error))
@@ -1940,6 +2050,25 @@ export function apply(ctx, config, dependencies = {}) {
               detectionAvailable: activeWork.detectionAvailable,
             })
             return
+          }
+          const { service: persistence, error: serviceError } = readSessionPersistence()
+          if (serviceError) {
+            maintenance.restartScheduled = false
+            resumeNewTurns()
+            audit('restart', 'rejected', 'reason=session-persistence-unavailable')
+            throw Object.assign(new Error('重启前无法访问会话持久化服务，请稍后重试'), { status: 503 })
+          }
+          if (typeof persistence?.flush === 'function') {
+            // 在首个屏障前就进入暂停态,屏障期间新领取的输入必须进入等待集合。
+            maintenance.active = true
+            const flushed = await flushSessionsBeforeExit()
+            if (!flushed.ok) {
+              maintenance.restartScheduled = false
+              resumeNewTurns()
+              audit('restart', 'rejected', 'reason=session-flush-failed')
+              const error = Object.assign(new Error('重启前会话持久化失败，请稍后重试'), { status: 503 })
+              throw error
+            }
           }
           sendJson(res, 200, { ok: true, restarting: true })
           scheduleHostExit({ detail: 'forced=' + (requestBody.force === true), delayMs: RESTART_DELAY_MS })

@@ -9,7 +9,7 @@ import { connect } from 'node:net'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 
-import { apply, BODY_MAX_BYTES, Config, DEFAULT_CHANNEL, DEFAULT_POLL_INTERVAL_SEC, DEFAULT_REGISTRY_BASE, RESTART_DELAY_MS, RESTART_EXIT_CODE, RELEASE_NOTES_CACHE_MAX, collectActiveWork, discoverRunningInstall } from '../src/index.js'
+import { apply, BODY_MAX_BYTES, Config, DEFAULT_CHANNEL, DEFAULT_POLL_INTERVAL_SEC, DEFAULT_REGISTRY_BASE, RESTART_DELAY_MS, RESTART_EXIT_CODE, RESTART_FLUSH_RETRIES, RESTART_FLUSH_TIMEOUT_MS, RELEASE_NOTES_CACHE_MAX, collectActiveWork, discoverRunningInstall } from '../src/index.js'
 import { SAFE_MODE_MAX_ENTRIES, saveManagedState } from '../src/managed-state.mjs'
 import { SAFE_MODE_WHITELIST_MAX } from '../src/plugin-compat.mjs'
 import { performManagedUpgrade } from '../src/managed-upgrade.mjs'
@@ -3333,6 +3333,314 @@ test('F08: 维护态 pre-step 拒绝携带"已切换暂停重启可用"说明,�
   // status 快照携带结构化 awaitingRestart
   const res = await get(routes, '/api/maintain/status')
   assert.equal(res.payload.awaitingRestart, true)
+})
+
+test('F08: 已领取真人消息在重启调度期间等待,不返回 reject 或调用 next', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: { ...IDLE_SERVICES, sessionPersistence: { flush: async () => {} } },
+  })
+  const hook = ctx.calls.agentHook
+  const next = async () => ({ kind: 'continue' })
+  await post(routes, '/api/maintain/restart', { force: true })
+  let settled = false
+  let nextCalls = 0
+  const waiting = hook.listener({
+    step: 1,
+    messages: [{ id: 'human-1', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, async () => { nextCalls += 1; return next() }).then(() => { settled = true })
+  await drainMicrotasks()
+  assert.equal(settled, false)
+  assert.equal(nextCalls, 0)
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.equal(settled, false, '真正退出前等待者不得被旧 flush 屏障提前放行')
+})
+
+test('F08: 无持久化服务时保留无状态暂停拒绝', async () => {
+  const { ctx, routes } = makeCtx({ services: IDLE_SERVICES })
+  const hook = ctx.calls.agentHook
+  const next = async () => ({ kind: 'continue' })
+  await post(routes, '/api/maintain/restart', { force: true })
+  const result = await hook.listener({
+    step: 1,
+    messages: [{ id: 'human-1', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, next)
+  assert.equal(result.kind, 'reject')
+})
+
+test('restart: sessionPersistence.flush 失败时不退出并允许重试', async () => {
+  const exits = []
+  let flushes = 0
+  const { routes } = makeCtx({
+    exits,
+    services: { ...IDLE_SERVICES, sessionPersistence: { flush: async () => { flushes += 1; throw new Error('flush failed') } } },
+  })
+  const first = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(first.status, 503)
+  assert.equal(flushes, 3)
+  assert.deepEqual(exits, [])
+  const second = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(second.status, 503)
+  assert.equal(flushes, 6)
+})
+
+test('restart:退出窗口 flush 持续超时,重试耗尽后取消重启并释放等待者', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  let flushes = 0
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: {
+      ...IDLE_SERVICES,
+      sessionPersistence: {
+        flush: async () => {
+          flushes += 1
+          if (flushes === 1) return
+          return new Promise(() => {})
+        },
+      },
+    },
+  })
+  const accepted = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(accepted.status, 200)
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  // 每轮屏障各自超时:未到最后一轮前既不退出也不得提前取消
+  for (let attempt = 1; attempt <= RESTART_FLUSH_RETRIES; attempt += 1) {
+    t.mock.timers.tick(RESTART_FLUSH_TIMEOUT_MS + 1)
+    await drainMicrotasks()
+    assert.deepEqual(exits, [])
+    const status = await get(routes, '/api/maintain/status')
+    assert.equal(status.payload.awaitingRestart, attempt < RESTART_FLUSH_RETRIES, '重试未耗尽前维护态保持,耗尽后复位')
+  }
+  assert.deepEqual(exits, [])
+  assert.equal(flushes, 1 + RESTART_FLUSH_RETRIES, '受理屏障 1 次 + 窗口每轮各 1 次')
+  const hook = ctx.calls.agentHook
+  const resumed = await hook.listener({
+    step: 1,
+    messages: [{ id: 'human-after-timeout', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, async () => ({ kind: 'continue' }))
+  assert.equal(resumed.kind, 'continue')
+})
+
+test('restart:flush 期间 inbox splice 触发有限重刷,不沿用旧屏障', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  let flushes = 0
+  let mounted
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: {
+      ...IDLE_SERVICES,
+      sessionPersistence: {
+        flush: async () => {
+          flushes += 1
+          if (flushes === 1) {
+            const listener = ctx.calls.hooks.find(entry => entry.event === 'session/event')?.listener
+            listener?.({}, { type: 'agent/inbox/spliced', data: { inserted: [{ id: 'late-input' }] } })
+          }
+        },
+      },
+    },
+  })
+  mounted = ctx
+  const accepted = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(accepted.status, 200)
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.equal(flushes, 3)
+  assert.deepEqual(exits, [RESTART_EXIT_CODE])
+  assert.ok(mounted)
+})
+
+// 窗口期屏障:受理已回 200 后,退出窗口内的输入变化或瞬时失败不得零重试直接取消重启
+const spliceOnFlush = (ctx, flushes) => {
+  const listener = ctx.calls.hooks.find(entry => entry.event === 'session/event')?.listener
+  listener?.({}, { type: 'agent/inbox/spliced', data: { inserted: [{ id: 'late-input-' + flushes }] } })
+}
+
+test('restart:退出窗口 flush 期间 inbox splice,第二次 flush 稳定后退出', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  let flushes = 0
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: {
+      ...IDLE_SERVICES,
+      sessionPersistence: {
+        // 仅窗口首轮(第 2 次,第 1 次是受理屏障)注入 splice,模拟窗口内到达的 steer/followup
+        flush: async () => {
+          flushes += 1
+          if (flushes === 2) spliceOnFlush(ctx, flushes)
+        },
+      },
+    },
+  })
+  const accepted = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(accepted.status, 200)
+  assert.deepEqual(exits, [])
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.equal(flushes, 3, '受理 1 次 + 窗口 2 次(首轮作废后重刷)')
+  assert.deepEqual(exits, [RESTART_EXIT_CODE])
+})
+
+test('restart:退出窗口 flush 首次抛错或超时,后续成功仍退出', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  let flushes = 0
+  const { routes } = makeCtx({
+    exits,
+    services: {
+      ...IDLE_SERVICES,
+      sessionPersistence: {
+        flush: async () => {
+          flushes += 1
+          // 窗口首轮抛错,第二轮悬挂到超时,第三轮成功
+          if (flushes === 2) throw new Error('transient flush failure')
+          if (flushes === 3) return new Promise(() => {})
+        },
+      },
+    },
+  })
+  const accepted = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(accepted.status, 200)
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.equal(flushes, 3, '首轮抛错后进入第二轮')
+  assert.deepEqual(exits, [], '失败未耗尽前不得退出也不得取消')
+  t.mock.timers.tick(RESTART_FLUSH_TIMEOUT_MS + 1)
+  await drainMicrotasks()
+  assert.equal(flushes, 4, '超时后进入第三轮')
+  assert.deepEqual(exits, [RESTART_EXIT_CODE], '后续成功必须照常退出')
+})
+
+test('restart:退出窗口 flush 连续不稳定,重试耗尽后取消重启并放行 pre-step', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  let flushes = 0
+  // 仅退出窗口内不稳定;受理屏障(窗口开启前)正常通过,保证已回 200
+  let windowOpen = false
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: {
+      ...IDLE_SERVICES,
+      sessionPersistence: {
+        flush: async () => {
+          flushes += 1
+          if (windowOpen) spliceOnFlush(ctx, flushes)
+        },
+      },
+    },
+  })
+  const accepted = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(accepted.status, 200)
+  assert.deepEqual(exits, [])
+  windowOpen = true
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.equal(flushes, 1 + RESTART_FLUSH_RETRIES, '受理 1 次 + 窗口每轮各 1 次,精确耗尽')
+  assert.deepEqual(exits, [], '重试耗尽后取消重启,不得退出宿主')
+  const status = await get(routes, '/api/maintain/status')
+  assert.equal(status.payload.awaitingRestart, false, '取消后维护态必须复位')
+  const hook = ctx.calls.agentHook
+  const resumed = await hook.listener({
+    step: 1,
+    messages: [{ id: 'human-after-cancel', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, async () => ({ kind: 'continue' }))
+  assert.equal(resumed.kind, 'continue', '取消重启后 pre-step 必须恢复放行')
+  // 门闩已释放:再次发起重启回到受理屏障并重新调度退出(窗口已稳定,不再注入变化)
+  windowOpen = false
+  const again = await post(routes, '/api/maintain/restart', { force: true })
+  assert.equal(again.status, 200)
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.deepEqual(exits, [RESTART_EXIT_CODE], '取消后必须允许重试并照常退出')
+})
+
+test('F08: abort 与本代卸载释放 waiter,不影响计划退出', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const exits = []
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: { ...IDLE_SERVICES, sessionPersistence: { flush: async () => {} } },
+  })
+  await post(routes, '/api/maintain/restart', { force: true })
+  const listeners = new Set()
+  const signal = {
+    aborted: false,
+    reason: undefined,
+    addEventListener: (_event, listener) => listeners.add(listener),
+    removeEventListener: (_event, listener) => listeners.delete(listener),
+  }
+  let rejected = false
+  const waiting = ctx.calls.agentHook.listener({
+    step: 1,
+    messages: [{ id: 'abort-input', role: 'user', source: { kind: 'user' } }],
+    signal,
+  }, async () => ({ kind: 'continue' })).catch(() => { rejected = true })
+  assert.equal(listeners.size, 1)
+  signal.aborted = true
+  signal.reason = new Error('cancelled')
+  listeners.values().next().value()
+  await waiting
+  assert.equal(rejected, true)
+  let unloadRejected = false
+  const unloadWaiting = ctx.calls.agentHook.listener({
+    step: 1,
+    messages: [{ id: 'unload-input', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, async () => ({ kind: 'continue' })).catch(() => { unloadRejected = true })
+  ctx.disposeEffects()
+  await unloadWaiting
+  assert.equal(unloadRejected, true)
+  assert.equal(ctx.calls.agentHook, undefined, '卸载后本代 hook 应移除')
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await drainMicrotasks()
+  assert.deepEqual(exits, [RESTART_EXIT_CODE])
+})
+
+test('F08: 无重启升级结束释放已领取 waiter 并继续 next', async () => {
+  const exits = []
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const runner = makeRunnerStub({ result: () => gate.then(() => ({ operationId: 'op-wait', switched: true, phase: 'awaiting-restart', slot: 'a' })) })
+  const { ctx, routes } = makeCtx({
+    exits,
+    services: { ...IDLE_SERVICES, sessionPersistence: { flush: async () => {} } },
+    dependencies: DEPS({ runManagedUpgrade: runner }),
+  })
+  const accepted = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
+  assert.equal(accepted.status, 200)
+  await drainMicrotasks()
+  let nextCalls = 0
+  let settled = false
+  const waiting = ctx.calls.agentHook.listener({
+    step: 1,
+    messages: [{ id: 'upgrade-wait-input', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, async () => {
+    nextCalls += 1
+    return { kind: 'continue' }
+  }).then(() => { settled = true })
+  await drainMicrotasks()
+  assert.equal(settled, false)
+  assert.equal(nextCalls, 0)
+  release()
+  for (let i = 0; i < 50 && !settled; i += 1) {
+    await realSleep(20)
+  }
+  await waiting
+  assert.equal(settled, true)
+  assert.equal(nextCalls, 1)
+  assert.deepEqual(exits, [])
 })
 
 test('F08: 维护态只拦新回合,在跑回合与目标轮次放行', async () => {
