@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { installListSlim, KEEP_PROJECTIONS, slimItem } from '../src/list-slim.mjs'
 
 /** 一条带完整投影的列表项。 */
-const item = (id, values) => ({ sessionId: id, updatedAt: 1, projections: { kind: 'cached', asOfSeq: 1, values } })
+const item = (id, values) => ({ sessionId: id, updatedAt: 1, running: false, agentAvailable: false, blank: false, projections: { kind: 'cached', asOfSeq: 1, values } })
 
 /** 造一个只实现本模块用到表面的上下文(缺服务时不回调,模拟 cordis inject 门控)。 */
 function makeContext(list, { withController = true, controller: given, effectError } = {}) {
@@ -74,7 +74,7 @@ test('形状不符的条目原样返回', () => {
 test('开关关闭时包装保留,但每次调用透传原方法', async () => {
   const original = async () => ({ items: sample() })
   const { ctx, controller } = makeContext(original)
-  installListSlim(ctx, { isEnabled: () => false, warmupDelayMs: -1 })
+  installListSlim(ctx, { isEnabled: () => false })
   assert.notEqual(controller.list, original)
   const value = await controller.list({}, undefined)
   assert.equal(value.items[0].projections.values.contextHeaders[0].pad.length, 64)
@@ -83,14 +83,14 @@ test('开关关闭时包装保留,但每次调用透传原方法', async () => {
 // Given 宿主没有 sessionController, When 装载, Then inject 不回调、不接管、不抛错
 test('宿主没有 sessionController 时静默等待', () => {
   const { ctx, logs } = makeContext(undefined, { withController: false })
-  assert.equal(installListSlim(ctx, { warmupDelayMs: -1 }), true)
+  assert.equal(installListSlim(ctx), true)
   assert.deepEqual(logs.warn, [])
 })
 
 // Given 服务在场但没有 list 方法, When 装载, Then 记录原因并放弃
 test('controller 缺 list 方法时记录原因', () => {
   const { ctx, logs } = makeContext(undefined, { controller: { ctx: {} } })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   assert.ok(logs.warn.some((message) => message.includes('list 不可用')))
 })
 
@@ -100,7 +100,7 @@ test('第二次调用命中缓存,不重建', async () => {
     built += 1
     return { items: sample() }
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   await controller.list({}, undefined)
   const value = await controller.list({}, undefined)
   assert.equal(built, 1)
@@ -113,7 +113,7 @@ test('过期后重建', async () => {
     built += 1
     return { items: sample() }
   })
-  installListSlim(ctx, { ttlMs: 0, warmupDelayMs: -1 })
+  installListSlim(ctx, { ttlMs: 0 })
   await controller.list({}, undefined)
   await controller.list({}, undefined)
   assert.equal(built, 2)
@@ -125,7 +125,7 @@ test('会话增删让缓存失效', async () => {
     built += 1
     return { items: sample() }
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   await controller.list({}, undefined)
   handlers.get('api-session/added')()
   await controller.list({}, undefined)
@@ -141,7 +141,7 @@ test('并发请求只触发一次重建', async () => {
     built += 1
     return { items: sample() }
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   await Promise.all([controller.list({}, undefined), controller.list({}, undefined), controller.list({}, undefined)])
   assert.equal(built, 1)
 })
@@ -155,7 +155,7 @@ test('不同 signal 的并发调用共享一次构建,取消互不影响', async
       release = () => resolve({ items: sample() })
     })
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const firstController = new AbortController()
   const secondController = new AbortController()
   const first = controller.list({}, firstController.signal)
@@ -172,7 +172,7 @@ test('原方法抛错时错误照旧透传给调用方', async () => {
   const { ctx, controller } = makeContext(async () => {
     throw new Error('宿主故障')
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   await assert.rejects(() => controller.list({}, undefined), /宿主故障/)
 })
 
@@ -182,7 +182,7 @@ test('响应形状不符时原样透传,不缓存', async () => {
     built += 1
     return { sessions: sample() }
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const first = await controller.list({}, undefined)
   const second = await controller.list({}, undefined)
   assert.deepEqual(Object.keys(first), ['sessions'])
@@ -196,27 +196,28 @@ test('把调用方 request 原样交给原方法', async () => {
     seen.push(request)
     return { items: sample() }
   })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const request = { cursor: 'abc' }
   await controller.list(request, undefined)
   assert.equal(seen[0], request)
 })
 
-test('预热在延迟后构建一次', async () => {
+test('没有真实请求时不定时预热列表', (t) => {
   let built = 0
   const { ctx } = makeContext(async () => {
     built += 1
     return { items: sample() }
   })
-  installListSlim(ctx, { warmupDelayMs: 0 })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(built, 1)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  installListSlim(ctx)
+  t.mock.timers.runAll()
+  assert.equal(built, 0)
 })
 
 test('卸载时恢复原方法', async () => {
   const original = async () => ({ items: sample() })
   const { ctx, controller, disposers } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   assert.notEqual(controller.list, original)
   for (const dispose of disposers) dispose()
   assert.equal(controller.list, original)
@@ -226,7 +227,7 @@ test('卸载时恢复原方法', async () => {
 test('卸载不摘掉后装的包装', async () => {
   const original = async () => ({ items: sample() })
   const { ctx, controller, disposers } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const wrapped = controller.list
   const later = async function (request, signal) {
     return wrapped.call(this, request, signal)
@@ -252,7 +253,7 @@ test('服务代理返回新引用时卸载仍恢复原方法', async () => {
     },
   }
   const { ctx, disposers } = makeContext(undefined, { controller: service })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const installed = current
   assert.notEqual(service.list, installed, '代理每次返回新引用')
   for (const dispose of disposers) dispose()
@@ -265,7 +266,7 @@ test('服务代理返回新引用时卸载仍恢复原方法', async () => {
 test('effect 注册失败时回滚包装', () => {
   const original = async () => ({ items: sample() })
   const { ctx, controller, logs } = makeContext(original, { effectError: new Error('inactive') })
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   assert.equal(controller.list, original)
   assert.equal(controller[Symbol.for('@mzzsfy/dsh-bug-perf/list-slim')], undefined)
   assert.ok(logs.warn.some((message) => message.includes('装载失败')))
@@ -275,11 +276,11 @@ test('effect 注册失败时回滚包装', () => {
 test('不摘掉其它实例的包装', () => {
   const original = async () => ({ items: sample() })
   const first = makeContext(original)
-  installListSlim(first.ctx, { warmupDelayMs: -1 })
+  installListSlim(first.ctx)
   const firstWrapped = first.controller.list
   delete first.controller[Symbol.for('@mzzsfy/dsh-bug-perf/list-slim')]
   const second = makeContext(undefined, { controller: first.controller })
-  installListSlim(second.ctx, { warmupDelayMs: -1 })
+  installListSlim(second.ctx)
   const secondWrapped = first.controller.list
   assert.notEqual(secondWrapped, firstWrapped)
   for (const dispose of first.disposers) dispose()
@@ -301,7 +302,7 @@ test('所有调用者取消后中止共享构建', async () => {
     return Promise.resolve({ items: sample() })
   }
   const { ctx, controller } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const first = new AbortController()
   const second = new AbortController()
   const waitFirst = controller.list({}, first.signal)
@@ -323,7 +324,7 @@ test('卸载中止在途构建', () => {
     return new Promise(() => {})
   }
   const { ctx, controller, disposers } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   void controller.list({}, undefined)
   for (const dispose of disposers) dispose()
   assert.equal(internal.aborted, true)
@@ -333,9 +334,9 @@ test('卸载中止在途构建', () => {
 test('重复装载不叠加包装', () => {
   const original = async () => ({ items: sample() })
   const { ctx, controller } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const first = controller.list
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   assert.equal(controller.list, first)
 })
 
@@ -347,7 +348,7 @@ test('包装保留调用方 receiver,非 owner 由宿主逐项过滤', async () 
     return { items }
   }
   const { ctx } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const value = await ctx.get('sessionController').list.call(receiverOf({ kind: 'viewer' }), {}, undefined)
   assert.deepEqual(value.items.map((entry) => entry.sessionId), ['shared'])
 })
@@ -362,30 +363,12 @@ test('非 owner 不命中 owner 缓存', async () => {
     return { items }
   }
   const { ctx, controller } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const owner = await controller.list({}, undefined)
   assert.deepEqual(owner.items.map((entry) => entry.sessionId), ['secret', 'shared'])
   const viewer = await controller.list.call(receiverOf({ kind: 'viewer' }), {}, undefined)
   assert.deepEqual(viewer.items.map((entry) => entry.sessionId), ['shared'])
   assert.equal(built, 2, 'viewer 调用必须重新走原方法')
-})
-
-// Given 预热已构建 owner 缓存, When viewer 调用, Then 仍不命中缓存
-test('预热缓存不对非 owner 生效', async () => {
-  let built = 0
-  const original = async function list() {
-    built += 1
-    const principal = this?.ctx?.invocation?.peer?.principal
-    const items = principal?.kind === 'viewer' ? [item('shared', { title: 'S' })] : [item('secret', { title: 'X' }), item('shared', { title: 'S' })]
-    return { items }
-  }
-  const { ctx, controller } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: 0 })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(built, 1)
-  const viewer = await controller.list.call(receiverOf({ kind: 'viewer' }), {}, undefined)
-  assert.deepEqual(viewer.items.map((entry) => entry.sessionId), ['shared'])
-  assert.equal(built, 2)
 })
 
 // Given 列表构建在途, When 会话增删事件触发且同 signal 再次调用, Then 不复用失效前的构建
@@ -399,10 +382,10 @@ test('在途构建遇到失效后新调用重建', async () => {
     })
   }
   const { ctx, controller, handlers } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const signal = new AbortController().signal
   const pending = controller.list({}, signal)
-  handlers.get('api-session/added')()
+  handlers.get('api-session/removed')()
   const second = controller.list({}, signal)
   assert.equal(built, 2, '失效后的新调用必须重建')
   releases[0]()
@@ -421,13 +404,229 @@ test('在途构建遇到失效后不写回旧快照', async () => {
     })
   }
   const { ctx, controller, handlers } = makeContext(original)
-  installListSlim(ctx, { warmupDelayMs: -1 })
+  installListSlim(ctx)
   const pending = controller.list({}, undefined)
-  handlers.get('api-session/added')()
+  handlers.get('api-session/removed')()
   releases[0]()
   await pending
   const second = controller.list({}, undefined)
   assert.equal(built, 2, '失效期间的结果不得作为缓存命中')
   releases[1]()
   await second
+})
+
+// Given owner 已缓存一条会话, When 恢复流程重复发送同一条完整 summary, Then 仅替换已有行并重排
+test('同一已存在会话的 added 事件单行合并', async () => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: [
+      { ...item('b', { title: 'B' }), updatedAt: 8 },
+      item('a', { title: '旧标题' }),
+    ] }
+  })
+  installListSlim(ctx)
+  await controller.list({}, undefined)
+  handlers.get('api-session/added')({
+    agentAvailable: true,
+    sessionId: 'a',
+    updatedAt: 9,
+    running: true,
+    blank: false,
+    projections: { kind: 'sequenced', asOfSeq: 7, values: { title: '新标题', contextHeaders: ['secret'] } },
+  })
+  const value = await controller.list({}, undefined)
+  assert.equal(built, 1)
+  assert.deepEqual(value.items.map((entry) => entry.sessionId), ['a', 'b'])
+  assert.equal(value.items[0].updatedAt, 9)
+  assert.deepEqual(value.items[0].projections, { kind: 'sequenced', asOfSeq: 7, values: { title: '新标题' } })
+})
+
+// Given 首次列表构建在途, When 恢复流程重复发送合法 added, Then 仍共享首个构建,不启动并发整表重建
+test('在途构建遇到 added 不打掉单飞请求', async () => {
+  let built = 0
+  let release
+  const { ctx, controller, handlers } = makeContext(() => {
+    built += 1
+    if (built > 1) return Promise.resolve({ items: sample() })
+    return new Promise((resolve) => { release = () => resolve({ items: sample() }) })
+  })
+  installListSlim(ctx)
+  const pending = controller.list({}, undefined)
+  handlers.get('api-session/added')({
+    agentAvailable: true,
+    sessionId: 'new',
+    updatedAt: 9,
+    running: false,
+    blank: true,
+  })
+  const shared = controller.list({}, undefined)
+  assert.equal(built, 1)
+  release()
+  await Promise.all([pending, shared])
+  await controller.list({}, undefined)
+  assert.equal(built, 2, '新增行未被证明存在于旧列表时,下一次请求才保守重建')
+})
+
+test('消费队列只撤回对应行的过期提示,不清空其他行或修改水位', async () => {
+  let built = 0
+  const lineage = [['child', 'a'], ['grandchild', 'child'], ['orphan', 'missing'], ['cycle1', 'cycle2'], ['cycle2', 'cycle1']]
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: [item('a', {
+      title: 'A',
+      inbox: { 'next-turn': ['old', 'keep'], 'next-step': [] },
+    }), sample()[1], item('archived', { title: '归档' }), ...lineage.map(([sessionId, parentSessionId]) => ({
+      ...item(sessionId, { inbox: { 'next-turn': [], 'next-step': [] } }), origin: 'subagent', parentSessionId,
+    }))] }
+  })
+  installListSlim(ctx)
+  const first = await controller.list({}, undefined)
+  const originalSeq = first.items[0].projections.asOfSeq
+  handlers.get('session/event')({ id: 'a' }, {
+    type: 'agent/inbox/spliced',
+    seq: originalSeq + 1,
+    data: { target: 'next-turn', start: 0, removedCount: 1, inserted: ['new'] },
+  })
+  const value = await controller.list({}, undefined)
+  assert.equal(built, 1)
+  assert.deepEqual(value.items[0].projections.values, { title: 'A' })
+  assert.deepEqual(first.items[0].projections.values.inbox['next-turn'], ['old', 'keep'])
+  assert.equal(value.items.length, 8)
+  for (const [index, row] of first.items.entries()) if (index !== 0) assert.equal(value.items[index], row)
+  assert.equal(value.items[0].projections.asOfSeq, originalSeq)
+})
+
+test('在途重复恢复与队列变更仍只回源一次,不重放 splice', async () => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: [item('a', { inbox: { 'next-turn': ['only'], 'next-step': [] } })] }
+  })
+  installListSlim(ctx)
+  const first = controller.list({})
+  for (let i = 0; i < 100; ++i) {
+    handlers.get('api-session/added')({ sessionId: 'a', updatedAt: 2, agentAvailable: true, running: false, blank: false,
+      projections: { kind: 'sequenced', asOfSeq: 2, values: { inbox: { 'next-turn': ['only'], 'next-step': [] } } } })
+    handlers.get('session/event')({ id: 'a' }, { type: 'agent/inbox/spliced', seq: 3 })
+  }
+  const second = controller.list({})
+  assert.equal((await first).items[0].projections.values.inbox, undefined)
+  assert.equal((await second).items[0].projections.values.inbox, undefined)
+  await controller.list({}, undefined)
+  assert.equal(built, 1)
+})
+
+test('同名但来源变化、无法确认成员或形状不明时只由宿主重建', async () => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    ++built
+    return { items: sample() }
+  })
+  installListSlim(ctx)
+  await controller.list({})
+  const summary = { sessionId: 'a', agentAvailable: true, running: false, blank: false, updatedAt: 5 }
+  for (const change of [{ ...summary, origin: 'subagent', parentSessionId: 'other' }, { ...summary, sessionId: 'new' }, { sessionId: 'a' }]) {
+    handlers.get('api-session/added')(change)
+    const value = await controller.list({})
+    assert.deepEqual(value.items.map((row) => row.sessionId), ['a', 'b'])
+    assert.equal(value.items[0].origin, undefined)
+  }
+  assert.equal(built, 4)
+})
+
+// Given 缓存行带完整投影, When 收到不带 projections 的 added 摘要(宿主 projectionsFor 失败或冷缓存为空), Then 只刷新标量字段、保留原投影
+test('不带投影的摘要只刷新标量字段,保留已有投影', async () => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: [
+      item('b', { title: 'B' }),
+      { ...item('a', { title: '原标题', inbox: { 'next-turn': [], 'next-step': [] } }), updatedAt: 1, cwd: '/repo' },
+    ] }
+  })
+  installListSlim(ctx)
+  const first = await controller.list({}, undefined)
+  handlers.get('api-session/added')({
+    agentAvailable: true,
+    sessionId: 'a',
+    updatedAt: 9,
+    running: true,
+    blank: false,
+    cwd: '/repo',
+  })
+  const value = await controller.list({}, undefined)
+  assert.equal(built, 1)
+  assert.deepEqual(value.items.map((entry) => entry.sessionId), ['a', 'b'], '按新 updatedAt 重排')
+  const row = value.items[0]
+  assert.deepEqual(
+    { updatedAt: row.updatedAt, agentAvailable: row.agentAvailable, running: row.running, blank: row.blank, cwd: row.cwd },
+    { updatedAt: 9, agentAvailable: true, running: true, blank: false, cwd: '/repo' },
+  )
+  assert.deepEqual(row.projections, first.items[1].projections, '原投影(含 title/inbox 与水位)整体保留')
+  assert.equal(row.projections.asOfSeq, 1)
+})
+
+// Given 列表行是实时切片(kind=sequenced)且水位高于摘要, When 收到带投影的摘要, Then 保留原行不用旧快照覆盖
+test('列表行水位高于摘要时保留原行', async () => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: [{ ...item('a', { title: '实时标题' }), projections: { kind: 'sequenced', asOfSeq: 12, values: { title: '实时标题' } } }] }
+  })
+  installListSlim(ctx)
+  const first = await controller.list({}, undefined)
+  handlers.get('api-session/added')({
+    agentAvailable: false,
+    sessionId: 'a',
+    updatedAt: 5,
+    running: false,
+    blank: false,
+    projections: { kind: 'sequenced', asOfSeq: 3, values: { title: '过期标题' } },
+  })
+  const value = await controller.list({}, undefined)
+  assert.equal(built, 1)
+  assert.equal(value.items[0], first.items[0], '水位更高的行原样保留')
+  assert.equal(value.items[0].projections.values.title, '实时标题')
+})
+
+// Given 缓存新鲜, When 收到 formatStatus='migration-required' 的摘要, Then 形状校验不通过,整份缓存硬失效并由宿主重建
+test('migration-required 摘要使缓存硬失效', async () => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: sample() }
+  })
+  installListSlim(ctx)
+  await controller.list({}, undefined)
+  handlers.get('api-session/added')({
+    agentAvailable: false,
+    sessionId: 'a',
+    updatedAt: 9,
+    running: false,
+    blank: false,
+    formatStatus: 'migration-required',
+  })
+  const value = await controller.list({}, undefined)
+  assert.equal(built, 2, '不通过校验的摘要不得进入合并,必须重建')
+  assert.deepEqual(value.items.map((entry) => entry.sessionId), ['a', 'b'])
+})
+
+// Given 合并过已有会话的摘要, Then 缓存到期时间不后移,仍按首次构建时间进入 TTL 重建
+test('合并摘要不延长缓存有效期', async (t) => {
+  let built = 0
+  const { ctx, controller, handlers } = makeContext(async () => {
+    built += 1
+    return { items: sample() }
+  })
+  t.mock.timers.enable({ apis: ['Date'] })
+  installListSlim(ctx, { ttlMs: 60 * 1000 })
+  await controller.list({}, undefined)
+  t.mock.timers.tick(30 * 1000)
+  handlers.get('api-session/added')({ sessionId: 'a', updatedAt: 5, agentAvailable: true, running: false, blank: false })
+  await controller.list({}, undefined)
+  assert.equal(built, 1)
+  t.mock.timers.tick(30 * 1000)
+  await controller.list({}, undefined)
+  assert.equal(built, 2, '摘要合并不推迟 TTL 到期')
 })
