@@ -5,8 +5,10 @@
  * 才会被 claim。重启扫描与实时判定都必须自己发现这些堆积的输入。
  */
 
+import { RECOVERY_PREFIX } from './config.mjs'
+
 /** 排队消息只缺一次唤醒,不需要解释上一轮状态。 */
-export const QUEUED_RESUME_TEXT = '继续'
+export const QUEUED_RESUME_TEXT = `${RECOVERY_PREFIX}继续`
 
 /**
  * 队列唤醒只由队列内容承载,这句话本身不是指令。
@@ -19,6 +21,9 @@ export const QUEUE_WAKE_TEXT =
 
 /** 唤醒消息的来源标记:不是真人输入,冷扫据此把它和人的排队内容区分开。 */
 export const WAKE_SOURCE = 'keep-working:wake'
+
+/** 普通恢复消息的来源标记:与真人输入分开,避免占用真人队列与重置计数。 */
+export const RESUME_SOURCE = 'keep-working:resume'
 
 /** 判断一条排队消息是不是本插件自己挂起的唤醒。 */
 const isWake = (message) => message?.source?.kind === WAKE_SOURCE
@@ -113,4 +118,65 @@ export function hasPendingMessage(events, messageId) {
   const queues = foldQueues(events)
   return [...queues['next-turn'], ...queues['next-step']]
     .some(({ message }) => message?.id === messageId)
+}
+
+/**
+ * 清理队列里本插件残留的唤醒消息;只动插件自己的唤醒,真人消息与其他来源一律不碰。
+ *
+ * 宿主公开 inbox.splice(target, start, deleteCount, inserted) 是唯一持久化入口;
+ * 每次删除都按身份重新定位当前队列,不信陈旧下标。不支持 splice 时返回 false,
+ * 调用方不得叠加 steer。支持时返回是否清空全部残留。
+ */
+export function clearStaleWakes(agent) {
+  const inbox = agent?.inbox
+  if (inbox === null || inbox === undefined) return true
+  let hasWake = false
+  for (const target of ['next-step', 'next-turn']) {
+    const queue = target === 'next-step' ? inbox.nextStep : inbox.nextTurn
+    if (Array.isArray(queue) && queue.some((message) => message?.source?.kind === WAKE_SOURCE)) {
+      hasWake = true
+    }
+  }
+  if (!hasWake) return true
+  if (typeof inbox.splice !== 'function') return false
+  for (const target of ['next-step', 'next-turn']) {
+    for (;;) {
+      const queue = target === 'next-step' ? inbox.nextStep : inbox.nextTurn
+      if (!Array.isArray(queue)) break
+      const index = queue.findIndex((message) => message?.source?.kind === WAKE_SOURCE)
+      if (index < 0) break
+      inbox.splice(target, index, 1, [])
+    }
+  }
+  return true
+}
+
+/**
+ * 投递恢复消息:队列里已有别人的内容时走空唤醒,否则普通 followup。
+ *
+ * 队列仅由宿主公开 inbox 面观察与清理;插件残留唤醒先清掉,让新唤醒不撞宿主
+ * 的“同 id 不可重复排队”约束。已有残留且不支持安全清理时不投递。
+ */
+export function submitRecovery(agent, message, queued, warn = () => {}) {
+  if (!queued) {
+    agent.followup(message)
+    return 'submitted'
+  }
+  const inbox = agent?.inbox
+  const hasWake = ['next-step', 'next-turn'].some((target) => {
+    const queue = target === 'next-step' ? inbox?.nextStep : inbox?.nextTurn
+    return Array.isArray(queue) && queue.some((item) => item?.source?.kind === WAKE_SOURCE)
+  })
+  if (hasWake) {
+    if (typeof inbox?.splice !== 'function') {
+      warn('队列残留本插件唤醒且宿主不支持安全清理,不叠加 steer')
+      return 'unsafe'
+    }
+    if (!clearStaleWakes(agent)) {
+      warn('清理残留插件唤醒失败,不叠加 steer')
+      return 'unsafe'
+    }
+  }
+  agent.steer(message)
+  return 'submitted'
 }

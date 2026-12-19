@@ -49,10 +49,9 @@ test('设置命名空间稳定', () => {
   assert.equal(NAMESPACE, 'keep-working')
 })
 
-test('默认永久错误也恢复:全部重试', () => {
-  assert.equal(DEFAULTS.classify, false)
-  assert.equal(resolveConfig({}, {}).classify, false)
-  assert.equal(resolveConfig({}, { classify: true }).classify, true)
+test('所有错误统一重试,没有永久错误开关', () => {
+  assert.equal(resolveConfig({}, {}).classify, undefined)
+  assert.equal(resolveConfig({ classify: true }, {}).classify, undefined)
 })
 
 test('结案强制开关默认开启且可关闭', () => {
@@ -63,7 +62,7 @@ test('结案强制开关默认开启且可关闭', () => {
 })
 
 test('面板字段覆盖关键项', () => {
-  for (const key of ['paused', 'enforceClosure', 'closureReminder', 'graceMs', 'cooldownMs', 'maxConsecutive', 'closureText', 'restartText']) {
+  for (const key of ['paused', 'enforceClosure', 'closureReminder', 'graceMs', 'cooldownMs', 'maxConsecutive', 'maxGoalFailures', 'closureText', 'restartText']) {
     assert.ok(PANEL_FIELDS.includes(key), `缺少 ${key}`)
   }
 })
@@ -83,8 +82,8 @@ test('面板默认值来自 DEFAULTS', () => {
 
 test('重启恢复文案与实时中断文案相互独立', () => {
   assert.notEqual(DEFAULTS.restartText, DEFAULTS.continueTextInterrupted)
-  const resolved = resolveConfig({}, { restartText: '继续,dsh 刚重启' })
-  assert.equal(resolved.restartText, '继续,dsh 刚重启')
+  const resolved = resolveConfig({}, { restartText: '[keepWork] 继续,dsh 刚重启' })
+  assert.equal(resolved.restartText, '[keepWork] 继续,dsh 刚重启')
   assert.equal(resolved.continueTextInterrupted, DEFAULTS.continueTextInterrupted, '改重启文案不得带动实时中断文案')
 })
 

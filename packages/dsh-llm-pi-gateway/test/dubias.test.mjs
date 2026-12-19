@@ -2,6 +2,7 @@
 // 用假的 sdk 与假 stream 隔离真实网络与计费。
 import { test, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { setImmediate } from 'node:timers/promises'
 import {
   identifyModel,
   tokensPerSecond,
@@ -10,8 +11,12 @@ import {
   IDENTIFY_MAX_TOKENS,
   IDENTIFY_REASONING_EFFORT,
   errorMessageOf,
-  setDetectorForTest,
+  setDetectorForTest as injectDetector,
 } from '../src/dubias.mjs'
+import { createIdentifyScheduler } from '../src/identify-run.mjs'
+
+// 非调度场景不等待墙钟，也不跨测试共享模型冷却期。
+const setDetectorForTest = value => injectDetector(value && { scheduler: createIdentifyScheduler({ intervalMs: 0 }), ...value })
 
 afterEach(() => {
   setDetectorForTest(null)
@@ -215,19 +220,18 @@ test('无有效样本时不评分', async () => {
   assert.equal(seen.length, 0, '无有效样本时不评分')
 })
 
-// 计时夹钳:每条样本发问与取样时都读一次假时钟,串行完成,互不共享等待;
-// 脚本与假时钟同进,结果精确可判
+// 流内推进首字与解码耗时，流外单独推进下一次发出时间。
 const timedStreamRoute = ({ script, usage, text = '1,2,3' }) => {
   let sequence = 0
+  const steps = script
   return {
     streamSimple: async () => {
-      const steps = script[sequence]
+      const step = steps[sequence % steps.length]
       sequence += 1
       return (async function* () {
-        for (const step of steps) {
-          mock.timers.tick(step)
-          if (step === steps[0]) yield { type: 'text-delta', text }
-        }
+        mock.timers.tick(step.ttft)
+        yield { type: 'text-delta', text }
+        mock.timers.tick(step.decode)
         if (usage !== undefined) yield { type: 'usage', usage }
         yield { type: 'finish', reason: { kind: 'stop' } }
       })()
@@ -236,20 +240,27 @@ const timedStreamRoute = ({ script, usage, text = '1,2,3' }) => {
 }
 
 test('首字延迟与平均吞吐:按输出片段与报告用量计算,结果卡带汇总均值', async () => {
-  mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
   const { sdk } = fakeSdk()
-  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
   const notes = []
-  const route = timedStreamRoute({ script: [[100, 750], [200, 500], [300, 250]], usage: { outputTokens: 30 } })
-  const outcome = await identifyModel({ provider: 'newapi', model: 'auto' }, route, {
+  const route = timedStreamRoute({ script: [{ ttft: 100, decode: 750 }, { ttft: 200, decode: 500 }, { ttft: 300, decode: 250 }], usage: { outputTokens: 30 } })
+  const pending = identifyModel({ provider: 'newapi', model: 'auto' }, route, {
     onSample: (index, note) => notes.push(note),
   })
-  // 假时钟串行推进,首字与结束时刻落在同一条时间轴上;每条样本的吞吐按自身耗时验算
+  await setImmediate()
+  mock.timers.tick(150)
+  await setImmediate()
+  mock.timers.tick(300)
+  const outcome = await pending
+  // 假时钟随每条挑战推进,首字与结束时刻落在同一条时间轴上;每条样本的吞吐按自身耗时验算
   const ttfts = outcome.samples.map((sample) => sample.ttftMs)
+  assert.deepEqual(ttfts, [100, 200, 300], '三条样本各自的未跟踪起点与首字间隔')
   assert.ok(ttfts.every((value) => value > 0), '三条样本都有首字')
   assert.equal(outcome.ttftMs, ttfts.reduce((total, value) => total + value, 0) / IDENTIFY_CHALLENGES, '汇总取样本均值')
   for (const note of notes) {
     assert.equal(note.outputTokens, 30)
+    assert.equal(note.outputTokensEstimated, false, '真实用量不做估算标记')
     assert.equal(note.speed, tokensPerSecond(note.outputTokens, note.elapsedMs - note.ttftMs))
     assert.ok(note.elapsedMs > note.ttftMs, '总耗时大于首字等待')
   }
@@ -262,10 +273,13 @@ test('没有 usage 或输出数为 0 时不伪造吞吐', async () => {
   mock.timers.enable({ apis: ['Date'], now: 2_000_000 })
   const { sdk } = fakeSdk()
   setDetectorForTest({ sdk, loaded: fakeLoaded() })
-  const noUsage = await identifyModel({ provider: 'newapi', model: 'auto' }, timedStreamRoute({ script: [[0, 100, 500], [0, 100, 500], [0, 100, 500]] }))
+  const noUsage = await identifyModel({ provider: 'newapi', model: 'auto' }, timedStreamRoute({ script: [{ ttft: 0, decode: 100 }, { ttft: 0, decode: 100 }, { ttft: 0, decode: 100 }] }))
   assert.ok(Number.isFinite(noUsage.ttftMs), '首字不依赖 usage')
-  assert.equal(noUsage.speed, null)
-  const zero = await identifyModel({ provider: 'newapi', model: 'auto' }, timedStreamRoute({ script: [[0, 100, 500], [0, 100, 500], [0, 100, 500]], usage: { outputTokens: 0 } }))
+  assert.ok(noUsage.samples[0].outputTokensEstimated, '缺少真实用量时明确标记估算值')
+  assert.ok(noUsage.samples[0].outputTokens > 0, '估算值来自已消费输出字符')
+  assert.ok(noUsage.speed > 0, '有解码耗时时按估算 token 计算吞吐')
+  const zero = await identifyModel({ provider: 'newapi', model: 'auto' }, timedStreamRoute({ script: [{ ttft: 0, decode: 100 }, { ttft: 0, decode: 100 }, { ttft: 0, decode: 100 }], usage: { outputTokens: 0 } }))
+  assert.equal(zero.samples[0].outputTokens, 0)
   assert.equal(zero.speed, null)
 })
 
@@ -292,17 +306,21 @@ test('整条流没有输出片段时首字为 null 且不参与均值', async ()
   mock.timers.enable({ apis: ['Date'], now: 3_000_000 })
   const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
   setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  let calls = 0
   const route = {
-    streamSimple: async () => (async function* () {
-      mock.timers.tick(100)
-      yield { type: 'finish', reason: { kind: 'stop' } }
-    })(),
+    streamSimple: async () => {
+      calls += 1
+      return (async function* () {
+        mock.timers.tick(100)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
   }
   const outcome = await identifyModel({ provider: 'newapi', model: 'auto' }, route)
+  assert.equal(calls, IDENTIFY_CHALLENGES)
+  assert.deepEqual(outcome.samples.map((sample) => sample.ttftMs), [null, null, null])
   assert.equal(outcome.ttftMs, null)
   assert.equal(outcome.speed, null)
-  assert.equal(outcome.samples[0].ttftMs, null)
-  assert.equal(outcome.samples[0].speed, null)
 })
 
 test('tokensPerSecond 边界:非正 token、零或负耗时、非有限值返回 null', () => {
@@ -313,4 +331,333 @@ test('tokensPerSecond 边界:非正 token、零或负耗时、非有限值返回
   assert.equal(tokensPerSecond(30, -1), null)
   assert.equal(tokensPerSecond(Number.NaN, 750), null)
   assert.equal(tokensPerSecond(30, undefined), null)
+})
+
+test('输出超过硬预算时主动停止,不再消费后续块,并中止上游 signal', async () => {
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  let pulled = 0
+  const notes = []
+  const signals = []
+  const route = {
+    streamSimple: async (options) => {
+      signals.push(options.signal)
+      return (async function* () {
+        for (;;) {
+          pulled += 1
+          yield pulled % 2 ? { type: 'reasoning-delta', text: 'x'.repeat(4096) } : { type: 'text_delta', delta: 'x'.repeat(4096) }
+        }
+      })()
+    },
+  }
+  const outcome = await identifyModel({ provider: 'p', model: 'm' }, route, {
+    onSample: (index, note) => notes.push({ index, ...note }),
+  })
+  assert.equal(outcome.samples[0].stopReason, 'max-tokens')
+  assert.equal(outcome.samples[0].stopSource, 'budget')
+  assert.match(notes[0].reason ?? '', /主动停止/)
+  assert.equal(pulled, 6, '思考与回答累计达到两倍估算 token 才停止')
+  assert.equal(signals.length, IDENTIFY_CHALLENGES)
+  assert.ok(signals.every((signal) => signal.aborted), '每次挑战达到预算都要主动 abort 上游')
+})
+
+test('首条挂起仍在第 1、2 秒发出后两条，全部完成才按挑战顺序评分', async () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const { sdk } = fakeSdk()
+  const first = Promise.withResolvers()
+  const starts = []
+  const finished = []
+  const scored = []
+  setDetectorForTest({ sdk, scheduler: createIdentifyScheduler(), loaded: fakeLoaded({ analyze(outputs) {
+    scored.push(outputs.map(o => o.text))
+    return { decision: 'scored' }
+  } }) })
+  const run = identifyModel({ provider: 'p', model: 'slow' }, {
+    async streamSimple() {
+      const n = starts.push(Date.now())
+      if (n === 1) await first.promise
+      return fakeRoute(String(n)).streamSimple()
+    },
+  }, { onSample: index => finished.push(index) })
+  await setImmediate()
+  assert.deepEqual(starts, [0])
+  for (const ms of [999, 1, 1000]) {
+    mock.timers.tick(ms)
+    await setImmediate()
+  }
+  assert.deepEqual(starts, [0, 1000, 2000])
+  assert.deepEqual(finished, [1, 2])
+  assert.deepEqual(scored, [])
+  first.resolve()
+  await run
+  assert.deepEqual(scored, [['1', '2', '3']])
+})
+
+test('思考等级被拒绝时自动重试 low,并复用到同轮后续挑战', async () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const seen = []
+  const retries = []
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const route = {
+    streamSimple: async (options) => {
+      seen.push(options.reasoningEffort)
+      if (options.reasoningEffort === 'off') {
+        return (async function* () {
+          yield { type: 'error', error: { errorMessage: 'gpt-6.2-sol does not support reasoning effort "none"; use low, medium, high, xhigh or max' } }
+        })()
+      }
+      return (async function* () {
+        yield { type: 'text_delta', delta: '1,2,3' }
+      })()
+    },
+  }
+  const pending = identifyModel({ provider: 'zjy', model: 'gpt-6.2-sol' }, route, {
+    onRetry: (index, detail) => retries.push({ index, ...detail }),
+  })
+  await setImmediate()
+  for (let i = 0; i < 3; i++) {
+    mock.timers.tick(1000)
+    await setImmediate()
+  }
+  const outcome = await pending
+  assert.equal(outcome.decision, 'scored')
+  assert.deepEqual(seen, ['off', 'low', 'low', 'low'], '仅第一条挑战重试,后续直接复用 low')
+  assert.equal(retries.length, 1)
+  assert.deepEqual({ from: retries[0].from, to: retries[0].to }, { from: 'off', to: 'low' })
+})
+
+test('两个在途请求先后拒绝 none，各自重试，未发出的挑战直接使用 low', async () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const gate = Promise.withResolvers()
+  const starts = []
+  const run = identifyModel({ provider: 'p', model: 'late-error' }, {
+    async *streamSimple(options) {
+      const effort = options.reasoningEffort
+      starts.push([Date.now(), effort])
+      if (effort === 'off') {
+        await gate.promise
+        yield { type: 'error', error: 'does not support reasoning effort "none"' }
+      } else yield { type: 'text-delta', text: '1' }
+    },
+  })
+  await setImmediate()
+  mock.timers.tick(1000)
+  await setImmediate()
+  gate.resolve()
+  await setImmediate()
+  for (let i = 0; i < 3; i++) {
+    mock.timers.tick(1000)
+    await setImmediate()
+  }
+  assert.deepEqual(starts, [[0, 'off'], [1000, 'off'], [2000, 'low'], [3000, 'low'], [4000, 'low']])
+  assert.equal((await run).usedOutputs, 3)
+})
+
+test('同模型按发出时刻间隔 1s,重试也受约束,模型间独立', async () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 })
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const starts = []
+  const route = {
+    streamSimple: async (options) => {
+      starts.push({ at: Date.now(), model: options.model, effort: options.reasoningEffort, session: options.sessionId })
+      if (options.reasoningEffort === 'off') {
+        return (async function* () {
+          yield { type: 'error', error: { errorMessage: 'model does not support reasoning effort "none"' } }
+        })()
+      }
+      return (async function* () {
+        yield { type: 'text-delta', text: '1,2,3' }
+      })()
+    },
+  }
+  const retryModel = identifyModel({ provider: 'p', model: 'retry-clock' }, route)
+  const otherModel = identifyModel({ provider: 'p', model: 'independent-clock' }, route)
+  let settled = 0
+  const both = Promise.all([retryModel, otherModel]).then(() => { settled = 1 })
+  // 假时钟:tick 到两条识别都完成
+  for (let attempt = 0; settled === 0 && attempt < 20; attempt += 1) {
+    mock.timers.tick(1000)
+    await setImmediate()
+  }
+  await both
+  assert.equal(new Set(starts.map(s => s.session)).size, starts.length)
+  const retryStarts = starts.filter((entry) => entry.model === 'retry-clock')
+  assert.equal(retryStarts.length, IDENTIFY_CHALLENGES + 1, `三条挑战各一次,首条多一次重试, ${JSON.stringify(retryStarts)}`)
+  assert.ok(retryStarts.every((entry, index) => index === 0 || entry.at - retryStarts[index - 1].at >= 1000), `同模型各次启动间隔 >= 1s, ${JSON.stringify(retryStarts)}`)
+  assert.ok(starts.some((entry) => entry.model === 'independent-clock' && entry.at === starts[0].at), `其他模型不受同模型队列阻塞, ${JSON.stringify(starts)}`)
+})
+
+test('同一模型的两次识别各自计时，重试不会推迟下一轮首条', async () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const run = starts => identifyModel({ provider: 'p', model: 'retry' }, {
+    async *streamSimple(options) {
+      starts.push([Date.now(), options.reasoningEffort])
+      if (options.reasoningEffort === 'off') {
+        yield { type: 'error', error: 'Invalid reasoning_effort: "none". Supported values: low, medium, high' }
+      } else yield { type: 'text-delta', text: '1,2' }
+    },
+  })
+  for (const base of [0, 3000]) {
+    const starts = []
+    const pending = run(starts)
+    await setImmediate()
+    assert.deepEqual(starts, [[base, 'off']])
+    for (let i = 1; i <= 3; i++) {
+      mock.timers.tick(1000)
+      await setImmediate()
+      assert.deepEqual(starts[i], [base + i * 1000, 'low'])
+    }
+    assert.equal((await pending).samples.length, 3)
+    assert.equal(starts.length, 4)
+  }
+})
+
+test('等待中的悬挂请求在每次 90s 超时后中止并结束识别', async () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 20_000 })
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  let requestSignal
+  const route = {
+    streamSimple: async (options) => {
+      requestSignal = options.signal
+      return new Promise(() => {})
+    },
+  }
+  let finished = false
+  const identification = identifyModel({ provider: 'p', model: 'hung-route' }, route).finally(() => { finished = true })
+  await setImmediate()
+  let ticks = 0
+  while (!finished && ticks < 10) {
+    mock.timers.tick(90_000)
+    await setImmediate()
+    ticks += 1
+  }
+  assert.equal(requestSignal.aborted, true)
+  assert.equal((await identification).samples[0].stopReason, 'timeout')
+})
+
+test('断连 signal 中止悬挂响应并阻止后续挑战发出', async () => {
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const controller = new AbortController()
+  let calls = 0
+  let requestSignal
+  const route = {
+    streamSimple: async (options) => {
+      calls += 1
+      requestSignal = options.signal
+      return new Promise(() => {})
+    },
+  }
+  const identification = identifyModel({ provider: 'p', model: 'disconnect' }, route, { signal: controller.signal })
+  await setImmediate()
+  controller.abort(new Error('client disconnected'))
+  const outcome = await identification
+  assert.equal(requestSignal.aborted, true)
+  assert.equal(calls, 1)
+  assert.equal(outcome.samples.every((sample) => sample.stopReason === 'aborted'), true)
+})
+
+test('已取消的识别不发出任何上游请求', async () => {
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const controller = new AbortController()
+  controller.abort()
+  let calls = 0
+  await assert.rejects(identifyModel({ provider: 'p', model: 'disconnect' }, {
+    streamSimple() { calls += 1 },
+  }, { signal: controller.signal }))
+  assert.equal(calls, 0)
+})
+
+test('断连 signal 中止悬挂流,已经产出的挑战保留为中断样本', async () => {
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded(), scheduler: createIdentifyScheduler() })
+  const controller = new AbortController()
+  let calls = 0
+  const route = {
+    streamSimple: async () => {
+      calls += 1
+      return (async function* () {
+        yield { type: 'text-delta', text: '1' }
+        await new Promise(() => {})
+      })()
+    },
+  }
+  const identification = identifyModel({ provider: 'p', model: 'disconnect-stream' }, route, { signal: controller.signal })
+  await setImmediate()
+  controller.abort()
+  const outcome = await identification
+  assert.equal(calls, 1)
+  assert.equal(outcome.samples[0].stopReason, 'aborted')
+  assert.equal(outcome.samples[0].numbers, 1)
+  assert.equal(outcome.samples.every((sample) => sample.stopReason === 'aborted'), true)
+})
+
+test('delta 与同内容 block-end 只计一次输出', async () => {
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: (text) => text === '1234' ? [1, 2, 3, 4] : [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const outcome = await identifyModel({ provider: 'p', model: 'block-end-dedup' }, {
+    streamSimple: async () => (async function* () {
+      yield { type: 'text-delta', index: 0, text: '1234' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '1234' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  })
+  assert.equal(outcome.samples[0].textChars, 4)
+  assert.equal(outcome.samples[0].numbers, 4)
+  assert.equal(outcome.samples[0].outputTokens, 1)
+  assert.equal(outcome.samples[0].outputTokensEstimated, true)
+})
+
+test('实时用量按累计值判断，未满两倍不中止，达到两倍立即取消', async () => {
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const signals = []
+  const outcome = await identifyModel({ provider: 'p', model: 'budget' }, {
+    async *streamSimple({ signal }) {
+      signals.push(signal)
+      yield { type: 'usage', usage: { outputTokens: 2047 } }
+      yield { type: 'text-delta', text: '123' }
+      yield { type: 'usage', usage: { outputTokens: 2048 } }
+      yield { type: 'text-delta', text: '456' }
+    },
+  })
+  assert.deepEqual(outcome.samples.map(s => s.textChars), [3, 3, 3])
+  assert.ok(signals.every(signal => signal.aborted))
+})
+
+test('用量快照之后继续输出时，吞吐包含未上报的估算尾部', async () => {
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const outcome = await identifyModel({ provider: 'p', model: 'tail' }, {
+    async *streamSimple() {
+      yield { type: 'usage', usage: { outputTokens: 10 } }
+      yield { type: 'text-delta', text: '12345678' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  })
+  assert.equal(outcome.samples[0].outputTokens, 12)
+  assert.equal(outcome.samples[0].outputTokensEstimated, true)
+})
+
+test('真实用量存在时优先使用并标注非估算', async () => {
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async () => (async function* () {
+      yield { type: 'text-delta', text: '1,2,3' }
+      yield { type: 'usage', usage: { outputTokens: 42 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'p', model: 'usage' }, route)
+  assert.equal(outcome.samples[0].outputTokens, 42)
+  assert.equal(outcome.samples[0].outputTokensEstimated, false)
 })

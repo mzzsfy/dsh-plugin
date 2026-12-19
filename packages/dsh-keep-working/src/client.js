@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
     const PKG_ID = '@mzzsfy/dsh-keep-working'
 
     const API_PATH = 'api/keep-working/config'
-    const NUMBER_MIN = { graceMs: 0, cooldownMs: 0, maxConsecutive: 1 }
+    const NUMBER_MIN = { graceMs: 0, cooldownMs: 0, maxConsecutive: 1, maxGoalFailures: 1 }
     const REQUEST_TIMEOUT_MS = 15 * 1000
 
     async function requestConfig(signal, patch) {
@@ -217,9 +217,9 @@ window.__ModuleLoader__.load({
           let value = raw
           if (Object.hasOwn(NUMBER_MIN, key) && typeof raw === 'string') {
             const numeric = Number(raw)
-            value = key === 'maxConsecutive' ? numeric : numeric * MS_PER_SECOND
+            value = key === 'maxConsecutive' || key === 'maxGoalFailures' ? numeric : numeric * MS_PER_SECOND
             if (raw.trim() === '' || !Number.isFinite(value) || value < NUMBER_MIN[key] ||
-                (key === 'maxConsecutive' && !Number.isInteger(value))) {
+                ((key === 'maxConsecutive' || key === 'maxGoalFailures') && !Number.isInteger(value))) {
               setStatus('请输入有效的等待时间、冷却时间和补发次数')
               setFailed(true)
               return
@@ -337,6 +337,14 @@ window.__ModuleLoader__.load({
             false,
             (next) => patch('maxConsecutive', next),
           ),
+          numberRow(
+            'maxGoalFailures',
+            '最大连续失败次数',
+            '连续零产出的失败回合达到该次数后停止自动恢复;有一次有效输出就重新计数',
+            config.maxGoalFailures,
+            false,
+            (next) => patch('maxGoalFailures', next),
+          ),
         ),
         React.createElement(
           'div',
@@ -376,13 +384,6 @@ window.__ModuleLoader__.load({
             '网络不通时不重试,联网后自动继续',
             config.pauseWhenOffline,
             (next) => patch('pauseWhenOffline', next),
-          ),
-          switchRow(
-            'classify',
-            '永久错误不自动恢复',
-            '默认所有 API 错误都会自动恢复:一条上游通道报错不代表其余通道也错。开启后上下文超限、参数非法、缺适配器、缺凭据等永久错误不再自动恢复;鉴权、余额、模型不存在等上游级错误仍会重试',
-            config.classify,
-            (next) => patch('classify', next),
           ),
         ),
         React.createElement(

@@ -53,6 +53,21 @@ test('识别走 SSE:挑战框提示词 + 实时输出 + 多选并发', () => {
   assert.match(source, /识别所选/)
 })
 
+test('每模型单独 SSE POST:body 为 {provider,model,stream,reasoningEffort},不再有 targets', () => {
+  assert.doesNotMatch(source, /targets/)
+  assert.match(source, /body: JSON\.stringify\(\{ provider, model, stream: true, reasoningEffort \}\)/)
+})
+
+test('runId 隔离与批次生命周期:登记互斥、重测替换、全部终态后下次点击清旧卡', () => {
+  assert.match(source, /runSeq \+= 1/)
+  assert.match(source, /item\.runId === runId/)
+  assert.match(source, /running\.includes\(key\)/)
+  assert.match(source, /prev\.running\.length > 0/)
+  assert.match(source, /event === 'stream-end' || event === 'stream-error'/)
+  assert.match(source, /识别流提前结束/)
+  assert.doesNotMatch(source, /Math\.random\(\)\.toString\(36\)/)
+})
+
 test('浮层只列当前 provider 的模型', () => {
   assert.match(source, /providerId: provider\.provider/)
   assert.match(source, /entry\.provider === providerId/)

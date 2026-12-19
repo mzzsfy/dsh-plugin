@@ -5,6 +5,9 @@
  * 避免误配把恢复节奏压成高频循环。
  */
 
+/** 所有继续恢复文案共用来源前缀,避免模型误认为真人指令。 */
+export const RECOVERY_PREFIX = '[keepWork] '
+
 export const DEFAULTS = Object.freeze({
   graceMs: 3_000,
   cooldownMs: 20_000,
@@ -22,15 +25,14 @@ export const DEFAULTS = Object.freeze({
   resumeSilentTurns: true,
   pauseWhenOffline: true,
   offlineCheckMs: 15_000,
-  classify: false,
   enforceClosure: true,
   retryableErrorPatterns: '',
   paused: false,
-  continueText: '继续。上一步结果未知,确认后继续。',
-  continueTextMaxTokens: '继续。上一轮被输出上限截断,分段接着输出。',
-  continueTextSilent: '继续。上一轮没有可见输出,直接说明结果或继续执行。',
-  continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
-  restartText: '继续,dsh已重启',
+  continueText: `${RECOVERY_PREFIX}继续。上一步结果未知,确认后继续。`,
+  continueTextMaxTokens: `${RECOVERY_PREFIX}继续。上一轮被输出上限截断,分段接着输出。`,
+  continueTextSilent: `${RECOVERY_PREFIX}继续。上一轮没有可见输出,直接说明结果或继续执行。`,
+  continueTextInterrupted: `${RECOVERY_PREFIX}继续。上一步结果未知,确认后继续。`,
+  restartText: `${RECOVERY_PREFIX}继续,dsh已重启`,
   /** 运行中注入提示词:默认关闭,长回合不打断模型自己的节奏。 */
   closureReminder: false,
   closureReminderTokens: 30_000,
@@ -93,7 +95,6 @@ export function resolveConfig(input = {}, overrides = undefined) {
     resumeSilentTurns: booleanOr(value.resumeSilentTurns, DEFAULTS.resumeSilentTurns),
     pauseWhenOffline: booleanOr(value.pauseWhenOffline, DEFAULTS.pauseWhenOffline),
     offlineCheckMs: clamp(numberOr(value.offlineCheckMs, DEFAULTS.offlineCheckMs), 1_000, MAX_TIMEOUT_MS),
-    classify: booleanOr(value.classify, DEFAULTS.classify),
     enforceClosure: booleanOr(value.enforceClosure, DEFAULTS.enforceClosure),
     retryableErrorPatterns:
       typeof value.retryableErrorPatterns === 'string'

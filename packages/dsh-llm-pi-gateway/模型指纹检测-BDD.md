@@ -28,13 +28,16 @@
 
 ### 模型识别
 
-- **Given** 浮层里某个模型的「识别」被点击
-- **When** 前端 POST `/api/dsh-llm-pi-gateway/fingerprint/identify`（JSON，body 含 `provider`、`model`）
-- **Then** 后端用 `lmfpd-sdk` 生成 3 条随机整数挑战，经宿主 `llm.prepareCall` 逐条发问（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`）
-- **And** 点击「识别」的瞬间上一轮结果区整体清空：旧结果卡、旧提示词、旧展开状态都不残留，只显示本次目标的挑战框；其他模型的「上次识别」历史仍保留在列表列
-- **And** 三条挑战并行发出，`stream: true` 时按 SSE 推出 `start`/`challenge`/`request`/`delta`/`reasoning`/`sample`/`result`/`done` 事件
+- **Given** 浮层里某个模型行被点击识别
+- **When** 前端按模型各发一条 POST `/api/dsh-llm-pi-gateway/fingerprint/identify`（JSON，body 只含 `provider`、`model`、`stream: true`、`reasoningEffort`，不接受 `targets`）
+- **Then** 后端用 `lmfpd-sdk` 生成 3 条随机整数挑战，经探针入口逐条发问——优先官方 adapter 的 `streamWithSnapshot`（按思考等级映射克隆模型直走 adapter 代际），拿不到内部入口时回退宿主 `llm.prepareCall`（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`）
+- **And** 点击识别的瞬间该模型结果卡整体替换：旧结果、旧提示词、旧展开状态不残留；批次仍有识别中的模型时只替换该模型的卡、其他卡保留，全部终态后的下一次点击才清空全部旧卡；列表的「上次识别」历史始终保留
+- **And** 每条识别是独立 SSE 流（`stream: true` 时按 `start`/`challenge`/`request`/`retry`/`delta`/`reasoning`/`sample`/`result`/`done` 逐事件推送），`result` 到达即解锁该行并回显列表历史，不等 `done`；断流或 HTTP 错误只失败该模型该行
+- **And** 同一模型整次识别（含全部挑战与重试）在途时再次请求按 409 拒绝；前端登记同样互斥，识别中的行按钮与勾选禁用
+- **And** 三条挑战在同一次识别的同一模型内排队发出，首条立即发出，后续各条与上一条的实际启动时刻至少间隔 1 秒——前一条未结束时后续仍按 1 秒/2 秒定时发出，不被其完成阻塞；重试同样受间隔约束，同模型另一次识别和不同模型各自计时。每次上游请求独立 90 秒超时，思考与回答合计达到 `2 × max_tokens` 且未结束时中断上游；优先使用实时 token 用量，缺失时估算，增量和块结束全文不能重复计数
+- **And** 上游明确拒绝 `none` 思考等级时，每条已发出的挑战各自自动改用 `low` 重发一次；拒绝发生时尚未发出的挑战直接以 `low` 发出，不再重试；`reasoningEffort` 可按请求选 `off`/`low`
 - **And** 每个挑战框可展开查看请求参数（`max_tokens`/`temperature`/`reasoning_effort`、消息原文）与模型思考片段，用于核对「是否真的关闭了思考」
-- **And** 浮层可勾选多个模型（`targets` 数组），各模型的挑战并行运行与独立成卡；浮层只列打开它的 provider 卡对应的模型
+- **And** 浮层可勾选多个模型一次点击批量识别，各模型的识别请求互不阻塞、独立成卡；浮层只列打开它的 provider 卡对应的模型
 - **And** 收集回答文本交给参考库检测参数离线评分，返回 `decision`、`predictionName`、前三名候选与证据说明
 - **And** 有效样本不足 3 条时 `decision` 为 `partial`（仅排名，无置信度），无整数回答时为 `unscorable`
 - **And** 结果区展示「最像」模型、前三名（家族与概率）、样本有效条数与参考库构建时间；每模型 3 个挑战框展示提示词与实时输出；排名是参考库内的封闭集合排序，不是身份证明
@@ -44,14 +47,15 @@
 - **Given** 某个模型开始识别
 - **When** 挑战流式返回
 - **Then** 服务端以发问时刻为起点、首个非空输出片段到达时刻计算该样本的首字延迟 `ttftMs`，以流末时刻计算总耗时 `elapsedMs`
-- **And** 平均吞吐 `speed` = 上游 `usage.outputTokens` ÷ (总耗时 − 首字延迟)，保留两位小数；没有 `usage`、输出 token 为 0 或输出阶段耗时为 0 时 `speed` 为 `null`，界面显示「—」而不是 0
+- **And** 平均吞吐 `speed` = 输出 token 数 ÷ (总耗时 − 首字延迟)，保留两位小数；token 数优先取上游 `usage`，缺失时按输出字符数估算（约 4 字符 ≈ 1 token）并在样本上标记 `outputTokensEstimated`
+- **And** 估算不出 token（整条流无输出片段）、token 为 0 或输出阶段耗时为 0 时 `speed` 为 `null`，界面显示「—」而不是 0
 - **And** 整条流没有任何输出片段时 `ttftMs` 为 `null`，不参与平均；三条样本的 `ttftMs` 与 `speed` 各取有值样本的算术平均写入结果 `ttftMs`/`speed`
 - **And** 结果卡显示「首字延迟 Xms · 平均吞吐 Y tok/s」，每个挑战框显示该样本的「首字 … · 吞吐 …」；原始 `usage`/时间戳不随结果下发到界面以外的持久化
 
 ### 识别历史持久化
 
 - **Given** 宿主提供 `storageDomain`（`inject` 声明，`dsh-base` 自带 `storage-domain` + `storage-json`）
-- **When** 识别完成或失败，前端 POST `/api/dsh-llm-pi-gateway/fingerprint/history`（JSON，body 含 `summaries` 数组）
+- **When** 识别结束或失败，前端立即 POST `/api/dsh-llm-pi-gateway/fingerprint/history`（JSON，body 含 `summaries` 数组；`result` 到达即写，不等 `done`）
 - **Then** 摘要（`key`/`failed`/`verdict`/`at`）写入宿主存储域 `llm_pi_gateway_fingerprint` 的 `summaries` 表，落盘在 `$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`
 - **And** 前端不写浏览器 `localStorage`；打开浮层时从 `/api/dsh-llm-pi-gateway/fingerprint` 快照的 `history` 字段读取，刷新页面或重启宿主后「上次识别」列仍在
 - **And** 每个 model 一行摘要，增量写入不覆盖其他模型；`key` 缺失的摘要在路由层 400 拒绝

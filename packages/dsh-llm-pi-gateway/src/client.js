@@ -137,15 +137,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return body
       }
 
-      // SSE 读取:按空行分块,解析 event/data 两行
+      // SSE 读取:按空行分块,解析 event/data 两行;done 即终态,取消读取器不再悬挂等 EOF
       async function readSse(stream, onEvent) {
         const reader = stream.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
         for (;;) {
-          const { value, done } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
+          const { value, done: ended } = await reader.read()
+          if (ended) break
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
           let boundary = buffer.indexOf('\n\n')
           while (boundary !== -1) {
             const block = buffer.slice(0, boundary)
@@ -153,62 +153,92 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             let event = 'message'
             let data = ''
             for (const line of block.split('\n')) {
-              if (line.startsWith('event: ')) event = line.slice(7).trim()
-              else if (line.startsWith('data: ')) data += line.slice(6)
+              if (line.startsWith('event:')) event = line.slice(6).trim()
+              else if (line.startsWith('data:')) data += line.slice(5).trimStart()
             }
-            if (data.length > 0) onEvent(event, JSON.parse(data))
+            if (data.length > 0) {
+              onEvent(event, JSON.parse(data))
+              if (event === 'done') {
+                await reader.cancel().catch(() => {})
+                return
+              }
+            }
             boundary = buffer.indexOf('\n\n')
           }
         }
       }
 
-      // 识别事件落到运行状态:按 key 找模型,按 index 找挑战框
-      function applyIdentifyEvent(state, event, payload) {
-        const run = (state.runs ?? []).find((item) => item.key === payload.key)
-        if (run === undefined) return state
-        if (event === 'result') {
-          return {
-            ...state,
-            runs: state.runs.map((item) => (item.key === payload.key
-              ? { ...item, result: payload, finishedAt: Date.now() }
-              : item)),
-          }
+      // 上次识别结果摘要:每个模型一行,失败也列出来
+      const summaryOf = (run) => {
+        const result = run?.result
+        const probability = result?.probability
+        const pct = probability === null || probability === undefined
+          ? ''
+          : ` (${Math.round(probability * 100)}%)`
+        const failed = result?.predictionName === undefined || result?.predictionName === null
+        return {
+          key: run.key,
+          failed,
+          verdict: failed
+            ? ((run?.error ?? result?.error) ? `失败：${run?.error ?? result?.error}` : '失败')
+            : `${result.predictionName}${pct}`,
+          at: run?.finishedAt ?? run?.startedAt ?? null,
         }
-        if (event === 'challenge' || event === 'request' || event === 'delta' || event === 'reasoning' || event === 'sample') {
-          const slots = run.slots.map((slot) => {
-            if (slot.index !== payload.index) return slot
-            if (event === 'challenge') return { ...slot, prompt: payload.prompt, expected: payload.expected }
-            if (event === 'request') {
-              return {
-                ...slot,
-                request: {
-                  maxTokens: payload.maxTokens,
-                  temperature: payload.temperature,
-                  reasoningEffort: payload.reasoningEffort,
-                  messages: payload.messages,
-                },
-              }
-            }
-            if (event === 'delta') return { ...slot, text: slot.text + payload.text }
-            if (event === 'reasoning') return { ...slot, thought: (slot.thought ?? '') + payload.text }
+      }
+
+      // 终态落卡:解锁该行、反显上次识别,并返回待有序写入的摘要
+      function finalizeRun(state, run, result) {
+        const finished = { ...run, result, finishedAt: Date.now() }
+        const summary = summaryOf(finished)
+        return {
+          state: {
+            ...state,
+            running: state.running.filter(key => key !== run.key),
+            runs: state.runs.map(item => item === run ? finished : item),
+            history: { ...state.history, [run.key]: summary },
+          },
+          summary,
+        }
+      }
+
+      // 流式事件只来自这几种;start/done 等协议事件不落卡
+      const SLOT_EVENTS = new Set(['challenge', 'request', 'retry', 'delta', 'reasoning', 'sample'])
+
+      // 流式事件落到挑战框:run 由 runId 解析,按 index 找挑战框
+      function applySlotEvent(state, run, event, payload) {
+        const slots = run.slots.map((slot) => {
+          if (slot.index !== payload.index) return slot
+          if (event === 'challenge') return { ...slot, prompt: payload.prompt, expected: payload.expected }
+          if (event === 'retry') return { ...slot, effortRetry: { from: payload.from, to: payload.to } }
+          if (event === 'request') {
             return {
               ...slot,
-              done: true,
-              numbers: payload.numbers,
-              stopReason: payload.stopReason,
-              elapsedMs: payload.elapsedMs,
-              ttftMs: payload.ttftMs ?? null,
-              speed: payload.speed ?? null,
-              reasoningChars: payload.reasoningChars,
-              reason: payload.reason,
+              request: {
+                maxTokens: payload.maxTokens,
+                temperature: payload.temperature,
+                reasoningEffort: payload.reasoningEffort,
+                messages: payload.messages,
+              },
             }
-          })
-          return {
-            ...state,
-            runs: state.runs.map((item) => (item.key === payload.key ? { ...item, slots } : item)),
           }
+          if (event === 'delta') return { ...slot, text: slot.text + payload.text }
+          if (event === 'reasoning') return { ...slot, thought: (slot.thought ?? '') + payload.text }
+          return {
+            ...slot,
+            done: true,
+            numbers: payload.numbers,
+            stopReason: payload.stopReason,
+            elapsedMs: payload.elapsedMs,
+            ttftMs: payload.ttftMs ?? null,
+            speed: payload.speed ?? null,
+            reasoningChars: payload.reasoningChars,
+            reason: payload.reason,
+          }
+        })
+        return {
+          ...state,
+          runs: state.runs.map((item) => (item === run ? { ...item, slots } : item)),
         }
-        return state
       }
 
       // 悬停态没有可注入的样式表,用受控事件改内联底色
@@ -231,6 +261,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         length: '输出被截断',
         aborted: '已中断',
         abort: '已中断',
+        timeout: '超时停止',
         error: '出错',
         toolCalls: '工具调用',
       }
@@ -273,7 +304,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           ? (slot.numbers ?? 0) > 0
             ? `${slot.numbers} 个数字`
             : (slot.reason || '没有产出')
-          : '生成中…'
+          : hasResult ? '未完成' : '生成中…'
         const meta = slot.done
           ? `${stopReasonLabel(slot.stopReason)}${slot.elapsedMs !== undefined ? ` · ${formatElapsed(slot.elapsedMs)}` : ''}`
           : ''
@@ -300,6 +331,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               promptOpen && slot.request
                 ? h('div', { style: UI.challengePrompt },
                   h('div', null, `请求：max_tokens=${slot.request.maxTokens} · temperature=${slot.request.temperature} · reasoning_effort=${slot.request.reasoningEffort ?? '（未指定）'}`),
+                  slot.effortRetry
+                    ? h('div', null, `思考等级不支持 ${slot.effortRetry.from}，已自动改试 ${slot.effortRetry.to}`)
+                    : null,
                   (slot.request.messages ?? []).map((message, index) => h('div', { key: index },
                     `${message.role}: ${message.text}`)))
                 : null)
@@ -321,7 +355,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const result = run.result
         const samples = result?.samples ?? []
         const valid = samples.filter((sample) => (sample.numbers ?? 0) > 0).length
-        const noConfidence = result !== undefined && result !== null && result.decision !== 'scored'
+        const noConfidence = result?.decision === 'partial'
         const failure = run.error ?? result?.error
         return h('section', { style: { ...UI.resultCard, marginTop: 12 }, 'aria-label': '模型识别结果' },
           h('div', { style: UI.resultHead },
@@ -334,7 +368,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             ? h('p', { style: { ...UI.notice, margin: '0 0 8px', color: WARN, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
               `失败原因：${failure}`)
             : null,
-          result
+          result && !failure
             ? h('p', { style: UI.verdict },
               result.predictionName ? `最像：${result.predictionName}` : '参考库没有给出排名')
             : null,
@@ -348,17 +382,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               (item.probability === null || item.probability === undefined
                 ? `${item.familyName} · 得分 ${Number(item.score ?? 0).toFixed(2)}`
                 : `${item.familyName} · ${Math.round(item.probability * 100)}%`)))),
-          result
+          result && (!failure || samples.length > 0)
             ? h('p', { style: UI.notice },
               `首字延迟 ${formatFirstToken(result.ttftMs)} · 平均吞吐 ${formatThroughput(result.speed)}`)
             : null,
           h('div', { style: UI.challengeRow },
             (run.slots ?? []).map((slot) => h(ChallengeBox, {
-              key: `${run.runId ?? run.startedAt ?? 0}-${slot.index}`,
+              key: `${run.runId}-${slot.index}`,
               slot,
               hasResult: result !== undefined && result !== null,
             }))),
-          result
+          samples.length > 0
             ? h('p', { style: UI.notice },
               `样本：${valid}/${samples.length} 条有效`
               + samples.map((sample, index) => `｜#${index + 1} ${sample.numbers ?? 0} 个数字`
@@ -374,9 +408,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       function FingerprintBody({ state, providerId, onIdentify, onToggle, onToggleAll, onRefresh, onUpdateLibrary, onReasoningEffortChange }) {
         const h = React.createElement
         const sub = (extra, children) => h('p', { style: { ...UI.sub, ...(extra ?? {}) } }, children)
-        if (state.error) {
-          return h('p', { style: { ...UI.sub, ...UI.warn }, role: 'alert' }, state.error)
-        }
         const providers = state.providers ?? []
         // 浮层挂在某个 provider 的编辑卡上,只列该 provider 的模型
         const models = providers
@@ -387,27 +418,31 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           })))
         const selected = state.selected ?? new Set()
         const runs = state.runs ?? []
+        const running = new Set(state.running ?? [])
         const rowKey = (entry) => `${entry.provider}/${entry.id}`
         // 搜索按模型 id 子串过滤:几百个模型的渠道也能定位目标
         const [query, setQuery] = React.useState('')
         const needle = normalizeModelQuery(query)
         const visible = filterModels(models, query)
-        const allChecked = visible.length > 0 && visible.every((entry) => selected.has(rowKey(entry)))
+        // 可点击识别的模型数:排除正在识别的模型(可追加其他模型并行识别)
+        const selectable = visible.filter((entry) => !running.has(rowKey(entry)))
+        const selectableSelected = models.filter(entry => selected.has(rowKey(entry)) && !running.has(rowKey(entry)))
+        const allChecked = selectable.length > 0 && selectable.every(entry => selected.has(rowKey(entry)))
         return h('div', null,
+          state.error && h('p', { style: { ...UI.sub, ...UI.warn }, role: 'alert' }, state.error),
           sub(null, '「识别」对勾选的模型各发 3 条随机整数挑战（约 300 个整数/条），实时显示每条挑战的提示词与输出，'
             + '用参考库排序给出最像的模型；排名是证据，不是模型身份证明。'),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
             h(Button, { style: UI.btnSmall, onClick: onRefresh, disabled: state.busy }, '刷新路由'),
             h(Button, {
               style: UI.btnSmall,
-              disabled: state.busy || selected.size === 0,
-              onClick: () => onIdentify(selected, state.reasoningEffort),
-            }, state.busy ? '识别中…' : `识别所选（${selected.size}）`),
+              disabled: selectableSelected.length === 0,
+              onClick: () => onIdentify(new Set(selectableSelected.map(rowKey)), state.reasoningEffort),
+            }, `识别所选（${selectableSelected.length}）`),
             h('input', {
               type: 'search',
               style: UI.search,
               value: query,
-              disabled: state.busy,
               placeholder: '搜索模型名（如 deepseek、claude）',
               'aria-label': '搜索模型',
               onChange: (event) => setQuery(event.target.value),
@@ -419,7 +454,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               h('select', {
                 style: UI.selectControl,
                 value: state.reasoningEffort,
-                disabled: state.busy,
                 'aria-label': '思考等级',
                 onChange: (event) => onReasoningEffortChange?.(event.target.value),
               },
@@ -437,9 +471,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                     type: 'checkbox',
                     style: UI.select,
                     checked: allChecked,
-                    disabled: state.busy,
+                    disabled: selectable.length === 0,
                     'aria-label': '全选',
-                    onChange: () => onToggleAll?.(visible.map(rowKey), !allChecked),
+                    onChange: () => onToggleAll?.(selectable.map(rowKey), !allChecked),
                   })),
                 h('th', { style: UI.th }, '模型'),
                 h('th', { style: UI.th }, '上次识别'),
@@ -451,7 +485,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                     type: 'checkbox',
                     style: UI.select,
                     checked: selected.has(rowKey(entry)),
-                    disabled: state.busy,
+                    disabled: running.has(rowKey(entry)),
                     onChange: () => onToggle?.(rowKey(entry)),
                   })),
                 h('td', { style: UI.cell },
@@ -463,28 +497,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 h('td', { style: UI.cell },
                   h(Button, {
                     style: UI.btnSmall,
-                    disabled: state.busy,
+                    disabled: running.has(rowKey(entry)),
                     onClick: () => onIdentify(new Set([rowKey(entry)]), state.reasoningEffort),
-                  }, '识别')))))),
-          runs.map((run) => h(IdentifyRun, { key: run.runId ?? run.key, run })))
-      }
-
-      // 上次识别结果摘要:每个模型一行,失败也列出来
-      const summaryOf = (run) => {
-        const result = run?.result
-        const probability = result?.probability
-        const pct = probability === null || probability === undefined
-          ? ''
-          : ` (${Math.round(probability * 100)}%)`
-        const failed = result?.predictionName === undefined || result?.predictionName === null
-        return {
-          key: run.key,
-          failed,
-          verdict: failed
-            ? ((run?.error ?? result?.error) ? `失败：${run?.error ?? result?.error}` : '失败')
-            : `${result.predictionName}${pct}`,
-          at: run?.finishedAt ?? run?.startedAt ?? null,
-        }
+                  }, running.has(rowKey(entry)) ? '识别中…' : '识别')))))),
+          runs.map((run) => h(IdentifyRun, { key: run.runId, run })))
       }
 
       // 该模型上一次识别的结论:成功显示「最像模型 (概率)」,失败显示失败原因
@@ -525,22 +541,59 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
       // 上次识别摘要由宿主存储域持久化(经 history 路由读写),不落浏览器本地存储
       const historyOfProvider = (all, provider) => (all ?? {})[provider] ?? {}
-      const writeHistory = async (provider, changes) => {
-        const summaries = Object.values(changes).map((summary) => ({ ...summary, key: summary.key }))
-        if (summaries.length === 0) return {}
-        const body = await requestJson(HISTORY_PATH, {
+      const writeHistory = summary => requestJson(HISTORY_PATH, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ summaries }),
-        })
-        return historyOfProvider(body.history, provider)
+          body: JSON.stringify({ summaries: [summary] }),
+      })
+
+      // 请求与写入可跨弹窗存活，最后一个订阅和任务结束后释放挑战内容。
+      const sessions = new Map()
+      // runId 序号源:单调递增,保证同批各 run 与重测 run 的卡键唯一
+      let runSeq = 0
+      function sessionFor(providerId) {
+        if (sessions.has(providerId)) return sessions.get(providerId)
+        const listeners = new Set()
+        const writes = new Map()
+        let snapshot = { runs: [], running: [], history: {}, saveError: null }
+        const release = () => {
+          if (!listeners.size && !writes.size && !snapshot.running.length) sessions.delete(providerId)
+        }
+        const publish = next => {
+          snapshot = next
+          for (const listener of listeners) listener()
+        }
+        const session = {
+          read: () => snapshot,
+          subscribe(listener) {
+            sessions.set(providerId, session)
+            listeners.add(listener)
+            return () => { listeners.delete(listener); release() }
+          },
+          publish,
+          save(summary) {
+            const key = summary.key
+            // 同模型按完成顺序写入，忽略响应中的整表快照。
+            const job = (writes.get(key) ?? Promise.resolve()).then(() => writeHistory(summary))
+              .catch(error => {
+                if (snapshot.history[key] === summary) publish({ ...snapshot, saveError: `历史保存失败：${error.message}` })
+              }).finally(() => {
+                if (writes.get(key) === job) writes.delete(key)
+                release()
+              })
+            writes.set(key, job)
+          },
+        }
+        return session
       }
 
       function FingerprintModal({ provider, onClose }) {
         const h = React.createElement
+        const session = React.useMemo(() => sessionFor(provider.provider), [provider.provider])
+        const live = React.useSyncExternalStore(session.subscribe, session.read)
         const [state, setState] = React.useState({
           busy: false, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
-          runs: [], history: {},
+          history: {},
           selected: new Set(), error: null, notice: null,
         })
         const load = React.useCallback(async () => {
@@ -559,63 +612,78 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }, [provider.provider])
         React.useEffect(() => { void load() }, [load])
         const identify = React.useCallback(async (keys, reasoningEffort) => {
-          const targets = [...keys].map(parseModelKey)
-          setState((prev) => ({
-            ...prev, busy: true, error: null, notice: `对 ${targets.length} 个模型各发 3 条挑战（会真实计费）…`,
-            // 每次识别都从干净的结果区开始:上一轮的卡片、提示词与本地展开状态全部丢弃
-            runs: targets.map((target) => ({
-              key: `${target.provider}/${target.model}`,
-              runId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-              startedAt: Date.now(),
-              slots: Array.from({ length: CHALLENGE_COUNT }, (_, index) => ({ index, text: '', done: false })),
-            })),
+          const prev = session.read()
+          // 互斥:检查中的模型不再登记;一次点击同步登记全部有效 run
+          const starting = [...keys]
+            .filter(key => !prev.running.includes(key))
+            .map(parseModelKey)
+            .filter(target => target.provider.length > 0 && target.model.length > 0)
+          if (starting.length === 0) return
+          const stamp = Date.now()
+          // 活动批次重测只替换该模型的卡;全部终态后下次点击清掉所有旧卡
+          const replaceKeys = new Set(starting.map(target => `${target.provider}/${target.model}`))
+          const keep = prev.running.length > 0
+            ? prev.runs.filter(run => !replaceKeys.has(run.key))
+            : []
+          const fresh = starting.map((target) => ({
+            key: `${target.provider}/${target.model}`,
+            runId: `run-${stamp}-${runSeq += 1}`,
+            startedAt: stamp,
+            slots: Array.from({ length: CHALLENGE_COUNT }, (_, index) => ({ index, text: '', done: false })),
           }))
-          try {
-            const response = await fetch(IDENTIFY_PATH, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-              body: JSON.stringify({ targets, stream: true, reasoningEffort }),
-            })
-            if (!response.ok || response.body === null) {
-              throw new Error(`HTTP ${response.status}`)
-            }
-            await readSse(response.body, (event, payload) => {
-              setState((prev) => applyIdentifyEvent(prev, event, payload))
-            })
-            setState((prev) => {
-              const keys = new Set(targets.map((target) => `${target.provider}/${target.model}`))
-              const changed = {}
-              for (const run of prev.runs) {
-                if (!keys.has(run.key) || run.finishedAt === undefined) continue
-                changed[run.key] = summaryOf(run)
-              }
-              void writeHistory(provider.provider, changed)
-                .then((history) => setState((prev) => ({ ...prev, history })))
-                .catch((error) => setState((prev) => ({
-                  ...prev,
-                  error: error instanceof Error ? error.message : String(error),
-                })))
-              return { ...prev, history: { ...(prev.history ?? {}), ...changed }, busy: false, notice: '识别完成' }
-            })
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error)
-            setState((prev) => {
-              const changed = {}
-              for (const target of targets) {
-                changed[`${target.provider}/${target.model}`] = {
-                  key: `${target.provider}/${target.model}`,
-                  failed: true,
-                  verdict: `失败：${message}`,
-                  at: Date.now(),
+          session.publish({
+            ...prev,
+            saveError: null,
+            running: [...prev.running, ...fresh.map(run => run.key)],
+            runs: [...keep, ...fresh],
+          })
+          // 单条流只认自己的 runId:重测替换或批次清卡后,旧流事件命中不到即丢弃
+          const accept = (runId, event, payload) => {
+            const current = session.read()
+            const run = current.runs.find(item => item.runId === runId)
+            if (run === undefined) return
+            // result 已到即该行终态:忽略所有迟到事件
+            if (run.result !== undefined) return
+            if (event === 'result' || event === 'done' || event === 'stream-end' || event === 'stream-error') {
+              const result = event === 'result'
+                ? payload
+                : {
+                  key: run.key,
+                  error: event === 'stream-error'
+                    ? payload?.error ?? '识别流已断开'
+                    : '识别流提前结束',
                 }
-              }
-              void writeHistory(provider.provider, changed)
-                .then((history) => setState((prev) => ({ ...prev, history })))
-                .catch(() => {})
-              return { ...prev, history: { ...(prev.history ?? {}), ...changed }, busy: false, error: message }
-            })
+              const { state, summary } = finalizeRun(current, run, result)
+              session.publish(state)
+              session.save(summary)
+              return
+            }
+            if (!SLOT_EVENTS.has(event)) return
+            session.publish(applySlotEvent(current, run, event, payload))
           }
-        }, [provider.provider])
+          // 每个模型单独一条 SSE POST:断流或 done 无结果只失败该行,不影响其他模型
+          await Promise.all(fresh.map(async (run) => {
+            const { provider, model } = parseModelKey(run.key)
+            try {
+              const response = await fetch(IDENTIFY_PATH, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+                body: JSON.stringify({ provider, model, stream: true, reasoningEffort }),
+              })
+              if (!response.ok) {
+                const text = await response.text().catch(() => '')
+                let message = ''
+                try { message = JSON.parse(text)?.error ?? '' } catch { message = '' }
+                throw new Error(message || `HTTP ${response.status}`)
+              }
+              if (response.body === null) throw new Error(`HTTP ${response.status}`)
+              await readSse(response.body, (event, payload) => accept(run.runId, event, payload))
+              accept(run.runId, 'stream-end', {})
+            } catch (error) {
+              accept(run.runId, 'stream-error', { error: error?.message ?? String(error) })
+            }
+          }))
+        }, [session])
         const updateLibrary = React.useCallback(async () => {
           setState((prev) => ({ ...prev, busy: true, updating: true, error: null }))
           try {
@@ -648,13 +716,18 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const setReasoningEffort = React.useCallback((value) => {
           setState((prev) => ({ ...prev, reasoningEffort: value }))
         }, [])
-        return h('div', { style: UI.modal, role: 'dialog', 'aria-modal': 'true', onClick: onClose },
+        const busy = state.updating || live.running.length > 0
+        return h('div', { style: UI.modal, role: 'dialog', 'aria-modal': 'true', onClick: onClose, 'aria-busy': busy },
           h('div', { style: UI.card, onClick: (event) => event.stopPropagation() },
             h('div', { style: UI.head },
               h('h3', { style: UI.title }, `模型指纹检测 · ${provider.displayName ?? provider.provider ?? ''}`),
               h(Button, { style: UI.btnSmall, onClick: onClose }, '关闭')),
             h(FingerprintBody, {
-              state,
+              state: {
+                ...state, ...live, busy,
+                error: state.error ?? live.saveError,
+                history: { ...state.history, ...live.history },
+              },
               providerId: provider.provider,
               onIdentify: identify,
               onToggle: toggle,

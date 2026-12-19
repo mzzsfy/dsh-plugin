@@ -91,9 +91,12 @@ test('多段模型名的行「识别」:提交目标仍带完整模型名', asyn
     await settleOnce(React)
     const identifyCall = calls.find((call) => call.url.endsWith('/identify'))
     assert.ok(identifyCall, '点击识别后提交识别请求')
-    assert.deepEqual(JSON.parse(identifyCall.body).targets, [
-      { provider: 'newapi', model: 'deepseek/deepseek-r1' },
-    ], '多段模型名完整传给后端')
+    const requestBody = JSON.parse(identifyCall.body)
+    assert.deepEqual({ provider: requestBody.provider, model: requestBody.model }, {
+      provider: 'newapi', model: 'deepseek/deepseek-r1',
+    }, '多段模型名完整传给后端')
+    assert.equal(requestBody.stream, true)
+    assert.ok(!('targets' in requestBody), '每模型单独 POST,不再发送 targets')
     await React.act(async () => { root.unmount() })
   } finally {
     dom.restore()

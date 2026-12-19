@@ -173,7 +173,7 @@ test('识别路由:注入 identify 时校验 provider/model 并透传结果', as
   assert.equal(calls[0].route.provider, 'echo-openai')
 })
 
-test('识别路由:targets 数组可一次识别多个模型', async () => {
+test('识别路由:拒绝批次请求，不发起计费调用', async () => {
   const server = makeServer()
   const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
   const seen = []
@@ -190,10 +190,44 @@ test('识别路由:targets 数组可一次识别多个模型', async () => {
     headers: { 'content-type': 'application/json' },
     body: { targets: [{ provider: 'echo-openai', model: 'm1' }, { provider: 'echo-openai', model: 'm2' }] },
   }), res)
-  assert.equal(res.status, 200)
-  const results = JSON.parse(res.body).results
-  assert.deepEqual(seen.sort(), ['m1', 'm2'])
-  assert.deepEqual(results.map((item) => item.model).sort(), ['m1', 'm2'])
+  assert.equal(res.status, 400)
+  assert.deepEqual(seen, [])
+})
+
+test('同模型重复请求直接拒绝，其他模型可完成，断连只取消所属运行并释放锁', async () => {
+  const server = makeServer()
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const calls = []
+  registerFingerprintRoutes(makeCtx({ server }), makeDeps({
+    identify: async ({ model }, route, { signal }) => {
+      calls.push(model)
+      if (calls.length === 1) {
+        started.resolve(signal)
+        await release.promise
+      }
+      return { predictionName: model }
+    },
+  }))
+  const post = async (model, res = makeRes()) => {
+    await server.handler(IDENTIFY_PATH)(makeReq({ method: 'POST', url: IDENTIFY_PATH,
+      headers: { 'content-type': 'application/json' }, body: { provider: 'p', model, stream: true } }), res)
+    return res
+  }
+  const res = Object.assign(new EventEmitter(), makeRes())
+  const first = post('a', res)
+  const signal = await started.promise
+  assert.equal((await post('a')).status, 409)
+  assert.equal((await post('a ')).status, 400)
+  assert.match((await post('b')).body, /event: result/)
+  assert.equal(signal.aborted, false)
+  res.emit('close')
+  assert.equal(signal.aborted, true)
+  release.resolve()
+  await first
+  assert.doesNotMatch(res.body, /event: result/)
+  assert.equal((await post('a')).status, 200)
+  assert.deepEqual(calls, ['a', 'b', 'a'])
 })
 
 test('识别路由:stream 为真时按 SSE 推出挑战、片段与评分', async () => {
@@ -255,6 +289,29 @@ test('识别路由:SSE 的 sample 事件带首字与吞吐,结果事件带首字
   const result = payloadOf('result')
   assert.equal(result.ttftMs, 100)
   assert.equal(result.speed, 40)
+})
+
+test('识别路由:SSE 透传思考等级自动重试事件', async () => {
+  const server = makeServer()
+  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  registerFingerprintRoutes(ctx, makeDeps({
+    identify: async (req, route, hooks) => {
+      hooks.onRetry(0, { from: 'off', to: 'low' })
+      return { decision: 'scored', predictionName: 'glm-5.3-flash', top: [] }
+    },
+  }))
+  const res = makeRes()
+  await server.handler(IDENTIFY_PATH)(makeReq({
+    method: 'POST',
+    url: IDENTIFY_PATH,
+    headers: { 'content-type': 'application/json' },
+    body: { provider: 'echo-openai', model: 'm1', stream: true, reasoningEffort: 'off' },
+  }), res)
+  assert.equal(res.status, 200)
+  const block = res.body.split('\n\n').find((item) => item.startsWith('event: retry'))
+  assert.ok(block !== undefined, '应有 retry 事件')
+  const payload = JSON.parse(/data: (.*)/.exec(block)[1])
+  assert.deepEqual({ from: payload.from, to: payload.to }, { from: 'off', to: 'low' })
 })
 
 test('识别路由:分析请求体里的思考等级并透传给 identify', async () => {

@@ -7,8 +7,9 @@ import { join } from 'node:path'
 // 扫描日志必须落在临时目录,否则测试会写进真实 home
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'keep-working-test-'))
 
-import { DEFAULTS, resolveConfig } from '../src/config.mjs'
-import { pendingInbox, tailInbox } from '../src/inbox.mjs'
+import { DEFAULTS, RECOVERY_PREFIX, resolveConfig } from '../src/config.mjs'
+import { createEngine } from '../src/engine.mjs'
+import { QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, pendingInbox, tailInbox } from '../src/inbox.mjs'
 import {
   createTraceThrottle,
   listFreshByDirectory,
@@ -550,7 +551,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
     assistant(3, TURN, '话说到一半'),
     turnEnd(4, TURN, { kind: 'max-tokens' }),
   ]
-  const custom = resolveConfig({}, { restartText: '继续,dsh 刚重启' })
+  const custom = resolveConfig({}, { restartText: '[keepWork] 继续,dsh 刚重启' })
 
   const interruptedRun = createHarness({ records: [record('s1', interrupted)] })
   await scanStoredSessions({
@@ -560,7 +561,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(interruptedRun.sent[0].message.content[0].text, '继续,dsh 刚重启')
+  assert.equal(interruptedRun.sent[0].message.content[0].text, '[keepWork] 继续,dsh 刚重启')
 
   const truncatedRun = createHarness({ records: [record('s1', truncated)] })
   await scanStoredSessions({
@@ -573,7 +574,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
   assert.equal(truncatedRun.sent[0].message.content[0].text, DEFAULTS.continueTextMaxTokens)
 })
 
-test('冷启动错误回合:默认重试,开启永久错误不自动恢复后只跳过请求结构错误', async () => {
+test('冷启动错误回合:请求结构与上游错误都重试', async () => {
   const errorTail = (code, message) => [
     turnStart(1, TURN),
     userMessage(2),
@@ -591,19 +592,15 @@ test('冷启动错误回合:默认重试,开启永久错误不自动恢复后只
     return { result, h }
   }
 
-  const defaults = await scan(errorTail('CONTEXT_WINDOW_EXCEEDED', 'the request failed'), resolveConfig())
-  assert.equal(defaults.result.resumed, 1, '默认全部重试')
-  assert.equal(defaults.h.sent.length, 1)
-
   const structured = await scan(
     errorTail('CONTEXT_WINDOW_EXCEEDED', 'the request failed'),
-    resolveConfig({ classify: true }),
+    resolveConfig(),
   )
-  assert.equal(structured.result.resumed, 0, '请求结构错误在开启区分后不恢复')
-  assert.equal(structured.h.sent.length, 0)
+  assert.equal(structured.result.resumed, 1)
+  assert.equal(structured.h.sent.length, 1)
 
-  const upstream = await scan(errorTail('AUTH', 'invalid api key'), resolveConfig({ classify: true }))
-  assert.equal(upstream.result.resumed, 1, '鉴权属上游级错误,即使开启区分仍重试')
+  const upstream = await scan(errorTail('AUTH', 'invalid api key'), resolveConfig())
+  assert.equal(upstream.result.resumed, 1)
   assert.equal(upstream.h.sent.length, 1)
 })
 
@@ -831,6 +828,10 @@ test('有可见回答的正常结束会话不恢复', async () => {
 })
 
 test('正常结束但仍有排队消息的会话被恢复,只插队唤醒不追加指令', async () => {
+  assert.ok(QUEUED_RESUME_TEXT.startsWith(RECOVERY_PREFIX))
+  assert.ok(QUEUE_WAKE_TEXT.startsWith(RECOVERY_PREFIX))
+  assert.notEqual(QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT)
+  assert.match(QUEUE_WAKE_TEXT, /唤醒/)
   for (const tail of [openTail, closedTail]) {
     const events = [...tail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
     const h = createHarness({ records: [record('s1', events)] })
@@ -1202,7 +1203,7 @@ test('非预检拒绝的 blocked 目标:模型声明过阻塞,等人工开口', 
   assert.equal(h.sent.length, 0, '阻塞是模型自己的结案声明,不再点火')
 })
 
-test('goal 失活时重新武装', async () => {
+test('active 目标不再由扫描重新武装或补消息', async () => {
   const resumedGoals = []
   const goals = {
     get: (agent) => ({ id: 'g1', revision: 4, phase: 'active', activation: 'disarmed', agent: agent.id }),
@@ -1216,7 +1217,8 @@ test('goal 失活时重新武装', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 4 } }])
+  assert.deepEqual(resumedGoals, [], 'active 目标归宿主 driver 与人工,插件不插手')
+  assert.equal(h.sent.length, 0, 'active 目标不补普通消息')
 })
 
 test('scanOnBoot 关闭时不扫描', async () => {
@@ -1992,7 +1994,7 @@ for (const [label, events, live] of [
     }
     await scanStoredSessions({
       ctx: h.ctx,
-      config: resolveConfig({ classify: true }),
+      config: resolveConfig(),
       createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now: () => NOW,
       scanDirectory: () => undefined,
@@ -2088,20 +2090,20 @@ test('preset 挂载的返回值是发布提交而非 agent,setup 不得把它交
   assert.equal(h.sent.length, 1)
 })
 
-// 有目标的会话不看结案标记:尾巴被中断就得恢复。暂停是打断后的默认落点,同样接回。
-// 旧口径的"已武装就不抢"作废——重启后目标一律 disarmed,重启扫描从不补消息给目标会话。
-for (const [view, expected] of [
-  [{ phase: 'active', activation: 'armed' }, 'resume'],
-  [{ phase: 'paused', activation: 'disarmed' }, 'resume'],
+// 有目标的会话由目标状态自答:active 一律不干预,paused 是中断默认落点照样恢复。
+// 旧口径的"active 由扫描重新武装"作废——武装决定留给宿主 driver 与人工。
+for (const [view, expectResume] of [
+  [{ phase: 'active', activation: 'armed' }, false],
+  [{ phase: 'active', activation: 'disarmed' }, false],
+  [{ phase: 'paused', activation: 'disarmed' }, true],
 ]) {
-  test(`有目标的中断尾巴:面 ${view.phase} 时${expected === 'resume' ? '恢复' : '不恢复'}`, async () => {
+  test(`有目标的中断尾巴:面 ${view.phase}(${view.activation}) 时${expectResume ? '恢复' : '不干预'}`, async () => {
     const h = createHarness({ records: [record('s1', danglingTail)], goals: { get: () => view } })
     await scanStoredSessions({
       ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now: () => NOW, scanDirectory: () => undefined,
     })
-    if (expected === 'resume') assert.equal(h.sent.length, 1)
-    else assert.deepEqual(h.sent, [])
+    assert.equal(h.sent.length, expectResume ? 1 : 0)
   })
 }
 
@@ -2415,4 +2417,323 @@ test('投递 followup 短暂失败:live agent 保留待重排并下一轮重试'
   assert.equal(retry.resumed, 1)
   assert.equal(h.sent.length, 1, '下一轮必须重试同一条恢复消息')
   assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('active 目标即使队列有输入也不干预', async () => {
+  const resumedGoals = []
+  const goals = {
+    get: () => ({ id: 'g1', revision: 2, phase: 'active', activation: 'armed' }),
+    resume: (agent, ref) => resumedGoals.push(ref),
+  }
+  const events = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
+  const h = createHarness({ records: [record('s1', events)], goals })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0, 'active 目标一票否决,排队输入也不例外')
+  assert.equal(h.sent.length, 0)
+  assert.deepEqual(resumedGoals, [])
+})
+
+test('无边界事件流的冷扫会话按受控提交恢复', async () => {
+  // 物化产物缺 seq(边界不可证):提交前置退化为身份+空闲复核,仍要投出恢复消息
+  const h = createHarness({ records: [record('s1', danglingTail.map(({ seq, ...rest }) => ({ ...rest })))] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1, '无边界不等于不可恢复')
+  assert.equal(h.sent.length, 1)
+})
+
+test('无边界冷扫过真实引擎:缺 turn/start 的旧事件不经受控提交', async () => {
+  // Given 有效 seq 的会话事件没有 turn/start,只有非真人事件
+  const events = [assistant(10, TURN, '没有回合边界')]
+  const h = createHarness({ records: [record('s1', events)] })
+  const sent = []
+  const timers = {
+    setTimeout: () => 1,
+    clearTimeout() {},
+  }
+  const engine = createEngine({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: `auto-${sent.length + 1}`, ...options }),
+    now: () => NOW,
+    timers,
+    journal: { list: () => [], put() {}, remove() {} },
+  })
+  const resume = h.ctx.agents.resume
+  await resume({ resumeSessionId: 's1' })
+  const agent = h.agentsById.get('s1')
+  agent.followup = (message) => { sent.push(message); agent.inbox.nextTurn.push(message) }
+  agent.steer = (message) => { sent.push(message); agent.inbox.nextTurn.push(message) }
+  agent.status = 'idle'
+  agent.session.seq = events.at(-1).seq + 1
+  const get = h.ctx.get.bind(h.ctx)
+  h.ctx.get = (name) => name === 'sessionQuery' ? {
+    listSessions: () => get('sessionQuery').listSessions(),
+    observeSession: async (...args) => {
+      const view = await get('sessionQuery').observeSession(...args)
+      return { ...view, events, cursor: events.at(-1)?.seq }
+    },
+  } : get(name)
+  const pendingTakeovers = new Map()
+  const seen = new Set()
+  const scan = (entries) => scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: `auto-${sent.length + 1}`, ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers: entries,
+    seen,
+    recoverFromScan: (...args) => engine.recoverFromScan(...args),
+  })
+  // 首次真实桥接没有边界:受控提交必须成功,而不是静默丢掉
+  const first = await scan(pendingTakeovers)
+  assert.equal(first.resumed, 0)
+  assert.equal(sent.length, 0)
+  agent.session.seq = events.at(-1).seq + 1
+  const second = await scan(pendingTakeovers)
+  assert.equal(second.resumed, 0)
+  assert.equal(sent.length, 0)
+})
+
+test('仅有有效 seq 的真人 splice 也走真实引擎受控提交', async () => {
+  // Given 事件只有一条有效 seq 的真人 next-turn splice,没有 turn/start/turn/end
+  const events = () => [
+    { seq: 1, time: NOW, type: 'agent/inbox/spliced', data: {
+      target: 'next-turn', start: 0, removedCount: 0, inserted: [queuedMessage(1)],
+    } },
+  ]
+  const h = createHarness({ records: [record('s1', events())] })
+  const engine = createEngine({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    timers: { setTimeout: () => 1, clearTimeout() {} },
+    journal: { list: () => [], put() {}, remove() {} },
+  })
+  const resume = h.ctx.agents.resume
+  await resume({ resumeSessionId: 's1' })
+  const agent = h.agentsById.get('s1')
+  agent.status = 'idle'
+  agent.session.seq = events()[0].seq + 1
+  agent.steer = (message) => { h.sent.push(message) }
+  agent.followup = (message) => { h.sent.push(message) }
+  const get = h.ctx.get.bind(h.ctx)
+  h.ctx.get = (name) => name === 'sessionQuery' ? {
+    listSessions: () => get('sessionQuery').listSessions(),
+    observeSession: async (...args) => {
+      const view = await get('sessionQuery').observeSession(...args)
+      const current = events()
+      return { ...view, events: current, cursor: current.at(-1).seq }
+    },
+  } : get(name)
+  // When scan 把这条无边界事件流交给真实引擎
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    recoverFromScan: (...args) => engine.recoverFromScan(...args),
+  })
+  assert.equal(result.complete, true)
+  assert.equal(h.sent.length, 1)
+  agent.session.seq = events()[0].seq + 1
+  const seen = new Set(['s1'])
+  const second = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-2', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    seen,
+    recoverFromScan: (...args) => engine.recoverFromScan(...args),
+  })
+  assert.equal(second.resumed, 0)
+  assert.equal(h.sent.length, 1)
+})
+
+test('仅有 splice 的超窗事件不经受控提交', async () => {
+  const events = [
+    { seq: 1, time: NOW - 2 * 60 * 60_000, type: 'agent/inbox/spliced', data: {
+      target: 'next-turn', start: 0, removedCount: 0, inserted: [queuedMessage(1)],
+    } },
+  ]
+  const h = createHarness({ records: [record('s1', events)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 0)
+  assert.equal(h.sent.length, 0)
+})
+
+test('仅有 splice 无边界事件流由真实引擎受控提交', async () => {
+  const events = [
+    { seq: 1, time: NOW, type: 'agent/inbox/spliced', data: {
+      target: 'next-turn', start: 0, removedCount: 0, inserted: [queuedMessage(1)],
+    } },
+  ]
+  const h = createHarness({ records: [record('s1', events)] })
+  let sent = 0
+  const engine = createEngine({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    timers: { setTimeout: () => 1, clearTimeout() {} },
+    journal: { list: () => [], put() {}, remove() {} },
+  })
+  const resume = h.ctx.agents.resume
+  await resume({ resumeSessionId: 's1' })
+  const agent = h.agentsById.get('s1')
+  agent.status = 'idle'
+  agent.session.seq = events.at(-1).seq + 1
+  agent.steer = () => { sent += 1 }
+  const get = h.ctx.get.bind(h.ctx)
+  h.ctx.get = (name) => name === 'sessionQuery' ? {
+    listSessions: () => get('sessionQuery').listSessions(),
+    observeSession: async (...args) => {
+      const view = await get('sessionQuery').observeSession(...args)
+      return { ...view, events, cursor: events.at(-1).seq }
+    },
+  } : get(name)
+  const pendingTakeovers = new Map()
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+    recoverFromScan: (...args) => engine.recoverFromScan(...args),
+  })
+  assert.equal(result.resumed, 1)
+  assert.equal(sent, 1)
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('实际发送前 agent 被换掉:不得投给旧 agent', async () => {
+  const sent = []
+  const fresh = {
+    id: 's1',
+    session: { id: 's1', seq: danglingTail.at(-1).seq + 1 },
+    inbox: { nextTurn: [] },
+    followup: (message) => sent.push({ agent: 'fresh', message }),
+    steer: (message) => sent.push({ agent: 'fresh', message }),
+  }
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  let swapped = false
+  const pendingTakeovers = new Map()
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+    // 协调引擎把 submit 延后调用,注册表在判定与发送之间可被换掉
+    recoverFromScan: (id, events, messageId, submit) => {
+      if (!swapped) {
+        swapped = true
+        h.agentsById.set(id, fresh)
+      }
+      try {
+        return submit() ? 'submitted' : false
+      } catch {
+        return false
+      }
+    },
+  })
+  assert.equal(result.resumed, 0, '发送前身份复核失败时不得计数')
+  assert.deepEqual(sent, [], '恢复消息不得投向已被替换的 agent')
+  assert.equal(result.complete, false, '引擎未接管时本轮不算扫完')
+  assert.equal(pendingTakeovers.has('s1'), true, 'journal 未接管不得丢重排')
+})
+
+test('实际发送前 agent 被换掉且 journal 已接管:裁决权归引擎', async () => {
+  const sent = []
+  const fresh = {
+    id: 's1',
+    session: { id: 's1', seq: danglingTail.at(-1).seq + 1 },
+    inbox: { nextTurn: [] },
+    followup: (message) => sent.push(message),
+    steer: (message) => sent.push(message),
+  }
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  let swapped = false
+  const pendingTakeovers = new Map()
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+    recoverFromScan: (id, events, messageId, submit) => {
+      if (!swapped) {
+        swapped = true
+        h.agentsById.set(id, fresh)
+      }
+      try {
+        submit()
+      } catch {}
+      return 'pending'
+    },
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(sent, [], '复核失败时消息不得落地')
+  assert.equal(pendingTakeovers.has('s1'), false, 'journal 接管后条目不再留在扫描侧')
+  assert.equal(result.complete, true, '已裁决收口')
+})
+
+test('队列投递统一走 submitRecovery:unsafe 不算投递成功且不再重试', async () => {
+  const events = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
+  const attempts = []
+  const h = createHarness({ records: [record('s1', events)] })
+  const resume = h.ctx.agents.resume
+  h.ctx.agents.resume = async (options) => {
+    const result = await resume(options)
+    const agent = h.agentsById.get('s1')
+    agent.inbox = { nextTurn: [{ ...queuedMessage(99), source: { kind: 'keep-working:wake' } }] }
+    agent.inbox.splice = undefined
+    agent.steer = (message) => attempts.push(message)
+    return result
+  }
+  const seen = new Set()
+  const first = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    seen,
+  })
+  assert.equal(first.resumed, 0, 'unsafe 不得计为恢复')
+  assert.deepEqual(attempts, [], 'unsafe 时不叠加 steer')
+  const retry = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-2', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    seen,
+  })
+  assert.equal(retry.resumed, 0)
+  assert.deepEqual(attempts, [], 'unsafe 不是失败重试路径,下一轮也不重投')
 })

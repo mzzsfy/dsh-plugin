@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { cooldownFor, resolveConfig } from '../src/config.mjs'
+import { DEFAULTS, RECOVERY_PREFIX, cooldownFor, resolveConfig } from '../src/config.mjs'
 
 test('离线检查间隔不能超过 Node 的定时器上限', () => {
   assert.equal(resolveConfig({ offlineCheckMs: 2 ** 31 }).offlineCheckMs, 2 ** 31 - 1)
@@ -43,6 +43,42 @@ test('运行中注入提示词默认关闭', () => {
   assert.equal(resolveConfig({}).closureReminder, false)
   assert.equal(resolveConfig({}, { closureReminder: true }).closureReminder, true)
   assert.equal(resolveConfig({ closureReminder: true }, {}).closureReminder, true)
+})
+
+test('最大连续失败次数是正整数,低于下限钳到 1', () => {
+  assert.equal(resolveConfig({}).maxGoalFailures, 3)
+  assert.equal(resolveConfig({ maxGoalFailures: 5 }).maxGoalFailures, 5)
+  assert.equal(resolveConfig({ maxGoalFailures: 0 }).maxGoalFailures, 1)
+})
+
+test('所有默认恢复配置文案带来源前缀,避免误认为真人指令', () => {
+  assert.equal(RECOVERY_PREFIX, '[keepWork] ')
+  for (const key of ['continueText', 'continueTextMaxTokens', 'continueTextSilent', 'continueTextInterrupted', 'restartText', 'closureText']) {
+    assert.ok(DEFAULTS[key].startsWith(RECOVERY_PREFIX), `${key} 缺少来源前缀`)
+  }
+})
+
+test('默认恢复文案的前缀在配置值生效时只出现一次', () => {
+  const resolved = resolveConfig()
+  for (const key of ['continueText', 'continueTextMaxTokens', 'continueTextSilent', 'continueTextInterrupted', 'restartText', 'closureText']) {
+    assert.equal(resolved[key], DEFAULTS[key])
+    assert.equal(resolved[key].startsWith(`${RECOVERY_PREFIX}${RECOVERY_PREFIX}`), false, `${key} 不得重复拼接前缀`)
+  }
+})
+
+test('用户自定义恢复文案保持原样,不被配置层强制补前缀', () => {
+  const custom = {
+    continueText: '自定义出错恢复',
+    continueTextMaxTokens: '自定义截断恢复',
+    continueTextSilent: '自定义空回合恢复',
+    continueTextInterrupted: '自定义中断恢复',
+    restartText: '自定义重启恢复',
+    closureText: '自定义结案提醒',
+  }
+  const resolved = resolveConfig(custom, {})
+  for (const [key, value] of Object.entries(custom)) {
+    assert.equal(resolved[key], value, `${key} 应原样保留`)
+  }
 })
 
 test('起注水位默认 60k,零表示不设水位', () => {

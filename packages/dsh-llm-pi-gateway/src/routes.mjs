@@ -23,58 +23,37 @@ function historyTargets(body) {
     && typeof item.key === 'string' && item.key.length > 0)
 }
 
-// 识别目标既可以单发 provider/model,也可以发 targets 数组(多模型同时识别)
-function identifyTargets(body) {
-  const list = Array.isArray(body.targets)
-    ? body.targets
-    : [{ provider: body.provider, model: body.model }]
-  const targets = list
-    .map((item) => ({
-      provider: typeof item?.provider === 'string' ? item.provider : '',
-      model: typeof item?.model === 'string' ? item.model : '',
-    }))
-    .filter((item) => item.provider.length > 0 && item.model.length > 0)
-  return targets.length === 0 ? null : targets
-}
-
-const fmt = (item) => `${item.provider}/${item.model}`
-
 function sendJson(res, status, payload) {
   res.writeHead(status, { 'content-type': JSON_CONTENT_TYPE })
   res.end(JSON.stringify(payload))
 }
 
-// SSE 识别:每个模型各跑一轮,挑战开始/流式片段/样本结束/评分结果分事件推出
-async function streamIdentify(res, resolved, identify) {
+function openStream(res, key, signal) {
   res.writeHead(200, {
     'content-type': SSE_CONTENT_TYPE,
     connection: 'keep-alive',
     'cache-control': 'no-cache',
   })
-  const send = (event, payload) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+  const send = (event, data) => {
+    if (signal.aborted || res.destroyed || res.writableEnded) return
+    res.write(`event: ${event}\ndata: ${JSON.stringify({ ...data, key })}\n\n`)
   }
-  for (const entry of resolved) send('start', { key: entry.key })
-  await Promise.all(resolved.map(async (entry) => {
-    try {
-      const outcome = await identify(entry.item, entry.target, {
-        onChallenge: (index, prompt, expected) => send('challenge', { key: entry.key, index, prompt, expected }),
-        onRequest: (index, request) => send('request', { key: entry.key, index, ...request }),
-        onDelta: (index, text) => send('delta', { key: entry.key, index, text }),
-        onReasoning: (index, text) => send('reasoning', { key: entry.key, index, text }),
-        onSample: (index, note) => send('sample', { key: entry.key, index, ...note }),
-      })
-      send('result', { key: entry.key, ...entry.item, ...outcome })
-    } catch (error) {
-      send('result', {
-        key: entry.key,
-        ...entry.item,
-        error: errorMessageOf(error instanceof Error ? error.message : String(error)),
-      })
-    }
-  }))
-  send('done', { count: resolved.length })
-  res.end()
+  send('start')
+  return {
+    hooks: {
+      onChallenge: (index, prompt, expected) => send('challenge', { index, prompt, expected }),
+      onRequest: (index, request) => send('request', { index, ...request }),
+      onRetry: (index, detail) => send('retry', { index, ...detail }),
+      onDelta: (index, text) => send('delta', { index, text }),
+      onReasoning: (index, text) => send('reasoning', { index, text }),
+      onSample: (index, note) => send('sample', { index, ...note }),
+    },
+    finish(result) {
+      send('result', result)
+      send('done')
+      res.end()
+    },
+  }
 }
 
 // 宿主闸门拒绝则按状态码结束响应;服务缺失(非 web 传输)时放行。
@@ -146,6 +125,8 @@ async function readJsonBody(req) {
 export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, resolveCall, identify, refresh, builtAt, history }) {
   const server = typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined
   if (server === undefined || typeof server.register !== 'function') return () => {}
+  const active = new Set()
+  const lifetime = new AbortController()
   const handler = async (req, res) => {
     if (rejectUnadmitted(ctx, req, res)) return
     if (rejectWriteGate(req, res)) return
@@ -192,39 +173,41 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           return
         }
         const body = await readJsonBody(req)
-        const targets = identifyTargets(body)
-        if (targets === null) {
-          sendJson(res, 400, { error: '缺少 provider 或 model' })
-          return
+        if (res.destroyed) return
+        if (lifetime.signal.aborted) return sendJson(res, 503, { error: '识别服务已关闭' })
+        const { provider, model, reasoningEffort } = body ?? {}
+        if ([provider, model].some(id => typeof id !== 'string' || !id || id.trim() !== id) || body.targets !== undefined) {
+          return sendJson(res, 400, { error: '每次识别须指定一个 provider 和 model' })
         }
-        const resolved = targets.map((item) => {
-          const target = resolveCall(item.provider, item.model)
-          return target === null
-            ? null
-            : { key: `${item.provider}/${item.model}`, item: { ...item, reasoningEffort: body.reasoningEffort }, target }
-        })
-        const unavailable = resolved.filter((entry) => entry === null).length > 0
-          ? targets.filter((_, index) => resolved[index] === null)
-          : []
-        if (unavailable.length > 0) {
-          sendJson(res, 404, { error: `未找到可识别的官方 route: ${unavailable.map(fmt).join(', ')}` })
-          return
-        }
-        if (body.stream === true) {
-          await streamIdentify(res, resolved, identify)
-          return
-        }
-        const results = []
-        for (const entry of resolved) {
+        const key = `${provider}/${model}`
+        if (active.has(key)) return sendJson(res, 409, { error: '该模型正在识别' })
+        const target = resolveCall(provider, model)
+        if (!target) return sendJson(res, 404, { error: `未找到可识别的官方 route: ${key}` })
+        const item = { provider, model, reasoningEffort }
+        const controller = new AbortController()
+        const signal = AbortSignal.any([controller.signal, lifetime.signal])
+        const abort = () => { if (!res.writableEnded) controller.abort() }
+        active.add(key)
+        res.once?.('close', abort)
+        try {
+          const stream = body.stream === true ? openStream(res, key, signal) : null
+          let result
           try {
-            results.push({ ...entry.item, ...(await identify(entry.item, entry.target)) })
+            result = await identify(item, target, { signal, ...stream?.hooks })
           } catch (error) {
-            results.push({ ...entry.item, error: errorMessageOf(error instanceof Error ? error.message : String(error)) })
+            result = { error: errorMessageOf(error instanceof Error ? error.message : String(error)) }
           }
+          if (controller.signal.aborted || res.destroyed) return
+          if (signal.aborted) return res.end()
+          if (stream) return stream.finish({ ...item, ...result })
+          return sendJson(res, 200, { results: [{ ...item, ...result }] })
+        } finally {
+          active.delete(key)
+          res.removeListener?.('close', abort)
         }
-        sendJson(res, 200, { results })
-        return
       } catch (error) {
+        if (res.destroyed) return
+        if (res.headersSent) return res.end()
         sendJson(res, 502, { error: errorMessageOf(error instanceof Error ? error.message : String(error)) })
         return
       }
@@ -247,6 +230,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
   }
   const disposers = [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE, HISTORY_ROUTE].map((path) => server.register({ kind: 'exact', path, handler }))
   return () => {
+    lifetime.abort()
     for (const dispose of disposers) if (typeof dispose === 'function') dispose()
   }
 }

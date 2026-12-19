@@ -34,9 +34,9 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 被动观测：对经过 gateway 装饰的每次流式响应零额外请求地提取指纹——请求/响应 `model` 回显（不一致即标 `mismatch`）、响应 ID 家族（`chatcmpl:`/`msg_`/`uuid` 等，去掉长度只留形状）、`usage` 字段形状、`system_fingerprint`、停止原因。观测只读异步流、不消费也不改写内容，每 route 保留最近 32 条，进程内不落盘。
 
-模型识别：在「设置 → 模型」的 provider 编辑卡操作行（「取消」「保存」左侧）注入「指纹检测」按钮。宿主官方操作行没有扩展点，按钮由客户端 MutationObserver 补插（`data-dsh-llm-pi-gateway-fingerprint` 标记幂等、卸载时清理），浮层经宿主 keyed slot `settings.models.provider-card`（key = `llm-pi-ai`）承载。打开后列出该编辑卡对应 provider 的全部官方模型（不是全部 provider，不截断），列表上方搜索框按模型 id 子串过滤（大小写不敏感），计数显示「匹配数/总数」，全选只作用于过滤后可见行、已勾选状态跨过滤保留；勾选模型后一次识别多个，界面实时显示每条挑战的提示词、请求参数（`max_tokens`/`temperature`/`reasoning_effort`）、模型思考内容与输出，最后给出最像的前三名。
+模型识别：在「设置 → 模型」的 provider 编辑卡操作行（「取消」「保存」左侧）注入「指纹检测」按钮。宿主官方操作行没有扩展点，按钮由客户端 MutationObserver 补插（`data-dsh-llm-pi-gateway-fingerprint` 标记幂等、卸载时清理），浮层经宿主 keyed slot `settings.models.provider-card`（key = `llm-pi-ai`）承载。打开后列出该编辑卡对应 provider 的全部官方模型（不是全部 provider，不截断），列表上方搜索框按模型 id 子串过滤（大小写不敏感），计数显示「匹配数/总数」，全选只作用于过滤后可见行、已勾选状态跨过滤保留。勾选多个模型后一次点击即为每个模型各发一条识别请求；同一 provider 的全部检查属同一批次：识别中的行按钮与勾选禁用，批次进行中可对已完成模型点击重测（只替换该模型的结果卡），全部终态后的下一次点击才清空旧结果卡并保留列表「上次识别」历史；每模型结束即解锁该行并回显结论，界面实时显示每条挑战的提示词、请求参数（`max_tokens`/`temperature`/`reasoning_effort`）、模型思考内容与输出，最后给出最像的前三名。
 
-识别历史：每次识别（成功或失败）的摘要（`最像模型 (概率)` 或失败原因 + 时间）经 `/api/dsh-llm-pi-gateway/fingerprint/history` 写入宿主 `storageDomain` 的 `llm_pi_gateway_fingerprint` 域（`$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`），不再写浏览器 `localStorage`；页面刷新、宿主重启后列表的「上次识别」列仍在，逐模型增量更新不互相覆盖。存储域不可用时降级为空表、写操作报错，不影响指纹识别本身。
+识别历史：每次识别（成功或失败）的摘要（`最像模型 (概率)` 或失败原因 + 时间）在 `result` 到达或该行终态时即写入 `/api/dsh-llm-pi-gateway/fingerprint/history`（不等流结束），落宿主 `storageDomain` 的 `llm_pi_gateway_fingerprint` 域（`$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`），不再写浏览器 `localStorage`；页面刷新、宿主重启后列表的「上次识别」列仍在，逐模型增量更新不互相覆盖。存储域不可用时降级为空表、写操作报错，不影响指纹识别本身。
 
 路由（均过宿主连接闸门；写请求另加同源与 JSON content-type 校验）：
 
@@ -44,12 +44,12 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 | --- | --- | --- |
 | `/api/dsh-llm-pi-gateway/fingerprint` | GET | 当前 route 的被动观测快照、可检测 provider/model 列表 |
 | `/api/dsh-llm-pi-gateway/fingerprint/history` | GET/POST | 识别历史：GET 读当前摘要集合；POST 提交 `summaries` 数组持久化到宿主存储域，返回最新集合 |
-| `/api/dsh-llm-pi-gateway/fingerprint/identify` | POST | 模型识别：发 3 条随机整数挑战（约 300 个整数/条），离线参考库评分给出最像的前 3 名（body：`provider`、`model`；或 `targets` 数组同时识别多个模型，`stream: true` 走 SSE 逐条推送挑战、输出与评分） |
+| `/api/dsh-llm-pi-gateway/fingerprint/identify` | POST | 模型识别：每次调用识别一个模型（body：`provider`、`model`，可选 `stream: true`、`reasoningEffort`），发 3 条随机整数挑战（约 300 个整数/条），离线参考库评分给出最像的前 3 名；`stream: true` 走 SSE 逐条推送挑战、输出与评分，同一模型重复在途请求按 409 拒绝 |
 | `/api/dsh-llm-pi-gateway/fingerprint/refresh` | POST | 强制更新参考库（删本地缓存后重新下载），返回参考库构建时间 |
 
-模型识别：`lmfpd-sdk` 生成「随机整数选择」挑战（292–332 个 1–355 的整数，随机语言措辞），经宿主 `llm.prepareCall` 走真实凭据发问（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`——关闭思考，否则推理预算会吞掉输出），收集回答文本交给 SDK 的离线检测参数（`shared_detector.bin`，参考库约 3.6MB，首次懒加载并缓存）评分，返回 `decision`（scored/partial/unscorable/not_model）、`predictionName`、前三名候选与证据说明。参考库含模型家族与显示名；更新参考库无需升级插件——接口会删缓存重新下载，SDK 也按 6 小时 TTL 后台检查更新。三条挑战并行发问（每模型 3 路并发），界面上每个模型一张卡、卡内 3 个框实时显示提示词与流式输出；模型表格可勾选多个模型一次识别。**每条挑战有 token 预算且会真实计费**，只在显式点击时触发。
+模型识别：`lmfpd-sdk` 生成「随机整数选择」挑战（292–332 个 1–355 的整数，随机语言措辞），经探针入口走真实凭据发问——优先官方 adapter 的 `streamWithSnapshot`（按思考等级映射克隆模型直走 adapter 代际），拿不到内部入口时回退宿主 `llm.prepareCall`（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`——关闭思考，否则推理预算会吞掉输出），收集回答文本交给 SDK 的离线检测参数（`shared_detector.bin`，参考库约 3.6MB，首次懒加载并缓存）评分，返回 `decision`（scored/partial/unscorable/not_model）、`predictionName`、前三名候选与证据说明。参考库含模型家族与显示名；更新参考库无需升级插件——接口会删缓存重新下载，SDK 也按 6 小时 TTL 后台检查更新。三条挑战在同一次识别的同一模型内排队发问，首条立即发出，后续各条与上一条的实际启动时刻至少间隔 1 秒（前一条未结束时后续仍按 1 秒/2 秒定时发出，不被其完成阻塞）；重试也受间隔约束，另一次识别和不同模型各自计时。每次上游请求独立计时，90 秒未完成则超时中止。思考和回答合计达到 `2 × max_tokens` 且仍在生成时中断上游。优先使用实时输出 token 用量，缺失时只能估算，实际停止位置可能偏离阈值。上游明确拒绝 `none` 思考等级时，每条已发出的挑战各自自动改用 `low` 重发一次，拒绝发生时尚未发出的挑战直接以 `low` 发出，不再重试。界面上每个模型一张卡、卡内 3 个框实时显示提示词与流式输出；每条识别是独立 POST，断流或出错只失败该模型，同一模型整次识别在途时重复请求按 409 拒绝。**每条挑战有 token 预算且会真实计费**，只在显式点击时触发。
 
-识别耗时与吞吐：每条挑战以发问时刻到首个非空输出片段的毫秒数为首字延迟，以上游 `usage.outputTokens` 除以「总耗时 − 首字延迟」得到平均吞吐（tok/s，两位小数）。没有 `usage`、输出 token 为 0 或输出阶段耗时为 0 时吞吐为 `null`，界面显示 `—` 而不是 0；整条流没有输出片段时首字延迟也为 `null`。结果与每条 `sample` 事件都带 `ttftMs`/`speed`/`outputTokens`/`elapsedMs`，结果卡的均值来自各样本的算术平均，挑战框展示单样本首字与吞吐。
+识别耗时与吞吐：每条挑战以发问时刻到首个非空输出片段的毫秒数为首字延迟，以输出 token 数除以「总耗时 − 首字延迟」得到平均吞吐（tok/s，两位小数）；token 数优先取上游 `usage`，缺失时按输出字符数估算（约 4 字符 ≈ 1 token）并在样本上标记估算。估算不出 token（整条流无输出片段）、输出 token 为 0 或输出阶段耗时为 0 时吞吐为 `null`，界面显示 `—` 而不是 0；整条流没有输出片段时首字延迟也为 `null`。结果与每条 `sample` 事件都带 `ttftMs`/`speed`/`outputTokens`/`elapsedMs`（估算样本另带 `outputTokensEstimated`），结果卡的均值来自各样本的算术平均，挑战框展示单样本首字与吞吐。
 
 边界：指纹是证据，不是模型身份证明。黑盒 API 无法被证明为某个具体模型；`system_fingerprint` 与 token 计数都可被网关伪造，模型回显不一致只能作为告警，不能单独定案。`system_fingerprint`、响应 ID 家族、usage 字段形状等只在对应上游实际返回时才出现（如部分 DeepSeek 的 `/anthropic/messages` 端点不返回 `system_fingerprint`）。识别排名是参考库内的封闭集合排序，`probability` 只在库内模型之间比较，不是身份证明。
 
@@ -85,4 +85,4 @@ GUI 的隔离测试方法与覆盖边界见 [兼容性测试.md](./兼容性测�
 
 ## dsh 版本兼容
 
-按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.0-rc.1"`,低于该代际的宿主 API 面未验证,compat 装载层自动排除。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)与本包 [兼容性测试.md](./兼容性测试.md)。
+按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.2-rc.1"`,不再支持低于该版本的宿主,compat 装载层自动排除。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)与本包 [兼容性测试.md](./兼容性测试.md)。

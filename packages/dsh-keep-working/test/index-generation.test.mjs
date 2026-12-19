@@ -329,7 +329,7 @@ test('未结案的实时补发在插件代码重新加载后仍发送一次', as
   const end = { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'CUSTOM_UNHANDLED', message: 'reload fixture' } } } }
   const harness = createHarness({ observe: () => ({ ...observation(), events: [...events, end] }) })
   const session = { id: 's1', header: { id: 's1' }, seq: 4 }
-  const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0, continueText: '继续' }
+  const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0, continueText: '[keepWork] 继续' }
   await withGlobals(harness, async () => {
     harness.agents.set(session.id, { session, status: 'idle', followup: (message) => harness.followups.push(message) })
     await harness.start(config)
@@ -338,7 +338,7 @@ test('未结案的实时补发在插件代码重新加载后仍发送一次', as
     const replacement = await import('../src/index.js?pending-real-reload')
     await harness.start(config, replacement.apply)
     while (harness.clock.timers.size) await harness.clock.runNext()
-    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['继续'])
+    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['[keepWork] 继续'])
   })
 })
 

@@ -66,7 +66,7 @@ function harness({ maxGoalFailures = 3 } = {}) {
   // 空回合报错:网关在流式之前就拒了,既没有文本也没有流式响应
   const failedTurn = async (turn, reason = { kind: 'error', error: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long' } }) => {
     await emit(event(turn * 10, 'turn/start', { turn }))
-    await emit(event(turn * 10 + 1, 'user/message', { id: `m-${turn}`, source: { kind: 'user' }, content: [] }))
+    await emit(event(turn * 10 + 1, 'user/message', { id: `m-${turn}`, source: { kind: 'keep-working:recovery' }, content: [] }))
     await emit(event(turn * 10 + 2, 'turn/end', { turn, reason }))
     await settle()
   }
@@ -82,12 +82,40 @@ test('目标连续零产出到顶:停手等人工,不再一轮接一轮', async 
   assert.equal(h.sent.length, before, '零产出到顶后不得再投递目标轮')
 })
 
+test('失败回合有可见输出:maxGoalFailures 计数清零并连续补发两轮目标轮', async () => {
+  const h = harness({ maxGoalFailures: 2 })
+  await h.failedTurn(1)
+  await h.failedTurn(2)
+  const atLimit = h.resumed.length
+  await h.failedTurn(3)
+  assert.equal(h.resumed.length, atLimit, '连续两次零产出后已达到上限')
+  await h.emit(event(40, 'turn/start', { turn: 4 }))
+  await h.emit(event(41, 'user/message', { id: 'm-4', source: { kind: 'keep-working:recovery' }, content: [{ type: 'text', text: '做一半' }] }))
+  await h.emit(event(42, 'assistant/message', {
+    turn: 4,
+    step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: '已生成有效输出' }] },
+    stream: [],
+  }))
+  await h.emit(event(43, 'turn/end', { turn: 4, reason: { kind: 'error', error: { code: 'X', message: 'x' } } }))
+  await h.settle()
+  assert.equal(h.resumed.length, atLimit + 1, '输出回合结束即重新武装，但不额外投递')
+  const afterOutput = h.resumed.length
+  await h.failedTurn(5)
+  assert.equal(h.resumed.length, afterOutput + 1, '有输出后首次零产出在额度内恢复')
+  const afterFirstRecovery = h.resumed.length
+  await h.failedTurn(6)
+  assert.equal(h.resumed.length, afterFirstRecovery, '第二轮连续零产出达到上限后不再恢复')
+  await h.failedTurn(7)
+  assert.equal(h.resumed.length, afterFirstRecovery, '达到上限后持续停手')
+})
+
 test('目标有产出的回合清零失败计数:长任务不会被总量挡住', async () => {
   const h = harness({ maxGoalFailures: 2 })
   for (let turn = 1; turn <= 6; turn += 1) {
     if (turn % 3 === 0) {
       await h.emit(event(turn * 10, 'turn/start', { turn }))
-      await h.emit(event(turn * 10 + 1, 'user/message', { id: `m-${turn}`, source: { kind: 'user' }, content: [] }))
+      await h.emit(event(turn * 10 + 1, 'user/message', { id: `m-${turn}`, source: { kind: 'keep-working:recovery' }, content: [] }))
       await h.emit(event(turn * 10 + 2, 'assistant/message', {
         turn,
         step: 1,

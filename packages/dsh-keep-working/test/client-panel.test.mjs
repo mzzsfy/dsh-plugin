@@ -18,15 +18,15 @@ const CONFIG = {
   graceMs: 3000,
   cooldownMs: 20000,
   maxConsecutive: 3,
+  maxGoalFailures: 3,
   scanOnBoot: true,
   resumeSilentTurns: true,
   pauseWhenOffline: true,
-  classify: true,
-  continueText: '继续。上一步结果未知,确认后继续。',
-  continueTextInterrupted: '继续。上一步结果未知,确认后继续。',
-  restartText: '继续,dsh已重启',
-  continueTextSilent: '继续。上一轮没有可见输出,直接说明结果或继续执行。',
-  continueTextMaxTokens: '继续。上一轮被输出上限截断,分段接着输出。',
+  continueText: '[keepWork] 继续。上一步结果未知,确认后继续。',
+  continueTextInterrupted: '[keepWork] 继续。上一步结果未知,确认后继续。',
+  restartText: '[keepWork] 继续,dsh已重启',
+  continueTextSilent: '[keepWork] 继续。上一轮没有可见输出,直接说明结果或继续执行。',
+  continueTextMaxTokens: '[keepWork] 继续。上一轮被输出上限截断,分段接着输出。',
   closureText: '未检测到结案信号',
 }
 
@@ -199,6 +199,7 @@ test('数值项按秒换算展示', () => {
   assert.ok(values.includes(CONFIG.graceMs / 1000), '等待时间应按秒显示')
   assert.ok(values.includes(CONFIG.cooldownMs / 1000), '冷却时间应按秒显示')
   assert.ok(values.includes(CONFIG.maxConsecutive), '最大次数应原样显示')
+  assert.ok(values.includes(CONFIG.maxGoalFailures), '最大连续失败次数应原样显示')
 })
 
 test('文案项全部渲染', () => {
