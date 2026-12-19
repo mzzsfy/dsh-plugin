@@ -29,7 +29,7 @@ import {
   writeFailReasonOf,
 } from './ledger.mjs'
 import { legacyPathOf, migrateWorkspace, planMigration } from './migration.mjs'
-import { reconcile, taskFieldConflictConfigIdsOf } from './reconcile.mjs'
+import { labelCollision, reconcile, taskFieldConflictConfigIdsOf } from './reconcile.mjs'
 import { resolveConfigTarget } from './targets.mjs'
 import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
@@ -147,6 +147,10 @@ async function loadOnce(workspace) {
 function corruptedOf(supplement, tasks) {
   if (supplement.ok === false) return { reason: supplement.reason, detail: supplement.detail ?? null }
   if (tasks.ok === false) return { reason: tasks.reason, detail: tasks.detail ?? null }
+  if (!tasks.missing) {
+    const label = labelCollision(supplement.ledger?.configs ?? [], tasks.tasks)
+    if (label !== null) return { reason: 'label-collision', detail: label }
+  }
   return null
 }
 
@@ -438,12 +442,12 @@ export function createWorkspaceStore({
   function legacyOwnershipOk({ before, allowed, tasks, configs }) {
     const wanted = taskLabelOf(before)
     if (wanted === '') return true
-    const named = tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === wanted)
-    if (named.length !== 1) return false
+    const named = tasks.find(task => task?.label === wanted)
+    if (!named) return false
     // 这个名字不能被别的配置也点名
     if ((configs ?? []).some((config) => config.configId !== before.configId && taskLabelOf(config) === wanted)) return false
     // 任务内容与本配置改动前、或改动后的语义之一相符即可:前者是没动任务字段,后者是同步改了
-    const keyOfTask = semanticKeyOfTask(named[0])
+    const keyOfTask = semanticKeyOfTask(named)
     return allowed.some((key) => key === null || key === keyOfTask)
   }
 
@@ -468,13 +472,8 @@ export function createWorkspaceStore({
       if (byDigest.length === 1) return { ok: true, adoptTaskLabel: String(byDigest[0].label).trim() }
       return { ok: true, rebuild: true }
     }
-    if (legacyOwnershipOk({ before, allowed, tasks: named, tasks, configs }) === false) return { ok: false, reason: 'taskLabel-mismatch' }
-    // 名字与内容都对得上:再确认改后的归属也站得住(改后的名字不能在候选里被抢)
-    const next = tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === wanted)
-    if (next.length === 0) return { ok: true }
-    if (next.length > 1) return { ok: false, reason: 'taskLabel-mismatch' }
-    const fits = allowed.includes(semanticKeyOfTask(next[0]))
-    return fits ? { ok: true } : { ok: false, reason: 'taskLabel-mismatch' }
+    return legacyOwnershipOk({ before, allowed, tasks, configs })
+      ? { ok: true } : { ok: false, reason: 'taskLabel-mismatch' }
   }
 
   // 例外申报:调用方按 configId 给出 'created' | 'duplicated' | 'rebuilt',且必须与磁盘现状自洽 ——
@@ -525,9 +524,7 @@ export function createWorkspaceStore({
       const hit = candidateTasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === label)
       // 候选里一条都没有:配置刚建、任务还没写,合法
       if (hit.length === 0) continue
-      // 多于一条:两条任务同名,写盘定位不到唯一一条
-      if (hit.length > 1) return { ok: false, detail: { label, count: hit.length } }
-      if (rewrites === true && semanticKeyOfTask(hit[0]) !== semanticKeyOfConfig(config)) {
+      if ((rewrites || hit.length > 1) && semanticKeyOfTask(hit[0]) !== semanticKeyOfConfig(config)) {
         return { ok: false, detail: { label, reason: 'digest-mismatch' } }
       }
     }
@@ -574,17 +571,19 @@ export function createWorkspaceStore({
         const oldWanted = taskLabelOf(before)
         const oldNamed = loaded.tasks.tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === oldWanted)
         const oldOwnershipOk = oldNamed.length === 0
-          || legacyOwnershipOk({ before, allowed: [semanticKeyOfConfig(before), semanticKeyOfConfig(config)], tasks: oldNamed, tasks: loaded.tasks.tasks, configs: checkedLedger.configs })
+          || legacyOwnershipOk({ before, allowed: [semanticKeyOfConfig(before), semanticKeyOfConfig(config)], tasks: oldNamed, configs: checkedLedger.configs })
         if (oldOwnershipOk === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: { configId: config.configId, where: 'legacy' } }
         // 改后的归属:名字能在任务文件里唯一落到、内容与本人相符才放行(r24 L163 第 4 行)
         const wantedAfter = taskLabelOf(config)
         const nextNamed = loaded.tasks.tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === wantedAfter)
         // 保留任务被改名时旧任务块已被投影改掉了,此时这份「旧任务文件」里看不到它;
         // 只要改后名字在旧文件里不再是别人的任务(add 非他人所有)就放行,内容一致性由调用方在任务候选文本里保证
+        const claimedRename = !oldNamed.length && loaded.notes?.some(note => note.type === 'renamed' && note.configId === config.configId && note.to === wantedAfter)
         const nextOk = nextNamed.length === 0
           || (nextNamed.length === 1
-            && semanticKeyOfTask(nextNamed[0]) !== semanticKeyOfConfig(before)
-            && semanticKeyOfTask(nextNamed[0]) === semanticKeyOfConfig(config))
+            && (semanticKeyOfTask(nextNamed[0]) === semanticKeyOfConfig(before)
+              ? claimedRename
+              : semanticKeyOfTask(nextNamed[0]) === semanticKeyOfConfig(config)))
         if (nextOk === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: { configId: config.configId, where: 'legacy' } }
         continue
       }
@@ -709,7 +708,8 @@ export function createWorkspaceStore({
     // 不在 DSH 的管理范围内,它们的 type 是用户的选择,不算「欠规范化」。
     // 认哪条是 DSH 任务,与别处同一条身份规则:账本配置的 taskLabel 集合
     const tasks = Array.isArray(value.tasks) ? value.tasks : []
-    return tasks.some((task) => isPlainObject(task) && dshLabels.has(typeof task.label === 'string' ? task.label.trim() : '') && task.type !== 'process')
+    const pending = new Set(dshLabels)
+    return tasks.some(task => isPlainObject(task) && pending.delete(task.label) && task.type !== 'process')
   }
 
   // 磁盘账本里登记的 DSH 任务名:只有这些名字在任务文件里才归 DSH 管
@@ -741,6 +741,8 @@ export function createWorkspaceStore({
   async function projectGroup(workspace, group) {
     const supplement = group.supplement.read
     const tasks = group.tasks.read
+    const corrupted = corruptedOf(supplement, tasks)
+    if (corrupted) return { ok: false, corrupted: true, ...corrupted, ...partialSnapshotOf({ workspace, supplement, tasks, legacyExists: await legacyExists(workspace) }) }
     const ledger = supplement.ledger ?? emptyLedger()
     if (tasks.missing === true && (ledger.configs ?? []).length > 0) {
       return { ok: false, corrupted: true, reason: 'tasks-file-missing', detail: tasksPathOf(workspace) }

@@ -10,7 +10,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { diffSnapshot, generateCopyName, ledgerSemantics, normalizeName, planOverwrite, resolveTaskLabel, taskSemantics } from '../editor-util.js'
-import { rebuildTasksFile, rewriteTasks } from './config-projection.mjs'
+import { rebuildTasksFile, renameTaskLabels, rewriteTasks } from './config-projection.mjs'
 import { DSH_TASK_TYPE, configsFingerprintOf, digestOfConfig, flatConfigOf, sdkIdOf, taskCopyOf, taskOfConfig } from './config-task.mjs'
 import { validateHooks } from '../model/run-hooks.js'
 import { resolveSdkCommand, sdkCatalog } from '../model/sdk-profile.js'
@@ -180,18 +180,30 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason, detail: loaded.detail ?? null }
   }
 
+  // 锁内计算保存副本；冲突检测和失败回滚始终以实际读到的两份文件为准。
+  function writeView(loaded) {
+    if (!loaded.ok || loaded.tasksMissing || loaded.syntaxError || !loaded.ledger.configs.length) return loaded
+    const result = reconcileFor({ configs: loaded.ledger.configs, tasks: loaded.tasks })
+    const names = new Set(result.notes.filter(note => note.type === 'renamed').map(note => note.configId))
+    if (!names.size) return loaded
+    const configs = loaded.ledger.configs.map((config, index) => names.has(config.configId) ? result.configs[index] : config)
+    const tasksText = renameTaskLabels(loaded.tasksText, result.taskList)
+    const tasks = result.taskList.map(({ task, renameTo }) => renameTo ? { ...task, label: renameTo } : task)
+    return { ...loaded, disk: loaded, ledger: { ...loaded.ledger, configs }, tasks, tasksText }
+  }
+
   const withLock = (key, fn) => {
     if (store === null) {
       return ownLock(key, async () => {
         const loaded = await readSemantics(key)
         if (loaded.ok === false && loaded.reason !== 'tasks-file-missing') return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason, detail: loaded.detail ?? null }
-        return await fn(loaded, null)
+        return await fn(writeView(loaded), null)
       })
     }
     return store.transact(key, async ({ snapshot, commit }) => {
       const loaded = loadedOf(seenOf(snapshot))
       if (loaded.ok === false) return loaded
-      return await fn(loaded, commit)
+      return await fn(writeView(loaded), commit)
     })
   }
 
@@ -779,7 +791,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const orderPlan = orders === undefined || orders === null ? { ok: true, wanted: null } : ordersPlanOf(orders, diskConfigs)
       if (orderPlan.ok === false) return orderPlan.error
 
-      const diskNow = { ledger: loaded.ledger, tasks: loaded.tasks }
+      const diskNow = loaded.disk ?? loaded
       if (overwrite !== true && base !== undefined && base !== null) {
         const diff = diffSnapshot(base, diskNow)
         if (diff.changed) return { ok: false, code: 'config/externally-modified', files: diff.files, diff }
@@ -1038,7 +1050,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       ws,
       tasksText: rewritten.text,
       ledgerNext,
-      expectTasksText: loaded.tasksText,
+      expectTasksText: (loaded.disk ?? loaded).tasksText,
       storeCommit,
       exempt: existing === null ? { [committed.configId]: 'created' } : null,
     })
@@ -1077,7 +1089,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     // 在下一次成功保存时随保存一起写盘。别的配置缺的那条任务不属于这次保存的任务,
     // 但增量必须跟着落盘,否则它永远只是每次读取都重算一遍的结论,磁盘上的缺口一直补不上
     const pending = [{ label: committed.label, task: taskOfConfig(committed) }, ...rebuildPendingsOf({ loaded, skip: new Set([committed.configId]) })]
-    return rewriteTasks(loaded.tasksText, { newBlocks, remove, pending })
+    return rewriteTasks(loaded.tasksText, { newBlocks, remove, pending, managed: new Set(loaded.ledger.configs.map(taskLabelOf)) })
   }
 
   // 账本里「任务已缺失」的配置,按 r24 第 4 行判据:它的 taskLabel 名下的任务此刻不在 tasks.json 里。
@@ -1251,6 +1263,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const rewritten = loaded.tasksText === null || loaded.tasksText === undefined
         ? { ok: true, text: rebuildTasksFile([copy]), appended: [copy.label] }
         : rewriteTasks(loaded.tasksText, {
+          managed: new Set(loaded.ledger.configs.map(taskLabelOf)),
           newBlocks: new Map(),
           // 副本之外,顺带把别的配置缺失的任务补回来(r24 L165)
           pending: [{ label: copy.label, task: taskOfConfig(copy) }, ...rebuildPendingsOf({ loaded, skip: new Set() })],
@@ -1269,7 +1282,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         ws,
         tasksText: rewritten.text,
         ledgerNext,
-        expectTasksText: loaded.tasksText,
+        expectTasksText: (loaded.disk ?? loaded).tasksText,
         storeCommit,
         exempt: { [copy.configId]: 'duplicated' },
       })
@@ -1292,7 +1305,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const conflict = revisionConflict(loaded, expectedRevision)
       if (conflict) return conflict
       if (base !== undefined && base !== null) {
-        const diff = diffSnapshot(base, { ledger: loaded.ledger, tasks: loaded.tasks })
+        const diff = diffSnapshot(base, loaded.disk ?? loaded)
         if (diff.changed) return { ok: false, code: 'config/externally-modified', files: diff.files, diff }
       }
       const seq = await nextSeqOf(ws, loaded.revision)
@@ -1305,6 +1318,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const rewritten = loaded.tasksText === null || loaded.tasksText === undefined
         ? { ok: true, text: null }
         : rewriteTasks(loaded.tasksText, {
+          managed: new Set(nextConfigs.map(taskLabelOf)),
           newBlocks: new Map(),
           remove: new Set([taskLabelOf(target)]),
           pending: rebuildPendingsOf({ loaded, skip: new Set([target.configId]) }),
@@ -1318,7 +1332,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         seq: seq.seq,
         tasksText: rewritten.text ?? loaded.tasksText,
       })
-      const result = await commit({ ws, tasksText: rewritten.text ?? null, ledgerNext, expectTasksText: loaded.tasksText, storeCommit })
+      const result = await commit({ ws, tasksText: rewritten.text ?? null, ledgerNext, expectTasksText: (loaded.disk ?? loaded).tasksText, storeCommit })
       if (result.ok === false) return result
       await rememberSeq(ws, result.revision)
       await onDeleted?.(ws, target)

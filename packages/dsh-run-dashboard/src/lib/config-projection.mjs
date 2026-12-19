@@ -12,6 +12,20 @@ const BOM_CHAR = '\uFEFF'
 // tasks.json 顶层 version 的当前 VS Code 主版本(r24 L130)。schema 只认这个字符串形态
 const TASKS_VERSION = '2.0.0'
 
+// 只更新已核实的任务名，避免格式化用户写的注释、选项和扩展字段。
+export function renameTaskLabels(text, entries) {
+  const changes = entries.filter(entry => entry.renameTo)
+  if (!changes.length) return text
+  const parsed = parseTasksText(text)
+  const spans = taskSpans(parsed.ast).spans
+  let body = parsed.body
+  for (const { index, renameTo } of changes.reverse()) {
+    const { value } = spans[index].node.members.findLast(member => member.key === 'label')
+    body = body.slice(0, value.start) + JSON.stringify(renameTo) + body.slice(value.end)
+  }
+  return (parsed.bom ? BOM_CHAR : '') + body
+}
+
 /**
  * 在 tasks.json 文本里就地替换指定的任务块,其余字节一个不动。
  *
@@ -44,6 +58,7 @@ export function rewriteTasks(text, plan) {
       if (plan.bindUntitled === true) rewrites.push({ span, replaceWith: bindUntitled(value, newBlocks, indent) })
       continue
     }
+    if (present.has(label)) continue
     present.add(label)
     if (remove.has(label)) {
       rewrites.push({ span, drop: true })
@@ -54,7 +69,7 @@ export function rewriteTasks(text, plan) {
       // 未声明字段(presentation / problemMatcher / isBackground / 自定义键…)不在账本副本口径里,
       // 但 r24 L129 要求「不认识不等于可以删」:从原任务块取出来,随新块一起写回
       rewrites.push({ span, task, extras: undeclaredFieldsOf(span.node), replaceWith: null })
-    } else if (newBlocks.has(label) === false && keepNames.has(label) === false && undeclaredFieldsOf(span.node).length !== rawUndeclaredCountOf(span.node)) {
+    } else if (plan.managed?.has(label) && !keepNames.has(label) && undeclaredFieldsOf(span.node).length !== rawUndeclaredCountOf(span.node)) {
       if (value?.type !== 'process') continue
       // r24 L130:不在这次要重写的块里,但带着 DSH 字段(dependsOn)——下一次保存同样移除,
       // 保留任务原文里的其余字段与格式,只把冲突字段剔掉

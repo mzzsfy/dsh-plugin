@@ -13,6 +13,23 @@ import { semanticKeyOfConfig, semanticKeyOfTask, taskCopyOf, taskLabelOf } from 
 // 两者按同一把尺子归一(workspace.mjs 的 taskLabel 校验、对账、迁移用的是同一组语义键)
 const sameContent = (task, config) => semanticKeyOfTask(task) === semanticKeyOfConfig(config)
 
+// 先于命令采纳：同名的后续任务一律是用户任务，不能跳过首条去认领。
+export function labelCollision(configs, tasks) {
+  const owners = new Map()
+  for (const config of configs) {
+    if (owners.has(config.label)) return config.label
+    owners.set(config.label, config)
+  }
+  const first = new Map()
+  for (const task of tasks) {
+    const label = task?.label
+    if (!owners.has(label)) continue
+    if (!first.has(label)) first.set(label, task)
+    else if (!sameContent(first.get(label), owners.get(label))) return label
+  }
+  return null
+}
+
 function adoptName(config, label) {
   config.label = label
   config.taskLabel = label
@@ -83,6 +100,19 @@ export function reconcile({ configs, tasks, retire }) {
     if (item.changed) continue
     const config = item.config
     const labelEntry = firstUnclaimed(byLabel, taskList, config.label)
+    const originalLabel = taskLabelOf(config)
+    // 只改了账本名称时，保留原任务块的位置，供下次保存时只替换名称。
+    if (!byLabel.has(config.label) && originalLabel !== config.label && !configs.some(other => other.label === originalLabel)) {
+      const original = firstUnclaimed(byLabel, taskList, originalLabel)
+      if (original && sameContent(original.task, config)) {
+        original.claimed = true
+        original.renameTo = config.label
+        adoptName(config, config.label)
+        item.changed = true
+        notes.push({ type: NOTE.RENAMED, configId: config.configId, from: originalLabel, to: config.label })
+        continue
+      }
+    }
 
     // 第 2 行:它 label 名下的任务存在,digest 等于副本,且它的 taskLabel 指向的也是这条任务
     if (labelEntry !== null) {
@@ -117,7 +147,6 @@ export function reconcile({ configs, tasks, retire }) {
     }
 
     // 旧名空出且只有一条未归属任务与副本相等，才认领新名称。
-    const originalLabel = taskLabelOf(config)
     if (!byLabel.has(config.label) && !byLabel.has(originalLabel)) {
       const candidates = unclaimedTasksWithoutDshOwner(byLabel, taskList, configs).filter(entry => sameContent(entry.task, config))
       if (candidates.length === 1) {
