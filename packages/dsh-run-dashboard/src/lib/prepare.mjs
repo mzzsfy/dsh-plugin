@@ -141,7 +141,7 @@ async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree
     return {
       ok: false,
       reason: 'timeout',
-      detail: treeAlive ? `超过 ${timeoutMs}ms 未结束,进程树可能仍在目标内运行,请手动检查` : `超过 ${timeoutMs}ms 未结束`,
+      detail: treeAlive ? `超过 ${timeoutMs}ms 未结束，进程树可能仍在目标内运行，请手动检查` : `超过 ${timeoutMs}ms 未结束`,
       treeAlive,
       elapsedMs: elapsed(),
     }

@@ -990,7 +990,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             failureStage: prepared.phase === 'build' ? 'build' : 'beforeRun',
             failureDetail: prepared.detail ?? prepared.reason,
           })
-          if (prepared.treeAlive === true) noteHistory(runId, '进程树可能仍在目标内运行,请手动检查')
+          if (prepared.treeAlive === true) noteHistory(runId, '进程树可能仍在目标内运行，请手动检查')
           if (isRestart) noteHistory(runId, '重启准备阶段配置或目标已不可用')
         }
         // 准备段失败:放进日志的输出到此为止,准备段那个 writer 也一起收掉
@@ -3188,7 +3188,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   }
 
   // 准备中取消:先终止当前步骤、等它的结果,再删记录、发终结帧。
-  // 终止不了才在终结帧里注明「拉起阶段被取消,进程可能仍在运行」并附实例标识
+  // 终止不了才在终结帧里注明「拉起阶段被取消，进程可能仍在运行」并附实例标识
   async function interruptPreparing(runId) {
     const record = store.byRunId(runId)
     const wasRestart = record?.restartTransaction === 'preparing'
@@ -3210,7 +3210,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     await store.persist()
     // 终止成功:不写提示、不带实例标识;终止不了:注明并附实例标识
     if (terminated === false) {
-      gone(runId, 'cancelled', { notice: '拉起阶段被取消,进程可能仍在运行', instanceKey: instance })
+      gone(runId, 'cancelled', { notice: '拉起阶段被取消，进程可能仍在运行', instanceKey: instance })
     } else {
       gone(runId, 'cancelled')
     }
