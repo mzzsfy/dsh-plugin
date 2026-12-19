@@ -8,7 +8,7 @@
 
 import { stat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 
 import schemastery from '@deepseek-ai/schemastery'
@@ -45,7 +45,7 @@ import {
   trimPrompts,
   reorderPrompts,
 } from './core.mjs'
-import { ensureCacheDir, listWorkspaceCachesCached, readPrompts, readWorkspaceCache, removeWorkspaceCache, updatePrompts, updateWorkspaceCache } from './history-cache.mjs'
+import { ensureCacheDir, listWorkspaceCachesCached, readPrompts, readWorkspaceCache, updatePrompts, updateWorkspaceCache } from './history-cache.mjs'
 import { createRequire } from 'node:module'
 import { withRouteGate } from './route-gate.mjs'
 
@@ -281,6 +281,10 @@ export function apply(ctx, config) {
   const alignThrottle = new Map()
   const runtimeExtracts = new Map()
   const headerCache = new Map()
+  // 热重载实例共用进行中的批次,仅按缓存目录隔离;批次结束立即移除。
+  const activeBatches = globalThis[Symbol.for('@mzzsfy/dsh-context-manager/active-history-batches')] ??= new Map()
+  const pendingFocusMarkers = globalThis[Symbol.for('@mzzsfy/dsh-context-manager/pending-history-focus')] ??= new Map()
+  const cacheKey = process.platform === 'win32' ? resolve(cacheDir).toLowerCase() : resolve(cacheDir)
   ctx.effect(() => () => { alignThrottle.clear(); runtimeExtracts.clear(); headerCache.clear() }, 'context-manager history align state')
 
   // 双车道对齐队列:批量车道(启动/请求触发,一次解一整个窗口)与焦点车道
@@ -393,11 +397,20 @@ export function apply(ctx, config) {
     }
   }
 
-  // 单会话提取:产物 stat 指纹与缓存一致即复用(零解压);否则解压并更新缓存。
-  // 运行中会话走内存指纹(runtimeExtracts),其余走磁盘 extracts。
-  // 指纹之外校验提取器版本:版本不符即重解压(升级后旧条目自动补齐新格式)。
-  // 无指纹(后端无 stat/list 观测能力/产物未落盘)仍落 extracts 条目记录(指纹占位 0/0):
-  // session 范围需要该会话全集,而检查侧对无指纹记录不做新鲜度判定
+  // 单会话观察不做全库预检。冷会话不读内存补尾,活会话不越过观察切点。
+  async function readSessionEvents(sessionId) {
+    const query = ctx.sessionQuery
+    if (typeof query.observeSession !== 'function') return (await query.readSession(sessionId)).events
+    const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
+    try {
+      const limit = observation.persistedEventCount ?? observation.cursor + 1
+      return await observation.data.readEvents(0, limit)
+    } finally {
+      observation[Symbol.dispose]()
+    }
+  }
+
+  // 单会话提取:产物指纹及提取器版本均匹配即复用。运行中只存内存,无指纹不判新鲜。
   async function extractSession(recordItem, fingerprint, extracts, isRunning) {
     const sessionId = recordItem.header.id
     const known = isRunning ? runtimeExtracts.get(sessionId) : extracts[sessionId]
@@ -405,8 +418,7 @@ export function apply(ctx, config) {
       && known.mtimeMs === fingerprint.mtimeMs && known.size === fingerprint.size) {
       return known.entries
     }
-    const snapshot = await ctx.sessionQuery.readSession(sessionId)
-    const entries = extractUserInputs(snapshot.events)
+    const entries = extractUserInputs(await readSessionEvents(sessionId))
     const record = { v: HISTORY_EXTRACT_VERSION, mtimeMs: fingerprint === null ? 0 : fingerprint.mtimeMs, size: fingerprint === null ? 0 : fingerprint.size, entries }
     if (isRunning) {
       runtimeExtracts.set(sessionId, record)
@@ -423,92 +435,119 @@ export function apply(ctx, config) {
   // 与缓存合并后原子写回,extracts 裁剪到完整扫描窗口。经批量队列入队。
   // 超过 MAX_ARTIFACT 的巨产物直接跳过:解压耗时与内存峰值随产物规模失控
   // (宿主内部逐帧解压带周期让出,不阻塞主循环);其历史来自缓存 entries 的既有贡献
-  function alignWorkspaceNow(cwd) {
-    return enqueueBulkAlign(async () => {
-      const agents = ctx.get('agents')
-      const persistence = ctx.get('sessionPersistence')
-      const records = await ctx.sessionQuery.listSessions()
-      const workspaceRecords = records
-        .filter((recordItem) => recordItem.header.cwd !== undefined && samePath(recordItem.header.cwd, cwd))
-      // subagent 会话不在主列表(官方 sessionVisible 以 origin 排除):其输入是
-      // 任务提示与注入文本而非人类输入,且会以更近的产物时间挤占扫描窗口,必须排除
-      const mainRecords = workspaceRecords.filter((recordItem) => !isDerivedSessionHeader(recordItem.header))
-      const window = mainRecords.slice(0, HISTORY_SESSION_SCAN_LIMIT)
-      // 缓存只认宿主清单里仍存在的本工作区主会话:清单是全量逻辑语料(含已归档),
-      // 故归档会话仍在册、其输入保留;子会话与已删除会话的 sid 一律不在册,写回
-      // 前剔除。liveIds 取全部主会话而非截断后的窗口——窗口外的老会话条目仍有效,
-      // 只是不再重解压
-      const liveIds = new Set(mainRecords.map((recordItem) => String(recordItem.header.id)))
-      if (window.length === 0) {
-        // 本工作区已无主会话(会话全被删除,或只剩 subagent 派生):缓存里每个 sid
-        // 都失去来源。旧版在此提前 return 跳过读写,已删除会话的输入就永久留在
-        // 浮层里。删除整份缓存而不是写空:空文件仍在 global 轮询的缓存清单里,
-        // 会每轮再触发本工作区对齐
-        await removeWorkspaceCache(cacheDir, cwd)
-        return
+  async function runWorkspaceAlign(cwd, mainRecords, batch) {
+    const agents = ctx.get('agents')
+    const persistence = ctx.get('sessionPersistence')
+    const window = mainRecords.slice(0, HISTORY_SESSION_SCAN_LIMIT)
+    // 缓存只认宿主清单里仍存在的本工作区主会话:清单是全量逻辑语料(含已归档),
+    // 故归档会话仍在册、其输入保留;子会话与已删除会话的 sid 一律不在册,写回
+    // 前剔除。liveIds 取全部主会话而非截断后的窗口——窗口外的老会话条目仍有效,
+    // 只是不再重解压
+    const liveIds = new Set(mainRecords.map((recordItem) => String(recordItem.header.id)))
+    const cached = window.length ? await readWorkspaceCache(cacheDir, cwd) : null
+    const extracts = cached && cached.extracts ? { ...cached.extracts } : {}
+    const fresh = []
+    let sliceStart = Date.now()
+    for (const recordItem of window) {
+      const isRunning = isSessionRunning({ agents, sessionId: recordItem.header.id })
+      let artifact = artifactFromRecord(recordItem)
+      if (artifact === undefined) {
+        const artifactMap = await (batch.artifacts ??= listArtifacts(persistence))
+        if (artifactMap instanceof Map) artifact = artifactMap.get(String(recordItem.header.id)) ?? null
       }
-      const cached = await readWorkspaceCache(cacheDir, cwd)
-      const extracts = cached && cached.extracts ? { ...cached.extracts } : {}
-      // 一次 list() 取全量产物快照:旧代产物也能拿到真实历史文件路径,
-      // 不逐会话做代际扫描;list 不可用时逐会话 statArtifact 兜底
-      const artifactMap = await listArtifacts(persistence)
-      const fresh = []
-      let sliceStart = Date.now()
-      for (const recordItem of window) {
-        const isRunning = isSessionRunning({ agents, sessionId: recordItem.header.id })
-        let artifact = artifactFromRecord(recordItem)
-        if (artifact === undefined && artifactMap !== undefined) {
-          artifact = artifactMap.get(String(recordItem.header.id)) ?? null
-        }
-        if (artifact === undefined) {
-          const resolved = await statArtifact(persistence, recordItem.header)
-          artifact = resolved && resolved.status === 'ready' ? resolved : null
-        }
-        const fingerprint = artifact && artifact.path ? await safeStat(artifact.path) : null
-        if (fingerprint !== null && fingerprint.size > maxArtifactBytes) continue
-        try {
-          const entries = await extractSession(recordItem, fingerprint, extracts, isRunning)
-          fresh.push(...entries.map((entry) => ({ ...entry, sid: recordItem.header.id })))
-        } catch (error) {
-          ctx.logger && ctx.logger.warn('context-manager 历史输入对齐失败(' + recordItem.header.id + '): ' + String(error && error.stack || error))
-        }
-        // 解压(可能命中缓存跳过)后检查连续占用:超 SLICE 让出 YIELD 不霸占主循环
-        if (Date.now() - sliceStart > HISTORY_ALIGN_SLICE_MS) {
-          await sleep(HISTORY_ALIGN_YIELD_MS)
-          sliceStart = Date.now()
-        }
+      if (artifact === undefined) {
+        const resolved = await statArtifact(persistence, recordItem.header)
+        artifact = resolved && resolved.status === 'ready' ? resolved : null
       }
-      // extracts 裁剪:仅保留窗口内非运行会话(运行中走内存,窗口外已淘汰)。
-      // 同时清掉已停止会话的内存提取记录:停止后产物可能继续 flush 出尾部,
-      // 内存快照不再更新,留着只会让 session 范围缺尾(读取侧另有运行中门控)
-      const windowIds = new Set(window.map((recordItem) => recordItem.header.id))
-      for (const sessionId of runtimeExtracts.keys()) {
-        if (!isSessionRunning({ agents, sessionId })) runtimeExtracts.delete(sessionId)
+      const fingerprint = artifact && artifact.path ? await safeStat(artifact.path) : null
+      if (fingerprint !== null && fingerprint.size > maxArtifactBytes) continue
+      try {
+        const entries = await extractSession(recordItem, fingerprint, extracts, isRunning)
+        fresh.push(...entries.map((entry) => ({ ...entry, sid: recordItem.header.id })))
+      } catch (error) {
+        ctx.logger && ctx.logger.warn('context-manager 历史输入对齐失败(' + recordItem.header.id + '): ' + String(error && error.stack || error))
       }
-      const prunedExtracts = {}
-      for (const [sessionId, record] of Object.entries(extracts)) {
-        if (windowIds.has(sessionId) && !isSessionRunning({ agents, sessionId })) prunedExtracts[sessionId] = record
+      // 解压(可能命中缓存跳过)后检查连续占用:超 SLICE 让出 YIELD 不霸占主循环
+      if (Date.now() - sliceStart > HISTORY_ALIGN_SLICE_MS) {
+        await sleep(HISTORY_ALIGN_YIELD_MS)
+        sliceStart = Date.now()
       }
-      // 既往污染自愈:旧版本窗口未排除 subagent,其条目已混入缓存 entries;已删除
-      // 会话同理(首条保护让它们永不被时间挤出)——合并前按本工作区现存主会话
-      // 白名单剔除。无 sid 的早期条目无从判归属,保留(不触发首条保护)。
-      // 清理时机即批量对齐时机(启动对齐/global 范围轮询/缓存缺失与未落盘兜底):
-      // workspace 范围正常路径只读缓存,不为清理付全量清单扫描
-      await updateWorkspaceCache(cacheDir, cwd, (latest) => {
-        const legacyEntries = (latest?.entries ?? []).filter((entry) => entry.sid === undefined || liveIds.has(entry.sid))
-        const nextExtracts = { ...latest?.extracts }
-        // 提取期间已有新提交的会话保留新指纹,陈旧任务只能替换自己的基线。
-        for (const sessionId of new Set([...Object.keys(cached?.extracts ?? {}), ...Object.keys(prunedExtracts)])) {
-          if (JSON.stringify(nextExtracts[sessionId]) !== JSON.stringify(cached?.extracts?.[sessionId])) continue
-          if (prunedExtracts[sessionId]) nextExtracts[sessionId] = prunedExtracts[sessionId]
-          else delete nextExtracts[sessionId]
-        }
-        return {
-          entries: aggregateInputs(legacyEntries.concat(fresh), { limit: HISTORY_INPUT_LIMIT, maxChars: HISTORY_INPUT_MAX_CHARS }),
-          extracts: nextExtracts,
-        }
-      })
+    }
+    // 窗口外及运行中会话不保留磁盘指纹,停止后须读最终落盘的尾部。
+    const windowIds = new Set(window.map((recordItem) => recordItem.header.id))
+    for (const sessionId of runtimeExtracts.keys()) {
+      if (!isSessionRunning({ agents, sessionId })) runtimeExtracts.delete(sessionId)
+    }
+    const prunedExtracts = {}
+    for (const [sessionId, record] of Object.entries(extracts)) {
+      if (windowIds.has(sessionId) && !isSessionRunning({ agents, sessionId })) prunedExtracts[sessionId] = record
+    }
+    // 清单可能早于另一车道的聚焦提交。锁内保留这部分新增数据,其余照常裁剪。
+    await updateWorkspaceCache(cacheDir, cwd, (latest) => {
+      const focused = batch.focus.get(cwd)
+      if (!window.length && !focused) return null
+      const legacyEntries = (latest?.entries ?? []).filter((entry) =>
+        (entry.sid === undefined && window.length > 0) || liveIds.has(entry.sid) || focused?.has(entry.sid))
+      const nextExtracts = { ...latest?.extracts }
+      for (const sessionId of new Set([...Object.keys(nextExtracts), ...Object.keys(prunedExtracts)])) {
+        if (focused?.has(sessionId)) continue
+        if (window.length && JSON.stringify(nextExtracts[sessionId]) !== JSON.stringify(cached?.extracts?.[sessionId])) continue
+        if (prunedExtracts[sessionId]) nextExtracts[sessionId] = prunedExtracts[sessionId]
+        else delete nextExtracts[sessionId]
+      }
+      return {
+        entries: aggregateInputs(legacyEntries.concat(fresh), { limit: HISTORY_INPUT_LIMIT, maxChars: HISTORY_INPUT_MAX_CHARS }),
+        extracts: nextExtracts,
+      }
     })
+  }
+
+  // 进入车道后才取清单,失败整批结束;单个工作区失败不阻断后续工作区。
+  async function runBatch(cwds) {
+    const batch = { focus: new Map() }
+    const batches = activeBatches.get(cacheKey) || new Set()
+    const pending = pendingFocusMarkers.get(cacheKey)
+    if (pending) {
+      for (const [cwd, ids] of pending) batch.focus.set(cwd, new Set(ids.keys()))
+    }
+    batches.add(batch.focus)
+    activeBatches.set(cacheKey, batches)
+    try {
+      if (!cwds) await ensureCacheDir(cacheDir)
+      const records = await ctx.sessionQuery.listSessions()
+      const byWorkspace = new Map()
+      const startup = new Set()
+      let scanned = 0
+      for (const record of records) {
+        if (isDerivedSessionHeader(record.header)) continue
+        scanned += 1
+        const cwd = record.header.cwd
+        if (cwd === undefined) continue
+        const key = workspaceKey(cwd)
+        if (!byWorkspace.has(key)) {
+          byWorkspace.set(key, [])
+          if (!cwds && scanned <= HISTORY_STARTUP_SCAN_LIMIT) startup.add(cwd)
+        }
+        byWorkspace.get(key).push(record)
+      }
+      for (const cwd of cwds ?? [...startup].filter(shouldAlign)) {
+        try {
+          await runWorkspaceAlign(cwd, byWorkspace.get(workspaceKey(cwd)) ?? [], batch)
+        } catch (error) {
+          ctx.logger && ctx.logger.warn('context-manager 历史输入工作区对齐失败(' + cwd + '): ' + String(error && error.stack || error))
+        }
+      }
+    } catch (error) {
+      ctx.logger && ctx.logger.warn('context-manager 历史缓存批量对齐失败: ' + String(error && error.stack || error))
+    } finally {
+      batches.delete(batch.focus)
+      if (batches.size === 0) activeBatches.delete(cacheKey)
+    }
+  }
+
+  function alignWorkspaceBatch(cwds) {
+    const due = cwds.filter(shouldAlign)
+    if (due.length) void enqueueBulkAlign(() => runBatch(due))
   }
 
   // 焦点对齐执行体:只解目标会话并写回(实时追加路径),走独立焦点车道,
@@ -517,6 +556,16 @@ export function apply(ctx, config) {
   // 观测能力缺失只影响指纹复用,不得让对齐静默停摆;失败落 warn(车道会吞掉
   // 异常,不记日志则对齐失败在服务端完全不可见)
   function alignSessionFocus(cwd, header) {
+    const sessionId = String(header.id)
+    let byWorkspace = pendingFocusMarkers.get(cacheKey)
+    if (!byWorkspace) pendingFocusMarkers.set(cacheKey, byWorkspace = new Map())
+    let pendingIds = byWorkspace.get(cwd)
+    if (!pendingIds) byWorkspace.set(cwd, pendingIds = new Map())
+    pendingIds.set(sessionId, (pendingIds.get(sessionId) || 0) + 1)
+    for (const focus of activeBatches.get(cacheKey) ?? []) {
+      if (!focus.has(cwd)) focus.set(cwd, new Set())
+      focus.get(cwd).add(sessionId)
+    }
     return enqueueFocusAlign(async () => {
       try {
         // 与批量窗口同一不变式:缓存只收主会话输入(正常 UI 不可达,防直调路由)
@@ -542,17 +591,25 @@ export function apply(ctx, config) {
         })
       } catch (error) {
         if (ctx.logger) ctx.logger.warn('context-manager 历史输入聚焦对齐失败(' + header.id + '): ' + String(error && error.stack || error))
+      } finally {
+        const workspaces = pendingFocusMarkers.get(cacheKey)
+        const ids = workspaces?.get(cwd)
+        const count = ids?.get(sessionId)
+        if (count === 1) ids.delete(sessionId)
+        else if (count > 1) ids.set(sessionId, count - 1)
+        if (ids?.size === 0) workspaces.delete(cwd)
+        if (workspaces?.size === 0) pendingFocusMarkers.delete(cacheKey)
       }
     })
   }
 
   // 节流壳:请求触发的后台对齐入口,30s 内同工作区只排队一次
-  function alignWorkspace(cwd) {
+  function shouldAlign(cwd) {
     const now = Date.now()
     const last = alignThrottle.get(cwd)
-    if (last !== undefined && now - last < HISTORY_ALIGN_THROTTLE_MS) return
+    if (last !== undefined && now - last < HISTORY_ALIGN_THROTTLE_MS) return false
     alignThrottle.set(cwd, now)
-    void alignWorkspaceNow(cwd)
+    return true
   }
 
   // 启动:只确保目录存在,**零解压**——历史直接读磁盘缓存(重启前的输入本就在
@@ -563,24 +620,7 @@ export function apply(ctx, config) {
 
   function scheduleStartupAlign() {
     startupTimers.push(setTimeout(() => {
-      void (async () => {
-        await ensureCacheDir(cacheDir)
-        const records = await ctx.sessionQuery.listSessions()
-        const workspaces = []
-        // subagent 会话不参与归纳:纯 subagent 的 cwd 无人类输入,不值得建缓存;
-        // 过滤先行再取最近 STARTUP_SCAN 条,subagent 密集派生时不挤占归纳窗口
-        for (const recordItem of records
-          .filter((item) => !isDerivedSessionHeader(item.header))
-          .slice(0, HISTORY_STARTUP_SCAN_LIMIT)) {
-          const recordCwd = recordItem.header.cwd
-          if (recordCwd === undefined) continue
-          if (workspaces.some((known) => samePath(known, recordCwd))) continue
-          workspaces.push(recordCwd)
-        }
-        for (const workspaceCwd of workspaces) alignWorkspace(workspaceCwd)
-      })().catch((error) => {
-        ctx.logger && ctx.logger.warn('context-manager 历史缓存启动对齐失败: ' + String(error && error.stack || error))
-      })
+      void enqueueBulkAlign(() => runBatch())
     }, HISTORY_STARTUP_DELAY_MS))
   }
   scheduleStartupAlign()
@@ -662,7 +702,7 @@ export function apply(ctx, config) {
       // 覆盖不到的分界兜底——产物未落盘(无指纹无从判断新鲜度)与工作区缓存缺失
       // (巨产物会话跳过聚焦,没有它首开将无人建缓存,浮层永久停在未对齐)。
       // 不可定位后端由聚焦对齐自建缓存,不为邻居会话付费
-      if (!state.unlocatable && (state.unmaterialized || cached === null)) alignWorkspace(cwd)
+      if (!state.unlocatable && (state.unmaterialized || cached === null)) alignWorkspaceBatch([cwd])
       if (state.unlocatable || (state.stale && !state.oversize)) {
         let focus = pendingFocus.get(sessionId)
         if (!focus) {
@@ -683,11 +723,11 @@ export function apply(ctx, config) {
     if (scope === 'global') {
       // 浮层轮询路径:stat 指纹缓存,产物未变的文件不再重复读盘
       const caches = await listWorkspaceCachesCached(cacheDir)
-      for (const cache of caches) alignWorkspace(cache.cwd)
+      alignWorkspaceBatch(caches.map((cache) => cache.cwd))
       return { inputs: aggregateInputs(caches.flatMap((cache) => cache.entries), aggregateOptions), aligned: true }
     }
     const cached = await readWorkspaceCache(cacheDir, cwd)
-    if (cwd !== undefined) alignWorkspace(cwd)
+    if (cwd !== undefined) alignWorkspaceBatch([cwd])
     return { inputs: aggregateInputs(cached ? cached.entries : [], aggregateOptions), aligned: cached !== null }
   }
 
@@ -1101,7 +1141,6 @@ function findHeader(ctx, sessionId, cache) {
 }
 
 // win32 路径大小写不敏感:realpath 已规范大小写,但比对侧可能存在大小写漂移
-function samePath(left, right) {
-  if (left === right) return true
-  return process.platform === 'win32' && String(left).toLowerCase() === String(right).toLowerCase()
+function workspaceKey(cwd) {
+  return process.platform === 'win32' ? String(cwd).toLowerCase() : cwd
 }

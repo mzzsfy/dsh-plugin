@@ -119,31 +119,27 @@ export async function readWorkspaceCache(dir, cwd) {
   }
 }
 
-// 原子写:先写临时文件再改名,进程中断不会留下半截 JSON
+// 回调返回 null 才整份删除;判定与写回共用文件锁,不与聚焦提交交错。
 export function updateWorkspaceCache(dir, cwd, update) {
-  return commit(workspaceFile(dir, cwd), async () => {
+  const target = workspaceFile(dir, cwd)
+  return commit(target, async () => {
     const cache = await update(await readWorkspaceCache(dir, cwd))
+    if (cache === null) {
+      try {
+        await retryBusy(() => unlink(target))
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+      }
+      return null
+    }
     await ensureCacheDir(dir)
-    await writeJsonAtomic(workspaceFile(dir, cwd), JSON.stringify({ cwd, entries: cache.entries, extracts: cache.extracts }, null, 0))
+    await writeJsonAtomic(target, JSON.stringify({ cwd, entries: cache.entries, extracts: cache.extracts }, null, 0))
     return cache
   })
 }
 
 export function writeWorkspaceCache(dir, cwd, cache) {
   return updateWorkspaceCache(dir, cwd, () => cache)
-}
-
-// 整份删除工作区缓存:本工作区已无主会话(会话被删除/只剩子会话)时用。走同一条
-// 提交队列,不与在途写交错;文件本就不存在按成功处理
-export function removeWorkspaceCache(dir, cwd) {
-  const target = workspaceFile(dir, cwd)
-  return commit(target, async () => {
-    try {
-      await retryBusy(() => unlink(target))
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error
-    }
-  })
 }
 
 // global 浮层轮询用指纹缓存:每 3s 轮询都全量读取并 JSON.parse 所有工作区缓存文件,

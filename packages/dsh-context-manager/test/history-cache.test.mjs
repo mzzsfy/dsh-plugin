@@ -255,14 +255,15 @@ test('两代并发写同一工作区缓存:确认的更新都在,目录无临时
   assert.deepEqual(names, [`x-${hash8('C:\\x')}.json`], '临时文件已全部改名,不留残留')
 })
 
-test('删除工作区缓存:文件不存在按成功处理,存在则整份移除', async (t) => {
-  const { removeWorkspaceCache } = await import('../src/history-cache.mjs')
+test('删除工作区缓存:更新回调返回 null 即整份移除,文件不存在按成功处理', async (t) => {
+  const { updateWorkspaceCache: removeViaUpdate } = await import('../src/history-cache.mjs')
   const dir = await makeDir(t)
+  assert.equal('removeWorkspaceCache' in await import('../src/history-cache.mjs'), false, '整份删除不单设导出,统一经更新回调返回 null')
   // 目录/文件都不在:不抛
-  await removeWorkspaceCache(dir, 'C:\\x')
+  assert.equal(await removeViaUpdate(dir, 'C:\\x', () => null), null)
   await writeWorkspaceCache(dir, 'C:\\x', { entries: [{ sid: 's1', text: '待删' }], extracts: {} })
   assert.deepEqual(await readdir(dir), [`x-${hash8('C:\\x')}.json`])
-  await removeWorkspaceCache(dir, 'C:\\x')
+  assert.equal(await removeViaUpdate(dir, 'C:\\x', () => null), null)
   assert.deepEqual(await readdir(dir), [], '缓存整份移除')
   assert.equal(await readCache(dir, 'C:\\x'), null)
 })
