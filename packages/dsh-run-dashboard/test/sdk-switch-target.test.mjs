@@ -347,7 +347,7 @@ test('UI-02 渲染:真实视图从本机切 WSL、Docker 再回本机,除目标�
       ['reference', '2引用另一运行配置生成数据'],
       ['script', '3执行脚本check-resource --quiet'],
     ])
-    assert.deepEqual(snapshots[0].targetOptions.slice(0, 2).map(([value]) => value), ['go-local', 'go-docker'])
+    assert.deepEqual(snapshots[0].targetOptions.slice(0, 3).map(([value]) => value), ['', 'go-local', 'go-docker'])
     assert.deepEqual(snapshots[0].targetOptions.slice(-3).map(([value]) => value), ['__system:t-local', '__system:t-wsl', '__system:t-docker'])
     // 一整轮后保存 payload 与手写期望全等：实例绑定不提交 targetId
     const finalDraft = state.drafts.get('cfg-a')
@@ -406,7 +406,8 @@ test('UI-02 渲染:hooks 清单跨目标切换保持原序原值,payload 里的 
     // 目标下拉没有伪造项:每个选项都指向现存目标或占位文案
     const options = [...view.container.querySelector('[data-field="sdkId"]').querySelectorAll('option')]
     assert.equal(options.every((node) => node.disabled === false), true, '没有失效目标的禁用伪造项')
-    assert.equal(options.length, 2 + TARGET_IDS.length)
+    assert.equal(options[0].value, '', '未绑定时不代选第一个实例')
+    assert.equal(options.length, 1 + 2 + TARGET_IDS.length)
   } finally {
     await view.dispose()
   }

@@ -1,0 +1,83 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createProjectMappings } from '../src/lib/project-mapping.mjs'
+import { serverIdOf } from '../src/lib/docker-servers.mjs'
+import { resolveTarget } from '../src/lib/targets.mjs'
+
+async function fixture(t) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rd-mapping-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true, maxRetries: 5 }))
+  const workspace = join(dataDir, 'first')
+  const other = join(dataDir, 'second')
+  for (const dir of [workspace, other]) {
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'site.js'), 'console.log(1)')
+  }
+  const server = { name: '开发机', transport: 'ssh', sshHost: 'example.invalid', auth: 'password', username: 'runner', port: 22, hostFingerprint: `SHA256:${'A'.repeat(43)}` }
+  const target = { type: 'docker-remote', image: 'node:22', targetId: 'site', sshHost: server.sshHost, serverId: serverIdOf(server), cwd: '/app' }
+  const settings = { targets: [target], dockerServers: [server] }
+  const mappings = createProjectMappings(dataDir)
+  const edit = (action, overrides) => mappings.edit(settings, { targetId: target.targetId, workspace, paths: ['src/site.js'], action, ...overrides })
+  const resolve = () => resolveTarget(settings, target.targetId).target
+  return { workspace, other, resolve, mappings, edit, server, target, dataDir }
+}
+
+test('项目清单：不跨工作区复用，连接改名仍可用，指纹变化或镜像变化必须重选', async t => {
+  const { workspace, other, resolve, mappings, edit, server, target, dataDir } = await fixture(t)
+  const { revision } = await edit('preview')
+  assert.ok(revision)
+  assert.equal((await edit('confirm', { revision, workspace: other })).ok, false)
+  assert.equal((await edit('confirm', { revision })).ok, true)
+  assert.equal(await mappings.read(other, resolve()), null)
+  server.name = '改名'
+  assert.equal((await createProjectMappings(dataDir).read(workspace, resolve())).revision, revision)
+  target.image = 'node:24'
+  assert.deepEqual(await mappings.read(workspace, resolve()), { invalid: true })
+  target.image = 'node:22'
+  server.hostFingerprint = `SHA256:${'B'.repeat(43)}`
+  assert.equal((await edit('confirm', { revision })).ok, false)
+  assert.deepEqual(await mappings.read(workspace, resolve()), { invalid: true })
+  assert.equal((await edit('disable')).ok, true)
+  assert.equal(await mappings.read(workspace, resolve()), null)
+})
+
+test('项目清单：禁止挂载到根、日志区或有卷冲突的环境，拒绝含歧义的 Docker 挂载字段', async t => {
+  const { edit, target } = await fixture(t)
+  for (const cwd of ['/', 'relative', '/app,ro', '/app:ro', '/app/../tmp', '/a"b', '/${workspaceFolder}', '/var', '/var/log/dsh-run/app']) {
+    target.cwd = cwd
+    assert.equal((await edit('preview')).ok, false, cwd)
+  }
+  target.cwd = '/app'
+  target.volumes = ['/other:/app']
+  assert.equal((await edit('preview')).ok, false)
+})
+
+test('项目清单：旧绝对目录、缺失子目录、跨目标准备不能在已有文件和新副本之间混跑', async t => {
+  const { mappings, edit, workspace, resolve } = await fixture(t)
+  const target = resolve()
+  const plan = (cwd, steps = []) => mappings.plan(workspace, target, { config: { options: { cwd } }, steps })
+  assert.equal((await plan('/existing')).mapping, null)
+  const { revision } = await edit('preview')
+  assert.equal((await edit('confirm', { revision })).ok, true)
+  for (const cwd of ['/existing', '/app/src', 'missing']) assert.equal((await plan(cwd)).ok, false)
+  assert.equal((await plan('src', [{ target: { type: 'local', targetId: null } }])).ok, false)
+  const valid = await plan('${workspaceFolder}/src', [{ target, cwd: 'src' }])
+  assert.deepEqual(valid.directories, ['src'])
+})
+
+test('主机项目目录为根时，副本的工作目录不能利用根路径折叠越界', async t => {
+  const { mappings, edit, workspace, resolve, target } = await fixture(t)
+  target.type = 'ssh'
+  delete target.image
+  target.cwd = '/'
+  const { revision } = await edit('preview')
+  assert.equal((await edit('confirm', { revision })).ok, true)
+  for (const cwd of ['../src', '${workspaceFolder}/../src', '${workspaceFolderBasename}/src', 'src/../../src', 'C:/src']) {
+    const result = await mappings.plan(workspace, resolve(), { config: { options: { cwd } }, steps: [] })
+    assert.equal(result.ok, false, cwd)
+    assert.equal(result.reason, 'project-unavailable')
+  }
+})

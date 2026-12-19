@@ -7,13 +7,15 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { validateSdkProfile } from '../model/sdk-profile.js'
+import { validateSdkProfile, sdkProfileOf } from '../model/sdk-profile.js'
 import {
   DOCKER_SERVER_BUILTIN_ID,
   builtinDockerServer,
   dockerServerFromRow,
   dockerServerInvalidField,
   normalizeDockerServer,
+  credentialIdOf,
+  serverIdOf,
   targetIdOfDockerServer,
 } from './docker-servers.mjs'
 
@@ -23,12 +25,12 @@ export { builtinDockerServer, targetIdOfDockerServer } from './docker-servers.mj
 export const SETTINGS_FILE = 'settings.json'
 export const SETTINGS_VERSION = 1
 
-// 目标类型。local 绑定本机 SDK;其余四种把命令送进对应的承载环境。
-export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-remote'])
+export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', 'wslc', 'docker-local', 'docker-remote'])
 
 // 每种类型参与 ID 哈希的键。名称不参与:同名不同参数是两条独立条目。
 export const TARGET_HASH_KEYS = Object.freeze({
   local: ['sdkId'],
+  ssh: ['serverId', 'sshHost', 'cwd'],
   wslc: ['image', 'cwd'],
   'wsl-bare': ['distro', 'user', 'cwd'],
   'docker-local': ['image', 'cwd', 'volumes', 'ports'],
@@ -38,6 +40,7 @@ export const TARGET_HASH_KEYS = Object.freeze({
 // 每种类型必需的承载参数
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
+  ssh: ['serverId', 'sshHost', 'cwd'],
   wslc: ['image', 'cwd'],
   'wsl-bare': ['distro', 'cwd'],
   'docker-local': ['image', 'cwd'],
@@ -73,6 +76,7 @@ export function targetIdOf(type, params) {
   const keys = TARGET_HASH_KEYS[type]
   if (keys === undefined) return null
   const lines = [...keys].sort().map((key) => `${key}=${hashValueOf(type, key, params?.[key])}`)
+  if (type === 'docker-remote' && params?.serverId) lines.push(`serverId=${params.serverId}`)
   const payload = `${type}\n${lines.join('\n')}`
   return createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 16)
 }
@@ -86,6 +90,10 @@ export function normalizeTarget(raw) {
   const type = TARGET_TYPES.includes(raw?.type) ? raw.type : null
   if (type === null) return null
   const params = {}
+  if (type === 'docker-remote' && raw.serverId !== undefined) {
+    if (!/^[0-9a-f]{16}$/.test(raw.serverId)) return null
+    params.serverId = raw.serverId
+  }
   for (const key of TARGET_HASH_KEYS[type]) {
     if (key === 'volumes' || key === 'ports') {
       const list = Array.isArray(raw?.[key]) ? raw[key].filter((item) => typeof item === 'string' && item.trim() !== '') : []
@@ -174,10 +182,7 @@ export async function readSettings(dataDir) {
   }
   const targets = (parsed.targets ?? []).map(normalizeTarget).filter((item) => item !== null)
   const sdks = (parsed.sdks ?? []).map(normalizeSdk).filter((item) => item !== null)
-  const dockerServers = (parsed.dockerServers ?? []).map((row) => {
-    const server = dockerServerFromRow(row)
-    return server === null ? null : { name: server.name, transport: server.transport, sshHost: server.sshHost }
-  }).filter((item) => item !== null)
+  const dockerServers = (parsed.dockerServers ?? []).map(row => normalizeDockerServer(row)).filter(Boolean)
   // 不合法(越界、非整数、缺失)一律回落默认值,不当作损坏:旧文件里没有这个键
   const logMemory = isValidLogMemory(parsed[LOG_MEMORY_KEY]) ? parsed[LOG_MEMORY_KEY] : LOG_MEMORY_DEFAULT_MIB
   return {
@@ -204,7 +209,7 @@ export async function writeSettings(dataDir, settings) {
  * 全局设置写入器:一把进程内的锁串行所有写入,采用先查后建。
  * 多工作区同时迁移时也走这里,所以不会建出重复条目。
  */
-export function createSettingsStore({ dataDir }) {
+export function createSettingsStore({ dataDir, credentials = () => null }) {
   let chain = Promise.resolve()
 
   const withLock = (fn) => {
@@ -216,11 +221,15 @@ export function createSettingsStore({ dataDir }) {
     return task
   }
 
-  // docker 输入在同一锁内按目录映射回原有类型与主机;目录是唯一事实源,伪造主机在本层拒绝
+  // 直连与容器共用同一个连接目录，不能通过提交目标改写主机。
   const resolveDockerCandidate = (dockerServers, raw) => {
     const { serverId, sshHost, ...rest } = raw ?? {}
     if (typeof serverId !== 'string' || serverId.trim() === '') {
       return { ok: false, reason: 'docker-server-required', field: 'serverId' }
+    }
+    if (raw.type === 'ssh') {
+      if (serverId === 'wslc' || serverId === DOCKER_SERVER_BUILTIN_ID) return { ok: false, reason: 'ssh-server-required', field: 'serverId' }
+      if (typeof raw.cwd !== 'string' || !raw.cwd.startsWith('/') || /[\0\r\n\\]/.test(raw.cwd)) return { ok: false, reason: 'ssh-directory-required', field: 'cwd' }
     }
     if (serverId === 'wslc') {
       if (typeof sshHost === 'string' && normalizeParam(sshHost) !== '') {
@@ -234,16 +243,46 @@ export function createSettingsStore({ dataDir }) {
       }
       return { ...rest, type: 'docker-local' }
     }
-    const server = dockerServers.find((item) => targetIdOfDockerServer(item.sshHost) === serverId)
+    const server = dockerServers.find(item => serverIdOf(item) === serverId)
     if (server === undefined) return { ok: false, reason: 'docker-server-not-found', field: 'serverId' }
     if (typeof sshHost === 'string' && normalizeParam(sshHost) !== server.sshHost) {
       return { ok: false, reason: 'docker-server-credential', field: 'sshHost' }
     }
-    return { ...rest, type: 'docker-remote', sshHost: server.sshHost }
+    if (raw.type === 'ssh') return { ...rest, sshHost: server.sshHost, serverId }
+    return { ...rest, type: 'docker-remote', sshHost: server.sshHost, ...(server.auth ? { serverId } : {}) }
+  }
+
+  const vault = () => {
+    const store = credentials()
+    if (!store?.readRecord || !store.modifyRecord || !store.deleteRecord || !store.describeRecord) throw new Error('credentials-unavailable')
+    return store
+  }
+  const passwordOf = async server => {
+    try {
+      const record = await vault().readRecord(credentialIdOf(server))
+      return record?.kind === 'grant' && typeof record.payload?.password === 'string' ? record.payload.password : null
+    } catch { return null }
+  }
+  const listOf = async settings => {
+    const rows = (settings.dockerServers ?? []).map(dockerServerFromRow).filter(Boolean)
+    const byId = new Map(rows.map(item => [item.serverId, item]))
+    for (const target of settings.targets ?? []) {
+      if (target.type !== 'docker-remote' || target.serverId || !target.sshHost) continue
+      const serverId = targetIdOfDockerServer(target.sshHost)
+      if (!byId.has(serverId)) byId.set(serverId, { serverId, name: target.sshHost, transport: 'ssh', sshHost: target.sshHost })
+    }
+    for (const server of rows) {
+      if (server.auth !== 'password') continue
+      try {
+        server.passwordConfigured = (await vault().describeRecord(credentialIdOf(server)))?.configured === true
+      } catch { server.passwordConfigured = false }
+    }
+    return [builtinDockerServer(), ...byId.values()]
   }
 
   return {
     read: () => readSettings(dataDir),
+    passwordOf,
 
     // 先查后建:同 ID 已有就复用,没有才建
     upsertTargets: (candidates) =>
@@ -254,7 +293,7 @@ export function createSettingsStore({ dataDir }) {
         const ids = []
         for (const raw of candidates) {
           let effective = raw
-          if (raw?.type === 'docker') {
+          if (raw?.type === 'docker' || raw?.type === 'ssh') {
             const resolved = resolveDockerCandidate(loaded.settings.dockerServers ?? [], raw)
             if (resolved.ok === false) return resolved
             effective = resolved
@@ -274,19 +313,7 @@ export function createSettingsStore({ dataDir }) {
       withLock(async () => {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
-        const byId = new Map()
-        for (const row of loaded.settings.dockerServers ?? []) {
-          const server = dockerServerFromRow(row)
-          if (server !== null) byId.set(server.serverId, server)
-        }
-        for (const target of loaded.settings.targets ?? []) {
-          if (target.type !== 'docker-remote' || typeof target.sshHost !== 'string' || target.sshHost.trim() === '') continue
-          const serverId = targetIdOfDockerServer(target.sshHost)
-          if (byId.has(serverId) === false) {
-            byId.set(serverId, { serverId, name: target.sshHost, transport: 'ssh', sshHost: target.sshHost })
-          }
-        }
-        return { ok: true, servers: [builtinDockerServer(), ...byId.values()] }
+        return { ok: true, servers: await listOf(loaded.settings) }
       }),
 
     saveDockerServer: (server) =>
@@ -296,14 +323,33 @@ export function createSettingsStore({ dataDir }) {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
         const rows = [...(loaded.settings.dockerServers ?? [])]
-        const sshHost = normalized.sshHost
-        const existing = rows.find((row) => dockerServerFromRow(row)?.sshHost === sshHost)
-        if (existing === undefined) rows.push(normalized)
-        else existing.name = normalized.name
+        const serverId = serverIdOf(normalized)
+        const index = rows.findIndex(row => serverIdOf(row) === serverId)
+        const existing = rows[index]
+        if (index < 0) rows.push(normalized)
+        else rows[index] = normalized
         const next = { ...loaded.settings, dockerServers: rows }
-        await writeSettings(dataDir, next)
-        const servers = next.dockerServers.map(dockerServerFromRow)
-        return { ok: true, serverId: targetIdOfDockerServer(sshHost), servers: [builtinDockerServer(), ...servers] }
+        let rollback
+        if (normalized.auth === 'password') {
+          if (existing && existing.hostFingerprint !== normalized.hostFingerprint) return { ok: false, reason: 'host-key-changed' }
+          if (!existing && !server.password) return { ok: false, reason: 'invalid-password' }
+          try {
+            const store = vault()
+            const ref = credentialIdOf(normalized)
+            if (!server.password && !(await store.describeRecord(ref))?.configured) return { ok: false, reason: 'invalid-password' }
+            if (server.password) {
+              await store.modifyRecord(ref, async previous => {
+                rollback = () => previous ? store.modifyRecord(ref, async () => previous) : store.deleteRecord(ref)
+                return { kind: 'grant', payload: { password: server.password } }
+              })
+            }
+          } catch { return { ok: false, reason: 'credentials-unavailable' } }
+        }
+        try { await writeSettings(dataDir, next) } catch {
+          try { await rollback?.() } catch { return { ok: false, reason: 'credentials-unavailable' } }
+          return { ok: false, reason: 'settings-unwritable' }
+        }
+        return { ok: true, serverId, servers: await listOf(next) }
       }),
 
     removeDockerServer: (serverId) =>
@@ -312,16 +358,22 @@ export function createSettingsStore({ dataDir }) {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
         const rows = loaded.settings.dockerServers ?? []
-        const candidate = rows.find((row) => targetIdOfDockerServer(dockerServerFromRow(row)?.sshHost ?? '') === serverId)
+        const candidate = rows.find(row => serverIdOf(row) === serverId)
         const referenced =
           candidate !== undefined &&
-          (loaded.settings.targets ?? []).some((item) => item.type === 'docker-remote' && item.sshHost === candidate.sshHost)
+          (loaded.settings.targets ?? []).some(item => ['docker-remote', 'ssh'].includes(item.type) && (item.serverId ?? targetIdOfDockerServer(item.sshHost)) === serverId)
         if (referenced) return { ok: false, reason: 'in-use', field: 'serverId' }
-        if (candidate === undefined) return { ok: true, servers: [builtinDockerServer(), ...rows.map(dockerServerFromRow)] }
+        if (candidate === undefined) return { ok: true, servers: await listOf(loaded.settings) }
         const nextRows = rows.filter((row) => row !== candidate)
         const next = { ...loaded.settings, dockerServers: nextRows }
         await writeSettings(dataDir, next)
-        return { ok: true, servers: [builtinDockerServer(), ...next.dockerServers.map(dockerServerFromRow)] }
+        if (candidate.auth === 'password') {
+          try { await vault().deleteRecord(credentialIdOf(candidate)) } catch {
+            await writeSettings(dataDir, loaded.settings)
+            return { ok: false, reason: 'credentials-unavailable' }
+          }
+        }
+        return { ok: true, servers: await listOf(next) }
       }),
 
     upsertSdks: (candidates) =>
@@ -370,6 +422,9 @@ export function createSettingsStore({ dataDir }) {
         if (loaded.ok === false) return { ok: false, field: 'settings', reason: loaded.reason }
         const sdkProfiles = [...(loaded.settings.sdkProfiles ?? [])]
         const index = sdkProfiles.findIndex((item) => item.id === profile.id)
+        if (profile.builtin || (index < 0 && sdkProfileOf({}, profile.id))) {
+          return { ok: false, field: 'id', reason: '内置类型为只读，请复制后使用其他 ID' }
+        }
         if (index < 0) sdkProfiles.push(profile)
         else sdkProfiles[index] = profile
         await writeSettings(dataDir, { ...loaded.settings, sdkProfiles })
@@ -383,6 +438,9 @@ export function createSettingsStore({ dataDir }) {
         if (loaded.ok === false) return { ok: false, field: 'settings', reason: loaded.reason }
         const sdkProfiles = loaded.settings.sdkProfiles ?? []
         const next = sdkProfiles.filter((item) => item.id !== profileId)
+        if (next.length === sdkProfiles.length && sdkProfileOf({}, profileId)) {
+          return { ok: false, field: 'id', reason: '内置类型不能删除' }
+        }
         if (next.length === sdkProfiles.length) return { ok: true, sdkProfiles }
         await writeSettings(dataDir, { ...loaded.settings, sdkProfiles: next })
         return { ok: true, sdkProfiles: next }

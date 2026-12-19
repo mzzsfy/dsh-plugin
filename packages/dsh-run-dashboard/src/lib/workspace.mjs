@@ -31,6 +31,7 @@ import {
 import { legacyPathOf, migrateWorkspace, planMigration } from './migration.mjs'
 import { reconcile, taskFieldConflictConfigIdsOf } from './reconcile.mjs'
 import { resolveConfigTarget } from './targets.mjs'
+import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -127,6 +128,7 @@ function availabilityOf(config, settings, settingsOk, fieldConflict = false) {
   if (typeof config?.command !== 'string' || config.command.trim() === '') return { runnable: false, reason: 'command-missing' }
   const resolved = resolveConfigTarget(settings, config)
   if (resolved.ok === false) return { runnable: false, reason: resolved.reason ?? 'target-deleted' }
+  if (!sdkToolsAvailable(settings, config, resolved)) return { runnable: false, reason: 'sdk-unavailable' }
   // r24 L130:用户给 DSH 任务手工加了 DSH 字段(dependsOn),配置不可运行
   if (fieldConflict === true) return { runnable: false, reason: 'task-field-conflict' }
   const run = resolveProfileRun(config, settings)

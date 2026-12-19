@@ -78,7 +78,7 @@ export async function apply(ctx, options = {}) {
   const removedReasonOf = new Map()
 
   // 全局设置只有这一份写入器:目标、SDK、日志内存上限与迁移补建共用同一把锁
-  const settingsStore = createSettingsStore({ dataDir })
+  const settingsStore = createSettingsStore({ dataDir, credentials: () => ctx.get('credentials') })
 
   // 两个文件的唯一读写入口:面板/编辑器走 read(锁内),Agent 走 scan(不进锁、双指纹),
   // 一切写入走 write(锁外 plan、锁内复读、先任务文件后补充文件)

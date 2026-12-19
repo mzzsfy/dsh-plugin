@@ -3,6 +3,16 @@
 // 不执行命令、不对字段值做二次命令解析:字符串保留为单参数,参数数组按原序展开,空数组不产生参数。
 // 枚举与开关的声明片段只能是常量参数,与其它字段的组合一律写在命令模板的引用里,避免片段互相引用成环。
 
+import { BUILTIN_SDK_PROFILES } from './builtin-sdk-profiles.js'
+
+// 同名的既有用户定义优先。内置目录只参与读取和解析，不能随设置写回。
+const builtins = new Map(BUILTIN_SDK_PROFILES.map(profile => [profile.id, profile]))
+export const sdkProfileOf = (settings, id) => settings.sdkProfiles?.find(item => item.id === id) ?? builtins.get(id)
+export function sdkCatalog(custom = []) {
+  const ids = new Set(custom.map(item => item.id))
+  return [...custom, ...BUILTIN_SDK_PROFILES.filter(item => !ids.has(item.id))]
+}
+
 const SCHEMA_VERSION = 1
 // 命令模板可解析的三个阶段
 const STAGES = Object.freeze(['run', 'build', 'version'])
@@ -23,7 +33,7 @@ const fail = (field, reason) => ({ ok: false, field, reason })
 // 保存后的任务投影不是启动许可：定义被删除或修改后需重新解析。
 export function resolveProfileRun(config, settings) {
   if (!config.sdkProfileId) return { ok: true, config }
-  const profile = settings.sdkProfiles?.find(item => item.id === config.sdkProfileId)
+  const profile = sdkProfileOf(settings, config.sdkProfileId)
   if (!profile) return fail('sdkProfileId', 'sdk-profile-not-found')
   const result = resolveSdkCommand(profile, 'run', config.sdkValues ?? {})
   if (!result.ok) return result

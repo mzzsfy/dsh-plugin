@@ -57,6 +57,7 @@ const waitState = async (service, runId, states) => {
 // SSH 的最后一个参数是完整远端命令。只有 run 等待终止，清理命令立即完成。
 const spawnProcess = ({ argv }) => {
   const [binary, action] = argv[0] === 'ssh' ? argv.at(-1).split(' ', 2).map(word => word.replaceAll("'", '')) : argv
+  if (argv[0] === 'ssh' && action === 'run') assert.match(argv.at(-1), /'-w' '\/work'/, '远程工作目录由容器目标提供')
   assert.equal(binary, 'docker')
   assert.ok(['run', 'rm', 'inspect'].includes(action))
   const exit = Promise.withResolvers()
@@ -82,7 +83,7 @@ const buildFixture = async (dir) => {
   const remoteId = remote.targetIds[0]
   const localId = local.targetIds[0]
   const configs = [
-    { configId: 'c-remote', label: '远端', targetId: remoteId, command: 'node', args: ['run.js'], options: { cwd: workspace, env: {} }, order: 0, group: null, hidden: false },
+    { configId: 'c-remote', label: '远端', targetId: remoteId, command: 'node', args: ['run.js'], options: { cwd: '${workspaceFolder}', env: {} }, order: 0, group: null, hidden: false },
     { configId: 'c-local', label: '本机容器', targetId: localId, command: 'node', args: ['run.js'], options: { cwd: workspace, env: {} }, order: 1, group: null, hidden: false },
   ]
   const loadWorkspace = async () => ({ ok: true, configs, groups: [] })

@@ -63,7 +63,7 @@ async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree
   const elapsed = () => monotonicNow() - startedAt
   let child
   try {
-    child = spawnProcess({
+    child = invocation.kind === 'ssh' ? spawnProcess(invocation) : spawnProcess({
       argv: invocation.argv,
       cwd: invocation.cwd,
       stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
@@ -184,7 +184,7 @@ export async function runPrepare({ config, steps, makeInvocation, spawnProcess, 
     } catch (error) {
       return { ok: false, phase, reason: 'spawn-failed', detail: String(error?.message ?? error) }
     }
-    const result = await runStep({ invocation, spawnProcess, timeoutMs: step.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS, onStarted, onOutput, killTree })
+    const result = await runStep({ invocation, spawnProcess: spec => spawnProcess(spec, step), timeoutMs: step.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS, onStarted, onOutput, killTree })
     if (!result.ok) return { ...result, phase }
   }
 

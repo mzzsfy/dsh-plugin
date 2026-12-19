@@ -106,11 +106,17 @@ test('容器 SDK 只存实例引用，读取时派生环境且不把容器路径
     assert.equal((await service.runAction('sdk.save', { sdk }, {})).ok, true)
     const listed = await service.runAction('sdks', {}, {})
     assert.equal(listed.items.find(item => item.id === sdk.sdkId).targetId, targetId)
-    const saved = await saveConfig(service, workspace, { configId: 'sample', label: 'sample', command: 'java', sdkId: sdk.sdkId })
+    const sdkValues = { classpath: './compiled classes', mainClass: 'Example' }
+    const incomplete = await saveConfig(service, workspace, { configId: 'missing-build', label: '没有编译字段', sdkValues, sdkId: sdk.sdkId, hooks: [{ kind: 'build' }] })
+    assert.equal(incomplete.ok, false)
+    assert.match(incomplete.parameter, /^sdkValues\.(outDir|source)$/)
+    const saved = await saveConfig(service, workspace, { configId: 'sample', label: 'sample', sdkValues, sdkId: sdk.sdkId })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const opened = await service.openEditor({ workspace })
     assert.equal(opened.sdks[0].targetId, targetId)
     assert.equal(opened.sdks[0].binDir, sdk.binDir)
+    assert.equal(opened.configs[0].command, 'java')
+    assert.deepEqual(opened.configs[0].args, ['-cp', sdkValues.classpath, sdkValues.mainClass])
     const disk = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
     assert.equal(disk.configs[0].sdkId, sdk.sdkId)
     assert.equal(Object.hasOwn(disk.configs[0], 'targetId'), false)
@@ -118,6 +124,22 @@ test('容器 SDK 只存实例引用，读取时派生环境且不把容器路径
     await service.runAction('target.delete', { targetId }, {})
     const rejected = await service.start({ workspace, configId: 'sample' })
     assert.equal(rejected.reason, 'target-deleted')
+  })
+})
+
+test('内置 SDK 指定的安装目录内缺少程序时，不使用系统 PATH 的同名程序', async () => {
+  await withService(async ({ service, workspace }) => {
+    const sdk = { sdkId: 'node-empty', type: 'node', binDir: workspace }
+    assert.ok((await service.runAction('sdk.save', { sdk }, {})).ok)
+    const configId = 'no-fallback'
+    const saved = await saveConfig(service, workspace, { configId, label: '空目录', sdkId: sdk.sdkId, sdkValues: { entry: 'a.js' } })
+    assert.equal(saved.ok, true, JSON.stringify(saved))
+    const opened = await service.openEditor({ workspace })
+    assert.equal(opened.configs[0].runnable, false)
+    assert.equal(opened.configs[0].reason, 'sdk-unavailable')
+    const rejected = await service.start({ workspace, configId })
+    assert.equal(rejected.reason, 'sdk-unavailable')
+    assert.equal(service.store.all().length, 0)
   })
 })
 

@@ -26,6 +26,7 @@ export const STOP_TIMINGS = Object.freeze({
   wslc: { gracefulMs: 10_000, forceMs: 15_000 },
   'docker-local': { gracefulMs: 10_000, forceMs: 15_000 },
   'docker-remote': { gracefulMs: 10_000, forceMs: 15_000 },
+  ssh: { gracefulMs: 10_000, forceMs: 15_000 },
 })
 
 export const timingsFor = (targetType) => STOP_TIMINGS[targetType] ?? STOP_TIMINGS.local
@@ -126,6 +127,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
 
   // 准备阶段结束、又不拉起主进程(准备失败)时把 writer 关掉,别留着句柄
   async function closePrepareWriter(runId) {
+    await dropScriptFile(runId)
     const writer = prepareWriters.get(runId)
     if (writer === undefined) return
     prepareWriters.delete(runId)
@@ -187,7 +189,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       return { ok: false, reason: 'cancelled' }
     }
     try {
-      child = spawnProcess({
+      child = resolved.kind === 'ssh' ? spawnProcess(resolved) : spawnProcess({
         argv: resolved.argv,
         cwd: resolved.cwd,
         stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
@@ -328,18 +330,20 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     try {
       // 容器类目标先按名字销毁承载:只杀本地客户端断的只是连接,容器还在目标里跑
       if (handle.stopCarrier !== undefined) {
-        await handle.stopCarrier()
+        await handle.stopCarrier(false)
       }
-      terminateChild(handle.child)
+      // 直连主机的会话还要接收远程退出回执，不能用切断连接代替发送信号。
+      if (handle.targetType !== 'ssh') terminateChild(handle.child)
     } catch (error) {
       return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
     }
     // 超时自动升级为强制停止。这一条不取消重启意图,重启事务继续等旧实例退出
     // 截止时刻同时记在句柄上:调用方要在阻塞到期那一刻判断升级有没有发生
+    if (handle.exited || handleOf(runId) !== handle) return { ok: true }
     handle.gracefulDeadline = Date.now() + timing.gracefulMs
     handle.graceTimer = setTimeout(() => {
       handle.gracefulDeadline = null
-      void forceStop(runId)
+      if (handleOf(runId) === handle) void forceStop(runId)
     }, timing.gracefulMs)
     handle.graceTimer.unref?.()
     return { ok: true }
@@ -368,9 +372,9 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     try {
       handle.forceSent = true
       if (handle.stopCarrier !== undefined) {
-        await handle.stopCarrier()
+        await handle.stopCarrier(true)
       }
-      terminateChild(handle.child, true)
+      if (handle.targetType !== 'ssh') terminateChild(handle.child, true)
     } catch (error) {
       return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
     }
@@ -504,6 +508,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
   return {
     start,
     materializeInvocation,
+    dropScriptFile,
     openPrepareWriter,
     appendOutput,
     closePrepareWriter,

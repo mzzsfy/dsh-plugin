@@ -20,7 +20,7 @@ import { parseTasksText } from '../src/lib/jsonc.mjs'
 import { readSupplement } from '../src/lib/ledger.mjs'
 
 // 等进程退出的上限:到点就断言失败,不无限等
-const WAIT_EXIT_MS = 6000
+const WAIT_EXIT_MS = 15_000
 
 const safeRm = async (dir) => {
   for (let i = 0; i < 20; i += 1) {
@@ -690,6 +690,25 @@ test('动作:log 对不存在的 runId 返回 run/not-found', async () => {
     const result = await service.runAction('log', { runId: '不存在' }, {})
     assert.equal(result.ok, false)
     assert.equal(result.code, 'run/not-found')
+  })
+})
+
+test('内置 Node.js 实例：编辑器保存后真实启动，路径空格与参数边界不经过 shell', async () => {
+  await withService(async ({ service, workspace, dataDir }) => {
+    const configId = 'builtin-node-run'
+    const sdk = { sdkId: 'local-node', type: 'node', name: 'Node.js', binDir: dirname(process.execPath) }
+    assert.ok((await service.runAction('sdk.save', { sdk }, {})).ok)
+    const sdkValues = { entry: 'entry point.cjs', programArgs: ['two words', '', 'a&b', '"quoted"', '%PATH%', '$HOME'] }
+    await writeFile(join(workspace, sdkValues.entry), 'console.log(JSON.stringify(process.argv.slice(2)))')
+    const saved = await service.saveConfig({ workspace, configuration: { configId, label: '示例', sdkId: sdk.sdkId, sdkValues } })
+    assert.ok(saved.ok, JSON.stringify(saved))
+    const started = await service.start({ configId, workspace })
+    assert.ok(started.ok, JSON.stringify(started))
+    const deadline = Date.now() + WAIT_EXIT_MS
+    while (Date.now() < deadline && !isConfirmedTerminal(service.recordOf(started.runId)?.state)) await delay(20)
+    assert.equal(service.recordOf(started.runId).state, 'exited')
+    const output = await readFile(logPathIn(dataDir, workspace, configId), 'utf8')
+    assert.deepEqual(JSON.parse(output), sdkValues.programArgs)
   })
 })
 

@@ -6,10 +6,12 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { createServer, request } from 'node:http'
+import { json } from 'node:stream/consumers'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { apply } from '../src/index.js'
@@ -21,10 +23,11 @@ const safeRm = async (dir) => {
 }
 
 // 宿主替身:两个工作区,用来验证「同名组跨工作区互不影响」
-const createHost = (workspaces) => {
+const createHost = (workspaces, credentials) => {
   const registrations = []
   const ctx = {
     get: (key) => {
+      if (key === 'credentials') return credentials
       if (key === 'webServer') {
         return {
           register(spec) {
@@ -52,7 +55,7 @@ const createHost = (workspaces) => {
 }
 
 // 起一次真实 apply + 真 HTTP;返回可以反复使用的调用器
-const withRoutes = async (fn) => {
+const withRoutes = async (fn, credentials) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-groups-'))
   const workspaces = [
     { id: 'ws-a', session: 's-a', path: join(dir, 'a') },
@@ -60,7 +63,7 @@ const withRoutes = async (fn) => {
   ]
   const dataDir = join(dir, 'data')
   for (const ws of workspaces) await mkdir(join(ws.path, '.vscode'), { recursive: true })
-  const host = createHost(workspaces)
+  const host = createHost(workspaces, credentials)
   const boot = async () => {
     const dispose = await apply(host.ctx, { dataDir, workspace: workspaces[0].path })
     const server = createServer((req, res) => {
@@ -95,13 +98,14 @@ const withRoutes = async (fn) => {
 }
 
 const call = async (base, path, { method = 'GET', body = null, session = 's-a' } = {}) => {
-  const init = { method, headers: { 'x-dsh-session-id': session } }
-  if (method !== 'GET') {
-    init.headers['content-type'] = 'application/json'
-    init.body = JSON.stringify(body ?? {})
-  }
-  const response = await fetch(`${base}${path}`, init)
-  return { status: response.status, body: await response.json() }
+  // 系统分配的空闲端口可能在浏览器 fetch 的受限端口表中。
+  const data = method === 'GET' ? undefined : Buffer.from(JSON.stringify(body ?? {}))
+  const headers = { 'x-dsh-session-id': session }
+  if (data) Object.assign(headers, { 'content-type': 'application/json', 'content-length': data.length })
+  const response = await new Promise((resolve, reject) => {
+    request(`${base}${path}`, { method, headers }, resolve).on('error', reject).end(data)
+  })
+  return { status: response.statusCode, body: await json(response) }
 }
 
 const supplementOf = async (workspace) => JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
@@ -147,6 +151,50 @@ test('Docker 服务器：两个镜像共用一个连接，重开后仍保护引�
   })
 })
 
+test('SSH 密码通过宿主凭据保存，HTTP 与配置没有明文，删除清掉凭据', async () => {
+  const vault = new Map()
+  const credentials = { modifyRecord: async (key, change) => vault.set(key, await change(vault.get(key))), deleteRecord: key => vault.delete(key),
+    readRecord: key => vault.get(key), describeRecord: key => ({ configured: vault.has(key) }) }
+  await withRoutes(async ({ base, dataDir }) => {
+    const password = randomUUID()
+    const server = { name: 'SSH', transport: 'ssh', sshHost: 'example.invalid', auth: 'password', username: 'test', port: 2222, password, hostFingerprint: `SHA256:${'A'.repeat(43)}` }
+    const post = async (path, server) => (await call(base, path, { method: 'POST', body: { server } })).body
+    assert.equal((await post('/docker-servers/test', { ...server, port: 0 })).field, 'port')
+    const saved = await post('/docker-servers', server)
+    assert.ok(saved.ok, JSON.stringify(saved))
+    assert.equal(vault.size, 1)
+    const settings = await readFile(join(dataDir, 'settings.json'), 'utf8')
+    const listed = (await call(base, '/docker-servers')).body
+    assert.ok(listed.servers.find(row => row.serverId === saved.serverId).passwordConfigured)
+    assert.equal(JSON.stringify([saved, listed, settings]).includes(password), false)
+    assert.ok((await call(base, `/docker-servers?serverId=${saved.serverId}`, { method: 'DELETE' })).body.ok)
+    assert.equal(vault.size, 0)
+  }, credentials)
+})
+
+test('内置 Node.js：只选实例就能校验字段、保存、重开和投影任务，内置目录不写入设置', async () => {
+  await withRoutes(async ({ base, dataDir, workspaces }) => {
+    const post = async (path, body) => (await call(base, path, { method: 'POST', body })).body
+    const sdk = { sdkId: 'node-local', type: 'node', name: '本机 Node', binDir: dirname(process.execPath) }
+    assert.ok((await post('/sdks', { sdk })).ok)
+    const configuration = { label: 'Node 服务', sdkId: sdk.sdkId }
+    const create = () => post('/editor/save', { mode: 'create', configuration })
+    assert.equal((await create()).parameter, 'sdkValues.entry')
+    configuration.sdkValues = { entry: 'my app.js', interpreterArgs: ['--no-warnings'], programArgs: ['a b', '', '&'] }
+    const result = await create()
+    assert.ok(result.ok, JSON.stringify(result))
+    const reopened = (await call(base, '/editor')).body.configs[0]
+    assert.equal(reopened.sdkProfileId, 'node')
+    assert.equal(reopened.sdkId, sdk.sdkId)
+    assert.deepEqual(reopened.sdkValues, configuration.sdkValues)
+    const task = JSON.parse(await tasksBytesOf(workspaces[0].path)).tasks[0]
+    assert.equal(task.command, 'node')
+    assert.deepEqual(task.args, ['--no-warnings', 'my app.js', 'a b', '', '&'])
+    assert.equal('sdkId' in task || 'sdkProfileId' in task || 'sdkValues' in task, false)
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')).sdkProfiles, undefined)
+  })
+})
+
 test('动态类型：编辑器保存和重开保留字段，任务投影只包含解析后的命令和参数', async () => {
   await withRoutes(async ({ base, workspaces }) => {
     const profile = { schemaVersion: 1, id: 'tool', name: '项目工具', run: { executable: 'tool', args: [{ field: 'entry' }, { spread: 'args' }] },
@@ -172,17 +220,30 @@ test('动态类型：编辑器保存和重开保留字段，任务投影只包�
 })
 
 test('SDK 类型目录：跨工作区可见，非法更新不覆盖，编辑器重开仍能使用', async () => {
-  await withRoutes(async ({ base }) => {
+  await withRoutes(async ({ base, dataDir }) => {
     const profile = { schemaVersion: 1, id: 'tool-1', name: '项目工具', run: { executable: 'tool', args: [{ field: 'entry' }] },
       fields: [{ id: 'entry', name: '入口', type: 'path', requiredFor: ['run'] }] }
     const send = async (path, method, body, session) => (await call(base, path, { method, body, session })).body
-    assert.deepEqual(await send('/sdk-profiles'), { ok: true, sdkProfiles: [] })
-    assert.deepEqual(await send('/sdk-profiles', 'POST', { profile }), { ok: true, sdkProfiles: [profile] })
+    const defaults = (await send('/sdk-profiles')).sdkProfiles
+    assert.ok(defaults.length >= 25 && defaults.every(item => item.builtin))
+    const node = defaults.find(item => item.id === 'node')
+    assert.ok(node)
+    assert.equal((await send('/sdk-profiles', 'POST', { profile: { ...profile, id: node.id } })).ok, false)
+    assert.equal((await send('/sdk-profiles?profileId=node', 'DELETE')).ok, false)
+    assert.deepEqual(await send('/sdk-profiles', 'POST', { profile }), { ok: true, sdkProfiles: [profile, ...defaults] })
     assert.equal((await send('/sdk-profiles', 'POST', { profile: { ...profile, run: null } })).ok, false)
-    assert.deepEqual((await send('/editor', 'GET', null, 's-b')).sdkProfiles, [profile])
+    assert.deepEqual((await send('/editor', 'GET', null, 's-b')).sdkProfiles, [profile, ...defaults])
     assert.equal((await send('/sdk-profiles', 'DELETE')).ok, false)
-    assert.deepEqual(await send('/sdk-profiles?profileId=tool-1', 'DELETE'), { ok: true, sdkProfiles: [] })
-    assert.deepEqual((await send('/editor')).sdkProfiles, [])
+    assert.deepEqual(await send('/sdk-profiles?profileId=tool-1', 'DELETE'), { ok: true, sdkProfiles: defaults })
+    assert.deepEqual((await send('/editor')).sdkProfiles, defaults)
+    const file = join(dataDir, 'settings.json')
+    const settings = JSON.parse(await readFile(file, 'utf8'))
+    const historical = { ...profile, id: 'node', name: '项目 Node' }
+    await writeFile(file, JSON.stringify({ ...settings, sdkProfiles: [historical] }))
+    const reopened = (await send('/editor')).sdkProfiles
+    assert.equal(reopened.length, defaults.length)
+    assert.deepEqual(reopened.filter(item => item.id === 'node'), [historical])
+    assert.deepEqual((await send('/sdk-profiles?profileId=node', 'DELETE')).sdkProfiles, defaults)
   })
 })
 
@@ -497,6 +558,52 @@ test('PATCH /configs/group 与 /configs/order:移动分组与批量改次序各�
     const bad = await call(base, '/configs/order', { method: 'POST', body: { orders: [{ configId: 'web', order: 1.5 }] } })
     assert.equal(bad.body.ok, false)
     assert.equal(bad.body.code, 'config/invalid')
+  })
+})
+
+test('ACC-LIST-03/25/26 跨组改序一次提交，空出的组留在原处，拖空组只改它的键', async () => {
+  await withRoutes(async ({ base, workspaces }) => {
+    const ws = workspaces[0].path
+    await seedGroup(ws, { groupName: '源', configId: 'web', committed: true })
+    const ledger = await supplementOf(ws)
+    const tasks = JSON.parse(await tasksBytesOf(ws))
+    ledger.groups.push({ name: '目标', collapsed: true, lastOrder: 3000, createdSeq: 2 })
+    for (const [configId, order] of [['one', 3000], ['two', 5000]]) {
+      const taskLabel = `${configId}-任务`
+      ledger.configs.push({ ...ledger.configs[0], configId, label: configId, group: '目标', order, task: { ...ledger.configs[0].task, taskLabel } })
+      tasks.tasks.push({ ...tasks.tasks[0], label: taskLabel })
+    }
+    await writeFile(join(ws, '.vscode', 'tasks.json'), JSON.stringify(tasks))
+    const file = join(ws, '.vscode', 'dsh-tasks.json')
+    await writeFile(file, JSON.stringify(ledger))
+    const originalTasks = await tasksBytesOf(ws)
+    const order = async body => (await call(base, '/configs/order', { method: 'POST', body })).body
+    const move = { expectedRevision: 1, orders: [{ configId: 'web', group: '目标', order: 4000 }] }
+    const moved = await order(move)
+    assert.equal(moved.ok, true, JSON.stringify(moved))
+    assert.equal(moved.revision, 2)
+    const after = await supplementOf(ws)
+    assert.deepEqual(after.configs.map(c => [c.configId, c.group, c.order]), [['web', '目标', 4000], ['one', '目标', 3000], ['two', '目标', 5000]])
+    assert.deepEqual(after.groups, [{ ...ledger.groups[0], lastOrder: 1000 }, ledger.groups[1]])
+    const bytes = await readFile(file, 'utf8')
+    const stale = await order({ ...move, orders: [{ configId: 'web', group: null, order: 6000 }] })
+    assert.equal(stale.code, 'config/conflict')
+    for (const bad of [
+      { orders: [{ configId: 'web', group: '已删除', order: 6000 }] },
+      { orders: [{ configId: 'web', group: null, order: 6000 }, { configId: 'missing', order: 7000 }] },
+      { orders: [], groupOrders: [{ name: '目标', lastOrder: 9000 }] },
+      { orders: [], groupOrders: [{ name: '源', lastOrder: 0.5 }] },
+    ]) {
+      const rejected = await order({ expectedRevision: 2, ...bad })
+      assert.equal(rejected.ok, false, JSON.stringify(bad))
+      assert.equal(await readFile(file, 'utf8'), bytes, '整批拒绝不写部分变更，冲突也不增修订')
+    }
+    const movedEmpty = await order({ expectedRevision: 2, orders: [], groupOrders: [{ name: '源', lastOrder: 7000 }] })
+    assert.equal(movedEmpty.revision, 3)
+    const end = await supplementOf(ws)
+    assert.deepEqual(end.groups, [{ ...ledger.groups[0], lastOrder: 7000 }, ledger.groups[1]])
+    assert.deepEqual(end.configs, after.configs)
+    assert.equal(await tasksBytesOf(ws), originalTasks)
   })
 })
 

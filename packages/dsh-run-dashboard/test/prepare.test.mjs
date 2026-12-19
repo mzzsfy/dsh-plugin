@@ -26,8 +26,8 @@ const pidAlive = (pid) => {
 }
 
 // 构建超时:孙进程的存活标记要排在这之后,才分得清「活过终止」与「写完才被杀」
-const BUILD_TIMEOUT_MS = 1000
-const GRANDCHILD_MARK_DELAY_MS = 3000
+const BUILD_TIMEOUT_MS = 5_000
+const GRANDCHILD_MARK_DELAY_MS = BUILD_TIMEOUT_MS + 2_000
 
 const safeRm = async (dir) => {
   try {
@@ -390,7 +390,7 @@ test('超时:build 的孙进程在终态后不再存活(整树范围)', async ()
     assert.equal(pidAlive(grandchildPid), false, `孙进程 ${grandchildPid} 在终态之后仍然存活`)
 
     // 再等过它写存活标记的时刻:整棵树被终止时这个文件不会出现
-    await delay(4000)
+    await delay(GRANDCHILD_MARK_DELAY_MS + 1_000)
     let alive = false
     try {
       await readFile(aliveFile)

@@ -13,8 +13,10 @@ import { diffSnapshot, generateCopyName, ledgerSemantics, normalizeName, planOve
 import { rebuildTasksFile, rewriteTasks } from './config-projection.mjs'
 import { DSH_TASK_TYPE, configsFingerprintOf, digestOfConfig, flatConfigOf, sdkIdOf, taskCopyOf, taskOfConfig } from './config-task.mjs'
 import { validateHooks } from '../model/run-hooks.js'
-import { resolveSdkCommand } from '../model/sdk-profile.js'
-import { resolveConfigTarget } from './targets.mjs'
+import { resolveSdkCommand, sdkCatalog } from '../model/sdk-profile.js'
+import { resolveConfigTarget, resolveTarget } from './targets.mjs'
+import { sdkToolsAvailable } from './sdk-runtime.mjs'
+import { serverIdOf } from './docker-servers.mjs'
 import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
 import { defaultOrderFor } from './order.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
@@ -143,7 +145,7 @@ export function viewOf(config, notice = null) {
  *   orphanIds()       现存未清理记录的 configId 集合
  *   reconcileFor      对账函数(账本与投影 → 对账后的账本 + 提示)
  */
-export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, reconcileFor = reconcile, store = null }) {  // 进程内按工作区一把写入锁:面板、编辑器、Agent 对同一工作区的写入串行。
+export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, reconcileFor = reconcile, store = null, projectMappings }) {  // 进程内按工作区一把写入锁:面板、编辑器、Agent 对同一工作区的写入串行。
   // 注入 store 时用 store 的那一把(第 8 节 L698 只有一把锁、一个 txn epoch);
   // 没注入时退回本模块自己的,仅为不接 store 的单元测试保留
   const locks = new Map()
@@ -259,8 +261,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   }
 
   async function loadSettings() {
-    if (typeof settings !== 'function') return { ok: true, settings: { targets: [], sdks: [] } }
-    return settings()
+    const result = typeof settings === 'function' ? await settings() : { ok: true, settings: { targets: [], sdks: [] } }
+    if (!result.ok) return result
+    return { ...result, settings: { ...result.settings, sdkProfiles: sdkCatalog(result.settings.sdkProfiles) } }
   }
 
   // ---------- 读取 ----------
@@ -331,6 +334,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     // 保存/运行两侧同一套契约:resolveConfigTarget(含配置级实例绑定 sdkId 的解析)
     const resolved = resolveConfigTarget(settingsLoaded.settings ?? { targets: [], sdks: [] }, { ...config, targetId: config.targetId ?? null })
     if (resolved.ok === false) return { runnable: false, reason: resolved.reason }
+    if (!sdkToolsAvailable(settingsLoaded.settings, config, resolved)) return { runnable: false, reason: 'sdk-unavailable' }
     // r24 L130:DSH 任务里出现 DSH 字段(dependsOn)视为重复声明,配置不可运行
     if (fieldConflict === true) return { runnable: false, reason: 'task-field-conflict' }
     return { runnable: true, reason: null }
@@ -408,10 +412,12 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       ...(settingsLoaded.settings?.sdkProfiles ? { sdkProfiles: settingsLoaded.settings.sdkProfiles } : {}),
       targets: settingsLoaded.ok === false
         ? []
-        : (settingsLoaded.settings.targets ?? []).map((target) => ({
-            targetId: target.targetId ?? target.id ?? null,
-            name: target.name ?? target.targetId ?? target.id ?? null,
-            type: target.type ?? null,
+        : await Promise.all((settingsLoaded.settings.targets ?? []).map(async ({ targetId, id, name, type, distro, image, sshHost, serverId, cwd }) => {
+            const server = serverId && settingsLoaded.settings.dockerServers?.find(item => serverIdOf(item) === serverId)
+            const mapping = server && await projectMappings?.read(ws, resolveTarget(settingsLoaded.settings, targetId).target)
+            return { targetId: targetId ?? id, name, type, distro, image, sshHost, ...(sshHost && cwd ? { cwd } : {}),
+              ...(mapping ? { projectMapping: mapping.invalid ? { invalid: true } : { paths: mapping.paths } } : {}),
+              endpoint: server?.username ? `${server.username}@${sshHost}:${server.port}` : undefined }
           })),
       sdks: settingsLoaded.ok === false
         ? []
@@ -824,43 +830,31 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         if (settingsLoaded.ok === false) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'settings', reason: settingsLoaded.reason }
         // 省略更新沿用旧绑定:实例此刻指不到条目时保留坏引用可修,把可用性交给 runnableOf;
         // 只有本次显式触碰 sdkId 才要求实例命中,不回退也不静默解除
-        const instanceExists = (settingsLoaded.settings?.sdks ?? []).some((item) => sdkIdOf(item) === boundSdkId)
-        if (instanceExists === true) {
-          const instance = (settingsLoaded.settings?.sdks ?? []).find((item) => sdkIdOf(item) === boundSdkId)
-          const profile = (settingsLoaded.settings.sdkProfiles ?? []).find((item) => item.id === instance.type)
-          if (profile !== undefined) {
-            const values = isPlainObject(draft.sdkValues) ? draft.sdkValues : {}
-            const resolved = resolveSdkCommand(profile, 'run', values)
-            if (!resolved.ok) return { ok: false, code: ERR.CONFIG_INVALID, parameter: `sdkValues.${resolved.field}`, reason: resolved.reason }
-            draft = { ...draft, command: resolved.command, args: resolved.args, sdkProfileId: profile.id, sdkValues: values }
-          }
+        const instance = settingsLoaded.settings.sdks?.find(item => sdkIdOf(item) === boundSdkId)
+        if (instance) {
+          const profile = settingsLoaded.settings.sdkProfiles?.find(item => item.id === instance.type)
+          if (profile) draft = { ...draft, sdkProfileId: profile.id, sdkValues: isPlainObject(draft.sdkValues) ? draft.sdkValues : {} }
         } else if (touched === true) {
           return { ok: false, code: ERR.CONFIG_INVALID, reason: 'sdk-unavailable', parameter: 'sdkId' }
         }
       }
       if (draft?.sdkProfileId != null) {
         if (!settingsLoaded.ok) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'settings', reason: settingsLoaded.reason }
-        const templateOf = () => settingsLoaded.settings.sdkProfiles?.find(item => item.id === draft.sdkProfileId)
-        if (boundSdkId !== null) {
-          const instance = (settingsLoaded.settings?.sdks ?? []).find((item) => sdkIdOf(item) === boundSdkId)
-          if (instance === undefined) {
-            // 省略更新沿用旧绑定:坏引用保留可修,不重复派生;显式触碰 sdkId 才拒绝,不静默择一
-            if (touched === true) return { ok: false, code: ERR.CONFIG_INVALID, reason: 'sdk-unavailable', parameter: 'sdkId' }
-          } else if (instance.type !== draft.sdkProfileId) {
-            // 显式矛盾:实例 type 与显式 sdkProfileId 不是同一模板即拒
-            return { ok: false, code: ERR.CONFIG_INVALID, reason: 'sdk-instance-profile-conflict', parameter: 'sdkId' }
-          } else {
-            const profile = templateOf()
-            if (!profile) return { ok: false, code: ERR.CONFIG_INVALID, parameter: 'sdkProfileId', reason: 'sdk-profile-not-found' }
-            const resolved = resolveSdkCommand(profile, 'run', draft.sdkValues ?? {})
-            if (!resolved.ok) return { ok: false, code: ERR.CONFIG_INVALID, parameter: `sdkValues.${resolved.field}`, reason: resolved.reason }
-            draft = { ...draft, command: resolved.command, args: resolved.args }
-          }
+        const instance = boundSdkId && settingsLoaded.settings.sdks?.find(item => sdkIdOf(item) === boundSdkId)
+        if (boundSdkId && !instance) {
+          // 省略更新沿用旧绑定:坏引用保留可修，显式触碰 sdkId 才拒绝。
+          if (touched) return { ok: false, code: ERR.CONFIG_INVALID, reason: 'sdk-unavailable', parameter: 'sdkId' }
+        } else if (instance && instance.type !== draft.sdkProfileId) {
+          return { ok: false, code: ERR.CONFIG_INVALID, reason: 'sdk-instance-profile-conflict', parameter: 'sdkId' }
         } else {
-          const profile = templateOf()
+          const profile = settingsLoaded.settings.sdkProfiles?.find(item => item.id === draft.sdkProfileId)
           if (!profile) return { ok: false, code: ERR.CONFIG_INVALID, parameter: 'sdkProfileId', reason: 'sdk-profile-not-found' }
           const resolved = resolveSdkCommand(profile, 'run', draft.sdkValues ?? {})
           if (!resolved.ok) return { ok: false, code: ERR.CONFIG_INVALID, parameter: `sdkValues.${resolved.field}`, reason: resolved.reason }
+          if (!draft.build && Array.isArray(draft.hooks) && draft.hooks.some(item => item?.kind === 'build')) {
+            const build = resolveSdkCommand(profile, 'build', draft.sdkValues ?? {})
+            if (!build.ok) return { ok: false, code: ERR.CONFIG_INVALID, parameter: build.field === 'build' ? 'hooks' : `sdkValues.${build.field}`, reason: build.reason }
+          }
           draft = { ...draft, command: resolved.command, args: resolved.args }
         }
       }

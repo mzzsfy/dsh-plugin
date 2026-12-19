@@ -12,6 +12,7 @@
 
 import { createQueue } from './queue.mjs'
 import { createProcessManager, timingsFor } from './process.mjs'
+import { rangeCleared } from './process-output.mjs'
 import { createRunStore } from './run-store.mjs'
 import { runsPathOf } from './runs-store.mjs'
 import { createSleepDetector, monotonicNow, raceMonotonic, wallNow } from './clock.mjs'
@@ -20,14 +21,24 @@ import { isActiveOrUnconfirmed, isConfirmedTerminal, isPreparing, isUnconfirmed,
 import { createHash, randomUUID } from 'node:crypto'
 import { DEFAULT_FOLLOW_LINES, DEFAULT_LIMIT_LINES, DEFAULT_PAGE_LINES, MAX_LIMIT_LINES, readAfterByte, readBeforeLinePage, readTailPage } from './log-reader.mjs'
 import { emptyLedger, retiredIdsOf, writeSupplement, SUPPLEMENT_VERSION, validateConfigId, validateGroupName } from './ledger.mjs'
-import { resolveProfileRun } from '../model/sdk-profile.js'
+import { resolveProfileRun, sdkCatalog, sdkProfileOf } from '../model/sdk-profile.js'
+import { normalizeDockerServer, dockerServerInvalidField, serverIdOf } from './docker-servers.mjs'
+import { probeDockerServer, spawnSshCommand, sshControl } from './ssh.mjs'
+import { sshHostProbe } from './ssh-host.mjs'
+import { executionPaths } from './remote-project.mjs'
+import { createProjectMappings } from './project-mapping.mjs'
+import { projectSnapshot } from './project-snapshot.mjs'
+import { deliverProject } from './project-delivery.mjs'
 import { planHooks } from '../model/run-hooks.js'
 import { mergeEnv, posixQuote, validEnvironmentBin } from './targets.mjs'
+import { probeSdk, sdkProgramOf } from './sdk-runtime.mjs'
+import { sdkInvocation } from './sdk-launcher.mjs'
 import { normalizeConfig } from './ledger.mjs'
 import { rewriteTasks } from './config-projection.mjs'
 import { taskLabelOf, taskOfConfig } from './config-task.mjs'
 import { legacyPathOf } from './migration.mjs'
 import { snapshotOf } from './workspace.mjs'
+import { applyOrderBatch, buildUnits, unitsAreSpaced } from './order.mjs'
 import { LIST_OMIT_FIELDS, recordForSummary, recordSummary } from './record.mjs'
 import { TASKS_FILE, VSCODE_DIR, detectFormat, parseTasksText } from './jsonc.mjs'
 import { appendTask, generateTasksFile, removeTaskByLabel, taskTextOf } from './tasks-writer.mjs'
@@ -159,7 +170,6 @@ const WORKSPACE_DIR_HEX = 32
 const CONFIG_ID_MAX = 64
 // 取消重启的提示
 const RESTART_CANCELLED_STOPPED_NOTE = '重启已取消,服务已停止'
-const RESTART_CANCELLED_PREPARING_NOTE = '重启已取消'
 const RESTART_CANCELLED_WRITE_NOTE = '重启已取消,运行记录文件写入失败'
 const START_WRITE_FAILED_NOTE = '启动已取消,运行记录文件写入失败'
 const WRITE_FAILED_DETAIL = '运行记录文件写入失败'
@@ -196,6 +206,9 @@ export function logPathIn(dataDir, workspace, configId, { container = false, hos
 export function createService({ dataDir, spawnProcess, resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
   const events = new EventEmitter()
   const queue = createQueue()
+  const admittedDestinations = new Map()
+  const projectMappings = createProjectMappings(dataDir)
+  const pendingDrops = new Set()
   // 单实例日志内存上限:装配方给函数时每次求值(设置页保存后下一次请求就生效),给数字时固定
   const capacityOf = typeof windowBytes === 'function' ? () => windowBytes() : () => windowBytes
 
@@ -258,7 +271,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   })
 
   // 每次启动事务的承载实例标识:每次启动唯一生成,不复用。
-  // 一次事务的 build / beforeRun / 主命令共用它,所以它们在同一个承载里执行
+  // 按启动时的目标控制本次任务，不随配置编辑切换服务器。
   const instances = new Map()
   const instanceOf = (runId) => instances.get(runId)?.instance ?? null
 
@@ -394,11 +407,41 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 全局设置:目标与 SDK 条目。写入由它自己的锁串行。
   const settingsStore = providedSettings ?? createSettingsStore({ dataDir })
+  const launch = spec => spec.kind === 'ssh'
+    ? spawnSshCommand(spec.server, spec.command, settingsStore.passwordOf)
+    : spawnProcess(spec)
 
   // 每个 runId 的动作代数:晚到的异步结果先比代数,记录已经不在发起时的状态就静默丢弃
   const generations = new Map()
   const generationOf = (runId) => generations.get(runId) ?? 0
-  const bumpGeneration = (runId) => generations.set(runId, generationOf(runId) + 1)
+  // 排队中的新副本与仍在服务的旧副本有不同的所有者，只有相应一方确认结束才释放。
+  function releaseProject(delivery, runId) {
+    if (!delivery) return
+    const seq = store.byRunId(runId)?.runSeq
+    const generation = generationOf(runId)
+    const job = delivery.drop().then(async removed => {
+      if (removed) return
+      const text = '未能清理远程项目副本，请检查主机连接和临时目录。'
+      logger?.warn?.(`[run-dashboard] ${text}`)
+      if (seq !== undefined && generationOf(runId) === generation && store.byRunId(runId)?.runSeq === seq) {
+        noteHistory(runId, text)
+        await commit(runId)
+      }
+    }).catch(() => logger?.warn?.('[run-dashboard] 无法记录项目清理结果')).finally(() => pendingDrops.delete(job))
+    pendingDrops.add(job)
+  }
+  function discardAdmission(runId) {
+    releaseProject(admittedDestinations.get(runId)?.delivery, runId)
+    admittedDestinations.delete(runId)
+  }
+  function releaseInstance(runId) {
+    releaseProject(instances.get(runId)?.delivery, runId)
+    instances.delete(runId)
+  }
+  const bumpGeneration = runId => {
+    discardAdmission(runId)
+    generations.set(runId, generationOf(runId) + 1)
+  }
 
   // 用户点名停过的记录:forceStop 不经 stopGracefully,handle.stopRequested 不会被它置真,
   // 记录还停在 running 时进程被强停就等于用户点了停止。exit 事件到来的归属表要看这个标记
@@ -407,14 +450,22 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   const clearUserStopRequested = (runId) => userStopRequested.delete(runId)
 
   let shuttingDown = false
+  const probeLifetime = new AbortController()
   const injectedTimings = timings
   const stopTimingsOf = (type) => injectedTimings === undefined ? timingsFor(type) : (injectedTimings(type)?.[type] ?? injectedTimings(type))
+  const stopBudget = runId => stopTimingsOf(instances.get(runId)?.target.type ?? 'local').forceMs
+  const hostAbsent = error => error.code === 3 && String(error.stderr).trim() === 'dsh-rd: absent'
+  async function sendRemoteStop(target, instance, force = true) {
+    const command = stopCarrierArgv({ target, instance, force }).at(-1)
+    try { await sshControl(target.server, command, settingsStore.passwordOf) }
+    catch (error) { if (target.type !== 'ssh' || !hostAbsent(error)) throw error }
+  }
   const processes = createProcessManager({
     hasInstance: runId => instances.has(runId),
     spawnProcess: spec => {
       // 打开 writer 与解析命令都可能跨过卸载，最后一次检查要紧贴 spawn。
       if (shuttingDown) throw new Error('服务正在卸载')
-      return spawnProcess(spec)
+      return launch(spec)
     },
     resolveExecutable,
     timings: stopTimingsOf,
@@ -425,9 +476,12 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const argv = carrierInspectArgv({ target, instance })
       if (argv === null) return 'clean'
       try {
-        await inspectCarrier(argv[0], argv.slice(1), { timeout: PROBE_BATCH_BOUND_MS, windowsHide: true })
-        return 'dirty'
+        if (target.server?.auth === 'password') await sshControl(target.server, argv[0], settingsStore.passwordOf)
+        else await inspectCarrier(argv[0], argv.slice(1), { timeout: PROBE_BATCH_BOUND_MS, windowsHide: true })
+        // 主机端点有响应说明应用仍活着，不是允许重开的容器清理态。
+        return target.type === 'ssh' ? 'live' : 'dirty'
       } catch (error) {
+        if (target.type === 'ssh') return hostAbsent(error) ? 'clean' : 'unknown'
         // 只有引擎明确指出本实例不存在才是清理成功，连接失败不是退出回执。
         const missing = /^(?:Error(?: response from daemon)?: )?No such (?:object|container): (\S+)$/i.exec(String(error?.stderr ?? '').trim())
         return error?.code === 1 && !error.killed && missing?.[1] === containerNameOf(instance) ? 'clean' : 'unknown'
@@ -546,12 +600,23 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return
     }
     const generation = generationOf(runId)
-    const record = store.byRunId(runId)
+    let record = store.byRunId(runId)
     if (record === null) return
+    // SSH 断线时没有远端退出事实；重启也必须等旧容器确实消失。
+    if (handle?.target?.server && (code === null || code === 255 || record.restartTransaction === 'stopping')) {
+      const carrier = await processes.carrierState(handle)
+      record = store.byRunId(runId)
+      if (generationOf(runId) !== generation || !record) return
+      if (carrier !== 'clean') {
+        await unconfirmedLiveNow(runId, record.restartTransaction === 'stopping', CONNECTION_UNCONFIRMED)
+        return
+      }
+    }
     // 重启的停止段:旧实例退出是为了拉起新实例,不落终态。
     // 旧实例确认退出后进入重启的准备段:全程 restarting,restartTransaction=preparing,
     // 排进 FIFO 等名额(L338:排进 FIFO 时还不占名额,轮到它时才占)
     if (record.state === 'stopping' && record.restartTransaction === 'stopping') {
+      releaseInstance(runId)
       const position = queue.enqueue(runId)
       store.update(runId, { state: 'restarting', restartTransaction: 'preparing', queued: true, queuePosition: position })
       refreshPositions()
@@ -606,8 +671,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     if (next !== null) noteInterrupted(next.runId, record.interruptedFrom)
     signalFailures.delete(runId)
     clearUserStopRequested(runId)
-    instances.delete(runId)
     bumpGeneration(runId)
+    releaseInstance(runId)
     await commit(runId)
     events.emit('terminal', next)
     // 名额释放后立刻尝试推进队列
@@ -672,7 +737,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (shuttingDown) return
       const runId = queue.acquire()
       if (runId === null) return
-      const outcome = await runTransaction(runId)
+      const admission = admittedDestinations.get(runId)
+      admittedDestinations.delete(runId)
+      let outcome
+      try { outcome = await runTransaction(runId, admission) }
+      finally { releaseProject(admission?.delivery, runId) }
       // 名额在事务里已经释放;队列还有人就接着推进下一个
       if (outcome === 'done' && queue.isIdle() && queue.isEmpty() === false) continue
       if (queue.isIdle() === false) return
@@ -685,7 +754,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
    * 返回 'done' 表示名额已释放、可以继续推进下一个。
    * 拉起之前的每一步落盘都是闸门:写不进就删记录、发 cancelled 终结帧、不拉起。
    */
-  async function runTransaction(runId) {
+  async function runTransaction(runId, admission) {
     const generation = generationOf(runId)
     const canStart = () => !shuttingDown && generationOf(runId) === generation && store.byRunId(runId) !== null
     const record = store.byRunId(runId)
@@ -709,7 +778,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       await commit(runId)
       return 'done'
     }
-    const check = await checkRunnable(loaded.configs.find((item) => item.configId === record.configId) ?? null, loaded.configs)
+    const check = await checkRunnable(loaded.configs.find((item) => item.configId === record.configId) ?? null, loaded.configs, admission, record.workspace)
     const config = check.config
     if (!canStart()) {
       queue.release()
@@ -779,38 +848,47 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     changed(runId)
 
     // 配置里的占位符在拉起前展开
+    const paths = executionPaths(check.target, record.workspace, config.options?.cwd)
     const expanded = expandVarsDeep(
       {
         args: config?.args ?? [],
         command: config?.command ?? '',
-        cwd: config?.options?.cwd ?? record.workspace,
+        cwd: paths.cwd,
         env: config?.options?.env ?? {},
       },
-      { workspace: record.workspace },
+      paths,
     )
     const hostEnv = process.env
     const platform = process.platform === 'win32' ? 'windows' : 'posix'
     // 承载实例标识:一次事务唯一生成一个,build / beforeRun / 主命令共用
-    const instance = instanceOf(runId) ?? newCarrierInstance()
+    const instance = newCarrierInstance()
     // 承载与启动时的目标一同释放，不能用修改后的配置定位旧进程。
-    instances.set(runId, { instance, target: check.target })
+    const binding = { instance, target: check.target }
+    instances.set(runId, binding)
     // 把一条命令行送进目标。Windows 本地目标要先落成临时脚本,所以是异步的。
     const makeInvocation = async (composed, cwdOverride, slot, step) => {
       const target = step ? step.target : check.target
       const cwd = cwdOverride || record.workspace
-      if (step?.fileScript) {
-        // 本机直接传 argv，文件名和参数不经 shell 重解释。
-        if (target.type === 'local') return {
-          kind: 'direct', argv: [step.command, ...step.args], cwd: resolve(record.workspace, cwd),
-          env: mergeEnv({ base: hostEnv, sdk: step.sdk, overrides: step.env, platform }),
+      const structured = step ? step.fileScript || step.sdkCommand : config.sdkProfileId
+      if (structured) {
+        const { command, args, env } = step ?? expanded
+        // SDK 模板和文件脚本都是结构化参数，不能把可执行文件字段当成一段 shell 脚本。
+        if (target.type === 'local') {
+          const invocation = sdkInvocation(command, args, {
+            cwd: resolve(record.workspace, cwd),
+            env: mergeEnv({ base: hostEnv, sdk: step ? step.sdk : check.sdk, overrides: env, platform }),
+          })
+          return processes.materializeInvocation(runId, invocation, slot)
         }
-        composed = [step.command, ...step.args].map(posixQuote).join(' ')
+        composed = [command, ...args].map(posixQuote).join(' ')
       }
       const invocation = buildInvocation({
         target,
         sdk: step ? step.sdk : check.sdk,
         composed,
         cwd: target.type === 'local' ? resolve(record.workspace, cwd) : cwd,
+        targetCwd: ['ssh', 'docker-remote'].includes(target.type) ? cwd : undefined,
+        projectId: admission?.delivery?.id,
         envOverrides: step ? step.env : expanded.env,
         platform,
         hostEnv,
@@ -824,6 +902,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const makeStopCarrier = (target, instance) => {
       const argv = stopCarrierArgv({ target, instance })
       if (argv === null) return undefined
+      if (target.server) return force => sendRemoteStop(target, instance, force)
       return async () => {
         try {
           spawnProcess({
@@ -870,11 +949,31 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       // 准备阶段的输出先开一个 writer,主进程拉起时接管同一个
       await processes.openPrepareWriter({ runId, logFile })
       const prepared = await runPrepare({
-        steps: check.steps.map(({ target, sdk, ...step }) => ({ ...expandVarsDeep(step, { workspace: record.workspace }), target, sdk })),
+        steps: check.steps.map(({ target, sdk, ...step }) => {
+          const stepPaths = executionPaths(target, record.workspace, step.cwd)
+          return { ...expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths), target, sdk }
+        }),
         makeInvocation,
-        spawnProcess: spec => {
+        spawnProcess: (spec, { target }) => {
           if (!canStart()) throw new Error('准备已中断')
-          return spawnProcess(spec)
+          const child = launch(spec)
+          if (!target.server) return child
+          // 构建和引用项可能不在主命令的服务器。关 SSH 通道不能证明远端容器已停止。
+          const stop = makeStopCarrier(target, instance)
+          let cleanup
+          return {
+            stdout: child.stdout, stderr: child.stderr, done: child.done,
+            terminate() {
+              cleanup ??= stop().then(() => processes.carrierState({ target, instance })).then(state => state === 'clean', () => false)
+              child.terminate()
+            },
+            async waitForExit(signal) {
+              const [exit, cleared] = await Promise.all([child.done, rangeCleared(child, signal)])
+              if (cleanup) return cleared && cleanup
+              if (exit?.exitCode == null || exit.exitCode === 255) return cleared && await processes.carrierState({ target, instance }) === 'clean'
+              return cleared
+            },
+          }
         },
         onStarted: (step) => prepareChildren.set(runId, step),
         killTree: (child) => {
@@ -892,6 +991,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         },
       })
       prepareChildren.delete(runId)
+      if (admission?.delivery && (prepared.treeAlive || !canStart()) && await processes.carrierState(binding) !== 'clean') {
+        // 无法证明远端准备进程已经结束时，不删除它正在读取的副本。
+        binding.delivery = admission.delivery
+        delete admission.delivery
+      }
       if (!canStart()) {
         await processes.closePrepareWriter(runId)
         queue.release()
@@ -942,17 +1046,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       await processes.closePrepareWriter(runId)
       return 'done'
     }
-    const started = await processes.start({
-      runId,
-      logFile,
-      canStart,
-      invocation: await makeInvocation(compose(expanded.command, expanded.args), expanded.cwd, 'main'),
-      targetType: check.target.type,
-      target: check.target,
-      carrierInstance: isContainerTargetType(check.target.type) ? instance : null,
-      // 容器类目标停止时要销毁承载,不能只杀本地客户端
-      stopCarrier: makeStopCarrier(check.target, instance),
-    })
+    let started
+    try {
+      const invocation = await makeInvocation(compose(expanded.command, expanded.args), expanded.cwd, 'main')
+      started = await processes.start({
+        runId, logFile, canStart, invocation, targetType: check.target.type, target: check.target,
+        carrierInstance: isContainerTargetType(check.target.type) || check.target.type === 'ssh' ? instance : null,
+        stopCarrier: makeStopCarrier(check.target, instance),
+      })
+    } catch (error) {
+      started = { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
+    }
+    if (started.ok && admission?.delivery) {
+      binding.delivery = admission.delivery
+      delete admission.delivery
+    }
     preparing.delete(runId)
     // 准备期间记录可能已被删掉(取消与推进撞在一起):进程已经起来了就成了孤儿,
     // 立刻收掉,不给调用方留一个看不见的进程
@@ -964,6 +1072,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     if (started.ok === false) {
       store.update(runId, { state: 'failed-spawn', failureMark: 'failed-spawn', queued: false, queuePosition: null, failureStage: '拉起', failureDetail: started.detail ?? started.reason })
+      await processes.dropScriptFile(runId)
       await processes.releaseWriter(runId)
       await commit(runId)
       return 'done'
@@ -994,7 +1103,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 清空点之前的核对:配置可运行(目标与 SDK 可用)与 build 形状可信。
   // 三件事(配置还在、配置可信、配置可运行)的另外两件由调用方先判
-  function preparePlan(config, configs, settings) {
+  function preparePlan(config, configs, settings, main) {
+    if (!executionPaths(main.target, '', config.options?.cwd)) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
+    const command = sdkProgramOf(main, sdkProfileOf(settings, config.sdkProfileId)?.run, config.command)
+    if (command === null) return { ok: false, reason: 'sdk-unavailable', detail: config.command }
     const plan = planHooks(config, configs, settings)
     if (!plan.ok) return plan
     const steps = []
@@ -1004,12 +1116,37 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (!bindings.has(owner.configId)) bindings.set(owner.configId, resolveConfigTarget(settings, owner))
       const bound = bindings.get(owner.configId)
       if (!bound.ok) return { ok: false, reason: bound.reason, detail: owner.configId }
-      steps.push({ ...step, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {} })
+      if (!executionPaths(bound.target, '', step.cwd)) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
+      const sdkCommand = !!owner.sdkProfileId && (step.kind === 'reference' || (step.kind === 'build' && !owner.build))
+      if (sdkCommand) {
+        const stage = step.kind === 'reference' ? 'run' : 'build'
+        const program = sdkProgramOf(bound, sdkProfileOf(settings, owner.sdkProfileId)?.[stage], step.command)
+        if (program === null) return { ok: false, reason: 'sdk-unavailable', detail: step.command }
+        step.command = program
+      }
+      steps.push({ ...step, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {} })
     }
-    return { ok: true, steps }
+    return { ok: true, steps, config: { ...config, command } }
   }
 
-  async function checkRunnable(config, configs) {
+  // 只冻结跨机边界，其他配置仍按出队时的磁盘内容执行。不能用同名连接替换身份或调换准备步骤的去向。
+  function remoteDestinations(target, { config, steps }) {
+    const servers = new Map()
+    const entries = []
+    const stages = [{ target, cwd: config.options?.cwd }, ...steps]
+    for (const [index, { target: item, cwd }] of stages.entries()) {
+      if (!['ssh', 'docker-remote'].includes(item.type)) continue
+      const actual = executionPaths(item, '', cwd).cwd
+      const { name, ...identity } = item.server ?? {}
+      entries.push([index, item.type, item.targetId, item.sshHost, item.cwd, actual, item.image, identity])
+      if (!item.server) continue
+      const key = JSON.stringify([item.type, serverIdOf(item.server), item.type === 'ssh' ? actual : null])
+      servers.set(key, { ...item, cwd: actual })
+    }
+    return { destination: entries.length ? JSON.stringify(entries) : null, servers }
+  }
+
+  async function checkRunnable(config, configs, admission, workspace) {
     if (config === null) return { ok: false, reason: 'config-missing' }
     if (typeof config.command !== 'string' || config.command.trim() === '') {
       return { ok: false, reason: 'command-missing' }
@@ -1022,9 +1159,27 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     if (resolved.ok === false) return { ok: false, reason: resolved.reason }
     const run = resolveProfileRun(config, loaded.settings)
     if (!run.ok) return run
-    const plan = preparePlan(run.config, configs, loaded.settings)
+    const plan = preparePlan(run.config, configs, loaded.settings, resolved)
     if (!plan.ok) return plan
-    return { ok: true, config: run.config, target: resolved.target, sdk: resolved.sdk, steps: plan.steps }
+    const { destination } = remoteDestinations(resolved.target, plan)
+    if (destination !== (admission?.destination ?? null)) return { ok: false, reason: '排队期间运行环境已变化，请核对后重新运行' }
+    let target = resolved.target
+    if (destination) {
+      const project = await projectMappings.plan(workspace, target, plan)
+      if (!project.ok || project.mapping?.revision !== admission.revision) return { ok: false, reason: '排队期间文件清单已变化，请核对后重新运行' }
+      if (project.mapping) {
+        if (!admission.delivery) return { ok: false, reason: '远端项目副本尚未就绪' }
+        if (target.type === 'ssh') {
+          target = { ...target, cwd: admission.delivery.root }
+          for (const step of plan.steps) step.target = target
+        }
+      }
+    }
+    if (admission?.recheck) {
+      const result = await checkConnections(remoteDestinations(target, plan).servers)
+      if (!result.ok) return result
+    }
+    return { ...plan, target, sdk: resolved.sdk }
   }
 
   // 读一个工作区的配置账本:成功给出 { ok:true, configs } 或 { ok:false, reason }
@@ -1070,9 +1225,49 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     const run = resolveProfileRun(config, settingsLoaded.settings)
     if (!run.ok) return { ...run, code: ERR.CONFIG_INVALID, parameter: run.field }
-    const plan = preparePlan(run.config, loaded.configs, settingsLoaded.settings)
+    const plan = preparePlan(run.config, loaded.configs, settingsLoaded.settings, resolvedTarget)
+    if (!plan.ok && plan.reason === 'sdk-unavailable') return { ...plan, code: ERR.TARGET_UNAVAILABLE }
     if (!plan.ok) return { ...plan, code: ERR.CONFIG_INVALID, parameter: plan.field ?? 'hooks' }
-    return { ok: true, config: run.config, target: resolvedTarget.target, sdk: resolvedTarget.sdk }
+    return { ok: true, config: run.config, target: resolvedTarget.target, sdk: resolvedTarget.sdk, plan, ...remoteDestinations(resolvedTarget.target, plan) }
+  }
+
+  async function prepareRemote(workspace, admitted) {
+    const { target, plan, servers } = admitted
+    const project = await projectMappings.plan(workspace, target, plan)
+    if (!project.ok) return project
+    if (!project.mapping) return checkConnections(servers)
+    const { mapping, directories } = project
+    const ready = await checkConnections(new Map([[target.targetId, { ...target, cwd: '/tmp' }]]))
+    if (!ready.ok) return ready
+    let snapshot
+    try { snapshot = await projectSnapshot(workspace, mapping.paths) }
+    catch (error) { return { ok: false, code: ERR.TARGET_UNAVAILABLE, reason: 'project-unavailable', detail: error.message } }
+    // 连接探测、读盘和传输期间，配置可能已被改绑。旧目标的清单仍有效并不代表新配置仍使用它。
+    const current = async () => {
+      if (shuttingDown) return false
+      const fresh = await admitConfig({ workspace, configId: admitted.config.configId })
+      if (!fresh.ok || fresh.destination !== admitted.destination) return false
+      const checked = await projectMappings.plan(workspace, fresh.target, fresh.plan)
+      return !shuttingDown && checked.ok && checked.mapping?.revision === mapping.revision
+    }
+    const changed = { ok: false, code: ERR.TARGET_UNAVAILABLE, reason: 'project-unavailable', detail: '项目交付已取消或清单已更改，请重新运行。' }
+    if (!await current()) return changed
+    const delivery = await deliverProject(target.server, settingsStore.passwordOf, snapshot, directories)
+    if (!delivery.ok) return delivery
+    if (!await current()) {
+      releaseProject(delivery)
+      return changed
+    }
+    return { ok: true, delivery, revision: mapping.revision }
+  }
+
+  async function checkConnections(servers) {
+    for (const target of servers.values()) {
+      const probe = target.type === 'ssh' ? { direct: true, command: sshHostProbe(target.cwd) } : undefined
+      const result = await probeDockerServer(target.server, settingsStore.passwordOf, probe)
+      if (!result.ok) return { ok: false, code: ERR.TARGET_UNAVAILABLE, reason: 'placeholder', detail: result.reason }
+    }
+    return { ok: true }
   }
 
   // 记录状态那一关(准入第 2 条)
@@ -1123,6 +1318,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (exit.state === 'unknown') return { result: 'probe-failed', reason: exit.reason ?? 'probe-timeout' }
       const binding = instances.get(record.runId)
       const carrier = binding ? await processes.carrierState(binding) : 'clean'
+      if (carrier === 'live') return { result: 'running' }
       if (carrier === 'dirty') return { result: 'exited-carrier-dirty', code: exit.code }
       if (carrier !== 'clean') return { result: 'probe-failed', reason: CONNECTION_UNCONFIRMED }
       return { result: 'exited-carrier-clean', code: exit.code }
@@ -1156,7 +1352,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       noteTerminalFailure(runId, next, { exitCode: null })
       signalFailures.delete(runId)
       clearUserStopRequested(runId)
-      instances.delete(runId)
+      releaseInstance(runId)
       changed(runId)
       events.emit('terminal', next)
     }
@@ -1219,8 +1415,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     })
     signalFailures.delete(runId)
     clearUserStopRequested(runId)
-    instances.delete(runId)
     bumpGeneration(runId)
+    releaseInstance(runId)
     noteTerminalFailure(runId, next, { exitCode: Number.isInteger(item.code) ? item.code : null })
     if (next !== null) changed(runId)
     events.emit('terminal', next)
@@ -1366,6 +1562,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // 并且「打开配置编辑器」是首次访问之一,迁移就在这一把锁内完成(r24 L251)
   const editor = createConfigEditor({
     settings: () => settingsStore.read(),
+    projectMappings,
     orphanIds: () => new Set(store.all().map((record) => record.configId)),
     // 使用删除事务实际移除的配置，避免锁外预读与最终提交不一致。
     onDeleted: async (workspace, config) => {
@@ -1509,7 +1706,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const view = snapshotOf({
         workspace,
         supplement: { ledger: { ...snapshot.ledger, configs: nextConfigs }, revision: committed.revision ?? snapshot.revision },
-        tasks: snapshot.tasks,
+        // 用同一版本的投影对账，不能把改名前的任务误认成外部改名。
+        tasks: renamed ? { ...snapshot.tasks, tasks: snapshot.tasks.tasks.map(task => task.label === taskLabelOf(before) ? { ...task, label: next.label } : task) } : snapshot.tasks,
         settings: snapshot.settings,
         notes: [],
       })
@@ -1570,10 +1768,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     })
   }
 
-  // 批量改次序:给一组配置写新 order(拖动排序的落点)。整批放在一次事务里
-  async function reorderConfigs({ workspace, orders, expectedRevision }) {
-    if (!Array.isArray(orders) || orders.some((item) => typeof item?.configId !== 'string' || !Number.isSafeInteger(item?.order))) {
+  // 单次拖动只提交一次账本；分组、成员键和空组键不能分开落盘。
+  async function reorderConfigs({ workspace, orders, groupOrders = [], expectedRevision }) {
+    if (!Array.isArray(orders) || orders.some(item => typeof item?.configId !== 'string' || !Number.isSafeInteger(item.order)
+      || (item.group !== undefined && item.group !== null && typeof item.group !== 'string'))
+      || new Set(orders.map(item => item.configId)).size !== orders.length) {
       return { ok: false, code: ERR.CONFIG_INVALID, reason: 'invalid-orders', parameter: 'orders' }
+    }
+    if (!Array.isArray(groupOrders) || groupOrders.some(item => typeof item?.name !== 'string' || !Number.isSafeInteger(item.lastOrder))
+      || new Set(groupOrders.map(item => item.name)).size !== groupOrders.length || orders.length + groupOrders.length === 0) {
+      return { ok: false, code: ERR.CONFIG_INVALID, reason: 'invalid-group-orders', parameter: 'groupOrders' }
     }
     if (workspaceStore === null) return { ok: false, code: ERR.INTERNAL, reason: 'workspace-store-missing' }
     return await workspaceStore.transact(workspace, async ({ snapshot, commit }) => {
@@ -1581,14 +1785,25 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         if (snapshot.corrupted !== true) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: snapshot.reason ?? 'directory-unreadable' }
         return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: snapshot.reason ?? 'shape-invalid', detail: snapshot.detail ?? null }
       }
-      if (expectedRevision !== undefined && expectedRevision !== null && snapshot.revision !== expectedRevision) {
+      if (expectedRevision !== undefined && snapshot.revision !== expectedRevision) {
         return { ok: false, code: ERR.CONFIG_CONFLICT, revision: snapshot.revision }
       }
-      const wanted = new Map(orders.map((item) => [item.configId, item.order]))
-      const missing = [...wanted.keys()].find((id) => !(snapshot.ledger?.configs ?? []).some((item) => item.configId === id))
-      if (missing !== undefined) return { ok: false, code: ERR.CONFIG_NOT_FOUND, parameter: 'orders' }
-      const nextConfigs = (snapshot.ledger?.configs ?? []).map((item) => wanted.has(item.configId) ? { ...item, order: wanted.get(item.configId) } : item)
-      const committed = await commit({ ledger: { ...snapshot.ledger, configs: nextConfigs } })
+      const ids = new Set(snapshot.ledger.configs.map(item => item.configId))
+      const names = new Set(snapshot.ledger.groups.map(item => item.name))
+      if (orders.some(item => !ids.has(item.configId))) return { ok: false, code: ERR.CONFIG_NOT_FOUND, parameter: 'orders' }
+      if (orders.some(item => item.group != null && !names.has(item.group))) {
+        return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'group-not-found', parameter: 'group' }
+      }
+      const next = applyOrderBatch(snapshot.ledger, { orders, groupOrders })
+      const units = buildUnits(next)
+      const empty = new Set(units.filter(unit => unit.kind === 'group' && unit.members.length === 0).map(unit => unit.name))
+      if (groupOrders.some(item => !empty.has(item.name))) {
+        return { ok: false, code: ERR.CONFIG_INVALID, reason: 'invalid-group-orders', parameter: 'groupOrders' }
+      }
+      if (!unitsAreSpaced(units.filter(unit => unit.key !== null))) {
+        return { ok: false, code: ERR.CONFIG_INVALID, reason: 'order-invalid', parameter: 'orders' }
+      }
+      const committed = await commit({ ledger: { ...snapshot.ledger, ...next } })
       if (committed.ok === false) return committed
       return { ok: true, revision: committed.revision ?? snapshot.revision }
     })
@@ -1659,8 +1874,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       noteInterrupted(runId, record.interruptedFrom)
       signalFailures.delete(runId)
       clearUserStopRequested(runId)
-      instances.delete(runId)
       bumpGeneration(runId)
+      releaseInstance(runId)
       await commit(runId)
       events.emit('terminal', next)
     }
@@ -1748,6 +1963,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const record = store.byRunId(runId)
     if (record === null) return false
     if (record.state === 'stopping' && record.restartTransaction === 'stopping') {
+      discardAdmission(runId)
       store.update(runId, { restartTransaction: null })
       await store.persist()
       changed(runId)
@@ -1797,15 +2013,41 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
     // ---- 配置编辑器(第 3 节,面板内部的调用) ----
     listDockerServers: () => settingsStore.listDockerServers(),
+    async testDockerServer(draft, direct = false) {
+      const server = normalizeDockerServer(draft, { testing: true })
+      if (!server) return { ok: false, reason: 'invalid', field: dockerServerInvalidField(draft, { testing: true }) }
+      if (server.auth === 'password' && server.hostFingerprint && !draft.password) {
+        const loaded = await settingsStore.read()
+        const match = loaded.settings?.dockerServers?.find(row => serverIdOf(row) === serverIdOf(server))
+        if (!match || match.hostFingerprint !== server.hostFingerprint) return { ok: false, reason: 'invalid-password' }
+      }
+      return probeDockerServer(server, item => draft.password ?? settingsStore.passwordOf(item), { direct })
+    },
     saveDockerServer: server => settingsStore.saveDockerServer(server),
     removeDockerServer: serverId => settingsStore.removeDockerServer(serverId),
+    async testSdk({ sdkId } = {}) {
+      const result = await settingsStore.read()
+      if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
+      return probeSdk({ settings: result.settings, sdkId, launch, processes, passwordOf: settingsStore.passwordOf, signal: probeLifetime.signal })
+    },
     async listSdkProfiles() {
       const result = await settingsStore.read()
-      return result.ok ? { ok: true, sdkProfiles: result.settings.sdkProfiles ?? [] } : { ...result, field: 'settings' }
+      return result.ok ? { ok: true, sdkProfiles: sdkCatalog(result.settings.sdkProfiles) } : { ...result, field: 'settings' }
     },
-    saveSdkProfile: profile => settingsStore.upsertSdkProfile(profile),
-    removeSdkProfile: profileId => settingsStore.removeSdkProfile(profileId),
+    async saveSdkProfile(profile) {
+      const result = await settingsStore.upsertSdkProfile(profile)
+      return result.ok ? { ok: true, sdkProfiles: sdkCatalog(result.sdkProfiles) } : result
+    },
+    async removeSdkProfile(profileId) {
+      const result = await settingsStore.removeSdkProfile(profileId)
+      return result.ok ? { ok: true, sdkProfiles: sdkCatalog(result.sdkProfiles) } : result
+    },
     openConfigEditor: (args = {}) => editor.openEditor({ workspace: args.workspace ?? null }),
+    async projectMapping(args) {
+      const loaded = await settingsStore.read()
+      if (!loaded.ok) return { ok: false, code: ERR.STORE_CORRUPTED, detail: '请先修复运行环境设置。' }
+      return projectMappings.edit(loaded.settings, args)
+    },
     recheckConfigEditor: (args = {}) => editor.recheck({ workspace: args.workspace ?? null, base: args.base }),
 
     // 浏览器侧改分组的折叠态:只动账本里目标组的 collapsed,任务文件原字节不动。
@@ -1872,8 +2114,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         try {
           const config = await configOf(record.workspace, record.configId)
           const loaded = await settingsStore.read()
-          const target = loaded.ok === true
-            ? (loaded.settings.targets ?? []).find((item) => item.targetId === (config?.targetId ?? null)) ?? null
+          const target = loaded.ok && config
+            ? resolveConfigTarget(loaded.settings, config).target ?? null
             : null
           if (target !== null && isContainerTargetType(target.type) === true) containerRunOfRunId.set(record.runId, true)
           if (target !== null && target.type === REMOTE_LOG_TARGET_TYPE) remoteLogRunIds.add(record.runId)
@@ -1954,7 +2196,20 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         const conflict = admitRecordForStart(own)
         if (conflict.ok === false) return { ok: false, code: ERR.RUN_CONFLICT, runId: conflict.runId, state: conflict.state, reason: conflict.reason }
       }
-      if (shuttingDown) return { ok: false, code: ERR.INTERNAL, reason: '服务正在卸载' }
+      let ready
+      if (admitted.servers.size) {
+        ready = await prepareRemote(workspace, admitted)
+        if (!ready.ok) return ready
+        const conflict = admitRecordForStart(store.byConfigId(configId, workspace))
+        if (!conflict.ok) {
+          releaseProject(ready.delivery)
+          return { ...conflict, code: ERR.RUN_CONFLICT }
+        }
+      }
+      if (shuttingDown) {
+        releaseProject(ready?.delivery)
+        return { ok: false, code: ERR.INTERNAL, reason: '服务正在卸载' }
+      }
       const existing = store.byConfigId(configId, workspace)
       // 受理之前先记下原状态:cleanup 记录被受理运行时,历史提示要整体覆盖为
       // 「残留实例标识与原因」(r24 §6;先清空,再判断是不是 cleanup,是才写入)
@@ -1973,13 +2228,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       // 创建记录是一次落盘:写不进就不启动,记录删除、cancelled 终结帧、start 返回 internal
       const created = await gateWrite()
       if (created === false) {
+        releaseProject(ready?.delivery)
         failTransaction(record.runId, { reason: WRITE_FAILED })
         noteHistory(record.runId, START_WRITE_FAILED_NOTE)
         return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED_DETAIL }
       }
-      if (store.byRunId(record.runId) === null) {
+      if (shuttingDown || store.byRunId(record.runId) === null) {
+        releaseProject(ready?.delivery)
         return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED_DETAIL }
       }
+      if (admitted.destination) admittedDestinations.set(record.runId, { ...ready, destination: admitted.destination, recheck: !queue.isIdle() || !queue.isEmpty() })
       const position = queue.enqueue(record.runId)
       const queued = store.update(record.runId, { queued: true, queuePosition: position })
       refreshPositions()
@@ -2058,7 +2316,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           await cancelRestartIntent(runId)
           return { ok: true, reason: RESTART_CANCELLED, state: store.byRunId(runId)?.state }
         }
-        const verdict = await waitStopSettled(runId, stopTimingsOf(record.targetType ?? 'local').forceMs)
+        const verdict = await waitStopSettled(runId, stopBudget(runId))
         return { ok: true, ...finalizeStopVerdict(runId, verdict, false) }
       }
       if (record.state === 'stop-unconfirmed-live') {
@@ -2105,7 +2363,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         // 强制停止没确认退出:记录落 live 由 waitStopSettled 统一处理
       }
-      const verdict = await waitStopSettled(runId, stopTimingsOf(record.targetType ?? 'local').forceMs)
+      const verdict = await waitStopSettled(runId, stopBudget(runId))
       return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
     },
 
@@ -2171,13 +2429,29 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       }
       const admitted = await admitConfig({ workspace: record.workspace, configId: record.configId })
       if (admitted.ok === false) return admitted
+      let ready
+      if (admitted.servers.size) {
+        ready = await prepareRemote(record.workspace, admitted)
+        if (!ready.ok) return ready
+        const current = store.byRunId(runId)
+        if (shuttingDown || current?.state !== 'running' || current.runSeq !== record.runSeq) {
+          releaseProject(ready.delivery)
+          return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: current?.state ?? null }
+        }
+      }
       // 受理那一刻的落盘:写不进就返回 internal,旧实例不动
       store.update(runId, { state: 'stopping', restartTransaction: 'stopping', stopDeadline: monotonicNow() })
       if ((await gateWrite()) === false) {
+        releaseProject(ready?.delivery)
         store.update(runId, { state: 'running', restartTransaction: null, stopDeadline: null })
         return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED_DETAIL }
       }
+      if (shuttingDown || store.byRunId(runId)?.restartTransaction !== 'stopping') {
+        releaseProject(ready?.delivery)
+        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: store.byRunId(runId)?.state ?? null }
+      }
       bumpGeneration(runId)
+      if (admitted.destination) admittedDestinations.set(runId, { ...ready, destination: admitted.destination, recheck: true })
       changed(runId)
       // 停止段:与普通停止走同一套状态机,只是面板按钮的含义不同
       const accepted = store.byRunId(runId) ?? record
@@ -2405,6 +2679,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 卸载先落中断态并尽力强停。等待期间允许保存本地退出回执，终态只在回灌时判定。
     async shutdown() {
       shuttingDown = true
+      probeLifetime.abort()
       sleepDetector.stop()
       const running = store.all().filter((record) => record.state === 'running' || record.state === 'stopping' || isPreparing(record.state))
       const pending = []
@@ -2423,8 +2698,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
       }
       queue.clear()
+      for (const runId of admittedDestinations.keys()) discardAdmission(runId)
       // 冻结中断态即开始落盘，不让慢进程拖住它。停机结果不能改判这批记录。
       await Promise.all([processes.stopAll(), ...pending, this.closeFrames(), store.persist()])
+      await Promise.allSettled(pendingDrops)
     },
 
     // 配置编辑器(第 3 节):面板内部的调用。工作区由请求头解出,与 Agent 面同一套适配器
@@ -2751,33 +3028,22 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
 
-          const [hasWsl, hasDocker, hasWslc, hasSsh] = await Promise.all([
+          const [hasWsl, hasDocker, hasWslc] = await Promise.all([
             supportsWslHost() ? commandExists('wsl.exe') : Promise.resolve(false),
             commandExists('docker'),
             supportsWslHost() ? commandExists('wslc') : Promise.resolve(false),
-            commandExists('ssh'),
           ])
           const distros = hasWsl ? await listWslDistros() : []
 
-          const remoteTargets = (loaded.settings.targets ?? []).filter((item) => item.type === 'docker-remote')
+          const remoteTargets = args.localOnly ? [] : (loaded.settings.targets ?? []).filter(item => ['docker-remote', 'ssh'].includes(item.type))
           const remote = await Promise.all(
             remoteTargets.map(async (target) => {
-              if (hasSsh === false) return { targetId: target.targetId, targetLabel: target.name, available: false, reason: 'ssh-unreachable' }
-              try {
-                await run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', target.sshHost, 'docker', 'version', '--format', '{{.Server.Version}}'], {
-                  timeout: 15_000,
-                  windowsHide: true,
-                })
-                return { targetId: target.targetId, targetLabel: target.name, available: true, reason: null }
-              } catch (error) {
-                const text = `${error?.stderr ?? ''}${error?.message ?? ''}`
-                const reason = /permission denied|authentication/i.test(text)
-                  ? 'ssh-auth-failed'
-                  : /docker.*not found|command not found/i.test(text)
-                    ? 'docker-missing'
-                    : 'ssh-unreachable'
-                return { targetId: target.targetId, targetLabel: target.name, available: false, reason }
-              }
+              const bound = resolveConfigTarget(loaded.settings, target)
+              const probe = bound.ok ? await probeDockerServer(bound.target.server ?? target, settingsStore.passwordOf, { direct: target.type === 'ssh' }) : { ok: false }
+              const reason = probe.ok ? null : probe.reason === 'docker-missing' ? 'docker-missing'
+                : ['ssh-auth-failed', 'credentials-unavailable', 'identity-file-unreadable', 'certificate-file-unreadable', 'ssh-agent-unavailable'].includes(probe.reason)
+                  ? 'ssh-auth-failed' : 'ssh-unreachable'
+              return { targetId: target.targetId, targetLabel: target.name, available: probe.ok, reason }
             }),
           )
 
@@ -2892,6 +3158,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 优雅信号发不出去:当场落 live,不进 stopping、不等任何上界。这是「发不到持有机」那一格
   async function unconfirmedLiveNow(runId, wasRestart, message = '停止信号发送失败,无法确认退出') {
+    discardAdmission(runId)
     store.update(runId, { state: 'stop-unconfirmed-live', queued: false, queuePosition: null, restartTransaction: null, stopDeadline: null, failureMark: null, failureStage: null, failureDetail: null, exitCode: null })
     if (!store.byRunId(runId)?.history?.endsWith(message)) noteHistory(runId, message)
     await commit(runId)
@@ -2917,8 +3184,15 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   async function retryLive(runId, generation) {
     const record = store.byRunId(runId)
     if (record === null || record.state !== 'stop-unconfirmed-live') return
-    const forced = await processes.forceStop(runId)
+    const binding = instances.get(runId)
+    let forced = await processes.forceStop(runId)
     if (generationOf(runId) !== generation) return
+    // SSH 客户端退出后没有本地句柄，仍需凭启动时的身份向原实例重发停止。
+    if (forced.reason === 'not-running' && binding?.target.type === 'ssh' && instances.get(runId) === binding) {
+      try { await sendRemoteStop(binding.target, binding.instance) }
+      catch { forced = { ok: false, reason: 'signal-failed' } }
+      if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
+    }
     if (forced.ok === false && forced.reason === 'signal-failed') {
       noteHistory(runId, '目标不可达,未能确认')
       await store.persist()
@@ -2978,7 +3252,6 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     } else {
       gone(runId, 'cancelled')
     }
-    if (wasRestart) noteHistory(runId, RESTART_CANCELLED_PREPARING_NOTE)
     return { wasRestart }
   }
 

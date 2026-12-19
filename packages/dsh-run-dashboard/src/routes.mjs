@@ -27,14 +27,17 @@ export const ROUTES = Object.freeze({
   configsDuplicate: '/configs/duplicate',
   tasksRebuild: '/tasks/rebuild',
   editor: '/editor',
+  editorProject: '/editor/project',
   editorRecheck: '/editor/recheck',
   editorSave: '/editor/save',
   editorDuplicate: '/editor/duplicate',
   editorSaveAs: '/editor/save-as',
   targets: '/targets',
   sdks: '/sdks',
+  sdkTest: '/sdks/test',
   sdkProfiles: '/sdk-profiles',
   dockerServers: '/docker-servers',
+  dockerServerTest: '/docker-servers/test',
   settings: '/settings',
   environments: '/environments',
 })
@@ -242,6 +245,14 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       },
     },
     {
+      method: 'POST',
+      path: ROUTES.dockerServerTest,
+      handle: async (req, res) => {
+        const body = await readBody(req)
+        sendJson(res, 200, await (await getService()).testDockerServer(body?.server, body?.direct === true))
+      },
+    },
+    {
       method: 'DELETE',
       path: ROUTES.dockerServers,
       handle: async (req, res, { url }) => {
@@ -271,6 +282,14 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         const id = url.searchParams.get('profileId')
         if (!id?.trim()) return sendJson(res, 200, { ok: false, field: 'id', reason: '缺少类型标识' })
         sendJson(res, 200, await (await getService()).removeSdkProfile(id))
+      },
+    },
+    {
+      method: 'POST',
+      path: ROUTES.sdkTest,
+      handle: async (req, res) => {
+        const body = await readBody(req)
+        sendJson(res, 200, await (await getService()).testSdk({ sdkId: body?.sdkId }))
       },
     },
     {
@@ -312,9 +331,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
     {
       method: 'GET',
       path: ROUTES.environments,
-      handle: async (req, res) => {
+      handle: async (req, res, { url }) => {
         const service = await getService()
-        sendJson(res, 200, await service.runAction('environments', {}, {}))
+        const options = url.searchParams.get('localOnly') === 'true' ? { localOnly: true } : {}
+        sendJson(res, 200, await service.runAction('environments', options, {}))
       },
     },
     {
@@ -512,7 +532,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         sendJson(res, 200, await service.reorderConfigs({
           workspace: resolved.workspace,
           orders: body.orders,
-          expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
+          groupOrders: body.groupOrders,
+          expectedRevision: body.expectedRevision,
         }))
       },
     },
@@ -715,6 +736,17 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return sendJson(res, 200, { ...opened, targets: opened.targets.filter(item => !['wsl-bare', 'wslc'].includes(item.type)) })
         }
         sendJson(res, 200, opened)
+      },
+    },
+    {
+      method: 'POST',
+      path: ROUTES.editorProject,
+      handle: async (req, res) => {
+        const resolved = await workspaceOf(req)
+        if (!resolved.ok) return sendJson(res, 200, { ok: false, code: 'workspace/unavailable', detail: '请先打开工作区。' })
+        const { action, targetId, paths, revision } = await readBody(req) ?? {}
+        const service = await getService()
+        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision }))
       },
     },
     {

@@ -33,6 +33,7 @@
     "croner": "^10.0.1",
     "lightweight-charts": "^5.2.1",
     "playwright": "1.63.0",
+    "ssh2": "^1.17.0",
     "ws": "^8.22.0",
     "zod": "4.6.6"
   },

@@ -3,7 +3,7 @@
 // 不执行命令、不拉起进程:这里只产出有序步骤,执行、超时默认值与取消归执行器。
 // hooks 存在时旧字段(build/beforeRun)一律忽略;未设置时按旧字段转换,空字符串脚本步骤保留。
 
-import { resolveProfileRun, resolveSdkCommand } from './sdk-profile.js'
+import { resolveProfileRun, resolveSdkCommand, sdkProfileOf } from './sdk-profile.js'
 import { validateBuildShape } from '../lib/prepare.mjs'
 
 const HOOK_KINDS = Object.freeze(['build', 'reference', 'script'])
@@ -121,7 +121,7 @@ function buildStepsOf(at, config, ctx, chain) {
     return { ok: true, steps: [stepOf(config, 'build', config.build.command, config.build.args, config.build.cwd ?? cwdOf(config), config.build.timeoutMs)] }
   }
   if (!config.sdkProfileId) return failWith(at, 'build-unavailable', chainTextOf(chain))
-  const profile = ctx.settings.sdkProfiles?.find((candidate) => candidate.id === config.sdkProfileId)
+  const profile = sdkProfileOf(ctx.settings, config.sdkProfileId)
   if (!profile) return failWith('sdkProfileId', 'sdk-profile-not-found', chainTextOf(chain))
   if (profile.build === undefined || profile.build === null) return failWith(at, 'build-unavailable', chainTextOf(chain))
   const resolved = resolveSdkCommand(profile, 'build', config.sdkValues ?? {})
