@@ -5,7 +5,6 @@ import {
   goalGateBlock,
   markGoalFailure,
   markGoalProgress,
-  markGoalResume,
   producedEvidence,
   attemptsIn,
   messagesIn,
@@ -37,13 +36,6 @@ test('目标闸门:有产出就清零,长任务不会因总量被挡', () => {
     markGoalFailure(gate)
   }
   assert.equal(goalGateBlock(gate, config), undefined)
-})
-
-test('目标闸门:接回时刻用于冷却判定,与失败计数无关', () => {
-  const gate = createGoalGate()
-  markGoalResume(gate, 1_000)
-  assert.equal(gate.lastResumeAt, 1_000)
-  assert.equal(gate.failureStreak, 0)
 })
 
 const errorStream = [

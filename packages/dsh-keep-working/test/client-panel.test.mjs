@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { DEFAULTS as CONFIG } from '../src/config.mjs'
+import { panelDefaults } from '../src/settings.mjs'
 
 // 脱离浏览器执行 client 半区:React 以最小桩替代,验证组件树结构与数据绑定
 const loads = []
@@ -13,25 +15,11 @@ globalThis.document = {
 
 new Function(readFileSync(new URL('../src/client.js', import.meta.url), 'utf8'))()
 
-const CONFIG = {
-  paused: false,
-  graceMs: 3000,
-  cooldownMs: 20000,
-  maxConsecutive: 3,
-  maxGoalFailures: 3,
-  scanOnBoot: true,
-  resumeSilentTurns: true,
-  pauseWhenOffline: true,
-  continueText: '[keepWork] 继续。上一步结果未知,确认后继续。',
-  continueTextInterrupted: '[keepWork] 继续。上一步结果未知,确认后继续。',
-  restartText: '[keepWork] 继续,dsh已重启',
-  continueTextSilent: '[keepWork] 继续。上一轮没有可见输出,直接说明结果或继续执行。',
-  continueTextMaxTokens: '[keepWork] 继续。上一轮被输出上限截断,分段接着输出。',
-  closureText: '未检测到结案信号',
-}
+const PANEL_DEFAULTS = panelDefaults()
+const GOAL_LABEL = '发送后恢复暂停目标'
 
 /** 收集树中的文本与控件类型,便于断言面板内容。 */
-function walk(node, out = { texts: [], inputs: [], textareas: [], switches: 0 }) {
+function walk(node, out = { texts: [], inputs: [], textareas: [], switches: 0, groups: [] }) {
   if (node === null || node === undefined || typeof node === 'string') {
     if (typeof node === 'string') out.texts.push(node)
     return out
@@ -43,7 +31,8 @@ function walk(node, out = { texts: [], inputs: [], textareas: [], switches: 0 })
   const { type, props, children } = node
   if (type === 'input') out.inputs.push(props)
   if (type === 'textarea') out.textareas.push(props)
-  if (typeof props?.className === 'string' && props.className.includes('kw-switch')) out.switches += 1
+  if (type === 'details') out.groups.push(node)
+  if (type === 'label' && props?.className === 'kw-switch') out.switches += 1
   for (const child of children ?? []) walk(child, out)
   return out
 }
@@ -83,11 +72,116 @@ function button(node, label) {
   return (node.children ?? []).map((child) => button(child, label)).find(Boolean)
 }
 
+async function openPanel(t, { value = CONFIG, defaults = PANEL_DEFAULTS, saved, firstFailure } = {}) {
+  const posts = []
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    if (options.method !== 'POST') return Response.json({ ok: true, value, defaults })
+    const patch = JSON.parse(options.body)
+    posts.push(patch)
+    if (posts.length === 1 && firstFailure) return firstFailure
+    return Response.json({ ok: true, value: saved ?? { ...value, ...patch } })
+  })
+  const panel = createPanel(null)
+  t.after(panel.mount())
+  await setImmediate()
+  const input = (label) => walk(panel.render()).inputs.find((props) => props['aria-label'] === label)
+  return {
+    ...panel, posts, input,
+    change(label, value) {
+      const field = input(label)
+      assert.ok(field, `未找到控件：${label}`)
+      field.onChange({ target: field.type === 'checkbox' ? { checked: value } : { value } })
+    },
+    async save() { button(panel.render(), '保存').onClick(); await setImmediate() },
+  }
+}
+
+for (const [resumeGoals, resumePausedGoals, checked] of [
+  [true, true, true], [true, false, false], [false, true, false], [false, false, false],
+]) {
+  test(`目标开关 ${resumeGoals}/${resumePausedGoals} 显示为 ${checked}，只改文案不写目标`, async (t) => {
+    const panel = await openPanel(t, { value: { ...CONFIG, resumeGoals, resumePausedGoals } })
+    assert.equal(panel.input(GOAL_LABEL)?.checked, checked)
+    walk(panel.render()).textareas[0].onChange({ target: { value: '仅改文案' } })
+    await panel.save()
+    assert.deepEqual(panel.posts, [{ continueText: '仅改文案' }])
+  })
+}
+
+test('目标开关切回原状态不写入，再开启只提交合并键', async (t) => {
+  const panel = await openPanel(t, { value: { ...CONFIG, resumeGoals: false }, saved: CONFIG })
+  panel.change(GOAL_LABEL, true)
+  assert.equal(panel.input(GOAL_LABEL).checked, true)
+  panel.change(GOAL_LABEL, false)
+  await panel.save()
+  assert.deepEqual(panel.posts, [])
+  panel.change(GOAL_LABEL, true)
+  await panel.save()
+  assert.deepEqual(panel.posts, [{ resumePausedGoals: true }])
+  assert.equal(panel.input(GOAL_LABEL).checked, true)
+})
+
+test('关闭目标只提交合并键，保存回包仍按两项投影表单和基线', async (t) => {
+  const panel = await openPanel(t, { saved: { ...CONFIG, resumeGoals: false } })
+  panel.change(GOAL_LABEL, false)
+  await panel.save()
+  assert.equal(panel.input(GOAL_LABEL).checked, false)
+  panel.change('启用自动继续', false)
+  await panel.save()
+  assert.deepEqual(panel.posts, [{ resumePausedGoals: false }, { paused: true }])
+})
+
+test('只提交 defaults 允许的修改，不回写其他配置', async (t) => {
+  const panel = await openPanel(t, { defaults: { paused: false } })
+  panel.change('启用自动继续', false)
+  panel.change('恢复空回合', false)
+  await panel.save()
+  assert.deepEqual(panel.posts, [{ paused: true }])
+})
+
+test('恢复默认先填表，手动保存全量面板字段，此后恢复差量提交', async (t) => {
+  const panel = await openPanel(t, { value: { ...CONFIG, resumeGoals: false, freshMs: 0 }, saved: CONFIG })
+  button(panel.render(), '恢复默认').onClick()
+  assert.equal(panel.input(GOAL_LABEL).checked, true)
+  assert.deepEqual(panel.posts, [])
+  await panel.save()
+  assert.equal(Object.keys(panel.posts[0]).length, 19)
+  assert.equal(Object.hasOwn(panel.posts[0], 'resumeGoals'), false)
+  assert.deepEqual(panel.posts, [PANEL_DEFAULTS])
+  await panel.save()
+  assert.equal(panel.posts.length, 1)
+})
+
+test('恢复默认后编辑并保存失败，保留全量提示和草稿，重试成功后只提交新修改', async (t) => {
+  const panel = await openPanel(t, {
+    value: { ...CONFIG, paused: true },
+    firstFailure: Response.json({ error: '修订冲突' }, { status: 409 }),
+  })
+  const fullReset = /保存会更新全部面板设置，包括折叠项/
+  const text = () => walk(panel.render()).texts.join(' ')
+  button(panel.render(), '恢复默认').onClick()
+  panel.change('扫描成功上限', '12')
+  assert.match(text(), fullReset)
+  await panel.save()
+  assert.match(text(), /保存失败.*修订冲突/)
+  assert.match(text(), fullReset)
+  assert.equal(panel.input('扫描成功上限').value, '12')
+  assert.equal(panel.render().props.disabled, false)
+  assert.equal(button(panel.render(), '保存').disabled, false)
+  await panel.save()
+  const reset = { ...PANEL_DEFAULTS, scanLimit: 12 }
+  assert.deepEqual(panel.posts, [reset, reset])
+  assert.doesNotMatch(text(), fullReset)
+  panel.change('恢复空回合', false)
+  await panel.save()
+  assert.deepEqual(panel.posts[2], { resumeSilentTurns: false })
+})
+
 test('保存只提交修改字段并阻止重复请求', async (t) => {
   const posts = []
   let respond
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (options?.method !== 'POST') return Response.json({ ok: true, value: CONFIG, defaults: CONFIG })
+    if (options?.method !== 'POST') return Response.json({ ok: true, value: CONFIG, defaults: PANEL_DEFAULTS })
     posts.push([url, JSON.parse(options.body)])
     return new Promise((resolve) => { respond = resolve })
   })
@@ -107,20 +201,11 @@ test('保存只提交修改字段并阻止重复请求', async (t) => {
 })
 
 test('恢复默认时提交打开面板以来未变化的默认项', async (t) => {
-  const posts = []
   const defaults = { paused: false, graceMs: 3000 }
-  t.mock.method(globalThis, 'fetch', async (_url, options) => {
-    if (options?.method !== 'POST') return Response.json({ ok: true, value: { ...CONFIG, graceMs: 9000 }, defaults })
-    posts.push(JSON.parse(options.body))
-    return Response.json({ ok: true, value: CONFIG })
-  })
-  const panel = createPanel(null)
-  panel.mount()
-  await setImmediate()
+  const panel = await openPanel(t, { value: { ...CONFIG, graceMs: 9000 }, defaults })
   button(panel.render(), '恢复默认').onClick()
-  button(panel.render(), '保存').onClick()
-  await setImmediate()
-  assert.deepEqual(posts, [defaults])
+  await panel.save()
+  assert.deepEqual(panel.posts, [defaults])
 })
 
 test('响应体迟迟不结束时超时并提供重试', async (t) => {
@@ -158,22 +243,101 @@ test('等待时间保留亚秒值并可清空重输零', () => {
   assert.equal(Number(input().value), 0)
 })
 
-test('面板渲染出四个分组', () => {
-  const Panel = loadPanel()
-  const tree = walk(Panel())
-  for (const title of ['总开关', '节奏', '恢复项', '补发文案']) {
-    assert.ok(tree.texts.includes(title), `缺少分组 ${title}`)
+test('发现时间窗按分钟、其余时长按秒编辑，支持小数和零', async (t) => {
+  const panel = await openPanel(t, { value: { ...CONFIG, freshMs: 90_000 } })
+  assert.equal(panel.input('发现时间窗')?.value, 1.5)
+  panel.change('发现时间窗', '2.25')
+  panel.change('等待时间', '0')
+  panel.change('连续补发后的冷却', '0.1255')
+  panel.change('扫描成功上限', '11')
+  await panel.save()
+  assert.deepEqual(panel.posts, [{ freshMs: 135_000, graceMs: 0, cooldownMs: 125.5, scanLimit: 11 }])
+})
+
+test('秒与分钟不能整除时，未动或改回显示值不回写时长', async (t) => {
+  const value = { ...CONFIG, graceMs: 1001, cooldownMs: 1001.25, freshMs: 59_999.75 }
+  const panel = await openPanel(t, { value })
+  panel.change('等待时间', '1.001')
+  panel.change('快速补发次数', '7')
+  await panel.save()
+  assert.deepEqual(panel.posts, [{ maxConsecutive: 7 }])
+})
+
+test('时长上界和正安全整数上界可保存', async (t) => {
+  const panel = await openPanel(t)
+  panel.change('等待时间', '300')
+  panel.change('连续补发后的冷却', '3600')
+  panel.change('发现时间窗', '10080')
+  panel.change('扫描成功上限', String(Number.MAX_SAFE_INTEGER))
+  await panel.save()
+  assert.deepEqual(panel.posts, [{
+    graceMs: 300_000, cooldownMs: 3_600_000, freshMs: 604_800_000, scanLimit: Number.MAX_SAFE_INTEGER,
+  }])
+})
+
+for (const [label, invalid, reason] of [
+  ['等待时间', ['', '300.001', '-0.1'], /300.*秒/],
+  ['连续补发后的冷却', [' ', '3600.01', 'Infinity'], /3600.*秒/],
+  ['发现时间窗', ['-1', '10080.01', 'abc'], /10080.*分钟/],
+  ['扫描成功上限', ['0', '1.5', '9007199254740992'], /请填写正整数/],
+  ['快速补发次数', ['-1', '1.5', '9007199254740992'], /请填写正整数/],
+  ['最大连续失败次数', ['0', '1.5', '9007199254740992'], /请填写正整数/],
+]) {
+  test(`${label}非法时指出字段和范围，阻止整个提交，改正后可保存`, async (t) => {
+    const panel = await openPanel(t)
+    panel.change('启用自动继续', false)
+    for (const raw of invalid) {
+      panel.change(label, raw)
+      await panel.save()
+      assert.deepEqual(panel.posts, [], `不应提交 ${raw}`)
+      assert.equal(panel.input(label)['aria-invalid'], true)
+      const { texts } = walk(panel.render())
+      assert.ok(texts.some((text) => text.includes(label) && reason.test(text)), raw)
+      assert.ok(!texts.some((text) => text.includes(String(Number.MAX_SAFE_INTEGER))))
+    }
+    panel.change(label, '1')
+    await panel.save()
+    assert.equal(panel.posts.length, 1)
+    assert.equal(panel.posts[0].paused, true)
+  })
+}
+
+test('常用开关置顶，另三组默认折叠且原生标题下所有字段可达', () => {
+  const panel = loadPanel()()
+  const { groups, texts } = walk(panel)
+  assert.ok(texts.includes('常用开关'))
+  assert.equal(groups.length, 3)
+  const controls = (node) => {
+    const { inputs, textareas } = walk(node)
+    return [...inputs, ...textareas].map((props) => props['aria-label'])
   }
+  assert.deepEqual(controls(panel.children.slice(0, panel.children.indexOf(groups[0]))), [
+    '启用自动继续', GOAL_LABEL, '恢复空回合', '强制结案标记', '运行中注入提示词', '断网时暂停',
+  ])
+  const labels = groups.map((group) => {
+    assert.ok(!group.props.open)
+    const summary = group.children[0]
+    assert.equal(summary.type, 'summary')
+    return [walk(summary).texts.join(''), controls(group)]
+  })
+  assert.deepEqual(labels, [
+    ['重试节奏', ['等待时间', '连续补发后的冷却', '快速补发次数', '最大连续失败次数']],
+    ['启动扫描', ['重启后接着跑', '扫描成功上限', '发现时间窗']],
+    ['补发文案', ['出错后', '中断后', 'dsh 重启后', '空回合', '输出截断', '未结案提醒']],
+  ])
+  assert.ok(walk(groups[1]).texts.includes('分钟'))
+  assert.ok(walk(groups[2]).texts.some((text) => text.includes('[keepWork] 继续')))
 })
 
 test('布尔项为开关形态', () => {
   const Panel = loadPanel()
   const tree = walk(Panel())
-  assert.ok(tree.switches >= 5, `开关数量不足: ${tree.switches}`)
+  assert.equal(tree.switches, 7)
+  assert.equal(tree.inputs.filter((props) => props.type === 'checkbox').length, tree.switches)
 })
 
 test('结案强制开关可见', () => {
-  const Panel = loadPanel()
+  const Panel = loadPanel({ ...CONFIG, enforceClosure: undefined })
   const tree = walk(Panel())
   assert.ok(tree.texts.includes('强制结案标记'), '缺少结案强制开关')
   const checkbox = tree.inputs.find((props) => props['aria-label'] === '强制结案标记')
@@ -183,7 +347,7 @@ test('结案强制开关可见', () => {
 })
 
 test('运行中注入提示词开关默认关闭', () => {
-  const tree = walk(loadPanel()())
+  const tree = walk(loadPanel({ ...CONFIG, closureReminder: undefined })())
   const checkbox = tree.inputs.find((props) => props['aria-label'] === '运行中注入提示词')
   assert.ok(checkbox, '缺少运行中注入提示词开关')
   assert.equal(checkbox.checked, false, '未配置该字段时默认展示为关')

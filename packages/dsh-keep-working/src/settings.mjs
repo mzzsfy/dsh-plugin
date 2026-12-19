@@ -3,56 +3,31 @@
  * 经宿主 settings 服务读写,插件不另立 schema。
  */
 
-import { DEFAULTS } from './config.mjs'
+import { DEFAULTS, PANEL_FIELDS, panelPatch } from './config.mjs'
 
 export const NAMESPACE = 'keep-working'
+export { PANEL_FIELDS }
 
-/** 面板暴露的字段,其余字段留给 cordis 配置。 */
-export const PANEL_FIELDS = [
-  'paused',
-  'enforceClosure',
-  'graceMs',
-  'cooldownMs',
-  'maxConsecutive',
-  'maxGoalFailures',
-  'scanOnBoot',
-  'resumeSilentTurns',
-  'pauseWhenOffline',
-  'continueText',
-  'continueTextInterrupted',
-  'restartText',
-  'continueTextSilent',
-  'continueTextMaxTokens',
-  'closureReminder',
-  'closureText',
-]
+function descriptor(settings) {
+  try {
+    return settings?.describe?.().find((item) => item.ns === NAMESPACE)
+  } catch {
+    return undefined
+  }
+}
 
-/** 读面板值;服务缺失或读取失败时返回 undefined,由调用方回落 cordis 配置。 */
+/** 读取失败时由调用方回落 cordis 配置。 */
 export function readSettings(ctx) {
-  const settings = ctx.get('settings')
-  if (settings === undefined || typeof settings.describe !== 'function') return undefined
-  try {
-    const descriptor = settings.describe().find((item) => item.ns === NAMESPACE)
-    return descriptor?.value
-  } catch {
-    return undefined
-  }
+  return descriptor(ctx.get('settings'))?.value
 }
 
-/** 读当前修订号,写回时用作乐观锁。 */
-function currentRevision(settings) {
-  try {
-    return settings.describe().find((item) => item.ns === NAMESPACE)?.revision
-  } catch {
-    return undefined
-  }
-}
-
-/** 写面板值;返回是否成功,失败由路由层转成 503。 */
-export async function writeSettings(ctx, patch) {
+/** 携当前修订号写入,服务缺失由路由层转成 503。 */
+export async function writeSettings(ctx, input) {
+  const patch = panelPatch(input)
+  if (!Object.keys(patch).length) return true
   const settings = ctx.get('settings')
-  if (settings === undefined || typeof settings.update !== 'function') return false
-  await settings.update(NAMESPACE, patch, currentRevision(settings))
+  if (typeof settings?.update !== 'function') return false
+  await settings.update(NAMESPACE, patch, descriptor(settings)?.revision)
   return true
 }
 

@@ -7,9 +7,9 @@ import { join } from 'node:path'
 // 扫描日志必须落在临时目录,否则测试会写进真实 home
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'keep-working-test-'))
 
-import { DEFAULTS, RECOVERY_PREFIX, resolveConfig } from '../src/config.mjs'
+import { DEFAULTS, resolveConfig } from '../src/config.mjs'
 import { createEngine } from '../src/engine.mjs'
-import { QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, pendingInbox, tailInbox } from '../src/inbox.mjs'
+import { pendingAfterFailure, pendingInbox, tailInbox } from '../src/inbox.mjs'
 import {
   createTraceThrottle,
   listFreshByDirectory,
@@ -47,6 +47,7 @@ const queuedMessage = (seq, text = '排队消息') => ({
 })
 const inboxSpliced = (seq, target, inserted, start = 0, removedCount = 0) =>
   event(seq, 'agent/inbox/spliced', { target, start, removedCount, inserted })
+const stepInput = (seq, kind) => inboxSpliced(seq, 'next-step', [{ ...queuedMessage(seq), source: { kind } }])
 const presented = (seq, turn) =>
   event(seq, 'deliverables/presented', { turn, callId: `p-${seq}`, files: [{ path: 'out.md' }] })
 
@@ -77,6 +78,7 @@ const closedTail = [
   assistant(3, TURN, '结论\nTASK_DONE'),
   turnEnd(4, TURN, { kind: 'completed' }),
 ]
+const silentCompletion = [turnStart(1, TURN), userMessage(2), turnEnd(3, TURN, { kind: 'completed' })]
 
 function createHarness({
   records,
@@ -435,6 +437,8 @@ test('未闭合的存储会话被物化并补一条恢复消息', async () => {
   assert.equal(result.resumed, 1)
   assert.deepEqual(h.resumed, ['s1'])
   assert.equal(h.sent.length, 1)
+  assert.equal(h.sent[0].via, 'followup')
+  assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
 })
 
 test('已结案的会话不恢复', async () => {
@@ -827,11 +831,7 @@ test('有可见回答的正常结束会话不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('正常结束但仍有排队消息的会话被恢复,只插队唤醒不追加指令', async () => {
-  assert.ok(QUEUED_RESUME_TEXT.startsWith(RECOVERY_PREFIX))
-  assert.ok(QUEUE_WAKE_TEXT.startsWith(RECOVERY_PREFIX))
-  assert.notEqual(QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT)
-  assert.match(QUEUE_WAKE_TEXT, /唤醒/)
+test('正常结束仍有排队消息时插队继续,不受末行结案标记影响', async () => {
   for (const tail of [openTail, closedTail]) {
     const events = [...tail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
     const h = createHarness({ records: [record('s1', events)] })
@@ -845,25 +845,9 @@ test('正常结束但仍有排队消息的会话被恢复,只插队唤醒不追�
     assert.equal(result.resumed, 1)
     assert.equal(h.sent.length, 1)
     assert.equal(h.sent[0].via, 'steer', '排队消息存在时必须插队,不能追加到 next-turn 队尾')
-    assert.match(h.sent[0].message.content[0].text, /^\[keepWork\] 唤醒/)
-    assert.equal(h.sent[0].message.source.kind, 'keep-working:wake', '唤醒来源与人的输入分开,好让下一代认得')
+    assert.equal(textOf(h.sent[0]), '[keepWork] 继续')
+    assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
   }
-})
-
-test('排队消息本身超出新鲜窗口时不恢复', async () => {
-  const stale = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])].map((item) => ({
-    ...item,
-    time: NOW - 2 * 60 * 60_000,
-  }))
-  const h = createHarness({ records: [record('s1', stale)] })
-  const result = await scanStoredSessions({
-    ctx: h.ctx,
-    config: resolveConfig(),
-    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => NOW,
-    scanDirectory: () => undefined,
-  })
-  assert.equal(result.resumed, 0)
 })
 
 test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口', () => {
@@ -876,6 +860,24 @@ test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口'
     target: 'next-step', start: 0, removedCount: 0, inserted: [{ ...queued, source: { kind: 'agent-instructions' } }],
   } })
   assert.deepEqual(pendingInbox(events), { count: 0, content: 0, plugin: 0, lastAt: 0 })
+})
+
+test('next-step 恢复输入按存量计数,排除指定消息、已删除项及提醒上下文', () => {
+  const events = [
+    { ...stepInput(1, 'keep-working:wake'), time: NOW - 2 },
+    { ...stepInput(2, 'keep-working:resume'), time: NOW - 1 },
+    stepInput(3, 'keep-working:reminder'),
+    stepInput(4, 'runtime-context'),
+  ]
+  const before = structuredClone(events)
+  for (const pending of [pendingInbox, pendingAfterFailure]) {
+    assert.deepEqual(pending(events), { count: 2, content: 1, plugin: 1, lastAt: NOW - 1 })
+    assert.deepEqual(pending(events, 'q-2'), { count: 1, content: 0, plugin: 1, lastAt: NOW - 2 })
+    assert.deepEqual(pending(events, 'q-1'), { count: 1, content: 1, plugin: 0, lastAt: NOW - 1 })
+    const removed = [...events, inboxSpliced(5, 'next-step', [], 2, 2)]
+    assert.deepEqual(pending(removed), { count: 0, content: 0, plugin: 0, lastAt: 0 })
+  }
+  assert.deepEqual(events, before)
 })
 
 test('tailInbox 失败终态把 next-step 子 agent 回灌计入,正常结束只算常规口径', () => {
@@ -900,7 +902,7 @@ test('未闭合回合带排队消息时同样插队恢复', async () => {
   assert.equal(h.sent[0].via, 'steer')
 })
 
-test('next-step 的运行时上下文不算排队消息,真人插话才算', async () => {
+test('next-step 运行时上下文不算排队消息,真人插话算', async () => {
   const context = [{ id: 'c-1', role: 'user', content: [], source: { kind: 'runtime-context' } }]
   const withContext = createHarness({
     records: [record('s1', [...openTail, inboxSpliced(5, 'next-step', context)])],
@@ -928,22 +930,58 @@ test('next-step 的运行时上下文不算排队消息,真人插话才算', asy
   assert.equal(withSteering.sent[0].via, 'steer')
 })
 
-test('next-step 漏着子 agent 回灌时冷扫也认作排队输入并唤醒', async () => {
-  for (const sourceKind of ['subagent-settled', 'agent-message']) {
-    const relay = [{ id: `r-${sourceKind}`, role: 'user', content: [{ type: 'text', text: 'worker finished' }], source: { kind: sourceKind } }]
-    const events = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Concurrency limit exceeded' } }), inboxSpliced(5, 'next-step', relay)]
-    const h = createHarness({ records: [record('s1', events)] })
+for (const kind of ['keep-working:wake', 'keep-working:resume', 'subagent-settled', 'agent-message']) {
+  test(`冷扫失败和空回合仅余 next-step ${kind} 时插队,删除后按空回合追加`, async () => {
+    const h = createHarness({ records: [
+      record('error', [...danglingTail, turnEnd(4, TURN, { kind: 'error' }), stepInput(5, kind)]),
+      record('silent', [...silentCompletion, stepInput(4, kind)]),
+      record('removed', [...silentCompletion, stepInput(4, kind), inboxSpliced(5, 'next-step', [], 0, 1)]),
+    ] })
     const result = await scanStoredSessions({
-      ctx: h.ctx,
-      config: resolveConfig(),
-      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => NOW,
-      scanDirectory: () => undefined,
+      ctx: h.ctx, config: resolveConfig({ continueTextSilent: '空回合补发' }),
+      createUserMessage: (options) => ({ id: 'auto-1', ...options }), now: () => NOW, scanDirectory: () => undefined,
     })
-    assert.equal(result.resumed, 1, `${sourceKind}: 失败回合留下的 next-step 子 agent 回灌必须唤醒`)
-    assert.equal(h.sent[0].via, 'steer', `${sourceKind}: 空唤醒走插队`)
-    assert.match(textOf(h.sent[0]), /^\[keepWork\] 唤醒/)
+    assert.equal(result.resumed, 3)
+    assert.deepEqual(h.sent.map((item) => [item.id, item.via, textOf(item)]), [
+      ['error', 'steer', '[keepWork] 继续'], ['silent', 'steer', '[keepWork] 继续'], ['removed', 'followup', '空回合补发'],
+    ])
+  })
+}
+
+test('正常收尾仅有子回灌不改变恢复资格,不延长时窗', async () => {
+  const stale = silentCompletion.map((item) => ({ ...item, time: NOW - DEFAULTS.freshMs - 1 }))
+  const relay = stepInput(5, 'agent-message')
+  const active = event(4, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 1, phase: 'active' } })
+  for (const resumeSilentTurns of [true, false]) {
+    const h = createHarness({ records: [
+      record('answered', [...openTail, relay]), record('marked', [...closedTail, relay]),
+      record('stale', [...stale, relay]), record('active', [...silentCompletion, active, relay]),
+      record('silent', [...silentCompletion, stepInput(4, 'keep-working:reminder')]),
+      record('relay', [...silentCompletion, relay]),
+    ] })
+    const result = await scanStoredSessions({
+      ctx: h.ctx, config: resolveConfig({ resumeSilentTurns }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW, scanDirectory: () => undefined,
+    })
+    assert.equal(result.complete, true)
+    assert.deepEqual(h.resumed, resumeSilentTurns ? ['silent', 'relay'] : [])
+    assert.deepEqual(h.sent.map(({ id, via }) => [id, via]), resumeSilentTurns ? [['silent', 'followup'], ['relay', 'steer']] : [])
   }
+})
+
+test('物化期间空回合新增子回灌,重读后改为插队', async () => {
+  const session = record('s1', silentCompletion)
+  const h = createHarness({ records: [session] })
+  const resume = h.ctx.agents.resume
+  h.ctx.agents.resume = (options) => {
+    session.events = [...silentCompletion, stepInput(4, 'subagent-settled')]
+    return resume(options)
+  }
+  await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(h.sent.map((item) => [item.via, textOf(item)]), [['steer', '[keepWork] 继续']])
 })
 
 test('next-step 只有运行时上下文时冷扫不唤醒', async () => {
@@ -958,7 +996,7 @@ test('next-step 只有运行时上下文时冷扫不唤醒', async () => {
     scanDirectory: () => undefined,
   })
   assert.equal(result.resumed, 1, '错误回合本身仍按错误口径恢复')
-  assert.equal(h.sent[0].via, 'followup', '运行时上下文不算排队输入,不改用空唤醒')
+  assert.equal(h.sent[0].via, 'followup', '运行时上下文不算排队输入,不插队')
 })
 
 test('用户主动取消的回合即使有排队消息也不恢复', async () => {
@@ -1161,7 +1199,7 @@ test('blocked 但末行已结案:不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('预检拒绝落下的 blocked 目标重新武装,不再补消息', async () => {
+test('blocked 目标与无目标同口径:按普通恢复补消息,扫描不重新武装', async () => {
   const resumedGoals = []
   const goals = {
     get: () => ({
@@ -1181,35 +1219,91 @@ test('预检拒绝落下的 blocked 目标重新武装,不再补消息', async (
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 2 } }])
-  assert.equal(h.sent.length, 0, '交给 driver 后不再补消息')
+  assert.deepEqual(resumedGoals, [], '扫描不写目标')
+  assert.equal(h.sent.length, 1, '与无目标同口径按普通恢复补消息')
+  assert.equal(h.sent[0].via, 'followup')
+  assert.match(h.sent[0].message.content[0].text, /dsh已重启/)
 })
 
-test('非预检拒绝的 blocked 目标:模型声明过阻塞,等人工开口', async () => {
-  const resumedGoals = []
-  const goals = {
-    get: () => ({ id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input', message: '缺凭据' } }),
-    resume: (agent, ref) => resumedGoals.push({ agent: agent.id, ref }),
-  }
-  const h = createHarness({ records: [record('s1', declaredBlockedTail)], goals })
-  await scanStoredSessions({
+test('blocked 目标末行已声明阻塞:与无目标同口径按结案跳过', async () => {
+  const goal = { id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input', message: '缺凭据' } }
+  const events = [...declaredBlockedTail, event(5, 'goal/change', { operation: 'block', goal })]
+  const h = createHarness({ records: [record('s1', events)] })
+  const result = await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig({ resumeGoals: true }),
     createUserMessage: (options) => ({ id: 'auto-1', ...options }),
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.deepEqual(resumedGoals, [])
+  assert.equal(result.complete, true)
+  assert.deepEqual(h.resumed, [])
   assert.equal(h.sent.length, 0, '阻塞是模型自己的结案声明,不再点火')
 })
 
-test('active 目标不再由扫描重新武装或补消息', async () => {
+const queuedCompletion = [...closedTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
+const markedError = [...closedDanglingTail, turnEnd(4, TURN, { kind: 'error' })]
+
+for (const [label, events, phase, via] of [
+  ['新排队消息优先于已结案的尾态', queuedCompletion, 'paused', 'steer'],
+  ['空回合仅余子回灌时插队', [...silentCompletion, stepInput(4, 'agent-message')], 'paused', 'steer'],
+  ['active 正常收尾即使有排队也跳过', queuedCompletion, 'active', undefined],
+  ['active 异常边界不因标记而跳过', markedError, 'active', 'followup'],
+]) {
+  test(`跨代接管重读尾态与目标:${label}`, async () => {
+    const resumedGoals = []
+    const goals = {
+      get: () => ({ id: 'g1', revision: 9, phase }),
+      resume: (agent, ref) => resumedGoals.push({ agent: agent.id, ref, sent: h.sent.length }),
+    }
+    const h = createHarness({ records: [record('s1', events)], goals })
+    const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
+    const pendingTakeovers = new Map([
+      ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:max-tokens', at: NOW }],
+    ])
+    const result = await scanStoredSessions({
+      ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      now: () => NOW, scanDirectory: () => undefined, pendingTakeovers,
+    })
+    assert.equal(result.scanned, 0, '由接管项裁决,不回退到候选循环')
+    assert.equal(pendingTakeovers.size, 0)
+    assert.equal(result.resumed, via === undefined ? 0 : 1)
+    assert.deepEqual(h.sent.map((item) => item.via), via === undefined ? [] : [via])
+    if (via !== undefined) {
+      assert.equal(textOf(h.sent[0]), via === 'steer' ? '[keepWork] 继续' : '[keepWork] 继续,dsh已重启')
+      assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
+    }
+    assert.deepEqual(resumedGoals, phase === 'paused' ? [{ agent: 's1', ref: { id: 'g1', revision: 9 }, sent: 1 }] : [])
+  })
+}
+
+test('物化前 active 使带标记的失败回合进入恢复,物化后 paused 按原始结案判定不发', async () => {
+  const events = [...markedError, event(5, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 3, phase: 'active' } })]
+  const resumedGoals = []
+  const goals = {
+    get: () => ({ id: 'g1', revision: 4, phase: 'paused' }),
+    resume: (agent, ref) => resumedGoals.push(ref),
+  }
+  const h = createHarness({ records: [record('s1', events)], goals })
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.deepEqual(h.resumed, ['s1'], '必须先按 active 进入物化,而非见标记即跳过')
+  assert.equal(result.complete, true, '复判跳过不是失败重试')
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(resumedGoals, [])
+})
+
+test('物化前 paused、物化后 active 的未闭合回合照常补消息,不写目标', async () => {
   const resumedGoals = []
   const goals = {
     get: (agent) => ({ id: 'g1', revision: 4, phase: 'active', activation: 'disarmed', agent: agent.id }),
     resume: (agent, ref) => resumedGoals.push({ agent: agent.id, ref }),
   }
-  const h = createHarness({ records: [record('s1', danglingTail)], goals })
+  const events = [...danglingTail, event(4, 'goal/change', { operation: 'pause', goal: { id: 'g1', revision: 3, phase: 'paused' } })]
+  const h = createHarness({ records: [record('s1', events)], goals })
   await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig({ resumeGoals: true }),
@@ -1217,8 +1311,9 @@ test('active 目标不再由扫描重新武装或补消息', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.deepEqual(resumedGoals, [], 'active 目标归宿主 driver 与人工,插件不插手')
-  assert.equal(h.sent.length, 0, 'active 目标不补普通消息')
+  assert.deepEqual(h.resumed, ['s1'])
+  assert.deepEqual(resumedGoals, [])
+  assert.deepEqual(h.sent.map((item) => item.via), ['followup'])
 })
 
 test('scanOnBoot 关闭时不扫描', async () => {
@@ -1564,7 +1659,7 @@ test('待接管项先复核归档集合:已归档会话不得被补投', async (
   }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1586,31 +1681,24 @@ test('待接管项按新代设置重放尾态:关闭结案强制后按空回合�
     [false, 0],
   ]) {
     const h = createHarness({ records: [record('s1', silentTail)] })
-    const sent = []
-    const agent = {
-      id: 's1',
-      session: { id: 's1' },
-      inbox: { nextTurn: [] },
-      followup: (message) => sent.push(message),
-    }
-    h.agentsById.set('s1', agent)
-    // 旧代按结案强制裁成 resume:closure;新代设置不同,投递前必须重放尾态
+    const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
     const pendingTakeovers = new Map([
-      ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:closure' }],
+      ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
     ])
     const result = await scanStoredSessions({
       ctx: h.ctx,
-      config: resolveConfig({ enforceClosure: false, resumeSilentTurns }),
+      config: resolveConfig({ enforceClosure: false, resumeSilentTurns, continueTextSilent: '空回合补发' }),
       createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now: () => NOW,
       scanDirectory: () => undefined,
       pendingTakeovers,
     })
     assert.equal(result.resumed, expected, `resumeSilentTurns=${resumeSilentTurns}`)
-    assert.equal(sent.length, expected)
+    assert.equal(h.sent.length, expected)
     assert.equal(pendingTakeovers.has('s1'), false)
     if (expected === 1) {
-      assert.equal(sent[0].content.map((block) => block.text).join(''), DEFAULTS.continueTextSilent, '不得再发结案提醒文案')
+      assert.equal(h.sent[0].via, 'followup')
+      assert.equal(textOf(h.sent[0]), '空回合补发')
     }
   }
 })
@@ -1633,7 +1721,7 @@ test('待接管项投递前复核:用户已中断的会话不得补消息', asyn
   }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1665,7 +1753,7 @@ test('待接管项复核:agent 正在跑回合时让路并保留待重排', asyn
   }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1699,7 +1787,7 @@ test('待接管项投递前重放:尾态已正常结案则不补', async () => {
   }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1732,7 +1820,7 @@ test('待接管项复核:冷读期间被归档则丢弃', async () => {
   }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1771,7 +1859,7 @@ test('待接管项复核:冷读期间会话重新物化则交回本代冷启动�
   })
   h.agentsById.set('s1', stale)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent: stale, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent: stale, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -1800,7 +1888,7 @@ test('待接管项复核:会话日志为空则丢弃', async () => {
   }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([
-    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }],
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
   ])
   // observeSession 找不到记录会抛错:换成返回空事件,验证"无证据不按旧裁决投递"
   h.ctx.get = ((original) => (name) => {
@@ -1830,7 +1918,7 @@ test('待接管项并发认领:另一代已认领后本代不得重复投递', a
     followup: (message) => sent.push(message),
   }
   h.agentsById.set('s1', agent)
-  const entry = { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted' }
+  const entry = { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }
   const pendingTakeovers = new Map([['s1', entry]])
   // 冷读期间另一代认领并删除条目:本代认领必须失败,不能再补一条
   h.ctx.get = ((original) => (name) => {
@@ -2089,23 +2177,6 @@ test('preset 挂载的返回值是发布提交而非 agent,setup 不得把它交
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
 })
-
-// 有目标的会话由目标状态自答:active 一律不干预,paused 是中断默认落点照样恢复。
-// 旧口径的"active 由扫描重新武装"作废——武装决定留给宿主 driver 与人工。
-for (const [view, expectResume] of [
-  [{ phase: 'active', activation: 'armed' }, false],
-  [{ phase: 'active', activation: 'disarmed' }, false],
-  [{ phase: 'paused', activation: 'disarmed' }, true],
-]) {
-  test(`有目标的中断尾巴:面 ${view.phase}(${view.activation}) 时${expectResume ? '恢复' : '不干预'}`, async () => {
-    const h = createHarness({ records: [record('s1', danglingTail)], goals: { get: () => view } })
-    await scanStoredSessions({
-      ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => NOW, scanDirectory: () => undefined,
-    })
-    assert.equal(h.sent.length, expectResume ? 1 : 0)
-  })
-}
 
 test('解析 preset 期间扫描失效:不得再物化恢复', async () => {
   let active = true
@@ -2384,45 +2455,44 @@ test('scan 在途失效:AbortSignal 触发后停止后续会话', async () => {
   assert.deepEqual(h.resumed, [])
 })
 
-test('投递 followup 短暂失败:live agent 保留待重排并下一轮重试', async () => {
+test('followup 失败保留待重排,下一轮投递成功后才恢复 paused 目标', async () => {
+  const resumedGoals = []
   const h = createHarness({
     records: [record('s1', danglingTail)],
     sendFailures: { s1: 1 },
+    goals: {
+      get: () => ({ id: 'g1', revision: 7, phase: 'paused' }),
+      resume: (agent, ref) => resumedGoals.push({ agent: agent.id, ref, sent: h.sent.length }),
+    },
   })
   const pendingTakeovers = new Map()
-  const seen = new Set()
-  const first = await scanStoredSessions({
+  const args = {
     ctx: h.ctx,
     config: resolveConfig(),
     createUserMessage: (options) => ({ id: 'auto-1', ...options }),
     now: () => NOW,
     scanDirectory: () => undefined,
     pendingTakeovers,
-    seen,
-  })
+    seen: new Set(),
+  }
+  const first = await scanStoredSessions(args)
   assert.equal(first.resumed, 0)
   assert.equal(first.complete, false, '本次投递失败不能宣称扫完')
-  assert.equal(pendingTakeovers.has('s1'), true, '失败投递必须保留待重排')
+  assert.equal(pendingTakeovers.get('s1')?.at, NOW, '待重排条目和跨代过期判断须用同一时钟')
   assert.equal(h.sent.length, 0)
+  assert.deepEqual(resumedGoals, [])
 
-  const retry = await scanStoredSessions({
-    ctx: h.ctx,
-    config: resolveConfig(),
-    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => NOW,
-    scanDirectory: () => undefined,
-    pendingTakeovers,
-    seen,
-  })
+  const retry = await scanStoredSessions(args)
   assert.equal(retry.resumed, 1)
-  assert.equal(h.sent.length, 1, '下一轮必须重试同一条恢复消息')
+  assert.deepEqual(h.sent.map((item) => item.via), ['followup'])
+  assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 7 }, sent: 1 }])
   assert.equal(pendingTakeovers.has('s1'), false)
 })
 
-test('active 目标即使队列有输入也不干预', async () => {
+test('物化后才发现 active,即使缺 revision 也跳过带队列的正常收尾', async () => {
   const resumedGoals = []
   const goals = {
-    get: () => ({ id: 'g1', revision: 2, phase: 'active', activation: 'armed' }),
+    get: () => ({ phase: 'active', activation: 'disarmed' }),
     resume: (agent, ref) => resumedGoals.push(ref),
   }
   const events = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
@@ -2434,7 +2504,9 @@ test('active 目标即使队列有输入也不干预', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 0, 'active 目标一票否决,排队输入也不例外')
+  assert.deepEqual(h.resumed, ['s1'])
+  assert.equal(result.complete, true)
+  assert.equal(result.resumed, 0, '正常收尾的队列交给 driver')
   assert.equal(h.sent.length, 0)
   assert.deepEqual(resumedGoals, [])
 })
@@ -2702,38 +2774,37 @@ test('实际发送前 agent 被换掉且 journal 已接管:裁决权归引擎', 
   assert.equal(result.complete, true, '已裁决收口')
 })
 
-test('队列投递统一走 submitRecovery:unsafe 不算投递成功且不再重试', async () => {
-  const events = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
-  const attempts = []
-  const h = createHarness({ records: [record('s1', events)] })
-  const resume = h.ctx.agents.resume
-  h.ctx.agents.resume = async (options) => {
-    const result = await resume(options)
-    const agent = h.agentsById.get('s1')
-    agent.inbox = { nextTurn: [{ ...queuedMessage(99), source: { kind: 'keep-working:wake' } }] }
-    agent.inbox.splice = undefined
-    agent.steer = (message) => attempts.push(message)
-    return result
+test('冷扫插队保留真人排队和旧唤醒,下一轮不重发', async () => {
+  const wake = { ...queuedMessage(6, '[keepWork] 唤醒'), source: { kind: 'keep-working:wake' } }
+  const queue = [queuedMessage(5, 'A'), wake, queuedMessage(7, 'B')]
+  const h = createHarness({ records: [record('s1', [...openTail, inboxSpliced(5, 'next-turn', queue)])] })
+  const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
+  agent.inbox.nextTurn = structuredClone(queue)
+  const before = structuredClone(queue)
+  const args = {
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined, seen: new Set(),
   }
-  const seen = new Set()
-  const first = await scanStoredSessions({
-    ctx: h.ctx,
-    config: resolveConfig(),
-    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => NOW,
-    scanDirectory: () => undefined,
-    seen,
+  assert.equal((await scanStoredSessions(args)).resumed, 1)
+  assert.equal((await scanStoredSessions(args)).resumed, 0)
+  assert.deepEqual(h.sent.map(({ id, via }) => [id, via]), [['s1', 'steer']])
+  assert.equal(textOf(h.sent[0]), '[keepWork] 继续')
+  assert.deepEqual(agent.inbox.nextTurn, before)
+})
+
+test('仅有旧唤醒:无回合不拉起,未闭合回合仍按非空队列插队', async () => {
+  const wake = { ...queuedMessage(4, '[keepWork] 唤醒'), source: { kind: 'keep-working:wake' } }
+  const h = createHarness({ records: [
+    record('no-turn', [inboxSpliced(1, 'next-turn', [wake])]),
+    record('no-step-turn', [stepInput(1, 'keep-working:wake')]),
+    record('unfinished', [...danglingTail, inboxSpliced(4, 'next-turn', [wake])]),
+  ] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
   })
-  assert.equal(first.resumed, 0, 'unsafe 不得计为恢复')
-  assert.deepEqual(attempts, [], 'unsafe 时不叠加 steer')
-  const retry = await scanStoredSessions({
-    ctx: h.ctx,
-    config: resolveConfig(),
-    createUserMessage: (options) => ({ id: 'auto-2', ...options }),
-    now: () => NOW,
-    scanDirectory: () => undefined,
-    seen,
-  })
-  assert.equal(retry.resumed, 0)
-  assert.deepEqual(attempts, [], 'unsafe 不是失败重试路径,下一轮也不重投')
+  assert.equal(result.scanned, 3)
+  assert.deepEqual(h.resumed, ['unfinished'])
+  assert.deepEqual(h.sent.map(({ id, via }) => [id, via]), [['unfinished', 'steer']])
+  assert.equal(textOf(h.sent[0]), '[keepWork] 继续')
 })

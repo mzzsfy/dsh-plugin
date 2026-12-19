@@ -5,43 +5,24 @@
  * 发送额度驻留内存；未完成投递的会话边界和消息 ID 由插件日志跨代保留。
  */
 
-import {
-  closureVerdict,
-  declaredClosure,
-  humanJoinedTurn,
-  tailAssistantText,
-  turnInitiator,
-  turnSlice,
-} from './closure.mjs'
+import { matchMarker, turnSnapshot } from './closure.mjs'
 import { isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { parseFailureFacts } from './failure.mjs'
-import { goalOwnsRecovery, goalResumable, rearmGoal } from './goal.mjs'
+import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
 import {
   attemptsIn,
   createGoalGate,
   goalGateBlock,
   markGoalFailure,
   markGoalProgress,
-  markGoalResume,
   messagesIn,
   producedEvidence,
 } from './goal-gate.mjs'
-import { hasPendingMessage, pendingAfterFailure, pendingInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, submitRecovery, tailInbox, WAKE_SOURCE, RESUME_SOURCE } from './inbox.mjs'
+import { hasPendingMessage, pendingAfterFailure, QUEUED_RESUME_TEXT, submitRecovery, RESUME_SOURCE } from './inbox.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { coldResumeReason, goalViewOf, resumeText, tailVerdict } from './scan.mjs'
 import { randomUUID } from 'node:crypto'
-
-/**
- * 会停住 agent 的回合终态。
- *
- * 宿主的错误回合在 `turn()` 里抛出,不会再进下一回合,durable inbox 里排队的输入
- * 因此没人消费;这些终态的实时判定必须自己插队唤醒。
- */
-const QUEUE_RECOVERY_KINDS = new Set(['error', 'max-tokens', 'interrupted', 'blocked'])
-
-/** 需要把会话交回 goal driver 的恢复决定。 */
-const wantsGoalHandoff = (decision) => decision?.goalDriven === true || decision?.handoff === true
 
 /** 自己发出的消息 id 只保留近期,避免长期驻留。 */
 const SENT_ID_MEMORY = 50
@@ -51,9 +32,6 @@ const OFFLINE_RELEASE_ATTEMPTS = 20
 
 /** 恢复消息入队后到这里复核是否真的开出了回合。 */
 const ADMIT_VERIFY_MS = 1_000
-
-/** 等待会话空闲的接回间隔下限,与普通恢复冷却分离。 */
-const GOAL_BUSY_RETRY_MIN_MS = 1_000
 
 /** 会话事件读取失败的退避;读不到事件时判定作废,重试才能补上。 */
 const OBSERVE_RETRY_MS = [2_000, 10_000, 30_000]
@@ -146,7 +124,6 @@ export function createEngine({
     const entry = state.recovery
     const { id } = entry
     state.recovery = undefined
-    state.handoffPending = false
     clearAdmitVerify(state)
     const retired = { ...entry, retired: true }
     if (changeJournal(id, retired) === false) {
@@ -162,15 +139,12 @@ export function createEngine({
       state = {
         consecutive: 0,
         lastAttemptAt: 0,
-        // 目标接回闸门:连续零产出到顶就停下等人工
+        // 零产出闸门:连续零产出到顶就停下等人工
         goalGate: createGoalGate(),
-        goalRetryTimer: undefined,
         pendingTimer: undefined,
         verifyTimer: undefined,
-        /** 因宿主释放 agent 而中止的本回合旧 agent:不得再向它投递或交回目标。 */
+        /** 因宿主释放 agent 而中止的本回合旧 agent:不得再向它投递。 */
         dying: undefined,
-        /** 因等待替换 agent 而推迟的目标交接,换上新 agent 后仍需补做。 */
-        handoffPending: false,
         pending: undefined,
         sentIds: new Set(),
         // 连续离线探测次数:达到阈值放行一次,避免探测口径把恢复永久挂住
@@ -179,6 +153,8 @@ export function createEngine({
         version: 0,
         // 已计过零产出的回合:按回合号去重,观察重试不重复计数
         zeroCountedTurn: undefined,
+        // 已对账作废的回执边界:同边界冷扫不得借同一尾态再发
+        reconciledSeq: undefined,
         // 已处理过的真人消息 id:同一真人消息退回后不重复重置计数
         seenHumanIds: new Set(),
         // 在途观察计数:回收闲置状态时不得删掉正在判定的会话
@@ -191,12 +167,17 @@ export function createEngine({
   }
 
   const hasRecovery = (state) => state.recovery !== undefined || state.pending !== undefined ||
-    state.pendingTimer !== undefined || state.verifyTimer !== undefined || state.busy > 0 ||
-    state.goalRetryTimer !== undefined
+    state.pendingTimer !== undefined || state.verifyTimer !== undefined || state.busy > 0
 
   function ownsRecovery(sessionId, events) {
     const state = states.get(sessionId)
     const receipt = state?.recovery ?? journalChanges.get(sessionId)
+    // 同代引擎已因连续零产出到顶停手的会话:冷扫、接管与 recoverFromScan 都不得再投;
+    // 新真人由 onSessionEvent 清零,有产出的回合由 handleTurnEnd 清零,不封后续恢复
+    if (state !== undefined && goalGateBlock(state.goalGate, config) !== undefined) return true
+    // 已对账作废的回执:同一边界不得借同一尾态再发;events 缺失不据此挡预筛
+    if (state?.reconciledSeq !== undefined && events !== undefined &&
+        boundaryOf(events)?.seq === state.reconciledSeq) return true
     // 冷扫先读尾态；同一个撤销回执不能拦住后来出现的新回合。
     if ((receipt?.cancelled || receipt?.retired) &&
         (events === undefined || boundaryOf(events)?.seq > receipt.seq)) return false
@@ -253,14 +234,6 @@ export function createEngine({
     log(`取消待发送(${why})`)
   }
 
-  /** 撤销冷却中的目标接回:人已停手,定时器到点再武装就是抢方向。 */
-  function cancelGoalRetry(state, why) {
-    if (state.goalRetryTimer === undefined) return
-    timers.clearTimeout(state.goalRetryTimer.timer)
-    state.goalRetryTimer = undefined
-    log(`取消目标接回(${why})`)
-  }
-
   function rememberSent(state, messageId) {
     state.sentIds.add(messageId)
     if (state.sentIds.size <= SENT_ID_MEMORY) return
@@ -271,46 +244,39 @@ export function createEngine({
   const isFreshHuman = (state, id) =>
     typeof id === 'string' && !state.sentIds.has(id) && !state.seenHumanIds.has(id)
 
-  function resetForHuman(sessionId, state, id) {
-    state.seenHumanIds.add(id)
-    if (state.consecutive > 0) log(`${sessionId}: 用户介入,连续计数清零`)
+  function resetRecoveryCounters(state) {
     state.consecutive = 0
     state.lastAttemptAt = 0
     markGoalProgress(state.goalGate)
   }
 
+  function resetForHuman(sessionId, state, id) {
+    state.seenHumanIds.add(id)
+    state.reconciledSeq = undefined
+    if (state.consecutive > 0) log(`${sessionId}: 用户介入,连续计数清零`)
+    resetRecoveryCounters(state)
+  }
 
   /** 按 turn/end 的原因给出动作;undefined 表示不恢复,{ closed } 表示正常结案。 */
-  function decideByReason(event, state, events) {
-    const turn = event.data?.turn
-    const reason = event.data?.reason ?? {}
+  function decideByReason(reason, { tailText, initiator }, active) {
+    const declared = () => !active && matchMarker(tailText) !== null
 
     switch (reason.kind) {
       case 'completed': {
-        // 末条 assistant 没有可见文本:回合是在没交代的情况下收尾的,按空回合处理
-        const answered = tailAssistantText(events, turn).trim() !== ''
-        // 关闭结案强制:末行标记仍算结案,交代过就算完成,只保留空回合恢复
-        if (!config.enforceClosure) {
-          if (closureVerdict(events, turn).closed) return { closed: true }
-          if (answered) return { closed: true, goalDriven: true }
+        // 即使不强制结案，末条没有可见文本时仍按空回合开关处理。
+        if (tailText.trim() === '') {
           return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
         }
-        if (closureVerdict(events, turn).closed) return { closed: true }
-        if (!answered) {
-          return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
-        }
-        // 系统发起的回合(子 agent 回灌、后台任务、定时唤醒)不追结案标记:
-        // 那个回合本来就是被事件拉起来的,没交代也不代表任务停住。
-        if (turnInitiator(events, turn) !== 'user') return undefined
-        // 交代过但没有结案标记:目标还在就继续,goalDriven 让续跑走目标路径而不是普通提醒
-        return { reason: 'closure', text: config.closureText, goalDriven: true }
+        if (!config.enforceClosure || matchMarker(tailText) !== null) return { closed: true }
+        // 系统发起的回合不追结案标记。
+        if (initiator !== 'user') return undefined
+        return { reason: 'closure', text: config.closureText }
       }
       case 'error': {
-        // 失败回合是被打断的,不是模型自愿收尾,只有末行标记才算声明。
-        if (declaredClosure(events, turn)) return { closed: true }
+        if (declared()) return { closed: true }
+        // 错误详情只用于填充文案，解析失败也不放弃恢复。
         const failure = parseFailureFacts(reason.error)
         if (failure === undefined) {
-          // 载荷形状不认识也必须恢复:静默放弃是排查成本最高的失败方式
           log(`错误载荷无法解析,按临时错误恢复: ${JSON.stringify(reason.error)?.slice(0, 200)}`)
         }
         const facts = failure ?? { code: 'UNKNOWN', message: '错误载荷无法解析' }
@@ -321,66 +287,42 @@ export function createEngine({
             message: facts.message,
             status: facts.status,
           }),
-          // 宿主在 agent/error 时会 disarm 目标:不交回目标路径,接回就永远没人做
-          goalDriven: true,
         }
       }
       case 'max-tokens':
-        if (declaredClosure(events, turn)) return { closed: true }
+        if (declared()) return { closed: true }
         return { reason: 'max-tokens', text: config.continueTextMaxTokens }
       case 'interrupted':
         return { reason: 'interrupted', text: config.continueTextInterrupted }
       case 'aborted': {
         if (!isHostCancel(reason)) return undefined
-        return { reason: 'interrupted', text: config.continueTextInterrupted, handoff: true }
+        return { reason: 'interrupted', text: config.continueTextInterrupted }
       }
       // blocked 不是模型的结案声明,而是宿主 pre-step 被拒(维护闸门、目标预约竞争):
-      // 拒绝落在两个 step 之间,等价于中断;归档与子会话由 handBackToGoal 排除
+      // 拒绝落在两个 step 之间,等价于中断;归档与子会话在投递前由各自闸门排除
       case 'blocked': {
-        if (declaredClosure(events, turn)) return { closed: true }
-        return { reason: 'interrupted', text: config.continueTextInterrupted, goalDriven: true }
+        if (declared()) return { closed: true }
+        return { reason: 'interrupted', text: config.continueTextInterrupted }
       }
       default:
         return undefined
     }
   }
 
-  /**
-   * 队列优先于一切恢复护栏。
-   *
-   * 失败类终态(报错、截断、中断、宿主拒绝)不唤醒 durable inbox,里面排着的是
-   * 人的指令:被连续上限、错误分类或结案标记挡住就永远躺在队列里。队列里有人的
-   * 内容时它自己就是下一步要执行的事,只插一句空唤醒把它带起来,不再追加恢复文案。
-   */
-  function recoveryTail(event, state, events) {
+  /** 异常收尾时待处理输入优先于末行标记；正常收尾时队列只改变已有恢复的投递方式。 */
+  function recoveryTail(event, events, goalView, snapshot = turnSnapshot(events, event?.data?.turn)) {
+    const wasActive = goalOwnsRecovery(goalView)
     const reason = event?.data?.reason ?? {}
-    const decision = event === undefined ? undefined : decideByReason(event, state, events)
-    // 正常结束由宿主自己消费队列,再补一条就是重复回合
-    if (reason.kind === 'completed') return decision
-    const recoverable =
-      QUEUE_RECOVERY_KINDS.has(reason.kind) ||
-      // 只有宿主级取消(重启、账号态失效)才算中断;用户点停止保留队列等自己处理
-      isHostCancel(reason)
-    if (!recoverable) return decision
-    const inbox = pendingInbox(events)
-    if (inbox.content > 0) {
-      // 队列里排着人的指令,结案标记也不能让队列躺着
-      return { reason: 'queued', text: QUEUE_WAKE_TEXT, queued: true, wakeOnly: true }
-    }
-    // next-step 里漏网的子 agent 回灌:失败回合已把驱动置 idle,没有步骤边界 claim 它,
-    // 下一次唤醒时作为 next-step 输入被同一批判取;空唤醒能把它带起来
-    if (pendingAfterFailure(events).content > 0) {
-      return { reason: 'queued', text: QUEUE_WAKE_TEXT, queued: true, wakeOnly: true }
-    }
-    return decision
+    const decision = decideByReason(reason, snapshot, wasActive)
+    if (decision === undefined) return undefined
+    const completed = reason.kind === 'completed'
+    if (completed && decision.closed === true) return decision
+    if (!completed && !isRecoveryBoundary(event)) return decision
+    if (pendingAfterFailure(events).count === 0) return { wasActive, ...decision }
+    // 正常收尾保留原理由，插队也不能漏计 silent 的零产出。
+    return { reason: completed ? decision.reason : 'queued', text: QUEUED_RESUME_TEXT, queued: true, wasActive }
   }
 
-  /**
-   * 投递恢复消息。
-   *
-   * 拿不到 live agent 不能直接丢弃:关标签页/切会话的窗口里 agent 可能正被回收,
-   * 稍后重试就能投出去,直接放弃等于把这次恢复永久抹掉。
-   */
   function boundaryOf(events) {
     return events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
   }
@@ -390,6 +332,16 @@ export function createEngine({
     if (boundary === undefined || boundary.seq < recovery.seq) throw new Error('观察切面尚未追到待补发回合')
     if (boundary.type !== (recovery.open ? 'turn/start' : 'turn/end') ||
         boundary.seq !== recovery.seq || boundary.data?.turn !== recovery.turn) return 'superseded'
+    // 复核补投的插队一旦出现(入队或被消费),这次恢复即告完成:
+    // 不随原件退回或移出而重复补投,先于原件对账判定,避免被遮蔽。
+    const verifyId = recovery.verifyMessageId
+    if (typeof verifyId === 'string' && verifyId !== '') {
+      for (let index = events.length - 1; index >= 0 && events[index].seq > recovery.seq; index -= 1) {
+        const { type, data } = events[index]
+        if (type === 'user/message' && data?.id === verifyId) return 'superseded'
+        if (type === 'agent/inbox/spliced' && data?.inserted?.some((message) => message.id === verifyId)) return 'superseded'
+      }
+    }
     // 真人消息真正消费才取消，单纯排队仍应该唤醒。一次投递已受理则不再重复。
     for (let index = events.length - 1; index >= 0 && events[index].seq > recovery.seq; index -= 1) {
       const { type, data } = events[index]
@@ -403,17 +355,25 @@ export function createEngine({
     return 'pending'
   }
 
-  function settleObserved(state, events) {
-    if (state.recovery === undefined) return false
-    const status = recoveryStatus(events, state.recovery)
+  function reconcileRecovery(state, events) {
+    const recovery = state.recovery
+    const status = recoveryStatus(events, recovery)
     if (status === 'superseded') {
+      // 只封住旧回执的边界，不阻挡新回合；新真人介入也会解除防重。
+      state.reconciledSeq = recovery.seq
       finishRecovery(state)
-      return true
     }
-    if (state.recovery.cancelled) return true
+    return status
+  }
+
+  function settleObserved(state, events) {
+    const recovery = state.recovery
+    if (recovery === undefined) return false
+    const status = reconcileRecovery(state, events)
+    if (status === 'superseded' || recovery.cancelled) return true
     if (status === 'admitted') {
-      log(`${state.recovery.id}: 补发已入队，复核是否真的开出了回合`)
-      scheduleAdmitVerify({ id: state.recovery.id }, state, state.recovery, ADMIT_VERIFY_MS)
+      log(`${recovery.id}: 补发已入队，复核是否真的开出了回合`)
+      scheduleAdmitVerify({ id: recovery.id }, state, recovery, ADMIT_VERIFY_MS)
     }
     return status !== 'pending'
   }
@@ -436,7 +396,7 @@ export function createEngine({
 
   /**
    * 入队不等于已开回合:宿主在 agent 释放窗口里会把唤醒吞掉,消息留在 durable inbox。
-   * 复核到那一刻仍未开回合时,对当前空闲 agent 补一次空唤醒;目标会话优先交回 driver。
+   * 复核到那一刻仍未开回合时,对当前空闲 agent 补一次插队继续。
    */
   async function verifyAdmitted(session, state, recovery, attempt) {
     if (disposed || config.paused || recovery.cancelled || state.recovery !== recovery) return
@@ -449,11 +409,8 @@ export function createEngine({
         finishRecovery(state)
         return
       }
-      const status = recoveryStatus(observed.events, recovery)
-      if (status === 'superseded') {
-        finishRecovery(state)
-        return
-      }
+      const status = reconcileRecovery(state, observed.events)
+      if (status === 'superseded') return
       if (status === 'pending') {
         if (state.pending !== undefined || state.pendingTimer !== undefined) {
           scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
@@ -472,7 +429,7 @@ export function createEngine({
         scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
         return
       }
-      if (isSessionArchived(session.id, true)) {
+      if (isSessionArchived(session.id)) {
         finishRecovery(state)
         return
       }
@@ -487,7 +444,7 @@ export function createEngine({
         finishRecovery(state)
         return
       }
-      if (isSessionArchived(session.id, true)) {
+      if (isSessionArchived(session.id)) {
         finishRecovery(state)
         return
       }
@@ -502,14 +459,22 @@ export function createEngine({
       const latestObservation = await observeSession(session.id)
       if (disposed || config.paused || state.recovery !== recovery) return
       if (latestObservation === undefined) throw new Error('会话观察未就绪')
+      // 末读按原始回执复核:撤销、新边界、已消费一律清账,不借无关输入续投
+      const latestStatus = reconcileRecovery(state, latestObservation.events)
+      if (latestStatus === 'superseded') return
+      if (latestStatus !== 'admitted') {
+        scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
+        return
+      }
       const boundary = boundaryOf(latestObservation.events)
       const decision = boundary === undefined ? undefined : latestDecision(boundary, state, latestObservation.events)
-      if (decision?.closed === true) {
+      // 活动目标正常收尾不归插件管;结案决定没有恢复文案,都直接收口
+      if (decision === undefined || decision.closed === true) {
         finishRecovery(state)
         return
       }
       const liveAgent = ctx.agents.get(session.id)
-      if (liveAgent !== agent || isSessionArchived(session.id, true) || isSubagent(liveAgent?.session ?? session) ||
+      if (liveAgent !== agent || isSessionArchived(session.id) || isSubagent(liveAgent?.session ?? session) ||
           liveAgent?.status === 'running') {
         scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
         return
@@ -520,44 +485,20 @@ export function createEngine({
         scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
         return
       }
-      const inbox = tailInbox(latestObservation.events, recovery.messageId)
-      const ownPending = recovery.messageId !== undefined && hasPendingMessage(latestObservation.events, recovery.messageId)
-      if (inbox.count === 0 && !ownPending) {
-        finishRecovery(state)
-        return
-      }
-      let goal
-      try {
-        goal = ctx.get('goals')?.get(liveAgent)
-      } catch (error) {
-        scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
-        return
-      }
-      if (goalOwnsRecovery(goal) || (goal?.phase === 'paused' && !config.resumePausedGoals)) {
-        finishRecovery(state)
-        return
-      }
-      // 恢复消息自己也算 durable inbox 内容,只把它以外的排队输入当成人优先
-      if (inbox.content === 0) {
-        const fallback = { reason: 'goal', text: config.continueTextInterrupted, goalDriven: true }
-        if (handBackToGoal({ id: session.id, header: latestObservation.header }, state, decision ?? fallback)) {
-          finishRecovery(state)
-          return
-        }
-      }
+      // 原件已被 latestStatus 证明仍在队列,不再重复全量检查;直接按待处理补投一次插队继续
+      // 无 V 证据才走到这里:旧编号无论残留与否都被新编号覆盖,只落盘一次
       const message = createUserMessage({
-        content: [{ type: 'text', text: QUEUE_WAKE_TEXT }],
-        source: { kind: WAKE_SOURCE },
+        content: [{ type: 'text', text: QUEUED_RESUME_TEXT }],
+        source: { kind: RESUME_SOURCE },
       })
-      if (ctx.agents.get(session.id) !== agent || isSessionArchived(session.id, true)) return
+      recovery.verifyMessageId = message.id
+      saveRecovery(state)
+      if (ctx.agents.get(session.id) !== agent || isSessionArchived(session.id)) return
       rememberSent(state, message.id)
-      const submitted = submitRecovery(agent, message, true, (reason) => log(`${session.id}: ${reason}`))
-      if (submitted !== 'submitted') {
-        finishRecovery(state)
-        return
-      }
+      // 提交错误向上传播,由复核链路的退避重试接住;目标恢复由入口在投递成功后处理
+      submitRecovery(ctx, agent, message, true, config)
       state.lastAttemptAt = now()
-      log(`${session.id}: 补发已入队但未开回合,已补唤醒`)
+      log(`${session.id}: 补发已入队但未开回合,已插队继续`)
     } catch (error) {
       if (!disposed && !config.paused && state.recovery === recovery) {
         scheduleAdmitVerify(session, state, recovery, retryDelay(attempt), attempt + 1)
@@ -581,36 +522,31 @@ export function createEngine({
     return state.dying !== undefined && agent === state.dying ? undefined : agent
   }
 
-  function latestDecision(event, state, events) {
-    if (!state.recovery?.cold) return recoveryTail(event, state, events)
+  function coldDecision(events, goalView) {
     const verdict = tailVerdict(events, now(), config, undefined, false)
-    if (!verdict.startsWith('resume:')) return undefined
-    // 冷恢复重判补目标口径:journal 接管的冷扫条目在引擎里重试时,
-    // 目标相位按同一事件流折叠重判,事件里没有 goal/change 时回退 live goals 服务
-    // (实时面存在 agent,服务视图比事件折叠更权威),active 一律不干预(undefined 即放弃投递)
-    let goalView = goalViewOf(events)
-    if (goalView === undefined) {
-      try {
-        const agent = ctx.agents.get(state.recovery.id)
-        goalView = agent === undefined ? undefined : ctx.get('goals')?.get(agent)
-      } catch { goalView = undefined }
+    // 冷扫裁决 undefined 即不归本插件恢复,不回退原判
+    const resumed = coldResumeReason(events, verdict, goalView)
+    if (resumed === undefined) return undefined
+    // 插队由扫描理由本身决定,不二次扫队列;无恢复理由时即便只剩旧唤醒也不新增独立恢复
+    const queued = resumed === 'resume:queued'
+    return {
+      reason: resumed,
+      text: queued ? QUEUED_RESUME_TEXT : resumeText(config, resumed),
+      queued,
+      wasActive: goalOwnsRecovery(goalView),
     }
-    const goalVerdict = coldResumeReason(events, verdict, goalView, config)
-    const resumed = goalVerdict ?? verdict
-    if (!resumed.startsWith('resume:')) return undefined
-    // 队列里还有别人的内容:只唤醒,不再追加恢复文案
-    if (resumed === 'resume:queued' && tailInbox(events).content > 0) {
-      return { reason: resumed, text: resumeText(config, resumed), queued: true }
-    }
-    // 目标口径让位于真人排队输入:只唤醒,队列清空后才按相位接回
-    if (resumed.startsWith('resume:goal:') && tailInbox(events).content > 0) {
-      return { reason: resumed, text: QUEUE_WAKE_TEXT, queued: true, wakeOnly: true }
-    }
-    // 目标口径的普通回落与实时路径同构:带 goalDriven 走交回 driver,交不回才补文案
-    if (resumed.startsWith('resume:goal:')) {
-      return { reason: resumed, text: resumeText(config, resumed), goalDriven: true }
-    }
-    return { reason: resumed, text: resumeText(config, resumed), queued: resumed === 'resume:queued' }
+  }
+
+  function latestDecision(event, state, events, snapshot) {
+    const agent = state.recovery && ctx.agents.get(state.recovery.id)
+    const goals = ctx.get('goals')
+    let view
+    if (agent && agent !== state.dying && goals) view = goals.get(agent)
+    if (view === undefined) view = goalViewOf(events)
+    // 活动目标正常收尾不归插件管;异常边界照常给出恢复决定
+    if (goalOwnsRecovery(view) && !isRecoveryBoundary(event)) return undefined
+    if (state.recovery?.cold) return coldDecision(events, view)
+    return recoveryTail(event, events, view, snapshot)
   }
 
   function fire(session, state, decision, attempt = 0) {
@@ -628,7 +564,7 @@ export function createEngine({
 
     function canSubmit(agent, cursor) {
       if (!current()) return false
-      if (isSessionArchived(session.id, true) || isSubagent(agent.session ?? session)) {
+      if (isSessionArchived(session.id) || isSubagent(agent.session ?? session)) {
         finish()
         return false
       }
@@ -640,6 +576,21 @@ export function createEngine({
       return current()
     }
 
+    /**
+     * 判定时与投递前目标 active 相位必须一致:单向外翻(转 paused/清目标)作废原提醒,
+     * 内翻(无/paused/blocked → active)后正常收尾归 driver。翻转一律走重读分支按
+     * 最新裁决重判;目标读取抛错按翻转处理,归属未明不投递。
+     */
+    function activeFlipped(agent, decision) {
+      const goals = ctx.get('goals')
+      if (goals === undefined) return false
+      try {
+        return Boolean(decision.wasActive) !== goalOwnsRecovery(goals.get(agent))
+      } catch {
+        return true
+      }
+    }
+
     function deliver(agent, latest, cursor) {
       if (!canSubmit(agent, cursor)) return
       if (state.dying !== undefined && state.dying !== agent) state.dying = undefined
@@ -647,25 +598,12 @@ export function createEngine({
         finish()
         return
       }
-      // 目标已交给 driver 时不再补第二条消息,队列里的输入留给 driver 排的下一轮
-      const goal = ctx.get('goals')?.get(agent)
-      if (goalOwnsRecovery(goal) || (goal?.phase === 'paused' && !config.resumePausedGoals)) {
-        finish()
-        return
-      }
-      if (latest.queued !== true && state.handoffPending && wantsGoalHandoff(latest) &&
-          handBackToGoal(session, state, latest)) {
-        state.handoffPending = false
-        finish()
-        return
-      }
-      state.handoffPending = false
-      if (isSessionArchived(session.id, true) || ctx.agents.get(session.id) !== agent) return
-      // 唤醒只把队列带起来,要做什么由队列内容承载;其余按尾态文案投递
-      const waking = latest.wakeOnly === true || latest.queued === true
+      if (isSessionArchived(session.id) || ctx.agents.get(session.id) !== agent) return
+      // 排队有别人输入就插队「继续」,其余按尾态文案投递;目标恢复由 submitRecovery 在投递成功后处理
+      const queued = latest.queued === true
       const message = createUserMessage({
-        content: [{ type: 'text', text: waking ? QUEUE_WAKE_TEXT : latest.text }],
-        source: { kind: waking ? WAKE_SOURCE : RESUME_SOURCE },
+        content: [{ type: 'text', text: queued ? QUEUED_RESUME_TEXT : latest.text }],
+        source: { kind: RESUME_SOURCE },
       })
       if (!current()) return
       if (recovery !== undefined) {
@@ -673,19 +611,11 @@ export function createEngine({
         saveRecovery(state)
       }
       if (!canSubmit(agent, cursor)) return
-      if (isSessionArchived(session.id, true) || ctx.agents.get(session.id) !== agent) return
-      const liveGoal = ctx.get('goals')?.get(agent)
-      if (goalOwnsRecovery(liveGoal) || (liveGoal?.phase === 'paused' && !config.resumePausedGoals)) {
-        finish()
-        return
-      }
+      if (isSessionArchived(session.id) || ctx.agents.get(session.id) !== agent) return
       // 投递可同步触发新回合，先登记消息来源。
       rememberSent(state, message.id)
-      const submitted = submitRecovery(agent, message, waking, (reason) => log(`${session.id}: ${reason}`))
-      if (submitted !== 'submitted') {
-        finish()
-        return
-      }
+      // 提交错误向上传播,由 fire 的 failed 重试接住;目标恢复由入口在投递成功后处理
+      submitRecovery(ctx, agent, message, queued, config)
       // 入队不等于已唤醒。下一回合开始才清除记录；此间冷扫不能再投一条。
       if (journal === undefined) finish()
       else if (current()) state.pending = undefined
@@ -695,7 +625,7 @@ export function createEngine({
     }
 
     try {
-      if (isSessionArchived(session.id, true)) {
+      if (isSessionArchived(session.id)) {
         finish()
         return
       }
@@ -703,7 +633,9 @@ export function createEngine({
       if (state.dying !== undefined && agent === state.dying) throw new Error('会话 agent 正在释放')
       if (agent?.status === 'running') throw new Error('仍在执行')
       const nextSeq = agent?.session?.seq ?? session.seq
-      const needsRead = attempt > 0 || (Number.isSafeInteger(nextSeq) && nextSeq - 1 !== state.cursor)
+      const stale = Number.isSafeInteger(nextSeq) && nextSeq - 1 !== state.cursor
+      // agent 不存在时无法比相位,先走重读真分支
+      const needsRead = attempt > 0 || stale || agent === undefined || activeFlipped(agent, decision)
       if (agent !== undefined && !needsRead) {
         deliver(agent, decision, state.cursor)
         return
@@ -721,7 +653,7 @@ export function createEngine({
           state.pending = undefined
           return
         }
-        if (isSessionArchived(session.id, true)) {
+        if (isSessionArchived(session.id)) {
           finish()
           return
         }
@@ -785,6 +717,18 @@ export function createEngine({
     )
   }
 
+  // 预登记只估算；观察后正式调度再按当前额度和配置复算，且只在此时告警。
+  function recoveryDelay(state, session, dueAt) {
+    const capped = state.consecutive >= config.maxConsecutive
+    if (capped && session !== undefined) log(`${session.id}: 已超快重试额度 ${config.maxConsecutive},按低频继续`)
+    const cooldown = capped
+      ? Math.max(config.backoffMaxMs, config.cooldownMs)
+      : cooldownFor(config, state.consecutive)
+    // 墙钟回拨会让 now() - lastAttemptAt 变负,按 0 处理,避免冷却被放大
+    const elapsed = Math.max(0, now() - state.lastAttemptAt)
+    return dueAt === undefined ? Math.max(config.graceMs, cooldown - elapsed) : Math.max(0, dueAt - now())
+  }
+
   function schedule(session, state, decision, events, dueAt) {
     if (disposed || config.paused) return
     if (isSubagent(session)) return
@@ -792,16 +736,7 @@ export function createEngine({
       log(`${session.id}: 已有在途决定,丢弃本次(${decision.reason})`)
       return
     }
-    // 超过快重试额度仍不彻底停手:低频继续,但计数仍按连续上限推进。
-    // 超过快重试额度后按低频退避,但不完全停手。
-    const capped = state.consecutive >= config.maxConsecutive
-    if (capped) log(`${session.id}: 已超快重试额度 ${config.maxConsecutive},按低频继续`)
-    const cooldown = capped
-      ? Math.max(config.backoffMaxMs, config.cooldownMs)
-      : cooldownFor(config, state.consecutive)
-    // 墙钟回拨会让 now() - lastAttemptAt 变负,按 0 处理,避免冷却被放大
-    const elapsed = Math.max(0, now() - state.lastAttemptAt)
-    const delay = dueAt === undefined ? Math.max(config.graceMs, cooldown - elapsed) : Math.max(0, dueAt - now())
+    const delay = recoveryDelay(state, session, dueAt)
     state.pending = decision
     state.cursor = events.at(-1)?.seq ?? -1
     if (state.recovery !== undefined) {
@@ -812,28 +747,6 @@ export function createEngine({
       state.pendingTimer = undefined
       return settle(session, state, decision)
     }, delay)
-  }
-
-  /** 会话是否带目标:没有目标时目标交接路径不参与。 */
-  function hasGoal(session) {
-    const agent = ctx.agents.get(session.id)
-    if (agent === undefined) return false
-    try {
-      return ctx.get('goals')?.get(agent) !== undefined
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * 目标刚被接回、driver 还在排轮。
-   *
-   * driver 会一次性排完目标直到宿主自己的 driverTurn 上限,这个空窗里补消息只会
-   * 白跑一个回合;真到了回合结束,driver 该排的早就排了。
-   */
-  function driverPending(state) {
-    const gate = state.goalGate
-    return gate.lastResumeAt !== 0 && Math.max(0, now() - gate.lastResumeAt) < config.cooldownMs
   }
 
   function onSessionEvent(session, event) {
@@ -867,17 +780,11 @@ export function createEngine({
           const agent = ctx.agents.get(session.id)
           if (agent !== undefined) state.dying = agent
         }
-        if (reason?.kind === 'aborted' && !isHostCancel(reason)) {
-          cancelGoalRetry(state, '用户中断')
-          return
-        }
+        if (reason?.kind === 'aborted' && !isHostCancel(reason)) return
         if (config.paused || isSubagent(session)) return
         const turn = event.data?.turn
         if (Number.isSafeInteger(event.seq) && Number.isSafeInteger(turn)) {
-          const cooldown = state.consecutive >= config.maxConsecutive
-            ? Math.max(config.backoffMaxMs, config.cooldownMs)
-            : cooldownFor(config, state.consecutive)
-          const delay = Math.max(config.graceMs, cooldown - Math.max(0, now() - state.lastAttemptAt))
+          const delay = recoveryDelay(state)
           state.recovery = { id: session.id, seq: event.seq, turn, dueAt: now() + delay }
         }
         return observeTurnEnd(session, state, event, state.version)
@@ -887,133 +794,12 @@ export function createEngine({
     }
   }
 
-  let archiveWarned = false
-  /** 归档集合只读:读不到按未归档处理,写操作的方向性由 scan 负责。 */
-  function isSessionArchived(sessionId, strict = false) {
-    try {
-      const registry = ctx.get('workspaceRegistry')
-      const ids = registry?.archivedSessionIds
-      if (typeof ids?.[Symbol.iterator] !== 'function') {
-        if (strict) throw new Error('归档集合未就绪')
-        return false
-      }
-      for (const id of ids) if (id === sessionId) return true
-      return false
-    } catch (error) {
-      if (strict) throw error
-      // 旧目标接回路径保留既有归档判定。
-      if (!archiveWarned) {
-        archiveWarned = true
-        log(`归档集合不可用,按未归档处理: ${error instanceof Error ? error.message : String(error)}`)
-      }
-      return false
-    }
-  }
-
-  /** 冷却到点再接一次:回落消息所在回合可能正常结束,不会再产生 blocked 事件。 */
-  function retryBlockedGoal(session, state, { goalId, decision }) {
-    if (disposed || config.paused || isSubagent(session)) return
-    if (isSessionArchived(session.id)) return
-    const goals = ctx.get('goals')
-    if (goals === undefined) return
-    const agent = ctx.agents.get(session.id)
-    if (agent === undefined) return
-    if (agent.status === 'running') {
-      scheduleGoalRetry(session, state, goalId, decision, Math.max(GOAL_BUSY_RETRY_MIN_MS, config.cooldownMs))
-      return
-    }
-    let view
-    try {
-      view = goals.get(agent)
-    } catch {
-      return
-    }
-    if (view?.id !== goalId) return
-    const blocked = goalGateBlock(state.goalGate, config)
-    if (blocked !== undefined) {
-      log(`${session.id}: ${blocked},冷却到点也不接回`)
-      return
-    }
-    const resumable = (view.phase === 'blocked') ||
-      (view.phase === 'paused' && config.resumePausedGoals === true)
-    if (!resumable || !rearmGoal(ctx, agent, config, view)) return
-    if (state.pending === decision) {
-      cancelPending(state, '已交回 goal 驱动')
-      finishRecovery(state)
-    }
-    markGoalResume(state.goalGate, now())
-    state.consecutive = 0
-    state.lastAttemptAt = 0
-    log(`${session.id}: 冷却结束,已交回 goal 驱动`)
-  }
-
-  function scheduleGoalRetry(session, state, goalId, decision, delayMs) {
-    const existing = state.goalRetryTimer
-    if (existing !== undefined && existing.goalId === goalId) {
-      existing.decision = decision
-      return
-    }
-    cancelGoalRetry(state, '目标已更换')
-    const retry = { goalId, decision, timer: undefined }
-    retry.timer = timers.setTimeout(() => {
-      state.goalRetryTimer = undefined
-      retryBlockedGoal(session, state, retry)
-    }, Math.max(0, delayMs))
-    state.goalRetryTimer = retry
-  }
-
-  function handBackToGoal(session, state, decision) {
-    if (disposed || config.paused) return false
-    if (isSubagent(session)) return true
-    if (isSessionArchived(session.id)) {
-      log(`${session.id}: 会话已归档,不恢复`)
-      return true
-    }
-    const goals = ctx.get('goals')
-    if (goals === undefined) return false
-    const agent = ctx.agents.get(session.id)
-    if (agent === undefined || (state.dying !== undefined && agent === state.dying)) return false
-    // 目标视图读不到说明暂不可判定:向上传播,由调用链的重试面暂缓,不得当成
-    // "没有目标"回落普通恢复——那会在目标归属未明时投递,抢走 driver 的方向
-    const view = goals.get(agent)
-    // 目标已清空:没有驱动方,按普通回合处理
-    if (view === undefined) return false
-    // driver 还在驱动:补消息会抢方向
-    if (goalOwnsRecovery(view)) {
-      log(`${session.id}: 目标 active 且已武装,交回 driver`)
-      return true
-    }
-    // 暂停是打断后的默认落点,不是人工决定:接回目标驱动
-    if (view.phase === 'paused' && !config.resumePausedGoals) {
-      log(`${session.id}: 目标已暂停,不接管`)
-      return true
-    }
-    // 连续零产出到顶:交回 driver 也只是白排一轮,停下等人工
-    const blocked = goalGateBlock(state.goalGate, config)
-    if (blocked !== undefined) {
-      log(`${session.id}: ${blocked},不再接回目标`)
-      return true
-    }
-    const elapsed = Math.max(0, now() - state.goalGate.lastResumeAt)
-    const cooled = state.goalGate.lastResumeAt === 0 || elapsed >= config.cooldownMs
-    // 重新武装:驱动的仍是同一条目标,成功时不另补目标轮,交给宿主轮次时机。
-    // active 目标由目标路径自己负责,插件不在这里重新武装或伪造目标轮。
-    const rearmable = cooled && goalResumable(view, config)
-    const rearmed = rearmable && rearmGoal(ctx, agent, config, view)
-    if (rearmed) {
-      cancelGoalRetry(state, '已交回 goal 驱动')
-      markGoalResume(state.goalGate, now())
-      state.consecutive = 0
-      log(`${session.id}: 已重新武装并交回 goal 驱动`)
-      return true
-    }
-    // 没发出去:冷却中按普通继续文案补一条,暂停目标到点再接。
-    // 非 active 目标禁止伪造目标轮:只能按真实状态延期或正常恢复。
-    if (view.phase === 'paused') {
-      log(`${session.id}: 目标接回冷却中,先补中断消息`)
-      scheduleGoalRetry(session, state, view.id, decision, Math.max(0, config.cooldownMs - elapsed))
-    }
-    decision.goalDriven = false
+  /** 归档集合只读:集合未就绪按异常处理,由调用链重试面暂缓,不做任何猜测。 */
+  function isSessionArchived(sessionId) {
+    const registry = ctx.get('workspaceRegistry')
+    const ids = registry?.archivedSessionIds
+    if (typeof ids?.[Symbol.iterator] !== 'function') throw new Error('归档集合未就绪')
+    for (const id of ids) if (id === sessionId) return true
     return false
   }
 
@@ -1036,11 +822,10 @@ export function createEngine({
       if (settleObserved(state, events)) return
       const boundary = event ?? boundaryOf(events)
       noteDyingAgent(session, state, boundary, events)
-      // 冷扫条目(journal 接管)的判定每次都从当前观察重算,不存在旧裁决残留,
-      // 目标交接不需要 realtime 的首轮限制
+      // 冷扫条目(journal 接管)的判定每次都从当前观察重算,不存在旧裁决残留;
+      // 目标恢复由投递入口在成功后处理,判定本身不再有目标交接分支
       handleTurnEnd(session, state, boundary, events,
-        event === undefined ? recovery?.dueAt : undefined,
-        (event !== undefined && attempt === 0) || recovery?.cold === true)
+        event === undefined ? recovery?.dueAt : undefined)
     } catch (error) {
       if (!current()) return
       retryRecovery(session.id, state, attempt, error, (next) => observeTurnEnd(session, state, event, version, next))
@@ -1063,88 +848,39 @@ export function createEngine({
     state.dying = live
   }
 
-  /**
-   * 这一回合有没有产出:可见文本、或收到过流式响应。
-   *
-   * 目标会话里两样都没有的回合是零产出(链路没通、首字没出),连续零产出由目标
-   * 闸门叫停,不再一轮接一轮地重试。
-   */
-  function turnProduced(events, turn) {
-    return producedEvidence({
-      tailText: tailAssistantText(events, turn),
-      attempts: attemptsIn(turnSlice(events, turn)),
-      messages: messagesIn(turnSlice(events, turn)),
-    })
-  }
-
-  function handleTurnEnd(session, state, event, events, dueAt, allowExistingGoalHandoff) {
+  function handleTurnEnd(session, state, event, events, dueAt) {
     const turn = event.data?.turn
     const reason = event.data?.reason ?? {}
-    if (reason.kind === 'aborted' && !isHostCancel(reason)) cancelGoalRetry(state, '用户中断')
+    const snapshot = turnSnapshot(events, turn)
     // 真人一开口就恢复额度:封顶不能把活人挡在外面。按消息 id 去重:同一 id
     // 的排队/退回/消费重放只算一次,插件自投递消息按 sentIds 排除。
-    for (const message of turnSlice(events, turn)) {
+    for (const message of snapshot.slice) {
       if (message?.type !== 'user/message' || message.data?.source?.kind !== 'user') continue
       const id = message.data?.id
       if (isFreshHuman(state, id)) resetForHuman(session.id, state, id)
     }
-    const produced = turnProduced(events, turn)
-    const decision = latestDecision(event, state, events)
-    // 正常结案或有产出代表本轮有效:清零连续计数与零产出计数,后续回合重新获得额度
-    if (decision?.closed === true) {
-      state.consecutive = 0
-      state.lastAttemptAt = 0
-      markGoalProgress(state.goalGate)
-      log(`${session.id}: 已结案,连续计数清零`)
-    } else if (produced) {
-      state.consecutive = 0
-      state.lastAttemptAt = 0
-      markGoalProgress(state.goalGate)
-      log(`${session.id}: 本轮有产出,退避与零产出计数清零`)
-    } else if (decision !== undefined && reason.kind !== 'completed') {
-      // 没换来产出的失败回合:排队与空唤醒同样计一次零产出,到顶即停手等人工
-      if (turn === undefined || state.zeroCountedTurn !== turn) {
-        state.zeroCountedTurn = turn
-        markGoalFailure(state.goalGate)
-      }
-    } else if (decision?.reason === 'silent' && (turn === undefined || state.zeroCountedTurn !== turn)) {
-      // 空回合(含 completed 空回合)同样累计零产出,到顶停手。
+    // 结案只看末条，产出还看整轮的流式尝试、消息和工具调用。
+    const produced = producedEvidence({
+      tailText: snapshot.tailText,
+      attempts: attemptsIn(snapshot.slice),
+      messages: messagesIn(snapshot.slice),
+    })
+    const decision = latestDecision(event, state, events, snapshot)
+    const closed = decision?.closed === true
+    if (closed || produced) {
+      resetRecoveryCounters(state)
+      log(closed ? `${session.id}: 已结案,连续计数清零` : `${session.id}: 本轮有产出,退避与零产出计数清零`)
+    } else if (decision !== undefined && (reason.kind !== 'completed' || decision.reason === 'silent') &&
+               (turn === undefined || state.zeroCountedTurn !== turn)) {
+      // 插队与普通投递同样累计零产出，观察重试不重复计数。
       state.zeroCountedTurn = turn
       markGoalFailure(state.goalGate)
     }
-    // 队列唤醒只有真正带起回合后才算从空链路恢复:这里不重置退避计数,
-    // 每次失败都继续累计;有产出分支已单独清零。
-    const live = ctx.agents.get(session.id)
-    const awaitReplacement = state.dying !== undefined && (live === undefined || live === state.dying)
-    const hostCancel = decision?.handoff === true
-    const handoffReady = wantsGoalHandoff(decision) && (allowExistingGoalHandoff || hostCancel)
-    const blocked = goalGateBlock(state.goalGate, config) !== undefined
-    if (decision === undefined || blocked) {
+    if (decision === undefined || goalGateBlock(state.goalGate, config) !== undefined || closed) {
       finishRecovery(state)
       return
     }
-    // 正常结案与冷扫看到的"skip:已结案 + 非 active 目标"是同一事实面:
-    // 无真人介入时复用冷扫同一套守卫(handBackToGoal)即时接回,冷却中由它排
-    // 到点接回;真人插过话是人亲手结案,不接回。结案决定没有恢复文案,接不接都收口。
-    if (decision.closed === true) {
-      if (!humanJoinedTurn(events, turn, state.sentIds)) handBackToGoal(session, state, decision)
-      finishRecovery(state)
-      return
-    }
-    if (!awaitReplacement && handoffReady && handBackToGoal(session, state, decision)) {
-      finishRecovery(state)
-      return
-    }
-    // 目标没接下:driver 排轮的空窗里不补,免得同一目标一轮被排两次
-    const decided = decision ?? { reason: 'goal', text: config.continueTextInterrupted, goalDriven: true }
-    if (!awaitReplacement && wantsGoalHandoff(decision) && allowExistingGoalHandoff &&
-        hasGoal(session) && driverPending(state)) {
-      log(`${session.id}: 目标刚接回,driver 还在排轮,本轮不补消息`)
-      finishRecovery(state)
-      return
-    }
-    if (wantsGoalHandoff(decision) && (awaitReplacement || hostCancel)) state.handoffPending = true
-    schedule(session, state, decided, events, dueAt)
+    schedule(session, state, decision, events, dueAt)
   }
 
   function restoreRecoveries() {
@@ -1207,11 +943,7 @@ export function createEngine({
       if (agent === undefined || agent.status === 'running' || isSubagent(agent.session)) return false
       const state = stateOf(id)
       if (state.dying === agent || state.pending !== undefined || state.pendingTimer !== undefined) return false
-      try {
-        const goal = ctx.get('goals')?.get(agent)
-        if (goalOwnsRecovery(goal) || (goal?.phase === 'paused' && !config.resumePausedGoals)) return false
-      } catch { return 'pending' }
-      if (isSessionArchived(id, true)) return false
+      if (isSessionArchived(id)) return false
       const cursor = events.at(-1)?.seq
       if (!Number.isSafeInteger(cursor) || !Number.isSafeInteger(agent.session?.seq) ||
           agent.session.seq - 1 !== cursor) return false
@@ -1275,7 +1007,6 @@ export function createEngine({
     for (const state of states.values()) {
       clearAdmitVerify(state)
       cancelPending(state, '插件卸载')
-      cancelGoalRetry(state, '插件卸载')
     }
     states.clear()
     unregister?.()
@@ -1296,12 +1027,10 @@ export function createEngine({
       state.version += 1
       clearAdmitVerify(state)
       cancelPending(state, '插件已暂停')
-      state.handoffPending = false
       const entry = state.recovery
       state.recovery = undefined
       state.cursor = undefined
       if (entry !== undefined && !entry.cancelled) changeJournal(entry.id, { ...entry, cancelled: true })
-      cancelGoalRetry(state, '插件已暂停')
     }
     restoreRecoveries()
   }

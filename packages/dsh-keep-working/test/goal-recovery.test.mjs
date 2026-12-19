@@ -1,49 +1,88 @@
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+// 扫描判定会写 trace 日志:DSH_HOME 必须隔离到临时目录,禁止触碰真实 home
+const previousHome = process.env.DSH_HOME
+const isolatedHome = mkdtempSync(join(tmpdir(), 'keep-working-goal-recovery-'))
+process.env.DSH_HOME = isolatedHome
+
+after(() => {
+  if (previousHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = previousHome
+  rmSync(isolatedHome, { recursive: true, force: true })
+})
 
 import { resolveConfig } from '../src/config.mjs'
-import { goalOwnsRecovery, goalResumable, interruptedBoundary, rearmGoal } from '../src/goal.mjs'
+import { QUEUED_RESUME_TEXT, RESUME_SOURCE } from '../src/inbox.mjs'
+import { goalOwnsRecovery, isRecoveryBoundary } from '../src/goal.mjs'
 import { coldResumeReason, goalViewOf, resumeText, scanStoredSessions, tailVerdict } from '../src/scan.mjs'
 
 const TURN = 7
+const NOW = 100
+const CONFIG = () => resolveConfig({ resumeGoals: true, resumePausedGoals: true })
+const ACTIVE_VIEW = { id: 'g1', revision: 5, phase: 'active', activation: 'armed' }
+const PAUSED_VIEW = { id: 'g1', revision: 5, phase: 'paused' }
+
 const event = (seq, type, data) => ({ seq, time: seq, type, data })
-const turnStart = (seq, turn) => event(seq, 'turn/start', { turn })
-const turnEnd = (seq, turn, reason, tail) =>
-  event(seq, 'turn/end', { turn, reason, ...(tail === undefined ? {} : { tail }) })
+const turnStart = (seq) => event(seq, 'turn/start', { turn: TURN })
+const turnEnd = (seq, reason, extra = {}) => event(seq, 'turn/end', { turn: TURN, reason, ...extra })
+const assistantAt = (seq, text) => event(seq, 'assistant/message', {
+  turn: TURN, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] }, stream: [],
+})
+const doneLine = (seq, prefix = '结论') => assistantAt(seq, `${prefix}\nTASK_DONE`)
+const blockedLine = (seq) => assistantAt(seq, '受阻\nTASK_BLOCKED: 依赖缺失')
 const goalChange = (seq, phase, extra = {}) =>
   event(seq, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 3, phase, ...extra } })
-const completed = (seq, tail = '收尾说明') => turnEnd(seq, TURN, { kind: 'completed' }, tail)
-const inboxSpliced = (seq, target, inserted, start = 0, removedCount = 0) =>
-  event(seq, 'agent/inbox/spliced', { target, start, removedCount, inserted })
+const goalClear = (seq) => event(seq, 'goal/change', { operation: 'clear', cleared: { id: 'g1', revision: 3 } })
+const inboxSpliced = (seq, inserted, target = 'next-turn') =>
+  event(seq, 'agent/inbox/spliced', { target, start: 0, removedCount: 0, inserted })
 const queuedMessage = (seq, text = '排队消息') => ({
-  id: `q-${seq}`,
-  role: 'user',
-  content: [{ type: 'text', text }],
-  source: { kind: 'user' },
+  id: `q-${seq}`, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' },
 })
 
-const config = resolveConfig()
-
-/** 最小宿主:持久层查询 + 目标服务 + 可物化的空闲 agent。 */
-function stubHost({ records, goals, onSend }) {
+/**
+ * 最小宿主:真实扫描入口、持久层观察、目标服务记录与可物化的空闲 agent。
+ * sent 记录每次投递尝试(抛错前也计,用于断言不重发);goalWrites 只记目标写操作。
+ */
+function stubHost({ records, goalsView, noGoalsService = false, goalFaults = {}, sendFault, onSend } = {}) {
   const sent = []
+  const goalReads = []
+  const goalWrites = []
+  const warnings = []
   const agents = new Map()
   const find = (id) => records.find((item) => item.header.id === id)
+  const service = noGoalsService ? undefined : {
+    get: (agent) => {
+      goalReads.push(agent)
+      if (goalFaults.get) throw goalFaults.get
+      return goalsView
+    },
+    resume: (agent, ref) => {
+      goalWrites.push({ operation: 'resume', agent, ref })
+      if (goalFaults.resume) throw goalFaults.resume
+    },
+    create: () => goalWrites.push({ operation: 'create' }),
+    edit: () => goalWrites.push({ operation: 'edit' }),
+    clear: () => goalWrites.push({ operation: 'clear' }),
+  }
   const agentsService = {
     get: (id) => agents.get(id),
     resume: async ({ resumeSessionId }) => {
+      const record = find(resumeSessionId)
+      const deliver = (via) => (message) => {
+        onSend?.(via)
+        sent.push({ id: resumeSessionId, via, message })
+        if (sendFault) throw sendFault
+      }
       const agent = {
         id: resumeSessionId,
-        session: { seq: find(resumeSessionId).events.at(-1).seq + 1 },
-        inbox: { nextTurn: [] },
+        session: { seq: record.events.at(-1).seq + 1 },
         status: 'idle',
-        followup: (message) => {
-          sent.push({ id: resumeSessionId, message, via: 'followup' })
-          onSend?.(resumeSessionId)
-        },
-        steer: (message) => {
-          sent.push({ id: resumeSessionId, message, via: 'steer' })
-        },
+        followup: deliver('followup'),
+        steer: deliver('steer'),
       }
       agents.set(resumeSessionId, agent)
       return { agent }
@@ -59,476 +98,428 @@ function stubHost({ records, goals, onSend }) {
         },
       }
       if (name === 'sessionPersistence') return { stat: async (id) => ({ header: find(id)?.header }) }
-      if (name === 'goals') return goals
-      if (name === 'agents') return agentsService
+      if (name === 'goals') return service
       if (name === 'workspaceRegistry') return { archivedSessionIds: new Set() }
       return undefined
     },
     agents: agentsService,
-    workspaceRegistry: { archivedSessionIds: new Set() },
-    logger: { info() {}, warn() {} },
+    logger: { info() {}, warn: (message) => { warnings.push(message) } },
   }
-  return { ctx, sent, agents }
+  return { ctx, sent, agents, goalReads, goalWrites, warnings }
 }
 
-test('尾巴终态:只有人点停止不算中断', () => {
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'completed' })), undefined)
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'user' } })), undefined)
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'parent' } })), 'parent')
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'disposed' } })), 'disposed')
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'aborted' })), 'aborted')
-  assert.equal(interruptedBoundary(turnStart(1, TURN)), 'open-turn')
+async function scan(h, { overrides = {}, ...extra } = {}) {
+  let serial = 0
+  return scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig({ resumeGoals: true, resumePausedGoals: true, ...overrides }),
+    createUserMessage: (options) => ({ id: `auto-${++serial}`, ...options }),
+    now: () => NOW,
+    teams: ['s1'],
+    ...extra,
+  })
+}
+
+test('恢复边界:异常终态、宿主级取消与未闭合算边界,人的停止与正常收尾不算', () => {
+  for (const kind of ['error', 'max-tokens', 'blocked', 'interrupted']) {
+    assert.equal(isRecoveryBoundary(turnEnd(1, { kind })), true, kind)
+  }
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })), true)
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'parent' } })), true)
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted' })), true, '识别不出的取消按宿主级')
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })), false)
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'completed' })), false)
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'forked' })), false)
+  assert.equal(isRecoveryBoundary(turnEnd(2, {})), false)
+  assert.equal(isRecoveryBoundary(turnStart(2)), true)
+  assert.equal(isRecoveryBoundary(goalChange(2, 'active')), false)
+  assert.equal(isRecoveryBoundary(undefined), false)
 })
 
-test('尾巴终态:报错、截断、宿主拒绝都算中断', () => {
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'error' })), 'error')
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'max-tokens' })), 'max-tokens')
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'blocked' })), 'blocked')
-  assert.equal(interruptedBoundary(turnEnd(1, TURN, { kind: 'interrupted' })), 'interrupted')
-})
-
-test('目标状态:恢复只面向非 active 目标,active 一律不干预', () => {
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'complete' }, config), true)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, config), true)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'paused' }, resolveConfig({ resumePausedGoals: false })), false)
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'active' }, config), false, 'active 不归插件恢复')
-  assert.equal(goalResumable({ id: 'g', revision: 1, phase: 'blocked', blockedReason: { code: 'needs-input' } }, config), true)
-})
-
-test('目标归属:所有 active 目标都归目标路径,插件不得插手', () => {
-  assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase: 'active', activation: 'armed' }), true)
-  assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase: 'active', activation: 'disarmed' }), true)
-  assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase: 'active' }), true, 'activation 缺失同样不干预')
-  assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase: 'paused' }), false)
-  assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase: 'blocked' }), false)
-  assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase: 'complete' }), false)
+test('目标归属:只有 active 相位归目标路径', () => {
+  for (const activation of ['armed', 'disarmed', undefined]) {
+    assert.equal(goalOwnsRecovery(activation === undefined
+      ? { id: 'g', revision: 1, phase: 'active' }
+      : { id: 'g', revision: 1, phase: 'active', activation }), true, activation ?? '缺 activation')
+  }
+  for (const phase of ['paused', 'blocked', 'complete']) {
+    assert.equal(goalOwnsRecovery({ id: 'g', revision: 1, phase }), false, phase)
+  }
   assert.equal(goalOwnsRecovery(undefined), false)
 })
 
-test('冷扫:非 active 目标尾巴被中断 → 按中断原因恢复', () => {
-  const events = [turnStart(1, TURN), goalChange(2, 'blocked'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  assert.equal(coldResumeReason(events, 'resume:interrupted', goalViewOf(events), config), 'resume:goal:interrupted')
-  const pausedEvents = [turnStart(1, TURN), goalChange(2, 'paused'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  assert.equal(coldResumeReason(pausedEvents, 'resume:interrupted', goalViewOf(pausedEvents), config), 'resume:goal:interrupted')
+test('尾态裁定:末行标记、可见回答、空回合、排队、窗口与人的停止', () => {
+  const cfg = CONFIG()
+  const completedAt = (tail) => [turnStart(1), ...(tail === undefined ? [] : [assistantAt(2, tail)]), turnEnd(3, { kind: 'completed' })]
+  assert.equal(tailVerdict(completedAt('结论\nTASK_DONE'), NOW, cfg), 'skip:已结案')
+  assert.equal(tailVerdict(completedAt('结论\n(TASK_DONE)'), NOW, cfg), 'skip:有可见回答', '装饰标记不算结案')
+  assert.equal(tailVerdict(completedAt('正常交代'), NOW, cfg), 'skip:有可见回答')
+  assert.equal(tailVerdict(completedAt('   '), NOW, cfg), 'resume:silent')
+  assert.equal(tailVerdict(completedAt('   '), NOW, resolveConfig({ resumeSilentTurns: false })), 'skip:无可见输出')
+  assert.equal(tailVerdict(completedAt(undefined), NOW, cfg), 'resume:silent', '末步无 assistant 消息按空回合')
+  const failedAt = (kind, tail) => [turnStart(1), ...(tail ? [assistantAt(2, tail)] : []), turnEnd(3, { kind })]
+  assert.equal(tailVerdict(failedAt('error'), NOW, cfg), 'resume:error')
+  assert.equal(tailVerdict(failedAt('error', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案', '失败回合末行标记算声明')
+  assert.equal(tailVerdict(failedAt('error', '受阻\nTASK_BLOCKED: 依赖缺失'), NOW, cfg), 'skip:已结案')
+  assert.equal(tailVerdict(failedAt('max-tokens'), NOW, cfg), 'resume:max-tokens')
+  assert.equal(tailVerdict(failedAt('max-tokens', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案')
+  assert.equal(tailVerdict(failedAt('blocked'), NOW, cfg), 'resume:interrupted')
+  assert.equal(tailVerdict(failedAt('interrupted', '结论\nTASK_DONE'), NOW, cfg), 'resume:interrupted', '被打断的回合不认标记')
+  assert.equal(tailVerdict([turnStart(1), doneLine(2)], NOW, cfg), 'resume:interrupted', '未闭合等同被打断')
+  assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })], NOW, cfg), 'resume:interrupted')
+  assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })], NOW, cfg), 'skip:用户取消')
+  const queueAfter = (end) => [...end, inboxSpliced(4, [queuedMessage(4)])]
+  assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'completed' })]), NOW, cfg), 'resume:queued')
+  assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })]), NOW, cfg), 'skip:用户取消', '人的停止优先于排队')
+  assert.equal(tailVerdict([inboxSpliced(1, [queuedMessage(1)])], NOW, cfg), 'resume:queued', '无边界但队列有输入')
+  assert.equal(tailVerdict([], NOW, cfg), 'skip:空日志')
+  const stale = [turnStart(1), assistantAt(2, '   '), turnEnd(3, { kind: 'completed' })]
+  assert.equal(tailVerdict(stale, stale.at(-1).time + cfg.freshMs + 1, cfg), 'skip:超出时间窗口')
+  const declared = [turnStart(1), doneLine(2), turnEnd(3, { kind: 'completed' }, { declared: { marker: 'TASK_DONE' } })]
+  assert.equal(tailVerdict(declared, declared.at(-1).time + cfg.freshMs + 1, cfg), 'resume:interrupted', '等收尾边界凭声明豁免窗口并按中断恢复')
 })
 
-test('冷扫:目标 active 一律不恢复', () => {
-  const events = [turnStart(1, TURN), goalChange(2, 'active'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  assert.equal(coldResumeReason(events, 'resume:interrupted', goalViewOf(events), config), undefined, 'active 不干预:宿主 driver 与人工负责')
-})
-
-test('冷扫:恢复对话后 paused 目标按配置重新武装', async () => {
-  const resumed = []
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'paused' }),
-    resume: (_agent, ref) => resumed.push(ref),
+test('冷扫目标口径:active 异常按边界原因改判,正常收尾剔除,其余相位原判直通', () => {
+  const withGoal = (phase, ...tail) => [turnStart(1), goalChange(2, phase), ...tail]
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'interrupted' })), 'resume:interrupted', ACTIVE_VIEW, CONFIG()), 'resume:interrupted')
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'error' })), 'resume:error', ACTIVE_VIEW, CONFIG()), 'resume:error', '原判带 resume 沿用')
+  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'error' })), 'skip:已结案', ACTIVE_VIEW, CONFIG()), 'resume:error', 'error 末标被翻案')
+  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'max-tokens' })), 'skip:已结案', ACTIVE_VIEW, CONFIG()), 'resume:max-tokens')
+  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'blocked' })), 'skip:已结案', ACTIVE_VIEW, CONFIG()), 'resume:interrupted', 'blocked 拒绝按中断')
+  assert.equal(coldResumeReason(withGoal('active'), 'resume:interrupted', ACTIVE_VIEW, CONFIG()), 'resume:interrupted', '未闭合回合是恢复边界')
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'completed' })), 'resume:silent', ACTIVE_VIEW, CONFIG()), undefined, '正常收尾连同队列归 driver')
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } })), 'skip:用户取消', ACTIVE_VIEW, CONFIG()), undefined)
+  for (const phase of ['paused', 'blocked', 'complete']) {
+    assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'resume:silent', { id: 'g1', revision: 5, phase }, CONFIG()), 'resume:silent', phase)
+    assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'skip:已结案', { id: 'g1', revision: 5, phase }, CONFIG()), undefined, `${phase}: 结案不复活`)
   }
-  const events = [turnStart(1, TURN), goalChange(2, 'paused'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.deepEqual(resumed, [{ id: 'g1', revision: 5 }], '恢复对话后 paused 目标重新武装交回 driver')
-  assert.equal(h.sent.length, 0)
+  assert.equal(coldResumeReason([turnStart(1), turnEnd(2, { kind: 'completed' })], 'resume:queued', undefined, CONFIG()), 'resume:queued', '无目标带队列直通')
+  const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'completed' })]
+  assert.equal(coldResumeReason(cleared, 'skip:有可见回答', goalViewOf(cleared), CONFIG()), undefined, 'clear 后按普通规则')
 })
 
-test('冷扫:恢复对话后 complete 目标用 create 重建接回', async () => {
-  const created = []
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'complete', objective: '继续', maxGoalRounds: 4 }),
-    create: (_agent, value) => {
-      created.push(value)
-      return { id: 'g2', revision: 1, phase: 'active', activation: 'armed' }
-    },
-  }
-  const events = [turnStart(1, TURN), goalChange(2, 'complete'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.deepEqual(created, [{ objective: '继续', maxGoalRounds: 4 }], '恢复对话后 complete 目标原子重建')
-  assert.equal(h.sent.length, 0, '重建成功不补普通消息')
+test('目标视图折叠:末次 change 生效,clear 之后无目标', () => {
+  assert.equal(goalViewOf([goalChange(1, 'active'), goalChange(2, 'paused')]).phase, 'paused')
+  assert.equal(goalViewOf([goalChange(1, 'active'), goalClear(2)]), undefined)
+  assert.equal(goalViewOf([goalChange(1, 'active')]).id, 'g1')
+  assert.equal(goalViewOf([]), undefined)
 })
 
-test('冷扫:恢复对话后 active 三态一律不 rearm 也不投递', async () => {
-  for (const activation of ['armed', 'disarmed', undefined]) {
-    const resumed = []
-    const goals = {
-      get: () => ({ id: 'g1', revision: 5, phase: 'active', ...(activation === undefined ? {} : { activation }) }),
-      resume: () => { resumed.push('resume') },
-      create: () => { resumed.push('create') },
-    }
-    const events = [turnStart(1, TURN), goalChange(2, 'active'), turnEnd(3, TURN, { kind: 'interrupted' })]
-    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-    await scanStoredSessions({
-      ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-    })
-    assert.deepEqual(resumed, [], `activation=${activation ?? '缺失'} 不 rearm`)
-    assert.equal(h.sent.length, 0, `activation=${activation ?? '缺失'} 不投递`)
+test('恢复文案:截断与空回合专用模板,其余重启文案', () => {
+  const cfg = CONFIG()
+  assert.match(resumeText(cfg, 'resume:interrupted'), /dsh已重启/)
+  assert.match(resumeText(cfg, 'resume:error'), /dsh已重启/)
+  assert.match(resumeText(cfg, 'resume:max-tokens'), /输出上限截断/)
+  assert.match(resumeText(cfg, 'resume:silent'), /没有可见输出/)
+  assert.equal(resumeText(cfg, 'resume:queued'), QUEUED_RESUME_TEXT)
+  for (const text of ['resume:error', 'resume:interrupted', 'resume:max-tokens', 'resume:silent'].map((v) => resumeText(cfg, v))) {
+    assert.ok(text.startsWith('[keepWork] '), '恢复文案共用前缀')
   }
 })
 
-test('冷扫:有目标、用户结束回合 → 不恢复', () => {
-  const events = [turnStart(1, TURN), goalChange(2, 'active'), turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'user' } })]
-  assert.equal(coldResumeReason(events, 'skip:用户取消', goalViewOf(events), config), undefined)
-})
-
-test('冷扫:非 active 目标尾巴已结案但没人交接 → 交回目标驱动', () => {
-  const events = [turnStart(1, TURN), goalChange(2, 'blocked'), turnEnd(3, TURN, { kind: 'completed' }, '做完了\nTASK_DONE')]
-  assert.equal(coldResumeReason(events, 'skip:已结案', goalViewOf(events), config), 'resume:goal:handoff')
-})
-
-test('冷扫:目标已完成仍接回,已 pause 不接', () => {
-  const completedGoal = [turnStart(1, TURN), goalChange(2, 'complete'), completed(3)]
-  assert.equal(coldResumeReason(completedGoal, 'skip:已结案', goalViewOf(completedGoal), config), 'resume:goal:handoff')
-  const pausedGoal = [turnStart(1, TURN), goalChange(2, 'paused'), completed(3)]
-  assert.equal(coldResumeReason(pausedGoal, 'skip:已结案', goalViewOf(pausedGoal), resolveConfig({ resumePausedGoals: false })), undefined)
-})
-
-test('冷扫:目标已完成但正常收尾未结案仍接回', () => {
-  const events = [
-    turnStart(1, TURN), goalChange(2, 'complete'),
-    event(3, 'assistant/message', { turn: TURN, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '进度说明' }] }, stream: [] }),
-    completed(4),
-  ]
-  const verdict = tailVerdict(events, events.at(-1).time + 1_000, config)
-  assert.equal(verdict, 'skip:有可见回答')
-  assert.equal(coldResumeReason(events, verdict, goalViewOf(events), config), 'resume:goal:handoff')
-})
-
-test('冷扫:出现可见回答且非 active 目标仍在时仍接回', () => {
-  const events = [
-    turnStart(1, TURN), goalChange(2, 'blocked', { blockedReason: { code: 'needs-input', message: '等回复' } }),
-    event(3, 'assistant/message', { turn: TURN, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '正在处理,先说明进度\nTASK_DONE' }] }, stream: [] }),
-    completed(4),
-  ]
-  const verdict = tailVerdict(events, events.at(-1).time + 1_000, config)
-  assert.equal(verdict, 'skip:已结案')
-  assert.equal(coldResumeReason(events, verdict, goalViewOf(events), config), 'resume:goal:handoff')
-})
-
-test('冷扫:目标被阻塞但正常收尾未结案仍接回', () => {
-  const events = [
-    turnStart(1, TURN),
-    goalChange(2, 'blocked', { blockedReason: { code: 'needs-input', message: '等回复' } }),
-    event(3, 'assistant/message', { turn: TURN, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '等回复' }] }, stream: [] }),
-    completed(4),
-  ]
-  const verdict = tailVerdict(events, events.at(-1).time + 1_000, config)
-  assert.equal(verdict, 'skip:有可见回答')
-  assert.equal(coldResumeReason(events, verdict, goalViewOf(events), config), 'resume:goal:handoff')
-})
-
-test('冷扫:没有目标的会话仍按尾态口径', () => {
-  const events = [turnStart(1, TURN), completed(3)]
-  assert.equal(coldResumeReason(events, 'resume:interrupted', undefined, config), 'resume:interrupted')
-  assert.equal(coldResumeReason(events, 'skip:已结案', undefined, config), undefined)
-})
-
-test('目标视图:clear 之后不带目标', () => {
-  const events = [
-    goalChange(1, 'active'),
-    event(2, 'goal/change', { operation: 'clear', cleared: { id: 'g1', revision: 4 } }),
-  ]
-  assert.equal(goalViewOf(events), undefined)
-  assert.equal(goalViewOf([goalChange(1, 'active')]).phase, 'active')
-})
-
-test('接回目标:complete 用 create 原子重建,失败时旧目标保留', () => {
-  let cleared
-  let created
-  let view = { id: 'g1', revision: 2, phase: 'complete', objective: '继续', maxGoalRounds: 4 }
-  const completeCtx = {
-    get: (name) => name === 'goals' ? {
-      get: () => view,
-      create: (_agent, value) => { created = value; return { id: 'g1', revision: 3, phase: 'active' } },
-    } : undefined,
+test('冷扫 active:正常收尾(空白、可见、标记、排队、人停)全静默且零接触', async () => {
+  for (const [label, tail] of [
+    ['无 assistant 收尾', [turnEnd(3, { kind: 'completed' })]],
+    ['空白尾部', [assistantAt(3, '   '), turnEnd(4, { kind: 'completed' })]],
+    ['可见回答', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]],
+    ['TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'completed' })]],
+    ['TASK_BLOCKED', [blockedLine(3), turnEnd(4, { kind: 'completed' })]],
+    ['排队等消费', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' }), inboxSpliced(5, [queuedMessage(5)])]],
+    ['人已停止', [turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } })]],
+  ]) {
+    const events = [turnStart(1), goalChange(2, 'active'), ...tail]
+    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
+    const result = await scan(h)
+    assert.equal(result.resumed, 0, label)
+    assert.equal(h.sent.length, 0, `${label}: driver 负责正常收尾`)
+    assert.deepEqual(h.goalWrites, [], `${label}: 不写目标`)
+    assert.equal(h.agents.size, 0, `${label}: 未物化 agent`)
+    assert.deepEqual(h.goalReads, [], `${label}: 视图走事件折叠,零读取`)
   }
-  const agent = { id: 's1' }
-  assert.equal(rearmGoal(completeCtx, agent, resolveConfig({ resumeGoals: true })), true)
-  assert.equal(cleared, undefined, '不再先 clear:失败时不能丢目标')
-  assert.deepEqual(created, { objective: '继续', maxGoalRounds: 4 })
-
-  // create 抛错(如 TOCTOU 竞态下当前目标已变):旧目标原样保留,返回 false 等下次重试
-  let createCalls = 0
-  const failingCtx = {
-    get: (name) => name === 'goals' ? {
-      get: () => view,
-      create: () => { createCalls += 1; throw new Error('GOAL_ALREADY_EXISTS') },
-    } : undefined,
-  }
-  assert.equal(rearmGoal(failingCtx, agent, resolveConfig({ resumeGoals: true })), false)
-  assert.equal(createCalls, 1)
-  assert.equal(view.phase, 'complete', '旧目标没有被 clear,状态原样保留')
 })
 
-/**
- * 宿主同契约夹具(install-a @deepseek-ai/dsh-goal 0.3.0-rc.4):
- * GoalService.create 的守卫(index.ts create 方法)只在当前目标存在且非 complete 时
- * 抛 GOAL_ALREADY_EXISTS,注释明写"A completed goal may be replaced";
- * 严格 fold(fold.ts create 分支)要求 revision 1、phase active、roundsStarted 0、
- * 旧目标 complete 或不存在、id 全新。两处共同证明 create-over-complete 是宿主合法路径。
- */
-test('宿主契约:create 可替换 complete 目标,重建事件通过严格 fold', () => {
-  const guardThrow = (current) => {
-    if (current !== undefined && current.phase !== 'complete') {
-      throw Object.assign(new Error(`goal "${current.id}" already exists`), { code: 'GOAL_ALREADY_EXISTS' })
-    }
+test('冷扫 active:异常边界补发对应文案,目标零改动', async () => {
+  for (const [label, tail, textPattern] of [
+    ['error', [turnEnd(3, { kind: 'error' })], /dsh已重启/],
+    ['max-tokens', [turnEnd(3, { kind: 'max-tokens' })], /输出上限截断/],
+    ['blocked', [turnEnd(3, { kind: 'blocked' })], /dsh已重启/],
+    ['error 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'error' })], /dsh已重启/],
+    ['max-tokens 带 TASK_BLOCKED', [blockedLine(3), turnEnd(4, { kind: 'max-tokens' })], /输出上限截断/],
+    ['blocked 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'blocked' })], /dsh已重启/],
+    ['interrupted', [turnEnd(3, { kind: 'interrupted' })], /dsh已重启/],
+    ['interrupted 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'interrupted' })], /dsh已重启/],
+    ['宿主 disposed', [turnEnd(3, { kind: 'aborted', reason: { kind: 'disposed' } })], /dsh已重启/],
+    ['回合未闭合', [assistantAt(3, '话说到一半')], /dsh已重启/],
+  ]) {
+    const events = [turnStart(1), goalChange(2, 'active'), ...tail]
+    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
+    const result = await scan(h)
+    assert.equal(result.resumed, 1, `${label}: 异常回合补发`)
+    assert.equal(h.sent.length, 1, label)
+    assert.equal(h.sent[0].via, 'followup', label)
+    assert.match(h.sent[0].message.content[0].text, textPattern, label)
+    assert.equal(h.sent[0].message.source.kind, RESUME_SOURCE, label)
+    assert.deepEqual(h.goalWrites, [], `${label}: active 目标零写`)
+    assert.ok(h.goalReads.length >= 1, `${label}: live 视图只读复核`)
   }
-  const foldAcceptsCreate = (prior, change) =>
-    change.goal.revision === 1 && change.goal.phase === 'active' && change.roundsStarted === 0 &&
-    (prior === undefined || prior.phase === 'complete') && prior?.id !== change.goal.id
-
-  const current = { id: 'g1', revision: 9, phase: 'complete', objective: '长期任务', maxGoalRounds: 5 }
-  assert.equal(guardThrow(current), undefined, 'complete 当前目标不拒绝 create')
-  assert.throws(() => guardThrow({ ...current, phase: 'active' }), /already exists/, '非 complete 才拒绝')
-  const change = {
-    operation: 'create',
-    goal: { id: 'g2', revision: 1, phase: 'active', objective: current.objective, maxGoalRounds: current.maxGoalRounds },
-    roundsStarted: 0,
-  }
-  assert.ok(foldAcceptsCreate(current, change), 'create-over-complete 事件通过宿主严格 fold')
 })
 
-test('接回目标:complete 在宿主 create 守卫下重建成功,竞态失败回落普通恢复', () => {
-  let current = { id: 'g1', revision: 9, phase: 'complete', objective: '长期任务', maxGoalRounds: 5 }
-  let raced = false
-  const ctx = {
-    get: (name) => name === 'goals' ? {
-      get: () => current,
-      // 守卫与宿主一致:仅非 complete 的当前目标拒绝 create;get 与 create 之间可被打断(竞态)
-      create: (_agent, request) => {
-        if (raced || (current !== undefined && current.phase !== 'complete')) {
-          throw Object.assign(new Error('already exists'), { code: 'GOAL_ALREADY_EXISTS' })
-        }
-        current = { id: 'g2', revision: 1, phase: 'active', objective: request.objective, maxGoalRounds: request.maxGoalRounds }
-        return current
-      },
-    } : undefined,
+test('冷扫 active:异常回合带真人排队按队列继续插队,原队列位次不变', async () => {
+  const original = queuedMessage(4, '真人的排队指令')
+  const events = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'interrupted' }), inboxSpliced(4, [original])]
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
+  const resumeAgent = h.ctx.agents.resume
+  h.ctx.agents.resume = async (options) => {
+    const resolved = await resumeAgent(options)
+    resolved.agent.inbox = { nextTurn: [structuredClone(original)] }
+    return resolved
   }
-  const agent = { id: 's1' }
-  const cfg = resolveConfig({ resumeGoals: true })
-  assert.equal(rearmGoal(ctx, agent, cfg, current), true)
-  assert.equal(current.id, 'g2', '宿主守卫下重建成功:新目标 active 且已武装')
-  assert.equal(current.phase, 'active')
-
-  // 竞态:get 读到 complete 后 create 提交前目标被人接走 → 守卫拒绝 → false,不算恢复成功
-  raced = true
-  current = { id: 'g1', revision: 9, phase: 'complete', objective: '长期任务', maxGoalRounds: 5 }
-  assert.equal(rearmGoal(ctx, agent, cfg, current), false, '竞态拒绝不算恢复成功,由调用方按普通恢复补消息')
-  assert.equal(current.phase, 'complete', '旧目标原样保留')
-})
-
-test('接回目标:blocked 与 paused 按配置重新武装,active 不干预', () => {
-  const resumed = []
-  let view = { id: 'g1', revision: 2, phase: 'blocked', blockedReason: { code: 'needs-input' } }
-  const ctx = {
-    get: (name) => name === 'goals' ? {
-      get: () => view,
-      resume: (_agent, ref) => resumed.push(ref),
-    } : undefined,
-  }
-  const agent = { id: 's1' }
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), true)
-  view = { id: 'g1', revision: 2, phase: 'paused' }
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), true)
-  view = { id: 'g1', revision: 2, phase: 'active', activation: 'disarmed' }
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), false, 'disarmed 的 active 也不重新武装')
-  view = { id: 'g1', revision: 2, phase: 'active', activation: 'armed' }
-  assert.equal(rearmGoal(ctx, agent, resolveConfig({ resumeGoals: true })), false)
-  assert.deepEqual(resumed, [{ id: 'g1', revision: 2 }, { id: 'g1', revision: 2 }], '只有 blocked 与 paused 被武装')
-})
-
-test('冷扫:有目标且尾巴被中断 → 先交给目标驱动,不补普通消息', async () => {
-  const order = []
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'active', activation: 'disarmed' }),
-    resume: (agent, ref) => order.push(`resume:${agent.id}:${ref.revision}`),
-  }
-  const events = [turnStart(1, TURN), goalChange(2, 'active'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals, onSend: (id) => order.push(`send:${id}`) })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.deepEqual(order, [], 'active 目标不干预:不武装也不补消息')
-  assert.equal(h.sent.length, 0)
-})
-
-test('冷扫:blocked 目标重新武装交回 driver,不补普通消息', async () => {
-  const resumed = []
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'blocked', blockedReason: { code: 'needs-input', message: '等回复' } }),
-    resume: (_agent, ref) => resumed.push(ref),
-  }
-  const events = [turnStart(1, TURN), goalChange(2, 'blocked'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.deepEqual(resumed, [{ id: 'g1', revision: 5 }])
-  assert.equal(h.sent.length, 0)
-})
-
-test('冷扫:complete 目标用 create 重建,失败回落普通恢复消息', async () => {
-  const created = []
-  let failCreate = true
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'complete', objective: '继续', maxGoalRounds: 4 }),
-    create: (_agent, value) => {
-      created.push(value)
-      if (failCreate) throw new Error('GOAL_ALREADY_EXISTS')
-      return { id: 'g2', revision: 1, phase: 'active' }
-    },
-  }
-  const events = [turnStart(1, TURN), goalChange(2, 'complete'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.deepEqual(created, [{ objective: '继续', maxGoalRounds: 4 }], '先尝试 create 原子重建')
-  assert.equal(h.sent.length, 1, '重建失败回落普通恢复消息,不丢恢复也不丢目标')
-  assert.match(h.sent[0].message.content[0].text, /\[keepWork\]/, '回落消息带来源前缀')
-})
-
-test('冷扫:complete 重建失败回落的文案按尾态语义,不落重启文案', async () => {
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'complete', objective: '继续', maxGoalRounds: 4 }),
-    create: () => { throw new Error('GOAL_ALREADY_EXISTS') },
-  }
-  const events = [turnStart(1, TURN), goalChange(2, 'complete'), turnEnd(3, TURN, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
-  })
+  await scan(h)
   assert.equal(h.sent.length, 1)
-  assert.match(h.sent[0].message.content[0].text, /上一步结果未知/, '中断尾态回落中断文案,不是重启文案')
-  assert.doesNotMatch(h.sent[0].message.content[0].text, /dsh已重启/)
+  assert.equal(h.sent[0].via, 'steer')
+  assert.equal(h.sent[0].message.content[0].text, QUEUED_RESUME_TEXT)
+  assert.equal(h.sent[0].message.source.kind, RESUME_SOURCE)
+  assert.deepEqual(h.goalWrites, [], 'active 不写目标')
+  assert.deepEqual(h.agents.get('s1').inbox.nextTurn.map((item) => item.id), ['q-4'], '原队列消息保持原位')
 })
 
-test('冷扫:handoff 回落普通文案取结案提醒文案', () => {
-  assert.match(resumeText(config, 'resume:goal:handoff'), /TASK_DONE/, '正常收尾没人交接回落结案提醒文案')
-  assert.doesNotMatch(resumeText(config, 'resume:goal:handoff'), /dsh已重启/)
+test('冷扫 live 优先:live 视图覆盖折叠相位,决定补发与是否恢复目标', async () => {
+  const toActive = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: toActive }], goalsView: ACTIVE_VIEW })
+  await scan(h1)
+  assert.equal(h1.sent.length, 1, '折叠 paused,live active: 照常补发')
+  assert.deepEqual(h1.goalWrites, [], 'live active 不写目标')
+
+  const toPaused = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'interrupted' })]
+  const h2 = stubHost({ records: [{ header: { id: 's1' }, events: toPaused }], goalsView: PAUSED_VIEW })
+  await scan(h2)
+  assert.equal(h2.sent.length, 1, '折叠 active,live paused: 照常补发')
+  assert.equal(h2.goalWrites.length, 1, '按当前 paused 相位恢复')
+  assert.deepEqual(h2.goalWrites[0].ref, { id: 'g1', revision: 5 })
 })
 
-/** 带目标、尾巴是一轮结束的会话:窗口内按目标相位决定是否接回。 */
-const goalTails = {
-  结案: [turnStart(1, TURN), goalChange(2, 'active'), completed(3, '做完一半')],
-  有可见回答: [turnStart(1, TURN), goalChange(2, 'active'), completed(3, '正在处理,先说明进度')],
-  无可见输出: [
-    turnStart(1, TURN), goalChange(2, 'active'), event(3, 'assistant/message', {
-      turn: TURN, step: 1, message: { role: 'assistant', content: [{ type: 'reasoning', text: '还在想' }] }, stream: [],
-    }),
-    turnEnd(4, TURN, { kind: 'completed' }, ''),
-  ],
-  永久错误: [
-    turnStart(1, TURN), goalChange(2, 'active'),
-    turnEnd(3, TURN, { kind: 'error', error: { message: 'quota exhausted', code: 'QUOTA' } }),
-  ],
-}
-
-/** 目标服务:blocked 目标可重新武装。 */
-const blockedGoal = {
-  get: () => ({ id: 'g1', revision: 5, phase: 'blocked', blockedReason: { code: 'needs-input', message: '等回复' } }),
-  resume: () => true,
-}
-
-for (const [label, events] of Object.entries(goalTails)) {
-  test(`冷扫:目标会话窗口内(${label})按相位决定`, async () => {
-    let resumed = 0
-    const goals = { ...blockedGoal, resume: () => { resumed += 1; return true } }
-    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-    const config = resolveConfig()
-    // 静默接近一小时:仍在启动扫描的同一时间窗口内
-    const now = () => events.at(-1).time + config.freshMs - 60_000
-    await scanStoredSessions({
-      ctx: h.ctx, config, createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now, scanDirectory: () => undefined, teams: ['s1'],
-    })
-    assert.equal(resumed, 1, `${label}:blocked 目标必须重新武装`)
-    assert.equal(h.sent.length, 0, `${label}:目标交给 driver,不补普通消息`)
-  })
-}
-
-test('冷扫:目标会话静默超过一小时 → 不恢复', () => {
-  const events = goalTails.结案
-  const config = resolveConfig()
-  const nowTime = events.at(-1).time + config.freshMs + 1
-  const verdict = tailVerdict(events, nowTime, config)
-  assert.equal(verdict, 'skip:超出时间窗口')
-  // 超窗口优先:目标还静默着就不接
-  assert.equal(coldResumeReason(events, verdict, goalViewOf(events), config), undefined)
-  assert.equal(resolveConfig().freshMs, 60 * 60_000)
+test('冷扫 live 优先:折叠无目标而 live 已挂 active,失败回合末标不拦补发', async () => {
+  const events = [turnStart(1), doneLine(2), turnEnd(3, { kind: 'error' })]
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
+  await h.ctx.agents.resume({ resumeSessionId: 's1' })
+  await scan(h)
+  assert.equal(h.sent.length, 1, 'live active 翻案 skip:已结案')
+  assert.match(h.sent[0].message.content[0].text, /dsh已重启/)
+  assert.deepEqual(h.goalWrites, [])
 })
 
-test('冷扫:目标会话被人手动打断 → 窗口内也不恢复', async () => {
-  const events = [turnStart(1, TURN), goalChange(2, 'active'), turnEnd(3, TURN, { kind: 'aborted', reason: { kind: 'user' } })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals: blockedGoal })
-  const config = resolveConfig()
-  await scanStoredSessions({
-    ctx: h.ctx, config, createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => events.at(-1).time + 60_000, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.equal(h.sent.length, 0)
+test('冷扫目标切换:末次 goal/change 决定相位,clear 后按普通规则', async () => {
+  const switched = [turnStart(1), goalChange(2, 'active'), goalChange(3, 'paused'), turnEnd(4, { kind: 'interrupted' })]
+  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: switched }], goalsView: PAUSED_VIEW })
+  await scan(h1)
+  assert.equal(h1.sent.length, 1)
+  assert.equal(h1.goalWrites.length, 1, '切换后的 paused 相位参与发送后恢复')
+  assert.deepEqual(h1.goalWrites[0].ref, { id: 'g1', revision: 5 })
+
+  const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'interrupted' })]
+  const h2 = stubHost({ records: [{ header: { id: 's1' }, events: cleared }], goalsView: undefined })
+  await scan(h2)
+  assert.equal(h2.sent.length, 1, 'clear 后无目标按普通规则补发')
+  assert.match(h2.sent[0].message.content[0].text, /dsh已重启/)
+  assert.deepEqual(h2.goalWrites, [])
 })
 
-test('冷扫:队列真人输入优先,消费后 non-active 目标仍接回', async () => {
-  const resumed = []
-  const goals = {
-    get: () => ({ id: 'g1', revision: 5, phase: 'blocked', blockedReason: { code: 'prompt-rejected', message: 'x' } }),
-    resume: (_agent, ref) => resumed.push(ref),
+test('冷扫非 active:无目标普通规则,paused 发送后恢复,其余相位零目标写', async () => {
+  const views = {
+    paused: PAUSED_VIEW,
+    blocked: { id: 'g1', revision: 5, phase: 'blocked' },
+    complete: { id: 'g1', revision: 5, phase: 'complete' },
+    none: undefined,
   }
-  const events = [
-    turnStart(1, TURN),
-    goalChange(2, 'blocked'),
-    turnEnd(3, TURN, { kind: 'interrupted' }),
-    inboxSpliced(4, 'next-turn', [queuedMessage(4, '真人的排队指令')]),
-  ]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goals })
-  await scanStoredSessions({
-    ctx: h.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => 100, scanDirectory: () => undefined, teams: ['s1'],
+  for (const [phase, view] of Object.entries(views)) {
+    const base = [turnStart(1), ...(phase === 'none' ? [] : [goalChange(2, phase)])]
+    const run = async (tail) => {
+      const h = stubHost({ records: [{ header: { id: 's1' }, events: [...base, ...tail] }], goalsView: view })
+      const result = await scan(h)
+      return { h, result }
+    }
+    const expectedWrites = phase === 'paused' ? 1 : 0
+    {
+      const { h, result } = await run([turnEnd(3, { kind: 'interrupted' })])
+      assert.equal(result.resumed, 1, `${phase}/interrupted`)
+      assert.match(h.sent[0].message.content[0].text, /dsh已重启/, `${phase}/interrupted`)
+      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/interrupted 目标写`)
+      if (expectedWrites === 1) assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 })
+    }
+    {
+      const { h } = await run([turnEnd(3, { kind: 'error' })])
+      assert.equal(h.sent.length, 1, `${phase}/error`)
+      assert.match(h.sent[0].message.content[0].text, /dsh已重启/, `${phase}/error`)
+      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/error 目标写`)
+    }
+    {
+      const { h, result } = await run([assistantAt(3, '   '), turnEnd(4, { kind: 'completed' })])
+      assert.equal(result.resumed, 1, `${phase}/空回合`)
+      assert.match(h.sent[0].message.content[0].text, /没有可见输出/, `${phase}/空回合`)
+      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/空回合 目标写`)
+    }
+    for (const [label, tail] of [
+      ['可见回答', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]],
+      ['TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'completed' })]],
+    ]) {
+      const { h } = await run(tail)
+      assert.equal(h.sent.length, 0, `${phase}/${label}`)
+      assert.deepEqual(h.goalWrites, [], `${phase}/${label}`)
+    }
+    {
+      const { h } = await run([turnEnd(3, { kind: 'completed' }), inboxSpliced(4, [queuedMessage(4)])])
+      assert.equal(h.sent.length, 1, `${phase}/排队: resume:queued`)
+      assert.equal(h.sent[0].via, 'steer', `${phase}/排队`)
+      assert.equal(h.sent[0].message.content[0].text, QUEUED_RESUME_TEXT, `${phase}/排队`)
+      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/排队 目标写`)
+    }
+    {
+      const { h } = await run([turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } }), inboxSpliced(4, [queuedMessage(4)])])
+      assert.equal(h.sent.length, 0, `${phase}/人停: 排队不改写人的决定`)
+      assert.deepEqual(h.goalWrites, [], `${phase}/人停`)
+    }
+  }
+  const silentOff = stubHost({
+    records: [{ header: { id: 's1' }, events: [turnStart(1), assistantAt(2, '   '), turnEnd(3, { kind: 'completed' })] }],
+    goalsView: undefined,
   })
-  assert.deepEqual(resumed, [], '队列优先:冷扫不越过真人排队输入做目标接回')
-  assert.equal(h.sent.length, 1, '改为补空唤醒带起队列')
-  assert.equal(h.sent[0].via, 'steer', '唤醒必须插队')
-  assert.match(h.sent[0].message.content[0].text, /\[keepWork\] 唤醒/, '唤醒不携带指令')
-
-  // 下一代:上一代唤醒已被宿主消费,尾态仍是宿主级取消,此刻才按相位接回。
-  resumed.length = 0
-  const consumedEvents = [
-    turnStart(1, TURN),
-    goalChange(2, 'blocked'),
-    turnEnd(3, TURN, { kind: 'interrupted' }),
-    inboxSpliced(4, 'next-turn', [queuedMessage(4, '真人的排队指令')], 0, 1),
-    inboxSpliced(5, 'next-turn', [], 0, 1),
-    turnStart(6, TURN + 1),
-    event(7, 'user/message', { id: 'q-4', source: { kind: 'user' }, content: [{ type: 'text', text: '真人的排队指令' }] }),
-    event(8, 'assistant/message', {
-      turn: TURN + 1, step: 1,
-      message: { role: 'assistant', content: [{ type: 'text', text: '按队列指令做完' }] },
-      stream: [],
-    }),
-    turnEnd(9, TURN + 1, { kind: 'completed' }),
-  ]
-  const h2 = stubHost({ records: [{ header: { id: 's1' }, events: consumedEvents }], goals })
-  await scanStoredSessions({
-    ctx: h2.ctx, config: resolveConfig({ resumeGoals: true }), createUserMessage: (options) => ({ id: 'auto-2', ...options }),
-    now: () => 200, scanDirectory: () => undefined, teams: ['s1'],
-  })
-  assert.deepEqual(resumed, [{ id: 'g1', revision: 5 }], '队列消费后按相位接回 driver')
-  assert.equal(h2.sent.length, 0)
+  await scan(silentOff, { overrides: { resumeSilentTurns: false } })
+  assert.equal(silentOff.sent.length, 0, 'resumeSilentTurns 关闭时空回合不补')
 })
 
-test('冷扫:窗口的边界是有没有动静,不是有没有目标', () => {
-  const events = [turnStart(1, TURN), completed(3, '做完一半')]
-  const inside = events.at(-1).time + 50 * 60_000
-  assert.notEqual(tailVerdict(events, inside, config), 'skip:超出时间窗口', '一小时内动过就算新鲜')
-  assert.equal(tailVerdict(events, inside + 15 * 60_000, config), 'skip:超出时间窗口')
+test('发送后恢复:双开且当前 paused 才按最新 id revision resume', async () => {
+  for (const [label, overrides, expected] of [
+    ['双开', {}, 1],
+    ['关闭恢复目标', { resumeGoals: false }, 0],
+    ['关闭恢复暂停目标', { resumePausedGoals: false }, 0],
+    ['双关', { resumeGoals: false, resumePausedGoals: false }, 0],
+  ]) {
+    const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW })
+    await scan(h, { overrides })
+    assert.equal(h.sent.length, 1, `${label}: 发送不受开关影响`)
+    assert.equal(h.goalWrites.length, expected, label)
+    if (expected === 1) assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 }, `${label}: 只交 id 和 revision`)
+  }
+})
+
+test('冷扫无 goals 服务:事件折叠回退裁决,发送零目标写', async () => {
+  const normal = [turnStart(1), goalChange(2, 'active'), assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]
+  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: normal }], noGoalsService: true })
+  await scan(h1)
+  assert.equal(h1.sent.length, 0, 'active 折叠视图正常收尾静默')
+
+  const anomaly = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'error' })]
+  const h2 = stubHost({ records: [{ header: { id: 's1' }, events: anomaly }], noGoalsService: true })
+  const result = await scan(h2)
+  assert.equal(result.resumed, 1, 'active 折叠异常补发')
+  assert.match(h2.sent[0].message.content[0].text, /dsh已重启/)
+})
+
+test('跨代接管:active 复判出清陈旧条目,非 active 重放尾态投递', async () => {
+  const staleActive = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'completed' }), inboxSpliced(4, [queuedMessage(4)])]
+  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: staleActive }], noGoalsService: true })
+  const pending1 = (await h1.ctx.agents.resume({ resumeSessionId: 's1' })).agent
+  const takeovers1 = new Map([['s1', {
+    sessionId: 's1', agent: pending1, inbox: { count: 1, content: 1, plugin: 0, lastAt: 4 }, verdict: 'resume:queued', at: 50,
+  }]])
+  const result1 = await scan(h1, { pendingTakeovers: takeovers1 })
+  assert.equal(result1.resumed, 0, 'active 正常收尾带队列不让陈旧条目复活')
+  assert.equal(h1.sent.length, 0)
+  assert.equal(takeovers1.size, 0, '复判剔除后条目出清')
+  assert.deepEqual(h1.goalWrites, [])
+
+  const pausedInterrupted = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+  const h2 = stubHost({ records: [{ header: { id: 's1' }, events: pausedInterrupted }], goalsView: PAUSED_VIEW })
+  const pending2 = (await h2.ctx.agents.resume({ resumeSessionId: 's1' })).agent
+  const takeovers2 = new Map([['s1', {
+    sessionId: 's1', agent: pending2, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:goal:handoff', at: 50,
+  }]])
+  const result2 = await scan(h2, { pendingTakeovers: takeovers2 })
+  assert.equal(result2.resumed, 1, '非 active 按重放尾态投递')
+  assert.equal(takeovers2.size, 0)
+  assert.equal(h2.sent.length, 1)
+  assert.equal(h2.sent[0].via, 'followup')
+  assert.match(h2.sent[0].message.content[0].text, /dsh已重启/, '重放尾态取代陈旧 goal 裁决')
+  assert.equal(h2.goalWrites.length, 1)
+  assert.deepEqual(h2.goalWrites[0].ref, { id: 'g1', revision: 5 })
+})
+
+test('投递故障:发送抛错由扫描捕获保留重试,无重发无目标写', async () => {
+  for (const queued of [false, true]) {
+    const tail = [turnEnd(3, { kind: 'interrupted' })]
+    if (queued) tail.push(inboxSpliced(4, [queuedMessage(4)]))
+    const events = [turnStart(1), goalChange(2, 'paused'), ...tail]
+    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW, sendFault: new Error('send rejected') })
+    const takeovers = new Map()
+    const resumeAgent = h.ctx.agents.resume
+    h.ctx.agents.resume = async (options) => {
+      const resolved = await resumeAgent(options)
+      if (queued) resolved.agent.inbox = { nextTurn: [structuredClone(queuedMessage(4))] }
+      return resolved
+    }
+    const result = await scan(h, { pendingTakeovers: takeovers })
+    assert.equal(result.complete, false, `${queued ? 'steer' : 'followup'} 抛错保留重试`)
+    assert.equal(h.sent.length, 1, `${queued}: 只尝试一次不重发`)
+    assert.deepEqual(h.goalWrites, [], `${queued}: 发送失败不走目标`)
+    assert.ok(h.warnings.some((item) => item.includes('send rejected')), `${queued}: 失败进告警`)
+    assert.equal(takeovers.size, 1, `${queued}: 条目留待重排`)
+    if (queued) {
+      assert.deepEqual(h.agents.get('s1').inbox.nextTurn.map((item) => item.id), ['q-4'], '队列输入不被失败消耗')
+    }
+  }
+})
+
+test('跨代接管:发送抛错保留条目重试,本轮不再投第二次', async () => {
+  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW, sendFault: new Error('steer rejected') })
+  const pending = (await h.ctx.agents.resume({ resumeSessionId: 's1' })).agent
+  const takeovers = new Map([['s1', {
+    sessionId: 's1', agent: pending, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:interrupted', at: 50,
+  }]])
+  const result = await scan(h, { pendingTakeovers: takeovers })
+  assert.equal(result.complete, false)
+  assert.equal(h.sent.length, 1, '只尝试一次')
+  assert.equal(takeovers.size, 1, '失败条目保留')
+  assert.deepEqual(h.goalWrites, [])
+})
+
+test('发送后目标故障:读取或恢复抛错只告警,消息不重发', async () => {
+  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+  const h1 = stubHost({
+    records: [{ header: { id: 's1' }, events }],
+    goalsView: PAUSED_VIEW,
+    goalFaults: { get: new Error('目标读取失败') },
+  })
+  const result1 = await scan(h1)
+  assert.equal(result1.resumed, 1, 'get 抛错: 消息已发出')
+  assert.equal(h1.sent.length, 1)
+  assert.deepEqual(h1.goalWrites, [])
+  assert.equal(h1.warnings.length, 1, '仅发送后复核告警一次')
+  assert.match(h1.warnings[0], /目标读取失败/)
+
+  const h2 = stubHost({
+    records: [{ header: { id: 's1' }, events }],
+    goalsView: PAUSED_VIEW,
+    goalFaults: { resume: new Error('GOAL_INVALID_TRANSITION') },
+  })
+  await scan(h2)
+  assert.equal(h2.sent.length, 1, 'resume 抛错不重发')
+  assert.equal(h2.goalWrites.length, 1, '恢复尝试已记录')
+  assert.match(h2.warnings[0], /GOAL_INVALID_TRANSITION/)
+})
+
+test('发送顺序:先投递后复核目标,写目标在发送成功之后', async () => {
+  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' }), inboxSpliced(4, [queuedMessage(4)])]
+  let writesAtSend
+  const h = stubHost({
+    records: [{ header: { id: 's1' }, events }],
+    goalsView: PAUSED_VIEW,
+    onSend: () => { writesAtSend = h.goalWrites.length },
+  })
+  await scan(h)
+  assert.equal(h.sent[0].via, 'steer')
+  assert.equal(writesAtSend, 0, '发送时目标尚未写')
+  assert.equal(h.goalWrites.length, 1, '发送成功后按 paused 相位恢复')
+  assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 })
 })

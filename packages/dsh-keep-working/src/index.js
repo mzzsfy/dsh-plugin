@@ -16,7 +16,7 @@ import { recoveryJournal } from './recovery-journal.mjs'
 import { attachReminder } from './reminder.mjs'
 import { withRouteGate } from './route-gate.mjs'
 import { scanStoredSessions, trace } from './scan.mjs'
-import { NAMESPACE, PANEL_FIELDS, panelDefaults, readSettings, writeSettings } from './settings.mjs'
+import { NAMESPACE, panelDefaults, readSettings, writeSettings } from './settings.mjs'
 
 export const name = 'keep-working'
 
@@ -102,36 +102,9 @@ function pruneTakeovers(store, maxAgeMs, now = Date.now()) {
 /** 面板请求体上限,防止畸形请求撑爆内存。 */
 const BODY_LIMIT_BYTES = 64 * 1024
 
-export const Config = z
-  .object({
-    graceMs: z.number().default(DEFAULTS.graceMs).volatile(),
-    cooldownMs: z.number().default(DEFAULTS.cooldownMs).volatile(),
-    maxConsecutive: z.number().default(DEFAULTS.maxConsecutive).volatile(),
-    maxGoalFailures: z.number().default(DEFAULTS.maxGoalFailures).volatile(),
-    backoffFactor: z.number().default(DEFAULTS.backoffFactor).volatile(),
-    backoffMaxMs: z.number().default(DEFAULTS.backoffMaxMs).volatile(),
-    scanOnBoot: z.boolean().default(DEFAULTS.scanOnBoot).volatile(),
-    scanLimit: z.number().default(DEFAULTS.scanLimit).volatile(),
-    freshMs: z.number().default(DEFAULTS.freshMs).volatile(),
-    resumeGoals: z.boolean().default(DEFAULTS.resumeGoals).volatile(),
-    resumePausedGoals: z.boolean().default(DEFAULTS.resumePausedGoals).volatile(),
-    resumeSilentTurns: z.boolean().default(DEFAULTS.resumeSilentTurns).volatile(),
-    pauseWhenOffline: z.boolean().default(DEFAULTS.pauseWhenOffline).volatile(),
-    offlineCheckMs: z.number().default(DEFAULTS.offlineCheckMs).volatile(),
-    enforceClosure: z.boolean().default(DEFAULTS.enforceClosure).volatile(),
-    retryableErrorPatterns: z.string().default(DEFAULTS.retryableErrorPatterns).volatile(),
-    paused: z.boolean().default(DEFAULTS.paused).volatile(),
-    continueText: z.string().default(DEFAULTS.continueText).volatile(),
-    continueTextMaxTokens: z.string().default(DEFAULTS.continueTextMaxTokens).volatile(),
-    continueTextSilent: z.string().default(DEFAULTS.continueTextSilent).volatile(),
-    continueTextInterrupted: z.string().default(DEFAULTS.continueTextInterrupted).volatile(),
-    restartText: z.string().default(DEFAULTS.restartText).volatile(),
-    closureReminder: z.boolean().default(DEFAULTS.closureReminder).volatile(),
-    closureReminderTokens: z.number().default(DEFAULTS.closureReminderTokens).volatile(),
-    closureReminderFloorTokens: z.number().default(DEFAULTS.closureReminderFloorTokens).volatile(),
-    closureReminderToolCalls: z.number().default(DEFAULTS.closureReminderToolCalls).volatile(),
-    closureText: z.string().default(DEFAULTS.closureText).volatile(),
-  })
+export const Config = z.object(Object.fromEntries(
+  Object.entries(DEFAULTS).map(([key, value]) => [key, z[typeof value]().default(value).volatile()]),
+))
 
 function sendJson(res, status, payload) {
   res.statusCode = status
@@ -189,8 +162,7 @@ export async function apply(ctx, config) {
   // 显式请求重开一轮(启动 / 重新开启扫描 / 主动重建),与设置更新区分开
   let scanFresh = true
   let engine
-  // 增量提醒每步读一次阈值;设置热更新时由 scheduleRebuild 换掉这一份
-  let activeConfig = resolveConfig(config, readSettings(ctx))
+  const currentConfig = () => resolveConfig(config, readSettings(ctx))
   let section
   // 跨代交接:旧代 resume 在途时被设置重建打断,已物化 agent 的恢复消息由新代补投
   // 同一会话只允许一个在途 resume,防新代扫描重复物化
@@ -298,7 +270,7 @@ export async function apply(ctx, config) {
   try {
     // Cordis 重启和最终卸载都在 UNLOADING 清理，只有最终卸载会事先清空 uid。
     ctx.effect(() => () => stopRuntime(!setupComplete || ctx.fiber?.uid === null), 'keep-working lifecycle')
-    const resolved = activeConfig
+    const resolved = currentConfig()
     const promptApi = ctx.get('systemPrompt')
     if (typeof promptApi?.section === 'function' && typeof promptApi?.getSectionOrder === 'function') {
       section = promptApi.section(buildSection(promptApi))
@@ -341,9 +313,9 @@ export async function apply(ctx, config) {
       rebuildQueued = false
       if (ctx.fiber?.state !== FIBER_STATE_ACTIVE) return
       try {
-        activeConfig = resolveConfig(config, readSettings(ctx))
-        engine.updateConfig(resolveConfig(config, readSettings(ctx)))
-        refreshScan(activeConfig)
+        const resolved = currentConfig()
+        engine.updateConfig(resolved)
+        refreshScan(resolved)
       } catch (error) {
         // 渲染期异常不能冒成未捕获异常拖垮宿主,保留告警并停下自动恢复
         ctx.logger?.warn?.(`[keep-working] 设置变更后重建失败: ${error instanceof Error ? error.message : String(error)}`)
@@ -379,7 +351,7 @@ export async function apply(ctx, config) {
           path: '/api/keep-working/config',
           handler: withRouteGate(ctx, async (req, res) => {
             if (req.method === 'GET') {
-              sendJson(res, 200, { ok: true, value: resolveConfig(config, readSettings(ctx)), defaults: panelDefaults() })
+              sendJson(res, 200, { ok: true, value: currentConfig(), defaults: panelDefaults() })
               return
             }
             if (req.method !== 'POST') {
@@ -397,25 +369,17 @@ export async function apply(ctx, config) {
               sendJson(res, 400, { ok: false, error: '请求体必须是对象' })
               return
             }
-            const allowed = new Set(PANEL_FIELDS)
-            const clean = Object.fromEntries(
-              Object.entries(patch).filter(([key, value]) => allowed.has(key) && value !== undefined),
-            )
             try {
-              if (!(await writeSettings(ctx, clean))) {
+              if (!(await writeSettings(ctx, patch))) {
                 sendJson(res, 503, { ok: false, error: '设置服务不可用' })
                 return
               }
             } catch (error) {
               // 宿主拒绝写入:修订冲突可重试,条目缺失说明插件没被当成可配置项
-              const message = error instanceof Error ? error.message : String(error)
-              const status = Number.isInteger(error?.statusCode)
-                ? error.statusCode
-                : error?.code === 'SETTINGS_CONFLICT' ? 409 : 400
-              sendJson(res, status, { ok: false, error: message })
+              sendRouteError(res, error, error?.code === 'SETTINGS_CONFLICT' ? 409 : 400)
               return
             }
-            sendJson(res, 200, { ok: true, value: resolveConfig(config, readSettings(ctx)) })
+            sendJson(res, 200, { ok: true, value: currentConfig() })
           }),
         }),
       'keep-working config route',

@@ -1,8 +1,45 @@
-// 配置归一化:面板可填任意正整数,时长没有上界等于把恢复实际关掉
+// 运行配置容错读取,与面板写入时的严格校验分开。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { DEFAULTS, RECOVERY_PREFIX, cooldownFor, resolveConfig } from '../src/config.mjs'
+import { Config } from '../src/index.js'
+
+test('宿主逐字段生成 volatile 引用,缺省值与运行配置一致', () => {
+  const fields = Config({})
+  assert.equal(Object.keys(fields).length, 27)
+  for (const [key, field] of Object.entries(fields)) {
+    assert.equal(field.get(), DEFAULTS[key], key)
+    assert.equal(Config.dict[key].type, typeof DEFAULTS[key], key)
+  }
+  assert.deepEqual(resolveConfig(fields), DEFAULTS)
+})
+
+test('两层逐字段解箱,仅 undefined 让位,显式零值、false 和无效覆盖各自生效', () => {
+  const base = Config({ scanLimit: 12, cooldownMs: 15, resumeGoals: true, graceMs: 200 })
+  const resolved = resolveConfig(base, {
+    scanLimit: { get: () => undefined }, cooldownMs: { get: () => 0 },
+    resumeGoals: { get: () => false }, graceMs: null,
+  })
+  assert.equal(resolved.scanLimit, 12)
+  assert.equal(resolved.cooldownMs, 0)
+  assert.equal(resolved.resumeGoals, false)
+  assert.equal(resolved.graceMs, 3_000)
+})
+
+test('读取旧配置保留正小数与模板空格,只修剪错误模式,忽略未知字段', () => {
+  const config = resolveConfig({
+    maxConsecutive: 1.5, scanLimit: 0, offlineCheckMs: 0, maxGoalFailures: Infinity,
+    retryableErrorPatterns: '  timeout  ', restartText: '  重启  ', unknown: true,
+  })
+  assert.equal(config.maxConsecutive, 1.5)
+  assert.equal(config.scanLimit, 1)
+  assert.equal(config.offlineCheckMs, 1_000)
+  assert.equal(config.maxGoalFailures, 3)
+  assert.equal(config.retryableErrorPatterns, 'timeout')
+  assert.equal(config.restartText, '  重启  ')
+  assert.equal(Object.hasOwn(config, 'unknown'), false)
+})
 
 test('离线检查间隔不能超过 Node 的定时器上限', () => {
   assert.equal(resolveConfig({ offlineCheckMs: 2 ** 31 }).offlineCheckMs, 2 ** 31 - 1)
