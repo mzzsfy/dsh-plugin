@@ -157,6 +157,7 @@ export function profileOfDraft(draft) {
   const base = clone(draft?.base) ?? {}
   const source = clone(draft?.source) ?? {}
   const next = { ...source, ...base, schemaVersion: base.schemaVersion ?? SCHEMA_VERSION }
+  delete next.builtin
   next.name = String(draft?.name ?? '').trim()
   next.id = String(draft?.id ?? '').trim()
   for (const stage of COMMAND_STAGES) {
@@ -388,11 +389,12 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       ])
     }
 
+    const builtin = profiles.some(item => item.id === selectedId && item.builtin)
     const listRows = profiles.length === 0
       ? h('div', { key: 'empty', className: 'rd-empty', 'data-settings': 'sdk-profiles-empty' }, loaded ? '还没有 SDK 类型定义' : '加载中…')
       : h('ul', { key: 'rows', className: 'rd-settings-list', 'data-settings': 'sdk-profiles-list' }, profiles.map((profile) => h('li', { key: profile.id, className: 'rd-settings-item', 'data-profile-id': profile.id, 'aria-current': profile.id === selectedId ? 'true' : undefined }, [
-        h('button', { key: 'pick', type: 'button', className: 'rd-settings-name rd-sdk-profile-pick', 'aria-current': profile.id === selectedId ? 'true' : undefined, 'data-settings': `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.id}`),
-        h('button', { key: 'delete', type: 'button', className: 'rd-button rd-icon-button rd-delete', title: `删除 SDK 类型 ${profile.name || profile.id}`, 'aria-label': `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, 'data-settings': `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.('trash') ?? '删除'),
+        h('button', { key: 'pick', type: 'button', className: 'rd-settings-name rd-sdk-profile-pick', 'aria-current': profile.id === selectedId ? 'true' : undefined, 'data-settings': `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.builtin ? '内置' : profile.id}`),
+        profile.builtin ? null : h('button', { key: 'delete', type: 'button', className: 'rd-button rd-icon-button rd-delete', title: `删除 SDK 类型 ${profile.name || profile.id}`, 'aria-label': `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, 'data-settings': `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.('trash') ?? '删除'),
       ])))
     const confirm = pendingDelete === null ? null : h('div', { key: 'confirm', className: 'rd-confirm', role: 'alertdialog', 'aria-label': '删除 SDK 类型', 'data-settings': 'sdk-profile-delete-confirm' }, [
       h('div', { key: 'text', className: 'rd-confirm__text' }, `确认删除 SDK 类型「${pendingDelete.name || pendingDelete.id}」？已保存的运行配置会保留，之后仍可修复。`),
@@ -401,7 +403,8 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
         h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, onClick: () => setPendingDelete(null) }, '取消'),
       ]),
     ])
-    const form = draft === null ? h('div', { key: 'form-empty', className: 'rd-empty' }, '选择左侧类型定义编辑，或新增、复制一个类型') : h('div', { key: 'form', className: 'rd-new-target', 'data-settings': 'sdk-profile-form' }, [
+    const form = draft === null ? h('div', { key: 'form-empty', className: 'rd-empty' }, '选择类型查看命令，或复制后自定义') : h('fieldset', { key: 'form', className: 'rd-new-target', disabled: builtin, 'data-settings': 'sdk-profile-form' }, [
+      builtin ? h('div', { key: 'readonly', className: 'rd-settings-hint' }, '内置模板只读，点击「复制」可自定义。') : null,
       h('div', { key: 'head', className: 'rd-field-row' }, [
         textField(draft.name, (value) => editDraft({ name: value }), '名称', 'name', 'sdk-profile-name', '如 Go'),
         textField(draft.id, (value) => editDraft({ id: value }), '稳定 ID', 'id', 'sdk-profile-id', '如 go'),
@@ -416,7 +419,7 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       error === null ? null : h('div', { key: 'error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-profile-error', title: fieldErrorKey ?? '' }, error),
       status === null ? null : h('div', { key: 'status', className: 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-profile-status' }, status),
       h('div', { key: 'actions', className: 'rd-field-row' }, [
-        h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy, 'data-settings': 'sdk-profile-save', onClick: () => void save() }, toolIcon?.('save') ?? '保存', '保存类型'),
+        builtin ? null : h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy, 'data-settings': 'sdk-profile-save', onClick: () => void save() }, toolIcon?.('save') ?? '保存', '保存类型'),
       ]),
     ])
     return h('div', { className: 'rd-sdk-profiles', 'data-settings': 'sdk-profiles' }, [
@@ -425,7 +428,7 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       h('div', { key: 'toolbar', className: 'rd-field-row' }, [
         h('button', { key: 'add', type: 'button', className: 'rd-button', disabled: busy || loaded === false, 'data-settings': 'sdk-profile-add', onClick: addProfile }, toolIcon?.('add') ?? '+', '新增类型'),
         h('button', { key: 'copy', type: 'button', className: 'rd-button', disabled: busy || draft === null || loaded === false, 'data-settings': 'sdk-profile-copy', onClick: copyProfile }, '复制'),
-        h('button', { key: 'delete', type: 'button', className: 'rd-button rd-delete', disabled: busy || selectedId === null || loaded === false, 'data-settings': 'sdk-profile-delete', onClick: () => {
+        h('button', { key: 'delete', type: 'button', className: 'rd-button rd-delete', disabled: busy || builtin || selectedId === null || loaded === false, 'data-settings': 'sdk-profile-delete', onClick: () => {
           const profile = profiles.find((item) => item.id === selectedId)
           if (profile !== undefined) setPendingDelete(profile)
         } }, '删除类型'),

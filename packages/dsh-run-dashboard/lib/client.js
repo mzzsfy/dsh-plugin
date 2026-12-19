@@ -473,6 +473,11 @@
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-editor__manager { position: absolute; inset: 0; z-index: 4; overflow: auto; overscroll-behavior: contain; background: var(--rd-bg-panel); }
+.rd-editor__manager .rd-editor__detail-head { gap: 16px; }
+.rd-editor__manager .rd-settings { max-width: 100%; padding: 16px 20px; }
+.rd-editor__manager .rd-settings-management { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+.rd-editor__manager .rd-settings-management > section { min-width: 0; }
 .rd-editor :is(.rd-editor__head,.rd-editor__detail-head) .rd-icon-button { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); cursor: pointer; background: transparent; color: var(--rd-text-2); font: inherit; line-height: 1; flex: none; }
 .rd-editor .rd-icon-button:enabled:is(:hover,[aria-expanded=true]) { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-editor .rd-icon-button:disabled { opacity: .4; cursor: not-allowed; }
@@ -694,10 +699,11 @@
   function targetSuggestionsOf(state) {
     const targets = state?.settingsCorrupted === true ? [] : state?.targets ?? [];
     return targets.filter((target) => typeof target?.targetId === "string" && target.targetId !== "").map((target) => {
-      const kind = { local: "本机", "wsl-bare": "WSL", wslc: "WSLC", "docker-local": "Docker", "docker-remote": "远程 Docker" }[target.type] ?? "其他环境";
+      const kind = { local: "本机", "wsl-bare": "WSL", ssh: "SSH 主机", wslc: "WSLC", "docker-local": "Docker", "docker-remote": "远程 Docker" }[target.type] ?? "其他环境";
       const sdk = state.sdks?.find((item) => item.sdkId === target.sdkId);
-      const name = target.name && target.name !== target.targetId ? target.name : "";
-      const parts = [name, kind, target.distro, target.sshHost, target.image, sdk?.name].filter(Boolean);
+      const generated = `${target.type}-${target.targetId.slice(0, 6)}`;
+      const name = target.name !== target.targetId && target.name !== generated ? target.name : "";
+      const parts = [name, kind, target.distro, target.endpoint ?? target.sshHost, target.image, target.sshHost && target.cwd, sdk?.name].filter(Boolean);
       return {
         value: target.targetId,
         label: [...new Set(parts)].join(" · ")
@@ -1083,7 +1089,497 @@ ${confirmOverwriteText({
     };
   }
 
+  // src/model/builtin-sdk-profiles.js
+  var deepFreeze = (value) => {
+    if (value !== null && typeof value === "object") {
+      for (const item of Object.values(value)) deepFreeze(item);
+      Object.freeze(value);
+    }
+    return value;
+  };
+  var TOOLCHAINS = [
+    {
+      schemaVersion: 1,
+      id: "java",
+      name: "Java",
+      version: { executable: "java", args: ["-version"] },
+      build: { executable: "javac", args: [{ spread: "buildArgs" }, "-d", { field: "outDir" }, { field: "source" }] },
+      run: { executable: "java", args: ["-cp", { field: "classpath" }, { spread: "jvmArgs" }, { field: "mainClass" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "Java 源文件", type: "path", requiredFor: ["build"] },
+        { id: "outDir", name: "输出目录", type: "path", requiredFor: ["build"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "classpath", name: "类路径", type: "text", requiredFor: ["run"], placeholder: "多路径用平台分隔符" },
+        { id: "mainClass", name: "主类", type: "text", requiredFor: ["run"] },
+        { id: "jvmArgs", name: "JVM 参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "java-jar",
+      name: "Java (JAR)",
+      version: { executable: "java", args: ["-version"] },
+      run: { executable: "java", args: [{ spread: "jvmArgs" }, "-jar", { field: "jar" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "jar", name: "JAR 文件", type: "path", requiredFor: ["run"] },
+        { id: "jvmArgs", name: "JVM 参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "kotlin",
+      name: "Kotlin",
+      version: { executable: "kotlin", args: ["-version"] },
+      build: { executable: "kotlinc", args: [{ spread: "buildArgs" }, { field: "includeRuntime" }, "-d", { field: "output" }, { field: "source" }] },
+      run: { executable: "kotlin", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "产物 JAR", type: "path", requiredFor: ["build"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "includeRuntime", name: "打包运行时", type: "switch", optional: true, args: ["-include-runtime"] },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "scala",
+      name: "Scala",
+      version: { executable: "scala", args: ["-version"] },
+      run: { executable: "scala", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "groovy",
+      name: "Groovy",
+      version: { executable: "groovy", args: ["-version"] },
+      run: { executable: "groovy", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "node",
+      name: "Node.js",
+      version: { executable: "node", args: ["--version"] },
+      run: { executable: "node", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "typescript",
+      name: "TypeScript (tsc + node)",
+      version: { executable: "tsc", args: ["--version"] },
+      build: { executable: "tsc", args: [{ spread: "buildArgs" }, "--outDir", { field: "outDir" }, { field: "source" }] },
+      run: { executable: "node", args: [{ spread: "interpreterArgs" }, { field: "outEntry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "入口 TS 文件", type: "path", requiredFor: ["build"] },
+        { id: "outDir", name: "输出目录", type: "path", requiredFor: ["build"] },
+        { id: "outEntry", name: "编译产物入口", type: "path", requiredFor: ["run"], placeholder: "如 dist/main.js" },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "deno",
+      name: "Deno",
+      version: { executable: "deno", args: ["--version"] },
+      build: { executable: "deno", args: ["compile", { spread: "buildArgs" }, "-o", { field: "output" }, { field: "entry" }] },
+      run: { executable: "deno", args: ["run", { spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["build", "run"] },
+        { id: "output", name: "产物路径", type: "path", requiredFor: ["build"] },
+        { id: "interpreterArgs", name: "权限参数", type: "args", optional: true },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "bun",
+      name: "Bun",
+      version: { executable: "bun", args: ["--version"] },
+      build: { executable: "bun", args: ["build", { field: "entry" }, "--outdir", { field: "outDir" }, { spread: "buildArgs" }] },
+      run: { executable: "bun", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["build", "run"] },
+        { id: "outDir", name: "输出目录", type: "path", requiredFor: ["build"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "python",
+      name: "Python",
+      version: { executable: "python", args: ["--version"] },
+      run: { executable: "python", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "go",
+      name: "Go",
+      version: { executable: "go", args: ["version"] },
+      build: { executable: "go", args: ["build", { spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "rust",
+      name: "Rust (rustc)",
+      version: { executable: "rustc", args: ["--version"] },
+      build: { executable: "rustc", args: [{ spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "c",
+      name: "C (gcc)",
+      version: { executable: "gcc", args: ["--version"] },
+      build: { executable: "gcc", args: [{ field: "std" }, { field: "warn" }, { spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        {
+          id: "std",
+          name: "C 标准",
+          type: "enum",
+          optional: true,
+          options: [
+            { value: "c89", name: "C89", args: ["-std=c89"] },
+            { value: "c99", name: "C99", args: ["-std=c99"] },
+            { value: "c11", name: "C11", args: ["-std=c11"] },
+            { value: "c17", name: "C17", args: ["-std=c17"] }
+          ]
+        },
+        { id: "warn", name: "常用警告", type: "switch", optional: true, args: ["-Wall", "-Wextra"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "cpp",
+      name: "C++ (g++)",
+      version: { executable: "g++", args: ["--version"] },
+      build: { executable: "g++", args: [{ field: "std" }, { field: "warn" }, { spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        {
+          id: "std",
+          name: "C++ 标准",
+          type: "enum",
+          optional: true,
+          options: [
+            { value: "c++11", name: "C++11", args: ["-std=c++11"] },
+            { value: "c++14", name: "C++14", args: ["-std=c++14"] },
+            { value: "c++17", name: "C++17", args: ["-std=c++17"] },
+            { value: "c++20", name: "C++20", args: ["-std=c++20"] }
+          ]
+        },
+        { id: "warn", name: "常用警告", type: "switch", optional: true, args: ["-Wall", "-Wextra"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "csharp",
+      name: "C# (.NET)",
+      version: { executable: "dotnet", args: ["--version"] },
+      build: { executable: "dotnet", args: ["build", { field: "project" }, { spread: "buildArgs" }] },
+      run: { executable: "dotnet", args: ["run", "--project", { field: "project" }, "--", { spread: "programArgs" }] },
+      fields: [
+        { id: "project", name: "项目文件或目录", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "fsharp",
+      name: "F# (dotnet fsi)",
+      version: { executable: "dotnet", args: ["--version"] },
+      run: { executable: "dotnet", args: ["fsi", { spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "ruby",
+      name: "Ruby",
+      version: { executable: "ruby", args: ["--version"] },
+      run: { executable: "ruby", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "php",
+      name: "PHP",
+      version: { executable: "php", args: ["--version"] },
+      run: { executable: "php", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "perl",
+      name: "Perl",
+      version: { executable: "perl", args: ["--version"] },
+      run: { executable: "perl", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "lua",
+      name: "Lua",
+      version: { executable: "lua", args: ["-v"] },
+      run: { executable: "lua", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "r",
+      name: "R (Rscript)",
+      version: { executable: "Rscript", args: ["--version"] },
+      run: { executable: "Rscript", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "swift",
+      name: "Swift (swiftc)",
+      version: { executable: "swift", args: ["--version"] },
+      build: { executable: "swiftc", args: [{ spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "dart",
+      name: "Dart",
+      version: { executable: "dart", args: ["--version"] },
+      build: { executable: "dart", args: ["compile", "exe", { spread: "buildArgs" }, { field: "entry" }, "-o", { field: "output" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "julia",
+      name: "Julia",
+      version: { executable: "julia", args: ["--version"] },
+      run: { executable: "julia", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "bash",
+      name: "Bash",
+      version: { executable: "bash", args: ["--version"] },
+      run: { executable: "bash", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "脚本文件", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "powershell",
+      name: "PowerShell (pwsh)",
+      version: { executable: "pwsh", args: ["--version"] },
+      run: { executable: "pwsh", args: [{ spread: "interpreterArgs" }, "-NoProfile", "-File", { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "脚本文件", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "elixir",
+      name: "Elixir",
+      version: { executable: "elixir", args: ["--version"] },
+      run: { executable: "elixir", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "haskell",
+      name: "Haskell (GHC)",
+      version: { executable: "ghc", args: ["--version"] },
+      build: { executable: "ghc", args: [{ spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "erlang",
+      name: "Erlang (escript)",
+      version: { executable: "erl", args: ["-noshell", "-eval", 'io:format("~s~n", [erlang:system_info(otp_release)]), halt().'] },
+      run: { executable: "escript", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "zig",
+      name: "Zig",
+      version: { executable: "zig", args: ["version"] },
+      build: { executable: "zig", args: ["build-exe", { spread: "buildArgs" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "产物路径", type: "path", requiredFor: ["run"], placeholder: "编译产物实际路径,默认取源文件名" },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "nim",
+      name: "Nim",
+      version: { executable: "nim", args: ["--version"] },
+      build: { executable: "nim", args: ["c", { spread: "buildArgs" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "产物路径", type: "path", requiredFor: ["run"], placeholder: "编译产物实际路径,可用 -o: 控制" },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "clojure",
+      name: "Clojure",
+      version: { executable: "clojure", args: ["--version"] },
+      run: { executable: "clojure", args: ["-M", { spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "entry", name: "入口脚本", type: "path", requiredFor: ["run"] },
+        { id: "interpreterArgs", name: "解释器参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "fortran",
+      name: "Fortran (gfortran)",
+      version: { executable: "gfortran", args: ["--version"] },
+      build: { executable: "gfortran", args: [{ spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
+      id: "ocaml",
+      name: "OCaml",
+      version: { executable: "ocaml", args: ["--version"] },
+      build: { executable: "ocamlopt", args: [{ spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
+      run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
+      fields: [
+        { id: "source", name: "源文件", type: "path", requiredFor: ["build"] },
+        { id: "output", name: "可执行文件", type: "path", requiredFor: ["build", "run"] },
+        { id: "buildArgs", name: "编译参数", type: "args", optional: true },
+        { id: "programArgs", name: "程序参数", type: "args", optional: true }
+      ]
+    }
+  ];
+  var BUILTIN_SDK_PROFILES = deepFreeze(TOOLCHAINS.map((toolchain) => ({ ...toolchain, builtin: true })));
+
   // src/model/sdk-profile.js
+  var builtins = new Map(BUILTIN_SDK_PROFILES.map((profile) => [profile.id, profile]));
   var SCHEMA_VERSION = 1;
   var STAGES = Object.freeze(["run", "build", "version"]);
   var FIELD_TYPES = Object.freeze(["text", "path", "args", "enum", "switch"]);
@@ -1796,11 +2292,12 @@ ${confirmOverwriteText({
   }
   function sdkInstanceEnvironmentOf(instance, state) {
     const targetId = instance?.targetId ?? "";
-    const target = state.targets?.find((item) => item.targetId === targetId);
-    return targetId === "" ? "本机" : target?.name ?? target?.type ?? targetId;
+    if (targetId === "") return "本机";
+    return targetSuggestionsOf(state).find((item) => item.value === targetId)?.label ?? "环境已删除";
   }
   function sdkEnvironmentLabel(instance, state) {
-    const suffix = [sdkInstanceEnvironmentOf(instance, state), instance?.binDir].filter(Boolean).join(" · ");
+    const type = state.sdkProfiles?.find((item) => item.id === instance.type)?.name;
+    const suffix = [type, sdkInstanceEnvironmentOf(instance, state), instance?.binDir].filter(Boolean).join(" · ");
     return `${instance?.name ?? instance?.sdkId ?? ""}${suffix ? `（${suffix}）` : ""}`;
   }
   function createEnvironmentField(h, hooks) {
@@ -1908,6 +2405,157 @@ ${confirmOverwriteText({
       });
     };
   }
+  var MAX_MAPPING_FILES = 128;
+  function parseMappingPaths(text3) {
+    const paths = [];
+    for (const raw of String(text3).split(/\r?\n/)) {
+      const path = raw;
+      if (!path.trim()) continue;
+      if (path !== path.trim() || path.startsWith("/") || path.includes("\\") || path.includes(":") || path.split("/").includes("..")) {
+        return { ok: false, detail: "只能填写相对文件路径，不能使用绝对路径或上级目录。" };
+      }
+      paths.push(path);
+      if (paths.length > MAX_MAPPING_FILES) return { ok: false, detail: `最多填写 ${MAX_MAPPING_FILES} 个文件。` };
+    }
+    if (paths.length === 0) return { ok: false, detail: "请至少填写一个相对文件路径，每行一个。" };
+    return { ok: true, paths };
+  }
+  function formatMappingBytes(bytes) {
+    if (bytes < 1024) return `${bytes} 字节`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+  }
+  function createProjectMappingPanel(h, hooks) {
+    return function ProjectMappingPanel({ target, onChange, onRefreshCatalog }) {
+      const useState = hooks.useState;
+      const { targetId, type, projectMapping } = target;
+      const paths = projectMapping?.paths ?? [];
+      const enabled = paths.length > 0;
+      const place = type === "ssh" ? "主机" : "容器";
+      const baseText = `默认使用${place}内已有文件${target?.cwd ? `：${target.cwd}` : ""}。本地修改不会自动上传。`;
+      const [open, setOpen] = useState(false);
+      const [editing, setEditing] = useState(false);
+      const [draft, setDraft] = useState("");
+      const [preview, setPreview] = useState(null);
+      const [busy, setBusy] = useState(null);
+      const [error, setError] = useState(null);
+      if (typeof onChange !== "function") {
+        return h("span", { className: "rd-editor__field-help", "data-role": "remote-source" }, baseText);
+      }
+      async function request(action, fields) {
+        setBusy(action);
+        setError(null);
+        try {
+          const result = await onChange({ targetId, action, ...fields });
+          if (!result || result.ok !== true) {
+            setError(result?.detail?.trim() || "操作没有成功，请重试。");
+            return;
+          }
+          if (action === "preview") {
+            setPreview({ paths: [...result.paths], bytes: result.bytes, destination: result.destination, revision: result.revision });
+            return;
+          }
+          setPreview(null);
+          setEditing(false);
+          setDraft("");
+          try {
+            await onRefreshCatalog?.();
+          } catch {
+            setError("清单已保存，但环境列表未能更新，请重新打开编辑器。");
+          }
+        } catch {
+          setError("操作没有成功，请重试。");
+        } finally {
+          setBusy(null);
+        }
+      }
+      function startEdit() {
+        setOpen(true);
+        setEditing(true);
+        setDraft(paths.join("\n"));
+        setPreview(null);
+        setError(null);
+      }
+      const running = busy !== null;
+      return h("details", {
+        className: "rd-editor__section",
+        "data-role": "remote-source",
+        "data-section": "project-mapping",
+        role: "group",
+        "aria-label": "项目文件上传",
+        open,
+        onToggle: (event) => setOpen(event.currentTarget.open)
+      }, [
+        h(
+          "summary",
+          { key: "summary", className: "rd-editor__section-title", "data-role": "project-mapping-toggle", "aria-expanded": open },
+          enabled ? `项目文件 · 已启用 ${paths.length} 个文件` : projectMapping?.invalid ? "项目文件 · 请重新确认" : `项目文件 · 使用${place}已有文件`
+        ),
+        h(
+          "span",
+          { key: "base", className: "rd-editor__field-help" },
+          enabled ? "已启用上传：使用独立副本。" : projectMapping?.invalid ? "上传已暂停，请重新确认文件或关闭上传。" : baseText
+        ),
+        open ? h("div", { key: "body", className: "rd-editor__field" }, [
+          h(
+            "span",
+            { key: "effect", className: "rd-editor__field-help" },
+            "每次启动仅上传一次到新副本，不覆盖已有项目；影响当前工作区使用该环境的全部配置并立即生效，不随草稿撤销。准备和运行在远端完成。"
+          ),
+          h("label", { key: "label", className: "rd-editor__field-label", htmlFor: "rd-project-mapping-paths" }, "项目文件（相对路径，每行一个）"),
+          h("textarea", {
+            key: "paths",
+            id: "rd-project-mapping-paths",
+            className: "rd-editor__textarea",
+            "data-role": "project-mapping-paths",
+            rows: 4,
+            value: editing ? draft : paths.join("\n"),
+            disabled: running || !editing,
+            spellCheck: false,
+            onChange: (event) => {
+              setDraft(event.currentTarget.value);
+              setPreview(null);
+              setError(null);
+            }
+          }),
+          h(
+            "span",
+            { key: "limits", className: "rd-editor__field-help" },
+            `最多 ${MAX_MAPPING_FILES} 个文件，总大小不超过 8 MiB。`
+          ),
+          editing ? h("div", { key: "edit-actions", className: "rd-editor__env-head" }, [
+            h("button", { key: "preview-action", type: "button", className: "rd-button", "data-role": "project-mapping-preview-action", disabled: running, onClick: () => {
+              const parsed = parseMappingPaths(draft);
+              setPreview(null);
+              setError(parsed.ok ? null : parsed.detail);
+              if (parsed.ok) void request("preview", { paths: parsed.paths });
+            } }, "预览"),
+            h("button", { key: "cancel", type: "button", className: "rd-editor__env-mode", "data-role": "project-mapping-cancel", disabled: running, onClick: () => {
+              setEditing(false);
+              setDraft("");
+              setPreview(null);
+              setError(null);
+            } }, "取消")
+          ]) : h("div", { key: "actions", className: "rd-editor__env-head" }, [
+            enabled ? h("button", { key: "edit", type: "button", className: "rd-button", "data-role": "project-mapping-edit", disabled: running, onClick: startEdit }, "修改") : h("button", { key: "enable", type: "button", className: "rd-button", "data-role": "project-mapping-enable", disabled: running, onClick: startEdit }, "启用上传"),
+            enabled || projectMapping?.invalid ? h("button", { key: "disable", type: "button", className: "rd-editor__env-mode", "data-role": "project-mapping-disable", disabled: running, onClick: () => void request("disable") }, "关闭上传") : null
+          ]),
+          preview ? h("div", { key: "preview", className: "rd-editor__field", "data-role": "project-mapping-preview" }, [
+            h(
+              "span",
+              { key: "summary", className: "rd-editor__field-help" },
+              `${preview.paths.length} 个文件，共 ${formatMappingBytes(preview.bytes)}，至${preview.destination}。`
+            ),
+            h("button", { key: "confirm", type: "button", className: "rd-button", "data-role": "project-mapping-confirm", disabled: running, onClick: () => {
+              void request("confirm", { paths: preview.paths, revision: preview.revision });
+            } }, "确认启用")
+          ]) : null,
+          busy ? h("span", { key: "busy", className: "rd-editor__field-help", "data-role": "project-mapping-busy" }, "正在处理…") : null,
+          error ? h("span", { key: "error", className: "rd-editor__field-error", role: "alert", "data-role": "project-mapping-error" }, error) : null
+        ]) : null
+      ]);
+    };
+  }
   function createFieldNode(h, ArgumentsInput) {
     return function Field({ draft, field, disabled, onEdit, fieldError, placeholder = null, suggestions = [] }) {
       const onChange = (event) => onEdit(patchOf(field, event.currentTarget.value, draft));
@@ -2006,8 +2654,9 @@ ${confirmOverwriteText({
     const Field = createFieldNode(h, ArgumentsInput);
     const SdkFields = createSdkFields({ h, hooks, ArgumentsInput });
     const EnvironmentField = createEnvironmentField(h, hooks);
+    const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
     const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
-    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect }) {
+    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
       const useEffect = hooks.useEffect;
@@ -2015,8 +2664,42 @@ ${confirmOverwriteText({
       const [reloadConfirm, setReloadConfirm] = useState(false);
       const [closeConfirm, setCloseConfirm] = useState(false);
       const [menuOpen, setMenuOpen] = useState(null);
+      const [changeType, setChangeType] = useState(null);
+      const [managing, setManaging] = useState(false);
+      const [managerBusy, setManagerBusy] = useState(false);
+      const [refreshing, setRefreshing] = useState(false);
+      const [catalogError, setCatalogError] = useState(false);
       const [deletion, setDeletion] = useState(null);
       const dialog = hooks.useRef?.(null);
+      const manageButton = hooks.useRef?.(null);
+      const finishManagement = async () => {
+        if (refreshing || managerBusy) return;
+        setRefreshing(true);
+        try {
+          await onRefreshCatalog();
+          setCatalogError(false);
+        } catch {
+          setCatalogError(true);
+        } finally {
+          setRefreshing(false);
+          setManaging(false);
+        }
+      };
+      useEffect?.(() => {
+        if (!managing) return;
+        const button = manageButton?.current;
+        return () => {
+          if (button?.isConnected) button.focus({ preventScroll: true });
+        };
+      }, [managing]);
+      useEffect?.(() => {
+        if (!managing || managerBusy || refreshing) return;
+        const panel = dialog?.current?.querySelector(".rd-editor__manager");
+        if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.querySelector('[data-role="return-to-draft"]')?.focus();
+      }, [managing, managerBusy, refreshing]);
+      useEffect?.(() => {
+        setChangeType(null);
+      }, [selectedId]);
       const focusMore = () => dialog?.current?.querySelector(menuOpen === "detail" ? '[data-role="editor-more"]' : '[data-role="editor-list-more"]')?.focus();
       const focusSelected = () => {
         const root = dialog?.current;
@@ -2054,7 +2737,7 @@ ${confirmOverwriteText({
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
+          const root = managing ? dialog?.current?.querySelector(".rd-editor__manager") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -2066,10 +2749,19 @@ ${confirmOverwriteText({
             return;
           }
           if (event.key !== "Escape") return;
+          if (managing && root?.querySelector('[role="alertdialog"], [role="dialog"]')) return;
           event.preventDefault();
           event.stopPropagation();
+          if (managing) {
+            void finishManagement();
+            return;
+          }
           if (deletion) {
             if (!busy) dismissDelete();
+            return;
+          }
+          if (changeType && changeType.id === selectedId) {
+            setChangeType(null);
             return;
           }
           if (menuOpen) {
@@ -2089,14 +2781,17 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
         const row = rowOf(value);
         return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? "新建配置" : "未命名配置") } };
       });
-      const applyEditTo = (patch) => onEdit(selectedId, patch);
+      const applyEditTo = (patch) => {
+        setChangeType(null);
+        onEdit(selectedId, patch);
+      };
       const profiles = state.sdkProfiles ?? [];
       const sdks = (state.sdks ?? []).filter((item) => typeof item?.sdkId === "string" && item.sdkId !== "");
       const profile = profiles.find((item) => item.id === draft?.sdkProfileId);
@@ -2105,85 +2800,38 @@ ${confirmOverwriteText({
         const result = resolveSdkCommand(definition, "run", sdkValues);
         applyEditTo({ sdkProfileId: definition.id, sdkValues, command: result.ok ? result.command : "", args: result.ok ? result.args : [] });
       };
+      const requestChange = (name, patch) => {
+        if (Object.keys(draft?.sdkValues ?? {}).length || draft?.command?.trim() || draft?.args?.length) {
+          setChangeType({ id: selectedId, name, patch });
+        } else applyEditTo(patch);
+      };
+      const changeProfile = (id) => {
+        const next = profiles.find((item) => item.id === id);
+        const clean = { sdkId: sdkInstance ? null : draft.sdkId ?? null, targetId: sdkInstance ? sdkInstance.targetId ?? null : draft.targetId, sdkProfileId: next?.id ?? null, sdkValues: {} };
+        const run = next && resolveSdkCommand(next, "run", {});
+        requestChange(next?.name ?? "通用命令", { ...clean, command: run?.ok ? run.command : "", args: run?.ok ? run.args : [] });
+      };
       const selectSdkInstance = (sdkId) => {
-        if (sdkId.startsWith("__system:")) {
-          applyEditTo({ sdkId: null, sdkProfileId: null, sdkValues: {}, targetId: sdkId.slice("__system:".length) });
-          return;
-        }
-        if (sdkId === "") {
-          applyEditTo({ sdkId: null, sdkProfileId: null, sdkValues: {} });
+        if (sdkId.startsWith("__system:") || !sdkId) {
+          applyEditTo({ sdkId: null, targetId: sdkId.slice("__system:".length) || null });
           return;
         }
         const instance = sdks.find((item) => item.sdkId === sdkId);
         if (instance === void 0) return;
-        const nextProfileId = typeof instance.type === "string" && instance.type !== "" ? instance.type : null;
-        const nextProfile = nextProfileId === null ? void 0 : profiles.find((item) => item.id === nextProfileId);
-        const nextProfileIdValue = nextProfile?.id ?? nextProfileId;
-        const sameProfile = (draft?.sdkProfileId ?? null) === nextProfileIdValue;
-        const sdkValues = sameProfile ? { ...draft?.sdkValues ?? {} } : {};
-        if (nextProfile === void 0) {
-          applyEditTo({ sdkId, sdkProfileId: null, sdkValues: {} });
-          return;
-        }
-        const result = resolveSdkCommand(nextProfile, "run", sdkValues);
-        applyEditTo({
-          sdkId: instance.sdkId,
-          sdkProfileId: nextProfile.id,
-          sdkValues,
-          command: result.ok ? result.command : "",
-          args: result.ok ? result.args : []
-        });
+        applyEditTo({ sdkId, targetId: instance.targetId ?? null });
       };
-      const target = state.targets?.find((item) => item.targetId === draft?.targetId);
+      const target = state.targets?.find((item) => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId));
       const lifecycleProfile = profile && profile.build ? profile : null;
       const fieldError = fieldErrorOf(state.saveError);
       const sectionNodes = SECTION_TITLES.map(([section, title]) => {
         const folded = section === "list" || section === "lifecycle";
         const children = folded ? [h("summary", { key: `section-title-${section}`, className: "rd-editor__section-title" }, title)] : [];
-        const fields = section === "task" ? ["label", "command", "args", "sdkId", "options.cwd", "options.env"] : section === "lifecycle" ? ["build"] : FIELDS_OF_SECTION[section];
+        const fields = section === "task" ? ["label", "sdkId", "command", "args", "options.cwd", "options.env"] : section === "lifecycle" ? ["build"] : FIELDS_OF_SECTION[section];
         for (const field of fields) {
           if (field === "sdkId") {
             const sdkKnown = draft?.sdkId ? sdks.some((item) => item.sdkId === draft.sdkId) : false;
             const systemTargets = systemTargetSuggestionsOf(state);
-            children.push(h(
-              "label",
-              { key: "instance", className: "rd-editor__field" },
-              h("span", { className: "rd-editor__field-label" }, "SDK"),
-              h(
-                "select",
-                {
-                  className: "rd-editor__select",
-                  "data-field": "sdkId",
-                  disabled,
-                  value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : "",
-                  onChange: (event) => selectSdkInstance(event.currentTarget.value)
-                },
-                ...sdks.map((item) => h("option", { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
-                draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
-                ...systemTargets.map((item) => h("option", { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
-                draft?.targetId && !draft?.sdkId && !systemTargets.some((item) => item.value === draft.targetId) ? h("option", { key: "__stale-target", value: `__system:${draft.targetId}`, disabled: true }, "目标已不可用，请重选") : null
-              )
-            ));
-            if (draft?.sdkId && !sdkKnown) {
-              children.push(h(
-                "span",
-                { key: "sdk-instance-error", className: "rd-editor__field-error" },
-                `实例不可用：${draft.sdkId}，请重新选择或解除绑定`
-              ));
-            } else if (draft?.sdkId && sdkInstance && sdkInstance.type && draft.sdkProfileId && sdkInstance.type !== draft.sdkProfileId) {
-              children.push(h(
-                "span",
-                { key: "sdk-instance-warning", className: "rd-editor__field-help" },
-                `实例类型 ${sdkInstance.type} 与模板 ${draft.sdkProfileId} 不一致`
-              ));
-            } else if (sdkInstance && sdkInstance.type && draft?.sdkProfileId) {
-              children.push(h(
-                "span",
-                { key: "sdk-instance-derived", className: "rd-editor__field-help" },
-                `模板自动取实例类型：${profile?.name ?? draft.sdkProfileId}`
-              ));
-            }
-            if (!draft?.sdkId && (profiles.length || draft?.sdkProfileId) && sdks.length === 0) {
+            if (profiles.length || draft?.sdkProfileId) {
               children.push(h(
                 "label",
                 { key: "profile", className: "rd-editor__field" },
@@ -2195,16 +2843,75 @@ ${confirmOverwriteText({
                     "data-field": "sdkProfileId",
                     disabled,
                     value: draft?.sdkProfileId ?? "",
-                    onChange: (event) => {
-                      const next = profiles.find((item) => item.id === event.currentTarget.value);
-                      if (next) updateTemplate(next, {});
-                      else applyEditTo({ sdkProfileId: null, sdkValues: {} });
-                    }
+                    onChange: (event) => changeProfile(event.currentTarget.value)
                   },
                   h("option", { value: "" }, "通用命令"),
                   draft?.sdkProfileId && !profile ? h("option", { disabled: true, value: draft.sdkProfileId }, `类型不可用：${draft.sdkProfileId}`) : null,
                   ...profiles.map((item) => h("option", { key: item.id, value: item.id }, item.name))
                 )
+              ));
+            }
+            if (changeType && changeType.id === selectedId) children.push(h(
+              "div",
+              { key: "confirm-type", className: "rd-field-row", role: "alert" },
+              h("span", null, `切换为「${changeType.name}」会清空原命令、参数和类型字段。`),
+              h("button", { type: "button", className: "rd-button", "data-role": "type-cancel", onClick: () => setChangeType(null) }, "保留原配置"),
+              h("button", { type: "button", className: "rd-button", "data-role": "type-confirm", disabled, onClick: () => {
+                applyEditTo(changeType.patch);
+                setChangeType(null);
+              } }, "切换类型")
+            ));
+            children.push(h(
+              "div",
+              { key: "instance", className: "rd-editor__field" },
+              h(
+                "div",
+                { className: "rd-editor__env-head" },
+                h("label", { className: "rd-editor__field-label", htmlFor: "rd-editor-runtime" }, "运行于"),
+                Manager && onRefreshCatalog ? h("button", {
+                  type: "button",
+                  ref: manageButton,
+                  className: "rd-editor__env-mode",
+                  disabled,
+                  "data-role": "manage-environments",
+                  onClick: () => {
+                    setChangeType(null);
+                    setManaging(true);
+                  }
+                }, "管理环境和 SDK") : null
+              ),
+              h(
+                "select",
+                {
+                  id: "rd-editor-runtime",
+                  className: "rd-editor__select",
+                  "data-field": "sdkId",
+                  disabled: disabled || state.settingsCorrupted,
+                  value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : "",
+                  onChange: (event) => selectSdkInstance(event.currentTarget.value)
+                },
+                state.settingsCorrupted ? null : h("option", { value: "" }, "本机系统命令（不绑定 SDK）"),
+                ...sdks.filter((item) => item.sdkId === draft?.sdkId || (item.type || "generic") === (draft?.sdkProfileId || "generic")).map((item) => h("option", { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+                draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
+                ...systemTargets.map((item) => h("option", { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
+                draft?.targetId && !draft?.sdkId && !systemTargets.some((item) => item.value === draft.targetId) ? h("option", { key: "__stale-target", value: `__system:${draft.targetId}`, disabled: true }, "目标已不可用，请重选") : null
+              )
+            ));
+            if (catalogError) children.push(h("span", { key: "catalog-error", className: "rd-editor__field-error", role: "alert" }, "未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。"));
+            if (target?.type === "ssh" || target?.type === "docker-remote") {
+              children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, onChange: onProjectMapping, onRefreshCatalog }));
+            }
+            if (draft?.sdkId && !sdkKnown) {
+              children.push(h(
+                "span",
+                { key: "sdk-instance-error", className: "rd-editor__field-error" },
+                `实例不可用：${draft.sdkId}，请重新选择或解除绑定`
+              ));
+            } else if (draft?.sdkId && sdkInstance && sdkInstance.type && draft.sdkProfileId && sdkInstance.type !== draft.sdkProfileId) {
+              children.push(h(
+                "span",
+                { key: "sdk-instance-warning", className: "rd-editor__field-help" },
+                `实例类型 ${sdkInstance.type} 与模板 ${draft.sdkProfileId} 不一致`
               ));
             }
             if (profile) {
@@ -2477,8 +3184,19 @@ ${confirmOverwriteText({
         }, "复制")
       ]));
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        h("div", { key: "left", inert: deletion || managing ? true : void 0, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert: deletion || managing ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        managing ? h(
+          "div",
+          { key: "manager", className: "rd-editor__manager", role: "dialog", "aria-modal": true, "aria-label": "管理环境和 SDK" },
+          h(
+            "div",
+            { className: "rd-editor__detail-head" },
+            h("button", { type: "button", className: "rd-button", "data-role": "return-to-draft", disabled: managerBusy || refreshing, onClick: finishManagement }, refreshing ? "更新中…" : "返回运行配置"),
+            h("span", { className: "rd-editor__detail-title" }, "管理环境和 SDK")
+          ),
+          h("div", { inert: refreshing ? true : void 0 }, h(Manager, { embedded: true, initialType: draft?.sdkProfileId, initialTarget: target?.targetId, onBusy: setManagerBusy }))
+        ) : null,
         deletion ? h(
           "div",
           { key: "delete", className: "rd-editor__shade" },
@@ -3433,6 +4151,7 @@ ${confirmOverwriteText({
     const base = clone(draft?.base) ?? {};
     const source = clone(draft?.source) ?? {};
     const next = { ...source, ...base, schemaVersion: base.schemaVersion ?? SCHEMA_VERSION2 };
+    delete next.builtin;
     next.name = String(draft?.name ?? "").trim();
     next.id = String(draft?.id ?? "").trim();
     for (const stage of COMMAND_STAGES) {
@@ -3671,9 +4390,10 @@ ${confirmOverwriteText({
           tools
         ]);
       };
+      const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
       const listRows = profiles.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "sdk-profiles-empty" }, loaded ? "还没有 SDK 类型定义" : "加载中…") : h("ul", { key: "rows", className: "rd-settings-list", "data-settings": "sdk-profiles-list" }, profiles.map((profile) => h("li", { key: profile.id, className: "rd-settings-item", "data-profile-id": profile.id, "aria-current": profile.id === selectedId ? "true" : void 0 }, [
-        h("button", { key: "pick", type: "button", className: "rd-settings-name rd-sdk-profile-pick", "aria-current": profile.id === selectedId ? "true" : void 0, "data-settings": `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.id}`),
-        h("button", { key: "delete", type: "button", className: "rd-button rd-icon-button rd-delete", title: `删除 SDK 类型 ${profile.name || profile.id}`, "aria-label": `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, "data-settings": `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.("trash") ?? "删除")
+        h("button", { key: "pick", type: "button", className: "rd-settings-name rd-sdk-profile-pick", "aria-current": profile.id === selectedId ? "true" : void 0, "data-settings": `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.builtin ? "内置" : profile.id}`),
+        profile.builtin ? null : h("button", { key: "delete", type: "button", className: "rd-button rd-icon-button rd-delete", title: `删除 SDK 类型 ${profile.name || profile.id}`, "aria-label": `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, "data-settings": `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.("trash") ?? "删除")
       ])));
       const confirm = pendingDelete === null ? null : h("div", { key: "confirm", className: "rd-confirm", role: "alertdialog", "aria-label": "删除 SDK 类型", "data-settings": "sdk-profile-delete-confirm" }, [
         h("div", { key: "text", className: "rd-confirm__text" }, `确认删除 SDK 类型「${pendingDelete.name || pendingDelete.id}」？已保存的运行配置会保留，之后仍可修复。`),
@@ -3682,7 +4402,8 @@ ${confirmOverwriteText({
           h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, onClick: () => setPendingDelete(null) }, "取消")
         ])
       ]);
-      const form = draft === null ? h("div", { key: "form-empty", className: "rd-empty" }, "选择左侧类型定义编辑，或新增、复制一个类型") : h("div", { key: "form", className: "rd-new-target", "data-settings": "sdk-profile-form" }, [
+      const form = draft === null ? h("div", { key: "form-empty", className: "rd-empty" }, "选择类型查看命令，或复制后自定义") : h("fieldset", { key: "form", className: "rd-new-target", disabled: builtin, "data-settings": "sdk-profile-form" }, [
+        builtin ? h("div", { key: "readonly", className: "rd-settings-hint" }, "内置模板只读，点击「复制」可自定义。") : null,
         h("div", { key: "head", className: "rd-field-row" }, [
           textField(draft.name, (value) => editDraft2({ name: value }), "名称", "name", "sdk-profile-name", "如 Go"),
           textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go")
@@ -3697,7 +4418,7 @@ ${confirmOverwriteText({
         error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-error", title: fieldErrorKey ?? "" }, error),
         status === null ? null : h("div", { key: "status", className: "rd-settings-hint", role: "status", "data-settings": "sdk-profile-status" }, status),
         h("div", { key: "actions", className: "rd-field-row" }, [
-          h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy, "data-settings": "sdk-profile-save", onClick: () => void save() }, toolIcon?.("save") ?? "保存", "保存类型")
+          builtin ? null : h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy, "data-settings": "sdk-profile-save", onClick: () => void save() }, toolIcon?.("save") ?? "保存", "保存类型")
         ])
       ]);
       return h("div", { className: "rd-sdk-profiles", "data-settings": "sdk-profiles" }, [
@@ -3706,7 +4427,7 @@ ${confirmOverwriteText({
         h("div", { key: "toolbar", className: "rd-field-row" }, [
           h("button", { key: "add", type: "button", className: "rd-button", disabled: busy || loaded === false, "data-settings": "sdk-profile-add", onClick: addProfile }, toolIcon?.("add") ?? "+", "新增类型"),
           h("button", { key: "copy", type: "button", className: "rd-button", disabled: busy || draft === null || loaded === false, "data-settings": "sdk-profile-copy", onClick: copyProfile }, "复制"),
-          h("button", { key: "delete", type: "button", className: "rd-button rd-delete", disabled: busy || selectedId === null || loaded === false, "data-settings": "sdk-profile-delete", onClick: () => {
+          h("button", { key: "delete", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selectedId === null || loaded === false, "data-settings": "sdk-profile-delete", onClick: () => {
             const profile = profiles.find((item) => item.id === selectedId);
             if (profile !== void 0) setPendingDelete(profile);
           } }, "删除类型")
@@ -3738,6 +4459,40 @@ ${confirmOverwriteText({
   };
   var DOCKER_TARGET_TYPE = "docker";
   var DOCKER_WORK_DEFAULT = "/work";
+  var SSH_AUTH_DEFAULT = "default";
+  var SSH_AUTH_PASSWORD = "password";
+  var SSH_AUTH_KEY = "key";
+  var SSH_AUTH_AGENT = "agent";
+  var SSH_AUTH_MODES = Object.freeze([SSH_AUTH_DEFAULT, SSH_AUTH_PASSWORD, SSH_AUTH_KEY, SSH_AUTH_AGENT]);
+  var SSH_AUTH_LABELS = Object.freeze({
+    [SSH_AUTH_DEFAULT]: "连接别名",
+    [SSH_AUTH_PASSWORD]: "密码",
+    [SSH_AUTH_KEY]: "私钥文件",
+    [SSH_AUTH_AGENT]: "ssh-agent"
+  });
+  var SSH_PORT_DEFAULT = 22;
+  var SSH_PORT_MIN = 1;
+  var SSH_PORT_MAX = 65535;
+  var FINGERPRINT_IDENTITY_KEYS = Object.freeze(["sshHost", "port", "username"]);
+  var TEST_INVALIDATING_KEYS = Object.freeze(["auth", "sshHost", "port", "username", "password", "identityFile", "certificateFile"]);
+  var SSH_AUTH_HINTS = Object.freeze({
+    [SSH_AUTH_DEFAULT]: "使用 SSH 连接别名。如需更换主机，请新增服务器。",
+    [SSH_AUTH_PASSWORD]: "密码由 DSH 宿主凭据服务保管；首次连接先核对主机指纹；保存后留空可复用。",
+    [SSH_AUTH_KEY]: "私钥与证书填 DSH 所在主机上的文件路径；加密私钥请先经 ssh-agent 解锁；主机由系统 OpenSSH 按已知主机校验。",
+    [SSH_AUTH_AGENT]: "凭据来自 DSH 所在主机的 ssh-agent，主机由系统 OpenSSH 按已知主机校验。"
+  });
+  function sshAuthOf(server) {
+    const auth = server?.auth;
+    return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_DEFAULT;
+  }
+  var isExplicitAuth = (auth) => auth !== SSH_AUTH_DEFAULT;
+  function sshPortPayloadOf(text3) {
+    const raw = String(text3 ?? "").trim();
+    if (raw === "") return SSH_PORT_DEFAULT;
+    const port = Number(raw);
+    if (Number.isInteger(port) === false || port < SSH_PORT_MIN || port > SSH_PORT_MAX) return null;
+    return port;
+  }
   function dockerServersOf(reply) {
     if (reply?.ok !== true || Array.isArray(reply.servers) === false) return [];
     return reply.servers.filter((item) => item !== null && typeof item === "object" && typeof item.serverId === "string" && item.serverId.trim() !== "");
@@ -3749,28 +4504,92 @@ ${confirmOverwriteText({
   function dockerServerLabelOf(server) {
     if (server === null || typeof server !== "object") return "";
     const name = typeof server.name === "string" && server.name.trim() !== "" ? server.name.trim() : server.serverId;
-    if (server.transport === "ssh" && typeof server.sshHost === "string" && server.sshHost.trim() !== "") return `${name} · SSH ${server.sshHost.trim()}`;
+    if (server.transport === "ssh" && typeof server.sshHost === "string" && server.sshHost.trim() !== "") {
+      const host = server.sshHost.trim();
+      if (isExplicitAuth(sshAuthOf(server))) return `${name} · SSH ${String(server.username ?? "").trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}`;
+      return `${name} · SSH ${host}`;
+    }
     return name;
+  }
+  function dockerServerDraftOf(server) {
+    const row = server !== null && typeof server === "object" ? server : {};
+    return {
+      name: typeof row.name === "string" ? row.name : "",
+      auth: sshAuthOf(row),
+      sshHost: typeof row.sshHost === "string" ? row.sshHost : "",
+      port: typeof row.port === "number" ? String(row.port) : String(SSH_PORT_DEFAULT),
+      username: typeof row.username === "string" ? row.username : "",
+      password: "",
+      passwordConfigured: row.passwordConfigured === true,
+      identityFile: typeof row.identityFile === "string" ? row.identityFile : "",
+      certificateFile: typeof row.certificateFile === "string" ? row.certificateFile : "",
+      hostFingerprint: typeof row.hostFingerprint === "string" ? row.hostFingerprint : ""
+    };
   }
   function dockerServerPayloadOf(draft) {
     const name = String(draft?.name ?? "").trim();
     const sshHost = String(draft?.sshHost ?? "").trim();
-    return { name, transport: "ssh", sshHost };
+    const auth = sshAuthOf(draft);
+    if (isExplicitAuth(auth) === false) return { name, transport: "ssh", sshHost };
+    const server = { name, transport: "ssh", sshHost, auth, username: String(draft?.username ?? "").trim(), port: sshPortPayloadOf(draft?.port) ?? SSH_PORT_DEFAULT };
+    if (auth === SSH_AUTH_PASSWORD) {
+      const password = draft?.password;
+      if (typeof password === "string" && password !== "") server.password = password;
+      const fingerprint = String(draft?.hostFingerprint ?? "").trim();
+      if (fingerprint !== "") server.hostFingerprint = fingerprint;
+      return server;
+    }
+    if (auth !== SSH_AUTH_KEY) return server;
+    const identityFile = String(draft?.identityFile ?? "").trim();
+    if (identityFile !== "") server.identityFile = identityFile;
+    const certificateFile = String(draft?.certificateFile ?? "").trim();
+    if (certificateFile !== "") server.certificateFile = certificateFile;
+    return server;
   }
-  function dockerServerValidationOf(draft) {
+  function dockerServerValidationOf(draft, { requireTrustedFingerprint = true } = {}) {
     const name = String(draft?.name ?? "").trim();
-    const sshHost = String(draft?.sshHost ?? "").trim();
     if (name === "") return { ok: false, field: "name", text: "请先填写服务器名称" };
-    if (sshHost === "") return { ok: false, field: "sshHost", text: "请先填写 SSH 连接别名" };
+    const auth = sshAuthOf(draft);
+    const sshHost = String(draft?.sshHost ?? "").trim();
+    if (sshHost === "") return { ok: false, field: "sshHost", text: isExplicitAuth(auth) ? "请先填写主机名或 IP" : "请先填写 SSH 连接别名" };
+    if (isExplicitAuth(auth) === false) return { ok: true };
+    if (String(draft?.username ?? "").trim() === "") return { ok: false, field: "username", text: "请先填写用户名" };
+    if (sshPortPayloadOf(draft?.port) === null) return { ok: false, field: "port", text: `端口必须是 ${SSH_PORT_MIN} 到 ${SSH_PORT_MAX} 的整数` };
+    if (auth === SSH_AUTH_PASSWORD) {
+      const password = draft?.password;
+      if ((typeof password !== "string" || password === "") && draft?.passwordConfigured !== true) return { ok: false, field: "password", text: "请先填写密码" };
+      if (requireTrustedFingerprint === true && String(draft?.hostFingerprint ?? "").trim() === "") return { ok: false, field: "hostFingerprint", text: "请先测试连接并信任主机指纹" };
+      return { ok: true };
+    }
+    if (auth === SSH_AUTH_KEY && String(draft?.identityFile ?? "").trim() === "") return { ok: false, field: "identityFile", text: "请先填写私钥路径" };
     return { ok: true };
   }
+  var SSH_FAILURE_TEXT = Object.freeze({
+    "host-key-changed": "主机指纹与已信任的不一致，连接已被拒绝。若确认服务器重装过，请删除该服务器后重新添加并核对新指纹",
+    "ssh-auth-failed": "SSH 认证失败，请检查用户名、密码或密钥",
+    "ssh-unreachable": "无法连到主机，请检查地址、端口与网络",
+    "docker-missing": "远程主机上没有可用的 Docker，请先安装并启动 Docker",
+    "credentials-unavailable": "宿主凭据服务不可用或没有已保存的密码，请重新填写密码后再测试",
+    "invalid-password": "密码不合法",
+    "host-key-unknown": "系统 OpenSSH 尚未信任该主机，请先在 DSH 所在主机手动 ssh 登录一次并确认指纹",
+    "identity-file-unreadable": "私钥文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限",
+    "certificate-file-unreadable": "证书文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限",
+    "ssh-agent-unavailable": "ssh-agent 不可用，请先在 DSH 所在主机启动 ssh-agent 并用 ssh-add 加入密钥",
+    "ssh-execution-unavailable": "SSH 已连接，请检查远端项目目录和权限。直连运行需要 Linux、Python 3.8 以上和可写的 /tmp",
+    "invalid-ssh-host": "主机地址不合法",
+    "invalid-port": "端口不合法",
+    "invalid-username": "用户名不合法",
+    "invalid-identity-file": "私钥路径不合法",
+    "invalid-certificate-file": "证书路径不合法",
+    "server-not-found": "所选 Docker 服务器不存在，请重新选择",
+    "server-in-use": "Docker 服务器仍被目标引用，暂不能删除"
+  });
   function dockerServerFailureText(reply) {
-    const reason = typeof reply?.reason === "string" ? reply.reason.trim() : "";
     const field = reply?.field;
     if (field === "name") return "服务器名称不合法";
     if (field === "sshHost") return "SSH 连接别名不合法";
-    if (reason !== "") return reason;
-    return "Docker 服务器操作失败，请重试";
+    const reason = typeof reply?.reason === "string" ? reply.reason.trim() : "";
+    return SSH_FAILURE_TEXT[reason] ?? "Docker 服务器操作失败，请重试";
   }
   function dockerTargetPayloadOf(draft) {
     const payload = { type: DOCKER_TARGET_TYPE };
@@ -3796,6 +4615,8 @@ ${confirmOverwriteText({
         key: "input",
         className: "rd-input",
         value,
+        type: options.inputType,
+        inputMode: options.inputMode,
         placeholder: options.placeholder ?? "",
         disabled: options.disabled ?? false,
         "data-settings": options.dataSettings,
@@ -3803,41 +4624,78 @@ ${confirmOverwriteText({
       })
     ]);
     const ownServersOf = (reply) => Array.isArray(reply?.servers) ? dockerServersOf(reply) : null;
-    return function DockerServersManager({ servers: initialServers = [], selectedId = "", onClose, onChanged }) {
+    return function DockerServersManager({ servers: initialServers = [], selectedId = "", direct = false, onClose, onChanged, onSaved }) {
       const initial = Array.isArray(initialServers) ? initialServers : [];
       const [servers, setServers] = useState(initial);
       const [selected, setSelected] = useState(
         initial.some((item) => item.serverId === selectedId) ? selectedId : initial[0]?.serverId ?? ""
       );
-      const [draft, setDraft] = useState(() => {
-        const found = initial.find((item) => item.serverId === selected);
-        return { name: found?.name ?? "", sshHost: found?.sshHost ?? "" };
-      });
+      const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find((item) => item.serverId === selected)));
+      const [testState, setTestState] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState(null);
-      const builtin = selected === "local";
+      const builtin = direct === false && selected === "local";
+      const locked = builtin || selected !== "";
       const pick = (serverId) => {
         const found = servers.find((item) => item.serverId === serverId);
         setSelected(serverId);
-        setDraft({ name: found?.name ?? "", sshHost: found?.sshHost ?? "" });
+        setDraft(dockerServerDraftOf(found));
+        setTestState(null);
         setError(null);
         onChanged?.(servers, serverId);
       };
       const add = () => {
         setSelected("");
-        setDraft({ name: "", sshHost: "" });
+        setDraft(dockerServerDraftOf(null));
+        setTestState(null);
         setError(null);
       };
       const submit = useCallback(async (run) => {
         setBusy(true);
         try {
           await run();
-        } catch (caught) {
-          setError(String(caught?.message ?? caught));
+        } catch {
+          setError("操作失败，请检查网络或 DSH 服务后重试");
         } finally {
           setBusy(false);
         }
       }, []);
+      const edit = useCallback((patch) => {
+        setDraft((previous) => {
+          const identityChanged = FINGERPRINT_IDENTITY_KEYS.some((key) => patch[key] !== void 0 && patch[key] !== previous[key]);
+          const next = { ...previous, ...patch };
+          if (identityChanged) next.hostFingerprint = "";
+          return next;
+        });
+        if (TEST_INVALIDATING_KEYS.some((key) => patch[key] !== void 0)) setTestState(null);
+        setError(null);
+      }, []);
+      const switchAuth = useCallback((value) => {
+        edit({ auth: value, password: "", identityFile: "", certificateFile: "", hostFingerprint: "" });
+      }, [edit]);
+      const testConnection = useCallback(() => submit(async () => {
+        const valid = dockerServerValidationOf(draft, { requireTrustedFingerprint: false });
+        if (valid.ok !== true) {
+          setError(valid.text);
+          return;
+        }
+        const reply = await request("/docker-servers/test", {
+          method: "POST",
+          body: JSON.stringify(direct === true ? { server: dockerServerPayloadOf(draft), direct: true } : { server: dockerServerPayloadOf(draft) })
+        });
+        if (reply?.ok === true) {
+          setTestState({ stage: "ok", version: direct === true ? "" : String(reply.version ?? "") });
+          return;
+        }
+        if (reply?.reason === "host-key-changed") setDraft((previous) => ({ ...previous, hostFingerprint: "" }));
+        setTestState(reply?.reason === "host-key-untrusted" ? { stage: "untrusted", fingerprint: String(reply.hostFingerprint ?? "") } : { stage: "failed", text: dockerServerFailureText(reply) });
+      }), [request, draft, direct, submit]);
+      const trustFingerprint = useCallback(() => {
+        const fingerprint = testState?.stage === "untrusted" ? testState.fingerprint : "";
+        if (fingerprint === "") return;
+        setDraft((previous) => ({ ...previous, hostFingerprint: fingerprint }));
+        setTestState({ stage: "trusted", fingerprint });
+      }, [testState]);
       const save = useCallback(() => submit(async () => {
         const valid = dockerServerValidationOf(draft);
         if (valid.ok !== true) {
@@ -3859,10 +4717,21 @@ ${confirmOverwriteText({
         const savedId = typeof saved.serverId === "string" && saved.serverId !== "" ? saved.serverId : selected || list2[0]?.serverId || "";
         const found = list2.find((item) => item.serverId === savedId);
         setSelected(savedId);
-        setDraft({ name: found?.name ?? server.name, sshHost: found?.sshHost ?? server.sshHost });
-        setError(null);
+        if (found === void 0) {
+          setDraft(dockerServerDraftOf({
+            ...server,
+            password: "",
+            passwordConfigured: draft.passwordConfigured === true || server.password !== void 0,
+            hostFingerprint: ""
+          }));
+          setTestState(null);
+        } else {
+          setDraft(dockerServerDraftOf(found));
+          setError(null);
+        }
         onChanged?.(list2, savedId);
-      }), [request, draft, selected, submit, onChanged]);
+        onSaved?.(savedId);
+      }), [request, draft, selected, submit, onChanged, onSaved]);
       const remove = useCallback(() => submit(async () => {
         if (selected === "") return;
         const reply = await request(`/docker-servers?serverId=${encodeURIComponent(selected)}`, { method: "DELETE" });
@@ -3877,14 +4746,16 @@ ${confirmOverwriteText({
         }
         setServers(list2);
         setSelected("");
-        setDraft({ name: "", sshHost: "" });
+        setDraft(dockerServerDraftOf(null));
+        setTestState(null);
         setError(null);
         onChanged?.(list2, "");
       }), [request, selected, submit, onChanged]);
-      const rows = servers.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "docker-servers-empty" }, "还没有 Docker 服务器") : h(
+      const listed = direct === true ? servers.filter((item) => item.transport !== "local") : servers;
+      const rows = listed.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "docker-servers-empty" }, direct === true ? "还没有 SSH 连接" : "还没有 Docker 服务器") : h(
         "ul",
         { key: "rows", className: "rd-settings-list", "data-settings": "docker-servers-list" },
-        servers.map((item) => h("li", { key: item.serverId, className: "rd-settings-item", "data-docker-server-id": item.serverId }, [
+        listed.map((item) => h("li", { key: item.serverId, className: "rd-settings-item", "data-docker-server-id": item.serverId }, [
           h("button", {
             key: "pick",
             type: "button",
@@ -3895,27 +4766,68 @@ ${confirmOverwriteText({
           }, dockerServerLabelOf(item))
         ]))
       );
+      const explicitAuth = isExplicitAuth(draft.auth);
+      const authSelect = builtin ? null : h("label", { key: "auth", className: "rd-field" }, [
+        h("span", { key: "label", className: "rd-field-label" }, "认证方式"),
+        h("select", {
+          key: "select",
+          className: "rd-input",
+          value: draft.auth,
+          disabled: locked || busy,
+          "data-settings": "docker-server-auth",
+          onChange: (event) => switchAuth(event.target.value)
+        }, SSH_AUTH_MODES.map((mode) => h("option", { key: mode, value: mode }, SSH_AUTH_LABELS[mode])))
+      ]);
+      const connectFields = builtin ? [] : [
+        field("sshHost", draft.auth === SSH_AUTH_DEFAULT ? "SSH 连接别名" : "主机名或 IP", draft.sshHost, (value) => edit({ sshHost: value }), {
+          placeholder: draft.auth === SSH_AUTH_DEFAULT ? "如 dev-server" : "如 192.168.1.10",
+          disabled: locked || busy,
+          dataSettings: "docker-server-ssh-host"
+        })
+      ];
+      if (builtin === false && explicitAuth) {
+        connectFields.push(
+          field("port", "端口", draft.port, (value) => edit({ port: value }), { placeholder: `默认 ${SSH_PORT_DEFAULT}`, inputMode: "numeric", disabled: locked || busy, dataSettings: "docker-server-port" }),
+          field("username", "用户名", draft.username, (value) => edit({ username: value }), { disabled: locked || busy, dataSettings: "docker-server-username" })
+        );
+      }
+      if (draft.auth === SSH_AUTH_PASSWORD) {
+        connectFields.push(field("password", "密码", draft.password, (value) => edit({ password: value }), {
+          inputType: "password",
+          placeholder: draft.passwordConfigured ? "留空复用已保存的密码" : "",
+          disabled: busy,
+          dataSettings: "docker-server-password"
+        }));
+      }
+      if (draft.auth === SSH_AUTH_KEY) {
+        connectFields.push(
+          field("identityFile", "私钥路径", draft.identityFile, (value) => edit({ identityFile: value }), { placeholder: "DSH 所在主机路径，如 /home/user/.ssh/id_ed25519", disabled: busy, dataSettings: "docker-server-identity-file" }),
+          field("certificateFile", "证书路径(可选)", draft.certificateFile, (value) => edit({ certificateFile: value }), { placeholder: "如 /home/user/.ssh/id_ed25519-cert.pub", disabled: busy, dataSettings: "docker-server-certificate-file" })
+        );
+      }
+      const testStatus = testState === null ? null : testState.stage === "ok" ? h("div", { key: "test-ok", className: "rd-settings-hint", "data-settings": "docker-server-test-ok" }, direct === true ? "SSH 已连接" : `连接成功 · Docker ${testState.version}`) : testState.stage === "untrusted" ? h("div", { key: "test-untrusted", className: "rd-warn", role: "alert", "data-settings": "docker-server-untrusted" }, [
+        h("div", { key: "text" }, "首次连接，请核对主机指纹与服务器端一致后再信任："),
+        h("div", { key: "fingerprint", className: "rd-settings-tag", "data-settings": "docker-server-fingerprint" }, testState.fingerprint),
+        h("button", { key: "trust", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-trust", onClick: trustFingerprint }, "信任指纹")
+      ]) : testState.stage === "trusted" ? h("div", { key: "test-trusted", className: "rd-settings-hint", "data-settings": "docker-server-trusted" }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`) : h("div", { key: "test-failed", className: "rd-warn", role: "alert", "data-settings": "docker-server-test-error" }, testState.text);
       return h("div", { className: "rd-settings-management", "data-settings": "docker-servers" }, [
         h("section", { key: "list", className: "rd-settings-column" }, [
           h("div", { key: "head", className: "rd-field-row" }, [
-            h("h3", { key: "title", className: "rd-settings-title" }, "Docker 服务器"),
+            h("h3", { key: "title", className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
             h("button", { key: "new", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-new", onClick: add }, toolIcon?.("add") ?? "+", "新增")
           ]),
           rows
         ]),
         h("section", { key: "form", className: "rd-settings-column" }, [
           h("h3", { key: "title", className: "rd-settings-title" }, "连接"),
-          field("name", "名称", draft.name, (value) => {
-            setDraft((previous) => ({ ...previous, name: value }));
-            setError(null);
-          }, { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
-          builtin ? null : field("sshHost", "SSH 连接别名", draft.sshHost, (value) => {
-            setDraft((previous) => ({ ...previous, sshHost: value }));
-            setError(null);
-          }, { placeholder: "如 dev-server", disabled: busy || selected !== "", dataSettings: "docker-server-ssh-host" }),
-          h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : "使用 SSH 连接别名。如需更换主机，请新增服务器。"),
+          field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
+          authSelect,
+          ...connectFields,
+          h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : SSH_AUTH_HINTS[draft.auth]),
+          testStatus,
           error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "docker-server-error" }, error),
           h("div", { key: "actions", className: "rd-field-row" }, [
+            h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, toolIcon?.("reload"), "测试连接"),
             h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, toolIcon?.("save"), "保存"),
             h("button", { key: "remove", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selected === "", "data-settings": "docker-server-remove", onClick: () => {
               if (selected !== "") void remove();
@@ -3955,14 +4867,15 @@ ${confirmOverwriteText({
     if (code === "store/corrupted") return SETTINGS_CORRUPTED_TEXT;
     return "保存失败";
   }
-  var TARGET_TYPES = Object.freeze(["local", "wsl-bare", DOCKER_TARGET_TYPE]);
+  var TARGET_TYPES = Object.freeze(["local", "wsl-bare", "ssh", DOCKER_TARGET_TYPE]);
   var LEGACY_TARGET_TYPES = Object.freeze(["docker-local", "docker-remote"]);
   var ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES]);
   var TARGET_FIELDS = Object.freeze({
     local: [],
+    ssh: ["serverId", "cwd"],
     "wsl-bare": ["distro", "cwd"],
     wslc: ["image", "cwd"],
-    docker: ["serverId", "name", "image", "cwd"],
+    docker: ["serverId", "image", "cwd"],
     "docker-local": ["image", "cwd"],
     "docker-remote": ["sshHost", "image", "cwd"]
   });
@@ -3975,6 +4888,7 @@ ${confirmOverwriteText({
   });
   var TARGET_REQUIRED = Object.freeze({
     local: [],
+    ssh: ["serverId", "cwd"],
     "wsl-bare": ["distro", "cwd"],
     wslc: ["image", "cwd"],
     docker: ["serverId", "image", "cwd"],
@@ -3986,6 +4900,7 @@ ${confirmOverwriteText({
   var isContainerType = (type) => CONTAINER_TYPES.includes(type);
   var TARGET_TYPE_LABELS = Object.freeze({
     local: "本机",
+    ssh: "SSH 主机",
     "wsl-bare": "WSL 直连",
     wslc: "运行容器 · WSLC",
     docker: "运行容器",
@@ -4000,6 +4915,74 @@ ${confirmOverwriteText({
     sshHost: "如 user@host"
   });
   var LOCAL_ENV_LABEL = "本机";
+  var GENERIC_SDK_TYPE = "generic";
+  var GENERIC_SDK_TYPE_LABEL = "通用 SDK";
+  var MISSING_ENV_LABEL = "环境已删除";
+  var TARGET_DETAIL_FIELDS = Object.freeze({
+    "wsl-bare": ["distro"],
+    ssh: ["sshHost", "cwd"],
+    wslc: ["image"],
+    docker: ["serverId", "image"],
+    "docker-local": ["image"],
+    "docker-remote": ["sshHost", "image"]
+  });
+  var TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: "WSLC" });
+  var trimmedText = (value) => typeof value === "string" ? value.trim() : "";
+  function sdkTypeLabelOf(id, profiles = []) {
+    const type = trimmedText(id);
+    if (type === "" || type === GENERIC_SDK_TYPE) return GENERIC_SDK_TYPE_LABEL;
+    const found = (Array.isArray(profiles) ? profiles : []).find((item) => typeof item?.id === "string" && item.id === type);
+    return trimmedText(found?.name) || type;
+  }
+  function targetFactsOf(target, dockerServers = []) {
+    const servers = Array.isArray(dockerServers) ? dockerServers : [];
+    const type = trimmedText(target?.type);
+    const server = target?.serverId ? servers.find((item) => typeof item?.serverId === "string" && item.serverId === target.serverId) : void 0;
+    const serverLabel = server !== void 0 ? dockerServerLabelOf(server) : TARGET_DOCKER_SERVER_LABEL[trimmedText(target?.serverId)] ?? "";
+    const details = (TARGET_DETAIL_FIELDS[type] ?? []).map((field) => {
+      if (field === "serverId") return serverLabel;
+      if (field === "sshHost" && server?.username) return `${server.username}@${server.sshHost}:${server.port}`;
+      return trimmedText(target?.[field]);
+    }).filter((text3) => text3 !== "");
+    const kind = TARGET_TYPE_LABELS[type] ?? "";
+    return { kind, details };
+  }
+  function targetSummaryOf(target, dockerServers = []) {
+    const { kind, details } = targetFactsOf(target, dockerServers);
+    return [kind, ...details].filter((part) => part !== "").join(" · ");
+  }
+  function targetLabelOf(target, dockerServers = []) {
+    const summary = targetSummaryOf(target, dockerServers);
+    const raw = trimmedText(target?.name);
+    const name = raw === `${target?.type}-${target?.targetId?.slice(0, 6)}` || raw === target?.targetId ? "" : raw;
+    return name === "" ? summary : summary === "" ? name : `${name} · ${summary}`;
+  }
+  function sdkEnvironmentLabelOf(targetId, targets = [], dockerServers = []) {
+    const id = trimmedText(typeof targetId === "number" ? String(targetId) : targetId);
+    if (id === "") return { label: LOCAL_ENV_LABEL, state: "local" };
+    const target = (Array.isArray(targets) ? targets : []).find((item) => item?.targetId === id);
+    if (target === void 0) return { label: `${MISSING_ENV_LABEL}（原 ID：${id}）`, state: "missing", id };
+    return { label: targetLabelOf(target, dockerServers), state: "target", id };
+  }
+  function sdkEnvironmentOptions({ targets = [], dockerServers = [], targetId = "" } = {}) {
+    const list2 = Array.isArray(targets) ? targets : [];
+    const current = trimmedText(targetId);
+    const known = list2.some((item) => item?.targetId === current);
+    const options = [{ value: "", label: LOCAL_ENV_LABEL }];
+    for (const target of list2) {
+      if (typeof target?.targetId !== "string" || target.targetId === "") continue;
+      const label = sdkEnvironmentLabelOf(target.targetId, list2, dockerServers);
+      options.push({ value: target.targetId, label: label.label });
+    }
+    if (current !== "" && known === false) {
+      const missing = sdkEnvironmentLabelOf(current, list2);
+      options.push({ value: current, label: missing.label });
+    }
+    return options;
+  }
+  function sdkRowLabelOf({ envLabel = "", typeLabel = "", bin = "" } = {}) {
+    return [envLabel, typeLabel, bin].filter((part) => part !== "").join(" · ");
+  }
   var EMPTY_DRAFT = Object.freeze({ type: "local", name: "", serverId: "", image: "", cwd: "", distro: "", sshHost: "" });
   var requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`;
   function targetPayloadOf(draft) {
@@ -4019,6 +5002,10 @@ ${confirmOverwriteText({
     return target;
   }
   function targetValidationOf(draft) {
+    if (draft.type === "ssh") {
+      if (!draft.serverId || ["local", "wslc"].includes(draft.serverId)) return { ok: false, field: "serverId", text: "请选择或新建 SSH 连接" };
+      if (!draft.cwd?.trim().startsWith("/") || /[\0\r\n\\]/.test(draft.cwd)) return { ok: false, field: "cwd", text: "请填写远端项目目录的绝对路径，如 /srv/app" };
+    }
     const containerType = isContainerType(draft.type);
     for (const key of TARGET_REQUIRED[draft.type] ?? []) {
       if (key === "cwd" && containerType) continue;
@@ -4054,7 +5041,7 @@ ${confirmOverwriteText({
     };
   }
   function sdkTypeOptions(sdks, current, profiles = []) {
-    return selectionOptions2([...profiles.map((item) => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === "string"), "generic"], current);
+    return selectionOptions2([...profiles.map((item) => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === "string"), GENERIC_SDK_TYPE], current);
   }
   var ACTION_FAILURE_TEXT = Object.freeze({
     "reason/sdk-not-found": "此 SDK 已不存在，请重新加载列表",
@@ -4101,10 +5088,11 @@ ${confirmOverwriteText({
     const supportedTypes = [.../* @__PURE__ */ new Set([...types, ...TARGET_TYPES])].filter((type) => !isContainerType(type) || type === DOCKER_TARGET_TYPE);
     const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon });
     const DockerServers = createDockerServers({ h, hooks, request, toolIcon });
-    return function SettingsSection() {
+    return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
       const [activeTab, setActiveTab] = useState("targets");
       const [targets, setTargets] = useState([]);
       const [sdks, setSdks] = useState([]);
+      const [sdkTest, setSdkTest] = useState(null);
       const [sdkProfiles, setSdkProfiles] = useState(null);
       const [environments, setEnvironments] = useState(null);
       const [windowsHost, setWindowsHost] = useState(false);
@@ -4118,7 +5106,7 @@ ${confirmOverwriteText({
       const [busy, setBusy] = useState(false);
       const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
-      const [sdkDraft, setSdkDraft] = useState({ id: "", type: "generic", label: "", bin: "", targetId: "" });
+      const [sdkDraft, setSdkDraft] = useState({ id: "", type: initialType || "generic", label: "", bin: "", targetId: initialTarget ?? "" });
       const [sdkBinTouched, setSdkBinTouched] = useState(false);
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
@@ -4127,6 +5115,9 @@ ${confirmOverwriteText({
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
       const [dockerManagerOpen, setDockerManagerOpen] = useState(false);
+      useEffect(() => {
+        onBusy?.(busy || dockerServersBusy);
+      }, [busy, dockerServersBusy, onBusy]);
       const [pendingSdkDelete, setPendingSdkDelete] = useState(null);
       useEffect(() => {
         setTargetFormError(null);
@@ -4156,7 +5147,8 @@ ${confirmOverwriteText({
           setDockerServersBusy(false);
         }
       }, [request]);
-      const dockerTargetSelected = targetDraft.type === DOCKER_TARGET_TYPE;
+      const direct = targetDraft.type === "ssh";
+      const dockerTargetSelected = direct || targetDraft.type === DOCKER_TARGET_TYPE || targets.some((item) => item.serverId);
       useEffect(() => {
         if (dockerTargetSelected && !dockerServersLoaded && !dockerServersBusy) void loadDockerServers();
       }, [dockerTargetSelected, dockerServersLoaded, dockerServersBusy, loadDockerServers]);
@@ -4179,21 +5171,21 @@ ${confirmOverwriteText({
       };
       const reload = useCallback(async () => {
         try {
-          const [targetData, sdkData, settingsData, envData] = await Promise.all([
+          const [targetData, sdkData, settingsData] = await Promise.all([
             request("/targets"),
             request("/sdks"),
-            request("/settings"),
-            request("/environments")
+            request("/settings")
           ]);
           const corruptedNow = settingsData?.code === "store/corrupted" && settingsData.store === "settings";
           const windows = targetData?.hostPlatform === "win32";
           setWindowsHost(windows);
           setTargets((targetData?.targets ?? []).filter((item) => windows || !["wslc", "wsl-bare"].includes(item.type)));
           setSdks(sdkData?.items ?? []);
+          setSdkTest(null);
           if (corruptedNow) setTargets([]);
           if (corruptedNow) setSdks([]);
           if (takeSettings(settingsData)) setError(null);
-          setEnvironments(envData ?? null);
+          setEnvironments(null);
         } catch (caught) {
           setError(String(caught?.message ?? caught));
         }
@@ -4201,6 +5193,17 @@ ${confirmOverwriteText({
       useEffect(() => {
         void reload();
       }, [reload]);
+      useEffect(() => {
+        if (!windowsHost || targetDraft.type !== "wsl-bare" || environments) return;
+        let current = true;
+        request("/environments?localOnly=true").then((data) => {
+          if (current) setEnvironments(data);
+        }, () => {
+        });
+        return () => {
+          current = false;
+        };
+      }, [windowsHost, targetDraft.type, environments]);
       const reloadSettings = useCallback(async () => {
         try {
           const data = await request("/settings");
@@ -4238,14 +5241,14 @@ ${confirmOverwriteText({
           setTargetFormError("已存在相同的目标");
           return;
         }
-        const usesServer = targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === "wslc");
+        const usesServer = direct || targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === "wslc");
         if (usesServer && dockerServersLoaded === false) {
           if (dockerServersBusy === false) void loadDockerServers();
-          setTargetFormError("正在读取 Docker 服务器，请稍后重试");
+          setTargetFormError("正在读取连接列表，请稍后重试");
           return;
         }
         if (usesServer && !dockerServers.some((item) => item.serverId === targetDraft.serverId)) {
-          setTargetFormError(requiredMissingText(TARGET_FIELD_LABELS.serverId));
+          setTargetFormError(direct ? "请选择或新建 SSH 连接" : requiredMissingText(TARGET_FIELD_LABELS.serverId));
           return;
         }
         const candidate = targetPayloadOf(targetDraft);
@@ -4264,21 +5267,36 @@ ${confirmOverwriteText({
           setTargetFormError(null);
           setHighlightedTargetId(null);
           setTargetDraft({ ...targetDraft, name: "", image: "" });
+          const createdId = saved?.targetIds?.[0] ?? saved?.target?.targetId;
+          if (embedded && createdId) setSdkDraft((previous) => previous.id || previous.bin || previous.label ? previous : { ...previous, targetId: createdId });
           await reload();
         });
-      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted]);
+      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted, embedded]);
       useEffect(() => {
         if (highlightedTargetId === null) return;
         const row = globalThis.document?.querySelector?.('.rd-settings [data-target-id][aria-current="true"]');
         if (row === null || row === void 0) return;
         row.scrollIntoView?.({ block: "nearest" });
       }, [highlightedTargetId, targets]);
+      const testSdk = (item) => submit(async () => {
+        setSdkTest({ item, text: "正在检测版本…" });
+        try {
+          const reply = await request("/sdks/test", { method: "POST", body: JSON.stringify({ sdkId: item.id }) });
+          const text3 = reply?.ok ? reply.version : {
+            "sdk-unavailable": "未检测到版本，请检查工具、bin 目录和模板",
+            "target-deleted": "运行环境已删除，请重新选择",
+            "probe-timeout": "检测超时，请检查运行环境",
+            "credentials-unavailable": "SSH 凭据不可用，请重新保存密码",
+            "ssh-auth-failed": "SSH 认证失败，请检查登录设置",
+            "host-key-changed": "主机指纹已改变，请核实服务器身份"
+          }[reply?.reason] ?? "无法检测版本，请检查运行环境和连接";
+          setSdkTest({ item, text: text3, failed: !reply?.ok });
+        } catch {
+          setSdkTest({ item, text: "版本检测请求失败，请重试", failed: true });
+        }
+      });
       const saveSdk = useCallback(() => submit(async () => {
         if (corrupted !== null) return;
-        if (sdkDraft.id.trim() === "") {
-          setSdkFormError("请先填写条目 ID");
-          return;
-        }
         if (sdkDraft.bin.trim() === "") {
           setSdkFormError("请先填写 bin 目录");
           return;
@@ -4288,12 +5306,14 @@ ${confirmOverwriteText({
           setSdkFormError("所选运行环境不存在，请重新选择");
           return;
         }
-        const id = sdkDraft.id.trim();
-        const label = sdkDraft.label.trim();
+        const id = sdkDraft.id.trim() || `sdk-${globalThis.crypto?.randomUUID?.() ?? globalThis.crypto.getRandomValues(new Uint32Array(4)).join("-")}`;
+        const label = sdkDraft.label.trim() || sdkDraft.id.trim() || sdkTypeLabelOf(sdkDraft.type, sdkProfiles);
+        const original = sdks.find((item) => item.id === id);
         const sdk = {
+          ...original ? { env: original.env, source: original.source, isDefault: original.isDefault } : {},
           sdkId: id,
           type: sdkDraft.type.trim() === "" ? "generic" : sdkDraft.type.trim(),
-          name: label === "" ? id : label,
+          name: label,
           binDir: sdkDraft.bin.trim(),
           targetId: targetId === "" ? null : targetId
         };
@@ -4306,7 +5326,7 @@ ${confirmOverwriteText({
         setSdkDraft({ ...sdkDraft, id: "", label: "", bin: "" });
         setSdkBinTouched(false);
         await reload();
-      }), [submit, request, sdkDraft, targets, reload, corrupted]);
+      }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted]);
       const removeSdk = useCallback((sdkId) => submit(async () => {
         if (corrupted !== null) return;
         const first = await request(`/sdks?sdkId=${encodeURIComponent(sdkId)}`, { method: "DELETE" });
@@ -4365,18 +5385,10 @@ ${confirmOverwriteText({
         const first = distros.find((item) => typeof item === "string" && item.trim() !== "");
         if (first !== void 0) setTargetDraft((previous) => previous.distro.trim() === "" ? { ...previous, distro: first } : previous);
       }, [environments, targetDraft.distro]);
-      useEffect(() => {
-        const id = sdkDraft.id.trim();
-        if (id === "") return;
-        const found = sdks.find((item) => item.id === id);
-        if (found === void 0) return;
-        setSdkDraft((previous) => {
-          if (previous.id.trim() !== id) return previous;
-          const next = sdkDraftOf(found, previous, sdkBinTouched);
-          const unchanged = next.id === previous.id && next.type === previous.type && next.label === previous.label && next.bin === previous.bin && next.targetId === previous.targetId;
-          return unchanged ? previous : next;
-        });
-      }, [sdks, sdkDraft.id, sdkBinTouched]);
+      const selectSdkId = (id) => {
+        const found = sdks.find((item) => item.id === id.trim());
+        setSdkDraft(found ? sdkDraftOf(found, sdkDraft, sdkBinTouched) : { ...sdkDraft, id });
+      };
       const textField = (value, onChange, label, key, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
         h("input", {
@@ -4389,7 +5401,7 @@ ${confirmOverwriteText({
           onChange: (event) => onChange(event.target.value)
         })
       ]);
-      const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = "", optionName }) => h("label", { key, className: "rd-field", title }, [
+      const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = "", optionName, optionEntries }) => h("label", { key, className: "rd-field", title }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
         h("select", {
           key: "select",
@@ -4398,8 +5410,8 @@ ${confirmOverwriteText({
           "data-settings": dataSettings ?? void 0,
           onChange: (event) => onChange(event.target.value)
         }, [
-          h("option", { key: "__empty", value: "" }, placeholder ?? "请选择"),
-          ...options.map((option) => h("option", { key: option, value: option }, optionName?.(option) ?? option))
+          optionEntries || key === "sdk-type" ? null : h("option", { key: "__empty", value: "" }, placeholder ?? "请选择"),
+          ...(optionEntries ?? options.map((option) => ({ value: option, label: (typeof optionName === "function" ? trimmedText(optionName(option)) : "") || option }))).map((option) => h("option", { key: option.value, value: option.value }, option.label))
         ])
       ]);
       const environmentRow = (key, label, detail) => h("li", { key, className: "rd-settings-item" }, [
@@ -4479,7 +5491,10 @@ ${confirmOverwriteText({
             className: "rd-button",
             disabled: busy || corrupted !== null,
             "data-settings": "environment-reprobe",
-            onClick: () => void reload()
+            onClick: () => void submit(async () => {
+              const data = await request("/environments");
+              setEnvironments(data ?? null);
+            })
           }, toolIcon("reload"), "重新探测")
         ])
       ]);
@@ -4492,7 +5507,7 @@ ${confirmOverwriteText({
           "data-target-id": item.targetId,
           "aria-current": highlightedTargetId === item.targetId ? "true" : void 0
         }, [
-          h("span", { key: "name", className: "rd-settings-name" }, `${item.name} · ${TARGET_TYPE_LABELS[item.type] ?? item.type}`),
+          h("span", { key: "name", className: "rd-settings-name" }, targetLabelOf(item, dockerServers)),
           h("button", {
             key: "remove",
             type: "button",
@@ -4514,7 +5529,11 @@ ${confirmOverwriteText({
               value: targetDraft.type,
               "data-settings": "target-type",
               onChange: (event) => {
-                setTargetDraft({ ...targetDraft, type: event.target.value });
+                const type = event.target.value;
+                const switchingHost = type === "ssh" !== direct;
+                const serverId = type === "ssh" && ["local", "wslc"].includes(targetDraft.serverId) ? "" : targetDraft.serverId;
+                setTargetDraft({ ...targetDraft, type, serverId, ...switchingHost ? { cwd: targetDraft.otherCwd ?? "", otherCwd: targetDraft.cwd } : {} });
+                setDockerManagerOpen(false);
                 setHighlightedTargetId(null);
               }
             }, [
@@ -4531,8 +5550,8 @@ ${confirmOverwriteText({
           "div",
           { key: "row-2", className: "rd-field-row" },
           (TARGET_FIELDS[targetDraft.type] ?? []).map((key) => {
-            const label = TARGET_FIELD_LABELS[key] ?? key;
-            const placeholder = FIELD_PLACEHOLDERS[key] ?? "";
+            const label = direct ? key === "serverId" ? "SSH 连接" : "远端项目目录" : TARGET_FIELD_LABELS[key] ?? key;
+            const placeholder = direct ? key === "serverId" ? "选择 SSH 连接" : "如 /srv/app" : FIELD_PLACEHOLDERS[key] ?? "";
             const setValue = (value) => {
               setTargetDraft({ ...targetDraft, [key]: value });
               setHighlightedTargetId(null);
@@ -4552,7 +5571,7 @@ ${confirmOverwriteText({
               });
             }
             if (key === "serverId") {
-              const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter((id) => id !== "wslc");
+              const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter((id) => id !== "wslc" && !(direct && id === "local"));
               const labels = new Map(dockerServers.map((item) => [item.serverId, dockerServerLabelOf(item)]));
               return h("div", { key, className: "rd-field-row", "data-settings": "docker-server-row" }, [
                 h("label", { key: "field", className: "rd-field" }, [
@@ -4569,7 +5588,7 @@ ${confirmOverwriteText({
                     }
                   }, [
                     h("option", { key: "__empty", value: "" }, placeholder),
-                    windowsHost ? h("option", { key: "wslc", value: "wslc" }, "WSLC") : null,
+                    windowsHost && !direct ? h("option", { key: "wslc", value: "wslc" }, "WSLC") : null,
                     ...options.map((item) => h("option", { key: item, value: item }, labels.get(item) ?? item))
                   ])
                 ]),
@@ -4581,7 +5600,7 @@ ${confirmOverwriteText({
                   "data-settings": "docker-servers-manage",
                   hidden: targetDraft.serverId === "wslc",
                   onClick: () => setDockerManagerOpen(true)
-                }, "管理服务器")
+                }, direct ? "管理 SSH 连接" : "管理服务器")
               ]);
             }
             return textField(
@@ -4617,19 +5636,38 @@ ${confirmOverwriteText({
           }, toolIcon("add"), "新建目标")
         ])
       ]);
-      const envLabelOf = (targetId) => {
-        const id = targetId === null || targetId === void 0 ? "" : String(targetId).trim();
-        if (id === "") return LOCAL_ENV_LABEL;
-        return targets.find((item) => item.targetId === id)?.name ?? id;
-      };
       const sdkRows = sdks.length === 0 ? h("div", { key: "sdks", className: "rd-empty" }, "还没有 SDK 条目") : h(
         "ul",
         { key: "sdks", className: "rd-settings-list" },
         sdks.map((item) => h("li", { key: item.id, className: "rd-settings-item" }, [
-          h("span", { key: "name", className: "rd-settings-name", title: item.bin }, `${envLabelOf(item.targetId)} · ${item.bin}`),
+          h("span", { key: "label", className: "rd-sdk-instance-name", title: item.id }, item.label || item.id),
+          h("span", { key: "name", className: "rd-settings-name", title: item.bin }, sdkRowLabelOf({
+            envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
+            typeLabel: sdkTypeLabelOf(item.type, sdkProfiles ?? []),
+            bin: item.bin
+          })),
           item.isDefault ? h("span", { key: "default", className: "rd-settings-tag" }, "默认") : null,
-          h("span", { key: "state", className: "rd-settings-tag" }, item.available ? "可用" : item.reason ?? "不可用"),
+          sdkTest?.item === item ? h("span", { key: "state", className: sdkTest.failed ? "rd-warn" : "rd-settings-hint", role: "status", "data-settings": "sdk-version" }, sdkTest.text) : !item.available ? h("span", { key: "state", className: "rd-warn" }, "请检查安装目录或运行环境") : null,
           h("div", { key: "actions", className: "rd-row__actions" }, [
+            sdkProfiles?.some((profile) => profile.id === item.type && profile.version) ? h("button", {
+              key: "version",
+              type: "button",
+              className: "rd-button",
+              disabled: busy || corrupted !== null,
+              "aria-label": `检测 ${item.label} 版本`,
+              onClick: () => void testSdk(item)
+            }, "检测版本") : null,
+            h("button", {
+              key: "edit",
+              type: "button",
+              className: "rd-button",
+              disabled: busy || corrupted !== null,
+              "aria-label": `编辑 SDK ${item.label}`,
+              onClick: () => {
+                setSdkBinTouched(false);
+                setSdkDraft(sdkDraftOf(item, {}, false));
+              }
+            }, "编辑"),
             item.isDefault ? null : h("button", {
               key: "default-action",
               type: "button",
@@ -4653,34 +5691,39 @@ ${confirmOverwriteText({
       );
       const newSdkForm = h("div", { key: "new-sdk", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
-          textField(sdkDraft.id, (value) => setSdkDraft({ ...sdkDraft, id: value }), "条目 ID", "sdk-id", { placeholder: "如 node-22", dataSettings: "sdk-id" }),
+          textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), "显示名称", "sdk-label", { placeholder: "如 JDK 21，留空使用类型名称", dataSettings: "sdk-label" }),
           selectField({
             value: sdkDraft.type,
             onChange: (value) => setSdkDraft({ ...sdkDraft, type: value }),
             label: "类型",
             key: "sdk-type",
             options: sdkTypeOptions(sdks, sdkDraft.type, sdkProfiles ?? []),
-            optionName: (id) => sdkProfiles?.find((item) => item.id === id)?.name,
-            placeholder: "generic",
+            optionName: (id) => sdkTypeLabelOf(id, sdkProfiles ?? []),
+            placeholder: GENERIC_SDK_TYPE_LABEL,
             dataSettings: "sdk-type"
           })
         ]),
         h("div", { key: "row-2", className: "rd-field-row" }, [
-          textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), "显示名称", "sdk-label", { placeholder: "留空用条目 ID", dataSettings: "sdk-label" }),
-          textField(sdkDraft.bin, (value) => {
-            setSdkBinTouched(true);
-            setSdkDraft({ ...sdkDraft, bin: value });
-          }, "bin 目录", "sdk-bin", { placeholder: "如 /usr/local/bin", dataSettings: "sdk-bin" }),
           selectField({
             value: sdkDraft.targetId,
             onChange: (value) => setSdkDraft({ ...sdkDraft, targetId: value }),
             label: "所属运行环境",
             key: "sdk-targetId",
-            options: selectionOptions2(targets.map((item) => item.targetId), sdkDraft.targetId),
+            optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId }),
             placeholder: LOCAL_ENV_LABEL,
             dataSettings: "sdk-targetId"
-          })
+          }),
+          textField(sdkDraft.bin, (value) => {
+            setSdkBinTouched(true);
+            setSdkDraft({ ...sdkDraft, bin: value });
+          }, "bin 目录", "sdk-bin", { placeholder: windowsHost && !sdkDraft.targetId ? "如 C:/Program Files/Java/jdk-21/bin" : "如 /usr/local/bin", dataSettings: "sdk-bin" })
         ]),
+        h(
+          "details",
+          { key: "id-options" },
+          h("summary", null, "高级选项"),
+          textField(sdkDraft.id, selectSdkId, "条目 ID", "sdk-id", { placeholder: "自动生成", dataSettings: "sdk-id" })
+        ),
         sdkFormError === null ? null : h("div", { key: "sdk-error", className: "rd-warn", role: "alert", "data-settings": "sdk-form-error" }, sdkFormError),
         pendingSdkDelete === null ? null : h(
           "div",
@@ -4742,6 +5785,8 @@ ${confirmOverwriteText({
       const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
         h(DockerServers, {
           key: "servers",
+          direct,
+          onSaved: direct ? () => setDockerManagerOpen(false) : void 0,
           servers: dockerServers,
           selectedId: targetDraft.serverId,
           onClose: () => setDockerManagerOpen(false),
@@ -4758,7 +5803,7 @@ ${confirmOverwriteText({
         { id: "sdks", label: "SDK", content: h(
           "div",
           { className: "rd-settings-column" },
-          corrupted === null ? management("已配置的 SDK", sdkRows, "新建 SDK", newSdkForm) : [corrupted, sdkRows].filter(Boolean),
+          corrupted === null ? management("已配置的 SDK", sdkRows, sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK", newSdkForm) : [corrupted, sdkRows].filter(Boolean),
           h(
             "details",
             { "data-settings": "sdk-templates" },
@@ -4769,6 +5814,8 @@ ${confirmOverwriteText({
         { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock },
         { id: "environment", label: "环境探测", content: environmentBlock }
       ];
+      if (embedded) tabs.splice(2);
+      const prefix = embedded ? "rd-editor" : "rd";
       const navigate = (event, index) => {
         const count = tabs.length;
         const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
@@ -4780,7 +5827,7 @@ ${confirmOverwriteText({
       return h(
         "div",
         { className: "rd-settings" },
-        h("h2", null, "运行看板"),
+        embedded ? null : h("h2", null, "运行看板"),
         h(
           "div",
           { className: "rd-settings-tabs", role: "tablist", "aria-label": "运行看板设置" },
@@ -4788,16 +5835,16 @@ ${confirmOverwriteText({
             key: id,
             type: "button",
             role: "tab",
-            id: `rd-tab-${id}`,
+            id: `${prefix}-tab-${id}`,
             className: "rd-settings-tab",
-            "aria-controls": `rd-panel-${id}`,
+            "aria-controls": `${prefix}-panel-${id}`,
             "aria-selected": id === activeTab,
             tabIndex: id === activeTab ? 0 : -1,
             onClick: () => setActiveTab(id),
             onKeyDown: (event) => navigate(event, index)
           }, toolIcon(id), label))
         ),
-        h("button", {
+        embedded ? null : h("button", {
           type: "button",
           className: "rd-button",
           "data-settings": "settings-reload",
@@ -4807,9 +5854,9 @@ ${confirmOverwriteText({
         error === null ? null : h("div", { className: "rd-warn", role: "alert" }, `错误: ${error}`),
         tabs.map(({ id, content }) => h("div", {
           key: id,
-          id: `rd-panel-${id}`,
+          id: `${prefix}-panel-${id}`,
           role: "tabpanel",
-          "aria-labelledby": `rd-tab-${id}`,
+          "aria-labelledby": `${prefix}-tab-${id}`,
           className: "rd-settings-panel",
           hidden: activeTab !== id,
           tabIndex: 0
@@ -4963,6 +6010,7 @@ ${confirmOverwriteText({
     undo: (reason) => `本次操作已撤销：${reason}`
   });
   var UNDO_REASON_TEXT = Object.freeze({
+    network: "网络连接失败，请重新加载工作区确认结果",
     "config/externally-modified": "配置文件已被外部修改，请重新加载工作区",
     "config/corrupted": "配置文件损坏",
     "config/conflict": "配置文件已被外部修改，请重新加载工作区",
@@ -4970,11 +6018,11 @@ ${confirmOverwriteText({
   });
   function undoTextOf(result) {
     const code = typeof result?.code === "string" ? result.code : null;
-    const known = code === null ? null : UNDO_REASON_TEXT[code] ?? null;
-    if (known !== null) return known;
-    if (code === "config/invalid" && result?.parameter === "taskLabel") {
+    if (code === "config/invalid" && result?.parameter === "taskLabel" || result?.reason === "taskLabel-mismatch") {
       return "补充文件里的 taskLabel 与任务文件对不上，请重新加载工作区后重试";
     }
+    const known = code === null ? null : UNDO_REASON_TEXT[code] ?? null;
+    if (known !== null) return known;
     const reason = typeof result?.reason === "string" && result.reason !== "" ? result.reason : null;
     return reason ?? "配置文件写入失败";
   }
@@ -5214,6 +6262,11 @@ ${confirmOverwriteText({
   function rejectOf({ configId, label, result }) {
     const code = typeof result?.code === "string" ? result.code : "internal";
     const reason = typeof result?.reason === "string" && result.reason !== "" ? result.reason : null;
+    if (reason === "invalid-remote-directory") return { configId, label, code, reason, text: "请填写远端绝对目录或项目内相对目录，不能使用本机盘符" };
+    if (reason === "project-unavailable") return { configId, label, code, reason, text: result.detail || "项目交付失败，请检查本地文件清单和远程环境。" };
+    if (code === "target/unavailable" && reason === "placeholder" && typeof result.detail === "string") {
+      return { configId, label, code, reason, text: dockerServerFailureText({ reason: result.detail }) };
+    }
     return { configId, label, code, reason, text: reason === null ? code : `${code}：${reason}` };
   }
   function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.NONE, list: list2, selected = null }) {
@@ -6252,6 +7305,31 @@ ${confirmOverwriteText({
     const next = atStart ? edge - ORDER_STEP : edge + ORDER_STEP;
     return isSafeInt(next) ? next : null;
   }
+  function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] }) {
+    const wanted = new Map(orders.map((item) => [item.configId, item]));
+    const moved = /* @__PURE__ */ new Set();
+    const nextConfigs = configs.map((item) => {
+      const patch = wanted.get(item.configId);
+      if (!patch) return item;
+      const next = { ...item, order: patch.order };
+      if (patch.group !== void 0 && patch.group !== (item.group ?? null)) {
+        moved.add(item.group);
+        moved.add(patch.group);
+        if (patch.group === null) delete next.group;
+        else next.group = patch.group;
+      }
+      return next;
+    });
+    const positions = new Map(groupOrders.map((item) => [item.name, item.lastOrder]));
+    const nextGroups = groups.map((group) => {
+      if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) };
+      if (!moved.has(group.name)) return group;
+      const current = nextConfigs.filter((item) => item.group === group.name);
+      const members = current.length ? current : configs.filter((item) => item.group === group.name);
+      return { ...group, lastOrder: Math.min(...members.map((item) => item.order)) };
+    });
+    return { configs: nextConfigs, groups: nextGroups };
+  }
 
   // src/client-list/drop.js
   var DRAG_THRESHOLD_PX = 4;
@@ -6296,18 +7374,23 @@ ${confirmOverwriteText({
   function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
     const dragged = configs.find((item) => item.configId === dragId.configId);
     if (dragged === void 0) return { ok: false, reason: "not-found" };
-    const fromGroup = groupNameOfConfig(dragged);
+    const fromGroup = groups.some((group) => group.name === dragged.group) ? groupNameOfConfig(dragged) : null;
+    const remaining = configs.filter((item) => item !== dragged);
+    const emptied = lastOrderPatches({ beforeUnits, nextConfigs: remaining, groups });
+    const remainingUnits = buildUnits({ configs: remaining, groups: patchGroupRecords(groups, emptied) });
     if (target?.zone === "group") {
       const group = groups.find((item) => item.name === target.group);
       if (group === void 0) return { ok: false, reason: "group-not-found" };
-      const unit = beforeUnits.find((item) => item.kind === "group" && item.name === group.name);
-      const members = unit?.members ?? [];
+      const units = fromGroup === group.name ? beforeUnits : remainingUnits;
+      const unit = units.find((item) => item.kind === "group" && item.name === group.name);
+      const members = orderedMembers(unit);
       const position = finite(target.position, members.length);
       if (fromGroup === group.name) {
         const original = members.findIndex((item) => item.configId === dragged.configId);
         if (original >= 0 && position === original) return { ok: false, reason: "no-change" };
       }
-      const placed = placeInsideGroup({ units: beforeUnits, groupName: group.name, dragged, position });
+      const single = fromGroup === group.name ? null : insertionOrder(units, unit, members, position);
+      const placed = single === null ? placeInsideGroup({ units, groupName: group.name, dragged, position }) : { orderIds: [dragged.configId], orders: [single] };
       if (placed === null) return { ok: false, reason: "range-too-tight" };
       const orders = placed.orderIds.map((configId, index) => ({ configId, order: placed.orders[index] }));
       const moved = fromGroup === group.name ? [] : [{ configId: dragged.configId, group: group.name }];
@@ -6324,11 +7407,10 @@ ${confirmOverwriteText({
       });
     }
     if (target?.zone === "series") {
-      const position = seriesPositionOf({ units: beforeUnits, dragId, target });
+      const position = fromGroup === null ? seriesPositionOf({ units: beforeUnits, dragId, target }) : anchorIndexOf({ remaining: remainingUnits, anchor: target });
       if (position === null) return { ok: false, reason: "bad-target" };
       if (position === "no-change") return { ok: false, reason: "no-change" };
-      const unitsForKey = fromGroup === null ? beforeUnits.filter((unit) => !(unit.kind === "config" && unit.config.configId === dragId.configId)) : beforeUnits.filter((unit) => !(unit.kind === "group" && unit.name === fromGroup));
-      const key = keyAtPosition({ position, units: unitsForKey });
+      const key = keyAtPosition({ position, units: remainingUnits });
       if (key === null) return { ok: false, reason: "range-too-tight" };
       const orders = [{ configId: dragged.configId, order: key }];
       const moved = fromGroup === null ? [] : [{ configId: dragged.configId, group: null }];
@@ -6372,10 +7454,23 @@ ${confirmOverwriteText({
       groupRecords: groups
     });
   }
+  var orderedMembers = (unit) => [...unit.members].sort((a, b) => a.order - b.order || a.configId.localeCompare(b.configId, "zh-Hans-CN"));
+  function insertionOrder(units, unit, members, position) {
+    const index = units.indexOf(unit);
+    const previous = units[index - 1]?.key;
+    const next = units[index + 1]?.key;
+    if (!members.length) return unit.key ?? (next == null ? 0 : next - ORDER_STEP);
+    const at = Math.max(0, Math.min(position, members.length));
+    const lo = members[at - 1]?.order ?? previous;
+    const hi = members[at]?.order ?? (next > lo ? next : null);
+    const key = lo == null ? hi - ORDER_STEP : hi == null ? lo + ORDER_STEP : midpointKey(lo, hi);
+    if (!isSafeInt2(key) || lo != null && key - lo < 2 || hi != null && hi - key < 2) return null;
+    return key;
+  }
   function placeInsideGroup({ units, groupName, dragged, position }) {
     const unit = units.find((item) => item.kind === "group" && item.name === groupName);
     if (unit === void 0) return null;
-    const memberIds = unit.members.map((item) => item.configId);
+    const memberIds = orderedMembers(unit).map((item) => item.configId);
     const withoutDragged = memberIds.filter((id) => id !== dragged.configId);
     const at = Math.max(0, Math.min(withoutDragged.length, finite(position, withoutDragged.length)));
     const orderIds = [...withoutDragged.slice(0, at), dragged.configId, ...withoutDragged.slice(at)];
@@ -6507,12 +7602,11 @@ ${confirmOverwriteText({
   function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRecords }) {
     let finalOrders = orders;
     let finalGroups = groups;
-    const applyMoved = (list2) => applyConfigs(list2, configs);
-    let afterConfigs = applyOrders(applyMoved(nextConfigs), orders);
+    let afterConfigs = nextConfigs;
     let afterGroups = patchGroupRecords(groupRecords, groups);
     let after = buildUnits({ configs: afterConfigs, groups: afterGroups });
     let renumbered = false;
-    if (unitsAreSpaced(after) === false) {
+    if (unitsAreSpaced(after.filter((unit) => unit.key !== null)) === false) {
       const all = renumberAll(after);
       const allOrders = [...all.configOrder.entries()].map(([configId, order]) => ({ configId, order }));
       const allGroups = afterGroups.filter((item) => all.groupOrder.has(item.name)).map((item) => ({ name: item.name, lastOrder: all.groupOrder.get(item.name) }));
@@ -6533,21 +7627,174 @@ ${confirmOverwriteText({
       renumbered
     };
   }
-  function applyConfigs(configs, moved) {
-    return applyGroups(configs, moved);
+
+  // src/model/list.js
+  var text = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  var integer = (value) => Number.isInteger(value) ? value : null;
+  function compareKey(a, b) {
+    if (a === b) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return a - b;
+  }
+  function compareText(a, b) {
+    return String(a).localeCompare(String(b), "zh-Hans-CN");
+  }
+  function reduceSequence({ configs, groups }) {
+    const members = /* @__PURE__ */ new Map();
+    for (const config of configs) {
+      const name = text(config.group);
+      if (name === null) continue;
+      if (members.has(name) === false) members.set(name, []);
+      members.get(name).push(config);
+    }
+    const units = [];
+    for (const config of configs) {
+      if (text(config.group) !== null) continue;
+      units.push({
+        kind: "config",
+        key: integer(config.order),
+        configId: config.configId,
+        config,
+        group: null
+      });
+    }
+    for (const group of groups) {
+      const name = text(group.name);
+      if (name === null) continue;
+      const own = members.get(name) ?? [];
+      const orders = own.map((config) => integer(config.order)).filter((order) => order !== null);
+      const memberKey = orders.length === 0 ? null : Math.min(...orders);
+      units.push({
+        kind: "group",
+        // 有成员时取成员最小 order;没有成员才用 lastOrder;从未有过成员是 null
+        key: memberKey ?? integer(group.lastOrder),
+        group: name,
+        title: text(group.title) ?? name,
+        meta: group,
+        // 组内顺序:按 order,键相同按 configId 字典序
+        members: [...own].sort((a, b) => compareKey(integer(a.order), integer(b.order)) || compareText(a.configId, b.configId))
+      });
+    }
+    return units.sort((a, b) => {
+      const aNever = a.kind === "group" && a.key === null;
+      const bNever = b.kind === "group" && b.key === null;
+      if (aNever !== bNever) return aNever ? -1 : 1;
+      if (aNever && bNever) {
+        const bySeq = compareKey(integer(a.meta.createdSeq), integer(b.meta.createdSeq));
+        if (bySeq !== 0) return bySeq;
+        return compareText(a.group, b.group);
+      }
+      const byKey = compareKey(a.key, b.key);
+      if (byKey !== 0) return byKey;
+      if (a.kind !== b.kind) return a.kind === "config" ? -1 : 1;
+      return a.kind === "config" ? compareText(a.configId, b.configId) : compareText(a.group, b.group);
+    });
+  }
+
+  // src/client-list/drag.js
+  function hitOf(list2, source, dragId, units, event) {
+    const { clientX: x, clientY: y } = event;
+    const hit = list2.ownerDocument.elementFromPoint?.(x, y) ?? event.target;
+    if (hit?.nodeType === 1 && !list2.contains(hit)) return null;
+    for (const node of list2.querySelectorAll(".rd-row[data-config-id], .rd-group[data-group-name]")) {
+      if (node === source || node.classList.contains("rd-row--temp")) continue;
+      const rect = node.getBoundingClientRect();
+      if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) continue;
+      const side = y < (rect.top + rect.bottom) / 2 ? "before" : "after";
+      const { groupName, configId } = node.dataset;
+      const line = { node, style: `rd-row--drop-${side}` };
+      if (groupName !== void 0 && dragId.kind === "group") {
+        return { ...line, target: { zone: "series", [side]: { kind: "group", name: groupName } } };
+      }
+      const group = units.find((unit) => unit.kind === "group" && (groupName !== void 0 ? unit.group === groupName : unit.members.some((item) => item.configId === configId)));
+      if (!group) {
+        if (!units.some((unit) => unit.kind === "config" && unit.configId === configId)) return null;
+        return { ...line, target: { zone: "series", [side]: { kind: "config", configId } } };
+      }
+      if (dragId.kind === "group") return null;
+      const members = group.members.filter((item) => item.configId !== dragId.configId);
+      const position = groupName !== void 0 ? side === "before" ? 0 : members.length : members.findIndex((item) => item.configId === configId) + (side === "after" ? 1 : 0);
+      const head = [...list2.querySelectorAll(".rd-group[data-group-name]")].find((item) => item.dataset.groupName === group.group);
+      return { ...line, head, target: { zone: "group", group: group.group, position } };
+    }
+    return null;
+  }
+  function beginListDrag(event, dragId, state, finish) {
+    const source = event.currentTarget;
+    const list2 = source.closest(".rd-list");
+    const view = source.ownerDocument.defaultView;
+    const pointerId = event.pointerId;
+    const units = reduceSequence(state);
+    const forbidden = dragId.kind === "group" ? "rd-group--drop-forbidden" : "rd-row--drop-forbidden";
+    let last = { x: event.clientX, y: event.clientY };
+    let distance = 0;
+    let dragging = false;
+    let marker = null;
+    const clear = () => {
+      marker?.node.classList.remove(marker.style);
+      marker?.head?.classList.remove("rd-group--drop-inside");
+      marker = null;
+      source.classList.remove(forbidden);
+    };
+    const locate = (e) => {
+      const hit = hitOf(list2, source, dragId, units, e);
+      if (!hit) return null;
+      const plan = dropPlanOf({ configs: state.configs, groups: state.groups, dragId, target: hit.target });
+      if (plan.reason === "no-change") return { plan: null };
+      return plan.ok ? { ...hit, plan } : null;
+    };
+    const move = (e) => {
+      if (e.pointerId !== pointerId) return;
+      const current = { x: e.clientX, y: e.clientY };
+      distance = dragTravelOf({ last, current, distance });
+      last = current;
+      dragging = dragEnteredOf({ distance, dragging });
+      if (!dragging) return;
+      source.classList.add("rd-row--dragging");
+      clear();
+      marker = locate(e);
+      if (!marker) return source.classList.add(forbidden);
+      if (!marker.plan) {
+        marker = null;
+        return;
+      }
+      marker.node.classList.add(marker.style);
+      if (marker.plan.configs.length || marker.head === marker.node) marker.head?.classList.add("rd-group--drop-inside");
+    };
+    const end = (e) => {
+      if (e && e.type !== "blur" && e.pointerId !== pointerId) return;
+      view.removeEventListener("pointermove", move);
+      view.removeEventListener("pointerup", end);
+      view.removeEventListener("pointercancel", end);
+      view.removeEventListener("blur", end);
+      clear();
+      source.classList.remove("rd-row--dragging");
+      const released = e?.type === "pointerup";
+      const plan = released && dragging && source.isConnected ? locate(e)?.plan : null;
+      if (!plan) return finish(released && (dragging || dragId.kind === "config" && distance > 0), null);
+      const moved = plan.configs[0];
+      const orders = plan.orders.map((item) => item.configId === moved?.configId ? { ...item, group: moved.group } : item);
+      finish(true, { orders, ...plan.groups.length ? { groupOrders: plan.groups } : {} });
+    };
+    view.addEventListener("pointermove", move);
+    view.addEventListener("pointerup", end);
+    view.addEventListener("pointercancel", end);
+    view.addEventListener("blur", end);
+    return { cancel: () => end() };
   }
 
   // src/model/readout.js
   var isObject3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  var text = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  var text2 = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
   var list = (value) => Array.isArray(value) ? value : [];
   function storeCorruptedOf(body) {
     if (isObject3(body) === false) return null;
     if (body.ok !== false) return null;
     if (body.code !== "store/corrupted") return null;
-    const store = text(body.store) ?? "runs";
+    const store = text2(body.store) ?? "runs";
     if (store !== "runs") return null;
-    return text(body.path) ?? text(body.detail) ?? "";
+    return text2(body.path) ?? text2(body.detail) ?? "";
   }
   function readRunsResponse(body, hint = {}) {
     const storePath = storeCorruptedOf(body);
@@ -6555,7 +7802,7 @@ ${confirmOverwriteText({
       return { ok: false, corrupted: true, storePath, reason: "store/corrupted", runs: null };
     }
     if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
-    if (body.ok !== true) return { ok: false, corrupted: false, reason: text(body.reason) ?? text(body.code) ?? "unknown", storePath: null, runs: null };
+    if (body.ok !== true) return { ok: false, corrupted: false, reason: text2(body.reason) ?? text2(body.code) ?? "unknown", storePath: null, runs: null };
     const rows = body.runs ?? body.records;
     if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
     const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
@@ -6563,34 +7810,34 @@ ${confirmOverwriteText({
       ok: true,
       corrupted: false,
       storePath: null,
-      workspaceId: text(hint.workspaceId),
-      runs: rows.filter((row) => isObject3(row) && text(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+      workspaceId: text2(hint.workspaceId),
+      runs: rows.filter((row) => isObject3(row) && text2(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
       preparing: preparingOf(body.preparing)
     };
   }
   function preparingOf(raw) {
     if (isObject3(raw) === false) return null;
-    const runId = text(raw.runId);
-    const configId = text(raw.configId);
-    const phase = text(raw.phase);
+    const runId = text2(raw.runId);
+    const configId = text2(raw.configId);
+    const phase = text2(raw.phase);
     if (runId === null || configId === null || phase === null) return null;
     const elapsedMs = Number.isFinite(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0;
     return {
       runId,
       configId,
-      workspace: text(raw.workspace),
-      label: text(raw.label) ?? configId,
+      workspace: text2(raw.workspace),
+      label: text2(raw.label) ?? configId,
       phase,
       elapsedMs
     };
   }
   function workspaceIdentityOf(raw) {
     if (isObject3(raw) === false) return null;
-    const id = text(raw.workspaceId) ?? text(raw.id);
+    const id = text2(raw.workspaceId) ?? text2(raw.id);
     if (id === null) return null;
-    const path = text(raw.path) ?? text(raw.root) ?? text(raw.title);
+    const path = text2(raw.path) ?? text2(raw.root) ?? text2(raw.title);
     if (path === null) return null;
-    return { id, path, title: text(raw.title) ?? path };
+    return { id, path, title: text2(raw.title) ?? path };
   }
   function readScanResponse(body, hint = {}) {
     const storePath = storeCorruptedOf(body);
@@ -6598,20 +7845,20 @@ ${confirmOverwriteText({
     if (storePath !== null) return { ok: false, corrupted: true, storePath, reason: "store/corrupted", ...empty };
     if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", ...empty };
     if (body.ok !== true) {
-      const code = text(body.code);
+      const code = text2(body.code);
       const corrupted = code === "config/corrupted";
       return {
         ok: false,
         corrupted,
-        reason: text(body.reason) ?? code ?? "unknown",
-        detail: text(body.detail) ?? null,
+        reason: text2(body.reason) ?? code ?? "unknown",
+        detail: text2(body.detail) ?? null,
         settingsCorrupted: body.settingsCorrupted === true,
         // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
         paths: corrupted ? {
-          workspace: text(body.workspace) ?? null,
-          tasks: text(body.tasksPath) ?? null,
-          supplement: text(body.supplementPath) ?? null,
-          legacy: text(body.legacyPath) ?? null
+          workspace: text2(body.workspace) ?? null,
+          tasks: text2(body.tasksPath) ?? null,
+          supplement: text2(body.supplementPath) ?? null,
+          legacy: text2(body.legacyPath) ?? null
         } : null,
         ...empty
       };
@@ -6623,9 +7870,9 @@ ${confirmOverwriteText({
       reason: null,
       workspace: identity,
       identityMissing: identity === null,
-      configs: list(body.configs).filter((config) => isObject3(config) && text(config.configId) !== null),
-      groups: list(body.groups).filter((group) => isObject3(group) && text(group.name) !== null),
-      runs: list(body.runs).filter((row) => isObject3(row) && text(row.runId) !== null),
+      configs: list(body.configs).filter((config) => isObject3(config) && text2(config.configId) !== null),
+      groups: list(body.groups).filter((group) => isObject3(group) && text2(group.name) !== null),
+      runs: list(body.runs).filter((row) => isObject3(row) && text2(row.runId) !== null),
       // 对账提示与未归属任务:详情区第 5 项用(面板 /scan 带出,Agent scan 不带)
       notes: list(body.notes).filter((note) => isObject3(note)),
       unownedTasks: list(body.unownedTasks).filter((item) => typeof item === "string"),
@@ -6638,19 +7885,19 @@ ${confirmOverwriteText({
   function identityFromScan(body, hint) {
     const raw = body.workspace;
     if (isObject3(raw) === true) return workspaceIdentityOf(raw);
-    const path = text(raw);
-    const id = text(hint.workspaceId);
+    const path = text2(raw);
+    const id = text2(hint.workspaceId);
     if (path === null || id === null) return null;
-    return { id, path, title: text(hint.title) ?? path };
+    return { id, path, title: text2(hint.title) ?? path };
   }
   function recordWorkspaceOf(record) {
     if (isObject3(record) === false) return null;
-    return text(record.workspace);
+    return text2(record.workspace);
   }
   var recordsInWorkspace = (runs, workspacePath) => workspacePath === null ? [] : (runs ?? []).filter((record) => recordWorkspaceOf(record) === workspacePath);
   function applyRunFrame(runs, frame) {
     if (isObject3(frame) === false) return runs;
-    const runId = text(frame.runId);
+    const runId = text2(frame.runId);
     if (runId === null) return runs;
     const runSeq = Number.isInteger(frame.runSeq) && frame.runSeq > 0 ? frame.runSeq : null;
     if (runSeq === null) return runs;
@@ -6668,7 +7915,7 @@ ${confirmOverwriteText({
       const index = runs.findIndex((row) => row.runId === runId);
       if (index === -1) return runs;
       if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs;
-      const reason = text(frame.reason) ?? "";
+      const reason = text2(frame.reason) ?? "";
       const recordGone = reason === "cleared" || reason === "cancelled" || reason === "interrupted";
       if (recordGone === false) return runs;
       return runs.filter((row) => row.runId !== runId);
@@ -6807,70 +8054,6 @@ ${confirmOverwriteText({
     if (state.loaded === null) return null;
     if (sameWorkspace(hostWorkspace, state.loaded)) return null;
     return "宿主当前会话已切换，重新加载工作区后生效";
-  }
-
-  // src/model/list.js
-  var text2 = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
-  var integer = (value) => Number.isInteger(value) ? value : null;
-  function compareKey(a, b) {
-    if (a === b) return 0;
-    if (a === null) return 1;
-    if (b === null) return -1;
-    return a - b;
-  }
-  function compareText(a, b) {
-    return String(a).localeCompare(String(b), "zh-Hans-CN");
-  }
-  function reduceSequence({ configs, groups }) {
-    const members = /* @__PURE__ */ new Map();
-    for (const config of configs) {
-      const name = text2(config.group);
-      if (name === null) continue;
-      if (members.has(name) === false) members.set(name, []);
-      members.get(name).push(config);
-    }
-    const units = [];
-    for (const config of configs) {
-      if (text2(config.group) !== null) continue;
-      units.push({
-        kind: "config",
-        key: integer(config.order),
-        configId: config.configId,
-        config,
-        group: null
-      });
-    }
-    for (const group of groups) {
-      const name = text2(group.name);
-      if (name === null) continue;
-      const own = members.get(name) ?? [];
-      const orders = own.map((config) => integer(config.order)).filter((order) => order !== null);
-      const memberKey = orders.length === 0 ? null : Math.min(...orders);
-      units.push({
-        kind: "group",
-        // 有成员时取成员最小 order;没有成员才用 lastOrder;从未有过成员是 null
-        key: memberKey ?? integer(group.lastOrder),
-        group: name,
-        title: text2(group.title) ?? name,
-        meta: group,
-        // 组内顺序:按 order,键相同按 configId 字典序
-        members: [...own].sort((a, b) => compareKey(integer(a.order), integer(b.order)) || compareText(a.configId, b.configId))
-      });
-    }
-    return units.sort((a, b) => {
-      const aNever = a.kind === "group" && a.key === null;
-      const bNever = b.kind === "group" && b.key === null;
-      if (aNever !== bNever) return aNever ? -1 : 1;
-      if (aNever && bNever) {
-        const bySeq = compareKey(integer(a.meta.createdSeq), integer(b.meta.createdSeq));
-        if (bySeq !== 0) return bySeq;
-        return compareText(a.group, b.group);
-      }
-      const byKey = compareKey(a.key, b.key);
-      if (byKey !== 0) return byKey;
-      if (a.kind !== b.kind) return a.kind === "config" ? -1 : 1;
-      return a.kind === "config" ? compareText(a.configId, b.configId) : compareText(a.group, b.group);
-    });
   }
 
   // src/client.js
@@ -7589,11 +8772,11 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 /* 拖放指示:插入线 2px accent;禁落区降透明 */
 .rd-row--drop-before { box-shadow: 0 -2px 0 0 var(--rd-accent); }
 .rd-row--drop-after { box-shadow: 0 2px 0 0 var(--rd-accent); }
-.rd-row--drop-forbidden { opacity: 0.55; }
+.rd-row--drop-forbidden, .rd-group--drop-forbidden { opacity: 0.55; }
+.rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden),
+.rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden) * { cursor: not-allowed; }
 .rd-row--dragging { opacity: 0.6; }
-.rd-row--no-drag { cursor: default; }
 .rd-group--drop-inside { outline: 2px dashed var(--rd-accent); outline-offset: -2px; border-radius: var(--dsw-radius-sm); }
-.rd-group--drop-forbidden { opacity: 0.55; }
 /* 分隔条:1px hairline 居中在 8px 命中区里,hover/拖时转 accent 提示可拖 */
 .rd-splitter {
   flex: 0 0 auto;
@@ -7667,6 +8850,9 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
+.rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
 @media (pointer: coarse), (max-width: 570px) {
   .rd-settings .rd-input, .rd-settings .rd-button, .rd-menu .rd-menu__item { min-height: 36px; font-size: 14px; }
@@ -7688,6 +8874,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   padding: 4px 2px;
 }
 .rd-settings-name { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; color: var(--rd-text); }
+.rd-sdk-instance-name { flex: 0 1 9em; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .rd-settings-item:hover { background: var(--rd-bg-hover); }
 .rd-settings-item[aria-current="true"] { background: var(--rd-bg-selected); box-shadow: inset 2px 0 var(--rd-accent); }
 .rd-settings-tag { color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
@@ -9535,6 +10722,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [busy, setBusy] = useState(false);
         const state = pageSession.state;
+        useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const readFramesRef = useRef(null);
         const reportGeneration = useCallback((runSeq, kind, frame) => {
           const id = pageSession.openLogRunId;
@@ -9562,6 +10750,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           bump();
         }, []);
         const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
+          pageSession.rowDrag?.cancel();
           const generation = pageGeneration;
           const token = ++pageSession.readToken;
           const readFrames = [];
@@ -9885,6 +11074,17 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           editorRootRef.current.render(h(EditorView, {
             state: current,
             busy: pageSession.editorBusy === true,
+            Manager: SettingsSection,
+            onProjectMapping: (body) => fetchJson("/editor/project", { method: "POST", body: JSON.stringify(body) }, current.boundWorkspace.id),
+            onRefreshCatalog: async () => {
+              const generation = pageGeneration;
+              const payload = await fetchJson("/editor", void 0, current.boundWorkspace.id);
+              const latest = pageSession.editorState;
+              if (generation !== pageGeneration || !latest || latest.boundWorkspace !== current.boundWorkspace) return;
+              if (!payload?.ok || payload.settingsCorrupted) throw new Error("无法读取运行环境");
+              pageSession.editorState = { ...latest, targets: payload.targets ?? [], sdks: payload.sdks ?? [], sdkProfiles: payload.sdkProfiles ?? [], settingsCorrupted: false };
+              renderEditorOverlayRef.current();
+            },
             onCreate: () => {
               const now = pageSession.editorState;
               if (!now || now.readOnly || pageSession.editorBusy) return;
@@ -10252,6 +11452,8 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         };
         const runAction = async (action, args = {}) => {
           const before = pageSession.state.loaded;
+          const revision = pageSession.state.revision;
+          const readToken = pageSession.readToken;
           const rejectToken = pageSession.rejectToken;
           if (before === null && !["stop", "abandon", "clear"].includes(action)) return { ok: false, code: "workspace/unavailable" };
           const generation = pageGeneration;
@@ -10281,7 +11483,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             } else if (action === "setOrder") {
               result = await fetchJson("/configs/order", {
                 method: "POST",
-                body: JSON.stringify({ orders: args.orders, expectedRevision: pageSession.state.revision ?? void 0 })
+                body: JSON.stringify(args)
               }, before.id);
             } else if (action === "createGroup") {
               result = await fetchJson("/groups", {
@@ -10292,6 +11494,14 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               result = await fetchJson(`/groups?name=${encodeURIComponent(args.name)}${pageSession.state.revision === null ? "" : `&expectedRevision=${pageSession.state.revision}`}`, { method: "DELETE" }, before.id);
             }
             if (generation !== pageGeneration) return result;
+            const reassign = action === "setMeta" || action === "setOrder" || action === "removeGroup";
+            if (reassign && result?.ok === true && sameLoaded(before) && readToken === pageSession.readToken && pageSession.state.revision === revision) {
+              const current = pageSession.state;
+              const patch = action === "setOrder" ? applyOrderBatch(current, args) : action === "removeGroup" ? { groups: current.groups.filter((group) => group.name !== args.name) } : { configs: current.configs.map((item) => item.configId === args.configId ? { ...item, ...args.patch } : item) };
+              pageSession.state = { ...current, ...patch, revision: result.revision ?? revision };
+              correctSelection();
+              bump();
+            }
             if (result?.ok !== true) {
               if (WRITE_ACTIONS.has(action) === false) {
                 reject({ configId: args.configId, label: args.label }, result ?? { code: "internal" });
@@ -10324,7 +11534,6 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             }
             const rowAction = action === "start" || action === "restart" || action === "stop" || action === "abandon" || action === "clear";
             const reread = action === "createGroup" || action === "setGroup";
-            const reassign = action === "setMeta" || action === "setOrder" || action === "removeGroup";
             if (rowAction) {
               if (before !== null) await settleRows(before, { reread: result?.ok === true || reread, rejectToken });
               else if (pageSession.state.loaded === null) {
@@ -10345,7 +11554,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             }
             return result;
           } catch (error) {
-            if (generation === pageGeneration) {
+            if (generation === pageGeneration && !WRITE_ACTIONS.has(action)) {
               reject({ configId: args.configId, label: args.label }, { code: "network", reason: String(error?.message ?? error) });
               bump();
             }
@@ -10356,8 +11565,11 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         };
         const WRITE_ACTIONS = /* @__PURE__ */ new Set(["setMeta", "setGroup", "setOrder", "createGroup", "removeGroup"]);
         const commitConfig = async (action, args) => {
+          const generation = pageGeneration;
+          const before = pageSession.state.loaded;
+          const readToken = pageSession.readToken;
           const result = await runAction(action, args);
-          if (result?.ok !== true && WRITE_ACTIONS.has(action) === true) {
+          if (result?.ok !== true && WRITE_ACTIONS.has(action) && generation === pageGeneration && before !== null && sameLoaded(before) && readToken === pageSession.readToken) {
             pushNotice(listText.undo(undoTextOf(result)));
             bump();
           }
@@ -10991,273 +12203,28 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           };
           bump();
         };
-        const DROP_MARK_CLASSES = ["rd-row--drop-before", "rd-row--drop-after", "rd-group--drop-inside", "rd-group--drop-forbidden", "rd-row--drop-forbidden"];
-        const cssAttrValue = (value) => String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const clearDropMarkers = (view) => {
-          for (const marked of view.querySelectorAll(".rd-row--drop-before, .rd-row--drop-after, .rd-group--drop-inside, .rd-group--drop-forbidden, .rd-row--drop-forbidden")) {
-            marked.classList.remove(...DROP_MARK_CLASSES);
-          }
-        };
-        const planTargetOf = (plan2, target) => {
-          if (plan2?.ok !== true) return { kind: "forbidden" };
-          const movedTo = plan2.configs[0]?.configId ?? null;
-          if (typeof movedTo === "string" && movedTo !== "") return { kind: "inside", group: movedTo };
-          if (target?.zone === "series" && target?.boundary === void 0) {
-            if (target.before !== void 0 && target.before !== null && typeof target.before.configId === "string") {
-              return { kind: "before", configId: target.before.configId };
-            }
-            if (target.after !== void 0 && target.after !== null && typeof target.after.configId === "string") {
-              return { kind: "after", configId: target.after.configId };
-            }
-          }
-          return { kind: "forbidden" };
-        };
-        const applyIndicator = (view, indicator, draggedNode = null, forbiddenClass = "rd-row--drop-forbidden") => {
-          clearDropMarkers(view);
-          if (indicator?.kind === "inside") {
-            view.querySelector(`.rd-group[data-group-name="${cssAttrValue(indicator.group)}"]`)?.classList.add("rd-group--drop-inside");
-            return;
-          }
-          if (indicator?.kind === "before" || indicator?.kind === "after") {
-            view.querySelector(`.rd-row[data-config-id="${cssAttrValue(indicator.configId)}"]`)?.classList.add(`rd-row--drop-${indicator.kind}`);
-            return;
-          }
-          draggedNode?.classList.add(forbiddenClass);
-        };
-        const layoutHitOf = (view, clientY, event = null) => {
-          const container = event?.target?.closest?.(".rd-group--other") ?? null;
-          if (container !== null) return { zone: "forbidden" };
-          for (const node of view.querySelectorAll(".rd-row[data-config-id]")) {
-            const rect = node.getBoundingClientRect();
-            if (clientY < rect.top) return { anchor: { boundary: "start" } };
-            if (clientY <= rect.bottom) {
-              if (node.classList.contains("rd-row--dragging")) continue;
-              return clientY < (rect.top + rect.bottom) / 2 ? { anchor: { before: { kind: "config", configId: node.dataset.configId } } } : { anchor: { after: { kind: "config", configId: node.dataset.configId } } };
-            }
-          }
-          for (const head of view.querySelectorAll(".rd-group[data-group-name]")) {
-            const rect = head.getBoundingClientRect();
-            if (clientY <= rect.bottom) return clientY < (rect.top + rect.bottom) / 2 ? { anchor: { before: { kind: "group", name: head.dataset.groupName } } } : { anchor: { after: { kind: "group", name: head.dataset.groupName } } };
-          }
-          const listRect = view.querySelector(".rd-list")?.getBoundingClientRect?.();
-          if (listRect != null && clientY <= listRect.bottom) return { anchor: { boundary: "end" } };
-          return { zone: "forbidden" };
-        };
-        const resolveAnchor = (view, snapshot, anchor) => {
-          const configs = pageSession.state.configs ?? [];
-          const memberRow = anchor.before?.kind === "config" || anchor.after?.kind === "config" ? configs.find((item) => item.configId === (anchor.before?.configId ?? anchor.after?.configId)) ?? null : null;
-          if (memberRow !== null && typeof memberRow.group === "string" && memberRow.group !== "") {
-            const members = configs.filter((item) => item.group === memberRow.group);
-            const others = members.filter((item) => item.configId !== snapshot.configId);
-            const at = others.findIndex((item) => item.configId === memberRow.configId);
-            if (at >= 0) {
-              return { kind: "group", group: memberRow.group, position: anchor.before?.configId === memberRow.configId ? at : at + 1 };
-            }
-            const selfAt = members.findIndex((item) => item.configId === snapshot.configId);
-            if (selfAt >= 0) {
-              return { kind: "group", group: memberRow.group, position: anchor.before?.configId === memberRow.configId ? selfAt : selfAt + 1 };
-            }
-          }
-          const headName = anchor.before?.kind === "group" || anchor.after?.kind === "group" ? anchor.before?.name ?? anchor.after?.name ?? null : null;
-          if (typeof headName === "string" && headName !== "") {
-            const head = view.querySelector(`.rd-group[data-group-name="${cssAttrValue(headName)}"]`);
-            const rect = head?.getBoundingClientRect?.();
-            if (rect != null) {
-              return anchor.before?.kind === "group" ? { kind: "group", group: headName, position: 0 } : { kind: "group", group: headName, position: configs.filter((item) => item.group === headName).length };
-            }
-          }
-          return { kind: "series", anchor };
-        };
-        const dropTargetAt = (view, event, snapshot) => {
-          const hit = layoutHitOf(view, event.clientY, event);
-          if (hit.zone === "forbidden") return { kind: "forbidden" };
-          return resolveAnchor(view, snapshot, hit.anchor);
-        };
-        const rowIndicatorAt = (view, event, gesture) => {
-          const target = dropPlanTarget(view, event, gesture.snapshot);
-          const plan2 = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: gesture.snapshot.dragId, target });
-          return planTargetOf(plan2, target);
-        };
-        const rowTargetAt = (view, event, gesture) => dropPlanTarget(view, event, gesture.snapshot);
-        const dropPlanTarget = (view, event, snapshot) => {
-          const resolved = dropTargetAt(view, event, snapshot);
-          if (resolved.kind === "forbidden") return { zone: "forbidden" };
-          if (resolved.kind === "group") return { zone: "group", group: resolved.group, position: resolved.position };
-          return { zone: "series", ...resolved.anchor };
-        };
-        const commitDropPlan = async ({ snapshot, plan: plan2, before }) => {
-          const groupPatches = plan2.configs ?? [];
-          const pendingGroups = (plan2.groups ?? []).filter((patch) => (pageSession.state.groups ?? []).some((item) => item.name === patch.name));
-          if (pendingGroups.length > 0) {
-            pushNotice(`分组 ${pendingGroups.map((item) => item.name).join("、")} 的空位未能保存：服务端还没有零成员分组 lastOrder 的写盘接口`, { kind: "event" });
-          }
-          let result = { ok: true };
-          let revision = pageSession.state.revision ?? void 0;
-          if (groupPatches.length > 0) {
-            const movedGroup = groupPatches[0];
-            result = await runAction("setGroup", { configId: movedGroup.configId, label: snapshot.label, group: movedGroup.group ?? null });
-            if (result?.ok !== true) return result;
-            revision = result.revision ?? revision;
-          }
-          if (plan2.orders.length > 0) {
-            result = await runAction("setOrder", { configId: snapshot.configId, label: snapshot.label, orders: plan2.orders, expectedRevision: revision });
-            if (result?.ok !== true) {
-              if (groupPatches.length > 0) await reloadRef.current(before);
-              return result;
-            }
-          }
-          return result;
-        };
-        const rowDragSnapshot = (row) => {
-          const config = row.config ?? null;
-          const record = row.record ?? null;
-          const verdict = draggableOf({ kind: row.kind === "other" ? "other" : record !== null ? "record" : "config", record, temp: row.temp === true, orphan: row.kind === "orphan", other: row.kind === "other" });
-          if (verdict.draggable !== true) return null;
-          const configId = config?.configId ?? null;
-          if (typeof configId !== "string" || configId === "") return null;
-          const known = (pageSession.state.configs ?? []).some((item) => item.configId === configId);
-          if (known === false) return null;
-          if (record !== null && (pageSession.state.runs ?? []).some((item) => item.runId === record.runId) === false) return null;
-          return {
-            dragId: { kind: "config", configId },
-            configId,
-            label: row.label,
-            fromGroup: typeof config.group === "string" ? config.group : null
-          };
-        };
-        const beginRowDrag = (event, row, node) => {
+        const startDrag = (event, dragId) => {
+          if (pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
           pageSession.rowClickGuard = false;
-          if (pageSession.rowDrag !== null || pageSession.editorState !== null || pageSession.editorBusy === true) return;
-          const snapshot = rowDragSnapshot(row);
-          if (snapshot === null) {
-            node.classList.add("rd-row--no-drag");
-            return;
-          }
-          const view = node?.ownerDocument?.defaultView ?? globalThis;
-          const gesture = { snapshot, x: event.clientX, y: event.clientY, distance: 0, dragging: false, node };
-          pageSession.rowDrag = gesture;
-          const clearIndicator = () => {
-            clearDropMarkers(view.document);
-            gesture.node.classList.remove("rd-row--dragging");
-          };
-          const move = (moveEvent) => {
-            if (pageSession.rowDrag !== gesture) return;
-            gesture.distance = dragTravelOf({ last: { x: gesture.x, y: gesture.y }, current: { x: moveEvent.clientX, y: moveEvent.clientY }, distance: gesture.distance });
-            gesture.x = moveEvent.clientX;
-            gesture.y = moveEvent.clientY;
-            const entered = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX });
-            if (entered === gesture.dragging) return;
-            gesture.dragging = entered;
-            if (entered === false) return;
-            gesture.node.classList.add("rd-row--dragging");
-            applyIndicator(view.document, rowIndicatorAt(view.document, moveEvent, gesture), gesture.node);
-          };
-          const up = async (upEvent) => {
-            view.removeEventListener?.("pointermove", move);
-            view.removeEventListener?.("pointerup", up);
-            if (pageSession.rowDrag !== gesture) return;
-            gesture.dragging = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX });
-            if (gesture.dragging === false) {
-              pageSession.rowClickGuard = gesture.distance > 0;
-              pageSession.rowDrag = null;
-              return;
-            }
-            const { snapshot: snapshot2 } = gesture;
-            pageSession.rowClickGuard = true;
-            const target = rowTargetAt(view.document, upEvent, gesture);
-            const plan2 = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: snapshot2.dragId, target });
-            clearIndicator();
-            bump();
-            if (plan2.ok !== true) return;
-            let result;
-            try {
-              result = await commitDropPlan({ snapshot: snapshot2, plan: plan2, before: pageSession.state.loaded });
-            } catch {
-              result = { ok: false, code: "network" };
-            }
-            if (pageSession.rowDrag === gesture) pageSession.rowDrag = null;
-            if (result?.ok === true) return;
-            pushNotice(listText.undo(undoTextOf(result)), { kind: "event" });
-            bump();
-          };
-          view.addEventListener?.("pointermove", move);
-          view.addEventListener?.("pointerup", up);
+          if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return;
+          pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
+            pageSession.rowDrag = null;
+            pageSession.rowClickGuard = dragged;
+            const current = pageSession.state;
+            if (!batch || current.loaded !== state.loaded || current.revision !== state.revision || anomalyOf(current) !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return;
+            void commitConfig("setOrder", { ...batch, expectedRevision: state.revision });
+          });
         };
         const onRowPointerDown = (row, event) => {
-          const node = event?.currentTarget ?? null;
-          if (node === null) return;
-          beginRowDrag(event, row, node);
+          const configId = row.config?.configId;
+          const allowed = draggableOf({ ...row, kind: row.kind === "config" && row.record ? "record" : row.kind });
+          startDrag(event, allowed.draggable && state.configs.some((item) => item.configId === configId) ? { kind: "config", configId } : null);
         };
-        const suppressClick = () => pageSession.rowClickGuard === true;
-        const onGroupPointerDown = (event, unit, writing) => {
-          const node = event?.currentTarget ?? null;
-          if (node === null) return;
+        const onGroupPointerDown = (event, unit, writing) => startDrag(event, writing ? null : { kind: "group", name: unit.group });
+        const suppressClick = (event) => {
+          const suppress = pageSession.rowClickGuard && event.type === "click";
           pageSession.rowClickGuard = false;
-          const view = node?.ownerDocument?.defaultView ?? globalThis;
-          const blocked = pageSession.rowDrag !== null || writing === true || pageSession.editorState !== null || pageSession.editorBusy === true || (pageSession.state.groups ?? []).some((item) => item.name === unit.group) === false;
-          if (blocked === true) return;
-          if (anomalyOf({
-            storeCorrupted: pageSession.state.storeCorrupted,
-            loadFailure: pageSession.state.loadFailure,
-            targetUnreachable: pageSession.state.targetUnreachable,
-            notWritable: pageSession.state.notWritable
-          }) !== ANOMALY.NONE) return;
-          const gesture = { kind: "group", group: unit.group, x: event.clientX, y: event.clientY, distance: 0, dragging: false };
-          pageSession.rowDrag = gesture;
-          const clearIndicator = () => {
-            for (const marked of view.document.querySelectorAll(".rd-group--drop-inside, .rd-group--drop-forbidden")) {
-              marked.classList.remove("rd-group--drop-inside", "rd-group--drop-forbidden");
-            }
-          };
-          const move = (moveEvent) => {
-            if (pageSession.rowDrag !== gesture) return;
-            gesture.distance = dragTravelOf({ last: { x: gesture.x, y: gesture.y }, current: { x: moveEvent.clientX, y: moveEvent.clientY }, distance: gesture.distance });
-            gesture.x = moveEvent.clientX;
-            gesture.y = moveEvent.clientY;
-            const entered = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX });
-            if (entered === gesture.dragging) return;
-            gesture.dragging = entered;
-            if (entered === false) return;
-            clearIndicator();
-            const target = dropPlanTarget(view.document, moveEvent, { fromGroup: null, configId: null });
-            const plan2 = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: { kind: "group", name: unit.group }, target });
-            applyIndicator(view.document, planTargetOf(plan2, target), node, "rd-group--drop-forbidden");
-          };
-          const up = async (upEvent) => {
-            view.removeEventListener?.("pointermove", move);
-            view.removeEventListener?.("pointerup", up);
-            if (pageSession.rowDrag !== gesture) return;
-            gesture.dragging = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX });
-            if (gesture.dragging === false) {
-              pageSession.rowDrag = null;
-              return;
-            }
-            const group = gesture.group;
-            pageSession.rowClickGuard = true;
-            const target = dropPlanTarget(view.document, upEvent, { fromGroup: null, configId: null });
-            const plan2 = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: { kind: "group", name: group }, target });
-            clearIndicator();
-            pageSession.rowDrag = null;
-            bump();
-            if (plan2.ok !== true) return;
-            if (plan2.groups.length > 0) {
-              pushNotice(`分组 ${plan2.groups.map((item) => item.name).join("、")} 的空位未能保存：服务端还没有零成员分组 lastOrder 的写盘接口`, { kind: "event" });
-            }
-            if (plan2.orders.length > 0) {
-              let ordered;
-              try {
-                ordered = await runAction("setOrder", { orders: plan2.orders, expectedRevision: pageSession.state.revision ?? void 0 });
-              } catch {
-                ordered = { ok: false, code: "network" };
-              }
-              if (ordered?.ok !== true) {
-                pushNotice(listText.undo(undoTextOf(ordered)), { kind: "event" });
-                bump();
-              }
-            }
-          };
-          view.addEventListener?.("pointermove", move);
-          view.addEventListener?.("pointerup", up);
+          return suppress;
         };
         const resetSplit = (event) => {
           event.preventDefault();

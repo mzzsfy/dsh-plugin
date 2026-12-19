@@ -45,7 +45,9 @@ import { detailLinesOf } from './client-list/detail.js'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
 import { noticeAreasOf } from './client-list/notices.js'
 import { readFailureOf } from './client-list/read-failure.js'
-import { DRAG_THRESHOLD_PX, dragEnteredOf, dragTravelOf, draggableOf, dropPlanOf } from './client-list/drop.js'
+import { draggableOf } from './client-list/drop.js'
+import { beginListDrag } from './client-list/drag.js'
+import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse, storeCorruptedOf } from './model/readout.js'
 import {
   applyReadResult,
@@ -799,11 +801,11 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 /* 拖放指示:插入线 2px accent;禁落区降透明 */
 .rd-row--drop-before { box-shadow: 0 -2px 0 0 var(--rd-accent); }
 .rd-row--drop-after { box-shadow: 0 2px 0 0 var(--rd-accent); }
-.rd-row--drop-forbidden { opacity: 0.55; }
+.rd-row--drop-forbidden, .rd-group--drop-forbidden { opacity: 0.55; }
+.rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden),
+.rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden) * { cursor: not-allowed; }
 .rd-row--dragging { opacity: 0.6; }
-.rd-row--no-drag { cursor: default; }
 .rd-group--drop-inside { outline: 2px dashed var(--rd-accent); outline-offset: -2px; border-radius: var(--dsw-radius-sm); }
-.rd-group--drop-forbidden { opacity: 0.55; }
 /* 分隔条:1px hairline 居中在 8px 命中区里,hover/拖时转 accent 提示可拖 */
 .rd-splitter {
   flex: 0 0 auto;
@@ -877,6 +879,9 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
+.rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
 @media (pointer: coarse), (max-width: 570px) {
   .rd-settings .rd-input, .rd-settings .rd-button, .rd-menu .rd-menu__item { min-height: 36px; font-size: 14px; }
@@ -898,6 +903,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
   padding: 4px 2px;
 }
 .rd-settings-name { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; color: var(--rd-text); }
+.rd-sdk-instance-name { flex: 0 1 9em; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .rd-settings-item:hover { background: var(--rd-bg-hover); }
 .rd-settings-item[aria-current="true"] { background: var(--rd-bg-selected); box-shadow: inset 2px 0 var(--rd-accent); }
 .rd-settings-tag { color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
@@ -3142,6 +3148,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const [version, bump] = useReducer((value) => value + 1, 0)
       const [busy, setBusy] = useState(false)
       const state = pageSession.state
+      useEffect(() => () => pageSession.rowDrag?.cancel(), [])
       const readFramesRef = useRef(null)
       const reportGeneration = useCallback((runSeq, kind, frame) => {
         const id = pageSession.openLogRunId
@@ -3170,6 +3177,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         bump()
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
+        pageSession.rowDrag?.cancel()
         // 会话号与读取序号一起捕获:序号会被新一轮 apply 复位,单看序号挡不住跨会话碰撞
         const generation = pageGeneration
         const token = ++pageSession.readToken
@@ -3506,6 +3514,18 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         editorRootRef.current.render(h(EditorView, {
           state: current,
           busy: pageSession.editorBusy === true,
+          Manager: SettingsSection,
+          onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),
+          onRefreshCatalog: async () => {
+            const generation = pageGeneration
+            const payload = await fetchJson('/editor', undefined, current.boundWorkspace.id)
+            const latest = pageSession.editorState
+            if (generation !== pageGeneration || !latest || latest.boundWorkspace !== current.boundWorkspace) return
+            if (!payload?.ok || payload.settingsCorrupted) throw new Error('无法读取运行环境')
+            // 只换候选目录，不重新打开编辑器或移动草稿的磁盘基线。
+            pageSession.editorState = { ...latest, targets: payload.targets ?? [], sdks: payload.sdks ?? [], sdkProfiles: payload.sdkProfiles ?? [], settingsCorrupted: false }
+            renderEditorOverlayRef.current()
+          },
           onCreate: () => {
             const now = pageSession.editorState
             if (!now || now.readOnly || pageSession.editorBusy) return
@@ -3882,6 +3902,8 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       }
       const runAction = async (action, args = {}) => {
         const before = pageSession.state.loaded
+        const revision = pageSession.state.revision
+        const readToken = pageSession.readToken
         const rejectToken = pageSession.rejectToken
         if (before === null && !['stop', 'abandon', 'clear'].includes(action)) return { ok: false, code: 'workspace/unavailable' }
         const generation = pageGeneration
@@ -3911,7 +3933,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           } else if (action === 'setOrder') {
             result = await fetchJson('/configs/order', {
               method: 'POST',
-              body: JSON.stringify({ orders: args.orders, expectedRevision: pageSession.state.revision ?? undefined })
+              body: JSON.stringify(args)
             }, before.id)
           } else if (action === 'createGroup') {
             result = await fetchJson('/groups', {
@@ -3922,6 +3944,16 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             result = await fetchJson(`/groups?name=${encodeURIComponent(args.name)}${pageSession.state.revision === null ? '' : `&expectedRevision=${pageSession.state.revision}`}`, { method: 'DELETE' }, before.id)
           }
           if (generation !== pageGeneration) return result
+          const reassign = action === 'setMeta' || action === 'setOrder' || action === 'removeGroup'
+          if (reassign && result?.ok === true && sameLoaded(before) && readToken === pageSession.readToken && pageSession.state.revision === revision) {
+            const current = pageSession.state
+            const patch = action === 'setOrder' ? applyOrderBatch(current, args)
+              : action === 'removeGroup' ? { groups: current.groups.filter(group => group.name !== args.name) }
+                : { configs: current.configs.map(item => item.configId === args.configId ? { ...item, ...args.patch } : item) }
+            pageSession.state = { ...current, ...patch, revision: result.revision ?? revision }
+            correctSelection()
+            bump()
+          }
           if (result?.ok !== true) {
             if (WRITE_ACTIONS.has(action) === false) {
               reject({ configId: args.configId, label: args.label }, result ?? { code: 'internal' })
@@ -3955,7 +3987,6 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           }
           const rowAction = action === 'start' || action === 'restart' || action === 'stop' || action === 'abandon' || action === 'clear'
           const reread = action === 'createGroup' || action === 'setGroup'
-          const reassign = action === 'setMeta' || action === 'setOrder' || action === 'removeGroup'
           if (rowAction) {
             if (before !== null) await settleRows(before, { reread: result?.ok === true || reread, rejectToken })
             else if (pageSession.state.loaded === null) {
@@ -3976,7 +4007,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           }
           return result
         } catch (error) {
-          if (generation === pageGeneration) {
+          if (generation === pageGeneration && !WRITE_ACTIONS.has(action)) {
             reject({ configId: args.configId, label: args.label }, { code: 'network', reason: String(error?.message ?? error) })
             bump()
           }
@@ -3988,8 +4019,12 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       // 写盘类操作:失败时该次操作回滚显示并给「本次操作已撤销」
       const WRITE_ACTIONS = new Set(['setMeta', 'setGroup', 'setOrder', 'createGroup', 'removeGroup'])
       const commitConfig = async (action, args) => {
+        const generation = pageGeneration
+        const before = pageSession.state.loaded
+        const readToken = pageSession.readToken
         const result = await runAction(action, args)
-        if (result?.ok !== true && WRITE_ACTIONS.has(action) === true) {
+        if (result?.ok !== true && WRITE_ACTIONS.has(action) && generation === pageGeneration
+          && before !== null && sameLoaded(before) && readToken === pageSession.readToken) {
           pushNotice(listText.undo(undoTextOf(result)))
           bump()
         }
@@ -4683,307 +4718,29 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       }
 
       // ---------- 列表行拖动排序 ----------
-      // 手势形态照分隔条:pointerdown 记起点,move/up 挂在元素所在文档的 window 上;
-      // 阈值、可拖行清单、落点四规则与禁止落点全走 drop.js 的纯函数,这里只做 DOM 判定与提交。
-      // 落点指示的 DOM 标记封闭清单:序列落点是行上/行下的横线,进组是分组头的虚线框,禁止落点只有弱化态
-      const DROP_MARK_CLASSES = ['rd-row--drop-before', 'rd-row--drop-after', 'rd-group--drop-inside', 'rd-group--drop-forbidden', 'rd-row--drop-forbidden']
-      const cssAttrValue = (value) => String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
-      const clearDropMarkers = (view) => {
-        for (const marked of view.querySelectorAll('.rd-row--drop-before, .rd-row--drop-after, .rd-group--drop-inside, .rd-group--drop-forbidden, .rd-row--drop-forbidden')) {
-          marked.classList.remove(...DROP_MARK_CLASSES)
-        }
-      }
-      // plan → 指示位置:进组(plan.configs 带被拖配置的 group 变更)画在目标分组头上;
-      // 同组重排与序列落点画在落点相邻那一行的上/下边;取不到稳定指示位置按禁止态显示
-      const planTargetOf = (plan, target) => {
-        if (plan?.ok !== true) return { kind: 'forbidden' }
-        const movedTo = plan.configs[0]?.configId ?? null
-        if (typeof movedTo === 'string' && movedTo !== '') return { kind: 'inside', group: movedTo }
-        if (target?.zone === 'series' && target?.boundary === undefined) {
-          if (target.before !== undefined && target.before !== null && typeof target.before.configId === 'string') {
-            return { kind: 'before', configId: target.before.configId }
-          }
-          if (target.after !== undefined && target.after !== null && typeof target.after.configId === 'string') {
-            return { kind: 'after', configId: target.after.configId }
-          }
-        }
-        return { kind: 'forbidden' }
-      }
-      const applyIndicator = (view, indicator, draggedNode = null, forbiddenClass = 'rd-row--drop-forbidden') => {
-        clearDropMarkers(view)
-        if (indicator?.kind === 'inside') {
-          view.querySelector(`.rd-group[data-group-name="${cssAttrValue(indicator.group)}"]`)?.classList.add('rd-group--drop-inside')
-          return
-        }
-        if (indicator?.kind === 'before' || indicator?.kind === 'after') {
-          view.querySelector(`.rd-row[data-config-id="${cssAttrValue(indicator.configId)}"]`)?.classList.add(`rd-row--drop-${indicator.kind}`)
-          return
-        }
-        draggedNode?.classList.add(forbiddenClass)
-      }
-      // 松手那一刻的真实布局:上面的行决定 before,下面的行决定 after,行内比上半区/下半区;
-      // 分组头上/下半区同理;第一行之上是最前,列表底缘以内、末行之下是最后;
-      // 其余(列表之外、其他工作区分组头及其下方)按指针实际所在元素判禁止
-      const layoutHitOf = (view, clientY, event = null) => {
-        const container = event?.target?.closest?.('.rd-group--other') ?? null
-        if (container !== null) return { zone: 'forbidden' }
-        for (const node of view.querySelectorAll('.rd-row[data-config-id]')) {
-          const rect = node.getBoundingClientRect()
-          if (clientY < rect.top) return { anchor: { boundary: 'start' } }
-          if (clientY <= rect.bottom) {
-            if (node.classList.contains('rd-row--dragging')) continue
-            return clientY < (rect.top + rect.bottom) / 2
-              ? { anchor: { before: { kind: 'config', configId: node.dataset.configId } } }
-              : { anchor: { after: { kind: 'config', configId: node.dataset.configId } } }
-          }
-        }
-        for (const head of view.querySelectorAll('.rd-group[data-group-name]')) {
-          const rect = head.getBoundingClientRect()
-          if (clientY <= rect.bottom) return clientY < (rect.top + rect.bottom) / 2
-            ? { anchor: { before: { kind: 'group', name: head.dataset.groupName } } }
-            : { anchor: { after: { kind: 'group', name: head.dataset.groupName } } }
-        }
-        const listRect = view.querySelector('.rd-list')?.getBoundingClientRect?.()
-        if (listRect != null && clientY <= listRect.bottom) return { anchor: { boundary: 'end' } }
-        return { zone: 'forbidden' }
-      }
-      // 纯层的序列 target 以被拖单元自身为参照;视图的 anchor 以落点相邻单元为参照,这里换算:
-      // 锚在组内成员行上/下 → 组内位置(去掉自己之后的下标);锚在该组分组头上/下 → 进组首/末位
-      const resolveAnchor = (view, snapshot, anchor) => {
-        const configs = pageSession.state.configs ?? []
-        const memberRow = anchor.before?.kind === 'config' || anchor.after?.kind === 'config'
-          ? configs.find((item) => item.configId === (anchor.before?.configId ?? anchor.after?.configId)) ?? null
-          : null
-        if (memberRow !== null && typeof memberRow.group === 'string' && memberRow.group !== '') {
-          const members = configs.filter((item) => item.group === memberRow.group)
-          const others = members.filter((item) => item.configId !== snapshot.configId)
-          const at = others.findIndex((item) => item.configId === memberRow.configId)
-          if (at >= 0) {
-            return { kind: 'group', group: memberRow.group, position: anchor.before?.configId === memberRow.configId ? at : at + 1 }
-          }
-          // 组内锚行是自己原来那格(成员已被自己占):按自己的组内序取
-          const selfAt = members.findIndex((item) => item.configId === snapshot.configId)
-          if (selfAt >= 0) {
-            return { kind: 'group', group: memberRow.group, position: anchor.before?.configId === memberRow.configId ? selfAt : selfAt + 1 }
-          }
-        }
-        const headName = anchor.before?.kind === 'group' || anchor.after?.kind === 'group'
-          ? (anchor.before?.name ?? anchor.after?.name) ?? null
-          : null
-        if (typeof headName === 'string' && headName !== '') {
-          const head = view.querySelector(`.rd-group[data-group-name="${cssAttrValue(headName)}"]`)
-          const rect = head?.getBoundingClientRect?.()
-          if (rect != null) {
-            return anchor.before?.kind === 'group'
-              ? { kind: 'group', group: headName, position: 0 }
-              : { kind: 'group', group: headName, position: configs.filter((item) => item.group === headName).length }
-          }
-        }
-        return { kind: 'series', anchor }
-      }
-      // 一个手势此刻的落点:禁止区、序列位置或进组位置,供指示线与松手提交共用
-      const dropTargetAt = (view, event, snapshot) => {
-        const hit = layoutHitOf(view, event.clientY, event)
-        if (hit.zone === 'forbidden') return { kind: 'forbidden' }
-        return resolveAnchor(view, snapshot, hit.anchor)
-      }
-      const rowIndicatorAt = (view, event, gesture) => {
-        const target = dropPlanTarget(view, event, gesture.snapshot)
-        const plan = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: gesture.snapshot.dragId, target })
-        return planTargetOf(plan, target)
-      }
-      const rowTargetAt = (view, event, gesture) => dropPlanTarget(view, event, gesture.snapshot)
-      const dropPlanTarget = (view, event, snapshot) => {
-        const resolved = dropTargetAt(view, event, snapshot)
-        if (resolved.kind === 'forbidden') return { zone: 'forbidden' }
-        if (resolved.kind === 'group') return { zone: 'group', group: resolved.group, position: resolved.position }
-        return { zone: 'series', ...resolved.anchor }
-      }
-      // 提交:有 group 变化先 PATCH /configs/group(用当前 revision),再用它返回的 revision POST /configs/order;
-      // lastOrder 补丁目前没有落盘接口,先发能落的部分并提示主代理补接口
-      const commitDropPlan = async ({ snapshot, plan, before }) => {
-        const groupPatches = plan.configs ?? []
-        const pendingGroups = (plan.groups ?? []).filter((patch) => (pageSession.state.groups ?? []).some((item) => item.name === patch.name))
-        if (pendingGroups.length > 0) {
-          pushNotice(`分组 ${pendingGroups.map((item) => item.name).join('、')} 的空位未能保存：服务端还没有零成员分组 lastOrder 的写盘接口`, { kind: 'event' })
-        }
-        let result = { ok: true }
-        let revision = pageSession.state.revision ?? undefined
-        if (groupPatches.length > 0) {
-          const movedGroup = groupPatches[0]
-          result = await runAction('setGroup', { configId: movedGroup.configId, label: snapshot.label, group: movedGroup.group ?? null })
-          if (result?.ok !== true) return result
-          revision = result.revision ?? revision
-        }
-        if (plan.orders.length > 0) {
-          result = await runAction('setOrder', { configId: snapshot.configId, label: snapshot.label, orders: plan.orders, expectedRevision: revision })
-          if (result?.ok !== true) {
-            // 分组已落盘，不能用旧基准和已回滚的投影覆盖新磁盘实际值。
-            if (groupPatches.length > 0) await reloadRef.current(before)
-            return result
-          }
-        }
-        return result
-      }
-      // 快照:写盘素材;kind 判定走可拖行清单(临时显示行、孤儿行、其他工作区行不可拖)
-      const rowDragSnapshot = (row) => {
-        const config = row.config ?? null
-        const record = row.record ?? null
-        const verdict = draggableOf({ kind: row.kind === 'other' ? 'other' : record !== null ? 'record' : 'config', record, temp: row.temp === true, orphan: row.kind === 'orphan', other: row.kind === 'other' })
-        if (verdict.draggable !== true) return null
-        const configId = config?.configId ?? null
-        if (typeof configId !== 'string' || configId === '') return null
-        const known = (pageSession.state.configs ?? []).some((item) => item.configId === configId)
-        if (known === false) return null
-        if (record !== null && (pageSession.state.runs ?? []).some((item) => item.runId === record.runId) === false) return null
-        return {
-          dragId: { kind: 'config', configId },
-          configId,
-          label: row.label,
-          fromGroup: typeof config.group === 'string' ? config.group : null,
-        }
-      }
-      const beginRowDrag = (event, row, node) => {
-        // 新的一次按下:上一次拖动补发的 click 已被消耗或不会再来,守卫复位
+      const startDrag = (event, dragId) => {
+        if (pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
         pageSession.rowClickGuard = false
-        if (pageSession.rowDrag !== null || pageSession.editorState !== null || pageSession.editorBusy === true) return
-        const snapshot = rowDragSnapshot(row)
-        if (snapshot === null) {
-          node.classList.add('rd-row--no-drag')
-          return
-        }
-        const view = node?.ownerDocument?.defaultView ?? globalThis
-        const gesture = { snapshot, x: event.clientX, y: event.clientY, distance: 0, dragging: false, node }
-        pageSession.rowDrag = gesture
-        const clearIndicator = () => {
-          clearDropMarkers(view.document)
-          gesture.node.classList.remove('rd-row--dragging')
-        }
-        const move = (moveEvent) => {
-          if (pageSession.rowDrag !== gesture) return
-          gesture.distance = dragTravelOf({ last: { x: gesture.x, y: gesture.y }, current: { x: moveEvent.clientX, y: moveEvent.clientY }, distance: gesture.distance })
-          gesture.x = moveEvent.clientX
-          gesture.y = moveEvent.clientY
-          const entered = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX })
-          if (entered === gesture.dragging) return
-          gesture.dragging = entered
-          if (entered === false) return
-          gesture.node.classList.add('rd-row--dragging')
-          applyIndicator(view.document, rowIndicatorAt(view.document, moveEvent, gesture), gesture.node)
-        }
-        const up = async (upEvent) => {
-          view.removeEventListener?.('pointermove', move)
-          view.removeEventListener?.('pointerup', up)
-          if (pageSession.rowDrag !== gesture) return
-          gesture.dragging = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX })
-          if (gesture.dragging === false) {
-            pageSession.rowClickGuard = gesture.distance > 0
-            pageSession.rowDrag = null
-            return
-          }
-          const { snapshot } = gesture
-          // 跨过阈值的手势消费掉紧随的 click,不让它变成选中
-          pageSession.rowClickGuard = true
-          const target = rowTargetAt(view.document, upEvent, gesture)
-          const plan = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: snapshot.dragId, target })
-          // 先算落点再清指示:落点判定跳过被拖行靠的是 rd-row--dragging 标记
-          clearIndicator()
-          bump()
-          if (plan.ok !== true) return
-          let result
-          try {
-            result = await commitDropPlan({ snapshot, plan, before: pageSession.state.loaded })
-          } catch {
-            result = { ok: false, code: 'network' }
-          }
-          if (pageSession.rowDrag === gesture) pageSession.rowDrag = null
-          if (result?.ok === true) return
-          pushNotice(listText.undo(undoTextOf(result)), { kind: 'event' })
-          bump()
-        }
-        view.addEventListener?.('pointermove', move)
-        view.addEventListener?.('pointerup', up)
-      }
-      // 行的按下:可拖行进入手势;其余行不进入,点击照常选中
-      const onRowPointerDown = (row, event) => {
-        const node = event?.currentTarget ?? null
-        if (node === null) return
-        beginRowDrag(event, row, node)
-      }
-      // 松手后浏览器补发的 click:跨过阈值的那次手势由这里消费掉,不当成选中
-      const suppressClick = () => (pageSession.rowClickGuard === true)
-      // 分组头按下:整组拖动,只写成员 order;跨过阈值的手势不再触发展开/收起
-      const onGroupPointerDown = (event, unit, writing) => {
-        const node = event?.currentTarget ?? null
-        if (node === null) return
-        pageSession.rowClickGuard = false
-        const view = node?.ownerDocument?.defaultView ?? globalThis
-        const blocked = pageSession.rowDrag !== null || writing === true || pageSession.editorState !== null
-          || pageSession.editorBusy === true || (pageSession.state.groups ?? []).some((item) => item.name === unit.group) === false
-        if (blocked === true) return
-        if (anomalyOf({
-          storeCorrupted: pageSession.state.storeCorrupted,
-          loadFailure: pageSession.state.loadFailure,
-          targetUnreachable: pageSession.state.targetUnreachable,
-          notWritable: pageSession.state.notWritable,
-        }) !== ANOMALY.NONE) return
-        const gesture = { kind: 'group', group: unit.group, x: event.clientX, y: event.clientY, distance: 0, dragging: false }
-        pageSession.rowDrag = gesture
-        const clearIndicator = () => {
-          for (const marked of view.document.querySelectorAll('.rd-group--drop-inside, .rd-group--drop-forbidden')) {
-            marked.classList.remove('rd-group--drop-inside', 'rd-group--drop-forbidden')
-          }
-        }
-        const move = (moveEvent) => {
-          if (pageSession.rowDrag !== gesture) return
-          gesture.distance = dragTravelOf({ last: { x: gesture.x, y: gesture.y }, current: { x: moveEvent.clientX, y: moveEvent.clientY }, distance: gesture.distance })
-          gesture.x = moveEvent.clientX
-          gesture.y = moveEvent.clientY
-          const entered = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX })
-          if (entered === gesture.dragging) return
-          gesture.dragging = entered
-          if (entered === false) return
-          clearIndicator()
-          const target = dropPlanTarget(view.document, moveEvent, { fromGroup: null, configId: null })
-          const plan = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: { kind: 'group', name: unit.group }, target })
-          applyIndicator(view.document, planTargetOf(plan, target), node, 'rd-group--drop-forbidden')
-        }
-        const up = async (upEvent) => {
-          view.removeEventListener?.('pointermove', move)
-          view.removeEventListener?.('pointerup', up)
-          if (pageSession.rowDrag !== gesture) return
-          gesture.dragging = dragEnteredOf({ distance: gesture.distance, dragging: gesture.dragging, threshold: DRAG_THRESHOLD_PX })
-          if (gesture.dragging === false) {
-            pageSession.rowDrag = null
-            return
-          }
-          const group = gesture.group
-          // 跨过阈值的手势消费掉紧随的 click,分组头不再触发展开/收起
-          pageSession.rowClickGuard = true
-          const target = dropPlanTarget(view.document, upEvent, { fromGroup: null, configId: null })
-          const plan = dropPlanOf({ configs: pageSession.state.configs ?? [], groups: pageSession.state.groups ?? [], dragId: { kind: 'group', name: group }, target })
-          clearIndicator()
+        if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return
+        pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
           pageSession.rowDrag = null
-          bump()
-          if (plan.ok !== true) return
-          if (plan.groups.length > 0) {
-            pushNotice(`分组 ${plan.groups.map((item) => item.name).join('、')} 的空位未能保存：服务端还没有零成员分组 lastOrder 的写盘接口`, { kind: 'event' })
-          }
-          if (plan.orders.length > 0) {
-            let ordered
-            try {
-              ordered = await runAction('setOrder', { orders: plan.orders, expectedRevision: pageSession.state.revision ?? undefined })
-            } catch {
-              ordered = { ok: false, code: 'network' }
-            }
-            if (ordered?.ok !== true) {
-              pushNotice(listText.undo(undoTextOf(ordered)), { kind: 'event' })
-              bump()
-            }
-          }
-        }
-        view.addEventListener?.('pointermove', move)
-        view.addEventListener?.('pointerup', up)
+          pageSession.rowClickGuard = dragged
+          const current = pageSession.state
+          if (!batch || current.loaded !== state.loaded || current.revision !== state.revision
+            || anomalyOf(current) !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return
+          void commitConfig('setOrder', { ...batch, expectedRevision: state.revision })
+        })
+      }
+      const onRowPointerDown = (row, event) => {
+        const configId = row.config?.configId
+        const allowed = draggableOf({ ...row, kind: row.kind === 'config' && row.record ? 'record' : row.kind })
+        startDrag(event, allowed.draggable && state.configs.some(item => item.configId === configId) ? { kind: 'config', configId } : null)
+      }
+      const onGroupPointerDown = (event, unit, writing) => startDrag(event, writing ? null : { kind: 'group', name: unit.group })
+      const suppressClick = event => {
+        const suppress = pageSession.rowClickGuard && event.type === 'click'
+        pageSession.rowClickGuard = false
+        return suppress
       }
       // ---------- 渲染 ----------
       // 分隔条拖动:pointerdown 定起点,后续 move/up 挂在元素所在文档的 window 上。

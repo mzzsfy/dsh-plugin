@@ -136,6 +136,11 @@ const CSS = `
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-editor__manager { position: absolute; inset: 0; z-index: 4; overflow: auto; overscroll-behavior: contain; background: var(--rd-bg-panel); }
+.rd-editor__manager .rd-editor__detail-head { gap: 16px; }
+.rd-editor__manager .rd-settings { max-width: 100%; padding: 16px 20px; }
+.rd-editor__manager .rd-settings-management { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+.rd-editor__manager .rd-settings-management > section { min-width: 0; }
 .rd-editor :is(.rd-editor__head,.rd-editor__detail-head) .rd-icon-button { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); cursor: pointer; background: transparent; color: var(--rd-text-2); font: inherit; line-height: 1; flex: none; }
 .rd-editor .rd-icon-button:enabled:is(:hover,[aria-expanded=true]) { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-editor .rd-icon-button:disabled { opacity: .4; cursor: not-allowed; }
@@ -407,10 +412,11 @@ export function targetSuggestionsOf(state) {
   return targets
     .filter((target) => typeof target?.targetId === 'string' && target.targetId !== '')
     .map((target) => {
-      const kind = { local: '本机', 'wsl-bare': 'WSL', wslc: 'WSLC', 'docker-local': 'Docker', 'docker-remote': '远程 Docker' }[target.type] ?? '其他环境'
+      const kind = { local: '本机', 'wsl-bare': 'WSL', ssh: 'SSH 主机', wslc: 'WSLC', 'docker-local': 'Docker', 'docker-remote': '远程 Docker' }[target.type] ?? '其他环境'
       const sdk = state.sdks?.find(item => item.sdkId === target.sdkId)
-      const name = target.name && target.name !== target.targetId ? target.name : ''
-      const parts = [name, kind, target.distro, target.sshHost, target.image, sdk?.name].filter(Boolean)
+      const generated = `${target.type}-${target.targetId.slice(0, 6)}`
+      const name = target.name !== target.targetId && target.name !== generated ? target.name : ''
+      const parts = [name, kind, target.distro, target.endpoint ?? target.sshHost, target.image, target.sshHost && target.cwd, sdk?.name].filter(Boolean)
       return {
         value: target.targetId,
         label: [...new Set(parts)].join(' · '),

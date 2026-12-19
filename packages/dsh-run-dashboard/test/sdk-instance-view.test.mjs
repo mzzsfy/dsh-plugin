@@ -1,9 +1,8 @@
 // SDK 实例视图：配置 sdkId 的选择、草稿、保存、重开、清空与指纹。
 // 契约：
 //   - sdks[] 提供 { sdkId, name, type }，type 对应 sdkProfiles[].id
-//   - 下拉选 SDK 实例，自动派生 sdkProfileId，不再要求用户重复选类型
-//   - 同类型版本切换保留 sdkValues；跨类型或通用实例从空值开始
-//   - 通用实例没有模板，允许手填命令；解除实例时模板显式清空
+//   - 先选运行类型，过滤可绑定的工具；更换运行环境不改模板字段
+//   - 跨类型清空前确认；管理目标和工具时保留草稿
 //   - 坏实例引用显式保留可修复；仅切目标不得影响 SDK
 //   - 保存/重开/清空往返；语义指纹计入 sdkId
 
@@ -113,14 +112,14 @@ async function unmount() {
   current.container.remove()
 }
 
-async function mount() {
+async function mount(extra = {}) {
   const { dom, React, ReactDOMClient } = domRig()
   if (root !== null) await unmount()
   const container = dom.document.createElement('div')
   dom.document.body.appendChild(container)
   const instance = ReactDOMClient.createRoot(container)
   root = { instance, container }
-  const EditorView = createEditorView(React.createElement, { useState: React.useState, useEffect: React.useEffect })
+  const EditorView = createEditorView(React.createElement, { useState: React.useState, useEffect: React.useEffect, useRef: React.useRef })
   const calls = []
   const render = async (state) => {
     await React.act(async () => {
@@ -136,6 +135,7 @@ async function mount() {
         onCancel: () => {},
         onDuplicate: () => {},
         onClose: () => {},
+        ...extra,
       }))
     })
     await settleOnce(React, 8)
@@ -261,18 +261,76 @@ test('渲染：一个下拉选 SDK 实例；实例标签带名称与环境/binDi
     assert.ok(select !== null, 'SDK 实例下拉存在')
     assert.equal(select.tagName.toLowerCase(), 'select')
     assert.equal(select.value, 'node-24')
-    assert.equal(view.field('sdkProfileId'), null, '有实例时不再要求选类型')
+    assert.equal(view.field('sdkProfileId').value, 'node', '有实例时显示已选配置类型')
     const options = [...select.querySelectorAll('option')].map((node) => [node.getAttribute('value'), (node.textContent ?? '').trim(), node.disabled])
-    assert.deepEqual(options.slice(0, 4).map(([value]) => value), ['node-24', 'node-22', 'go-123', 'my-cli'])
-    assert.deepEqual(options.slice(4).map(([value]) => value), ['__system:t-local', '__system:t-wsl', '__system:t-docker'])
-    assert.match(options[0][1], /Node 24/)
-    assert.match(options[0][1], /本机/)
+    assert.deepEqual(options.map(([value]) => value), ['', 'node-24', 'node-22', '__system:t-local', '__system:t-wsl', '__system:t-docker'])
+    assert.match(options[1][1], /Node 24.*Node\.js.*本机/)
+    await view.drive(select, '')
+    await view.render(state)
+    assert.equal(view.field('sdkId').value, '')
+    assert.equal(state.drafts.get('cfg-a').targetId, null)
+    await view.drive(view.field('sdkProfileId'), 'go')
+    assert.equal(state.drafts.get('cfg-a').sdkProfileId, 'node')
+    await view.React.act(async () => view.container.querySelector('[data-role="type-cancel"]').click())
+    assert.deepEqual(state.drafts.get('cfg-a').sdkValues, BASE_CONFIG.sdkValues)
+    assert.equal(state.drafts.get('cfg-a').sdkId, null)
   } finally {
     await view.dispose()
   }
 })
 
-test('渲染：选 SDK 实例自动派生 sdkProfileId；同类型版本切换保留 sdkValues', async () => {
+test('渲染：就地管理返回只更新候选；不丢草稿、不改绑定，同机项目目录可区分', async t => {
+  const state = makeState()
+  const before = structuredClone(state.drafts.get('cfg-a'))
+  const added = { targetId: 'ssh-shop', type: 'ssh', name: '开发机', sshHost: 'build', cwd: '/srv/shop' }
+  let loads = 0
+  const view = await mount({
+    Manager: ({ initialType }) => view.React.createElement('span', { 'data-role': 'manager-type' }, initialType),
+    onRefreshCatalog: async () => { state.targets = [...state.targets, added]; loads++ },
+  })
+  t.after(view.dispose)
+  await view.render(state)
+  const open = () => view.container.querySelector('[data-role="manage-environments"]')
+  await view.React.act(async () => open().click())
+  assert.equal(view.container.querySelector('[data-role="manager-type"]').textContent, 'node')
+  assert.equal(view.container.querySelector('.rd-editor__right').hasAttribute('inert'), true)
+  await view.React.act(async () => view.container.querySelector('[data-role="return-to-draft"]').click())
+  await view.render(state)
+  assert.equal(loads, 1)
+  assert.equal(view.dom.document.activeElement, open())
+  assert.deepEqual(state.drafts.get('cfg-a'), before)
+  assert.deepEqual(view.calls, [])
+  const option = [...view.field('sdkId').options].find(item => item.value === '__system:ssh-shop')
+  assert.match(option.textContent, /\/srv\/shop/)
+  await view.drive(view.field('sdkId'), option.value)
+  await view.render(state)
+  assert.equal(view.field('entry').value, 'main.js')
+  assert.match(view.container.querySelector('[data-role="remote-source"]').textContent, /主机.*\/srv\/shop.*不会自动上传/)
+})
+
+test('渲染：环境页加载中不可返回，加载完成后焦点在对话框内', async t => {
+  let busy
+  const view = await mount({
+    Manager: ({ onBusy }) => { busy = onBusy; return null },
+    onRefreshCatalog: async () => {},
+  })
+  t.after(view.dispose)
+  await view.render(makeState())
+  await view.React.act(async () => view.container.querySelector('[data-role="manage-environments"]').click())
+  const back = view.container.querySelector('[data-role="return-to-draft"]')
+  await view.React.act(async () => busy(true))
+  await view.React.act(async () => back.click())
+  assert.ok(back.isConnected)
+  const body = view.dom.document.body
+  body.tabIndex = -1
+  body.focus()
+  body.removeAttribute('tabindex')
+  assert.equal(view.dom.document.activeElement, body)
+  await view.React.act(async () => busy(false))
+  assert.equal(view.dom.document.activeElement, back)
+})
+
+test('渲染：同类型版本切换保留 sdkValues', async () => {
   const view = await mount()
   try {
     const state = makeState()
@@ -283,8 +341,10 @@ test('渲染：选 SDK 实例自动派生 sdkProfileId；同类型版本切换�
     assert.equal(draft.sdkId, 'node-22')
     assert.equal(draft.sdkProfileId, 'node')
     assert.deepEqual(draft.sdkValues, before, '同类型版本切换保留 sdkValues')
-    assert.equal(view.field('sdkProfileId'), null)
-    // 通用实例没有模板：模板清空，命令/参数可手填
+    assert.equal(view.field('sdkProfileId').value, 'node')
+    await view.drive(view.field('sdkProfileId'), '')
+    await view.React.act(async () => view.container.querySelector('[data-role="type-confirm"]').click())
+    await view.render(state)
     await view.drive(view.field('sdkId'), 'my-cli')
     const generic = state.drafts.get('cfg-a')
     assert.equal(generic.sdkId, 'my-cli')
@@ -298,7 +358,7 @@ test('渲染：选 SDK 实例自动派生 sdkProfileId；同类型版本切换�
   }
 })
 
-test('渲染：从其他配置实例切换跨类型，模板自动派生且值表清空', async () => {
+test('渲染：跨类型先确认再清空专属字段，不能从实例列表误选其他语言', async () => {
   const view = await mount()
   try {
     const state = makeState()
@@ -309,6 +369,11 @@ test('渲染：从其他配置实例切换跨类型，模板自动派生且值�
     stateTemplateOnly.sdks = []
     await view.render(stateTemplateOnly)
     assert.ok(view.field('sdkProfileId') !== null, '无实例目录时保留纯模板选项')
+    await view.render(state)
+    assert.ok(!view.field('sdkId').querySelector('[value="go-123"]'))
+    await view.drive(view.field('sdkProfileId'), 'go')
+    assert.equal(state.drafts.get('cfg-a').sdkProfileId, 'node')
+    await view.React.act(async () => view.container.querySelector('[data-role="type-confirm"]').click())
     await view.render(state)
     await view.drive(view.field('sdkId'), 'go-123')
     const draft = state.drafts.get('cfg-a')
@@ -353,8 +418,8 @@ test('渲染：有 SDK 实例时首次选择系统命令会解除实例并写入
     await view.drive(view.field('sdkId'), '__system:t-wsl')
     const after = state.drafts.get('cfg-a')
     assert.equal(after.sdkId, null)
-    assert.equal('sdkProfileId' in after, false)
-    assert.equal('sdkValues' in after, false)
+    assert.equal(after.sdkProfileId, before.sdkProfileId)
+    assert.deepEqual(after.sdkValues, before.sdkValues)
     assert.equal(after.targetId, 't-wsl')
   } finally {
     await view.dispose()

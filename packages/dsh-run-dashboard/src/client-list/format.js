@@ -77,6 +77,7 @@ export const listText = Object.freeze({
 
 // 写盘类操作的失败原因 → 回滚提示里那一句(r24 L50)
 const UNDO_REASON_TEXT = Object.freeze({
+  network: '网络连接失败，请重新加载工作区确认结果',
   'config/externally-modified': '配置文件已被外部修改，请重新加载工作区',
   'config/corrupted': '配置文件损坏',
   'config/conflict': '配置文件已被外部修改，请重新加载工作区',
@@ -85,12 +86,11 @@ const UNDO_REASON_TEXT = Object.freeze({
 
 export function undoTextOf(result) {
   const code = typeof result?.code === 'string' ? result.code : null
-  const known = code === null ? null : UNDO_REASON_TEXT[code] ?? null
-  if (known !== null) return known
-  // 补充文件的 taskLabel 与任务文件对不上:服务端把它报成字段级 invalid
-  if (code === 'config/invalid' && result?.parameter === 'taskLabel') {
+  if ((code === 'config/invalid' && result?.parameter === 'taskLabel') || result?.reason === 'taskLabel-mismatch') {
     return '补充文件里的 taskLabel 与任务文件对不上，请重新加载工作区后重试'
   }
+  const known = code === null ? null : UNDO_REASON_TEXT[code] ?? null
+  if (known !== null) return known
   const reason = typeof result?.reason === 'string' && result.reason !== '' ? result.reason : null
   return reason ?? '配置文件写入失败'
 }

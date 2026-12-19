@@ -4,6 +4,7 @@
 // 组件只负责按它们渲染。归属判据统一是「记录里的 workspace 等于已加载工作区的当前工作区路径」。
 
 import { idleRowOf, otherWorkspaceCounts } from './format.js'
+import { dockerServerFailureText } from '../client-docker-servers.js'
 import { ANOMALY, blocksRow, configRowVisibility, otherWorkspaceRowVisibility } from './visibility.js'
 
 export function createListState() {
@@ -136,6 +137,11 @@ const recordConfigOf = (record) => (typeof record?.configId === 'string' ? recor
 export function rejectOf({ configId, label, result }) {
   const code = typeof result?.code === 'string' ? result.code : 'internal'
   const reason = typeof result?.reason === 'string' && result.reason !== '' ? result.reason : null
+  if (reason === 'invalid-remote-directory') return { configId, label, code, reason, text: '请填写远端绝对目录或项目内相对目录，不能使用本机盘符' }
+  if (reason === 'project-unavailable') return { configId, label, code, reason, text: result.detail || '项目交付失败，请检查本地文件清单和远程环境。' }
+  if (code === 'target/unavailable' && reason === 'placeholder' && typeof result.detail === 'string') {
+    return { configId, label, code, reason, text: dockerServerFailureText({ reason: result.detail }) }
+  }
   return { configId, label, code, reason, text: reason === null ? code : `${code}：${reason}` }
 }
 

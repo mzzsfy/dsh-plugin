@@ -48,15 +48,16 @@ export function logMemoryFailureText(reply) {
 }
 
 // 新建目标只展示当前支持的访问方式;旧类型仍保留在字段表里用于已有目标回显。
-export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', DOCKER_TARGET_TYPE])
+export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', DOCKER_TARGET_TYPE])
 export const LEGACY_TARGET_TYPES = Object.freeze(['docker-local', 'docker-remote'])
 const ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES])
 
 export const TARGET_FIELDS = Object.freeze({
   local: [],
+  ssh: ['serverId', 'cwd'],
   'wsl-bare': ['distro', 'cwd'],
   wslc: ['image', 'cwd'],
-  docker: ['serverId', 'name', 'image', 'cwd'],
+  docker: ['serverId', 'image', 'cwd'],
   'docker-local': ['image', 'cwd'],
   'docker-remote': ['sshHost', 'image', 'cwd'],
 })
@@ -73,6 +74,7 @@ export const TARGET_FIELD_LABELS = Object.freeze({
 // 建目标时就地校验,避免落一条缺参数的占位目标(target.save 不拒缺参,启动时按 placeholder 拒)
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
+  ssh: ['serverId', 'cwd'],
   'wsl-bare': ['distro', 'cwd'],
   wslc: ['image', 'cwd'],
   docker: ['serverId', 'image', 'cwd'],
@@ -89,6 +91,7 @@ const isContainerType = (type) => CONTAINER_TYPES.includes(type)
 // 类型与字段的提示:placeholder 只给示例,不代替用户选择;字段为空时给占位文案
 const TARGET_TYPE_LABELS = Object.freeze({
   local: '本机',
+  ssh: 'SSH 主机',
   'wsl-bare': 'WSL 直连',
   wslc: '运行容器 · WSLC',
   docker: '运行容器',
@@ -107,6 +110,97 @@ const FIELD_PLACEHOLDERS = Object.freeze({
 
 // SDK 默认环境显示名:targetId 为空即绑定本机
 const LOCAL_ENV_LABEL = '本机'
+const GENERIC_SDK_TYPE = 'generic'
+const GENERIC_SDK_TYPE_LABEL = '通用 SDK'
+const MISSING_ENV_LABEL = '环境已删除'
+
+// 目标类型的区分参数:SDK 表单本身不编辑容器参数,环境选项必须带发行版/SSH 主机/镜像/容器引擎别名
+const TARGET_DETAIL_FIELDS = Object.freeze({
+  'wsl-bare': ['distro'],
+  ssh: ['sshHost', 'cwd'],
+  wslc: ['image'],
+  docker: ['serverId', 'image'],
+  'docker-local': ['image'],
+  'docker-remote': ['sshHost', 'image'],
+})
+// 容器引擎候选没有别名时给启动器代号,不把服务 ID 裸抛给用户
+const TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: 'WSLC' })
+
+const trimmedText = (value) => (typeof value === 'string' ? value.trim() : '')
+// 类型目录里的友好名称:generic 无目录项时用固定文案;目录没有该条时回退到类型标识,不把未知类型写成无区分度的占位
+export function sdkTypeLabelOf(id, profiles = []) {
+  const type = trimmedText(id)
+  if (type === '' || type === GENERIC_SDK_TYPE) return GENERIC_SDK_TYPE_LABEL
+  const found = (Array.isArray(profiles) ? profiles : []).find((item) => typeof item?.id === 'string' && item.id === type)
+  return trimmedText(found?.name) || type
+}
+
+// 目标环境的可读字段:类型友好名 + 承载参数摘要(发行版/SSH 主机/镜像/容器引擎别名)
+function targetFactsOf(target, dockerServers = []) {
+  const servers = Array.isArray(dockerServers) ? dockerServers : []
+  const type = trimmedText(target?.type)
+  const server = target?.serverId
+    ? servers.find((item) => typeof item?.serverId === 'string' && item.serverId === target.serverId)
+    : undefined
+  const serverLabel = server !== undefined
+    ? dockerServerLabelOf(server)
+    : TARGET_DOCKER_SERVER_LABEL[trimmedText(target?.serverId)] ?? ''
+  const details = (TARGET_DETAIL_FIELDS[type] ?? [])
+    .map(field => {
+      if (field === 'serverId') return serverLabel
+      if (field === 'sshHost' && server?.username) return `${server.username}@${server.sshHost}:${server.port}`
+      return trimmedText(target?.[field])
+    })
+    .filter((text) => text !== '')
+  const kind = TARGET_TYPE_LABELS[type] ?? ''
+  return { kind, details }
+}
+
+function targetSummaryOf(target, dockerServers = []) {
+  const { kind, details } = targetFactsOf(target, dockerServers)
+  return [kind, ...details].filter((part) => part !== '').join(' · ')
+}
+
+// 单个目标的环境显示:名称 + 类型与区分参数;缺名称时退到类型/参数,不暴露内部 ID
+function targetLabelOf(target, dockerServers = []) {
+  const summary = targetSummaryOf(target, dockerServers)
+  const raw = trimmedText(target?.name)
+  const name = raw === `${target?.type}-${target?.targetId?.slice(0, 6)}` || raw === target?.targetId ? '' : raw
+  return name === '' ? summary : (summary === '' ? name : `${name} · ${summary}`)
+}
+
+// SDK 所属运行环境的展示:null/空串为本机;环境存在给可读名称与参数;已删除明确提示并保留原 ID 供重新选择
+export function sdkEnvironmentLabelOf(targetId, targets = [], dockerServers = []) {
+  const id = trimmedText(typeof targetId === 'number' ? String(targetId) : targetId)
+  if (id === '') return { label: LOCAL_ENV_LABEL, state: 'local' }
+  const target = (Array.isArray(targets) ? targets : []).find((item) => item?.targetId === id)
+  if (target === undefined) return { label: `${MISSING_ENV_LABEL}（原 ID：${id}）`, state: 'missing', id }
+  return { label: targetLabelOf(target, dockerServers), state: 'target', id }
+}
+
+// 环境下拉的选项:{ value 恒为目标 ID/null 语义,label 只面向用户展示 }。
+// 同名目标由类型与参数摘要区分;已删除的原值仍留在候选里但标明缺失,不静默切回本机
+export function sdkEnvironmentOptions({ targets = [], dockerServers = [], targetId = '' } = {}) {
+  const list = Array.isArray(targets) ? targets : []
+  const current = trimmedText(targetId)
+  const known = list.some((item) => item?.targetId === current)
+  const options = [{ value: '', label: LOCAL_ENV_LABEL }]
+  for (const target of list) {
+    if (typeof target?.targetId !== 'string' || target.targetId === '') continue
+    const label = sdkEnvironmentLabelOf(target.targetId, list, dockerServers)
+    options.push({ value: target.targetId, label: label.label })
+  }
+  if (current !== '' && known === false) {
+    const missing = sdkEnvironmentLabelOf(current, list)
+    options.push({ value: current, label: missing.label })
+  }
+  return options
+}
+
+// SDK 列表行「环境 · 类型 · bin」的展示名
+export function sdkRowLabelOf({ envLabel = '', typeLabel = '', bin = '' } = {}) {
+  return [envLabel, typeLabel, bin].filter((part) => part !== '').join(' · ')
+}
 
 // 新建目标的初始草稿:每种目标都留齐字段,切换类型时不清空已填内容
 const EMPTY_DRAFT = Object.freeze({ type: 'local', name: '', serverId: '', image: '', cwd: '', distro: '', sshHost: '' })
@@ -137,6 +231,10 @@ export function targetPayloadOf(draft) {
 // 建目标前的就地校验:必填缺失给「缺哪个字段」的一句,不落占位目标。
 // cwd 对容器类不校验:留空由 targetPayloadOf 落默认挂载点
 export function targetValidationOf(draft) {
+  if (draft.type === 'ssh') {
+    if (!draft.serverId || ['local', 'wslc'].includes(draft.serverId)) return { ok: false, field: 'serverId', text: '请选择或新建 SSH 连接' }
+    if (!draft.cwd?.trim().startsWith('/') || /[\0\r\n\\]/.test(draft.cwd)) return { ok: false, field: 'cwd', text: '请填写远端项目目录的绝对路径，如 /srv/app' }
+  }
   const containerType = isContainerType(draft.type)
   for (const key of TARGET_REQUIRED[draft.type] ?? []) {
     if (key === 'cwd' && containerType) continue
@@ -178,7 +276,7 @@ export function sdkDraftOf(item, previous, binTouched) {
 }
 
 export function sdkTypeOptions(sdks, current, profiles = []) {
-  return selectionOptions([...profiles.map(item => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === 'string'), 'generic'], current)
+  return selectionOptions([...profiles.map(item => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === 'string'), GENERIC_SDK_TYPE], current)
 }
 
 // 服务端动作失败的就地文案:内部标识不直接给用户,按码译成「是什么坏了 + 下一步做什么」。
@@ -238,10 +336,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
   const supportedTypes = [...new Set([...types, ...TARGET_TYPES])].filter(type => !isContainerType(type) || type === DOCKER_TARGET_TYPE)
   const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon })
   const DockerServers = createDockerServers({ h, hooks, request, toolIcon })
-  return function SettingsSection() {
+  return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
     const [activeTab, setActiveTab] = useState('targets')
     const [targets, setTargets] = useState([])
     const [sdks, setSdks] = useState([])
+    const [sdkTest, setSdkTest] = useState(null)
     const [sdkProfiles, setSdkProfiles] = useState(null)
     const [environments, setEnvironments] = useState(null)
     const [windowsHost, setWindowsHost] = useState(false)
@@ -258,7 +357,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT)
     const [highlightedTargetId, setHighlightedTargetId] = useState(null)
     // SDK 草稿的所属运行环境:空串即本机,落盘为 null
-    const [sdkDraft, setSdkDraft] = useState({ id: '', type: 'generic', label: '', bin: '', targetId: '' })
+    const [sdkDraft, setSdkDraft] = useState({ id: '', type: initialType || 'generic', label: '', bin: '', targetId: initialTarget ?? '' })
     // SDK 表单里 bin 是否由用户手改过:选定条目时手改值优先,不被自动填充覆盖
     const [sdkBinTouched, setSdkBinTouched] = useState(false)
     // 每个表单自己的就地错误行:目标表单与 SDK 表单分开,失败信息不再挤进全局一条
@@ -269,6 +368,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [dockerServersBusy, setDockerServersBusy] = useState(false)
     const [dockerServersError, setDockerServersError] = useState(null)
     const [dockerManagerOpen, setDockerManagerOpen] = useState(false)
+    useEffect(() => { onBusy?.(busy || dockerServersBusy) }, [busy, dockerServersBusy, onBusy])
     // 等待用户二次确认的 SDK 删除:记录引用列表,确认后带 force 再删
     const [pendingSdkDelete, setPendingSdkDelete] = useState(null)
     // 就地错误在用户改草稿后不再成立:任何字段一改就清,残缺提示会误导
@@ -303,7 +403,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }
     }, [request])
 
-    const dockerTargetSelected = targetDraft.type === DOCKER_TARGET_TYPE
+    const direct = targetDraft.type === 'ssh'
+    const dockerTargetSelected = direct || targetDraft.type === DOCKER_TARGET_TYPE || targets.some(item => item.serverId)
     useEffect(() => {
       if (dockerTargetSelected && !dockerServersLoaded && !dockerServersBusy) void loadDockerServers()
     }, [dockerTargetSelected, dockerServersLoaded, dockerServersBusy, loadDockerServers])
@@ -329,22 +430,22 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
 
     const reload = useCallback(async () => {
       try {
-        const [targetData, sdkData, settingsData, envData] = await Promise.all([
+        const [targetData, sdkData, settingsData] = await Promise.all([
           request('/targets'),
           request('/sdks'),
           request('/settings'),
-          request('/environments'),
         ])
         const corruptedNow = settingsData?.code === 'store/corrupted' && settingsData.store === 'settings'
         const windows = targetData?.hostPlatform === 'win32'
         setWindowsHost(windows)
         setTargets((targetData?.targets ?? []).filter(item => windows || !['wslc', 'wsl-bare'].includes(item.type)))
         setSdks(sdkData?.items ?? [])
+        setSdkTest(null)
         if (corruptedNow) setTargets([])
         if (corruptedNow) setSdks([])
         // 读不到时只挂错误行:已读到的三块照常显示,不整屏回退
         if (takeSettings(settingsData)) setError(null)
-        setEnvironments(envData ?? null)
+        setEnvironments(null)
       } catch (caught) {
         setError(String(caught?.message ?? caught))
       }
@@ -353,6 +454,13 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     useEffect(() => {
       void reload()
     }, [reload])
+
+    useEffect(() => {
+      if (!windowsHost || targetDraft.type !== 'wsl-bare' || environments) return
+      let current = true
+      request('/environments?localOnly=true').then(data => { if (current) setEnvironments(data) }, () => {})
+      return () => { current = false }
+    }, [windowsHost, targetDraft.type, environments])
 
     const reloadSettings = useCallback(async () => {
       try {
@@ -396,14 +504,14 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setTargetFormError('已存在相同的目标')
         return
       }
-      const usesServer = targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === 'wslc')
+      const usesServer = direct || targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === 'wslc')
       if (usesServer && dockerServersLoaded === false) {
         if (dockerServersBusy === false) void loadDockerServers()
-        setTargetFormError('正在读取 Docker 服务器，请稍后重试')
+        setTargetFormError('正在读取连接列表，请稍后重试')
         return
       }
       if (usesServer && !dockerServers.some(item => item.serverId === targetDraft.serverId)) {
-        setTargetFormError(requiredMissingText(TARGET_FIELD_LABELS.serverId))
+        setTargetFormError(direct ? '请选择或新建 SSH 连接' : requiredMissingText(TARGET_FIELD_LABELS.serverId))
         return
       }
       const candidate = targetPayloadOf(targetDraft)
@@ -422,9 +530,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setTargetFormError(null)
         setHighlightedTargetId(null)
         setTargetDraft({ ...targetDraft, name: '', image: '' })
+        const createdId = saved?.targetIds?.[0] ?? saved?.target?.targetId
+        if (embedded && createdId) setSdkDraft(previous => previous.id || previous.bin || previous.label ? previous : { ...previous, targetId: createdId })
         await reload()
       })
-    }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted])
+    }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted, embedded])
 
     useEffect(() => {
       if (highlightedTargetId === null) return
@@ -433,13 +543,26 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       row.scrollIntoView?.({ block: 'nearest' })
     }, [highlightedTargetId, targets])
 
+    const testSdk = item => submit(async () => {
+      setSdkTest({ item, text: '正在检测版本…' })
+      try {
+        const reply = await request('/sdks/test', { method: 'POST', body: JSON.stringify({ sdkId: item.id }) })
+        const text = reply?.ok ? reply.version : ({
+          'sdk-unavailable': '未检测到版本，请检查工具、bin 目录和模板',
+          'target-deleted': '运行环境已删除，请重新选择',
+          'probe-timeout': '检测超时，请检查运行环境',
+          'credentials-unavailable': 'SSH 凭据不可用，请重新保存密码',
+          'ssh-auth-failed': 'SSH 认证失败，请检查登录设置',
+          'host-key-changed': '主机指纹已改变，请核实服务器身份',
+        }[reply?.reason] ?? '无法检测版本，请检查运行环境和连接')
+        setSdkTest({ item, text, failed: !reply?.ok })
+      } catch {
+        setSdkTest({ item, text: '版本检测请求失败，请重试', failed: true })
+      }
+    })
+
     const saveSdk = useCallback(() => submit(async () => {
       if (corrupted !== null) return
-      // 就地校验:条目 ID 与 bin 目录是 sdk.save 的硬条件,提前拦并写明缺什么
-      if (sdkDraft.id.trim() === '') {
-        setSdkFormError('请先填写条目 ID')
-        return
-      }
       if (sdkDraft.bin.trim() === '') {
         setSdkFormError('请先填写 bin 目录')
         return
@@ -449,12 +572,14 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setSdkFormError('所选运行环境不存在，请重新选择')
         return
       }
-      const id = sdkDraft.id.trim()
-      const label = sdkDraft.label.trim()
+      const id = sdkDraft.id.trim() || `sdk-${globalThis.crypto?.randomUUID?.() ?? globalThis.crypto.getRandomValues(new Uint32Array(4)).join('-')}`
+      const label = sdkDraft.label.trim() || sdkDraft.id.trim() || sdkTypeLabelOf(sdkDraft.type, sdkProfiles)
+      const original = sdks.find(item => item.id === id)
       const sdk = {
+        ...(original ? { env: original.env, source: original.source, isDefault: original.isDefault } : {}),
         sdkId: id,
         type: sdkDraft.type.trim() === '' ? 'generic' : sdkDraft.type.trim(),
-        name: label === '' ? id : label,
+        name: label,
         binDir: sdkDraft.bin.trim(),
         targetId: targetId === '' ? null : targetId,
       }
@@ -468,7 +593,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       setSdkDraft({ ...sdkDraft, id: '', label: '', bin: '' })
       setSdkBinTouched(false)
       await reload()
-    }), [submit, request, sdkDraft, targets, reload, corrupted])
+    }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted])
 
     // 删除 SDK 前二次确认:先打一次不带 force 的删除,服务端返回引用列表时列出目标名让用户确认;
     // 确认后带 force 再删。无引用时第一次就删掉了,不弹确认
@@ -531,19 +656,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       if (first !== undefined) setTargetDraft((previous) => (previous.distro.trim() === '' ? { ...previous, distro: first } : previous))
     }, [environments, targetDraft.distro])
 
-    // 新建 SDK 选中已有条目时带出 bin 并按需补类型;手改过的 bin 与已有类型选择不覆盖
-    useEffect(() => {
-      const id = sdkDraft.id.trim()
-      if (id === '') return
-      const found = sdks.find((item) => item.id === id)
-      if (found === undefined) return
-      setSdkDraft((previous) => {
-        if (previous.id.trim() !== id) return previous
-        const next = sdkDraftOf(found, previous, sdkBinTouched)
-        const unchanged = next.id === previous.id && next.type === previous.type && next.label === previous.label && next.bin === previous.bin && next.targetId === previous.targetId
-        return unchanged ? previous : next
-      })
-    }, [sdks, sdkDraft.id, sdkBinTouched])
+    // 只在显式切换条目时读取原值；修改目录不能把已编辑的名称和环境改回去。
+    const selectSdkId = id => {
+      const found = sdks.find(item => item.id === id.trim())
+      setSdkDraft(found ? sdkDraftOf(found, sdkDraft, sdkBinTouched) : { ...sdkDraft, id })
+    }
 
     // 字段:key 由调用方给,同一张表单里按字段名区分
     const textField = (value, onChange, label, key, options = {}) => h('label', { key, className: 'rd-field', title: options.title ?? '' }, [
@@ -559,8 +676,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }),
     ])
 
-    // 下拉字段:候选来自真实接口,当前草稿值永远保留在选项里,手改过的值不会被吞掉
-    const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = '', optionName }) => h('label', { key, className: 'rd-field', title }, [
+    // 下拉字段:候选来自真实接口,当前草稿值永远保留在选项里,手改过的值不会被吞掉。
+    // 选项统一成 { value, label }:标签与值解耦,展示用友好名称,提交仍用真实值
+    const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = '', optionName, optionEntries }) => h('label', { key, className: 'rd-field', title }, [
       h('span', { key: 'label', className: 'rd-field-label' }, label),
       h('select', {
         key: 'select',
@@ -569,11 +687,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         'data-settings': dataSettings ?? undefined,
         onChange: (event) => onChange(event.target.value),
       }, [
-        h('option', { key: '__empty', value: '' }, placeholder ?? '请选择'),
-        ...options.map((option) => h('option', { key: option, value: option }, optionName?.(option) ?? option)),
+        optionEntries || key === 'sdk-type' ? null : h('option', { key: '__empty', value: '' }, placeholder ?? '请选择'),
+        ...(optionEntries ?? options.map((option) => ({ value: option, label: (typeof optionName === 'function' ? trimmedText(optionName(option)) : '') || option }))).map((option) => h('option', { key: option.value, value: option.value }, option.label)),
       ]),
     ])
-
     const environmentRow = (key, label, detail) => h('li', { key, className: 'rd-settings-item' }, [
       h('span', { key: 'name', className: 'rd-settings-name' }, label),
       h('span', { key: 'tag', className: 'rd-settings-tag' }, detail),
@@ -658,7 +775,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           className: 'rd-button',
           disabled: busy || corrupted !== null,
           'data-settings': 'environment-reprobe',
-          onClick: () => void reload(),
+          onClick: () => void submit(async () => {
+            const data = await request('/environments')
+            setEnvironments(data ?? null)
+          }),
         }, toolIcon('reload'), '重新探测'),
       ]),
     ])
@@ -670,7 +790,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         'data-target-id': item.targetId,
         'aria-current': highlightedTargetId === item.targetId ? 'true' : undefined,
       }, [
-        h('span', { key: 'name', className: 'rd-settings-name' }, `${item.name} · ${TARGET_TYPE_LABELS[item.type] ?? item.type}`),
+        h('span', { key: 'name', className: 'rd-settings-name' }, targetLabelOf(item, dockerServers)),
         h('button', {
           key: 'remove',
           type: 'button',
@@ -690,7 +810,14 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             className: 'rd-input',
             value: targetDraft.type,
             'data-settings': 'target-type',
-            onChange: (event) => { setTargetDraft({ ...targetDraft, type: event.target.value }); setHighlightedTargetId(null) },
+            onChange: (event) => {
+              const type = event.target.value
+              const switchingHost = (type === 'ssh') !== direct
+              const serverId = type === 'ssh' && ['local', 'wslc'].includes(targetDraft.serverId) ? '' : targetDraft.serverId
+              setTargetDraft({ ...targetDraft, type, serverId, ...(switchingHost ? { cwd: targetDraft.otherCwd ?? '', otherCwd: targetDraft.cwd } : {}) })
+              setDockerManagerOpen(false)
+              setHighlightedTargetId(null)
+            },
           }, [
             ...targetTypeOptions.map((type) => h('option', { key: type, value: type }, TARGET_TYPE_LABELS[type] ?? type)),
             ...(ALL_TARGET_TYPES.includes(targetDraft.type) && targetTypeOptions.includes(targetDraft.type) === false
@@ -702,8 +829,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       ]),
       h('div', { key: 'row-2', className: 'rd-field-row' },
         (TARGET_FIELDS[targetDraft.type] ?? []).map((key) => {
-          const label = TARGET_FIELD_LABELS[key] ?? key
-          const placeholder = FIELD_PLACEHOLDERS[key] ?? ''
+          const label = direct ? (key === 'serverId' ? 'SSH 连接' : '远端项目目录') : TARGET_FIELD_LABELS[key] ?? key
+          const placeholder = direct ? (key === 'serverId' ? '选择 SSH 连接' : '如 /srv/app') : FIELD_PLACEHOLDERS[key] ?? ''
           const setValue = (value) => { setTargetDraft({ ...targetDraft, [key]: value }); setHighlightedTargetId(null) }
           if (key === 'distro') {
             const candidates = environments?.wsl?.distros ?? []
@@ -720,7 +847,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             })
           }
           if (key === 'serverId') {
-            const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter(id => id !== 'wslc')
+            const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter(id => id !== 'wslc' && !(direct && id === 'local'))
             const labels = new Map(dockerServers.map(item => [item.serverId, dockerServerLabelOf(item)]))
             return h('div', { key, className: 'rd-field-row', 'data-settings': 'docker-server-row' }, [
               h('label', { key: 'field', className: 'rd-field' }, [
@@ -737,7 +864,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                   },
                 }, [
                   h('option', { key: '__empty', value: '' }, placeholder),
-                  windowsHost ? h('option', { key: 'wslc', value: 'wslc' }, 'WSLC') : null,
+                  windowsHost && !direct ? h('option', { key: 'wslc', value: 'wslc' }, 'WSLC') : null,
                   ...options.map(item => h('option', { key: item, value: item }, labels.get(item) ?? item)),
                 ]),
               ]),
@@ -749,7 +876,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                 'data-settings': 'docker-servers-manage',
                 hidden: targetDraft.serverId === 'wslc',
                 onClick: () => setDockerManagerOpen(true),
-              }, '管理服务器'),
+              }, direct ? '管理 SSH 连接' : '管理服务器'),
             ])
           }
           return textField(
@@ -779,19 +906,31 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       ]),
     ])
 
-    // SDK 行的环境显示名:targetId 为空即本机;环境已删除时如实显示原始 ID
-    const envLabelOf = (targetId) => {
-      const id = targetId === null || targetId === undefined ? '' : String(targetId).trim()
-      if (id === '') return LOCAL_ENV_LABEL
-      return targets.find((item) => item.targetId === id)?.name ?? id
-    }
-
+    // SDK 行的环境显示:名称 + 类型/参数,已删除环境明确标出原 ID(不是把裸哈希当环境名)
     const sdkRows = sdks.length === 0 ? h('div', { key: 'sdks', className: 'rd-empty' }, '还没有 SDK 条目') : h('ul', { key: 'sdks', className: 'rd-settings-list' },
       sdks.map((item) => h('li', { key: item.id, className: 'rd-settings-item' }, [
-        h('span', { key: 'name', className: 'rd-settings-name', title: item.bin }, `${envLabelOf(item.targetId)} · ${item.bin}`),
+        h('span', { key: 'label', className: 'rd-sdk-instance-name', title: item.id }, item.label || item.id),
+        h('span', { key: 'name', className: 'rd-settings-name', title: item.bin }, sdkRowLabelOf({
+          envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
+          typeLabel: sdkTypeLabelOf(item.type, sdkProfiles ?? []),
+          bin: item.bin,
+        })),
         item.isDefault ? h('span', { key: 'default', className: 'rd-settings-tag' }, '默认') : null,
-        h('span', { key: 'state', className: 'rd-settings-tag' }, item.available ? '可用' : item.reason ?? '不可用'),
+        sdkTest?.item === item
+          ? h('span', { key: 'state', className: sdkTest.failed ? 'rd-warn' : 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-version' }, sdkTest.text)
+          : !item.available ? h('span', { key: 'state', className: 'rd-warn' }, '请检查安装目录或运行环境') : null,
         h('div', { key: 'actions', className: 'rd-row__actions' }, [
+          sdkProfiles?.some(profile => profile.id === item.type && profile.version) ? h('button', {
+            key: 'version', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
+            'aria-label': `检测 ${item.label} 版本`, onClick: () => void testSdk(item),
+          }, '检测版本') : null,
+          h('button', {
+            key: 'edit', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
+            'aria-label': `编辑 SDK ${item.label}`, onClick: () => {
+              setSdkBinTouched(false)
+              setSdkDraft(sdkDraftOf(item, {}, false))
+            },
+          }, '编辑'),
           item.isDefault ? null : h('button', {
             key: 'default-action',
             type: 'button',
@@ -813,34 +952,35 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
 
     const newSdkForm = h('div', { key: 'new-sdk', className: 'rd-new-target' }, [
       h('div', { key: 'row-1', className: 'rd-field-row' }, [
-        textField(sdkDraft.id, (value) => setSdkDraft({ ...sdkDraft, id: value }), '条目 ID', 'sdk-id', { placeholder: '如 node-22', dataSettings: 'sdk-id' }),
+        textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), '显示名称', 'sdk-label', { placeholder: '如 JDK 21，留空使用类型名称', dataSettings: 'sdk-label' }),
         selectField({
           value: sdkDraft.type,
           onChange: (value) => setSdkDraft({ ...sdkDraft, type: value }),
           label: '类型',
           key: 'sdk-type',
           options: sdkTypeOptions(sdks, sdkDraft.type, sdkProfiles ?? []),
-          optionName: id => sdkProfiles?.find(item => item.id === id)?.name,
-          placeholder: 'generic',
+          optionName: (id) => sdkTypeLabelOf(id, sdkProfiles ?? []),
+          placeholder: GENERIC_SDK_TYPE_LABEL,
           dataSettings: 'sdk-type',
         }),
       ]),
       h('div', { key: 'row-2', className: 'rd-field-row' }, [
-        textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), '显示名称', 'sdk-label', { placeholder: '留空用条目 ID', dataSettings: 'sdk-label' }),
-        textField(sdkDraft.bin, (value) => {
-          setSdkBinTouched(true)
-          setSdkDraft({ ...sdkDraft, bin: value })
-        }, 'bin 目录', 'sdk-bin', { placeholder: '如 /usr/local/bin', dataSettings: 'sdk-bin' }),
         selectField({
           value: sdkDraft.targetId,
           onChange: (value) => setSdkDraft({ ...sdkDraft, targetId: value }),
           label: '所属运行环境',
           key: 'sdk-targetId',
-          options: selectionOptions(targets.map((item) => item.targetId), sdkDraft.targetId),
+          optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId }),
           placeholder: LOCAL_ENV_LABEL,
           dataSettings: 'sdk-targetId',
         }),
+        textField(sdkDraft.bin, (value) => {
+          setSdkBinTouched(true)
+          setSdkDraft({ ...sdkDraft, bin: value })
+        }, 'bin 目录', 'sdk-bin', { placeholder: windowsHost && !sdkDraft.targetId ? '如 C:/Program Files/Java/jdk-21/bin' : '如 /usr/local/bin', dataSettings: 'sdk-bin' }),
       ]),
+      h('details', { key: 'id-options' }, h('summary', null, '高级选项'),
+        textField(sdkDraft.id, selectSdkId, '条目 ID', 'sdk-id', { placeholder: '自动生成', dataSettings: 'sdk-id' })),
       sdkFormError === null ? null : h('div', { key: 'sdk-error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-form-error' }, sdkFormError),
       pendingSdkDelete === null ? null : h('div', { key: 'sdk-confirm', className: 'rd-confirm', role: 'alertdialog', 'aria-label': '删除 SDK', 'data-settings': 'sdk-delete-confirm',
         onKeyDown: event => {
@@ -888,6 +1028,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const dockerManager = dockerManagerOpen === true ? h('div', { key: 'docker-manager', className: 'rd-settings-inline-manager', 'data-settings': 'docker-manager' }, [
       h(DockerServers, {
         key: 'servers',
+        direct,
+        onSaved: direct ? () => setDockerManagerOpen(false) : undefined,
         servers: dockerServers,
         selectedId: targetDraft.serverId,
         onClose: () => setDockerManagerOpen(false),
@@ -903,7 +1045,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const tabs = [
       { id: 'targets', label: '执行目标', content: h('div', { key: 'targets-panel', className: 'rd-settings-column' }, [targetsContent, dockerManager]) },
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
-        corrupted === null ? management('已配置的 SDK', sdkRows, '新建 SDK', newSdkForm)
+        corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
           : [corrupted, sdkRows].filter(Boolean),
         h('details', { 'data-settings': 'sdk-templates' },
           h('summary', null, '管理命令模板'),
@@ -911,6 +1053,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
       { id: 'environment', label: '环境探测', content: environmentBlock },
     ]
+    if (embedded) tabs.splice(2)
+    const prefix = embedded ? 'rd-editor' : 'rd'
     const navigate = (event, index) => {
       const count = tabs.length
       const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key]
@@ -920,21 +1064,21 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       event.currentTarget.parentElement.children[next].focus()
     }
     return h('div', { className: 'rd-settings' },
-      h('h2', null, '运行看板'),
+      embedded ? null : h('h2', null, '运行看板'),
       h('div', { className: 'rd-settings-tabs', role: 'tablist', 'aria-label': '运行看板设置' },
         tabs.map(({ id, label }, index) => h('button', {
-          key: id, type: 'button', role: 'tab', id: `rd-tab-${id}`, className: 'rd-settings-tab',
-          'aria-controls': `rd-panel-${id}`, 'aria-selected': id === activeTab, tabIndex: id === activeTab ? 0 : -1,
+          key: id, type: 'button', role: 'tab', id: `${prefix}-tab-${id}`, className: 'rd-settings-tab',
+          'aria-controls': `${prefix}-panel-${id}`, 'aria-selected': id === activeTab, tabIndex: id === activeTab ? 0 : -1,
           onClick: () => setActiveTab(id), onKeyDown: event => navigate(event, index),
         }, toolIcon(id), label))),
-      h('button', {
+      embedded ? null : h('button', {
         type: 'button', className: 'rd-button', 'data-settings': 'settings-reload',
         onClick: () => void reloadSettings(),
       }, '重新加载'),
       pathActions,
       error === null ? null : h('div', { className: 'rd-warn', role: 'alert' }, `错误: ${error}`),
       tabs.map(({ id, content }) => h('div', {
-        key: id, id: `rd-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `rd-tab-${id}`,
+        key: id, id: `${prefix}-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `${prefix}-tab-${id}`,
         className: 'rd-settings-panel', hidden: activeTab !== id, tabIndex: 0,
       }, content)),
     )

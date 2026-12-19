@@ -15,7 +15,7 @@ import {
   fieldErrorOf,
   rowOf,
 } from './editor-page.js'
-import { BANNER_ACTION_LABELS, bannerOf, placeholderOf, systemTargetSuggestionsOf } from './client-editor.js'
+import { BANNER_ACTION_LABELS, bannerOf, placeholderOf, systemTargetSuggestionsOf, targetSuggestionsOf } from './client-editor.js'
 import { formatArguments, parseArguments } from './model/argument-line.js'
 import { createSdkFields } from './client-sdk-fields.js'
 import { resolveSdkCommand } from './model/sdk-profile.js'
@@ -169,12 +169,13 @@ function patchOf(field, input, draft) {
 // 值仍显示,但只有重选现存目标才能保存,合法性再由保存校验(target-not-found)兜底
 function sdkInstanceEnvironmentOf(instance, state) {
   const targetId = instance?.targetId ?? ''
-  const target = state.targets?.find(item => item.targetId === targetId)
-  return targetId === '' ? '本机' : (target?.name ?? target?.type ?? targetId)
+  if (targetId === '') return '本机'
+  return targetSuggestionsOf(state).find(item => item.value === targetId)?.label ?? '环境已删除'
 }
 
 function sdkEnvironmentLabel(instance, state) {
-  const suffix = [sdkInstanceEnvironmentOf(instance, state), instance?.binDir].filter(Boolean).join(' · ')
+  const type = state.sdkProfiles?.find(item => item.id === instance.type)?.name
+  const suffix = [type, sdkInstanceEnvironmentOf(instance, state), instance?.binDir].filter(Boolean).join(' · ')
   return `${instance?.name ?? instance?.sdkId ?? ''}${suffix ? `（${suffix}）` : ''}`
 }
 
@@ -232,6 +233,148 @@ function createArgumentsInput(h, hooks) {
       },
       onBlur: () => setEditing(null),
     })
+  }
+}
+
+const MAX_MAPPING_FILES = 128
+
+function parseMappingPaths(text) {
+  const paths = []
+  for (const raw of String(text).split(/\r?\n/)) {
+    const path = raw
+    if (!path.trim()) continue
+    if (path !== path.trim() || path.startsWith('/') || path.includes('\\') || path.includes(':') || path.split('/').includes('..')) {
+      return { ok: false, detail: '只能填写相对文件路径，不能使用绝对路径或上级目录。' }
+    }
+    paths.push(path)
+    if (paths.length > MAX_MAPPING_FILES) return { ok: false, detail: `最多填写 ${MAX_MAPPING_FILES} 个文件。` }
+  }
+  if (paths.length === 0) return { ok: false, detail: '请至少填写一个相对文件路径，每行一个。' }
+  return { ok: true, paths }
+}
+
+function formatMappingBytes(bytes) {
+  if (bytes < 1024) return `${bytes} 字节`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MiB`
+}
+
+function createProjectMappingPanel(h, hooks) {
+  return function ProjectMappingPanel({ target, onChange, onRefreshCatalog }) {
+    const useState = hooks.useState
+    const { targetId, type, projectMapping } = target
+    const paths = projectMapping?.paths ?? []
+    const enabled = paths.length > 0
+    const place = type === 'ssh' ? '主机' : '容器'
+    const baseText = `默认使用${place}内已有文件${target?.cwd ? `：${target.cwd}` : ''}。本地修改不会自动上传。`
+    const [open, setOpen] = useState(false)
+    const [editing, setEditing] = useState(false)
+    const [draft, setDraft] = useState('')
+    const [preview, setPreview] = useState(null)
+    const [busy, setBusy] = useState(null)
+    const [error, setError] = useState(null)
+    if (typeof onChange !== 'function') {
+      return h('span', { className: 'rd-editor__field-help', 'data-role': 'remote-source' }, baseText)
+    }
+
+    async function request(action, fields) {
+      setBusy(action)
+      setError(null)
+      try {
+        const result = await onChange({ targetId, action, ...fields })
+        if (!result || result.ok !== true) {
+          setError(result?.detail?.trim() || '操作没有成功，请重试。')
+          return
+        }
+        if (action === 'preview') {
+          setPreview({ paths: [...result.paths], bytes: result.bytes, destination: result.destination, revision: result.revision })
+          return
+        }
+        setPreview(null)
+        setEditing(false)
+        setDraft('')
+        try {
+          await onRefreshCatalog?.()
+        } catch {
+          setError('清单已保存，但环境列表未能更新，请重新打开编辑器。')
+        }
+      } catch {
+        setError('操作没有成功，请重试。')
+      } finally {
+        setBusy(null)
+      }
+    }
+
+    function startEdit() {
+      setOpen(true)
+      setEditing(true)
+      setDraft(paths.join('\n'))
+      setPreview(null)
+      setError(null)
+    }
+
+    const running = busy !== null
+    return h('details', {
+      className: 'rd-editor__section',
+      'data-role': 'remote-source',
+      'data-section': 'project-mapping',
+      role: 'group',
+      'aria-label': '项目文件上传',
+      open,
+      onToggle: event => setOpen(event.currentTarget.open),
+    }, [
+      h('summary', { key: 'summary', className: 'rd-editor__section-title', 'data-role': 'project-mapping-toggle', 'aria-expanded': open },
+        enabled ? `项目文件 · 已启用 ${paths.length} 个文件` : projectMapping?.invalid ? '项目文件 · 请重新确认' : `项目文件 · 使用${place}已有文件`),
+      h('span', { key: 'base', className: 'rd-editor__field-help' },
+        enabled ? '已启用上传：使用独立副本。' : projectMapping?.invalid ? '上传已暂停，请重新确认文件或关闭上传。' : baseText),
+      open ? h('div', { key: 'body', className: 'rd-editor__field' }, [
+        h('span', { key: 'effect', className: 'rd-editor__field-help' },
+          '每次启动仅上传一次到新副本，不覆盖已有项目；影响当前工作区使用该环境的全部配置并立即生效，不随草稿撤销。准备和运行在远端完成。'),
+        h('label', { key: 'label', className: 'rd-editor__field-label', htmlFor: 'rd-project-mapping-paths' }, '项目文件（相对路径，每行一个）'),
+        h('textarea', {
+          key: 'paths',
+          id: 'rd-project-mapping-paths',
+          className: 'rd-editor__textarea',
+          'data-role': 'project-mapping-paths',
+          rows: 4,
+          value: editing ? draft : paths.join('\n'),
+          disabled: running || !editing,
+          spellCheck: false,
+          onChange: event => {
+            setDraft(event.currentTarget.value)
+            setPreview(null)
+            setError(null)
+          },
+        }),
+        h('span', { key: 'limits', className: 'rd-editor__field-help' },
+          `最多 ${MAX_MAPPING_FILES} 个文件，总大小不超过 8 MiB。`),
+        editing ? h('div', { key: 'edit-actions', className: 'rd-editor__env-head' }, [
+          h('button', { key: 'preview-action', type: 'button', className: 'rd-button', 'data-role': 'project-mapping-preview-action', disabled: running, onClick: () => {
+            const parsed = parseMappingPaths(draft)
+            setPreview(null)
+            setError(parsed.ok ? null : parsed.detail)
+            if (parsed.ok) void request('preview', { paths: parsed.paths })
+          } }, '预览'),
+          h('button', { key: 'cancel', type: 'button', className: 'rd-editor__env-mode', 'data-role': 'project-mapping-cancel', disabled: running, onClick: () => { setEditing(false); setDraft(''); setPreview(null); setError(null) } }, '取消'),
+        ]) : h('div', { key: 'actions', className: 'rd-editor__env-head' }, [
+          enabled
+            ? h('button', { key: 'edit', type: 'button', className: 'rd-button', 'data-role': 'project-mapping-edit', disabled: running, onClick: startEdit }, '修改')
+            : h('button', { key: 'enable', type: 'button', className: 'rd-button', 'data-role': 'project-mapping-enable', disabled: running, onClick: startEdit }, '启用上传'),
+          enabled || projectMapping?.invalid
+            ? h('button', { key: 'disable', type: 'button', className: 'rd-editor__env-mode', 'data-role': 'project-mapping-disable', disabled: running, onClick: () => void request('disable') }, '关闭上传')
+            : null,
+        ]),
+        preview ? h('div', { key: 'preview', className: 'rd-editor__field', 'data-role': 'project-mapping-preview' }, [
+          h('span', { key: 'summary', className: 'rd-editor__field-help' },
+            `${preview.paths.length} 个文件，共 ${formatMappingBytes(preview.bytes)}，至${preview.destination}。`),
+          h('button', { key: 'confirm', type: 'button', className: 'rd-button', 'data-role': 'project-mapping-confirm', disabled: running, onClick: () => {
+            void request('confirm', { paths: preview.paths, revision: preview.revision })
+          } }, '确认启用'),
+        ]) : null,
+        busy ? h('span', { key: 'busy', className: 'rd-editor__field-help', 'data-role': 'project-mapping-busy' }, '正在处理…') : null,
+        error ? h('span', { key: 'error', className: 'rd-editor__field-error', role: 'alert', 'data-role': 'project-mapping-error' }, error) : null,
+      ]) : null,
+    ])
   }
 }
 
@@ -363,9 +506,10 @@ export function createEditorView(h, hooks = {}) {
   const Field = createFieldNode(h, ArgumentsInput)
   const SdkFields = createSdkFields({ h, hooks, ArgumentsInput })
   const EnvironmentField = createEnvironmentField(h, hooks)
+  const ProjectMappingPanel = createProjectMappingPanel(h, hooks)
   const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon })
   // 顶层不校验 hooks:裸装载(factory 没给真实 React)时不该在这里就炸
-  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect }) {
+  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog }) {
     const useState = hooks.useState
     if (typeof useState !== 'function') throw new Error('EditorView 需要注入 useState')
     const useEffect = hooks.useEffect
@@ -373,8 +517,37 @@ export function createEditorView(h, hooks = {}) {
     const [reloadConfirm, setReloadConfirm] = useState(false)
     const [closeConfirm, setCloseConfirm] = useState(false)
     const [menuOpen, setMenuOpen] = useState(null)
+    const [changeType, setChangeType] = useState(null)
+    const [managing, setManaging] = useState(false)
+    const [managerBusy, setManagerBusy] = useState(false)
+    const [refreshing, setRefreshing] = useState(false)
+    const [catalogError, setCatalogError] = useState(false)
     const [deletion, setDeletion] = useState(null)
     const dialog = hooks.useRef?.(null)
+    const manageButton = hooks.useRef?.(null)
+    const finishManagement = async () => {
+      if (refreshing || managerBusy) return
+      setRefreshing(true)
+      try {
+        await onRefreshCatalog()
+        setCatalogError(false)
+      } catch { setCatalogError(true) }
+      finally {
+        setRefreshing(false)
+        setManaging(false)
+      }
+    }
+    useEffect?.(() => {
+      if (!managing) return
+      const button = manageButton?.current
+      return () => { if (button?.isConnected) button.focus({ preventScroll: true }) }
+    }, [managing])
+    useEffect?.(() => {
+      if (!managing || managerBusy || refreshing) return
+      const panel = dialog?.current?.querySelector('.rd-editor__manager')
+      if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.querySelector('[data-role="return-to-draft"]')?.focus()
+    }, [managing, managerBusy, refreshing])
+    useEffect?.(() => { setChangeType(null) }, [selectedId])
     const focusMore = () => dialog?.current?.querySelector(menuOpen === 'detail' ? '[data-role="editor-more"]' : '[data-role="editor-list-more"]')?.focus()
     const focusSelected = () => {
       const root = dialog?.current
@@ -411,7 +584,7 @@ export function createEditorView(h, hooks = {}) {
       if (!doc?.addEventListener) return undefined
       const onKey = (event) => {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-        const root = deletion ? dialog?.current?.querySelector('.rd-editor__delete') : dialog?.current
+        const root = managing ? dialog?.current?.querySelector('.rd-editor__manager') : deletion ? dialog?.current?.querySelector('.rd-editor__delete') : dialog?.current
         if (event.key === 'Tab' && root) {
           const tabbable = [...root.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled, summary')]
             .filter(node => node.getClientRects().length && !node.closest('[hidden]'))
@@ -424,9 +597,12 @@ export function createEditorView(h, hooks = {}) {
           return
         }
         if (event.key !== 'Escape') return
+        if (managing && root?.querySelector('[role="alertdialog"], [role="dialog"]')) return
         event.preventDefault()
         event.stopPropagation()
+        if (managing) { void finishManagement(); return }
         if (deletion) { if (!busy) dismissDelete(); return }
+        if (changeType && changeType.id === selectedId) { setChangeType(null); return }
         if (menuOpen) { setMenuOpen(null); focusMore(); return }
         if (closeConfirm || reloadConfirm) {
           setCloseConfirm(false)
@@ -440,14 +616,14 @@ export function createEditorView(h, hooks = {}) {
       }
       doc.addEventListener('keydown', onKey, true)
       return () => doc.removeEventListener('keydown', onKey, true)
-    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion])
+    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
     const rows = [...state.drafts.entries()].map(([id, value]) => {
       const row = rowOf(value)
       return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? '新建配置' : '未命名配置') } }
     })
-    const applyEditTo = (patch) => onEdit(selectedId, patch)
+    const applyEditTo = (patch) => { setChangeType(null); onEdit(selectedId, patch) }
     const profiles = state.sdkProfiles ?? []
     const sdks = (state.sdks ?? []).filter(item => typeof item?.sdkId === 'string' && item.sdkId !== '')
     const profile = profiles.find(item => item.id === draft?.sdkProfileId)
@@ -456,41 +632,28 @@ export function createEditorView(h, hooks = {}) {
       const result = resolveSdkCommand(definition, 'run', sdkValues)
       applyEditTo({ sdkProfileId: definition.id, sdkValues, command: result.ok ? result.command : '', args: result.ok ? result.args : [] })
     }
-    // 选中 SDK 实例：自动派生 profileId；同类型版本切换保留值，通用实例允许手填命令。
+    const requestChange = (name, patch) => {
+      if (Object.keys(draft?.sdkValues ?? {}).length || draft?.command?.trim() || draft?.args?.length) {
+        setChangeType({ id: selectedId, name, patch })
+      } else applyEditTo(patch)
+    }
+    const changeProfile = id => {
+      const next = profiles.find(item => item.id === id)
+      const clean = { sdkId: sdkInstance ? null : draft.sdkId ?? null, targetId: sdkInstance ? sdkInstance.targetId ?? null : draft.targetId, sdkProfileId: next?.id ?? null, sdkValues: {} }
+      const run = next && resolveSdkCommand(next, 'run', {})
+      requestChange(next?.name ?? '通用命令', { ...clean, command: run?.ok ? run.command : '', args: run?.ok ? run.args : [] })
+    }
+    // 同一任务换环境或版本，只改绑定；跨类型会丢弃专有字段，须明确确认。
     const selectSdkInstance = (sdkId) => {
-      if (sdkId.startsWith('__system:')) {
-        applyEditTo({ sdkId: null, sdkProfileId: null, sdkValues: {}, targetId: sdkId.slice('__system:'.length) })
-        return
-      }
-      if (sdkId === '') {
-        // 解除实例绑定：模板一并解除，回到普通命令；显式 null 才能让服务端解除旧引用
-        applyEditTo({ sdkId: null, sdkProfileId: null, sdkValues: {} })
+      if (sdkId.startsWith('__system:') || !sdkId) {
+        applyEditTo({ sdkId: null, targetId: sdkId.slice('__system:'.length) || null })
         return
       }
       const instance = sdks.find(item => item.sdkId === sdkId)
       if (instance === undefined) return
-      const nextProfileId = typeof instance.type === 'string' && instance.type !== '' ? instance.type : null
-      const nextProfile = nextProfileId === null ? undefined : profiles.find(item => item.id === nextProfileId)
-      const nextProfileIdValue = nextProfile?.id ?? nextProfileId
-      const sameProfile = (draft?.sdkProfileId ?? null) === nextProfileIdValue
-      // 同类型版本切换保留 sdkValues；跨类型或从无模板到有模板时值从空开始
-      const sdkValues = sameProfile ? { ...(draft?.sdkValues ?? {}) } : {}
-      if (nextProfile === undefined) {
-        // 通用实例没有可用模板：保留实例引用，模板显式清空，命令由用户手填。
-        // 切换实例本身就是草稿修改，标 dirty 才能让关闭确认生效。
-        applyEditTo({ sdkId, sdkProfileId: null, sdkValues: {} })
-        return
-      }
-      const result = resolveSdkCommand(nextProfile, 'run', sdkValues)
-      applyEditTo({
-        sdkId: instance.sdkId,
-        sdkProfileId: nextProfile.id,
-        sdkValues,
-        command: result.ok ? result.command : '',
-        args: result.ok ? result.args : [],
-      })
+      applyEditTo({ sdkId, targetId: instance.targetId ?? null })
     }
-    const target = state.targets?.find(item => item.targetId === draft?.targetId)
+    const target = state.targets?.find(item => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId))
     const lifecycleProfile = profile && profile.build ? profile : null
 
     // 分区:标题与字段同在一层,全部带由分区与字段拼出的唯一 key
@@ -499,46 +662,49 @@ export function createEditorView(h, hooks = {}) {
     const sectionNodes = SECTION_TITLES.map(([section, title]) => {
       const folded = section === 'list' || section === 'lifecycle'
       const children = folded ? [h('summary', { key: `section-title-${section}`, className: 'rd-editor__section-title' }, title)] : []
-      const fields = section === 'task' ? ['label', 'command', 'args', 'sdkId', 'options.cwd', 'options.env']
+      const fields = section === 'task' ? ['label', 'sdkId', 'command', 'args', 'options.cwd', 'options.env']
         : section === 'lifecycle' ? ['build'] : FIELDS_OF_SECTION[section]
       for (const field of fields) {
         if (field === 'sdkId') {
           const sdkKnown = draft?.sdkId ? sdks.some(item => item.sdkId === draft.sdkId) : false
           const systemTargets = systemTargetSuggestionsOf(state)
-          children.push(h('label', { key: 'instance', className: 'rd-editor__field' },
-            h('span', { className: 'rd-editor__field-label' }, 'SDK'),
-            h('select', { className: 'rd-editor__select', 'data-field': 'sdkId', disabled,
+          if (profiles.length || draft?.sdkProfileId) {
+            children.push(h('label', { key: 'profile', className: 'rd-editor__field' },
+              h('span', { className: 'rd-editor__field-label' }, '配置类型'),
+              h('select', { className: 'rd-editor__select', 'data-field': 'sdkProfileId', disabled, value: draft?.sdkProfileId ?? '',
+                onChange: event => changeProfile(event.currentTarget.value) },
+              h('option', { value: '' }, '通用命令'),
+              draft?.sdkProfileId && !profile ? h('option', { disabled: true, value: draft.sdkProfileId }, `类型不可用：${draft.sdkProfileId}`) : null,
+              ...profiles.map(item => h('option', { key: item.id, value: item.id }, item.name)))))
+          }
+          if (changeType && changeType.id === selectedId) children.push(h('div', { key: 'confirm-type', className: 'rd-field-row', role: 'alert' },
+            h('span', null, `切换为「${changeType.name}」会清空原命令、参数和类型字段。`),
+            h('button', { type: 'button', className: 'rd-button', 'data-role': 'type-cancel', onClick: () => setChangeType(null) }, '保留原配置'),
+            h('button', { type: 'button', className: 'rd-button', 'data-role': 'type-confirm', disabled, onClick: () => { applyEditTo(changeType.patch); setChangeType(null) } }, '切换类型')))
+          children.push(h('div', { key: 'instance', className: 'rd-editor__field' },
+            h('div', { className: 'rd-editor__env-head' },
+              h('label', { className: 'rd-editor__field-label', htmlFor: 'rd-editor-runtime' }, '运行于'),
+              Manager && onRefreshCatalog ? h('button', { type: 'button', ref: manageButton, className: 'rd-editor__env-mode',
+                disabled, 'data-role': 'manage-environments', onClick: () => { setChangeType(null); setManaging(true) } }, '管理环境和 SDK') : null),
+            h('select', { id: 'rd-editor-runtime', className: 'rd-editor__select', 'data-field': 'sdkId', disabled: disabled || state.settingsCorrupted,
               value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : '',
               onChange: event => selectSdkInstance(event.currentTarget.value) },
-            ...sdks.map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+            state.settingsCorrupted ? null : h('option', { value: '' }, '本机系统命令（不绑定 SDK）'),
+            ...sdks.filter(item => item.sdkId === draft?.sdkId || (item.type || 'generic') === (draft?.sdkProfileId || 'generic')).map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
             draft?.sdkId && !sdkKnown ? h('option', { key: '__stale', disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
             ...systemTargets.map(item => h('option', { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
             draft?.targetId && !draft?.sdkId && !systemTargets.some(item => item.value === draft.targetId)
               ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null)))
+          if (catalogError) children.push(h('span', { key: 'catalog-error', className: 'rd-editor__field-error', role: 'alert' }, '未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。'))
+          if (target?.type === 'ssh' || target?.type === 'docker-remote') {
+            children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, onChange: onProjectMapping, onRefreshCatalog }))
+          }
           if (draft?.sdkId && !sdkKnown) {
             children.push(h('span', { key: 'sdk-instance-error', className: 'rd-editor__field-error' },
               `实例不可用：${draft.sdkId}，请重新选择或解除绑定`))
           } else if (draft?.sdkId && sdkInstance && sdkInstance.type && draft.sdkProfileId && sdkInstance.type !== draft.sdkProfileId) {
             children.push(h('span', { key: 'sdk-instance-warning', className: 'rd-editor__field-help' },
               `实例类型 ${sdkInstance.type} 与模板 ${draft.sdkProfileId} 不一致`))
-          } else if (sdkInstance && sdkInstance.type && draft?.sdkProfileId) {
-            children.push(h('span', { key: 'sdk-instance-derived', className: 'rd-editor__field-help' },
-              `模板自动取实例类型：${profile?.name ?? draft.sdkProfileId}`))
-          }
-          // 模板下拉：有 SDK 实例时类型由实例的 type 自动派生，不要求重复选类型；
-          // 无实例目录时保留旧的纯模板选项。解除实例时模板显式清空，避免残留旧绑定。
-          if (!draft?.sdkId && (profiles.length || draft?.sdkProfileId) && sdks.length === 0) {
-            children.push(h('label', { key: 'profile', className: 'rd-editor__field' },
-              h('span', { className: 'rd-editor__field-label' }, '配置类型'),
-              h('select', { className: 'rd-editor__select', 'data-field': 'sdkProfileId', disabled, value: draft?.sdkProfileId ?? '',
-                onChange: event => {
-                  const next = profiles.find(item => item.id === event.currentTarget.value)
-                  if (next) updateTemplate(next, {})
-                  else applyEditTo({ sdkProfileId: null, sdkValues: {} })
-                } },
-              h('option', { value: '' }, '通用命令'),
-              draft?.sdkProfileId && !profile ? h('option', { disabled: true, value: draft.sdkProfileId }, `类型不可用：${draft.sdkProfileId}`) : null,
-              ...profiles.map(item => h('option', { key: item.id, value: item.id }, item.name)))))
           }
           if (profile) {
             const resolved = resolveSdkCommand(profile, 'run', draft.sdkValues)
@@ -775,8 +941,13 @@ export function createEditorView(h, hooks = {}) {
     ]))
 
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
-      h('div', { key: 'left', inert: deletion ? true : undefined, className: 'rd-editor__left' }, leftChildren),
-      h('div', { key: 'right', inert: deletion ? true : undefined, className: 'rd-editor__right' }, rightChildren),
+      h('div', { key: 'left', inert: deletion || managing ? true : undefined, className: 'rd-editor__left' }, leftChildren),
+      h('div', { key: 'right', inert: deletion || managing ? true : undefined, className: 'rd-editor__right' }, rightChildren),
+      managing ? h('div', { key: 'manager', className: 'rd-editor__manager', role: 'dialog', 'aria-modal': true, 'aria-label': '管理环境和 SDK' },
+        h('div', { className: 'rd-editor__detail-head' },
+          h('button', { type: 'button', className: 'rd-button', 'data-role': 'return-to-draft', disabled: managerBusy || refreshing, onClick: finishManagement }, refreshing ? '更新中…' : '返回运行配置'),
+          h('span', { className: 'rd-editor__detail-title' }, '管理环境和 SDK')),
+        h('div', { inert: refreshing ? true : undefined }, h(Manager, { embedded: true, initialType: draft?.sdkProfileId, initialTarget: target?.targetId, onBusy: setManagerBusy }))) : null,
       deletion ? h('div', { key: 'delete', className: 'rd-editor__shade' },
         h('div', { className: 'rd-editor__delete', role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': 'rd-delete-title', 'aria-describedby': 'rd-delete-note' },
           h('strong', { id: 'rd-delete-title' }, `${deletion.persisted ? '删除配置' : '丢弃草稿'}「${deletion.name}」？`),

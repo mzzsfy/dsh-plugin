@@ -11,8 +11,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSettingsStore, settingsPathOf } from '../src/lib/settings.mjs'
+import { BUILTIN_SDK_PROFILES } from '../src/model/builtin-sdk-profiles.js'
 
-import { targetDuplicateOf, targetPayloadOf, targetValidationOf, selectionOptions, sdkDraftOf, sdkTypeOptions, logMemoryParse, logMemoryFailureText } from '../src/client-settings-view.js'
+import { targetDuplicateOf, targetPayloadOf, targetValidationOf, selectionOptions, sdkDraftOf, sdkTypeOptions, logMemoryParse, logMemoryFailureText, sdkTypeLabelOf, sdkEnvironmentLabelOf } from '../src/client-settings-view.js'
 import { eventSourceStub, fakeFetch, observable, workspacesState } from './helpers/panel-harness.mjs'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 import { PACKAGE_ROOT } from '../scripts/build-client.mjs'
@@ -21,7 +22,7 @@ const DEFAULT_SETTINGS = () => ({ logMemoryLimitMiB: 16, min: 1, max: 256, defau
 
 function settingsRoutes(state) {
   return ({ path, method, body, search }) => {
-    if (path === '/sdk-profiles' && method === 'GET') return { ok: true, sdkProfiles: [] }
+    if (path === '/sdk-profiles' && method === 'GET') return { ok: true, sdkProfiles: state.sdkProfiles }
     if (path === '/docker-servers' && method === 'GET') return { ok: true, servers: [
       { serverId: 'local', name: '本机 Docker', transport: 'local' },
       { serverId: 'engine-dev', name: '开发引擎', transport: 'ssh', sshHost: 'dev-engine' },
@@ -29,7 +30,7 @@ function settingsRoutes(state) {
     if (path === '/targets' && method === 'POST') {
       const payload = JSON.parse(String(body ?? '{}')).target
       if (state.saveTargetSpy !== null) return state.saveTargetSpy(payload)
-      const target = { targetId: `t-${state.targets.length + 1}`, name: payload.name, type: payload.type }
+      const target = { targetId: `t-${state.targets.length + 1}`, name: payload.name, type: payload.type, ...payload }
       state.targets.push(target)
       state.writes.push({ path, method, payload })
       return { ok: true, target }
@@ -41,6 +42,7 @@ function settingsRoutes(state) {
       return { ok: true }
     }
     if (path === '/targets') return { ok: true, hostPlatform: 'win32', targets: state.targets.map((item) => ({ ...item })) }
+    if (path === '/sdks/test' && method === 'POST') return state.testSdk(JSON.parse(body))
     if (path === '/sdks' && method === 'POST') {
       const sdk = JSON.parse(String(body ?? '{}')).sdk
       state.writes.push({ path, method, sdk })
@@ -84,7 +86,7 @@ function settingsRoutes(state) {
       if (state.settingsReply !== null) return state.settingsReply
       return { ok: true, settings: { ...state.settings } }
     }
-    if (path === '/environments') return state.environments
+    if (path === '/environments' || path === '/environments?localOnly=true') return state.environments
     if (path === '/runs') return { ok: true, runs: [] }
     if (path === '/scan') return { ok: true, workspace: '/work/a', revision: 1, configs: [], groups: [], runs: [] }
     return { ok: true }
@@ -238,9 +240,11 @@ async function mountSettings(state) {
 const baseState = () => ({
   targets: [],
   sdks: [],
+  sdkProfiles: [],
   writes: [],
   saveSpy: null,
   saveTargetSpy: null,
+  saveSdkSpy: null,
   settings: DEFAULT_SETTINGS(),
   settingsReply: null,
   environments: {
@@ -295,7 +299,10 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   assert.equal(selected(), null)
   assert.equal(view.field('target-form-error'), null)
   await view.select(view.field('target-type'), 'wsl-bare')
+  assert.equal(view.field('target-distro').value, 'Ubuntu-24.04')
   await view.typeThenClick(view.field('target-cwd'), '/jobs', view.button('新建目标'))
+  const savedUntil = Date.now() + 5_000
+  while (view.document.querySelectorAll('[data-target-id]').length < 2 && Date.now() < savedUntil) await view.refresh()
   assert.equal(returned.length, 2)
   assert.notEqual(returned[1], id)
   assert.equal(selected(), null)
@@ -345,6 +352,12 @@ test('候选与文案:选择框保留当前值,SDK 草稿带出 bin,类型候选
   assert.deepEqual(sdkDraftOf({ id: 's', type: 'node', label: 'Node', bin: '/bin' }, { type: 'python', label: 'x', bin: '' }, false), { id: 's', type: 'python', label: 'Node', bin: '/bin', targetId: '' })
   assert.deepEqual(sdkDraftOf({ id: 's', type: 'node', label: 'Node', bin: '/bin', targetId: 'env-1' }, { type: 'generic', label: '', bin: '' }, false).targetId, 'env-1')
   assert.deepEqual(sdkTypeOptions([{ type: 'node' }, { type: 'bun' }, { type: 'node' }], 'generic'), ['node', 'bun', 'generic'])
+  assert.deepEqual(sdkTypeOptions([], 'generic', [{ id: 'builtin:node', builtin: true }, { id: 'custom-go', builtin: false }]), ['builtin:node', 'custom-go', 'generic'], '目录类型进入候选,值仍是目录 ID')
+  assert.equal(sdkTypeLabelOf('generic', []), '通用 SDK', 'generic 有可读中文文案,不把原始值当名称')
+  assert.equal(sdkTypeLabelOf('', []), '通用 SDK')
+  assert.equal(sdkTypeLabelOf('builtin:node', [{ id: 'builtin:node', name: 'Node.js', builtin: true }]), 'Node.js', '内置类型取目录名称')
+  assert.equal(sdkTypeLabelOf('custom-go', [{ id: 'custom-go', name: 'Go 工具链', builtin: false }]), 'Go 工具链', '自定义类型取目录名称')
+  assert.equal(sdkTypeLabelOf('builtin:java', []), 'builtin:java', '目录没有该类型时保留类型标识,不塌成无区分度的占位')
 })
 
 test('日志内存:解析三档与失败文案映射', () => {
@@ -361,9 +374,11 @@ test('日志内存:解析三档与失败文案映射', () => {
 
 // ---------- 挂载:环境探测、目标、SDK、日志内存上限 ----------
 
-test('设置区:执行环境三块探测结果如实渲染', async (t) => {
+test('设置区:打开目录不触发任何远端探测，明确点击才显示三块结果', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
+  assert.equal(view.calls.some(call => call.path.startsWith('/environments')), false)
+  await view.click(view.field('environment-reprobe'))
   const text = view.text()
   assert.match(text, /Ubuntu-24\.04、Debian/, 'WSL 可用并列出发行版')
   assert.match(text, /没有 docker/, '容器不可用写明原因')
@@ -464,6 +479,9 @@ test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中�
   state.targets = [
     { targetId: 'env-wsl', name: 'WSL 构建', type: 'wsl-bare', distro: 'Ubuntu-24.04', cwd: '/work' },
     { targetId: 'env-docker', name: '容器集群', type: 'docker-local', image: 'jdk', cwd: '/work' },
+    { targetId: '3f9a1c0d2e7b6a54', name: 'WSL 构建', type: 'wsl-bare', distro: 'Debian', cwd: '/work' },
+    { targetId: '8b2d4e6f0a1c3d5e', name: '构建机', type: 'docker-remote', sshHost: 'dev-a', image: 'node:22-alpine', cwd: '/work' },
+    { targetId: 'c7e2f4a6b8d0e1f3', name: '构建机', type: 'docker-remote', sshHost: 'dev-b', image: 'node:22-alpine', cwd: '/work' },
   ]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
@@ -471,12 +489,20 @@ test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中�
   const select = view.field('sdk-targetId')
   assert.ok(select !== null, 'SDK 表单有所属运行环境选择')
   assert.equal(select.value, '', '默认本机')
+  const options = [...select.querySelectorAll('option')]
   assert.deepEqual(
-    [...select.querySelectorAll('option')].map((option) => option.value),
-    ['', 'env-wsl', 'env-docker'],
-    '候选为本机加全部目标环境',
+    options.map((option) => option.value),
+    ['', ...state.targets.map((item) => item.targetId)],
+    '候选 value 恒为本机空串加全部环境 ID',
   )
-  assert.equal([...select.querySelectorAll('option')][0].textContent, '本机', '空选项显示本机')
+  assert.deepEqual(options.map((option) => option.textContent), [
+    '本机',
+    'WSL 构建 · WSL 直连 · Ubuntu-24.04',
+    '容器集群 · 运行容器 · 本机 Docker · jdk',
+    'WSL 构建 · WSL 直连 · Debian',
+    '构建机 · 运行容器 · SSH · dev-a · node:22-alpine',
+    '构建机 · 运行容器 · SSH · dev-b · node:22-alpine',
+  ], '选项显示名称、友好类型与区分参数,不把 ID 当名称')
 
   await view.type(view.field('sdk-id'), 'sdk-env')
   await view.type(view.field('sdk-bin'), '/usr/bin')
@@ -484,31 +510,46 @@ test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中�
   const created = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
   assert.equal(JSON.parse(String(created.body)).sdk.targetId, null, '默认本机落 null')
 
-  await view.select(select, 'env-wsl')
+  await view.select(select, '3f9a1c0d2e7b6a54')
+  assert.equal(select.value, '3f9a1c0d2e7b6a54', '显示名不改写 value:选中的仍是环境 ID')
   await view.type(view.field('sdk-id'), 'sdk-env-2')
   await view.type(view.field('sdk-bin'), '/usr/bin')
   await view.click(view.button('保存 SDK'))
   const bound = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
-  assert.equal(JSON.parse(String(bound.body)).sdk.targetId, 'env-wsl', '非空为环境 ID')
+  assert.equal(JSON.parse(String(bound.body)).sdk.targetId, '3f9a1c0d2e7b6a54', '非空为环境 ID')
+
+  await view.select(select, 'c7e2f4a6b8d0e1f3')
+  await view.type(view.field('sdk-id'), 'sdk-env-3')
+  await view.type(view.field('sdk-bin'), '/usr/local/bin')
+  await view.click(view.button('保存 SDK'))
+  const remote = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
+  assert.equal(JSON.parse(String(remote.body)).sdk.targetId, 'c7e2f4a6b8d0e1f3', '同名 SSH 环境按选中项落 ID')
 })
 
-test('设置区:SDK 行按「环境 · bin路径」显示,默认本机,环境已删时显示原始 ID', async t => {
+test('设置区:SDK 行按「环境 · 类型 · bin路径」显示,默认本机,环境已删时明确提示', async t => {
   const state = baseState()
   state.targets = [{ targetId: 'env-wsl', name: 'WSL 构建', type: 'wsl-bare', distro: 'Ubuntu-24.04', cwd: '/work' }]
+  state.sdkProfiles = [
+    { id: 'builtin:node', name: 'Node.js', builtin: true },
+    { id: 'custom-go', name: 'Go 工具链', builtin: false },
+  ]
   state.sdks = [
-    { id: 'sdk-local', type: 'node', label: 'Node 本机', bin: '/opt/node/bin', available: true, isDefault: false },
-    { id: 'sdk-bound', type: 'java', label: 'JDK 环境', bin: '/opt/jdk/bin', available: true, isDefault: false, targetId: 'env-wsl' },
-    { id: 'sdk-orphan', type: 'go', label: 'Go 失联', bin: '/opt/go/bin', available: true, isDefault: false, targetId: 'env-gone' },
+    { id: 'sdk-local', type: 'generic', label: '通用本机', bin: '/opt/node/bin', available: true, isDefault: false },
+    { id: 'sdk-bound', type: 'builtin:node', label: 'Node 环境', bin: '/opt/node/bin', available: true, isDefault: false, targetId: 'env-wsl' },
+    { id: 'sdk-custom', type: 'custom-go', label: 'Go 环境', bin: '/opt/go/bin', available: true, isDefault: false, targetId: 'env-wsl' },
+    { id: 'sdk-orphan', type: 'builtin:java', label: 'Java 失联', bin: '/opt/jdk/bin', available: true, isDefault: false, targetId: 'env-gone' },
   ]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
+  await view.click(view.button('SDK'))
   const rowName = (ariaLabel) => {
     const item = view.document.querySelector(`button[aria-label="${ariaLabel}"]`)?.closest('.rd-settings-item')
     return item?.querySelector('.rd-settings-name')?.textContent ?? ''
   }
-  assert.equal(rowName('删除 SDK Node 本机'), '本机 · /opt/node/bin', '无环境默认显示本机')
-  assert.equal(rowName('删除 SDK JDK 环境'), 'WSL 构建 · /opt/jdk/bin', '环境名来自目标列表')
-  assert.equal(rowName('删除 SDK Go 失联'), 'env-gone · /opt/go/bin', '环境已删时如实显示原始 ID')
+  assert.equal(rowName('删除 SDK 通用本机'), '本机 · 通用 SDK · /opt/node/bin', '无环境默认本机,generic 显示通用文案')
+  assert.equal(rowName('删除 SDK Node 环境'), 'WSL 构建 · WSL 直连 · Ubuntu-24.04 · Node.js · /opt/node/bin', '环境名 + 发行版 + 目录友好类型')
+  assert.equal(rowName('删除 SDK Go 环境'), 'WSL 构建 · WSL 直连 · Ubuntu-24.04 · Go 工具链 · /opt/go/bin', '自定义类型用目录名称')
+  assert.equal(rowName('删除 SDK Java 失联'), '环境已删除（原 ID：env-gone） · builtin:java · /opt/jdk/bin', '环境已删明确提示,未知类型保留原类型标识')
 })
 
 test('设置区:SDK 环境已删仍可带出原 ID,改回本机时落 null', async t => {
@@ -522,11 +563,13 @@ test('设置区:SDK 环境已删仍可带出原 ID,改回本机时落 null', asy
   await view.type(view.field('sdk-id'), 'sdk-bound')
   await view.refresh()
   assert.equal(select.value, 'env-gone', '输入条目 ID 后带出已删环境的原始 ID')
+  assert.equal(select.querySelector('option[value="env-gone"]').textContent, '环境已删除（原 ID：env-gone）', '已删环境的选项明确标明缺失,不退成本机')
   await view.type(view.field('sdk-bin'), '/opt/jdk/bin')
   await view.click(view.button('保存 SDK'))
   assert.match(view.field('sdk-form-error').textContent ?? '', /所选运行环境不存在/, '已删环境不发请求就地拦下')
   assert.equal(view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').length, 0, '环境无效不发保存请求')
   await view.select(select, '')
+  assert.equal(select.value, '', '用户显式改选本机才清空')
   await view.click(view.button('保存 SDK'))
   const saved = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
   assert.equal(JSON.parse(String(saved.body)).sdk.targetId, null, '改回本机落 null')
@@ -657,7 +700,7 @@ test('设置区:SDK 表单缺条目或 bin 就地拦,服务端拒绝把 reason �
   t.after(() => view.dispose())
   await view.click(view.button('SDK'))
   await view.click(view.button('保存 SDK'))
-  assert.match(view.field('sdk-form-error').textContent ?? '', /条目 ID/, '缺条目就地写明')
+  assert.match(view.field('sdk-form-error').textContent ?? '', /bin 目录/, '无需输入内部 ID，优先说明缺少目录')
   await view.type(view.field('sdk-id'), 'sdk-x')
   assert.equal(view.field('sdk-form-error'), null, '草稿一改残缺提示就清')
   await view.click(view.button('保存 SDK'))
@@ -668,6 +711,26 @@ test('设置区:SDK 表单缺条目或 bin 就地拦,服务端拒绝把 reason �
   await view.type(view.field('sdk-bin'), '/usr/bin')
   await view.click(view.button('保存 SDK'))
   assert.match(view.field('sdk-form-error').textContent ?? '', /重新加载/, '服务端拒绝文案带出口')
+})
+
+test('新建 SDK 无需手填内部 ID；编辑时保留标识且不另建条目', async t => {
+  const state = { ...baseState(), sdkProfiles: BUILTIN_SDK_PROFILES, sdks: [] }
+  const view = await mountSettings(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('SDK'))
+  assert.equal(view.field('sdk-id').closest('details').open, false)
+  await view.select(view.field('sdk-type'), 'node')
+  await view.type(view.field('sdk-bin'), '/opt/node/bin')
+  await view.click(view.button('保存 SDK'))
+  assert.equal(state.sdks.length, 1)
+  const id = state.sdks[0].id
+  assert.match(id, /^sdk-.+/)
+  assert.equal(state.sdks[0].label, 'Node.js')
+  await view.click(view.document.querySelector('[aria-label="编辑 SDK Node.js"]'))
+  await view.type(view.field('sdk-label'), '开发工具')
+  await view.type(view.field('sdk-bin'), '/opt/other/bin')
+  await view.click(view.button('保存 SDK'))
+  assert.deepEqual(state.sdks.map(row => [row.id, row.label, row.bin]), [[id, '开发工具', '/opt/other/bin']])
 })
 
 test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试', async (t) => {
@@ -708,6 +771,7 @@ test('设置区:容器类目标的占位提示与提交字段跟随类型联动'
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
   await view.select(view.field('target-type'), 'docker')
+  assert.equal(view.document.querySelectorAll('[data-settings="target-name"]').length, 1, '名称只出现在通用行，不重复为 name')
   assert.equal(view.field('target-sshHost'), null, '连接参数只在服务器管理中编辑')
   assert.equal(view.field('target-image').placeholder, '如 node:22-alpine', '镜像给示例')
   assert.equal(view.field('target-cwd').placeholder, '默认 /work', '工作目录说明默认值')
@@ -718,6 +782,29 @@ test('设置区:容器类目标的占位提示与提交字段跟随类型联动'
   const write = view.calls.filter((call) => call.path === '/targets' && call.method === 'POST').at(-1)
   const payload = JSON.parse(String(write.body)).target
   assert.deepEqual(payload, { type: 'docker', serverId: 'engine-dev', image: 'node:22-alpine', cwd: '/work' })
+})
+
+test('SDK 只在明确点击后检测指定实例，编辑保留环境变量和默认属性，保存清除旧结果', async t => {
+  const state = baseState()
+  const probes = []
+  state.sdkProfiles = BUILTIN_SDK_PROFILES
+  state.sdks = [{ id: 'node-linux', label: '脚本服务', bin: '/opt/node/bin', type: 'node', available: true, isDefault: true, env: { MODE: 'test' }, source: 'manual' }]
+  state.testSdk = args => { probes.push(args); return { ok: true, version: 'v24.0.0' } }
+  const view = await mountSettings(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('SDK'))
+  assert.deepEqual(probes, [])
+  const probe = view.document.querySelector('[aria-label="检测 脚本服务 版本"]')
+  assert.equal(probe.closest('li').querySelector('.rd-sdk-instance-name').textContent, '脚本服务')
+  await view.click(probe)
+  assert.deepEqual(probes, [{ sdkId: 'node-linux' }])
+  assert.equal(view.field('sdk-version').textContent, 'v24.0.0')
+  await view.click(view.document.querySelector('[aria-label="编辑 SDK 脚本服务"]'))
+  assert.equal(view.field('sdk-id').value, 'node-linux')
+  await view.type(view.field('sdk-bin'), '/opt/new/bin')
+  await view.click(view.button('保存 SDK'))
+  assert.deepEqual(state.writes.at(-1).sdk, { sdkId: 'node-linux', name: '脚本服务', binDir: '/opt/new/bin', targetId: null, type: 'node', env: { MODE: 'test' }, source: 'manual', isDefault: true })
+  assert.equal(view.field('sdk-version'), null)
 })
 
 test('设置区:新建 SDK 选中已有条目自动带出 bin,手改 bin 不被覆盖', async (t) => {
@@ -745,11 +832,17 @@ test('设置区:新建 SDK 选中已有条目自动带出 bin,手改 bin 不被�
 })
 
 test('设置区:新建 SDK 的类型来自真实候选,默认 generic 且手选不被覆盖', async (t) => {
-  const view = await mountSettings(baseState())
+  const view = await mountSettings({ ...baseState(), sdkProfiles: BUILTIN_SDK_PROFILES })
   await view.click(view.button('SDK'))
   const typeSelect = view.field('sdk-type')
   assert.equal(typeSelect.tagName, 'SELECT', 'SDK 类型是下拉选择')
-  assert.deepEqual([...typeSelect.querySelectorAll('option')].map((option) => option.value), ['', 'generic'], '无条目时只有 generic 候选')
+  const choices = [...typeSelect.options].map(option => option.value)
+  assert.equal(choices.length, BUILTIN_SDK_PROFILES.length + 1)
+  assert.equal(typeSelect.value, 'generic')
+  assert.equal(typeSelect.selectedOptions[0].textContent, '通用 SDK')
+  for (const profile of BUILTIN_SDK_PROFILES) {
+    assert.equal(typeSelect.querySelector(`option[value="${profile.id}"]`)?.textContent, profile.name)
+  }
   await view.type(view.field('sdk-id'), 'sdk-custom')
   await view.type(view.field('sdk-bin'), '/opt/custom/bin')
   await view.click(view.button('保存 SDK'))

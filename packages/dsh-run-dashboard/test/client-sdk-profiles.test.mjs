@@ -128,6 +128,25 @@ test('UI-04:进入 SDK 类型页才请求 /sdk-profiles,列表来自响应', asy
   await disposeAll(view)
 })
 
+test('内置 SDK 命令只读，复制后可以独立编辑且不保留内置标记', async () => {
+  const s = store([{ ...goProfile(), builtin: true }])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  try {
+    await view.click(view.field('sdk-profile-go'))
+    assert.equal(view.field('sdk-profile-delete').disabled, true)
+    assert.equal(view.field('sdk-profile-form').disabled, true)
+    await view.click(view.field('sdk-profile-copy'))
+    assert.equal(view.field('sdk-profile-form').disabled, false)
+    await view.click(view.field('sdk-profile-save'))
+    const [original, copy] = s.list()
+    assert.equal(original.builtin, true)
+    assert.equal(copy.id, 'go-copy')
+    assert.equal(copy.builtin, undefined)
+    assert.deepEqual(copy.build, original.build)
+  } finally { await disposeAll(view) }
+})
+
 test('UI-04:新增普通 CLI 类型走独立 POST,字段增删与可选/必填可编辑', async () => {
   const s = store([])
   const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })

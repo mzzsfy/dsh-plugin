@@ -368,14 +368,14 @@ test('渲染:统一 SDK 下拉严格限选现存系统环境', async () => {
     assert.ok(select !== null, '统一 SDK 下拉存在')
     assert.equal(select.tagName.toLowerCase(), 'select', '任意手填被控件挡掉')
     const options = [...select.querySelectorAll('option')]
-    assert.deepEqual(options.map((node) => node.getAttribute('value')), ['__system:t-local', '__system:t-docker'])
-    assert.deepEqual(options.map((node) => node.textContent), ['系统命令（本地 · 本机）', '系统命令（容器 · Docker）'])
+    assert.deepEqual(options.map((node) => node.getAttribute('value')), ['', '__system:t-local', '__system:t-docker'])
+    assert.deepEqual(options.map((node) => node.textContent), ['本机系统命令（不绑定 SDK）', '系统命令（本地 · 本机）', '系统命令（容器 · Docker）'])
     await view.typeInto(select, '__system:t-local')
-    assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, sdkProfileId: null, sdkValues: {}, targetId: 't-local' }])
-    // 目标列表为空:统一 SDK 下拉仍在
+    assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, targetId: 't-local' }])
+    // 目标列表为空时，仍能显式选不绑定 SDK 的本机命令。
     await view.render(renderState({ targets: [] }))
     const empty = view.inputOf('sdkId')
-    assert.deepEqual([...empty.querySelectorAll('option')].map((node) => node.getAttribute('value')), [])
+    assert.deepEqual([...empty.querySelectorAll('option')].map((node) => node.getAttribute('value')), [''])
     assert.equal(empty.value, '')
   } finally {
     await view.dispose()
@@ -398,7 +398,7 @@ test('渲染:草稿里的失效目标以禁用选项呈现,只能重选现存目
     assert.match(stale.textContent, /目标已不可用，请重选/)
     // 重选现存目标:禁用项消失
     await view.typeInto(select, '__system:t-local')
-    assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, sdkProfileId: null, sdkValues: {}, targetId: 't-local' }])
+    assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, targetId: 't-local' }])
     await view.render(renderState({
       configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, targetId: 't-gone', runnable: false, reason: 'target-deleted' }],
       draftTargetId: 't-local',
@@ -415,6 +415,7 @@ test('渲染:全局设置损坏时统一 SDK 下拉不提供目标建议', async
     await view.render(renderState({ settingsCorrupted: true }))
     const select = view.inputOf('sdkId')
     assert.ok(select !== null)
+    assert.equal(select.disabled, true)
     assert.deepEqual([...select.querySelectorAll('option')].map((node) => node.getAttribute('value')), [])
   } finally {
     await view.dispose()

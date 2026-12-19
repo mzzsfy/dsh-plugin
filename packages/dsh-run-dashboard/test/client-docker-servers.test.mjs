@@ -1,10 +1,17 @@
 // Docker 服务器与单一 Docker 目标(UI-05/06):选中 Docker 才按需读取服务器,
-// 服务器别名的新增、改名、删除与目标提交都走约定的数据面。
+// 服务器连接的新增、改名、删除、认证模式与测试信任流都走约定的数据面。
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
 import { createSettingsSection } from '../src/client-settings-view.js'
 import {
+  SSH_AUTH_DEFAULT,
+  SSH_AUTH_LABELS,
+  SSH_AUTH_MODES,
+  SSH_PORT_MAX,
+  SSH_PORT_MIN,
+  createDockerServers,
+  dockerServerDraftOf,
   dockerServerFailureText,
   dockerServerLabelOf,
   dockerServerOptions,
@@ -12,6 +19,7 @@ import {
   dockerServerValidationOf,
   dockerServersOf,
   dockerTargetPayloadOf,
+  sshPortPayloadOf,
 } from '../src/client-docker-servers.js'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 
@@ -34,6 +42,12 @@ function routesOf(state) {
     if (path === '/sdks') return { ok: true, items: [] }
     if (path === '/settings') return { ok: true, settings: { logMemoryLimitMiB: 16, min: 1, max: 256, default: 16 } }
     if (path === '/environments') return { wsl: { available: true, distros: ['Ubuntu'] }, docker: { available: false }, remote: [] }
+    if (path === '/docker-servers/test' && method === 'POST') {
+      const server = JSON.parse(String(body)).server
+      state.testWrites.push(server)
+      if (state.testReply !== null) return state.testReply
+      return state.testBehavior(server)
+    }
     if (path === '/docker-servers' && method === 'GET') {
       state.serverReads += 1
       if (state.serverReply !== null) return state.serverReply
@@ -47,11 +61,11 @@ function routesOf(state) {
       const existing = state.servers.find(item => item.serverId === currentId)
       const row = existing === undefined
         ? { serverId: `ssh-${++state.serverSeq}`, ...server }
-        : { ...existing, ...server }
+        : { ...existing, ...server, password: undefined, passwordConfigured: server.password !== undefined || existing.passwordConfigured === true }
       if (existing === undefined) state.servers.push(row)
       else state.servers = state.servers.map(item => (item.serverId === row.serverId ? row : item))
       state.lastServerId = row.serverId
-      return { ok: true, serverId: row.serverId, servers: state.servers.map(item => ({ ...item })) }
+      return { ok: true, serverId: row.serverId, servers: state.servers.map(({ password, ...rest }) => ({ passwordConfigured: password !== undefined, ...rest })) }
     }
     if (path === '/docker-servers' && method === 'DELETE') {
       const id = new URLSearchParams(search).get('serverId')
@@ -140,14 +154,20 @@ const baseState = () => ({
   serverReply: null,
   serverWriteReply: null,
   serverDeleteReply: null,
+  testWrites: [],
+  testReply: null,
+  testBehavior: () => ({ ok: true, version: '27.0.3' }),
 })
+
+const PASSWORD_OK = { name: 'p', sshHost: '10.0.0.2', auth: 'password', username: 'ops', port: 22 }
+const KEY_OK = { name: 'k', sshHost: '10.0.0.2', auth: 'key', username: 'ops', port: 22, identityFile: '/home/ops/.ssh/id_ed25519' }
 
 test('Windows 将 WSLC 并入运行容器，保留原执行协议和工作目录', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
   const options = [...view.field('target-type').querySelectorAll('option')]
-  assert.deepEqual(options.map(option => option.textContent), ['本机', 'WSL 直连', '运行容器'])
+  assert.deepEqual(options.map(option => option.textContent), ['本机', 'WSL 直连', 'SSH 主机', '运行容器'])
   await view.select(view.field('target-type'), 'docker')
   await view.select(view.field('target-serverId'), 'wslc')
   assert.equal(view.field('target-serverId').querySelectorAll('option[value="wslc"]').length, 1)
@@ -161,10 +181,34 @@ for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即�
   const state = { ...baseState(), hostPlatform, targets: [{ type: 'wslc', name: '旧容器', targetId: 'old' }] }
   const view = await mount(state)
   t.after(() => view.dispose())
-  assert.deepEqual([...view.field('target-type').options].map(item => item.textContent), ['本机', '运行容器'])
+  assert.deepEqual([...view.field('target-type').options].map(item => item.textContent), ['本机', 'SSH 主机', '运行容器'])
   await view.select(view.field('target-type'), 'docker')
   assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'local', 'ssh-dev'])
   assert.doesNotMatch(view.text(), /WSL|旧容器/i)
+})
+
+test('SSH 主机与容器复用 SSH 连接，隔离主机和容器的目录，不强制填镜像', async t => {
+  const view = await mount(baseState())
+  t.after(() => view.dispose())
+  await view.select(view.field('target-type'), 'docker')
+  await view.type(view.field('target-cwd'), '/app')
+  await view.select(view.field('target-type'), 'ssh')
+  assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'ssh-dev'])
+  assert.equal(view.field('target-image'), null)
+  assert.equal(view.field('target-cwd').value, '')
+  await view.select(view.field('target-serverId'), 'ssh-dev')
+  await view.type(view.field('target-cwd'), 'D:/local')
+  await view.click(view.button('新建目标'))
+  assert.match(view.field('target-form-error').textContent, /远端项目目录/)
+  await view.type(view.field('target-cwd'), '/srv/project')
+  await view.select(view.field('target-type'), 'docker')
+  assert.equal(view.field('target-cwd').value, '/app')
+  assert.equal(view.field('target-serverId').value, 'ssh-dev')
+  await view.select(view.field('target-type'), 'ssh')
+  assert.equal(view.field('target-cwd').value, '/srv/project')
+  await view.click(view.button('新建目标'))
+  const write = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
+  assert.deepEqual(JSON.parse(write.body).target, { type: 'ssh', cwd: '/srv/project', serverId: 'ssh-dev' })
 })
 
 test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 serverId 且不带 sshHost', async t => {
@@ -217,12 +261,15 @@ test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层�
   assert.deepEqual(first, { name: '测试机', transport: 'ssh', sshHost: 'qa-alias' })
   assert.equal(view.field('target-serverId').value, 'ssh-1', '新增后目标下拉选中新服务器')
   state.serverEditSelector = () => state.lastServerId
+  assert.match(view.text(), /测试机 · SSH qa-alias/, '别名模式列表不带用户与端口')
 
   await view.click([...view.host.querySelectorAll('[data-docker-server-id] button')].find(node => node.textContent.includes('测试机')))
   await view.type(view.field('docker-server-name'), '测试机改名')
   assert.equal(view.field('docker-server-ssh-host').disabled, true, '改名不得改变连接身份')
+  assert.equal(view.field('docker-server-auth').disabled, true, '选中已有后认证方式只读')
   await view.click(view.field('docker-server-save'))
   assert.equal(state.serverWrites.at(-1).name, '测试机改名', '改名走同一 POST 接口')
+  assert.equal(Object.prototype.hasOwnProperty.call(state.serverWrites.at(-1), 'auth'), false, '别名模式载荷不带认证键')
   assert.match(view.text(), /测试机改名 · SSH qa-alias/)
 
   await view.click(view.field('docker-server-remove'))
@@ -234,14 +281,14 @@ test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层�
   await view.click(view.field('docker-server-ssh-dev'))
   state.serverDeleteReply = { ok: false, reason: 'server-in-use', field: 'serverId' }
   await view.click(view.field('docker-server-remove'))
-  assert.match(view.field('docker-server-error').textContent, /server-in-use/)
+  assert.match(view.field('docker-server-error').textContent, /Docker 服务器仍被目标引用/)
   state.serverDeleteReply = null
 
   const firstOptions = [...view.field('target-serverId').querySelectorAll('option')].map(option => option.value)
   assert.deepEqual(firstOptions, ['', 'wslc', 'local', 'ssh-dev'])
 })
 
-test('服务器接口错误按字段与 reason 就地显示,不提交目标', async t => {
+test('别名模式保存失败按字段与 reason 就地显示,不提交目标', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
@@ -270,22 +317,444 @@ test('服务器接口错误按字段与 reason 就地显示,不提交目标', as
   assert.equal(beforeSave, 0, '服务器错误与修复过程不提交目标')
 })
 
-test('Docker 服务器与目标载荷纯函数', () => {
-  assert.deepEqual(dockerServersOf({ ok: true, servers: [LOCAL_SERVER, SSH_SERVER] }), [LOCAL_SERVER, SSH_SERVER])
-  assert.deepEqual(dockerServersOf({ ok: false, servers: [LOCAL_SERVER] }), [])
-  assert.deepEqual(dockerServerOptions([LOCAL_SERVER, SSH_SERVER], 'kept'), ['local', 'ssh-dev', 'kept'])
-  assert.equal(dockerServerLabelOf(LOCAL_SERVER), '本机 Docker')
-  assert.equal(dockerServerLabelOf(SSH_SERVER), '研发引擎 · SSH dev-alias')
-  assert.deepEqual(dockerServerPayloadOf({ name: ' 研发引擎 ', sshHost: ' dev-alias ' }), { name: '研发引擎', transport: 'ssh', sshHost: 'dev-alias' })
+test('密码模式:完整载荷,host-key-untrusted 后先信任再保存,身份变化作废指纹', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('docker-servers-manage'))
+  state.serverEditSelector = () => null
+
+  await view.click(view.field('docker-server-new'))
+  assert.equal(view.field('docker-server-password'), null, '未选密码模式不出现口令框')
+  await view.select(view.field('docker-server-auth'), 'password')
+  assert.equal(view.field('docker-server-password').type, 'password', '口令框是密码形态')
+  assert.deepEqual([...view.field('docker-server-auth').querySelectorAll('option')].map(item => item.value), SSH_AUTH_MODES)
+  assert.deepEqual([...view.field('docker-server-auth').querySelectorAll('option')].map(item => item.textContent), SSH_AUTH_MODES.map(mode => SSH_AUTH_LABELS[mode]))
+
+  state.testReply = { ok: false, reason: 'host-key-untrusted', hostFingerprint: 'SHA256:test-fingerprint' }
+  await view.type(view.field('docker-server-name'), '密码机')
+  await view.type(view.field('docker-server-ssh-host'), ' 10.0.0.2 ')
+  await view.type(view.field('docker-server-port'), '2222')
+  await view.type(view.field('docker-server-username'), 'ops')
+  await view.type(view.field('docker-server-password'), 'secret-pass')
+  await view.click(view.field('docker-server-save'))
+  assert.equal(view.field('docker-server-error').textContent, '请先测试连接并信任主机指纹', '未测试的密码服务器不能保存')
+  assert.equal(state.serverWrites.length, 0)
+
+  await view.click(view.field('docker-server-test'))
+  assert.deepEqual(state.testWrites.at(-1), { name: '密码机', transport: 'ssh', sshHost: '10.0.0.2', auth: 'password', username: 'ops', port: 2222, password: 'secret-pass' }, '测试载荷带完整密码模式字段')
+  const fingerprint = view.field('docker-server-fingerprint')
+  assert.equal(fingerprint.textContent, 'SHA256:test-fingerprint', '指纹原文单独展示供核对')
+  assert.ok(view.text().includes('首次连接'), '给出核对指引')
+  assert.match(view.text(), /密码由 DSH 宿主凭据服务保管/, '提示走宿主凭据服务口径')
+
+  await view.click(view.field('docker-server-trust'))
+  assert.equal(view.field('docker-server-trusted')?.textContent, '已信任指纹 SHA256:test-fingerprint，请再次「测试连接」确认后保存')
+
+  // 身份一变指纹立即作废:改端口后必须重新走测试信任
+  await view.type(view.field('docker-server-port'), '2200')
+  assert.equal(view.field('docker-server-trusted'), null, '端口变化作废已信任状态')
+  state.testReply = { ok: false, reason: 'host-key-untrusted', hostFingerprint: 'SHA256:test-fingerprint' }
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-fingerprint').textContent, 'SHA256:test-fingerprint', '端口变化后重新进入信任流程')
+  await view.click(view.field('docker-server-trust'))
+  state.testReply = null
+  await view.click(view.field('docker-server-test'))
+  assert.equal(state.testWrites.at(-1).port, 2200, '改后的端口进测试载荷')
+  assert.equal(view.field('docker-server-test-ok')?.textContent, '连接成功 · Docker 27.0.3')
+  assert.equal(state.testWrites.at(-1).hostFingerprint, 'SHA256:test-fingerprint', '测试载荷带已信任指纹')
+  await view.click(view.field('docker-server-save'))
+  assert.deepEqual(state.serverWrites.at(-1), { name: '密码机', transport: 'ssh', sshHost: '10.0.0.2', auth: 'password', username: 'ops', port: 2200, password: 'secret-pass', hostFingerprint: 'SHA256:test-fingerprint' }, '保存载荷含指纹与密码')
+  assert.equal(view.field('target-serverId').value, 'ssh-1')
+  assert.match(view.text(), /密码机 · SSH ops@10\.0\.0\.2:2200/, '显式登录在列表显示 用户@主机:端口')
+
+  // 重新打开:口令不回填,提示可留空复用;改名不带指纹与口令
+  await view.click([...view.host.querySelectorAll('[data-docker-server-id] button')].find(node => node.textContent.includes('密码机')))
+  assert.equal(view.field('docker-server-password').value, '', '口令不回填')
+  assert.equal(view.field('docker-server-password').placeholder, '留空复用已保存的密码')
+  assert.equal(view.field('docker-server-auth').value, 'password')
+  await view.type(view.field('docker-server-password'), '')
+  await view.type(view.field('docker-server-name'), '密码机改名')
+  await view.click(view.field('docker-server-save'))
+  const rename = state.serverWrites.at(-1)
+  assert.deepEqual(rename, { name: '密码机改名', transport: 'ssh', sshHost: '10.0.0.2', auth: 'password', username: 'ops', port: 2200, hostFingerprint: 'SHA256:test-fingerprint' }, '已保存口令留空即复用,密码与指纹均保留')
+})
+
+test('密码模式失败文案:变更指纹就地清除,异常原文不回显', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('docker-servers-manage'))
+  state.serverEditSelector = () => null
+  await view.click(view.field('docker-server-new'))
+  await view.select(view.field('docker-server-auth'), 'password')
+  await view.type(view.field('docker-server-name'), '密码机')
+  await view.type(view.field('docker-server-ssh-host'), '10.0.0.2')
+  await view.type(view.field('docker-server-username'), 'ops')
+  await view.type(view.field('docker-server-password'), 'wrong')
+
+  state.testReply = { ok: false, reason: 'ssh-auth-failed', message: 'Permission denied (publickey,password) for wrong user from 10.0.0.2 port 22 ssh2' }
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-test-error').textContent, 'SSH 认证失败，请检查用户名、密码或密钥', '译成友好文案,兼顾私钥模式')
+  assert.doesNotMatch(view.text(), /Permission denied/, '异常原文不回显')
+
+  state.testReply = { ok: false, reason: 'host-key-changed', hostFingerprint: 'SHA256:new-fp' }
+  await view.type(view.field('docker-server-password'), 'secret-pass')
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-test-error').textContent, '主机指纹与已信任的不一致，连接已被拒绝。若确认服务器重装过，请删除该服务器后重新添加并核对新指纹')
+  assert.equal(view.field('docker-server-trust'), null, '变更指纹不给一键信任')
+  state.testReply = null
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-test-ok')?.textContent, '连接成功 · Docker 27.0.3', '原指纹已随变更清除,重测通过')
+
+  for (const [reason, expected] of [
+    ['ssh-unreachable', '无法连到主机'],
+    ['docker-missing', '没有可用的 Docker'],
+    ['credentials-unavailable', '宿主凭据服务不可用'],
+    ['invalid-password', '密码不合法'],
+  ]) {
+    state.testReply = { ok: false, reason, message: `raw ${reason} internals` }
+    await view.click(view.field('docker-server-test'))
+    assert.equal(view.field('docker-server-test-error') !== null, true, `${reason} 有就地错误`)
+    assert.doesNotMatch(view.field('docker-server-test-error').textContent, new RegExp(reason), `${reason} 内部码不回显`)
+    assert.ok(view.field('docker-server-test-error').textContent.length > 4)
+  }
+  state.testReply = null
+})
+
+test('私钥模式:必填私钥路径,证书可选,路径手改不加锁,失败给指引', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('docker-servers-manage'))
+  state.serverEditSelector = () => null
+  await view.click(view.field('docker-server-new'))
+  await view.select(view.field('docker-server-auth'), 'key')
+  await view.type(view.field('docker-server-name'), '私钥机')
+  await view.type(view.field('docker-server-ssh-host'), '10.0.0.2')
+  await view.type(view.field('docker-server-username'), 'ops')
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-error').textContent, '请先填写私钥路径', '私钥路径必填')
+  assert.equal(state.testWrites.length, 0)
+  await view.type(view.field('docker-server-identity-file'), '/home/ops/.ssh/id_ed25519')
+  await view.type(view.field('docker-server-certificate-file'), '/home/ops/.ssh/id_ed25519-cert.pub')
+  state.testReply = { ok: false, reason: 'identity-file-unreadable', message: 'stat /home/ops/.ssh/id_ed25519: no such file' }
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-test-error').textContent, '私钥文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限')
+  assert.doesNotMatch(view.text(), /stat \/home/)
+  state.testReply = { ok: false, reason: 'certificate-file-unreadable', message: 'open cert: eacces' }
+  await view.click(view.field('docker-server-test'))
+  assert.match(view.field('docker-server-test-error').textContent, /证书文件不可读/)
+  state.testReply = { ok: false, reason: 'host-key-unknown', message: 'Host key verification failed.' }
+  await view.click(view.field('docker-server-test'))
+  assert.match(view.field('docker-server-test-error').textContent, /系统 OpenSSH 尚未信任该主机/)
+  state.testReply = null
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-test-ok')?.textContent, '连接成功 · Docker 27.0.3')
+  assert.deepEqual(state.testWrites.at(-1), { name: '私钥机', transport: 'ssh', sshHost: '10.0.0.2', auth: 'key', username: 'ops', port: 22, identityFile: '/home/ops/.ssh/id_ed25519', certificateFile: '/home/ops/.ssh/id_ed25519-cert.pub' })
+  assert.equal(view.field('docker-server-fingerprint'), null, '私钥模式不采集指纹')
+  await view.click(view.field('docker-server-save'))
+  assert.deepEqual(state.serverWrites.at(-1), { name: '私钥机', transport: 'ssh', sshHost: '10.0.0.2', auth: 'key', username: 'ops', port: 22, identityFile: '/home/ops/.ssh/id_ed25519', certificateFile: '/home/ops/.ssh/id_ed25519-cert.pub' })
+  assert.equal(view.field('target-serverId').value, 'ssh-1')
+  await view.click([...view.host.querySelectorAll('[data-docker-server-id] button')].find(node => node.textContent.includes('私钥机')))
+  assert.equal(view.field('docker-server-identity-file').disabled, false, '选中已有后文件路径可改')
+  assert.equal(view.field('docker-server-auth').disabled, true, '认证方式锁定')
+})
+
+test('agent 模式:无凭据字段,测试失败给 agent 指引,保存载荷最简', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('docker-servers-manage'))
+  state.serverEditSelector = () => null
+  await view.click(view.field('docker-server-new'))
+  await view.select(view.field('docker-server-auth'), 'agent')
+  await view.type(view.field('docker-server-name'), '代理机')
+  await view.type(view.field('docker-server-ssh-host'), '10.0.0.2')
+  await view.type(view.field('docker-server-username'), 'ops')
+  assert.equal(view.field('docker-server-password'), null, 'agent 模式没有口令框')
+  assert.equal(view.field('docker-server-identity-file'), null, 'agent 模式没有文件字段')
+  state.testReply = { ok: false, reason: 'ssh-agent-unavailable', message: 'SSH_AUTH_SOCK not set' }
+  await view.click(view.field('docker-server-test'))
+  assert.match(view.field('docker-server-test-error').textContent, /ssh-agent 不可用/)
+  assert.doesNotMatch(view.text(), /SSH_AUTH_SOCK/)
+  state.testReply = null
+  await view.click(view.field('docker-server-test'))
+  assert.equal(view.field('docker-server-test-ok') !== null, true)
+  await view.click(view.field('docker-server-save'))
+  assert.deepEqual(state.serverWrites.at(-1), { name: '代理机', transport: 'ssh', sshHost: '10.0.0.2', auth: 'agent', username: 'ops', port: 22 })
+  assert.equal(view.field('target-serverId').value, 'ssh-1')
+})
+
+test('切换认证方式清掉另一模式残留,口令不带入新服务器', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('docker-servers-manage'))
+  state.serverEditSelector = () => null
+
+  await view.click(view.field('docker-server-new'))
+  await view.select(view.field('docker-server-auth'), 'password')
+  await view.type(view.field('docker-server-name'), '先填密码')
+  await view.type(view.field('docker-server-ssh-host'), '10.0.0.2')
+  await view.type(view.field('docker-server-username'), 'ops')
+  await view.type(view.field('docker-server-password'), 'ghost-pass')
+  await view.select(view.field('docker-server-auth'), 'agent')
+  await view.click(view.field('docker-server-test'))
+  assert.equal(state.testWrites.at(-1).password, undefined, '切走密码后口令不进 agent 载荷')
+  await view.click(view.field('docker-server-save'))
+  assert.deepEqual(state.serverWrites.at(-1), { name: '先填密码', transport: 'ssh', sshHost: '10.0.0.2', auth: 'agent', username: 'ops', port: 22 }, '保存不落幽灵口令')
+
+  // 新增时草稿归零:上一台的口令与指纹不带入
+  await view.click(view.field('docker-server-new'))
+  assert.equal(view.field('docker-server-password'), null, '新草稿回到别名模式')
+  assert.equal(view.field('docker-server-name').value, '')
+  await view.select(view.field('docker-server-auth'), 'password')
+  assert.equal(view.field('docker-server-password').value, '', '上一台的口令不带入')
+  assert.equal(view.field('docker-server-fingerprint'), null, '上一台的指纹不带入')
+  await view.type(view.field('docker-server-name'), '第二台')
+  await view.type(view.field('docker-server-ssh-host'), '10.0.0.3')
+  await view.type(view.field('docker-server-username'), 'ops2')
+  await view.type(view.field('docker-server-password'), 'own-pass')
+  await view.click(view.field('docker-server-test'))
+  assert.deepEqual(state.testWrites.at(-1).password, 'own-pass', '第二台用自己的口令')
+})
+
+test('SSH 口径纯函数:端口归一、草稿转载荷、校验与失败文案', () => {
+  assert.equal(sshPortPayloadOf(''), 22)
+  assert.equal(sshPortPayloadOf(' 2222 '), 2222)
+  assert.equal(sshPortPayloadOf('0'), null)
+  assert.equal(sshPortPayloadOf(String(SSH_PORT_MAX + 1)), null)
+  assert.equal(sshPortPayloadOf(SSH_PORT_MIN), SSH_PORT_MIN)
+  assert.equal(sshPortPayloadOf(SSH_PORT_MAX), SSH_PORT_MAX)
+  assert.equal(sshPortPayloadOf('abc'), null)
+
+  assert.deepEqual(dockerServerDraftOf(null), { name: '', auth: 'default', sshHost: '', port: '22', username: '', password: '', passwordConfigured: false, identityFile: '', certificateFile: '', hostFingerprint: '' })
+  assert.deepEqual(dockerServerDraftOf({ name: 'x', transport: 'ssh', sshHost: 'h', auth: 'password', username: 'u', port: 2222, password: 'no-leak', passwordConfigured: true, hostFingerprint: 'SHA256:fp' }).password, '')
+  assert.equal(dockerServerDraftOf({ name: 'x', auth: 'unknown' }).auth, 'default')
+
+  assert.deepEqual(dockerServerPayloadOf({ name: ' 别名 ', sshHost: ' dev-alias ' }), { name: '别名', transport: 'ssh', sshHost: 'dev-alias' })
+  assert.deepEqual(dockerServerPayloadOf({ name: 'p', sshHost: 'h', auth: 'password', username: 'u', port: ' 22 ', password: 'pw', hostFingerprint: ' SHA256:fp ' }), { name: 'p', transport: 'ssh', sshHost: 'h', auth: 'password', username: 'u', port: 22, password: 'pw', hostFingerprint: 'SHA256:fp' })
+  assert.deepEqual(dockerServerPayloadOf({ name: 'p', sshHost: 'h', auth: 'password', username: 'u', port: '', password: 'pw' }), { name: 'p', transport: 'ssh', sshHost: 'h', auth: 'password', username: 'u', port: 22, password: 'pw' })
+  assert.deepEqual(dockerServerPayloadOf({ name: 'p', sshHost: 'h', auth: 'password', username: 'u', port: '', password: '', passwordConfigured: true }), { name: 'p', transport: 'ssh', sshHost: 'h', auth: 'password', username: 'u', port: 22 })
+  assert.deepEqual(dockerServerPayloadOf({ name: 'k', sshHost: 'h', auth: 'key', username: 'u', port: 22, identityFile: ' /key ', certificateFile: '' }), { name: 'k', transport: 'ssh', sshHost: 'h', auth: 'key', username: 'u', port: 22, identityFile: '/key' })
+  assert.deepEqual(dockerServerPayloadOf({ name: 'a', sshHost: 'h', auth: 'agent', username: 'u', port: 22, password: 'ghost', identityFile: 'ghost', hostFingerprint: 'SHA256:ghost' }), { name: 'a', transport: 'ssh', sshHost: 'h', auth: 'agent', username: 'u', port: 22 })
+
   assert.deepEqual(dockerServerValidationOf({ name: '', sshHost: 'x' }), { ok: false, field: 'name', text: '请先填写服务器名称' })
   assert.deepEqual(dockerServerValidationOf({ name: 'x', sshHost: '' }), { ok: false, field: 'sshHost', text: '请先填写 SSH 连接别名' })
+  assert.deepEqual(dockerServerValidationOf({ name: 'x', sshHost: '' }), { ok: false, field: 'sshHost', text: '请先填写 SSH 连接别名' })
+  assert.deepEqual(dockerServerValidationOf({ name: 'x', sshHost: '', auth: 'password' }), { ok: false, field: 'sshHost', text: '请先填写主机名或 IP' })
+  assert.deepEqual(dockerServerValidationOf({ ...PASSWORD_OK }), { ok: false, field: 'password', text: '请先填写密码' })
+  assert.equal(dockerServerValidationOf({ ...PASSWORD_OK, password: 'pw' }).field, 'hostFingerprint')
+  assert.deepEqual(dockerServerValidationOf({ ...PASSWORD_OK, password: 'pw' }, { requireTrustedFingerprint: false }), { ok: true })
+  assert.equal(dockerServerValidationOf({ ...PASSWORD_OK, passwordConfigured: true }).field, 'hostFingerprint', '已存口令留空可过')
+  assert.deepEqual(dockerServerValidationOf({ ...PASSWORD_OK, password: 'pw', hostFingerprint: 'SHA256:fp' }), { ok: true })
+  assert.equal(dockerServerValidationOf({ ...PASSWORD_OK, port: 'bad', password: 'pw', hostFingerprint: 'f' }).field, 'port')
+  assert.equal(dockerServerValidationOf({ ...PASSWORD_OK, password: 'pw', hostFingerprint: 'f', username: '' }).field, 'username')
+  assert.equal(dockerServerValidationOf({ ...KEY_OK, identityFile: '' }).field, 'identityFile')
+  assert.deepEqual(dockerServerValidationOf(KEY_OK), { ok: true })
+  assert.deepEqual(dockerServerValidationOf({ ...KEY_OK, certificateFile: 'c' }), { ok: true })
+  assert.deepEqual(dockerServerValidationOf({ sshHost: 'h', auth: 'agent', username: 'u', port: 22 }), { ok: false, field: 'name', text: '请先填写服务器名称' })
+  assert.deepEqual(dockerServerValidationOf({ name: 'a', sshHost: 'h', auth: 'agent', username: 'u', port: 22 }), { ok: true })
+
   assert.equal(dockerServerFailureText({ ok: false, reason: 'dup', field: 'name' }), '服务器名称不合法')
   assert.equal(dockerServerFailureText({ ok: false, reason: 'dup', field: 'sshHost' }), 'SSH 连接别名不合法')
-  assert.equal(dockerServerFailureText({ ok: false, reason: 'dup', field: 'serverId' }), 'dup')
+  assert.equal(dockerServerFailureText({ ok: false, reason: 'host-key-changed', message: 'raw' }), '主机指纹与已信任的不一致，连接已被拒绝。若确认服务器重装过，请删除该服务器后重新添加并核对新指纹')
+  assert.equal(dockerServerFailureText({ ok: false, reason: 'host-key-unknown', message: 'raw' }), '系统 OpenSSH 尚未信任该主机，请先在 DSH 所在主机手动 ssh 登录一次并确认指纹')
+  assert.equal(dockerServerFailureText({ ok: false, reason: 'unknown-reason', message: 'ENOENT weird internals' }), 'Docker 服务器操作失败，请重试', '未知原因给统一出口,不回显原文')
+
   assert.deepEqual(dockerTargetPayloadOf({ name: ' 构建 ', serverId: 'ssh-dev', image: ' img ', cwd: '', sshHost: 'must-not-leak' }), {
     type: 'docker', name: '构建', serverId: 'ssh-dev', image: 'img', cwd: '/work',
   })
   assert.deepEqual(dockerTargetPayloadOf({ type: 'docker', serverId: 'local', image: 'img' }), {
     type: 'docker', serverId: 'local', image: 'img', cwd: '/work',
   })
+  assert.equal(SSH_AUTH_DEFAULT === 'default' && SSH_AUTH_MODES.length === 4, true)
+})
+
+async function mountManager(props = {}) {
+  enableAct()
+  const dom = installDom()
+  const React = loadReact()
+  const ReactDOM = loadReactDom()
+  const h = React.createElement
+  const hooks = { useState: React.useState, useEffect: React.useEffect, useCallback: React.useCallback, useRef: React.useRef }
+  const calls = []
+  const request = async (path, init = {}) => {
+    calls.push({ path, method: init.method ?? 'GET', body: init.body ?? null })
+    return props.handler ? props.handler(path, init) : { ok: true }
+  }
+  const Manager = createDockerServers({ h, hooks, request, toolIcon: () => null })
+  const host = dom.document.createElement('div')
+  dom.document.body.appendChild(host)
+  const root = ReactDOM.createRoot(host)
+  const saved = []
+  await React.act(async () => {
+    root.render(h(Manager, { ...props, onSaved: id => saved.push(id) }))
+    for (let index = 0; index < 10; index += 1) await new Promise(done => setTimeout(done, 0))
+  })
+  await settleOnce(React, 10)
+  const view = {
+    call: calls,
+    saved,
+    text: () => host.textContent ?? '',
+    field: name => host.querySelector(`[data-settings="${name}"]`),
+    button: label => [...host.querySelectorAll('button')].find(node => (node.textContent ?? '').trim() === label),
+    async type(node, value) {
+      await React.act(async () => {
+        Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(node, value)
+        node.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      })
+      await settleOnce(React, 6)
+    },
+    async select(node, value) {
+      await React.act(async () => {
+        Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value')?.set?.call(node, value)
+        node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      })
+      await settleOnce(React, 10)
+    },
+    async click(node) {
+      assert.ok(node !== null && node !== undefined, '要点击的节点存在')
+      await React.act(async () => {
+        node.click()
+        for (let index = 0; index < 10; index += 1) await new Promise(done => setTimeout(done, 0))
+      })
+      await settleOnce(React, 10)
+    },
+    async dispose() {
+      await React.act(async () => root.unmount())
+      host.remove()
+      dom.restore()
+      disableAct()
+    },
+  }
+  return view
+}
+
+test('直接连接模式:显示 SSH 连接管理并隐藏本机引擎,仅 SSH 登录可复用', async t => {
+  const view = await mountManager({
+    servers: [LOCAL_SERVER, SSH_SERVER],
+    selectedId: 'local',
+    direct: true,
+    handler: () => ({ ok: true }),
+  })
+  t.after(() => view.dispose())
+  assert.doesNotMatch(view.text(), /本机 Docker/)
+  assert.equal(view.field('docker-server-local'), null)
+  assert.ok(view.text().includes('SSH 连接'))
+  assert.equal(view.field('docker-server-test').disabled, false, 'SSH 连接测试可用')
+  assert.equal(view.field('docker-server-save').disabled, false, 'SSH 连接可保存')
+  await view.click(view.field('docker-server-new'))
+  await view.type(view.field('docker-server-name'), '别名直连')
+  await view.type(view.field('docker-server-ssh-host'), 'dev-alias')
+  await view.click(view.field('docker-server-test'))
+  assert.equal(JSON.parse(view.call.at(-1).body).direct, true)
+})
+
+test('直接连接的测试 POST 带 direct:true,成功只显示 SSH 已连接不检查 Docker', async t => {
+  const view = await mountManager({
+    servers: [],
+    direct: true,
+    handler: () => ({ ok: true }),
+  })
+  t.after(() => view.dispose())
+  await view.click(view.field('docker-server-new'))
+  await view.type(view.field('docker-server-name'), '直连机')
+  await view.type(view.field('docker-server-ssh-host'), 'dev-alias')
+  await view.click(view.field('docker-server-test'))
+  const call = view.call.at(-1)
+  assert.equal(call.path, '/docker-servers/test')
+  assert.equal(call.method, 'POST')
+  const body = JSON.parse(call.body)
+  assert.equal(body.direct, true)
+  assert.equal(body.server.name, '直连机')
+  assert.equal(view.field('docker-server-test-ok')?.textContent, 'SSH 已连接')
+  assert.doesNotMatch(view.text(), /Docker/)
+})
+
+test('非 direct 模式保留 Docker 测试与显示逻辑', async t => {
+  const view = await mountManager({
+    servers: [LOCAL_SERVER],
+    handler: (path, init) => {
+      if (path === '/docker-servers/test' && init.method === 'POST') return { ok: true, version: '27.0.3' }
+      if (path === '/docker-servers' && init.method === 'POST') return { ok: false, reason: 'invalid-ssh-host' }
+      return { ok: true }
+    },
+  })
+  t.after(() => view.dispose())
+  assert.ok(view.text().includes('本机 Docker'))
+  await view.click(view.field('docker-server-new'))
+  await view.type(view.field('docker-server-name'), '普通机')
+  await view.type(view.field('docker-server-ssh-host'), 'h')
+  await view.click(view.field('docker-server-save'))
+  assert.deepEqual(view.saved, [], '保存失败不调用 onSaved')
+  assert.equal(view.field('docker-server-error').textContent, '主机地址不合法')
+  await view.click(view.field('docker-server-test'))
+  const body = JSON.parse(view.call.at(-1).body)
+  assert.equal(body.direct, undefined)
+  assert.equal(view.field('docker-server-test-ok')?.textContent, '连接成功 · Docker 27.0.3')
+})
+
+test('保存成功调用 onSaved,加载与失败不触发', async t => {
+  const view = await mountManager({
+    servers: [],
+    handler: (path) => path === '/docker-servers'
+      ? { ok: true, serverId: 's-saved', servers: [{ serverId: 's-saved', name: '名', transport: 'ssh', sshHost: 'h' }] }
+      : { ok: true },
+  })
+  t.after(() => view.dispose())
+  assert.deepEqual(view.saved, [], '加载不调用')
+  await view.click(view.field('docker-server-new'))
+  await view.type(view.field('docker-server-name'), '名')
+  await view.type(view.field('docker-server-ssh-host'), 'h')
+  await view.click(view.field('docker-server-save'))
+  assert.deepEqual(view.saved, ['s-saved'])
+})
+
+test('保存成功时列表缺行不回填口令与指纹', async t => {
+  const view = await mountManager({
+    servers: [],
+    handler: (path, init) => {
+      if (path === '/docker-servers/test' && init.method === 'POST') {
+        return JSON.parse(String(init.body)).server.hostFingerprint === undefined
+          ? { ok: false, reason: 'host-key-untrusted', hostFingerprint: 'SHA256:fp' }
+          : { ok: true }
+      }
+      if (path === '/docker-servers' && init.method === 'POST') return { ok: true, serverId: 's-new', servers: [] }
+      return { ok: true }
+    },
+  })
+  t.after(() => view.dispose())
+  await view.click(view.field('docker-server-new'))
+  await view.select(view.field('docker-server-auth'), 'password')
+  await view.type(view.field('docker-server-name'), '密码机')
+  await view.type(view.field('docker-server-ssh-host'), '10.0.0.2')
+  await view.type(view.field('docker-server-username'), 'ops')
+  await view.type(view.field('docker-server-password'), 'secret')
+  await view.click(view.field('docker-server-test'))
+  await view.click(view.field('docker-server-trust'))
+  await view.click(view.field('docker-server-test'))
+  await view.click(view.field('docker-server-save'))
+  assert.equal(view.field('docker-server-password').value, '', '列表缺行也不回填口令')
+  assert.equal(view.field('docker-server-fingerprint'), null, '指纹不回填')
+  assert.equal(view.field('docker-server-password').placeholder, '留空复用已保存的密码')
+})
+
+test('网络异常原文不回显', async t => {
+  const view = await mountManager({
+    servers: [],
+    handler: () => { throw new Error('Raw network failure: 10.0.0.2 secret') },
+  })
+  t.after(() => view.dispose())
+  await view.click(view.field('docker-server-new'))
+  await view.type(view.field('docker-server-name'), '名')
+  await view.type(view.field('docker-server-ssh-host'), 'h')
+  await view.click(view.field('docker-server-save'))
+  assert.doesNotMatch(view.text(), /Raw network failure/)
 })
