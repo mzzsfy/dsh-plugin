@@ -136,6 +136,7 @@ function makeCtx({
   readSessions,
   configRef,
   configEditor,
+  admission,
 }) {
   const routes = []
   const eventHandlers = {}
@@ -179,7 +180,7 @@ function makeCtx({
     },
   }
   const services = {
-    webServer: { register: (route) => routes.push(route) },
+    webServer: { register: (route) => routes.push(route), host: '127.0.0.1', protocol: 'http:' },
     workspaceRegistry: Object.assign(makeRegistry(archivedIds, (event, payload) => eventHandlers[event]?.(payload)), { list: () => workspaceList }),
     sessionQuery,
     storageDomain: {
@@ -198,9 +199,19 @@ function makeCtx({
     fiber: { entry: { options: { id: 'session-manager', name: '@mzzsfy/dsh-session-manager' } } },
     get: (name) => {
       if (name === 'configEditor') return configEditor
+      if (name === 'webServer') return services.webServer
       return { agents, sessionPersistence, settings: settingsService }[name]
     },
+    // 0.3.0-rc.4 宿主闸门入口:webserver/authorize bail 事件,测试默认放行(未认证用例
+    // 在 route-gate.test.mjs 覆盖);各用例可按需覆写
+    bail: (subject, event, request, policy) => {
+      if (typeof admission === 'function') return admission(request, policy)
+      if (admission !== undefined) return admission
+      return { kind: 'allow', peer: { id: 'test-peer', signal: { aborted: false } } }
+    },
     on: (event, handler) => { eventHandlers[event] = handler },
+    emitted: [],
+    emit: (event, ...args) => { base.emitted.push({ event, args }) },
     // 日志桩:partial 降级点(logger.warn)在测试中可执行且可断言,不再被 undefined 短路
     logger: { warns: [], warn(message) { this.warns.push(message) }, infos: [], info(message) { this.infos.push(message) } },
   }
@@ -222,6 +233,7 @@ function makeCtx({
     ledger: ledgerDomain,
     registry: services.workspaceRegistry,
     logger: base.logger,
+    emitted: base.emitted,
     readCounts,
     // 模拟宿主插件卸载:按注册逆序释放全部 effect
     disposeAll: () => {
@@ -792,6 +804,33 @@ test('sizes 路由:非 POST 方法拒绝', skipMissingDeps, async () => {
   const res = response()
   await handlers.get('/api/session-manager/sizes')(requestJson({ sessionIds: ['s1'] }, 'GET'), res)
   assert.equal(res.status, 405)
+})
+
+test('删除路由:宿主闸门未放行时 401 且业务不执行(0.3.0 闸门链路回归)', skipMissingDeps, async () => {
+  const { handlers } = makeCtx({
+    archivedIds: ['s1'],
+    headers: [HEADER],
+    agents: new Map([['s1', { status: 'idle' }]]),
+    admission: { kind: 'deny', status: 401 },
+  })
+  const res = response()
+  const raw = { status: undefined, body: undefined, writeHead: (status) => { raw.status = status }, end: (text) => { raw.body = text } }
+  await handlers.get('/api/session-manager/delete')(request('s1'), raw)
+  assert.equal(raw.status, 401)
+  assert.equal(raw.body, 'unauthorized')
+  assert.equal(res.status, undefined, '业务面不得被触达')
+})
+
+test('删除路由:宿主放行后业务正常进入(0.3.0 闸门链路回归)', skipMissingDeps, async () => {
+  const { handlers } = makeCtx({
+    archivedIds: ['s1'],
+    headers: [HEADER],
+    agents: new Map([['s1', { status: 'idle' }]]),
+  })
+  const res = response()
+  await handlers.get('/api/session-manager/delete')(request('s1'), res)
+  assert.equal(res.status, 400)
+  assert.equal(res.body.error, '当前存储后端不支持按会话删除')
 })
 
 test('删除路由:运行中会话被守卫拒绝,不触发 locate 与 trash', skipMissingDeps, async () => {
@@ -1784,7 +1823,7 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
   try {
     const domain = makeDomain(['s1'])
     const workspace = makeWorkspace('C:\\x', ['s1'])
-    const { handlers, ledger, registry } = makeCtx({
+    const { handlers, ledger, registry, emitted } = makeCtx({
       archivedIds: ['s1'],
       headers: [HEADER],
       agents: IDLE_S1,
@@ -1807,6 +1846,8 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
     // 取消归档走官方 unarchiveSession:注册表快照为事实源,域不再被插件直写
     assert.deepEqual(registry.state.archivedSessionIds, [])
     assert.deepEqual(workspace.sessionIds, [])
+    // 删除完成同时通知客户端移除 live 列表行,否则工作区/归档清空后前端仍显示残留
+    assert.deepEqual(emitted.filter((item) => item.event === 'api-session/removed').map((item) => item.args), [['s1']])
   } finally {
     await artifact.cleanup()
   }
@@ -1934,7 +1975,7 @@ test('删除:回收站与回收区均失败时拒绝且台账不写', skipMissin
 test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 重删场景)', skipMissingDeps, async () => {
   const domain = makeDomain([])
   const workspace = makeWorkspace('C:\\x', ['s1'])
-  const { handlers, ledger } = makeCtx({
+  const { handlers, ledger, emitted } = makeCtx({
     // 幽灵会话已不在归档集合:残留清理不要求归档资格,但要求台账有记录
     // (首删已记录,重删走幽灵收尾)
     archivedIds: [],
@@ -1957,6 +1998,7 @@ test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 
   // 残留清理仍解除工作区关联与归档集合(幂等)
   assert.deepEqual(workspace.sessionIds, [])
   assert.deepEqual(domain.state.archivedSessionIds, [])
+  assert.deepEqual(emitted.filter((item) => item.event === 'api-session/removed').map((item) => item.args), [['s1']])
 })
 
 // Given 探测时目录仍在、处置时产物已消失(trash 非零退出后回收区 rename ENOENT),

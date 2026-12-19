@@ -758,6 +758,17 @@ export function apply(ctx, config) {
     }
   }
 
+  // 删除收尾后的会话移除通知:客户端 sessions.list 以宿主 summary 为源,
+  // 清理工作区与归档集合不会让仍在 live 注册表的残留行消失;宿主转发事件据此移除该行
+  function notifySessionRemoved(sessionId) {
+    if (typeof ctx?.emit !== 'function') return
+    try {
+      ctx.emit('api-session/removed', String(sessionId))
+    } catch (error) {
+      ctx.logger && ctx.logger.warn('session-manager 会话移除通知失败(' + sessionId + '): ' + String(error && error.stack || error))
+    }
+  }
+
   // 幽灵残留清理:产物已缺失的会话仅解除列表可见性(detach + 归档清理),
   // 无回收与台账动作;失败点聚合成后缀,重试即补全。detach 失败时保留归档
   // 集合与台账(会话仍在主列表,清归档会让它失去重试资格),只报 detach 失败。
@@ -774,6 +785,7 @@ export function apply(ctx, config) {
       ctx.logger && ctx.logger.warn('session-manager 幽灵清理归档移除失败(' + sessionId + '): ' + String(error && error.stack || error))
       suffix = MESSAGES.ghostCleanup + MESSAGES.ghostArchiveSuffix
     }
+    notifySessionRemoved(sessionId)
     return suffix
   }
 
@@ -925,6 +937,7 @@ export function apply(ctx, config) {
       } catch (error) {
         ctx.logger && ctx.logger.warn('session-manager 级联归档清理失败(' + sessionId + '): ' + String(error && error.stack || error))
       }
+      notifySessionRemoved(sessionId)
       deleted.push(sessionId)
     }
     return { deleted, failed }
@@ -1217,6 +1230,8 @@ export function apply(ctx, config) {
           const detachError = await detachSession(ctx, sessionId)
           if (detachError !== undefined) {
             ctx.logger && ctx.logger.warn('session-manager detach 失败(' + sessionId + '): ' + String(detachError && detachError.stack || detachError))
+          } else {
+            notifySessionRemoved(sessionId)
           }
           // 归档集合同步清理:残留 id 会让面板行持续可见;detach 失败时不清理,
           // 保留归档资格供重试
