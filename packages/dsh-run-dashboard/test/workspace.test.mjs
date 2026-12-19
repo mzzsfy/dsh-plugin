@@ -177,18 +177,19 @@ test('写锁:不同工作区的写入互不阻塞', async () => {
   const settingsStore = createSettingsStore({ dataDir: join(dir, 'data') })
   const store = createWorkspaceStore({ dataDir: join(dir, 'data'), settingsStore, settings: async () => settingsOk(), orphanIds: () => new Set() })
   try {
-    const started = Date.now()
-    await Promise.all([
-      store.write(wsA, async () => {
-        await delay(120)
-        return { ok: true }
-      }),
-      store.write(wsB, async () => {
-        await delay(120)
-        return { ok: true }
-      }),
-    ])
-    assert.ok(Date.now() - started < 220, '两个工作区并行,不该串行成 240ms')
+    // 两个写回调都拿到锁才放行；超时仅用于在错误地串行化时解除死锁。
+    const entered = new Set()
+    const barrier = Promise.withResolvers()
+    const timeout = setTimeout(() => barrier.resolve(false), 15 * 1000)
+    try {
+      const results = await Promise.all([wsA, wsB].map(workspace => store.write(workspace, async () => {
+        entered.add(workspace)
+        if (entered.size === 2) barrier.resolve(true)
+        return { ok: await barrier.promise }
+      })))
+      assert.deepEqual(results.map(result => result.ok), [true, true], '不同工作区的写回调必须能同时持锁并提交')
+      assert.equal(entered.size, 2)
+    } finally { clearTimeout(timeout) }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

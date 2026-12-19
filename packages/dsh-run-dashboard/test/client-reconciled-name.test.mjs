@@ -13,11 +13,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile, readFile, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { WS_A, SESSION_A, loadPlugin, scanOf } from './helpers/panel-harness.mjs'
+import { WS_A, SESSION_A, loadPlugin } from './helpers/panel-harness.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
 const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
@@ -74,19 +74,22 @@ async function makeWorkspace({ ledger, tasks }) {
   }
 }
 
-// 面板夹具:WS_A 的读取路由挂真实 store.read,记录 /scan 请求是否真的发到它
+// 面板夹具:真实读盘完成前不会出现配置行，不用固定刷新次数猜测读盘耗时。
 function panelRoutes({ workspace, store, runs }) {
-  let scanToStore = 0
-  const routes = ({ path }) => {
-    if (path === '/scan') {
-      scanToStore += 1
-      return store.read(workspace)
-    }
+  return ({ path }) => {
+    if (path === '/scan') return store.read(workspace)
     if (path === '/runs') return { ok: true, runs }
     return { ok: true }
   }
-  routes.scanToStore = () => scanToStore
-  return routes
+}
+
+async function openPanel(t, plugin, id) {
+  t.after(() => plugin.dispose())
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await t.waitFor(async () => {
+    await plugin.refresh()
+    assert.notEqual(rowLabelOf(plugin.document, id), null, '等待读盘后的配置行')
+  }, { timeout: 15 * 1000 })
 }
 
 const rowLabelOf = (document, configId) =>
@@ -130,9 +133,7 @@ test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让�
       { runId: 'r-a', configId: 'c-alpha', workspace: '/work/a', state: 'stopped', runSeq: 2, cleared: true },
     ] }),
   })
-  t.after(() => plugin.dispose())
-  await plugin.refresh()
-  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await openPanel(t, plugin, 'c-gamma')
 
   assert.ok(plugin.calls.some((call) => call.path === '/scan'), '面板应已发起读取')
   assert.equal(rowLabelOf(plugin.document, 'c-gamma'), 'G2', '面板行显示名应取对账后的新名')
@@ -182,9 +183,7 @@ test('ACC-LIST-30 支路B:两条任务内容互换后,面板行名按对账互�
     workspaces: { items: [WS_A], state: 'ready', phase: 'ready', archivedSessionIds: [], pinnedSessionIds: [] },
     routes: panelRoutes({ workspace: ws.workspace, store: ws.store, runs: [] }),
   })
-  t.after(() => plugin.dispose())
-  await plugin.refresh()
-  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await openPanel(t, plugin, 'c-a')
 
   assert.equal(rowLabelOf(plugin.document, 'c-a'), 'B', '面板行 c-a 显示名应是对账后的 B')
   assert.equal(rowLabelOf(plugin.document, 'c-b'), 'A', '面板行 c-b 显示名应是对账后的 A')
@@ -217,9 +216,7 @@ test('ACC-LIST-30 支路C(基线):无对账改动的读取不改显示名、不�
     workspaces: { items: [WS_A], state: 'ready', phase: 'ready', archivedSessionIds: [], sessionIds: [], pinnedSessionIds: [] },
     routes: panelRoutes({ workspace: ws.workspace, store: ws.store, runs: [] }),
   })
-  t.after(() => plugin.dispose())
-  await plugin.refresh()
-  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await openPanel(t, plugin, 'c-a')
 
   assert.equal(rowLabelOf(plugin.document, 'c-a'), 'A')
   const diskAfter = await ws.supplementJson()

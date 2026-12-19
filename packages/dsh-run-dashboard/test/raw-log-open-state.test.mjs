@@ -11,6 +11,7 @@
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
+import { loadReact } from './helpers/real-dom.mjs'
 
 import {
   WS_A,
@@ -65,7 +66,8 @@ const openMenu = async (plugin, runId) => {
   assert.ok(menuOf(plugin) !== null, '行内更多按钮打开行菜单')
 }
 const clickLogInMenu = async (plugin) => {
-  await plugin.click(logButtonOf(plugin))
+  // 两击之间只推进模拟时钟，避免整包负载下的真实计时器提前复位。
+  loadReact().act(() => { logButtonOf(plugin).click() })
 }
 
 // 一行的夹具:一个配置、一个记录、一条日志读取
@@ -162,7 +164,7 @@ test('RAW-04:失败保留原因与完整路径复制在菜单内;失焦、移出
     clock.restore()
     return plugin.dispose()
   })
-  spyOpen(plugin, () => {
+  const opened = spyOpen(plugin, () => {
     throw new Error('host cannot open')
   })
   const written = spyClipboard(plugin)
@@ -170,6 +172,7 @@ test('RAW-04:失败保留原因与完整路径复制在菜单内;失焦、移出
 
   await clickLogInMenu(plugin)
   await clickLogInMenu(plugin)
+  assert.deepEqual(opened, [[LOG_PATH, '_blank']], '第二击确实尝试打开且只调用一次')
   assert.ok(menuOf(plugin) !== null, '失败后保留菜单')
   assert.equal(logButtonOf(plugin).getAttribute('data-open-state'), 'idle', '失败也回到初始状态')
   assert.ok(menuOf(plugin)?.querySelector('[data-role="open-log-failure"]') !== null, '菜单内保留失败原因')
