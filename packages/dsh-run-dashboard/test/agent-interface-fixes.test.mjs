@@ -423,7 +423,7 @@ test('缺陷7:业务层 config/invalid 的其余字段也带 parameter(command /
     })
     assert.equal(badBuild.code, 'config/invalid', JSON.stringify(badBuild))
     assert.equal(badBuild.reason, 'invalid', JSON.stringify(badBuild))
-    assert.equal(badBuild.parameter, 'build', JSON.stringify(badBuild))
+    assert.equal(badBuild.parameter, 'build.command', JSON.stringify(badBuild))
   } finally {
     await fx.teardown()
   }

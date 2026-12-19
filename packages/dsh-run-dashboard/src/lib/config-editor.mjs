@@ -19,6 +19,7 @@ import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { serverIdOf } from './docker-servers.mjs'
 import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
 import { defaultOrderFor } from './order.mjs'
+import { validateBuildShape } from './prepare.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
 import { reconcile, taskFieldConflictConfigIdsOf } from './reconcile.mjs'
 import { taskTextOf } from './tasks-writer.mjs'
@@ -614,17 +615,10 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return tasks.some((task) => isPlainObject(task) && managed.has(typeof task.label === 'string' ? task.label.trim() : '') && task.type !== DSH_TASK_TYPE)
   }
 
-  // 上一次构建步骤的耗时
-  function buildInvalid(build) {
-    if (build === undefined || build === null) return false
-    if (!isPlainObject(build)) return true
-    const allowed = new Set(['command', 'args', 'cwd', 'timeoutMs'])
-    if (Object.keys(build).some((key) => allowed.has(key) === false)) return true
-    if (trimmed(build.command) === '') return true
-    if (build.args !== undefined && (!Array.isArray(build.args) || build.args.some((item) => typeof item !== 'string'))) return true
-    if (build.cwd !== undefined && typeof build.cwd !== 'string') return true
-    if (build.timeoutMs !== undefined && (Number.isInteger(build.timeoutMs) === false || build.timeoutMs <= 0)) return true
-    return false
+  // 在字段和操作对象之后检查版本，避免把无效请求误报成可重试的版本冲突。
+  function revisionConflict(loaded, expectedRevision) {
+    if (expectedRevision == null || (loaded.ledger.txn != null && loaded.revision === expectedRevision)) return null
+    return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision: loaded.revision }
   }
 
   // 字段级校验:按 FIELD_ORDER 取第一个不合法项;existing 是磁盘上那一条(没有则 null)
@@ -672,7 +666,12 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     ) {
       errors.push({ parameter: 'options.env', reason: 'not-string-map' })
     }
-    if (buildInvalid(raw.build)) errors.push({ parameter: 'build', reason: 'invalid' })
+    const build = validateBuildShape(raw.build)
+    if (!build.ok) errors.push({ parameter: build.field, reason: 'invalid' })
+    else if (raw.build?.timeoutMs === null) errors.push({ parameter: 'build.timeoutMs', reason: 'invalid' })
+    else if (raw.build && Object.keys(raw.build).some(key => !['command', 'args', 'cwd', 'timeoutMs'].includes(key))) {
+      errors.push({ parameter: 'build', reason: 'invalid' })
+    }
     if (
       raw.beforeRun !== undefined &&
       raw.beforeRun !== null &&
@@ -686,8 +685,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (hooksShape.ok === false) errors.push({ parameter: 'hooks', reason: hooksShape.reason, field: hooksShape.field })
     }
     for (const parameter of FIELD_ORDER) {
-      const hit = errors.find((item) => item.parameter === parameter)
-      if (hit !== undefined) return { ok: false, code: ERR.CONFIG_INVALID, reason: hit.reason, parameter, ...(hit.field === undefined ? {} : { field: hit.field }) }
+      const hit = errors.find(item => item.parameter === parameter || item.parameter.startsWith(`${parameter}.`))
+      if (hit !== undefined) return { ok: false, code: ERR.CONFIG_INVALID, ...hit }
     }
     return { ok: true }
   }
@@ -774,7 +773,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 更新时对象不见了(编辑期间被别处删除):config/not-found,不静默复活。
       // 这一判断先于外部修改比对:对象没了是打开期间的冲突,报成「外部修改」会把用户引到覆盖上。
       // 「新建」不判:它要的就是把这个 configId 再建一条(退役与占用的放行名单在后面按规则拦)
-      if (mode === 'update' && existing === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, configId: rawId ?? null }
+      if (mode === 'update' && existing === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found', configId: rawId ?? null }
 
       // orders(可选)与本次保存一次落盘:形状与指向都在写盘前判,任何一项不合法两个文件原字节不动
       const orderPlan = orders === undefined || orders === null ? { ok: true, wanted: null } : ordersPlanOf(orders, diskConfigs)
@@ -871,14 +870,6 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         }
       }
 
-      // 期望版本:显式传了就必须等于磁盘上的 txn.seq
-      if (expectedRevision !== undefined && expectedRevision !== null) {
-        const diskRevision = loaded.ledger.txn === null ? null : loaded.revision
-        if (diskRevision === null || expectedRevision !== diskRevision) {
-          return { ok: false, code: ERR.CONFIG_CONFLICT, revision: loaded.revision }
-        }
-      }
-
       // 更新已有配置(工具面 saveConfig 与面板都传 configId,没传 mode 时按这条判):
       // 草稿的 configId 在台账里就是更新,不在就是新建,除非调用方显式说了 mode
       const explicit = mode === 'create' || mode === 'update' || mode === 'save-as' || mode === 'duplicate'
@@ -887,7 +878,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 新建时调用方可以自带 configId(适配器要按退役集与孤儿记录判它能不能用);
       // 「没有这条记录」的新建也照此处理,只有另存为与复制一律由适配器生成
       const requestedId = (mode === 'create' || explicit === false) && typeof rawId === 'string' ? rawId : null
-      return buildAndCommit({ ws, loaded, settingsLoaded, configuration: draft, mode: updating ? 'update' : 'create', existing: updating ? existing : null, configId, requestedId, overwrite, storeCommit, orders: orderPlan.wanted })
+      return buildAndCommit({ ws, loaded, settingsLoaded, configuration: draft, mode: updating ? 'update' : 'create', existing: updating ? existing : null, configId, requestedId, overwrite, expectedRevision, storeCommit, orders: orderPlan.wanted })
     })
   }
 
@@ -935,6 +926,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     if (taken !== null) {
       return { ok: false, code: ERR.CONFIG_INVALID, reason: 'label-taken', parameter: 'label', label: taken }
     }
+    const conflict = revisionConflict(loaded, expectedRevision)
+    if (conflict) return conflict
 
     // 新配置默认排在末尾:order 缺省时取当前最后一个单元的键加大步长
     const order = Number.isInteger(configuration.order)
@@ -1168,12 +1161,10 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (loaded.ok === false) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason, detail: loaded.detail ?? null }
       if (loaded.syntaxError !== null) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.syntaxError.reason }
       if (loaded.tasksMissing === true && loaded.ledger.configs.length > 0) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'tasks-file-missing' }
-      if (expectedRevision !== undefined && expectedRevision !== null) {
-        const diskRevision = loaded.ledger.txn === null ? null : loaded.revision
-        if (diskRevision === null || expectedRevision !== diskRevision) return { ok: false, code: ERR.CONFIG_CONFLICT, revision: loaded.revision }
-      }
       const source = loaded.ledger.configs.find((item) => item.configId === configId) ?? null
-      if (source === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND }
+      if (source === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found' }
+      const conflict = revisionConflict(loaded, expectedRevision)
+      if (conflict) return conflict
 
       // dirty 复制:显式给对象草稿且 sdkId 与磁盘不同(含新绑定或显式解绑)时走保存侧同一套实例解析;
       // 没给草稿(干净复制)一律原样沿用
@@ -1296,16 +1287,14 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return withLock(ws, async (loaded, storeCommit) => {
       if (loaded.ok === false) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason, detail: loaded.detail ?? null }
       if (loaded.syntaxError !== null) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.syntaxError.reason }
-      if (expectedRevision !== undefined && expectedRevision !== null) {
-        const diskRevision = loaded.ledger.txn === null ? null : loaded.revision
-        if (diskRevision === null || expectedRevision !== diskRevision) return { ok: false, code: ERR.CONFIG_CONFLICT, revision: loaded.revision }
-      }
+      const target = loaded.ledger.configs.find((item) => item.configId === configId) ?? null
+      if (target === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found' }
+      const conflict = revisionConflict(loaded, expectedRevision)
+      if (conflict) return conflict
       if (base !== undefined && base !== null) {
         const diff = diffSnapshot(base, { ledger: loaded.ledger, tasks: loaded.tasks })
         if (diff.changed) return { ok: false, code: 'config/externally-modified', files: diff.files, diff }
       }
-      const target = loaded.ledger.configs.find((item) => item.configId === configId) ?? null
-      if (target === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND }
       const seq = await nextSeqOf(ws, loaded.revision)
       if (seq.ok === false) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'txn-regressed' }
       const nextConfigs = loaded.ledger.configs.filter((item) => item.configId !== configId)
