@@ -13,6 +13,12 @@ import { semanticKeyOfConfig, semanticKeyOfTask, taskCopyOf, taskLabelOf } from 
 // 两者按同一把尺子归一(workspace.mjs 的 taskLabel 校验、对账、迁移用的是同一组语义键)
 const sameContent = (task, config) => semanticKeyOfTask(task) === semanticKeyOfConfig(config)
 
+function adoptName(config, label) {
+  config.label = label
+  config.taskLabel = label
+  if (config.task) config.task = { ...config.task, taskLabel: label }
+}
+
 // 对账产出的备注/提示类型
 export const NOTE = Object.freeze({
   RENAMED: 'renamed',
@@ -59,8 +65,8 @@ export function reconcile({ configs, tasks, retire }) {
       // 配成一对:当场互换 label 并标记已配对
       const aLabel = a.config.label
       const bLabel = b.config.label
-      a.config.label = bLabel
-      b.config.label = aLabel
+      adoptName(a.config, bLabel)
+      adoptName(b.config, aLabel)
       a.changed = true
       b.changed = true
       markClaimed(byLabel, taskList, bLabel)
@@ -74,6 +80,7 @@ export function reconcile({ configs, tasks, retire }) {
 
   // ---- 第二遍:其余 config 按书写顺序走第 2、3、4、6、7 行 ----
   for (const item of working) {
+    if (item.changed) continue
     const config = item.config
     const labelEntry = firstUnclaimed(byLabel, taskList, config.label)
 
@@ -109,37 +116,21 @@ export function reconcile({ configs, tasks, retire }) {
       }
     }
 
-    // 第 4 行:改名认领——原 label 名下没有任务(旧名空出),且恰好有一条未被认领的未归属任务
-    //        的 digest 等于它的副本
-    const originalLabel = config.taskLabel
-    if (originalLabel !== null && originalLabel !== config.label) {
-      const oldLabelEntry = firstUnclaimed(byLabel, taskList, originalLabel)
-      if (oldLabelEntry === null) {
-        const candidates = unclaimedTasksWithoutDshOwner(byLabel, taskList, configs).filter(
-          (entry) => sameContent(entry.task, config),
-        )
-        if (candidates.length === 1) {
-          const picked = candidates[0]
-          picked.claimed = true
-          item.matchedTaskEntry = picked
-          config.taskLabel = picked.task.label
-          item.changed = true
-          notes.push({ type: NOTE.RENAMED, configId: config.configId, from: originalLabel, to: picked.task.label })
-          continue
-        }
-        if (candidates.length > 1) {
-          // 有多个:不认领,按重建处理(第 7 行)
-          notes.push({ type: NOTE.AMBIGUOUS_SWAP, configId: config.configId, labels: candidates.map((c) => c.task.label) })
-          pinByDigest(byLabel, taskList, config)
-          item.changed = true
-          notes.push({ type: NOTE.REBUILT, configId: config.configId, label: config.label })
-          continue
-        }
-        // 一条都没配上:重建
-        pinByDigest(byLabel, taskList, config)
+    // 旧名空出且只有一条未归属任务与副本相等，才认领新名称。
+    const originalLabel = taskLabelOf(config)
+    if (!byLabel.has(config.label) && !byLabel.has(originalLabel)) {
+      const candidates = unclaimedTasksWithoutDshOwner(byLabel, taskList, configs).filter(entry => sameContent(entry.task, config))
+      if (candidates.length === 1) {
+        const picked = candidates[0]
+        picked.claimed = true
+        item.matchedTaskEntry = picked
+        adoptName(config, picked.task.label)
         item.changed = true
-        notes.push({ type: NOTE.REBUILT, configId: config.configId, label: config.label })
+        notes.push({ type: NOTE.RENAMED, configId: config.configId, from: originalLabel, to: picked.task.label })
         continue
+      }
+      if (candidates.length > 1) {
+        notes.push({ type: NOTE.AMBIGUOUS_SWAP, configId: config.configId, labels: candidates.map(c => c.task.label) })
       }
     }
 
@@ -215,13 +206,14 @@ function firstUnclaimed(byLabel, taskList, label) {
 function unclaimedTasksWithoutDshOwner(byLabel, taskList, configs) {
   const owned = new Set()
   for (const config of configs) {
-    if (config.taskLabel !== null) owned.add(config.taskLabel)
+    owned.add(taskLabelOf(config))
+    owned.add(config.label)
   }
   return taskList.filter((entry) => {
     if (entry.claimed) return false
     if (isUserTask(entry.task)) return false
     const label = entry.task?.label
-    if (typeof label === 'string' && owned.has(label)) return false
+    if (typeof label !== 'string' || !label.trim() || owned.has(label)) return false
     return true
   })
 }
