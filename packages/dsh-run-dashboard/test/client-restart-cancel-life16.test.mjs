@@ -19,10 +19,11 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createService } from '../src/lib/service.mjs'
+import { createTool } from '../src/tool.mjs'
 import { loadPlugin, sessionsState, workspacesState, WS_A, SESSION_A } from './helpers/panel-harness.mjs'
 
-// 优雅上界放宽到秒级:重启后到首次点击之间留足余量,避免自动升级抢先改变被测状态段
-const FAST = { local: { gracefulMs: 1500, forceMs: 2500 } }
+// 此处测用户主动取消，不与真实渲染、文件写入期间的自动升级赛跑。
+const USER_CANCEL_TIMINGS = { gracefulMs: 30_000, forceMs: 2500 }
 const CONFIG_ID = 'c-app'
 
 // ---- 进程模拟:宿主 SubprocessHandle 形状,只保留 process.mjs 真正消费的字段 ----
@@ -69,14 +70,15 @@ const WORKSPACE_OF = (dir) => ({
   groups: [],
 })
 
-const makeFixture = async (t, child) => {
+const makeFixture = async (t, child, { hidden = false } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-life16-'))
   const shape = WORKSPACE_OF(dir)
+  shape.configs[0].hidden = hidden
   const service = createService({
     dataDir: dir,
     spawnProcess: () => child.child,
     loadWorkspace: async () => shape,
-    timings: () => FAST.local,
+    timings: () => USER_CANCEL_TIMINGS,
   })
   const initResult = await service.init()
   assert.equal(initResult.ok, true, `service.init 失败: ${JSON.stringify(initResult)}`)
@@ -139,6 +141,7 @@ const makeFixture = async (t, child) => {
   })
   return {
     service,
+    workspace: dir,
     handler,
     stopCalls,
     cancelCallsOf: () => cancelCalls,
@@ -264,6 +267,36 @@ const driveToRestartStopping = async (t, child) => {
 }
 
 // ---- 用例 ----
+
+test('ACC-LIST-41 已展开的面板收到 Agent 启动帧便显示隐藏配置，结束后收起并提示', async t => {
+  const child = makeHangingChild()
+  const { service, workspace, handler } = await makeFixture(t, child, { hidden: true })
+  const plugin = await loadPlugin({ sessions: sessionsState(SESSION_A), workspaces: workspacesState({ ...WS_A, path: workspace }), routes: handler })
+  t.after(() => plugin.dispose())
+  const pump = makeFramePump(t, service, plugin)
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await pump.flush()
+  assert.equal(plugin.pageSession.list.showHidden, false)
+  assert.ok(!rowOf(plugin, CONFIG_ID))
+  const baseline = plugin.calls.length
+  const agent = createTool({ call: (action, args) => service.runAction(action, args, { workspace }) })
+  const started = await agent.execute({ action: 'start', configId: CONFIG_ID }, {})
+  assert.ok(started.runId, JSON.stringify(started))
+  const { runId } = started
+  await waitUntil(() => service.recordOf(runId)?.state === 'running', { label: '工具启动的实例正在运行' })
+  assert.ok(!rowOf(plugin, runId), '尚未投递状态帧')
+  await pump.flush()
+  assert.ok(pump.statesOf(runId).includes('running'))
+  assert.match(rowOf(plugin, runId)?.textContent ?? '', /常驻服务/)
+  assert.equal(plugin.pageSession.list.showHidden, false)
+  assert.ok(!plugin.calls.slice(baseline).some(call => ['/runs', '/scan'].includes(call.path)), '不是面板启动或刷新列表得到的行')
+  assert.equal(plugin.pageSession.selectedRunId, null, 'Agent 启动不能抢走用户的选择')
+  child.release()
+  await waitTerminal(service, runId)
+  await waitUntil(() => pump.statesOf(runId).includes('exited'), { label: '收到退出状态帧', pump })
+  assert.ok(!rowOf(plugin, runId))
+  assert.match(plugin.document.querySelector('[data-role="end-notice"]')?.textContent ?? '', /常驻服务/)
+})
 
 test('ACC-LIFE-16 重启停止段:按钮文案「取消重启」,点击后意图立即作废、按钮回落「强制停止」,退出落 stopped 且不进准备段', async (t) => {
   const child = makeHangingChild()
