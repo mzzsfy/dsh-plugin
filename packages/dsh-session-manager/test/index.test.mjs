@@ -134,6 +134,7 @@ function makeCtx({
   settingsService: settingsServiceOverride,
   timerAvailable,
   readSessions,
+  observeSession,
   configRef,
   configEditor,
   admission,
@@ -165,6 +166,7 @@ function makeCtx({
   // 数组形态在调用点同步快照(门闩时序测试依赖该语义,禁入 await 链)
   const readCounts = new Map()
   const sessionQuery = {
+    observeSession,
     listSessions: async () => {
       if (typeof headers !== 'function') return headers.map((header) => ({ header }))
       const list = await headers()
@@ -1212,6 +1214,65 @@ test('启动自愈:归档集合中的子会话 id 经官方 unarchiveSession 清
   assert.deepEqual(registry.archivedSessionIds, ['root', 'gone', 'missing-header'])
 })
 
+test('启动评估:自愈与补扫只列一次,无合格主会话不列产物,后续轮次重新列', skipMissingDeps, async () => {
+  let lists = 0
+  let artifacts = 0
+  const cwd = 'C:\\x'
+  const headers = [
+    { id: 'child', cwd, createdAt: 0, origin: 'subagent' },
+    { id: 'archived', cwd, createdAt: 0 },
+    { id: 'new', cwd, createdAt: Date.now() },
+    { id: 'running', cwd, createdAt: 0 },
+  ]
+  const { activateSettings, eventHandlers, registry } = makeCtx({
+    archivedIds: ['child', 'archived'],
+    headers: () => { lists += 1; return headers },
+    agents: new Map([['running', { status: 'running' }]]),
+    sessionPersistence: { list: async () => { artifacts += 1; return [] } },
+  })
+  activateSettings()
+  await waitFor(() => registry.unarchiveCalls.includes('child'))
+  assert.deepEqual({ lists, artifacts }, { lists: 1, artifacts: 0 })
+  headers.push({ id: 'a', cwd, createdAt: 0 }, { id: 'b', cwd, createdAt: 0 })
+  eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
+  await waitFor(() => artifacts > 0)
+  assert.deepEqual({ lists, artifacts }, { lists: 2, artifacts: 1 })
+  assert.deepEqual(registry.archiveCalls, [])
+})
+
+test('启动评估:产物等待中恢复或运行不误归档,损坏压缩前缀用单会话观察后释放', skipMissingDeps, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sm-startup-observe-'))
+  try {
+    const file = path.join(dir, 'broken.zstd')
+    await writeFile(file, Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-zstd-frame-with-\n\nnewlines')]))
+    await utimes(file, 1, 1)
+    const headers = ['busy', 'restored', 'blank', 'stale'].map(id => ({ id, cwd: dir, createdAt: 0 }))
+    const agents = new Map()
+    const observed = [], disposed = []
+    const { activateSettings, registry, readCounts } = makeCtx({
+      headers, archivedIds: [], agents,
+      sessionPersistence: { list: async () => {
+        agents.set('busy', { status: 'running' })
+        registry.state.archivedSessionIds = ['restored']
+        await registry.unarchiveSession('restored')
+        return headers.map(header => ({ header, location: { path: file } }))
+      } },
+      observeSession: async (id, options) => {
+        observed.push([id, options])
+        return { cursor: 2, persistedEventCount: id === 'blank' ? 0 : 1, [Symbol.dispose]() { disposed.push(id) } }
+      },
+    })
+    activateSettings()
+    await waitFor(() => registry.archiveCalls.includes('stale'))
+    assert.deepEqual(registry.archiveCalls, ['stale'])
+    assert.deepEqual(observed, ['blank', 'stale'].map(id => [id, { projectionMode: 'none' }]))
+    assert.deepEqual(disposed, ['blank', 'stale'])
+    assert.equal(readCounts.size, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('0.2.2 形态:settings 无 register 时启动自愈与全量补扫仍执行', skipMissingDeps, async () => {
   const DAY_MS = 24 * 60 * 60 * 1000
   const stale = Date.now() - 30 * DAY_MS
@@ -1674,8 +1735,9 @@ test('自动归档评估:超时不提前释放门闩,旧批次收尾后不再归
 
 // Given 宿主 listSessions 永不落定, When 超时软中止后再过一档硬上界,
 // Then 作废旧代释放门闩,下一轮可启动且旧代不得归档
-test('自动归档评估:宿主永不落定后硬上界释放门闩', skipMissingDeps, async () => {
+test('自动归档评估:宿主永不落定后硬上界释放门闩', skipMissingDeps, async (t) => {
   const previousTimeout = indexModule.evaluationRuntime.timeoutMs
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   try {
     indexModule.evaluationRuntime.timeoutMs = 20
     let scans = 0
@@ -1696,30 +1758,34 @@ test('自动归档评估:宿主永不落定后硬上界释放门闩', skipMissin
       domain: makeDomain([]),
     })
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => scans === 1)
-    await new Promise((resolve) => setTimeout(resolve, 70))
+    assert.equal(scans, 1)
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
+    assert.ok(bundle.logger.warns.some((message) => message.includes('评估超时')))
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
     assert.ok(bundle.logger.warns.some((message) => message.includes('硬上界')), '硬上界必须落日志')
     // 旧 work 仍挂起,但门闩已被硬上界释放:下一轮可以启动并占住门闩
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => scans === 2)
+    assert.equal(scans, 2)
     // 释放旧 work:旧代 current() 恒假,不得归档,也不得清掉新代门闩
     releaseFirst()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await new Promise((resolve) => setImmediate(resolve))
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(scans, 2, '旧代 finally 不得清掉新代门闩')
     releaseSecond()
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await new Promise((resolve) => setImmediate(resolve))
     assert.deepEqual(bundle.registry.archiveCalls, [], '旧代不得归档,下一轮无可归档项')
   } finally {
     indexModule.evaluationRuntime.timeoutMs = previousTimeout
+    t.mock.timers.reset()
   }
 })
 
 // Given 硬上界已作废旧代且新代仍挂起, When 旧 work 迟到收尾并尝试触发第三代,
 // Then 旧代 finally 不得清掉新代门闩,第三代仍被拦
-test('自动归档评估:硬上界后旧代迟到 finally 不清新代门闩', skipMissingDeps, async () => {
+test('自动归档评估:硬上界后旧代迟到 finally 不清新代门闩', skipMissingDeps, async (t) => {
   const previousTimeout = indexModule.evaluationRuntime.timeoutMs
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   try {
     indexModule.evaluationRuntime.timeoutMs = 20
     const calls = []
@@ -1737,22 +1803,25 @@ test('自动归档评估:硬上界后旧代迟到 finally 不清新代门闩', s
       domain: makeDomain([]),
     })
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => calls.length === 1)
-    await new Promise((resolve) => setTimeout(resolve, 70))
+    assert.equal(calls.length, 1)
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
+    assert.ok(bundle.logger.warns.some((message) => message.includes('评估超时')))
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
     assert.ok(bundle.logger.warns.some((message) => message.includes('硬上界')), '硬上界必须落日志')
     // 硬上界释放后启动新代并挂起
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => calls.length === 2)
+    assert.equal(calls.length, 2)
     // 旧代迟到收尾:新代仍未落定,第三代触发必须仍被门闩拦住
     gates[0]()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await new Promise((resolve) => setImmediate(resolve))
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(calls.length, 2, '旧代 finally 不得清掉新代门闩')
     gates[1]()
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise((resolve) => setImmediate(resolve))
   } finally {
     indexModule.evaluationRuntime.timeoutMs = previousTimeout
+    t.mock.timers.reset()
   }
 })
 
