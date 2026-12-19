@@ -2425,7 +2425,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         if (isPreparing(record.state) || record.state === 'stopping') {
           return { ok: false, code: ERR.RUN_CONFLICT, state: record.state, reason: 'active-run' }
         }
-        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: record.state }
+        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: record.state, reason: 'not-running' }
       }
       const admitted = await admitConfig({ workspace: record.workspace, configId: record.configId })
       if (admitted.ok === false) return admitted
@@ -2436,7 +2436,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         const current = store.byRunId(runId)
         if (shuttingDown || current?.state !== 'running' || current.runSeq !== record.runSeq) {
           releaseProject(ready.delivery)
-          return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: current?.state ?? null }
+          return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: current?.state ?? null, reason: 'run-changed' }
         }
       }
       // 受理那一刻的落盘:写不进就返回 internal,旧实例不动
@@ -2448,7 +2448,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       }
       if (shuttingDown || store.byRunId(runId)?.restartTransaction !== 'stopping') {
         releaseProject(ready?.delivery)
-        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: store.byRunId(runId)?.state ?? null }
+        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: store.byRunId(runId)?.state ?? null, reason: 'run-changed' }
       }
       bumpGeneration(runId)
       if (admitted.destination) admittedDestinations.set(runId, { ...ready, destination: admitted.destination, recheck: true })
