@@ -156,8 +156,8 @@ window.__ModuleLoader__.load({
     // 面板可见时的刷新周期:已移除。列表、徽章、按钮只由全局运行记录事件驱动,
     // 日志只由选中记录的事件驱动;面板任何路径都不轮询(见 client/bus.js)
 
-    // 日志每次拉的行数
-    const LOG_PAGE_LINES = 200
+    // 首次打开和恢复重拉读末尾；向上翻页与向后补读各自使用独立的批量。
+    const LOG_TAIL_LINES = 100
     // 日志视图里保留的最大字符数,超出只留末尾
     // 前端保留的行数上限:超过就丢最早的,用户重新加载即可回来
     const LOG_MAX_LINES = 5_000
@@ -2118,7 +2118,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const [catchupGap, setCatchupGap] = useState(null)
       const [capGap, setCapGap] = useState(false)
       // 恢复流程在跑:帧到达时不能另起一次恢复,进度只有在「空闲」时才发起
-      const flowRef = useRef(false)
+      const flowRef = useRef(null)
       // 打开类读取在途落了帧:等它返回再决定那几帧算不算漏掉
       const pendingFrames = useRef([])
       // 在途的打开类读取数:重拉也是打开类,它不压加载标记但要管首帧的判断
@@ -2140,7 +2140,6 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         input.select?.()
       }, [searchFocusReq])
       const showTransientRef = useRef(null)
-      const runRecoveryRef = useRef(null)
       const scheduleRecoveryRef = useRef(() => {})
       const onGenerationRef = useRef(onGeneration)
       onGenerationRef.current = onGeneration
@@ -2191,7 +2190,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         setInFlight((count) => count + 1)
         let result
         try {
-          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_PAGE_LINES}`)
+          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
         } finally {
           openingRef.current = Math.max(0, openingRef.current - 1)
           setInFlight((count) => count - 1)
@@ -2311,10 +2310,11 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       // 断线恢复:重拉、补读到末尾,第 7 步的三件事在同一个同步流程里做完。
       // 触发方式决定这次算不算连续失败:帧触发计,连接事件触发不计
       const runRecovery = useCallback(
-        async (triggeredBy, fromConnection = false) => {
-          if (flowRef.current) return
-          flowRef.current = true
+        async (token, triggeredBy, fromConnection) => {
+          const current = () => aliveRef.current && flowRef.current === token
+          if (!current()) return
           const failed = (code, state = recoveryRef.current) => {
+            if (!current()) return
             setError(code ?? 'log/unreadable')
             setProgress(recoveryAfterFailure(state, triggeredBy))
           }
@@ -2325,12 +2325,12 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             const anchor = opened.anchor
             let page
             try {
-              page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_PAGE_LINES}`)
+              page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
             } catch (caught) {
               failed(String(caught?.message ?? caught), opened)
               return
             }
-            if (!aliveRef.current || seqOrderOf(page.runSeq, seqRef.current) === 'stale') return
+            if (!current() || seqOrderOf(page.runSeq, seqRef.current) === 'stale') return
             if (stopped()) {
               readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0)
               readFloorSeq.current = page.runSeq
@@ -2380,7 +2380,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
                   failed(String(caughtError?.message ?? caughtError))
                   return
                 }
-                if (aliveRef.current === false) return
+                if (!current()) return
                 if (caught.ok === false) {
                   if (RECOVER_GONE.includes(caught.code)) {
                     goneRef.current = true
@@ -2441,13 +2441,11 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             setError(null)
             // 放出后仍停在读取失败形态就不再自动恢复:连续失败已有上限
           } finally {
-            flowRef.current = false
+            if (flowRef.current === token) flowRef.current = null
           }
         },
         [runId, catchupPage, reload, takeOutput, setProgress],
       )
-      // 订阅与帧入口在下一步定义,这里只转手:它们不进依赖,免得每来一道提示就重建一次连接
-      runRecoveryRef.current = runRecovery
 
       const [viewBottom, setViewBottom] = useState(true)
       // 已清空态:内容照常写进区间,只是不显示
@@ -2656,6 +2654,11 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const onToggleClear = useCallback(() => {
         const wasCleared = clearedRef.current
         const change = nextClearedView(wasCleared, wasCleared ? 'restore' : 'clear')
+        // 只取消点击前在途的恢复。之后即使隐藏内容，新的断线仍应补读。
+        if (!wasCleared && flowRef.current !== null) {
+          flowRef.current = null
+          setProgress(recoveryState())
+        }
         setClearedView(change.clearedView)
         clearedRef.current = change.clearedView
         if (change.restores === false || !stopped()) {
@@ -2670,7 +2673,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         const box = boxRef.current
         if (box !== null) box.scrollTop = box.scrollHeight
         setViewBottom(true)
-      }, [])
+      }, [setProgress])
 
       // 帧通道:面板自己订阅 SSE,帧交给下面的分发入口。
       // 第一层先比代次;恢复帧只登记空洞;输出帧在进度空闲时按游标三分支追加,否则暂存。
@@ -2734,7 +2737,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             startByte: frame.startByte,
             opening: openingRef.current > 0,
             progress: recoveryRef.current.progress,
-            flow: flowRef.current,
+            flow: flowRef.current !== null,
             failures: recoveryRef.current.failures,
           })
           if (trigger === 'none' && frame.startByte <= cursor.current) {
@@ -2757,19 +2760,12 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const handleFrameRef = useRef(handleFrame)
       handleFrameRef.current = handleFrame
 
-      // 帧只从本组件自己的订阅推进来(下方 useEffect),不另设注入入口,免得同一帧走两条路
-
-      // 帧由面板自己的订阅推进来:不另设注入入口,免得同一帧走两条路。
-      // 到达那一刻先按「不是空闲」暂存,再起恢复流程(恢复的第一步会把进度置「重拉中」)
-      const recoveryRunning = useRef(false)
+      // 同步接收本轮剩余帧后才开始恢复。旧请求完成时不能解锁或覆盖下一次恢复。
       scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
-        if (recoveryRunning.current) return
-        recoveryRunning.current = true
-        void Promise.resolve()
-          .then(() => runRecoveryRef.current?.(triggeredBy, fromConnection))
-          .finally(() => {
-            recoveryRunning.current = false
-          })
+        if (flowRef.current !== null) return
+        const token = Symbol()
+        flowRef.current = token
+        void Promise.resolve().then(() => runRecovery(token, triggeredBy, fromConnection))
       }
 
       // 订阅选中记录的帧流,位置带当前代次与已显示内容末尾字节。

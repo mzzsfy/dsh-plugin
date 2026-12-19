@@ -8142,7 +8142,7 @@ ${confirmOverwriteText({
       const BADGE_TEXT_MIX = "18%";
       const BADGE_INSET = 3;
       const BALL_BORDER = 1;
-      const LOG_PAGE_LINES = 200;
+      const LOG_TAIL_LINES = 100;
       const LOG_MAX_LINES = 5e3;
       const LOG_STEPS = [200, 400, 800, 1600, 3200];
       const LOG_LOAD_TRIGGER_PX = 40;
@@ -9842,7 +9842,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const [headGap, setHeadGap] = useState(false);
         const [catchupGap, setCatchupGap] = useState(null);
         const [capGap, setCapGap] = useState(false);
-        const flowRef = useRef(false);
+        const flowRef = useRef(null);
         const pendingFrames = useRef([]);
         const openingRef = useRef(0);
         const goneRef = useRef(false);
@@ -9859,7 +9859,6 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           input.select?.();
         }, [searchFocusReq]);
         const showTransientRef = useRef(null);
-        const runRecoveryRef = useRef(null);
         const scheduleRecoveryRef = useRef(() => {
         });
         const onGenerationRef = useRef(onGeneration);
@@ -9899,7 +9898,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           setInFlight((count) => count + 1);
           let result;
           try {
-            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_PAGE_LINES}`);
+            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
           } finally {
             openingRef.current = Math.max(0, openingRef.current - 1);
             setInFlight((count) => count - 1);
@@ -10003,10 +10002,11 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           [runId]
         );
         const runRecovery = useCallback(
-          async (triggeredBy, fromConnection = false) => {
-            if (flowRef.current) return;
-            flowRef.current = true;
+          async (token, triggeredBy, fromConnection) => {
+            const current = () => aliveRef.current && flowRef.current === token;
+            if (!current()) return;
             const failed = (code, state = recoveryRef.current) => {
+              if (!current()) return;
               setError(code ?? "log/unreadable");
               setProgress(recoveryAfterFailure(state, triggeredBy));
             };
@@ -10016,12 +10016,12 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               const anchor = opened.anchor;
               let page;
               try {
-                page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_PAGE_LINES}`);
+                page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
               } catch (caught) {
                 failed(String(caught?.message ?? caught), opened);
                 return;
               }
-              if (!aliveRef.current || seqOrderOf(page.runSeq, seqRef.current) === "stale") return;
+              if (!current() || seqOrderOf(page.runSeq, seqRef.current) === "stale") return;
               if (stopped()) {
                 readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0);
                 readFloorSeq.current = page.runSeq;
@@ -10067,7 +10067,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                     failed(String(caughtError?.message ?? caughtError));
                     return;
                   }
-                  if (aliveRef.current === false) return;
+                  if (!current()) return;
                   if (caught.ok === false) {
                     if (RECOVER_GONE.includes(caught.code)) {
                       goneRef.current = true;
@@ -10124,12 +10124,11 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               setProgress({ ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures });
               setError(null);
             } finally {
-              flowRef.current = false;
+              if (flowRef.current === token) flowRef.current = null;
             }
           },
           [runId, catchupPage, reload, takeOutput, setProgress]
         );
-        runRecoveryRef.current = runRecovery;
         const [viewBottom, setViewBottom] = useState(true);
         const [clearedView, setClearedView] = useState(false);
         const [toastQueue, setToastQueue] = useState([]);
@@ -10299,6 +10298,10 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const onToggleClear = useCallback(() => {
           const wasCleared = clearedRef.current;
           const change = nextClearedView(wasCleared, wasCleared ? "restore" : "clear");
+          if (!wasCleared && flowRef.current !== null) {
+            flowRef.current = null;
+            setProgress(recoveryState());
+          }
           setClearedView(change.clearedView);
           clearedRef.current = change.clearedView;
           if (change.restores === false || !stopped()) {
@@ -10312,7 +10315,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           const box = boxRef.current;
           if (box !== null) box.scrollTop = box.scrollHeight;
           setViewBottom(true);
-        }, []);
+        }, [setProgress]);
         const handleFrame = useCallback(
           (frame) => {
             if (frame?.runId !== runId) return;
@@ -10368,7 +10371,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               startByte: frame.startByte,
               opening: openingRef.current > 0,
               progress: recoveryRef.current.progress,
-              flow: flowRef.current,
+              flow: flowRef.current !== null,
               failures: recoveryRef.current.failures
             });
             if (trigger === "none" && frame.startByte <= cursor.current) {
@@ -10389,13 +10392,11 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         );
         const handleFrameRef = useRef(handleFrame);
         handleFrameRef.current = handleFrame;
-        const recoveryRunning = useRef(false);
         scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
-          if (recoveryRunning.current) return;
-          recoveryRunning.current = true;
-          void Promise.resolve().then(() => runRecoveryRef.current?.(triggeredBy, fromConnection)).finally(() => {
-            recoveryRunning.current = false;
-          });
+          if (flowRef.current !== null) return;
+          const token = /* @__PURE__ */ Symbol();
+          flowRef.current = token;
+          void Promise.resolve().then(() => runRecovery(token, triggeredBy, fromConnection));
         };
         const seqForStream = typeof runSeq === "number" ? runSeq : null;
         const gate = pageSession.replayGate;
