@@ -122,15 +122,16 @@ function makeCtx({ settingsStore, settingsAvailable = true, legacySettings = fal
     },
     get(name) {
       if (name === 'hostVersionProbe') return hostVersionProbeAvailable ? services.hostVersionProbe || (() => '1.0.0') : undefined
-      if (name === 'connection') {
-        return services.connection ?? {
-          requestRejection: () => ctx.connectionAdmission,
-        }
-      }
       if (name === 'settings') return settingsAvailable ? settingsService : undefined
       if (name === 'configEditor') return configEditorAvailable ? configEditor : undefined
       if (Object.prototype.hasOwnProperty.call(services, name)) return services[name]
       return undefined
+    },
+    // 宿主鉴权:webserver/authorize bail 事件;connectionAdmission 是它裁定后的状态码
+    bail() {
+      return ctx.connectionAdmission === undefined
+        ? { kind: 'allow', peer: { signal: { aborted: false } } }
+        : { kind: 'deny', status: ctx.connectionAdmission }
     },
     // effect 桩:执行装配函数并捕获其返回的 disposer,供测试模拟 fiber 停用
     effect(fn) {

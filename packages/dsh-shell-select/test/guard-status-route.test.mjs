@@ -65,6 +65,8 @@ function fixture({ webServerReady }) {
       return disposer
     },
     get: (service) => serviceMap[service],
+    // 宿主鉴权走 webserver/authorize bail 事件:默认放行,用例可拨到 deny
+    bail: () => serviceMap.admission ?? { kind: 'allow', peer: { signal: { aborted: false } } },
     // 真 cordis 把服务同时挂在 ctx 属性上;注册函数读属性形态
     get webServer() {
       return serviceMap.webServer
@@ -144,8 +146,8 @@ test('webServer 晚到:先登记 inject,服务就绪后补注册且状态 JSON �
     'applyState', 'dead', 'mounted', 'mounting', 'officialRaw', 'rowScan', 'rows', 'takeover',
   ])
   assert.deepEqual(body.rows.map((entry) => entry.id), [MAIN_ROW_ID, ...OFFICIAL_ROW_IDS])
-  // 闸门拒绝路径:宿主 connection 有拒绝值 → 按其状态码结束,不进业务面
-  late.lateServices.connection = { requestRejection: () => 401 }
+  // 闸门拒绝路径:宿主裁定 deny → 按其状态码结束,不进业务面
+  late.lateServices.admission = { kind: 'deny', status: 401 }
   const denied = responseOf()
   await world.routes[0].handler({ headers: {} }, denied)
   assert.equal(denied.out.status, 401)

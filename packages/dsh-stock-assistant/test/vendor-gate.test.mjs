@@ -23,7 +23,8 @@ test('P1-12 vendor prefix 路由经 effect 注册, 首行过宿主闸门且可�
       registerUpgrade() { return () => {} },
     },
     effect(fn) { const stop = fn(); if (typeof stop === 'function') disposers.push(stop); effects.push(fn); return () => {} },
-    get(name) { return name === 'connection' ? { requestRejection: () => 401 } : undefined },
+    get(name) { return name === 'webServer' ? { name: 'webServer' } : undefined },
+    bail() { return { kind: 'deny', status: 401 } },
     logger: { warn() {} },
     fiber: { entry: { options: { name: '@mzzsfy/dsh-stock-assistant' } } },
   }

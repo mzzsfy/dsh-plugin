@@ -79,7 +79,7 @@ test('K1 写路由闸门: text/plain 400、Host 大小写同源、GET 只过宿�
 test('全部 /api/stock-assistant 路由在宿主拒绝时 401 且不触达业务', async t => {
   const routes = new Map(), calls = []
   const app = new Proxy({}, { get: (_, key) => (...args) => { calls.push(key); return { args } } })
-  const stop = registerRoutes({ register: route => { routes.set(route.path, route.handler); return () => routes.delete(route.path) } }, app, { get: name => name === 'connection' ? { requestRejection: () => 401 } : undefined })
+  const stop = registerRoutes({ register: route => { routes.set(route.path, route.handler); return () => routes.delete(route.path) } }, app, { get: name => name === 'webServer' ? { name: 'webServer' } : undefined, bail: () => ({ kind: 'deny', status: 401 }) })
   const server = http.createServer((req, res) => { const handler = routes.get(new URL(req.url, 'http://local').pathname); if (handler) handler(req, res); else { res.statusCode = 404; res.end() } })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(async () => { stop(); await new Promise(resolve => server.close(resolve)) })

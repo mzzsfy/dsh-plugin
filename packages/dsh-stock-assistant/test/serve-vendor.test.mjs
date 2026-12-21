@@ -12,7 +12,7 @@ const res = () => {
 
 test('P1-12 vendor handler 包装后无会话 401, 不进入静态文件分支', async () => {
   let served = false
-  const ctx = { get: name => name === 'connection' ? { requestRejection: () => 401 } : undefined }
+  const ctx = { get: name => name === 'webServer' ? { name: 'webServer' } : undefined, bail: () => ({ kind: 'deny', status: 401 }) }
   const handler = withHostGate(ctx, (req, res) => { served = true; serveVendor(req, res) })
   const out = res()
   await handler({ url: `${VENDOR_PREFIX}/${VENDOR_FILE}` }, out)
