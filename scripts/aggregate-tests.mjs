@@ -20,6 +20,14 @@ const FAILING_SECTION_ANCHOR = '✖ failing tests:'
 const UNIT_ERROR_ANCHOR = '[unit-error]'
 const PACKAGES_DIR = 'packages'
 const NODE_CMD = 'node '
+// 慢单元轮次预算:这些单元单轮耗时是其余单元的数倍(真实进程/定时等待类用例),
+// 跑满 10 轮会占掉总时长的大半,把其余单元的 10 轮预算挤没。实测(CI,amd64):
+// dsh-run-dashboard 149s/轮、dsh-stock-assistant 83s/轮,其余 22 单元合计 140s/轮。
+const SLOW_UNIT_ROUNDS = {
+  'dsh-run-dashboard': 3,
+  'dsh-stock-assistant': 3,
+}
+const unitRounds = (name) => SLOW_UNIT_ROUNDS[name]
 const GENERIC_TEST_SUFFIX = '.test.mjs'
 // 平台专属测试文件后缀:通用 *.test.mjs 两平台都跑,专属文件仅对应平台跑(CI=linux)
 const PLATFORM_TEST_SUFFIXES = {
@@ -193,11 +201,11 @@ export function discoverUnits(repoRoot, changedLines) {
     const testScript = readTestScript(pkgDir)
     // 自定义 runner 协议:非 `node --test` 形态整体执行,包保留其准备逻辑
     if (!isNodeTestScript(testScript) && testScript !== undefined) {
-      units.push({name: dir, command: testScript.split(' '), cwd: pkgDir})
+      units.push({name: dir, command: testScript.split(' '), cwd: pkgDir, rounds: unitRounds(dir)})
       continue
     }
     const flags = nodeFlagsFromTestScript(testScript)
-    units.push({name: dir, command: [process.execPath, ...flags, '--test', ...files], cwd: pkgDir})
+    units.push({name: dir, command: [process.execPath, ...flags, '--test', ...files], cwd: pkgDir, rounds: unitRounds(dir)})
   }
   const repoFiles = applicableTestFiles(repoRoot, 'tests')
   if (repoFiles.length > 0) units.push({name: 'repo-tests', command: [process.execPath, '--test', ...repoFiles], cwd: repoRoot})
@@ -297,6 +305,9 @@ export async function runUnits({rounds, logDir, summaryPath, log = console.log, 
     let roundSkips = 0
     const skipDetail = []
     for (const unit of units) {
+      // 轮次预算:慢单元(真实进程/定时等待类)只跑前几轮,快单元跑满全部轮次。
+      // 全量 10 轮下慢单元占了每轮大半时间,其余单元排不满 10 轮就撞总时长上限。
+      if (unit.rounds !== undefined && round > unit.rounds) continue
       const logPath = roundLogPath(logDir, unit.name, round)
       if (await runUnit(unit, logPath, sandboxHome)) {
         const skipCount = unitSkipCount(readFileSync(logPath, 'utf8'))
@@ -337,7 +348,8 @@ export async function runUnits({rounds, logDir, summaryPath, log = console.log, 
     const caseNames = [...new Set(entry.logs.flatMap(path => namesFromLogs(readFileSync(path, 'utf8').split('\n'))))]
       .slice(0, PREVIEW_LIMIT).join(';').replaceAll('%', '%25').replace(/[\r\n]+/g, ' ')
     log(`  ${entry.count}x ${name}`)
-    log(`::error::单元失败 ${entry.count}/${rounds} 轮: ${name} | 失败轮次: ${roundsInfo}| 用例: ${caseNames || '无用例锚点,看失败明细'}`)
+    const unitRoundsTotal = units.find(unit => unit.name === name)?.rounds ?? rounds
+    log(`::error::单元失败 ${entry.count}/${unitRoundsTotal} 轮: ${name} | 失败轮次: ${roundsInfo}| 用例: ${caseNames || '无用例锚点,看失败明细'}`)
     if (!summaryPath) continue
     const firstLogLines = readFileSync(entry.logs[0], 'utf8').split('\n')
     const anchor = firstLogLines.findIndex(line => line.startsWith(FAILING_SECTION_ANCHOR))
@@ -345,7 +357,7 @@ export async function runUnits({rounds, logDir, summaryPath, log = console.log, 
       ? firstLogLines.slice(anchor, anchor + DETAIL_LIMIT).join('\n')
       : firstLogLines.slice(-FALLBACK_TAIL_LIMIT).join('\n')
     appendFileSync(summaryPath, [
-      `### ${name}(失败 ${entry.count}/${rounds} 轮: ${roundsInfo})`,
+      `### ${name}(失败 ${entry.count}/${unitRoundsTotal} 轮: ${roundsInfo})`,
       '<details><summary>失败明细(首轮错误与堆栈)</summary>',
       '',
       '```text',
