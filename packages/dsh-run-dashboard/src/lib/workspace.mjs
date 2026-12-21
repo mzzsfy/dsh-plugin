@@ -175,11 +175,25 @@ function partialSnapshotOf({ workspace, supplement, tasks, legacyExists }) {
   }
 }
 
+// 第 3 节「读取时分两步」第一步:两个指纹都等于 txn 里的值 → 两个文件都没被外部动过,
+// 直接采用,不做对账(也不产生未归属任务提示)。txn 缺失、任一指纹为空或不等都进对账。
+export function digestsMatch({ ledger, tasks }) {
+  const txn = ledger?.txn ?? null
+  if (txn === null || typeof txn !== 'object') return false
+  if (typeof txn.tasksDigest !== 'string' || typeof txn.configsDigest !== 'string') return false
+  const taskList = Array.isArray(tasks) ? tasks : []
+  return taskFileFingerprintOf(taskList) === txn.tasksDigest
+    && configsFingerprintOf({ configs: ledger?.configs ?? [], groups: ledger?.groups ?? [] }) === txn.configsDigest
+}
+
 // 快照:平铺配置(对账后)、分组、未归属任务、revision、旧文件状态。
 // 对外只给面板与 Agent 要的字段,内部行字段(extra/额外副本)不出这个函数
 export function snapshotOf({ workspace, supplement, tasks, settings, notes, legacyExists = false }) {
   const ledger = supplement.ledger ?? emptyLedger()
-  const reconciled = reconcile({ configs: ledger.configs, tasks: tasks.tasks })
+  // 两个指纹都相等(第 3 节读取第一步):直接采用账本,不做对账
+  const reconciled = digestsMatch({ ledger, tasks: tasks.tasks })
+    ? { configs: ledger.configs.map((config) => ({ ...config })), notes: [], unattributed: [] }
+    : reconcile({ configs: ledger.configs, tasks: tasks.tasks })
   const settingsOk = settings?.ok !== false
   const fieldConflicts = taskFieldConflictConfigIdsOf(ledger, tasks.tasks)
   const configs = reconciled.configs.map((config) => {
