@@ -25,6 +25,46 @@ const makeRow = (overrides = {}) => ({
   ...overrides,
 })
 
+test('平均 RPM：时钟回拨的同名分钟桶合并两次经过时间，单独选择和第二次未完也正确', () => {
+  const prior = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  try {
+    const from = '2026-11-01T01:00', to = '2026-11-01T01:50'
+    const rows = minuteKeysInRange(from, to).map(bucket => makeRow({ bucket, requests: 20 }))
+    const full = aggregateRange(rows, 'M', from, to, [], undefined, { nowMs: Date.parse('2026-11-01T07:00Z') })
+    assert.deepEqual(full.daily.map(slot => slot.avgRpm), [1, 1, 1, 1, 1, 1])
+    const partial = aggregateRange([makeRow({ bucket: from, requests: 15 })], 'M', from, from, [], undefined, { nowMs: Date.parse('2026-11-01T06:05Z') })
+    assert.equal(partial.daily[0].avgRpm, 1)
+  } finally {
+    if (prior === undefined) delete process.env.TZ
+    else process.env.TZ = prior
+  }
+})
+
+for (const [tz, g, bucket, minutes] of [
+  ['America/Santiago', 'D', '2026-09-06', 23 * 60],
+  ['Australia/Lord_Howe', 'H', '2026-10-04T02', 30],
+  ['Pacific/Chatham', 'H', '2026-09-27T03', 15],
+  ['Pacific/Chatham', 'M', '2026-04-05T02:40', 15],
+  ['Pacific/Chatham', 'M', '2026-04-05T03:40', 15],
+  ['Pacific/Chatham', 'M', '2026-09-27T02:40', 5],
+  ['Pacific/Chatham', 'M', '2026-09-27T03:40', 5],
+]) {
+  test(`平均 RPM：${tz} 的 ${bucket} 实际经过 ${minutes} 分钟`, () => {
+    const prior = process.env.TZ
+    process.env.TZ = tz
+    try {
+      const rows = [makeRow({ bucket, requests: minutes })]
+      const result = aggregateRange(rows, g, bucket, bucket, [], undefined, { nowMs: Date.parse('2027-01-01T00:00Z') })
+      assert.deepEqual(result.daily.map(slot => slot.avgRpm), [1])
+      assert.equal('avgRpm' in result, false)
+    } finally {
+      if (prior === undefined) delete process.env.TZ
+      else process.env.TZ = prior
+    }
+  })
+}
+
 test('daysInRange 单日闭区间返回单槽', () => {
   assert.deepEqual(daysInRange('2020-01-01', '2020-01-01'), ['2020-01-01'])
 })
@@ -150,6 +190,7 @@ test('D 粒度聚合总量排序与占比正确', () => {
       byModel: { 'deepseek/deepseek-chat': 350, 'deepseek-chat': 60 },
       byProvider: { deepseek: 350, default: 60 },
       requests: 3,
+      avgRpm: 3 / (24 * 60),
       turns: 1,
       cacheHit: 200,
       cacheMiss: 140,
@@ -242,6 +283,7 @@ test('H 粒度零值槽全枚举含无数据槽', () => {
     byModel: {},
     byProvider: {},
     requests: 0,
+    avgRpm: 0,
     turns: 0,
     cacheHit: 0,
     cacheMiss: 0,
@@ -289,6 +331,7 @@ test('M 粒度纯计数行不计入模型与活跃桶,未对齐残行跳过', ()
       byModel: {},
       byProvider: {},
       requests: 2,
+      avgRpm: 0.2,
       turns: 1,
       cacheHit: 0,
       cacheMiss: 0,

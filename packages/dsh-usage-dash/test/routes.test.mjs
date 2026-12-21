@@ -219,6 +219,75 @@ const invokeJson = (routes, path, { headers, payload, ...rest } = {}) =>
 // 值经 JSON 线协议传输,undefined 键不出现,按线形态对比
 const wireOf = (value) => JSON.parse(JSON.stringify(value))
 
+test('平均 RPM：只按所选工作区逐桶计算，含空闲、当前小时只算到现在', async () => {
+  const hour = '2026-02-10T10'
+  const rows = [
+    makeRow({ bucket: hour, workspaceId: 'a', requests: 50, ttftSteps: 50, ttftMs: MS_PER_HOUR / 2, durationMs: MS_PER_HOUR }),
+    makeRow({ bucket: hour, workspaceId: 'a', model: 'other', requests: 70 }),
+    makeRow({ bucket: hour, workspaceId: 'b', requests: 100 }),
+    makeRow({ bucket: '2026-02-10T12', workspaceId: 'a', requests: 30 }),
+  ]
+  const { routes } = mount({ store: makeStore({ rows }), now: () => new Date(2026, 1, 10, 12, 30).getTime() })
+  const payload = { from: hour, to: '2026-02-10T12', workspaceId: 'a' }
+  const { value } = JSON.parse((await invokeJson(routes, PATH_HOURS, { payload })).body)
+  assert.equal('avgRpm' in value, false)
+  assert.deepEqual(value.daily.map(slot => slot.avgRpm), [2, 0, 1])
+  assert.equal(value.requests, 150)
+  assert.equal('avgConcurrency' in value, false)
+})
+
+test('平均 RPM：小时自定义范围不把已清理的时段当作空闲', async () => {
+  const first = FIXED_NOW - HOUR_RETENTION_DAYS * DAY_MS
+  const rows = [makeRow({ bucket: hourKey(first), requests: 60 })]
+  const { routes } = mount({ store: makeStore({ rows }) })
+  const payload = { from: hourKey(first - DAY_MS), to: hourKey(first) }
+  const { value } = JSON.parse((await invokeJson(routes, PATH_HOURS, { payload })).body)
+  assert.equal(value.daily.at(-1).avgRpm, 1)
+  assert.equal(value.daily[0].avgRpm, undefined)
+})
+
+test('平均 RPM：分钟视图只计算保留范围，不能用过期的空桶稀释均值', async () => {
+  const bucket = '2026-02-10T12:00'
+  const rows = [makeRow({ bucket, requests: 15 })]
+  const { routes } = mount({ store: makeStore({ rows }), retentionDays: () => 1, now: () => new Date(2026, 1, 11, 12, 5).getTime() })
+  const payload = { from: '2026-02-10T10:00', to: '2026-02-10T12:18' }
+  const { value } = JSON.parse((await invokeJson(routes, PATH_MINUTES, { payload })).body)
+  assert.deepEqual(value.daily.filter(slot => slot.avgRpm !== undefined).map(slot => slot.avgRpm), [1.5, 0])
+  assert.equal(value.daily.find(slot => slot.day === bucket).avgRpm, 1.5)
+})
+
+test('平均 RPM：跳时前后各保留半个分钟桶，允许单选后半桶但拒绝完全不存在的桶', async () => {
+  const prior = process.env.TZ
+  process.env.TZ = 'Pacific/Chatham'
+  try {
+    const before = '2026-09-27T02:40', after = '2026-09-27T03:40'
+    const rows = [before, after].map(bucket => makeRow({ bucket, requests: 5 }))
+    const { routes } = mount({ store: makeStore({ rows }), retentionDays: () => 1, now: () => new Date(2026, 8, 27, 12).getTime() })
+    const query = (from, to) => invokeJson(routes, PATH_MINUTES, { payload: { from, to } })
+    const single = await query(after, after)
+    assert.equal(single.statusCode, 200)
+    assert.equal(JSON.parse(single.body).value.daily[0].avgRpm, 1)
+    const { value } = JSON.parse((await query(before, after)).body)
+    assert.deepEqual(value.daily.map(slot => slot.day), [before, after])
+    assert.deepEqual(value.daily.map(slot => slot.avgRpm), [1, 1])
+    assert.equal((await query('2026-09-27T03:30', after)).statusCode, 400)
+  } finally {
+    if (prior === undefined) delete process.env.TZ
+    else process.env.TZ = prior
+  }
+})
+
+test('平均 RPM：旧请求无计时能计算，纯计时不增加请求数，未来不伪造零', async () => {
+  const from = '2026-02-01', to = '2026-02-02'
+  const rows = [makeRow({ bucket: from, requests: 24 * 60 }), makeRow({ bucket: to, durationMs: DAY_MS / 2 })]
+  const { routes } = mount({ store: makeStore({ rows }) })
+  const query = async (from, to) => JSON.parse((await invokeJson(routes, PATH_RANGE, { payload: { from, to } })).body).value
+  const value = await query(from, to)
+  assert.deepEqual(value.daily.map(slot => slot.avgRpm), [1, 0])
+  assert.equal('avgRpm' in value, false)
+  assert.equal((await query('2026-03-01', '2026-03-01')).daily[0].avgRpm, undefined)
+})
+
 test('跨源 POST 拒绝 403', async () => {
   const { routes } = mount()
   const res = await invoke(routes, PATH_STATUS, {

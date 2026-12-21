@@ -1,4 +1,4 @@
-// 用量统计数据路由:14 个 exact 端点共用守卫/校验/信封管线,粒度由路径分派。
+// 用量统计数据路由:exact 端点共用守卫/校验/信封管线,粒度由路径分派。
 // 跨源与 content-type 由共享 withRouteGate 统一把关(大小写不敏感同源、媒体类型按
 // essence 精确比较),pricing / budget / cycle / features 四个端点放宽方法策略(GET 读 /
 // POST 写),POST 同样要求 JSON。
@@ -9,7 +9,7 @@
 import { z } from 'zod'
 
 import { withRouteGate } from './route-gate.mjs'
-import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCosts, lastHourOfDay } from './query.js'
+import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCosts, bucketWallMs, lastHourOfDay } from './query.js'
 import { CYCLE_DEFAULT, cycleWindowOf } from './cycle.js'
 import { buildBudgetStatus, buildSummary } from './summary.js'
 import { simulateWhatIf } from './whatif.js'
@@ -24,6 +24,7 @@ import {
   MINUTE_BUCKET_SPAN_MINUTES,
   clampMinuteRetentionDays,
   dayKey,
+  hourKey,
   minuteKey,
   SUBAGENT_INDEX_VERSION,
 } from './store.js'
@@ -122,20 +123,6 @@ const featuresSchema = z.object(
   Object.fromEntries(FEATURE_KEYS.map((key) => [key, z.boolean()])),
 ).strict()
 
-// 桶串形态锚定 + 本地时区分量回读,回滚形(13 月/25 时/60 分)当场拒绝,
-// 与 query.js 桶串推导同源
-const DAY_KEY_PARTS = /^(\d{4})-(\d{2})-(\d{2})$/
-const HOUR_KEY_PARTS = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})$/
-const MINUTE_KEY_PARTS = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/
-
-const DATE_COMPONENTS = [
-  (date) => date.getFullYear(),
-  (date) => date.getMonth() + 1,
-  (date) => date.getDate(),
-  (date) => date.getHours(),
-  (date) => date.getMinutes(),
-]
-
 class UsageError extends Error {
   constructor(status, message, code = CODE_USAGE_API_ERROR) {
     super(message)
@@ -203,34 +190,23 @@ function rejectReadMethod(req) {
   }
 }
 
-function parseBucketParts(value, pattern) {
-  if (typeof value !== 'string') return null
-  const match = pattern.exec(value)
-  if (!match) return null
-  const parts = match.slice(1).map(Number)
-  const date = new Date(parts[0], parts[1] - 1, parts[2], ...parts.slice(3))
-  return DATE_COMPONENTS.slice(0, parts.length).every((component, i) => component(date) === parts[i]) ? parts : null
-}
-
-function requireBucketRange(body, pattern, keyLabel) {
+function requireBucketRange(body, granularity, keyLabel) {
   const from = body?.from
   const to = body?.to
   if (typeof from !== 'string' || typeof to !== 'string') {
     throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_RANGE_REQUIRED)
   }
-  const fromParts = parseBucketParts(from, pattern)
-  const toParts = parseBucketParts(to, pattern)
-  if (!fromParts || !toParts) throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}invalid ${keyLabel}`)
-  if (to < from) throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}to must not precede from`)
-  return { from, to, fromParts, toParts }
+  const first = bucketWallMs(from, granularity), last = bucketWallMs(to, granularity)
+  if (!Number.isFinite(first) || !Number.isFinite(last)) {
+    throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}invalid ${keyLabel}`)
+  }
+  if (last < first) throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}to must not precede from`)
+  return { from, to, first, last }
 }
 
-const utcDayOf = (parts) => Date.UTC(parts[0], parts[1] - 1, parts[2])
-const utcStampOf = (parts) => Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3] ?? 0, parts[4] ?? 0)
-
 // 桶键数上界:按步长算术求键数,不枚举桶串;超限在聚合前拒绝
-function requireSlotCount(fromParts, toParts, stepMs, maxSlots, maxDays) {
-  const slots = (utcStampOf(toParts) - utcStampOf(fromParts)) / stepMs + 1
+function requireSlotCount(first, last, stepMs, maxSlots, maxDays) {
+  const slots = (last - first) / stepMs + 1
   if (slots > maxSlots) {
     throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}span exceeds ${maxDays} days`)
   }
@@ -259,7 +235,20 @@ async function aggregateWithPricing(deps, granularity, from, to, workspaceId) {
   const sessionRows = await SESSION_WINDOW_QUERIES[granularity](deps.store, from, to, workspaceId)
   const workspaceSessionCounts = await deps.store.sessionWorkspaceCounts?.()
   const rows = await readRows(deps.store, granularity, from, to, workspaceId)
-  let value = aggregateRange(rows, granularity, from, to, sessionRows, workspaceSessionCounts)
+  const nowMs = deps.now()
+  let coveredFrom = from
+  if (granularity === GRANULARITY_HOURLY) {
+    const first = hourKey(nowMs - HOUR_RETENTION_DAYS * MS_PER_DAY)
+    if (first > from) coveredFrom = first
+  } else if (granularity === GRANULARITY_MINUTE) {
+    const retention = clampMinuteRetentionDays(deps.retentionDays())
+    const first = minuteKey(nowMs - retention * MS_PER_DAY)
+    coveredFrom = retention === 0 ? EMPTY_BUCKET : first > from ? first : from
+  }
+  let value = aggregateRange(rows, granularity, from, to, sessionRows, workspaceSessionCounts, { nowMs, coveredFrom })
+  if (granularity === GRANULARITY_MINUTE && coveredFrom !== from) {
+    Object.assign(value, { coveredFrom, coveredTo: coveredFrom ? to : EMPTY_BUCKET })
+  }
   const pricing = deps.pricing
   if (pricing?.active) {
     const costRows = granularity === GRANULARITY_DAILY
@@ -282,18 +271,15 @@ async function respondAggregate(deps, res, granularity, from, to, workspaceId) {
 
 const rangeHandler = (deps) => async (req, res) => {
   const body = await readJsonBody(req)
-  const { from, to, fromParts, toParts } = requireBucketRange(body, DAY_KEY_PARTS, 'day key')
-  const spanDays = (utcDayOf(toParts) - utcDayOf(fromParts)) / MS_PER_DAY + 1
-  if (spanDays > MAX_RANGE_SPAN_DAYS) {
-    throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}span exceeds ${MAX_RANGE_SPAN_DAYS} days`)
-  }
+  const { from, to, first, last } = requireBucketRange(body, GRANULARITY_DAILY, 'day key')
+  requireSlotCount(first, last, MS_PER_DAY, MAX_RANGE_SPAN_DAYS, MAX_RANGE_SPAN_DAYS)
   await respondAggregate(deps, res, GRANULARITY_DAILY, from, to, workspaceOfBody(body))
 }
 
 const hoursHandler = (deps) => async (req, res) => {
   const body = await readJsonBody(req)
-  const { from, to, fromParts, toParts } = requireBucketRange(body, HOUR_KEY_PARTS, 'hour key')
-  requireSlotCount(fromParts, toParts, MS_PER_HOUR, MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS)
+  const { from, to, first, last } = requireBucketRange(body, GRANULARITY_HOURLY, 'hour key')
+  requireSlotCount(first, last, MS_PER_HOUR, MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS)
   await respondAggregate(deps, res, GRANULARITY_HOURLY, from, to, workspaceOfBody(body))
 }
 
@@ -302,21 +288,13 @@ const hoursHandler = (deps) => async (req, res) => {
 // retentionDays 经 clamp 归一(非法回落默认,超上限截断),与 store.pruneMinutes 同源
 const minuteHandler = (deps) => async (req, res) => {
   const body = await readJsonBody(req)
-  const { from, to, fromParts, toParts } = requireBucketRange(body, MINUTE_KEY_PARTS, 'minute key')
-  if (fromParts[fromParts.length - 1] % MINUTE_BUCKET_SPAN_MINUTES !== 0) {
+  const { from, to, first, last } = requireBucketRange(body, GRANULARITY_MINUTE, 'minute key')
+  const stepMs = MS_PER_MINUTE * MINUTE_BUCKET_SPAN_MINUTES
+  if (first % stepMs !== 0) {
     throw usageError(HTTP_STATUS_BAD_REQUEST, `${ERROR_PREFIX}minute key must align to ${MINUTE_BUCKET_SPAN_MINUTES} minutes`)
   }
-  requireSlotCount(fromParts, toParts, MS_PER_MINUTE * MINUTE_BUCKET_SPAN_MINUTES, MAX_MINUTE_SLOTS, MAX_MINUTE_SPAN_DAYS)
-  const value = await aggregateWithPricing(deps, GRANULARITY_MINUTE, from, to, workspaceOfBody(body))
-  const retention = clampMinuteRetentionDays(deps.retentionDays())
-  if (retention > 0) {
-    const windowStart = minuteKey(deps.now() - retention * MS_PER_DAY)
-    if (windowStart > from) Object.assign(value, { coveredFrom: windowStart, coveredTo: to })
-  } else {
-    Object.assign(value, { coveredFrom: EMPTY_BUCKET, coveredTo: EMPTY_BUCKET })
-  }
-  // 与 range/hours 同源:分钟视图的会话计数按覆盖小时行近似,子代理计数同样下发
-  writeJson(res, { ok: true, value: { ...value, subagentIndexed: subagentIndexedOf(deps), timeZone: deps.timeZone } })
+  requireSlotCount(first, last, stepMs, MAX_MINUTE_SLOTS, MAX_MINUTE_SPAN_DAYS)
+  await respondAggregate(deps, res, GRANULARITY_MINUTE, from, to, workspaceOfBody(body))
 }
 
 // 定价域未就绪时区分不可用与正常空表。
@@ -351,6 +329,10 @@ const workspacesHandler = (deps) => async (req, res) => {
     .filter((id) => id !== WORKSPACE_UNKNOWN && !isSyntheticWorkspaceId(id) && !knownIds.has(id))
     .map((id) => ({ id, title: '', path: '', sessionCount: counts.get(id) ?? 0, deleted: true }))
   writeJson(res, { ok: true, value: { workspaces: [...known, ...synthetic, ...deleted] } })
+}
+
+const concurrencyHandler = (deps) => (_req, res) => {
+  writeJson(res, { ok: true, value: deps.concurrency() })
 }
 
 const statusHandler = (deps) => async (req, res) => {
@@ -432,7 +414,8 @@ const INACTIVE_CYCLE = {
 }
 
 const summaryHandler = (deps) => async (req, res) => {
-  writeJson(res, { ok: true, value: await buildSummary(deps) })
+  const summary = await buildSummary(deps)
+  writeJson(res, { ok: true, value: { ...summary, concurrency: deps.concurrency?.() } })
 }
 
 // 沙盘输入取天桶聚合结果(含各模型四桶拆分),按当前规则重算,不做写操作
@@ -559,6 +542,7 @@ const ENDPOINTS = [
   { path: `${ROUTE_PREFIX}/minutes`, mount: minuteHandler },
   { path: `${ROUTE_PREFIX}/workspaces`, mount: workspacesHandler, guards: READ_GUARDS },
   { path: `${ROUTE_PREFIX}/status`, mount: statusHandler },
+  { path: `${ROUTE_PREFIX}/concurrency`, mount: concurrencyHandler, guards: READ_GUARDS },
   { path: `${ROUTE_PREFIX}/reset`, mount: resetHandler },
   { path: `${ROUTE_PREFIX}/restore`, mount: restoreHandler },
   { path: `${ROUTE_PREFIX}/pricing`, mount: pricingHandler, guards: WRITABLE_GUARDS },
@@ -571,10 +555,10 @@ export const HOST_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 export function registerUsageRoutes(
   ctx,
-  { store, collector, retentionDays, now = Date.now, pricing, budget, cycle, sentinel, features, guard, workspaces, timeZone = HOST_TIME_ZONE },
+  { store, collector, retentionDays, now = Date.now, pricing, budget, cycle, sentinel, features, guard, concurrency, workspaces, timeZone = HOST_TIME_ZONE },
 ) {
   const deps = {
-    store, collector, retentionDays, now, pricing, budget, cycle, sentinel, features, guard, workspaces, timeZone,
+    store, collector, retentionDays, now, pricing, budget, cycle, sentinel, features, guard, concurrency, workspaces, timeZone,
     // 摘要与预算只需要配置只读面,门面对象留给 /cycle 自己用(isActive/replace)
     cycleConfig: () => cycle?.config?.() ?? CYCLE_DEFAULT,
   }

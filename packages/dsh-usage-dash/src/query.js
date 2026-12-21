@@ -1,4 +1,4 @@
-import { WORKSPACE_UNKNOWN } from './store.js'
+import { MINUTE_BUCKET_SPAN_MINUTES, WORKSPACE_UNKNOWN, hourKey, minuteKey } from './store.js'
 import { isSyntheticWorkspaceId } from './workspace-id.js'
 import { costOf, matchPrice } from './pricing.js'
 
@@ -26,30 +26,15 @@ const formatDate = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-
 const formatHour = (date) => `${formatDate(date)}T${pad(date.getHours())}`
 const formatMinute = (date) => `${formatHour(date)}:${pad(date.getMinutes())}`
 
-const nextDay = (date) => {
-  const next = new Date(date)
-  next.setDate(next.getDate() + 1)
-  return next
-}
-const nextHour = (date) => {
-  const next = new Date(date)
-  next.setHours(next.getHours() + 1)
-  return next
-}
-const nextMinute = (date) => {
-  const next = new Date(date)
-  next.setMinutes(next.getMinutes() + MINUTE_STEP_MINUTES)
-  return next
-}
-
-// 分钟桶粒度:枚举与桶键共用同一步长,from 必须对齐桶边界
-const MINUTE_STEP_MINUTES = 10
+const MS_PER_MINUTE = 60 * MS_PER_SECOND
+const MS_PER_HOUR = 60 * MS_PER_MINUTE
+const MS_PER_DAY = 24 * MS_PER_HOUR
 
 // pattern 锚定桶串外形,suffix 补全为本地时区可解析日期,format 回读校验分量合法性
 const BUCKET_FORMS = {
-  [GRANULARITY_DAILY]: { pattern: DAY_KEY_PATTERN, suffix: 'T00:00:00', format: formatDate, step: nextDay },
-  [GRANULARITY_HOURLY]: { pattern: HOUR_KEY_PATTERN, suffix: ':00:00', format: formatHour, step: nextHour },
-  [GRANULARITY_MINUTE]: { pattern: MINUTE_KEY_PATTERN, suffix: ':00', format: formatMinute, step: nextMinute, align: MINUTE_STEP_MINUTES },
+  [GRANULARITY_DAILY]: { pattern: DAY_KEY_PATTERN, suffix: 'T00:00:00', format: formatDate, span: MS_PER_DAY },
+  [GRANULARITY_HOURLY]: { pattern: HOUR_KEY_PATTERN, suffix: ':00:00', format: formatHour, span: MS_PER_HOUR, key: hourKey },
+  [GRANULARITY_MINUTE]: { pattern: MINUTE_KEY_PATTERN, suffix: ':00', format: formatMinute, span: MINUTE_BUCKET_SPAN_MINUTES * MS_PER_MINUTE, key: minuteKey },
 }
 
 const parseBucketKey = (key, form) => {
@@ -58,22 +43,57 @@ const parseBucketKey = (key, form) => {
   return Number.isNaN(parsed.getTime()) || form.format(parsed) !== key ? null : parsed
 }
 
-const enumerateBucketKeys = (form) => (from, to) => {
-  const start = parseBucketKey(from, form)
-  const end = parseBucketKey(to, form)
-  if (!start || !end) return []
-  if (form.align && start.getMinutes() % form.align !== 0) return []
-  const keys = []
-  for (let cursor = start, key = form.format(cursor); key <= to; key = form.format(cursor)) {
-    keys.push(key)
-    cursor = form.step(cursor)
-  }
-  return keys
+// UTC 坐标只排本地日历键、校验跨度，不用它计算实际经过时间。
+export function bucketWallMs(key, g) {
+  const form = BUCKET_FORMS[g]
+  if (typeof key !== 'string' || !form.pattern.test(key)) return NaN
+  const wall = Date.parse(`${key}${form.suffix}Z`)
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, key.length) !== key) return NaN
+  if (parseBucketKey(key, form)) return wall
+  // 跳时可能只跳过桶的前半段，末分钟仍落在本桶才保留这个键。
+  if (!form.key || wall % form.span !== 0) return NaN
+  const last = new Date(wall + form.span - MS_PER_MINUTE).toISOString().slice(0, -1)
+  return form.key(Date.parse(last)) === key ? wall : NaN
 }
 
-export const daysInRange = enumerateBucketKeys(BUCKET_FORMS[GRANULARITY_DAILY])
-export const hourKeysInRange = enumerateBucketKeys(BUCKET_FORMS[GRANULARITY_HOURLY])
-export const minuteKeysInRange = enumerateBucketKeys(BUCKET_FORMS[GRANULARITY_MINUTE])
+// 仅在时钟切换日按实际分钟归入存储桶；重复时段合并，整段不存在的桶不补零。
+function transitionDaySpans(start, end, keyOf, nowMs) {
+  const spans = new Map()
+  for (let ts = start; ts < end; ts += MS_PER_MINUTE) {
+    const key = keyOf(ts)
+    const elapsed = Math.max(0, Math.min(MS_PER_MINUTE, nowMs - ts))
+    spans.set(key, (spans.get(key) ?? 0) + elapsed)
+  }
+  return spans
+}
+
+function bucketSpans(g, from, to, nowMs) {
+  const form = BUCKET_FORMS[g]
+  const spans = new Map()
+  const first = bucketWallMs(from, g), last = bucketWallMs(to, g)
+  if (!Number.isFinite(first) || !Number.isFinite(last) || first > last || first % form.span !== 0) return spans
+  for (let day = Math.floor(first / MS_PER_DAY) * MS_PER_DAY; day <= last; day += MS_PER_DAY) {
+    const date = new Date(day)
+    const start = new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()).getTime()
+    const end = new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1).getTime()
+    if (g === GRANULARITY_DAILY) {
+      if (end > start) spans.set(date.toISOString().slice(0, DAY_KEY_WIDTH), Math.max(0, Math.min(nowMs, end) - start))
+      continue
+    }
+    const special = end - start === MS_PER_DAY ? null : transitionDaySpans(start, end, form.key, nowMs)
+    for (let wall = Math.max(first, day); wall <= last && wall < day + MS_PER_DAY; wall += form.span) {
+      const key = new Date(wall).toISOString().slice(0, from.length)
+      const elapsed = special ? special.get(key) : Math.max(0, Math.min(form.span, nowMs - (start + wall - day)))
+      if (elapsed !== undefined) spans.set(key, elapsed)
+    }
+  }
+  return spans
+}
+
+const enumerateBucketKeys = (g) => (from, to) => [...bucketSpans(g, from, to, Infinity).keys()]
+export const daysInRange = enumerateBucketKeys(GRANULARITY_DAILY)
+export const hourKeysInRange = enumerateBucketKeys(GRANULARITY_HOURLY)
+export const minuteKeysInRange = enumerateBucketKeys(GRANULARITY_MINUTE)
 
 const emptySlot = (day) => ({
   day,
@@ -219,9 +239,9 @@ function countSessions(sessionRows) {
 // 回落 outputTokens,聚合随新数据自然收敛
 const speedTokensOf = (row) => (row.durationMs ? row.decodeTokens ?? row.outputTokens : 0)
 
-export function aggregateRange(rows, g, from, to, sessionRows = [], workspaceSessionCounts) {
-  const form = BUCKET_FORMS[g]
-  const slots = enumerateBucketKeys(form)(from, to).map((key) => emptySlot(key))
+export function aggregateRange(rows, g, from, to, sessionRows = [], workspaceSessionCounts, { nowMs = Date.now(), coveredFrom = from } = {}) {
+  const spans = bucketSpans(g, from, to, nowMs)
+  const slots = Array.from(spans.keys(), emptySlot)
   const slotByKey = new Map(slots.map((slot) => [slot.day, slot]))
   const modelTotals = new Map()
   const providerTotals = new Map()
@@ -289,6 +309,10 @@ export function aggregateRange(rows, g, from, to, sessionRows = [], workspaceSes
     if (speedPair && speedPair.durationMs > 0) slot.speed = speedPair.decodeTokens / (speedPair.durationMs / MS_PER_SECOND)
     const ttftPair = slotTtfts.get(slot.day)
     if (ttftPair && ttftPair.ttftSteps > 0) slot.ttft = ttftPair.ttftMs / ttftPair.ttftSteps
+    if (!coveredFrom || slot.day < coveredFrom) continue
+    const span = spans.get(slot.day)
+    if (span <= 0) continue
+    slot.avgRpm = slot.requests / (span / MS_PER_MINUTE)
   }
   const totals = { tokens: 0, requests: 0, turns: 0, cacheHit: 0, cacheMiss: 0 }
   for (const slot of slots) {

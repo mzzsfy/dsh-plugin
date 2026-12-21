@@ -24,6 +24,7 @@ const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspac
 // 成本控制端点名:四模块共用一张表,各模块只取自己需要的键,避免并行改动同一常量
 const COST_ENDPOINTS = {
   summary: 'summary',
+  concurrency: 'concurrency',
   budget: 'budget',
   cycle: 'cycle',
   sentinel: 'sentinel',
@@ -137,7 +138,7 @@ const formatWallMinute = (ms) => {
 function resolveHourRange(presetId, now = new Date(), timeZone) {
   const hours = hourValueOf(presetId)
   if (!hours) return null
-  // 闭区间槽数 = 墙钟小时跨度 + 1;起点按墙钟回推,保证 15d 挡恒为 N*24+1 槽
+  // 闭区间槽数 = 墙钟小时跨度 + 1，起点按墙钟回推。
   const wallNow = wallMillisecondsOf(zonedParts(now, timeZone))
   return { from: formatWallHour(wallNow - hours * MS_PER_HOUR), to: formatWallHour(wallNow) }
 }
@@ -445,6 +446,7 @@ const HUD_MESSAGES_ZH = {
   hudTipToday: '今日花费',
   hudTipMonth: '本周期花费',
   hudTipRate: '近期速率',
+  hudTipConcurrency: '当前请求并发',
   hudTipTodayTokens: '今日 tokens',
   hudTipMonthTokens: '本周期 tokens',
   hudTipCostSection: '费用',
@@ -453,8 +455,9 @@ const HUD_MESSAGES_ZH = {
   hudTipLimitScope: '{scope}口径:已用金额 / 该档限额,进度条按占比填充',
   hudTipRemaining: '剩余可用',
   hudTipEta: '按当前速率可再用',
-  hudTipExplain: '费用和预算只累计已定价的用量；未定价的模型仍计入 token。速率按最近三个完整的 10 分钟时段估算。',
-  hudTipNoPricing: '当前只统计 token。在「使用统计 → 模型定价」添加模型价格即可估算费用。',
+  hudTipExplain: '费用只计已定价用量，token 计全部。近期速率取最近三个完整的 10 分钟时段。',
+  hudTipNoPricing: '在「使用统计 → 定价规则」添加模型价格即可估算费用。',
+  hudTipRequests: '并发为在途请求数，RPM 为最近 60 秒发起的请求数，含所有工作区和子代理。',
 }
 const WHATIF_MESSAGES_EN = {
   'whatif.title': 'Savings sandbox',
@@ -621,6 +624,7 @@ const HUD_MESSAGES_EN = {
   hudTipToday: 'Today',
   hudTipMonth: 'This cycle',
   hudTipRate: 'Recent rate',
+  hudTipConcurrency: 'Current request concurrency',
   hudTipTodayTokens: 'Today tokens',
   hudTipMonthTokens: 'Cycle tokens',
   hudTipCostSection: 'Cost',
@@ -629,8 +633,9 @@ const HUD_MESSAGES_EN = {
   hudTipLimitScope: '{scope} scope: spent / limit, the bar fills by ratio',
   hudTipRemaining: 'Remaining',
   hudTipEta: 'Lasts about',
-  hudTipExplain: 'Estimated spend and budget usage include only priced usage. Token counts also include unpriced models. The hourly rate uses the last three complete 10-minute intervals.',
-  hudTipNoPricing: 'Only token counts are shown. Add a price under Settings → Usage → Model pricing to estimate spend.',
+  hudTipExplain: 'Spend counts priced usage only. Tokens include all models. Hourly rates use the last three complete 10-minute intervals.',
+  hudTipNoPricing: 'Add prices under Settings → Usage → Pricing rules to estimate spend.',
+  hudTipRequests: 'In-flight requests and requests started in the last 60 seconds (RPM) include all workspaces and subagents.',
 }
 const WHATIF_CSS = `
 .ud-whatif-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
@@ -774,6 +779,9 @@ const MESSAGES_ZH = {
   subagentCount: '子智能体',
   unitPriceHint: '按当前时间范围内的估算费用折算每百万 token 单价,含未缓存输入、缓存命中、缓存写入与输出,口径与费用估算及模型均价一致',
   requests: '请求数量',
+  avgRpm: '平均 RPM',
+  rpmTrend: '平均 RPM 趋势',
+  rpmHint: '各时段的请求数 ÷ 该时段已过分钟数，包含重试和空闲时间。',
   activeDays: '活跃天数',
   cacheRate: '平均缓存命中率',
   cacheRateHint: '时间段内缓存命中 token 占输入 token 的比例',
@@ -1174,6 +1182,9 @@ const MESSAGES_EN = {
   subagentCount: 'subagents',
   unitPriceHint: 'Estimated cost in the range per million tokens (uncached input, cache-read, cache-write, output), same basis as the cost estimate and the model average price',
   requests: 'Requests',
+  avgRpm: 'Avg RPM',
+  rpmTrend: 'Average RPM trend',
+  rpmHint: 'Requests per elapsed minute in each interval, including retries and idle time.',
   activeDays: 'Active days',
   cacheRate: 'Avg cache-hit rate',
   cacheRateHint: 'Cache-hit tokens as a share of input tokens within the range',
@@ -1654,7 +1665,7 @@ const foldMetricByTop = (entries, top) => {
 const foldSlotsByTop = (slots, topModels) => {
   const top = new Set(topModels)
   return slots.map((slot) => {
-    const tokens = foldMetricByTop(slot.byModel, top)
+    const tokens = foldMetricByTop(slot.byModel ?? {}, top)
     const costs = foldMetricByTop(slot.costByModel ?? {}, top)
     return {
       ...slot,
@@ -1682,7 +1693,7 @@ const moneyViewOf = (slots, costView) => {
   return { costReady, money, chartSlots: money ? costSlotsOf(slots) : slots }
 }
 
-const topWithOther = (ranked) => {
+const topWithOther = (ranked = []) => {
   const folded = ranked.length > GROUP_UNFOLDED_MAX
   const models = ranked.slice(0, folded ? GROUP_UNFOLDED_MAX - 1 : GROUP_UNFOLDED_MAX)
   if (folded) {
@@ -1699,22 +1710,70 @@ const topWithOther = (ranked) => {
   return models
 }
 
-function groupStats(stats) {
-  const models = topWithOther(stats.models)
-  const topModels = models.filter((item) => item.model !== OTHER_MODEL).map((item) => item.model)
-  return { models, daily: foldSlotsByTop(stats.daily, topModels) }
+const MS_PER_DAY = 24 * MS_PER_HOUR
+
+// 将实际时间按宿主时区偏移切成连续的墙钟区间。跳时留下缺口，回拨产生重叠。
+function trendWallIntervals(start, end, timeZone) {
+  const offsetAt = ts => wallMillisecondsOf(zonedParts(new Date(ts), timeZone)) - ts
+  const intervals = []
+  let offset = offsetAt(start)
+  let from = start + offset
+  for (let day = start; day < end; day += MS_PER_DAY) {
+    let hi = day + MS_PER_DAY
+    const next = offsetAt(hi)
+    if (offset === next) continue
+    let lo = day
+    while (hi - lo > MS_PER_MINUTE) {
+      const mid = lo + Math.floor((hi - lo) / (2 * MS_PER_MINUTE)) * MS_PER_MINUTE
+      if (offsetAt(mid) === offset) lo = mid
+      else hi = mid
+    }
+    if (hi >= end) break
+    intervals.push([from, hi + offset])
+    offset = next
+    from = hi + offset
+  }
+  intervals.push([from, end + offset])
+  return intervals
 }
 
-function groupPointSlots(slots) {
+// 按整组判断是否已有宿主读数。只要宿主给了逐桶 RPM，就保留它的时钟切换和缺口语义。
+function trendRequestRates(slots, { timeZone, coveredFrom } = {}, now = new Date()) {
+  if (coveredFrom === '' || slots.some(slot => Number.isFinite(slot.avgRpm)) || !slots.some(slot => slot.requests > 0)) return slots
+  const daily = slots[0].day.length === DAY_KEY_LENGTH
+  const hourly = slots[0].day.length === 'YYYY-MM-DDTHH'.length
+  const span = daily ? MS_PER_DAY : hourly ? MS_PER_HOUR : MINUTE_BUCKET_SPAN_MS
+  const suffix = daily ? 'T00:00Z' : hourly ? ':00Z' : 'Z'
+  const first = coveredFrom ?? (hourly ? hourBucket(new Date(now.getTime() - HOUR_CUSTOM_MAX_HOURS * MS_PER_HOUR), timeZone) : null)
+  // 两端各外扩一天覆盖 UTC 偏移。只在数据变化时计算，不随悬浮重算。
+  const start = Date.parse(slots[0].day + suffix) - MS_PER_DAY
+  const end = Math.min(now.getTime(), Date.parse(slots.at(-1).day + suffix) + span + MS_PER_DAY)
+  if (!(end > start)) return slots
+  const intervals = trendWallIntervals(start, end, timeZone)
+  return slots.map(slot => {
+    if (!Number.isFinite(slot.requests) || (first && slot.day < first)) return slot
+    const wall = Date.parse(slot.day + suffix)
+    const elapsed = intervals.reduce((sum, [from, to]) => sum + Math.max(0, Math.min(to, wall + span) - Math.max(from, wall)), 0)
+    return elapsed > 0 ? { ...slot, avgRpm: slot.requests / (elapsed / MS_PER_MINUTE) } : slot
+  })
+}
+
+function groupStats(stats, now) {
+  const models = topWithOther(stats.models)
+  const topModels = models.filter((item) => item.model !== OTHER_MODEL).map((item) => item.model)
+  return { models, daily: foldSlotsByTop(trendRequestRates(stats.daily, stats, now), topModels) }
+}
+
+function groupPointSlots(slots, range, now) {
   const totals = new Map()
   for (const slot of slots) {
-    for (const [model, tokens] of Object.entries(slot.byModel)) {
+    for (const [model, tokens] of Object.entries(slot.byModel ?? {})) {
       totals.set(model, (totals.get(model) ?? 0) + tokens)
     }
   }
   const models = topWithOther(toRankedModels(totals))
   const topModels = models.filter((item) => item.model !== OTHER_MODEL).map((item) => item.model)
-  return { models, daily: foldSlotsByTop(slots, topModels) }
+  return { models, daily: foldSlotsByTop(trendRequestRates(slots, range, now), topModels) }
 }
 
 // 聚合展示区(统计卡/模型用量/统计截至)数据源:随视图联动——天视图用 range 聚合,时/分视图
@@ -1789,6 +1848,25 @@ const COST_TOTAL_FLOOR = 0.0001
 const LEGEND_KEY_RATE = 'rate'
 const LEGEND_KEY_SPEED = 'speed'
 const LEGEND_KEY_TTFT = 'ttft'
+const LEGEND_KEY_RPM = 'avgRpm'
+const RPM_DECIMALS = 2
+
+function rpmText(value) {
+  if (!Number.isFinite(value)) return COST_PLACEHOLDER
+  const min = 10 ** -RPM_DECIMALS
+  return value > 0 && value < min ? `<${min}` : String(Number(value.toFixed(RPM_DECIMALS)))
+}
+
+// 空闲桶是零，未覆盖的时间桶断线，孤立的时间桶保留点。
+function rpmLine(slots, layout, max) {
+  const points = slots.map((slot, index) => Number.isFinite(slot.avgRpm) ? {
+    day: slot.day, x: layout.bars[index].x,
+    y: CHART_PAD.top + layout.plotHeight * (1 - slot.avgRpm / max),
+  } : null)
+  const path = points.map((p, index) => p ? `${points[index - 1] ? 'L' : 'M'} ${p.x} ${p.y}` : '').join(' ')
+  const isolated = points.filter((p, index) => p && !points[index - 1] && !points[index + 1])
+  return { path, isolated, points }
+}
 
 function niceTicks(max, count) {
   if (max <= 0 || count <= 0) return []
@@ -2042,11 +2120,12 @@ const hasTipContent = (hoverSlot) => Boolean(hoverSlot) && hoverSlot.total > 0
 const hasAnomalyNews = (status) => !!status
   && ((status.log?.length ?? 0) > 0 || (status.recordFailures ?? 0) > 0)
 
-// 趋势折线默认显隐集:模型全显 + 速度线(有数据时);缓存命中率与首 token 延迟默认隐藏,
+// 趋势折线默认显隐集:模型全显 + 速度线与平均 RPM(有数据时);缓存命中率与首 token 延迟默认隐藏,
 // 图例切换后以组件内键集接管(不持久化)
-const trendDefaultVisibleKeys = (modelOrder, hasSpeed) => new Set([
+const trendDefaultVisibleKeys = (modelOrder, hasSpeed, hasRpm = false) => new Set([
   ...modelOrder,
   ...(hasSpeed ? [LEGEND_KEY_SPEED] : []),
+  ...(hasRpm ? [LEGEND_KEY_RPM] : []),
 ])
 
 // 趋势 tooltip 模型行数据:主行 = 可见且当前时段有用量的模型;OTHER 子行 = OTHER 可见
@@ -3985,6 +4064,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return { inject: [], apply() {} }
     }
     const { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } = React
+    const tools = require('@mzzsfy/dsh-common-tools/client')
+    let subscribeConcurrency
 
     let createPortal = null
     try {
@@ -3995,6 +4076,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
     const h = (type, props, ...children) => React.createElement(type, props ?? null, ...children)
     const cx = (...values) => values.filter(Boolean).join(' ')
+    const useHooks = (hook, run) => hook === undefined ? run() : hook()
 
     // locale 服务缺席时的回退翻译器(zh 固定);槽组件以 props.t 缺省参数承接宿主响应式 t
     const defaultT = createTranslator(MESSAGES_ZH)
@@ -4038,10 +4120,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return cached
     }
 
-    const requestGet = async (endpoint) => {
+    const requestGet = async (endpoint, options) => {
       let response
       try {
-        response = await fetch(API_PREFIX + endpoint)
+        response = await fetch(API_PREFIX + endpoint, options)
       } catch (error) {
         return { ok: false, code: 'network', message: String(error?.message ?? error) }
       }
@@ -4321,7 +4403,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-axis{fill:var(--dsw-alias-label-tertiary);font-size:11px;font-variant-numeric:tabular-nums}
 .ud-legend{display:flex;flex-wrap:wrap;gap:4px 12px}
 .ud-legend-item{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--dsw-alias-label-secondary);min-width:0;user-select:none;cursor:pointer}
-.ud-legend-item--off{opacity:.35}
+.ud-legend-item:focus-visible{outline:2px solid var(--ud-accent);outline-offset:2px;border-radius:var(--ud-radius-sm)}
+.ud-legend-item--off:not(:focus-visible):not(:hover){opacity:.6}
 .ud-legend-item--on{background:var(--ud-hover-bg);border-radius:var(--dsw-radius-sm)}
 .ud-legend-item span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ud-legend-swatch{width:8px;height:8px;border-radius:2px;flex:none}
@@ -4365,7 +4448,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-trend{stroke:var(--ud-trend-line);opacity:.9;fill:none;pointer-events:none}
 .ud-trend--speed{stroke:var(--ud-trend-speed)}
 .ud-trend--ttft{stroke:var(--ud-trend-ttft)}
+.ud-trend--rpm{stroke:var(--ud-chart-4);stroke-dasharray:6 4}
+.ud-legend-swatch--rpm{width:14px;height:0;border-top:2px dashed var(--ud-chart-4)}
 .ud-trend-dot{fill:var(--ud-trend-line);stroke:var(--dsw-alias-bg-layer-1);stroke-width:${TREND_DOT_RING}px;pointer-events:none}
+.ud-trend-dot--rpm{fill:var(--ud-chart-4)}
 .ud-trend-dot--speed{fill:var(--ud-trend-speed)}
 .ud-trend-dot--ttft{fill:var(--ud-trend-ttft)}
 .ud-legend-swatch--line{height:2px;border-radius:999px;background:var(--ud-trend-line)}
@@ -4784,21 +4870,20 @@ ${HUD_CSS}
       return h('div', { className, ref }, children)
     }
 
-    // 信息性悬浮的唯一入口:包装任意元素,悬停/聚焦显示自绘提示,替代原生 title。
     // 提示内容经 aria-describedby 关联到触发元素,读屏在聚焦时能念到,不只有鼠标能看
     function HintText({ text, title, sections, className, tipClassName, tag = 'span', innerRef, tabIndex, children }) {
       const tipId = React.useId()
       const [anchor, setAnchor] = useState(null)
       const hasTip = Boolean(text || title || (sections && sections.length > 0))
-      const show = hasTip ? (event) => setAnchor(tipAnchorRect(event)) : undefined
-      const hide = hasTip ? () => setAnchor(null) : undefined
+      // 实时读数随悬浮提示内容变化重绘。
+      sections?.forEach?.(section => section.live?.useNotifications())
       const props = {
         className,
         ref: innerRef,
-        onMouseEnter: show,
-        onMouseLeave: hide,
-        onFocus: show,
-        onBlur: hide,
+        onMouseEnter: hasTip ? (event) => setAnchor(tipAnchorRect(event)) : undefined,
+        onMouseLeave: hasTip ? () => setAnchor(null) : undefined,
+        onFocus: hasTip ? (event) => setAnchor(tipAnchorRect(event)) : undefined,
+        onBlur: hasTip ? () => setAnchor(null) : undefined,
         tabIndex: tabIndex ?? (hasTip ? 0 : undefined),
         'aria-describedby': hasTip ? tipId : undefined,
       }
@@ -4863,11 +4948,18 @@ ${HUD_CSS}
           h(FitText, null, String(stats.activeDays))))
     }
 
-    function Legend({ models, colorFor, speedEnabled = false, ttftEnabled = false, isVisible, onItem, onHoverModel, activeModel, t = defaultT }) {
+    function Legend({ models, colorFor, speedEnabled = false, ttftEnabled = false, rpmEnabled = false, isVisible, onItem, onHoverModel, activeModel, t = defaultT }) {
       const itemProps = (key) => ({
         className: cx('ud-legend-item', isVisible && !isVisible(key) && 'ud-legend-item--off',
           activeModel && activeModel === key && 'ud-legend-item--on'),
         onClick: onItem ? (event) => onItem(key, event.ctrlKey || event.metaKey) : undefined,
+        tabIndex: onItem ? 0 : undefined,
+        'aria-pressed': onItem ? isVisible(key) : undefined,
+        onKeyDown: onItem ? (event) => {
+          if (event.key !== 'Enter' && event.key !== ' ') return
+          event.preventDefault()
+          if (!event.repeat) onItem(key, event.ctrlKey || event.metaKey)
+        } : undefined,
         onMouseEnter: onHoverModel && models.some((item) => item.model === key) ? () => onHoverModel(key) : undefined,
         onMouseLeave: onHoverModel && models.some((item) => item.model === key) ? () => onHoverModel(null) : undefined,
         role: onItem ? 'button' : undefined,
@@ -4884,7 +4976,10 @@ ${HUD_CSS}
           h('span', null, t('speedLegend'))) : null,
         ttftEnabled ? h('span', { key: 'ttft', ...itemProps(LEGEND_KEY_TTFT) },
           h('i', { className: 'ud-legend-swatch ud-legend-swatch--line ud-legend-swatch--line--ttft' }),
-          h('span', null, t('ttftLegend'))) : null)
+          h('span', null, t('ttftLegend'))) : null,
+        rpmEnabled ? h('span', { key: LEGEND_KEY_RPM, title: t('rpmHint'), ...itemProps(LEGEND_KEY_RPM) },
+          h('i', { className: 'ud-legend-swatch ud-legend-swatch--rpm' }),
+          h('span', null, t('avgRpm'))) : null)
     }
 
     const colorForModel = (models) => (model) => {
@@ -4894,13 +4989,11 @@ ${HUD_CSS}
       return `var(--ud-chart-${rank})`
     }
 
-    function TrendChart({ title, notes, slots, tipSlots, modelOrder, colorFor, labelFor, slotLabelFor, labelMinPitch, busy, legendModels, costCurrency = '', money = false, costAvailable = false, onMetricToggle, activeModel = null, onHoverModel, t = defaultT }) {
+    function TrendChart({ title, notes, slots, tipSlots, modelOrder, colorFor, labelFor, slotLabelFor, labelMinPitch, busy, legendModels, visibleKeys, setVisibleKeys, costCurrency = '', money = false, costAvailable = false, onMetricToggle, activeModel = null, onHoverModel, t = defaultT }) {
       const metricId = React.useId()
       const wrapRef = useRef(null)
       const [avail, setAvail] = useState(CHART_NOMINAL_WIDTH)
       const [hover, setHover] = useState(null)
-      // 图例显隐:null = 默认集(trendDefaultVisibleKeys);切换以实际生效集为基线展开为键集
-      const [visibleKeys, setVisibleKeys] = useState(null)
       // prefs 仅用于 hover tooltip 的费用显隐,经 ref 读取:开关切换不触发本组件重渲染,
       // 避免宿主设置弹窗滚动锚定被重渲染扰动而跳变
       const prefsRef = useRef(statsLineState.get())
@@ -4916,16 +5009,18 @@ ${HUD_CSS}
       }, [])
       const hasSpeed = slots.some((slot) => slot.speed !== undefined)
       const hasTtft = slots.some((slot) => slot.ttft !== undefined)
+      const rpmMax = Math.max(0, ...slots.map(slot => slot.avgRpm ?? 0))
       const availableKeys = new Set([
         ...modelOrder, LEGEND_KEY_RATE,
         ...(hasSpeed ? [LEGEND_KEY_SPEED] : []),
         ...(hasTtft ? [LEGEND_KEY_TTFT] : []),
+        ...(rpmMax > 0 ? [LEGEND_KEY_RPM] : []),
       ])
       const selectedKeys = visibleKeys && new Set([...visibleKeys].filter((key) => availableKeys.has(key)))
-      if (selectedKeys && selectedKeys.size !== visibleKeys.size) {
-        setVisibleKeys(selectedKeys.size ? selectedKeys : null)
-      }
-      const visibleSet = selectedKeys?.size ? selectedKeys : trendDefaultVisibleKeys(modelOrder, hasSpeed)
+      useEffect(() => {
+        if (selectedKeys && selectedKeys.size !== visibleKeys.size) setVisibleKeys(selectedKeys.size ? selectedKeys : null)
+      }, [selectedKeys, visibleKeys, setVisibleKeys])
+      const visibleSet = selectedKeys?.size ? selectedKeys : trendDefaultVisibleKeys(modelOrder, hasSpeed, rpmMax > 0)
       const visibleModels = modelOrder.filter((model) => visibleSet.has(model))
       const showRate = visibleSet.has(LEGEND_KEY_RATE)
       const showSpeed = hasSpeed && visibleSet.has(LEGEND_KEY_SPEED)
@@ -4939,14 +5034,20 @@ ${HUD_CSS}
       const ttftMax = ttftScaleMax(slots)
       const ttftAxisMax = ttftMax * AXIS_SCALE_HEADROOM
       const ttftPoints = showTtft ? trendTtftPoints(slots, layout.bars, layout.plotHeight, ttftAxisMax) : []
+      const rpmAxisMax = rpmMax * AXIS_SCALE_HEADROOM
+      const rpm = visibleSet.has(LEGEND_KEY_RPM) && rpmMax > 0 ? rpmLine(slots, layout, rpmAxisMax) : null
       // 全零时段不画空坐标系:柱段与指标线都为空即整段无数据,用空态说明替代
-      const hasBars = layout.bars.some((bar) => bar.segments.length > 0) || (showRate && ratePoints.length > 0) || speedPoints.length > 0 || ttftPoints.length > 0
+      const hasBars = layout.bars.some((bar) => bar.segments.length > 0) || (showRate && ratePoints.length > 0) || speedPoints.length > 0 || ttftPoints.length > 0 || !!rpm
       // 左轴标定:可见柱有数据标 token;无柱数据且速度线可见标速度(tok/s);否则空
       // (ttft 不设轴,读数走 tooltip,毫秒域与速度轴不同单位不混轴)
       const speedAxisTicks = layout.ticks.length === 0 && showSpeed ? niceTicks(speedMax, AXIS_TICK_COUNT) : []
       // 金额视图左轴走紧凑金额读数,速度接管时仍为 tok/s 紧凑读数
-      const yTicks = leftAxisTicks(layout.ticks, layout.scaleMax, speedAxisTicks, speedAxisMax,
-        money ? (value) => formatCostCompact(value, costCurrency) : formatTokensCompact)
+      const rpmOnly = rpm && visibleSet.size === 1
+      const chartTitle = rpmOnly ? t('rpmTrend') : title
+      const yTicks = rpmOnly
+        ? niceTicks(rpmMax, AXIS_TICK_COUNT).map(tick => ({ label: String(Number(tick.toPrecision(3))), ratio: tick / rpmAxisMax }))
+        : leftAxisTicks(layout.ticks, layout.scaleMax, speedAxisTicks, speedAxisMax,
+          money ? (value) => formatCostCompact(value, costCurrency) : formatTokensCompact)
       const hoverSlot = hover ? tipSlots.find((slot) => slot.day === hover.day) : null
       const selectedSlot = visibleTipSlot(hoverSlot, visibleModels)
       const tipEntries = tipModelEntries(selectedSlot, visibleSet)
@@ -4954,7 +5055,8 @@ ${HUD_CSS}
       const tipRate = showRate && hoverSlot && cacheRate(hoverSlot.cacheHit, hoverSlot.cacheMiss) !== null
       const tipSpeed = showSpeed && hoverSlot?.speed !== undefined
       const tipTtft = showTtft && hoverSlot?.ttft !== undefined
-      const hasMetrics = tipRate || tipSpeed || tipTtft
+      const hoverRpm = hoverSlot && rpm?.points.find(point => point?.day === hoverSlot.day)
+      const hasMetrics = tipRate || tipSpeed || tipTtft || !!hoverRpm
       const hasTip = hasModels || hasMetrics
       const filtered = visibleModels.length < modelOrder.length
       const formatTipValue = money
@@ -4971,7 +5073,7 @@ ${HUD_CSS}
       const otherEntries = money ? [...tipEntries.other].sort(([a], [b]) => (hoverSlot.otherCostByModel?.[b] ?? 0) - (hoverSlot.otherCostByModel?.[a] ?? 0)) : tipEntries.other
       return h('div', { className: 'ud-section' },
         h('div', { className: 'ud-section-head' },
-          h('span', { className: 'ud-section-title' }, title),
+          h('span', { className: 'ud-section-title' }, chartTitle),
           notes.length > 0 ? h('span', { className: 'ud-trend-note' }, notes.join(NOTE_SEPARATOR)) : null,
           costAvailable ? h('span', { className: 'ud-trend-metric' },
             h('span', { className: 'ud-trend-metric-label', id: metricId }, t('costTrend')),
@@ -4979,7 +5081,7 @@ ${HUD_CSS}
         h('div', { className: 'ud-chart-wrap', ref: wrapRef, style: busy ? { opacity: CHART_BUSY_OPACITY } : undefined },
           hasBars ? h('svg', {
             className: 'ud-chart', viewBox: `0 0 ${avail} ${CHART_HEIGHT}`, width: '100%', role: 'img',
-            'aria-label': title, onMouseLeave: clear,
+            'aria-label': chartTitle, onMouseLeave: clear,
           },
             yTicks.map((tick, tickIndex) => {
               const y = CHART_PAD.top + layout.plotHeight - tick.ratio * layout.plotHeight
@@ -4987,8 +5089,8 @@ ${HUD_CSS}
                 h('line', { className: 'ud-grid', x1: CHART_PAD.left, x2: plotRight, y1: y, y2: y }),
                 h('text', { className: 'ud-axis', x: CHART_PAD.left - AXIS_LABEL_GAP, y: y + AXIS_LABEL_BASELINE, textAnchor: 'end' }, tick.label))
             }),
-            speedAxisTicks.length > 0
-              ? h('text', { className: 'ud-axis', x: CHART_PAD.left - AXIS_LABEL_GAP, y: CHART_PAD.top + AXIS_LABEL_BASELINE, textAnchor: 'end' }, 'tok/s')
+            rpmOnly || speedAxisTicks.length > 0
+              ? h('text', { className: 'ud-axis', x: CHART_PAD.left - AXIS_LABEL_GAP, y: CHART_PAD.top + AXIS_LABEL_BASELINE, textAnchor: 'end' }, rpmOnly ? 'RPM' : 'tok/s')
               : null,
             (showRate ? rateAxisTicks() : []).map((tick) => {
               const y = CHART_PAD.top + layout.plotHeight - (tick / PERCENT_SCALE) * layout.plotHeight
@@ -5021,6 +5123,14 @@ ${HUD_CSS}
               className: cx('ud-trend', 'ud-trend--ttft'), d: smoothPath(ttftPoints, layout.step * TREND_LINE_GAP_SLOTS),
               strokeWidth: TREND_LINE_WIDTH, strokeLinejoin: 'round', strokeLinecap: 'round',
             }) : null,
+            rpm ? h('path', {
+              className: 'ud-trend ud-trend--rpm', d: rpm.path,
+              strokeWidth: TREND_LINE_WIDTH, strokeLinejoin: 'round',
+            }) : null,
+            rpm?.isolated.map(point => point !== hoverRpm ? h('circle', {
+              key: `rpm-${point.day}`, className: 'ud-trend-dot ud-trend-dot--rpm', cx: point.x, cy: point.y, r: TREND_DOT_RADIUS,
+            }) : null),
+            hoverRpm ? h('circle', { className: 'ud-trend-dot ud-trend-dot--rpm', cx: hoverRpm.x, cy: hoverRpm.y, r: TREND_DOT_RADIUS }) : null,
             hoverRatePoint
               ? h('circle', { className: 'ud-trend-dot', cx: hoverRatePoint.x, cy: hoverRatePoint.y, r: TREND_DOT_RADIUS })
               : null,
@@ -5036,7 +5146,7 @@ ${HUD_CSS}
               onMouseEnter: pick(index), onFocus: pick(index), onMouseLeave: clear, onBlur: clear,
             }))) : h('div', { className: 'ud-chart-empty' }, t('empty'))),
         h(Legend, {
-          models: legendModels, colorFor, speedEnabled: hasSpeed, ttftEnabled: hasTtft,
+          models: legendModels, colorFor, speedEnabled: hasSpeed, ttftEnabled: hasTtft, rpmEnabled: rpmMax > 0, t,
           isVisible: (key) => visibleSet.has(key),
           onItem: (key, ctrl) => setVisibleKeys(legendToggle(visibleSet, key, ctrl)),
           onHoverModel, activeModel,
@@ -5081,6 +5191,7 @@ ${HUD_CSS}
                       ...(tipRate ? [{ key: 'rate', label: t('cacheHitRate'), value: cacheRateText(hoverSlot.cacheHit, hoverSlot.cacheMiss) }] : []),
                       ...(tipSpeed ? [{ key: 'speed', label: t('avgSpeed'), value: speedTipText(hoverSlot.speed) }] : []),
                       ...(tipTtft ? [{ key: 'ttft', label: t('ttftLegend'), value: ttftTipText(hoverSlot.ttft, t) }] : []),
+                      ...(hoverRpm ? [{ key: LEGEND_KEY_RPM, label: t('avgRpm'), value: rpmText(hoverSlot.avgRpm) }] : []),
                     ],
                   },
                 ].filter((section) => section.rows.length > 0),
@@ -5158,7 +5269,11 @@ ${HUD_CSS}
 
     // 提示内容模型:标题 + 段落说明 + 分区 + 两列(标签左、数值右),子项弱化,色块沿用图例圆点
     const TipBody = React.memo(function TipBody({ id, title, text, sections, className }) {
-      return h('div', { className: cx('ud-tip-body', className), id, role: 'tooltip' },
+      return h('div', {
+        className: cx('ud-tip-body', className), id, role: 'tooltip',
+        onMouseEnter: sections?.find(section => section.live)?.live?.enter,
+        onMouseLeave: sections?.find(section => section.live)?.live?.stop,
+      },
         title ? h('div', { className: 'ud-tip-title' }, title) : null,
         text ? h('div', { className: 'ud-tip-text' }, text) : null,
         (sections ?? []).map((section, index) => h('div', {
@@ -5176,6 +5291,7 @@ ${HUD_CSS}
                 row.label),
               h('span', { className: 'ud-tip-value' }, row.value)))))))
     })
+
 
     function HeatSection({ days, costCurrency = '', t = defaultT }) {
       const wrapRef = useRef(null)
@@ -7760,6 +7876,8 @@ ${HUD_CSS}
       const [workspaces, setWorkspaces] = useState([])
       // 趋势图金额口径开关:会话态,与视图/挡位同为面板内临时状态
       const [costView, setCostView] = useState(false)
+      // 切工作区或粒度时图表会短暂卸载，保留仍有数据的图例选项。
+      const [visibleKeys, setVisibleKeys] = useState(null)
       // 跨组件悬浮联动:图例/模型行/扇区悬停时趋势图同模型柱段保持高亮,其余降透明
       const [hoverModel, setHoverModel] = useState(null)
       const [range, setRange] = useState(DEFAULT_RANGE)
@@ -8052,7 +8170,7 @@ ${HUD_CSS}
 
       const grouped = useMemo(() => (stats ? groupStats(stats) : null), [stats])
       const pointView = activeQuery && pointStatsMatches(pointStats, view, pointCacheKey, activeQuery.timeZone) ? pointStats.value : null
-      const pointGrouped = useMemo(() => (pointView ? groupPointSlots(pointView.daily) : null), [pointView])
+      const pointGrouped = useMemo(() => (pointView ? groupPointSlots(pointView.daily, pointView) : null), [pointView])
 
       const trendSource = pointActive
         ? (pointGrouped ? { slots: pointGrouped.daily, models: pointGrouped.models, value: pointView } : null)
@@ -8195,6 +8313,7 @@ ${HUD_CSS}
               labelMinPitch: pointActive ? LABEL_PITCH_TIME : LABEL_PITCH_DAY,
               busy,
               legendModels: trendSource.models,
+              visibleKeys, setVisibleKeys,
               costCurrency,
               money,
               costAvailable: costReady,
@@ -9105,6 +9224,7 @@ ${HUD_CSS}
         return hudQueuedForce
       }
       hudFlight = (async () => {
+        const startedAt = Date.now()
         const [summary, budget] = await Promise.all([
           requestGet(COST_ENDPOINTS.summary),
           requestGet(COST_ENDPOINTS.budget),
@@ -9197,8 +9317,175 @@ ${HUD_CSS}
       return `${hudLimitScopeLabel(limit, t)} ${used} / ${total}`
     }
 
+    // 暂停的读取器保留本页最近有效值，新页面实例从空值开始。
+    function concurrencyCounts(value) {
+      if (![value?.current, value?.rpm].every(count => Number.isSafeInteger(count) && count >= 0)) return null
+      return { current: value.current, rpm: value.rpm }
+    }
+
+    // 同一插件上下文的读取器共用最近成功响应；共享窗口内的新进入不另发请求。
+    const CONCURRENCY_TIMEOUT_MS = 10 * MS_PER_SECOND
+    const CONCURRENCY_POLL_MS = MS_PER_SECOND
+    function setupConcurrency(ctx) {
+      const bus = tools.setupCommonTools?.(ctx)
+      if (!bus) return
+      const readers = new Set()
+      const subscriptions = new Set()
+      let disposed = false
+      let acceptedSequence = 0
+      let loadSequence = 0
+      let recentCounts = null
+      const load = async () => {
+        const sequence = ++loadSequence
+        if (disposed || !readers.size) return
+        const result = await requestGet(COST_ENDPOINTS.concurrency, { signal: AbortSignal.timeout(CONCURRENCY_TIMEOUT_MS) }).catch(() => ({ ok: false }))
+        const counts = result.ok ? concurrencyCounts(result.value) : null
+        if (disposed) return
+        if (counts === null) return null
+        if (sequence <= acceptedSequence) return null
+        acceptedSequence = sequence
+        recentCounts = counts
+        for (const reader of [...readers]) reader.provide(counts)
+        return counts
+      }
+      // 显式进入先保证首读，再按最小请求间隔继续刷新当前读数。
+      let pending = false
+      let poll = null
+      let nextAt = -Infinity
+      let request = null
+      const schedule = () => {
+        if (disposed || !readers.size || pending) return
+        pending = true
+        if (request !== null) return
+        if (Date.now() < nextAt) { if (poll === null) timer(nextAt); return }
+        launch()
+      }
+      const timer = due => {
+        poll = setTimeout(() => {
+          poll = null
+          if (disposed || !readers.size || !pending) return
+          if (request !== null) { pending = false; return }
+          if (Date.now() < nextAt) { timer(nextAt); return }
+          pending = false
+          launch()
+        }, Math.max(0, due - Date.now()))
+      }
+      const launch = () => {
+        nextAt = Date.now() + CONCURRENCY_POLL_MS
+        request = {}
+        void Promise.resolve(load()).then(counts => {
+          if (disposed || !readers.size) return
+          pending = true
+          if (poll === null) timer(nextAt)
+        }).finally(() => {
+          request = null
+        })
+      }
+      const cancel = () => {
+        pending = false
+        if (poll !== null) clearTimeout(poll)
+        poll = null
+      }
+      ctx.effect(() => () => {
+        disposed = true
+        pending = false
+        cancel()
+        for (const subscription of [...subscriptions]) subscription.stop()
+        subscriptions.clear()
+        readers.clear()
+        recentCounts = null
+      }, 'usage-dash: concurrency')
+      const start = () => {
+        if (disposed || !readers.size || subscriptions.size) return
+        const subscription = {}
+        const off = bus.subscribe(() => {}, { onReset: () => {
+          if (disposed || !subscriptions.has(subscription)) return
+          schedule()
+        } })
+        subscription.stop = off
+        subscriptions.add(subscription)
+      }
+      const leave = (reader) => {
+        reader.stop?.()
+        readers.delete(reader)
+        if (disposed) return
+        for (const subscription of [...subscriptions]) subscription.stop()
+        subscriptions.clear()
+        cancel()
+      }
+      const join = (update, state = null) => {
+        if (disposed) return () => {}
+        const saved = state ?? { value: null }
+        const reader = state?.reader && !readers.has(state.reader) ? state.reader : {
+          stop: () => {},
+          provide: counts => {
+            saved.value = counts
+            if (!disposed && readers.has(reader)) update(counts, true)
+          },
+          active: () => readers.has(reader),
+        }
+        reader.stop = () => { if (readers.delete(reader)) leave(reader) }
+        const release = reader.stop
+        readers.add(reader)
+        start()
+        schedule()
+        if (recentCounts !== null) {
+          saved.value = recentCounts
+          update(recentCounts, false)
+        }
+        return () => release()
+      }
+      return join
+    }
+
+    function ConcurrencyValue({ live, counts = live?.read() ?? null }) {
+      return counts === null ? COST_PLACEHOLDER : `${counts.current} req · ${counts.rpm} RPM`
+    }
+
+    function createHudReader(redraw) {
+      let saved = null
+      let active = false
+      const observers = new Set()
+      const stopReading = () => {
+        const off = reader.stop
+        reader.stop = null
+        off?.()
+      }
+      const hud = {
+        read() { return saved?.value },
+        useNotifications() {
+          observers.add(redraw)
+          return () => observers.delete(redraw)
+        },
+        stop: stopReading,
+        enter() {
+          active = true
+          if (reader.stop) return
+          saved ??= { value: null }
+          const generation = { active: true }
+          reader.generation = generation
+          const savedReader = reader
+          const off = subscribeConcurrency?.(next => {
+            if (!generation.active) return
+            savedReader.update(next, false)
+          }, saved) ?? null
+          if (generation.active) reader.stop = () => { generation.active = false; off?.() }
+        },
+        update(next, received) {
+          saved ??= { value: null }
+          if (received) saved.value = next
+          for (const notify of [...observers]) notify(value => value + 1)
+          redraw?.()
+        },
+        refresh() { hud.enter() },
+        pause() { active = false; stopReading(); reader.stop = null },
+      }
+      const reader = { stop: null, generation: null, update: (next, received) => { if (active) hud.update(next, received) } }
+      return hud
+    }
+
     // tooltip 要说清每个数是什么、怎么算出来的,不能把主文本的数字再列一遍
-    function hudDockTooltipOf(summary, status, t, guardOn) {
+    function hudDockTooltipOf(summary, status, t, guardOn, live = null) {
       if (summary === null) return null
       const currency = hudCurrencyOf(summary)
       const costRows = []
@@ -9215,7 +9502,9 @@ ${HUD_CSS}
         const rateCost = Number.isFinite(summary.ratePerHour) ? `${hudCostExact(summary.ratePerHour, currency)}/h` : COST_PLACEHOLDER
         costRows.push({ key: 'rate', label: t('hudTipRate'), value: `${rateTokens}${rateCost}` })
       }
-      const sections = [{ key: 'cost', label: t('hudTipCostSection'), rows: costRows }]
+      const counts = live?.read() ?? null
+      costRows.push({ key: 'concurrency', label: t('hudTipConcurrency'), value: live ? h(ConcurrencyValue, { live, counts }) : counts === null ? COST_PLACEHOLDER : `${counts.current} req · ${counts.rpm} RPM` })
+      const sections = [{ key: 'cost', label: t('hudTipCostSection'), rows: costRows, live }]
       const limit = guardOn === true ? (status?.budgets?.[0] ?? null) : null
       if (limit) {
         const rows = [
@@ -9228,7 +9517,7 @@ ${HUD_CSS}
       }
       return {
         title: t('hudTitle'),
-        text: currency === null ? t('hudTipNoPricing') : t('hudTipExplain'),
+        text: `${t(currency === null ? 'hudTipNoPricing' : 'hudTipExplain')} ${t('hudTipRequests')}`,
         sections,
       }
     }
@@ -9520,31 +9809,32 @@ ${HUD_CSS}
     const HudDockLine = React.memo(function HudDockLine({ t = defaultT }) {
       const features = useFeatures()
       const snapshot = useHudSnapshot()
-      // 读数常驻在输入区,自己维持刷新节奏:面板撤掉后没人再帮它刷快照了
+      const [, redrawLive] = useState(0)
+      const liveRef = useRef(null)
+      if (!liveRef.current) liveRef.current = createHudReader(() => redrawLive(value => value + 1))
+      const live = liveRef.current
       useEffect(() => {
-        if (!features.dock) return undefined
-        hudRefresh().catch(() => {})
-        const timer = window.setInterval(() => {
-          if (document.visibilityState !== 'hidden') hudRefresh().catch(() => {})
-        }, HUD_REFRESH_MS)
-        return () => window.clearInterval(timer)
+        if (features.dock) hudRefresh().catch(() => {})
+        return () => { live.pause() }
       }, [features.dock])
       if (!features.dock) return null
       const summary = snapshot?.summary ?? null
       const status = snapshot?.budget?.status ?? null
       const text = hudDockTextOf(summary, status, t, features.guard)
       if (text === null) return null
-      const tooltip = hudDockTooltipOf(summary, status, t, features.guard)
+      const tooltip = hudDockTooltipOf(summary, status, t, features.guard, live)
+      if (tooltip === null) return null
       const tone = status?.action === 'block'
         ? 'danger'
         : status?.action === 'warn' || status?.action === 'degrade'
           ? 'warn'
           : status?.enabled === true ? 'ok' : 'muted'
       // 圆点表示成本状态:熔断红、预警黄、正常绿;护栏关闭又没有预警时没有状态可表示,不画
-      return h(HintText, { ...tooltip, className: 'ud-hud-dock', tag: 'span' },
-        h('span', { className: 'ud-hud-dock-button' },
-          tone === 'muted' ? null : h('span', { className: `ud-hud-dock-dot ud-hud-dock-dot--${tone}`, 'aria-hidden': 'true' }),
-          h('span', { className: 'ud-hud-dock-text' }, text)))
+      return h('span', { onMouseEnter: live.enter, onMouseLeave: live.stop, onFocus: live.enter, onBlur: live.stop },
+        h(HintText, { ...tooltip, className: 'ud-hud-dock', tipClassName: 'ud-hud-tip', tag: 'span' },
+          h('span', { className: 'ud-hud-dock-button' },
+            tone === 'muted' ? null : h('span', { className: `ud-hud-dock-dot ud-hud-dock-dot--${tone}`, 'aria-hidden': 'true' }),
+            h('span', { className: 'ud-hud-dock-text' }, text))))
     })
 
     // 只挂输入区读数:摘要本身是设置页的一张卡,不占侧栏与主区插槽
@@ -9564,6 +9854,7 @@ ${HUD_CSS}
       apply(ctx) {
         ensureStyle(document)
         clientCtx = ctx
+        subscribeConcurrency = setupConcurrency(ctx)
         // 偏好唯一来源:宿主 settings 投影(profile entry config 的 statsLine 字段)
         statsLineState = createStatsLineState(ctx.configForms.get(STATS_LINE_SETTINGS_NAMESPACE))
         // locale 座随槽声明,语言切换经新 t 引用驱动重渲染;旧宿主无 locale 服务时由 cordis 门控整体未激活
@@ -9609,7 +9900,11 @@ ${HUD_CSS}
           console.warn('[usage-dash] 回合费用芯片未注册(宿主无 conversation.chat.assistant-actions 插槽)', error)
         }
         // 四模块都渲染在设置页,只有输入区读数需要单独挂槽
-        registerHudUi(ctx)
+        try {
+          registerHudUi(ctx)
+        } catch (error) {
+          console.warn('[usage-dash] 输入区读数未注册', error)
+        }
       },
     }
   }

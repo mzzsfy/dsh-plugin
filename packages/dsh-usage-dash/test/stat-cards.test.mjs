@@ -50,6 +50,14 @@ test('Given 有会话索引计数 When 渲染汇总卡 Then 会话数量展示�
   assert.doesNotMatch(text(sessions), /130/)
 })
 
+test('请求卡只保留总次数，不显示整窗 RPM、占位或速率提示', () => {
+  for (const avgRpm of [undefined, 1.375]) {
+    const card = cardByLabel(renderCards({ ...BASE_STATS, requests: 413281, avgRpm }), '请求数量')
+    assert.equal(text(card), '413281')
+    assert.equal(card.props.hint, undefined)
+  }
+})
+
 test('Given 旧响应缺 sessions 字段 When 渲染 Then 回落 0 且不报错', () => {
   const { sessions: _omit, ...legacy } = BASE_STATS
   const card = cardByLabel(renderCards(legacy), core.MESSAGES_ZH.sessions)

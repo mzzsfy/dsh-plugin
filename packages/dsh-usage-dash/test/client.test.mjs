@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import { CLIENT_BODY, DECLARATION_NAMES } from './client-eval.mjs'
+import { CLIENT_SOURCE, CLIENT_BODY, DECLARATION_NAMES } from './client-eval.mjs'
 import { dayKey, hourKey, minuteBucketStart, minuteKey } from '../src/store.js'
 
 const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', ')} }`)()
@@ -1165,10 +1165,10 @@ test('tipAvgPriceText 槽费用折每百万 token 均价,无费用或零槽为 n
   assert.equal(tipAvgPriceText({ total: 0, cost: 3357.85 }, '¥'), null)
 })
 
-test('trendDefaultVisibleKeys 默认集含模型与速度线,不含缓存命中率与首 token 延迟', () => {
-  const keys = trendDefaultVisibleKeys(['m1', 'm2'], true)
-  assert.deepEqual([...keys], ['m1', 'm2', 'speed'])
-  assert.deepEqual([...trendDefaultVisibleKeys(['m1'], false)], ['m1'])
+test('trendDefaultVisibleKeys 默认集含模型、速度线和平均 RPM,不含缓存命中率与首 token 延迟', () => {
+  const keys = trendDefaultVisibleKeys(['m1', 'm2'], true, true)
+  assert.deepEqual([...keys], ['m1', 'm2', 'speed', 'avgRpm'])
+  assert.deepEqual([...trendDefaultVisibleKeys(['m1'], false, true)], ['m1', 'avgRpm'])
   assert.deepEqual([...trendDefaultVisibleKeys([], false)], [])
 })
 

@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-usage-dash",
   "description": "DSH 用量统计:三粒度面板、定价规则、省钱沙盘、成本护栏、异常哨兵与输入区常驻读数",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -14,7 +14,8 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "platform": "web"
+      "platform": "web",
+      "external": ["@mzzsfy/dsh-common-tools/client"]
     },
     "compatibility": {
       "dshReleases": {
@@ -41,6 +42,9 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "dependencies": {
+    "@mzzsfy/dsh-common-tools": "^0.5.3"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-settings": ">=0.1.2-alpha.2",

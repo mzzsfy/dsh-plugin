@@ -25,7 +25,7 @@ function fixture({ money = false, costDisplay = true, currency = '¥', lang = 'z
       return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value }]
     },
     useRef(seed) { const i = cursor++; return refs[i] ??= { current: seed } },
-    useEffect() {}, useLayoutEffect() {}, useMemo: fn => fn(), useCallback: fn => fn,
+    useEffect: fn => fn(), useLayoutEffect() {}, useMemo: fn => fn(), useCallback: fn => fn,
   }
   const window = { __ModuleLoader__: { load: entry => { factory = entry.factory } } }
   const document = {
@@ -34,7 +34,7 @@ function fixture({ money = false, costDisplay = true, currency = '¥', lang = 'z
     head: { appendChild() {} },
   }
   const source = CLIENT_SOURCE.replace("inject: ['slots', 'locale', 'configForms'],", "__test: { TrendChart, TipBody }, inject: ['slots', 'locale', 'configForms'],")
-  new Function('window', 'localStorage', 'document', source)(window, null, document)
+  new Function('window', 'localStorage', 'document', 'ResizeObserver', source)(window, null, document, class { observe() {} })
   const mod = factory(name => name === 'react' ? React : {})
   const { TrendChart, TipBody } = mod.__test
   mod.apply({
@@ -52,6 +52,7 @@ function fixture({ money = false, costDisplay = true, currency = '¥', lang = 'z
   let tree
   const props = {
     title: 'trend', notes: [], slots: data, tipSlots: data, modelOrder: ['p/a', 'p/b', OTHER],
+    visibleKeys: null, setVisibleKeys: keys => { props.visibleKeys = keys },
     colorFor: () => 'currentColor', labelFor: key => key, labelMinPitch: 60,
     legendModels: [], money, costCurrency: currency, t: core.createTranslator(lang === 'en' ? core.MESSAGES_EN : core.MESSAGES_ZH),
   }
@@ -111,6 +112,92 @@ for (const [key, label, value] of [['speed', '平均生成速度', '12 tok/s'], 
     assert.deepEqual(f.rows(), [`${label}: ${value}`])
   })
 }
+
+test('平均 RPM：只有各日请求次数时也有图例，选中后各日悬浮值独立于总次数', () => {
+  const stats = { requests: 413281, timeZone: 'Asia/Shanghai', models: [{ model: 'p/a', tokens: 100 }], daily: [
+    { ...slot, day: '2026-10-28', requests: 1440 }, { ...slot, day: '2026-10-29', requests: 4320 },
+  ] }
+  const data = core.groupStats(stats, new Date('2026-10-30T00:00:00Z')).daily
+  const f = fixture({ data })
+  const legend = nodes(f.tree()).find(n => n.type?.name === 'Legend')
+  assert.match(text(legend.type(legend.props)), /首 token 延迟平均 RPM/)
+  f.hover(0); assert.ok(f.rows().includes('平均 RPM: 1'))
+  f.hover(1); assert.ok(f.rows().includes('平均 RPM: 3'))
+})
+
+test('平均 RPM：小时和十分钟档按时段计算，当前截到宿主时钟，保留缺口和零值', () => {
+  const now = new Date('2026-10-28T04:05:00Z')
+  const zone = 'Asia/Shanghai'
+  const points = (keys, coveredFrom) => core.groupPointSlots(keys.map(([day, requests]) => ({ ...slot, day, requests })),
+    { timeZone: zone, coveredFrom }, now).daily.map(s => s.avgRpm)
+  assert.deepEqual(points([['2026-10-28T11', 120], ['2026-10-28T12', 15], ['2026-10-28T13', 0]]), [2, 3, undefined])
+  assert.deepEqual(points([['2026-10-28T11:30', 0], ['2026-10-28T11:40', 20], ['2026-10-28T11:50', 0], ['2026-10-28T12:00', 5]], '2026-10-28T11:40'), [undefined, 2, 0, 1])
+  assert.deepEqual(points([['2026-10-28T11:30', 0]], ''), [undefined])
+  const measured = [{ ...slot, requests: 30, avgRpm: 2 }, { ...slot, day: '2026-10-29', requests: 0 }]
+  assert.deepEqual(core.groupStats({ models: [], daily: measured }).daily.map(s => s.avgRpm), [2, undefined])
+})
+
+test('平均 RPM：未预计算时按宿主时区计算重复小时中的已过分钟数和整天时长', () => {
+  const timeZone = 'America/New_York'
+  const now = new Date('2026-11-01T06:05Z')
+  const minutes = core.groupPointSlots([{ ...slot, day: '2026-11-01T01:00', requests: 15 }], { timeZone }, now)
+  assert.equal(minutes.daily[0].avgRpm, 1)
+  const days = core.groupStats({ timeZone, models: [], daily: [{ ...slot, day: '2026-11-01', requests: 25 * 60 }] }, new Date('2026-11-02T05:00Z'))
+  assert.equal(days.daily[0].avgRpm, 1)
+  const skipped = core.groupPointSlots([{ ...slot, day: '2026-09-27T03:40', requests: 5 }], { timeZone: 'Pacific/Chatham' }, new Date('2026-09-27T00:00Z'))
+  assert.equal(skipped.daily[0].avgRpm, 1)
+})
+
+test('平均 RPM：无模型用量和耗时的纯请求桶也可单独选择图例', () => {
+  const now = new Date('2026-10-29T01:00Z'), timeZone = 'UTC'
+  const groups = [
+    core.groupStats({ timeZone, models: [], daily: [{ day: '2026-10-28', requests: 1440 }] }, now),
+    core.groupPointSlots([{ day: '2026-10-28T12', requests: 60 }], { timeZone }, now),
+    core.groupPointSlots([{ day: '2026-10-28T12:10', requests: 10 }], { timeZone }, now),
+  ]
+  for (const group of groups) {
+    const f = fixture({ data: group.daily })
+    f.update({ modelOrder: [] })
+    const legend = nodes(f.tree()).find(n => n.type?.name === 'Legend')
+    assert.match(text(legend.type(legend.props)), /平均 RPM$/)
+    f.hover()
+    assert.ok(f.rows().includes('平均 RPM: 1'))
+  }
+})
+
+test('平均 RPM 可独立选中，金额视图保留读数，未覆盖的桶不连线，空闲显示零', () => {
+  const data = [{ ...slot, avgRpm: 1.25 }, { ...slot, day: '2026-10-29' }, { ...slot, day: '2026-10-30', avgRpm: 0 }]
+  const f = fixture({ money: true, data })
+  const legend = nodes(f.tree()).find(n => n.type?.name === 'Legend')
+  assert.match(text(legend.type(legend.props)), /平均 RPM/)
+  const toggle = nodes(legend.type(legend.props)).find(n => n.props.role === 'button' && text(n) === '平均 RPM')
+  assert.equal(toggle.props.tabIndex, 0)
+  assert.equal(toggle.props['aria-pressed'], true)
+  f.hover()
+  assert.match(f.tip(), /平均 RPM/)
+  toggle.props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  f.update({})
+  assert.deepEqual(f.rows(), ['平均 RPM: 1.25'])
+  assert.equal(nodes(f.tree()).find(n => n.type === 'svg').props['aria-label'], '平均 RPM 趋势')
+  assert.ok(nodes(f.tree()).some(n => n.type === 'text' && text(n) === 'RPM'))
+  assert.doesNotMatch(nodes(f.tree()).find(n => n.type === 'path' && n.props.className?.includes('ud-trend--rpm')).props.d, /L/)
+  assert.ok(nodes(f.tree()).some(n => n.type === 'circle'))
+  f.hover(1)
+  assert.equal(f.tip(), '')
+  f.hover(2)
+  assert.deepEqual(f.rows(), ['平均 RPM: 0'])
+  f.update({ tipSlots: [slot] })
+  const refreshed = nodes(f.tree()).find(n => n.type?.name === 'Legend')
+  assert.doesNotMatch(text(refreshed.type(refreshed.props)), /平均 RPM/)
+})
+
+test('平均 RPM 曲线可与模型叠加并跟随英文文案', () => {
+  const f = fixture({ lang: 'en', data: [{ ...slot, avgRpm: 1.5 }, { ...slot, day: '2026-10-29', avgRpm: 2 }] })
+  f.select('p/a'); f.select('avgRpm', true); f.hover()
+  assert.ok(f.rows().includes('Avg RPM: 1.5'))
+  assert.match(f.tip(), /p\/a/)
+  assert.ok(nodes(f.tree()).some(n => n.type === 'path' && /L/.test(n.props.d)))
+})
 
 test('Given 有其他付费槽和零费用模型 When 在金额视图选择零费用模型 Then 保留零费用读数', () => {
   const data = [{ ...slot, byCostModel: { ...slot.byCostModel, 'p/a': 0 }, cost: 10 }]
