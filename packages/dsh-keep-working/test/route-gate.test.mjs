@@ -1,11 +1,21 @@
-// 宿主闸门:插件路由必须回问 connection,未认证请求不得进业务面
+// 宿主闸门:插件路由经 webserver/authorize bail 事件回问宿主认证,未认证请求不得进业务面
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { rejectUnadmitted, withHostGate } from '../src/route-gate.mjs'
 
-function ctxWith(connection) {
-  return { get: (name) => (name === 'connection' ? connection : undefined) }
+// 0.3.0-rc.4 宿主:connection 已无 requestRejection,认证入口是 webserver/authorize bail 事件
+function ctxWith(admission) {
+  const state = { calls: [] }
+  const ctx = {
+    get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
+    bail: (subject, event, request, policy) => {
+      state.calls.push({ subject, event, request, policy })
+      return typeof admission === 'function' ? admission(request, policy) : admission
+    },
+    state,
+  }
+  return ctx
 }
 
 function makeRes() {
@@ -21,35 +31,48 @@ function makeRes() {
   return res
 }
 
-test('G1 无 connection 服务时放行', () => {
+test('G1 无 bail(精简上下文)时放行', () => {
   const res = makeRes()
-  assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), false)
+  assert.equal(rejectUnadmitted({ get: () => undefined }, { headers: {} }, res), false)
   assert.equal(res.ended, false)
 })
 
-test('G2 宿主拒绝时按状态码回纯文本', () => {
-  for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden']]) {
+test('G2 宿主拒绝(deny)时按状态码回纯文本', () => {
+  for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden'], [503, 'service unavailable']]) {
     const res = makeRes()
-    assert.equal(rejectUnadmitted(ctxWith({ requestRejection: () => status }), { headers: {} }, res), true)
+    const ctx = ctxWith({ kind: 'deny', status })
+    assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
     assert.equal(res.status, status)
     assert.equal(res.body, text)
   }
 })
 
-test('G3 闸门抛错按拒绝处理,不把故障当认证通过', () => {
+test('G3 宿主允许(allow)须携带存活 Peer 才放行', () => {
+  const alive = makeRes()
+  assert.equal(rejectUnadmitted(ctxWith({ kind: 'allow', peer: { signal: { aborted: false } } }), { headers: {} }, alive), false)
+  assert.equal(alive.ended, false)
+  const noPeer = makeRes()
+  assert.equal(rejectUnadmitted(ctxWith({ kind: 'allow' }), { headers: {} }, noPeer), true)
+  assert.equal(noPeer.status, 503)
+  const aborted = makeRes()
+  assert.equal(rejectUnadmitted(ctxWith({ kind: 'allow', peer: { signal: { aborted: true } } }), { headers: {} }, aborted), true)
+  assert.equal(aborted.status, 401)
+})
+
+test('G4 闸门抛错按拒绝处理,不把故障当认证通过', () => {
   const res = makeRes()
-  const ctx = ctxWith({ requestRejection: () => { throw new Error('boom') } })
+  const ctx = ctxWith(() => { throw new Error('boom') })
   assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
   assert.equal(res.status, 403)
 })
 
-test('G4 withHostGate 拒绝时业务不执行,放行时透传', async () => {
+test('G5 withHostGate 拒绝时业务不执行,放行时透传', async () => {
   let called = 0
-  const blocked = withHostGate(ctxWith({ requestRejection: () => 401 }), async () => { called += 1 })
+  const blocked = withHostGate(ctxWith({ kind: 'deny', status: 401 }), async () => { called += 1 })
   await blocked({ headers: {} }, makeRes())
   assert.equal(called, 0)
   const seen = []
-  const pass = withHostGate(ctxWith(undefined), async (req, res) => { seen.push(req, res) })
+  const pass = withHostGate(ctxWith({ kind: 'allow', peer: { signal: { aborted: false } } }), async (req, res) => { seen.push(req, res) })
   const req = { headers: {} }
   const res = makeRes()
   await pass(req, res)

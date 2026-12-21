@@ -1,12 +1,18 @@
-// 宿主闸门:插件路由必须回问 connection,未认证请求不得进业务面
+// 宿主闸门:插件路由经 webserver/authorize bail 事件回问宿主认证,未认证请求不得进业务面
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { rejectUnadmitted, withHostGate, withRouteGate } from '../src/route-gate.mjs'
 
-function ctxWith(connection) {
-  return { get: (name) => (name === 'connection' ? connection : undefined) }
+// 0.3.0-rc.4 宿主:connection 已无 requestRejection,认证入口是 webserver/authorize bail 事件
+function ctxWith(admission) {
+  return {
+    get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
+    bail: () => (typeof admission === 'function' ? admission() : admission),
+  }
 }
+
+const ALLOW = { kind: 'allow', peer: { signal: { aborted: false } } }
 
 function makeRes() {
   const res = { status: null, body: null, headers: null, ended: false }
@@ -21,21 +27,22 @@ function makeRes() {
   return res
 }
 
-test('G1 无 connection 服务时放行,不写响应', () => {
+test('G1 无 bail(精简上下文)时放行,不写响应', () => {
   const res = makeRes()
-  assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), false)
+  assert.equal(rejectUnadmitted({ get: () => undefined }, { headers: {} }, res), false)
   assert.equal(res.ended, false)
 })
 
-test('G2 无 requestRejection 方法时放行', () => {
+test('G2 allow 带存活 Peer 时放行', () => {
   const res = makeRes()
-  assert.equal(rejectUnadmitted(ctxWith({}), { headers: {} }, res), false)
+  assert.equal(rejectUnadmitted(ctxWith(ALLOW), { headers: {} }, res), false)
+  assert.equal(res.ended, false)
 })
 
 test('G3 宿主拒绝时按状态码回纯文本并中断', () => {
   for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden']]) {
     const res = makeRes()
-    const ctx = ctxWith({ requestRejection: () => status })
+    const ctx = ctxWith({ kind: 'deny', status })
     assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
     assert.equal(res.status, status)
     assert.equal(res.body, text)
@@ -45,14 +52,14 @@ test('G3 宿主拒绝时按状态码回纯文本并中断', () => {
 
 test('G4 闸门抛错按拒绝处理,不把故障当认证通过', () => {
   const res = makeRes()
-  const ctx = ctxWith({ requestRejection: () => { throw new Error('boom') } })
+  const ctx = ctxWith(() => { throw new Error('boom') })
   assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
   assert.equal(res.status, 403)
 })
 
 test('G5 withHostGate 拒绝时业务处理器不执行', async () => {
   let called = 0
-  const handler = withHostGate(ctxWith({ requestRejection: () => 401 }), async () => { called += 1 })
+  const handler = withHostGate(ctxWith({ kind: 'deny', status: 401 }), async () => { called += 1 })
   const res = makeRes()
   await handler({ headers: {} }, res)
   assert.equal(called, 0)
@@ -61,7 +68,7 @@ test('G5 withHostGate 拒绝时业务处理器不执行', async () => {
 
 test('G6 withHostGate 放行时透传 req/res', async () => {
   const seen = []
-  const handler = withHostGate(ctxWith({ requestRejection: () => undefined }), async (req, res) => {
+  const handler = withHostGate(ctxWith(ALLOW), async (req, res) => {
     seen.push(req, res)
   })
   const req = { headers: {} }
@@ -71,7 +78,7 @@ test('G6 withHostGate 放行时透传 req/res', async () => {
 })
 
 function gateCtx() {
-  return ctxWith({ requestRejection: () => undefined })
+  return ctxWith(ALLOW)
 }
 
 test('G7 withRouteGate:POST/PATCH/DELETE 缺 JSON content-type 一律 400,handler 不执行', async () => {

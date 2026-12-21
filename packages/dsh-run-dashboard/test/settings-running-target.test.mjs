@@ -38,6 +38,8 @@ const PARAM_EXIT_B = 7
 // 同一个挂载目录下的同名脚本、不同内容——目标参数不同,实例行为就不同。
 const TARGET_TYPE = 'wslc'
 const TARGET_IMAGE = 'node:24-alpine'
+// wsl 系目标只在 Windows 宿主可用(产品按平台判 platform-unsupported);非 win32 上整组流程无法成立
+const WSL_ONLY_SKIP = process.platform === 'win32' ? false : 'wsl 目标只在 Windows 宿主可用'
 const CONTAINER_WORK_A = '/acc04/a'
 const CONTAINER_WORK_B = '/acc04/b'
 
@@ -197,7 +199,7 @@ const startResident = async (service, workspace) => {
   return started
 }
 
-test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例不受影响', async () => {
+test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例不受影响', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, settingsStore, workspace, mirrorA, binding }) => {
     const started = await startResident(service, workspace)
     const runId = started.runId
@@ -237,7 +239,7 @@ test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例�
   })
 })
 
-test('ACC-SETTINGS-04 删除目标:已运行实例不受影响,新一轮启动按 target/unavailable 拒绝', async () => {
+test('ACC-SETTINGS-04 删除目标:已运行实例不受影响,新一轮启动按 target/unavailable 拒绝', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, settingsStore, workspace, binding }) => {
     const started = await startResident(service, workspace)
     const runId = started.runId
@@ -270,7 +272,7 @@ test('ACC-SETTINGS-04 删除目标:已运行实例不受影响,新一轮启动�
   })
 })
 
-test('ACC-TARGET-09 受理后清空前删除目标，原代次与日志字节保持不变', async () => {
+test('ACC-TARGET-09 受理后清空前删除目标，原代次与日志字节保持不变', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, workspace, settingsStore, binding }) => {
     const { runId } = await startResident(service, workspace)
     await service.stop({ runId })
@@ -297,7 +299,7 @@ test('ACC-TARGET-09 受理后清空前删除目标，原代次与日志字节保
   })
 })
 
-test('ACC-TARGET-09 清空后、拉起前删除目标，主命令使用冻结镜像和目录并继续输出', async () => {
+test('ACC-TARGET-09 清空后、拉起前删除目标，主命令使用冻结镜像和目录并继续输出', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, workspace, settingsStore, binding }) => {
     const materialize = service.processes.materializeInvocation
     let observed
@@ -315,7 +317,7 @@ test('ACC-TARGET-09 清空后、拉起前删除目标，主命令使用冻结镜
   })
 })
 
-test('承载探针报告其他实例不存在时不得放行重跑', async () => {
+test('承载探针报告其他实例不存在时不得放行重跑', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, workspace }) => {
     const { runId } = await startResident(service, workspace)
     const result = await service.stop({ runId })
@@ -328,7 +330,7 @@ test('承载探针报告其他实例不存在时不得放行重跑', async () =>
   })
 })
 
-test('ACC-TARGET-10 承载失联保持 live，恢复发现残留转 cleanup，断线重试不推进，确认不存在才停止', async () => {
+test('ACC-TARGET-10 承载失联保持 live，恢复发现残留转 cleanup，断线重试不推进，确认不存在才停止', { skip: WSL_ONLY_SKIP }, async () => {
   let mode = 'offline'
   await withFixture(async ({ service, workspace, settingsStore, binding }) => {
     const { runId } = await startResident(service, workspace)
@@ -352,7 +354,7 @@ test('ACC-TARGET-10 承载失联保持 live，恢复发现残留转 cleanup，�
   })
 })
 
-test('ACC-TARGET-10 删除目标后未确认清理不能算停止，重试核实同一承载后才能结束', async () => {
+test('ACC-TARGET-10 删除目标后未确认清理不能算停止，重试核实同一承载后才能结束', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, settingsStore, workspace, binding }) => {
     const { runId } = await startResident(service, workspace)
     assert.equal((await settingsStore.removeTarget(binding.targetId)).ok, true)
@@ -374,7 +376,7 @@ test('ACC-TARGET-10 删除目标后未确认清理不能算停止，重试核实
   })
 })
 
-test('ACC-SETTINGS-04 旧实例延迟返回的清理结果不能覆盖新一轮', async () => {
+test('ACC-SETTINGS-04 旧实例延迟返回的清理结果不能覆盖新一轮', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, workspace }) => {
     const { runId } = await startResident(service, workspace)
     const gate = Promise.withResolvers()
@@ -401,7 +403,7 @@ test('ACC-SETTINGS-04 旧实例延迟返回的清理结果不能覆盖新一轮'
   })
 })
 
-test('ACC-SETTINGS-04 改绑定与参数:新一轮启动执行新目标,运行中的旧实例不被牵连', async () => {
+test('ACC-SETTINGS-04 改绑定与参数:新一轮启动执行新目标,运行中的旧实例不被牵连', { skip: WSL_ONLY_SKIP }, async () => {
   await withFixture(async ({ service, settingsStore, workspace, mirrorB, binding }) => {
     const started = await startResident(service, workspace)
     const runId = started.runId

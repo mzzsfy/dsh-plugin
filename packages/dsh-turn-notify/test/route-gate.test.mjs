@@ -6,9 +6,15 @@ import { busStub, resetBusStub } from './_mocks.common-tools.mjs'
 import { rejectUnadmitted, withHostGate } from '../src/route-gate.mjs'
 import { apply } from '../src/index.js'
 
-function ctxWith(connection) {
-  return { get: (name) => (name === 'connection' ? connection : undefined) }
+// 0.3.0-rc.4 宿主:connection 已无 requestRejection,认证入口是 webserver/authorize bail 事件
+function ctxWith(admission) {
+  return {
+    get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
+    bail: () => (typeof admission === 'function' ? admission() : admission),
+  }
 }
+
+const ALLOW = { kind: 'allow', peer: { signal: { aborted: false } } }
 
 function makeRes() {
   const res = { status: null, body: null, headers: null, ended: false }
@@ -23,16 +29,16 @@ function makeRes() {
   return res
 }
 
-test('G1 无 connection 服务时放行', () => {
+test('G1 无 bail(精简上下文)时放行', () => {
   const res = makeRes()
-  assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), false)
+  assert.equal(rejectUnadmitted({ get: () => undefined }, { headers: {} }, res), false)
   assert.equal(res.ended, false)
 })
 
 test('G2 宿主拒绝时按状态码回纯文本', () => {
   for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden']]) {
     const res = makeRes()
-    assert.equal(rejectUnadmitted(ctxWith({ requestRejection: () => status }), { headers: {} }, res), true)
+    assert.equal(rejectUnadmitted(ctxWith({ kind: 'deny', status }), { headers: {} }, res), true)
     assert.equal(res.status, status)
     assert.equal(res.body, text)
   }
@@ -40,7 +46,7 @@ test('G2 宿主拒绝时按状态码回纯文本', () => {
 
 test('G3 闸门抛错按拒绝处理,不把故障当认证通过', () => {
   const res = makeRes()
-  const ctx = ctxWith({ requestRejection: () => { throw new Error('boom') } })
+  const ctx = ctxWith(() => { throw new Error('boom') })
   assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
   assert.equal(res.status, 403)
 })
@@ -55,10 +61,11 @@ test('G5 11 条插件路由逐条回问宿主闸门:401 时不进业务面', asy
   const ctx = {
     on() {},
     get(key) {
-      if (key === 'connection') return { requestRejection: () => 401 }
+      if (key === 'webServer') return { name: 'webServer' }
       if (key === 'settings') return settings
       return undefined
     },
+    bail: () => ({ kind: 'deny', status: 401 }),
     inject(names, fn) { fn({ settings }) },
     effect(thunk) { thunk() },
     webServer: { register(route) { routes.set(route.path, { handler: route.handler, kind: route.kind }); return () => {} } },
