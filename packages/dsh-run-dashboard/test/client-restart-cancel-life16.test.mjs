@@ -263,6 +263,12 @@ const driveToRestartStopping = async (t, child) => {
     ['stopping', 'stopping'],
     '重启发起后内部是停止段:stopping + restartTransaction=stopping',
   )
+  // 服务端进了停止段不等于这一帧已画出来:等徽章/按钮跟上再交还调用方,
+  // 否则调用方那句「徽章带停止处理中」会读到上一帧的「运行中」
+  await waitUntil(
+    () => ((rowOf(plugin, runId)?.querySelector('.rd-badge__text')?.textContent ?? '').includes('停止处理中') ? true : null),
+    { label: '停止段徽章渲染出来', pump },
+  )
   return { fixture, plugin, pump, runId, child }
 }
 

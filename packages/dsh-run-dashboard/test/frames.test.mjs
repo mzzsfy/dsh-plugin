@@ -345,7 +345,9 @@ test('准备中取消:仍在终止的 build 成功后不带实例标识键，记
   const unexpected = []
   const spawnProcess = (spec) => {
     const started = harness.spawn(spec)
-    if (spec.argv.some(arg => arg.includes('prepare-cancel-probe'))) {
+    // POSIX 上 argv 是 ['sh','-lc',<命令串>](含 probe 串); Windows 上是 cmd /c <临时脚本>,
+    // 脚本名带 -build-。两种形态都算「这是 build 步骤」
+    if (spec.argv.some(arg => arg.includes('prepare-cancel-probe') || arg.includes('-build-'))) {
       onSpawn()
       return started
     }

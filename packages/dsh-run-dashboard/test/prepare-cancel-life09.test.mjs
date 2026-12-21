@@ -114,7 +114,7 @@ async function makeService() {
     spawnProcess: (spec) => {
       // 只接受准备阶段的 build；主命令若被拉起就是测试夹具失效。
       assert.ok(
-        spec.argv.some((part) => part.includes(BUILD_MARKER)),
+        spec.argv.some((part) => part.includes(BUILD_MARKER) || part.includes('-build-')),
         `主命令不应在准备中断测试里拉起:${JSON.stringify(spec.argv)}`,
       )
       const prepared = makePreparedChild()
