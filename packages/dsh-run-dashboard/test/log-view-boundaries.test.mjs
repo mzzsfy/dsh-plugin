@@ -95,6 +95,77 @@ for (const clearFirst of [true, false]) {
   })
 }
 
+test('ACC-LOGV-40 重拉悬挂时页末帧不丢失：恢复结果返回后仍显示紧邻页末尾的帧', async t => {
+  const recoveryPage = page(runs[0], 'seed\nserver-tail\n')
+  const pendingReload = Promise.withResolvers()
+  let disconnected = false
+  let recoveryReads = 0
+  const { plugin, visibleLines, reconnect, output } = await openAlpha(t, query => {
+    if (!disconnected) return page(runs[0], 'seed\n')
+    assert.equal(query.has('afterByte'), false, '本场景只验证重拉悬挂期间的帧')
+    recoveryReads += 1
+    if (recoveryReads === 1) return pendingReload.promise
+    return recoveryPage
+  })
+
+  disconnected = true
+  await reconnect()
+  assert.equal(recoveryReads, 1, '全局重连后已进入实际重拉')
+
+  const endByte = recoveryPage.nextByte
+  await output(endByte, 'frame-B\n')
+  assert.deepEqual(visibleLines(), ['seed'], '重拉未返回时暂不显示重拉页或暂存帧')
+
+  pendingReload.resolve(recoveryPage)
+  await plugin.refresh()
+  assert.deepEqual(visibleLines(), ['seed', 'server-tail', 'frame-B'], '帧B紧邻重拉页末尾时恢复后仍保留')
+})
+
+test('ACC-LOGV-43 补读悬挂时再次全局重连：另起恢复并保留暂存帧，迟到旧页不得污染', async t => {
+  const firstReload = page(runs[0], 'seed\nmissed\nserver-tail\n', 3)
+  const staleCatchup = page(runs[0], 'seed\nstale-page\n', 2)
+  const secondReloadPage = page(runs[0], 'seed\nfresh-tail\n')
+  const firstCatchup = Promise.withResolvers()
+  const secondReload = Promise.withResolvers()
+  const catchupStarted = Promise.withResolvers()
+  const secondReloadStarted = Promise.withResolvers()
+  let disconnected = false
+  let openingReads = 0
+  const { plugin, visibleLines, reconnect, output } = await openAlpha(t, query => {
+    if (!disconnected) return page(runs[0], 'seed\n')
+    if (query.has('afterByte')) {
+      catchupStarted.resolve()
+      return firstCatchup.promise
+    }
+    openingReads += 1
+    if (openingReads === 1) return firstReload
+    if (openingReads === 2) {
+      secondReloadStarted.resolve()
+      return secondReload.promise
+    }
+    return secondReloadPage
+  })
+
+  disconnected = true
+  await reconnect()
+  await catchupStarted.promise
+  await output(secondReloadPage.nextByte, 'frame-A\n')
+  assert.deepEqual(visibleLines(), ['seed'], '第一次补读悬挂时暂存帧A，不提前显示重拉页或帧')
+
+  await reconnect()
+  await plugin.refresh()
+  assert.equal(openingReads, 2, '全局再次重连应另起重拉，不等待第一次补读')
+  await secondReloadStarted.promise
+
+  firstCatchup.resolve(staleCatchup)
+  await plugin.refresh()
+  assert.deepEqual(visibleLines(), ['seed'], '迟到的第一次补读页不得污染新一轮恢复')
+
+  secondReload.resolve(secondReloadPage)
+  await plugin.refresh()
+  assert.deepEqual(visibleLines(), ['seed', 'fresh-tail', 'frame-A'], '新重拉完成后保留已暂存帧A')
+})
+
 test('ACC-LOGV-47 / ACC-LOGV-57 重拉失败后切换记录：新读取在途时只显示加载标记，不残留错误和旧正文', async t => {
   let unreadable = false
   const { plugin, q, visibleLines, reconnect, output } = await openAlpha(t, () => unreadable

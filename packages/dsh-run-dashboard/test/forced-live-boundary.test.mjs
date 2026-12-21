@@ -33,7 +33,7 @@ function makeStuckProcess() {
     stdin: undefined,
     stdout: undefined,
     stderr: undefined,
-    done: new Promise(() => {}),
+    done: released.then(() => ({ exitCode: 0, signal: null })),
     terminate() {
       terminateCalls += 1
     },
@@ -55,7 +55,7 @@ const waitFor = async (fn, timeoutMs, stepMs = 5) => {
   return null
 }
 
-async function makeService() {
+async function makeService(timing = { gracefulMs: GRACEFUL_MS, forceMs: FORCE_MS }) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-forced-live-'))
   const dataDir = join(dir, 'data')
   const workspace = join(dir, 'ws-forced-live')
@@ -104,7 +104,7 @@ async function makeService() {
     settingsStore,
     workspaceStore,
     // 本地消费方按目标类型取一组时长
-    timings: () => ({ local: { gracefulMs: GRACEFUL_MS, forceMs: FORCE_MS } }),
+    timings: () => ({ local: timing }),
   })
   await service.init()
   return { dir, dataDir, workspace, service, stuck }
@@ -122,19 +122,22 @@ async function startStuck(service, workspace) {
 }
 
 const withUpperBoundDeadline = async (promise, upperBoundMs) => {
-  const startedAt = Date.now()
+  const startedAt = performance.now()
+  let timer
   const deadline = new Promise((resolve) => {
-    const timer = setTimeout(
-      () => resolve({ timedOut: true, elapsed: Date.now() - startedAt }),
+    timer = setTimeout(
+      () => resolve({ timedOut: true, elapsed: performance.now() - startedAt }),
       upperBoundMs + ACTUAL_BOUND_MARGIN_MS,
     )
-    timer.unref?.()
   })
-  const result = await Promise.race([
-    promise.then((value) => ({ timedOut: false, value, elapsed: Date.now() - startedAt })),
-    deadline,
-  ])
-  return result
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false, value, elapsed: performance.now() - startedAt })),
+      deadline,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 test('注入形状回归:生产 timingsFor 的目标分组形状与旧 flat 形状都必须按时到期', async () => {
@@ -229,7 +232,7 @@ test('V 档等待:优雅停止到期自动升级强停,stop 在强停上界返�
     assert.equal(verdict.outcome, STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, JSON.stringify(verdict))
     assert.equal(verdict.state, 'stop-unconfirmed-live', JSON.stringify(verdict))
     // 事件计价：从 stop 发起到返回的总时长必须覆盖优雅到期后再强停的实际上界，且不得越界。
-    assert.ok(totalElapsed >= GRACEFUL_MS - 10, `stop 必须至少覆盖优雅停止上界,实际 ${totalElapsed}ms`)
+    assert.ok(totalElapsed >= V_DEADLINE_MS - 10, `stop 必须覆盖优雅和强停两段上界,实际 ${totalElapsed}ms`)
     assert.ok(totalElapsed <= V_DEADLINE_MS + ACTUAL_BOUND_MARGIN_MS, `stop 不得越过实际上界,实际 ${totalElapsed}ms`)
     assert.equal(fx.stuck.terminateCalls(), 2, '优雅一次,到期升级强停一次')
 
@@ -243,5 +246,100 @@ test('V 档等待:优雅停止到期自动升级强停,stop 在强停上界返�
     await fx.service.shutdown()
     await delay(60)
     await rm(fx.dir, { recursive: true, force: true })
+  }
+})
+
+for (const force of [false, true]) {
+  test(`墙钟先到：${force ? '强制' : '优雅'}信号仍在发送也要落 live，迟到的回执不再推进`, async t => {
+    const long = 2 * STOP_BLOCK_BOUND_MS
+    const { service, workspace, stuck, dir } = await makeService({ gracefulMs: long, forceMs: long })
+    const ack = Promise.withResolvers()
+    const sent = Promise.withResolvers()
+    const now = Date.now
+    let jump = 0
+    try {
+      const runId = await startStuck(service, workspace)
+      const handle = service.processes.handleOf(runId)
+      handle.stopCarrier = () => { sent.resolve(); return ack.promise }
+      t.mock.method(Date, 'now', () => now() + jump)
+      const pending = service.stop({ runId, force })
+      await sent.promise
+      jump = 60 * 1000
+      // 等调用方自己的墙钟截止定时器到点(真实定时器不受 Date.now mock 影响)
+      await delay(60)
+      const result = await withUpperBoundDeadline(pending, 0)
+      assert.equal(result.timedOut, false, `墙钟到期后仍在等待信号回执: ${result.elapsed}ms`)
+      assert.deepEqual(result.value, { ok: true, state: 'stop-unconfirmed-live', outcome: 'stopUnconfirmedLive', reason: null })
+      assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
+      assert.equal(stuck.terminateCalls(), 0)
+      ack.reject(new Error('迟到的失败回执'))
+      await new Promise(resolve => setImmediate(resolve))
+      assert.doesNotMatch(service.recordOf(runId).history, /停止信号发送失败/)
+    } finally {
+      jump = 0
+      ack.resolve()
+      stuck.release()
+      await service.shutdown()
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+    }
+  })
+}
+
+test('强停成功回执先到、退出仍未确认时不再追加独立收尾窗口', async t => {
+  const { service, workspace, stuck, dir } = await makeService()
+  try {
+    const runId = await startStuck(service, workspace)
+    t.mock.method(service.processes, 'forceStop', async () => ({ ok: true }))
+    const result = await withUpperBoundDeadline(service.stop({ runId, force: true }), FORCE_MS)
+    assert.equal(result.timedOut, false, `强停后另加等待: ${result.elapsed}ms`)
+    assert.equal(result.value.outcome, 'stopUnconfirmedLive')
+    assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
+  } finally {
+    stuck.release()
+    await service.shutdown()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('到期零预算复核期间记录已复用，不把下一轮准备改为 live', async t => {
+  const { service, workspace, stuck, dir } = await makeService()
+  try {
+    const runId = await startStuck(service, workspace)
+    const probe = service.processes.probeExit
+    t.mock.method(service.processes, 'probeExit', async (id, ms) => {
+      if (ms > 0) return probe(id, ms)
+      service.store.reuse(id)
+      return { state: 'unknown', code: null, reason: 'probe-timeout' }
+    })
+    const reply = await service.stop({ runId, force: true })
+    assert.equal(reply.outcome, 'alreadyStopped')
+    assert.equal(reply.reason, 'queued')
+    assert.equal(service.recordOf(runId).state, 'queued')
+  } finally {
+    stuck.release()
+    await service.shutdown()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('旧强停回执返回时原 runId 已再次运行，不把新一代判为超时', async t => {
+  const { service, workspace, stuck, dir } = await makeService()
+  try {
+    const runId = await startStuck(service, workspace)
+    const ack = Promise.withResolvers()
+    t.mock.method(service.processes, 'forceStop', () => ack.promise)
+    const pending = service.stop({ runId, force: true })
+    const prior = service.recordOf(runId)
+    service.store.update(runId, { runSeq: prior.runSeq + 1 })
+    ack.resolve({ ok: false, reason: 'force-timeout' })
+    const reply = await pending
+    assert.equal(reply.outcome, 'alreadyStopped')
+    assert.equal(reply.reason, 'running')
+    assert.equal(service.recordOf(runId).state, 'running')
+    assert.equal(service.recordOf(runId).history, prior.history)
+  } finally {
+    stuck.release()
+    await service.shutdown()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
   }
 })

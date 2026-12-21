@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { migrateWorkspace } from '../src/lib/migration.mjs'
+import { archivePathOf, migrateWorkspace } from '../src/lib/migration.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
+import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
 const source = Buffer.from('{"version":1,"configs":[{"id":"api","label":"服务","command":"node","args":["api.js"]}]}\r\n')
 const fingerprint = createHash('sha256').update(source).digest('hex')
@@ -224,6 +225,46 @@ test('ACC-STORE-44 旧配置撞名导致迁移失败：不创建全局条目，�
   await absent(f.tasks)
   await absent(f.ledger)
   assert.deepEqual(await readFile(f.legacy), duplicate)
+})
+
+for (const action of ['read', 'scan', 'write']) {
+  test(`ACC-STORE-65 ${action} 首次补迁移记录前遇同名任务首条不匹配：拒绝迁移且不写盘`, async t => {
+    const f = await fixture(t)
+    const config = { configId: 'a', label: 'A', task: { taskLabel: 'A', command: 'node' }, order: 0 }
+    const tasks = ['personal', 'node'].map(command => ({ label: 'A', type: 'process', command }))
+    await writeFile(f.ledger, JSON.stringify({ version: 1, configs: [config] }) + '\r\n')
+    await writeFile(f.tasks, JSON.stringify({ version: '2.0.0', tasks }) + '\r\n')
+    await mkdir(f.dataDir)
+    await writeFile(f.settings, '{"version":1,"targets":[],"sdks":[]}\r\n')
+    const snapshot = () => Promise.all([f.ledger, f.tasks, f.settings].map(path => readFile(path)))
+    const before = await snapshot()
+    const store = createWorkspaceStore({ dataDir: f.dataDir, settingsStore: createSettingsStore({ dataDir: f.dataDir }) })
+
+    const result = action === 'write'
+      ? await store.write(f.workspace, () => assert.fail('不得进入写回调'))
+      : await store[action](f.workspace)
+
+    assert.deepEqual([result.ok, result.corrupted, result.reason], [false, true, 'migration-collision'])
+    assert.deepEqual(await snapshot(), before)
+    await absent(f.legacy)
+  })
+}
+
+test('ACC-STORE-65 账本缺迁移记录且另有旧文件：现有任务撞名时不留档、不追加任务、不创建全局条目', async t => {
+  const f = await fixture(t)
+  await seedCurrent(f)
+  const tasks = ['personal', 'other'].map(command => ({ label: '服务', type: 'process', command }))
+  await writeFile(f.tasks, JSON.stringify({ version: '2.0.0', tasks }))
+  await writeFile(f.legacy, '{"configs":[{"id":"b","label":"B","command":"node"}]}\r\n')
+  const snapshot = () => Promise.all([f.ledger, f.tasks, f.legacy].map(path => readFile(path)))
+  const before = await snapshot()
+
+  const result = await f.migrate()
+
+  assert.deepEqual([result.ok, result.reason], [false, 'migration-collision'])
+  assert.deepEqual(await snapshot(), before)
+  await absent(archivePathOf(f.workspace))
+  await absent(f.settings)
 })
 
 for (const [field, invalid] of [

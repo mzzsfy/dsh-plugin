@@ -284,6 +284,16 @@ export function sdkTypeOptions(sdks, current, profiles = []) {
 // 保存类动作失败文案带重试出口;删除类失败带重新加载出口
 const ACTION_FAILURE_TEXT = Object.freeze({
   'reason/sdk-not-found': '此 SDK 已不存在，请重新加载列表',
+  'reason/sdk-id-invalid': 'SDK 标识不合法，请重新填写后重试',
+  'reason/sdk-bin-missing': '请先填写 SDK 的 bin 目录',
+  'reason/sdk-bin-invalid': 'SDK 的 bin 目录不合法，请填写有效路径后重试',
+  'reason/target-not-found': '所选运行环境不存在，请重新加载列表后重试',
+  'reason/platform-unsupported': '当前主机不支持所选运行环境，请重新选择后重试',
+  'reason/target-required': '运行目标参数不完整，请补齐后重试',
+  'reason/workspace-busy': '工作区正在写入，请稍后重试',
+  'reason/callback-failed': '设置操作未完成，请稍后重试',
+  'reason/settings-unreadable': '全局设置无法读取，请检查设置文件后重试',
+  'reason/settings-corrupted': '全局设置文件损坏，请修复设置文件后重试',
   'code/settings/invalid': '参数不合法',
   'code/settings/invalid-argument': '参数不合法',
   'code/config/invalid': '参数不合法',
@@ -296,10 +306,31 @@ const ACTION_FAILURE_TEXT = Object.freeze({
 const actionFailureText = (reply) =>
   ACTION_FAILURE_TEXT[`reason/${reply?.reason}`]
   ?? ACTION_FAILURE_TEXT[`code/${reply?.code}`]
-  ?? reply?.message
   ?? '保存失败,请重试'
 
 const settingsFailureText = (reply) => actionFailureText(reply)
+export { settingsFailureText }
+
+const ENVIRONMENT_FAILURE_TEXT = Object.freeze({
+  'ssh-unreachable': '无法连接远程主机，请检查地址、端口与网络后重试',
+  'ssh-auth-failed': 'SSH 认证失败，请检查用户名、密码或密钥后重试',
+  'docker-missing': '远程主机没有可用 Docker，请安装并启动 Docker 后重试',
+  'credentials-unavailable': 'SSH 凭据不可用，请重新保存密码后重试',
+  'identity-file-unreadable': '私钥文件不可读，请确认路径和读取权限后重试',
+  'certificate-file-unreadable': '证书文件不可读，请确认路径和读取权限后重试',
+  'ssh-agent-unavailable': 'ssh-agent 不可用，请启动 ssh-agent 并加入密钥后重试',
+  'host-key-untrusted': '主机指纹尚未确认，请核对指纹后重试',
+  'host-key-changed': '主机指纹已改变，请核实服务器身份后重试',
+  'host-key-unknown': '系统 OpenSSH 尚未信任该主机，请先确认主机指纹后重试',
+  'ssh-execution-unavailable': 'SSH 已连接但无法执行远程探测，请检查远端环境后重试',
+  'probe-timeout': '环境探测超时，请检查服务状态后重试',
+})
+
+export function environmentFailureText(reply) {
+  const reason = trimmedText(reply?.reason)
+  return ENVIRONMENT_FAILURE_TEXT[reason]
+    ?? (reason === '' || /^[a-z][a-z0-9/-]*$/i.test(reason) ? '无法读取环境状态，请重新探测' : `${reason}，请重新探测`)
+}
 
 function storedSettingsError(reply, h) {
   if (reply?.code !== 'store/corrupted' || reply.store !== 'settings') return null
@@ -753,19 +784,19 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
               '本机 WSL',
               environments.wsl?.available === true
                 ? `可用 · ${(environments.wsl.distros ?? []).join('、') || '没有发行版'}`
-                : `不可用 · ${environments.wsl?.reason ?? '未知原因'}`,
+                : `不可用 · ${environmentFailureText(environments.wsl)}`,
             ),
             environmentRow(
               'docker',
-              '容器',
+              '本机 Docker',
               environments.docker?.available === true
                 ? `可用 · ${environments.docker.version ?? '已安装'}`
-                : `不可用 · ${environments.docker?.reason ?? '未知原因'}`,
+                : `不可用 · ${environmentFailureText(environments.docker)}`,
             ),
             ...(environments.remote ?? []).map((item) => environmentRow(
               `remote:${item.targetId}`,
               `远程 · ${item.targetLabel}`,
-              item.available === true ? '可用' : `不可用 · ${item.reason ?? '未知原因'}`,
+              item.available === true ? '可用' : `不可用 · ${environmentFailureText(item)}`,
             )),
           ]),
       h('div', { key: 'actions', className: 'rd-field-row' }, [

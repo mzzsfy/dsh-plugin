@@ -5045,6 +5045,16 @@ ${confirmOverwriteText({
   }
   var ACTION_FAILURE_TEXT = Object.freeze({
     "reason/sdk-not-found": "此 SDK 已不存在，请重新加载列表",
+    "reason/sdk-id-invalid": "SDK 标识不合法，请重新填写后重试",
+    "reason/sdk-bin-missing": "请先填写 SDK 的 bin 目录",
+    "reason/sdk-bin-invalid": "SDK 的 bin 目录不合法，请填写有效路径后重试",
+    "reason/target-not-found": "所选运行环境不存在，请重新加载列表后重试",
+    "reason/platform-unsupported": "当前主机不支持所选运行环境，请重新选择后重试",
+    "reason/target-required": "运行目标参数不完整，请补齐后重试",
+    "reason/workspace-busy": "工作区正在写入，请稍后重试",
+    "reason/callback-failed": "设置操作未完成，请稍后重试",
+    "reason/settings-unreadable": "全局设置无法读取，请检查设置文件后重试",
+    "reason/settings-corrupted": "全局设置文件损坏，请修复设置文件后重试",
     "code/settings/invalid": "参数不合法",
     "code/settings/invalid-argument": "参数不合法",
     "code/config/invalid": "参数不合法",
@@ -5053,7 +5063,25 @@ ${confirmOverwriteText({
     "reason/server-not-found": "所选 Docker 服务器不存在，请重新选择",
     "reason/server-in-use": "Docker 服务器仍被目标引用，暂不能删除"
   });
-  var actionFailureText = (reply) => ACTION_FAILURE_TEXT[`reason/${reply?.reason}`] ?? ACTION_FAILURE_TEXT[`code/${reply?.code}`] ?? reply?.message ?? "保存失败,请重试";
+  var actionFailureText = (reply) => ACTION_FAILURE_TEXT[`reason/${reply?.reason}`] ?? ACTION_FAILURE_TEXT[`code/${reply?.code}`] ?? "保存失败,请重试";
+  var ENVIRONMENT_FAILURE_TEXT = Object.freeze({
+    "ssh-unreachable": "无法连接远程主机，请检查地址、端口与网络后重试",
+    "ssh-auth-failed": "SSH 认证失败，请检查用户名、密码或密钥后重试",
+    "docker-missing": "远程主机没有可用 Docker，请安装并启动 Docker 后重试",
+    "credentials-unavailable": "SSH 凭据不可用，请重新保存密码后重试",
+    "identity-file-unreadable": "私钥文件不可读，请确认路径和读取权限后重试",
+    "certificate-file-unreadable": "证书文件不可读，请确认路径和读取权限后重试",
+    "ssh-agent-unavailable": "ssh-agent 不可用，请启动 ssh-agent 并加入密钥后重试",
+    "host-key-untrusted": "主机指纹尚未确认，请核对指纹后重试",
+    "host-key-changed": "主机指纹已改变，请核实服务器身份后重试",
+    "host-key-unknown": "系统 OpenSSH 尚未信任该主机，请先确认主机指纹后重试",
+    "ssh-execution-unavailable": "SSH 已连接但无法执行远程探测，请检查远端环境后重试",
+    "probe-timeout": "环境探测超时，请检查服务状态后重试"
+  });
+  function environmentFailureText(reply) {
+    const reason = trimmedText(reply?.reason);
+    return ENVIRONMENT_FAILURE_TEXT[reason] ?? (reason === "" || /^[a-z][a-z0-9/-]*$/i.test(reason) ? "无法读取环境状态，请重新探测" : `${reason}，请重新探测`);
+  }
   function storedSettingsError(reply, h) {
     if (reply?.code !== "store/corrupted" || reply.store !== "settings") return null;
     return h("div", { key: "settings-error", className: "rd-warn", role: "alert", "data-settings": "corrupted-path" }, [
@@ -5471,17 +5499,17 @@ ${confirmOverwriteText({
           windowsHost && environmentRow(
             "wsl",
             "本机 WSL",
-            environments.wsl?.available === true ? `可用 · ${(environments.wsl.distros ?? []).join("、") || "没有发行版"}` : `不可用 · ${environments.wsl?.reason ?? "未知原因"}`
+            environments.wsl?.available === true ? `可用 · ${(environments.wsl.distros ?? []).join("、") || "没有发行版"}` : `不可用 · ${environmentFailureText(environments.wsl)}`
           ),
           environmentRow(
             "docker",
-            "容器",
-            environments.docker?.available === true ? `可用 · ${environments.docker.version ?? "已安装"}` : `不可用 · ${environments.docker?.reason ?? "未知原因"}`
+            "本机 Docker",
+            environments.docker?.available === true ? `可用 · ${environments.docker.version ?? "已安装"}` : `不可用 · ${environmentFailureText(environments.docker)}`
           ),
           ...(environments.remote ?? []).map((item) => environmentRow(
             `remote:${item.targetId}`,
             `远程 · ${item.targetLabel}`,
-            item.available === true ? "可用" : `不可用 · ${item.reason ?? "未知原因"}`
+            item.available === true ? "可用" : `不可用 · ${environmentFailureText(item)}`
           ))
         ]),
         h("div", { key: "actions", className: "rd-field-row" }, [
@@ -9443,8 +9471,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
       const recoveryCounts = (outcome) => outcome?.step === "failed" || outcome?.step === "catchup-failed";
       function recoveryAfterFailure(state, triggeredBy = "frame") {
         const failures = state?.failures ?? 0;
-        if (triggeredBy === "connection") return { ...state, progress: RECOVER.idle, failures };
-        return { ...state, progress: RECOVER.idle, failures: failures + 1 };
+        return { ...recoveryState(), failures: triggeredBy === "connection" ? failures : failures + 1 };
       }
       function stageFrame(state, frame, { runId, runSeq }) {
         if (frame?.runId !== runId) return state;
@@ -9837,8 +9864,8 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           pendingHoles.current = [];
           setHoles([]);
         }, []);
-        const [recovery, setRecovery] = useState(() => recoveryState());
-        const recoveryRef = useRef(recovery);
+        const recoveryRef = useRef(null);
+        recoveryRef.current ??= recoveryState();
         const [headGap, setHeadGap] = useState(false);
         const [catchupGap, setCatchupGap] = useState(null);
         const [capGap, setCapGap] = useState(false);
@@ -9863,10 +9890,6 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         });
         const onGenerationRef = useRef(onGeneration);
         onGenerationRef.current = onGeneration;
-        const setProgress = useCallback((next) => {
-          recoveryRef.current = next;
-          setRecovery(next);
-        }, []);
         const clearGaps = useCallback(() => {
           setHeadGap(false);
           setCatchupGap(null);
@@ -9874,10 +9897,19 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         }, []);
         const stageOrDeliver = useCallback(
           (frame) => {
-            setProgress(stageFrame(recoveryRef.current, frame, { runId, runSeq: seqRef.current }));
+            recoveryRef.current = stageFrame(recoveryRef.current, frame, { runId, runSeq: seqRef.current });
           },
-          [runId, setProgress]
+          [runId]
         );
+        useEffect(() => {
+          const cancel = () => {
+            flowRef.current = null;
+          };
+          pageSession.cancelSelectedRecovery = cancel;
+          return () => {
+            if (pageSession.cancelSelectedRecovery === cancel) pageSession.cancelSelectedRecovery = null;
+          };
+        }, []);
         const takeOutput = useCallback((frame) => {
           if (stopped()) return;
           const before = cursor.current;
@@ -9928,7 +9960,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           setAtStart(false);
           resetHoles();
           clearGaps();
-          setProgress(recoveryState());
+          recoveryRef.current = recoveryState();
           const rows = rowsOfPage(result);
           linesRef.current = rows;
           setLines(rows);
@@ -9951,7 +9983,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             if (typeof frame.startByte === "number" && frame.startByte < cursor.current) continue;
             takeOutput(frame);
           }
-        }, [runId, noRecord, clearGaps, setProgress, takeOutput]);
+        }, [runId, noRecord, clearGaps, takeOutput]);
         const loadEarlier = useCallback(async () => {
           if (upInFlight.current || atStartRef.current) return;
           const first = linesRef.current[0];
@@ -10005,20 +10037,24 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           async (token, triggeredBy, fromConnection) => {
             const current = () => aliveRef.current && flowRef.current === token;
             if (!current()) return;
-            const failed = (code, state = recoveryRef.current) => {
+            const flushStaged = () => {
+              const released = releaseStaged(recoveryRef.current, { runId, runSeq: seqRef.current, cursor: cursor.current });
+              for (const frame of released.frames) takeOutput(frame);
+            };
+            const failed = (code) => {
               if (!current()) return;
+              if (code === "log/unreadable" && recoveryRef.current.progress === RECOVER.retry) flushStaged();
               setError(code ?? "log/unreadable");
-              setProgress(recoveryAfterFailure(state, triggeredBy));
+              recoveryRef.current = recoveryAfterFailure(recoveryRef.current, triggeredBy);
             };
             try {
-              const opened = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
-              setProgress(opened);
-              const anchor = opened.anchor;
+              recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
+              const { anchor } = recoveryRef.current;
               let page;
               try {
                 page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
               } catch (caught) {
-                failed(String(caught?.message ?? caught), opened);
+                failed(String(caught?.message ?? caught));
                 return;
               }
               if (!current() || seqOrderOf(page.runSeq, seqRef.current) === "stale") return;
@@ -10026,21 +10062,26 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                 readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0);
                 readFloorSeq.current = page.runSeq;
               }
-              const outcome = retryOutcomeOf({ page, anchor, progress: opened.progress });
+              const outcome = retryOutcomeOf({ page, anchor });
               if (outcome.step === "gone") {
                 goneRef.current = true;
-                setProgress({ ...opened, progress: RECOVER.idle, staged: [] });
+                recoveryRef.current = recoveryState();
                 return;
               }
               if (outcome.step === "failed") {
-                failed(outcome.code, opened);
+                failed(outcome.code);
                 return;
               }
               if (outcome.step === "switched" || outcome.step === "truncated") {
-                setProgress({ ...opened, progress: RECOVER.idle, staged: [] });
+                recoveryRef.current = recoveryState();
                 if (outcome.step === "switched") {
                   seqRef.current = outcome.runSeq;
                   setRunSeq(outcome.runSeq);
+                  linesRef.current = [];
+                  setLines([]);
+                  cursor.current = 0;
+                  pendingFrames.current = [];
+                  terminalSeq.current = null;
                   setClearedView(false);
                   clearedRef.current = false;
                   showTransientRef.current?.("cleared", transientText.cleared(outcome.runSeq));
@@ -10050,10 +10091,8 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               }
               let rows = rowsOfPage(page);
               const end = typeof page.nextByte === "number" ? page.nextByte : cursor.current;
-              if (outcome.step === "same-generation") {
-                setProgress({ ...opened, progress: RECOVER.idle });
-              } else {
-                setProgress({ ...opened, progress: RECOVER.catchup, untilLine: outcome.untilLine });
+              if (outcome.step === "catchup") {
+                recoveryRef.current = { ...recoveryRef.current, progress: RECOVER.catchup, untilLine: outcome.untilLine };
                 const inserted = [];
                 let from = anchor.endByte;
                 let pages = 0;
@@ -10071,7 +10110,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                   if (caught.ok === false) {
                     if (RECOVER_GONE.includes(caught.code)) {
                       goneRef.current = true;
-                      setProgress(recoveryState());
+                      recoveryRef.current = recoveryState();
                       return;
                     }
                     failed(caught.code);
@@ -10112,22 +10151,20 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                   if (advanced <= from) break;
                   from = advanced;
                 }
-                setProgress({ ...recoveryRef.current, progress: RECOVER.idle });
               }
               const shown = joinByLine(linesRef.current, rows);
               linesRef.current = shown;
               setLines(shown);
               cursor.current = end;
               if (stopped()) readFloor.current = Math.max(readFloor.current, end);
-              const released = releaseStaged(recoveryRef.current, { runId, runSeq: seqRef.current, cursor: end });
-              for (const frame of released.frames) takeOutput(frame);
-              setProgress({ ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures });
+              flushStaged();
+              recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures };
               setError(null);
             } finally {
               if (flowRef.current === token) flowRef.current = null;
             }
           },
-          [runId, catchupPage, reload, takeOutput, setProgress]
+          [runId, catchupPage, reload, takeOutput]
         );
         const [viewBottom, setViewBottom] = useState(true);
         const [clearedView, setClearedView] = useState(false);
@@ -10298,9 +10335,9 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const onToggleClear = useCallback(() => {
           const wasCleared = clearedRef.current;
           const change = nextClearedView(wasCleared, wasCleared ? "restore" : "clear");
-          if (!wasCleared && flowRef.current !== null) {
+          if (!wasCleared && (flowRef.current !== null || recoveryRef.current.progress !== RECOVER.idle)) {
             flowRef.current = null;
-            setProgress(recoveryState());
+            recoveryRef.current = recoveryState();
           }
           setClearedView(change.clearedView);
           clearedRef.current = change.clearedView;
@@ -10315,13 +10352,20 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           const box = boxRef.current;
           if (box !== null) box.scrollTop = box.scrollHeight;
           setViewBottom(true);
-        }, [setProgress]);
+        }, []);
         const handleFrame = useCallback(
           (frame) => {
             if (frame?.runId !== runId) return;
             if (goneRef.current) return;
             const kind = frameSourceOf(frame);
-            if (kind === null || seqOrderOf(frame.runSeq, seqRef.current) === "stale") return;
+            if (kind === null) return;
+            if (seqRef.current === null) return;
+            const order = seqOrderOf(frame.runSeq, seqRef.current);
+            if (order === "stale") return;
+            if (order !== "same") {
+              onGenerationRef.current(frame.runSeq, kind, frame);
+              return;
+            }
             if (kind === "end") {
               if (["cleared", "cancelled", "interrupted"].includes(frame.reason) && !frame.instanceId) {
                 onGenerationRef.current(frame.runSeq, kind, frame);
@@ -10334,14 +10378,6 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
                 return;
               }
               showTransient("ended", transientText.ended());
-              return;
-            }
-            if (seqRef.current === null) {
-              return;
-            }
-            const order = seqOrderOf(frame.runSeq, seqRef.current);
-            if (order !== "same") {
-              onGenerationRef.current(frame.runSeq, kind, frame);
               return;
             }
             if (frame.holeStartByte !== void 0) {
@@ -10388,7 +10424,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             }
             takeOutput(frame);
           },
-          [runId, clearGaps, reload, setProgress, stageOrDeliver, takeOutput, showTransient]
+          [runId, stageOrDeliver, takeOutput, showTransient, stopFollow]
         );
         const handleFrameRef = useRef(handleFrame);
         handleFrameRef.current = handleFrame;
@@ -10426,7 +10462,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               closed = true;
               close();
               if (recoveryRef.current.progress === RECOVER.idle) {
-                setProgress(recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current));
+                recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
               }
               if (pageSession.replayPending === true) setDropped((value) => value + 1);
             }
@@ -10436,7 +10472,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             close();
             if (pageSession.dropSelected === drop) pageSession.dropSelected = null;
           };
-        }, [runId, noRecord, seqForStream, setProgress, gate, dropped]);
+        }, [runId, noRecord, seqForStream, gate, dropped]);
         useEffect(() => {
           aliveRef.current = true;
           goneRef.current = false;
@@ -10453,7 +10489,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           setError(null);
           clearGaps();
           resetHoles();
-          setProgress(recoveryState());
+          recoveryRef.current = recoveryState();
           if (noRecord !== true) {
             void reload().catch((caught) => {
               if (aliveRef.current) setError(String(caught?.message ?? caught));
@@ -10462,7 +10498,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           return () => {
             aliveRef.current = false;
           };
-        }, [runId, noRecord, reload, clearGaps, setProgress]);
+        }, [runId, noRecord, reload, clearGaps]);
         const lastGate = useRef(pageSession.replayPending ? null : gate);
         useEffect(() => {
           if (pageSession.replayPending === true) return;
@@ -10730,28 +10766,20 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const readFramesRef = useRef(null);
         const reportGeneration = useCallback((runSeq, kind, frame) => {
           const id = pageSession.openLogRunId;
-          const currentRecord = pageSession.state.runs.find((run) => run.runId === id);
-          if (kind === "end" && currentRecord !== void 0 && currentRecord.runSeq === runSeq) {
-            pageSession.logEnded = runSeq;
-            bump();
-          }
-          if (id === null || !Number.isInteger(runSeq)) return;
-          const current = pageSession.state.runs.find((run) => run.runId === id);
-          if (current === void 0) return;
-          if (Number.isInteger(current.runSeq) && current.runSeq > runSeq) return;
-          if (kind === "end" && current.runSeq !== runSeq) return;
+          if (id === null || frame.runId !== id || !Number.isInteger(runSeq)) return;
           const before = pageSession.state.runs;
-          const next = applyRunFrame(before.map((run) => run.runId === id && (run.runSeq !== runSeq || kind !== "end") ? { ...run, accepted: true } : run), frame);
+          const current = before.find((run) => run.runId === id);
+          if (!current || current.runSeq > runSeq) return;
+          const switched = current.runSeq !== runSeq;
+          const update = switched && kind !== "state" ? { kind: "state", runId: id, runSeq } : frame;
+          const next = applyRunFrame(before, update);
           if (next === before) return;
-          const record = next.find((run) => run.runId === id);
-          if (current.runSeq !== runSeq) {
-            pageSession.selectedRunId = id;
-            pageSession.openLogRunId = id;
-            pageSession.dropSelected?.();
-            if (pageSession.runsReady === true) void replayRuns(++pageSession.replayToken);
-          }
+          readFramesRef.current?.push(update);
           pageSession.state = { ...pageSession.state, runs: next };
-          if (kind === "end") correctSelection();
+          if (switched) {
+            pageSession.dropSelected?.();
+            if (pageSession.runsReady === true) pageSession.requestReplay?.();
+          } else correctSelection();
           bump();
         }, []);
         const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
@@ -10883,6 +10911,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               connected = false;
               pageSession.replayPending = pageSession.runsReady === true;
               pageSession.replayToken += 1;
+              pageSession.cancelSelectedRecovery?.();
               pageSession.dropSelected?.();
               if (pageSession.replayPending === true) bump();
             },
@@ -10903,6 +10932,10 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
             close();
           };
         }, []);
+        const replayRef = useRef(null);
+        pageSession.requestReplay = () => {
+          void replayRef.current?.(++pageSession.replayToken);
+        };
         const replayRuns = useCallback(async (token) => {
           const loaded = pageSession.state.loaded;
           if (loaded === null) return;
@@ -10938,6 +10971,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           if (read.ok || residue.length) correctSelection();
           bump();
         }, []);
+        replayRef.current = replayRuns;
         useEffect(() => {
           void reloadRef.current();
           const sessionList = pageSession.sessions?.list;
@@ -11517,6 +11551,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
               pageSession.selectedWorkspacePath = before.path;
               pageSession.selectedRunId = result.runId;
               pageSession.selectedConfigId = typeof result.configId === "string" ? result.configId : args.configId ?? null;
+              rememberDisplay(before.path, pageSession.state.configs.find((item) => item.configId === pageSession.selectedConfigId));
               pageSession.openLogRunId = result.runId;
               pageSession.rejected = null;
               const nextRecord = pageSession.state.runs.find((run) => run.runId === result.runId);
@@ -11728,27 +11763,28 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
           pageSession.selectedRunId = record.runId;
           pageSession.openLogRunId = record.runId;
           pageSession.rejected = null;
-          rememberDisplay(record.workspace, null);
           if (record.workspace !== pageSession.state.loaded?.path && record.configId) {
+            rememberDisplay(record.workspace, { configId: record.configId, label: record.configLabel });
+            const pending = selectedDisplay();
             const generation = pageGeneration;
             void fetchJson(`/runs/${encodeURIComponent(record.runId)}/display`, {}, pageSession.state.loaded?.id).then((result) => {
-              if (generation !== pageGeneration || pageSession.selectedRunId !== record.runId || pageSession.state.loaded?.path === record.workspace) return;
-              if (result?.ok && result.config?.configId === record.configId) rememberDisplay(record.workspace, result.config);
+              if (generation !== pageGeneration || selectedDisplay() !== pending || pageSession.state.loaded?.path === record.workspace) return;
+              if (pageSession.selectedRunId !== null && pageSession.selectedRunId !== record.runId) return;
+              if (!result?.ok || result.config !== null && result.config?.configId !== record.configId) return;
+              rememberDisplay(record.workspace, result.config);
+              correctSelection();
+              bump();
             }).catch(() => {
             });
+          } else {
+            rememberDisplay(record.workspace, pageSession.state.configs.find((item) => item.configId === record.configId));
           }
           bump();
         };
         const viewEndNotice = (runId) => {
           const record = pageSession.state.runs.find((run) => run.runId === runId) ?? null;
           pageSession.endNotices = dropEndNotice(pageSession.endNotices, runId);
-          if (record !== null) {
-            pageSession.selectedWorkspacePath = record.workspace;
-            pageSession.selectedConfigId = typeof record.configId === "string" ? record.configId : null;
-            pageSession.selectedRunId = record.runId;
-            pageSession.openLogRunId = record.runId;
-            pageSession.rejected = null;
-          }
+          if (record !== null) selectRecord(record);
           bump();
         };
         const copyText = (text3, done) => {
@@ -11922,7 +11958,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
         const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
         const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath;
         const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path;
-        const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? selectedDisplay() : null;
+        const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? foreignLog ? selectedDisplay() : displayConfigs.find((config) => config.configId === pageSession.selectedConfigId) ?? selectedDisplay() : null;
         const openLogConfig = openLogRun === null || foreignLog ? null : displayConfigs.find((config) => config.configId === openLogRun.configId) ?? null;
         const openLogLabel = openLogRun === null ? idleLogConfig?.label ?? null : openLogConfig?.label ?? (openLogRun.configLabel ?? openLogRun.configId ?? null);
         const columns = width >= LIST_MIN_WIDTH + LOG_MIN_WIDTH + SPLITTER_HEIGHT + 2;

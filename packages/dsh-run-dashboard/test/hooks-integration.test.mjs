@@ -19,10 +19,8 @@ import { createSettingsStore } from '../src/lib/settings.mjs'
 import { createDeepSearch } from '../src/lib/deep-search.mjs'
 import { isConfirmedTerminal } from '../src/lib/state.mjs'
 
-// 等进程退出的上限:到点就把最后见到的状态带回去断言,不无限等
-const WAIT_EXIT_MS = 6000
-// 轮询间隔
-const POLL_MS = 50
+// 与同组进程集成测试一致，仅用于防止终态缺失时挂起。
+const WAIT_EXIT_MS = 15_000
 
 const safeRm = async (dir) => {
   try {
@@ -76,16 +74,26 @@ const withService = async (fn) => {
 const saveConfig = (service, workspace, configuration) =>
   service.runAction('config.save', { configuration }, { workspace })
 
-// 等到任一已确认终态;超时把最后见到的状态交还给断言
-const waitTerminal = async (service, runId, timeoutMs = WAIT_EXIT_MS) => {
-  const deadline = Date.now() + timeoutMs
-  let last = null
-  while (Date.now() < deadline) {
-    last = service.recordOf(runId)?.state ?? null
-    if (isConfirmedTerminal(last) === true) return last
-    await delay(POLL_MS)
+// 准备失败也会发布记录变更，但不发主进程的 terminal 事件。
+const waitTerminal = async (service, runId) => {
+  const stateOf = () => service.recordOf(runId)?.state
+  const initial = stateOf()
+  if (isConfirmedTerminal(initial)) return initial
+  const { promise, resolve, reject } = Promise.withResolvers()
+  const check = (changedId) => {
+    if (changedId !== runId) return
+    const state = stateOf()
+    if (isConfirmedTerminal(state)) resolve(state)
   }
-  return last
+  const timer = setTimeout(() => reject(new Error(`等待 ${runId} 终态超时，当前状态：${stateOf()}`)), WAIT_EXIT_MS)
+  try {
+    service.events.on('record-changed', check)
+    check(runId)
+    return await promise
+  } finally {
+    clearTimeout(timer)
+    service.events.off('record-changed', check)
+  }
 }
 
 // 本次运行落盘的完整日志文本

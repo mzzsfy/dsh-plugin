@@ -467,8 +467,13 @@ export function createWorkspaceStore({
     if (named.length === 0) {
       // 旧 taskLabel 名下没有任务:先按 r24 L163 第 2 行认领改名(唯一未指名的同内容任务),
       // 找不到这样的任务才按第 4 行重建缺失任务;两者都不是损坏
-      const claimed = new Set((configs ?? []).map((config) => taskLabelOf(config)).filter((value) => value !== ''))
-      const byDigest = tasks.filter((task) => allowed.includes(semanticKeyOfTask(task)) && claimed.has(String(task?.label ?? '').trim()) === false)
+      const claimed = new Set((configs ?? []).flatMap(config => [taskLabelOf(config), config.label]))
+      const byDigest = tasks.filter(task => {
+        const label = typeof task?.label === 'string' ? task.label.trim() : ''
+        if (!label || claimed.has(label)) return false
+        claimed.add(label)
+        return task.type === DSH_TYPE && allowed.includes(semanticKeyOfTask(task))
+      })
       if (byDigest.length === 1) return { ok: true, adoptTaskLabel: String(byDigest[0].label).trim() }
       return { ok: true, rebuild: true }
     }
@@ -573,17 +578,13 @@ export function createWorkspaceStore({
         const oldOwnershipOk = oldNamed.length === 0
           || legacyOwnershipOk({ before, allowed: [semanticKeyOfConfig(before), semanticKeyOfConfig(config)], tasks: oldNamed, configs: checkedLedger.configs })
         if (oldOwnershipOk === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: { configId: config.configId, where: 'legacy' } }
-        // 改后的归属:名字能在任务文件里唯一落到、内容与本人相符才放行(r24 L163 第 4 行)
+        // 对账认领的新名只检查首条；后续同名任务属于用户，不参与归属判定。
         const wantedAfter = taskLabelOf(config)
-        const nextNamed = loaded.tasks.tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === wantedAfter)
-        // 保留任务被改名时旧任务块已被投影改掉了,此时这份「旧任务文件」里看不到它;
-        // 只要改后名字在旧文件里不再是别人的任务(add 非他人所有)就放行,内容一致性由调用方在任务候选文本里保证
+        const nextNamed = loaded.tasks.tasks.find(task => task?.label === wantedAfter)
         const claimedRename = !oldNamed.length && loaded.notes?.some(note => note.type === 'renamed' && note.configId === config.configId && note.to === wantedAfter)
-        const nextOk = nextNamed.length === 0
-          || (nextNamed.length === 1
-            && (semanticKeyOfTask(nextNamed[0]) === semanticKeyOfConfig(before)
-              ? claimedRename
-              : semanticKeyOfTask(nextNamed[0]) === semanticKeyOfConfig(config)))
+        const nextOk = !nextNamed || (semanticKeyOfTask(nextNamed) === semanticKeyOfConfig(before)
+          ? claimedRename
+          : semanticKeyOfTask(nextNamed) === semanticKeyOfConfig(config))
         if (nextOk === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: { configId: config.configId, where: 'legacy' } }
         continue
       }

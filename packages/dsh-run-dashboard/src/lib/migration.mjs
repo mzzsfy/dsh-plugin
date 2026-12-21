@@ -42,6 +42,7 @@ import {
 } from './ledger.mjs'
 import { TARGET_TYPES, normalizeTarget, targetIdOf } from './settings.mjs'
 import { defaultOrderFor } from './order.mjs'
+import { labelCollision } from './reconcile.mjs'
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const trimmed = (value) => (typeof value === 'string' ? value.trim() : '')
@@ -812,24 +813,31 @@ export function planMigration(input) {
     return { ...base, action: 'none', patch: patched.patch }
   }
 
-  if (legacy.exists === false) {
-    if (ledgerEmpty) return { action: 'none', legacy: { exists: false, migrated: false } }
-    const seed = { sourceFingerprint: null, completedAt: now(), globalIds: [] }
-    return { action: 'migration-record', seed, legacy: { exists: false, migrated: false } }
-  }
+  const pending = { exists: legacy.exists, migrated: false }
+  if (legacy.exists === false && ledgerEmpty) return { action: 'none', legacy: pending }
 
   // 账本可信之后先看 tasks.json(L219 第 4 步)再做迁移判定(第 5 步):
   // 文件级损坏与迁移失败同时成立时报文件级损坏(L223)
   if (tasks.missing === false && tasks.syntaxError !== null) {
-    return { action: 'failed', reason: tasks.syntaxError, detail: tasks.syntaxError, legacy: { exists: true, migrated: false } }
+    return { action: 'failed', reason: tasks.syntaxError, detail: tasks.syntaxError, legacy: pending }
   }
   const posts = tasks.missing ? null : parseTasksText(tasks.text ?? '')
   if (posts !== null && posts.ok === false) {
-    return { action: 'failed', reason: 'syntax-error', detail: posts.message, legacy: { exists: true, migrated: false } }
+    return { action: 'failed', reason: 'syntax-error', detail: posts.message, legacy: pending }
   }
   const postTasks = posts === null ? [] : Array.isArray(posts.value?.tasks) ? posts.value.tasks : null
   if (posts !== null && postTasks === null) {
-    return { action: 'failed', reason: 'shape-invalid', detail: 'tasks.json 的 tasks 必须是数组', legacy: { exists: true, migrated: false } }
+    return { action: 'failed', reason: 'shape-invalid', detail: 'tasks.json 的 tasks 必须是数组', legacy: pending }
+  }
+
+  // 补迁移记录也是写盘，不能等写完后再由工作区对账发现首条同名任务不属于原配置。
+  const label = ledgerEmpty ? null : labelCollision(ledger.configs, postTasks)
+  if (label !== null) {
+    return { action: 'failed', reason: 'migration-collision', detail: label, legacy: pending }
+  }
+  if (legacy.exists === false) {
+    const seed = { sourceFingerprint: null, completedAt: now(), globalIds: [] }
+    return { action: 'migration-record', seed, legacy: pending }
   }
 
   const document = readLegacyDocument(legacy.text)

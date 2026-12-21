@@ -64,6 +64,8 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
   let corruptedDetail = null
   let droppedCount = 0
   let persistChain = Promise.resolve()
+  // 已排入写链的落盘任务:调用方先时给出返回、后续再等真实落盘时用
+  const persistPending = new Set()
   const writes = new AbortController()
   // 本进程删掉的 runId:合并时不许从磁盘复活
   const tombstones = new Set()
@@ -214,8 +216,25 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     // 拉起之前的事务用 persist 的返回决定事务成败,拉起之后的每一次状态变化也调它,
     // 失败一次成功一次就追上
     async persist(firstClearId) {
-      lastPersist = await persistOnce(firstClearId)
-      return lastPersist
+      const run = persistOnce(firstClearId).then((result) => {
+        lastPersist = result
+        return result
+      })
+      persistPending.add(run)
+      try {
+        return await run
+      } finally {
+        persistPending.delete(run)
+      }
+    },
+
+    // 等已入队的落盘写完成,不另排队:不产生新写,也不掩盖漏写
+    async drainPersist() {
+      let pending = [...persistPending]
+      while (pending.length > 0) {
+        await Promise.all(pending)
+        pending = [...persistPending]
+      }
     },
 
     // 下一次状态变化时的补试:盘上还落后就再写一次,追上就停

@@ -6,6 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -115,18 +116,118 @@ const workspaceOf = (dir) => ({
   groups: [],
 })
 
-// 带 build 步骤的工作区:重启/B 的准备段要停在准备态(build 未跑完)才能被采样到
+const LIFE_OBSERVE_MS = 30 * 1000
+const CONTROLLED_LIFE_MARKERS = Object.freeze({
+  'c-a-build': 'ACC-LIFE-20-A-BUILD',
+  'c-a-main': 'ACC-LIFE-20-A-MAIN',
+  'c-b-build': 'ACC-LIFE-20-B-BUILD',
+  'c-b-main': 'ACC-LIFE-20-B-MAIN',
+})
+
+const controlledKeepAliveScript = (marker) =>
+  `process.stdout.write(${JSON.stringify(`${marker}\\n`)});setInterval(()=>{},1000)`
+
+// 带 build 步骤的工作区:准备命令由测试边界显式放行,避免依赖真实进程调度。
 const shapeWithPrepare = (dir) => {
   const shape = workspaceOf(dir)
-  shape.configs[0] = {
-    ...shape.configs[0],
-    build: { command: process.execPath, args: ['-e', 'setTimeout(()=>{}, 800)'], timeoutMs: 5000 },
-  }
-  shape.configs[1] = {
-    ...shape.configs[1],
-    build: { command: process.execPath, args: ['-e', 'setTimeout(()=>{}, 800)'], timeoutMs: 5000 },
+  for (const [configId, buildMarker, mainMarker] of [
+    ['c-a', CONTROLLED_LIFE_MARKERS['c-a-build'], CONTROLLED_LIFE_MARKERS['c-a-main']],
+    ['c-b', CONTROLLED_LIFE_MARKERS['c-b-build'], CONTROLLED_LIFE_MARKERS['c-b-main']],
+  ]) {
+    const config = shape.configs.find((item) => item.configId === configId)
+    config.args = ['-e', controlledKeepAliveScript(mainMarker)]
+    config.build = {
+      command: process.execPath,
+      args: ['-e', controlledKeepAliveScript(buildMarker)],
+      timeoutMs: LIFE_OBSERVE_MS,
+    }
   }
   return shape
+}
+
+// 只替换宿主 SubprocessHandle 边界,退出与管理范围清空都由用例显式放行。
+const makeControlledLifeChild = (key) => {
+  const exit = Promise.withResolvers()
+  const cleared = Promise.withResolvers()
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    exit.resolve({ exitCode: 0, signal: null })
+    cleared.resolve(true)
+  }
+  return {
+    key,
+    child: {
+      stdin: undefined,
+      stdout: undefined,
+      stderr: undefined,
+      done: exit.promise,
+      terminate() {},
+      waitForExit: () => cleared.promise,
+    },
+    release,
+  }
+}
+
+// 受控句柄没有真实管道，等待事件时用有界定时器保持事件循环。
+const boundedLife = async (promise, label) => {
+  const timeout = Promise.withResolvers()
+  const timer = setTimeout(() => timeout.reject(new Error(`等待${label}超时`)), LIFE_OBSERVE_MS)
+  try {
+    return await Promise.race([promise, timeout.promise])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const startControlledLifeService = ({ dir, workspaceShape }) => {
+  const spawned = []
+  const waiters = new Set()
+  const spawnProcess = ({ argv }) => {
+    const line = argv[0] === 'cmd' ? readFileSync(argv.at(-1), 'utf8') : argv.join(' ')
+    const entry = Object.entries(CONTROLLED_LIFE_MARKERS).find(([, marker]) => line.includes(marker))
+    assert.ok(entry, `未识别的受控命令:${line}`)
+    const child = makeControlledLifeChild(entry[0])
+    spawned.push(child)
+    for (const check of waiters) check()
+    return child.child
+  }
+  const service = startService({ dir, workspaceShape, spawnProcess })
+  const waitForSpawn = async (key, occurrence = 1) => {
+    const outcome = Promise.withResolvers()
+    const check = () => {
+      const child = spawned.filter((item) => item.key === key)[occurrence - 1]
+      if (child) outcome.resolve(child)
+    }
+    waiters.add(check)
+    try {
+      check()
+      return await boundedLife(outcome.promise, `${key} 第 ${occurrence} 次拉起`)
+    } finally {
+      waiters.delete(check)
+    }
+  }
+  return { service, spawned, waitForSpawn }
+}
+
+const waitForRecord = async (service, runId, predicate) => {
+  const outcome = Promise.withResolvers()
+  const check = (changedRunId) => {
+    if (changedRunId !== runId) return
+    const record = service.recordOf(runId)
+    if (predicate(record)) outcome.resolve(record)
+    else if (!record || TERMINAL_STATES.includes(record.state)) outcome.reject(new Error(`记录提前结束: ${JSON.stringify(record)}`))
+  }
+  service.events.on('record-changed', check)
+  service.events.on('record-removed', check)
+  try {
+    check(runId)
+    return await boundedLife(outcome.promise, `${runId} 状态变化`)
+  } finally {
+    service.events.off('record-changed', check)
+    service.events.off('record-removed', check)
+  }
 }
 
 // 停止阶梯里销毁承载的命令(docker/wslc/ssh 的 rm)换成一个 3 秒自退的 node 进程:
@@ -144,10 +245,10 @@ const simulateAbsenceOfNamedCarrier = async (_, args) => {
   throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such object: ${reportedAbsentName ?? requested}` })
 }
 
-const startService = ({ dir, workspaceShape, transform } = {}) =>
+const startService = ({ dir, workspaceShape, transform, spawnProcess } = {}) =>
   createService({
     dataDir: dir,
-    spawnProcess: (spec) => createFakeSubprocess({ transform }).spawn(spec),
+    spawnProcess: spawnProcess ?? ((spec) => createFakeSubprocess({ transform }).spawn(spec)),
     loadWorkspace: async () => workspaceShape,
     timings: () => FAST.local,
     inspectCarrier: simulateAbsenceOfNamedCarrier,
@@ -808,85 +909,93 @@ test('ACC-LIFE-19 停止段落 live 的同一时刻 restartTransaction 变为 nu
 
 // ---- ACC-LIFE-20 准备段全程 restarting/preparing(L338) ----
 
-test('ACC-LIFE-20 准备段全程 state=restarting 且 restartTransaction=preparing,按钮文案为「取消重启」', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-life-20-'))
-  const shape = shapeWithPrepare(dir)
-  const service = startService({ dir, workspaceShape: shape })
-  try {
-    await service.init()
-    const started = await service.start({ configId: 'c-a', workspace: 'w' })
-    assert.equal(started.ok, true)
-    await waitForRunning(service, started.runId)
-    // 采样点 1:受理返回的停止段
-    // 先让另一条慢 build 占住名额,重启的准备段才会在 FIFO 里排队(queued 为真)
-    const holder = service.start({ configId: 'c-b', workspace: 'w' })
-    await delay(30)
-    const restarted = await service.restart(started.runId, { workspace: 'w' })
-    assert.equal(restarted.ok, true)
-    assert.deepEqual([restarted.state, restarted.restartTransaction], ['stopping', 'stopping'])
-    // 采样点 2:旧实例退出后、build/beforeRun 执行期间的准备段——全程 restarting+preparing
-    let sawPreparing = false
-    let sawRestartingBuilding = false
-    for (let i = 0; i < 200; i += 1) {
-      const record = service.recordOf(started.runId)
-      if (record?.state === 'restarting' && record.restartTransaction === 'preparing') {
-        sawPreparing = true
-        sawRestartingBuilding = sawRestartingBuilding || record.queued === true
-        assert.equal(buttonTableOf({ state: 'restarting' }).find((cell) => cell.id === 'stop').text, '取消重启')
-      }
-      if (record?.state === 'running') break
-      await delay(10)
-    }
-    await holder
-    assert.equal(sawPreparing, true, '准备段必须被采样到(state=restarting 且 restartTransaction=preparing)')
-    assert.equal(sawRestartingBuilding, true, '准备段排队期间 queued 为真且状态仍是 restarting')
-    const finalRecord = await waitFor(service, started.runId, ['running', ...TERMINAL_STATES])
-    assert.equal(finalRecord.state, 'running', `准备段完成后重新跑起来,实测 ${finalRecord.state}`)
-  } finally {
-    await service.shutdown()
-    await delay(50)
-    await safeRm(dir)
+const assertPreparing = (record, queued) => {
+  assert.deepEqual([record.state, record.restartTransaction], ['restarting', 'preparing'])
+  assert.equal(record.queued, queued)
+  assert.equal(record.queuePosition, queued ? 1 : null)
+  const stop = buttonTableOf(record).find((cell) => cell.id === 'stop')
+  assert.equal(stop.enabled, true)
+  assert.equal(stop.text, '取消重启')
+}
+
+const withQueuedRestart = async (fn) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-life-restart-'))
+  const { service, spawned, waitForSpawn } = startControlledLifeService({ dir, workspaceShape: shapeWithPrepare(dir) })
+  const starts = []
+  const start = (configId) => {
+    const pending = service.start({ configId, workspace: 'w' })
+    starts.push(pending)
+    return pending
   }
+  try {
+    await boundedLife(service.init(), '服务初始化')
+    // start 会等队列推进结束，先放行构建，再等请求返回。
+    const first = start('c-a')
+    const firstBuild = await waitForSpawn('c-a-build')
+    firstBuild.release()
+    const oldMain = await waitForSpawn('c-a-main')
+    const started = await boundedLife(first, 'A 首次启动')
+    assert.equal(started.ok, true, JSON.stringify(started))
+    const { runId } = started
+    const running = await waitForRecord(service, runId, (record) => record?.state === 'running')
+
+    const holder = start('c-b')
+    const bBuild = await waitForSpawn('c-b-build')
+    const restarted = await boundedLife(service.restart(runId, { workspace: 'w' }), '受理 A 重启')
+    assert.equal(restarted.ok, true, JSON.stringify(restarted))
+    assert.deepEqual([restarted.state, restarted.restartTransaction], ['stopping', 'stopping'])
+    oldMain.release()
+    const queued = await waitForRecord(service, runId, (record) => record?.restartTransaction === 'preparing' && record.queued)
+    assertPreparing(queued, true)
+    assert.equal(queued.cleared, true, '准备段排队保留上一轮日志')
+    assert.equal(queued.runSeq, running.runSeq)
+    await fn({ service, runId, bBuild, waitForSpawn, start })
+    const held = await boundedLife(holder, 'B 启动完成')
+    assert.equal(held.ok, true, JSON.stringify(held))
+  } finally {
+    for (const child of spawned) child.release()
+    try {
+      await boundedLife(Promise.all([service.shutdown(), Promise.allSettled(starts)]), '服务关闭和启动请求收尾')
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+    }
+  }
+}
+
+test('ACC-LIFE-20 准备段全程 state=restarting 且 restartTransaction=preparing,按钮文案为「取消重启」', async () => {
+  await withQueuedRestart(async ({ service, runId, bBuild, waitForSpawn }) => {
+    bBuild.release()
+    const nextBuild = await waitForSpawn('c-a-build', 2)
+    assertPreparing(service.recordOf(runId), false)
+    nextBuild.release()
+    await waitForSpawn('c-a-main', 2)
+    const running = await waitForRecord(service, runId, (record) => record?.state === 'running')
+    assert.equal(running.restartTransaction, null)
+  })
 })
 
 // ---- ACC-LIFE-21 准备段取消后记录删除,再点运行是新 runId(L338) ----
 
 test('ACC-LIFE-21 准备段取消后记录删除且重启意图随记录作废,再点运行是新 runId', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-life-21-'))
-  await withService(async ({ service }) => {
-    const started = await service.start({ configId: 'c-a', workspace: 'w' })
-    await waitForRunning(service, started.runId)
-    // 让另一条慢 build 占住名额,重启的准备段在排进 FIFO 后等名额
-    const holder = service.start({ configId: 'c-b', workspace: 'w' })
-    await delay(30)
-    const restarted = await service.restart(started.runId, { workspace: 'w' })
-    assert.equal(restarted.ok, true)
-    // 直接把记录固定到「准备段排队中」:旧实例已在停止段退出,等它真正进入准备段
-    let inPreparing = false
-    for (let i = 0; i < 200; i += 1) {
-      const record = service.recordOf(started.runId)
-      if (record?.state === 'restarting' && record.restartTransaction === 'preparing') {
-        inPreparing = true
-        break
-      }
-      if (TERMINAL_STATES.includes(record?.state)) break
-      await delay(10)
-    }
-    assert.equal(inPreparing, true, '前置:记录进入准备段')
-    assert.equal(service.recordOf(started.runId).queued, true, '准备段在 FIFO 里排队')
-    const stopped = await service.stop({ runId: started.runId })
+  await withQueuedRestart(async ({ service, runId, bBuild, waitForSpawn, start }) => {
+    const stopped = await boundedLife(service.stop({ runId }), '取消 A 重启')
     assert.equal(stopped.ok, true)
     assert.equal(stopped.outcome, 'cancelled', `实测 ${stopped.outcome}`)
     assert.equal(stopped.reason, 'restart-cancelled', `实测 ${JSON.stringify(stopped.reason)}`)
-    assert.equal(service.recordOf(started.runId), null, '记录被删除,重启意图随记录作废')
-    // 旧 runId 的任何调用返回 run/not-found(L322)
-    assert.equal((await service.stop({ runId: started.runId })).code, 'run/not-found')
-    // 再点运行是新 runId
-    const next = await service.start({ configId: 'c-a', workspace: 'w' })
-    assert.equal(next.ok, true)
-    assert.notEqual(next.runId, started.runId, '再点运行是新 runId')
-    await waitForRunning(service, next.runId)
-  }, { dir, workspaceShape: shapeWithPrepare(dir) })
+    assert.equal(service.recordOf(runId), null, '记录被删除,重启意图随记录作废')
+    assert.equal((await boundedLife(service.stop({ runId }), '查询旧记录')).code, 'run/not-found')
+
+    const starting = start('c-a')
+    bBuild.release()
+    const nextBuild = await waitForSpawn('c-a-build', 2)
+    nextBuild.release()
+    await waitForSpawn('c-a-main', 2)
+    const next = await boundedLife(starting, 'A 重新运行')
+    assert.equal(next.ok, true, JSON.stringify(next))
+    assert.notEqual(next.runId, runId, '再点运行是新 runId')
+    await waitForRecord(service, next.runId, (record) => record?.state === 'running')
+    assert.equal(service.recordOf(runId), null, '放行 B 后旧重启未复活')
+  })
 })
 
 // ---- ACC-LIFE-07 排队 FIFO(queue.mjs,第 5 节 L345) ----

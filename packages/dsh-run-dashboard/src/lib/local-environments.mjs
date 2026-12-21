@@ -1,6 +1,22 @@
 import { supportsWslHost } from './targets.mjs'
 
 const probeOptions = { timeout: 5 * 1000, shell: false, windowsHide: true }
+const DOCKER_ENDPOINTS = Object.freeze({
+  win32: 'npipe:////./pipe/docker_engine',
+  default: 'unix:///var/run/docker.sock',
+})
+function localDockerEndpoint(platform) {
+  return DOCKER_ENDPOINTS[platform] ?? DOCKER_ENDPOINTS.default
+}
+
+function localDockerEnvironment(environment = process.env) {
+  const clean = {}
+  for (const [key, value] of Object.entries(environment ?? {})) {
+    if (key.toUpperCase().startsWith('DOCKER_')) continue
+    clean[key] = value
+  }
+  return clean
+}
 
 async function probeWsl(run, platform) {
   if (!supportsWslHost(platform)) {
@@ -15,9 +31,13 @@ async function probeWsl(run, platform) {
   }
 }
 
-async function probeDocker(run) {
+async function probeDocker(run, platform, environment) {
   try {
-    const { stdout } = await run('docker', ['version', '--format', '{{.Server.Version}}'], { ...probeOptions, encoding: 'utf8' })
+    const { stdout } = await run('docker', ['--host', localDockerEndpoint(platform), 'version', '--format', '{{.Server.Version}}'], {
+      ...probeOptions,
+      encoding: 'utf8',
+      env: localDockerEnvironment(environment),
+    })
     const version = stdout.trim()
     if (!version) return { available: false, reason: 'Docker 未返回服务端版本', version: null }
     return { available: true, reason: null, version }
@@ -27,7 +47,7 @@ async function probeDocker(run) {
   }
 }
 
-export async function localEnvironments({ run, platform = process.platform }) {
-  const [wsl, docker] = await Promise.all([probeWsl(run, platform), probeDocker(run)])
+export async function localEnvironments({ run, platform = process.platform, environment = process.env }) {
+  const [wsl, docker] = await Promise.all([probeWsl(run, platform), probeDocker(run, platform, environment)])
   return { wsl, docker }
 }

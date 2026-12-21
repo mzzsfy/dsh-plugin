@@ -1557,8 +1557,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
     // 连续失败只由帧触发的恢复累加;连接事件触发的那一次不受上限约束,也不计入
     function recoveryAfterFailure(state, triggeredBy = 'frame') {
       const failures = state?.failures ?? 0
-      if (triggeredBy === 'connection') return { ...state, progress: RECOVER.idle, failures }
-      return { ...state, progress: RECOVER.idle, failures: failures + 1 }
+      return { ...recoveryState(), failures: triggeredBy === 'connection' ? failures : failures + 1 }
     }
 
     // 暂存与放出:恢复期间属于当前记录、当前代次的输出帧直接暂存
@@ -2111,8 +2110,8 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         setHoles([])
       }, [])
       // 断线恢复进度:补读中时屏上不压加载标记,它自己表达
-      const [recovery, setRecovery] = useState(() => recoveryState())
-      const recoveryRef = useRef(recovery)
+      const recoveryRef = useRef(null)
+      recoveryRef.current ??= recoveryState()
       // 缺口分隔条:区间首尾的由这两格表达,按行号定位的由空洞登记派生出
       const [headGap, setHeadGap] = useState(false)
       const [catchupGap, setCatchupGap] = useState(null)
@@ -2144,11 +2143,6 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const onGenerationRef = useRef(onGeneration)
       onGenerationRef.current = onGeneration
 
-      const setProgress = useCallback((next) => {
-        recoveryRef.current = next
-        setRecovery(next)
-      }, [])
-
       // 区间被整体替换或清空时,挂在旧位置上的缺口分隔条与空洞登记一起作废
       const clearGaps = useCallback(() => {
         setHeadGap(false)
@@ -2159,10 +2153,19 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       // 进度不是「空闲」时就暂存,不立刻追加;放出由恢复流程负责
       const stageOrDeliver = useCallback(
         (frame) => {
-          setProgress(stageFrame(recoveryRef.current, frame, { runId, runSeq: seqRef.current }))
+          recoveryRef.current = stageFrame(recoveryRef.current, frame, { runId, runSeq: seqRef.current })
         },
-        [runId, setProgress],
+        [runId],
       )
+      // 全局流再次断开时，当前补读请求仍可迟到，但它不再拥有本轮恢复的提交权。
+      // 暂存帧与锚点保留，选中流重建后从新的重拉开始。
+      useEffect(() => {
+        const cancel = () => { flowRef.current = null }
+        pageSession.cancelSelectedRecovery = cancel
+        return () => {
+          if (pageSession.cancelSelectedRecovery === cancel) pageSession.cancelSelectedRecovery = null
+        }
+      }, [])
 
       // 把一帧输出放进已加载区间:帧前先查空洞登记,再按起点与游标的三分支处理
       const takeOutput = useCallback((frame) => {
@@ -2222,7 +2225,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         setAtStart(false)
         resetHoles()
         clearGaps()
-        setProgress(recoveryState())
+        recoveryRef.current = recoveryState()
         const rows = rowsOfPage(result)
         linesRef.current = rows
         setLines(rows)
@@ -2247,7 +2250,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           if (typeof frame.startByte === 'number' && frame.startByte < cursor.current) continue
           takeOutput(frame)
         }
-      }, [runId, noRecord, clearGaps, setProgress, takeOutput])
+      }, [runId, noRecord, clearGaps, takeOutput])
 
       // 向上加载一页:只有在途没有别的向上加载、且没到开头时才发
       const loadEarlier = useCallback(async () => {
@@ -2313,21 +2316,25 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         async (token, triggeredBy, fromConnection) => {
           const current = () => aliveRef.current && flowRef.current === token
           if (!current()) return
-          const failed = (code, state = recoveryRef.current) => {
+          const flushStaged = () => {
+            const released = releaseStaged(recoveryRef.current, { runId, runSeq: seqRef.current, cursor: cursor.current })
+            for (const frame of released.frames) takeOutput(frame)
+          }
+          const failed = (code) => {
             if (!current()) return
+            if (code === 'log/unreadable' && recoveryRef.current.progress === RECOVER.retry) flushStaged()
             setError(code ?? 'log/unreadable')
-            setProgress(recoveryAfterFailure(state, triggeredBy))
+            recoveryRef.current = recoveryAfterFailure(recoveryRef.current, triggeredBy)
           }
           try {
             // 第 1 步:锚点取已加载区间最后一行,进度置「重拉中」
-            const opened = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
-            setProgress(opened)
-            const anchor = opened.anchor
+            recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
+            const { anchor } = recoveryRef.current
             let page
             try {
               page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
             } catch (caught) {
-              failed(String(caught?.message ?? caught), opened)
+              failed(String(caught?.message ?? caught))
               return
             }
             if (!current() || seqOrderOf(page.runSeq, seqRef.current) === 'stale') return
@@ -2335,23 +2342,29 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
               readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0)
               readFloorSeq.current = page.runSeq
             }
-            const outcome = retryOutcomeOf({ page, anchor, progress: opened.progress })
+            const outcome = retryOutcomeOf({ page, anchor })
             // 记录在断线期间被清理或删除:进度置空闲,不发补读,留下的那一帧让选择消失表处理
             if (outcome.step === 'gone') {
               goneRef.current = true
-              setProgress({ ...opened, progress: RECOVER.idle, staged: [] })
+              recoveryRef.current = recoveryState()
               return
             }
             if (outcome.step === 'failed') {
-              failed(outcome.code, opened)
+              failed(outcome.code)
               return
             }
             // 第 3 步(含外部截短的例外):代次变了按代次切换,文件被重写就整个换掉
             if (outcome.step === 'switched' || outcome.step === 'truncated') {
-              setProgress({ ...opened, progress: RECOVER.idle, staged: [] })
+              recoveryRef.current = recoveryState()
               if (outcome.step === 'switched') {
+                // 换流前清空旧代区间与暂存帧:旧代输出不能挂在新代日志上等的这段时间里
                 seqRef.current = outcome.runSeq
                 setRunSeq(outcome.runSeq)
+                linesRef.current = []
+                setLines([])
+                cursor.current = 0
+                pendingFrames.current = []
+                terminalSeq.current = null
                 setClearedView(false)
                 clearedRef.current = false
                 showTransientRef.current?.('cleared', transientText.cleared(outcome.runSeq))
@@ -2361,12 +2374,9 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             }
             let rows = rowsOfPage(page)
             const end = typeof page.nextByte === 'number' ? page.nextByte : cursor.current
-            if (outcome.step === 'same-generation') {
-              // 第 4 步:中间没有未送达区间,直接放出暂存帧
-              setProgress({ ...opened, progress: RECOVER.idle })
-            } else {
+            if (outcome.step === 'catchup') {
               // 第 5 步:补读锚点行之后、重拉结果第一行之前的那一段
-              setProgress({ ...opened, progress: RECOVER.catchup, untilLine: outcome.untilLine })
+              recoveryRef.current = { ...recoveryRef.current, progress: RECOVER.catchup, untilLine: outcome.untilLine }
               const inserted = []
               let from = anchor.endByte
               let pages = 0
@@ -2384,7 +2394,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
                 if (caught.ok === false) {
                   if (RECOVER_GONE.includes(caught.code)) {
                     goneRef.current = true
-                    setProgress(recoveryState())
+                    recoveryRef.current = recoveryState()
                     return
                   }
                   failed(caught.code)
@@ -2427,7 +2437,6 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
                 if (advanced <= from) break
                 from = advanced
               }
-              setProgress({ ...recoveryRef.current, progress: RECOVER.idle })
             }
             // 第 7 步:先显示重拉结果与补读行,再放出暂存帧,最后清失败标记。同步流程里做完
             const shown = joinByLine(linesRef.current, rows)
@@ -2435,16 +2444,14 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             setLines(shown)
             cursor.current = end
             if (stopped()) readFloor.current = Math.max(readFloor.current, end)
-            const released = releaseStaged(recoveryRef.current, { runId, runSeq: seqRef.current, cursor: end })
-            for (const frame of released.frames) takeOutput(frame)
-            setProgress({ ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures })
+            flushStaged()
+            recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures }
             setError(null)
-            // 放出后仍停在读取失败形态就不再自动恢复:连续失败已有上限
           } finally {
             if (flowRef.current === token) flowRef.current = null
           }
         },
-        [runId, catchupPage, reload, takeOutput, setProgress],
+        [runId, catchupPage, reload, takeOutput],
       )
 
       const [viewBottom, setViewBottom] = useState(true)
@@ -2655,9 +2662,9 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         const wasCleared = clearedRef.current
         const change = nextClearedView(wasCleared, wasCleared ? 'restore' : 'clear')
         // 只取消点击前在途的恢复。之后即使隐藏内容，新的断线仍应补读。
-        if (!wasCleared && flowRef.current !== null) {
+        if (!wasCleared && (flowRef.current !== null || recoveryRef.current.progress !== RECOVER.idle)) {
           flowRef.current = null
-          setProgress(recoveryState())
+          recoveryRef.current = recoveryState()
         }
         setClearedView(change.clearedView)
         clearedRef.current = change.clearedView
@@ -2673,7 +2680,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         const box = boxRef.current
         if (box !== null) box.scrollTop = box.scrollHeight
         setViewBottom(true)
-      }, [setProgress])
+      }, [])
 
       // 帧通道:面板自己订阅 SSE,帧交给下面的分发入口。
       // 第一层先比代次;恢复帧只登记空洞;输出帧在进度空闲时按游标三分支追加,否则暂存。
@@ -2682,7 +2689,14 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           if (frame?.runId !== runId) return
           if (goneRef.current) return
           const kind = frameSourceOf(frame)
-          if (kind === null || seqOrderOf(frame.runSeq, seqRef.current) === 'stale') return
+          if (kind === null) return
+          if (seqRef.current === null) return
+          const order = seqOrderOf(frame.runSeq, seqRef.current)
+          if (order === 'stale') return
+          if (order !== 'same') {
+            onGenerationRef.current(frame.runSeq, kind, frame)
+            return
+          }
           // 终结帧结束的是这一代的输出帧流
           if (kind === 'end') {
             if (['cleared', 'cancelled', 'interrupted'].includes(frame.reason) && !frame.instanceId) {
@@ -2697,15 +2711,6 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
               return
             }
             showTransient('ended', transientText.ended())
-            return
-          }
-          // 代次为空期间到达的帧都不处理:订阅在重放完成之后才建立,打开日志的响应说了算
-      if (seqRef.current === null) {
-        return
-          }
-          const order = seqOrderOf(frame.runSeq, seqRef.current)
-          if (order !== 'same') {
-            onGenerationRef.current(frame.runSeq, kind, frame)
             return
           }
           // 恢复帧:登记空洞;输出帧到达时按登记的右端点整帧追加,不触发断线恢复
@@ -2755,7 +2760,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           }
           takeOutput(frame)
         },
-        [runId, clearGaps, reload, setProgress, stageOrDeliver, takeOutput, showTransient],
+        [runId, stageOrDeliver, takeOutput, showTransient, stopFollow],
       )
       const handleFrameRef = useRef(handleFrame)
       handleFrameRef.current = handleFrame
@@ -2805,7 +2810,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             close()
             // 连接断开那一刻记下锚点、进度置「重拉中」,等重连成功后重拉
             if (recoveryRef.current.progress === RECOVER.idle) {
-              setProgress(recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current))
+              recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
             }
             // 全局对账还没完成就断开:什么都不做,等闸门放开后由 effect 重建唯一的连接
             if (pageSession.replayPending === true) setDropped((value) => value + 1)
@@ -2816,7 +2821,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           close()
           if (pageSession.dropSelected === drop) pageSession.dropSelected = null
         }
-      }, [runId, noRecord, seqForStream, setProgress, gate, dropped])
+      }, [runId, noRecord, seqForStream, gate, dropped])
 
       // 打开日志:进入面板、切换记录、代次切换都走这一条,它也是矩阵事件
       useEffect(() => {
@@ -2835,7 +2840,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         setError(null)
         clearGaps()
         resetHoles()
-        setProgress(recoveryState())
+        recoveryRef.current = recoveryState()
         if (noRecord !== true) {
           void reload().catch((caught) => {
             if (aliveRef.current) setError(String(caught?.message ?? caught))
@@ -2844,7 +2849,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         return () => {
           aliveRef.current = false
         }
-      }, [runId, noRecord, reload, clearGaps, setProgress])
+      }, [runId, noRecord, reload, clearGaps])
 
       // 全局对账结束(闸门换新)后恢复选中流:只按锚点补读,不清区间、不动游标。
       // 首次打开已读取一次末尾；只有真正经历过断线才需要恢复。
@@ -3152,29 +3157,21 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const readFramesRef = useRef(null)
       const reportGeneration = useCallback((runSeq, kind, frame) => {
         const id = pageSession.openLogRunId
-        const currentRecord = pageSession.state.runs.find(run => run.runId === id)
-        if (kind === 'end' && currentRecord !== undefined && currentRecord.runSeq === runSeq) {
-          pageSession.logEnded = runSeq
-          bump()
-        }
-        if (id === null || !Number.isInteger(runSeq)) return
-        const current = pageSession.state.runs.find(run => run.runId === id)
-        if (current === undefined) return
-        if (Number.isInteger(current.runSeq) && current.runSeq > runSeq) return
-        if (kind === 'end' && current.runSeq !== runSeq) return
+        if (id === null || frame.runId !== id || !Number.isInteger(runSeq)) return
         const before = pageSession.state.runs
-        const next = applyRunFrame(before.map(run => run.runId === id && (run.runSeq !== runSeq || kind !== 'end')
-          ? { ...run, accepted: true } : run), frame)
+        const current = before.find(run => run.runId === id)
+        if (!current || current.runSeq > runSeq) return
+        // 高代的输出或终结仅推进代次，日志按新代重开；只有同代终结能删除记录。
+        const switched = current.runSeq !== runSeq
+        const update = switched && kind !== 'state' ? { kind: 'state', runId: id, runSeq } : frame
+        const next = applyRunFrame(before, update)
         if (next === before) return
-        const record = next.find(run => run.runId === id)
-        if (current.runSeq !== runSeq) {
-          pageSession.selectedRunId = id
-          pageSession.openLogRunId = id
-          pageSession.dropSelected?.()
-          if (pageSession.runsReady === true) void replayRuns(++pageSession.replayToken)
-        }
+        readFramesRef.current?.push(update)
         pageSession.state = { ...pageSession.state, runs: next }
-        if (kind === 'end') correctSelection()
+        if (switched) {
+          pageSession.dropSelected?.()
+          if (pageSession.runsReady === true) pageSession.requestReplay?.()
+        } else correctSelection()
         bump()
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
@@ -3317,6 +3314,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             connected = false
             pageSession.replayPending = pageSession.runsReady === true
             pageSession.replayToken += 1
+            pageSession.cancelSelectedRecovery?.()
             pageSession.dropSelected?.()
             if (pageSession.replayPending === true) bump()
           },
@@ -3337,6 +3335,8 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
           close()
         }
       }, [])
+      const replayRef = useRef(null)
+      pageSession.requestReplay = () => { void replayRef.current?.(++pageSession.replayToken) }
       const replayRuns = useCallback(async (token) => {
         const loaded = pageSession.state.loaded
         if (loaded === null) return
@@ -3374,6 +3374,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         if (read.ok || residue.length) correctSelection()
         bump()
       }, [])
+      replayRef.current = replayRuns
       useEffect(() => {
         void reloadRef.current()
         const sessionList = pageSession.sessions?.list
@@ -3966,6 +3967,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
             pageSession.selectedWorkspacePath = before.path
             pageSession.selectedRunId = result.runId
             pageSession.selectedConfigId = typeof result.configId === 'string' ? result.configId : args.configId ?? null
+            rememberDisplay(before.path, pageSession.state.configs.find(item => item.configId === pageSession.selectedConfigId))
             pageSession.openLogRunId = result.runId
             pageSession.rejected = null
             const nextRecord = pageSession.state.runs.find((run) => run.runId === result.runId)
@@ -4193,13 +4195,21 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
         pageSession.selectedRunId = record.runId
         pageSession.openLogRunId = record.runId
         pageSession.rejected = null
-        rememberDisplay(record.workspace, null)
         if (record.workspace !== pageSession.state.loaded?.path && record.configId) {
+          // 清理先到时立即卸载旧日志，暂用记录摘要；改选再选也会产生新的摘要对象。
+          rememberDisplay(record.workspace, { configId: record.configId, label: record.configLabel })
+          const pending = selectedDisplay()
           const generation = pageGeneration
           void fetchJson(`/runs/${encodeURIComponent(record.runId)}/display`, {}, pageSession.state.loaded?.id).then(result => {
-            if (generation !== pageGeneration || pageSession.selectedRunId !== record.runId || pageSession.state.loaded?.path === record.workspace) return
-            if (result?.ok && result.config?.configId === record.configId) rememberDisplay(record.workspace, result.config)
+            if (generation !== pageGeneration || selectedDisplay() !== pending || pageSession.state.loaded?.path === record.workspace) return
+            if (pageSession.selectedRunId !== null && pageSession.selectedRunId !== record.runId) return
+            if (!result?.ok || (result.config !== null && result.config?.configId !== record.configId)) return
+            rememberDisplay(record.workspace, result.config)
+            correctSelection()
+            bump()
           }).catch(() => {})
+        } else {
+          rememberDisplay(record.workspace, pageSession.state.configs.find(item => item.configId === record.configId))
         }
         bump()
       }
@@ -4207,13 +4217,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const viewEndNotice = (runId) => {
         const record = pageSession.state.runs.find((run) => run.runId === runId) ?? null
         pageSession.endNotices = dropEndNotice(pageSession.endNotices, runId)
-        if (record !== null) {
-          pageSession.selectedWorkspacePath = record.workspace
-          pageSession.selectedConfigId = typeof record.configId === 'string' ? record.configId : null
-          pageSession.selectedRunId = record.runId
-          pageSession.openLogRunId = record.runId
-          pageSession.rejected = null
-        }
+        if (record !== null) selectRecord(record)
         bump()
       }
       const copyText = (text3, done) => {
@@ -4404,7 +4408,13 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
       const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
       const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath
       const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path
-      const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? selectedDisplay() : null
+      // 空闲配置的详情必须取当前工作区最新完整配置；selectedDisplay 只保留标题摘要，
+      // 不能用于 settings-corrupted / command-missing 等可运行性行。
+      const idleLogConfig = isIdleRunId(pageSession.openLogRunId)
+        ? (foreignLog
+          ? selectedDisplay()
+          : displayConfigs.find(config => config.configId === pageSession.selectedConfigId) ?? selectedDisplay())
+        : null
       const openLogConfig = openLogRun === null || foreignLog ? null : displayConfigs.find((config) => config.configId === openLogRun.configId) ?? null
       const openLogLabel = openLogRun === null
         ? idleLogConfig?.label ?? null

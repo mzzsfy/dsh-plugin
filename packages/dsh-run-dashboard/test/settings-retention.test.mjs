@@ -135,7 +135,8 @@ test('ACC-SETTINGS-06:调小后已加载的行不从界面消失', async (t) => 
   // 打开日志时是 16 MiB 默认容量:末尾 100 行内容已在界面上
   assert.equal(state.settings.logMemoryLimitMiB, 16)
   const opened = mountedRows(plugin.document)
-  assert.ok(opened.length >= 100, '打开日志渲染出末尾 100 行')
+  assert.equal(opened.length, 100, '打开日志渲染出末尾 100 行')
+  assert.equal(opened[0], '0301-' + LINE_BODY)
   assert.equal(opened.at(-1), '0400-' + LINE_BODY, '末行是绝对行号 400')
   // 调小到 1 MiB:设置保存成功
   await saveCapacity(view, 1)
@@ -157,7 +158,7 @@ test('ACC-SETTINGS-06:调大后已有的缺口提示不自动消失', async (t) 
   await plugin.scrollLog(0)
   assert.deepEqual(gapBars(plugin.document), [GAP_TEXT], '向上翻页碰到窗口起点后画出缺口提示')
   const rowsWithGap = mountedRows(plugin.document)
-  assert.equal(rowsWithGap.length, 200, '缺口页的行数不变')
+  assert.deepEqual(rowsWithGap, Array.from({ length: 101 }, (_, i) => `0${300 + i}-${LINE_BODY}`), '窗口起点只补入第 300 行，原有行连续且不重复')
   assert.equal(gapBars(plugin.document)[0], GAP_TEXT)
   // 调大容量到 64 MiB:设置页保存成功
   await saveCapacity(view, 64)

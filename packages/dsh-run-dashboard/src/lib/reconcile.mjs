@@ -13,19 +13,25 @@ import { semanticKeyOfConfig, semanticKeyOfTask, taskCopyOf, taskLabelOf } from 
 // 两者按同一把尺子归一(workspace.mjs 的 taskLabel 校验、对账、迁移用的是同一组语义键)
 const sameContent = (task, config) => semanticKeyOfTask(task) === semanticKeyOfConfig(config)
 
-// 先于命令采纳：同名的后续任务一律是用户任务，不能跳过首条去认领。
+// 先于命令采纳:同名任务里只有首条被拿来做归属校验。
+// 需求第 5 节对账表的三种撞名情形:账本两条配置同名 / 任务文件里同名的首条与副本对不上 /
+// 同名的首条对不上且另有同名任务对得上。两个都是用户任务的同名不算撞名。
 export function labelCollision(configs, tasks) {
   const owners = new Map()
   for (const config of configs) {
     if (owners.has(config.label)) return config.label
     owners.set(config.label, config)
   }
-  const first = new Map()
+  const byLabel = new Map()
   for (const task of tasks) {
     const label = task?.label
     if (!owners.has(label)) continue
-    if (!first.has(label)) first.set(label, task)
-    else if (!sameContent(first.get(label), owners.get(label))) return label
+    if (!byLabel.has(label)) byLabel.set(label, [])
+    byLabel.get(label).push(task)
+  }
+  for (const [label, named] of byLabel) {
+    if (named.length < 2) continue
+    if (!sameContent(named[0], owners.get(label))) return label
   }
   return null
 }
@@ -243,7 +249,8 @@ function unclaimedTasksWithoutDshOwner(byLabel, taskList, configs) {
     if (isUserTask(entry.task)) return false
     const label = entry.task?.label
     if (typeof label !== 'string' || !label.trim() || owned.has(label)) return false
-    return true
+    // 投影只会改写同名首条；后续任务即使内容相同也没有可安全写回的定位键。
+    return byLabel.get(label)?.[0] === entry
   })
 }
 

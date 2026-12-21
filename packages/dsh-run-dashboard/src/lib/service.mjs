@@ -16,6 +16,8 @@ import { rangeCleared } from './process-output.mjs'
 import { createRunStore } from './run-store.mjs'
 import { runsPathOf } from './runs-store.mjs'
 import { createSleepDetector, monotonicNow, raceMonotonic, wallNow } from './clock.mjs'
+// 墙钟取时统一别名(测试注入 Date.now 时与这里一致)
+const nowWall = wallNow
 import { setTimeout as delay } from 'node:timers/promises'
 import { isActiveOrUnconfirmed, isConfirmedTerminal, isPreparing, isUnconfirmed, promotedTerminalOf } from './state.mjs'
 import { createHash, randomUUID } from 'node:crypto'
@@ -422,6 +424,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // 用户点名停过的记录:forceStop 不经 stopGracefully,handle.stopRequested 不会被它置真,
   // 记录还停在 running 时进程被强停就等于用户点了停止。exit 事件到来的归属表要看这个标记
   const userStopRequested = new Set()
+  // 直接强停的发起点:命令结束不等于进程退出确认,这些记录的退出仍落未确认态
+  const directForceStop = new Set()
   const markUserStopRequested = (runId) => userStopRequested.add(runId)
   const clearUserStopRequested = (runId) => userStopRequested.delete(runId)
 
@@ -429,7 +433,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   const probeLifetime = new AbortController()
   const injectedTimings = timings
   const stopTimingsOf = (type) => injectedTimings === undefined ? timingsFor(type) : (injectedTimings(type)?.[type] ?? injectedTimings(type))
-  const stopBudget = runId => stopTimingsOf(instances.get(runId)?.target.type ?? 'local').forceMs
+  // 优雅停止要覆盖「优雅上界 + 强停上界」；直接强停的调用方已消耗掉强停上界，不能再从零开始计时。
+  const stopBudget = runId => {
+    const timing = stopTimingsOf(instances.get(runId)?.target.type ?? 'local')
+    return timing.gracefulMs + timing.forceMs
+  }
   const hostAbsent = error => error.code === 3 && String(error.stderr).trim() === 'dsh-rd: absent'
   async function sendRemoteStop(target, instance, force = true) {
     const command = stopCarrierArgv({ target, instance, force }).at(-1)
@@ -603,6 +611,44 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     const from = record.state
     if (from !== 'running' && from !== 'stopping') return
+    // 直接强停:停止动作造成的退出按停止路径归属,不落失败终态
+    if (directForceStop.has(runId)) {
+      const instance = handle?.instance ?? instanceOf(runId)
+      const target = handle?.target ?? null
+      let carrier = 'clean'
+      if (instance !== null && target !== null) {
+        try { carrier = await processes.carrierState({ target, instance }) } catch { carrier = 'unknown' }
+      }
+      if (generationOf(runId) !== generation) return
+      const current = store.byRunId(runId)
+      if (current === null || current.state !== 'running' && current.state !== 'stopping') return
+      if (carrier === 'dirty') {
+        const dirty = store.toCarrierDirty(runId)
+        clearUserStopRequested(runId)
+        if (dirty !== null) { changed(runId); await store.persist() }
+        return
+      }
+      if (carrier !== 'clean') {
+        await unconfirmedLiveNow(runId, false, CONNECTION_UNCONFIRMED)
+        return
+      }
+      const confirmed = {
+        interrupted: false,
+        userStopRequested: true,
+        exitCode: code,
+      }
+      const next = store.toTerminal(runId, confirmed)
+      noteTerminalFailure(runId, next, { exitCode: Number.isInteger(code) ? code : null })
+      if (next !== null) noteInterrupted(next.runId, current.interruptedFrom)
+      signalFailures.delete(runId)
+      clearUserStopRequested(runId)
+      bumpGeneration(runId)
+      releaseInstance(runId)
+      await commit(runId)
+      events.emit('terminal', next)
+      void pump()
+      return
+    }
     // 第 6 节归属的第 1 条:「当时」指停止结果被处理那一刻记录处于 stopping,
     // 或者这次退出是用户点了停止(优雅/强制信号已经发出)造成的。
     // forceStop 的返回可能比 exit 事件早,此刻记录还停在 running,但 handle.stopRequested
@@ -1823,6 +1869,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // processStop 回来时记录已经被 stopGracefully 推进到终态,拿旧快照判会把这次调用错判成 alreadyStopped
   async function stopVerdict(runId, record, { code = null } = {}) {
     const generation = generationOf(runId)
+    const seq = record?.runSeq
     if (record === null) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: 'not-found' }
     if (isConfirmedTerminal(record.state)) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: record.state }
     if (record.state === 'stop-unconfirmed-cleanup') {
@@ -1835,6 +1882,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (current?.state === 'stopped' && current.runSeq === record.runSeq) return { outcome: STOP_OUTCOME.STOPPED, reason: null }
       return reusedVerdict(current)
     }
+    // 承载清了但记录已被新一代复用:不把别人的运行判成超时
+    if (store.byRunId(runId)?.runSeq !== seq) return reusedVerdict(store.byRunId(runId))
     if (carrier !== 'clean' && carrier !== 'dirty') {
       if (store.byRunId(runId)?.state === 'stop-unconfirmed-cleanup') return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
       return unconfirmedLiveNow(runId, false, CONNECTION_UNCONFIRMED)
@@ -1858,9 +1907,56 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     return { outcome: STOP_OUTCOME.STOPPED, reason: null }
   }
 
-  // 强制停止返回「已退出」之后,等记录落到终态或未确认态的上界:
-  // 退出事件把记录推进到终态是另一条链路,可能比 forceStop 的返回晚一格
-  const FORCE_SETTLE_MS = 2000
+  // 强制停止返回「已退出」之后只做有限复核:退出事件把记录推进到终态是另一条链路,
+  // 可能比 forceStop 的返回晚一格;复核用剩余墙钟预算,不再另加独立收尾窗口
+  const FORCE_SETTLE_MS = 50
+
+  // 等已入队的落盘写完成,不产生新写
+  const drainWrites = async () => {
+    if (typeof store.drainPersist === 'function') await store.drainPersist()
+  }
+
+  // 墙钟先到:立刻把活动记录落 live 并返回,不等待仍在发送的信号或回执
+  async function wallClockLive(runId, generation) {
+    const current = store.byRunId(runId)
+    if (current === null) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: 'not-found' }
+    if (generationOf(runId) !== generation) return reusedVerdict(current)
+    if (isConfirmedTerminal(current.state)) return { outcome: STOP_OUTCOME.STOPPED, reason: null }
+    if (current.state === 'stop-unconfirmed-cleanup') return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
+    if (current.state === 'stop-unconfirmed-live') return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null }
+    if (current.state !== 'running' && current.state !== 'stopping') return reusedVerdict(current)
+    await settleLive(runId)
+    return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null }
+  }
+
+  // 墙钟先到的内部信号:不进入对外结果
+  class WallExpiredError extends Error {}
+  const WALL = Symbol('wall-expired')
+
+  // 让操作与墙钟截止时刻赛跑:每次定时到期都复核墙钟,未到则按剩余时间重排;
+  // 到点返回 WALL,操作本身继续在后台收尾。墙钟可被注入时钟跳跃提前触发。
+  const raceStop = (deadline, work) => new Promise((resolve, reject) => {
+    let timer = null
+    let done = false
+    const finish = (fn, value) => {
+      if (done) return
+      done = true
+      if (timer !== null) clearTimeout(timer)
+      fn(value)
+    }
+    const arm = () => {
+      if (done) return
+      const left = deadline - nowWall()
+      if (left <= 0) { finish(resolve, WALL); return }
+      timer = setTimeout(() => {
+        timer = null
+        arm()
+      }, Math.min(left, STOP_POLL_MS))
+      timer.unref?.()
+    }
+    arm()
+    work.then((value) => finish(resolve, value), (error) => finish(reject, error))
+  })
 
   // 等到记录不再处于活动态,返回此刻的记录;记录消失或被移出 running/stopping 都算落定
   async function waitForTerminal(runId, boundMs) {
@@ -1878,7 +1974,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   async function settleLive(runId) {
     store.update(runId, { state: 'stop-unconfirmed-live', queued: false, queuePosition: null, restartTransaction: null, failureMark: null, failureStage: null, failureDetail: null, exitCode: null })
     noteHistory(runId, '强制停止已超时,进程可能仍在运行')
-    await commit(runId)
+    // 先同步发布内存真相，再发起落盘；返回前等待已入队的落盘写完成，
+    // 盘上记忆与内存、返回是同一时刻，不另加等待窗口。
+    changed(runId)
+    const write = store.persist()
+    await write.catch(() => {})
     return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null }
   }
 
@@ -1889,27 +1989,26 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
    * - 到期/退出那一刻记录已不在 running/stopping/未确认态:返回 alreadyStopped,
    *   reason 取该状态同义值,被新运行复用时 detail 写「记录已被新的一次运行复用」。
    */
-  async function waitStopSettled(runId, deadlineMs) {
+  async function waitStopSettled(runId, deadlineMs, { generation = generationOf(runId), deadline = Infinity } = {}) {
     const startedAt = monotonicNow()
-    const generation = generationOf(runId)
     for (;;) {
       const record = store.byRunId(runId)
       if (record === null) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null }
-      if (generationOf(runId) !== generation) {
-        return reusedVerdict(record)
-      }
+      if (generationOf(runId) !== generation) return reusedVerdict(record)
       if (isConfirmedTerminal(record.state)) return { outcome: STOP_OUTCOME.STOPPED, reason: null }
       if (record.state === 'stop-unconfirmed-cleanup') return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
       if (record.state === 'stop-unconfirmed-live') return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null }
       if (record.state !== 'running' && record.state !== 'stopping') return reusedVerdict(record)
-      const left = deadlineMs - (monotonicNow() - startedAt)
+      const monoLeft = deadlineMs - (monotonicNow() - startedAt)
+      const wallLeft = deadline - nowWall()
+      const left = Math.min(monoLeft, wallLeft)
       if (left <= 0) {
         // 到期这一刻按记录此刻的情况三分。到期时记录已经不在停止路径上的不再推进
         if (record.state !== 'running' && record.state !== 'stopping') return reusedVerdict(record)
         // 到期这一刻再看一眼进程:可能刚刚退出
         const exit = await processes.probeExit(runId, 0)
         if (exit.state === 'exited') return stopVerdict(runId, store.byRunId(runId), { code: exit.code })
-        return settleLive(runId)
+        return wallClockLive(runId, generation)
       }
       // 探测自带超时；宿主立即报错或仍在运行时也要让出本轮剩余时间，避免微任务自旋。
       const interval = Math.min(left, STOP_POLL_MS)
@@ -2243,104 +2342,170 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
      */
     async stop({ runId, force = false }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
-      const record = store.byRunId(runId)
-      if (record === null) return { ok: false, code: ERR.RUN_NOT_FOUND }
-      if (isConfirmedTerminal(record.state)) {
-        return { ok: true, ...reusedVerdict(record) }
+      // 调用级墙钟从入口起算:任何目标的单次停止都不越过 60 秒或更短的单调阶梯
+      const deadline = nowWall() + STOP_BLOCK_BOUND_MS
+      const remainingWall = () => {
+        const ms = deadline - nowWall()
+        if (ms <= 0 || nowWall() >= deadline) throw new WallExpiredError()
+        return ms
       }
-      // 排队中:取消排队,记录删除。普通启动与重启准备段一样发 cancelled 终结帧
-      if (record.state === 'queued' || record.state === 'restarting') {
-        const wasRestart = record.restartTransaction === 'preparing'
-        const before = record.state
-        if (before === 'restarting' && queue.activeRunId() === runId) {
-          // 正在执行准备步骤:按取消准备处理(先终止当前步骤再删记录),名额随事务释放
+      let generation = generationOf(runId)
+      try {
+        const record = store.byRunId(runId)
+        if (record === null) return { ok: false, code: ERR.RUN_NOT_FOUND }
+        if (isConfirmedTerminal(record.state)) {
+          return { ok: true, ...reusedVerdict(record) }
+        }
+        // 排队中:取消排队,记录删除。普通启动与重启准备段一样发 cancelled 终结帧
+        if (record.state === 'queued' || record.state === 'restarting') {
+          const wasRestart = record.restartTransaction === 'preparing'
+          const before = record.state
+          if (before === 'restarting' && queue.activeRunId() === runId) {
+            // 正在执行准备步骤:按取消准备处理(先终止当前步骤再删记录),名额随事务释放
+            const cancelled = await interruptPreparing(runId)
+            return { ok: true, outcome: STOP_OUTCOME.CANCELLED, reason: cancelled.wasRestart ? RESTART_CANCELLED : null, state: before }
+          }
+          queue.cancel(runId)
+          store.remove(runId, 'cancelled')
+          bumpGeneration(runId)
+          refreshPositions()
+          await store.persist()
+          gone(runId, 'cancelled')
+          return {
+            ok: true,
+            outcome: before === 'queued' ? STOP_OUTCOME.DEQUEUED : STOP_OUTCOME.CANCELLED,
+            reason: wasRestart ? RESTART_CANCELLED : null,
+            state: before,
+          }
+        }
+        // 准备中(正在执行 build / beforeRun / 正在拉起):中断当前步骤、取消事务。
+        // 先终止、等结果、再删记录;终止不了才在终结帧里注明并附实例标识
+        if (record.state === 'building' || record.state === 'starting') {
           const cancelled = await interruptPreparing(runId)
-          return { ok: true, outcome: STOP_OUTCOME.CANCELLED, reason: cancelled.wasRestart ? RESTART_CANCELLED : null, state: before }
+          return { ok: true, outcome: STOP_OUTCOME.CANCELLED, reason: cancelled.wasRestart ? RESTART_CANCELLED : null, state: record.state }
         }
-        queue.cancel(runId)
-        store.remove(runId, 'cancelled')
-        bumpGeneration(runId)
-        refreshPositions()
-        await store.persist()
-        gone(runId, 'cancelled')
-        return {
-          ok: true,
-          outcome: before === 'queued' ? STOP_OUTCOME.DEQUEUED : STOP_OUTCOME.CANCELLED,
-          reason: wasRestart ? RESTART_CANCELLED : null,
-          state: before,
+        if (record.state === 'running' && force === false && processes.isStoppingByForce?.(runId) === true) {
+          // 调用从 running 开始，但首条停止已经发出强制信号并处理并发结果，不能再开一条停止。
+          return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null, state: record.state }
         }
-      }
-      // 准备中(正在执行 build / beforeRun / 正在拉起):中断当前步骤、取消事务。
-      // 先终止、等结果、再删记录;终止不了才在终结帧里注明并附实例标识
-      if (record.state === 'building' || record.state === 'starting') {
-        const cancelled = await interruptPreparing(runId)
-        return { ok: true, outcome: STOP_OUTCOME.CANCELLED, reason: cancelled.wasRestart ? RESTART_CANCELLED : null, state: record.state }
-      }
-      if (record.state === 'running' && force === false && processes.isStoppingByForce?.(runId) === true) {
-        // 调用从 running 开始，但首条停止已经发出强制信号并处理并发结果，不能再开一条停止。
-        return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null, state: record.state }
-      }
-      if (record.state === 'running' && force === false) {
-        // 先发优雅信号:发不出去的目标当场落 live,不进 stopping、不等上界
-        store.update(runId, { state: 'stopping', stopDeadline: monotonicNow() })
-        changed(runId)
-        const graceful = await processes.stopGracefully(runId)
-        if (graceful.ok === false && graceful.reason === 'signal-failed') {
-          return { ok: true, ...(await unconfirmedLiveNow(runId, false)) }
+        if (record.state === 'running' && force === false) {
+          // 先发优雅信号:发不出去的目标当场落 live,不进 stopping、不等上界
+          store.update(runId, { state: 'stopping', stopDeadline: monotonicNow() })
+          changed(runId)
+          generation = generationOf(runId)
+          const graceful = await raceStop(deadline, processes.stopGracefully(runId))
+          // 墙钟先到或已落未确认态:按此刻记录三分并返回
+          if (graceful === WALL || store.byRunId(runId)?.state === 'stop-unconfirmed-live') {
+            return { ok: true, ...(await wallClockLive(runId, generation)), state: store.byRunId(runId)?.state ?? null }
+          }
+          if (graceful.ok === false && graceful.reason === 'signal-failed') {
+            return { ok: true, ...(await unconfirmedLiveNow(runId, false)) }
+          }
+          if (store.byRunId(runId)?.restartTransaction === 'stopping') {
+            await cancelRestartIntent(runId)
+            return { ok: true, reason: RESTART_CANCELLED, state: store.byRunId(runId)?.state }
+          }
+          const verdict = await waitStopSettled(runId, stopBudget(runId), { generation, deadline })
+          return { ok: true, ...finalizeStopVerdict(runId, verdict, false) }
         }
-        if (store.byRunId(runId)?.restartTransaction === 'stopping') {
-          await cancelRestartIntent(runId)
-          return { ok: true, reason: RESTART_CANCELLED, state: store.byRunId(runId)?.state }
+        if (record.state === 'stop-unconfirmed-live') {
+          // 立即返回 live,同时触发一次「强制停止(重试)」,不阻塞。
+          // 结果回来时记录已经不在未确认态了就静默丢弃
+          const liveGeneration = generationOf(runId)
+          void retryLive(runId, liveGeneration)
+          return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null, state: record.state }
         }
-        const verdict = await waitStopSettled(runId, stopBudget(runId))
-        return { ok: true, ...finalizeStopVerdict(runId, verdict, false) }
-      }
-      if (record.state === 'stop-unconfirmed-live') {
-        // 立即返回 live,同时触发一次「强制停止(重试)」,不阻塞。
-        // 结果回来时记录已经不在未确认态了就静默丢弃
-        const generation = generationOf(runId)
-        void retryLive(runId, generation)
-        return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null, state: record.state }
-      }
-      if (record.state === 'stop-unconfirmed-cleanup') {
-        // 立即返回 cleanup,同时触发一次清理重试,不阻塞
-        const generation = generationOf(runId)
-        void retryCleanup(runId, generation)
-        return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null, state: record.state }
-      }
-      const restartStopping = record.state === 'stopping' && record.restartTransaction === 'stopping'
-      if (record.state === 'stopping') {
-        // 强制停止已经在执行:立即返回 alreadyStopping,不阻塞
-        if (processes.isStoppingByForce?.(runId) === true) {
-          if (restartStopping) await cancelRestartIntent(runId)
-          return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPING, reason: restartStopping ? RESTART_CANCELLED : null, state: store.byRunId(runId)?.state ?? record.state }
+        if (record.state === 'stop-unconfirmed-cleanup') {
+          // 立即返回 cleanup,同时触发一次清理重试,不阻塞
+          const cleanupGeneration = generationOf(runId)
+          void retryCleanup(runId, cleanupGeneration)
+          return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null, state: record.state }
         }
-        // 还在优雅停止中:升级为强制停止并阻塞到停止有结果
-      }
-      if (restartStopping) await cancelRestartIntent(runId)
-      if (record.state === 'running' || record.state === 'stopping') {
-        // force:直接强制停止,不经过优雅停止;stopping 且强制尚未发出:升级为强制停止
-        // 信号发出前就打上标记:forceStop 的返回可能比 exit 事件早,
-        // exit 事件到达时 finishRun 要靠这个标记把这次退出判成用户停的
-        markUserStopRequested(runId)
-        const forced = await processes.forceStop(runId)
-        if (forced.ok === true) {
-          // forceStop 返回「进程已退出」,但退出事件把记录推进到终态的链路可能与它竞赛:
-          // 等记录真的落在终态(或确认已经不在活动态)再按此刻的记录给结论
-          const settled = await waitForTerminal(runId, FORCE_SETTLE_MS)
-          if (settled === null) return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null }
-          const verdict = isConfirmedTerminal(settled.state)
-            ? { outcome: STOP_OUTCOME.STOPPED, reason: null }
-            : await stopVerdict(runId, settled)
-          return { ok: true, ...verdict, ...(restartStopping ? { reason: RESTART_CANCELLED } : {}) }
+        const restartStopping = record.state === 'stopping' && record.restartTransaction === 'stopping'
+        if (record.state === 'stopping') {
+          // 强制停止已经在执行:立即返回 alreadyStopping,不阻塞
+          if (processes.isStoppingByForce?.(runId) === true) {
+            if (restartStopping) await cancelRestartIntent(runId)
+            return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPING, reason: restartStopping ? RESTART_CANCELLED : null, state: store.byRunId(runId)?.state ?? record.state }
+          }
+          // 还在优雅停止中:先取消重启意图,再升级为强制停止并阻塞到停止有结果
+          if (restartStopping) {
+            await cancelRestartIntent(runId)
+            generation = generationOf(runId)
+          }
+          const upgraded = await raceStop(deadline, processes.stopGracefully(runId))
+          if (upgraded === WALL || store.byRunId(runId)?.state === 'stop-unconfirmed-live') {
+            return { ok: true, ...(await wallClockLive(runId, generation)), state: store.byRunId(runId)?.state ?? null }
+          }
+          if (upgraded.ok === false && upgraded.reason === 'signal-failed') {
+            return { ok: true, ...(await unconfirmedLiveNow(runId, false)) }
+          }
+          // 优雅停止仍在进行(already-stopping 或升级失败):转入直接强停路径,不再把预算耗在优雅等待上
         }
-        if (forced.reason === 'signal-failed') {
-          return { ok: true, ...(await unconfirmedLiveNow(runId, restartStopping)) }
+        // 取消重启意图会清空 restartTransaction,所以先记住它
+        if (restartStopping) await cancelRestartIntent(runId)
+        if (record.state === 'running' || record.state === 'stopping') {
+          // force:直接强制停止,不经过优雅停止;stopping 且强制尚未发出:升级为强制停止
+          // 信号发出前就打上标记:forceStop 的返回可能比 exit 事件早,
+          // exit 事件到达时 finishRun 要靠这个标记把这次退出判成用户停的
+          markUserStopRequested(runId)
+          directForceStop.add(runId)
+          const signalSeq = store.byRunId(runId)?.runSeq
+          const forced = await raceStop(deadline, processes.forceStop(runId))
+          if (forced === WALL) return { ok: true, ...(await wallClockLive(runId, generation)), state: store.byRunId(runId)?.state ?? null }
+          // 回执返回时记录已换代:本代停止的后续延误不得推进新一代
+          if (store.byRunId(runId)?.runSeq !== signalSeq) {
+            const current = store.byRunId(runId)
+            return { ok: true, ...(current === null ? { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null } : reusedVerdict(current)), state: current?.state ?? null }
+          }
+          if (forced.ok === true) {
+            // 直接强停的命令回执不等于退出确认:以此刻记录的实际状态给出结论
+            const current = store.byRunId(runId)
+            if (current === null) return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null, state: null }
+            // 回执期间记录已被新一代复用(运行序号变化):不把别人的运行判成本次停止的结果
+            if (current.runSeq !== signalSeq) {
+              return { ok: true, ...reusedVerdict(current), state: current.state }
+            }
+            if (isConfirmedTerminal(current.state)) {
+              const cancelledNote = restartStopping && current.state === 'stopped' ? RESTART_CANCELLED_STOPPED_NOTE : null
+              if (cancelledNote !== null) noteHistory(runId, cancelledNote)
+              return { ok: true, outcome: STOP_OUTCOME.STOPPED, reason: restartStopping ? RESTART_CANCELLED : null, state: current.state }
+            }
+            if (current.state === 'stop-unconfirmed-cleanup') {
+              return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null, state: current.state }
+            }
+            if (current.state === 'stop-unconfirmed-live') {
+              return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: restartStopping ? RESTART_CANCELLED : null, state: current.state }
+            }
+            if (current.state !== 'running' && current.state !== 'stopping') {
+              return { ok: true, ...reusedVerdict(current), state: current.state }
+            }
+            // 进程可能仍在运行:记入未确认态并移出配额,等退出或下一次重试再确认
+            await settleLive(runId)
+            clearUserStopRequested(runId)
+            releaseInstance(runId)
+            return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: restartStopping ? RESTART_CANCELLED : null, state: 'stop-unconfirmed-live' }
+          }
+          if (forced.reason === 'signal-failed') {
+            return { ok: true, ...(await unconfirmedLiveNow(runId, restartStopping)) }
+          }
+          // 强制停止没确认退出:本次 forceStop 已经消耗完强停上界，复核必须从到期点开始，不能再等一轮。
+          const verdict = await waitStopSettled(runId, 0, { generation, deadline })
+          return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
         }
-        // 强制停止没确认退出:记录落 live 由 waitStopSettled 统一处理
+        const verdict = await waitStopSettled(runId, stopBudget(runId), { generation, deadline })
+        return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
+      } catch (error) {
+        if (!(error instanceof WallExpiredError)) throw error
+        // 墙钟先到:按此刻记录三分并落 live,迟到的信号回执不再推进任何东西
+        const current = store.byRunId(runId)
+        if (current === null) return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null }
+        const verdict = await wallClockLive(runId, generation)
+        return { ok: true, ...verdict }
       }
-      const verdict = await waitStopSettled(runId, stopBudget(runId))
-      return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
+      finally {
+        directForceStop.delete(runId)
+      }
     },
 
     // 放弃确认:只接受 live,转 failed-exit 并带失败标记

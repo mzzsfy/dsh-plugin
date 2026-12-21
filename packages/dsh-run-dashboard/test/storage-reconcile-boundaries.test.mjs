@@ -42,6 +42,51 @@ async function withService(t) {
   return { ...f, task: JSON.parse(projection).tasks[0], book: JSON.parse(ledger) }
 }
 
+async function withRenamedCollisionTaskOrder(t, personalFirst) {
+  const f = await withService(t)
+  const original = JSON.stringify({ ...f.task, label: 'B' })
+  const personalRenamed = personal.replace('"服务"', '"B"')
+  const blocks = personalFirst ? [personalRenamed, original] : [original, personalRenamed]
+  await writeFile(f.tasks, taskText(blocks))
+  const before = await f.disk()
+  const state = await f.read()
+  assert.equal(state.ok, true, state.reason)
+  assert.deepEqual(state.configs.map(c => [c.label, c.taskLabel]), personalFirst ? [['服务', '服务']] : [['B', 'B']])
+  assert.deepEqual(state.unownedTasks, personalFirst ? ['B', 'B'] : ['B'])
+  assert.deepEqual(await f.disk(), before)
+  return { ...f, original, personalRenamed, before }
+}
+
+for (const personalFirst of [true, false]) {
+  const title = personalFirst ? '[B:个人,B:原]' : '[B:原,B:个人]'
+  test(`ACC-STORE-65 ${title} 旧名消失后保存：只更新已认领的首条，否则重建旧名`, async t => {
+    const f = await withRenamedCollisionTaskOrder(t, personalFirst)
+    const label = personalFirst ? '服务' : 'B'
+    const saved = await f.editor.saveConfiguration({ mode: 'update', configuration: { ...service, label, command: 'node-next' } })
+    const after = await f.disk()
+    assert.equal(saved.ok, true, saved.reason)
+    assert.ok(after[0].includes(Buffer.from(f.personalRenamed)), '个人任务原字节被修改或删除')
+    if (personalFirst) assert.ok(after[0].includes(Buffer.from(f.original)))
+    const tasks = parseTasksText(after[0].toString()).value.tasks
+    assert.deepEqual(tasks.map(task => [task.label, task.command]), personalFirst
+      ? [['B', 'personal'], ['B', 'node'], ['服务', 'node-next']]
+      : [['B', 'node-next'], ['B', 'personal']])
+    const [config] = JSON.parse(after[1]).configs
+    assert.deepEqual([config.label, config.task.taskLabel], [label, label])
+  })
+
+  test(`ACC-STORE-65 ${title} 旧名消失后删除：个人任务原字节保留`, async t => {
+    const f = await withRenamedCollisionTaskOrder(t, personalFirst)
+    const deleted = await f.editor.deleteConfiguration({ configId: 'svc' })
+    const after = await f.disk()
+    assert.equal(deleted.ok, true, deleted.reason)
+    assert.ok(after[0].includes(Buffer.from(f.personalRenamed)), '个人任务原字节被修改或删除')
+    if (personalFirst) assert.deepEqual(after[0], f.before[0])
+    else assert.deepEqual(parseTasksText(after[0].toString()).value.tasks, [JSON.parse(f.personalRenamed)])
+    assert.deepEqual(JSON.parse(after[1]).configs, [])
+  })
+}
+
 test('ACC-STORE-30 ACC-STORE-31 ACC-STORE-65 空账本不认领同名残留，按任务计数，拒绝同名新建且两文件不变', async t => {
   const f = await workspaceOf(t)
   await writeFile(f.tasks, taskText([personal, '{"label":"服务","type":"shell","command":"echo local"}']))
