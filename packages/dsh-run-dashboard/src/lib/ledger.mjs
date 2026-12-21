@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 
 import { configOfFlat, flatConfigOf, sdkIdOf, sdkMetaOf, taskCopyOf } from './config-task.mjs'
 import { SUPPLEMENT_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
+import { ORDER_STEP } from './order.mjs'
 // 生命周期字段的形状校验与写入路径共用同一套(第 5 节的唯一出处)
 import { validateBuildShape } from './prepare.mjs'
 // 启动前任务的形状契约(UI-03 的唯一出处)
@@ -409,6 +410,10 @@ export function validateLedgerShape(raw, options = {}) {
   const withOrder = configs.filter((c) => c.order !== undefined)
   if (withOrder.length > 0 && withOrder.length !== configs.length) {
     return { ok: false, reason: 'order-invalid', detail: '只有部分配置带 order' }
+  }
+  // 全部缺 order(迁移或首次编号):按配置书写顺序从 0 起大步长等距编号
+  if (configs.length > 0 && withOrder.length === 0) {
+    for (const [index, config] of configs.entries()) config.order = index * ORDER_STEP
   }
 
   // groups:lastOrder 键一定在(零成员分组写 null)
