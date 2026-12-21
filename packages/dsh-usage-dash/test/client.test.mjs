@@ -1165,10 +1165,10 @@ test('tipAvgPriceText 槽费用折每百万 token 均价,无费用或零槽为 n
   assert.equal(tipAvgPriceText({ total: 0, cost: 3357.85 }, '¥'), null)
 })
 
-test('trendDefaultVisibleKeys 默认集含模型、速度线和平均 RPM,不含缓存命中率与首 token 延迟', () => {
-  const keys = trendDefaultVisibleKeys(['m1', 'm2'], true, true)
-  assert.deepEqual([...keys], ['m1', 'm2', 'speed', 'avgRpm'])
-  assert.deepEqual([...trendDefaultVisibleKeys(['m1'], false, true)], ['m1', 'avgRpm'])
+test('trendDefaultVisibleKeys 默认集含模型与速度线,不含平均 RPM、缓存命中率与首 token 延迟', () => {
+  const keys = trendDefaultVisibleKeys(['m1', 'm2'], true)
+  assert.deepEqual([...keys], ['m1', 'm2', 'speed'])
+  assert.deepEqual([...trendDefaultVisibleKeys(['m1'], false)], ['m1'])
   assert.deepEqual([...trendDefaultVisibleKeys([], false)], [])
 })
 

@@ -2120,12 +2120,11 @@ const hasTipContent = (hoverSlot) => Boolean(hoverSlot) && hoverSlot.total > 0
 const hasAnomalyNews = (status) => !!status
   && ((status.log?.length ?? 0) > 0 || (status.recordFailures ?? 0) > 0)
 
-// 趋势折线默认显隐集:模型全显 + 速度线与平均 RPM(有数据时);缓存命中率与首 token 延迟默认隐藏,
+// 趋势折线默认显隐集:模型全显 + 速度线(有数据时);其余指标默认隐藏,
 // 图例切换后以组件内键集接管(不持久化)
-const trendDefaultVisibleKeys = (modelOrder, hasSpeed, hasRpm = false) => new Set([
+const trendDefaultVisibleKeys = (modelOrder, hasSpeed) => new Set([
   ...modelOrder,
   ...(hasSpeed ? [LEGEND_KEY_SPEED] : []),
-  ...(hasRpm ? [LEGEND_KEY_RPM] : []),
 ])
 
 // 趋势 tooltip 模型行数据:主行 = 可见且当前时段有用量的模型;OTHER 子行 = OTHER 可见
@@ -5020,7 +5019,7 @@ ${HUD_CSS}
       useEffect(() => {
         if (selectedKeys && selectedKeys.size !== visibleKeys.size) setVisibleKeys(selectedKeys.size ? selectedKeys : null)
       }, [selectedKeys, visibleKeys, setVisibleKeys])
-      const visibleSet = selectedKeys?.size ? selectedKeys : trendDefaultVisibleKeys(modelOrder, hasSpeed, rpmMax > 0)
+      const visibleSet = selectedKeys?.size ? selectedKeys : trendDefaultVisibleKeys(modelOrder, hasSpeed)
       const visibleModels = modelOrder.filter((model) => visibleSet.has(model))
       const showRate = visibleSet.has(LEGEND_KEY_RATE)
       const showSpeed = hasSpeed && visibleSet.has(LEGEND_KEY_SPEED)

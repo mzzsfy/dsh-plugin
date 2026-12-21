@@ -82,8 +82,22 @@ function fixture({ money = false, costDisplay = true, currency = '¥', lang = 'z
     nodes(tree).find(n => n.type?.name === 'Legend').props.onItem(key, ctrl)
     render()
   }
+  const rpmToggle = tree => {
+    const legend = nodes(tree).find(n => n.type?.name === 'Legend')
+    return nodes(legend.type(legend.props)).find(n => n.props.role === 'button' && text(n) === '平均 RPM')
+  }
+  const rpmToggleOf = () => rpmToggle(tree)
+  const toggleRpm = (ctrl) => {
+    const props = rpmToggleOf().props
+    if (ctrl && props.onItem) props.onItem('avgRpm', true)
+    else if (props.onClick) props.onClick({ ctrlKey: ctrl })
+    else props.onKeyDown({ key: 'Enter', preventDefault() {} })
+    render()
+  }
+  const selectRpm = () => toggleRpm(false)
+  const selectRpmWithCtrl = () => toggleRpm(true)
   render()
-  return { hover, select, rows, tree: () => tree, tip: () => text(tipBody()), update: changes => { Object.assign(props, changes); render() } }
+  return { hover, select, rows, tree: () => tree, tip: () => text(tipBody()), selectRpm, selectRpmWithCtrl, update: changes => { Object.assign(props, changes); render() } }
 }
 
 test('Given 金额视图 When 悬浮 Then 总计和各模型展示估算费用，其他明细按费用排序', () => {
@@ -121,6 +135,8 @@ test('平均 RPM：只有各日请求次数时也有图例，选中后各日悬�
   const f = fixture({ data })
   const legend = nodes(f.tree()).find(n => n.type?.name === 'Legend')
   assert.match(text(legend.type(legend.props)), /首 token 延迟平均 RPM/)
+  f.hover(0); assert.doesNotMatch(f.tip(), /平均 RPM/)
+  f.selectRpm()
   f.hover(0); assert.ok(f.rows().includes('平均 RPM: 1'))
   f.hover(1); assert.ok(f.rows().includes('平均 RPM: 3'))
 })
@@ -160,6 +176,7 @@ test('平均 RPM：无模型用量和耗时的纯请求桶也可单独选择图�
     f.update({ modelOrder: [] })
     const legend = nodes(f.tree()).find(n => n.type?.name === 'Legend')
     assert.match(text(legend.type(legend.props)), /平均 RPM$/)
+    f.selectRpm()
     f.hover()
     assert.ok(f.rows().includes('平均 RPM: 1'))
   }
@@ -168,15 +185,14 @@ test('平均 RPM：无模型用量和耗时的纯请求桶也可单独选择图�
 test('平均 RPM 可独立选中，金额视图保留读数，未覆盖的桶不连线，空闲显示零', () => {
   const data = [{ ...slot, avgRpm: 1.25 }, { ...slot, day: '2026-10-29' }, { ...slot, day: '2026-10-30', avgRpm: 0 }]
   const f = fixture({ money: true, data })
+  assert.equal(f.rows().includes('平均 RPM: 1.25'), false)
   const legend = nodes(f.tree()).find(n => n.type?.name === 'Legend')
   assert.match(text(legend.type(legend.props)), /平均 RPM/)
   const toggle = nodes(legend.type(legend.props)).find(n => n.props.role === 'button' && text(n) === '平均 RPM')
   assert.equal(toggle.props.tabIndex, 0)
-  assert.equal(toggle.props['aria-pressed'], true)
+  assert.equal(toggle.props['aria-pressed'], false)
+  f.selectRpm()
   f.hover()
-  assert.match(f.tip(), /平均 RPM/)
-  toggle.props.onKeyDown({ key: 'Enter', preventDefault() {} })
-  f.update({})
   assert.deepEqual(f.rows(), ['平均 RPM: 1.25'])
   assert.equal(nodes(f.tree()).find(n => n.type === 'svg').props['aria-label'], '平均 RPM 趋势')
   assert.ok(nodes(f.tree()).some(n => n.type === 'text' && text(n) === 'RPM'))
@@ -186,17 +202,44 @@ test('平均 RPM 可独立选中，金额视图保留读数，未覆盖的桶不
   assert.equal(f.tip(), '')
   f.hover(2)
   assert.deepEqual(f.rows(), ['平均 RPM: 0'])
-  f.update({ tipSlots: [slot] })
-  const refreshed = nodes(f.tree()).find(n => n.type?.name === 'Legend')
-  assert.doesNotMatch(text(refreshed.type(refreshed.props)), /平均 RPM/)
+  const reset = fixture({ data: [{ ...slot, avgRpm: 1.25 }] })
+  reset.hover(0)
+  assert.equal(reset.rows().includes('平均 RPM: 1.25'), false)
+  reset.selectRpm()
+  reset.hover()
+  assert.equal(reset.rows().at(-1), '平均 RPM: 1.25')
+  reset.selectRpmWithCtrl()
+  assert.match(reset.rows().at(-1), /平均 RPM/)
+  reset.selectRpm()
+  reset.hover(0)
+  assert.equal(reset.rows().includes('平均 RPM: 1.25'), false)
+  reset.selectRpmWithCtrl()
+  reset.selectRpmWithCtrl()
+  reset.selectRpm()
+  reset.selectRpmWithCtrl()
+  reset.selectRpmWithCtrl()
+  reset.hover()
+  assert.equal(reset.rows().at(-1), '平均 RPM: 1.25')
 })
 
 test('平均 RPM 曲线可与模型叠加并跟随英文文案', () => {
+  const empty = fixture({ lang: 'en' })
+  empty.hover()
+  assert.equal(empty.rows().includes('Avg RPM:'), false)
   const f = fixture({ lang: 'en', data: [{ ...slot, avgRpm: 1.5 }, { ...slot, day: '2026-10-29', avgRpm: 2 }] })
-  f.select('p/a'); f.select('avgRpm', true); f.hover()
-  assert.ok(f.rows().includes('Avg RPM: 1.5'))
+  const rpmPath = () => nodes(f.tree()).find(n => n.type === 'path' && n.props.className?.includes('ud-trend--rpm'))
+  assert.equal(rpmPath(), undefined)
+  f.select('p/a'); f.hover()
+  assert.equal(rpmPath(), undefined, '切换模型图表仍以已生效图例为准')
+  assert.ok(!f.rows().some(row => row.startsWith('Avg RPM:')))
   assert.match(f.tip(), /p\/a/)
-  assert.ok(nodes(f.tree()).some(n => n.type === 'path' && /L/.test(n.props.d)))
+  const testRpm = fixture({ lang: 'en', data: [{ ...slot, avgRpm: 1.5 }, { ...slot, day: '2026-10-29', avgRpm: 2 }] })
+  testRpm.select('avgRpm', true)
+  testRpm.select('avgRpm')
+  testRpm.select('avgRpm', true)
+  testRpm.hover()
+  assert.match(testRpm.rows().join(' | '), /Avg RPM: 1\.5/)
+  assert.ok(nodes(testRpm.tree()).some(n => n.type === 'path' && n.props.className?.includes('ud-trend--rpm')))
 })
 
 test('Given 有其他付费槽和零费用模型 When 在金额视图选择零费用模型 Then 保留零费用读数', () => {
