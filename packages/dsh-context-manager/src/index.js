@@ -266,7 +266,8 @@ export function apply(ctx, config) {
     || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'historyPrompt')
   // 巨产物跳过线按宿主版本黑名单取值:0.1.1/0.1.2 解压实现无周期让出从严 8MiB,
   // 其余宿主不设线(解压有周期让出,跳过会让超大会话历史永久冻结)。运行宿主
-  // 清单经 require 链解析(插件随宿主树部署时必命中),探测失败按黑名单保守回退旧线。
+  // 清单经 require 链解析(插件随宿主树部署时经 import.meta.url 命中,profile
+  // junction 部署时改从 process.execPath 解析),探测失败按黑名单保守回退旧线。
   // 激活时求值一次即冻结,热路径只读值;宿主热升级后重启生效
   const maxArtifactBytes = resolveMaxArtifactBytes()
   function resolveMaxArtifactBytes() {
@@ -275,6 +276,15 @@ export function apply(ctx, config) {
     if (!version) {
       try {
         version = createRequire(import.meta.url)('@deepseek-ai/dsh/package.json').version
+      } catch {
+        version = null
+      }
+    }
+    if (!version) {
+      // 插件经 profile junction 部署到仓库包时,import.meta.url 是仓库真实路径,
+      // 向上找不到宿主 dsh;从运行 Node 入口的目录解析可命中宿主的 @deepseek-ai/dsh
+      try {
+        version = createRequire(process.execPath)('@deepseek-ai/dsh/package.json').version
       } catch {
         version = null
       }

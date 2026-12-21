@@ -517,33 +517,38 @@ test('历史输入路由:产物尚未落盘(指纹缺失)退回整工作区对�
 })
 
 test('历史输入路由:巨产物会话首开且工作区缓存缺失时仍建缓存,浮层不停在未对齐', skipMissingDeps, async () => {
-  await withHistoryCacheDir(async (cacheDir) => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-'))
-    const artifactPath = path.join(dir, 'session.jsonl.zstd')
-    // 超过巨产物跳过线的产物:聚焦对齐整段跳过,缓存缺失时只有批量对齐能建缓存
-    await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
-    try {
-      const { handlers } = makeCtx({
-        headers: [
-          { id: 's1', cwd: 'C:\\x', createdAt: 0 },
-          { id: 's2', cwd: 'C:\\x', createdAt: 0 },
-        ],
-        agents: new Map(),
-        sessionPersistence: { locate: (header) => ({ path: header.id === 's1' ? artifactPath : path.join(dir, 's2.jsonl.zstd') }) },
-        readSessions: {
-          s1: [userMessageEvent('巨产物输入', 100)],
-          s2: [userMessageEvent('可对齐输入', 200)],
-        },
-      })
-      const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
-      assert.equal(res.body.aligned, true, '旧宿主巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
-      assert.deepEqual(res.body.inputs, [], '巨产物自身不入缓存,列表为空而非报错')
-      const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
-      assert.ok(cached, '工作区缓存已建立')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
+  process.env.DSH_HISTORY_HOST_VERSION = '0.1.2'
+  try {
+    await withHistoryCacheDir(async (cacheDir) => {
+      const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-'))
+      const artifactPath = path.join(dir, 'session.jsonl.zstd')
+      // 超过旧宿主巨产物跳过线的产物:聚焦对齐整段跳过,缓存缺失时只有批量对齐能建缓存
+      await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
+      try {
+        const { handlers } = makeCtx({
+          headers: [
+            { id: 's1', cwd: 'C:\\x', createdAt: 0 },
+            { id: 's2', cwd: 'C:\\x', createdAt: 0 },
+          ],
+          agents: new Map(),
+          sessionPersistence: { locate: (header) => ({ path: header.id === 's1' ? artifactPath : path.join(dir, 's2.jsonl.zstd') }) },
+          readSessions: {
+            s1: [userMessageEvent('巨产物输入', 100)],
+            s2: [userMessageEvent('可对齐输入', 200)],
+          },
+        })
+        const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
+        assert.equal(res.body.aligned, true, '旧宿主巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
+        assert.deepEqual(res.body.inputs, [], '旧宿主巨产物自身不入缓存,列表为空而非报错')
+        const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
+        assert.ok(cached, '工作区缓存已建立')
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  } finally {
+    delete process.env.DSH_HISTORY_HOST_VERSION
+  }
 })
 
 // ── 历史输入路由:范围/对齐/缓存 ──
