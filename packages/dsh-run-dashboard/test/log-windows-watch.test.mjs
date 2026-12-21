@@ -217,7 +217,10 @@ test('消失后重建(同路径新文件):按文档回灌,新窗口从第 1 行�
     assert.equal(missing.clean, false, '文件不在时如实报不可读')
 
     const rebuilt = contentOf(2, 'new')
-    await writeFile(file, rebuilt)
+    // POSIX 上 rm 后同路径重建可能复用刚释放的 inode(身份不变), 换个路径写完再 rename 才能保证新身份
+    const staging = join(dir, 'run.log.rebuilt')
+    await writeFile(staging, rebuilt)
+    await rename(staging, file)
     const after = await windows.resolve(record)
     assert.equal(after.clean, true, '重建后可读')
     assert.equal(after.totalLines, 2)

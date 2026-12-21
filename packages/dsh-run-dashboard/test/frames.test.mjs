@@ -353,7 +353,7 @@ test('准备中取消:仍在终止的 build 成功后不带实例标识键，记
     unexpected.push(spec)
     return started
   }
-  const build = `"${process.execPath}" -e "console.log('prepare-cancel-probe',process.pid);setTimeout(()=>{},15000)"`
+  const build = `"${process.execPath}" -e "console.log('prepare-cancel-probe',process.pid);setTimeout(()=>{},30000)"`
   const dir = await mkdtemp(join(tmpdir(), 'dsh-prepare-cancel-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
@@ -382,7 +382,7 @@ test('准备中取消:仍在终止的 build 成功后不带实例标识键，记
     // start 的受理返回要等这一轮推进跑完(含 build)才回来,等它等于等事务结束,
     // 准备中取消就无从谈起:只触发受理,不等返回
     startedPromise = service.start({ configId: 'prepare-cancel', workspace })
-    await Promise.race([new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('未观察到载入的 build')), 15000) }), spawned])
+    await Promise.race([new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('未观察到载入的 build')), 30000) }), spawned])
     // 记录已受理但受理结果还在事务里,runId 从记录列表取
     let runId = null
     let probePid = 0

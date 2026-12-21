@@ -20,6 +20,8 @@ test('localSdkProgram:不含路径的模板命令只在 binDir 下解析', () =>
   try {
     const ext = WINDOWS ? '.exe' : ''
     writeFileSync(join(dir, `tool${ext}`), 'x')
+    // POSIX 侧 localSdkProgram 以 X_OK 判定可执行,补可执行位后才是程序
+    if (!WINDOWS) chmodSync(join(dir, `tool${ext}`), 0o755)
     assert.equal(localSdkProgram(dir, 'tool'), join(dir, `tool${ext}`))
     assert.equal(localSdkProgram(dir, 'missing'), null)
     writeFileSync(join(dir, 'other.exe'), 'x')

@@ -19,6 +19,9 @@ import { isConfirmedTerminal } from '../src/lib/state.mjs'
 import { parseTasksText } from '../src/lib/jsonc.mjs'
 import { readSupplement } from '../src/lib/ledger.mjs'
 
+// wsl-bare 目标的产品准入只在 Windows 宿主放开
+const WSL_ONLY_SKIP = process.platform === 'win32' ? false : 'wsl 目标是 Windows 宿主专属'
+
 // 等进程退出的上限:到点就断言失败,不无限等
 const WAIT_EXIT_MS = 15_000
 
@@ -1143,7 +1146,7 @@ test('动作:显式本机目标不绑 SDK 合法,失效 SDK 绑定不从本机�
   })
 })
 
-test('动作:已删除目标 start 返回 target/unavailable 且带同一 reason,扫描判不可运行,不回落默认 local', async () => {
+test('动作:已删除目标 start 返回 target/unavailable 且带同一 reason,扫描判不可运行,不回落默认 local', { skip: WSL_ONLY_SKIP }, async () => {
   await withService(async ({ service, workspace, dataDir }) => {
     // 先存一个真目标,配置选它,再把目标删掉
     const savedTarget = await service.runAction(

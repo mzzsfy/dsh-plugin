@@ -54,16 +54,19 @@ const safeRm = async (dir) => {
 }
 
 // 等到记录进入某个状态(任一终态都算到达,避免用例在退出竞争中卡满轮询)
+// 轮询上限按挂钟时间算:CI 上 3 并发跑 2181 条,spawn 一条本机进程到 running
+// 可能超过 4 秒,4 秒窗口会把「启动慢」误判成「启动失败」
 const TERMINAL_STATES = ['exited', 'stopped', 'failed-spawn', 'failed-beforeRun', 'failed-build', 'failed-exit']
 
-const waitFor = async (service, runId, states, { steps = 200 } = {}) => {
-  for (let i = 0; i < steps; i += 1) {
+const waitFor = async (service, runId, states, { timeoutMs = 30 * 1000 } = {}) => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
     const record = service.recordOf(runId)
     if (record === null) return null
     if (states.includes(record.state)) return record
+    if (Date.now() >= deadline) return record
     await delay(20)
   }
-  return service.recordOf(runId)
 }
 
 const waitForRunning = (service, runId) => waitFor(service, runId, ['running'])
@@ -1049,7 +1052,7 @@ test('ACC-LIFE-12 复用记录落终态时历史提示不写中断前状态,放�
     assert.equal(second.ok, true)
     assert.equal(second.runId, started.runId, 'failed-* 后复用 runId(同证 ACC-LIFE-41)')
     assert.equal(service.recordOf(started.runId).history, null, '受理运行时历史提示清空')
-    const finished = await waitFor(service, started.runId, TERMINAL_STATES, { steps: 500 })
+    const finished = await waitFor(service, started.runId, TERMINAL_STATES, { timeoutMs: 10 * 1000 })
     assert.equal(finished.state, 'exited')
     assert.equal(finished.history, null, '复用记录落终态时历史提示不写中断前状态、不残留旧文案')
     assert.equal(finished.interruptedFrom, null)

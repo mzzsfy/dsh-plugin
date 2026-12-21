@@ -142,7 +142,7 @@ test('ACC-LIFE-09 执行中 stop 中断准备：记录删除、list 不返回、
       if (row === undefined) return false
       firstRecord = row
       return row.state === 'building' && fx.spawned.length >= 1
-    }, 10 * 1000)
+    }, 30 * 1000)
     assert.ok(firstRecord, 'start 必须把记录推进到执行中的 build')
     const first = { runId: firstRecord.runId, record: firstRecord }
     firstStart.catch(() => {})
@@ -180,7 +180,7 @@ test('ACC-LIFE-09 执行中 stop 中断准备：记录删除、list 不返回、
       const row = fx.service.list()[0]
       secondRecord = row ?? null
       return row?.state === 'building' && fx.spawned.length >= 2 ? row : null
-    }, 10 * 1000)
+    }, 30 * 1000)
     assert.ok(secondReady, '第二次必须确实进入执行中的准备')
     assert.notEqual(secondRecord.runId, first.runId, '再次 start 获得新 runId')
     assert.equal(secondRecord.state, 'building')

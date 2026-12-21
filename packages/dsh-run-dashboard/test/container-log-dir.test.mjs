@@ -8,6 +8,9 @@ import { join } from 'node:path'
 import { buildInvocation, CONTAINER_LOG_HOST_DIR, CONTAINER_LOG_ROOT } from '../src/lib/targets.mjs'
 import { normalizeTarget } from '../src/lib/settings.mjs'
 import { logPathIn, workspaceIdOf } from '../src/lib/service.mjs'
+
+// 这三条走 wslc 目标(产品在非 Windows 宿主判 platform-unsupported), win32 上照跑
+const WSL_ONLY_SKIP = process.platform === 'win32' ? false : 'wsl 目标只在 Windows 宿主可用'
 test('容器类目标日志路径:持有机固定目录 + 工作区标识 + 文件名', () => {
   const workspace = 'C:/work/demo'
   const path = logPathIn('/data', workspace, 'svc', { container: true })
@@ -144,7 +147,7 @@ const withRunner = async (fn) => {
   }
 }
 
-test('容器类目标:/runs 摘要 logPath 与写日志路径一致,落在注入的持有机固定目录', async () => {
+test('容器类目标:/runs 摘要 logPath 与写日志路径一致,落在注入的持有机固定目录', { skip: WSL_ONLY_SKIP }, async () => {
   await withRunner(async ({ service, workspace, dataDir }) => {
     const started = await service.start({ configId: 'c-ct-a', workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
@@ -175,7 +178,7 @@ test('容器类目标:/runs 摘要 logPath 与写日志路径一致,落在注入
   })
 })
 
-test('容器类目标:run.clear 清掉持有机固定目录里的日志文件', async () => {
+test('容器类目标:run.clear 清掉持有机固定目录里的日志文件', { skip: WSL_ONLY_SKIP }, async () => {
   await withRunner(async ({ service, workspace }) => {
     const started = await service.start({ configId: 'c-ct-a', workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
@@ -193,7 +196,7 @@ test('容器类目标:run.clear 清掉持有机固定目录里的日志文件', 
   })
 })
 
-test('宿主重启回灌:容器类目标的运行记录按当前设置回到固定目录', async () => {
+test('宿主重启回灌:容器类目标的运行记录按当前设置回到固定目录', { skip: WSL_ONLY_SKIP }, async () => {
   const { createService } = await import('../src/lib/service.mjs')
   const { createSettingsStore } = await import('../src/lib/settings.mjs')
   const { createFakeSubprocess } = await import('./helpers/subprocess.mjs')
