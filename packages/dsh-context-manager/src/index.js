@@ -265,16 +265,19 @@ export function apply(ctx, config) {
   const cacheDir = process.env.DSH_HISTORY_CACHE_DIR
     || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'historyPrompt')
   // 巨产物跳过线按宿主版本黑名单取值:0.1.1/0.1.2 解压实现无周期让出从严 8MiB,
-  // 其余 16MiB。运行宿主清单经 require 链解析(插件随宿主树部署时必命中),
-  // 探测失败按黑名单保守回退旧线。激活时求值一次即冻结,热路径只读值;
-  // 宿主热升级后重启生效
+  // 其余宿主不设线(解压有周期让出,跳过会让超大会话历史永久冻结)。运行宿主
+  // 清单经 require 链解析(插件随宿主树部署时必命中),探测失败按黑名单保守回退旧线。
+  // 激活时求值一次即冻结,热路径只读值;宿主热升级后重启生效
   const maxArtifactBytes = resolveMaxArtifactBytes()
   function resolveMaxArtifactBytes() {
-    let version = null
-    try {
-      version = createRequire(import.meta.url)('@deepseek-ai/dsh/package.json').version
-    } catch {
-      version = null
+    // 测试经 env 注入宿主版本,与 DSH_HISTORY_CACHE_DIR 同构
+    let version = process.env.DSH_HISTORY_HOST_VERSION || null
+    if (!version) {
+      try {
+        version = createRequire(import.meta.url)('@deepseek-ai/dsh/package.json').version
+      } catch {
+        version = null
+      }
     }
     return maxArtifactBytesForHost(version)
   }
@@ -433,8 +436,8 @@ export function apply(ctx, config) {
 
   // 批量对齐执行体:列出范围会话,逐个按指纹增量提取(磁盘 extracts 复用),
   // 与缓存合并后原子写回,extracts 裁剪到完整扫描窗口。经批量队列入队。
-  // 超过 MAX_ARTIFACT 的巨产物直接跳过:解压耗时与内存峰值随产物规模失控
-  // (宿主内部逐帧解压带周期让出,不阻塞主循环);其历史来自缓存 entries 的既有贡献
+  // 旧宿主超 LEGACY_MAX_ARTIFACT 的巨产物直接跳过;现代宿主不设线,解压让出
+  // 由宿主逐帧周期让出与对齐 SLICE/YIELD 承担
   async function runWorkspaceAlign(cwd, mainRecords, batch) {
     const agents = ctx.get('agents')
     const persistence = ctx.get('sessionPersistence')
@@ -677,8 +680,8 @@ export function apply(ctx, config) {
       // 实时追加:产物 stat 与已知指纹不一致 = 会话有新输入未入缓存——聚焦对齐
       // 只解该会话并写回。提取器版本不符同判 stale(升级后旧格式条目在首请求
       // 内经聚焦对齐补齐,不等后台批量)。路由有界等待本次对齐(首条 <3s 预算):
-      // 正常会话单次请求内直接拿到新数据;超时(巨产物等)返回既有数据 aligned=false,
-      // 后续轮询流式补齐。巨产物跳过聚焦(解压耗时与内存峰值失控),维持 aligned=true。
+      // 正常会话单次请求内直接拿到新数据;超时返回既有数据 aligned=false,
+      // 后续轮询流式补齐。旧宿主超跳过线的巨产物跳过聚焦,维持 aligned=true。
       // 产物真源是公共 stat/list 快照(旧代产物也能拿到真实历史文件路径);后端
       // 两者都没有时才按不可定位处理——每次请求都聚焦重读该会话(不落指纹),
       // 不退回整工作区对齐(当前会话请求不为邻居付费)
@@ -700,7 +703,7 @@ export function apply(ctx, config) {
       let state = await check(cached)
       // 整工作区对齐是重活(全量清单扫描 + 扫描窗口内全部会话解压):只在聚焦对齐
       // 覆盖不到的分界兜底——产物未落盘(无指纹无从判断新鲜度)与工作区缓存缺失
-      // (巨产物会话跳过聚焦,没有它首开将无人建缓存,浮层永久停在未对齐)。
+      // (旧宿主巨产物会话跳过聚焦,没有它首开将无人建缓存,浮层永久停在未对齐)。
       // 不可定位后端由聚焦对齐自建缓存,不为邻居会话付费
       if (!state.unlocatable && (state.unmaterialized || cached === null)) alignWorkspaceBatch([cwd])
       if (state.unlocatable || (state.stale && !state.oversize)) {

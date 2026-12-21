@@ -121,8 +121,11 @@ function makeCtx({
     fiber: { entry: { options: { id: 'context-manager', name: '@mzzsfy/dsh-context-manager' } } },
     get: (name) => {
       if (name === 'configEditor') return configEditor
+      if (name === 'webServer') return services.webServer
       return { agents, sessionPersistence, settings: settingsService, attachments }[name]
     },
+    // 宿主闸门新契约:webserver/authorize 的 bail 事件;测试桩放行(无认证需求)
+    bail: () => undefined,
     logger: { warns: [], warn(message) { this.warns.push(message) }, infos: [], info(message) { this.infos.push(message) } },
   }
   const ctx = new Proxy(base, {
@@ -533,7 +536,7 @@ test('历史输入路由:巨产物会话首开且工作区缓存缺失时仍建�
         },
       })
       const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
-      assert.equal(res.body.aligned, true, '巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
+      assert.equal(res.body.aligned, true, '旧宿主巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
       assert.deepEqual(res.body.inputs, [], '巨产物自身不入缓存,列表为空而非报错')
       const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
       assert.ok(cached, '工作区缓存已建立')
@@ -544,6 +547,39 @@ test('历史输入路由:巨产物会话首开且工作区缓存缺失时仍建�
 })
 
 // ── 历史输入路由:范围/对齐/缓存 ──
+
+test('历史输入路由:超线会话已有缓存不再被静默冻结——会话范围刷新陈旧缓存并写入新输入', skipMissingDeps, async () => {
+  await withHistoryCacheDir(async (cacheDir) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-frozen-'))
+    const artifactPath = path.join(dir, 'session.jsonl.zstd')
+    // 超过巨产物跳过线的产物:旧实现聚焦/批量都跳过,会话范围仍报 aligned=true
+    // 且不再刷新,浮层只能永久显示第一次提取的旧缓存(历史不全)
+    await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
+    process.env.DSH_HISTORY_HOST_VERSION = '0.3.0-rc.4'
+    try {
+      const { stat } = await import('node:fs/promises')
+      const info = await stat(artifactPath)
+      await writeWorkspaceCache(cacheDir, 'C:\\x', {
+        entries: [{ text: '旧输入', at: 100, sid: 's1' }],
+        extracts: {},
+      })
+      const { handlers, readCounts } = makeCtx({
+        headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+        agents: new Map(),
+        sessionPersistence: { locate: () => ({ path: artifactPath }) },
+        readSessions: { s1: [userMessageEvent('旧输入', 100), userMessageEvent('新输入', 200)] },
+      })
+      assert.equal(info.size > 16 * 1024 * 1024, true, '夹具产物确实超过旧巨产物跳过线')
+      const res = await requestUntil(handlers, '?sessionId=s1&scope=session',
+        (body) => body.inputs.some((item) => item.text === '新输入'))
+      assert.deepEqual(res.body.inputs.map((item) => item.text), ['新输入', '旧输入'])
+      assert.ok(readCounts.get('s1') >= 1, '超线会话仍须能读取提取')
+    } finally {
+      delete process.env.DSH_HISTORY_HOST_VERSION
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
 
 test('历史输入路由:首次 aligned=false 触发后台对齐,对齐后三范围正确且 session 按 sid 过滤', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {
