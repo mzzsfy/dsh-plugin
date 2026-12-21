@@ -248,6 +248,10 @@ const simulateAbsenceOfNamedCarrier = async (_, args) => {
   throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such object: ${reportedAbsentName ?? requested}` })
 }
 
+// 容器目标的宿主日志目录默认是 /var/log/dsh-run:CI 的 runner 是普通用户写不了,
+// 启动会在清空点失败。注入临时目录,与 container-log-dir.test 同一条路子
+const CONTAINER_LOG_HOST_DIR_TEST = join(tmpdir(), `dsh-life-ct-log-${process.pid}`)
+
 const startService = ({ dir, workspaceShape, transform, spawnProcess } = {}) =>
   createService({
     dataDir: dir,
@@ -255,6 +259,7 @@ const startService = ({ dir, workspaceShape, transform, spawnProcess } = {}) =>
     loadWorkspace: async () => workspaceShape,
     timings: () => FAST.local,
     inspectCarrier: simulateAbsenceOfNamedCarrier,
+    containerLogHostDir: CONTAINER_LOG_HOST_DIR_TEST,
   })
 
 const withService = async (fn, { workspaceShape, dir: givenDir, transform } = {}) => {

@@ -63,7 +63,7 @@ async function makeService(t) {
   const workspaceStore = createWorkspaceStore({ dataDir, settingsStore })
   const service = createService({
     dataDir, spawnProcess: (spec) => {
-      assert.ok(spec.argv.some((part) => part.includes('build-')), `准备中断测试不应拉起主命令:${JSON.stringify(spec.argv)}`)
+      assert.ok(spec.argv.some((part) => part.includes(BUILD_MARKER)), `准备中断测试不应拉起主命令:${JSON.stringify(spec.argv)}`)
       const prepared = makePreparedChild()
       spawned.push(prepared)
       return prepared.child

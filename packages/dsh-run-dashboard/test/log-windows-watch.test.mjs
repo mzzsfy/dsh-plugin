@@ -217,10 +217,10 @@ test('消失后重建(同路径新文件):按文档回灌,新窗口从第 1 行�
     assert.equal(missing.clean, false, '文件不在时如实报不可读')
 
     const rebuilt = contentOf(2, 'new')
-    // POSIX 上 rm 后同路径重建可能复用刚释放的 inode(身份不变), 换个路径写完再 rename 才能保证新身份
-    const staging = join(dir, 'run.log.rebuilt')
-    await writeFile(staging, rebuilt)
-    await rename(staging, file)
+    // POSIX 上 rm 后同路径重建会复用刚释放的 inode(身份判定看不到变化)。先让一个占位文件
+    // 拿走那个 inode, 再建回目标文件, 才能稳定拿到新身份
+    await writeFile(join(dir, 'run.log.inode-hold'), 'hold')
+    await writeFile(file, rebuilt)
     const after = await windows.resolve(record)
     assert.equal(after.clean, true, '重建后可读')
     assert.equal(after.totalLines, 2)

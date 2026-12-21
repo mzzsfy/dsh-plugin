@@ -345,7 +345,7 @@ test('准备中取消:仍在终止的 build 成功后不带实例标识键，记
   const unexpected = []
   const spawnProcess = (spec) => {
     const started = harness.spawn(spec)
-    if (spec.argv.some(arg => arg.includes('-build-'))) {
+    if (spec.argv.some(arg => arg.includes('prepare-cancel-probe'))) {
       onSpawn()
       return started
     }
