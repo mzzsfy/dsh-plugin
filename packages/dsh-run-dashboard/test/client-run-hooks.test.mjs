@@ -1,0 +1,225 @@
+// UI-03 启动前任务:缺省转换、三类增删改、上下排序、引用缺失保留与构建禁用。
+
+import { test } from 'node:test'
+import assert from './helpers/dom-assert.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
+import { createRunHooks } from '../src/client-run-hooks.js'
+
+let shared = null
+function rig() {
+  if (shared === null) {
+    enableAct()
+    shared = { dom: installDom(), React: loadReact(), ReactDOM: loadReactDom() }
+  }
+  return shared
+}
+
+const configs = () => [
+  { configId: 'self', label: '订单服务' },
+  { configId: 'gen', label: '生成数据' },
+  { configId: 'check', label: '检查资源' },
+]
+
+function mount(initialDraft, options = {}) {
+  const { React, ReactDOM, dom } = rig()
+  const h = React.createElement
+  const hooks = { useState: React.useState }
+  const RunHooks = createRunHooks({ h, hooks, toolIcon: () => null })
+  let draft = { configId: 'self', ...initialDraft }
+  const edits = []
+  let root
+  const host = dom.document.createElement('div')
+  dom.document.body.appendChild(host)
+  const render = () => root.render(h(RunHooks, {
+    draft,
+    configs: options.configs ?? configs(),
+    profile: options.profile === undefined ? { id: 'go', build: { executable: 'go' } } : options.profile,
+    onEdit: (patch) => { edits.push(patch); draft = { ...draft, ...patch }; render() },
+    disabled: options.disabled === true,
+    buildEditor: options.buildEditor,
+  }))
+  root = ReactDOM.createRoot(host)
+  const refresh = () => settleOnce(React, 4)
+  return {
+    host,
+    edits,
+    currentDraft: () => draft,
+    text: () => host.textContent ?? '',
+    async mount() {
+      await React.act(async () => { render() })
+      await refresh()
+    },
+    async click(node) {
+      assert.ok(node, '要点击的节点存在')
+      await React.act(async () => { node.click() })
+      await refresh()
+    },
+    async select(node, value) {
+      assert.ok(node, '要选择的节点存在')
+      await React.act(async () => {
+        Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value')?.set?.call(node, value)
+        node.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      })
+      await refresh()
+    },
+    async type(node, value) {
+      assert.ok(node, '要输入的节点存在')
+      await React.act(async () => {
+        const proto = node.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype
+        Object.getOwnPropertyDescriptor(proto, 'value')?.set?.call(node, value)
+        node.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      })
+      await refresh()
+    },
+    row: (index) => host.querySelector(`.rd-hooks__row[data-hook-row="${index}"]`),
+    action: (name) => host.querySelector(`[data-hook-action="${name}"]`),
+    kindOption: (kind) => host.querySelector(`.rd-hooks__kind-menu [data-hook-kind="${kind}"]`),
+    async dispose() {
+      await React.act(async () => root.unmount())
+      host.remove()
+      disableAct()
+    },
+  }
+}
+
+test('缺省列表由 build 与 beforeRun 按序转换', async () => {
+  const view = mount({ build: { command: 'npm run build' }, beforeRun: ['npm test', 'echo done'] })
+  await view.mount()
+  assert.equal(view.row(0).getAttribute('data-hook-kind'), 'build')
+  assert.equal(view.row(1).textContent.includes('npm test'), true)
+  assert.equal(view.row(2).getAttribute('data-hook-kind'), 'script')
+  assert.equal(view.row(2).textContent.includes('echo done'), true)
+  await view.dispose()
+})
+
+test('已有 hooks 优先于旧字段;空列表显示提示', async () => {
+  const empty = mount({ hooks: [] }, {})
+  await empty.mount()
+  assert.ok(empty.text().includes('启动前没有要运行的任务'))
+  await empty.dispose()
+  const view = mount({ hooks: [{ kind: 'script', command: 'make' }], build: { command: 'x' }, beforeRun: ['y'] })
+  await view.mount()
+  assert.equal(view.row(0).getAttribute('data-hook-kind'), 'script')
+  assert.ok(view.row(0).textContent.includes('make'))
+  assert.equal(view.row(1), null)
+  await view.dispose()
+})
+
+test('新增三类:构建只能一次,引用排除自身,脚本支持文本', async () => {
+  const view = mount({ hooks: [] })
+  await view.mount()
+  // 构建
+  await view.click(view.action('add'))
+  await view.click(view.kindOption('build'))
+  assert.deepEqual(view.edits.at(-1).hooks, [{ kind: 'build' }])
+  // 构建已存在:再次打开菜单时该项禁用
+  await view.click(view.action('add'))
+  assert.equal(view.kindOption('build').disabled, true)
+  assert.ok((view.kindOption('build').getAttribute('title') ?? '').length > 0)
+  await view.click(view.action('add'))
+  // 引用
+  await view.click(view.action('add'))
+  await view.click(view.kindOption('reference'))
+  await view.click(view.row(1))
+  await view.click(view.action('edit'))
+  const select = view.host.querySelector('[data-hook-field="configId"]')
+  const values = [...select.querySelectorAll('option')].map((option) => option.value)
+  assert.equal(values.includes('self'), false)
+  assert.equal(values.includes('gen'), true)
+  await view.select(select, 'gen')
+  assert.deepEqual(view.currentDraft().hooks[1], { kind: 'reference', configId: 'gen' })
+  // 脚本
+  await view.click(view.action('add'))
+  await view.click(view.kindOption('script'))
+  await view.click(view.row(2))
+  await view.click(view.action('edit'))
+  await view.type(view.host.querySelector('[data-hook-field="command"]'), 'echo hi\nls')
+  assert.deepEqual(view.currentDraft().hooks[2], { kind: 'script', command: 'echo hi\nls' })
+  await view.dispose()
+})
+
+test('编辑、上下排序、删除', async () => {
+  const view = mount({ hooks: [
+    { kind: 'script', command: 'one' },
+    { kind: 'reference', configId: 'gen' },
+    { kind: 'script', command: 'three' },
+  ] })
+  await view.mount()
+  assert.equal(view.action('up').disabled, true)
+  // 编辑文本
+  await view.click(view.row(0))
+  await view.click(view.action('edit'))
+  await view.type(view.host.querySelector('[data-hook-field="command"]'), 'one-edited')
+  assert.equal(view.currentDraft().hooks[0].command, 'one-edited')
+  // 编辑引用
+  await view.click(view.row(1))
+  await view.click(view.action('edit'))
+  await view.select(view.host.querySelector('[data-hook-field="configId"]'), 'check')
+  assert.equal(view.currentDraft().hooks[1].configId, 'check')
+  // 下移
+  await view.click(view.action('down'))
+  assert.deepEqual(view.currentDraft().hooks.map((item) => item.kind), ['script', 'script', 'reference'])
+  // 上移
+  await view.click(view.action('up'))
+  assert.deepEqual(view.currentDraft().hooks.map((item) => item.kind), ['script', 'reference', 'script'])
+  // 删除
+  await view.click(view.row(2))
+  assert.equal(view.action('remove').disabled, false)
+  await view.click(view.action('remove'))
+  assert.deepEqual(view.currentDraft().hooks.map((item) => item.command ?? item.configId), ['one-edited', 'check'])
+  await view.dispose()
+})
+
+test('引用保留缺失项,不悄悄清空', async () => {
+  const view = mount({ configId: 'self', hooks: [{ kind: 'reference', configId: 'ghost' }] })
+  await view.mount()
+  await view.click(view.row(0))
+  await view.click(view.action('edit'))
+  const select = view.host.querySelector('[data-hook-field="configId"]')
+  assert.equal(select.value, 'ghost')
+  const missing = select.querySelector('option[value="ghost"]')
+  assert.ok(missing)
+  assert.equal(missing.disabled, true)
+  await view.dispose()
+})
+
+test('无构建能力时禁用构建并说明原因', async () => {
+  const noProfile = mount({ hooks: [] }, { profile: null })
+  await noProfile.mount()
+  await noProfile.click(noProfile.action('add'))
+  assert.equal(noProfile.kindOption('build').disabled, true)
+  assert.ok((noProfile.kindOption('build').getAttribute('title') ?? '').length > 0)
+  await noProfile.dispose()
+
+  const noBuild = mount({ hooks: [] }, { profile: { id: 'node', run: { executable: 'node' } } })
+  await noBuild.mount()
+  await noBuild.click(noBuild.action('add'))
+  assert.equal(noBuild.kindOption('build').disabled, true)
+  await noBuild.dispose()
+})
+
+test('构建编辑区复用传入的 buildEditor 节点', async () => {
+  const { React } = rig()
+  const buildEditor = React.createElement('div', { 'data-build-editor': 'provided' }, 'SDK 编译命令')
+  const view = mount({ configId: 'self', hooks: [{ kind: 'build' }] }, { buildEditor })
+  await view.mount()
+  await view.click(view.row(0))
+  await view.click(view.action('edit'))
+  const editor = view.host.querySelector('[data-hook-editor="build"]')
+  assert.ok(editor)
+  assert.ok(editor.querySelector('[data-build-editor="provided"]'))
+  await view.dispose()
+})
+
+test('disabled 时所有操作不可用', async () => {
+  const view = mount({ hooks: [{ kind: 'script', command: 'x' }] }, { disabled: true })
+  await view.mount()
+  assert.equal(view.action('add').disabled, true)
+  await view.click(view.row(0))
+  assert.equal(view.action('remove').disabled, true)
+  assert.equal(view.action('edit').disabled, true)
+  assert.equal(view.action('up').disabled, true)
+  assert.equal(view.action('down').disabled, true)
+  assert.equal(view.host.querySelector('[data-hook-field="command"]'), null)
+  await view.dispose()
+})

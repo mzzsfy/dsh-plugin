@@ -1,0 +1,279 @@
+// 日志文件的写入侧。第 7 节「日志写入」的唯一出处。
+//
+// 关键概念:
+//   DSH 写入位置  —— DSH 自己这一代写过的最后一个字节之后那个文件内绝对偏移。
+//                    写失败恢复后继续写时它越过空洞;进程退出那一刻定死;之后外部追加不计入。
+//   空洞          —— 写失败期间丢弃的输出在文件里的位置:物理形态是零字节,
+//                    由 holeStartByte(写失败前最后一个成功写入字节的结束位置)
+//                    与 holeEndByte(恢复后第一个成功写入字节的起点)描述。
+
+import { open, mkdir, stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
+
+// 写失败原因按 errno 归类;归不出来的统一 write-error。
+// ENOENT/ENOTDIR 也归 directory-unwritable:它们在这里的含义是「目录建不出来」或
+// 「路径上有一级不是目录」,与权限无关,但对用户而言都是「日志目录不可用」。
+const REASON_BY_CODE = Object.freeze({
+  ENOSPC: 'disk-full',
+  EDQUOT: 'quota-exceeded',
+  EACCES: 'directory-unwritable',
+  EPERM: 'directory-unwritable',
+  EROFS: 'directory-unwritable',
+  ENOENT: 'directory-unwritable',
+  ENOTDIR: 'directory-unwritable',
+  EEXIST: 'directory-unwritable',
+  EISDIR: 'directory-unwritable',
+  EBADF: 'directory-unwritable',
+})
+
+export function reasonOfError(error) {
+  const code = error?.code
+  if (typeof code === 'string' && code in REASON_BY_CODE) return REASON_BY_CODE[code]
+  return 'write-error'
+}
+
+/**
+ * 一条记录的日志写入器。每个实例只服务一代(代次切换时丢弃重建)。
+ *
+ * 状态:
+ *   writtenPos   当前 DSH 写入位置(文件内绝对字节)
+ *   droppedBytes 这一代累计丢弃的字节数
+ *   failedCount  写失败发生的次数
+ *   holeStart    写失败开始时写入位置快照,null 表示没有空洞
+ */
+export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeImpl }) {
+  let handle = null
+  let writtenPos = 0
+  let droppedBytes = 0
+  let failedCount = 0
+  // 这一次写失败期间丢弃的字节数:恢复帧上的 droppedBytesNow 取它,恢复时归零
+  let droppedNow = 0
+  let holeStart = null
+  let failed = false
+  let failedReason = null
+  let failedDetail = null
+  let closed = false
+  // 打开那一刻的文件身份,以及是否已经为「文件被换掉」通知过一次
+  let openedIdentity = null
+  let replacedNotified = false
+  // writeImpl 只给测试注入可控失败用;生产路径走句柄
+  const doWrite = writeImpl ?? (async (target, buffer, position) => target.write(buffer, 0, buffer.length, position))
+
+  const state = () => ({
+    writtenPos,
+    droppedBytes,
+    logWriteFailed: failed,
+    logWriteFailedReason: failed ? failedReason : null,
+    logWriteFailedReasonDetail: failed ? failedDetail : null,
+    logWriteFailedCount: failedCount,
+    holeStart,
+    droppedBytesNow: droppedNow,
+  })
+
+  async function ensureHandle() {
+    if (handle !== null) return handle
+    await mkdir(dirname(file), { recursive: true })
+    // 追加模式会忽略指定偏移，恢复时必须能跨过丢失区间。
+    handle = await open(file, 'r+').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return open(file, 'wx+')
+    })
+    return handle
+  }
+
+  // 打开并定位到末尾:新建记录时文件可能不存在
+  async function openAtEnd() {
+    const target = await ensureHandle()
+    const stat = await target.stat()
+    writtenPos = stat.size
+    return writtenPos
+  }
+
+  // 清空:截断到 0,写入位置归零,空洞清掉(新一代从 0 开始数)。
+  // 用句柄自身的 ftruncate,不用路径级的截断:Windows 上以 a+ 打开的文件按路径截断会 EPERM。
+  async function truncate() {
+    let target = handle
+    if (target === null) {
+      // 没有句柄时用 'w' 打开,本身就是截断
+      await mkdir(dirname(file), { recursive: true })
+      target = await open(file, 'w')
+      await target.close()
+      resetCounters()
+      return true
+    }
+    try {
+      await target.truncate(0)
+    } catch (error) {
+      // 句柄截断失败时退回「关掉再以 w 打开」这条等价路径
+      const current = handle
+      handle = null
+      try {
+        await current.close()
+      } catch {
+        // 忽略
+      }
+      await mkdir(dirname(file), { recursive: true })
+      const reopened = await open(file, 'w')
+      await reopened.close()
+      handle = await open(file, 'r+')
+      resetCounters()
+      return true
+    }
+    resetCounters()
+    return true
+  }
+
+  function resetCounters() {
+    writtenPos = 0
+    droppedBytes = 0
+    droppedNow = 0
+    failedCount = 0
+    holeStart = null
+    failed = false
+    failedReason = null
+    failedDetail = null
+  }
+
+  // 写一段输出。成功返回 {ok:true, byteStart, byteEnd};失败返回 {ok:false, dropped}。
+  // 失败时不抛出:日志写不进去不该让进程停下来(第 13 节)。
+  // 调用方不等上一次写完就发下一段,所以这里串行化:写入位置由前一次的结果决定。
+  let writeChain = Promise.resolve()
+  function write(chunk) {
+    const task = writeChain.then(() => writeOnce(chunk))
+    writeChain = task.catch(() => {})
+    return task
+  }
+
+  async function writeOnce(chunk) {
+    if (closed) return { ok: false, dropped: 0 }
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+    if (buffer.length === 0) return { ok: true, byteStart: writtenPos, byteEnd: writtenPos }
+    try {
+      const target = await ensureHandle()
+      // 写端先发现:核对**路径现在指向的文件**还是不是句柄当初打开的那一个。
+      // 拿句柄自己 stat 是没用的——它永远指向打开时的那个 inode,外部换掉文件也看不出来。
+      // 句柄身份在打开时记下,这里按路径重新取一次身份来比
+      if (replacedNotified === false) {
+        if (openedIdentity === null) {
+          const opened = await target.stat({ bigint: true }).catch(() => null)
+          if (opened !== null) openedIdentity = `${opened.dev}:${opened.ino}`
+        } else {
+          const onPath = await stat(file, { bigint: true }).catch(() => null)
+          // 路径上已经没有文件:也算被换掉(删除),让上层按缺失处理
+          const nowIdentity = onPath === null ? 'missing' : `${onPath.dev}:${onPath.ino}`
+          if (nowIdentity !== openedIdentity) {
+            replacedNotified = true
+            onReplace?.({ oldIdentity: openedIdentity, newIdentity: nowIdentity, writtenPos })
+          }
+        }
+      }
+      const byteStart = writtenPos + (failed ? droppedNow : 0)
+      await doWrite(target, buffer, byteStart)
+      writtenPos = byteStart + buffer.length
+      if (failed) {
+        // 恢复:记录空洞区间,通知调用方发恢复帧。
+        // droppedBytesNow 是本次失败期间丢的字节,不是这一代的累计值。
+        const hole = { holeStartByte: holeStart, holeEndByte: byteStart, droppedBytesNow: droppedNow }
+        failed = false
+        failedReason = null
+        failedDetail = null
+        holeStart = null
+        droppedNow = 0
+        onRecovery?.(hole, state())
+      }
+      return { ok: true, byteStart, byteEnd: writtenPos }
+    } catch (error) {
+      const reason = reasonOfError(error)
+      if (!failed) {
+        // 第一次失败:记下空洞起点,计数加一
+        failed = true
+        failedReason = reason
+        failedDetail = String(error?.message ?? error)
+        holeStart = writtenPos
+        failedCount += 1
+        droppedBytes += buffer.length
+        droppedNow = buffer.length
+        onFailure?.({ reason, detail: failedDetail }, state())
+      } else {
+        droppedBytes += buffer.length
+        droppedNow += buffer.length
+        // 失败期间原因变了也通知一次(只改原因字段,丢弃字节数继续累加)
+        if (reason !== failedReason) {
+          failedReason = reason
+          failedDetail = String(error?.message ?? error)
+          onFailure?.({ reason, detail: failedDetail }, state())
+        }
+      }
+      return { ok: false, dropped: buffer.length }
+    }
+  }
+
+  // 进程退出:写入位置定死,之后的追加不计入。
+  // 已经排进队列的写入必须放完——子进程退出时输出可能还在管道里,直接关门会吞掉尾巴。
+  let frozen = null
+  function freeze() {
+    if (frozen === null) {
+      frozen = writeChain.catch(() => {}).then(() => {
+        closed = true
+      })
+    }
+    return frozen
+  }
+
+  async function close() {
+    // 先把排队的写入放完,否则关句柄会把尾巴截掉
+    try {
+      await writeChain
+    } catch {
+      // 写入失败已经在 writeOnce 里记过账
+    }
+    closed = true
+    if (handle !== null) {
+      const current = handle
+      handle = null
+      try {
+        await current.close()
+      } catch {
+        // 关闭失败不影响记录
+      }
+    }
+  }
+
+  // 外部追加/截断的检测:读文件长度与写入位置比较
+  async function currentFileSize() {
+    try {
+      const target = await ensureHandle()
+      const stat = await target.stat()
+      return stat.size
+    } catch {
+      return null
+    }
+  }
+
+  // 写失败进行中被外部截短:写入位置重置到新文件末尾,「上一次成功写入」一并重置到那里,
+  // 之后恢复帧的 holeStartByte 取重置后的位置、droppedBytesNow 只数重置之后丢的字节。
+  // 这一代累计的 droppedBytes 与失败次数不归零,它们描述的是整代。
+  function resetPosition(position) {
+    writtenPos = Math.max(0, position)
+    holeStart = failed ? writtenPos : holeStart
+    droppedNow = 0
+    return writtenPos
+  }
+
+  return {
+    file,
+    openAtEnd,
+    // 这个句柄背后的文件已经被换掉:之后的写入落在没人读的旧文件上,不该再推进当前代
+    stale: () => replacedNotified === true,
+    truncate,
+    write,
+    resetPosition,
+    freeze,
+    close,
+    state,
+    currentFileSize,
+    // 只读快照:UI 与 Agent 读的 totalBytes 按 min(文件长度, 写入位置) 算
+    writtenPosition: () => writtenPos,
+    isFrozen: () => closed,
+  }
+}

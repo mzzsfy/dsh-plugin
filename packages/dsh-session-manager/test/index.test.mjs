@@ -134,8 +134,10 @@ function makeCtx({
   settingsService: settingsServiceOverride,
   timerAvailable,
   readSessions,
+  observeSession,
   configRef,
   configEditor,
+  admission,
 }) {
   const routes = []
   const eventHandlers = {}
@@ -164,6 +166,7 @@ function makeCtx({
   // 数组形态在调用点同步快照(门闩时序测试依赖该语义,禁入 await 链)
   const readCounts = new Map()
   const sessionQuery = {
+    observeSession,
     listSessions: async () => {
       if (typeof headers !== 'function') return headers.map((header) => ({ header }))
       const list = await headers()
@@ -179,7 +182,7 @@ function makeCtx({
     },
   }
   const services = {
-    webServer: { register: (route) => routes.push(route) },
+    webServer: { register: (route) => routes.push(route), host: '127.0.0.1', protocol: 'http:' },
     workspaceRegistry: Object.assign(makeRegistry(archivedIds, (event, payload) => eventHandlers[event]?.(payload)), { list: () => workspaceList }),
     sessionQuery,
     storageDomain: {
@@ -198,9 +201,19 @@ function makeCtx({
     fiber: { entry: { options: { id: 'session-manager', name: '@mzzsfy/dsh-session-manager' } } },
     get: (name) => {
       if (name === 'configEditor') return configEditor
+      if (name === 'webServer') return services.webServer
       return { agents, sessionPersistence, settings: settingsService }[name]
     },
+    // 0.3.0-rc.4 宿主闸门入口:webserver/authorize bail 事件,测试默认放行(未认证用例
+    // 在 route-gate.test.mjs 覆盖);各用例可按需覆写
+    bail: (subject, event, request, policy) => {
+      if (typeof admission === 'function') return admission(request, policy)
+      if (admission !== undefined) return admission
+      return { kind: 'allow', peer: { id: 'test-peer', signal: { aborted: false } } }
+    },
     on: (event, handler) => { eventHandlers[event] = handler },
+    emitted: [],
+    emit: (event, ...args) => { base.emitted.push({ event, args }) },
     // 日志桩:partial 降级点(logger.warn)在测试中可执行且可断言,不再被 undefined 短路
     logger: { warns: [], warn(message) { this.warns.push(message) }, infos: [], info(message) { this.infos.push(message) } },
   }
@@ -222,6 +235,7 @@ function makeCtx({
     ledger: ledgerDomain,
     registry: services.workspaceRegistry,
     logger: base.logger,
+    emitted: base.emitted,
     readCounts,
     // 模拟宿主插件卸载:按注册逆序释放全部 effect
     disposeAll: () => {
@@ -794,6 +808,33 @@ test('sizes 路由:非 POST 方法拒绝', skipMissingDeps, async () => {
   assert.equal(res.status, 405)
 })
 
+test('删除路由:宿主闸门未放行时 401 且业务不执行(0.3.0 闸门链路回归)', skipMissingDeps, async () => {
+  const { handlers } = makeCtx({
+    archivedIds: ['s1'],
+    headers: [HEADER],
+    agents: new Map([['s1', { status: 'idle' }]]),
+    admission: { kind: 'deny', status: 401 },
+  })
+  const res = response()
+  const raw = { status: undefined, body: undefined, writeHead: (status) => { raw.status = status }, end: (text) => { raw.body = text } }
+  await handlers.get('/api/session-manager/delete')(request('s1'), raw)
+  assert.equal(raw.status, 401)
+  assert.equal(raw.body, 'unauthorized')
+  assert.equal(res.status, undefined, '业务面不得被触达')
+})
+
+test('删除路由:宿主放行后业务正常进入(0.3.0 闸门链路回归)', skipMissingDeps, async () => {
+  const { handlers } = makeCtx({
+    archivedIds: ['s1'],
+    headers: [HEADER],
+    agents: new Map([['s1', { status: 'idle' }]]),
+  })
+  const res = response()
+  await handlers.get('/api/session-manager/delete')(request('s1'), res)
+  assert.equal(res.status, 400)
+  assert.equal(res.body.error, '当前存储后端不支持按会话删除')
+})
+
 test('删除路由:运行中会话被守卫拒绝,不触发 locate 与 trash', skipMissingDeps, async () => {
   const { handlers } = makeCtx({
     archivedIds: ['s1'],
@@ -1171,6 +1212,65 @@ test('启动自愈:归档集合中的子会话 id 经官方 unarchiveSession 清
   await waitFor(() => registry.unarchiveCalls.length >= 2)
   assert.deepEqual(registry.unarchiveCalls, ['child', 'legacy'], '只清理可识别为派生的 id,已删除/未知 id 不主动写')
   assert.deepEqual(registry.archivedSessionIds, ['root', 'gone', 'missing-header'])
+})
+
+test('启动评估:自愈与补扫只列一次,无合格主会话不列产物,后续轮次重新列', skipMissingDeps, async () => {
+  let lists = 0
+  let artifacts = 0
+  const cwd = 'C:\\x'
+  const headers = [
+    { id: 'child', cwd, createdAt: 0, origin: 'subagent' },
+    { id: 'archived', cwd, createdAt: 0 },
+    { id: 'new', cwd, createdAt: Date.now() },
+    { id: 'running', cwd, createdAt: 0 },
+  ]
+  const { activateSettings, eventHandlers, registry } = makeCtx({
+    archivedIds: ['child', 'archived'],
+    headers: () => { lists += 1; return headers },
+    agents: new Map([['running', { status: 'running' }]]),
+    sessionPersistence: { list: async () => { artifacts += 1; return [] } },
+  })
+  activateSettings()
+  await waitFor(() => registry.unarchiveCalls.includes('child'))
+  assert.deepEqual({ lists, artifacts }, { lists: 1, artifacts: 0 })
+  headers.push({ id: 'a', cwd, createdAt: 0 }, { id: 'b', cwd, createdAt: 0 })
+  eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
+  await waitFor(() => artifacts > 0)
+  assert.deepEqual({ lists, artifacts }, { lists: 2, artifacts: 1 })
+  assert.deepEqual(registry.archiveCalls, [])
+})
+
+test('启动评估:产物等待中恢复或运行不误归档,损坏压缩前缀用单会话观察后释放', skipMissingDeps, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sm-startup-observe-'))
+  try {
+    const file = path.join(dir, 'broken.zstd')
+    await writeFile(file, Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from('not-a-zstd-frame-with-\n\nnewlines')]))
+    await utimes(file, 1, 1)
+    const headers = ['busy', 'restored', 'blank', 'stale'].map(id => ({ id, cwd: dir, createdAt: 0 }))
+    const agents = new Map()
+    const observed = [], disposed = []
+    const { activateSettings, registry, readCounts } = makeCtx({
+      headers, archivedIds: [], agents,
+      sessionPersistence: { list: async () => {
+        agents.set('busy', { status: 'running' })
+        registry.state.archivedSessionIds = ['restored']
+        await registry.unarchiveSession('restored')
+        return headers.map(header => ({ header, location: { path: file } }))
+      } },
+      observeSession: async (id, options) => {
+        observed.push([id, options])
+        return { cursor: 2, persistedEventCount: id === 'blank' ? 0 : 1, [Symbol.dispose]() { disposed.push(id) } }
+      },
+    })
+    activateSettings()
+    await waitFor(() => registry.archiveCalls.includes('stale'))
+    assert.deepEqual(registry.archiveCalls, ['stale'])
+    assert.deepEqual(observed, ['blank', 'stale'].map(id => [id, { projectionMode: 'none' }]))
+    assert.deepEqual(disposed, ['blank', 'stale'])
+    assert.equal(readCounts.size, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('0.2.2 形态:settings 无 register 时启动自愈与全量补扫仍执行', skipMissingDeps, async () => {
@@ -1635,8 +1735,9 @@ test('自动归档评估:超时不提前释放门闩,旧批次收尾后不再归
 
 // Given 宿主 listSessions 永不落定, When 超时软中止后再过一档硬上界,
 // Then 作废旧代释放门闩,下一轮可启动且旧代不得归档
-test('自动归档评估:宿主永不落定后硬上界释放门闩', skipMissingDeps, async () => {
+test('自动归档评估:宿主永不落定后硬上界释放门闩', skipMissingDeps, async (t) => {
   const previousTimeout = indexModule.evaluationRuntime.timeoutMs
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   try {
     indexModule.evaluationRuntime.timeoutMs = 20
     let scans = 0
@@ -1657,30 +1758,34 @@ test('自动归档评估:宿主永不落定后硬上界释放门闩', skipMissin
       domain: makeDomain([]),
     })
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => scans === 1)
-    await new Promise((resolve) => setTimeout(resolve, 70))
+    assert.equal(scans, 1)
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
+    assert.ok(bundle.logger.warns.some((message) => message.includes('评估超时')))
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
     assert.ok(bundle.logger.warns.some((message) => message.includes('硬上界')), '硬上界必须落日志')
     // 旧 work 仍挂起,但门闩已被硬上界释放:下一轮可以启动并占住门闩
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => scans === 2)
+    assert.equal(scans, 2)
     // 释放旧 work:旧代 current() 恒假,不得归档,也不得清掉新代门闩
     releaseFirst()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await new Promise((resolve) => setImmediate(resolve))
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(scans, 2, '旧代 finally 不得清掉新代门闩')
     releaseSecond()
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await new Promise((resolve) => setImmediate(resolve))
     assert.deepEqual(bundle.registry.archiveCalls, [], '旧代不得归档,下一轮无可归档项')
   } finally {
     indexModule.evaluationRuntime.timeoutMs = previousTimeout
+    t.mock.timers.reset()
   }
 })
 
 // Given 硬上界已作废旧代且新代仍挂起, When 旧 work 迟到收尾并尝试触发第三代,
 // Then 旧代 finally 不得清掉新代门闩,第三代仍被拦
-test('自动归档评估:硬上界后旧代迟到 finally 不清新代门闩', skipMissingDeps, async () => {
+test('自动归档评估:硬上界后旧代迟到 finally 不清新代门闩', skipMissingDeps, async (t) => {
   const previousTimeout = indexModule.evaluationRuntime.timeoutMs
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   try {
     indexModule.evaluationRuntime.timeoutMs = 20
     const calls = []
@@ -1698,22 +1803,25 @@ test('自动归档评估:硬上界后旧代迟到 finally 不清新代门闩', s
       domain: makeDomain([]),
     })
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => calls.length === 1)
-    await new Promise((resolve) => setTimeout(resolve, 70))
+    assert.equal(calls.length, 1)
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
+    assert.ok(bundle.logger.warns.some((message) => message.includes('评估超时')))
+    t.mock.timers.tick(indexModule.evaluationRuntime.timeoutMs)
     assert.ok(bundle.logger.warns.some((message) => message.includes('硬上界')), '硬上界必须落日志')
     // 硬上界释放后启动新代并挂起
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await waitFor(() => calls.length === 2)
+    assert.equal(calls.length, 2)
     // 旧代迟到收尾:新代仍未落定,第三代触发必须仍被门闩拦住
     gates[0]()
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await new Promise((resolve) => setImmediate(resolve))
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(calls.length, 2, '旧代 finally 不得清掉新代门闩')
     gates[1]()
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await new Promise((resolve) => setImmediate(resolve))
   } finally {
     indexModule.evaluationRuntime.timeoutMs = previousTimeout
+    t.mock.timers.reset()
   }
 })
 
@@ -1784,7 +1892,7 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
   try {
     const domain = makeDomain(['s1'])
     const workspace = makeWorkspace('C:\\x', ['s1'])
-    const { handlers, ledger, registry } = makeCtx({
+    const { handlers, ledger, registry, emitted } = makeCtx({
       archivedIds: ['s1'],
       headers: [HEADER],
       agents: IDLE_S1,
@@ -1807,6 +1915,8 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
     // 取消归档走官方 unarchiveSession:注册表快照为事实源,域不再被插件直写
     assert.deepEqual(registry.state.archivedSessionIds, [])
     assert.deepEqual(workspace.sessionIds, [])
+    // 删除完成同时通知客户端移除 live 列表行,否则工作区/归档清空后前端仍显示残留
+    assert.deepEqual(emitted.filter((item) => item.event === 'api-session/removed').map((item) => item.args), [['s1']])
   } finally {
     await artifact.cleanup()
   }
@@ -1934,7 +2044,7 @@ test('删除:回收站与回收区均失败时拒绝且台账不写', skipMissin
 test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 重删场景)', skipMissingDeps, async () => {
   const domain = makeDomain([])
   const workspace = makeWorkspace('C:\\x', ['s1'])
-  const { handlers, ledger } = makeCtx({
+  const { handlers, ledger, emitted } = makeCtx({
     // 幽灵会话已不在归档集合:残留清理不要求归档资格,但要求台账有记录
     // (首删已记录,重删走幽灵收尾)
     archivedIds: [],
@@ -1957,6 +2067,7 @@ test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 
   // 残留清理仍解除工作区关联与归档集合(幂等)
   assert.deepEqual(workspace.sessionIds, [])
   assert.deepEqual(domain.state.archivedSessionIds, [])
+  assert.deepEqual(emitted.filter((item) => item.event === 'api-session/removed').map((item) => item.args), [['s1']])
 })
 
 // Given 探测时目录仍在、处置时产物已消失(trash 非零退出后回收区 rename ENOENT),

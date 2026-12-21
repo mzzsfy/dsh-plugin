@@ -38,7 +38,7 @@ function makeReq({ method = 'POST', body, headers = {} } = {}) {
   }
 }
 
-async function makeHarness({ settings } = {}) {
+async function makeHarness({ settings, value = {} } = {}) {
   const routes = new Map()
   const handlers = new Map()
   const sections = []
@@ -52,8 +52,10 @@ async function makeHarness({ settings } = {}) {
   }
   // undefined 用默认桩;null 表示宿主未提供 settings 服务
   const settingsService = settings === undefined ? {
-    async update(namespace, patch) {
-      writes.push({ namespace, patch })
+    describe: () => [{ ns: 'keep-working', value, revision: writes.length }],
+    async update(namespace, patch, revision) {
+      writes.push({ namespace, patch, revision })
+      value = { ...value, ...patch }
       return patch
     },
   } : settings
@@ -81,7 +83,7 @@ async function makeHarness({ settings } = {}) {
     inject: (deps, fn) => {
       const stub = {
         effect: (factory) => factory(),
-        on: () => () => {},
+        on: ctx.on,
         webServer: {
           register: (route) => {
             routes.set(route.path, route.handler)
@@ -99,6 +101,83 @@ async function makeHarness({ settings } = {}) {
 }
 
 const PATH = '/api/keep-working/config'
+
+async function post(handler, body) {
+  const res = makeRes()
+  await handler(makeReq({ body, headers: { 'content-type': 'application/json' } }), res)
+  return res
+}
+
+test('目标开关不一致时 GET 与无关保存如实回读,不允许直接改 resumeGoals', async () => {
+  const { handler, writes } = await makeHarness({ value: { resumeGoals: false, resumePausedGoals: true } })
+  const get = makeRes()
+  await handler(makeReq({ method: 'GET' }), get)
+  const saved = await post(handler, { scanLimit: 1, freshMs: 0, resumeGoals: true, backoffFactor: 7, unknown: 0 })
+  assert.deepEqual(writes.map(({ patch }) => patch), [{ scanLimit: 1, freshMs: 0 }])
+  for (const { status, payload } of [get, saved]) {
+    assert.equal(status, 200)
+    assert.equal(Object.keys(payload.value).length, 27)
+    assert.equal(payload.value.resumeGoals, false)
+    assert.equal(payload.value.resumePausedGoals, true)
+  }
+  assert.equal(Object.keys(get.payload.defaults).length, 19)
+  assert.equal(Object.hasOwn(get.payload.defaults, 'resumeGoals'), false)
+})
+
+test('显式编辑目标开关时只写一次,两个目标键同步且不能被直传值覆盖', async () => {
+  const { handler, writes } = await makeHarness()
+  for (const [revision, enabled] of [false, true].entries()) {
+    const res = await post(handler, { resumePausedGoals: enabled, resumeGoals: !enabled })
+    const patch = { resumePausedGoals: enabled, resumeGoals: enabled }
+    assert.equal(res.status, 200)
+    assert.deepEqual(writes[revision], { namespace: 'keep-working', patch, revision })
+    assert.equal(res.payload.value.resumeGoals, enabled)
+    assert.equal(res.payload.value.resumePausedGoals, enabled)
+  }
+  assert.equal(writes.length, 2)
+})
+
+test('只有未知字段或非面板字段不调用设置更新', async () => {
+  const { handler, writes } = await makeHarness()
+  const res = await post(handler, { resumeGoals: false, retryableErrorPatterns: 42, unknown: null })
+  assert.equal(res.status, 200)
+  assert.equal(res.payload.value.resumeGoals, true)
+  assert.equal(writes.length, 0)
+})
+
+test('面板非法输入整批拒绝,合法字段也不写入', async () => {
+  const { handler, writes } = await makeHarness()
+  const invalid = [
+    { resumePausedGoals: 'false' }, { scanOnBoot: 0 }, { closureText: null }, { restartText: [] },
+    { graceMs: 300_001 }, { cooldownMs: 3_600_001 }, { freshMs: 604_800_001 },
+    { graceMs: -0.1 }, { cooldownMs: '10' }, { freshMs: null },
+  ]
+  for (const key of ['maxConsecutive', 'maxGoalFailures', 'scanLimit']) {
+    for (const value of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '2']) invalid.push({ [key]: value })
+  }
+  for (const patch of invalid) {
+    const res = await post(handler, { paused: true, ...patch })
+    assert.equal(res.status, 400, JSON.stringify(patch))
+    assert.equal(res.payload.ok, false)
+  }
+  assert.equal((await post(handler, '{"freshMs":1e999}')).status, 400)
+  assert.equal(writes.length, 0)
+})
+
+test('面板允许计数边界、零和小数时长,空白模板回读默认值', async () => {
+  const { handler } = await makeHarness()
+  for (const patch of [
+    { maxConsecutive: 1, maxGoalFailures: 1, scanLimit: Number.MAX_SAFE_INTEGER },
+    { graceMs: 0, cooldownMs: 0, freshMs: 0 },
+    { graceMs: 0.25, cooldownMs: 2.5, freshMs: 3.75 },
+    { graceMs: 300_000, cooldownMs: 3_600_000, freshMs: 604_800_000 },
+  ]) {
+    const res = await post(handler, { ...patch, restartText: '  ' })
+    assert.equal(res.status, 200)
+    for (const [key, value] of Object.entries(patch)) assert.equal(res.payload.value[key], value)
+    assert.equal(res.payload.value.restartText, '[keepWork] 继续,dsh已重启')
+  }
+})
 
 test('接线:同源 JSON 写入生效', async () => {
   const { handler, writes } = await makeHarness()
@@ -237,6 +316,22 @@ test('真实 socket:70KB 请求体回 413 且不写设置', async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('两类热更事件合批,引擎和扫描每批只读一次设置并解箱一次', async () => {
+  let reads = 0
+  let unboxes = 0
+  const settings = { describe() {
+    reads++
+    return [{ ns: 'keep-working', value: { paused: { get: () => ++unboxes > 1 } } }]
+  } }
+  const { handlers } = await makeHarness({ settings })
+  assert.equal(reads, 1)
+  handlers.get('settings/document-updated')('keep-working')
+  handlers.get('loader/volatile-update')()
+  await Promise.resolve()
+  assert.equal(reads, 2)
+  assert.equal(unboxes, 2)
 })
 
 test('接线:loader/volatile-update 不重新注册提示词段', async () => {

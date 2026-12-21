@@ -13,6 +13,14 @@ import { scanPackages } from './route-gate-scan.mjs'
 const PACKAGES = fileURLToPath(new URL('../packages/', import.meta.url))
 const GATE_COPY = fileURLToPath(new URL('../packages/dsh-usage-panel/src/route-gate.mjs', import.meta.url))
 
+// 真实仓库的扫描在一份测试里会被多条用例各跑一次,文件树在同一进程内不变,
+// 只扫一次即可(全仓遍历十份副本包,单次十几秒,重复三次就是这笔预算的大头)
+let scannedReal = null
+const realScan = () => {
+  if (scannedReal === null) scannedReal = scanPackages(PACKAGES)
+  return scannedReal
+}
+
 function copies() {
   const found = []
   for (const name of readdirSync(PACKAGES).sort()) {
@@ -34,8 +42,7 @@ const REGISTRATION_EXCEPTIONS = [
   },
 ]
 
-function audit(root, exceptions = REGISTRATION_EXCEPTIONS) {
-  const scan = scanPackages(root)
+function audit(root, exceptions = REGISTRATION_EXCEPTIONS, scan = scanPackages(root)) {
   const problems = []
   const matched = new Map(exceptions.map((entry, index) => [index, 0]))
   for (const [pkg, result] of scan) {
@@ -66,7 +73,7 @@ function audit(root, exceptions = REGISTRATION_EXCEPTIONS) {
 
 test('每个有路由的包都带 route-gate.mjs,且副本逐字节一致', () => {
   // 结构性推导"哪些包该带副本":有 route 类型注册点的包必须带,只有 upgrade 面的不要求
-  const scan = scanPackages(PACKAGES)
+  const scan = realScan()
   const missing = []
   for (const [name, result] of scan) {
     const hasRoute = result.registrations.some((registration) => registration.kind === 'route')
@@ -93,8 +100,8 @@ test('每个有路由的包都带 route-gate.mjs,且副本逐字节一致', () =
 
 test('副本必须把闸门自身异常判为拒绝,不得 fail-open', () => {
   for (const item of copies()) {
-    assert.match(item.text, /catch \{\s*\/\/[^]*?rejection = (?:403|DEFAULT_REJECTION)/, `${item.name} 的 catch 分支未按 403 拒绝`)
-    assert.doesNotMatch(item.text, /rejection = undefined\s*\n\s*\}\s*\n\s*if \(rejection === undefined\) return false/)
+    assert.match(item.text, /catch \{\s*\/\/[^]*?admission = \{ kind: 'deny', status: DEFAULT_REJECTION \}/, `${item.name} 的 catch 分支未按 403 拒绝`)
+    assert.doesNotMatch(item.text, /admission = undefined\s*\n\s*\}\s*\n\s*if \(admission === undefined\) return false/)
   }
 })
 
@@ -116,13 +123,17 @@ function strictRes() {
   return res
 }
 
-const ctxReturning = (requestRejection) => ({ get: (name) => (name === 'connection' ? { requestRejection } : undefined) })
+const ctxReturning = (admission) => ({
+  get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
+  bail: () => (typeof admission === 'function' ? admission() : admission),
+})
 
 test('拒绝值非整数/越界时显式 403 并 end;整数 4xx-5xx 按码;undefined 放行', async () => {
   const rejected = [
     ['null', () => null, 403],
     ['0', () => 0, 403],
-    ['对象', () => ({ status: 401 }), 403],
+    ['对象带合法 status', () => ({ status: 401 }), 401],
+    ['对象无 status', () => ({ foo: 1 }), 403],
     ['Promise', () => Promise.resolve(401), 403],
     ['字符串', () => '401', 403],
     ['布尔', () => true, 403],
@@ -131,29 +142,33 @@ test('拒绝值非整数/越界时显式 403 并 end;整数 4xx-5xx 按码;undef
     ['越界 399', () => 399, 403],
     ['越界 600', () => 600, 403],
     ['闸门抛错', () => { throw new Error('boom') }, 403],
-    ['400', () => 400, 400],
-    ['401', () => 401, 401],
-    ['429', () => 429, 429],
-    ['599', () => 599, 599],
+    ['deny 400', () => ({ kind: 'deny', status: 400 }), 400],
+    ['deny 401', () => ({ kind: 'deny', status: 401 }), 401],
+    ['deny 429', () => ({ kind: 'deny', status: 429 }), 429],
+    ['deny 599', () => ({ kind: 'deny', status: 599 }), 599],
+    ['deny 无 status', () => ({ kind: 'deny' }), 403],
+    ['allow 无 peer', () => ({ kind: 'allow' }), 503],
+    ['allow peer 已中止', () => ({ kind: 'allow', peer: { signal: { aborted: true } } }), 401],
   ]
   for (const item of copies()) {
     const gate = await import(pathToFileURL(item.path).href)
-    for (const [label, requestRejection, expected] of rejected) {
+    for (const [label, admission, expected] of rejected) {
       const res = strictRes()
       let blocked
-      assert.doesNotThrow(() => { blocked = gate.rejectUnadmitted(ctxReturning(requestRejection), { headers: {} }, res) },
-        `${item.name} ${label}: 非 undefined 拒绝值不得让 writeHead 抛错`)
-      assert.equal(blocked, true, `${item.name} ${label}: 非 undefined 必须中断请求`)
+      assert.doesNotThrow(() => { blocked = gate.rejectUnadmitted(ctxReturning(admission), { headers: {} }, res) },
+        `${item.name} ${label}: 非法拒绝值不得让 writeHead 抛错`)
+      assert.equal(blocked, true, `${item.name} ${label}: 非放行必须中断请求`)
       assert.equal(res.status, expected, `${item.name} ${label}: 状态码应为 ${expected}`)
       assert.equal(res.ended, 1, `${item.name} ${label}: 必须 end 一次`)
-      assert.equal(res.body, expected === 401 ? 'unauthorized' : 'forbidden', `${item.name} ${label}: 响应体`)
+      const body = expected === 401 ? 'unauthorized' : expected === 503 ? 'service unavailable' : 'forbidden'
+      assert.equal(res.body, body, `${item.name} ${label}: 响应体`)
     }
     for (const [label, ctx] of [
       ['服务缺失', { get: () => undefined }],
-      ['无 requestRejection', { get: () => ({}) }],
+      ['无 bail', { get: () => ({}) }],
     ]) {
       const res = strictRes()
-      assert.equal(gate.rejectUnadmitted(ctx, { headers: {} }, res), false, `${item.name} ${label}: undefined 必须放行`)
+      assert.equal(gate.rejectUnadmitted(ctx, { headers: {} }, res), false, `${item.name} ${label}: 无 bail 必须放行`)
       assert.equal(res.ended, 0, `${item.name} ${label}: 放行不得写响应`)
     }
   }
@@ -161,7 +176,7 @@ test('拒绝值非整数/越界时显式 403 并 end;整数 4xx-5xx 按码;undef
 
 test('每条路由注册点都必须接闸门:注释、空文件、只放副本一律不得绿', (t) => {
   // 1) 真实仓库:逐条注册点审计(例外只允许 REGISTRATION_EXCEPTIONS 精确命中的面)
-  const real = audit(PACKAGES)
+  const real = audit(PACKAGES, REGISTRATION_EXCEPTIONS, realScan())
   assert.deepEqual(real.problems, [], real.problems.join('\n'))
   // 扫描包数不写死:它由"带了副本的包 + 直接注册过的包"推导而来,加减包自动适配
   assert.ok(real.scan.size > 0, '扫描器没有扫到任何包,扫描路径可能失效')

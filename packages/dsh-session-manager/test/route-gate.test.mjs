@@ -1,11 +1,22 @@
-// 宿主闸门 + 写路由同源守卫:插件路由必须回问 connection,POST 必须同源且 JSON
+// 宿主闸门 + 写路由同源守卫:插件路由经 webserver/authorize bail 事件回问宿主认证,
+// POST 必须同源且 JSON
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { rejectCrossOrigin, rejectNonJson, rejectUnadmitted, withRouteGate } from '../src/route-gate.mjs'
 
-function ctxWith(connection) {
-  return { get: (name) => (name === 'connection' ? connection : undefined) }
+// 0.3.0-rc.4 宿主:connection 已无 requestRejection,认证入口是 webserver/authorize bail 事件
+function ctxWith(admission) {
+  const state = { calls: [] }
+  const ctx = {
+    get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
+    bail: (subject, event, request, policy) => {
+      state.calls.push({ subject, event, request, policy })
+      return typeof admission === 'function' ? admission(request, policy) : admission
+    },
+    state,
+  }
+  return ctx
 }
 
 function makeRes() {
@@ -25,35 +36,83 @@ function req(method, headers) {
   return { method, headers: headers || {} }
 }
 
-test('G1 无 connection 服务时放行', () => {
+test('G1 无 bail(精简上下文)时放行', () => {
   const res = makeRes()
-  assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), false)
+  assert.equal(rejectUnadmitted({ get: () => undefined }, { headers: {} }, res), false)
   assert.equal(res.ended, false)
 })
 
-test('G2 宿主拒绝时按状态码回纯文本', () => {
-  for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden']]) {
+test('G2 宿主拒绝(deny)时按状态码回纯文本', () => {
+  for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden'], [503, 'service unavailable']]) {
     const res = makeRes()
-    assert.equal(rejectUnadmitted(ctxWith({ requestRejection: () => status }), { headers: {} }, res), true)
+    const ctx = ctxWith({ kind: 'deny', status })
+    assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
     assert.equal(res.status, status)
     assert.equal(res.body, text)
+    assert.equal(ctx.state.calls.length, 1)
+    assert.equal(ctx.state.calls[0].event, 'webserver/authorize')
+    assert.equal(ctx.state.calls[0].policy, 'required')
   }
 })
 
-test('G3 闸门抛错按拒绝处理,不把故障当认证通过', () => {
+test('G3 宿主允许(allow)须携带存活 Peer 才放行', () => {
   const res = makeRes()
-  const ctx = ctxWith({ requestRejection: () => { throw new Error('boom') } })
+  const alive = makeRes()
+  const ctx = ctxWith({ kind: 'allow', peer: { signal: { aborted: false } } })
+  assert.equal(rejectUnadmitted(ctx, { headers: {} }, alive), false)
+  assert.equal(alive.ended, false)
+  const noPeer = ctxWith({ kind: 'allow' })
+  assert.equal(rejectUnadmitted(noPeer, { headers: {} }, res), true)
+  assert.equal(res.status, 503)
+  const aborted = makeRes()
+  const ctxAborted = ctxWith({ kind: 'allow', peer: { signal: { aborted: true } } })
+  assert.equal(rejectUnadmitted(ctxAborted, { headers: {} }, aborted), true)
+  assert.equal(aborted.status, 401)
+})
+
+test('G3b 同进程有 handler 但无人裁决时应拒绝,不放行', () => {
+  const res = makeRes()
+  const ctx = ctxWith({ kind: 'deny', status: 503 })
+  assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
+  assert.equal(res.status, 503)
+})
+
+test('G4 闸门抛错按拒绝处理,不把故障当认证通过', () => {
+  const res = makeRes()
+  const ctx = ctxWith(() => { throw new Error('boom') })
   assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
   assert.equal(res.status, 403)
 })
 
-test('G4 withRouteGate 拒绝时业务不执行,放行时透传', async () => {
+test('G5 非整数/非法拒绝码一律收敛为 403,不写坏状态行', () => {
+  for (const admission of [null, 0, {}, { kind: 'deny', status: '401' }, { kind: 'deny', status: NaN }]) {
+    const res = makeRes()
+    assert.equal(rejectUnadmitted(ctxWith(admission), { headers: {} }, res), true, JSON.stringify(admission))
+    assert.equal(res.status, 403)
+  }
+})
+
+test('G6 回问请求必须是 WebAuthRequest 形状(headers/method/url/transport)', () => {
+  let captured
+  const ctx = {
+    get: (name) => (name === 'webServer' ? {} : undefined),
+    bail: (subject, event, request) => { captured = { subject, event, request }; return { kind: 'allow' } },
+  }
+  rejectUnadmitted(ctx, { method: 'POST', headers: { host: 'h' }, url: '/api/session-manager/delete' }, makeRes())
+  assert.equal(captured.event, 'webserver/authorize')
+  assert.equal(captured.request.method, 'POST')
+  assert.equal(captured.request.transport, 'http')
+  assert.equal(captured.request.url.pathname, '/api/session-manager/delete')
+  assert.deepEqual(captured.request.headers, { host: 'h' })
+})
+
+test('G7 withRouteGate 拒绝时业务不执行,放行时透传', async () => {
   let called = 0
-  const blocked = withRouteGate(ctxWith({ requestRejection: () => 401 }), async () => { called += 1 })
+  const blocked = withRouteGate(ctxWith({ kind: 'deny', status: 401 }), async () => { called += 1 })
   await blocked(req('POST', { 'content-type': 'application/json' }), makeRes())
   assert.equal(called, 0)
   const seen = []
-  const pass = withRouteGate(ctxWith(undefined), async (request, response) => { seen.push(request, response) })
+  const pass = withRouteGate(ctxWith({ kind: 'allow', peer: { signal: { aborted: false } } }), async (request, response) => { seen.push(request, response) })
   const request = req('GET', {})
   const res = makeRes()
   await pass(request, res)
@@ -105,7 +164,7 @@ test('C5 content-type 按 essence 精确比较:子串混入的伪装形态一律
 
 test('C6 withRouteGate:POST 跨源先于业务;GET 不受 Origin/JSON 约束', async () => {
   let called = 0
-  const handler = withRouteGate(ctxWith(undefined), async () => { called += 1 })
+  const handler = withRouteGate(ctxWith({ kind: 'allow', peer: { signal: { aborted: false } } }), async () => { called += 1 })
   const cross = makeRes()
   await handler(req('POST', { host: '127.0.0.1:3080', origin: 'http://evil.example', 'content-type': 'application/json' }), cross)
   assert.equal(cross.status, 403)

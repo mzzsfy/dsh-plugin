@@ -5,13 +5,14 @@
  * 判定尾部状态、再按需 resume。
  */
 
-import { closureVerdict, declaredClosure, tailAssistantText } from './closure.mjs'
+import { closureVerdict, matchMarker, tailAssistantText } from './closure.mjs'
 import { isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
-import { goalOwnsRecovery, goalResumable, interruptedBoundary, rearmGoal } from './goal.mjs'
-import { RESUME_SOURCE, submitRecovery, tailInbox, QUEUED_RESUME_TEXT, QUEUE_WAKE_TEXT, WAKE_SOURCE } from './inbox.mjs'
+import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
+import { hasPendingHuman, pendingAfterFailure, RESUME_SOURCE, submitRecovery, tailInbox, QUEUED_RESUME_TEXT } from './inbox.mjs'
+import { listFreshSessions, listFreshByDirectory } from './discovery.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
-import { appendFileSync, readdirSync, statSync } from 'node:fs'
+import { appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -23,9 +24,6 @@ const TRACE_REPEAT_MS = 60_000
 
 /** 降频表只记最近这些不同内容,避免会话 id 让表无限增长。 */
 const TRACE_MEMORY = 200
-
-/** 目标口径判定前缀:队列让位与文案分流按它识别。 */
-const GOAL_VERDICT_PREFIX = 'resume:goal:'
 
 /** 相同内容在间隔内只放行一次;会话级日志内容各带 id,天然互不影响。 */
 export function createTraceThrottle(minIntervalMs = TRACE_REPEAT_MS) {
@@ -59,8 +57,6 @@ export function tailVerdict(events, nowTime, config, inbox = tailInbox(events), 
     if (lastEnd !== undefined && lastStart !== undefined) break
   }
   const openTurn = lastStart !== undefined && (lastEnd === undefined || lastStart.seq > lastEnd.seq)
-  const boundaryAt = openTurn ? (events.at(-1)?.time ?? 0) : (lastEnd?.time ?? 0)
-  const tailAt = Math.max(boundaryAt, inbox.lastAt)
   if (!openTurn && lastEnd === undefined) {
     if (inbox.content > 0) {
       if (freshWindow && inbox.lastAt < nowTime - config.freshMs) return 'skip:超出时间窗口'
@@ -71,36 +67,30 @@ export function tailVerdict(events, nowTime, config, inbox = tailInbox(events), 
   // 等子任务补的收尾边界:结案凭据成立,但驱动它的回调已随上一进程消失
   const declared = openTurn ? undefined : lastEnd.data?.declared
   // 排队消息自带时间:上一回合可能早已结束,重启前才入队的消息仍是新鲜输入
-  const touchedAt = Math.max(tailAt, inbox.lastAt)
+  const boundaryAt = openTurn ? (events.at(-1)?.time ?? 0) : (lastEnd.time ?? 0)
+  const touchedAt = Math.max(boundaryAt, inbox.lastAt)
   if (freshWindow && touchedAt < nowTime - config.freshMs && declared === undefined) return 'skip:超出时间窗口'
   const reason = openTurn ? {} : (lastEnd.data?.reason ?? {})
   // 用户主动取消优先于排队消息:这是人的决定,不能被队列改写
   if (reason.kind === 'aborted' && !isHostCancel(reason)) return 'skip:用户取消'
   // 有排队消息必须唤醒;结案标记不能让消息永远留在 durable inbox
   if (inbox.count > 0) return 'resume:queued'
-  const turn = openTurn ? lastStart.data.turn : lastEnd.data.turn
-  // 被宿主打断的回合不认任何结案凭据:可能杀在工具中途,标记与交付都不能证明过程完整
-  const interruptedLike = openTurn || reason.kind === 'interrupted' || isHostCancel(reason)
-  // 与实时路径同一判定:只认末行标记
-  const verdict = turn === undefined ? undefined : closureVerdict(events, turn)
-  if (!interruptedLike && verdict?.closed === true && reason.kind === 'completed' && declared === undefined) return 'skip:已结案'
-  if (!interruptedLike && turn !== undefined && declaredClosure(events, turn) && declared === undefined) return 'skip:已结案'
-  if (openTurn) return 'resume:interrupted'
-  if (declared !== undefined) return 'resume:interrupted'
+  // 宿主中断、未闭合或仍待回调收尾的回合不认结案标记。
+  if (openTurn || declared !== undefined || reason.kind === 'interrupted' || isHostCancel(reason)) return 'resume:interrupted'
+  const text = tailAssistantText(events, lastEnd.data.turn)
+  if (matchMarker(text) !== null) return 'skip:已结案'
 
   switch (reason.kind) {
     case 'completed': {
-      if (tailAssistantText(events, lastEnd.data.turn).trim() !== '') return 'skip:有可见回答'
-      return config.resumeSilentTurns ? 'resume:silent' : 'skip:无可见输出'
+      if (text.trim() !== '') return 'skip:有可见回答'
+      if (!config.resumeSilentTurns) return 'skip:无可见输出'
+      // 子回灌不单独拉起正常收尾的回合,只在空回合已需补发时改为插队。
+      return pendingAfterFailure(events).count > 0 ? 'resume:queued' : 'resume:silent'
     }
     case 'error':
       return 'resume:error'
-    case 'interrupted':
-      return 'resume:interrupted'
     case 'max-tokens':
       return 'resume:max-tokens'
-    case 'aborted':
-      return 'resume:interrupted'
     // 宿主 pre-step 被拒(维护闸门、目标预约竞争)把回合记成 blocked:拒绝发生在步边界,
     // 不是模型声明受阻;归档会话在物化前已被排除,归档闸门的拒绝不会走到这里
     case 'blocked':
@@ -110,68 +100,21 @@ export function tailVerdict(events, nowTime, config, inbox = tailInbox(events), 
   }
 }
 
-/**
- * 尾巴是否是正常收尾(不是被中断)。
- *
- * 目标恢复只看这种尾巴:被中断的回合可能停在工具中途,交目标驱动等于替它假装交接
- * 完成了;那种情况走普通的恢复重试。
- */
-export function endsCompleted(events) {
-  const boundary = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
-  return boundary?.type === 'turn/end' && boundary.data?.reason?.kind === 'completed'
-}
-
-/**
- * 冷启动判定的恢复理由;undefined 表示这个会话不归本插件恢复。
- *
- * 有目标的会话不看结案标记:目标还要做、这一轮没有走完(或正常收尾后没人接),
- * 就标 `resume:goal`,由下面统一走"交回目标驱动";人点停止、父 agent 释放或
- * 人已暂停目标才不恢复。完成与阻塞都是长期任务中的一个状态,重启后仍要交回。
- *
- * 没有目标的会话沿用尾态口径(结案、空回合、报错、截断的判断都在 tailVerdict)。
- */
-export function coldResumeReason(events, verdict, view, config) {
-  if (view === undefined || view.revision === undefined) return verdict.startsWith('resume') ? verdict : undefined
-  const boundary = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
-  if (!goalResumable(view, config)) return undefined
-  if (boundary === undefined) return verdict.startsWith('resume') ? verdict : undefined
-  // 人手动打断是人的决定:目标是长期任务,这一档先不接
-  if (boundary?.type === 'turn/end' && boundary.data?.reason?.kind === 'aborted' &&
-    !isHostCancel(boundary.data.reason)) return undefined
-  // 时间窗口与是否有目标无关:超过窗口没有动静就不算还要接
-  if (verdict === 'skip:超出时间窗口') return undefined
-  const interrupted = interruptedBoundary(boundary)
-  // 目标还在时,正常收尾本身不代表任务已结束;结案、可见回答与空回合都交回 driver
-  if (interrupted === undefined) {
-    return verdict === 'skip:已结案' || verdict === 'skip:有可见回答' ||
-      verdict === 'skip:无可见输出' || verdict === 'resume:silent'
-      ? `${GOAL_VERDICT_PREFIX}handoff` : undefined
+/** 只有 active 改变普通尾态的判定:正常收尾不补发,异常边界不认结案标记。 */
+export function coldResumeReason(events, verdict, view) {
+  const ordinary = verdict.startsWith('resume:') ? verdict : undefined
+  if (!goalOwnsRecovery(view)) return ordinary
+  const boundary = events.findLast((event) => event?.type === 'turn/start' || event?.type === 'turn/end')
+  if (!isRecoveryBoundary(boundary)) {
+    return (boundary === undefined || boundary.data?.reason?.kind === 'completed') &&
+      verdict === 'resume:queued' && hasPendingHuman(events) ? verdict : undefined
   }
-  return `${GOAL_VERDICT_PREFIX}${interrupted}`
+  if (verdict !== 'skip:已结案') return ordinary
+  const kind = boundary.data?.reason?.kind
+  return kind === 'error' || kind === 'max-tokens' ? `resume:${kind}` : 'resume:interrupted'
 }
 
-/**
- * 目标续跑的切面标记:恢复文案要落在"这不等于结案"的切面上。
- *
- * 标记按同一尾态时间落盘,不改原日志的判定口径。
- */
-function goalBoundary(events) {
-  const tail = events.at(-1)
-  const ended = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
-  return {
-    seq: (tail?.seq ?? -1) + 1,
-    time: tail?.time ?? 0,
-    type: 'turn/end',
-    data: { turn: ended?.data?.turn, reason: { kind: 'interrupted' }, declared: 'goal-resume' },
-  }
-}
-
-/**
- * 折叠目标事件,给出冷读阶段的目标视图。
- *
- * 冷扫只拿持久层快照,没有 live agent 可问 `goals.get(agent)`,所以从事件流折叠:
- * 最后一次 `goal/change` 带 `goal` 就是当前目标,`clear` 之后没有目标。
- */
+/** 从事件流折叠目标视图:最后一次带 goal 的变更生效,clear 后无目标。 */
 export function goalViewOf(events) {
   let view
   for (const event of events) {
@@ -183,53 +126,25 @@ export function goalViewOf(events) {
   return view
 }
 
-/**
- * 恢复文案:按尾部原因取对应说法。
- *
- * 冷启动扫描与实时路径分开配置:进程重启后说"dsh 已重启"是唯一能解释现状的信息,
- * 实时中断则沿用中断文案。截断 / 空回合 / 结案提醒各有专项文案,不并入重启文案。
- * 队列判定在 resume:queued 时不取这里的文案:见 queueWake。
- */
-export function resumeText(config, verdict) {
-  const reason = verdict.slice('resume:'.length)
-  if (reason === 'queued') return QUEUED_RESUME_TEXT
-  // 目标口径回落的普通恢复:按尾态语义取文案,不落重启文案
-  // (目标接回失败只说明 driver 没接下,会话并没有重启)
-  if (reason.startsWith('goal:')) {
-    return reason === 'goal:handoff'
-      ? fillTemplate(config.closureText, {})
-      : fillTemplate(config.continueTextInterrupted, {})
+/** 每次裁决优先读当前 agent 的目标,尚未物化或读取不可用时折叠事件。 */
+function currentResumeReason(ctx, agent, events, verdict) {
+  let view
+  if (agent !== undefined) {
+    try { view = ctx.get('goals')?.get(agent) } catch {}
   }
-  const template =
-    reason === 'max-tokens'
-      ? config.continueTextMaxTokens
-      : reason === 'silent'
-        ? config.continueTextSilent
-        : reason === 'closure'
-          ? config.closureText
-          : config.restartText
-  return fillTemplate(template, {})
+  return coldResumeReason(events, verdict, view ?? goalViewOf(events))
 }
 
-/**
- * 队列与尾态的取舍:整批执行与投递前复核共用同一口径。
- *
- * content 有值表示队列里还有别人的输入,本次只插一句空唤醒——它排在这批最前面,
- * 若带「继续」模型会先补上一轮,把人真正排着队的指令挤到后面;content 缺省表示
- * 该按尾态补真正的恢复文案(重启、中断、截断各取各的),插队投递。
- */
-export function queueWake(verdict, inbox) {
-  // 目标口径改写的判定同样让位于真人排队输入:有人要跑时只缺一次唤醒,
-  // 队列清空后才按相位把目标交回 driver
-  const wake = inbox.content > 0 &&
-    (verdict === 'resume:queued' || verdict.startsWith(GOAL_VERDICT_PREFIX))
-  return wake
-    ? { verdict, content: inbox.content, queued: true }
-    : { verdict, queued: verdict === 'resume:queued' }
+/** 冷扫的错误和中断用重启文案,排队、截断和空回合各用专项文案。 */
+export function resumeText(config, verdict) {
+  if (verdict === 'resume:queued') return QUEUED_RESUME_TEXT
+  if (verdict === 'resume:max-tokens') return fillTemplate(config.continueTextMaxTokens)
+  if (verdict === 'resume:silent') return fillTemplate(config.continueTextSilent)
+  return fillTemplate(config.restartText)
 }
 
 /** 跳过判定的现场事实:日志是唯一可观测面,靠它区分"结案""有回答"与"窗口外"。 */
-function skipFacts(events, config) {
+function skipFacts(events) {
   const boundary = events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
   if (boundary?.type !== 'turn/end') return 'open-turn'
   const turn = boundary.data?.turn
@@ -299,90 +214,10 @@ const SCAN_BUDGET_MS = 60_000
 /** 每检查这么多个会话让出一次事件循环。 */
 const SCAN_YIELD_BATCH = 32
 
-/** 会话持久层的落盘目录名,与宿主存储布局一致。 */
-const SESSIONS_DIR = 'sessions'
+/** 包含首次尝试;只重试没有交给引擎的暂时失败。 */
+const MAX_ATTEMPTS = 3
 
-/** 产物规范名:session.v<代际>.jsonl[.zstd],迁移中间产物与临时文件不匹配。 */
-const SESSION_GENERATION = /^session(?:\.v(\d+))?\.jsonl(?:\.[a-z0-9]+)?$/
-
-/** 会话产物路径:目录内按代际取最高的一份,避免升级后旧代际文件的旧 mtime 掩盖新写入。 */
-function findArtifact(sessionDir) {
-  let names
-  try {
-    names = readdirSync(sessionDir)
-  } catch {
-    return undefined
-  }
-  let best
-  let bestGeneration = -1
-  for (const name of names) {
-    const match = SESSION_GENERATION.exec(name)
-    if (match === null) continue
-    const generation = Number(match[1] ?? 0)
-    if (generation <= bestGeneration) continue
-    best = name
-    bestGeneration = generation
-  }
-  return best === undefined ? undefined : join(sessionDir, best)
-}
-
-/**
- * 直接扫会话目录取最近改动过的会话。
- *
- * 宿主的 `persistence.list()` 要为上千个会话逐个解析快照,固定开销接近十秒,
- * 而筛选只需要 id 与修改时间。目录扫描是百毫秒级,命中后再向持久层要头部。
- * 目录缺失(换后端或尚未落盘)时返回 undefined,由调用方走服务接口。
- * 工作区目录不可读会让快照不完整,此时 partial 为真,调用方不得据此认定"没有待恢复会话"。
- * 单个产物缺失不算:非 zstd 后端、旧代际与删除竞态都会表现为缺失,是常态而非读取失败。
- */
-export function listFreshByDirectory(config, nowTime, persistence) {
-  if (persistence !== undefined && typeof persistence.stat !== 'function') return undefined
-  const root = join(process.env.DSH_HOME || join(homedir(), '.dsh'), SESSIONS_DIR)
-  let workspaces
-  try {
-    workspaces = readdirSync(root, { withFileTypes: true })
-  } catch (error) {
-    // 根目录不存在等于"一个会话都没有",这是权威空快照而不是读取失败:
-    // 新装或被清空时若回退持久层重试,会每秒重扫到新鲜窗口耗尽
-    if (error?.code === 'ENOENT') return { items: [], partial: false }
-    return undefined
-  }
-  const cutoff = nowTime - config.freshMs
-  const fresh = []
-  let partial = false
-  for (const workspace of workspaces) {
-    if (!workspace.isDirectory()) continue
-    let entries
-    try {
-      entries = readdirSync(join(root, workspace.name), { withFileTypes: true })
-    } catch {
-      partial = true
-      continue
-    }
-    for (const entry of entries) {
-      // 宿主会话 id 不保证 session- 前缀(import-*、裸 UUID 也合法),以产物形状判定
-      if (!entry.isDirectory()) continue
-      const path = findArtifact(join(root, workspace.name, entry.name))
-      if (path === undefined) continue
-      let stat
-      try {
-        stat = statSync(path)
-      } catch {
-        continue
-      }
-      if (stat.mtimeMs < cutoff) continue
-      fresh.push({ id: entry.name, path, mtimeMs: stat.mtimeMs })
-    }
-  }
-  return { items: fresh, partial }
-}
-
-/**
- * 使用调用方给出的候选序列。
- *
- * 判定需要全量会话而非只有近期改动的几个:重启后目标会话可能早已静默,
- * 只要目标还在,就仍该恢复。目录快照里缺头部时直接问持久层。
- */
+/** 指定候选只跳过目录筛选,仍需读取会话头并检查尾态与时窗。 */
 async function listGivenSessions(ctx, teams) {
   const persistence = ctx.get('sessionPersistence')
   const items = await Promise.all(teams.map(async (sessionId) => {
@@ -392,104 +227,6 @@ async function listGivenSessions(ctx, teams) {
     return { id: sessionId, presetId: header.agentPreset, header }
   }))
   return { items: items.filter((item) => item !== undefined), source: 'explicit' }
-}
-
-/**
- * 目录里的段名取回会话 id。
- *
- * 宿主按 id 编码目录段:标题切换、fork、子会话产生的裸 UUID 目录就是 id 本身,
- * 而 `session-*` 在这类会话上的 id 可能是 `session-` 前缀加同一个 UUID。目录名
- * 与 id 不等价,所以先按目录名问一次,取不到再补一次 `session-` 前缀——猜错只会
- * 多读一次头部,猜对才不会整段漏判。
- */
-async function resolveCandidateId(persistence, directoryName) {
-  try {
-    const snapshot = await persistence.stat?.(directoryName)
-    // 头部没上报 id 或上报的就是目录名:目录名即 id
-    if (snapshot?.header !== undefined && (snapshot.header.id === undefined || snapshot.header.id === directoryName)) {
-      return { id: directoryName, snapshot }
-    }
-    const guessed = `session-${directoryName}`
-    // 目录名取不到头部:按 `session-` 前缀再问一次,这是唯一的不等价形态
-    const retried = await persistence.stat?.(guessed)
-    if (retried?.header?.id === guessed) return { id: guessed, snapshot: retried }
-    return undefined
-  } catch (error) {
-    // 读失败与"猜错 id"必须分开:服务没就绪时不能把候选静默丢掉
-    return isMissingSession(error) ? undefined : { failed: true }
-  }
-}
-
-/** 持久层对不存在 id 的拒绝:与"服务没就绪"是两回事。 */
-function isMissingSession(error) {
-  return error?.code === 'ENOENT' || error?.name === 'SessionNotFoundError' ||
-    /not found|no such session/i.test(error instanceof Error ? error.message : '')
-}
-
-/**
- * 按文件修改时间筛出候选会话。
- *
- * 存储里可能有上千个会话,逐个解码全量事件是分钟级开销;真正需要恢复的只有
- * 最近 freshMs 内被写过的那几个。优先走目录扫描,失败时回落到持久层快照。
- */
-async function listFreshSessions(ctx, config, nowTime, scanDirectory = listFreshByDirectory) {
-  const persistence = ctx.get('sessionPersistence')
-  const byDirectory = scanDirectory(config, nowTime, persistence)
-  // 没有持久层服务就拿不到 header,无法区分子会话;此时应走全量回退而不是盲恢复
-  if (byDirectory !== undefined && persistence === undefined) return undefined
-  if (byDirectory !== undefined) {
-    trace(`目录扫出 ${byDirectory.items.length} 个近期会话`)
-    // 头部里带着 preset 与父子身份,只有命中的少数会话才需要问持久层
-    let statFailed = false
-    const fresh = []
-    for (const item of byDirectory.items) {
-      const resolved = await resolveCandidateId(persistence, item.id)
-      // 服务读失败不等于该会话不存在:整批当快照不完整处理,不能据此收工
-      if (resolved?.failed === true) {
-        statFailed = true
-        trace(`读取会话头失败 ${item.id}`)
-        continue
-      }
-      const header = resolved?.snapshot?.header
-      // 没有头部就无法判定是不是子会话,跳过而不是按主会话恢复
-      if (header === undefined) continue
-      if (isDerivedSessionHeader(header)) continue
-      fresh.push({
-        id: resolved.id,
-        presetId: header?.agentPreset,
-        mtimeMs: item.mtimeMs,
-        eventCount: resolved.snapshot?.eventCount ?? 0,
-      })
-    }
-    // 先小后大:大日志解压代价高,先让小的快速出结果,再处理残留的大会话
-    fresh.sort((left, right) => left.eventCount - right.eventCount || right.mtimeMs - left.mtimeMs)
-    // 有读失败时快照不完整:既不能宣称"没有待恢复会话",也不能退回持久层重列
-    return { items: fresh, source: byDirectory.partial || statFailed ? 'partial' : 'directory' }
-  }
-
-  if (persistence === undefined || typeof persistence.list !== 'function') return undefined
-  const snapshots = await persistence.list()
-  if (!Array.isArray(snapshots)) return undefined
-  trace(`持久层快照 ${snapshots.length} 个`)
-  const cutoff = nowTime - config.freshMs
-  const fresh = []
-  for (const snapshot of snapshots) {
-    const header = snapshot?.header
-    if (header === undefined || typeof header.id !== 'string' || header.id === '') continue
-    if (isDerivedSessionHeader(header)) continue
-    const path = snapshot?.location?.path
-    if (typeof path !== 'string' || path === '') continue
-    let mtimeMs
-    try {
-      mtimeMs = statSync(path).mtimeMs
-    } catch {
-      continue
-    }
-    if (mtimeMs < cutoff) continue
-    fresh.push({ id: header.id, presetId: header.agentPreset, mtimeMs, eventCount: snapshot.eventCount ?? 0 })
-  }
-  fresh.sort((left, right) => left.eventCount - right.eventCount || right.mtimeMs - left.mtimeMs)
-  return { items: fresh, source: 'persistence' }
 }
 
 /** 全量列表回退:持久层缺席时按宿主会话索引遍历。 */
@@ -522,62 +259,31 @@ export const ARCHIVES = {
 
 /** 归档集合必须来自宿主权威服务;"没有服务"与"还没就绪"是两回事。 */
 function readArchivedSessionIds(ctx) {
-  const registry = ctx.get('workspaceRegistry')
-  if (registry === undefined) return ARCHIVES.unavailable()
-  let ids
   try {
-    ids = registry.archivedSessionIds
+    const registry = ctx.get('workspaceRegistry')
+    if (registry === undefined) {
+      return ctx.get('webServer') === undefined ? ARCHIVES.unavailable() : ARCHIVES.pending('工作区服务未装载')
+    }
+    const ids = registry.archivedSessionIds
+    if (ids === null || typeof ids?.[Symbol.iterator] !== 'function') return ARCHIVES.pending('归档集合未就绪')
+    return ARCHIVES.ready(new Set(ids))
   } catch {
     // 注册表初始化中的 getter 会抛:与"字段还没挂上"同属未就绪
     return ARCHIVES.pending('归档集合未就绪')
   }
-  // 未就绪时不能把缺失字段当空集:空集会被误读成"没有归档会话"
-  if (ids === null || typeof ids?.[Symbol.iterator] !== 'function') return ARCHIVES.pending('归档集合未就绪')
-  return ARCHIVES.ready(new Set(ids))
 }
 
-/** 提交前这一道闸门只判归属:未装载即空集,未就绪交给调用点的状态判定提前拦下。 */
+/** 归档状态暂时未知时必须留待重判,不能等同于已归档并丢弃候选。 */
 function isSessionArchived(ctx, sessionId) {
-  return readArchivedSessionIds(ctx).ids.has(sessionId)
+  const archives = readArchivedSessionIds(ctx)
+  if (archives.kind === 'pending') throw new Error(archives.reason)
+  return archives.ids.has(sessionId)
 }
 
-/**
- * 目标相位门:active 一律零干预,paused + 关闭接回按人工决定停手。
- *
- * 返回 true 时所有恢复入口(普通消息、目标接回、队列唤醒)都必须放行到下一会话;
- * 返回 false 时按相位接回目标——blocked / paused(开接回)重新武装,complete 原子重建。
- * ctx 没有 goals 服务时按无目标处理,交给普通恢复口径。
- */
-function phaseGate(ctx, agent, config) {
-  let view
-  try {
-    view = ctx.get('goals')?.get(agent)
-  } catch {
-    return false
-  }
-  if (goalOwnsRecovery(view)) return true
-  if (view?.phase === 'paused' && config.resumePausedGoals === false) return true
-  return false
-}
-
-/** 按当前 live 视图接回目标:仅 phaseGate 放行的相位会走到这里。 */
-function rearmFromLive(ctx, agent, config) {
-  let view
-  try {
-    view = ctx.get('goals')?.get(agent)
-  } catch {
-    return false
-  }
-  if (view === undefined) return false
-  return rearmGoal(ctx, agent, config, view)
-}
-
-/** 冷扫投递的消息:队列里还有别人的输入时只带一句空唤醒,其余按尾态取文案;来源分开以便下一代认得。 */
-function resumeMessage(createUserMessage, config, verdict, inbox) {
-  const waking = queueWake(verdict, inbox).content !== undefined
+function resumeMessage(createUserMessage, config, verdict) {
   return createUserMessage({
-    content: [{ type: 'text', text: waking ? QUEUE_WAKE_TEXT : resumeText(config, verdict) }],
-    source: { kind: waking ? WAKE_SOURCE : RESUME_SOURCE },
+    content: [{ type: 'text', text: resumeText(config, verdict) }],
+    source: { kind: RESUME_SOURCE },
   })
 }
 
@@ -598,14 +304,51 @@ export async function scanStoredSessions({
   scanDirectory = listFreshByDirectory,
   signal = undefined,
   isActive = undefined,
-  canDiscover = () => true,
   isRealtimeRecovering = () => false,
   recoverFromScan,
+  scanProgress: progress = {},
   /** 指定候选会话:不按修改时间筛,用于测试与按会话定位的重判。 */
   teams = undefined,
 }) {
-  const result = { listed: 0, scanned: 0, resumed: 0, complete: true, source: undefined, settled: false }
+  progress.discoveredAt ??= now()
+  const result = {
+    listed: progress.total ?? 0,
+    scanned: 0,
+    resumed: 0,
+    complete: true,
+    source: progress.source,
+    settled: false,
+    remaining: 0,
+    /** 其它代留下的交接条目数:计入未完成,不计入本代 remaining。 */
+    handoffs: 0,
+    incompleteReason: undefined,
+  }
   const deadline = Date.now() + budgetMs
+  const finish = () => {
+    // 跨代共享表不属本代:计入未完成,但单列,避免日志把别代条目算进本轮候选
+    const handedOff = new Set([...pendingTakeovers?.keys() ?? [], ...inFlightResumes?.keys() ?? []])
+    const remaining = new Set(progress.queue?.keys())
+    for (const source of [progress.failed, progress.waiting]) {
+      if (source) for (const id of source.keys()) remaining.add(id)
+    }
+    for (const id of handedOff) remaining.delete(id)
+    result.handoffs = handedOff.size
+    result.remaining = remaining.size
+    if (result.remaining > 0 || result.handoffs > 0) result.complete = false
+    return result
+  }
+  const retry = (candidate) => {
+    const { id } = candidate
+    const attempts = (candidate.attempts ?? 0) + 1
+    if (attempts < MAX_ATTEMPTS) {
+      progress.queue.set(id, { ...candidate, attempts })
+      return
+    }
+    progress.failed ??= new Set()
+    progress.failed.add(id)
+    pendingTakeovers?.delete(id)
+    trace(`会话 ${id} 扫描重试耗尽`)
+  }
   const diagnostic = (level, message) => {
     try { ctx.logger?.[level]?.(message) } catch {}
   }
@@ -614,11 +357,12 @@ export async function scanStoredSessions({
   const stop = () => {
     result.complete = false
     result.cancelled = true
-    return result
+    result.incompleteReason = '已取消'
+    return finish()
   }
   function submitText(sessionId, agent, cursor, events, message, queued, strict = true) {
     const submit = () => {
-      // 提交前最后一道归档闸门:拿不到权威集合照样投递,服务缺席时集合恒空
+      // 实际投递前再次确认归档状态。
       if (!active() || isSessionArchived(ctx, sessionId)) return false
       // 实际发送前复核:身份与空闲是硬前置;边界只在可证时参与比对
       if (ctx.agents.get(sessionId) !== agent || isDriving(agent)) {
@@ -629,9 +373,9 @@ export async function scanStoredSessions({
         throw new Error('提交前会话切面已变化或仍在执行')
       }
       if (!active()) return false
-      // 队列投递统一走 submitRecovery:先清本插件残留唤醒,再按队头决定插队或追加
-      return submitRecovery(agent, message, queued, (reason) =>
-        diagnostic('warn', `[keep-working] ${sessionId}: ${reason}`)) === 'submitted'
+      // 投递统一走 submitRecovery:按 inbox 内容决定插队或追加,原队列消息不改写,
+      // 发送成功后由它按双开关恢复 paused 目标
+      return submitRecovery(ctx, agent, message, queued, config) === 'submitted'
     }
     // 引擎裁决原样上交:'submitted' 已投;'pending' 引擎已登记重试(journal 接管);false 未接管
     if (recoverFromScan !== undefined) return recoverFromScan?.(sessionId, events, message.id, submit) ?? false
@@ -639,14 +383,11 @@ export async function scanStoredSessions({
   }
   // 投递旧代在 resume 在途时物化出的 agent;retry 表示失败,调用方保留待重排,
   // handoff 表示旧 agent 已不可用,交回本代冷启动判定投给当前 live agent
-  const tried = new Set()
   const clearPending = (sessionId, item) => {
     if (pendingTakeovers?.get(sessionId) === item) pendingTakeovers.delete(sessionId)
   }
   const deliverPending = async (sessionId, pending) => {
     if (pendingTakeovers?.get(sessionId) !== pending) return 'drop'
-    if (tried.has(pending)) return 'retry'
-    tried.add(pending)
     const expired = () => now() - pending.at > config.freshMs
     if (expired()) return 'handoff'
     if (isRealtimeRecovering(sessionId)) return 'drop'
@@ -654,17 +395,17 @@ export async function scanStoredSessions({
       trace(`接管恢复跳过 ${sessionId}: agent 已不在`)
       return 'handoff'
     }
-    // 已有回合在跑说明存在驱动方,让给它;保留待接管项等下一轮再判
-    if (isDriving(pending.agent)) return 'retry'
+    // 已有回合在跑说明存在驱动方,让给它;保留待接管项等下一轮再判,不计重试次数
+    if (isDriving(pending.agent)) return 'yield'
     // 旧代裁决可能早已过期(设置重建/HMR 至少跨数秒):投递前重放尾态。
     // 条目寿命由 `at` 与扫描窗口判定,重放只回答"尾态是否已变",不再按事件时间筛窗。
-    let inbox
-    let verdict
+    let originalVerdict
     let observedCursor
     let observedEvents
     try {
       const observation = await query.observeSession(sessionId, { projectionMode: 'none', signal })
       try {
+        if (isDerivedSessionHeader(observation?.header)) return 'drop'
         const events = observation?.events
         if (!Array.isArray(events)) {
           trace(`接管恢复跳过 ${sessionId}: 观察面不可用`)
@@ -672,8 +413,7 @@ export async function scanStoredSessions({
         }
         observedEvents = events
         observedCursor = observation.cursor ?? events.at(-1)?.seq ?? -1
-        inbox = tailInbox(events)
-        verdict = tailVerdict(events, now(), config, inbox, false)
+        originalVerdict = tailVerdict(events, now(), config, undefined, false)
       } finally {
         observation?.[Symbol.dispose]?.()
       }
@@ -700,19 +440,17 @@ export async function scanStoredSessions({
     const archivesNow = readArchivedSessionIds(ctx)
     if (archivesNow.kind === 'pending') {
       trace(`接管恢复复核归档失败 ${sessionId}: ${archivesNow.reason}`)
-      return 'retry'
+      // 环境未就绪不是候选失败:条目保留,本轮按归档退避等待后重判
+      result.waitForArchives = true
+      return 'yield'
     }
     if (archivesNow.ids.has(sessionId)) {
       trace(`接管恢复跳过 ${sessionId}: 已归档`)
       return 'drop'
     }
-    if (!verdict.startsWith('resume')) {
-      trace(`接管恢复跳过 ${sessionId}: 尾态已变(${verdict})`)
-      return 'drop'
-    }
-    // goal 驱动方已在位(active):一票否决所有恢复,包括排队的输入
-    if (phaseGate(ctx, agent, config)) {
-      trace(`接管恢复跳过 ${sessionId}: goal 驱动方在位`)
+    const verdict = currentResumeReason(ctx, agent, observedEvents, originalVerdict)
+    if (verdict === undefined) {
+      trace(`接管恢复跳过 ${sessionId}: 复判尾态(${originalVerdict})`)
       return 'drop'
     }
     // 原子认领:同一条目只允许一个代投递一次;失败再放回待重排表
@@ -725,15 +463,9 @@ export async function scanStoredSessions({
     }
     let messageId
     try {
-      // 队列无人输入先交回 goal driver;交不回(无目标/接回失败)按普通恢复补消息
-      if (inbox.count === 0 && rearmFromLive(ctx, agent, config)) {
-        result.resumed += 1
-        trace(`新代接管恢复(goal) ${sessionId}`)
-        return 'delivered'
-      }
-      const message = resumeMessage(createUserMessage, config, verdict, inbox)
+      const message = resumeMessage(createUserMessage, config, verdict)
       messageId = message.id
-      const outcome = submitText(sessionId, agent, observedCursor, observedEvents, message, inbox.count > 0, false)
+      const outcome = submitText(sessionId, agent, observedCursor, observedEvents, message, verdict === 'resume:queued', false)
       if (outcome !== 'submitted') {
         if (outcome === 'pending') {
           trace(`接管恢复改由引擎重试 ${sessionId}(${outcome})`)
@@ -758,13 +490,17 @@ export async function scanStoredSessions({
   }
   trace('扫描开始')
   // 关掉扫描或全局暂停是终态,不该按秒重试到新鲜窗口耗尽
-  if (!config.scanOnBoot || config.paused) return { ...result, settled: true }
+  if (!config.scanOnBoot || config.paused) {
+    result.settled = true
+    return finish()
+  }
   if (!active()) return stop()
   const query = ctx.get('sessionQuery')
   if (query === undefined) {
     // 宿主没有会话查询面时重启恢复整体不可用,同样是终态
     trace('sessionQuery 缺失,放弃')
-    return { ...result, settled: true }
+    result.settled = true
+    return finish()
   }
   // 归档集合决定哪些会话不该被拉起。恢复是写操作,误恢复已归档会话会真的
   // 消耗额度,所以这里的方向与只读场景相反:集合未就绪就不恢复;服务根本没装载
@@ -774,70 +510,54 @@ export async function scanStoredSessions({
   if (archives.kind === 'pending') {
     trace(`归档集合未就绪,本轮不恢复: ${archives.reason}`)
     result.complete = false
-    return result
+    result.incompleteReason = '归档集合未就绪'
+    result.waitForArchives = true
+    return finish()
   }
   trace(archives.kind === 'unavailable' ? '工作区服务未装载,归档面按空集处理' : `已归档 ${archives.ids.size} 个`)
   const archived = archives.ids
-  // 上一代 resume 在途时被换代打断:物化出的 agent 已属宿主,交新代完成投递。
-  // 必须先复核归档集合,已归档会话不得因待接管项被重新拉起。
-  if (pendingTakeovers !== undefined && pendingTakeovers.size > 0) {
-    for (const [sessionId, pending] of [...pendingTakeovers]) {
-      if (!active()) return stop()
-      if (result.resumed >= config.scanLimit || Date.now() >= deadline) {
-        result.complete = false
-        return result
-      }
-      if (archived.has(sessionId)) {
-        clearPending(sessionId, pending)
-        trace(`接管恢复跳过 ${sessionId}: 已归档`)
-        continue
-      }
-      const outcome = await deliverPending(sessionId, pending)
-      // 复核与投递都是 await:卸载/换代后不得再继续消费本次结果
-      if (!active()) return stop()
-      if (outcome !== 'retry') clearPending(sessionId, pending)
-      // 已投递或被判为人的决定的会话在同一轮里不得再走判定:投递后它是空闲 live agent,会再补一条。
-      // handoff 相反:旧 agent 已不可用,必须交回本轮冷启动判定投给当前 live agent。
-      if (outcome === 'delivered' || outcome === 'drop') seen.add(sessionId)
-    }
-  }
-  const listed = teams !== undefined
-    ? await listGivenSessions(ctx, teams)
-    : await listFreshSessions(ctx, config, now(), scanDirectory)
-  if (!active()) return stop()
-  const candidates = listed?.items ?? (await listAllSessions(ctx))
-  if (!active()) return stop()
-  if (candidates === undefined) {
-    // 服务尚未就绪时没有候选可判,但在途物化落地后仍要有人补投
-    if (inFlightResumes !== undefined && inFlightResumes.size > 0) result.complete = false
-    return result
-  }
-  // 候选来源决定空列表的含义:只有目录扫描能证明"近期没有会话被写过",
-  // 持久层与全量回退的空列表都可能只是服务尚未就绪
-  result.source = listed?.source ?? 'query'
-  result.listed = candidates.length
-  // 快照不完整时扫到的只是子集,漏掉的部分无从得知
-  if (result.source === 'partial') result.complete = false
-  trace(
-    listed === undefined
-      ? `列出 ${candidates.length} 个存储会话(全量回退)`
-      : `按修改时间筛出 ${candidates.length} 个候选会话(${result.source})`,
-  )
-
-  for (const candidate of candidates) {
+  if (progress.queue === undefined) {
+    const listed = teams !== undefined
+      ? await listGivenSessions(ctx, teams)
+      : await listFreshSessions(ctx, config, progress.discoveredAt, scanDirectory, signal, trace)
     if (!active()) return stop()
-    if (result.resumed >= config.scanLimit) {
-      // 还有候选没处理,不能宣称本轮扫完
+    const candidates = listed?.items ?? (await listAllSessions(ctx))
+    if (!active()) return stop()
+    if (candidates === undefined) {
       result.complete = false
+      result.incompleteReason = '候选发现不可用'
+      result.retryDiscovery = true
+      return finish()
+    }
+    progress.queue = new Map(candidates.map((item) => [item.id, item]))
+    result.listed = progress.total = progress.queue.size
+    result.source = progress.source = listed?.source ?? 'query'
+    trace(`发现 ${result.listed} 个候选会话(${result.source})`)
+  }
+  const { queue } = progress
+  // 上代物化成功时复核交接项;失败时保留原候选,交给本代重新判定。
+  for (const [id, item] of progress.waiting ?? []) {
+    if (inFlightResumes?.has(id)) continue
+    progress.waiting.delete(id)
+    queue.set(id, item)
+  }
+  for (const id of pendingTakeovers?.keys() ?? []) {
+    if (!queue.has(id)) queue.set(id, { id, takeoverOnly: true })
+  }
+  // 每个候选每批最多一次;重试排到队尾,不能饿死尚未检查的会话。
+  const batchSize = queue.size
+  let checked = 0
+  for (const [sessionId, candidate] of queue) {
+    if (checked === batchSize) break
+    if (checked && checked % SCAN_YIELD_BATCH === 0) await new Promise((resolve) => setImmediate(resolve))
+    if (!active()) return stop()
+    if (result.resumed >= config.scanLimit || Date.now() >= deadline) {
+      result.incompleteReason = result.resumed >= config.scanLimit ? '达到本批上限' : '达到时间预算'
+      result.nextBatch = true
       break
     }
-    // 存储量可能上千,逐个解码全量事件代价高;超出本轮预算就收手,下轮接着扫
-    if (!canDiscover() || Date.now() >= deadline) {
-      result.complete = false
-      break
-    }
-    const sessionId = candidate.id
-    if (isRealtimeRecovering(sessionId)) continue
+    checked += 1
+    queue.delete(sessionId)
     // 旧代 resume 恰在本代 listSessions/stat 阻塞期间收敛:先投递,不能再被 live-agent 短路
     const pending = pendingTakeovers?.get(sessionId)
     if (pending !== undefined) {
@@ -848,11 +568,15 @@ export async function scanStoredSessions({
       }
       const outcome = await deliverPending(sessionId, pending)
       if (!active()) return stop()
-      if (outcome !== 'retry') clearPending(sessionId, pending)
+      // retry 与 yield 都保留条目:前者待重排,后者等驱动方让出
+      if (outcome !== 'retry' && outcome !== 'yield') clearPending(sessionId, pending)
       // handoff 交回下面的冷启动判定,其余结果本轮到此为止
       if (outcome === 'delivered' || outcome === 'drop') seen.add(sessionId)
+      // 让路(agent 正在跑回合)不是候选失败:不计数、不删交接条目,寿命只由 pruneTakeovers 按 freshMs 判定
+      if (outcome === 'retry') retry(candidate)
       if (outcome !== 'handoff') continue
     }
+    if (candidate.takeoverOnly || isRealtimeRecovering(sessionId)) continue
     if (isDerivedSessionHeader(candidate.header ?? { id: sessionId })) continue
     // 已 live 但空闲不构成接管:客户端打开会话就会物化 agent,判定后照常补恢复消息
     const liveAgent = ctx.agents.get(sessionId)
@@ -868,23 +592,26 @@ export async function scanStoredSessions({
     if (seen.has(sessionId)) continue
     // 前代 resume 尚未收敛:本轮跳过并保持未完成,等它完成/交接后再判定
     if (inFlightResumes?.has(sessionId)) {
-      result.complete = false
+      progress.waiting ??= new Map()
+      progress.waiting.set(sessionId, candidate)
       continue
     }
     seen.add(sessionId)
     // 只有真正裁决完(跳过或恢复成功)才保留去重登记;中止/异常路径由 finally 撤销
     let adjudicated = false
+    // 归档集合中途变为未就绪:环境问题不归候选,finally 不计重试次数
+    let awaitingArchives = false
 
     let observation
     let recoverableEvents
     let messageId
-    let observedCursor
     try {
       observation = await query.observeSession(sessionId, { projectionMode: 'none', signal })
       if (!active()) return stop()
-      let events = observation?.events
+      const events = observation?.events
       if (!Array.isArray(events)) {
         result.complete = false
+        result.incompleteReason = '会话观察不可用'
         continue
       }
       if (events.length === 0 || isDerivedSessionHeader(observation.header)) {
@@ -893,17 +620,10 @@ export async function scanStoredSessions({
       }
       result.scanned += 1
       let inbox = tailInbox(events)
-      const goalView = goalViewOf(events)
-      let verdict = tailVerdict(events, now(), config, inbox)
-      trace(`会话 ${sessionId} 事件 ${events.length} 判定 ${verdict}${verdict.startsWith('skip') ? `(${skipFacts(events, config)})` : ''}`)
-      // 有目标的会话不看结案标记:目标还要做,这一轮又是何因结束,决定它归不归恢复
-      const resumed = coldResumeReason(events, verdict, goalView, config)
-      if (resumed !== undefined && resumed !== verdict) {
-        trace(`会话 ${sessionId} 按目标口径改为 ${resumed}`)
-        verdict = resumed
-        events = [...events, goalBoundary(events)]
-      }
-      if (!verdict.startsWith('resume')) {
+      let originalVerdict = tailVerdict(events, progress.discoveredAt, config, inbox)
+      let verdict = currentResumeReason(ctx, ctx.agents.get(sessionId), events, originalVerdict)
+      trace(`会话 ${sessionId} 事件 ${events.length} 判定 ${originalVerdict}${verdict === undefined ? ` 跳过(${skipFacts(events)})` : ` 恢复(${verdict})`}`)
+      if (verdict === undefined) {
         adjudicated = true
         continue
       }
@@ -911,9 +631,11 @@ export async function scanStoredSessions({
       // 归档集合只在轮次开头快照过;observeSession 可能很慢,物化前必须复核权威集合
       const archivesNow = readArchivedSessionIds(ctx)
       if (archivesNow.kind === 'pending') {
-        trace(`归档集合复核失败,跳过 ${sessionId}: ${archivesNow.reason}`)
-        adjudicated = recoverFromScan?.(sessionId, recoverableEvents)
-        if (!adjudicated) result.complete = false
+        // 环境未就绪不是候选失败:不计重试次数,本轮按归档退避等待后重判
+        trace(`归档集合复核未就绪,留待下轮重判 ${sessionId}: ${archivesNow.reason}`)
+        result.incompleteReason = '归档集合未就绪'
+        result.waitForArchives = true
+        awaitingArchives = true
         continue
       }
       if (!active()) return stop()
@@ -955,7 +677,7 @@ export async function scanStoredSessions({
         }
         const outcome = await deliverPending(sessionId, handedOff)
         if (!active()) return stop()
-        if (outcome !== 'retry') clearPending(sessionId, handedOff)
+        if (outcome !== 'retry' && outcome !== 'yield') clearPending(sessionId, handedOff)
         if (outcome !== 'handoff') {
           adjudicated = outcome !== 'retry'
           continue
@@ -978,18 +700,14 @@ export async function scanStoredSessions({
           recoverableEvents = latestEvents
           observedCursor = latestCursor
           inbox = tailInbox(latestEvents)
-          verdict = tailVerdict(latestEvents, now(), config, inbox, false)
+          originalVerdict = tailVerdict(latestEvents, progress.discoveredAt, config, inbox, false)
         } finally {
           latest?.[Symbol.dispose]?.()
         }
       }
-      if (!verdict.startsWith('resume') || isRealtimeRecovering(sessionId, recoverableEvents) || isSessionArchived(ctx, sessionId)) {
-        adjudicated = true
-        continue
-      }
-      // goal 驱动方已在位(active):一票否决所有恢复,包括排队的输入
-      if (phaseGate(ctx, agent, config)) {
-        trace(`会话 ${sessionId} goal 驱动方在位,跳过恢复`)
+      // 物化可能改变目标相位,从原始尾态复判,不能沿用此前 active 忽略标记的结果。
+      verdict = currentResumeReason(ctx, agent, recoverableEvents, originalVerdict)
+      if (verdict === undefined || isRealtimeRecovering(sessionId, recoverableEvents) || isSessionArchived(ctx, sessionId)) {
         adjudicated = true
         continue
       }
@@ -1006,20 +724,13 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      if (inbox.count === 0 && rearmFromLive(ctx, agent, config)) {
-        result.resumed += 1
-        adjudicated = true
-        trace(`已交回 goal 驱动 ${sessionId}`)
-        diagnostic('info', `[keep-working] 重启恢复 (goal) ${sessionId}`)
-        continue
-      }
-      const message = resumeMessage(createUserMessage, config, verdict, inbox)
+      const message = resumeMessage(createUserMessage, config, verdict)
       if (!active()) return stop()
       messageId = message.id
-      // 已有输入保持原位；提交前记录消息 ID，异常时用同一条记录复核。
+      // 已有输入保持原位;提交前记录消息 ID,异常时用同一条记录复核。
       try {
         const bounded = Number.isSafeInteger(observedCursor)
-        const outcome = submitText(sessionId, agent, bounded ? observedCursor : undefined, recoverableEvents, message, inbox.count > 0, bounded)
+        const outcome = submitText(sessionId, agent, bounded ? observedCursor : undefined, recoverableEvents, message, verdict === 'resume:queued', bounded)
         if (outcome === 'pending') {
           // journal 已接管重试:裁决权归引擎,本轮按已裁决收口
           adjudicated = true
@@ -1027,14 +738,14 @@ export async function scanStoredSessions({
         }
         if (outcome === false) {
           // 引擎未接管:agent 已 live,后续轮次不会再走物化分支,必须放回待重排
-          pendingTakeovers?.set(sessionId, { sessionId, agent, inbox, verdict, at: Date.now() })
+          pendingTakeovers?.set(sessionId, { sessionId, agent, inbox, verdict, at: now() })
           result.complete = false
           continue
         }
       } catch (error) {
         // agent 已 live,后续轮次不会再走物化分支;把本次未完成的投递留待重排
         if (recoverFromScan?.(sessionId, recoverableEvents, messageId) !== 'pending') {
-          pendingTakeovers?.set(sessionId, { sessionId, agent, inbox, verdict, at: Date.now() })
+          pendingTakeovers?.set(sessionId, { sessionId, agent, inbox, verdict, at: now() })
           throw error
         }
         adjudicated = true
@@ -1052,20 +763,37 @@ export async function scanStoredSessions({
       )
       // journal 接管('pending')才算已裁决;false/undefined 不得吞掉重排,交给外层 catch 兜底
       adjudicated = recoverableEvents !== undefined && recoverFromScan?.(sessionId, recoverableEvents, messageId) === 'pending'
-      if (!adjudicated) result.complete = false
-    } finally {
-      // 中止或异常后撤销本会话的本代登记,下一轮/新代必须还能重新接管
-      if (!adjudicated) seen.delete(sessionId)
-      observation?.[Symbol.dispose]?.()
-      // 长扫描逐批让出事件循环,否则宿主在冷启动窗口内无法响应其它请求
-      if (result.scanned > 0 && result.scanned % SCAN_YIELD_BATCH === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 0))
+      if (!adjudicated) {
+        result.complete = false
+        result.incompleteReason = '会话处理失败'
       }
+    } finally {
+      // 中止或异常后撤销本会话的本代登记,下一轮/新代必须还能重新接管;
+      // 环境未就绪只撤销登记,不消耗候选的重试次数
+      if (awaitingArchives) {
+        seen.delete(sessionId)
+        if (active()) queue.set(sessionId, candidate)
+      } else if (!adjudicated) {
+        seen.delete(sessionId)
+        if (active()) retry(candidate)
+      }
+      observation?.[Symbol.dispose]?.()
     }
   }
-  // 旧代在本轮列表等待期间落下的交接若还没投递,必须重试而不是收工
-  if (pendingTakeovers !== undefined && pendingTakeovers.size > 0) result.complete = false
-  // 前代在途 resume 落地时 agent 已属于宿主,只有本代接手那次物化才能把消息补上
-  if (inFlightResumes !== undefined && inFlightResumes.size > 0) result.complete = false
-  return result
+  // 归档集合中途未就绪优先于普通重试:外层按归档退避表等待,不按秒重扫
+  if (result.waitForArchives) {
+    result.complete = false
+  } else if (queue.size || pendingTakeovers?.size) {
+    result.incompleteReason ??= '候选待下批重试'
+    result.retry = !result.nextBatch
+  } else if (inFlightResumes?.size || progress.waiting?.size) {
+    result.incompleteReason = '等待上代物化'
+    result.waitForResumes = true
+  } else if (progress.failed?.size) {
+    result.incompleteReason = '候选重试耗尽'
+  } else if (result.source === 'partial') {
+    result.complete = false
+    result.incompleteReason = '候选快照不完整'
+  }
+  return finish()
 }

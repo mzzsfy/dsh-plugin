@@ -6,9 +6,9 @@
 // (浮层默认落点),→ 向更大范围,← 返回收藏
 // 对齐 = 后台解压范围内会话产物与持久缓存合并;两次对齐最小间隔防持续解压。
 // 解压是 CPU 操作:启动零解压(历史直接读磁盘缓存),全量对齐延迟 STARTUP_DELAY
-// 再跑、只回溯最近 STARTUP_SCAN 个会话;超 MAX_ARTIFACT 的巨产物跳过——
-// 上限防的是解压耗时与事件对象内存峰值失控,非阻塞主循环;跳过线按宿主版本
-// 黑名单取值(见 isLegacyDecompressHost),对齐中连续解压占用超 SLICE 即让出 YIELD。
+// 再跑、只回溯最近 STARTUP_SCAN 个会话;旧宿主(0.1.1/0.1.2,解压无周期让出)超
+// LEGACY_MAX_ARTIFACT 的巨产物跳过,其余宿主不设线——超大会话被跳过会让其历史
+// 永久冻结在旧缓存;解压让出由宿主周期让出与对齐 SLICE/YIELD 共同保证。
 // 运行中会话(当前会话)提取结果只保留内存不落盘——产物持续变化,落盘指纹立即失效
 // 扫描窗口按主会话计(subagent 已排除):放宽到与启动回溯一致——extracts 指纹
 // 缓存使扩大窗口的持续成本仅限新会话的一次性解压,产物未变的会话零解压
@@ -18,17 +18,16 @@ export const HISTORY_INPUT_MAX_CHARS = 20 * 1000
 export const HISTORY_SCOPES = ['prompts', 'session', 'workspace', 'global']
 export const HISTORY_PROMPTS_MAX = 100
 // 提取器输出格式版本:升级即令全部 extracts 指纹缓存失效重解压(自愈补齐新格式条目);
-// 已知边界——超 MAX_ARTIFACT 的巨产物会话对齐时直接跳过,其旧版条目不随升级补齐
+// 已知边界——旧宿主超 LEGACY_MAX_ARTIFACT 的巨产物会话对齐时直接跳过,其旧版条目不随升级补齐
 export const HISTORY_EXTRACT_VERSION = 3
 export const HISTORY_ALIGN_THROTTLE_MS = 30 * 1000
 export const HISTORY_STARTUP_DELAY_MS = 30 * 1000
 export const HISTORY_STARTUP_SCAN_LIMIT = 100
 export const HISTORY_ALIGN_SLICE_MS = 200
 export const HISTORY_ALIGN_YIELD_MS = 100
-// 巨产物跳过线(压缩字节数):现役最大产物约 3.5MiB。新解压线 16MiB 留 4 倍余量,
-// 超线产物解压后可达数百 MB(压缩比约 1:3.4,事件对象再放大),内存峰值失控;
-// 旧解压线 8MiB 面向 0.1.1/0.1.2 黑名单宿主——其解压实现尚无周期让出,从严
-export const HISTORY_ALIGN_MODERN_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+// 旧解压线 8MiB 面向 0.1.1/0.1.2 黑名单宿主——其解压实现尚无周期让出,从严;
+// 现代宿主不设线:宿主解压带周期让出,对齐中连续占用超 SLICE 也让出 YIELD,
+// 巨产物会话被跳过会让其历史永久冻结在旧缓存(实测一次冻结后浮层永不再刷新)
 export const HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 // 与官方 semver 语义对齐的宽松校验:黑名单判定只取主/次/修订号,prerelease 无关
 const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)/
@@ -43,7 +42,7 @@ export function isLegacyDecompressHost(version) {
   return major === 0 && minor === 1 && (patch === 1 || patch === 2)
 }
 export function maxArtifactBytesForHost(version) {
-  return isLegacyDecompressHost(version) ? HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES : HISTORY_ALIGN_MODERN_MAX_ARTIFACT_BYTES
+  return isLegacyDecompressHost(version) ? HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES : Infinity
 }
 // 会话范围路由触发焦点对齐后就地等待的时限:首条数据可见预算(3s)内
 // 留出解压+读盘份额,超时改走轮询流式补齐

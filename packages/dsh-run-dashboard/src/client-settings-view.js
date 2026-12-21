@@ -1,0 +1,1117 @@
+// 设置区:执行目标、SDK、日志内存上限、环境探测。
+//
+// 这里只做渲染与手势,数据面全部经注入的 request 走 /targets、/sdks、/settings、/environments。
+// 与面板共用同一套 rd-* 样式,不自带样式表。
+
+import { createSdkProfiles } from './client-sdk-profiles.js'
+import {
+  DOCKER_TARGET_TYPE,
+  createDockerServers,
+  dockerServerLabelOf,
+  dockerServerFailureText,
+  dockerServerOptions,
+  dockerServersOf,
+  dockerTargetPayloadOf,
+} from './client-docker-servers.js'
+
+// 日志内存上限:设置页与后端 /settings 只用这一个键,区间由服务端回给(settings.get 的 min/max/default)
+export const LOG_MEMORY_KEY = 'logMemoryLimitMiB'
+export const LOG_MEMORY_TITLE = '日志内存上限'
+export const SETTINGS_CORRUPTED_TEXT = '全局设置文件损坏'
+
+// 容量输入的三档判定:空、非整数、越界;合法时给整数本身
+export function logMemoryParse(text, bounds) {
+  const raw = String(text ?? '').trim()
+  if (raw === '') return { ok: false, reason: 'empty', text: '请输入日志内存上限' }
+  if (/^-?\d+$/.test(raw) === false) return { ok: false, reason: 'not-integer', text: '必须是整数(MiB)' }
+  const value = Number(raw)
+  const min = bounds?.min
+  const max = bounds?.max
+  if (Number.isInteger(min) && value < min) return { ok: false, reason: 'out-of-range', text: `不能小于 ${min} MiB` }
+  if (Number.isInteger(max) && value > max) return { ok: false, reason: 'out-of-range', text: `不能大于 ${max} MiB` }
+  return { ok: true, value }
+}
+
+// 保存失败的文案:参数错的 reason 由服务端给,服务端可能用 settings/invalid 或 settings/invalid-argument,其余照码说
+export function logMemoryFailureText(reply) {
+  const code = reply?.code
+  if (code === 'settings/invalid' || code === 'settings/invalid-argument') {
+    const min = reply?.min
+    const max = reply?.max
+    if (reply?.reason === 'out-of-range' && Number.isInteger(min) && Number.isInteger(max)) {
+      return `日志内存上限必须在 ${min} 到 ${max} MiB 之间`
+    }
+    return '日志内存上限不合法'
+  }
+  if (code === 'store/corrupted') return SETTINGS_CORRUPTED_TEXT
+  return '保存失败'
+}
+
+// 新建目标只展示当前支持的访问方式;旧类型仍保留在字段表里用于已有目标回显。
+export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', DOCKER_TARGET_TYPE])
+export const LEGACY_TARGET_TYPES = Object.freeze(['docker-local', 'docker-remote'])
+const ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES])
+
+export const TARGET_FIELDS = Object.freeze({
+  local: [],
+  ssh: ['serverId', 'cwd'],
+  'wsl-bare': ['distro', 'cwd'],
+  wslc: ['image', 'cwd'],
+  docker: ['serverId', 'image', 'cwd'],
+  'docker-local': ['image', 'cwd'],
+  'docker-remote': ['sshHost', 'image', 'cwd'],
+})
+
+export const TARGET_FIELD_LABELS = Object.freeze({
+  distro: 'WSL 发行版',
+  serverId: '容器引擎',
+  image: '镜像',
+  cwd: '工作目录',
+  sshHost: 'SSH 主机',
+})
+
+// 每种类型的必填字段:与服务端 settings.mjs 的 TARGET_REQUIRED 同一清单。
+// 建目标时就地校验,避免落一条缺参数的占位目标(target.save 不拒缺参,启动时按 placeholder 拒)
+export const TARGET_REQUIRED = Object.freeze({
+  local: [],
+  ssh: ['serverId', 'cwd'],
+  'wsl-bare': ['distro', 'cwd'],
+  wslc: ['image', 'cwd'],
+  docker: ['serverId', 'image', 'cwd'],
+  'docker-local': ['image', 'cwd'],
+  'docker-remote': ['sshHost', 'image', 'cwd'],
+})
+
+// 容器类工作目录的默认值:与 targets.mjs 的 CONTAINER_WORK_ROOT 同源含义。
+// 用户没填时落这个值,消除「容器目标必须手填内部约定路径」这道坎
+export const CONTAINER_WORK_DEFAULT = '/work'
+const CONTAINER_TYPES = Object.freeze(['wslc', DOCKER_TARGET_TYPE, 'docker-local', 'docker-remote'])
+const isContainerType = (type) => CONTAINER_TYPES.includes(type)
+
+// 类型与字段的提示:placeholder 只给示例,不代替用户选择;字段为空时给占位文案
+const TARGET_TYPE_LABELS = Object.freeze({
+  local: '本机',
+  ssh: 'SSH 主机',
+  'wsl-bare': 'WSL 直连',
+  wslc: '运行容器 · WSLC',
+  docker: '运行容器',
+  'docker-local': '运行容器 · 本机 Docker',
+  'docker-remote': '运行容器 · SSH',
+})
+
+// 容器类目标的镜像与工作目录占位示例:工作目录占位写默认值,说明留空即用默认
+const FIELD_PLACEHOLDERS = Object.freeze({
+  distro: '选择 WSL 发行版',
+  serverId: '选择容器引擎',
+  image: '如 node:22-alpine',
+  cwd: `默认 ${CONTAINER_WORK_DEFAULT}`,
+  sshHost: '如 user@host',
+})
+
+// SDK 默认环境显示名:targetId 为空即绑定本机
+const LOCAL_ENV_LABEL = '本机'
+const GENERIC_SDK_TYPE = 'generic'
+const GENERIC_SDK_TYPE_LABEL = '通用 SDK'
+const MISSING_ENV_LABEL = '环境已删除'
+
+// 目标类型的区分参数:SDK 表单本身不编辑容器参数,环境选项必须带发行版/SSH 主机/镜像/容器引擎别名
+const TARGET_DETAIL_FIELDS = Object.freeze({
+  'wsl-bare': ['distro'],
+  ssh: ['sshHost', 'cwd'],
+  wslc: ['image'],
+  docker: ['serverId', 'image'],
+  'docker-local': ['image'],
+  'docker-remote': ['sshHost', 'image'],
+})
+// 容器引擎候选没有别名时给启动器代号,不把服务 ID 裸抛给用户
+const TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: 'WSLC' })
+
+const trimmedText = (value) => (typeof value === 'string' ? value.trim() : '')
+// 类型目录里的友好名称:generic 无目录项时用固定文案;目录没有该条时回退到类型标识,不把未知类型写成无区分度的占位
+export function sdkTypeLabelOf(id, profiles = []) {
+  const type = trimmedText(id)
+  if (type === '' || type === GENERIC_SDK_TYPE) return GENERIC_SDK_TYPE_LABEL
+  const found = (Array.isArray(profiles) ? profiles : []).find((item) => typeof item?.id === 'string' && item.id === type)
+  return trimmedText(found?.name) || type
+}
+
+// 目标环境的可读字段:类型友好名 + 承载参数摘要(发行版/SSH 主机/镜像/容器引擎别名)
+function targetFactsOf(target, dockerServers = []) {
+  const servers = Array.isArray(dockerServers) ? dockerServers : []
+  const type = trimmedText(target?.type)
+  const server = target?.serverId
+    ? servers.find((item) => typeof item?.serverId === 'string' && item.serverId === target.serverId)
+    : undefined
+  const serverLabel = server !== undefined
+    ? dockerServerLabelOf(server)
+    : TARGET_DOCKER_SERVER_LABEL[trimmedText(target?.serverId)] ?? ''
+  const details = (TARGET_DETAIL_FIELDS[type] ?? [])
+    .map(field => {
+      if (field === 'serverId') return serverLabel
+      if (field === 'sshHost' && server?.username) return `${server.username}@${server.sshHost}:${server.port}`
+      return trimmedText(target?.[field])
+    })
+    .filter((text) => text !== '')
+  const kind = TARGET_TYPE_LABELS[type] ?? ''
+  return { kind, details }
+}
+
+function targetSummaryOf(target, dockerServers = []) {
+  const { kind, details } = targetFactsOf(target, dockerServers)
+  return [kind, ...details].filter((part) => part !== '').join(' · ')
+}
+
+// 单个目标的环境显示:名称 + 类型与区分参数;缺名称时退到类型/参数,不暴露内部 ID
+function targetLabelOf(target, dockerServers = []) {
+  const summary = targetSummaryOf(target, dockerServers)
+  const raw = trimmedText(target?.name)
+  const name = raw === `${target?.type}-${target?.targetId?.slice(0, 6)}` || raw === target?.targetId ? '' : raw
+  return name === '' ? summary : (summary === '' ? name : `${name} · ${summary}`)
+}
+
+// SDK 所属运行环境的展示:null/空串为本机;环境存在给可读名称与参数;已删除明确提示并保留原 ID 供重新选择
+export function sdkEnvironmentLabelOf(targetId, targets = [], dockerServers = []) {
+  const id = trimmedText(typeof targetId === 'number' ? String(targetId) : targetId)
+  if (id === '') return { label: LOCAL_ENV_LABEL, state: 'local' }
+  const target = (Array.isArray(targets) ? targets : []).find((item) => item?.targetId === id)
+  if (target === undefined) return { label: `${MISSING_ENV_LABEL}（原 ID：${id}）`, state: 'missing', id }
+  return { label: targetLabelOf(target, dockerServers), state: 'target', id }
+}
+
+// 环境下拉的选项:{ value 恒为目标 ID/null 语义,label 只面向用户展示 }。
+// 同名目标由类型与参数摘要区分;已删除的原值仍留在候选里但标明缺失,不静默切回本机
+export function sdkEnvironmentOptions({ targets = [], dockerServers = [], targetId = '' } = {}) {
+  const list = Array.isArray(targets) ? targets : []
+  const current = trimmedText(targetId)
+  const known = list.some((item) => item?.targetId === current)
+  const options = [{ value: '', label: LOCAL_ENV_LABEL }]
+  for (const target of list) {
+    if (typeof target?.targetId !== 'string' || target.targetId === '') continue
+    const label = sdkEnvironmentLabelOf(target.targetId, list, dockerServers)
+    options.push({ value: target.targetId, label: label.label })
+  }
+  if (current !== '' && known === false) {
+    const missing = sdkEnvironmentLabelOf(current, list)
+    options.push({ value: current, label: missing.label })
+  }
+  return options
+}
+
+// SDK 列表行「环境 · 类型 · bin」的展示名
+export function sdkRowLabelOf({ envLabel = '', typeLabel = '', bin = '' } = {}) {
+  return [envLabel, typeLabel, bin].filter((part) => part !== '').join(' · ')
+}
+
+// 新建目标的初始草稿:每种目标都留齐字段,切换类型时不清空已填内容
+const EMPTY_DRAFT = Object.freeze({ type: 'local', name: '', serverId: '', image: '', cwd: '', distro: '', sshHost: '' })
+
+// 必填缺失的提示:字段标签 + 动作出口
+const requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`
+
+// 表单草稿转成提交给服务端的目标定义:只带这个类型用得到的字段,空值不进载荷。
+// 容器类 cwd 缺键与空串都落默认挂载点:服务端 TARGET_REQUIRED 要求 cwd,
+// 落默认后存出的目标才是可用目标;与 process.mjs 启动时的 -w 兜底同一口径
+export function targetPayloadOf(draft) {
+  if (draft?.type === DOCKER_TARGET_TYPE && draft.serverId === 'wslc') return targetPayloadOf({ ...draft, type: 'wslc' })
+  if (draft?.type === DOCKER_TARGET_TYPE) return dockerTargetPayloadOf(draft)
+  const target = { type: draft.type }
+  if (typeof draft.name === 'string' && draft.name.trim() !== '') target.name = draft.name.trim()
+  const containerType = isContainerType(draft.type)
+  for (const key of TARGET_FIELDS[draft.type] ?? []) {
+    const value = draft[key]
+    if (typeof value !== 'string') continue
+    const text = value.trim()
+    if (text !== '') target[key] = text
+    else if (key === 'cwd' && containerType) target[key] = CONTAINER_WORK_DEFAULT
+  }
+  if (containerType === true && target.cwd === undefined) target.cwd = CONTAINER_WORK_DEFAULT
+  return target
+}
+
+// 建目标前的就地校验:必填缺失给「缺哪个字段」的一句,不落占位目标。
+// cwd 对容器类不校验:留空由 targetPayloadOf 落默认挂载点
+export function targetValidationOf(draft) {
+  if (draft.type === 'ssh') {
+    if (!draft.serverId || ['local', 'wslc'].includes(draft.serverId)) return { ok: false, field: 'serverId', text: '请选择或新建 SSH 连接' }
+    if (!draft.cwd?.trim().startsWith('/') || /[\0\r\n\\]/.test(draft.cwd)) return { ok: false, field: 'cwd', text: '请填写远端项目目录的绝对路径，如 /srv/app' }
+  }
+  const containerType = isContainerType(draft.type)
+  for (const key of TARGET_REQUIRED[draft.type] ?? []) {
+    if (key === 'cwd' && containerType) continue
+    const value = draft[key]
+    if (typeof value !== 'string' || value.trim() === '') {
+      return { ok: false, field: key, text: requiredMissingText(TARGET_FIELD_LABELS[key] ?? key) }
+    }
+  }
+  return { ok: true }
+}
+
+export function targetDuplicateOf(targets, draft) {
+  const targetId = draft.targetId
+  if (typeof targetId !== 'string' || targetId.trim() === '') return null
+  return targets.find(item => item.targetId === targetId) ?? null
+}
+
+// 选择框的可选值:服务端给的候选 + 当前草稿值;当前值总在里面,手改过的值不会被选择框吞掉
+export function selectionOptions(candidates, current) {
+  const list = []
+  for (const value of [...candidates, current]) {
+    const text = typeof value === 'string' ? value.trim() : ''
+    if (text !== '' && list.includes(text) === false) list.push(text)
+  }
+  return list
+}
+
+// 选定某个 SDK 条目时,把它的 bin 目录自动带到 SDK 表单;用户已经手改过 bin 时不覆盖
+export function sdkDraftOf(item, previous, binTouched) {
+  const bin = item.bin ?? ''
+  const nextBin = binTouched === true && previous.bin.trim() !== '' ? previous.bin : bin
+  return {
+    id: item.id ?? '',
+    type: previous.type && previous.type !== 'generic' ? previous.type : item.type ?? 'generic',
+    label: item.label ?? item.id ?? '',
+    bin: nextBin,
+    targetId: typeof item.targetId === 'string' && item.targetId.trim() !== '' ? item.targetId.trim() : '',
+  }
+}
+
+export function sdkTypeOptions(sdks, current, profiles = []) {
+  return selectionOptions([...profiles.map(item => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === 'string'), GENERIC_SDK_TYPE], current)
+}
+
+// 服务端动作失败的就地文案:内部标识不直接给用户,按码译成「是什么坏了 + 下一步做什么」。
+// 键分两级:reason 级指明具体哪条记录出问题,先于笼统的 code 级命中。
+// 保存类动作失败文案带重试出口;删除类失败带重新加载出口
+const ACTION_FAILURE_TEXT = Object.freeze({
+  'reason/sdk-not-found': '此 SDK 已不存在，请重新加载列表',
+  'reason/sdk-id-invalid': 'SDK 标识不合法，请重新填写后重试',
+  'reason/sdk-bin-missing': '请先填写 SDK 的 bin 目录',
+  'reason/sdk-bin-invalid': 'SDK 的 bin 目录不合法，请填写有效路径后重试',
+  'reason/target-not-found': '所选运行环境不存在，请重新加载列表后重试',
+  'reason/platform-unsupported': '当前主机不支持所选运行环境，请重新选择后重试',
+  'reason/target-required': '运行目标参数不完整，请补齐后重试',
+  'reason/workspace-busy': '工作区正在写入，请稍后重试',
+  'reason/callback-failed': '设置操作未完成，请稍后重试',
+  'reason/settings-unreadable': '全局设置无法读取，请检查设置文件后重试',
+  'reason/settings-corrupted': '全局设置文件损坏，请修复设置文件后重试',
+  'code/settings/invalid': '参数不合法',
+  'code/settings/invalid-argument': '参数不合法',
+  'code/config/invalid': '参数不合法',
+  'code/store/corrupted': '全局设置文件损坏,请修复设置文件后重试',
+  'code/config/not-found': '这条目标已经不存在,点「重新加载」刷新列表',
+  'reason/server-not-found': '所选 Docker 服务器不存在，请重新选择',
+  'reason/server-in-use': 'Docker 服务器仍被目标引用，暂不能删除',
+})
+
+const actionFailureText = (reply) =>
+  ACTION_FAILURE_TEXT[`reason/${reply?.reason}`]
+  ?? ACTION_FAILURE_TEXT[`code/${reply?.code}`]
+  ?? '保存失败,请重试'
+
+const settingsFailureText = (reply) => actionFailureText(reply)
+export { settingsFailureText }
+
+const ENVIRONMENT_FAILURE_TEXT = Object.freeze({
+  'ssh-unreachable': '无法连接远程主机，请检查地址、端口与网络后重试',
+  'ssh-auth-failed': 'SSH 认证失败，请检查用户名、密码或密钥后重试',
+  'docker-missing': '远程主机没有可用 Docker，请安装并启动 Docker 后重试',
+  'credentials-unavailable': 'SSH 凭据不可用，请重新保存密码后重试',
+  'identity-file-unreadable': '私钥文件不可读，请确认路径和读取权限后重试',
+  'certificate-file-unreadable': '证书文件不可读，请确认路径和读取权限后重试',
+  'ssh-agent-unavailable': 'ssh-agent 不可用，请启动 ssh-agent 并加入密钥后重试',
+  'host-key-untrusted': '主机指纹尚未确认，请核对指纹后重试',
+  'host-key-changed': '主机指纹已改变，请核实服务器身份后重试',
+  'host-key-unknown': '系统 OpenSSH 尚未信任该主机，请先确认主机指纹后重试',
+  'ssh-execution-unavailable': 'SSH 已连接但无法执行远程探测，请检查远端环境后重试',
+  'probe-timeout': '环境探测超时，请检查服务状态后重试',
+})
+
+export function environmentFailureText(reply) {
+  const reason = trimmedText(reply?.reason)
+  return ENVIRONMENT_FAILURE_TEXT[reason]
+    ?? (reason === '' || /^[a-z][a-z0-9/-]*$/i.test(reason) ? '无法读取环境状态，请重新探测' : `${reason}，请重新探测`)
+}
+
+function storedSettingsError(reply, h) {
+  if (reply?.code !== 'store/corrupted' || reply.store !== 'settings') return null
+  return h('div', { key: 'settings-error', className: 'rd-warn', role: 'alert', 'data-settings': 'corrupted-path' }, [
+    h('div', { key: 'reason' }, SETTINGS_CORRUPTED_TEXT),
+    h('div', { key: 'path' }, reply.path ?? ''),
+  ])
+}
+
+function storedSettingsActions(path, { h, openInHost, copyText }) {
+  if (typeof path !== 'string' || path === '') return null
+  return h('div', { className: 'rd-read-failure__actions' }, [
+    h('button', {
+      key: 'settings-open-dir', type: 'button', className: 'rd-button', 'data-settings': 'settings-open-dir',
+      onClick: () => {
+        const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+        if (cut > 0) openInHost?.(path.slice(0, cut))
+      },
+    }, '打开所在目录'),
+    h('button', {
+      key: 'settings-copy-path', type: 'button', className: 'rd-button', 'data-settings': 'settings-copy-path',
+      onClick: () => copyText?.(path),
+    }, '复制路径'),
+  ])
+}
+
+// 设置区组件。参数:
+//   h          createElement
+//   hooks      宿主的 React hooks(useState/useEffect/useCallback)
+//   request    (path, init) => Promise<数据面响应>
+//   types      可选的目标类型清单,缺省用 TARGET_FIELDS 的键
+export function createSettingsSection({ h, hooks, request, toolIcon, types = TARGET_TYPES, openInHost, copyText }) {
+  const { useState, useEffect, useCallback } = hooks
+  const supportedTypes = [...new Set([...types, ...TARGET_TYPES])].filter(type => !isContainerType(type) || type === DOCKER_TARGET_TYPE)
+  const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon })
+  const DockerServers = createDockerServers({ h, hooks, request, toolIcon })
+  return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
+    const [activeTab, setActiveTab] = useState('targets')
+    const [targets, setTargets] = useState([])
+    const [sdks, setSdks] = useState([])
+    const [sdkTest, setSdkTest] = useState(null)
+    const [sdkProfiles, setSdkProfiles] = useState(null)
+    const [environments, setEnvironments] = useState(null)
+    const [windowsHost, setWindowsHost] = useState(false)
+    const targetTypeOptions = supportedTypes.filter(type => windowsHost || type !== 'wsl-bare')
+    // 日志内存上限:容量、服务端给的区间与默认值、输入框里的文本
+    const [logMemory, setLogMemory] = useState(null)
+    const [logMemoryText, setLogMemoryText] = useState('')
+    const [logMemoryStatus, setLogMemoryStatus] = useState(null)
+    // 全局设置损坏:目标、SDK、容量三块一起置灰,悬停写原因
+    const [corrupted, setCorrupted] = useState(null)
+    const [corruptedPath, setCorruptedPath] = useState(null)
+    const [error, setError] = useState(null)
+    const [busy, setBusy] = useState(false)
+    const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT)
+    const [highlightedTargetId, setHighlightedTargetId] = useState(null)
+    // SDK 草稿的所属运行环境:空串即本机,落盘为 null
+    const [sdkDraft, setSdkDraft] = useState({ id: '', type: initialType || 'generic', label: '', bin: '', targetId: initialTarget ?? '' })
+    // SDK 表单里 bin 是否由用户手改过:选定条目时手改值优先,不被自动填充覆盖
+    const [sdkBinTouched, setSdkBinTouched] = useState(false)
+    // 每个表单自己的就地错误行:目标表单与 SDK 表单分开,失败信息不再挤进全局一条
+    const [targetFormError, setTargetFormError] = useState(null)
+    const [sdkFormError, setSdkFormError] = useState(null)
+    const [dockerServers, setDockerServers] = useState([])
+    const [dockerServersLoaded, setDockerServersLoaded] = useState(false)
+    const [dockerServersBusy, setDockerServersBusy] = useState(false)
+    const [dockerServersError, setDockerServersError] = useState(null)
+    const [dockerManagerOpen, setDockerManagerOpen] = useState(false)
+    useEffect(() => { onBusy?.(busy || dockerServersBusy) }, [busy, dockerServersBusy, onBusy])
+    // 等待用户二次确认的 SDK 删除:记录引用列表,确认后带 force 再删
+    const [pendingSdkDelete, setPendingSdkDelete] = useState(null)
+    // 就地错误在用户改草稿后不再成立:任何字段一改就清,残缺提示会误导
+    useEffect(() => {
+      setTargetFormError(null)
+      setHighlightedTargetId(null)
+    }, [targetDraft])
+    useEffect(() => {
+      setSdkFormError(null)
+    }, [sdkDraft])
+
+    const loadDockerServers = useCallback(async () => {
+      setDockerServersBusy(true)
+      try {
+        const reply = await request('/docker-servers')
+        if (reply?.ok !== true) {
+          setDockerServersError(dockerServerFailureText(reply))
+          setDockerServersLoaded(true)
+          return
+        }
+        const list = dockerServersOf(reply)
+        setDockerServers(list)
+        setTargetDraft(previous => previous.type === DOCKER_TARGET_TYPE && !previous.serverId && list.some(item => item.serverId === 'local')
+          ? { ...previous, serverId: 'local' } : previous)
+        setDockerServersLoaded(true)
+        setDockerServersError(null)
+      } catch (caught) {
+        setDockerServersError(String(caught?.message ?? caught))
+        setDockerServersLoaded(true)
+      } finally {
+        setDockerServersBusy(false)
+      }
+    }, [request])
+
+    const direct = targetDraft.type === 'ssh'
+    const dockerTargetSelected = direct || targetDraft.type === DOCKER_TARGET_TYPE || targets.some(item => item.serverId)
+    useEffect(() => {
+      if (dockerTargetSelected && !dockerServersLoaded && !dockerServersBusy) void loadDockerServers()
+    }, [dockerTargetSelected, dockerServersLoaded, dockerServersBusy, loadDockerServers])
+
+    // /settings 的两种结果都收:损坏时服务端回 store/corrupted(store 固定为 settings)
+    const takeSettings = (settingsData) => {
+      if (settingsData?.ok === true) {
+        const next = settingsData.settings ?? {}
+        setLogMemory({ [LOG_MEMORY_KEY]: next[LOG_MEMORY_KEY], min: next.min ?? null, max: next.max ?? null, default: next.default ?? null })
+        setLogMemoryText(String(next[LOG_MEMORY_KEY] ?? ''))
+        setCorrupted(null)
+        setCorruptedPath(null)
+        return true
+      }
+      if (settingsData?.code === 'store/corrupted') {
+        setCorrupted(storedSettingsError(settingsData, h))
+        setCorruptedPath(settingsData.path ?? null)
+        return false
+      }
+      setError(`读取全局设置失败: ${settingsData?.code ?? 'internal'}`)
+      return false
+    }
+
+    const reload = useCallback(async () => {
+      try {
+        const [targetData, sdkData, settingsData] = await Promise.all([
+          request('/targets'),
+          request('/sdks'),
+          request('/settings'),
+        ])
+        const corruptedNow = settingsData?.code === 'store/corrupted' && settingsData.store === 'settings'
+        const windows = targetData?.hostPlatform === 'win32'
+        setWindowsHost(windows)
+        setTargets((targetData?.targets ?? []).filter(item => windows || !['wslc', 'wsl-bare'].includes(item.type)))
+        setSdks(sdkData?.items ?? [])
+        setSdkTest(null)
+        if (corruptedNow) setTargets([])
+        if (corruptedNow) setSdks([])
+        // 读不到时只挂错误行:已读到的三块照常显示,不整屏回退
+        if (takeSettings(settingsData)) setError(null)
+        setEnvironments(null)
+      } catch (caught) {
+        setError(String(caught?.message ?? caught))
+      }
+    }, [])
+
+    useEffect(() => {
+      void reload()
+    }, [reload])
+
+    useEffect(() => {
+      if (!windowsHost || targetDraft.type !== 'wsl-bare' || environments) return
+      let current = true
+      request('/environments?localOnly=true').then(data => { if (current) setEnvironments(data) }, () => {})
+      return () => { current = false }
+    }, [windowsHost, targetDraft.type, environments])
+
+    const reloadSettings = useCallback(async () => {
+      try {
+        const data = await request('/settings')
+        if (takeSettings(data)) setError(null)
+      } catch (caught) {
+        setError(String(caught?.message ?? caught))
+      }
+    }, [request])
+
+    const pathActions = corrupted === null ? null : storedSettingsActions(corruptedPath, { h, openInHost, copyText })
+
+    // 所有写动作共用的外壳:置忙、失败落错误、结束清忙
+    const submit = useCallback(async (run) => {
+      setBusy(true)
+      try {
+        await run()
+      } catch (caught) {
+        setError(String(caught?.message ?? caught))
+      } finally {
+        setBusy(false)
+      }
+    }, [])
+
+    const removeTarget = useCallback((targetId) => submit(async () => {
+      if (corrupted !== null) return
+      await request(`/targets?targetId=${encodeURIComponent(targetId)}`, { method: 'DELETE' })
+      await reload()
+    }), [submit, reload, corrupted])
+
+    const saveTarget = useCallback(async () => {
+      const valid = targetValidationOf(targetDraft)
+      if (corrupted !== null) return
+      if (valid.ok !== true) {
+        setTargetFormError(valid.text)
+        return
+      }
+      const duplicate = targetDuplicateOf(targets, targetDraft)
+      if (duplicate !== null) {
+        setHighlightedTargetId(duplicate.targetId)
+        setTargetFormError('已存在相同的目标')
+        return
+      }
+      const usesServer = direct || targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === 'wslc')
+      if (usesServer && dockerServersLoaded === false) {
+        if (dockerServersBusy === false) void loadDockerServers()
+        setTargetFormError('正在读取连接列表，请稍后重试')
+        return
+      }
+      if (usesServer && !dockerServers.some(item => item.serverId === targetDraft.serverId)) {
+        setTargetFormError(direct ? '请选择或新建 SSH 连接' : requiredMissingText(TARGET_FIELD_LABELS.serverId))
+        return
+      }
+      const candidate = targetPayloadOf(targetDraft)
+      return submit(async () => {
+        const saved = await request('/targets', { method: 'POST', body: JSON.stringify({ target: candidate }) })
+        if (saved?.ok === false) {
+          setTargetFormError(actionFailureText(saved))
+          return
+        }
+        const existing = targets.find(item => item.targetId === saved?.targetIds?.[0])
+        if (existing) {
+          setHighlightedTargetId(existing.targetId)
+          setTargetFormError(`已存在相同的目标：${existing.name || existing.targetId}`)
+          return
+        }
+        setTargetFormError(null)
+        setHighlightedTargetId(null)
+        setTargetDraft({ ...targetDraft, name: '', image: '' })
+        const createdId = saved?.targetIds?.[0] ?? saved?.target?.targetId
+        if (embedded && createdId) setSdkDraft(previous => previous.id || previous.bin || previous.label ? previous : { ...previous, targetId: createdId })
+        await reload()
+      })
+    }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted, embedded])
+
+    useEffect(() => {
+      if (highlightedTargetId === null) return
+      const row = globalThis.document?.querySelector?.('.rd-settings [data-target-id][aria-current="true"]')
+      if (row === null || row === undefined) return
+      row.scrollIntoView?.({ block: 'nearest' })
+    }, [highlightedTargetId, targets])
+
+    const testSdk = item => submit(async () => {
+      setSdkTest({ item, text: '正在检测版本…' })
+      try {
+        const reply = await request('/sdks/test', { method: 'POST', body: JSON.stringify({ sdkId: item.id }) })
+        const text = reply?.ok ? reply.version : ({
+          'sdk-unavailable': '未检测到版本，请检查工具、bin 目录和模板',
+          'target-deleted': '运行环境已删除，请重新选择',
+          'probe-timeout': '检测超时，请检查运行环境',
+          'credentials-unavailable': 'SSH 凭据不可用，请重新保存密码',
+          'ssh-auth-failed': 'SSH 认证失败，请检查登录设置',
+          'host-key-changed': '主机指纹已改变，请核实服务器身份',
+        }[reply?.reason] ?? '无法检测版本，请检查运行环境和连接')
+        setSdkTest({ item, text, failed: !reply?.ok })
+      } catch {
+        setSdkTest({ item, text: '版本检测请求失败，请重试', failed: true })
+      }
+    })
+
+    const saveSdk = useCallback(() => submit(async () => {
+      if (corrupted !== null) return
+      if (sdkDraft.bin.trim() === '') {
+        setSdkFormError('请先填写 bin 目录')
+        return
+      }
+      const targetId = sdkDraft.targetId.trim()
+      if (targetId !== '' && targets.some((item) => item.targetId === targetId) === false) {
+        setSdkFormError('所选运行环境不存在，请重新选择')
+        return
+      }
+      const id = sdkDraft.id.trim() || `sdk-${globalThis.crypto?.randomUUID?.() ?? globalThis.crypto.getRandomValues(new Uint32Array(4)).join('-')}`
+      const label = sdkDraft.label.trim() || sdkDraft.id.trim() || sdkTypeLabelOf(sdkDraft.type, sdkProfiles)
+      const original = sdks.find(item => item.id === id)
+      const sdk = {
+        ...(original ? { env: original.env, source: original.source, isDefault: original.isDefault } : {}),
+        sdkId: id,
+        type: sdkDraft.type.trim() === '' ? 'generic' : sdkDraft.type.trim(),
+        name: label,
+        binDir: sdkDraft.bin.trim(),
+        targetId: targetId === '' ? null : targetId,
+      }
+      const saved = await request('/sdks', { method: 'POST', body: JSON.stringify({ sdk }) })
+      if (saved?.ok === false) {
+        setSdkFormError(actionFailureText(saved))
+        return
+      }
+      setSdkFormError(null)
+      // 环境选择保留:连续录入同一环境的下一条
+      setSdkDraft({ ...sdkDraft, id: '', label: '', bin: '' })
+      setSdkBinTouched(false)
+      await reload()
+    }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted])
+
+    // 删除 SDK 前二次确认:先打一次不带 force 的删除,服务端返回引用列表时列出目标名让用户确认;
+    // 确认后带 force 再删。无引用时第一次就删掉了,不弹确认
+    const removeSdk = useCallback((sdkId) => submit(async () => {
+      if (corrupted !== null) return
+      const first = await request(`/sdks?sdkId=${encodeURIComponent(sdkId)}`, { method: 'DELETE' })
+      if (first?.ok === false && first.reason === 'sdk-in-use') {
+        setSdkFormError(null)
+        setPendingSdkDelete({ sdkId, references: first.references ?? [] })
+        return
+      }
+      if (first?.ok !== true) { setSdkFormError(actionFailureText(first)); return }
+      setPendingSdkDelete(null)
+      await reload()
+    }), [submit, request, reload, corrupted])
+
+    const forceRemoveSdk = useCallback(() => {
+      if (pendingSdkDelete === null) return
+      const { sdkId } = pendingSdkDelete
+      return submit(async () => {
+        const result = await request(`/sdks?sdkId=${encodeURIComponent(sdkId)}&force=true`, { method: 'DELETE' })
+        if (result?.ok !== true) { setSdkFormError(actionFailureText(result)); return }
+        setPendingSdkDelete(null)
+        setSdkFormError(null)
+        await reload()
+      })
+    }, [pendingSdkDelete, submit, request, reload])
+
+    // 容量保存:先按服务端给的区间本地校验,过了才打 POST /settings,载荷只有这一个键
+    const saveLogMemory = useCallback(() => submit(async () => {
+      if (corrupted !== null) return
+      const parsed = logMemoryParse(logMemoryText, logMemory)
+      if (parsed.ok !== true) {
+        setLogMemoryStatus({ ok: false, text: parsed.text })
+        return
+      }
+      const saved = await request('/settings', { method: 'POST', body: JSON.stringify({ [LOG_MEMORY_KEY]: parsed.value }) })
+      if (saved?.ok !== true) {
+        setLogMemoryStatus({ ok: false, text: logMemoryFailureText(saved) })
+        return
+      }
+      const next = saved.settings ?? {}
+      setLogMemory({ [LOG_MEMORY_KEY]: next[LOG_MEMORY_KEY], min: next.min ?? null, max: next.max ?? null, default: next.default ?? null })
+      setLogMemoryText(String(next[LOG_MEMORY_KEY] ?? ''))
+      setLogMemoryStatus({ ok: true, text: `已保存，之后每一次日志读取按 ${next[LOG_MEMORY_KEY]} MiB 计算保留窗口` })
+    }), [submit, request, corrupted, logMemory, logMemoryText])
+
+    const makeDefaultSdk = useCallback((item) => submit(async () => {
+      if (corrupted !== null) return
+    const sdk = { sdkId: item.id, type: item.type, name: item.label, binDir: item.bin, targetId: item.targetId ?? null, env: item.env, isDefault: true, source: item.source }
+      await request('/sdks', { method: 'POST', body: JSON.stringify({ sdk }) })
+      await reload()
+    }), [submit, request, reload, corrupted])
+
+    // 发行版候选来自 /environments 的探测结果;只给空值补一个默认项
+    useEffect(() => {
+      const distros = environments?.wsl?.distros ?? []
+      if (distros.length === 0 || targetDraft.distro.trim() !== '') return
+      const first = distros.find((item) => typeof item === 'string' && item.trim() !== '')
+      if (first !== undefined) setTargetDraft((previous) => (previous.distro.trim() === '' ? { ...previous, distro: first } : previous))
+    }, [environments, targetDraft.distro])
+
+    // 只在显式切换条目时读取原值；修改目录不能把已编辑的名称和环境改回去。
+    const selectSdkId = id => {
+      const found = sdks.find(item => item.id === id.trim())
+      setSdkDraft(found ? sdkDraftOf(found, sdkDraft, sdkBinTouched) : { ...sdkDraft, id })
+    }
+
+    // 字段:key 由调用方给,同一张表单里按字段名区分
+    const textField = (value, onChange, label, key, options = {}) => h('label', { key, className: 'rd-field', title: options.title ?? '' }, [
+      h('span', { key: 'label', className: 'rd-field-label' }, label),
+      h('input', {
+        key: 'input',
+        className: 'rd-input',
+        value,
+        placeholder: options.placeholder ?? '',
+        disabled: options.disabled ?? false,
+        'data-settings': options.dataSettings ?? undefined,
+        onChange: (event) => onChange(event.target.value),
+      }),
+    ])
+
+    // 下拉字段:候选来自真实接口,当前草稿值永远保留在选项里,手改过的值不会被吞掉。
+    // 选项统一成 { value, label }:标签与值解耦,展示用友好名称,提交仍用真实值
+    const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = '', optionName, optionEntries }) => h('label', { key, className: 'rd-field', title }, [
+      h('span', { key: 'label', className: 'rd-field-label' }, label),
+      h('select', {
+        key: 'select',
+        className: 'rd-input',
+        value,
+        'data-settings': dataSettings ?? undefined,
+        onChange: (event) => onChange(event.target.value),
+      }, [
+        optionEntries || key === 'sdk-type' ? null : h('option', { key: '__empty', value: '' }, placeholder ?? '请选择'),
+        ...(optionEntries ?? options.map((option) => ({ value: option, label: (typeof optionName === 'function' ? trimmedText(optionName(option)) : '') || option }))).map((option) => h('option', { key: option.value, value: option.value }, option.label)),
+      ]),
+    ])
+    const environmentRow = (key, label, detail) => h('li', { key, className: 'rd-settings-item' }, [
+      h('span', { key: 'name', className: 'rd-settings-name' }, label),
+      h('span', { key: 'tag', className: 'rd-settings-tag' }, detail),
+    ])
+
+    // 单实例日志内存上限的区间取自服务端。
+    const logMemoryRange = logMemory === null || logMemory.min === null || logMemory.max === null
+      ? null
+      : `取值 ${logMemory.min} 到 ${logMemory.max} MiB${logMemory.default === null ? '' : `，默认 ${logMemory.default} MiB`}`
+    const logMemoryBlock = h('div', { key: 'log-memory', className: 'rd-settings-block', 'data-settings': 'log-memory' }, [
+      h('div', { key: 'description', className: 'rd-settings-column' },
+        h('div', { className: 'rd-settings-title' }, LOG_MEMORY_TITLE),
+        h('div', { className: 'rd-settings-hint' }, `每个实例在内存里保留多少日志供向上翻页与深度搜索；保存后对之后每一次日志读取生效，不改动落盘的日志文件。${logMemoryRange ?? ''}`)),
+      h('div', { key: 'controls', className: 'rd-settings-column' },
+      corrupted === null ? null : h('div', { key: 'corrupted', className: 'rd-warn', 'aria-disabled': 'true', 'data-settings': 'corrupted', title: SETTINGS_CORRUPTED_TEXT }, SETTINGS_CORRUPTED_TEXT),
+      h('div', { key: 'row', className: 'rd-field-row' }, [
+        h('label', { key: 'field', className: 'rd-field', title: corrupted === null ? '' : SETTINGS_CORRUPTED_TEXT }, [
+          h('span', { key: 'label', className: 'rd-field-label' }, '容量(MiB)'),
+          h('input', {
+            key: 'input',
+            className: 'rd-input',
+            type: 'number',
+            min: logMemory?.min ?? undefined,
+            max: logMemory?.max ?? undefined,
+            value: logMemoryText,
+            disabled: busy === true || corrupted !== null || logMemory === null,
+            inputMode: 'numeric',
+            'data-settings': 'log-memory-input',
+            onChange: (event) => {
+              setLogMemoryText(event.target.value)
+              setLogMemoryStatus(null)
+            },
+          }),
+        ]),
+        h('button', {
+          key: 'save',
+          type: 'button',
+          className: 'rd-button rd-button-primary',
+          disabled: busy === true || corrupted !== null || logMemory === null,
+          title: corrupted === null ? '' : SETTINGS_CORRUPTED_TEXT,
+          'data-settings': 'log-memory-save',
+          onClick: () => void saveLogMemory(),
+        }, toolIcon('save'), '保存容量'),
+      ]),
+      logMemoryStatus === null ? null : h('div', {
+        key: 'status',
+        className: logMemoryStatus.ok === true ? 'rd-settings-hint' : 'rd-warn',
+        'data-settings': logMemoryStatus.ok === true ? 'log-memory-saved' : 'log-memory-error',
+      }, logMemoryStatus.text),
+      ),
+    ])
+
+    // 环境探测区:探测结果行 + 动作行。探测不是后台自动跑的,失败或结果过期都要能手动重跑
+    const environmentBlock = h('div', { key: 'environment', className: 'rd-settings-block', 'data-settings': 'environment' }, [
+      corrupted !== null ? corrupted : environments === null
+        ? h('div', { key: 'empty', className: 'rd-empty' }, '还没有探测到执行环境')
+        : h('ul', { key: 'rows', className: 'rd-settings-list rd-environments' }, [
+            windowsHost && environmentRow(
+              'wsl',
+              '本机 WSL',
+              environments.wsl?.available === true
+                ? `可用 · ${(environments.wsl.distros ?? []).join('、') || '没有发行版'}`
+                : `不可用 · ${environmentFailureText(environments.wsl)}`,
+            ),
+            environmentRow(
+              'docker',
+              '本机 Docker',
+              environments.docker?.available === true
+                ? `可用 · ${environments.docker.version ?? '已安装'}`
+                : `不可用 · ${environmentFailureText(environments.docker)}`,
+            ),
+            ...(environments.remote ?? []).map((item) => environmentRow(
+              `remote:${item.targetId}`,
+              `远程 · ${item.targetLabel}`,
+              item.available === true ? '可用' : `不可用 · ${environmentFailureText(item)}`,
+            )),
+          ]),
+      h('div', { key: 'actions', className: 'rd-field-row' }, [
+        h('button', {
+          key: 'reprobe',
+          type: 'button',
+          className: 'rd-button',
+          disabled: busy || corrupted !== null,
+          'data-settings': 'environment-reprobe',
+          onClick: () => void submit(async () => {
+            const data = await request('/environments')
+            setEnvironments(data ?? null)
+          }),
+        }, toolIcon('reload'), '重新探测'),
+      ]),
+    ])
+
+    const targetRows = targets.length === 0 ? null : h('ul', { key: 'targets', className: 'rd-settings-list' },
+      targets.map((item) => h('li', {
+        key: item.targetId,
+        className: 'rd-settings-item',
+        'data-target-id': item.targetId,
+        'aria-current': highlightedTargetId === item.targetId ? 'true' : undefined,
+      }, [
+        h('span', { key: 'name', className: 'rd-settings-name' }, targetLabelOf(item, dockerServers)),
+        h('button', {
+          key: 'remove',
+          type: 'button',
+          className: 'rd-button rd-icon-button rd-delete',
+          title: `删除目标 ${item.name}`, 'aria-label': `删除目标 ${item.name}`,
+          disabled: busy || corrupted !== null,
+          onClick: () => void removeTarget(item.targetId),
+        }, toolIcon('trash')),
+      ])))
+
+    const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
+      h('div', { key: 'row-1', className: 'rd-field-row' }, [
+        h('label', { key: 'type', className: 'rd-field' }, [
+          h('span', { key: 'label', className: 'rd-field-label' }, '类型'),
+          h('select', {
+            key: 'select',
+            className: 'rd-input',
+            value: targetDraft.type,
+            'data-settings': 'target-type',
+            onChange: (event) => {
+              const type = event.target.value
+              const switchingHost = (type === 'ssh') !== direct
+              const serverId = type === 'ssh' && ['local', 'wslc'].includes(targetDraft.serverId) ? '' : targetDraft.serverId
+              setTargetDraft({ ...targetDraft, type, serverId, ...(switchingHost ? { cwd: targetDraft.otherCwd ?? '', otherCwd: targetDraft.cwd } : {}) })
+              setDockerManagerOpen(false)
+              setHighlightedTargetId(null)
+            },
+          }, [
+            ...targetTypeOptions.map((type) => h('option', { key: type, value: type }, TARGET_TYPE_LABELS[type] ?? type)),
+            ...(ALL_TARGET_TYPES.includes(targetDraft.type) && targetTypeOptions.includes(targetDraft.type) === false
+              ? [h('option', { key: targetDraft.type, value: targetDraft.type }, TARGET_TYPE_LABELS[targetDraft.type] ?? targetDraft.type)]
+              : []),
+          ]),
+        ]),
+        textField(targetDraft.name, (value) => { setTargetDraft({ ...targetDraft, name: value }); setHighlightedTargetId(null) }, '名称', 'name', { placeholder: '可选', dataSettings: 'target-name' }),
+      ]),
+      h('div', { key: 'row-2', className: 'rd-field-row' },
+        (TARGET_FIELDS[targetDraft.type] ?? []).map((key) => {
+          const label = direct ? (key === 'serverId' ? 'SSH 连接' : '远端项目目录') : TARGET_FIELD_LABELS[key] ?? key
+          const placeholder = direct ? (key === 'serverId' ? '选择 SSH 连接' : '如 /srv/app') : FIELD_PLACEHOLDERS[key] ?? ''
+          const setValue = (value) => { setTargetDraft({ ...targetDraft, [key]: value }); setHighlightedTargetId(null) }
+          if (key === 'distro') {
+            const candidates = environments?.wsl?.distros ?? []
+            const options = selectionOptions(candidates, targetDraft.distro)
+            if (candidates.length === 0) return textField(targetDraft.distro, setValue, label, key, { placeholder: '没有可用发行版', dataSettings: 'target-distro' })
+            return selectField({
+              value: targetDraft.distro,
+              onChange: setValue,
+              label,
+              key,
+              options,
+              placeholder,
+              dataSettings: 'target-distro',
+            })
+          }
+          if (key === 'serverId') {
+            const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter(id => id !== 'wslc' && !(direct && id === 'local'))
+            const labels = new Map(dockerServers.map(item => [item.serverId, dockerServerLabelOf(item)]))
+            return h('div', { key, className: 'rd-field-row', 'data-settings': 'docker-server-row' }, [
+              h('label', { key: 'field', className: 'rd-field' }, [
+                h('span', { key: 'label', className: 'rd-field-label' }, label),
+                h('select', {
+                  key: 'select',
+                  className: 'rd-input',
+                  value: targetDraft.serverId,
+                  disabled: dockerServersBusy === true,
+                  'data-settings': 'target-serverId',
+                  onChange: (event) => {
+                    setValue(event.target.value)
+                    setDockerServersError(null)
+                  },
+                }, [
+                  h('option', { key: '__empty', value: '' }, placeholder),
+                  windowsHost && !direct ? h('option', { key: 'wslc', value: 'wslc' }, 'WSLC') : null,
+                  ...options.map(item => h('option', { key: item, value: item }, labels.get(item) ?? item)),
+                ]),
+              ]),
+              h('button', {
+                key: 'manage',
+                type: 'button',
+                className: 'rd-button',
+                disabled: dockerServersBusy === true,
+                'data-settings': 'docker-servers-manage',
+                hidden: targetDraft.serverId === 'wslc',
+                onClick: () => setDockerManagerOpen(true),
+              }, direct ? '管理 SSH 连接' : '管理服务器'),
+            ])
+          }
+          return textField(
+            targetDraft[key],
+            setValue,
+            label,
+            key,
+            { placeholder, dataSettings: `target-${key}` },
+          )
+        })),
+      (() => {
+        const duplicate = targetDuplicateOf(targets, targetDraft)
+        if (duplicate === null) return null
+        return h('div', { key: 'duplicate', className: 'rd-warn', role: 'alert', 'data-settings': 'target-duplicate' },
+          `已存在相同的目标：${duplicate.name ?? duplicate.targetId}`)
+      })(),
+      dockerServersError === null ? null : h('div', { key: 'docker-servers-error', className: 'rd-warn', role: 'alert', 'data-settings': 'docker-servers-error' }, dockerServersError),
+      targetFormError === null ? null : h('div', { key: 'target-error', className: 'rd-warn', role: 'alert', 'data-settings': 'target-form-error' }, targetFormError),
+      h('div', { key: 'row-3', className: 'rd-field-row' }, [
+        h('button', {
+          key: 'create',
+          type: 'button',
+          className: 'rd-button rd-button-primary',
+          disabled: busy || corrupted !== null,
+          onClick: () => { setHighlightedTargetId(null); void saveTarget() },
+        }, toolIcon('add'), '新建目标'),
+      ]),
+    ])
+
+    // SDK 行的环境显示:名称 + 类型/参数,已删除环境明确标出原 ID(不是把裸哈希当环境名)
+    const sdkRows = sdks.length === 0 ? h('div', { key: 'sdks', className: 'rd-empty' }, '还没有 SDK 条目') : h('ul', { key: 'sdks', className: 'rd-settings-list' },
+      sdks.map((item) => h('li', { key: item.id, className: 'rd-settings-item' }, [
+        h('span', { key: 'label', className: 'rd-sdk-instance-name', title: item.id }, item.label || item.id),
+        h('span', { key: 'name', className: 'rd-settings-name', title: item.bin }, sdkRowLabelOf({
+          envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
+          typeLabel: sdkTypeLabelOf(item.type, sdkProfiles ?? []),
+          bin: item.bin,
+        })),
+        item.isDefault ? h('span', { key: 'default', className: 'rd-settings-tag' }, '默认') : null,
+        sdkTest?.item === item
+          ? h('span', { key: 'state', className: sdkTest.failed ? 'rd-warn' : 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-version' }, sdkTest.text)
+          : !item.available ? h('span', { key: 'state', className: 'rd-warn' }, '请检查安装目录或运行环境') : null,
+        h('div', { key: 'actions', className: 'rd-row__actions' }, [
+          sdkProfiles?.some(profile => profile.id === item.type && profile.version) ? h('button', {
+            key: 'version', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
+            'aria-label': `检测 ${item.label} 版本`, onClick: () => void testSdk(item),
+          }, '检测版本') : null,
+          h('button', {
+            key: 'edit', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
+            'aria-label': `编辑 SDK ${item.label}`, onClick: () => {
+              setSdkBinTouched(false)
+              setSdkDraft(sdkDraftOf(item, {}, false))
+            },
+          }, '编辑'),
+          item.isDefault ? null : h('button', {
+            key: 'default-action',
+            type: 'button',
+            className: 'rd-button rd-icon-button',
+            title: `将 ${item.label} 设为默认`, 'aria-label': `将 ${item.label} 设为默认`,
+            disabled: busy,
+            onClick: () => void makeDefaultSdk(item),
+          }, toolIcon('star')),
+          h('button', {
+            key: 'remove',
+            type: 'button',
+            className: 'rd-button rd-icon-button rd-delete',
+            title: `删除 SDK ${item.label}`, 'aria-label': `删除 SDK ${item.label}`,
+            disabled: busy,
+            onClick: () => void removeSdk(item.id),
+          }, toolIcon('trash')),
+        ]),
+      ])))
+
+    const newSdkForm = h('div', { key: 'new-sdk', className: 'rd-new-target' }, [
+      h('div', { key: 'row-1', className: 'rd-field-row' }, [
+        textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), '显示名称', 'sdk-label', { placeholder: '如 JDK 21，留空使用类型名称', dataSettings: 'sdk-label' }),
+        selectField({
+          value: sdkDraft.type,
+          onChange: (value) => setSdkDraft({ ...sdkDraft, type: value }),
+          label: '类型',
+          key: 'sdk-type',
+          options: sdkTypeOptions(sdks, sdkDraft.type, sdkProfiles ?? []),
+          optionName: (id) => sdkTypeLabelOf(id, sdkProfiles ?? []),
+          placeholder: GENERIC_SDK_TYPE_LABEL,
+          dataSettings: 'sdk-type',
+        }),
+      ]),
+      h('div', { key: 'row-2', className: 'rd-field-row' }, [
+        selectField({
+          value: sdkDraft.targetId,
+          onChange: (value) => setSdkDraft({ ...sdkDraft, targetId: value }),
+          label: '所属运行环境',
+          key: 'sdk-targetId',
+          optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId }),
+          placeholder: LOCAL_ENV_LABEL,
+          dataSettings: 'sdk-targetId',
+        }),
+        textField(sdkDraft.bin, (value) => {
+          setSdkBinTouched(true)
+          setSdkDraft({ ...sdkDraft, bin: value })
+        }, 'bin 目录', 'sdk-bin', { placeholder: windowsHost && !sdkDraft.targetId ? '如 C:/Program Files/Java/jdk-21/bin' : '如 /usr/local/bin', dataSettings: 'sdk-bin' }),
+      ]),
+      h('details', { key: 'id-options' }, h('summary', null, '高级选项'),
+        textField(sdkDraft.id, selectSdkId, '条目 ID', 'sdk-id', { placeholder: '自动生成', dataSettings: 'sdk-id' })),
+      sdkFormError === null ? null : h('div', { key: 'sdk-error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-form-error' }, sdkFormError),
+      pendingSdkDelete === null ? null : h('div', { key: 'sdk-confirm', className: 'rd-confirm', role: 'alertdialog', 'aria-label': '删除 SDK', 'data-settings': 'sdk-delete-confirm',
+        onKeyDown: event => {
+          if (event.key !== 'Escape' || busy || event.isComposing) return
+          event.preventDefault()
+          event.stopPropagation()
+          setPendingSdkDelete(null)
+          setSdkFormError(null)
+        },
+      },
+        h('div', { className: 'rd-confirm__text' }, `确认删除 SDK「${pendingSdkDelete.sdkId}」？`),
+        h('div', { className: 'rd-confirm__note' }, '以下目标立即变为不可运行,不会自动改绑:'),
+        h('ul', { className: 'rd-confirm__note' }, pendingSdkDelete.references.map((item) => h('li', { key: item.targetId }, item.name))),
+        h('div', { className: 'rd-confirm__actions' }, [
+          h('button', {
+            key: 'delete',
+            type: 'button',
+            className: 'rd-button rd-button-primary',
+            disabled: busy,
+            'data-settings': 'sdk-delete-force',
+            onClick: () => void forceRemoveSdk(),
+          }, '确认删除'),
+          h('button', {
+            key: 'cancel', autoFocus: true,
+            type: 'button',
+            className: 'rd-button',
+            disabled: busy,
+            onClick: () => { setPendingSdkDelete(null); setSdkFormError(null) },
+          }, '取消'),
+        ])),
+      h('div', { key: 'row-3', className: 'rd-field-row' }, [
+        h('button', {
+          key: 'save',
+          type: 'button',
+          className: 'rd-button rd-button-primary',
+          disabled: busy,
+          onClick: () => void saveSdk(),
+        }, toolIcon('save'), '保存 SDK'),
+      ]),
+    ])
+
+    const management = (listTitle, rows, formTitle, form) => h('div', { className: 'rd-settings-management' },
+      h('section', { className: 'rd-settings-column' }, h('h3', { className: 'rd-settings-title' }, listTitle), rows),
+      h('section', { className: 'rd-settings-column' }, h('h3', { className: 'rd-settings-title' }, formTitle), form))
+    const dockerManager = dockerManagerOpen === true ? h('div', { key: 'docker-manager', className: 'rd-settings-inline-manager', 'data-settings': 'docker-manager' }, [
+      h(DockerServers, {
+        key: 'servers',
+        direct,
+        onSaved: direct ? () => setDockerManagerOpen(false) : undefined,
+        servers: dockerServers,
+        selectedId: targetDraft.serverId,
+        onClose: () => setDockerManagerOpen(false),
+        onChanged: (servers, serverId) => {
+          setDockerServers(servers)
+          setDockerServersLoaded(true)
+          setTargetDraft(previous => ({ ...previous, serverId: serverId ?? previous.serverId }))
+        },
+      }),
+    ]) : null
+    const targetsContent = corrupted === null ? management('已有目标', targetRows ?? h('div', { className: 'rd-empty' }, '还没有执行目标'), '新建目标', newTargetForm)
+      : [corrupted, targetRows ?? h('div', { className: 'rd-empty' }, '还没有执行目标')].filter(Boolean)
+    const tabs = [
+      { id: 'targets', label: '执行目标', content: h('div', { key: 'targets-panel', className: 'rd-settings-column' }, [targetsContent, dockerManager]) },
+      { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
+        corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
+          : [corrupted, sdkRows].filter(Boolean),
+        h('details', { 'data-settings': 'sdk-templates' },
+          h('summary', null, '管理命令模板'),
+          activeTab === 'sdks' || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null)) },
+      { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
+      { id: 'environment', label: '环境探测', content: environmentBlock },
+    ]
+    if (embedded) tabs.splice(2)
+    const prefix = embedded ? 'rd-editor' : 'rd'
+    const navigate = (event, index) => {
+      const count = tabs.length
+      const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key]
+      if (!Number.isInteger(next)) return
+      event.preventDefault()
+      setActiveTab(tabs[next].id)
+      event.currentTarget.parentElement.children[next].focus()
+    }
+    return h('div', { className: 'rd-settings' },
+      embedded ? null : h('h2', null, '运行看板'),
+      h('div', { className: 'rd-settings-tabs', role: 'tablist', 'aria-label': '运行看板设置' },
+        tabs.map(({ id, label }, index) => h('button', {
+          key: id, type: 'button', role: 'tab', id: `${prefix}-tab-${id}`, className: 'rd-settings-tab',
+          'aria-controls': `${prefix}-panel-${id}`, 'aria-selected': id === activeTab, tabIndex: id === activeTab ? 0 : -1,
+          onClick: () => setActiveTab(id), onKeyDown: event => navigate(event, index),
+        }, toolIcon(id), label))),
+      embedded ? null : h('button', {
+        type: 'button', className: 'rd-button', 'data-settings': 'settings-reload',
+        onClick: () => void reloadSettings(),
+      }, '重新加载'),
+      pathActions,
+      error === null ? null : h('div', { className: 'rd-warn', role: 'alert' }, `错误: ${error}`),
+      tabs.map(({ id, content }) => h('div', {
+        key: id, id: `${prefix}-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `${prefix}-tab-${id}`,
+        className: 'rd-settings-panel', hidden: activeTab !== id, tabIndex: 0,
+      }, content)),
+    )
+  }
+}

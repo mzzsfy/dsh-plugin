@@ -63,6 +63,7 @@ function createHarness(hooks = {}, shared = {}) {
   const sections = new Map()
   const routes = new Map()
   const agents = shared.agents ?? new Map()
+  let volatileGraceMs = 1_000
   const followups = shared.followups ?? []
   const state = shared.state ?? { observeCalls: 0, resumeCalls: 0, listCalls: 0, statCalls: 0 }
 
@@ -165,7 +166,11 @@ function createHarness(hooks = {}, shared = {}) {
     async start(config = {}, startPlugin = apply) {
       ctx.fiber.state = FIBER_ACTIVE
       ctx.fiber.uid ??= FIBER_UID
-      await startPlugin(ctx, { scanOnBoot: true, freshMs: 120_000, ...config })
+      await startPlugin(ctx, { scanOnBoot: true, freshMs: 120_000, graceMs: { get: () => volatileGraceMs }, ...config })
+    },
+    changeGrace() {
+      volatileGraceMs += 1
+      listeners.get('loader/volatile-update')()
     },
     restart() {
       ctx.fiber.state = FIBER_UNLOADING
@@ -487,7 +492,7 @@ test('设置重建打断观察在途: 新代重新扫描并恢复同一会话', 
     await harness.start()
     const firstScan = harness.clock.runNext()
     await observeStartedPromise
-    harness.listeners.get('loader/volatile-update')()
+    harness.changeGrace()
     await Promise.resolve()
     resolveObserve(observation())
     await firstScan
@@ -517,7 +522,7 @@ test('设置重建打断 resume 在途: 已物化 agent 由新代补投恢复消
     await harness.start()
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
-    harness.listeners.get('loader/volatile-update')()
+    harness.changeGrace()
     await Promise.resolve()
     resolveResume()
     await firstScan
@@ -552,20 +557,18 @@ test('新代扫到空目录时仍等待旧代在途 resume', async () => {
     const firstScan = harness.clock.runNext()
     await started
     utimesSync(artifact, 0, 0)
-    harness.listeners.get('loader/volatile-update')()
+    harness.changeGrace()
     await Promise.resolve()
     await harness.clock.runNext()
     assert.equal(harness.followups.length, 0)
 
     finishResume()
     await firstScan
-    assert.equal(harness.clock.timers.size, 0, '一轮扫完不再排队重扫')
-    // 前代物化落地后 agent 已空闲,下一次扫描(运行期或重启)按空闲会话补投
-    harness.restart()
-    await harness.start()
+    assert.equal(harness.clock.timers.size > 0, true, '在途 resume 未落地时必须续批等待')
     await harness.clock.runNext()
     assert.equal(harness.state.resumeCalls, 1)
     assert.equal(harness.followups.length, 1, '已物化 agent 的恢复消息不得丢')
+    assert.equal(harness.clock.timers.size, 0, '接管后无需重启或重扫目录')
   })
 })
 
@@ -630,6 +633,36 @@ test('跨 apply 在途 resume 单飞: 旧代未收敛时新代不得重复 resum
     await harness.clock.runNext()
     assert.equal(harness.state.resumeCalls, 1, '旧代收敛后仍只允许一次 resume')
     assert.equal(harness.followups.length, 1, '旧代物化的 agent 必须由新代补投')
+  })
+})
+
+test('旧代物化拒绝后新代自动接回原候选，不轮询、不重列', async () => {
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const h = createHarness({
+    resume(args, { state, agents, makeAgent }) {
+      if (state.resumeCalls === 1) {
+        started.resolve()
+        return resume.promise
+      }
+      agents.set(args.resumeSessionId, makeAgent())
+    },
+  })
+  await withGlobals(h, async () => {
+    await h.start()
+    const first = h.clock.runNext()
+    await started.promise
+    h.changeGrace()
+    await Promise.resolve()
+    await h.clock.runNext()
+    assert.equal(h.clock.timers.size, 0, '物化在途时不能轮询')
+    resume.reject(new Error('暂不可用'))
+    await first
+    await h.clock.runNext()
+    assert.equal(h.state.resumeCalls, 2)
+    assert.equal(h.state.listCalls, 2, '每代只发现一次')
+    assert.equal(h.followups.length, 1)
+    assert.equal(h.clock.timers.size, 0)
   })
 })
 
@@ -977,7 +1010,7 @@ test('设置重建打断 resume 在途: 新代 stat 等待期间旧代收敛,新
     await harness.start()
     const firstScan = harness.clock.runNext()
     await resumeStartedPromise
-    harness.listeners.get('loader/volatile-update')()
+    harness.changeGrace()
     await Promise.resolve()
 
     // 新代扫描先于旧代 resume 收敛,卡在 persistence.stat

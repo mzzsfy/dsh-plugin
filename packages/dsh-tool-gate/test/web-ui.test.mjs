@@ -135,7 +135,8 @@ function ctxStub(options = {}) {
   return {
     registered,
     effect: (factory) => registered.push(factory()),
-    get: (name) => (name === 'webServer' ? webServer : name === 'connection' ? options.connection : undefined),
+    get: (name) => (name === 'webServer' ? webServer : undefined),
+    bail: () => options.admission,
   }
 }
 
@@ -310,7 +311,7 @@ test('S4 超限请求体:413 经真实 socket 可送达且不改白名单', asyn
   }
 })
 
-// Given 宿主闸门拒绝(requestRejection 非空);When 调用四条路由;
+// Given 宿主闸门拒绝(webserver/authorize 裁定 deny);When 调用四条路由;
 // Then 每条都按宿主状态码回纯文本、业务面零执行(漏挂闸门的路由会暴露)。
 test('宿主闸门路由级集成:四条路由统一拒绝,业务面零执行', async () => {
   const settings = settingsStub({ 'tool-gate': { allowlist: ['read'] } })
@@ -320,7 +321,7 @@ test('宿主闸门路由级集成:四条路由统一拒绝,业务面零执行', 
     calls.push(key)
     return value(...args)
   }]))
-  const ctx = ctxStub({ connection: { requestRejection: () => 401 } })
+  const ctx = ctxStub({ admission: { kind: 'deny', status: 401 } })
   mountRoutes(ctx, spy)
   const unauthenticated = await dispatch(ctx, '/api/tool-gate/state', 'GET')
   assert.equal(unauthenticated.status, 401)
@@ -338,7 +339,7 @@ test('宿主闸门路由级集成:四条路由统一拒绝,业务面零执行', 
   assert.deepEqual(settings.sections.get('tool-gate').allowlist, ['read'], '落盘不变')
 
   // 不可信 Host 的 403 同样按宿主状态码透传
-  const forbidden = ctxStub({ connection: { requestRejection: () => 403 } })
+  const forbidden = ctxStub({ admission: { kind: 'deny', status: 403 } })
   mountRoutes(forbidden, faces)
   const denied = await dispatch(forbidden, '/api/tool-gate/state', 'GET')
   assert.equal(denied.status, 403)

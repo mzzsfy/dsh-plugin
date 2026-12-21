@@ -1,11 +1,14 @@
-// 宿主闸门 + 写路由同源守卫:插件路由必须回问 connection,POST 必须同源且 JSON
+// 宿主闸门 + 写路由同源守卫:插件路由必须回问宿主认证(webserver/authorize),POST 必须同源且 JSON
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { rejectCrossOrigin, rejectNonJson, rejectUnadmitted, withHostGate, withRouteGate } from '../src/route-gate.mjs'
 
-function ctxWith(connection) {
-  return { get: (name) => (name === 'connection' ? connection : undefined) }
+function ctxWith(admission) {
+  return {
+    get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
+    bail: () => admission,
+  }
 }
 
 function makeRes() {
@@ -25,16 +28,17 @@ function req(method, headers) {
   return { method, headers: headers || {} }
 }
 
-test('G1 无 connection 服务时放行', () => {
+test('G1 无 bail/宿主准入缺失时放行', () => {
   const res = makeRes()
   assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), false)
   assert.equal(res.ended, false)
+  assert.equal(rejectUnadmitted({ get: () => undefined }, { headers: {} }, makeRes()), false)
 })
 
 test('G2 宿主拒绝时按状态码回纯文本', () => {
   for (const [status, text] of [[401, 'unauthorized'], [403, 'forbidden']]) {
     const res = makeRes()
-    assert.equal(rejectUnadmitted(ctxWith({ requestRejection: () => status }), { headers: {} }, res), true)
+    assert.equal(rejectUnadmitted(ctxWith({ kind: 'deny', status }), { headers: {} }, res), true)
     assert.equal(res.status, status)
     assert.equal(res.body, text)
   }
@@ -42,14 +46,14 @@ test('G2 宿主拒绝时按状态码回纯文本', () => {
 
 test('G3 闸门抛错按拒绝处理,不把故障当认证通过', () => {
   const res = makeRes()
-  const ctx = ctxWith({ requestRejection: () => { throw new Error('boom') } })
+  const ctx = { get: () => ({ name: 'webServer' }), bail: () => { throw new Error('boom') } }
   assert.equal(rejectUnadmitted(ctx, { headers: {} }, res), true)
   assert.equal(res.status, 403)
 })
 
 test('G4 withRouteGate 拒绝时业务不执行,放行时透传', async () => {
   let called = 0
-  const blocked = withRouteGate(ctxWith({ requestRejection: () => 401 }), async () => { called += 1 })
+  const blocked = withRouteGate(ctxWith({ kind: 'deny', status: 401 }), async () => { called += 1 })
   await blocked(req('POST', { 'content-type': 'application/json' }), makeRes())
   assert.equal(called, 0)
   const seen = []

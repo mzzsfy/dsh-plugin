@@ -446,7 +446,7 @@ export function apply(ctx, config) {
   // 归档集合可能残留子会话 id(历史版本把子会话当用户会话归档):启动清一次。
   // 只处理列表里仍有 header 且判为派生的 id;已删除/未知 id 留给宿主集合自然淘汰,
   // 不凭集合里的 id 直接做归属写入。失败单项不中断,下轮启动重试。
-  async function healDerivedArchived() {
+  async function healDerivedArchived(listSessions) {
     let registry
     let ids
     try {
@@ -461,7 +461,7 @@ export function apply(ctx, config) {
     if (ids.length === 0) return
     let records
     try {
-      records = await ctx.sessionQuery.listSessions()
+      records = await listSessions()
     } catch (error) {
       ctx.logger && ctx.logger.warn('session-manager 归档集合自愈读取会话失败: ' + String(error))
       return
@@ -485,7 +485,7 @@ export function apply(ctx, config) {
   // 增大 updatedAt,createdAt 未超期必不超期),仅对预筛存活者做产物 stat/blank 探测,
   // 活跃会话零 IO。返回是否真正启动:被门闩/关闭挡下的调用方(周期 tick)保持到期态
   // 由下个 tick 重试,不得据此重排周期
-  function evaluateArchives(cwd) {
+  function evaluateArchives(cwd, listSessions = () => ctx.sessionQuery.listSessions()) {
     const { days } = readSettings(ctx, config)
     if (disposed || days === 0 || evaluating) return false
     evaluating = true
@@ -503,10 +503,9 @@ export function apply(ctx, config) {
       const sessionsService = ctx.get('sessions')
       const agents = ctx.get('agents')
       const persistence = ctx.get('sessionPersistence')
-      const records = await ctx.sessionQuery.listSessions()
+      const records = await listSessions()
       if (!current()) return
-      const artifactMap = await listArtifactMap(persistence)
-      if (!current()) return
+      let artifactMapPromise
       const nowMs = Date.now()
       const graceNowMs = monotonicNow()
       // 宽限表顺轮清理过期项(表随恢复动作增长,过期条目不再有意义)
@@ -536,6 +535,10 @@ export function apply(ctx, config) {
           // 运行中永不入选归档,超期 running 在此早退免付产物 IO(64KB 读);
           // core.selectArchiveCandidates 的 !running 过滤保留作第二道防线
           if (running) continue
+          const artifactMap = await (artifactMapPromise ??= listArtifactMap(persistence))
+          if (!current()) return
+          if (isSessionRunning({ agents, sessionId: header.id })) continue
+          if (unarchiveGraceActive(unarchiveGraceBySession.get(String(header.id)), monotonicNow())) continue
           const artifact = await resolveArtifact(persistence, header, artifactMap)
           if (!current()) return
           // 无观测能力(旧宿主)与产物不落盘同规跳过:仅凭 createdAt 判活跃会绕过
@@ -553,7 +556,18 @@ export function apply(ctx, config) {
           const blank = live
             ? live.seq === 0
             : Boolean(await artifactIsBlank(artifact.path, async () => {
-              const snapshot = await ctx.sessionQuery.readSession(header.id)
+              const query = ctx.sessionQuery
+              if (typeof query.observeSession === 'function') {
+                const observation = await query.observeSession(header.id, { projectionMode: 'none' })
+                try {
+                  if (Number.isInteger(observation.persistedEventCount)) return observation.persistedEventCount
+                  if (Number.isInteger(observation.cursor)) return observation.cursor + 1
+                  return undefined
+                } finally {
+                  observation[Symbol.dispose]?.()
+                }
+              }
+              const snapshot = await query.readSession(header.id)
               return snapshot && Array.isArray(snapshot.events) ? snapshot.events.length : undefined
             }))
           if (!current()) return
@@ -575,6 +589,8 @@ export function apply(ctx, config) {
       }
       for (const id of selectArchiveCandidates({ records: candidates, nowMs, thresholdDays: days })) {
         if (!current()) return
+        if (isSessionRunning({ agents, sessionId: id })) continue
+        if (unarchiveGraceActive(unarchiveGraceBySession.get(id), monotonicNow())) continue
         try {
           await registry.archiveSession(id)
         } catch (error) {
@@ -758,6 +774,17 @@ export function apply(ctx, config) {
     }
   }
 
+  // 删除收尾后的会话移除通知:客户端 sessions.list 以宿主 summary 为源,
+  // 清理工作区与归档集合不会让仍在 live 注册表的残留行消失;宿主转发事件据此移除该行
+  function notifySessionRemoved(sessionId) {
+    if (typeof ctx?.emit !== 'function') return
+    try {
+      ctx.emit('api-session/removed', String(sessionId))
+    } catch (error) {
+      ctx.logger && ctx.logger.warn('session-manager 会话移除通知失败(' + sessionId + '): ' + String(error && error.stack || error))
+    }
+  }
+
   // 幽灵残留清理:产物已缺失的会话仅解除列表可见性(detach + 归档清理),
   // 无回收与台账动作;失败点聚合成后缀,重试即补全。detach 失败时保留归档
   // 集合与台账(会话仍在主列表,清归档会让它失去重试资格),只报 detach 失败。
@@ -774,6 +801,7 @@ export function apply(ctx, config) {
       ctx.logger && ctx.logger.warn('session-manager 幽灵清理归档移除失败(' + sessionId + '): ' + String(error && error.stack || error))
       suffix = MESSAGES.ghostCleanup + MESSAGES.ghostArchiveSuffix
     }
+    notifySessionRemoved(sessionId)
     return suffix
   }
 
@@ -925,6 +953,7 @@ export function apply(ctx, config) {
       } catch (error) {
         ctx.logger && ctx.logger.warn('session-manager 级联归档清理失败(' + sessionId + '): ' + String(error && error.stack || error))
       }
+      notifySessionRemoved(sessionId)
       deleted.push(sessionId)
     }
     return { deleted, failed }
@@ -1217,6 +1246,8 @@ export function apply(ctx, config) {
           const detachError = await detachSession(ctx, sessionId)
           if (detachError !== undefined) {
             ctx.logger && ctx.logger.warn('session-manager detach 失败(' + sessionId + '): ' + String(detachError && detachError.stack || detachError))
+          } else {
+            notifySessionRemoved(sessionId)
           }
           // 归档集合同步清理:残留 id 会让面板行持续可见;detach 失败时不清理,
           // 保留归档资格供重试
@@ -1428,8 +1459,11 @@ export function apply(ctx, config) {
     }
     // 启动补扫与归档集合自愈只依赖 workspaceRegistry/sessionQuery,与设置方法面无关:
     // 必须放在 register 分支之外,否则现役宿主(无 register)上永远不执行
-    void healDerivedArchived()
-    evaluateArchives()
+    // 两条启动路径都可能无需扫描;只在同次激活共享首次实际请求,后续轮次必须重新列。
+    let startupRecords
+    const listSessions = () => startupRecords ??= ctx.sessionQuery.listSessions()
+    void healDerivedArchived(listSessions)
+    evaluateArchives(undefined, listSessions)
   })
 }
 

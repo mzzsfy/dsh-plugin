@@ -30,11 +30,12 @@
 
 - **Given** 浮层里某个模型行被点击识别
 - **When** 前端按模型各发一条 POST `/api/dsh-llm-pi-gateway/fingerprint/identify`（JSON，body 只含 `provider`、`model`、`stream: true`、`reasoningEffort`，不接受 `targets`）
-- **Then** 后端用 `lmfpd-sdk` 生成 3 条随机整数挑战，经探针入口逐条发问——优先官方 adapter 的 `streamWithSnapshot`（按思考等级映射克隆模型直走 adapter 代际），拿不到内部入口时回退宿主 `llm.prepareCall`（`max_tokens=1024`、`temperature=0`、`reasoningEffort=off`）
+- **Then** 后端用 `lmfpd-sdk` 生成 3 条随机整数挑战，经探针入口逐条发问——优先官方 adapter 的 `streamWithSnapshot`（按思考等级映射克隆模型直走 adapter 代际），拿不到内部入口时回退宿主 `llm.prepareCall`（`max_tokens=2048`、`temperature=0`、`reasoningEffort=off`）
 - **And** 点击识别的瞬间该模型结果卡整体替换：旧结果、旧提示词、旧展开状态不残留；批次仍有识别中的模型时只替换该模型的卡、其他卡保留，全部终态后的下一次点击才清空全部旧卡；列表的「上次识别」历史始终保留
 - **And** 每条识别是独立 SSE 流（`stream: true` 时按 `start`/`challenge`/`request`/`retry`/`delta`/`reasoning`/`sample`/`result`/`done` 逐事件推送），`result` 到达即解锁该行并回显列表历史，不等 `done`；断流或 HTTP 错误只失败该模型该行
 - **And** 同一模型整次识别（含全部挑战与重试）在途时再次请求按 409 拒绝；前端登记同样互斥，识别中的行按钮与勾选禁用
-- **And** 三条挑战在同一次识别的同一模型内排队发出，首条立即发出，后续各条与上一条的实际启动时刻至少间隔 1 秒——前一条未结束时后续仍按 1 秒/2 秒定时发出，不被其完成阻塞；重试同样受间隔约束，同模型另一次识别和不同模型各自计时。每次上游请求独立 90 秒超时，思考与回答合计达到 `2 × max_tokens` 且未结束时中断上游；优先使用实时 token 用量，缺失时估算，增量和块结束全文不能重复计数
+- **And** 三条挑战在同一次识别的同一模型内排队发出，首条立即发出，后续各条与上一条的实际启动时刻至少间隔 1 秒——前一条未结束时后续仍按 1 秒/2 秒定时发出，不被其完成阻塞；重试同样受间隔约束，同模型另一次识别和不同模型各自计时。每次上游请求独立 90 秒超时；客户端按纯字符兜底，思考与回答合计达到 `max_tokens × 2.5`（即 5120 字符）即主动中断上游，不依赖 token 用量。实时 token 用量只用于展示与吞吐估算，缺失时按字符估算，增量和块结束全文不能重复计数
+- **And** 回答数字不足目标数三分之二的样本不计有效，也不进入评分；被截断但数字已达门槛的样本仍计入评分，但样本带 `truncated` 标记，挑战框与样本行显示「残缺」，不得静默当作完整样本
 - **And** 上游明确拒绝 `none` 思考等级时，每条已发出的挑战各自自动改用 `low` 重发一次；拒绝发生时尚未发出的挑战直接以 `low` 发出，不再重试；`reasoningEffort` 可按请求选 `off`/`low`
 - **And** 每个挑战框可展开查看请求参数（`max_tokens`/`temperature`/`reasoning_effort`、消息原文）与模型思考片段，用于核对「是否真的关闭了思考」
 - **And** 浮层可勾选多个模型一次点击批量识别，各模型的识别请求互不阻塞、独立成卡；浮层只列打开它的 provider 卡对应的模型

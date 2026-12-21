@@ -7,3 +7,7 @@
 - insert:
     - id: usage-dash
       name: '@mzzsfy/dsh-usage-dash'
+
+- insert:
+    - id: usage-dash-dsh-common-tools
+      name: '@mzzsfy/dsh-common-tools'

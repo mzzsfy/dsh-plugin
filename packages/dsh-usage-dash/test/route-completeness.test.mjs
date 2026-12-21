@@ -14,6 +14,7 @@ const EXPECTED_PATHS = [
   `${ROUTE_PREFIX}/minutes`,
   `${ROUTE_PREFIX}/workspaces`,
   `${ROUTE_PREFIX}/status`,
+  `${ROUTE_PREFIX}/concurrency`,
   `${ROUTE_PREFIX}/reset`,
   `${ROUTE_PREFIX}/restore`,
   `${ROUTE_PREFIX}/pricing`,
@@ -54,7 +55,7 @@ function registeredPaths() {
   return ctx.paths
 }
 
-test('Given 成本控制四模块全部启用 When 注册路由 Then 十五个端点齐全', () => {
+test('Given 成本控制四模块全部启用 When 注册路由 Then 数据端点齐全', () => {
   // When 注册
   const paths = registeredPaths()
   // Then 集合完全一致,多一条少一条都算缺陷

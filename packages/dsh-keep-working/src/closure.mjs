@@ -69,30 +69,26 @@ export function lastAssistantText(events, turn) {
 
 /** 本回合最后一条 assistant 消息的可见文本;末步只有思考或工具调用时为空。 */
 export function tailAssistantText(events, turn) {
-  const slice = turnSlice(events, turn)
-  for (let index = slice.length - 1; index >= 0; index -= 1) {
-    const event = slice[index]
-    if (event?.type !== 'assistant/message') continue
-    return assistantText(event.data?.message)
-  }
-  return ''
+  return tailTextIn(turnSlice(events, turn))
+}
+
+function tailTextIn(slice) {
+  const last = slice.findLast((event) => event?.type === 'assistant/message')
+  return assistantText(last?.data?.message)
 }
 
 /**
- * 回合前导段里的真人发起消息。
+ * 回合前导段里的 user 来源，按需排除本插件自投递。
  *
  * 宿主把各类上下文(指令文件、工作目录、任务事件、定时唤醒等)作为
  * user/message 注入在真人消息之前,kind 由各生产者自定且持续增加,不能靠白名单。
- * 这里只看 turn/start 之后的第一段:跳过非 user 来源,遇到本插件自投递或
- * 模型、工具事件即结束。返回 undefined 表示本回合不是真人发起的。
+ * 首条 user 消息决定发起者；模型或工具已开始后，真人插话不改变发起者。
  */
-function leadingHumanMessage(events, turn, excludeIds) {
-  for (const event of turnSlice(events, turn)) {
+function initiatorIn(slice, excludeIds) {
+  for (const event of slice) {
     if (event?.type === 'user/message') {
       if (event.data?.source?.kind !== 'user') continue
-      // 本插件补发的消息是回合发起者,但不是真人
-      if (excludeIds?.has?.(event.data?.id) === true) return undefined
-      return event
+      return excludeIds?.has?.(event.data?.id) === true ? undefined : 'user'
     }
     if (event?.type === 'assistant/message' || event?.type === 'tool/call' || event?.type === 'tool/result') {
       return undefined
@@ -103,21 +99,18 @@ function leadingHumanMessage(events, turn, excludeIds) {
 
 /** 回合发起来源;跳过注入上下文后取第一条 user 来源消息(含本插件补发)。 */
 export function turnInitiator(events, turn) {
-  for (const event of turnSlice(events, turn)) {
-    if (event?.type === 'user/message') {
-      if (event.data?.source?.kind !== 'user') continue
-      return 'user'
-    }
-    if (event?.type === 'assistant/message' || event?.type === 'tool/call' || event?.type === 'tool/result') {
-      return undefined
-    }
-  }
-  return undefined
+  return initiatorIn(turnSlice(events, turn))
 }
 
 /** 回合由真人发起:第一条非注入消息是真人且不是本插件自投递。 */
 export function humanInitiatedTurn(events, turn, excludeIds) {
-  return leadingHumanMessage(events, turn, excludeIds) !== undefined
+  return initiatorIn(turnSlice(events, turn), excludeIds) === 'user'
+}
+
+/** 同一次同步判定共用一个回合切片；重读会话后重新提取。 */
+export function turnSnapshot(events, turn) {
+  const slice = turnSlice(events, turn)
+  return { slice, tailText: tailTextIn(slice), initiator: initiatorIn(slice) }
 }
 
 /**

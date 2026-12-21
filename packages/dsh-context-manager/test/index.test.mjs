@@ -30,9 +30,11 @@ const {
   HISTORY_EXTRACT_VERSION,
   HISTORY_PROMPTS_MAX,
   HISTORY_SESSION_SCAN_LIMIT,
+  HISTORY_STARTUP_DELAY_MS,
+  HISTORY_ALIGN_THROTTLE_MS,
   HISTORY_STARTUP_SCAN_LIMIT,
 } = await import('../src/core.mjs')
-const { ensureCacheDir, updatePrompts, writeWorkspaceCache } = await import('../src/history-cache.mjs')
+const { ensureCacheDir, readWorkspaceCache, updatePrompts, writeWorkspaceCache } = await import('../src/history-cache.mjs')
 
 // 插件激活即跑历史缓存启动对齐:所有测试统一隔离缓存目录,
 // 防止夹具工作区经默认路径(~/.dsh/historyPrompt)泄漏进真实用户目录
@@ -56,6 +58,7 @@ function makeCtx({
   settingsGetError,
   readSessions,
   readSession,
+  observeSession,
   configRef,
   configEditor,
   settingsService: settingsServiceOverride,
@@ -85,6 +88,7 @@ function makeCtx({
   const readCounts = new Map()
   let listSessionsCalls = 0
   const sessionQuery = {
+    observeSession,
     listSessions: async () => {
       listSessionsCalls += 1
       if (listSessionsError) throw listSessionsError
@@ -117,8 +121,11 @@ function makeCtx({
     fiber: { entry: { options: { id: 'context-manager', name: '@mzzsfy/dsh-context-manager' } } },
     get: (name) => {
       if (name === 'configEditor') return configEditor
+      if (name === 'webServer') return services.webServer
       return { agents, sessionPersistence, settings: settingsService, attachments }[name]
     },
+    // 宿主闸门新契约:webserver/authorize 的 bail 事件;测试桩放行(无认证需求)
+    bail: () => undefined,
     logger: { warns: [], warn(message) { this.warns.push(message) }, infos: [], info(message) { this.infos.push(message) } },
   }
   const ctx = new Proxy(base, {
@@ -510,36 +517,74 @@ test('历史输入路由:产物尚未落盘(指纹缺失)退回整工作区对�
 })
 
 test('历史输入路由:巨产物会话首开且工作区缓存缺失时仍建缓存,浮层不停在未对齐', skipMissingDeps, async () => {
+  process.env.DSH_HISTORY_HOST_VERSION = '0.1.2'
+  try {
+    await withHistoryCacheDir(async (cacheDir) => {
+      const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-'))
+      const artifactPath = path.join(dir, 'session.jsonl.zstd')
+      // 超过旧宿主巨产物跳过线的产物:聚焦对齐整段跳过,缓存缺失时只有批量对齐能建缓存
+      await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
+      try {
+        const { handlers } = makeCtx({
+          headers: [
+            { id: 's1', cwd: 'C:\\x', createdAt: 0 },
+            { id: 's2', cwd: 'C:\\x', createdAt: 0 },
+          ],
+          agents: new Map(),
+          sessionPersistence: { locate: (header) => ({ path: header.id === 's1' ? artifactPath : path.join(dir, 's2.jsonl.zstd') }) },
+          readSessions: {
+            s1: [userMessageEvent('巨产物输入', 100)],
+            s2: [userMessageEvent('可对齐输入', 200)],
+          },
+        })
+        const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
+        assert.equal(res.body.aligned, true, '旧宿主巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
+        assert.deepEqual(res.body.inputs, [], '旧宿主巨产物自身不入缓存,列表为空而非报错')
+        const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
+        assert.ok(cached, '工作区缓存已建立')
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  } finally {
+    delete process.env.DSH_HISTORY_HOST_VERSION
+  }
+})
+
+// ── 历史输入路由:范围/对齐/缓存 ──
+
+test('历史输入路由:超线会话已有缓存不再被静默冻结——会话范围刷新陈旧缓存并写入新输入', skipMissingDeps, async () => {
   await withHistoryCacheDir(async (cacheDir) => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-'))
+    const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-frozen-'))
     const artifactPath = path.join(dir, 'session.jsonl.zstd')
-    // 超过巨产物跳过线的产物:聚焦对齐整段跳过,缓存缺失时只有批量对齐能建缓存
+    // 超过巨产物跳过线的产物:旧实现聚焦/批量都跳过,会话范围仍报 aligned=true
+    // 且不再刷新,浮层只能永久显示第一次提取的旧缓存(历史不全)
     await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
+    process.env.DSH_HISTORY_HOST_VERSION = '0.3.0-rc.4'
     try {
-      const { handlers } = makeCtx({
-        headers: [
-          { id: 's1', cwd: 'C:\\x', createdAt: 0 },
-          { id: 's2', cwd: 'C:\\x', createdAt: 0 },
-        ],
-        agents: new Map(),
-        sessionPersistence: { locate: (header) => ({ path: header.id === 's1' ? artifactPath : path.join(dir, 's2.jsonl.zstd') }) },
-        readSessions: {
-          s1: [userMessageEvent('巨产物输入', 100)],
-          s2: [userMessageEvent('可对齐输入', 200)],
-        },
+      const { stat } = await import('node:fs/promises')
+      const info = await stat(artifactPath)
+      await writeWorkspaceCache(cacheDir, 'C:\\x', {
+        entries: [{ text: '旧输入', at: 100, sid: 's1' }],
+        extracts: {},
       })
-      const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
-      assert.equal(res.body.aligned, true, '巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
-      assert.deepEqual(res.body.inputs, [], '巨产物自身不入缓存,列表为空而非报错')
-      const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
-      assert.ok(cached, '工作区缓存已建立')
+      const { handlers, readCounts } = makeCtx({
+        headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+        agents: new Map(),
+        sessionPersistence: { locate: () => ({ path: artifactPath }) },
+        readSessions: { s1: [userMessageEvent('旧输入', 100), userMessageEvent('新输入', 200)] },
+      })
+      assert.equal(info.size > 16 * 1024 * 1024, true, '夹具产物确实超过旧巨产物跳过线')
+      const res = await requestUntil(handlers, '?sessionId=s1&scope=session',
+        (body) => body.inputs.some((item) => item.text === '新输入'))
+      assert.deepEqual(res.body.inputs.map((item) => item.text), ['新输入', '旧输入'])
+      assert.ok(readCounts.get('s1') >= 1, '超线会话仍须能读取提取')
     } finally {
+      delete process.env.DSH_HISTORY_HOST_VERSION
       await rm(dir, { recursive: true, force: true })
     }
   })
 })
-
-// ── 历史输入路由:范围/对齐/缓存 ──
 
 test('历史输入路由:首次 aligned=false 触发后台对齐,对齐后三范围正确且 session 按 sid 过滤', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {
@@ -1132,6 +1177,145 @@ test('历史输入路由:session 范围版本不符判 stale,聚焦对齐首请�
 })
 
 // ── 历史输入路由:窗口与 subagent 排除 ──
+
+test('历史输入:启动和全局各共享一轮清单,惰性产物快照不跨批,观察按切点读取且总释放', skipMissingDeps, async (t) => {
+  await withHistoryCacheDir(async (dir) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+    const headers = [
+      { id: 'child', cwd: 'child', origin: 'subagent' },
+      { id: 'bad', cwd: 'a' },
+      { id: 'one', cwd: 'a' },
+      { id: 'two', cwd: 'b' },
+    ]
+    let lists = 0
+    const observed = [], released = [], ranges = []
+    const { handlers, listSessionsCalls, readCounts } = makeCtx({
+      headers, agents: new Map(), liveSessions: new Map([['one', { header: headers[2] }]]),
+      sessionPersistence: { list: async () => { lists += 1; return [] } },
+      observeSession: async (id, options) => {
+        observed.push([id, options])
+        return {
+          cursor: 3, persistedEventCount: id === 'two' ? 2 : undefined,
+          data: { async readEvents(from, until) {
+            ranges.push([id, from, until])
+            if (id === 'bad') throw new Error('损坏会话')
+            return [userMessageEvent(id, 42)]
+          } },
+          [Symbol.dispose]() { released.push(id) },
+        }
+      },
+    })
+    t.mock.timers.tick(HISTORY_STARTUP_DELAY_MS)
+    t.mock.timers.reset()
+    // 只读盘等待提交,避免请求意外启动另一轮。
+    await waitForCache(dir, 'b', cache => cache !== null)
+    assert.deepEqual([listSessionsCalls(), lists], [1, 1])
+    assert.deepEqual(observed, ['bad', 'one', 'two'].map(id => [id, { projectionMode: 'none' }]))
+    assert.deepEqual(released, ['bad', 'one', 'two'])
+    assert.deepEqual(ranges, [['bad', 0, 4], ['one', 0, 4], ['two', 0, 2]])
+    assert.equal(readCounts.size, 0)
+    assert.deepEqual((await readWorkspaceCache(dir, 'a')).entries.map(item => item.text), ['one'])
+    assert.equal(await readWorkspaceCache(dir, 'child'), null)
+    headers.push({ id: 'newA', cwd: 'a' }, { id: 'newB', cwd: 'b' })
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + HISTORY_ALIGN_THROTTLE_MS + 1 })
+    await handlers.get('/api/context/inputs')(getRequest('?sessionId=one&scope=global'), response())
+    for (const cwd of ['a', 'b']) {
+      await waitForCache(dir, cwd, cache => cache?.entries.some(entry => entry.text === 'new' + cwd.toUpperCase()))
+    }
+    assert.deepEqual([listSessionsCalls(), lists], [2, 2])
+    assert.equal(readCounts.size, 0)
+  })
+})
+
+async function waitForCache(dir, cwd, predicate) {
+  const until = performance.now() + 3000
+  do {
+    const cached = await readWorkspaceCache(dir, cwd)
+    if (predicate(cached)) return cached
+    await new Promise(resolve => setTimeout(resolve, 10))
+  } while (performance.now() < until)
+  assert.fail('未等到工作区提交: ' + cwd)
+}
+
+test('历史输入:旧全局清单不得剔除列举后新聚焦的会话,即使该工作区原先为空', skipMissingDeps, async () => {
+  await withHistoryCacheDir(async (dir) => {
+    for (const cwd of ['a', 'b', 'c', 'd']) {
+      await writeWorkspaceCache(dir, cwd, { entries: [{ sid: 'gone', text: '已删除', at: 1 }], extracts: {} })
+    }
+    const headers = ['a', 'b', 'd'].map(cwd => ({ id: cwd, cwd }))
+    const started = Promise.withResolvers(), release = Promise.withResolvers()
+    const bulk = makeCtx({
+      headers, agents: new Map(), liveSessions: new Map([['a', { header: headers[0] }]]),
+      readSession: async id => {
+        if (id === 'a') { started.resolve(); await release.promise }
+        return { events: [userMessageEvent(id, 100)] }
+      },
+    })
+    await bulk.handlers.get('/api/context/inputs')(getRequest('?sessionId=a&scope=global'), response())
+    await started.promise
+    const newcomer = makeCtx({
+      headers: [{ id: 'added', cwd: 'b' }, { id: 'only', cwd: 'c' }], agents: new Map(),
+      readSession: async id => ({ events: [userMessageEvent(id, 200)] }),
+    })
+    try {
+      for (const id of ['added', 'only']) {
+        const res = response()
+        await newcomer.handlers.get('/api/context/inputs')(getRequest('?sessionId=' + id + '&scope=session'), res)
+        assert.equal(res.body.inputs[0].text, id)
+      }
+    } finally { release.resolve() }
+    await waitForCache(dir, 'd', cache => cache?.entries.some(entry => entry.text === 'd'))
+    for (const [cwd, id] of [['b', 'added'], ['c', 'only']]) {
+      const cache = await readWorkspaceCache(dir, cwd)
+      assert.ok(cache?.entries.some(entry => entry.sid === id), '焦点条目被旧清单清除: ' + id)
+      assert.ok(cache.extracts[id], '焦点指纹被旧清单清除: ' + id)
+      assert.equal(cache.entries.some(entry => entry.sid === 'gone'), false)
+    }
+    assert.equal(bulk.listSessionsCalls(), 1)
+  })
+})
+
+test('历史输入:批量对齐列清单失败整批 warn,批次与聚焦标记在失败后均清空', skipMissingDeps, async (t) => {
+  await withHistoryCacheDir(async (cacheDir) => {
+    const activeKey = Symbol.for('@mzzsfy/dsh-context-manager/active-history-batches')
+    const pendingKey = Symbol.for('@mzzsfy/dsh-context-manager/pending-history-focus')
+    const cacheKey = process.platform === 'win32' ? path.resolve(cacheDir).toLowerCase() : path.resolve(cacheDir)
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+    const headers = [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }]
+    const started = Promise.withResolvers(), release = Promise.withResolvers()
+    const { handlers, logger, listSessionsCalls } = makeCtx({
+      headers,
+      agents: new Map(),
+      listSessionsError: new Error('清单不可用'),
+      liveSessions: new Map([['s1', { header: headers[0] }]]),
+      // 聚焦车道卡住:聚焦标记保持登记,与失败批次同时在途
+      readSession: async () => { started.resolve(); await release.promise; return { events: [userMessageEvent('输入', 100)] } },
+    })
+    // 无 stat/locate 观测能力:聚焦车道每次请求都登记标记并解压(此处卡在 readSession)
+    const res = response()
+    const request = handlers.get('/api/context/inputs')(getRequest('?sessionId=s1&scope=session'), res)
+    await started.promise
+    try {
+      assert.equal(globalThis[pendingKey].get(cacheKey).get('C:\\x').get('s1'), 1, '前置:聚焦标记已登记')
+      // 启动对齐定时器触发批量车道:列清单即抛,整批结束
+      t.mock.timers.tick(HISTORY_STARTUP_DELAY_MS)
+      t.mock.timers.reset()
+      for (let i = 0; i < 100 && !logger.warns.some((message) => message.includes('历史缓存批量对齐失败')); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      assert.ok(logger.warns.some((message) => message.includes('历史缓存批量对齐失败') && message.includes('清单不可用')), '整批失败落一次 warn')
+      assert.equal(globalThis[activeKey]?.has(cacheKey) ?? false, false, '失败批次不得残留在进行中批次表')
+    }
+    finally { release.resolve() }
+    await request
+    assert.equal(listSessionsCalls(), 1, '清单失败即整批结束,不重试')
+    // 聚焦车道在请求返回后仍在途:等它排空(标记归零)后再断言两张表均无本缓存目录
+    for (let i = 0; i < 100 && globalThis[pendingKey]?.has(cacheKey); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.equal(globalThis[pendingKey]?.has(cacheKey) ?? false, false, '聚焦完成后聚焦标记表无本缓存目录')
+  })
+})
 
 test('历史输入路由:启动对齐只回溯最近 STARTUP_SCAN 个会话,老会话不解压', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {

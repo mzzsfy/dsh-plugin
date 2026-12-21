@@ -61,10 +61,19 @@ test('结案强制开关默认开启且可关闭', () => {
   assert.equal(resolveConfig({ enforceClosure: false }, {}).enforceClosure, false)
 })
 
-test('面板字段覆盖关键项', () => {
-  for (const key of ['paused', 'enforceClosure', 'closureReminder', 'graceMs', 'cooldownMs', 'maxConsecutive', 'maxGoalFailures', 'closureText', 'restartText']) {
-    assert.ok(PANEL_FIELDS.includes(key), `缺少 ${key}`)
-  }
+test('面板只开放一个目标开关和指定扫描参数,恢复默认也只覆盖可写字段', () => {
+  const writable = [
+    'paused', 'enforceClosure', 'graceMs', 'cooldownMs', 'maxConsecutive', 'maxGoalFailures',
+    'scanOnBoot', 'scanLimit', 'freshMs', 'resumePausedGoals', 'resumeSilentTurns', 'pauseWhenOffline',
+    'continueText', 'continueTextInterrupted', 'restartText', 'continueTextSilent', 'continueTextMaxTokens',
+    'closureReminder', 'closureText',
+  ].sort()
+  assert.deepEqual([...PANEL_FIELDS].sort(), writable)
+  const defaults = panelDefaults()
+  assert.deepEqual(Object.keys(defaults).sort(), writable)
+  assert.equal(defaults.resumePausedGoals, true)
+  assert.equal(defaults.scanLimit, 8)
+  assert.equal(defaults.freshMs, 60 * 60_000)
 })
 
 test('运行中注入提示词默认关闭,不随旧 profile 隐式打开', () => {

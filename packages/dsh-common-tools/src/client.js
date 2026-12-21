@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
     }
 
     // 与 package.json 同锁(仓库测试守):hello 首帧上报,也是消费方读取的版本面
-    const VERSION = '0.5.3'
+    const VERSION = '0.5.4'
     // 帧协议版本:改动帧集合即递增,host 回支持集,无交集即停用总线。
     // browser 单文件模块不能 import src/protocol.mjs,字面量与该文件同值由
     // test/protocol.test.mjs 锁;单边抬高会让本端协商无交集、静默停用总线
@@ -526,23 +526,33 @@ window.__ModuleLoader__.load({
     const SNAPSHOT_INTERVAL_MS = 1000
     function createSnapshotRefresh(load) {
       let active = true, inflight = false, dirty = false, timer = null, nextAt = 0
+      let run
       const refresh = () => {
-        if (!active) return
+        if (!active) return Promise.resolve()
         dirty = true
-        if (inflight || timer !== null) return
+        if (inflight || timer !== null) return run
         const delay = nextAt - Date.now()
-        if (delay > 0) { timer = setTimeout(() => { timer = null; refresh() }, delay); return }
+        if (delay > 0) { timer = setTimeout(() => { timer = null; refresh() }, delay); return run }
         dirty = false
         inflight = true
         nextAt = Date.now() + SNAPSHOT_INTERVAL_MS
-        let pending
+        let pending, settleRun
+        run = new Promise(resolve => { settleRun = resolve })
         try { pending = load() } catch (error) { pending = Promise.reject(error) }
         Promise.resolve(pending).catch(error => console.warn('dsh-common-tools: 快照刷新失败:', error)).finally(() => {
           inflight = false
+          settleRun()
           if (dirty && active) refresh()
         })
+        return run
       }
-      return { refresh, dispose() { active = false; dirty = false; clearTimeout(timer); timer = null } }
+      run = Promise.resolve()
+      const cancel = () => {
+        if (!active) return
+        dirty = false
+        if (timer !== null) { clearTimeout(timer); timer = null }
+      }
+      return { refresh, cancel, dispose() { active = false; cancel() } }
     }
 
     // ---- 通用悬浮提示 ----

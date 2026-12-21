@@ -15,7 +15,6 @@ const {
   promptsToInputs,
   maxArtifactBytesForHost,
   HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES,
-  HISTORY_ALIGN_MODERN_MAX_ARTIFACT_BYTES,
   HISTORY_SCOPES,
   HISTORY_INPUT_LIMIT,
   HISTORY_INPUT_MAX_CHARS,
@@ -414,9 +413,9 @@ test('巨产物跳过线:0.1.1 与 0.1.2 系列(含 prerelease)按旧线', () =>
   }
 })
 
-test('巨产物跳过线:0.1.3 起与未知未来版本按新线', () => {
+test('巨产物跳过线:0.1.3 起与未知未来版本不设线(解压有周期让出,跳过会冻结历史)', () => {
   for (const version of ['0.1.3', '0.1.5', '0.1.5-rc.1', '0.2.0', '1.0.0']) {
-    assert.equal(maxArtifactBytesForHost(version), HISTORY_ALIGN_MODERN_MAX_ARTIFACT_BYTES, version)
+    assert.equal(maxArtifactBytesForHost(version), Infinity, version)
   }
 })
 

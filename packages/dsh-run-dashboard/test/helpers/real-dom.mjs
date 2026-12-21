@@ -1,0 +1,97 @@
+// 真实 DOM 夹具:jsdom 文档 + 仓库里已有的真实 react / react-dom。
+//
+// 组件测试必须跑真 React:自制 hook 运行时会把 hooks、重渲与状态上浮的顺序搞错,
+// 测出来的东西和宿主里跑的不是一回事。
+// React 19 从兄弟包 dsh-stock-assistant 的安装目录解析(仓库里唯一一份真实安装)。
+
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+export const PACKAGE_ROOT = resolve(here, '..', '..')
+const REPO_ROOT = resolve(PACKAGE_ROOT, '..', '..')
+const REACT_HOME = join(REPO_ROOT, 'packages', 'dsh-stock-assistant')
+const require = createRequire(join(REPO_ROOT, 'package.json'))
+
+// jsdom 的全局要装到 globalThis:react-dom 在模块内直接读 window / document
+const GLOBALS = [
+  'window',
+  'document',
+  'navigator',
+  'location',
+  'history',
+  'HTMLElement',
+  'Element',
+  'Node',
+  'Event',
+  'MouseEvent',
+  'KeyboardEvent',
+  'CustomEvent',
+  'getComputedStyle',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'ResizeObserver',
+]
+
+export function installDom() {
+  const { JSDOM } = require(require.resolve('jsdom', { paths: [REPO_ROOT] }))
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost', pretendToBeVisual: true })
+  const saved = new Map()
+  for (const key of GLOBALS) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+    const value = dom.window[key]
+    if (value === undefined) continue
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true })
+  }
+  return {
+    window: dom.window,
+    document: dom.window.document,
+    restore() {
+      for (const [key, descriptor] of saved) {
+        if (descriptor === undefined) delete globalThis[key]
+        else Object.defineProperty(globalThis, key, descriptor)
+      }
+      dom.window.close()
+    },
+  }
+}
+
+export function loadReact() {
+  return require(require.resolve('react', { paths: [REACT_HOME] }))
+}
+
+export function loadReactDom() {
+  return require(require.resolve('react-dom/client', { paths: [REACT_HOME] }))
+}
+
+// 等 React 把这次更新刷到 DOM 上。
+// 用 act 包裹刷新:组件里的异步读取与 setState 都在 act 的作用域里结算,
+// 测试结束后不会再有游离的 React 任务跑在已拆除的窗口上
+export async function settle(React, rounds = 6) {
+  for (let index = 0; index < rounds; index += 1) {
+    await React.act(async () => {
+      await new Promise((done) => setTimeout(done, 0))
+    })
+  }
+}
+
+// 一次 act 里把所有轮次跑完:act 作用域不重叠,也不会在两次 act 之间漏出更新
+export async function settleOnce(React, rounds = 10) {
+  await React.act(async () => {
+    for (let index = 0; index < rounds; index += 1) {
+      await new Promise((done) => setTimeout(done, 0))
+    }
+  })
+}
+
+// 装 act 支持:React 19 用它标记「这次更新由测试驱动」。
+// act 环境是全局开关,必须在**装载产物之前**打开,否则首次挂载与 effect 里的更新都会告警
+export function enableAct() {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+}
+
+// 拆掉 act 环境:测试结束后不能让别的测试文件继承这个开关
+export function disableAct() {
+  delete globalThis.IS_REACT_ACT_ENVIRONMENT
+}

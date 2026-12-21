@@ -1,4 +1,4 @@
-// 会话列表瘦身:session/list 为每个会话下发完整投影快照,列表行只消费其中少数几项。
+// 会话列表瘦身:列表行只消费宿主摘要投影中的少数几项。
 // 本模块在 remote 方法返回前按白名单裁剪并缓存结果。任何失败路径都降级为原行为:
 // 未装载、形状不符、原方法抛错一律透传,不影响本插件的其它补丁。
 // sessionController 经 ctx.inject 可选依赖取得,宿主缺该服务时静默等待。
@@ -22,12 +22,6 @@ export const KEEP_PROJECTIONS = [
 // 缓存有效期:会话增删立即失效,TTL 只兜底标题与运行时状态的漂移。
 export const TTL_MS = 15 * 1000
 
-// 启动后预热延迟:让宿主先完成装载,再让出一次列表重建。
-export const WARMUP_DELAY_MS = 10 * 1000
-
-// 预热等待上限:宿主列表长期不返回时不无限占用共享构建。
-export const WARMUP_TIMEOUT_MS = 2 * 60 * 1000
-
 const LOG_PREFIX = '[dsh-bug-perf] 列表瘦身'
 const INSTALL_MARKER = Symbol.for('@mzzsfy/dsh-bug-perf/list-slim')
 const WRAPPED_MARKER = Symbol.for('@mzzsfy/dsh-bug-perf/list-slim/wrapped')
@@ -41,6 +35,60 @@ const WRAPPED_MARKER = Symbol.for('@mzzsfy/dsh-bug-perf/list-slim/wrapped')
 function isNonOwner(receiver) {
   const principal = receiver?.ctx?.invocation?.peer?.principal
   return principal !== undefined && principal.kind !== 'owner'
+}
+
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+// 摘要里与投影无关的标量字段;宿主 projectionsFor 失败或冷缓存为空时摘要不带 projections。
+const SUMMARY_FIELDS = ['sessionId', 'updatedAt', 'agentAvailable', 'running', 'blank', 'formatStatus', 'parentSessionId', 'origin', 'cwd']
+
+function isSessionSummary(value) {
+  return isRecord(value)
+    && typeof value.sessionId === 'string' && value.sessionId.length > 0
+    && Number.isFinite(value.updatedAt)
+    && typeof value.agentAvailable === 'boolean'
+    && typeof value.running === 'boolean'
+    && typeof value.blank === 'boolean'
+    && (value.formatStatus === undefined || value.formatStatus === 'current')
+    && (value.projections === undefined || (
+      isRecord(value.projections)
+      && value.projections.kind === 'sequenced'
+      && Number.isSafeInteger(value.projections.asOfSeq) && value.projections.asOfSeq >= -1
+      && isRecord(value.projections.values)
+    ))
+}
+
+// 只替换宿主已返回的行。冷提示不能和实时序号比较;实时列表可能已读到更晚的切片。
+// 不带投影的摘要只刷新标量字段,保留行内已有投影;带投影的按水位合并。
+function reconcile(list, changes) {
+  if (!changes.size) return list
+  let reorder = false
+  const items = list.items.map((row) => {
+    const change = changes.get(row?.sessionId)
+    if (!change) return row
+    const { summary, dirtyInbox } = change
+    if (summary && (summary.origin !== row.origin || summary.parentSessionId !== row.parentSessionId || summary.cwd !== row.cwd)) return row
+    changes.delete(row.sessionId)
+    const projections = summary?.projections
+    const newer = projections !== undefined && row.projections?.kind === 'sequenced' && row.projections.asOfSeq > projections.asOfSeq
+    const item = !summary ? row
+      : projections === undefined ? pick(row, summary, SUMMARY_FIELDS)
+        : newer ? row : summary
+    if (item.updatedAt !== row.updatedAt) reorder = true
+    if (!dirtyInbox || !isRecord(item.projections?.values) || !('inbox' in item.projections.values)) return item
+    const values = { ...item.projections.values }
+    delete values.inbox
+    return { ...item, projections: { ...item.projections, values } }
+  })
+  if (reorder) items.sort((a, b) => b?.updatedAt - a?.updatedAt)
+  return { items }
+}
+
+/** 用摘要里出现的标量字段覆盖行,摘要省略的键保持行内原值。 */
+function pick(row, summary, fields) {
+  const item = { ...row }
+  for (const key of fields) if (key in summary) item[key] = summary[key]
+  return item
 }
 
 /**
@@ -85,7 +133,7 @@ export function slimItem(item, keep = KEEP_PROJECTIONS) {
 /**
  * 给 sessionController.list 装上裁剪与缓存。
  * @param ctx - 宿主上下文。
- * @param options - 开关、白名单、缓存有效期与预热延迟。
+ * @param options - 开关、白名单与缓存有效期。
  * @returns 是否提交了装载回调;sessionController 缺席时回调不执行,宿主行为不变。
  */
 export function installListSlim(ctx, options = {}) {
@@ -93,7 +141,6 @@ export function installListSlim(ctx, options = {}) {
     isEnabled,
     keep = KEEP_PROJECTIONS,
     ttlMs = TTL_MS,
-    warmupDelayMs = WARMUP_DELAY_MS,
   } = options
   const warn = (message) => ctx.logger?.warn?.(LOG_PREFIX + ' ' + message)
   try {
@@ -109,16 +156,37 @@ export function installListSlim(ctx, options = {}) {
         let cache
         let cachedAt = 0
         let inflight
-        let generation = 0
+        const builds = new Set()
+        const changes = new Map()
         let active = true
 
         const fresh = () => cache !== undefined && Date.now() - cachedAt < ttlMs
         const invalidate = () => {
-          generation += 1
-          cachedAt = 0
+          changes.clear()
+          cache = undefined
+          inflight = undefined
         }
-        scope.on('api-session/added', invalidate)
+        const updateCache = (list) => {
+          const result = reconcile(list, changes)
+          // 未匹配的新增行不能直接插入,也不能把不完整的列表留给后续请求。
+          cache = changes.size && [...changes.values()].some((change) => change.summary) ? undefined : result
+          changes.clear()
+          // 合并已有会话的摘要不算一次新鲜枚举,不推迟 TTL 到期。
+          return result
+        }
+        scope.on('api-session/added', (summary) => {
+          if (!inflight && !fresh()) return
+          if (!isSessionSummary(summary)) return invalidate()
+          changes.set(summary.sessionId, { summary: slimItem(summary, keep) })
+        })
         scope.on('api-session/removed', invalidate)
+        scope.on('session/event', (session, event) => {
+          if (event?.type !== 'agent/inbox/spliced' || (!inflight && !fresh())) return
+          // 仅撤回这一行的过期提示,不编造空队列或投影水位。
+          if (typeof session?.id === 'string' && !changes.get(session.id)?.dirtyInbox) {
+            changes.set(session.id, { ...changes.get(session.id), dirtyInbox: true })
+          }
+        })
 
         // 每个调用者独立等待共享构建;所有等待者都取消时中止构建,避免挂起被后续调用复用
         const awaitBuild = (entry, signal) => {
@@ -127,16 +195,16 @@ export function installListSlim(ctx, options = {}) {
           const result = raceWithSignal(entry.promise, signal)
           const settle = () => {
             entry.waiters.delete(waiter)
-            if (entry.waiters.size === 0 && inflight === entry) {
+            if (entry.waiters.size === 0 && builds.delete(entry)) {
+              if (inflight === entry) inflight = undefined
               entry.controller.abort()
-              inflight = undefined
             }
           }
           result.then(settle, settle)
           return result
         }
 
-        // 缓存跨调用共享,按 TTL 与会话增删事件失效;非 owner 不读写缓存。
+        // 非 owner 不读写缓存。
         // 普通函数保留调用方 receiver:宿主在 list 内按 invocation 做逐项鉴权。
         const wrapped = function list(request, signal) {
           const receiver = this
@@ -144,28 +212,30 @@ export function installListSlim(ctx, options = {}) {
           if (!active || signal?.aborted || (isEnabled !== undefined && !isEnabled()) || isNonOwner(receiver)) {
             return original.call(receiver, request, signal)
           }
-          if (fresh()) return cache
+          if (fresh()) {
+            if (changes.size) updateCache(cache)
+            if (cache) return cache
+          }
           // 共享构建不绑定任何调用者的 signal;调用者取消只结束自己的等待
-          if (inflight !== undefined && inflight.generation === generation) return awaitBuild(inflight, signal)
-          const current = generation
+          if (inflight !== undefined) return awaitBuild(inflight, signal)
+          invalidate()
           const buildController = new AbortController()
-          const entry = { promise: undefined, generation: current, controller: buildController, waiters: new Set() }
-          const created = Promise.resolve(original.call(receiver, request, buildController.signal))
-            .then((value) => {
+          const entry = { controller: buildController, waiters: new Set() }
+          inflight = entry
+          builds.add(entry)
+          entry.promise = (async () => {
+            try {
+              const value = await original.call(receiver, request, buildController.signal)
               if (!Array.isArray(value?.items)) return value
               const slimmed = { items: value.items.map((item) => slimItem(item, keep)) }
-              // 在途期间发生增删失效时只返回本次结果,不把旧快照写回缓存
-              if (generation === current && inflight === entry) {
-                cache = slimmed
-                cachedAt = Date.now()
-              }
-              return slimmed
-            })
-            .finally(() => {
+              if (inflight !== entry) return slimmed
+              cachedAt = Date.now()
+              return updateCache(slimmed)
+            } finally {
+              builds.delete(entry)
               if (inflight === entry) inflight = undefined
-            })
-          entry.promise = created
-          inflight = entry
+            }
+          })()
           return awaitBuild(entry, signal)
         }
         Object.defineProperty(controller, INSTALL_MARKER, { value: wrapped, configurable: true })
@@ -176,26 +246,13 @@ export function installListSlim(ctx, options = {}) {
           if (controller[INSTALL_MARKER] === wrapped) delete controller[INSTALL_MARKER]
           throw error
         }
-        let timer
-        if (warmupDelayMs >= 0) {
-          timer = setTimeout(() => {
-            if (isEnabled !== undefined && !isEnabled()) return
-            if (fresh() || inflight !== undefined) return
-            const timeout = AbortSignal.timeout?.(WARMUP_TIMEOUT_MS)
-            void wrapped.call(controller, {}, timeout).catch(() => {})
-          }, warmupDelayMs)
-          timer.unref?.()
-        }
-
         // 卸载恢复原方法:按包装标记与归属判断,不摘掉后装或其它实例的包装;
         // 已被后装引用时由 active 失活,链上继续透传;在途构建一并中止
         const dispose = () => {
           active = false
-          if (timer !== undefined) clearTimeout(timer)
-          if (inflight !== undefined) {
-            inflight.controller.abort()
-            inflight = undefined
-          }
+          invalidate()
+          for (const entry of builds) entry.controller.abort()
+          builds.clear()
           if (controller[INSTALL_MARKER] === wrapped && controller.list?.[WRAPPED_MARKER] === true) controller.list = original
           if (controller[INSTALL_MARKER] === wrapped) delete controller[INSTALL_MARKER]
         }

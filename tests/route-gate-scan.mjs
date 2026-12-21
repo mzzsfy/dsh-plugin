@@ -151,33 +151,41 @@ export function isGatedExpression(expression, aliases) {
   return GATE_NAMES.includes(name) || aliases.has(name)
 }
 
-// 具名定义的初始化文本(表达式/函数体),用于判定别名;不追求完整 JS 解析,只求不跨语句
-export function definitionText(code, name) {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const declarators = [...code.matchAll(new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=`, 'g'))]
-  const functions = [...code.matchAll(new RegExp(`\\bfunction\\s+${escaped}\\s*\\(`, 'g'))]
-  const starts = [
-    ...declarators.map((match) => match.index + match[0].length),
-    ...functions.map((match) => {
-      const openParen = code.indexOf('(', match.index)
-      const closeParen = matchingBracket(code, openParen)
-      return closeParen === -1 ? null : closeParen + 1
-    }).filter((value) => value !== null),
-  ]
-  if (starts.length === 0) return null
-  const start = starts[0]
+// 一次扫出所有具名声明的起始位置;定义文本的判定不追求完整 JS 解析,只求不跨语句。
+// 按名字逐个跑全局正则会在大客户端包上退化成 O(名字数 x 文件大小)(那里有上千个名字)。
+function declarationStarts(code) {
+  const starts = new Map()
+  const record = (name, index) => {
+    const list = starts.get(name)
+    if (list === undefined) starts.set(name, [index])
+    else list.push(index)
+  }
+  for (const match of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) {
+    record(match[1], match.index + match[0].length)
+  }
+  for (const match of code.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const openParen = code.indexOf('(', match.index)
+    const closeParen = matchingBracket(code, openParen)
+    if (closeParen !== -1) record(match[1], closeParen + 1)
+  }
+  return starts
+}
+
+// 按已定位的起点取定义文本(与按名字现扫逐字段等价)
+function definitionAt(code, start) {
+  const sliceFrom = (index) => code.slice(start, index)
   let depth = 0
   for (let i = start; i < code.length; i++) {
     const char = code[i]
     if ('([{'.includes(char)) depth += 1
     else if (')]}'.includes(char)) depth -= 1
-    else if (char === ';' && depth === 0) return code.slice(start, i)
+    else if (char === ';' && depth === 0) return sliceFrom(i)
     else if (char === '\n' && depth === 0) {
       const before = code.slice(start, i).trimEnd()
       const nextLine = (code.slice(i + 1).match(/^[^\n]*/) ?? [''])[0]
       // 续行:上一行以运算符/逗号/箭头结尾,或下一行以 . / 运算符开头
       const continues = /[=,.+\-*/&|?:([{!<>]$/.test(before) || /^\s*[.?]/.test(nextLine)
-      if (!continues) return code.slice(start, i)
+      if (!continues) return sliceFrom(i)
     }
   }
   return code.slice(start)
@@ -187,14 +195,18 @@ const gateAliasesOf = (texts) => {
   const aliases = new Set()
   const handlerAliases = new Set()
   const gateFunctions = new Set()
+  const indexed = texts.map((code) => ({ code, starts: declarationStarts(code) }))
   const names = new Set()
-  for (const code of texts) {
-    for (const match of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) names.add(match[1])
-    for (const match of code.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) names.add(match[1])
-  }
+  for (const { starts } of indexed) for (const name of starts.keys()) names.add(name)
   for (const name of names) {
-    const definition = texts.map((code) => definitionText(code, name)).find((value) => value !== null)
-    if (definition === undefined || definition === null) continue
+    let definition = null
+    for (const { code, starts } of indexed) {
+      const list = starts.get(name)
+      if (list === undefined) continue
+      definition = definitionAt(code, list[0])
+      break
+    }
+    if (definition === null) continue
     if (!GATE_REFERENCE.test(definition)) {
       // 内联实现只作 upgrade handler 的闸门函数,不当 handler 包装器(避免 fail-closed 终态函数被误认成包装)
       if (FAIL_CLOSED_DEFINITION.test(definition)) gateFunctions.add(name)

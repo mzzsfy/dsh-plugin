@@ -6,6 +6,7 @@ import schemastery from '@deepseek-ai/schemastery'
 
 import { BUDGET_ACTIONS, DEFAULT_WARN_RATIO, normalizeBudgetConfig } from './budget.js'
 import { UsageCollector, scheduleAfterReady, workspaceIdForSession, workspacePathKey } from './collector.js'
+import { installConcurrency } from './concurrency.js'
 import {
   CYCLE_DEFAULT,
   CYCLE_KINDS,
@@ -398,6 +399,7 @@ export function apply(ctx, config) {
     sentinel,
     features,
     guard: () => guard.current?.status?.() ?? null,
+    concurrency: installConcurrency(ctx),
     workspaces: () => workspaceSnapshot().list,
   })
 }

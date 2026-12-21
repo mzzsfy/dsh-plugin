@@ -284,6 +284,112 @@ test('0.1.7 形态:configEditor 缺席不影响定价写入(规则表已脱离�
   assert.equal(rc.editCalls.length, 0)
 })
 
+function liveRequests() {
+  const rc = makeRc17()
+  let stream
+  rc.ctx.on = (name, listener, options) => {
+    if (name === 'llm/stream' && options?.global) stream = listener
+    return () => {}
+  }
+  apply(rc.ctx, rc.configRef)
+  const path = '/api/usage-dash/concurrency'
+  const snapshot = async () => JSON.parse((await invoke(rc.routes, path, { method: 'GET' })).body).value
+  const current = async () => (await snapshot()).current
+  const start = (options, source) => stream(options, source)[Symbol.asyncIterator]()
+  return { current, snapshot, start, rc, path }
+}
+
+test('用量摘要：随已有摘要请求返回当时的并发和滚动 RPM，供浮窗首帧使用', async () => {
+  const { rc, start } = liveRequests()
+  const counts = async () => {
+    const response = await invoke(rc.routes, '/api/usage-dash/summary', { method: 'GET' })
+    assert.equal(response.statusCode, 200)
+    return JSON.parse(response.body).value.concurrency
+  }
+  const stream = start({}, async function* () { yield { type: 'text-delta', text: 'x' } })
+  await stream.next()
+  try {
+    assert.deepEqual(await counts(), { current: 1, rpm: 1 })
+  } finally {
+    await stream.return()
+  }
+  assert.deepEqual(await counts(), { current: 0, rpm: 1 })
+})
+
+test('实时 RPM：同毫秒的两条流各计一次，完成和取消不扣除，滚动一分钟到期与并发无关', async t => {
+  const { snapshot, start } = liveRequests()
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const advance = ms => { now += ms; t.mock.timers.tick(ms) }
+  const source = async function* () { yield { type: 'text-delta', text: 'x' } }
+  const signal = new AbortController()
+  const a = start({}, source), b = start({ signal: signal.signal }, source)
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
+  await Promise.all([a.next(), b.next()])
+  assert.deepEqual(await snapshot(), { current: 2, rpm: 2 })
+  await a.next()
+  signal.abort()
+  await b.return()
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 2 })
+  advance(10_000)
+  const long = start({}, source)
+  await long.next()
+  advance(49_999)
+  assert.deepEqual(await snapshot(), { current: 1, rpm: 3 })
+  advance(1)
+  assert.deepEqual(await snapshot(), { current: 1, rpm: 1 })
+  advance(10_000)
+  assert.deepEqual(await snapshot(), { current: 1, rpm: 0 })
+  await long.return()
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
+})
+
+test('当前并发：两条模型流分别消耗一次，终止块和取消只释放各自一次', async () => {
+  const { current, start } = liveRequests()
+  const finish = { type: 'finish', reason: { kind: 'stop' } }
+  const source = async function* () { yield { type: 'text-delta', text: 'x' }; yield finish }
+  assert.equal(await current(), 0)
+  const abort = new AbortController()
+  const first = start({ sessionId: 'main' }, source)
+  const child = start({ sessionId: 'child', signal: abort.signal }, source)
+  assert.equal(await current(), 0)
+  await Promise.all([first.next(), child.next()])
+  assert.equal(await current(), 2)
+  abort.abort()
+  assert.equal(await current(), 1)
+  await child.return()
+  assert.equal(await current(), 1)
+  assert.equal((await first.next()).value, finish)
+  assert.equal(await current(), 0)
+  await first.return()
+  assert.equal(await current(), 0)
+})
+
+test('当前并发：无会话的辅助调用也计数，异常、提前退出及同步拒绝不泄漏或吞错', async () => {
+  const { current, start } = liveRequests()
+  const failure = new Error('upstream')
+  const source = async function* () { yield { type: 'text-delta', text: 'x' }; throw failure }
+  const stream = start({ purpose: 'title' }, source)
+  await stream.next()
+  assert.equal(await current(), 1)
+  await assert.rejects(stream.next(), failure)
+  assert.equal(await current(), 0)
+  const early = start({}, source)
+  await early.next()
+  await early.return()
+  assert.throws(() => start({}, () => { throw failure }), failure)
+  assert.equal(await current(), 0)
+})
+
+test('当前并发：只读端点遵守宿主闸门', async () => {
+  const { rc, path } = liveRequests()
+  assert.equal((await invokeJson(rc.routes, path, { payload: {} })).statusCode, 405)
+  rc.ctx.get = key => key === 'webServer' ? { name: 'webServer' } : undefined
+  rc.ctx.bail = () => ({ kind: 'deny', status: 401 })
+  assert.equal((await invoke(rc.routes, path, { method: 'GET' })).statusCode, 401)
+})
+
 test('0.1.7 形态:configure 在场即关闭原生自动页,register 缺失不抛错', () => {
   // Given configure 捕获桩
   const rc = makeRc17()
@@ -305,6 +411,7 @@ test('legacy 形态:settings 激活即门面生效,定价读写走 usage_pricing
   const settingsService = makeLegacySettings(store)
   const pendingInjects = []
   const ctx = {
+    fiber: { entry: { options: { name: '@mzzsfy/dsh-usage-dash' } } },
     on() {},
     logger: { warn() {} },
     storageDomain: facility,
@@ -461,6 +568,7 @@ test('legacy 形态:计费周期写入经命名空间 update,GET 回读生效', 
   const settingsService = makeLegacySettings(store)
   const pendingInjects = []
   const ctx = {
+    fiber: { entry: { options: { name: '@mzzsfy/dsh-usage-dash' } } },
     on() {},
     logger: { warn() {} },
     storageDomain: makeFacility(),
