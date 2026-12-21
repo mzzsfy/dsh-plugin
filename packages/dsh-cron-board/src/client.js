@@ -277,7 +277,7 @@ function parseSchedule(expression) {
   const [minute, hour, day, month, weekday] = parts
   if (day !== '*' || month !== '*') { state.freq = 'custom'; return state }
   if (minute === '*' && hour === '*') { state.freq = 'custom'; return state }
-  if (/^\*\/\d+$/.test(minute) && hour === '*') {
+  if (/^\*\/\d+$/.test(minute) && hour === '*' && weekday === '*') {
     state.freq = 'interval'
     state.intervalMinutes = sbClampInt(minute.slice(2), SB_INTERVAL_MIN_MINUTES, SB_MINUTE_MAX, 0)
     if (state.intervalMinutes === 0) state.freq = 'custom'
