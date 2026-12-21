@@ -9,6 +9,7 @@ import {
   IDENTIFY_CHALLENGES,
   IDENTIFY_TOP,
   IDENTIFY_MAX_TOKENS,
+  IDENTIFY_MAX_CHARS,
   IDENTIFY_REASONING_EFFORT,
   errorMessageOf,
   setDetectorForTest as injectDetector,
@@ -30,7 +31,8 @@ const fakeSdk = (overrides = {}) => {
     sdk: {
       generateChallenges: (count) => Array.from({ length: count }, (_, index) => ({
         id: `probe-${index + 1}`,
-        expected_count: 300 + index,
+        // 默认夹具回答只有三个数字,目标数同步取小,门槛不干扰调度与评分流程的断言。
+        expected_count: 3,
         prompt: `challenge ${index + 1}`,
       })),
       parseNumbers: (text) => (text === '' ? [] : text.split(',').map(Number)),
@@ -114,6 +116,125 @@ test('识别请求的思考等级可按请求覆盖,缺省仍为关闭', async (
   await identifyModel({ provider: 'newapi', model: 'auto', reasoningEffort: 'low' }, route)
   assert.equal(seen.length, IDENTIFY_CHALLENGES)
   assert.equal(seen[0].reasoningEffort, 'low')
+})
+
+test('输出预算与字符兜底上限按约定取值', () => {
+  const KILO = 1024
+  const CHARS_PER_MAX_TOKEN = 2.5
+  assert.equal(IDENTIFY_MAX_TOKENS, 2 * KILO, 'maxTokens 提到两倍千,容纳整条整数挑战')
+  assert.equal(IDENTIFY_MAX_CHARS, IDENTIFY_MAX_TOKENS * CHARS_PER_MAX_TOKEN, '字符兜底 = maxTokens 的 2.5 倍')
+})
+
+test('回答数字不足目标三分之二时不计有效样本,并说明原因', async () => {
+  const NUMBERS = 199
+  const seen = []
+  const { sdk } = fakeSdk({ sdk: {
+    generateChallenges: (count) => Array.from({ length: count }, (_, index) => ({ id: `probe-${index}`, expected_count: 300, prompt: 'p' })),
+    parseNumbers: (text) => text.split(',').filter(Boolean),
+  } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async (options) => (async function* () {
+      yield { type: 'text-delta', text: Array.from({ length: NUMBERS }, (_, i) => i).join(',') }
+      yield { type: 'finish', reason: { kind: 'length' } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'p', model: 'truncated' }, route, {
+    onSample: (index, note) => seen.push(note),
+  })
+  assert.equal(outcome.decision, 'unscorable', '199/300 不足三分之二,三条都不该进评分')
+  assert.equal(outcome.usedOutputs, undefined)
+  assert.equal(seen[0].numbers, NUMBERS, '数字个数如实暴露')
+  assert.match(seen[0].reason, /不足.*三分之二/, '原因点明数字不足')
+  assert.match(seen[0].reason, /上游用尽.*token/, '上游 length 截断要标明来源')
+})
+
+test('回答数字达到目标三分之二时正常计有效样本', async () => {
+  const NUMBERS = 200
+  const { sdk } = fakeSdk({ sdk: {
+    generateChallenges: (count) => Array.from({ length: count }, (_, index) => ({ id: `probe-${index}`, expected_count: 300, prompt: 'p' })),
+    parseNumbers: (text) => text.split(',').filter(Boolean),
+  } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async () => (async function* () {
+      yield { type: 'text-delta', text: Array.from({ length: NUMBERS }, (_, i) => i).join(',') }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'p', model: 'enough' }, route)
+  assert.equal(outcome.decision, 'scored', '恰为三分之二即有效')
+  assert.equal(outcome.usedOutputs, 3)
+})
+
+test('字符兜底:思考与回答合计达到上限即主动停止并中止上游', async () => {
+  const signals = []
+  let pulled = 0
+  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async (options) => {
+      signals.push(options.signal)
+      return (async function* () {
+        for (;;) {
+          pulled += 1
+          yield pulled % 2 ? { type: 'reasoning-delta', text: 'x'.repeat(2560) } : { type: 'text_delta', delta: 'x'.repeat(2560) }
+        }
+      })()
+    },
+  }
+  const notes = []
+  const outcome = await identifyModel({ provider: 'p', model: 'm' }, route, {
+    onSample: (index, note) => notes.push(note),
+  })
+  assert.equal(IDENTIFY_MAX_CHARS, 5120)
+  assert.equal(outcome.samples[0].stopReason, 'max-tokens')
+  assert.equal(outcome.samples[0].stopSource, 'budget', '来源标为客户端兜底,区别于上游截断')
+  assert.match(notes[0].reason, /思考与回答达到 5120 字符上限/, '原因写明字符上限')
+  assert.equal(pulled, 6, '每片 2560 字符,思考+回答两片即达 5120,三条共六片')
+  assert.ok(signals.every((signal) => signal.aborted))
+})
+
+test('字符兜底不计入上游 usage,usage 超限也不提前停止', async () => {
+  const { sdk } = fakeSdk()
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  const route = {
+    streamSimple: async () => (async function* () {
+      yield { type: 'usage', usage: { outputTokens: 9999 } }
+      yield { type: 'text-delta', text: '1,2,3' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+  const outcome = await identifyModel({ provider: 'p', model: 'usage-only' }, route)
+  assert.equal(outcome.samples[0].stopReason, 'stop', '字符未达上限,usage 再大也不停')
+  assert.equal(outcome.samples[0].stopSource, 'upstream')
+})
+
+test('被字符兜底截断但数字已达门槛的样本:仍可评分,但必须标出截断', async () => {
+  const { sdk } = fakeSdk({ sdk: {
+    generateChallenges: (count) => Array.from({ length: count }, (_, index) => ({ id: `probe-${index}`, expected_count: 300, prompt: 'p' })),
+    parseNumbers: (text) => text.split(',').filter(Boolean),
+  } })
+  setDetectorForTest({ sdk, loaded: fakeLoaded() })
+  // 思考占去 4100 字符,回答约 1089 字符,合计超 5120 后由兜底掐停
+  const route = {
+    streamSimple: async ({ signal }) => (async function* () {
+      yield { type: 'reasoning-delta', text: 'y'.repeat(4100) }
+      const body = Array.from({ length: 300 }, (_, i) => i).join(',')
+      for (let i = 0; i < body.length && !signal.aborted; i += 40) yield { type: 'text-delta', text: body.slice(i, i + 40) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })(),
+  }
+  const notes = []
+  const outcome = await identifyModel({ provider: 'p', model: 'truncated-but-enough' }, route, {
+    onSample: (index, note) => notes.push(note),
+  })
+  assert.equal(notes[0].stopSource, 'budget', '由客户端兜底掐停')
+  assert.ok(notes[0].numbers >= 200, '数字仍达三分之二门槛')
+  assert.equal(notes[0].truncated, true, '截断必须作为独立信号暴露,不得静默')
+  assert.match(notes[0].reason, /5120 字符上限.*按残缺样本计入/, '原因写明截断且仍计入')
+  assert.equal(outcome.decision, 'scored', '数字够数仍参与评分')
+  assert.equal(outcome.samples[0].truncated, true, '结果样本同样带截断标记')
 })
 
 test('上游错误事件的消息作为失败原因回显', async () => {
@@ -333,34 +454,6 @@ test('tokensPerSecond 边界:非正 token、零或负耗时、非有限值返回
   assert.equal(tokensPerSecond(30, undefined), null)
 })
 
-test('输出超过硬预算时主动停止,不再消费后续块,并中止上游 signal', async () => {
-  const { sdk } = fakeSdk({ sdk: { parseNumbers: () => [] } })
-  setDetectorForTest({ sdk, loaded: fakeLoaded() })
-  let pulled = 0
-  const notes = []
-  const signals = []
-  const route = {
-    streamSimple: async (options) => {
-      signals.push(options.signal)
-      return (async function* () {
-        for (;;) {
-          pulled += 1
-          yield pulled % 2 ? { type: 'reasoning-delta', text: 'x'.repeat(4096) } : { type: 'text_delta', delta: 'x'.repeat(4096) }
-        }
-      })()
-    },
-  }
-  const outcome = await identifyModel({ provider: 'p', model: 'm' }, route, {
-    onSample: (index, note) => notes.push({ index, ...note }),
-  })
-  assert.equal(outcome.samples[0].stopReason, 'max-tokens')
-  assert.equal(outcome.samples[0].stopSource, 'budget')
-  assert.match(notes[0].reason ?? '', /主动停止/)
-  assert.equal(pulled, 6, '思考与回答累计达到两倍估算 token 才停止')
-  assert.equal(signals.length, IDENTIFY_CHALLENGES)
-  assert.ok(signals.every((signal) => signal.aborted), '每次挑战达到预算都要主动 abort 上游')
-})
-
 test('首条挂起仍在第 1、2 秒发出后两条，全部完成才按挑战顺序评分', async () => {
   mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const { sdk } = fakeSdk()
@@ -376,7 +469,7 @@ test('首条挂起仍在第 1、2 秒发出后两条，全部完成才按挑战�
     async streamSimple() {
       const n = starts.push(Date.now())
       if (n === 1) await first.promise
-      return fakeRoute(String(n)).streamSimple()
+      return fakeRoute('1,2,3').streamSimple()
     },
   }, { onSample: index => finished.push(index) })
   await setImmediate()
@@ -390,7 +483,7 @@ test('首条挂起仍在第 1、2 秒发出后两条，全部完成才按挑战�
   assert.deepEqual(scored, [])
   first.resolve()
   await run
-  assert.deepEqual(scored, [['1', '2', '3']])
+  assert.deepEqual(scored, [['1,2,3', '1,2,3', '1,2,3']], '三条挑战全部完成后按顺序一起评分')
 })
 
 test('思考等级被拒绝时自动重试 low,并复用到同轮后续挑战', async () => {
@@ -440,7 +533,7 @@ test('两个在途请求先后拒绝 none，各自重试，未发出的挑战直
       if (effort === 'off') {
         await gate.promise
         yield { type: 'error', error: 'does not support reasoning effort "none"' }
-      } else yield { type: 'text-delta', text: '1' }
+      } else yield { type: 'text-delta', text: '1,2,3' }
     },
   })
   await setImmediate()
@@ -616,21 +709,23 @@ test('delta 与同内容 block-end 只计一次输出', async () => {
   assert.equal(outcome.samples[0].outputTokensEstimated, true)
 })
 
-test('实时用量按累计值判断，未满两倍不中止，达到两倍立即取消', async () => {
+test('实时用量只用于展示 token 数,不参与停止判断', async () => {
   const { sdk } = fakeSdk()
   setDetectorForTest({ sdk, loaded: fakeLoaded() })
   const signals = []
   const outcome = await identifyModel({ provider: 'p', model: 'budget' }, {
     async *streamSimple({ signal }) {
       signals.push(signal)
-      yield { type: 'usage', usage: { outputTokens: 2047 } }
-      yield { type: 'text-delta', text: '123' }
       yield { type: 'usage', usage: { outputTokens: 2048 } }
-      yield { type: 'text-delta', text: '456' }
+      yield { type: 'text-delta', text: '1,2,3' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
     },
   })
-  assert.deepEqual(outcome.samples.map(s => s.textChars), [3, 3, 3])
-  assert.ok(signals.every(signal => signal.aborted))
+  // 快照 2048 之后又来 5 字符,补估 5/4=1.25 向上取整得 2050。
+  assert.deepEqual(outcome.samples.map(s => s.outputTokens), [2050, 2050, 2050], '上报用量加快照后估算尾部')
+  assert.ok(outcome.samples.every(s => s.outputTokensEstimated), '有快照后尾部,标记为含估算')
+  assert.ok(signals.every(signal => !signal.aborted), '字符未达上限,usage 超限也不中止')
+  assert.equal(outcome.decision, 'scored')
 })
 
 test('用量快照之后继续输出时，吞吐包含未上报的估算尾部', async () => {

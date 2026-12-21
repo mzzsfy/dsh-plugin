@@ -233,6 +233,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             speed: payload.speed ?? null,
             reasoningChars: payload.reasoningChars,
             reason: payload.reason,
+            truncated: payload.truncated === true,
           }
         })
         return {
@@ -300,11 +301,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           if (node !== null) node.scrollTop = node.scrollHeight
         }, [slot?.text, slot?.thought])
         if (slot === undefined) return null
-        const output = slot.done
-          ? (slot.numbers ?? 0) > 0
-            ? `${slot.numbers} 个数字`
-            : (slot.reason || '没有产出')
-          : hasResult ? '未完成' : '生成中…'
+          const count = `${slot.numbers ?? 0} 个数字`
+          const output = slot.done
+            ? (slot.numbers ?? 0) > 0
+              ? (slot.truncated ? `${count}(残缺)` : count)
+              : (slot.reason || '没有产出')
+            : hasResult ? '未完成' : '生成中…'
         const meta = slot.done
           ? `${stopReasonLabel(slot.stopReason)}${slot.elapsedMs !== undefined ? ` · ${formatElapsed(slot.elapsedMs)}` : ''}`
           : ''
@@ -396,7 +398,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             ? h('p', { style: UI.notice },
               `样本：${valid}/${samples.length} 条有效`
               + samples.map((sample, index) => `｜#${index + 1} ${sample.numbers ?? 0} 个数字`
-                + (sample.stopReason ? `(${stopReasonLabel(sample.stopReason)})` : '')).join(' '))
+                + (sample.truncated ? '(残缺)' : sample.stopReason ? `(${stopReasonLabel(sample.stopReason)})` : '')).join(' '))
             : null,
           result?.evidence?.reason ? h('p', { style: UI.notice }, result.evidence.reason) : null,
           result?.builtAt

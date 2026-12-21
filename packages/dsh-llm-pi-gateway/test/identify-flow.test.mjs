@@ -372,3 +372,36 @@ test('HTTP 错误:仅该行失败并写失败历史,不产生卡内容', async (
     disableAct()
   }
 })
+
+test('被字符兜底截断但计入评分的样本:挑战框与样本行都标出残缺', async () => {
+  enableAct()
+  const React = loadReact()
+  const ReactDOMClient = loadReactDom()
+  const dom = installDom()
+  const calls = []
+  const feeds = new Map()
+  const { fetchImpl, send } = makeFetch({ calls, feeds })
+  try {
+    const T = loadClient(React, fetchImpl)
+    const { container, root } = await mountModal(React, ReactDOMClient, dom, T, fetchImpl)
+    await React.act(async () => { rowButton(container, 'm1').click() })
+    await settleOnce(React)
+    send('echo-openai/m1', 'sample', {
+      index: 0, numbers: 222, stopReason: 'max-tokens', truncated: true,
+      reason: '思考与回答达到 5120 字符上限，已主动停止；数字已达门槛，按残缺样本计入',
+    })
+    send('echo-openai/m1', 'result', {
+      key: 'echo-openai/m1', decision: 'scored', predictionName: 'glm-x', probability: 0.5, top: [],
+      samples: [{ numbers: 222, stopReason: 'max-tokens', truncated: true }],
+    })
+    await settleOnce(React)
+    const card = cardOf(container, 'echo-openai/m1').textContent
+    assert.match(card, /222 个数字\(残缺\)/, '挑战框标出残缺')
+    assert.match(card, /#1 222 个数字\(残缺\)/, '样本行标出残缺而非仅显示截断')
+    assert.match(card, /最像：glm-x/, '数字达门槛仍正常评分')
+    await teardown(React, root, feeds)
+  } finally {
+    dom.restore()
+    disableAct()
+  }
+})

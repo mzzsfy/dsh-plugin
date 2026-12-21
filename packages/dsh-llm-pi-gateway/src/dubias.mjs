@@ -6,12 +6,19 @@ import { tmpdir } from 'node:os'
 import { createIdentifyScheduler, interruptible, nextReasoningRetry } from './identify-run.mjs'
 
 export const IDENTIFY_CHALLENGES = 3
-export const IDENTIFY_MAX_TOKENS = 1024
+// 输出预算按 1024 的倍数取整:一条挑战连分隔符约数百 token,倍数留余量容纳模型的自我纠正文本。
+const TOKENS_PER_KILO = 1024
+const OUTPUT_BUDGET_UNITS = 2
+export const IDENTIFY_MAX_TOKENS = TOKENS_PER_KILO * OUTPUT_BUDGET_UNITS
+// 残缺回答没有评分价值:数字不足目标此比例的样本不计有效。
+const VALID_SAMPLE_RATIO = 2 / 3
+// 上游可能不报 usage 或无限输出:客户端按字符数兜底,思考与回答合计达到即停。
+const CHARS_PER_MAX_TOKEN = 2.5
+export const IDENTIFY_MAX_CHARS = IDENTIFY_MAX_TOKENS * CHARS_PER_MAX_TOKEN
 export const IDENTIFY_REASONING_EFFORT = 'off'
 export const IDENTIFY_TOP = 3
 const MS_PER_SECOND = 1000
 export const IDENTIFY_TIMEOUT_MS = 90 * MS_PER_SECOND
-const HARD_TOKEN_LIMIT = IDENTIFY_MAX_TOKENS * 2
 const ESTIMATED_CHARS_PER_TOKEN = 4
 const REFRESH_TTL_SECONDS = 6 * 60 * 60
 export const DUBIAS_CACHE = join(tmpdir(), 'dsh-llm-pi-gateway-lmfpd.bin')
@@ -76,12 +83,20 @@ export async function identifyModel(req, route, hooks = {}) {
     }
     const { text, ...metrics } = attempt
     const numbers = sdk.parseNumbers(text).length
-    const note = { ...metrics, numbers, reason: numbers ? null : emptyReason(metrics) }
+    const complete = numbers >= challenge.expected_count * VALID_SAMPLE_RATIO
+    // 被截断的样本即使数字够数也不静默:单独标出,评分仍可用但界面要可见。
+    const truncated = truncatedPrefix(metrics)
+    const note = {
+      ...metrics,
+      numbers,
+      truncated: Boolean(truncated),
+      reason: complete ? (truncated ? `${truncated}数字已达门槛，按残缺样本计入` : null) : incompleteReason(numbers, challenge.expected_count, metrics),
+    }
     hooks.onSample?.(index, note)
-    return { ...note, id: challenge.id, expected_count: challenge.expected_count, text }
+    return { ...note, complete, id: challenge.id, expected_count: challenge.expected_count, text }
     }))
     const completed = results.filter(Boolean)
-    const usable = completed.filter(item => item.numbers).map(({ text, expected_count }) => ({ text, expected_count }))
+    const usable = completed.filter(item => item.complete).map(({ text, expected_count }) => ({ text, expected_count }))
     const samples = completed.map(({ text, ...sample }) => ({ ...sample, textChars: text.length }))
     const fields = {
       builtAt: loaded.builtAt,
@@ -91,7 +106,7 @@ export async function identifyModel(req, route, hooks = {}) {
     }
     if (usable.length === 0 || hooks.signal?.aborted) {
       const upstreamError = samples.find(sample => sample.errorMessage)?.errorMessage
-      return { ...fields, decision: 'unscorable', error: upstreamError || '模型没有按挑战格式返回整数序列' }
+      return { ...fields, decision: 'unscorable', error: upstreamError || samples.find(sample => sample.reason)?.reason || '模型没有按挑战格式返回整数序列' }
     }
     const analysis = loaded.analyze(usable)
     return {
@@ -127,11 +142,22 @@ function averageOrNull(values) {
   return usable.length ? usable.reduce((total, value) => total + value, 0) / usable.length : null
 }
 
+function incompleteReason(numbers, expected, sample) {
+  const shortage = `回答数字不足目标的三分之二（${numbers}/${expected}）`
+  if (numbers === 0) return emptyReason(sample)
+  return `${truncatedPrefix(sample)}${shortage}`
+}
+
+// 区分客户端字符兜底与上游 token 截断,两者在界面上的处置不同。
+function truncatedPrefix(sample) {
+  if (sample.stopSource === 'budget') return `思考与回答达到 ${IDENTIFY_MAX_CHARS} 字符上限，已主动停止；`
+  if (sample.stopReason === 'max-tokens' || sample.stopReason === 'length') return `上游用尽 ${IDENTIFY_MAX_TOKENS} token 预算截断输出；`
+  return ''
+}
+
 function emptyReason(sample) {
-  if (sample.stopSource === 'budget') return `输出达到 ${HARD_TOKEN_LIMIT} token 预算，已主动停止`
-  if (sample.stopReason === 'max-tokens' || sample.stopReason === 'length') {
-    return `思考用尽 ${IDENTIFY_MAX_TOKENS} token 预算，未产出整数`
-  }
+  const truncated = truncatedPrefix(sample)
+  if (truncated) return `${truncated}未产出整数`
   if (sample.stopReason === 'timeout') return `超过 ${IDENTIFY_TIMEOUT_MS / MS_PER_SECOND} 秒未完成，已停止`
   if (sample.stopReason === 'aborted' || sample.stopReason === 'abort') return '生成被中断'
   if (sample.stopReason === 'error') return sample.errorMessage ? `上游返回错误：${sample.errorMessage}` : '上游返回错误'
@@ -180,9 +206,10 @@ async function ask(req, route, prompt, index, effort, hooks) {
   let stopSource = 'upstream'
   let errorMessage = ''
   let reported = null
-  let units = 0
-  let unitsAtReport = 0
-  const tokensSoFar = () => (reported ?? 0) + (units - unitsAtReport) / ESTIMATED_CHARS_PER_TOKEN
+  let chars = 0
+  let charsAtReport = 0
+  // usage 只用于展示:上游报了就取上报值,快照之后的新片段按字符补估算。
+  const tokensSoFar = () => (reported ?? 0) + (chars - charsAtReport) / ESTIMATED_CHARS_PER_TOKEN
   let iterator
   const timer = setTimeout(() => controller.abort(), IDENTIFY_TIMEOUT_MS)
   try {
@@ -197,7 +224,7 @@ async function ask(req, route, prompt, index, effort, hooks) {
       const count = usage?.outputTokens ?? usage?.output
       if (Number.isFinite(count) && count >= 0) {
         reported = count
-        unitsAtReport = units
+        charsAtReport = chars
       }
       if (event.type === 'finish' || event.type === 'done' || event.type === 'error') {
         stopReason = event.type === 'error' ? 'error' : event.reason?.kind ?? event.message?.stopReason ?? 'stop'
@@ -214,10 +241,10 @@ async function ask(req, route, prompt, index, effort, hooks) {
           text += part.value
           hooks.onDelta?.(index, part.value)
         }
-        units += [...part.value].length
+        chars += [...part.value].length
       }
-      // 用量是累计快照，只为快照之后的新片段补估算。
-      if (tokensSoFar() >= HARD_TOKEN_LIMIT) {
+      // 纯字符兜底:不依赖上游 usage,思考与回答合计达到上限即主动停止。
+      if (chars >= IDENTIFY_MAX_CHARS) {
         stopReason = 'max-tokens'
         stopSource = 'budget'
         controller.abort()
@@ -225,8 +252,11 @@ async function ask(req, route, prompt, index, effort, hooks) {
       }
     }
   } catch (error) {
-    stopReason = hooks.signal?.aborted ? 'aborted' : signal.aborted ? 'timeout' : 'error'
-    if (stopReason === 'error') errorMessage = errorTextOf(error)
+    // 自截后读取会立刻失败,此时已记录的原因不得被覆盖。
+    if (stopSource !== 'budget') {
+      stopReason = hooks.signal?.aborted ? 'aborted' : signal.aborted ? 'timeout' : 'error'
+      if (stopReason === 'error') errorMessage = errorTextOf(error)
+    }
   } finally {
     clearTimeout(timer)
     // 上游可能仍卡在 next，不能等待 return 才释放本次运行。
@@ -236,7 +266,7 @@ async function ask(req, route, prompt, index, effort, hooks) {
   const outputTokens = Math.ceil(tokensSoFar())
   return {
     text, stopReason, stopSource, reasoningChars, errorMessage, ttftMs, elapsedMs, outputTokens,
-    outputTokensEstimated: reported === null || units > unitsAtReport,
+    outputTokensEstimated: reported === null || chars > charsAtReport,
     speed: ttftMs === null ? null : tokensPerSecond(outputTokens, elapsedMs - ttftMs),
   }
 }
