@@ -2818,6 +2818,12 @@ ${confirmOverwriteText({
         }
         const instance = sdks.find((item) => item.sdkId === sdkId);
         if (instance === void 0) return;
+        const matched = profiles.find((item) => item.id === (instance.type || "generic"));
+        if (matched && draft?.sdkProfileId !== matched.id) {
+          const run = resolveSdkCommand(matched, "run", {});
+          applyEditTo({ sdkId, targetId: instance.targetId ?? null, sdkProfileId: matched.id, sdkValues: {}, command: run.ok ? run.command : "", args: run.ok ? run.args : [] });
+          return;
+        }
         applyEditTo({ sdkId, targetId: instance.targetId ?? null });
       };
       const target = state.targets?.find((item) => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId));
@@ -2891,7 +2897,7 @@ ${confirmOverwriteText({
                   onChange: (event) => selectSdkInstance(event.currentTarget.value)
                 },
                 state.settingsCorrupted ? null : h("option", { value: "" }, "本机系统命令（不绑定 SDK）"),
-                ...sdks.filter((item) => item.sdkId === draft?.sdkId || (item.type || "generic") === (draft?.sdkProfileId || "generic")).map((item) => h("option", { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+                ...sdks.map((item) => h("option", { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
                 draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
                 ...systemTargets.map((item) => h("option", { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
                 draft?.targetId && !draft?.sdkId && !systemTargets.some((item) => item.value === draft.targetId) ? h("option", { key: "__stale-target", value: `__system:${draft.targetId}`, disabled: true }, "目标已不可用，请重选") : null

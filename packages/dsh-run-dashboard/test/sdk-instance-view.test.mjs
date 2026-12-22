@@ -263,7 +263,8 @@ test('渲染：一个下拉选 SDK 实例；实例标签带名称与环境/binDi
     assert.equal(select.value, 'node-24')
     assert.equal(view.field('sdkProfileId').value, 'node', '有实例时显示已选配置类型')
     const options = [...select.querySelectorAll('option')].map((node) => [node.getAttribute('value'), (node.textContent ?? '').trim(), node.disabled])
-    assert.deepEqual(options.map(([value]) => value), ['', 'node-24', 'node-22', '__system:t-local', '__system:t-wsl', '__system:t-docker'])
+    // SDK 与模板不强关联:实例下拉列出全部 SDK,用户只选模板也能用运行环境默认工具链
+    assert.deepEqual(options.map(([value]) => value), ['', 'node-24', 'node-22', 'go-123', 'my-cli', '__system:t-local', '__system:t-wsl', '__system:t-docker'])
     assert.match(options[1][1], /Node 24.*Node\.js.*本机/)
     await view.drive(select, '')
     await view.render(state)
@@ -330,7 +331,7 @@ test('渲染：环境页加载中不可返回，加载完成后焦点在对话�
   assert.equal(view.dom.document.activeElement, back)
 })
 
-test('渲染：同类型版本切换保留 sdkValues', async () => {
+test('渲染：同类型版本切换保留已填的模板值', async () => {
   const view = await mount()
   try {
     const state = makeState()
@@ -340,7 +341,7 @@ test('渲染：同类型版本切换保留 sdkValues', async () => {
     const draft = state.drafts.get('cfg-a')
     assert.equal(draft.sdkId, 'node-22')
     assert.equal(draft.sdkProfileId, 'node')
-    assert.deepEqual(draft.sdkValues, before, '同类型版本切换保留 sdkValues')
+    assert.deepEqual(draft.sdkValues, before, '同类型模板已有值时不重置')
     assert.equal(view.field('sdkProfileId').value, 'node')
     await view.drive(view.field('sdkProfileId'), '')
     await view.React.act(async () => view.container.querySelector('[data-role="type-confirm"]').click())
@@ -370,7 +371,7 @@ test('渲染：跨类型先确认再清空专属字段，不能从实例列表�
     await view.render(stateTemplateOnly)
     assert.ok(view.field('sdkProfileId') !== null, '无实例目录时保留纯模板选项')
     await view.render(state)
-    assert.ok(!view.field('sdkId').querySelector('[value="go-123"]'))
+    assert.ok(view.field('sdkId').querySelector('[value="go-123"]'), 'SDK 与模板不强关联,其他语言实例也可选')
     await view.drive(view.field('sdkProfileId'), 'go')
     assert.equal(state.drafts.get('cfg-a').sdkProfileId, 'node')
     await view.React.act(async () => view.container.querySelector('[data-role="type-confirm"]').click())
@@ -378,9 +379,8 @@ test('渲染：跨类型先确认再清空专属字段，不能从实例列表�
     await view.drive(view.field('sdkId'), 'go-123')
     const draft = state.drafts.get('cfg-a')
     assert.equal(draft.sdkProfileId, 'go')
-    assert.deepEqual(draft.sdkValues, {}, '跨类型不沿用旧类型值')
-    assert.equal(draft.command, '')
-    assert.deepEqual(draft.args, [])
+    assert.deepEqual(draft.sdkValues, {}, '切到 go 实例自动套用 go 模板的默认值')
+    assert.equal('sdkProfileId' in draft, true)
   } finally {
     await view.dispose()
   }

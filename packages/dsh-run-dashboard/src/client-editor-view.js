@@ -643,7 +643,8 @@ export function createEditorView(h, hooks = {}) {
       const run = next && resolveSdkCommand(next, 'run', {})
       requestChange(next?.name ?? '通用命令', { ...clean, command: run?.ok ? run.command : '', args: run?.ok ? run.args : [] })
     }
-    // 同一任务换环境或版本，只改绑定；跨类型会丢弃专有字段，须明确确认。
+    // SDK 是运行环境的工具链覆盖,和模板(命令类型)不强关联:选 SDK 时默认带出同类型模板,
+    // 用户也可以只选模板不选 SDK(用运行环境默认的工具链)。
     const selectSdkInstance = (sdkId) => {
       if (sdkId.startsWith('__system:') || !sdkId) {
         applyEditTo({ sdkId: null, targetId: sdkId.slice('__system:'.length) || null })
@@ -651,6 +652,13 @@ export function createEditorView(h, hooks = {}) {
       }
       const instance = sdks.find(item => item.sdkId === sdkId)
       if (instance === undefined) return
+      const matched = profiles.find(item => item.id === (instance.type || 'generic'))
+      // 已有同类型模板时不覆盖用户填的值;没有模板或模板不同才按 SDK 类型带出默认模板
+      if (matched && draft?.sdkProfileId !== matched.id) {
+        const run = resolveSdkCommand(matched, 'run', {})
+        applyEditTo({ sdkId, targetId: instance.targetId ?? null, sdkProfileId: matched.id, sdkValues: {}, command: run.ok ? run.command : '', args: run.ok ? run.args : [] })
+        return
+      }
       applyEditTo({ sdkId, targetId: instance.targetId ?? null })
     }
     const target = state.targets?.find(item => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId))
@@ -690,7 +698,7 @@ export function createEditorView(h, hooks = {}) {
               value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : '',
               onChange: event => selectSdkInstance(event.currentTarget.value) },
             state.settingsCorrupted ? null : h('option', { value: '' }, '本机系统命令（不绑定 SDK）'),
-            ...sdks.filter(item => item.sdkId === draft?.sdkId || (item.type || 'generic') === (draft?.sdkProfileId || 'generic')).map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+            ...sdks.map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
             draft?.sdkId && !sdkKnown ? h('option', { key: '__stale', disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
             ...systemTargets.map(item => h('option', { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
             draft?.targetId && !draft?.sdkId && !systemTargets.some(item => item.value === draft.targetId)
