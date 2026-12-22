@@ -495,7 +495,7 @@ test('ACC-AGENT-21 sdks 每项含 env 与 source;environments 的 wsl/docker/rem
     await writeFile(
       join(fx.dataDir, 'settings.json'),
       JSON.stringify({
-        version: 1,
+        version: 2,
         targets: [{ targetId: 'docker-remote-abc', type: 'docker-remote', name: '远端', sshHost: 'no-such-host.invalid', image: 'alpine:3', cwd: '/work' }],
         sdks: [{ sdkId: 'sdk-a', type: 'node', name: 'Node', binDir: sdkDir, env: { PATH: '/x' }, isDefault: true }],
       }),

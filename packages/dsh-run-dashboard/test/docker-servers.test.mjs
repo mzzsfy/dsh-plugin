@@ -119,7 +119,7 @@ test('保存:合法载荷写入磁盘,返回稳定 ID 与完整列表', async ()
     ])
     const disk = JSON.parse(await readFile(settingsPathOf(dir), 'utf8'))
     assert.deepEqual(disk.dockerServers, [{ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }], 'ID 由公式派生,不重复落盘')
-    assert.equal(disk.version, 1, '旧版本号保持不变')
+    assert.equal(disk.version, 2, '版本号是当前设置版本')
   })
 })
 

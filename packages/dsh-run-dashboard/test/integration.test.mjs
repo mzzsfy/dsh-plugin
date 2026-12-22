@@ -1019,7 +1019,7 @@ test('动作:绑定的 SDK bin 不存在时目标不可运行', async () => {
     await writeFile(
       settingsFile,
       JSON.stringify({
-        version: 1,
+        version: 2,
         targets: [{ targetId, type: 'local', name: '缺SDK', sdkId: 'sdk-missing' }],
         sdks: [{ sdkId: 'sdk-missing', name: '缺', binDir: join(workspace, 'no-such-bin'), env: {} }],
       }),

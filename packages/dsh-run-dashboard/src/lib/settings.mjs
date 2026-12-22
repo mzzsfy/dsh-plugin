@@ -23,7 +23,8 @@ import {
 export { builtinDockerServer, targetIdOfDockerServer } from './docker-servers.mjs'
 
 export const SETTINGS_FILE = 'settings.json'
-export const SETTINGS_VERSION = 1
+// 目标模型改为不含运行路径(cwd):旧版本号的文件里目标不可信,读入时丢弃不迁移
+export const SETTINGS_VERSION = 2
 
 export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', 'wslc', 'docker-local', 'docker-remote'])
 
@@ -170,7 +171,9 @@ export async function readSettings(dataDir) {
     return { ok: false, reason: 'settings-corrupted' }
   }
   if (!isPlainObject(parsed)) return { ok: false, reason: 'settings-corrupted' }
-  if (Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
+  // 旧版本文件里的目标是旧模型数据,直接丢弃不迁移;列表为空也不影响设置读取
+  const targetsCurrent = !(Number.isInteger(parsed.version) && parsed.version < SETTINGS_VERSION)
+  if (targetsCurrent && Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.sdks) === false && parsed.sdks !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.retiredGlobalIds) === false && parsed.retiredGlobalIds !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.retiredGlobalIds) && parsed.retiredGlobalIds.some((id) => typeof id !== 'string' || id === '')) return { ok: false, reason: 'settings-corrupted' }
@@ -181,7 +184,7 @@ export async function readSettings(dataDir) {
     if (!validateSdkProfile(profile).ok || profileIds.has(profile.id)) return { ok: false, reason: 'settings-corrupted' }
     profileIds.add(profile.id)
   }
-  const targets = (parsed.targets ?? []).map(normalizeTarget).filter((item) => item !== null)
+  const targets = targetsCurrent ? (parsed.targets ?? []).map(normalizeTarget).filter((item) => item !== null) : []
   const sdks = (parsed.sdks ?? []).map(normalizeSdk).filter((item) => item !== null)
   const dockerServers = (parsed.dockerServers ?? []).map(row => normalizeDockerServer(row)).filter(Boolean)
   // 不合法(越界、非整数、缺失)一律回落默认值,不当作损坏:旧文件里没有这个键

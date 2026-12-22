@@ -182,8 +182,29 @@ test('设置:落盘内容带版本号', async () => {
   await withDir(async (dir) => {
     await writeSettings(dir, emptySettings())
     const parsed = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))
-    assert.equal(parsed.version, 1)
+    assert.equal(parsed.version, 2)
     assert.deepEqual(parsed.targets, [])
+  })
+})
+
+test('设置:旧版本文件里的目标读入时丢弃不迁移', async () => {
+  await withDir(async (dir) => {
+    await writeSettings(dir, emptySettings())
+    // 模拟旧版文件:目标带运行路径(cwd),版本号是旧的
+    await writeFile(join(dir, 'settings.json'), `${JSON.stringify({
+      version: 1,
+      targets: [
+        { type: 'ssh', name: '旧主机', serverId: 's1', sshHost: 'box', cwd: '/srv/app' },
+        { type: 'docker-local', name: '旧容器', image: 'node:22-alpine', cwd: '/work' },
+      ],
+      sdks: [],
+    }, null, 2)}\n`, 'utf8')
+    const loaded = await readSettings(dir)
+    assert.equal(loaded.ok, true)
+    assert.deepEqual(loaded.settings.targets, [], '旧模型的目标直接清空')
+    // 清理后写回即按当前版本落盘,旧目标不再出现
+    await writeSettings(dir, loaded.settings)
+    assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).version, 2)
   })
 })
 
