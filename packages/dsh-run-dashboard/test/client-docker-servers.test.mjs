@@ -167,7 +167,7 @@ test('Windows 将 WSLC 并入运行容器，保留原执行协议', async t => {
   const view = await mount(state)
   t.after(() => view.dispose())
   const options = [...view.field('target-type').querySelectorAll('option')]
-  assert.deepEqual(options.map(option => option.textContent), ['本机', 'WSL 直连', 'SSH 主机', '运行容器'])
+  assert.deepEqual(options.map(option => option.textContent), ['SSH 主机', 'WSL 直连', '运行容器'], '本机隐含不列')
   await view.select(view.field('target-type'), 'docker')
   await view.select(view.field('target-serverId'), 'wslc')
   assert.equal(view.field('target-serverId').querySelectorAll('option[value="wslc"]').length, 1)
@@ -181,7 +181,7 @@ for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即�
   const state = { ...baseState(), hostPlatform, targets: [{ type: 'wslc', name: '旧容器', targetId: 'old' }] }
   const view = await mount(state)
   t.after(() => view.dispose())
-  assert.deepEqual([...view.field('target-type').options].map(item => item.textContent), ['本机', 'SSH 主机', '运行容器'])
+  assert.deepEqual([...view.field('target-type').options].map(item => item.textContent), ['SSH 主机', '运行容器'])
   await view.select(view.field('target-type'), 'docker')
   assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'local', 'ssh-dev'])
   assert.doesNotMatch(view.text(), /WSL|旧容器/i)
@@ -208,9 +208,8 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  assert.equal(state.serverReads, 0, '未选 Docker 不读取服务器')
+  assert.equal(state.serverReads, 1, '新建表单默认停在需要 SSH 连接的类型，进入即按需读取一次服务器列表')
   await view.select(view.field('target-type'), 'docker')
-  assert.equal(state.serverReads, 1, '选 Docker 后读取一次服务器')
   const select = view.field('target-serverId')
   assert.equal(select.tagName, 'SELECT')
   assert.deepEqual([...select.querySelectorAll('option')].map(option => option.value), ['', 'wslc', 'local', 'ssh-dev'])

@@ -4877,7 +4877,7 @@ ${confirmOverwriteText({
     if (code === "store/corrupted") return SETTINGS_CORRUPTED_TEXT;
     return "保存失败";
   }
-  var TARGET_TYPES = Object.freeze(["local", "wsl-bare", "ssh", DOCKER_TARGET_TYPE]);
+  var TARGET_TYPES = Object.freeze(["ssh", "wsl-bare", DOCKER_TARGET_TYPE]);
   var LEGACY_TARGET_TYPES = Object.freeze(["docker-local", "docker-remote"]);
   var ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES]);
   var TARGET_FIELDS = Object.freeze({
@@ -4996,7 +4996,7 @@ ${confirmOverwriteText({
   function sdkRowLabelOf({ envLabel = "", typeLabel = "", bin = "" } = {}) {
     return [envLabel, typeLabel, bin].filter((part) => part !== "").join(" · ");
   }
-  var EMPTY_DRAFT = Object.freeze({ type: "local", name: "", serverId: "", image: "", distro: "", sshHost: "" });
+  var EMPTY_DRAFT = Object.freeze({ type: "ssh", name: "", serverId: "", image: "", distro: "", sshHost: "" });
   var requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`;
   function targetPayloadOf(draft) {
     if (draft?.type === DOCKER_TARGET_TYPE && draft.serverId === "wslc") return targetPayloadOf({ ...draft, type: "wslc" });
@@ -5568,7 +5568,8 @@ ${confirmOverwriteText({
               "data-settings": "target-type",
               onChange: (event) => {
                 const type = event.target.value;
-                const serverId = type === "ssh" && ["local", "wslc"].includes(targetDraft.serverId) ? "" : targetDraft.serverId;
+                const fallback = type === DOCKER_TARGET_TYPE && !targetDraft.serverId && dockerServersLoaded && dockerServers.some((item) => item.serverId === "local") ? "local" : targetDraft.serverId;
+                const serverId = type === "ssh" && ["local", "wslc"].includes(fallback) ? "" : fallback;
                 setTargetDraft({ ...targetDraft, type, serverId });
                 setDockerManagerOpen(false);
                 setHighlightedTargetId(null);

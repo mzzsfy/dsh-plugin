@@ -261,6 +261,9 @@ test('设置区:同名不拦截创建请求，服务端分配不同 ID 时新增
   t.after(() => view.dispose())
   assert.equal(view.dom.document.querySelector('[data-target-id="existing"]') !== null, true, '已有目标行可定位')
   // 新建表单没有 ID,无法在提交前算出同 ID;只有把已有条目当作草稿编辑时才可能命中
+  await view.select(view.field('target-type'), 'docker')
+  await view.select(view.field('target-serverId'), 'local')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   await view.type(view.field('target-name'), '同一名称')
   await view.click(view.button('新建目标'))
   assert.equal(state.targets.length, 2, '假路由不计算 ID:只为核请求次数,生产去重由 settings.test.mjs 真实存储验证')
@@ -464,10 +467,13 @@ test('ACC-TARGET-13 目标与 SDK 解耦:目标表单无 SDK 字段,删除默认
   await view.click(view.button('SDK'))
   await view.click(view.document.querySelector('[aria-label="删除 SDK preferred"]'))
   await view.click(view.button('执行目标'))
+  await view.select(view.field('target-type'), 'docker')
+  await view.select(view.field('target-serverId'), 'local')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   await view.click(view.button('新建目标'))
   assert.equal(state.targets.length, 1, '删除 SDK 后新建目标照常落库')
   const write = state.writes.filter((item) => item.path === '/targets' && item.method === 'POST').at(-1)
-  assert.deepEqual(write.payload, { type: 'local' }, '新建目标不携带 SDK')
+  assert.deepEqual(write.payload, { type: 'docker', serverId: 'local', image: 'node:22-alpine' }, '新建目标不携带 SDK')
 })
 
 test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中环境落环境 ID', async t => {
@@ -741,6 +747,7 @@ test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试
   const view = await mountSettings(state)
   t.after(() => view.dispose())
   await view.select(view.field('target-type'), 'docker')
+  await view.select(view.field('target-serverId'), 'local')
   await view.click(view.button('新建目标'))
   const error = view.field('target-form-error')
   assert.ok(error !== null, '失败挂就地错误行')
@@ -752,12 +759,13 @@ test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试
   assert.equal(view.calls.filter((call) => call.path === '/targets' && call.method === 'POST').length, 1, '修复后重试成功')
 })
 
-test('设置区:本地目标不绑定 SDK 时仍可使用本机环境', async (t) => {
+test('设置区:本机是隐含默认，不在新建类型下拉里', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.click(view.button('新建目标'))
-  const saved = view.calls.find((call) => call.path === '/targets' && call.method === 'POST')
-  assert.deepEqual(JSON.parse(String(saved.body)).target, { type: 'local' })
+  const options = [...view.field('target-type').querySelectorAll('option')].map(option => option.value)
+  assert.equal(options.includes('local'), false, '本机不列为可新建的运行环境')
+  assert.equal(options.includes('ssh'), true)
+  assert.equal(view.field('target-type').value, 'ssh', '默认停在 SSH 主机，点按钮前需选连接')
 })
 
 test('设置区:容器类目标的占位提示与提交字段跟随类型联动', async (t) => {

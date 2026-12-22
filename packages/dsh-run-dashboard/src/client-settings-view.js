@@ -47,8 +47,9 @@ export function logMemoryFailureText(reply) {
   return '保存失败'
 }
 
-// 新建目标只展示当前支持的访问方式;旧类型仍保留在字段表里用于已有目标回显。
-export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', DOCKER_TARGET_TYPE])
+// 新建目标只展示可选的运行环境(SSH 主机、WSL、容器);本机是隐含默认,不出现在新建里。
+// 旧类型仍保留在字段表里用于已有目标回显。
+export const TARGET_TYPES = Object.freeze(['ssh', 'wsl-bare', DOCKER_TARGET_TYPE])
 export const LEGACY_TARGET_TYPES = Object.freeze(['docker-local', 'docker-remote'])
 const ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES])
 
@@ -205,7 +206,7 @@ export function sdkRowLabelOf({ envLabel = '', typeLabel = '', bin = '' } = {}) 
 }
 
 // 新建目标的初始草稿:每种目标都留齐字段,切换类型时不清空已填内容
-const EMPTY_DRAFT = Object.freeze({ type: 'local', name: '', serverId: '', image: '', distro: '', sshHost: '' })
+const EMPTY_DRAFT = Object.freeze({ type: 'ssh', name: '', serverId: '', image: '', distro: '', sshHost: '' })
 
 // 必填缺失的提示:字段标签 + 动作出口
 const requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`
@@ -848,7 +849,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             'data-settings': 'target-type',
             onChange: (event) => {
               const type = event.target.value
-              const serverId = type === 'ssh' && ['local', 'wslc'].includes(targetDraft.serverId) ? '' : targetDraft.serverId
+              const fallback = type === DOCKER_TARGET_TYPE && !targetDraft.serverId && dockerServersLoaded
+                && dockerServers.some(item => item.serverId === 'local') ? 'local' : targetDraft.serverId
+              const serverId = type === 'ssh' && ['local', 'wslc'].includes(fallback) ? '' : fallback
               setTargetDraft({ ...targetDraft, type, serverId })
               setDockerManagerOpen(false)
               setHighlightedTargetId(null)
