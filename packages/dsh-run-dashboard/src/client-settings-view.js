@@ -54,12 +54,12 @@ const ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES]
 
 export const TARGET_FIELDS = Object.freeze({
   local: [],
-  ssh: ['serverId', 'cwd'],
-  'wsl-bare': ['distro', 'cwd'],
-  wslc: ['image', 'cwd'],
-  docker: ['serverId', 'image', 'cwd'],
-  'docker-local': ['image', 'cwd'],
-  'docker-remote': ['sshHost', 'image', 'cwd'],
+  ssh: ['serverId'],
+  'wsl-bare': ['distro'],
+  wslc: ['image'],
+  docker: ['serverId', 'image'],
+  'docker-local': ['image'],
+  'docker-remote': ['sshHost', 'image'],
 })
 
 export const TARGET_FIELD_LABELS = Object.freeze({
@@ -74,17 +74,14 @@ export const TARGET_FIELD_LABELS = Object.freeze({
 // 建目标时就地校验,避免落一条缺参数的占位目标(target.save 不拒缺参,启动时按 placeholder 拒)
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
-  ssh: ['serverId', 'cwd'],
-  'wsl-bare': ['distro', 'cwd'],
-  wslc: ['image', 'cwd'],
-  docker: ['serverId', 'image', 'cwd'],
-  'docker-local': ['image', 'cwd'],
-  'docker-remote': ['sshHost', 'image', 'cwd'],
+  ssh: ['serverId'],
+  'wsl-bare': ['distro'],
+  wslc: ['image'],
+  docker: ['serverId', 'image'],
+  'docker-local': ['image'],
+  'docker-remote': ['sshHost', 'image'],
 })
 
-// 容器类工作目录的默认值:与 targets.mjs 的 CONTAINER_WORK_ROOT 同源含义。
-// 用户没填时落这个值,消除「容器目标必须手填内部约定路径」这道坎
-export const CONTAINER_WORK_DEFAULT = '/work'
 const CONTAINER_TYPES = Object.freeze(['wslc', DOCKER_TARGET_TYPE, 'docker-local', 'docker-remote'])
 const isContainerType = (type) => CONTAINER_TYPES.includes(type)
 
@@ -99,12 +96,11 @@ const TARGET_TYPE_LABELS = Object.freeze({
   'docker-remote': '运行容器 · SSH',
 })
 
-// 容器类目标的镜像与工作目录占位示例:工作目录占位写默认值,说明留空即用默认
+// 目标字段的占位示例
 const FIELD_PLACEHOLDERS = Object.freeze({
   distro: '选择 WSL 发行版',
   serverId: '选择容器引擎',
   image: '如 node:22-alpine',
-  cwd: `默认 ${CONTAINER_WORK_DEFAULT}`,
   sshHost: '如 user@host',
 })
 
@@ -117,12 +113,18 @@ const MISSING_ENV_LABEL = '环境已删除'
 // 目标类型的区分参数:SDK 表单本身不编辑容器参数,环境选项必须带发行版/SSH 主机/镜像/容器引擎别名
 const TARGET_DETAIL_FIELDS = Object.freeze({
   'wsl-bare': ['distro'],
-  ssh: ['sshHost', 'cwd'],
+  ssh: ['sshHost'],
   wslc: ['image'],
   docker: ['serverId', 'image'],
   'docker-local': ['image'],
   'docker-remote': ['sshHost', 'image'],
 })
+// 运行环境常驻列表:远程服务器(SSH)、容器、WSL 发行版平级展示;本机是隐含的默认环境,不列入。
+const ENVIRONMENT_GROUPS = Object.freeze([
+  { id: 'remote', title: '远程服务器', types: ['ssh'] },
+  { id: 'container', title: '容器', types: ['wslc', DOCKER_TARGET_TYPE, 'docker-local', 'docker-remote'] },
+  { id: 'wsl', title: 'WSL 发行版', types: ['wsl-bare'] },
+])
 // 容器引擎候选没有别名时给启动器代号,不把服务 ID 裸抛给用户
 const TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: 'WSLC' })
 
@@ -203,7 +205,7 @@ export function sdkRowLabelOf({ envLabel = '', typeLabel = '', bin = '' } = {}) 
 }
 
 // 新建目标的初始草稿:每种目标都留齐字段,切换类型时不清空已填内容
-const EMPTY_DRAFT = Object.freeze({ type: 'local', name: '', serverId: '', image: '', cwd: '', distro: '', sshHost: '' })
+const EMPTY_DRAFT = Object.freeze({ type: 'local', name: '', serverId: '', image: '', distro: '', sshHost: '' })
 
 // 必填缺失的提示:字段标签 + 动作出口
 const requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`
@@ -216,15 +218,12 @@ export function targetPayloadOf(draft) {
   if (draft?.type === DOCKER_TARGET_TYPE) return dockerTargetPayloadOf(draft)
   const target = { type: draft.type }
   if (typeof draft.name === 'string' && draft.name.trim() !== '') target.name = draft.name.trim()
-  const containerType = isContainerType(draft.type)
   for (const key of TARGET_FIELDS[draft.type] ?? []) {
     const value = draft[key]
     if (typeof value !== 'string') continue
     const text = value.trim()
     if (text !== '') target[key] = text
-    else if (key === 'cwd' && containerType) target[key] = CONTAINER_WORK_DEFAULT
   }
-  if (containerType === true && target.cwd === undefined) target.cwd = CONTAINER_WORK_DEFAULT
   return target
 }
 
@@ -233,11 +232,8 @@ export function targetPayloadOf(draft) {
 export function targetValidationOf(draft) {
   if (draft.type === 'ssh') {
     if (!draft.serverId || ['local', 'wslc'].includes(draft.serverId)) return { ok: false, field: 'serverId', text: '请选择或新建 SSH 连接' }
-    if (!draft.cwd?.trim().startsWith('/') || /[\0\r\n\\]/.test(draft.cwd)) return { ok: false, field: 'cwd', text: '请填写远端项目目录的绝对路径，如 /srv/app' }
   }
-  const containerType = isContainerType(draft.type)
   for (const key of TARGET_REQUIRED[draft.type] ?? []) {
-    if (key === 'cwd' && containerType) continue
     const value = draft[key]
     if (typeof value !== 'string' || value.trim() === '') {
       return { ok: false, field: key, text: requiredMissingText(TARGET_FIELD_LABELS[key] ?? key) }
@@ -814,23 +810,32 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       ]),
     ])
 
-    const targetRows = targets.length === 0 ? null : h('ul', { key: 'targets', className: 'rd-settings-list' },
-      targets.map((item) => h('li', {
-        key: item.targetId,
-        className: 'rd-settings-item',
-        'data-target-id': item.targetId,
-        'aria-current': highlightedTargetId === item.targetId ? 'true' : undefined,
-      }, [
-        h('span', { key: 'name', className: 'rd-settings-name' }, targetLabelOf(item, dockerServers)),
-        h('button', {
-          key: 'remove',
-          type: 'button',
-          className: 'rd-button rd-icon-button rd-delete',
-          title: `删除目标 ${item.name}`, 'aria-label': `删除目标 ${item.name}`,
-          disabled: busy || corrupted !== null,
-          onClick: () => void removeTarget(item.targetId),
-        }, toolIcon('trash')),
-      ])))
+    const targetRow = (item) => h('li', {
+      key: item.targetId,
+      className: 'rd-settings-item',
+      'data-target-id': item.targetId,
+      'aria-current': highlightedTargetId === item.targetId ? 'true' : undefined,
+    }, [
+      h('span', { key: 'name', className: 'rd-settings-name' }, targetLabelOf(item, dockerServers)),
+      h('button', {
+        key: 'remove',
+        type: 'button',
+        className: 'rd-button rd-icon-button rd-delete',
+        title: `删除目标 ${item.name}`, 'aria-label': `删除目标 ${item.name}`,
+        disabled: busy || corrupted !== null,
+        onClick: () => void removeTarget(item.targetId),
+      }, toolIcon('trash')),
+    ])
+    // 远程服务器、容器、WSL 发行版三块常驻列表平级展示;本机隐含不列
+    const targetRows = h('div', { key: 'targets', className: 'rd-settings-groups' }, ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== 'wsl').map((group) => {
+      const rows = targets.filter((item) => group.types.includes(item.type))
+      return h('section', { key: `group-${group.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${group.id}` }, [
+        h('h4', { key: 'title', className: 'rd-settings-group-title' }, group.title),
+        rows.length === 0
+          ? h('div', { key: 'empty', className: 'rd-empty' }, `还没有${group.title}`)
+          : h('ul', { key: 'rows', className: 'rd-settings-list' }, rows.map(targetRow)),
+      ])
+    }))
 
     const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
       h('div', { key: 'row-1', className: 'rd-field-row' }, [
@@ -843,9 +848,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             'data-settings': 'target-type',
             onChange: (event) => {
               const type = event.target.value
-              const switchingHost = (type === 'ssh') !== direct
               const serverId = type === 'ssh' && ['local', 'wslc'].includes(targetDraft.serverId) ? '' : targetDraft.serverId
-              setTargetDraft({ ...targetDraft, type, serverId, ...(switchingHost ? { cwd: targetDraft.otherCwd ?? '', otherCwd: targetDraft.cwd } : {}) })
+              setTargetDraft({ ...targetDraft, type, serverId })
               setDockerManagerOpen(false)
               setHighlightedTargetId(null)
             },
@@ -1071,8 +1075,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         },
       }),
     ]) : null
-    const targetsContent = corrupted === null ? management('已有目标', targetRows ?? h('div', { className: 'rd-empty' }, '还没有执行目标'), '新建目标', newTargetForm)
-      : [corrupted, targetRows ?? h('div', { className: 'rd-empty' }, '还没有执行目标')].filter(Boolean)
+    const targetsContent = corrupted === null ? management('运行环境', targetRows, '新建运行环境', newTargetForm)
+      : [corrupted, targetRows].filter(Boolean)
     const tabs = [
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
         corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)

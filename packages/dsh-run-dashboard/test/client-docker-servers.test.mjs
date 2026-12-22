@@ -162,7 +162,7 @@ const baseState = () => ({
 const PASSWORD_OK = { name: 'p', sshHost: '10.0.0.2', auth: 'password', username: 'ops', port: 22 }
 const KEY_OK = { name: 'k', sshHost: '10.0.0.2', auth: 'key', username: 'ops', port: 22, identityFile: '/home/ops/.ssh/id_ed25519' }
 
-test('Windows 将 WSLC 并入运行容器，保留原执行协议和工作目录', async t => {
+test('Windows 将 WSLC 并入运行容器，保留原执行协议', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
@@ -174,7 +174,7 @@ test('Windows 将 WSLC 并入运行容器，保留原执行协议和工作目录
   await view.type(view.field('target-image'), 'example')
   await view.click(view.button('新建目标'))
   const saved = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
-  assert.deepEqual(JSON.parse(saved.body).target, { type: 'wslc', image: 'example', cwd: '/work' })
+  assert.deepEqual(JSON.parse(saved.body).target, { type: 'wslc', image: 'example' })
 })
 
 for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即便探测返回发行版也不显示 WSL`, async t => {
@@ -187,28 +187,21 @@ for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即�
   assert.doesNotMatch(view.text(), /WSL|旧容器/i)
 })
 
-test('SSH 主机与容器复用 SSH 连接，隔离主机和容器的目录，不强制填镜像', async t => {
+test('SSH 主机与容器复用 SSH 连接，目标不含运行路径，容器也不强制填镜像', async t => {
   const view = await mount(baseState())
   t.after(() => view.dispose())
   await view.select(view.field('target-type'), 'docker')
-  await view.type(view.field('target-cwd'), '/app')
+  assert.equal(view.field('target-cwd'), null, '运行路径由运行命令指定，目标表单没有工作目录')
   await view.select(view.field('target-type'), 'ssh')
   assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'ssh-dev'])
   assert.equal(view.field('target-image'), null)
-  assert.equal(view.field('target-cwd').value, '')
   await view.select(view.field('target-serverId'), 'ssh-dev')
-  await view.type(view.field('target-cwd'), 'D:/local')
-  await view.click(view.button('新建目标'))
-  assert.match(view.field('target-form-error').textContent, /远端项目目录/)
-  await view.type(view.field('target-cwd'), '/srv/project')
   await view.select(view.field('target-type'), 'docker')
-  assert.equal(view.field('target-cwd').value, '/app')
   assert.equal(view.field('target-serverId').value, 'ssh-dev')
   await view.select(view.field('target-type'), 'ssh')
-  assert.equal(view.field('target-cwd').value, '/srv/project')
   await view.click(view.button('新建目标'))
   const write = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
-  assert.deepEqual(JSON.parse(write.body).target, { type: 'ssh', cwd: '/srv/project', serverId: 'ssh-dev' })
+  assert.deepEqual(JSON.parse(write.body).target, { type: 'ssh', serverId: 'ssh-dev' })
 })
 
 test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 serverId 且不带 sshHost', async t => {
@@ -226,7 +219,6 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
   await view.select(select, 'ssh-dev')
   await view.type(view.field('target-name'), '构建容器')
   await view.type(view.field('target-image'), 'node:22-alpine')
-  await view.type(view.field('target-cwd'), '/app')
   await view.click(view.button('新建目标'))
   const write = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
   assert.ok(write !== undefined, '发出目标保存请求')
@@ -235,7 +227,6 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
     name: '构建容器',
     serverId: 'ssh-dev',
     image: 'node:22-alpine',
-    cwd: '/app',
   })
   assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(String(write.body)).target, 'sshHost'), false)
 })
@@ -568,11 +559,12 @@ test('SSH 口径纯函数:端口归一、草稿转载荷、校验与失败文案
   assert.equal(dockerServerFailureText({ ok: false, reason: 'host-key-unknown', message: 'raw' }), '系统 OpenSSH 尚未信任该主机，请先在 DSH 所在主机手动 ssh 登录一次并确认指纹')
   assert.equal(dockerServerFailureText({ ok: false, reason: 'unknown-reason', message: 'ENOENT weird internals' }), 'Docker 服务器操作失败，请重试', '未知原因给统一出口,不回显原文')
 
+  // 运行路径不在目标里:草稿里的 cwd 不进载荷
   assert.deepEqual(dockerTargetPayloadOf({ name: ' 构建 ', serverId: 'ssh-dev', image: ' img ', cwd: '', sshHost: 'must-not-leak' }), {
-    type: 'docker', name: '构建', serverId: 'ssh-dev', image: 'img', cwd: '/work',
+    type: 'docker', name: '构建', serverId: 'ssh-dev', image: 'img',
   })
   assert.deepEqual(dockerTargetPayloadOf({ type: 'docker', serverId: 'local', image: 'img' }), {
-    type: 'docker', serverId: 'local', image: 'img', cwd: '/work',
+    type: 'docker', serverId: 'local', image: 'img',
   })
   assert.equal(SSH_AUTH_DEFAULT === 'default' && SSH_AUTH_MODES.length === 4, true)
 })

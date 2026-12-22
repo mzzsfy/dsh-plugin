@@ -172,7 +172,7 @@ export function dockerServerFailureText(reply) {
 
 export function dockerTargetPayloadOf(draft) {
   const payload = { type: DOCKER_TARGET_TYPE }
-  for (const key of ['name', 'serverId', 'image', 'cwd', 'ports', 'volumes']) {
+  for (const key of ['name', 'serverId', 'image', 'ports', 'volumes']) {
     const value = draft?.[key]
     if (Array.isArray(value)) {
       if (value.length > 0) payload[key] = value
@@ -181,9 +181,7 @@ export function dockerTargetPayloadOf(draft) {
     if (typeof value !== 'string') continue
     const text = value.trim()
     if (text !== '') payload[key] = text
-    else if (key === 'cwd') payload[key] = DOCKER_WORK_DEFAULT
   }
-  if (payload.cwd === undefined) payload.cwd = DOCKER_WORK_DEFAULT
   return payload
 }
 

@@ -256,7 +256,7 @@ const baseState = () => ({
 
 test('设置区:同名不拦截创建请求，服务端分配不同 ID 时新增一行', async (t) => {
   const state = baseState()
-  state.targets = [{ targetId: 'existing', name: '同一名称', type: 'local' }]
+  state.targets = [{ targetId: 'existing', name: '同一名称', type: 'ssh', serverId: 's1', sshHost: 'box' }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
   assert.equal(view.dom.document.querySelector('[data-target-id="existing"]') !== null, true, '已有目标行可定位')
@@ -272,7 +272,7 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   const dataDir = await mkdtemp(join(tmpdir(), 'dashboard-target-id-'))
   const store = createSettingsStore({ dataDir })
   const state = baseState()
-  const initial = await store.upsertTargets([{ name: '开发环境', type: 'local' }])
+  const initial = await store.upsertTargets([{ name: '开发环境', type: 'docker-local', image: 'node:22-alpine' }])
   const [id] = initial.targetIds
   state.targets = initial.targets
   const returned = []
@@ -290,6 +290,9 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   const selected = () => view.document.querySelector('[data-target-id][aria-current="true"]')
   const file = settingsPathOf(dataDir)
   const before = await readFile(file, 'utf8')
+  await view.select(view.field('target-type'), 'docker')
+  await view.select(view.field('target-serverId'), 'local')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   await view.typeThenClick(view.field('target-name'), '仅改了名称', view.button('新建目标'))
   assert.deepEqual(returned, [id])
   assert.equal(selected()?.getAttribute('data-target-id'), id)
@@ -300,7 +303,7 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   assert.equal(view.field('target-form-error'), null)
   await view.select(view.field('target-type'), 'wsl-bare')
   assert.equal(view.field('target-distro').value, 'Ubuntu-24.04')
-  await view.typeThenClick(view.field('target-cwd'), '/jobs', view.button('新建目标'))
+  await view.typeThenClick(view.field('target-name'), '开发环境', view.button('新建目标'))
   const savedUntil = Date.now() + 5_000
   while (view.document.querySelectorAll('[data-target-id]').length < 2 && Date.now() < savedUntil) await view.refresh()
   assert.equal(returned.length, 2)
@@ -314,36 +317,31 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
 
 // ---------- 纯函数:载荷、必填、候选、文案 ----------
 
-test('目标载荷:必填齐全原样收,容器 cwd 缺键与空串都落默认挂载点', () => {
+test('目标载荷:必填齐全原样收,运行路径不进目标', () => {
+  // 运行路径在运行命令上指定,分给目标也不收
   assert.deepEqual(
     targetPayloadOf({ type: 'docker-remote', name: '  远端  ', sshHost: 'box', image: '  ', cwd: '/w', distro: '不该出现' }),
-    { type: 'docker-remote', name: '远端', sshHost: 'box', cwd: '/w' },
+    { type: 'docker-remote', name: '远端', sshHost: 'box' },
   )
   // 新建目标不携带 SDK:local 不再有 sdkId 字段,草稿里的残留值不进载荷
   assert.deepEqual(targetPayloadOf({ type: 'local', name: '', sdkId: 's1', image: 'x' }), { type: 'local' })
-  // 容器类三种:cwd 空串与缺键都落 CONTAINER_WORK_DEFAULT,存出的目标才是服务端眼中的可用目标
-  assert.deepEqual(targetPayloadOf({ type: 'docker-local', image: 'node:22-alpine', cwd: '' }), { type: 'docker-local', image: 'node:22-alpine', cwd: '/work' })
-  assert.deepEqual(targetPayloadOf({ type: 'wslc', image: 'i', cwd: '   ' }), { type: 'wslc', image: 'i', cwd: '/work' })
-  assert.deepEqual(targetPayloadOf({ type: 'docker-remote', sshHost: 'h', image: 'i' }), { type: 'docker-remote', sshHost: 'h', image: 'i', cwd: '/work' })
-  // 非容器类型不补 cwd:wsl-bare 的 cwd 是必填,空值交给就地校验拦下
+  assert.deepEqual(targetPayloadOf({ type: 'docker-local', image: 'node:22-alpine', cwd: '' }), { type: 'docker-local', image: 'node:22-alpine' })
+  assert.deepEqual(targetPayloadOf({ type: 'wslc', image: 'i', cwd: '   ' }), { type: 'wslc', image: 'i' })
   assert.deepEqual(targetPayloadOf({ type: 'wsl-bare', distro: 'Ubuntu' }), { type: 'wsl-bare', distro: 'Ubuntu' })
 })
 
-test('目标校验:必填缺失按字段报,容器 cwd 不校验', () => {
+test('目标校验:必填缺失按字段报,不需要工作目录', () => {
   assert.deepEqual(targetValidationOf({ type: 'docker-local', image: '', cwd: '' }), {
     ok: false, field: 'image', text: '请先填写镜像,或切换到不需要它的目标类型',
   })
-  assert.deepEqual(targetValidationOf({ type: 'wsl-bare', distro: 'Ubuntu', cwd: ' ' }), {
-    ok: false, field: 'cwd', text: '请先填写工作目录,或切换到不需要它的目标类型',
-  })
+  assert.deepEqual(targetValidationOf({ type: 'wsl-bare', distro: 'Ubuntu', cwd: ' ' }), { ok: true })
   assert.deepEqual(targetValidationOf({ type: 'local', sdkId: '' }), { ok: true })
-  assert.deepEqual(targetValidationOf({ type: 'docker-local', image: 'i', cwd: '' }), { ok: true }, 'cwd 留空合法:落默认挂载点')
+  assert.deepEqual(targetValidationOf({ type: 'docker-local', image: 'i', cwd: '' }), { ok: true })
 })
 
 test('目标校验:五种类型的必填清单与服务端 TARGET_REQUIRED 一致', () => {
   assert.deepEqual(targetValidationOf({ type: 'wslc', image: 'i', cwd: 'w' }), { ok: true })
   assert.deepEqual(targetValidationOf({ type: 'docker-remote', sshHost: 'h', image: 'i', cwd: 'w' }), { ok: true })
-  assert.notEqual(targetValidationOf({ type: 'wslc', image: 'i', cwd: 'w' }).field, 'cwd')
 })
 
 test('候选与文案:选择框保留当前值,SDK 草稿带出 bin,类型候选去重且含 generic', () => {
@@ -415,8 +413,7 @@ test('设置区:新建目标按类型只提交该类型用得到的字段', asyn
   assert.equal(payload.type, 'docker', '容器目标统一使用 Docker 类型')
   assert.equal(payload.serverId, 'local')
   assert.equal(payload.name, '本机目标')
-  assert.deepEqual(Object.keys(payload).sort(), ['cwd', 'image', 'name', 'serverId', 'type'], '只关联服务器 ID，不复制连接信息')
-  assert.equal(payload.cwd, '/work', 'cwd 没填落默认挂载点')
+  assert.deepEqual(Object.keys(payload).sort(), ['image', 'name', 'serverId', 'type'], '只关联服务器 ID，不复制连接信息;运行路径不在目标里')
 })
 
 test('目标去重:同 ID 视为已有，不同 ID 即使同参数也另列一条', () => {
@@ -429,17 +426,16 @@ test('目标去重:同 ID 视为已有，不同 ID 即使同参数也另列一�
   assert.equal(targetDuplicateOf([existing], {...exact, name:'另一名称', targetId:'existing'}), existing, '同 ID 即便名称不同仍视为已有')
 })
 
-test('设置区:容器工作目录占位写默认值,填了自定义值按手填提交', async (t) => {
+test('设置区:目标表单不再有工作目录字段', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
   await view.select(view.field('target-type'), 'docker')
   await view.select(view.field('target-serverId'), 'local')
-  assert.equal(view.field('target-cwd').placeholder, '默认 /work', '占位说明留空即默认')
+  assert.equal(view.field('target-cwd'), null, '运行路径在运行命令上指定,目标表单不再有工作目录')
   await view.type(view.field('target-image'), 'node:22-alpine')
-  await view.type(view.field('target-cwd'), '/custom')
   await view.click(view.button('新建目标'))
   const payload = JSON.parse(String(view.calls.find((call) => call.path === '/targets' && call.method === 'POST').body)).target
-  assert.equal(payload.cwd, '/custom', '手填的 cwd 不被默认值覆盖')
+  assert.equal('cwd' in payload, false)
 })
 
 test('设置区:必填缺失不发请求,就地写明缺哪个字段', async (t) => {
@@ -593,7 +589,7 @@ test('设置区:选中已有 SDK 条目带出所属环境,保存后环境选择�
 
 test('设置区:删除目标与删除 SDK 各自打对路由', async (t) => {
   const state = baseState()
-  state.targets = [{ targetId: 't-1', name: '已有目标', type: 'local' }]
+  state.targets = [{ targetId: 't-1', name: '已有目标', type: 'ssh', serverId: 's1', sshHost: 'box' }]
   state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: false }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
@@ -744,15 +740,12 @@ test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试
   }
   const view = await mountSettings(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'wsl-bare')
+  await view.select(view.field('target-type'), 'docker')
   await view.click(view.button('新建目标'))
   const error = view.field('target-form-error')
   assert.ok(error !== null, '失败挂就地错误行')
-  assert.match(error.textContent ?? '', /工作目录/, '缺工作目录就地写明')
-  // 发行版候选到达后自动填第一项,错误随草稿修改清掉
-  await view.refresh()
-  assert.equal(view.field('target-distro').value, 'Ubuntu-24.04', '发行版自动填探测到的第一项')
-  await view.type(view.field('target-cwd'), '/jobs')
+  assert.match(error.textContent ?? '', /镜像/, '缺镜像就地写明')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   assert.equal(view.field('target-form-error'), null, '草稿修改清掉服务端失败提示')
   rejectTargetPost = false
   await view.click(view.button('新建目标'))
@@ -774,14 +767,12 @@ test('设置区:容器类目标的占位提示与提交字段跟随类型联动'
   assert.equal(view.document.querySelectorAll('[data-settings="target-name"]').length, 1, '名称只出现在通用行，不重复为 name')
   assert.equal(view.field('target-sshHost'), null, '连接参数只在服务器管理中编辑')
   assert.equal(view.field('target-image').placeholder, '如 node:22-alpine', '镜像给示例')
-  assert.equal(view.field('target-cwd').placeholder, '默认 /work', '工作目录说明默认值')
   await view.select(view.field('target-serverId'), 'engine-dev')
   await view.type(view.field('target-image'), 'node:22-alpine')
-  await view.type(view.field('target-cwd'), '/work')
   await view.click(view.button('新建目标'))
   const write = view.calls.filter((call) => call.path === '/targets' && call.method === 'POST').at(-1)
   const payload = JSON.parse(String(write.body)).target
-  assert.deepEqual(payload, { type: 'docker', serverId: 'engine-dev', image: 'node:22-alpine', cwd: '/work' })
+  assert.deepEqual(payload, { type: 'docker', serverId: 'engine-dev', image: 'node:22-alpine' })
 })
 
 test('SDK 只在明确点击后检测指定实例，编辑保留环境变量和默认属性，保存清除旧结果', async t => {

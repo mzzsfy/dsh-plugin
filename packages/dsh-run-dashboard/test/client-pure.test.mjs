@@ -340,7 +340,8 @@ test('目标载荷:只带该类型用得到的字段,空值不进载荷', async 
     cwd: '/w',
     distro: '不该出现',
   })
-  assert.deepEqual(remote, { type: 'docker-remote', name: '远端', sshHost: 'box', cwd: '/w' })
+  // 运行路径不在目标里:草稿里的 cwd 不进载荷
+  assert.deepEqual(remote, { type: 'docker-remote', name: '远端', sshHost: 'box' })
   // 环境不再反向引用安装实例
   const local = tests.targetPayloadOf({ type: 'local', name: '', sdkId: 's1', image: 'x' })
   assert.deepEqual(local, { type: 'local' })

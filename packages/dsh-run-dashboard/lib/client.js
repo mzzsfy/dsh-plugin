@@ -4464,7 +4464,6 @@ ${confirmOverwriteText({
     return list2;
   };
   var DOCKER_TARGET_TYPE = "docker";
-  var DOCKER_WORK_DEFAULT = "/work";
   var SSH_AUTH_DEFAULT = "default";
   var SSH_AUTH_PASSWORD = "password";
   var SSH_AUTH_KEY = "key";
@@ -4599,7 +4598,7 @@ ${confirmOverwriteText({
   }
   function dockerTargetPayloadOf(draft) {
     const payload = { type: DOCKER_TARGET_TYPE };
-    for (const key of ["name", "serverId", "image", "cwd", "ports", "volumes"]) {
+    for (const key of ["name", "serverId", "image", "ports", "volumes"]) {
       const value = draft?.[key];
       if (Array.isArray(value)) {
         if (value.length > 0) payload[key] = value;
@@ -4608,9 +4607,7 @@ ${confirmOverwriteText({
       if (typeof value !== "string") continue;
       const text3 = value.trim();
       if (text3 !== "") payload[key] = text3;
-      else if (key === "cwd") payload[key] = DOCKER_WORK_DEFAULT;
     }
-    if (payload.cwd === void 0) payload.cwd = DOCKER_WORK_DEFAULT;
     return payload;
   }
   function createDockerServers({ h, hooks, request, toolIcon }) {
@@ -4878,12 +4875,12 @@ ${confirmOverwriteText({
   var ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES]);
   var TARGET_FIELDS = Object.freeze({
     local: [],
-    ssh: ["serverId", "cwd"],
-    "wsl-bare": ["distro", "cwd"],
-    wslc: ["image", "cwd"],
-    docker: ["serverId", "image", "cwd"],
-    "docker-local": ["image", "cwd"],
-    "docker-remote": ["sshHost", "image", "cwd"]
+    ssh: ["serverId"],
+    "wsl-bare": ["distro"],
+    wslc: ["image"],
+    docker: ["serverId", "image"],
+    "docker-local": ["image"],
+    "docker-remote": ["sshHost", "image"]
   });
   var TARGET_FIELD_LABELS = Object.freeze({
     distro: "WSL 发行版",
@@ -4894,14 +4891,13 @@ ${confirmOverwriteText({
   });
   var TARGET_REQUIRED = Object.freeze({
     local: [],
-    ssh: ["serverId", "cwd"],
-    "wsl-bare": ["distro", "cwd"],
-    wslc: ["image", "cwd"],
-    docker: ["serverId", "image", "cwd"],
-    "docker-local": ["image", "cwd"],
-    "docker-remote": ["sshHost", "image", "cwd"]
+    ssh: ["serverId"],
+    "wsl-bare": ["distro"],
+    wslc: ["image"],
+    docker: ["serverId", "image"],
+    "docker-local": ["image"],
+    "docker-remote": ["sshHost", "image"]
   });
-  var CONTAINER_WORK_DEFAULT = "/work";
   var CONTAINER_TYPES = Object.freeze(["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-remote"]);
   var isContainerType = (type) => CONTAINER_TYPES.includes(type);
   var TARGET_TYPE_LABELS = Object.freeze({
@@ -4917,7 +4913,6 @@ ${confirmOverwriteText({
     distro: "选择 WSL 发行版",
     serverId: "选择容器引擎",
     image: "如 node:22-alpine",
-    cwd: `默认 ${CONTAINER_WORK_DEFAULT}`,
     sshHost: "如 user@host"
   });
   var LOCAL_ENV_LABEL = "本机";
@@ -4926,12 +4921,17 @@ ${confirmOverwriteText({
   var MISSING_ENV_LABEL = "环境已删除";
   var TARGET_DETAIL_FIELDS = Object.freeze({
     "wsl-bare": ["distro"],
-    ssh: ["sshHost", "cwd"],
+    ssh: ["sshHost"],
     wslc: ["image"],
     docker: ["serverId", "image"],
     "docker-local": ["image"],
     "docker-remote": ["sshHost", "image"]
   });
+  var ENVIRONMENT_GROUPS = Object.freeze([
+    { id: "remote", title: "远程服务器", types: ["ssh"] },
+    { id: "container", title: "容器", types: ["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-remote"] },
+    { id: "wsl", title: "WSL 发行版", types: ["wsl-bare"] }
+  ]);
   var TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: "WSLC" });
   var trimmedText = (value) => typeof value === "string" ? value.trim() : "";
   function sdkTypeLabelOf(id, profiles = []) {
@@ -4989,32 +4989,26 @@ ${confirmOverwriteText({
   function sdkRowLabelOf({ envLabel = "", typeLabel = "", bin = "" } = {}) {
     return [envLabel, typeLabel, bin].filter((part) => part !== "").join(" · ");
   }
-  var EMPTY_DRAFT = Object.freeze({ type: "local", name: "", serverId: "", image: "", cwd: "", distro: "", sshHost: "" });
+  var EMPTY_DRAFT = Object.freeze({ type: "local", name: "", serverId: "", image: "", distro: "", sshHost: "" });
   var requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`;
   function targetPayloadOf(draft) {
     if (draft?.type === DOCKER_TARGET_TYPE && draft.serverId === "wslc") return targetPayloadOf({ ...draft, type: "wslc" });
     if (draft?.type === DOCKER_TARGET_TYPE) return dockerTargetPayloadOf(draft);
     const target = { type: draft.type };
     if (typeof draft.name === "string" && draft.name.trim() !== "") target.name = draft.name.trim();
-    const containerType = isContainerType(draft.type);
     for (const key of TARGET_FIELDS[draft.type] ?? []) {
       const value = draft[key];
       if (typeof value !== "string") continue;
       const text3 = value.trim();
       if (text3 !== "") target[key] = text3;
-      else if (key === "cwd" && containerType) target[key] = CONTAINER_WORK_DEFAULT;
     }
-    if (containerType === true && target.cwd === void 0) target.cwd = CONTAINER_WORK_DEFAULT;
     return target;
   }
   function targetValidationOf(draft) {
     if (draft.type === "ssh") {
       if (!draft.serverId || ["local", "wslc"].includes(draft.serverId)) return { ok: false, field: "serverId", text: "请选择或新建 SSH 连接" };
-      if (!draft.cwd?.trim().startsWith("/") || /[\0\r\n\\]/.test(draft.cwd)) return { ok: false, field: "cwd", text: "请填写远端项目目录的绝对路径，如 /srv/app" };
     }
-    const containerType = isContainerType(draft.type);
     for (const key of TARGET_REQUIRED[draft.type] ?? []) {
-      if (key === "cwd" && containerType) continue;
       const value = draft[key];
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, field: key, text: requiredMissingText(TARGET_FIELD_LABELS[key] ?? key) };
@@ -5532,27 +5526,30 @@ ${confirmOverwriteText({
           }, toolIcon("reload"), "重新探测")
         ])
       ]);
-      const targetRows = targets.length === 0 ? null : h(
-        "ul",
-        { key: "targets", className: "rd-settings-list" },
-        targets.map((item) => h("li", {
-          key: item.targetId,
-          className: "rd-settings-item",
-          "data-target-id": item.targetId,
-          "aria-current": highlightedTargetId === item.targetId ? "true" : void 0
-        }, [
-          h("span", { key: "name", className: "rd-settings-name" }, targetLabelOf(item, dockerServers)),
-          h("button", {
-            key: "remove",
-            type: "button",
-            className: "rd-button rd-icon-button rd-delete",
-            title: `删除目标 ${item.name}`,
-            "aria-label": `删除目标 ${item.name}`,
-            disabled: busy || corrupted !== null,
-            onClick: () => void removeTarget(item.targetId)
-          }, toolIcon("trash"))
-        ]))
-      );
+      const targetRow = (item) => h("li", {
+        key: item.targetId,
+        className: "rd-settings-item",
+        "data-target-id": item.targetId,
+        "aria-current": highlightedTargetId === item.targetId ? "true" : void 0
+      }, [
+        h("span", { key: "name", className: "rd-settings-name" }, targetLabelOf(item, dockerServers)),
+        h("button", {
+          key: "remove",
+          type: "button",
+          className: "rd-button rd-icon-button rd-delete",
+          title: `删除目标 ${item.name}`,
+          "aria-label": `删除目标 ${item.name}`,
+          disabled: busy || corrupted !== null,
+          onClick: () => void removeTarget(item.targetId)
+        }, toolIcon("trash"))
+      ]);
+      const targetRows = h("div", { key: "targets", className: "rd-settings-groups" }, ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== "wsl").map((group) => {
+        const rows = targets.filter((item) => group.types.includes(item.type));
+        return h("section", { key: `group-${group.id}`, className: "rd-settings-group", "data-settings": `target-group-${group.id}` }, [
+          h("h4", { key: "title", className: "rd-settings-group-title" }, group.title),
+          rows.length === 0 ? h("div", { key: "empty", className: "rd-empty" }, `还没有${group.title}`) : h("ul", { key: "rows", className: "rd-settings-list" }, rows.map(targetRow))
+        ]);
+      }));
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
           h("label", { key: "type", className: "rd-field" }, [
@@ -5564,9 +5561,8 @@ ${confirmOverwriteText({
               "data-settings": "target-type",
               onChange: (event) => {
                 const type = event.target.value;
-                const switchingHost = type === "ssh" !== direct;
                 const serverId = type === "ssh" && ["local", "wslc"].includes(targetDraft.serverId) ? "" : targetDraft.serverId;
-                setTargetDraft({ ...targetDraft, type, serverId, ...switchingHost ? { cwd: targetDraft.otherCwd ?? "", otherCwd: targetDraft.cwd } : {} });
+                setTargetDraft({ ...targetDraft, type, serverId });
                 setDockerManagerOpen(false);
                 setHighlightedTargetId(null);
               }
@@ -5831,7 +5827,7 @@ ${confirmOverwriteText({
           }
         })
       ]) : null;
-      const targetsContent = corrupted === null ? management("已有目标", targetRows ?? h("div", { className: "rd-empty" }, "还没有执行目标"), "新建目标", newTargetForm) : [corrupted, targetRows ?? h("div", { className: "rd-empty" }, "还没有执行目标")].filter(Boolean);
+      const targetsContent = corrupted === null ? management("运行环境", targetRows, "新建运行环境", newTargetForm) : [corrupted, targetRows].filter(Boolean);
       const tabs = [
         { id: "sdks", label: "SDK", content: h(
           "div",
