@@ -4,9 +4,9 @@
 
 import z from '@deepseek-ai/schemastery'
 
-// 出厂白名单 = 宿主官方核心工具集 + 平台终端。插件注入的工具一律不进默认:
-// 出厂状态全部延迟加载,由用户在 GUI 按需勾选;唯一例外是 Windows 的
-// shell-select `shell`(见 terminalTools)。拼错名不阻断收敛只 warn。
+// 出厂白名单 = 宿主官方核心工具集 + 平台终端。插件注入的工具默认不进白名单,
+// 只有插件注入的宿主语义工具(见 CORE_TAIL)显式列入;其余由用户在 GUI 按需勾选。
+// 唯一插件工具例外是 Windows 的 shell-select `shell`(见 terminalTools)。拼错名不阻断收敛只 warn。
 const CORE_HEAD = Object.freeze(['read', 'edit', 'write'])
 
 const CORE_TAIL = Object.freeze([
@@ -18,6 +18,9 @@ const CORE_TAIL = Object.freeze([
   'subagent',
   'job_kill',
   'read_image',
+  'apply_patch',
+  'timeline_tasks',
+  'timeline_pull',
 ])
 
 // 终端槽位:Windows 出厂 `shell`(shell-select 接管,用户显式要求带) + 官方

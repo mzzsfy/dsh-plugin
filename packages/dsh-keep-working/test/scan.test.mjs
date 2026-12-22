@@ -10,10 +10,11 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'keep-working-test-'))
 import { DEFAULTS, resolveConfig } from '../src/config.mjs'
 import { createEngine } from '../src/engine.mjs'
 import { listFreshByDirectory } from '../src/discovery.mjs'
-import { pendingAfterFailure, pendingInbox, tailInbox } from '../src/inbox.mjs'
+import { hasPendingInput } from '../src/inbox.mjs'
 import {
   createTraceThrottle,
   scanStoredSessions,
+  tailVerdict,
 } from '../src/scan.mjs'
 
 const TURN = 3
@@ -140,7 +141,8 @@ function createHarness({
           id: resumeSessionId,
           // 续接的 agent 引擎切面停在最后一条事件上,冷扫的提交前校验按它比对
           session: { id: resumeSessionId, seq: (records.find((item) => item.header.id === resumeSessionId)?.events.at(-1)?.seq ?? -1) + 1 },
-          inbox: { nextTurn: [] },
+          inbox: { nextTurn: [], nextStep: [] },
+          status: 'idle',
           followup: (message) => {
             if ((sendFailures[resumeSessionId] ?? 0) > 0) {
               sendFailures[resumeSessionId] -= 1
@@ -828,26 +830,211 @@ test('有可见回答的正常结束会话不恢复', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('正常结束仍有排队消息时插队继续,不受末行结案标记影响', async () => {
-  for (const tail of [openTail, closedTail]) {
-    const events = [...tail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
-    const h = createHarness({ records: [record('s1', events)] })
-    const result = await scanStoredSessions({
-      ctx: h.ctx,
-      config: resolveConfig(),
-      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => NOW,
-      scanDirectory: () => undefined,
-    })
+// 对齐宿主 runMaintenance：维护中只记唤醒，退出后才按原位领取整批步骤输入和一条回合输入。
+function backlogHarness(events, nextTurn, nextStep = [], options = {}) {
+  const h = createHarness({ records: [record('s1', events, options.header)], ...options })
+  const batches = []
+  const pulses = []
+  const removed = []
+  const resume = h.ctx.agents.resume
+  h.ctx.agents.resume = async (input) => {
+    const { agent } = await resume(input)
+    const inbox = agent.inbox
+    inbox.nextTurn = nextTurn.slice()
+    inbox.nextStep = nextStep.slice()
+    let maintaining = false
+    let wake = false
+    agent.runMaintenance = async task => {
+      maintaining = true
+      try { return await task(new AbortController().signal) } finally {
+        maintaining = false
+        while (wake && (inbox.nextStep.length || inbox.nextTurn.length)) {
+          const batch = inbox.nextStep.splice(0)
+          if (inbox.nextTurn.length) batch.push(inbox.nextTurn.shift())
+          batches.push(batch)
+        }
+        wake = false
+      }
+    }
+    agent.steer = message => {
+      assert.ok(maintaining)
+      pulses.push(message)
+      inbox.nextStep.push(message)
+      wake = true
+    }
+    inbox.remove = id => {
+      removed.push(id)
+      const i = inbox.nextStep.findIndex(m => m.id === id)
+      if (i < 0) return false
+      inbox.nextStep.splice(i, 1)
+      return true
+    }
+    options.onMaterialize?.(agent)
+    return { agent }
+  }
+  const scan = (extra) => scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), createUserMessage: input => ({ id: 'pulse', ...input }),
+    now: () => NOW, scanDirectory: () => undefined, ...extra,
+  })
+  return { ...h, scan, batches, pulses, removed }
+}
+
+for (const [label, tail] of [['已结案', closedTail], ['有回答', openTail], ['首轮尚未开始', []],
+  ['未闭合', danglingTail], ['最终错误', [...danglingTail, turnEnd(4, TURN, { kind: 'error' })]]]) {
+  test(`重启积压：${label}，按原 ID 领取 S+A、B，无模型可见补发`, async () => {
+    const [a, b, s] = ['A', 'B', 'S'].map(id => queuedMessage(id, id))
+    const events = [...tail, inboxSpliced(5, 'next-turn', [a, b]), inboxSpliced(6, 'next-step', [s])]
+    const h = backlogHarness(events, [a, b], [s])
+    const result = await h.scan()
     assert.equal(result.resumed, 1)
-    assert.equal(h.sent.length, 1)
-    assert.equal(h.sent[0].via, 'steer', '排队消息存在时必须插队,不能追加到 next-turn 队尾')
-    assert.equal(textOf(h.sent[0]), '[keepWork] 继续')
-    assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
+    assert.deepEqual(h.batches, [[s, a], [b]])
+    assert.equal(h.batches[0][1], a)
+    assert.equal(h.pulses.length, 1)
+    assert.equal(h.pulses[0].source.kind, 'keep-working:boot-wake')
+    assert.deepEqual(h.pulses[0].content, [])
+    assert.deepEqual(h.removed, ['pulse'])
+    assert.deepEqual(h.sent, [])
+    assert.equal((await h.scan()).resumed, 0)
+    assert.equal(h.pulses.length, 1)
+  })
+}
+
+test('重启积压：上次已领取但未开步，宿主物化后退回原 ID，旧补发回执不挡领取', async () => {
+  const a = queuedMessage('A')
+  const b = queuedMessage('B')
+  const events = [inboxSpliced(1, 'next-turn', [a, b]), turnStart(2, TURN),
+    inboxSpliced(3, 'next-turn', [], 0, 1), turnEnd(4, TURN, { kind: 'interrupted' })]
+  const h = backlogHarness(events, [a, b], [], { onMaterialize(agent) {
+    events.push({ ...inboxSpliced(5, 'next-turn', [a]), time: Date.now() })
+    agent.session.seq++
+  } })
+  const result = await h.scan({ isRealtimeRecovering: () => true, recoverFromScan: () => assert.fail('不重放回执') })
+  assert.equal(result.resumed, 1)
+  assert.deepEqual(h.batches, [[a], [b]])
+})
+
+test('重启积压：只剩中断前的未开步领取，物化后按宿主退回事件重判', async () => {
+  const a = queuedMessage('A')
+  for (const inherited of [true, false]) {
+    const events = [inboxSpliced(1, 'next-turn', [a]), turnStart(2, TURN),
+      inboxSpliced(3, 'next-turn', [], 0, 1), turnEnd(4, TURN, { kind: 'interrupted' }),
+      event(5, 'session/end-seed', inherited ? { inherited } : {})]
+    const h = backlogHarness(events, inherited ? [] : [a])
+    const query = h.ctx.get('sessionQuery')
+    const restored = { ...inboxSpliced(6, 'next-turn', [a]), time: Date.now() }
+    query.observeSession = async () => {
+      const agent = h.ctx.agents.get('s1')
+      const latest = agent && !inherited ? [...events, restored] : events
+      return { events: latest, cursor: latest.at(-1).seq }
+    }
+    const resume = h.ctx.agents.resume
+    h.ctx.agents.resume = async input => {
+      const result = await resume(input)
+      if (!inherited) result.agent.session.seq++
+      return result
+    }
+    await h.scan({ isRealtimeRecovering: () => true })
+    assert.deepEqual(h.batches, inherited ? [] : [[a]])
+    assert.deepEqual(h.sent, [])
   }
 })
 
-test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口', () => {
+test('重启积压：物化期间出现同 ID 的本进程修改或新轮，必须重读并让行', async () => {
+  const a = queuedMessage('A')
+  const replacement = inboxSpliced(6, 'next-turn', [a], 0, 1)
+  replacement.data.outcome = 'canceled'
+  for (const change of [replacement, turnStart(6, TURN + 1)]) {
+    const events = [...closedTail, inboxSpliced(5, 'next-turn', [a])]
+    const h = backlogHarness(events, [a], [], { onMaterialize(agent) { agent.session.seq++ } })
+    const query = h.ctx.get('sessionQuery')
+    let reads = 0
+    query.observeSession = async () => ++reads === 1 ? { events, cursor: 5 } :
+      { events: [...events, { ...change, time: Date.now() }], cursor: 6 }
+    await h.scan()
+    assert.equal(reads, 2)
+    assert.deepEqual(h.pulses, [])
+    assert.deepEqual(h.sent, [])
+  }
+})
+
+test('重启积压：旧回执已占用且仅剩原恢复消息，直接领取而非重复补发', async () => {
+  const old = { ...queuedMessage('R'), source: { kind: 'keep-working:resume' } }
+  const h = backlogHarness([...closedTail, inboxSpliced(5, 'next-turn', [old])], [old])
+  const result = await h.scan({ isRealtimeRecovering: () => true, recoverFromScan: () => assert.fail('不能补发') })
+  assert.equal(result.resumed, 1)
+  assert.deepEqual(h.batches, [[old]])
+  assert.deepEqual(h.sent, [])
+})
+
+test('重启积压：回灌及原停轮提示可执行，仅上下文或临时信号不单独开轮', async () => {
+  for (const [source, expected] of [
+    [{ kind: 'agent-message' }, 1], [{ kind: 'subagent-settled' }, 1], [{ kind: 'user' }, 1],
+    [{ kind: 'user-question-reply', outcome: 'answered' }, 1],
+    [{ kind: 'keep-working:reminder', form: 'notice', stopTurn: TURN }, 1],
+    [{ kind: 'runtime-context' }, 0], [{ kind: 'keep-working:boot-wake' }, 0],
+    [{ kind: 'keep-working:reminder' }, 0], [{ kind: 'other', stopTurn: TURN }, 0],
+  ]) {
+    const m = { ...queuedMessage(5), source }
+    const h = backlogHarness([...closedTail, inboxSpliced(5, 'next-step', [m])], [], [m])
+    assert.equal((await h.scan()).resumed, expected, source.kind)
+    assert.deepEqual(h.batches, expected ? [[m]] : [])
+  }
+})
+
+test('重启积压：本进程输入、撤回后旧裁决、主动取消和不合格会话均不点火', async () => {
+  const a = queuedMessage('A')
+  const old = inboxSpliced(5, 'next-turn', [a])
+  const recent = { ...old, time: Date.now() }
+  const withdrawn = inboxSpliced(6, 'next-turn', [], 0, 1)
+  withdrawn.data.outcome = 'canceled'
+  const stopped = turnEnd(6, TURN, { kind: 'aborted', reason: { kind: 'user' } })
+  for (const [events, options] of [
+    [[...closedTail, recent]], [[...closedTail, old, { ...turnStart(6, TURN + 1), time: Date.now() }]],
+    [[...closedTail, old, withdrawn]],
+    [[...danglingTail, old, stopped]], [[...closedTail, { ...old, time: NOW - DEFAULTS.freshMs - 1 }]],
+    [[...closedTail, old], { archived: ['s1'] }], [[...closedTail, old], { header: { origin: 'subagent' } }],
+    [[...closedTail, old], { onMaterialize: agent => { agent.status = 'running' } }],
+    [[...closedTail, old], { onMaterialize: agent => { agent.inbox.nextTurn[0] = queuedMessage('B') } }],
+  ]) {
+    const h = backlogHarness(events, [a], [], options)
+    await h.scan()
+    assert.deepEqual(h.pulses, [])
+    assert.deepEqual(h.sent, [])
+  }
+})
+
+test('重启积压：构造期间归档、失效或输入 ID 冲突时，不操作任何原输入', async () => {
+  for (const mode of ['archive', 'cancel', 'collision', 'input']) {
+    const a = queuedMessage('A')
+    const archived = []
+    const h = backlogHarness([...closedTail, inboxSpliced(5, 'next-turn', [a])], [a], [], { archived })
+    const controller = new AbortController()
+    await h.scan({ signal: controller.signal, createUserMessage: input => {
+      if (mode === 'archive') archived.push('s1')
+      if (mode === 'cancel') controller.abort()
+      if (mode === 'input') h.ctx.agents.get('s1').inbox.nextStep.push(queuedMessage('late'))
+      return { id: mode === 'collision' ? a.id : 'new', ...input }
+    } })
+    assert.deepEqual(h.pulses, [])
+    assert.deepEqual(h.removed, [])
+    assert.deepEqual(h.ctx.agents.get('s1').inbox.nextTurn, [a])
+  }
+})
+
+test('重启积压：维护竞争按候选重试，不记为独立补发', async () => {
+  const a = queuedMessage('A')
+  const h = backlogHarness([...closedTail, inboxSpliced(5, 'next-turn', [a])], [a], [], { onMaterialize(agent) {
+    const run = agent.runMaintenance
+    agent.runMaintenance = () => { agent.runMaintenance = run; throw Error('已有维护任务') }
+  } })
+  const options = { scanProgress: {}, recoverFromScan: () => assert.fail('不得登记补发') }
+  assert.equal((await h.scan(options)).retry, true)
+  assert.equal((await h.scan(options)).resumed, 1)
+  assert.deepEqual(h.batches, [[a]])
+  assert.equal(h.pulses.length, 1)
+})
+
+test('未闭合回合内已删除的输入不阻塞，运行时注入仍算排队', () => {
   const queued = queuedMessage(1)
   const events = [
     { seq: 1, time: 1_000, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [queued] } },
@@ -856,10 +1043,11 @@ test('pendingInbox 不用已删除的输入或运行时注入延长恢复窗口'
   events.push({ seq: 3, time: 3_000, type: 'agent/inbox/spliced', data: {
     target: 'next-step', start: 0, removedCount: 0, inserted: [{ ...queued, source: { kind: 'agent-instructions' } }],
   } })
-  assert.deepEqual(pendingInbox(events), { count: 0, content: 0, plugin: 0, lastAt: 0 })
+  assert.equal(hasPendingInput(events.slice(0, 2)), false)
+  assert.equal(hasPendingInput(events), true)
 })
 
-test('next-step 恢复输入按存量计数,排除指定消息、已删除项及提醒上下文', () => {
+test('next-step 不排除提醒或上下文，全部领取后才为空', () => {
   const events = [
     { ...stepInput(1, 'keep-working:wake'), time: NOW - 2 },
     { ...stepInput(2, 'keep-working:resume'), time: NOW - 1 },
@@ -867,25 +1055,22 @@ test('next-step 恢复输入按存量计数,排除指定消息、已删除项及
     stepInput(4, 'runtime-context'),
   ]
   const before = structuredClone(events)
-  for (const pending of [pendingInbox, pendingAfterFailure]) {
-    assert.deepEqual(pending(events), { count: 2, content: 1, plugin: 1, lastAt: NOW - 1 })
-    assert.deepEqual(pending(events, 'q-2'), { count: 1, content: 0, plugin: 1, lastAt: NOW - 2 })
-    assert.deepEqual(pending(events, 'q-1'), { count: 1, content: 1, plugin: 0, lastAt: NOW - 1 })
-    const removed = [...events, inboxSpliced(5, 'next-step', [], 2, 2)]
-    assert.deepEqual(pending(removed), { count: 0, content: 0, plugin: 0, lastAt: 0 })
-  }
+  assert.equal(hasPendingInput(events), true)
+  const removed = [...events, inboxSpliced(5, 'next-step', [], 2, 2)]
+  assert.equal(hasPendingInput(removed), true)
+  assert.equal(hasPendingInput([...removed, inboxSpliced(6, 'next-step', [], 0, 2)]), false)
   assert.deepEqual(events, before)
 })
 
-test('tailInbox 失败终态把 next-step 子 agent 回灌计入,正常结束只算常规口径', () => {
+test('失败终态和正常结束同样给 next-step 子 agent 回灌让行', () => {
   const relay = { id: 'r1', role: 'user', content: [], source: { kind: 'subagent-settled' } }
   const errorTail = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'error', error: { code: 'X', message: 'x' } }), inboxSpliced(5, 'next-step', [relay])]
-  assert.equal(tailInbox(errorTail).content, 1, '失败回合后回灌要算进队头')
+  assert.equal(hasPendingInput(errorTail), true)
   const completedTail = [...openTail.slice(0, 3), turnEnd(4, TURN, { kind: 'completed' }), inboxSpliced(5, 'next-step', [relay])]
-  assert.equal(tailInbox(completedTail).content, 0, '正常结束由宿主自行消费,不计入')
+  assert.equal(hasPendingInput(completedTail), true)
 })
 
-test('未闭合回合带排队消息时同样插队恢复', async () => {
+test('未闭合回合带真人积压，物化后队列已空时不补发', async () => {
   const events = [...danglingTail, inboxSpliced(4, 'next-turn', [queuedMessage(4)])]
   const h = createHarness({ records: [record('s1', events)] })
   const result = await scanStoredSessions({
@@ -895,11 +1080,11 @@ test('未闭合回合带排队消息时同样插队恢复', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 1)
-  assert.equal(h.sent[0].via, 'steer')
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
 })
 
-test('next-step 运行时上下文不算排队消息,真人插话算', async () => {
+test('next-step 仅上下文不物化，真人插话物化后已不在队则不补发', async () => {
   const context = [{ id: 'c-1', role: 'user', content: [], source: { kind: 'runtime-context' } }]
   const withContext = createHarness({
     records: [record('s1', [...openTail, inboxSpliced(5, 'next-step', context)])],
@@ -912,6 +1097,7 @@ test('next-step 运行时上下文不算排队消息,真人插话算', async () 
     scanDirectory: () => undefined,
   })
   assert.equal(contextResult.resumed, 0)
+  assert.deepEqual(withContext.resumed, [])
 
   const withSteering = createHarness({
     records: [record('s1', [...openTail, inboxSpliced(5, 'next-step', [queuedMessage(5)])])],
@@ -923,36 +1109,38 @@ test('next-step 运行时上下文不算排队消息,真人插话算', async () 
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(steeringResult.resumed, 1)
-  assert.equal(withSteering.sent[0].via, 'steer')
+  assert.equal(steeringResult.resumed, 0)
+  assert.deepEqual(withSteering.resumed, ['s1'])
+  assert.deepEqual(withSteering.sent, [])
 })
 
 for (const kind of ['keep-working:wake', 'keep-working:resume', 'subagent-settled', 'agent-message']) {
-  test(`冷扫失败和空回合仅余 next-step ${kind} 时插队,删除后按空回合追加`, async () => {
+  test(`冷扫失败和空回合：next-step ${kind} 不再留队则不补，撤回不复活，新边界可恢复`, async () => {
     const h = createHarness({ records: [
       record('error', [...danglingTail, turnEnd(4, TURN, { kind: 'error' }), stepInput(5, kind)]),
       record('silent', [...silentCompletion, stepInput(4, kind)]),
       record('removed', [...silentCompletion, stepInput(4, kind), inboxSpliced(5, 'next-step', [], 0, 1)]),
+      record('claimed', [...silentCompletion, stepInput(4, kind), turnStart(5, TURN + 1), inboxSpliced(6, 'next-step', [], 0, 1), turnEnd(7, TURN + 1, { kind: 'completed' })]),
     ] })
     const result = await scanStoredSessions({
       ctx: h.ctx, config: resolveConfig({ continueTextSilent: '空回合补发' }),
       createUserMessage: (options) => ({ id: 'auto-1', ...options }), now: () => NOW, scanDirectory: () => undefined,
     })
-    assert.equal(result.resumed, 3)
+    assert.equal(result.resumed, 1)
     assert.deepEqual(h.sent.map((item) => [item.id, item.via, textOf(item)]), [
-      ['error', 'steer', '[keepWork] 继续'], ['silent', 'steer', '[keepWork] 继续'], ['removed', 'followup', '空回合补发'],
+      ['claimed', 'followup', '空回合补发'],
     ])
   })
 }
 
-test('正常收尾仅有子回灌不改变恢复资格,不延长时窗', async () => {
+test('正常收尾待处理的回灌需要物化复核，普通增量提醒不单独唤醒', async () => {
   const stale = silentCompletion.map((item) => ({ ...item, time: NOW - DEFAULTS.freshMs - 1 }))
   const relay = stepInput(5, 'agent-message')
   const active = event(4, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 1, phase: 'active' } })
   for (const resumeSilentTurns of [true, false]) {
     const h = createHarness({ records: [
       record('answered', [...openTail, relay]), record('marked', [...closedTail, relay]),
-      record('stale', [...stale, relay]), record('active', [...silentCompletion, active, relay]),
+      record('fresh-relay', [...stale, relay]), record('active', [...silentCompletion, active, relay]),
       record('silent', [...silentCompletion, stepInput(4, 'keep-working:reminder')]),
       record('relay', [...silentCompletion, relay]),
     ] })
@@ -961,12 +1149,12 @@ test('正常收尾仅有子回灌不改变恢复资格,不延长时窗', async (
       now: () => NOW, scanDirectory: () => undefined,
     })
     assert.equal(result.complete, true)
-    assert.deepEqual(h.resumed, resumeSilentTurns ? ['silent', 'relay'] : [])
-    assert.deepEqual(h.sent.map(({ id, via }) => [id, via]), resumeSilentTurns ? [['silent', 'followup'], ['relay', 'steer']] : [])
+    assert.deepEqual(h.resumed, ['answered', 'marked', 'fresh-relay', 'active', 'relay'])
+    assert.deepEqual(h.sent, [])
   }
 })
 
-test('物化期间空回合新增子回灌,重读后改为插队', async () => {
+test('物化期间空回合新增子回灌,重读后不投递', async () => {
   const session = record('s1', silentCompletion)
   const h = createHarness({ records: [session] })
   const resume = h.ctx.agents.resume
@@ -978,7 +1166,7 @@ test('物化期间空回合新增子回灌,重读后改为插队', async () => {
     ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
     now: () => NOW, scanDirectory: () => undefined,
   })
-  assert.deepEqual(h.sent.map((item) => [item.via, textOf(item)]), [['steer', '[keepWork] 继续']])
+  assert.deepEqual(h.sent, [])
 })
 
 test('next-step 只有运行时上下文时冷扫不唤醒', async () => {
@@ -992,8 +1180,8 @@ test('next-step 只有运行时上下文时冷扫不唤醒', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 1, '错误回合本身仍按错误口径恢复')
-  assert.equal(h.sent[0].via, 'followup', '运行时上下文不算排队输入,不插队')
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
 })
 
 test('用户主动取消的回合即使有排队消息也不恢复', async () => {
@@ -1242,10 +1430,11 @@ const queuedCompletion = [...closedTail, inboxSpliced(5, 'next-turn', [queuedMes
 const markedError = [...closedDanglingTail, turnEnd(4, TURN, { kind: 'error' })]
 
 for (const [label, events, phase, via] of [
-  ['新排队消息优先于已结案的尾态', queuedCompletion, 'paused', 'steer'],
-  ['空回合仅余子回灌时插队', [...silentCompletion, stepInput(4, 'agent-message')], 'paused', 'steer'],
-  ['active 正常收尾真人排队允许插队', queuedCompletion, 'active', 'steer'],
+  ['已结案且排队时不发', queuedCompletion, 'paused', undefined],
+  ['空回合仅余子回灌时不发', [...silentCompletion, stepInput(4, 'agent-message')], 'paused', undefined],
+  ['active 正常收尾真人排队不发', queuedCompletion, 'active', undefined],
   ['active 正常收尾仅恢复输入不唤醒', [...closedTail, stepInput(5, 'keep-working:resume')], 'active', undefined],
+  ['空队列暂停目标发送后恢复', danglingTail, 'paused', 'followup'],
   ['active 异常边界不因标记而跳过', markedError, 'active', 'followup'],
 ]) {
   test(`跨代接管重读尾态与目标:${label}`, async () => {
@@ -1268,10 +1457,10 @@ for (const [label, events, phase, via] of [
     assert.equal(result.resumed, via === undefined ? 0 : 1)
     assert.deepEqual(h.sent.map((item) => item.via), via === undefined ? [] : [via])
     if (via !== undefined) {
-      assert.equal(textOf(h.sent[0]), via === 'steer' ? '[keepWork] 继续' : '[keepWork] 继续,dsh已重启')
+      assert.equal(textOf(h.sent[0]), DEFAULTS.restartText)
       assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
     }
-    assert.deepEqual(resumedGoals, phase === 'paused' ? [{ agent: 's1', ref: { id: 'g1', revision: 9 }, sent: 1 }] : [])
+    assert.deepEqual(resumedGoals, via && phase === 'paused' ? [{ agent: 's1', ref: { id: 'g1', revision: 9 }, sent: 1 }] : [])
   })
 }
 
@@ -1339,6 +1528,159 @@ test('预算用尽时标记未完成', async () => {
   })
   assert.equal(result.complete, false)
   assert.equal(result.resumed, 0)
+})
+
+test('新输入取消已有恢复:冷扫物化期间插入后撤回,零投递零目标写', async () => {
+  const base = [turnStart(1, TURN), userMessage(2), turnEnd(3, TURN, { kind: 'error' })]
+  let events = base
+  const goalWrites = []
+  const goals = {
+    get: () => ({ id: 'g1', revision: 7, phase: 'paused' }),
+    resume: () => goalWrites.push('resume'),
+  }
+  const h = createHarness({ records: [record('s1', events)], goals })
+  const query = h.ctx.get('sessionQuery')
+  const observe = query.observeSession
+  query.observeSession = async (id, options) => ({
+    ...await observe(id, options), events, cursor: events.at(-1)?.seq,
+  })
+  const resume = h.ctx.agents.resume
+  h.ctx.agents.resume = async (options) => {
+    const result = await resume(options)
+    events = [...base, inboxSpliced(4, 'next-turn', [queuedMessage(4)]), inboxSpliced(5, 'next-turn', [], 0, 1)]
+    result.agent.session.seq = events.at(-1).seq + 1
+    return result
+  }
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined, seen: new Set(),
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(goalWrites, [])
+  assert.equal(hasPendingInput(events), true)
+})
+
+test('提交点已有队列输入时放弃恢复，不计数也不保留重排', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const pendingTakeovers = new Map()
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+    recoverFromScan: (id, events, messageId, submit) => {
+      const agent = h.ctx.agents.get(id)
+      agent.inbox.nextStep = [{ id: 'new' }]
+      return submit() ? 'submitted' : false
+    },
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(h.ctx.agents.get('s1').inbox.nextStep, [{ id: 'new' }])
+  assert.equal(pendingTakeovers.has('s1'), false)
+  assert.equal(result.complete, true)
+})
+
+test('空队列冷扫只用 followup 发送重启文案', async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1)
+  assert.deepEqual(h.sent.map(({ via }) => via), ['followup'])
+  assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
+  assert.equal(textOf(h.sent[0]), DEFAULTS.restartText)
+})
+
+test('接管在提交点遇到新队列消息时零投递零目标写', async () => {
+  const events = [turnStart(1, TURN), userMessage(2), turnEnd(3, TURN, { kind: 'interrupted' })]
+  const goalWrites = []
+  const goals = { get: () => ({ id: 'g1', revision: 7, phase: 'paused' }), resume: () => goalWrites.push('resume') }
+  const h = createHarness({ records: [record('s1', events)], goals })
+  const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
+  agent.inbox.nextTurn = [queuedMessage(4)]
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:interrupted', at: NOW }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined, pendingTakeovers,
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(goalWrites, [])
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('接管复核尾态正常收尾但队列非空:不写目标不投递', async () => {
+  const events = [turnStart(1, TURN), userMessage(2), assistant(3, TURN, 'done'), turnEnd(4, TURN, { kind: 'completed' })]
+  const goalWrites = []
+  const goals = { get: () => ({ id: 'g1', revision: 7, phase: 'paused' }), resume: () => goalWrites.push('resume') }
+  const h = createHarness({ records: [record('s1', events)], goals })
+  const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
+  agent.inbox.nextTurn = [queuedMessage(5)]
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:interrupted', at: NOW }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined, pendingTakeovers,
+  })
+  assert.equal(result.resumed, 0)
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(goalWrites, [])
+  assert.equal(pendingTakeovers.has('s1'), false)
+})
+
+test('冷扫与接管不拉起 running 且队列非空的会话', async () => {
+  const running = (h) => {
+    const agent = { id: 's1', status: 'running', session: { id: 's1', seq: 5 }, inbox: { nextTurn: [queuedMessage(4)], nextStep: [] },
+      followup() { throw new Error('not allowed') }, steer() { throw new Error('not allowed') } }
+    h.agentsById.set('s1', agent)
+    return agent
+  }
+  const cold = createHarness({ records: [record('s1', danglingTail)] })
+  running(cold)
+  const coldResult = await scanStoredSessions({
+    ctx: cold.ctx, config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+  })
+  assert.equal(coldResult.resumed, 0)
+  assert.deepEqual(cold.resumed, [])
+  assert.deepEqual(cold.sent, [])
+
+  const takeover = createHarness({ records: [record('s1', danglingTail)] })
+  const agent = running(takeover)
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:interrupted', at: NOW }],
+  ])
+  const takeoverResult = await scanStoredSessions({
+    ctx: takeover.ctx, config: resolveConfig(),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW, scanDirectory: () => undefined, pendingTakeovers,
+  })
+  assert.equal(takeoverResult.resumed, 0)
+  assert.deepEqual(takeover.sent, [])
+  assert.equal(pendingTakeovers.has('s1'), true, 'running 让路，非抢占')
+})
+
+test('tailVerdict 有排队输入时跳过，无输入时才判尾态', () => {
+  const config = resolveConfig()
+  assert.equal(tailVerdict([...danglingTail, inboxSpliced(4, 'next-turn', [queuedMessage(4)])], NOW, config), 'skip:等待输入')
+  assert.equal(tailVerdict([...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])], NOW, config), 'skip:等待输入')
+  assert.equal(tailVerdict([...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)]), inboxSpliced(6, 'next-turn', [], 0, 1)], NOW, config, false), 'skip:等待输入')
+  assert.equal(tailVerdict(danglingTail, NOW, config), 'resume:interrupted')
 })
 
 test('下一轮跳过已裁决会话,继续处理剩余', async () => {
@@ -1650,7 +1992,7 @@ test('待接管项先复核归档集合:已归档会话不得被补投', async (
   const agent = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => { throw new Error('已归档会话不得 followup') },
     steer: () => { throw new Error('已归档会话不得 steer') },
   }
@@ -1712,7 +2054,7 @@ test('待接管项投递前复核:用户已中断的会话不得补消息', asyn
   const agent = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push(message),
     steer: (message) => sent.push(message),
   }
@@ -1740,7 +2082,7 @@ test('待接管项复核:agent 正在跑回合时让路并保留待重排', asyn
     id: 's1',
     session: { id: 's1' },
     status: 'running',
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => {
       delivered += 1
     },
@@ -1773,7 +2115,7 @@ test('待接管项连续三批让路仍在交接表:不计数、不进 failed,ag
     id: 's1',
     session: { id: 's1' },
     status: 'running',
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => {
       delivered += 1
     },
@@ -1823,7 +2165,7 @@ test('待接管项投递前重放:尾态已正常结案则不补', async () => {
   const agent = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push(message),
     steer: (message) => sent.push(message),
   }
@@ -1855,7 +2197,7 @@ test('待接管项复核:冷读期间被归档则丢弃', async () => {
   const agent = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => {
       delivered += 1
     },
@@ -1882,7 +2224,7 @@ test('待接管项复核:冷读期间会话重新物化则交回本代冷启动�
   const stale = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => {
       staleDelivered += 1
     },
@@ -1890,8 +2232,9 @@ test('待接管项复核:冷读期间会话重新物化则交回本代冷启动�
   const freshSent = []
   const fresh = {
     id: 's1',
+    status: 'idle',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => freshSent.push(message),
   }
   // 冷读期间宿主换掉了 agent:旧 agent 不得收到消息,当前 live agent 仍要按尾态补投
@@ -1923,7 +2266,7 @@ test('待接管项复核:会话日志为空则丢弃', async () => {
   const agent = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => {
       delivered += 1
     },
@@ -1956,7 +2299,7 @@ test('待接管项并发认领:另一代已认领后本代不得重复投递', a
   const agent = {
     id: 's1',
     session: { id: 's1' },
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push(message),
   }
   h.agentsById.set('s1', agent)
@@ -2158,7 +2501,7 @@ for (const [label, events, live] of [
   test(label, async () => {
     const h = createHarness({ records: [{ ...record('s1', events), live }] })
     if (live) {
-      h.agentsById.set('s1', { status: 'idle', followup: (message) => h.sent.push({ message }) })
+      h.agentsById.set('s1', { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => h.sent.push({ message }) })
     }
     await scanStoredSessions({
       ctx: h.ctx,
@@ -2179,7 +2522,7 @@ test('宿主普通会话控制器可用时，不向插件 fiber 申请 agent own
   h.ctx.get = (name) => name === 'sessionController' ? {
     resolveAgent: async (id) => {
       hostResumes.push(id)
-      const agent = { status: 'idle', followup: (message) => h.sent.push({ message }) }
+      const agent = { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => h.sent.push({ message }) }
       h.agentsById.set(id, agent)
       return { agent }
     },
@@ -2199,7 +2542,7 @@ test('控制器返回 { agent } 外壳时补的是真实 agent,不能把外壳�
   h.ctx.get = (name) => name === 'sessionController' ? {
     // 宿主契约:成功回 { agent },失败回 { error };agent 只进注册表
     resolveAgent: async (id) => {
-      const agent = { status: 'idle', followup: (message) => h.sent.push({ message, via: 'followup' }) }
+      const agent = { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => h.sent.push({ message, via: 'followup' }) }
       h.agentsById.set(id, agent)
       return { agent }
     },
@@ -2280,7 +2623,7 @@ test('解析 preset 期间扫描失效:不得再物化恢复', async () => {
 test('待接管项本轮投递失败后不在候选循环立即重投', async () => {
   const h = createHarness({ records: [record('s1', danglingTail)] })
   let attempts = 0
-  const agent = { followup() { if (++attempts === 1) throw new Error('临时失败') } }
+  const agent = { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup() { if (++attempts === 1) throw new Error('临时失败') } }
   h.agentsById.set('s1', agent)
   const pendingTakeovers = new Map([['s1', { agent, at: NOW }]])
   const args = {
@@ -2382,7 +2725,7 @@ test('冷启动会话已被客户端打开(空闲 live agent):补恢复消息且
     id: 's1',
     session: { id: 's1' },
     status: 'idle',
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push({ via: 'followup', message }),
     steer: (message) => sent.push({ via: 'steer', message }),
   })
@@ -2406,7 +2749,7 @@ test('候选会话正在跑回合:不判定也不补消息', async () => {
     id: 's1',
     session: { id: 's1' },
     status: 'running',
-    inbox: { nextTurn: [] },
+    inbox: { nextTurn: [], nextStep: [] },
     followup: () => { throw new Error('must not followup a running session') },
     steer: () => { throw new Error('must not steer a running session') },
   })
@@ -2431,7 +2774,7 @@ test('判定期间客户端打开会话:空闲则复用 live agent 补消息', a
         id: 's1',
         session: { id: 's1' },
         status: 'idle',
-        inbox: { nextTurn: [] },
+        inbox: { nextTurn: [], nextStep: [] },
         followup: (message) => sent.push({ via: 'followup', message }),
         steer: (message) => sent.push({ via: 'steer', message }),
       })
@@ -2458,7 +2801,7 @@ test('判定期间会话进入运行:不得补消息', async () => {
         id: 's1',
         session: { id: 's1' },
         status: 'running',
-        inbox: { nextTurn: [] },
+        inbox: { nextTurn: [], nextStep: [] },
         followup: () => { throw new Error('must not followup a running session') },
         steer: () => { throw new Error('must not steer a running session') },
       })
@@ -2569,26 +2912,20 @@ test('followup 失败保留待重排,下一轮投递成功后才恢复 paused �
   assert.equal(pendingTakeovers.has('s1'), false)
 })
 
-test('物化后才发现 active,即使缺 revision 也允许唤醒真人队列但不写目标', async () => {
+test('active 缺 revision 不阻止唤醒真人队列，不要求重新武装目标', async () => {
   const resumedGoals = []
   const goals = {
     get: () => ({ phase: 'active', activation: 'disarmed' }),
     resume: (agent, ref) => resumedGoals.push(ref),
   }
-  const events = [...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
-  const h = createHarness({ records: [record('s1', events)], goals })
-  const result = await scanStoredSessions({
-    ctx: h.ctx,
-    config: resolveConfig(),
-    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-    now: () => NOW,
-    scanDirectory: () => undefined,
-  })
+  const input = queuedMessage(5)
+  const h = backlogHarness([...openTail, inboxSpliced(5, 'next-turn', [input])], [input], [], { goals })
+  const result = await h.scan()
   assert.deepEqual(h.resumed, ['s1'])
   assert.equal(result.complete, true)
-  assert.equal(result.resumed, 1, '正常收尾仅真人排队时允许插队唤醒')
-  assert.equal(h.sent.length, 1)
-  assert.equal(h.sent[0].via, 'steer')
+  assert.equal(result.resumed, 1)
+  assert.deepEqual(h.batches, [[input]])
+  assert.deepEqual(h.sent, [])
   assert.deepEqual(resumedGoals, [])
 })
 
@@ -2650,7 +2987,7 @@ test('无边界冷扫过真实引擎:缺 turn/start 的旧事件不经受控提�
     seen,
     recoverFromScan: (...args) => engine.recoverFromScan(...args),
   })
-  // 首次真实桥接没有边界:受控提交必须成功,而不是静默丢掉
+  // 没有边界不能为已有事件合成额外回合。
   const first = await scan(pendingTakeovers)
   assert.equal(first.resumed, 0)
   assert.equal(sent.length, 0)
@@ -2660,7 +2997,7 @@ test('无边界冷扫过真实引擎:缺 turn/start 的旧事件不经受控提�
   assert.equal(sent.length, 0)
 })
 
-test('仅有有效 seq 的真人 splice 也走真实引擎受控提交', async () => {
+test('仅有有效 seq 的真人 splice 时真实引擎不投递，重复扫描也不补发', async () => {
   // Given 事件只有一条有效 seq 的真人 next-turn splice,没有 turn/start/turn/end
   const events = () => [
     { seq: 1, time: NOW, type: 'agent/inbox/spliced', data: {
@@ -2692,7 +3029,7 @@ test('仅有有效 seq 的真人 splice 也走真实引擎受控提交', async (
       return { ...view, events: current, cursor: current.at(-1).seq }
     },
   } : get(name)
-  // When scan 把这条无边界事件流交给真实引擎
+  // When 冷扫读取无边界事件流
   const result = await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig(),
@@ -2702,9 +3039,9 @@ test('仅有有效 seq 的真人 splice 也走真实引擎受控提交', async (
     recoverFromScan: (...args) => engine.recoverFromScan(...args),
   })
   assert.equal(result.complete, true)
-  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent.length, 0)
   agent.session.seq = events()[0].seq + 1
-  const seen = new Set(['s1'])
+  const seen = new Set()
   const second = await scanStoredSessions({
     ctx: h.ctx,
     config: resolveConfig(),
@@ -2715,7 +3052,7 @@ test('仅有有效 seq 的真人 splice 也走真实引擎受控提交', async (
     recoverFromScan: (...args) => engine.recoverFromScan(...args),
   })
   assert.equal(second.resumed, 0)
-  assert.equal(h.sent.length, 1)
+  assert.equal(h.sent.length, 0)
 })
 
 test('仅有 splice 的超窗事件不经受控提交', async () => {
@@ -2736,7 +3073,7 @@ test('仅有 splice 的超窗事件不经受控提交', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('仅有 splice 无边界事件流由真实引擎受控提交', async () => {
+test('仅有 splice 无边界事件流不创建待接管项', async () => {
   const events = [
     { seq: 1, time: NOW, type: 'agent/inbox/spliced', data: {
       target: 'next-turn', start: 0, removedCount: 0, inserted: [queuedMessage(1)],
@@ -2757,7 +3094,7 @@ test('仅有 splice 无边界事件流由真实引擎受控提交', async () => 
   const agent = h.agentsById.get('s1')
   agent.status = 'idle'
   agent.session.seq = events.at(-1).seq + 1
-  agent.steer = () => { sent += 1 }
+  agent.followup = () => { sent += 1 }
   const get = h.ctx.get.bind(h.ctx)
   h.ctx.get = (name) => name === 'sessionQuery' ? {
     listSessions: () => get('sessionQuery').listSessions(),
@@ -2776,8 +3113,8 @@ test('仅有 splice 无边界事件流由真实引擎受控提交', async () => 
     pendingTakeovers,
     recoverFromScan: (...args) => engine.recoverFromScan(...args),
   })
-  assert.equal(result.resumed, 1)
-  assert.equal(sent, 1)
+  assert.equal(result.resumed, 0)
+  assert.equal(sent, 0)
   assert.equal(pendingTakeovers.has('s1'), false)
 })
 
@@ -2786,7 +3123,8 @@ test('实际发送前 agent 被换掉:不得投给旧 agent', async () => {
   const fresh = {
     id: 's1',
     session: { id: 's1', seq: danglingTail.at(-1).seq + 1 },
-    inbox: { nextTurn: [] },
+    status: 'idle',
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push({ agent: 'fresh', message }),
     steer: (message) => sent.push({ agent: 'fresh', message }),
   }
@@ -2815,8 +3153,10 @@ test('实际发送前 agent 被换掉:不得投给旧 agent', async () => {
   })
   assert.equal(result.resumed, 0, '发送前身份复核失败时不得计数')
   assert.deepEqual(sent, [], '恢复消息不得投向已被替换的 agent')
-  assert.equal(result.complete, false, '引擎未接管时本轮不算扫完')
-  assert.equal(pendingTakeovers.has('s1'), true, 'journal 未接管不得丢重排')
+  assert.equal(swapped, true)
+  assert.deepEqual(h.sent, [])
+  assert.equal(result.complete, true, '引擎已明确返回 false，不能复投旧决定')
+  assert.equal(pendingTakeovers.has('s1'), false)
 })
 
 test('实际发送前 agent 被换掉且 journal 已接管:裁决权归引擎', async () => {
@@ -2824,7 +3164,8 @@ test('实际发送前 agent 被换掉且 journal 已接管:裁决权归引擎', 
   const fresh = {
     id: 's1',
     session: { id: 's1', seq: danglingTail.at(-1).seq + 1 },
-    inbox: { nextTurn: [] },
+    status: 'idle',
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push(message),
     steer: (message) => sent.push(message),
   }
@@ -2855,7 +3196,7 @@ test('实际发送前 agent 被换掉且 journal 已接管:裁决权归引擎', 
   assert.equal(result.complete, true, '已裁决收口')
 })
 
-test('冷扫插队保留真人排队和旧唤醒,下一轮不重发', async () => {
+test('冷扫原样保留真人排队和旧唤醒,重复扫描也不投递', async () => {
   const wake = { ...queuedMessage(6, '[keepWork] 唤醒'), source: { kind: 'keep-working:wake' } }
   const queue = [queuedMessage(5, 'A'), wake, queuedMessage(7, 'B')]
   const h = createHarness({ records: [record('s1', [...openTail, inboxSpliced(5, 'next-turn', queue)])] })
@@ -2866,14 +3207,13 @@ test('冷扫插队保留真人排队和旧唤醒,下一轮不重发', async () =
     ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
     now: () => NOW, scanDirectory: () => undefined, seen: new Set(),
   }
-  assert.equal((await scanStoredSessions(args)).resumed, 1)
   assert.equal((await scanStoredSessions(args)).resumed, 0)
-  assert.deepEqual(h.sent.map(({ id, via }) => [id, via]), [['s1', 'steer']])
-  assert.equal(textOf(h.sent[0]), '[keepWork] 继续')
+  assert.equal((await scanStoredSessions(args)).resumed, 0)
+  assert.deepEqual(h.sent, [])
   assert.deepEqual(agent.inbox.nextTurn, before)
 })
 
-test('仅有旧唤醒:无回合不拉起,未闭合回合仍按非空队列插队', async () => {
+test('仅有旧唤醒:无回合或未闭合回合均不拉起', async () => {
   const wake = { ...queuedMessage(4, '[keepWork] 唤醒'), source: { kind: 'keep-working:wake' } }
   const h = createHarness({ records: [
     record('no-turn', [inboxSpliced(1, 'next-turn', [wake])]),
@@ -2885,7 +3225,6 @@ test('仅有旧唤醒:无回合不拉起,未闭合回合仍按非空队列插队
     now: () => NOW, scanDirectory: () => undefined,
   })
   assert.equal(result.scanned, 3)
-  assert.deepEqual(h.resumed, ['unfinished'])
-  assert.deepEqual(h.sent.map(({ id, via }) => [id, via]), [['unfinished', 'steer']])
-  assert.equal(textOf(h.sent[0]), '[keepWork] 继续')
+  assert.deepEqual(h.resumed, [])
+  assert.deepEqual(h.sent, [])
 })

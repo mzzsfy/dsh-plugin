@@ -156,12 +156,19 @@ test('计量不可用时既不触发也不改状态', () => {
   }
 })
 
-globalThis.KWX = 1
+let sessionSeq = 0
 function makeHarness({ config = {}, header = { id: 'session-1' }, tokens = [0] } = {}) {
   const created = []
   const steered = []
-  const session = { id: 'session-1', header }
-  const agent = { session, steer: (message) => { steered.push(message) } }
+  const woken = []
+  const sessionId = `session-${++sessionSeq}`
+  const session = { id: sessionId, header }
+  const agent = {
+    session,
+    steer: (message) => { steered.push(message) },
+    inject: (message) => { woken.push(message) },
+    followup: (message) => { woken.push(message) },
+  }
   const agentCtx = {
     effect: (factory) => factory(),
     on: (name, handler) => {
@@ -184,12 +191,12 @@ function makeHarness({ config = {}, header = { id: 'session-1' }, tokens = [0] }
     closureReminderTokens: THRESHOLD,
     closureReminderFloorTokens: FLOOR,
     closureReminderToolCalls: TOOL_CALLS,
-    closureText: '[keepWork] 必须结案方式三选一',
+    closureText: '[keepWork] 请按要求结案',
     enforceClosure: true,
     paused: false,
     ...config,
   }
-  attachReminder({ ctx, createUserMessage: (payload) => payload, readConfig: () => resolved })
+  attachReminder({ ctx, createUserMessage: (payload) => ({ role: 'user', ...payload }), readConfig: () => resolved })
   const createdEvent = created.find((entry) => entry.name === 'agent/created')
   assert.ok(createdEvent, '必须监听 agent/created')
   createdEvent.handler({ agent })
@@ -202,37 +209,54 @@ function makeHarness({ config = {}, header = { id: 'session-1' }, tokens = [0] }
       onSessionEvent(owner, { type: 'tool/call', seq: index, data: { name: 'bash' } })
     }
   }
-  const tick = async (totalTokens) => {
+  const tick = async (totalTokens, { messages = [], step = 2, decided } = {}) => {
     tokens[0] = totalTokens
-    return preStep({ agent, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+    return preStep({ agent, turn: 1, step, messages }, async () => decided ?? { kind: 'enter', messages: [] })
   }
-  return { agent, steered, tick, tokens, callTools, session }
+  return { agent, steered, woken, tick, tokens, callTools, session, preStep }
 }
 
-test('接线:计量与工具次数都满足才投递,走 steer 赶上下一步', async () => {
+test('接线:本步已有停轮通知，不另叠加增量提醒', async () => {
+  const h = makeHarness()
+  await h.tick(70_000)
+  h.callTools(20)
+  const messages = [{ id: 'stop', source: { kind: 'keep-working:reminder', form: 'notice' } }]
+  const decision = { kind: 'enter', messages }
+  assert.equal(await h.tick(150_000, { messages, decided: decision }), decision)
+})
+
+test('接线:计量与工具次数都满足才投递,以 notice 合并进实际步骤', async () => {
   const h = makeHarness()
   assert.deepEqual(await h.tick(0), { kind: 'enter', messages: [] })
   assert.equal(h.steered.length, 0, '水位前只跟进计量')
-  await h.tick(40_000)
-  assert.equal(h.steered.length, 0, '未达水位不投递')
-  await h.tick(70_000)
-  assert.equal(h.steered.length, 0, '越过水位只落基准,同一步不补发')
+  assert.deepEqual((await h.tick(40_000)).messages, [], '未达水位不投递')
+  assert.deepEqual((await h.tick(70_000)).messages, [], '越过水位只落基准,同一步不补发')
   h.callTools(10)
-  await h.tick(150_000)
-  assert.equal(h.steered.length, 0, '计量已过阈值但工具次数还不够 20')
-  await h.tick(150_001)
-  assert.equal(h.steered.length, 0, '工具调用发生在观测点之间,本轮观测先于它')
+  assert.deepEqual((await h.tick(150_000)).messages, [], '计量已过阈值但工具次数还不够')
+  assert.deepEqual((await h.tick(150_001)).messages, [], '没有新调用不追加')
   h.callTools(10)
-  await h.tick(150_002)
-  assert.equal(h.steered.length, 1, '工具次数凑够后的第一次观测就投递,不再多等一个阈值')
-  assert.equal(h.steered[0].source.kind, 'keep-working:reminder')
-  assert.deepEqual(h.steered[0].content, [{ type: 'text', text: '[keepWork] 必须结案方式三选一' }])
+  const other = { role: 'user', id: 'present', content: [{ type: 'text', text: '继续' }], source: { kind: 'system-prompt' } }
+  const first = await h.tick(150_002, { messages: [other], step: 2, decided: { kind: 'enter', messages: [other] } })
+  assert.equal(first.kind, 'enter')
+  const notice = first.messages.at(-1)
+  assert.equal(notice.source.kind, 'keep-working:reminder')
+  assert.equal(notice.source.form, 'notice')
+  assert.equal(typeof notice.source.summary, 'string')
+  assert.ok(notice.source.summary.length > 0 && notice.source.summary.length <= 120)
+  assert.equal(notice.role, 'user')
+  assert.deepEqual(notice.content, [{ type: 'text', text: '[keepWork] 请按要求结案' }])
+  assert.equal(first.messages.length, 2)
+  assert.equal(h.steered.length, 0, '不能走 steer')
+  assert.equal(h.woken.length, 0, '不能走 inject/followup')
+  assert.equal(h.tokens[0], 150_002)
   h.callTools(20)
-  await h.tick(180_010)
-  assert.equal(h.steered.length, 2, '工具次数凑够的下一步就投递')
+  const second = await h.tick(180_010, { messages: [other], step: 2, decided: { kind: 'enter', messages: [other] } })
+  assert.equal(second.messages.length, 2, '下一步同样只合并')
+  assert.equal(h.steered.length, 0)
   h.callTools(1)
-  await h.tick(180_011)
-  assert.equal(h.steered.length, 2, '计量还差一点,不再投递')
+  await h.tick(180_011, { messages: [other], step: 2, decided: { kind: 'enter', messages: [other] } })
+  assert.equal(h.steered.length, 0)
+  assert.equal(h.woken.length, 0)
 })
 
 test('接线:别的会话的工具调用不计入本会话', async () => {
@@ -240,11 +264,35 @@ test('接线:别的会话的工具调用不计入本会话', async () => {
   await h.tick(0)
   await h.tick(FLOOR)
   h.callTools(25, { id: 'other-session' })
-  await h.tick(FLOOR + THRESHOLD)
-  assert.equal(h.steered.length, 0, '别的会话的调用不计入')
+  assert.deepEqual((await h.tick(FLOOR + THRESHOLD)).messages, [], '别的会话的调用不计入')
   h.callTools(TOOL_CALLS)
-  await h.tick(FLOOR + THRESHOLD + 1)
-  assert.equal(h.steered.length, 1)
+  const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '继续' }], source: { kind: 'system-prompt' } }
+  const got = await h.tick(FLOOR + THRESHOLD + 1, { messages: [keep], step: 2, decided: { kind: 'enter', messages: [keep] } })
+  assert.equal(got.messages.at(-1).source.kind, 'keep-working:reminder')
+})
+
+test('接线:刚触发后没有新工具调用,即使计量再涨也不再触发', async () => {
+  const h = makeHarness({ config: { closureReminderFloorTokens: 0 } })
+  await h.tick(0)
+  h.callTools(TOOL_CALLS)
+  const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '继续' }], source: { kind: 'system-prompt' } }
+  const first = await h.tick(THRESHOLD, { messages: [keep], decided: { kind: 'enter', messages: [keep] } })
+  assert.equal(first.messages.at(-1).source.kind, 'keep-working:reminder', '先触发一次')
+  const again = await h.tick(THRESHOLD * 2, { messages: [keep], decided: { kind: 'enter', messages: [keep] } })
+  assert.equal(again.messages.at(-1).source.kind, 'system-prompt', '没有新工具调用,计量再涨也不重复触发')
+})
+
+test('接线:压缩重新计量后只计算新增工具调用，工具续步可直接收到提醒', async () => {
+  const h = makeHarness()
+  await h.tick(FLOOR + 1)
+  h.callTools(TOOL_CALLS)
+  await h.tick(FLOOR)
+  assert.deepEqual((await h.tick(FLOOR + THRESHOLD)).messages, [])
+  h.callTools(TOOL_CALLS)
+  const next = await h.tick(FLOOR + THRESHOLD)
+  assert.deepEqual(next.messages.map((message) => message.source.form), ['notice'])
+  assert.deepEqual(h.woken, [])
+  assert.deepEqual(h.steered, [])
 })
 
 test('接线:被拒绝的步骤不消耗提醒额度', async () => {
@@ -256,46 +304,103 @@ test('接线:被拒绝的步骤不消耗提醒额度', async () => {
   assert.deepEqual(rejected, { kind: 'reject', reason: 'blocked' })
   assert.equal(h.steered.length, 0, '被拒回合不投递')
   // 额度未消耗:下一次获准的步骤在同一计量下仍会投递
-  await preStep({ agent: h.agent }, async () => ({ kind: 'enter', messages: [] }))
-  assert.equal(h.steered.length, 1)
+  const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '上下文' }], source: { kind: 'system-prompt' } }
+  const admitted = await preStep({ agent: h.agent, messages: [keep], step: 2 }, async () => ({ kind: 'enter', messages: [keep] }))
+  assert.equal(admitted.messages.at(-1).source.kind, 'keep-working:reminder')
+})
+
+test('接线:拒绝、取消、空首步与被过滤为空的继续都不制造请求也不耗额度', async () => {
+  const h = makeHarness({ config: { closureReminderFloorTokens: 0, closureReminderToolCalls: 0 } })
+  h.callTools(TOOL_CALLS)
+  await h.tick(0)
+  h.tokens[0] = THRESHOLD
+  const preStep = h.agent.listeners.get('agent/pre-step')
+  const input = { role: 'user', id: 'keep', content: [{ type: 'text', text: '原输入' }], source: { kind: 'user' } }
+  const rejected = await preStep({ agent: h.agent, messages: [] }, async () => ({ kind: 'reject', reason: 'blocked' }))
+  assert.deepEqual(rejected, { kind: 'reject', reason: 'blocked' })
+  for (const [payload, decide] of [
+    [{ agent: h.agent, messages: [], step: 2, signal: { aborted: true } }, async () => ({ kind: 'enter', messages: [] })],
+    [{ agent: h.agent, messages: [], step: 1 }, async () => ({ kind: 'enter', messages: [] })],
+    [{ agent: h.agent, messages: [input], step: 2 }, async () => ({ kind: 'enter', messages: [] })],
+  ]) {
+    const decision = await preStep(payload, decide)
+    assert.equal(decision.messages.length, 0)
+  }
+  const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '上下文' }], source: { kind: 'system-prompt' } }
+  const admitted = await preStep({ agent: h.agent, messages: [keep], step: 1 }, async () => ({ kind: 'enter', messages: [keep] }))
+  assert.equal(admitted.messages.at(-1).source.kind, 'keep-working:reminder', '额度未被拒绝/空步消耗')
+})
+
+test('接线:实际步骤已有真人输入时让行且不耗提醒', async () => {
+  const h = makeHarness({ config: { closureReminderFloorTokens: 0, closureReminderToolCalls: 0 } })
+  h.callTools(TOOL_CALLS)
+  await h.tick(0)
+  h.tokens[0] = THRESHOLD
+  const preStep = h.agent.listeners.get('agent/pre-step')
+  const input = { role: 'user', id: 'human', content: [{ type: 'text', text: '真人输入' }], source: { kind: 'user' } }
+  const decided = { kind: 'enter', messages: [input] }
+  const got = await preStep({ agent: h.agent, messages: [input], step: 1 }, async () => decided)
+  assert.equal(got, decided, '已有真人输入的步骤完全让行')
+  assert.equal(got.messages, decided.messages, '原数组不改')
+  assert.equal(got.messages.length, 1)
+  assert.equal(h.steered.length, 0)
+  assert.equal(h.woken.length, 0)
+  const keep = { role: 'user', id: 'keep', content: [], source: { kind: 'system-prompt' } }
+  const next = await preStep({ agent: h.agent, messages: [keep], step: 2 }, async () => ({ kind: 'enter', messages: [keep] }))
+  assert.equal(next.messages.at(-1).source.kind, 'keep-working:reminder', '让行不消耗额度')
+})
+
+test('接线:合并后的决定保留其他字段且不修改原数组', async () => {
+  const h = makeHarness({ config: { closureReminderFloorTokens: 0, closureReminderToolCalls: 0 } })
+  h.callTools(TOOL_CALLS)
+  await h.tick(0)
+  h.tokens[0] = THRESHOLD
+  const preStep = h.agent.listeners.get('agent/pre-step')
+  const base = { role: 'user', id: 'ctx', content: [{ type: 'text', text: '上下文' }], source: { kind: 'system-prompt' } }
+  const decided = { kind: 'enter', messages: [base], startsRequestSeries: true, extra: 'x' }
+  const got = await preStep({ agent: h.agent, messages: [base], step: 2 }, async () => decided)
+  assert.notEqual(got, decided)
+  assert.equal(got.kind, 'enter')
+  assert.equal(got.startsRequestSeries, true)
+  assert.equal(got.extra, 'x')
+  assert.equal(decided.messages.length, 1, '原数组不变')
+  assert.equal(got.messages.length, 2)
+  assert.equal(got.messages.at(-1).source.form, 'notice')
+  assert.equal(got.messages.at(-1).source.kind, 'keep-working:reminder')
 })
 
 test('接线:阈值、开关与子会话三类拦截', async () => {
   const sub = makeHarness({ header: { id: 's', origin: 'subagent' } })
+  const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '上下文' }], source: { kind: 'system-prompt' } }
+  const tickKeep = (h) => h.tick(999_999, { messages: [keep], decided: { kind: 'enter', messages: [keep] } })
   await sub.tick(0)
   sub.callTools(TOOL_CALLS)
-  await sub.tick(999_999)
-  assert.equal(sub.steered.length, 0, '子会话不注入')
+  assert.equal((await tickKeep(sub)).messages.length, 1, '子会话不注入')
 
   const derived = makeHarness({ header: { id: 's', parentSession: 'root', delegationDepth: 1 } })
   await derived.tick(0)
   derived.callTools(TOOL_CALLS)
-  await derived.tick(999_999)
-  assert.equal(derived.steered.length, 0, '旧记录按 parentSession + delegationDepth 判子会话')
+  assert.equal((await tickKeep(derived)).messages.length, 1, '旧记录按 parentSession + delegationDepth 判子会话')
 
   const off = makeHarness({ config: { enforceClosure: false } })
   await off.tick(0)
   off.callTools(TOOL_CALLS)
-  await off.tick(999_999)
-  assert.equal(off.steered.length, 0, '关闭结案强制不注入')
+  assert.equal((await tickKeep(off)).messages.length, 1, '关闭结案强制不注入')
 
   const paused = makeHarness({ config: { paused: true } })
   await paused.tick(0)
   paused.callTools(TOOL_CALLS)
-  await paused.tick(999_999)
-  assert.equal(paused.steered.length, 0, '全局暂停不注入')
+  assert.equal((await tickKeep(paused)).messages.length, 1, '全局暂停不注入')
 
   const zero = makeHarness({ config: { closureReminderTokens: 0 } })
   await zero.tick(0)
   zero.callTools(TOOL_CALLS)
-  await zero.tick(999_999)
-  assert.equal(zero.steered.length, 0, '阈值为 0 关闭')
+  assert.equal((await tickKeep(zero)).messages.length, 1, '阈值为 0 关闭')
 
   const quiet = makeHarness({ config: { closureReminder: false } })
   await quiet.tick(0)
   quiet.callTools(TOOL_CALLS)
-  await quiet.tick(999_999)
-  assert.equal(quiet.steered.length, 0, '运行中注入默认关闭')
+  assert.equal((await tickKeep(quiet)).messages.length, 1, '运行中注入默认关闭')
 })
 
 // 面板写入落到 cordis 配置行的 volatile 覆盖层,运行中的 agent 仍挂着上一次 apply
@@ -334,17 +439,20 @@ test('接线:开关在装配之后再关闭,同一批 agent 立即停止注入',
   })
   created.find((entry) => entry.name === 'agent/created').handler({ agent })
   const preStep = agent.listeners.get('agent/pre-step')
+  const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '上下文' }], source: { kind: 'system-prompt' } }
   const step = async (grow = 0) => {
     totalTokens += grow
-    return preStep({ agent }, async () => ({ kind: 'enter', messages: [] }))
+    return preStep({ agent, messages: [keep], step: 2 }, async () => ({ kind: 'enter', messages: [keep] }))
   }
   // 先落基准(首次只记水位不叫),再走一步就会越过水位叫出来
   await step()
   await step(THRESHOLD + 1)
-  assert.ok(steered.length >= 1, '开关开着时必须注入, 否则本用例证明不了"关掉之后不注入"')
-  const afterOpen = steered.length
+  const openResult = await step(THRESHOLD + 1)
+  assert.equal(openResult.messages.at(-1).source.kind, 'keep-working:reminder', '开关开着时必须注入, 否则本用例证明不了"关掉之后不注入"')
+  assert.deepEqual(steered, [])
   // 关掉之后同一 agent 再走几步:开关若读的是装配时刻的闭包, 这里会继续注入
   overrides = { ...overrides, closureReminder: false }
-  for (let index = 0; index < 3; index++) await step(THRESHOLD + 1)
-  assert.equal(steered.length, afterOpen, '关掉之后同一 agent 不再注入')
+  for (let index = 0; index < 3; index++) {
+    assert.equal((await step(THRESHOLD + 1)).messages.length, 1, '关掉之后同一 agent 不再注入')
+  }
 })

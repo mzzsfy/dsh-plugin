@@ -63,6 +63,14 @@ test('interval:每 N 分钟生成 */N 表达式', () => {
   assert.equal(buildSchedule(state), '*/30 * * * *')
 })
 
+test('interval:带星期限制时保留自定义表达式，避免编辑其他计划时丢失限制', () => {
+  for (const expression of ['*/15 * * * 1-5T+8', '*/30 * * * 0']) {
+    const state = parseSchedule(expression)
+    assert.equal(state.freq, 'custom')
+    assert.equal(buildSchedule(state), expression)
+  }
+})
+
 test('interval:反解 */N 分钟形态', () => {
   const state = parseSchedule('*/15 * * * *')
   assert.equal(state.freq, 'interval')

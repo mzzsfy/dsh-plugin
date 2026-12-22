@@ -61,6 +61,7 @@ test('active 目标错误后扫描接管重判只提交一次恢复且开启 tur
   const createUserMessage = (options) => ({ id: `recovery-${attempts}`, ...options })
   const agent = {
     id, session: { id, header, get seq() { return events.length } }, status: 'idle',
+    inbox: { nextTurn: [], nextStep: [] },
     followup(message) {
       if (++attempts === 1) throw new Error('transient followup failure')
       assert.equal(agent.status, 'idle')
@@ -121,6 +122,7 @@ function recoveryHost(phase, maxGoalFailures, history = [], journal) {
   const session = { id, header, get seq() { return history.length } }
   const agent = {
     id, session, status: 'idle',
+    inbox: { nextTurn: [], nextStep: [] },
     followup: (message) => sent.push(['followup', message.source.kind]),
     steer: (message) => sent.push(['steer', message.source.kind, message.content[0].text]),
   }
@@ -166,7 +168,7 @@ for (const [phase, limit, queued] of [
   ['active', 1, false], ['active', 3, true], ['paused', 1, true], ['paused', 3, false],
 ]) {
   for (const takeover of [false, true]) {
-    test(`${takeover ? 'pendingTakeovers' : '冷扫'} 不绕过同代零产出上限：${phase}，上限 ${limit}，${queued ? '原 ID 退回' : '无队列'}`, async (t) => {
+    test(`${takeover ? 'pendingTakeovers' : '冷扫'} 不绕过队列与零产出闸门：${phase}，上限 ${limit}，${queued ? '原 ID 退回' : '无队列'}`, async (t) => {
       const h = recoveryHost(phase, limit)
       t.after(() => h.engine.dispose())
       const input = { id: 'A', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续处理' }] }
@@ -183,25 +185,25 @@ for (const [phase, limit, queued] of [
         await h.flush()
       }
       const check = (count) => {
-        const delivery = queued ? ['steer', 'keep-working:resume', '[keepWork] 继续'] : ['followup', 'keep-working:resume']
+        const delivery = ['followup', 'keep-working:resume']
         assert.deepEqual(h.sent, Array(count).fill(delivery))
         assert.deepEqual(h.writes, phase === 'paused' ? Array(count).fill(['resume', { id: 'g1', revision: 1 }]) : [])
       }
       if (queued) await splice(0, input)
       for (let turn = 1; turn <= limit; turn++) await fail(turn)
-      check(limit - 1)
+      check(queued ? 0 : limit - 1)
       await h.scan(takeover, 0)
       h.advance()
       await fail(limit + 1)
       await h.scan(takeover, 0)
-      check(limit - 1)
+      check(queued ? 0 : limit - 1)
       if (queued) {
         await splice(0, { ...input, id: 'B' })
-        await h.scan(takeover, 1)
+        await h.scan(takeover, 0)
       } else {
         await fail(limit + 2, true)
       }
-      check(limit)
+      check(queued ? 0 : limit)
     })
   }
 }
@@ -236,14 +238,20 @@ for (const state of ['V 仍排队', 'V 已撤回', 'V 已消费', 'O 已撤回�
       assert.deepEqual(h.sent, [])
       assert.deepEqual(h.writes, [])
 
-      // 对照：同一边界出现新真人，或观察到后续回合，均应允许新的投递。
-      if (takeover) await h.emit('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message('B', 'user')] })
-      else {
-        append('turn/start', { turn: 2 })
-        append('turn/end', { turn: 2, reason: failure })
-      }
+      // 即使新真人加入也不代发；宿主逐条领取后才允许恢复新回合。
+      await h.emit('agent/inbox/spliced', { target: 'next-turn', start: 1, inserted: [message('B', 'user')] })
+      await h.scan(takeover, 0)
+      assert.deepEqual(h.sent, [])
+      append('turn/start', { turn: 2 })
+      if (state === 'V 仍排队') splice('next-step', 1)
+      splice('next-turn', 1)
+      append('turn/end', { turn: 2, reason: failure })
+      await h.scan(takeover, 0)
+      append('turn/start', { turn: 3 })
+      splice('next-turn', 1)
+      append('turn/end', { turn: 3, reason: failure })
       await h.scan(takeover, 1)
-      assert.deepEqual(h.sent, [['steer', 'keep-working:resume', '[keepWork] 继续']])
+      assert.deepEqual(h.sent, [['followup', 'keep-working:resume']])
       assert.deepEqual(h.writes, [['resume', { id: 'g1', revision: 1 }]])
     })
   }

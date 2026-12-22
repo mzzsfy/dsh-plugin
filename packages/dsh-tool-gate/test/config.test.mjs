@@ -16,10 +16,12 @@ test('平台出厂白名单:跨平台只差终端工具,官方核心含 skill,�
   assert.deepEqual(win, [
     'read', 'edit', 'write', 'shell', 'pwsh', 'glob', 'grep', 'skill',
     'todo_write', 'ask_user_question', 'subagent', 'job_kill', 'read_image',
+    'apply_patch', 'timeline_tasks', 'timeline_pull',
   ])
   assert.deepEqual(linux, [
     'read', 'edit', 'write', 'bash', 'glob', 'grep', 'skill', 'todo_write',
     'ask_user_question', 'subagent', 'job_kill', 'read_image',
+    'apply_patch', 'timeline_tasks', 'timeline_pull',
   ])
   assert.deepEqual(darwin, linux)
   // 终端槽位:Windows = shell-select 的 shell + 官方 pwsh;POSIX 只有官方 bash

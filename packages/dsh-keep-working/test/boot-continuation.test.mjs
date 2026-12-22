@@ -67,7 +67,7 @@ async function boot(t, sessions, { config, discover, observe, archives = () => [
     agents: {
       get: (id) => agents.get(id),
       async resume({ resumeSessionId: id }) {
-        agents.set(id, { session: { id, seq: 2 }, followup: () => h.sent.push(id) })
+        agents.set(id, { session: { id, seq: 2 }, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: () => h.sent.push(id) })
       },
       list: () => [...agents.keys()],
     },

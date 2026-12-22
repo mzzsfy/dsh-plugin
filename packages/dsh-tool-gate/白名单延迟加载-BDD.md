@@ -134,7 +134,8 @@ message 记录 tool-addition/tool-removal,dsh-llm 投影层处理会话一致性
 - `collapse`(volatile 布尔,默认 true):降级折叠总开关;false = 装饰器
   全量透传,行为回到「只打标」的旧世界(打标本身维持)。
 - 出厂白名单 = 官方核心工具集(read/edit/write/glob/grep/skill/todo_write/
-  ask_user_question/subagent/job_kill/read_image)
+  ask_user_question/subagent/job_kill/read_image/apply_patch/timeline_tasks/
+  timeline_pull)
   + 平台终端槽位:Windows = shell-select `shell` + 官方 `pwsh` 兜底,POSIX =
   官方 `bash`(shell-select 在 POSIX 全部行停用)。除 Windows `shell` 外,
   插件注入的工具不默认启用,出厂即延迟加载,用户按需勾选。

@@ -137,11 +137,11 @@ export function summarizeCron(schedule, hostOffset = -new Date().getTimezoneOffs
   if (dayFree && /^\*\/\d+$/.test(minute) && hour === '*') return '每 ' + minute.slice(2) + ' 分钟' + note
   if (!/^\d+$/.test(minute) || !/^\d+$/.test(hour)) return base + note
   if (month !== '*' || day !== '*') {
-    if (/^\d+$/.test(day) && month === '*') return '每月 ' + day + ' 日 ' + clock(hour, minute) + note
+    if (/^\d+$/.test(day) && month === '*' && weekday === '*') return '每月 ' + day + ' 日 ' + clock(hour, minute) + note
     return base + note
   }
   if (weekday === '1-5') return '工作日 ' + clock(hour, minute) + note
-  if (/^\d$/.test(weekday)) return '每周' + (WEEKDAY_LABELS[Number(weekday)] || weekday) + ' ' + clock(hour, minute) + note
+  if (/^\d$/.test(weekday)) return '每周' + (WEEKDAY_LABELS[weekday === '7' ? 0 : Number(weekday)] || weekday) + ' ' + clock(hour, minute) + note
   if (day === '*' && weekday === '*') return '每天 ' + clock(hour, minute) + note
   return base + note
 }

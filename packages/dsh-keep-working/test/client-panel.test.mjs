@@ -326,7 +326,7 @@ test('常用开关置顶，另三组默认折叠且原生标题下所有字段�
     ['补发文案', ['出错后', '中断后', 'dsh 重启后', '空回合', '输出截断', '未结案提醒']],
   ])
   assert.ok(walk(groups[1]).texts.includes('分钟'))
-  assert.ok(walk(groups[2]).texts.some((text) => text.includes('[keepWork] 继续')))
+  assert.ok(walk(groups[2]).texts.includes('有消息排队时不补发。两条队列都为空时，才按原因使用以下文案。'))
 })
 
 test('布尔项为开关形态', () => {

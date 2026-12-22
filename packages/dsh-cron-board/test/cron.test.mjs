@@ -90,6 +90,17 @@ test('cron:摘要无后缀尾注显示宿主偏移,显式传参可测', () => {
   assert.equal(summarizeCron('0 9 * * *', 5.5), '每天 09:00(宿主 UTC+5:30)')
 })
 
+test('月日与星期同时受限时保留完整表达式', () => {
+  assert.equal(summarizeCron('0 9 1 * 1T+8'), '0 9 1 * 1(UTC+8)')
+  assert.equal(summarizeCron('0 9 1 * *T+8'), '每月 1 日 09:00(UTC+8)')
+})
+
+test('星期 7 与 0 均摘要为周日', () => {
+  for (const day of [0, 7]) {
+    assert.equal(summarizeCron('0 9 * * ' + day + 'T+8'), '每周日 09:00(UTC+8)')
+  }
+})
+
 test('cron:摘要 custom 与非 5 段兜底同样携带时区尾注', () => {
   // Given 指定日月(非构建器形态)带后缀
   assert.equal(summarizeCron('0 0 1 1 *T+8'), '0 0 1 1 *(UTC+8)')
