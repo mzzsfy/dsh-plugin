@@ -109,6 +109,14 @@ async function main() {
       consoleDetails.push({ text: `pageerror: ${error.message}`, url: '' })
     })
 
+    // 真实鼠标点击通道:页面求值经 __l3RealClick(selector) 交回 Node 侧用 page.click
+    // 触发完整 pointer 事件链。DOM click 在宿主菜单这类 pointerdown 先关菜单的面
+    // 上会与卸载竞态(观测面打不开设置面板),仅靠 el.click() 不可靠。
+    await page.exposeFunction('__l3RealClick', async (selector) => {
+      await page.click(selector, { timeout: 10 * 1000 })
+      return true
+    })
+
     // 首 navigate:token URL 铸 cookie;等待工作台渲染基线
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45 * 1000 })
     try {

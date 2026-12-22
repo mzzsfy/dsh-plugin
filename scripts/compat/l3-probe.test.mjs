@@ -12,7 +12,7 @@ import {
   matchField,
   readPath,
 } from './l3-assert.mjs'
-import { EXTERNAL_SUPPLY_HIDDEN_BROKEN, buildSteps, classifyNavCells, isExternalSupplyCell, isGearSvg, matchesWhitelistHint } from './l3-checks.mjs'
+import { EXTERNAL_SUPPLY_HIDDEN_BROKEN, buildSteps, classifyNavCells, isExternalSupplyCell, isGearSvg, matchesWhitelistHint, resolveHostLogSteps } from './l3-checks.mjs'
 import { countNonHostConsole, judgePackage } from './l3-run.mjs'
 
 test('readPath 读嵌套字段、数组下标,缺失返回 undefined', () => {
@@ -469,4 +469,44 @@ test('buildSteps:activation 页内采集请求宿主清单 RPC 且携带鉴权�
   const step = steps.find((entry) => entry.name === 'activation')
   assert.equal(String(step.eval).includes('pluginInventory/list'), true)
   assert.equal(String(step.eval).includes('client-request'), true)
+})
+
+// 入口导航走真实鼠标点击:0.3 宿主账号菜单的设置项在 DOM click 下与菜单关闭竞态
+// (pointerdown 关菜单,click 落到已卸载节点),观测面间歇性打不开设置面板。
+// Given 设置了 open 配置 When buildSteps 生成 open-entry 步 Then 页面求值优先调用
+// probe 注入的真实点击入口,且缺失时回退到 DOM click 保持可测。
+test('buildSteps:open-entry 步优先用真实鼠标点击入口,缺省回退 DOM click', () => {
+  const steps = buildSteps('dsh-maintain', { workDir: '.compat/0.3.0-rc.2' })
+  const step = steps.find((entry) => entry.name === 'open-entry')
+  assert.notEqual(step, undefined)
+  const text = String(step.eval)
+  assert.equal(text.includes('__l3RealClick'), true)
+  assert.equal(text.includes('.click()'), true)
+})
+
+// 日志步骤读的 boot.log 属于本工位而非历史缺省版本目录:检查定义里的旧路径在
+// 别的版本下不存在,观测面会 ENOENT 假失败。
+test('resolveHostLogSteps:boot.log 步骤按本工位 workDir 解析,其它步骤原样', () => {
+  const steps = resolveHostLogSteps([
+    { name: 'c1-boot', log: { file: '.compat/0.2.2-rc.5/boot.log', tail: 400 } },
+    { name: 'x-wait', wait: 600 },
+  ], '.compat/0.3.0-rc.4')
+  assert.equal(steps[0].log.file, '.compat/0.3.0-rc.4/boot.log')
+  assert.equal(steps[0].log.tail, 400)
+  assert.equal(steps[1].wait, 600)
+  const built = buildSteps('dsh-auto-trust-all', { workDir: '.compat/0.3.0-rc.4' })
+  const boot = built.find((step) => step.name === 'c1-boot')
+  assert.equal(boot.log.file, '.compat/0.3.0-rc.4/boot.log')
+})
+
+// 0.3 宿主:第三方 bundle 的配置卡不在设置分区,在插件页 bundle 详情折叠卡内。
+// Given context-manager 的 open 配置 When buildSteps 生成 open-entry 步 Then 页面求值
+// 走 pluginBundle 流程(进插件页→点 bundle 详情→展开折叠头),不再找不存在的设置分区。
+test('buildSteps:context-manager open-entry 走插件页 bundle 详情流程', () => {
+  const steps = buildSteps('dsh-context-manager', { workDir: '.compat/0.3.0-rc.4' })
+  const step = steps.find((entry) => entry.name === 'open-entry')
+  const text = String(step.eval)
+  assert.equal(text.includes('pluginBundle'), true)
+  assert.equal(text.includes('@mzzsfy/dsh-context-manager'), true)
+  assert.equal(text.includes('内置插件'), false)
 })
