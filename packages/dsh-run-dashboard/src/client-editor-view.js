@@ -260,13 +260,13 @@ function formatMappingBytes(bytes) {
 }
 
 function createProjectMappingPanel(h, hooks) {
-  return function ProjectMappingPanel({ target, onChange, onRefreshCatalog }) {
+  return function ProjectMappingPanel({ target, cwd = '', onChange, onRefreshCatalog }) {
     const useState = hooks.useState
     const { targetId, type, projectMapping } = target
     const paths = projectMapping?.paths ?? []
     const enabled = paths.length > 0
     const place = type === 'ssh' ? '主机' : '容器'
-    const baseText = `默认使用${place}内已有文件${target?.cwd ? `：${target.cwd}` : ''}。本地修改不会自动上传。`
+    const baseText = `默认使用${place}内已有文件${cwd ? `：${cwd}` : ''}。本地修改不会自动上传。`
     const [open, setOpen] = useState(false)
     const [editing, setEditing] = useState(false)
     const [draft, setDraft] = useState('')
@@ -281,7 +281,7 @@ function createProjectMappingPanel(h, hooks) {
       setBusy(action)
       setError(null)
       try {
-        const result = await onChange({ targetId, action, ...fields })
+        const result = await onChange({ targetId, cwd, action, ...fields })
         if (!result || result.ok !== true) {
           setError(result?.detail?.trim() || '操作没有成功，请重试。')
           return
@@ -697,7 +697,7 @@ export function createEditorView(h, hooks = {}) {
               ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null)))
           if (catalogError) children.push(h('span', { key: 'catalog-error', className: 'rd-editor__field-error', role: 'alert' }, '未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。'))
           if (target?.type === 'ssh' || target?.type === 'docker-remote') {
-            children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, onChange: onProjectMapping, onRefreshCatalog }))
+            children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? '', onChange: onProjectMapping, onRefreshCatalog }))
           }
           if (draft?.sdkId && !sdkKnown) {
             children.push(h('span', { key: 'sdk-instance-error', className: 'rd-editor__field-error' },

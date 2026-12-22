@@ -279,10 +279,10 @@ test('渲染：一个下拉选 SDK 实例；实例标签带名称与环境/binDi
   }
 })
 
-test('渲染：就地管理返回只更新候选；不丢草稿、不改绑定，同机项目目录可区分', async t => {
+test('渲染：就地管理返回只更新候选；不丢草稿、不改绑定，远程主机按启动目录展示项目目录', async t => {
   const state = makeState()
   const before = structuredClone(state.drafts.get('cfg-a'))
-  const added = { targetId: 'ssh-shop', type: 'ssh', name: '开发机', sshHost: 'build', cwd: '/srv/shop' }
+  const added = { targetId: 'ssh-shop', type: 'ssh', name: '开发机', sshHost: 'build' }
   let loads = 0
   const view = await mount({
     Manager: ({ initialType }) => view.React.createElement('span', { 'data-role': 'manager-type' }, initialType),
@@ -301,11 +301,11 @@ test('渲染：就地管理返回只更新候选；不丢草稿、不改绑定�
   assert.deepEqual(state.drafts.get('cfg-a'), before)
   assert.deepEqual(view.calls, [])
   const option = [...view.field('sdkId').options].find(item => item.value === '__system:ssh-shop')
-  assert.match(option.textContent, /\/srv\/shop/)
+  assert.match(option.textContent, /开发机/)
   await view.drive(view.field('sdkId'), option.value)
   await view.render(state)
   assert.equal(view.field('entry').value, 'main.js')
-  assert.match(view.container.querySelector('[data-role="remote-source"]').textContent, /主机.*\/srv\/shop.*不会自动上传/)
+  assert.match(view.container.querySelector('[data-role="remote-source"]').textContent, /主机.*\/work\/a.*不会自动上传/)
 })
 
 test('渲染：环境页加载中不可返回，加载完成后焦点在对话框内', async t => {

@@ -744,9 +744,9 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res) => {
         const resolved = await workspaceOf(req)
         if (!resolved.ok) return sendJson(res, 200, { ok: false, code: 'workspace/unavailable', detail: '请先打开工作区。' })
-        const { action, targetId, paths, revision } = await readBody(req) ?? {}
+        const { action, targetId, paths, revision, cwd } = await readBody(req) ?? {}
         const service = await getService()
-        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision }))
+        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision, cwd }))
       },
     },
     {

@@ -282,10 +282,9 @@ test('UI-04:唯一 SDK 页签内的命令模板直接成为安装版本的类型
     },
   })
   await view.mount()
-  assert.equal(view.calls.some((call) => call.path === '/sdk-profiles'), false, '未进入 SDK 类型页不请求')
-  const tabs = [...view.host.querySelectorAll('[role="tab"]')].filter(node => /SDK|运行库/.test(node.textContent))
-  assert.deepEqual(tabs.map(tab => tab.textContent), ['SDK'])
-  await view.click(tabs[0])
+  // SDK 分区是设置页第一个分区且默认停在这里:挂载即请求类型定义,且只请求一次
+  const tabs = [...view.host.querySelectorAll('[role="tab"]')]
+  assert.equal(/SDK/.test(tabs[0].textContent), true, '第一个页签是 SDK')
   assert.equal(view.calls.filter((call) => call.path === '/sdk-profiles' && call.method === 'GET').length, 1)
   assert.equal(view.field('sdk-type').querySelector('option[value="go"]').textContent, 'Go')
   assert.ok(view.field('sdk-templates').querySelector('summary'))

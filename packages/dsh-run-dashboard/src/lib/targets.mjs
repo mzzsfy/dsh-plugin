@@ -202,7 +202,9 @@ export function mergeEnv({ base, sdk, overrides, platform }) {
  * `instance` 是这次启动的承载实例标识,每次启动唯一生成(见 targets 里的 newCarrierInstance)。
  * 共享标识不等于共享容器；跨步骤文件由挂载目录保留。
  */
-export function buildInvocation({ target, sdk, composed, cwd, envOverrides, platform, hostEnv, instance, runId, targetCwd, projectId }) {
+// cwd 是这次启动的运行路径:宿主/承载内的工作目录,由启动时指定(配置的 options.cwd 或启动参数),
+// 不属于目标定义。targetCwd 是远端/容器目标在目标环境内的已解析工作目录(见 remote-project.mjs)。
+export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, envOverrides, platform, hostEnv, instance, runId, targetCwd, mountRoot, projectId }) {
   if (target.type === 'local') {
     const env = mergeEnv({ base: hostEnv, sdk, overrides: envOverrides, platform })
     if (platform === 'windows') {
@@ -220,31 +222,33 @@ export function buildInvocation({ target, sdk, composed, cwd, envOverrides, plat
   const carrierEnv = mergeEnv({ base: hostEnvForCarrier, sdk: null, overrides: { ...sdk?.env, ...envOverrides }, platform })
   const carrier = typeof instance === 'string' && instance !== '' ? instance : runId
   if (target.type === 'ssh') {
-    const command = sshHostRun({ instance: carrier, cwd: targetCwd ?? target.cwd, composed, env: { ...sdk?.env, ...envOverrides }, binDir: sdk?.binDir })
+    const command = sshHostRun({ instance: carrier, cwd: targetCwd, composed, env: { ...sdk?.env, ...envOverrides }, binDir: sdk?.binDir })
     return remoteInvocation(target, command, hostEnvForCarrier)
   }
   if (target.type === 'wsl-bare') {
-    const argv = ['wsl.exe', '-d', target.distro, '--cd', target.cwd]
+    const argv = ['wsl.exe', '-d', target.distro, '--cd', targetCwd]
     if (typeof target.user === 'string' && target.user !== '') argv.push('-u', target.user)
     argv.push('sh', '-lc', inner)
     return { kind: 'carrier', argv, env: hostEnvForCarrier, cwd: hostCwd }
   }
-  const carried = [...containerEnvArgs({ ...sdk?.env, ...envOverrides }, target.type === 'docker-remote'), ...dockerVolumeArgs(target, cwd), ...logMountArgs(target), ...dockerExtraArgs(target)]
+  const mountAt = mountRoot ?? targetCwd
+  const carried = [...containerEnvArgs({ ...sdk?.env, ...envOverrides }, target.type === 'docker-remote'), ...dockerVolumeArgs(target, hostWorkspace ?? cwd, mountAt), ...logMountArgs(target), ...dockerExtraArgs(target)]
   if (target.type === 'wslc') {
-    const argv = ['wslc', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', target.cwd, target.image, 'sh', '-lc', inner]
+    const argv = ['wslc', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
     return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
   }
   if (target.type === 'docker-local') {
-    const argv = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', target.cwd, target.image, 'sh', '-lc', inner]
+    const argv = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
     return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
   }
   // docker-remote:命令经 SSH 送到持有机,由那边的 docker 执行
   if (target.type !== 'docker-remote') throw new Error('未知的运行环境')
   if (projectId !== undefined) {
     if (!/^[0-9a-f]{32}$/.test(projectId)) throw new Error('无效的项目交付标识')
-    carried.push('--mount', `type=bind,src=/tmp/dsh-rd-project-${projectId}/files,dst=${target.cwd}`)
+    // 交付副本挂到项目根,命令的工作目录落在根下的实际运行路径
+    carried.push('--mount', `type=bind,src=/tmp/dsh-rd-project-${projectId}/files,dst=${mountAt}`)
   }
-  const remote = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd ?? target.cwd, target.image, 'sh', '-lc', inner]
+  const remote = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
   return remoteInvocation(target, remote.map(posixQuote).join(' '), hostEnvForCarrier)
 }
 
@@ -278,10 +282,11 @@ function logMountArgs(target) {
   return ['-v', `${CONTAINER_LOG_HOST_DIR}:${CONTAINER_LOG_ROOT}`]
 }
 
-function dockerVolumeArgs(target, cwd) {
+// 工作区挂进容器:宿主机路径挂到目标环境内的运行路径(启动时指定的 cwd)
+function dockerVolumeArgs(target, cwd, targetCwd) {
   const out = []
   // 工作区挂进容器:本机路径对 docker.exe 可见
-  if (target.type !== 'docker-remote' && typeof cwd === 'string' && cwd !== '') out.push('-v', `${cwd}:${target.cwd}`)
+  if (target.type !== 'docker-remote' && typeof cwd === 'string' && cwd !== '') out.push('-v', `${cwd}:${targetCwd}`)
   for (const volume of target.volumes ?? []) out.push('-v', volume)
   return out
 }

@@ -78,17 +78,18 @@ test('目标 ID:五种类型都有固定的哈希键清单', () => {
     assert.ok(Array.isArray(TARGET_HASH_KEYS[type]), `${type} 必须有哈希键清单`)
   }
   assert.deepEqual(TARGET_HASH_KEYS.local, ['sdkId'])
-  assert.deepEqual(TARGET_HASH_KEYS['docker-remote'], ['sshHost', 'image', 'cwd', 'volumes', 'ports'])
+  assert.deepEqual(TARGET_HASH_KEYS['docker-remote'], ['sshHost', 'image', 'volumes', 'ports'])
+  for (const keys of Object.values(TARGET_HASH_KEYS)) assert.equal(keys.includes('cwd'), false, '运行路径不属于目标')
 })
 
 test('目标 ID:路径分隔符统一成正斜杠,大小写保留', () => {
-  const a = targetIdOf('wslc', { image: 'node:24', cwd: '/work/App' })
-  const b = targetIdOf('wslc', { image: 'node:24', cwd: '  \\work\\App  ' })
-  assert.equal(a, b, '分隔符与首尾空白不该影响 ID')
-  const c = targetIdOf('wslc', { image: 'node:24', cwd: '/work/app' })
+  const a = targetIdOf('docker-local', { image: 'node:24', volumes: ['C:\\src:/work:rw'] })
+  const b = targetIdOf('docker-local', { image: 'node:24', volumes: ['C:/src:/work:rw'] })
+  assert.equal(a, b, '路径分隔符不该影响 ID')
+  const c = targetIdOf('docker-local', { image: 'node:24', volumes: ['c:/src:/work:rw'] })
   assert.notEqual(a, c, '大小写必须区分')
-  const d = targetIdOf('wslc', { image: 'Node:24', cwd: '/work/App' })
-  assert.notEqual(a, d, '镜像名大小写必须区分')
+  const d = targetIdOf('wslc', { image: 'Node:24' })
+  assert.notEqual(targetIdOf('wslc', { image: 'node:24' }), d, '镜像名大小写必须区分')
 })
 
 test('目标 ID:local 的 ID 随绑定的 SDK 条目变化', () => {

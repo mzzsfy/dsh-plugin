@@ -135,9 +135,12 @@ async function projectFixture(t, docker = false) {
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([docker ? { type: 'docker', image: 'node:22', cwd: '/app', serverId } : { type: 'ssh', cwd: '/srv/not-deployed', serverId }])
-  configs.push({ configId: 'site', label: '站点', targetId, command: 'node', args: ['app.js'], options: { cwd: '${workspaceFolder}/src' } })
-  const map = (action, fields = {}) => service.projectMapping({ workspace, targetId, paths: ['src/app.js'], action, ...fields })
+  const { targetIds: [targetId] } = await settingsStore.upsertTargets([docker ? { type: 'docker', image: 'node:22', serverId } : { type: 'ssh', serverId }])
+  // 容器目标的运行路径是容器内绝对路径(挂载点);ssh 交付用 ${workspaceFolder} 指交付根
+  const config = { configId: 'site', label: '站点', targetId, command: 'node', args: ['app.js'], options: { cwd: docker ? '/app' : '${workspaceFolder}/src' } }
+  configs.push(config)
+  // 清单确认绑定启动路径:这里与配置里的启动 cwd 一致
+  const map = (action, fields = {}) => service.projectMapping({ workspace, targetId, paths: ['src/app.js'], action, cwd: config.options.cwd, ...fields })
   return { service, configs, entry, map, commands, remote, state, request: { workspace, configId: 'site' } }
 }
 
@@ -230,11 +233,12 @@ test('本地交付：远程容器用独占挂载，工作目录与准备步骤�
   const { id, line, output } = state.starts[0]
   const mount = `'--mount' 'type=bind,src=/tmp/dsh-rd-project-${id}/files,dst=/app'`
   assert.equal(output, 'version-A')
-  for (const command of [line, commands.find(item => item.includes('prepare-site'))]) {
-    assert.ok(command.includes(mount))
-    assert.ok(command.includes("'-w' '/app/src'"))
-    assert.ok(!command.includes(request.workspace))
-  }
+  // 主命令的运行路径就是项目根(/app);启动前构建用相对项目根的子目录 src
+  const prepare = commands.find(item => item.includes('prepare-site'))
+  for (const command of [line, prepare]) assert.ok(command.includes(mount))
+  assert.ok(line.includes("'-w' '/app'"))
+  assert.ok(prepare.includes("'-w' '/app/src'"))
+  for (const command of [line, prepare]) assert.ok(!command.includes(request.workspace))
   state.active.exit(0); state.active.end()
   await waitFor(() => state.dropped.includes(id))
 })
@@ -264,14 +268,14 @@ test('SSH 直连无需 Docker，连接可复用于容器；主机工作目录与
   assert.deepEqual(await service.testDockerServer(draft, true), { ok: true })
   assert.deepEqual(commands, ['printf dsh-ssh-ready'])
   const { serverId } = await service.saveDockerServer(draft)
-  const direct = { type: 'ssh', name: '远程主机', serverId, cwd: '/opt/work space' }
-  for (const invalid of [{ serverId: 'local' }, { serverId: 'wslc' }, { cwd: 'relative' }, { cwd: 'D:/win' }, { sshHost: 'other' }]) {
+  const direct = { type: 'ssh', name: '远程主机', serverId }
+  for (const invalid of [{ serverId: 'local' }, { serverId: 'wslc' }, { sshHost: 'other' }]) {
     assert.equal((await settingsStore.upsertTargets([{ ...direct, ...invalid }])).ok, false)
   }
-  const saved = await settingsStore.upsertTargets([direct, { type: 'docker', serverId, image: 'node:22', cwd: '/app' }])
+  const saved = await settingsStore.upsertTargets([direct, { type: 'docker', serverId, image: 'node:22' }])
   assert.equal(saved.targetIds.length, 2)
   const { targets } = (await settingsStore.read()).settings
-  assert.deepEqual(targets.map(t => [t.type, t.serverId, t.cwd]), [['ssh', serverId, direct.cwd], ['docker-remote', serverId, '/app']])
+  assert.deepEqual(targets.map(t => [t.type, t.serverId]), [['ssh', serverId], ['docker-remote', serverId]])
   await settingsStore.removeTarget(saved.targetIds[1])
   assert.equal((await service.removeDockerServer(serverId)).reason, 'in-use')
   await settingsStore.removeTarget(saved.targetIds[0])
@@ -291,20 +295,21 @@ test('SSH 直连运行：工作区变量按远端目录展开，准备和启动�
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId, cwd }])
+  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
   await settingsStore.upsertSdks([{ sdkId: 'linux-node', type: 'node', binDir: '/srv/node/bin', targetId }])
-  configs.push({ configId: 'site', label: '站点', sdkId: 'linux-node', sdkProfileId: 'node', command: 'node',
-    sdkValues: { entry: '${workspaceFolder}/main.js' }, beforeRun: ['echo ${workspaceFolder}/prepare'], options: { cwd: 'backend' } })
+  // 运行路径在启动命令上:backend 是相对项目根(启动路径 /srv/site)的子目录
+  configs.push({ configId: 'site', label: '站点', sdkId: 'linux-node', sdkProfileId: 'node', command: 'node', targetId,
+    sdkValues: { entry: '${workspaceFolder}/main.js' }, beforeRun: ['echo ${workspaceFolder}/prepare'], options: { cwd: `${cwd}/backend` } })
   const started = await service.start({ workspace: dataDir, configId: 'site' })
   assert.equal(started.ok, true, JSON.stringify(started))
   await waitFor(() => commands.length >= 3)
   assert.equal(commands[0], probe)
   assert.equal(commands.some(line => line.includes('docker ') || line.includes(dataDir)), false)
   assert.equal(spawns.length, 0)
-  assert.match(commands[1], /\/srv\/site\/prepare/)
+  assert.match(commands[1], /\/srv\/site\/backend\/prepare/)
   assert.match(commands[2], /\/srv\/site\/backend/)
   assert.match(commands[2], /\/srv\/node\/bin\/node/)
-  assert.match(commands[2], /\/srv\/site\/main.js/)
+  assert.match(commands[2], /\/srv\/site\/backend\/main.js/)
 })
 
 test('SSH 主机：重启前检查主命令和构建各自的实际目录，构建子目录缺失时不停止旧实例', async t => {
@@ -319,8 +324,8 @@ test('SSH 主机：重启前检查主命令和构建各自的实际目录，构�
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId, cwd }])
-  configs.push({ configId: 'site', label: '站点', targetId, command: 'serve-current', options: { cwd: 'api' } })
+  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  configs.push({ configId: 'site', label: '站点', targetId, command: 'serve-current', options: { cwd: `${cwd}/api` } })
   const { runId } = await service.start({ workspace: dataDir, configId: 'site' })
   await waitFor(() => serving && service.recordOf(runId)?.state === 'running')
   const current = service.recordOf(runId).runSeq
@@ -330,7 +335,7 @@ test('SSH 主机：重启前检查主命令和构建各自的实际目录，构�
   assert.equal(restart.detail, 'ssh-execution-unavailable')
   assert.equal(service.recordOf(runId).state, 'running')
   assert.equal(service.recordOf(runId).runSeq, current)
-  assert.deepEqual(commands.slice(2), [sshHostProbe(`${cwd}/api`), sshHostProbe(`${cwd}/missing`)])
+  assert.deepEqual(commands.slice(2), [sshHostProbe(`${cwd}/api`), sshHostProbe(`${cwd}/api/missing`)])
   serving.exit(0); serving.end()
 })
 
@@ -354,11 +359,11 @@ test('SSH 主机：版本、停止、检查均使用原连接；停止后须收�
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId, cwd }])
+  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
   await settingsStore.upsertSdks([{ sdkId: 'node-direct', type: 'node', targetId, binDir: '/custom bin' }])
   assert.deepEqual(await service.testSdk({ sdkId: 'node-direct' }), { ok: true, version: 'v22.14.0' })
   assert.equal(service.store.all().length, 0)
-  configs.push({ configId: 'direct', label: '站点', targetId, command: 'serve-direct' })
+  configs.push({ configId: 'direct', label: '站点', targetId, command: 'serve-direct', options: { cwd } })
   const { runId } = await service.start({ workspace: dataDir, configId: 'direct' })
   await waitFor(() => active && service.recordOf(runId)?.state === 'running')
   configs[0].targetId = null
@@ -387,8 +392,8 @@ test('SSH 主机：断线后任务仍存活不能降成可重开的清理态；�
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId, cwd }])
-  configs.push({ configId: 'site', label: '运行', targetId, command: 'drop-direct' })
+  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  configs.push({ configId: 'site', label: '运行', targetId, command: 'drop-direct', options: { cwd } })
   const request = { configId: 'site', workspace: dataDir }
   const { runId } = await service.start(request)
   await waitFor(() => service.recordOf(runId)?.state === 'stop-unconfirmed-live')
@@ -412,9 +417,9 @@ test('SSH 主机：排队期间被改为本机，出队拒绝而不执行，也�
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId, cwd }])
-  configs.push({ configId: 'first', label: '准备', targetId, command: 'first-main', beforeRun: ['hold-first'] },
-    { configId: 'queued', label: '等待', targetId, command: 'never-start' })
+  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  configs.push({ configId: 'first', label: '准备', targetId, command: 'first-main', beforeRun: ['hold-first'], options: { cwd } },
+    { configId: 'queued', label: '等待', targetId, command: 'never-start', options: { cwd } })
   const first = service.start({ configId: 'first', workspace: dataDir })
   await waitFor(() => preparation)
   const pending = service.start({ configId: 'queued', workspace: dataDir })

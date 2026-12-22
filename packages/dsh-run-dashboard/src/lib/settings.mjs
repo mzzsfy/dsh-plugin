@@ -28,23 +28,24 @@ export const SETTINGS_VERSION = 1
 export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', 'wslc', 'docker-local', 'docker-remote'])
 
 // 每种类型参与 ID 哈希的键。名称不参与:同名不同参数是两条独立条目。
+// 运行路径(cwd)不在目标里:目标只决定「在哪执行」,路径由启动时指定,见 targets.mjs。
 export const TARGET_HASH_KEYS = Object.freeze({
   local: ['sdkId'],
-  ssh: ['serverId', 'sshHost', 'cwd'],
-  wslc: ['image', 'cwd'],
-  'wsl-bare': ['distro', 'user', 'cwd'],
-  'docker-local': ['image', 'cwd', 'volumes', 'ports'],
-  'docker-remote': ['sshHost', 'image', 'cwd', 'volumes', 'ports'],
+  ssh: ['serverId', 'sshHost'],
+  wslc: ['image'],
+  'wsl-bare': ['distro', 'user'],
+  'docker-local': ['image', 'volumes', 'ports'],
+  'docker-remote': ['sshHost', 'image', 'volumes', 'ports'],
 })
 
 // 每种类型必需的承载参数
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
-  ssh: ['serverId', 'sshHost', 'cwd'],
-  wslc: ['image', 'cwd'],
-  'wsl-bare': ['distro', 'cwd'],
-  'docker-local': ['image', 'cwd'],
-  'docker-remote': ['sshHost', 'image', 'cwd'],
+  ssh: ['serverId', 'sshHost'],
+  wslc: ['image'],
+  'wsl-bare': ['distro'],
+  'docker-local': ['image'],
+  'docker-remote': ['sshHost', 'image'],
 })
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -229,7 +230,6 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     }
     if (raw.type === 'ssh') {
       if (serverId === 'wslc' || serverId === DOCKER_SERVER_BUILTIN_ID) return { ok: false, reason: 'ssh-server-required', field: 'serverId' }
-      if (typeof raw.cwd !== 'string' || !raw.cwd.startsWith('/') || /[\0\r\n\\]/.test(raw.cwd)) return { ok: false, reason: 'ssh-directory-required', field: 'cwd' }
     }
     if (serverId === 'wslc') {
       if (typeof sshHost === 'string' && normalizeParam(sshHost) !== '') {

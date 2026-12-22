@@ -28,7 +28,7 @@ import { normalizeDockerServer, dockerServerInvalidField, serverIdOf } from './d
 import { probeDockerServer, spawnSshCommand, sshControl } from './ssh.mjs'
 import { sshHostProbe } from './ssh-host.mjs'
 import { localEnvironments } from './local-environments.mjs'
-import { executionPaths } from './remote-project.mjs'
+import { executionPaths, projectRootOf } from './remote-project.mjs'
 import { createProjectMappings } from './project-mapping.mjs'
 import { projectSnapshot } from './project-snapshot.mjs'
 import { deliverProject } from './project-delivery.mjs'
@@ -869,8 +869,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     changed(runId)
 
-    // 配置里的占位符在拉起前展开
-    const paths = executionPaths(check.target, record.workspace, config.options?.cwd)
+    // 配置里的占位符在拉起前展开。ssh 交付后项目根是交付副本目录
+    const runRoot = check.root ?? projectRootOf(check.target, config.options?.cwd)
+    const paths = executionPaths(check.target, record.workspace, config.options?.cwd, runRoot)
     const expanded = expandVarsDeep(
       {
         args: config?.args ?? [],
@@ -908,8 +909,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         target,
         sdk: step ? step.sdk : check.sdk,
         composed,
-        cwd: target.type === 'local' ? resolve(record.workspace, cwd) : cwd,
-        targetCwd: ['ssh', 'docker-remote'].includes(target.type) ? cwd : undefined,
+        // 本地目标的 cwd 是宿主工作目录(相对记录的工作区解析);
+        // 承载类目标的运行路径在目标内,宿主侧不依赖工作区目录本身
+        cwd: target.type === 'local' ? resolve(record.workspace, cwd) : undefined,
+        hostWorkspace: target.type === 'local' ? undefined : record.workspace,
+        targetCwd: target.type === 'local' ? undefined : cwd,
+        // 工作区/交付副本挂进容器时挂到项目根,子步骤只在根下切目录
+        mountRoot: target.type === 'local' ? undefined : projectRootOf(target, step?.rootCwd ?? config.options?.cwd),
         projectId: admission?.delivery?.id,
         envOverrides: step ? step.env : expanded.env,
         platform,
@@ -929,7 +935,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         try {
           spawnProcess({
             argv,
-            cwd: expanded.cwd,
+            // 宿主侧只负责调起容器客户端,不依赖工作区目录
             stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
             graceMs: 5000,
             env: process.env,
@@ -972,7 +978,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       await processes.openPrepareWriter({ runId, logFile })
       const prepared = await runPrepare({
         steps: check.steps.map(({ target, sdk, ...step }) => {
-          const stepPaths = executionPaths(target, record.workspace, step.cwd)
+          const stepPaths = executionPaths(target, record.workspace, step.cwd, projectRootOf(target, step.rootCwd ?? config.options?.cwd))
           return { ...expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths), target, sdk }
         }),
         makeInvocation,
@@ -1125,8 +1131,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 清空点之前的核对:配置可运行(目标与 SDK 可用)与 build 形状可信。
   // 三件事(配置还在、配置可信、配置可运行)的另外两件由调用方先判
-  function preparePlan(config, configs, settings, main) {
-    if (!executionPaths(main.target, '', config.options?.cwd)) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
+  function preparePlan(config, configs, settings, main, root) {
+    if (!executionPaths(main.target, '', config.options?.cwd, root ?? projectRootOf(main.target, config.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
     const command = sdkProgramOf(main, sdkProfileOf(settings, config.sdkProfileId)?.run, config.command)
     if (command === null) return { ok: false, reason: 'sdk-unavailable', detail: config.command }
     const plan = planHooks(config, configs, settings)
@@ -1138,7 +1144,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (!bindings.has(owner.configId)) bindings.set(owner.configId, resolveConfigTarget(settings, owner))
       const bound = bindings.get(owner.configId)
       if (!bound.ok) return { ok: false, reason: bound.reason, detail: owner.configId }
-      if (!executionPaths(bound.target, '', step.cwd)) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
+      if (!executionPaths(bound.target, '', step.cwd, root ?? projectRootOf(bound.target, owner.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
       const sdkCommand = !!owner.sdkProfileId && (step.kind === 'reference' || (step.kind === 'build' && !owner.build))
       if (sdkCommand) {
         const stage = step.kind === 'reference' ? 'run' : 'build'
@@ -1146,21 +1152,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         if (program === null) return { ok: false, reason: 'sdk-unavailable', detail: step.command }
         step.command = program
       }
-      steps.push({ ...step, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {} })
+      steps.push({ ...step, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {}, rootCwd: owner.options?.cwd })
     }
     return { ok: true, steps, config: { ...config, command } }
   }
 
   // 只冻结跨机边界，其他配置仍按出队时的磁盘内容执行。不能用同名连接替换身份或调换准备步骤的去向。
-  function remoteDestinations(target, { config, steps }) {
+  function remoteDestinations(target, { config, steps }, root) {
     const servers = new Map()
     const entries = []
     const stages = [{ target, cwd: config.options?.cwd }, ...steps]
-    for (const [index, { target: item, cwd }] of stages.entries()) {
+    for (const [index, { target: item, cwd, rootCwd }] of stages.entries()) {
       if (!['ssh', 'docker-remote'].includes(item.type)) continue
-      const actual = executionPaths(item, '', cwd).cwd
+      const actual = executionPaths(item, '', cwd, root ?? projectRootOf(item, rootCwd ?? config.options?.cwd)).cwd
       const { name, ...identity } = item.server ?? {}
-      entries.push([index, item.type, item.targetId, item.sshHost, item.cwd, actual, item.image, identity])
+      entries.push([index, item.type, item.targetId, item.sshHost, actual, item.image, identity])
       if (!item.server) continue
       const key = JSON.stringify([item.type, serverIdOf(item.server), item.type === 'ssh' ? actual : null])
       servers.set(key, { ...item, cwd: actual })
@@ -1181,27 +1187,26 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     if (resolved.ok === false) return { ok: false, reason: resolved.reason }
     const run = resolveProfileRun(config, loaded.settings)
     if (!run.ok) return run
-    const plan = preparePlan(run.config, configs, loaded.settings, resolved)
+    // ssh 的项目映射交付后,项目根是交付副本目录;启动 cwd 相对它展开
+    const root = resolved.target.type === 'ssh' && admission?.delivery ? admission.delivery.root : undefined
+    const plan = preparePlan(run.config, configs, loaded.settings, resolved, root)
     if (!plan.ok) return plan
+    // 稳定标识不随交付副本变化:和受理时(还没有交付)保持同一口径
     const { destination } = remoteDestinations(resolved.target, plan)
     if (destination !== (admission?.destination ?? null)) return { ok: false, reason: '排队期间运行环境已变化，请核对后重新运行' }
     let target = resolved.target
     if (destination) {
-      const project = await projectMappings.plan(workspace, target, plan)
+      const project = await projectMappings.plan(workspace, target, plan, root)
       if (!project.ok || project.mapping?.revision !== admission.revision) return { ok: false, reason: '排队期间文件清单已变化，请核对后重新运行' }
       if (project.mapping) {
         if (!admission.delivery) return { ok: false, reason: '远端项目副本尚未就绪' }
-        if (target.type === 'ssh') {
-          target = { ...target, cwd: admission.delivery.root }
-          for (const step of plan.steps) step.target = target
-        }
       }
     }
     if (admission?.recheck) {
-      const result = await checkConnections(remoteDestinations(target, plan).servers)
+      const result = await checkConnections(remoteDestinations(target, plan, root).servers)
       if (!result.ok) return result
     }
-    return { ...plan, target, sdk: resolved.sdk }
+    return { ...plan, target, sdk: resolved.sdk, root }
   }
 
   // 读一个工作区的配置账本:成功给出 { ok:true, configs } 或 { ok:false, reason }

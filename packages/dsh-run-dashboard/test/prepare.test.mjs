@@ -504,12 +504,14 @@ test('环境叠加:Windows 下 PATH 按不区分大小写找键', () => {
 })
 
 test('目标 ID:同参数同 ID,顺序不影响,名称不参与', () => {
-  const a = targetIdOf('docker-local', { image: 'node:24', cwd: '/w', volumes: ['/a:/b:rw', '/c:/d:ro'], ports: ['8080:80'] })
-  const b = targetIdOf('docker-local', { image: 'node:24', cwd: '/w', volumes: ['/c:/d:ro', '/a:/b:rw'], ports: ['8080:80'] })
+  const a = targetIdOf('docker-local', { image: 'node:24', volumes: ['/a:/b:rw', '/c:/d:ro'], ports: ['8080:80'] })
+  const b = targetIdOf('docker-local', { image: 'node:24', volumes: ['/c:/d:ro', '/a:/b:rw'], ports: ['8080:80'] })
   assert.equal(a, b, '参数顺序不能影响 ID')
   assert.equal(a.length, 16)
-  const c = targetIdOf('docker-local', { image: 'node:24', cwd: '/w2', volumes: ['/a:/b:rw', '/c:/d:ro'], ports: ['8080:80'] })
+  const c = targetIdOf('docker-local', { image: 'node:25', volumes: ['/a:/b:rw', '/c:/d:ro'], ports: ['8080:80'] })
   assert.notEqual(a, c, '参数不同 ID 必须不同')
+  const d = targetIdOf('docker-local', { image: 'node:24', cwd: '/w2', volumes: ['/a:/b:rw', '/c:/d:ro'], ports: ['8080:80'] })
+  assert.equal(a, d, '运行路径不参与目标 ID')
 })
 
 test('beforeRun 的空白项是合法项:逐条交给执行器,按原顺序,成功步骤不中断', async () => {

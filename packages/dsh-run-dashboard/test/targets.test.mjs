@@ -97,11 +97,20 @@ test('目标解析:存在 localTarget 字段时不绕过无绑定规则', () => 
 test('目标解析:容器类目标缺必填参数时不可用', () => {
   // 每种类型都有自己的必填字段,缺一个就不能带着空值去拉起。
   // 文档把「缺项的目标」归到占位那一格,所以 reason 是 placeholder
-  for (const type of ['wslc', 'docker-local', 'wsl-bare', 'docker-remote']) {
-    const partial = normalizeTarget({ type, image: type === 'wsl-bare' ? null : 'img', cwd: type === 'wsl-bare' ? null : ' ' })
-    const resolved = resolveTarget({ targets: [partial], sdks: [] }, partial.targetId)
-    assert.equal(resolved.ok, false, `${type} 缺必填字段却放行了`)
-    assert.equal(resolved.reason, 'placeholder', `${type} 的原因不对`)
+  const required = {
+    wslc: { image: 'img' },
+    'docker-local': { image: 'img' },
+    'wsl-bare': { distro: 'Ubuntu' },
+    'docker-remote': { sshHost: 'box', image: 'img' },
+  }
+  for (const [type, params] of Object.entries(required)) {
+    for (const key of Object.keys(params)) {
+      const partial = normalizeTarget({ type, ...params, [key]: null })
+      assert.notEqual(partial, null, `${type} 规范化不该失败`)
+      const resolved = resolveTarget({ targets: [partial], sdks: [] }, partial.targetId)
+      assert.equal(resolved.ok, false, `${type} 缺 ${key} 却放行了`)
+      assert.equal(resolved.reason, 'placeholder', `${type} 缺 ${key} 的原因不对`)
+    }
   }
 })
 
