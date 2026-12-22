@@ -10,6 +10,7 @@ import { join, normalize } from 'node:path'
 import { once } from 'node:events'
 import ssh2 from 'ssh2'
 import { sshArgv } from '../src/lib/ssh.mjs'
+import { ed25519HostKey } from './helpers/host-key.mjs'
 
 const CERT_ALGO = 'ssh-ed25519-cert-v01@openssh.com'
 const exec = promisify(execFile)
@@ -57,7 +58,7 @@ function withIsolation(argv, knownHosts) {
 
 // 临时服务只认指定用户公钥；签名阶段不以公钥匹配代替验签。
 async function endpoint(t, dir, publicKey) {
-  const hostKp = ssh2.utils.generateKeyPairSync('ed25519')
+  const hostKp = ed25519HostKey()
   const commands = []
   const offers = []
   const sessions = new Set()

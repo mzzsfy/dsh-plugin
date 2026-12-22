@@ -15,6 +15,7 @@ import { rejectOf } from '../src/client-list/state.js'
 import { resolveTarget, buildInvocation, carrierInspectArgv, stopCarrierArgv } from '../src/lib/targets.mjs'
 import { sshHostControl, sshHostProbe } from '../src/lib/ssh-host.mjs'
 import { deliveryCommand, receiverSource } from '../src/lib/project-delivery.mjs'
+import { ed25519HostKey } from './helpers/host-key.mjs'
 
 async function fixture(t) {
   const dataDir = await mkdtemp(join(tmpdir(), 'dashboard-ssh-'))
@@ -41,7 +42,7 @@ async function endpoint(t, respond) {
   const sessions = new Set()
   let authCount = 0
   let running
-  const server = new ssh2.Server({ hostKeys: [ssh2.utils.generateKeyPairSync('ed25519').private] }, client => {
+  const server = new ssh2.Server({ hostKeys: [ed25519HostKey().private] }, client => {
     sessions.add(client)
     client.on('error', () => {}).on('close', () => sessions.delete(client))
     client.on('authentication', auth => {
