@@ -68,6 +68,7 @@ function createHarness(hooks = {}, shared = {}) {
   const state = shared.state ?? { observeCalls: 0, resumeCalls: 0, listCalls: 0, statCalls: 0 }
 
   const makeAgent = () => ({
+    status: 'idle', inbox: { nextTurn: [], nextStep: [] },
     followup(message) {
       if (hooks.followup !== undefined) return hooks.followup(message, state)
       followups.push(message)
@@ -313,7 +314,7 @@ test('设置重建启动扫描时，已排实时恢复仍投递且后续回合�
   const session = { id: 's1', header: { id: 's1' } }
   const turnEnd = (turn) => ({ type: 'turn/end', data: { turn, reason: { kind: 'interrupted' } } })
   await withGlobals(harness, async () => {
-    harness.agents.set(session.id, { followup: (message) => harness.followups.push(message) })
+    harness.agents.set(session.id, { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => harness.followups.push(message) })
     await harness.start({ scanOnBoot: false, pauseWhenOffline: false })
     await harness.listeners.get('session/event')(session, turnEnd(1))
     assert.equal(harness.clock.timers.size, 1, '第一轮已经安排实时恢复')
@@ -336,7 +337,7 @@ test('未结案的实时补发在插件代码重新加载后仍发送一次', as
   const session = { id: 's1', header: { id: 's1' }, seq: 4 }
   const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0, continueText: '[keepWork] 继续' }
   await withGlobals(harness, async () => {
-    harness.agents.set(session.id, { session, status: 'idle', followup: (message) => harness.followups.push(message) })
+    harness.agents.set(session.id, { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => harness.followups.push(message) })
     await harness.start(config)
     await harness.listeners.get('session/event')(session, end)
     harness.restart()
@@ -356,7 +357,7 @@ test('重叠热更先接管未确认回执，不发送第二条补发', async ()
   const newGen = createHarness(hooks, oldGen)
   const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0 }
   await withGlobals(oldGen, async () => {
-    oldGen.agents.set(session.id, { session, status: 'idle', followup(message) {
+    oldGen.agents.set(session.id, { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup(message) {
       oldGen.followups.push(message)
       history.push({ seq: session.seq, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [message] } })
       throw new Error('admitted; wake unknown')
@@ -384,7 +385,7 @@ test('冷扫首投已被宿主收录但未开回合，重新加载不重复唤�
     settings: { describe: () => [{ ns: 'keep-working', value }] },
   })
   await withGlobals(harness, async () => {
-    harness.agents.set('s1', { status: 'idle', followup(message) {
+    harness.agents.set('s1', { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup(message) {
       harness.followups.push(message)
       history.push({ seq: 4, time: harness.clock.now(), type: 'agent/inbox/spliced',
         data: { target: 'next-turn', start: 0, inserted: [message] } })
@@ -465,6 +466,7 @@ test('冷启动扫描给已安排宽限期的实时恢复让路', async () => {
   await withGlobals(harness, async () => {
     harness.agents.set(session.id, {
       status: 'idle',
+      inbox: { nextTurn: [], nextStep: [] },
       followup: (message) => harness.followups.push(message),
     })
     await harness.start({ graceMs: 15_000, pauseWhenOffline: false, continueTextInterrupted: '依实时宽限期恢复' })

@@ -8,6 +8,7 @@
 
 export const DONE_MARKER = 'TASK_DONE'
 export const BLOCKED_PREFIX = 'TASK_BLOCKED'
+export const REMINDER_SOURCE = 'keep-working:reminder'
 
 const BLOCKED_LINE = new RegExp(`^${BLOCKED_PREFIX}:\\s*\\S.*$`)
 
@@ -107,17 +108,40 @@ export function humanInitiatedTurn(events, turn, excludeIds) {
   return initiatorIn(turnSlice(events, turn), excludeIds) === 'user'
 }
 
+function isTruncated(event) {
+  if (event?.type !== 'assistant/message') return false
+  const finish = event.data?.stream?.findLast?.(item => item?.chunk?.type === 'finish')
+  return finish?.chunk.reason?.kind === 'max-tokens'
+}
+
+/** 只认实际入队的停轮通知。pre-step 直接合并的增量提醒不消耗本轮续步机会。 */
+function isStopNotice(event, turn) {
+  return event?.type === 'agent/inbox/spliced' && event.data?.target === 'next-step' &&
+    event.data.inserted?.some(({ source }) => source?.kind === REMINDER_SOURCE && source.form === 'notice' && source.stopTurn === turn)
+}
+
 /** 同一次同步判定共用一个回合切片；重读会话后重新提取。 */
 export function turnSnapshot(events, turn) {
   const slice = turnSlice(events, turn)
-  return { slice, tailText: tailTextIn(slice), initiator: initiatorIn(slice) }
+  const last = slice.findLastIndex(event => event?.type === 'assistant/message')
+  const notice = slice.findLastIndex(event => isStopNotice(event, turn))
+  const truncated = isTruncated(slice[last])
+  return {
+    slice, tailText: assistantText(slice[last]?.data?.message), initiator: initiatorIn(slice),
+    steered: notice !== -1, truncated,
+    // 宿主把早先的截断保留到 turn/end。只有后续步骤再次真正撞限才算新截断。
+    handledTruncation: notice > last || (!truncated && (notice !== -1 || slice.some(isTruncated))),
+  }
+}
+
+export function handledAtStop(snapshot, kind) {
+  return (kind === 'completed' && snapshot.steered) || (kind === 'max-tokens' && snapshot.handledTruncation)
 }
 
 /**
  * 回合内是否出现过真人消息(不限于发起者)。
  *
- * 只看发起者会漏掉:插件插队的「继续」排在回合最前面,真人随后在同一回合补的
- * 指令在后面,连续计数因此不清零,提前撞上上限后彻底沉默。
+ * 非真人发起的回合也可能收到真人插话，不能只看发起者。
  */
 export function humanJoinedTurn(events, turn, excludeIds) {
   for (const event of turnSlice(events, turn)) {

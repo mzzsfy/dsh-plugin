@@ -11,11 +11,16 @@
  * 常驻,不算增量。表面计量比上次小是剪枝/压缩改写,重锚而不是让增量变负。
  */
 
+import { REMINDER_SOURCE } from './closure.mjs'
 import { resolveConfig } from './config.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 
-/** 提醒消息的来源标记:不是真人输入,不参与回合发起、排队唤醒与连续计数。 */
-export const REMINDER_SOURCE = 'keep-working:reminder'
+export function createNotice(createUserMessage, text, { summary = '未结案提醒', stopTurn } = {}) {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: REMINDER_SOURCE, form: 'notice', summary, ...(stopTurn === undefined ? {} : { stopTurn }) },
+  })
+}
 
 /** 进程级工具调用计数:宿主没有单独的工具事件面,订阅 session/event 自己数,按会话 id 记。 */
 const TOOL_COUNTER = Symbol.for('@mzzsfy/dsh-keep-working/reminder-tool-count')
@@ -25,7 +30,7 @@ const TOOL_COUNTER = Symbol.for('@mzzsfy/dsh-keep-working/reminder-tool-count')
  * 把会话级累计计数换算成本轮增量。
  */
 export function createReminderState() {
-  return { baseline: undefined, lastSeen: undefined, fired: 0, sinceTools: 0 }
+  return { baseline: undefined, lastSeen: undefined, fired: 0, sinceTools: 0, toolBaseline: 0 }
 }
 
 /**
@@ -100,6 +105,12 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
           const decision = await next()
           // 被拒的步骤没有进入请求,不消耗提醒额度
           if (decision?.kind === 'reject') return decision
+          if (payload?.signal?.aborted) return decision
+          if (!Array.isArray(decision?.messages)) return decision
+          // 宿主会跳过空首步和被过滤为空的继续,无实际请求
+          if (decision.messages.length === 0 && (payload?.step === 1 || (payload?.messages?.length ?? 0) > 0)) return decision
+          // 真人优先，停轮通知所在步骤也不叠加提醒。
+          if (decision.messages.some(({ source }) => source?.kind === 'user' || source?.kind === REMINDER_SOURCE)) return decision
           const config = currentConfig()
           if (config.enforceClosure !== true || config.paused === true) return decision
           // 运行中注入默认关闭:每个观测点先看这道闸门
@@ -117,7 +128,10 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
           }
           const state = states.get(agent) ?? createReminderState()
           const toolCallCount = counters.get(sessionId) ?? 0
-          const toolCallsSinceLast = toolCallCount - (state.sinceTools ?? 0)
+          const toolBaseline = state.toolBaseline ?? 0
+          const toolCallsSinceLast = Math.max(0, toolCallCount - toolBaseline)
+          const reanchored = state.baseline !== undefined
+            && (totalTokens < (state.lastSeen ?? 0))
           const step = advanceReminder(
             state,
             totalTokens,
@@ -126,19 +140,20 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
             config.closureReminderFloorTokens,
             config.closureReminderToolCalls,
           )
-          states.set(agent, step.state)
+          states.set(agent, {
+            ...step.state,
+            toolBaseline: step.fire || reanchored ? toolCallCount : toolBaseline,
+          })
           if (!step.fire) return decision
-          // 走 steer:宿主把它排在最近一个步骤边界,正在跑的回合下一步就能看见;
-          // inject 不唤醒驱动,只在下一次回合装配时才被取走,赶不上当前回合
+          // 只把提醒合并进当前实际步骤,不改原数组,也不开新步
           try {
-            agent.steer?.(createUserMessage({
-              content: [{ type: 'text', text: config.closureText }],
-              source: { kind: REMINDER_SOURCE },
-            }))
+            const admitted = decision.messages
+            const notice = createNotice(createUserMessage, config.closureText)
+            return { ...decision, messages: [...admitted, notice] }
           } catch (error) {
             ctx.logger?.warn?.(`[keep-working] 增量提醒投递失败: ${error instanceof Error ? error.message : String(error)}`)
+            return decision
           }
-          return decision
         })
         return () => {
           offCall?.()

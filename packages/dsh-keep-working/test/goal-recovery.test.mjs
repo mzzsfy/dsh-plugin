@@ -16,7 +16,7 @@ after(() => {
 })
 
 import { resolveConfig } from '../src/config.mjs'
-import { QUEUED_RESUME_TEXT, RESUME_SOURCE } from '../src/inbox.mjs'
+import { RESUME_SOURCE } from '../src/inbox.mjs'
 import { goalOwnsRecovery, isRecoveryBoundary } from '../src/goal.mjs'
 import { coldResumeReason, goalViewOf, resumeText, scanStoredSessions, tailVerdict } from '../src/scan.mjs'
 
@@ -37,8 +37,8 @@ const blockedLine = (seq) => assistantAt(seq, '受阻\nTASK_BLOCKED: 依赖缺�
 const goalChange = (seq, phase, extra = {}) =>
   event(seq, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 3, phase, ...extra } })
 const goalClear = (seq) => event(seq, 'goal/change', { operation: 'clear', cleared: { id: 'g1', revision: 3 } })
-const inboxSpliced = (seq, inserted, target = 'next-turn') =>
-  event(seq, 'agent/inbox/spliced', { target, start: 0, removedCount: 0, inserted })
+const inboxSpliced = (seq, inserted, target = 'next-turn', removedCount = 0) =>
+  event(seq, 'agent/inbox/spliced', { target, start: 0, removedCount, inserted })
 const queuedMessage = (seq, text = '排队消息') => ({
   id: `q-${seq}`, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' },
 })
@@ -81,6 +81,7 @@ function stubHost({ records, goalsView, noGoalsService = false, goalFaults = {},
         id: resumeSessionId,
         session: { seq: record.events.at(-1).seq + 1 },
         status: 'idle',
+        inbox: { nextTurn: [], nextStep: [] },
         followup: deliver('followup'),
         steer: deliver('steer'),
       }
@@ -169,9 +170,9 @@ test('尾态裁定:末行标记、可见回答、空回合、排队、窗口与�
   assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })], NOW, cfg), 'resume:interrupted')
   assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })], NOW, cfg), 'skip:用户取消')
   const queueAfter = (end) => [...end, inboxSpliced(4, [queuedMessage(4)])]
-  assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'completed' })]), NOW, cfg), 'resume:queued')
-  assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })]), NOW, cfg), 'skip:用户取消', '人的停止优先于排队')
-  assert.equal(tailVerdict([inboxSpliced(1, [queuedMessage(1)])], NOW, cfg), 'resume:queued', '无边界但队列有输入')
+  assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'completed' })]), NOW, cfg), 'skip:等待输入')
+  assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })]), NOW, cfg), 'skip:等待输入', '待输入先于结束原因')
+  assert.equal(tailVerdict([inboxSpliced(1, [queuedMessage(1)])], NOW, cfg), 'skip:等待输入', '无边界但队列有输入')
   assert.equal(tailVerdict([], NOW, cfg), 'skip:空日志')
   const stale = [turnStart(1), assistantAt(2, '   '), turnEnd(3, { kind: 'completed' })]
   assert.equal(tailVerdict(stale, stale.at(-1).time + cfg.freshMs + 1, cfg), 'skip:超出时间窗口')
@@ -193,7 +194,6 @@ test('冷扫目标口径:active 异常按边界原因改判,正常收尾剔除,�
     assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'resume:silent', { id: 'g1', revision: 5, phase }, CONFIG()), 'resume:silent', phase)
     assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'skip:已结案', { id: 'g1', revision: 5, phase }, CONFIG()), undefined, `${phase}: 结案不复活`)
   }
-  assert.equal(coldResumeReason([turnStart(1), turnEnd(2, { kind: 'completed' })], 'resume:queued', undefined, CONFIG()), 'resume:queued', '无目标带队列直通')
   const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'completed' })]
   assert.equal(coldResumeReason(cleared, 'skip:有可见回答', goalViewOf(cleared), CONFIG()), undefined, 'clear 后按普通规则')
 })
@@ -211,32 +211,41 @@ test('恢复文案:截断与空回合专用模板,其余重启文案', () => {
   assert.match(resumeText(cfg, 'resume:error'), /dsh已重启/)
   assert.match(resumeText(cfg, 'resume:max-tokens'), /输出上限截断/)
   assert.match(resumeText(cfg, 'resume:silent'), /没有可见输出/)
-  assert.equal(resumeText(cfg, 'resume:queued'), QUEUED_RESUME_TEXT)
+  assert.equal(resumeText(cfg, 'skip:等待输入'), '[keepWork] 继续,dsh已重启')
   for (const text of ['resume:error', 'resume:interrupted', 'resume:max-tokens', 'resume:silent'].map((v) => resumeText(cfg, v))) {
     assert.ok(text.startsWith('[keepWork] '), '恢复文案共用前缀')
   }
 })
 
-test('冷扫 active:正常收尾除真人排队外静默且零接触', async () => {
+test('冷扫 active:正常收尾静默且零接触', async () => {
   for (const [label, tail] of [
     ['无 assistant 收尾', [turnEnd(3, { kind: 'completed' })]],
     ['空白尾部', [assistantAt(3, '   '), turnEnd(4, { kind: 'completed' })]],
     ['可见回答', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]],
     ['TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'completed' })]],
     ['TASK_BLOCKED', [blockedLine(3), turnEnd(4, { kind: 'completed' })]],
-    ['排队等消费', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' }), inboxSpliced(5, [queuedMessage(5)])]],
     ['人已停止', [turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } })]],
   ]) {
     const events = [turnStart(1), goalChange(2, 'active'), ...tail]
     const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
     const result = await scan(h)
-    const humanQueue = label === '排队等消费'
-    assert.equal(result.resumed, humanQueue ? 1 : 0, label)
-    assert.equal(h.sent.length, humanQueue ? 1 : 0, `${label}: driver 负责正常收尾`)
+    assert.equal(result.resumed, 0, label)
+    assert.equal(h.sent.length, 0, `${label}: driver 负责正常收尾`)
     assert.deepEqual(h.goalWrites, [], `${label}: 不写目标`)
-    assert.equal(h.agents.size, humanQueue ? 1 : 0, `${label}: 未物化 agent`)
-    assert.equal(h.goalReads.length, humanQueue ? 2 : 0, `${label}: 仅真人排队时复核活动目标`)
+    assert.equal(h.agents.size, 0, `${label}: 未物化 agent`)
+    assert.equal(h.goalReads.length, 0, `${label}: 无目标读取`)
   }
+})
+
+test('冷扫 active:错误回合已有子任务回灌，撤回也不再补发', async () => {
+  const relay = { ...queuedMessage(3), source: { kind: 'subagent-settled' } }
+  const events = [turnStart(1), goalChange(2, 'active'), inboxSpliced(3, [relay], 'next-step'),
+    turnEnd(4, { kind: 'error' }), inboxSpliced(5, [], 'next-step', 1)]
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
+  await scan(h)
+  assert.equal(h.sent.length, 0)
+  assert.deepEqual(h.goalWrites, [], 'active 不写目标')
+  assert.equal(h.agents.size, 0)
 })
 
 test('冷扫 active:异常边界补发对应文案,目标零改动', async () => {
@@ -265,23 +274,16 @@ test('冷扫 active:异常边界补发对应文案,目标零改动', async () =>
   }
 })
 
-test('冷扫 active:异常回合带真人排队按队列继续插队,原队列位次不变', async () => {
+test('冷扫 active：物化核实真人积压，实时队列不匹配时不发送、不写目标', async () => {
   const original = queuedMessage(4, '真人的排队指令')
   const events = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'interrupted' }), inboxSpliced(4, [original])]
   const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
-  const resumeAgent = h.ctx.agents.resume
-  h.ctx.agents.resume = async (options) => {
-    const resolved = await resumeAgent(options)
-    resolved.agent.inbox = { nextTurn: [structuredClone(original)] }
-    return resolved
-  }
-  await scan(h)
-  assert.equal(h.sent.length, 1)
-  assert.equal(h.sent[0].via, 'steer')
-  assert.equal(h.sent[0].message.content[0].text, QUEUED_RESUME_TEXT)
-  assert.equal(h.sent[0].message.source.kind, RESUME_SOURCE)
+  const result = await scan(h)
+  assert.equal(result.resumed, 0)
+  assert.equal(h.sent.length, 0)
   assert.deepEqual(h.goalWrites, [], 'active 不写目标')
-  assert.deepEqual(h.agents.get('s1').inbox.nextTurn.map((item) => item.id), ['q-4'], '原队列消息保持原位')
+  assert.deepEqual(h.agents.get('s1').inbox, { nextTurn: [], nextStep: [] })
+  assert.deepEqual(events.at(-1).data.inserted, [original])
 })
 
 test('冷扫 live 优先:live 视图覆盖折叠相位,决定补发与是否恢复目标', async () => {
@@ -369,15 +371,13 @@ test('冷扫非 active:无目标普通规则,paused 发送后恢复,其余相位
     }
     {
       const { h } = await run([turnEnd(3, { kind: 'completed' }), inboxSpliced(4, [queuedMessage(4)])])
-      assert.equal(h.sent.length, 1, `${phase}/排队: resume:queued`)
-      assert.equal(h.sent[0].via, 'steer', `${phase}/排队`)
-      assert.equal(h.sent[0].message.content[0].text, QUEUED_RESUME_TEXT, `${phase}/排队`)
-      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/排队 目标写`)
+      assert.equal(h.sent.length, 0, `${phase}/排队: 队列输入留给宿主`)
+      assert.equal(h.goalWrites.length, 0, `${phase}/排队 目标写`)
     }
     {
       const { h } = await run([turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } }), inboxSpliced(4, [queuedMessage(4)])])
       assert.equal(h.sent.length, 0, `${phase}/人停: 排队不改写人的决定`)
-      assert.deepEqual(h.goalWrites, [], `${phase}/人停`)
+      assert.equal(h.goalWrites.length, 0, `${phase}/人停 目标写`)
     }
   }
   const silentOff = stubHost({
@@ -417,24 +417,23 @@ test('冷扫无 goals 服务:事件折叠回退裁决,发送零目标写', async
   assert.match(h2.sent[0].message.content[0].text, /dsh已重启/)
 })
 
-test('跨代接管:active 复判保留真人排队唤醒,非 active 重放尾态投递', async () => {
-  const staleActive = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'completed' }), inboxSpliced(4, [queuedMessage(4)])]
-  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: staleActive }], noGoalsService: true })
+test('跨代接管:队列输入直接跳过,非 active 无队列重放尾态投递', async () => {
+  const occupied = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'completed' }), inboxSpliced(4, [queuedMessage(4)])]
+  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: occupied }], noGoalsService: true })
   const pending1 = (await h1.ctx.agents.resume({ resumeSessionId: 's1' })).agent
   const takeovers1 = new Map([['s1', {
-    sessionId: 's1', agent: pending1, inbox: { count: 1, content: 1, plugin: 0, lastAt: 4 }, verdict: 'resume:queued', at: 50,
+    sessionId: 's1', agent: pending1, verdict: 'resume:interrupted', at: 50,
   }]])
-  const result1 = await scan(h1, { pendingTakeovers: takeovers1 })
-  assert.equal(result1.resumed, 1, 'active 正常收尾带真人排队应唤醒')
-  assert.equal(h1.sent.length, 1)
-  assert.equal(takeovers1.size, 0, '复判剔除后条目出清')
+  assert.equal((await scan(h1, { pendingTakeovers: takeovers1 })).scanned, 0)
+  assert.equal(h1.sent.length, 0)
+  assert.equal(takeovers1.size, 0)
   assert.deepEqual(h1.goalWrites, [])
 
   const pausedInterrupted = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: pausedInterrupted }], goalsView: PAUSED_VIEW })
   const pending2 = (await h2.ctx.agents.resume({ resumeSessionId: 's1' })).agent
   const takeovers2 = new Map([['s1', {
-    sessionId: 's1', agent: pending2, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:goal:handoff', at: 50,
+    sessionId: 's1', agent: pending2, verdict: 'resume:goal:handoff', at: 50,
   }]])
   const result2 = await scan(h2, { pendingTakeovers: takeovers2 })
   assert.equal(result2.resumed, 1, '非 active 按重放尾态投递')
@@ -447,36 +446,23 @@ test('跨代接管:active 复判保留真人排队唤醒,非 active 重放尾态
 })
 
 test('投递故障:发送抛错由扫描捕获保留重试,无重发无目标写', async () => {
-  for (const queued of [false, true]) {
-    const tail = [turnEnd(3, { kind: 'interrupted' })]
-    if (queued) tail.push(inboxSpliced(4, [queuedMessage(4)]))
-    const events = [turnStart(1), goalChange(2, 'paused'), ...tail]
-    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW, sendFault: new Error('send rejected') })
-    const takeovers = new Map()
-    const resumeAgent = h.ctx.agents.resume
-    h.ctx.agents.resume = async (options) => {
-      const resolved = await resumeAgent(options)
-      if (queued) resolved.agent.inbox = { nextTurn: [structuredClone(queuedMessage(4))] }
-      return resolved
-    }
-    const result = await scan(h, { pendingTakeovers: takeovers })
-    assert.equal(result.complete, false, `${queued ? 'steer' : 'followup'} 抛错保留重试`)
-    assert.equal(h.sent.length, 1, `${queued}: 只尝试一次不重发`)
-    assert.deepEqual(h.goalWrites, [], `${queued}: 发送失败不走目标`)
-    assert.ok(h.warnings.some((item) => item.includes('send rejected')), `${queued}: 失败进告警`)
-    assert.equal(takeovers.size, 1, `${queued}: 条目留待重排`)
-    if (queued) {
-      assert.deepEqual(h.agents.get('s1').inbox.nextTurn.map((item) => item.id), ['q-4'], '队列输入不被失败消耗')
-    }
-  }
+  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW, sendFault: new Error('send rejected') })
+  const takeovers = new Map()
+  const result = await scan(h, { pendingTakeovers: takeovers })
+  assert.equal(result.complete, false, '发送抛错保留重试')
+  assert.equal(h.sent.length, 1, '只尝试一次不重发')
+  assert.deepEqual(h.goalWrites, [], '发送失败不走目标')
+  assert.ok(h.warnings.some((item) => item.includes('send rejected')), '失败进告警')
+  assert.equal(takeovers.size, 1, '条目留待重排')
 })
 
 test('跨代接管:发送抛错保留条目重试,本轮不再投第二次', async () => {
   const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
-  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW, sendFault: new Error('steer rejected') })
+  const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW, sendFault: new Error('followup rejected') })
   const pending = (await h.ctx.agents.resume({ resumeSessionId: 's1' })).agent
   const takeovers = new Map([['s1', {
-    sessionId: 's1', agent: pending, inbox: { count: 0, content: 0, plugin: 0, lastAt: 0 }, verdict: 'resume:interrupted', at: 50,
+    sessionId: 's1', agent: pending, at: 50,
   }]])
   const result = await scan(h, { pendingTakeovers: takeovers })
   assert.equal(result.complete, false)
@@ -511,7 +497,7 @@ test('发送后目标故障:读取或恢复抛错只告警,消息不重发', asy
 })
 
 test('发送顺序:先投递后复核目标,写目标在发送成功之后', async () => {
-  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' }), inboxSpliced(4, [queuedMessage(4)])]
+  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
   let writesAtSend
   const h = stubHost({
     records: [{ header: { id: 's1' }, events }],
@@ -519,7 +505,7 @@ test('发送顺序:先投递后复核目标,写目标在发送成功之后', asy
     onSend: () => { writesAtSend = h.goalWrites.length },
   })
   await scan(h)
-  assert.equal(h.sent[0].via, 'steer')
+  assert.equal(h.sent[0].via, 'followup')
   assert.equal(writesAtSend, 0, '发送时目标尚未写')
   assert.equal(h.goalWrites.length, 1, '发送成功后按 paused 相位恢复')
   assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 })

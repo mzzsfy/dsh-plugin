@@ -1,6 +1,6 @@
 {
   "name": "@mzzsfy/dsh-keep-working",
-  "description": "持续工作:回合未声明结案就静默结束时,自动补一条用户消息把 AI 拉回,直到末行 TASK_DONE 或 TASK_BLOCKED: 原因;含重启恢复与发送后按配置恢复暂停目标",
+  "description": "持续工作：运行中按需注入结案提醒，队列为空时恢复未结案或异常中断的回合，支持重启扫描与暂停目标恢复",
   "version": "0.10.1",
   "type": "module",
   "main": "src/index.js",
