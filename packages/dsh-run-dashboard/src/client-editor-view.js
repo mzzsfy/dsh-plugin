@@ -676,6 +676,7 @@ export function createEditorView(h, hooks = {}) {
         if (field === 'sdkId') {
           const sdkKnown = draft?.sdkId ? sdks.some(item => item.sdkId === draft.sdkId) : false
           const systemTargets = systemTargetSuggestionsOf(state)
+          const targetLabels = new Map(targetSuggestionsOf(state).map((item) => [item.value, item.label]))
           if (profiles.length || draft?.sdkProfileId) {
             children.push(h('label', { key: 'profile', className: 'rd-editor__field' },
               h('span', { className: 'rd-editor__field-label' }, '配置类型'),
@@ -694,13 +695,19 @@ export function createEditorView(h, hooks = {}) {
               h('label', { className: 'rd-editor__field-label', htmlFor: 'rd-editor-runtime' }, '运行于'),
               Manager && onRefreshCatalog ? h('button', { type: 'button', ref: manageButton, className: 'rd-editor__env-mode',
                 disabled, 'data-role': 'manage-environments', onClick: () => { setChangeType(null); setManaging(true) } }, '管理环境和 SDK') : null),
+            // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
             h('select', { id: 'rd-editor-runtime', className: 'rd-editor__select', 'data-field': 'sdkId', disabled: disabled || state.settingsCorrupted,
               value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : '',
               onChange: event => selectSdkInstance(event.currentTarget.value) },
-            state.settingsCorrupted ? null : h('option', { value: '' }, '本机系统命令（不绑定 SDK）'),
-            ...sdks.map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+            state.settingsCorrupted ? null : h('optgroup', { key: 'env-local', label: '本机' }, [
+              h('option', { key: 'local-default', value: '' }, '本机默认环境'),
+              ...sdks.filter(item => !item.targetId).map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+            ]),
+            ...systemTargets.map(item => h('optgroup', { key: `env:${item.value}`, label: targetLabels.get(item.value) ?? item.label }, [
+              h('option', { key: `__system:${item.value}`, value: `__system:${item.value}` }, '使用该环境默认工具链'),
+              ...sdks.filter(sdk => sdk.targetId === item.value).map(sdk => h('option', { key: sdk.sdkId, value: sdk.sdkId }, sdkEnvironmentLabel(sdk, state))),
+            ])),
             draft?.sdkId && !sdkKnown ? h('option', { key: '__stale', disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
-            ...systemTargets.map(item => h('option', { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
             draft?.targetId && !draft?.sdkId && !systemTargets.some(item => item.value === draft.targetId)
               ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null)))
           if (catalogError) children.push(h('span', { key: 'catalog-error', className: 'rd-editor__field-error', role: 'alert' }, '未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。'))

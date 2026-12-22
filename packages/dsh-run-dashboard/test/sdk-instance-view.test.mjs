@@ -302,7 +302,7 @@ test('渲染：就地管理返回只更新候选；不丢草稿、不改绑定�
   assert.deepEqual(state.drafts.get('cfg-a'), before)
   assert.deepEqual(view.calls, [])
   const option = [...view.field('sdkId').options].find(item => item.value === '__system:ssh-shop')
-  assert.match(option.textContent, /开发机/)
+  assert.match(option.closest('optgroup').getAttribute('label'), /开发机/)
   await view.drive(view.field('sdkId'), option.value)
   await view.render(state)
   assert.equal(view.field('entry').value, 'main.js')
