@@ -62,13 +62,14 @@ HTTP 面(`/api/tool-gate/*`,GUI 数据通道):`GET /state`、
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| `allowlist` | 官方核心工具集(含 `skill`) + 平台终端工具 | 按工具名选择哪些工具预先提供完整说明。插件提供的工具默认按需加载，Windows 的 `shell` 例外。 |
+| `allowlist` | 官方核心工具集(含 `skill`)+ 平台终端工具 + 官方语义插件工具 `apply_patch`/`timeline_tasks`/`timeline_pull` | 按工具名选择哪些工具预先提供完整说明。插件提供的其余工具默认按需加载，Windows 的 `shell` 例外。 |
 | `enabled` | `true` | `false` = 还原全部原状并停止打标(临时停用,不动行) |
 | `collapse` | `true` | 降级折叠总开关(第三方路由请求改写) |
 
 出厂白名单跨平台只差终端工具:Windows 为 shell-select 的 `shell` + 官方
 `pwsh` 兜底(shell-select 在场时其请求缝隐藏 `pwsh`),POSIX 为官方 `bash`
-(shell-select 在 POSIX 全部行停用)。其余第三方插件注入的工具(检索、浏览器
+(shell-select 在 POSIX 全部行停用)。`apply_patch`/`timeline_tasks`/`timeline_pull`
+属官方语义插件工具,跨平台列入出厂白名单;其余第三方插件注入的工具(检索、浏览器
 cdp 等)一律不在默认内,出厂即延迟加载,由用户在卡片中按需勾选。
 
 volatile 字段热改即时收敛(`loader/volatile-update`),不重启;新工具注册/
