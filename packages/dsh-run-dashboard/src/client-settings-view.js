@@ -1,4 +1,4 @@
-// 设置区:执行目标、SDK、日志内存上限、环境探测。
+// 设置区:SDK、执行目标、日志内存上限、环境探测。
 //
 // 这里只做渲染与手势,数据面全部经注入的 request 走 /targets、/sdks、/settings、/environments。
 // 与面板共用同一套 rd-* 样式,不自带样式表。
@@ -368,7 +368,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
   const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon })
   const DockerServers = createDockerServers({ h, hooks, request, toolIcon })
   return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
-    const [activeTab, setActiveTab] = useState('targets')
+    const [activeTab, setActiveTab] = useState('sdks')
     const [targets, setTargets] = useState([])
     const [sdks, setSdks] = useState([])
     const [sdkTest, setSdkTest] = useState(null)
@@ -1074,13 +1074,13 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const targetsContent = corrupted === null ? management('已有目标', targetRows ?? h('div', { className: 'rd-empty' }, '还没有执行目标'), '新建目标', newTargetForm)
       : [corrupted, targetRows ?? h('div', { className: 'rd-empty' }, '还没有执行目标')].filter(Boolean)
     const tabs = [
-      { id: 'targets', label: '执行目标', content: h('div', { key: 'targets-panel', className: 'rd-settings-column' }, [targetsContent, dockerManager]) },
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
         corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
           : [corrupted, sdkRows].filter(Boolean),
         h('details', { 'data-settings': 'sdk-templates' },
           h('summary', null, '管理命令模板'),
           activeTab === 'sdks' || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null)) },
+      { id: 'targets', label: '执行目标', content: h('div', { key: 'targets-panel', className: 'rd-settings-column' }, [targetsContent, dockerManager]) },
       { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
       { id: 'environment', label: '环境探测', content: environmentBlock },
     ]

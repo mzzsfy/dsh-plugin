@@ -5117,7 +5117,7 @@ ${confirmOverwriteText({
     const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon });
     const DockerServers = createDockerServers({ h, hooks, request, toolIcon });
     return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
-      const [activeTab, setActiveTab] = useState("targets");
+      const [activeTab, setActiveTab] = useState("sdks");
       const [targets, setTargets] = useState([]);
       const [sdks, setSdks] = useState([]);
       const [sdkTest, setSdkTest] = useState(null);
@@ -5827,7 +5827,6 @@ ${confirmOverwriteText({
       ]) : null;
       const targetsContent = corrupted === null ? management("已有目标", targetRows ?? h("div", { className: "rd-empty" }, "还没有执行目标"), "新建目标", newTargetForm) : [corrupted, targetRows ?? h("div", { className: "rd-empty" }, "还没有执行目标")].filter(Boolean);
       const tabs = [
-        { id: "targets", label: "执行目标", content: h("div", { key: "targets-panel", className: "rd-settings-column" }, [targetsContent, dockerManager]) },
         { id: "sdks", label: "SDK", content: h(
           "div",
           { className: "rd-settings-column" },
@@ -5839,6 +5838,7 @@ ${confirmOverwriteText({
             activeTab === "sdks" || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null
           )
         ) },
+        { id: "targets", label: "执行目标", content: h("div", { key: "targets-panel", className: "rd-settings-column" }, [targetsContent, dockerManager]) },
         { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock },
         { id: "environment", label: "环境探测", content: environmentBlock }
       ];

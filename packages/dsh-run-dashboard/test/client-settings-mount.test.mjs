@@ -886,7 +886,7 @@ test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿
   const tabs = [...view.document.querySelectorAll('[role="tablist"] [role="tab"]')]
   assert.deepEqual(
     tabs.map((tab) => tab.textContent),
-    ['执行目标', 'SDK', '日志内存上限', '环境探测'],
+    ['SDK', '执行目标', '日志内存上限', '环境探测'],
   )
   const check = (index) => {
     const visible = [...view.document.querySelectorAll('[role="tabpanel"]:not([hidden])')]
@@ -897,6 +897,8 @@ test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿
   }
   check(0)
   const readCalls = view.calls.length
+  await view.click(tabs[1])
+  check(1)
   await view.type(view.field('target-name'), '本地调试')
   assert.equal(view.field('target-name').value, '本地调试', '设置页输入框接受文字')
   await view.click(tabs[2])
@@ -907,6 +909,7 @@ test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿
     check(to)
     assert.equal(view.document.activeElement, tabs[to])
   }
+  await view.click(tabs[1])
   assert.equal(view.field('target-name').value, '本地调试')
   await view.click(tabs[2])
   assert.equal(logMemoryInput(view).value, '42')
