@@ -14,6 +14,7 @@ import { createService } from '../src/lib/service.mjs'
 import { rejectOf } from '../src/client-list/state.js'
 import { resolveTarget, buildInvocation, carrierInspectArgv, stopCarrierArgv } from '../src/lib/targets.mjs'
 import { sshHostControl, sshHostProbe } from '../src/lib/ssh-host.mjs'
+import { resolveSshHostAlias } from '../src/lib/ssh.mjs'
 import { deliveryCommand, receiverSource } from '../src/lib/project-delivery.mjs'
 import { ed25519HostKey } from './helpers/host-key.mjs'
 
@@ -555,4 +556,21 @@ test('SSH 指定密钥和用户证书：路径带空格，按用户名、端口�
   for (const invalid of [{ port: 0 }, { port: 65536 }, { username: '-o' }, { sshHost: '-o' }, { identityFile: 'relative' }, { certificateFile: 'bad\npath' }]) {
     assert.equal((await settingsStore.saveDockerServer({ ...draft, ...invalid })).ok, false)
   }
+})
+
+test('密码直连按 OpenSSH config 把别名解析成真实主机名,通配与未命中保持字面', () => {
+  const config = [
+    '# 注释行跳过',
+    'Host app3',
+    '  HostName app3.internal',
+    'Host dev11 dev14',
+    '  HostName 10.123.90.14',
+    'Host *',
+    '  HostName wildcard.invalid',
+  ].join('\n')
+  assert.equal(resolveSshHostAlias('dev14', config), '10.123.90.14')
+  assert.equal(resolveSshHostAlias('DEV14', config), '10.123.90.14')
+  assert.equal(resolveSshHostAlias('dev14.lan', config), 'dev14.lan')
+  assert.equal(resolveSshHostAlias('no-such', config), 'no-such')
+  assert.equal(resolveSshHostAlias('10.123.90.14', config), '10.123.90.14')
 })

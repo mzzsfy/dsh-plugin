@@ -2,9 +2,10 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { access, stat } from 'node:fs/promises'
+import { access, readFile, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { dockerServerInvalidField, validHost } from './docker-servers.mjs'
 
@@ -12,6 +13,33 @@ const TIMEOUT = 5000
 const VERSION = "docker version --format '{{.Server.Version}}'"
 const exec = promisify(execFile)
 const filePath = value => value.startsWith('~/') ? homedir().replaceAll('\\', '/') + value.slice(1) : value
+
+// ssh2 不读 OpenSSH 用户配置,密码直连前按其 config 把别名解析成真实主机名;解析不了按字面连接
+export function resolveSshHostAlias(host, text) {
+  if (typeof text !== 'string') return host
+  let matched = false
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line === '' || line.startsWith('#')) continue
+    const pair = line.match(/^(\S+)\s*(.*)$/)
+    const keyword = pair[1].toLowerCase()
+    const rest = pair[2].trim()
+    if (keyword === 'host') {
+      matched = rest.split(/\s+/).some(pattern => pattern !== '*' && fnmatchLike(pattern, host))
+      continue
+    }
+    if (matched && keyword === 'hostname') return rest
+  }
+  return host
+}
+
+const readSshHostAlias = async host => {
+  try {
+    return resolveSshHostAlias(host, await readFile(join(homedir(), '.ssh', 'config'), 'utf8'))
+  } catch { return host }
+}
+
+const fnmatchLike = (pattern, value) => new RegExp('^' + pattern.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('\\*', '.*').replaceAll('\\?', '.') + '$', 'i').test(value)
 
 export function sshArgv(server, command) {
   if (!validHost(server.sshHost) || server.auth === 'password' || (server.auth && dockerServerInvalidField({ name: 'ssh', transport: 'ssh', ...server }))) {
@@ -58,6 +86,7 @@ export function spawnSshCommand(server, command, passwordOf, input) {
     const password = server.hostFingerprint ? await passwordOf(server) : undefined
     if (server.hostFingerprint && !password) return fail('credentials-unavailable')
     if (ended) return
+    const host = server.auth === 'password' ? await readSshHostAlias(server.sshHost) : server.sshHost
     connection = new ssh2.Client()
     connection.on('error', error => {
       if (failure) finish(null, failure.reason, failure)
@@ -84,7 +113,7 @@ export function spawnSshCommand(server, command, passwordOf, input) {
         stream.end(input)
       })
     })
-    connection.connect({ host: server.sshHost, port: server.port, username: server.username,
+    connection.connect({ host, port: server.port, username: server.username,
       password, authHandler: password ? ['password'] : ['none'], readyTimeout: TIMEOUT,
       hostVerifier(key) {
         const hostFingerprint = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
