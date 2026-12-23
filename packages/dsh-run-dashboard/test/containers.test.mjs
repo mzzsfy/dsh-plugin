@@ -108,9 +108,10 @@ test('容器目标:本机 wslc 真的跑起来', async (t) => {
     return
   }
   await withWorkspace(async (dir) => {
-    const target = normalizeTarget({ type: 'wslc', image: NODE_IMAGE, cwd: '/work' })
+    const target = normalizeTarget({ type: 'wslc', image: NODE_IMAGE })
     const composed = composeCommand({ command: 'node', args: ['-e', 'console.log("wslc-container-ok")'], platform: 'posix' })
-    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, envOverrides: {}, platform: 'posix', hostEnv: process.env })
+    // 与生产调用一致:targetCwd/mountRoot 是目标内路径,宿主工作区经 cwd 挂载进去
+    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, hostWorkspace: dir, targetCwd: '/work', mountRoot: '/work', envOverrides: {}, platform: 'posix', hostEnv: process.env })
     assertMemoryLimit(invocation)
     const out = await runInvocation(invocation)
     assert.ok(out.includes('wslc-container-ok'), out)
@@ -124,9 +125,9 @@ test('容器目标:wslc 里工作目录挂进容器的就是配置的目录', as
     return
   }
   await withWorkspace(async (dir) => {
-    const target = normalizeTarget({ type: 'wslc', image: NODE_IMAGE, cwd: '/work' })
+    const target = normalizeTarget({ type: 'wslc', image: NODE_IMAGE })
     const composed = composeCommand({ command: 'pwd', args: [], platform: 'posix' })
-    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, envOverrides: {}, platform: 'posix', hostEnv: process.env })
+    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, hostWorkspace: dir, targetCwd: '/work', mountRoot: '/work', envOverrides: {}, platform: 'posix', hostEnv: process.env })
     assertMemoryLimit(invocation)
     const out = (await runInvocation(invocation)).trim()
     assert.equal(out, '/work', out)
@@ -140,9 +141,9 @@ test('容器目标:wslc 里跑非零退出,退出码传得出来', async (t) => 
     return
   }
   await withWorkspace(async (dir) => {
-    const target = normalizeTarget({ type: 'wslc', image: NODE_IMAGE, cwd: '/work' })
+    const target = normalizeTarget({ type: 'wslc', image: NODE_IMAGE })
     const composed = composeCommand({ command: 'node', args: ['-e', 'process.exit(5)'], platform: 'posix' })
-    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, envOverrides: {}, platform: 'posix', hostEnv: process.env })
+    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, hostWorkspace: dir, targetCwd: '/work', mountRoot: '/work', envOverrides: {}, platform: 'posix', hostEnv: process.env })
     assertMemoryLimit(invocation)
     await assert.rejects(async () => runInvocation(invocation), (error) => Number(error.status) === 5, '容器内退出码要原样传出')
   })
@@ -155,9 +156,9 @@ test('远程容器:dev17 经 SSH 跑 docker', async (t) => {
     return
   }
   await withWorkspace(async (dir) => {
-    const target = normalizeTarget({ type: 'docker-remote', sshHost: 'dev17', image: 'node:24-alpine', cwd: '/work', volumes: ['/tmp/dsh-target-test:/work:rw'] })
+    const target = normalizeTarget({ type: 'docker-remote', sshHost: 'dev17', image: 'node:24-alpine', volumes: ['/tmp/dsh-target-test:/work:rw'] })
     const composed = composeCommand({ command: 'node', args: ['-e', 'console.log("remote-container-ok")'], platform: 'posix' })
-    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, envOverrides: {}, platform: 'posix', hostEnv: process.env })
+    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, hostWorkspace: dir, targetCwd: '/work', mountRoot: '/work', envOverrides: {}, platform: 'posix', hostEnv: process.env })
     assertMemoryLimit(invocation)
     const out = await runInvocation(invocation)
     assert.ok(out.includes('remote-container-ok'), out)
@@ -171,9 +172,9 @@ test('远程容器:dev17 上非零退出码传得出来', async (t) => {
     return
   }
   await withWorkspace(async (dir) => {
-    const target = normalizeTarget({ type: 'docker-remote', sshHost: 'dev17', image: 'node:24-alpine', cwd: '/work', volumes: ['/tmp/dsh-target-test:/work:rw'] })
+    const target = normalizeTarget({ type: 'docker-remote', sshHost: 'dev17', image: 'node:24-alpine', volumes: ['/tmp/dsh-target-test:/work:rw'] })
     const composed = composeCommand({ command: 'node', args: ['-e', 'process.exit(6)'], platform: 'posix' })
-    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, envOverrides: {}, platform: 'posix', hostEnv: process.env })
+    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, hostWorkspace: dir, targetCwd: '/work', mountRoot: '/work', envOverrides: {}, platform: 'posix', hostEnv: process.env })
     assertMemoryLimit(invocation)
     await assert.rejects(async () => runInvocation(invocation), (error) => Number(error.status) === 6, '远程容器退出码要原样传出')
   })
