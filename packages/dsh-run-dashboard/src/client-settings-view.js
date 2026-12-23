@@ -51,7 +51,6 @@ export function logMemoryFailureText(reply) {
 // 旧类型仍保留在字段表里用于已有目标回显。
 export const TARGET_TYPES = Object.freeze(['ssh', 'wsl-bare', DOCKER_TARGET_TYPE])
 export const LEGACY_TARGET_TYPES = Object.freeze(['docker-local', 'docker-remote'])
-const ALL_TARGET_TYPES = Object.freeze([...TARGET_TYPES, ...LEGACY_TARGET_TYPES])
 
 export const TARGET_FIELDS = Object.freeze({
   local: [],
@@ -860,32 +859,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
 
     const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
       h('div', { key: 'row-1', className: 'rd-field-row' }, [
-        h('label', { key: 'type', className: 'rd-field' }, [
-          h('span', { key: 'label', className: 'rd-field-label' }, '类型'),
-          h('select', {
-            key: 'select',
-            className: 'rd-input',
-            value: targetDraft.type,
-            'data-settings': 'target-type',
-            onChange: (event) => {
-              const type = event.target.value
-              const fallback = type === DOCKER_TARGET_TYPE && !targetDraft.serverId && dockerServersLoaded
-                && dockerServers.some(item => item.serverId === 'local') ? 'local' : targetDraft.serverId
-              const serverId = type === 'ssh' && ['local', 'wslc'].includes(fallback) ? '' : fallback
-              setTargetDraft({ ...targetDraft, type, serverId })
-              // 类型决定分组:选类型时把二级 tab 切到该类型所在分组
-              const groupOfType = visibleGroups.find((group) => group.types.includes(type))
-              if (groupOfType !== undefined) setEnvironmentTab(groupOfType.id)
-              setDockerManagerOpen(false)
-              setHighlightedTargetId(null)
-            },
-          }, [
-            ...groupTypeOptions(activeGroup).map((type) => h('option', { key: type, value: type }, TARGET_TYPE_LABELS[type] ?? type)),
-            ...(ALL_TARGET_TYPES.includes(targetDraft.type) && groupTypeOptions(activeGroup).includes(targetDraft.type) === false
-              ? [h('option', { key: targetDraft.type, value: targetDraft.type }, TARGET_TYPE_LABELS[targetDraft.type] ?? targetDraft.type)]
-              : []),
-          ]),
-        ]),
         textField(targetDraft.name, (value) => { setTargetDraft({ ...targetDraft, name: value }); setHighlightedTargetId(null) }, '名称', 'name', { placeholder: '可选', dataSettings: 'target-name' }),
       ]),
       h('div', { key: 'row-2', className: 'rd-field-row' },

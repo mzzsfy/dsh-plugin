@@ -741,13 +741,12 @@ test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试
   assert.equal(view.calls.filter((call) => call.path === '/targets' && call.method === 'POST').length, 1, '修复后重试成功')
 })
 
-test('设置区:本机是隐含默认，不在新建类型下拉里', async (t) => {
+test('设置区:没有新建类型下拉，类型随分组 tab，本机是隐含默认', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  const options = [...view.field('target-type').querySelectorAll('option')].map(option => option.value)
-  assert.equal(options.includes('local'), false, '本机不列为可新建的运行环境')
-  assert.equal(options.includes('ssh'), true)
-  assert.equal(view.field('target-type').value, 'ssh', '默认停在 SSH 主机，点按钮前需选连接')
+  assert.equal(view.field('target-type'), null, '类型由分组 tab 决定，表单不再有类型下拉')
+  const serverOptions = [...view.field('target-serverId').querySelectorAll('option')].map(option => option.value)
+  assert.equal(serverOptions.includes('local'), false, '远程服务器不选本机 Docker')
 })
 
 test('设置区:容器类目标的占位提示与提交字段跟随类型联动', async (t) => {
