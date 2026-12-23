@@ -239,6 +239,22 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
   assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(String(write.body)).target, 'sshHost'), false)
 })
 
+test('执行目标页二级 tab:分组与 SSH 连接页分开,SSH 连接页只列 SSH 连接', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('执行目标'))
+  const subtabs = [...view.host.querySelectorAll('[aria-label="运行环境分组"] [role="tab"]')].map(tab => tab.textContent)
+  assert.deepEqual(subtabs, ['远程服务器', '容器', 'WSL 发行版', 'SSH 连接'])
+  await view.click(view.field('target-tab-connections'))
+  assert.ok(view.field('ssh-connections-page') !== null, '连接管理独立成页')
+  assert.equal(view.field('target-type'), null, '连接页不显示新建运行环境表单')
+  const ids = [...view.host.querySelectorAll('[data-docker-server-id]')].map(node => node.getAttribute('data-docker-server-id'))
+  assert.deepEqual(ids, ['ssh-dev'], '连接页不列本机 Docker')
+  await view.click(view.field('target-tab-remote'))
+  assert.equal(view.field('docker-servers-manage'), null, 'SSH 表单下不再有内联管理入口')
+})
+
 test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层页签', async t => {
   const state = baseState()
   const view = await mount(state)
@@ -292,8 +308,9 @@ test('SSH 连接管理:勾选作为运行环境随保存提交,未勾选不勾,�
   const view = await mount(state)
   t.after(() => view.dispose())
   await view.click(view.button('执行目标'))
-  // 远程服务器分组默认 SSH 主机:直接进管理器
-  await view.click(view.field('docker-servers-manage'))
+  // SSH 连接管理是独立的二级 tab 页,不在新建表单下内联展开
+  assert.equal(view.field('docker-servers-manage'), null, 'SSH 远程服务器表单不再有内联管理按钮')
+  await view.click(view.field('target-tab-connections'))
   await view.click(view.field('docker-server-new'))
   const check = () => view.field('docker-server-as-environment')
   assert.ok(check() !== null, 'SSH 连接表单有「作为运行环境」勾选')
@@ -306,8 +323,7 @@ test('SSH 连接管理:勾选作为运行环境随保存提交,未勾选不勾,�
   const saveCall = view.calls.filter(call => call.path === '/docker-servers' && call.method === 'POST').at(-1)
   assert.equal(JSON.parse(String(saveCall.body)).asEnvironment, true, '勾选随保存发送')
   assert.ok(view.calls.filter(call => call.path === '/targets' && call.method === 'GET').length >= 2, '保存后重读目标列表')
-  assert.equal(view.field('docker-manager'), null, 'SSH 模式保存后收起管理区')
-  await view.click(view.field('docker-servers-manage'))
+  assert.ok(view.field('docker-servers') !== null, 'SSH 连接页保存后仍在,不回退')
   // 服务端同一次保存会建 ssh 目标:选中该连接时回显勾选
   assert.equal(state.targets.length, 1, '勾选后在目标列表有对应 ssh 目标')
   await view.click(view.field('docker-server-ssh-dev'))
