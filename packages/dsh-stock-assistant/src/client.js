@@ -488,8 +488,8 @@ window.__ModuleLoader__.load({
       }),
     })
     // 市场名与短名: 身份行用短名, 设置页与下拉用全名; 缺市场时回落到宿主下发的 market 代码
-    const BROWSE_MARKETS = { XSHG: '沪 A', XSHE: '深 A', XHKG: '港股', XNAS: '纳斯达克', XNYS: '纽交所', XJPX: '日本', XKRX: '韩国', XLON: '英国', BINANCE: '币安', LBANK: 'LBank' }
-    const MARKET_LABEL = { XSHG: '沪', XSHE: '深', XHKG: '港', XNAS: '美', XNYS: '美', XJPX: '日', XKRX: '韩', XLON: '英', BINANCE: '币', LBANK: 'LB' }
+    const BROWSE_MARKETS = { XSHG: '沪 A', XSHE: '深 A', XHKG: '港股', XNAS: '纳斯达克', XNYS: '纽交所', XJPX: '日本', XKRX: '韩国', XLON: '英国', BINANCE: '币安', LBANK: 'LBank', OTHER: '其他' }
+    const MARKET_LABEL = { XSHG: '沪', XSHE: '深', XHKG: '港', XNAS: '美', XNYS: '美', XJPX: '日', XKRX: '韩', XLON: '英', BINANCE: '币', LBANK: 'LB', OTHER: '其他' }
     // 品种只用于显示: 身份由交易所与代码确定, 同市场的股票与场内基金共用代码空间, 与宿主 species 同一套代码空间规则
     // 只标场内基金——虚拟币市场的短名本身已是「币」, 再标一次是重复; 港/日/韩/英无稳定代码空间时一律不猜
     const SPECIES_RULES = { XSHG: ['51', '52', '56', '58'], XSHE: ['15', '16', '18'], XNAS: ['SPY', 'QQQ', 'IWM', 'DIA'], XNYS: ['SPY'] }
@@ -3991,7 +3991,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ssb-panel-head' }, h('h2', null, '添加自选'), h('div', { className: 'ssb-toolbar' }, h(Button, { onClick: () => runtime.updateView({ view: 'list' }) }, '返回自选'))),
         h('div', { className: 'ssb-panel-body' },
           h('div', { className: 'ssb-form-row' },
-            h('div', { className: 'ssb-field' }, h('span', null, '市场'), h(Select, { value: view.searchMarket || 'all', label: '市场', options: [['all', '全部'], ['XSHG', '沪A股'], ['XSHE', '深A股'], ['XHKG', '港股'], ['XNAS', '美股(NASDAQ)'], ['XNYS', '美股(NYSE)'], ['XJPX', '日经'], ['XKRX', '韩证'], ['XLON', '伦敦'], ['BINANCE', '币安(USDT)'], ['LBANK', 'LBank(USDT)']].map(([value, label]) => ({ value, label })), onChange: value => runtime.updateView({ searchMarket: value }) })),
+            h('div', { className: 'ssb-field' }, h('span', null, '市场'), h(Select, { value: view.searchMarket || 'all', label: '市场', options: [['all', '全部'], ['XSHG', '沪A股'], ['XSHE', '深A股'], ['XHKG', '港股'], ['XNAS', '美股(NASDAQ)'], ['XNYS', '美股(NYSE)'], ['XJPX', '日经'], ['XKRX', '韩证'], ['XLON', '伦敦'], ['BINANCE', '币安(USDT)'], ['LBANK', 'LBank(USDT)'], ['OTHER', '其他(汇率/贵金属)']].map(([value, label]) => ({ value, label })), onChange: value => runtime.updateView({ searchMarket: value }) })),
             h('label', { className: 'ssb-search-label' }, '搜索名称、代码或拼音首字母', h('input', { type: 'search', autoFocus: true, value: view.query, placeholder: '例如 600519、茅台、腾讯、AAPL', onChange: e => runtime.search(e.target.value), onCompositionStart: () => runtime.composition(true), onCompositionEnd: () => runtime.composition(false), onKeyDown: e => {
           if (e.nativeEvent?.isComposing || state.composing) return
           const at = visible.findIndex(c => c.id === view.selectedId)

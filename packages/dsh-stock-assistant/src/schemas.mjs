@@ -170,6 +170,8 @@ export const TREND_ROUTE_MIGRATION = 2
 // 有板块来源的市场: 新浪只覆盖沪深, 其余市场没有免凭据来源, 不为它们造路由
 export const FLOW_MARKET_LIST = ['XSHG', 'XSHE']
 export const FLOW_ROUTE_MIGRATION = 3
+// 其他市场(OTHER)上线前固化下来的配置里没有它的路由: 与板块迁移同一套做法, 按适配器声明补齐
+export const OTHER_ROUTE_MIGRATION = 4
 export const controlSchema = z.object({ revision: z.number().int().nonnegative(), routingRevision: z.number().int().nonnegative(), routeMigration: z.number().int().nonnegative().default(0), watchlist: z.object({ order: z.array(z.string()).max(100), items: z.record(z.string(), securitySchema.safeExtend({ alias: z.string(), pinned: z.boolean(), marks: marksSchema, quantity: quantitySchema, tags: z.array(tagName).max(MAX_TAGS).refine(list => new Set(list).size === list.length, '标签不能重复').default([]) })) }), preferences: preferencesSchema, providers: z.array(providerSchema), routes: z.array(routeSchema), operations: z.array(z.object({ id: z.uuid(), hash: z.string(), at: z.number(), result: z.object({ revision: z.number() }).passthrough(), action: z.string() })).max(256) }).superRefine((control, ctx) => {
   const w = control.watchlist
   if (new Set(w.order).size !== w.order.length || w.order.length !== Object.keys(w.items).length || w.order.some(id => w.items[id]?.id !== id)) ctx.addIssue({ code: 'custom', message: '自选序列与证券不一致' })
@@ -325,6 +327,8 @@ export const defaultConfig = () => {
   const route = (market, capability, primary, fallback = null) => ({ id: `${market.toLowerCase()}-${capability}`, capability, market, primaryInstanceId: primary, fallbackInstanceIds: fallback ? [fallback] : [], failoverMode: fallback ? 'network' : 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
   const equityMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].instrument === 'equity')
   const cryptoMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].instrument === 'crypto')
+  // 复合市场(汇率与贵金属)只有东财一个免凭据来源: 目录/搜索/报价/K线/分时全部指到同一实例
+  const compositeMarkets = Object.keys(MARKET_META).filter(market => MARKET_META[market].composite)
   const routes = [
     ...equityMarkets.flatMap(market => [
       route(market, 'catalog', sinaCatalogMarkets.has(market) ? 'sn-backup' : 'em-default'),
@@ -339,6 +343,7 @@ export const defaultConfig = () => {
     ]),
     // 虚拟币没有远程联想搜索, 搜索走本地目录; 目录/报价/K线/分时按市场配到各自的免凭据源
     ...cryptoMarkets.flatMap(market => ['catalog', 'quotes', 'kline', 'trend'].map(capability => route(market, capability, market === 'BINANCE' ? 'bn-spot' : 'lb-spot'))),
+    ...compositeMarkets.flatMap(market => ['catalog', 'search', 'quotes', 'kline', 'trend'].map(capability => route(market, capability, 'em-default'))),
     // 快讯是全局能力, 不绑市场: market/instrument 只作占位(取沪深), 语义上由 capability 决定
     route('XSHG', 'info', 'em-default'),
   ]
@@ -346,4 +351,4 @@ export const defaultConfig = () => {
   for (const entry of routes) if (entry.capability === 'info') entry.id = 'info-global'
   return { providers, routes }
 }
-export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: FLOW_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED, requestLog: DEFAULT_REQUEST_LOG, floatFontScale: DEFAULT_FLOAT_FONT_SCALE, jumpSensitivity: DEFAULT_JUMP_SENSITIVITY }, ...defaultConfig(), operations: [] })
+export const initialControl = () => ({ revision: 0, routingRevision: 0, routeMigration: OTHER_ROUTE_MIGRATION, watchlist: { order: [], items: {} }, preferences: { refreshSeconds: 15, colorMode: 'red-up', floatRefreshSeconds: DEFAULT_FLOAT_REFRESH_SECONDS, toolEnabled: DEFAULT_TOOL_ENABLED, requestLog: DEFAULT_REQUEST_LOG, floatFontScale: DEFAULT_FLOAT_FONT_SCALE, jumpSensitivity: DEFAULT_JUMP_SENSITIVITY }, ...defaultConfig(), operations: [] })

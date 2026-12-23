@@ -12,7 +12,7 @@ import { finnhub } from './providers/finnhub.mjs'
 import { binance } from './providers/binance.mjs'
 import { lbank } from './providers/lbank.mjs'
 import { openState, digest } from './state.mjs'
-import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, FLOW_ROUTE_MIGRATION, FLOW_MARKET_LIST, tickPeriodMs } from './schemas.mjs'
+import { parseConfiguration, preferencesSchema, defaultConfig, klineQuerySchema, refreshSecuritiesSchema, CAPABILITIES, TREND_ROUTE_MIGRATION, FLOW_ROUTE_MIGRATION, OTHER_ROUTE_MIGRATION, FLOW_MARKET_LIST, tickPeriodMs } from './schemas.mjs'
 import { createWatchlistService } from './service.mjs'
 import { mergePortfolio, exportPortfolio } from './portfolio.mjs'
 import { createBudget } from './budget.mjs'
@@ -165,6 +165,7 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 补齐失败不该让整个面板躺下(面板可用性高于分时), 记下原因继续, 与目录预热同构
     try { await ensureTrendRoutes() } catch (e) { ensureError = { message: `分时来源补齐失败：${e.message}`, at: now() } }
     try { await ensureFlowRoutes() } catch (e) { ensureError = { message: `板块来源补齐失败：${e.message}`, at: now() } }
+    try { await ensureOtherRoutes() } catch (e) { ensureError = { message: `其他市场来源补齐失败：${e.message}`, at: now() } }
     await refreshCredentialPresence(false)
     // 自选行情只需要对应市场的日历；证券目录由明确的浏览或手动请求触发。
     ensureCaches = () => {
@@ -479,6 +480,26 @@ export async function createApplication({ storageDomain, providers = [tushare, t
     // 一条也补不出来说明只是暂时没有板块源: 不烧迁移标记, 之后装上能声明 flow 的源还能自动补
     if (!missing.length) return
     await state.mutate({ operationId: randomUUID(), expectedRevision: control.revision, action: 'flow-routes', payload: { added: missing.map(r => r.id) } }, current => ({ ...current, routeMigration: FLOW_ROUTE_MIGRATION, routes: [...current.routes, ...missing], routingRevision: current.routingRevision + 1 }))
+  }
+
+  // 其他市场(OTHER)上线前的存量配置没有该市场的路由: 按适配器声明补齐目录/搜索/报价/K线/分时, 与板块迁移同构。
+  // 一条也补不出来说明只是暂时没有能承接的源, 不烧迁移标记
+  async function ensureOtherRoutes() {
+    const control = state.get()
+    if (control.routeMigration >= OTHER_ROUTE_MIGRATION) return
+    const declared = registry.descriptors()
+    const capable = (instance, capability, market) => {
+      const descriptor = declared.find(d => d.adapterId === instance.adapterId)
+      return supportsTarget(descriptor, capability, market)
+    }
+    const missing = []
+    for (const market of Object.keys(MARKET_META).filter(name => MARKET_META[name].composite)) for (const capability of ['catalog', 'search', 'quotes', 'kline', 'trend']) {
+      if (control.routes.some(r => r.market === market && r.capability === capability)) continue
+      const target = control.providers.find(instance => instance.enabled !== false && capable(instance, capability, market))
+      if (target) missing.push({ id: `${market.toLowerCase()}-${capability}`, capability, market, primaryInstanceId: target.id, fallbackInstanceIds: [], failoverMode: 'off', maxDelaySeconds: null, acceptUnknownDelay: true })
+    }
+    if (!missing.length) return
+    await state.mutate({ operationId: randomUUID(), expectedRevision: control.revision, action: 'other-routes', payload: { added: missing.map(r => r.id) } }, current => ({ ...current, routeMigration: OTHER_ROUTE_MIGRATION, routes: [...current.routes, ...missing], routingRevision: current.routingRevision + 1 }))
   }
 
   // 分时离线兜底: 只续在当日真实分时后面。

@@ -1,8 +1,7 @@
 // 每市场的币种/时区/价格精度/代码形态/探针门控——securitySchema 与 makeSecurity 的派生源(来源标注见 design.md)
 // sessions 是该市场连续竞价的时段(市场本地时间), 用来判断报价此刻处在交易中/午休/休市;
 // 只描述周内时点, 法定节假日仍以数据本身(最后一根K线的日期)为准。
-// instrument 决定证券身份的第二段: 股票市场恒 equity, 虚拟币市场恒 crypto(由 marketStateOf 与 schema 共用)。
-// 虚拟币展示档: 报价粒度量级决定要几位小数才够读(见 priceScaleOf)
+// instrument 决定证券身份的第二段: 股票市场恒 equity, 虚拟币市场恒 crypto; 复合市场(OTHER)按代码推导(见 instrumentOf)
 export const cryptoDisplayScale = tickScale => {
   if (tickScale <= 2) return 2
   return Math.min(6, tickScale - 1)
@@ -25,8 +24,18 @@ export const MARKET_META = {
   // 精度按 accuracy.do 逐对(上限 12)
   // 缺省精度是展示口径(2 位), 上限 12 位供逐对目录下发: 把上限当缺省会渲染出 12 位小数
   LBANK: { instrument: 'crypto', currency: 'USDT', timezone: 'Asia/Shanghai', priceScale: 2, priceScaleRange: [0, 12], continuous: true, codePattern: /^[A-Z0-9]{1,18}USDT$/, verifiedByDefault: true, tag: 'LBank' },
+  // 其他: 东财多市场号(118 上海金交所与期交所贵金属、133 外汇、101 国际期货)合成的一个市场
+  // 品种按代码空间推导: 六位字母货币对为外汇, 其余为金属; 精度逐证券由来源给出(f59), 8 位是上限
+  // 时段无法按统一交易日描述(外汇近 7x24、上金所日盘+夜盘、COMEX 跨日), 不设 sessions: 状态为 unknown, 采集按刷新档位持续
+  OTHER: { instrument: 'metal', composite: true, currency: 'CNY', timezone: 'Asia/Shanghai', priceScale: 2, priceScaleRange: [0, 8], codePattern: /^[A-Za-z][A-Za-z0-9]{2,11}$/, verifiedByDefault: true, tag: '其他' },
 }
-export const INSTRUMENTS = [...new Set(Object.values(MARKET_META).map(meta => meta.instrument))]
+// 品种全集: 市场默认品种 + 复合市场按代码推导出的额外品种(etf 只是展示品种, 不进身份)
+export const INSTRUMENTS = [...new Set([...Object.values(MARKET_META).map(meta => meta.instrument), 'forex'])]
+// 六位货币对代码是外汇, 其余复合市场代码是金属; 货币对计价币随代码而定, 不能按市场币种派生
+const FOREX_CODE = /^[A-Z]{6}$/
+export const isForexCode = code => FOREX_CODE.test(String(code || ''))
+// 品种推导: 复合市场按代码分外汇/金属, 其他市场恒为市场默认品种
+export const instrumentOf = (exchange, code) => MARKET_META[exchange]?.composite ? (isForexCode(code) ? 'forex' : 'metal') : MARKET_META[exchange]?.instrument
 export const priceScaleAllowed = (meta, scale) => Number.isInteger(scale) && meta.priceScaleRange ? scale >= meta.priceScaleRange[0] && scale <= meta.priceScaleRange[1] : scale === meta.priceScale
 // 可交易精度换算成展示精度: 有分档的市场(虚拟币)读几位小数取决于价格量级, 不能把逐对精度原样当展示位
 export const priceScaleOf = (meta, tickScale) => meta?.priceScaleBand ? meta.priceScaleBand(tickScale) : tickScale
@@ -155,8 +164,8 @@ export function sessionStateOf(exchange, nowMs) {
 }
 
 // 证券身份只用交易所与代码: 同号证券分属不同交易所时天然分开, 同交易所内的股票与场内基金共用身份空间。
-// instrument 缺省取该市场的默认标签, 调用方只有在明确知道品种时才需要传来。
-export function securityId(exchange, code, instrument = MARKET_META[exchange]?.instrument) {
+// instrument 缺省由市场与代码推导, 调用方只有在明确知道品种时才需要传来。
+export function securityId(exchange, code, instrument = instrumentOf(exchange, code)) {
   const meta = MARKET_META[exchange]
   if (!meta || typeof code !== 'string' || !meta.codePattern.test(code) || !instrument) throw new Error('不支持的证券身份')
   return `${exchange}:${instrument}:${code}`
@@ -253,7 +262,8 @@ export function makeSecurity(exchange, code, officialName, extra = {}) {
   const tickScale = priceScaleAllowed(meta, extra.priceScale) ? extra.priceScale : meta.priceScale
   const priceScale = priceScaleOf(meta, tickScale)
   // 摊平在末尾: extra 里原样的可交易精度不能覆盖换算后的展示位
-  return { ...extra, ...{ id: securityId(exchange, code), exchange, code, officialName, instrument: meta.instrument, currency: meta.currency, timezone: meta.timezone, priceScale, listingStatus: 'listed' } }
+  const instrument = instrumentOf(exchange, code)
+  return { ...extra, ...{ id: securityId(exchange, code, instrument), exchange, code, officialName, instrument, currency: meta.currency, timezone: meta.timezone, priceScale, listingStatus: 'listed' } }
 }
 
 // 成交量单位换算: 沪深来源按手报价(1 手 = 100 股), 港美来源直接给股。对外统一按股呈现。
@@ -270,4 +280,3 @@ export class StockError extends Error {
   }
 }
 export const fail = (code, message, status = 400, extra = {}) => { throw new StockError(code, message, status, extra) }
-
