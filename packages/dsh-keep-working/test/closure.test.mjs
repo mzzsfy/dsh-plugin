@@ -7,12 +7,14 @@ import {
   assistantText,
   closureVerdict,
   declaredClosure,
+  hasUnconsumedToolResult,
   humanInitiatedTurn,
   lastAssistantText,
   matchMarker,
   tailAssistantText,
   turnInitiator,
   turnSlice,
+  turnSnapshot,
 } from '../src/closure.mjs'
 
 const TURN = 7
@@ -253,6 +255,21 @@ test('tailAssistantText 只看末条 assistant 消息', () => {
   // 前面交代过、末步只剩思考:仍算没交代
   assert.equal(tailAssistantText([assistant(1, TURN, '先说明'), assistantReasoning(2, TURN)], TURN), '')
   assert.equal(tailAssistantText([], TURN), '')
+})
+
+test('未消费工具结果只匹配末条 assistant 之后的批次，任一调用均可单独核对', () => {
+  const result = (seq, toolCallId) => event(seq, 'tool/result', {
+    turn: TURN, message: { role: 'tool', toolCallId, isError: false, content: [] },
+  })
+  const events = [turnStart(0, TURN), assistantToolOnly(1, TURN), result(2, 'old'),
+    assistantToolOnly(3, TURN), result(4, 'first'), result(5, 'last')]
+  const snapshot = turnSnapshot(events, TURN)
+  assert.equal(hasUnconsumedToolResult(snapshot), true)
+  assert.equal(hasUnconsumedToolResult(snapshot, 'first'), true)
+  assert.equal(hasUnconsumedToolResult(snapshot, 'last'), true)
+  assert.equal(hasUnconsumedToolResult(snapshot, 'old'), false)
+  events.push(assistant(6, TURN, '已读取'))
+  assert.equal(hasUnconsumedToolResult(turnSnapshot(events, TURN)), false)
 })
 
 test('turnInitiator 跳过非真人来源取真人消息', () => {

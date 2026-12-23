@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 
 import { resolveConfig } from '../src/config.mjs'
 import { createEngine, MAX_SESSION_STATES } from '../src/engine.mjs'
+import { bootBacklog } from '../src/inbox.mjs'
+import { tailVerdict } from '../src/scan.mjs'
 
 const TURN = 1
 const START_TIME = 1_000_000
@@ -207,6 +209,7 @@ function createHarness({ origin, header, config: overrides, probe, observe, onOb
     emit,
     emitStatus,
     emitAgentDisposed: (target) => handlers.get('agent/disposed')?.({ agent: target }),
+    conclude: (callId) => handlers.get('tools/result')?.({ agent, callId }, { concludesTurn: true }),
     sent,
     steered,
     delivered,
@@ -253,6 +256,167 @@ const tickRecovery = async (h) => {
 }
 
 const unknownFailure = { kind: 'error', error: { code: 'CUSTOM_UNHANDLED', message: 'fixture_unhandled' } }
+
+for (const reason of ['error', 'silent', 'closure']) {
+  test(`恢复边界：${reason} 等待期间热调资格，探测返回也不能用旧决定`, async () => {
+    let release
+    const { goals, writes } = trackGoals(() => ({ id: 'goal', revision: 1, phase: 'paused' }))
+    const config = { enforceClosure: true, resumeSilentTurns: true, pauseWhenOffline: true }
+    const h = createHarness({ goals, config, probe: () => new Promise(resolve => { release = resolve }) })
+    h.emit(turnStart(0, TURN))
+    h.emit(userMessage(1))
+    if (reason === 'closure') h.emit(assistant(2, TURN, '在做'))
+    await h.emit(turnEnd(3, TURN, reason === 'error' ? unknownFailure : { kind: 'completed' }))
+    await tickRecovery(h)
+    const change = { error: { maxGoalFailures: 1 }, silent: { resumeSilentTurns: false }, closure: { enforceClosure: false } }
+    h.engine.updateConfig(resolveConfig({ ...config, ...change[reason] }))
+    release(true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(h.sent, [])
+    assert.deepEqual(writes, [])
+    assert.equal(h.engine.ownsRecovery('s1'), reason === 'error', '到顶时仍需阻止冷扫绕过')
+    h.engine.updateConfig(resolveConfig(config))
+    assert.equal(h.engine.ownsRecovery('s1'), false, '放宽限制不复活旧决定')
+  })
+}
+
+for (const argumentsDelta of ['{', '']) test(`恢复边界：截断后仅持久流保留工具${argumentsDelta ? '参数' : 'ID'}`, async () => {
+  const h = createHarness({ config: { maxGoalFailures: 1 } })
+  h.emit(turnStart(0, TURN))
+  const cut = assistant(1, TURN, '')
+  cut.data.message.content = []
+  cut.data.stream.push({ chunk: { type: 'tool-call-delta', id: 'c1', argumentsDelta } },
+    { chunk: { type: 'finish', reason: { kind: 'max-tokens' } } })
+  h.emit(cut)
+  await h.emit(turnEnd(2, TURN, { kind: 'max-tokens' }))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, argumentsDelta ? 1 : 0)
+})
+
+test('恢复边界：截断续步末批工具主动交还控制权，不再补发', async () => {
+  const h = createHarness()
+  h.emit(turnStart(0, TURN))
+  const cut = assistant(1, TURN, '没写完')
+  cut.data.stream.push({ chunk: { type: 'finish', reason: { kind: 'max-tokens' } } })
+  h.emit(cut)
+  h.emit(assistant(2, TURN, ''))
+  h.emit(toolCall(3, TURN, 'review'))
+  h.conclude('c-3')
+  h.emit(event(4, 'tool/result', { turn: TURN, step: 2, message: { toolCallId: 'c-3' } }))
+  const end = turnEnd(5, TURN, { kind: 'max-tokens' })
+  await h.emit(end)
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 0)
+  assert.equal(h.engine.ownsRecovery('s1', [end]), true)
+  h.emit(turnStart(6, TURN + 1))
+  await h.emit(turnEnd(7, TURN + 1, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
+
+for (const kind of ['completed', 'max-tokens']) {
+  test(`恢复边界：工具主动交还后立刻换代，${kind} 不能重投`, async () => {
+    const records = new Map()
+    const journal = { list: () => [...records.values()], put(entry) { records.set(entry.id, entry) }, remove(id) { records.delete(id) } }
+    const old = createHarness({ journal })
+    old.emit(turnStart(0, TURN))
+    old.emit(toolCall(1, TURN, 'review'))
+    old.conclude('c-1')
+    old.emit(event(2, 'tool/result', { turn: TURN, step: 1, message: { toolCallId: 'c-1' } }))
+    const ended = old.emit(turnEnd(3, TURN, { kind }))
+    old.engine.dispose(true)
+    const h = createHarness({ journal })
+    h.session.events.push(...old.session.events)
+    await ended
+    await drainRecovery(h)
+    assert.deepEqual(h.delivered, [])
+    assert.equal(h.engine.ownsRecovery('s1', h.session.events), true)
+  })
+}
+
+test('恢复边界：新真人任务不继承上个决定的离线放行次数', async () => {
+  const h = createHarness({ config: { pauseWhenOffline: true }, probe: () => false })
+  await h.emit(turnEnd(0, TURN, unknownFailure))
+  await drainRecovery(h, 19)
+  assert.equal(h.sent.length, 0)
+  h.emit(turnStart(1, TURN + 1))
+  h.emit(userMessage(2))
+  await h.emit(turnEnd(3, TURN + 1, unknownFailure))
+  await tickRecovery(h)
+  assert.equal(h.sent.length, 0)
+  await drainRecovery(h, 19)
+  assert.equal(h.sent.length, 1)
+})
+
+test('恢复边界：宿主不等待 turn/end 异步监听，紧接的新回合不能吞掉中间成功', async () => {
+  const h = createHarness({ config: { maxGoalFailures: 2 } })
+  h.emit(turnStart(0, 1))
+  await h.emit(turnEnd(1, 1, unknownFailure))
+  await drainRecovery(h)
+  h.emit(turnStart(2, 2))
+  h.emit(assistant(3, 2, '完成\nTASK_DONE'))
+  const old = h.emit(turnEnd(4, 2, { kind: 'completed' }))
+  h.emit(turnStart(5, 3))
+  await h.emit(turnEnd(6, 3, unknownFailure))
+  await old
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 2)
+})
+
+test('恢复边界：回执列表不完整，单项复读只占有原边界', () => {
+  let unavailable = true
+  const journal = {
+    list(onError) { onError(Error('不可枚举')); return [] }, has: () => true,
+    get(id) { if (unavailable) throw Error('路径忙'); return { id, turn: TURN, seq: 0, dueAt: START_TIME } },
+  }
+  const h = createHarness({ journal })
+  const first = turnEnd(0, TURN, unknownFailure)
+  const history = [first, turnStart(1, TURN + 1), turnEnd(2, TURN + 1, unknownFailure)]
+  assert.equal(h.engine.ownsRecovery('s1', history), 'retry')
+  unavailable = false
+  assert.equal(h.engine.ownsRecovery('s1', [first]), true)
+  assert.equal(h.engine.ownsRecovery('s1', history), false)
+  h.engine.dispose()
+})
+
+test('恢复边界：冷扫首次提交抛错，重查不消耗新引擎额度', async () => {
+  const h = createHarness({ config: { maxGoalFailures: 1 } })
+  const history = h.session.events
+  history.push(turnStart(0, 1), turnEnd(1, 1, unknownFailure))
+  assert.equal(h.engine.recoverFromScan('s1', history, 'cold', () => { throw Error('未提交') }), 'pending')
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+})
+
+test('恢复边界：回执和重试时间都写失败，换代后仍接回原决定', async () => {
+  const journalState = { changes: new Map() }
+  let fail = true
+  const journal = { list: () => [], put() { if (fail) throw Error('写失败') }, remove() {} }
+  const end = turnEnd(1, 1, unknownFailure)
+  const old = createHarness({ journal, journalState })
+  await old.emit(end)
+  old.engine.dispose()
+  fail = false
+  const h = createHarness({ journal, journalState })
+  h.session.events.push(end)
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.equal(journalState.changes.size, 0)
+})
+
+test('恢复边界：已撤销回执对账后可回收状态，冷扫仍认同一边界', async () => {
+  const entries = Array.from({ length: MAX_SESSION_STATES + 5 }, (_, i) => ({
+    id: `session-${i}`, cancelled: true, seq: 0, turn: TURN, dueAt: START_TIME,
+  }))
+  const end = turnEnd(0, TURN, unknownFailure)
+  const h = createHarness({ journal: { list: () => entries }, observe: id => ({ header: { id }, events: [end] }) })
+  await drainRecovery(h)
+  assert.ok(h.engine.stateCount() <= MAX_SESSION_STATES)
+  for (const { id } of entries) {
+    assert.equal(h.engine.ownsRecovery(id, [end]), true)
+    assert.equal(h.engine.ownsRecovery(id, [end, turnStart(1, TURN + 1)]), false)
+  }
+})
 
 // Given 回合因宿主释放 agent 被 disposed 且旧 agent 仍在注册表,
 // When 宽限期到点,
@@ -2508,6 +2672,111 @@ test('E-Q3f 步内收到子代理完成回报后请求失败，宽限后只领�
   assert.deepEqual(h.sent, [])
   assert.deepEqual(h.writes, [])
   assert.equal(h.engine.ownsRecovery(h.session.id), false)
+})
+
+for (const source of ['schedule', 'runtime-context', 'tool-jobs']) {
+  test(`恢复边界：宽限期新到 ${source} 被动通知不打断原回报`, async () => {
+    const h = parkedQueue()
+    h.step()
+    h.enqueue('report', 'subagent-settled')
+    await h.end()
+    h.enqueue('notice', source)
+    await drainRecovery(h)
+    assert.deepEqual(h.batches, [['report', 'notice']])
+    assert.deepEqual(h.sent, [])
+  })
+}
+
+test('恢复边界：运行中的后台任务完成通知，报错停队时实时和重启都可接回', async () => {
+  const h = parkedQueue()
+  h.step()
+  h.enqueue('job', 'tool-jobs')
+  await h.end()
+  assert.deepEqual(bootBacklog(h.session.events, 0), { nextTurn: [], nextStep: ['job'] })
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [['job']])
+  assert.deepEqual(h.sent, [])
+})
+
+test('恢复边界：宿主已领取 A 尚在组装步骤，此时注入的后台通知仍可接回', async () => {
+  const h = parkedQueue()
+  h.enqueue('A', 'user', 'next-turn')
+  const a = h.agent.inbox.nextTurn.shift()
+  h.emit(event(h.session.seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }))
+  h.enqueue('job', 'tool-jobs')
+  h.step()
+  h.emit(event(h.session.seq, 'user/message', a))
+  await h.end()
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [['job']])
+})
+
+test('恢复边界：已被收紧的额度否决的唤醒，放宽后换代不能复活', async () => {
+  const journalState = { changes: new Map() }
+  const h = parkedQueue({ journalState })
+  h.step()
+  h.enqueue('job', 'subagent-settled')
+  await h.end()
+  h.engine.updateConfig(resolveConfig({ maxGoalFailures: 1 }))
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [])
+  h.engine.updateConfig(resolveConfig())
+  h.engine.dispose(true)
+  assert.equal(journalState.wakes?.size ?? 0, 0)
+})
+
+test('恢复边界：空闲时被动注入的后台通知不能借旧错误独立点火', async () => {
+  const h = parkedQueue()
+  h.step()
+  await h.end()
+  h.enqueue('passive', 'tool-jobs')
+  await drainRecovery(h)
+  assert.deepEqual(h.delivered, [])
+  assert.equal(bootBacklog(h.session.events, 0), undefined)
+})
+
+for (const withB of [false, true]) {
+  test(`恢复边界：准备请求失败未写入 A，不能${withB ? '跳过 A 单独叫醒 B' : '只发继续'}`, async () => {
+    const h = parkedQueue()
+    h.enqueue('A', 'user', 'next-turn')
+    h.agent.inbox.nextTurn.shift()
+    h.emit(event(h.session.seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }))
+    h.step()
+    if (withB) h.enqueue('B', 'user', 'next-turn')
+    await h.end()
+    await drainRecovery(h)
+    assert.deepEqual(h.delivered, [])
+    assert.equal(h.batches.length, 0)
+    assert.equal(h.warnings.length, 1)
+    assert.equal(tailVerdict(h.session.events, START_TIME, resolveConfig(), false), 'skip:原输入未入历史')
+    assert.equal(bootBacklog(h.session.events, 0), undefined)
+  })
+}
+
+for (const kind of ['blocked', 'completed']) {
+  test(`恢复边界：领取真人输入后未开步直接 ${kind}，不能发送孤立的继续`, async () => {
+    const h = parkedQueue()
+    h.enqueue('A', 'user', 'next-turn')
+    h.agent.inbox.nextTurn.shift()
+    h.emit(event(h.session.seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }))
+    await h.end({ kind })
+    await drainRecovery(h)
+    assert.deepEqual(h.delivered, [])
+    assert.equal(tailVerdict(h.session.events, START_TIME, resolveConfig(), false), 'skip:原输入未入历史')
+  })
+}
+
+test('恢复边界：已写入 A，模型流失败时按原队列叫醒 B', async () => {
+  const h = parkedQueue()
+  h.enqueue('A', 'user', 'next-turn')
+  const a = h.agent.inbox.nextTurn.shift()
+  h.emit(event(h.session.seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }))
+  h.step()
+  h.emit(event(h.session.seq, 'user/message', a))
+  h.enqueue('B', 'user', 'next-turn')
+  await h.end()
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [['B']])
 })
 
 test('E-Q3g 报错时两条队列都非空，宿主按原顺序领取，剩余输入不改写', async () => {

@@ -220,6 +220,48 @@ test('真实 Cordis 在重启和终卸的效果清理中均为 UNLOADING，仅�
   assert.deepEqual(disposals, [[FIBER_UNLOADING, uid], [FIBER_UNLOADING, null]])
 })
 
+for (const replace of [true, false]) test(`真实 Cordis：${replace ? '先删除模块再重装' : '普通终卸后重装'}的待唤醒交接`, async () => {
+  const history = []
+  const h = createHarness({ observe: () => ({ ...observation(), events: [...history] }) })
+  const root = new Context()
+  root.provide('agents', h.ctx.agents)
+  for (const service of ['systemPrompt', 'sessionQuery', 'workspaceRegistry']) root.provide(service, h.ctx.get(service))
+  const config = { scanOnBoot: false, pauseWhenOffline: false }
+  const plugin = ctx => apply(ctx, config)
+  const session = { id: 's1', header: { id: 's1' }, get seq() { return history.length } }
+  const job = { id: 'job', source: { kind: 'tool-jobs', form: 'notice' } }
+  const inbox = { nextStep: [job], nextTurn: [], remove(id) { assert.equal(inbox.nextStep.pop().id, id) } }
+  const agent = { session, status: 'idle', inbox, runMaintenance: task => task(new AbortController().signal),
+    steer(message) { h.followups.push(message); inbox.nextStep.push(message) } }
+  h.agents.set('s1', agent)
+  await withGlobals(h, async () => {
+    const old = root.plugin(plugin).ctx.fiber
+    await old.await()
+    const emit = (type, data) => {
+      const event = { seq: history.length, time: h.clock.now(), type, data }
+      history.push(event)
+      root.emit('session/event', session, event)
+    }
+    emit('turn/start', { turn: 1 })
+    emit('step/start', { turn: 1, step: 1 })
+    emit('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [job] })
+    emit('turn/end', { turn: 1, reason: { kind: 'error' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(h.clock.timers.size, 1)
+    if (replace) { root.registry.delete(plugin); await old.await() }
+    else await old.dispose()
+    assert.equal(h.clock.timers.size, 0)
+    const fresh = root.plugin(ctx => apply(ctx, config)).ctx.fiber
+    try {
+      await fresh.await()
+      for (let i = 0; i < 5 && h.clock.timers.size; i++) await h.clock.runNext()
+      assert.deepEqual(h.followups.map(m => m.source.kind), replace ? ['keep-working:error-wake'] : [])
+    } finally {
+      await fresh.dispose()
+    }
+  })
+})
+
 test('真实 Cordis 终卸撤销旧代拥有的 resume，新实例重新物化', async () => {
   const root = new Context()
   // AgentRegistry.resume 的事务和 live handle 都由调用侧 Cordis context 持有。
@@ -409,12 +451,12 @@ test('冷扫首投已被宿主收录但未开回合，重新加载不重复唤�
   })
 })
 
-test('旧暂停回执不遮住冷扫发现的新失败回合', async () => {
+for (const cancelled of [true, false]) test(`恢复边界：旧${cancelled ? '暂停' : '普通'}回执不遮住冷扫发现的新失败回合`, async () => {
   const end = { seq: 4, time: 1_000_000, type: 'turn/end', data: { turn: 2, reason: { kind: 'max-tokens' } } }
   const history = [...events, { seq: 3, time: 1_000_000, type: 'turn/start', data: { turn: 2 } }, end]
   const h = createHarness({ observe: () => ({ ...observation(), events: history }) })
   await withGlobals(h, async () => {
-    recoveryJournal(h.home, () => {}).put({ id: 's1', seq: 1, turn: 1, open: true, cancelled: true, dueAt: h.clock.now() + 300_000 })
+    recoveryJournal(h.home, () => {}).put({ id: 's1', seq: 1, turn: 1, open: true, cancelled, dueAt: h.clock.now() + 300_000 })
     await h.start({ pauseWhenOffline: false })
     // 模拟宿主恢复记录的观察迟到，先让冷扫拿到新尾态。
     const [receipt] = h.clock.timers
@@ -426,6 +468,45 @@ test('旧暂停回执不遮住冷扫发现的新失败回合', async () => {
     assert.equal(h.clock.timers.size, 0, '新尾态认领后取消旧回执的到期回调')
   })
 })
+
+for (const change of ['重载', '观察中换代', '暂停', '原消息撤回', '旧代理被替换', '终卸']) {
+  test(`恢复边界：报错唤醒等待期间${change}，只在原代理和原队列接管`, async () => {
+    const history = []
+    const h = createHarness({ observe: () => ({ ...observation(), events: [...history] }) })
+    const session = { id: 's1', header: { id: 's1' }, get seq() { return history.length } }
+    const report = { id: 'job', source: { kind: 'subagent-settled', form: 'notice' } }
+    const inbox = { nextStep: [report], nextTurn: [], remove(id) { assert.equal(inbox.nextStep.pop().id, id) } }
+    const agent = { session, status: 'idle', inbox, runMaintenance: task => task(new AbortController().signal),
+      steer(message) { h.followups.push(message); inbox.nextStep.push(message) } }
+    h.agents.set(session.id, agent)
+    const emit = (type, data) => {
+      const event = { seq: history.length, time: h.clock.now(), type, data }
+      history.push(event)
+      return h.listeners.get('session/event')?.(session, event)
+    }
+    await withGlobals(h, async () => {
+      const config = { scanOnBoot: false, pauseWhenOffline: false }
+      await h.start(config)
+      emit('turn/start', { turn: 1 })
+      emit('step/start', { turn: 1, step: 1 })
+      emit('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [report] })
+      const ended = emit('turn/end', { turn: 1, reason: { kind: 'error' } })
+      if (change !== '观察中换代') await ended
+      if (change === '终卸') h.dispose()
+      else h.restart()
+      if (change === '旧代理被替换') h.agents.set(session.id, { ...agent })
+      if (change === '原消息撤回') {
+        inbox.nextStep.pop()
+        emit('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' })
+      }
+      await h.start({ ...config, paused: change === '暂停' })
+      await ended
+      for (let i = 0; i < 6 && h.clock.timers.size; i++) await h.clock.runNext()
+      assert.deepEqual(h.followups.map(m => m.source.kind), ['重载', '观察中换代'].includes(change) ? ['keep-working:error-wake'] : [])
+      assert.equal(h.clock.timers.size, 0)
+    })
+  })
+}
 
 test('普通设置更新不会重开已经收工的冷启动扫描', async () => {
   let value = {}

@@ -39,17 +39,61 @@ export const ERROR_WAKE = 'keep-working:error-wake'
 const PASSIVE_SOURCES = new Set([BOOT_WAKE, ERROR_WAKE, 'keep-working:wake', 'runtime-context'])
 const STEP_WORK = new Set(['user', 'user-question-reply', 'agent-message', 'subagent-settled', RESUME_SOURCE])
 
+/** 领取只证明宿主取走了消息，拒绝开步或准备请求失败都可能使原输入未进入历史。 */
+export function hasUnadmittedInput(events) {
+  const start = events.findLastIndex(event => event?.type === 'turn/start')
+  if (start < 0) return false
+  const claimed = events.findLastIndex(event => event?.type === 'agent/inbox/spliced' &&
+    event.data?.removedCount && event.data.outcome !== 'canceled')
+  if (claimed <= start) return false
+  const queues = { 'next-turn': [], 'next-step': [] }
+  const missing = new Set()
+  let unopened = false
+  let reason
+  for (let i = 0; i < events.length; i++) {
+    const { type, data } = events[i]
+    if (i > start) {
+      if (type === 'turn/end') { reason = data.reason?.kind; break }
+      if (type === 'user/message') missing.delete(data?.id)
+      if (type === 'step/start') unopened = false
+    }
+    if (type !== 'agent/inbox/spliced') continue
+    const { target, start: offset, removedCount = 0, inserted = [], outcome } = data
+    const removed = queues[target]?.splice(offset, removedCount, ...inserted) ?? []
+    if (i <= start) continue
+    for (const message of inserted) missing.delete(message.id)
+    if (outcome === 'canceled') continue
+    for (const { id, source } of removed) {
+      if (!id || PASSIVE_SOURCES.has(source?.kind) || source?.kind === RESUME_SOURCE || source?.kind === REMINDER_SOURCE) continue
+      unopened = true
+      missing.add(id)
+    }
+  }
+  // 未开步即中断的领取归宿主 restoreInterrupted 退回，不得让它挡住真实的重启积压。
+  if (unopened && (!reason || reason === 'interrupted')) return false
+  return missing.size > 0
+}
+
+/** 只容许纯追加的随步通知。替换、撤回、主动指令仍使旧唤醒失效。 */
+export function passiveAppend({ target, removedCount, inserted }) {
+  return target === 'next-step' && !removedCount && inserted?.length > 0 && inserted.every(({ source }) =>
+    source?.kind === 'runtime-context' || (source?.form === 'notice' &&
+      (source.kind === 'schedule' || source.kind === 'tool-jobs')))
+}
+
 /** 只有上个进程留下的可执行输入才需要点火；被动上下文等宿主随下一步领取。 */
 export function bootBacklog(events, since) {
   const queues = { 'next-turn': [], 'next-step': [] }
   let claimed = []
   let reason
   let open = false
+  const runningJobs = new Set()
   for (const event of events) {
     const { type, data, time } = event
     if (type === 'turn/start') {
       if (time >= performance.timeOrigin) return
       open = true
+      runningJobs.clear()
       reason = undefined
       claimed = []
     } else if (type === 'step/start' || (type === 'session/end-seed' && data.inherited === true)) {
@@ -70,6 +114,7 @@ export function bootBacklog(events, since) {
         continue
       }
       const removed = queue.splice(start, removedCount, ...inserted.map(({ id, source }) => ({ id, source, time })))
+      if (open && target === 'next-step') noteJobs(runningJobs, inserted)
       if (outcome === 'canceled' && claimed.length) {
         const discarded = new Set(removed.map(item => item.id))
         for (const item of inserted) discarded.delete(item.id)
@@ -78,6 +123,7 @@ export function bootBacklog(events, since) {
     }
   }
   if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return
+  if (hasUnadmittedInput(events)) return
   const turns = queues['next-turn']
   const steps = queues['next-step']
   // 冷读可能早于 restoreInterrupted，未开步的领取仍由宿主恢复，不由插件重建。
@@ -85,7 +131,15 @@ export function bootBacklog(events, since) {
     const queued = new Set([...turns, ...steps].map(item => item.id))
     turns.unshift(...claimed.filter(item => !queued.has(item.id)))
   }
-  return actionableBacklog(turns, steps, since)
+  if (!open && reason?.kind !== 'interrupted' && reason?.kind !== 'error') runningJobs.clear()
+  return actionableBacklog(turns, steps, runningJobs, since)
+}
+
+// 空闲时的 quiet/预算耗尽也使用 inject；不能把那些消息当作运行中被错误打断的工作。
+function noteJobs(runningJobs, inserted) {
+  for (const { id, source } of inserted) {
+    if (source?.kind === 'tool-jobs' && source.form === 'notice') runningJobs.add(id)
+  }
 }
 
 /** 只接回已开步后因报错停住的队列，不循环唤醒未开步就被退回的输入。 */
@@ -93,26 +147,30 @@ export function errorBacklog(events, end) {
   if (end?.type !== 'turn/end' || end.data?.reason?.kind !== 'error' || !Number.isSafeInteger(end.seq)) return
   const turns = []
   const steps = []
+  const runningJobs = new Set()
   let started = false
+  let running = false
   for (const { type, seq, data } of events) {
-    if (seq > end.seq) {
+    if (seq > end.seq && !(type === 'agent/inbox/spliced' && passiveAppend(data))) {
       if (type === 'agent/inbox/spliced' || type === 'user/message' || type === 'turn/start' || type === 'turn/end') return
       continue
     }
+    if (type === 'turn/start') running = data.turn === end.data.turn
     if (type === 'step/start' && data.turn === end.data.turn) started = true
     if (type !== 'agent/inbox/spliced') continue
     const { target, start, removedCount = 0, inserted = [], outcome } = data
     if (target !== 'next-turn' && target !== 'next-step') return
+    if (running && seq < end.seq && target === 'next-step') noteJobs(runningJobs, inserted)
     if (removedCount && outcome !== 'canceled') started = false
     const queue = target === 'next-turn' ? turns : steps
     queue.splice(start, removedCount, ...inserted)
   }
-  if (started) return actionableBacklog(turns, steps)
+  if (started) return actionableBacklog(turns, steps, runningJobs)
 }
 
-function actionableBacklog(turns, steps, since) {
+function actionableBacklog(turns, steps, runningJobs, since) {
   const actionable = ({ id, time, source }) => id && (since === undefined || time >= since) && !PASSIVE_SOURCES.has(source?.kind)
-  const isStepWork = ({ source }) => STEP_WORK.has(source?.kind) ||
+  const isStepWork = ({ source, id }) => STEP_WORK.has(source?.kind) || runningJobs.has(id) ||
     (source?.kind === REMINDER_SOURCE && source.form === 'notice' && Number.isSafeInteger(source.stopTurn))
   if (!turns.some(actionable) && !steps.some(item => actionable(item) && isStepWork(item))) return
   return { nextTurn: turns.map(item => item.id), nextStep: steps.map(item => item.id) }

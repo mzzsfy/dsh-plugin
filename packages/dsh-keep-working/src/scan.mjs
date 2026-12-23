@@ -9,7 +9,7 @@ import { closureVerdict, handledAtStop, matchMarker, tailAssistantText, turnSnap
 import { isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
 import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
-import { bootBacklog, hasPendingInput, RESUME_SOURCE, submitRecovery, wakeBacklog } from './inbox.mjs'
+import { bootBacklog, hasPendingInput, hasUnadmittedInput, RESUME_SOURCE, submitRecovery, wakeBacklog } from './inbox.mjs'
 import { listFreshSessions, listFreshByDirectory } from './discovery.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { appendFileSync } from 'node:fs'
@@ -48,6 +48,7 @@ export function trace(message) {
 
 /** 尾部是否还有活;openTurn 表示回合没闭合,等同于被打断。 */
 export function tailVerdict(events, nowTime, config, freshWindow = true) {
+  if (hasUnadmittedInput(events)) return 'skip:原输入未入历史'
   if (hasPendingInput(events)) return 'skip:等待输入'
   let lastEnd
   let lastStart
@@ -374,7 +375,6 @@ export async function scanStoredSessions({
     if (pendingTakeovers?.get(sessionId) !== pending) return 'drop'
     const expired = () => now() - pending.at > config.freshMs
     if (expired()) return 'handoff'
-    if (isRealtimeRecovering(sessionId)) return 'drop'
     if (ctx.agents.get(sessionId) !== pending.agent) {
       trace(`接管恢复跳过 ${sessionId}: agent 已不在`)
       return 'handoff'
@@ -406,7 +406,8 @@ export async function scanStoredSessions({
       return 'retry'
     }
     if (expired()) return 'handoff'
-    if (isRealtimeRecovering(sessionId, observedEvents)) return 'drop'
+    const ownership = isRealtimeRecovering(sessionId, observedEvents)
+    if (ownership) return ownership === 'retry' ? 'retry' : 'drop'
     const agent = ctx.agents.get(sessionId)
     if (agent !== pending.agent) {
       // 会话被重新物化或 agent 已被回收:旧 agent 不能收消息,交回本代冷启动判定
@@ -450,6 +451,10 @@ export async function scanStoredSessions({
       const message = resumeMessage(verdict)
       messageId = message.id
       const outcome = submitText(sessionId, agent, observedCursor, observedEvents, message)
+      if (outcome === 'retry') {
+        pendingTakeovers?.set(sessionId, pending)
+        return 'retry'
+      }
       if (outcome !== 'submitted') {
         trace(`接管恢复跳过 ${sessionId}(${outcome})`)
         return 'drop'
@@ -626,12 +631,16 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      if (!backlog && isRealtimeRecovering(sessionId, recoverableEvents)) {
-        adjudicated = true
+      let ownership = !backlog && isRealtimeRecovering(sessionId, recoverableEvents)
+      if (ownership) {
+        adjudicated = ownership !== 'retry'
         continue
       }
-      const materialized = await materialize(ctx, sessionId, candidate.presetId, inFlightResumes,
-        () => active() && (backlog || !isRealtimeRecovering(sessionId, recoverableEvents)) && !isSessionArchived(ctx, sessionId))
+      const materialized = await materialize(ctx, sessionId, candidate.presetId, inFlightResumes, () => {
+        if (!active()) return false
+        ownership = !backlog && isRealtimeRecovering(sessionId, recoverableEvents)
+        return !ownership && !isSessionArchived(ctx, sessionId)
+      })
       if (!active()) {
         // resume 在途时换代: agent 已经物化,交新代投递消息;新代据此重新接管该会话
         if (!backlog && materialized.agent !== undefined && !materialized.reused && takeover?.({
@@ -644,7 +653,8 @@ export async function scanStoredSessions({
         return stop()
       }
       if (materialized.skipped) {
-        adjudicated = true
+        // 按拦住物化的那次读取判定，瞬时故障消失不等于已经完成物化。
+        adjudicated = ownership !== 'retry'
         continue
       }
       // 等待跨代 resume 收敛期间旧代可能刚落出待接管项:先投递,不能被 reused 短路
@@ -703,8 +713,9 @@ export async function scanStoredSessions({
       }
       // 物化可能改变目标相位,从原始尾态复判,不能沿用此前 active 忽略标记的结果。
       verdict = currentResumeReason(ctx, agent, recoverableEvents, originalVerdict)
-      if (verdict === undefined || isRealtimeRecovering(sessionId, recoverableEvents) || isSessionArchived(ctx, sessionId)) {
-        adjudicated = true
+      const currentOwner = isRealtimeRecovering(sessionId, recoverableEvents)
+      if (verdict === undefined || currentOwner || isSessionArchived(ctx, sessionId)) {
+        adjudicated = currentOwner !== 'retry'
         continue
       }
       // 判定期间会话被客户端打开或被别的驱动方接管:正在跑回合则让路;
@@ -721,7 +732,7 @@ export async function scanStoredSessions({
       try {
         const outcome = submitText(sessionId, agent, observedCursor, recoverableEvents, message)
         if (outcome !== 'submitted') {
-          adjudicated = true
+          adjudicated = outcome !== 'retry'
           continue
         }
       } catch (error) {

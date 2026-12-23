@@ -31,44 +31,60 @@ export function markGoalFailure(gate) {
   gate.failureStreak += 1
 }
 
-/** 单条 attempt 是否含有可用输出:文本/工具/思考任何 chunk 都算;纯 finish 不算。 */
+const nonBlank = value => typeof value === 'string' && value.trim() !== ''
+
+function blockProduced(block) {
+  switch (block?.type) {
+    case 'text':
+    case 'reasoning':
+    case 'thinking':
+      return nonBlank(block.text)
+    case 'tool-call':
+      return nonBlank(block.name) || nonBlank(block.arguments)
+    default:
+      return false
+  }
+}
+
+/** 同时读取宿主的压缩片段和原始块；开块、调用 ID 等协议字段不是模型产出。 */
 export function streamProduced(stream) {
-  if (!Array.isArray(stream) || stream.length === 0) return false
-  return stream.some((item) => {
+  return Array.isArray(stream) && stream.some((item) => {
     const chunk = item?.chunk ?? item
-    if (chunk === undefined || chunk === null) return false
-    if (chunk.type === 'finish' || chunk.type === 'usage') return false
-    return true
+    switch (chunk?.type) {
+      case 'text-chunks':
+      case 'reasoning-chunks':
+        return Array.isArray(chunk.texts) && chunk.texts.some(nonBlank)
+      case 'tool-call-chunks':
+        return nonBlank(chunk.name) || (Array.isArray(chunk.args) && chunk.args.some(nonBlank))
+      case 'text-delta':
+      case 'reasoning-delta':
+        return nonBlank(chunk.text)
+      case 'tool-call-delta':
+        return nonBlank(chunk.name) || nonBlank(chunk.argumentsDelta)
+      case 'block-end':
+        return blockProduced(chunk.block)
+      default:
+        return blockProduced(chunk)
+    }
   })
 }
 
-/** 单个 assistant/message 的内容块有没有模型输出:文本、工具调用、思考都算。 */
 function messageProduced(message) {
-  const content = message?.content
-  if (!Array.isArray(content)) return false
-  return content.some((block) => {
-    if (block?.type === 'text') return typeof block.text === 'string' && block.text.trim() !== ''
-    return block?.type === 'tool-call' || block?.type === 'reasoning' || block?.type === 'thinking'
-  })
+  return Array.isArray(message?.content) && message.content.some(blockProduced)
 }
 
-/**
- * 本轮有没有产出:末条 assistant 有文本,或任一 attempt 收到过模型 chunk,
- * 或回合里有任何 assistant/message / 模型发起的 tool/call 携带文本/工具/思考。
- *
- * 只有 usage 与 finish 的 attempt 且没有 assistant 输出的回合算零产出。
- */
+/** 结案只看末条，产出还看整轮尝试、思考和工具调用。 */
 export function producedEvidence({ tailText, attempts, messages }) {
-  return (tailText ?? '').trim() !== ''
+  return nonBlank(tailText)
     || (attempts ?? []).some(streamProduced)
     || (messages ?? []).some(messageProduced)
 }
 
-/** 回合切片内 assistant/attempt 的流式尝试;宿主未记录时返回空数组。 */
+/** 工具参数被截断时，宿主会从最终消息剔除不完整的调用，原流仍是产出证据。 */
 export function attemptsIn(events) {
   const attempts = []
   for (const event of events ?? []) {
-    if (event?.type === 'assistant/attempt') attempts.push(event.data?.stream)
+    if (event?.type === 'assistant/attempt' || event?.type === 'assistant/message') attempts.push(event.data?.stream)
   }
   return attempts
 }
@@ -84,7 +100,7 @@ export function messagesIn(events) {
   const messages = []
   for (const event of events ?? []) {
     if (event?.type === 'assistant/message') messages.push(event.data?.message)
-    else if (event?.type === 'tool/call') messages.push({ content: [{ type: 'tool-call', name: event.data?.name }] })
+    else if (event?.type === 'tool/call') messages.push({ content: [{ type: 'tool-call', name: event.data?.name, arguments: event.data?.arguments }] })
   }
   return messages
 }

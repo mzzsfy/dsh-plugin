@@ -8,15 +8,30 @@ const fileName = (id) => `${createHash('sha256').update(id).digest('hex')}.json`
 export function recoveryJournal(home, warn) {
   const directory = join(home, 'keep-working-recovery')
   const pathOf = (id) => join(directory, fileName(id))
-  return {
-    has(id) {
-      try {
-        readFileSync(pathOf(id))
-        return true
-      } catch (error) {
-        if (error.code === 'ENOENT') return false
-        throw error
+  function readEntry(name) {
+    let text
+    try {
+      text = readFileSync(join(directory, name), 'utf8')
+    } catch (error) {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    }
+    try {
+      const entry = JSON.parse(text)
+      if (typeof entry.id !== 'string' || fileName(entry.id) !== name ||
+          !Number.isSafeInteger(entry.seq) || entry.seq < 0 || !Number.isSafeInteger(entry.turn) ||
+          !Number.isFinite(entry.dueAt) || (entry.messageId !== undefined && typeof entry.messageId !== 'string')) {
+        throw new Error('补发记录无效')
       }
+      return entry
+    } catch (error) {
+      warn?.(`读取补发记录失败: ${error.message}`)
+      return undefined
+    }
+  }
+  return {
+    get(id) {
+      return readEntry(fileName(id))
     },
     list(onReadError) {
       let names
@@ -29,23 +44,11 @@ export function recoveryJournal(home, warn) {
       const entries = []
       for (const name of names) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
-        let text
         try {
-          text = readFileSync(join(directory, name), 'utf8')
+          const entry = readEntry(name)
+          if (entry) entries.push(entry)
         } catch (error) {
-          if (error.code !== 'ENOENT') onReadError?.(error)
-          continue
-        }
-        try {
-          const entry = JSON.parse(text)
-          if (typeof entry.id !== 'string' || fileName(entry.id) !== name ||
-              !Number.isSafeInteger(entry.seq) || entry.seq < 0 || !Number.isSafeInteger(entry.turn) ||
-              !Number.isFinite(entry.dueAt) || (entry.messageId !== undefined && typeof entry.messageId !== 'string')) {
-            throw new Error('补发记录无效')
-          }
-          entries.push(entry)
-        } catch (error) {
-          if (error.code !== 'ENOENT') warn(`读取补发记录失败: ${error.message}`)
+          onReadError?.(error)
         }
       }
       return entries
