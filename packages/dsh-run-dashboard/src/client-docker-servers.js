@@ -203,8 +203,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     }),
   ])
   const ownServersOf = (reply) => (Array.isArray(reply?.servers) ? dockerServersOf(reply) : null)
-  // asEnvironmentOf:该连接是否已是(或要成为)运行环境,由设置页按 ssh 目标判定
-  return function DockerServersManager({ servers: initialServers = [], selectedId = '', direct = false, asEnvironmentOf = () => false, onClose, onChanged, onSaved }) {
+  return function DockerServersManager({ servers: initialServers = [], selectedId = '', direct = false, onClose, onChanged, onSaved }) {
     const initial = Array.isArray(initialServers) ? initialServers : []
     const [servers, setServers] = useState(initial)
     const [selected, setSelected] = useState(
@@ -214,8 +213,10 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     const [testState, setTestState] = useState(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
-    // 「作为运行环境」:仅 SSH 连接显示,勾上保存时同步建 ssh 运行目标
-    const [asEnvironment, setAsEnvironment] = useState(() => direct === true && asEnvironmentOf(selected) === true)
+    // 外部连接列表晚于组件挂载到达时同步进来
+    hooks.useEffect(() => { setServers(initial) }, [initialServers])
+    // 「作为运行目标」:仅 SSH 连接显示,连接本身就是运行环境(勾选控制是否可在任务中直选)
+    const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find(item => item.serverId === selected)?.asEnvironment === true)
     const builtin = direct === false && selected === 'local'
     // 连接身份(认证方式、地址、端口、用户)在选中已有服务器后只读
     const locked = builtin || selected !== ''
@@ -224,7 +225,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       const found = servers.find(item => item.serverId === serverId)
       setSelected(serverId)
       setDraft(dockerServerDraftOf(found))
-      setAsEnvironment(direct === true && asEnvironmentOf(serverId) === true)
+      setAsEnvironment(direct === true && found?.asEnvironment === true)
       setTestState(null)
       setError(null)
       onChanged?.(servers, serverId)
@@ -414,9 +415,9 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
         field('name', '名称', draft.name, value => edit({ name: value }), { placeholder: '如 研发引擎', disabled: builtin || busy, dataSettings: 'docker-server-name' }),
         authSelect,
         ...connectFields,
-        // 两层模型:SSH 连接是连接管理,运行环境是执行目标;勾选即在保存时把它作为运行环境
+        // 连接即运行环境:勾选后可在任务/配置里直接选它,不勾只能作为 Docker 环境的承载连接
         direct === true
-          ? h('label', { key: 'as-environment', className: 'rd-field', title: '勾选后保存时把它作为运行环境（新建 SSH 主机目标）' }, [
+          ? h('label', { key: 'as-environment', className: 'rd-field', title: '勾选后可在任务里直接选这个 SSH 连接作为运行环境；不勾只能选基于它的 Docker 环境' }, [
               h('input', {
                 key: 'check',
                 type: 'checkbox',
@@ -425,7 +426,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
                 'data-settings': 'docker-server-as-environment',
                 onChange: (event) => setAsEnvironment(event.target.checked),
               }),
-              h('span', { key: 'text' }, '作为运行环境'),
+              h('span', { key: 'text' }, '作为运行目标'),
             ])
           : null,
         h('div', { key: 'note', className: 'rd-settings-hint' }, builtin ? '本机连接由系统提供，不能编辑或删除。' : SSH_AUTH_HINTS[draft.auth]),

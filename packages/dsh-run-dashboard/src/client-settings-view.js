@@ -47,14 +47,12 @@ export function logMemoryFailureText(reply) {
   return '保存失败'
 }
 
-// 新建目标只展示可选的运行环境(SSH 主机、WSL、容器);本机是隐含默认,不出现在新建里。
-// 旧类型仍保留在字段表里用于已有目标回显。
-export const TARGET_TYPES = Object.freeze(['ssh', 'wsl-bare', DOCKER_TARGET_TYPE])
+// 新建目标只展示 WSL 与容器;本机是隐含默认,SSH 环境来自勾选作为运行目标的连接。
+export const TARGET_TYPES = Object.freeze(['wsl-bare', DOCKER_TARGET_TYPE])
 export const LEGACY_TARGET_TYPES = Object.freeze(['docker-local', 'docker-remote'])
 
 export const TARGET_FIELDS = Object.freeze({
   local: [],
-  ssh: ['serverId'],
   'wsl-bare': ['distro'],
   wslc: ['image'],
   docker: ['serverId', 'image'],
@@ -74,7 +72,6 @@ export const TARGET_FIELD_LABELS = Object.freeze({
 // 建目标时就地校验,避免落一条缺参数的占位目标(target.save 不拒缺参,启动时按 placeholder 拒)
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
-  ssh: ['serverId'],
   'wsl-bare': ['distro'],
   wslc: ['image'],
   docker: ['serverId', 'image'],
@@ -121,7 +118,8 @@ const TARGET_DETAIL_FIELDS = Object.freeze({
 })
 // 运行环境常驻列表:远程服务器(SSH)、容器、WSL 发行版平级展示;本机是隐含的默认环境,不列入。
 const ENVIRONMENT_GROUPS = Object.freeze([
-  { id: 'remote', title: '远程服务器', types: ['ssh'] },
+  // 远程服务器组直接展示 SSH 连接管理,不按目标类型过滤
+  { id: 'remote', title: '远程服务器', types: [] },
   { id: 'container', title: '容器', types: ['wslc', DOCKER_TARGET_TYPE, 'docker-local', 'docker-remote'] },
   { id: 'wsl', title: 'WSL 发行版', types: ['wsl-bare'] },
 ])
@@ -205,7 +203,7 @@ export function sdkRowLabelOf({ envLabel = '', typeLabel = '', bin = '' } = {}) 
 }
 
 // 新建目标的初始草稿:每种目标都留齐字段,切换类型时不清空已填内容
-const EMPTY_DRAFT = Object.freeze({ type: 'ssh', name: '', serverId: '', image: '', distro: '', sshHost: '' })
+const EMPTY_DRAFT = Object.freeze({ type: DOCKER_TARGET_TYPE, name: '', serverId: '', image: '', distro: '', sshHost: '' })
 
 // 必填缺失的提示:字段标签 + 动作出口
 const requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`
@@ -230,9 +228,6 @@ export function targetPayloadOf(draft) {
 // 建目标前的就地校验:必填缺失给「缺哪个字段」的一句,不落占位目标。
 // cwd 对容器类不校验:留空由 targetPayloadOf 落默认挂载点
 export function targetValidationOf(draft) {
-  if (draft.type === 'ssh') {
-    if (!draft.serverId || ['local', 'wslc'].includes(draft.serverId)) return { ok: false, field: 'serverId', text: '请选择或新建 SSH 连接' }
-  }
   for (const key of TARGET_REQUIRED[draft.type] ?? []) {
     const value = draft[key]
     if (typeof value !== 'string' || value.trim() === '') {
@@ -378,8 +373,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [dockerServersBusy, setDockerServersBusy] = useState(false)
     const [dockerServersError, setDockerServersError] = useState(null)
     const [dockerManagerOpen, setDockerManagerOpen] = useState(false)
-    // 远程服务器组内的 SSH 连接管理视图:进组内页,不与分组 tab 平级
-    const [connectionsOpen, setConnectionsOpen] = useState(false)
     useEffect(() => { onBusy?.(busy || dockerServersBusy) }, [busy, dockerServersBusy, onBusy])
     // 等待用户二次确认的 SDK 删除:记录引用列表,确认后带 force 再删
     const [pendingSdkDelete, setPendingSdkDelete] = useState(null)
@@ -434,11 +427,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }
     }, [request])
 
-    const direct = targetDraft.type === 'ssh'
-    const dockerTargetSelected = direct || targetDraft.type === DOCKER_TARGET_TYPE || targets.some(item => item.serverId)
+    // 远程服务器组就是连接管理,进入设置即需要连接列表
     useEffect(() => {
-      if (dockerTargetSelected && !dockerServersLoaded && !dockerServersBusy) void loadDockerServers()
-    }, [dockerTargetSelected, dockerServersLoaded, dockerServersBusy, loadDockerServers])
+      if (!dockerServersLoaded && !dockerServersBusy) void loadDockerServers()
+    }, [dockerServersLoaded, dockerServersBusy, loadDockerServers])
 
     // /settings 的两种结果都收:损坏时服务端回 store/corrupted(store 固定为 settings)
     const takeSettings = (settingsData) => {
@@ -535,14 +527,14 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setTargetFormError('已存在相同的目标')
         return
       }
-      const usesServer = direct || targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === 'wslc')
+      const usesServer = targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === 'wslc')
       if (usesServer && dockerServersLoaded === false) {
         if (dockerServersBusy === false) void loadDockerServers()
         setTargetFormError('正在读取连接列表，请稍后重试')
         return
       }
       if (usesServer && !dockerServers.some(item => item.serverId === targetDraft.serverId)) {
-        setTargetFormError(direct ? '请选择或新建 SSH 连接' : requiredMissingText(TARGET_FIELD_LABELS.serverId))
+        setTargetFormError(requiredMissingText(TARGET_FIELD_LABELS.serverId))
         return
       }
       const candidate = targetPayloadOf(targetDraft)
@@ -787,10 +779,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         onClick: () => void removeTarget(item.targetId),
       }, toolIcon('trash')),
     ])
-    // 远程服务器、容器、WSL 发行版三个分组:二级 tab 一次只看一组;SSH 连接管理是远程服务器组内的页内视图
+    // 远程服务器、容器、WSL 发行版三个分组:二级 tab 一次只看一组;远程服务器组就是 SSH 连接管理(连接即运行环境)
     const visibleGroups = ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== 'wsl')
     const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0]
-    const onConnectionsView = activeGroup.id === 'remote' && connectionsOpen === true
+    const remoteMode = activeGroup.id === 'remote'
     const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type))
     const switchGroup = (group) => {
       setEnvironmentTab(group.id)
@@ -804,22 +796,20 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }
       setHighlightedTargetId(null)
       setDockerManagerOpen(false)
-      setConnectionsOpen(false)
     }
     const activeRows = targets.filter((item) => activeGroup.types.includes(item.type))
-    // SSH 连接管理页(远程服务器组内视图)与容器组内联服务器管理共用同一份连接管理组件
+    // 远程服务器组(连接管理)与容器组内联服务器管理共用同一份连接管理组件
     const serverManager = (managerDirect) => h(DockerServers, {
       key: 'servers',
       direct: managerDirect,
       servers: dockerServers,
       selectedId: targetDraft.serverId,
-      asEnvironmentOf: (serverId) => targets.some((item) => item.type === 'ssh' && item.serverId === serverId),
-      onClose: () => (managerDirect === true ? setConnectionsOpen(false) : setDockerManagerOpen(false)),
+      onClose: () => { if (managerDirect === false) setDockerManagerOpen(false) },
       onChanged: (servers, serverId) => {
         setDockerServers(servers)
         setDockerServersLoaded(true)
         if (managerDirect === false) setTargetDraft(previous => ({ ...previous, serverId: serverId ?? previous.serverId }))
-        // 「作为运行环境」勾选会同步增删 ssh 目标:重新读目标列表
+        // 「作为运行目标」勾选会改变派生出的 SSH 环境:重新读目标列表
         request('/targets').then((data) => {
           if (data?.ok === true) setTargets((data.targets ?? []).filter(item => windowsHost || !['wslc', 'wsl-bare'].includes(item.type)))
         }, () => {})
@@ -837,19 +827,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           onClick: () => switchGroup(group),
         }, group.title))),
       h('section', { key: `group-${activeGroup.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${activeGroup.id}` }, [
-        h('div', { key: 'head', className: 'rd-field-row' }, [
-          h('h4', { key: 'title', className: 'rd-settings-group-title' }, onConnectionsView ? 'SSH 连接' : activeGroup.title),
-          activeGroup.id === 'remote'
-            ? h('button', {
-                key: 'connections',
-                type: 'button',
-                className: 'rd-button',
-                'data-settings': onConnectionsView ? 'ssh-connections-back' : 'ssh-connections-open',
-                onClick: () => setConnectionsOpen(onConnectionsView === false),
-              }, onConnectionsView ? '返回运行环境' : '管理 SSH 连接')
-            : null,
-        ]),
-        onConnectionsView
+        remoteMode
           ? h('div', { key: 'connections-panel', 'data-settings': 'ssh-connections-page' }, [serverManager(true)])
           : (activeRows.length === 0
               ? h('div', { key: 'empty', className: 'rd-empty' }, `还没有${activeGroup.title}`)
@@ -863,8 +841,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       ]),
       h('div', { key: 'row-2', className: 'rd-field-row' },
         (TARGET_FIELDS[targetDraft.type] ?? []).map((key) => {
-          const label = direct ? (key === 'serverId' ? 'SSH 连接' : '远端项目目录') : TARGET_FIELD_LABELS[key] ?? key
-          const placeholder = direct ? (key === 'serverId' ? '选择 SSH 连接' : '如 /srv/app') : FIELD_PLACEHOLDERS[key] ?? ''
+          const label = TARGET_FIELD_LABELS[key] ?? key
+          const placeholder = FIELD_PLACEHOLDERS[key] ?? ''
           const setValue = (value) => { setTargetDraft({ ...targetDraft, [key]: value }); setHighlightedTargetId(null) }
           if (key === 'distro') {
             const candidates = environments?.wsl?.distros ?? []
@@ -881,7 +859,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             })
           }
           if (key === 'serverId') {
-            const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter(id => id !== 'wslc' && !(direct && id === 'local'))
+            const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter(id => id !== 'wslc')
             const labels = new Map(dockerServers.map(item => [item.serverId, dockerServerLabelOf(item)]))
             return h('div', { key, className: 'rd-field-row', 'data-settings': 'docker-server-row' }, [
               h('label', { key: 'field', className: 'rd-field' }, [
@@ -898,12 +876,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                   },
                 }, [
                   h('option', { key: '__empty', value: '' }, placeholder),
-                  windowsHost && !direct ? h('option', { key: 'wslc', value: 'wslc' }, 'WSLC') : null,
+                  windowsHost ? h('option', { key: 'wslc', value: 'wslc' }, 'WSLC') : null,
                   ...options.map(item => h('option', { key: item, value: item }, labels.get(item) ?? item)),
                 ]),
               ]),
-              // SSH 连接管理在独立的二级 tab 页:表单里留按钮会把它又叠回同一屏
-              direct ? null : h('button', {
+              h('button', {
                 key: 'manage',
                 type: 'button',
                 className: 'rd-button',
@@ -1073,10 +1050,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       serverManager(false),
     ]) : null
     const targetsContent = corrupted === null
-      ? (onConnectionsView
+      ? (remoteMode
           ? h('div', { key: 'connections-shell', className: 'rd-settings-column' }, [targetRows])
           : management('运行环境', targetRows, `新建${activeGroup.title}`, newTargetForm))
-      : [corrupted, targetRows].filter(Boolean)
+      : [corrupted].filter(Boolean)
     const tabs = [
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
         corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)

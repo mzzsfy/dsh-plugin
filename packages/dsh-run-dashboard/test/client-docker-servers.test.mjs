@@ -66,11 +66,9 @@ function routesOf(state) {
       if (existing === undefined) state.servers.push(row)
       else state.servers = state.servers.map(item => (item.serverId === row.serverId ? row : item))
       state.lastServerId = row.serverId
-      // 服务端同一次保存按 asEnvironment 同步增删 ssh 运行目标
-      if (payload.asEnvironment === true && state.targets.some(item => item.type === 'ssh' && item.serverId === row.serverId) === false) {
-        state.targets.push({ targetId: `t-${state.targets.length + 1}`, type: 'ssh', serverId: row.serverId, sshHost: server.sshHost })
-      }
-      if (payload.asEnvironment === false) state.targets = state.targets.filter(item => item.type !== 'ssh' || item.serverId !== row.serverId)
+      // asEnvironment 落在连接行上;运行环境由连接派生,不再产生 ssh 目标
+      if (payload.asEnvironment === true) row.asEnvironment = true
+      else if (payload.asEnvironment === false) delete row.asEnvironment
       return { ok: true, serverId: row.serverId, servers: state.servers.map(({ password, ...rest }) => ({ passwordConfigured: password !== undefined, ...rest })) }
     }
     if (path === '/docker-servers' && method === 'DELETE') {
@@ -196,21 +194,19 @@ for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即�
   assert.doesNotMatch(view.text(), /WSL|旧容器/i)
 })
 
-test('SSH 主机与容器复用 SSH 连接，目标不含运行路径，容器也不强制填镜像', async t => {
+test('容器组复用 SSH 连接，目标不含运行路径', async t => {
   const view = await mount(baseState())
   t.after(() => view.dispose())
   await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-cwd'), null, '运行路径由运行命令指定，目标表单没有工作目录')
-  await view.click(view.field('target-tab-remote'))
-  assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'ssh-dev'])
-  assert.equal(view.field('target-image'), null)
+  assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'wslc', 'local', 'ssh-dev'])
   await view.select(view.field('target-serverId'), 'ssh-dev')
   await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-serverId').value, 'ssh-dev')
-  await view.click(view.field('target-tab-remote'))
+  await view.type(view.field('target-image'), 'node:22')
   await view.click(view.button('新建目标'))
   const write = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
-  assert.deepEqual(JSON.parse(write.body).target, { type: 'ssh', serverId: 'ssh-dev' })
+  assert.deepEqual(JSON.parse(write.body).target, { type: 'docker', serverId: 'ssh-dev', image: 'node:22' })
 })
 
 test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 serverId 且不带 sshHost', async t => {
@@ -239,26 +235,22 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
   assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(String(write.body)).target, 'sshHost'), false)
 })
 
-test('SSH 连接管理在远程服务器组内切换,不占分组 tab；连接页只列 SSH 连接', async t => {
+test('远程服务器组就是 SSH 连接管理,不另设入口；只列 SSH 连接', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
   await view.click(view.button('执行目标'))
   const subtabs = [...view.host.querySelectorAll('[aria-label="运行环境分组"] [role="tab"]')].map(tab => tab.textContent)
   assert.deepEqual(subtabs, ['远程服务器', '容器', 'WSL 发行版'], '连接管理不是与分组平级的 tab')
-  assert.equal(view.field('docker-servers-manage'), null, 'SSH 远程服务器表单不再有内联管理按钮')
-  await view.click(view.field('ssh-connections-open'))
-  assert.ok(view.field('ssh-connections-page') !== null, '连接管理在组内页打开')
-  assert.equal(view.field('target-type'), null, '连接页不显示新建运行环境表单')
+  assert.equal(view.field('ssh-connections-open'), null, '不再有单独的「管理 SSH 连接」入口')
+  assert.ok(view.field('ssh-connections-page') !== null, '连接管理就在远程服务器组内')
+  assert.equal(view.field('target-type'), null, '远程组不显示新建运行环境表单')
   const ids = [...view.host.querySelectorAll('[data-docker-server-id]')].map(node => node.getAttribute('data-docker-server-id'))
   assert.deepEqual(ids, ['ssh-dev'], '连接页不列本机 Docker')
-  await view.click(view.field('ssh-connections-back'))
-  assert.equal(view.field('ssh-connections-page'), null, '返回远程服务器列表')
-  assert.ok(view.field('target-name') !== null, '返回后显示新建远程服务器表单')
   await view.click(view.field('target-tab-container'))
   assert.ok(view.field('docker-servers-manage') !== null, '容器组仍就地管理服务器')
   await view.click(view.field('target-tab-remote'))
-  assert.equal(view.field('docker-servers-manage'), null, '切回远程组回到列表视图')
+  assert.ok(view.field('ssh-connections-page') !== null, '切回远程组仍是连接管理')
 })
 
 test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层页签', async t => {
@@ -309,17 +301,16 @@ test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层�
   assert.deepEqual(firstOptions, ['', 'wslc', 'local', 'ssh-dev'])
 })
 
-test('SSH 连接管理:勾选作为运行环境随保存提交,未勾选不勾,已有环境回显勾选', async t => {
+test('SSH 连接管理:勾选作为运行目标随保存提交,未勾选不勾,已有环境回显勾选', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
   await view.click(view.button('执行目标'))
-  // SSH 连接管理是远程服务器组内的页内视图,不在新建表单下内联展开
-  assert.equal(view.field('docker-servers-manage'), null, 'SSH 远程服务器表单不再有内联管理按钮')
-  await view.click(view.field('ssh-connections-open'))
+  assert.equal(view.field('docker-servers-manage'), null, '远程组不另设内联管理按钮')
+  assert.ok(view.field('ssh-connections-page') !== null, '远程服务器组就是连接管理')
   await view.click(view.field('docker-server-new'))
   const check = () => view.field('docker-server-as-environment')
-  assert.ok(check() !== null, 'SSH 连接表单有「作为运行环境」勾选')
+  assert.ok(check() !== null, 'SSH 连接表单有「作为运行目标」勾选')
   assert.equal(check().checked, false, '默认不勾')
   await view.type(view.field('docker-server-name'), '测试机')
   await view.type(view.field('docker-server-ssh-host'), 'qa-alias')
@@ -328,10 +319,10 @@ test('SSH 连接管理:勾选作为运行环境随保存提交,未勾选不勾,�
   await view.click(view.field('docker-server-save'))
   const saveCall = view.calls.filter(call => call.path === '/docker-servers' && call.method === 'POST').at(-1)
   assert.equal(JSON.parse(String(saveCall.body)).asEnvironment, true, '勾选随保存发送')
-  assert.ok(view.calls.filter(call => call.path === '/targets' && call.method === 'GET').length >= 2, '保存后重读目标列表')
-  assert.ok(view.field('docker-servers') !== null, 'SSH 连接页保存后仍在,不回退')
-  // 服务端同一次保存会建 ssh 目标:选中该连接时回显勾选
-  assert.equal(state.targets.length, 1, '勾选后在目标列表有对应 ssh 目标')
+  assert.ok(view.field('docker-servers') !== null, '连接页保存后仍在,不回退')
+  // 标志落在连接行上:选中该连接时回显勾选
+  assert.equal(state.targets.length, 0, '不再产生 ssh 目标')
+  assert.equal(state.servers.find(item => item.serverId === state.lastServerId).asEnvironment, true, '标志落在连接行')
   await view.click(view.field('docker-server-ssh-dev'))
   assert.equal(check().checked, false, '没有对应环境的连接不勾')
   await view.click(view.field('docker-server-ssh-1'))

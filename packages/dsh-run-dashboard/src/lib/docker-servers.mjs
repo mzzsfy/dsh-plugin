@@ -46,6 +46,8 @@ export function dockerServerInvalidField(raw, { testing = false } = {}) {
 export function normalizeDockerServer(raw, options) {
   if (dockerServerInvalidField(raw, options)) return null
   const item = { name: trim(raw.name), transport: 'ssh', sshHost: trim(raw.sshHost) }
+  // 作为运行目标:勾选的 SSH 连接本身就是可选运行环境(环境 ID 即 serverId)
+  if (raw.asEnvironment === true) item.asEnvironment = true
   if (!raw.auth) return item
   Object.assign(item, { auth: raw.auth, username: trim(raw.username), port: raw.port })
   if (raw.auth === 'password' && raw.hostFingerprint) item.hostFingerprint = raw.hostFingerprint

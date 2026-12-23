@@ -135,8 +135,9 @@ async function projectFixture(t, docker = false) {
     stream.exit(0); stream.end(); return true
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
-  const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([docker ? { type: 'docker', image: 'node:22', serverId } : { type: 'ssh', serverId }])
+  // SSH 连接即运行环境:直接模式勾选作为运行目标,环境 ID 即 serverId;容器模式另建 docker 目标
+  const { serverId } = await service.saveDockerServer(draft, docker ? undefined : { asEnvironment: true })
+  const targetId = docker ? (await settingsStore.upsertTargets([{ type: 'docker', image: 'node:22', serverId }])).targetIds[0] : serverId
   // 容器目标的运行路径是容器内绝对路径(挂载点);ssh 交付用 ${workspaceFolder} 指交付根
   const config = { configId: 'site', label: '站点', targetId, command: 'node', args: ['app.js'], options: { cwd: docker ? '/app' : '${workspaceFolder}/src' } }
   configs.push(config)
@@ -268,17 +269,14 @@ test('SSH 直连无需 Docker，连接可复用于容器；主机工作目录与
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
   assert.deepEqual(await service.testDockerServer(draft, true), { ok: true })
   assert.deepEqual(commands, ['printf dsh-ssh-ready'])
-  const { serverId } = await service.saveDockerServer(draft)
-  const direct = { type: 'ssh', name: '远程主机', serverId }
-  for (const invalid of [{ serverId: 'local' }, { serverId: 'wslc' }, { sshHost: 'other' }]) {
-    assert.equal((await settingsStore.upsertTargets([{ ...direct, ...invalid }])).ok, false)
-  }
-  const saved = await settingsStore.upsertTargets([direct, { type: 'docker', serverId, image: 'node:22' }])
-  assert.equal(saved.targetIds.length, 2)
+  // 连接勾选「作为运行目标」后本身即 SSH 运行环境,不再另存 ssh 目标
+  const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+  const saved = await settingsStore.upsertTargets([{ type: 'docker', serverId, image: 'node:22' }])
+  assert.equal(saved.targetIds.length, 1)
   const { targets } = (await settingsStore.read()).settings
-  assert.deepEqual(targets.map(t => [t.type, t.serverId]), [['ssh', serverId], ['docker-remote', serverId]])
-  await settingsStore.removeTarget(saved.targetIds[1])
-  assert.equal((await service.removeDockerServer(serverId)).reason, 'in-use')
+  assert.deepEqual(targets.map(t => [t.type, t.serverId]), [['docker-remote', serverId]], '不再产生 ssh 目标')
+  assert.equal((await settingsStore.read()).settings.dockerServers[0].asEnvironment, true)
+  assert.equal((await service.removeDockerServer(serverId)).reason, 'in-use', '容器目标仍引用时不可删连接')
   await settingsStore.removeTarget(saved.targetIds[0])
   assert.equal((await service.removeDockerServer(serverId)).ok, true)
 })
@@ -295,8 +293,8 @@ test('SSH 直连运行：工作区变量按远端目录展开，准备和启动�
     return true
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
-  const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+  const targetId = serverId
   await settingsStore.upsertSdks([{ sdkId: 'linux-node', type: 'node', binDir: '/srv/node/bin', targetId }])
   // 运行路径在启动命令上:backend 是相对项目根(启动路径 /srv/site)的子目录
   configs.push({ configId: 'site', label: '站点', sdkId: 'linux-node', sdkProfileId: 'node', command: 'node', targetId,
@@ -324,8 +322,8 @@ test('SSH 主机：重启前检查主命令和构建各自的实际目录，构�
     stream.write('ready\n'); stream.exit(0); stream.end(); return true
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
-  const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+  const targetId = serverId
   configs.push({ configId: 'site', label: '站点', targetId, command: 'serve-current', options: { cwd: `${cwd}/api` } })
   const { runId } = await service.start({ workspace: dataDir, configId: 'site' })
   await waitFor(() => serving && service.recordOf(runId)?.state === 'running')
@@ -359,8 +357,8 @@ test('SSH 主机：版本、停止、检查均使用原连接；停止后须收�
     stream.exit(0); stream.end(); return true
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
-  const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+  const targetId = serverId
   await settingsStore.upsertSdks([{ sdkId: 'node-direct', type: 'node', targetId, binDir: '/custom bin' }])
   assert.deepEqual(await service.testSdk({ sdkId: 'node-direct' }), { ok: true, version: 'v22.14.0' })
   assert.equal(service.store.all().length, 0)
@@ -392,8 +390,8 @@ test('SSH 主机：断线后任务仍存活不能降成可重开的清理态；�
     stream.exit(0); stream.end(); return true
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
-  const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+  const targetId = serverId
   configs.push({ configId: 'site', label: '运行', targetId, command: 'drop-direct', options: { cwd } })
   const request = { configId: 'site', workspace: dataDir }
   const { runId } = await service.start(request)
@@ -417,8 +415,8 @@ test('SSH 主机：排队期间被改为本机，出队拒绝而不执行，也�
     stream.write('ready\n'); stream.exit(0); stream.end(); return true
   })
   draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
-  const { serverId } = await service.saveDockerServer(draft)
-  const { targetIds: [targetId] } = await settingsStore.upsertTargets([{ type: 'ssh', serverId }])
+  const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+  const targetId = serverId
   configs.push({ configId: 'first', label: '准备', targetId, command: 'first-main', beforeRun: ['hold-first'], options: { cwd } },
     { configId: 'queued', label: '等待', targetId, command: 'never-start', options: { cwd } })
   const first = service.start({ configId: 'first', workspace: dataDir })

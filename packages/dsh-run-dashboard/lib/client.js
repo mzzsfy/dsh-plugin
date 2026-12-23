@@ -4634,7 +4634,7 @@ ${confirmOverwriteText({
       })
     ]);
     const ownServersOf = (reply) => Array.isArray(reply?.servers) ? dockerServersOf(reply) : null;
-    return function DockerServersManager({ servers: initialServers = [], selectedId = "", direct = false, asEnvironmentOf = () => false, onClose, onChanged, onSaved }) {
+    return function DockerServersManager({ servers: initialServers = [], selectedId = "", direct = false, onClose, onChanged, onSaved }) {
       const initial = Array.isArray(initialServers) ? initialServers : [];
       const [servers, setServers] = useState(initial);
       const [selected, setSelected] = useState(
@@ -4644,14 +4644,17 @@ ${confirmOverwriteText({
       const [testState, setTestState] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState(null);
-      const [asEnvironment, setAsEnvironment] = useState(() => direct === true && asEnvironmentOf(selected) === true);
+      hooks.useEffect(() => {
+        setServers(initial);
+      }, [initialServers]);
+      const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find((item) => item.serverId === selected)?.asEnvironment === true);
       const builtin = direct === false && selected === "local";
       const locked = builtin || selected !== "";
       const pick = (serverId) => {
         const found = servers.find((item) => item.serverId === serverId);
         setSelected(serverId);
         setDraft(dockerServerDraftOf(found));
-        setAsEnvironment(direct === true && asEnvironmentOf(serverId) === true);
+        setAsEnvironment(direct === true && found?.asEnvironment === true);
         setTestState(null);
         setError(null);
         onChanged?.(servers, serverId);
@@ -4836,8 +4839,8 @@ ${confirmOverwriteText({
           field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
           authSelect,
           ...connectFields,
-          // 两层模型:SSH 连接是连接管理,运行环境是执行目标;勾选即在保存时把它作为运行环境
-          direct === true ? h("label", { key: "as-environment", className: "rd-field", title: "勾选后保存时把它作为运行环境（新建 SSH 主机目标）" }, [
+          // 连接即运行环境:勾选后可在任务/配置里直接选它,不勾只能作为 Docker 环境的承载连接
+          direct === true ? h("label", { key: "as-environment", className: "rd-field", title: "勾选后可在任务里直接选这个 SSH 连接作为运行环境；不勾只能选基于它的 Docker 环境" }, [
             h("input", {
               key: "check",
               type: "checkbox",
@@ -4846,7 +4849,7 @@ ${confirmOverwriteText({
               "data-settings": "docker-server-as-environment",
               onChange: (event) => setAsEnvironment(event.target.checked)
             }),
-            h("span", { key: "text" }, "作为运行环境")
+            h("span", { key: "text" }, "作为运行目标")
           ]) : null,
           h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : SSH_AUTH_HINTS[draft.auth]),
           testStatus,
@@ -4892,11 +4895,10 @@ ${confirmOverwriteText({
     if (code === "store/corrupted") return SETTINGS_CORRUPTED_TEXT;
     return "保存失败";
   }
-  var TARGET_TYPES = Object.freeze(["ssh", "wsl-bare", DOCKER_TARGET_TYPE]);
+  var TARGET_TYPES = Object.freeze(["wsl-bare", DOCKER_TARGET_TYPE]);
   var LEGACY_TARGET_TYPES = Object.freeze(["docker-local", "docker-remote"]);
   var TARGET_FIELDS = Object.freeze({
     local: [],
-    ssh: ["serverId"],
     "wsl-bare": ["distro"],
     wslc: ["image"],
     docker: ["serverId", "image"],
@@ -4912,7 +4914,6 @@ ${confirmOverwriteText({
   });
   var TARGET_REQUIRED = Object.freeze({
     local: [],
-    ssh: ["serverId"],
     "wsl-bare": ["distro"],
     wslc: ["image"],
     docker: ["serverId", "image"],
@@ -4949,7 +4950,8 @@ ${confirmOverwriteText({
     "docker-remote": ["sshHost", "image"]
   });
   var ENVIRONMENT_GROUPS = Object.freeze([
-    { id: "remote", title: "远程服务器", types: ["ssh"] },
+    // 远程服务器组直接展示 SSH 连接管理,不按目标类型过滤
+    { id: "remote", title: "远程服务器", types: [] },
     { id: "container", title: "容器", types: ["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-remote"] },
     { id: "wsl", title: "WSL 发行版", types: ["wsl-bare"] }
   ]);
@@ -5010,7 +5012,7 @@ ${confirmOverwriteText({
   function sdkRowLabelOf({ envLabel = "", typeLabel = "", bin = "" } = {}) {
     return [envLabel, typeLabel, bin].filter((part) => part !== "").join(" · ");
   }
-  var EMPTY_DRAFT = Object.freeze({ type: "ssh", name: "", serverId: "", image: "", distro: "", sshHost: "" });
+  var EMPTY_DRAFT = Object.freeze({ type: DOCKER_TARGET_TYPE, name: "", serverId: "", image: "", distro: "", sshHost: "" });
   var requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`;
   function targetPayloadOf(draft) {
     if (draft?.type === DOCKER_TARGET_TYPE && draft.serverId === "wslc") return targetPayloadOf({ ...draft, type: "wslc" });
@@ -5026,9 +5028,6 @@ ${confirmOverwriteText({
     return target;
   }
   function targetValidationOf(draft) {
-    if (draft.type === "ssh") {
-      if (!draft.serverId || ["local", "wslc"].includes(draft.serverId)) return { ok: false, field: "serverId", text: "请选择或新建 SSH 连接" };
-    }
     for (const key of TARGET_REQUIRED[draft.type] ?? []) {
       const value = draft[key];
       if (typeof value !== "string" || value.trim() === "") {
@@ -5148,7 +5147,6 @@ ${confirmOverwriteText({
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
       const [dockerManagerOpen, setDockerManagerOpen] = useState(false);
-      const [connectionsOpen, setConnectionsOpen] = useState(false);
       useEffect(() => {
         onBusy?.(busy || dockerServersBusy);
       }, [busy, dockerServersBusy, onBusy]);
@@ -5200,11 +5198,9 @@ ${confirmOverwriteText({
           setDockerServersBusy(false);
         }
       }, [request]);
-      const direct = targetDraft.type === "ssh";
-      const dockerTargetSelected = direct || targetDraft.type === DOCKER_TARGET_TYPE || targets.some((item) => item.serverId);
       useEffect(() => {
-        if (dockerTargetSelected && !dockerServersLoaded && !dockerServersBusy) void loadDockerServers();
-      }, [dockerTargetSelected, dockerServersLoaded, dockerServersBusy, loadDockerServers]);
+        if (!dockerServersLoaded && !dockerServersBusy) void loadDockerServers();
+      }, [dockerServersLoaded, dockerServersBusy, loadDockerServers]);
       const takeSettings = (settingsData) => {
         if (settingsData?.ok === true) {
           const next = settingsData.settings ?? {};
@@ -5294,14 +5290,14 @@ ${confirmOverwriteText({
           setTargetFormError("已存在相同的目标");
           return;
         }
-        const usesServer = direct || targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === "wslc");
+        const usesServer = targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === "wslc");
         if (usesServer && dockerServersLoaded === false) {
           if (dockerServersBusy === false) void loadDockerServers();
           setTargetFormError("正在读取连接列表，请稍后重试");
           return;
         }
         if (usesServer && !dockerServers.some((item) => item.serverId === targetDraft.serverId)) {
-          setTargetFormError(direct ? "请选择或新建 SSH 连接" : requiredMissingText(TARGET_FIELD_LABELS.serverId));
+          setTargetFormError(requiredMissingText(TARGET_FIELD_LABELS.serverId));
           return;
         }
         const candidate = targetPayloadOf(targetDraft);
@@ -5536,7 +5532,7 @@ ${confirmOverwriteText({
       ]);
       const visibleGroups = ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== "wsl");
       const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0];
-      const onConnectionsView = activeGroup.id === "remote" && connectionsOpen === true;
+      const remoteMode = activeGroup.id === "remote";
       const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type));
       const switchGroup = (group) => {
         setEnvironmentTab(group.id);
@@ -5548,7 +5544,6 @@ ${confirmOverwriteText({
         }
         setHighlightedTargetId(null);
         setDockerManagerOpen(false);
-        setConnectionsOpen(false);
       };
       const activeRows = targets.filter((item) => activeGroup.types.includes(item.type));
       const serverManager = (managerDirect) => h(DockerServers, {
@@ -5556,8 +5551,9 @@ ${confirmOverwriteText({
         direct: managerDirect,
         servers: dockerServers,
         selectedId: targetDraft.serverId,
-        asEnvironmentOf: (serverId) => targets.some((item) => item.type === "ssh" && item.serverId === serverId),
-        onClose: () => managerDirect === true ? setConnectionsOpen(false) : setDockerManagerOpen(false),
+        onClose: () => {
+          if (managerDirect === false) setDockerManagerOpen(false);
+        },
         onChanged: (servers, serverId) => {
           setDockerServers(servers);
           setDockerServersLoaded(true);
@@ -5583,17 +5579,7 @@ ${confirmOverwriteText({
           }, group.title))
         ),
         h("section", { key: `group-${activeGroup.id}`, className: "rd-settings-group", "data-settings": `target-group-${activeGroup.id}` }, [
-          h("div", { key: "head", className: "rd-field-row" }, [
-            h("h4", { key: "title", className: "rd-settings-group-title" }, onConnectionsView ? "SSH 连接" : activeGroup.title),
-            activeGroup.id === "remote" ? h("button", {
-              key: "connections",
-              type: "button",
-              className: "rd-button",
-              "data-settings": onConnectionsView ? "ssh-connections-back" : "ssh-connections-open",
-              onClick: () => setConnectionsOpen(onConnectionsView === false)
-            }, onConnectionsView ? "返回运行环境" : "管理 SSH 连接") : null
-          ]),
-          onConnectionsView ? h("div", { key: "connections-panel", "data-settings": "ssh-connections-page" }, [serverManager(true)]) : activeRows.length === 0 ? h("div", { key: "empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "rows", className: "rd-settings-list" }, activeRows.map(targetRow))
+          remoteMode ? h("div", { key: "connections-panel", "data-settings": "ssh-connections-page" }, [serverManager(true)]) : activeRows.length === 0 ? h("div", { key: "empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "rows", className: "rd-settings-list" }, activeRows.map(targetRow))
         ])
       ]);
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
@@ -5607,8 +5593,8 @@ ${confirmOverwriteText({
           "div",
           { key: "row-2", className: "rd-field-row" },
           (TARGET_FIELDS[targetDraft.type] ?? []).map((key) => {
-            const label = direct ? key === "serverId" ? "SSH 连接" : "远端项目目录" : TARGET_FIELD_LABELS[key] ?? key;
-            const placeholder = direct ? key === "serverId" ? "选择 SSH 连接" : "如 /srv/app" : FIELD_PLACEHOLDERS[key] ?? "";
+            const label = TARGET_FIELD_LABELS[key] ?? key;
+            const placeholder = FIELD_PLACEHOLDERS[key] ?? "";
             const setValue = (value) => {
               setTargetDraft({ ...targetDraft, [key]: value });
               setHighlightedTargetId(null);
@@ -5628,7 +5614,7 @@ ${confirmOverwriteText({
               });
             }
             if (key === "serverId") {
-              const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter((id) => id !== "wslc" && !(direct && id === "local"));
+              const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter((id) => id !== "wslc");
               const labels = new Map(dockerServers.map((item) => [item.serverId, dockerServerLabelOf(item)]));
               return h("div", { key, className: "rd-field-row", "data-settings": "docker-server-row" }, [
                 h("label", { key: "field", className: "rd-field" }, [
@@ -5645,12 +5631,11 @@ ${confirmOverwriteText({
                     }
                   }, [
                     h("option", { key: "__empty", value: "" }, placeholder),
-                    windowsHost && !direct ? h("option", { key: "wslc", value: "wslc" }, "WSLC") : null,
+                    windowsHost ? h("option", { key: "wslc", value: "wslc" }, "WSLC") : null,
                     ...options.map((item) => h("option", { key: item, value: item }, labels.get(item) ?? item))
                   ])
                 ]),
-                // SSH 连接管理在独立的二级 tab 页:表单里留按钮会把它又叠回同一屏
-                direct ? null : h("button", {
+                h("button", {
                   key: "manage",
                   type: "button",
                   className: "rd-button",
@@ -5849,7 +5834,7 @@ ${confirmOverwriteText({
       const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
         serverManager(false)
       ]) : null;
-      const targetsContent = corrupted === null ? onConnectionsView ? h("div", { key: "connections-shell", className: "rd-settings-column" }, [targetRows]) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm) : [corrupted, targetRows].filter(Boolean);
+      const targetsContent = corrupted === null ? remoteMode ? h("div", { key: "connections-shell", className: "rd-settings-column" }, [targetRows]) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm) : [corrupted].filter(Boolean);
       const tabs = [
         { id: "sdks", label: "SDK", content: h(
           "div",

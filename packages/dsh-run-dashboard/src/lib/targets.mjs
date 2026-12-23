@@ -58,7 +58,14 @@ export function resolveTarget(settings, targetId, instanceId = null) {
     return instanceId ? resolveLocalSdk(settings, target, instanceId) : { ok: true, target }
   }
   if (isPlaceholderTargetId(targetId)) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER }
-  const target = (settings?.targets ?? []).find((item) => item.targetId === targetId)
+  const listed = (settings?.targets ?? []).find((item) => item.targetId === targetId)
+  // 勾选「作为运行目标」的 SSH 连接本身就是环境:环境 ID 即 serverId
+  const sshServer = listed === undefined
+    ? (settings?.dockerServers ?? []).find((item) => item?.asEnvironment === true && serverIdOf(item) === targetId)
+    : undefined
+  const target = listed ?? (sshServer === undefined
+    ? undefined
+    : { targetId: serverIdOf(sshServer), type: 'ssh', name: sshServer.name || sshServer.sshHost, serverId: serverIdOf(sshServer), sshHost: sshServer.sshHost, server: sshServer })
   if (target === undefined) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.DELETED }
 
   // 每种类型都有必填参数:缺一个就不是能用的目标,不能带着空字段去拉起
@@ -70,7 +77,13 @@ export function resolveTarget(settings, targetId, instanceId = null) {
     }
   }
 
-  if (target.type === 'docker-remote' || target.type === 'ssh') {
+  // SSH 环境只由勾选作为运行目标的连接派生:找不到该连接即不可用
+  if (target.type === 'ssh') {
+    const server = target.server ?? (target.serverId ? settings?.dockerServers?.find(item => serverIdOf(item) === target.serverId) : null)
+    if (!server || server.asEnvironment !== true) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER }
+    return { ok: true, target: { ...target, server } }
+  }
+  if (target.type === 'docker-remote') {
     const server = target.serverId ? settings.dockerServers?.find(item => serverIdOf(item) === target.serverId) : null
     if ((target.serverId && (!server || server.sshHost !== target.sshHost)) || !validHost(target.sshHost)) {
       return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER }

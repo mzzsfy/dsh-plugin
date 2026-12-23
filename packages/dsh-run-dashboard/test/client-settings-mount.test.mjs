@@ -259,12 +259,12 @@ const baseState = () => ({
 
 test('设置区:同名不拦截创建请求，服务端分配不同 ID 时新增一行', async (t) => {
   const state = baseState()
-  state.targets = [{ targetId: 'existing', name: '同一名称', type: 'ssh', serverId: 's1', sshHost: 'box' }]
+  state.targets = [{ targetId: 'existing', name: '同一名称', type: 'docker-local', image: 'node:22' }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.dom.document.querySelector('[data-target-id="existing"]') !== null, true, '已有目标行可定位')
   // 新建表单没有 ID,无法在提交前算出同 ID;只有把已有条目当作草稿编辑时才可能命中
-  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-image'), 'node:22-alpine')
   await view.type(view.field('target-name'), '同一名称')
@@ -572,15 +572,17 @@ test('设置区:选中已有 SDK 条目带出所属环境,保存后环境选择�
   await view.type(view.field('sdk-bin'), '/opt/jdk/bin')
   await view.click(view.button('保存 SDK'))
   assert.equal(view.field('sdk-targetId').value, 'env-wsl', '保存成功后环境选择保留')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.button('新建目标'))
 })
 
 test('设置区:删除目标与删除 SDK 各自打对路由', async (t) => {
   const state = baseState()
-  state.targets = [{ targetId: 't-1', name: '已有目标', type: 'ssh', serverId: 's1', sshHost: 'box' }]
+  state.targets = [{ targetId: 't-1', name: '已有目标', type: 'wsl-bare', distro: 'Ubuntu-24.04' }]
   state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: false }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
+  await view.click(view.field('target-tab-wsl'))
   const targetRemoveButton = view.document.querySelector('button[aria-label="删除目标 已有目标"]')
   assert.ok(targetRemoveButton !== null, '删除按钮带无障碍名')
   await view.click(targetRemoveButton)
@@ -745,8 +747,10 @@ test('设置区:没有新建类型下拉，类型随分组 tab，本机是隐含
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
   assert.equal(view.field('target-type'), null, '类型由分组 tab 决定，表单不再有类型下拉')
+  assert.equal(view.field('target-serverId'), null, '远程服务器组是连接管理，没有新建目标表单')
+  await view.click(view.field('target-tab-container'))
   const serverOptions = [...view.field('target-serverId').querySelectorAll('option')].map(option => option.value)
-  assert.equal(serverOptions.includes('local'), false, '远程服务器不选本机 Docker')
+  assert.ok(serverOptions.includes('local'), '容器组可选本机 Docker')
 })
 
 test('设置区:容器类目标的占位提示与提交字段跟随类型联动', async (t) => {
@@ -906,6 +910,7 @@ test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿
   const readCalls = view.calls.length
   await view.click(tabs[1])
   check(1)
+  await view.click(view.field('target-tab-container'))
   await view.type(view.field('target-name'), '本地调试')
   assert.equal(view.field('target-name').value, '本地调试', '设置页输入框接受文字')
   await view.click(tabs[2])
@@ -917,6 +922,7 @@ test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿
     assert.equal(view.document.activeElement, tabs[to])
   }
   await view.click(tabs[1])
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-name').value, '本地调试')
   await view.click(tabs[2])
   assert.equal(logMemoryInput(view).value, '42')

@@ -78,7 +78,11 @@ test('项目清单：旧绝对目录、缺失子目录、跨目标准备不能�
 
 test('主机项目目录为根时，副本的工作目录不能利用根路径折叠越界', async t => {
   const { mappings, edit, workspace, resolve, target, server, setCwd } = await fixture(t)
+  // SSH 环境由勾选作为运行目标的连接派生:环境 ID 即 serverId
+  server.asEnvironment = true
   target.type = 'ssh'
+  target.targetId = serverIdOf(server)
+  target.sshHost = server.sshHost
   delete target.image
   setCwd('/')
   const { revision } = await edit('preview')

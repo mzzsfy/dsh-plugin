@@ -59,6 +59,7 @@ import {
   LOG_MEMORY_MAX_MIB,
   LOG_MEMORY_MIN_MIB,
   createSettingsStore,
+  environmentTargetsOf,
   isValidLogMemory,
   normalizeSdk,
   settingsPathOf,
@@ -3187,7 +3188,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
           const local = localEnvironments({ run })
 
-          const remoteTargets = args.localOnly ? [] : (loaded.settings.targets ?? []).filter(item => ['docker-remote', 'ssh'].includes(item.type))
+          const remoteTargets = args.localOnly ? [] : environmentTargetsOf(loaded.settings).filter(item => ['docker-remote', 'ssh'].includes(item.type))
           const remote = await Promise.all(
             remoteTargets.map(async (target) => {
               const bound = resolveConfigTarget(loaded.settings, target)
@@ -3235,7 +3236,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         case 'target.list': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          return okResult({ targets: loaded.settings.targets })
+          return okResult({ targets: environmentTargetsOf(loaded.settings) })
         }
         case 'target.save': {
           if (!supportsWslHost() && (['wsl-bare', 'wslc'].includes(args.target?.type) || args.target?.serverId === 'wslc')) {
@@ -3261,7 +3262,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const candidate = normalizeSdk(args.sdk)
           if (candidate === null) return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-id-invalid' })
           if (candidate.binDir.trim() === '') return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-bin-missing' })
-          const target = candidate.targetId ? loaded.settings.targets.find(item => item.targetId === candidate.targetId) : { type: 'local' }
+          const target = candidate.targetId ? environmentTargetsOf(loaded.settings).find(item => item.targetId === candidate.targetId) : { type: 'local' }
           if (!target) return errorResult(ERR.CONFIG_INVALID, { reason: 'target-not-found', parameter: 'targetId' })
           if (!supportsWslHost() && ['wsl-bare', 'wslc'].includes(target.type)) {
             return errorResult(ERR.CONFIG_INVALID, { reason: 'platform-unsupported', parameter: 'targetId' })

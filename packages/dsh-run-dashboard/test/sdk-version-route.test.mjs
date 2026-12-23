@@ -108,11 +108,11 @@ test('项目清单经编辑器路由独立确认：不信任请求体工作区�
     const original = JSON.stringify({ version: '2.0.0', tasks: [] })
     await writeFile(task, original)
     await writeFile(join(workspace, 'site.js'), 'only-in-workspace')
-    const { serverId } = await post('/docker-servers', { server: { name: '测试机', transport: 'ssh', sshHost: 'example.invalid', auth: 'agent', port: 22, username: 'tester' } })
+    // SSH 连接勾选作为运行目标后即运行环境:环境 ID 即 serverId,不再另建 ssh 目标
+    const saved = await post('/docker-servers', { server: { name: '隔离测试', transport: 'ssh', sshHost: 'example.invalid', auth: 'agent', port: 22, username: 'tester' }, asEnvironment: true })
+    const serverId = saved.serverId
     assert.ok(serverId)
-    const { targetIds } = await post('/targets', { target: { type: 'ssh', name: '隔离测试', serverId, cwd: '/srv/site' } })
-    assert.equal(targetIds?.length, 1)
-    const targetId = targetIds[0]
+    const targetId = serverId
     const open = async () => (await call('/editor')).body.targets.find(target => target.targetId === targetId)
     const project = (action, overrides) => post('/editor/project', { workspace: dataDir, targetId, action, paths: ['site.js'], ...overrides })
     assert.equal((await open()).projectMapping, undefined)

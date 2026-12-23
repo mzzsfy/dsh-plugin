@@ -26,13 +26,13 @@ export const SETTINGS_FILE = 'settings.json'
 // 目标模型改为不含运行路径(cwd):旧版本号的文件里目标不可信,读入时丢弃不迁移
 export const SETTINGS_VERSION = 2
 
-export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', 'wslc', 'docker-local', 'docker-remote'])
+// SSH 运行环境由 dockerServers 中勾选 asEnvironment 的连接派生(环境 ID 即 serverId),不再是 target 类型
+export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-remote'])
 
 // 每种类型参与 ID 哈希的键。名称不参与:同名不同参数是两条独立条目。
 // 运行路径(cwd)不在目标里:目标只决定「在哪执行」,路径由启动时指定,见 targets.mjs。
 export const TARGET_HASH_KEYS = Object.freeze({
   local: ['sdkId'],
-  ssh: ['serverId', 'sshHost'],
   wslc: ['image'],
   'wsl-bare': ['distro', 'user'],
   'docker-local': ['image', 'volumes', 'ports'],
@@ -42,7 +42,6 @@ export const TARGET_HASH_KEYS = Object.freeze({
 // 每种类型必需的承载参数
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
-  ssh: ['serverId', 'sshHost'],
   wslc: ['image'],
   'wsl-bare': ['distro'],
   'docker-local': ['image'],
@@ -87,7 +86,22 @@ export function retiredGlobalIdsOf(settings) {
   return Array.isArray(settings?.retiredGlobalIds) ? settings.retiredGlobalIds.filter((id) => typeof id === 'string') : []
 }
 
-  // 规范化一条目标:只保留该类型用到的承载参数
+// 运行环境全集:显式目标 + 勾选「作为运行目标」的 SSH 连接(环境 ID 即 serverId)
+export function environmentTargetsOf(settings) {
+  const targets = Array.isArray(settings?.targets) ? settings.targets : []
+  const sshEnvironments = (settings?.dockerServers ?? [])
+    .filter((server) => server?.asEnvironment === true)
+    .map((server) => ({
+      targetId: serverIdOf(server),
+      type: 'ssh',
+      name: typeof server.name === 'string' && server.name !== '' ? server.name : server.sshHost,
+      serverId: serverIdOf(server),
+      sshHost: server.sshHost,
+    }))
+  return [...targets, ...sshEnvironments]
+}
+
+// 规范化一条目标:只保留该类型用到的承载参数
 export function normalizeTarget(raw) {
   const type = TARGET_TYPES.includes(raw?.type) ? raw.type : null
   if (type === null) return null
@@ -225,14 +239,11 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     return task
   }
 
-  // 直连与容器共用同一个连接目录，不能通过提交目标改写主机。
+  // 容器目标共用连接目录，不能通过提交目标改写主机。
   const resolveDockerCandidate = (dockerServers, raw) => {
     const { serverId, sshHost, ...rest } = raw ?? {}
     if (typeof serverId !== 'string' || serverId.trim() === '') {
       return { ok: false, reason: 'docker-server-required', field: 'serverId' }
-    }
-    if (raw.type === 'ssh') {
-      if (serverId === 'wslc' || serverId === DOCKER_SERVER_BUILTIN_ID) return { ok: false, reason: 'ssh-server-required', field: 'serverId' }
     }
     if (serverId === 'wslc') {
       if (typeof sshHost === 'string' && normalizeParam(sshHost) !== '') {
@@ -251,7 +262,6 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     if (typeof sshHost === 'string' && normalizeParam(sshHost) !== server.sshHost) {
       return { ok: false, reason: 'docker-server-credential', field: 'sshHost' }
     }
-    if (raw.type === 'ssh') return { ...rest, sshHost: server.sshHost, serverId }
     return { ...rest, type: 'docker-remote', sshHost: server.sshHost, ...(server.auth ? { serverId } : {}) }
   }
 
@@ -296,7 +306,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const ids = []
         for (const raw of candidates) {
           let effective = raw
-          if (raw?.type === 'docker' || raw?.type === 'ssh') {
+          if (raw?.type === 'docker') {
             const resolved = resolveDockerCandidate(loaded.settings.dockerServers ?? [], raw)
             if (resolved.ok === false) return resolved
             effective = resolved
@@ -319,7 +329,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true, servers: await listOf(loaded.settings) }
       }),
 
-    // asEnvironment:勾选「作为运行环境」时同步维护该连接对应的 ssh 运行目标(一对一,由 serverId 决定)
+    // asEnvironment:勾选后该连接本身就是运行环境(环境 ID 即 serverId),不再另存 ssh 目标
     saveDockerServer: (server, { asEnvironment } = {}) =>
       withLock(async () => {
         const normalized = normalizeDockerServer(server)
@@ -330,18 +340,11 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const serverId = serverIdOf(normalized)
         const index = rows.findIndex(row => serverIdOf(row) === serverId)
         const existing = rows[index]
+        if (asEnvironment === true) normalized.asEnvironment = true
+        else if (asEnvironment === false) delete normalized.asEnvironment
         if (index < 0) rows.push(normalized)
         else rows[index] = normalized
-        const targets = [...(loaded.settings.targets ?? [])]
-        if (asEnvironment === true) {
-          const target = normalizeTarget({ type: 'ssh', name: normalized.name, serverId, sshHost: normalized.sshHost })
-          if (target !== null && targets.some(item => item.targetId === target.targetId) === false) targets.push(target)
-        } else if (asEnvironment === false) {
-          for (let i = targets.length - 1; i >= 0; i -= 1) {
-            if (targets[i].type === 'ssh' && targets[i].serverId === serverId) targets.splice(i, 1)
-          }
-        }
-        const next = { ...loaded.settings, dockerServers: rows, targets }
+        const next = { ...loaded.settings, dockerServers: rows }
         let rollback
         if (normalized.auth === 'password') {
           if (existing && existing.hostFingerprint !== normalized.hostFingerprint) return { ok: false, reason: 'host-key-changed' }
@@ -374,7 +377,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const candidate = rows.find(row => serverIdOf(row) === serverId)
         const referenced =
           candidate !== undefined &&
-          (loaded.settings.targets ?? []).some(item => ['docker-remote', 'ssh'].includes(item.type) && (item.serverId ?? targetIdOfDockerServer(item.sshHost)) === serverId)
+          (loaded.settings.targets ?? []).some(item => item.type === 'docker-remote' && (item.serverId ?? targetIdOfDockerServer(item.sshHost)) === serverId)
         if (referenced) return { ok: false, reason: 'in-use', field: 'serverId' }
         if (candidate === undefined) return { ok: true, servers: await listOf(loaded.settings) }
         const nextRows = rows.filter((row) => row !== candidate)

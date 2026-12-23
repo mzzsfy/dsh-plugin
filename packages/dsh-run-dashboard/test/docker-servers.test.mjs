@@ -107,26 +107,21 @@ test('列表:保存过的服务器与推导主机合并,保存项优先', async 
 
 // ---------- saveDockerServer ----------
 
-test('保存:勾选作为运行环境时同步建 ssh 运行目标,取消勾选时删除,未传不动', async () => {
+test('保存:勾选作为运行目标把标志落在连接行上,取消勾选去掉,不产生 ssh 目标', async () => {
   await withDir(async (dir) => {
     const store = createSettingsStore({ dataDir: dir })
     const saved = await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: true })
     assert.equal(saved.ok, true)
     const afterSave = JSON.parse(await readFile(settingsPathOf(dir), 'utf8'))
-    assert.equal(afterSave.targets.length, 1)
-    assert.equal(afterSave.targets[0].type, 'ssh')
-    assert.equal(afterSave.targets[0].serverId, saved.serverId)
-    assert.equal(afterSave.targets[0].sshHost, 'dev17')
-    // 再保存同连接但未传标志:目标保持原样
-    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' })
-    assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).targets.length, 1, '未传标志不动目标')
-    // 取消勾选:ssh 目标被删
+    assert.deepEqual(afterSave.targets, [], '不再产生 ssh 目标')
+    assert.equal(afterSave.dockerServers[0].asEnvironment, true, '标志落在连接行上')
+    assert.equal((await store.listDockerServers()).servers.find(item => item.serverId === saved.serverId)?.asEnvironment, true)
+    // 再保存同连接但未传标志:勾选还原封不动(按传入的规范载荷重写)
+    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17', asEnvironment: true })
+    assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).dockerServers[0].asEnvironment, true)
+    // 取消勾选:连接行去掉标志
     await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: false })
-    assert.deepEqual(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).targets, [], '取消勾选删除该连接的 ssh 目标')
-    // 重复勾选不产生第二条
-    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: true })
-    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: true })
-    assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).targets.length, 1, '重复勾选幂等')
+    assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).dockerServers[0].asEnvironment, undefined)
   })
 })
 
