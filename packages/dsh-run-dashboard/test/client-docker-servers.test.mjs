@@ -239,20 +239,26 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
   assert.equal(Object.prototype.hasOwnProperty.call(JSON.parse(String(write.body)).target, 'sshHost'), false)
 })
 
-test('执行目标页二级 tab:分组与 SSH 连接页分开,SSH 连接页只列 SSH 连接', async t => {
+test('SSH 连接管理在远程服务器组内切换,不占分组 tab；连接页只列 SSH 连接', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
   await view.click(view.button('执行目标'))
   const subtabs = [...view.host.querySelectorAll('[aria-label="运行环境分组"] [role="tab"]')].map(tab => tab.textContent)
-  assert.deepEqual(subtabs, ['远程服务器', '容器', 'WSL 发行版', 'SSH 连接'])
-  await view.click(view.field('target-tab-connections'))
-  assert.ok(view.field('ssh-connections-page') !== null, '连接管理独立成页')
+  assert.deepEqual(subtabs, ['远程服务器', '容器', 'WSL 发行版'], '连接管理不是与分组平级的 tab')
+  assert.equal(view.field('docker-servers-manage'), null, 'SSH 远程服务器表单不再有内联管理按钮')
+  await view.click(view.field('ssh-connections-open'))
+  assert.ok(view.field('ssh-connections-page') !== null, '连接管理在组内页打开')
   assert.equal(view.field('target-type'), null, '连接页不显示新建运行环境表单')
   const ids = [...view.host.querySelectorAll('[data-docker-server-id]')].map(node => node.getAttribute('data-docker-server-id'))
   assert.deepEqual(ids, ['ssh-dev'], '连接页不列本机 Docker')
+  await view.click(view.field('ssh-connections-back'))
+  assert.equal(view.field('ssh-connections-page'), null, '返回远程服务器列表')
+  assert.ok(view.field('target-type') !== null, '返回后显示新建远程服务器表单')
+  await view.click(view.field('target-tab-container'))
+  assert.ok(view.field('docker-servers-manage') !== null, '容器组仍就地管理服务器')
   await view.click(view.field('target-tab-remote'))
-  assert.equal(view.field('docker-servers-manage'), null, 'SSH 表单下不再有内联管理入口')
+  assert.equal(view.field('docker-servers-manage'), null, '切回远程组回到列表视图')
 })
 
 test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层页签', async t => {
@@ -308,9 +314,9 @@ test('SSH 连接管理:勾选作为运行环境随保存提交,未勾选不勾,�
   const view = await mount(state)
   t.after(() => view.dispose())
   await view.click(view.button('执行目标'))
-  // SSH 连接管理是独立的二级 tab 页,不在新建表单下内联展开
+  // SSH 连接管理是远程服务器组内的页内视图,不在新建表单下内联展开
   assert.equal(view.field('docker-servers-manage'), null, 'SSH 远程服务器表单不再有内联管理按钮')
-  await view.click(view.field('target-tab-connections'))
+  await view.click(view.field('ssh-connections-open'))
   await view.click(view.field('docker-server-new'))
   const check = () => view.field('docker-server-as-environment')
   assert.ok(check() !== null, 'SSH 连接表单有「作为运行环境」勾选')

@@ -126,8 +126,6 @@ const ENVIRONMENT_GROUPS = Object.freeze([
   { id: 'container', title: '容器', types: ['wslc', DOCKER_TARGET_TYPE, 'docker-local', 'docker-remote'] },
   { id: 'wsl', title: 'WSL 发行版', types: ['wsl-bare'] },
 ])
-// 执行目标页二级 tab 里的「SSH 连接」:独立的管理页,不跟新建表单挤在同一屏
-const CONNECTION_GROUP = Object.freeze({ id: 'connections', title: 'SSH 连接', types: [] })
 // 容器引擎候选没有别名时给启动器代号,不把服务 ID 裸抛给用户
 const TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: 'WSLC' })
 
@@ -381,6 +379,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [dockerServersBusy, setDockerServersBusy] = useState(false)
     const [dockerServersError, setDockerServersError] = useState(null)
     const [dockerManagerOpen, setDockerManagerOpen] = useState(false)
+    // 远程服务器组内的 SSH 连接管理视图:进组内页,不与分组 tab 平级
+    const [connectionsOpen, setConnectionsOpen] = useState(false)
     useEffect(() => { onBusy?.(busy || dockerServersBusy) }, [busy, dockerServersBusy, onBusy])
     // 等待用户二次确认的 SDK 删除:记录引用列表,确认后带 force 再删
     const [pendingSdkDelete, setPendingSdkDelete] = useState(null)
@@ -788,10 +788,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         onClick: () => void removeTarget(item.targetId),
       }, toolIcon('trash')),
     ])
-    // 远程服务器、容器、WSL 发行版三个分组 + 独立的 SSH 连接管理页:二级 tab 一次只看一页
-    const visibleGroups = [...ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== 'wsl'), CONNECTION_GROUP]
-    const onConnectionsTab = environmentTab === CONNECTION_GROUP.id
-    const activeGroup = onConnectionsTab ? visibleGroups[0] : (visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0])
+    // 远程服务器、容器、WSL 发行版三个分组:二级 tab 一次只看一组;SSH 连接管理是远程服务器组内的页内视图
+    const visibleGroups = ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== 'wsl')
+    const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0]
+    const onConnectionsView = activeGroup.id === 'remote' && connectionsOpen === true
     const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type))
     const switchGroup = (group) => {
       setEnvironmentTab(group.id)
@@ -805,8 +805,27 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }
       setHighlightedTargetId(null)
       setDockerManagerOpen(false)
+      setConnectionsOpen(false)
     }
     const activeRows = targets.filter((item) => activeGroup.types.includes(item.type))
+    // SSH 连接管理页(远程服务器组内视图)与容器组内联服务器管理共用同一份连接管理组件
+    const serverManager = (managerDirect) => h(DockerServers, {
+      key: 'servers',
+      direct: managerDirect,
+      servers: dockerServers,
+      selectedId: targetDraft.serverId,
+      asEnvironmentOf: (serverId) => targets.some((item) => item.type === 'ssh' && item.serverId === serverId),
+      onClose: () => (managerDirect === true ? setConnectionsOpen(false) : setDockerManagerOpen(false)),
+      onChanged: (servers, serverId) => {
+        setDockerServers(servers)
+        setDockerServersLoaded(true)
+        if (managerDirect === false) setTargetDraft(previous => ({ ...previous, serverId: serverId ?? previous.serverId }))
+        // 「作为运行环境」勾选会同步增删 ssh 目标:重新读目标列表
+        request('/targets').then((data) => {
+          if (data?.ok === true) setTargets((data.targets ?? []).filter(item => windowsHost || !['wslc', 'wsl-bare'].includes(item.type)))
+        }, () => {})
+      },
+    })
     const targetRows = h('div', { key: 'targets', className: 'rd-settings-groups' }, [
       h('div', { key: 'group-tabs', className: 'rd-settings-subtabs', role: 'tablist', 'aria-label': '运行环境分组' },
         visibleGroups.map((group) => h('button', {
@@ -814,16 +833,29 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           type: 'button',
           role: 'tab',
           className: 'rd-settings-subtab',
-          'aria-selected': group.id === environmentTab || (onConnectionsTab === false && group.id === activeGroup.id),
+          'aria-selected': group.id === activeGroup.id,
           'data-settings': `target-tab-${group.id}`,
           onClick: () => switchGroup(group),
         }, group.title))),
-      onConnectionsTab
-        ? null
-        : h('section', { key: `group-${activeGroup.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${activeGroup.id}` },
-            activeRows.length === 0
+      h('section', { key: `group-${activeGroup.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${activeGroup.id}` }, [
+        h('div', { key: 'head', className: 'rd-field-row' }, [
+          h('h4', { key: 'title', className: 'rd-settings-group-title' }, onConnectionsView ? 'SSH 连接' : activeGroup.title),
+          activeGroup.id === 'remote'
+            ? h('button', {
+                key: 'connections',
+                type: 'button',
+                className: 'rd-button',
+                'data-settings': onConnectionsView ? 'ssh-connections-back' : 'ssh-connections-open',
+                onClick: () => setConnectionsOpen(onConnectionsView === false),
+              }, onConnectionsView ? '返回运行环境' : '管理 SSH 连接')
+            : null,
+        ]),
+        onConnectionsView
+          ? h('div', { key: 'connections-panel', 'data-settings': 'ssh-connections-page' }, [serverManager(true)])
+          : (activeRows.length === 0
               ? h('div', { key: 'empty', className: 'rd-empty' }, `还没有${activeGroup.title}`)
               : h('ul', { key: 'rows', className: 'rd-settings-list' }, activeRows.map(targetRow))),
+      ]),
     ])
 
     const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
@@ -1064,33 +1096,12 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const management = (listTitle, rows, formTitle, form) => h('div', { className: 'rd-settings-management' },
       h('section', { className: 'rd-settings-column' }, h('h3', { className: 'rd-settings-title' }, listTitle), rows),
       h('section', { className: 'rd-settings-column' }, h('h3', { className: 'rd-settings-title' }, formTitle), form))
-    // SSH 连接管理独立成页(二级 tab),容器组仍在内联展开服务器管理
-    const serverManager = (managerDirect) => h(DockerServers, {
-      key: 'servers',
-      direct: managerDirect,
-      servers: dockerServers,
-      selectedId: targetDraft.serverId,
-      asEnvironmentOf: (serverId) => targets.some((item) => item.type === 'ssh' && item.serverId === serverId),
-      onClose: () => setDockerManagerOpen(false),
-      onChanged: (servers, serverId) => {
-        setDockerServers(servers)
-        setDockerServersLoaded(true)
-        if (managerDirect === false) setTargetDraft(previous => ({ ...previous, serverId: serverId ?? previous.serverId }))
-        // 「作为运行环境」勾选会同步增删 ssh 目标:重新读目标列表
-        request('/targets').then((data) => {
-          if (data?.ok === true) setTargets((data.targets ?? []).filter(item => windowsHost || !['wslc', 'wsl-bare'].includes(item.type)))
-        }, () => {})
-      },
-    })
     const dockerManager = dockerManagerOpen === true ? h('div', { key: 'docker-manager', className: 'rd-settings-inline-manager', 'data-settings': 'docker-manager' }, [
       serverManager(false),
     ]) : null
-    const connectionsPage = onConnectionsTab
-      ? h('div', { key: 'connections-panel', 'data-settings': 'ssh-connections-page' }, [serverManager(true)])
-      : null
     const targetsContent = corrupted === null
-      ? (onConnectionsTab
-          ? h('div', { key: 'connections-shell', className: 'rd-settings-column' }, [targetRows, connectionsPage])
+      ? (onConnectionsView
+          ? h('div', { key: 'connections-shell', className: 'rd-settings-column' }, [targetRows])
           : management('运行环境', targetRows, `新建${activeGroup.title}`, newTargetForm))
       : [corrupted, targetRows].filter(Boolean)
     const tabs = [

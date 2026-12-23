@@ -4954,7 +4954,6 @@ ${confirmOverwriteText({
     { id: "container", title: "容器", types: ["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-remote"] },
     { id: "wsl", title: "WSL 发行版", types: ["wsl-bare"] }
   ]);
-  var CONNECTION_GROUP = Object.freeze({ id: "connections", title: "SSH 连接", types: [] });
   var TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: "WSLC" });
   var trimmedText = (value) => typeof value === "string" ? value.trim() : "";
   function sdkTypeLabelOf(id, profiles = []) {
@@ -5150,6 +5149,7 @@ ${confirmOverwriteText({
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
       const [dockerManagerOpen, setDockerManagerOpen] = useState(false);
+      const [connectionsOpen, setConnectionsOpen] = useState(false);
       useEffect(() => {
         onBusy?.(busy || dockerServersBusy);
       }, [busy, dockerServersBusy, onBusy]);
@@ -5535,9 +5535,9 @@ ${confirmOverwriteText({
           onClick: () => void removeTarget(item.targetId)
         }, toolIcon("trash"))
       ]);
-      const visibleGroups = [...ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== "wsl"), CONNECTION_GROUP];
-      const onConnectionsTab = environmentTab === CONNECTION_GROUP.id;
-      const activeGroup = onConnectionsTab ? visibleGroups[0] : visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0];
+      const visibleGroups = ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== "wsl");
+      const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0];
+      const onConnectionsView = activeGroup.id === "remote" && connectionsOpen === true;
       const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type));
       const switchGroup = (group) => {
         setEnvironmentTab(group.id);
@@ -5549,8 +5549,26 @@ ${confirmOverwriteText({
         }
         setHighlightedTargetId(null);
         setDockerManagerOpen(false);
+        setConnectionsOpen(false);
       };
       const activeRows = targets.filter((item) => activeGroup.types.includes(item.type));
+      const serverManager = (managerDirect) => h(DockerServers, {
+        key: "servers",
+        direct: managerDirect,
+        servers: dockerServers,
+        selectedId: targetDraft.serverId,
+        asEnvironmentOf: (serverId) => targets.some((item) => item.type === "ssh" && item.serverId === serverId),
+        onClose: () => managerDirect === true ? setConnectionsOpen(false) : setDockerManagerOpen(false),
+        onChanged: (servers, serverId) => {
+          setDockerServers(servers);
+          setDockerServersLoaded(true);
+          if (managerDirect === false) setTargetDraft((previous) => ({ ...previous, serverId: serverId ?? previous.serverId }));
+          request("/targets").then((data) => {
+            if (data?.ok === true) setTargets((data.targets ?? []).filter((item) => windowsHost || !["wslc", "wsl-bare"].includes(item.type)));
+          }, () => {
+          });
+        }
+      });
       const targetRows = h("div", { key: "targets", className: "rd-settings-groups" }, [
         h(
           "div",
@@ -5560,16 +5578,24 @@ ${confirmOverwriteText({
             type: "button",
             role: "tab",
             className: "rd-settings-subtab",
-            "aria-selected": group.id === environmentTab || onConnectionsTab === false && group.id === activeGroup.id,
+            "aria-selected": group.id === activeGroup.id,
             "data-settings": `target-tab-${group.id}`,
             onClick: () => switchGroup(group)
           }, group.title))
         ),
-        onConnectionsTab ? null : h(
-          "section",
-          { key: `group-${activeGroup.id}`, className: "rd-settings-group", "data-settings": `target-group-${activeGroup.id}` },
-          activeRows.length === 0 ? h("div", { key: "empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "rows", className: "rd-settings-list" }, activeRows.map(targetRow))
-        )
+        h("section", { key: `group-${activeGroup.id}`, className: "rd-settings-group", "data-settings": `target-group-${activeGroup.id}` }, [
+          h("div", { key: "head", className: "rd-field-row" }, [
+            h("h4", { key: "title", className: "rd-settings-group-title" }, onConnectionsView ? "SSH 连接" : activeGroup.title),
+            activeGroup.id === "remote" ? h("button", {
+              key: "connections",
+              type: "button",
+              className: "rd-button",
+              "data-settings": onConnectionsView ? "ssh-connections-back" : "ssh-connections-open",
+              onClick: () => setConnectionsOpen(onConnectionsView === false)
+            }, onConnectionsView ? "返回运行环境" : "管理 SSH 连接") : null
+          ]),
+          onConnectionsView ? h("div", { key: "connections-panel", "data-settings": "ssh-connections-page" }, [serverManager(true)]) : activeRows.length === 0 ? h("div", { key: "empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "rows", className: "rd-settings-list" }, activeRows.map(targetRow))
+        ])
       ]);
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
@@ -5843,28 +5869,10 @@ ${confirmOverwriteText({
         h("section", { className: "rd-settings-column" }, h("h3", { className: "rd-settings-title" }, listTitle), rows),
         h("section", { className: "rd-settings-column" }, h("h3", { className: "rd-settings-title" }, formTitle), form)
       );
-      const serverManager = (managerDirect) => h(DockerServers, {
-        key: "servers",
-        direct: managerDirect,
-        servers: dockerServers,
-        selectedId: targetDraft.serverId,
-        asEnvironmentOf: (serverId) => targets.some((item) => item.type === "ssh" && item.serverId === serverId),
-        onClose: () => setDockerManagerOpen(false),
-        onChanged: (servers, serverId) => {
-          setDockerServers(servers);
-          setDockerServersLoaded(true);
-          if (managerDirect === false) setTargetDraft((previous) => ({ ...previous, serverId: serverId ?? previous.serverId }));
-          request("/targets").then((data) => {
-            if (data?.ok === true) setTargets((data.targets ?? []).filter((item) => windowsHost || !["wslc", "wsl-bare"].includes(item.type)));
-          }, () => {
-          });
-        }
-      });
       const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
         serverManager(false)
       ]) : null;
-      const connectionsPage = onConnectionsTab ? h("div", { key: "connections-panel", "data-settings": "ssh-connections-page" }, [serverManager(true)]) : null;
-      const targetsContent = corrupted === null ? onConnectionsTab ? h("div", { key: "connections-shell", className: "rd-settings-column" }, [targetRows, connectionsPage]) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm) : [corrupted, targetRows].filter(Boolean);
+      const targetsContent = corrupted === null ? onConnectionsView ? h("div", { key: "connections-shell", className: "rd-settings-column" }, [targetRows]) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm) : [corrupted, targetRows].filter(Boolean);
       const tabs = [
         { id: "sdks", label: "SDK", content: h(
           "div",
