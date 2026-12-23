@@ -335,14 +335,7 @@ export function createListView({ React }) {
         sub.style.left = `${side === 'right' ? parent.right - 1 : parent.left - sub.offsetWidth + 1}px`
         sub.style.top = `${clamp(trigger.top - menuInset, view.innerHeight - sub.offsetHeight)}px`
       }
-      if (!subRef.current && !restoreGroup.current) root.scrollTop = 0
       position()
-      if (restoreGroup.current) {
-        root.querySelector('[data-menu-item="manageGroup"]')?.focus()
-        restoreGroup.current = false
-      } else if (!inGroups || !groupMenu.hover) {
-        focusItemsOf(inGroups && !inline ? subRef.current : root)[0]?.focus()
-      }
       window.addEventListener('resize', position)
       root.addEventListener('scroll', position)
       return () => {
@@ -350,6 +343,19 @@ export function createListView({ React }) {
         root.removeEventListener('scroll', position)
       }
     })
+    // 日志确认和实时状态会重绘菜单，只有打开或切换层级才应移动焦点。
+    useEffect(() => {
+      const root = rootRef.current
+      if (!root || !menu) return
+      if (restoreGroup.current) {
+        root.querySelector('[data-menu-item="manageGroup"]')?.focus()
+        restoreGroup.current = false
+      } else if (!inGroups || !groupMenu.hover) {
+        const list = inGroups && !inline ? subRef.current : root
+        if (list) list.scrollTop = 0
+        focusItemsOf(list)[0]?.focus()
+      }
+    }, [menu, groupMenu, inGroups, inline])
     if (menu === null) return null
     const pick = item => {
       if (item.id === 'manageGroup') return showChoices()

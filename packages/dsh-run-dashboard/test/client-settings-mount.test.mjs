@@ -900,7 +900,7 @@ test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿
     ['SDK', '执行目标', '日志内存上限'],
   )
   const check = (index) => {
-    const visible = [...view.document.querySelectorAll('[role="tabpanel"]:not([hidden])')]
+    const visible = [...view.document.querySelectorAll('.rd-settings > [role="tabpanel"]:not([hidden])')]
     assert.equal(visible.length, 1)
     assert.equal(visible[0].id, tabs[index].getAttribute('aria-controls'))
     assert.equal(visible[0].getAttribute('aria-labelledby'), tabs[index].id)

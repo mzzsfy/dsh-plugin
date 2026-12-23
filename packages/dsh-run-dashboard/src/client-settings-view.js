@@ -310,17 +310,18 @@ function storedSettingsError(reply, h) {
   ])
 }
 
-function storedSettingsActions(path, { h, openInHost, copyText }) {
-  if (typeof path !== 'string' || path === '') return null
+function storedSettingsActions(path, { h, openInHost, copyText, busy, retry }) {
+  const hasPath = typeof path === 'string' && path !== ''
   return h('div', { className: 'rd-read-failure__actions' }, [
-    h('button', {
+    h('button', { key: 'retry', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'settings-reload', onClick: retry }, '重新加载'),
+    hasPath && h('button', {
       key: 'settings-open-dir', type: 'button', className: 'rd-button', 'data-settings': 'settings-open-dir',
       onClick: () => {
         const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
         if (cut > 0) openInHost?.(path.slice(0, cut))
       },
     }, '打开所在目录'),
-    h('button', {
+    hasPath && h('button', {
       key: 'settings-copy-path', type: 'button', className: 'rd-button', 'data-settings': 'settings-copy-path',
       onClick: () => copyText?.(path),
     }, '复制路径'),
@@ -358,6 +359,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [corrupted, setCorrupted] = useState(null)
     const [corruptedPath, setCorruptedPath] = useState(null)
     const [error, setError] = useState(null)
+    const [loadFailed, setLoadFailed] = useState(false)
     const [busy, setBusy] = useState(false)
     const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT)
     const [highlightedTargetId, setHighlightedTargetId] = useState(null)
@@ -432,8 +434,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       if (!dockerServersLoaded && !dockerServersBusy) void loadDockerServers()
     }, [dockerServersLoaded, dockerServersBusy, loadDockerServers])
 
-    // /settings 的两种结果都收:损坏时服务端回 store/corrupted(store 固定为 settings)
+    // 读失败与写失败分开处理，只有读取失败才提供重试。
     const takeSettings = (settingsData) => {
+      setLoadFailed(settingsData?.ok !== true)
       if (settingsData?.ok === true) {
         const next = settingsData.settings ?? {}
         setLogMemory({ [LOG_MEMORY_KEY]: next[LOG_MEMORY_KEY], min: next.min ?? null, max: next.max ?? null, default: next.default ?? null })
@@ -443,6 +446,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         return true
       }
       if (settingsData?.code === 'store/corrupted') {
+        setError(null)
         setCorrupted(storedSettingsError(settingsData, h))
         setCorruptedPath(settingsData.path ?? null)
         return false
@@ -470,6 +474,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         if (takeSettings(settingsData)) setError(null)
         setEnvironments(null)
       } catch (caught) {
+        setLoadFailed(true)
         setError(String(caught?.message ?? caught))
       }
     }, [])
@@ -493,8 +498,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setError(String(caught?.message ?? caught))
       }
     }, [request])
-
-    const pathActions = corrupted === null ? null : storedSettingsActions(corruptedPath, { h, openInHost, copyText })
 
     // 所有写动作共用的外壳:置忙、失败落错误、结束清忙
     const submit = useCallback(async (run) => {
@@ -815,25 +818,20 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         }, () => {})
       },
     })
-    const targetRows = h('div', { key: 'targets', className: 'rd-settings-groups' }, [
-      h('div', { key: 'group-tabs', className: 'rd-settings-subtabs', role: 'tablist', 'aria-label': '运行环境分组' },
-        visibleGroups.map((group) => h('button', {
-          key: group.id,
-          type: 'button',
-          role: 'tab',
-          className: 'rd-settings-subtab',
-          'aria-selected': group.id === activeGroup.id,
-          'data-settings': `target-tab-${group.id}`,
-          onClick: () => switchGroup(group),
-        }, group.title))),
-      h('section', { key: `group-${activeGroup.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${activeGroup.id}` }, [
-        remoteMode
-          ? h('div', { key: 'connections-panel', 'data-settings': 'ssh-connections-page' }, [serverManager(true)])
-          : (activeRows.length === 0
-              ? h('div', { key: 'empty', className: 'rd-empty' }, `还没有${activeGroup.title}`)
-              : h('ul', { key: 'rows', className: 'rd-settings-list' }, activeRows.map(targetRow))),
-      ]),
-    ])
+    const prefix = embedded ? 'rd-editor' : 'rd'
+    const groupTabs = h('div', { key: 'group-tabs', className: 'rd-settings-subtabs', role: 'tablist', 'aria-label': '运行环境分组' },
+      visibleGroups.map((group, index) => h('button', {
+        key: group.id, type: 'button', role: 'tab', className: 'rd-settings-subtab',
+        id: `${prefix}-target-tab-${group.id}`, 'aria-controls': `${prefix}-target-group`,
+        'aria-selected': group.id === activeGroup.id,
+        tabIndex: group.id === activeGroup.id ? 0 : -1,
+        'data-settings': `target-tab-${group.id}`,
+        onClick: () => switchGroup(group),
+        onKeyDown: event => navigate(event, index, visibleGroups, switchGroup),
+      }, group.title)))
+    const targetRows = activeRows.length === 0
+      ? h('div', { className: 'rd-empty' }, `还没有${activeGroup.title}`)
+      : h('ul', { className: 'rd-settings-list' }, activeRows.map(targetRow))
 
     const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
       h('div', { key: 'row-1', className: 'rd-field-row' }, [
@@ -870,10 +868,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                   value: targetDraft.serverId,
                   disabled: dockerServersBusy === true,
                   'data-settings': 'target-serverId',
-                  onChange: (event) => {
-                    setValue(event.target.value)
-                    setDockerServersError(null)
-                  },
+                  onChange: (event) => setValue(event.target.value),
                 }, [
                   h('option', { key: '__empty', value: '' }, placeholder),
                   windowsHost ? h('option', { key: 'wslc', value: 'wslc' }, 'WSLC') : null,
@@ -884,7 +879,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                 key: 'manage',
                 type: 'button',
                 className: 'rd-button',
-                disabled: dockerServersBusy === true,
+                disabled: dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
                 'data-settings': 'docker-servers-manage',
                 hidden: targetDraft.serverId === 'wslc',
                 onClick: () => setDockerManagerOpen(true),
@@ -905,7 +900,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         return h('div', { key: 'duplicate', className: 'rd-warn', role: 'alert', 'data-settings': 'target-duplicate' },
           `已存在相同的目标：${duplicate.name ?? duplicate.targetId}`)
       })(),
-      dockerServersError === null ? null : h('div', { key: 'docker-servers-error', className: 'rd-warn', role: 'alert', 'data-settings': 'docker-servers-error' }, dockerServersError),
       targetFormError === null ? null : h('div', { key: 'target-error', className: 'rd-warn', role: 'alert', 'data-settings': 'target-form-error' }, targetFormError),
       h('div', { key: 'row-3', className: 'rd-field-row' }, [
         h('button', {
@@ -1049,11 +1043,21 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const dockerManager = dockerManagerOpen === true ? h('div', { key: 'docker-manager', className: 'rd-settings-inline-manager', 'data-settings': 'docker-manager' }, [
       serverManager(false),
     ]) : null
-    const targetsContent = corrupted === null
-      ? (remoteMode
-          ? h('div', { key: 'connections-shell', className: 'rd-settings-column' }, [targetRows])
-          : management('运行环境', targetRows, `新建${activeGroup.title}`, newTargetForm))
-      : [corrupted].filter(Boolean)
+    const serversStatus = !dockerServersLoaded || dockerServersBusy
+      ? h('div', { className: 'rd-settings-hint', role: 'status' }, '加载中…')
+      : dockerServersError === null ? null : h('div', { className: 'rd-read-failure__actions', role: 'alert', 'data-settings': 'docker-servers-error' },
+          h('span', null, dockerServersError),
+          h('button', { type: 'button', className: 'rd-button', onClick: loadDockerServers }, '重试'))
+    const targetsContent = corrupted ?? h('div', { className: 'rd-settings-management' }, groupTabs,
+      h('div', {
+        className: 'rd-settings-column', 'data-settings': `target-group-${activeGroup.id}`,
+        id: `${prefix}-target-group`, role: 'tabpanel', 'aria-labelledby': `${prefix}-target-tab-${activeGroup.id}`,
+      },
+        activeGroup.id === 'wsl' ? null : serversStatus,
+        remoteMode
+          ? serversStatus === null && h('div', { 'data-settings': 'ssh-connections-page' }, serverManager(true))
+          : management('运行环境', targetRows, `新建${activeGroup.title}`, newTargetForm)),
+      dockerManager)
     const tabs = [
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
         corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
@@ -1061,17 +1065,16 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         h('details', { 'data-settings': 'sdk-templates' },
           h('summary', null, '管理命令模板'),
           activeTab === 'sdks' || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null)) },
-      { id: 'targets', label: '执行目标', content: h('div', { key: 'targets-panel', className: 'rd-settings-column' }, [targetsContent, dockerManager]) },
+      { id: 'targets', label: '执行目标', content: targetsContent },
       { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
     ]
     if (embedded) tabs.splice(2)
-    const prefix = embedded ? 'rd-editor' : 'rd'
-    const navigate = (event, index) => {
-      const count = tabs.length
+    const navigate = (event, index, items, activate) => {
+      const count = items.length
       const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key]
       if (!Number.isInteger(next)) return
       event.preventDefault()
-      setActiveTab(tabs[next].id)
+      activate(items[next])
       event.currentTarget.parentElement.children[next].focus()
     }
     return h('div', { className: 'rd-settings' },
@@ -1080,14 +1083,12 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         tabs.map(({ id, label }, index) => h('button', {
           key: id, type: 'button', role: 'tab', id: `${prefix}-tab-${id}`, className: 'rd-settings-tab',
           'aria-controls': `${prefix}-panel-${id}`, 'aria-selected': id === activeTab, tabIndex: id === activeTab ? 0 : -1,
-          onClick: () => setActiveTab(id), onKeyDown: event => navigate(event, index),
+          onClick: () => setActiveTab(id), onKeyDown: event => navigate(event, index, tabs, tab => setActiveTab(tab.id)),
         }, toolIcon(id), label))),
-      embedded ? null : h('button', {
-        type: 'button', className: 'rd-button', 'data-settings': 'settings-reload',
-        onClick: () => void reloadSettings(),
-      }, '重新加载'),
-      pathActions,
       error === null ? null : h('div', { className: 'rd-warn', role: 'alert' }, `错误: ${error}`),
+      loadFailed ? storedSettingsActions(corruptedPath, {
+        h, openInHost, copyText, busy, retry: () => void submit(corrupted ? reloadSettings : reload),
+      }) : null,
       tabs.map(({ id, content }) => h('div', {
         key: id, id: `${prefix}-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `${prefix}-tab-${id}`,
         className: 'rd-settings-panel', hidden: activeTab !== id, tabIndex: 0,

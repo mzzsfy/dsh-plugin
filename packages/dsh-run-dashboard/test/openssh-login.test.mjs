@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, normalize } from 'node:path'
 import { once } from 'node:events'
 import ssh2 from 'ssh2'
-import { sshArgv } from '../src/lib/ssh.mjs'
+import { probeDockerServer, sshArgv } from '../src/lib/ssh.mjs'
 import { ed25519HostKey } from './helpers/host-key.mjs'
 
 const CERT_ALGO = 'ssh-ed25519-cert-v01@openssh.com'
@@ -200,4 +200,50 @@ test('OpenSSH 临时证书解析与回环公钥验签：正确私钥可运行、
   assert.match(agentResult.stderr, /Permission denied/)
   assert.equal(commands.length, executed, 'agent 场景不得执行任何命令')
   assert.equal(offers.length, 0, 'agent 场景不得出示用户密钥或证书')
+})
+
+test('默认密钥参数:省略 -i 与身份钉扎,保留 BatchMode 等边界选项', async t => {
+  const { dir, keyPath } = await fixture(t)
+  const server = { auth: 'key', transport: 'ssh', sshHost: '127.0.0.1', port: 22022, username: 'runner' }
+  const argv = sshArgv(server, 'echo osproof')
+  assert.equal(argv.includes('-i'), false, '默认密钥不得带 -i')
+  assert.equal(argv.some(item => String(item).startsWith('IdentityFile=')), false, '默认密钥不得钉 IdentityFile')
+  assert.ok(argv.includes('IdentitiesOnly=yes'))
+  assert.ok(argv.includes('StrictHostKeyChecking=yes'))
+  assert.ok(argv.includes('BatchMode=yes'))
+  assert.equal(argv[argv.indexOf('-F') + 1], 'none')
+  assert.equal(argv[argv.indexOf('-p') + 1], '22022')
+  assert.equal(argv[argv.indexOf('-l') + 1], 'runner')
+  assert.equal(argv[argv.indexOf('--') + 1], '127.0.0.1')
+
+  // -G 展开:身份回落用户默认密钥文件,不得钉成 none,也不得混入显式路径或证书
+  const expanded = await dashG(server, 'echo osproof', join(dir, 'known_hosts'))
+  const identities = expanded.get('identityfile') ?? []
+  assert.ok(identities.length > 0, `默认密钥必须展开默认身份文件: ${identities}`)
+  assert.ok(identities.every(line => line.toLowerCase() !== 'none'), `默认密钥不得钉成 none: ${identities}`)
+  assert.ok(identities.every(line => !line.includes('user key file')), `默认密钥不得混入显式路径: ${identities}`)
+  assert.deepEqual(expanded.get('identitiesonly'), ['yes'])
+  assert.equal((expanded.get('certificatefile') ?? []).length, 0)
+
+  // 边界不变:显式路径仍 -i 展开,agent 仍 IdentityFile=none
+  const explicitArgv = sshArgv({ ...server, identityFile: keyPath }, 'echo osproof')
+  assert.equal(explicitArgv[explicitArgv.indexOf('-i') + 1], keyPath)
+  const agentArgv = sshArgv({ ...server, auth: 'agent' }, 'echo osproof')
+  assert.ok(agentArgv.includes('IdentityFile=none'))
+  assert.equal(agentArgv.includes('-i'), false)
+})
+
+test('探测:默认密钥不做路径预检，显式路径仍先严检', async t => {
+  const { dir, keyPath } = await fixture(t)
+  const publicKey = ssh2.utils.parseKey(await readFile(keyPath + '.pub'))
+  const { port, offers, commands } = await endpoint(t, dir, publicKey)
+  // 临时主机不受信任，严格主机校验应在出示用户身份之前终止连接。
+  const server = { auth: 'key', transport: 'ssh', sshHost: '127.0.0.1', port, username: 'runner' }
+  const result = await probeDockerServer(server, async () => null)
+  assert.equal(result.ok, false)
+  assert.notEqual(result.reason, 'identity-file-unreadable', `默认密钥不得做路径预检: ${result.reason}`)
+  assert.deepEqual(offers, [])
+  assert.deepEqual(commands, [])
+  const explicit = await probeDockerServer({ ...server, identityFile: join(dir, 'missing-key') }, async () => null)
+  assert.equal(explicit.reason, 'identity-file-unreadable')
 })

@@ -10,6 +10,8 @@ export const builtinDockerServer = () => ({ serverId: DOCKER_SERVER_BUILTIN_ID, 
 
 const trim = value => typeof value === 'string' ? value.trim() : ''
 const pathOf = value => trim(value).replaceAll('\\', '/')
+// 空路径交给 OpenSSH 选择默认密钥。
+export const hasIdentityFile = value => trim(value) !== ''
 const validPath = value => /^(?:~\/|[A-Za-z]:\/)/.test(value) || isAbsolute(value)
 const validFile = value => validPath(value) && !/[\x00-\x1f\x7f"%$]/.test(value)
 export const validHost = host => typeof host === 'string' && (/^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(host) || isIP(host) === 6)
@@ -36,8 +38,13 @@ export function dockerServerInvalidField(raw, { testing = false } = {}) {
     if (raw.password !== undefined && (typeof raw.password !== 'string' || !raw.password.length || raw.password.length > 4096 || raw.password.includes('\0'))) return 'password'
   } else if (raw.password != null || raw.hostFingerprint != null) return 'auth'
   if (raw.auth === 'key') {
-    if (!validFile(pathOf(raw.identityFile))) return 'identityFile'
-    if (raw.certificateFile && !validFile(pathOf(raw.certificateFile))) return 'certificateFile'
+    if (raw.identityFile !== undefined && typeof raw.identityFile !== 'string') return 'identityFile'
+    if (raw.certificateFile !== undefined && typeof raw.certificateFile !== 'string') return 'certificateFile'
+    if (hasIdentityFile(raw.identityFile) && !validFile(pathOf(raw.identityFile))) return 'identityFile'
+    if (hasIdentityFile(raw.certificateFile)) {
+      if (!validFile(pathOf(raw.certificateFile))) return 'certificateFile'
+      if (!hasIdentityFile(raw.identityFile)) return 'identityFile'
+    }
   } else if (raw.identityFile || raw.certificateFile) return 'auth'
   return null
 }
@@ -51,9 +58,9 @@ export function normalizeDockerServer(raw, options) {
   if (!raw.auth) return item
   Object.assign(item, { auth: raw.auth, username: trim(raw.username), port: raw.port })
   if (raw.auth === 'password' && raw.hostFingerprint) item.hostFingerprint = raw.hostFingerprint
-  if (raw.auth === 'key') {
+  if (raw.auth === 'key' && hasIdentityFile(raw.identityFile)) {
     item.identityFile = pathOf(raw.identityFile)
-    if (raw.certificateFile) item.certificateFile = pathOf(raw.certificateFile)
+    if (hasIdentityFile(raw.certificateFile)) item.certificateFile = pathOf(raw.certificateFile)
   }
   return item
 }

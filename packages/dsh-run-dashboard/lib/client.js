@@ -4471,15 +4471,13 @@ ${confirmOverwriteText({
     return list2;
   };
   var DOCKER_TARGET_TYPE = "docker";
-  var SSH_AUTH_DEFAULT = "default";
   var SSH_AUTH_PASSWORD = "password";
   var SSH_AUTH_KEY = "key";
   var SSH_AUTH_AGENT = "agent";
-  var SSH_AUTH_MODES = Object.freeze([SSH_AUTH_DEFAULT, SSH_AUTH_PASSWORD, SSH_AUTH_KEY, SSH_AUTH_AGENT]);
+  var SSH_AUTH_MODES = Object.freeze([SSH_AUTH_KEY, SSH_AUTH_PASSWORD, SSH_AUTH_AGENT]);
   var SSH_AUTH_LABELS = Object.freeze({
-    [SSH_AUTH_DEFAULT]: "连接别名",
     [SSH_AUTH_PASSWORD]: "密码",
-    [SSH_AUTH_KEY]: "私钥文件",
+    [SSH_AUTH_KEY]: "密钥",
     [SSH_AUTH_AGENT]: "ssh-agent"
   });
   var SSH_PORT_DEFAULT = 22;
@@ -4488,16 +4486,17 @@ ${confirmOverwriteText({
   var FINGERPRINT_IDENTITY_KEYS = Object.freeze(["sshHost", "port", "username"]);
   var TEST_INVALIDATING_KEYS = Object.freeze(["auth", "sshHost", "port", "username", "password", "identityFile", "certificateFile"]);
   var SSH_AUTH_HINTS = Object.freeze({
-    [SSH_AUTH_DEFAULT]: "使用 SSH 连接别名。如需更换主机，请新增服务器。",
     [SSH_AUTH_PASSWORD]: "密码由 DSH 宿主凭据服务保管；首次连接先核对主机指纹；保存后留空可复用。",
-    [SSH_AUTH_KEY]: "私钥与证书填 DSH 所在主机上的文件路径；加密私钥请先经 ssh-agent 解锁；主机由系统 OpenSSH 按已知主机校验。",
+    [SSH_AUTH_KEY]: "私钥和证书须位于 DSH 所在主机。加密私钥请先用 ssh-agent 解锁。",
     [SSH_AUTH_AGENT]: "凭据来自 DSH 所在主机的 ssh-agent，主机由系统 OpenSSH 按已知主机校验。"
   });
   function sshAuthOf(server) {
     const auth = server?.auth;
-    return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_DEFAULT;
+    return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_KEY;
   }
-  var isExplicitAuth = (auth) => auth !== SSH_AUTH_DEFAULT;
+  function usesHostConfig(draft) {
+    return sshAuthOf(draft) === SSH_AUTH_KEY && ["username", "port", "identityFile", "certificateFile"].every((field) => String(draft?.[field] ?? "").trim() === "");
+  }
   function sshPortPayloadOf(text3) {
     const raw = String(text3 ?? "").trim();
     if (raw === "") return SSH_PORT_DEFAULT;
@@ -4513,15 +4512,16 @@ ${confirmOverwriteText({
     const candidates = (Array.isArray(servers) ? servers : []).filter((item) => item !== null && typeof item === "object" && typeof item.serverId === "string").map((item) => item.serverId);
     return selectionOptions(candidates, current);
   }
+  function serverDetails(server) {
+    const name = String(server.name ?? "").trim() || server.serverId;
+    const host = server.transport === "ssh" ? String(server.sshHost ?? "").trim() : "";
+    const address = server.username ? `${String(server.username).trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}` : host;
+    return { name, detail: host ? `SSH ${address}` : "" };
+  }
   function dockerServerLabelOf(server) {
     if (server === null || typeof server !== "object") return "";
-    const name = typeof server.name === "string" && server.name.trim() !== "" ? server.name.trim() : server.serverId;
-    if (server.transport === "ssh" && typeof server.sshHost === "string" && server.sshHost.trim() !== "") {
-      const host = server.sshHost.trim();
-      if (isExplicitAuth(sshAuthOf(server))) return `${name} · SSH ${String(server.username ?? "").trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}`;
-      return `${name} · SSH ${host}`;
-    }
-    return name;
+    const { name, detail } = serverDetails(server);
+    return detail ? `${name} · ${detail}` : name;
   }
   function dockerServerDraftOf(server) {
     const row = server !== null && typeof server === "object" ? server : {};
@@ -4529,7 +4529,7 @@ ${confirmOverwriteText({
       name: typeof row.name === "string" ? row.name : "",
       auth: sshAuthOf(row),
       sshHost: typeof row.sshHost === "string" ? row.sshHost : "",
-      port: typeof row.port === "number" ? String(row.port) : String(SSH_PORT_DEFAULT),
+      port: typeof row.port === "number" ? String(row.port) : "",
       username: typeof row.username === "string" ? row.username : "",
       password: "",
       passwordConfigured: row.passwordConfigured === true,
@@ -4542,7 +4542,7 @@ ${confirmOverwriteText({
     const name = String(draft?.name ?? "").trim();
     const sshHost = String(draft?.sshHost ?? "").trim();
     const auth = sshAuthOf(draft);
-    if (isExplicitAuth(auth) === false) return { name, transport: "ssh", sshHost };
+    if (usesHostConfig(draft)) return { name, transport: "ssh", sshHost };
     const server = { name, transport: "ssh", sshHost, auth, username: String(draft?.username ?? "").trim(), port: sshPortPayloadOf(draft?.port) ?? SSH_PORT_DEFAULT };
     if (auth === SSH_AUTH_PASSWORD) {
       const password = draft?.password;
@@ -4563,17 +4563,17 @@ ${confirmOverwriteText({
     if (name === "") return { ok: false, field: "name", text: "请先填写服务器名称" };
     const auth = sshAuthOf(draft);
     const sshHost = String(draft?.sshHost ?? "").trim();
-    if (sshHost === "") return { ok: false, field: "sshHost", text: isExplicitAuth(auth) ? "请先填写主机名或 IP" : "请先填写 SSH 连接别名" };
-    if (isExplicitAuth(auth) === false) return { ok: true };
-    if (String(draft?.username ?? "").trim() === "") return { ok: false, field: "username", text: "请先填写用户名" };
+    if (sshHost === "") return { ok: false, field: "sshHost", text: "请先填写主机名或 IP" };
+    if (usesHostConfig(draft)) return { ok: true };
     if (sshPortPayloadOf(draft?.port) === null) return { ok: false, field: "port", text: `端口必须是 ${SSH_PORT_MIN} 到 ${SSH_PORT_MAX} 的整数` };
+    if (String(draft?.username ?? "").trim() === "") return { ok: false, field: "username", text: "请先填写用户名" };
     if (auth === SSH_AUTH_PASSWORD) {
       const password = draft?.password;
       if ((typeof password !== "string" || password === "") && draft?.passwordConfigured !== true) return { ok: false, field: "password", text: "请先填写密码" };
       if (requireTrustedFingerprint === true && String(draft?.hostFingerprint ?? "").trim() === "") return { ok: false, field: "hostFingerprint", text: "请先测试连接并信任主机指纹" };
       return { ok: true };
     }
-    if (auth === SSH_AUTH_KEY && String(draft?.identityFile ?? "").trim() === "") return { ok: false, field: "identityFile", text: "请先填写私钥路径" };
+    if (auth === SSH_AUTH_KEY && String(draft.certificateFile ?? "").trim() && !String(draft.identityFile ?? "").trim()) return { ok: false, field: "identityFile", text: "使用证书时请填写配套的私钥路径" };
     return { ok: true };
   }
   var SSH_FAILURE_TEXT = Object.freeze({
@@ -4599,7 +4599,10 @@ ${confirmOverwriteText({
   function dockerServerFailureText(reply) {
     const field = reply?.field;
     if (field === "name") return "服务器名称不合法";
-    if (field === "sshHost") return "SSH 连接别名不合法";
+    if (field === "sshHost") return "主机名或 IP 不合法";
+    if (field === "username") return "用户名不合法";
+    if (field === "identityFile") return "请填写有效的私钥路径";
+    if (field === "certificateFile") return "请填写有效的证书路径";
     const reason = typeof reply?.reason === "string" ? reply.reason.trim() : "";
     return SSH_FAILURE_TEXT[reason] ?? "Docker 服务器操作失败，请重试";
   }
@@ -4636,12 +4639,15 @@ ${confirmOverwriteText({
     const ownServersOf = (reply) => Array.isArray(reply?.servers) ? dockerServersOf(reply) : null;
     return function DockerServersManager({ servers: initialServers = [], selectedId = "", direct = false, onClose, onChanged, onSaved }) {
       const initial = Array.isArray(initialServers) ? initialServers : [];
+      const visible = (items) => direct ? items.filter((item) => item.transport === "ssh") : items;
+      const choices = visible(initial);
       const [servers, setServers] = useState(initial);
       const [selected, setSelected] = useState(
-        initial.some((item) => item.serverId === selectedId) ? selectedId : initial[0]?.serverId ?? ""
+        choices.some((item) => item.serverId === selectedId) ? selectedId : choices[0]?.serverId ?? ""
       );
       const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find((item) => item.serverId === selected)));
       const [testState, setTestState] = useState(null);
+      const [confirmRemove, setConfirmRemove] = useState(false);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState(null);
       hooks.useEffect(() => {
@@ -4650,21 +4656,18 @@ ${confirmOverwriteText({
       const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find((item) => item.serverId === selected)?.asEnvironment === true);
       const builtin = direct === false && selected === "local";
       const locked = builtin || selected !== "";
-      const pick = (serverId) => {
+      const reset = (serverId) => {
         const found = servers.find((item) => item.serverId === serverId);
+        setConfirmRemove(false);
         setSelected(serverId);
         setDraft(dockerServerDraftOf(found));
         setAsEnvironment(direct === true && found?.asEnvironment === true);
         setTestState(null);
         setError(null);
-        onChanged?.(servers, serverId);
       };
-      const add = () => {
-        setSelected("");
-        setDraft(dockerServerDraftOf(null));
-        setAsEnvironment(false);
-        setTestState(null);
-        setError(null);
+      const pick = (serverId) => {
+        reset(serverId);
+        if (!direct) onChanged?.(servers, serverId);
       };
       const submit = useCallback(async (run) => {
         setBusy(true);
@@ -4677,6 +4680,7 @@ ${confirmOverwriteText({
         }
       }, []);
       const edit = useCallback((patch) => {
+        setConfirmRemove(false);
         setDraft((previous) => {
           const identityChanged = FINGERPRINT_IDENTITY_KEYS.some((key) => patch[key] !== void 0 && patch[key] !== previous[key]);
           const next = { ...previous, ...patch };
@@ -4762,27 +4766,40 @@ ${confirmOverwriteText({
         }
         setServers(list2);
         setSelected("");
+        setAsEnvironment(false);
         setDraft(dockerServerDraftOf(null));
         setTestState(null);
         setError(null);
         onChanged?.(list2, "");
       }), [request, selected, submit, onChanged]);
-      const listed = direct === true ? servers.filter((item) => item.transport !== "local") : servers;
-      const rows = listed.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "docker-servers-empty" }, direct === true ? "还没有 SSH 连接" : "还没有 Docker 服务器") : h(
+      const listed = visible(servers);
+      const rows = listed.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "docker-servers-empty" }, direct ? "还没有 SSH 连接" : "还没有 Docker 服务器") : h(
         "ul",
-        { key: "rows", className: "rd-settings-list", "data-settings": "docker-servers-list" },
-        listed.map((item) => h("li", { key: item.serverId, className: "rd-settings-item", "data-docker-server-id": item.serverId }, [
-          h("button", {
-            key: "pick",
-            type: "button",
-            className: "rd-settings-name",
-            "data-settings": `docker-server-${item.serverId}`,
-            "aria-current": selected === item.serverId ? "true" : void 0,
-            onClick: () => pick(item.serverId)
-          }, dockerServerLabelOf(item))
-        ]))
+        { key: "rows", className: "rd-settings-list rd-server-list", "data-settings": "docker-servers-list" },
+        listed.map((item) => {
+          const { name, detail } = serverDetails(item);
+          return h(
+            "li",
+            { key: item.serverId, "data-docker-server-id": item.serverId },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "rd-server-row",
+                disabled: busy,
+                "data-settings": `docker-server-${item.serverId}`,
+                "aria-current": selected === item.serverId ? "true" : void 0,
+                onClick: () => pick(item.serverId)
+              },
+              toolIcon?.("console"),
+              h("span", { className: "rd-server-name" }, name),
+              detail && h("span", { className: "rd-settings-tag" }, detail)
+            )
+          );
+        })
       );
-      const explicitAuth = isExplicitAuth(draft.auth);
+      const systemHost = locked && !builtin && usesHostConfig(draft);
+      const savedName = listed.find((item) => item.serverId === selected)?.name;
       const authSelect = builtin ? null : h("label", { key: "auth", className: "rd-field" }, [
         h("span", { key: "label", className: "rd-field-label" }, "认证方式"),
         h("select", {
@@ -4795,16 +4812,16 @@ ${confirmOverwriteText({
         }, SSH_AUTH_MODES.map((mode) => h("option", { key: mode, value: mode }, SSH_AUTH_LABELS[mode])))
       ]);
       const connectFields = builtin ? [] : [
-        field("sshHost", draft.auth === SSH_AUTH_DEFAULT ? "SSH 连接别名" : "主机名或 IP", draft.sshHost, (value) => edit({ sshHost: value }), {
-          placeholder: draft.auth === SSH_AUTH_DEFAULT ? "如 dev-server" : "如 192.168.1.10",
+        field("sshHost", "主机名或 IP", draft.sshHost, (value) => edit({ sshHost: value }), {
+          placeholder: "如 build.example.com",
           disabled: locked || busy,
           dataSettings: "docker-server-ssh-host"
         })
       ];
-      if (builtin === false && explicitAuth) {
+      if (!builtin && !systemHost) {
         connectFields.push(
-          field("port", "端口", draft.port, (value) => edit({ port: value }), { placeholder: `默认 ${SSH_PORT_DEFAULT}`, inputMode: "numeric", disabled: locked || busy, dataSettings: "docker-server-port" }),
-          field("username", "用户名", draft.username, (value) => edit({ username: value }), { disabled: locked || busy, dataSettings: "docker-server-username" })
+          field("port", "端口", draft.port, (value) => edit({ port: value }), { placeholder: usesHostConfig(draft) ? "使用 SSH 配置" : `默认 ${SSH_PORT_DEFAULT}`, inputMode: "numeric", disabled: locked || busy, dataSettings: "docker-server-port" }),
+          field("username", "用户名", draft.username, (value) => edit({ username: value }), { placeholder: usesHostConfig(draft) ? "留空使用 SSH 配置" : "登录用户名", disabled: locked || busy, dataSettings: "docker-server-username" })
         );
       }
       if (draft.auth === SSH_AUTH_PASSWORD) {
@@ -4815,10 +4832,10 @@ ${confirmOverwriteText({
           dataSettings: "docker-server-password"
         }));
       }
-      if (draft.auth === SSH_AUTH_KEY) {
+      if (!builtin && !systemHost && draft.auth === SSH_AUTH_KEY) {
         connectFields.push(
-          field("identityFile", "私钥路径", draft.identityFile, (value) => edit({ identityFile: value }), { placeholder: "DSH 所在主机路径，如 /home/user/.ssh/id_ed25519", disabled: busy, dataSettings: "docker-server-identity-file" }),
-          field("certificateFile", "证书路径(可选)", draft.certificateFile, (value) => edit({ certificateFile: value }), { placeholder: "如 /home/user/.ssh/id_ed25519-cert.pub", disabled: busy, dataSettings: "docker-server-certificate-file" })
+          field("identityFile", "私钥路径（可选）", draft.identityFile, (value) => edit({ identityFile: value }), { placeholder: "留空使用默认密钥", disabled: busy, dataSettings: "docker-server-identity-file" }),
+          field("certificateFile", "证书路径（可选）", draft.certificateFile, (value) => edit({ certificateFile: value }), { placeholder: "如 ~/.ssh/id_ed25519-cert.pub", disabled: busy, dataSettings: "docker-server-certificate-file" })
         );
       }
       const testStatus = testState === null ? null : testState.stage === "ok" ? h("div", { key: "test-ok", className: "rd-settings-hint", "data-settings": "docker-server-test-ok" }, direct === true ? "SSH 已连接" : `连接成功 · Docker ${testState.version}`) : testState.stage === "untrusted" ? h("div", { key: "test-untrusted", className: "rd-warn", role: "alert", "data-settings": "docker-server-untrusted" }, [
@@ -4828,39 +4845,65 @@ ${confirmOverwriteText({
       ]) : testState.stage === "trusted" ? h("div", { key: "test-trusted", className: "rd-settings-hint", "data-settings": "docker-server-trusted" }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`) : h("div", { key: "test-failed", className: "rd-warn", role: "alert", "data-settings": "docker-server-test-error" }, testState.text);
       return h("div", { className: "rd-settings-management", "data-settings": "docker-servers" }, [
         h("section", { key: "list", className: "rd-settings-column" }, [
-          h("div", { key: "head", className: "rd-field-row" }, [
+          h("div", { key: "head", className: "rd-server-head" }, [
             h("h3", { key: "title", className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
-            h("button", { key: "new", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-new", onClick: add }, toolIcon?.("add") ?? "+", "新增")
+            h("button", { key: "new", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-new", onClick: () => reset("") }, toolIcon?.("add") ?? "+", "新增")
           ]),
           rows
         ]),
         h("section", { key: "form", className: "rd-settings-column" }, [
-          h("h3", { key: "title", className: "rd-settings-title" }, "连接"),
-          field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
-          authSelect,
-          ...connectFields,
+          h("h3", { key: "title", className: "rd-settings-title" }, builtin ? "本机连接" : selected ? "编辑连接" : "新建连接"),
+          h("div", { key: "fields", className: "rd-server-fields", "data-auth": draft.auth }, [
+            field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
+            authSelect,
+            ...connectFields
+          ]),
+          h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : systemHost ? "使用系统 SSH 配置和默认密钥。" : SSH_AUTH_HINTS[draft.auth]),
           // 连接即运行环境:勾选后可在任务/配置里直接选它,不勾只能作为 Docker 环境的承载连接
-          direct === true ? h("label", { key: "as-environment", className: "rd-field", title: "勾选后可在任务里直接选这个 SSH 连接作为运行环境；不勾只能选基于它的 Docker 环境" }, [
+          direct === true ? h("label", { key: "as-environment", className: "rd-switch rd-server-switch", title: "开启后可在任务中直接选择该连接，关闭时只能用于 Docker 环境" }, [
             h("input", {
               key: "check",
               type: "checkbox",
+              role: "switch",
               checked: asEnvironment,
               disabled: busy,
               "data-settings": "docker-server-as-environment",
-              onChange: (event) => setAsEnvironment(event.target.checked)
+              onChange: (event) => {
+                setConfirmRemove(false);
+                setAsEnvironment(event.target.checked);
+              }
             }),
-            h("span", { key: "text" }, "作为运行目标")
+            h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
+            h("span", { key: "text", className: "rd-switch__label" }, "作为运行目标")
           ]) : null,
-          h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : SSH_AUTH_HINTS[draft.auth]),
           testStatus,
           error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "docker-server-error" }, error),
-          h("div", { key: "actions", className: "rd-field-row" }, [
-            h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, toolIcon?.("reload"), "测试连接"),
-            h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, toolIcon?.("save"), "保存"),
-            h("button", { key: "remove", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selected === "", "data-settings": "docker-server-remove", onClick: () => {
-              if (selected !== "") void remove();
-            } }, toolIcon?.("trash") ?? "删除", "删除服务器"),
-            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: () => onClose?.() }, "取消")
+          confirmRemove ? h(
+            "div",
+            {
+              key: "confirm",
+              className: "rd-server-actions rd-server-confirm",
+              role: "alertdialog",
+              "aria-label": `删除连接 ${savedName}`,
+              onKeyDown: (event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setConfirmRemove(false);
+                }
+              }
+            },
+            h("span", null, `确认删除连接「${savedName}」？`),
+            h("button", { type: "button", className: "rd-button", autoFocus: true, "data-settings": "docker-server-cancel-remove", onClick: () => setConfirmRemove(false) }, "取消"),
+            h("button", { type: "button", className: "rd-button", "data-settings": "docker-server-confirm-remove", onClick: () => {
+              setConfirmRemove(false);
+              void remove();
+            } }, "确认删除")
+          ) : h("div", { key: "actions", className: "rd-server-actions" }, [
+            h("button", { key: "remove", type: "button", className: "rd-button rd-delete", hidden: !savedName || builtin, disabled: busy || builtin || !savedName, "data-settings": "docker-server-remove", onClick: () => setConfirmRemove(true) }, toolIcon?.("trash"), "删除"),
+            h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, "测试连接"),
+            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: () => direct ? reset(selected || listed[0]?.serverId || "") : onClose?.() }, "取消"),
+            h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, "保存")
           ])
         ])
       ]);
@@ -5091,10 +5134,11 @@ ${confirmOverwriteText({
       h("div", { key: "path" }, reply.path ?? "")
     ]);
   }
-  function storedSettingsActions(path, { h, openInHost, copyText }) {
-    if (typeof path !== "string" || path === "") return null;
+  function storedSettingsActions(path, { h, openInHost, copyText, busy, retry }) {
+    const hasPath = typeof path === "string" && path !== "";
     return h("div", { className: "rd-read-failure__actions" }, [
-      h("button", {
+      h("button", { key: "retry", type: "button", className: "rd-button", disabled: busy, "data-settings": "settings-reload", onClick: retry }, "重新加载"),
+      hasPath && h("button", {
         key: "settings-open-dir",
         type: "button",
         className: "rd-button",
@@ -5104,7 +5148,7 @@ ${confirmOverwriteText({
           if (cut > 0) openInHost?.(path.slice(0, cut));
         }
       }, "打开所在目录"),
-      h("button", {
+      hasPath && h("button", {
         key: "settings-copy-path",
         type: "button",
         className: "rd-button",
@@ -5135,6 +5179,7 @@ ${confirmOverwriteText({
       const [corrupted, setCorrupted] = useState(null);
       const [corruptedPath, setCorruptedPath] = useState(null);
       const [error, setError] = useState(null);
+      const [loadFailed, setLoadFailed] = useState(false);
       const [busy, setBusy] = useState(false);
       const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
@@ -5202,6 +5247,7 @@ ${confirmOverwriteText({
         if (!dockerServersLoaded && !dockerServersBusy) void loadDockerServers();
       }, [dockerServersLoaded, dockerServersBusy, loadDockerServers]);
       const takeSettings = (settingsData) => {
+        setLoadFailed(settingsData?.ok !== true);
         if (settingsData?.ok === true) {
           const next = settingsData.settings ?? {};
           setLogMemory({ [LOG_MEMORY_KEY]: next[LOG_MEMORY_KEY], min: next.min ?? null, max: next.max ?? null, default: next.default ?? null });
@@ -5211,6 +5257,7 @@ ${confirmOverwriteText({
           return true;
         }
         if (settingsData?.code === "store/corrupted") {
+          setError(null);
           setCorrupted(storedSettingsError(settingsData, h));
           setCorruptedPath(settingsData.path ?? null);
           return false;
@@ -5236,6 +5283,7 @@ ${confirmOverwriteText({
           if (takeSettings(settingsData)) setError(null);
           setEnvironments(null);
         } catch (caught) {
+          setLoadFailed(true);
           setError(String(caught?.message ?? caught));
         }
       }, []);
@@ -5261,7 +5309,6 @@ ${confirmOverwriteText({
           setError(String(caught?.message ?? caught));
         }
       }, [request]);
-      const pathActions = corrupted === null ? null : storedSettingsActions(corruptedPath, { h, openInHost, copyText });
       const submit = useCallback(async (run) => {
         setBusy(true);
         try {
@@ -5564,24 +5611,25 @@ ${confirmOverwriteText({
           });
         }
       });
-      const targetRows = h("div", { key: "targets", className: "rd-settings-groups" }, [
-        h(
-          "div",
-          { key: "group-tabs", className: "rd-settings-subtabs", role: "tablist", "aria-label": "运行环境分组" },
-          visibleGroups.map((group) => h("button", {
-            key: group.id,
-            type: "button",
-            role: "tab",
-            className: "rd-settings-subtab",
-            "aria-selected": group.id === activeGroup.id,
-            "data-settings": `target-tab-${group.id}`,
-            onClick: () => switchGroup(group)
-          }, group.title))
-        ),
-        h("section", { key: `group-${activeGroup.id}`, className: "rd-settings-group", "data-settings": `target-group-${activeGroup.id}` }, [
-          remoteMode ? h("div", { key: "connections-panel", "data-settings": "ssh-connections-page" }, [serverManager(true)]) : activeRows.length === 0 ? h("div", { key: "empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "rows", className: "rd-settings-list" }, activeRows.map(targetRow))
-        ])
-      ]);
+      const prefix = embedded ? "rd-editor" : "rd";
+      const groupTabs = h(
+        "div",
+        { key: "group-tabs", className: "rd-settings-subtabs", role: "tablist", "aria-label": "运行环境分组" },
+        visibleGroups.map((group, index) => h("button", {
+          key: group.id,
+          type: "button",
+          role: "tab",
+          className: "rd-settings-subtab",
+          id: `${prefix}-target-tab-${group.id}`,
+          "aria-controls": `${prefix}-target-group`,
+          "aria-selected": group.id === activeGroup.id,
+          tabIndex: group.id === activeGroup.id ? 0 : -1,
+          "data-settings": `target-tab-${group.id}`,
+          onClick: () => switchGroup(group),
+          onKeyDown: (event) => navigate(event, index, visibleGroups, switchGroup)
+        }, group.title))
+      );
+      const targetRows = activeRows.length === 0 ? h("div", { className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { className: "rd-settings-list" }, activeRows.map(targetRow));
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
           textField(targetDraft.name, (value) => {
@@ -5625,10 +5673,7 @@ ${confirmOverwriteText({
                     value: targetDraft.serverId,
                     disabled: dockerServersBusy === true,
                     "data-settings": "target-serverId",
-                    onChange: (event) => {
-                      setValue(event.target.value);
-                      setDockerServersError(null);
-                    }
+                    onChange: (event) => setValue(event.target.value)
                   }, [
                     h("option", { key: "__empty", value: "" }, placeholder),
                     windowsHost ? h("option", { key: "wslc", value: "wslc" }, "WSLC") : null,
@@ -5639,7 +5684,7 @@ ${confirmOverwriteText({
                   key: "manage",
                   type: "button",
                   className: "rd-button",
-                  disabled: dockerServersBusy === true,
+                  disabled: dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
                   "data-settings": "docker-servers-manage",
                   hidden: targetDraft.serverId === "wslc",
                   onClick: () => setDockerManagerOpen(true)
@@ -5664,7 +5709,6 @@ ${confirmOverwriteText({
             `已存在相同的目标：${duplicate.name ?? duplicate.targetId}`
           );
         })(),
-        dockerServersError === null ? null : h("div", { key: "docker-servers-error", className: "rd-warn", role: "alert", "data-settings": "docker-servers-error" }, dockerServersError),
         targetFormError === null ? null : h("div", { key: "target-error", className: "rd-warn", role: "alert", "data-settings": "target-form-error" }, targetFormError),
         h("div", { key: "row-3", className: "rd-field-row" }, [
           h("button", {
@@ -5834,7 +5878,30 @@ ${confirmOverwriteText({
       const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
         serverManager(false)
       ]) : null;
-      const targetsContent = corrupted === null ? remoteMode ? h("div", { key: "connections-shell", className: "rd-settings-column" }, [targetRows]) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm) : [corrupted].filter(Boolean);
+      const serversStatus = !dockerServersLoaded || dockerServersBusy ? h("div", { className: "rd-settings-hint", role: "status" }, "加载中…") : dockerServersError === null ? null : h(
+        "div",
+        { className: "rd-read-failure__actions", role: "alert", "data-settings": "docker-servers-error" },
+        h("span", null, dockerServersError),
+        h("button", { type: "button", className: "rd-button", onClick: loadDockerServers }, "重试")
+      );
+      const targetsContent = corrupted ?? h(
+        "div",
+        { className: "rd-settings-management" },
+        groupTabs,
+        h(
+          "div",
+          {
+            className: "rd-settings-column",
+            "data-settings": `target-group-${activeGroup.id}`,
+            id: `${prefix}-target-group`,
+            role: "tabpanel",
+            "aria-labelledby": `${prefix}-target-tab-${activeGroup.id}`
+          },
+          activeGroup.id === "wsl" ? null : serversStatus,
+          remoteMode ? serversStatus === null && h("div", { "data-settings": "ssh-connections-page" }, serverManager(true)) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm)
+        ),
+        dockerManager
+      );
       const tabs = [
         { id: "sdks", label: "SDK", content: h(
           "div",
@@ -5847,17 +5914,16 @@ ${confirmOverwriteText({
             activeTab === "sdks" || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null
           )
         ) },
-        { id: "targets", label: "执行目标", content: h("div", { key: "targets-panel", className: "rd-settings-column" }, [targetsContent, dockerManager]) },
+        { id: "targets", label: "执行目标", content: targetsContent },
         { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock }
       ];
       if (embedded) tabs.splice(2);
-      const prefix = embedded ? "rd-editor" : "rd";
-      const navigate = (event, index) => {
-        const count = tabs.length;
+      const navigate = (event, index, items, activate) => {
+        const count = items.length;
         const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
         if (!Number.isInteger(next)) return;
         event.preventDefault();
-        setActiveTab(tabs[next].id);
+        activate(items[next]);
         event.currentTarget.parentElement.children[next].focus();
       };
       return h(
@@ -5877,17 +5943,17 @@ ${confirmOverwriteText({
             "aria-selected": id === activeTab,
             tabIndex: id === activeTab ? 0 : -1,
             onClick: () => setActiveTab(id),
-            onKeyDown: (event) => navigate(event, index)
+            onKeyDown: (event) => navigate(event, index, tabs, (tab) => setActiveTab(tab.id))
           }, toolIcon(id), label))
         ),
-        embedded ? null : h("button", {
-          type: "button",
-          className: "rd-button",
-          "data-settings": "settings-reload",
-          onClick: () => void reloadSettings()
-        }, "重新加载"),
-        pathActions,
         error === null ? null : h("div", { className: "rd-warn", role: "alert" }, `错误: ${error}`),
+        loadFailed ? storedSettingsActions(corruptedPath, {
+          h,
+          openInHost,
+          copyText,
+          busy,
+          retry: () => void submit(corrupted ? reloadSettings : reload)
+        }) : null,
         tabs.map(({ id, content }) => h("div", {
           key: id,
           id: `${prefix}-panel-${id}`,
@@ -6797,14 +6863,7 @@ ${confirmOverwriteText({
           sub.style.left = `${side === "right" ? parent.right - 1 : parent.left - sub.offsetWidth + 1}px`;
           sub.style.top = `${clamp(trigger.top - menuInset, view.innerHeight - sub.offsetHeight)}px`;
         };
-        if (!subRef.current && !restoreGroup.current) root.scrollTop = 0;
         position();
-        if (restoreGroup.current) {
-          root.querySelector('[data-menu-item="manageGroup"]')?.focus();
-          restoreGroup.current = false;
-        } else if (!inGroups || !groupMenu.hover) {
-          focusItemsOf(inGroups && !inline ? subRef.current : root)[0]?.focus();
-        }
         window.addEventListener("resize", position);
         root.addEventListener("scroll", position);
         return () => {
@@ -6812,6 +6871,18 @@ ${confirmOverwriteText({
           root.removeEventListener("scroll", position);
         };
       });
+      useEffect(() => {
+        const root = rootRef.current;
+        if (!root || !menu) return;
+        if (restoreGroup.current) {
+          root.querySelector('[data-menu-item="manageGroup"]')?.focus();
+          restoreGroup.current = false;
+        } else if (!inGroups || !groupMenu.hover) {
+          const list2 = inGroups && !inline ? subRef.current : root;
+          if (list2) list2.scrollTop = 0;
+          focusItemsOf(list2)[0]?.focus();
+        }
+      }, [menu, groupMenu, inGroups, inline]);
       if (menu === null) return null;
       const pick = (item) => {
         if (item.id === "manageGroup") return showChoices();
@@ -7943,7 +8014,10 @@ ${confirmOverwriteText({
       if (index === -1) return [...runs, { ...record, logOriginUnknown: true }];
       const next = [...runs];
       if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs;
-      next[index] = runs[index].runSeq === runSeq ? { ...runs[index], ...record } : { ...runs[index], ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
+      const prior = runs[index];
+      const changed = prior.runSeq !== runSeq || record.state !== void 0 && prior.state !== record.state;
+      const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null;
+      next[index] = prior.runSeq === runSeq ? { ...prior, ...details, ...record } : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
       return next;
     }
     if (frame.kind === "end") {
@@ -8855,11 +8929,17 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-settings-tabs { display: flex; gap: 2px; padding: 4px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); overflow-x: auto; }
 .rd-settings-tab { flex: 1 0 auto; flex-basis: 0; min-width: max-content; border: 0; background: transparent; cursor: pointer; padding: 0 8px; height: 32px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; line-height: 20px; color: var(--rd-text-2); white-space: nowrap; }
 .rd-settings-tab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-settings-tab, .rd-settings .rd-button-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.rd-settings-tab, .rd-settings .rd-button:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.rd-settings .rd-button-primary { align-self: auto; }
 .rd-settings .rd-field-label { font-size: 13px; color: var(--rd-text-2); }
 /* 纵向表单里 rd-field 不吃 120px 高度 basis(那是横向 field-row 的宽度 basis) */
 .rd-settings .rd-field { flex: 0 1 auto; }
-.rd-settings .rd-input, .rd-settings .rd-button:not(.rd-icon-button) { min-height: 32px; font-size: 14px; padding-inline: 10px; }
+.rd-settings .rd-field-row > .rd-field { flex: 1 1 152px; }
+.rd-settings .rd-field-row > .rd-field-row { flex: 1 1 100%; min-width: 0; }
+.rd-settings .rd-input, .rd-settings .rd-button:not(.rd-icon-button) { min-height: 36px; font-size: 14px; padding-inline: 12px; }
+.rd-settings .rd-button:focus-visible, .rd-settings summary:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
+.rd-settings :is(button, input, select):disabled { opacity: 0.5; cursor: not-allowed; }
+.rd-settings .rd-warn { overflow-wrap: anywhere; }
 .rd-settings .rd-input { border-color: var(--dsw-alias-border-l3); }
 .rd-settings .rd-input:focus-visible { outline: 2px solid var(--rd-bg-selected); border-color: var(--rd-accent); }
 .rd-settings .rd-new-target { gap: 12px; }
@@ -8875,8 +8955,8 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-settings-tab[aria-selected="true"] { background: var(--rd-bg-selected); color: var(--rd-text); font-weight: 600; }
 .rd-settings-tab:focus-visible, .rd-settings-panel:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
 /* 二级分组 tab:与顶层页签同一 pill 语言,密度低一档 */
-.rd-settings-subtabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; overflow-x: auto; }
-.rd-settings-subtab { border: 0; background: transparent; cursor: pointer; padding: 0 12px; height: 26px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
+.rd-settings-subtabs { display: flex; justify-self: start; gap: 2px; padding: 2px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; overflow-x: auto; }
+.rd-settings-subtab { border: 0; background: transparent; cursor: pointer; padding: 0 12px; height: 28px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
 .rd-settings-subtab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-settings-subtab[aria-selected="true"] { background: var(--rd-bg-selected); color: var(--rd-text); font-weight: 600; }
 .rd-settings-subtab:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
@@ -8894,7 +8974,13 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-sdk-profiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-top: 12px; }
 .rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
+.rd-sdk-profiles .rd-settings-item { padding-block: 0; }
+.rd-sdk-profile-pick { padding: 8px 12px; background: transparent; border: 0; font: inherit; text-align: start; cursor: pointer; }
+.rd-sdk-profile-pick:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-settings summary { cursor: pointer; font-weight: 500; }
+.rd-settings summary + .rd-field { margin-top: 8px; }
 .rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
@@ -8922,7 +9008,39 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-settings-item:hover { background: var(--rd-bg-hover); }
 .rd-settings-item[aria-current="true"] { background: var(--rd-bg-selected); box-shadow: inset 2px 0 var(--rd-accent); }
 .rd-settings-tag { color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
-.rd-settings-item .rd-row__actions { display: flex; gap: 6px; margin-inline-start: auto; }
+.rd-settings-item .rd-row__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
+.rd-server-head, .rd-server-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.rd-settings .rd-server-head .rd-button { font-size: 13px; min-height: 28px; padding-inline: 8px; }
+.rd-server-list { padding-top: 8px; gap: 4px; }
+.rd-server-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 8px 12px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; cursor: pointer; color: var(--rd-text); font: inherit; text-align: start; }
+.rd-server-row svg { color: var(--rd-text-2); }
+.rd-server-name { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.rd-server-row .rd-settings-tag { margin-inline-start: auto; min-width: 0; font-size: 13px; }
+.rd-server-row:hover:not(:disabled) { background: var(--rd-bg-hover); }
+.rd-server-row[aria-current="true"] { background: var(--rd-bg-selected); box-shadow: inset 2px 0 var(--rd-accent); }
+.rd-server-row:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-server-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.rd-server-fields:not([data-auth="password"]) .rd-field:has([data-settings="docker-server-username"]),
+.rd-server-fields .rd-field:only-child, .rd-server-fields .rd-field:has([data-settings="docker-server-ssh-host"]):last-child { grid-column: 1 / -1; }
+.rd-server-switch { font-size: 14px; color: var(--rd-text); gap: 8px; min-height: 32px; align-self: flex-start; }
+.rd-server-switch .rd-switch__track { width: 34px; height: 19px; }
+.rd-server-switch .rd-switch__thumb { width: 13px; height: 13px; top: 3px; left: 3px; }
+.rd-server-switch input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-server-actions { justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--rd-line-soft); }
+.rd-server-actions .rd-delete { margin-inline-end: auto; background: transparent; border-color: transparent; color: var(--rd-err); }
+.rd-server-actions .rd-delete:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-server-confirm span { flex: 1 1 160px; overflow-wrap: anywhere; }
+.rd-server-confirm .rd-button:last-child, .rd-server-confirm .rd-button:last-child:hover:enabled { background: var(--rd-err); border-color: transparent; color: var(--dsw-alias-bg-base); }
+@container (max-width: 420px) {
+  .rd-server-fields { grid-template-columns: minmax(0, 1fr); }
+  .rd-settings-subtab { padding-inline: 8px; }
+  .rd-settings .rd-server-actions .rd-button { padding-inline: 8px; font-size: 13px; }
+  .rd-server-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rd-server-actions .rd-delete { margin-inline-end: 0; }
+  .rd-server-actions .rd-delete[hidden] + button, .rd-server-confirm span { grid-column: 1 / -1; }
+  .rd-server-row { flex-wrap: wrap; gap: 4px 8px; }
+  .rd-server-row .rd-settings-tag { flex-basis: 100%; padding-inline-start: 24px; }
+}
 .rd-environments .rd-settings-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .rd-environments .rd-settings-tag { text-align: end; }
 .rd-new-target { display: flex; flex-direction: column; gap: 8px; }
@@ -9085,7 +9203,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-deep .rd-empty { padding: 16px; }
 /* 日志控制台沿用宿主主题与等宽字体,按 L3 密度显示。 */
 .rd-log {
-  max-height: 420px;
+  flex: 0 1 auto;
+  min-height: 0;
   overflow: auto;
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
@@ -9099,6 +9218,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
   tab-size: 4;
   cursor: default;
 }
+.rd-log:has(.rd-log-line) { flex-grow: 1; }
 .rd-log *,
 .rd-log *::before,
 .rd-log *::after { box-sizing: border-box; }
@@ -11976,6 +12096,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true });
         const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0);
         const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode);
+        useEffect(() => {
+          if (!needsFailure) return;
+          const { runId, runSeq, state: state2 } = openLogRun;
+          const matches = (row) => row.runId === runId && row.runSeq === runSeq && row.state === state2;
+          let active = true;
+          fetchJson("/runs").then((body) => {
+            if (!active) return;
+            const snapshot = readRunsResponse(body).runs?.find(matches);
+            const runs = pageSession.state.runs;
+            if (!snapshot || !runs.some(matches)) return;
+            const { failureStage, failureDetail, exitCode } = snapshot;
+            pageSession.state = { ...pageSession.state, runs: runs.map((row) => matches(row) ? { ...row, failureStage, failureDetail, exitCode } : row) };
+            bump();
+          }, () => {
+          });
+          return () => {
+            active = false;
+          };
+        }, [needsFailure, openLogRun?.runId, openLogRun?.runSeq, openLogRun?.state]);
         const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath;
         const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path;
         const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? foreignLog ? selectedDisplay() : displayConfigs.find((config) => config.configId === pageSession.selectedConfigId) ?? selectedDisplay() : null;

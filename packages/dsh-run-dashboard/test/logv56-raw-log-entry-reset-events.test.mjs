@@ -50,6 +50,18 @@ async function mount() {
   return plugin
 }
 
+test('首次点击原始日志后重绘不抢回菜单焦点，保留二次确认', async t => {
+  const plugin = await mount()
+  t.after(() => plugin.dispose())
+  await plugin.click(rowOf(plugin, 'run-1').querySelector('[data-role="row-more"]'))
+  const button = logButtonOf(plugin)
+  // DOM 的 click() 不像真实鼠标按下那样先转移焦点。
+  button.focus()
+  await clickLogInMenu(plugin)
+  assert.equal(plugin.document.activeElement === button, true)
+  assert.equal(button.getAttribute('data-open-state'), 'armed')
+})
+
 test('ACC-LOGV-56 收起再展开是原始日志入口的复位事件', async (t) => {
   const plugin = await mount()
   t.after(() => plugin.dispose())

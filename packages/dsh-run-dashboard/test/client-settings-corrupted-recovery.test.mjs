@@ -84,6 +84,7 @@ test('设置页损坏时保留文件路径，并可以只重新加载设置恢�
   }
   assert.ok(Object.values(observations).every(Boolean), `设置页显示损坏、路径、降级，并保留三块：${JSON.stringify(observations)}`)
   const reload = document.querySelector('[data-settings="settings-reload"]')
+  assert.ok(reload.closest('.rd-read-failure__actions'), '重读只作为错误恢复操作，不占据页签下方一整行')
   const unfixedCalls = calls.length
   await React.act(async () => { reload.click() })
   await settle(React, 10)
@@ -104,5 +105,6 @@ test('设置页损坏时保留文件路径，并可以只重新加载设置恢�
   const restored = await fetch('http://host/api/dsh-run-dashboard/settings')
   assert.equal((await restored.json()).ok, true, '设置文件已修复')
   assert.equal(Boolean(document.body.textContent.includes('全局设置文件损坏')), false, '设置修复后损坏提示消失')
+  assert.equal(document.querySelector('[data-settings="settings-reload"]'), null, '正常设置页不显示恢复操作')
   assert.equal(calls.some(call => call.path === '/settings' && call.method === 'POST'), false, '重新加载只读设置')
 })

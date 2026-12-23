@@ -1,13 +1,16 @@
 # @mzzsfy/dsh-run-dashboard
 
-运行看板:在 DSH 宿主进程内启停工作区里的长驻服务,并把它们的原始输出按字节落盘、按字节读回。
+运行看板:悬浮球与悬浮面板里启停工作区中的长驻服务,原始输出按字节落盘、按字节读回。
 
 ## 它做什么
 
-- **一个中央面板**:列出所有运行实例,每行一个徽章、一组按钮(启动/停止/强制停止/重启/日志)。
+- **悬浮球 + 运行面板**:球常驻,徽章只数「运行中」实例(超过两位数显示 `99+`);展开即面板,列出工作区配置与选中实例的日志。
+- **设置页**:宿主设置里的独立分区,管理执行目标、SDK、SSH 连接与日志内存上限。
 - **配置就是 VS Code 任务**:每条配置在 `<工作区>/.vscode/tasks.json` 里有一段任务块,用户在 VS Code 里也能看到、能跑。
 - **原始日志落盘**:每个配置一个日志文件,写入位置之后的字节才读,不经过二次格式化。
 - **一个 Agent 工具**:`run_dashboard`,动作名与参数固定,详见 `action=help`。
+
+面板与设置页的交互细节(分组、排序、右键菜单、日志视图粘性状态、断线恢复等)以产品需求冻结稿为准,本文件不复述。
 
 ## 数据在哪
 
@@ -16,9 +19,9 @@
 | 配置账本 | `<工作区>/.vscode/dsh-tasks.json` |
 | 配置投影(用户可改) | `<工作区>/.vscode/tasks.json` |
 | 运行记录 | `<DSH_HOME>/dsh-run-dashboard/runs.json` |
-| 原始日志 | `<DSH_HOME>/dsh-run-dashboard/logs/<工作区哈希>/<configId>.log` |
+| 原始日志 | 本机与 WSL 直连:`<DSH_HOME>/dsh-run-dashboard/logs/<工作区哈希>/<configId>.log`;容器类目标:持有机 `/var/log/dsh-run/<工作区哈希>/<configId>.log` |
 
-数据目录可用环境变量 `DSH_RUN_DASHBOARD_DATA_DIR` 覆盖(隔离测试用)。
+数据目录可用环境变量 `DSH_RUN_DASHBOARD_DATA_DIR` 覆盖(隔离测试用)。`<工作区哈希>` 是工作区 canonical 路径 SHA-256 的前 32 个十六进制字符,目录里不放宿主路径。
 
 ## 与 tasks.json 的关系
 
@@ -36,19 +39,18 @@
 | 徽章 | 状态 |
 |---|---|
 | 准备中 | `queued` `building` `starting` `restarting` |
-| 运行中 | `running` |
-| 已停止 | `exited` `stopped` `failed-spawn` `failed-beforeRun` `failed-build` `failed-exit` |
-
-两个未确认态(`stop-unconfirmed-live`、`stop-unconfirmed-cleanup`)挂在「已停止」上,
-但按钮语义不同:前者还能继续强制停止,后者不能再碰。
+| 运行中 | `running`(含 `stopping` 与 `stop-unconfirmed-live`,分别带「停止处理中」「停止未确认」辅助标记) |
+| 已停止 | `exited` `stopped` `failed-spawn` `failed-beforeRun` `failed-build` `failed-exit`、`stop-unconfirmed-cleanup`(带「停止清理未确认」辅助标记) |
 
 **`building` / `failed-build` / `failed-beforeRun` 由准备阶段驱动**:配置带 `build` 时,
 启动先跑构建命令,期间状态是 `building`,构建失败落 `failed-build`;`beforeRun` 的前置命令
 失败落 `failed-beforeRun`。两个字段都没有时准备阶段直接跳过,状态不经过 `building`。
 
+失败不是第五种徽章:失败用 `failureMark` 表达,只有 `failed-*` 四种终态带。
+
 ## 执行目标
 
-目标定义存宿主数据目录的 `settings.json`。工作区引用目标或具名 SDK；选择具名 SDK 后，运行环境由该实例决定。
+目标定义存宿主数据目录的 `settings.json`。工作区引用目标或具名 SDK;选择具名 SDK 后，运行环境由该实例决定。
 
 | 类型 | 承载 | 说明 |
 |---|---|---|
@@ -62,22 +64,21 @@
 目标 ID 由「类型 + 规范化参数」哈希得到,同参数必然同 ID,所以重复提交只会复用、不会建重。
 本机 SDK 的 bin 目录不存在时不可运行。WSL 与容器使用目标内的绝对路径，不用本机文件系统判断远端路径。
 
-### SSH 主机与远程 Docker
+### SSH 连接
 
-在「执行目标」中选择程序最终运行的位置。选择「SSH 主机」时，选择或新增 SSH 连接并填写远端已有项目目录；这里不要求 Docker。选择「运行容器」时，选择容器引擎、镜像和容器内工作目录。同一个 SSH 连接可以复用于两种环境。容器里的工具和文件与 SSH 主机上的不是同一套。
-
-**默认使用远端已有文件，不上传。** 连接成功只表示能够登录，不表示远端已有项目或工具。远端的 `${workspaceFolder}` 对应目标项目目录，不是本地盘符。主机模式通过独立监护进程管理前台程序及其进程组；不要在命令中另起脱离该进程组的后台服务。
+在「运行看板 → 执行目标 → 远程服务器」管理 SSH 连接。开启「作为运行目标」后，任务可以直接在该主机上执行；关闭时，连接只用于远程 Docker 容器。
 
 | 方式 | 配置与验证 |
 |---|---|
-| SSH 别名 | 使用 DSH 所在主机的 OpenSSH 配置，包括跳板机、用户名和自定义端口。 |
-| 密码 | 填主机、端口、用户名和密码。第一次测试只显示主机指纹，不发送 SSH 密码。通过可信渠道对照服务器的 SHA256 指纹，再信任并重新测试。指纹不匹配会拒绝连接。只支持 SSH 的 password 认证，不进行交互式问答。 |
-| 私钥与可选证书 | 填写 DSH 所在主机可读的私钥路径；用户证书填 OpenSSH 签发的 `*-cert.pub`，不是普通公钥或 Docker TLS 证书。加密私钥先用 ssh-agent 解锁。 |
-| ssh-agent | 先将可用密钥加载到 DSH 进程能访问的 SSH 代理，再指定用户名和端口。 |
+| 密钥 | **私钥路径留空即使用默认密钥**，无需另选。只填名称与主机名或 IP 时，OpenSSH 按 DSH 所在主机的 SSH 配置解析用户、端口和密钥。指定私钥或端口时还需填写用户名。显式填写用户名时，不读取用户 SSH 配置。私钥路径指向 DSH 所在主机的文件；加密私钥先用 ssh-agent 解锁。使用 OpenSSH 用户证书时，需同时指定配套的私钥。 |
+| 密码 | 填主机、端口、用户名和密码。第一次测试只显示主机指纹,不发送 SSH 密码。通过可信渠道对照服务器的 SHA256 指纹,再信任并重新测试。指纹不匹配会拒绝连接。只支持 SSH 的 password 认证,不进行交互式问答 |
+| ssh-agent | 先将可用密钥加载到 DSH 进程能访问的 SSH 代理,再指定用户名和端口 |
 
-密钥、代理和别名使用系统 OpenSSH 非交互登录，主机必须已在该用户的已知主机列表中。密码由 DSH 宿主凭据服务保存，面板只显示是否已设，编辑时留空可复用；凭据服务缺失时拒绝保存。请通过受信任的本地或 HTTPS 连接使用面板。仅容器引擎连接测试会查询 Docker 服务端版本，还需要登录用户具备运行、检查、删除容器的权限。
+密码由 DSH 宿主凭据服务保存,面板只显示是否已设,编辑时留空可复用;凭据服务缺失时拒绝保存。
+使用系统配置的连接和显式填写用户名的连接属于不同身份。要更换身份，请新增连接。
+仅容器引擎连接测试会查询 Docker 服务端版本;登录用户需具备运行、检查、删除容器的权限。
 
-### 本地改代码，远端运行
+### 本地改代码,远端运行
 
 1. 在运行配置中选择远程环境，展开本地文件设置。填写相对工作区的文件路径，每行一个，用 `/` 分隔。例如入口是 `src/site.js`，还读取 `src/data.json`，就列出这两个文件。不要填文件夹或通配符。
 2. 检查文件、总大小和目的地。预览不联网。确认后立即对**本工作区使用该环境的所有配置**生效，包含通过工具启动的任务。关闭编辑器或取消草稿不会撤销确认。可在同一处关闭上传，恢复使用远端已有文件。
@@ -109,42 +110,48 @@
 
 ## Agent 工具
 
-工具名 `run_dashboard`,默认折叠,需要时调 `action=help` 拿动作表。
+工具名 `run_dashboard`,默认折叠,需要时调 `action=help` 拿动作表。下面是常用子集;
+`help` 返回的动作表与参数定义才是权威,以 `src/lib/toolface.mjs` 的 `ACTIONS`/`SPEC` 为源码索引。
 
 | 动作 | 参数 |
 |---|---|
 | `help` | 无 |
-| `list` | 无 |
+| `list` | 无。返回全部运行记录摘要，并探测未确认的记录；请间隔轮询，避免并发重复调用。 |
 | `start` | `configId` |
 | `stop` | `runId`,可选 `force` |
 | `restart` | `runId` |
-| `log` | `runId`,可选 `afterByte` `beforeLine` `limitLines` `runSeq` `pattern` |
-| `scan` | 无 |
+| `log` | `runId`,可选 `afterByte` `beforeLine` `limitLines` `runSeq` |
+| `scan` | 无(当前工作区配置与运行状态) |
 | `config.save` | `configuration`,可选 `expectedRevision` |
 | `config.delete` | `configId`,可选 `expectedRevision` |
 | `run.clear` | `runId`,`confirm: true` |
 | `run.abandon` | `runId`,`confirm: true` |
 
+动作表里另有 `sdks`、`environments`、`config.duplicate` 三个动作,详情见 `help`。
 工作区由工具从当前会话自动获取,不接受显式 `workspace` 参数。
 被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件。
+`log` 不接受 `pattern` 参数:按内容搜索走面板的搜索条与深度搜索,不是 Agent 动作。
 
 ## HTTP 路由
 
-前缀 `/api/dsh-run-dashboard`,每个处理器首行回问宿主闸门,并做 Origin↔Host 同源校验与 JSON content-type 校验。
+前缀 `/api/dsh-run-dashboard`,每个处理器首行回问宿主闸门,写方法再做 Origin↔Host 同源校验与 JSON content-type 校验。
+路由表以 `src/routes.mjs` 顶部的 `ROUTES` 常量为唯一出处,本文件不逐条复制。常用子集:
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/health` | 能力与数据目录 |
-| GET | `/runs` | 全部运行记录摘要 |
-| POST | `/runs` | 启动 `{configId}` |
+| GET/POST | `/runs` | 运行记录快照 / 启动 `{configId}` |
 | POST | `/runs/:runId/stop` | 停止,可选 `{force:true}` |
 | POST | `/runs/:runId/restart` | 重启 |
 | POST | `/runs/:runId/abandon` | 放弃确认 |
 | DELETE | `/runs/:runId` | 清理记录 |
-| GET | `/runs/:runId/log` | 读日志,`afterByte`/`limitLines` |
+| GET | `/runs/:runId/log` | 读日志,`afterByte`/`beforeLine`/`limitLines`/`runSeq` |
+| GET | `/events` | 帧通道(SSE) |
+| POST | `/runs/:runId/search`、`/search/page`、`/search/context`、`/search/release` | 深度搜索:发起、翻页、上下文、释放 |
 | GET | `/scan` | 当前工作区的配置与 revision |
-| POST | `/configs` | 保存配置 |
-| DELETE | `/configs?configId=` | 删除配置 |
+| POST/DELETE | `/configs` | 保存 / 删除配置 |
+| GET/POST/DELETE | `/targets`、`/sdks`、`/docker-servers` | 执行目标、SDK 与连接 |
+| GET/POST | `/settings` | 读取与保存日志内存上限 |
 
 ## 干净停用
 
@@ -162,7 +169,10 @@
 npm test
 ```
 
-`node --test test/builtin-sdk-profiles.test.mjs` 检查 34 项内置定义的参数、必填项和可选项。`node --test scripts/test-sdk-toolchains.mjs` 另用本机工具实际运行 Node.js、Python、Perl、Bash、Go、C、C++、Java 主类与 JAR、C#、F#、Zig 样例，缺少对应版本命令时标记跳过。模板检查不等于每种语言都已在真实环境编译运行。
+默认测试只用临时目录与真实本机子进程,不接触远程,不启动容器。
+`node --test test/builtin-sdk-profiles.test.mjs` 检查 34 项内置定义的参数、必填项和可选项。
+`node scripts/test-sdk-toolchains.mjs` 用**本机已安装**的工具链实际运行 Node.js、Python、Perl、Bash、Go、C、C++、Java 主类与 JAR、C#、F#、Zig 样例,不安装软件、不下载依赖,缺少对应版本命令时标记跳过。模板检查不等于每种语言都已在真实环境编译运行。
+`node scripts/test-containers.mjs` 是**显式 opt-in** 的真机容器测试(WSLC 本机容器);SSH 远程容器用例还需要额外设置 `DSH_TEST_REMOTE_CONTAINERS=1`,默认不运行。
 
 风格:每个模块旁边一份 `test/*.test.mjs`,先写断言再写实现。
 `npm test` 同时最多跑 3 个测试文件，每个 Node 测试进程的 V8 老生代限制为 256 MiB。

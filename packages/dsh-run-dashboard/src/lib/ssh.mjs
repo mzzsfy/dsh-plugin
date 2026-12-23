@@ -7,7 +7,7 @@ import { constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { dockerServerInvalidField, validHost } from './docker-servers.mjs'
+import { dockerServerInvalidField, validHost, hasIdentityFile } from './docker-servers.mjs'
 
 const TIMEOUT = 5000
 const VERSION = "docker version --format '{{.Server.Version}}'"
@@ -49,8 +49,9 @@ export function sshArgv(server, command) {
   if (server.auth) {
     argv.push('-F', 'none', '-o', 'PreferredAuthentications=publickey', '-p', String(server.port), '-l', server.username)
     if (server.auth === 'key') {
-      argv.push('-o', 'IdentitiesOnly=yes', '-i', filePath(server.identityFile))
-      if (server.certificateFile) argv.push('-o', `CertificateFile="${filePath(server.certificateFile)}"`)
+      argv.push('-o', 'IdentitiesOnly=yes')
+      if (hasIdentityFile(server.identityFile)) argv.push('-i', filePath(server.identityFile))
+      if (hasIdentityFile(server.certificateFile)) argv.push('-o', `CertificateFile="${filePath(server.certificateFile)}"`)
     } else argv.push('-o', 'IdentityFile=none')
   }
   return [...argv, '--', server.sshHost, command]
@@ -152,9 +153,9 @@ export async function sshControl(server, command, passwordOf, input) {
 }
 
 export async function probeDockerServer(server, passwordOf, { direct = false, command } = {}) {
-  if (server.auth === 'key') {
+  if (server.auth === 'key' && hasIdentityFile(server.identityFile)) {
     if (!await readableFile(server.identityFile)) return { ok: false, reason: 'identity-file-unreadable' }
-    if (server.certificateFile && !await readableFile(server.certificateFile)) return { ok: false, reason: 'certificate-file-unreadable' }
+    if (hasIdentityFile(server.certificateFile) && !await readableFile(server.certificateFile)) return { ok: false, reason: 'certificate-file-unreadable' }
   }
   if (server.auth === 'agent' && process.platform !== 'win32' && !process.env.SSH_AUTH_SOCK) return { ok: false, reason: 'ssh-agent-unavailable' }
   try {

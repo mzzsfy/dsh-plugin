@@ -25,6 +25,7 @@ import {
   targetIdOf,
   targetIdOfDockerServer,
 } from '../src/lib/settings.mjs'
+import { dockerServerInvalidField, normalizeDockerServer } from '../src/lib/docker-servers.mjs'
 
 const safeRm = async (dir) => {
   try {
@@ -421,5 +422,58 @@ test('既有数据:旧 settings 与目标不受目录保存影响', async () => 
     assert.equal(loaded.settings.sdks.length, 1)
     assert.equal(loaded.settings.logMemoryLimitMiB, 48)
     assert.equal(loaded.settings.dockerServers.length, 1, '目录进 settings.json,与其余全局数据同文件')
+  })
+})
+
+// ---------- 密钥认证省略私钥路径(默认密钥) ----------
+
+test('密钥认证:无 identityFile 合法,归一后省略该键,证书必须与私钥成对', () => {
+  const base = { name: 'x', transport: 'ssh', sshHost: 'build.example', auth: 'key', username: 'runner', port: 22 }
+  assert.equal(dockerServerInvalidField(base), null, '默认密钥(无 identityFile)必须放行')
+  assert.equal(dockerServerInvalidField({ ...base, identityFile: '' }), null, 'UI 草稿的空串与未指定同义')
+  const normalized = normalizeDockerServer(base)
+  assert.deepEqual(normalized, base)
+  assert.equal('identityFile' in normalized, false, '归一结果不得带空的 identityFile 键')
+  assert.deepEqual(normalizeDockerServer({ ...base, identityFile: '' }), normalized, '空串归一后同样省略键')
+  assert.equal('certificateFile' in normalized, false)
+  // 只有留空才表示默认密钥，错误类型不能自动切换身份来源。
+  assert.equal(dockerServerInvalidField({ ...base, identityFile: 123 }), 'identityFile')
+  assert.equal(dockerServerInvalidField({ ...base, certificateFile: {} }), 'certificateFile')
+  assert.equal(dockerServerInvalidField({ ...base, identityFile: ' ' }), null, '空白同未指定')
+  assert.equal(dockerServerInvalidField({ ...base, identityFile: 'relative/path' }), 'identityFile')
+  assert.equal(dockerServerInvalidField({ ...base, certificateFile: 'bad\npath' }), 'certificateFile')
+  assert.equal(dockerServerInvalidField({ ...base, certificateFile: '/keys/only-cert.pub' }), 'identityFile')
+  const paired = normalizeDockerServer({ ...base, identityFile: 'C:\\keys\\key', certificateFile: 'C:\\keys\\key-cert.pub' })
+  assert.equal(paired.identityFile, 'C:/keys/key')
+  assert.equal(paired.certificateFile, 'C:/keys/key-cert.pub')
+  // 私钥路径不是身份:同一 auth/username/port 下带不带路径得到同一 serverId,保存覆盖同一行
+  assert.equal(targetIdOfDockerServer(base.sshHost, base), targetIdOfDockerServer(base.sshHost, paired))
+})
+
+test('旧形状:无 auth 记录保持原样,显式身份必须同时带 username 与 port', () => {
+  const legacy = { name: 'x', transport: 'ssh', sshHost: 'build.example' }
+  assert.deepEqual(normalizeDockerServer(legacy), legacy)
+  assert.equal(dockerServerInvalidField({ ...legacy, username: 'runner' }), 'auth')
+  assert.equal(dockerServerInvalidField({ ...legacy, port: 22 }), 'auth')
+  assert.equal(dockerServerInvalidField({ ...legacy, identityFile: '/keys/key' }), 'auth')
+})
+
+test('保存:默认密钥可落盘,同身份覆盖时旧私钥路径不得残留', async () => {
+  await withDir(async (dir) => {
+    const store = createSettingsStore({ dataDir: dir })
+    const server = { name: '构建机', transport: 'ssh', sshHost: 'build.example', auth: 'key', username: 'runner', port: 22 }
+    const first = await store.saveDockerServer(server)
+    assert.equal(first.ok, true)
+    let disk = JSON.parse(await readFile(settingsPathOf(dir), 'utf8'))
+    assert.equal('identityFile' in disk.dockerServers[0], false)
+    const withKey = await store.saveDockerServer({ ...server, identityFile: 'C:/keys/key' })
+    assert.equal(withKey.ok, true)
+    disk = JSON.parse(await readFile(settingsPathOf(dir), 'utf8'))
+    assert.equal(disk.dockerServers[0].identityFile, 'C:/keys/key')
+    const back = await store.saveDockerServer(server)
+    assert.equal(back.ok, true)
+    disk = JSON.parse(await readFile(settingsPathOf(dir), 'utf8'))
+    assert.equal('identityFile' in disk.dockerServers[0], false, '改回默认密钥后旧路径不得残留')
+    assert.equal('certificateFile' in disk.dockerServers[0], false)
   })
 })

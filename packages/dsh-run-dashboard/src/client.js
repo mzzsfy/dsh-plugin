@@ -42,6 +42,7 @@ import { createListState, listPlanOf, noteLoaded, noteSeen, packNotices, refresh
 import { ANOMALY, otherWorkspaceHeaderVisible, splitZeroedGroups, workspaceExpandedOf } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
 import { detailLinesOf } from './client-list/detail.js'
+import { hasFailureMark } from './lib/state.mjs'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
 import { noticeAreasOf } from './client-list/notices.js'
 import { readFailureOf } from './client-list/read-failure.js'
@@ -849,11 +850,17 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-settings-tabs { display: flex; gap: 2px; padding: 4px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); overflow-x: auto; }
 .rd-settings-tab { flex: 1 0 auto; flex-basis: 0; min-width: max-content; border: 0; background: transparent; cursor: pointer; padding: 0 8px; height: 32px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; line-height: 20px; color: var(--rd-text-2); white-space: nowrap; }
 .rd-settings-tab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-settings-tab, .rd-settings .rd-button-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.rd-settings-tab, .rd-settings .rd-button:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.rd-settings .rd-button-primary { align-self: auto; }
 .rd-settings .rd-field-label { font-size: 13px; color: var(--rd-text-2); }
 /* 纵向表单里 rd-field 不吃 120px 高度 basis(那是横向 field-row 的宽度 basis) */
 .rd-settings .rd-field { flex: 0 1 auto; }
-.rd-settings .rd-input, .rd-settings .rd-button:not(.rd-icon-button) { min-height: 32px; font-size: 14px; padding-inline: 10px; }
+.rd-settings .rd-field-row > .rd-field { flex: 1 1 152px; }
+.rd-settings .rd-field-row > .rd-field-row { flex: 1 1 100%; min-width: 0; }
+.rd-settings .rd-input, .rd-settings .rd-button:not(.rd-icon-button) { min-height: 36px; font-size: 14px; padding-inline: 12px; }
+.rd-settings .rd-button:focus-visible, .rd-settings summary:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
+.rd-settings :is(button, input, select):disabled { opacity: 0.5; cursor: not-allowed; }
+.rd-settings .rd-warn { overflow-wrap: anywhere; }
 .rd-settings .rd-input { border-color: var(--dsw-alias-border-l3); }
 .rd-settings .rd-input:focus-visible { outline: 2px solid var(--rd-bg-selected); border-color: var(--rd-accent); }
 .rd-settings .rd-new-target { gap: 12px; }
@@ -869,8 +876,8 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-settings-tab[aria-selected="true"] { background: var(--rd-bg-selected); color: var(--rd-text); font-weight: 600; }
 .rd-settings-tab:focus-visible, .rd-settings-panel:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
 /* 二级分组 tab:与顶层页签同一 pill 语言,密度低一档 */
-.rd-settings-subtabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; overflow-x: auto; }
-.rd-settings-subtab { border: 0; background: transparent; cursor: pointer; padding: 0 12px; height: 26px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
+.rd-settings-subtabs { display: flex; justify-self: start; gap: 2px; padding: 2px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; overflow-x: auto; }
+.rd-settings-subtab { border: 0; background: transparent; cursor: pointer; padding: 0 12px; height: 28px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
 .rd-settings-subtab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-settings-subtab[aria-selected="true"] { background: var(--rd-bg-selected); color: var(--rd-text); font-weight: 600; }
 .rd-settings-subtab:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
@@ -888,7 +895,13 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-sdk-profiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-top: 12px; }
 .rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
+.rd-sdk-profiles .rd-settings-item { padding-block: 0; }
+.rd-sdk-profile-pick { padding: 8px 12px; background: transparent; border: 0; font: inherit; text-align: start; cursor: pointer; }
+.rd-sdk-profile-pick:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-settings summary { cursor: pointer; font-weight: 500; }
+.rd-settings summary + .rd-field { margin-top: 8px; }
 .rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
@@ -916,7 +929,39 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-settings-item:hover { background: var(--rd-bg-hover); }
 .rd-settings-item[aria-current="true"] { background: var(--rd-bg-selected); box-shadow: inset 2px 0 var(--rd-accent); }
 .rd-settings-tag { color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
-.rd-settings-item .rd-row__actions { display: flex; gap: 6px; margin-inline-start: auto; }
+.rd-settings-item .rd-row__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
+.rd-server-head, .rd-server-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.rd-settings .rd-server-head .rd-button { font-size: 13px; min-height: 28px; padding-inline: 8px; }
+.rd-server-list { padding-top: 8px; gap: 4px; }
+.rd-server-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 8px 12px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; cursor: pointer; color: var(--rd-text); font: inherit; text-align: start; }
+.rd-server-row svg { color: var(--rd-text-2); }
+.rd-server-name { min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.rd-server-row .rd-settings-tag { margin-inline-start: auto; min-width: 0; font-size: 13px; }
+.rd-server-row:hover:not(:disabled) { background: var(--rd-bg-hover); }
+.rd-server-row[aria-current="true"] { background: var(--rd-bg-selected); box-shadow: inset 2px 0 var(--rd-accent); }
+.rd-server-row:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-server-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.rd-server-fields:not([data-auth="password"]) .rd-field:has([data-settings="docker-server-username"]),
+.rd-server-fields .rd-field:only-child, .rd-server-fields .rd-field:has([data-settings="docker-server-ssh-host"]):last-child { grid-column: 1 / -1; }
+.rd-server-switch { font-size: 14px; color: var(--rd-text); gap: 8px; min-height: 32px; align-self: flex-start; }
+.rd-server-switch .rd-switch__track { width: 34px; height: 19px; }
+.rd-server-switch .rd-switch__thumb { width: 13px; height: 13px; top: 3px; left: 3px; }
+.rd-server-switch input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-server-actions { justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--rd-line-soft); }
+.rd-server-actions .rd-delete { margin-inline-end: auto; background: transparent; border-color: transparent; color: var(--rd-err); }
+.rd-server-actions .rd-delete:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-server-confirm span { flex: 1 1 160px; overflow-wrap: anywhere; }
+.rd-server-confirm .rd-button:last-child, .rd-server-confirm .rd-button:last-child:hover:enabled { background: var(--rd-err); border-color: transparent; color: var(--dsw-alias-bg-base); }
+@container (max-width: 420px) {
+  .rd-server-fields { grid-template-columns: minmax(0, 1fr); }
+  .rd-settings-subtab { padding-inline: 8px; }
+  .rd-settings .rd-server-actions .rd-button { padding-inline: 8px; font-size: 13px; }
+  .rd-server-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rd-server-actions .rd-delete { margin-inline-end: 0; }
+  .rd-server-actions .rd-delete[hidden] + button, .rd-server-confirm span { grid-column: 1 / -1; }
+  .rd-server-row { flex-wrap: wrap; gap: 4px 8px; }
+  .rd-server-row .rd-settings-tag { flex-basis: 100%; padding-inline-start: 24px; }
+}
 .rd-environments .rd-settings-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .rd-environments .rd-settings-tag { text-align: end; }
 .rd-new-target { display: flex; flex-direction: column; gap: 8px; }
@@ -1079,7 +1124,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-deep .rd-empty { padding: 16px; }
 /* 日志控制台沿用宿主主题与等宽字体,按 L3 密度显示。 */
 .rd-log {
-  max-height: 420px;
+  flex: 0 1 auto;
+  min-height: 0;
   overflow: auto;
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-primary);
@@ -1093,6 +1139,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
   tab-size: 4;
   cursor: default;
 }
+.rd-log:has(.rd-log-line) { flex-grow: 1; }
 .rd-log *,
 .rd-log *::before,
 .rd-log *::after { box-sizing: border-box; }
@@ -4418,6 +4465,24 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true })
       const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0)
       const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
+      // 实时帧不带失败详情。只补当前选中的这一轮，不用整份快照覆盖已到达的新帧。
+      const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode)
+      useEffect(() => {
+        if (!needsFailure) return
+        const { runId, runSeq, state } = openLogRun
+        const matches = row => row.runId === runId && row.runSeq === runSeq && row.state === state
+        let active = true
+        fetchJson('/runs').then(body => {
+          if (!active) return
+          const snapshot = readRunsResponse(body).runs?.find(matches)
+          const runs = pageSession.state.runs
+          if (!snapshot || !runs.some(matches)) return
+          const { failureStage, failureDetail, exitCode } = snapshot
+          pageSession.state = { ...pageSession.state, runs: runs.map(row => matches(row) ? { ...row, failureStage, failureDetail, exitCode } : row) }
+          bump()
+        }, () => {})
+        return () => { active = false }
+      }, [needsFailure, openLogRun?.runId, openLogRun?.runSeq, openLogRun?.state])
       const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath
       const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path
       // 空闲配置的详情必须取当前工作区最新完整配置；selectedDisplay 只保留标题摘要，

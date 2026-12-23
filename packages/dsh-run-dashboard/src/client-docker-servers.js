@@ -1,7 +1,6 @@
 // Docker 服务器选择与连接管理(UI-05/06):只做表单与接口手势,不承载执行逻辑。
 // 数据面:GET /docker-servers、POST /docker-servers、POST /docker-servers/test、DELETE /docker-servers?serverId=。
-// SSH 认证:default 沿用连接别名(载荷与既有格式一致);password 走口令并要求先测试再信任主机指纹;
-// key/agent 交由 DSH 所在主机的系统 OpenSSH 按已知主机严格校验,不采集口令与指纹。
+// 密钥路径留空时由 OpenSSH 选用默认密钥。仅填写主机时沿用系统配置，不写入显式连接身份。
 
 const selectionOptions = (candidates, current) => {
   const list = []
@@ -15,15 +14,13 @@ const selectionOptions = (candidates, current) => {
 export const DOCKER_TARGET_TYPE = 'docker'
 export const DOCKER_WORK_DEFAULT = '/work'
 
-export const SSH_AUTH_DEFAULT = 'default'
 export const SSH_AUTH_PASSWORD = 'password'
 export const SSH_AUTH_KEY = 'key'
 export const SSH_AUTH_AGENT = 'agent'
-export const SSH_AUTH_MODES = Object.freeze([SSH_AUTH_DEFAULT, SSH_AUTH_PASSWORD, SSH_AUTH_KEY, SSH_AUTH_AGENT])
+export const SSH_AUTH_MODES = Object.freeze([SSH_AUTH_KEY, SSH_AUTH_PASSWORD, SSH_AUTH_AGENT])
 export const SSH_AUTH_LABELS = Object.freeze({
-  [SSH_AUTH_DEFAULT]: '连接别名',
   [SSH_AUTH_PASSWORD]: '密码',
-  [SSH_AUTH_KEY]: '私钥文件',
+  [SSH_AUTH_KEY]: '密钥',
   [SSH_AUTH_AGENT]: 'ssh-agent',
 })
 
@@ -37,19 +34,21 @@ const FINGERPRINT_IDENTITY_KEYS = Object.freeze(['sshHost', 'port', 'username'])
 const TEST_INVALIDATING_KEYS = Object.freeze(['auth', 'sshHost', 'port', 'username', 'password', 'identityFile', 'certificateFile'])
 
 const SSH_AUTH_HINTS = Object.freeze({
-  [SSH_AUTH_DEFAULT]: '使用 SSH 连接别名。如需更换主机，请新增服务器。',
   [SSH_AUTH_PASSWORD]: '密码由 DSH 宿主凭据服务保管；首次连接先核对主机指纹；保存后留空可复用。',
-  [SSH_AUTH_KEY]: '私钥与证书填 DSH 所在主机上的文件路径；加密私钥请先经 ssh-agent 解锁；主机由系统 OpenSSH 按已知主机校验。',
+  [SSH_AUTH_KEY]: '私钥和证书须位于 DSH 所在主机。加密私钥请先用 ssh-agent 解锁。',
   [SSH_AUTH_AGENT]: '凭据来自 DSH 所在主机的 ssh-agent，主机由系统 OpenSSH 按已知主机校验。',
 })
 
-// 认证方式归一:缺省与未知值都落到连接别名
 export function sshAuthOf(server) {
   const auth = server?.auth
-  return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_DEFAULT
+  return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_KEY
 }
 
-const isExplicitAuth = (auth) => auth !== SSH_AUTH_DEFAULT
+// 仅主机名的连接与显式用户名的连接有不同的持久化 ID，编辑时不能互相转换。
+function usesHostConfig(draft) {
+  return sshAuthOf(draft) === SSH_AUTH_KEY && ['username', 'port', 'identityFile', 'certificateFile']
+    .every(field => String(draft?.[field] ?? '').trim() === '')
+}
 
 // 端口草稿转载荷数字:空文本落默认端口,非整数或越界给 null
 export function sshPortPayloadOf(text) {
@@ -72,15 +71,17 @@ export function dockerServerOptions(servers, current) {
   return selectionOptions(candidates, current)
 }
 
+function serverDetails(server) {
+  const name = String(server.name ?? '').trim() || server.serverId
+  const host = server.transport === 'ssh' ? String(server.sshHost ?? '').trim() : ''
+  const address = server.username ? `${String(server.username).trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}` : host
+  return { name, detail: host ? `SSH ${address}` : '' }
+}
+
 export function dockerServerLabelOf(server) {
   if (server === null || typeof server !== 'object') return ''
-  const name = typeof server.name === 'string' && server.name.trim() !== '' ? server.name.trim() : server.serverId
-  if (server.transport === 'ssh' && typeof server.sshHost === 'string' && server.sshHost.trim() !== '') {
-    const host = server.sshHost.trim()
-    if (isExplicitAuth(sshAuthOf(server))) return `${name} · SSH ${String(server.username ?? '').trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}`
-    return `${name} · SSH ${host}`
-  }
-  return name
+  const { name, detail } = serverDetails(server)
+  return detail ? `${name} · ${detail}` : name
 }
 
 // 服务器行转表单草稿:口令永不回填,只留 passwordConfigured 提示可留空复用
@@ -90,7 +91,7 @@ export function dockerServerDraftOf(server) {
     name: typeof row.name === 'string' ? row.name : '',
     auth: sshAuthOf(row),
     sshHost: typeof row.sshHost === 'string' ? row.sshHost : '',
-    port: typeof row.port === 'number' ? String(row.port) : String(SSH_PORT_DEFAULT),
+    port: typeof row.port === 'number' ? String(row.port) : '',
     username: typeof row.username === 'string' ? row.username : '',
     password: '',
     passwordConfigured: row.passwordConfigured === true,
@@ -104,7 +105,7 @@ export function dockerServerPayloadOf(draft) {
   const name = String(draft?.name ?? '').trim()
   const sshHost = String(draft?.sshHost ?? '').trim()
   const auth = sshAuthOf(draft)
-  if (isExplicitAuth(auth) === false) return { name, transport: 'ssh', sshHost }
+  if (usesHostConfig(draft)) return { name, transport: 'ssh', sshHost }
   const server = { name, transport: 'ssh', sshHost, auth, username: String(draft?.username ?? '').trim(), port: sshPortPayloadOf(draft?.port) ?? SSH_PORT_DEFAULT }
   if (auth === SSH_AUTH_PASSWORD) {
     const password = draft?.password
@@ -126,17 +127,17 @@ export function dockerServerValidationOf(draft, { requireTrustedFingerprint = tr
   if (name === '') return { ok: false, field: 'name', text: '请先填写服务器名称' }
   const auth = sshAuthOf(draft)
   const sshHost = String(draft?.sshHost ?? '').trim()
-  if (sshHost === '') return { ok: false, field: 'sshHost', text: isExplicitAuth(auth) ? '请先填写主机名或 IP' : '请先填写 SSH 连接别名' }
-  if (isExplicitAuth(auth) === false) return { ok: true }
-  if (String(draft?.username ?? '').trim() === '') return { ok: false, field: 'username', text: '请先填写用户名' }
+  if (sshHost === '') return { ok: false, field: 'sshHost', text: '请先填写主机名或 IP' }
+  if (usesHostConfig(draft)) return { ok: true }
   if (sshPortPayloadOf(draft?.port) === null) return { ok: false, field: 'port', text: `端口必须是 ${SSH_PORT_MIN} 到 ${SSH_PORT_MAX} 的整数` }
+  if (String(draft?.username ?? '').trim() === '') return { ok: false, field: 'username', text: '请先填写用户名' }
   if (auth === SSH_AUTH_PASSWORD) {
     const password = draft?.password
     if ((typeof password !== 'string' || password === '') && draft?.passwordConfigured !== true) return { ok: false, field: 'password', text: '请先填写密码' }
     if (requireTrustedFingerprint === true && String(draft?.hostFingerprint ?? '').trim() === '') return { ok: false, field: 'hostFingerprint', text: '请先测试连接并信任主机指纹' }
     return { ok: true }
   }
-  if (auth === SSH_AUTH_KEY && String(draft?.identityFile ?? '').trim() === '') return { ok: false, field: 'identityFile', text: '请先填写私钥路径' }
+  if (auth === SSH_AUTH_KEY && String(draft.certificateFile ?? '').trim() && !String(draft.identityFile ?? '').trim()) return { ok: false, field: 'identityFile', text: '使用证书时请填写配套的私钥路径' }
   return { ok: true }
 }
 
@@ -165,7 +166,10 @@ const SSH_FAILURE_TEXT = Object.freeze({
 export function dockerServerFailureText(reply) {
   const field = reply?.field
   if (field === 'name') return '服务器名称不合法'
-  if (field === 'sshHost') return 'SSH 连接别名不合法'
+  if (field === 'sshHost') return '主机名或 IP 不合法'
+  if (field === 'username') return '用户名不合法'
+  if (field === 'identityFile') return '请填写有效的私钥路径'
+  if (field === 'certificateFile') return '请填写有效的证书路径'
   const reason = typeof reply?.reason === 'string' ? reply.reason.trim() : ''
   return SSH_FAILURE_TEXT[reason] ?? 'Docker 服务器操作失败，请重试'
 }
@@ -205,12 +209,15 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
   const ownServersOf = (reply) => (Array.isArray(reply?.servers) ? dockerServersOf(reply) : null)
   return function DockerServersManager({ servers: initialServers = [], selectedId = '', direct = false, onClose, onChanged, onSaved }) {
     const initial = Array.isArray(initialServers) ? initialServers : []
+    const visible = (items) => direct ? items.filter(item => item.transport === 'ssh') : items
+    const choices = visible(initial)
     const [servers, setServers] = useState(initial)
     const [selected, setSelected] = useState(
-      initial.some(item => item.serverId === selectedId) ? selectedId : (initial[0]?.serverId ?? ''),
+      choices.some(item => item.serverId === selectedId) ? selectedId : (choices[0]?.serverId ?? ''),
     )
     const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find(item => item.serverId === selected)))
     const [testState, setTestState] = useState(null)
+    const [confirmRemove, setConfirmRemove] = useState(false)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
     // 外部连接列表晚于组件挂载到达时同步进来
@@ -221,22 +228,19 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     // 连接身份(认证方式、地址、端口、用户)在选中已有服务器后只读
     const locked = builtin || selected !== ''
 
-    const pick = (serverId) => {
+    const reset = (serverId) => {
       const found = servers.find(item => item.serverId === serverId)
+      setConfirmRemove(false)
       setSelected(serverId)
       setDraft(dockerServerDraftOf(found))
       setAsEnvironment(direct === true && found?.asEnvironment === true)
       setTestState(null)
       setError(null)
-      onChanged?.(servers, serverId)
     }
 
-    const add = () => {
-      setSelected('')
-      setDraft(dockerServerDraftOf(null))
-      setAsEnvironment(false)
-      setTestState(null)
-      setError(null)
+    const pick = (serverId) => {
+      reset(serverId)
+      if (!direct) onChanged?.(servers, serverId)
     }
 
     const submit = useCallback(async (run) => {
@@ -251,6 +255,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     }, [])
 
     const edit = useCallback((patch) => {
+      setConfirmRemove(false)
       setDraft(previous => {
         const identityChanged = FINGERPRINT_IDENTITY_KEYS.some(key => patch[key] !== undefined && patch[key] !== previous[key])
         const next = { ...previous, ...patch }
@@ -333,24 +338,29 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       }
       setServers(list)
       setSelected('')
+      setAsEnvironment(false)
       setDraft(dockerServerDraftOf(null))
       setTestState(null)
       setError(null)
       onChanged?.(list, '')
     }), [request, selected, submit, onChanged])
 
-    const listed = direct === true ? servers.filter(item => item.transport !== 'local') : servers
-    const rows = listed.length === 0 ? h('div', { key: 'empty', className: 'rd-empty', 'data-settings': 'docker-servers-empty' }, direct === true ? '还没有 SSH 连接' : '还没有 Docker 服务器') : h('ul', { key: 'rows', className: 'rd-settings-list', 'data-settings': 'docker-servers-list' },
-      listed.map(item => h('li', { key: item.serverId, className: 'rd-settings-item', 'data-docker-server-id': item.serverId }, [
-        h('button', {
-          key: 'pick', type: 'button', className: 'rd-settings-name',
-          'data-settings': `docker-server-${item.serverId}`,
-          'aria-current': selected === item.serverId ? 'true' : undefined,
-          onClick: () => pick(item.serverId),
-        }, dockerServerLabelOf(item)),
-      ])))
+    const listed = visible(servers)
+    const rows = listed.length === 0 ? h('div', { key: 'empty', className: 'rd-empty', 'data-settings': 'docker-servers-empty' }, direct ? '还没有 SSH 连接' : '还没有 Docker 服务器') : h('ul', { key: 'rows', className: 'rd-settings-list rd-server-list', 'data-settings': 'docker-servers-list' },
+      listed.map(item => {
+        const { name, detail } = serverDetails(item)
+        return h('li', { key: item.serverId, 'data-docker-server-id': item.serverId },
+          h('button', {
+            type: 'button', className: 'rd-server-row', disabled: busy,
+            'data-settings': `docker-server-${item.serverId}`,
+            'aria-current': selected === item.serverId ? 'true' : undefined,
+            onClick: () => pick(item.serverId),
+          }, toolIcon?.('console'), h('span', { className: 'rd-server-name' }, name),
+          detail && h('span', { className: 'rd-settings-tag' }, detail)))
+      }))
 
-    const explicitAuth = isExplicitAuth(draft.auth)
+    const systemHost = locked && !builtin && usesHostConfig(draft)
+    const savedName = listed.find(item => item.serverId === selected)?.name
     const authSelect = builtin ? null : h('label', { key: 'auth', className: 'rd-field' }, [
       h('span', { key: 'label', className: 'rd-field-label' }, '认证方式'),
       h('select', {
@@ -363,16 +373,16 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       }, SSH_AUTH_MODES.map(mode => h('option', { key: mode, value: mode }, SSH_AUTH_LABELS[mode]))),
     ])
     const connectFields = builtin ? [] : [
-      field('sshHost', draft.auth === SSH_AUTH_DEFAULT ? 'SSH 连接别名' : '主机名或 IP', draft.sshHost, value => edit({ sshHost: value }), {
-        placeholder: draft.auth === SSH_AUTH_DEFAULT ? '如 dev-server' : '如 192.168.1.10',
+      field('sshHost', '主机名或 IP', draft.sshHost, value => edit({ sshHost: value }), {
+        placeholder: '如 build.example.com',
         disabled: locked || busy,
         dataSettings: 'docker-server-ssh-host',
       }),
     ]
-    if (builtin === false && explicitAuth) {
+    if (!builtin && !systemHost) {
       connectFields.push(
-        field('port', '端口', draft.port, value => edit({ port: value }), { placeholder: `默认 ${SSH_PORT_DEFAULT}`, inputMode: 'numeric', disabled: locked || busy, dataSettings: 'docker-server-port' }),
-        field('username', '用户名', draft.username, value => edit({ username: value }), { disabled: locked || busy, dataSettings: 'docker-server-username' }),
+        field('port', '端口', draft.port, value => edit({ port: value }), { placeholder: usesHostConfig(draft) ? '使用 SSH 配置' : `默认 ${SSH_PORT_DEFAULT}`, inputMode: 'numeric', disabled: locked || busy, dataSettings: 'docker-server-port' }),
+        field('username', '用户名', draft.username, value => edit({ username: value }), { placeholder: usesHostConfig(draft) ? '留空使用 SSH 配置' : '登录用户名', disabled: locked || busy, dataSettings: 'docker-server-username' }),
       )
     }
     if (draft.auth === SSH_AUTH_PASSWORD) {
@@ -383,10 +393,10 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
         dataSettings: 'docker-server-password',
       }))
     }
-    if (draft.auth === SSH_AUTH_KEY) {
+    if (!builtin && !systemHost && draft.auth === SSH_AUTH_KEY) {
       connectFields.push(
-        field('identityFile', '私钥路径', draft.identityFile, value => edit({ identityFile: value }), { placeholder: 'DSH 所在主机路径，如 /home/user/.ssh/id_ed25519', disabled: busy, dataSettings: 'docker-server-identity-file' }),
-        field('certificateFile', '证书路径(可选)', draft.certificateFile, value => edit({ certificateFile: value }), { placeholder: '如 /home/user/.ssh/id_ed25519-cert.pub', disabled: busy, dataSettings: 'docker-server-certificate-file' }),
+        field('identityFile', '私钥路径（可选）', draft.identityFile, value => edit({ identityFile: value }), { placeholder: '留空使用默认密钥', disabled: busy, dataSettings: 'docker-server-identity-file' }),
+        field('certificateFile', '证书路径（可选）', draft.certificateFile, value => edit({ certificateFile: value }), { placeholder: '如 ~/.ssh/id_ed25519-cert.pub', disabled: busy, dataSettings: 'docker-server-certificate-file' }),
       )
     }
 
@@ -404,41 +414,50 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
 
     return h('div', { className: 'rd-settings-management', 'data-settings': 'docker-servers' }, [
       h('section', { key: 'list', className: 'rd-settings-column' }, [
-        h('div', { key: 'head', className: 'rd-field-row' }, [
+        h('div', { key: 'head', className: 'rd-server-head' }, [
           h('h3', { key: 'title', className: 'rd-settings-title' }, direct === true ? 'SSH 连接' : 'Docker 服务器'),
-          h('button', { key: 'new', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-new', onClick: add }, toolIcon?.('add') ?? '+', '新增'),
+          h('button', { key: 'new', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-new', onClick: () => reset('') }, toolIcon?.('add') ?? '+', '新增'),
         ]),
         rows,
       ]),
       h('section', { key: 'form', className: 'rd-settings-column' }, [
-        h('h3', { key: 'title', className: 'rd-settings-title' }, '连接'),
-        field('name', '名称', draft.name, value => edit({ name: value }), { placeholder: '如 研发引擎', disabled: builtin || busy, dataSettings: 'docker-server-name' }),
-        authSelect,
-        ...connectFields,
+        h('h3', { key: 'title', className: 'rd-settings-title' }, builtin ? '本机连接' : selected ? '编辑连接' : '新建连接'),
+        h('div', { key: 'fields', className: 'rd-server-fields', 'data-auth': draft.auth }, [
+          field('name', '名称', draft.name, value => edit({ name: value }), { placeholder: '如 研发引擎', disabled: builtin || busy, dataSettings: 'docker-server-name' }),
+          authSelect,
+          ...connectFields,
+        ]),
+        h('div', { key: 'note', className: 'rd-settings-hint' }, builtin ? '本机连接由系统提供，不能编辑或删除。' : systemHost ? '使用系统 SSH 配置和默认密钥。' : SSH_AUTH_HINTS[draft.auth]),
         // 连接即运行环境:勾选后可在任务/配置里直接选它,不勾只能作为 Docker 环境的承载连接
         direct === true
-          ? h('label', { key: 'as-environment', className: 'rd-field', title: '勾选后可在任务里直接选这个 SSH 连接作为运行环境；不勾只能选基于它的 Docker 环境' }, [
+          ? h('label', { key: 'as-environment', className: 'rd-switch rd-server-switch', title: '开启后可在任务中直接选择该连接，关闭时只能用于 Docker 环境' }, [
               h('input', {
                 key: 'check',
                 type: 'checkbox',
+                role: 'switch',
                 checked: asEnvironment,
                 disabled: busy,
                 'data-settings': 'docker-server-as-environment',
-                onChange: (event) => setAsEnvironment(event.target.checked),
+                onChange: (event) => { setConfirmRemove(false); setAsEnvironment(event.target.checked) },
               }),
-              h('span', { key: 'text' }, '作为运行目标'),
+              h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+              h('span', { key: 'text', className: 'rd-switch__label' }, '作为运行目标'),
             ])
           : null,
-        h('div', { key: 'note', className: 'rd-settings-hint' }, builtin ? '本机连接由系统提供，不能编辑或删除。' : SSH_AUTH_HINTS[draft.auth]),
         testStatus,
         error === null ? null : h('div', { key: 'error', className: 'rd-warn', role: 'alert', 'data-settings': 'docker-server-error' }, error),
-        h('div', { key: 'actions', className: 'rd-field-row' }, [
-          h('button', { key: 'test', type: 'button', className: 'rd-button', disabled: busy || builtin, 'data-settings': 'docker-server-test', onClick: () => void testConnection() }, toolIcon?.('reload'), '测试连接'),
-          h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy || builtin, 'data-settings': 'docker-server-save', onClick: () => void save() }, toolIcon?.('save'), '保存'),
-          h('button', { key: 'remove', type: 'button', className: 'rd-button rd-delete', disabled: busy || builtin || selected === '', 'data-settings': 'docker-server-remove', onClick: () => {
-            if (selected !== '') void remove()
-          } }, toolIcon?.('trash') ?? '删除', '删除服务器'),
-          h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-close', onClick: () => onClose?.() }, '取消'),
+        confirmRemove ? h('div', {
+          key: 'confirm', className: 'rd-server-actions rd-server-confirm', role: 'alertdialog', 'aria-label': `删除连接 ${savedName}`,
+          onKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setConfirmRemove(false) } },
+        },
+        h('span', null, `确认删除连接「${savedName}」？`),
+        h('button', { type: 'button', className: 'rd-button', autoFocus: true, 'data-settings': 'docker-server-cancel-remove', onClick: () => setConfirmRemove(false) }, '取消'),
+        h('button', { type: 'button', className: 'rd-button', 'data-settings': 'docker-server-confirm-remove', onClick: () => { setConfirmRemove(false); void remove() } }, '确认删除'))
+        : h('div', { key: 'actions', className: 'rd-server-actions' }, [
+          h('button', { key: 'remove', type: 'button', className: 'rd-button rd-delete', hidden: !savedName || builtin, disabled: busy || builtin || !savedName, 'data-settings': 'docker-server-remove', onClick: () => setConfirmRemove(true) }, toolIcon?.('trash'), '删除'),
+          h('button', { key: 'test', type: 'button', className: 'rd-button', disabled: busy || builtin, 'data-settings': 'docker-server-test', onClick: () => void testConnection() }, '测试连接'),
+          h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-close', onClick: () => direct ? reset(selected || listed[0]?.serverId || '') : onClose?.() }, '取消'),
+          h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy || builtin, 'data-settings': 'docker-server-save', onClick: () => void save() }, '保存'),
         ]),
       ]),
     ])
