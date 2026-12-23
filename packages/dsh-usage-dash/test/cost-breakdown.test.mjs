@@ -179,10 +179,16 @@ test('Given 小时投影 When 生成面板模型 Then 两档按模型聚合且�
   assert.equal(model.totals.combined, 0.005)
 })
 
-test('Given 面板模型 When 生成视图 Then 两档金额、模型行与脚注可读', () => {
+test('Given 面板模型 When 生成视图 Then 两档金额、今日小计、模型行与脚注可读', () => {
   const view = costPanelViewOf(panelModel(), zhT, { subagentsAvailable: true })
   assert.equal(view.title, '费用估算明细')
-  assert.deepEqual(view.totals.map((row) => [row.label, row.value]), [['当期会话', '≈ ¥0.0030'], ['含子代理', '≈ ¥0.0030']])
+  // 今日两行紧跟当期两行:不含子代理 / 含子代理,与当期同序
+  assert.deepEqual(view.totals.map((row) => [row.key, row.label, row.value]), [
+    ['self', '当期会话', '≈ ¥0.0030'],
+    ['subagents', '含子代理', '≈ ¥0.0030'],
+    ['todaySelf', '今日', '≈ ¥0.0030'],
+    ['todaySubagents', '今日含子代理', '≈ ¥0.0030'],
+  ])
   // 不再有「计算公式」区块:每行表达式已给出算法
   assert.equal('formula' in view, false)
   const row = view.sections[0].rows[0]
@@ -218,10 +224,53 @@ test('Given 单路由兜底且无价 When 生成视图 Then 当前模型未定�
   assert.deepEqual(view.footnotes, ['估算值,不构成账单;每模型按最新用量时刻匹配单价', '当前模型未定价,按占位符显示'])
 })
 
-test('Given 宿主无会话列表 When 生成视图 Then 只列当期档并说明子代理不可统计', () => {
+test('Given 宿主无会话列表 When 生成视图 Then 只列当期与今日不含子代理两档并说明子代理不可统计', () => {
   const view = costPanelViewOf(panelModel(), zhT, { subagentsAvailable: false })
-  assert.deepEqual(view.totals.map((row) => row.key), ['self'])
+  assert.deepEqual(view.totals.map((row) => row.key), ['self', 'todaySelf'])
   assert.equal(view.sections[1].empty, '宿主未提供会话列表,无法统计子代理')
+})
+
+// —— 今日小计:只计落在本时区当日的小时桶,跨日会话不把昨日用量算进今日 ——
+test('Given 跨日会话 When 生成面板模型 Then 今日小计只含当日桶且含子代理行为两者之和', () => {
+  const today = new Date(2026, 10, 12, 9).getTime()
+  const yesterday = new Date(2026, 10, 11, 23).getTime()
+  const model = panelModel({
+    modelUsage: { hours: [
+      { time: yesterday, model: 'a/b', ...bucket({ uncachedInputTokens: 1000 }) },
+      { time: today, model: 'a/b', ...bucket({ uncachedInputTokens: 2000 }) },
+    ] },
+    subagentHours: [
+      { time: yesterday, model: 'a/b', ...bucket({ uncachedInputTokens: 4000 }) },
+      { time: today, model: 'a/b', ...bucket({ uncachedInputTokens: 8000 }) },
+    ],
+    now: new Date(today),
+  })
+  // 当期含昨日:1000 + 2000 = 3000 → 0.003;今日只含当日:2000 → 0.002
+  assert.equal(model.self.total, 0.003)
+  assert.equal(model.today.self.total, 0.002)
+  // 子代理当期 12000 → 0.012,今日 8000 → 0.008;合计今日 0.010
+  assert.equal(model.today.subs.total, 0.008)
+  assert.equal(model.today.totals.combined, 0.010)
+  const view = costPanelViewOf(model, zhT, { subagentsAvailable: true })
+  assert.deepEqual(view.totals.slice(2).map((row) => row.value), ['≈ ¥0.0020', '≈ ¥0.0100'])
+})
+
+test('Given 今日无任何用量 When 生成视图 Then 今日两行给占位符而非零元', () => {
+  const model = panelModel({
+    modelUsage: { hours: [{ time: at(9), model: 'a/b', ...bucket({ uncachedInputTokens: 1000 }) }] },
+    now: new Date(2026, 10, 13, 9),
+  })
+  assert.equal(model.today.self.total, 0)
+  const view = costPanelViewOf(model, zhT, { subagentsAvailable: true })
+  assert.deepEqual(view.totals.slice(2).map((row) => row.value), ['—', '—'])
+})
+
+test('Given 投影缺席走单路由兜底 When 生成面板模型 Then 今日无法按桶切分,今日小计留空', () => {
+  const model = panelModel({ modelUsage: null, usage: { routes: [{ provider: 'x', model: 'y' }], ...bucket({ outputTokens: 1000 }) } })
+  assert.equal(model.fallback, true)
+  assert.equal(model.today, null)
+  const view = costPanelViewOf(model, zhT, { subagentsAvailable: true })
+  assert.deepEqual(view.totals.map((row) => row.key), ['self', 'subagents'])
 })
 
 test('Given 单价带三位以上小数 When 生成视图 Then 表达式按原值展示保证可手算复核', () => {
@@ -280,7 +329,7 @@ test('Given 两个模型各自多次用量 When 生成视图 Then 行金额四�
 test('Given 英文 When 生成视图 Then 文案全英文', () => {
   const view = costPanelViewOf(panelModel(), enT, { subagentsAvailable: true })
   assert.equal(view.title, 'Cost estimate breakdown')
-  assert.deepEqual(view.totals.map((row) => row.label), ['This session', 'Including subagents'])
+  assert.deepEqual(view.totals.map((row) => row.label), ['This session', 'Including subagents', 'Today', 'Today incl. subagents'])
   assert.equal('formula' in view, false)
   assert.doesNotMatch(JSON.stringify(view), /[\u4e00-\u9fff]/)
 })

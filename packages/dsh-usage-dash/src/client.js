@@ -94,6 +94,8 @@ const formatDate = (date, timeZone) => formatDayParts(zonedParts(date, timeZone)
 function dayBucket(date, timeZone) {
   return formatDate(date, timeZone)
 }
+// 底栏弹窗无服务端时区状态,按浏览器时区切日;undefined 时 formatDate 走本地时区
+const browserTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || undefined
 function hourBucket(date, timeZone) {
   const parts = zonedParts(date, timeZone)
   return `${formatDayParts(parts)}T${pad(parts.hour)}`
@@ -969,6 +971,8 @@ const MESSAGES_ZH = {
   costPanelOpen: '查看费用估算明细',
   costSelfLabel: '当期会话',
   costWithSubagentsLabel: '含子代理',
+  costTodayLabel: '今日',
+  costTodayWithSubagentsLabel: '今日含子代理',
   costSelfSection: '当期会话明细',
   costSubagentSection: '子代理明细',
   costSelfEmpty: '本会话暂无用量',
@@ -1372,6 +1376,8 @@ const MESSAGES_EN = {
   costPanelOpen: 'Show the cost estimate breakdown',
   costSelfLabel: 'This session',
   costWithSubagentsLabel: 'Including subagents',
+  costTodayLabel: 'Today',
+  costTodayWithSubagentsLabel: 'Today incl. subagents',
   costSelfSection: 'This session detail',
   costSubagentSection: 'Subagent detail',
   costSelfEmpty: 'No usage in this session',
@@ -3653,10 +3659,18 @@ function costPanelViewOf(model, t, options = {}) {
         : null,
     rows: unavailable ? [] : model.subs.rows.map((row) => costPanelRowOf(row, currency, t)),
   }
-  const totals = [{ key: 'self', label: t('costSelfLabel'), value: costTotalText(model.self, currency) }]
+  const totals = [{ key: 'self', group: 'session', label: t('costSelfLabel'), value: costTotalText(model.self, currency) }]
   if (!unavailable) {
     const combined = { rows: [...model.self.rows, ...model.subs.rows], total: model.totals.combined }
-    totals.push({ key: 'subagents', label: t('costWithSubagentsLabel'), value: costTotalText(combined, currency) })
+    totals.push({ key: 'subagents', group: 'session', label: t('costWithSubagentsLabel'), value: costTotalText(combined, currency) })
+  }
+  // 今日小计紧随当期两行,顺序同构;兜底无时间维度时整组不出现
+  if (model.today) {
+    totals.push({ key: 'todaySelf', group: 'today', label: t('costTodayLabel'), value: costTotalText(model.today.self, currency) })
+    if (!unavailable) {
+      const todayCombined = { rows: [...model.today.self.rows, ...model.today.subs.rows], total: model.today.totals.combined }
+      totals.push({ key: 'todaySubagents', group: 'today', label: t('costTodayWithSubagentsLabel'), value: costTotalText(todayCombined, currency) })
+    }
   }
   const footnotes = [t('costPanelNote')]
   if (model.self.unpricedModels.length > 0) footnotes.push(t('costUnpricedModels', { n: model.self.unpricedModels.length }))
@@ -3688,15 +3702,36 @@ function singleRouteCostBreakdownOf(usage, rules, now) {
 }
 
 // 展开面板模型:两档金额一律由计价函数产出,展示层不再算钱;fallback 标记主会话走了单路由兜底
-function costPanelModelOf({ usage, modelUsage, rules, subagentHours = [], subagentMissing = 0, now }) {
+function costPanelModelOf({ usage, modelUsage, rules, subagentHours = [], subagentMissing = 0, now, timeZone }) {
   const at = now instanceof Date ? now : new Date(now ?? Date.now())
   const self = selfCostBreakdownOf(usage, modelUsage, rules, at)
   const subs = { ...modelCostBreakdownOf(subagentHours, rules), missing: subagentMissing }
+  // 今日小计只能从小时桶切出;单路由兜底没有时间维度,不伪造
+  const selfHours = Array.isArray(modelUsage?.hours) ? modelUsage.hours : []
+  const today = self.fallback ? null : todayPanelOf({ selfHours, subagentHours, rules, now: at, timeZone })
   return {
     currency: aggregateCurrencyOf(rules),
     fallback: self.fallback,
     self: { rows: self.rows, total: self.total, unpricedModels: self.unpricedModels, unpricedSession: self.unpricedSession },
     subs: { rows: subs.rows, total: subs.total, unpricedModels: subs.unpricedModels, missing: subs.missing },
+    totals: costTotalsOf(self, subs),
+    today,
+  }
+}
+
+// 今日小时桶:桶起点落在当前时区当日;无时区按浏览器本地
+function todayHoursOf(hours, now, timeZone) {
+  const today = dayBucket(now, timeZone)
+  return (Array.isArray(hours) ? hours : []).filter((entry) => entry && Number.isFinite(entry.time) && formatDate(new Date(entry.time), timeZone) === today)
+}
+
+// 今日小计模型:与当期同构,只换数据源为今日桶
+function todayPanelOf({ selfHours, subagentHours, rules, now, timeZone }) {
+  const self = modelCostBreakdownOf(todayHoursOf(selfHours, now, timeZone), rules)
+  const subs = modelCostBreakdownOf(todayHoursOf(subagentHours, now, timeZone), rules)
+  return {
+    self: { rows: self.rows, total: self.total, unpricedModels: self.unpricedModels },
+    subs: { rows: subs.rows, total: subs.total, unpricedModels: subs.unpricedModels },
     totals: costTotalsOf(self, subs),
   }
 }
@@ -4749,6 +4784,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-cost-total{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
 .ud-cost-total-label{color:var(--dsw-alias-label-secondary);font-size:12px}
 .ud-cost-total-value{font-variant-numeric:tabular-nums;font-weight:600;font-size:16px;line-height:24px}
+.ud-cost-total--today{margin-top:6px;padding-top:8px;border-top:.5px solid var(--dsw-alias-border-l2)}
+.ud-cost-total--today + .ud-cost-total--today{margin-top:0;padding-top:0;border-top:0}
 .ud-cost-section{display:flex;flex-direction:column;gap:6px;min-width:0;padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l2)}
 .ud-cost-section-title{font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary);letter-spacing:.02em}
 .ud-cost-section-note{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
@@ -6236,6 +6273,7 @@ ${HUD_CSS}
         rules: props.rules,
         subagentRows: [],
         now: new Date(),
+        timeZone: browserTimeZone(),
       })
       return h(CostBreakdownSections, { model, t: props.t, subagentsAvailable: false })
     }
@@ -6253,6 +6291,7 @@ ${HUD_CSS}
         subagentHours: subagents.hours,
         subagentMissing: subagents.missing,
         now: nowRef.current,
+        timeZone: browserTimeZone(),
       })
       // 拉取失败的会话由 refreshProjections 自己记 error 状态;这里只保证不产生未处理拒绝。
       // 必须经服务对象调用(方法依赖 this.manager),同步拒绝时降级为已有投影而不是崩槽
@@ -6278,7 +6317,7 @@ ${HUD_CSS}
       const view = costPanelViewOf(model, t, { subagentsAvailable })
       return h('div', { className: 'ud-cost-inner' },
         h('div', { className: 'ud-cost-head' }, h('span', { className: 'ud-cost-title' }, view.title)),
-        h('div', { className: 'ud-cost-totals' }, view.totals.map((row) => h('div', { key: row.key, className: 'ud-cost-total' },
+        h('div', { className: 'ud-cost-totals' }, view.totals.map((row) => h('div', { key: row.key, className: cx('ud-cost-total', row.group === 'today' && 'ud-cost-total--today') },
           h('span', { className: 'ud-cost-total-label' }, row.label),
           h('span', { className: 'ud-cost-total-value' }, row.value)))),
         view.sections.map((section) => h('div', { key: section.key, className: 'ud-cost-section' },
