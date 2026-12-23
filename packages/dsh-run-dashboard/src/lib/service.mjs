@@ -2104,7 +2104,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       }
       return probeDockerServer(server, item => draft.password ?? settingsStore.passwordOf(item), { direct })
     },
-    saveDockerServer: server => settingsStore.saveDockerServer(server),
+    saveDockerServer: (server, options) => settingsStore.saveDockerServer(server, options),
     removeDockerServer: serverId => settingsStore.removeDockerServer(serverId),
     async testSdk({ sdkId } = {}) {
       const result = await settingsStore.read()

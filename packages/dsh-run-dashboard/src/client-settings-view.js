@@ -345,6 +345,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
   const DockerServers = createDockerServers({ h, hooks, request, toolIcon })
   return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
     const [activeTab, setActiveTab] = useState('sdks')
+    // 执行目标页的三个环境分组:二级 tab 一次只看一组,新建表单跟着当前组
+    const [environmentTab, setEnvironmentTab] = useState('remote')
     const [targets, setTargets] = useState([])
     const [sdks, setSdks] = useState([])
     const [sdkTest, setSdkTest] = useState(null)
@@ -784,16 +786,40 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         onClick: () => void removeTarget(item.targetId),
       }, toolIcon('trash')),
     ])
-    // 远程服务器、容器、WSL 发行版三块常驻列表平级展示;本机隐含不列
-    const targetRows = h('div', { key: 'targets', className: 'rd-settings-groups' }, ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== 'wsl').map((group) => {
-      const rows = targets.filter((item) => group.types.includes(item.type))
-      return h('section', { key: `group-${group.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${group.id}` }, [
-        h('h4', { key: 'title', className: 'rd-settings-group-title' }, group.title),
-        rows.length === 0
-          ? h('div', { key: 'empty', className: 'rd-empty' }, `还没有${group.title}`)
-          : h('ul', { key: 'rows', className: 'rd-settings-list' }, rows.map(targetRow)),
-      ])
-    }))
+    // 远程服务器、容器、WSL 发行版三个分组:二级 tab 一次只看一组,新建表单跟着当前组
+    const visibleGroups = ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== 'wsl')
+    const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0]
+    const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type))
+    const switchGroup = (group) => {
+      setEnvironmentTab(group.id)
+      const typesOfGroup = groupTypeOptions(group)
+      if (typesOfGroup.includes(targetDraft.type) === false && typesOfGroup.length > 0) {
+        const nextType = typesOfGroup[0]
+        const serverId = nextType === 'ssh'
+          ? (['local', 'wslc'].includes(targetDraft.serverId) ? '' : targetDraft.serverId)
+          : (targetDraft.serverId === '' && nextType === DOCKER_TARGET_TYPE && dockerServers.some(item => item.serverId === 'local') ? 'local' : targetDraft.serverId)
+        setTargetDraft({ ...targetDraft, type: nextType, serverId })
+      }
+      setHighlightedTargetId(null)
+      setDockerManagerOpen(false)
+    }
+    const activeRows = targets.filter((item) => activeGroup.types.includes(item.type))
+    const targetRows = h('div', { key: 'targets', className: 'rd-settings-groups' }, [
+      h('div', { key: 'group-tabs', className: 'rd-settings-subtabs', role: 'tablist', 'aria-label': '运行环境分组' },
+        visibleGroups.map((group) => h('button', {
+          key: group.id,
+          type: 'button',
+          role: 'tab',
+          className: 'rd-settings-subtab',
+          'aria-selected': group.id === activeGroup.id,
+          'data-settings': `target-tab-${group.id}`,
+          onClick: () => switchGroup(group),
+        }, group.title))),
+      h('section', { key: `group-${activeGroup.id}`, className: 'rd-settings-group', 'data-settings': `target-group-${activeGroup.id}` },
+        activeRows.length === 0
+          ? h('div', { key: 'empty', className: 'rd-empty' }, `还没有${activeGroup.title}`)
+          : h('ul', { key: 'rows', className: 'rd-settings-list' }, activeRows.map(targetRow))),
+    ])
 
     const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
       h('div', { key: 'row-1', className: 'rd-field-row' }, [
@@ -810,12 +836,15 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                 && dockerServers.some(item => item.serverId === 'local') ? 'local' : targetDraft.serverId
               const serverId = type === 'ssh' && ['local', 'wslc'].includes(fallback) ? '' : fallback
               setTargetDraft({ ...targetDraft, type, serverId })
+              // 类型决定分组:选类型时把二级 tab 切到该类型所在分组
+              const groupOfType = visibleGroups.find((group) => group.types.includes(type))
+              if (groupOfType !== undefined) setEnvironmentTab(groupOfType.id)
               setDockerManagerOpen(false)
               setHighlightedTargetId(null)
             },
           }, [
-            ...targetTypeOptions.map((type) => h('option', { key: type, value: type }, TARGET_TYPE_LABELS[type] ?? type)),
-            ...(ALL_TARGET_TYPES.includes(targetDraft.type) && targetTypeOptions.includes(targetDraft.type) === false
+            ...groupTypeOptions(activeGroup).map((type) => h('option', { key: type, value: type }, TARGET_TYPE_LABELS[type] ?? type)),
+            ...(ALL_TARGET_TYPES.includes(targetDraft.type) && groupTypeOptions(activeGroup).includes(targetDraft.type) === false
               ? [h('option', { key: targetDraft.type, value: targetDraft.type }, TARGET_TYPE_LABELS[targetDraft.type] ?? targetDraft.type)]
               : []),
           ]),
@@ -1036,15 +1065,20 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         onSaved: direct ? () => setDockerManagerOpen(false) : undefined,
         servers: dockerServers,
         selectedId: targetDraft.serverId,
+        asEnvironmentOf: (serverId) => targets.some((item) => item.type === 'ssh' && item.serverId === serverId),
         onClose: () => setDockerManagerOpen(false),
         onChanged: (servers, serverId) => {
           setDockerServers(servers)
           setDockerServersLoaded(true)
           setTargetDraft(previous => ({ ...previous, serverId: serverId ?? previous.serverId }))
+          // 「作为运行环境」勾选会同步增删 ssh 目标:重新读目标列表
+          request('/targets').then((data) => {
+            if (data?.ok === true) setTargets((data.targets ?? []).filter(item => windowsHost || !['wslc', 'wsl-bare'].includes(item.type)))
+          }, () => {})
         },
       }),
     ]) : null
-    const targetsContent = corrupted === null ? management('运行环境', targetRows, '新建运行环境', newTargetForm)
+    const targetsContent = corrupted === null ? management('运行环境', targetRows, `新建${activeGroup.title}`, newTargetForm)
       : [corrupted, targetRows].filter(Boolean)
     const tabs = [
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },

@@ -264,7 +264,7 @@ test('设置区:同名不拦截创建请求，服务端分配不同 ID 时新增
   t.after(() => view.dispose())
   assert.equal(view.dom.document.querySelector('[data-target-id="existing"]') !== null, true, '已有目标行可定位')
   // 新建表单没有 ID,无法在提交前算出同 ID;只有把已有条目当作草稿编辑时才可能命中
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-image'), 'node:22-alpine')
   await view.type(view.field('target-name'), '同一名称')
@@ -296,7 +296,7 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   const selected = () => view.document.querySelector('[data-target-id][aria-current="true"]')
   const file = settingsPathOf(dataDir)
   const before = await readFile(file, 'utf8')
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-image'), 'node:22-alpine')
   await view.typeThenClick(view.field('target-name'), '仅改了名称', view.button('新建目标'))
@@ -307,15 +307,19 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   await view.type(view.field('target-name'), '开发环境')
   assert.equal(selected(), null)
   assert.equal(view.field('target-form-error'), null)
-  await view.select(view.field('target-type'), 'wsl-bare')
+  await view.click(view.field('target-tab-wsl'))
   assert.equal(view.field('target-distro').value, 'Ubuntu-24.04')
   await view.typeThenClick(view.field('target-name'), '开发环境', view.button('新建目标'))
-  const savedUntil = Date.now() + 5_000
-  while (view.document.querySelectorAll('[data-target-id]').length < 2 && Date.now() < savedUntil) await view.refresh()
+  await view.refresh()
+  await view.refresh()
   assert.equal(returned.length, 2)
   assert.notEqual(returned[1], id)
   assert.equal(selected(), null)
-  assert.deepEqual([...view.document.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), returned)
+  // 二级 tab 一次只看一组:WSL 组只显示新行,切到容器组才看到容器行
+  assert.deepEqual([...view.document.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), [returned[1]])
+  await view.click(view.field('target-tab-container'))
+  assert.deepEqual([...view.document.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), [returned[0]])
+  await view.click(view.field('target-tab-wsl'))
   const disk = JSON.parse(await readFile(file, 'utf8'))
   assert.deepEqual(disk.targets.map(item => item.targetId), returned)
   assert.deepEqual(disk.targets.map(item => item.name), ['开发环境', '开发环境'])
@@ -383,7 +387,7 @@ test('设置区:新建目标按类型只提交该类型用得到的字段', asyn
   state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: true }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-name'), '本机目标')
   await view.type(view.field('target-image'), 'node:22-alpine')
@@ -410,7 +414,7 @@ test('目标去重:同 ID 视为已有，不同 ID 即使同参数也另列一�
 test('设置区:目标表单不再有工作目录字段', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   assert.equal(view.field('target-cwd'), null, '运行路径在运行命令上指定,目标表单不再有工作目录')
   await view.type(view.field('target-image'), 'node:22-alpine')
@@ -422,7 +426,7 @@ test('设置区:目标表单不再有工作目录字段', async (t) => {
 test('设置区:必填缺失不发请求,就地写明缺哪个字段', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.click(view.button('新建目标'))
   const error = view.field('target-form-error')
@@ -445,7 +449,7 @@ test('ACC-TARGET-13 目标与 SDK 解耦:目标表单无 SDK 字段,删除默认
   await view.click(view.button('SDK'))
   await view.click(view.document.querySelector('[aria-label="删除 SDK preferred"]'))
   await view.click(view.button('执行目标'))
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-image'), 'node:22-alpine')
   await view.click(view.button('新建目标'))
@@ -724,7 +728,7 @@ test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试
   }
   const view = await mountSettings(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.click(view.button('新建目标'))
   const error = view.field('target-form-error')
@@ -749,7 +753,7 @@ test('设置区:本机是隐含默认，不在新建类型下拉里', async (t) 
 test('设置区:容器类目标的占位提示与提交字段跟随类型联动', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.document.querySelectorAll('[data-settings="target-name"]').length, 1, '名称只出现在通用行，不重复为 name')
   assert.equal(view.field('target-sshHost'), null, '连接参数只在服务器管理中编辑')
   assert.equal(view.field('target-image').placeholder, '如 node:22-alpine', '镜像给示例')
@@ -887,7 +891,7 @@ const logMemoryBlock = (view) => view.document.querySelector('[data-settings="lo
 test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  const tabs = [...view.document.querySelectorAll('[role="tablist"] [role="tab"]')]
+  const tabs = [...view.document.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
   assert.deepEqual(
     tabs.map((tab) => tab.textContent),
     ['SDK', '执行目标', '日志内存上限'],

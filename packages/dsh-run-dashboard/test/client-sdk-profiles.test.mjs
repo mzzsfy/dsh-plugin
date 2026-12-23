@@ -283,7 +283,7 @@ test('UI-04:唯一 SDK 页签内的命令模板直接成为安装版本的类型
   })
   await view.mount()
   // SDK 分区是设置页第一个分区且默认停在这里:挂载即请求类型定义,且只请求一次
-  const tabs = [...view.host.querySelectorAll('[role="tab"]')]
+  const tabs = [...view.host.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
   assert.equal(/SDK/.test(tabs[0].textContent), true, '第一个页签是 SDK')
   assert.equal(view.calls.filter((call) => call.path === '/sdk-profiles' && call.method === 'GET').length, 1)
   assert.equal(view.field('sdk-type').querySelector('option[value="go"]').textContent, 'Go')

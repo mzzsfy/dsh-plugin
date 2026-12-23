@@ -107,6 +107,29 @@ test('列表:保存过的服务器与推导主机合并,保存项优先', async 
 
 // ---------- saveDockerServer ----------
 
+test('保存:勾选作为运行环境时同步建 ssh 运行目标,取消勾选时删除,未传不动', async () => {
+  await withDir(async (dir) => {
+    const store = createSettingsStore({ dataDir: dir })
+    const saved = await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: true })
+    assert.equal(saved.ok, true)
+    const afterSave = JSON.parse(await readFile(settingsPathOf(dir), 'utf8'))
+    assert.equal(afterSave.targets.length, 1)
+    assert.equal(afterSave.targets[0].type, 'ssh')
+    assert.equal(afterSave.targets[0].serverId, saved.serverId)
+    assert.equal(afterSave.targets[0].sshHost, 'dev17')
+    // 再保存同连接但未传标志:目标保持原样
+    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' })
+    assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).targets.length, 1, '未传标志不动目标')
+    // 取消勾选:ssh 目标被删
+    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: false })
+    assert.deepEqual(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).targets, [], '取消勾选删除该连接的 ssh 目标')
+    // 重复勾选不产生第二条
+    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: true })
+    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: true })
+    assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).targets.length, 1, '重复勾选幂等')
+  })
+})
+
 test('保存:合法载荷写入磁盘,返回稳定 ID 与完整列表', async () => {
   await withDir(async (dir) => {
     const store = createSettingsStore({ dataDir: dir })

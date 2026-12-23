@@ -60,7 +60,7 @@ test('设置页损坏时保留文件路径，并可以只重新加载设置恢�
   else Object.defineProperty(dom.window.navigator, 'clipboard', copy)
   const targetsBlock = document.querySelector('#rd-panel-targets')
   const sdksBlock = document.querySelector('#rd-panel-sdks')
-  const tabs = [...document.querySelectorAll('[role="tab"]')]
+  const tabs = [...document.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
   const activePanel = () => document.querySelector('[role="tabpanel"]:not([hidden])')
   const selectTab = async (index) => {
     await React.act(async () => {

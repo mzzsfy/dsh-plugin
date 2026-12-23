@@ -54,7 +54,8 @@ function routesOf(state) {
       return { ok: true, servers: state.servers.map(item => ({ ...item })) }
     }
     if (path === '/docker-servers' && method === 'POST') {
-      const server = JSON.parse(String(body)).server
+      const payload = JSON.parse(String(body))
+      const server = payload.server
       state.serverWrites.push(server)
       if (state.serverWriteReply !== null) return state.serverWriteReply
       const currentId = state.serverEditSelector?.()
@@ -65,6 +66,11 @@ function routesOf(state) {
       if (existing === undefined) state.servers.push(row)
       else state.servers = state.servers.map(item => (item.serverId === row.serverId ? row : item))
       state.lastServerId = row.serverId
+      // 服务端同一次保存按 asEnvironment 同步增删 ssh 运行目标
+      if (payload.asEnvironment === true && state.targets.some(item => item.type === 'ssh' && item.serverId === row.serverId) === false) {
+        state.targets.push({ targetId: `t-${state.targets.length + 1}`, type: 'ssh', serverId: row.serverId, sshHost: server.sshHost })
+      }
+      if (payload.asEnvironment === false) state.targets = state.targets.filter(item => item.type !== 'ssh' || item.serverId !== row.serverId)
       return { ok: true, serverId: row.serverId, servers: state.servers.map(({ password, ...rest }) => ({ passwordConfigured: password !== undefined, ...rest })) }
     }
     if (path === '/docker-servers' && method === 'DELETE') {
@@ -166,23 +172,26 @@ test('Windows 将 WSLC 并入运行容器，保留原执行协议', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  const options = [...view.field('target-type').querySelectorAll('option')]
-  assert.deepEqual(options.map(option => option.textContent), ['SSH 主机', 'WSL 直连', '运行容器'], '本机隐含不列')
-  await view.select(view.field('target-type'), 'docker')
+  assert.deepEqual([...view.field('target-type').querySelectorAll('option')].map(option => option.textContent), ['SSH 主机'], '远程服务器组只建 SSH 主机')
+  await view.click(view.field('target-tab-container'))
+  assert.deepEqual([...view.field('target-type').querySelectorAll('option')].map(option => option.textContent), ['运行容器'], '容器组只建运行容器')
   await view.select(view.field('target-serverId'), 'wslc')
   assert.equal(view.field('target-serverId').querySelectorAll('option[value="wslc"]').length, 1)
   await view.type(view.field('target-image'), 'example')
   await view.click(view.button('新建目标'))
   const saved = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
   assert.deepEqual(JSON.parse(saved.body).target, { type: 'wslc', image: 'example' })
+  await view.click(view.field('target-tab-wsl'))
+  assert.deepEqual([...view.field('target-type').querySelectorAll('option')].map(option => option.textContent), ['WSL 直连'], 'WSL 组只建 WSL 直连')
 })
 
 for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即便探测返回发行版也不显示 WSL`, async t => {
   const state = { ...baseState(), hostPlatform, targets: [{ type: 'wslc', name: '旧容器', targetId: 'old' }] }
   const view = await mount(state)
   t.after(() => view.dispose())
-  assert.deepEqual([...view.field('target-type').options].map(item => item.textContent), ['SSH 主机', '运行容器'])
-  await view.select(view.field('target-type'), 'docker')
+  assert.deepEqual([...view.field('target-type').options].map(item => item.textContent), ['SSH 主机'], '非 Windows 无 WSL 分组')
+  assert.equal(view.field('target-tab-wsl'), null, '非 Windows 不显示 WSL 分组页签')
+  await view.click(view.field('target-tab-container'))
   assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'local', 'ssh-dev'])
   assert.doesNotMatch(view.text(), /WSL|旧容器/i)
 })
@@ -190,15 +199,15 @@ for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即�
 test('SSH 主机与容器复用 SSH 连接，目标不含运行路径，容器也不强制填镜像', async t => {
   const view = await mount(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-cwd'), null, '运行路径由运行命令指定，目标表单没有工作目录')
-  await view.select(view.field('target-type'), 'ssh')
+  await view.click(view.field('target-tab-remote'))
   assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'ssh-dev'])
   assert.equal(view.field('target-image'), null)
   await view.select(view.field('target-serverId'), 'ssh-dev')
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-serverId').value, 'ssh-dev')
-  await view.select(view.field('target-type'), 'ssh')
+  await view.click(view.field('target-tab-remote'))
   await view.click(view.button('新建目标'))
   const write = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
   assert.deepEqual(JSON.parse(write.body).target, { type: 'ssh', serverId: 'ssh-dev' })
@@ -209,7 +218,7 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 别名,目标提交 s
   const view = await mount(state)
   t.after(() => view.dispose())
   assert.equal(state.serverReads, 1, '新建表单默认停在需要 SSH 连接的类型，进入即按需读取一次服务器列表')
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   const select = view.field('target-serverId')
   assert.equal(select.tagName, 'SELECT')
   assert.deepEqual([...select.querySelectorAll('option')].map(option => option.value), ['', 'wslc', 'local', 'ssh-dev'])
@@ -234,9 +243,9 @@ test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层�
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  const tabs = [...view.host.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)
+  const tabs = [...view.host.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')].map(tab => tab.textContent)
   assert.deepEqual(tabs, ['SDK', '执行目标', '日志内存上限'])
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   assert.ok(view.field('docker-servers') !== null, '管理区在目标表单下展开')
   assert.equal(view.field('docker-server-remove').disabled, true, '本机内建服务器不可删除')
@@ -278,11 +287,44 @@ test('服务器管理可新增、改名 SSH 别名与删除,且不新增顶层�
   assert.deepEqual(firstOptions, ['', 'wslc', 'local', 'ssh-dev'])
 })
 
+test('SSH 连接管理:勾选作为运行环境随保存提交,未勾选不勾,已有环境回显勾选', async t => {
+  const state = baseState()
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('执行目标'))
+  // 远程服务器分组默认 SSH 主机:直接进管理器
+  await view.click(view.field('docker-servers-manage'))
+  await view.click(view.field('docker-server-new'))
+  const check = () => view.field('docker-server-as-environment')
+  assert.ok(check() !== null, 'SSH 连接表单有「作为运行环境」勾选')
+  assert.equal(check().checked, false, '默认不勾')
+  await view.type(view.field('docker-server-name'), '测试机')
+  await view.type(view.field('docker-server-ssh-host'), 'qa-alias')
+  await view.click(check())
+  assert.equal(check().checked, true)
+  await view.click(view.field('docker-server-save'))
+  const saveCall = view.calls.filter(call => call.path === '/docker-servers' && call.method === 'POST').at(-1)
+  assert.equal(JSON.parse(String(saveCall.body)).asEnvironment, true, '勾选随保存发送')
+  assert.ok(view.calls.filter(call => call.path === '/targets' && call.method === 'GET').length >= 2, '保存后重读目标列表')
+  assert.equal(view.field('docker-manager'), null, 'SSH 模式保存后收起管理区')
+  await view.click(view.field('docker-servers-manage'))
+  // 服务端同一次保存会建 ssh 目标:选中该连接时回显勾选
+  assert.equal(state.targets.length, 1, '勾选后在目标列表有对应 ssh 目标')
+  await view.click(view.field('docker-server-ssh-dev'))
+  assert.equal(check().checked, false, '没有对应环境的连接不勾')
+  await view.click(view.field('docker-server-ssh-1'))
+  assert.equal(check().checked, true, '已有对应环境的连接回显勾选')
+  await view.click(check())
+  await view.click(view.field('docker-server-save'))
+  const saveCall2 = view.calls.filter(call => call.path === '/docker-servers' && call.method === 'POST').at(-1)
+  assert.equal(JSON.parse(String(saveCall2.body)).asEnvironment, false, '取消勾选随保存发送')
+})
+
 test('别名模式保存失败按字段与 reason 就地显示,不提交目标', async t => {
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   state.serverEditSelector = () => null
   state.serverWriteReply = { ok: false, reason: 'invalid-ssh-host', field: 'sshHost' }
@@ -311,7 +353,7 @@ test('密码模式:完整载荷,host-key-untrusted 后先信任再保存,身份�
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   state.serverEditSelector = () => null
 
@@ -375,7 +417,7 @@ test('密码模式失败文案:变更指纹就地清除,异常原文不回显', 
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   state.serverEditSelector = () => null
   await view.click(view.field('docker-server-new'))
@@ -418,7 +460,7 @@ test('私钥模式:必填私钥路径,证书可选,路径手改不加锁,失败�
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   state.serverEditSelector = () => null
   await view.click(view.field('docker-server-new'))
@@ -458,7 +500,7 @@ test('agent 模式:无凭据字段,测试失败给 agent 指引,保存载荷最�
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   state.serverEditSelector = () => null
   await view.click(view.field('docker-server-new'))
@@ -484,7 +526,7 @@ test('切换认证方式清掉另一模式残留,口令不带入新服务器', a
   const state = baseState()
   const view = await mount(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   state.serverEditSelector = () => null
 

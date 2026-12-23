@@ -319,7 +319,8 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true, servers: await listOf(loaded.settings) }
       }),
 
-    saveDockerServer: (server) =>
+    // asEnvironment:勾选「作为运行环境」时同步维护该连接对应的 ssh 运行目标(一对一,由 serverId 决定)
+    saveDockerServer: (server, { asEnvironment } = {}) =>
       withLock(async () => {
         const normalized = normalizeDockerServer(server)
         if (normalized === null) return { ok: false, reason: 'invalid', field: dockerServerInvalidField(server) }
@@ -331,7 +332,16 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const existing = rows[index]
         if (index < 0) rows.push(normalized)
         else rows[index] = normalized
-        const next = { ...loaded.settings, dockerServers: rows }
+        const targets = [...(loaded.settings.targets ?? [])]
+        if (asEnvironment === true) {
+          const target = normalizeTarget({ type: 'ssh', name: normalized.name, serverId, sshHost: normalized.sshHost })
+          if (target !== null && targets.some(item => item.targetId === target.targetId) === false) targets.push(target)
+        } else if (asEnvironment === false) {
+          for (let i = targets.length - 1; i >= 0; i -= 1) {
+            if (targets[i].type === 'ssh' && targets[i].serverId === serverId) targets.splice(i, 1)
+          }
+        }
+        const next = { ...loaded.settings, dockerServers: rows, targets }
         let rollback
         if (normalized.auth === 'password') {
           if (existing && existing.hostFingerprint !== normalized.hostFingerprint) return { ok: false, reason: 'host-key-changed' }

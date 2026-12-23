@@ -865,6 +865,12 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 }
 .rd-settings-tab[aria-selected="true"] { background: var(--rd-bg-panel); color: var(--rd-text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--rd-line); }
 .rd-settings-tab:focus-visible, .rd-settings-panel:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+/* 执行目标页的二级 tab:一次只看一组环境,样式比顶层页签轻 */
+.rd-settings-subtabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.rd-settings-subtab { border: 1px solid var(--rd-line); background: transparent; cursor: pointer; padding: 0 10px; height: 28px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
+.rd-settings-subtab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-settings-subtab[aria-selected="true"] { background: var(--rd-bg-selected); border-color: var(--rd-accent); color: var(--rd-text); font-weight: 600; }
+.rd-settings-subtab:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
 .rd-settings-panel:not([hidden]) { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .rd-settings-panel[hidden] { display: none; }
 .rd-settings-block, .rd-settings-management > section {

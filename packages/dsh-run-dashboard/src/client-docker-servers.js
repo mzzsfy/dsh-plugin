@@ -203,7 +203,8 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     }),
   ])
   const ownServersOf = (reply) => (Array.isArray(reply?.servers) ? dockerServersOf(reply) : null)
-  return function DockerServersManager({ servers: initialServers = [], selectedId = '', direct = false, onClose, onChanged, onSaved }) {
+  // asEnvironmentOf:该连接是否已是(或要成为)运行环境,由设置页按 ssh 目标判定
+  return function DockerServersManager({ servers: initialServers = [], selectedId = '', direct = false, asEnvironmentOf = () => false, onClose, onChanged, onSaved }) {
     const initial = Array.isArray(initialServers) ? initialServers : []
     const [servers, setServers] = useState(initial)
     const [selected, setSelected] = useState(
@@ -213,6 +214,8 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     const [testState, setTestState] = useState(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
+    // 「作为运行环境」:仅 SSH 连接显示,勾上保存时同步建 ssh 运行目标
+    const [asEnvironment, setAsEnvironment] = useState(() => direct === true && asEnvironmentOf(selected) === true)
     const builtin = direct === false && selected === 'local'
     // 连接身份(认证方式、地址、端口、用户)在选中已有服务器后只读
     const locked = builtin || selected !== ''
@@ -221,6 +224,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       const found = servers.find(item => item.serverId === serverId)
       setSelected(serverId)
       setDraft(dockerServerDraftOf(found))
+      setAsEnvironment(direct === true && asEnvironmentOf(serverId) === true)
       setTestState(null)
       setError(null)
       onChanged?.(servers, serverId)
@@ -229,6 +233,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
     const add = () => {
       setSelected('')
       setDraft(dockerServerDraftOf(null))
+      setAsEnvironment(false)
       setTestState(null)
       setError(null)
     }
@@ -288,7 +293,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       const valid = dockerServerValidationOf(draft)
       if (valid.ok !== true) { setError(valid.text); return }
       const server = dockerServerPayloadOf(draft)
-      const saved = await request('/docker-servers', { method: 'POST', body: JSON.stringify({ server }) })
+      const saved = await request('/docker-servers', { method: 'POST', body: JSON.stringify(direct === true ? { server, asEnvironment } : { server }) })
       if (saved?.ok !== true) { setError(dockerServerFailureText(saved)); return }
       const list = ownServersOf(saved)
       if (list === null) {
@@ -314,7 +319,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       }
       onChanged?.(list, savedId)
       onSaved?.(savedId)
-    }), [request, draft, selected, submit, onChanged, onSaved])
+    }), [request, draft, selected, submit, onChanged, onSaved, asEnvironment, direct])
 
     const remove = useCallback(() => submit(async () => {
       if (selected === '') return
@@ -409,6 +414,20 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
         field('name', '名称', draft.name, value => edit({ name: value }), { placeholder: '如 研发引擎', disabled: builtin || busy, dataSettings: 'docker-server-name' }),
         authSelect,
         ...connectFields,
+        // 两层模型:SSH 连接是连接管理,运行环境是执行目标;勾选即在保存时把它作为运行环境
+        direct === true
+          ? h('label', { key: 'as-environment', className: 'rd-field', title: '勾选后保存时把它作为运行环境（新建 SSH 主机目标）' }, [
+              h('input', {
+                key: 'check',
+                type: 'checkbox',
+                checked: asEnvironment,
+                disabled: busy,
+                'data-settings': 'docker-server-as-environment',
+                onChange: (event) => setAsEnvironment(event.target.checked),
+              }),
+              h('span', { key: 'text' }, '作为运行环境'),
+            ])
+          : null,
         h('div', { key: 'note', className: 'rd-settings-hint' }, builtin ? '本机连接由系统提供，不能编辑或删除。' : SSH_AUTH_HINTS[draft.auth]),
         testStatus,
         error === null ? null : h('div', { key: 'error', className: 'rd-warn', role: 'alert', 'data-settings': 'docker-server-error' }, error),

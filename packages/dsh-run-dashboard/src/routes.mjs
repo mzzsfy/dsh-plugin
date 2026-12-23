@@ -242,7 +242,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return sendJson(res, 200, { ok: false, field: 'server', reason: '缺少服务器配置' })
         }
         const service = await getService()
-        sendJson(res, 200, await service.saveDockerServer(body.server))
+        const asEnvironment = typeof body.asEnvironment === 'boolean' ? body.asEnvironment : undefined
+        sendJson(res, 200, await service.saveDockerServer(body.server, asEnvironment === undefined ? undefined : { asEnvironment }))
       },
     },
     {
