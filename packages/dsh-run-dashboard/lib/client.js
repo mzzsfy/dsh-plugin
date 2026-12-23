@@ -8851,11 +8851,14 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 /* ---------- 设置页:分区卡片 = subtle 底 + hairline + 8px 圆角 ---------- */
 .rd-settings { container-type: inline-size; display: flex; flex-direction: column; gap: 16px; font-size: 14px; line-height: 22px; padding: 12px; min-width: 0; width: 100%; max-width: 560px; color: var(--rd-text); }
 .rd-settings > h2 { margin: 0; font: inherit; font-size: 18px; font-weight: 600; }
+/* L1 设置类:pill 容器 + 选中 wash 底,与宿主设置页同一语言 */
 .rd-settings-tabs { display: flex; gap: 2px; padding: 4px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); overflow-x: auto; }
 .rd-settings-tab { flex: 1 0 auto; flex-basis: 0; min-width: max-content; border: 0; background: transparent; cursor: pointer; padding: 0 8px; height: 32px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; line-height: 20px; color: var(--rd-text-2); white-space: nowrap; }
 .rd-settings-tab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-settings-tab, .rd-settings .rd-button-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .rd-settings .rd-field-label { font-size: 13px; color: var(--rd-text-2); }
+/* 纵向表单里 rd-field 不吃 120px 高度 basis(那是横向 field-row 的宽度 basis) */
+.rd-settings .rd-field { flex: 0 1 auto; }
 .rd-settings .rd-input, .rd-settings .rd-button:not(.rd-icon-button) { min-height: 32px; font-size: 14px; padding-inline: 10px; }
 .rd-settings .rd-input { border-color: var(--dsw-alias-border-l3); }
 .rd-settings .rd-input:focus-visible { outline: 2px solid var(--rd-bg-selected); border-color: var(--rd-accent); }
@@ -8869,13 +8872,13 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 @container (max-width: 420px) {
   .rd-settings .rd-settings-tab { flex-direction: column; height: 48px; padding: 0 4px; gap: 2px; font-size: 12px; }
 }
-.rd-settings-tab[aria-selected="true"] { background: var(--rd-bg-panel); color: var(--rd-text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--rd-line); }
+.rd-settings-tab[aria-selected="true"] { background: var(--rd-bg-selected); color: var(--rd-text); font-weight: 600; }
 .rd-settings-tab:focus-visible, .rd-settings-panel:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
-/* 执行目标页的二级 tab:一次只看一组环境,样式比顶层页签轻 */
-.rd-settings-subtabs { display: flex; gap: 4px; flex-wrap: wrap; }
-.rd-settings-subtab { border: 1px solid var(--rd-line); background: transparent; cursor: pointer; padding: 0 10px; height: 28px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
+/* 二级分组 tab:与顶层页签同一 pill 语言,密度低一档 */
+.rd-settings-subtabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; overflow-x: auto; }
+.rd-settings-subtab { border: 0; background: transparent; cursor: pointer; padding: 0 12px; height: 26px; border-radius: var(--dsw-radius-sm); font: inherit; font-size: 13px; color: var(--rd-text-2); white-space: nowrap; }
 .rd-settings-subtab:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-settings-subtab[aria-selected="true"] { background: var(--rd-bg-selected); border-color: var(--rd-accent); color: var(--rd-text); font-weight: 600; }
+.rd-settings-subtab[aria-selected="true"] { background: var(--rd-bg-selected); color: var(--rd-text); font-weight: 600; }
 .rd-settings-subtab:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
 .rd-settings-panel:not([hidden]) { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .rd-settings-panel[hidden] { display: none; }
@@ -8883,7 +8886,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   border: 1px solid var(--rd-line);
   border-radius: var(--dsw-radius-md);
   background: var(--rd-bg-panel);
-  padding: 16px;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -8910,9 +8913,9 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  min-height: 28px;
+  min-height: 36px;
   border-bottom: 1px solid var(--rd-line-soft);
-  padding: 4px 2px;
+  padding: 6px 2px;
 }
 .rd-settings-name { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; color: var(--rd-text); }
 .rd-sdk-instance-name { flex: 0 1 9em; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
@@ -8925,6 +8928,9 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-new-target { display: flex; flex-direction: column; gap: 8px; }
 .rd-field-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .rd-field { display: flex; flex-direction: column; gap: 2px; flex: 1 1 120px; min-width: 0; }
+/* 勾选行:横排,checkbox 取 accent,不再跟随 rd-field 的纵向字段布局 */
+label.rd-field:has(> input[type="checkbox"]) { flex-direction: row; align-items: center; gap: 8px; flex: 1 1 auto; }
+label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--rd-accent); }
 /* 工具行与行内标题:工作区行右侧的按钮组、列表头的大标题(结构保留,样式并入 rd-workspace) */
 .rd-toolbar { display: flex; align-items: center; gap: 8px; }
 .rd-title { font-size: 12px; font-weight: 600; margin-right: auto; }
