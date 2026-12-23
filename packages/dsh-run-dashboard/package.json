@@ -61,6 +61,7 @@
     "兼容性测试.md",
     "lib",
     "scripts/build-client.mjs",
+    "scripts/test-containers.mjs",
     "scripts/test-sdk-toolchains.mjs"
   ]
 }

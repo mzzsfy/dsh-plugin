@@ -5,7 +5,10 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
+import { promisify } from 'node:util'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,15 +16,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { buildInvocation, composeCommand, containerNameOf, resolveTarget, stopCarrierArgv, windowsScriptOf } from '../src/lib/targets.mjs'
 import { normalizeSdk, normalizeTarget } from '../src/lib/settings.mjs'
-
-const has = (name, args = ['--version']) => {
-  try {
-    execFileSync(name, args, { stdio: 'ignore', timeout: 15000 })
-    return true
-  } catch {
-    return false
-  }
-}
 
 // 把 invocation 物化成可执行的形式。Windows 本地目标是一段临时 .cmd 脚本,
 // 这里自己落盘执行,和产品里 process.mjs 的做法一致。
@@ -290,15 +284,24 @@ test('Windows 本地命令:引号、空格与 %PATH% 由子进程原样接收', 
   })
 })
 
-test('远程容器:SSH 不通时命令立即失败,不会挂住', { skip: process.env.DSH_TEST_REMOTE_CONTAINERS === '1' ? false : '真实 SSH 未启用：需设置 DSH_TEST_REMOTE_CONTAINERS=1' }, async () => {
+test('远程容器:回环端点断开时 OpenSSH 自行退出，不把程序或命令构造错误当作连接失败', async t => {
+  const sshHost = '127.0.0.1'
+  let reached = false
+  const listener = createServer(socket => {
+    reached = true
+    socket.destroy()
+  })
+  listener.listen(0, sshHost)
+  await once(listener, 'listening')
+  t.after(() => listener.close())
   await withWorkspace(async (dir) => {
-    const target = normalizeTarget({ type: 'docker-remote', sshHost: 'no-such-host-xyz', image: 'alpine', cwd: '/work' })
+    const target = normalizeTarget({ type: 'docker-remote', sshHost, image: 'alpine' })
+    target.server = { transport: 'ssh', sshHost, auth: 'key', port: listener.address().port, username: 'test' }
     const composed = composeCommand({ command: 'echo', args: ['x'], platform: 'posix' })
-    const invocation = buildInvocation({ target, sdk: null, composed, cwd: dir, envOverrides: {}, platform: 'posix', hostEnv: process.env })
-    const started = Date.now()
-    await assert.rejects(async () => runInvocation(invocation, 60000))
-    // SSH 的 ConnectTimeout 是 10 秒,不该无限等
-    assert.ok(Date.now() - started < 40000, '连不通必须自己退出来')
+    const { argv } = buildInvocation({ target, sdk: null, composed, cwd: dir, targetCwd: '/work', envOverrides: {}, platform: 'posix', hostEnv: process.env })
+    await assert.rejects(promisify(execFile)(argv[0], argv.slice(1), { timeout: 15000, cwd: dir, windowsHide: true }),
+      error => error.code === 255 && !error.killed)
+    assert.equal(reached, true, '真实客户端必须访问夹具，不访问外部主机')
   })
 })
 
