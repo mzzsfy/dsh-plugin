@@ -60,7 +60,6 @@ test('设置页损坏时保留文件路径，并可以只重新加载设置恢�
   else Object.defineProperty(dom.window.navigator, 'clipboard', copy)
   const targetsBlock = document.querySelector('#rd-panel-targets')
   const sdksBlock = document.querySelector('#rd-panel-sdks')
-  const environmentBlock = document.querySelector('[data-settings="environment"]')
   const tabs = [...document.querySelectorAll('[role="tab"]')]
   const activePanel = () => document.querySelector('[role="tabpanel"]:not([hidden])')
   const selectTab = async (index) => {
@@ -72,7 +71,7 @@ test('设置页损坏时保留文件路径，并可以只重新加载设置恢�
   }
   const corruptedCheck = document.querySelector('[data-settings="corrupted"]')
   const observations = {
-    fourBlocks: [targetsBlock, sdksBlock, environmentBlock, corruptedCheck?.closest('.rd-settings-block')].every(Boolean),
+    threeBlocks: [targetsBlock, sdksBlock, corruptedCheck?.closest('.rd-settings-block')].every(Boolean),
     path: document.body.textContent.split('/isolated/settings.json').length >= 2,
     targetError: targetsBlock.textContent.includes('全局设置文件损坏'),
     targetEmpty: targetsBlock.querySelectorAll('.rd-settings-item').length === 0,
@@ -82,13 +81,8 @@ test('设置页损坏时保留文件路径，并可以只重新加载设置恢�
       return [...activePanel().querySelectorAll('.rd-button-primary')].every(button => button.disabled)
     })(),
     sdkEmpty: sdksBlock.querySelectorAll('.rd-settings-item').length === 0,
-    envError: environmentBlock.textContent.includes('全局设置文件损坏'),
-    envLocked: await (async () => {
-      await selectTab(3)
-      return document.querySelector('[data-settings="environment-reprobe"]').disabled
-    })(),
   }
-  assert.ok(Object.values(observations).every(Boolean), `设置页显示损坏、路径、降级，并保留四块：${JSON.stringify(observations)}`)
+  assert.ok(Object.values(observations).every(Boolean), `设置页显示损坏、路径、降级，并保留三块：${JSON.stringify(observations)}`)
   const reload = document.querySelector('[data-settings="settings-reload"]')
   const unfixedCalls = calls.length
   await React.act(async () => { reload.click() })

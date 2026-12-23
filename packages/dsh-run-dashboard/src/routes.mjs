@@ -35,6 +35,7 @@ export const ROUTES = Object.freeze({
   targets: '/targets',
   sdks: '/sdks',
   sdkTest: '/sdks/test',
+  sdkDetect: '/sdks/detect',
   sdkProfiles: '/sdk-profiles',
   dockerServers: '/docker-servers',
   dockerServerTest: '/docker-servers/test',
@@ -290,6 +291,14 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res) => {
         const body = await readBody(req)
         sendJson(res, 200, await (await getService()).testSdk({ sdkId: body?.sdkId }))
+      },
+    },
+    {
+      method: 'POST',
+      path: ROUTES.sdkDetect,
+      handle: async (req, res) => {
+        const body = await readBody(req)
+        sendJson(res, 200, await (await getService()).detectLocalSdks({ type: body?.type }))
       },
     },
     {

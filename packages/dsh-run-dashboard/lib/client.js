@@ -5071,24 +5071,6 @@ ${confirmOverwriteText({
     "reason/server-in-use": "Docker 服务器仍被目标引用，暂不能删除"
   });
   var actionFailureText = (reply) => ACTION_FAILURE_TEXT[`reason/${reply?.reason}`] ?? ACTION_FAILURE_TEXT[`code/${reply?.code}`] ?? "保存失败,请重试";
-  var ENVIRONMENT_FAILURE_TEXT = Object.freeze({
-    "ssh-unreachable": "无法连接远程主机，请检查地址、端口与网络后重试",
-    "ssh-auth-failed": "SSH 认证失败，请检查用户名、密码或密钥后重试",
-    "docker-missing": "远程主机没有可用 Docker，请安装并启动 Docker 后重试",
-    "credentials-unavailable": "SSH 凭据不可用，请重新保存密码后重试",
-    "identity-file-unreadable": "私钥文件不可读，请确认路径和读取权限后重试",
-    "certificate-file-unreadable": "证书文件不可读，请确认路径和读取权限后重试",
-    "ssh-agent-unavailable": "ssh-agent 不可用，请启动 ssh-agent 并加入密钥后重试",
-    "host-key-untrusted": "主机指纹尚未确认，请核对指纹后重试",
-    "host-key-changed": "主机指纹已改变，请核实服务器身份后重试",
-    "host-key-unknown": "系统 OpenSSH 尚未信任该主机，请先确认主机指纹后重试",
-    "ssh-execution-unavailable": "SSH 已连接但无法执行远程探测，请检查远端环境后重试",
-    "probe-timeout": "环境探测超时，请检查服务状态后重试"
-  });
-  function environmentFailureText(reply) {
-    const reason = trimmedText(reply?.reason);
-    return ENVIRONMENT_FAILURE_TEXT[reason] ?? (reason === "" || /^[a-z][a-z0-9/-]*$/i.test(reason) ? "无法读取环境状态，请重新探测" : `${reason}，请重新探测`);
-  }
   function storedSettingsError(reply, h) {
     if (reply?.code !== "store/corrupted" || reply.store !== "settings") return null;
     return h("div", { key: "settings-error", className: "rd-warn", role: "alert", "data-settings": "corrupted-path" }, [
@@ -5128,6 +5110,7 @@ ${confirmOverwriteText({
       const [targets, setTargets] = useState([]);
       const [sdks, setSdks] = useState([]);
       const [sdkTest, setSdkTest] = useState(null);
+      const [sdkDetect, setSdkDetect] = useState(null);
       const [sdkProfiles, setSdkProfiles] = useState(null);
       const [environments, setEnvironments] = useState(null);
       const [windowsHost, setWindowsHost] = useState(false);
@@ -5161,6 +5144,25 @@ ${confirmOverwriteText({
       useEffect(() => {
         setSdkFormError(null);
       }, [sdkDraft]);
+      useEffect(() => {
+        const type = sdkDraft.type;
+        if (!type || type === GENERIC_SDK_TYPE) return;
+        let alive = true;
+        setSdkDetect((previous) => previous !== null && previous.type === type ? previous : { type, pending: true, items: [] });
+        request("/sdks/detect", { method: "POST", body: JSON.stringify({ type }) }).then((reply) => {
+          if (alive) setSdkDetect({ type, pending: false, items: Array.isArray(reply?.items) ? reply.items : [] });
+        }).catch(() => {
+          if (alive) setSdkDetect({ type, pending: false, items: [] });
+        });
+        return () => {
+          alive = false;
+        };
+      }, [sdkDraft.type, request]);
+      useEffect(() => {
+        if (sdkDetect === null || sdkDetect.pending || sdkDetect.items.length === 0) return;
+        if (sdkBinTouched || sdkDraft.bin.trim() !== "") return;
+        setSdkDraft((previous) => previous.bin.trim() === "" ? { ...previous, bin: sdkDetect.items[0].binDir } : previous);
+      }, [sdkDetect, sdkBinTouched, sdkDraft.bin]);
       const loadDockerServers = useCallback(async () => {
         setDockerServersBusy(true);
         try {
@@ -5432,6 +5434,8 @@ ${confirmOverwriteText({
           value,
           placeholder: options.placeholder ?? "",
           disabled: options.disabled ?? false,
+          list: options.list ?? void 0,
+          "data-role": options.role ?? void 0,
           "data-settings": options.dataSettings ?? void 0,
           onChange: (event) => onChange(event.target.value)
         })
@@ -5448,10 +5452,6 @@ ${confirmOverwriteText({
           optionEntries || key === "sdk-type" ? null : h("option", { key: "__empty", value: "" }, placeholder ?? "请选择"),
           ...(optionEntries ?? options.map((option) => ({ value: option, label: (typeof optionName === "function" ? trimmedText(optionName(option)) : "") || option }))).map((option) => h("option", { key: option.value, value: option.value }, option.label))
         ])
-      ]);
-      const environmentRow = (key, label, detail) => h("li", { key, className: "rd-settings-item" }, [
-        h("span", { key: "name", className: "rd-settings-name" }, label),
-        h("span", { key: "tag", className: "rd-settings-tag" }, detail)
       ]);
       const logMemoryRange = logMemory === null || logMemory.min === null || logMemory.max === null ? null : `取值 ${logMemory.min} 到 ${logMemory.max} MiB${logMemory.default === null ? "" : `，默认 ${logMemory.default} MiB`}`;
       const logMemoryBlock = h("div", { key: "log-memory", className: "rd-settings-block", "data-settings": "log-memory" }, [
@@ -5500,38 +5500,6 @@ ${confirmOverwriteText({
             "data-settings": logMemoryStatus.ok === true ? "log-memory-saved" : "log-memory-error"
           }, logMemoryStatus.text)
         )
-      ]);
-      const environmentBlock = h("div", { key: "environment", className: "rd-settings-block", "data-settings": "environment" }, [
-        corrupted !== null ? corrupted : environments === null ? h("div", { key: "empty", className: "rd-empty" }, "还没有探测到执行环境") : h("ul", { key: "rows", className: "rd-settings-list rd-environments" }, [
-          windowsHost && environmentRow(
-            "wsl",
-            "本机 WSL",
-            environments.wsl?.available === true ? `可用 · ${(environments.wsl.distros ?? []).join("、") || "没有发行版"}` : `不可用 · ${environmentFailureText(environments.wsl)}`
-          ),
-          environmentRow(
-            "docker",
-            "本机 Docker",
-            environments.docker?.available === true ? `可用 · ${environments.docker.version ?? "已安装"}` : `不可用 · ${environmentFailureText(environments.docker)}`
-          ),
-          ...(environments.remote ?? []).map((item) => environmentRow(
-            `remote:${item.targetId}`,
-            `远程 · ${item.targetLabel}`,
-            item.available === true ? "可用" : `不可用 · ${environmentFailureText(item)}`
-          ))
-        ]),
-        h("div", { key: "actions", className: "rd-field-row" }, [
-          h("button", {
-            key: "reprobe",
-            type: "button",
-            className: "rd-button",
-            disabled: busy || corrupted !== null,
-            "data-settings": "environment-reprobe",
-            onClick: () => void submit(async () => {
-              const data = await request("/environments");
-              setEnvironments(data ?? null);
-            })
-          }, toolIcon("reload"), "重新探测")
-        ])
       ]);
       const targetRow = (item) => h("li", {
         key: item.targetId,
@@ -5754,7 +5722,13 @@ ${confirmOverwriteText({
           textField(sdkDraft.bin, (value) => {
             setSdkBinTouched(true);
             setSdkDraft({ ...sdkDraft, bin: value });
-          }, "bin 目录", "sdk-bin", { placeholder: windowsHost && !sdkDraft.targetId ? "如 C:/Program Files/Java/jdk-21/bin" : "如 /usr/local/bin", dataSettings: "sdk-bin" })
+          }, "bin 目录", "sdk-bin", { placeholder: windowsHost && !sdkDraft.targetId ? "如 C:/Program Files/Java/jdk-21/bin" : "如 /usr/local/bin", dataSettings: "sdk-bin", list: "rd-sdk-bin-candidates" }),
+          h(
+            "datalist",
+            { key: "candidates", id: "rd-sdk-bin-candidates" },
+            (sdkDetect?.type === sdkDraft.type ? sdkDetect.items : []).map((item) => h("option", { key: item.binDir, value: item.binDir, label: item.version ? `${item.binDir} · ${item.version}` : item.binDir }))
+          ),
+          sdkDetect?.type === sdkDraft.type && sdkDetect.pending ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "正在探测本机 SDK…") : sdkDetect?.type === sdkDraft.type && sdkDetect.items.length > 0 ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, `已探测到本机 ${sdkDetect.items.length} 个安装，可下拉选择或手动输入`) : sdkDetect?.type === sdkDraft.type && sdkDraft.type !== GENERIC_SDK_TYPE ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "没有探测到本机安装，可手动输入 bin 目录") : null
         ]),
         h(
           "details",
@@ -5849,8 +5823,7 @@ ${confirmOverwriteText({
           )
         ) },
         { id: "targets", label: "执行目标", content: h("div", { key: "targets-panel", className: "rd-settings-column" }, [targetsContent, dockerManager]) },
-        { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock },
-        { id: "environment", label: "环境探测", content: environmentBlock }
+        { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock }
       ];
       if (embedded) tabs.splice(2);
       const prefix = embedded ? "rd-editor" : "rd";

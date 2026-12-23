@@ -35,6 +35,7 @@ import { deliverProject } from './project-delivery.mjs'
 import { planHooks } from '../model/run-hooks.js'
 import { mergeEnv, posixQuote, validEnvironmentBin } from './targets.mjs'
 import { probeSdk, sdkProgramOf } from './sdk-runtime.mjs'
+import { detectLocalSdks as scanLocalSdks } from './sdk-detect.mjs'
 import { sdkInvocation } from './sdk-launcher.mjs'
 import { normalizeConfig } from './ledger.mjs'
 import { rewriteTasks } from './config-projection.mjs'
@@ -2109,6 +2110,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const result = await settingsStore.read()
       if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
       return probeSdk({ settings: result.settings, sdkId, launch, processes, passwordOf: settingsStore.passwordOf, signal: probeLifetime.signal })
+    },
+    // 本机探测某类型 SDK 的候选安装目录:只读文件系统并试跑版本命令,不改设置
+    async detectLocalSdks({ type } = {}) {
+      if (typeof type !== 'string' || type.trim() === '' || type === 'generic') return { ok: true, items: [] }
+      const result = await settingsStore.read()
+      if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
+      const profile = sdkProfileOf(result.settings, type.trim())
+      if (!profile) return { ok: true, items: [] }
+      const items = await scanLocalSdks({ type: type.trim(), profile, run })
+      return { ok: true, items }
     },
     async listSdkProfiles() {
       const result = await settingsStore.read()

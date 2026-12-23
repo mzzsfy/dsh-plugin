@@ -43,6 +43,7 @@ function settingsRoutes(state) {
     }
     if (path === '/targets') return { ok: true, hostPlatform: 'win32', targets: state.targets.map((item) => ({ ...item })) }
     if (path === '/sdks/test' && method === 'POST') return state.testSdk(JSON.parse(body))
+    if (path === '/sdks/detect' && method === 'POST') return state.detect(JSON.parse(String(body ?? '{}')))
     if (path === '/sdks' && method === 'POST') {
       const sdk = JSON.parse(String(body ?? '{}')).sdk
       state.writes.push({ path, method, sdk })
@@ -245,6 +246,8 @@ const baseState = () => ({
   saveSpy: null,
   saveTargetSpy: null,
   saveSdkSpy: null,
+  // 本机 SDK 探测:默认没有候选,单个用例可注入
+  detect: (payload) => ({ ok: true, items: payload?.type === 'java' ? [{ binDir: '/usr/lib/jvm/java-21/bin', version: 'openjdk 21' }] : [] }),
   settings: DEFAULT_SETTINGS(),
   settingsReply: null,
   environments: {
@@ -373,32 +376,7 @@ test('日志内存:解析三档与失败文案映射', () => {
   assert.equal(logMemoryFailureText({}), '保存失败')
 })
 
-// ---------- 挂载:环境探测、目标、SDK、日志内存上限 ----------
-
-test('设置区:打开目录不触发任何远端探测，明确点击才显示三块结果', async (t) => {
-  const view = await mountSettings(baseState())
-  t.after(() => view.dispose())
-  assert.equal(view.calls.some(call => call.path.startsWith('/environments')), false)
-  await view.click(view.field('environment-reprobe'))
-  const text = view.text()
-  assert.match(text, /Ubuntu-24\.04、Debian/, 'WSL 可用并列出发行版')
-  assert.match(text, /没有 docker/, '容器不可用写明原因')
-  assert.match(text, /远程 · 远端机/, '远程目标单列')
-  // 空数据与有数据都给「重新探测」:探测结果会过期,失败与过期都要有重跑出口
-  const probe = view.field('environment-reprobe')
-  assert.ok(probe !== null, '重新探测按钮在')
-})
-
-test('设置区:探测为空给说明与重新探测出口,点了真的重打 /environments', async (t) => {
-  const state = baseState()
-  state.environments = null
-  const view = await mountSettings(state)
-  t.after(() => view.dispose())
-  assert.match(view.text(), /还没有探测到执行环境/, '空探测如实说明')
-  const before = view.calls.filter((call) => call.path === '/environments').length
-  await view.click(view.field('environment-reprobe'))
-  assert.ok(view.calls.filter((call) => call.path === '/environments').length > before, '重新探测真的打了 /environments')
-})
+// ---------- 挂载:目标、SDK、日志内存上限 ----------
 
 test('设置区:新建目标按类型只提交该类型用得到的字段', async (t) => {
   const state = baseState()
@@ -875,17 +853,44 @@ test('设置区:新建 SDK 的类型来自真实候选,默认 generic 且手选�
 
 // ---------- r24 L682/L695/L737:单实例日志内存上限 ----------
 
+test('设置区:选 SDK 类型后自动探测本机安装,候选进 datalist 并自动填第一个 bin,手改不被覆盖', async (t) => {
+  const state = baseState()
+  state.sdkProfiles = BUILTIN_SDK_PROFILES
+  state.detect = (payload) => ({ ok: true, items: payload.type === 'java'
+    ? [{ binDir: '/usr/lib/jvm/java-21/bin', version: 'openjdk 21' }, { binDir: '/usr/lib/jvm/java-17/bin', version: 'openjdk 17' }]
+    : [] })
+  const view = await mountSettings(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('SDK'))
+  const typeSelect = view.field('sdk-type')
+  const binInput = view.field('sdk-bin')
+  assert.equal(binInput.getAttribute('list'), 'rd-sdk-bin-candidates', 'bin 输入框挂探测候选 datalist')
+  const calls = () => view.calls.filter((call) => call.path === '/sdks/detect')
+  assert.equal(calls().length, 0, '默认 generic 不探测')
+  await view.select(typeSelect, 'java')
+  assert.equal(calls().length, 1, '选类型后探测一次')
+  assert.equal(JSON.parse(String(calls()[0].body)).type, 'java')
+  const list = view.document.querySelector('#rd-sdk-bin-candidates')
+  const values = [...list.querySelectorAll('option')].map((option) => option.getAttribute('value'))
+  assert.deepEqual(values, ['/usr/lib/jvm/java-21/bin', '/usr/lib/jvm/java-17/bin'], '探测到的本机安装进候选')
+  assert.equal(binInput.value, '/usr/lib/jvm/java-21/bin', '自动填第一个候选')
+  await view.type(binInput, '/hand/bin')
+  await view.select(typeSelect, 'node')
+  await view.select(typeSelect, 'java')
+  assert.equal(binInput.value, '/hand/bin', '手改 bin 不被探测覆盖')
+})
+
 const logMemoryInput = (view) => view.document.querySelector('[data-settings="log-memory-input"]')
 const logMemorySave = (view) => view.document.querySelector('[data-settings="log-memory-save"]')
 const logMemoryBlock = (view) => view.document.querySelector('[data-settings="log-memory"]')
 
-test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿', async (t) => {
+test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
   const tabs = [...view.document.querySelectorAll('[role="tablist"] [role="tab"]')]
   assert.deepEqual(
     tabs.map((tab) => tab.textContent),
-    ['SDK', '执行目标', '日志内存上限', '环境探测'],
+    ['SDK', '执行目标', '日志内存上限'],
   )
   const check = (index) => {
     const visible = [...view.document.querySelectorAll('[role="tabpanel"]:not([hidden])')]
@@ -903,7 +908,7 @@ test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿
   await view.click(tabs[2])
   check(2)
   await view.type(logMemoryInput(view), '42')
-  for (const [from, key, to] of [[2, 'End', 3], [3, 'ArrowRight', 0], [0, 'ArrowLeft', 3], [3, 'Home', 0]]) {
+  for (const [from, key, to] of [[2, 'End', 2], [2, 'ArrowRight', 0], [0, 'ArrowLeft', 2], [2, 'Home', 0]]) {
     await view.react.act(async () => tabs[from].dispatchEvent(new view.dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
     check(to)
     assert.equal(view.document.activeElement, tabs[to])
