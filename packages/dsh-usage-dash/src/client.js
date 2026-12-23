@@ -2157,6 +2157,10 @@ const tipAvgPriceText = (hoverSlot, currency) => (
   hoverSlot ? avgPriceText(hoverSlot.cost, hoverSlot.total, currency) || null : null
 )
 
+// 日期输入定宽:同为空值的 date 框因 min/max 属性不同原生宽度不等,固定宽度保证起止两框对齐
+const DATE_INPUT_WIDTH = 128
+const DATE_TIME_INPUT_WIDTH = 176
+
 // 热力图:窗口固定 26 周,与所选范围无关
 const HEAT_WEEKS = 26
 const HEAT_ROW_COUNT = 7
@@ -4321,23 +4325,24 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-workspace-select:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 .ud-toolbar{display:flex;align-items:center;gap:8px}
 .ud-toolbar-main{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
-.ud-group{display:flex;align-items:center;gap:2px;padding:3px;border:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform)}
+.ud-group{display:flex;align-items:center;flex:none;gap:2px;padding:3px;border:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform)}
 .ud-seg-item{border:none;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;padding:0 12px;height:28px;border-radius:var(--dsw-radius-sm);cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
 .ud-toolbar .ud-group{padding:2px}
 .ud-toolbar .ud-seg-item{height:26px;padding:0 9px;font-size:12px;line-height:18px}
 .ud-seg-item:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .ud-seg-item--on{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary);font-weight:600}
-.ud-custom-range{display:flex;align-items:center;gap:6px}
-.ud-date-input{border:1px solid var(--ud-border-strong);border-radius:var(--dsw-radius-sm);background:var(--ud-card);color:var(--dsw-alias-label-primary);font-size:13px;padding:0 10px;height:32px;box-sizing:border-box}
+.ud-custom-range{display:flex;align-items:center;flex:none;gap:6px}
+.ud-date-input{border:1px solid var(--ud-border-strong);border-radius:var(--dsw-radius-sm);background:var(--ud-card);color:var(--dsw-alias-label-primary);font-size:13px;padding:0 10px;height:32px;width:${DATE_INPUT_WIDTH}px;flex:none;box-sizing:border-box}
+.ud-date-input[type=datetime-local]{width:${DATE_TIME_INPUT_WIDTH}px}
 .ud-custom-sep{color:var(--dsw-alias-label-tertiary)}
 .ud-btn{border:1px solid var(--ud-border-strong);background:transparent;color:var(--dsw-alias-label-secondary);border-radius:var(--dsw-radius-sm);padding:0 14px;height:32px;font-size:14px;line-height:1;cursor:pointer;transition:background .15s,color .15s}
 .ud-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .ud-btn:disabled{opacity:.5;cursor:not-allowed}
-.ud-toolbar-side{display:flex;align-items:center;gap:2px;flex:none;margin-left:auto;align-self:stretch}
+.ud-toolbar-side{display:flex;align-items:center;gap:2px;flex:none;align-self:stretch}
 .ud-toolbar-side .ud-btn--text{display:inline-flex;align-items:center;height:100%}
 .ud-toolbar-side .ud-workspace-select{max-width:100px}
 .ud-overview-toolbar{flex-wrap:wrap;gap:6px}
-.ud-overview-toolbar .ud-toolbar-main{flex-basis:max-content;max-width:100%}
+.ud-overview-toolbar .ud-toolbar-main{flex:1 1 0;max-width:100%}
 .ud-overview-toolbar .ud-seg-item{padding-inline:6px}
 .ud-overview-toolbar .ud-toolbar-side{align-self:center}
 .ud-overview-toolbar .ud-workspace-select{max-width:84px}
