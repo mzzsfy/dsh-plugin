@@ -58,6 +58,14 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   const backupOf = m => control.providers.find(p => p.adapterId === (m === 'XNAS' || m === 'XNYS' ? 'xueqiu' : 'sina')).id
   assert.ok(quoteBackups.every(route => route.fallbackInstanceIds[0] === backupOf(route.market)), '沪深港备新浪、美股备雪球')
   assert.ok(quoteBackups.every(route => BACKUP_MARKETS.includes(route.market)))
+
+  // 推荐配置(应用推荐配置写入的矩阵)必须带上其他市场, 且五项能力都指向声明了 OTHER 的东财
+  const otherRoutes = control.routes.filter(route => route.market === 'OTHER')
+  assert.deepEqual(otherRoutes.map(route => route.capability).sort(), ['catalog', 'kline', 'quotes', 'search', 'trend'], '其他市场五能力齐备')
+  for (const route of otherRoutes) {
+    assert.equal(control.providers.find(p => p.id === route.primaryInstanceId)?.adapterId, 'eastmoney', `OTHER/${route.capability} 主源为东财`)
+    assert.equal(route.instrument, undefined, '路由按市场分派, 不写品种')
+  }
   assert.ok(klineBackups.every(route => route.fallbackInstanceIds[0] === 'tx-backup'), 'K线备源为腾讯')
   assert.ok(klineBackups.every(route => ['XSHG', 'XSHE', 'XHKG'].includes(route.market)))
   assert.doesNotThrow(() => parseConfiguration({ providers: control.providers, routes: control.routes }))
