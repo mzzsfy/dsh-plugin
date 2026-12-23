@@ -26,8 +26,6 @@ const PARAM_DOCS = Object.freeze({
   action: `要执行的动作名(字符串),取值见 description 的动作清单;不认识的动作名与参数名一律按 internal 拒绝。用 help 看每个动作的参数与示例。`,
   runId: '运行记录 id(非空字符串)。stop/restart/log/run.clear/run.abandon 用它定位。',
   configId: '配置 id(非空字符串)。start/config.delete/config.duplicate 用它定位。',
-  targetId: '执行目标 id(非空字符串)。target.delete 用它定位。',
-  target: 'target.save 的目标定义(对象,含 type/name 与承载参数)。',
   configuration: 'config.save 的配置内容(对象)。',
   confirm: 'run.clear 与 run.abandon 只认布尔 true;没传或传了别的值按 run/clear-rejected、run/abandon-rejected 拒绝。',
   force: 'stop 传布尔 true 直接强制停止。',

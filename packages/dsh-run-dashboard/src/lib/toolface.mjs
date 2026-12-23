@@ -385,6 +385,7 @@ export function helpPayload() {
     notes: [
       '工作区由工具从当前会话自动获取,不接受显式 workspace 参数',
       '全局动作只凭 runId 寻址;工作区动作只看当前会话工作区',
+      'list 会探测运行状态，等待状态变化时请间隔轮询，不要并发重复调用',
       '通用业务错误:store/corrupted、workspace/unavailable(工作区动作)、internal',
       '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件',
     ],

@@ -45,6 +45,10 @@ function createFakeHost({ workspace }) {
       if (key === 'webServer') return webServer
       if (key === 'subprocess') return subprocess
       if (key === 'workspaceRegistry') return registry
+      if (key === 'tools') return { register(tool) {
+        services.set(tool.name, tool)
+        return () => services.delete(tool.name)
+      } }
       return undefined
     },
   }
@@ -68,6 +72,23 @@ function createFakeHost({ workspace }) {
   }
   return { ctx, webServer, registrations, services }
 }
+
+test('宿主工具从执行 Agent 的会话头解析已登记的工作区，不使用启动目录', async () => {
+  await withHarness(async ({ host, workspace }) => {
+    const tool = host.services.get('run_dashboard')
+    const scan = header => tool.execute({ action: 'scan' }, { agent: { session: { header } } })
+    const result = await scan({ id: 's-1' })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.deepEqual(result.unownedTasks, ['echo'])
+    // 子会话没有独立登记，使用它自己的工作区，不猜父会话的目录。
+    const child = { id: 'sub', origin: 'subagent', parentSession: 's-1', delegationDepth: 1 }
+    assert.deepEqual((await scan({ ...child, cwd: workspace })).unownedTasks, ['echo'])
+    for (const header of [undefined, child, { ...child, cwd: dirname(workspace) }, { id: 'unknown' }]) {
+      assert.equal((await scan(header)).reason, 'no-workspace')
+    }
+    assert.equal((await tool.execute({ action: 'list' }, {})).ok, true)
+  })
+})
 
 const withHarness = async (fn) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-'))
