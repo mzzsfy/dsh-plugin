@@ -22,6 +22,25 @@ test('Given 总览工具条侧区 When 读取外边距 Then 不用 margin-left:a
   assert.doesNotMatch(`${base}${override}`, /margin-left:auto/, '侧区不应以 auto 外边距推到行尾(换行后孤悬右下)')
 })
 
+test('Given 总览工具条主区换行 When 读取侧区对齐 Then 固定贴首行顶而非随整条居中漂移', () => {
+  const override = overviewRule('.ud-toolbar-side')
+  assert.match(override, /align-self:flex-start/, '侧区应顶对齐首行(align-self:center 会随主区换行下移)')
+  assert.match(override, /margin-top:\$\{SIDE_TOP_OFFSET\}px/, '侧区下移量应引用 SIDE_TOP_OFFSET 常量')
+  assert.match(rule('.ud-toolbar .ud-group'), new RegExp(`padding:\\$\\{SEG_GROUP_PADDING\\}px`), 'pill 组内边距应引用常量')
+  assert.match(rule('.ud-toolbar .ud-seg-item'), new RegExp(`height:\\$\\{SEG_ITEM_HEIGHT\\}px`), 'pill 按钮高度应引用常量')
+  assert.match(overviewRule('.ud-toolbar-side .ud-btn--text'), new RegExp(`height:\\$\\{SIDE_BUTTON_HEIGHT\\}px`), '侧区按钮高度应引用常量')
+  const names = ['SEG_ITEM_HEIGHT', 'SEG_GROUP_PADDING', 'SIDE_BUTTON_HEIGHT', 'SEG_GROUP_HEIGHT', 'SIDE_TOP_OFFSET']
+  const declarations = names.map((name) => {
+    const expr = CLIENT_SOURCE.match(new RegExp(`^const ${name} = (.+)$`, 'm'))?.[1]
+    assert.ok(expr, `缺少常量 ${name}`)
+    return `const ${name} = ${expr};`
+  })
+  const evaluated = new Function(`${declarations.join('\n')}return { ${names.join(', ')} }`)()
+  assert.equal(evaluated.SEG_GROUP_HEIGHT, evaluated.SEG_ITEM_HEIGHT + evaluated.SEG_GROUP_PADDING * 2, 'pill 组高应为按钮高加双侧内边距')
+  assert.equal(evaluated.SIDE_TOP_OFFSET, (evaluated.SEG_GROUP_HEIGHT - evaluated.SIDE_BUTTON_HEIGHT) / 2, '侧区偏移应为 pill 组与侧区按钮的中心差')
+  assert.ok(Number.isInteger(evaluated.SIDE_TOP_OFFSET) && evaluated.SIDE_TOP_OFFSET >= 0, '偏移应为非负整数,否则落不到整像素')
+})
+
 test('Given 自定义范围输入 When 读取尺寸 Then 两个日期框引用定宽常量且不参与 flex 伸缩', () => {
   const input = rule('.ud-date-input')
   const dateTimeInput = rule('.ud-date-input[type=datetime-local]')

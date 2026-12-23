@@ -2161,6 +2161,13 @@ const tipAvgPriceText = (hoverSlot, currency) => (
 const DATE_INPUT_WIDTH = 128
 const DATE_TIME_INPUT_WIDTH = 176
 
+// 工具条几何:pill 组由按钮高加组内边距构成;侧区顶对齐首行后,按两者中心差下移,主区换行时侧区不再漂移
+const SEG_ITEM_HEIGHT = 26
+const SEG_GROUP_PADDING = 2
+const SIDE_BUTTON_HEIGHT = 28
+const SEG_GROUP_HEIGHT = SEG_ITEM_HEIGHT + SEG_GROUP_PADDING * 2
+const SIDE_TOP_OFFSET = (SEG_GROUP_HEIGHT - SIDE_BUTTON_HEIGHT) / 2
+
 // 热力图:窗口固定 26 周,与所选范围无关
 const HEAT_WEEKS = 26
 const HEAT_ROW_COUNT = 7
@@ -4327,8 +4334,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-toolbar-main{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
 .ud-group{display:flex;align-items:center;flex:none;gap:2px;padding:3px;border:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform)}
 .ud-seg-item{border:none;background:transparent;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;padding:0 12px;height:28px;border-radius:var(--dsw-radius-sm);cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
-.ud-toolbar .ud-group{padding:2px}
-.ud-toolbar .ud-seg-item{height:26px;padding:0 9px;font-size:12px;line-height:18px}
+.ud-toolbar .ud-group{padding:${SEG_GROUP_PADDING}px}
+.ud-toolbar .ud-seg-item{height:${SEG_ITEM_HEIGHT}px;padding:0 9px;font-size:12px;line-height:18px}
 .ud-seg-item:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .ud-seg-item--on{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary);font-weight:600}
 .ud-custom-range{display:flex;align-items:center;flex:none;gap:6px}
@@ -4344,10 +4351,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-overview-toolbar{flex-wrap:wrap;gap:6px}
 .ud-overview-toolbar .ud-toolbar-main{flex:1 1 0;max-width:100%}
 .ud-overview-toolbar .ud-seg-item{padding-inline:6px}
-.ud-overview-toolbar .ud-toolbar-side{align-self:center}
+.ud-overview-toolbar .ud-toolbar-side{align-self:flex-start;margin-top:${SIDE_TOP_OFFSET}px}
 .ud-overview-toolbar .ud-workspace-select{max-width:84px}
 .ud-overview-toolbar :is(.ud-group,.ud-custom-range){flex-wrap:wrap;max-width:100%}
-.ud-overview-toolbar .ud-toolbar-side .ud-btn--text{height:28px}
+.ud-overview-toolbar .ud-toolbar-side .ud-btn--text{height:${SIDE_BUTTON_HEIGHT}px}
 .ud-icon-btn{padding:0 12px}
 .ud-icon{display:inline-flex;align-items:center;justify-content:center}
 .ud-btn--text{border:none;background:transparent;color:var(--dsw-alias-label-tertiary);padding:2px 4px}
