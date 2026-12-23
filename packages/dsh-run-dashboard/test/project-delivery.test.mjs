@@ -36,6 +36,19 @@ test('项目交付：只允许受管代和操作，文件名、内容绝不进�
   assert.doesNotMatch(command, /entry\.js|private-content/)
 })
 
+test('项目交付：Git SSH 折叠连续反斜杠后仍可收发且拒绝反斜杠路径', { skip: !available }, async t => {
+  const { dir } = await isolated(t)
+  const id = generation()
+  const source = receiverSource.replaceAll('\\\\', '\\')
+  const send = (action, input) => spawnSync(python, ['-I', '-c', source, dir, id, action], { input, encoding: 'utf8', timeout: 15_000 })
+  const good = send('put', payload(file('src/订单 1.csv', 'A,3,125')))
+  assert.equal(good.status, 0, good.stderr)
+  assert.equal(good.stdout.trim(), `ready:${id}`)
+  assert.equal(send('drop').status, 0)
+  assert.notEqual(send('put', payload(file('src\\bad.csv', 'invalid'))).status, 0)
+  assert.equal(existsSync(join(dir, `dsh-rd-project-${id}`)), false)
+})
+
 test('项目交付：改名、删除、中文、前一代运行和无关文件互不影响，实际执行 A → B', { skip: !available }, async t => {
   const { dir, receive, upload } = await isolated(t)
   await writeFile(join(dir, 'untouched'), 'keep')

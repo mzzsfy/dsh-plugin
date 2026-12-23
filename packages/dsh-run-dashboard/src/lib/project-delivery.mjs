@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { sshControl } from './ssh.mjs'
 
 // 每次运行只写独占目录，校验通过后才发布 files。清理命令只接受本次生成的标识。
+// Git for Windows SSH 可能折叠命令中的连续反斜杠，接收端用 chr(92) 构造该字符。
 export const receiverSource = String.raw`import base64, hashlib, json, os, shutil, stat, sys
 from pathlib import Path
 base, token, action = sys.argv[1:]
@@ -21,8 +22,9 @@ if action != 'put': sys.exit(2)
 manifest = json.load(sys.stdin.buffer)
 files, directories = manifest['files'], manifest['directories']
 if not isinstance(files, list) or not 1 <= len(files) <= 128 or not isinstance(directories, list): sys.exit(2)
+backslash = chr(92)
 def relative(path):
-    if not isinstance(path, str) or '\\' in path or ':' in path or any(not p or p.startswith('.') for p in path.split('/')): raise ValueError()
+    if not isinstance(path, str) or backslash in path or ':' in path or any(not p or p.startswith('.') for p in path.split('/')): raise ValueError()
     return path
 os.umask(0o077)
 root.mkdir(mode=0o700)
