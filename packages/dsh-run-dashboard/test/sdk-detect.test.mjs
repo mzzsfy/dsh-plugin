@@ -13,6 +13,8 @@ const profileOf = (id) => BUILTIN_SDK_PROFILES.find((item) => item.id === id)
 const temp = (prefix) => mkdtempSync(join(tmpdir(), prefix))
 const cleanup = (dir) => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 const exeName = (name) => (WINDOWS ? `${name}.exe` : name)
+// 不做宿主扫描:scanDirs 置空,探测只用用例注入的 env,不去扫真实安装(/usr/lib/jvm 等)
+const NO_SCAN = Object.freeze([])
 
 const putExe = (dir, name) => {
   mkdirSync(dir, { recursive: true })
@@ -37,6 +39,7 @@ test('本机探测:按 PATH 与环境变量找到安装 bin 目录', async () =>
       profile: profileOf('java'),
       env: { JAVA_HOME: javaHome, PATH: other },
       run: async () => ({ stdout: 'openjdk version "21"', stderr: '' }),
+      scanDirs: NO_SCAN,
     })
     const dirs = items.map((item) => item.binDir)
     assert.ok(dirs.includes(bin), 'JAVA_HOME 下的 bin 目录在候选里')
@@ -53,6 +56,7 @@ test('本机探测:没有可执行文件时不给候选', async () => {
       profile: profileOf('java'),
       env: { JAVA_HOME: join(root, 'missing'), PATH: '' },
       run: async () => ({ stdout: '', stderr: '' }),
+      scanDirs: NO_SCAN,
     })
     assert.deepEqual(items, [])
   } finally { cleanup(root) }

@@ -83,15 +83,17 @@ const expandRoot = (pattern) => {
 
 /**
  * 本机探测某类型 SDK 的候选安装目录。
+ * scanDirs 缺省取 COMMON_ROOTS[type].dirs:测试可传入空数组,让探测只依赖注入的 env,
+ * 不扫宿主上真实的安装目录(如 Linux runner 预装的 /usr/lib/jvm)。
  * @returns {Array<{binDir:string, label:string, version:string|null}>}
  */
-export async function detectLocalSdks({ type, profile, env = process.env, run }) {
+export async function detectLocalSdks({ type, profile, env = process.env, run, scanDirs = COMMON_ROOTS[type]?.dirs ?? [] }) {
   const resolved = profile ?? null
   if (!resolved?.version) return []
   const spec = resolveSdkCommand(resolved, 'version', {})
   if (!spec.ok) return []
   const exe = spec.command
-  const roots = COMMON_ROOTS[type] ?? { env: [], dirs: [] }
+  const envNames = COMMON_ROOTS[type]?.env ?? []
   const candidates = new Set()
 
   const consider = (binDir) => {
@@ -101,7 +103,7 @@ export async function detectLocalSdks({ type, profile, env = process.env, run })
   }
 
   // 环境变量指向的安装根
-  for (const key of roots.env) {
+  for (const key of envNames) {
     const value = env?.[key]
     if (typeof value === 'string' && value.trim() !== '') {
       consider(value)
@@ -109,7 +111,7 @@ export async function detectLocalSdks({ type, profile, env = process.env, run })
     }
   }
   // 常见安装位置
-  for (const pattern of roots.dirs) {
+  for (const pattern of scanDirs) {
     for (const dir of expandRoot(pattern)) {
       consider(dir)
       consider(join(dir, 'bin'))
