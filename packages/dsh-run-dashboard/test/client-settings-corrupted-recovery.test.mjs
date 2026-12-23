@@ -1,110 +1,107 @@
 import { test } from 'node:test'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { PACKAGE_ROOT, enableAct, disableAct, installDom, loadReact, loadReactDom, settle } from './helpers/real-dom.mjs'
+import { enableAct, disableAct, installDom, loadReact, loadReactDom, settle } from './helpers/real-dom.mjs'
 import assert from './helpers/dom-assert.mjs'
 import { fakeFetch } from './helpers/panel-harness.mjs'
+import { createSettingsSection } from '../src/client-settings-view.js'
 
-// 真实设置页模块；响应形状按本仓库 GET /settings、/targets 与 /sdks 的约定。
-test('设置页损坏时保留文件路径，并可以只重新加载设置恢复', async (t) => {
+const damaged = { ok: false, code: 'store/corrupted', store: 'settings', reason: 'settings-corrupted', path: '/isolated/settings.json' }
+const repaired = {
+  ok: true, hostPlatform: 'win32', settings: { logMemoryLimitMiB: 8, min: 1, max: 256, default: 16 },
+  targets: [{ targetId: 't-docker', type: 'docker-local', name: '本地构建' }],
+  items: [{ id: 'sdk-1', type: 'generic', label: '默认 JDK', bin: '/usr/jdk', env: {}, available: true }],
+  servers: [{ serverId: 'local', transport: 'local', name: '本机' }, { serverId: 's-ssh', name: '构建机', transport: 'ssh', sshHost: 'build.example' }],
+  sdkProfiles: [{ id: 'java', name: 'Java', fields: [] }],
+}
+
+async function mount(t, initialServers = damaged) {
   enableAct()
-  t.after(() => disableAct())
   const dom = installDom()
   const React = loadReact()
-  const rootReact = loadReactDom()
-  const opened = []
-  dom.window.open = (...args) => { opened.push(args); return null }
-  const state = { settings: { ok: false, code: 'store/corrupted', store: 'settings', reason: 'settings-corrupted', path: '/isolated/settings.json' } }
-  const { fetch, calls } = fakeFetch(({ path, method }) => {
-    if (path === '/settings' && method === 'GET') return state.settings
-    if (path === '/settings' && method === 'POST') return state.settings
-    if ((path === '/targets' || path === '/sdks') && method === 'POST') return state.settings
-    if (path === '/targets' && method === 'GET') return { ok: true, targets: [] }
-    if (path === '/sdks' && method === 'GET') return { ok: true, sdks: [] }
-    if (path === '/environments' && method === 'GET') return { ok: true, environments: { wsl: { available: true, distros: [] }, docker: { available: false, reason: 'isolated' }, remote: [] } }
-    if (path === '/docker-servers' && method === 'GET') return { ok: true, servers: [] }
-    if (path === '/sdk-profiles' && method === 'GET') return { ok: true, sdkProfiles: [] }
-    return { ok: true }
-  })
-  const { createSettingsSection: start } = await import(pathToFileURL(join(PACKAGE_ROOT, 'src', 'client-settings-view.js')))
   const document = dom.document
-  const container = document.createElement('div')
-  document.body.append(container)
-  const root = rootReact.createRoot(container)
+  const root = loadReactDom().createRoot(document.body.appendChild(document.createElement('div')))
   t.after(async () => {
-    await React.act(async () => { root.unmount() })
+    await React.act(async () => root.unmount())
     dom.restore()
     disableAct()
   })
-  const Session = start({
-    h: React.createElement,
-    hooks: { useState: React.useState, useRef: React.useRef, useEffect: React.useEffect, useMemo: React.useMemo, useCallback: React.useCallback },
-    request: async (path, options) => { const body = await fetch(`http://host/api/dsh-run-dashboard${path}`, options); return body.json() },
-    toolIcon: () => null,
-    openInHost: path => dom.window.open(path, '_blank'),
-    copyText: path => dom.window.navigator.clipboard.writeText(path),
+  const opened = [], copied = []
+  let recovery = damaged
+  const { fetch, calls } = fakeFetch(({ path, search }) => {
+    if (path === '/settings') return search === '?recover=1' ? recovery : damaged
+    if (path === '/docker-servers') return initialServers
+    // 其余并行请求比设置读取早，可能还持有上一版的目录。
+    if (path === '/targets') return { ok: true, hostPlatform: 'win32', targets: [{ targetId: 'old', type: 'docker-local', name: '旧目标' }] }
+    if (path === '/sdks') return { ok: true, items: [{ id: 'old', type: 'generic', label: '旧 SDK' }] }
+    if (path === '/sdk-profiles') return { ok: true, sdkProfiles: [] }
+    return { ok: true }
   })
-  await React.act(async () => { root.render(React.createElement(Session)) })
+  const Section = createSettingsSection({
+    h: React.createElement, hooks: React, toolIcon: () => null,
+    request: async (path, options) => (await fetch(`http://host/api/dsh-run-dashboard${path}`, options)).json(),
+    openInHost: path => opened.push(path), copyText: text => copied.push(text),
+  })
+  await React.act(async () => root.render(React.createElement(Section)))
   await settle(React)
-  assert.ok(calls.some(call => call.path === '/settings'), '实际发起设置读取')
-  assert.equal(document.querySelectorAll('[data-settings="settings-open-dir"]').length, 1)
-  assert.equal(document.querySelectorAll('[data-settings="settings-copy-path"]').length, 1)
-  const copy = Object.getOwnPropertyDescriptor(dom.window.navigator, 'clipboard')
-  const copied = []
-  Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: { writeText: async text => { copied.push(text) } } })
-  document.querySelector('[data-settings="settings-copy-path"]').click()
-  assert.deepEqual(copied, ['/isolated/settings.json'])
-  document.querySelector('[data-settings="settings-open-dir"]').click()
-  assert.deepEqual(opened, [['/isolated', '_blank']])
-  if (copy === undefined) delete dom.window.navigator.clipboard
-  else Object.defineProperty(dom.window.navigator, 'clipboard', copy)
-  const targetsBlock = document.querySelector('#rd-panel-targets')
-  const sdksBlock = document.querySelector('#rd-panel-sdks')
-  const tabs = [...document.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
-  const activePanel = () => document.querySelector('[role="tabpanel"]:not([hidden])')
-  const selectTab = async (index) => {
-    await React.act(async () => {
-      tabs[index].click()
-      for (let round = 0; round < 8; round += 1) await new Promise(done => setTimeout(done, 0))
-    })
-    assert.equal(tabs[index].getAttribute('aria-selected'), 'true')
+  assert.ok(calls.some(call => call.path === '/settings' && call.search === ''))
+  const one = selector => document.querySelector(selector)
+  const click = async selector => React.act(async () => one(selector).click())
+  const retry = async next => {
+    recovery = next
+    const before = calls.length
+    await click('[data-settings="settings-reload"]')
+    await settle(React)
+    assert.deepEqual(calls.slice(before).map(call => [call.path, call.search, call.method]), [['/settings', '?recover=1', 'GET']])
   }
-  const corruptedCheck = document.querySelector('[data-settings="corrupted"]')
-  const observations = {
-    threeBlocks: [targetsBlock, sdksBlock, corruptedCheck?.closest('.rd-settings-block')].every(Boolean),
-    path: document.body.textContent.split('/isolated/settings.json').length >= 2,
-    targetError: targetsBlock.textContent.includes('全局设置文件损坏'),
-    targetEmpty: targetsBlock.querySelectorAll('.rd-settings-item').length === 0,
-    sdkError: sdksBlock.textContent.includes('全局设置文件损坏'),
-    sdkLocked: await (async () => {
-      await selectTab(1)
-      return [...activePanel().querySelectorAll('.rd-button-primary')].every(button => button.disabled)
-    })(),
-    sdkEmpty: sdksBlock.querySelectorAll('.rd-settings-item').length === 0,
-  }
-  assert.ok(Object.values(observations).every(Boolean), `设置页显示损坏、路径、降级，并保留三块：${JSON.stringify(observations)}`)
-  const reload = document.querySelector('[data-settings="settings-reload"]')
-  assert.ok(reload.closest('.rd-read-failure__actions'), '重读只作为错误恢复操作，不占据页签下方一整行')
-  const unfixedCalls = calls.length
-  await React.act(async () => { reload.click() })
-  await settle(React, 10)
-  assert.equal(targetsBlock.querySelectorAll('[data-settings="corrupted-path"]').length, 1, '仍损坏时不改变提示')
-  assert.equal(document.querySelectorAll('[data-settings="settings-open-dir"]').length, 1, '仍损坏时不丢失路径入口')
-  assert.equal(document.querySelectorAll('[data-settings="settings-copy-path"]').length, 1)
-  assert.deepEqual(calls.slice(unfixedCalls).map(call => [call.path, call.method]), [['/settings', 'GET']], '仍损坏时也只重读设置')
-  const normalSettings = { ok: true, settings: { logMemoryLimitMiB: 8, min: 1, max: 128, default: 8 } }
-  state.settings = normalSettings
+  return { React, document, calls, copied, opened, one, click, retry }
+}
 
-  await selectTab(0)
-  const count = calls.filter(call => call.path === '/settings').length
-  const otherReads = calls.filter(call => call.path !== '/settings' && call.method === 'GET').length
-  await React.act(async () => { reload.click() })
-  await settle(React, 12)
-  assert.equal(calls.filter(call => call.path === '/settings').length, count + 1, '重新加载实际重新读取设置')
-  assert.equal(calls.filter(call => call.path !== '/settings' && call.method === 'GET').length, otherReads, '重新加载不读取其他区块')
-  const restored = await fetch('http://host/api/dsh-run-dashboard/settings')
-  assert.equal((await restored.json()).ok, true, '设置文件已修复')
-  assert.equal(Boolean(document.body.textContent.includes('全局设置文件损坏')), false, '设置修复后损坏提示消失')
-  assert.equal(document.querySelector('[data-settings="settings-reload"]'), null, '正常设置页不显示恢复操作')
-  assert.equal(calls.some(call => call.path === '/settings' && call.method === 'POST'), false, '重新加载只读设置')
+test('损坏期间只读重试，保留路径入口，不显示过期目录或可操作的旧连接', async t => {
+  const { document, copied, opened, one, click, retry } = await mount(t, { ok: true, servers: repaired.servers })
+  assert.ok(one('[data-settings="settings-reload"]').closest('.rd-read-failure__actions'))
+  await click('[data-settings="settings-copy-path"]')
+  await click('[data-settings="settings-open-dir"]')
+  assert.deepEqual(copied, [damaged.path])
+  assert.deepEqual(opened, ['/isolated'])
+  await click('#rd-tab-targets')
+  assert.equal(one('#rd-tab-targets').getAttribute('aria-selected'), 'true')
+  await retry(damaged)
+  await retry({ ok: true, settings: repaired.settings })
+  assert.ok(document.body.textContent.includes('全局设置返回不完整'))
+  for (const tab of ['targets', 'sdks']) {
+    const panel = one(`#rd-panel-${tab}`)
+    assert.ok(panel.textContent.includes('全局设置文件损坏'))
+    assert.equal(panel.querySelectorAll('.rd-settings-item,.rd-server-row,.rd-button-primary:not(:disabled)').length, 0)
+  }
+  assert.ok(one('[data-settings="corrupted"]').closest('.rd-settings-block'))
+  assert.ok(document.body.textContent.includes(damaged.path))
+  for (const action of ['settings-open-dir', 'settings-copy-path', 'settings-reload']) {
+    assert.equal(document.querySelectorAll(`[data-settings="${action}"]`).length, 1)
+  }
+})
+
+test('修好后一次读取恢复目标、连接、SDK、模板和容量，不重读工作区', async t => {
+  const { document, calls, one, click, retry } = await mount(t)
+  const before = calls.length
+  await retry(repaired)
+  assert.equal(document.body.textContent.includes('全局设置文件损坏'), false)
+  assert.equal(one('[data-settings="settings-reload"]'), null)
+  assert.ok(one('#rd-panel-targets').textContent.includes('构建机'))
+  assert.equal(one('#rd-panel-targets').textContent.includes('本地构建'), false)
+  await click('[data-settings="target-tab-container"]')
+  assert.ok(one('#rd-panel-targets').textContent.includes('本地构建'))
+  assert.equal(one('[data-settings="target-serverId"]').value, 'local')
+  assert.ok(one('#rd-panel-sdks').textContent.includes('默认 JDK'))
+  await click('[data-settings="sdk-templates"] summary')
+  assert.ok(one('[data-profile-id="java"]').textContent.includes('Java'))
+  assert.equal(one('[data-settings="log-memory-input"]').value, '8')
+  assert.equal(calls.length, before + 1, '展开模板也不补读')
+})
+
+test('恢复成功后迟到的首次连接读取不能把新目录换回错误状态', async t => {
+  const old = Promise.withResolvers()
+  const { React, one, retry } = await mount(t, old.promise)
+  await retry(repaired)
+  await React.act(async () => old.resolve(damaged))
+  assert.equal(one('[data-settings="docker-servers-error"]'), null)
+  assert.ok(one('#rd-panel-targets').textContent.includes('构建机'))
 })

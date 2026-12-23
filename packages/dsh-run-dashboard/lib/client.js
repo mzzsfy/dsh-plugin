@@ -4192,9 +4192,9 @@ ${confirmOverwriteText({
   }
   function createSdkProfiles({ h, hooks, request, toolIcon }) {
     const { useState, useEffect, useCallback } = hooks;
-    return function SdkProfilesSection({ onProfiles } = {}) {
-      const [profiles, setProfiles] = useState([]);
-      const [loaded, setLoaded] = useState(false);
+    return function SdkProfilesSection({ onProfiles, initialProfiles = null } = {}) {
+      const [profiles, setProfiles] = useState(() => Array.isArray(initialProfiles) ? initialProfiles : []);
+      const [loaded, setLoaded] = useState(() => Array.isArray(initialProfiles));
       useEffect(() => {
         if (loaded) onProfiles?.(profiles);
       }, [profiles, loaded, onProfiles]);
@@ -4234,8 +4234,8 @@ ${confirmOverwriteText({
         }
       }, [request]);
       useEffect(() => {
-        void load();
-      }, [load]);
+        if (!loaded) void load();
+      }, [load, loaded]);
       const editDraft2 = (patch) => {
         setDraft((previous) => previous === null ? previous : { ...previous, ...patch });
         setError(null);
@@ -5000,6 +5000,7 @@ ${confirmOverwriteText({
   ]);
   var TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: "WSLC" });
   var trimmedText = (value) => typeof value === "string" ? value.trim() : "";
+  var windowsFilter = (data, windows) => (data?.targets ?? []).filter((item) => windows || !["wslc", "wsl-bare"].includes(item.type));
   function sdkTypeLabelOf(id, profiles = []) {
     const type = trimmedText(id);
     if (type === "" || type === GENERIC_SDK_TYPE) return GENERIC_SDK_TYPE_LABEL;
@@ -5158,7 +5159,7 @@ ${confirmOverwriteText({
     ]);
   }
   function createSettingsSection({ h, hooks, request, toolIcon, types = TARGET_TYPES, openInHost, copyText }) {
-    const { useState, useEffect, useCallback } = hooks;
+    const { useState, useEffect, useCallback, useRef } = hooks;
     const supportedTypes = [.../* @__PURE__ */ new Set([...types, ...TARGET_TYPES])].filter((type) => !isContainerType(type) || type === DOCKER_TARGET_TYPE);
     const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon });
     const DockerServers = createDockerServers({ h, hooks, request, toolIcon });
@@ -5188,6 +5189,7 @@ ${confirmOverwriteText({
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
       const [dockerServers, setDockerServers] = useState([]);
+      const serverRead = useRef(0);
       const [dockerServersLoaded, setDockerServersLoaded] = useState(false);
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
@@ -5222,27 +5224,33 @@ ${confirmOverwriteText({
         if (sdkBinTouched || sdkDraft.bin.trim() !== "") return;
         setSdkDraft((previous) => previous.bin.trim() === "" ? { ...previous, bin: sdkDetect.items[0].binDir } : previous);
       }, [sdkDetect, sdkBinTouched, sdkDraft.bin]);
+      const takeServers = useCallback((reply) => {
+        const list2 = dockerServersOf(reply);
+        setDockerServers(list2);
+        setTargetDraft((previous) => previous.type === DOCKER_TARGET_TYPE && !previous.serverId && list2.some((item) => item.serverId === "local") ? { ...previous, serverId: "local" } : previous);
+        setDockerServersLoaded(true);
+        setDockerServersError(null);
+      }, []);
       const loadDockerServers = useCallback(async () => {
+        const ticket = ++serverRead.current;
         setDockerServersBusy(true);
         try {
           const reply = await request("/docker-servers");
+          if (ticket !== serverRead.current) return;
           if (reply?.ok !== true) {
             setDockerServersError(dockerServerFailureText(reply));
             setDockerServersLoaded(true);
             return;
           }
-          const list2 = dockerServersOf(reply);
-          setDockerServers(list2);
-          setTargetDraft((previous) => previous.type === DOCKER_TARGET_TYPE && !previous.serverId && list2.some((item) => item.serverId === "local") ? { ...previous, serverId: "local" } : previous);
-          setDockerServersLoaded(true);
-          setDockerServersError(null);
+          takeServers(reply);
         } catch (caught) {
+          if (ticket !== serverRead.current) return;
           setDockerServersError(String(caught?.message ?? caught));
           setDockerServersLoaded(true);
         } finally {
-          setDockerServersBusy(false);
+          if (ticket === serverRead.current) setDockerServersBusy(false);
         }
-      }, [request]);
+      }, [request, takeServers]);
       useEffect(() => {
         if (!dockerServersLoaded && !dockerServersBusy) void loadDockerServers();
       }, [dockerServersLoaded, dockerServersBusy, loadDockerServers]);
@@ -5257,6 +5265,13 @@ ${confirmOverwriteText({
           return true;
         }
         if (settingsData?.code === "store/corrupted") {
+          ++serverRead.current;
+          setDockerServersBusy(false);
+          setDockerServersLoaded(true);
+          setDockerServers([]);
+          setTargets([]);
+          setSdks([]);
+          setSdkProfiles(null);
           setError(null);
           setCorrupted(storedSettingsError(settingsData, h));
           setCorruptedPath(settingsData.path ?? null);
@@ -5272,14 +5287,11 @@ ${confirmOverwriteText({
             request("/sdks"),
             request("/settings")
           ]);
-          const corruptedNow = settingsData?.code === "store/corrupted" && settingsData.store === "settings";
           const windows = targetData?.hostPlatform === "win32";
           setWindowsHost(windows);
-          setTargets((targetData?.targets ?? []).filter((item) => windows || !["wslc", "wsl-bare"].includes(item.type)));
+          setTargets(windowsFilter(targetData, windows));
           setSdks(sdkData?.items ?? []);
           setSdkTest(null);
-          if (corruptedNow) setTargets([]);
-          if (corruptedNow) setSdks([]);
           if (takeSettings(settingsData)) setError(null);
           setEnvironments(null);
         } catch (caught) {
@@ -5303,12 +5315,24 @@ ${confirmOverwriteText({
       }, [windowsHost, targetDraft.type, environments]);
       const reloadSettings = useCallback(async () => {
         try {
-          const data = await request("/settings");
-          if (takeSettings(data)) setError(null);
+          const data = await request("/settings?recover=1");
+          if (data?.ok === true && ![data.targets, data.items, data.servers, data.sdkProfiles].every(Array.isArray)) {
+            setError("全局设置返回不完整，请重新加载");
+            return;
+          }
+          if (!takeSettings(data)) return;
+          const windows = data.hostPlatform === "win32";
+          setWindowsHost(windows);
+          setTargets(windowsFilter(data, windows));
+          setSdks(data.items);
+          takeServers(data);
+          setSdkTest(null);
+          setSdkProfiles(data.sdkProfiles);
+          setError(null);
         } catch (caught) {
           setError(String(caught?.message ?? caught));
         }
-      }, [request]);
+      }, [request, takeServers]);
       const submit = useCallback(async (run) => {
         setBusy(true);
         try {
@@ -5606,7 +5630,7 @@ ${confirmOverwriteText({
           setDockerServersLoaded(true);
           if (managerDirect === false) setTargetDraft((previous) => ({ ...previous, serverId: serverId ?? previous.serverId }));
           request("/targets").then((data) => {
-            if (data?.ok === true) setTargets((data.targets ?? []).filter((item) => windowsHost || !["wslc", "wsl-bare"].includes(item.type)));
+            if (data?.ok === true) setTargets(windowsFilter(data, windowsHost));
           }, () => {
           });
         }
@@ -5911,7 +5935,7 @@ ${confirmOverwriteText({
             "details",
             { "data-settings": "sdk-templates" },
             h("summary", null, "管理命令模板"),
-            activeTab === "sdks" || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null
+            corrupted === null && (activeTab === "sdks" || sdkProfiles !== null) ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles }) : null
           )
         ) },
         { id: "targets", label: "执行目标", content: targetsContent },
@@ -10922,7 +10946,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } else correctSelection();
           bump();
         }, []);
-        const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
+        const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
           pageSession.rowDrag?.cancel();
           const generation = pageGeneration;
           const token = ++pageSession.readToken;
@@ -10951,7 +10975,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return;
             }
             const readId = probed.hint.workspaceId ?? target?.id ?? null;
-            const scanBody = await fetchJson("/scan", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }));
+            const scanBody = await fetchJson(probe === true ? "/scan?probe=1" : "/scan", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }));
             if (current() === false) return;
             const [runsBody, settingsBody] = await Promise.all([
               fetchJson("/runs", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) })),
@@ -11113,7 +11137,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }, []);
         replayRef.current = replayRuns;
         useEffect(() => {
-          void reloadRef.current();
+          void reloadRef.current(null, { probe: true });
           const sessionList = pageSession.sessions?.list;
           const workspaceList = pageSession.workspaces?.list;
           if (typeof sessionList?.subscribe !== "function") return void 0;
@@ -12659,7 +12683,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             "aria-busy": false,
             onClick: () => {
               if (pageSession.editorState || pageSession.editorBusy || pageSession.deepOpen || pageSession.confirm) return;
-              void reload();
+              void reload(null, { probe: true });
             }
           }, toolIcon("reload"), h("span", { className: "rd-accessible-label" }, "重新加载工作区")),
           h(
@@ -13249,7 +13273,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const SettingsSection = createSettingsSection({
         h,
         toolIcon,
-        hooks: { useState, useEffect, useCallback },
+        hooks: { useState, useEffect, useCallback, useRef },
         request: (path, init) => fetchJson(path, init),
         openInHost: window.open?.bind(window),
         copyText: (path) => {

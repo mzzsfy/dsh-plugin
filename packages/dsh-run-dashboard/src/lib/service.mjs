@@ -139,6 +139,24 @@ function withCode(result, fallbackCode) {
   return { ...result, code: fallbackCode }
 }
 
+function sdkItemsOf(settings) {
+  return (settings.sdks ?? []).map(sdk => {
+    const available = resolveConfigTarget(settings, { sdkId: sdk.sdkId }).ok
+    return {
+      id: sdk.sdkId,
+      ...(sdk.targetId ? { targetId: sdk.targetId } : {}),
+      type: sdk.type,
+      label: sdk.name,
+      bin: sdk.binDir,
+      env: Object.fromEntries(Object.keys(sdk.env ?? {}).sort().map(key => [key, sdk.env[key]])),
+      isDefault: sdk.isDefault === true,
+      available,
+      reason: available ? null : 'sdk-not-found',
+      source: sdk.source ?? 'manual',
+    }
+  })
+}
+
 // 记录被新的一次运行复用时,alreadyStopped 的 detail
 export const REUSED_DETAIL = '记录已被新的一次运行复用'
 // 放弃确认写进历史提示的那一段
@@ -1314,25 +1332,25 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 未确认记录探测:一次触发只探一批,同一批并行,整批上界 5 秒(墙钟)。
   // 四种结果与去向见 state.mjs;探测失败保持原类别,只把原因记进历史提示
-  let probing = null
+  // 面板只查一个工作区，Agent 查全部。只共享同一记录同一代的探测。
+  const probing = new Map()
   async function probeRecords(records) {
     const targets = records.filter((record) => isUnconfirmed(record.state))
     if (targets.length === 0) return
-    if (probing !== null) return probing
-    const startedAt = wallNow()
-    probing = (async () => {
-      await Promise.all(
-        targets.map(async (record) => {
-          const remaining = Math.max(0, PROBE_BATCH_BOUND_MS - (wallNow() - startedAt))
-          const result = await probeOne(record, remaining)
-          applyProbe(record.runId, result)
-        }),
-      )
-      if (targets.length > 0) await store.persist()
-    })().finally(() => {
-      probing = null
-    })
-    return probing
+    const deadline = wallNow() + PROBE_BATCH_BOUND_MS
+    await Promise.all(targets.map(record => {
+      const { runId, runSeq } = record
+      const generation = generationOf(runId)
+      const key = `${runId}:${runSeq}:${generation}`
+      if (probing.has(key)) return probing.get(key)
+      const pending = raceStop(deadline, probeOne(record, deadline - wallNow())).then(result => {
+        if (generationOf(runId) !== generation || store.byRunId(runId)?.runSeq !== runSeq) return
+        applyProbe(runId, result === WALL ? { result: 'probe-failed', reason: 'probe-timeout' } : result)
+      }).finally(() => probing.delete(key))
+      probing.set(key, pending)
+      return pending
+    }))
+    await store.persist()
   }
 
   // 探一条未确认记录。processes.probeExit 给出「进程退没退」,carrierState 给出承载
@@ -1403,12 +1421,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const results = await Promise.all(
         targets.map(async (record) => {
           const remaining = Math.max(0, PROBE_BATCH_BOUND_MS - (wallNow() - startedAt))
-          return { runId: record.runId, ...(await probeOne(record, remaining)) }
+          const { runId, runSeq } = record
+          return { runId, runSeq, generation: generationOf(runId), ...(await probeOne(record, remaining)) }
         }),
       )
       for (const item of results) {
         const record = store.byRunId(item.runId)
-        if (record === null) continue
+        if (record === null || record.runSeq !== item.runSeq || generationOf(item.runId) !== item.generation) continue
         if (isUnconfirmed(record.state)) applyProbe(item.runId, item)
         else await applyWakeProbe(item.runId, item)
       }
@@ -3134,13 +3153,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         case 'settings.get': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
+          const settings = {
+            [LOG_MEMORY_KEY]: loaded.settings[LOG_MEMORY_KEY],
+            min: LOG_MEMORY_MIN_MIB,
+            max: LOG_MEMORY_MAX_MIB,
+            default: LOG_MEMORY_DEFAULT_MIB,
+          }
+          if (args?.recover !== true) return okResult({ settings })
+          // 修复后从同一份快照重建设置页，沿用各目录的对外字段，不透传磁盘对象。
           return okResult({
-            settings: {
-              [LOG_MEMORY_KEY]: loaded.settings[LOG_MEMORY_KEY],
-              min: LOG_MEMORY_MIN_MIB,
-              max: LOG_MEMORY_MAX_MIB,
-              default: LOG_MEMORY_DEFAULT_MIB,
-            },
+            settings,
+            hostPlatform: process.platform,
+            targets: environmentTargetsOf(loaded.settings),
+            items: sdkItemsOf(loaded.settings),
+            sdkProfiles: sdkCatalog(loaded.settings.sdkProfiles),
+            servers: await settingsStore.dockerServersOf(loaded.settings),
           })
         }
         case 'settings.save': {
@@ -3165,22 +3192,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         case 'sdks': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          const items = (loaded.settings.sdks ?? []).map((sdk) => {
-            const available = resolveConfigTarget(loaded.settings, { sdkId: sdk.sdkId }).ok
-            return {
-              id: sdk.sdkId,
-              ...(sdk.targetId ? { targetId: sdk.targetId } : {}),
-              type: sdk.type,
-              label: sdk.name,
-              bin: sdk.binDir,
-              env: Object.fromEntries(Object.keys(sdk.env ?? {}).sort().map((key) => [key, sdk.env[key]])),
-              isDefault: sdk.isDefault === true,
-              available,
-              reason: available ? null : 'sdk-not-found',
-              source: sdk.source ?? 'manual',
-            }
-          })
-          return okResult({ items })
+          return okResult({ items: sdkItemsOf(loaded.settings) })
         }
         case 'environments': {
           const loaded = await settingsStore.read()
@@ -3201,37 +3213,6 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           )
 
           return okResult({ ...await local, remote })
-        }
-        case 'settings.get': {
-          const loaded = await settingsStore.read()
-          if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          return okResult({
-            settings: {
-              [LOG_MEMORY_KEY]: loaded.settings[LOG_MEMORY_KEY],
-              min: LOG_MEMORY_MIN_MIB,
-              max: LOG_MEMORY_MAX_MIB,
-              default: LOG_MEMORY_DEFAULT_MIB,
-            },
-          })
-        }
-        case 'settings.save': {
-          const value = args?.[LOG_MEMORY_KEY]
-          if (value !== undefined && isValidLogMemory(value) === false) {
-            return errorResult(ERR.SETTINGS_INVALID, {
-              field: LOG_MEMORY_KEY,
-              reason: 'out-of-range',
-              min: LOG_MEMORY_MIN_MIB,
-              max: LOG_MEMORY_MAX_MIB,
-            })
-          }
-          const loaded = await settingsStore.read()
-          if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          const next = value !== undefined ? value : loaded.settings[LOG_MEMORY_KEY]
-          const saved = await settingsStore.setLogMemory(next)
-          if (saved.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: saved.reason, path: settingsPathOf(dataDir) })
-          // 保存响应回到调用方之前就刷新装配方缓存的上限:紧接着的读取用新容量
-          if (typeof onSettingsSaved === 'function') await onSettingsSaved(next)
-          return okResult({ settings: { [LOG_MEMORY_KEY]: next, min: LOG_MEMORY_MIN_MIB, max: LOG_MEMORY_MAX_MIB, default: LOG_MEMORY_DEFAULT_MIB } })
         }
         case 'target.list': {
           const loaded = await settingsStore.read()

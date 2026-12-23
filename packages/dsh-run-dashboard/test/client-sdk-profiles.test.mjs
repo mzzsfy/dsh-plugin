@@ -26,7 +26,7 @@ function createHarness({ sectionFactory, replyOf }) {
     return replyOf(path, init)
   }
   const h = React.createElement
-  const hooks = { useState: React.useState, useEffect: React.useEffect, useCallback: React.useCallback }
+  const hooks = { useState: React.useState, useEffect: React.useEffect, useCallback: React.useCallback, useRef: React.useRef }
   const Component = typeof sectionFactory === 'function' ? sectionFactory({ h, hooks, request, toolIcon: () => null }) : sectionFactory({ h, hooks, request, toolIcon: () => null })
   const host = dom.document.createElement('div')
   dom.document.body.appendChild(host)

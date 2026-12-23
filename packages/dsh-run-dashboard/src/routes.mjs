@@ -207,9 +207,9 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
     {
       method: 'GET',
       path: ROUTES.settings,
-      handle: async (req, res) => {
+      handle: async (req, res, { url }) => {
         const service = await getService()
-        sendJson(res, 200, await service.runAction('settings.get', {}, {}))
+        sendJson(res, 200, await service.runAction('settings.get', { recover: url.searchParams.get('recover') === '1' }, {}))
       },
     },
     {
@@ -350,7 +350,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
     {
       method: 'GET',
       path: ROUTES.scan,
-      handle: async (req, res) => {
+      handle: async (req, res, { url }) => {
         const resolved = await workspaceOf(req)
         if (resolved.ok === false) {
           // 宿主说了原因就原样带走(r24 L776 封闭集):no-workspace 与 directory-unreadable
@@ -382,6 +382,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const service = await getService()
+        // 只有面板显式要求时才探测。目标不可达不能阻断工作区读取。
+        if (url.searchParams.get('probe') === '1') {
+          await service.probeWorkspace(resolved.workspace).catch(() => {})
+        }
         const runs = service.list().filter((run) => run.workspace === resolved.workspace)
         // `.vscode` 可读但不可写是置灰态不是损坏:读取照常返回,同时告诉面板写操作要不要置灰
         const writable = typeof store?.writable === 'function' ? await store.writable(resolved.workspace) : true

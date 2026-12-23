@@ -127,6 +127,9 @@ const ENVIRONMENT_GROUPS = Object.freeze([
 const TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: 'WSLC' })
 
 const trimmedText = (value) => (typeof value === 'string' ? value.trim() : '')
+
+// 恢复读取的目标列表:非 Windows 宿主不显示 WSL 两类(与挂载读取同一过滤口径)
+const windowsFilter = (data, windows) => (data?.targets ?? []).filter(item => windows || !['wslc', 'wsl-bare'].includes(item.type))
 // 类型目录里的友好名称:generic 无目录项时用固定文案;目录没有该条时回退到类型标识,不把未知类型写成无区分度的占位
 export function sdkTypeLabelOf(id, profiles = []) {
   const type = trimmedText(id)
@@ -330,11 +333,11 @@ function storedSettingsActions(path, { h, openInHost, copyText, busy, retry }) {
 
 // 设置区组件。参数:
 //   h          createElement
-//   hooks      宿主的 React hooks(useState/useEffect/useCallback)
+//   hooks      宿主的 React hooks(useState/useEffect/useCallback/useRef)
 //   request    (path, init) => Promise<数据面响应>
 //   types      可选的目标类型清单,缺省用 TARGET_FIELDS 的键
 export function createSettingsSection({ h, hooks, request, toolIcon, types = TARGET_TYPES, openInHost, copyText }) {
-  const { useState, useEffect, useCallback } = hooks
+  const { useState, useEffect, useCallback, useRef } = hooks
   const supportedTypes = [...new Set([...types, ...TARGET_TYPES])].filter(type => !isContainerType(type) || type === DOCKER_TARGET_TYPE)
   const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon })
   const DockerServers = createDockerServers({ h, hooks, request, toolIcon })
@@ -371,6 +374,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [targetFormError, setTargetFormError] = useState(null)
     const [sdkFormError, setSdkFormError] = useState(null)
     const [dockerServers, setDockerServers] = useState([])
+    const serverRead = useRef(0)
     const [dockerServersLoaded, setDockerServersLoaded] = useState(false)
     const [dockerServersBusy, setDockerServersBusy] = useState(false)
     const [dockerServersError, setDockerServersError] = useState(null)
@@ -406,28 +410,35 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       setSdkDraft((previous) => (previous.bin.trim() === '' ? { ...previous, bin: sdkDetect.items[0].binDir } : previous))
     }, [sdkDetect, sdkBinTouched, sdkDraft.bin])
 
+    const takeServers = useCallback(reply => {
+      const list = dockerServersOf(reply)
+      setDockerServers(list)
+      setTargetDraft(previous => previous.type === DOCKER_TARGET_TYPE && !previous.serverId && list.some(item => item.serverId === 'local')
+        ? { ...previous, serverId: 'local' } : previous)
+      setDockerServersLoaded(true)
+      setDockerServersError(null)
+    }, [])
+
     const loadDockerServers = useCallback(async () => {
+      const ticket = ++serverRead.current
       setDockerServersBusy(true)
       try {
         const reply = await request('/docker-servers')
+        if (ticket !== serverRead.current) return
         if (reply?.ok !== true) {
           setDockerServersError(dockerServerFailureText(reply))
           setDockerServersLoaded(true)
           return
         }
-        const list = dockerServersOf(reply)
-        setDockerServers(list)
-        setTargetDraft(previous => previous.type === DOCKER_TARGET_TYPE && !previous.serverId && list.some(item => item.serverId === 'local')
-          ? { ...previous, serverId: 'local' } : previous)
-        setDockerServersLoaded(true)
-        setDockerServersError(null)
+        takeServers(reply)
       } catch (caught) {
+        if (ticket !== serverRead.current) return
         setDockerServersError(String(caught?.message ?? caught))
         setDockerServersLoaded(true)
       } finally {
-        setDockerServersBusy(false)
+        if (ticket === serverRead.current) setDockerServersBusy(false)
       }
-    }, [request])
+    }, [request, takeServers])
 
     // 远程服务器组就是连接管理,进入设置即需要连接列表
     useEffect(() => {
@@ -446,6 +457,14 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         return true
       }
       if (settingsData?.code === 'store/corrupted') {
+        // 初次读取的连接目录可能最后返回，不能覆盖修复后的设置快照。
+        ++serverRead.current
+        setDockerServersBusy(false)
+        setDockerServersLoaded(true)
+        setDockerServers([])
+        setTargets([])
+        setSdks([])
+        setSdkProfiles(null)
         setError(null)
         setCorrupted(storedSettingsError(settingsData, h))
         setCorruptedPath(settingsData.path ?? null)
@@ -462,14 +481,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           request('/sdks'),
           request('/settings'),
         ])
-        const corruptedNow = settingsData?.code === 'store/corrupted' && settingsData.store === 'settings'
         const windows = targetData?.hostPlatform === 'win32'
         setWindowsHost(windows)
-        setTargets((targetData?.targets ?? []).filter(item => windows || !['wslc', 'wsl-bare'].includes(item.type)))
+        setTargets(windowsFilter(targetData, windows))
         setSdks(sdkData?.items ?? [])
         setSdkTest(null)
-        if (corruptedNow) setTargets([])
-        if (corruptedNow) setSdks([])
         // 读不到时只挂错误行:已读到的三块照常显示,不整屏回退
         if (takeSettings(settingsData)) setError(null)
         setEnvironments(null)
@@ -490,14 +506,27 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       return () => { current = false }
     }, [windowsHost, targetDraft.type, environments])
 
+    // 修复后只重读全局设置，模板随目录一并恢复，不触发各区块的独立请求。
     const reloadSettings = useCallback(async () => {
       try {
-        const data = await request('/settings')
-        if (takeSettings(data)) setError(null)
+        const data = await request('/settings?recover=1')
+        if (data?.ok === true && ![data.targets, data.items, data.servers, data.sdkProfiles].every(Array.isArray)) {
+          setError('全局设置返回不完整，请重新加载')
+          return
+        }
+        if (!takeSettings(data)) return
+        const windows = data.hostPlatform === 'win32'
+        setWindowsHost(windows)
+        setTargets(windowsFilter(data, windows))
+        setSdks(data.items)
+        takeServers(data)
+        setSdkTest(null)
+        setSdkProfiles(data.sdkProfiles)
+        setError(null)
       } catch (caught) {
         setError(String(caught?.message ?? caught))
       }
-    }, [request])
+    }, [request, takeServers])
 
     // 所有写动作共用的外壳:置忙、失败落错误、结束清忙
     const submit = useCallback(async (run) => {
@@ -814,7 +843,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         if (managerDirect === false) setTargetDraft(previous => ({ ...previous, serverId: serverId ?? previous.serverId }))
         // 「作为运行目标」勾选会改变派生出的 SSH 环境:重新读目标列表
         request('/targets').then((data) => {
-          if (data?.ok === true) setTargets((data.targets ?? []).filter(item => windowsHost || !['wslc', 'wsl-bare'].includes(item.type)))
+          if (data?.ok === true) setTargets(windowsFilter(data, windowsHost))
         }, () => {})
       },
     })
@@ -1064,7 +1093,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           : [corrupted, sdkRows].filter(Boolean),
         h('details', { 'data-settings': 'sdk-templates' },
           h('summary', null, '管理命令模板'),
-          activeTab === 'sdks' || sdkProfiles !== null ? h(ProfilesSection, { onProfiles: setSdkProfiles }) : null)) },
+          corrupted === null && (activeTab === 'sdks' || sdkProfiles !== null)
+            ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles })
+            : null)) },
       { id: 'targets', label: '执行目标', content: targetsContent },
       { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
     ]

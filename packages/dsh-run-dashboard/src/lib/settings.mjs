@@ -185,6 +185,8 @@ export async function readSettings(dataDir) {
     return { ok: false, reason: 'settings-corrupted' }
   }
   if (!isPlainObject(parsed)) return { ok: false, reason: 'settings-corrupted' }
+  // 不能把新版本不认识的字段在下一次保存时静默丢掉。
+  if (Number.isInteger(parsed.version) && parsed.version > SETTINGS_VERSION) return { ok: false, reason: 'settings-corrupted' }
   // 旧版本文件里的目标是旧模型数据,直接丢弃不迁移;列表为空也不影响设置读取
   const targetsCurrent = !(Number.isInteger(parsed.version) && parsed.version < SETTINGS_VERSION)
   if (targetsCurrent && Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
@@ -296,6 +298,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
   return {
     read: () => readSettings(dataDir),
     passwordOf,
+    dockerServersOf: listOf,
 
     // 先查后建:同 ID 已有就复用,没有才建
     upsertTargets: (candidates) =>

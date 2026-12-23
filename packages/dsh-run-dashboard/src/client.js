@@ -3233,7 +3233,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         } else correctSelection()
         bump()
       }, [])
-      const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, rejectToken = pageSession.rejectToken } = {}) => {
+      const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
         pageSession.rowDrag?.cancel()
         // 会话号与读取序号一起捕获:序号会被新一轮 apply 复位,单看序号挡不住跨会话碰撞
         const generation = pageGeneration
@@ -3265,7 +3265,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return
           }
           const readId = probed.hint.workspaceId ?? target?.id ?? null
-          const scanBody = await fetchJson('/scan', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) }))
+          // 仅展开与手动重载要求探测；先等当前工作区的探测结束，再读取运行快照。
+          const scanBody = await fetchJson(probe === true ? '/scan?probe=1' : '/scan', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) }))
           if (current() === false) return
           const [runsBody, settingsBody] = await Promise.all([
             fetchJson('/runs', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) })),
@@ -3435,7 +3436,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }, [])
       replayRef.current = replayRuns
       useEffect(() => {
-        void reloadRef.current()
+        void reloadRef.current(null, { probe: true })
         const sessionList = pageSession.sessions?.list
         const workspaceList = pageSession.workspaces?.list
         if (typeof sessionList?.subscribe !== 'function') return undefined
@@ -5068,7 +5069,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           'data-refresh-hint': String(refreshHint), 'aria-busy': false,
           onClick: () => {
             if (pageSession.editorState || pageSession.editorBusy || pageSession.deepOpen || pageSession.confirm) return
-            void reload()
+            void reload(null, { probe: true })
           },
         }, toolIcon('reload'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
         h('span', { className: 'rd-float-title' },
@@ -5671,7 +5672,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     const SettingsSection = createSettingsSection({
       h,
       toolIcon,
-      hooks: { useState, useEffect, useCallback },
+      hooks: { useState, useEffect, useCallback, useRef },
       request: (path, init) => fetchJson(path, init),
       openInHost: window.open?.bind(window),
       copyText: (path) => {

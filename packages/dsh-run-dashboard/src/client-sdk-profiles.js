@@ -188,9 +188,10 @@ export function failureText(reply) {
 
 export function createSdkProfiles({ h, hooks, request, toolIcon }) {
   const { useState, useEffect, useCallback } = hooks
-  return function SdkProfilesSection({ onProfiles } = {}) {
-    const [profiles, setProfiles] = useState([])
-    const [loaded, setLoaded] = useState(false)
+  return function SdkProfilesSection({ onProfiles, initialProfiles = null } = {}) {
+    // 损坏修复重挂时带恢复读取的 sdkProfiles 投影进场:有初值就跳过首读
+    const [profiles, setProfiles] = useState(() => (Array.isArray(initialProfiles) ? initialProfiles : []))
+    const [loaded, setLoaded] = useState(() => Array.isArray(initialProfiles))
     useEffect(() => {
       if (loaded) onProfiles?.(profiles)
     }, [profiles, loaded, onProfiles])
@@ -226,8 +227,8 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       }
     }, [request])
     useEffect(() => {
-      void load()
-    }, [load])
+      if (!loaded) void load()
+    }, [load, loaded])
 
     const editDraft = (patch) => {
       setDraft((previous) => (previous === null ? previous : { ...previous, ...patch }))

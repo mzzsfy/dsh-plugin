@@ -10,7 +10,7 @@
 - **原始日志落盘**:每个配置一个日志文件,写入位置之后的字节才读,不经过二次格式化。
 - **一个 Agent 工具**:`run_dashboard`,动作名与参数固定,详见 `action=help`。
 
-面板与设置页的交互细节(分组、排序、右键菜单、日志视图粘性状态、断线恢复等)以产品需求冻结稿为准,本文件不复述。
+在面板中选择一行查看日志；行内按状态显示「运行」或「重启」，另有「停止」。在「运行配置」中编辑、复制或删除配置。停止保留日志，清理运行记录不会删除配置。
 
 ## 数据在哪
 
@@ -18,6 +18,7 @@
 |---|---|
 | 配置账本 | `<工作区>/.vscode/dsh-tasks.json` |
 | 配置投影(用户可改) | `<工作区>/.vscode/tasks.json` |
+| 执行目标、连接、SDK 与日志容量 | `<DSH_HOME>/dsh-run-dashboard/settings.json` |
 | 运行记录 | `<DSH_HOME>/dsh-run-dashboard/runs.json` |
 | 原始日志 | 本机与 WSL 直连:`<DSH_HOME>/dsh-run-dashboard/logs/<工作区哈希>/<configId>.log`;容器类目标:持有机 `/var/log/dsh-run/<工作区哈希>/<configId>.log` |
 
@@ -46,11 +47,13 @@
 启动先跑构建命令,期间状态是 `building`,构建失败落 `failed-build`;`beforeRun` 的前置命令
 失败落 `failed-beforeRun`。两个字段都没有时准备阶段直接跳过,状态不经过 `building`。
 
-失败不是第五种徽章:失败用 `failureMark` 表达,只有 `failed-*` 四种终态带。
+失败没有独立的徽章，只有 `failed-*` 四种终态带 `failureMark`。选中失败记录后，可在日志尾部查看本轮失败阶段和已知的退出码。
 
 ## 执行目标
 
 目标定义存宿主数据目录的 `settings.json`。工作区引用目标或具名 SDK;选择具名 SDK 后，运行环境由该实例决定。
+
+设置文件损坏时，按错误提示定位并修复文件，再点「重新加载」。这会原位恢复连接、目标、SDK、命令模板和日志容量，不重读工作区，也不改写文件。若文件由更新版本生成，请使用能读取该版本的插件，不要手动降低版本号。
 
 | 类型 | 承载 | 说明 |
 |---|---|---|
@@ -100,6 +103,7 @@
 
 点一次「停止」由宿主终止它管理的进程范围，超时自动升级，不额外弹窗。
 到了还确认不了进程已退出,落 `stop-unconfirmed-live`,由用户决定「放弃确认」。
+展开面板或手动重新加载工作区时，仅重新确认当前工作区内未确认的记录。目标无法连接时，记录仍保持未确认，不能当成进程已退出。
 等待时长按目标类型分级:本地与 WSL 直连 5 秒，SSH 主机和容器类优雅 10 秒、强制 15 秒。
 
 **Windows 上这条阶梯退化为单级**:实测 Node 的 `SIGTERM` 处理函数在 Windows 不生效,
@@ -116,7 +120,7 @@
 | 动作 | 参数 |
 |---|---|
 | `help` | 无 |
-| `list` | 无。返回全部运行记录摘要，并探测未确认的记录；请间隔轮询，避免并发重复调用。 |
+| `list` | 无。返回全部工作区的运行记录摘要，并探测未确认的记录。探测预算为 5 秒，轮询间隔建议至少 10 秒。 |
 | `start` | `configId` |
 | `stop` | `runId`,可选 `force` |
 | `restart` | `runId` |
@@ -148,10 +152,11 @@
 | GET | `/runs/:runId/log` | 读日志,`afterByte`/`beforeLine`/`limitLines`/`runSeq` |
 | GET | `/events` | 帧通道(SSE) |
 | POST | `/runs/:runId/search`、`/search/page`、`/search/context`、`/search/release` | 深度搜索:发起、翻页、上下文、释放 |
-| GET | `/scan` | 当前工作区的配置与 revision |
+| GET | `/scan` | 当前工作区的配置与 revision。面板展开和手动重载时带 `probe=1`，读取成功后探测该工作区的未确认记录；普通读取不探测 |
 | POST/DELETE | `/configs` | 保存 / 删除配置 |
 | GET/POST/DELETE | `/targets`、`/sdks`、`/docker-servers` | 执行目标、SDK 与连接 |
 | GET/POST | `/settings` | 读取与保存日志内存上限 |
+| GET | `/settings?recover=1` | 在容量之外返回同一份设置的目标、SDK、模板、连接目录与宿主平台，用于修复后重读 |
 
 ## 干净停用
 
@@ -172,7 +177,7 @@ npm test
 默认测试只用临时目录与真实本机子进程,不接触远程,不启动容器。
 `node --test test/builtin-sdk-profiles.test.mjs` 检查 34 项内置定义的参数、必填项和可选项。
 `node scripts/test-sdk-toolchains.mjs` 用**本机已安装**的工具链实际运行 Node.js、Python、Perl、Bash、Go、C、C++、Java 主类与 JAR、C#、F#、Zig 样例,不安装软件、不下载依赖,缺少对应版本命令时标记跳过。模板检查不等于每种语言都已在真实环境编译运行。
-`node scripts/test-containers.mjs` 是**显式 opt-in** 的真机容器测试(WSLC 本机容器);SSH 远程容器用例还需要额外设置 `DSH_TEST_REMOTE_CONTAINERS=1`,默认不运行。
+`node scripts/test-containers.mjs` 显式运行 WSLC 本机容器测试。远程容器测试默认关闭；启用时须同时设置 `DSH_TEST_REMOTE_CONTAINERS=1` 和 `DSH_TEST_REMOTE_HOST`，后者应为已授权、已验证主机密钥的 SSH 测试主机名或别名。指定后连接失败会令测试失败，不算跳过。
 
 风格:每个模块旁边一份 `test/*.test.mjs`,先写断言再写实现。
 `npm test` 同时最多跑 3 个测试文件，每个 Node 测试进程的 V8 老生代限制为 256 MiB。
