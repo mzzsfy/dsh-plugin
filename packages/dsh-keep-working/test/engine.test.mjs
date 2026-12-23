@@ -2434,6 +2434,188 @@ test('E-Q3 next-step 只有运行时上下文:也不发错误文案', async () =
   assert.equal(h.sent.length, 0)
 })
 
+// 维护期只锁存唤醒；宿主退出维护后，才会取走原队列并开轮。
+function parkedQueue(options = {}) {
+  const { goals, writes } = trackGoals(() => ({ phase: 'paused', id: 'g1', revision: 1 }))
+  const h = createHarness({ goals, ...options })
+  const { agent, session, emit } = h
+  const { inbox } = agent
+  const batches = []
+  const splice = (target, start, removedCount, inserted) => {
+    const queue = target === 'next-step' ? inbox.nextStep : inbox.nextTurn
+    queue.splice(start, removedCount, ...inserted)
+    emit(event(session.seq, 'agent/inbox/spliced', { target, start, removedCount, inserted }))
+  }
+  const enqueue = (id, kind, target = 'next-step') => {
+    const queue = target === 'next-step' ? inbox.nextStep : inbox.nextTurn
+    splice(target, queue.length, 0, [{ id, role: 'user', source: { kind, form: 'notice' }, content: [] }])
+  }
+  let wake = false
+  agent.steer = message => {
+    h.steered.push(message)
+    splice('next-step', inbox.nextStep.length, 0, [message])
+    wake = true
+  }
+  inbox.remove = id => {
+    const i = inbox.nextStep.findIndex(item => item.id === id)
+    if (i < 0) return false
+    splice('next-step', i, 1, [])
+    return true
+  }
+  agent.runMaintenance = async task => {
+    const result = await task(new AbortController().signal)
+    if (wake && (inbox.nextStep.length || inbox.nextTurn.length)) {
+      emit(turnStart(session.seq, TURN + 1))
+      const batch = [...inbox.nextStep, ...inbox.nextTurn.slice(0, 1)]
+      if (inbox.nextStep.length) splice('next-step', 0, inbox.nextStep.length, [])
+      if (inbox.nextTurn.length) splice('next-turn', 0, 1, [])
+      batches.push(batch.map(item => item.id))
+    }
+    wake = false
+    return result
+  }
+  agent.status = 'running'
+  emit(turnStart(0, TURN))
+  const step = () => emit(event(session.seq, 'step/start', { turn: TURN, step: 1 }))
+  const end = async (reason = { kind: 'error', error: { code: 'PI_AI_ERROR' } }) => {
+    await emit(turnEnd(session.seq, TURN, reason))
+    agent.status = 'idle'
+  }
+  const replace = () => {
+    const replacement = h.replaceAgent()
+    replacement.runMaintenance = agent.runMaintenance
+    replacement.inbox.remove = inbox.remove
+    replacement.steer = agent.steer
+  }
+  return { ...h, step, enqueue, end, batches, writes, replace }
+}
+
+test('E-Q3f 步内收到子代理完成回报后请求失败，宽限后只领取原回报，不等外部输入', async () => {
+  const h = parkedQueue()
+  h.step()
+  h.enqueue('report', 'subagent-settled')
+  h.emit(event(h.session.seq, 'assistant/attempt', { turn: TURN, step: 1, stream: [] }))
+  h.emit(event(h.session.seq, 'step/end', { turn: TURN, step: 1 }))
+  await h.end()
+  h.emit(event(h.session.seq, 'workspace/changes', {}))
+  h.timers.flush(h.now() + resolveConfig().graceMs - 1)
+  assert.deepEqual(h.steered, [])
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [['report']])
+  assert.equal(h.steered.length, 1)
+  assert.equal(h.steered[0].source.kind, 'keep-working:error-wake')
+  assert.deepEqual(h.steered[0].content, [])
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(h.writes, [])
+  assert.equal(h.engine.ownsRecovery(h.session.id), false)
+})
+
+test('E-Q3g 报错时两条队列都非空，宿主按原顺序领取，剩余输入不改写', async () => {
+  const h = parkedQueue()
+  h.step()
+  h.enqueue('A', 'user', 'next-turn')
+  h.enqueue('B', 'user', 'next-turn')
+  h.enqueue('relay', 'agent-message')
+  await h.end()
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [['relay', 'A']])
+  assert.deepEqual(h.agent.inbox.nextTurn.map(item => item.id), ['B'])
+  assert.deepEqual(h.sent, [])
+  assert.deepEqual(h.writes, [])
+})
+
+for (const [label, options, change] of [
+  ['已开新轮', {}, h => h.emit(turnStart(h.session.seq, TURN + 1))],
+  ['新输入出现后又撤回', {}, h => { h.enqueue('new', 'user'); h.agent.inbox.remove('new') }],
+  ['原回报被撤回', {}, h => h.agent.inbox.remove('report')],
+  ['暂停', {}, h => h.engine.updateConfig(resolveConfig({ paused: true }))],
+  ['卸载', {}, h => h.engine.dispose()],
+  ['归档', { archived: ['s1'] }],
+  ['子会话', { origin: 'subagent' }],
+  ['到达零产出上限', { config: { maxGoalFailures: 1 } }],
+  ['热调零产出上限', {}, h => h.engine.updateConfig(resolveConfig({ maxGoalFailures: 1, pauseWhenOffline: false }))],
+  ['目标 agent 已更换', {}, h => h.replace()],
+]) {
+  test(`E-Q3h 报错后${label}：不唤醒、不补发`, async () => {
+    const h = parkedQueue(options)
+    h.step()
+    h.enqueue('report', 'subagent-settled')
+    await h.end()
+    change?.(h)
+    await drainRecovery(h)
+    assert.deepEqual(h.steered, [])
+    assert.deepEqual(h.sent, [])
+    assert.equal(h.timers.count(), 0)
+  })
+}
+
+for (const [label, reason, kind, opened] of [
+  ['主动停止', { kind: 'aborted', reason: { kind: 'user' } }, 'subagent-settled', true],
+  ['正常结束', { kind: 'completed' }, 'subagent-settled', true],
+  ['未开步退回', { kind: 'error' }, 'user', false],
+  ['仅被动上下文', { kind: 'error' }, 'runtime-context', true],
+]) {
+  test(`E-Q3i ${label}保留队列，不唤醒`, async () => {
+    const h = parkedQueue()
+    if (opened) h.step()
+    h.enqueue('pending', kind, opened ? 'next-step' : 'next-turn')
+    await h.end(reason)
+    await drainRecovery(h)
+    assert.deepEqual(h.steered, [])
+    assert.deepEqual(h.sent, [])
+    assert.equal(h.agent.inbox[opened ? 'nextStep' : 'nextTurn'][0].id, 'pending')
+  })
+}
+
+test('E-Q3h 观察期间同一会话上的 agent 被替换，原回合不唤醒新对象', async () => {
+  const h = parkedQueue()
+  h.step()
+  h.enqueue('report', 'subagent-settled')
+  const observing = h.end()
+  h.replace()
+  await observing
+  await drainRecovery(h)
+  assert.deepEqual(h.steered, [])
+  assert.deepEqual(h.batches, [])
+})
+
+test('E-Q3j 同轮先有成功步骤、后续领取未能开步又退回，不反复拉起', async () => {
+  const h = parkedQueue()
+  h.step()
+  h.enqueue('report', 'subagent-settled')
+  h.emit(event(h.session.seq, 'step/end', { turn: TURN, step: 1 }))
+  const claimed = h.agent.inbox.nextStep.shift()
+  h.emit(event(h.session.seq, 'agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] }))
+  h.agent.inbox.nextTurn.push(claimed)
+  h.emit(event(h.session.seq, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [claimed] }))
+  await h.end()
+  await drainRecovery(h)
+  assert.deepEqual(h.steered, [])
+  assert.deepEqual(h.agent.inbox.nextTurn, [claimed])
+})
+
+test('E-Q3k 临时唤醒信号即使退回回合队列，也不能单独唤醒', async () => {
+  const h = parkedQueue()
+  h.step()
+  h.enqueue('old', 'keep-working:error-wake', 'next-turn')
+  await h.end()
+  await drainRecovery(h)
+  assert.deepEqual(h.steered, [])
+  assert.deepEqual(h.sent, [])
+})
+
+test('E-Q3l 唤醒遇到维护竞争，释放后仍只领取一次原输入', async () => {
+  const h = parkedQueue()
+  const run = h.agent.runMaintenance
+  h.agent.runMaintenance = () => { h.agent.runMaintenance = run; throw Error('维护占用') }
+  h.step()
+  h.enqueue('A', 'user', 'next-turn')
+  await h.end()
+  await drainRecovery(h)
+  assert.deepEqual(h.batches, [['A']])
+  assert.deepEqual(h.sent, [])
+})
+
 test('E-Q3b 报错回合 next-step 里仍有子 agent 回灌:不插队', async () => {
   // 子任务回灌由宿主领取，即使异常停队也不能靠追加消息唤醒。
   for (const sourceKind of ['subagent-settled', 'agent-message']) {

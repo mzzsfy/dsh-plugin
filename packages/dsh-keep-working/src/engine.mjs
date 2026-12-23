@@ -19,7 +19,7 @@ import {
   messagesIn,
   producedEvidence,
 } from './goal-gate.mjs'
-import { hasPendingInput, inboxEmpty, submitRecovery, RESUME_SOURCE } from './inbox.mjs'
+import { ERROR_WAKE, errorBacklog, hasPendingInput, inboxEmpty, submitRecovery, wakeBacklog, RESUME_SOURCE } from './inbox.mjs'
 import { createNotice } from './reminder.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 import { coldResumeReason, goalViewOf, resumeText, tailVerdict } from './scan.mjs'
@@ -425,6 +425,11 @@ export function createEngine({
       finishRecovery(state)
     }
     const failed = (error) => {
+      if (decision.backlog && attempt >= OBSERVE_RETRY_MS.length) {
+        log(`${session.id}: 唤醒排队输入失败 ${String(error)}`)
+        finish()
+        return
+      }
       if (current()) retryRecovery(session.id, state, attempt, error, (next) => fire(session, state, decision, next))
     }
 
@@ -455,6 +460,27 @@ export function createEngine({
       } catch {
         return true
       }
+    }
+
+    async function wakeQueued(agent) {
+      if (!agent || agent !== decision.agent || agent.session !== session) return finish()
+      let cursor = state.cursor
+      if (session.seq - 1 !== cursor) {
+        // 工作区等事件也会推进游标；只让新回合、输入或队列改动废弃原决定。
+        const view = await observeSession(session.id)
+        if (!current()) return
+        if (!view || view.events.at(-1)?.seq !== session.seq - 1) throw new Error('唤醒前观察尚未追上')
+        if (isDerivedSessionHeader(view.header) || boundaryOf(view.events)?.seq !== decision.end.seq ||
+            !errorBacklog(view.events, decision.end)) return finish()
+        cursor = session.seq - 1
+      }
+      const valid = () => current() && !goalGateBlock(state.goalGate, config) &&
+        ctx.agents.get(session.id) === agent && agent.session === session &&
+        session.seq - 1 === cursor && !isSubagent(session) && !isSessionArchived(session.id)
+      if (await wakeBacklog(agent, decision.backlog, createUserMessage, valid, ERROR_WAKE)) {
+        log(`${session.id}: 已唤醒报错前排队输入`)
+      }
+      finish()
     }
 
     function deliver(agent, latest, cursor) {
@@ -497,6 +523,7 @@ export function createEngine({
       }
       const agent = ctx.agents.get(session.id)
       if (state.dying !== undefined && agent === state.dying) throw new Error('会话 agent 正在释放')
+      if (decision.backlog) return wakeQueued(agent).catch(failed)
       if (agent?.status === 'running') throw new Error('仍在执行')
       const nextSeq = agent?.session?.seq ?? session.seq
       const stale = Number.isSafeInteger(nextSeq) && nextSeq - 1 !== state.cursor
@@ -674,11 +701,13 @@ export function createEngine({
   }
 
   /** 回合结束后的裁决:显式回合事件与冷扫接管共用,`event` 缺省表示冷扫。 */
-  async function observeTurnEnd(session, state, event, version, attempt = 0) {
+  async function observeTurnEnd(session, state, event, version, attempt = 0, errorAgent) {
     const current = () => !disposed && !config.paused && state.version === version
     if (!current()) return
     state.busy += 1
     try {
+      // 仅原失败回合的 agent 能接回队列，观察重试不能换绑。
+      if (attempt === 0 && event?.data?.reason?.kind === 'error') errorAgent = ctx.agents.get(session.id)
       if (event !== undefined) saveRecovery(state)
       const view = await observeSession(session.id)
       if (!current()) return
@@ -690,9 +719,20 @@ export function createEngine({
       const { events } = view
       const recovery = state.recovery
       if (settleObserved(state, events)) {
-        // 让行不消耗补发额度，但本轮已有的产出仍应解除之前的停手状态。
-        if (event && boundaryOf(events)?.seq === event.seq && hasOutput(turnSnapshot(events, event.data?.turn))) {
-          resetRecoveryCounters(state)
+        if (!event || boundaryOf(events)?.seq !== event.seq) return
+        const produced = hasOutput(turnSnapshot(events, event.data?.turn))
+        if (produced) resetRecoveryCounters(state)
+        // 报错跳过宿主正常领取循环。只有实时失败边界可唤醒，不把旧回执转成新唤醒。
+        const backlog = errorBacklog(events, event)
+        if (!backlog) return
+        if (errorAgent?.session !== session || typeof errorAgent.runMaintenance !== 'function' ||
+            ctx.agents.get(session.id) !== errorAgent || isSessionArchived(session.id)) return
+        if (!produced && state.zeroCountedTurn !== event.data.turn) {
+          state.zeroCountedTurn = event.data.turn
+          markGoalFailure(state.goalGate)
+        }
+        if (!goalGateBlock(state.goalGate, config)) {
+          schedule(session, state, { reason: 'backlog', backlog, agent: errorAgent, end: event }, events)
         }
         return
       }
@@ -704,7 +744,7 @@ export function createEngine({
         event === undefined ? recovery?.dueAt : undefined)
     } catch (error) {
       if (!current()) return
-      retryRecovery(session.id, state, attempt, error, (next) => observeTurnEnd(session, state, event, version, next))
+      retryRecovery(session.id, state, attempt, error, (next) => observeTurnEnd(session, state, event, version, next, errorAgent))
     } finally {
       state.busy -= 1
     }

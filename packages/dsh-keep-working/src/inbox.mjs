@@ -35,6 +35,8 @@ export function inboxEmpty(agent) {
 }
 
 const BOOT_WAKE = 'keep-working:boot-wake'
+export const ERROR_WAKE = 'keep-working:error-wake'
+const PASSIVE_SOURCES = new Set([BOOT_WAKE, ERROR_WAKE, 'keep-working:wake', 'runtime-context'])
 const STEP_WORK = new Set(['user', 'user-question-reply', 'agent-message', 'subagent-settled', RESUME_SOURCE])
 
 /** 只有上个进程留下的可执行输入才需要点火；被动上下文等宿主随下一步领取。 */
@@ -83,8 +85,33 @@ export function bootBacklog(events, since) {
     const queued = new Set([...turns, ...steps].map(item => item.id))
     turns.unshift(...claimed.filter(item => !queued.has(item.id)))
   }
-  const actionable = ({ id, time, source }) => id && time >= since &&
-    source?.kind !== BOOT_WAKE && source?.kind !== 'keep-working:wake' && source?.kind !== 'runtime-context'
+  return actionableBacklog(turns, steps, since)
+}
+
+/** 只接回已开步后因报错停住的队列，不循环唤醒未开步就被退回的输入。 */
+export function errorBacklog(events, end) {
+  if (end?.type !== 'turn/end' || end.data?.reason?.kind !== 'error' || !Number.isSafeInteger(end.seq)) return
+  const turns = []
+  const steps = []
+  let started = false
+  for (const { type, seq, data } of events) {
+    if (seq > end.seq) {
+      if (type === 'agent/inbox/spliced' || type === 'user/message' || type === 'turn/start' || type === 'turn/end') return
+      continue
+    }
+    if (type === 'step/start' && data.turn === end.data.turn) started = true
+    if (type !== 'agent/inbox/spliced') continue
+    const { target, start, removedCount = 0, inserted = [], outcome } = data
+    if (target !== 'next-turn' && target !== 'next-step') return
+    if (removedCount && outcome !== 'canceled') started = false
+    const queue = target === 'next-turn' ? turns : steps
+    queue.splice(start, removedCount, ...inserted)
+  }
+  if (started) return actionableBacklog(turns, steps)
+}
+
+function actionableBacklog(turns, steps, since) {
+  const actionable = ({ id, time, source }) => id && (since === undefined || time >= since) && !PASSIVE_SOURCES.has(source?.kind)
   const isStepWork = ({ source }) => STEP_WORK.has(source?.kind) ||
     (source?.kind === REMINDER_SOURCE && source.form === 'notice' && Number.isSafeInteger(source.stopTurn))
   if (!turns.some(actionable) && !steps.some(item => actionable(item) && isStepWork(item))) return
@@ -92,7 +119,7 @@ export function bootBacklog(events, since) {
 }
 
 /** 维护期间宿主暂存唤醒请求。只撤回自己的空信号，退出维护后由宿主领取原输入。 */
-export async function wakeBacklog(agent, backlog, createUserMessage, current) {
+export async function wakeBacklog(agent, backlog, createUserMessage, current, kind = BOOT_WAKE) {
   const inbox = agent.inbox
   if (typeof agent.runMaintenance !== 'function' || typeof inbox?.remove !== 'function' ||
       typeof agent.steer !== 'function') return false
@@ -101,7 +128,7 @@ export async function wakeBacklog(agent, backlog, createUserMessage, current) {
       ids.every((id, i) => id && inbox[key][i].id === id))
   if (!unchanged()) return false
   return agent.runMaintenance(async signal => {
-    const wake = createUserMessage({ content: [], source: { kind: BOOT_WAKE, form: 'notice', summary: '接回重启前的排队输入' } })
+    const wake = createUserMessage({ content: [], source: { kind, form: 'notice', summary: '接回排队输入' } })
     if (signal.aborted || !unchanged() || !wake.id || backlog.nextTurn.includes(wake.id) || backlog.nextStep.includes(wake.id)) return false
     try {
       agent.steer(wake)
