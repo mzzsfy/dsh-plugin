@@ -200,8 +200,9 @@ export function logPathIn(dataDir, workspace, configId, { container = false, hos
  *   settingsOf       可选的全局设置来源;缺省读 dataDir 下的设置文件
  *   logger           日志
  *   timings          每种目标类型的停止时长
+ *   stopBlockBoundMs Agent stop 阻塞上界,省略时使用 STOP_BLOCK_BOUND_MS
  */
-export function createService({ dataDir, spawnProcess, resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
+export function createService({ dataDir, spawnProcess, resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, stopBlockBoundMs = STOP_BLOCK_BOUND_MS, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
   const events = new EventEmitter()
   const queue = createQueue()
   const admittedDestinations = new Map()
@@ -2379,7 +2380,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     async stop({ runId, force = false }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       // 调用级墙钟从入口起算:任何目标的单次停止都不越过 60 秒或更短的单调阶梯
-      const deadline = nowWall() + STOP_BLOCK_BOUND_MS
+      const deadline = nowWall() + stopBlockBoundMs
       const remainingWall = () => {
         const ms = deadline - nowWall()
         if (ms <= 0 || nowWall() >= deadline) throw new WallExpiredError()

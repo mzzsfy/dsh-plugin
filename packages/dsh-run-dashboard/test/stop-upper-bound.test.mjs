@@ -1,4 +1,4 @@
-// §12 L819:stop 的 60 秒阻塞上界三格。
+// §12 L819:stop 的生产阻塞上界三格;测试注入短上界避免每次回归实等。
 //
 // 这个上界是墙钟 60 秒,不能真的等它用真实进程(Windows 上 taskkill 会作用到真实 pid,
 // 且会莫名多等一分钟)。夹具因此用一条「不可终止的假进程」:
@@ -24,6 +24,7 @@ import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 // 一条可运行的配置:不真的拉起任何东西(所有 spawn 都走下面那个假进程)
 const CONFIG_ID = 'c-bound'
 const WORKSPACE_DIR = 'ws-bound'
+const TEST_STOP_BLOCK_BOUND_MS = 100
 
 const safeRm = async (dir) => {
   for (let i = 0; i < 20; i += 1) {
@@ -123,9 +124,10 @@ async function makeService() {
     loadWorkspace: (ws) => workspaceStore.read(ws),
     settingsStore,
     workspaceStore,
-    // 停止阶梯给最宽时长:强制停止的 5 秒若先到期,记录会先落 live,
+    // 停止阶梯给最宽时长:强制停止若先到期,记录会先落 live,
     // waitStopSettled 就走不到「60 秒到期」那一支,用例就测错了路径
     timings: () => ({ gracefulMs: 60 * 1000, forceMs: 60 * 1000 }),
+    stopBlockBoundMs: TEST_STOP_BLOCK_BOUND_MS,
   })
   await service.init()
   return { dir, dataDir, workspace, service, stuck }
@@ -157,20 +159,20 @@ const waitStopping = async (service, runId) => {
   assert.ok(stopping, 'stop 发起后记录必须先进入 stopping')
 }
 
-// ---- 第 1 格:60 秒到期,记录仍是活动态且进程探测不到退出 ----
+// ---- 第 1 格:到达阻塞上界,记录仍是活动态且进程探测不到退出 ----
 
-test('60 秒到期,进程探测不到退出:记录落 stop-unconfirmed-live,stop 返回 stopUnconfirmedLive', async () => {
+test('到达注入的阻塞上界,进程探测不到退出:记录落 stop-unconfirmed-live', async () => {
   const fx = await makeService()
   try {
     const runId = await startStuck(fx.service, fx.workspace)
-    // 上界常量必须是 60 秒(60 * 1000),不是随手写的数字
+    // 生产默认上界仍由公开常量锁定
     assert.equal(STOP_BLOCK_BOUND_MS, 60 * 1000, 'STOP_BLOCK_BOUND_MS 必须是 60 * 1000')
 
     const t0 = Date.now()
     const verdict = await fx.service.stop({ runId })
     const elapsed = Date.now() - t0
-    // 返回时刻 ≥ 启动时刻 + 上界:阻塞确实等满了 60 秒
-    assert.ok(elapsed >= STOP_BLOCK_BOUND_MS, `stop 阻塞时长必须 ≥ 上界,实际 ${elapsed}ms`)
+    // 返回时刻 ≥ 启动时刻 + 注入上界:阻塞确实等满了测试上界
+    assert.ok(elapsed >= TEST_STOP_BLOCK_BOUND_MS, `stop 阻塞时长必须 ≥ 上界,实际 ${elapsed}ms`)
     assertVerdict(verdict, { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null, state: 'stop-unconfirmed-live' })
     // 记录此刻真的落成 live(落 live 与返回是同一时刻)
     assert.equal(fx.service.recordOf(runId)?.state, 'stop-unconfirmed-live')

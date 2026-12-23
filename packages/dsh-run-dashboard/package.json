@@ -33,6 +33,7 @@
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.3",
     "esbuild": "0.28.2",
     "jsdom": "26.1.0",
     "react": "19.3.1",
