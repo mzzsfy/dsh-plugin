@@ -2,6 +2,7 @@
 // 每个处理器首行必须回问宿主闸门(由 withRouteGate 统一保证,见 index.js)。
 
 import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
+import { SCAN_PROGRESS_INTERVAL_MS } from './lib/project-scan.mjs'
 
 export const API_PREFIX = '/api/dsh-run-dashboard'
 
@@ -71,6 +72,12 @@ const header = (req, name) => {
   const raw = req?.headers?.[name]
   const value = Array.isArray(raw) ? raw[0] : raw
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+const acceptsNdjson = (req) => {
+  const accept = header(req, 'accept') ?? header(req, 'Accept')
+  if (accept === null) return false
+  return accept.split(',').some((part) => part.split(';', 1)[0].trim().toLowerCase() === 'application/x-ndjson')
 }
 
 const SESSION_HEADER = 'x-dsh-session-id'
@@ -681,6 +688,69 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const service = await getService()
+        if (acceptsNdjson(req) === true) {
+          res.writeHead(200, {
+            'content-type': 'application/x-ndjson; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-accel-buffering': 'no',
+          })
+          res.flushHeaders?.()
+          const canWrite = () => res.writableEnded !== true && res.destroyed !== true
+          const writeFrame = (frame) => {
+            if (canWrite() === false) return
+            res.write(`${JSON.stringify(frame)}\n`)
+          }
+          const finishWith = (frame) => {
+            if (canWrite() === false) return
+            res.write(`${JSON.stringify(frame)}\n`)
+            if (canWrite() === true) res.end()
+          }
+          let lastProgress = { dir: '', scannedDirs: 0, discovered: 0, elapsedMs: 0 }
+          let lastProgressAt = Date.now()
+          let lastWriteAt = lastProgressAt
+          writeFrame({ kind: 'progress', progress: lastProgress })
+          let heartbeat = null
+          try {
+            heartbeat = setInterval(() => {
+              const now = Date.now()
+              if (now - lastWriteAt < SCAN_PROGRESS_INTERVAL_MS) return
+              writeFrame({
+                kind: 'progress',
+                progress: {
+                  dir: lastProgress.dir,
+                  scannedDirs: lastProgress.scannedDirs,
+                  discovered: lastProgress.discovered,
+                  elapsedMs: lastProgress.elapsedMs + (now - lastProgressAt),
+                },
+              })
+              lastWriteAt = now
+            }, SCAN_PROGRESS_INTERVAL_MS)
+            heartbeat.unref?.()
+            const result = await service.scanConfigProjects({
+              workspace: resolved.workspace,
+              options: {
+                onProgress: (progress) => {
+                  const now = Date.now()
+                  lastProgress = {
+                    dir: progress.dir,
+                    scannedDirs: progress.scannedDirs,
+                    discovered: progress.discovered,
+                    elapsedMs: progress.elapsedMs,
+                  }
+                  lastProgressAt = now
+                  lastWriteAt = now
+                  writeFrame({ kind: 'progress', progress })
+                },
+              },
+            })
+            finishWith({ kind: 'result', result })
+          } catch {
+            finishWith({ kind: 'result', result: { ok: false, code: 'internal', reason: 'scan-failed' } })
+          } finally {
+            if (heartbeat !== null) clearInterval(heartbeat)
+          }
+          return
+        }
         sendJson(res, 200, await service.scanConfigProjects({ workspace: resolved.workspace }))
       },
     },

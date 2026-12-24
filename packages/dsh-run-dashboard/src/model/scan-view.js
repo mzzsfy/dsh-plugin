@@ -40,6 +40,7 @@ const SCAN_FAILURE_TEXTS = Object.freeze({
   'store/corrupted': '运行记录文件损坏，请修复后重新加载',
   'config/corrupted': '配置文件损坏，请修复后重试',
   'config/invalid': '配置数据无效，请重试',
+  internal: '识别过程出错，请重试',
   network: '网络请求失败，请检查连接后重试',
 })
 
@@ -213,6 +214,26 @@ export function scanLocationLabel(workspace, cwd) {
   if (rel === null) return raw
   const normalizedRel = rel.replaceAll('\\', '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '')
   return normalizedRel === '' || normalizedRel === '.' ? '项目根目录' : `子目录 ${normalizedRel}`
+}
+
+function progressCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+}
+
+function progressDirLabel(dir) {
+  if (typeof dir !== 'string') return '项目根目录'
+  const normalized = dir.trim().replaceAll('\\', '/').replace(/^\.\/+/, '').replace(/\/+$/, '')
+  if (normalized === '' || normalized === '.') return '项目根目录'
+  if (/^([A-Za-z]:[\\/]|[\\/])/.test(normalized)) return '项目根目录'
+  return `子目录 ${normalized}`
+}
+
+export function scanProgressText(progress) {
+  const location = progressDirLabel(progress?.dir)
+  const scannedDirs = progressCount(progress?.scannedDirs)
+  const discovered = progressCount(progress?.discovered)
+  const elapsedSeconds = Math.floor(progressCount(progress?.elapsedMs) / 1000)
+  return `正在查看：${location} · 已查看 ${scannedDirs} 个目录 · 已发现 ${discovered} 个运行方式 · 已用时 ${elapsedSeconds} 秒`
 }
 
 function failureValues(result, reasonFirst = false) {

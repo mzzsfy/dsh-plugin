@@ -110,6 +110,31 @@ async function openEmptyScan(plugin) {
     && plugin.pageSession.editorScan?.loading !== true, '扫描面板没有打开')
 }
 
+async function openScanWhileLoading(plugin) {
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await waitFor(plugin, () => plugin.document.querySelector('[data-role="empty-scan"]') !== null, '空态没有扫描入口')
+  await plugin.click(plugin.document.querySelector('[data-role="empty-scan"]'))
+  await waitFor(plugin, () => plugin.document.querySelector('[data-role="editor-scan"]') !== null
+    && plugin.pageSession.editorScan?.loading === true
+    && plugin.calls.some(call => call.path === '/configs/scan'), '流式识别面板没有进入加载态')
+}
+
+function ndjsonStream() {
+  const encoder = new TextEncoder()
+  let controller = null
+  const stream = new ReadableStream({
+    start(value) { controller = value },
+  })
+  return {
+    response: new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+    }),
+    send(text) { controller.enqueue(encoder.encode(text)) },
+    close() { controller.close() },
+  }
+}
+
 const controlOf = (plugin, key) => plugin.document.querySelector(`[data-scan-checkbox="${key}"]`)
 const scanCalls = (plugin) => plugin.calls.filter(call => call.path === '/configs/scan')
 const importCalls = (plugin) => plugin.calls.filter(call => call.path === '/configs/import')
@@ -701,4 +726,160 @@ test('真实接线:导入 busy 时 Esc 不关扫描,放行后完成导入', asyn
     && doc.querySelector('.rd-editor [data-field="command"]') !== null, '新建后旧导入成功状态未清除')
   assert.equal(doc.querySelector('[data-banner="import-success"]'), null, '新建后不再显示旧成功横幅')
   assert.equal(doc.activeElement, doc.querySelector('.rd-editor [data-field="command"]'), '焦点交给新建配置的第一个字段')
+})
+
+test('真实接线:流式识别实时更新进度,结果帧清空进度并显示结果', async (t) => {
+  const fake = board()
+  const stream = ndjsonStream()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: args => args.path === '/configs/scan' ? stream.response : fake.routes(args),
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+  const progressRow = () => doc.querySelector('[data-role="scan-progress"]')
+
+  await plugin.refresh()
+  await openScanWhileLoading(plugin)
+
+  assert.equal(scanCalls(plugin).length, 1)
+  const scanCall = scanCalls(plugin)[0]
+  assert.equal(scanCall.headers.accept, 'application/x-ndjson')
+  assert.equal(scanCall.headers['content-type'], 'application/json')
+  assert.equal(scanCall.headers['x-dsh-session-id'], SESSION_A)
+  assert.equal(scanCall.headers['x-dsh-workspace-id'], WS_A.workspaceId)
+  assert.ok(
+    typeof scanCall.headers['x-dsh-panel-id'] === 'string' && scanCall.headers['x-dsh-panel-id'].trim() !== '',
+    '流式扫描沿用面板身份头',
+  )
+  assert.equal(doc.querySelector('[data-role="scan-status"]').textContent, '正在识别项目里可运行的内容…')
+  assert.equal(progressRow(), null, '还没有进度帧时不渲染进度行')
+
+  const first = JSON.stringify({
+    kind: 'progress',
+    progress: { dir: 'apps/web', scannedDirs: 12, discovered: 3, elapsedMs: 1400 },
+  })
+  const cut = first.indexOf(',"scannedDirs"')
+  assert.ok(cut > 0)
+  stream.send(first.slice(0, cut))
+  await plugin.refresh()
+  assert.equal(progressRow(), null, '跨 chunk 未成行时不能先渲染半帧')
+  stream.send(first.slice(cut) + '\n')
+  await waitFor(plugin, () => progressRow()?.textContent
+    === '正在查看：子目录 apps/web · 已查看 12 个目录 · 已发现 3 个运行方式 · 已用时 1 秒', '进度帧未实时更新到界面')
+  assert.equal(plugin.pageSession.editorScan.loading, true, '进度更新期间仍处于加载态')
+  assert.equal(plugin.pageSession.editorScan.result, null)
+
+  stream.send(JSON.stringify({
+    kind: 'progress',
+    progress: { dir: '', scannedDirs: 13, discovered: 4, elapsedMs: 2100 },
+  }) + '\n')
+  await waitFor(plugin, () => progressRow()?.textContent
+    === '正在查看：项目根目录 · 已查看 13 个目录 · 已发现 4 个运行方式 · 已用时 2 秒', '后续进度帧未更新')
+
+  stream.send(JSON.stringify({
+    kind: 'result',
+    result: { ok: true, workspace: '/work/a', suggestions: SUGGESTIONS, truncated: false, summary: {}, limits: {} },
+  }) + '\n')
+  stream.close()
+  await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false
+    && plugin.pageSession.editorScan?.result?.ok === true, '结果帧未落地')
+
+  assert.equal(plugin.pageSession.editorScan.progress, null, '最终结果清空进度')
+  assert.equal(progressRow(), null, '结果落地后移除进度行')
+  assert.equal(plugin.pageSession.editorScan.error, null)
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent,
+    /找到 3 个可添加的运行方式 · 已选 2 个 · 1 个已在看板中/)
+  assert.equal(controlOf(plugin, 'node:app').checked, true)
+  assert.equal(controlOf(plugin, 'py:svc').checked, true)
+  assert.equal(controlOf(plugin, 'go:tool').checked, false)
+})
+
+test('真实接线:流式识别未收到结果帧时按网络失败结束并清空进度', async (t) => {
+  const fake = board()
+  const stream = ndjsonStream()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: args => args.path === '/configs/scan' ? stream.response : fake.routes(args),
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openScanWhileLoading(plugin)
+  stream.send(JSON.stringify({
+    kind: 'progress',
+    progress: { dir: 'apps/web', scannedDirs: 2, discovered: 1, elapsedMs: 200 },
+  }) + '\n')
+  await waitFor(plugin, () => doc.querySelector('[data-role="scan-progress"]') !== null, '进度帧未出现')
+  stream.close()
+  await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false
+    && typeof plugin.pageSession.editorScan?.error === 'string', '无结果帧的流没有失败结束')
+
+  assert.equal(plugin.pageSession.editorScan.progress, null)
+  assert.equal(plugin.pageSession.editorScan.result, null)
+  assert.equal(doc.querySelector('[data-role="scan-progress"]'), null)
+  assert.match(doc.querySelector('[data-role="scan-error"]').textContent, /识别失败：网络请求失败/)
+  assert.ok(doc.querySelector('.rd-editor') !== null, '识别失败保留当前编辑器')
+})
+
+test('真实接线:流式进度更新后关闭面板,迟到结果不写回', async (t) => {
+  const fake = board()
+  const stream = ndjsonStream()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: args => args.path === '/configs/scan' ? stream.response : fake.routes(args),
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openScanWhileLoading(plugin)
+  stream.send(JSON.stringify({
+    kind: 'progress',
+    progress: { dir: 'apps/web', scannedDirs: 5, discovered: 1, elapsedMs: 600 },
+  }) + '\n')
+  await waitFor(plugin, () => doc.querySelector('[data-role="scan-progress"]') !== null, '进度帧未出现')
+
+  await plugin.click(doc.querySelector('[data-role="scan-close"]'))
+  assert.equal(plugin.pageSession.editorScan, null)
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+  stream.send(JSON.stringify({
+    kind: 'result',
+    result: { ok: true, workspace: '/work/a', suggestions: SUGGESTIONS, truncated: false, summary: {}, limits: {} },
+  }) + '\n')
+  stream.close()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await plugin.refresh()
+
+  assert.equal(plugin.pageSession.editorScan, null, '关闭后的迟到结果不得写回扫描状态')
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+  assert.ok(doc.querySelector('.rd-editor') !== null)
+})
+
+test('真实接线:非 ndjson 的 Response 仍按 JSON 读取', async (t) => {
+  const fake = board()
+  const result = { ok: true, workspace: '/work/a', suggestions: SUGGESTIONS, truncated: false, summary: {}, limits: {} }
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: args => args.path === '/configs/scan'
+      ? new Response(JSON.stringify(result), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      })
+      : fake.routes(args),
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  assert.equal(plugin.pageSession.editorScan.loading, false)
+  assert.equal(plugin.pageSession.editorScan.result.ok, true)
+  assert.equal(doc.querySelector('[data-role="scan-progress"]'), null)
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /找到 3 个可添加的运行方式/)
 })

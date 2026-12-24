@@ -14,6 +14,7 @@ import {
   scanGroups,
   scanImportFailureText,
   scanLocationLabel,
+  scanProgressText,
   scanRetryFailureText,
   scanSelectableKeys,
   scanStatusText,
@@ -201,6 +202,25 @@ test('命令预览:使用 argument-line 的引号口径,命令本身带空格也
   assert.equal(scanCommandPreview(null), '')
 })
 
+test('识别进度文案:根目录、子目录、秒数取整与非法字段回退', () => {
+  assert.equal(
+    scanProgressText({ dir: '', scannedDirs: 0, discovered: 0, elapsedMs: 0 }),
+    '正在查看：项目根目录 · 已查看 0 个目录 · 已发现 0 个运行方式 · 已用时 0 秒',
+  )
+  assert.equal(
+    scanProgressText({ dir: 'apps/web', scannedDirs: 12, discovered: 3, elapsedMs: 1999 }),
+    '正在查看：子目录 apps/web · 已查看 12 个目录 · 已发现 3 个运行方式 · 已用时 1 秒',
+  )
+  assert.equal(
+    scanProgressText({ dir: 'apps/web', scannedDirs: 2.9, discovered: 7.8, elapsedMs: 1500 }),
+    '正在查看：子目录 apps/web · 已查看 2 个目录 · 已发现 7 个运行方式 · 已用时 1 秒',
+  )
+  const empty = '正在查看：项目根目录 · 已查看 0 个目录 · 已发现 0 个运行方式 · 已用时 0 秒'
+  assert.equal(scanProgressText(null), empty)
+  assert.equal(scanProgressText({ dir: '/outside/project', scannedDirs: -3, discovered: '9', elapsedMs: '1500' }), empty)
+  assert.equal(scanProgressText({ dir: 42, scannedDirs: Number.NaN, discovered: Number.POSITIVE_INFINITY, elapsedMs: -1 }), empty)
+})
+
 test('状态文案:筛选显示当前数量与隐藏已选,全部已存在和无可添加有专属文案', () => {
   const result = { suggestions: [{ key: 'a' }], truncated: true }
   const plain = '找到 1 个可添加的运行方式 · 已选 1 个 · 结果被截断，已省略部分工程'
@@ -301,6 +321,7 @@ test('扫描失败文案:常见代号映射中文,未知原因保留详情', () 
     ['store/corrupted', '运行记录文件损坏'],
     ['config/corrupted', '配置文件损坏'],
     ['config/invalid', '配置数据无效'],
+    ['internal', '识别过程出错'],
     ['network', '网络请求失败'],
   ]) {
     const text = scanFailureText({ ok: false, code, reason: 'unknown-detail' })
@@ -311,6 +332,7 @@ test('扫描失败文案:常见代号映射中文,未知原因保留详情', () 
   assert.match(scanFailureText({ code: 'config/corrupted', reason: 'tasks-file-missing' }), /任务文件缺失/)
   assert.match(scanFailureText({ code: 'workspace/unavailable', reason: 'no-workspace' }), /工作区不可用/)
   assert.match(scanFailureText({ code: 'config/conflict' }), /配置已被其他修改/)
+  assert.equal(scanFailureText({ code: 'internal' }), '识别失败：识别过程出错，请重试')
   assert.equal(scanFailureText({ code: 'weird/code', reason: '磁盘不可读' }), '识别失败：磁盘不可读 / weird/code')
   assert.equal(scanFailureText({ code: 'only-code' }), '识别失败：only-code')
   assert.equal(scanFailureText(null), '识别失败，请重试')
@@ -544,8 +566,35 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
     assert.equal(view.container.querySelector('[data-role="scan-filter"]').disabled, true)
     assert.equal(view.container.querySelector('[data-role="scan-close"]').disabled, false)
     assert.equal(view.container.querySelector('[data-role="scan-empty"]'), null)
+    assert.equal(view.container.querySelector('[data-role="scan-progress"]'), null, 'loading 无 progress 时不渲染进度行')
 
-    await view.render(buildState(), { scan: idleScan({ result: { suggestions: [] }, selected: new Set() }) })
+    await view.render(buildState(), {
+      scan: idleScan({
+        loading: true,
+        result: null,
+        selected: new Set(),
+        progress: { dir: 'apps/web', scannedDirs: 12, discovered: 3, elapsedMs: 1500 },
+      }),
+    })
+    const progress = view.container.querySelector('[data-role="scan-progress"]')
+    assert.ok(progress !== null, 'loading 且有 progress 时渲染进度行')
+    assert.equal(
+      progress.textContent,
+      '正在查看：子目录 apps/web · 已查看 12 个目录 · 已发现 3 个运行方式 · 已用时 1 秒',
+    )
+    assert.equal(progress.getAttribute('role'), null, '进度行不设 live 角色')
+    assert.equal(progress.getAttribute('aria-live'), null)
+    assert.equal(progress.previousElementSibling, view.container.querySelector('[data-role="scan-status"]'),
+      '进度行紧跟在状态行下方')
+
+    await view.render(buildState(), {
+      scan: idleScan({
+        result: { suggestions: [] },
+        selected: new Set(),
+        progress: { dir: 'apps/web', scannedDirs: 12, discovered: 3, elapsedMs: 1500 },
+      }),
+    })
+    assert.equal(view.container.querySelector('[data-role="scan-progress"]'), null, 'loading 结束后移除进度行')
     const empty = view.container.querySelector('[data-role="scan-empty"]')
     assert.match(empty.textContent, /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/)
     const manual = empty.querySelector('[data-role="scan-manual"]')

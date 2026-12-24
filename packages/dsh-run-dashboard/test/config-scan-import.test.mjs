@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { createConfigEditor, generateConfigId, SCAN_IMPORT_MAX_KEYS } from '../src/lib/config-editor.mjs'
 import { digestOfConfig, semanticKeyOf, semanticKeyOfConfig, semanticKeyOfTask } from '../src/lib/config-task.mjs'
 import { emptyLedger, writeSupplement } from '../src/lib/ledger.mjs'
-import { scanProject } from '../src/lib/project-scan.mjs'
+import { SCAN_PROGRESS_INTERVAL_MS, scanProject } from '../src/lib/project-scan.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { withRouteGate } from '../src/route-gate.mjs'
 import { API_PREFIX, createRouter, ROUTES } from '../src/routes.mjs'
@@ -1143,6 +1143,47 @@ const call = async (router, path, { method = 'POST', body = undefined, rawBody =
   return payload
 }
 
+const callStream = async (router, path, { headers = {}, resInit = {}, onChunk } = {}) => {
+  const chunks = []
+  let endCalls = 0
+  const res = {
+    statusCode: 0,
+    headers: null,
+    writableEnded: false,
+    destroyed: false,
+    writeHead(status, responseHeaders) {
+      this.statusCode = status
+      this.headers = responseHeaders
+      this.headersSent = true
+      return this
+    },
+    flushHeaders() {},
+    write(chunk) {
+      const text = String(chunk)
+      chunks.push(text)
+      onChunk?.(text)
+      return true
+    },
+    end(text) {
+      endCalls += 1
+      if (text !== undefined) chunks.push(String(text))
+      this.writableEnded = true
+    },
+    ...resInit,
+  }
+  const req = {
+    method: 'POST',
+    url: `${API_PREFIX}${path}`,
+    headers: { 'content-type': 'application/json', ...headers },
+    on() {},
+    async *[Symbol.asyncIterator]() {},
+  }
+  await router.handle(req, res)
+  const text = chunks.join('')
+  const frames = text === '' ? [] : text.slice(0, -1).split('\n').map((line) => JSON.parse(line))
+  return { res, text, frames, endCalls }
+}
+
 const withRouter = async (fn, { resolver, service }) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-scan-routes-'))
   const router = createRouter({
@@ -1190,9 +1231,195 @@ test('路由:POST /configs/scan 与 /configs/import 转发到服务层', async (
         ['scan', { workspace: dir }],
         ['import', { workspace: dir, keys: ['a', 'b'] }],
       ])
+      assert.equal(calls[0][1].options, undefined)
     },
     { service },
   )
+})
+
+test('路由:Accept 含 application/x-ndjson 时逐帧转发扫描进度与结果', async () => {
+  const progressEvents = [
+    { dir: 'src', scannedDirs: 1, discovered: 2, elapsedMs: 5 },
+    { dir: 'test', scannedDirs: 2, discovered: 4, elapsedMs: 9 },
+  ]
+  const scanPayload = {
+    ok: true,
+    suggestions: [],
+    summary: {},
+    truncated: false,
+    limits: { maxDepth: 8 },
+  }
+  const calls = []
+  const service = {
+    scanConfigProjects: async (args) => {
+      calls.push(args)
+      for (const progress of progressEvents) args.options.onProgress(progress)
+      return scanPayload
+    },
+  }
+  await withRouter(
+    async ({ router, dir }) => {
+      const { res, text, frames } = await callStream(router, ROUTES.configScan, {
+        headers: { accept: 'application/json, application/x-ndjson' },
+      })
+      assert.equal(res.statusCode, 200)
+      assert.equal(res.headers['content-type'], 'application/x-ndjson; charset=utf-8')
+      assert.equal(res.headers['cache-control'], 'no-store')
+      assert.equal(res.headers['x-accel-buffering'], 'no')
+      assert.equal(res.writableEnded, true)
+      const expected = [
+        { kind: 'progress', progress: { dir: '', scannedDirs: 0, discovered: 0, elapsedMs: 0 } },
+        ...progressEvents.map((progress) => ({ kind: 'progress', progress })),
+        { kind: 'result', result: scanPayload },
+      ]
+      assert.deepEqual(frames, expected)
+      assert.equal(text, expected.map((frame) => `${JSON.stringify(frame)}\n`).join(''))
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].workspace, dir)
+      assert.equal(typeof calls[0].options.onProgress, 'function')
+      assert.deepEqual(Object.keys(calls[0].options), ['onProgress'])
+    },
+    { service },
+  )
+})
+
+test('路由:Accept 不含 application/x-ndjson 时仍返回普通 JSON 响应', async () => {
+  const scanPayload = { ok: true, suggestions: [], summary: {}, truncated: false }
+  const calls = []
+  const service = {
+    scanConfigProjects: async (args) => {
+      calls.push(args)
+      return scanPayload
+    },
+  }
+  await withRouter(
+    async ({ router, dir }) => {
+      const scanned = await call(router, ROUTES.configScan, { headers: { accept: 'application/json' } })
+      assert.deepEqual(scanned, scanPayload)
+      assert.deepEqual(calls, [{ workspace: dir }])
+      assert.equal(calls[0].options, undefined)
+    },
+    { service },
+  )
+})
+
+test('路由:流式扫描抛错时写 scan-failed result 并结束', async () => {
+  const progress = { dir: 'src', scannedDirs: 1, discovered: 1, elapsedMs: 2 }
+  const service = {
+    scanConfigProjects: async (args) => {
+      args.options.onProgress(progress)
+      throw new Error('scan exploded')
+    },
+  }
+  await withRouter(
+    async ({ router }) => {
+      const { res, text, frames } = await callStream(router, ROUTES.configScan, {
+        headers: { accept: 'application/x-ndjson' },
+      })
+      assert.equal(res.statusCode, 200)
+      assert.equal(res.headers['content-type'], 'application/x-ndjson; charset=utf-8')
+      assert.equal(res.writableEnded, true)
+      assert.equal(text.endsWith('\n'), true)
+      assert.equal(text.includes('scan exploded'), false)
+      assert.deepEqual(frames, [
+        { kind: 'progress', progress: { dir: '', scannedDirs: 0, discovered: 0, elapsedMs: 0 } },
+        { kind: 'progress', progress },
+        { kind: 'result', result: { ok: false, code: 'internal', reason: 'scan-failed' } },
+      ])
+    },
+    { service },
+  )
+})
+
+test('路由:扫描器长时间无回调时按间隔补发心跳并在结束后收尾', async () => {
+  let releaseScan
+  const scanGate = new Promise((resolve) => {
+    releaseScan = resolve
+  })
+  let timeoutHandle = null
+  let resolveHeartbeat
+  const heartbeatSeen = new Promise((resolve, reject) => {
+    timeoutHandle = setTimeout(() => reject(new Error('等待心跳超时')), SCAN_PROGRESS_INTERVAL_MS * 5)
+    resolveHeartbeat = resolve
+  })
+  const notice = (frame) => {
+    if (frame.kind !== 'progress') return
+    if (frame.progress.dir !== 'src' || frame.progress.scannedDirs !== 3 || frame.progress.discovered !== 7) return
+    if (frame.progress.elapsedMs <= 250) return
+    clearTimeout(timeoutHandle)
+    resolveHeartbeat(frame)
+  }
+  const service = {
+    scanConfigProjects: async (args) => {
+      args.options.onProgress({ dir: 'src', scannedDirs: 3, discovered: 7, elapsedMs: 250 })
+      return await scanGate
+    },
+  }
+  await withRouter(
+    async ({ router }) => {
+      const streamPromise = callStream(router, ROUTES.configScan, {
+        headers: { accept: 'application/x-ndjson' },
+        onChunk: (chunk) => {
+          for (const line of chunk.split('\n')) {
+            if (line !== '') notice(JSON.parse(line))
+          }
+        },
+      })
+      let heartbeat = null
+      let completed = null
+      try {
+        heartbeat = await heartbeatSeen
+        assert.equal(heartbeat.kind, 'progress')
+        assert.equal(heartbeat.progress.dir, 'src')
+        assert.equal(heartbeat.progress.scannedDirs, 3)
+        assert.equal(heartbeat.progress.discovered, 7)
+        assert.ok(heartbeat.progress.elapsedMs > 250)
+      } finally {
+        clearTimeout(timeoutHandle)
+        releaseScan({ ok: true, suggestions: [] })
+        completed = await streamPromise
+      }
+      assert.equal(completed.res.writableEnded, true)
+      assert.equal(completed.endCalls, 1)
+      assert.equal(completed.text.endsWith('\n'), true)
+      const progressFrames = completed.frames.filter((frame) => frame.kind === 'progress')
+      assert.equal(progressFrames.length, 3)
+      assert.deepEqual(progressFrames[0], {
+        kind: 'progress',
+        progress: { dir: '', scannedDirs: 0, discovered: 0, elapsedMs: 0 },
+      })
+      assert.deepEqual(progressFrames[1], {
+        kind: 'progress',
+        progress: { dir: 'src', scannedDirs: 3, discovered: 7, elapsedMs: 250 },
+      })
+      assert.deepEqual(progressFrames[2], heartbeat)
+      assert.deepEqual(completed.frames.at(-1), { kind: 'result', result: { ok: true, suggestions: [] } })
+    },
+    { service },
+  )
+})
+
+test('路由:流式连接已结束或销毁时不再 write/end', async () => {
+  for (const flag of ['writableEnded', 'destroyed']) {
+    const service = {
+      scanConfigProjects: async (args) => {
+        args.options.onProgress({ dir: 'src', scannedDirs: 1, discovered: 1, elapsedMs: 1 })
+        return { ok: true, suggestions: [] }
+      },
+    }
+    await withRouter(
+      async ({ router }) => {
+        const { res, text, endCalls } = await callStream(router, ROUTES.configScan, {
+          headers: { accept: 'application/x-ndjson' },
+          resInit: { [flag]: true },
+        })
+        assert.equal(text, '', flag)
+        assert.equal(endCalls, 0, flag)
+        assert.equal(res.writableEnded, flag === 'writableEnded', flag)
+      },
+      { service },
+    )
+  }
 })
 
 test('路由:/configs/import 先校验 keys 再解析工作区', async () => {

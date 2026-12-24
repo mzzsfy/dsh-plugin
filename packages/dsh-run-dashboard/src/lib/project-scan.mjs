@@ -16,6 +16,7 @@ export const SCAN_MAX_DEPTH = 8
 export const SCAN_MAX_PROJECTS = 500
 export const SCAN_MAX_SUGGESTIONS = 2000
 export const SCAN_MAX_DIRS = 3000
+export const SCAN_PROGRESS_INTERVAL_MS = 1000
 export const MAX_MANIFEST_BYTES = 512 * 1024
 
 // 主入口与 endpoint 探测的独立预算
@@ -1158,7 +1159,8 @@ const cargoBinTargets = (text) => {
 
 /**
  * 只读扫描工作区,返回候选运行配置建议。
- * options 可覆盖 maxDepth、maxProjects、maxSuggestions、maxDirs、maxManifestBytes 五个预算。
+ * options 可覆盖 maxDepth、maxProjects、maxSuggestions、maxDirs、maxManifestBytes 五个预算,
+ * 也可传 onProgress 与 progressIntervalMs 接收扫描进度。
  */
 export async function scanProject(workspace, options = {}) {
   if (typeof workspace !== 'string' || workspace.trim() === '') {
@@ -1176,6 +1178,11 @@ export async function scanProject(workspace, options = {}) {
       ? options.maxManifestBytes
       : MAX_MANIFEST_BYTES,
   }
+  const progressIntervalMs = Number.isInteger(options.progressIntervalMs) && options.progressIntervalMs >= 0
+    ? options.progressIntervalMs
+    : SCAN_PROGRESS_INTERVAL_MS
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null
+  const startedAt = Date.now()
   try {
     const info = await stat(absRoot)
     if (!info.isDirectory()) {
@@ -1203,6 +1210,27 @@ export async function scanProject(workspace, options = {}) {
       unreadableManifests: 0,
       oversizedManifests: 0,
     },
+  }
+  let lastProgressAt = null
+  const reportProgress = (dir, scannedDirs) => {
+    if (onProgress === null) return
+    const now = Date.now()
+    if (lastProgressAt !== null && now - lastProgressAt < progressIntervalMs) return
+    lastProgressAt = now
+    const progress = {
+      dir,
+      scannedDirs,
+      discovered: state.suggestions.length,
+      elapsedMs: Math.max(0, now - startedAt),
+    }
+    try {
+      const pending = onProgress(progress)
+      if (pending !== null && typeof pending === 'object' && typeof pending.then === 'function') {
+        pending.then(undefined, () => {})
+      }
+    } catch {
+      // 进度回调失败不影响扫描
+    }
   }
   const unreadableDirPaths = new Set()
   const manifestCache = new Map()
@@ -1400,6 +1428,7 @@ export async function scanProject(workspace, options = {}) {
     state.dirs += 1
     const item = queue[queueIndex]
     queue[queueIndex] = null
+    reportProgress(item.rel, queueIndex)
     let entries = item.entries
     if (entries === undefined) {
       try {
@@ -1410,6 +1439,7 @@ export async function scanProject(workspace, options = {}) {
       }
     }
     const { files } = entries
+    reportProgress(item.rel, queueIndex)
 
     if (fileNamed(entries, 'pyvenv.cfg') !== null) continue
     if (hasProjectRoot(entries)) {
@@ -1424,16 +1454,20 @@ export async function scanProject(workspace, options = {}) {
     const readManifest = async (name) => {
       const actual = fileNamed(entries, name)
       if (actual === null) return null
-      return (await readManifestFile(join(item.abs, actual))).text
+      const text = (await readManifestFile(join(item.abs, actual))).text
+      reportProgress(item.rel, queueIndex)
+      return text
     }
     let dotnetOutputType = item.dotnetOutputType
     const propsName = fileNamed(entries, 'Directory.Build.props')
     if (propsName !== null) {
       const propsAbs = join(item.abs, propsName)
       const propsText = (await readManifestFile(propsAbs)).text
+      reportProgress(item.rel, queueIndex)
       dotnetOutputType = propsText === null
         ? null
         : await resolveDotnetPropsOutputType(propsAbs, propsText)
+      reportProgress(item.rel, queueIndex)
     }
 
     const packageText = await readManifest('package.json')
@@ -2018,6 +2052,7 @@ export async function scanProject(workspace, options = {}) {
       }
     }
 
+    reportProgress(item.rel, queueIndex)
     if (state.halt) break
     if (entries.dirs.length > 0) {
       if (item.depth >= limits.maxDepth) {

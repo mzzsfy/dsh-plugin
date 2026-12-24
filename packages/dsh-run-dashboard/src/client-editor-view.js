@@ -25,6 +25,7 @@ import {
   scanCommandPreview,
   scanFilterGroups,
   scanLocationLabel,
+  scanProgressText,
   scanSelectableKeys,
   scanStatusText,
   scanVisibleSelectableKeys,
@@ -203,6 +204,10 @@ function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggl
         loading
           ? '正在识别项目里可运行的内容…'
           : scan.error && result === null ? '识别未完成，请查看下方原因' : scanStatusText(result, selectedCount, { filterActive, visibleCount, hiddenSelectedCount })),
+      loading && scan.progress
+        ? h('span', { key: 'progress', className: 'rd-editor__scan-progress', 'data-role': 'scan-progress' },
+          scanProgressText(scan.progress))
+        : null,
       h('div', { key: 'search', className: 'rd-editor__scan-search' }, [
         h('input', {
           key: 'filter', type: 'search', className: 'rd-input rd-editor__scan-filter',

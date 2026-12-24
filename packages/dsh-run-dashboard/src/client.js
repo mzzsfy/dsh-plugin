@@ -741,6 +741,7 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
 .rd-editor__scan-subtitle, .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-progress { color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .rd-editor__scan-search { display: flex; align-items: center; gap: 8px; }
 .rd-editor__scan-filter { flex: 1 1 auto; width: auto; height: 32px; }
 .rd-editor__scan-filter:focus-visible {
@@ -1429,15 +1430,81 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     // 代次查询格:只有拿到整数代次才拼,缺代次时宁可不拼也不拼出 undefined
     const seqQuery = (runSeq) => (Number.isInteger(runSeq) && runSeq > 0 ? `&runSeq=${runSeq}` : '')
 
-    const fetchJson = async (path, init, workspaceId = null) => {
+    const requestHeaders = (init, workspaceId = null) => {
       const headers = { 'content-type': 'application/json', ...(init?.headers ?? {}) }
       // 带上宿主当前会话:服务端靠它解析工作区。面板标识跟随每个请求
       if (currentSessionId !== null) headers[SESSION_HEADER] = currentSessionId
       if (typeof workspaceId === 'string' && workspaceId !== '') headers[WORKSPACE_HEADER] = workspaceId
       headers[PANEL_HEADER] = PANEL_ID_VALUE
-      const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers })
+      return headers
+    }
+
+    const fetchJson = async (path, init, workspaceId = null) => {
+      const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.json()
+    }
+
+    // 扫描响应可能是 NDJSON 进度流;旧服务仍回普通 JSON,按 content-type 兼容两条路径
+    const fetchScanJson = async (path, init, workspaceId = null, onProgress = null) => {
+      const headers = requestHeaders(init, workspaceId)
+      headers.accept = 'application/x-ndjson'
+      const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const contentType = typeof response.headers?.get === 'function'
+        ? response.headers.get('content-type') ?? ''
+        : ''
+      if (!contentType.toLowerCase().includes('application/x-ndjson')) return response.json()
+      if (response.body === null || typeof response.body?.getReader !== 'function') {
+        throw new Error('流式识别响应不可读取')
+      }
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finalResult
+      let hasResult = false
+      let done = false
+      const consumeLine = (line) => {
+        const text = line.trim()
+        if (text === '') return
+        const frame = JSON.parse(text)
+        if (frame?.kind === 'progress') {
+          onProgress?.(frame.progress ?? null)
+          return
+        }
+        if (frame?.kind === 'result') {
+          finalResult = frame.result
+          hasResult = true
+        }
+      }
+      try {
+        while (!hasResult) {
+          const step = await reader.read()
+          done = step.done
+          if (done) break
+          buffer += decoder.decode(step.value, { stream: true })
+          let newline = buffer.indexOf('\n')
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline)
+            buffer = buffer.slice(newline + 1)
+            consumeLine(line)
+            if (hasResult) break
+            newline = buffer.indexOf('\n')
+          }
+        }
+        if (!hasResult) {
+          buffer += decoder.decode()
+          if (buffer.trim() !== '') consumeLine(buffer)
+        }
+        if (!hasResult) throw new Error('流式识别响应缺少结果帧')
+        if (!done) await reader.cancel().catch(() => {})
+        return finalResult
+      } catch (error) {
+        await reader.cancel().catch(() => {})
+        throw error
+      } finally {
+        reader.releaseLock()
+      }
     }
 
     // 帧通道地址。
@@ -3639,12 +3706,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const generation = pageGeneration
         const previous = pageSession.editorScan
         const filter = keepPrevious === true && typeof previous?.filter === 'string' ? previous.filter : ''
-        const scan = { loading: true, result: null, selected: new Set(), busy: false, error: null, notice: null, filter }
+        const scan = { loading: true, result: null, selected: new Set(), busy: false, error: null, notice: null, filter, progress: null }
         pageSession.editorScan = scan
         renderEditorOverlayRef.current()
         let result
         try {
-          result = await fetchJson('/configs/scan', { method: 'POST' }, bound.id)
+          result = await fetchScanJson('/configs/scan', { method: 'POST' }, bound.id, (progress) => {
+            if (generation !== pageGeneration || pageSession.editorScan !== scan) return
+            const latest = pageSession.editorState
+            if (latest === null || latest.boundWorkspace?.id !== bound.id) return
+            scan.progress = progress
+            renderEditorOverlayRef.current()
+          })
         } catch (error) {
           result = { ok: false, code: 'network', reason: String(error?.message ?? error) }
         }
@@ -3660,10 +3733,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           : defaultSelectedKeys(result)
         const retryFailed = keepPrevious === true && previous?.result !== null && previous?.result !== undefined
         pageSession.editorScan = result?.ok === true
-          ? { ...scan, loading: false, result, selected: new Set(selectedKeys), error: null, notice: null }
+          ? { ...scan, loading: false, progress: null, result, selected: new Set(selectedKeys), error: null, notice: null }
           : {
             ...scan,
             loading: false,
+            progress: null,
             result: retryFailed ? previous.result : null,
             selected: new Set(retryFailed ? previous.selected ?? [] : []),
             error: retryFailed ? scanRetryFailureText(result) : scanFailureText(result),

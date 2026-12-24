@@ -11,6 +11,7 @@ import {
   SCAN_MAX_DIRS,
   SCAN_MAX_PROJECTS,
   SCAN_MAX_SUGGESTIONS,
+  SCAN_PROGRESS_INTERVAL_MS,
 } from '../src/lib/project-scan.mjs'
 
 async function workspace(t, files = {}) {
@@ -70,6 +71,91 @@ test('导出有界扫描常量', () => {
   for (const value of [SCAN_MAX_DEPTH, SCAN_MAX_PROJECTS, SCAN_MAX_SUGGESTIONS, SCAN_MAX_DIRS, MAX_MANIFEST_BYTES]) {
     assert.ok(Number.isInteger(value) && value > 0)
   }
+  assert.equal(SCAN_PROGRESS_INTERVAL_MS, 1000)
+})
+
+test('scanProject 进度回调: 初始值、目录字段、多次上报与结果一致', async (t) => {
+  const root = await workspace(t, {
+    'package.json': JSON.stringify({ scripts: { root: 'node root.js' } }),
+    'alpha/package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+    'alpha/nested/package.json': JSON.stringify({ scripts: { build: 'vite build' } }),
+    'beta/package.json': JSON.stringify({ scripts: { test: 'node test.js' } }),
+  })
+  const baseline = await scanOk(root)
+  const reports = []
+  const result = await scanOk(root, {
+    progressIntervalMs: 0,
+    onProgress: (progress) => reports.push(progress),
+  })
+  assert.deepEqual(result, baseline)
+  assert.ok(reports.length > 1)
+  const [initial] = reports
+  assert.deepEqual(Object.keys(initial).sort(), ['dir', 'discovered', 'elapsedMs', 'scannedDirs'])
+  assert.equal(initial.dir, '')
+  assert.equal(initial.scannedDirs, 0)
+  assert.equal(initial.discovered, 0)
+  assert.ok(Number.isInteger(initial.elapsedMs) && initial.elapsedMs >= 0)
+  for (const progress of reports) {
+    assert.deepEqual(Object.keys(progress).sort(), ['dir', 'discovered', 'elapsedMs', 'scannedDirs'])
+    assert.equal(progress.dir.includes('\\'), false)
+    assert.equal(progress.dir.startsWith('/'), false)
+    assert.ok(Number.isInteger(progress.scannedDirs) && progress.scannedDirs >= 0)
+    assert.ok(Number.isInteger(progress.discovered) && progress.discovered >= 0)
+    assert.ok(Number.isInteger(progress.elapsedMs) && progress.elapsedMs >= 0)
+  }
+  for (let index = 1; index < reports.length; index += 1) {
+    assert.ok(reports[index].elapsedMs >= reports[index - 1].elapsedMs)
+    assert.ok(reports[index].discovered >= reports[index - 1].discovered)
+  }
+  const firstByDir = new Map()
+  for (const progress of reports) {
+    if (!firstByDir.has(progress.dir)) firstByDir.set(progress.dir, progress)
+  }
+  assert.equal(firstByDir.get('').scannedDirs, 0)
+  assert.equal(firstByDir.get('alpha').scannedDirs, 1)
+  assert.equal(firstByDir.get('beta').scannedDirs, 2)
+  assert.equal(firstByDir.get('alpha/nested').scannedDirs, 3)
+  assert.equal(firstByDir.get('').discovered, 0)
+  assert.equal(firstByDir.get('alpha').discovered, 1)
+  assert.equal(firstByDir.get('beta').discovered, 2)
+  assert.equal(firstByDir.get('alpha/nested').discovered, 3)
+  assert.ok(reports.filter((progress) => progress.dir === '').length > 1)
+  assert.ok(reports.some((progress) => progress.dir === 'alpha/nested' && progress.discovered === 4))
+})
+
+test('scanProject 进度回调按 progressIntervalMs 节流首报', async (t) => {
+  const root = await workspace(t, {
+    'package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+    'alpha/package.json': JSON.stringify({ scripts: { build: 'vite build' } }),
+  })
+  const reports = []
+  await scanOk(root, {
+    progressIntervalMs: 60000,
+    onProgress: (progress) => reports.push(progress),
+  })
+  assert.equal(reports.length, 1)
+  assert.equal(reports[0].dir, '')
+  assert.equal(reports[0].scannedDirs, 0)
+  assert.equal(reports[0].discovered, 0)
+  assert.ok(Number.isInteger(reports[0].elapsedMs) && reports[0].elapsedMs >= 0)
+})
+
+test('scanProject 进度回调抛错被吞掉且不影响结果', async (t) => {
+  const root = await workspace(t, {
+    'package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+    'alpha/package.json': JSON.stringify({ scripts: { build: 'vite build' } }),
+  })
+  const baseline = await scanOk(root)
+  let calls = 0
+  const result = await scanOk(root, {
+    progressIntervalMs: 0,
+    onProgress: () => {
+      calls += 1
+      throw new Error('progress failure')
+    },
+  })
+  assert.ok(calls > 0)
+  assert.deepEqual(result, baseline)
 })
 
 test('Node.js 多脚本、生命周期过滤与包管理器推断', async (t) => {

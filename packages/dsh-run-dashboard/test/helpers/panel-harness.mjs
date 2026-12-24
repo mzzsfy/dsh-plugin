@@ -75,7 +75,8 @@ export function fakeFetch(handler, base = 'http://host') {
     }
     const gate = gates.get(path)
     if (gate !== undefined) await gate
-    const body = handler({ path, method: init.method ?? 'GET', headers, search: parsed.search, body: init.body })
+    const body = await handler({ path, method: init.method ?? 'GET', headers, search: parsed.search, body: init.body })
+    if (typeof Response !== 'undefined' && body instanceof Response) return body
     return { ok: true, status: 200, json: async () => body }
   }
   return { fetch, calls, gates, queues }
