@@ -16,6 +16,10 @@ import {
   selectExpandContext,
 } from '../src/prompt-expand.mjs'
 
+const AUTO_SEND_TEST_DELAY_MS = 500
+const AUTO_SEND_TEST_TICK_MS = 10
+const AUTO_SEND_TEST_WAIT_MS = AUTO_SEND_TEST_DELAY_MS + 150
+
 function userEvent(text, seq, source = 'user', content) {
   return {
     type: 'user/message',
@@ -295,10 +299,16 @@ function makeModelFace() {
   }
 }
 
-function makeControllerHarness({ fetchImpl, sessions, apiImpl } = {}) {
+function makeControllerHarness({
+  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs,
+} = {}) {
   const calls = []
   const writes = []
-  const inputActions = { setDraft: (text) => { writes.push(text) } }
+  const actions = []
+  const inputActions = {
+    setDraft: (text) => { writes.push(text); actions.push(['setDraft', text]) },
+    submit: () => { actions.push(['submit']) },
+  }
   const modelSelection = makeModelFace()
   const api = async (url) => {
     calls.push(url)
@@ -341,8 +351,32 @@ function makeControllerHarness({ fetchImpl, sessions, apiImpl } = {}) {
     sessions: sessions || defaultSessions,
     requestTimeoutMs: 1000,
     modelUrl: '/api/context/expand-model',
+    ...(autoSendDelayMs === undefined ? {} : { autoSendDelayMs }),
+    ...(autoSendTickMs === undefined ? {} : { autoSendTickMs }),
   })
-  return { controller, inputActions, writes, calls, sessions: defaultSessions, modelSelection }
+  return {
+    controller, inputActions, writes, actions, calls, sessions: defaultSessions, modelSelection,
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function expandToResult({
+  fetchImpl,
+  openOptions,
+  autoSendDelayMs = AUTO_SEND_TEST_DELAY_MS,
+  autoSendTickMs = AUTO_SEND_TEST_TICK_MS,
+} = {}) {
+  const harness = makeControllerHarness({ fetchImpl, autoSendDelayMs, autoSendTickMs })
+  harness.controller.setConfig({ enabled: true })
+  harness.controller.open('s1', {
+    original: '原文', phase: 'plain', inputActions: harness.inputActions, ...openOptions,
+  })
+  harness.controller.expand()
+  await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+  return harness
 }
 
 test('快捷键:Alt 加 :; 物理键命中,不区分 Shift,其他组合与输入法组合放行', () => {
@@ -392,8 +426,8 @@ function controllableStream() {
   }
 }
 
-test('控制器:打开时带入输入框草稿,流式完成后替换输入框并关闭', async () => {
-  const { controller, inputActions, writes } = makeControllerHarness()
+test('控制器:打开时带入输入框草稿,流式完成后直接发送并关闭', async () => {
+  const { controller, inputActions, writes, actions } = makeControllerHarness()
   try {
     controller.setConfig({ enabled: true })
     assert.equal(controller.open('s1', { original: '输入框草稿', phase: 'plain', inputActions }), true)
@@ -417,8 +451,10 @@ test('控制器:打开时带入输入框草稿,流式完成后替换输入框并
     assert.equal(snap.error, '')
     assert.equal(snap.resultStale, false)
     assert.equal(snap.focusReason, 'result')
-    assert.equal(controller.apply(), true)
+    assert.equal(snap.autoSendRemainingMs, 10 * 1000)
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['扩写结果'])
+    assert.deepEqual(actions, [['setDraft', '扩写结果'], ['submit']])
     assert.equal(controller.getSnapshot().open, false)
     assert.equal(controller.getSnapshot().phase, 'idle')
   } finally {
@@ -451,8 +487,9 @@ test('控制器:流式增量按行解析并实时更新,最终用 done 文本', 
     await waitFor(() => controller.getSnapshot().phase === 'result')
     assert.equal(controller.getSnapshot().result, '最终文本')
     assert.equal(controller.getSnapshot().error, '')
-    assert.deepEqual(writes, [], '生成完成不应自动写回输入框')
-    assert.equal(controller.apply(), true)
+    assert.ok(controller.getSnapshot().autoSendRemainingMs > 0, '成功完成后启动倒计时')
+    assert.deepEqual(writes, [], '倒计时结束前不得提前发送')
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['最终文本'])
   } finally {
     controller.dispose()
@@ -460,7 +497,7 @@ test('控制器:流式增量按行解析并实时更新,最终用 done 文本', 
   }
 })
 
-test('控制器:HTTP 与流内错误进入失败态,半截结果可编辑后替换', async () => {
+test('控制器:HTTP 与流内错误进入失败态,半截结果可编辑后发送', async () => {
   const { controller, inputActions, writes } = makeControllerHarness()
   try {
     controller.setConfig({ enabled: true })
@@ -470,7 +507,7 @@ test('控制器:HTTP 与流内错误进入失败态,半截结果可编辑后替�
     assert.match(controller.getSnapshot().error, /模型调用失败/)
     assert.equal(controller.getSnapshot().result, '')
     assert.equal(controller.getSnapshot().open, true)
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.send(), false)
     controller.close()
 
     controller.open('s1', { original: '流错误', phase: 'plain', inputActions })
@@ -481,7 +518,7 @@ test('控制器:HTTP 与流内错误进入失败态,半截结果可编辑后替�
     controller.editResult('手动修正')
     assert.equal(controller.getSnapshot().phase, 'result')
     assert.equal(controller.getSnapshot().resultStale, false)
-    assert.equal(controller.apply(), true)
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['手动修正'])
   } finally {
     controller.dispose()
@@ -504,12 +541,12 @@ test('控制器:流错误后修改原文保留半截结果并标记过期', asyn
     assert.equal(snap.showResult, true)
     assert.equal(snap.resultStale, true)
     assert.equal(snap.error, '')
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.send(), false)
     controller.editResult('手动修正')
     snap = controller.getSnapshot()
     assert.equal(snap.phase, 'result')
     assert.equal(snap.resultStale, false)
-    assert.equal(controller.apply(), true)
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['手动修正'])
   } finally {
     controller.dispose()
@@ -543,7 +580,7 @@ test('控制器:流未以 done 结束或行解析失败时保留半截并报错'
   }
 })
 
-test('控制器:输入框内容变化或输入框处理中时拒绝写回,恢复一致后允许', async () => {
+test('控制器:输入框内容变化或输入框处理中时取消倒计时并拒绝发送,恢复一致后允许手动发送', async () => {
   const { controller, inputActions, writes } = makeControllerHarness()
   try {
     controller.setConfig({ enabled: true })
@@ -552,20 +589,23 @@ test('控制器:输入框内容变化或输入框处理中时拒绝写回,恢复
     await waitFor(() => controller.getSnapshot().phase === 'result')
     controller.syncComposer('s1', { draft: '输入框改了', phase: 'plain' })
     assert.equal(controller.getSnapshot().composerChanged, true)
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0, '输入框变化后取消倒计时')
+    assert.equal(controller.send(), false)
     controller.syncComposer('s1', { draft: '原文', phase: 'submitting' })
     assert.equal(controller.getSnapshot().composerChanged, false)
     assert.equal(controller.getSnapshot().composerPhase, 'submitting')
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.send(), false)
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0, '输入框处理中不得重新启动倒计时')
     controller.syncComposer('s1', { draft: '原文', phase: 'plain' })
-    assert.equal(controller.apply(), true)
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0, '恢复一致后倒计时不自动恢复')
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['扩写结果'])
   } finally {
     controller.dispose()
   }
 })
 
-test('控制器:写回前重新读取输入框实时状态,拒绝竞态窗口写入', async () => {
+test('控制器:发送前重新读取输入框实时状态,拒绝竞态窗口写入', async () => {
   const { controller, inputActions, writes } = makeControllerHarness()
   try {
     controller.setConfig({ enabled: true })
@@ -577,14 +617,14 @@ test('控制器:写回前重新读取输入框实时状态,拒绝竞态窗口写
     controller.expand()
     await waitFor(() => controller.getSnapshot().phase === 'result')
     live.draft = '刚改的'
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.send(), false)
     assert.equal(controller.getSnapshot().composerChanged, true)
     live.draft = '原文'
     live.phase = 'submitting'
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.send(), false)
     assert.equal(controller.getSnapshot().composerPhase, 'submitting')
     live.phase = 'plain'
-    assert.equal(controller.apply(), true)
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['扩写结果'])
   } finally {
     controller.dispose()
@@ -653,7 +693,7 @@ test('控制器:关闭中止在途请求并丢弃迟到结果', async () => {
   }
 })
 
-test('控制器:打开拒绝无输入动作、忙碌输入框与子会话,同会话再次打开只聚焦', () => {
+test('控制器:打开拒绝无输入动作或提交能力、忙碌输入框与子会话,同会话再次打开只聚焦', () => {
   const { controller, inputActions } = makeControllerHarness()
   try {
     controller.open('s1', { original: 'x', phase: 'plain', inputActions })
@@ -662,6 +702,9 @@ test('控制器:打开拒绝无输入动作、忙碌输入框与子会话,同会
     assert.equal(controller.open('s1', { original: 'x', phase: 'plain' }), false)
     assert.equal(controller.open('s1', { original: 'x', phase: 'submitting', inputActions }), false)
     assert.equal(controller.open('s1', { original: 'x', phase: 'plain', inputActions: {} }), false)
+    assert.equal(controller.open('s1', {
+      original: 'x', phase: 'plain', inputActions: { setDraft() {} },
+    }), false, '缺少宿主提交能力时不打开')
     assert.equal(controller.open('s1', { original: '原文', phase: 'plain', inputActions }), true)
     const openedFocusSeq = controller.getSnapshot().focusSeq
     assert.equal(controller.open('s1', { original: '别的草稿', phase: 'plain', inputActions }), true)
@@ -760,10 +803,12 @@ test('控制器:模型信息读取失败时进入不可用占位,清除旧值', 
   }
 })
 
-test('控制器:停止生成保留半截结果,修改原文不清空结果,编辑结果后才允许替换', async () => {
+test('控制器:停止生成保留半截结果,修改原文不清空结果,编辑结果后才允许发送', async () => {
   const stream = controllableStream()
-  const { controller, inputActions, writes } = makeControllerHarness({
+  const { controller, inputActions, writes, actions } = makeControllerHarness({
     fetchImpl: async () => stream.response,
+    autoSendDelayMs: AUTO_SEND_TEST_DELAY_MS,
+    autoSendTickMs: AUTO_SEND_TEST_TICK_MS,
   })
   try {
     controller.setConfig({ enabled: true })
@@ -779,13 +824,17 @@ test('控制器:停止生成保留半截结果,修改原文不清空结果,编�
     assert.equal(snap.result, '半截')
     assert.equal(snap.error, '')
     assert.equal(snap.open, true)
+    assert.equal(snap.autoSendRemainingMs, 0)
     assert.equal(snap.focusSeq, focusSeq, '停止生成不主动抢焦点')
-    assert.equal(controller.apply(), false)
+    assert.equal(controller.send(), false)
     assert.deepEqual(writes, [])
     stream.pushEvent({ type: 'done', text: '迟到结果' })
     await new Promise((resolve) => setTimeout(resolve, 20))
     assert.equal(controller.getSnapshot().result, '半截')
     assert.equal(controller.getSnapshot().phase, 'failed')
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(actions, [])
+    assert.deepEqual(writes, [], '停止生成后等待超过倒计时长度也不得自动提交')
     controller.setOriginal('改过的原文')
     snap = controller.getSnapshot()
     assert.equal(snap.phase, 'failed')
@@ -794,12 +843,12 @@ test('控制器:停止生成保留半截结果,修改原文不清空结果,编�
     assert.equal(snap.showResult, true)
     assert.equal(snap.resultStale, true)
     assert.equal(snap.error, '')
-    assert.equal(controller.apply(), false, '原文已过期且结果未编辑时不得写回')
+    assert.equal(controller.send(), false, '停止态结果未编辑时不得发送')
     controller.editResult('整理后的结果')
     snap = controller.getSnapshot()
     assert.equal(snap.stopped, false)
     assert.equal(snap.phase, 'result')
-    assert.equal(controller.apply(), true)
+    assert.equal(controller.send(), true)
     assert.deepEqual(writes, ['整理后的结果'])
   } finally {
     controller.dispose()
@@ -879,21 +928,247 @@ test('控制器:生成风格随请求发送,标准不改变既有请求体,生�
   }
 })
 
-test('源码契约:悬浮窗支持 Esc 关闭、流式渲染与替换输入框', () => {
+test('控制器:写入输入框失败时不提交并保留悬浮窗', async () => {
+  const { controller, inputActions, writes, actions } = makeControllerHarness()
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    inputActions.setDraft = () => { throw new Error('写入失败') }
+    assert.equal(controller.send(), false)
+    assert.equal(controller.getSnapshot().open, true)
+    assert.match(controller.getSnapshot().error, /写入输入框失败/)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:发送调用同步抛错时保留悬浮窗并提示结果已写入输入框', async () => {
+  const { controller, inputActions, writes } = makeControllerHarness()
+  let submitAttempts = 0
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    inputActions.submit = () => {
+      submitAttempts += 1
+      throw new Error('发送被拒绝')
+    }
+    assert.equal(controller.send(), false)
+    assert.equal(submitAttempts, 1)
+    assert.equal(controller.getSnapshot().open, true)
+    assert.match(controller.getSnapshot().error, /发送调用异常/)
+    assert.match(controller.getSnapshot().error, /可手动发送/)
+    assert.deepEqual(writes, ['扩写结果'])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:成功生成后倒计时到期先写入再提交并关闭', async () => {
+  const { controller, writes, actions } = await expandToResult()
+  try {
+    assert.ok(controller.getSnapshot().autoSendRemainingMs > 0, '成功后启动倒计时')
+    assert.deepEqual(writes, [])
+    await waitFor(() => writes.length === 1)
+    assert.deepEqual(actions, [['setDraft', '扩写结果'], ['submit']])
+    assert.equal(controller.getSnapshot().open, false)
+    assert.equal(controller.getSnapshot().phase, 'idle')
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    assert.equal(controller.getSnapshot().focusReason, 'sent')
+    assert.equal(controller.getSnapshot().focusTarget, 'composer')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:自动发送时发送调用同步抛错保留悬浮窗且不重试', async () => {
+  const { controller, inputActions, actions, writes } = await expandToResult()
+  let submitAttempts = 0
+  try {
+    assert.ok(controller.getSnapshot().autoSendRemainingMs > 0, '成功后启动倒计时')
+    inputActions.submit = () => {
+      submitAttempts += 1
+      throw new Error('发送被拒绝')
+    }
+    await waitFor(() => submitAttempts === 1)
+    const snap = controller.getSnapshot()
+    assert.equal(snap.open, true)
+    assert.equal(snap.phase, 'result')
+    assert.match(snap.error, /发送调用异常/)
+    assert.match(snap.error, /可手动发送/)
+    assert.equal(snap.autoSendRemainingMs, 0)
+    assert.deepEqual(actions, [['setDraft', '扩写结果']])
+    assert.deepEqual(writes, ['扩写结果'])
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.equal(submitAttempts, 1)
+    assert.equal(controller.getSnapshot().open, true)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:倒计时期间点修改取消自动发送并聚焦结果', async () => {
+  const { controller, writes, actions } = await expandToResult()
+  try {
+    const before = controller.getSnapshot()
+    assert.ok(before.autoSendRemainingMs > 0)
+    assert.equal(controller.cancelAutoSend(), true)
+    const snap = controller.getSnapshot()
+    assert.equal(snap.autoSendRemainingMs, 0)
+    assert.equal(snap.focusTarget, 'result')
+    assert.equal(snap.focusReason, 'manual')
+    assert.ok(snap.focusSeq > before.focusSeq)
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+    assert.equal(controller.send(), true)
+    assert.deepEqual(actions, [['setDraft', '扩写结果'], ['submit']])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:倒计时逐次读取输入框实时状态,草稿变化时取消且不发送', async () => {
+  const live = { draft: '原文', phase: 'plain' }
+  const { controller, writes, actions } = await expandToResult({
+    openOptions: { readComposer: () => live },
+  })
+  try {
+    assert.ok(controller.getSnapshot().autoSendRemainingMs > 0)
+    live.draft = '实时改动'
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.equal(controller.getSnapshot().composerChanged, true)
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:倒计时期间编辑结果会取消自动发送', async () => {
+  const { controller, writes, actions } = await expandToResult()
+  try {
+    controller.editResult('手动修正')
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:倒计时期间修改原文取消自动发送并保留过期结果,仍可手动发送', async () => {
+  const { controller, writes, actions } = await expandToResult()
+  try {
+    controller.setOriginal('改过的原文')
+    assert.equal(controller.getSnapshot().resultStale, true)
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+    assert.equal(controller.send(), true)
+    assert.deepEqual(actions, [['setDraft', '扩写结果'], ['submit']])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:失败结果不启动倒计时', async () => {
+  const { controller, inputActions, writes, actions } = makeControllerHarness({
+    autoSendDelayMs: AUTO_SEND_TEST_DELAY_MS,
+    autoSendTickMs: AUTO_SEND_TEST_TICK_MS,
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '失败原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:关闭悬浮窗会清除倒计时', async () => {
+  const { controller, writes, actions } = await expandToResult()
+  try {
+    controller.close()
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:倒计时期间重新生成取消旧倒计时', async () => {
+  const second = controllableStream()
+  let requests = 0
+  const { controller, writes, actions } = await expandToResult({
+    fetchImpl: async () => {
+      requests += 1
+      if (requests === 1) {
+        return ndjsonResponse([
+          lineEvent({ type: 'delta', text: '首轮' }),
+          lineEvent({ type: 'done', text: '首轮结果' }),
+        ])
+      }
+      return second.response
+    },
+  })
+  try {
+    assert.ok(controller.getSnapshot().autoSendRemainingMs > 0)
+    controller.expand()
+    assert.equal(requests, 2)
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.deepEqual(writes, [])
+    assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+    controller.cancel()
+    try { second.close() } catch { /* 已关闭 */ }
+    await sleep(20)
+  } finally {
+    controller.dispose()
+    try { second.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:dispose 清除倒计时', async () => {
+  const { controller, writes, actions } = await expandToResult()
+  controller.dispose()
+  await sleep(AUTO_SEND_TEST_WAIT_MS)
+  assert.deepEqual(writes, [])
+  assert.equal(actions.some(([kind]) => kind === 'submit'), false)
+})
+
+test('源码契约:悬浮窗支持 Esc 关闭、流式渲染、直接发送与倒计时取消', () => {
   const start = CLIENT_SRC.indexOf('function ExpandOverlay(')
   const end = CLIENT_SRC.indexOf('// 启停开关行工厂')
   assert.ok(start >= 0 && end > start, 'client.js 扩写悬浮窗切片定位失败')
   const body = CLIENT_SRC.slice(start, end)
   assert.ok(body.includes("event.key !== 'Escape'"))
   assert.ok(body.includes('focusComposerInput()'))
-  assert.ok(body.includes('controller.apply()'))
-  assert.ok(body.includes('替换输入框'))
+  assert.ok(body.includes('controller.send()'))
+  assert.ok(body.includes('controller.cancelAutoSend()'))
+  assert.ok(body.includes('autoSendRemainingMs'))
+  assert.ok(!body.includes('替换输入框'))
+  assert.ok(body.includes('修改'))
   assert.ok(body.includes('snap.result'))
   assert.ok(body.includes("isExpandFocusArea(document.activeElement)"))
   assert.ok(body.includes('isEditableElement(active)'))
   assert.ok(body.includes("snap.focusReason === 'result'"))
   assert.ok(body.includes("active.closest('.cx-expand')"))
-  assert.ok(!body.includes('自动发送'))
+  assert.ok(body.includes('自动发送'))
 })
 
 test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () => {

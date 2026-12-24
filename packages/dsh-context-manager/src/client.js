@@ -3,7 +3,7 @@
 // + 插话撤回 + 对话 fork
 // + 标题栏复制 sessionId(悬停显隐)
 // + 克隆仓库打开工作区(官方浏览目录弹窗注入按钮,git clone 后自动打开新工作区)。
-// + 提示词扩写(读取输入框草稿、流式展示、原文/结果双区编辑后手动写回)。
+// + 提示词扩写(读取输入框草稿、流式展示、原文/结果双区编辑、生成后倒计时自动发送)。
 // 历史输入挂官方 conversation.input.dock 插槽(渲染为零高度锚点),回填走宿主公共
 // 契约 inputActions.setDraft;插话撤回为投影驱动的自绘撤回行(订阅 inbox face);
 // fork 注入消息气泡操作排,分叉到该轮之前并把该轮用户输入回填子会话输入框(重试
@@ -546,7 +546,7 @@ function isComposerInputFocused(active) {
   return false
 }
 
-// 悬浮窗关闭/写回后把焦点还给官方输入框
+// 悬浮窗关闭/发送后把焦点还给官方输入框
 function focusComposerInput() {
   const input = document.querySelector('[' + COMPOSER_INPUT_ATTRIBUTE + ']')
   if (input && typeof input.focus === 'function') input.focus()
@@ -2848,8 +2848,11 @@ function setupCloneInjection(doc, { enabledRef, onOpen }) {
   }
 }
 
-// 提示词扩写:输入框草稿为原文,流式结果由控制器持有并写回输入框
+// 提示词扩写:输入框草稿为原文,流式结果由控制器持有并直接发送
 const EXPAND_REQUEST_TIMEOUT_MS = 120 * 1000
+const EXPAND_AUTO_SEND_DELAY_MS = 10 * 1000
+const EXPAND_AUTO_SEND_TICK_MS = 1 * 1000
+const EXPAND_AUTO_SEND_SECONDS = EXPAND_AUTO_SEND_DELAY_MS / 1000
 const EXPAND_SHORTCUT_TITLE = '提示词扩写(Alt+:)'
 const EXPAND_ORIGINAL_ID = 'cx-expand-original'
 const EXPAND_RESULT_ID = 'cx-expand-result'
@@ -2950,7 +2953,19 @@ async function postExpandStream(url, body, signal, onDelta) {
   return text
 }
 
-function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TIMEOUT_MS, modelUrl }) {
+function createExpandController({
+  sessions,
+  requestTimeoutMs = EXPAND_REQUEST_TIMEOUT_MS,
+  modelUrl,
+  autoSendDelayMs = EXPAND_AUTO_SEND_DELAY_MS,
+  autoSendTickMs = EXPAND_AUTO_SEND_TICK_MS,
+}) {
+  const autoSendDelay = Number.isFinite(autoSendDelayMs) && autoSendDelayMs > 0
+    ? autoSendDelayMs
+    : EXPAND_AUTO_SEND_DELAY_MS
+  const autoSendInterval = Number.isFinite(autoSendTickMs) && autoSendTickMs > 0
+    ? autoSendTickMs
+    : EXPAND_AUTO_SEND_TICK_MS
   const listeners = new Set()
   let state = {
     enabled: false,
@@ -2960,6 +2975,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
     stopped: false, style: 'standard',
     model: { status: 'unavailable', session: null, effective: null, source: 'none' },
     composerChanged: false, composerPhase: 'plain',
+    autoSendRemainingMs: 0,
     focusTarget: 'original', focusSeq: 0, focusReason: '',
   }
   let requestAbort = null
@@ -2967,6 +2983,8 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
   let modelSeq = 0
   let modelWatchOff = null
   let composer = null
+  let autoSendTimer = null
+  let autoSendDeadline = 0
   let configLoaded = false
   let configLoading = false
 
@@ -2979,6 +2997,69 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
   function patch(next) {
     state = { ...state, ...next }
     publish()
+  }
+
+  function clearAutoSendTimer() {
+    if (autoSendTimer !== null) {
+      clearTimeout(autoSendTimer)
+      autoSendTimer = null
+    }
+    autoSendDeadline = 0
+  }
+
+  function stopAutoSend() {
+    clearAutoSendTimer()
+    if (state.autoSendRemainingMs !== 0) patch({ autoSendRemainingMs: 0 })
+  }
+
+  function refreshComposerGuard() {
+    if (composer === null) return false
+    if (typeof composer.readComposer === 'function') {
+      try {
+        const live = composer.readComposer()
+        if (live) syncComposer(state.sessionId, live)
+      } catch { /* 读不到实时输入框时沿用已同步的保护状态 */ }
+    }
+    return !state.composerChanged && state.composerPhase === 'plain'
+  }
+
+  function canAutoSendNow() {
+    if (!state.open || state.phase !== 'result' || state.result.trim() === '' || state.resultStale) return false
+    if (!refreshComposerGuard()) return false
+    return Boolean(
+      composer
+      && composer.inputActions
+      && typeof composer.inputActions.setDraft === 'function'
+      && typeof composer.inputActions.submit === 'function',
+    )
+  }
+
+  function autoSendTick() {
+    autoSendTimer = null
+    if (!state.open || autoSendDeadline === 0) return
+    if (!canAutoSendNow()) {
+      stopAutoSend()
+      return
+    }
+    const remaining = autoSendDeadline - Date.now()
+    if (remaining <= 0) {
+      send({ automatic: true })
+      return
+    }
+    patch({ autoSendRemainingMs: remaining })
+    autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, remaining))
+  }
+
+  function startAutoSend() {
+    clearAutoSendTimer()
+    if (!canAutoSendNow()) {
+      if (state.autoSendRemainingMs !== 0) patch({ autoSendRemainingMs: 0 })
+      return false
+    }
+    autoSendDeadline = Date.now() + autoSendDelay
+    patch({ autoSendRemainingMs: autoSendDelay })
+    autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, autoSendDelay))
+    return true
   }
 
   function abortInFlight() {
@@ -3089,7 +3170,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
       return state.sessionId === sessionId
     }
     const inputActions = options.inputActions
-    if (!inputActions || typeof inputActions.setDraft !== 'function') return false
+    if (!inputActions || typeof inputActions.setDraft !== 'function' || typeof inputActions.submit !== 'function') return false
     const composerPhase = typeof options.phase === 'string' ? options.phase : 'plain'
     if (composerPhase !== 'plain') return false
     const list = sessions && sessions.list ? sessions.list.getSnapshot() : undefined
@@ -3103,6 +3184,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
     const title = row && row.displayTitle ? row.displayTitle : sessionId
     requestSeq += 1
     abortInFlight()
+    clearAutoSendTimer()
     composer = {
       inputActions,
       originalAtOpen: typeof options.original === 'string' ? options.original : '',
@@ -3116,6 +3198,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
       stopped: false, style: 'standard',
       model: { status: 'loading', session: null, effective: null, source: 'none' },
       composerChanged: false, composerPhase,
+      autoSendRemainingMs: 0,
       focusTarget: 'original', focusSeq: state.focusSeq + 1, focusReason: 'open',
     }
     publish()
@@ -3139,13 +3222,15 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
     const composerPhase = typeof snapshot.phase === 'string' ? snapshot.phase : 'plain'
     const composerChanged = draft !== composer.originalAtOpen
     if (composerChanged === state.composerChanged && composerPhase === state.composerPhase) return
+    if (composerChanged || composerPhase !== 'plain') stopAutoSend()
     patch({ composerChanged, composerPhase })
   }
 
-  function close() {
+  function close(focusComposer = false) {
     requestSeq += 1
     abortInFlight()
     stopModelWatch()
+    clearAutoSendTimer()
     composer = null
     state = {
       ...state,
@@ -3155,13 +3240,16 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
       stopped: false, style: 'standard',
       model: unavailableModelInfo(),
       composerChanged: false, composerPhase: 'plain',
-      focusTarget: 'original', focusReason: '',
+      autoSendRemainingMs: 0,
+      focusTarget: focusComposer ? 'composer' : 'original',
+      focusReason: focusComposer ? 'sent' : '',
     }
     publish()
   }
 
   function setOriginal(value) {
     if (state.phase === 'expanding') return
+    stopAutoSend()
     const original = typeof value === 'string' ? value : ''
     if (state.phase === 'failed' && state.result === '') {
       patch({
@@ -3183,6 +3271,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
   }
 
   function editResult(value) {
+    stopAutoSend()
     if (state.phase === 'expanding') return
     const result = typeof value === 'string' ? value : ''
     patch({
@@ -3203,6 +3292,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
 
   function expand() {
     if (!state.open || state.phase === 'expanding') return
+    stopAutoSend()
     const original = state.original.trim()
     if (original === '') {
       patch({ error: '请输入原文' })
@@ -3238,6 +3328,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
           phase: 'result', result: text, error: '', resultStale: false,
           focusTarget: 'result', focusSeq: state.focusSeq + 1, focusReason: 'result',
         })
+        startAutoSend()
       })
       .catch((error) => {
         if (seq !== requestSeq || !state.open) return
@@ -3259,36 +3350,56 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
     if (!state.open || state.phase !== 'expanding') return false
     requestSeq += 1
     abortInFlight()
+    clearAutoSendTimer()
     patch({
       phase: 'failed',
       stopped: true,
       error: '',
       resultStale: false,
+      autoSendRemainingMs: 0,
       showResult: true,
     })
     return true
   }
 
-  function apply() {
+  function send(options) {
+    const automatic = Boolean(options && options.automatic)
+    stopAutoSend()
     if (!state.open || state.phase !== 'result' || state.result.trim() === '') return false
-    if (composer !== null && typeof composer.readComposer === 'function') {
-      try {
-        const live = composer.readComposer()
-        if (live) syncComposer(state.sessionId, live)
-      } catch { /* 读不到实时输入框时沿用已同步的保护状态 */ }
-    }
-    if (state.composerChanged || state.composerPhase !== 'plain') return false
+    if (automatic && state.resultStale) return false
+    if (!refreshComposerGuard() || state.composerChanged || state.composerPhase !== 'plain') return false
     if (composer === null || !composer.inputActions || typeof composer.inputActions.setDraft !== 'function') {
-      patch({ error: '输入框当前不可写,暂时无法替换' })
+      patch({ error: '输入框当前不可写,暂时无法发送' })
+      return false
+    }
+    if (typeof composer.inputActions.submit !== 'function') {
+      patch({ error: '宿主输入框不支持直接发送,暂时无法发送' })
       return false
     }
     try {
       composer.inputActions.setDraft(state.result)
     } catch (error) {
-      patch({ error: '写回输入框失败: ' + expandErrorText(error) })
+      patch({ error: '写入输入框失败: ' + expandErrorText(error) })
       return false
     }
-    close()
+    try {
+      composer.inputActions.submit()
+    } catch (error) {
+      patch({ error: '发送调用异常,结果已写入输入框,可手动发送: ' + expandErrorText(error) })
+      return false
+    }
+    close(true)
+    return true
+  }
+
+  function cancelAutoSend() {
+    stopAutoSend()
+    if (!state.open) return false
+    patch({
+      focusTarget: 'result',
+      focusSeq: state.focusSeq + 1,
+      focusReason: 'manual',
+    })
     return true
   }
 
@@ -3296,6 +3407,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
     requestSeq += 1
     abortInFlight()
     stopModelWatch()
+    clearAutoSendTimer()
     composer = null
     listeners.clear()
   }
@@ -3307,7 +3419,7 @@ function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TI
       return () => { listeners.delete(listener) }
     },
     ensureConfig, setConfig, open, close, focus, syncComposer, setOriginal, editResult, setStyle,
-    expand, cancel, apply, dispose,
+    expand, cancel, send, cancelAutoSend, dispose,
   }
 }
 
@@ -3692,7 +3804,12 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
   const inputPhase = selectInput((value) => (value && typeof value.phase === 'string' ? value.phase : 'plain'))
   const subagentBySession = selectSession((value) => Boolean(value && value.subagent))
   const subagentByList = selectSessions((value) => Boolean(value && value.byId && value.byId[sessionId] && value.byId[sessionId].origin === 'subagent'))
-  const inputAvailable = Boolean(inputActions && typeof inputActions.setDraft === 'function' && typeof useInput === 'function')
+  const inputAvailable = Boolean(
+    inputActions
+    && typeof inputActions.setDraft === 'function'
+    && typeof inputActions.submit === 'function'
+    && typeof useInput === 'function',
+  )
   const inputPhaseValue = typeof inputPhase === 'string' ? inputPhase : 'plain'
   const composerRef = useRef({ draft: '', phase: 'plain' })
   composerRef.current = { draft: typeof inputDraft === 'string' ? inputDraft : '', phase: inputPhaseValue }
@@ -3702,7 +3819,7 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
     if (snap.open) controller.syncComposer(sessionId, { draft: inputDraft, phase: inputPhaseValue })
   }, [controller, sessionId, snap.open, inputDraft, inputPhaseValue])
 
-  // 会话切换/宿主卸载即收起悬浮窗,避免把结果写回旧会话
+  // 会话切换/宿主卸载即收起悬浮窗,避免把结果发送到旧会话
   useEffect(() => () => {
     const current = controller.getSnapshot()
     if (current.open && current.sessionId === sessionId) controller.close()
@@ -3795,6 +3912,12 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   }, [snap.open, snap.focusSeq, snap.focusTarget, snap.focusReason])
 
   useEffect(() => {
+    if (snap.open || snap.focusReason !== 'sent') return
+    const active = document.activeElement
+    if (!active || active === document.body || !active.isConnected) focusComposerInput()
+  }, [snap.open, snap.focusReason, snap.focusSeq])
+
+  useEffect(() => {
     if (!snap.open) return undefined
     function onKeyDown(event) {
       if (event.isComposing || event.defaultPrevented || event.key !== 'Escape') return
@@ -3828,45 +3951,50 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
     else if (modelInfo.source === 'history') modelDetail = '最近请求回退 ' + modelEffective
     else if (modelSession === '') modelDetail = '扩写模型 ' + modelEffective
   }
-  const canApply = snap.phase === 'result' && snap.result.trim() !== '' && !snap.composerChanged && composerReady
+  const canSend = snap.phase === 'result' && snap.result.trim() !== '' && !snap.composerChanged && composerReady
   const canExpand = !expanding && snap.original.trim() !== ''
   const canCopy = !expanding && snap.result.trim() !== ''
+  const autoSendSeconds = snap.autoSendRemainingMs > 0 ? Math.ceil(snap.autoSendRemainingMs / 1000) : 0
   let status = ''
   if (expanding) status = '正在扩写…'
   else if (snap.stopped) {
     status = snap.resultStale && snap.result.trim() !== ''
-      ? '原文已修改,结果可能已过期,编辑结果或重新生成后再替换'
-      : snap.result.trim() === '' ? '已停止生成,可重新生成' : '已停止生成,可编辑结果后替换输入框或重新生成'
+      ? '原文已修改,结果可能已过期,编辑结果或重新生成后再发送'
+      : snap.result.trim() === '' ? '已停止生成,可重新生成' : '已停止生成,可编辑结果后发送'
   } else if (snap.phase === 'failed') {
     status = snap.resultStale && snap.result.trim() !== ''
-      ? '原文已修改,结果可能已过期,编辑结果或重新生成后再替换'
+      ? '原文已修改,结果可能已过期,编辑结果或重新生成后再发送'
       : '扩写失败,可重试'
-  } else if (snap.composerChanged) status = '输入框内容已变化,已停止写回'
-  else if (!composerReady) status = '输入框正在处理中,暂不能写回'
+  } else if (snap.composerChanged) status = '输入框内容已变化,已停止自动发送'
+  else if (!composerReady) status = '输入框正在处理中,暂不能发送'
   else if (snap.phase === 'result') {
-    status = snap.resultStale ? '原文已修改,结果可能已过期,可重新生成' : '已生成,替换输入框后按 Enter 发送'
+    status = snap.resultStale
+      ? '原文已修改,结果可能已过期,可重新生成'
+      : autoSendSeconds > 0
+        ? '即将自动发送,点「修改」可取消并编辑结果'
+        : '已生成,点「发送」或按 Ctrl/⌘+Enter 发送'
   } else if (snap.showResult) status = '结果为空,可重新生成'
   else if (snap.original.trim() === '') status = '输入框为空,可直接在这里输入'
-  const applyTitle = snap.composerChanged
+  const sendTitle = snap.composerChanged
     ? '输入框内容已变化,关闭后重新打开'
     : !composerReady
       ? '输入框正在处理中'
       : snap.phase === 'expanding'
         ? '正在扩写'
         : snap.stopped
-          ? snap.result.trim() === '' ? '请先生成结果' : '编辑结果或重新生成后再替换'
+          ? snap.result.trim() === '' ? '请先生成结果' : '编辑结果或重新生成后再发送'
           : snap.phase === 'failed'
-            ? snap.result.trim() === '' ? '请先生成结果' : '编辑结果或重新生成后再替换'
+            ? snap.result.trim() === '' ? '请先生成结果' : '编辑结果或重新生成后再发送'
             : snap.result.trim() === ''
               ? '请先生成结果'
-              : '替换输入框'
+              : autoSendSeconds > 0 ? '立即发送扩写结果' : '发送扩写结果'
 
   function closeWithFocus() {
     controller.close()
     focusComposerInput()
   }
-  function applyWithFocus() {
-    if (controller.apply()) focusComposerInput()
+  function sendWithFocus() {
+    if (controller.send()) focusComposerInput()
   }
   function expandNow() {
     controller.expand()
@@ -3909,7 +4037,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
       h('div', { className: 'cx-expand__label-row' },
         h('label', { className: 'cx-expand__label', htmlFor: EXPAND_RESULT_ID }, '扩写结果'),
         h('span', { className: 'cx-expand__hint' },
-          countExpandCharacters(snap.result) + ' 字符 · Ctrl/⌘+Enter 写回'),
+          countExpandCharacters(snap.result) + ' 字符 · Ctrl/⌘+Enter 发送'),
       ),
       h('textarea', {
         id: EXPAND_RESULT_ID,
@@ -3924,7 +4052,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
           if (event.isComposing) return
           if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return
           event.preventDefault()
-          if (canApply) applyWithFocus()
+          if (canSend) sendWithFocus()
         },
       }),
     )
@@ -3972,7 +4100,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
     h('div', { className: 'cx-expand__header' },
       h('div', { className: 'cx-expand__heading' },
         h('span', { className: 'cx-expand__title', title: snap.title }, '扩写 · ' + snap.title),
-        h('span', { className: 'cx-expand__subtitle' }, '读取输入框草稿;结果写回后由你确认发送'),
+        h('span', { className: 'cx-expand__subtitle' }, '读取输入框草稿;生成完成后自动发送,可点「修改」取消'),
         modelRow,
       ),
       h('button', {
@@ -4004,13 +4132,19 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
           title: canCopy ? '复制当前结果到剪贴板' : expanding ? '生成中,稍后可复制' : '暂无可复制结果',
           onClick: copyResult,
         }, '复制结果'),
+        autoSendSeconds > 0 ? h('button', {
+          type: 'button',
+          className: 'cx-expand__btn cx-expand__btn--ghost',
+          title: '取消自动发送并聚焦结果编辑',
+          onClick: () => controller.cancelAutoSend(),
+        }, '修改') : null,
         h('button', {
           type: 'button',
           className: 'cx-expand__btn',
-          disabled: !canApply,
-          title: applyTitle,
-          onClick: applyWithFocus,
-        }, '替换输入框'),
+          disabled: !canSend,
+          title: sendTitle,
+          onClick: sendWithFocus,
+        }, autoSendSeconds > 0 ? '发送 (' + autoSendSeconds + 's)' : '发送'),
       ),
     ),
   )
@@ -4057,7 +4191,7 @@ const ForkSwitchRow = switchRow(FORK_ENABLED_URL, '对话 fork', FORK_SWITCH_TIT
 const ForkAutoResendSwitchRow = switchRow(FORK_AUTO_RESEND_URL, '分叉后自动重发', FORK_AUTO_RESEND_SWITCH_TITLE, '分叉后自动重发')
 const CopySidSwitchRow = switchRow(COPY_SID_ENABLED_URL, '标题栏复制 sessionId', COPY_SID_SWITCH_TITLE, '标题栏复制 sessionId')
 const CloneSwitchRow = switchRow(CLONE_ENABLED_URL, '克隆仓库按钮', CLONE_SWITCH_TITLE, '克隆仓库按钮')
-const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击工具栏「扩写」按钮;打开时读取输入框当前草稿,结果写回输入框后由你确认发送;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
+const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击工具栏「扩写」按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
 const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
 
 function ExpandConfigRow() {

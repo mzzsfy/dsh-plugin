@@ -78,13 +78,17 @@ function makeStore(initial) {
   let state = initial
   const listeners = new Set()
   let closeCalls = 0
-  let applyCalls = 0
+  let openCalls = 0
+  let sendCalls = 0
+  let cancelAutoSendCalls = 0
   const focusCalls = []
   const styleCalls = []
   const cancelCalls = []
   return {
     getCloseCalls: () => closeCalls,
-    getApplyCalls: () => applyCalls,
+    getOpenCalls: () => openCalls,
+    getSendCalls: () => sendCalls,
+    getCancelAutoSendCalls: () => cancelAutoSendCalls,
     getFocusCalls: () => focusCalls,
     getStyleCalls: () => styleCalls,
     getCancelCalls: () => cancelCalls,
@@ -98,9 +102,10 @@ function makeStore(initial) {
         listeners.add(listener)
         return () => { listeners.delete(listener) }
       },
-      ensureConfig() {}, open() {}, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
+      ensureConfig() {}, open() { openCalls += 1 }, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
       setOriginal() {}, editResult() {}, expand() {}, setStyle(style) { styleCalls.push(style) },
-      cancel() { cancelCalls.push(true) }, apply() { applyCalls += 1; return false }, dispose() {},
+      cancel() { cancelCalls.push(true) }, send() { sendCalls += 1; return false },
+      cancelAutoSend() { cancelAutoSendCalls += 1 }, dispose() {},
     },
   }
 }
@@ -109,6 +114,7 @@ function expandSnapshot(overrides = {}) {
   return {
     enabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
     original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
+    autoSendRemainingMs: 0,
     composerChanged: false, composerPhase: 'plain',
     focusTarget: 'result', focusSeq: 1, focusReason: 'start',
     ...overrides,
@@ -184,7 +190,7 @@ test('扩写悬浮窗与按钮:完成后不抢编辑焦点,Esc 与 Alt+: 在真�
         useSession: () => false,
         useSessions: () => false,
         useInput,
-        inputActions: { setDraft() {} },
+        inputActions: { setDraft() {}, submit() {} },
       }))
     })
     const fakeOverlay = document.createElement('div')
@@ -203,6 +209,88 @@ test('扩写悬浮窗与按钮:完成后不抢编辑焦点,Esc 与 Alt+: 在真�
   } finally {
     await act(async () => { root.unmount() })
     if (buttonRoot) await act(async () => { buttonRoot.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:宿主缺少 submit 时隐藏且不注册 Alt+: 打开快捷键', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  function useInput(selector) {
+    return selector(inputState)
+  }
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  const element = (inputActions) => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput,
+    inputActions,
+  })
+  try {
+    await act(async () => { root.render(element({ setDraft() {} })) })
+    assert.equal(document.querySelector('.cx-expand-btn'), null)
+    const composer = document.querySelector('[data-composer-input]')
+    composer.focus()
+    const blocked = new dom.window.KeyboardEvent('keydown', {
+      key: ';', code: 'Semicolon', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { composer.dispatchEvent(blocked) })
+    assert.equal(store.getOpenCalls(), 0)
+    assert.equal(blocked.defaultPrevented, false)
+
+    await act(async () => {
+      root.render(element({ setDraft() {}, submit() {} }))
+    })
+    assert.ok(document.querySelector('.cx-expand-btn'), '具备提交能力时入口显示')
+    composer.focus()
+    const opened = new dom.window.KeyboardEvent('keydown', {
+      key: ';', code: 'Semicolon', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { composer.dispatchEvent(opened) })
+    assert.equal(store.getOpenCalls(), 1)
+    assert.equal(opened.defaultPrevented, true)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:会话切换时关闭旧会话悬浮窗', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: true, sessionId: 's1' }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  function useInput(selector) {
+    return selector(inputState)
+  }
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  const element = (sessionId) => React.createElement(button, {
+    sessionId,
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput,
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  try {
+    await act(async () => { root.render(element('s1')) })
+    assert.equal(store.getCloseCalls(), 0)
+    await act(async () => { root.render(element('s2')) })
+    assert.equal(store.getCloseCalls(), 1)
+  } finally {
+    await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
   }
@@ -235,7 +323,7 @@ test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦�
       await Promise.resolve()
     })
     assert.deepEqual(writes, ['完整结果'])
-    assert.equal(store.getApplyCalls(), 0, '复制结果不得写回输入框')
+    assert.equal(store.getSendCalls(), 0, '复制结果不得发送')
 
     await act(async () => { byText('精简').click() })
     assert.deepEqual(store.getStyleCalls(), ['concise'])
@@ -247,7 +335,7 @@ test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦�
     assert.ok(stop, '生成中必须有停止入口')
     await act(async () => { stop.click() })
     assert.equal(store.getCancelCalls().length, 1)
-    assert.equal(store.getApplyCalls(), 0, '停止生成不得自动写回')
+    assert.equal(store.getSendCalls(), 0, '停止生成不得自动发送')
 
     await act(async () => {
       store.set({ phase: 'failed', stopped: true, result: '完整结果', error: '', showResult: true })
@@ -269,7 +357,104 @@ test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦�
   }
 })
 
-test('扩写悬浮窗:剪贴板不可用时回退 execCommand,失败只提示不写回', async () => {
+test('扩写悬浮窗:倒计时中可点修改取消并聚焦结果,发送按钮与结果区快捷键都触发发送', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'result', result: '完整结果', showResult: true,
+    autoSendRemainingMs: 10 * 1000,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const buttons = () => Array.from(document.querySelectorAll('.cx-expand button'))
+    const byText = (text) => buttons().find((button) => button.textContent === text)
+    assert.equal(byText('替换输入框'), undefined)
+    assert.ok(byText('发送 (10s)'), '倒计时按钮显示剩余秒数')
+    const modify = byText('修改')
+    assert.ok(modify, '倒计时期间出现修改按钮')
+
+    await act(async () => { modify.click() })
+    assert.equal(store.getCancelAutoSendCalls(), 1)
+    assert.equal(store.getSendCalls(), 0)
+    await act(async () => {
+      store.set({
+        autoSendRemainingMs: 0, focusTarget: 'result', focusSeq: 2, focusReason: 'manual',
+      })
+    })
+    assert.equal(document.activeElement, document.getElementById('cx-expand-result'))
+    assert.equal(byText('修改'), undefined)
+
+    const send = byText('发送')
+    assert.ok(send)
+    await act(async () => { send.click() })
+    assert.equal(store.getSendCalls(), 1)
+    const result = document.getElementById('cx-expand-result')
+    const shortcut = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { result.dispatchEvent(shortcut) })
+    assert.equal(store.getSendCalls(), 2)
+    assert.equal(shortcut.defaultPrevented, true)
+    await act(async () => {
+      result.focus()
+      result.blur()
+    })
+    assert.equal(document.activeElement, document.body)
+    await act(async () => {
+      store.set({
+        open: false, autoSendRemainingMs: 0,
+        focusTarget: 'composer', focusReason: 'sent',
+      })
+    })
+    assert.equal(document.activeElement, document.querySelector('[data-composer-input]'))
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:自动发送关闭时焦点在悬浮窗外则保持原位', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'result', result: '完整结果', showResult: true,
+    autoSendRemainingMs: 10 * 1000,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const hostButton = document.getElementById('host-btn')
+    hostButton.focus()
+    assert.equal(document.activeElement, hostButton)
+    await act(async () => {
+      store.set({
+        open: false, autoSendRemainingMs: 0,
+        focusTarget: 'composer', focusReason: 'sent',
+      })
+    })
+    assert.equal(document.activeElement, hostButton)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:剪贴板不可用时回退 execCommand,失败只提示不发送', async () => {
   const toasts = []
   const { overlay, dom, restore } = loadOverlayWithDom({ toast: (text) => toasts.push(text) })
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -310,13 +495,13 @@ test('扩写悬浮窗:剪贴板不可用时回退 execCommand,失败只提示不
     assert.equal(document.activeElement, original, '回退复制后不得把焦点留在临时文本域')
     assert.equal(document.querySelectorAll('textarea[readonly]').length, 0, '临时回退文本域必须清理')
     assert.ok(toasts.includes('已复制扩写结果'))
-    assert.equal(store.getApplyCalls(), 0)
+    assert.equal(store.getSendCalls(), 0)
 
     copied = false
     await clickCopy()
     assert.deepEqual(commands, ['copy', 'copy'])
     assert.ok(toasts.some((text) => text.includes('复制失败')))
-    assert.equal(store.getApplyCalls(), 0, '复制失败也不得写回输入框')
+    assert.equal(store.getSendCalls(), 0, '复制失败也不得发送')
   } finally {
     await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
