@@ -1,7 +1,7 @@
 // 兼容性判定链的纯判定归约:run.mjs / browser-probe.mjs 与
 // tests/compat-judges.test.mjs 同源引用。合成输入断言「假绿输入必须 false」,
 // 锁汇总恒真、上游留档放松、activation 折叠及串漂移变异类。
-import { WORKSPACE_TEXT, FAIL_BANNER, IMPORT_FAIL_RE, UPSTREAM_PATHS } from './compat-criteria.mjs'
+import { WORKSPACE_TEXT, FAIL_BANNER, IMPORT_FAIL_RE, UPSTREAM_PATHS, BENIGN_TOAST_RE } from './compat-criteria.mjs'
 
 // 渲染判定:页面文本须含工作台文案且无行级加载失败横幅(browser-probe ok 的本体)
 export function judgeProbeText(text) {
@@ -28,6 +28,8 @@ export function judgeUpstreamSeen(lines) {
 // 0.2.1-rc.2 起用户消息不再并入 turn 文本(dom-scan 实证消息渲染于会话行)。本轮/旧轮
 // 绑定由消费方 llmUserEcho 的 DOM turn 锚定(data-chat-turn + matchingUserRows)
 // 承担,本 judge 单独复用于新消费方时不防御旧轮回复。
+// errors 为空数组放行;0.4.0-alpha.1 起宿主后台任务完成 toast 误入 error 面,
+// 允许 errors 全部条目命中 BENIGN_TOAST_RE(混入任何非 toast 条目或非字符串即失败)
 export function judgeRoundtrip(snapshot, userMessage) {
   return snapshot !== null && snapshot !== undefined
     && snapshot.composerText === ''
@@ -35,7 +37,8 @@ export function judgeRoundtrip(snapshot, userMessage) {
     && typeof snapshot.currentTurnText === 'string'
     && snapshot.currentTurnText.includes('echo-upstream-fixed')
     && snapshot.hasResponseGroup === true
-    && Array.isArray(snapshot.errors) && snapshot.errors.length === 0
+    && Array.isArray(snapshot.errors)
+    && snapshot.errors.every((message) => typeof message === 'string' && BENIGN_TOAST_RE.test(message))
 }
 
 // LLM 链路判定:provider 注册、双协议 UI roundtrip、两种上游请求和 Anthropic 派生 marker 均须成立。

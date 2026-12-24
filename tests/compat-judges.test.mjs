@@ -72,6 +72,18 @@ test('roundtrip判定_发话回显与回复渲染合取', () => {
   assert.equal(judgeRoundtrip({ ...base, errors: ['上游失败'] }, '回复:anth'), false)
   assert.equal(judgeRoundtrip({ ...base, errors: Array(6).fill('超出旧诊断截断范围') }, '回复:anth'), false)
   assert.equal(judgeRoundtrip({ ...base, errors: null }, '回复:anth'), false)
+  // 0.4.0-alpha.1 后台任务完成 toast 误入 error 面:结构签名豁免(BENIGN_TOAST_RE),
+  // 混入真实回合错误仍判红;非字符串条目不得崩溃,按失败处理
+  assert.equal(
+    judgeRoundtrip({ ...base, errors: ['[dsh] 任务完成: 标题生成\n耗时 9 秒 · 2 tokens · echo-upstream-fixed 回复:ok'] }, '回复:anth'),
+    true,
+  )
+  assert.equal(
+    judgeRoundtrip({ ...base, errors: ['任务完成: 标题', '上游失败'] }, '回复:anth'),
+    false,
+    '豁免只针对 toast 签名,混入真实错误必须 FAIL',
+  )
+  assert.equal(judgeRoundtrip({ ...base, errors: [42] }, '回复:anth'), false)
 })
 
 test('llm判定_注册双协议对话与派生标记合取', t => {
