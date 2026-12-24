@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
+import { Context } from '@deepseek-ai/cordis'
 import { advanceReminder, attachReminder, createReminderState } from '../src/reminder.mjs'
 
 const THRESHOLD = 30_000
@@ -154,6 +155,64 @@ test('计量不可用时既不触发也不改状态', () => {
     assert.equal(result.fire, false)
     assert.deepEqual(result.state, before)
   }
+})
+
+test('提醒生命周期：列表中有已卸载但尚未摘除的代理，不影响存活代理装配', async () => {
+  const root = new Context()
+  const expired = root.plugin(() => {}).ctx
+  await expired.fiber.await()
+  await expired.fiber.dispose()
+  let mounted = false
+  const live = { session: { id: 'live' }, ctx: { effect: factory => factory(), on() { mounted = true } } }
+  const ctx = { on() {}, agents: { list: () => [{ ctx: expired, session: { id: 'gone' } }, live] } }
+  const stop = attachReminder({ ctx })
+  assert.equal(mounted, true)
+  stop()
+})
+
+test('提醒生命周期：卸载逐个解绑，同会话新代理不复用旧工具计数', async () => {
+  const global = new Map()
+  let totalTokens = FLOOR
+  const makeAgent = () => {
+    const local = new Map()
+    return {
+      session: { id: 'same' }, local,
+      ctx: {
+        on(name, handler) {
+          assert.equal(local.has(name), false, '同一代理只挂一次')
+          local.set(name, handler)
+          return () => local.delete(name)
+        },
+        effect: factory => factory(),
+      },
+    }
+  }
+  const old = makeAgent()
+  const live = makeAgent()
+  const ctx = {
+    agents: { list: () => [old] },
+    on(name, handler) { global.set(name, handler); return () => global.delete(name) },
+    get: name => name === 'tokenMeter' ? { measure: () => ({ totalTokens }) } : undefined,
+  }
+  const stop = attachReminder({ ctx, createUserMessage: m => m, readConfig: () => ({
+    closureReminder: true, enforceClosure: true, closureReminderTokens: THRESHOLD,
+    closureReminderFloorTokens: FLOOR, closureReminderToolCalls: 1,
+  }) })
+  assert.ok(old.local.has('agent/pre-step'), '重载后已存活的代理也要重挂')
+  global.get('agent/created')({ agent: old })
+  old.local.get('session/event')(old.session, { type: 'tool/call' })
+  global.get('agent/created')({ agent: live })
+  global.get('agent/disposed')({ agent: old })
+  assert.equal(old.local.size, 0)
+  const step = () => live.local.get('agent/pre-step')({ agent: live, step: 2 }, async () => ({ kind: 'enter', messages: [] }))
+  await step()
+  totalTokens += THRESHOLD
+  assert.deepEqual((await step()).messages, [])
+  live.local.get('session/event')(live.session, { type: 'tool/call' })
+  assert.equal((await step()).messages.length, 1)
+  stop()
+  assert.equal(live.local.size, 0)
+  assert.equal(global.size, 0)
 })
 
 let sessionSeq = 0

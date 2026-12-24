@@ -34,7 +34,7 @@ test('SSH 主机拒绝无效实例、路径、命令和环境名', () => {
 test('SSH 主机两种传输共用控制语义，配置环境不影响本机 SSH 启动器', () => {
   for (const server of [{ sshHost: 'test-alias' }, { sshHost: 'test-host', auth: 'password' }]) {
     const target = { type: 'ssh', cwd, server }
-    const spec = buildInvocation({ ...command, target, hostEnv: { LOCAL: 'host-only' }, sdk: { binDir: '/my bin', env: { X: 'default' } }, envOverrides: { X: 'configured' } })
+    const spec = buildInvocation({ instance, targetCwd: cwd, composed: command.composed, target, hostEnv: { LOCAL: 'host-only' }, sdk: { binDir: '/my bin', env: { X: 'default' } }, envOverrides: { X: 'configured' } })
     assert.equal(spec.kind, server.auth === 'password' ? 'ssh' : 'carrier')
     const remote = spec.command ?? spec.argv.at(-1)
     assert.ok(remote.includes('configured') && remote.includes('/my bin'))

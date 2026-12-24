@@ -19,7 +19,7 @@ export const GATE_TARGETS = [
   ['dsh-stock-assistant', '/api/stock-assistant/snapshot'],
   ['dsh-tunnel', '/api/tunnel/status'],
   ['dsh-boss-simulator', '/api/boss-simulator/board'],
-  ['dsh-run-dashboard', '/api/run-dashboard/health'],
+  ['dsh-run-dashboard', '/api/dsh-run-dashboard/health'],
 ]
 
 async function probe(url, headers, timeoutMs) {
@@ -54,7 +54,9 @@ export async function probeHostGate({ base, cookie, packages, livePackages, time
       continue
     }
     const auth = await probe(base + path, { cookie }, timeoutMs)
-    const ok = (anon === 401 || anon === 403) && auth !== 401 && auth !== 403
+    // 运行看板探测的是只读健康端点，不是允许 GET 返回方法错误的写路由。
+    const admitted = name === 'dsh-run-dashboard' ? auth === 200 : auth !== 401 && auth !== 403
+    const ok = (anon === 401 || anon === 403) && admitted
     rows.push({ name, path, anon, auth, ok })
     if (!ok) log(`[gate-probe] 失败 ${name} ${path} 无cookie=${anon} 带cookie=${auth}`)
   }

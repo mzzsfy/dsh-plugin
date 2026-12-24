@@ -35,6 +35,7 @@ export const ROUTES = Object.freeze({
   targets: '/targets',
   sdks: '/sdks',
   sdkTest: '/sdks/test',
+  sdkDetect: '/sdks/detect',
   sdkProfiles: '/sdk-profiles',
   dockerServers: '/docker-servers',
   dockerServerTest: '/docker-servers/test',
@@ -206,9 +207,9 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
     {
       method: 'GET',
       path: ROUTES.settings,
-      handle: async (req, res) => {
+      handle: async (req, res, { url }) => {
         const service = await getService()
-        sendJson(res, 200, await service.runAction('settings.get', {}, {}))
+        sendJson(res, 200, await service.runAction('settings.get', { recover: url.searchParams.get('recover') === '1' }, {}))
       },
     },
     {
@@ -241,7 +242,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return sendJson(res, 200, { ok: false, field: 'server', reason: '缺少服务器配置' })
         }
         const service = await getService()
-        sendJson(res, 200, await service.saveDockerServer(body.server))
+        const asEnvironment = typeof body.asEnvironment === 'boolean' ? body.asEnvironment : undefined
+        sendJson(res, 200, await service.saveDockerServer(body.server, asEnvironment === undefined ? undefined : { asEnvironment }))
       },
     },
     {
@@ -293,6 +295,14 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       },
     },
     {
+      method: 'POST',
+      path: ROUTES.sdkDetect,
+      handle: async (req, res) => {
+        const body = await readBody(req)
+        sendJson(res, 200, await (await getService()).detectLocalSdks({ type: body?.type }))
+      },
+    },
+    {
       method: 'GET',
       path: ROUTES.sdks,
       handle: async (req, res) => {
@@ -340,7 +350,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
     {
       method: 'GET',
       path: ROUTES.scan,
-      handle: async (req, res) => {
+      handle: async (req, res, { url }) => {
         const resolved = await workspaceOf(req)
         if (resolved.ok === false) {
           // 宿主说了原因就原样带走(r24 L776 封闭集):no-workspace 与 directory-unreadable
@@ -372,6 +382,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const service = await getService()
+        // 只有面板显式要求时才探测。目标不可达不能阻断工作区读取。
+        if (url.searchParams.get('probe') === '1') {
+          await service.probeWorkspace(resolved.workspace).catch(() => {})
+        }
         const runs = service.list().filter((run) => run.workspace === resolved.workspace)
         // `.vscode` 可读但不可写是置灰态不是损坏:读取照常返回,同时告诉面板写操作要不要置灰
         const writable = typeof store?.writable === 'function' ? await store.writable(resolved.workspace) : true
@@ -744,9 +758,9 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res) => {
         const resolved = await workspaceOf(req)
         if (!resolved.ok) return sendJson(res, 200, { ok: false, code: 'workspace/unavailable', detail: '请先打开工作区。' })
-        const { action, targetId, paths, revision } = await readBody(req) ?? {}
+        const { action, targetId, paths, revision, cwd } = await readBody(req) ?? {}
         const service = await getService()
-        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision }))
+        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision, cwd }))
       },
     },
     {

@@ -17,14 +17,14 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = browsersRoot
 }
 const { chromium } = await import('playwright')
-const { browserEnv } = await import('./browser-env.mjs')
+const { browserEnv } = await import('../browser-env.mjs')
 
 // 自绘下拉的验收: 原生 select 的菜单进不了 DOM, 自动化点不到; 这里用真实浏览器点开菜单并选值,
 // 把「打开→选择→写盘」整条链路跑通。夹具是内存 app + 真 React 客户端, 不碰生产宿主。
 let fixture, context, page, errors, fixtureExit
 
 before(async () => {
-  fixture = spawn(process.execPath, [fileURLToPath(new URL('./browser-fixture.mjs', import.meta.url))], { stdio: ['ignore', 'pipe', 'pipe'] })
+  fixture = spawn(process.execPath, [fileURLToPath(new URL('../browser-fixture.mjs', import.meta.url))], { stdio: ['ignore', 'pipe', 'pipe'] })
   fixture.stderr.on('data', chunk => process.stderr.write(chunk))
   fixture.on('exit', code => { fixtureExit = code })
   const url = await new Promise((resolve, reject) => {
@@ -66,7 +66,7 @@ after(async () => {
   fixture?.kill('SIGTERM')
 })
 
-const chartVendor = readFileSync(new URL('../vendor/lightweight-charts.standalone.production.js', import.meta.url), 'utf8')
+const chartVendor = readFileSync(new URL('../../vendor/lightweight-charts.standalone.production.js', import.meta.url), 'utf8')
 
 test('详情分时圆点使用主线坐标，日K可视范围变化重算高低点', async () => {
   const tab = await context.newPage()

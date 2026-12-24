@@ -14,10 +14,10 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) {
     : join(process.env.DSH_REAL_HOME, '.cache', 'ms-playwright')
 }
 const { chromium } = await import('playwright')
-const { browserEnv } = await import('./browser-env.mjs')
+const { browserEnv } = await import('../browser-env.mjs')
 
-const VENDOR = fileURLToPath(new URL('../vendor/lightweight-charts.standalone.production.js', import.meta.url))
-const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
+const VENDOR = fileURLToPath(new URL('../../vendor/lightweight-charts.standalone.production.js', import.meta.url))
+const source = await readFile(new URL('../../src/client.js', import.meta.url), 'utf8')
 let plugin
 const window = { __ModuleLoader__: { load: entry => { plugin = entry.factory(() => ({})) } } }
 vm.runInNewContext(source, { window, console, fetch: () => {}, AbortController, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto })

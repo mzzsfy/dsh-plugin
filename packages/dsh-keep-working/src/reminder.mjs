@@ -22,12 +22,9 @@ export function createNotice(createUserMessage, text, { summary = '未结案提�
   })
 }
 
-/** 进程级工具调用计数:宿主没有单独的工具事件面,订阅 session/event 自己数,按会话 id 记。 */
-const TOOL_COUNTER = Symbol.for('@mzzsfy/dsh-keep-working/reminder-tool-count')
-
 /**
  * 游标。sinceTools 是同一个观测点上一轮读到的"自上次提醒以来的工具调用次数",
- * 把会话级累计计数换算成本轮增量。
+ * 把当前代理累计计数换算成本轮增量。
  */
 export function createReminderState() {
   return { baseline: undefined, lastSeen: undefined, fired: 0, sinceTools: 0, toolBaseline: 0 }
@@ -68,11 +65,6 @@ export function advanceReminder(state, totalTokens, toolCalls, threshold, floorT
   }
 }
 
-function toolCounters() {
-  globalThis[TOOL_COUNTER] ??= new Map()
-  return globalThis[TOOL_COUNTER]
-}
-
 /**
  * 按 agent 挂载提醒;返回撤销函数。
  *
@@ -81,7 +73,6 @@ function toolCounters() {
  */
 export function attachReminder({ ctx, createUserMessage, readConfig, readOverrides }) {
   const currentConfig = () => resolveConfig(readConfig?.(), readOverrides?.())
-  const states = new WeakMap()
   const disposers = new Map()
 
   const disposeAgent = (agent) => {
@@ -90,19 +81,21 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
     try { dispose?.() } catch { /* 卸载期间的清理失败不影响其余 agent */ }
   }
 
-  const onCreated = ctx.on('agent/created', ({ agent }) => {
+  function mount(agent) {
     const agentCtx = agent?.ctx
-    if (typeof agentCtx?.effect !== 'function' || typeof agentCtx?.on !== 'function') return
+    if (disposers.has(agent) || typeof agentCtx?.effect !== 'function' || typeof agentCtx?.on !== 'function') return
     const sessionId = agent.session?.id
-    const counters = toolCounters()
+    let toolCallCount = 0
+    let state = createReminderState()
     const dispose = agentCtx.effect(
       () => {
         const offCall = agentCtx.on('session/event', (session, event) => {
           if (event?.type !== 'tool/call' || session?.id !== sessionId) return
-          counters.set(sessionId, (counters.get(sessionId) ?? 0) + 1)
+          toolCallCount++
         })
         const offStep = agentCtx.on('agent/pre-step', async (payload, next) => {
           const decision = await next()
+          if (!disposers.has(agent)) return decision
           // 被拒的步骤没有进入请求,不消耗提醒额度
           if (decision?.kind === 'reject') return decision
           if (payload?.signal?.aborted) return decision
@@ -126,8 +119,6 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
           } catch {
             return decision
           }
-          const state = states.get(agent) ?? createReminderState()
-          const toolCallCount = counters.get(sessionId) ?? 0
           const toolBaseline = state.toolBaseline ?? 0
           const toolCallsSinceLast = Math.max(0, toolCallCount - toolBaseline)
           const reanchored = state.baseline !== undefined
@@ -140,10 +131,10 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
             config.closureReminderFloorTokens,
             config.closureReminderToolCalls,
           )
-          states.set(agent, {
+          state = {
             ...step.state,
             toolBaseline: step.fire || reanchored ? toolCallCount : toolBaseline,
-          })
+          }
           if (!step.fire) return decision
           // 只把提醒合并进当前实际步骤,不改原数组,也不开新步
           try {
@@ -156,6 +147,7 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
           }
         })
         return () => {
+          disposers.delete(agent)
           offCall?.()
           offStep?.()
         }
@@ -163,10 +155,19 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
       'keep-working reminder',
     )
     disposers.set(agent, dispose)
-  })
+  }
+  const onCreated = ctx.on('agent/created', ({ agent }) => mount(agent))
+  const onDisposed = ctx.on('agent/disposed', ({ agent }) => disposeAgent(agent))
+  for (const agent of ctx.agents?.list?.() ?? []) {
+    // 宿主先释放作用域，待数据关闭后才从列表摘除代理。
+    try { mount(agent) } catch (error) {
+      if (error?.code !== 'INACTIVE_EFFECT') throw error
+    }
+  }
 
   return () => {
     onCreated?.()
+    onDisposed?.()
     for (const agent of [...disposers.keys()]) disposeAgent(agent)
   }
 }

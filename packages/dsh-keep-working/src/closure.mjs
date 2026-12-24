@@ -129,13 +129,25 @@ export function turnSnapshot(events, turn) {
   return {
     slice, tailText: assistantText(slice[last]?.data?.message), initiator: initiatorIn(slice),
     steered: notice !== -1, truncated,
-    // 宿主把早先的截断保留到 turn/end。只有后续步骤再次真正撞限才算新截断。
+    // 先前截断已经续过，不再为它向同一回合追加通知。
     handledTruncation: notice > last || (!truncated && (notice !== -1 || slice.some(isTruncated))),
   }
 }
 
+/** 只看尚无后续 assistant 消息接收的末批工具结果。 */
+export function hasUnconsumedToolResult({ slice }, callId) {
+  for (let index = slice.length - 1; index >= 0; index -= 1) {
+    const event = slice[index]
+    if (event?.type === 'assistant/message') break
+    if (event?.type === 'tool/result' && (callId === undefined || event.data?.message?.toolCallId === callId)) return true
+  }
+  return false
+}
+
 export function handledAtStop(snapshot, kind) {
-  return (kind === 'completed' && snapshot.steered) || (kind === 'max-tokens' && snapshot.handledTruncation)
+  // 宿主保留早先的截断，可能直接在工具执行后停轮，结果还没交给模型。
+  return (kind === 'completed' && snapshot.steered) ||
+    (kind === 'max-tokens' && snapshot.handledTruncation && !hasUnconsumedToolResult(snapshot))
 }
 
 /**

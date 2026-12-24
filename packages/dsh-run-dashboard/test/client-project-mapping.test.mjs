@@ -109,7 +109,7 @@ function makeState({ target = { targetId: 't-ssh', name: '商城主机', type: '
   const state = {
     ...openedState({
       workspace: { id: 'w1', path: '/work/a', title: '工作区' },
-      configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, targetId: target.targetId }],
+      configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, targetId: target.targetId, options: { cwd: '/srv/shop' } }],
       groups: [],
       targets: [target],
       base: null,
@@ -154,7 +154,7 @@ test('远程映射: 默认展示不上传提示, 展开后才可选文件且不�
   assert.deepEqual(requests, [], '仅输入不会触发上传或预览')
   assert.deepEqual(state.drafts.get('cfg-a'), applyEdit(openedState({
     workspace: { id: 'w1', path: '/work/a', title: '工作区' },
-    configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, targetId: 't-ssh' }],
+    configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, targetId: 't-ssh', options: { cwd: '/srv/shop' } }],
     groups: [],
     targets: [{ targetId: 't-ssh', name: '商城主机', type: 'ssh', cwd: '/srv/shop' }],
     base: null,
@@ -181,7 +181,7 @@ test('远程映射: 预览按服务端字节排序返回后仍可确认, 传回�
   await view.click(view.el('[data-role="project-mapping-preview-action"]'))
   assert.ok(view.el('[data-role="project-mapping-preview"]') !== null, '排序后的预览仍显示')
   await view.click(view.el('[data-role="project-mapping-confirm"]'))
-  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', action: 'confirm', paths: ['a.js', 'z.js'], revision: 'revision-1' })
+  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', cwd: '/srv/shop', action: 'confirm', paths: ['a.js', 'z.js'], revision: 'revision-1' })
 })
 
 test('远程映射: 预览后改输入失效, 重新检查后确认传回原 paths 与 revision', async t => {
@@ -200,7 +200,7 @@ test('远程映射: 预览后改输入失效, 重新检查后确认传回原 pat
   await view.click(view.el('[data-role="project-mapping-enable"]'))
   await view.type(view.el('[data-role="project-mapping-paths"]'), 'package.json\nsrc/index.js')
   await view.click(view.el('[data-role="project-mapping-preview-action"]'))
-  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', action: 'preview', paths: ['package.json', 'src/index.js'] })
+  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', cwd: '/srv/shop', action: 'preview', paths: ['package.json', 'src/index.js'] })
   assert.ok(view.el('[data-role="project-mapping-preview"]') !== null, '有预览')
   assert.match(view.text(), /12\.0 KiB/)
   assert.match(view.text(), /远端独立副本/)
@@ -208,9 +208,9 @@ test('远程映射: 预览后改输入失效, 重新检查后确认传回原 pat
   await view.type(paths, 'package.json\nsrc/index.js\nREADME.md')
   assert.equal(view.el('[data-role="project-mapping-preview"]'), null, '改动后预览立即失效')
   await view.click(view.el('[data-role="project-mapping-preview-action"]'))
-  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', action: 'preview', paths: ['package.json', 'src/index.js', 'README.md'] })
+  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', cwd: '/srv/shop', action: 'preview', paths: ['package.json', 'src/index.js', 'README.md'] })
   await view.click(view.el('[data-role="project-mapping-confirm"]'))
-  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', action: 'confirm', paths: ['package.json', 'src/index.js', 'README.md'], revision: 'revision-1' })
+  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', cwd: '/srv/shop', action: 'confirm', paths: ['package.json', 'src/index.js', 'README.md'], revision: 'revision-1' })
 })
 
 test('远程映射: 已启用可修改或关闭, 成功写入后刷新目录且草稿不变', async t => {
@@ -239,7 +239,7 @@ test('远程映射: 已启用可修改或关闭, 成功写入后刷新目录且�
   await view.click(view.el('[data-role="project-mapping-cancel"]'))
   assert.match(view.text(), /已启用 1 个文件/)
   await view.click(view.el('[data-role="project-mapping-disable"]'))
-  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', action: 'disable' })
+  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', cwd: '/srv/shop', action: 'disable' })
   assert.equal(refreshes, 1, '关闭成功后刷新目录')
   assert.deepEqual(state.drafts.get('cfg-a'), before, '关闭不改草稿')
   state.targets[0] = { targetId: 't-ssh', name: '商城主机', type: 'ssh', cwd: '/srv/shop', projectMapping: { paths: ['package.json'] } }
@@ -248,7 +248,7 @@ test('远程映射: 已启用可修改或关闭, 成功写入后刷新目录且�
   await view.type(view.el('[data-role="project-mapping-paths"]'), 'package.json\nsrc/index.js')
   await view.click(view.el('[data-role="project-mapping-preview-action"]'))
   await view.click(view.el('[data-role="project-mapping-confirm"]'))
-  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', action: 'confirm', paths: ['package.json', 'src/index.js'], revision: 'revision-1' })
+  assert.deepEqual(requests.at(-1), { targetId: 't-ssh', cwd: '/srv/shop', action: 'confirm', paths: ['package.json', 'src/index.js'], revision: 'revision-1' })
   assert.equal(refreshes, 2, '修改成功后刷新目录')
   assert.deepEqual(state.drafts.get('cfg-a'), before, '修改映射不改配置草稿')
 })

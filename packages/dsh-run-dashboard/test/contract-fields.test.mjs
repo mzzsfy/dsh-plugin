@@ -25,7 +25,7 @@ const sortedKeys = (value) => Object.keys(value).sort()
 // 本机 local 目标的 ID 由它绑定的 SDK 条目决定,设置里没绑 SDK 就是空参数
 const LOCAL_TARGET_ID = targetIdOf('local', {})
 const SETTINGS_WITH_LOCAL = {
-  version: 1,
+  version: 2,
   targets: [{ targetId: LOCAL_TARGET_ID, type: 'local', name: '本机' }],
   sdks: [],
 }
@@ -269,7 +269,7 @@ test('契约:environments 的 wsl 与 docker 两段都带 reason', async () => {
 
 test('契约:environments 的 remote 段每项都带 reason 且可用时为 null', async () => {
   const settings = {
-    version: 1,
+    version: 2,
     targets: [{ targetId: REMOTE_TARGET_ID, type: 'docker-remote', name: '远端', ...REMOTE_PARAMS }],
     sdks: [],
   }

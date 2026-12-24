@@ -40,6 +40,7 @@ const TARGET_TYPE = 'wslc'
 const TARGET_IMAGE = 'node:24-alpine'
 // wsl 系目标只在 Windows 宿主可用(产品按平台判 platform-unsupported);非 win32 上整组流程无法成立
 const WSL_ONLY_SKIP = process.platform === 'win32' ? false : 'wsl 目标只在 Windows 宿主可用'
+const TARGET_IMAGE_B = 'node:22-alpine'
 const CONTAINER_WORK_A = '/acc04/a'
 const CONTAINER_WORK_B = '/acc04/b'
 
@@ -125,7 +126,7 @@ const withFixture = async (fn, inspectCarrier = async (_, args) => {
   await writeFile(join(mirrorA, 'writer.mjs'), RESIDENT_WRITER)
   await writeFile(join(mirrorB, 'writer.mjs'), mirrorWriterOf(PARAM_EXIT_B))
   const settingsStore = createSettingsStore({ dataDir })
-  const first = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE, cwd: CONTAINER_WORK_A }])
+  const first = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE }])
   assert.equal(first.ok, true, JSON.stringify(first))
   const binding = { targetId: first.targetIds[0] }
   // 配置每次读取都按当前绑定重建:场景改写 binding.targetId 就等于在账本上改了绑定
@@ -136,7 +137,7 @@ const withFixture = async (fn, inspectCarrier = async (_, args) => {
       targetId: binding.targetId,
       command: 'node',
       args: ['writer.mjs'],
-      options: { cwd: workspace, env: {} },
+      options: { cwd: CONTAINER_WORK_A, env: {} },
       order: 0,
       group: null,
       hidden: false,
@@ -148,7 +149,7 @@ const withFixture = async (fn, inspectCarrier = async (_, args) => {
       targetId: binding.targetId,
       command: 'node',
       args: ['-e', 'setInterval(() => {}, 1000)'],
-      options: { cwd: workspace, env: {} },
+      options: { cwd: CONTAINER_WORK_A, env: {} },
       order: 1,
       group: null,
       hidden: false,
@@ -162,7 +163,8 @@ const withFixture = async (fn, inspectCarrier = async (_, args) => {
       // run:按目标参数的容器工作目录找到宿主挂载目录里的同名脚本
       const cwdIndex = spec.argv.indexOf('-w')
       const containerWork = cwdIndex >= 0 ? spec.argv[cwdIndex + 1] : CONTAINER_WORK_A
-      const script = join(hostMountOf(containerWork, mountRoot), 'writer.mjs')
+      const image = cwdIndex >= 0 ? spec.argv[cwdIndex + 2] : TARGET_IMAGE
+      const script = join(hostMountOf(image === TARGET_IMAGE_B ? CONTAINER_WORK_B : containerWork, mountRoot), 'writer.mjs')
       return { ...spec, argv: [process.execPath, script] }
     },
   })
@@ -205,13 +207,13 @@ test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例�
     const runId = started.runId
 
     // 改名:设置页改名就是同参数 upsert,名称不参与 ID 哈希
-    const renamed = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE, cwd: CONTAINER_WORK_A, name: '改名后的目标' }])
+    const renamed = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE, name: '改名后的目标' }])
     assert.equal(renamed.ok, true, JSON.stringify(renamed))
     assert.equal(renamed.targetIds[0], binding.targetId, '改名不改变目标 ID')
     // 删除后按原参数重建:参数决定 ID,重建得到同一个 ID,配置的引用依旧有效
     const removed = await settingsStore.removeTarget(binding.targetId)
     assert.equal(removed.ok, true, JSON.stringify(removed))
-    const rebuilt = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE, cwd: CONTAINER_WORK_A }])
+    const rebuilt = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE }])
     assert.equal(rebuilt.ok, true, JSON.stringify(rebuilt))
     assert.equal(rebuilt.targetIds[0], binding.targetId, '同参数重建得到同一个目标 ID')
 
@@ -409,7 +411,7 @@ test('ACC-SETTINGS-04 改绑定与参数:新一轮启动执行新目标,运行�
     const runId = started.runId
 
     // 修改:另一套参数(容器工作目录指向 B)入册,并把配置的绑定改过去
-    const added = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE, cwd: CONTAINER_WORK_B }])
+    const added = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE_B }])
     assert.equal(added.ok, true, JSON.stringify(added))
     const nextTargetId = added.targetIds[0]
     assert.notEqual(nextTargetId, binding.targetId, '参数不同就是另一条目标')

@@ -2,6 +2,7 @@
 import { posix } from 'node:path'
 import { resolveSdkCommand, sdkProfileOf } from '../model/sdk-profile.js'
 import { buildInvocation, mergeEnv, newCarrierInstance, posixQuote, resolveConfigTarget, stopCarrierArgv } from './targets.mjs'
+import { projectRootOf } from './remote-project.mjs'
 import { localSdkProgram, sdkInvocation } from './sdk-launcher.mjs'
 import { sshControl } from './ssh.mjs'
 
@@ -59,7 +60,9 @@ export async function probeSdk({ settings, sdkId, launch, processes, passwordOf,
   try {
     const raw = target.type === 'local'
       ? sdkInvocation(command, spec.args, { cwd: sdk.binDir, env: mergeEnv({ base: process.env, sdk, overrides: {}, platform }) })
+      // 版本探测不属于任何一次运行:用目标默认根当工作目录
       : buildInvocation({ target, sdk, instance, platform, hostEnv: process.env, envOverrides: sdk.env ?? {},
+          targetCwd: projectRootOf(target, undefined), mountRoot: projectRootOf(target, undefined),
           composed: [command, ...spec.args].map(posixQuote).join(' ') })
     const invocation = await processes.materializeInvocation(instance, raw, 'version')
     if (deadline.aborted) return unavailable

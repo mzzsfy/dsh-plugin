@@ -186,9 +186,13 @@ export function applyRunFrame(runs, frame) {
     const next = [...runs]
     // 旧代次的晚到帧不能把新代次盖回去
     if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs
-    next[index] = runs[index].runSeq === runSeq
-      ? { ...runs[index], ...record }
-      : { ...runs[index], ...record, remoteLog: false, logPath: null, logOriginUnknown: true }
+    const prior = runs[index]
+    // 失败详情只属于当次失败，重跑或状态变化后不能合并上一轮的退出码。
+    const changed = prior.runSeq !== runSeq || (record.state !== undefined && prior.state !== record.state)
+    const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null
+    next[index] = prior.runSeq === runSeq
+      ? { ...prior, ...details, ...record }
+      : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true }
     return next
   }
   if (frame.kind === 'end') {

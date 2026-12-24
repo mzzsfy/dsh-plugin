@@ -2244,7 +2244,10 @@ test('ACC-WS-78 外部改盘仅在重载、关闭编辑器和重新展开后更�
   for (const [i, action] of actions.entries()) {
     if (i === 1) {
       await plugin.click(doc.querySelector('[data-role="open-configs"]'))
-      await plugin.click(doc.querySelector('[data-editor-action="new"]'))
+      const add = () => doc.querySelector('[data-editor-action="new"]:enabled')
+      for (let n = 0; n < 100 && !add(); n++) await plugin.refresh()
+      assert.ok(add(), '等待异步磁盘读取完成，编辑器才能新建')
+      await plugin.click(add())
       for (let n = 0; n < 100 && !buttonByText(doc, '取消')?.matches(':enabled'); n++) await plugin.refresh()
       assert.ok(buttonByText(doc, '取消')?.matches(':enabled'), '编辑器完成读取后再模拟外部修改')
     }

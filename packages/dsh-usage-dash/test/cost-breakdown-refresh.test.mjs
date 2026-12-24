@@ -20,7 +20,7 @@ function mount({ byId = byIdFixture, projections = {}, service = null, clientCtx
   const effects = []
   const h = (type, props) => ({ type, props })
   const component = new Function(
-    'useRef', 'useEffect', 'h', 'sessionsClient', 'clientCtx', 'subagentHoursOf', 'subagentDescendantIds', 'costPanelModelOf', 'CostBreakdownSections',
+    'useRef', 'useEffect', 'h', 'sessionsClient', 'clientCtx', 'subagentHoursOf', 'subagentDescendantIds', 'costPanelModelOf', 'CostBreakdownSections', 'browserTimeZone',
     `return (${SOURCE})`,
   )(
     (value) => ({ current: value }),
@@ -32,6 +32,7 @@ function mount({ byId = byIdFixture, projections = {}, service = null, clientCtx
     core.subagentDescendantIds,
     core.costPanelModelOf,
     (props) => ({ type: 'sections', props }),
+    () => 'UTC',
   )
   const render = () => {
     const tree = component({ usage: null, modelUsage: null, rules: [], t: (key) => key, sessionId: 'A', useSessions })

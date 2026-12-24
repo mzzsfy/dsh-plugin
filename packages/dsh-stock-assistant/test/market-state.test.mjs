@@ -19,7 +19,8 @@ const TRADING_AT = {
 }
 // 7×24 市场不参与时段判定: 周末、凌晨都恒为交易中
 const CONTINUOUS = Object.keys(MARKET_META).filter(market => MARKET_META[market].continuous)
-const EQUITY = Object.keys(MARKET_META).filter(market => !MARKET_META[market].continuous)
+// 有统一时段的股票市场: 合成市场(OTHER)的时段无法按单一交易日描述, 状态恒为未知, 不参与这两项判定
+const EQUITY = Object.keys(MARKET_META).filter(market => !MARKET_META[market].continuous && !MARKET_META[market].composite)
 
 test('P2-52 股票市场按自身时区判定交易中', () => {
   assert.deepEqual(EQUITY, Object.keys(TRADING_AT), '股票市场全覆盖')

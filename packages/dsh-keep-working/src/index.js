@@ -212,7 +212,7 @@ export async function apply(ctx, config) {
     engine = undefined
     section = undefined
     try {
-      activeEngine?.dispose()
+      activeEngine?.dispose(!final || remaining > 0)
       if (streams.engine === activeEngine) streams.engine = undefined
     } finally {
       removeSection?.()
@@ -305,8 +305,14 @@ export async function apply(ctx, config) {
   }
 
   try {
-    // Cordis 重启和最终卸载都在 UNLOADING 清理，只有最终卸载会事先清空 uid。
-    ctx.effect(() => () => stopRuntime(!setupComplete || ctx.fiber?.uid === null), 'keep-working lifecycle')
+    // 文件热替换先从 registry 删除模块；正常停用先销毁 fiber。清理 effect 时已无法区分。
+    let replacing = false
+    ctx.on('internal/plugin', fiber => {
+      if (fiber === ctx.fiber && fiber.uid === null && fiber.runtime) {
+        replacing = ctx.registry.has(fiber.runtime.callback) === false
+      }
+    }, { global: true })
+    ctx.effect(() => () => stopRuntime(!setupComplete || (ctx.fiber?.uid === null && !replacing)), 'keep-working lifecycle')
     const resolved = currentConfig()
     appliedConfig = resolved
     const promptApi = ctx.get('systemPrompt')
@@ -322,7 +328,7 @@ export async function apply(ctx, config) {
     engine = createEngine({ ctx, config: resolved, createUserMessage, probe: probeConnectivity, journal, journalState: streams.journalState })
     streams.stopScan?.(true)
     streams.stopScan = stopScan
-    streams.engine?.dispose()
+    streams.engine?.dispose(true)
     streams.engine = engine
     engine.attach()
     ctx.effect(

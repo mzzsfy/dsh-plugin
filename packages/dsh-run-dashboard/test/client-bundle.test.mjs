@@ -23,6 +23,15 @@ test('装载:exports["./client"] 指向已构建产物,产物目录随包发布'
   assert.equal(manifest.dependencies?.esbuild, undefined)
 })
 
+test('分发：构建和专项测试命令引用的脚本全部随包交付', async () => {
+  for (const [name, command] of Object.entries(manifest.scripts)) {
+    const script = command.match(/^node (scripts\/\S+\.mjs)(?: |$)/)?.[1]
+    if (!script) continue
+    assert.ok(manifest.files.includes(script) || manifest.files.includes(dirname(script)), `${name} 缺少 ${script}`)
+    await readFile(join(PACKAGE_ROOT, script))
+  }
+})
+
 test('装载:产物与源码同步,重复构建结果一致', async () => {
   const result = await checkClient()
   assert.equal(result.ok, true, `产物不同步: ${result.reason}`)

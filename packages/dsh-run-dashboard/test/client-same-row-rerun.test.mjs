@@ -26,12 +26,23 @@ async function mount(t, { queued = false, late = null } = {}) {
   await plugin.refresh()
   await plugin.click(q('.rd-ball'))
   await plugin.click(q('.rd-row[data-config-id="test"]'))
-  return { plugin, q, start: () => plugin.click(q('.rd-row [data-action="run"]')), advance: async (source = null) => {
+  return { plugin, q, fail: async () => {
+    run = { ...current, state: 'failed-exit', failureStage: '退出', exitCode: 7 }
+    await plugin.emitFrame({ kind: 'state', runId: run.runId, runSeq: run.runSeq, state: run.state, failureMark: run.state })
+  }, start: () => plugin.click(q('.rd-row [data-action="run"]')), advance: async (source = null) => {
     run = current
     if (source) return plugin.deliverRaw(source, 'message', { data: JSON.stringify({ kind: 'state', ...run }) })
     await plugin.emitFrame({ kind: 'state', ...run })
   } }
 }
+
+test('选中记录实时失败后补齐本代退出码，不沿用上代的退出码', async t => {
+  const { plugin, q, start, fail } = await mount(t)
+  await start()
+  await fail()
+  await plugin.refresh()
+  assert.match(q('.rd-log-tail')?.textContent ?? '', /失败阶段：退出；退出码 7/)
+})
 
 test('同一行再次运行：旧代退出后不切行，接受新代并持续跟随新流', async t => {
   const { plugin, q, start } = await mount(t)

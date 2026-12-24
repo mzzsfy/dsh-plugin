@@ -239,10 +239,11 @@ test('ACC-AGENT-25 写入位置之后追加再多行也不计入:totalBytes 与 
     const runId = started.runId
     assert.ok(await waitFor(() => fx.service.recordOf(runId)?.state === 'running'), '进入 running')
     fx.host.spawned[0].push('base\n')
-    assert.ok(await waitFor(async () => {
+    const readable = await waitFor(async () => {
       const page = await fx.inv({ action: 'log', runId })
       return page.ok !== false && page.totalBytes > 0 ? page : null
-    }), '日志可读')
+    })
+    assert.ok(readable, `日志可读 记录=${JSON.stringify({ cleared: fx.service.recordOf(runId)?.cleared, state: fx.service.recordOf(runId)?.state, runSeq: fx.service.recordOf(runId)?.runSeq })}`)
 
     // 已放弃确认(与第一例同手法)之后,外部在写入位置之后追加多行
     fx.service.processes.stopGracefully = async () => ({ ok: false, reason: 'signal-failed' })

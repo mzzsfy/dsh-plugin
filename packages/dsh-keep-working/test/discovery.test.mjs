@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, writeFile, utimes } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -347,4 +347,79 @@ test('没有持久层服务且工作区索引为空或缺项时，交回会话�
     const items = [{ id: 'hit', mtimeMs: NOW }, { id: 'miss', mtimeMs: NOW }]
     assert.equal(await listFreshSessions(ctx, config, NOW, () => ({ items })), undefined)
   }
+})
+
+async function persistenceHome(t) {
+  const home = await mkdtemp(join(tmpdir(), 'keep-working-persistence-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  return home
+}
+
+test('持久层列出后产物换代，按原会话重试获取新路径，仍按修改时间筛选', async t => {
+  const home = await persistenceHome(t)
+  const paths = {
+    fresh: await makeArtifact(home, 'project', 'fresh', { mtimeMs: NOW - config.freshMs }),
+    stale: await makeArtifact(home, 'project', 'stale', { mtimeMs: NOW - config.freshMs - 1_000 }),
+  }
+  let attempts = 0
+  const persistence = {
+    list: async () => [
+      { header: { id: 'fresh', agentPreset: 'default' }, location: { path: join(home, 'gone.jsonl') }, sizeBytes: 9 },
+      { header: { id: 'stale' } },
+    ],
+    async stat(id) {
+      if (id === 'fresh' && ++attempts === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      return { header: { id, agentPreset: 'default' }, location: { path: paths[id] } }
+    },
+  }
+  const ctx = { get: name => name === 'sessionPersistence' ? persistence : undefined }
+  const found = await listFreshSessions(ctx, config, NOW, () => undefined)
+  assert.deepEqual(found.items.map(({ id, presetId, mtimeMs, sizeBytes }) => [id, presetId, mtimeMs, sizeBytes]), [
+    ['fresh', 'default', NOW - config.freshMs, 1],
+  ])
+  assert.equal(attempts, 2)
+  assert.equal(found.source, 'persistence')
+})
+
+test('持久层缺路径或产物不可读且没有尾态查询时，有无可用候选均标记不完整', async t => {
+  const home = await persistenceHome(t)
+  const path = await makeArtifact(home, 'project', 'ok')
+  for (const snapshots of [[], [{ header: { id: 'ok' }, location: { path } }]]) {
+    for (const location of [undefined, { path: join(home, 'missing.jsonl') }, { path: home }]) {
+      const persistence = { list: async () => [...snapshots, { header: { id: 'unknown' }, location }] }
+      const ctx = { get: name => name === 'sessionPersistence' ? persistence : undefined }
+      const found = await listFreshSessions(ctx, config, NOW, () => undefined)
+      assert.equal(found.source, 'partial')
+      assert.deepEqual(found.items.map(item => item.id), snapshots.length ? ['ok'] : [])
+    }
+  }
+})
+
+test('持久层路径复查不能借用另一会话的时间或把子会话当作主会话', async t => {
+  const path = await makeArtifact(await persistenceHome(t), 'project', 'other')
+  const persistence = {
+    list: async () => ['wrong', 'child'].map(id => ({ header: { id } })),
+    stat: async id => ({ header: id === 'wrong' ? { id: 'other' } : { id, origin: 'subagent' }, location: { path } }),
+  }
+  const ctx = { get: name => name === 'sessionPersistence' ? persistence : undefined }
+  const found = await listFreshSessions(ctx, config, NOW, () => undefined)
+  assert.equal(found.source, 'partial')
+  assert.deepEqual(found.items, [])
+})
+
+test('会话产物复查时才在原路径落盘，按实际修改时间保留候选', async t => {
+  const home = await persistenceHome(t)
+  const snapshot = { header: { id: 'pending' }, location: { path: join(home, 'session.jsonl') } }
+  const persistence = {
+    list: async () => [snapshot],
+    async stat() {
+      await writeFile(snapshot.location.path, 'x')
+      await utimes(snapshot.location.path, new Date(NOW), new Date(NOW))
+      return snapshot
+    },
+  }
+  const ctx = { get: name => name === 'sessionPersistence' ? persistence : undefined }
+  const found = await listFreshSessions(ctx, config, NOW, () => undefined)
+  assert.deepEqual(found.items.map(item => item.id), ['pending'])
+  assert.equal(found.source, 'persistence')
 })

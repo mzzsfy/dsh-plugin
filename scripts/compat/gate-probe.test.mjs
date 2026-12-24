@@ -50,6 +50,24 @@ test('无 cookie 401 且带 cookie 200 判通过', async () => {
   }
 })
 
+test('运行看板探测实际健康路由，带 cookie 时空路由和服务异常不能算通过', async () => {
+  let status = 200
+  const { server, base } = await serve((req, res) => {
+    res.writeHead(!req.headers.cookie ? 401 : req.url === '/api/dsh-run-dashboard/health' ? status : 404)
+    res.end()
+  })
+  try {
+    for (const code of [200, 404, 500]) {
+      status = code
+      const result = await probeHostGate({ base, cookie: 'session=good', packages: ['dsh-run-dashboard'] })
+      assert.equal(result.rows[0].auth, code)
+      assert.equal(result.ok, code === 200)
+    }
+  } finally {
+    server.close()
+  }
+})
+
 test('无 cookie 漏成 200 判失败', async () => {
   const { server, base } = await serve((req, res) => {
     res.writeHead(200)

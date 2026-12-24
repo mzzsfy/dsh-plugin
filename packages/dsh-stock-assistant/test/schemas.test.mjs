@@ -15,7 +15,7 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   assert.deepEqual(control.providers.map(p => p.adapterId).sort(), ['binance', 'eastmoney', 'lbank', 'sina', 'tencent', 'xueqiu'])
   for (const p of control.providers) { assert.equal(p.credentialRef, null, '默认实例不需要凭据'); assert.ok(p.budget.requestsPerMinute > 0) }
   // 板块只有新浪有沪深这一份数据: 两条市场路由, 其他市场没有板源因而不建路由
-  assert.equal(control.routes.length, EQUITY.length * 5 + 8 + 1 + 2, '股票五能力 + 两个虚拟币市场各四能力 + 一条全局快讯 + 沪深各一条板块')
+  assert.equal(control.routes.length, EQUITY.length * 5 + 8 + 1 + 2 + 5, '股票五能力 + 两个虚拟币市场各四能力 + 一条全局快讯 + 沪深各一条板块 + 其他市场五能力')
   const flowRoutes = control.routes.filter(route => route.capability === 'flow')
   assert.deepEqual(flowRoutes.map(r => r.market).sort(), ['XSHE', 'XSHG'], '板块只覆盖沪深')
   assert.deepEqual(flowRoutes.map(r => r.primaryInstanceId), ['sn-backup', 'sn-backup'])
@@ -58,6 +58,14 @@ test('初始控制状态内置免凭据默认实例与全市场能力路由', ()
   const backupOf = m => control.providers.find(p => p.adapterId === (m === 'XNAS' || m === 'XNYS' ? 'xueqiu' : 'sina')).id
   assert.ok(quoteBackups.every(route => route.fallbackInstanceIds[0] === backupOf(route.market)), '沪深港备新浪、美股备雪球')
   assert.ok(quoteBackups.every(route => BACKUP_MARKETS.includes(route.market)))
+
+  // 推荐配置(应用推荐配置写入的矩阵)必须带上其他市场, 且五项能力都指向声明了 OTHER 的东财
+  const otherRoutes = control.routes.filter(route => route.market === 'OTHER')
+  assert.deepEqual(otherRoutes.map(route => route.capability).sort(), ['catalog', 'kline', 'quotes', 'search', 'trend'], '其他市场五能力齐备')
+  for (const route of otherRoutes) {
+    assert.equal(control.providers.find(p => p.id === route.primaryInstanceId)?.adapterId, 'eastmoney', `OTHER/${route.capability} 主源为东财`)
+    assert.equal(route.instrument, undefined, '路由按市场分派, 不写品种')
+  }
   assert.ok(klineBackups.every(route => route.fallbackInstanceIds[0] === 'tx-backup'), 'K线备源为腾讯')
   assert.ok(klineBackups.every(route => ['XSHG', 'XSHE', 'XHKG'].includes(route.market)))
   assert.doesNotThrow(() => parseConfiguration({ providers: control.providers, routes: control.routes }))
@@ -76,7 +84,7 @@ test('capability 枚举含 kline 且 klineQuerySchema 校验与默认值', () =>
 })
 
 test('marketSchema 全市场且 routeSchema 引用同源', () => {
-  const markets = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON', 'BINANCE', 'LBANK']
+  const markets = ['XSHG', 'XSHE', 'XHKG', 'XNAS', 'XNYS', 'XJPX', 'XKRX', 'XLON', 'BINANCE', 'LBANK', 'OTHER']
   assert.deepEqual(marketSchema.options, markets)
   for (const m of markets) assert.doesNotThrow(() => parseConfiguration({ providers: [provider()], routes: [{ ...route('ts-one', m, 'quotes'), primaryInstanceId: 'ts-one' }] }))
   assert.throws(() => parseConfiguration({ providers: [provider()], routes: [route('ts-one', 'XAMEX', 'quotes')] }))

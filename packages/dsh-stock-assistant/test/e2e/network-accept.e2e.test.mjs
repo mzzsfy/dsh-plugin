@@ -1,13 +1,13 @@
-// 定向运行：node --test test/network-accept.test.mjs（包目录）。只连本次 listen(0) 产生的回环端口。
+// 定向运行：node --test test/e2e/network-accept.e2e.test.mjs（包目录）。只连本次 listen(0) 产生的回环端口。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
-import { networkFixture, STOCK, PEER } from './network-accept-fixture.mjs'
+import { networkFixture, STOCK, PEER } from '../network-accept-fixture.mjs'
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) process.env.PLAYWRIGHT_BROWSERS_PATH = join(process.env.DSH_REAL_HOME, ...(process.platform === 'win32' ? ['AppData', 'Local'] : ['.cache']), 'ms-playwright')
 const { chromium } = await import('playwright')
-const { browserEnv } = await import('./browser-env.mjs')
+const { browserEnv } = await import('../browser-env.mjs')
 const SECOND = 1000, WAIT = 12 * SECOND, QUIET = 1500
 const prefix = '/api/stock-assistant/'
 async function until(check, label) {

@@ -14,7 +14,7 @@ import { apply, name } from '../src/index.js'
 import { createService, logPathIn } from '../src/lib/service.mjs'
 import { createDeepSearch } from '../src/lib/deep-search.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
-import { createSettingsStore } from '../src/lib/settings.mjs'
+import { createSettingsStore, SETTINGS_VERSION, settingsPathOf } from '../src/lib/settings.mjs'
 import { isConfirmedTerminal } from '../src/lib/state.mjs'
 import { parseTasksText } from '../src/lib/jsonc.mjs'
 import { readSupplement } from '../src/lib/ledger.mjs'
@@ -45,6 +45,10 @@ function createFakeHost({ workspace }) {
       if (key === 'webServer') return webServer
       if (key === 'subprocess') return subprocess
       if (key === 'workspaceRegistry') return registry
+      if (key === 'tools') return { register(tool) {
+        services.set(tool.name, tool)
+        return () => services.delete(tool.name)
+      } }
       return undefined
     },
   }
@@ -68,6 +72,23 @@ function createFakeHost({ workspace }) {
   }
   return { ctx, webServer, registrations, services }
 }
+
+test('宿主工具从执行 Agent 的会话头解析已登记的工作区，不使用启动目录', async () => {
+  await withHarness(async ({ host, workspace }) => {
+    const tool = host.services.get('run_dashboard')
+    const scan = header => tool.execute({ action: 'scan' }, { agent: { session: { header } } })
+    const result = await scan({ id: 's-1' })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.deepEqual(result.unownedTasks, ['echo'])
+    // 子会话没有独立登记，使用它自己的工作区，不猜父会话的目录。
+    const child = { id: 'sub', origin: 'subagent', parentSession: 's-1', delegationDepth: 1 }
+    assert.deepEqual((await scan({ ...child, cwd: workspace })).unownedTasks, ['echo'])
+    for (const header of [undefined, child, { ...child, cwd: dirname(workspace) }, { id: 'unknown' }]) {
+      assert.equal((await scan(header)).reason, 'no-workspace')
+    }
+    assert.equal((await tool.execute({ action: 'list' }, {})).ok, true)
+  })
+})
 
 const withHarness = async (fn) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-'))
@@ -120,6 +141,61 @@ const getJson = async (url, init) => {
   const response = await fetch(url, init)
   return { status: response.status, body: await response.json() }
 }
+
+test('设置恢复只读修好的全局文件，目录、可用性和普通读取一致，不泄露连接密码', async () => {
+  await withHarness(async ({ base, dataDir }) => {
+    const file = settingsPathOf(dataDir)
+    const get = async path => (await getJson(`${base}/${path}`)).body
+    await mkdir(dataDir, { recursive: true })
+    await writeFile(file, '{')
+    const failed = await get('settings?recover=1')
+    assert.equal(failed.code, 'store/corrupted')
+    assert.equal(failed.path, file)
+    const repaired = JSON.stringify({
+      version: SETTINGS_VERSION,
+      targets: [{ name: '本地构建', type: 'docker-local', image: 'alpine' }],
+      dockerServers: [{ name: '远端', transport: 'ssh', sshHost: 'build.example', asEnvironment: true,
+        auth: 'password', username: 'test', port: 22, hostFingerprint: `SHA256:${'a'.repeat(43)}`, password: 'not-for-ui' }],
+      sdks: [{ sdkId: 'local', name: '本机测试', type: 'generic', binDir: dataDir }],
+      logMemoryLimitMiB: 8,
+    })
+    await writeFile(file, repaired)
+    const ordinary = await get('settings')
+    assert.deepEqual(Object.keys(ordinary).sort(), ['ok', 'settings'])
+    const result = await get('settings?recover=1')
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.settings, ordinary.settings)
+    assert.equal(result.hostPlatform, process.platform)
+    assert.deepEqual(result.targets, (await get('targets')).targets)
+    assert.equal(result.targets.length, 2)
+    assert.deepEqual(result.items, (await get('sdks')).items)
+    assert.equal(result.items[0].available, true)
+    assert.deepEqual(result.servers, (await get('docker-servers')).servers)
+    assert.equal(result.servers.find(server => server.name === '远端').passwordConfigured, false)
+    assert.deepEqual(result.sdkProfiles, (await get('sdk-profiles')).sdkProfiles)
+    assert.equal(JSON.stringify(result).includes('not-for-ui'), false)
+    assert.equal(await readFile(file, 'utf8'), repaired)
+  })
+})
+
+test('高版本全局设置不能由旧版面板读写或降级', async () => {
+  await withHarness(async ({ base, dataDir }) => {
+    const file = settingsPathOf(dataDir)
+    const future = JSON.stringify({ version: SETTINGS_VERSION + 1, targets: [], sdks: [], future: '保留' })
+    await mkdir(dataDir, { recursive: true })
+    await writeFile(file, future)
+    const { body } = await getJson(`${base}/settings?recover=1`)
+    assert.equal(body.code, 'store/corrupted')
+    assert.equal(body.path, file)
+    const save = await getJson(`${base}/settings`, {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: new URL(base).origin },
+      body: JSON.stringify({ logMemoryLimitMiB: 8 }),
+    })
+    assert.equal(save.body.code, 'store/corrupted')
+    assert.equal((await createSettingsStore({ dataDir }).upsertTargets([{ type: 'local' }])).ok, false)
+    assert.equal(await readFile(file, 'utf8'), future)
+  })
+})
 
 test('端到端:插件导出 name 与 apply,注册了前缀路由', async () => {
   await withHarness(async ({ host }) => {
@@ -1019,7 +1095,7 @@ test('动作:绑定的 SDK bin 不存在时目标不可运行', async () => {
     await writeFile(
       settingsFile,
       JSON.stringify({
-        version: 1,
+        version: 2,
         targets: [{ targetId, type: 'local', name: '缺SDK', sdkId: 'sdk-missing' }],
         sdks: [{ sdkId: 'sdk-missing', name: '缺', binDir: join(workspace, 'no-such-bin'), env: {} }],
       }),

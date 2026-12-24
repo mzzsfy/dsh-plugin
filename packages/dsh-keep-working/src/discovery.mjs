@@ -240,6 +240,12 @@ function readWorkspaceSessionHeaders(ctx) {
   }
 }
 
+async function statArtifact(path, signal) {
+  if (typeof path !== 'string' || path === '') return undefined
+  const { value } = await retryIO(() => stat(path), signal)
+  return value?.isFile() && Number.isFinite(value.mtimeMs) ? value : undefined
+}
+
 /** 按目录新鲜度筛选头部,仅查询少量候选且限制 stat 并发。 */
 export async function listFreshSessions(ctx, config, nowTime, scanDirectory = listFreshByDirectory, signal, trace = () => {}) {
   if (isAborted(signal)) return undefined
@@ -288,26 +294,39 @@ export async function listFreshSessions(ctx, config, nowTime, scanDirectory = li
   if (isAborted(signal) || !Array.isArray(snapshots)) return undefined
   try { trace(`持久层快照 ${snapshots.length} 个`) } catch {}
   const cutoff = nowTime - config.freshMs
+  let unknownTimes = 0
   const fresh = await mapBounded(snapshots, async (snapshot) => {
     const header = snapshot?.header
-    if (header === undefined || typeof header.id !== 'string' || header.id === '' || isDerivedSessionHeader(header)) return undefined
-    const path = snapshot?.location?.path
-    if (typeof path !== 'string' || path === '') return undefined
-    const infoResult = await retryIO(() => stat(path, { signal }), signal)
-    if (infoResult.cancelled || infoResult.error !== undefined) return undefined
-    const info = infoResult.value
-    if (isAborted(signal) || info.mtimeMs < cutoff) return undefined
+    if (typeof header?.id !== 'string' || header.id === '' || isDerivedSessionHeader(header)) return undefined
+    let info = await statArtifact(snapshot.location?.path, signal)
+    if (info === undefined && typeof persistence.stat === 'function') {
+      // 列举和读取之间产物可能换代或刚落盘，只复查同一会话。
+      const refreshed = (await retryIO(() => persistence.stat(header.id, { signal }), signal)).value
+      if (refreshed?.header?.id === header.id) {
+        if (isDerivedSessionHeader(refreshed.header)) return undefined
+        info = await statArtifact(refreshed.location?.path, signal)
+      }
+    }
+    if (isAborted(signal)) return undefined
+    if (info === undefined) {
+      // 创建时间不代表最后活动。由扫描队列在归档检查后按尾态判窗，不另做一次冷读。
+      unknownTimes += 1
+      if (typeof ctx.get('sessionQuery')?.observeSession !== 'function') return undefined
+    } else if (info.mtimeMs < cutoff) return undefined
     return normalizeCandidate({
       id: header.id,
       presetId: header.agentPreset,
-      mtimeMs: info.mtimeMs,
+      mtimeMs: info?.mtimeMs,
       eventCount: finiteNonNegative(snapshot.eventCount),
-      sizeBytes: finiteNonNegative(snapshot.sizeBytes) ?? info.size,
+      sizeBytes: info?.size ?? finiteNonNegative(snapshot.sizeBytes),
       priority: candidatePriority(ctx, header),
     })
   }, signal)
   if (fresh === undefined) return undefined
+  if (unknownTimes) {
+    try { trace(`持久层无法确认产物时间 ${unknownTimes} 个`) } catch {}
+  }
   const items = fresh.filter((item) => item !== undefined)
   sortCandidates(items)
-  return { items, source: 'persistence' }
+  return { items, source: unknownTimes ? 'partial' : 'persistence' }
 }

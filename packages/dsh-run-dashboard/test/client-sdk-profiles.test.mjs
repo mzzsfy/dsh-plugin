@@ -2,7 +2,7 @@
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
-import { disableAct, enableAct, installDom, loadReact, loadReactDom as loadReactDOM, settleOnce } from './helpers/real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom as loadReactDOM, settleOnce, tick } from './helpers/real-dom.mjs'
 import { createSettingsSection } from '../src/client-settings-view.js'
 import { createSdkProfiles, profileOfDraft, draftFromProfile } from '../src/client-sdk-profiles.js'
 
@@ -26,7 +26,7 @@ function createHarness({ sectionFactory, replyOf }) {
     return replyOf(path, init)
   }
   const h = React.createElement
-  const hooks = { useState: React.useState, useEffect: React.useEffect, useCallback: React.useCallback }
+  const hooks = { useState: React.useState, useEffect: React.useEffect, useCallback: React.useCallback, useRef: React.useRef }
   const Component = typeof sectionFactory === 'function' ? sectionFactory({ h, hooks, request, toolIcon: () => null }) : sectionFactory({ h, hooks, request, toolIcon: () => null })
   const host = dom.document.createElement('div')
   dom.document.body.appendChild(host)
@@ -43,7 +43,7 @@ function createHarness({ sectionFactory, replyOf }) {
     async mount() {
       await React.act(async () => {
         root.render(h(Component))
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 10)
       })
       await refresh()
     },
@@ -67,7 +67,7 @@ function createHarness({ sectionFactory, replyOf }) {
       assert.ok(node !== null && node !== undefined, '要点击的节点存在')
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        for (let index = 0; index < 10; index += 1) await tick()
       })
       await refresh()
     },
@@ -282,10 +282,9 @@ test('UI-04:唯一 SDK 页签内的命令模板直接成为安装版本的类型
     },
   })
   await view.mount()
-  assert.equal(view.calls.some((call) => call.path === '/sdk-profiles'), false, '未进入 SDK 类型页不请求')
-  const tabs = [...view.host.querySelectorAll('[role="tab"]')].filter(node => /SDK|运行库/.test(node.textContent))
-  assert.deepEqual(tabs.map(tab => tab.textContent), ['SDK'])
-  await view.click(tabs[0])
+  // SDK 分区是设置页第一个分区且默认停在这里:挂载即请求类型定义,且只请求一次
+  const tabs = [...view.host.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
+  assert.equal(/SDK/.test(tabs[0].textContent), true, '第一个页签是 SDK')
   assert.equal(view.calls.filter((call) => call.path === '/sdk-profiles' && call.method === 'GET').length, 1)
   assert.equal(view.field('sdk-type').querySelector('option[value="go"]').textContent, 'Go')
   assert.ok(view.field('sdk-templates').querySelector('summary'))

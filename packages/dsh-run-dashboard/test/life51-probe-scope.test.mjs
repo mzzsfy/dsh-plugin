@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { createService } from '../src/lib/service.mjs'
+import { createService, PROBE_BATCH_BOUND_MS } from '../src/lib/service.mjs'
 import { createRecord } from '../src/lib/record.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
@@ -68,4 +68,59 @@ test('ACC-LIFE-51 面板展开 probeWorkspace 只探测已加载工作区的未�
   assert.equal(restart.title, '重启')
   const stoppedTable = buttonTableOf({ state: 'stopped', gray: null })
   assert.equal(stoppedTable.find((entry) => entry.id === 'restart').enabled, false, '非 running 不可 restart')
+})
+
+test('面板与全局查询并发时只合并同一轮探测，另一工作区不被跳过', async t => {
+  const { service, seed } = await withFixture(t)
+  seed('local', 'w1')
+  seed('other', 'w2')
+  const first = Promise.withResolvers()
+  const calls = []
+  service.processes.probeExit = async runId => {
+    calls.push(runId)
+    return runId === 'local' ? first.promise : { state: 'exited', code: 0 }
+  }
+  const panel = service.probeWorkspace('w1')
+  const all = service.listReport()
+  first.resolve({ state: 'running' })
+  const [, rows] = await Promise.all([panel, all])
+  assert.deepEqual(calls.sort(), ['local', 'other'])
+  assert.equal(rows.find(row => row.runId === 'other').state, 'stopped')
+  assert.equal(service.recordOf('local').state, 'stop-unconfirmed-live')
+})
+
+test('重用记录后旧探测退出不能确认新一轮；新一轮独立探测', async t => {
+  const { service, seed } = await withFixture(t)
+  seed('same', 'w1')
+  const first = Promise.withResolvers()
+  let count = 0
+  service.processes.probeExit = async () => ++count === 1 ? first.promise : { state: 'running' }
+  const previous = service.probeWorkspace('w1')
+  service.store.replace({ ...service.recordOf('same'), runSeq: 3 })
+  const current = service.listReport()
+  first.resolve({ state: 'exited', code: 0 })
+  await Promise.all([previous, current])
+  assert.equal(service.recordOf('same').state, 'stop-unconfirmed-live')
+  assert.equal(count, 2)
+})
+
+test('探测超过墙钟预算只记录超时，迟到的退出回执不能推进状态', async t => {
+  const { service, seed } = await withFixture(t)
+  seed('slow', 'w1')
+  const slow = Promise.withResolvers()
+  service.processes.probeExit = () => slow.promise
+  const pending = service.probeWorkspace('w1')
+  const now = Date.now()
+  const clock = t.mock.method(Date, 'now', () => now + PROBE_BATCH_BOUND_MS + 1)
+  const guard = setTimeout(() => slow.resolve({ state: 'running' }), 1500)
+  try {
+    await pending
+    assert.match(service.recordOf('slow').history, /probe-timeout/)
+  } finally {
+    clock.mock.restore()
+    clearTimeout(guard)
+    slow.resolve({ state: 'exited', code: 0 })
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(service.recordOf('slow').state, 'stop-unconfirmed-live')
 })

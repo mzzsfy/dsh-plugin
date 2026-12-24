@@ -48,20 +48,6 @@ test('设置动作的常见内部 reason 给出中文恢复提示且不回显内
   }
 })
 
-test('环境探测常见失败 reason 给出中文恢复提示且不回显内部码', () => {
-  for (const [reason, expected] of [
-    ['ssh-unreachable', /无法连接远程主机.*重试/],
-    ['ssh-auth-failed', /SSH 认证失败.*用户名.*密码.*密钥/],
-    ['docker-missing', /没有可用 Docker.*安装并启动/],
-  ]) {
-    const text = settingsView.environmentFailureText({ reason, message: `raw ${reason} detail` })
-    assert.match(text, expected)
-    assert.doesNotMatch(text, new RegExp(reason))
-  }
-  assert.equal(settingsView.environmentFailureText({ reason: 'future-internal-code' }), '无法读取环境状态，请重新探测')
-  assert.equal(settingsView.environmentFailureText({ reason: '未找到 Docker 命令' }), '未找到 Docker 命令，请重新探测')
-})
-
 test('Windows 直接查询 WSL 列表和 Docker 服务端版本，按字典序返回发行版', async () => {
   const calls = []
   const run = async (file, args, options) => {

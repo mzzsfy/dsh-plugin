@@ -76,15 +76,15 @@ const buildFixture = async (dir) => {
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   await mkdir(dataDir, { recursive: true })
   const settingsStore = createSettingsStore({ dataDir })
-  const remote = await settingsStore.upsertTargets([{ type: 'docker-remote', sshHost: 'dev17', image: 'alpine', cwd: '/work' }])
+  const remote = await settingsStore.upsertTargets([{ type: 'docker-remote', sshHost: 'dev17', image: 'alpine' }])
   assert.equal(remote.ok, true, JSON.stringify(remote))
-  const local = await settingsStore.upsertTargets([{ type: 'docker-local', image: 'alpine', cwd: '/work' }])
+  const local = await settingsStore.upsertTargets([{ type: 'docker-local', image: 'alpine' }])
   assert.equal(local.ok, true, JSON.stringify(local))
   const remoteId = remote.targetIds[0]
   const localId = local.targetIds[0]
   const configs = [
     { configId: 'c-remote', label: '远端', targetId: remoteId, command: 'node', args: ['run.js'], options: { cwd: '${workspaceFolder}', env: {} }, order: 0, group: null, hidden: false },
-    { configId: 'c-local', label: '本机容器', targetId: localId, command: 'node', args: ['run.js'], options: { cwd: workspace, env: {} }, order: 1, group: null, hidden: false },
+    { configId: 'c-local', label: '本机容器', targetId: localId, command: 'node', args: ['run.js'], options: { cwd: '/work', env: {} }, order: 1, group: null, hidden: false },
   ]
   const loadWorkspace = async () => ({ ok: true, configs, groups: [] })
   const deps = {

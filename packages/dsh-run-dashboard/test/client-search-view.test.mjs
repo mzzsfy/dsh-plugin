@@ -31,6 +31,8 @@ import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce 
 const VIEW_PATH = new URL('../src/client-search-view.js', import.meta.url)
 
 const ROUTES_PATH = new URL('../src/routes.mjs', import.meta.url)
+// 等待预算:每轮结算后检查一次,超出即判失败
+const WAIT_ATTEMPTS = 40
 
 // ---------- 真实 React 挂载 ----------
 
@@ -102,12 +104,15 @@ async function mount() {
   const refresh = async () => {
     await settleOnce(React, 12)
   }
+  // 在途路由请求数:响应到达前 DOM 不变,只看 DOM 会把「还没画」误判成「已静止」
+  const pending = { routes: 0 }
 
   return {
     dom,
     React,
     view,
     container,
+    pending,
     api: {
       h: React.createElement,
       hooks: { useState: React.useState, useEffect: React.useEffect, useRef: React.useRef, useCallback: React.useCallback, useMemo: React.useMemo },
@@ -149,14 +154,32 @@ async function mount() {
       })
       await refresh()
     },
-    // 等某个节点出现:真实路由与文件读取都是异步的,轮次固定不下来
-    async waitFor(selector, { attempts = 40 } = {}) {
+    // 等某个节点出现:真实路由与文件读取都是异步的,轮次固定不下来。
+    // 传选择器等它出现;传谓词则等到它返回节点,用来等「已出现节点的内容变化」。
+    // 谓词须命名:超时信息靠它区分是哪次等待
+    async waitFor(target, { attempts = WAIT_ATTEMPTS } = {}) {
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         await refresh()
-        const node = dom.document.querySelector(selector)
-        if (node !== null) return node
+        const node = typeof target === 'function' ? target() : dom.document.querySelector(target)
+        if (node !== null && node !== undefined) return node
       }
-      throw new Error(`等不到 ${selector}`)
+      throw new Error(`等不到 ${typeof target === 'function' ? target.name : target}`)
+    },
+    // 等界面静止:真实路由是异步的,draw/click 之后的结果要等它画出来。
+    // 无在途路由且连续两轮结算之间 DOM 不再变化才算静止;比固定轮次可靠,也不多等
+    async settled({ attempts = WAIT_ATTEMPTS } = {}) {
+      // 先等在途路由归零:响应到达前 DOM 为空且不变,只看 DOM 会把「还没画」误判成「已静止」
+      for (let attempt = 0; attempt < attempts && pending.routes > 0; attempt += 1) await refresh()
+      if (pending.routes > 0) throw new Error('路由未在预算内归零')
+      // 归零后的提交可能落在上一轮 act 之外:再按固定轮次结算一遍,然后比容器 DOM 是否稳定
+      let last = container.innerHTML
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        await refresh()
+        const next = container.innerHTML
+        if (next === last) return
+        last = next
+      }
+      throw new Error('界面未在预算内静止')
     },
     async unmount() {
       await unmount()
@@ -878,10 +901,19 @@ const OPTIONS = Object.freeze({ caseSensitive: false, wholeWord: false, regex: f
 function createModal(host, initial, fetchJson) {
   const Modal = host.view.createDeepSearchModal({ h: host.api.h, hooks: host.api.hooks })
   const scope = { props: { ...initial }, opened: true }
+  // 记在途路由数:settled 靠它区分「还没画」与「已静止」
+  const countedFetch = async (path, init) => {
+    host.pending.routes += 1
+    try {
+      return await fetchJson(path, init)
+    } finally {
+      host.pending.routes -= 1
+    }
+  }
   const draw = async (patch = null) => {
     if (patch !== null) Object.assign(scope.props, patch)
     const element = scope.opened
-      ? host.api.h(Modal, { ...scope.props, fetchJson, onClose: () => { scope.opened = false } })
+      ? host.api.h(Modal, { ...scope.props, fetchJson: countedFetch, onClose: () => { scope.opened = false } })
       : host.api.h('div', { 'data-deep': 'closed' })
     await host.render(element)
     return scope
@@ -902,7 +934,8 @@ test('深搜:打开即发起,请求体恰好四个字段,结果按服务端给�
     try {
       const { scope, draw } = createModal(host, { runId: 'run-1', pattern: 'alpha', options: OPTIONS }, fetchJson)
       await draw()
-      await settleOnce(host.React, 12)
+      // 真实路由是异步的:等到结果画出来,而不是靠固定轮次去猜
+      await host.waitFor('[data-deep="count"]')
       const start = calls.find((call) => call.path === '/runs/run-1/search')
       assert.ok(start !== undefined, '打开即发起一次')
       assert.equal(start.method, 'POST')
@@ -916,7 +949,7 @@ test('深搜:打开即发起,请求体恰好四个字段,结果按服务端给�
       // 父层重渲不重复发起
 
       await draw()
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(calls.filter((call) => call.path === '/runs/run-1/search').length, 1)
       assert.equal(scope.opened, true)
     } finally {
@@ -997,7 +1030,7 @@ test('ACC-SEARCH-04 快照超限时说明内存不足并提示重试', async () 
   try {
     const { draw } = createModal(host, { runId: 'run-1', pattern: 'alpha', options: OPTIONS }, async () => ({ ok: false, code: 'log/search-rejected', reason: 'snapshot-limit' }))
     await draw()
-    await settleOnce(host.React, 12)
+    await host.settled()
     const message = textOf(q(host, '.rd-deep'))
     assert.match(message, /内存上限.*无法建立搜索快照/)
     assert.match(message, /搜索词后重试/)
@@ -1086,7 +1119,11 @@ test('深搜:翻页打到 /search/page,第 2 页画出来,页码照表给', asyn
       await host.click(q(host, '[data-deep="next"]'))
       assert.equal(textOf(q(host, '[data-deep="page"]')), '第 1 / 2 页', '返回前页码与当前内容一致')
       delayed.resolve()
-      await settleOnce(host.React, 12)
+      // 第 2 页内容要等被闸门放行的响应画出来:按页码文本等,不靠固定轮次
+      await host.waitFor(function secondPageDrawn() {
+        const page = q(host, '[data-deep="page"]', { required: false })
+        return textOf(page) === '第 2 / 2 页' ? page : null
+      })
       const page = calls.find((call) => call.path === '/search/page')
       assert.ok(page !== undefined, '翻页打到 /search/page')
       assert.equal(page.method, 'POST')
@@ -1124,14 +1161,14 @@ test('深搜:关闭模态框时释放快照,释放不读日志文件', async () 
     try {
       const { scope, draw } = createModal(host, { runId: 'run-1', pattern: 'alpha', options: OPTIONS }, fetchJson)
       await draw()
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(qa(host, '[data-deep="item"]').length, 1)
       // 日志文件已经不在:释放照样成功——释放不读日志文件
 
       await rm(file, { force: true })
       calls.length = 0
       await host.click(q(host, '[data-deep="close"]'))
-      await settleOnce(host.React, 12)
+      await host.settled()
       const release = calls.find((call) => call.path === '/search/release')
       assert.ok(release !== undefined, '关闭时调用释放')
       assert.equal(release.method, 'POST')
@@ -1152,11 +1189,11 @@ test('深搜:零命中不建快照,结果区显示「保留窗口内无匹配」
     try {
       const { draw } = createModal(host, { runId: 'run-1', pattern: 'none-such', options: OPTIONS }, fetchJson)
       await draw()
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(textOf(q(host, '[data-deep="empty"]')), '保留窗口内无匹配')
       calls.length = 0
       await host.click(q(host, '[data-deep="close"]'))
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(calls.some((call) => call.path === '/search/release'), false, 'snapshotId 为 null 时不释放')
     } finally {
       await host.unmount()
@@ -1181,7 +1218,7 @@ test('深搜:内存上限不够建快照时给出明确文案,不落到笼统的
     try {
       const { draw } = createModal(host, { runId: 'run-1', pattern: 'hit', options: OPTIONS }, fetchJson)
       await draw()
-      await settleOnce(host.React, 12)
+      await host.settled()
       const failed = await host.waitFor('[data-deep="error"]')
       const text = textOf(failed)
       assert.match(text, /内存上限/, '写明是内存上限不够建快照')
@@ -1220,7 +1257,7 @@ test('深搜:记录没通过清空点时显示「这条记录还没有输出」'
     try {
       const { draw } = createModal(host, { runId: 'run-1', pattern: 'still', options: OPTIONS }, fetchJson)
       await draw()
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(textOf(q(host, '[data-deep="stale"]')), '这条记录还没有输出')
       assert.equal(isDisabled(q(host, '[data-deep="rescan"]')), false, '重新搜索可用')
     } finally {
@@ -1269,7 +1306,7 @@ test('深搜:搜索条上改选项不影响已冻结的本次结果与选项标�
       await host.waitFor('[data-deep="count"]')
       assert.equal(textOf(q(host, '[data-deep="count"]')), '命中 2 条', '不区分大小写:两行都命中')
       await draw({ pattern: 'alpha', options: { caseSensitive: true, wholeWord: false, regex: false } })
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(calls.filter((call) => call.path === '/runs/run-1/search').length, 1, '没有重新发起')
       assert.equal(textOf(q(host, '[data-deep="count"]')), '命中 2 条')
       assert.equal(textOf(q(host, '[data-deep="options"]')), '选项：无', '标注的是发起那一刻的选项')
@@ -1304,7 +1341,7 @@ test('深搜:选中对象变更时模态框保持打开,结果换成新选择,�
       assert.equal(calls.some((call) => call.path === '/search/release'), true, '换选择时释放旧快照')
       // 选中换成配置行(没有 runId):结果区给「选中对象已变更」,重新搜索置灰
       await draw({ runId: null })
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.equal(textOf(q(host, '[data-deep="stale"]')), '选中对象已变更，请重新搜索')
       assert.equal(isDisabled(q(host, '[data-deep="rescan"]')), true, '新选择没有 runId 时置灰')
     } finally {
@@ -1328,7 +1365,7 @@ test('ACC-SEARCH-19 清空后旧快照翻页失效，重新搜索采用新的大
       assert.equal(textOf(q(host, '[data-deep="count"]')), '命中 101 条')
       await service.store.update('run-1', { runSeq: 2 })
       await host.click(q(host, '[data-deep="next"]'))
-      await settleOnce(host.React, 12)
+      await host.settled()
       assert.match(textOf(q(host, '.rd-deep')), /日志已清空，结果已失效/)
       assert.equal(qa(host, '[data-deep="item"]').length, 0)
       await host.click(q(host, '[data-deep="caseSensitive"]'))
@@ -1349,7 +1386,7 @@ test('深搜:快照失效(日志被清空)时保持打开、结果区给「日�
     try {
       const { scope, draw } = createModal(host, { runId: 'run-1', pattern: 'alpha', options: OPTIONS }, fetchJson)
       await draw()
-      await settleOnce(host.React, 12)
+      await host.settled()
       // 代次切换:该记录的全部快照同时失效,之后的翻页得到失效游标
 
       await service.store?.update?.('run-1', { runSeq: 2 })

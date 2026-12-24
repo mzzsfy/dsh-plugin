@@ -43,6 +43,7 @@ function settingsRoutes(state) {
     }
     if (path === '/targets') return { ok: true, hostPlatform: 'win32', targets: state.targets.map((item) => ({ ...item })) }
     if (path === '/sdks/test' && method === 'POST') return state.testSdk(JSON.parse(body))
+    if (path === '/sdks/detect' && method === 'POST') return state.detect(JSON.parse(String(body ?? '{}')))
     if (path === '/sdks' && method === 'POST') {
       const sdk = JSON.parse(String(body ?? '{}')).sdk
       state.writes.push({ path, method, sdk })
@@ -156,7 +157,7 @@ async function mountSettings(state) {
   // 生产挂载:apply 注入样式、建悬浮根、注册插槽。首次提交与 effect 异步读取都在 act 里结算
   await React.act(async () => {
     exports.apply(ctx)
-    for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+    await settleOnce(React, 10)
   })
   const sectionEntry = slots.entries.find((item) => item.spec.name === 'settings.section')
   assert.ok(sectionEntry !== undefined, '插槽里必须有设置分区')
@@ -166,10 +167,11 @@ async function mountSettings(state) {
   const sectionRoot = ReactDOM.createRoot(host)
   await React.act(async () => {
     sectionRoot.render(sectionEntry.render())
-    for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+    await settleOnce(React, 10)
   })
 
   const refresh = () => settleOnce(React, 10)
+  const WAIT_ATTEMPTS = 40
   let disposed = false
   return {
     react: React,
@@ -178,6 +180,15 @@ async function mountSettings(state) {
     calls,
     writes: () => state.writes,
     refresh,
+    // 等某个状态成立:保存到真实存储再回读是异步的,完成时机随机器负载浮动,轮次固定不下来。
+    // 谓词须命名:超时信息靠它区分是哪次等待
+    async waitFor(predicate, { attempts = WAIT_ATTEMPTS } = {}) {
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        await refresh()
+        if (predicate()) return
+      }
+      throw new Error(`等不到 ${predicate.name}`)
+    },
     text: () => dom.document.body.textContent ?? '',
     button: (label) => [...dom.document.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === label),
     // 按 data-settings 取元素:加了新区块之后「第几个 input」会漂,不能靠下标定位
@@ -202,7 +213,7 @@ async function mountSettings(state) {
     async click(node) {
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 10)
       })
       await refresh()
     },
@@ -211,7 +222,7 @@ async function mountSettings(state) {
       node.disabled = false
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 10)
       })
       await refresh()
     },
@@ -228,7 +239,7 @@ async function mountSettings(state) {
       await React.act(async () => {
         sectionRoot.unmount()
         for (const root of roots.splice(0)) root.unmount()
-        for (let index = 0; index < 6; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 6)
       })
       await settleOnce(React, 8)
       dom.restore()
@@ -245,6 +256,8 @@ const baseState = () => ({
   saveSpy: null,
   saveTargetSpy: null,
   saveSdkSpy: null,
+  // 本机 SDK 探测:默认没有候选,单个用例可注入
+  detect: (payload) => ({ ok: true, items: payload?.type === 'java' ? [{ binDir: '/usr/lib/jvm/java-21/bin', version: 'openjdk 21' }] : [] }),
   settings: DEFAULT_SETTINGS(),
   settingsReply: null,
   environments: {
@@ -256,11 +269,14 @@ const baseState = () => ({
 
 test('设置区:同名不拦截创建请求，服务端分配不同 ID 时新增一行', async (t) => {
   const state = baseState()
-  state.targets = [{ targetId: 'existing', name: '同一名称', type: 'local' }]
+  state.targets = [{ targetId: 'existing', name: '同一名称', type: 'docker-local', image: 'node:22' }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.dom.document.querySelector('[data-target-id="existing"]') !== null, true, '已有目标行可定位')
   // 新建表单没有 ID,无法在提交前算出同 ID;只有把已有条目当作草稿编辑时才可能命中
+  await view.select(view.field('target-serverId'), 'local')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   await view.type(view.field('target-name'), '同一名称')
   await view.click(view.button('新建目标'))
   assert.equal(state.targets.length, 2, '假路由不计算 ID:只为核请求次数,生产去重由 settings.test.mjs 真实存储验证')
@@ -272,7 +288,7 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   const dataDir = await mkdtemp(join(tmpdir(), 'dashboard-target-id-'))
   const store = createSettingsStore({ dataDir })
   const state = baseState()
-  const initial = await store.upsertTargets([{ name: '开发环境', type: 'local' }])
+  const initial = await store.upsertTargets([{ name: '开发环境', type: 'docker-local', image: 'node:22-alpine' }])
   const [id] = initial.targetIds
   state.targets = initial.targets
   const returned = []
@@ -290,7 +306,12 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   const selected = () => view.document.querySelector('[data-target-id][aria-current="true"]')
   const file = settingsPathOf(dataDir)
   const before = await readFile(file, 'utf8')
+  await view.click(view.field('target-tab-container'))
+  await view.select(view.field('target-serverId'), 'local')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   await view.typeThenClick(view.field('target-name'), '仅改了名称', view.button('新建目标'))
+  // 保存到真实存储再回读是异步的:等到保存回报落地再断言,不靠固定轮次
+  await view.waitFor(function firstSaveReported() { return returned.length === 1 })
   assert.deepEqual(returned, [id])
   assert.equal(selected()?.getAttribute('data-target-id'), id)
   assert.match(view.field('target-form-error').textContent, /已存在相同的目标.*开发环境/)
@@ -298,15 +319,18 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   await view.type(view.field('target-name'), '开发环境')
   assert.equal(selected(), null)
   assert.equal(view.field('target-form-error'), null)
-  await view.select(view.field('target-type'), 'wsl-bare')
+  await view.click(view.field('target-tab-wsl'))
   assert.equal(view.field('target-distro').value, 'Ubuntu-24.04')
-  await view.typeThenClick(view.field('target-cwd'), '/jobs', view.button('新建目标'))
-  const savedUntil = Date.now() + 5_000
-  while (view.document.querySelectorAll('[data-target-id]').length < 2 && Date.now() < savedUntil) await view.refresh()
+  await view.typeThenClick(view.field('target-name'), '开发环境', view.button('新建目标'))
+  await view.waitFor(function secondSaveReported() { return returned.length === 2 })
   assert.equal(returned.length, 2)
   assert.notEqual(returned[1], id)
   assert.equal(selected(), null)
-  assert.deepEqual([...view.document.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), returned)
+  // 二级 tab 一次只看一组:WSL 组只显示新行,切到容器组才看到容器行
+  assert.deepEqual([...view.document.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), [returned[1]])
+  await view.click(view.field('target-tab-container'))
+  assert.deepEqual([...view.document.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), [returned[0]])
+  await view.click(view.field('target-tab-wsl'))
   const disk = JSON.parse(await readFile(file, 'utf8'))
   assert.deepEqual(disk.targets.map(item => item.targetId), returned)
   assert.deepEqual(disk.targets.map(item => item.name), ['开发环境', '开发环境'])
@@ -314,36 +338,31 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
 
 // ---------- 纯函数:载荷、必填、候选、文案 ----------
 
-test('目标载荷:必填齐全原样收,容器 cwd 缺键与空串都落默认挂载点', () => {
+test('目标载荷:必填齐全原样收,运行路径不进目标', () => {
+  // 运行路径在运行命令上指定,分给目标也不收
   assert.deepEqual(
     targetPayloadOf({ type: 'docker-remote', name: '  远端  ', sshHost: 'box', image: '  ', cwd: '/w', distro: '不该出现' }),
-    { type: 'docker-remote', name: '远端', sshHost: 'box', cwd: '/w' },
+    { type: 'docker-remote', name: '远端', sshHost: 'box' },
   )
   // 新建目标不携带 SDK:local 不再有 sdkId 字段,草稿里的残留值不进载荷
   assert.deepEqual(targetPayloadOf({ type: 'local', name: '', sdkId: 's1', image: 'x' }), { type: 'local' })
-  // 容器类三种:cwd 空串与缺键都落 CONTAINER_WORK_DEFAULT,存出的目标才是服务端眼中的可用目标
-  assert.deepEqual(targetPayloadOf({ type: 'docker-local', image: 'node:22-alpine', cwd: '' }), { type: 'docker-local', image: 'node:22-alpine', cwd: '/work' })
-  assert.deepEqual(targetPayloadOf({ type: 'wslc', image: 'i', cwd: '   ' }), { type: 'wslc', image: 'i', cwd: '/work' })
-  assert.deepEqual(targetPayloadOf({ type: 'docker-remote', sshHost: 'h', image: 'i' }), { type: 'docker-remote', sshHost: 'h', image: 'i', cwd: '/work' })
-  // 非容器类型不补 cwd:wsl-bare 的 cwd 是必填,空值交给就地校验拦下
+  assert.deepEqual(targetPayloadOf({ type: 'docker-local', image: 'node:22-alpine', cwd: '' }), { type: 'docker-local', image: 'node:22-alpine' })
+  assert.deepEqual(targetPayloadOf({ type: 'wslc', image: 'i', cwd: '   ' }), { type: 'wslc', image: 'i' })
   assert.deepEqual(targetPayloadOf({ type: 'wsl-bare', distro: 'Ubuntu' }), { type: 'wsl-bare', distro: 'Ubuntu' })
 })
 
-test('目标校验:必填缺失按字段报,容器 cwd 不校验', () => {
+test('目标校验:必填缺失按字段报,不需要工作目录', () => {
   assert.deepEqual(targetValidationOf({ type: 'docker-local', image: '', cwd: '' }), {
     ok: false, field: 'image', text: '请先填写镜像,或切换到不需要它的目标类型',
   })
-  assert.deepEqual(targetValidationOf({ type: 'wsl-bare', distro: 'Ubuntu', cwd: ' ' }), {
-    ok: false, field: 'cwd', text: '请先填写工作目录,或切换到不需要它的目标类型',
-  })
+  assert.deepEqual(targetValidationOf({ type: 'wsl-bare', distro: 'Ubuntu', cwd: ' ' }), { ok: true })
   assert.deepEqual(targetValidationOf({ type: 'local', sdkId: '' }), { ok: true })
-  assert.deepEqual(targetValidationOf({ type: 'docker-local', image: 'i', cwd: '' }), { ok: true }, 'cwd 留空合法:落默认挂载点')
+  assert.deepEqual(targetValidationOf({ type: 'docker-local', image: 'i', cwd: '' }), { ok: true })
 })
 
 test('目标校验:五种类型的必填清单与服务端 TARGET_REQUIRED 一致', () => {
   assert.deepEqual(targetValidationOf({ type: 'wslc', image: 'i', cwd: 'w' }), { ok: true })
   assert.deepEqual(targetValidationOf({ type: 'docker-remote', sshHost: 'h', image: 'i', cwd: 'w' }), { ok: true })
-  assert.notEqual(targetValidationOf({ type: 'wslc', image: 'i', cwd: 'w' }).field, 'cwd')
 })
 
 test('候选与文案:选择框保留当前值,SDK 草稿带出 bin,类型候选去重且含 generic', () => {
@@ -372,39 +391,14 @@ test('日志内存:解析三档与失败文案映射', () => {
   assert.equal(logMemoryFailureText({}), '保存失败')
 })
 
-// ---------- 挂载:环境探测、目标、SDK、日志内存上限 ----------
-
-test('设置区:打开目录不触发任何远端探测，明确点击才显示三块结果', async (t) => {
-  const view = await mountSettings(baseState())
-  t.after(() => view.dispose())
-  assert.equal(view.calls.some(call => call.path.startsWith('/environments')), false)
-  await view.click(view.field('environment-reprobe'))
-  const text = view.text()
-  assert.match(text, /Ubuntu-24\.04、Debian/, 'WSL 可用并列出发行版')
-  assert.match(text, /没有 docker/, '容器不可用写明原因')
-  assert.match(text, /远程 · 远端机/, '远程目标单列')
-  // 空数据与有数据都给「重新探测」:探测结果会过期,失败与过期都要有重跑出口
-  const probe = view.field('environment-reprobe')
-  assert.ok(probe !== null, '重新探测按钮在')
-})
-
-test('设置区:探测为空给说明与重新探测出口,点了真的重打 /environments', async (t) => {
-  const state = baseState()
-  state.environments = null
-  const view = await mountSettings(state)
-  t.after(() => view.dispose())
-  assert.match(view.text(), /还没有探测到执行环境/, '空探测如实说明')
-  const before = view.calls.filter((call) => call.path === '/environments').length
-  await view.click(view.field('environment-reprobe'))
-  assert.ok(view.calls.filter((call) => call.path === '/environments').length > before, '重新探测真的打了 /environments')
-})
+// ---------- 挂载:目标、SDK、日志内存上限 ----------
 
 test('设置区:新建目标按类型只提交该类型用得到的字段', async (t) => {
   const state = baseState()
   state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: true }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-name'), '本机目标')
   await view.type(view.field('target-image'), 'node:22-alpine')
@@ -415,8 +409,7 @@ test('设置区:新建目标按类型只提交该类型用得到的字段', asyn
   assert.equal(payload.type, 'docker', '容器目标统一使用 Docker 类型')
   assert.equal(payload.serverId, 'local')
   assert.equal(payload.name, '本机目标')
-  assert.deepEqual(Object.keys(payload).sort(), ['cwd', 'image', 'name', 'serverId', 'type'], '只关联服务器 ID，不复制连接信息')
-  assert.equal(payload.cwd, '/work', 'cwd 没填落默认挂载点')
+  assert.deepEqual(Object.keys(payload).sort(), ['image', 'name', 'serverId', 'type'], '只关联服务器 ID，不复制连接信息;运行路径不在目标里')
 })
 
 test('目标去重:同 ID 视为已有，不同 ID 即使同参数也另列一条', () => {
@@ -429,23 +422,22 @@ test('目标去重:同 ID 视为已有，不同 ID 即使同参数也另列一�
   assert.equal(targetDuplicateOf([existing], {...exact, name:'另一名称', targetId:'existing'}), existing, '同 ID 即便名称不同仍视为已有')
 })
 
-test('设置区:容器工作目录占位写默认值,填了自定义值按手填提交', async (t) => {
+test('设置区:目标表单不再有工作目录字段', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
-  assert.equal(view.field('target-cwd').placeholder, '默认 /work', '占位说明留空即默认')
+  assert.equal(view.field('target-cwd'), null, '运行路径在运行命令上指定,目标表单不再有工作目录')
   await view.type(view.field('target-image'), 'node:22-alpine')
-  await view.type(view.field('target-cwd'), '/custom')
   await view.click(view.button('新建目标'))
   const payload = JSON.parse(String(view.calls.find((call) => call.path === '/targets' && call.method === 'POST').body)).target
-  assert.equal(payload.cwd, '/custom', '手填的 cwd 不被默认值覆盖')
+  assert.equal('cwd' in payload, false)
 })
 
 test('设置区:必填缺失不发请求,就地写明缺哪个字段', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
   await view.click(view.button('新建目标'))
   const error = view.field('target-form-error')
@@ -468,10 +460,13 @@ test('ACC-TARGET-13 目标与 SDK 解耦:目标表单无 SDK 字段,删除默认
   await view.click(view.button('SDK'))
   await view.click(view.document.querySelector('[aria-label="删除 SDK preferred"]'))
   await view.click(view.button('执行目标'))
+  await view.click(view.field('target-tab-container'))
+  await view.select(view.field('target-serverId'), 'local')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   await view.click(view.button('新建目标'))
   assert.equal(state.targets.length, 1, '删除 SDK 后新建目标照常落库')
   const write = state.writes.filter((item) => item.path === '/targets' && item.method === 'POST').at(-1)
-  assert.deepEqual(write.payload, { type: 'local' }, '新建目标不携带 SDK')
+  assert.deepEqual(write.payload, { type: 'docker', serverId: 'local', image: 'node:22-alpine' }, '新建目标不携带 SDK')
 })
 
 test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中环境落环境 ID', async t => {
@@ -588,15 +583,17 @@ test('设置区:选中已有 SDK 条目带出所属环境,保存后环境选择�
   await view.type(view.field('sdk-bin'), '/opt/jdk/bin')
   await view.click(view.button('保存 SDK'))
   assert.equal(view.field('sdk-targetId').value, 'env-wsl', '保存成功后环境选择保留')
+  await view.click(view.field('target-tab-container'))
   await view.click(view.button('新建目标'))
 })
 
 test('设置区:删除目标与删除 SDK 各自打对路由', async (t) => {
   const state = baseState()
-  state.targets = [{ targetId: 't-1', name: '已有目标', type: 'local' }]
+  state.targets = [{ targetId: 't-1', name: '已有目标', type: 'wsl-bare', distro: 'Ubuntu-24.04' }]
   state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: false }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
+  await view.click(view.field('target-tab-wsl'))
   const targetRemoveButton = view.document.querySelector('button[aria-label="删除目标 已有目标"]')
   assert.ok(targetRemoveButton !== null, '删除按钮带无障碍名')
   await view.click(targetRemoveButton)
@@ -744,44 +741,42 @@ test('设置区:目标保存被服务端拒绝时保留草稿,修复后能重试
   }
   const view = await mountSettings(state)
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'wsl-bare')
+  await view.click(view.field('target-tab-container'))
+  await view.select(view.field('target-serverId'), 'local')
   await view.click(view.button('新建目标'))
   const error = view.field('target-form-error')
   assert.ok(error !== null, '失败挂就地错误行')
-  assert.match(error.textContent ?? '', /工作目录/, '缺工作目录就地写明')
-  // 发行版候选到达后自动填第一项,错误随草稿修改清掉
-  await view.refresh()
-  assert.equal(view.field('target-distro').value, 'Ubuntu-24.04', '发行版自动填探测到的第一项')
-  await view.type(view.field('target-cwd'), '/jobs')
+  assert.match(error.textContent ?? '', /镜像/, '缺镜像就地写明')
+  await view.type(view.field('target-image'), 'node:22-alpine')
   assert.equal(view.field('target-form-error'), null, '草稿修改清掉服务端失败提示')
   rejectTargetPost = false
   await view.click(view.button('新建目标'))
   assert.equal(view.calls.filter((call) => call.path === '/targets' && call.method === 'POST').length, 1, '修复后重试成功')
 })
 
-test('设置区:本地目标不绑定 SDK 时仍可使用本机环境', async (t) => {
+test('设置区:没有新建类型下拉，类型随分组 tab，本机是隐含默认', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.click(view.button('新建目标'))
-  const saved = view.calls.find((call) => call.path === '/targets' && call.method === 'POST')
-  assert.deepEqual(JSON.parse(String(saved.body)).target, { type: 'local' })
+  assert.equal(view.field('target-type'), null, '类型由分组 tab 决定，表单不再有类型下拉')
+  assert.equal(view.field('target-serverId'), null, '远程服务器组是连接管理，没有新建目标表单')
+  await view.click(view.field('target-tab-container'))
+  const serverOptions = [...view.field('target-serverId').querySelectorAll('option')].map(option => option.value)
+  assert.ok(serverOptions.includes('local'), '容器组可选本机 Docker')
 })
 
 test('设置区:容器类目标的占位提示与提交字段跟随类型联动', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  await view.select(view.field('target-type'), 'docker')
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.document.querySelectorAll('[data-settings="target-name"]').length, 1, '名称只出现在通用行，不重复为 name')
   assert.equal(view.field('target-sshHost'), null, '连接参数只在服务器管理中编辑')
   assert.equal(view.field('target-image').placeholder, '如 node:22-alpine', '镜像给示例')
-  assert.equal(view.field('target-cwd').placeholder, '默认 /work', '工作目录说明默认值')
   await view.select(view.field('target-serverId'), 'engine-dev')
   await view.type(view.field('target-image'), 'node:22-alpine')
-  await view.type(view.field('target-cwd'), '/work')
   await view.click(view.button('新建目标'))
   const write = view.calls.filter((call) => call.path === '/targets' && call.method === 'POST').at(-1)
   const payload = JSON.parse(String(write.body)).target
-  assert.deepEqual(payload, { type: 'docker', serverId: 'engine-dev', image: 'node:22-alpine', cwd: '/work' })
+  assert.deepEqual(payload, { type: 'docker', serverId: 'engine-dev', image: 'node:22-alpine' })
 })
 
 test('SDK 只在明确点击后检测指定实例，编辑保留环境变量和默认属性，保存清除旧结果', async t => {
@@ -876,20 +871,47 @@ test('设置区:新建 SDK 的类型来自真实候选,默认 generic 且手选�
 
 // ---------- r24 L682/L695/L737:单实例日志内存上限 ----------
 
+test('设置区:选 SDK 类型后自动探测本机安装,候选进 datalist 并自动填第一个 bin,手改不被覆盖', async (t) => {
+  const state = baseState()
+  state.sdkProfiles = BUILTIN_SDK_PROFILES
+  state.detect = (payload) => ({ ok: true, items: payload.type === 'java'
+    ? [{ binDir: '/usr/lib/jvm/java-21/bin', version: 'openjdk 21' }, { binDir: '/usr/lib/jvm/java-17/bin', version: 'openjdk 17' }]
+    : [] })
+  const view = await mountSettings(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('SDK'))
+  const typeSelect = view.field('sdk-type')
+  const binInput = view.field('sdk-bin')
+  assert.equal(binInput.getAttribute('list'), 'rd-sdk-bin-candidates', 'bin 输入框挂探测候选 datalist')
+  const calls = () => view.calls.filter((call) => call.path === '/sdks/detect')
+  assert.equal(calls().length, 0, '默认 generic 不探测')
+  await view.select(typeSelect, 'java')
+  assert.equal(calls().length, 1, '选类型后探测一次')
+  assert.equal(JSON.parse(String(calls()[0].body)).type, 'java')
+  const list = view.document.querySelector('#rd-sdk-bin-candidates')
+  const values = [...list.querySelectorAll('option')].map((option) => option.getAttribute('value'))
+  assert.deepEqual(values, ['/usr/lib/jvm/java-21/bin', '/usr/lib/jvm/java-17/bin'], '探测到的本机安装进候选')
+  assert.equal(binInput.value, '/usr/lib/jvm/java-21/bin', '自动填第一个候选')
+  await view.type(binInput, '/hand/bin')
+  await view.select(typeSelect, 'node')
+  await view.select(typeSelect, 'java')
+  assert.equal(binInput.value, '/hand/bin', '手改 bin 不被探测覆盖')
+})
+
 const logMemoryInput = (view) => view.document.querySelector('[data-settings="log-memory-input"]')
 const logMemorySave = (view) => view.document.querySelector('[data-settings="log-memory-save"]')
 const logMemoryBlock = (view) => view.document.querySelector('[data-settings="log-memory"]')
 
-test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿', async (t) => {
+test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿', async (t) => {
   const view = await mountSettings(baseState())
   t.after(() => view.dispose())
-  const tabs = [...view.document.querySelectorAll('[role="tablist"] [role="tab"]')]
+  const tabs = [...view.document.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
   assert.deepEqual(
     tabs.map((tab) => tab.textContent),
-    ['执行目标', 'SDK', '日志内存上限', '环境探测'],
+    ['SDK', '执行目标', '日志内存上限'],
   )
   const check = (index) => {
-    const visible = [...view.document.querySelectorAll('[role="tabpanel"]:not([hidden])')]
+    const visible = [...view.document.querySelectorAll('.rd-settings > [role="tabpanel"]:not([hidden])')]
     assert.equal(visible.length, 1)
     assert.equal(visible[0].id, tabs[index].getAttribute('aria-controls'))
     assert.equal(visible[0].getAttribute('aria-labelledby'), tabs[index].id)
@@ -897,16 +919,21 @@ test('设置区:四个标签只显示当前页,键盘循环切换并保留草稿
   }
   check(0)
   const readCalls = view.calls.length
+  await view.click(tabs[1])
+  check(1)
+  await view.click(view.field('target-tab-container'))
   await view.type(view.field('target-name'), '本地调试')
   assert.equal(view.field('target-name').value, '本地调试', '设置页输入框接受文字')
   await view.click(tabs[2])
   check(2)
   await view.type(logMemoryInput(view), '42')
-  for (const [from, key, to] of [[2, 'End', 3], [3, 'ArrowRight', 0], [0, 'ArrowLeft', 3], [3, 'Home', 0]]) {
+  for (const [from, key, to] of [[2, 'End', 2], [2, 'ArrowRight', 0], [0, 'ArrowLeft', 2], [2, 'Home', 0]]) {
     await view.react.act(async () => tabs[from].dispatchEvent(new view.dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
     check(to)
     assert.equal(view.document.activeElement, tabs[to])
   }
+  await view.click(tabs[1])
+  await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-name').value, '本地调试')
   await view.click(tabs[2])
   assert.equal(logMemoryInput(view).value, '42')

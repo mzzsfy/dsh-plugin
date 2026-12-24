@@ -206,9 +206,11 @@ export async function apply(ctx, options = {}) {
   const disposeTool = registerTool(ctx, {
     call: async (action, args, toolContext) => {
       const service = await ensureService()
+      // ToolRunContext 的会话属于执行 Agent；只解析该会话在宿主登记的工作区。
+      const header = toolContext?.agent?.session?.header
       const resolved = await workspaceResolver.resolve({
-        sessionId: sessionIdOfContext(ctx, toolContext),
-        cwd: workspaceDirOfContext(ctx, toolContext),
+        sessionId: typeof header?.id === 'string' ? header.id : null,
+        cwd: typeof header?.cwd === 'string' ? header.cwd : null,
       })
       return service.runAction(action, args, {
         workspace: resolved.ok === true ? resolved.workspace : null,
@@ -245,18 +247,4 @@ export async function apply(ctx, options = {}) {
     })
     return closing
   }
-}
-
-// 工具调用上下文 → 会话 id。宿主给法可能变,这里把认得的形状都试一遍。
-function sessionIdOfContext(ctx, toolContext) {
-  const direct = toolContext?.sessionId ?? toolContext?.session?.id ?? toolContext?.session?.header?.id
-  if (typeof direct === 'string' && direct !== '') return direct
-  return null
-}
-
-// 工具调用上下文 → 工作目录。用作工作区身份的旁证。
-function workspaceDirOfContext(ctx, toolContext) {
-  const direct = toolContext?.cwd ?? toolContext?.session?.cwd ?? toolContext?.session?.header?.cwd
-  if (typeof direct === 'string' && direct !== '') return direct
-  return null
 }

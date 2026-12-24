@@ -369,7 +369,9 @@ test('渲染:统一 SDK 下拉严格限选现存系统环境', async () => {
     assert.equal(select.tagName.toLowerCase(), 'select', '任意手填被控件挡掉')
     const options = [...select.querySelectorAll('option')]
     assert.deepEqual(options.map((node) => node.getAttribute('value')), ['', '__system:t-local', '__system:t-docker'])
-    assert.deepEqual(options.map((node) => node.textContent), ['本机系统命令（不绑定 SDK）', '系统命令（本地 · 本机）', '系统命令（容器 · Docker）'])
+    // 两级:一级是运行环境(optgroup 标题),二级是该环境默认工具链或该环境下的 SDK
+    assert.deepEqual(options.map((node) => node.textContent), ['本机默认环境', '使用该环境默认工具链', '使用该环境默认工具链'])
+    assert.deepEqual([...select.querySelectorAll('optgroup')].map((node) => node.getAttribute('label')), ['本机', '本地 · 本机', '容器 · Docker'])
     await view.typeInto(select, '__system:t-local')
     assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, targetId: 't-local' }])
     // 目标列表为空时，仍能显式选不绑定 SDK 的本机命令。

@@ -117,11 +117,13 @@ function createHarness({ origin, header, config: overrides, archived = [], goals
     }
   }
   const end = async (kind = 'completed', turn = TURN) => {
-    await emit(event(session.seq, 'turn/end', { turn, reason: { kind } }))
+    const reason = typeof kind === 'string' ? { kind } : kind
+    await emit(event(session.seq, 'turn/end', { turn, reason }))
     agent.status = 'idle'
     for (const fn of [...jobs]) { jobs.delete(fn); await fn() }
   }
-  return { engine, emit, events, session, agent, steered, sent, queued, stopping, end, config, query }
+  const conclude = callId => handlers.get('tools/result')?.forEach(handler => handler({ agent, callId }, { concludesTurn: true }))
+  return { engine, emit, events, session, agent, steered, sent, queued, stopping, end, config, query, conclude }
 }
 
 const textOf = (message) => message.content.map((block) => block.text).join('')
@@ -281,6 +283,80 @@ test('原生停轮：他人已续过截断，末步正常时不能重放旧截�
   await h.end('max-tokens')
   assert.equal(h.steered.length + h.sent.length, 0)
   assert.ok(tailVerdict(h.events, BASE_TIME, h.config, false).startsWith('skip:'))
+})
+
+test('原生停轮：工具主动交还控制权，不再提醒，暂停中结束再启用也不补', async () => {
+  const h = createHarness()
+  openTurn(h)
+  h.emit(event(h.session.seq, 'tool/call', { turn: TURN, step: 1, callId: 'review' }))
+  h.conclude('review')
+  h.emit(event(h.session.seq, 'tool/result', { turn: TURN, step: 1, message: { toolCallId: 'review' } }))
+  await h.stopping()
+  assert.equal(h.steered.length, 0)
+  h.engine.updateConfig({ ...h.config, paused: true })
+  await h.end()
+  h.engine.updateConfig(h.config)
+  assert.equal(h.engine.ownsRecovery('s1', h.events), true)
+})
+
+async function afterTruncatedTool({ other = false, text = '正在读取' } = {}) {
+  const h = createHarness({ config: { continueTextMaxTokens: '接着处理结果', resumeSilentTurns: false } })
+  openTurn(h, TURN, { finish: 'max-tokens' })
+  if (other) h.agent.inbox.splice('next-step', 0, 0, [{ id: 'other', source: { kind: 'other' } }])
+  else await h.stopping()
+  const [input] = h.agent.inbox.splice('next-step', 0, 1, [])
+  assert.ok(input)
+  h.emit(stepStart(h.session.seq, TURN, 2))
+  h.emit(event(h.session.seq, 'user/message', input))
+  const response = assistant(h.session.seq, TURN, 2, text, 'tool-calls')
+  response.data.message.content.push({ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' })
+  h.emit(response)
+  h.emit(event(h.session.seq, 'tool/call', { turn: TURN, step: 2, callId: 'c1', name: 'read', arguments: '{}' }))
+  h.emit(event(h.session.seq, 'tool/result', {
+    turn: TURN, step: 2, message: { role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: '结果' }] },
+  }))
+  h.emit(stepEnd(h.session.seq, TURN, 2))
+  return h
+}
+
+for (const other of [false, true]) {
+  test(`原生停轮：${other ? '其他来源' : '通知'}续步工具结果未被消费，粘性截断只独立恢复一次`, async () => {
+    const h = await afterTruncatedTool({ other, text: other ? '正在读取' : '' })
+    await h.stopping()
+    await h.end('max-tokens')
+    assert.equal(h.steered.length, other ? 0 : 1, '不再追加同轮提醒')
+    assert.deepEqual(h.sent.map(m => [m.source.kind, textOf(m)]), [['keep-working:resume', '接着处理结果']])
+    const history = h.events.slice(0, h.events.findLastIndex(e => e.type === 'turn/end') + 1)
+    assert.equal(tailVerdict(history, BASE_TIME, h.config, false), 'resume:max-tokens')
+    assert.equal(tailVerdict(h.events, BASE_TIME, h.config, false), 'skip:等待输入', '入队后不再补投')
+  })
+}
+
+for (const text of ['结果已消费', '处理完成\nTASK_DONE', 'TASK_BLOCKED: 缺少信息']) {
+  test(`原生停轮：截断后的工具结果已被下一步消费，不重提旧截断（${text.split('\n').at(-1)}）`, async () => {
+    const h = await afterTruncatedTool()
+    answer(h, TURN, 3, text)
+    await h.stopping()
+    await h.end('max-tokens')
+    assert.equal(h.steered.length, 1)
+    assert.equal(h.sent.length, 0)
+    assert.ok(tailVerdict(h.events, BASE_TIME, h.config, false).startsWith('skip:'))
+  })
+}
+
+test('原生停轮：续步工具结果未消费也要尊重用户停止', async () => {
+  const h = await afterTruncatedTool()
+  await h.end({ kind: 'aborted', reason: { kind: 'user' } })
+  assert.equal(h.sent.length, 0)
+  assert.equal(tailVerdict(h.events, BASE_TIME, h.config, false), 'skip:用户取消')
+})
+
+test('原生停轮：续步工具后模型请求失败，仅按最终错误恢复，不重放截断文案', async () => {
+  const h = await afterTruncatedTool()
+  h.emit(stepStart(h.session.seq, TURN, 3))
+  h.emit(stepEnd(h.session.seq, TURN, 3))
+  await h.end('error')
+  assert.deepEqual(h.sent.map(textOf), [h.config.continueText])
 })
 
 test('原生停轮：回合内续步后出现最终错误，不能吞掉新的恢复资格', async () => {
@@ -443,4 +519,27 @@ test('原生停轮：整轮仅早先尝试有产出，仍给下一轮保留额�
   openTurn(h, TURN + 1, { text: '', source: { kind: 'timer' } })
   await h.stopping(TURN + 1)
   assert.equal(h.steered.length, 2)
+})
+
+test('原生停轮：仅空思考与空尝试不会重置连续零产出次数', async () => {
+  const h = createHarness({ config: { maxGoalFailures: 2 } })
+  for (const turn of [TURN, TURN + 1]) {
+    h.emit(turnStart(h.session.seq, turn))
+    h.emit(stepStart(h.session.seq, turn))
+    h.emit(event(h.session.seq, 'assistant/attempt', { turn, step: 1, stream: [
+      { type: 'chunk', time: 0, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+      { type: 'reasoning-chunks', time0: 1, index: 0, dt: [], texts: [''] },
+      { type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind: 'error', failure: { message: '失败' } } } },
+    ] }))
+    const empty = assistant(h.session.seq, turn, 1, '', 'stop')
+    empty.data.message.content.push({ type: 'reasoning', text: '' })
+    h.emit(empty)
+    h.emit(stepEnd(h.session.seq, turn))
+    await h.stopping(turn)
+    if (turn === TURN) claim(h)
+    await h.end('completed', turn)
+    h.agent.status = 'running'
+  }
+  assert.equal(h.steered.length, 1)
+  assert.equal(h.sent.length, 0)
 })

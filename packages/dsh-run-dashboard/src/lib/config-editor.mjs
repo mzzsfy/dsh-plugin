@@ -17,6 +17,7 @@ import { resolveSdkCommand, sdkCatalog } from '../model/sdk-profile.js'
 import { resolveConfigTarget, resolveTarget } from './targets.mjs'
 import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { serverIdOf } from './docker-servers.mjs'
+import { environmentTargetsOf } from './settings.mjs'
 import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
 import { defaultOrderFor } from './order.mjs'
 import { validateBuildShape } from './prepare.mjs'
@@ -425,7 +426,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       ...(settingsLoaded.settings?.sdkProfiles ? { sdkProfiles: settingsLoaded.settings.sdkProfiles } : {}),
       targets: settingsLoaded.ok === false
         ? []
-        : await Promise.all((settingsLoaded.settings.targets ?? []).map(async ({ targetId, id, name, type, distro, image, sshHost, serverId, cwd }) => {
+        : await Promise.all(environmentTargetsOf(settingsLoaded.settings).map(async ({ targetId, id, name, type, distro, image, sshHost, serverId, cwd }) => {
             const server = serverId && settingsLoaded.settings.dockerServers?.find(item => serverIdOf(item) === serverId)
             const mapping = server && await projectMappings?.read(ws, resolveTarget(settingsLoaded.settings, targetId).target)
             return { targetId: targetId ?? id, name, type, distro, image, sshHost, ...(sshHost && cwd ? { cwd } : {}),
@@ -876,7 +877,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const targetId = draft.targetId ?? null
       if (targetId !== null) {
         if (settingsLoaded.ok === false) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'settings', reason: settingsLoaded.reason }
-        const targets = settingsLoaded.settings?.targets ?? []
+        const targets = environmentTargetsOf(settingsLoaded.settings)
         if (targets.some((item) => (item.targetId ?? item.id) === targetId) === false) {
           return { ok: false, code: ERR.CONFIG_INVALID, reason: 'target-not-found', parameter: 'targetId' }
         }

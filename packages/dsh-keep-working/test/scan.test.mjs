@@ -205,8 +205,53 @@ test('目录部分可读时不当作权威快照', async () => {
 })
 
 test('目录部分可读但仍有候选时也不收工', async () => {
-  // 快照不完整时找到的候选只是全部候选的子集,漏掉的部分无从得知
-  assert.equal({ complete: true, source: 'partial', listed: 3 }.complete, true)
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const base = h.ctx.get.bind(h.ctx)
+  h.ctx.get = name => name === 'sessionPersistence' ? { stat: async id => ({ header: { id } }) } : base(name)
+  const result = await scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), now: () => NOW,
+    createUserMessage: options => ({ id: 'auto-1', ...options }),
+    scanDirectory: () => ({ items: [{ id: 's1', mtimeMs: NOW }], partial: true }),
+  })
+  assert.deepEqual(h.sent.map(item => item.id), ['s1'])
+  assert.equal(result.source, 'partial')
+  assert.equal(result.complete, false)
+  assert.equal(result.incompleteReason, '候选快照不完整')
+})
+
+test('持久层缺路径或产物消失时用尾态查漏，不越过时窗、归档和子会话限制', async () => {
+  const stale = danglingTail.map(item => ({ ...item, time: NOW - DEFAULTS.freshMs - 1 }))
+  const records = [
+    record('missing', danglingTail, { createdAt: 0 }), record('gone', danglingTail),
+    record('stale', stale), record('closed', closedTail), record('archived', danglingTail),
+    record('child', danglingTail, { origin: 'subagent' }),
+    record('legacy', danglingTail, { parentSession: 'missing', delegationDepth: 1 }),
+  ]
+  const observed = []
+  const h = createHarness({ records, archived: ['archived'], onObserve: id => observed.push(id) })
+  const base = h.ctx.get.bind(h.ctx)
+  let lists = 0
+  const persistence = { async list() {
+    lists++
+    return records.map(({ header }) => ({
+      header, location: header.id === 'gone' ? { path: join(process.env.DSH_HOME, 'gone.jsonl') } : undefined,
+    }))
+  } }
+  h.ctx.get = name => name === 'sessionPersistence' ? persistence : base(name)
+  const options = {
+    ctx: h.ctx, config: resolveConfig({ scanLimit: 1 }), now: () => NOW, scanProgress: {},
+    createUserMessage: options => ({ id: 'auto-1', ...options }), scanDirectory: () => undefined,
+  }
+  let result = await scanStoredSessions(options)
+  for (let batch = 1; result.nextBatch && batch < records.length; batch++) result = await scanStoredSessions(options)
+  assert.deepEqual(h.sent.map(item => item.id).sort(), ['gone', 'missing'])
+  assert.deepEqual(observed.sort(), ['closed', 'gone', 'missing', 'stale'])
+  assert.equal(lists, 1)
+  assert.equal(result.retryDiscovery, undefined)
+  assert.equal(result.retry, undefined)
+  assert.equal(result.remaining, 0)
+  assert.equal(result.source, 'partial')
+  assert.equal(result.complete, false)
 })
 
 test('目录不可用且持久层给出空快照:没有候选可判', async () => {
@@ -1120,7 +1165,9 @@ for (const kind of ['keep-working:wake', 'keep-working:resume', 'subagent-settle
       record('error', [...danglingTail, turnEnd(4, TURN, { kind: 'error' }), stepInput(5, kind)]),
       record('silent', [...silentCompletion, stepInput(4, kind)]),
       record('removed', [...silentCompletion, stepInput(4, kind), inboxSpliced(5, 'next-step', [], 0, 1)]),
-      record('claimed', [...silentCompletion, stepInput(4, kind), turnStart(5, TURN + 1), inboxSpliced(6, 'next-step', [], 0, 1), turnEnd(7, TURN + 1, { kind: 'completed' })]),
+      record('claimed', [...silentCompletion, stepInput(4, kind), turnStart(5, TURN + 1), inboxSpliced(6, 'next-step', [], 0, 1),
+        event(7, 'step/start', { turn: TURN + 1, step: 1 }), event(8, 'user/message', stepInput(4, kind).data.inserted[0]),
+        turnEnd(9, TURN + 1, { kind: 'completed' })]),
     ] })
     const result = await scanStoredSessions({
       ctx: h.ctx, config: resolveConfig({ continueTextSilent: '空回合补发' }),
@@ -2346,6 +2393,27 @@ test('归档集合在观察期间变化时,物化前复核并跳过', async () =
   assert.equal(result.resumed, 0)
   assert.deepEqual(h.resumed, [], '观察后已归档的会话不得物化恢复')
   assert.equal(h.sent.length, 0)
+})
+
+for (const failedRead of [1, 2]) test(`旧回执第 ${failedRead} 次读取失败时保留候选，读回已过期时仅恢复新边界一次`, async () => {
+  const h = createHarness({ records: [record('s1', danglingTail)] })
+  const seen = new Set()
+  const scanProgress = {}
+  let reads = 0
+  const scan = () => scanStoredSessions({
+    ctx: h.ctx, config: resolveConfig(), seen, scanProgress,
+    createUserMessage: options => ({ id: 'candidate', ...options }),
+    now: () => NOW, scanDirectory: () => undefined,
+    isRealtimeRecovering: () => ++reads === failedRead ? 'retry' : false,
+  })
+  const first = await scan()
+  assert.equal(first.complete, false)
+  assert.equal(first.retry, true)
+  assert.equal(seen.has('s1'), false)
+  assert.deepEqual(h.resumed, [])
+  assert.equal((await scan()).resumed, 1)
+  assert.equal((await scan()).resumed, 0)
+  assert.equal(h.sent.length, 1)
 })
 
 test('物化前归档集合复核失败时跳过且下一轮可重试', async () => {

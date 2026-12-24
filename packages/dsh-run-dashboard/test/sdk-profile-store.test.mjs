@@ -208,7 +208,7 @@ test('SDK 定义:旧格式文件没有 sdkProfiles 键,读取保持旧快照形�
     const loaded = await readSettings(dir)
     assert.equal(loaded.ok, true)
     assert.equal(Object.hasOwn(loaded.settings, 'sdkProfiles'), false, '未设置时不得补空数组')
-    assert.deepEqual(loaded.settings, { version: 1, targets, sdks, logMemoryLimitMiB: 16 })
+    assert.deepEqual(loaded.settings, { version: 2, targets, sdks, logMemoryLimitMiB: 16 })
     assert.equal(Object.hasOwn(emptySettings(), 'sdkProfiles'), false, '空设置同样不携带该键')
   })
 })

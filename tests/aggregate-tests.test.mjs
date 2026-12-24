@@ -213,6 +213,32 @@ test('discoverUnits_清单缺失或畸形_回退默认命令不崩红', t => {
   }
 })
 
+test('discoverUnits_真实浏览器用例独立成单元_不混入包单测', () => {
+  const stock = discoverUnits(repo).find(u => u.name === 'dsh-stock-assistant')
+  const e2e = discoverUnits(repo).find(u => u.name === 'dsh-stock-assistant_e2e')
+  assert.ok(e2e, '真实浏览器用例须独立成 e2e 单元')
+  assert.ok(stock.command.every(arg => !arg.endsWith('.e2e.test.mjs')), '包单测单元不得含真实浏览器用例')
+  const e2eFiles = e2e.command.slice(e2e.command.indexOf('--test') + 1)
+  assert.ok(e2eFiles.length > 0 && e2eFiles.every(arg => arg.endsWith('.e2e.test.mjs')), 'e2e 单元只含真实浏览器用例')
+  // e2e 文件落在 test/e2e/ 子目录:包的顶层 glob 与裸 node --test 都不会把它吞进发布门禁
+  assert.ok(e2eFiles.every(arg => arg.startsWith(join('test', 'e2e'))), `e2e 单元须从子目录发现: ${e2eFiles}`)
+  // 与包单测同一套 node 运行参数,桩预载等 flag 不因拆分丢失
+  const flagsOf = unit => unit.command.slice(1, unit.command.indexOf('--test'))
+  assert.deepEqual(flagsOf(e2e), flagsOf(stock))
+})
+
+test('discoverUnits_e2e子目录内命名不符的用例_显式报错而非静默丢弃', t => {
+  const root = tempDir(t, 'agg-e2e-')
+  const testDir = join(root, 'packages', 'pkg-x', 'test')
+  mkdirSync(join(testDir, 'e2e'), { recursive: true })
+  writeFileSync(join(testDir, 'a.test.mjs'), '')
+  writeFileSync(join(testDir, 'e2e', 'b.e2e.test.mjs'), '')
+  writeFileSync(join(testDir, 'e2e', 'c.test.mjs'), '')
+  writeFileSync(join(root, 'packages', 'pkg-x', 'package.json'), JSON.stringify({ scripts: { test: 'node --test "test/*.test.mjs"' } }))
+  // 该文件三处入口都不跑:包单测只看顶层、e2e 单元按后缀筛、包 glob 不含子目录
+  assert.throws(() => discoverUnits(root), /e2e.*c\.test\.mjs/)
+})
+
 test('discoverUnits_真实仓库_冒烟与仓库根测试在列且顺序稳定', () => {
   const units = discoverUnits(repo)
   assert.equal(units[0].name, 'smoke-load')

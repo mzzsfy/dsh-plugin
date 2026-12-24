@@ -996,7 +996,7 @@ test('补建:部分条目已存在时只补缺的,已存在的复用', async () 
     const sdkId = ledger.migration.globalIds.find((id) => id.startsWith('sdk-'))
     await writeFile(
       paths.settingsPath,
-      `${JSON.stringify({ version: 1, targets: [], sdks: [{ sdkId, type: 'generic', name: '我建的', binDir: 'C:/tools/node20', env: {}, isDefault: false, source: 'manual' }] }, null, 2)}\n`,
+      `${JSON.stringify({ version: 2, targets: [], sdks: [{ sdkId, type: 'generic', name: '我建的', binDir: 'C:/tools/node20', env: {}, isDefault: false, source: 'manual' }] }, null, 2)}\n`,
       'utf8',
     )
 

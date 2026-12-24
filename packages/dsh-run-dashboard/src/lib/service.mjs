@@ -28,13 +28,14 @@ import { normalizeDockerServer, dockerServerInvalidField, serverIdOf } from './d
 import { probeDockerServer, spawnSshCommand, sshControl } from './ssh.mjs'
 import { sshHostProbe } from './ssh-host.mjs'
 import { localEnvironments } from './local-environments.mjs'
-import { executionPaths } from './remote-project.mjs'
+import { executionPaths, projectRootOf } from './remote-project.mjs'
 import { createProjectMappings } from './project-mapping.mjs'
 import { projectSnapshot } from './project-snapshot.mjs'
 import { deliverProject } from './project-delivery.mjs'
 import { planHooks } from '../model/run-hooks.js'
 import { mergeEnv, posixQuote, validEnvironmentBin } from './targets.mjs'
 import { probeSdk, sdkProgramOf } from './sdk-runtime.mjs'
+import { detectLocalSdks as scanLocalSdks } from './sdk-detect.mjs'
 import { sdkInvocation } from './sdk-launcher.mjs'
 import { normalizeConfig } from './ledger.mjs'
 import { rewriteTasks } from './config-projection.mjs'
@@ -58,6 +59,7 @@ import {
   LOG_MEMORY_MAX_MIB,
   LOG_MEMORY_MIN_MIB,
   createSettingsStore,
+  environmentTargetsOf,
   isValidLogMemory,
   normalizeSdk,
   settingsPathOf,
@@ -137,6 +139,24 @@ function withCode(result, fallbackCode) {
   return { ...result, code: fallbackCode }
 }
 
+function sdkItemsOf(settings) {
+  return (settings.sdks ?? []).map(sdk => {
+    const available = resolveConfigTarget(settings, { sdkId: sdk.sdkId }).ok
+    return {
+      id: sdk.sdkId,
+      ...(sdk.targetId ? { targetId: sdk.targetId } : {}),
+      type: sdk.type,
+      label: sdk.name,
+      bin: sdk.binDir,
+      env: Object.fromEntries(Object.keys(sdk.env ?? {}).sort().map(key => [key, sdk.env[key]])),
+      isDefault: sdk.isDefault === true,
+      available,
+      reason: available ? null : 'sdk-not-found',
+      source: sdk.source ?? 'manual',
+    }
+  })
+}
+
 // 记录被新的一次运行复用时,alreadyStopped 的 detail
 export const REUSED_DETAIL = '记录已被新的一次运行复用'
 // 放弃确认写进历史提示的那一段
@@ -180,8 +200,9 @@ export function logPathIn(dataDir, workspace, configId, { container = false, hos
  *   settingsOf       可选的全局设置来源;缺省读 dataDir 下的设置文件
  *   logger           日志
  *   timings          每种目标类型的停止时长
+ *   stopBlockBoundMs Agent stop 阻塞上界,省略时使用 STOP_BLOCK_BOUND_MS
  */
-export function createService({ dataDir, spawnProcess, resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
+export function createService({ dataDir, spawnProcess, resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, stopBlockBoundMs = STOP_BLOCK_BOUND_MS, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
   const events = new EventEmitter()
   const queue = createQueue()
   const admittedDestinations = new Map()
@@ -869,8 +890,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     changed(runId)
 
-    // 配置里的占位符在拉起前展开
-    const paths = executionPaths(check.target, record.workspace, config.options?.cwd)
+    // 配置里的占位符在拉起前展开。ssh 交付后项目根是交付副本目录
+    const runRoot = check.root ?? projectRootOf(check.target, config.options?.cwd)
+    const paths = executionPaths(check.target, record.workspace, config.options?.cwd, runRoot)
     const expanded = expandVarsDeep(
       {
         args: config?.args ?? [],
@@ -908,8 +930,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         target,
         sdk: step ? step.sdk : check.sdk,
         composed,
-        cwd: target.type === 'local' ? resolve(record.workspace, cwd) : cwd,
-        targetCwd: ['ssh', 'docker-remote'].includes(target.type) ? cwd : undefined,
+        // 本地目标的 cwd 是宿主工作目录(相对记录的工作区解析);
+        // 承载类目标的运行路径在目标内,宿主侧不依赖工作区目录本身
+        cwd: target.type === 'local' ? resolve(record.workspace, cwd) : undefined,
+        hostWorkspace: target.type === 'local' ? undefined : record.workspace,
+        targetCwd: target.type === 'local' ? undefined : cwd,
+        // 工作区/交付副本挂进容器时挂到项目根,子步骤只在根下切目录
+        mountRoot: target.type === 'local' ? undefined : projectRootOf(target, step?.rootCwd ?? config.options?.cwd),
         projectId: admission?.delivery?.id,
         envOverrides: step ? step.env : expanded.env,
         platform,
@@ -929,7 +956,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         try {
           spawnProcess({
             argv,
-            cwd: expanded.cwd,
+            // 宿主侧只负责调起容器客户端,不依赖工作区目录
             stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
             graceMs: 5000,
             env: process.env,
@@ -972,7 +999,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       await processes.openPrepareWriter({ runId, logFile })
       const prepared = await runPrepare({
         steps: check.steps.map(({ target, sdk, ...step }) => {
-          const stepPaths = executionPaths(target, record.workspace, step.cwd)
+          const stepPaths = executionPaths(target, record.workspace, step.cwd, projectRootOf(target, step.rootCwd ?? config.options?.cwd))
           return { ...expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths), target, sdk }
         }),
         makeInvocation,
@@ -1125,8 +1152,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 清空点之前的核对:配置可运行(目标与 SDK 可用)与 build 形状可信。
   // 三件事(配置还在、配置可信、配置可运行)的另外两件由调用方先判
-  function preparePlan(config, configs, settings, main) {
-    if (!executionPaths(main.target, '', config.options?.cwd)) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
+  function preparePlan(config, configs, settings, main, root) {
+    if (!executionPaths(main.target, '', config.options?.cwd, root ?? projectRootOf(main.target, config.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
     const command = sdkProgramOf(main, sdkProfileOf(settings, config.sdkProfileId)?.run, config.command)
     if (command === null) return { ok: false, reason: 'sdk-unavailable', detail: config.command }
     const plan = planHooks(config, configs, settings)
@@ -1138,7 +1165,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (!bindings.has(owner.configId)) bindings.set(owner.configId, resolveConfigTarget(settings, owner))
       const bound = bindings.get(owner.configId)
       if (!bound.ok) return { ok: false, reason: bound.reason, detail: owner.configId }
-      if (!executionPaths(bound.target, '', step.cwd)) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
+      if (!executionPaths(bound.target, '', step.cwd, root ?? projectRootOf(bound.target, owner.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
       const sdkCommand = !!owner.sdkProfileId && (step.kind === 'reference' || (step.kind === 'build' && !owner.build))
       if (sdkCommand) {
         const stage = step.kind === 'reference' ? 'run' : 'build'
@@ -1146,21 +1173,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         if (program === null) return { ok: false, reason: 'sdk-unavailable', detail: step.command }
         step.command = program
       }
-      steps.push({ ...step, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {} })
+      steps.push({ ...step, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {}, rootCwd: owner.options?.cwd })
     }
     return { ok: true, steps, config: { ...config, command } }
   }
 
   // 只冻结跨机边界，其他配置仍按出队时的磁盘内容执行。不能用同名连接替换身份或调换准备步骤的去向。
-  function remoteDestinations(target, { config, steps }) {
+  function remoteDestinations(target, { config, steps }, root) {
     const servers = new Map()
     const entries = []
     const stages = [{ target, cwd: config.options?.cwd }, ...steps]
-    for (const [index, { target: item, cwd }] of stages.entries()) {
+    for (const [index, { target: item, cwd, rootCwd }] of stages.entries()) {
       if (!['ssh', 'docker-remote'].includes(item.type)) continue
-      const actual = executionPaths(item, '', cwd).cwd
+      const actual = executionPaths(item, '', cwd, root ?? projectRootOf(item, rootCwd ?? config.options?.cwd)).cwd
       const { name, ...identity } = item.server ?? {}
-      entries.push([index, item.type, item.targetId, item.sshHost, item.cwd, actual, item.image, identity])
+      entries.push([index, item.type, item.targetId, item.sshHost, actual, item.image, identity])
       if (!item.server) continue
       const key = JSON.stringify([item.type, serverIdOf(item.server), item.type === 'ssh' ? actual : null])
       servers.set(key, { ...item, cwd: actual })
@@ -1181,27 +1208,26 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     if (resolved.ok === false) return { ok: false, reason: resolved.reason }
     const run = resolveProfileRun(config, loaded.settings)
     if (!run.ok) return run
-    const plan = preparePlan(run.config, configs, loaded.settings, resolved)
+    // ssh 的项目映射交付后,项目根是交付副本目录;启动 cwd 相对它展开
+    const root = resolved.target.type === 'ssh' && admission?.delivery ? admission.delivery.root : undefined
+    const plan = preparePlan(run.config, configs, loaded.settings, resolved, root)
     if (!plan.ok) return plan
+    // 稳定标识不随交付副本变化:和受理时(还没有交付)保持同一口径
     const { destination } = remoteDestinations(resolved.target, plan)
     if (destination !== (admission?.destination ?? null)) return { ok: false, reason: '排队期间运行环境已变化，请核对后重新运行' }
     let target = resolved.target
     if (destination) {
-      const project = await projectMappings.plan(workspace, target, plan)
+      const project = await projectMappings.plan(workspace, target, plan, root)
       if (!project.ok || project.mapping?.revision !== admission.revision) return { ok: false, reason: '排队期间文件清单已变化，请核对后重新运行' }
       if (project.mapping) {
         if (!admission.delivery) return { ok: false, reason: '远端项目副本尚未就绪' }
-        if (target.type === 'ssh') {
-          target = { ...target, cwd: admission.delivery.root }
-          for (const step of plan.steps) step.target = target
-        }
       }
     }
     if (admission?.recheck) {
-      const result = await checkConnections(remoteDestinations(target, plan).servers)
+      const result = await checkConnections(remoteDestinations(target, plan, root).servers)
       if (!result.ok) return result
     }
-    return { ...plan, target, sdk: resolved.sdk }
+    return { ...plan, target, sdk: resolved.sdk, root }
   }
 
   // 读一个工作区的配置账本:成功给出 { ok:true, configs } 或 { ok:false, reason }
@@ -1307,25 +1333,25 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 未确认记录探测:一次触发只探一批,同一批并行,整批上界 5 秒(墙钟)。
   // 四种结果与去向见 state.mjs;探测失败保持原类别,只把原因记进历史提示
-  let probing = null
+  // 面板只查一个工作区，Agent 查全部。只共享同一记录同一代的探测。
+  const probing = new Map()
   async function probeRecords(records) {
     const targets = records.filter((record) => isUnconfirmed(record.state))
     if (targets.length === 0) return
-    if (probing !== null) return probing
-    const startedAt = wallNow()
-    probing = (async () => {
-      await Promise.all(
-        targets.map(async (record) => {
-          const remaining = Math.max(0, PROBE_BATCH_BOUND_MS - (wallNow() - startedAt))
-          const result = await probeOne(record, remaining)
-          applyProbe(record.runId, result)
-        }),
-      )
-      if (targets.length > 0) await store.persist()
-    })().finally(() => {
-      probing = null
-    })
-    return probing
+    const deadline = wallNow() + PROBE_BATCH_BOUND_MS
+    await Promise.all(targets.map(record => {
+      const { runId, runSeq } = record
+      const generation = generationOf(runId)
+      const key = `${runId}:${runSeq}:${generation}`
+      if (probing.has(key)) return probing.get(key)
+      const pending = raceStop(deadline, probeOne(record, deadline - wallNow())).then(result => {
+        if (generationOf(runId) !== generation || store.byRunId(runId)?.runSeq !== runSeq) return
+        applyProbe(runId, result === WALL ? { result: 'probe-failed', reason: 'probe-timeout' } : result)
+      }).finally(() => probing.delete(key))
+      probing.set(key, pending)
+      return pending
+    }))
+    await store.persist()
   }
 
   // 探一条未确认记录。processes.probeExit 给出「进程退没退」,carrierState 给出承载
@@ -1396,12 +1422,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const results = await Promise.all(
         targets.map(async (record) => {
           const remaining = Math.max(0, PROBE_BATCH_BOUND_MS - (wallNow() - startedAt))
-          return { runId: record.runId, ...(await probeOne(record, remaining)) }
+          const { runId, runSeq } = record
+          return { runId, runSeq, generation: generationOf(runId), ...(await probeOne(record, remaining)) }
         }),
       )
       for (const item of results) {
         const record = store.byRunId(item.runId)
-        if (record === null) continue
+        if (record === null || record.runSeq !== item.runSeq || generationOf(item.runId) !== item.generation) continue
         if (isUnconfirmed(record.state)) applyProbe(item.runId, item)
         else await applyWakeProbe(item.runId, item)
       }
@@ -2098,12 +2125,22 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       }
       return probeDockerServer(server, item => draft.password ?? settingsStore.passwordOf(item), { direct })
     },
-    saveDockerServer: server => settingsStore.saveDockerServer(server),
+    saveDockerServer: (server, options) => settingsStore.saveDockerServer(server, options),
     removeDockerServer: serverId => settingsStore.removeDockerServer(serverId),
     async testSdk({ sdkId } = {}) {
       const result = await settingsStore.read()
       if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
       return probeSdk({ settings: result.settings, sdkId, launch, processes, passwordOf: settingsStore.passwordOf, signal: probeLifetime.signal })
+    },
+    // 本机探测某类型 SDK 的候选安装目录:只读文件系统并试跑版本命令,不改设置
+    async detectLocalSdks({ type } = {}) {
+      if (typeof type !== 'string' || type.trim() === '' || type === 'generic') return { ok: true, items: [] }
+      const result = await settingsStore.read()
+      if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
+      const profile = sdkProfileOf(result.settings, type.trim())
+      if (!profile) return { ok: true, items: [] }
+      const items = await scanLocalSdks({ type: type.trim(), profile, run })
+      return { ok: true, items }
     },
     async listSdkProfiles() {
       const result = await settingsStore.read()
@@ -2343,7 +2380,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     async stop({ runId, force = false }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       // 调用级墙钟从入口起算:任何目标的单次停止都不越过 60 秒或更短的单调阶梯
-      const deadline = nowWall() + STOP_BLOCK_BOUND_MS
+      const deadline = nowWall() + stopBlockBoundMs
       const remainingWall = () => {
         const ms = deadline - nowWall()
         if (ms <= 0 || nowWall() >= deadline) throw new WallExpiredError()
@@ -3117,13 +3154,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         case 'settings.get': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
+          const settings = {
+            [LOG_MEMORY_KEY]: loaded.settings[LOG_MEMORY_KEY],
+            min: LOG_MEMORY_MIN_MIB,
+            max: LOG_MEMORY_MAX_MIB,
+            default: LOG_MEMORY_DEFAULT_MIB,
+          }
+          if (args?.recover !== true) return okResult({ settings })
+          // 修复后从同一份快照重建设置页，沿用各目录的对外字段，不透传磁盘对象。
           return okResult({
-            settings: {
-              [LOG_MEMORY_KEY]: loaded.settings[LOG_MEMORY_KEY],
-              min: LOG_MEMORY_MIN_MIB,
-              max: LOG_MEMORY_MAX_MIB,
-              default: LOG_MEMORY_DEFAULT_MIB,
-            },
+            settings,
+            hostPlatform: process.platform,
+            targets: environmentTargetsOf(loaded.settings),
+            items: sdkItemsOf(loaded.settings),
+            sdkProfiles: sdkCatalog(loaded.settings.sdkProfiles),
+            servers: await settingsStore.dockerServersOf(loaded.settings),
           })
         }
         case 'settings.save': {
@@ -3148,22 +3193,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         case 'sdks': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          const items = (loaded.settings.sdks ?? []).map((sdk) => {
-            const available = resolveConfigTarget(loaded.settings, { sdkId: sdk.sdkId }).ok
-            return {
-              id: sdk.sdkId,
-              ...(sdk.targetId ? { targetId: sdk.targetId } : {}),
-              type: sdk.type,
-              label: sdk.name,
-              bin: sdk.binDir,
-              env: Object.fromEntries(Object.keys(sdk.env ?? {}).sort().map((key) => [key, sdk.env[key]])),
-              isDefault: sdk.isDefault === true,
-              available,
-              reason: available ? null : 'sdk-not-found',
-              source: sdk.source ?? 'manual',
-            }
-          })
-          return okResult({ items })
+          return okResult({ items: sdkItemsOf(loaded.settings) })
         }
         case 'environments': {
           const loaded = await settingsStore.read()
@@ -3171,7 +3201,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
           const local = localEnvironments({ run })
 
-          const remoteTargets = args.localOnly ? [] : (loaded.settings.targets ?? []).filter(item => ['docker-remote', 'ssh'].includes(item.type))
+          const remoteTargets = args.localOnly ? [] : environmentTargetsOf(loaded.settings).filter(item => ['docker-remote', 'ssh'].includes(item.type))
           const remote = await Promise.all(
             remoteTargets.map(async (target) => {
               const bound = resolveConfigTarget(loaded.settings, target)
@@ -3185,41 +3215,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
           return okResult({ ...await local, remote })
         }
-        case 'settings.get': {
-          const loaded = await settingsStore.read()
-          if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          return okResult({
-            settings: {
-              [LOG_MEMORY_KEY]: loaded.settings[LOG_MEMORY_KEY],
-              min: LOG_MEMORY_MIN_MIB,
-              max: LOG_MEMORY_MAX_MIB,
-              default: LOG_MEMORY_DEFAULT_MIB,
-            },
-          })
-        }
-        case 'settings.save': {
-          const value = args?.[LOG_MEMORY_KEY]
-          if (value !== undefined && isValidLogMemory(value) === false) {
-            return errorResult(ERR.SETTINGS_INVALID, {
-              field: LOG_MEMORY_KEY,
-              reason: 'out-of-range',
-              min: LOG_MEMORY_MIN_MIB,
-              max: LOG_MEMORY_MAX_MIB,
-            })
-          }
-          const loaded = await settingsStore.read()
-          if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          const next = value !== undefined ? value : loaded.settings[LOG_MEMORY_KEY]
-          const saved = await settingsStore.setLogMemory(next)
-          if (saved.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: saved.reason, path: settingsPathOf(dataDir) })
-          // 保存响应回到调用方之前就刷新装配方缓存的上限:紧接着的读取用新容量
-          if (typeof onSettingsSaved === 'function') await onSettingsSaved(next)
-          return okResult({ settings: { [LOG_MEMORY_KEY]: next, min: LOG_MEMORY_MIN_MIB, max: LOG_MEMORY_MAX_MIB, default: LOG_MEMORY_DEFAULT_MIB } })
-        }
         case 'target.list': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          return okResult({ targets: loaded.settings.targets })
+          return okResult({ targets: environmentTargetsOf(loaded.settings) })
         }
         case 'target.save': {
           if (!supportsWslHost() && (['wsl-bare', 'wslc'].includes(args.target?.type) || args.target?.serverId === 'wslc')) {
@@ -3245,7 +3244,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const candidate = normalizeSdk(args.sdk)
           if (candidate === null) return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-id-invalid' })
           if (candidate.binDir.trim() === '') return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-bin-missing' })
-          const target = candidate.targetId ? loaded.settings.targets.find(item => item.targetId === candidate.targetId) : { type: 'local' }
+          const target = candidate.targetId ? environmentTargetsOf(loaded.settings).find(item => item.targetId === candidate.targetId) : { type: 'local' }
           if (!target) return errorResult(ERR.CONFIG_INVALID, { reason: 'target-not-found', parameter: 'targetId' })
           if (!supportsWslHost() && ['wsl-bare', 'wslc'].includes(target.type)) {
             return errorResult(ERR.CONFIG_INVALID, { reason: 'platform-unsupported', parameter: 'targetId' })

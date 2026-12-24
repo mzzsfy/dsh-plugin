@@ -149,7 +149,7 @@ export const L3_BASE = {
     }],
   },
   'dsh-context-manager': {
-    open: { settings: true, section: '内置插件' },
+    open: { pluginBundle: { name: '@mzzsfy/dsh-context-manager', fold: '对话增强' } },
     apis: [
       { name: 'history-enabled', path: '/api/context/history-enabled' },
       { name: 'history-button-enabled', path: '/api/context/history-button-enabled' },
@@ -2009,22 +2009,44 @@ const openEntry = (cfg) => `(async () => {
   };
   const click = async (el, waitMs) => {
     el.scrollIntoView?.({ block: 'center' });
+    // 真实鼠标点击优先(probe 以 page.click 承接):DOM el.click() 在宿主菜单项上
+    // 与 pointerdown 关菜单竞态,约 3/4 失败,观测面打不开设置面板;selector 走
+    // 临时属性标记,真实点击后移除。
+    if (typeof window.__l3RealClick === 'function') {
+      const mark = '__l3click_' + Math.random().toString(36).slice(2);
+      el.setAttribute('data-l3click', mark);
+      try {
+        await window.__l3RealClick('[' + 'data-l3click' + '="' + mark + '"]');
+      } finally {
+        el.removeAttribute('data-l3click');
+      }
+      await sleep(waitMs);
+      return;
+    }
     el.click();
     await sleep(waitMs);
   };
   const out = { settings: false, section: false, entry: null };
   if (!cfg) return out;
+  const settingsDialogOpen = () => document.querySelector('[role="dialog"]') !== null;
   if (cfg.settings) {
     let opened = false;
     const direct = [...document.querySelectorAll('button,[role=button]')].find((el) => (el.getAttribute('aria-label') || '').includes('设置') || (el.getAttribute('title') || '').includes('设置'));
-    if (direct) { await click(direct, 1800); opened = true }
+    if (direct) { await click(direct, 1800); opened = settingsDialogOpen() }
     if (!opened) {
-      // 设置入口在账号菜单内:先展开菜单再点“设置”项
-      const trigger = document.querySelector('button[class*="trigger"]');
-      if (trigger) {
-        await click(trigger, 900);
+      // 设置入口在账号菜单内:先展开菜单再点“设置”项。点击与菜单关闭存在竞态,
+      // 未出现 dialog 时整链重试一次(重开菜单→点设置项)。
+      for (let attempt = 0; attempt < 2 && !opened; attempt++) {
+        if (!settingsDialogOpen()) {
+          const trigger = document.querySelector('button[class*="trigger"]');
+          if (!trigger) break;
+          await click(trigger, 900);
+        }
         const item = [...document.querySelectorAll('[role=menuitem]')].find((el) => (el.textContent || '').includes('设置'));
-        if (item) { await click(item, 1800); opened = true }
+        if (item) {
+          await click(item, 1800);
+          opened = settingsDialogOpen();
+        }
       }
     }
     out.settings = opened;
@@ -2033,6 +2055,31 @@ const openEntry = (cfg) => `(async () => {
     const nav = [...document.querySelectorAll('[class*="navLabel"]')].find((el) => (el.textContent || '').trim() === cfg.section);
     const sec = nav?.closest('button,[role=button],[role=menuitem],[role=tab]') ?? nav ?? findClickable(cfg.section, true) ?? findClickable(cfg.section, false);
     if (sec) { await click(sec, 2200); out.section = true }
+  }
+  if (cfg.pluginBundle) {
+    // 0.3 宿主:第三方 bundle 的配置卡不在设置分区,而在「插件」页 → bundle 详情 →
+    // plugins.bundle.config 槽的面板折叠卡里。按包名点进详情再展开指定折叠头。
+    const sideEntry = [...document.querySelectorAll('button,[role=button],a')].find((el) => {
+      const t = (el.textContent || '').trim();
+      return t === '插件' || (el.getAttribute('aria-label') || '') === '插件';
+    });
+    if (sideEntry) await click(sideEntry, 2000);
+    const target = cfg.pluginBundle.name;
+    const titleNode = [...document.querySelectorAll('*')].find((el) => el.children.length === 0 && (el.textContent || '').trim() === target);
+    if (titleNode) {
+      const openBtn = titleNode.closest('button,[role=button],a') || titleNode;
+      await click(openBtn, 2000);
+      out.entry = target;
+    }
+    if (cfg.pluginBundle.fold) {
+      const fold = [...document.querySelectorAll('button,[role=button]')].find((el) => (el.textContent || '').includes(cfg.pluginBundle.fold));
+      if (fold) {
+        fold.scrollIntoView?.({ block: 'center' });
+        await sleep(400);
+        if (fold.getAttribute('aria-expanded') !== 'true') { fold.click(); await sleep(1500) }
+        out.section = true;
+      }
+    }
   }
   if (cfg.clickText) {
     const ent = findClickable(cfg.clickText, false);
@@ -2073,6 +2120,15 @@ const activationEval = `(() => {
     .catch((error) => ({ raw: 'inventory', status: 0, entries: null, error: String(error) }));
 })()`
 
+// 日志步骤的 boot.log 路径按被测工位解析:检查定义里存的是历史缺省版本路径,
+// 观测面必须读本工位的宿主日志(旧版本目录不存在 -> ENOENT 假失败)。
+const HOST_LOG_FILE = 'boot.log'
+export const resolveHostLogSteps = (steps, workDir) => steps.map((step) => (
+  step.log !== undefined && String(step.log.file ?? '').endsWith(HOST_LOG_FILE)
+    ? { ...step, log: { ...step.log, file: `${workDir}/${HOST_LOG_FILE}` } }
+    : step
+))
+
 export function buildSteps(pkg, { workDir }) {
   const cfg = L3_BASE[pkg]
   if (!cfg) throw new Error(`未知 L3 包: ${pkg}`)
@@ -2093,7 +2149,7 @@ export function buildSteps(pkg, { workDir }) {
     })),
     ...(cfg.customApis ?? []).map((api) => ({ name: `api-${api.name}`, eval: api.expr })),
     ...(cfg.evals ?? []).map((e) => ({ name: e.name, eval: e.expr })),
-    ...checks.flatMap((check) => check.steps),
+    ...checks.flatMap((check) => resolveHostLogSteps(check.steps, workDir)),
     { name: 'shot', shot: `${workDir}/l3-${pkg}.png` },
   ]
 }

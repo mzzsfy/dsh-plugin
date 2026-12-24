@@ -347,8 +347,10 @@ test('UI-02 渲染:真实视图从本机切 WSL、Docker 再回本机,除目标�
       ['reference', '2引用另一运行配置生成数据'],
       ['script', '3执行脚本check-resource --quiet'],
     ])
-    assert.deepEqual(snapshots[0].targetOptions.slice(0, 3).map(([value]) => value), ['', 'go-local', 'go-docker'])
-    assert.deepEqual(snapshots[0].targetOptions.slice(-3).map(([value]) => value), ['__system:t-local', '__system:t-wsl', '__system:t-docker'])
+    // 两级结构:本机默认 + 本机 SDK,随后每个环境(默认工具链 + 该环境的 SDK)
+    const optionValues = snapshots[0].targetOptions.map(([value]) => value)
+    assert.deepEqual(optionValues.slice(0, 2), ['', 'go-local'])
+    for (const value of ['__system:t-local', '__system:t-wsl', '__system:t-docker', 'go-docker']) assert.ok(optionValues.includes(value), value)
     // 一整轮后保存 payload 与手写期望全等：实例绑定不提交 targetId
     const finalDraft = state.drafts.get('cfg-a')
     assert.equal(finalDraft.sdkId, 'go-docker')

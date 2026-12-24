@@ -23,28 +23,29 @@ import {
 export { builtinDockerServer, targetIdOfDockerServer } from './docker-servers.mjs'
 
 export const SETTINGS_FILE = 'settings.json'
-export const SETTINGS_VERSION = 1
+// 目标模型改为不含运行路径(cwd):旧版本号的文件里目标不可信,读入时丢弃不迁移
+export const SETTINGS_VERSION = 2
 
-export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'ssh', 'wslc', 'docker-local', 'docker-remote'])
+// SSH 运行环境由 dockerServers 中勾选 asEnvironment 的连接派生(环境 ID 即 serverId),不再是 target 类型
+export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-remote'])
 
 // 每种类型参与 ID 哈希的键。名称不参与:同名不同参数是两条独立条目。
+// 运行路径(cwd)不在目标里:目标只决定「在哪执行」,路径由启动时指定,见 targets.mjs。
 export const TARGET_HASH_KEYS = Object.freeze({
   local: ['sdkId'],
-  ssh: ['serverId', 'sshHost', 'cwd'],
-  wslc: ['image', 'cwd'],
-  'wsl-bare': ['distro', 'user', 'cwd'],
-  'docker-local': ['image', 'cwd', 'volumes', 'ports'],
-  'docker-remote': ['sshHost', 'image', 'cwd', 'volumes', 'ports'],
+  wslc: ['image'],
+  'wsl-bare': ['distro', 'user'],
+  'docker-local': ['image', 'volumes', 'ports'],
+  'docker-remote': ['sshHost', 'image', 'volumes', 'ports'],
 })
 
 // 每种类型必需的承载参数
 export const TARGET_REQUIRED = Object.freeze({
   local: [],
-  ssh: ['serverId', 'sshHost', 'cwd'],
-  wslc: ['image', 'cwd'],
-  'wsl-bare': ['distro', 'cwd'],
-  'docker-local': ['image', 'cwd'],
-  'docker-remote': ['sshHost', 'image', 'cwd'],
+  wslc: ['image'],
+  'wsl-bare': ['distro'],
+  'docker-local': ['image'],
+  'docker-remote': ['sshHost', 'image'],
 })
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -85,7 +86,22 @@ export function retiredGlobalIdsOf(settings) {
   return Array.isArray(settings?.retiredGlobalIds) ? settings.retiredGlobalIds.filter((id) => typeof id === 'string') : []
 }
 
-  // 规范化一条目标:只保留该类型用到的承载参数
+// 运行环境全集:显式目标 + 勾选「作为运行目标」的 SSH 连接(环境 ID 即 serverId)
+export function environmentTargetsOf(settings) {
+  const targets = Array.isArray(settings?.targets) ? settings.targets : []
+  const sshEnvironments = (settings?.dockerServers ?? [])
+    .filter((server) => server?.asEnvironment === true)
+    .map((server) => ({
+      targetId: serverIdOf(server),
+      type: 'ssh',
+      name: typeof server.name === 'string' && server.name !== '' ? server.name : server.sshHost,
+      serverId: serverIdOf(server),
+      sshHost: server.sshHost,
+    }))
+  return [...targets, ...sshEnvironments]
+}
+
+// 规范化一条目标:只保留该类型用到的承载参数
 export function normalizeTarget(raw) {
   const type = TARGET_TYPES.includes(raw?.type) ? raw.type : null
   if (type === null) return null
@@ -169,7 +185,11 @@ export async function readSettings(dataDir) {
     return { ok: false, reason: 'settings-corrupted' }
   }
   if (!isPlainObject(parsed)) return { ok: false, reason: 'settings-corrupted' }
-  if (Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
+  // 不能把新版本不认识的字段在下一次保存时静默丢掉。
+  if (Number.isInteger(parsed.version) && parsed.version > SETTINGS_VERSION) return { ok: false, reason: 'settings-corrupted' }
+  // 旧版本文件里的目标是旧模型数据,直接丢弃不迁移;列表为空也不影响设置读取
+  const targetsCurrent = !(Number.isInteger(parsed.version) && parsed.version < SETTINGS_VERSION)
+  if (targetsCurrent && Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.sdks) === false && parsed.sdks !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.retiredGlobalIds) === false && parsed.retiredGlobalIds !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.retiredGlobalIds) && parsed.retiredGlobalIds.some((id) => typeof id !== 'string' || id === '')) return { ok: false, reason: 'settings-corrupted' }
@@ -180,7 +200,7 @@ export async function readSettings(dataDir) {
     if (!validateSdkProfile(profile).ok || profileIds.has(profile.id)) return { ok: false, reason: 'settings-corrupted' }
     profileIds.add(profile.id)
   }
-  const targets = (parsed.targets ?? []).map(normalizeTarget).filter((item) => item !== null)
+  const targets = targetsCurrent ? (parsed.targets ?? []).map(normalizeTarget).filter((item) => item !== null) : []
   const sdks = (parsed.sdks ?? []).map(normalizeSdk).filter((item) => item !== null)
   const dockerServers = (parsed.dockerServers ?? []).map(row => normalizeDockerServer(row)).filter(Boolean)
   // 不合法(越界、非整数、缺失)一律回落默认值,不当作损坏:旧文件里没有这个键
@@ -221,15 +241,11 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     return task
   }
 
-  // 直连与容器共用同一个连接目录，不能通过提交目标改写主机。
+  // 容器目标共用连接目录，不能通过提交目标改写主机。
   const resolveDockerCandidate = (dockerServers, raw) => {
     const { serverId, sshHost, ...rest } = raw ?? {}
     if (typeof serverId !== 'string' || serverId.trim() === '') {
       return { ok: false, reason: 'docker-server-required', field: 'serverId' }
-    }
-    if (raw.type === 'ssh') {
-      if (serverId === 'wslc' || serverId === DOCKER_SERVER_BUILTIN_ID) return { ok: false, reason: 'ssh-server-required', field: 'serverId' }
-      if (typeof raw.cwd !== 'string' || !raw.cwd.startsWith('/') || /[\0\r\n\\]/.test(raw.cwd)) return { ok: false, reason: 'ssh-directory-required', field: 'cwd' }
     }
     if (serverId === 'wslc') {
       if (typeof sshHost === 'string' && normalizeParam(sshHost) !== '') {
@@ -248,7 +264,6 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     if (typeof sshHost === 'string' && normalizeParam(sshHost) !== server.sshHost) {
       return { ok: false, reason: 'docker-server-credential', field: 'sshHost' }
     }
-    if (raw.type === 'ssh') return { ...rest, sshHost: server.sshHost, serverId }
     return { ...rest, type: 'docker-remote', sshHost: server.sshHost, ...(server.auth ? { serverId } : {}) }
   }
 
@@ -283,6 +298,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
   return {
     read: () => readSettings(dataDir),
     passwordOf,
+    dockerServersOf: listOf,
 
     // 先查后建:同 ID 已有就复用,没有才建
     upsertTargets: (candidates) =>
@@ -293,7 +309,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const ids = []
         for (const raw of candidates) {
           let effective = raw
-          if (raw?.type === 'docker' || raw?.type === 'ssh') {
+          if (raw?.type === 'docker') {
             const resolved = resolveDockerCandidate(loaded.settings.dockerServers ?? [], raw)
             if (resolved.ok === false) return resolved
             effective = resolved
@@ -316,7 +332,8 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true, servers: await listOf(loaded.settings) }
       }),
 
-    saveDockerServer: (server) =>
+    // asEnvironment:勾选后该连接本身就是运行环境(环境 ID 即 serverId),不再另存 ssh 目标
+    saveDockerServer: (server, { asEnvironment } = {}) =>
       withLock(async () => {
         const normalized = normalizeDockerServer(server)
         if (normalized === null) return { ok: false, reason: 'invalid', field: dockerServerInvalidField(server) }
@@ -326,6 +343,8 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const serverId = serverIdOf(normalized)
         const index = rows.findIndex(row => serverIdOf(row) === serverId)
         const existing = rows[index]
+        if (asEnvironment === true) normalized.asEnvironment = true
+        else if (asEnvironment === false) delete normalized.asEnvironment
         if (index < 0) rows.push(normalized)
         else rows[index] = normalized
         const next = { ...loaded.settings, dockerServers: rows }
@@ -361,7 +380,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const candidate = rows.find(row => serverIdOf(row) === serverId)
         const referenced =
           candidate !== undefined &&
-          (loaded.settings.targets ?? []).some(item => ['docker-remote', 'ssh'].includes(item.type) && (item.serverId ?? targetIdOfDockerServer(item.sshHost)) === serverId)
+          (loaded.settings.targets ?? []).some(item => item.type === 'docker-remote' && (item.serverId ?? targetIdOfDockerServer(item.sshHost)) === serverId)
         if (referenced) return { ok: false, reason: 'in-use', field: 'serverId' }
         if (candidate === undefined) return { ok: true, servers: await listOf(loaded.settings) }
         const nextRows = rows.filter((row) => row !== candidate)

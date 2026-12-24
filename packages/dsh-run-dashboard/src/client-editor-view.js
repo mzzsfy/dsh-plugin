@@ -260,13 +260,13 @@ function formatMappingBytes(bytes) {
 }
 
 function createProjectMappingPanel(h, hooks) {
-  return function ProjectMappingPanel({ target, onChange, onRefreshCatalog }) {
+  return function ProjectMappingPanel({ target, cwd = '', onChange, onRefreshCatalog }) {
     const useState = hooks.useState
     const { targetId, type, projectMapping } = target
     const paths = projectMapping?.paths ?? []
     const enabled = paths.length > 0
     const place = type === 'ssh' ? '主机' : '容器'
-    const baseText = `默认使用${place}内已有文件${target?.cwd ? `：${target.cwd}` : ''}。本地修改不会自动上传。`
+    const baseText = `默认使用${place}内已有文件${cwd ? `：${cwd}` : ''}。本地修改不会自动上传。`
     const [open, setOpen] = useState(false)
     const [editing, setEditing] = useState(false)
     const [draft, setDraft] = useState('')
@@ -281,7 +281,7 @@ function createProjectMappingPanel(h, hooks) {
       setBusy(action)
       setError(null)
       try {
-        const result = await onChange({ targetId, action, ...fields })
+        const result = await onChange({ targetId, cwd, action, ...fields })
         if (!result || result.ok !== true) {
           setError(result?.detail?.trim() || '操作没有成功，请重试。')
           return
@@ -643,7 +643,8 @@ export function createEditorView(h, hooks = {}) {
       const run = next && resolveSdkCommand(next, 'run', {})
       requestChange(next?.name ?? '通用命令', { ...clean, command: run?.ok ? run.command : '', args: run?.ok ? run.args : [] })
     }
-    // 同一任务换环境或版本，只改绑定；跨类型会丢弃专有字段，须明确确认。
+    // SDK 是运行环境的工具链覆盖,和模板(命令类型)不强关联:选 SDK 时默认带出同类型模板,
+    // 用户也可以只选模板不选 SDK(用运行环境默认的工具链)。
     const selectSdkInstance = (sdkId) => {
       if (sdkId.startsWith('__system:') || !sdkId) {
         applyEditTo({ sdkId: null, targetId: sdkId.slice('__system:'.length) || null })
@@ -651,6 +652,13 @@ export function createEditorView(h, hooks = {}) {
       }
       const instance = sdks.find(item => item.sdkId === sdkId)
       if (instance === undefined) return
+      const matched = profiles.find(item => item.id === (instance.type || 'generic'))
+      // 已有同类型模板时不覆盖用户填的值;没有模板或模板不同才按 SDK 类型带出默认模板
+      if (matched && draft?.sdkProfileId !== matched.id) {
+        const run = resolveSdkCommand(matched, 'run', {})
+        applyEditTo({ sdkId, targetId: instance.targetId ?? null, sdkProfileId: matched.id, sdkValues: {}, command: run.ok ? run.command : '', args: run.ok ? run.args : [] })
+        return
+      }
       applyEditTo({ sdkId, targetId: instance.targetId ?? null })
     }
     const target = state.targets?.find(item => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId))
@@ -668,6 +676,7 @@ export function createEditorView(h, hooks = {}) {
         if (field === 'sdkId') {
           const sdkKnown = draft?.sdkId ? sdks.some(item => item.sdkId === draft.sdkId) : false
           const systemTargets = systemTargetSuggestionsOf(state)
+          const targetLabels = new Map(targetSuggestionsOf(state).map((item) => [item.value, item.label]))
           if (profiles.length || draft?.sdkProfileId) {
             children.push(h('label', { key: 'profile', className: 'rd-editor__field' },
               h('span', { className: 'rd-editor__field-label' }, '配置类型'),
@@ -686,18 +695,24 @@ export function createEditorView(h, hooks = {}) {
               h('label', { className: 'rd-editor__field-label', htmlFor: 'rd-editor-runtime' }, '运行于'),
               Manager && onRefreshCatalog ? h('button', { type: 'button', ref: manageButton, className: 'rd-editor__env-mode',
                 disabled, 'data-role': 'manage-environments', onClick: () => { setChangeType(null); setManaging(true) } }, '管理环境和 SDK') : null),
+            // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
             h('select', { id: 'rd-editor-runtime', className: 'rd-editor__select', 'data-field': 'sdkId', disabled: disabled || state.settingsCorrupted,
               value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : '',
               onChange: event => selectSdkInstance(event.currentTarget.value) },
-            state.settingsCorrupted ? null : h('option', { value: '' }, '本机系统命令（不绑定 SDK）'),
-            ...sdks.filter(item => item.sdkId === draft?.sdkId || (item.type || 'generic') === (draft?.sdkProfileId || 'generic')).map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+            state.settingsCorrupted ? null : h('optgroup', { key: 'env-local', label: '本机' }, [
+              h('option', { key: 'local-default', value: '' }, '本机默认环境'),
+              ...sdks.filter(item => !item.targetId).map(item => h('option', { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state))),
+            ]),
+            ...systemTargets.map(item => h('optgroup', { key: `env:${item.value}`, label: targetLabels.get(item.value) ?? item.label }, [
+              h('option', { key: `__system:${item.value}`, value: `__system:${item.value}` }, '使用该环境默认工具链'),
+              ...sdks.filter(sdk => sdk.targetId === item.value).map(sdk => h('option', { key: sdk.sdkId, value: sdk.sdkId }, sdkEnvironmentLabel(sdk, state))),
+            ])),
             draft?.sdkId && !sdkKnown ? h('option', { key: '__stale', disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
-            ...systemTargets.map(item => h('option', { key: `__system:${item.value}`, value: `__system:${item.value}` }, item.label)),
             draft?.targetId && !draft?.sdkId && !systemTargets.some(item => item.value === draft.targetId)
               ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null)))
           if (catalogError) children.push(h('span', { key: 'catalog-error', className: 'rd-editor__field-error', role: 'alert' }, '未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。'))
           if (target?.type === 'ssh' || target?.type === 'docker-remote') {
-            children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, onChange: onProjectMapping, onRefreshCatalog }))
+            children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? '', onChange: onProjectMapping, onRefreshCatalog }))
           }
           if (draft?.sdkId && !sdkKnown) {
             children.push(h('span', { key: 'sdk-instance-error', className: 'rd-editor__field-error' },

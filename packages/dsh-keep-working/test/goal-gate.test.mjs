@@ -58,7 +58,7 @@ test('产出口径:有可见文本或真实流式输出都算产出', () => {
   assert.equal(producedEvidence({ tailText: '', attempts: [], messages: [{ content: [{ type: 'tool-call', name: 'read' }] }] }), true, '工具调用算产出')
 })
 
-test('流式输出判定:任何模型输出 chunk 算产出,仅 usage/finish 不算', () => {
+test('流式输出判定:文字、思考和工具参数算产出,仅 usage/finish 不算', () => {
   assert.equal(streamProduced(textStream), true)
   assert.equal(streamProduced(errorStream), false)
   assert.equal(streamProduced([{ type: 'chunk', chunk: { type: 'usage', usage: {} } }]), false)
@@ -68,13 +68,56 @@ test('流式输出判定:任何模型输出 chunk 算产出,仅 usage/finish 不
   assert.equal(streamProduced(undefined), false)
 })
 
-test('产出口径:只数 assistant/attempt', () => {
+const raw = chunk => ({ type: 'chunk', time: 0, chunk: { index: 0, ...chunk } })
+const run = { time0: 0, index: 0, dt: [1] }
+
+for (const [label, record] of [
+  ['只有开块', raw({ type: 'block-start', blockType: 'text' })],
+  ['空收块', raw({ type: 'block-end', block: { type: 'reasoning', text: ' ' } })],
+  ['空工具收块', raw({ type: 'block-end', block: { type: 'tool-call', id: 'c1', name: '', arguments: '' } })],
+  ['空文字增量', raw({ type: 'text-delta', text: '' })],
+  ['空白思考增量', raw({ type: 'reasoning-delta', text: ' \n' })],
+  ['仅工具 ID', raw({ type: 'tool-call-delta', id: 'c1', argumentsDelta: '' })],
+  ['压缩空文字', { ...run, type: 'text-chunks', texts: ['', '\t'] }],
+  ['压缩空思考', { ...run, type: 'reasoning-chunks', texts: [' ', ''] }],
+  ['压缩空参数', { ...run, type: 'tool-call-chunks', id: 'c1', args: ['', ' '] }],
+]) {
+  test(`失败尝试：${label}，不能视为产出`, () => {
+    assert.equal(streamProduced([record, ...errorStream]), false)
+  })
+}
+
+test('失败尝试的非空收块、工具参数增量及压缩片段仍算产出', () => {
+  for (const record of [
+    raw({ type: 'block-end', block: { type: 'text', text: '收到' } }),
+    raw({ type: 'block-end', block: { type: 'reasoning', text: '考虑' } }),
+    raw({ type: 'block-end', block: { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' } }),
+    raw({ type: 'text-delta', text: '回答' }),
+    raw({ type: 'tool-call-delta', id: 'c1', argumentsDelta: '{' }),
+    { ...run, type: 'text-chunks', texts: ['', '字'] },
+    { ...run, type: 'reasoning-chunks', texts: [' ', '想'] },
+    { ...run, type: 'tool-call-chunks', id: 'c1', args: ['', '{'] },
+    { ...run, type: 'tool-call-chunks', id: 'c1', name: 'read', args: ['', ''] },
+  ]) assert.equal(streamProduced([record, ...errorStream]), true, JSON.stringify(record))
+})
+
+test('组装后的空思考、空工具块不算产出，非空思考仍算', () => {
+  const produced = content => producedEvidence({ messages: [{ role: 'assistant', content }] })
+  for (const type of ['reasoning', 'thinking']) {
+    assert.equal(produced([{ type, text: '  ' }]), false)
+    assert.equal(produced([{ type, text: '想' }]), true)
+  }
+  assert.equal(produced([{ type: 'tool-call', id: 'call-0', name: '', arguments: '' }]), false)
+})
+
+test('产出口径:读取尝试与已提交消息保留的流，不读过程广播', () => {
   const events = [
     { type: 'assistant/attempt', data: { stream: textStream } },
     { type: 'assistant/chunk' },
     { type: 'assistant/attempt', data: { stream: errorStream } },
+    { type: 'assistant/message', data: { stream: textStream } },
   ]
-  assert.equal(attemptsIn(events).length, 2)
+  assert.deepEqual(attemptsIn(events), [textStream, errorStream, textStream])
   assert.equal(attemptsIn(undefined).length, 0)
 })
 

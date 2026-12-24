@@ -584,10 +584,12 @@ test('ACC-LIFE-26 探测结果固定四种且逐格去向正确,连不上承载�
   try {
     await service.init()
     // 通过 settings.save 注册容器目标(与生产同一条路径)
-    const savedTarget = await service.runAction('target.save', { target: { type: 'docker-local', image: 'alpine', cwd: '/work', name: '容器' } }, {})
+    const savedTarget = await service.runAction('target.save', { target: { type: 'docker-local', image: 'alpine', name: '容器' } }, {})
     assert.equal(savedTarget.ok, true, JSON.stringify(savedTarget))
     const targetId = savedTarget.targetIds[0]
     shape.configs[0].targetId = targetId
+    // 容器目标的运行路径是容器内绝对路径
+    shape.configs[0].options = { cwd: '/work', env: {} }
     // 结果一:进程仍在——保持 live 原状
     service.store.replace({
       ...createRecord({ runId: 'r-live', configId: 'c-a', workspace: 'w', now: new Date().toISOString() }),
@@ -713,9 +715,10 @@ test('ACC-LIFE-33 停止路径上承载层报 dirty 直接落 cleanup,同样不�
   try {
     await service.init()
     // 承载层只在容器类目标上存在:注册 docker-local 目标并让配置指向它,inspect 走模拟引擎
-    const savedTarget = await service.runAction('target.save', { target: { type: 'docker-local', image: 'alpine', cwd: '/work', name: '容器' } }, {})
+    const savedTarget = await service.runAction('target.save', { target: { type: 'docker-local', image: 'alpine', name: '容器' } }, {})
     assert.equal(savedTarget.ok, true, JSON.stringify(savedTarget))
     shape.configs[0].targetId = savedTarget.targetIds[0]
+    shape.configs[0].options = { cwd: '/work', env: {} }
     const started = await service.start({ configId: 'c-a', workspace: 'w' })
     assert.equal(started.ok, true)
     await waitForRunning(service, started.runId)
@@ -1154,9 +1157,10 @@ test('ACC-LIFE-41 cleanup 记录被受理运行时复用原 runId,旧承载实�
   const service = startService({ dir, workspaceShape: shape, transform })
   try {
     await service.init()
-    const savedTarget = await service.runAction('target.save', { target: { type: 'docker-local', image: 'alpine', cwd: '/work', name: '容器' } }, {})
+    const savedTarget = await service.runAction('target.save', { target: { type: 'docker-local', image: 'alpine', name: '容器' } }, {})
     assert.equal(savedTarget.ok, true, JSON.stringify(savedTarget))
     shape.configs[0].targetId = savedTarget.targetIds[0]
+    shape.configs[0].options = { cwd: '/work', env: {} }
     const started = await service.start({ configId: 'c-a', workspace: 'w' })
     await waitForRunning(service, started.runId)
     // 信号发不出去落 live,再制造「退出但承载未清理」直接落 cleanup
