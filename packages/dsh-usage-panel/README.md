@@ -1,6 +1,6 @@
 # @mzzsfy/dsh-usage-panel(用量面板)
 
-DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址 + Key),定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo Token Plan、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
+DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址与凭据),定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo、火山方舟、Command Code、OpenKodo、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
 
 ## 预览
 
@@ -41,12 +41,15 @@ dsh plugin --profile web add @mzzsfy/dsh-usage-panel
 | `zenmux` | `https://zenmux.ai` | `GET /api/v1/management/subscription/detail` | 5小时/7天进度条;需填管理 Key |
 | `ollama` | `https://ollama.com` | `GET /api/balance` | 月度套餐进度条;兼容旧 5小时/7天字段 |
 | `mimo` | `https://token-plan-cn.xiaomimimo.com` | `GET /v1/platform/token_plan` | 本期额度进度条;需填 Token Plan Key |
+| `volcengine` | `https://ark.cn-beijing.volces.com/api/coding` | `POST open.volcengineapi.com` 控制面 `GetCodingPlanUsage`(Agent Plan 为 `/api/plan` → `GetAFPUsage`) | Agent/Coding Plan 的 5小时/7天/月度进度条;需填账号 AccessKey ID + AccessKey Secret |
+| `commandcode` | `https://api.commandcode.ai` | `GET` 顺序请求 `/alpha/whoami`、`/alpha/billing/credits`、`/alpha/billing/subscriptions`、`/alpha/usage/summary` | 有滚动窗口限制时显示 5小时/7天,月度始终显示;只展示套餐额度 |
+| `openkodo` | `https://api.openkodo.ai` | `GET /api/plugin/usage` | 5小时/7天/月度进度条;只展示套餐占比,无钱包余额 |
 | `newapi` | 需填写站点地址 | `GET {站点}/api/usage/token` | quota/500000 换算 USD |
 | `custom` | 需填写完整 URL | 任意 HTTP 端点 | 按 extract 规则提取 |
 
-预设类型均可用「API 基础地址」覆盖默认(如中转站),Key 按平台要求以 `Authorization: Bearer <key>`(智谱为裸 key)发送。
+除火山方舟外,预设类型均可用「API 基础地址」覆盖默认(如中转站);普通 API Key 平台按平台要求以 `Authorization: Bearer <key>`(智谱为裸 key)发送。火山方舟使用 AccessKey ID/Secret 签名控制面请求,控制面固定为 `https://open.volcengineapi.com/`,不支持中转站;账号的「API 基础地址」仅用于识别套餐与区域:路径 `/api/coding` 查 Coding Plan(默认),`/api/plan` 查 Agent Plan,不含这两个路径时查询报错,区域按该地址的域名读取。Command Code 使用控制面根地址,填成推理用的 `/provider` 或 `/provider/v1` 时会自动去掉该后缀。
 
-套餐 Key 口径:OpenCode 只有 Go 订阅提供用量查询接口,按量版不支持;ZenMux 要填管理 API Key(Management Key),不是推理 Key;小米 MiMo 要填 Token Plan Key(`tp-…`),按量付费 Key 不适用;Ollama Cloud 只展示套餐内额度,不包含另购余额。
+套餐 Key 口径:OpenCode 只有 Go 订阅提供用量查询接口,按量版不支持;ZenMux 要填管理 API Key(Management Key),不是推理 Key;小米 MiMo 要填 Token Plan Key(`tp-…`),按量付费 Key 不适用;Ollama Cloud 只展示套餐内额度,不包含另购余额;OpenKodo 需有有效套餐,只有钱包余额的账号接口不返回余额;Command Code 填控制面 API Key;火山方舟要填账号的 AccessKey ID + AccessKey Secret(具备 Ark 用量查询 OpenAPI 权限),不是推理 API Key,表单会显示两个独立字段。
 
 ## 读数展示
 
@@ -134,11 +137,11 @@ custom 端点支持自定义请求方法(GET/POST/PUT/DELETE/PATCH)、请求头(
 
 - Host 半区(`src/index.js`):Node ESM,`fetch` 直连平台 API(超时 20s),通过 `webServer` 服务暴露 `/api/usage-panel/*` 路由(accounts / query / history / settings / notifications / revision / notify-config / test-webhook / test-im / im-targets);需要 DSH 提供 `webServer` 服务与 `settings` 服务(通知规则持久化);`timer` 服务(定期轮询)为软依赖,缺失时仅停用自动轮询
 - Client 半区(`src/client.js`):DSH client-modules 自注册格式(`__ModuleLoader__.load`),注册 `settings.section` 槽位;需要 `slots` 服务与 `react` 18;公共依赖 `@mzzsfy/dsh-common-tools`(依赖 `^0.5.0`,装载行 `usage-panel-dsh-common-tools` 随本包自带)的 WS 总线与 toast 均为硬消费
-- 纯逻辑层(`src/parsers.mjs` / `src/poller.mjs` / `src/history.mjs` / `src/historyStore.mjs` / `src/notify.mjs` / `src/currency.mjs`):无 IO 数据变换,`npm test` 覆盖解析、时间驱动调度与退避、快照留存、持久化守卫与规则合并 / 沿触发评估 / 投影认领 / 配置校验;币种归一为序列键 / 通知状态 / 展示的统一口径;趋势图 SVG 点位算法内联于 client.js(唯一实现),client LOGIC 段(趋势几何/单位/总览/预测/倒计时/CSV)由 `test/client-trend.test.mjs` 覆盖
+- 纯逻辑层(`src/parsers.mjs` / `src/volcengine.mjs` / `src/poller.mjs` / `src/history.mjs` / `src/historyStore.mjs` / `src/notify.mjs` / `src/currency.mjs`):无 IO 数据变换,`npm test` 覆盖解析、火山方舟套餐/区域识别与签名、时间驱动调度与退避、快照留存、持久化守卫与规则合并 / 沿触发评估 / 投影认领 / 配置校验;币种归一为序列键 / 通知状态 / 展示的统一口径;趋势图 SVG 点位算法内联于 client.js(唯一实现),client LOGIC 段(趋势几何/单位/总览/预测/倒计时/CSV)由 `test/client-trend.test.mjs` 覆盖
 
 ## 安全提示
 
-账号 Key 以明文保存在 `~/.dsh/dsh-usage-panel/accounts.json`,注意不要分享该文件;Key 只存在与使用于宿主进程,接口响应不回传账号 Key(仅带 `hasKey` 标志,保存时空值表示保持不变),`baseUrl` 与 `custom.url` 的敏感查询参数及 userinfo(用户名/密码任一非空即视为凭据,`https://token:@host` 的 token 在用户名位)、自定义头/体与 `last.error` 上游错误体同样在响应侧脱敏。自定义头值、自定义体与上游错误体一律按凭据面处理:头值全部置占位;体字段名不可信(`access_key`/`auth`/`pin` 等命名各异,白名单拦不住),JSON 体内所有非空字符串值都置占位、数值与布尔结构保留,非 JSON 体整体占位;体值同时进 `last.error` 的脱敏集合,上游把请求原样写进错误体时不会漏;回存时脱敏占位按旧账号对称还原,无法还原的占位拒绝落盘。保存入口只接受可解析的 http(s) 绝对地址,非法 URL(如 `https://user:pass@` 这种缺主机名的串)直接 400 且错误信息不回显原值;历史遗留的非法 URL 无法按分量脱敏,响应整体置 `[已隐藏]`,`last.error` 里的同串凭据按文本形态遮住,用户需重新填写地址才能保存。webhook 地址不接受 userinfo,接口只回显是否已配置,投递失败明细同样先遮住目标地址的 userinfo 再回给面板。路由访问控制由 DSH web 鉴权层统一负责。
+账号 Key 以明文保存在 `~/.dsh/dsh-usage-panel/accounts.json`,火山方舟的 AccessKey Secret 也以 `apiSecret` 字段明文存入同一文件,注意不要分享该文件;Key/Secret 只存在与使用于宿主进程,接口响应不回传 Key/Secret(仅带 `hasKey`/`hasSecret` 标志,`apiSecret` 恒为空串)。同一平台内保存时留空表示保持不变;切换平台后旧平台凭据不沿用,目标平台需要 Key/Secret 时必须重填(旧 Secret 随切离清空)。要移除已保存的 Secret 请切换平台或删除账号,仅留空不会清除。`baseUrl` 与 `custom.url` 的敏感查询参数及 userinfo(用户名/密码任一非空即视为凭据,`https://token:@host` 的 token 在用户名位)、自定义头/体与 `last.error` 上游错误体同样在响应侧脱敏。自定义头值、自定义体与上游错误体一律按凭据面处理:头值全部置占位;体字段名不可信(`access_key`/`auth`/`pin` 等命名各异,白名单拦不住),JSON 体内所有非空字符串值都置占位、数值与布尔结构保留,非 JSON 体整体占位;体值同时进 `last.error` 的脱敏集合,上游把请求原样写进错误体时不会漏;回存时脱敏占位按旧账号对称还原,无法还原的占位拒绝落盘。保存入口只接受可解析的 http(s) 绝对地址,非法 URL(如 `https://user:pass@` 这种缺主机名的串)直接 400 且错误信息不回显原值;历史遗留的非法 URL 无法按分量脱敏,响应整体置 `[已隐藏]`,`last.error` 里的同串凭据按文本形态遮住,用户需重新填写地址才能保存。webhook 地址不接受 userinfo,接口只回显是否已配置,投递失败明细同样先遮住目标地址的 userinfo 再回给面板。路由访问控制由 DSH web 鉴权层统一负责。
 
 ## 已知取舍
 

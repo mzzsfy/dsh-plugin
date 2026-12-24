@@ -6,6 +6,7 @@ import { normalizeCurrency } from './currency.mjs'
 const QUOTA_PER_USD = 500000
 const PERCENT_BASE = 100
 const PERCENT_DECIMALS = 4
+const SECOND_TIMESTAMP_CEILING = 1_000_000_000_000
 
 function toStrictNumber(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : NaN
@@ -311,6 +312,28 @@ function isoTimeOrNull(value) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null
 }
 
+// Go 零值、空串与 0/负时间戳都表示没有重置时间;数字时间戳同时兼容秒和毫秒。
+function epochTimeOrNull(ms) {
+  const date = new Date(ms)
+  return Number.isNaN(date.getTime()) ? null : date.toISOString()
+}
+
+function resetTimeOrNull(value) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null
+    return epochTimeOrNull(value < SECOND_TIMESTAMP_CEILING ? value * 1000 : value)
+  }
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text.length === 0 || text.startsWith('0001-')) return null
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const numeric = Number(text)
+    if (!Number.isFinite(numeric) || numeric <= 0) return null
+    return epochTimeOrNull(numeric < SECOND_TIMESTAMP_CEILING ? numeric * 1000 : numeric)
+  }
+  return isoTimeOrNull(text)
+}
+
 function roundPercent(value) {
   return Number(value.toFixed(PERCENT_DECIMALS))
 }
@@ -418,6 +441,132 @@ function parseMimo(body) {
   }
 }
 
+function parseOpenKodo(body) {
+  requireOk(body !== null && typeof body === 'object', '响应不是对象')
+  const included = toStrictNumber(body.credits_included_micros)
+  requireOk(!(Number.isFinite(included) && included <= 0), '当前账号没有可展示的套餐额度')
+  const windows = []
+  for (const [usedKey, resetKey, label] of [
+    ['window_5h_used_pct', 'resets_5h_at', '5小时'],
+    ['window_7d_used_pct', 'resets_7d_at', '7天'],
+    ['plan_used_pct', 'period_end', '月度'],
+  ]) {
+    const percent = toStrictNumber(body[usedKey])
+    if (!Number.isFinite(percent)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(clampPercent(percent)),
+      resetsAt: resetTimeOrNull(body[resetKey]),
+    })
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的额度窗口')
+  return { kind: 'quota', windows }
+}
+
+function commandCodeWindow(limits, key, label) {
+  const window = limits && limits[key]
+  if (!window || typeof window !== 'object') return null
+  const used = toStrictNumber(window.used)
+  const cap = toStrictNumber(window.cap)
+  if (!Number.isFinite(used) || !Number.isFinite(cap) || cap <= 0) return null
+  return {
+    label,
+    utilization: roundPercent(clampPercent((used / cap) * PERCENT_BASE)),
+    resetsAt: resetTimeOrNull(window.resetAt),
+  }
+}
+
+function parseCommandCode(creditsResponse, subscriptionResponse, summaryResponse) {
+  const creditRoot = creditsResponse && creditsResponse.credits
+  requireOk(
+    creditRoot !== null && typeof creditRoot === 'object' && !Array.isArray(creditRoot),
+    '响应缺少 credits 字段',
+  )
+  const credits = (key) => {
+    const value = toStrictNumber(creditRoot[key])
+    return Number.isFinite(value) ? Math.max(value, 0) : 0
+  }
+  const totalRemaining = credits('monthlyCredits') + credits('purchasedCredits') + credits('freeCredits')
+  const spent = summaryResponse && toStrictNumber(summaryResponse.totalCost)
+  requireOk(Number.isFinite(spent), '响应缺少 totalCost 字段')
+  const totalSpent = Math.max(spent, 0)
+  const totalPool = totalSpent + totalRemaining
+  const subscription = subscriptionResponse && subscriptionResponse.data
+  const limits = creditsResponse.windowLimits || creditRoot.windowLimits
+  const windows = []
+  if (limits && limits.limited === true) {
+    for (const [key, label] of [['fiveHour', '5小时'], ['weekly', '7天']]) {
+      const window = commandCodeWindow(limits, key, label)
+      if (window !== null) windows.push(window)
+    }
+  }
+  windows.push({
+    label: '月度',
+    utilization: totalPool > 0
+      ? roundPercent(clampPercent((totalSpent / totalPool) * PERCENT_BASE))
+      : PERCENT_BASE,
+    resetsAt: subscription ? resetTimeOrNull(subscription.currentPeriodEnd) : null,
+  })
+  return { kind: 'quota', windows }
+}
+
+function volcengineCodingLabel(value) {
+  if (typeof value !== 'string') return null
+  const normalized = value.toLowerCase()
+  if (['session', '5h', 'fivehour', 'five_hour', 'rolling_5h'].includes(normalized)) return '5小时'
+  if (['weekly', 'week', '7d'].includes(normalized)) return '7天'
+  if (['monthly', 'month'].includes(normalized)) return '月度'
+  return null
+}
+
+function parseVolcengine(body, plan) {
+  requireOk(plan === 'agent' || plan === 'coding', '未知的火山方舟套餐类型')
+  const result = body && body.Result !== undefined ? body.Result : body
+  requireOk(result !== null && typeof result === 'object' && !Array.isArray(result), '响应缺少 Result 字段')
+  const windows = []
+  if (plan === 'agent') {
+    for (const [key, label] of [
+      ['AFPFiveHour', '5小时'],
+      ['AFPWeekly', '7天'],
+      ['AFPMonthly', '月度'],
+    ]) {
+      const window = result[key]
+      if (!window || typeof window !== 'object') continue
+      const quota = toStrictNumber(window.Quota)
+      if (!Number.isFinite(quota) || quota <= 0) continue
+      const used = toStrictNumber(window.Used)
+      windows.push({
+        label,
+        utilization: roundPercent(clampPercent(((Number.isFinite(used) ? used : 0) / quota) * PERCENT_BASE)),
+        resetsAt: resetTimeOrNull(window.ResetTime),
+      })
+    }
+  } else {
+    const items = [result.QuotaUsage, result.Usages, result.Details].find((value) => Array.isArray(value))
+    if (items !== undefined) {
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue
+        const label = volcengineCodingLabel(
+          [item.Level, item.Type, item.Period, item.Label, item.Window].find((value) => typeof value === 'string'),
+        )
+        if (label === null) continue
+        const percent = [item.Percent, item.UsedPercent, item.UsagePercent]
+          .map(toStrictNumber)
+          .find(Number.isFinite)
+        windows.push({
+          label,
+          utilization: roundPercent(clampPercent(Number.isFinite(percent) ? percent : 0)),
+          resetsAt: resetTimeOrNull(item.ResetTime !== undefined ? item.ResetTime : item.ResetTimestamp),
+        })
+      }
+    }
+    const order = ['5小时', '7天', '月度']
+    windows.sort((left, right) => order.indexOf(left.label) - order.indexOf(right.label))
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的额度窗口')
+  return { kind: 'quota', windows }
+}
+
 function extractCustom(data, extract) {
   const remaining = extractByRule(data, extract && extract.remaining)
   requireOk(remaining !== null && Number.isFinite(Number(remaining)), 'extract.remaining 缺失或非数值')
@@ -458,5 +607,8 @@ export {
   parseZenMux,
   parseOllamaCloud,
   parseMimo,
+  parseOpenKodo,
+  parseCommandCode,
+  parseVolcengine,
   extractCustom,
 }

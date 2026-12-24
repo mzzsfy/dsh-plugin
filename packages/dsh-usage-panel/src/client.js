@@ -1144,6 +1144,9 @@ const CSS = [
   '.up-badge[data-type="zenmux"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
   '.up-badge[data-type="ollama"] { color:var(--up-ok); background:color-mix(in srgb,var(--up-ok) 10%,transparent); }',
   '.up-badge[data-type="mimo"] { color:var(--up-warn); background:color-mix(in srgb,var(--up-warn) 10%,transparent); }',
+  '.up-badge[data-type="volcengine"] { color:var(--up-accent); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="commandcode"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="openkodo"] { color:var(--up-ok); background:color-mix(in srgb,var(--up-ok) 10%,transparent); }',
   // ---- 读数行:标签 + 进度条 + 等宽数字 + 重置时间 ----
   '.up-reading { display:flex; flex-direction:column; gap:10px; }',
   // 标签 | 限量宽进度条 | 百分比 | 重置时间;右侧两列左对齐,避免进度条被拉满误导占比
@@ -1331,6 +1334,9 @@ const TYPE_LABELS = {
   zenmux: 'ZenMux',
   ollama: 'Ollama Cloud',
   mimo: '小米 MiMo',
+  volcengine: '火山方舟',
+  commandcode: 'Command Code',
+  openkodo: 'OpenKodo',
   newapi: 'NewApi/OneApi',
   custom: '自定义端点',
 }
@@ -1653,7 +1659,8 @@ function AccountCard(props) {
 function draftFromAccount(account) {
   const empty = {
     id: null, isNew: true, name: '', type: 'deepseek',
-    baseUrl: '', apiKey: '', url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
+    baseUrl: '', apiKey: '', apiSecret: '', hasSecret: false,
+    url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
     notifyQuota: '', notifyBalance: '', notifyReset: '',
   }
   if (!account) return empty
@@ -1667,6 +1674,8 @@ function draftFromAccount(account) {
     type: account.type,
     baseUrl: account.baseUrl || '',
     apiKey: account.apiKey || '',
+    apiSecret: account.apiSecret || '',
+    hasSecret: account.hasSecret === true,
     url: custom.url || '',
     method: custom.method || 'GET',
     headersText: custom.headers && Object.keys(custom.headers).length > 0 ? JSON.stringify(custom.headers, null, 2) : '',
@@ -1687,8 +1696,9 @@ function parseJsonField(text, fieldName) {
   return parsed
 }
 
-function buildAccountFromDraft(draft) {
+function buildAccountFromDraft(draft, savedType) {
   if (!draft.name || draft.name.trim().length === 0) throw new Error('请填写账号名称')
+  const sameType = savedType === draft.type
   const account = {
     id: draft.isNew ? newId() : draft.id,
     name: draft.name.trim(),
@@ -1697,6 +1707,7 @@ function buildAccountFromDraft(draft) {
     apiKey: draft.apiKey.trim(),
     custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
   }
+  if (draft.type === 'volcengine') account.apiSecret = draft.apiSecret.trim()
   if (draft.type === 'custom') {
     account.custom.url = draft.url.trim()
     account.custom.method = draft.method
@@ -1704,9 +1715,12 @@ function buildAccountFromDraft(draft) {
     account.custom.body = draft.bodyText
     account.custom.extract = parseJsonField(draft.extractText, '提取规则')
     if (account.custom.url.length === 0) throw new Error('自定义端点必须填写完整 URL')
+  } else if (draft.type === 'volcengine') {
+    if (account.apiKey.length === 0 && !(sameType && draft.hasKey)) throw new Error('火山方舟需要填写 AccessKey ID')
+    if (account.apiSecret.length === 0 && !(sameType && draft.hasSecret)) throw new Error('火山方舟需要填写 AccessKey Secret')
   } else if (draft.type === 'newapi' && account.baseUrl.length === 0) {
     throw new Error('NewApi/OneApi 需要填写 API 基础地址')
-  } else if (draft.apiKey.length === 0 && !draft.hasKey) {
+  } else if (draft.apiKey.length === 0 && !(sameType && draft.hasKey)) {
     throw new Error('该平台需要填写 API Key')
   }
   // 通知覆盖:仅非空字段写入,留空即继承全局(空串不产生覆盖键)
@@ -1736,13 +1750,18 @@ function AccountForm(props) {
 
   function submit() {
     try {
-      props.onSave(buildAccountFromDraft(draft))
+      props.onSave(buildAccountFromDraft(draft, props.initial ? props.initial.type : null))
     } catch (submitError) {
       setError(submitError && submitError.message ? submitError.message : String(submitError))
     }
   }
 
   const isCustom = draft.type === 'custom'
+  const isVolcengine = draft.type === 'volcengine'
+  const isCommandCode = draft.type === 'commandcode'
+  const savedType = props.initial ? props.initial.type : null
+  const keepsSavedKey = savedType === draft.type && draft.hasKey === true
+  const keepsSavedSecret = savedType === draft.type && draft.hasSecret === true
   const typeOptions = Object.keys(TYPE_LABELS).map((type) => h('option', { key: type, value: type }, TYPE_LABELS[type]))
 
   return h('div', { className: 'up-form' },
@@ -1758,24 +1777,48 @@ function AccountForm(props) {
     ),
     !isCustom ? h('div', { className: 'up-grid' },
       h('div', { className: 'up-field' },
-        h('label', { className: 'up-field__label', title: '留空使用平台官方默认地址' }, 'API 基础地址'),
+        h('label', {
+          className: 'up-field__label',
+          title: isVolcengine
+            ? '留空查 Coding Plan;Agent Plan 请填包含 /api/plan 的地址'
+            : isCommandCode ? '留空使用控制面根地址' : '留空使用平台官方默认地址',
+        }, 'API 基础地址'),
         h('input', {
           value: draft.baseUrl,
           onChange: (e) => patch({ baseUrl: e.target.value }),
-          placeholder: draft.type === 'newapi' ? 'https://你的站点' : 'https://官方地址',
+          placeholder: draft.type === 'newapi'
+            ? 'https://你的站点'
+            : isVolcengine
+              ? 'https://ark.cn-beijing.volces.com/api/coding'
+              : isCommandCode ? 'https://api.commandcode.ai' : 'https://官方地址',
         }),
       ),
       h('div', { className: 'up-field' },
         h('label', {
           className: 'up-field__label',
-          title: '仅存于本机配置;ZenMux 用管理 Key,MiMo 用 Token Plan Key;已保存时留空保持不变',
-        }, 'API Key'),
+          title: isVolcengine
+            ? '火山方舟控制面 OpenAPI 的 AccessKey ID;不是推理 API Key'
+            : keepsSavedKey
+              ? '仅存于本机配置;ZenMux 用管理 Key,MiMo 用 Token Plan Key;已保存时留空保持不变'
+              : '仅存于本机配置;切换平台后需重新填写',
+        }, isVolcengine ? 'AccessKey ID' : 'API Key'),
         h('input', {
           value: draft.apiKey,
           onChange: (e) => patch({ apiKey: e.target.value }),
-          placeholder: draft.hasKey ? '已保存,留空保持不变' : 'sk-…',
+          placeholder: keepsSavedKey ? '已保存,留空保持不变' : isVolcengine ? 'AK…' : 'sk-…',
         }),
       ),
+    ) : null,
+    !isCustom && isVolcengine ? h('div', { className: 'up-field' },
+      h('label', {
+        className: 'up-field__label',
+        title: '火山方舟控制面 OpenAPI 的 AccessKey Secret;不是推理 API Key',
+      }, 'AccessKey Secret'),
+      h('input', {
+        value: draft.apiSecret,
+        onChange: (e) => patch({ apiSecret: e.target.value }),
+        placeholder: keepsSavedSecret ? '已保存,留空保持不变' : 'SK…',
+      }),
     ) : null,
     isCustom ? h('div', { className: 'up-field' },
       h('label', { className: 'up-field__label', title: '自定义余额端点的完整地址' }, '请求 URL'),

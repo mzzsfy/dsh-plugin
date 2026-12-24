@@ -1,4 +1,4 @@
-// 用量面板解析器测试:BDD 场景 1-13(见 docs/feat-usage-panel/plan.md)
+// 用量面板解析器测试:BDD 场景 1-16
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -430,4 +430,158 @@ test('场景13 小米 MiMo Token Plan:本期额度与 UTC 时间', () => {
   assert.throws(() => parserModule.parseMimo({ quota: { total_credits: 0 } }), /额度/)
   assert.throws(() => parserModule.parseMimo({}), /quota/)
   assert.throws(() => parserModule.parseMimo({ quota: { total_credits: 1000 } }), /used_credits|remaining_credits/)
+})
+
+test('场景14 OpenKodo:套餐三窗口百分比与 Go 零值重置时间', () => {
+  const reading = parserModule.parseOpenKodo({
+    api_version: 1,
+    plan: 'Pro',
+    credits_remaining_micros: 201731189,
+    credits_included_micros: 250000000,
+    plan_used_pct: 19.3,
+    window_5h_used_pct: 94.4,
+    window_7d_used_pct: 38.6,
+    resets_5h_at: '2026-11-30T16:11:44Z',
+    resets_7d_at: '0001-01-01T00:00:00Z',
+    period_end: '2026-12-30T10:02:22Z',
+  })
+  assert.deepEqual(reading, {
+    kind: 'quota',
+    windows: [
+      { label: '5小时', utilization: 94.4, resetsAt: '2026-11-30T16:11:44.000Z' },
+      { label: '7天', utilization: 38.6, resetsAt: null },
+      { label: '月度', utilization: 19.3, resetsAt: '2026-12-30T10:02:22.000Z' },
+    ],
+  })
+
+  assert.throws(
+    () => parserModule.parseOpenKodo({ plan: 'No plan', credits_included_micros: 0, plan_used_pct: 0 }),
+    /套餐额度/,
+  )
+  assert.throws(() => parserModule.parseOpenKodo({ plan: 'Go' }), /额度窗口/)
+})
+
+test('场景15 Command Code:credits 总额与周期消费推导月度占比', () => {
+  const credits = {
+    credits: {
+      planId: 'provider',
+      monthlyCredits: 12.5,
+      purchasedCredits: 3,
+      freeCredits: 0.5,
+      windowLimits: {
+        limited: true,
+        fiveHour: { used: 4, cap: 14, resetAt: '2026-09-12T18:00:00.000Z' },
+        weekly: { used: 12, cap: 40, resetAt: '2026-09-16T00:00:00.000Z' },
+      },
+    },
+  }
+  const subscription = {
+    data: {
+      planId: 'goat',
+      currentPeriodStart: '2027-01-31T00:00:00.000Z',
+      currentPeriodEnd: '2027-02-28T00:00:00.000Z',
+    },
+  }
+  const reading = parserModule.parseCommandCode(credits, subscription, { totalCost: 7 })
+  assert.equal(reading.kind, 'quota')
+  assert.deepEqual(reading.windows.map((win) => [win.label, win.utilization]), [
+    ['5小时', 28.5714],
+    ['7天', 30],
+    ['月度', 30.4348],
+  ])
+  assert.deepEqual(reading.windows.map((win) => win.resetsAt), [
+    '2026-09-12T18:00:00.000Z',
+    '2026-09-16T00:00:00.000Z',
+    '2027-02-28T00:00:00.000Z',
+  ])
+
+  const payAsYouGo = parserModule.parseCommandCode(
+    {
+      credits: { monthlyCredits: 0, purchasedCredits: 18.25, freeCredits: 0, windowLimits: { limited: false } },
+    },
+    null,
+    { totalCost: 0 },
+  )
+  assert.deepEqual(payAsYouGo.windows, [{ label: '月度', utilization: 0, resetsAt: null }])
+
+  const expired = parserModule.parseCommandCode(
+    {
+      credits: { monthlyCredits: 0, purchasedCredits: 0, freeCredits: 0 },
+      windowLimits: { limited: false, fiveHour: null, weekly: null },
+    },
+    { success: true, data: null },
+    { totalCost: 0 },
+  )
+  assert.deepEqual(expired.windows, [{ label: '月度', utilization: 100, resetsAt: null }])
+
+  assert.throws(() => parserModule.parseCommandCode({}, null, { totalCost: 0 }), /credits/)
+  assert.throws(() => parserModule.parseCommandCode({ credits: {} }, null, {}), /totalCost/)
+})
+
+test('场景16 火山方舟:Agent/Coding Plan 窗口解析与未知窗口跳过', () => {
+  const agent = parserModule.parseVolcengine({
+    Result: {
+      PlanType: 'Large',
+      AFPFiveHour: { Quota: 50, Used: 12.5, SubscribeTime: 1778788800000, ResetTime: 1778806800000 },
+      AFPDaily: { Quota: 100, Used: 22.5 },
+      AFPWeekly: { Quota: 500, Used: 150, ResetTime: 1779062400000 },
+      AFPMonthly: { Quota: 2000, Used: 850.5, ResetTime: 1780531200000 },
+    },
+  }, 'agent')
+  assert.equal(agent.kind, 'quota')
+  assert.deepEqual(agent.windows.map((win) => [win.label, win.utilization]), [
+    ['5小时', 25],
+    ['7天', 30],
+    ['月度', 42.525],
+  ])
+  assert.deepEqual(agent.windows.map((win) => win.resetsAt), [
+    '2026-05-15T01:00:00.000Z',
+    '2026-05-18T00:00:00.000Z',
+    '2026-06-04T00:00:00.000Z',
+  ])
+
+  assert.throws(
+    () => parserModule.parseVolcengine({ Result: { AFPFiveHour: { Quota: 0, Used: 0 } } }, 'agent'),
+    /额度窗口/,
+  )
+
+  const coding = parserModule.parseVolcengine({
+    Result: {
+      Status: 'Running',
+      QuotaUsage: [
+        { Level: 'session', Percent: 0, ResetTimestamp: -1 },
+        { Level: 'weekly', Percent: 1.672568, ResetTimestamp: 1782057600 },
+        { Level: 'monthly', Percent: 0.836284, ResetTimestamp: 1784303999 },
+      ],
+    },
+  }, 'coding')
+  assert.deepEqual(coding.windows.map((win) => [win.label, win.utilization]), [
+    ['5小时', 0],
+    ['7天', 1.6726],
+    ['月度', 0.8363],
+  ])
+  assert.deepEqual(coding.windows.map((win) => win.resetsAt), [
+    null,
+    '2026-06-21T16:00:00.000Z',
+    '2026-07-17T15:59:59.000Z',
+  ])
+
+  const partial = parserModule.parseVolcengine({
+    Result: {
+      QuotaUsage: [
+        { Level: 'daily', Percent: 9 },
+        { Level: 'weekly', Percent: 20, ResetTimestamp: Number.MAX_SAFE_INTEGER },
+      ],
+    },
+  }, 'coding')
+  assert.deepEqual(partial.windows, [{ label: '7天', utilization: 20, resetsAt: null }])
+
+  const fallback = parserModule.parseVolcengine({
+    Result: {
+      QuotaUsage: {},
+      Usages: [{ Level: 'session', Percent: 10, ResetTimestamp: 0 }],
+    },
+  }, 'coding')
+  assert.deepEqual(fallback.windows, [{ label: '5小时', utilization: 10, resetsAt: null }])
+  assert.throws(() => parserModule.parseVolcengine({ Result: {} }, 'coding'), /额度窗口/)
 })
