@@ -1,8 +1,9 @@
-// dsh-context-manager Client 半区:「插件」设置页可配置卡片(七启停开关)
+// dsh-context-manager Client 半区:「插件」设置页可配置卡片(八启停开关)
 // + 历史输入浮层(Alt+↑ 或输入框工具排按钮唤起,范围导航/搜索/收藏回填)
 // + 插话撤回 + 对话 fork
 // + 标题栏复制 sessionId(悬停显隐)
 // + 克隆仓库打开工作区(官方浏览目录弹窗注入按钮,git clone 后自动打开新工作区)。
+// + 提示词扩写(读取输入框草稿、流式展示、原文/结果双区编辑后手动写回)。
 // 历史输入挂官方 conversation.input.dock 插槽(渲染为零高度锚点),回填走宿主公共
 // 契约 inputActions.setDraft;插话撤回为投影驱动的自绘撤回行(订阅 inbox face);
 // fork 注入消息气泡操作排,分叉到该轮之前并把该轮用户输入回填子会话输入框(重试
@@ -18,8 +19,10 @@ window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-context-manager',
   factory(require) {
     const React = require('react')
-    const { useState, useEffect, useRef } = React
+    const { useState, useEffect, useRef, useLayoutEffect } = React
     const PKG_ID = '@mzzsfy/dsh-context-manager'
+    const useExpandLayoutEffect = typeof window !== 'undefined' && typeof window.document !== 'undefined'
+      && typeof useLayoutEffect === 'function' ? useLayoutEffect : useEffect
 
     // 导航图标声明:交给 dsh-settings-nav-icons 统一渲染;键 = 市场短名(发现页
     // 收录显示形态);该插件未就绪时入队,由其启动时排空
@@ -79,8 +82,8 @@ window.__ModuleLoader__.load({
 
 const CSS = [
   // 包局部视觉 token(plugin-ui-design 契约):值只引用宿主语义别名,不写字面 fallback。
-  // 四个 UI 岛(历史浮层/克隆弹窗/设置卡/标题栏按钮)各自是根,同一规则挂 token 供内部继承
-  '.cx-hist, .cx-clone-overlay, .cx-card, .cx-sid {',
+  // 各 UI 岛(历史浮层/克隆弹窗/设置卡/标题栏按钮/扩写按钮/扩写悬浮窗)各自是根,同一规则挂 token 供内部继承
+  '.cx-hist, .cx-clone-overlay, .cx-card, .cx-sid, .cx-expand, .cx-expand-btn {',
   '  --cx-accent:var(--dsw-alias-brand-primary); --cx-accent-deep:var(--dsw-alias-button-primary-hover);',
   '  --cx-accent-wash:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);',
   '  --cx-ok:var(--dsw-alias-state-success-primary); --cx-warn:var(--dsw-alias-state-warn-primary);',
@@ -261,6 +264,89 @@ const CSS = [
   '.cx-clone__btn--ghost { border-color:var(--cx-border-strong); background:transparent; color:var(--cx-text); }',
   '.cx-clone__btn--ghost:hover:not(:disabled) { background:var(--cx-hover); }',
   '.cx-clone__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  // 提示词扩写:工具栏入口与固定悬浮窗
+  '.cx-expand-btn { appearance:none; border:0; border-radius:var(--cx-radius-sm); cursor:pointer;',
+  '  flex:none; white-space:nowrap; min-height:24px; padding:0 8px; background:transparent; color:var(--cx-text-sub);',
+  '  font:inherit; font-size:12px; font-weight:500; line-height:18px; }',
+  '.cx-expand-btn:hover:not(:disabled) { background:var(--cx-hover); color:var(--cx-text); }',
+  '.cx-expand-btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  '.cx-expand-btn:disabled { opacity:.5; cursor:not-allowed; }',
+  '.cx-expand { position:fixed; z-index:1000; box-sizing:border-box; overflow-x:hidden; overflow-y:auto;',
+  '  display:flex; flex-direction:column; padding:16px; gap:12px; border:.5px solid var(--cx-card-border);',
+  '  border-radius:var(--cx-radius-lg); background:var(--cx-bg); color:var(--cx-text);',
+  '  box-shadow:var(--dsw-shadow-lv3); font-size:13px; line-height:20px; }',
+  '.cx-expand__header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex:none; }',
+  '.cx-expand__heading { display:flex; flex-direction:column; gap:2px; min-width:0; }',
+  '.cx-expand__title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;',
+  '  font-size:14px; font-weight:500; line-height:22px; }',
+  '.cx-expand__subtitle { color:var(--cx-text-sub); font-size:12px; line-height:18px; }',
+  '.cx-expand__model { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 6px;',
+  '  color:var(--cx-text-sub); font-size:12px; line-height:18px; }',
+  '.cx-expand__model-label { flex:none; }',
+  '.cx-expand__model-value { min-width:0; color:var(--cx-text); font-weight:500; overflow-wrap:anywhere; }',
+  '.cx-expand__model-detail { min-width:0; overflow-wrap:anywhere; }',
+  '.cx-expand__close { appearance:none; flex:none; border:0; border-radius:var(--cx-radius-sm); background:transparent;',
+  '  cursor:pointer; padding:0 6px; min-height:24px; color:var(--cx-text-sub); font:inherit; font-size:12px; }',
+  '.cx-expand__close:hover { background:var(--cx-hover); color:var(--cx-text); }',
+  '.cx-expand__close:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  '.cx-expand__body { display:flex; flex-direction:column; gap:12px; min-height:0; overflow-y:auto; padding-right:2px; }',
+  '.cx-expand__style { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }',
+  '.cx-expand__style-label { color:var(--cx-text-sub); font-size:12px; line-height:18px; flex:none; }',
+  '.cx-expand__style-options { display:flex; flex-wrap:wrap; gap:6px; padding:2px;',
+  '  border-radius:var(--cx-radius-sm); background:var(--cx-bg-muted); }',
+  '.cx-expand__pill { appearance:none; box-sizing:border-box; min-height:28px; padding:0 10px;',
+  '  border:1px solid var(--cx-border-strong); border-radius:999px;',
+  '  background:transparent; color:var(--cx-text-sub); font:inherit; font-size:12px; line-height:18px; cursor:pointer; }',
+  '.cx-expand__pill:hover:not(:disabled) { background:var(--cx-hover); color:var(--cx-text); }',
+  '.cx-expand__pill--on { border-color:var(--cx-accent); background:var(--cx-accent-wash); color:var(--cx-accent); }',
+  '.cx-expand__pill:disabled { opacity:.5; cursor:not-allowed; }',
+  '.cx-expand__pill:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  '.cx-expand__section { display:flex; flex-direction:column; gap:6px; min-height:0; }',
+  '.cx-expand__label-row { display:flex; align-items:baseline; justify-content:space-between; gap:12px; }',
+  '.cx-expand__label { color:var(--cx-text); font-size:12px; font-weight:500; line-height:18px; }',
+  '.cx-expand__hint { flex:none; color:var(--cx-text-dim); font-size:11px; line-height:18px; }',
+  '.cx-expand__text { box-sizing:border-box; width:100%; min-height:96px; max-height:240px; resize:vertical;',
+  '  padding:8px 10px; border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
+  '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:13px; line-height:20px; }',
+  '.cx-expand__text--result { min-height:160px; }',
+  '.cx-expand__text:focus { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
+  '.cx-expand__text:disabled, .cx-expand__text[readonly] { opacity:.7; }',
+  '.cx-expand__footer { display:flex; flex-direction:column; gap:8px; flex:none; }',
+  '.cx-expand__status { display:flex; align-items:center; gap:6px; min-height:18px; color:var(--cx-text-sub);',
+  '  font-size:12px; line-height:18px; }',
+  '.cx-expand__error { display:flex; align-items:flex-start; flex:none; padding:8px 10px;',
+  '  border-left:2px solid var(--cx-danger); border-radius:var(--cx-radius-sm); background:var(--cx-danger-wash);',
+  '  color:var(--cx-text); font-size:12px; line-height:18px; white-space:pre-wrap; word-break:break-word; }',
+  '.cx-expand__actions { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:8px; flex:none; }',
+  '.cx-expand__btn { appearance:none; box-sizing:border-box; min-height:32px; padding:0 12px; border:1px solid transparent;',
+  '  border-radius:var(--cx-radius-sm); background:var(--cx-accent); color:var(--dsw-alias-bg-base); cursor:pointer;',
+  '  font:inherit; font-size:13px; font-weight:500; line-height:20px; }',
+  '.cx-expand__btn:hover:not(:disabled) { background:var(--cx-accent-deep); }',
+  '.cx-expand__btn:disabled { opacity:.5; cursor:not-allowed; }',
+  '.cx-expand__btn--ghost { border-color:var(--cx-border-strong); background:transparent; color:var(--cx-text); }',
+  '.cx-expand__btn--ghost:hover:not(:disabled) { background:var(--cx-hover); }',
+  '.cx-expand__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  '.cx-expand__spinner { flex:none; width:12px; height:12px; box-sizing:border-box; border-radius:50%;',
+  '  border:2px solid var(--cx-border-strong); border-top-color:var(--cx-accent); animation:cx-expand-spin .8s linear infinite; }',
+  '@keyframes cx-expand-spin { to { transform:rotate(360deg); } }',
+  '@media (prefers-reduced-motion: reduce) { .cx-expand__spinner { animation:none; } }',
+  '.cx-expand-config { display:flex; flex-direction:column; gap:6px; padding:8px 0; }',
+  '.cx-expand-config__label { color:var(--cx-text-sub); font-size:12px; line-height:18px; }',
+  '.cx-expand-config__input { box-sizing:border-box; width:100%; min-height:30px; padding:0 8px;',
+  '  border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
+  '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:12px; line-height:18px; }',
+  '.cx-expand-config__input:focus { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
+  '.cx-expand-config__textarea { box-sizing:border-box; width:100%; min-height:96px; resize:vertical; padding:6px 8px;',
+  '  border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
+  '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:12px; line-height:18px; }',
+  '.cx-expand-config__textarea:focus { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
+  '.cx-expand-config__actions { display:flex; justify-content:flex-end; gap:8px; }',
+  '.cx-expand-config__btn { appearance:none; box-sizing:border-box; min-height:28px; padding:0 10px; border:1px solid transparent;',
+  '  border-radius:var(--cx-radius-sm); background:var(--cx-accent); color:var(--dsw-alias-bg-base); cursor:pointer;',
+  '  font:inherit; font-size:12px; font-weight:500; line-height:18px; }',
+  '.cx-expand-config__btn:hover:not(:disabled) { background:var(--cx-accent-deep); }',
+  '.cx-expand-config__btn:disabled { opacity:.5; cursor:not-allowed; }',
+  '.cx-expand-config__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
 ].join('\n')
 
 const INPUTS_URL = '/api/context/inputs'
@@ -276,6 +362,9 @@ const COPY_SID_ENABLED_URL = '/api/context/copy-sid-enabled'
 const CLONE_ENABLED_URL = '/api/context/clone-enabled'
 const CLONE_API_URL = '/api/context/git-clone'
 const READ_ATTACHMENT_URL = '/api/context/read-attachment'
+const EXPAND_CONFIG_URL = '/api/context/expand-config'
+const EXPAND_URL = '/api/context/expand'
+const EXPAND_MODEL_URL = '/api/context/expand-model'
 
 // 请求默认超时:host 被批量解压等同步任务阻塞时路由会迟滞数秒,
 // 无超时则浮层停在「正在读取…」假死;超时按错误抛出,由调用方兜底,
@@ -450,12 +539,17 @@ const COMPOSER_INPUT_ATTRIBUTE = 'data-composer-input'
 function isComposerInputFocused(active) {
   if (!active) return false
   if (typeof active.hasAttribute === 'function' && active.hasAttribute(COMPOSER_INPUT_ATTRIBUTE)) return true
-  const closest = active.closest
-  if (typeof closest === 'function') return Boolean(closest('[' + COMPOSER_INPUT_ATTRIBUTE + ']'))
+  if (typeof active.closest === 'function') return Boolean(active.closest('[' + COMPOSER_INPUT_ATTRIBUTE + ']'))
   for (let node = active.parentElement; node; node = node.parentElement) {
     if (typeof node.hasAttribute === 'function' && node.hasAttribute(COMPOSER_INPUT_ATTRIBUTE)) return true
   }
   return false
+}
+
+// 悬浮窗关闭/写回后把焦点还给官方输入框
+function focusComposerInput() {
+  const input = document.querySelector('[' + COMPOSER_INPUT_ATTRIBUTE + ']')
+  if (input && typeof input.focus === 'function') input.focus()
 }
 
 // 历史图标 svg(时钟回拨):fill 继承 currentColor,视觉重量与官方 14px 图标一致
@@ -2754,6 +2848,1175 @@ function setupCloneInjection(doc, { enabledRef, onOpen }) {
   }
 }
 
+// 提示词扩写:输入框草稿为原文,流式结果由控制器持有并写回输入框
+const EXPAND_REQUEST_TIMEOUT_MS = 120 * 1000
+const EXPAND_SHORTCUT_TITLE = '提示词扩写(Alt+:)'
+const EXPAND_ORIGINAL_ID = 'cx-expand-original'
+const EXPAND_RESULT_ID = 'cx-expand-result'
+const EXPAND_STYLE_OPTIONS = [
+  { id: 'standard', label: '标准' },
+  { id: 'concise', label: '精简' },
+  { id: 'detailed', label: '详细' },
+]
+
+// Alt 加 :; 物理键:不区分 Shift,也不依赖输入法吐出的标点字符
+function isExpandShortcut(event) {
+  if (!event || event.isComposing) return false
+  if (!event.altKey || event.ctrlKey || event.metaKey) return false
+  if (typeof event.code === 'string' && event.code !== '') return event.code === 'Semicolon'
+  return event.key === ':' || event.key === ';'
+}
+
+// 悬浮窗已开时,Alt+: 只从输入框或悬浮窗内触发聚焦
+function isExpandFocusArea(active) {
+  if (!active) return false
+  if (isComposerInputFocused(active)) return true
+  return typeof active.closest === 'function' && Boolean(active.closest('.cx-expand'))
+}
+
+function isEditableElement(active) {
+  if (!active) return false
+  const tag = typeof active.tagName === 'string' ? active.tagName.toUpperCase() : ''
+  return tag === 'TEXTAREA' || tag === 'INPUT' || active.isContentEditable === true
+}
+
+function expandErrorText(error) {
+  return error && error.message ? error.message : String(error)
+}
+
+async function postExpandStream(url, body, signal, onDelta) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/x-ndjson' },
+    body: JSON.stringify(body),
+    signal,
+  })
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}))
+    throw new Error(payload && payload.error ? payload.error : 'HTTP ' + response.status)
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') throw new Error('宿主未返回扩写流')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finalText = ''
+  let receivedDone = false
+  function consumeLine(rawLine) {
+    const line = rawLine.trim()
+    if (line === '') return
+    let event
+    try {
+      event = JSON.parse(line)
+    } catch {
+      throw new Error('扩写响应格式错误')
+    }
+    if (!event || typeof event !== 'object') throw new Error('扩写响应格式错误')
+    if (event.type === 'delta') {
+      if (typeof event.text === 'string' && event.text !== '') onDelta(event.text)
+      return
+    }
+    if (event.type === 'done') {
+      finalText = typeof event.text === 'string' ? event.text : ''
+      receivedDone = true
+      return
+    }
+    if (event.type === 'error') {
+      throw new Error(typeof event.error === 'string' && event.error !== '' ? event.error : '扩写失败')
+    }
+  }
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newlineIndex
+      while ((newlineIndex = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, newlineIndex)
+        buffer = buffer.slice(newlineIndex + 1)
+        consumeLine(line)
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim() !== '') consumeLine(buffer)
+  } catch (error) {
+    try { await reader.cancel() } catch { /* 连接已结束 */ }
+    throw error
+  } finally {
+    if (typeof reader.releaseLock === 'function') reader.releaseLock()
+  }
+  if (!receivedDone) throw new Error('模型响应未正常结束')
+  const text = finalText.trim()
+  if (text === '') throw new Error('扩写结果为空')
+  return text
+}
+
+function createExpandController({ sessions, requestTimeoutMs = EXPAND_REQUEST_TIMEOUT_MS, modelUrl }) {
+  const listeners = new Set()
+  let state = {
+    enabled: false,
+    open: false, sessionId: '', title: '', phase: 'idle',
+    original: '', result: '', error: '',
+    showResult: false, resultStale: false,
+    stopped: false, style: 'standard',
+    model: { status: 'unavailable', session: null, effective: null, source: 'none' },
+    composerChanged: false, composerPhase: 'plain',
+    focusTarget: 'original', focusSeq: 0, focusReason: '',
+  }
+  let requestAbort = null
+  let requestSeq = 0
+  let modelSeq = 0
+  let modelWatchOff = null
+  let composer = null
+  let configLoaded = false
+  let configLoading = false
+
+  function publish() {
+    for (const listener of Array.from(listeners)) {
+      try { listener() } catch (error) { console.warn('[context-manager] 扩写状态监听失败', error) }
+    }
+  }
+
+  function patch(next) {
+    state = { ...state, ...next }
+    publish()
+  }
+
+  function abortInFlight() {
+    if (requestAbort !== null) {
+      const abort = requestAbort
+      requestAbort = null
+      abort.abort()
+    }
+  }
+
+  function unavailableModelInfo() {
+    return { status: 'unavailable', session: null, effective: null, source: 'none' }
+  }
+
+  function modelRefOf(value) {
+    if (!value || typeof value.provider !== 'string' || typeof value.model !== 'string') return null
+    const provider = value.provider.trim()
+    const model = value.model.trim()
+    if (provider === '' || model === '') return null
+    return { provider, model }
+  }
+
+  function normalizeModelInfo(payload) {
+    if (!payload || typeof payload !== 'object') return unavailableModelInfo()
+    const session = modelRefOf(payload.session)
+    const effective = modelRefOf(payload.effective)
+    if (effective === null && session === null) return unavailableModelInfo()
+    const source = ['session', 'override', 'history'].includes(payload.source)
+      ? payload.source
+      : session !== null ? 'session' : 'history'
+    return { status: 'ready', session, effective, source }
+  }
+
+  function stopModelWatch() {
+    modelSeq += 1
+    if (modelWatchOff !== null) {
+      const off = modelWatchOff
+      modelWatchOff = null
+      try {
+        if (typeof off === 'function') off()
+      } catch (error) {
+        console.warn('[context-manager] 取消模型订阅失败', error)
+      }
+    }
+  }
+
+  function refreshModelInfo(sessionId) {
+    if (!state.open || state.sessionId !== sessionId) return
+    const seq = ++modelSeq
+    patch({ model: { status: 'loading', session: null, effective: null, source: 'none' } })
+    api(modelUrl + '?sessionId=' + encodeURIComponent(sessionId), { cache: 'no-store' })
+      .then((payload) => {
+        if (seq !== modelSeq || !state.open || state.sessionId !== sessionId) return
+        patch({ model: normalizeModelInfo(payload) })
+      })
+      .catch(() => {
+        if (seq !== modelSeq || !state.open || state.sessionId !== sessionId) return
+        patch({ model: unavailableModelInfo() })
+      })
+  }
+
+  function beginModelWatch(sessionId) {
+    stopModelWatch()
+    const binding = sessions && typeof sessions.binding === 'function' ? sessions.binding(sessionId) : undefined
+    const face = binding && binding.session && binding.session.projections
+      && typeof binding.session.projections.faceOf === 'function'
+      ? binding.session.projections.faceOf('modelSelection')
+      : undefined
+    if (face && typeof face.subscribe === 'function') {
+      try {
+        modelWatchOff = face.subscribe(() => { refreshModelInfo(sessionId) })
+      } catch (error) {
+        modelWatchOff = null
+        console.warn('[context-manager] 订阅模型切换失败', error)
+      }
+    }
+    refreshModelInfo(sessionId)
+  }
+
+  function setConfig(payload) {
+    configLoaded = true
+    configLoading = false
+    state = {
+      ...state,
+      enabled: Boolean(payload && payload.enabled === true),
+    }
+    publish()
+  }
+
+  function ensureConfig() {
+    if (configLoaded || configLoading) return
+    configLoading = true
+    api(EXPAND_CONFIG_URL)
+      .then((payload) => {
+        if (payload === undefined) {
+          configLoading = false
+          return
+        }
+        setConfig(payload)
+      })
+      .catch(() => { configLoading = false })
+  }
+
+  function open(sessionId, options = {}) {
+    if (!state.enabled || !sessionId) return false
+    if (state.open) {
+      if (state.sessionId === sessionId) focus()
+      return state.sessionId === sessionId
+    }
+    const inputActions = options.inputActions
+    if (!inputActions || typeof inputActions.setDraft !== 'function') return false
+    const composerPhase = typeof options.phase === 'string' ? options.phase : 'plain'
+    if (composerPhase !== 'plain') return false
+    const list = sessions && sessions.list ? sessions.list.getSnapshot() : undefined
+    const row = list && list.byId ? list.byId[sessionId] : undefined
+    if (row && row.origin === 'subagent') return false
+    const binding = sessions && typeof sessions.binding === 'function' ? sessions.binding(sessionId) : undefined
+    const snapshot = binding && binding.session && typeof binding.session.getSnapshot === 'function'
+      ? binding.session.getSnapshot()
+      : undefined
+    if (snapshot && snapshot.subagent) return false
+    const title = row && row.displayTitle ? row.displayTitle : sessionId
+    requestSeq += 1
+    abortInFlight()
+    composer = {
+      inputActions,
+      originalAtOpen: typeof options.original === 'string' ? options.original : '',
+      readComposer: typeof options.readComposer === 'function' ? options.readComposer : null,
+    }
+    state = {
+      ...state,
+      open: true, sessionId, title, phase: 'draft',
+      original: composer.originalAtOpen, result: '', error: '',
+      showResult: false, resultStale: false,
+      stopped: false, style: 'standard',
+      model: { status: 'loading', session: null, effective: null, source: 'none' },
+      composerChanged: false, composerPhase,
+      focusTarget: 'original', focusSeq: state.focusSeq + 1, focusReason: 'open',
+    }
+    publish()
+    beginModelWatch(sessionId)
+    return true
+  }
+
+  function focus(target) {
+    if (!state.open) return
+    const focusTarget = target === 'original' || target === 'result'
+      ? target
+      : state.phase === 'expanding' || state.phase === 'result' || (state.showResult && state.result !== '')
+        ? 'result'
+        : 'original'
+    patch({ focusTarget, focusSeq: state.focusSeq + 1, focusReason: 'manual' })
+  }
+
+  function syncComposer(sessionId, snapshot = {}) {
+    if (!state.open || state.sessionId !== sessionId || composer === null) return
+    const draft = typeof snapshot.draft === 'string' ? snapshot.draft : ''
+    const composerPhase = typeof snapshot.phase === 'string' ? snapshot.phase : 'plain'
+    const composerChanged = draft !== composer.originalAtOpen
+    if (composerChanged === state.composerChanged && composerPhase === state.composerPhase) return
+    patch({ composerChanged, composerPhase })
+  }
+
+  function close() {
+    requestSeq += 1
+    abortInFlight()
+    stopModelWatch()
+    composer = null
+    state = {
+      ...state,
+      open: false, sessionId: '', title: '', phase: 'idle',
+      original: '', result: '', error: '',
+      showResult: false, resultStale: false,
+      stopped: false, style: 'standard',
+      model: unavailableModelInfo(),
+      composerChanged: false, composerPhase: 'plain',
+      focusTarget: 'original', focusReason: '',
+    }
+    publish()
+  }
+
+  function setOriginal(value) {
+    if (state.phase === 'expanding') return
+    const original = typeof value === 'string' ? value : ''
+    if (state.phase === 'failed' && state.result === '') {
+      patch({
+        original,
+        error: '',
+        result: '',
+        showResult: false,
+        resultStale: false,
+        stopped: false,
+        phase: 'draft',
+      })
+      return
+    }
+    patch({
+      original,
+      error: '',
+      ...(state.result !== '' ? { resultStale: true } : {}),
+    })
+  }
+
+  function editResult(value) {
+    if (state.phase === 'expanding') return
+    const result = typeof value === 'string' ? value : ''
+    patch({
+      result,
+      error: '',
+      resultStale: false,
+      stopped: false,
+      phase: result.trim() === '' ? 'draft' : 'result',
+    })
+  }
+
+  function setStyle(value) {
+    if (!state.open || state.phase === 'expanding') return
+    const style = typeof value === 'string' && value !== '' ? value : 'standard'
+    if (style === state.style) return
+    patch({ style })
+  }
+
+  function expand() {
+    if (!state.open || state.phase === 'expanding') return
+    const original = state.original.trim()
+    if (original === '') {
+      patch({ error: '请输入原文' })
+      return
+    }
+    requestSeq += 1
+    const seq = requestSeq
+    abortInFlight()
+    const abort = new AbortController()
+    requestAbort = abort
+    patch({
+      phase: 'expanding', result: '', error: '', showResult: true, resultStale: false,
+      stopped: false,
+      focusTarget: 'result', focusSeq: state.focusSeq + 1, focusReason: 'start',
+    })
+    let timedOut = false
+    let partial = ''
+    const timeoutId = setTimeout(() => {
+      timedOut = true
+      abort.abort()
+    }, requestTimeoutMs)
+    const body = { sessionId: state.sessionId, original }
+    if (state.style !== 'standard') body.style = state.style
+    postExpandStream(EXPAND_URL, body, abort.signal, (delta) => {
+      if (seq !== requestSeq || !state.open || state.phase !== 'expanding') return
+      partial += delta
+      patch({ result: partial })
+    })
+      .then((text) => {
+        if (seq !== requestSeq || !state.open) return
+        if (requestAbort === abort) requestAbort = null
+        patch({
+          phase: 'result', result: text, error: '', resultStale: false,
+          focusTarget: 'result', focusSeq: state.focusSeq + 1, focusReason: 'result',
+        })
+      })
+      .catch((error) => {
+        if (seq !== requestSeq || !state.open) return
+        if (requestAbort === abort) requestAbort = null
+        if (abort.signal.aborted && !timedOut) return
+        patch({
+          phase: 'failed',
+          result: partial,
+          error: timedOut ? '扩写超时' : expandErrorText(error),
+          focusTarget: partial !== '' ? 'result' : 'original',
+          focusSeq: state.focusSeq + 1,
+          focusReason: 'result',
+        })
+      })
+      .finally(() => { clearTimeout(timeoutId) })
+  }
+
+  function cancel() {
+    if (!state.open || state.phase !== 'expanding') return false
+    requestSeq += 1
+    abortInFlight()
+    patch({
+      phase: 'failed',
+      stopped: true,
+      error: '',
+      resultStale: false,
+      showResult: true,
+    })
+    return true
+  }
+
+  function apply() {
+    if (!state.open || state.phase !== 'result' || state.result.trim() === '') return false
+    if (composer !== null && typeof composer.readComposer === 'function') {
+      try {
+        const live = composer.readComposer()
+        if (live) syncComposer(state.sessionId, live)
+      } catch { /* 读不到实时输入框时沿用已同步的保护状态 */ }
+    }
+    if (state.composerChanged || state.composerPhase !== 'plain') return false
+    if (composer === null || !composer.inputActions || typeof composer.inputActions.setDraft !== 'function') {
+      patch({ error: '输入框当前不可写,暂时无法替换' })
+      return false
+    }
+    try {
+      composer.inputActions.setDraft(state.result)
+    } catch (error) {
+      patch({ error: '写回输入框失败: ' + expandErrorText(error) })
+      return false
+    }
+    close()
+    return true
+  }
+
+  function dispose() {
+    requestSeq += 1
+    abortInFlight()
+    stopModelWatch()
+    composer = null
+    listeners.clear()
+  }
+
+  return {
+    getSnapshot: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    ensureConfig, setConfig, open, close, focus, syncComposer, setOriginal, editResult, setStyle,
+    expand, cancel, apply, dispose,
+  }
+}
+
+function useExpandSnapshot(controller) {
+  const [snap, setSnap] = useState(controller.getSnapshot())
+  useEffect(() => {
+    const off = controller.subscribe(() => setSnap(controller.getSnapshot()))
+    setSnap(controller.getSnapshot())
+    return off
+  }, [controller])
+  return snap
+}
+
+// 悬浮窗贴着当前会话的输入区域上方展开:不遮挡输入内容、光标和输入区控件
+const EXPAND_OVERLAY_ANCHOR_GAP_PX = 12
+const EXPAND_OVERLAY_VIEWPORT_PAD_PX = 12
+const EXPAND_OVERLAY_MAX_WIDTH_PX = 520
+const EXPAND_OVERLAY_MAX_HEIGHT_PX = 680
+
+function clampExpandPlacement(value, min, max) {
+  return Math.min(Math.max(value, min), max)
+}
+
+function expandRectOf(element) {
+  if (!element || typeof element.getBoundingClientRect !== 'function') return null
+  let rect
+  try {
+    rect = element.getBoundingClientRect()
+  } catch {
+    return null
+  }
+  if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+}
+
+function expandAnchorFromCard(card) {
+  const cardRect = expandRectOf(card)
+  if (cardRect === null) return null
+  const seat = typeof card.closest === 'function' ? card.closest('[data-composer-seat]') : null
+  const dock = seat && typeof seat.querySelector === 'function'
+    ? seat.querySelector('[data-slot="conversation.input.dock"]')
+    : null
+  const dockRoots = []
+  let dockTop = null
+  if (dock !== null) {
+    const pending = [dock]
+    while (pending.length > 0) {
+      const node = pending.pop()
+      const rect = expandRectOf(node)
+      if (rect !== null) {
+        dockRoots.push(node)
+        dockTop = dockTop === null ? rect.top : Math.min(dockTop, rect.top)
+        continue
+      }
+      if (node && node.children) {
+        for (const child of node.children) pending.push(child)
+      }
+    }
+  }
+  return { card, cardRect, seat, dock, dockRoots, dockTop }
+}
+
+function expandCardIn(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return null
+  for (const card of root.querySelectorAll('[data-composer-card]')) {
+    const anchor = expandAnchorFromCard(card)
+    if (anchor !== null) return anchor
+  }
+  return null
+}
+
+function findExpandComposer(sessionId) {
+  if (typeof document === 'undefined' || !document || sessionId === '') return null
+  const triggers = typeof document.querySelectorAll === 'function'
+    ? document.querySelectorAll('[data-cx-expand-session]')
+    : []
+  for (const trigger of triggers) {
+    if (!trigger || typeof trigger.getAttribute !== 'function') continue
+    if (trigger.getAttribute('data-cx-expand-session') !== sessionId) continue
+    const card = typeof trigger.closest === 'function' ? trigger.closest('[data-composer-card]') : null
+    const anchor = expandAnchorFromCard(card)
+    if (anchor !== null) return anchor
+  }
+  const roots = typeof document.querySelectorAll === 'function'
+    ? document.querySelectorAll('[data-conversation-session]')
+    : []
+  for (const root of roots) {
+    if (!root || typeof root.getAttribute !== 'function') continue
+    if (root.getAttribute('data-conversation-session') !== sessionId) continue
+    const anchor = expandCardIn(root)
+    if (anchor !== null) return anchor
+  }
+  const active = document.activeElement
+  const activeCard = active && typeof active.closest === 'function'
+    ? active.closest('[data-composer-card]')
+    : null
+  if (activeCard) {
+    const root = typeof activeCard.closest === 'function'
+      ? activeCard.closest('[data-conversation-session]')
+      : null
+    const rootSession = root && typeof root.getAttribute === 'function'
+      ? root.getAttribute('data-conversation-session')
+      : null
+    if (rootSession === null || rootSession === sessionId) {
+      const anchor = expandAnchorFromCard(activeCard)
+      if (anchor !== null) return anchor
+    }
+  }
+  return null
+}
+
+function findExpandMutationTarget(sessionId) {
+  if (typeof document === 'undefined' || !document || sessionId === '') return null
+  const triggers = typeof document.querySelectorAll === 'function'
+    ? document.querySelectorAll('[data-cx-expand-session]')
+    : []
+  for (const trigger of triggers) {
+    if (!trigger || typeof trigger.getAttribute !== 'function') continue
+    if (trigger.getAttribute('data-cx-expand-session') !== sessionId) continue
+    const card = typeof trigger.closest === 'function' ? trigger.closest('[data-composer-card]') : null
+    const seat = card && typeof card.closest === 'function' ? card.closest('[data-composer-seat]') : null
+    if (seat) return seat
+    const root = typeof trigger.closest === 'function' ? trigger.closest('[data-conversation-session]') : null
+    if (root) return root
+  }
+  const roots = typeof document.querySelectorAll === 'function'
+    ? document.querySelectorAll('[data-conversation-session]')
+    : []
+  for (const root of roots) {
+    if (!root || typeof root.getAttribute !== 'function') continue
+    if (root.getAttribute('data-conversation-session') !== sessionId) continue
+    const seat = typeof root.querySelector === 'function'
+      ? root.querySelector('[data-composer-seat]')
+      : null
+    return seat || root
+  }
+  return null
+}
+
+function expandHorizontalPlacement(anchor, viewportWidth) {
+  const pad = EXPAND_OVERLAY_VIEWPORT_PAD_PX
+  const availableWidth = Math.max(0, viewportWidth - pad * 2)
+  const width = Math.max(0, Math.min(EXPAND_OVERLAY_MAX_WIDTH_PX, anchor.cardRect.width, availableWidth))
+  const maxLeft = Math.max(pad, viewportWidth - width - pad)
+  return { left: clampExpandPlacement(anchor.cardRect.left, pad, maxLeft), width }
+}
+
+function computeExpandPlacement(anchor, viewportWidth, viewportHeight) {
+  const gap = EXPAND_OVERLAY_ANCHOR_GAP_PX
+  const pad = EXPAND_OVERLAY_VIEWPORT_PAD_PX
+  const { left, width } = expandHorizontalPlacement(anchor, viewportWidth)
+  const boundaryTop = anchor.dockTop !== null && anchor.dockTop < anchor.cardRect.top
+    ? anchor.dockTop
+    : anchor.cardRect.top
+  const bottom = Math.max(pad, viewportHeight - boundaryTop + gap)
+  const maxHeight = Math.max(0, Math.min(EXPAND_OVERLAY_MAX_HEIGHT_PX, viewportHeight - bottom - pad))
+  return { left, top: null, bottom, width, maxHeight }
+}
+
+function computeExpandPlacementBelowCard(anchor, viewportWidth, viewportHeight) {
+  const gap = EXPAND_OVERLAY_ANCHOR_GAP_PX
+  const pad = EXPAND_OVERLAY_VIEWPORT_PAD_PX
+  const { left, width } = expandHorizontalPlacement(anchor, viewportWidth)
+  const top = Math.max(pad, anchor.cardRect.top + anchor.cardRect.height + gap)
+  const maxHeight = Math.max(0, Math.min(EXPAND_OVERLAY_MAX_HEIGHT_PX, viewportHeight - top - pad))
+  return { left, top, bottom: null, width, maxHeight }
+}
+
+function fallbackExpandPlacement(viewportWidth, viewportHeight) {
+  const pad = EXPAND_OVERLAY_VIEWPORT_PAD_PX
+  // 无锚点或上下均无可用空间时退回视口;极矮视口压缩留白,仍保留正高度
+  const verticalPad = Math.min(pad, Math.max(0, (viewportHeight - 1) / 2))
+  const width = Math.min(EXPAND_OVERLAY_MAX_WIDTH_PX, Math.max(0, viewportWidth - pad * 2))
+  return {
+    left: Math.max(pad, viewportWidth - width - pad),
+    top: verticalPad,
+    bottom: null,
+    width,
+    maxHeight: Math.min(EXPAND_OVERLAY_MAX_HEIGHT_PX, Math.max(0, viewportHeight - verticalPad * 2)),
+  }
+}
+
+function sameExpandPlacement(previous, next) {
+  if (previous === null || next === null) return previous === next
+  return previous.left === next.left
+    && previous.top === next.top
+    && previous.bottom === next.bottom
+    && previous.width === next.width
+    && previous.maxHeight === next.maxHeight
+}
+
+function readExpandViewport() {
+  const root = typeof document !== 'undefined' && document ? document.documentElement : null
+  return {
+    width: Math.max(0, (root && root.clientWidth) || window.innerWidth || 0),
+    height: Math.max(0, (root && root.clientHeight) || window.innerHeight || 0),
+  }
+}
+
+function useExpandPlacement(sessionId, open) {
+  const [placement, setPlacement] = useState(null)
+  useExpandLayoutEffect(() => {
+    if (!open || !sessionId || typeof window === 'undefined' || typeof document === 'undefined') {
+      setPlacement(null)
+      return undefined
+    }
+    let disposed = false
+    const observed = new Set()
+    let resizeObserver = null
+    let mutationObserver = null
+    let mutationTarget = null
+    let pendingFrame = null
+    let pendingTimer = null
+
+    function scheduleMeasure() {
+      if (disposed || pendingFrame !== null || pendingTimer !== null) return
+      if (typeof requestAnimationFrame === 'function') {
+        pendingFrame = requestAnimationFrame(() => {
+          pendingFrame = null
+          measure()
+        })
+      } else {
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null
+          measure()
+        }, 0)
+      }
+    }
+
+    function cancelScheduledMeasure() {
+      if (pendingFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingFrame)
+      }
+      pendingFrame = null
+      if (pendingTimer !== null) clearTimeout(pendingTimer)
+      pendingTimer = null
+    }
+
+    function syncMutationTarget(anchor) {
+      if (typeof MutationObserver !== 'function') return
+      const target = anchor !== null && anchor.seat !== null
+        ? anchor.seat
+        : (findExpandMutationTarget(sessionId) || document.body || null)
+      if (target === mutationTarget) return
+      if (mutationObserver === null) mutationObserver = new MutationObserver(scheduleMeasure)
+      else mutationObserver.disconnect()
+      mutationTarget = target
+      if (target !== null) {
+        mutationObserver.observe(target, { childList: true, subtree: true })
+      }
+    }
+
+    function measure() {
+      if (disposed) return
+      const viewport = readExpandViewport()
+      const anchor = findExpandComposer(sessionId)
+      let next = anchor !== null
+        ? computeExpandPlacement(anchor, viewport.width, viewport.height)
+        : null
+      // 上方仍有正高度时继续贴上方并内部滚动,不要把可用空间提前让给兜底
+      if (next === null || !(next.maxHeight > 0)) {
+        const below = anchor !== null
+          ? computeExpandPlacementBelowCard(anchor, viewport.width, viewport.height)
+          : null
+        next = below !== null && below.maxHeight > 0
+          ? below
+          : fallbackExpandPlacement(viewport.width, viewport.height)
+      }
+      setPlacement((previous) => (sameExpandPlacement(previous, next) ? previous : next))
+      // dock 弹层按需插拔不改变零高宿主尺寸,结构变化也必须触发重算
+      syncMutationTarget(anchor)
+      if (typeof ResizeObserver === 'function') {
+        if (resizeObserver === null) resizeObserver = new ResizeObserver(() => measure())
+        const targets = new Set()
+        if (anchor !== null) {
+          targets.add(anchor.card)
+          if (anchor.seat !== null) targets.add(anchor.seat)
+          for (const node of anchor.dockRoots) targets.add(node)
+          let node = anchor.card.parentElement
+          while (node && node !== document.body && node !== document.documentElement) {
+            targets.add(node)
+            node = node.parentElement
+          }
+        }
+        for (const target of observed) {
+          if (!targets.has(target)) {
+            resizeObserver.unobserve(target)
+            observed.delete(target)
+          }
+        }
+        for (const target of targets) {
+          if (!observed.has(target)) {
+            resizeObserver.observe(target)
+            observed.add(target)
+          }
+        }
+      }
+    }
+
+    measure()
+    window.addEventListener('resize', measure)
+    window.addEventListener('scroll', measure, true)
+    document.addEventListener('scroll', measure, true)
+    if (typeof ResizeObserver !== 'function') document.addEventListener('input', measure, true)
+    const visualViewport = window.visualViewport
+    if (visualViewport && typeof visualViewport.addEventListener === 'function') {
+      visualViewport.addEventListener('resize', measure)
+      visualViewport.addEventListener('scroll', measure)
+    }
+    return () => {
+      disposed = true
+      cancelScheduledMeasure()
+      if (mutationObserver !== null) mutationObserver.disconnect()
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('scroll', measure, true)
+      document.removeEventListener('scroll', measure, true)
+      document.removeEventListener('input', measure, true)
+      if (visualViewport && typeof visualViewport.removeEventListener === 'function') {
+        visualViewport.removeEventListener('resize', measure)
+        visualViewport.removeEventListener('scroll', measure)
+      }
+      if (resizeObserver !== null) resizeObserver.disconnect()
+    }
+  }, [open, sessionId])
+  return placement
+}
+
+function formatModelRef(value) {
+  if (!value || typeof value.provider !== 'string' || typeof value.model !== 'string') return ''
+  const provider = value.provider.trim()
+  const model = value.model.trim()
+  return provider !== '' && model !== '' ? provider + ' / ' + model : ''
+}
+
+function countExpandCharacters(value) {
+  const text = typeof value === 'string' ? value : ''
+  let count = 0
+  for (const _ of text) count += 1
+  return count
+}
+
+async function copyTextToClipboard(text) {
+  const nav = typeof window !== 'undefined' && window.navigator ? window.navigator : undefined
+  if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(text)
+      return true
+    } catch { /* Clipboard API 不可用或被拒绝时尝试下一步 */ }
+  }
+  if (typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return false
+  const previous = document.activeElement
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.left = '-9999px'
+  area.style.opacity = '0'
+  area.style.pointerEvents = 'none'
+  document.body.appendChild(area)
+  let copied = false
+  try {
+    if (typeof area.select === 'function') area.select()
+    copied = typeof document.execCommand === 'function' && document.execCommand('copy') === true
+  } catch {
+    copied = false
+  } finally {
+    area.remove()
+    if (previous && typeof previous.focus === 'function') {
+      try { previous.focus() } catch { /* 焦点恢复失败不影响复制 */ }
+    }
+  }
+  return copied
+}
+
+function ExpandButton({ sessionId, controller, useSession, useSessions, useInput, inputActions }) {
+  const snap = useExpandSnapshot(controller)
+  useEffect(() => { controller.ensureConfig() }, [controller])
+  const selectSession = typeof useSession === 'function' ? useSession : () => false
+  const selectSessions = typeof useSessions === 'function' ? useSessions : () => false
+  const selectInput = typeof useInput === 'function' ? useInput : () => undefined
+  const inputDraft = selectInput((value) => (value && typeof value.draft === 'string' ? value.draft : ''))
+  const inputPhase = selectInput((value) => (value && typeof value.phase === 'string' ? value.phase : 'plain'))
+  const subagentBySession = selectSession((value) => Boolean(value && value.subagent))
+  const subagentByList = selectSessions((value) => Boolean(value && value.byId && value.byId[sessionId] && value.byId[sessionId].origin === 'subagent'))
+  const inputAvailable = Boolean(inputActions && typeof inputActions.setDraft === 'function' && typeof useInput === 'function')
+  const inputPhaseValue = typeof inputPhase === 'string' ? inputPhase : 'plain'
+  const composerRef = useRef({ draft: '', phase: 'plain' })
+  composerRef.current = { draft: typeof inputDraft === 'string' ? inputDraft : '', phase: inputPhaseValue }
+  const canOpen = Boolean(snap.enabled && sessionId && inputAvailable && inputPhaseValue === 'plain' && !subagentBySession && !subagentByList)
+
+  useEffect(() => {
+    if (snap.open) controller.syncComposer(sessionId, { draft: inputDraft, phase: inputPhaseValue })
+  }, [controller, sessionId, snap.open, inputDraft, inputPhaseValue])
+
+  // 会话切换/宿主卸载即收起悬浮窗,避免把结果写回旧会话
+  useEffect(() => () => {
+    const current = controller.getSnapshot()
+    if (current.open && current.sessionId === sessionId) controller.close()
+  }, [controller, sessionId])
+
+  // Alt+: 在输入框内打开并带入草稿;悬浮窗已开时从输入框或悬浮窗内聚焦当前编辑区
+  useEffect(() => {
+    if (!snap.enabled || !sessionId || !inputAvailable || subagentBySession || subagentByList) return undefined
+    function onKeyDown(event) {
+      if (!isExpandShortcut(event)) return
+      const current = controller.getSnapshot()
+      if (current.open) {
+        const active = document.activeElement
+        if (current.sessionId !== sessionId || !isExpandFocusArea(active)) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (active && active.id === EXPAND_ORIGINAL_ID) controller.focus('original')
+        else if (active && active.id === EXPAND_RESULT_ID) controller.focus('result')
+        else controller.focus()
+        return
+      }
+      if (!isComposerInputFocused(document.activeElement)) return
+      const composerState = composerRef.current
+      if (composerState.phase !== 'plain') return
+      event.preventDefault()
+      event.stopPropagation()
+      controller.open(sessionId, {
+        original: composerState.draft,
+        phase: composerState.phase,
+        inputActions,
+        readComposer: () => ({
+          draft: composerRef.current.draft,
+          phase: composerRef.current.phase,
+        }),
+      })
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => document.removeEventListener('keydown', onKeyDown, true)
+  }, [controller, sessionId, snap.enabled, inputAvailable, inputActions, subagentBySession, subagentByList])
+
+  if (!snap.enabled || !sessionId || subagentBySession || subagentByList || !inputAvailable) return null
+  return h('button', {
+    type: 'button',
+    className: 'cx-expand-btn',
+    'data-cx-expand-session': sessionId,
+    title: inputPhaseValue === 'plain' ? EXPAND_SHORTCUT_TITLE : '输入框处理中,暂不能扩写',
+    'aria-label': EXPAND_SHORTCUT_TITLE,
+    disabled: !canOpen,
+    onClick: () => {
+      if (!canOpen) return
+      controller.open(sessionId, {
+        original: composerRef.current.draft,
+        phase: composerRef.current.phase,
+        inputActions,
+        readComposer: () => ({
+          draft: composerRef.current.draft,
+          phase: composerRef.current.phase,
+        }),
+      })
+    },
+  }, '扩写')
+}
+
+function ExpandOverlay({ controller, useDocumentPortal }) {
+  const snap = useExpandSnapshot(controller)
+  const usePortal = typeof useDocumentPortal === 'function' ? useDocumentPortal : () => null
+  const Portal = usePortal()
+  const originalRef = useRef(null)
+  const resultRef = useRef(null)
+  const placement = useExpandPlacement(snap.sessionId, snap.open)
+  const expanding = snap.phase === 'expanding'
+
+  // 打开、快捷键再次聚焦与流式完成时把焦点落到对应编辑区
+  useEffect(() => {
+    if (!snap.open) return
+    // 流式完成不打断正在编辑的用户
+    if (snap.focusReason === 'result') {
+      const active = document.activeElement
+      if (isEditableElement(active)) return
+      const inside = active && typeof active.closest === 'function' && active.closest('.cx-expand')
+      if (!inside) return
+    }
+    const target = snap.focusTarget === 'result' ? resultRef.current : originalRef.current
+    if (!target || typeof target.focus !== 'function') return
+    target.focus()
+    if (typeof target.setSelectionRange === 'function') {
+      const length = typeof target.value === 'string' ? target.value.length : 0
+      try { target.setSelectionRange(length, length) } catch { /* 非文本控件 */ }
+    }
+  }, [snap.open, snap.focusSeq, snap.focusTarget, snap.focusReason])
+
+  useEffect(() => {
+    if (!snap.open) return undefined
+    function onKeyDown(event) {
+      if (event.isComposing || event.defaultPrevented || event.key !== 'Escape') return
+      if (!isExpandFocusArea(document.activeElement)) return
+      event.preventDefault()
+      event.stopPropagation()
+      controller.close()
+      focusComposerInput()
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => document.removeEventListener('keydown', onKeyDown, true)
+  }, [snap.open, controller])
+
+  useEffect(() => {
+    if (!snap.open || snap.phase !== 'expanding') return
+    const target = resultRef.current
+    if (target && document.activeElement === target) target.scrollTop = target.scrollHeight
+  }, [snap.open, snap.phase, snap.result])
+
+  if (!snap.open) return null
+  const composerReady = snap.composerPhase === 'plain'
+  const style = snap.style === 'concise' || snap.style === 'detailed' ? snap.style : 'standard'
+  const modelInfo = snap.model && typeof snap.model === 'object' ? snap.model : { status: 'unavailable' }
+  const modelSession = formatModelRef(modelInfo.session)
+  const modelEffective = formatModelRef(modelInfo.effective)
+  const modelLoading = modelInfo.status === 'loading'
+  const modelValue = modelLoading ? '加载中…' : modelSession || '暂不可用'
+  let modelDetail = ''
+  if (!modelLoading && modelEffective !== '') {
+    if (modelInfo.source === 'override') modelDetail = '扩写使用 ' + modelEffective + '(自定义)'
+    else if (modelInfo.source === 'history') modelDetail = '最近请求回退 ' + modelEffective
+    else if (modelSession === '') modelDetail = '扩写模型 ' + modelEffective
+  }
+  const canApply = snap.phase === 'result' && snap.result.trim() !== '' && !snap.composerChanged && composerReady
+  const canExpand = !expanding && snap.original.trim() !== ''
+  const canCopy = !expanding && snap.result.trim() !== ''
+  let status = ''
+  if (expanding) status = '正在扩写…'
+  else if (snap.stopped) {
+    status = snap.resultStale && snap.result.trim() !== ''
+      ? '原文已修改,结果可能已过期,编辑结果或重新生成后再替换'
+      : snap.result.trim() === '' ? '已停止生成,可重新生成' : '已停止生成,可编辑结果后替换输入框或重新生成'
+  } else if (snap.phase === 'failed') {
+    status = snap.resultStale && snap.result.trim() !== ''
+      ? '原文已修改,结果可能已过期,编辑结果或重新生成后再替换'
+      : '扩写失败,可重试'
+  } else if (snap.composerChanged) status = '输入框内容已变化,已停止写回'
+  else if (!composerReady) status = '输入框正在处理中,暂不能写回'
+  else if (snap.phase === 'result') {
+    status = snap.resultStale ? '原文已修改,结果可能已过期,可重新生成' : '已生成,替换输入框后按 Enter 发送'
+  } else if (snap.showResult) status = '结果为空,可重新生成'
+  else if (snap.original.trim() === '') status = '输入框为空,可直接在这里输入'
+  const applyTitle = snap.composerChanged
+    ? '输入框内容已变化,关闭后重新打开'
+    : !composerReady
+      ? '输入框正在处理中'
+      : snap.phase === 'expanding'
+        ? '正在扩写'
+        : snap.stopped
+          ? snap.result.trim() === '' ? '请先生成结果' : '编辑结果或重新生成后再替换'
+          : snap.phase === 'failed'
+            ? snap.result.trim() === '' ? '请先生成结果' : '编辑结果或重新生成后再替换'
+            : snap.result.trim() === ''
+              ? '请先生成结果'
+              : '替换输入框'
+
+  function closeWithFocus() {
+    controller.close()
+    focusComposerInput()
+  }
+  function applyWithFocus() {
+    if (controller.apply()) focusComposerInput()
+  }
+  function expandNow() {
+    controller.expand()
+  }
+  function copyResult() {
+    if (!canCopy) return
+    copyTextToClipboard(snap.result).then((copied) => {
+      if (copied) toast('已复制扩写结果')
+      else toast('复制失败,请手动选择结果文本', { kind: 'error' })
+    }).catch((error) => {
+      toast('复制失败: ' + expandErrorText(error), { kind: 'error' })
+    })
+  }
+
+  const originalSection = h('section', { className: 'cx-expand__section' },
+    h('div', { className: 'cx-expand__label-row' },
+      h('label', { className: 'cx-expand__label', htmlFor: EXPAND_ORIGINAL_ID }, '原文'),
+      h('span', { className: 'cx-expand__hint' },
+        countExpandCharacters(snap.original) + ' 字符 · Ctrl/⌘+Enter 生成'),
+    ),
+    h('textarea', {
+      id: EXPAND_ORIGINAL_ID,
+      ref: originalRef,
+      className: 'cx-expand__text',
+      value: snap.original,
+      readOnly: expanding,
+      placeholder: '输入原文…',
+      'aria-label': '原文',
+      onChange: (event) => controller.setOriginal(event.target.value),
+      onKeyDown: (event) => {
+        if (event.isComposing) return
+        if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return
+        event.preventDefault()
+        expandNow()
+      },
+    }),
+  )
+  const resultSection = snap.showResult
+    ? h('section', { className: 'cx-expand__section' },
+      h('div', { className: 'cx-expand__label-row' },
+        h('label', { className: 'cx-expand__label', htmlFor: EXPAND_RESULT_ID }, '扩写结果'),
+        h('span', { className: 'cx-expand__hint' },
+          countExpandCharacters(snap.result) + ' 字符 · Ctrl/⌘+Enter 写回'),
+      ),
+      h('textarea', {
+        id: EXPAND_RESULT_ID,
+        ref: resultRef,
+        className: 'cx-expand__text cx-expand__text--result',
+        value: snap.result,
+        readOnly: expanding,
+        placeholder: expanding && snap.result === '' ? '正在生成…' : '扩写结果',
+        'aria-label': '扩写结果',
+        onChange: (event) => controller.editResult(event.target.value),
+        onKeyDown: (event) => {
+          if (event.isComposing) return
+          if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)) return
+          event.preventDefault()
+          if (canApply) applyWithFocus()
+        },
+      }),
+    )
+    : null
+
+  const styleRow = h('div', {
+    className: 'cx-expand__style', role: 'group', 'aria-label': '扩写风格',
+  },
+    h('span', { className: 'cx-expand__style-label' }, '扩写风格'),
+    h('div', { className: 'cx-expand__style-options' },
+      EXPAND_STYLE_OPTIONS.map((option) => h('button', {
+        key: option.id,
+        type: 'button',
+        className: 'cx-expand__pill' + (style === option.id ? ' cx-expand__pill--on' : ''),
+        'aria-pressed': style === option.id,
+        disabled: expanding,
+        onClick: () => controller.setStyle(option.id),
+      }, option.label)),
+    ),
+    h('span', { className: 'cx-expand__hint' }, '下次生成生效'),
+  )
+  const modelRow = h('div', { className: 'cx-expand__model' },
+    h('span', { className: 'cx-expand__model-label' }, '当前会话模型'),
+    h('span', { className: 'cx-expand__model-value', 'aria-live': 'polite' }, modelValue),
+    modelDetail !== '' ? h('span', { className: 'cx-expand__model-detail' }, modelDetail) : null,
+  )
+  const placementStyle = placement === null
+    ? { visibility: 'hidden' }
+    : {
+      left: placement.left + 'px',
+      top: placement.top === null ? 'auto' : placement.top + 'px',
+      bottom: placement.bottom === null ? 'auto' : placement.bottom + 'px',
+      width: placement.width + 'px',
+      maxHeight: placement.maxHeight + 'px',
+      right: 'auto',
+      visibility: 'visible',
+    }
+  const actionLabel = expanding ? '停止' : snap.showResult ? '重新生成' : '生成'
+  const actionTitle = expanding
+    ? '停止生成并保留已经生成的部分'
+    : snap.original.trim() === '' ? '请先输入原文' : '生成扩写结果'
+  const content = h('div', {
+    className: 'cx-expand', role: 'dialog', 'aria-label': '提示词扩写', style: placementStyle,
+  },
+    h('div', { className: 'cx-expand__header' },
+      h('div', { className: 'cx-expand__heading' },
+        h('span', { className: 'cx-expand__title', title: snap.title }, '扩写 · ' + snap.title),
+        h('span', { className: 'cx-expand__subtitle' }, '读取输入框草稿;结果写回后由你确认发送'),
+        modelRow,
+      ),
+      h('button', {
+        type: 'button',
+        className: 'cx-expand__close',
+        title: '关闭 (Esc)',
+        'aria-label': '关闭扩写窗口',
+        onClick: closeWithFocus,
+      }, '关闭'),
+    ),
+    h('div', { className: 'cx-expand__body' }, styleRow, originalSection, resultSection),
+    snap.error !== '' ? h('div', { className: 'cx-expand__error', role: 'alert' }, snap.error) : null,
+    h('div', { className: 'cx-expand__footer' },
+      status !== '' ? h('div', { className: 'cx-expand__status', 'aria-live': 'polite' },
+        expanding ? h('span', { className: 'cx-expand__spinner', 'aria-hidden': 'true' }) : null,
+        status) : null,
+      h('div', { className: 'cx-expand__actions' },
+        h('button', {
+          type: 'button',
+          className: 'cx-expand__btn cx-expand__btn--ghost',
+          disabled: expanding ? false : !canExpand,
+          title: actionTitle,
+          onClick: expanding ? () => controller.cancel() : expandNow,
+        }, actionLabel),
+        h('button', {
+          type: 'button',
+          className: 'cx-expand__btn cx-expand__btn--ghost',
+          disabled: !canCopy,
+          title: canCopy ? '复制当前结果到剪贴板' : expanding ? '生成中,稍后可复制' : '暂无可复制结果',
+          onClick: copyResult,
+        }, '复制结果'),
+        h('button', {
+          type: 'button',
+          className: 'cx-expand__btn',
+          disabled: !canApply,
+          title: applyTitle,
+          onClick: applyWithFocus,
+        }, '替换输入框'),
+      ),
+    ),
+  )
+  return Portal ? h(Portal, null, content) : content
+}
+
 // 启停开关行工厂:三个开关同构(受控 checkbox + cx-switch 形态),值存宿主 settings,
 // 切换经本插件路由中转,变更刷新页面生效
 function switchRow(url, label, title, okText) {
@@ -2794,6 +4057,67 @@ const ForkSwitchRow = switchRow(FORK_ENABLED_URL, '对话 fork', FORK_SWITCH_TIT
 const ForkAutoResendSwitchRow = switchRow(FORK_AUTO_RESEND_URL, '分叉后自动重发', FORK_AUTO_RESEND_SWITCH_TITLE, '分叉后自动重发')
 const CopySidSwitchRow = switchRow(COPY_SID_ENABLED_URL, '标题栏复制 sessionId', COPY_SID_SWITCH_TITLE, '标题栏复制 sessionId')
 const CloneSwitchRow = switchRow(CLONE_ENABLED_URL, '克隆仓库按钮', CLONE_SWITCH_TITLE, '克隆仓库按钮')
+const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击工具栏「扩写」按钮;打开时读取输入框当前草稿,结果写回输入框后由你确认发送;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
+const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
+
+function ExpandConfigRow() {
+  const [loaded, setLoaded] = useState(false)
+  const [prompt, setPrompt] = useState('')
+  const [provider, setProvider] = useState('')
+  const [model, setModel] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    let alive = true
+    api(EXPAND_CONFIG_URL)
+      .then((payload) => {
+        if (!alive || !payload) return
+        setPrompt(typeof payload.prompt === 'string' ? payload.prompt : '')
+        setProvider(typeof payload.provider === 'string' ? payload.provider : '')
+        setModel(typeof payload.model === 'string' ? payload.model : '')
+        setLoaded(true)
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [])
+  const save = () => {
+    setSaving(true)
+    api(EXPAND_CONFIG_URL, { method: 'POST', body: JSON.stringify({ prompt, provider, model }) })
+      .then(() => toast('扩写配置已保存'))
+      .catch((error) => toast('保存失败: ' + expandErrorText(error), { kind: 'error' }))
+      .finally(() => setSaving(false))
+  }
+  if (!loaded) return null
+  return h('div', { className: 'cx-expand-config' },
+    h('span', { className: 'cx-expand-config__label' }, '扩写提示词'),
+    h('textarea', {
+      className: 'cx-expand-config__textarea',
+      value: prompt,
+      onChange: (event) => setPrompt(event.target.value),
+    }),
+    h('span', { className: 'cx-expand-config__label' }, '扩写模型 provider(留空使用目标会话当前模型)'),
+    h('input', {
+      className: 'cx-expand-config__input',
+      value: provider,
+      placeholder: '留空使用目标会话当前模型',
+      onChange: (event) => setProvider(event.target.value),
+    }),
+    h('span', { className: 'cx-expand-config__label' }, '扩写模型 id'),
+    h('input', {
+      className: 'cx-expand-config__input',
+      value: model,
+      placeholder: '留空使用目标会话当前模型',
+      onChange: (event) => setModel(event.target.value),
+    }),
+    h('div', { className: 'cx-expand-config__actions' },
+      h('button', {
+        type: 'button',
+        className: 'cx-expand-config__btn',
+        disabled: saving,
+        onClick: save,
+      }, saving ? '保存中…' : '保存扩写配置'),
+    ),
+  )
+}
 
 // 「插件」设置页卡片:与同槽位插件卡一致的折叠卡(header 展开/收起 + body);
 // 采用 L1 卡形制(layer-1 底 + 0.5px 描边 + radius-md),不镜像官方卡的固定像素值
@@ -2803,7 +4127,7 @@ function ContextPanel() {
     h('button', { type: 'button', className: 'cx-card__header', 'aria-expanded': open, onClick: () => setOpen(!open) },
       h('span', { className: 'cx-card__head-text' },
         h('span', { className: 'cx-card__name' }, '对话增强'),
-        h('span', { className: 'cx-card__description' }, '历史输入、插话撤回、对话分叉与克隆仓库的启停'),
+        h('span', { className: 'cx-card__description' }, '历史输入、插话撤回、对话分叉、克隆仓库与提示词扩写的启停'),
       ),
       h('span', { className: 'cx-card__chevron', 'aria-hidden': 'true' },
         h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', fill: 'none' },
@@ -2820,12 +4144,14 @@ function ContextPanel() {
       h(ForkAutoResendSwitchRow),
       h(CopySidSwitchRow),
       h(CloneSwitchRow),
+      h(ExpandSwitchRow),
+      h(ExpandConfigRow),
     ),
   )
 }
 
     return {
-      // 主 inject 只声明历史/撤回/设置卡/克隆共用的服务面;remote.session 只是
+      // 主 inject 只声明历史/撤回/设置卡/克隆/扩写共用的服务面;remote.session 只是
       // fork 的锚点通道,点分声明放进 apply 内独立的 ctx.inject 子面——旧宿主
       // 缺该 namespace 时只有 fork 不注册,历史浮层/设置卡/复制/克隆照常工作
       inject: ['slots', 'sessions', 'workspaces', 'uiWorkspace'],
@@ -2833,6 +4159,8 @@ function ContextPanel() {
         const uiWorkspace = ctx.get('uiWorkspace')
         const sessions = ctx.get('sessions')
         const workspaces = ctx.get('workspaces')
+        const expandController = createExpandController({ sessions, modelUrl: EXPAND_MODEL_URL })
+        ctx.effect(() => () => expandController.dispose(), 'context-manager expand controller')
         // 分叉动作通道:分叉本体只依赖 sessions.fork;open 仅是分叉成功后打开
         // 子会话的收尾动作(失败单独吞掉,警告日志),缺失时条件执行——各代宿主
         // client 面均无 sessions.open(FIND-020-2:双函数在场探测致 fork dock
@@ -3052,6 +4380,36 @@ function ContextPanel() {
             ))
         } catch (error) {
           console.warn('[context-manager] 复制 sessionId 入口未注册(宿主无 conversation.session.header.actions 插槽)', error)
+        }
+
+        // 提示词扩写:入口挂输入框工具栏,悬浮窗挂帧级 overlay,状态由控制器持有
+        try {
+          ctx.slots.inject('conversation.input.left', () =>
+            ctx.slots.register(
+              {
+                name: 'conversation.input.left',
+                id: 'context-manager-expand',
+                order: 40,
+                inject: () => ({ controller: expandController }),
+              },
+              ExpandButton,
+            ))
+        } catch (error) {
+          console.warn('[context-manager] 提示词扩写入口未注册(宿主无 conversation.input.left 插槽)', error)
+        }
+        try {
+          ctx.slots.inject('shell.overlay', () =>
+            ctx.slots.register(
+              {
+                name: 'shell.overlay',
+                id: 'context-manager-expand',
+                order: 50,
+                inject: () => ({ controller: expandController }),
+              },
+              ExpandOverlay,
+            ))
+        } catch (error) {
+          console.warn('[context-manager] 提示词扩写悬浮窗未注册(宿主无 shell.overlay 插槽)', error)
         }
 
         // 克隆仓库入口:全局 DOM 注入官方「添加工作区」浏览目录弹窗(非插槽,该洞

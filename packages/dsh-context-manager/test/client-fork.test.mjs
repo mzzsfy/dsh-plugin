@@ -196,7 +196,9 @@ test('Given follow 失败, When loadTurnEnds, Then 异常向上传播(组件侧�
 // P2-35:四个注入面共用一个全文档观察器,流式热路径按帧批处理;已注入节点用
 // isConnected 短路,避免每次变异重跑全量选择器查询
 test('P2-35:全文档注入共用一个 MutationObserver,rAF 批处理且 isConnected 短路', () => {
-  assert.equal((CLIENT_SRC.match(/new MutationObserver/g) || []).length, 1, '全文档只允许一个共享观察器')
+  assert.equal((CLIENT_SRC.match(/new MutationObserver/g) || []).length, 2, '只允许共享注入观察器与扩写局部观察器')
+  assert.equal((CLIENT_SRC.match(/new MutationObserver\(scheduleMutationScans\)/g) || []).length, 1, '全文档注入只允许一个共享观察器')
+  assert.equal((CLIENT_SRC.match(/new MutationObserver\(scheduleMeasure\)/g) || []).length, 1, '扩写定位只允许一个局部观察器')
   assert.ok(CLIENT_SRC.includes('mutationScans'), '共享观察器应有扫描订阅集合')
   assert.ok(CLIENT_SRC.includes("requestAnimationFrame(runMutationScans)"), '变异回调应按动画帧合并')
   assert.ok(CLIENT_SRC.includes("injectedButton.isConnected !== false"), '历史按钮应经已注入引用短路')

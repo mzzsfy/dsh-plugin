@@ -1,6 +1,6 @@
 {
   "name": "@mzzsfy/dsh-context-manager",
-  "description": "对话增强:历史输入浮层(范围导航/搜索/常用提示词收藏)、插话撤回、对话 fork(进行中轮分叉/自动重发)、标题栏复制 sessionId",
+  "description": "对话增强:历史输入浮层(范围导航/搜索/常用提示词收藏)、插话撤回、对话 fork(进行中轮分叉/自动重发)、标题栏复制 sessionId、提示词扩写",
   "version": "0.7.3",
   "type": "module",
   "main": "src/index.js",
@@ -49,6 +49,7 @@
     "@mzzsfy/dsh-common-tools": "^0.5.0"
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.1 <0.3.0 || >=0.2.3-0 <0.3.0",
     "@deepseek-ai/dsh-settings": ">=0.1.2-alpha.2",
     "@deepseek-ai/schemastery": ">=3.18.0",
     "react": "^18.2.0"

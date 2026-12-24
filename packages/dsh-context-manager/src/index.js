@@ -1,6 +1,5 @@
 // dsh-context-manager Host 半区:历史输入工作区缓存对齐 + 启停/数据路由
-// (inputs / prompts/toggle 与 history/history-button/steer-recall/fork/fork-auto-resend/copy-sid
-// 六条启停)。
+// (inputs / prompts/toggle 与各功能启停、扩写配置及模型信息)。
 // 浮层请求直接读缓存文件立即返回;对齐在后台解压范围内会话产物与缓存合并写回,
 // 运行中会话也参与(实时追加其新输入)。fork 分叉动作走 client 服务面,
 // host 侧只有其启停路由。
@@ -48,6 +47,17 @@ import {
 import { ensureCacheDir, listWorkspaceCachesCached, readPrompts, readWorkspaceCache, updatePrompts, updateWorkspaceCache } from './history-cache.mjs'
 import { createRequire } from 'node:module'
 import { withRouteGate } from './route-gate.mjs'
+import {
+  DEFAULT_EXPAND_PROMPT,
+  buildExpandInput,
+  buildExpandSystemPrompt,
+  describeExpandModel,
+  formatExpandContext,
+  consumeExpandStream,
+  normalizeExpandStyle,
+  resolveExpandModel,
+  selectExpandContext,
+} from './prompt-expand.mjs'
 
 export const name = 'dsh-context-manager'
 
@@ -108,6 +118,14 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('会话标题栏的复制 sessionId 按钮,平时隐藏,鼠标悬停标题栏时显示,点击复制当前会话 id;关闭后按钮整体不渲染;变更刷新页面生效'),
   cloneEnabled: schemastery.boolean().default(true)
     .description('官方「添加工作区」浏览目录弹窗内的「克隆仓库」按钮,输入远程仓库地址克隆到所选目录并自动打开为新工作区;关闭后按钮不再注入,刷新页面生效'),
+  expandEnabled: schemastery.boolean().default(false)
+    .description('输入框工具栏的提示词扩写按钮,点击打开扩写悬浮窗;变更刷新页面生效'),
+  expandPrompt: schemastery.string().default(DEFAULT_EXPAND_PROMPT)
+    .description('扩写提示词:作为系统提示词发给模型,控制扩写风格与输出约束'),
+  expandProvider: schemastery.string().default('')
+    .description('扩写模型 provider,留空使用目标会话当前模型'),
+  expandModel: schemastery.string().default('')
+    .description('扩写模型 id,留空使用目标会话当前模型'),
 })
 
 // 0.1.7 宿主以静态 Config 导出生成设置节表单(maintain 同构);legacy 宿主经
@@ -130,17 +148,32 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
-// 错误响应出口:业务错误(Error 无错误码)原样透传消息;系统级错误(带 fs 错误码,
-// message 内嵌绝对路径)收敛为固定文案,原始错误仅进服务端日志;带 statusCode 的
-// 请求体错误按状态码回(413 超限),其余一律 400
-function respondError(ctx, res, error) {
+function errorPayload(ctx, error) {
   const isSystem = Boolean(error && typeof error.code === 'string' && error.code !== '')
   if (isSystem && ctx.logger) ctx.logger.warn('context-manager 系统级错误: ' + String(error && error.stack || error))
   const message = isSystem
     ? MESSAGES.systemError
     : (error && error.message ? error.message : String(error))
   const status = Number.isInteger(error?.statusCode) ? error.statusCode : 400
-  sendJson(res, status, { error: message })
+  return { status, message }
+}
+
+// 错误响应出口:业务错误(Error 无错误码)原样透传消息;系统级错误(带 fs 错误码,
+// message 内嵌绝对路径)收敛为固定文案,原始错误仅进服务端日志;带 statusCode 的
+// 请求体错误按状态码回(413 超限),其余一律 400
+function respondError(ctx, res, error) {
+  const payload = errorPayload(ctx, error)
+  sendJson(res, payload.status, { error: payload.message })
+}
+
+// 流式事件逐行 JSON:写完一行即推进;连接已关闭或已结束则静默丢弃
+function sendExpandEvent(res, event, abort) {
+  if (abort.signal.aborted || res.writableEnded || res.destroyed) return
+  try {
+    res.write(JSON.stringify(event) + '\n')
+  } catch {
+    abort.abort()
+  }
 }
 
 function readSettings(ctx, config) {
@@ -156,6 +189,12 @@ function readSettings(ctx, config) {
     forkAutoResendEnabled: Boolean(value && value.forkAutoResendEnabled === true),
     copySidEnabled: !value || value.copySidEnabled !== false,
     cloneEnabled: !value || value.cloneEnabled !== false,
+    expandEnabled: Boolean(value && value.expandEnabled === true),
+    expandPrompt: value && typeof value.expandPrompt === 'string' && value.expandPrompt.trim() !== ''
+      ? value.expandPrompt
+      : DEFAULT_EXPAND_PROMPT,
+    expandProvider: value && typeof value.expandProvider === 'string' ? value.expandProvider : '',
+    expandModel: value && typeof value.expandModel === 'string' ? value.expandModel : '',
   }
 }
 
@@ -176,6 +215,8 @@ async function persistToggle(ctx, patch) {
 }
 
 const BODY_MAX_BYTES = 64 * 1024
+const EXPAND_PROMPT_MAX_CHARS = 16 * 1000
+const EXPAND_MODEL_FIELD_MAX_CHARS = 200
 // 请求体读取时限:半开连接不得永久占住 handler(克隆单飞行由此泄漏)
 export const BODY_READ_TIMEOUT_MS = 30 * 1000
 
@@ -1090,6 +1131,130 @@ export function apply(ctx, config) {
           sendJson(res, 200, { enabled: readSettings(ctx, config).copySidEnabled })
         } catch (error) {
           respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 扩写配置:开关、扩写提示词与可选模型路由,读走 settings,写经 settings.update
+      path: '/api/context/expand-config',
+      handler: async (req, res) => {
+        const current = () => {
+          const settings = readSettings(ctx, config)
+          return {
+            enabled: settings.expandEnabled,
+            prompt: settings.expandPrompt,
+            provider: settings.expandProvider,
+            model: settings.expandModel,
+          }
+        }
+        try {
+          if (req.method === 'GET') {
+            sendJson(res, 200, current())
+            return
+          }
+          if (!rejectMethod(req, res, 'POST')) return
+          const body = (await readJsonBody(req)) || {}
+          const patch = {}
+          if (typeof body.enabled === 'boolean') patch.expandEnabled = body.enabled
+          if (typeof body.prompt === 'string') patch.expandPrompt = body.prompt.slice(0, EXPAND_PROMPT_MAX_CHARS)
+          if (typeof body.provider === 'string') patch.expandProvider = body.provider.trim().slice(0, EXPAND_MODEL_FIELD_MAX_CHARS)
+          if (typeof body.model === 'string') patch.expandModel = body.model.trim().slice(0, EXPAND_MODEL_FIELD_MAX_CHARS)
+          if (Object.keys(patch).length === 0) throw new Error('没有可保存的配置')
+          await persistToggle(ctx, patch)
+          sendJson(res, 200, current())
+        } catch (error) {
+          respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 模型信息:当前会话模型与扩写实际模型分开返回,缺少更权威来源时才读历史
+      path: '/api/context/expand-model',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'GET')) return
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const sessionId = (url.searchParams.get('sessionId') || '').trim()
+          if (sessionId === '') throw new Error('sessionId 不能为空')
+          const header = await findHeader(ctx, sessionId, headerCache)
+          if (header === undefined) throw new Error(MESSAGES.unknownSession)
+          if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
+          const settings = readSettings(ctx, config)
+          const agents = ctx.get('agents')
+          let info = describeExpandModel({ settings, agents, sessionId, events: [] })
+          if (info.session === null && info.source === 'none') {
+            const events = await readSessionEvents(sessionId)
+            info = describeExpandModel({ settings, agents, sessionId, events })
+          }
+          sendJson(res, 200, info)
+        } catch (error) {
+          respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 扩写:读目标会话最近事件抽上下文,调宿主 LLM,以逐行 JSON 增量返回文本
+      path: '/api/context/expand',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        const abort = new AbortController()
+        let headersSent = false
+        const onClose = () => {
+          if (!res.writableEnded) abort.abort()
+        }
+        res.once('close', onClose)
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+          const original = typeof body.original === 'string' ? body.original.trim() : ''
+          const style = normalizeExpandStyle(body.style)
+          if (sessionId === '') throw new Error('sessionId 不能为空')
+          if (original === '') throw new Error('请输入原文')
+          const header = await findHeader(ctx, sessionId, headerCache)
+          if (header === undefined) throw new Error(MESSAGES.unknownSession)
+          if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
+          const events = await readSessionEvents(sessionId)
+          const settings = readSettings(ctx, config)
+          const agents = ctx.get('agents')
+          const items = selectExpandContext(events)
+          const input = buildExpandInput(formatExpandContext(items), original)
+          const route = resolveExpandModel({ settings, agents, sessionId, events })
+          if (route === undefined) throw new Error('无法确定扩写模型,请在设置中配置模型')
+          const llm = ctx.get('llm')
+          if (!llm || typeof llm.prepareCall !== 'function') throw new Error('模型服务不可用')
+          const prepared = await llm.prepareCall({ provider: route.provider, model: route.model }, abort.signal)
+          if (abort.signal.aborted) return
+          res.writeHead(200, {
+            'content-type': 'application/x-ndjson; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            'x-accel-buffering': 'no',
+          })
+          headersSent = true
+          res.flushHeaders?.()
+          try {
+            const text = await consumeExpandStream(prepared.stream({
+              ...prepared.config,
+              system: buildExpandSystemPrompt(settings.expandPrompt, style),
+              messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+              signal: abort.signal,
+              purpose: 'prompt-expand',
+            }), (delta) => {
+              sendExpandEvent(res, { type: 'delta', text: delta }, abort)
+            })
+            if (abort.signal.aborted) return
+            sendExpandEvent(res, { type: 'done', text }, abort)
+          } catch (error) {
+            if (abort.signal.aborted) return
+            sendExpandEvent(res, { type: 'error', error: errorPayload(ctx, error).message }, abort)
+          }
+        } catch (error) {
+          if (!abort.signal.aborted) {
+            if (!headersSent) respondError(ctx, res, error)
+            else sendExpandEvent(res, { type: 'error', error: errorPayload(ctx, error).message }, abort)
+          }
+        } finally {
+          if (headersSent && !res.writableEnded) res.end()
+          res.off('close', onClose)
         }
       },
     },

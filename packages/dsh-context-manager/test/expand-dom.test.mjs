@@ -1,0 +1,605 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { runInThisContext } from 'node:vm'
+import React, { act } from 'react'
+import { JSDOM } from 'jsdom'
+
+const CLIENT_SRC = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
+
+// 保留真实 DOM 供 React 客户端渲染;客户端模块在导入时判定 canUseDOM
+function loadOverlayWithDom({ toast, resizeObserver } = {}) {
+  const dom = new JSDOM(
+    '<!doctype html><html><body><button id="host-btn">宿主按钮</button>'
+      + '<textarea data-composer-input></textarea><div id="root"></div></body></html>',
+    { url: 'http://localhost' },
+  )
+  const win = dom.window
+  const keys = [
+    'window', 'document', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame',
+    'HTMLElement', 'Node', 'Event', 'KeyboardEvent', 'getComputedStyle', 'ResizeObserver',
+  ]
+  const saved = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  globalThis.window = win
+  globalThis.document = win.document
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  }
+  globalThis.requestAnimationFrame = win.requestAnimationFrame ? win.requestAnimationFrame.bind(win) : undefined
+  globalThis.cancelAnimationFrame = win.cancelAnimationFrame ? win.cancelAnimationFrame.bind(win) : undefined
+  globalThis.HTMLElement = win.HTMLElement
+  globalThis.Node = win.Node
+  globalThis.Event = win.Event
+  globalThis.KeyboardEvent = win.KeyboardEvent
+  globalThis.getComputedStyle = win.getComputedStyle.bind(win)
+  globalThis.ResizeObserver = resizeObserver || win.ResizeObserver
+  win.__navicIcons = { register() {} }
+  let captured = null
+  win.__ModuleLoader__ = { load(definition) { captured = definition } }
+  const slots = []
+  const context = {
+    get: () => undefined,
+    slots: {
+      inject: (_name, register) => { register() },
+      register: (definition, component) => { slots.push({ definition, component }); return () => {} },
+    },
+    inject: () => {},
+    on: () => () => {},
+    effect: () => {},
+  }
+  runInThisContext(CLIENT_SRC, { filename: 'client.js' })
+  assert.ok(captured, 'client.js 必须注册插件')
+  const plugin = captured.factory((specifier) => {
+    if (specifier === 'react') return React
+    if (specifier === '@mzzsfy/dsh-common-tools/client') return { toast: { show: toast || (() => {}) } }
+    throw new Error('模块表缺依赖:' + specifier)
+  })
+  plugin.apply(context)
+  const overlays = slots.filter(({ definition }) => definition.name === 'shell.overlay'
+    && definition.id === 'context-manager-expand')
+  const buttons = slots.filter(({ definition }) => definition.name === 'conversation.input.left'
+    && definition.id === 'context-manager-expand')
+  assert.equal(overlays.length, 1, '扩写悬浮窗只允许注册一个入口')
+  assert.equal(buttons.length, 1, '扩写工具栏按钮只允许注册一个入口')
+  const restore = () => {
+    dom.window.close()
+    for (const key of keys) {
+      const descriptor = saved.get(key)
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  }
+  return { overlay: overlays[0].component, button: buttons[0].component, dom, restore }
+}
+
+function makeStore(initial) {
+  let state = initial
+  const listeners = new Set()
+  let closeCalls = 0
+  let applyCalls = 0
+  const focusCalls = []
+  const styleCalls = []
+  const cancelCalls = []
+  return {
+    getCloseCalls: () => closeCalls,
+    getApplyCalls: () => applyCalls,
+    getFocusCalls: () => focusCalls,
+    getStyleCalls: () => styleCalls,
+    getCancelCalls: () => cancelCalls,
+    set(patch) {
+      state = { ...state, ...patch }
+      for (const listener of [...listeners]) listener()
+    },
+    controller: {
+      getSnapshot: () => state,
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      ensureConfig() {}, open() {}, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
+      setOriginal() {}, editResult() {}, expand() {}, setStyle(style) { styleCalls.push(style) },
+      cancel() { cancelCalls.push(true) }, apply() { applyCalls += 1; return false }, dispose() {},
+    },
+  }
+}
+
+function expandSnapshot(overrides = {}) {
+  return {
+    enabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
+    original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
+    composerChanged: false, composerPhase: 'plain',
+    focusTarget: 'result', focusSeq: 1, focusReason: 'start',
+    ...overrides,
+  }
+}
+
+test('扩写悬浮窗与按钮:完成后不抢编辑焦点,Esc 与 Alt+: 在真实 DOM 中按预期工作', async () => {
+  const { overlay, button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot())
+  // react-dom 必须在 jsdom 建立后再导入,否则模块级 canUseDOM 为假
+  const { createRoot } = await import('react-dom/client')
+  const { createPortal } = await import('react-dom')
+  const Portal = ({ children }) => createPortal(children, document.body)
+  const root = createRoot(document.getElementById('root'))
+  let buttonRoot = null
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, {
+        controller: store.controller,
+        useDocumentPortal: () => Portal,
+      }))
+    })
+    const original = document.getElementById('cx-expand-original')
+    const result = document.getElementById('cx-expand-result')
+    assert.ok(original && result, '原文与结果编辑区必须存在')
+    assert.equal(document.activeElement, result)
+
+    original.focus()
+    assert.equal(document.activeElement, original)
+    await act(async () => {
+      store.set({ phase: 'result', result: '完整结果', focusSeq: 2, focusReason: 'result' })
+    })
+    assert.equal(document.activeElement, original, '流式完成不得从原文编辑区抢走焦点')
+
+    const hostButton = document.getElementById('host-btn')
+    hostButton.focus()
+    const outsideEscape = new dom.window.KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    })
+    hostButton.dispatchEvent(outsideEscape)
+    assert.equal(store.getCloseCalls(), 0)
+    assert.equal(outsideEscape.defaultPrevented, false)
+
+    original.focus()
+    const insideEscape = new dom.window.KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    })
+    original.dispatchEvent(insideEscape)
+    assert.equal(store.getCloseCalls(), 1)
+    assert.equal(insideEscape.defaultPrevented, true)
+    assert.equal(document.activeElement, document.querySelector('[data-composer-input]'))
+
+    const buttonStore = makeStore(expandSnapshot())
+    const inputState = { draft: '草稿', phase: 'plain' }
+    const subscribe = () => () => {}
+    function useInput(selector) {
+      return React.useSyncExternalStore(
+        subscribe,
+        () => selector(inputState),
+        () => selector(inputState),
+      )
+    }
+    const buttonHost = document.createElement('div')
+    document.body.appendChild(buttonHost)
+    buttonRoot = createRoot(buttonHost)
+    await act(async () => {
+      buttonRoot.render(React.createElement(button, {
+        sessionId: 's1',
+        controller: buttonStore.controller,
+        useSession: () => false,
+        useSessions: () => false,
+        useInput,
+        inputActions: { setDraft() {} },
+      }))
+    })
+    const fakeOverlay = document.createElement('div')
+    fakeOverlay.className = 'cx-expand'
+    const fakeOriginal = document.createElement('textarea')
+    fakeOriginal.id = 'cx-expand-original'
+    fakeOverlay.appendChild(fakeOriginal)
+    document.body.appendChild(fakeOverlay)
+    fakeOriginal.focus()
+    const openAgain = new dom.window.KeyboardEvent('keydown', {
+      key: ';', code: 'Semicolon', altKey: true, bubbles: true, cancelable: true,
+    })
+    fakeOriginal.dispatchEvent(openAgain)
+    assert.deepEqual(buttonStore.getFocusCalls(), ['original'])
+    assert.equal(openAgain.defaultPrevented, true)
+  } finally {
+    await act(async () => { root.unmount() })
+    if (buttonRoot) await act(async () => { buttonRoot.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦点下 Esc 正常', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'result', result: '完整结果', showResult: true,
+    style: 'standard', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const writes = []
+    Object.defineProperty(dom.window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text) => { writes.push(text) } },
+    })
+    const buttons = () => Array.from(document.querySelectorAll('.cx-expand button'))
+    const byText = (text) => buttons().find((button) => button.textContent === text)
+    await act(async () => {
+      byText('复制结果').click()
+      await Promise.resolve()
+    })
+    assert.deepEqual(writes, ['完整结果'])
+    assert.equal(store.getApplyCalls(), 0, '复制结果不得写回输入框')
+
+    await act(async () => { byText('精简').click() })
+    assert.deepEqual(store.getStyleCalls(), ['concise'])
+
+    await act(async () => {
+      store.set({ phase: 'expanding', result: '半截', showResult: true })
+    })
+    const stop = byText('停止')
+    assert.ok(stop, '生成中必须有停止入口')
+    await act(async () => { stop.click() })
+    assert.equal(store.getCancelCalls().length, 1)
+    assert.equal(store.getApplyCalls(), 0, '停止生成不得自动写回')
+
+    await act(async () => {
+      store.set({ phase: 'failed', stopped: true, result: '完整结果', error: '', showResult: true })
+    })
+    const detail = byText('详细')
+    detail.focus()
+    assert.equal(document.activeElement, detail)
+    const escape = new dom.window.KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true,
+    })
+    await act(async () => { detail.dispatchEvent(escape) })
+    assert.equal(escape.defaultPrevented, true)
+    assert.equal(store.getCloseCalls(), 1)
+    assert.equal(document.activeElement, document.querySelector('[data-composer-input]'))
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:剪贴板不可用时回退 execCommand,失败只提示不写回', async () => {
+  const toasts = []
+  const { overlay, dom, restore } = loadOverlayWithDom({ toast: (text) => toasts.push(text) })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'result', result: '完整结果', showResult: true,
+    style: 'standard', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const original = document.getElementById('cx-expand-original')
+    const commands = []
+    let copied = true
+    Object.defineProperty(dom.window.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => { throw new Error('clipboard denied') } },
+    })
+    document.execCommand = (command) => {
+      commands.push(command)
+      return copied
+    }
+    const copyButton = () => Array.from(document.querySelectorAll('.cx-expand button'))
+      .find((button) => button.textContent === '复制结果')
+    const clickCopy = async () => {
+      await act(async () => {
+        original.focus()
+        copyButton().dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+    }
+    await clickCopy()
+    assert.deepEqual(commands, ['copy'])
+    assert.equal(document.activeElement, original, '回退复制后不得把焦点留在临时文本域')
+    assert.equal(document.querySelectorAll('textarea[readonly]').length, 0, '临时回退文本域必须清理')
+    assert.ok(toasts.includes('已复制扩写结果'))
+    assert.equal(store.getApplyCalls(), 0)
+
+    copied = false
+    await clickCopy()
+    assert.deepEqual(commands, ['copy', 'copy'])
+    assert.ok(toasts.some((text) => text.includes('复制失败')))
+    assert.equal(store.getApplyCalls(), 0, '复制失败也不得写回输入框')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:模型刷新期间不保留旧值,切换后显示新模型', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const loading = { status: 'loading', session: null, effective: null, source: 'none' }
+  const unavailable = { status: 'unavailable', session: null, effective: null, source: 'none' }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', result: '', showResult: false,
+    style: 'standard', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: loading,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const text = () => document.querySelector('.cx-expand').textContent
+    assert.ok(text().includes('加载中…'))
+
+    const first = { provider: 'provider-one', model: 'model-one' }
+    await act(async () => {
+      store.set({ model: { status: 'ready', session: first, effective: first, source: 'session' } })
+    })
+    assert.ok(text().includes('provider-one / model-one'))
+
+    await act(async () => { store.set({ model: loading }) })
+    assert.ok(text().includes('加载中…'))
+    assert.ok(!text().includes('provider-one / model-one'), '刷新期间不得保留旧模型')
+
+    await act(async () => { store.set({ model: unavailable }) })
+    assert.ok(text().includes('暂不可用'))
+    assert.ok(!text().includes('provider-one / model-one'))
+
+    const second = { provider: 'provider-two', model: 'model-two' }
+    await act(async () => {
+      store.set({ model: { status: 'ready', session: second, effective: second, source: 'session' } })
+    })
+    assert.ok(text().includes('provider-two / model-two'))
+    assert.ok(!text().includes('provider-one / model-one'))
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗定位:优先贴输入区上方,跟随缩放/滚动与结构变化,上下无空间才回退右上角', async () => {
+  const observers = []
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback
+      this.targets = new Set()
+      observers.push(this)
+    }
+    observe(target) { this.targets.add(target) }
+    unobserve(target) { this.targets.delete(target) }
+    disconnect() { this.targets.clear() }
+  }
+  const { overlay, dom, restore } = loadOverlayWithDom({ resizeObserver: FakeResizeObserver })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const win = dom.window
+  const document = win.document
+  const structureObservers = []
+  class CapturingMutationObserver {
+    constructor(callback) {
+      this.inner = new win.MutationObserver(callback)
+      this.targets = new Set()
+      this.options = []
+      structureObservers.push(this)
+    }
+    observe(target, options) {
+      this.targets.add(target)
+      this.options.push(options)
+      this.inner.observe(target, options)
+    }
+    disconnect() {
+      this.targets.clear()
+      this.inner.disconnect()
+    }
+  }
+  globalThis.MutationObserver = CapturingMutationObserver
+  const store = makeStore(expandSnapshot({ phase: 'result', result: '完整结果', showResult: true }))
+  const seat = document.createElement('div')
+  seat.setAttribute('data-composer-seat', '')
+  const dockSlot = document.createElement('div')
+  dockSlot.setAttribute('data-slot', 'conversation.input.dock')
+  dockSlot.style.display = 'contents'
+  const dockEntry = document.createElement('div')
+  dockEntry.setAttribute('data-slot-item', '')
+  dockEntry.style.display = 'contents'
+  const dockButton = document.createElement('button')
+  dockButton.textContent = '输入工具栏'
+  dockEntry.appendChild(dockButton)
+  dockSlot.appendChild(dockEntry)
+  seat.appendChild(dockSlot)
+  const card = document.createElement('div')
+  card.setAttribute('data-composer-card', 'true')
+  const trigger = document.createElement('button')
+  trigger.setAttribute('data-cx-expand-session', 's1')
+  card.appendChild(trigger)
+  seat.appendChild(card)
+  document.body.appendChild(seat)
+  const setViewport = (width, height) => {
+    Object.defineProperty(win, 'innerWidth', { value: width, configurable: true })
+    Object.defineProperty(win, 'innerHeight', { value: height, configurable: true })
+    Object.defineProperty(document.documentElement, 'clientWidth', { value: 0, configurable: true })
+    Object.defineProperty(document.documentElement, 'clientHeight', { value: 0, configurable: true })
+  }
+  let geometry = {
+    seatTop: 200, dockTop: 620, cardTop: 640, cardLeft: 300, cardWidth: 600, width: 1200, height: 800,
+  }
+  setViewport(geometry.width, geometry.height)
+  const rect = (left, top, width, height) => ({
+    left, top, width, height, right: left + width, bottom: top + height, x: left, y: top,
+  })
+  // seat 顶部可因 hero/空态标题远高于输入区,定位必须跟随输入工具栏与卡片
+  seat.getBoundingClientRect = () => rect(
+    geometry.cardLeft - 10, geometry.seatTop, geometry.cardWidth + 20, geometry.height - geometry.seatTop,
+  )
+  card.getBoundingClientRect = () => rect(geometry.cardLeft, geometry.cardTop, geometry.cardWidth, 140)
+  dockButton.getBoundingClientRect = () => rect(geometry.cardLeft, geometry.dockTop, 120, 30)
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const panel = document.querySelector('.cx-expand')
+    assert.ok(panel, '悬浮窗必须渲染')
+    assert.equal(panel.style.left, '300px')
+    assert.equal(panel.style.bottom, '192px')
+    assert.equal(panel.style.top, 'auto')
+    assert.equal(panel.style.width, '520px')
+    assert.equal(panel.style.maxHeight, '596px')
+    const structureObserver = structureObservers.find((item) => item.targets.has(seat))
+    assert.ok(structureObserver, '必须观察当前会话输入区结构变化')
+    assert.deepEqual(structureObserver.options[0], { childList: true, subtree: true })
+
+    // dock 按需插入绝对定位弹层:不触发尺寸观察和滚动,也必须移动悬浮窗
+    const popup = document.createElement('div')
+    popup.setAttribute('data-slot-item', '')
+    popup.getBoundingClientRect = () => rect(geometry.cardLeft, geometry.dockTop - 40, 320, 200)
+    await act(async () => {
+      dockEntry.appendChild(popup)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    assert.equal(panel.style.bottom, '232px')
+    await act(async () => {
+      popup.remove()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    assert.equal(panel.style.bottom, '192px')
+
+    geometry = {
+      seatTop: 150, dockTop: 640, cardTop: 660, cardLeft: 16, cardWidth: 358, width: 390, height: 844,
+    }
+    setViewport(geometry.width, geometry.height)
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    assert.equal(panel.style.left, '16px')
+    assert.equal(panel.style.width, '358px')
+    assert.equal(panel.style.bottom, '216px')
+    assert.equal(panel.style.maxHeight, '616px')
+
+    geometry.seatTop = 100
+    geometry.dockTop = 600
+    geometry.cardTop = 620
+    await act(async () => { win.dispatchEvent(new win.Event('scroll')) })
+    assert.equal(panel.style.bottom, '256px')
+    assert.equal(panel.style.maxHeight, '576px')
+
+    const observer = observers.find((item) => item.targets.has(seat))
+    assert.ok(observer, '必须观察 composer seat 尺寸变化')
+    assert.ok(observer.targets.has(card), '必须观察输入卡片尺寸变化')
+    assert.ok(observer.targets.has(dockButton), '必须观察输入工具栏渲染内容尺寸变化')
+    geometry.seatTop = 80
+    geometry.dockTop = 580
+    geometry.cardTop = 600
+    await act(async () => { observer.callback([]) })
+    assert.equal(panel.style.bottom, '276px')
+    assert.equal(panel.style.maxHeight, '556px')
+    const bottomEdge = geometry.height - Number.parseFloat(panel.style.bottom)
+    assert.equal(bottomEdge, geometry.dockTop - 12, '悬浮窗底边必须停在输入工具栏上方')
+    assert.ok(Number.parseFloat(panel.style.maxHeight) <= geometry.dockTop - 24)
+
+    // 上方仍有正高度时必须继续贴上方,不能被提前赶去兜底覆盖输入
+    geometry = { seatTop: 120, dockTop: 150, cardTop: 160, cardLeft: 16, cardWidth: 358, width: 390, height: 400 }
+    setViewport(390, 400)
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    assert.equal(panel.style.top, 'auto')
+    assert.equal(panel.style.bottom, '262px')
+    assert.equal(panel.style.maxHeight, '126px')
+    assert.ok(400 - Number.parseFloat(panel.style.bottom) < geometry.cardTop, '上方贴附不得覆盖输入卡片')
+
+    // 上方没有可用高度时优先贴到输入卡片下方,不让浮窗覆盖输入
+    geometry = { seatTop: -10, dockTop: 16, cardTop: 40, cardLeft: 16, cardWidth: 358, width: 390, height: 400 }
+    setViewport(390, 400)
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    assert.equal(panel.style.top, '192px')
+    assert.equal(panel.style.bottom, 'auto')
+    assert.equal(panel.style.maxHeight, '196px')
+
+    // 上方仍有可用高度时视口即使极矮也继续贴上方,不为兜底让出位置
+    geometry = { seatTop: 20, dockTop: 60, cardTop: 80, cardLeft: 16, cardWidth: 358, width: 390, height: 120 }
+    setViewport(390, 120)
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    assert.equal(panel.style.top, 'auto')
+    assert.equal(panel.style.bottom, '72px')
+    assert.equal(panel.style.maxHeight, '36px')
+    assert.ok(120 - Number.parseFloat(panel.style.bottom) < geometry.cardTop)
+
+    // 卡片上下都无可用空间时只能回退视口;该遮挡例外由 README 明确声明
+    geometry = { seatTop: -10, dockTop: 0, cardTop: 0, cardLeft: 16, cardWidth: 358, width: 390, height: 120 }
+    setViewport(390, 120)
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    assert.equal(panel.style.top, '12px')
+    assert.equal(panel.style.bottom, 'auto')
+    assert.equal(panel.style.maxHeight, '96px')
+
+    geometry = { seatTop: 150, dockTop: 600, cardTop: 620, cardLeft: 16, cardWidth: 358, width: 390, height: 844 }
+    setViewport(390, 844)
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    seat.remove()
+    await act(async () => { win.dispatchEvent(new win.Event('scroll')) })
+    assert.equal(panel.style.top, '12px')
+    assert.equal(panel.style.bottom, 'auto')
+    assert.equal(panel.style.left, '12px')
+    assert.equal(panel.style.width, '366px')
+    assert.equal(panel.style.maxHeight, '680px')
+
+    // 其他会话的输入卡片不能成为当前会话的锚点
+    const otherSeat = document.createElement('div')
+    otherSeat.setAttribute('data-composer-seat', '')
+    const otherRoot = document.createElement('div')
+    otherRoot.setAttribute('data-conversation-session', 's2')
+    const otherCard = document.createElement('div')
+    otherCard.setAttribute('data-composer-card', 'true')
+    const otherTrigger = document.createElement('button')
+    otherTrigger.setAttribute('data-cx-expand-session', 's2')
+    otherCard.appendChild(otherTrigger)
+    otherRoot.appendChild(otherCard)
+    otherSeat.appendChild(otherRoot)
+    otherCard.getBoundingClientRect = () => rect(40, 80, 400, 120)
+    document.body.appendChild(otherSeat)
+    await act(async () => { win.dispatchEvent(new win.Event('scroll')) })
+    assert.equal(panel.style.top, '12px')
+    assert.equal(panel.style.left, '12px')
+
+    // 当前会话输入区重新出现时,结构观察必须让它恢复贴附
+    const bodyObserver = structureObservers.find((item) => item.targets.has(document.body))
+    assert.ok(bodyObserver, '无当前会话锚点时应观察会话外容器')
+    const restoredSeat = document.createElement('div')
+    restoredSeat.setAttribute('data-composer-seat', '')
+    const restoredRoot = document.createElement('div')
+    restoredRoot.setAttribute('data-conversation-session', 's1')
+    const restoredCard = document.createElement('div')
+    restoredCard.setAttribute('data-composer-card', 'true')
+    const restoredTrigger = document.createElement('button')
+    restoredTrigger.setAttribute('data-cx-expand-session', 's1')
+    restoredCard.appendChild(restoredTrigger)
+    restoredRoot.appendChild(restoredCard)
+    restoredSeat.appendChild(restoredRoot)
+    restoredCard.getBoundingClientRect = () => rect(40, 300, 300, 120)
+    await act(async () => {
+      document.body.appendChild(restoredSeat)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    assert.equal(panel.style.top, 'auto')
+    assert.equal(panel.style.bottom, '556px')
+    assert.equal(panel.style.left, '40px')
+    assert.ok(bodyObserver.targets.has(restoredSeat), '锚点重新出现后应改为观察新的输入区')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})

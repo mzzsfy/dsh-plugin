@@ -1,0 +1,907 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+import {
+  DEFAULT_EXPAND_PROMPT,
+  buildExpandInput,
+  buildExpandSystemPrompt,
+  consumeExpandStream,
+  describeExpandModel,
+  extractText,
+  formatExpandContext,
+  normalizeExpandStyle,
+  resolveExpandModel,
+  selectExpandContext,
+} from '../src/prompt-expand.mjs'
+
+function userEvent(text, seq, source = 'user', content) {
+  return {
+    type: 'user/message',
+    seq,
+    data: {
+      role: 'user',
+      source: { kind: source },
+      content: content ?? [{ type: 'text', text }],
+    },
+  }
+}
+
+function assistantEvent(text, seq, turn) {
+  return {
+    type: 'assistant/message',
+    seq,
+    data: {
+      turn,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    },
+  }
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('等待条件超时')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+test('上下文:仅从最新事件窗口取,条目按旧到新排列且不超过上限', () => {
+  const events = Array.from({ length: 320 }, (_, index) => userEvent('消息' + index, index))
+  const picked = selectExpandContext(events)
+  assert.equal(picked.length, 10)
+  assert.deepEqual(picked.map((item) => item.seq), [310, 311, 312, 313, 314, 315, 316, 317, 318, 319])
+  const older = selectExpandContext(events, { itemLimit: 50 })
+  assert.equal(older.length, 50)
+  assert.equal(older[0].seq, 270, '窗口外(更旧)的事件不得进入上下文')
+})
+
+test('上下文:只认用户来源,空白与系统注入跳过', () => {
+  const events = [
+    userEvent('用户输入', 1),
+    userEvent('重试占位', 2, 'retry'),
+    userEvent('插件注入', 3, 'plugin'),
+    userEvent('   ', 4),
+    userEvent('', 5, 'user', [{ type: 'image', attachment: {} }]),
+    userEvent('二段文本', 6, 'user', [{ type: 'text', text: '二段' }, { type: 'text', text: '文本' }]),
+  ]
+  const picked = selectExpandContext(events)
+  assert.deepEqual(picked.map((item) => item.text), ['用户输入', '二段文本'])
+  assert.deepEqual(picked.map((item) => item.role), ['user', 'user'])
+})
+
+test('上下文:每个回合只取最后一条助手消息,最后一条无文本不向前补', () => {
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    userEvent('问题一', 2),
+    assistantEvent('中间步骤', 3, 1),
+    assistantEvent('最终一', 4, 1),
+    { type: 'turn/end', seq: 5, data: { turn: 1 } },
+    { type: 'turn/start', seq: 6, data: { turn: 2 } },
+    userEvent('问题二', 7),
+    assistantEvent('被工具调用取代', 8, 2),
+    assistantEvent('', 9, 2),
+    { type: 'turn/end', seq: 10, data: { turn: 2 } },
+    { type: 'turn/start', seq: 11, data: { turn: 3 } },
+    userEvent('问题三', 12),
+    assistantEvent('进行中回复', 13, 3),
+  ]
+  const picked = selectExpandContext(events)
+  assert.deepEqual(picked.map((item) => item.role + ':' + item.text), [
+    'user:问题一',
+    'assistant:最终一',
+    'user:问题二',
+    'user:问题三',
+    'assistant:进行中回复',
+  ])
+})
+
+test('上下文:缺 turn 字段时按 turn/start 归组,工具事件不占用条目', () => {
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 7 } },
+    userEvent('问题', 2),
+    { type: 'tool/call', seq: 3, data: {} },
+    { type: 'assistant/message', seq: 4, data: { message: { content: [{ type: 'text', text: '不带 turn 的回复' }] } } },
+  ]
+  const picked = selectExpandContext(events, { itemLimit: 3 })
+  assert.deepEqual(picked.map((item) => item.text), ['问题', '不带 turn 的回复'])
+})
+
+test('上下文:兼容历史记录信封形态', () => {
+  const events = [
+    { type: 'event', event: userEvent('信封消息', 1) },
+    { type: 'event', event: assistantEvent('信封回复', 2, 1) },
+  ]
+  assert.deepEqual(selectExpandContext(events).map((item) => item.text), ['信封消息', '信封回复'])
+})
+
+test('格式化与请求体:无历史省略上下文块,角色前缀正确', () => {
+  const items = [{ role: 'user', text: '你好' }, { role: 'assistant', text: '在' }]
+  assert.equal(formatExpandContext(items), '用户：你好\n助手：在')
+  assert.equal(formatExpandContext([]), '')
+  const withContext = buildExpandInput('用户：你好', '帮我写一个脚本')
+  assert.equal(withContext, '<上下文>\n用户：你好\n</上下文>\n\n<原文>\n帮我写一个脚本\n</原文>')
+  const withoutContext = buildExpandInput('', '帮我写一个脚本')
+  assert.equal(withoutContext, '<原文>\n帮我写一个脚本\n</原文>')
+})
+
+test('文本抽取:多文本块拼接,非文本块忽略', () => {
+  assert.equal(extractText([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }]), 'ab')
+  assert.equal(extractText(undefined), '')
+})
+
+test('模型解析:设置覆盖优先,其次活会话,再退到请求头事件', () => {
+  const events = [
+    { type: 'request/header', seq: 1, data: { header: { config: { provider: 'old', model: 'old-model' } } } },
+    { type: 'request/header', seq: 2, data: { header: { config: { provider: 'latest', model: 'latest-model' } } } },
+  ]
+  const agents = new Map([['s1', { model: { current: () => ({ provider: 'live', model: 'live-model' }) } }]])
+  assert.deepEqual(resolveExpandModel({
+    settings: { expandProvider: 'custom', expandModel: 'custom-model' },
+    agents, sessionId: 's1', events,
+  }), { provider: 'custom', model: 'custom-model' })
+  assert.deepEqual(resolveExpandModel({
+    settings: { expandProvider: '', expandModel: '' },
+    agents, sessionId: 's1', events,
+  }), { provider: 'live', model: 'live-model' })
+  assert.deepEqual(resolveExpandModel({
+    settings: { expandProvider: '', expandModel: '' },
+    agents: new Map(), sessionId: 's1', events,
+  }), { provider: 'latest', model: 'latest-model' })
+  assert.equal(resolveExpandModel({ agents: new Map(), sessionId: 's1', events: [] }), undefined)
+})
+
+test('模型描述:当前会话模型与扩写实际模型分开,历史回退不冒充当前模型', () => {
+  const events = [
+    { type: 'request/header', seq: 1, data: { header: { config: { provider: 'old', model: 'old-model' } } } },
+    { type: 'request/header', seq: 2, data: { header: { config: { provider: 'latest', model: 'latest-model' } } } },
+  ]
+  const live = { provider: 'live', model: 'live-model' }
+  const agents = new Map([['s1', { model: { current: () => live } }]])
+  assert.deepEqual(describeExpandModel({
+    settings: { expandProvider: '', expandModel: '' },
+    agents, sessionId: 's1', events,
+  }), { session: live, effective: live, source: 'session' })
+  assert.deepEqual(describeExpandModel({
+    settings: { expandProvider: 'custom', expandModel: 'custom-model' },
+    agents, sessionId: 's1', events,
+  }), { session: live, effective: { provider: 'custom', model: 'custom-model' }, source: 'override' })
+  assert.deepEqual(describeExpandModel({
+    settings: { expandProvider: 'custom', expandModel: 'custom-model' },
+    agents: new Map(), sessionId: 's1', events: [],
+  }), { session: null, effective: { provider: 'custom', model: 'custom-model' }, source: 'override' })
+  assert.deepEqual(describeExpandModel({
+    settings: { expandProvider: '', expandModel: '' },
+    agents: new Map(), sessionId: 's1', events,
+  }), { session: null, effective: { provider: 'latest', model: 'latest-model' }, source: 'history' })
+  assert.deepEqual(describeExpandModel({
+    settings: { expandProvider: '', expandModel: '' },
+    agents: new Map(), sessionId: 's1', events: [],
+  }), { session: null, effective: null, source: 'none' })
+})
+
+test('扩写风格:标准保持原系统提示词,精简与详细追加各自约束,未知值回退标准', () => {
+  assert.equal(normalizeExpandStyle('concise'), 'concise')
+  assert.equal(normalizeExpandStyle('detailed'), 'detailed')
+  assert.equal(normalizeExpandStyle('unknown'), 'standard')
+  assert.equal(normalizeExpandStyle(undefined), 'standard')
+  assert.equal(buildExpandSystemPrompt('基础提示词', 'standard'), '基础提示词')
+  assert.equal(buildExpandSystemPrompt('基础提示词', 'unknown'), '基础提示词')
+  const concise = buildExpandSystemPrompt('基础提示词', 'concise')
+  assert.ok(concise.startsWith('基础提示词\n\n'))
+  assert.ok(concise.includes('减少重复'))
+  const detailed = buildExpandSystemPrompt('基础提示词', 'detailed')
+  assert.ok(detailed.includes('补充必要的背景'))
+  assert.ok(detailed.includes('不得编造'))
+})
+
+function textChunks(text, index = 0) {
+  return [
+    { type: 'block-start', index, blockType: 'text' },
+    { type: 'text-delta', index, text },
+    { type: 'block-end', index, block: { type: 'text', text } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+}
+
+test('流式读取:增量回调文本,正常结束取最终文本,并忽略推理块', async () => {
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: 0, text: '思考' },
+    { type: 'block-end', index: 0, block: { type: 'reasoning', text: '思考' } },
+    ...textChunks('最终文本', 1),
+  ]
+  const deltas = []
+  assert.equal(await consumeExpandStream(chunks, (text) => deltas.push(text)), '最终文本')
+  assert.deepEqual(deltas, ['最终文本'])
+})
+
+test('流式读取:截断、错误、无结束、空文本均失败', async () => {
+  await assert.rejects(consumeExpandStream([
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '写了一半' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '写了一半' } },
+    { type: 'finish', reason: { kind: 'max-tokens' } },
+  ]), /未正常完成/)
+  await assert.rejects(consumeExpandStream([
+    { type: 'finish', reason: { kind: 'error', failure: { message: '上游失败' } } },
+  ]), /上游失败/)
+  await assert.rejects(consumeExpandStream([
+    { type: 'finish', reason: { kind: 'aborted', failure: { message: '已中止' } } },
+  ]), /已中止/)
+  await assert.rejects(consumeExpandStream([
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '   ' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '   ' } },
+  ]), /未正常结束/)
+  await assert.rejects(consumeExpandStream([
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: '' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]), /扩写结果为空/)
+})
+
+test('默认扩写提示词非空且只要求输出正文', () => {
+  assert.equal(typeof DEFAULT_EXPAND_PROMPT, 'string')
+  assert.ok(DEFAULT_EXPAND_PROMPT.length > 0)
+  assert.ok(DEFAULT_EXPAND_PROMPT.includes('提示词'))
+})
+
+// 客户端控制器:从单文件 client.js 切片镜像后经 new Function 实例化
+const CLIENT_SRC = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
+const CONTROLLER_START = CLIENT_SRC.indexOf('const EXPAND_REQUEST_TIMEOUT_MS = ')
+const CONTROLLER_END = CLIENT_SRC.indexOf('function useExpandSnapshot(')
+assert.ok(CONTROLLER_START >= 0 && CONTROLLER_END > CONTROLLER_START, 'client.js 扩写控制器切片定位失败')
+const createMirrorController = new Function(
+  'api', 'EXPAND_CONFIG_URL', 'EXPAND_URL', 'EXPAND_MODEL_URL', 'fetch',
+  CLIENT_SRC.slice(CONTROLLER_START, CONTROLLER_END) + '; return createExpandController',
+)
+const SHORTCUT_START = CLIENT_SRC.indexOf('function isExpandShortcut(')
+const SHORTCUT_END = CLIENT_SRC.indexOf('\n}', SHORTCUT_START)
+assert.ok(SHORTCUT_START >= 0 && SHORTCUT_END > SHORTCUT_START, 'client.js 扩写快捷键切片定位失败')
+const isExpandShortcut = new Function(CLIENT_SRC.slice(SHORTCUT_START, SHORTCUT_END + 2) + '; return isExpandShortcut')()
+
+function errorResponse(message, status = 400) {
+  return { ok: false, status, json: async () => ({ error: message }) }
+}
+
+function ndjsonResponse(parts) {
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const part of parts) controller.enqueue(encoder.encode(part))
+      controller.close()
+    },
+  })
+  return { ok: true, status: 200, body: stream }
+}
+
+function lineEvent(event) {
+  return JSON.stringify(event) + '\n'
+}
+
+function makeModelFace() {
+  const listeners = new Set()
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    emit() {
+      for (const listener of Array.from(listeners)) listener()
+    },
+  }
+}
+
+function makeControllerHarness({ fetchImpl, sessions, apiImpl } = {}) {
+  const calls = []
+  const writes = []
+  const inputActions = { setDraft: (text) => { writes.push(text) } }
+  const modelSelection = makeModelFace()
+  const api = async (url) => {
+    calls.push(url)
+    if (typeof apiImpl === 'function') return apiImpl(url)
+    if (url.startsWith('/api/context/expand-model')) {
+      const ref = { provider: 'test-provider', model: 'test-model' }
+      return { session: ref, effective: ref, source: 'session' }
+    }
+    return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+  }
+  const defaultFetch = async (url, options) => {
+    calls.push(url)
+    const body = JSON.parse(options.body)
+    if (body.original === '失败原文') return errorResponse('模型调用失败')
+    if (body.original === '流错误') {
+      return ndjsonResponse([
+        lineEvent({ type: 'delta', text: '半截' }),
+        lineEvent({ type: 'error', error: '上游中断' }),
+      ])
+    }
+    return ndjsonResponse([
+      lineEvent({ type: 'delta', text: '扩写' }),
+      lineEvent({ type: 'delta', text: '结果' }),
+      lineEvent({ type: 'done', text: '扩写结果' }),
+    ])
+  }
+  const defaultSessions = {
+    list: { getSnapshot: () => ({ byId: { s1: { displayTitle: '目标会话', origin: 'user' } } }) },
+    binding: () => ({
+      session: {
+        getSnapshot: () => ({ subagent: null }),
+        projections: { faceOf: (key) => (key === 'modelSelection' ? modelSelection : undefined) },
+      },
+    }),
+  }
+  const controller = createMirrorController(
+    api, '/api/context/expand-config', '/api/context/expand', '/api/context/expand-model',
+    fetchImpl || defaultFetch,
+  )({
+    sessions: sessions || defaultSessions,
+    requestTimeoutMs: 1000,
+    modelUrl: '/api/context/expand-model',
+  })
+  return { controller, inputActions, writes, calls, sessions: defaultSessions, modelSelection }
+}
+
+test('快捷键:Alt 加 :; 物理键命中,不区分 Shift,其他组合与输入法组合放行', () => {
+  const press = (overrides) => ({ altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, key: ':', ...overrides })
+  assert.equal(isExpandShortcut(press({ key: ':' })), true)
+  assert.equal(isExpandShortcut(press({ key: ';' })), true)
+  assert.equal(isExpandShortcut(press({ key: ':', shiftKey: true })), true)
+  assert.equal(isExpandShortcut(press({ code: 'Semicolon', key: ';' })), true)
+  assert.equal(isExpandShortcut(press({ code: 'Semicolon', key: ':' })), true)
+  assert.equal(isExpandShortcut(press({ code: 'Semicolon', key: 'Process' })), true)
+  assert.equal(isExpandShortcut(press({ code: 'Period', key: ';' })), false)
+  assert.equal(isExpandShortcut(press({ altKey: false })), false)
+  assert.equal(isExpandShortcut(press({ ctrlKey: true })), false)
+  assert.equal(isExpandShortcut(press({ metaKey: true })), false)
+  assert.equal(isExpandShortcut(press({ isComposing: true })), false)
+  assert.equal(isExpandShortcut(press({ key: 'ArrowUp' })), false)
+})
+
+test('源码契约:扩写快捷键校验输入框焦点并挂文档捕获监听', () => {
+  const start = CLIENT_SRC.indexOf('function ExpandButton(')
+  const end = CLIENT_SRC.indexOf('function ExpandOverlay(')
+  assert.ok(start >= 0 && end > start, 'client.js 扩写按钮切片定位失败')
+  const body = CLIENT_SRC.slice(start, end)
+  assert.ok(body.includes('isExpandShortcut(event)'))
+  assert.ok(body.includes('const current = controller.getSnapshot()'))
+  assert.ok(body.includes('current.open'))
+  assert.ok(body.includes("typeof useInput === 'function'"))
+  assert.ok(body.includes('controller.syncComposer('))
+  assert.ok(body.includes('readComposer: () => ({'))
+  assert.ok(body.includes('controller.focus()'))
+  assert.ok(body.includes('isExpandFocusArea(active)'))
+  assert.ok(body.includes('isComposerInputFocused(document.activeElement)'))
+  assert.ok(body.includes("addEventListener('keydown', onKeyDown, true)"))
+})
+
+function controllableStream() {
+  const encoder = new TextEncoder()
+  let streamController
+  const stream = new ReadableStream({
+    start(controller) { streamController = controller },
+  })
+  return {
+    response: { ok: true, status: 200, body: stream },
+    pushRaw(text) { streamController.enqueue(encoder.encode(text)) },
+    pushEvent(event) { streamController.enqueue(encoder.encode(lineEvent(event))) },
+    close() { streamController.close() },
+  }
+}
+
+test('控制器:打开时带入输入框草稿,流式完成后替换输入框并关闭', async () => {
+  const { controller, inputActions, writes } = makeControllerHarness()
+  try {
+    controller.setConfig({ enabled: true })
+    assert.equal(controller.open('s1', { original: '输入框草稿', phase: 'plain', inputActions }), true)
+    let snap = controller.getSnapshot()
+    assert.equal(snap.original, '输入框草稿')
+    assert.equal(snap.title, '目标会话')
+    assert.equal(snap.phase, 'draft')
+    assert.equal(snap.showResult, false)
+    assert.equal(snap.focusReason, 'open')
+    const openedFocusSeq = snap.focusSeq
+    controller.expand()
+    snap = controller.getSnapshot()
+    assert.equal(snap.phase, 'expanding')
+    assert.equal(snap.showResult, true)
+    assert.equal(snap.focusTarget, 'result')
+    assert.equal(snap.focusReason, 'start')
+    assert.ok(snap.focusSeq > openedFocusSeq)
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    snap = controller.getSnapshot()
+    assert.equal(snap.result, '扩写结果')
+    assert.equal(snap.error, '')
+    assert.equal(snap.resultStale, false)
+    assert.equal(snap.focusReason, 'result')
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['扩写结果'])
+    assert.equal(controller.getSnapshot().open, false)
+    assert.equal(controller.getSnapshot().phase, 'idle')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:流式增量按行解析并实时更新,最终用 done 文本', async () => {
+  const stream = controllableStream()
+  const bodies = []
+  const { controller, inputActions, writes } = makeControllerHarness({
+    fetchImpl: async (url, options) => {
+      if (url === '/api/context/expand') bodies.push(JSON.parse(options.body))
+      return stream.response
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    stream.pushRaw('{"type":"delta","text":"前')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(controller.getSnapshot().result, '')
+    stream.pushRaw('半"}\n')
+    await waitFor(() => controller.getSnapshot().result === '前半')
+    assert.equal(controller.getSnapshot().phase, 'expanding')
+    assert.deepEqual(bodies, [{ sessionId: 's1', original: '原文' }])
+    stream.pushEvent({ type: 'done', text: '最终文本' })
+    stream.close()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    assert.equal(controller.getSnapshot().result, '最终文本')
+    assert.equal(controller.getSnapshot().error, '')
+    assert.deepEqual(writes, [], '生成完成不应自动写回输入框')
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['最终文本'])
+  } finally {
+    controller.dispose()
+    try { stream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:HTTP 与流内错误进入失败态,半截结果可编辑后替换', async () => {
+  const { controller, inputActions, writes } = makeControllerHarness()
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '失败原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+    assert.match(controller.getSnapshot().error, /模型调用失败/)
+    assert.equal(controller.getSnapshot().result, '')
+    assert.equal(controller.getSnapshot().open, true)
+    assert.equal(controller.apply(), false)
+    controller.close()
+
+    controller.open('s1', { original: '流错误', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+    assert.equal(controller.getSnapshot().result, '半截')
+    assert.match(controller.getSnapshot().error, /上游中断/)
+    controller.editResult('手动修正')
+    assert.equal(controller.getSnapshot().phase, 'result')
+    assert.equal(controller.getSnapshot().resultStale, false)
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['手动修正'])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:流错误后修改原文保留半截结果并标记过期', async () => {
+  const { controller, inputActions, writes } = makeControllerHarness()
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '流错误', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+    assert.equal(controller.getSnapshot().result, '半截')
+    controller.setOriginal('改过的原文')
+    let snap = controller.getSnapshot()
+    assert.equal(snap.phase, 'failed')
+    assert.equal(snap.stopped, false)
+    assert.equal(snap.result, '半截', '修改原文不得静默清空错误时保留的半截结果')
+    assert.equal(snap.showResult, true)
+    assert.equal(snap.resultStale, true)
+    assert.equal(snap.error, '')
+    assert.equal(controller.apply(), false)
+    controller.editResult('手动修正')
+    snap = controller.getSnapshot()
+    assert.equal(snap.phase, 'result')
+    assert.equal(snap.resultStale, false)
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['手动修正'])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:流未以 done 结束或行解析失败时保留半截并报错', async () => {
+  const { controller, inputActions } = makeControllerHarness({
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body)
+      if (body.original === '坏行') return ndjsonResponse(['not-json\n'])
+      return ndjsonResponse([lineEvent({ type: 'delta', text: '半截' })])
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+    assert.equal(controller.getSnapshot().result, '半截')
+    assert.match(controller.getSnapshot().error, /未正常结束/)
+    controller.close()
+
+    controller.open('s1', { original: '坏行', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+    assert.equal(controller.getSnapshot().result, '')
+    assert.match(controller.getSnapshot().error, /格式错误/)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:输入框内容变化或输入框处理中时拒绝写回,恢复一致后允许', async () => {
+  const { controller, inputActions, writes } = makeControllerHarness()
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.syncComposer('s1', { draft: '输入框改了', phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, true)
+    assert.equal(controller.apply(), false)
+    controller.syncComposer('s1', { draft: '原文', phase: 'submitting' })
+    assert.equal(controller.getSnapshot().composerChanged, false)
+    assert.equal(controller.getSnapshot().composerPhase, 'submitting')
+    assert.equal(controller.apply(), false)
+    controller.syncComposer('s1', { draft: '原文', phase: 'plain' })
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['扩写结果'])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:写回前重新读取输入框实时状态,拒绝竞态窗口写入', async () => {
+  const { controller, inputActions, writes } = makeControllerHarness()
+  try {
+    controller.setConfig({ enabled: true })
+    const live = { draft: '原文', phase: 'plain' }
+    controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions,
+      readComposer: () => live,
+    })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    live.draft = '刚改的'
+    assert.equal(controller.apply(), false)
+    assert.equal(controller.getSnapshot().composerChanged, true)
+    live.draft = '原文'
+    live.phase = 'submitting'
+    assert.equal(controller.apply(), false)
+    assert.equal(controller.getSnapshot().composerPhase, 'submitting')
+    live.phase = 'plain'
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['扩写结果'])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:原文修改后标记结果过期,重新生成使用新原文', async () => {
+  const bodies = []
+  const { controller, inputActions } = makeControllerHarness({
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body)
+      bodies.push(body)
+      const text = body.original === '改后的原文' ? '新结果' : '旧结果'
+      return ndjsonResponse([
+        lineEvent({ type: 'delta', text }),
+        lineEvent({ type: 'done', text }),
+      ])
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    assert.equal(controller.getSnapshot().result, '旧结果')
+    controller.setOriginal('改后的原文')
+    assert.equal(controller.getSnapshot().resultStale, true)
+    assert.equal(controller.getSnapshot().result, '旧结果')
+    controller.expand()
+    assert.equal(controller.getSnapshot().result, '')
+    assert.equal(controller.getSnapshot().resultStale, false)
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    assert.equal(controller.getSnapshot().result, '新结果')
+    assert.deepEqual(bodies.map((body) => body.original), ['原文', '改后的原文'])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:关闭中止在途请求并丢弃迟到结果', async () => {
+  const stream = controllableStream()
+  let signal
+  const { controller, inputActions } = makeControllerHarness({
+    fetchImpl: async (url, options) => {
+      signal = options.signal
+      return stream.response
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    assert.ok(signal)
+    controller.close()
+    assert.equal(signal.aborted, true)
+    assert.equal(controller.getSnapshot().phase, 'idle')
+    stream.pushEvent({ type: 'done', text: '迟到结果' })
+    stream.close()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(controller.getSnapshot().open, false)
+    assert.equal(controller.getSnapshot().result, '')
+    assert.equal(controller.getSnapshot().phase, 'idle')
+  } finally {
+    controller.dispose()
+    try { stream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:打开拒绝无输入动作、忙碌输入框与子会话,同会话再次打开只聚焦', () => {
+  const { controller, inputActions } = makeControllerHarness()
+  try {
+    controller.open('s1', { original: 'x', phase: 'plain', inputActions })
+    assert.equal(controller.getSnapshot().open, false, '未启用时不打开')
+    controller.setConfig({ enabled: true })
+    assert.equal(controller.open('s1', { original: 'x', phase: 'plain' }), false)
+    assert.equal(controller.open('s1', { original: 'x', phase: 'submitting', inputActions }), false)
+    assert.equal(controller.open('s1', { original: 'x', phase: 'plain', inputActions: {} }), false)
+    assert.equal(controller.open('s1', { original: '原文', phase: 'plain', inputActions }), true)
+    const openedFocusSeq = controller.getSnapshot().focusSeq
+    assert.equal(controller.open('s1', { original: '别的草稿', phase: 'plain', inputActions }), true)
+    assert.equal(controller.getSnapshot().original, '原文')
+    assert.ok(controller.getSnapshot().focusSeq > openedFocusSeq)
+  } finally {
+    controller.dispose()
+  }
+
+  const subagentSessions = {
+    list: { getSnapshot: () => ({ byId: { sub: { displayTitle: '子会话', origin: 'subagent' } } }) },
+    binding: () => undefined,
+  }
+  const subagentHarness = makeControllerHarness({ sessions: subagentSessions })
+  try {
+    subagentHarness.controller.setConfig({ enabled: true })
+    assert.equal(subagentHarness.controller.open('sub', {
+      original: 'x', phase: 'plain', inputActions: subagentHarness.inputActions,
+    }), false)
+  } finally {
+    subagentHarness.controller.dispose()
+  }
+})
+
+test('控制器:配置只拉取一次,关闭后重新打开仍保留配置', async () => {
+  const { controller, inputActions, calls } = makeControllerHarness()
+  try {
+    controller.ensureConfig()
+    controller.ensureConfig()
+    await waitFor(() => controller.getSnapshot().enabled === true)
+    controller.open('s1', { original: 'x', phase: 'plain', inputActions })
+    controller.close()
+    controller.open('s1', { original: 'y', phase: 'plain', inputActions })
+    assert.equal(controller.getSnapshot().open, true)
+    assert.equal(calls.filter((url) => url === '/api/context/expand-config').length, 1)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:模型信息按会话拉取,模型切换投影触发刷新,关闭后停止订阅', async () => {
+  let current = { provider: 'provider-a', model: 'model-a' }
+  const harness = makeControllerHarness({
+    apiImpl: async (url) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return { session: current, effective: current, source: 'session' }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions, calls, modelSelection } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    assert.equal(controller.getSnapshot().model.status, 'loading')
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    assert.deepEqual(controller.getSnapshot().model.session, current)
+    assert.equal(controller.getSnapshot().model.source, 'session')
+
+    current = { provider: 'provider-b', model: 'model-b' }
+    modelSelection.emit()
+    assert.equal(controller.getSnapshot().model.status, 'loading')
+    assert.equal(controller.getSnapshot().model.session, null, '刷新期间不得保留旧模型')
+    await waitFor(() => controller.getSnapshot().model.session?.model === 'model-b')
+
+    const modelCalls = calls.filter((url) => url.startsWith('/api/context/expand-model')).length
+    controller.close()
+    modelSelection.emit()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(calls.filter((url) => url.startsWith('/api/context/expand-model')).length, modelCalls)
+    assert.equal(controller.getSnapshot().model.status, 'unavailable')
+    assert.equal(controller.getSnapshot().model.session, null)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:模型信息读取失败时进入不可用占位,清除旧值', async () => {
+  const harness = makeControllerHarness({
+    apiImpl: async (url) => {
+      if (url.startsWith('/api/context/expand-model')) throw new Error('模型信息不可用')
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    await waitFor(() => harness.controller.getSnapshot().model.status === 'unavailable')
+    assert.equal(harness.controller.getSnapshot().model.session, null)
+    assert.equal(harness.controller.getSnapshot().model.effective, null)
+    assert.equal(harness.controller.getSnapshot().model.source, 'none')
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:停止生成保留半截结果,修改原文不清空结果,编辑结果后才允许替换', async () => {
+  const stream = controllableStream()
+  const { controller, inputActions, writes } = makeControllerHarness({
+    fetchImpl: async () => stream.response,
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    stream.pushEvent({ type: 'delta', text: '半截' })
+    await waitFor(() => controller.getSnapshot().result === '半截')
+    const focusSeq = controller.getSnapshot().focusSeq
+    assert.equal(controller.cancel(), true)
+    let snap = controller.getSnapshot()
+    assert.equal(snap.phase, 'failed')
+    assert.equal(snap.stopped, true)
+    assert.equal(snap.result, '半截')
+    assert.equal(snap.error, '')
+    assert.equal(snap.open, true)
+    assert.equal(snap.focusSeq, focusSeq, '停止生成不主动抢焦点')
+    assert.equal(controller.apply(), false)
+    assert.deepEqual(writes, [])
+    stream.pushEvent({ type: 'done', text: '迟到结果' })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(controller.getSnapshot().result, '半截')
+    assert.equal(controller.getSnapshot().phase, 'failed')
+    controller.setOriginal('改过的原文')
+    snap = controller.getSnapshot()
+    assert.equal(snap.phase, 'failed')
+    assert.equal(snap.stopped, true)
+    assert.equal(snap.result, '半截', '修改原文不得静默清空停止时保留的结果')
+    assert.equal(snap.showResult, true)
+    assert.equal(snap.resultStale, true)
+    assert.equal(snap.error, '')
+    assert.equal(controller.apply(), false, '原文已过期且结果未编辑时不得写回')
+    controller.editResult('整理后的结果')
+    snap = controller.getSnapshot()
+    assert.equal(snap.stopped, false)
+    assert.equal(snap.phase, 'result')
+    assert.equal(controller.apply(), true)
+    assert.deepEqual(writes, ['整理后的结果'])
+  } finally {
+    controller.dispose()
+    try { stream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:停止且尚无结果时修改原文回到草稿', async () => {
+  const stream = controllableStream()
+  const { controller, inputActions } = makeControllerHarness({
+    fetchImpl: async () => stream.response,
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.expand()
+    assert.equal(controller.cancel(), true)
+    assert.equal(controller.getSnapshot().result, '')
+    controller.setOriginal('新原文')
+    const snap = controller.getSnapshot()
+    assert.equal(snap.phase, 'draft')
+    assert.equal(snap.stopped, false)
+    assert.equal(snap.showResult, false)
+    assert.equal(snap.result, '')
+    assert.equal(snap.resultStale, false)
+  } finally {
+    controller.dispose()
+    try { stream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:生成风格随请求发送,标准不改变既有请求体,生成中忽略切换', async () => {
+  const stream = controllableStream()
+  const bodies = []
+  const { controller, inputActions } = makeControllerHarness({
+    fetchImpl: async (url, options) => {
+      bodies.push(JSON.parse(options.body))
+      return stream.response
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    assert.equal(controller.getSnapshot().style, 'standard')
+    controller.setStyle('concise')
+    assert.equal(controller.getSnapshot().style, 'concise')
+    controller.expand()
+    await waitFor(() => bodies.length === 1)
+    assert.equal(bodies[0].style, 'concise')
+    controller.setStyle('detailed')
+    assert.equal(controller.getSnapshot().style, 'concise', '生成中不得改变在途请求风格')
+    controller.close()
+
+    const second = controllableStream()
+    const secondBodies = []
+    const secondHarness = makeControllerHarness({
+      fetchImpl: async (url, options) => {
+        secondBodies.push(JSON.parse(options.body))
+        return second.response
+      },
+    })
+    try {
+      secondHarness.controller.setConfig({ enabled: true })
+      secondHarness.controller.open('s1', {
+        original: '原文', phase: 'plain', inputActions: secondHarness.inputActions,
+      })
+      secondHarness.controller.expand()
+      await waitFor(() => secondBodies.length === 1)
+      assert.equal(secondBodies[0].style, undefined, '标准风格保持旧请求体')
+    } finally {
+      secondHarness.controller.dispose()
+      try { second.close() } catch { /* 已关闭 */ }
+    }
+  } finally {
+    controller.dispose()
+    try { stream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('源码契约:悬浮窗支持 Esc 关闭、流式渲染与替换输入框', () => {
+  const start = CLIENT_SRC.indexOf('function ExpandOverlay(')
+  const end = CLIENT_SRC.indexOf('// 启停开关行工厂')
+  assert.ok(start >= 0 && end > start, 'client.js 扩写悬浮窗切片定位失败')
+  const body = CLIENT_SRC.slice(start, end)
+  assert.ok(body.includes("event.key !== 'Escape'"))
+  assert.ok(body.includes('focusComposerInput()'))
+  assert.ok(body.includes('controller.apply()'))
+  assert.ok(body.includes('替换输入框'))
+  assert.ok(body.includes('snap.result'))
+  assert.ok(body.includes("isExpandFocusArea(document.activeElement)"))
+  assert.ok(body.includes('isEditableElement(active)'))
+  assert.ok(body.includes("snap.focusReason === 'result'"))
+  assert.ok(body.includes("active.closest('.cx-expand')"))
+  assert.ok(!body.includes('自动发送'))
+})
+
+test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () => {
+  const line = CLIENT_SRC.split('\n').find((item) => item.includes('.cx-hist, .cx-clone-overlay, .cx-card, .cx-sid'))
+  assert.ok(line, '未找到 token 定义选择器')
+  assert.ok(line.includes('.cx-expand'))
+  assert.ok(line.includes('.cx-expand-btn'))
+  const used = [...CLIENT_SRC.matchAll(/var\(--(cx-[a-z0-9-]+)/g)].map((match) => match[1])
+  const defined = new Set([...CLIENT_SRC.matchAll(/--(cx-[a-z0-9-]+)\s*:/g)].map((match) => match[1]))
+  assert.deepEqual([...new Set(used)].filter((token) => !defined.has(token)), [], '引用的 cx token 必须有定义')
+})
