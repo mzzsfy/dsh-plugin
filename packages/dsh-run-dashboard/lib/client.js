@@ -2186,6 +2186,16 @@ ${confirmOverwriteText({
     swift: "Swift"
   });
   var KIND_ORDER = Object.freeze(Object.keys(SCAN_KIND_LABELS));
+  var WORKSPACE_FOLDER_TOKEN = "${workspaceFolder}";
+  var DIRECTORY_GROUP_ORDER = Object.freeze(["root", "relative", "external", "other"]);
+  var SCAN_GROUP_BY_LANGUAGE = "language";
+  var SCAN_GROUP_BY_DIRECTORY = "directory";
+  var SCAN_GROUP_MODES = Object.freeze([SCAN_GROUP_BY_LANGUAGE, SCAN_GROUP_BY_DIRECTORY]);
+  var SCAN_GROUP_MODE_LABELS = Object.freeze({
+    [SCAN_GROUP_BY_LANGUAGE]: "按语言",
+    [SCAN_GROUP_BY_DIRECTORY]: "按目录"
+  });
+  var DEFAULT_SCAN_GROUP_MODE = SCAN_GROUP_BY_LANGUAGE;
   var IMPORT_FAILURE_TEXTS = Object.freeze({
     "scan-selection-changed": "识别结果已变化，请重新识别",
     "label-taken": "配置名冲突，请重新识别",
@@ -2210,6 +2220,9 @@ ${confirmOverwriteText({
   function suggestionsOf(result) {
     if (!Array.isArray(result?.suggestions)) return [];
     return result.suggestions.filter((item) => item !== null && typeof item === "object");
+  }
+  function kindLabelOf(kind) {
+    return Object.hasOwn(SCAN_KIND_LABELS, kind) ? SCAN_KIND_LABELS[kind] : kind;
   }
   function keyOf(suggestion) {
     return typeof suggestion?.key === "string" && suggestion.key !== "" ? suggestion.key : null;
@@ -2240,13 +2253,20 @@ ${confirmOverwriteText({
     const args = Array.isArray(suggestion?.args) ? suggestion.args : [];
     const source = suggestion?.source ?? "";
     const location = scanLocationLabel(workspace, suggestion?.options?.cwd);
-    return [label, command, ...args, source, location, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)].filter((value) => value !== null && value !== void 0 && value !== "").map((value) => String(value)).join(" ").toLowerCase();
+    const cwd = typeof suggestion?.options?.cwd === "string" ? suggestion.options.cwd : "";
+    return [label, command, ...args, source, location, cwd, kindLabelOf(kind), kind, scanCommandPreview(suggestion)].filter((value) => value !== null && value !== void 0 && value !== "").map((value) => String(value)).join(" ").toLowerCase();
   }
   function normalizedFilter(query) {
     return typeof query === "string" ? query.trim().toLowerCase() : "";
   }
-  function scanFilterGroups(result, query) {
-    const groups = scanGroups(result);
+  function filteredSuggestionsOf(result, query) {
+    const suggestions = suggestionsOf(result);
+    const needle = normalizedFilter(query);
+    if (needle === "") return suggestions;
+    return suggestions.filter((suggestion) => searchableTextOf(suggestion, result?.workspace).includes(needle));
+  }
+  function scanFilterGroups(result, query, groupBy = DEFAULT_SCAN_GROUP_MODE) {
+    const groups = scanGroups(result, groupBy);
     const needle = normalizedFilter(query);
     if (needle === "") return groups;
     const filtered = [];
@@ -2256,24 +2276,151 @@ ${confirmOverwriteText({
     }
     return filtered;
   }
-  function scanGroups(result) {
+  function languageGroupOf(suggestion) {
+    const raw = typeof suggestion?.kind === "string" ? suggestion.kind.trim() : "";
+    const kind = raw === "" || raw === "unknown" ? "unknown" : raw;
+    return {
+      key: `language:${kind}`,
+      kind,
+      label: kind === "unknown" ? "其他" : kindLabelOf(kind)
+    };
+  }
+  function groupSuggestionsByLanguage(suggestions) {
     const byKind = /* @__PURE__ */ new Map();
-    for (const suggestion of suggestionsOf(result)) {
-      const kind = typeof suggestion.kind === "string" && suggestion.kind !== "" ? suggestion.kind : "unknown";
-      const items = byKind.get(kind);
-      if (items === void 0) byKind.set(kind, [suggestion]);
-      else items.push(suggestion);
+    for (const suggestion of suggestions) {
+      const group = languageGroupOf(suggestion);
+      const entry = byKind.get(group.kind);
+      if (entry === void 0) byKind.set(group.kind, { ...group, suggestions: [suggestion] });
+      else entry.suggestions.push(suggestion);
     }
     const groups = [];
     for (const kind of KIND_ORDER) {
-      const suggestions = byKind.get(kind);
-      if (suggestions !== void 0) groups.push({ kind, label: SCAN_KIND_LABELS[kind], suggestions });
+      const group = byKind.get(kind);
+      if (group !== void 0) groups.push(group);
     }
-    for (const [kind, suggestions] of byKind) {
-      if (KIND_ORDER.includes(kind)) continue;
-      groups.push({ kind, label: SCAN_KIND_LABELS[kind] ?? kind, suggestions });
+    for (const [kind, group] of byKind) {
+      if (KIND_ORDER.includes(kind) || kind === "unknown") continue;
+      groups.push(group);
     }
-    return groups;
+    const unknown = byKind.get("unknown");
+    if (unknown !== void 0) groups.push(unknown);
+    const usedLabels = /* @__PURE__ */ new Set();
+    return groups.map((group) => {
+      let label = group.label;
+      if (usedLabels.has(label)) {
+        const suffix = group.kind === "unknown" ? "未识别" : group.kind;
+        label = `${group.label}（${suffix}）`;
+        let index = 2;
+        while (usedLabels.has(label)) {
+          label = `${group.label}（${suffix} ${index}）`;
+          index += 1;
+        }
+      }
+      usedLabels.add(label);
+      return label === group.label ? group : { ...group, label };
+    });
+  }
+  function scanPathOf(value) {
+    const text3 = value.trim();
+    const windows = text3.includes("\\") || /^[A-Za-z]:/.test(text3);
+    const normalized = text3.replaceAll("\\", "/");
+    const drive = /^[A-Za-z]:/.exec(normalized);
+    const prefix = drive === null ? "" : drive[0];
+    const rest = prefix === "" ? normalized : normalized.slice(prefix.length);
+    const absolute = rest.startsWith("/");
+    const segments = [];
+    let escaped = false;
+    for (const segment of rest.split("/")) {
+      if (segment === "" || segment === ".") continue;
+      if (segment === "..") {
+        if (segments.length > 0 && segments[segments.length - 1] !== "..") segments.pop();
+        else if (!absolute && prefix === "") {
+          segments.push(segment);
+          escaped = true;
+        }
+        continue;
+      }
+      segments.push(segment);
+    }
+    const joined = segments.join("/");
+    let path;
+    if (prefix !== "") path = `${prefix}/${joined}`;
+    else if (absolute) path = joined === "" ? "/" : `/${joined}`;
+    else path = joined === "" ? "." : joined;
+    return { path, prefix, absolute: absolute || prefix !== "", escaped, windows };
+  }
+  function locationDescriptor(workspace, cwd) {
+    if (cwd === null) return { kind: "root" };
+    if (typeof cwd !== "string") return { kind: "unknown" };
+    const raw = cwd.trim();
+    if (raw === "" || raw === WORKSPACE_FOLDER_TOKEN) return { kind: "root" };
+    const root = typeof workspace === "string" && workspace.trim() !== "" ? scanPathOf(workspace) : null;
+    if (raw.startsWith(`${WORKSPACE_FOLDER_TOKEN}/`) || raw.startsWith(`${WORKSPACE_FOLDER_TOKEN}\\`)) {
+      const relative = scanPathOf(raw.slice(WORKSPACE_FOLDER_TOKEN.length + 1).replace(/^[\\/]+/, ""));
+      if (relative.absolute || relative.prefix !== "" || relative.escaped) return { kind: "unknown" };
+      const windows = root?.windows === true || relative.windows;
+      return relative.path === "." ? { kind: "root" } : { kind: "relative", path: relative.path, windows };
+    }
+    const resolved = scanPathOf(raw);
+    if (root !== null) {
+      const windows = root.windows || resolved.windows;
+      const rootKey = windows ? root.path.toLowerCase() : root.path;
+      const resolvedKey = windows ? resolved.path.toLowerCase() : resolved.path;
+      if (rootKey === resolvedKey) return { kind: "root" };
+      const rootPrefix = root.path.endsWith("/") ? root.path : `${root.path}/`;
+      const rootPrefixKey = windows ? rootPrefix.toLowerCase() : rootPrefix;
+      if (resolvedKey.startsWith(rootPrefixKey)) {
+        const relativePath = resolved.path.slice(rootPrefix.length);
+        return relativePath === "" ? { kind: "root" } : { kind: "relative", path: relativePath, windows };
+      }
+    }
+    if (resolved.absolute) return { kind: "external", path: resolved.path };
+    if (resolved.escaped) return { kind: "unknown" };
+    return resolved.path === "." ? { kind: "root" } : { kind: "relative", path: resolved.path, windows: root?.windows === true || resolved.windows };
+  }
+  function directoryGroupOf(suggestion, workspace) {
+    const cwd = suggestion?.options?.cwd;
+    const descriptor = locationDescriptor(workspace, cwd);
+    if (descriptor.kind === "unknown") {
+      return { key: "directory:other", label: "其他", category: "other", sort: "" };
+    }
+    if (descriptor.kind === "root") {
+      return { key: "directory:root", label: "项目根目录", category: "root", sort: "" };
+    }
+    if (descriptor.kind === "relative") {
+      const canonical2 = descriptor.windows ? descriptor.path.toLowerCase() : descriptor.path;
+      return { key: `directory:relative:${canonical2}`, label: `子目录 ${descriptor.path}`, category: "relative", sort: canonical2 };
+    }
+    const canonical = descriptor.windows ? descriptor.path.toLowerCase() : descriptor.path;
+    return { key: `directory:external:${canonical}`, label: `外部目录 ${descriptor.path}`, category: "external", sort: canonical };
+  }
+  function compareDirectoryPath(left, right) {
+    const leftParts = left.split(/[\\/]+/);
+    const rightParts = right.split(/[\\/]+/);
+    const length = Math.min(leftParts.length, rightParts.length);
+    for (let index = 0; index < length; index += 1) {
+      if (leftParts[index] === rightParts[index]) continue;
+      return leftParts[index] < rightParts[index] ? -1 : 1;
+    }
+    return leftParts.length - rightParts.length;
+  }
+  function groupSuggestionsByDirectory(suggestions, workspace) {
+    const byKey = /* @__PURE__ */ new Map();
+    for (const suggestion of suggestions) {
+      const meta = directoryGroupOf(suggestion, workspace);
+      const entry = byKey.get(meta.key);
+      if (entry === void 0) byKey.set(meta.key, { ...meta, suggestions: [suggestion] });
+      else entry.suggestions.push(suggestion);
+    }
+    return [...byKey.values()].sort((left, right) => {
+      const categoryOrder = DIRECTORY_GROUP_ORDER.indexOf(left.category) - DIRECTORY_GROUP_ORDER.indexOf(right.category);
+      if (categoryOrder !== 0) return categoryOrder;
+      return compareDirectoryPath(left.sort, right.sort);
+    }).map((group) => ({ key: group.key, label: group.label, suggestions: group.suggestions }));
+  }
+  function scanGroups(result, groupBy = DEFAULT_SCAN_GROUP_MODE) {
+    const suggestions = suggestionsOf(result);
+    return groupBy === SCAN_GROUP_BY_DIRECTORY ? groupSuggestionsByDirectory(suggestions, result?.workspace) : groupSuggestionsByLanguage(suggestions);
   }
   function diagnosticCount(value) {
     if (Array.isArray(value)) return value.length;
@@ -2291,8 +2438,7 @@ ${confirmOverwriteText({
     return keys;
   }
   function scanVisibleSelectableKeys(result, query) {
-    const groups = scanFilterGroups(result, query);
-    return scanSelectableKeys({ suggestions: groups.flatMap((group) => group.suggestions) });
+    return scanSelectableKeys({ suggestions: filteredSuggestionsOf(result, query) });
   }
   function selectedKeysAfterRescan(previousResult, previousSelected, nextResult) {
     const previousKeys = new Set(scanSelectableKeys(previousResult));
@@ -2332,27 +2478,11 @@ ${confirmOverwriteText({
     return text3;
   }
   function scanLocationLabel(workspace, cwd) {
-    const raw = typeof cwd === "string" ? cwd.trim() : "";
-    const root = typeof workspace === "string" ? workspace.trim().replace(/[\\/]+$/, "") : "";
-    const workspaceFolder = "${workspaceFolder}";
-    if (raw === "" || raw === workspaceFolder) return "项目根目录";
-    let rel = null;
-    if (raw.startsWith(`${workspaceFolder}/`) || raw.startsWith(`${workspaceFolder}\\`)) {
-      rel = raw.slice(workspaceFolder.length + 1);
-    } else if (root !== "") {
-      const normalized = raw.replace(/[\\/]+$/, "");
-      if (normalized === root) return "项目根目录";
-      const separator = root.includes("\\") ? "\\" : "/";
-      const prefix = `${root}${separator}`;
-      if (normalized.startsWith(prefix)) rel = normalized.slice(prefix.length);
-    }
-    if (rel === null) {
-      const absolute = /^([A-Za-z]:[\\/]|[\\/])/.test(raw);
-      if (!absolute) rel = raw;
-    }
-    if (rel === null) return raw;
-    const normalizedRel = rel.replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
-    return normalizedRel === "" || normalizedRel === "." ? "项目根目录" : `子目录 ${normalizedRel}`;
+    const descriptor = locationDescriptor(workspace, cwd);
+    if (descriptor.kind === "unknown") return "未分类";
+    if (descriptor.kind === "root") return "项目根目录";
+    if (descriptor.kind === "relative") return `子目录 ${descriptor.path}`;
+    return descriptor.path;
   }
   function progressCount(value) {
     return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
@@ -2497,12 +2627,28 @@ ${confirmOverwriteText({
       }, "完成")
     ]);
   }
-  function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
+  function scanPanelNode(h, {
+    scan,
+    groupBy,
+    collapsedKeys,
+    onManual,
+    onRescan,
+    onClose,
+    onToggle,
+    onToggleAll,
+    onFilter,
+    onImport,
+    onGroupBy,
+    onToggleGroup
+  }) {
     const result = scan.result ?? null;
     const selected = new Set(scan.selected ?? []);
     const rawFilter = typeof scan.filter === "string" ? scan.filter : "";
     const filterActive = rawFilter.trim() !== "";
-    const groups = scanFilterGroups(result, rawFilter);
+    const activeGroupBy = SCAN_GROUP_MODES.includes(groupBy) ? groupBy : DEFAULT_SCAN_GROUP_MODE;
+    const groups = scanFilterGroups(result, rawFilter, activeGroupBy);
+    const collapsed = new Set(Array.isArray(collapsedKeys) ? collapsedKeys : []);
+    const hasCollapsedItems = groups.some((group) => collapsed.has(group.key) && group.suggestions.length > 0);
     const visibleCount = groups.reduce((total, group) => total + group.suggestions.length, 0);
     const selectable = new Set(scanSelectableKeys(result));
     const visibleSelectable = new Set(scanVisibleSelectableKeys(result, rawFilter));
@@ -2513,10 +2659,39 @@ ${confirmOverwriteText({
     const busy = scan.busy === true;
     const loading = scan.loading === true;
     const suggestions = [];
-    for (const group of groups) {
-      suggestions.push(h("div", { key: `group-${group.kind}`, className: "rd-editor__scan-group", "data-role": "scan-group", "data-kind": group.kind }, [
-        h("div", { key: "title", className: "rd-editor__scan-group-title" }, group.label),
-        ...group.suggestions.map((suggestion, index) => {
+    for (const [groupIndex, group] of groups.entries()) {
+      const groupCollapsed = collapsed.has(group.key);
+      const groupBodyId = `rd-scan-group-body-${groupIndex}`;
+      const groupProps = {
+        key: `group-${activeGroupBy}-${group.key}`,
+        className: "rd-editor__scan-group",
+        "data-role": "scan-group",
+        "data-group-by": activeGroupBy,
+        "data-group-key": group.key
+      };
+      if (activeGroupBy === SCAN_GROUP_BY_LANGUAGE) groupProps["data-kind"] = group.kind;
+      suggestions.push(h("div", groupProps, [
+        h("button", {
+          key: "toggle",
+          type: "button",
+          className: "rd-editor__scan-group-toggle",
+          "data-role": "scan-group-toggle",
+          "data-group-key": group.key,
+          "aria-expanded": groupCollapsed ? "false" : "true",
+          "aria-controls": groupBodyId,
+          "aria-label": `${group.label}，${group.suggestions.length} 项`,
+          onClick: () => onToggleGroup?.(group.key)
+        }, [
+          h("span", { key: "arrow", className: "rd-editor__scan-group-arrow", "aria-hidden": "true" }, groupCollapsed ? "▸" : "▾"),
+          h("span", { key: "name", className: "rd-editor__scan-group-name" }, group.label),
+          h("span", { key: "count", className: "rd-editor__scan-group-count", "data-role": "scan-group-count" }, String(group.suggestions.length))
+        ]),
+        h("div", {
+          key: "items",
+          id: groupBodyId,
+          className: "rd-editor__scan-group-items",
+          hidden: groupCollapsed ? true : void 0
+        }, groupCollapsed ? null : group.suggestions.map((suggestion, index) => {
           const key = typeof suggestion.key === "string" ? suggestion.key : "";
           const existing = suggestion.existing === true;
           const label = suggestion.label ?? suggestion.key ?? "";
@@ -2565,7 +2740,7 @@ ${confirmOverwriteText({
             h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
             main
           ]);
-        })
+        }))
       ]));
     }
     const hasResultItems = (result?.suggestions?.length ?? 0) > 0;
@@ -2636,8 +2811,27 @@ ${confirmOverwriteText({
             key: "scope",
             className: "rd-editor__scan-filter-scope",
             "data-role": "scan-filter-scope"
-          }, "全选只作用于当前显示项") : null
+          }, "全选只作用于当前显示项") : null,
+          hasCollapsedItems ? h("span", {
+            key: "collapsed-scope",
+            className: "rd-editor__scan-collapse-scope",
+            "data-role": "scan-collapse-scope"
+          }, "全选包含已折叠项") : null
         ]),
+        h("div", {
+          key: "group-modes",
+          className: "rd-editor__scan-group-modes",
+          role: "group",
+          "aria-label": "分组方式"
+        }, SCAN_GROUP_MODES.map((mode) => h("button", {
+          key: mode,
+          type: "button",
+          className: `rd-editor__scan-group-mode${mode === activeGroupBy ? " rd-editor__scan-group-mode--active" : ""}`,
+          "data-role": "scan-group-mode",
+          "data-group-by": mode,
+          "aria-pressed": mode === activeGroupBy ? "true" : "false",
+          onClick: () => onGroupBy?.(mode)
+        }, SCAN_GROUP_MODE_LABELS[mode]))),
         scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null,
         scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null,
         ...suggestions,
@@ -3135,6 +3329,24 @@ ${confirmOverwriteText({
       const [refreshing, setRefreshing] = useState(false);
       const [catalogError, setCatalogError] = useState(false);
       const [deletion, setDeletion] = useState(null);
+      const [scanGroupBy, setScanGroupBy] = useState(DEFAULT_SCAN_GROUP_MODE);
+      const [scanCollapsed, setScanCollapsed] = useState({
+        [SCAN_GROUP_BY_LANGUAGE]: [],
+        [SCAN_GROUP_BY_DIRECTORY]: []
+      });
+      const [scanFilterCollapsed, setScanFilterCollapsed] = useState([]);
+      const activeScanFilter = typeof activeScan?.filter === "string" ? activeScan.filter : "";
+      useEffect?.(() => {
+        setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
+      }, [activeScanFilter]);
+      useEffect?.(() => {
+        if (scanOpen) return;
+        setScanCollapsed((prev) => {
+          const hasAny = SCAN_GROUP_MODES.some((mode) => Array.isArray(prev?.[mode]) && prev[mode].length > 0);
+          return hasAny ? { [SCAN_GROUP_BY_LANGUAGE]: [], [SCAN_GROUP_BY_DIRECTORY]: [] } : prev;
+        });
+        setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
+      }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
       const manageButton = hooks.useRef?.(null);
       const finishManagement = async () => {
@@ -3712,8 +3924,32 @@ ${confirmOverwriteText({
           onClick: () => onDuplicate(selectedId)
         }, "复制")
       ]));
+      const scanFilterActive = activeScanFilter.trim() !== "";
+      const activeScanGroupBy = SCAN_GROUP_MODES.includes(scanGroupBy) ? scanGroupBy : DEFAULT_SCAN_GROUP_MODE;
+      const activeCollapsedKeys = scanFilterActive ? Array.isArray(scanFilterCollapsed) ? scanFilterCollapsed : [] : Array.isArray(scanCollapsed?.[activeScanGroupBy]) ? scanCollapsed[activeScanGroupBy] : [];
+      const changeScanGroupBy = (mode) => {
+        if (!SCAN_GROUP_MODES.includes(mode) || mode === activeScanGroupBy) return;
+        setScanGroupBy(mode);
+      };
+      const toggleScanGroup = (key) => {
+        if (typeof key !== "string" || key === "" || activeScan === null) return;
+        if (scanFilterActive) {
+          setScanFilterCollapsed((prev) => {
+            const current = Array.isArray(prev) ? prev : [];
+            return current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+          });
+          return;
+        }
+        setScanCollapsed((prev) => {
+          const current = Array.isArray(prev?.[activeScanGroupBy]) ? prev[activeScanGroupBy] : [];
+          const next = current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+          return { ...prev ?? {}, [activeScanGroupBy]: next };
+        });
+      };
       const scanNode = activeScan ? scanPanelNode(h, {
         scan: activeScan,
+        groupBy: activeScanGroupBy,
+        collapsedKeys: activeCollapsedKeys,
         onManual: () => {
           onScanClose?.();
           create();
@@ -3723,7 +3959,9 @@ ${confirmOverwriteText({
         onToggle: onScanToggle,
         onToggleAll: onScanToggleAll,
         onFilter: onScanFilter,
-        onImport: onScanImport
+        onImport: onScanImport,
+        onGroupBy: changeScanGroupBy,
+        onToggleGroup: toggleScanGroup
       }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
         h("div", { key: "left", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
@@ -9376,8 +9614,39 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 }
 .rd-editor__scan .rd-button { min-height: 32px; flex: 0 0 auto; white-space: nowrap; }
 .rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
-.rd-editor__scan-toolbar { display: flex; align-items: center; gap: 8px; }
-.rd-editor__scan-filter-scope { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rd-editor__scan-filter-scope, .rd-editor__scan-collapse-scope { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-group-modes { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 2px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; }
+.rd-editor__scan-group-mode {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-2);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rd-editor__scan-group-mode:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-editor__scan-group-mode--active, .rd-editor__scan-group-mode--active:hover {
+  background: var(--rd-bg-selected);
+  color: var(--rd-text);
+  font-weight: 600;
+}
+.rd-editor__scan-group-mode:focus-visible {
+  outline: 2px solid var(--rd-accent);
+  outline-offset: -2px;
+}
+.rd-editor__scan-group-toggle:focus-visible {
+  outline: 2px solid var(--rd-accent);
+  outline-offset: 2px;
+}
 .rd-editor__scan-error {
   color: var(--rd-text);
   font-size: 12px;
@@ -9388,8 +9657,42 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   background: color-mix(in srgb, var(--rd-err) 8%, transparent);
 }
 .rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
-.rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
-.rd-editor__scan-group-title { font-weight: 600; font-size: 13px; }
+.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
+.rd-editor__scan-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rd-editor__scan-group-toggle:hover { background: var(--rd-bg-hover); }
+.rd-editor__scan-group-arrow { flex: none; width: 14px; color: var(--rd-text-2); font-size: 12px; line-height: 18px; text-align: center; }
+.rd-editor__scan-group-name { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.rd-editor__scan-group-count {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--rd-text-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.rd-editor__scan-group-items { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
+.rd-editor__scan-group-items[hidden] { display: none; }
 .rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
 .rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
 .rd-editor__scan-item .rd-switch__track { margin-top: 3px; width: 34px; height: 19px; }

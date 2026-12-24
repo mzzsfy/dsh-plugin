@@ -294,6 +294,162 @@ test('真实接线:全选只作用于当前显示、隐藏已选仍保留并导�
     '隐藏的已选项随导入提交')
 })
 
+test('真实接线:默认按语言展示,切换按目录分组不改扫描状态也不重新请求', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  let modes = [...doc.querySelectorAll('[data-role="scan-group-mode"]')]
+  assert.deepEqual(modes.map(node => [node.dataset.groupBy, node.textContent, node.getAttribute('aria-pressed')]), [
+    ['language', '按语言', 'true'],
+    ['directory', '按目录', 'false'],
+  ])
+  let groups = [...doc.querySelectorAll('[data-role="scan-group"]')]
+  assert.deepEqual(groups.map(node => node.dataset.kind), ['node', 'python', 'go'])
+  assert.deepEqual(groups.map(node => node.querySelector('.rd-editor__scan-group-name').textContent), ['Node.js', 'Python', 'Go'])
+  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').textContent)), [2, 1, 1])
+  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').textContent), 0),
+    SUGGESTIONS.length, '分组计数总和等于结果条目数')
+
+  const scanBefore = plugin.pageSession.editorScan
+  const resultBefore = scanBefore.result
+  const selectedBefore = [...scanBefore.selected]
+  const scanCallsBefore = scanCalls(plugin).length
+  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
+  modes = [...doc.querySelectorAll('[data-role="scan-group-mode"]')]
+  assert.deepEqual(modes.map(node => node.getAttribute('aria-pressed')), ['false', 'true'])
+  groups = [...doc.querySelectorAll('[data-role="scan-group"]')]
+  assert.deepEqual(groups.map(node => node.querySelector('.rd-editor__scan-group-name').textContent),
+    ['项目根目录', '子目录 app', '子目录 svc', '子目录 tool'])
+  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').textContent)), [1, 1, 1, 1])
+  assert.equal(groups.every(node => node.dataset.groupBy === 'directory'), true)
+  assert.equal(groups.every(node => node.dataset.kind === undefined), true, '目录分组不沿用语言 kind')
+  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').textContent), 0),
+    SUGGESTIONS.length, '切换分组后条目没有增减')
+  assert.equal(scanCalls(plugin).length, scanCallsBefore, '切换分组不发起扫描请求')
+  assert.equal(plugin.pageSession.editorScan, scanBefore, '切换分组不改扫描状态对象')
+  assert.equal(plugin.pageSession.editorScan.result, resultBefore)
+  assert.equal(plugin.pageSession.editorScan.filter, '')
+  assert.deepEqual([...plugin.pageSession.editorScan.selected], selectedBefore)
+})
+
+test('真实接线:按目录分组覆盖根目录与缺失/非法 cwd 的其他兜底', async (t) => {
+  const suggestions = [
+    { key: 'root:empty', kind: 'node', label: 'empty', command: 'npm', args: ['start'], options: { cwd: '' }, source: 'package.json', existing: false },
+    { key: 'root:folder', kind: 'node', label: 'folder', command: 'npm', args: ['run', 'start'], options: { cwd: '${workspaceFolder}' }, source: 'package.json', existing: false },
+    { key: 'root:null', kind: 'node', label: 'null-root', command: 'node', args: ['null.js'], options: { cwd: null }, source: 'package.json', existing: false },
+    { key: 'other:missing', kind: 'node', label: 'missing', command: 'sh', args: ['run.sh'], source: 'Makefile', existing: false },
+    { key: 'other:bad', kind: 'node', label: 'bad', command: 'sh', args: ['bad.sh'], options: { cwd: 42 }, source: 'Makefile', existing: false },
+  ]
+  const fake = board({ scanSuggestions: suggestions })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
+  const groups = [...doc.querySelectorAll('[data-role="scan-group"]')]
+  assert.deepEqual(groups.map(node => node.querySelector('.rd-editor__scan-group-name').textContent), ['项目根目录', '其他'])
+  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').textContent)), [3, 2])
+  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').textContent), 0),
+    suggestions.length)
+  assert.match(groups[0].textContent, /位置：项目根目录/)
+  assert.match(groups[1].textContent, /位置：未分类/)
+})
+
+test('真实接线:折叠不改变选择与导入,折叠时全选仍覆盖折叠项', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
+  const appGroup = () => doc.querySelector('[data-role="scan-group"][data-group-key="directory:relative:app"]')
+  assert.ok(appGroup() !== null)
+  const selectedBefore = [...plugin.pageSession.editorScan.selected]
+  await plugin.click(appGroup().querySelector('[data-role="scan-group-toggle"]'))
+  assert.equal(appGroup().querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+  assert.equal(controlOf(plugin, 'node:app'), null, '折叠组的条目不再展开显示')
+  assert.equal(appGroup().querySelector('[data-role="scan-group-count"]').textContent, '1')
+  assert.deepEqual([...plugin.pageSession.editorScan.selected], selectedBefore, '折叠不改已选集合')
+  assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+
+  await plugin.click(doc.querySelector('[data-role="scan-toggle-all"]'))
+  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['go:tool', 'node:app', 'py:svc'],
+    '全选包含折叠项')
+  assert.equal(doc.querySelector('[data-role="scan-toggle-all"]').textContent, '取消全选')
+  assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+
+  const importBefore = importCalls(plugin).length
+  await plugin.click(doc.querySelector('[data-role="scan-import"]'))
+  await waitFor(plugin, () => importCalls(plugin).length === importBefore + 1
+    && plugin.pageSession.editorScan === null, '折叠状态下导入未完成')
+  assert.deepEqual(JSON.parse(importCalls(plugin).at(-1).body), { keys: ['node:app', 'py:svc', 'go:tool'] },
+    '导入集合包含折叠项')
+})
+
+test('真实接线:筛选自动展开折叠组,清空后恢复筛选前折叠', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  await plugin.click(doc.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]'))
+  assert.equal(doc.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+
+  await plugin.typeInto(doc.querySelector('[data-role="scan-filter"]'), 'app')
+  assert.deepEqual([...doc.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['node', 'python'])
+  let nodeGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+  let pythonGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
+  assert.equal(nodeGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
+    '筛选命中时自动展开筛选前折叠组')
+  assert.equal(nodeGroup.querySelector('[data-scan-key="node:app"]') !== null, true)
+  await plugin.click(pythonGroup.querySelector('[data-role="scan-group-toggle"]'))
+  assert.equal(doc.querySelector('[data-role="scan-group"][data-group-key="language:python"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+  assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+
+  await plugin.typeInto(doc.querySelector('[data-role="scan-filter"]'), 'python')
+  pythonGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
+  assert.equal(pythonGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
+    '筛选文本变化后临时折叠重置')
+  assert.equal(pythonGroup.querySelector('[data-scan-key="py:svc"]') !== null, true)
+
+  await plugin.typeInto(doc.querySelector('[data-role="scan-filter"]'), '')
+  nodeGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+  pythonGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
+  assert.equal(nodeGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false',
+    '清空筛选后恢复筛选前折叠')
+  assert.equal(pythonGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
+    '筛选期临时折叠不写回筛选前状态')
+  assert.equal(nodeGroup.querySelectorAll('[data-role="scan-item"]').length, 0)
+  assert.equal(pythonGroup.querySelectorAll('[data-role="scan-item"]').length, 1)
+  assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+})
+
 test('真实接线:重新扫描保留仍可新增项的选择，新 key 才用默认规则', async (t) => {
   let current = SUGGESTIONS
   const fake = board({ scanSuggestions: () => current })
@@ -858,6 +1014,63 @@ test('真实接线:流式进度更新后关闭面板,迟到结果不写回', asy
   assert.equal(plugin.pageSession.editorScan, null, '关闭后的迟到结果不得写回扫描状态')
   assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
   assert.ok(doc.querySelector('.rd-editor') !== null)
+})
+
+test('真实接线:关闭扫描后迟到结果不恢复,折叠清空但分组方式保留', async (t) => {
+  const fake = board()
+  const stream = ndjsonStream()
+  let scanCount = 0
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: args => {
+      if (args.path !== '/configs/scan') return fake.routes(args)
+      scanCount += 1
+      return scanCount === 2 ? stream.response : fake.routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
+  let rootGroup = doc.querySelector('[data-role="scan-group"][data-group-key="directory:root"]')
+  assert.ok(rootGroup !== null)
+  await plugin.click(rootGroup.querySelector('[data-role="scan-group-toggle"]'))
+  assert.equal(doc.querySelector('[data-role="scan-group"][data-group-key="directory:root"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+
+  await plugin.click(doc.querySelector('[data-role="scan-rescan"]'))
+  await waitFor(plugin, () => scanCalls(plugin).length === 2
+    && plugin.pageSession.editorScan?.loading === true, '流式重扫未进入加载态')
+  stream.send(JSON.stringify({
+    kind: 'progress',
+    progress: { dir: 'apps/web', scannedDirs: 5, discovered: 1, elapsedMs: 600 },
+  }) + '\n')
+  await waitFor(plugin, () => doc.querySelector('[data-role="scan-progress"]') !== null, '重扫进度帧未出现')
+  await plugin.click(doc.querySelector('[data-role="scan-close"]'))
+  assert.equal(plugin.pageSession.editorScan, null)
+  stream.send(JSON.stringify({
+    kind: 'result',
+    result: { ok: true, workspace: '/work/a', suggestions: SUGGESTIONS, truncated: false, summary: {}, limits: {} },
+  }) + '\n')
+  stream.close()
+  await new Promise(resolve => setImmediate(resolve))
+  await plugin.refresh()
+  assert.equal(plugin.pageSession.editorScan, null, '关闭后的迟到结果不得恢复扫描状态')
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+
+  await plugin.click(doc.querySelector('[data-editor-action="scan"]'))
+  await waitFor(plugin, () => doc.querySelector('[data-role="scan-group-toggle"]') !== null
+    && plugin.pageSession.editorScan?.loading === false, '重新打开扫描失败')
+  assert.equal(scanCalls(plugin).length, 3)
+  assert.equal(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').getAttribute('aria-pressed'), 'true',
+    '扫描关闭后保留分组方式')
+  assert.equal([...doc.querySelectorAll('[data-role="scan-group-toggle"]')].every(node => node.getAttribute('aria-expanded') === 'true'), true,
+    '重新打开后折叠状态已清空')
+  assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]'), null)
+  rootGroup = doc.querySelector('[data-role="scan-group"][data-group-key="directory:root"]')
+  assert.ok(rootGroup !== null)
 })
 
 test('真实接线:非 ndjson 的 Response 仍按 JSON 读取', async (t) => {

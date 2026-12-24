@@ -57,7 +57,7 @@ test('默认勾选:已存在与明确未选的不选,缺字段默认选,空值�
   assert.deepEqual(defaultSelectedKeys({}), [])
 })
 
-test('分组:按固定类型顺序,未知排最后且保持组内返回顺序,空结果安全', () => {
+test('分组:已知类型固定顺序,未登记类型其次,其他兜底最后且保持组内顺序', () => {
   const result = {
     suggestions: [
       { key: 'py-1', kind: 'python' },
@@ -71,9 +71,10 @@ test('分组:按固定类型顺序,未知排最后且保持组内返回顺序,�
     ],
   }
   const groups = scanGroups(result)
-  assert.deepEqual(groups.map(group => group.kind), ['node', 'python', 'go', 'zig', 'unknown', 'cobol'])
+  assert.deepEqual(groups.map(group => group.kind), ['node', 'python', 'go', 'zig', 'cobol', 'unknown'])
   assert.deepEqual(groups.find(group => group.kind === 'node').suggestions.map(item => item.key), ['node-1', 'node-2'])
   assert.deepEqual(groups.find(group => group.kind === 'zig').suggestions.map(item => item.key), ['zig-1', 'zig-2'])
+  assert.equal(groups.find(group => group.kind === 'unknown').label, '其他')
   assert.deepEqual(scanGroups(null), [])
   assert.deepEqual(scanGroups({ suggestions: [] }), [])
   assert.deepEqual(scanGroups({ suggestions: [null, 'x'] }), [])
@@ -460,6 +461,41 @@ const idleScan = (patch = {}) => ({
   ...patch,
 })
 
+const groupingScanResult = {
+  ok: true,
+  workspace: '/work/a',
+  suggestions: [
+    {
+      key: 'node:root', kind: 'node', label: 'root', command: 'npm', args: ['start'],
+      options: { cwd: '' }, source: 'package.json', existing: false, selected: false,
+    },
+    {
+      key: 'node:old', kind: 'node', label: 'old', command: 'node', args: ['old.js'],
+      options: { cwd: null }, source: 'package.json', existing: true, selected: false,
+      existingConfigId: 'cfg-a', existingLabel: '已有配置',
+    },
+    {
+      key: 'py:web', kind: 'python', label: 'web', command: 'uvicorn', args: ['main:app'],
+      options: { cwd: '${workspaceFolder}/apps/web' }, source: 'pyproject.toml', existing: false, selected: false,
+    },
+    {
+      key: 'go:ext', kind: 'go', label: 'tool', command: 'go', args: ['run', '.'],
+      options: { cwd: '/outside/tool' }, source: 'go.mod', existing: false, selected: false,
+    },
+    {
+      key: 'sh:missing', kind: '', label: 'script', command: 'sh', args: ['run.sh'],
+      source: 'Makefile', existing: false, selected: false,
+    },
+    {
+      key: 'sh:bad', kind: 'shell', label: 'bad', command: 'sh', args: ['bad.sh'],
+      options: { cwd: 42 }, source: 'Makefile', existing: false, selected: false,
+    },
+  ],
+  truncated: false,
+  summary: {},
+  limits: {},
+}
+
 test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮', async () => {
   const view = await mountEditor()
   try {
@@ -565,6 +601,222 @@ test('扫描面板:筛选只影响显示,空匹配、清除恢复与全选文案
 
     await view.render(buildState(), { scan: idleScan({ loading: true, result: null, selected: new Set(), filter: 'go' }) })
     assert.equal(view.container.querySelector('[data-role="scan-filter"]').disabled, true)
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描分组:默认按语言,可切到按目录并显示完整标签与计数', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: groupingScanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    const modeContainer = panel.querySelector('[role="group"][aria-label="分组方式"]')
+    assert.ok(modeContainer !== null)
+    let modes = [...modeContainer.querySelectorAll('[data-role="scan-group-mode"]')]
+    assert.deepEqual(modes.map(node => [node.dataset.groupBy, node.textContent, node.getAttribute('aria-pressed')]), [
+      ['language', '按语言', 'true'],
+      ['directory', '按目录', 'false'],
+    ])
+
+    const labelsOf = currentPanel => [...currentPanel.querySelectorAll('[data-role="scan-group"] .rd-editor__scan-group-name')]
+      .map(node => node.textContent)
+    const countsOf = currentPanel => [...currentPanel.querySelectorAll('[data-role="scan-group"] [data-role="scan-group-count"]')]
+      .map(node => Number(node.textContent))
+    let groups = [...panel.querySelectorAll('[data-role="scan-group"]')]
+    assert.deepEqual(groups.map(node => node.dataset.groupBy), ['language', 'language', 'language', 'language', 'language'])
+    assert.deepEqual(groups.map(node => node.dataset.kind), ['node', 'python', 'go', 'shell', 'unknown'])
+    assert.deepEqual(labelsOf(panel), ['Node.js', 'Python', 'Go', 'shell', '其他'])
+    assert.deepEqual(countsOf(panel), [2, 1, 1, 1, 1])
+    assert.equal(countsOf(panel).reduce((total, count) => total + count, 0), groupingScanResult.suggestions.length)
+
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').click()
+    })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    modes = [...panel.querySelectorAll('[data-role="scan-group-mode"]')]
+    assert.deepEqual(modes.map(node => node.getAttribute('aria-pressed')), ['false', 'true'])
+    groups = [...panel.querySelectorAll('[data-role="scan-group"]')]
+    assert.deepEqual(groups.map(node => node.dataset.groupBy), ['directory', 'directory', 'directory', 'directory'])
+    assert.equal(groups.every(node => node.dataset.kind === undefined), true, '目录组不沿用语言 kind')
+    assert.deepEqual(labelsOf(panel), ['项目根目录', '子目录 apps/web', '外部目录 /outside/tool', '其他'])
+    assert.deepEqual(countsOf(panel), [2, 1, 1, 2])
+    assert.equal(countsOf(panel).reduce((total, count) => total + count, 0), groupingScanResult.suggestions.length)
+    assert.equal(panel.querySelectorAll('[data-role="scan-item"]').length, groupingScanResult.suggestions.length)
+    assert.match(panel.querySelector('[data-role="scan-group"][data-group-key="directory:other"]').textContent, /位置：未分类/)
+    assert.deepEqual(view.calls, [], '切换分组不触发扫描动作')
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描分组:折叠隐藏组内条目并保留计数,提示全选范围', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: groupingScanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    let group = panel.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+    let toggle = group.querySelector('[data-role="scan-group-toggle"]')
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+    assert.equal(toggle.getAttribute('aria-label'), 'Node.js，2 项')
+    assert.equal(toggle.querySelector('.rd-editor__scan-group-arrow').getAttribute('aria-hidden'), 'true')
+    let bodyId = toggle.getAttribute('aria-controls')
+    let body = view.dom.document.getElementById(bodyId)
+    assert.ok(body !== null)
+    assert.equal(body.hidden, false)
+    assert.equal(group.querySelectorAll('[data-role="scan-item"]').length, 2)
+
+    await view.React.act(async () => toggle.click())
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    group = panel.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+    toggle = group.querySelector('[data-role="scan-group-toggle"]')
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+    assert.equal(group.querySelector('[data-role="scan-group-count"]').textContent, '2')
+    body = view.dom.document.getElementById(toggle.getAttribute('aria-controls'))
+    assert.equal(body.hidden, true)
+    assert.equal(group.querySelectorAll('[data-role="scan-item"]').length, 0)
+    assert.equal(panel.querySelectorAll('[data-role="scan-item"]').length, 4)
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+
+    await view.React.act(async () => toggle.click())
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    group = panel.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+    toggle = group.querySelector('[data-role="scan-group-toggle"]')
+    body = view.dom.document.getElementById(toggle.getAttribute('aria-controls'))
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+    assert.equal(body.hidden, false)
+    assert.equal(group.querySelectorAll('[data-role="scan-item"]').length, 2)
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]'), null)
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描分组:筛选自动展开命中组,筛选期折叠在清空后恢复原状', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: scanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').click()
+    })
+
+    await view.render(buildState(), { scan: idleScan({ result: scanResult, filter: 'app' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    let nodeGroup = panel.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+    let pythonGroup = panel.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
+    assert.equal(nodeGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
+      '筛选命中时，筛选前折叠的组自动展开')
+    assert.equal(nodeGroup.querySelector('[data-scan-key="node:app"]') !== null, true)
+    assert.equal(pythonGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true')
+
+    await view.React.act(async () => {
+      pythonGroup.querySelector('[data-role="scan-group-toggle"]').click()
+    })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.equal(panel.querySelector('[data-role="scan-group"][data-group-key="language:python"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+
+    await view.render(buildState(), { scan: idleScan({ result: scanResult, filter: 'python' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    pythonGroup = panel.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
+    assert.equal(pythonGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
+      '筛选文本变化后临时折叠重置')
+    assert.equal(pythonGroup.querySelector('[data-scan-key="py:svc"]') !== null, true)
+
+    await view.render(buildState(), { scan: idleScan({ result: scanResult, filter: '' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    nodeGroup = panel.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+    pythonGroup = panel.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
+    assert.equal(nodeGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false',
+      '清空筛选后恢复筛选前折叠')
+    assert.equal(nodeGroup.querySelectorAll('[data-role="scan-item"]').length, 0)
+    assert.equal(pythonGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
+      '筛选期临时折叠不写回筛选前状态')
+    assert.equal(pythonGroup.querySelectorAll('[data-role="scan-item"]').length, 1)
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描分组:不同分组方式的折叠互不覆盖', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: groupingScanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').click()
+    })
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').click()
+    })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    let rootGroup = panel.querySelector('[data-role="scan-group"][data-group-key="directory:root"]')
+    assert.equal(rootGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true')
+    await view.React.act(async () => {
+      rootGroup.querySelector('[data-role="scan-group-toggle"]').click()
+    })
+
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group-mode"][data-group-by="language"]').click()
+    })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.equal(panel.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').click()
+    })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    rootGroup = panel.querySelector('[data-role="scan-group"][data-group-key="directory:root"]')
+    assert.equal(rootGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描分组:关闭扫描清空折叠但保留分组方式', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: groupingScanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').click()
+    })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group"][data-group-key="directory:root"] [data-role="scan-group-toggle"]').click()
+    })
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]') !== null, true)
+
+    await view.render(buildState(), { scan: null })
+    assert.equal(view.container.querySelector('[data-role="editor-scan"]'), null)
+    await view.render(buildState(), { scan: idleScan({ result: groupingScanResult, selected: new Set() }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.equal(panel.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').getAttribute('aria-pressed'), 'true')
+    assert.equal([...panel.querySelectorAll('[data-role="scan-group-toggle"]')].every(node => node.getAttribute('aria-expanded') === 'true'), true)
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]'), null)
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描分组:重新扫描保留仍存在组的折叠', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: groupingScanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    await view.React.act(async () => {
+      panel.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').click()
+    })
+    assert.equal(panel.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+
+    await view.render(buildState(), { scan: idleScan({ loading: true, result: null, selected: new Set() }) })
+    await view.render(buildState(), { scan: idleScan({ result: { ...groupingScanResult, truncated: true }, selected: new Set() }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    const nodeGroup = panel.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
+    assert.equal(nodeGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+    assert.equal(nodeGroup.querySelector('[data-role="scan-group-count"]').textContent, '2')
+    assert.equal(panel.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
   } finally {
     await view.dispose()
   }

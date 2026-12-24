@@ -19,6 +19,16 @@ export const SCAN_KIND_LABELS = Object.freeze({
 })
 
 const KIND_ORDER = Object.freeze(Object.keys(SCAN_KIND_LABELS))
+const WORKSPACE_FOLDER_TOKEN = '${workspaceFolder}'
+const DIRECTORY_GROUP_ORDER = Object.freeze(['root', 'relative', 'external', 'other'])
+export const SCAN_GROUP_BY_LANGUAGE = 'language'
+export const SCAN_GROUP_BY_DIRECTORY = 'directory'
+export const SCAN_GROUP_MODES = Object.freeze([SCAN_GROUP_BY_LANGUAGE, SCAN_GROUP_BY_DIRECTORY])
+export const SCAN_GROUP_MODE_LABELS = Object.freeze({
+  [SCAN_GROUP_BY_LANGUAGE]: '按语言',
+  [SCAN_GROUP_BY_DIRECTORY]: '按目录',
+})
+export const DEFAULT_SCAN_GROUP_MODE = SCAN_GROUP_BY_LANGUAGE
 
 const IMPORT_FAILURE_TEXTS = Object.freeze({
   'scan-selection-changed': '识别结果已变化，请重新识别',
@@ -47,6 +57,10 @@ const SCAN_FAILURE_TEXTS = Object.freeze({
 function suggestionsOf(result) {
   if (!Array.isArray(result?.suggestions)) return []
   return result.suggestions.filter(item => item !== null && typeof item === 'object')
+}
+
+function kindLabelOf(kind) {
+  return Object.hasOwn(SCAN_KIND_LABELS, kind) ? SCAN_KIND_LABELS[kind] : kind
 }
 
 function keyOf(suggestion) {
@@ -81,7 +95,8 @@ function searchableTextOf(suggestion, workspace) {
   const args = Array.isArray(suggestion?.args) ? suggestion.args : []
   const source = suggestion?.source ?? ''
   const location = scanLocationLabel(workspace, suggestion?.options?.cwd)
-  return [label, command, ...args, source, location, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)]
+  const cwd = typeof suggestion?.options?.cwd === 'string' ? suggestion.options.cwd : ''
+  return [label, command, ...args, source, location, cwd, kindLabelOf(kind), kind, scanCommandPreview(suggestion)]
     .filter(value => value !== null && value !== undefined && value !== '')
     .map(value => String(value))
     .join(' ')
@@ -92,8 +107,15 @@ function normalizedFilter(query) {
   return typeof query === 'string' ? query.trim().toLowerCase() : ''
 }
 
-export function scanFilterGroups(result, query) {
-  const groups = scanGroups(result)
+function filteredSuggestionsOf(result, query) {
+  const suggestions = suggestionsOf(result)
+  const needle = normalizedFilter(query)
+  if (needle === '') return suggestions
+  return suggestions.filter(suggestion => searchableTextOf(suggestion, result?.workspace).includes(needle))
+}
+
+export function scanFilterGroups(result, query, groupBy = DEFAULT_SCAN_GROUP_MODE) {
+  const groups = scanGroups(result, groupBy)
   const needle = normalizedFilter(query)
   if (needle === '') return groups
   const filtered = []
@@ -104,24 +126,164 @@ export function scanFilterGroups(result, query) {
   return filtered
 }
 
-export function scanGroups(result) {
+function languageGroupOf(suggestion) {
+  const raw = typeof suggestion?.kind === 'string' ? suggestion.kind.trim() : ''
+  const kind = raw === '' || raw === 'unknown' ? 'unknown' : raw
+  return {
+    key: `language:${kind}`,
+    kind,
+    label: kind === 'unknown' ? '其他' : kindLabelOf(kind),
+  }
+}
+
+function groupSuggestionsByLanguage(suggestions) {
   const byKind = new Map()
-  for (const suggestion of suggestionsOf(result)) {
-    const kind = typeof suggestion.kind === 'string' && suggestion.kind !== '' ? suggestion.kind : 'unknown'
-    const items = byKind.get(kind)
-    if (items === undefined) byKind.set(kind, [suggestion])
-    else items.push(suggestion)
+  for (const suggestion of suggestions) {
+    const group = languageGroupOf(suggestion)
+    const entry = byKind.get(group.kind)
+    if (entry === undefined) byKind.set(group.kind, { ...group, suggestions: [suggestion] })
+    else entry.suggestions.push(suggestion)
   }
   const groups = []
   for (const kind of KIND_ORDER) {
-    const suggestions = byKind.get(kind)
-    if (suggestions !== undefined) groups.push({ kind, label: SCAN_KIND_LABELS[kind], suggestions })
+    const group = byKind.get(kind)
+    if (group !== undefined) groups.push(group)
   }
-  for (const [kind, suggestions] of byKind) {
-    if (KIND_ORDER.includes(kind)) continue
-    groups.push({ kind, label: SCAN_KIND_LABELS[kind] ?? kind, suggestions })
+  for (const [kind, group] of byKind) {
+    if (KIND_ORDER.includes(kind) || kind === 'unknown') continue
+    groups.push(group)
   }
-  return groups
+  const unknown = byKind.get('unknown')
+  if (unknown !== undefined) groups.push(unknown)
+  const usedLabels = new Set()
+  return groups.map(group => {
+    let label = group.label
+    if (usedLabels.has(label)) {
+      const suffix = group.kind === 'unknown' ? '未识别' : group.kind
+      label = `${group.label}（${suffix}）`
+      let index = 2
+      while (usedLabels.has(label)) {
+        label = `${group.label}（${suffix} ${index}）`
+        index += 1
+      }
+    }
+    usedLabels.add(label)
+    return label === group.label ? group : { ...group, label }
+  })
+}
+
+function scanPathOf(value) {
+  const text = value.trim()
+  const windows = text.includes('\\') || /^[A-Za-z]:/.test(text)
+  const normalized = text.replaceAll('\\', '/')
+  const drive = /^[A-Za-z]:/.exec(normalized)
+  const prefix = drive === null ? '' : drive[0]
+  const rest = prefix === '' ? normalized : normalized.slice(prefix.length)
+  const absolute = rest.startsWith('/')
+  const segments = []
+  let escaped = false
+  for (const segment of rest.split('/')) {
+    if (segment === '' || segment === '.') continue
+    if (segment === '..') {
+      if (segments.length > 0 && segments[segments.length - 1] !== '..') segments.pop()
+      else if (!absolute && prefix === '') {
+        segments.push(segment)
+        escaped = true
+      }
+      continue
+    }
+    segments.push(segment)
+  }
+  const joined = segments.join('/')
+  let path
+  if (prefix !== '') path = `${prefix}/${joined}`
+  else if (absolute) path = joined === '' ? '/' : `/${joined}`
+  else path = joined === '' ? '.' : joined
+  return { path, prefix, absolute: absolute || prefix !== '', escaped, windows }
+}
+
+function locationDescriptor(workspace, cwd) {
+  if (cwd === null) return { kind: 'root' }
+  if (typeof cwd !== 'string') return { kind: 'unknown' }
+  const raw = cwd.trim()
+  if (raw === '' || raw === WORKSPACE_FOLDER_TOKEN) return { kind: 'root' }
+  const root = typeof workspace === 'string' && workspace.trim() !== '' ? scanPathOf(workspace) : null
+  if (raw.startsWith(`${WORKSPACE_FOLDER_TOKEN}/`) || raw.startsWith(`${WORKSPACE_FOLDER_TOKEN}\\`)) {
+    const relative = scanPathOf(raw.slice(WORKSPACE_FOLDER_TOKEN.length + 1).replace(/^[\\/]+/, ''))
+    if (relative.absolute || relative.prefix !== '' || relative.escaped) return { kind: 'unknown' }
+    const windows = root?.windows === true || relative.windows
+    return relative.path === '.' ? { kind: 'root' } : { kind: 'relative', path: relative.path, windows }
+  }
+  const resolved = scanPathOf(raw)
+  if (root !== null) {
+    const windows = root.windows || resolved.windows
+    const rootKey = windows ? root.path.toLowerCase() : root.path
+    const resolvedKey = windows ? resolved.path.toLowerCase() : resolved.path
+    if (rootKey === resolvedKey) return { kind: 'root' }
+    const rootPrefix = root.path.endsWith('/') ? root.path : `${root.path}/`
+    const rootPrefixKey = windows ? rootPrefix.toLowerCase() : rootPrefix
+    if (resolvedKey.startsWith(rootPrefixKey)) {
+      const relativePath = resolved.path.slice(rootPrefix.length)
+      return relativePath === '' ? { kind: 'root' } : { kind: 'relative', path: relativePath, windows }
+    }
+  }
+  if (resolved.absolute) return { kind: 'external', path: resolved.path }
+  if (resolved.escaped) return { kind: 'unknown' }
+  return resolved.path === '.'
+    ? { kind: 'root' }
+    : { kind: 'relative', path: resolved.path, windows: root?.windows === true || resolved.windows }
+}
+
+function directoryGroupOf(suggestion, workspace) {
+  const cwd = suggestion?.options?.cwd
+  const descriptor = locationDescriptor(workspace, cwd)
+  if (descriptor.kind === 'unknown') {
+    return { key: 'directory:other', label: '其他', category: 'other', sort: '' }
+  }
+  if (descriptor.kind === 'root') {
+    return { key: 'directory:root', label: '项目根目录', category: 'root', sort: '' }
+  }
+  if (descriptor.kind === 'relative') {
+    const canonical = descriptor.windows ? descriptor.path.toLowerCase() : descriptor.path
+    return { key: `directory:relative:${canonical}`, label: `子目录 ${descriptor.path}`, category: 'relative', sort: canonical }
+  }
+  const canonical = descriptor.windows ? descriptor.path.toLowerCase() : descriptor.path
+  return { key: `directory:external:${canonical}`, label: `外部目录 ${descriptor.path}`, category: 'external', sort: canonical }
+}
+
+function compareDirectoryPath(left, right) {
+  const leftParts = left.split(/[\\/]+/)
+  const rightParts = right.split(/[\\/]+/)
+  const length = Math.min(leftParts.length, rightParts.length)
+  for (let index = 0; index < length; index += 1) {
+    if (leftParts[index] === rightParts[index]) continue
+    return leftParts[index] < rightParts[index] ? -1 : 1
+  }
+  return leftParts.length - rightParts.length
+}
+
+function groupSuggestionsByDirectory(suggestions, workspace) {
+  const byKey = new Map()
+  for (const suggestion of suggestions) {
+    const meta = directoryGroupOf(suggestion, workspace)
+    const entry = byKey.get(meta.key)
+    if (entry === undefined) byKey.set(meta.key, { ...meta, suggestions: [suggestion] })
+    else entry.suggestions.push(suggestion)
+  }
+  return [...byKey.values()]
+    .sort((left, right) => {
+      const categoryOrder = DIRECTORY_GROUP_ORDER.indexOf(left.category) - DIRECTORY_GROUP_ORDER.indexOf(right.category)
+      if (categoryOrder !== 0) return categoryOrder
+      return compareDirectoryPath(left.sort, right.sort)
+    })
+    .map(group => ({ key: group.key, label: group.label, suggestions: group.suggestions }))
+}
+
+export function scanGroups(result, groupBy = DEFAULT_SCAN_GROUP_MODE) {
+  const suggestions = suggestionsOf(result)
+  return groupBy === SCAN_GROUP_BY_DIRECTORY
+    ? groupSuggestionsByDirectory(suggestions, result?.workspace)
+    : groupSuggestionsByLanguage(suggestions)
 }
 
 function diagnosticCount(value) {
@@ -142,8 +304,7 @@ export function scanSelectableKeys(result) {
 }
 
 export function scanVisibleSelectableKeys(result, query) {
-  const groups = scanFilterGroups(result, query)
-  return scanSelectableKeys({ suggestions: groups.flatMap(group => group.suggestions) })
+  return scanSelectableKeys({ suggestions: filteredSuggestionsOf(result, query) })
 }
 
 export function selectedKeysAfterRescan(previousResult, previousSelected, nextResult) {
@@ -195,27 +356,11 @@ export function scanStatusText(result, selectedCount, { filterActive = false, vi
 }
 
 export function scanLocationLabel(workspace, cwd) {
-  const raw = typeof cwd === 'string' ? cwd.trim() : ''
-  const root = typeof workspace === 'string' ? workspace.trim().replace(/[\\/]+$/, '') : ''
-  const workspaceFolder = '${workspaceFolder}'
-  if (raw === '' || raw === workspaceFolder) return '项目根目录'
-  let rel = null
-  if (raw.startsWith(`${workspaceFolder}/`) || raw.startsWith(`${workspaceFolder}\\`)) {
-    rel = raw.slice(workspaceFolder.length + 1)
-  } else if (root !== '') {
-    const normalized = raw.replace(/[\\/]+$/, '')
-    if (normalized === root) return '项目根目录'
-    const separator = root.includes('\\') ? '\\' : '/'
-    const prefix = `${root}${separator}`
-    if (normalized.startsWith(prefix)) rel = normalized.slice(prefix.length)
-  }
-  if (rel === null) {
-    const absolute = /^([A-Za-z]:[\\/]|[\\/])/.test(raw)
-    if (!absolute) rel = raw
-  }
-  if (rel === null) return raw
-  const normalizedRel = rel.replaceAll('\\', '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '')
-  return normalizedRel === '' || normalizedRel === '.' ? '项目根目录' : `子目录 ${normalizedRel}`
+  const descriptor = locationDescriptor(workspace, cwd)
+  if (descriptor.kind === 'unknown') return '未分类'
+  if (descriptor.kind === 'root') return '项目根目录'
+  if (descriptor.kind === 'relative') return `子目录 ${descriptor.path}`
+  return descriptor.path
 }
 
 function progressCount(value) {

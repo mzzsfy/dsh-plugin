@@ -21,6 +21,11 @@ import { createSdkFields } from './client-sdk-fields.js'
 import { resolveSdkCommand } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
 import {
+  DEFAULT_SCAN_GROUP_MODE,
+  SCAN_GROUP_BY_DIRECTORY,
+  SCAN_GROUP_BY_LANGUAGE,
+  SCAN_GROUP_MODE_LABELS,
+  SCAN_GROUP_MODES,
   scanAllSelectedKeys,
   scanCommandPreview,
   scanFilterGroups,
@@ -110,12 +115,28 @@ function importSuccessNode(h, { count, busy, onDone }) {
   ])
 }
 
-function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
+function scanPanelNode(h, {
+  scan,
+  groupBy,
+  collapsedKeys,
+  onManual,
+  onRescan,
+  onClose,
+  onToggle,
+  onToggleAll,
+  onFilter,
+  onImport,
+  onGroupBy,
+  onToggleGroup,
+}) {
   const result = scan.result ?? null
   const selected = new Set(scan.selected ?? [])
   const rawFilter = typeof scan.filter === 'string' ? scan.filter : ''
   const filterActive = rawFilter.trim() !== ''
-  const groups = scanFilterGroups(result, rawFilter)
+  const activeGroupBy = SCAN_GROUP_MODES.includes(groupBy) ? groupBy : DEFAULT_SCAN_GROUP_MODE
+  const groups = scanFilterGroups(result, rawFilter, activeGroupBy)
+  const collapsed = new Set(Array.isArray(collapsedKeys) ? collapsedKeys : [])
+  const hasCollapsedItems = groups.some(group => collapsed.has(group.key) && group.suggestions.length > 0)
   const visibleCount = groups.reduce((total, group) => total + group.suggestions.length, 0)
   const selectable = new Set(scanSelectableKeys(result))
   const visibleSelectable = new Set(scanVisibleSelectableKeys(result, rawFilter))
@@ -126,10 +147,39 @@ function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggl
   const busy = scan.busy === true
   const loading = scan.loading === true
   const suggestions = []
-  for (const group of groups) {
-    suggestions.push(h('div', { key: `group-${group.kind}`, className: 'rd-editor__scan-group', 'data-role': 'scan-group', 'data-kind': group.kind }, [
-      h('div', { key: 'title', className: 'rd-editor__scan-group-title' }, group.label),
-      ...group.suggestions.map((suggestion, index) => {
+  for (const [groupIndex, group] of groups.entries()) {
+    const groupCollapsed = collapsed.has(group.key)
+    const groupBodyId = `rd-scan-group-body-${groupIndex}`
+    const groupProps = {
+      key: `group-${activeGroupBy}-${group.key}`,
+      className: 'rd-editor__scan-group',
+      'data-role': 'scan-group',
+      'data-group-by': activeGroupBy,
+      'data-group-key': group.key,
+    }
+    if (activeGroupBy === SCAN_GROUP_BY_LANGUAGE) groupProps['data-kind'] = group.kind
+    suggestions.push(h('div', groupProps, [
+      h('button', {
+        key: 'toggle',
+        type: 'button',
+        className: 'rd-editor__scan-group-toggle',
+        'data-role': 'scan-group-toggle',
+        'data-group-key': group.key,
+        'aria-expanded': groupCollapsed ? 'false' : 'true',
+        'aria-controls': groupBodyId,
+        'aria-label': `${group.label}，${group.suggestions.length} 项`,
+        onClick: () => onToggleGroup?.(group.key),
+      }, [
+        h('span', { key: 'arrow', className: 'rd-editor__scan-group-arrow', 'aria-hidden': 'true' }, groupCollapsed ? '▸' : '▾'),
+        h('span', { key: 'name', className: 'rd-editor__scan-group-name' }, group.label),
+        h('span', { key: 'count', className: 'rd-editor__scan-group-count', 'data-role': 'scan-group-count' }, String(group.suggestions.length)),
+      ]),
+      h('div', {
+        key: 'items',
+        id: groupBodyId,
+        className: 'rd-editor__scan-group-items',
+        hidden: groupCollapsed ? true : undefined,
+      }, groupCollapsed ? null : group.suggestions.map((suggestion, index) => {
         const key = typeof suggestion.key === 'string' ? suggestion.key : ''
         const existing = suggestion.existing === true
         const label = suggestion.label ?? suggestion.key ?? ''
@@ -178,7 +228,7 @@ function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggl
           h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
           main,
         ])
-      }),
+      })),
     ]))
   }
   const hasResultItems = (result?.suggestions?.length ?? 0) > 0
@@ -231,7 +281,24 @@ function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggl
         filterActive ? h('span', {
           key: 'scope', className: 'rd-editor__scan-filter-scope', 'data-role': 'scan-filter-scope',
         }, '全选只作用于当前显示项') : null,
+        hasCollapsedItems ? h('span', {
+          key: 'collapsed-scope', className: 'rd-editor__scan-collapse-scope', 'data-role': 'scan-collapse-scope',
+        }, '全选包含已折叠项') : null,
       ]),
+      h('div', {
+        key: 'group-modes',
+        className: 'rd-editor__scan-group-modes',
+        role: 'group',
+        'aria-label': '分组方式',
+      }, SCAN_GROUP_MODES.map(mode => h('button', {
+        key: mode,
+        type: 'button',
+        className: `rd-editor__scan-group-mode${mode === activeGroupBy ? ' rd-editor__scan-group-mode--active' : ''}`,
+        'data-role': 'scan-group-mode',
+        'data-group-by': mode,
+        'aria-pressed': mode === activeGroupBy ? 'true' : 'false',
+        onClick: () => onGroupBy?.(mode),
+      }, SCAN_GROUP_MODE_LABELS[mode]))),
       scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null,
       scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null,
       ...suggestions,
@@ -713,6 +780,24 @@ export function createEditorView(h, hooks = {}) {
     const [refreshing, setRefreshing] = useState(false)
     const [catalogError, setCatalogError] = useState(false)
     const [deletion, setDeletion] = useState(null)
+    const [scanGroupBy, setScanGroupBy] = useState(DEFAULT_SCAN_GROUP_MODE)
+    const [scanCollapsed, setScanCollapsed] = useState({
+      [SCAN_GROUP_BY_LANGUAGE]: [],
+      [SCAN_GROUP_BY_DIRECTORY]: [],
+    })
+    const [scanFilterCollapsed, setScanFilterCollapsed] = useState([])
+    const activeScanFilter = typeof activeScan?.filter === 'string' ? activeScan.filter : ''
+    useEffect?.(() => {
+      setScanFilterCollapsed(prev => Array.isArray(prev) && prev.length > 0 ? [] : prev)
+    }, [activeScanFilter])
+    useEffect?.(() => {
+      if (scanOpen) return
+      setScanCollapsed(prev => {
+        const hasAny = SCAN_GROUP_MODES.some(mode => Array.isArray(prev?.[mode]) && prev[mode].length > 0)
+        return hasAny ? { [SCAN_GROUP_BY_LANGUAGE]: [], [SCAN_GROUP_BY_DIRECTORY]: [] } : prev
+      })
+      setScanFilterCollapsed(prev => Array.isArray(prev) && prev.length > 0 ? [] : prev)
+    }, [scanOpen])
     const dialog = hooks.useRef?.(null)
     const manageButton = hooks.useRef?.(null)
     const finishManagement = async () => {
@@ -1190,9 +1275,36 @@ export function createEditorView(h, hooks = {}) {
       }, '复制'),
     ]))
 
+    const scanFilterActive = activeScanFilter.trim() !== ''
+    const activeScanGroupBy = SCAN_GROUP_MODES.includes(scanGroupBy) ? scanGroupBy : DEFAULT_SCAN_GROUP_MODE
+    const activeCollapsedKeys = scanFilterActive
+      ? (Array.isArray(scanFilterCollapsed) ? scanFilterCollapsed : [])
+      : (Array.isArray(scanCollapsed?.[activeScanGroupBy]) ? scanCollapsed[activeScanGroupBy] : [])
+    const changeScanGroupBy = mode => {
+      if (!SCAN_GROUP_MODES.includes(mode) || mode === activeScanGroupBy) return
+      setScanGroupBy(mode)
+    }
+    const toggleScanGroup = key => {
+      if (typeof key !== 'string' || key === '' || activeScan === null) return
+      if (scanFilterActive) {
+        setScanFilterCollapsed(prev => {
+          const current = Array.isArray(prev) ? prev : []
+          return current.includes(key) ? current.filter(item => item !== key) : [...current, key]
+        })
+        return
+      }
+      setScanCollapsed(prev => {
+        const current = Array.isArray(prev?.[activeScanGroupBy]) ? prev[activeScanGroupBy] : []
+        const next = current.includes(key) ? current.filter(item => item !== key) : [...current, key]
+        return { ...(prev ?? {}), [activeScanGroupBy]: next }
+      })
+    }
+
     const scanNode = activeScan
       ? scanPanelNode(h, {
         scan: activeScan,
+        groupBy: activeScanGroupBy,
+        collapsedKeys: activeCollapsedKeys,
         onManual: () => {
           onScanClose?.()
           create()
@@ -1203,6 +1315,8 @@ export function createEditorView(h, hooks = {}) {
         onToggleAll: onScanToggleAll,
         onFilter: onScanFilter,
         onImport: onScanImport,
+        onGroupBy: changeScanGroupBy,
+        onToggleGroup: toggleScanGroup,
       })
       : null
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
