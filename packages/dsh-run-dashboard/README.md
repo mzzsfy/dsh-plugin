@@ -99,6 +99,12 @@
 
 例如 Node.js 填写入口脚本和程序参数；Java 主类模式填写类路径和主类，需要编译时在准备步骤中加入模板构建，填写源文件和输出目录，将输出目录加入类路径。Go、C、C++ 等填写源文件和可执行文件路径，在准备步骤中加入模板构建；在类 Unix 环境运行当前目录中的产物要写 `./程序名`。本机结构化参数直接传给程序，通用 Windows 命令通过批处理脚本执行，容器命令由目标内的 `sh -lc` 执行。
 
+### 扫描工作区
+
+运行配置编辑器里点「扫描工作区」，只读扫描当前工作区，按工程类型列出可生成的配置建议；默认勾选尚未存在的建议，勾选后点「添加所选」批量写入。已存在的语义配置不会重复添加；建议名与现有配置或任务重名时自动使用「原名 副本」系列名称。扫描受目录深度、目录数、工程数、建议数与清单大小上限约束，超限时会提示结果被截断，工作区本身不可读时会显示失败原因。读取当前配置时沿用工作区既有迁移流程。
+
+扫描只生成通用命令配置，不选择执行目标、不绑定 SDK，也不安装工具链。支持 package.json（npm/pnpm/yarn/bun 脚本）、Deno 任务、Python 包入口与 Django、Go 模块入口、Rust Cargo、Java/Kotlin Spring Boot（Maven/Gradle）、.NET、PHP Composer 与 Laravel、Ruby on Rails、Elixir Phoenix、Scala sbt、Dart/Flutter 与 Swift Package；没有工程清单的单文件 main 不在扫描范围内。根配置沿用默认工作目录，子目录路径使用 `${workspaceFolder}` 投影；执行前请确认目标环境里对应的工具命令可用。
+
 ## 停止阶梯
 
 点一次「停止」由宿主终止它管理的进程范围，超时自动升级，不额外弹窗。
@@ -153,6 +159,8 @@
 | GET | `/events` | 帧通道(SSE) |
 | POST | `/runs/:runId/search`、`/search/page`、`/search/context`、`/search/release` | 深度搜索:发起、翻页、上下文、释放 |
 | GET | `/scan` | 当前工作区的配置与 revision。面板展开和手动重载时带 `probe=1`，读取成功后探测该工作区的未确认记录；普通读取不探测 |
+| POST | `/configs/scan` | 只读扫描当前工作区的工程，返回带存在标记的配置建议 |
+| POST | `/configs/import` | 按建议 key 批量添加配置，跳过语义已存在项 |
 | POST/DELETE | `/configs` | 保存 / 删除配置 |
 | GET/POST/DELETE | `/targets`、`/sdks`、`/docker-servers` | 执行目标、SDK 与连接 |
 | GET/POST | `/settings` | 读取与保存日志内存上限 |

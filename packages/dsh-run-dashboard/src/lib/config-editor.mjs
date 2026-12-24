@@ -11,7 +11,7 @@ import { join } from 'node:path'
 
 import { diffSnapshot, generateCopyName, ledgerSemantics, normalizeName, planOverwrite, resolveTaskLabel, taskSemantics } from '../editor-util.js'
 import { rebuildTasksFile, renameTaskLabels, rewriteTasks } from './config-projection.mjs'
-import { DSH_TASK_TYPE, configsFingerprintOf, digestOfConfig, flatConfigOf, sdkIdOf, taskCopyOf, taskOfConfig } from './config-task.mjs'
+import { DSH_TASK_TYPE, configsFingerprintOf, digestOfConfig, flatConfigOf, sdkIdOf, semanticKeyOfConfig, taskCopyOf, taskOfConfig } from './config-task.mjs'
 import { validateHooks } from '../model/run-hooks.js'
 import { resolveSdkCommand, sdkCatalog } from '../model/sdk-profile.js'
 import { resolveConfigTarget, resolveTarget } from './targets.mjs'
@@ -22,6 +22,7 @@ import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsO
 import { defaultOrderFor } from './order.mjs'
 import { validateBuildShape } from './prepare.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
+import { annotateSuggestions, scanProject, SCAN_MAX_SUGGESTIONS } from './project-scan.mjs'
 import { reconcile, taskFieldConflictConfigIdsOf } from './reconcile.mjs'
 import { taskTextOf } from './tasks-writer.mjs'
 
@@ -34,6 +35,9 @@ export const ERR = Object.freeze({
   STORE_CORRUPTED: 'store/corrupted',
   INTERNAL: 'internal',
 })
+
+// 单次导入 key 上限:与一次默认扫描最多产出的建议数一致
+export const SCAN_IMPORT_MAX_KEYS = SCAN_MAX_SUGGESTIONS
 
 // 字段级校验的固定顺序(第 12 节):多个字段同时不合法时只报第一个
 export const FIELD_ORDER = Object.freeze([
@@ -376,31 +380,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   }
 
   async function openLocked(ws, loaded) {
-    if (loaded.ok === false) {
-      return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason, detail: loaded.detail ?? null, workspace: ws }
-    }
-    if (loaded.syntaxError !== null) {
-      return {
-        ok: false,
-        code: ERR.CONFIG_CORRUPTED,
-        reason: loaded.syntaxError.reason,
-        detail: loaded.syntaxError.message,
-        position: loaded.syntaxError.position,
-        tasksPath: tasksPathOf(ws),
-        workspace: ws,
-      }
-    }
-    // 账本非空而任务文件不存在:任务文件缺失(文件级损坏的一种),要用户确认后才重建
-    if (loaded.tasksMissing === true && loaded.ledger.configs.length > 0) {
-      return {
-        ok: false,
-        code: ERR.CONFIG_CORRUPTED,
-        reason: 'tasks-file-missing',
-        detail: `任务文件不存在: ${tasksPathOf(ws)}`,
-        tasksPath: tasksPathOf(ws),
-        workspace: ws,
-      }
-    }
+    const broken = brokenStateOf(ws, loaded)
+    if (broken !== null) return broken
     const settingsLoaded = await loadSettings()
     const recon = reconciledOf(loaded.ledger.configs, loaded.tasks)
     return {
@@ -444,6 +425,36 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           })),
       tasksFileMissing: loaded.tasksMissing === true,
     }
+  }
+
+  // 账本与任务文件的错误态:各入口共用同一套判定与响应形状
+  function brokenStateOf(ws, loaded) {
+    if (loaded.ok === false) {
+      return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason, detail: loaded.detail ?? null, workspace: ws }
+    }
+    if (loaded.syntaxError !== null) {
+      return {
+        ok: false,
+        code: ERR.CONFIG_CORRUPTED,
+        reason: loaded.syntaxError.reason,
+        detail: loaded.syntaxError.message,
+        position: loaded.syntaxError.position,
+        tasksPath: tasksPathOf(ws),
+        workspace: ws,
+      }
+    }
+    // 账本非空而任务文件不存在:任务文件缺失(文件级损坏的一种),要用户确认后才重建
+    if (loaded.tasksMissing === true && loaded.ledger.configs.length > 0) {
+      return {
+        ok: false,
+        code: ERR.CONFIG_CORRUPTED,
+        reason: 'tasks-file-missing',
+        detail: `任务文件不存在: ${tasksPathOf(ws)}`,
+        tasksPath: tasksPathOf(ws),
+        workspace: ws,
+      }
+    }
+    return null
   }
 
   async function writableOf(ws) {
@@ -1381,6 +1392,109 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     })
   }
 
+  // ---------- 工作区扫描与批量导入 ----------
+
+  async function scanProjects({ workspace: requested, options } = {}) {
+    const ws = await workspaceOfCall(requested)
+    if (ws === null) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'no-workspace' }
+    // 文件系统扫描不持锁,读取账本与标注单独进读锁
+    const scanned = await scanProject(ws, options)
+    if (scanned.ok !== true) return scanned
+    return withReadLock(ws, async (loaded) => {
+      const broken = brokenStateOf(ws, loaded)
+      if (broken !== null) return broken
+      return {
+        ...scanned,
+        suggestions: annotateSuggestions({
+          suggestions: scanned.suggestions,
+          configs: loaded.ledger.configs,
+          tasks: loaded.tasks ?? [],
+        }),
+      }
+    })
+  }
+
+  async function importScan({ workspace: requested, keys } = {}) {
+    const ws = await workspaceOfCall(requested)
+    if (ws === null) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'no-workspace' }
+    if (Array.isArray(keys) === false || keys.length === 0 || keys.some((key) => typeof key !== 'string')) {
+      return { ok: false, code: ERR.CONFIG_INVALID, reason: 'keys-required' }
+    }
+    if (keys.length > SCAN_IMPORT_MAX_KEYS) {
+      return { ok: false, code: ERR.CONFIG_INVALID, reason: 'keys-limit-exceeded' }
+    }
+    // 同一个 key 只代表一条建议;重复键按首次出现去重,不计入 skipped
+    const selectedKeys = [...new Set(keys)]
+    // 重新扫描一次:只信任此刻工作区里仍存在的建议
+    const scanned = await scanProject(ws)
+    if (scanned.ok !== true) return scanned
+    const byKey = new Map(scanned.suggestions.map((suggestion) => [suggestion.key, suggestion]))
+    const selected = selectedKeys.map((key) => byKey.get(key) ?? null)
+    if (selected.some((suggestion) => suggestion === null)) {
+      return { ok: false, code: ERR.CONFIG_INVALID, reason: 'scan-selection-changed' }
+    }
+    // 先在读锁内取快照;保存本身有写锁,不能在这里持有写锁再调 saveConfiguration
+    const snapshot = await withReadLock(ws, async (loaded) => {
+      const broken = brokenStateOf(ws, loaded)
+      if (broken !== null) return broken
+      const configs = loaded.ledger.configs ?? []
+      const labels = [
+        ...configs.map((config) => config.label),
+        ...configs.map((config) => taskLabelOf(config)),
+        ...configs.map((config) => config.task?.taskLabel),
+        ...(loaded.tasks ?? []).map((task) => task?.label),
+      ].filter((label) => typeof label === 'string' && label.trim() !== '')
+      return {
+        ok: true,
+        revision: loaded.revision,
+        semantics: new Set(configs.map((config) => semanticKeyOfConfig(config))),
+        labels: new Set(labels.map((label) => normalizeName(label))),
+      }
+    })
+    if (snapshot.ok === false) return snapshot
+    const state = { added: 0, skipped: 0, configIds: [] }
+    const failed = (result, label) => ({
+      ok: false,
+      code: result.code,
+      reason: result.reason,
+      parameter: result.parameter,
+      label,
+      added: state.added,
+      skipped: state.skipped,
+      configIds: state.configIds,
+    })
+    let revision = snapshot.revision
+    for (const suggestion of selected) {
+      const semantic = semanticKeyOfConfig(suggestion)
+      if (snapshot.semantics.has(semantic)) {
+        state.skipped += 1
+        continue
+      }
+      let label = suggestion.label
+      if (snapshot.labels.has(normalizeName(label))) {
+        const decided = generateCopyName(label, { taskLabels: [...snapshot.labels], configLabels: [] })
+        if (decided.ok === false) {
+          return failed({ code: ERR.CONFIG_INVALID, reason: decided.reason, parameter: 'label' }, label)
+        }
+        label = decided.label
+      }
+      const saved = await saveConfiguration({
+        workspace: ws,
+        mode: 'create',
+        configuration: { label, command: suggestion.command, args: suggestion.args, options: suggestion.options },
+        // 带上已知版本:并发写入后保存会冲突,避免按过期语义集合制造重复配置
+        expectedRevision: typeof revision === 'number' ? revision : undefined,
+      })
+      if (saved.ok === false) return failed(saved, label)
+      snapshot.semantics.add(semantic)
+      snapshot.labels.add(normalizeName(label))
+      state.added += 1
+      state.configIds.push(saved.config.configId)
+      revision = saved.revision
+    }
+    return { ok: true, added: state.added, skipped: state.skipped, configIds: state.configIds, revision }
+  }
+
   void taskTextOf
 
   return {
@@ -1390,6 +1504,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     duplicateConfiguration,
     deleteConfiguration,
     rebuildTasks,
+    scanProjects,
+    importScan,
     // 测试与 Agent 面共用的纯函数
     validateFields,
     labelTaken,

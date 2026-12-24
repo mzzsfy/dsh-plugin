@@ -23,6 +23,7 @@ import {
   targetPayloadOf,
 } from './client-settings-view.js'
 import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
+import { defaultSelectedKeys, scanFailureText, scanImportFailureText } from './model/scan-view.js'
 import {
   badgeClassOfRun,
   badgeTextOfRun,
@@ -724,6 +725,33 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 }
 .rd-empty--error { color: var(--rd-err); }
 .rd-empty-new { margin-top: 8px; }
+.rd-empty-scan { margin-top: 8px; margin-left: 6px; }
+/* 扫描工作区:盖住整个编辑器,结果区自己滚动 */
+.rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
+.rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.rd-editor__scan-status, .rd-editor__scan-loading, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-error { color: var(--rd-err); font-size: 12px; white-space: pre-line; }
+.rd-editor__scan-empty { padding: 16px 0; text-align: center; color: var(--rd-text-3); font-size: 12px; }
+.rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
+.rd-editor__scan-group-title { font-weight: 600; font-size: 13px; }
+.rd-editor__scan-item.rd-switch { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
+.rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
+.rd-editor__scan-item .rd-switch__track { margin-top: 3px; }
+.rd-editor__scan-item input:disabled + .rd-switch__track { opacity: 0.4; }
+.rd-editor__scan-item input:disabled ~ .rd-editor__scan-main { opacity: 0.65; }
+.rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rd-editor__scan-label { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-editor__scan-badge { flex: none; padding: 0 6px; border: 1px solid var(--rd-line); border-radius: 999px; color: var(--rd-text-2); font-size: 11px; line-height: 16px; }
+.rd-editor__scan-command { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--rd-text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-3); font-size: 11px; overflow-wrap: anywhere; }
+.rd-editor__scan-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
+.rd-editor__scan-foot [data-role=scan-rescan] { margin-inline-end: auto; }
+@media (max-width: 700px) {
+  .rd-editor__scan-body { padding: 12px 16px; }
+  .rd-editor__scan-foot { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+}
 /* 右键菜单:radius 6px、4px 内边距、项 24px */
 .rd-menu {
   box-sizing: border-box;
@@ -3176,6 +3204,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         editorState: null,
         editorHost: null,
         editorBusy: false,
+        editorScan: null,
         // 原始日志入口状态:倒计时起点 + 失败原因,只属于当前选中的记录(键是 runId)
         logOpen: openLogInitial(),
         logOpenKey: null,
@@ -3549,6 +3578,132 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         bump()
       }
       const editorRootRef = useRef(null)
+      const openEditorScanRef = useRef(null)
+      // 扫描与导入沿用编辑器入口的禁用口径:有草稿、只读或写入中都不发起
+      const skippedCountOf = (value) => Array.isArray(value)
+        ? value.length
+        : typeof value === 'number' && value > 0 ? Math.floor(value) : 0
+      const runEditorScan = async () => {
+        const current = pageSession.editorState
+        if (current === null || current.dirty === true || current.readOnly === true || pageSession.editorBusy === true) return
+        if (pageSession.editorScan?.loading === true || pageSession.editorScan?.busy === true) return
+        const bound = current.boundWorkspace
+        if (!bound) return
+        const generation = pageGeneration
+        const scan = { loading: true, result: null, selected: new Set(), busy: false, error: null, notice: null }
+        pageSession.editorScan = scan
+        renderEditorOverlayRef.current()
+        let result
+        try {
+          result = await fetchJson('/configs/scan', { method: 'POST' }, bound.id)
+        } catch (error) {
+          result = { ok: false, code: 'network', reason: String(error?.message ?? error) }
+        }
+        if (generation !== pageGeneration || pageSession.editorScan !== scan) return
+        const latest = pageSession.editorState
+        if (latest === null || latest.boundWorkspace?.id !== bound.id) {
+          pageSession.editorScan = null
+          renderEditorOverlayRef.current()
+          return
+        }
+        pageSession.editorScan = result?.ok === true
+          ? { ...scan, loading: false, result, selected: new Set(defaultSelectedKeys(result)), error: null, notice: null }
+          : { ...scan, loading: false, error: scanFailureText(result), notice: null }
+        renderEditorOverlayRef.current()
+      }
+      const openEditorScan = () => runEditorScan()
+      const rescanEditorScan = () => runEditorScan()
+      openEditorScanRef.current = openEditorScan
+      const closeEditorScan = () => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.busy === true) return
+        pageSession.editorScan = null
+        renderEditorOverlayRef.current()
+      }
+      const toggleEditorScan = (key, checked) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        if (typeof key !== 'string' || key === '') return
+        if (!(scan.result?.suggestions ?? []).some(item => item?.key === key && item.existing !== true)) return
+        const selected = new Set(scan.selected ?? [])
+        if (checked === true) selected.add(key)
+        else selected.delete(key)
+        pageSession.editorScan = { ...scan, selected, notice: null }
+        renderEditorOverlayRef.current()
+      }
+      const importEditorScan = async () => {
+        const scan = pageSession.editorScan
+        const current = pageSession.editorState
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        if (current === null || current.readOnly === true || pageSession.editorBusy === true) return
+        const bound = current.boundWorkspace
+        if (!bound) return
+        const selectable = new Set((scan.result?.suggestions ?? [])
+          .filter(item => item !== null && typeof item === 'object' && typeof item.key === 'string' && item.existing !== true)
+          .map(item => item.key))
+        const keys = [...(scan.selected ?? [])].filter(key => selectable.has(key))
+        if (keys.length === 0) return
+        const generation = pageGeneration
+        const busyScan = { ...scan, busy: true, error: null, notice: null }
+        pageSession.editorScan = busyScan
+        renderEditorOverlayRef.current()
+        let result
+        try {
+          result = await fetchJson('/configs/import', { method: 'POST', body: JSON.stringify({ keys }) }, bound.id)
+        } catch (error) {
+          result = { ok: false, code: 'network', reason: String(error?.message ?? error) }
+        }
+        if (generation !== pageGeneration || pageSession.editorScan !== busyScan) return
+        const latest = pageSession.editorState
+        if (latest === null || latest.boundWorkspace?.id !== bound.id) {
+          pageSession.editorScan = null
+          renderEditorOverlayRef.current()
+          return
+        }
+        const added = typeof result?.added === 'number' && result.added > 0 ? Math.floor(result.added) : 0
+        let replaced = null
+        if (added > 0) {
+          const configIds = Array.isArray(result?.configIds) ? result.configIds : []
+          const configId = typeof configIds[0] === 'string' ? configIds[0] : undefined
+          let opened = null
+          try {
+            opened = await editorHalf.openConfigEditor({
+              entry: 'manage',
+              configId,
+              request: (path, init) => fetchJson(path, init, bound.id),
+            })
+          } catch {
+            opened = null
+          }
+          if (generation !== pageGeneration || pageSession.editorScan !== busyScan) return
+          const after = pageSession.editorState
+          if (after === null || after.boundWorkspace?.id !== bound.id) {
+            pageSession.editorScan = null
+            renderEditorOverlayRef.current()
+            return
+          }
+          if (opened?.ok === true) replaced = { ...opened.state, boundWorkspace: bound }
+        }
+        if (result?.ok === true) {
+          if (added > 0) {
+            if (replaced !== null) {
+              pageSession.editorState = replaced
+              pageSession.editorScan = null
+            } else {
+              pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 条配置，但重新打开编辑器失败，请重新打开编辑器` }
+            }
+            renderEditorOverlayRef.current()
+            return
+          }
+          const skipped = skippedCountOf(result?.skipped)
+          pageSession.editorScan = { ...busyScan, busy: false, notice: skipped > 0 ? `没有新增配置，已跳过 ${skipped} 条` : '没有新增配置' }
+          renderEditorOverlayRef.current()
+          return
+        }
+        if (replaced !== null) pageSession.editorState = replaced
+        pageSession.editorScan = { ...busyScan, busy: false, error: scanImportFailureText(result) }
+        renderEditorOverlayRef.current()
+      }
       const renderEditorOverlayRef = useRef(() => {
       })
       renderEditorOverlayRef.current = () => {
@@ -3575,6 +3730,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         editorRootRef.current.render(h(EditorView, {
           state: current,
           busy: pageSession.editorBusy === true,
+          scan: pageSession.editorScan,
+          onScanOpen: () => void openEditorScan(),
+          onScanRescan: () => void rescanEditorScan(),
+          onScanClose: closeEditorScan,
+          onScanToggle: toggleEditorScan,
+          onScanImport: () => void importEditorScan(),
           Manager: SettingsSection,
           onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),
           onRefreshCatalog: async () => {
@@ -3645,6 +3806,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (now === null) return
             const bound = now.boundWorkspace ?? null
             pageSession.editorState = null
+            pageSession.editorScan = null
             renderEditorOverlayRef.current()
             if (bound !== null) void reloadRef.current(bound)
           },
@@ -3701,6 +3863,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return
           }
           pageSession.editorState = null
+          pageSession.editorScan = null
           pageSession.dropSelected?.()
           await closeEditorAfterWrite(bound, generation)
         } finally {
@@ -3743,6 +3906,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return
           }
           pageSession.editorState = null
+          pageSession.editorScan = null
           pageSession.dropSelected?.()
           await closeEditorAfterWrite(bound, generation)
         } finally {
@@ -3842,6 +4006,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (loaded === null) return
         // 这一次打开属于哪一轮页面会话
         const generation = pageGeneration
+        pageSession.editorScan = null
         pageSession.editorBusy = true
         bump()
         try {
@@ -3873,6 +4038,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const closeEditor = useCallback(async () => {
         const opened = pageSession.editorState
         pageSession.editorState = null
+        pageSession.editorScan = null
         renderEditorOverlayRef.current()
         if (opened === null) return
         const plan = closedEditorPlan({
@@ -5211,7 +5377,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   disabled: newBlocked !== null,
                   title: newBlocked ?? undefined,
                   onClick: () => void openEditor('empty-state')
-                }, toolIcon('add'), '新建配置')
+                }, toolIcon('add'), '新建配置'),
+                h('button', {
+                  key: 'empty-scan',
+                  type: 'button',
+                  className: 'rd-button rd-empty-scan',
+                  'data-role': 'empty-scan',
+                  disabled: newBlocked !== null,
+                  title: newBlocked ?? '扫描工作区并批量添加运行配置',
+                  onClick: () => {
+                    void (async () => {
+                      await openEditor('empty-state')
+                      if (pageSession.editorState !== null) await openEditorScanRef.current?.()
+                    })()
+                  }
+                }, toolIcon('search'), '扫描工作区')
               ])
               : null,
           ),

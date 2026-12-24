@@ -1,6 +1,8 @@
 // REST 路由:面板与 Agent 工具的共同后端。
 // 每个处理器首行必须回问宿主闸门(由 withRouteGate 统一保证,见 index.js)。
 
+import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
+
 export const API_PREFIX = '/api/dsh-run-dashboard'
 
 export const ROUTES = Object.freeze({
@@ -25,6 +27,8 @@ export const ROUTES = Object.freeze({
   configsGroup: '/configs/group',
   configs: '/configs',
   configsDuplicate: '/configs/duplicate',
+  configScan: '/configs/scan',
+  configImport: '/configs/import',
   tasksRebuild: '/tasks/rebuild',
   editor: '/editor',
   editorProject: '/editor/project',
@@ -664,6 +668,42 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           collapsed: body.collapsed,
           expectedRevision: body.expectedRevision ?? undefined,
         }))
+      },
+    },
+    // ---- 工作区扫描与批量导入 ----
+    {
+      method: 'POST',
+      path: ROUTES.configScan,
+      handle: async (req, res) => {
+        const resolved = await workspaceOf(req)
+        if (resolved.ok === false) {
+          sendJson(res, 200, { ok: false, code: 'workspace/unavailable', reason: resolved.detail ?? resolved.reason ?? 'no-workspace' })
+          return
+        }
+        const service = await getService()
+        sendJson(res, 200, await service.scanConfigProjects({ workspace: resolved.workspace }))
+      },
+    },
+    {
+      method: 'POST',
+      path: ROUTES.configImport,
+      handle: async (req, res) => {
+        const body = await readBody(req)
+        if (body === null || Array.isArray(body?.keys) === false || body.keys.length === 0 || body.keys.some((key) => typeof key !== 'string')) {
+          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'keys-required' })
+          return
+        }
+        if (body.keys.length > SCAN_IMPORT_MAX_KEYS) {
+          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'keys-limit-exceeded' })
+          return
+        }
+        const resolved = await workspaceOf(req)
+        if (resolved.ok === false) {
+          sendJson(res, 200, { ok: false, code: 'workspace/unavailable', reason: resolved.detail ?? resolved.reason ?? 'no-workspace' })
+          return
+        }
+        const service = await getService()
+        sendJson(res, 200, await service.importConfigSuggestions({ workspace: resolved.workspace, keys: body.keys }))
       },
     },
     // ---- 配置编辑器(第 3 节):面板内部的调用 ----
