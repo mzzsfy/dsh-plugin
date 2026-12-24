@@ -459,7 +459,7 @@ const HUD_MESSAGES_ZH = {
   hudTipEta: '按当前速率可再用',
   hudTipExplain: '费用只计已定价用量，token 计全部。近期速率取最近一个完整的 10 分钟时段。',
   hudTipNoPricing: '在「使用统计 → 定价规则」添加模型价格即可估算费用。',
-  hudTipRequests: '并发为在途请求数，RPM 为之前 20 个完整 3 秒窗口内发起的请求数，不含当前窗口，含所有工作区和子代理。',
+  hudTipRequests: '并发为在途请求数，RPM 为最近 60 秒发起的请求数，含所有工作区和子代理。',
 }
 const WHATIF_MESSAGES_EN = {
   'whatif.title': 'Savings sandbox',
@@ -637,7 +637,7 @@ const HUD_MESSAGES_EN = {
   hudTipEta: 'Lasts about',
   hudTipExplain: 'Spend counts priced usage only. Tokens include all models. Hourly rates use the last complete 10-minute interval.',
   hudTipNoPricing: 'Add prices under Settings → Usage → Pricing rules to estimate spend.',
-  hudTipRequests: 'In-flight requests and requests started in the previous 20 complete 3-second windows (RPM, excluding the current window) include all workspaces and subagents.',
+  hudTipRequests: 'In-flight requests and requests started in the last 60 seconds (RPM) include all workspaces and subagents.',
 }
 const WHATIF_CSS = `
 .ud-whatif-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
