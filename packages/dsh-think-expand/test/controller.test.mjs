@@ -528,6 +528,42 @@ test('Given 首扫后出现非末条外来展开工具行 When 常规扫描 Then
   assert.equal(last.clicks, 0, '不得点击末工具行')
 })
 
+for (const variant of ['think', 'others']) test(`Given 首扫后用户手动展开旧${variant}行 When 新行出现 Then 手动行与新末行并存`, () => {
+  const f = fixture(variant === 'others')
+  f.mount(); f.flush()
+  const old = f.add(variant, '旧行')
+  if (variant === 'think') old.state = 'ok'
+  f.flush()
+  const last = f.add(variant, '上一个末行')
+  if (variant === 'think') last.state = 'ok'
+  f.flush()
+  assert.deepEqual([old.open, last.open], [false, true], '前置:旧行已被插件交接收起')
+  f.manualClick(old); f.flush()
+  assert.equal(old.open, true, '用户手动展开旧行')
+  const next = f.add(variant, '新末行')
+  f.flush()
+  assert.deepEqual([old.open, last.open, next.open], [true, false, true],
+    '手动展开意图先于守卫成立,不得因未登记 manual 而卡死后续自动展开')
+})
+
+for (const variant of ['think', 'others']) test(`Given 旧${variant}行收起点击耗尽重试仍展开 When 新行出现 Then 仍能自动展开新行`, () => {
+  const f = fixture(variant === 'others')
+  f.mount(); f.flush()
+  const old = f.add(variant, '旧行')
+  if (variant === 'think') old.state = 'ok'
+  f.flush()
+  old.swallow = Number.POSITIVE_INFINITY
+  const middle = f.add(variant, '中间行')
+  if (variant === 'think') middle.state = 'ok'
+  f.flush()
+  assert.equal(old.open, true, '前置:旧行收起点击被宿主吞掉')
+  assert.equal(middle.open, true, '新目标已展开')
+  old.swallow = 0
+  const next = f.add(variant, '新行')
+  f.flush()
+  assert.equal(next.open, true, '插件曾展开的行残留在场不得卡住自动展开')
+})
+
 test('Given 用户手动展开旧行 When 新思考行出现 Then 手动行与新末行并存', () => {
   const f = fixture()
   const old = f.add('think', '旧思考', true)

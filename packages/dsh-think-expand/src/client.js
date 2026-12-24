@@ -489,6 +489,9 @@ window.__ModuleLoader__.load({
     // 首扫时既有展开行视为中性:后续常规扫描不得把它们当作新出现的外来展开行,
     // 否则既有的"手动行与新末行并存"会被守卫误伤
     let neutralExpandedEls = new WeakSet()
+    // 用户点击展开的行(首扫后):意图在宿主提交前即成立,守卫不得把它当外来行拦截,
+    // 否则行集合不变时手动登记永远等不到下一拍,后续自动展开被永久卡住
+    let userExpandedEls = new WeakSet()
     let applyingAction = false
     // 用户手动折叠过程组的回合(回合号):该回合过程组不再由插件展开
     let manualTurns = new Set()
@@ -772,6 +775,8 @@ window.__ModuleLoader__.load({
         if (row !== undefined) {
           const clicks = clicksFor(row)
           const pending = clicks.get(row.el)
+          if (rowHead.getAttribute(ATTR_EXPANDED) === 'false') userExpandedEls.add(row.el)
+          else userExpandedEls.delete(row.el)
           lateToolOpens.delete(row.el)
           cancelClick(clicks, row.el)
           failedClicks.delete(rowHead)
@@ -963,8 +968,9 @@ window.__ModuleLoader__.load({
         : described.filter((row) => !manualTurns.has(String(row.turn ?? '')))
       // 常规扫描同样沿用首扫守卫:新出现的外来展开行(非首扫中性行、非本机 current)
       // 存在时不展开末行,避免实时扫描绕过 800ms 首扫保护制造第二条展开
-      const thinkForeign = thinkRows.filter((row) => !neutralExpandedEls.has(row.el)
+      const thinkForeign = thinkRows.filter((row) => !neutralExpandedEls.has(row.el) && !userExpandedEls.has(row.el)
         && !(registry.current !== null && registry.current.uid === row.uid)
+        && !(row.uid !== undefined && registry.expanded.has(row.uid))
         && findSeenKey(registry.manual, row.uid, row.bodyText) === null)
       const thinkBlocked = hasForeignExpandedRow(thinkForeign, (row) => row.headable)
 
@@ -986,8 +992,9 @@ window.__ModuleLoader__.load({
         const usableTools = latestTool !== undefined && manualTurns.has(String(latestTool.turn ?? ''))
           ? []
           : tools.filter((row) => !manualTurns.has(String(row.turn ?? '')))
-        const toolForeign = usableTools.filter((row) => !row.plugged && !neutralExpandedEls.has(row.el)
+        const toolForeign = usableTools.filter((row) => !row.plugged && !neutralExpandedEls.has(row.el) && !userExpandedEls.has(row.el)
           && !(toolsRegistry.current !== null && toolsRegistry.current.uid === row.uid)
+          && !(row.uid !== undefined && toolsRegistry.expanded.has(row.uid))
           && findSeenKey(toolsRegistry.manual, row.uid, row.bodyText) === null)
         const toolsBlocked = hasForeignExpandedRow(toolForeign, (row) => row.expandable)
         if (toolClicks.size === 0 && !rowDecisionsBlocked(container, usableTools)
@@ -1137,6 +1144,7 @@ window.__ModuleLoader__.load({
       toolsRegistry = createToolsRegistry()
       pluginExpandedEls = new WeakSet()
       neutralExpandedEls = new WeakSet()
+      userExpandedEls = new WeakSet()
       manualTurns = new Set()
       openedTurns = new Set()
       clearClicks(thinkClicks)
@@ -1256,6 +1264,7 @@ window.__ModuleLoader__.load({
       clearClicks(toolClicks)
       lateToolOpens.clear()
       failedClicks = new WeakMap()
+      userExpandedEls = new WeakSet()
       if (pendingProcessClick !== null) { clearTimeout(pendingProcessClick.timer); pendingProcessClick = null }
       if (window[SLOT_KEY] === owner) delete window[SLOT_KEY]
       if (slot !== owner) return
