@@ -31,20 +31,23 @@ window.__ModuleLoader__.load({
 
     const sessionOf = container => container?.closest(SELECTOR_CONVERSATION)?.getAttribute(ATTR_SESSION) ?? null
     const SELECTOR_ROW = '[data-variant="think"]'
-    // 工具机行根:flowItem 全集(控制器排除思考行根);宿主每 flowItem 渲染单行
+    // 工具机行根:flowItem 全集(控制器排除思考行根);tool-call 节点内再按调用行细分
     const SELECTOR_ANY_ROW = '[data-chat-node-key]'
     const SELECTOR_HEAD = '[data-disclosure-row]'
+    const SELECTOR_CALL = '[data-chat-call-id]'
+    const SELECTOR_TOGGLE = '[role="button"][aria-expanded], button[aria-expanded]'
     const SELECTOR_BODY = '[class*="thinkBody"]'
     const SELECTOR_TOOL_BODY = '[class*="bodyWrap"]'
     // 回合过程组按钮:折叠完成回合后过程组内容置 hidden,工具行随内容不可见
     const SELECTOR_PROCESS = '[data-turn-process]'
     const ATTR_STATE = 'data-state'
     const ATTR_EXPANDED = 'aria-expanded'
-    const ATTR_EXPANDABLE = 'data-expandable'
     const ATTR_VARIANT = 'data-variant'
     const ATTR_TURN = 'data-chat-turn'
     const ATTR_PROCESS = 'data-turn-process'
+    const ATTR_FLOW_KIND = 'data-chat-flow-kind'
     const VARIANT_THINK = 'think'
+    const FLOW_KIND_TOOL_CALL = 'tool-call'
 
     // ---- 配置常量 ----
 
@@ -52,7 +55,7 @@ window.__ModuleLoader__.load({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: [ATTR_EXPANDED, ATTR_STATE, ATTR_EXPANDABLE, 'hidden'],
+      attributeFilter: [ATTR_EXPANDED, ATTR_STATE, 'hidden'],
     }
     // 同一滚动节点也可能换会话；哨兵只观察结构和会话身份。
     const SENTINEL_OPTIONS = { childList: true, subtree: true, attributeFilter: [ATTR_SESSION] }
@@ -97,22 +100,6 @@ window.__ModuleLoader__.load({
 
     // 插件展开行 uid 记录上限(用户收起意图识别用),超出整体清空(防御性有界)。
     const EXPANDED_CAP = 64
-
-    // 置底判定阈值:与官方滚动跟随的贴近底部语义一致,距离底部不超过该值视为置底。
-    const PIN_THRESHOLD_PX = 25
-
-    // 置底判定:视口距底部不超过阈值;度量形态 { scrollHeight, scrollTop, clientHeight }。
-    function isPinned(metrics, threshold = PIN_THRESHOLD_PX) {
-      return metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight <= threshold
-    }
-
-    // 置底回补判定:动作后偏离底部的量可被本次高度变化解释(官方跟随失效或浏览器
-    // 未补偿)才回补;用户在落定窗口内主动滚开的偏离超出该范围,不干预。
-    function shouldPinRestore(before, after, threshold = PIN_THRESHOLD_PX) {
-      const distance = after.scrollHeight - after.scrollTop - after.clientHeight
-      const heightDelta = after.scrollHeight - before.scrollHeight
-      return distance <= Math.abs(heightDelta) + threshold
-    }
 
     function capMap(map, cap = SEEN_MAP_CAP) {
       while (map.size > cap) {
@@ -538,6 +525,7 @@ window.__ModuleLoader__.load({
       const body = headable ? el.querySelector(SELECTOR_BODY) : null
       return {
         el,
+        head,
         uid: rowUid(el),
         turn: el.closest('[' + ATTR_TURN + ']')?.getAttribute(ATTR_TURN) ?? null,
         headable,
@@ -548,16 +536,41 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // 工具正文只取 bodyWrap,不读取折叠头的摘要;preparing 行无可展开标记。
+    // 工具行折叠头:官方 DisclosureRow(行本身或行内前导按钮)或自定义 toolview 的
+    // [role=button]/button[aria-expanded];嵌套调用只认归属本调用的控件。
+    function findToolToggle(scope) {
+      if (scope.hasAttribute?.('data-chat-call-id') !== true) {
+        const row = scope.querySelector(SELECTOR_HEAD)
+        if (row === null) return null
+        return row.getAttribute(ATTR_EXPANDED) !== null ? row : row.querySelector?.('[aria-expanded]') ?? null
+      }
+      for (const row of scope.querySelectorAll(SELECTOR_HEAD)) {
+        if (row.closest(SELECTOR_CALL) !== scope) continue
+        const toggle = row.getAttribute(ATTR_EXPANDED) !== null ? row : row.querySelector?.('[aria-expanded]') ?? null
+        if (toggle !== null) return toggle
+      }
+      for (const toggle of scope.querySelectorAll(SELECTOR_TOGGLE)) {
+        if (toggle.closest(SELECTOR_CALL) !== scope || toggle.closest(SELECTOR_HEAD) !== null) continue
+        return toggle
+      }
+      return null
+    }
+
+    // 工具正文只取 bodyWrap,不读取折叠头的摘要;自定义 toolview 无 bodyWrap 时用
+    // 折叠头文本作行身份兜底(uid 优先,文本只服务重建后的前缀匹配)。
     function describeToolRow(el) {
-      const head = el.querySelector(SELECTOR_HEAD)
+      const head = findToolToggle(el)
       const body = head !== null ? el.querySelector(SELECTOR_TOOL_BODY) : null
+      const bodyText = body !== null
+        ? body.textContent || ''
+        : head !== null && !head.hasAttribute('data-disclosure-row') ? head.textContent || '' : ''
       return {
         el,
+        head,
         uid: rowUid(el),
         turn: el.closest('[' + ATTR_TURN + ']')?.getAttribute(ATTR_TURN) ?? el.getAttribute(ATTR_TURN),
-        expandable: head !== null && head.getAttribute(ATTR_EXPANDABLE) !== null,
-        bodyText: body !== null ? body.textContent || '' : '',
+        expandable: head !== null,
+        bodyText,
         expanded: head !== null && head.getAttribute(ATTR_EXPANDED) === 'true',
         plugged: pluginExpandedEls.has(el),
       }
@@ -569,14 +582,25 @@ window.__ModuleLoader__.load({
     const toToolLogicRows = (described) => described.map(({ uid, expandable, bodyText, expanded, plugged }) =>
       ({ uid, expandable, bodyText, expanded, plugged }))
 
-    // 行集分发:思考机恒认思考行;工具机行根 = flowItem 全集 − 思考行根
-    // (非思考行根含工具/命令卡/上下文注入/系统提示行;但上下文注入等无 variant 行
-    // 可能不具 data-expandable,此时 expandable=false 不干预)
+    // 行集分发:思考机恒认思考行;工具机行根 = flowItem 全集 − 思考行根。
+    // tool-call 节点按 [data-chat-call-id] 逐调用取行,覆盖工具树嵌套子调用与
+    // 插件自定义 toolview;其余节点整行取首个官方 DisclosureRow。
     const collectRows = (container) => Array.from(container.querySelectorAll(SELECTOR_ROW), describeRow)
-    const collectToolRows = (container) => Array.from(
-      container.querySelectorAll(SELECTOR_ANY_ROW),
-      (el) => el.getAttribute(ATTR_VARIANT) === VARIANT_THINK || el.querySelector(SELECTOR_ROW) !== null ? null : describeToolRow(el)
-    ).filter(Boolean)
+    const collectToolRows = (container) => {
+      const rows = []
+      for (const flow of container.querySelectorAll(SELECTOR_ANY_ROW)) {
+        if (flow.getAttribute(ATTR_VARIANT) === VARIANT_THINK || flow.querySelector(SELECTOR_ROW) !== null) continue
+        if (flow.getAttribute(ATTR_FLOW_KIND) === FLOW_KIND_TOOL_CALL) {
+          const calls = flow.querySelectorAll(SELECTOR_CALL)
+          if (calls.length > 0) {
+            for (const call of calls) rows.push(describeToolRow(call))
+            continue
+          }
+        }
+        rows.push(describeToolRow(flow))
+      }
+      return rows
+    }
 
     function revealAncestors(el) {
       for (let ancestor = el; ancestor !== null; ancestor = ancestor.parentElement) {
@@ -655,7 +679,7 @@ window.__ModuleLoader__.load({
       if (!row?.plugged || row.turn !== latestTurn || row.expanded) return
       if (manualTurns.has(String(row.turn))) return
       if (rows.filter(row => row.headable || row.expandable).at(-1) !== row) return
-      const clicked = applyAction(container, [row], { index: 0, kind: 'expand' })
+      const clicked = applyAction([row], { index: 0, kind: 'expand' })
       if (clicked !== null) scheduleScan()
       return clicked !== null
     }
@@ -732,12 +756,16 @@ window.__ModuleLoader__.load({
       const byKeyboard = event.type === 'keydown'
       if (byKeyboard && event.key !== 'Enter' && event.key !== ' ') return
       // 最近折叠头优先:行头命中即只按行处理,不再向上找过程组头(过程组内容若包在
-      // 按钮内,点击行头不得被记成收起过程组)。行头只在收到收起动作时让渡所有权
-      const rowHead = event.target.closest?.(SELECTOR_HEAD)
+      // 按钮内,点击行头不得被记成收起过程组)。行头只在收到收起动作时让渡所有权。
+      // 官方行自身可点时以行为头;前导按钮/自定义 toolview 以实际 aria-expanded 控件为头。
+      const disclosure = event.target.closest?.(SELECTOR_HEAD) ?? null
+      const rowHead = disclosure !== null && disclosure.getAttribute(ATTR_EXPANDED) !== null
+        ? disclosure
+        : event.target.closest?.(SELECTOR_TOGGLE) ?? null
       if (rowHead) {
         if (byKeyboard && rowHead.getAttribute('role') !== 'button') return
         const rows = [...collectRows(observedContainer), ...collectToolRows(observedContainer)]
-        const row = rows.find((item) => item.el.querySelector(SELECTOR_HEAD) === rowHead)
+        const row = rows.find((item) => (item.head ?? item.el.querySelector(SELECTOR_HEAD)) === rowHead)
         if (row !== undefined) {
           const clicks = clicksFor(row)
           const pending = clicks.get(row.el)
@@ -772,14 +800,45 @@ window.__ModuleLoader__.load({
     }
 
     // 执行动作并返回被点击的行元素(未触发点击返回 null)。
-    // 动作改变内容高度会把置底视口推离底部,官方滚动跟随随即失联:
-    // 动作前处于置底态时,高度落定后回补置底。
+    // 只点击折叠头,不写滚动位置:高度变化交给宿主滚动跟随按自己的 follow 状态处理,
+    // 插件写 scrollTop 会打断宿主原生跟随动画,使其判定 off-target 后放弃跟随。
     const clickState = (el, head) => head.closest('[data-state]')?.getAttribute(ATTR_STATE) ?? el.getAttribute(ATTR_STATE)
 
-    function applyAction(container, described, action) {
+    // 嵌套子调用只在父行展开时挂载:收起祖先会让刚展开的目标消失并在下一拍来回切换。
+    // 目标新行位于旧行内部时保留祖先展开,其余旧行照常交接收起。
+    function applyToolActions(rows, actions) {
+      const clicked = []
+      let target = -1
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        if (rows[index].expandable) { target = index; break }
+      }
+      const targetRow = target >= 0 ? rows[target] : undefined
+      const queue = [...actions]
+      const collapsed = new Set(queue.filter((action) => action.kind === 'collapse').map((action) => action.index))
+      for (let step = 0; step < queue.length; step += 1) {
+        const action = queue[step]
+        if (action.kind === 'collapse' && targetRow !== undefined && action.index !== target
+          && rows[action.index]?.el.contains?.(targetRow.el) === true) continue
+        const row = applyAction(rows, action)
+        if (row !== null) clicked.push(row)
+        if (action.kind !== 'collapse' || row === null) continue
+        for (let index = 0; index < rows.length; index += 1) {
+          const candidate = rows[index]
+          if (collapsed.has(index) || index === target || !candidate.expandable
+            || !candidate.expanded || !candidate.plugged) continue
+          if (candidate.el.contains?.(row) !== true) continue
+          if (targetRow !== undefined && candidate.el.contains?.(targetRow.el) === true) continue
+          collapsed.add(index)
+          queue.push({ index, kind: 'collapse' })
+        }
+      }
+      return clicked
+    }
+
+    function applyAction(described, action) {
       const row = described[action.index]
       if (!row || (row.headable === false && row.expandable === false)) return null
-      const head = row.el.querySelector(SELECTOR_HEAD)
+      const head = row.head ?? row.el.querySelector(SELECTOR_HEAD)
       const clicks = clicksFor(row)
       const desired = String(action.kind === 'expand')
       if (head === null) return null
@@ -791,13 +850,11 @@ window.__ModuleLoader__.load({
       if (pending?.head === head && pending.desired === desired) return null
       cancelClick(clicks, row.el)
       if (head.getAttribute(ATTR_EXPANDED) !== desired) {
-        const before = containerMetrics(container)
         if (action.kind === 'expand') pluginExpandedEls.add(row.el)
         else pluginExpandedEls.delete(row.el)
         if (action.kind === 'expand') revealAncestors(row.el)
         clickHead(head)
         if (head.getAttribute(ATTR_EXPANDED) !== desired) retryClick(clicks, row.el, head, desired)
-        if (isPinned(before)) schedulePinRestore(container, before)
         return row.el
       }
       return null
@@ -825,7 +882,7 @@ window.__ModuleLoader__.load({
       const settle = () => {
         if (clicks.get(el) !== pending) return
         const attached = isCurrentContainer(observedContainer) && observedContainer.contains(el)
-          && el.isConnected && el.querySelector(SELECTOR_HEAD) === head
+          && el.isConnected && head.isConnected !== false
         const current = head.getAttribute(ATTR_EXPANDED)
         const turn = el.closest('[' + ATTR_TURN + ']')?.getAttribute(ATTR_TURN) ?? el.getAttribute(ATTR_TURN)
         const blocked = desired === 'true' && (manualTurns.has(turn) || hasHiddenAncestor(el))
@@ -876,50 +933,6 @@ window.__ModuleLoader__.load({
       pending.timer = setTimeout(settleProcessClick, CLICK_RETRY_DELAY_MS)
     }
 
-    // ---- 置底回补 ----
-
-    const containerMetrics = (container) => ({
-      scrollHeight: container.scrollHeight,
-      scrollTop: container.scrollTop,
-      clientHeight: container.clientHeight,
-    })
-
-    // 高度落定判定:高度变化后连续 SETTLE_FRAMES 帧不变即落定;
-    // 总帧数达上限按已落定兜底(渲染停滞环境不永久挂起)。
-    const PIN_SETTLE_FRAMES = 2
-    const PIN_SETTLE_MAX_FRAMES = 30
-
-    // 单一挂起回补任务(slot 代际槽):同批多动作时以最新前置度量重启,
-    // HMR 重评估经槽身份校验作废。
-    function schedulePinRestore(target, before) {
-      const owner = slot
-      if (!isActive(owner)) return
-      if (owner.pinFrame !== null) cancelAnimationFrame(owner.pinFrame)
-      let lastHeight = before.scrollHeight
-      let changed = false
-      let stableFrames = 0
-      let totalFrames = 0
-      const tick = () => {
-        owner.pinFrame = null
-        if (!isActive(owner) || !isCurrentContainer(target) || !target.isConnected) return
-        const metrics = containerMetrics(target)
-        if (metrics.scrollHeight !== lastHeight) {
-          lastHeight = metrics.scrollHeight
-          changed = true
-          stableFrames = 0
-        } else {
-          stableFrames += 1
-        }
-        totalFrames += 1
-        if (totalFrames < PIN_SETTLE_MAX_FRAMES && (!changed || stableFrames < PIN_SETTLE_FRAMES)) {
-          owner.pinFrame = requestAnimationFrame(tick)
-          return
-        }
-        if (shouldPinRestore(before, metrics)) target.scrollTop = target.scrollHeight
-      }
-      owner.pinFrame = requestAnimationFrame(tick)
-    }
-
     const isCurrentContainer = container => container !== null && container === observedContainer && sessionOf(container) === observedSession
     // 扫描入口守卫:容器缺失时无任何可决策的行集,缺一即扫
     const isScanTarget = container => container !== null && isCurrentContainer(container)
@@ -956,7 +969,7 @@ window.__ModuleLoader__.load({
         && !restoreHiddenCurrent(container, registry, described, latestTurn)) {
         releaseLatchIfCollapsed(described, latestTurn)
         if (thinkRows.length > 0 && !thinkBlocked) {
-          for (const action of plan(registry, toLogicRows(thinkRows)).actions) applyAction(container, thinkRows, action)
+          for (const action of plan(registry, toLogicRows(thinkRows)).actions) applyAction(thinkRows, action)
         }
       }
       // 行决策已覆盖当前行集:消费首扫兜底,避免同一拍对同一行二次点击(切换抵消)
@@ -970,14 +983,14 @@ window.__ModuleLoader__.load({
         const usableTools = latestTool !== undefined && manualTurns.has(String(latestTool.turn ?? ''))
           ? []
           : tools.filter((row) => !manualTurns.has(String(row.turn ?? '')))
-        const toolForeign = usableTools.filter((row) => !neutralExpandedEls.has(row.el)
+        const toolForeign = usableTools.filter((row) => !row.plugged && !neutralExpandedEls.has(row.el)
           && !(toolsRegistry.current !== null && toolsRegistry.current.uid === row.uid)
           && findSeenKey(toolsRegistry.manual, row.uid, row.bodyText) === null)
         const toolsBlocked = hasForeignExpandedRow(toolForeign, (row) => row.expandable)
         if (toolClicks.size === 0 && !rowDecisionsBlocked(container, usableTools)
           && !restoreHiddenCurrent(container, toolsRegistry, tools, latestTurn)) {
           if (usableTools.length > 0 && !toolsBlocked) {
-            for (const action of planTools(toolsRegistry, toToolLogicRows(usableTools)).actions) applyAction(container, usableTools, action)
+          applyToolActions(usableTools, planTools(toolsRegistry, toToolLogicRows(usableTools)).actions)
           }
         }
         if (usableTools.some((row) => row.expandable)) toolsFinalState.pending = false
@@ -988,7 +1001,7 @@ window.__ModuleLoader__.load({
             const row = describeToolRow(el)
             if (!row.expanded) continue
             lateToolOpens.delete(el)
-            applyAction(container, [row], { index: 0, kind: 'collapse' })
+            applyAction([row], { index: 0, kind: 'collapse' })
           }
         }
       }
@@ -1042,7 +1055,7 @@ window.__ModuleLoader__.load({
         && !thinkManual && described.some((row) => row.headable)) {
         finalState.pending = false
         for (const action of planFinal(toLogicRows(described)).actions) {
-          const clicked = applyAction(container, described, action)
+          const clicked = applyAction(described, action)
           if (clicked !== null) {
             finalState.el = clicked
             finalState.awaitRegister = true
@@ -1059,12 +1072,10 @@ window.__ModuleLoader__.load({
         if (toolClicks.size === 0 && !rowDecisionsBlocked(container, usableTools)
           && usableTools.some((row) => row.expandable)) {
           toolsFinalState.pending = false
-          for (const action of planTools(toolsRegistry, toToolLogicRows(usableTools)).actions) {
-            const clicked = applyAction(container, usableTools, action)
-            if (clicked !== null) {
-              toolsFinalState.el = clicked
-              toolsFinalState.awaitRegister = true
-            }
+          const clicked = applyToolActions(usableTools, planTools(toolsRegistry, toToolLogicRows(usableTools)).actions)
+          if (clicked.length > 0) {
+            toolsFinalState.el = clicked.at(-1)
+            toolsFinalState.awaitRegister = true
           }
         }
       }
@@ -1110,8 +1121,7 @@ window.__ModuleLoader__.load({
       attachment++
       clearTimeout(owner.debounceTimer)
       clearTimeout(owner.initialTimer)
-      if (owner.pinFrame !== null) cancelAnimationFrame(owner.pinFrame)
-      owner.debounceTimer = owner.initialTimer = owner.pinFrame = null
+      owner.debounceTimer = owner.initialTimer = null
       const attachedAt = attachment
       containerObserver = container === null ? null : new MutationObserver(() => {
         if (attachment === attachedAt) scheduleScan(owner)
@@ -1155,7 +1165,7 @@ window.__ModuleLoader__.load({
       const thinkBlocked = hasForeignExpandedRow(described, (row) => row.headable)
       const actions = thinkManual || thinkBlocked || thinkClicks.size > 0 || rowDecisionsBlocked(container, described)
         ? [] : plan(registry, toLogicRows(described), { suppressManual: true }).actions
-      for (const action of actions) applyAction(container, described, action)
+      for (const action of actions) applyAction(described, action)
       if (described.some((row) => row.headable)) finalState.pending = false
       // 工具机首扫同抑制(仅全部消息模式)
       if (expandAll) {
@@ -1170,7 +1180,7 @@ window.__ModuleLoader__.load({
         const toolsBlocked = hasForeignExpandedRow(usableTools, (row) => row.expandable)
         const toolActions = toolsBlocked || toolClicks.size > 0 || rowDecisionsBlocked(container, usableTools)
           ? [] : planTools(toolsRegistry, toToolLogicRows(usableTools), { suppressManual: true }).actions
-        for (const action of toolActions) applyAction(container, usableTools, action)
+        applyToolActions(usableTools, toolActions)
         if (usableTools.some((row) => row.expandable)) toolsFinalState.pending = false
       }
       return described.length
@@ -1201,7 +1211,7 @@ window.__ModuleLoader__.load({
         if (row && !row.expanded) putSeen(toolsRegistry.read, row.uid, current.seen)
         for (const row of tools) {
           if (!row.plugged) continue
-          applyAction(container, [row], { index: 0, kind: 'collapse' })
+          applyAction([row], { index: 0, kind: 'collapse' })
           pluginExpandedEls.delete(row.el)
           toolsRegistry.expanded.delete(row.uid)
         }
@@ -1239,7 +1249,6 @@ window.__ModuleLoader__.load({
       owner.containerObserver?.disconnect()
       clearTimeout(owner.debounceTimer)
       clearTimeout(owner.initialTimer)
-      if (owner.pinFrame !== null) cancelAnimationFrame(owner.pinFrame)
       clearClicks(thinkClicks)
       clearClicks(toolClicks)
       lateToolOpens.clear()
@@ -1257,7 +1266,7 @@ window.__ModuleLoader__.load({
     function start() {
       if (isActive(slot)) { slot.users++; return slot }
       window[SLOT_KEY]?.stop?.()
-      const owner = { active: true, users: 1, bodySentinel: null, containerObserver: null, debounceTimer: null, initialTimer: null, pinFrame: null }
+      const owner = { active: true, users: 1, bodySentinel: null, containerObserver: null, debounceTimer: null, initialTimer: null }
       owner.stop = () => stop(owner)
       slot = owner
       window[SLOT_KEY] = owner

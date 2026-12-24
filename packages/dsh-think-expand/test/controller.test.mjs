@@ -35,7 +35,8 @@ function fixture(mode = false, deferredClick = false) {
   const listeners = new Map()
   scroll.addEventListener = (name, fn) => listeners.set(name, fn)
   scroll.removeEventListener = (name, fn) => { if (listeners.get(name) === fn) listeners.delete(name) }
-  scroll.contains = el => rows.some(row => row === el || row.flow === el || row.head === el)
+  const customCells = new Set()
+  scroll.contains = el => customCells.has(el) || rows.some(row => row === el || row.flow === el || row.head === el)
   const viewports = [scroll]
   const document = {
     body: {}, head: { appendChild() {} },
@@ -107,6 +108,91 @@ function fixture(mode = false, deferredClick = false) {
     row.flow.dispatchEvent = event => { assert.equal(event.type, 'beforematch'); row.hiddenProcess = false; row.reveals = (row.reveals ?? 0) + 1; notify() }
     rows.push(row); notify(); return row
   }
+  // 自定义 toolview 行:flow 为 tool-call,调用行带 data-chat-call-id,折叠控件为
+  // role=button[aria-expanded](无官方 data-disclosure-row/data-expandable)。
+  const addCustomTool = (text, expanded = false, turn = '1') => {
+    const makeCall = (txt, initial) => {
+      const call = { open: initial, clicks: 0, swallow: 0, text: txt, turn, nested: [] }
+      const head = {
+        isConnected: true,
+        get textContent() { return txt },
+        hasAttribute: key => key === 'role',
+        getAttribute: key => key === 'aria-expanded' ? String(call.open) : key === 'role' ? 'button' : null,
+        closest: selector => {
+          if (selector === '[data-disclosure-row]') return null
+          if (selector === '[data-chat-call-id]') return call.el
+          if (selector === '[data-step-process]' || selector === '[hidden]') return null
+          if (selector.includes('aria-expanded')) return head
+          return null
+        },
+        click() {
+          listeners.get('click')?.({ target: head })
+          if (call.swallow > 0) { call.swallow--; notify(); return }
+          call.open = !call.open
+          call.clicks++
+          notify()
+        },
+      }
+      const descendants = () => call.nested.flatMap(item => [item, ...item.descendants()])
+      call.descendants = descendants
+      const el = {
+        isConnected: true,
+        parentElement: null,
+        hasAttribute: key => key === 'data-chat-call-id',
+        getAttribute: key => key === 'data-chat-turn' ? turn : null,
+        get textContent() { return txt },
+        querySelector: selector => {
+          if (selector === '[class*="bodyWrap"]') return null
+          if (selector === '[data-disclosure-row]' || selector === '[data-chat-node-key]' || selector === '[data-variant="think"]') return null
+          return null
+        },
+        querySelectorAll: selector => {
+          if (selector === '[data-disclosure-row]') return []
+          if (selector === '[role="button"][aria-expanded], button[aria-expanded]') {
+            return [head, ...descendants().map(item => item.head)]
+          }
+          return []
+        },
+        contains: target => target === el || descendants().some(item => item.el === target),
+        closest: selector => {
+          if (selector === '[data-chat-call-id]') return el
+          if (selector === '[data-chat-turn]') return flow
+          if (selector === '[data-step-process]' || selector === '[hidden]' || selector === '[data-variant="think"]') return null
+          return null
+        },
+      }
+      call.el = el
+      call.head = head
+      call.nest = (childText, childOpen = false) => {
+        const child = makeCall(childText, childOpen)
+        call.nested.push(child)
+        allCalls.push(child)
+        customCells.add(child.el)
+        customCells.add(child.head)
+        return child
+      }
+      customCells.add(el)
+      customCells.add(head)
+      return call
+    }
+    const allCalls = []
+    const flow = {
+      isConnected: true,
+      parentElement: null,
+      hasAttribute: () => false,
+      getAttribute: key => key === 'data-chat-turn' ? turn : key === 'data-chat-flow-kind' ? 'tool-call' : null,
+      querySelector: selector => selector === '[data-variant="think"]' || selector === '[data-disclosure-row]' ? null : null,
+      querySelectorAll: selector => selector === '[data-chat-call-id]' ? allCalls.map(item => item.el) : [],
+      closest: selector => selector === '[data-step-process]' || selector === '[hidden]' || selector === '[data-variant="think"]' ? null : null,
+      dispatchEvent: () => { notify() },
+    }
+    const root = makeCall(text, expanded)
+    allCalls.push(root)
+    const row = { custom: true, variant: 'others', text, state: 'ok', isConnected: true, turn, flow, head: null }
+    rows.push(row)
+    notify()
+    return { root, flow, row, allCalls }
+  }
   const walk = node => !node || typeof node !== 'object' ? [] : [node, ...node.children.flat(Infinity).flatMap(walk)]
   const toggle = value => {
     const input = walk(panel()).find(n => n.type === 'input')
@@ -126,7 +212,7 @@ function fixture(mode = false, deferredClick = false) {
   const clickProc = proc => listeners.get('click')?.({ target: { closest: selector => selector === '[data-turn-process]' || selector === '[aria-expanded="true"]' ? proc : null } })
   const manualFold = proc => { clickProc(proc); proc.open = false; notify() }
   const manualUnfold = proc => { clickProc(proc); proc.open = true; notify() }
-  return { add, runTimerBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
+  return { add, addCustomTool, runTimerBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
 }
 
 test('Given 子 agent 侧栏的滚动节点排在主视图之前 When 扫描 Then 仅主视图展开', () => {
@@ -772,20 +858,15 @@ test('Given 首扫已排队 When 禁用并投递旧观察器与计时回调 Then
   assert.equal(f.observers.filter(o => o.live).length, 2)
 })
 
-test('Given 展开已排滚动帧 When 卸载并投递旧帧 Then 不写滚动不复活帧', () => {
+test('Given 插件展开改变内容高度 When 扫描 Then 不写滚动位置(滚动归宿主跟随)', () => {
   const f = fixture()
-  f.scroll.scrollTop = 900
+  f.scroll.scrollTop = 300
   f.add('think', '思考正文')
-  const dispose = f.mount()
+  f.mount()
   f.flush()
-  const callbacks = [...f.frames.values()]
-  assert.ok(callbacks.length > 0)
-  dispose()
   f.scroll.scrollHeight += 100
-  const top = f.scroll.scrollTop
-  callbacks.forEach(fn => fn())
-  assert.equal(f.scroll.scrollTop, top)
-  assert.equal(f.frames.size, 0)
+  assert.equal(f.scroll.scrollTop, 300, '插件只点折叠头,不打断宿主原生跟随动画')
+  assert.equal(f.frames.size, 0, '不再为回补置底排队帧')
 })
 
 test('Given 宿主重置最新思考行的展开态 When 扫描 Then 插件闩锁仍重展开', () => {
@@ -823,6 +904,58 @@ test('Given 上回合有过程组而当前回合流式无按钮 When 宿主重�
   current.open = false
   f.notify(); f.flush()
   assert.equal(current.open, true, '回合号比最新过程组更大,属于进行中回合,重置须恢复')
+})
+
+test('Given 自定义 toolview 无官方 data-disclosure-row When 全部消息模式首扫 Then 仍可展开', () => {
+  const f = fixture(true)
+  const tool = f.addCustomTool('Shell 工具正文')
+  f.mount(); f.flush()
+  assert.equal(tool.root.open, true, 'role=button[aria-expanded] 也是可展开行')
+  assert.equal(tool.root.clicks, 1)
+})
+
+test('Given 内置工具行展开后出现自定义 toolview When 扫描 Then 内置行收起且自定义行展开', () => {
+  const f = fixture(true)
+  const builtin = f.add('others', '内置工具正文')
+  f.mount(); f.flush()
+  const custom = f.addCustomTool('Shell 工具正文')
+  f.flush()
+  assert.equal(builtin.open, false, '工具机至多一条插件展开行')
+  assert.equal(custom.root.open, true, '自定义 toolview 纳入工具机目标')
+})
+
+test('Given 自定义工具展开后出现嵌套子调用 When 扫描 Then 子调用行展开且外层保持展开', () => {
+  const f = fixture(true)
+  const outer = f.addCustomTool('外层调用')
+  f.mount(); f.flush()
+  assert.equal(outer.root.open, true)
+  const child = outer.root.nest('嵌套子调用')
+  f.notify(); f.flush()
+  assert.equal(outer.root.open, true, '收起祖先会卸载子调用并来回切换,祖先须保留展开')
+  assert.equal(child.open, true, '嵌套子调用的折叠控件也被识别为目标')
+})
+
+test('Given 嵌套子调用保持展开 When 其外出现更新的工具行 Then 旧父行与旧子行收起', () => {
+  const f = fixture(true)
+  const outer = f.addCustomTool('外层调用')
+  f.mount(); f.flush()
+  const child = outer.root.nest('嵌套子调用')
+  f.notify(); f.flush()
+  const next = f.addCustomTool('新的外层调用')
+  f.flush()
+  assert.deepEqual([outer.root.open, child.open, next.root.open], [false, false, true])
+})
+
+test('Given 自定义工具行由插件展开 When 用户点击其折叠控件收起 Then 不再重开', () => {
+  const f = fixture(true)
+  const tool = f.addCustomTool('Shell 工具正文')
+  f.mount(); f.flush()
+  assert.equal(tool.root.open, true)
+  tool.root.head.click()
+  f.flush()
+  assert.equal(tool.root.open, false, '用户收起自定义行后插件不再强制展开')
+  f.notify(); f.flush()
+  assert.equal(tool.root.open, false)
 })
 
 // 宿主切到无滚动容器视图(如插件市场详情卡):页面只剩 body 哨兵在场
