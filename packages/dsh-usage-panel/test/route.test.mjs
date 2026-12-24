@@ -356,3 +356,92 @@ test('读体被客户端中断:以 400 结束,不悬挂', async () => {
   assert.equal(res.status, 400)
   assert.match(res.payload.error, /中断/)
 })
+
+test('套餐提供商:OpenCode Go/ZenMux/Ollama/MiMo 按默认端点查询并解析', async () => {
+  const cases = [
+    {
+      type: 'opencode',
+      id: 'acct-provider-opencode',
+      url: 'https://opencode.ai/zen/go/v1/usage',
+      body: {
+        usage: {
+          rolling: { percent: 10, resetsAt: '2026-12-24T22:00:00.000Z' },
+          weekly: { percent: 20 },
+          monthly: { percent: 30 },
+        },
+      },
+      expected: [['5小时', 10], ['7天', 20], ['月度', 30]],
+    },
+    {
+      type: 'zenmux',
+      id: 'acct-provider-zenmux',
+      url: 'https://zenmux.ai/api/v1/management/subscription/detail',
+      body: {
+        success: true,
+        data: {
+          plan: { tier: 'pro' },
+          quota_5_hour: { usage_percentage: 0.35 },
+          quota_7_day: { usage_percentage: 0.82 },
+        },
+      },
+      expected: [['5小时', 35], ['7天', 82]],
+    },
+    {
+      type: 'ollama',
+      id: 'acct-provider-ollama',
+      url: 'https://ollama.com/api/balance',
+      body: {
+        included: {
+          balance_usd: 4,
+          allowance_usd: 10,
+          period: { until: '2027-01-01T00:00:00.000Z' },
+        },
+      },
+      expected: [['月度', 60]],
+    },
+    {
+      type: 'mimo',
+      id: 'acct-provider-mimo',
+      url: 'https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan',
+      body: {
+        quota: { total_credits: 1000, used_credits: 250 },
+        period: { end_at: '2027-01-01 00:00:00' },
+      },
+      expected: [['本期', 25]],
+    },
+  ]
+  const original = globalThis.fetch
+  try {
+    for (const item of cases) {
+      await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+        version: 1,
+        accounts: [{ id: item.id, name: '套餐' + item.type, type: item.type, apiKey: 'sk-provider' }],
+      }), 'utf8')
+      const { ctx, routes } = makeCtx()
+      apply(ctx)
+      const calls = []
+      globalThis.fetch = async (url, init = {}) => {
+        calls.push({ url: String(url), init })
+        return { ok: true, status: 200, text: async () => JSON.stringify(item.body) }
+      }
+      const res = await call(routes, '/api/usage-panel/query', makeReq('POST', {
+        origin: 'http://localhost:3000',
+        contentType: 'application/json',
+        body: JSON.stringify({ id: item.id }),
+      }))
+      assert.equal(res.status, 200, item.type + ' 查询请求失败')
+      assert.equal(res.payload.ok, true, item.type + ' 查询应成功')
+      assert.equal(calls.length, 1, item.type + ' 应请求一次')
+      assert.equal(calls[0].url, item.url, item.type + ' 默认端点不符')
+      assert.equal(calls[0].init.method, 'GET', item.type + ' 必须使用 GET')
+      assert.equal(calls[0].init.headers.Authorization, 'Bearer sk-provider', item.type + ' 必须使用 Bearer Key')
+      assert.deepEqual(
+        res.payload.account.last.reading.windows.map((win) => [win.label, win.utilization]),
+        item.expected,
+        item.type + ' 窗口读数不符',
+      )
+    }
+  } finally {
+    globalThis.fetch = original
+  }
+})

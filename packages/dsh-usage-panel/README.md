@@ -1,6 +1,6 @@
 # @mzzsfy/dsh-usage-panel(用量面板)
 
-DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址 + Key),定期自动查询并展示每个账号的余额、额度与历史趋势;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
+DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址 + Key),定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo Token Plan、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
 
 ## 预览
 
@@ -37,19 +37,25 @@ dsh plugin --profile web add @mzzsfy/dsh-usage-panel
 | `kimi` | `https://api.kimi.com/coding` | `GET /v1/usages` | 5小时/7天窗口进度条 |
 | `zhipu` | `https://open.bigmodel.cn` | `GET /api/monitor/usage/quota/limit` | 5小时/7天进度条;兼容 v3 `CREDIT_LIMIT` |
 | `minimax` | `https://api.minimaxi.com` | `GET /v1/api/openplatform/coding_plan/remains` | 5小时/7天进度条 |
+| `opencode` | `https://opencode.ai` | `GET /zen/go/v1/usage` | OpenCode Go 的 5小时/7天/月度进度条 |
+| `zenmux` | `https://zenmux.ai` | `GET /api/v1/management/subscription/detail` | 5小时/7天进度条;需填管理 Key |
+| `ollama` | `https://ollama.com` | `GET /api/balance` | 月度套餐进度条;兼容旧 5小时/7天字段 |
+| `mimo` | `https://token-plan-cn.xiaomimimo.com` | `GET /v1/platform/token_plan` | 本期额度进度条;需填 Token Plan Key |
 | `newapi` | 需填写站点地址 | `GET {站点}/api/usage/token` | quota/500000 换算 USD |
 | `custom` | 需填写完整 URL | 任意 HTTP 端点 | 按 extract 规则提取 |
 
 预设类型均可用「API 基础地址」覆盖默认(如中转站),Key 按平台要求以 `Authorization: Bearer <key>`(智谱为裸 key)发送。
 
+套餐 Key 口径:OpenCode 只有 Go 订阅提供用量查询接口,按量版不支持;ZenMux 要填管理 API Key(Management Key),不是推理 Key;小米 MiMo 要填 Token Plan Key(`tp-…`),按量付费 Key 不适用;Ollama Cloud 只展示套餐内额度,不包含另购余额。
+
 ## 读数展示
 
 - 面板顶部总览条:账号状态(正常/失败/未查询)、按币种余额合计(优先 `remaining`,缺省用 `total`)、全局最高额度占用、最近查询时间(成功与失败尝试均计)
 - 多币种账号:读数条目按归一币种固定排序,不受上游返回顺序影响;历史、预测、趋势图均按币种独立计算与展示
-- 额度窗口(5小时/7天)渲染为进度条,绿/橙/红三档(70%/90% 阈值),右侧直接显示百分比与重置剩余时间(随数据刷新更新);余额账户有已用/总额时同样渲染
+- 额度窗口(5小时/7天/月度/本期)渲染为进度条,绿/橙/红三档(70%/90% 阈值),右侧直接显示百分比与重置剩余时间(随数据刷新更新);余额账户有已用/总额时同样渲染
 - 余额主文案按口径收敛:可用金额与总额相等(充值型余额,如 DeepSeek 的 `total_balance`)时只显示“余额 X”,两者不同(OpenRouter 式额度)才显示“余 X / 总 Y”;无进度条的余额行不套读数行网格,金额单行不折行
 - 鼠标悬停读数行(键盘聚焦卡片等效)显示明细:余/总额、已用、赠送、充值、重置时间、账户可用性
-- 卡片头部:状态点 + 账号名 + 平台类型徽章 + 套餐档位徽章(智谱 `data.level` / Kimi membership),更新时间以相对时间展示(悬浮显示完整时间;查询失败显示“查询”而非“更新”)
+- 卡片头部:状态点 + 账号名 + 平台类型徽章 + 套餐档位徽章(智谱 `data.level` / Kimi membership / ZenMux `plan.tier`),更新时间以相对时间展示(悬浮显示完整时间;查询失败显示“查询”而非“更新”)
 - 额度预测常显在卡片读数下方,按窗口分行:当前窗口内至少 2 个采样点、观测跨度 ≥1 小时、有重置时间,且窗口利用率斜率 >0.05 个百分点/小时时给出“按当前速率约 N 后触顶”;按斜率会在重置前触顶的窗口高亮为预警态。采样不足或斜率不足时不显示(不输出“安全”结论)
 - 余额预测按币种分别取各自序列与可用金额(`remaining` 缺失时回落 `total`),近 7 天序列按相邻点负向差额累加为消耗、正向跳变记为充值/退款不计入,故一笔充值不会把日均稀释成接近零;`perDay = -spent / 天数`,`daysLeft = 可用金额 / -perDay`,显示“CNY 近 7 天日均 -¥X,余额约可用 N”形态,无变化时同样带币种前缀,多币种文案按币种排序并以 `;` 连接。可用金额缺失时只报日均,不输出任何“未知”字样的结论;余额为 0 显示“余额已耗尽”。时长超一年按年换算,避免“1354.6 天”这类无法感知的数字
 
@@ -139,6 +145,7 @@ custom 端点支持自定义请求方法(GET/POST/PUT/DELETE/PATCH)、请求头(
 - spark / feebar 视图组件的前端渲染逻辑以内联方式维护,未做 host/client 双端 parity 测试,属已知技术债务(点位算法纯客户端消费,单一实现无漂移面)
 - 早期版本允许无 `id` 的账号(落盘时按索引一次性补齐);当前前端保存时总携带 `id`,不再做旧数据特判
 - 账号卡片渲染未做 memo 化、趋势浮层常挂载:数据规模受账号上限(20)与历史留存点数钳制,未做规模性能测量,后置观察
+- OpenCode Go 月度、Ollama Cloud 月度、小米 MiMo 本期等非 5 小时/7 天窗口只展示当前读数,不参与历史趋势与窗口均值;其余 5 小时/7 天窗口保持既有趋势能力
 
 ## 开发安装(仓库工作副本直挂,不经 npm 发布)
 
@@ -151,10 +158,10 @@ node scripts/dev-link.mjs dsh-usage-panel   # 仓库根执行:归一 profile 依
 ## 界面自测(独立渲染宿主)
 
 ```sh
-node test/visual-host.mjs --port 0 --fixture quota|balance --width 760
+node test/visual-host.mjs --port 0 --fixture quota|balance|plan --width 760
 ```
 
-最小宿主桩加载真实的 `src/client.js` 并渲染真实面板组件,自带样式原样生效、不复制任何 CSS 副本;stdout 打印实际端口,浏览器打开即可观察读数行四列对齐、窗口均值与预测行的实际表现。夹具(`quota` / `balance`)在进程内按当前时刻生成,不读写任何数据目录。
+最小宿主桩加载真实的 `src/client.js` 并渲染真实面板组件,自带样式原样生效、不复制任何 CSS 副本;stdout 打印实际端口,浏览器打开即可观察读数行四列对齐、窗口均值与预测行的实际表现。夹具(`quota` / `balance` / `plan`,`plan` 展示 OpenCode Go 的三窗口读数)在进程内按当前时刻生成,不读写任何数据目录。
 
 ## dsh 版本兼容
 

@@ -5,6 +5,7 @@ import { normalizeCurrency } from './currency.mjs'
 
 const QUOTA_PER_USD = 500000
 const PERCENT_BASE = 100
+const PERCENT_DECIMALS = 4
 
 function toStrictNumber(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : NaN
@@ -299,6 +300,124 @@ function parseNewApi(body) {
   }
 }
 
+function isoTimeOrNull(value) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text.length === 0) return null
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)
+    ? text
+    : text.replace(' ', 'T') + 'Z'
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+}
+
+function roundPercent(value) {
+  return Number(value.toFixed(PERCENT_DECIMALS))
+}
+
+function clampPercent(value) {
+  return Math.min(Math.max(value, 0), PERCENT_BASE)
+}
+
+function parseOpenCode(body) {
+  const usage = body && body.usage
+  requireOk(usage !== null && typeof usage === 'object' && !Array.isArray(usage), '响应缺少 usage 字段')
+  const windows = []
+  for (const [key, label] of [['rolling', '5小时'], ['weekly', '7天'], ['monthly', '月度']]) {
+    const item = usage[key]
+    if (!item || typeof item !== 'object') continue
+    const percent = toStrictNumber(item.percent)
+    if (!Number.isFinite(percent)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(percent),
+      resetsAt: percent > 0 ? isoTimeOrNull(item.resetsAt) : null,
+    })
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的用量窗口字段')
+  return { kind: 'quota', windows }
+}
+
+function parseZenMux(body) {
+  if (!body || body.success !== true) {
+    throw new Error(String((body && body.message) || '接口返回错误'))
+  }
+  const data = body.data
+  requireOk(data !== null && typeof data === 'object' && !Array.isArray(data), '响应缺少 data 字段')
+  const windows = []
+  for (const [key, label] of [['quota_5_hour', '5小时'], ['quota_7_day', '7天']]) {
+    const item = data[key]
+    if (!item || typeof item !== 'object') continue
+    const percentage = toStrictNumber(item.usage_percentage)
+    if (!Number.isFinite(percentage)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(percentage * PERCENT_BASE),
+      resetsAt: isoTimeOrNull(item.resets_at),
+    })
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的额度窗口')
+  const tier = data.plan && typeof data.plan === 'object' && typeof data.plan.tier === 'string'
+    ? data.plan.tier
+    : null
+  return { kind: 'quota', windows, membership: tier }
+}
+
+function parseOllamaCloud(body) {
+  const included = body && body.included
+  requireOk(included !== null && typeof included === 'object' && !Array.isArray(included), '响应缺少 included 字段')
+  const balance = toStrictNumber(included.balance_usd)
+  const allowance = toStrictNumber(included.allowance_usd)
+  if (Number.isFinite(balance) && Number.isFinite(allowance) && allowance > 0) {
+    const used = Math.min(Math.max(allowance - balance, 0), allowance)
+    const period = included.period && typeof included.period === 'object' ? included.period : {}
+    return {
+      kind: 'quota',
+      windows: [{
+        label: '月度',
+        utilization: roundPercent((used / allowance) * PERCENT_BASE),
+        resetsAt: isoTimeOrNull(period.until),
+      }],
+    }
+  }
+  const windows = []
+  for (const [key, label] of [['session', '5小时'], ['weekly', '7天']]) {
+    const item = included[key]
+    if (!item || typeof item !== 'object') continue
+    const remaining = toStrictNumber(item.remaining_percent)
+    if (!Number.isFinite(remaining)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(clampPercent(PERCENT_BASE - remaining)),
+      resetsAt: isoTimeOrNull(item.resets_at),
+    })
+  }
+  requireOk(windows.length > 0, '当前账号没有可展示的套餐额度')
+  return { kind: 'quota', windows }
+}
+
+function parseMimo(body) {
+  const quota = body && body.quota
+  requireOk(quota !== null && typeof quota === 'object' && !Array.isArray(quota), '响应缺少 quota 字段')
+  const total = toStrictNumber(quota.total_credits)
+  requireOk(Number.isFinite(total) && total > 0, '响应缺少有效的本期额度上限')
+  let used = toStrictNumber(quota.used_credits)
+  if (!Number.isFinite(used)) {
+    const remaining = toStrictNumber(quota.remaining_credits)
+    if (Number.isFinite(remaining)) used = total - remaining
+  }
+  requireOk(Number.isFinite(used), '响应缺少 quota.used_credits/remaining_credits 字段')
+  const period = body.period && typeof body.period === 'object' ? body.period : {}
+  return {
+    kind: 'quota',
+    windows: [{
+      label: '本期',
+      utilization: roundPercent(clampPercent((used / total) * PERCENT_BASE)),
+      resetsAt: isoTimeOrNull(period.end_at),
+    }],
+  }
+}
+
 function extractCustom(data, extract) {
   const remaining = extractByRule(data, extract && extract.remaining)
   requireOk(remaining !== null && Number.isFinite(Number(remaining)), 'extract.remaining 缺失或非数值')
@@ -335,5 +454,9 @@ export {
   parseZhipu,
   parseMiniMax,
   parseNewApi,
+  parseOpenCode,
+  parseZenMux,
+  parseOllamaCloud,
+  parseMimo,
   extractCustom,
 }

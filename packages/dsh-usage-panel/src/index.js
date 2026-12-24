@@ -13,6 +13,10 @@ import {
   parseZhipu,
   parseMiniMax,
   parseNewApi,
+  parseOpenCode,
+  parseZenMux,
+  parseOllamaCloud,
+  parseMimo,
   extractCustom,
 } from './parsers.mjs'
 import { readingToSnapshots, appendPoint, newSequenceStore } from './history.mjs'
@@ -89,10 +93,26 @@ const TYPE_OPENROUTER = 'openrouter'
 const TYPE_KIMI = 'kimi'
 const TYPE_ZHIPU = 'zhipu'
 const TYPE_MINIMAX = 'minimax'
+const TYPE_OPENCODE = 'opencode'
+const TYPE_ZENMUX = 'zenmux'
+const TYPE_OLLAMA = 'ollama'
+const TYPE_MIMO = 'mimo'
 const TYPE_NEWAPI = 'newapi'
 const TYPE_CUSTOM = 'custom'
 
-const ACCOUNT_TYPES = [TYPE_DEEPSEEK, TYPE_OPENROUTER, TYPE_KIMI, TYPE_ZHIPU, TYPE_MINIMAX, TYPE_NEWAPI, TYPE_CUSTOM]
+const ACCOUNT_TYPES = [
+  TYPE_DEEPSEEK,
+  TYPE_OPENROUTER,
+  TYPE_KIMI,
+  TYPE_ZHIPU,
+  TYPE_MINIMAX,
+  TYPE_OPENCODE,
+  TYPE_ZENMUX,
+  TYPE_OLLAMA,
+  TYPE_MIMO,
+  TYPE_NEWAPI,
+  TYPE_CUSTOM,
+]
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
 
 // 各预设平台的默认基址与余额接口路径。
@@ -102,6 +122,10 @@ const TYPE_META = {
   [TYPE_KIMI]: { defaultBase: 'https://api.kimi.com/coding', path: '/v1/usages', rawAuth: false, userAgent: 'KimiCLI/1.5' },
   [TYPE_ZHIPU]: { defaultBase: 'https://open.bigmodel.cn', path: '/api/monitor/usage/quota/limit', rawAuth: true },
   [TYPE_MINIMAX]: { defaultBase: 'https://api.minimaxi.com', path: '/v1/api/openplatform/coding_plan/remains', rawAuth: false },
+  [TYPE_OPENCODE]: { defaultBase: 'https://opencode.ai', path: '/zen/go/v1/usage', rawAuth: false },
+  [TYPE_ZENMUX]: { defaultBase: 'https://zenmux.ai', path: '/api/v1/management/subscription/detail', rawAuth: false },
+  [TYPE_OLLAMA]: { defaultBase: 'https://ollama.com', path: '/api/balance', rawAuth: false },
+  [TYPE_MIMO]: { defaultBase: 'https://token-plan-cn.xiaomimimo.com', path: '/v1/platform/token_plan', rawAuth: false },
   [TYPE_NEWAPI]: { defaultBase: '', path: '/api/usage/token', rawAuth: false },
   [TYPE_CUSTOM]: { defaultBase: '', path: '', rawAuth: false },
 }
@@ -112,6 +136,10 @@ const PARSERS = {
   [TYPE_KIMI]: parseKimi,
   [TYPE_ZHIPU]: parseZhipu,
   [TYPE_MINIMAX]: parseMiniMax,
+  [TYPE_OPENCODE]: parseOpenCode,
+  [TYPE_ZENMUX]: parseZenMux,
+  [TYPE_OLLAMA]: parseOllamaCloud,
+  [TYPE_MIMO]: parseMimo,
   [TYPE_NEWAPI]: parseNewApi,
 }
 

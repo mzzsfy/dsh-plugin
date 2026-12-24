@@ -137,6 +137,16 @@ test('场景: 读数取样产出序列键与数值', () => {
   assert.deepEqual(readingToSnapshots(balanceTotalOnly), [{ suffix: 'balance:CNY', value: 88, tier: '1h' }])
 })
 
+test('场景: 月度/本期窗口不进入历史序列', () => {
+  assert.deepEqual(readingToSnapshots({
+    kind: 'quota',
+    windows: [
+      { label: '月度', remaining: 80, utilization: 20 },
+      { label: '本期', remaining: 70, utilization: 30 },
+    ],
+  }), [])
+})
+
 test('场景: 多币种余额各自成序列,输入顺序不影响输出', () => {
   const reading = {
     kind: 'balance',

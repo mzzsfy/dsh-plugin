@@ -1323,6 +1323,10 @@ const TYPE_LABELS = {
   kimi: 'Kimi Code',
   zhipu: '智谱 GLM',
   minimax: 'MiniMax',
+  opencode: 'OpenCode Go',
+  zenmux: 'ZenMux',
+  ollama: 'Ollama Cloud',
+  mimo: '小米 MiMo Token Plan',
   newapi: 'NewApi/OneApi',
   custom: '自定义端点',
 }
@@ -1758,7 +1762,10 @@ function AccountForm(props) {
         }),
       ),
       h('div', { className: 'up-field' },
-        h('label', { className: 'up-field__label', title: '仅存于本机配置,用于查询余额;已保存时留空保持不变' }, 'API Key'),
+        h('label', {
+          className: 'up-field__label',
+          title: '仅存于本机配置,用于查询余额或套餐;ZenMux 填管理 Key,MiMo 填 Token Plan Key;已保存时留空保持不变',
+        }, 'API Key'),
         h('input', {
           value: draft.apiKey,
           onChange: (e) => patch({ apiKey: e.target.value }),

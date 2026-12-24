@@ -2,7 +2,7 @@
 // 目的:验证读数行进度与布局、窗口均值、预测行在真实 CSS 下的实际表现。
 // 不复制任何样式副本:client.js 自带的 <style> 原样生效。
 //
-// 用法:node test/visual-host.mjs [--port 0] [--fixture quota|balance] [--width 760]
+// 用法:node test/visual-host.mjs [--port 0] [--fixture quota|balance|plan] [--width 760]
 // 依赖 esbuild 与 react/react-dom 来自仓库内已有的 node_modules,不新增安装。
 import { createServer } from 'node:http'
 import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -71,6 +71,30 @@ function balanceAccount(id, name, cny, usd, now) {
   }
 }
 
+function planFixture(now) {
+  return {
+    accounts: [{
+      id: 'acct-q', name: 'OpenCode Go', type: 'opencode', baseUrl: '', apiKey: '',
+      custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
+      last: {
+        ok: true,
+        queriedAt: now - 2 * MINUTE,
+        reading: {
+          kind: 'quota',
+          windows: [
+            { label: '5小时', utilization: 16, resetsAt: new Date(now + HOUR).toISOString() },
+            { label: '7天', utilization: 36, resetsAt: new Date(now + 3 * DAY).toISOString() },
+            { label: '月度', utilization: 47, resetsAt: new Date(now + 10 * DAY).toISOString() },
+          ],
+        },
+      },
+      notify: {},
+      notifyState: { windows: {}, balanceArmed: {} },
+    }],
+    revision: 0,
+  }
+}
+
 function balanceFixture(now) {
   return {
     // 两张卡用于多币种与弹层方向覆盖;e2e 通过受限视口分别触发向下/向上
@@ -84,33 +108,34 @@ function balanceFixture(now) {
 
 // 5 小时窗 12 个窗口、峰值 8..52;7 天窗 5 个窗口、峰值 20..92,全部超阈值。
 // 当前窗口内另给密集采样,供 forecastQuota 计算当前速率(它只认当前窗口内的点)
-function quotaHistory(now) {
+function quotaHistory(now, percentOnly = false) {
   const points5h = []
   const points7d = []
+  const value = (usedTenths) => percentOnly ? usedTenths / 10 : 1000 - usedTenths
   // 当前 5 小时窗口:resetAt 为 now+1h,故窗口起点是 now-4h;利用率 0→16% 线性爬升
   const current5hStart = now - 5 * HOUR
   for (let step = 0; step <= 30; step += 1) {
     const at = current5hStart + step * 10 * MINUTE
     if (at > now) break
-    points5h.push({ t: at, v: 1000 - Math.round((step / 30) * 160) })
+    points5h.push({ t: at, v: value(Math.round((step / 30) * 160)) })
   }
   // 历史窗口(供窗口均值):当前窗口之前回推,每个窗口一个峰值,峰值逐窗抬升
   for (let index = 0; index < 11; index += 1) {
     const peakAt = current5hStart - (index + 1) * 5 * HOUR + (5 * HOUR - 10 * MINUTE)
-    points5h.push({ t: peakAt - 10 * MINUTE, v: 1000 })
-    points5h.push({ t: peakAt, v: 1000 - (8 + index * 4) * 10 })
+    points5h.push({ t: peakAt - 10 * MINUTE, v: value(0) })
+    points5h.push({ t: peakAt, v: value((8 + index * 4) * 10) })
   }
   // 当前 7 天窗口:resetAt 为 now+3d,窗口起点是 now-4d
   const current7dStart = now - 4 * DAY
   for (let step = 0; step <= 20; step += 1) {
     const at = current7dStart + step * 5 * HOUR
     if (at > now) break
-    points7d.push({ t: at, v: 1000 - Math.round((step / 20) * 360) })
+    points7d.push({ t: at, v: value(Math.round((step / 20) * 360)) })
   }
   for (let index = 0; index < 4; index += 1) {
     const peakAt = current7dStart - (index + 1) * 7 * DAY + (7 * DAY - HOUR)
-    points7d.push({ t: peakAt - HOUR, v: 1000 })
-    points7d.push({ t: peakAt, v: 1000 - (20 + index * 18) * 10 })
+    points7d.push({ t: peakAt - HOUR, v: value(0) })
+    points7d.push({ t: peakAt, v: value((20 + index * 18) * 10) })
   }
   return {
     'acct-q:5h': { granularity: '10m', points: points5h },
@@ -307,13 +332,21 @@ const server = createServer(async (req, res) => {
     return
   }
   if (url.pathname === '/api/usage-panel/accounts') {
-    const payload = fixtureName === 'balance' ? balanceFixture(now) : quotaFixture(now)
+    const payload = fixtureName === 'balance'
+      ? balanceFixture(now)
+      : fixtureName === 'plan'
+        ? planFixture(now)
+        : quotaFixture(now)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(payload))
     return
   }
   if (url.pathname === '/api/usage-panel/history') {
-    const sequences = fixtureName === 'balance' ? balanceHistory(now) : quotaHistory(now)
+    const sequences = fixtureName === 'balance'
+      ? balanceHistory(now)
+      : fixtureName === 'plan'
+        ? quotaHistory(now, true)
+        : quotaHistory(now)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ sequences }))
     return

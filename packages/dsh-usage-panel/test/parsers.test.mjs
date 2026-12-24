@@ -1,4 +1,4 @@
-// 用量面板解析器测试:BDD 场景 1-9(见 docs/feat-usage-panel/plan.md)
+// 用量面板解析器测试:BDD 场景 1-13(见 docs/feat-usage-panel/plan.md)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -14,6 +14,7 @@ import {
   parseNewApi,
   extractCustom,
 } from '../src/parsers.mjs'
+import * as parserModule from '../src/parsers.mjs'
 
 const HOUR_MS = 60 * 60 * 1000
 
@@ -301,4 +302,132 @@ test('场景9 严格数值:非数值一律 NaN', () => {
   assert.equal(toStrictNumber('12.5'), 12.5)
   assert.equal(toStrictNumber(' 7 '), 7)
   assert.equal(toStrictNumber(0), 0)
+})
+
+test('场景10 OpenCode Go usage:三窗口百分比,零值不展示占位重置时间', () => {
+  const reading = parserModule.parseOpenCode({
+    usage: {
+      rolling: { status: 'ok', percent: 35, resetsAt: '2026-12-24T22:00:00.000Z' },
+      weekly: { status: 'ok', percent: 70.5, resetsAt: '2026-12-30T00:00:00.000Z' },
+      monthly: { status: 'rate-limited', percent: 100, resetsAt: '2027-01-01T00:00:00.000Z' },
+    },
+  })
+  assert.deepEqual(reading, {
+    kind: 'quota',
+    windows: [
+      { label: '5小时', utilization: 35, resetsAt: '2026-12-24T22:00:00.000Z' },
+      { label: '7天', utilization: 70.5, resetsAt: '2026-12-30T00:00:00.000Z' },
+      { label: '月度', utilization: 100, resetsAt: '2027-01-01T00:00:00.000Z' },
+    ],
+  })
+
+  const zero = parserModule.parseOpenCode({
+    usage: {
+      rolling: { percent: 0, resetsAt: '2026-12-24T22:00:00.000Z' },
+      weekly: { percent: 12 },
+    },
+  })
+  assert.equal(zero.windows.length, 2)
+  assert.equal(zero.windows[0].resetsAt, null)
+  assert.equal(zero.windows[1].resetsAt, null)
+  const partial = parserModule.parseOpenCode({
+    usage: { rolling: { percent: '非法' }, weekly: { percent: 12 } },
+  })
+  assert.deepEqual(partial.windows.map((window) => window.label), ['7天'])
+  assert.throws(() => parserModule.parseOpenCode({}), /usage/)
+  assert.throws(() => parserModule.parseOpenCode({ usage: { rolling: { percent: '非法' } } }), /用量窗口/)
+})
+
+test('场景11 ZenMux subscription detail:0-1 百分比换算,保留套餐档位', () => {
+  const reading = parserModule.parseZenMux({
+    success: true,
+    data: {
+      plan: { tier: 'pro' },
+      account_status: 'healthy',
+      quota_5_hour: { usage_percentage: 0.35, resets_at: '2026-12-24T22:00:00.000Z' },
+      quota_7_day: { usage_percentage: 0.8, resets_at: null },
+    },
+  })
+  assert.equal(reading.kind, 'quota')
+  assert.equal(reading.membership, 'pro')
+  assert.equal(reading.windows.length, 2)
+  assert.ok(Math.abs(reading.windows[0].utilization - 35) < 1e-9)
+  assert.ok(Math.abs(reading.windows[1].utilization - 80) < 1e-9)
+  assert.equal(reading.windows[0].resetsAt, '2026-12-24T22:00:00.000Z')
+  assert.equal(reading.windows[1].resetsAt, null)
+
+  const partial = parserModule.parseZenMux({
+    success: true,
+    data: { quota_5_hour: { usage_percentage: 0.25, resets_at: null } },
+  })
+  assert.equal(partial.membership, null)
+  assert.equal(partial.windows.length, 1)
+  assert.equal(partial.windows[0].label, '5小时')
+  assert.throws(() => parserModule.parseZenMux({ success: false, message: '套餐已过期' }), /套餐已过期/)
+  assert.throws(() => parserModule.parseZenMux({ success: true, data: {} }), /额度窗口/)
+  assert.throws(() => parserModule.parseZenMux({ success: true }), /data/)
+})
+
+test('场景12 Ollama Cloud balance:现代额度折算,兼容旧双窗口', () => {
+  const modern = parserModule.parseOllamaCloud({
+    included: {
+      balance_usd: 4,
+      allowance_usd: 10,
+      period: { from: '2026-12-01T00:00:00.000Z', until: '2027-01-01T00:00:00.000Z' },
+    },
+  })
+  assert.deepEqual(modern, {
+    kind: 'quota',
+    windows: [{ label: '月度', utilization: 60, resetsAt: '2027-01-01T00:00:00.000Z' }],
+  })
+  const large = parserModule.parseOllamaCloud({
+    included: { balance_usd: 0, allowance_usd: 200 },
+  })
+  assert.equal(large.windows[0].utilization, 100)
+  const fallback = parserModule.parseOllamaCloud({
+    included: { allowance_usd: 10, session: { remaining_percent: 90 } },
+  })
+  assert.equal(fallback.windows.length, 1)
+  assert.equal(fallback.windows[0].label, '5小时')
+  assert.equal(fallback.windows[0].utilization, 10)
+
+  const legacy = parserModule.parseOllamaCloud({
+    included: {
+      session: { remaining_percent: 75, resets_at: '2026-12-24T22:00:00.000Z' },
+      weekly: { remaining_percent: 50, resets_at: '2026-12-30T00:00:00.000Z' },
+    },
+  })
+  assert.deepEqual(legacy, {
+    kind: 'quota',
+    windows: [
+      { label: '5小时', utilization: 25, resetsAt: '2026-12-24T22:00:00.000Z' },
+      { label: '7天', utilization: 50, resetsAt: '2026-12-30T00:00:00.000Z' },
+    ],
+  })
+  assert.throws(() => parserModule.parseOllamaCloud({}), /included/)
+  assert.throws(() => parserModule.parseOllamaCloud({ included: { allowance_usd: 0 } }), /套餐额度/)
+})
+
+test('场景13 小米 MiMo Token Plan:本期额度与 UTC 时间', () => {
+  const reading = parserModule.parseMimo({
+    quota: { total_credits: '1000', used_credits: '250', remaining_credits: '750' },
+    period: { start_at: '2026-12-01 00:00:00', end_at: '2027-01-01 00:00:00' },
+  })
+  assert.deepEqual(reading, {
+    kind: 'quota',
+    windows: [{ label: '本期', utilization: 25, resetsAt: '2027-01-01T00:00:00.000Z' }],
+  })
+
+  const fromRemaining = parserModule.parseMimo({
+    quota: { total_credits: 1000, remaining_credits: 800 },
+  })
+  assert.equal(fromRemaining.windows[0].utilization, 20)
+  assert.equal(fromRemaining.windows[0].resetsAt, null)
+  const overUsed = parserModule.parseMimo({
+    quota: { total_credits: 100, used_credits: 150 },
+  })
+  assert.equal(overUsed.windows[0].utilization, 100)
+  assert.throws(() => parserModule.parseMimo({ quota: { total_credits: 0 } }), /额度/)
+  assert.throws(() => parserModule.parseMimo({}), /quota/)
+  assert.throws(() => parserModule.parseMimo({ quota: { total_credits: 1000 } }), /used_credits|remaining_credits/)
 })
