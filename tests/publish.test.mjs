@@ -26,7 +26,7 @@ switch (cmd) {
   case 'view':
     if (!state[name]) { console.error('E404'); process.exit(1) }
     console.log(state[name]); break
-  case 'test': execFileSync(process.execPath, ['test.mjs'], { stdio: 'inherit' }); break
+  case 'test': execFileSync(process.execPath, ['test.mjs'], { stdio: 'inherit', env: { ...process.env, FIXTURE_PKG_NAME: name } }); break
   case 'version': {
     const [major, minor, patch] = manifest.version.split('.').map(Number)
     manifest.version = args[0] === 'major' ? [major + 1, 0, 0].join('.')
@@ -52,7 +52,7 @@ switch (cmd) {
 }
 `
 
-function fixture(t, packages = { probe: {} }) {
+function fixture(t, packages = { probe: {} }, testBody = '') {
   const dir = mkdtempSync(join(tmpdir(), 'publish batch-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const root = join(dir, 'repo')
@@ -72,7 +72,7 @@ function fixture(t, packages = { probe: {} }) {
   for (const [shortName, props] of Object.entries(packages)) {
     const pkgDir = join(root, 'packages', shortName)
     mkdirSync(pkgDir, { recursive: true })
-    writeFileSync(join(pkgDir, 'test.mjs'), '')
+    writeFileSync(join(pkgDir, 'test.mjs'), testBody)
     writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({
       name: `@example/${shortName}`, version: '1.0.0', scripts: { test: 'node test.mjs' }, ...props,
     }))
@@ -99,9 +99,9 @@ function fixture(t, packages = { probe: {} }) {
     setRegistry: data => writeFileSync(registryFile, JSON.stringify(data)),
     registry: () => JSON.parse(readFileSync(registryFile, 'utf8')),
     events: () => readFileSync(eventsFile, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)),
-    run(args, failAt = '') {
+    run(args, failAt = '', extraEnv = {}) {
       const r = spawnSync(process.execPath, [join(root, 'scripts', 'publish.mjs'), ...args], {
-        cwd: root, env: { ...env, FAIL_AT: failAt }, encoding: 'utf8',
+        cwd: root, env: { ...env, FAIL_AT: failAt, ...extraEnv }, encoding: 'utf8',
       })
       if (r.error) throw r.error
       return r
@@ -165,6 +165,66 @@ test('单包测试失败透传明细且不调用全仓门', t => {
   assert.match(r.stdout + r.stderr, /fixture-failure-detail test @example\/probe/)
   assert.match(r.stderr, /测试未通过/)
   assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view', 'test'])
+})
+
+test('多包独立测试真实并发重叠，不再串行等待', t => {
+  const overlapBody = [
+    "import { appendFileSync } from 'node:fs'",
+    "appendFileSync(process.env.EVENTS_FILE, JSON.stringify({ cmd: 'active', name: process.env.FIXTURE_PKG_NAME, at: Date.now() }) + '\\n')",
+    // Atomics.wait 三参为期望值,必须写 (buf, 0, 0, 时长) 才是真实睡眠
+    'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000)',
+    "appendFileSync(process.env.EVENTS_FILE, JSON.stringify({ cmd: 'done', name: process.env.FIXTURE_PKG_NAME, at: Date.now() }) + '\\n')",
+  ].join('\n')
+  const f = fixture(t, { first: {}, second: {} }, overlapBody)
+  const r = f.run(['first', 'second'])
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  const marks = f.events().filter(e => e.cmd === 'active' || e.cmd === 'done')
+  // 墙钟时刻:后启动者的 active 必须早于先启动者的 done,证明测试区间真实重叠而非排队
+  const laterStart = Math.max(...marks.filter(e => e.cmd === 'active').map(e => e.at))
+  const earlierDone = Math.min(...marks.filter(e => e.cmd === 'done').map(e => e.at))
+  assert.ok(laterStart !== undefined && earlierDone !== undefined && laterStart < earlierDone,
+    `两包测试区间须重叠,实际事件序列: ${marks.map(e => `${e.cmd} ${e.name}@${e.at}`).join(' | ')}`)
+})
+
+test('任一包测试失败时等待其余在途测试完成后零上传并标明失败包', t => {
+  // 库包的测试要真跑一段时间再写完成标记:被放弃的测试进程不会留下标记,
+  // 这样「首败即退、不等在途」的实现会让本用例变红
+  const slowLibraryBody = [
+    "import { appendFileSync } from 'node:fs'",
+    "if (process.env.FIXTURE_PKG_NAME === '@example/lib') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000)",
+    "appendFileSync(process.env.EVENTS_FILE, JSON.stringify({ cmd: 'test-finished', name: process.env.FIXTURE_PKG_NAME }) + '\\n')",
+  ].join('\n')
+  const f = fixture(t, consumerAndLibrary, slowLibraryBody)
+  const r = f.run(['app', 'lib'], 'test:@example/app')
+  assert.equal(r.status, 1)
+  const output = r.stdout + r.stderr
+  assert.match(output, /fixture-failure-detail test @example\/app/)
+  assert.match(r.stderr, /测试失败的包.*@example\/app/)
+  const events = f.events()
+  // 断言完成标记而非启动标记:启动标记在测试体执行前就落盘,放弃在途的实现也能留下它
+  assert.deepEqual(names(events, 'test-finished'), ['@example/lib'], '失败包之外的在途测试须跑完而非放弃')
+  assert.deepEqual(names(events, 'version'), [], '测试失败不得进入版本升位')
+  assert.deepEqual(names(events, 'pack'), [], '测试失败不得打包')
+  assert.deepEqual(names(events, 'publish'), [], '测试失败不得上传')
+  assert.deepEqual(f.registry(), {})
+  assert.equal(f.git('tag', '--list'), '')
+})
+
+test('并行测试进程剥离 NODE_TEST_CONTEXT,子包测试不被测试运行器环境误伤', t => {
+  const ctxBody = [
+    "import { appendFileSync } from 'node:fs'",
+    // 模拟 node:test 递归检测:残留标记时包测试按被误判处理,直接失败
+    'if (process.env.NODE_TEST_CONTEXT) process.exit(1)',
+    "appendFileSync(process.env.EVENTS_FILE, JSON.stringify({ cmd: 'pkg-test-ctx', value: process.env.NODE_TEST_CONTEXT ?? '' }) + '\\n')",
+  ].join('\n')
+  const f = fixture(t, { first: {}, second: {} }, ctxBody)
+  // publish 进程继承测试运行器的上下文标记,与从 node:test 环境启动发布同构
+  const r = f.run(['first', 'second'], '', { NODE_TEST_CONTEXT: 'child-v8' })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  const events = f.events()
+  assert.deepEqual(names(events, 'test').sort(), ['@example/first', '@example/second'], '两包测试都必须真实执行')
+  const ctxValues = events.filter(e => e.cmd === 'pkg-test-ctx').map(e => e.value)
+  assert.deepEqual(ctxValues.sort(), ['', ''], '子包测试进程必须看不到 NODE_TEST_CONTEXT')
 })
 
 for (const testScript of [undefined, '', '   ']) {

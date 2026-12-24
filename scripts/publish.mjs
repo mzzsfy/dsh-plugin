@@ -5,7 +5,7 @@
  * 每包上传成功即打 tag，全部上传完成后再回读 registry。恢复规则见 DEVELOPMENT/structure-and-release.md。
  */
 
-import {spawnSync} from 'node:child_process'
+import {spawn, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, mkdtempSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -14,6 +14,10 @@ import {fileURLToPath} from 'node:url'
 
 const REGISTRY = 'https://registry.npmjs.org'
 const BUMP_KINDS = ['patch', 'minor', 'major']
+/** 各包测试互不依赖,可并行;并发上限取常量,内存开销可控 */
+const PACKAGE_TEST_CONCURRENCY = 2
+/** 单包测试上界,与拆分前串行版 npm test 的 timeout 同源 */
+const PACKAGE_TEST_TIMEOUT_MS = 30 * 60 * 1000
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const ENUM_CHECK_SCRIPT = join(repoRoot, 'scripts', 'compat', 'enum-check.mjs')
@@ -61,14 +65,18 @@ function syncVersionLiterals(pkgDir, version) {
  * 发布步骤必须如此(npm 账号开 2FA 时,EOTP/WebAuthn 流程需要 TTY,按回车打开
  * 浏览器认证后自动继续),测试步骤也如此(失败明细实时可见,与聚合门同款)。
  */
+// Windows 下 npm 是 .cmd,Node 强制要求 shell;走 shell 时数组会被空格拼接,
+// 含空格的包目录/产物路径会被切碎,故逐参数加引号(与 install-externals 同口径)。
+// 加引号不做转义:args 只允许内部白名单常量(子命令、目录名、版本号、registry),不得传入外部输入
+function npmArgs(args) {
+  return process.platform === 'win32' ? args.map((arg) => `"${arg}"`) : args
+}
+
 function runNpm(args, cwd, opts = {}) {
   const display = ['npm', ...args].join(' ')
   console.log(`  $ ${display}`)
-  // Windows 下 npm 是 .cmd,Node 强制要求 shell;走 shell 时数组会被空格拼接,
-  // 含空格的包目录/产物路径会被切碎,故逐参数加引号(与 install-externals 同口径)。
-  // 参数全部来自内部白名单(目录名/版本号/registry 常量),不含双引号,加引号无需转义。
   const isWin = process.platform === 'win32'
-  const r = spawnSync(npmCmd(), isWin ? args.map((arg) => `"${arg}"`) : args, {
+  const r = spawnSync(npmCmd(), npmArgs(args), {
     cwd,
     encoding: 'utf8',
     shell: isWin,
@@ -77,6 +85,57 @@ function runNpm(args, cwd, opts = {}) {
   })
   if (r.error && !opts.informational) fail(`命令执行失败: ${display}(${r.error.message})`)
   return r
+}
+
+/**
+ * 并行测试步骤的异步 npm。与 runNpm 共用 npmArgs 的 Windows .cmd + shell 引号规则,
+ * 失败时打印带包名的明细但不中断等待:裁决统一由测试收集器完成。
+ * stdout/stderr 直连当前终端,失败明细实时可见;超时终止进程并计为失败。
+ */
+function runNpmAsync(args, cwd, name) {
+  const isWin = process.platform === 'win32'
+  return new Promise((resolvePromise) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise(ok)
+    }
+    // 测试运行器的上下文标记不得泄入子包测试进程:node:test 检测到会按
+    // 递归测试处理,包内测试可能被误判而假绿
+    const env = { ...process.env }
+    delete env.NODE_TEST_CONTEXT
+    // shell 包装层下直接 kill 只杀 cmd/包装进程,必须整树终止
+    const killTree = () => {
+      if (child.pid === undefined) return
+      if (isWin) {
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true })
+      } else {
+        try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+      }
+    }
+    const child = spawn(npmCmd(), npmArgs(args), {
+      cwd,
+      env,
+      shell: isWin,
+      stdio: ['ignore', 'inherit', 'inherit'],
+      // POSIX 下让子进程自成分组,树杀走负 pid
+      ...(isWin ? {} : { detached: true }),
+    })
+    const timer = setTimeout(() => {
+      console.error(`FAIL  ${name} 测试未通过(超时,终止进程树)`)
+      killTree()
+    }, PACKAGE_TEST_TIMEOUT_MS)
+    child.on('error', (err) => {
+      console.error(`FAIL  ${name} 测试进程启动失败: ${err.message}`)
+      finish(false)
+    })
+    child.on('close', (code) => {
+      if (code !== 0 && code !== null) console.error(`FAIL  ${name} 测试未通过(exit ${code})`)
+      finish(code === 0)
+    })
+  })
 }
 
 /** 执行 git 等可执行文件(非 .cmd,无需 shell);返回 { status, stdout, stderr } */
@@ -256,7 +315,7 @@ function requireClean(dirName) {
 }
 
 /** dirName 是 packages/ 下的目录名;npm 包名以目录内 package.json 为准(可为 scoped) */
-function prepareOne(dirName, opts) {
+function preflightOne(dirName, opts) {
   console.log(`\n=== ${dirName} ===`)
   const pkgDir = join(repoRoot, 'packages', dirName)
   const manifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
@@ -322,15 +381,12 @@ function prepareOne(dirName, opts) {
   if (!opts.skipTest && !opts.all && !hasPackageTest) {
     fail(`${name} 未定义有效 test script,指定包发布拒绝无目标测试发版`)
   }
-  if (opts.skipTest) {
-    console.log('SKIP  测试(--skip-test)')
-  } else if (hasPackageTest) {
-    const r = runNpm(['test'], pkgDir, { stdio: 'inherit', timeoutMs: 30 * 60 * 1000 })
-    if (r.status !== 0) fail(`${name} 测试未通过,中止发布`)
-  } else {
-    console.log('SKIP  测试(包未定义 test script)')
-  }
 
+  return { dirName, name, version, pkgDir, pendingBump, hasPackageTest }
+}
+
+/** 测试全部通过后的串行收尾:升位提交与 pack 都写仓库状态,必须依赖序执行 */
+function finalizeOne({ dirName, name, version, pkgDir, pendingBump, hasPackageTest }) {
   // 测试产生的改动不能混入版本提交或 tarball。
   requireClean(dirName)
   if (pendingBump) {
@@ -466,10 +522,50 @@ function aggregateGate() {
   if (compatVersions.length === 0) console.log('INFO  无 compat 结论留档(聚合门已过;兼容面未覆盖)')
 }
 
+/** 全部预检后并发跑各包测试,allSettled 等齐再统一裁决;失败包名汇总后 fail-closed */
+async function runAllPackageTests(plans) {
+  const pending = plans.filter(plan => plan.hasPackageTest)
+  for (const plan of plans.filter(plan => !plan.hasPackageTest)) console.log(`SKIP  ${plan.name} 测试(包未定义 test script)`)
+  if (!pending.length) return
+  console.log(`\n=== 并行测试 ${pending.length} 个包(最多 ${PACKAGE_TEST_CONCURRENCY} 个同时) ===`)
+  const failedPackages = []
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(PACKAGE_TEST_CONCURRENCY, pending.length) }, async () => {
+    while (cursor < pending.length) {
+      const plan = pending[cursor]
+      cursor += 1
+      // 并发下各包输出交叠,启动与收尾各打一行包名标记,便于从输出重建时序
+      console.log(`RUN   ${plan.name} 测试`)
+      if (!await runNpmAsync(['test'], plan.pkgDir, plan.name)) failedPackages.push(plan.name)
+      else console.log(`OK    ${plan.name} 测试`)
+    }
+  })
+  const outcomes = await Promise.allSettled(workers)
+  for (const outcome of outcomes) {
+    if (outcome.status === 'rejected') {
+      console.error(`FAIL  测试调度异常: ${outcome.reason?.stack || outcome.reason}`)
+      process.exit(1)
+    }
+  }
+  if (failedPackages.length) {
+    console.error(`FAIL  测试失败的包: ${failedPackages.join(', ')};零上传,修复后按原范围重跑`)
+    process.exit(1)
+  }
+  console.log('OK    并行测试全部通过')
+}
+
 const publishOrder = topoSortPackages(opts.targets)
 console.log(`准备顺序(依赖优先): ${publishOrder.join(', ')}`)
 aggregateGate()
-const prepared = publishOrder.map(dir => prepareOne(dir, opts)).filter(Boolean)
+const plans = publishOrder.map(dir => preflightOne(dir, opts)).filter(Boolean)
+if (opts.dryRun) {
+  // 预览已在 preflightOne 打印:不跑测试、不收尾,直接进入 dry-run 上传预览
+} else if (opts.skipTest) {
+  for (const plan of plans) console.log(`SKIP  ${plan.name} 测试(--skip-test)`)
+} else {
+  await runAllPackageTests(plans)
+}
+const prepared = opts.dryRun ? plans : plans.map(plan => finalizeOne(plan)).filter(Boolean)
 if (prepared.length) {
   console.log(`\n整批准备完毕，连续上传 ${prepared.length} 个包: ${prepared.map(p => `${p.name}@${p.version}`).join(', ')}`)
   for (const pkg of prepared) uploadOne(pkg, opts)
