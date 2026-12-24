@@ -99,13 +99,18 @@ function fixture(mode = false, deferredClick = false) {
       return null
     }
     row.flow = { getAttribute: key => key === 'data-chat-turn' ? row.turn : null, querySelector: selector => selector === '[data-variant="think"]' ? variant === 'think' ? row : null : row.querySelector(selector), closest: selector => selector === '[data-step-process]' ? row.group : selector === '[hidden]' && row.hiddenProcess ? row.flow : null }
+    row.groupHead = {
+      open: false, clicks: 0,
+      getAttribute: key => key === 'aria-expanded' ? String(row.groupHead.open) : null,
+      click() { row.groupHead.clicks++; row.groupHead.open = true; row.hiddenProcess = false; row.reveals = (row.reveals ?? 0) + 1; notify() },
+    }
     row.group = { querySelector: () => row.groupHead }
     row.parentElement = row.flow
     row.hasAttribute = () => false
     row.flow.isConnected = true
     row.flow.parentElement = null
-    row.flow.hasAttribute = key => key === 'hidden' && row.hiddenProcess
-    row.flow.dispatchEvent = event => { assert.equal(event.type, 'beforematch'); row.hiddenProcess = false; row.reveals = (row.reveals ?? 0) + 1; notify() }
+    row.flow.hasAttribute = key => (key === 'hidden' || key === 'data-step-process-body') && row.hiddenProcess
+    row.flow.dispatchEvent = event => { row.dispatched = [...(row.dispatched ?? []), event.type]; throw new Error('插件不应派发合成事件: ' + event.type) }
     rows.push(row); notify(); return row
   }
   // 自定义 toolview 行:flow 为 tool-call,调用行带 data-chat-call-id,折叠控件为
@@ -458,8 +463,27 @@ test('Given 最新思考由插件展开 When 宿主完成时隐藏过程并重�
   f.mount(); f.flush()
   think.state = 'ok'; think.hiddenProcess = true; think.open = false
   f.notify(); f.flush()
+  assert.equal(think.groupHead.clicks, 1, '只经宿主步骤组头展开过程')
   assert.equal(think.hiddenProcess, false)
   assert.equal(think.open, true)
+  assert.deepEqual(think.dispatched ?? [], [], '不派发 beforematch 等阅读手势事件')
+})
+
+test('Given 组头点击尚未提交显隐 When 恢复扫描 Then 不点击隐藏行头且不派发合成事件', () => {
+  const f = fixture()
+  const think = f.add('think', '末段思考')
+  f.mount(); f.flush()
+  think.state = 'ok'; think.open = false
+  const clicksBefore = think.clicks
+  think.groupHead.click = () => { think.groupHead.clicks += 1; think.groupHead.open = true; f.notify() }
+  think.hiddenProcess = true
+  f.notify(); f.runTimerBatch()
+  assert.ok(think.groupHead.clicks >= 1, '经宿主步骤组头请求展开')
+  assert.equal(think.clicks, clicksBefore, '祖先仍隐藏时不点行头')
+  assert.deepEqual(think.dispatched ?? [], [], '不派发合成事件')
+  think.hiddenProcess = false
+  f.notify(); f.flush()
+  assert.equal(think.open, true, '祖先显示后下一拍展开行头')
 })
 
 for (const deferredClick of [false, true]) for (const variant of ['think', 'others']) {

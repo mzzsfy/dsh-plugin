@@ -40,12 +40,15 @@ window.__ModuleLoader__.load({
     const SELECTOR_TOOL_BODY = '[class*="bodyWrap"]'
     // 回合过程组按钮:折叠完成回合后过程组内容置 hidden,工具行随内容不可见
     const SELECTOR_PROCESS = '[data-turn-process]'
+    const SELECTOR_STEP_PROCESS = '[data-step-process]'
+    const SELECTOR_STEP_HEAD = ':scope > :not([data-step-process-body]) > button[aria-expanded="false"]'
     const ATTR_STATE = 'data-state'
     const ATTR_EXPANDED = 'aria-expanded'
     const ATTR_VARIANT = 'data-variant'
     const ATTR_TURN = 'data-chat-turn'
     const ATTR_PROCESS = 'data-turn-process'
     const ATTR_FLOW_KIND = 'data-chat-flow-kind'
+    const ATTR_STEP_BODY = 'data-step-process-body'
     const VARIANT_THINK = 'think'
     const FLOW_KIND_TOOL_CALL = 'tool-call'
 
@@ -608,10 +611,38 @@ window.__ModuleLoader__.load({
       return rows
     }
 
-    function revealAncestors(el) {
-      for (let ancestor = el; ancestor !== null; ancestor = ancestor.parentElement) {
-        if (ancestor.hasAttribute('hidden')) ancestor.dispatchEvent(new Event('beforematch'))
+    // 隐藏祖先的官方展开入口:步骤组主体由组头按钮展开,整个回合过程组由该回合
+    // 过程按钮展开。只点击宿主折叠控件,不派发 beforematch——宿主把 beforematch
+    // 当阅读手势,会取消待定跟随并打断原生动画,折叠动画期间留下残余置底空间。
+    function turnProcessToggle(scope) {
+      const turn = scope?.getAttribute(ATTR_TURN)
+      if (turn === null || turn === undefined) return null
+      for (const button of observedContainer?.querySelectorAll(SELECTOR_PROCESS) ?? []) {
+        if (button.getAttribute(ATTR_PROCESS) === turn && button.getAttribute(ATTR_EXPANDED) === 'false') return button
       }
+      return null
+    }
+
+    function revealToggle(ancestor) {
+      if (ancestor.hasAttribute(ATTR_STEP_BODY)) {
+        const group = ancestor.closest(SELECTOR_STEP_PROCESS)
+        return group?.querySelector(SELECTOR_STEP_HEAD) ?? turnProcessToggle(group)
+      }
+      if (ancestor.hasAttribute(ATTR_STEP_PROCESS)) return turnProcessToggle(ancestor)
+      return null
+    }
+
+    // 揭示后等宿主提交显隐再点行头:隐藏子树里的点击可能被宿主忽略
+    function revealAncestors(el) {
+      let clicked = false
+      for (let ancestor = el; ancestor !== null; ancestor = ancestor.parentElement) {
+        if (!ancestor.hasAttribute('hidden')) continue
+        const toggle = revealToggle(ancestor)
+        if (toggle === null) continue
+        clickHead(toggle)
+        clicked = true
+      }
+      return { clicked, visible: !hasHiddenAncestor(el) }
     }
 
     // 最新回合号:DOM 序最后一个过程组按钮的回合;无回合时 null
@@ -685,6 +716,12 @@ window.__ModuleLoader__.load({
       if (!row?.plugged || row.turn !== latestTurn || row.expanded) return
       if (manualTurns.has(String(row.turn))) return
       if (rows.filter(row => row.headable || row.expandable).at(-1) !== row) return
+      // 祖先隐藏时只发起宿主揭示,本拍不再继续点行头,等显隐提交后的下一拍展开
+      if (hasHiddenAncestor(row.el)) {
+        const reveal = revealAncestors(row.el)
+        if (reveal.clicked) scheduleScan()
+        return reveal.clicked
+      }
       const clicked = applyAction([row], { index: 0, kind: 'expand' })
       if (clicked !== null) scheduleScan()
       return clicked !== null
@@ -858,9 +895,10 @@ window.__ModuleLoader__.load({
       if (pending?.head === head && pending.desired === desired) return null
       cancelClick(clicks, row.el)
       if (head.getAttribute(ATTR_EXPANDED) !== desired) {
-        if (action.kind === 'expand') pluginExpandedEls.add(row.el)
-        else pluginExpandedEls.delete(row.el)
-        if (action.kind === 'expand') revealAncestors(row.el)
+        if (action.kind === 'expand') {
+          if (!revealAncestors(row.el).visible) return null
+          pluginExpandedEls.add(row.el)
+        } else pluginExpandedEls.delete(row.el)
         clickHead(head)
         if (head.getAttribute(ATTR_EXPANDED) !== desired) retryClick(clicks, row.el, head, desired)
         return row.el
