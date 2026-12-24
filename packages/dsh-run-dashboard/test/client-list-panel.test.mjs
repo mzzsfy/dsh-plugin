@@ -488,7 +488,7 @@ test('编辑器:在命令中间录入后编辑器保持打开，字段仍是同�
   assert.equal(input.selectionStart, 17, '本夹具把值直接置为新文本，浏览器原生 setter 将光标放到文本末尾')
 })
 
-test('列表区:零配置空态显示「新建配置」入口', async (t) => {
+test('列表区:零配置空态用一行说明合并标题并给出自动识别主入口与手动新建次入口', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -498,8 +498,27 @@ test('列表区:零配置空态显示「新建配置」入口', async (t) => {
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const text = textOf(plugin.document)
-  assert.match(text, /当前工作区没有配置/)
-  assert.ok(plugin.document.querySelector('[data-role="empty-new"]') !== null, '空态有新建入口')
+  assert.match(text, /还没有运行配置/)
+  assert.match(text, /运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。/)
+  const desc = plugin.document.querySelector('.rd-empty__desc')
+  assert.ok(desc !== null, '空态说明存在')
+  assert.equal(
+    desc.textContent,
+    '还没有运行配置。运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。',
+    '标题句与说明合并为同一行文案',
+  )
+  assert.equal(desc.querySelector('strong')?.textContent, '还没有运行配置。')
+  assert.equal(plugin.document.querySelector('.rd-empty__title'), null, '不再保留独立的 15px 标题块')
+  const styleText = plugin.document.getElementById('rd-style')?.textContent ?? ''
+  assert.match(styleText, /\.rd-empty__desc \{[^}]*font-size:\s*14px/, '合并说明使用 14px 字号')
+  const scan = plugin.document.querySelector('[data-role="empty-scan"]')
+  const manual = plugin.document.querySelector('[data-role="empty-new"]')
+  assert.ok(scan !== null, '空态有自动识别主入口')
+  assert.equal(scan.textContent, '自动识别项目')
+  assert.equal(scan.classList.contains('rd-button-primary'), true, '自动识别是主按钮')
+  assert.ok(manual !== null, '空态有手动新建次入口')
+  assert.equal(manual.textContent, '手动新建')
+  assert.equal(manual.classList.contains('rd-button-primary'), false)
 })
 
 test('列表区:未归属任务只保留并提示「tasks.json 中有 N 个不属于任何运行配置的任务」', async (t) => {

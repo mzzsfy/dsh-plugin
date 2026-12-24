@@ -158,7 +158,7 @@ const relWithin = (rootRel, rel) => {
 
 const cwdOf = (rel) => (rel === '' ? null : `${WORKSPACE_FOLDER}/${rel}`)
 
-const makeLabel = (tool, target, rel) => `${tool}: ${target} (${rel === '' ? '.' : rel})`
+const makeLabel = (tool, target, rel) => (rel === '' ? `${tool}: ${target}` : `${tool}: ${target} (${rel})`)
 
 const parseJsonObject = (text) => {
   if (typeof text !== 'string') return null

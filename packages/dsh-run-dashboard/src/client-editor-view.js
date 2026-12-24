@@ -20,7 +20,15 @@ import { formatArguments, parseArguments } from './model/argument-line.js'
 import { createSdkFields } from './client-sdk-fields.js'
 import { resolveSdkCommand } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
-import { scanAllSelected, scanCommandPreview, scanFilterGroups, scanSelectableKeys, scanStatusText } from './model/scan-view.js'
+import {
+  scanAllSelectedKeys,
+  scanCommandPreview,
+  scanFilterGroups,
+  scanLocationLabel,
+  scanSelectableKeys,
+  scanStatusText,
+  scanVisibleSelectableKeys,
+} from './model/scan-view.js'
 
 // 重新加载是丢弃草稿的出口:第一次点击只在横幅上弹确认,确认后才调 onReload(r24 L227)
 const RELOAD_CONFIRM_TEXT = '确认重新加载？将丢弃未保存的修改'
@@ -78,24 +86,42 @@ function reloadConfirmNode(h, { onConfirm, onCancel }) {
 
 function scanDisabledReason({ dirty, readOnly, busy, scanBusy }) {
   if (readOnly === true) return '当前不可写'
-  if (dirty === true) return '先保存或取消当前修改再扫描'
+  if (dirty === true) return '先保存或取消当前修改再自动识别'
   if (busy === true) return '正在保存或处理当前修改，请稍候'
-  if (scanBusy === true) return '正在处理扫描结果，请稍候'
+  if (scanBusy === true) return '正在处理识别结果，请稍候'
   return null
 }
 
-function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
+function importSuccessNode(h, { count, busy, onDone }) {
+  return h('div', {
+    key: 'import-success',
+    className: 'rd-editor__banner rd-editor__banner--success',
+    'data-banner': 'import-success',
+    role: 'status',
+    tabIndex: -1,
+  }, [
+    h('span', { key: 'text', className: 'rd-editor__banner-text' },
+      `已添加 ${count} 个运行配置，并已自动保存。关闭此窗口后，在运行看板中选中配置，点击运行按钮即可启动。`),
+    h('button', {
+      key: 'done', type: 'button', className: 'rd-button rd-editor__banner-action rd-editor-import-done',
+      'data-action': 'import-done', disabled: busy === true, onClick: onDone,
+    }, '完成'),
+  ])
+}
+
+function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
   const result = scan.result ?? null
   const selected = new Set(scan.selected ?? [])
   const rawFilter = typeof scan.filter === 'string' ? scan.filter : ''
   const filterActive = rawFilter.trim() !== ''
   const groups = scanFilterGroups(result, rawFilter)
-  const matchCount = filterActive && result !== null
-    ? groups.reduce((total, group) => total + group.suggestions.length, 0)
-    : null
+  const visibleCount = groups.reduce((total, group) => total + group.suggestions.length, 0)
   const selectable = new Set(scanSelectableKeys(result))
+  const visibleSelectable = new Set(scanVisibleSelectableKeys(result, rawFilter))
   const selectedCount = [...selected].filter(key => selectable.has(key)).length
-  const allSelected = scanAllSelected(result, selected)
+  const visibleSelectedCount = [...selected].filter(key => visibleSelectable.has(key)).length
+  const hiddenSelectedCount = Math.max(0, selectedCount - visibleSelectedCount)
+  const allSelected = scanAllSelectedKeys([...visibleSelectable], selected)
   const busy = scan.busy === true
   const loading = scan.loading === true
   const suggestions = []
@@ -108,6 +134,29 @@ function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onFi
         const label = suggestion.label ?? suggestion.key ?? ''
         const cwd = suggestion.options?.cwd
         const source = suggestion.source
+        const location = scanLocationLabel(result?.workspace, cwd)
+        const main = h('span', { key: 'main', className: 'rd-editor__scan-main' }, [
+          h('span', { key: 'head', className: 'rd-editor__scan-head' }, [
+            h('span', { key: 'label', className: 'rd-editor__scan-label', title: existing ? suggestion.existingLabel ?? undefined : undefined }, label),
+            existing ? h('span', { key: 'badge', className: 'rd-editor__scan-badge' }, '已在看板中') : null,
+          ]),
+          h('span', { key: 'command-row', className: 'rd-editor__scan-command-row' }, [
+            h('span', { key: 'prefix', className: 'rd-editor__scan-command-prefix' }, '运行命令'),
+            h('code', { key: 'command', className: 'rd-editor__scan-command', 'data-role': 'scan-command' }, scanCommandPreview(suggestion)),
+          ]),
+          h('span', { key: 'meta', className: 'rd-editor__scan-meta' }, [
+            h('span', { key: 'location' }, `位置：${location}`),
+            source ? h('span', { key: 'source' }, `来源：${source}`) : null,
+          ]),
+        ])
+        if (existing) {
+          return h('div', {
+            key: `item-${key || index}`,
+            className: 'rd-editor__scan-item rd-editor__scan-item--existing',
+            'data-role': 'scan-item',
+            'data-scan-key': key,
+          }, main)
+        }
         return h('label', {
           key: `item-${key || index}`,
           className: 'rd-editor__scan-item rd-switch',
@@ -118,81 +167,90 @@ function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onFi
             key: 'control',
             type: 'checkbox',
             checked: selected.has(key),
-            disabled: existing || busy || key === '',
+            disabled: busy || key === '',
             'data-scan-checkbox': key,
             onChange: event => {
-              if (busy || existing || key === '') return
+              if (busy || key === '') return
               onToggle?.(key, event.currentTarget.checked)
             },
           }),
           h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
-          h('span', { key: 'main', className: 'rd-editor__scan-main' }, [
-            h('span', { key: 'head', className: 'rd-editor__scan-head' }, [
-              h('span', { key: 'label', className: 'rd-editor__scan-label', title: existing ? suggestion.existingLabel ?? undefined : undefined }, label),
-              existing ? h('span', { key: 'badge', className: 'rd-editor__scan-badge' }, '已存在') : null,
-            ]),
-            h('code', { key: 'command', className: 'rd-editor__scan-command', 'data-role': 'scan-command' }, scanCommandPreview(suggestion)),
-            cwd || source ? h('span', { key: 'meta', className: 'rd-editor__scan-meta' }, [
-              cwd ? h('span', { key: 'cwd' }, `目录：${cwd}`) : null,
-              source ? h('span', { key: 'source' }, `来源：${source}`) : null,
-            ]) : null,
-          ]),
+          main,
         ])
       }),
     ]))
   }
+  const hasResultItems = (result?.suggestions?.length ?? 0) > 0
   const empty = loading !== true && result !== null && groups.length === 0
-  const emptyText = filterActive ? '没有匹配的建议' : '没有发现可自动生成的工程配置'
+  const emptyText = hasResultItems && filterActive
+    ? '没有符合条件的运行方式。清空搜索查看全部。'
+    : '没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。'
   return h('div', {
     key: 'scan',
     tabIndex: -1,
     className: 'rd-editor__scan',
     role: 'dialog',
     'aria-modal': true,
-    'aria-label': '扫描工作区',
+    'aria-label': '自动识别项目',
     'data-role': 'editor-scan',
   }, [
     h('div', { key: 'head', className: 'rd-editor__detail-head' },
-      h('span', { key: 'title', className: 'rd-editor__detail-title' }, '扫描工作区')),
+      h('span', { key: 'title', className: 'rd-editor__detail-title' }, '自动识别项目')),
     h('div', { key: 'body', className: 'rd-editor__scan-body' }, [
+      h('span', { key: 'subtitle', className: 'rd-editor__scan-subtitle', 'data-role': 'scan-subtitle' },
+        '自动识别当前项目里可运行的脚本和启动入口。选中后添加，就能在运行看板里启动；只读取项目文件，不会修改源码。'),
       h('span', { key: 'status', className: 'rd-editor__scan-status', 'data-role': 'scan-status', role: 'status' },
-        loading ? '正在扫描…' : scanStatusText(result, selectedCount, matchCount)),
-      h('input', {
-        key: 'filter', type: 'search', className: 'rd-input rd-editor__scan-filter',
-        value: rawFilter, disabled: loading || busy,
-        placeholder: '筛选名称、命令、来源或类型', 'aria-label': '筛选扫描建议',
-        'data-role': 'scan-filter',
-        onChange: event => onFilter?.(event.currentTarget.value),
-      }),
+        loading
+          ? '正在识别项目里可运行的内容…'
+          : scan.error && result === null ? '识别未完成，请查看下方原因' : scanStatusText(result, selectedCount, { filterActive, visibleCount, hiddenSelectedCount })),
+      h('div', { key: 'search', className: 'rd-editor__scan-search' }, [
+        h('input', {
+          key: 'filter', type: 'search', className: 'rd-input rd-editor__scan-filter',
+          value: rawFilter, disabled: loading || busy,
+          placeholder: '搜索脚本名称、命令或目录', 'aria-label': '搜索脚本名称、命令或目录',
+          'data-role': 'scan-filter',
+          onChange: event => onFilter?.(event.currentTarget.value),
+        }),
+        h('button', {
+          key: 'rescan', type: 'button', className: 'rd-button', 'data-role': 'scan-rescan',
+          disabled: busy || loading, onClick: () => onRescan?.(),
+        }, '重新识别'),
+      ]),
       h('div', { key: 'toolbar', className: 'rd-editor__scan-toolbar' }, [
         h('button', {
           key: 'toggle-all', type: 'button', className: 'rd-button', 'data-role': 'scan-toggle-all',
-          title: '全选作用于全部可新增项，不受筛选影响',
-          disabled: loading || busy || selectable.size === 0,
+          title: filterActive ? '全选仅作用于当前显示项' : '全选作用于全部可新增项',
+          disabled: loading || busy || visibleSelectable.size === 0,
           onClick: () => onToggleAll?.(!allSelected),
         }, allSelected ? '取消全选' : '全选'),
         filterActive ? h('span', {
           key: 'scope', className: 'rd-editor__scan-filter-scope', 'data-role': 'scan-filter-scope',
-        }, '全选作用于全部可新增项') : null,
+        }, '全选只作用于当前显示项') : null,
       ]),
       scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null,
       scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null,
       ...suggestions,
-      empty ? h('div', { key: 'empty', className: 'rd-editor__scan-empty', 'data-role': 'scan-empty' }, emptyText) : null,
+      empty ? h('div', { key: 'empty', className: 'rd-editor__scan-empty', 'data-role': 'scan-empty' }, [
+        h('span', { key: 'text' }, emptyText),
+        hasResultItems && filterActive ? null : h('button', {
+          key: 'manual', type: 'button', className: 'rd-button', 'data-role': 'scan-manual',
+          onClick: () => onManual?.(),
+        }, '手动新建配置'),
+      ]) : null,
     ]),
     h('div', { key: 'foot', className: 'rd-editor__scan-foot' }, [
-      h('button', {
-        key: 'rescan', type: 'button', className: 'rd-button', 'data-role': 'scan-rescan',
-        disabled: busy || loading, onClick: () => onRescan?.(),
-      }, '重新扫描'),
-      h('button', {
-        key: 'close', type: 'button', className: 'rd-button', 'data-role': 'scan-close',
-        disabled: busy, onClick: () => onClose?.(),
-      }, '取消'),
-      h('button', {
-        key: 'import', type: 'button', className: 'rd-button rd-button-primary', 'data-role': 'scan-import',
-        disabled: busy || loading || selectedCount === 0, onClick: () => onImport?.(),
-      }, `添加所选（${selectedCount}）`),
+      h('span', { key: 'hint', className: 'rd-editor__scan-foot-hint', 'data-role': 'scan-foot-hint' },
+        '添加后可在运行看板中直接启动；缺少运行环境时可在配置里调整'),
+      h('div', { key: 'actions', className: 'rd-editor__scan-foot-actions' }, [
+        h('button', {
+          key: 'close', type: 'button', className: 'rd-button', 'data-role': 'scan-close',
+          disabled: busy, onClick: () => onClose?.(),
+        }, '暂不添加'),
+        h('button', {
+          key: 'import', type: 'button', className: 'rd-button rd-button-primary', 'data-role': 'scan-import',
+          disabled: busy || loading || selectedCount === 0, onClick: () => onImport?.(),
+        }, selectedCount > 0 ? `添加 ${selectedCount} 个运行配置` : '添加运行配置'),
+      ]),
     ]),
   ])
 }
@@ -638,6 +696,8 @@ export function createEditorView(h, hooks = {}) {
     const activeScan = scan ?? null
     const scanOpen = activeScan !== null
     const scanBusy = activeScan?.busy === true
+    const importSuccessCount = Number.isInteger(state.importSuccess) && state.importSuccess > 0 ? state.importSuccess : 0
+    const banner = bannerOf(state)
     const selectedId = state.selectedId
     const [reloadConfirm, setReloadConfirm] = useState(false)
     const [closeConfirm, setCloseConfirm] = useState(false)
@@ -709,6 +769,12 @@ export function createEditorView(h, hooks = {}) {
       if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.focus({ preventScroll: true })
       return () => { dialog?.current?.querySelector('[data-editor-action="scan"]')?.focus({ preventScroll: true }) }
     }, [scanOpen])
+    useEffect?.(() => {
+      if (importSuccessCount <= 0 || banner !== null || state.dirty === true) return undefined
+      const node = dialog?.current?.querySelector('[data-banner="import-success"]')
+      if (node && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true })
+      return undefined
+    }, [importSuccessCount, banner])
     // Esc 归编辑器:有未保存改动先弹确认,没有就直接关(r24 L14)
     useEffect?.(() => {
       const doc = globalThis.document
@@ -731,6 +797,11 @@ export function createEditorView(h, hooks = {}) {
         if (scanOpen) {
           event.preventDefault()
           event.stopPropagation()
+          const active = doc.activeElement
+          if (active?.matches?.('[data-role="scan-filter"]') && typeof active.value === 'string' && active.value !== '') {
+            onScanFilter?.('')
+            return
+          }
           if (!scanBusy) onScanClose?.()
           return
         }
@@ -753,7 +824,7 @@ export function createEditorView(h, hooks = {}) {
       }
       doc.addEventListener('keydown', onKey, true)
       return () => doc.removeEventListener('keydown', onKey, true)
-    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose])
+    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose, onScanFilter])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
     const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -932,7 +1003,7 @@ export function createEditorView(h, hooks = {}) {
       { id: 'new', label: '新建配置', glyph: 'add', run: create },
       { id: 'delete', label: persisted ? '删除配置' : '丢弃草稿', glyph: 'remove', blocked: !draft, run: remove },
       { id: 'copy', label: '复制配置', glyph: 'copy', blocked: !persisted, run: copy },
-      { id: 'scan', label: '扫描工作区…', glyph: 'search', blocked: scanReason !== null, hint: scanReason ?? '扫描工作区', run: () => onScanOpen?.() },
+      { id: 'scan', label: '自动识别项目', glyph: 'search', blocked: scanReason !== null, hint: scanReason ?? '自动识别项目', run: () => onScanOpen?.() },
     ]
     const menu = (side, actions) => menuOpen !== side ? null : h('div', {
       key: 'menu', className: 'rd-editor__more-menu', role: 'menu', 'aria-label': side === 'list' ? '运行配置选项' : '配置操作',
@@ -978,6 +1049,20 @@ export function createEditorView(h, hooks = {}) {
         }, { ...listActions[1], glyph: 'trash' }, listActions[3]]),
       ]),
     ]
+    if (rows.length > 0) {
+      leftChildren.push(h('div', { key: 'scan-entry', className: 'rd-editor__scan-entry' }, [
+        h('button', {
+          key: 'button', type: 'button', className: 'rd-button rd-editor__scan-entry-button',
+          'data-role': 'editor-scan-entry',
+          disabled: disabled || scanReason !== null,
+          title: scanReason ?? '自动识别项目',
+          onClick: () => onScanOpen?.(),
+        }, icon('search'), '自动识别项目'),
+        scanReason !== null ? h('span', {
+          key: 'reason', className: 'rd-editor__scan-entry-reason', 'data-role': 'editor-scan-entry-reason',
+        }, scanReason) : null,
+      ]))
+    }
     for (const { id, row } of rows) {
       leftChildren.push(h(
         'div',
@@ -1016,7 +1101,6 @@ export function createEditorView(h, hooks = {}) {
 
     const rightChildren = []
     // 保存结果与外部修改都落在这一条横幅上:一次只有一条,文案与出口由 bannerOf 给
-    const banner = bannerOf(state)
     if (banner !== null) {
       // 重新加载要二次确认:第一次点击只弹确认,确认之后才调 onReload
       rightChildren.push(bannerNodeOf(h, {
@@ -1029,6 +1113,13 @@ export function createEditorView(h, hooks = {}) {
         onOverwrite,
         onReselect,
         onSwapReload: () => setReloadConfirm(true),
+      }))
+    }
+    if (importSuccessCount > 0 && banner === null && state.dirty !== true) {
+      rightChildren.push(importSuccessNode(h, {
+        count: importSuccessCount,
+        busy,
+        onDone: () => (state.dirty === true ? setCloseConfirm(true) : onClose?.()),
       }))
     }
     if (reloadConfirm === true) {
@@ -1095,7 +1186,19 @@ export function createEditorView(h, hooks = {}) {
     ]))
 
     const scanNode = activeScan
-      ? scanPanelNode(h, { scan: activeScan, onRescan: onScanRescan, onClose: onScanClose, onToggle: onScanToggle, onToggleAll: onScanToggleAll, onFilter: onScanFilter, onImport: onScanImport })
+      ? scanPanelNode(h, {
+        scan: activeScan,
+        onManual: () => {
+          onScanClose?.()
+          create()
+        },
+        onRescan: onScanRescan,
+        onClose: onScanClose,
+        onToggle: onScanToggle,
+        onToggleAll: onScanToggleAll,
+        onFilter: onScanFilter,
+        onImport: onScanImport,
+      })
       : null
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
       h('div', { key: 'left', inert: deletion || managing || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),

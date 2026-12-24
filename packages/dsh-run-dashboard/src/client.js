@@ -23,7 +23,14 @@ import {
   targetPayloadOf,
 } from './client-settings-view.js'
 import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
-import { defaultSelectedKeys, scanFailureText, scanImportFailureText, scanSelectableKeys, selectedKeysAfterRescan } from './model/scan-view.js'
+import {
+  defaultSelectedKeys,
+  scanFailureText,
+  scanImportFailureText,
+  scanRetryFailureText,
+  scanVisibleSelectableKeys,
+  selectedKeysAfterRescan,
+} from './model/scan-view.js'
 import {
   badgeClassOfRun,
   badgeTextOfRun,
@@ -724,37 +731,69 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
   font-size: 12px;
 }
 .rd-empty--error { color: var(--rd-err); }
-.rd-empty-new { margin-top: 8px; }
-.rd-empty-scan { margin-top: 8px; margin-left: 6px; }
-/* 扫描工作区:盖住整个编辑器,结果区自己滚动 */
+.rd-empty--guide { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; }
+.rd-empty__desc { max-width: 520px; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
+.rd-empty__desc-title { color: var(--rd-text); font-weight: 600; }
+.rd-empty__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
+.rd-empty__actions .rd-button-primary { align-self: auto; }
+.rd-empty-new, .rd-empty-scan { margin: 0; }
+/* 从项目添加运行配置:盖住整个编辑器,结果区自己滚动 */
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
-.rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
-.rd-editor__scan-filter { width: 100%; height: 30px; }
+.rd-editor__scan-subtitle, .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-search { display: flex; align-items: center; gap: 8px; }
+.rd-editor__scan-filter { flex: 1 1 auto; width: auto; height: 32px; }
+.rd-editor__scan-filter:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+  border-color: var(--dsw-alias-state-business-primary);
+}
+.rd-editor__scan .rd-button { min-height: 32px; flex: 0 0 auto; white-space: nowrap; }
+.rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
 .rd-editor__scan-toolbar { display: flex; align-items: center; gap: 8px; }
-.rd-editor__scan-toolbar .rd-button { min-height: 28px; padding-inline: 10px; }
 .rd-editor__scan-filter-scope { color: var(--rd-text-2); font-size: 12px; }
-.rd-editor__scan-error { color: var(--rd-err); font-size: 12px; white-space: pre-line; }
-.rd-editor__scan-empty { padding: 16px 0; text-align: center; color: var(--rd-text-3); font-size: 12px; }
+.rd-editor__scan-error {
+  color: var(--rd-text);
+  font-size: 12px;
+  white-space: pre-line;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--rd-err) 45%, transparent);
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-err) 8%, transparent);
+}
+.rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
 .rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
 .rd-editor__scan-group-title { font-weight: 600; font-size: 13px; }
-.rd-editor__scan-item.rd-switch { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
+.rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
 .rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
-.rd-editor__scan-item .rd-switch__track { margin-top: 3px; }
+.rd-editor__scan-item .rd-switch__track { margin-top: 3px; width: 34px; height: 19px; }
+.rd-editor__scan-item .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
+.rd-editor__scan-item input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
 .rd-editor__scan-item input:disabled + .rd-switch__track { opacity: 0.4; }
-.rd-editor__scan-item input:disabled ~ .rd-editor__scan-main { opacity: 0.65; }
 .rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .rd-editor__scan-label { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-editor__scan-badge { flex: none; padding: 0 6px; border: 1px solid var(--rd-line); border-radius: 999px; color: var(--rd-text-2); font-size: 11px; line-height: 16px; }
+.rd-editor__scan-command-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rd-editor__scan-command-prefix { flex: none; color: var(--rd-text-3); font-size: 11px; }
 .rd-editor__scan-command { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--rd-text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
-.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-3); font-size: 11px; overflow-wrap: anywhere; }
-.rd-editor__scan-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
+.rd-editor__scan-foot { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-foot-hint { flex: 1 1 240px; min-width: 0; color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-foot-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .rd-editor__scan-foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
-.rd-editor__scan-foot [data-role=scan-rescan] { margin-inline-end: auto; }
+.rd-editor .rd-editor__banner--success {
+  background: color-mix(in srgb, var(--rd-ok) 12%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--rd-ok) 45%, transparent);
+}
+.rd-editor .rd-editor__banner--success:focus-visible { outline: 2px solid var(--rd-ok); outline-offset: -2px; }
+.rd-editor__scan-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 12px 4px; }
+.rd-editor__scan-entry-button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.rd-editor__scan-entry-reason { color: var(--rd-text-3); font-size: 12px; line-height: 18px; }
 @media (max-width: 700px) {
   .rd-editor__scan-body { padding: 12px 16px; }
   .rd-editor__scan-foot { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .rd-editor__scan-foot-actions { width: 100%; margin-left: 0; }
 }
 /* 右键菜单:radius 6px、4px 内边距、项 24px */
 .rd-menu {
@@ -3619,9 +3658,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const selectedKeys = keepPrevious === true
           ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result)
           : defaultSelectedKeys(result)
+        const retryFailed = keepPrevious === true && previous?.result !== null && previous?.result !== undefined
         pageSession.editorScan = result?.ok === true
           ? { ...scan, loading: false, result, selected: new Set(selectedKeys), error: null, notice: null }
-          : { ...scan, loading: false, error: scanFailureText(result), notice: null }
+          : {
+            ...scan,
+            loading: false,
+            result: retryFailed ? previous.result : null,
+            selected: new Set(retryFailed ? previous.selected ?? [] : []),
+            error: retryFailed ? scanRetryFailureText(result) : scanFailureText(result),
+            notice: null,
+          }
         renderEditorOverlayRef.current()
       }
       const openEditorScan = () => runEditorScan()
@@ -3647,9 +3694,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const toggleAllEditorScan = (checked) => {
         const scan = pageSession.editorScan
         if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
-        const keys = scanSelectableKeys(scan.result)
+        const keys = scanVisibleSelectableKeys(scan.result, scan.filter)
         if (keys.length === 0) return
-        pageSession.editorScan = { ...scan, selected: new Set(checked === true ? keys : []), notice: null }
+        const selected = new Set(scan.selected ?? [])
+        for (const key of keys) {
+          if (checked === true) selected.add(key)
+          else selected.delete(key)
+        }
+        pageSession.editorScan = { ...scan, selected, notice: null }
         renderEditorOverlayRef.current()
       }
       const filterEditorScan = (value) => {
@@ -3716,10 +3768,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (result?.ok === true) {
           if (added > 0) {
             if (replaced !== null) {
-              pageSession.editorState = replaced
+              pageSession.editorState = { ...replaced, importSuccess: added }
               pageSession.editorScan = null
             } else {
-              pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 条配置，但重新打开编辑器失败，请重新打开编辑器` }
+              pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 个运行配置，但重新打开编辑器失败，请重新打开编辑器` }
             }
             renderEditorOverlayRef.current()
             return
@@ -3784,7 +3836,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (!now || now.readOnly || pageSession.editorBusy) return
             const drafts = new Map(now.drafts)
             if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft())
-            pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: 'create', saveError: null }
+            pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: 'create', saveError: null, importSuccess: 0 }
             renderEditorOverlayRef.current()
           },
           onDelete: deleteEditorConfig,
@@ -3794,7 +3846,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (draft === undefined || now.selectedId !== configId) return
             const drafts = new Map(now.drafts)
             drafts.set(configId, applyEdit(draft, patch))
-            pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId) }
+            pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 }
             pageSession.editorRenderQueued = false
             renderEditorOverlayRef.current()
           },
@@ -5208,7 +5260,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         : []
       const storeCorrupted = state.storeCorrupted === true
       // 损坏时「新建配置」入口如果本来该出现(零配置)就留着但置灰,悬停新文案(L82);
-      // 「当前工作区没有配置」那句不显示
+      // 零配置空态标题不显示
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
       const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
@@ -5398,31 +5450,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               : null,
             storeCorrupted ? null : sequenceNodes,
             emptyState
-              ? h('div', { className: 'rd-empty' }, [
-                storeCorrupted ? null : '当前工作区没有配置',
-                h('button', {
-                  key: 'empty-new',
-                  type: 'button',
-                  className: 'rd-button rd-empty-new',
-                  'data-role': 'empty-new',
-                  disabled: newBlocked !== null,
-                  title: newBlocked ?? undefined,
-                  onClick: () => void openEditor('empty-state')
-                }, toolIcon('add'), '新建配置'),
-                h('button', {
-                  key: 'empty-scan',
-                  type: 'button',
-                  className: 'rd-button rd-empty-scan',
-                  'data-role': 'empty-scan',
-                  disabled: newBlocked !== null,
-                  title: newBlocked ?? '扫描工作区并批量添加运行配置',
-                  onClick: () => {
-                    void (async () => {
-                      await openEditor('empty-state')
-                      if (pageSession.editorState !== null) await openEditorScanRef.current?.()
-                    })()
-                  }
-                }, toolIcon('search'), '扫描工作区')
+              ? h('div', { className: 'rd-empty rd-empty--guide', 'data-role': 'empty-guide' }, [
+                storeCorrupted ? null : h('div', { key: 'desc', className: 'rd-empty__desc' }, [
+                  h('strong', { key: 'title', className: 'rd-empty__desc-title' }, '还没有运行配置。'),
+                  '运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。',
+                ]),
+                h('div', { key: 'actions', className: 'rd-empty__actions' }, [
+                  h('button', {
+                    key: 'empty-scan',
+                    type: 'button',
+                    className: 'rd-button rd-button-primary rd-empty-scan',
+                    'data-role': 'empty-scan',
+                    disabled: newBlocked !== null,
+                    title: newBlocked ?? '自动识别当前项目并批量添加运行配置',
+                    onClick: () => {
+                      void (async () => {
+                        await openEditor('empty-state')
+                        if (pageSession.editorState !== null) await openEditorScanRef.current?.()
+                      })()
+                    }
+                  }, toolIcon('search'), '自动识别项目'),
+                  h('button', {
+                    key: 'empty-new',
+                    type: 'button',
+                    className: 'rd-button rd-empty-new',
+                    'data-role': 'empty-new',
+                    disabled: newBlocked !== null,
+                    title: newBlocked ?? undefined,
+                    onClick: () => void openEditor('empty-state')
+                  }, toolIcon('add'), '手动新建'),
+                ]),
               ])
               : null,
           ),

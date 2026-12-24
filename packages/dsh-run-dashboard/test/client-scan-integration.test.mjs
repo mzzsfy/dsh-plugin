@@ -135,14 +135,13 @@ test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后
   assert.equal(scanCall.body, undefined, '扫描请求不带请求体')
   assert.equal(scanCall.headers['x-dsh-workspace-id'], WS_A.workspaceId)
   assert.equal(doc.querySelector('[data-role="scan-status"]').textContent,
-    '扫描到 4 条建议 · 已存在 1 条 · 已选 2 条 · 部分目录或清单无法读取 · 部分清单超出大小上限')
+    '找到 3 个可添加的运行方式 · 已选 2 个 · 1 个已在看板中 · 部分目录或清单无法读取 · 部分清单超出大小上限')
 
   assert.equal(controlOf(plugin, 'node:app').checked, true, '缺 selected 字段默认勾选')
   assert.equal(controlOf(plugin, 'py:svc').checked, true, 'selected=true 默认勾选')
   assert.equal(controlOf(plugin, 'go:tool').checked, false, 'selected=false 不勾选')
-  assert.equal(controlOf(plugin, 'node:old').checked, false)
-  assert.equal(controlOf(plugin, 'node:old').disabled, true, '已存在项不可选')
-  assert.match(doc.querySelector('[data-scan-key="node:old"]').textContent, /已存在/)
+  assert.equal(controlOf(plugin, 'node:old'), null, '已在看板中的项不渲染开关')
+  assert.match(doc.querySelector('[data-scan-key="node:old"]').textContent, /已在看板中/)
   assert.equal(doc.querySelector('[data-scan-key="node:app"] [data-role="scan-command"]').textContent,
     'npm run dev --name "a b"', '命令预览保留带空格参数的引号')
 
@@ -160,7 +159,7 @@ test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后
   assert.deepEqual([...plugin.pageSession.editorScan.selected], ['node:app'], '取消勾选只影响选中的那一条')
   assert.equal(controlOf(plugin, 'py:svc').checked, false)
   const selectedBeforeExisting = [...plugin.pageSession.editorScan.selected]
-  await plugin.click(controlOf(plugin, 'node:old'))
+  await plugin.click(doc.querySelector('[data-scan-key="node:old"]'))
   assert.deepEqual([...plugin.pageSession.editorScan.selected], selectedBeforeExisting, '已存在项点击不改变选择')
 
   const editorLoadsBefore = editorLoads(plugin).length
@@ -178,25 +177,36 @@ test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后
   assert.equal(doc.querySelector('[data-role="editor-scan"]'), null, '导入成功后关闭扫描面板')
   assert.ok(doc.querySelector('.rd-editor') !== null, '导入后编辑器仍打开')
   assert.equal(plugin.pageSession.editorState.drafts.get('cfg-new-1').label, 'app')
+  const success = doc.querySelector('[data-banner="import-success"]')
+  assert.ok(success !== null, '导入成功横幅出现')
+  assert.equal(success.getAttribute('role'), 'status')
+  assert.match(success.textContent,
+    /已添加 1 个运行配置，并已自动保存。关闭此窗口后，在运行看板中选中配置，点击运行按钮即可启动。/)
+  assert.equal(doc.activeElement, success, '焦点从关闭的扫描面板移到成功横幅')
+  assert.equal(doc.querySelector('[data-role="editor-scan-entry"]').textContent, '自动识别项目')
 
   const label = doc.querySelector('.rd-editor [data-field="label"]')
   assert.ok(label !== null)
+  label.focus()
   await plugin.typeInto(label, 'changed')
   assert.equal(plugin.pageSession.editorState.dirty, true)
+  assert.equal(plugin.pageSession.editorState.importSuccess, 0, '开始编辑后清掉旧导入成功计数')
+  assert.equal(doc.querySelector('[data-banner="import-success"]'), null, '开始编辑后移除旧成功横幅')
+  assert.equal(doc.activeElement, label, '编辑输入不被旧成功横幅抢焦点')
   const scanButton = doc.querySelector('[data-editor-action="scan"]')
   assert.equal(scanButton.disabled, true, '脏草稿禁用扫描')
-  assert.equal(scanButton.getAttribute('title'), '先保存或取消当前修改再扫描')
+  assert.equal(scanButton.getAttribute('title'), '先保存或取消当前修改再自动识别')
   await plugin.click(doc.querySelector('[data-role="editor-list-more"]'))
   const menuItem = doc.querySelector('.rd-editor__more-menu [data-action="scan"]')
   assert.ok(menuItem !== null)
   assert.equal(menuItem.disabled, true)
-  assert.equal(menuItem.getAttribute('title'), '先保存或取消当前修改再扫描')
+  assert.equal(menuItem.getAttribute('title'), '先保存或取消当前修改再自动识别')
   const scanCountBeforeClick = scanCalls(plugin).length
   await plugin.click(menuItem)
   assert.equal(scanCalls(plugin).length, scanCountBeforeClick, '禁用的菜单项不发起扫描')
 })
 
-test('真实接线:筛选只影响显示、空匹配与清除恢复，全选和导入仍覆盖全部可新增项', async (t) => {
+test('真实接线:全选只作用于当前显示、隐藏已选仍保留并导入', async (t) => {
   const fake = board()
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -211,43 +221,51 @@ test('真实接线:筛选只影响显示、空匹配与清除恢复，全选和�
   const filter = () => doc.querySelector('[data-role="scan-filter"]')
   assert.equal(filter().value, '')
   assert.equal(doc.querySelector('[data-role="scan-filter-scope"]'), null)
-  assert.doesNotMatch(doc.querySelector('[data-role="scan-status"]').textContent, /匹配/)
+  assert.doesNotMatch(doc.querySelector('[data-role="scan-status"]').textContent, /当前显示|另有/)
   assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, 4, '无筛选时原有列表完整')
 
   await plugin.typeInto(filter(), 'PYTHON')
   assert.equal(plugin.pageSession.editorScan.filter, 'PYTHON')
   assert.deepEqual([...doc.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['python'])
   assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, 1)
-  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /匹配 1 条/)
-  assert.equal(doc.querySelector('[data-role="scan-import"]').textContent, '添加所选（2）', '隐藏的已选项仍计入')
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /找到 3 个可添加的运行方式 · 已选 2 个/)
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /另有 1 个已选项未显示/)
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /当前显示 1 个/)
+  assert.equal(doc.querySelector('[data-role="scan-import"]').textContent, '添加 2 个运行配置', '隐藏的已选项仍计入')
   assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['node:app', 'py:svc'])
-  assert.ok(doc.querySelector('[data-role="scan-filter-scope"]') !== null, '筛选时明确全选范围')
+  assert.equal(doc.querySelector('[data-role="scan-filter-scope"]').textContent, '全选只作用于当前显示项')
+  assert.equal(doc.querySelector('[data-role="scan-toggle-all"]').textContent, '取消全选')
+
+  await plugin.click(doc.querySelector('[data-role="scan-toggle-all"]'))
+  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['node:app'],
+    '取消全选只移除当前显示项，隐藏的已选项保留')
+  assert.equal(controlOf(plugin, 'py:svc').checked, false)
+  assert.equal(doc.querySelector('[data-role="scan-import"]').textContent, '添加 1 个运行配置')
+
+  await plugin.click(doc.querySelector('[data-role="scan-toggle-all"]'))
+  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['node:app', 'py:svc'],
+    '全选只新增当前显示项，不清掉隐藏的已选项')
+  assert.equal(doc.querySelector('[data-role="scan-toggle-all"]').textContent, '取消全选')
 
   await plugin.typeInto(filter(), 'does-not-exist')
   assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, 0)
-  assert.equal(doc.querySelector('[data-role="scan-empty"]').textContent, '没有匹配的建议')
-  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /匹配 0 条/)
-  assert.equal(doc.querySelector('[data-role="scan-import"]').textContent, '添加所选（2）')
+  assert.equal(doc.querySelector('[data-role="scan-empty"]').textContent, '没有符合条件的运行方式。清空搜索查看全部。')
+  assert.equal(doc.querySelector('[data-role="scan-manual"]'), null, '筛选无匹配时不显示手动新建按钮')
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /另有 2 个已选项未显示/)
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /当前显示 0 个/)
+  assert.equal(doc.querySelector('[data-role="scan-import"]').textContent, '添加 2 个运行配置')
 
   await plugin.typeInto(filter(), '')
   assert.equal(doc.querySelector('[data-role="scan-empty"]'), null)
-  assert.doesNotMatch(doc.querySelector('[data-role="scan-status"]').textContent, /匹配/)
+  assert.doesNotMatch(doc.querySelector('[data-role="scan-status"]').textContent, /当前显示|另有/)
   assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, 4)
   assert.equal(doc.querySelector('[data-role="scan-filter-scope"]'), null)
 
   await plugin.typeInto(filter(), 'python')
-  await plugin.click(doc.querySelector('[data-role="scan-toggle-all"]'))
-  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['go:tool', 'node:app', 'py:svc'],
-    '筛选时全选仍作用于全部可新增项')
-  assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, 1)
-  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /已选 3 条/)
-  assert.equal(doc.querySelector('[data-role="scan-import"]').textContent, '添加所选（3）')
-  assert.ok(doc.querySelector('[data-role="scan-filter-scope"]') !== null)
-
   const importBefore = importCalls(plugin).length
   await plugin.click(doc.querySelector('[data-role="scan-import"]'))
   await waitFor(plugin, () => importCalls(plugin).length === importBefore + 1, '筛选状态下导入未发出')
-  assert.deepEqual(JSON.parse(importCalls(plugin).at(-1).body), { keys: ['node:app', 'py:svc', 'go:tool'] },
+  assert.deepEqual(JSON.parse(importCalls(plugin).at(-1).body), { keys: ['node:app', 'py:svc'] },
     '隐藏的已选项随导入提交')
 })
 
@@ -289,10 +307,10 @@ test('真实接线:重新扫描保留仍可新增项的选择，新 key 才用�
   assert.equal(controlOf(plugin, 'go:tool').checked, true)
   assert.equal(controlOf(plugin, 'new:on').checked, true)
   assert.equal(controlOf(plugin, 'new:off').checked, false)
-  assert.equal(controlOf(plugin, 'node:old').disabled, true)
+  assert.equal(controlOf(plugin, 'node:old'), null, '已在看板中的项不渲染开关')
 })
 
-test('真实接线:筛选输入框保持焦点，Esc 关闭扫描并回到扫描按钮', async (t) => {
+test('真实接线:筛选输入框保持焦点，Esc 先清空搜索，空值再关闭并回到扫描按钮', async (t) => {
   const fake = board()
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -311,9 +329,49 @@ test('真实接线:筛选输入框保持焦点，Esc 关闭扫描并回到扫描
   assert.equal(doc.activeElement, input, '筛选重绘后输入框保持焦点')
   assert.equal(input.value, 'python')
   await plugin.keyDown(input, 'Escape')
+  assert.ok(doc.querySelector('[data-role="editor-scan"]') !== null, '有搜索内容时 Esc 不关面板')
+  assert.equal(plugin.pageSession.editorScan.filter, '', 'Esc 清空搜索')
+  assert.equal(input.value, '')
+  assert.equal(doc.activeElement, input, '清空后焦点仍留在搜索框')
+  await plugin.keyDown(input, 'Escape')
   assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
   assert.ok(doc.querySelector('.rd-editor') !== null, '关闭扫描后编辑器保留')
   assert.equal(doc.activeElement, doc.querySelector('[data-editor-action="scan"]'), '关闭后焦点回到扫描按钮')
+})
+
+test('真实接线:原本零结果再输入搜索词仍显示无结果文案并保留手动新建', async (t) => {
+  const fake = board({ scanSuggestions: [] })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  assert.match(doc.querySelector('[data-role="scan-empty"]').textContent,
+    /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/)
+
+  const input = doc.querySelector('[data-role="scan-filter"]')
+  await plugin.typeInto(input, 'python')
+  assert.equal(plugin.pageSession.editorScan.filter, 'python')
+  assert.equal(plugin.pageSession.editorScan.result.suggestions.length, 0)
+  const empty = doc.querySelector('[data-role="scan-empty"]')
+  assert.match(empty.textContent,
+    /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/,
+    '零结果在筛选后仍保持无结果文案')
+  assert.equal(empty.textContent.includes('没有符合条件的运行方式'), false, '不误报为筛选无匹配')
+  const manual = empty.querySelector('[data-role="scan-manual"]')
+  assert.ok(manual !== null, '零结果筛选后仍保留手动新建入口')
+
+  await plugin.click(manual)
+  await waitFor(plugin, () => plugin.pageSession.editorScan === null
+    && plugin.pageSession.editorState?.mode === 'create'
+    && doc.querySelector('.rd-editor [data-field="command"]') !== null, '手动新建未进入新草稿')
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+  assert.ok(doc.querySelector('.rd-editor') !== null)
 })
 
 test('真实接线:扫描失败显示中文错误且保留当前编辑器', async (t) => {
@@ -331,11 +389,15 @@ test('真实接线:扫描失败显示中文错误且保留当前编辑器', asyn
   const alert = doc.querySelector('[data-role="scan-error"]')
   assert.ok(alert !== null)
   assert.equal(alert.getAttribute('role'), 'alert')
-  assert.match(alert.textContent, /扫描失败：工作区不可用/)
+  assert.match(alert.textContent, /识别失败：工作区不可用/)
   assert.equal(alert.textContent.includes('workspace/unavailable'), false, '不展示内部代号')
   assert.equal(alert.textContent.includes('no-workspace'), false, '不展示内部原因代号')
+  assert.equal(doc.querySelector('[data-role="scan-status"]').textContent, '识别未完成，请查看下方原因')
   assert.ok(doc.querySelector('.rd-editor') !== null, '扫描失败不清空编辑器')
   assert.notEqual(plugin.pageSession.editorState, null)
+  assert.equal(plugin.pageSession.editorScan.result, null, '首次识别失败保留空结果')
+  assert.equal(plugin.pageSession.editorScan.selected.size, 0)
+  assert.equal(doc.querySelectorAll('[data-role="scan-group"]').length, 0)
   assert.equal(doc.querySelector('.rd-editor [data-field="command"]')?.value, '', '原先的空白草稿仍在')
   assert.equal(importCalls(plugin).length, 0)
 
@@ -366,9 +428,10 @@ test('真实接线:导入部分失败提示已添加数量并重读编辑器保�
   const alert = doc.querySelector('[data-role="scan-error"]')
   assert.ok(alert !== null)
   assert.equal(alert.getAttribute('role'), 'alert')
-  assert.match(alert.textContent, /已添加 1 条，剩余配置未写入/)
-  assert.match(alert.textContent, /配置名冲突，请重新扫描/)
+  assert.match(alert.textContent, /添加失败：已添加 1 条，剩余配置未写入/)
+  assert.match(alert.textContent, /配置名冲突，请重新识别/)
   assert.ok(doc.querySelector('[data-role="editor-scan"]') !== null, '失败后扫描面板保留')
+  assert.equal(doc.querySelector('[data-banner="import-success"]'), null, '部分失败不显示成功横幅')
   assert.ok(doc.querySelector('.rd-editor') !== null)
   assert.equal(plugin.pageSession.editorState.selectedId, 'cfg-new-1')
   assert.equal(plugin.pageSession.editorState.drafts.get('cfg-new-1')?.label, 'app')
@@ -397,7 +460,7 @@ test('真实接线:导入失败携带回滚失败/保留外部标志时追加明
   assert.equal(editorLoads(plugin).length, editorLoadsBefore + 1, '已写入部分配置后仍重读编辑器')
   const alert = doc.querySelector('[data-role="scan-error"]')
   assert.ok(alert !== null)
-  assert.match(alert.textContent, /已添加 1 条，剩余配置未写入：配置名冲突，请重新扫描/)
+  assert.match(alert.textContent, /添加失败：已添加 1 条，剩余配置未写入：配置名冲突，请重新识别/)
   assert.match(alert.textContent, /文件可能未完全恢复，请重新打开编辑器核对\/重新加载/)
   assert.match(alert.textContent, /检测到外部修改，已保留外部内容/)
   assert.ok(doc.querySelector('[data-role="editor-scan"]') !== null, '失败后扫描面板保留')
@@ -452,10 +515,10 @@ test('真实接线:全选/取消全选、面板可访问性与焦点回归、loa
   await plugin.click(toggleAll())
   assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['go:tool', 'node:app', 'py:svc'])
   assert.equal(controlOf(plugin, 'go:tool').checked, true)
-  assert.equal(controlOf(plugin, 'node:old').checked, false, '已存在项不参与全选')
-  assert.equal(controlOf(plugin, 'node:old').disabled, true)
+  assert.equal(controlOf(plugin, 'node:old'), null, '已在看板中的项不参与全选')
   assert.equal(toggleAll().textContent, '取消全选')
-  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /已存在 1 条 · 已选 3 条/)
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent,
+    /找到 3 个可添加的运行方式 · 已选 3 个 · 1 个已在看板中/)
   await plugin.click(toggleAll())
   assert.equal(plugin.pageSession.editorScan.selected.size, 0)
   assert.equal(controlOf(plugin, 'node:app').checked, false)
@@ -466,7 +529,7 @@ test('真实接线:全选/取消全选、面板可访问性与焦点回归、loa
   await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === true, '重扫未进入 loading')
   assert.equal(toggleAll().disabled, true, 'loading 时禁用全选')
   const loadingText = doc.querySelector('[data-role="editor-scan"]').textContent
-  assert.equal((loadingText.match(/正在扫描…/g) ?? []).length, 1, 'loading 只显示一行')
+  assert.equal((loadingText.match(/正在识别项目里可运行的内容…/g) ?? []).length, 1, 'loading 只显示一行')
   assert.equal(doc.querySelectorAll('.rd-editor__scan-loading').length, 0)
   await plugin.React.act(async () => { release() })
   await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false, '重扫未完成')
@@ -476,7 +539,7 @@ test('真实接线:全选/取消全选、面板可访问性与焦点回归、loa
   assert.equal(doc.activeElement, doc.querySelector('[data-editor-action="scan"]'), '关闭后焦点回到扫描按钮')
 })
 
-test('真实接线:重扫失败清空旧结果并保留编辑器', async (t) => {
+test('真实接线:重扫失败保留上次结果、选择与筛选并保留编辑器', async (t) => {
   let failure = null
   const fake = board({ scanFailure: () => failure })
   const plugin = await loadPlugin({
@@ -490,17 +553,24 @@ test('真实接线:重扫失败清空旧结果并保留编辑器', async (t) => 
   await plugin.refresh()
   await openEmptyScan(plugin)
   assert.ok(controlOf(plugin, 'node:app') !== null)
+  await plugin.typeInto(doc.querySelector('[data-role="scan-filter"]'), 'python')
+  const resultBefore = plugin.pageSession.editorScan.result
+  const selectedBefore = [...plugin.pageSession.editorScan.selected].sort()
   failure = { ok: false, code: 'config/corrupted', reason: 'broken-file' }
   await plugin.click(doc.querySelector('[data-role="scan-rescan"]'))
   await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false
     && typeof plugin.pageSession.editorScan?.error === 'string', '重扫失败未落地')
-  assert.equal(doc.querySelectorAll('[data-scan-checkbox]').length, 0, '失败后旧结果清空')
-  assert.equal(doc.querySelectorAll('[data-role="scan-group"]').length, 0)
+  assert.equal(plugin.pageSession.editorScan.result, resultBefore, '失败后保留上次结果')
+  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), selectedBefore, '失败后保留上次选择')
+  assert.equal(plugin.pageSession.editorScan.filter, 'python', '失败后保留筛选')
+  assert.equal(doc.querySelector('[data-role="scan-filter"]').value, 'python')
+  assert.equal(doc.querySelectorAll('[data-role="scan-group"]').length, 1, '仍显示上次筛选出的结果')
+  assert.ok(controlOf(plugin, 'py:svc') !== null)
   assert.ok(doc.querySelector('.rd-editor') !== null, '编辑器保留')
   const alert = doc.querySelector('[data-role="scan-error"]')
   assert.ok(alert !== null)
   assert.equal(alert.getAttribute('role'), 'alert')
-  assert.match(alert.textContent, /配置文件损坏/)
+  assert.match(alert.textContent, /重新识别失败，仍显示上次结果：配置文件损坏，请修复后重试/)
   assert.equal(alert.textContent.includes('config/corrupted'), false, '不展示内部代号')
 })
 
@@ -621,4 +691,14 @@ test('真实接线:导入 busy 时 Esc 不关扫描,放行后完成导入', asyn
   await waitFor(plugin, () => plugin.pageSession.editorScan === null, '导入完成后扫描面板没有关闭')
   assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
   assert.equal(plugin.pageSession.editorState.selectedId, 'cfg-new-1')
+
+  const success = doc.querySelector('[data-banner="import-success"]')
+  assert.ok(success !== null)
+  assert.equal(doc.activeElement, success)
+  await plugin.click(doc.querySelector('[data-editor-action="new"]'))
+  await waitFor(plugin, () => plugin.pageSession.editorState?.importSuccess === 0
+    && plugin.pageSession.editorState?.mode === 'create'
+    && doc.querySelector('.rd-editor [data-field="command"]') !== null, '新建后旧导入成功状态未清除')
+  assert.equal(doc.querySelector('[data-banner="import-success"]'), null, '新建后不再显示旧成功横幅')
+  assert.equal(doc.activeElement, doc.querySelector('.rd-editor [data-field="command"]'), '焦点交给新建配置的第一个字段')
 })

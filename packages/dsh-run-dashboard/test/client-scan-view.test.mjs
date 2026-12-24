@@ -1,4 +1,4 @@
-// 扫描工作区:纯逻辑(默认勾选/分组/状态与失败文案)与编辑器渲染。
+// 自动识别项目:纯逻辑(默认勾选/分组/状态与失败文案)与编辑器渲染。
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
@@ -7,13 +7,17 @@ import {
   SCAN_KIND_LABELS,
   defaultSelectedKeys,
   scanAllSelected,
+  scanAllSelectedKeys,
   scanCommandPreview,
   scanFailureText,
   scanFilterGroups,
   scanGroups,
   scanImportFailureText,
+  scanLocationLabel,
+  scanRetryFailureText,
   scanSelectableKeys,
   scanStatusText,
+  scanVisibleSelectableKeys,
   selectedKeysAfterRescan,
 } from '../src/model/scan-view.js'
 import { createEditorView } from '../src/client-editor-view.js'
@@ -81,20 +85,20 @@ test('分组:固定顺序覆盖全部已知类型', () => {
   assert.deepEqual(groups.map(group => group.label), Object.values(SCAN_KIND_LABELS))
 })
 
-test('状态文案:统计建议、已存在与已选,截断时追加说明,空值安全', () => {
+test('状态文案:统计可添加与已选,已在看板中单列,截断时追加说明,空值安全', () => {
   const result = { suggestions: [{ key: 'a' }, { key: 'b' }], truncated: false }
-  assert.equal(scanStatusText(result, 1), '扫描到 2 条建议 · 已存在 0 条 · 已选 1 条')
+  assert.equal(scanStatusText(result, 1), '找到 2 个可添加的运行方式 · 已选 1 个')
   assert.equal(scanStatusText({
     suggestions: [{ key: 'a' }, { key: 'b', existing: true }],
     truncated: true,
-  }, 1), '扫描到 2 条建议 · 已存在 1 条 · 已选 1 条 · 结果被截断，已省略部分工程')
-  assert.equal(scanStatusText(null, undefined), '扫描到 0 条建议 · 已存在 0 条 · 已选 0 条')
-  assert.equal(scanStatusText({ suggestions: [] }, -1), '扫描到 0 条建议 · 已存在 0 条 · 已选 0 条')
+  }, 1), '找到 1 个可添加的运行方式 · 已选 1 个 · 1 个已在看板中 · 结果被截断，已省略部分工程')
+  assert.equal(scanStatusText(null, undefined), '没有识别到可运行的脚本或启动入口')
+  assert.equal(scanStatusText({ suggestions: [] }, -1), '没有识别到可运行的脚本或启动入口')
 })
 
 test('状态文案:诊断提示只在对应计数大于零时追加,缺失字段保持原样', () => {
   const base = { suggestions: [{ key: 'a' }], truncated: false }
-  const plain = '扫描到 1 条建议 · 已存在 0 条 · 已选 1 条'
+  const plain = '找到 1 个可添加的运行方式 · 已选 1 个'
   assert.equal(scanStatusText(base, 1), plain, '没有 diagnostics 时保持原样')
   assert.equal(scanStatusText({ ...base, diagnostics: {} }, 1), plain, '字段缺失保持原样')
   assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 0, oversizedManifests: 0 } }, 1), plain)
@@ -135,6 +139,30 @@ test('筛选:label、命令、参数、来源与类型中文名大小写不敏�
   assert.deepEqual(scanFilterGroups(null, 'node'), [])
 })
 
+test('筛选:位置文案参与搜索,项目根目录与子目录都可命中', () => {
+  const result = {
+    workspace: '/work/a',
+    suggestions: [
+      { key: 'node:app', kind: 'node', label: 'App', command: 'npm', args: ['run', 'dev'], source: 'package.json', options: { cwd: '/work/a/app' }, existing: false },
+      { key: 'py:api', kind: 'python', label: 'API', command: 'uvicorn', args: ['main:app'], source: 'pyproject.toml', options: { cwd: '/work/a/api' }, existing: false },
+      { key: 'go:root', kind: 'go', label: 'Root', command: 'go', args: ['run', '.'], source: 'go.mod', options: { cwd: '${workspaceFolder}' }, existing: false },
+    ],
+  }
+  assert.deepEqual(
+    scanFilterGroups(result, '子目录 app').flatMap(group => group.suggestions).map(item => item.key),
+    ['node:app'],
+    '子目录定位可参与筛选,且不依赖名称或命令字段',
+  )
+  assert.deepEqual(
+    scanFilterGroups(result, '子目录 api').flatMap(group => group.suggestions).map(item => item.key),
+    ['py:api'],
+  )
+  assert.deepEqual(
+    scanFilterGroups(result, '项目根目录').flatMap(group => group.suggestions).map(item => item.key),
+    ['go:root'],
+  )
+})
+
 test('重扫选择:仍可新增项保留上次选择,新 key 才用默认规则', () => {
   const previous = {
     suggestions: [
@@ -173,13 +201,17 @@ test('命令预览:使用 argument-line 的引号口径,命令本身带空格也
   assert.equal(scanCommandPreview(null), '')
 })
 
-test('状态文案:筛选时追加匹配数,空查询与空值不影响原样', () => {
+test('状态文案:筛选显示当前数量与隐藏已选,全部已存在和无可添加有专属文案', () => {
   const result = { suggestions: [{ key: 'a' }], truncated: true }
-  const plain = '扫描到 1 条建议 · 已存在 0 条 · 已选 1 条 · 结果被截断，已省略部分工程'
+  const plain = '找到 1 个可添加的运行方式 · 已选 1 个 · 结果被截断，已省略部分工程'
   assert.equal(scanStatusText(result, 1), plain)
-  assert.equal(scanStatusText(result, 1, 1), `${plain} · 匹配 1 条`)
-  assert.equal(scanStatusText(result, 1, 0), `${plain} · 匹配 0 条`)
-  assert.equal(scanStatusText(result, 1, null), plain)
+  assert.equal(scanStatusText(result, 1, { filterActive: true, visibleCount: 1 }), `${plain} · 当前显示 1 个`)
+  assert.equal(scanStatusText({ suggestions: [{ key: 'a' }, { key: 'b' }, { key: 'c', existing: true }] }, 2, {
+    filterActive: true, visibleCount: 1, hiddenSelectedCount: 1,
+  }), '找到 2 个可添加的运行方式 · 已选 2 个 · 另有 1 个已选项未显示 · 1 个已在看板中 · 当前显示 1 个')
+  assert.equal(scanStatusText({ suggestions: [{ key: 'a', existing: true }, { key: 'b', existing: true }] }, 0),
+    '这些运行方式都已在运行看板中')
+  assert.equal(scanStatusText({ suggestions: [{ label: '缺 key' }] }, 0), '没有可添加的运行方式')
 })
 
 test('全选:只取未存在项的 key,全部选中判定忽略已存在项', () => {
@@ -200,48 +232,67 @@ test('全选:只取未存在项的 key,全部选中判定忽略已存在项', ()
   assert.equal(scanAllSelected(result, new Set(['a', 'c', 'd', 'b'])), true, '已存在项不参与判定')
   assert.equal(scanAllSelected(result, ['a', 'c', 'd']), true)
   assert.equal(scanAllSelected({ suggestions: [{ key: 'b', existing: true }] }, new Set(['b'])), false, '无可选时不算全选')
+  assert.equal(scanAllSelectedKeys(['a', 'c'], new Set(['a', 'b'])), false)
+  assert.equal(scanAllSelectedKeys(['a', 'c'], new Set(['a', 'b', 'c'])), true)
+  const filtered = { suggestions: [{ key: 'a', label: 'alpha' }, { key: 'b', label: 'beta' }, { key: 'c', label: 'gamma' }] }
+  assert.deepEqual(scanVisibleSelectableKeys(filtered, 'be'), ['b'], '筛选后全选只看当前显示项')
+  assert.deepEqual(scanVisibleSelectableKeys(filtered, ''), ['a', 'b', 'c'], '未筛选时作用于全部可添加项')
+})
+
+test('位置文案:项目根目录、子目录与外部路径可读', () => {
+  const workspace = '/work/a'
+  assert.equal(scanLocationLabel(workspace, null), '项目根目录')
+  assert.equal(scanLocationLabel(workspace, ''), '项目根目录')
+  assert.equal(scanLocationLabel(workspace, workspace), '项目根目录')
+  assert.equal(scanLocationLabel(workspace, '${workspaceFolder}'), '项目根目录')
+  assert.equal(scanLocationLabel(workspace, `${workspace}/`), '项目根目录')
+  assert.equal(scanLocationLabel(workspace, '/work/a/app'), '子目录 app')
+  assert.equal(scanLocationLabel(workspace, '${workspaceFolder}/sub'), '子目录 sub')
+  assert.equal(scanLocationLabel(workspace, 'sub'), '子目录 sub')
+  assert.equal(scanLocationLabel('C:\\work\\a', 'C:\\work\\a\\sub'), '子目录 sub')
+  assert.equal(scanLocationLabel(workspace, '/other/app'), '/other/app')
 })
 
 test('导入失败文案:常见原因映射为可读中文,未知原因带原因与代号', () => {
-  assert.equal(scanImportFailureText({ code: 'scan-selection-changed' }), '扫描结果已变化，请重新扫描')
-  assert.equal(scanImportFailureText({ code: 'label-taken' }), '配置名冲突，请重新扫描')
-  assert.equal(scanImportFailureText({ reason: 'label-taken' }), '配置名冲突，请重新扫描')
+  assert.equal(scanImportFailureText({ code: 'scan-selection-changed' }), '添加失败：识别结果已变化，请重新识别')
+  assert.equal(scanImportFailureText({ code: 'label-taken' }), '添加失败：配置名冲突，请重新识别')
+  assert.equal(scanImportFailureText({ reason: 'label-taken' }), '添加失败：配置名冲突，请重新识别')
   for (const code of ['config/conflict', 'config/externally-modified', 'config/stale-revision']) {
-    assert.equal(scanImportFailureText({ code }), '配置已被其他修改，请重新打开编辑器后再试')
+    assert.equal(scanImportFailureText({ code }), '添加失败：配置已被其他修改，请重新打开编辑器后再试')
   }
-  assert.equal(scanImportFailureText({ code: 'other-code', reason: '磁盘已满' }), '导入失败：other-code / 磁盘已满')
-  assert.equal(scanImportFailureText({ reason: '磁盘已满' }), '导入失败：磁盘已满')
-  assert.equal(scanImportFailureText(null), '导入失败，请重试')
+  assert.equal(scanImportFailureText({ code: 'other-code', reason: '磁盘已满' }), '添加失败：other-code / 磁盘已满')
+  assert.equal(scanImportFailureText({ reason: '磁盘已满' }), '添加失败：磁盘已满')
+  assert.equal(scanImportFailureText(null), '添加失败，请重试')
   assert.notEqual(scanImportFailureText({}), '')
 })
 
 test('导入失败文案:部分写入带已添加数量,常见代号不原样展示', () => {
   assert.equal(scanImportFailureText({ ok: false, code: 'label-taken', reason: 'label-taken', added: 2, skipped: 1 }),
-    '已添加 2 条，剩余配置未写入：配置名冲突，请重新扫描')
+    '添加失败：已添加 2 条，剩余配置未写入：配置名冲突，请重新识别')
   assert.equal(scanImportFailureText({ ok: false, code: 'config/corrupted', reason: 'disk-error', added: 1 }),
-    '已添加 1 条，剩余配置未写入：配置文件损坏，请修复后重试')
-  assert.equal(scanImportFailureText({ ok: false, code: 'label-taken', added: 0 }), '配置名冲突，请重新扫描')
+    '添加失败：已添加 1 条，剩余配置未写入：配置文件损坏，请修复后重试')
+  assert.equal(scanImportFailureText({ ok: false, code: 'label-taken', added: 0 }), '添加失败：配置名冲突，请重新识别')
   assert.equal(scanImportFailureText({ code: 'workspace/unavailable', reason: 'no-workspace' }),
-    '工作区不可用，请重新打开工作区后再试')
+    '添加失败：工作区不可用，请重新打开工作区后再试')
   assert.equal(scanImportFailureText({ code: 'config/invalid', reason: 'keys-required' }),
-    '没有可导入的建议，请重新选择')
+    '添加失败：没有可添加的运行方式，请重新选择')
 })
 
 test('导入失败文案:回滚失败/文件不一致/保留外部内容追加明确提示', () => {
   const restore = '文件可能未完全恢复，请重新打开编辑器核对/重新加载'
   const external = '检测到外部修改，已保留外部内容'
   assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: true }),
-    `配置名冲突，请重新扫描。${restore}`)
+    `添加失败：配置名冲突，请重新识别。${restore}`)
   assert.equal(scanImportFailureText({ code: 'label-taken', inconsistent: true }),
-    `配置名冲突，请重新扫描。${restore}`)
+    `添加失败：配置名冲突，请重新识别。${restore}`)
   assert.equal(scanImportFailureText({ code: 'label-taken', keptExternal: true }),
-    `配置名冲突，请重新扫描。${external}`)
+    `添加失败：配置名冲突，请重新识别。${external}`)
   assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: true, inconsistent: true, keptExternal: true }),
-    `配置名冲突，请重新扫描。${restore}；${external}`)
+    `添加失败：配置名冲突，请重新识别。${restore}；${external}`)
   assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: true, keptExternal: true, added: 1, skipped: 1 }),
-    `已添加 1 条，剩余配置未写入：配置名冲突，请重新扫描。${restore}；${external}`)
+    `添加失败：已添加 1 条，剩余配置未写入：配置名冲突，请重新识别。${restore}；${external}`)
   assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: false, inconsistent: false, keptExternal: false }),
-    '配置名冲突，请重新扫描', '标志为假时不改变原文案')
+    '添加失败：配置名冲突，请重新识别', '标志为假时不改变原文案')
 })
 
 test('扫描失败文案:常见代号映射中文,未知原因保留详情', () => {
@@ -253,17 +304,19 @@ test('扫描失败文案:常见代号映射中文,未知原因保留详情', () 
     ['network', '网络请求失败'],
   ]) {
     const text = scanFailureText({ ok: false, code, reason: 'unknown-detail' })
-    assert.match(text, /^扫描失败：/)
+    assert.match(text, /^识别失败：/)
     assert.match(text, new RegExp(expected))
     assert.equal(text.includes(code), false, '不展示内部代号')
   }
   assert.match(scanFailureText({ code: 'config/corrupted', reason: 'tasks-file-missing' }), /任务文件缺失/)
   assert.match(scanFailureText({ code: 'workspace/unavailable', reason: 'no-workspace' }), /工作区不可用/)
   assert.match(scanFailureText({ code: 'config/conflict' }), /配置已被其他修改/)
-  assert.equal(scanFailureText({ code: 'weird/code', reason: '磁盘不可读' }), '扫描失败：磁盘不可读 / weird/code')
-  assert.equal(scanFailureText({ code: 'only-code' }), '扫描失败：only-code')
-  assert.equal(scanFailureText(null), '扫描失败，请重试')
+  assert.equal(scanFailureText({ code: 'weird/code', reason: '磁盘不可读' }), '识别失败：磁盘不可读 / weird/code')
+  assert.equal(scanFailureText({ code: 'only-code' }), '识别失败：only-code')
+  assert.equal(scanFailureText(null), '识别失败，请重试')
   assert.notEqual(scanFailureText({}), '')
+  assert.equal(scanRetryFailureText({ code: 'network', reason: 'timeout' }), '重新识别失败，仍显示上次结果：网络请求失败，请检查连接后重试')
+  assert.equal(scanRetryFailureText(null), '重新识别失败，仍显示上次结果：请重试')
 })
 
 // ---------- 渲染 ----------
@@ -332,6 +385,7 @@ async function mountEditor() {
         onSave: () => {},
         onCancel: () => {},
         onDuplicate: () => {},
+        onCreate: () => calls.push(['create']),
         onClose: () => calls.push(['close']),
         onScanOpen: () => calls.push(['scan-open']),
         onScanRescan: () => calls.push(['scan-rescan']),
@@ -376,22 +430,31 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
     await view.render(buildState(), { scan: idleScan() })
     const panel = view.container.querySelector('[data-role="editor-scan"]')
     assert.ok(panel !== null, '扫描面板存在')
-    assert.equal(panel.querySelector('.rd-editor__detail-title').textContent, '扫描工作区')
-    assert.match(panel.textContent, /扫描到 3 条建议 · 已存在 1 条 · 已选 1 条 · 结果被截断，已省略部分工程/)
+    assert.equal(panel.querySelector('.rd-editor__detail-title').textContent, '自动识别项目')
+    assert.match(panel.textContent, /自动识别当前项目里可运行的脚本和启动入口/)
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent,
+      /找到 2 个可添加的运行方式 · 已选 1 个 · 1 个已在看板中 · 结果被截断，已省略部分工程/)
     assert.deepEqual([...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['node', 'python'])
     assert.equal(panel.querySelector('[data-scan-checkbox="node:app"]').checked, true)
     assert.equal(panel.querySelector('[data-scan-checkbox="py:svc"]').checked, false)
     assert.equal(panel.querySelector('[data-scan-checkbox="py:svc"]').disabled, false)
-    assert.equal(panel.querySelector('[data-scan-checkbox="node:old"]').disabled, true, '已存在的不可选')
-    assert.match(panel.querySelector('[data-scan-key="node:old"]').textContent, /已存在/)
+    assert.equal(panel.querySelector('[data-scan-checkbox="node:old"]'), null, '已在看板中的行不渲染开关')
+    assert.equal(panel.querySelector('[data-scan-key="node:old"]').classList.contains('rd-editor__scan-item--existing'), true)
+    assert.match(panel.querySelector('[data-scan-key="node:old"]').textContent, /已在看板中/)
     assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /npm run dev/)
     assert.equal(panel.querySelector('[data-scan-key="node:app"] [data-role="scan-command"]').textContent,
       'npm run dev --name "a b"', '带空格参数按 argument-line 口径加引号')
-    assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /目录：\/work\/a\/app/)
+    assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /运行命令/)
+    assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /位置：子目录 app/)
+    assert.match(panel.querySelector('[data-scan-key="node:old"]').textContent, /位置：项目根目录/)
     assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /来源：package\.json/)
-    assert.equal(panel.querySelector('[data-role="scan-rescan"]').textContent, '重新扫描')
-    assert.equal(panel.querySelector('[data-role="scan-close"]').textContent, '取消')
-    assert.equal(panel.querySelector('[data-role="scan-import"]').textContent, '添加所选（1）')
+    assert.equal(panel.querySelector('[data-role="scan-filter"]').placeholder, '搜索脚本名称、命令或目录')
+    assert.equal(panel.querySelector('[data-role="scan-filter"]').parentElement,
+      panel.querySelector('[data-role="scan-rescan"]').parentElement, '搜索与重新识别同一行')
+    assert.equal(panel.querySelector('[data-role="scan-rescan"]').textContent, '重新识别')
+    assert.equal(panel.querySelector('[data-role="scan-close"]').textContent, '暂不添加')
+    assert.equal(panel.querySelector('[data-role="scan-import"]').textContent, '添加 1 个运行配置')
+    assert.match(panel.querySelector('[data-role="scan-foot-hint"]').textContent, /缺少运行环境时可在配置里调整/)
     assert.equal(view.container.querySelector('.rd-editor__left').hasAttribute('inert'), true)
     assert.equal(view.container.querySelector('.rd-editor__right').hasAttribute('inert'), true)
 
@@ -401,8 +464,8 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
     await click('[data-scan-checkbox="py:svc"]')
     assert.deepEqual(view.calls.at(-1), ['scan-toggle', 'py:svc', true])
     const beforeDisabledClick = view.calls.length
-    await click('[data-scan-checkbox="node:old"]')
-    assert.equal(view.calls.length, beforeDisabledClick, '已存在的行不可勾选')
+    await view.React.act(async () => panel.querySelector('[data-scan-key="node:old"]').click())
+    assert.equal(view.calls.length, beforeDisabledClick, '已在看板中的静态行不触发勾选')
     await click('[data-role="scan-rescan"]')
     assert.deepEqual(view.calls.at(-1), ['scan-rescan'])
     await click('[data-role="scan-import"]')
@@ -417,16 +480,27 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
 test('扫描面板:筛选只影响显示,空匹配、清除恢复与全选文案', async () => {
   const view = await mountEditor()
   try {
-    await view.render(buildState(), { scan: idleScan({ filter: 'python' }) })
+    await view.render(buildState(), { scan: idleScan({ filter: '子目录 app' }) })
     let panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.deepEqual(
+      [...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind),
+      ['node'],
+      '占位符承诺的目录搜索可命中位置为子目录 app 的条目',
+    )
+    assert.equal(panel.querySelectorAll('[data-role="scan-item"]').length, 1)
+    assert.equal(panel.querySelector('[data-scan-key="node:app"]') !== null, true)
+
+    await view.render(buildState(), { scan: idleScan({ filter: 'python' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
     const filter = panel.querySelector('[data-role="scan-filter"]')
     assert.equal(filter.value, 'python')
-    assert.equal(filter.getAttribute('aria-label'), '筛选扫描建议')
+    assert.equal(filter.getAttribute('aria-label'), '搜索脚本名称、命令或目录')
     assert.deepEqual([...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['python'])
     assert.equal(panel.querySelectorAll('[data-role="scan-item"]').length, 1)
-    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /匹配 1 条/)
-    assert.ok(panel.querySelector('[data-role="scan-filter-scope"]') !== null, '筛选时说明全选范围')
-    assert.equal(panel.querySelector('[data-role="scan-import"]').textContent, '添加所选（1）', '隐藏的已选项仍计入')
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /另有 1 个已选项未显示/)
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /当前显示 1 个/)
+    assert.equal(panel.querySelector('[data-role="scan-filter-scope"]').textContent, '全选只作用于当前显示项')
+    assert.equal(panel.querySelector('[data-role="scan-import"]').textContent, '添加 1 个运行配置', '隐藏的已选项仍计入')
     assert.equal(panel.querySelector('[data-role="scan-toggle-all"]').textContent, '全选')
     await view.React.act(async () => panel.querySelector('[data-role="scan-toggle-all"]').click())
     assert.deepEqual(view.calls.at(-1), ['scan-toggle-all', true])
@@ -434,13 +508,15 @@ test('扫描面板:筛选只影响显示,空匹配、清除恢复与全选文案
     await view.render(buildState(), { scan: idleScan({ filter: 'zzz' }) })
     panel = view.container.querySelector('[data-role="editor-scan"]')
     assert.equal(panel.querySelectorAll('[data-role="scan-group"]').length, 0)
-    assert.match(panel.querySelector('[data-role="scan-empty"]').textContent, /没有匹配的建议/)
-    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /匹配 0 条/)
+    assert.match(panel.querySelector('[data-role="scan-empty"]').textContent, /没有符合条件的运行方式。清空搜索查看全部。/)
+    assert.equal(panel.querySelector('[data-role="scan-manual"]'), null, '筛选无匹配时不显示手动新建按钮')
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /当前显示 0 个/)
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /另有 1 个已选项未显示/)
 
     await view.render(buildState(), { scan: idleScan({ filter: '' }) })
     panel = view.container.querySelector('[data-role="editor-scan"]')
     assert.equal(panel.querySelector('[data-role="scan-empty"]'), null)
-    assert.doesNotMatch(panel.querySelector('[data-role="scan-status"]').textContent, /匹配/)
+    assert.doesNotMatch(panel.querySelector('[data-role="scan-status"]').textContent, /当前显示|另有/)
     assert.deepEqual([...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['node', 'python'])
     assert.equal(panel.querySelector('[data-role="scan-filter-scope"]'), null)
 
@@ -462,7 +538,7 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
   const view = await mountEditor()
   try {
     await view.render(buildState(), { scan: idleScan({ loading: true, result: null, selected: new Set() }) })
-    assert.match(view.container.querySelector('[data-role="editor-scan"]').textContent, /正在扫描…/)
+    assert.match(view.container.querySelector('[data-role="editor-scan"]').textContent, /正在识别项目里可运行的内容…/)
     assert.equal(view.container.querySelector('[data-role="scan-rescan"]').disabled, true)
     assert.equal(view.container.querySelector('[data-role="scan-import"]').disabled, true)
     assert.equal(view.container.querySelector('[data-role="scan-filter"]').disabled, true)
@@ -470,13 +546,40 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
     assert.equal(view.container.querySelector('[data-role="scan-empty"]'), null)
 
     await view.render(buildState(), { scan: idleScan({ result: { suggestions: [] }, selected: new Set() }) })
-    assert.match(view.container.querySelector('[data-role="editor-scan"]').textContent, /没有发现可自动生成的工程配置/)
+    const empty = view.container.querySelector('[data-role="scan-empty"]')
+    assert.match(empty.textContent, /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/)
+    const manual = empty.querySelector('[data-role="scan-manual"]')
+    assert.ok(manual !== null, '无结果时给出手动新建入口')
+    await view.React.act(async () => manual.click())
+    assert.deepEqual(view.calls.slice(-2), [['scan-close'], ['create']], '先关面板再进入新建草稿')
 
-    await view.render(buildState(), { scan: idleScan({ result: null, selected: new Set(), error: '扫描失败：磁盘不可读' }) })
+    await view.render(buildState(), {
+      scan: idleScan({ result: { suggestions: [] }, selected: new Set(), filter: 'python' }),
+    })
+    const filteredEmpty = view.container.querySelector('[data-role="scan-empty"]')
+    assert.match(
+      filteredEmpty.textContent,
+      /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/,
+      '原本零结果再输入搜索词仍按无结果文案显示',
+    )
+    assert.doesNotMatch(filteredEmpty.textContent, /没有符合条件的运行方式/)
+    assert.ok(filteredEmpty.querySelector('[data-role="scan-manual"]') !== null, '零结果筛选后仍保留手动新建')
+
+    await view.render(buildState(), {
+      scan: idleScan({
+        result: { suggestions: [{ key: 'old-only', kind: 'node', label: 'old', command: 'node', args: ['a.js'], options: { cwd: '' }, source: 'package.json', existing: true }] },
+        selected: new Set(),
+      }),
+    })
+    assert.equal(view.container.querySelector('[data-role="scan-status"]').textContent, '这些运行方式都已在运行看板中')
+    assert.equal(view.container.querySelector('[data-scan-checkbox="old-only"]'), null)
+
+    await view.render(buildState(), { scan: idleScan({ result: null, selected: new Set(), error: '识别失败：磁盘不可读' }) })
     const alert = view.container.querySelector('[data-role="scan-error"]')
     assert.ok(alert !== null)
     assert.equal(alert.getAttribute('role'), 'alert')
-    assert.match(alert.textContent, /扫描失败：磁盘不可读/)
+    assert.match(alert.textContent, /识别失败：磁盘不可读/)
+    assert.equal(view.container.querySelector('[data-role="scan-status"]').textContent, '识别未完成，请查看下方原因')
 
     await view.render(buildState(), { scan: idleScan({ busy: true }) })
     for (const role of ['scan-rescan', 'scan-close', 'scan-import', 'scan-filter']) {
@@ -492,34 +595,94 @@ test('扫描入口:标题栏与更多菜单共用禁用条件与原因', async (
   const view = await mountEditor()
   try {
     const scanButton = () => view.container.querySelector('[data-editor-action="scan"]')
+    const entry = () => view.container.querySelector('[data-role="editor-scan-entry"]')
+    const entryReason = () => view.container.querySelector('[data-role="editor-scan-entry-reason"]')
     await view.render(buildState({ dirty: true }))
     assert.equal(scanButton().disabled, true)
-    assert.equal(scanButton().getAttribute('title'), '先保存或取消当前修改再扫描')
+    assert.equal(scanButton().getAttribute('title'), '先保存或取消当前修改再自动识别')
     assert.ok(scanButton().querySelector('[data-icon="search"]') !== null, '复用搜索图标')
+    assert.equal(entry().textContent, '自动识别项目')
+    assert.equal(entry().getAttribute('data-editor-action'), null, '文字入口不重复标题栏动作标识')
+    assert.equal(entry().disabled, true)
+    assert.equal(entryReason().textContent, '先保存或取消当前修改再自动识别')
     await view.React.act(async () => view.container.querySelector('[data-role="editor-list-more"]').click())
     const menuItem = view.container.querySelector('[data-action="scan"]')
     assert.ok(menuItem !== null, '更多菜单有扫描项')
     assert.equal(menuItem.disabled, true)
-    assert.equal(menuItem.getAttribute('title'), '先保存或取消当前修改再扫描')
+    assert.equal(menuItem.getAttribute('title'), '先保存或取消当前修改再自动识别')
     await view.React.act(async () => menuItem.click())
     assert.deepEqual(view.calls, [])
 
     await view.render(buildState({ dirty: false, readOnly: true }))
     assert.equal(scanButton().disabled, true)
     assert.equal(scanButton().getAttribute('title'), '当前不可写')
+    assert.equal(entry().disabled, true)
+    assert.equal(entryReason().textContent, '当前不可写')
 
     await view.render(buildState(), { busy: true })
     assert.equal(scanButton().disabled, true)
     assert.equal(scanButton().getAttribute('title'), '正在保存或处理当前修改，请稍候')
+    assert.equal(entryReason().textContent, '正在保存或处理当前修改，请稍候')
 
     await view.render(buildState(), { scan: idleScan({ busy: true }) })
     assert.equal(scanButton().disabled, true)
-    assert.equal(scanButton().getAttribute('title'), '正在处理扫描结果，请稍候')
+    assert.equal(scanButton().getAttribute('title'), '正在处理识别结果，请稍候')
+    assert.equal(entryReason().textContent, '正在处理识别结果，请稍候')
 
     await view.render(buildState())
     assert.equal(scanButton().disabled, false)
+    assert.equal(entry().disabled, false)
+    assert.equal(entryReason(), null, '可用时不显示禁用原因')
     await view.React.act(async () => scanButton().click())
     assert.deepEqual(view.calls.at(-1), ['scan-open'])
+    await view.React.act(async () => entry().click())
+    assert.deepEqual(view.calls.at(-1), ['scan-open'])
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('入口:空配置编辑器不重复显示文字入口', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState({ configs: [], drafts: new Map(), selectedId: null, mode: 'create' }))
+    assert.equal(view.container.querySelector('[data-role="editor-scan-entry"]'), null, '空配置没有行时不重复入口')
+    assert.ok(view.container.querySelector('[data-editor-action="scan"]') !== null, '标题栏图标入口保留')
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('导入成功横幅:焦点、次按钮、完成关闭与错误/脏状态不叠加', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState({ importSuccess: 2 }))
+    const banner = view.container.querySelector('[data-banner="import-success"]')
+    assert.ok(banner !== null, '成功横幅存在')
+    assert.equal(banner.getAttribute('role'), 'status')
+    assert.match(banner.textContent,
+      /已添加 2 个运行配置，并已自动保存。关闭此窗口后，在运行看板中选中配置，点击运行按钮即可启动。/)
+    assert.equal(view.dom.window.document.activeElement, banner, '显示时焦点落到横幅')
+    const done = banner.querySelector('[data-action="import-done"]')
+    assert.equal(done.textContent, '完成')
+    assert.equal(done.classList.contains('rd-button-primary'), false, '完成按钮不抢底栏主按钮')
+    await view.React.act(async () => done.click())
+    assert.deepEqual(view.calls.at(-1), ['close'])
+
+    await view.render(buildState({ importSuccess: 2, saveError: { kind: 'internal', text: '保存失败' } }))
+    assert.equal(view.container.querySelector('[data-banner="import-success"]'), null, '已有错误横幅不叠加成功')
+    assert.ok(view.container.querySelector('[data-banner="internal"]') !== null)
+
+    await view.render(buildState({ importSuccess: 2, dirty: true, saveError: { kind: 'internal', text: '保存失败' } }))
+    assert.equal(view.container.querySelector('[data-banner="import-success"]'), null)
+
+    await view.render(buildState({ importSuccess: 2, dirty: true }))
+    assert.equal(view.container.querySelector('[data-banner="import-success"]'), null, '错误消失后脏状态仍挡住旧成功横幅')
+    assert.equal(
+      view.dom.window.document.activeElement?.closest?.('[data-banner="import-success"]') ?? null,
+      null,
+      '脏状态下不再把焦点交给旧成功横幅',
+    )
   } finally {
     await view.dispose()
   }
@@ -542,9 +705,23 @@ test('Escape:扫描面板打开且非 busy 时先关扫描,busy 时不关', asyn
     const closes = view.calls.filter(call => call[0] === 'scan-close').length
     assert.equal(view.calls.some(call => call[0] === 'close'), false)
 
+    await view.render(buildState(), { scan: idleScan({ filter: 'python' }) })
+    const filter = view.container.querySelector('[data-role="scan-filter"]')
+    filter.focus()
+    await escape()
+    assert.deepEqual(view.calls.at(-1), ['scan-filter', ''], '搜索有内容时 Esc 只清空搜索')
+    assert.equal(view.calls.filter(call => call[0] === 'scan-close').length, closes)
+
+    await view.render(buildState(), { scan: idleScan({ filter: '' }) })
+    view.container.querySelector('[data-role="scan-filter"]').focus()
+    await escape()
+    assert.equal(view.calls.filter(call => call[0] === 'scan-close').length, closes + 1,
+      '搜索为空时 Esc 才关闭面板')
+
+    const closesAfterEmpty = view.calls.filter(call => call[0] === 'scan-close').length
     await view.render(buildState(), { scan: idleScan({ busy: true }) })
     await escape()
-    assert.equal(view.calls.filter(call => call[0] === 'scan-close').length, closes)
+    assert.equal(view.calls.filter(call => call[0] === 'scan-close').length, closesAfterEmpty)
     assert.equal(view.calls.some(call => call[0] === 'close'), false, 'busy 时也不落到编辑器关闭')
   } finally {
     await view.dispose()

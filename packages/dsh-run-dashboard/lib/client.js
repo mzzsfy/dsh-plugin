@@ -2187,9 +2187,9 @@ ${confirmOverwriteText({
   });
   var KIND_ORDER = Object.freeze(Object.keys(SCAN_KIND_LABELS));
   var IMPORT_FAILURE_TEXTS = Object.freeze({
-    "scan-selection-changed": "扫描结果已变化，请重新扫描",
-    "label-taken": "配置名冲突，请重新扫描",
-    "keys-required": "没有可导入的建议，请重新选择",
+    "scan-selection-changed": "识别结果已变化，请重新识别",
+    "label-taken": "配置名冲突，请重新识别",
+    "keys-required": "没有可添加的运行方式，请重新选择",
     "config/conflict": "配置已被其他修改，请重新打开编辑器后再试",
     "config/externally-modified": "配置已被其他修改，请重新打开编辑器后再试",
     "config/stale-revision": "配置已被其他修改，请重新打开编辑器后再试",
@@ -2232,13 +2232,14 @@ ${confirmOverwriteText({
     const argsText = formatArguments(args);
     return [commandText, argsText].filter((text3) => text3 !== "").join(" ");
   }
-  function searchableTextOf(suggestion) {
+  function searchableTextOf(suggestion, workspace) {
     const kind = typeof suggestion?.kind === "string" && suggestion.kind !== "" ? suggestion.kind : "unknown";
     const label = suggestion?.label ?? suggestion?.key ?? "";
     const command = typeof suggestion?.command === "string" ? suggestion.command : "";
     const args = Array.isArray(suggestion?.args) ? suggestion.args : [];
     const source = suggestion?.source ?? "";
-    return [label, command, ...args, source, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)].filter((value) => value !== null && value !== void 0 && value !== "").map((value) => String(value)).join(" ").toLowerCase();
+    const location = scanLocationLabel(workspace, suggestion?.options?.cwd);
+    return [label, command, ...args, source, location, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)].filter((value) => value !== null && value !== void 0 && value !== "").map((value) => String(value)).join(" ").toLowerCase();
   }
   function normalizedFilter(query) {
     return typeof query === "string" ? query.trim().toLowerCase() : "";
@@ -2249,7 +2250,7 @@ ${confirmOverwriteText({
     if (needle === "") return groups;
     const filtered = [];
     for (const group of groups) {
-      const suggestions = group.suggestions.filter((suggestion) => searchableTextOf(suggestion).includes(needle));
+      const suggestions = group.suggestions.filter((suggestion) => searchableTextOf(suggestion, result?.workspace).includes(needle));
       if (suggestions.length > 0) filtered.push({ ...group, suggestions });
     }
     return filtered;
@@ -2288,32 +2289,67 @@ ${confirmOverwriteText({
     }
     return keys;
   }
+  function scanVisibleSelectableKeys(result, query) {
+    const groups = scanFilterGroups(result, query);
+    return scanSelectableKeys({ suggestions: groups.flatMap((group) => group.suggestions) });
+  }
   function selectedKeysAfterRescan(previousResult, previousSelected, nextResult) {
     const previousKeys = new Set(scanSelectableKeys(previousResult));
     const previousChosen = previousSelected instanceof Set ? previousSelected : new Set(Array.isArray(previousSelected) ? previousSelected : []);
     const defaults = new Set(defaultSelectedKeys(nextResult));
     return scanSelectableKeys(nextResult).filter((key) => previousKeys.has(key) ? previousChosen.has(key) : defaults.has(key));
   }
-  function scanAllSelected(result, selected) {
-    const keys = scanSelectableKeys(result);
+  function scanAllSelectedKeys(keys, selected) {
     if (keys.length === 0) return false;
     const chosen = selected instanceof Set ? selected : new Set(Array.isArray(selected) ? selected : []);
     return keys.every((key) => chosen.has(key));
   }
-  function scanStatusText(result, selectedCount, matchCount = null) {
+  function scanStatusText(result, selectedCount, { filterActive = false, visibleCount = null, hiddenSelectedCount = 0 } = {}) {
     const suggestions = suggestionsOf(result);
-    const total = suggestions.length;
+    const addable = scanSelectableKeys(result).length;
     const existing = suggestions.filter((item) => item.existing === true).length;
     const selected = Number.isFinite(selectedCount) && selectedCount > 0 ? Math.floor(selectedCount) : 0;
-    let text3 = `扫描到 ${total} 条建议 · 已存在 ${existing} 条 · 已选 ${selected} 条`;
+    let text3;
+    if (suggestions.length === 0) {
+      text3 = "没有识别到可运行的脚本或启动入口";
+    } else if (addable === 0) {
+      text3 = existing > 0 ? "这些运行方式都已在运行看板中" : "没有可添加的运行方式";
+    } else {
+      text3 = `找到 ${addable} 个可添加的运行方式 · 已选 ${selected} 个`;
+      if (hiddenSelectedCount > 0) text3 += ` · 另有 ${Math.floor(hiddenSelectedCount)} 个已选项未显示`;
+      if (existing > 0) text3 += ` · ${existing} 个已在看板中`;
+    }
     if (result?.truncated === true) text3 += " · 结果被截断，已省略部分工程";
     const diagnostics = result?.diagnostics ?? null;
     if (diagnosticCount(diagnostics?.unreadableDirs) + diagnosticCount(diagnostics?.unreadableManifests) > 0) {
       text3 += " · 部分目录或清单无法读取";
     }
     if (diagnosticCount(diagnostics?.oversizedManifests) > 0) text3 += " · 部分清单超出大小上限";
-    if (Number.isFinite(matchCount) && matchCount >= 0) text3 += ` · 匹配 ${Math.floor(matchCount)} 条`;
+    if (filterActive && Number.isFinite(visibleCount) && visibleCount >= 0) text3 += ` · 当前显示 ${Math.floor(visibleCount)} 个`;
     return text3;
+  }
+  function scanLocationLabel(workspace, cwd) {
+    const raw = typeof cwd === "string" ? cwd.trim() : "";
+    const root = typeof workspace === "string" ? workspace.trim().replace(/[\\/]+$/, "") : "";
+    const workspaceFolder = "${workspaceFolder}";
+    if (raw === "" || raw === workspaceFolder) return "项目根目录";
+    let rel = null;
+    if (raw.startsWith(`${workspaceFolder}/`) || raw.startsWith(`${workspaceFolder}\\`)) {
+      rel = raw.slice(workspaceFolder.length + 1);
+    } else if (root !== "") {
+      const normalized = raw.replace(/[\\/]+$/, "");
+      if (normalized === root) return "项目根目录";
+      const separator = root.includes("\\") ? "\\" : "/";
+      const prefix = `${root}${separator}`;
+      if (normalized.startsWith(prefix)) rel = normalized.slice(prefix.length);
+    }
+    if (rel === null) {
+      const absolute = /^([A-Za-z]:[\\/]|[\\/])/.test(raw);
+      if (!absolute) rel = raw;
+    }
+    if (rel === null) return raw;
+    const normalizedRel = rel.replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
+    return normalizedRel === "" || normalizedRel === "." ? "项目根目录" : `子目录 ${normalizedRel}`;
   }
   function failureValues(result, reasonFirst = false) {
     const values = [];
@@ -2335,17 +2371,24 @@ ${confirmOverwriteText({
     return null;
   }
   function scanFailureText(result) {
+    const reason = scanFailureReason(result);
+    return reason === null ? "识别失败，请重试" : `识别失败：${reason}`;
+  }
+  function scanFailureReason(result) {
     const mapped = mappedFailureText(result, [SCAN_FAILURE_REASON_TEXTS, SCAN_FAILURE_TEXTS, IMPORT_FAILURE_TEXTS]);
-    if (mapped !== null) return `扫描失败：${mapped}`;
+    if (mapped !== null) return mapped;
     const values = failureValues(result, true);
-    return values.length === 0 ? "扫描失败，请重试" : `扫描失败：${values.join(" / ")}`;
+    return values.length === 0 ? null : values.join(" / ");
+  }
+  function scanRetryFailureText(result) {
+    return `重新识别失败，仍显示上次结果：${scanFailureReason(result) ?? "请重试"}`;
   }
   function scanImportFailureText(result) {
     const mapped = mappedFailureText(result, [IMPORT_FAILURE_TEXTS, SCAN_FAILURE_REASON_TEXTS, SCAN_FAILURE_TEXTS]);
     const values = failureValues(result);
-    const base = mapped ?? (values.length === 0 ? "导入失败，请重试" : `导入失败：${values.join(" / ")}`);
     const added = typeof result?.added === "number" && result.added > 0 ? Math.floor(result.added) : 0;
-    const text3 = added > 0 ? `已添加 ${added} 条，剩余配置未写入：${base}` : base;
+    const cause = mapped ?? (values.length === 0 ? null : values.join(" / "));
+    const text3 = added > 0 ? `添加失败：已添加 ${added} 条，剩余配置未写入：${cause ?? "请重试"}` : cause === null ? "添加失败，请重试" : `添加失败：${cause}`;
     const notes = [];
     if (result?.restoreFailed === true || result?.inconsistent === true) {
       notes.push("文件可能未完全恢复，请重新打开编辑器核对/重新加载");
@@ -2406,21 +2449,47 @@ ${confirmOverwriteText({
   }
   function scanDisabledReason({ dirty, readOnly, busy, scanBusy }) {
     if (readOnly === true) return "当前不可写";
-    if (dirty === true) return "先保存或取消当前修改再扫描";
+    if (dirty === true) return "先保存或取消当前修改再自动识别";
     if (busy === true) return "正在保存或处理当前修改，请稍候";
-    if (scanBusy === true) return "正在处理扫描结果，请稍候";
+    if (scanBusy === true) return "正在处理识别结果，请稍候";
     return null;
   }
-  function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
+  function importSuccessNode(h, { count, busy, onDone }) {
+    return h("div", {
+      key: "import-success",
+      className: "rd-editor__banner rd-editor__banner--success",
+      "data-banner": "import-success",
+      role: "status",
+      tabIndex: -1
+    }, [
+      h(
+        "span",
+        { key: "text", className: "rd-editor__banner-text" },
+        `已添加 ${count} 个运行配置，并已自动保存。关闭此窗口后，在运行看板中选中配置，点击运行按钮即可启动。`
+      ),
+      h("button", {
+        key: "done",
+        type: "button",
+        className: "rd-button rd-editor__banner-action rd-editor-import-done",
+        "data-action": "import-done",
+        disabled: busy === true,
+        onClick: onDone
+      }, "完成")
+    ]);
+  }
+  function scanPanelNode(h, { scan, onManual, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
     const result = scan.result ?? null;
     const selected = new Set(scan.selected ?? []);
     const rawFilter = typeof scan.filter === "string" ? scan.filter : "";
     const filterActive = rawFilter.trim() !== "";
     const groups = scanFilterGroups(result, rawFilter);
-    const matchCount = filterActive && result !== null ? groups.reduce((total, group) => total + group.suggestions.length, 0) : null;
+    const visibleCount = groups.reduce((total, group) => total + group.suggestions.length, 0);
     const selectable = new Set(scanSelectableKeys(result));
+    const visibleSelectable = new Set(scanVisibleSelectableKeys(result, rawFilter));
     const selectedCount = [...selected].filter((key) => selectable.has(key)).length;
-    const allSelected = scanAllSelected(result, selected);
+    const visibleSelectedCount = [...selected].filter((key) => visibleSelectable.has(key)).length;
+    const hiddenSelectedCount = Math.max(0, selectedCount - visibleSelectedCount);
+    const allSelected = scanAllSelectedKeys([...visibleSelectable], selected);
     const busy = scan.busy === true;
     const loading = scan.loading === true;
     const suggestions = [];
@@ -2433,6 +2502,29 @@ ${confirmOverwriteText({
           const label = suggestion.label ?? suggestion.key ?? "";
           const cwd = suggestion.options?.cwd;
           const source = suggestion.source;
+          const location = scanLocationLabel(result?.workspace, cwd);
+          const main = h("span", { key: "main", className: "rd-editor__scan-main" }, [
+            h("span", { key: "head", className: "rd-editor__scan-head" }, [
+              h("span", { key: "label", className: "rd-editor__scan-label", title: existing ? suggestion.existingLabel ?? void 0 : void 0 }, label),
+              existing ? h("span", { key: "badge", className: "rd-editor__scan-badge" }, "已在看板中") : null
+            ]),
+            h("span", { key: "command-row", className: "rd-editor__scan-command-row" }, [
+              h("span", { key: "prefix", className: "rd-editor__scan-command-prefix" }, "运行命令"),
+              h("code", { key: "command", className: "rd-editor__scan-command", "data-role": "scan-command" }, scanCommandPreview(suggestion))
+            ]),
+            h("span", { key: "meta", className: "rd-editor__scan-meta" }, [
+              h("span", { key: "location" }, `位置：${location}`),
+              source ? h("span", { key: "source" }, `来源：${source}`) : null
+            ])
+          ]);
+          if (existing) {
+            return h("div", {
+              key: `item-${key || index}`,
+              className: "rd-editor__scan-item rd-editor__scan-item--existing",
+              "data-role": "scan-item",
+              "data-scan-key": key
+            }, main);
+          }
           return h("label", {
             key: `item-${key || index}`,
             className: "rd-editor__scan-item rd-switch",
@@ -2443,108 +2535,122 @@ ${confirmOverwriteText({
               key: "control",
               type: "checkbox",
               checked: selected.has(key),
-              disabled: existing || busy || key === "",
+              disabled: busy || key === "",
               "data-scan-checkbox": key,
               onChange: (event) => {
-                if (busy || existing || key === "") return;
+                if (busy || key === "") return;
                 onToggle?.(key, event.currentTarget.checked);
               }
             }),
             h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
-            h("span", { key: "main", className: "rd-editor__scan-main" }, [
-              h("span", { key: "head", className: "rd-editor__scan-head" }, [
-                h("span", { key: "label", className: "rd-editor__scan-label", title: existing ? suggestion.existingLabel ?? void 0 : void 0 }, label),
-                existing ? h("span", { key: "badge", className: "rd-editor__scan-badge" }, "已存在") : null
-              ]),
-              h("code", { key: "command", className: "rd-editor__scan-command", "data-role": "scan-command" }, scanCommandPreview(suggestion)),
-              cwd || source ? h("span", { key: "meta", className: "rd-editor__scan-meta" }, [
-                cwd ? h("span", { key: "cwd" }, `目录：${cwd}`) : null,
-                source ? h("span", { key: "source" }, `来源：${source}`) : null
-              ]) : null
-            ])
+            main
           ]);
         })
       ]));
     }
+    const hasResultItems = (result?.suggestions?.length ?? 0) > 0;
     const empty = loading !== true && result !== null && groups.length === 0;
-    const emptyText = filterActive ? "没有匹配的建议" : "没有发现可自动生成的工程配置";
+    const emptyText = hasResultItems && filterActive ? "没有符合条件的运行方式。清空搜索查看全部。" : "没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。";
     return h("div", {
       key: "scan",
       tabIndex: -1,
       className: "rd-editor__scan",
       role: "dialog",
       "aria-modal": true,
-      "aria-label": "扫描工作区",
+      "aria-label": "自动识别项目",
       "data-role": "editor-scan"
     }, [
       h(
         "div",
         { key: "head", className: "rd-editor__detail-head" },
-        h("span", { key: "title", className: "rd-editor__detail-title" }, "扫描工作区")
+        h("span", { key: "title", className: "rd-editor__detail-title" }, "自动识别项目")
       ),
       h("div", { key: "body", className: "rd-editor__scan-body" }, [
         h(
           "span",
-          { key: "status", className: "rd-editor__scan-status", "data-role": "scan-status", role: "status" },
-          loading ? "正在扫描…" : scanStatusText(result, selectedCount, matchCount)
+          { key: "subtitle", className: "rd-editor__scan-subtitle", "data-role": "scan-subtitle" },
+          "自动识别当前项目里可运行的脚本和启动入口。选中后添加，就能在运行看板里启动；只读取项目文件，不会修改源码。"
         ),
-        h("input", {
-          key: "filter",
-          type: "search",
-          className: "rd-input rd-editor__scan-filter",
-          value: rawFilter,
-          disabled: loading || busy,
-          placeholder: "筛选名称、命令、来源或类型",
-          "aria-label": "筛选扫描建议",
-          "data-role": "scan-filter",
-          onChange: (event) => onFilter?.(event.currentTarget.value)
-        }),
+        h(
+          "span",
+          { key: "status", className: "rd-editor__scan-status", "data-role": "scan-status", role: "status" },
+          loading ? "正在识别项目里可运行的内容…" : scan.error && result === null ? "识别未完成，请查看下方原因" : scanStatusText(result, selectedCount, { filterActive, visibleCount, hiddenSelectedCount })
+        ),
+        h("div", { key: "search", className: "rd-editor__scan-search" }, [
+          h("input", {
+            key: "filter",
+            type: "search",
+            className: "rd-input rd-editor__scan-filter",
+            value: rawFilter,
+            disabled: loading || busy,
+            placeholder: "搜索脚本名称、命令或目录",
+            "aria-label": "搜索脚本名称、命令或目录",
+            "data-role": "scan-filter",
+            onChange: (event) => onFilter?.(event.currentTarget.value)
+          }),
+          h("button", {
+            key: "rescan",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-rescan",
+            disabled: busy || loading,
+            onClick: () => onRescan?.()
+          }, "重新识别")
+        ]),
         h("div", { key: "toolbar", className: "rd-editor__scan-toolbar" }, [
           h("button", {
             key: "toggle-all",
             type: "button",
             className: "rd-button",
             "data-role": "scan-toggle-all",
-            title: "全选作用于全部可新增项，不受筛选影响",
-            disabled: loading || busy || selectable.size === 0,
+            title: filterActive ? "全选仅作用于当前显示项" : "全选作用于全部可新增项",
+            disabled: loading || busy || visibleSelectable.size === 0,
             onClick: () => onToggleAll?.(!allSelected)
           }, allSelected ? "取消全选" : "全选"),
           filterActive ? h("span", {
             key: "scope",
             className: "rd-editor__scan-filter-scope",
             "data-role": "scan-filter-scope"
-          }, "全选作用于全部可新增项") : null
+          }, "全选只作用于当前显示项") : null
         ]),
         scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null,
         scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null,
         ...suggestions,
-        empty ? h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, emptyText) : null
+        empty ? h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, [
+          h("span", { key: "text" }, emptyText),
+          hasResultItems && filterActive ? null : h("button", {
+            key: "manual",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-manual",
+            onClick: () => onManual?.()
+          }, "手动新建配置")
+        ]) : null
       ]),
       h("div", { key: "foot", className: "rd-editor__scan-foot" }, [
-        h("button", {
-          key: "rescan",
-          type: "button",
-          className: "rd-button",
-          "data-role": "scan-rescan",
-          disabled: busy || loading,
-          onClick: () => onRescan?.()
-        }, "重新扫描"),
-        h("button", {
-          key: "close",
-          type: "button",
-          className: "rd-button",
-          "data-role": "scan-close",
-          disabled: busy,
-          onClick: () => onClose?.()
-        }, "取消"),
-        h("button", {
-          key: "import",
-          type: "button",
-          className: "rd-button rd-button-primary",
-          "data-role": "scan-import",
-          disabled: busy || loading || selectedCount === 0,
-          onClick: () => onImport?.()
-        }, `添加所选（${selectedCount}）`)
+        h(
+          "span",
+          { key: "hint", className: "rd-editor__scan-foot-hint", "data-role": "scan-foot-hint" },
+          "添加后可在运行看板中直接启动；缺少运行环境时可在配置里调整"
+        ),
+        h("div", { key: "actions", className: "rd-editor__scan-foot-actions" }, [
+          h("button", {
+            key: "close",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-close",
+            disabled: busy,
+            onClick: () => onClose?.()
+          }, "暂不添加"),
+          h("button", {
+            key: "import",
+            type: "button",
+            className: "rd-button rd-button-primary",
+            "data-role": "scan-import",
+            disabled: busy || loading || selectedCount === 0,
+            onClick: () => onImport?.()
+          }, selectedCount > 0 ? `添加 ${selectedCount} 个运行配置` : "添加运行配置")
+        ])
       ])
     ]);
   }
@@ -2992,6 +3098,8 @@ ${confirmOverwriteText({
       const activeScan = scan ?? null;
       const scanOpen = activeScan !== null;
       const scanBusy = activeScan?.busy === true;
+      const importSuccessCount = Number.isInteger(state.importSuccess) && state.importSuccess > 0 ? state.importSuccess : 0;
+      const banner = bannerOf(state);
       const selectedId = state.selectedId;
       const [reloadConfirm, setReloadConfirm] = useState(false);
       const [closeConfirm, setCloseConfirm] = useState(false);
@@ -3073,6 +3181,12 @@ ${confirmOverwriteText({
         };
       }, [scanOpen]);
       useEffect?.(() => {
+        if (importSuccessCount <= 0 || banner !== null || state.dirty === true) return void 0;
+        const node = dialog?.current?.querySelector('[data-banner="import-success"]');
+        if (node && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
+        return void 0;
+      }, [importSuccessCount, banner]);
+      useEffect?.(() => {
         const doc = globalThis.document;
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
@@ -3092,6 +3206,11 @@ ${confirmOverwriteText({
           if (scanOpen) {
             event.preventDefault();
             event.stopPropagation();
+            const active = doc.activeElement;
+            if (active?.matches?.('[data-role="scan-filter"]') && typeof active.value === "string" && active.value !== "") {
+              onScanFilter?.("");
+              return;
+            }
             if (!scanBusy) onScanClose?.();
             return;
           }
@@ -3127,7 +3246,7 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -3354,7 +3473,7 @@ ${confirmOverwriteText({
         { id: "new", label: "新建配置", glyph: "add", run: create },
         { id: "delete", label: persisted ? "删除配置" : "丢弃草稿", glyph: "remove", blocked: !draft, run: remove },
         { id: "copy", label: "复制配置", glyph: "copy", blocked: !persisted, run: copy },
-        { id: "scan", label: "扫描工作区…", glyph: "search", blocked: scanReason !== null, hint: scanReason ?? "扫描工作区", run: () => onScanOpen?.() }
+        { id: "scan", label: "自动识别项目", glyph: "search", blocked: scanReason !== null, hint: scanReason ?? "自动识别项目", run: () => onScanOpen?.() }
       ];
       const menu = (side, actions) => menuOpen !== side ? null : h("div", {
         key: "menu",
@@ -3429,6 +3548,24 @@ ${confirmOverwriteText({
           }, { ...listActions[1], glyph: "trash" }, listActions[3]])
         ])
       ];
+      if (rows.length > 0) {
+        leftChildren.push(h("div", { key: "scan-entry", className: "rd-editor__scan-entry" }, [
+          h("button", {
+            key: "button",
+            type: "button",
+            className: "rd-button rd-editor__scan-entry-button",
+            "data-role": "editor-scan-entry",
+            disabled: disabled || scanReason !== null,
+            title: scanReason ?? "自动识别项目",
+            onClick: () => onScanOpen?.()
+          }, icon("search"), "自动识别项目"),
+          scanReason !== null ? h("span", {
+            key: "reason",
+            className: "rd-editor__scan-entry-reason",
+            "data-role": "editor-scan-entry-reason"
+          }, scanReason) : null
+        ]));
+      }
       for (const { id, row } of rows) {
         leftChildren.push(h(
           "div",
@@ -3468,7 +3605,6 @@ ${confirmOverwriteText({
         ));
       }
       const rightChildren = [];
-      const banner = bannerOf(state);
       if (banner !== null) {
         rightChildren.push(bannerNodeOf(h, {
           banner,
@@ -3480,6 +3616,13 @@ ${confirmOverwriteText({
           onOverwrite,
           onReselect,
           onSwapReload: () => setReloadConfirm(true)
+        }));
+      }
+      if (importSuccessCount > 0 && banner === null && state.dirty !== true) {
+        rightChildren.push(importSuccessNode(h, {
+          count: importSuccessCount,
+          busy,
+          onDone: () => state.dirty === true ? setCloseConfirm(true) : onClose?.()
         }));
       }
       if (reloadConfirm === true) {
@@ -3544,7 +3687,19 @@ ${confirmOverwriteText({
           onClick: () => onDuplicate(selectedId)
         }, "复制")
       ]));
-      const scanNode = activeScan ? scanPanelNode(h, { scan: activeScan, onRescan: onScanRescan, onClose: onScanClose, onToggle: onScanToggle, onToggleAll: onScanToggleAll, onFilter: onScanFilter, onImport: onScanImport }) : null;
+      const scanNode = activeScan ? scanPanelNode(h, {
+        scan: activeScan,
+        onManual: () => {
+          onScanClose?.();
+          create();
+        },
+        onRescan: onScanRescan,
+        onClose: onScanClose,
+        onToggle: onScanToggle,
+        onToggleAll: onScanToggleAll,
+        onFilter: onScanFilter,
+        onImport: onScanImport
+      }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
         h("div", { key: "left", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
         h("div", { key: "right", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
@@ -9176,37 +9331,69 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   font-size: 12px;
 }
 .rd-empty--error { color: var(--rd-err); }
-.rd-empty-new { margin-top: 8px; }
-.rd-empty-scan { margin-top: 8px; margin-left: 6px; }
-/* 扫描工作区:盖住整个编辑器,结果区自己滚动 */
+.rd-empty--guide { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; }
+.rd-empty__desc { max-width: 520px; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
+.rd-empty__desc-title { color: var(--rd-text); font-weight: 600; }
+.rd-empty__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
+.rd-empty__actions .rd-button-primary { align-self: auto; }
+.rd-empty-new, .rd-empty-scan { margin: 0; }
+/* 从项目添加运行配置:盖住整个编辑器,结果区自己滚动 */
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
-.rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
-.rd-editor__scan-filter { width: 100%; height: 30px; }
+.rd-editor__scan-subtitle, .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-search { display: flex; align-items: center; gap: 8px; }
+.rd-editor__scan-filter { flex: 1 1 auto; width: auto; height: 32px; }
+.rd-editor__scan-filter:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+  border-color: var(--dsw-alias-state-business-primary);
+}
+.rd-editor__scan .rd-button { min-height: 32px; flex: 0 0 auto; white-space: nowrap; }
+.rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
 .rd-editor__scan-toolbar { display: flex; align-items: center; gap: 8px; }
-.rd-editor__scan-toolbar .rd-button { min-height: 28px; padding-inline: 10px; }
 .rd-editor__scan-filter-scope { color: var(--rd-text-2); font-size: 12px; }
-.rd-editor__scan-error { color: var(--rd-err); font-size: 12px; white-space: pre-line; }
-.rd-editor__scan-empty { padding: 16px 0; text-align: center; color: var(--rd-text-3); font-size: 12px; }
+.rd-editor__scan-error {
+  color: var(--rd-text);
+  font-size: 12px;
+  white-space: pre-line;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--rd-err) 45%, transparent);
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-err) 8%, transparent);
+}
+.rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
 .rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
 .rd-editor__scan-group-title { font-weight: 600; font-size: 13px; }
-.rd-editor__scan-item.rd-switch { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
+.rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
 .rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
-.rd-editor__scan-item .rd-switch__track { margin-top: 3px; }
+.rd-editor__scan-item .rd-switch__track { margin-top: 3px; width: 34px; height: 19px; }
+.rd-editor__scan-item .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
+.rd-editor__scan-item input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
 .rd-editor__scan-item input:disabled + .rd-switch__track { opacity: 0.4; }
-.rd-editor__scan-item input:disabled ~ .rd-editor__scan-main { opacity: 0.65; }
 .rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .rd-editor__scan-label { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-editor__scan-badge { flex: none; padding: 0 6px; border: 1px solid var(--rd-line); border-radius: 999px; color: var(--rd-text-2); font-size: 11px; line-height: 16px; }
+.rd-editor__scan-command-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rd-editor__scan-command-prefix { flex: none; color: var(--rd-text-3); font-size: 11px; }
 .rd-editor__scan-command { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--rd-text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
-.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-3); font-size: 11px; overflow-wrap: anywhere; }
-.rd-editor__scan-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
+.rd-editor__scan-foot { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-foot-hint { flex: 1 1 240px; min-width: 0; color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-foot-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .rd-editor__scan-foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
-.rd-editor__scan-foot [data-role=scan-rescan] { margin-inline-end: auto; }
+.rd-editor .rd-editor__banner--success {
+  background: color-mix(in srgb, var(--rd-ok) 12%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--rd-ok) 45%, transparent);
+}
+.rd-editor .rd-editor__banner--success:focus-visible { outline: 2px solid var(--rd-ok); outline-offset: -2px; }
+.rd-editor__scan-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 12px 4px; }
+.rd-editor__scan-entry-button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.rd-editor__scan-entry-reason { color: var(--rd-text-3); font-size: 12px; line-height: 18px; }
 @media (max-width: 700px) {
   .rd-editor__scan-body { padding: 12px 16px; }
   .rd-editor__scan-foot { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .rd-editor__scan-foot-actions { width: 100%; margin-left: 0; }
 }
 /* 右键菜单:radius 6px、4px 内边距、项 24px */
 .rd-menu {
@@ -11664,7 +11851,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return;
           }
           const selectedKeys = keepPrevious === true ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result) : defaultSelectedKeys(result);
-          pageSession.editorScan = result?.ok === true ? { ...scan, loading: false, result, selected: new Set(selectedKeys), error: null, notice: null } : { ...scan, loading: false, error: scanFailureText(result), notice: null };
+          const retryFailed = keepPrevious === true && previous?.result !== null && previous?.result !== void 0;
+          pageSession.editorScan = result?.ok === true ? { ...scan, loading: false, result, selected: new Set(selectedKeys), error: null, notice: null } : {
+            ...scan,
+            loading: false,
+            result: retryFailed ? previous.result : null,
+            selected: new Set(retryFailed ? previous.selected ?? [] : []),
+            error: retryFailed ? scanRetryFailureText(result) : scanFailureText(result),
+            notice: null
+          };
           renderEditorOverlayRef.current();
         };
         const openEditorScan = () => runEditorScan();
@@ -11690,9 +11885,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const toggleAllEditorScan = (checked) => {
           const scan = pageSession.editorScan;
           if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
-          const keys = scanSelectableKeys(scan.result);
+          const keys = scanVisibleSelectableKeys(scan.result, scan.filter);
           if (keys.length === 0) return;
-          pageSession.editorScan = { ...scan, selected: new Set(checked === true ? keys : []), notice: null };
+          const selected = new Set(scan.selected ?? []);
+          for (const key of keys) {
+            if (checked === true) selected.add(key);
+            else selected.delete(key);
+          }
+          pageSession.editorScan = { ...scan, selected, notice: null };
           renderEditorOverlayRef.current();
         };
         const filterEditorScan = (value) => {
@@ -11757,10 +11957,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (result?.ok === true) {
             if (added > 0) {
               if (replaced !== null) {
-                pageSession.editorState = replaced;
+                pageSession.editorState = { ...replaced, importSuccess: added };
                 pageSession.editorScan = null;
               } else {
-                pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 条配置，但重新打开编辑器失败，请重新打开编辑器` };
+                pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 个运行配置，但重新打开编辑器失败，请重新打开编辑器` };
               }
               renderEditorOverlayRef.current();
               return;
@@ -11824,7 +12024,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (!now || now.readOnly || pageSession.editorBusy) return;
               const drafts = new Map(now.drafts);
               if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft());
-              pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: "create", saveError: null };
+              pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: "create", saveError: null, importSuccess: 0 };
               renderEditorOverlayRef.current();
             },
             onDelete: deleteEditorConfig,
@@ -11834,7 +12034,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (draft === void 0 || now.selectedId !== configId) return;
               const drafts = new Map(now.drafts);
               drafts.set(configId, applyEdit(draft, patch));
-              pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId) };
+              pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 };
               pageSession.editorRenderQueued = false;
               renderEditorOverlayRef.current();
             },
@@ -13356,31 +13556,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 ]) : null,
                 state.loaded === null ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
                 storeCorrupted ? null : sequenceNodes,
-                emptyState ? h("div", { className: "rd-empty" }, [
-                  storeCorrupted ? null : "当前工作区没有配置",
-                  h("button", {
-                    key: "empty-new",
-                    type: "button",
-                    className: "rd-button rd-empty-new",
-                    "data-role": "empty-new",
-                    disabled: newBlocked !== null,
-                    title: newBlocked ?? void 0,
-                    onClick: () => void openEditor("empty-state")
-                  }, toolIcon("add"), "新建配置"),
-                  h("button", {
-                    key: "empty-scan",
-                    type: "button",
-                    className: "rd-button rd-empty-scan",
-                    "data-role": "empty-scan",
-                    disabled: newBlocked !== null,
-                    title: newBlocked ?? "扫描工作区并批量添加运行配置",
-                    onClick: () => {
-                      void (async () => {
-                        await openEditor("empty-state");
-                        if (pageSession.editorState !== null) await openEditorScanRef.current?.();
-                      })();
-                    }
-                  }, toolIcon("search"), "扫描工作区")
+                emptyState ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
+                  storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, [
+                    h("strong", { key: "title", className: "rd-empty__desc-title" }, "还没有运行配置。"),
+                    "运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。"
+                  ]),
+                  h("div", { key: "actions", className: "rd-empty__actions" }, [
+                    h("button", {
+                      key: "empty-scan",
+                      type: "button",
+                      className: "rd-button rd-button-primary rd-empty-scan",
+                      "data-role": "empty-scan",
+                      disabled: newBlocked !== null,
+                      title: newBlocked ?? "自动识别当前项目并批量添加运行配置",
+                      onClick: () => {
+                        void (async () => {
+                          await openEditor("empty-state");
+                          if (pageSession.editorState !== null) await openEditorScanRef.current?.();
+                        })();
+                      }
+                    }, toolIcon("search"), "自动识别项目"),
+                    h("button", {
+                      key: "empty-new",
+                      type: "button",
+                      className: "rd-button rd-empty-new",
+                      "data-role": "empty-new",
+                      disabled: newBlocked !== null,
+                      title: newBlocked ?? void 0,
+                      onClick: () => void openEditor("empty-state")
+                    }, toolIcon("add"), "手动新建")
+                  ])
                 ]) : null
               ),
               storeCorrupted ? null : otherNodes,

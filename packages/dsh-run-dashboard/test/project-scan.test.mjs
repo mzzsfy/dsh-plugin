@@ -1656,8 +1656,8 @@ test('key 稳定且同批 label 不区分大小写去重', async (t) => {
   assert.equal(new Set(first.suggestions.map((item) => item.key)).size, 2)
   const labels = first.suggestions.map((item) => item.label)
   assert.equal(new Set(labels.map((label) => label.toLowerCase())).size, 2)
-  assert.ok(labels.includes('Node.js: dev (.)'))
-  assert.ok(labels.includes('Node.js: DEV (.) (2)'))
+  assert.ok(labels.includes('Node.js: dev'))
+  assert.ok(labels.includes('Node.js: DEV (2)'))
 })
 
 test('annotateSuggestions 标注语义已存在并避让名称', () => {
@@ -1666,7 +1666,7 @@ test('annotateSuggestions 标注语义已存在并避让名称', () => {
     {
       key: 'node:package.json:dev',
       kind: 'node',
-      label: 'Node.js: dev (.)',
+      label: 'Node.js: dev',
       command: 'pnpm',
       args: ['run', 'dev'],
       options: { cwd: rootCwd, env: {} },
@@ -1675,7 +1675,7 @@ test('annotateSuggestions 标注语义已存在并避让名称', () => {
     {
       key: 'node:package.json:build',
       kind: 'node',
-      label: 'Node.js: build (.)',
+      label: 'Node.js: build',
       command: 'pnpm',
       args: ['run', 'build'],
       options: { cwd: rootCwd, env: {} },
@@ -1684,7 +1684,7 @@ test('annotateSuggestions 标注语义已存在并避让名称', () => {
     {
       key: 'node:package.json:start',
       kind: 'node',
-      label: 'Node.js: start (.)',
+      label: 'Node.js: start',
       command: 'pnpm',
       args: ['run', 'start'],
       options: { cwd: rootCwd, env: {} },
@@ -1713,8 +1713,8 @@ test('annotateSuggestions 标注语义已存在并避让名称', () => {
     },
     {
       configId: 'c2',
-      label: 'Node.js: dev (.)',
-      task: { taskLabel: 'Node.js: dev (.)', command: 'elsewhere', args: [] },
+      label: 'Node.js: dev',
+      task: { taskLabel: 'Node.js: dev', command: 'elsewhere', args: [] },
     },
     {
       configId: 'c3',
@@ -1722,7 +1722,7 @@ test('annotateSuggestions 标注语义已存在并避让名称', () => {
       task: { taskLabel: 'Node start', command: 'pnpm', args: ['run', 'start'] },
     },
   ]
-  const tasks = [{ label: 'NODE.JS: BUILD (.)' }]
+  const tasks = [{ label: 'NODE.JS: BUILD' }]
   const annotated = annotateSuggestions({ suggestions, configs, tasks })
   assert.equal(annotated.length, 4)
   const map = byKey(annotated)
@@ -1737,26 +1737,26 @@ test('annotateSuggestions 标注语义已存在并避让名称', () => {
   const configConflict = map.get('node:package.json:dev')
   assert.equal(configConflict.existing, false)
   assert.equal(configConflict.selected, true)
-  assert.equal(configConflict.label, 'Node.js: dev (.) 副本')
+  assert.equal(configConflict.label, 'Node.js: dev 副本')
 
   const taskConflict = map.get('node:package.json:build')
   assert.equal(taskConflict.existing, false)
   assert.equal(taskConflict.selected, true)
-  assert.equal(taskConflict.label, 'Node.js: build (.) 副本')
+  assert.equal(taskConflict.label, 'Node.js: build 副本')
 
   const defaultCwdExisting = map.get('node:package.json:start')
   assert.equal(defaultCwdExisting.existing, true)
   assert.equal(defaultCwdExisting.selected, false)
   assert.equal(defaultCwdExisting.existingConfigId, 'c3')
   assert.equal(defaultCwdExisting.existingLabel, 'Node start')
-  assert.equal(defaultCwdExisting.label, 'Node.js: start (.)')
+  assert.equal(defaultCwdExisting.label, 'Node.js: start')
 })
 
 test('annotateSuggestions 处理同批重名且不丢建议', () => {
   const make = (key) => ({
     key,
     kind: 'node',
-    label: 'Node.js: dev (.)',
+    label: 'Node.js: dev',
     command: 'node',
     args: ['a.js'],
     options: { cwd: null, env: {} },
@@ -1770,7 +1770,7 @@ test('annotateSuggestions 处理同批重名且不丢建议', () => {
   assert.equal(annotated.length, 3)
   assert.deepEqual(
     annotated.map((item) => item.label),
-    ['Node.js: dev (.)', 'Node.js: dev (.) 副本', 'Node.js: dev (.) 副本 2'],
+    ['Node.js: dev', 'Node.js: dev 副本', 'Node.js: dev 副本 2'],
   )
   assert.ok(annotated.every((item) => item.existing === false && item.selected === true))
 })

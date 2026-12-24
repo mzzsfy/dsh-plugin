@@ -1,4 +1,4 @@
-// 扫描工作区结果的纯逻辑:只做分组、文案与默认勾选,不依赖 DOM 或 Node。
+// 从项目添加运行配置的纯逻辑:只做分组、文案与默认勾选,不依赖 DOM 或 Node。
 
 import { formatArguments } from './argument-line.js'
 
@@ -21,9 +21,9 @@ export const SCAN_KIND_LABELS = Object.freeze({
 const KIND_ORDER = Object.freeze(Object.keys(SCAN_KIND_LABELS))
 
 const IMPORT_FAILURE_TEXTS = Object.freeze({
-  'scan-selection-changed': '扫描结果已变化，请重新扫描',
-  'label-taken': '配置名冲突，请重新扫描',
-  'keys-required': '没有可导入的建议，请重新选择',
+  'scan-selection-changed': '识别结果已变化，请重新识别',
+  'label-taken': '配置名冲突，请重新识别',
+  'keys-required': '没有可添加的运行方式，请重新选择',
   'config/conflict': '配置已被其他修改，请重新打开编辑器后再试',
   'config/externally-modified': '配置已被其他修改，请重新打开编辑器后再试',
   'config/stale-revision': '配置已被其他修改，请重新打开编辑器后再试',
@@ -73,13 +73,14 @@ export function scanCommandPreview(suggestion) {
   return [commandText, argsText].filter(text => text !== '').join(' ')
 }
 
-function searchableTextOf(suggestion) {
+function searchableTextOf(suggestion, workspace) {
   const kind = typeof suggestion?.kind === 'string' && suggestion.kind !== '' ? suggestion.kind : 'unknown'
   const label = suggestion?.label ?? suggestion?.key ?? ''
   const command = typeof suggestion?.command === 'string' ? suggestion.command : ''
   const args = Array.isArray(suggestion?.args) ? suggestion.args : []
   const source = suggestion?.source ?? ''
-  return [label, command, ...args, source, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)]
+  const location = scanLocationLabel(workspace, suggestion?.options?.cwd)
+  return [label, command, ...args, source, location, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)]
     .filter(value => value !== null && value !== undefined && value !== '')
     .map(value => String(value))
     .join(' ')
@@ -96,7 +97,7 @@ export function scanFilterGroups(result, query) {
   if (needle === '') return groups
   const filtered = []
   for (const group of groups) {
-    const suggestions = group.suggestions.filter(suggestion => searchableTextOf(suggestion).includes(needle))
+    const suggestions = group.suggestions.filter(suggestion => searchableTextOf(suggestion, result?.workspace).includes(needle))
     if (suggestions.length > 0) filtered.push({ ...group, suggestions })
   }
   return filtered
@@ -139,6 +140,11 @@ export function scanSelectableKeys(result) {
   return keys
 }
 
+export function scanVisibleSelectableKeys(result, query) {
+  const groups = scanFilterGroups(result, query)
+  return scanSelectableKeys({ suggestions: groups.flatMap(group => group.suggestions) })
+}
+
 export function selectedKeysAfterRescan(previousResult, previousSelected, nextResult) {
   const previousKeys = new Set(scanSelectableKeys(previousResult))
   const previousChosen = previousSelected instanceof Set
@@ -150,27 +156,63 @@ export function selectedKeysAfterRescan(previousResult, previousSelected, nextRe
   ))
 }
 
-export function scanAllSelected(result, selected) {
-  const keys = scanSelectableKeys(result)
+export function scanAllSelectedKeys(keys, selected) {
   if (keys.length === 0) return false
   const chosen = selected instanceof Set ? selected : new Set(Array.isArray(selected) ? selected : [])
   return keys.every(key => chosen.has(key))
 }
 
-export function scanStatusText(result, selectedCount, matchCount = null) {
+export function scanAllSelected(result, selected) {
+  return scanAllSelectedKeys(scanSelectableKeys(result), selected)
+}
+
+export function scanStatusText(result, selectedCount, { filterActive = false, visibleCount = null, hiddenSelectedCount = 0 } = {}) {
   const suggestions = suggestionsOf(result)
-  const total = suggestions.length
+  const addable = scanSelectableKeys(result).length
   const existing = suggestions.filter(item => item.existing === true).length
   const selected = Number.isFinite(selectedCount) && selectedCount > 0 ? Math.floor(selectedCount) : 0
-  let text = `扫描到 ${total} 条建议 · 已存在 ${existing} 条 · 已选 ${selected} 条`
+  let text
+  if (suggestions.length === 0) {
+    text = '没有识别到可运行的脚本或启动入口'
+  } else if (addable === 0) {
+    text = existing > 0 ? '这些运行方式都已在运行看板中' : '没有可添加的运行方式'
+  } else {
+    text = `找到 ${addable} 个可添加的运行方式 · 已选 ${selected} 个`
+    if (hiddenSelectedCount > 0) text += ` · 另有 ${Math.floor(hiddenSelectedCount)} 个已选项未显示`
+    if (existing > 0) text += ` · ${existing} 个已在看板中`
+  }
   if (result?.truncated === true) text += ' · 结果被截断，已省略部分工程'
   const diagnostics = result?.diagnostics ?? null
   if (diagnosticCount(diagnostics?.unreadableDirs) + diagnosticCount(diagnostics?.unreadableManifests) > 0) {
     text += ' · 部分目录或清单无法读取'
   }
   if (diagnosticCount(diagnostics?.oversizedManifests) > 0) text += ' · 部分清单超出大小上限'
-  if (Number.isFinite(matchCount) && matchCount >= 0) text += ` · 匹配 ${Math.floor(matchCount)} 条`
+  if (filterActive && Number.isFinite(visibleCount) && visibleCount >= 0) text += ` · 当前显示 ${Math.floor(visibleCount)} 个`
   return text
+}
+
+export function scanLocationLabel(workspace, cwd) {
+  const raw = typeof cwd === 'string' ? cwd.trim() : ''
+  const root = typeof workspace === 'string' ? workspace.trim().replace(/[\\/]+$/, '') : ''
+  const workspaceFolder = '${workspaceFolder}'
+  if (raw === '' || raw === workspaceFolder) return '项目根目录'
+  let rel = null
+  if (raw.startsWith(`${workspaceFolder}/`) || raw.startsWith(`${workspaceFolder}\\`)) {
+    rel = raw.slice(workspaceFolder.length + 1)
+  } else if (root !== '') {
+    const normalized = raw.replace(/[\\/]+$/, '')
+    if (normalized === root) return '项目根目录'
+    const separator = root.includes('\\') ? '\\' : '/'
+    const prefix = `${root}${separator}`
+    if (normalized.startsWith(prefix)) rel = normalized.slice(prefix.length)
+  }
+  if (rel === null) {
+    const absolute = /^([A-Za-z]:[\\/]|[\\/])/.test(raw)
+    if (!absolute) rel = raw
+  }
+  if (rel === null) return raw
+  const normalizedRel = rel.replaceAll('\\', '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '')
+  return normalizedRel === '' || normalizedRel === '.' ? '项目根目录' : `子目录 ${normalizedRel}`
 }
 
 function failureValues(result, reasonFirst = false) {
@@ -195,18 +237,29 @@ function mappedFailureText(result, tables) {
 }
 
 export function scanFailureText(result) {
+  const reason = scanFailureReason(result)
+  return reason === null ? '识别失败，请重试' : `识别失败：${reason}`
+}
+
+function scanFailureReason(result) {
   const mapped = mappedFailureText(result, [SCAN_FAILURE_REASON_TEXTS, SCAN_FAILURE_TEXTS, IMPORT_FAILURE_TEXTS])
-  if (mapped !== null) return `扫描失败：${mapped}`
+  if (mapped !== null) return mapped
   const values = failureValues(result, true)
-  return values.length === 0 ? '扫描失败，请重试' : `扫描失败：${values.join(' / ')}`
+  return values.length === 0 ? null : values.join(' / ')
+}
+
+export function scanRetryFailureText(result) {
+  return `重新识别失败，仍显示上次结果：${scanFailureReason(result) ?? '请重试'}`
 }
 
 export function scanImportFailureText(result) {
   const mapped = mappedFailureText(result, [IMPORT_FAILURE_TEXTS, SCAN_FAILURE_REASON_TEXTS, SCAN_FAILURE_TEXTS])
   const values = failureValues(result)
-  const base = mapped ?? (values.length === 0 ? '导入失败，请重试' : `导入失败：${values.join(' / ')}`)
   const added = typeof result?.added === 'number' && result.added > 0 ? Math.floor(result.added) : 0
-  const text = added > 0 ? `已添加 ${added} 条，剩余配置未写入：${base}` : base
+  const cause = mapped ?? (values.length === 0 ? null : values.join(' / '))
+  const text = added > 0
+    ? `添加失败：已添加 ${added} 条，剩余配置未写入：${cause ?? '请重试'}`
+    : (cause === null ? '添加失败，请重试' : `添加失败：${cause}`)
   const notes = []
   if (result?.restoreFailed === true || result?.inconsistent === true) {
     notes.push('文件可能未完全恢复，请重新打开编辑器核对/重新加载')

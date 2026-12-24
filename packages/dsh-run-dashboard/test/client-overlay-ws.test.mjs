@@ -269,7 +269,7 @@ test('ACC-WS-47 两者同时损坏且零配置:置灰的新建入口照常显示
   assert.ok(emptyNew !== null, '零配置时保留置灰的新建入口')
   assert.equal(emptyNew.disabled, true)
   assert.equal(emptyNew.getAttribute('title'), '运行记录文件损坏，修复后重新加载再新建')
-  assert.doesNotMatch(plugin.document.querySelector('.rd-list')?.textContent ?? '', /当前工作区没有配置/, '零配置那句不显示')
+  assert.doesNotMatch(plugin.document.querySelector('.rd-list')?.textContent ?? '', /还没有运行配置/, '零配置空态标题不显示')
 })
 
 // ---------- ACC-WS-31 文件级损坏 ----------
