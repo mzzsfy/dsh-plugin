@@ -161,15 +161,26 @@ test('趋势图时间范围:默认 24 小时,切换 7 天后重绘更长的历�
   assert.deepEqual(await buttons.allTextContents(), ['24 小时', '7 天', '30 天'])
   assert.equal(await buttons.nth(0).getAttribute('aria-pressed'), 'true')
   const before = await trend.locator('.up-trend__chart').first().locator('polyline').getAttribute('points')
+  const beforeCount = before.trim().split(/\s+/).length
+  assert.ok(beforeCount > 100, '默认 24 小时范围保留全部 10 分钟原始点')
   await buttons.nth(1).click()
   assert.equal(await buttons.nth(1).getAttribute('aria-pressed'), 'true')
-  await page.waitForFunction(({ index }) => {
+  await page.waitForFunction(({ index, minimum }) => {
     const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
     const line = cards[index].querySelector('.up-trend__chart polyline')
-    return line !== null && line.getAttribute('points').trim().split(/\s+/).length > 100
-  }, { index: 0 })
+    return line !== null && line.getAttribute('points').trim().split(/\s+/).length > minimum
+  }, { index: 0, minimum: beforeCount })
   const after = await trend.locator('.up-trend__chart').first().locator('polyline').getAttribute('points')
-  assert.ok(after.trim().split(/\s+/).length > before.trim().split(/\s+/).length, '切换长范围后应绘制更多采样点')
+  const afterCount = after.trim().split(/\s+/).length
+  assert.ok(afterCount > beforeCount, '切换长范围后应绘制更多采样点')
+  assert.ok(afterCount > beforeCount + 100, '长范围包含 24 小时外的小时点')
+  const xs = after.trim().split(/\s+/).map((pair) => Number(pair.split(',')[0]))
+  // 7 天范围只比 24 小时范围多出更早的小时点,故点数差即 24 小时原始段起点索引。
+  const rawStart = afterCount - beforeCount
+  const boundaryRatio = (xs[rawStart] - xs[0]) / (xs[xs.length - 1] - xs[0])
+  assert.ok(boundaryRatio > 0.8, '7 天图按真实时间铺开，24 小时原始段起点约位于 6/7 处')
+  const rawWidthRatio = (xs[xs.length - 1] - xs[rawStart]) / (xs[xs.length - 1] - xs[0])
+  assert.ok(rawWidthRatio > 0.1 && rawWidthRatio < 0.2, '24 小时原始段约占 7 天时间轴 1/7 宽度')
   await buttons.nth(0).click()
   assert.deepEqual(pageErrors, [])
 })
@@ -193,6 +204,36 @@ test('趋势图键盘浏览:聚焦后显示采样点提示,方向键切换前一
     return node !== null && node.textContent !== previous
   }, { index: 0, previous: firstTip })
   assert.notEqual(await tip.textContent(), firstTip)
+  assert.deepEqual(pageErrors, [])
+})
+
+test('趋势图变化量视图:悬停提示采样间隔,差值不按间隔归一', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  await page.mouse.move(1, 1)
+  await card.hover()
+  const trend = card.locator('.up-trend')
+  await trend.waitFor({ state: 'visible' })
+  const modes = trend.locator('.up-trend__modes button')
+  assert.equal(await modes.nth(1).getAttribute('title'), '变化量为相邻采样点差值,不按采样间隔归一')
+  await modes.nth(1).click()
+  const chart = trend.locator('.up-chart').first()
+  await chart.focus()
+  const tip = chart.locator('.up-chart__tip')
+  await tip.waitFor({ state: 'visible' })
+  assert.match(await tip.textContent(), /采样间隔 10 分钟/)
+  await trend.locator('.up-trend__ranges button').nth(1).click()
+  await page.waitForFunction(({ index }) => {
+    const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+    return cards[index].querySelectorAll('.up-chart__bar').length > 200
+  }, { index: 0 })
+  await chart.focus()
+  await page.keyboard.press('Home')
+  await page.waitForFunction(({ index }) => {
+    const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+    const node = cards[index].querySelector('.up-chart__tip')
+    return node !== null && node.textContent.includes('采样间隔 1 小时')
+  }, { index: 0 })
+  await modes.nth(0).click()
   assert.deepEqual(pageErrors, [])
 })
 

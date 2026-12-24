@@ -404,6 +404,22 @@ window.__ModuleLoader__.load({
       return points[index]
     }
 
+    function nearestTrendIndex(points, x) {
+      if (!Array.isArray(points) || points.length === 0 || !Number.isFinite(x)) return null
+      let nearest = null
+      let nearestDistance = Infinity
+      for (let index = 0; index < points.length; index += 1) {
+        const pointX = points[index] && points[index].x
+        if (!Number.isFinite(pointX)) continue
+        const distance = Math.abs(pointX - x)
+        if (distance < nearestDistance) {
+          nearest = index
+          nearestDistance = distance
+        }
+      }
+      return nearest
+    }
+
     function computeDiffSeries(points) {
       const series = []
       for (let index = 1; index < points.length; index += 1) {
@@ -425,7 +441,7 @@ window.__ModuleLoader__.load({
       return { min, max }
     }
 
-    // 趋势几何:series -> SVG 坐标 + 整齐 Y 轴刻度 + 最多五个 X 轴刻度;差值模式强制零点入域
+    // 趋势几何:series -> SVG 坐标 + 整齐 Y 轴刻度 + 最多五个 X 轴时间刻度;差值模式强制零点入域
     function computeTrendGeometry(points, mode, width, height, pad) {
       if (!Array.isArray(points)) return null
       const usable = points.filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
@@ -456,9 +472,14 @@ window.__ModuleLoader__.load({
       min = tickValues[0]
       max = tickValues[tickValues.length - 1]
       const yOf = (value) => plotTop + ((max - value) / (max - min)) * plotHeight
-      const stepX = plotWidth / (series.length - 1)
+      const firstTime = series[0].t
+      const lastTime = series[series.length - 1].t
+      const timeSpan = lastTime - firstTime
+      const xOf = (t, index) => timeSpan > 0
+        ? plotLeft + ((t - firstTime) / timeSpan) * plotWidth
+        : plotLeft + (index / (series.length - 1)) * plotWidth
       const plotted = series.map((point, index) => ({
-        x: plotLeft + index * stepX,
+        x: xOf(point.t, index),
         y: yOf(trendNumber(point.v)),
         v: trendNumber(point.v),
         t: point.t,
@@ -466,13 +487,24 @@ window.__ModuleLoader__.load({
       }))
       const xTickCount = Math.min(TREND_X_TICK_LIMIT, series.length)
       const xTicks = []
-      for (let tickIndex = 0; tickIndex < xTickCount; tickIndex += 1) {
-        const seriesIndex = Math.round((tickIndex * (series.length - 1)) / (xTickCount - 1))
-        xTicks.push({
-          t: series[seriesIndex].t,
-          x: plotLeft + (seriesIndex / (series.length - 1)) * plotWidth,
-          anchor: tickIndex === 0 ? 'start' : tickIndex === xTickCount - 1 ? 'end' : 'middle',
-        })
+      if (timeSpan > 0) {
+        for (let tickIndex = 0; tickIndex < xTickCount; tickIndex += 1) {
+          const fraction = xTickCount === 1 ? 0 : tickIndex / (xTickCount - 1)
+          xTicks.push({
+            t: firstTime + timeSpan * fraction,
+            x: plotLeft + fraction * plotWidth,
+            anchor: tickIndex === 0 ? 'start' : tickIndex === xTickCount - 1 ? 'end' : 'middle',
+          })
+        }
+      } else {
+        for (let tickIndex = 0; tickIndex < xTickCount; tickIndex += 1) {
+          const seriesIndex = Math.round((tickIndex * (series.length - 1)) / (xTickCount - 1))
+          xTicks.push({
+            t: series[seriesIndex].t,
+            x: xOf(series[seriesIndex].t, seriesIndex),
+            anchor: tickIndex === 0 ? 'start' : tickIndex === xTickCount - 1 ? 'end' : 'middle',
+          })
+        }
       }
       return {
         width,
@@ -912,24 +944,50 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function summaryOf(points) {
-      const values = (Array.isArray(points) ? points : [])
-        .map((point) => trendNumber(point && point.v))
-        .filter((value) => value !== null)
-      if (values.length === 0) return null
+    // 均值:等间隔采样保持样本算术均值;非等间隔按采样时间梯形加权,消除密集时段偏斜;
+    // 时间信息缺失、逆序或零跨度时回落样本算术均值。
+    function summaryOf(points, options) {
+      const items = (Array.isArray(points) ? points : [])
+        .map((point) => ({ t: trendNumber(point && point.t), v: trendNumber(point && point.v) }))
+        .filter((item) => item.v !== null)
+      if (items.length === 0) return null
       let min = Infinity
       let max = -Infinity
       let sum = 0
-      for (const value of values) {
+      for (const item of items) {
+        const value = item.v
         if (value < min) min = value
         if (value > max) max = value
         sum += value
       }
       let totalChange = 0
-      for (let index = 1; index < values.length; index += 1) totalChange += values[index] - values[index - 1]
-      const first = values[0]
-      const changePct = values.length > 1 && first !== 0 ? (totalChange / Math.abs(first)) * PERCENT_BASE : null
-      return { latest: values[values.length - 1], avg: sum / values.length, min, max, totalChange, changePct }
+      for (let index = 1; index < items.length; index += 1) totalChange += items[index].v - items[index - 1].v
+      const first = items[0].v
+      const changePct = items.length > 1 && first !== 0 ? (totalChange / Math.abs(first)) * PERCENT_BASE : null
+      let avg = sum / items.length
+      const firstTime = items[0].t
+      const lastTime = items[items.length - 1].t
+      const timeWeighted = !(options && options.timeWeighted === false)
+      if (timeWeighted && Number.isFinite(firstTime) && Number.isFinite(lastTime) && lastTime > firstTime) {
+        let monotonic = true
+        let uniform = true
+        const firstStep = items[1].t - firstTime
+        for (let index = 1; index < items.length; index += 1) {
+          if (!Number.isFinite(items[index].t) || items[index].t < items[index - 1].t) {
+            monotonic = false
+            break
+          }
+          if (index > 1 && items[index].t - items[index - 1].t !== firstStep) uniform = false
+        }
+        if (monotonic && !uniform) {
+          let area = 0
+          for (let index = 1; index < items.length; index += 1) {
+            area += ((items[index - 1].v + items[index].v) / 2) * (items[index].t - items[index - 1].t)
+          }
+          avg = area / (lastTime - firstTime)
+        }
+      }
+      return { latest: items[items.length - 1].v, avg, min, max, totalChange, changePct }
     }
     /* LOGIC-END */
 
@@ -1956,7 +2014,11 @@ function TrendChart(props) {
     [chartPoints, mode, width, height, padding],
   )
   const absoluteSummary = useMemo(() => summaryOf(chartPoints), [chartPoints])
-  const plottedSummary = useMemo(() => summaryOf(geometry ? geometry.points : []), [geometry])
+  // 变化量按相邻采样点差值口径展示,均值取显示差值的算术平均,不做时间加权。
+  const plottedSummary = useMemo(
+    () => summaryOf(geometry ? geometry.points : [], { timeWeighted: false }),
+    [geometry],
+  )
   const last = chartPoints.length > 0 ? chartPoints[chartPoints.length - 1] : null
   const previous = chartPoints.length > 1 ? chartPoints[chartPoints.length - 2] : null
   const latestDelta = last !== null && previous !== null ? trendNumber(last.v) - trendNumber(previous.v) : null
@@ -1986,6 +2048,7 @@ function TrendChart(props) {
     h('button', {
       className: 'up-btn up-btn--small',
       'aria-pressed': mode === 'diff',
+      title: '变化量为相邻采样点差值,不按采样间隔归一',
       onClick: () => { setMode('diff'); setActive(null) },
     }, '变化量'),
   )
@@ -2034,6 +2097,9 @@ function TrendChart(props) {
   const previousValue = activePoint !== null && mode === 'abs' && activePoint.index > 0
     ? geometry.points[activePoint.index - 1].v
     : null
+  const previousTime = activePoint !== null && mode === 'diff'
+    ? chartPoints[activePoint.index].t
+    : null
   const tooltipBelow = activePoint !== null && activePoint.y / height < 0.5
 
   function hoverIndex(event) {
@@ -2041,8 +2107,7 @@ function TrendChart(props) {
     if (!(bounds.width > 0)) return null
     const x = ((event.clientX - bounds.left) / bounds.width) * width
     if (x < geometry.plot.left || x > geometry.plot.left + geometry.plot.width) return null
-    const ratio = (x - geometry.plot.left) / geometry.plot.width
-    return Math.max(0, Math.min(geometry.points.length - 1, Math.round(ratio * (geometry.points.length - 1))))
+    return nearestTrendIndex(geometry.points, x)
   }
 
   function keyIndex(event) {
@@ -2199,6 +2264,10 @@ function TrendChart(props) {
             previousValue !== null
               ? h('div', { className: 'up-chart__tip-delta' },
                   '较前值 ' + formatTrendDelta(activePoint.v - previousValue, unit))
+              : null,
+            previousTime !== null && Number.isFinite(previousTime)
+              ? h('div', { className: 'up-chart__tip-delta' },
+                  '采样间隔 ' + formatDuration(activePoint.t - previousTime))
               : null,
           )
         : null,

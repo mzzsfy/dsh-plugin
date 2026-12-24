@@ -18,6 +18,7 @@ function clientLogic() {
       + '; return { computeTrendGeometry, computeDiffSeries, summaryOf, formatTrendValue, formatTrendDelta,'
       + ' formatAxisTime, formatAgo, formatDuration, unitOfSequence, buildOverview,'
       + ' forecastQuota, forecastBalance, forecastNotes, buildTrendCsv, formatResetCountdown, activeTrendPoint,'
+      + ' nearestTrendIndex,'
       + ' trendRangeOptions, filterTrendPoints, niceTickValues, formatAxisValue, thresholdMarkerOf,'
       + ' cycleAverages, balanceAmountText, normalizeCurrency, balanceSuffix, balanceCurrencyOfSuffix,'
       + ' balanceEntriesOf, balanceAmountsByCurrency, trendSequenceList };',
@@ -95,11 +96,58 @@ test('趋势几何:绝对值零值序列不出现负向刻度', () => {
   assert.ok(geometry.yTicks.every((tick) => tick.value >= 0))
 })
 
-test('趋势几何:X 轴最多五个刻度且首尾贴边', () => {
+test('趋势几何:X 轴最多五个按时间等分的刻度且首尾贴边', () => {
   const points = Array.from({ length: 6 }, (_, index) => ({ t: index * HOUR, v: index }))
   const geometry = logic.computeTrendGeometry(points, 'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 })
-  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [0, HOUR, 3 * HOUR, 4 * HOUR, 5 * HOUR])
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [0, 1.25 * HOUR, 2.5 * HOUR, 3.75 * HOUR, 5 * HOUR])
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.x), [20, 62.5, 105, 147.5, 190])
   assert.deepEqual(geometry.xTicks.map((tick) => tick.anchor), ['start', 'middle', 'middle', 'middle', 'end'])
+})
+
+test('趋势几何:混合精度按真实采样时间映射 X 轴', () => {
+  const points = []
+  for (let t = 0; t < 6 * DAY; t += HOUR) points.push({ t, v: t / HOUR })
+  for (let t = 6 * DAY; t <= 7 * DAY; t += 10 * MINUTE) points.push({ t, v: t / HOUR })
+  const geometry = logic.computeTrendGeometry(points, 'abs', 700, 100, { left: 0, right: 0, top: 0, bottom: 0 })
+  const x = geometry.points.map((point) => point.x)
+  assert.ok(Math.abs(x[0]) < 1e-9)
+  assert.ok(Math.abs(x[x.length - 1] - 700) < 1e-9)
+  assert.ok(Math.abs(geometry.points[144].x - (6 / 7) * 700) < 1e-9, '24 小时原始段起点按真实时间定位')
+  const hourlyStep = x[1] - x[0]
+  const rawStep = x[145] - x[144]
+  assert.ok(Math.abs(hourlyStep / rawStep - 6) < 1e-9, '10 分钟点间距为小时点间距的六分之一')
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [0, 0.25 * 7 * DAY, 0.5 * 7 * DAY, 0.75 * 7 * DAY, 7 * DAY])
+})
+
+test('趋势几何:混合精度差值模式仍按真实采样时间映射 X 轴', () => {
+  const points = []
+  for (let t = 0; t < 6 * DAY; t += HOUR) points.push({ t, v: t / HOUR })
+  for (let t = 6 * DAY; t <= 7 * DAY; t += 10 * MINUTE) points.push({ t, v: t / HOUR })
+  const geometry = logic.computeTrendGeometry(points, 'diff', 700, 100, { left: 0, right: 0, top: 0, bottom: 0 })
+  assert.equal(geometry.points[0].t, HOUR, '首点由前两个采样点生成差值')
+  assert.equal(geometry.points[geometry.points.length - 1].t, 7 * DAY)
+  const rawStart = geometry.points.find((point) => point.t === 6 * DAY)
+  assert.ok(Math.abs(rawStart.x - ((6 * DAY - HOUR) / (7 * DAY - HOUR)) * 700) < 1e-9)
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [
+    HOUR,
+    HOUR + ((7 * DAY - HOUR) / 4),
+    HOUR + ((7 * DAY - HOUR) / 2),
+    HOUR + ((7 * DAY - HOUR) * 3 / 4),
+    7 * DAY,
+  ])
+})
+
+test('趋势几何:采样时间全部相同时回落索引等分', () => {
+  const geometry = logic.computeTrendGeometry(
+    [{ t: 100, v: 1 }, { t: 100, v: 2 }, { t: 100, v: 3 }],
+    'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 },
+  )
+  assert.deepEqual(geometry.points.map((point) => point.x), [20, 105, 190])
+  assert.deepEqual(geometry.xTicks.map((tick) => ({ t: tick.t, x: tick.x })), [
+    { t: 100, x: 20 },
+    { t: 100, x: 105 },
+    { t: 100, x: 190 },
+  ])
 })
 
 test('时间范围:按序列留存取交集', () => {
@@ -134,6 +182,21 @@ test('时间范围:乱序采样按时间重排后再裁剪', () => {
   )
 })
 
+test('时间范围:余额混合精度在 24 小时取原始点、7 天包含小时聚合点', () => {
+  const now = 10 * DAY
+  const points = []
+  for (let t = now - 7 * DAY; t < now - DAY; t += HOUR) points.push({ t, v: 1, n: 6 })
+  for (let t = now - DAY; t <= now; t += 10 * MINUTE) points.push({ t, v: 2 })
+  const recent = logic.filterTrendPoints(points, '24h')
+  assert.equal(recent.length, (DAY / (10 * MINUTE)) + 1)
+  assert.equal(recent[0].t, now - DAY)
+  assert.ok(recent.every((point) => point.n === undefined), '24 小时窗口保留原始点')
+  const week = logic.filterTrendPoints(points, '7d')
+  assert.equal(week.length, points.length)
+  assert.ok(week.some((point) => point.n !== undefined), '7 天范围包含小时聚合点')
+  assert.equal(week[week.length - 1].t, now)
+})
+
 test('整齐刻度:按 1/2/5 取步长并覆盖极值', () => {
   assert.deepEqual(logic.niceTickValues(0, 100, 5), [0, 20, 40, 60, 80, 100])
   assert.deepEqual(logic.niceTickValues(6574.8, 6585.03, 5), [6570, 6575, 6580, 6585, 6590])
@@ -150,6 +213,18 @@ test('悬停命中:旧索引越界返回 null 而不是崩溃', () => {
   assert.equal(logic.activeTrendPoint(points, 1.5), null)
   assert.equal(logic.activeTrendPoint(points, 1), points[1])
   assert.equal(logic.activeTrendPoint(null, 0), null)
+})
+
+test('悬停命中:按最近 X 选择采样点', () => {
+  const points = [{ x: 0 }, { x: 20 }, { x: 21 }]
+  assert.equal(logic.nearestTrendIndex(points, 0), 0)
+  assert.equal(logic.nearestTrendIndex(points, 19.6), 1)
+  assert.equal(logic.nearestTrendIndex(points, 20.6), 2)
+  assert.equal(logic.nearestTrendIndex(points, -5), 0)
+  assert.equal(logic.nearestTrendIndex(points, 100), 2)
+  assert.equal(logic.nearestTrendIndex([], 1), null)
+  assert.equal(logic.nearestTrendIndex([{ x: NaN }], 1), null)
+  assert.equal(logic.nearestTrendIndex(points, NaN), null)
 })
 
 test('数值格式化:按百分比/金额/计数输出', () => {
@@ -624,6 +699,24 @@ test('摘要:最新/均值/最低/最高/总变化按数值返回', () => {
   assert.deepEqual(summary, { latest: 3, avg: 2, min: 1, max: 3, totalChange: 2, changePct: 200 })
   assert.equal(logic.summaryOf([{ t: 1, v: 0 }, { t: 2, v: 5 }]).changePct, null)
   assert.equal(logic.summaryOf([{ t: 1, v: 3 }]).changePct, null)
+})
+
+test('摘要:非等间隔均值按采样时间加权,等间隔保持算术均值', () => {
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 1, v: 0 }, { t: 10, v: 10 }]).avg, 4.5)
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 10, v: 10 }, { t: 20, v: 0 }]).avg, 10 / 3)
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 10, v: 1 }, { t: 20, v: 1 }]).avg, 2 / 3)
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 0, v: 10 }, { t: 10, v: 10 }]).avg, 10, '首步重复时间不参与均匀判定')
+  assert.equal(logic.summaryOf([{ v: 1 }, { v: 3 }]).avg, 2)
+  assert.equal(logic.summaryOf([{ t: NaN, v: 1 }, { t: 1, v: 3 }]).avg, 2, '非有限时间回落算术均值')
+  assert.equal(logic.summaryOf([{ t: 0, v: 1 }, { t: 0, v: 3 }]).avg, 2)
+  assert.equal(logic.summaryOf([{ t: 10, v: 1 }, { t: 0, v: 3 }]).avg, 2)
+  assert.equal(logic.summaryOf([{ t: 5, v: 7 }]).avg, 7, '单点均值等于其值')
+})
+
+test('摘要:变化量模式按显示差值算术平均', () => {
+  const points = [{ t: 0, v: 0 }, { t: 1, v: 0 }, { t: 10, v: 10 }]
+  assert.equal(logic.summaryOf(points).avg, 4.5)
+  assert.equal(logic.summaryOf(points, { timeWeighted: false }).avg, 10 / 3)
 })
 
 test('CSV 导出:表头、首行空差值、后续行差值与列转义', () => {

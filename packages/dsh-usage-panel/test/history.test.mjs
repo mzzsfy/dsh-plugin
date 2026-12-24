@@ -19,6 +19,7 @@ import {
 const MIN = 60 * 1000
 const TEN_MIN = 10 * MIN
 const HOUR = 60 * MIN
+const DAY = 24 * HOUR
 
 test('场景: 窗口 label 与序列键后缀映射', () => {
   assert.equal(labelToSuffix('5小时'), '5h')
@@ -184,6 +185,91 @@ test('场景: 余额 remaining 与 total 均缺失不产出 0 快照', () => {
     kind: 'balance',
     entries: [{ currency: 'USD', remaining: null, total: null }, { currency: 'CNY', remaining: 1 }],
   }), [{ suffix: 'balance:CNY', value: 1, tier: '1h' }])
+})
+
+test('场景: 余额 24 小时内保留全部 10 分钟原始点,超期样本按小时聚合并删除中间点', () => {
+  const store = newSequenceStore()
+  const seqKey = 'acct-1:' + balanceSuffix('CNY')
+  const start = Date.UTC(2026, 0, 1, 0, 0)
+  const finalNow = start + 25 * HOUR + 20 * MIN
+  for (let index = 0, t = start; t <= finalNow; index += 1, t += TEN_MIN) {
+    appendPoint(store, seqKey, t, index, t)
+  }
+  const points = store[seqKey].points
+  const cutoff = finalNow - DAY
+  const raw = points.filter((point) => point.t >= cutoff)
+  assert.equal(raw.length, DAY / TEN_MIN + 1, '24 小时窗口内每个 10 分钟点都保留')
+  assert.deepEqual(
+    raw.map((point) => point.t),
+    Array.from({ length: DAY / TEN_MIN + 1 }, (_, index) => cutoff + index * TEN_MIN),
+  )
+  const rawStart = (cutoff - start) / TEN_MIN
+  assert.deepEqual(
+    raw.map((point) => point.v),
+    Array.from({ length: DAY / TEN_MIN + 1 }, (_, index) => rawStart + index),
+    '窗口内原始值完整保留',
+  )
+  assert.ok(raw.every((point) => point.n === undefined), '窗口内保持原始点')
+  assert.ok(points.every((point) => point.t >= cutoff || point.n !== undefined), '窗口外只保留汇总节点')
+  assert.deepEqual(points.filter((point) => point.t < cutoff), [
+    { t: start, v: 2.5, n: 6 },
+    { t: start + HOUR, v: 6.5, n: 2 },
+  ], '旧部分按小时求均值，部分小时桶只聚合已超期样本')
+  assert.equal(new Set(points.map((point) => point.t)).size, points.length, '聚合结果无重复时间点')
+
+  const laterNow = finalNow + 50 * MIN
+  for (let index = 153, t = finalNow + TEN_MIN; t <= laterNow; index += 1, t += TEN_MIN) {
+    appendPoint(store, seqKey, t, index, t)
+  }
+  const laterPoints = store[seqKey].points
+  const laterCutoff = laterNow - DAY
+  assert.ok(laterPoints.every((point) => point.t >= laterCutoff || point.n !== undefined), '后续窗口外仍无原始中间节点')
+  assert.deepEqual(laterPoints.filter((point) => point.t < laterCutoff), [
+    { t: start, v: 2.5, n: 6 },
+    { t: start + HOUR, v: 8.5, n: 6 },
+    { t: start + 2 * HOUR, v: 12, n: 1 },
+  ], '部分小时桶的汇总节点随新样本到期按 n 加权合并')
+  assert.equal(laterPoints.filter((point) => point.t >= laterCutoff).length, DAY / TEN_MIN + 1)
+})
+
+test('场景: 余额混合精度聚合后按 30 天留存修剪', () => {
+  const store = newSequenceStore()
+  const seqKey = 'acct-1:' + balanceSuffix('CNY')
+  const now = Date.UTC(2026, 1, 1, 0, 0)
+  const retained = now - 29 * DAY
+  store[seqKey] = {
+    granularity: '1h',
+    points: [{ t: now - 31 * DAY, v: 1 }, { t: retained, v: 2 }],
+  }
+  appendPoint(store, seqKey, now, 3, now)
+  assert.deepEqual(store[seqKey].points, [
+    { t: retained, v: 2, n: 1 },
+    { t: now, v: 3 },
+  ])
+})
+
+test('场景: 旧 1h 余额点在窗口内保留,跨期后按单样本参与聚合', () => {
+  const store = newSequenceStore()
+  const seqKey = 'acct-1:' + balanceSuffix('CNY')
+  const now = Date.UTC(2026, 2, 1, 0, 0)
+  const legacyAt = now - 23 * HOUR
+  store[seqKey] = {
+    granularity: '1h',
+    points: [{ t: legacyAt, v: 20 }],
+  }
+  appendPoint(store, seqKey, legacyAt + TEN_MIN, 25, now)
+  assert.deepEqual(store[seqKey].points, [
+    { t: legacyAt, v: 20 },
+    { t: legacyAt + TEN_MIN, v: 25 },
+  ], '窗口内旧小时点保留,不补造缺失的原始点')
+  appendPoint(store, seqKey, now, 30, now)
+  const laterNow = now + 2 * HOUR
+  appendPoint(store, seqKey, laterNow, 40, laterNow)
+  assert.deepEqual(store[seqKey].points, [
+    { t: legacyAt, v: 22.5, n: 2 },
+    { t: now, v: 30 },
+    { t: laterNow, v: 40 },
+  ], '旧小时点与相邻原始点按单样本等权并入小时桶')
 })
 
 test('场景: 粒度毫秒与留存点数表', () => {

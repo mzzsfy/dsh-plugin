@@ -14,13 +14,13 @@ function isMissing(error) {
   return Boolean(error) && error.code === 'ENOENT'
 }
 
-// 形状校验:整表必须是 { sequences: { <账号id:档位>: { granularity, points:[{t,v}] } } };
+// 形状校验:整表必须是 { sequences: { <账号id:档位>: { granularity, points:[{t,v,n?}] } } };
 // 合法 JSON 但形状不符与解析失败同样按损坏处理,否则首次 persist 会用空表覆盖旧历史。
-// 档位由键后缀唯一决定(history.mjs granularityOf),声明值与后缀不一致同样按损坏:
-// 逐点修剪/去重按 granularity 计算留存,声明漂移会让旧点被误删或无限增长。
+// 档位由键后缀唯一决定(history.mjs granularityOf),声明值与后缀不一致按损坏处理。
 function isPoint(point) {
   return point !== null && typeof point === 'object' && !Array.isArray(point) &&
-    Number.isFinite(point.t) && Number.isFinite(point.v)
+    Number.isFinite(point.t) && Number.isFinite(point.v) &&
+    (point.n === undefined || (Number.isSafeInteger(point.n) && point.n > 0))
 }
 
 function keyTier(key) {

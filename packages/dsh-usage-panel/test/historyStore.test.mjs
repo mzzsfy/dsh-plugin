@@ -126,7 +126,7 @@ test('场景: 序列档位与键后缀不一致按损坏处理(注释与磁盘�
   const file = join(dir, 'history.json')
   const body = '{"sequences":{"acct-1:balance:CNY":{"granularity":"10m","points":[]}}}'
   try {
-    // 余额序列对应 1h;声明 10m 会让留存修剪按 7 天算,丢掉本应保留的 30 天余额点
+    // 余额声明档位固定为长期聚合档;10m 只是最近窗口原始采样对齐粒度,不能写入序列声明
     await writeFile(file, body, 'utf8')
     const store = createHistoryStore({ file })
     await store.ensure()
@@ -166,7 +166,7 @@ test('场景: 各档位合法声明正常加载(5h=10m,7d/balance:<币种>=1h)',
     sequences: {
       'acct-1:5h': { granularity: '10m', points: [{ t: 1, v: 2 }] },
       'acct-1:7d': { granularity: '1h', points: [] },
-      'acct-1:balance:CNY': { granularity: '1h', points: [] },
+      'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 2, n: 6 }] },
       'acct-1:balance:USD': { granularity: '1h', points: [] },
     },
   })
@@ -203,6 +203,34 @@ test('场景: 旧混合币种余额序列载入时清理,不按损坏处理且�
       'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 3 }] },
       'acct-2:5h': { granularity: '10m', points: [] },
     }, '落盘后旧混合序列不再存在')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('场景: 汇总节点样本数 n 非安全正整数按损坏处理', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
+  const file = join(dir, 'history.json')
+  try {
+    const cases = [
+      ['零', 0],
+      ['负数', -1],
+      ['小数', 1.5],
+      ['字符串', '2'],
+      ['超出安全整数', 1e308],
+    ]
+    for (const [label, value] of cases) {
+      const body = JSON.stringify({
+        sequences: {
+          'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 2, n: value }] },
+        },
+      })
+      await writeFile(file, body, 'utf8')
+      const store = createHistoryStore({ file })
+      await store.ensure()
+      assert.equal(store.broken, true, label + ' 的 n 必须按损坏处理')
+      await rm(file + '.bak', { force: true })
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

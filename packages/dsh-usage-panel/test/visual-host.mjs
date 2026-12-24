@@ -147,16 +147,26 @@ function quotaHistory(now, percentOnly = false) {
   }
 }
 
-// 余额 7 天缓慢下降,负向差额累加后可产出"余额约可用 N 天";多币种各自成序列
+// 余额 7 天缓慢下降,负向差额累加后可产出"余额约可用 N 天";多币种各自成序列。
+// 最近 24 小时使用 10 分钟原始点,更早使用 1 小时聚合点,覆盖混合精度趋势展示。
 function balanceHistory(now) {
   const sequences = {}
+  const rawStep = 10 * MINUTE
+  const rawWindow = 24 * HOUR
+  const historyWindow = 7 * DAY
+  const declinePerHour = 0.15
   for (const [id, base, usdBase] of [['acct-b', 6600, 0.01], ['acct-b2', 2215, 12.5]]) {
     const cny = []
     const usd = []
     const jpy = []
-    for (let index = 0; index <= 168; index += 1) {
-      const t = now - 168 * HOUR + index * HOUR
-      cny.push({ t, v: base - index * 0.15 })
+    const valueAt = (t) => base - ((t - (now - historyWindow)) / HOUR) * declinePerHour
+    for (let t = now - historyWindow; t < now - rawWindow; t += HOUR) {
+      cny.push({ t, v: valueAt(t), n: 6 })
+      usd.push({ t, v: usdBase, n: 6 })
+      jpy.push({ t, v: 0, n: 6 })
+    }
+    for (let t = now - rawWindow; t <= now; t += rawStep) {
+      cny.push({ t, v: valueAt(t) })
       usd.push({ t, v: usdBase })
       jpy.push({ t, v: 0 })
     }
