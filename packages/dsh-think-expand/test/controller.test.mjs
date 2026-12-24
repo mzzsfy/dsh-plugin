@@ -8,7 +8,7 @@ function fixture(mode = false, deferredClick = false) {
   const timers = new Map(), observers = [], frames = new Map()
   const storage = new Map([['dsh-think-expand:expandAll', mode ? 'on' : 'off']])
   let seq = 0, definition, panel
-  const notify = () => observers.filter(o => o.live).forEach(o => o.callback([]))
+  const notify = (records = []) => observers.filter(o => o.live).forEach(o => o.callback(records))
   const rows = []
   // 过程组按钮桩:turn 号 + 展开态,点击即展开(宿主官方入口)
   const processes = []
@@ -71,6 +71,11 @@ function fixture(mode = false, deferredClick = false) {
   const runTimerBatch = () => {
     const batch = [...timers.values()]
     timers.clear()
+    batch.forEach(callback => callback())
+  }
+  const runFrameBatch = () => {
+    const batch = [...frames.values()]
+    frames.clear()
     batch.forEach(callback => callback())
   }
   const flush = () => {
@@ -217,7 +222,7 @@ function fixture(mode = false, deferredClick = false) {
   const clickProc = proc => listeners.get('click')?.({ target: { closest: selector => selector === '[data-turn-process]' || selector === '[aria-expanded="true"]' ? proc : null } })
   const manualFold = proc => { clickProc(proc); proc.open = false; notify() }
   const manualUnfold = proc => { clickProc(proc); proc.open = true; notify() }
-  return { add, addCustomTool, runTimerBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
+  return { add, addCustomTool, runTimerBatch, runFrameBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
 }
 
 test('Given 子 agent 侧栏的滚动节点排在主视图之前 When 扫描 Then 仅主视图展开', () => {
@@ -469,7 +474,60 @@ test('Given 最新思考由插件展开 When 宿主完成时隐藏过程并重�
   assert.deepEqual(think.dispatched ?? [], [], '不派发 beforematch 等阅读手势事件')
 })
 
-test('Given 组头点击尚未提交显隐 When 恢复扫描 Then 不点击隐藏行头且不派发合成事件', () => {
+test('Given 宿主完成态新增 hidden When 下一帧前回调 Then 同任务展开过程组与插件末行', () => {
+  const f = fixture()
+  const think = f.add('think', '末段思考')
+  f.mount(); f.flush()
+  const proc = f.processes[0]
+  think.state = 'ok'; think.open = false; think.hiddenProcess = true; proc.open = false
+  f.notify([{ type: 'attributes', attributeName: 'hidden', oldValue: null, target: think.flow }])
+  f.runFrameBatch()
+  assert.equal(proc.clicks, 1, '先展开最新回合过程组')
+  assert.equal(think.groupHead.clicks, 1, '同时展开步骤组')
+  assert.equal(think.open, true, '同一任务内展开插件末行')
+  assert.deepEqual(think.dispatched ?? [], [], '不派发合成事件')
+  const afterEarly = { proc: proc.clicks, group: think.groupHead.clicks, row: think.clicks }
+  f.flush()
+  assert.deepEqual({ proc: proc.clicks, group: think.groupHead.clicks, row: think.clicks }, afterEarly, '后续扫描不重复点击')
+})
+
+test('Given 思考与工具末行都由插件展开 When 宿主同时隐藏 Then 同任务展开两机末行', () => {
+  const f = fixture(true)
+  const think = f.add('think', '末段思考')
+  const tool = f.add('others', '末段工具')
+  f.mount(); f.flush()
+  const proc = f.processes[0]
+  think.state = 'ok'; tool.state = 'ok'
+  think.open = false; tool.open = false
+  think.hiddenProcess = true; tool.hiddenProcess = true
+  proc.open = false
+  f.notify([{ type: 'attributes', attributeName: 'hidden', oldValue: null, target: think.flow }])
+  f.runFrameBatch()
+  assert.equal(proc.clicks, 1, '展开最新过程组')
+  assert.equal(think.open, true, '展开思考末行')
+  assert.equal(tool.open, true, '展开工具末行')
+  assert.deepEqual(think.dispatched ?? [], [])
+  assert.deepEqual(tool.dispatched ?? [], [])
+})
+
+test('Given 用户手动收起过程组 When 宿主随后隐藏内容 Then 下一帧不抢先展开', () => {
+  const f = fixture()
+  const think = f.add('think', '末段思考')
+  f.mount(); f.flush()
+  const proc = f.processes[0]
+  think.state = 'ok'
+  f.manualFold(proc)
+  think.open = false; think.hiddenProcess = true
+  f.notify([{ type: 'attributes', attributeName: 'hidden', oldValue: null, target: think.flow }])
+  f.runFrameBatch()
+  assert.equal(proc.clicks, 0, '用户收起的回合不自动展开')
+  assert.equal(think.groupHead.clicks, 0, '步骤组不自动展开')
+  assert.equal(think.hiddenProcess, true)
+  f.flush()
+  assert.equal(think.open, false, '后续扫描仍尊重用户收起')
+})
+
+test('Given 组头点击尚未提交显隐 When 恢复扫描 Then 同任务点行头且后续不重复点击', () => {
   const f = fixture()
   const think = f.add('think', '末段思考')
   f.mount(); f.flush()
@@ -479,11 +537,15 @@ test('Given 组头点击尚未提交显隐 When 恢复扫描 Then 不点击隐�
   think.hiddenProcess = true
   f.notify(); f.runTimerBatch()
   assert.ok(think.groupHead.clicks >= 1, '经宿主步骤组头请求展开')
-  assert.equal(think.clicks, clicksBefore, '祖先仍隐藏时不点行头')
+  assert.equal(think.clicks, clicksBefore + 1, '同任务内点一次行头,不等待下次扫描')
   assert.deepEqual(think.dispatched ?? [], [], '不派发合成事件')
+  const groupClicks = think.groupHead.clicks
+  const rowClicks = think.clicks
   think.hiddenProcess = false
   f.notify(); f.flush()
   assert.equal(think.open, true, '祖先显示后下一拍展开行头')
+  assert.equal(think.groupHead.clicks, groupClicks, '恢复后不重复点步骤组')
+  assert.equal(think.clicks, rowClicks, '恢复后不重复点行头')
 })
 
 for (const deferredClick of [false, true]) for (const variant of ['think', 'others']) {

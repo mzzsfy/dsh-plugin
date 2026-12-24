@@ -594,6 +594,16 @@ test('client.js 语法可被 node 解析', () => {
   execFileSync(process.execPath, ['--check', join(PKG_ROOT, 'src', 'client.js')])
 })
 
+test('client.js 引用的属性与选择器常量均已声明', () => {
+  const source = readFileSync(join(PKG_ROOT, 'src', 'client.js'), 'utf8')
+  const declared = new Set(
+    [...source.matchAll(/\bconst\s+((?:ATTR|SELECTOR)_[A-Z0-9_]+)\s*=/g)].map((match) => match[1]),
+  )
+  for (const name of new Set([...source.matchAll(/\b(?:ATTR|SELECTOR)_[A-Z0-9_]+\b/g)].map((match) => match[0]))) {
+    assert.ok(declared.has(name), '未声明的属性/选择器常量: ' + name)
+  }
+})
+
 test('client.js 逻辑段导出与 logic.mjs 完全一致(漏登记即失败)', () => {
   const client = clientLogic()
   const clientKeys = Object.keys(client).sort()

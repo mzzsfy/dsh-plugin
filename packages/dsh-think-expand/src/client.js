@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
     const ATTR_TURN = 'data-chat-turn'
     const ATTR_PROCESS = 'data-turn-process'
     const ATTR_FLOW_KIND = 'data-chat-flow-kind'
+    const ATTR_STEP_PROCESS = 'data-step-process'
     const ATTR_STEP_BODY = 'data-step-process-body'
     const VARIANT_THINK = 'think'
     const FLOW_KIND_TOOL_CALL = 'tool-call'
@@ -59,6 +60,7 @@ window.__ModuleLoader__.load({
       subtree: true,
       attributes: true,
       attributeFilter: [ATTR_EXPANDED, ATTR_STATE, 'hidden'],
+      attributeOldValue: true,
     }
     // 同一滚动节点也可能换会话；哨兵只观察结构和会话身份。
     const SENTINEL_OPTIONS = { childList: true, subtree: true, attributeFilter: [ATTR_SESSION] }
@@ -632,17 +634,17 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    // 揭示后等宿主提交显隐再点行头:隐藏子树里的点击可能被宿主忽略
+    // 隐藏祖先的宿主折叠入口按由外到内收集并同任务点击
     function revealAncestors(el) {
-      let clicked = false
+      const toggles = []
       for (let ancestor = el; ancestor !== null; ancestor = ancestor.parentElement) {
         if (!ancestor.hasAttribute('hidden')) continue
         const toggle = revealToggle(ancestor)
-        if (toggle === null) continue
-        clickHead(toggle)
-        clicked = true
+        if (toggle !== null && !toggles.includes(toggle)) toggles.push(toggle)
       }
-      return { clicked, visible: !hasHiddenAncestor(el) }
+      // 由外到内点开宿主折叠入口,同一任务内提交,避免折叠保护先记下高度差
+      for (let index = toggles.length - 1; index >= 0; index -= 1) clickHead(toggles[index])
+      return { clicked: toggles.length > 0, visible: !hasHiddenAncestor(el) }
     }
 
     // 最新回合号:DOM 序最后一个过程组按钮的回合;无回合时 null
@@ -709,22 +711,76 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function ownedLatestRow(state, rows, latestTurn) {
+      const row = rows.find(row => row.uid === state.current?.uid)
+      if (!row?.plugged || row.turn !== latestTurn) return null
+      if (manualTurns.has(String(row.turn))) return null
+      if (rows.filter(row => row.headable || row.expandable).at(-1) !== row) return null
+      return row
+    }
+
     // 宿主隐藏或重置已完成过程的折叠后,只恢复仍由插件负责的最新回合末行;
     // 用户手动收起(行头或过程组)已在捕获阶段登记 manual,不恢复
     function restoreHiddenCurrent(container, state, rows, latestTurn) {
-      const row = rows.find(row => row.uid === state.current?.uid)
-      if (!row?.plugged || row.turn !== latestTurn || row.expanded) return
-      if (manualTurns.has(String(row.turn))) return
-      if (rows.filter(row => row.headable || row.expandable).at(-1) !== row) return
-      // 祖先隐藏时只发起宿主揭示,本拍不再继续点行头,等显隐提交后的下一拍展开
+      const row = ownedLatestRow(state, rows, latestTurn)
+      if (!row || row.expanded) return
+      // 祖先隐藏时同任务完成宿主揭示与行头展开,让宿主随后量到展开后的真实高度
       if (hasHiddenAncestor(row.el)) {
         const reveal = revealAncestors(row.el)
-        if (reveal.clicked) scheduleScan()
-        return reveal.clicked
+        const head = row.head
+        const headClicked = head !== null && head.getAttribute(ATTR_EXPANDED) !== 'true'
+        if (headClicked) clickHead(head)
+        if (reveal.clicked || headClicked) scheduleScan()
+        return reveal.clicked || headClicked
       }
       const clicked = applyAction([row], { index: 0, kind: 'expand' })
       if (clicked !== null) scheduleScan()
       return clicked !== null
+    }
+
+    // 最新回合里仍由插件负责且被宿主隐藏的末行
+    function hiddenOwnedRows(container) {
+      const latestTurn = latestTurnId(container)
+      if (latestTurn === null) return []
+      const described = collectRows(container)
+      const candidates = [ownedLatestRow(registry, described, latestTurn)]
+      if (expandAll) candidates.push(ownedLatestRow(toolsRegistry, collectToolRows(container), latestTurn))
+      return candidates.filter((row) => row !== null && hasHiddenAncestor(row.el))
+    }
+
+    // 同一任务内展开宿主隐藏的步骤组与插件末行,避免宿主先量到折叠高度
+    function revealHiddenRowsNow(container, rows = hiddenOwnedRows(container)) {
+      if (rows.length === 0) return false
+      const toggles = []
+      for (const row of rows) {
+        for (let ancestor = row.el; ancestor !== null; ancestor = ancestor.parentElement) {
+          if (!ancestor.hasAttribute('hidden')) continue
+          const toggle = revealToggle(ancestor)
+          // 过程按钮由 ensureLatestTurnOpen 处理,这里只点步骤组入口
+          if (toggle === null || toggle.hasAttribute?.(ATTR_PROCESS)) continue
+          if (!toggles.includes(toggle)) toggles.push(toggle)
+        }
+      }
+      for (const toggle of toggles) clickHead(toggle)
+      for (const row of rows) {
+        const head = row.head
+        if (head !== null && head.getAttribute(ATTR_EXPANDED) !== 'true') clickHead(head)
+      }
+      return true
+    }
+
+    // 宿主完成态折叠会在同一帧量取收缩高度并写入底部预留空间;插件若等到下次定时扫描,
+    // 预留空间已经形成。观察器发现 hidden 新增时抢占下一帧动画,把外层过程组、步骤组和
+    // 插件末行在同一任务内一起展开,让宿主随后量到的是展开后的高度。
+    function revealLatestNow() {
+      if (applyingAction) return
+      const container = observedContainer
+      if (!isScanTarget(container)) return
+      const rows = hiddenOwnedRows(container)
+      if (rows.length === 0) return
+      if (pendingProcessClick === null) ensureLatestTurnOpen(container)
+      revealHiddenRowsNow(container, rows)
+      scheduleScan()
     }
 
     // 行是否被宿主隐藏(过程组收起时整段内容置 hidden="until-found")
@@ -990,6 +1046,7 @@ window.__ModuleLoader__.load({
       // 最新回合过程组折叠时行整批不可见(宿主把过程组内容置 hidden):先展开过程组,
       // 本拍不作行决策,重挂后下一拍按新行集扫描
       if (ensureLatestTurnOpen(container)) {
+        revealHiddenRowsNow(container)
         scheduleScan()
         return 0
       }
@@ -1144,6 +1201,17 @@ window.__ModuleLoader__.load({
       }, SCAN_INTERVAL_MS)
     }
 
+    // hidden 新增表示宿主正在折叠内容;等到下一帧动画时宿主还没量布局,
+    // 这时补开过程组不会触发折叠保护预留底部空间
+    function scheduleEarlyReveal(owner, attachedAt) {
+      if (!isActive(owner) || owner.revealFrame !== null) return
+      owner.revealFrame = requestAnimationFrame(() => {
+        owner.revealFrame = null
+        if (!isActive(owner) || attachment !== attachedAt || !isCurrentContainer(observedContainer)) return
+        revealLatestNow()
+      })
+    }
+
     // 容器身份变化(会话切换节点替换)由 body 哨兵捕获:容器自身被移除不在
     // 容器观察器的子树范围内,哨兵是唯一能发现替换的入口。
     // 容器缺失时只撤销挂载,不进入 attach:null 容器会武装首扫计时,
@@ -1169,10 +1237,16 @@ window.__ModuleLoader__.load({
       attachment++
       clearTimeout(owner.debounceTimer)
       clearTimeout(owner.initialTimer)
+      if (owner.revealFrame !== null) { cancelAnimationFrame(owner.revealFrame); owner.revealFrame = null }
       owner.debounceTimer = owner.initialTimer = null
       const attachedAt = attachment
-      containerObserver = container === null ? null : new MutationObserver(() => {
-        if (attachment === attachedAt) scheduleScan(owner)
+      containerObserver = container === null ? null : new MutationObserver((records) => {
+        if (attachment !== attachedAt) return
+        if (records?.some((record) => record.type === 'attributes' && record.attributeName === 'hidden'
+          && record.oldValue === null && record.target?.hasAttribute?.('hidden') === true) === true) {
+          scheduleEarlyReveal(owner, attachedAt)
+        }
+        scheduleScan(owner)
       })
       containerObserver?.observe(container, OBSERVER_OPTIONS)
       owner.containerObserver = containerObserver
@@ -1298,6 +1372,7 @@ window.__ModuleLoader__.load({
       owner.containerObserver?.disconnect()
       clearTimeout(owner.debounceTimer)
       clearTimeout(owner.initialTimer)
+      if (owner.revealFrame !== null) { cancelAnimationFrame(owner.revealFrame); owner.revealFrame = null }
       clearClicks(thinkClicks)
       clearClicks(toolClicks)
       lateToolOpens.clear()
@@ -1316,7 +1391,7 @@ window.__ModuleLoader__.load({
     function start() {
       if (isActive(slot)) { slot.users++; return slot }
       window[SLOT_KEY]?.stop?.()
-      const owner = { active: true, users: 1, bodySentinel: null, containerObserver: null, debounceTimer: null, initialTimer: null }
+      const owner = { active: true, users: 1, bodySentinel: null, containerObserver: null, debounceTimer: null, initialTimer: null, revealFrame: null }
       owner.stop = () => stop(owner)
       slot = owner
       window[SLOT_KEY] = owner
