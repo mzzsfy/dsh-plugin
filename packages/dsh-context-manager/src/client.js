@@ -2913,6 +2913,25 @@ function isExpandShortcut(event) {
   return event.key === ':' || event.key === ';'
 }
 
+const EXPAND_SEND_SHORTCUT = {
+  label: 'Alt+Enter',
+  key: 'Enter',
+  altKey: true,
+  ctrlKey: false,
+  metaKey: false,
+  shiftKey: false,
+}
+
+// 扩写结果发送快捷键:只认集中定义的组合,不吞输入法与其他修饰键
+function isExpandSendShortcut(event) {
+  if (!event || event.isComposing) return false
+  return event.key === EXPAND_SEND_SHORTCUT.key
+    && Boolean(event.altKey) === EXPAND_SEND_SHORTCUT.altKey
+    && Boolean(event.ctrlKey) === EXPAND_SEND_SHORTCUT.ctrlKey
+    && Boolean(event.metaKey) === EXPAND_SEND_SHORTCUT.metaKey
+    && Boolean(event.shiftKey) === EXPAND_SEND_SHORTCUT.shiftKey
+}
+
 // 悬浮窗已开时,Alt+: 只从输入框或悬浮窗内触发聚焦
 function isExpandFocusArea(active) {
   if (!active) return false
@@ -4039,6 +4058,20 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   }, [snap.open, controller])
 
   useEffect(() => {
+    if (!snap.open) return undefined
+    function onSendShortcut(event) {
+      if (event.defaultPrevented || !isExpandSendShortcut(event)) return
+      if (!isExpandFocusArea(document.activeElement)) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.repeat) return
+      sendWithFocus()
+    }
+    document.addEventListener('keydown', onSendShortcut, true)
+    return () => document.removeEventListener('keydown', onSendShortcut, true)
+  }, [snap.open, controller])
+
+  useEffect(() => {
     if (!snap.open || snap.phase !== 'expanding') return
     const target = resultRef.current
     if (target && document.activeElement === target) target.scrollTop = target.scrollHeight
@@ -4079,7 +4112,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
       ? '原文已修改,结果可能已过期,可重新生成'
       : autoSendSeconds > 0
         ? '即将自动发送,点「修改」可取消并编辑结果'
-        : '已生成,点「发送」或按 Ctrl/⌘+Enter 发送'
+        : '已生成,点「发送」或按 Ctrl/⌘+Enter 或 ' + EXPAND_SEND_SHORTCUT.label + ' 发送'
   } else if (snap.showResult) status = '结果为空,可重新生成'
   else if (snap.original.trim() === '') status = '输入框为空,可直接在这里输入'
   const sendTitle = snap.composerChanged
@@ -4144,7 +4177,8 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
       h('div', { className: 'cx-expand__label-row' },
         h('label', { className: 'cx-expand__label', htmlFor: EXPAND_RESULT_ID }, '扩写结果'),
         h('span', { className: 'cx-expand__hint' },
-          countExpandCharacters(snap.result) + ' 字符 · Ctrl/⌘+Enter 发送'),
+          countExpandCharacters(snap.result) + ' 字符 · Ctrl/⌘+Enter 或 '
+          + EXPAND_SEND_SHORTCUT.label + ' 发送'),
       ),
       h('textarea', {
         id: EXPAND_RESULT_ID,
@@ -4179,7 +4213,6 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
         onClick: () => controller.setStyle(option.id),
       }, option.label)),
     ),
-    h('span', { className: 'cx-expand__hint' }, '下次生成生效'),
   )
   const modelTitle = modelDetail === '' ? modelValue : modelValue + ' ' + modelDetail
   const modelRow = h('div', { className: 'cx-expand__model', title: modelTitle },

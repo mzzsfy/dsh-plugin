@@ -639,6 +639,84 @@ test('扩写悬浮窗:倒计时中可点修改取消并聚焦结果,发送按钮
   }
 })
 
+test('扩写悬浮窗:Alt+Enter 在输入区触发发送并阻止默认换行,其他组合不触发', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  let windowKeydowns = 0
+  const onWindowKeydown = () => { windowKeydowns += 1 }
+  dom.window.addEventListener('keydown', onWindowKeydown)
+  const store = makeStore(expandSnapshot({
+    phase: 'result', result: '完整结果', showResult: true,
+    focusTarget: 'result', focusSeq: 1, focusReason: 'open',
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller: store.controller }))
+    })
+    const result = document.getElementById('cx-expand-result')
+    const original = document.getElementById('cx-expand-original')
+    const composer = document.querySelector('[data-composer-input]')
+    const hostButton = document.getElementById('host-btn')
+    const press = async (target, overrides = {}) => {
+      target.focus()
+      const event = new dom.window.KeyboardEvent('keydown', {
+        key: 'Enter', altKey: true, bubbles: true, cancelable: true, ...overrides,
+      })
+      await act(async () => { target.dispatchEvent(event) })
+      return event
+    }
+
+    const resultEvent = await press(result)
+    assert.equal(store.getSendCalls(), 1, '结果区 Alt+Enter 必须进入发送入口')
+    assert.equal(resultEvent.defaultPrevented, true, '命中快捷键必须阻止默认行为')
+    assert.equal(windowKeydowns, 0, '命中快捷键不得继续冒泡')
+    const composerEvent = await press(composer)
+    assert.equal(store.getSendCalls(), 2, '主输入框 Alt+Enter 必须进入发送入口')
+    assert.equal(composerEvent.defaultPrevented, true)
+    const originalEvent = await press(original)
+    assert.equal(store.getSendCalls(), 3, '悬浮窗原文区 Alt+Enter 必须进入发送入口')
+    assert.equal(originalEvent.defaultPrevented, true)
+
+    const plainEnter = await press(composer, { altKey: false })
+    assert.equal(plainEnter.defaultPrevented, false, '普通 Enter 行为不得被吞掉')
+    assert.equal(windowKeydowns, 1, '未命中的 Enter 必须继续冒泡')
+    const shiftEnter = await press(composer, { altKey: false, shiftKey: true })
+    assert.equal(shiftEnter.defaultPrevented, false, 'Shift+Enter 换行行为不得被吞掉')
+    const ctrlAltEnter = await press(composer, { ctrlKey: true })
+    assert.equal(ctrlAltEnter.defaultPrevented, false, 'Ctrl+Alt+Enter 不得被误判为 Alt+Enter')
+    const altShiftEnter = await press(result, { shiftKey: true })
+    assert.equal(altShiftEnter.defaultPrevented, false, 'Alt+Shift+Enter 不得被误判为 Alt+Enter')
+    assert.equal(store.getSendCalls(), 3, '其他 Enter 组合不得触发发送')
+
+    const repeated = await press(composer, { repeat: true })
+    assert.equal(repeated.defaultPrevented, true, '重复按键仍须阻止默认行为')
+    assert.equal(store.getSendCalls(), 3, '按住 Alt+Enter 不得自动重复发送')
+
+    const outsideEvent = await press(hostButton)
+    assert.equal(outsideEvent.defaultPrevented, false, '输入区外不得抢占 Alt+Enter')
+    assert.equal(store.getSendCalls(), 3)
+
+    const sendButton = Array.from(document.querySelectorAll('.cx-expand button'))
+      .find((button) => button.textContent === '发送')
+    assert.ok(sendButton)
+    await act(async () => { sendButton.click() })
+    assert.equal(store.getSendCalls(), 4, '原发送按钮点击入口不得回归')
+    await act(async () => { store.set({ open: false }) })
+    const closedEvent = await press(composer)
+    assert.equal(closedEvent.defaultPrevented, false, '悬浮窗关闭后不得劫持 Alt+Enter')
+    assert.equal(store.getSendCalls(), 4, '悬浮窗关闭后不得触发发送')
+  } finally {
+    dom.window.removeEventListener('keydown', onWindowKeydown)
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
 test('扩写悬浮窗:自动发送关闭时焦点在悬浮窗外则保持原位', async () => {
   const { overlay, dom, restore } = loadOverlayWithDom()
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -1160,6 +1238,183 @@ test('扩写悬浮窗:宿主忽略写稿且提交失败多次后,发送按钮每
     assert.equal(controller.getSnapshot().open, false, '最终发送成功必须关闭悬浮窗')
     assert.equal(document.querySelector('.cx-expand'), null)
     assert.equal(host.draft, '')
+  } finally {
+    await act(async () => { root.unmount() })
+    controller.dispose()
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:Alt+Enter 复用发送入口,空结果与处理中不发送,失败后可再次触发', async () => {
+  const { overlay, button: ExpandButton, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const api = async (url) => {
+    if (String(url).startsWith('/api/context/expand-model')) {
+      const ref = { provider: 'test-provider', model: 'test-model' }
+      return { session: ref, effective: ref, source: 'session' }
+    }
+    return { enabled: true }
+  }
+  let allowExpand = false
+  const controller = createMirrorController(
+    api, '/api/context/expand-config', '/api/context/expand', '/api/context/expand-model',
+    async () => {
+      if (!allowExpand) throw new Error('本用例暂不请求扩写')
+      return new Response(new ReadableStream({
+        start(stream) {
+          stream.enqueue(new TextEncoder().encode('{"type":"done","text":"第二轮结果"}\n'))
+          stream.close()
+        },
+      }), { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+    },
+  )({
+    requestTimeoutMs: 1000,
+    modelUrl: '/api/context/expand-model',
+  })
+  let host = { draft: '原文', phase: 'plain' }
+  const hostListeners = new Set()
+  const subscribeHost = (listener) => {
+    hostListeners.add(listener)
+    return () => { hostListeners.delete(listener) }
+  }
+  const getHost = () => host
+  function useHostInput(selector) {
+    const value = React.useSyncExternalStore(subscribeHost, getHost)
+    return selector(value)
+  }
+  function setHost(next) {
+    host = { ...host, ...next }
+    for (const listener of Array.from(hostListeners)) listener()
+  }
+  let writeCalls = 0
+  let submitCalls = 0
+  const inputActions = {
+    setDraft(text) {
+      writeCalls += 1
+      setHost({ draft: text })
+    },
+    submit() {
+      submitCalls += 1
+      if (submitCalls <= 2) throw new Error('发送被拒绝')
+      setHost({ draft: '', phase: 'plain' })
+    },
+  }
+  controller.setConfig({ enabled: true })
+  controller.open('s1', {
+    original: '原文', phase: 'plain', inputActions, readComposer: () => host,
+  })
+  function Host() {
+    return React.createElement(React.Fragment, null,
+      React.createElement(ExpandButton, {
+        sessionId: 's1',
+        controller,
+        useSession: (selector) => selector(false),
+        useSessions: (selector) => selector(false),
+        useInput: useHostInput,
+        inputActions,
+      }),
+      React.createElement(overlay, { controller }),
+    )
+  }
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  const composer = document.querySelector('[data-composer-input]')
+  const pressAltEnter = async () => {
+    composer.focus()
+    const event = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { composer.dispatchEvent(event) })
+    return event
+  }
+  const sendButton = () => Array.from(document.querySelectorAll('.cx-expand button'))
+    .find((button) => button.textContent === '发送')
+  try {
+    await act(async () => { root.render(React.createElement(Host)) })
+
+    const empty = await pressAltEnter()
+    assert.equal(empty.defaultPrevented, true)
+    assert.equal(writeCalls, 0, '无结果时不得写入输入框')
+    assert.equal(submitCalls, 0, '无结果时不得提交')
+    assert.equal(controller.getSnapshot().open, true)
+
+    await act(async () => { controller.editResult('完整结果') })
+    await act(async () => { setHost({ phase: 'sending' }) })
+    const blocked = await pressAltEnter()
+    assert.equal(blocked.defaultPrevented, true)
+    assert.equal(writeCalls, 0, '宿主处理中不得写入输入框')
+    assert.equal(submitCalls, 0, '宿主处理中不得提交')
+    await act(async () => { setHost({ phase: 'plain' }) })
+
+    const first = await pressAltEnter()
+    assert.equal(first.defaultPrevented, true)
+    assert.equal(writeCalls, 1)
+    assert.equal(submitCalls, 1)
+    assert.equal(controller.getSnapshot().open, true, '发送失败必须保留悬浮窗')
+    assert.match(controller.getSnapshot().error, /发送被拒绝/)
+    assert.equal(controller.getSnapshot().composerChanged, false)
+    assert.ok(sendButton())
+    assert.equal(sendButton().disabled, false, 'Alt+Enter 失败后发送按钮必须仍可再次触发')
+
+    await act(async () => { sendButton().click() })
+    assert.equal(writeCalls, 2)
+    assert.equal(submitCalls, 2)
+    assert.equal(controller.getSnapshot().open, true)
+    assert.match(controller.getSnapshot().error, /发送被拒绝/)
+
+    const retry = await pressAltEnter()
+    assert.equal(retry.defaultPrevented, true)
+    assert.equal(writeCalls, 3)
+    assert.equal(submitCalls, 3)
+    assert.equal(controller.getSnapshot().open, false, 'Alt+Enter 重试成功后必须关闭悬浮窗')
+    assert.equal(document.querySelector('.cx-expand'), null)
+    assert.equal(host.draft, '')
+    assert.equal(document.activeElement, composer)
+
+    await act(async () => { setHost({ draft: '第二轮原文' }) })
+    await act(async () => {
+      controller.open('s1', {
+        original: '第二轮原文', phase: 'plain', inputActions, readComposer: () => host,
+      })
+    })
+    await act(async () => {
+      allowExpand = true
+      await new Promise((resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+          unsubscribe()
+          reject(new Error('等待扩写结果超时'))
+        }, 2000)
+        const unsubscribe = controller.subscribe(() => {
+          if (controller.getSnapshot().phase !== 'result') return
+          clearTimeout(timeoutId)
+          unsubscribe()
+          resolve()
+        })
+        controller.expand()
+        if (controller.getSnapshot().phase === 'result') {
+          clearTimeout(timeoutId)
+          unsubscribe()
+          resolve()
+        }
+      })
+    })
+    assert.equal(controller.getSnapshot().phase, 'result')
+    const resultField = document.getElementById('cx-expand-result')
+    assert.ok(resultField)
+    resultField.focus()
+    const fromResult = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { resultField.dispatchEvent(fromResult) })
+    assert.equal(fromResult.defaultPrevented, true)
+    assert.equal(writeCalls, 4)
+    assert.equal(submitCalls, 4)
+    assert.equal(controller.getSnapshot().open, false, '结果区 Alt+Enter 成功后必须关闭悬浮窗')
+    assert.equal(document.querySelector('.cx-expand'), null)
+    assert.equal(document.activeElement, composer, '结果区发送成功后必须把焦点还给输入框')
   } finally {
     await act(async () => { root.unmount() })
     controller.dispose()

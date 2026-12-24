@@ -285,6 +285,14 @@ const SHORTCUT_START = CLIENT_SRC.indexOf('function isExpandShortcut(')
 const SHORTCUT_END = CLIENT_SRC.indexOf('\n}', SHORTCUT_START)
 assert.ok(SHORTCUT_START >= 0 && SHORTCUT_END > SHORTCUT_START, 'client.js 扩写快捷键切片定位失败')
 const isExpandShortcut = new Function(CLIENT_SRC.slice(SHORTCUT_START, SHORTCUT_END + 2) + '; return isExpandShortcut')()
+const SEND_SHORTCUT_START = CLIENT_SRC.indexOf('const EXPAND_SEND_SHORTCUT = ')
+const SEND_SHORTCUT_FN_START = CLIENT_SRC.indexOf('function isExpandSendShortcut(')
+const SEND_SHORTCUT_END = CLIENT_SRC.indexOf('\n}', SEND_SHORTCUT_FN_START)
+assert.ok(SEND_SHORTCUT_START >= 0 && SEND_SHORTCUT_FN_START > SEND_SHORTCUT_START
+  && SEND_SHORTCUT_END > SEND_SHORTCUT_FN_START, 'client.js 扩写发送快捷键切片定位失败')
+const isExpandSendShortcut = new Function(
+  CLIENT_SRC.slice(SEND_SHORTCUT_START, SEND_SHORTCUT_END + 2) + '; return isExpandSendShortcut',
+)()
 const MODEL_FORMAT_START = CLIENT_SRC.indexOf('function formatModelRef(')
 const MODEL_FORMAT_END = CLIENT_SRC.indexOf('\n}', MODEL_FORMAT_START)
 assert.ok(MODEL_FORMAT_START >= 0 && MODEL_FORMAT_END > MODEL_FORMAT_START, 'client.js 模型格式化函数切片定位失败')
@@ -459,6 +467,20 @@ test('快捷键:Alt 加 :; 物理键命中,不区分 Shift,其他组合与输入
   assert.equal(isExpandShortcut(press({ metaKey: true })), false)
   assert.equal(isExpandShortcut(press({ isComposing: true })), false)
   assert.equal(isExpandShortcut(press({ key: 'ArrowUp' })), false)
+})
+
+test('快捷键:Alt+Enter 只命中精确组合,其他 Enter 组合与输入法组合放行', () => {
+  const press = (overrides) => ({
+    altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, key: 'Enter', ...overrides,
+  })
+  assert.equal(isExpandSendShortcut(press({})), true)
+  assert.equal(isExpandSendShortcut(press({ altKey: false })), false)
+  assert.equal(isExpandSendShortcut(press({ ctrlKey: true })), false)
+  assert.equal(isExpandSendShortcut(press({ metaKey: true })), false)
+  assert.equal(isExpandSendShortcut(press({ shiftKey: true })), false)
+  assert.equal(isExpandSendShortcut(press({ isComposing: true })), false)
+  assert.equal(isExpandSendShortcut(press({ key: 'Escape' })), false)
+  assert.equal(isExpandSendShortcut(null), false)
 })
 
 test('源码契约:扩写快捷键校验输入框焦点并挂文档捕获监听', () => {
@@ -1678,6 +1700,30 @@ test('源码契约:悬浮窗支持 Esc 关闭、流式渲染、直接发送与�
   assert.ok(body.includes("snap.focusReason === 'result'"))
   assert.ok(body.includes("active.closest('.cx-expand')"))
   assert.ok(body.includes('自动发送'))
+})
+
+test('源码契约:Alt+Enter 发送复用发送按钮入口并监听输入区', () => {
+  const start = CLIENT_SRC.indexOf('function ExpandOverlay(')
+  const end = CLIENT_SRC.indexOf('// 启停开关行工厂')
+  assert.ok(start >= 0 && end > start, 'client.js 扩写悬浮窗切片定位失败')
+  const body = CLIENT_SRC.slice(start, end)
+  assert.ok(body.includes('isExpandSendShortcut(event)'))
+  assert.ok(body.includes("addEventListener('keydown', onSendShortcut, true)"))
+  const handlerStart = body.indexOf('function onSendShortcut(event)')
+  const handlerEnd = body.indexOf("document.addEventListener('keydown', onSendShortcut, true)", handlerStart)
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, 'Alt+Enter 处理器切片定位失败')
+  const handler = body.slice(handlerStart, handlerEnd)
+  assert.ok(handler.includes('sendWithFocus()'))
+  assert.ok(!handler.includes('controller.send('))
+})
+
+test('源码契约:风格行只提供档位选择,不显示下次生成生效', () => {
+  const start = CLIENT_SRC.indexOf('const styleRow =')
+  const end = CLIENT_SRC.indexOf('const modelTitle =', start)
+  assert.ok(start >= 0 && end > start, 'client.js 风格行切片定位失败')
+  const row = CLIENT_SRC.slice(start, end)
+  assert.ok(row.includes('EXPAND_STYLE_OPTIONS.map'))
+  assert.ok(!row.includes('下次生成生效'))
 })
 
 test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () => {

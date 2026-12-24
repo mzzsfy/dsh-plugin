@@ -110,12 +110,25 @@ test('扩写悬浮窗:关闭时不渲染;结果态同时保留原文与结果并
   assert.equal(html.match(/<textarea/g)?.length, 2)
   assert.ok(html.includes('重新生成'))
   assert.ok(html.includes('发送'))
-  assert.ok(html.includes('已生成,点「发送」或按 Ctrl/⌘+Enter 发送'))
+  assert.ok(html.includes('已生成,点「发送」或按 Ctrl/⌘+Enter 或 Alt+Enter 发送'))
   assert.ok(html.includes('Ctrl/⌘+Enter 生成'))
-  assert.ok(html.includes('Ctrl/⌘+Enter 发送'))
+  assert.ok(html.includes('Ctrl/⌘+Enter 或 Alt+Enter 发送'))
   assert.ok(!html.includes('替换输入框'))
   assert.ok(!html.includes('写回'))
   assert.ok(!/<button[^>]*>修改<\/button>/.test(html))
+})
+
+test('扩写悬浮窗:风格选择不显示面向持久化的额外提示', () => {
+  const { overlay } = loadExpandComponents()
+  const html = renderToStaticMarkup(React.createElement(overlay, {
+    controller: fakeController(snapshot({
+      phase: 'result', result: '扩写结果', showResult: true, style: 'simple',
+    })),
+  }))
+  assert.ok(html.includes('扩写风格'))
+  assert.ok(html.includes('简单'))
+  assert.ok(html.includes('详细'))
+  assert.ok(!html.includes('下次生成生效'))
 })
 
 test('扩写悬浮窗:倒计时期间发送按钮显示剩余秒数并出现修改按钮', () => {
@@ -204,7 +217,7 @@ test('扩写悬浮窗:扩写中显示流式结果与进度', () => {
   assert.ok(html.includes('半截'))
   assert.ok(html.includes('readOnly=""'))
   assert.ok(html.includes('disabled=""'))
-  assert.ok(!html.includes('已生成,点「发送」或按 Ctrl/⌘+Enter 发送'))
+  assert.ok(!html.includes('已生成,点「发送」或按 Ctrl/⌘+Enter 或 Alt+Enter 发送'))
 })
 
 test('扩写悬浮窗:加载中、不可用、当前会话模型、自定义覆盖与最近请求回退都有明确文案', () => {
