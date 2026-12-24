@@ -29,6 +29,9 @@ const SLOW_UNIT_ROUNDS = {
 }
 const unitRounds = (name) => SLOW_UNIT_ROUNDS[name]
 const GENERIC_TEST_SUFFIX = '.test.mjs'
+// 真实浏览器用例:落在 test/e2e/ 子目录,不进包的发布门禁,聚合时独立成单元
+const E2E_TEST_DIR = 'e2e'
+const E2E_UNIT_SUFFIX = '_e2e'
 // 平台专属测试文件后缀:通用 *.test.mjs 两平台都跑,专属文件仅对应平台跑(CI=linux)
 const PLATFORM_TEST_SUFFIXES = {
   win32: '.win.test.mjs',
@@ -74,6 +77,18 @@ export function filterTestFiles(files, platform = process.platform) {
 export function applicableTestFiles(dir, testDir) {
   return filterTestFiles(readdirSync(join(dir, testDir)).filter(f => f.endsWith(GENERIC_TEST_SUFFIX) || Object.values(PLATFORM_TEST_SUFFIXES).some(s => f.endsWith(s))).sort())
     .map(f => join(testDir, f))
+}
+
+// test/e2e/ 子目录的真实浏览器用例;子目录不存在 -> 空数组。
+// 子目录内命名不符的文件在三处入口都不会被跑到,直接报错而不是静默丢掉覆盖
+function e2eTestFiles(dir, testDir) {
+  const e2eDir = join(dir, testDir, E2E_TEST_DIR)
+  if (!existsSync(e2eDir)) return []
+  const expectedSuffix = `.${E2E_TEST_DIR}${GENERIC_TEST_SUFFIX}`
+  const files = applicableTestFiles(dir, join(testDir, E2E_TEST_DIR))
+  const misplaced = files.filter(file => !file.endsWith(expectedSuffix))
+  if (misplaced.length > 0) throw new Error(`test/${E2E_TEST_DIR}/ 内的用例须以 ${expectedSuffix} 结尾: ${misplaced.join(', ')}`)
+  return files
 }
 
 // 包内 test script 的 node 运行参数段(--test 锚点之前),供桩预载等 flag 随单元透传。
@@ -197,15 +212,22 @@ export function discoverUnits(repoRoot, changedLines) {
     if (changed && !changed.has(dir)) continue
     const pkgDir = join(repoRoot, PACKAGES_DIR, dir)
     const files = applicableTestFiles(pkgDir, 'test')
-    if (files.length === 0) continue
+    const e2eFiles = e2eTestFiles(pkgDir, 'test')
+    if (files.length === 0 && e2eFiles.length === 0) continue
     const testScript = readTestScript(pkgDir)
+    // e2e 单元恒用 node --test 形态,紧跟所属包:自定义 runner 协议不套用到子目录
+    const pushE2e = () => {
+      if (e2eFiles.length > 0) units.push({name: `${dir}${E2E_UNIT_SUFFIX}`, command: [process.execPath, '--test', ...e2eFiles], cwd: pkgDir, rounds: unitRounds(dir)})
+    }
     // 自定义 runner 协议:非 `node --test` 形态整体执行,包保留其准备逻辑
     if (!isNodeTestScript(testScript) && testScript !== undefined) {
       units.push({name: dir, command: testScript.split(' '), cwd: pkgDir, rounds: unitRounds(dir)})
+      pushE2e()
       continue
     }
     const flags = nodeFlagsFromTestScript(testScript)
-    units.push({name: dir, command: [process.execPath, ...flags, '--test', ...files], cwd: pkgDir, rounds: unitRounds(dir)})
+    if (files.length > 0) units.push({name: dir, command: [process.execPath, ...flags, '--test', ...files], cwd: pkgDir, rounds: unitRounds(dir)})
+    pushE2e()
   }
   const repoFiles = applicableTestFiles(repoRoot, 'tests')
   if (repoFiles.length > 0) units.push({name: 'repo-tests', command: [process.execPath, '--test', ...repoFiles], cwd: repoRoot})
