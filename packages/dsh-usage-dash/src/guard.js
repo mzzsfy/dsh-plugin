@@ -108,7 +108,7 @@ export function installGuard(ctx, deps) {
     return clock() - read.at < SPENT_CACHE_TTL_MS ? read : null
   }
 
-  // 燃烧率取最近 30 分钟分钟桶:窗口内价格按当前规则命中
+  // 燃烧率取最近完整分钟桶:窗口内价格按当前规则命中
   const rateAt = async (at) => {
     // 定价域在 apply 后才打开完成:首请求前等就绪,免把已配价格当未定价
     await deps.pricing?.ready?.()

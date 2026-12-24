@@ -333,11 +333,11 @@ test('Given 分钟桶费用 When 评估 Then 速率折算每小时且按分钟�
   const harness = makeCtx()
   const guard = installGuard(harness.ctx, deps)
   await guard.refresh()
-  // 30 分钟窗口内 2 元 → 每小时 4 元;日限额剩 40 → ETA 10 小时
-  assert.equal(guard.status().evaluation.ratePerHour, 4)
-  assert.equal(guard.status().evaluation.eta.hoursLeft, 10)
+  // 10 分钟窗口内 2 元 → 每小时 12 元;日限额剩 40 → ETA 10/3 小时
+  assert.equal(guard.status().evaluation.ratePerHour, 12)
+  assert.equal(guard.status().evaluation.eta.hoursLeft, 40 / 12)
   assert.equal(deps.calls.rangeArgs[0].granularity, GRANULARITY_MINUTE)
-  assert.match(deps.calls.rangeArgs[0].from, /^2026-11-15T09:30$/)
+  assert.match(deps.calls.rangeArgs[0].from, /^2026-11-15T09:50$/)
   assert.match(deps.calls.rangeArgs[0].to, /^2026-11-15T09:50$/)
 })
 
