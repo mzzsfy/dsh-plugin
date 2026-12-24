@@ -141,7 +141,7 @@ const importCalls = (plugin) => plugin.calls.filter(call => call.path === '/conf
 const editorLoads = (plugin) => plugin.calls.filter(call => call.path === '/editor')
 
 test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后重读并选中新增配置、脏草稿禁用入口', async (t) => {
-  const fake = board({ diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1 } })
+  const fake = board({ diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1, incompleteEntryProbes: 0 } })
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),

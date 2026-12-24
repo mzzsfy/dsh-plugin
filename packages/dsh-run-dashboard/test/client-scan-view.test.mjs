@@ -102,7 +102,7 @@ test('状态文案:诊断提示只在对应计数大于零时追加,缺失字段
   const plain = '找到 1 个可添加的运行方式 · 已选 1 个'
   assert.equal(scanStatusText(base, 1), plain, '没有 diagnostics 时保持原样')
   assert.equal(scanStatusText({ ...base, diagnostics: {} }, 1), plain, '字段缺失保持原样')
-  assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 0, oversizedManifests: 0 } }, 1), plain)
+  assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 0, oversizedManifests: 0, incompleteEntryProbes: 0 } }, 1), plain)
   assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 2, unreadableManifests: 0, oversizedManifests: 0 } }, 1),
     `${plain} · 部分目录或清单无法读取`)
   assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 1, oversizedManifests: 0 } }, 1),
@@ -112,9 +112,23 @@ test('状态文案:诊断提示只在对应计数大于零时追加,缺失字段
   assert.equal(scanStatusText({
     ...base,
     truncated: true,
-    diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1 },
-  }, 1), `${plain} · 结果被截断，已省略部分工程 · 部分目录或清单无法读取 · 部分清单超出大小上限`)
+    diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1, incompleteEntryProbes: 2 },
+  }, 1), `${plain} · 结果被截断，已省略部分工程 · 部分目录或清单无法读取 · 部分清单超出大小上限 · 部分工程的入口探测未完成`)
   assert.equal(scanStatusText({ ...base, diagnostics: null }, 1), plain)
+})
+
+test('状态文案:入口探测未完成单独提示,不与结果截断混淆', () => {
+  const base = { suggestions: [{ key: 'a' }], truncated: false }
+  const plain = '找到 1 个可添加的运行方式 · 已选 1 个'
+  assert.equal(scanStatusText({ ...base, diagnostics: { incompleteEntryProbes: 0 } }, 1), plain, '入口探测计数为 0 不追加')
+  const incomplete = scanStatusText({ ...base, diagnostics: { incompleteEntryProbes: 3 } }, 1)
+  assert.equal(incomplete, `${plain} · 部分工程的入口探测未完成`)
+  assert.equal(incomplete.includes('结果被截断'), false, '入口未探测完不代表结果被截断')
+  assert.equal(
+    scanStatusText({ ...base, truncated: true, diagnostics: { incompleteEntryProbes: 3 } }, 1),
+    `${plain} · 结果被截断，已省略部分工程 · 部分工程的入口探测未完成`,
+    '结果截断与入口探测未完成可以同时出现',
+  )
 })
 
 test('筛选:label、命令、参数、来源与类型中文名大小写不敏感,空查询保持原有分组', () => {

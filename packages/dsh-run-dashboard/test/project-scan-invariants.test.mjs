@@ -42,8 +42,8 @@ const DEFAULT_LIMITS = {
 }
 
 // 主入口探测的独立预算,与扫描器内部口径一致
-const JAVA_MAIN_SCAN_FILES = 200
-const JAVA_MAIN_SCAN_BYTES = 128 * 1024
+const JAVA_MAIN_SCAN_FILES = 2000
+const JAVA_MAIN_SCAN_BYTES = 1024 * 1024
 const DOTNET_IMPORT_SCAN_FILES = 200
 
 const KINDS = new Set([
@@ -181,6 +181,7 @@ async function assertScanInvariants(result, root, options = {}) {
   assert.equal(result.workspace, resolve(root))
   assert.equal(typeof result.truncated, 'boolean')
   assert.deepEqual(Object.keys(result.diagnostics).sort(), [
+    'incompleteEntryProbes',
     'oversizedManifests',
     'unreadableDirs',
     'unreadableManifests',
@@ -1094,7 +1095,8 @@ test('Directory.Build.props 显式 Import 链、循环、越界与预算', async
       `${blocked} 不应产生建议`,
     )
   }
-  assert.equal(result.truncated, true, 'Import 深度超限应置 truncated')
+  assert.equal(result.truncated, false, 'Import 预算耗尽不应置 truncated')
+  assert.equal(result.diagnostics.incompleteEntryProbes, 2)
 })
 
 test('Maven exec 仅识别有效 mainClass 且过滤 pluginManagement 与 profile', async (t) => {
@@ -1218,7 +1220,7 @@ lazy val linked = project.in(file("linked"))
   )
 })
 
-test('Java 主入口探测:字符串伪 main 不命中且超限置 truncated', async (t) => {
+test('Java 主入口探测:字符串伪 main 不命中且预算不完整仅计入 diagnostics', async (t) => {
   const fakeRoot = await createWorkspace(t, {
     'fake/pom.xml': SPRING_BOOT_POM,
     'fake/src/main/java/Fake.java':
@@ -1245,8 +1247,9 @@ test('Java 主入口探测:字符串伪 main 不命中且超限置 truncated', a
   await assertScanInvariants(hugeResult, hugeRoot)
   assert.deepEqual(hugeResult.summary, { java: 1 })
   assert.equal(hugeResult.suggestions[0].options.cwd, `${WORKSPACE_FOLDER}/huge`)
-  assert.equal(hugeResult.truncated, true)
+  assert.equal(hugeResult.truncated, false)
   assert.deepEqual(hugeResult.diagnostics, {
+    incompleteEntryProbes: 0,
     unreadableDirs: 0,
     unreadableManifests: 0,
     oversizedManifests: 0,
@@ -1263,5 +1266,6 @@ test('Java 主入口探测:字符串伪 main 不命中且超限置 truncated', a
   const budgetResult = await scanProject(budgetRoot)
   await assertScanInvariants(budgetResult, budgetRoot)
   assert.deepEqual(budgetResult.suggestions, [])
-  assert.equal(budgetResult.truncated, true)
+  assert.equal(budgetResult.truncated, false)
+  assert.equal(budgetResult.diagnostics.incompleteEntryProbes, 1)
 })

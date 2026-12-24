@@ -2326,6 +2326,8 @@ ${confirmOverwriteText({
       text3 += " · 部分目录或清单无法读取";
     }
     if (diagnosticCount(diagnostics?.oversizedManifests) > 0) text3 += " · 部分清单超出大小上限";
+    const incompleteEntryProbes = diagnosticCount(diagnostics?.incompleteEntryProbes);
+    if (incompleteEntryProbes > 0) text3 += " · 部分工程的入口探测未完成";
     if (filterActive && Number.isFinite(visibleCount) && visibleCount >= 0) text3 += ` · 当前显示 ${Math.floor(visibleCount)} 个`;
     return text3;
   }

@@ -14,6 +14,21 @@ import {
   SCAN_PROGRESS_INTERVAL_MS,
 } from '../src/lib/project-scan.mjs'
 
+const JAVA_MAIN_SCAN_DEPTH = 16
+const JAVA_MAIN_SCAN_FILES = 2000
+const JAVA_MAIN_SCAN_DIRS = 1000
+const JAVA_MAIN_SCAN_BYTES = 1024 * 1024
+const JAVA_MAIN_SCAN_READ_BYTES = 32 * 1024 * 1024
+const JAVA_LIBRARY_MODULE_FILES = 1786
+const DOTNET_IMPORT_SCAN_DEPTH = 8
+const DOTNET_IMPORT_SCAN_FILES = 200
+const DOTNET_IMPORT_SCAN_READS = 160
+const DOTNET_IMPORT_SCAN_DIRS = 128
+const MAVEN_PARENT_MAX_DEPTH = 8
+const ELIXIR_ENDPOINT_SCAN_FILES = 500
+const ELIXIR_ENDPOINT_SCAN_DEPTH = 6
+const SCAN_READ_CONCURRENCY = 16
+
 async function workspace(t, files = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-project-scan-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -25,9 +40,24 @@ async function workspace(t, files = {}) {
   return root
 }
 
+function mavenParentChainFiles(prefix, { rootBody = '', leafBody = '' } = {}) {
+  const files = {}
+  const chainLength = MAVEN_PARENT_MAX_DEPTH + 2
+  for (let index = 0; index < chainLength; index += 1) {
+    const parent = index < chainLength - 1
+      ? `<parent><relativePath>../d${index + 1}/pom.xml</relativePath></parent>`
+      : ''
+    const leaf = index === chainLength - 1 ? leafBody : ''
+    const root = index === 0 ? rootBody : ''
+    files[`${prefix}/d${index}/pom.xml`] = `<project>${parent}${leaf}${root}</project>`
+  }
+  return files
+}
+
 function assertProjection(result) {
   assert.equal(result.ok, true)
   assert.deepEqual(Object.keys(result.diagnostics).sort(), [
+    'incompleteEntryProbes',
     'oversizedManifests',
     'unreadableDirs',
     'unreadableManifests',
@@ -71,6 +101,10 @@ test('导出有界扫描常量', () => {
   for (const value of [SCAN_MAX_DEPTH, SCAN_MAX_PROJECTS, SCAN_MAX_SUGGESTIONS, SCAN_MAX_DIRS, MAX_MANIFEST_BYTES]) {
     assert.ok(Number.isInteger(value) && value > 0)
   }
+  assert.deepEqual(
+    [SCAN_MAX_DEPTH, SCAN_MAX_PROJECTS, SCAN_MAX_SUGGESTIONS, SCAN_MAX_DIRS],
+    [32, 5000, 5000, 50000],
+  )
   assert.equal(SCAN_PROGRESS_INTERVAL_MS, 1000)
 })
 
@@ -637,23 +671,71 @@ test('Maven modules 超过解析上限时置 truncated', async (t) => {
   assert.deepEqual(result.suggestions, [])
 })
 
-test('Maven parent 链超过深度上限时置 truncated', async (t) => {
-  const files = {}
-  for (let index = 0; index < 10; index += 1) {
-    const parent = index < 9
-      ? `<parent><relativePath>../d${index + 1}/pom.xml</relativePath></parent>`
-      : ''
-    const plugin = index === 9
-      ? `<build><plugins><plugin>
-        <artifactId>spring-boot-maven-plugin</artifactId>
-      </plugin></plugins></build>`
-      : ''
-    files[`deep/d${index}/pom.xml`] = `<project>${parent}${plugin}</project>`
-  }
+test('Maven parent 链超过深度上限时计入 incompleteEntryProbes', async (t) => {
+  const files = mavenParentChainFiles('deep', {
+    leafBody: `<build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build>`,
+  })
   files['deep/d0/src/main/java/App.java'] = 'public class App { public static void main(String[] args) {} }\n'
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Maven 深 parent 已生成 exec 建议时不计数', async (t) => {
+  const files = mavenParentChainFiles('deep-exec', {
+    rootBody: `<build><plugins><plugin>
+      <artifactId>exec-maven-plugin</artifactId>
+      <configuration><mainClass>demo.Main</mainClass></configuration>
+    </plugin></plugins></build>`,
+  })
+  files['deep-exec/d0/src/main/java/demo/Main.java'] =
+    'package demo;\npublic class Main { public static void main(String[] args) {} }\n'
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.summary, { java: 1 })
+  assert.equal(result.suggestions.length, 1)
+  assert.deepEqual(
+    result.suggestions[0].args,
+    ['-q', 'compile', 'exec:java', '-Dexec.mainClass=demo.Main'],
+  )
+})
+
+test('Maven packaging=pom 聚合模块不计数', async (t) => {
+  const files = mavenParentChainFiles('aggregate', {
+    rootBody: '<packaging>pom</packaging>',
+  })
+  files['aggregate/d0/src/main/java/App.java'] =
+    'public class App { public static void main(String[] args) {} }\n'
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Maven 深 parent 库模块无 main 不计数', async (t) => {
+  const root = await workspace(t, mavenParentChainFiles('library'))
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Maven 深 parent 且 main 探测不完整时只保留 Java 计数', async (t) => {
+  const files = mavenParentChainFiles('main-budget')
+  files['main-budget/d0/src/main/java/Big.java'] = `${'x'.repeat(JAVA_MAIN_SCAN_BYTES + 1)}
+public class Big {}
+`
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
@@ -747,66 +829,121 @@ test('Java 主入口忽略字符串字面量但保留字符串外代码', async 
   assert.equal(result.suggestions[0].options.cwd, '${workspaceFolder}/real')
 })
 
-test('Java 主入口探测文件预算耗尽时不再静默漏报', async (t) => {
+test('Java 主入口探测文件预算耗尽时计入 incompleteEntryProbes', async (t) => {
   const files = {
     'budget/pom.xml': `<project><build><plugins><plugin>
       <artifactId>spring-boot-maven-plugin</artifactId>
     </plugin></plugins></build></project>`,
   }
-  for (let i = 0; i < 200; i += 1) {
-    files[`budget/src/main/java/A${String(i).padStart(3, '0')}.java`] = 'class Filler {}\n'
+  for (let i = 0; i < JAVA_MAIN_SCAN_FILES; i += 1) {
+    files[`budget/src/main/java/A${String(i).padStart(4, '0')}.java`] = 'class Filler {}\n'
   }
   files['budget/src/main/java/ZMain.java'] = 'public class ZMain { public static void main(String[] args) {} }\n'
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('Java 主入口探测目录预算耗尽时不再静默漏报', async (t) => {
+test('Java 主入口探测覆盖 1786 文件模块', async (t) => {
+  const files = {
+    'java-library/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+  }
+  for (let i = 0; i < JAVA_LIBRARY_MODULE_FILES; i += 1) {
+    files[`java-library/src/main/java/A${String(i).padStart(4, '0')}.java`] = 'class Filler {}\n'
+  }
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口探测目录预算耗尽时计入 incompleteEntryProbes', async (t) => {
   const files = {
     'budget-dirs/pom.xml': `<project><build><plugins><plugin>
       <artifactId>spring-boot-maven-plugin</artifactId>
     </plugin></plugins></build></project>`,
     'budget-dirs/src/main/java/z-main/Main.java': 'public class Main { public static void main(String[] args) {} }\n',
   }
-  for (let index = 0; index < 200; index += 1) {
-    files[`budget-dirs/src/main/java/d${String(index).padStart(3, '0')}/.keep`] = ''
+  for (let index = 0; index < JAVA_MAIN_SCAN_DIRS; index += 1) {
+    files[`budget-dirs/src/main/java/d${String(index).padStart(4, '0')}/.keep`] = ''
   }
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('Java 主入口探测深度预算耗尽时不再静默漏报', async (t) => {
+test('Java 主入口探测深度预算耗尽时计入 incompleteEntryProbes', async (t) => {
+  const deepPath = Array.from(
+    { length: JAVA_MAIN_SCAN_DEPTH + 1 },
+    (_, index) => `d${index}`,
+  ).join('/')
   const root = await workspace(t, {
     'budget-depth/pom.xml': `<project><build><plugins><plugin>
       <artifactId>spring-boot-maven-plugin</artifactId>
     </plugin></plugins></build></project>`,
-    'budget-depth/src/main/java/d0/d1/d2/d3/d4/d5/d6/d7/d8/Main.java':
+    [`budget-depth/src/main/java/${deepPath}/Main.java`]:
       'public class Main { public static void main(String[] args) {} }\n',
   })
-  const result = await scanOk(root, { maxDepth: 20 })
-  assert.equal(result.truncated, true)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('Java 主入口单文件超过探测上限时置 truncated', async (t) => {
+test('Java 主入口单文件超过探测上限时计入 incompleteEntryProbes', async (t) => {
   const root = await workspace(t, {
     'large-main/pom.xml': `<project><build><plugins><plugin>
       <artifactId>spring-boot-maven-plugin</artifactId>
     </plugin></plugins></build></project>`,
-    'large-main/src/main/java/Big.java': `${'x'.repeat(128 * 1024 + 1)}
+    'large-main/src/main/java/Big.java': `${'x'.repeat(JAVA_MAIN_SCAN_BYTES + 1)}
 public class Big { public static void main(String[] args) {} }
 `,
   })
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('Java 主入口读取失败时置 truncated', async (t) => {
+test('Java 主入口探测只接受候选源文件', async (t) => {
+  const root = await workspace(t, {
+    'java-ignore/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'java-ignore/src/main/java/Notes.txt': 'x'.repeat(JAVA_MAIN_SCAN_BYTES + 1),
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口总读取字节超限时计入 incompleteEntryProbes', async (t) => {
+  const files = {
+    'java-read-budget/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+  }
+  const fileCount = Math.floor(JAVA_MAIN_SCAN_READ_BYTES / JAVA_MAIN_SCAN_BYTES) + 1
+  const source = 'x'.repeat(JAVA_MAIN_SCAN_BYTES)
+  for (let index = 0; index < fileCount; index += 1) {
+    files[`java-read-budget/src/main/java/A${String(index).padStart(3, '0')}.java`] = source
+  }
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口读取失败时计入 incompleteEntryProbes', async (t) => {
   if (process.platform === 'win32' || process.getuid?.() === 0) {
     t.skip('需要非 root 的 POSIX 权限语义')
     return
@@ -822,7 +959,8 @@ test('Java 主入口读取失败时置 truncated', async (t) => {
   await chmod(source, 0o000)
   try {
     const result = await scanOk(root)
-    assert.equal(result.truncated, true)
+    assert.equal(result.truncated, false)
+    assert.equal(result.diagnostics.incompleteEntryProbes, 1)
     assert.deepEqual(result.suggestions, [])
   } finally {
     await chmod(source, 0o644)
@@ -1149,12 +1287,12 @@ test('.NET Directory.Build.props 显式导入链继承 OutputType', async (t) =>
   )
 })
 
-test('.NET Directory.Build.props 大量 Import 目录预算耗尽置 truncated', async (t) => {
+test('.NET Directory.Build.props Import 目录预算耗尽时计入 incompleteEntryProbes', async (t) => {
   const files = {
     'dotnet-import-many/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
   }
   const imports = []
-  for (let index = 0; index < 300; index += 1) {
+  for (let index = 0; index < DOTNET_IMPORT_SCAN_DIRS; index += 1) {
     const tag = String(index).padStart(3, '0')
     files[`dotnet-import-many/props/p${tag}/Directory.Build.props`] = '<Project></Project>'
     imports.push(`<Import Project="../props/p${tag}/Directory.Build.props" />`)
@@ -1162,16 +1300,17 @@ test('.NET Directory.Build.props 大量 Import 目录预算耗尽置 truncated',
   files['dotnet-import-many/app/Directory.Build.props'] = `<Project>${imports.join('')}</Project>`
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('.NET Directory.Build.props 大量 Import 读取预算耗尽置 truncated', async (t) => {
+test('.NET Directory.Build.props Import 读取预算耗尽时计入 incompleteEntryProbes', async (t) => {
   const files = {
     'dotnet-import-reads/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
   }
   const imports = []
-  for (let index = 0; index < 250; index += 1) {
+  for (let index = 0; index < DOTNET_IMPORT_SCAN_READS; index += 1) {
     const tag = String(index).padStart(3, '0')
     files[`dotnet-import-reads/app/p${tag}.props`] = '<Project></Project>'
     imports.push(`<Import Project="p${tag}.props" />`)
@@ -1179,27 +1318,29 @@ test('.NET Directory.Build.props 大量 Import 读取预算耗尽置 truncated',
   files['dotnet-import-reads/app/Directory.Build.props'] = `<Project>${imports.join('')}</Project>`
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('.NET Directory.Build.props 大量重复 Import 文件预算耗尽置 truncated', async (t) => {
+test('.NET Directory.Build.props 重复 Import 文件预算耗尽时计入 incompleteEntryProbes', async (t) => {
   const root = await workspace(t, {
     'dotnet-import-duplicate/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
     'dotnet-import-duplicate/app/shared.props': '<Project></Project>',
     'dotnet-import-duplicate/app/Directory.Build.props':
-      `<Project>${'<Import Project="shared.props" />'.repeat(250)}</Project>`,
+      `<Project>${'<Import Project="shared.props" />'.repeat(DOTNET_IMPORT_SCAN_FILES)}</Project>`,
   })
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
 })
 
-test('.NET Directory.Build.props 超深 Import 链置 truncated', async (t) => {
+test('.NET Directory.Build.props 超深 Import 链时计入 incompleteEntryProbes', async (t) => {
   const files = {
     'dotnet-import-deep/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
   }
-  const chainLength = 10
+  const chainLength = DOTNET_IMPORT_SCAN_DEPTH + 2
   for (let index = 0; index < chainLength; index += 1) {
     const tag = String(index).padStart(3, '0')
     if (index === chainLength - 1) {
@@ -1216,8 +1357,48 @@ test('.NET Directory.Build.props 超深 Import 链置 truncated', async (t) => {
     '<Project><Import Project="../props/p000/Directory.Build.props" /></Project>'
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 1)
   assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 预算超限但无 csproj 不计数', async (t) => {
+  const root = await workspace(t, {
+    'dotnet-no-project/app/shared.props': '<Project></Project>',
+    'dotnet-no-project/app/Directory.Build.props':
+      `<Project>${'<Import Project="shared.props" />'.repeat(DOTNET_IMPORT_SCAN_FILES)}</Project>`,
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 预算超限但 csproj 自带 OutputType 或 Web SDK 不计数', async (t) => {
+  const overLimitProps =
+    `<Project>${'<Import Project="shared.props" />'.repeat(DOTNET_IMPORT_SCAN_FILES)}</Project>`
+  const ownRoot = await workspace(t, {
+    'dotnet-own/app/shared.props': '<Project></Project>',
+    'dotnet-own/app/Directory.Build.props': overLimitProps,
+    'dotnet-own/app/App.csproj':
+      '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>',
+  })
+  const own = await scanOk(ownRoot)
+  assert.equal(own.truncated, false)
+  assert.equal(own.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(own.summary, { dotnet: 1 })
+  assert.equal(own.suggestions.length, 1)
+
+  const webRoot = await workspace(t, {
+    'dotnet-web/app/shared.props': '<Project></Project>',
+    'dotnet-web/app/Directory.Build.props': overLimitProps,
+    'dotnet-web/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>',
+  })
+  const web = await scanOk(webRoot)
+  assert.equal(web.truncated, false)
+  assert.equal(web.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(web.summary, { dotnet: 1 })
+  assert.equal(web.suggestions.length, 1)
 })
 
 test('.NET Directory.Build.props 拒绝越界与循环导入', async (t) => {
@@ -1373,7 +1554,7 @@ test('Elixir Phoenix 需要 config 与 lib endpoint', async (t) => {
   assert.equal(suggestion.options.cwd, null)
 })
 
-test('Elixir endpoint 探测文件预算耗尽时不再静默漏报', async (t) => {
+test('Elixir endpoint 探测不因无关 .ex 文件耗尽预算', async (t) => {
   const files = {
     'budget/mix.exs': `defmodule Budget.MixProject do
       use Mix.Project
@@ -1384,14 +1565,39 @@ test('Elixir endpoint 探测文件预算耗尽时不再静默漏报', async (t) 
     end`,
     'budget/config/config.exs': 'import Config\n',
   }
-  for (let index = 0; index < 500; index += 1) {
+  for (let index = 0; index < ELIXIR_ENDPOINT_SCAN_FILES; index += 1) {
     files[`budget/lib/a${String(index).padStart(3, '0')}.ex`] = ''
   }
   files['budget/lib/endpoint.ex'] = ''
   const root = await workspace(t, files)
   const result = await scanOk(root)
-  assert.equal(result.truncated, true)
-  assert.deepEqual(result.suggestions, [])
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.summary, { elixir: 1 })
+  assert.equal(result.suggestions.length, 1)
+})
+
+test('Elixir endpoint 探测最终找到时不计数', async (t) => {
+  const deep = Array.from(
+    { length: ELIXIR_ENDPOINT_SCAN_DEPTH + 1 },
+    (_, index) => `d${index}`,
+  ).join('/')
+  const root = await workspace(t, {
+    'mix.exs': `defmodule Demo.MixProject do
+      use Mix.Project
+      def application do
+        [extra_applications: [:logger]]
+      end
+      defp deps, do: [{:phoenix, "~> 1.7"}]
+    end`,
+    'config/config.exs': 'import Config\n',
+    'lib/endpoint.ex': '',
+    [`lib/${deep}/NoEndpoint.ex`]: '',
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(result.summary, { elixir: 1 })
 })
 
 test('Scala sbt 需要真实主入口', async (t) => {
@@ -1418,6 +1624,29 @@ test('Scala sbt 需要真实主入口', async (t) => {
   assert.ok(cwds.includes('${workspaceFolder}/annotation'))
   assert.ok(cwds.includes('${workspaceFolder}/app-entry'))
   assert.ok(result.suggestions.every((item) => item.command === 'sbt' && item.args[0] === 'run'))
+})
+
+test('Scala 入口探测最终找到时不计数，未找到且不完整时计数', async (t) => {
+  const hugeScala = `object Huge {\n${'x'.repeat(JAVA_MAIN_SCAN_BYTES + 1)}\n}\n`
+  const foundRoot = await workspace(t, {
+    'scala-huge/build.sbt': 'name := "scala-huge"\n',
+    'scala-huge/src/main/scala/AHuge.scala': hugeScala,
+    'scala-huge/src/main/scala/ZMain.scala':
+      'object ZMain { def main(args: Array[String]): Unit = {} }\n',
+  })
+  const found = await scanOk(foundRoot)
+  assert.equal(found.truncated, false)
+  assert.equal(found.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(found.summary, { scala: 1 })
+
+  const missingRoot = await workspace(t, {
+    'scala-missing/build.sbt': 'name := "scala-missing"\n',
+    'scala-missing/src/main/scala/AHuge.scala': hugeScala,
+  })
+  const missing = await scanOk(missingRoot)
+  assert.equal(missing.truncated, false)
+  assert.equal(missing.diagnostics.incompleteEntryProbes, 1)
+  assert.deepEqual(missing.suggestions, [])
 })
 
 test('Scala 多模块按真实主入口生成模块 run', async (t) => {
@@ -1595,6 +1824,7 @@ test('读取失败只计入 diagnostics 而不标记 truncated', async (t) => {
     assertProjection(result)
     assert.equal(result.truncated, false)
     assert.deepEqual(result.diagnostics, {
+      incompleteEntryProbes: 0,
       unreadableDirs: 1,
       unreadableManifests: 1,
       oversizedManifests: 0,
@@ -1729,6 +1959,33 @@ test('预算耗尽时标记 truncated', async (t) => {
   assert.deepEqual(manifestCapped.suggestions, [])
   assert.equal(manifestCapped.truncated, false)
   assert.equal(manifestCapped.diagnostics.oversizedManifests, 1)
+})
+
+test('有界并发预读保持 BFS 顺序与结果', async (t) => {
+  const topDirs = Array.from(
+    { length: SCAN_READ_CONCURRENCY * 2 },
+    (_, index) => `d${String(index).padStart(2, '0')}`,
+  )
+  const files = {
+    'package.json': JSON.stringify({ scripts: { root: 'node root.js' } }),
+    'd00/nested/package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+  }
+  for (const dir of topDirs) {
+    files[`${dir}/package.json`] = JSON.stringify({ scripts: { dev: 'vite' } })
+  }
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.incompleteEntryProbes, 0)
+  assert.deepEqual(
+    result.suggestions.map((item) => item.options.cwd),
+    [
+      null,
+      ...topDirs.map((dir) => '${workspaceFolder}/' + dir),
+      '${workspaceFolder}/d00/nested',
+    ],
+  )
+  assert.equal(result.summary.node, topDirs.length + 2)
 })
 
 test('key 稳定且同批 label 不区分大小写去重', async (t) => {

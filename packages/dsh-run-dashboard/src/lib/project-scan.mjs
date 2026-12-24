@@ -12,27 +12,36 @@ import {
   normalizeName,
 } from '../editor-util.js'
 
-export const SCAN_MAX_DEPTH = 8
-export const SCAN_MAX_PROJECTS = 500
-export const SCAN_MAX_SUGGESTIONS = 2000
-export const SCAN_MAX_DIRS = 3000
+export const SCAN_MAX_DEPTH = 32
+export const SCAN_MAX_PROJECTS = 5000
+export const SCAN_MAX_SUGGESTIONS = 5000
+export const SCAN_MAX_DIRS = 50000
 export const SCAN_PROGRESS_INTERVAL_MS = 1000
 export const MAX_MANIFEST_BYTES = 512 * 1024
+const SCAN_READ_CONCURRENCY = 16
 
 // 主入口与 endpoint 探测的独立预算
-const GRADLE_MAIN_SCAN = { maxDepth: 8, maxFiles: 200, maxDirs: 200 }
-const GRADLE_MAIN_MAX_BYTES = 128 * 1024
+const GRADLE_MAIN_MAX_BYTES = 1024 * 1024
+const GRADLE_MAIN_READ_BYTES = 32 * 1024 * 1024
+const GRADLE_MAIN_SCAN = {
+  maxDepth: 16,
+  maxFiles: 2000,
+  maxDirs: 1000,
+  maxBytes: GRADLE_MAIN_READ_BYTES,
+}
 const JAVA_STATIC_MAIN_PATTERN = /\bstatic\s+void\s+main\s*\(/
 const JAVA_MAIN_PATTERNS = [
   JAVA_STATIC_MAIN_PATTERN,
   /\bfun\s+main\s*\(/,
   /\bdef\s+main\s*\(/,
 ]
+const JAVA_MAIN_FILE_PATTERN = /\.(?:java|kt|groovy)$/i
 const SCALA_MAIN_PATTERNS = [
   /\bdef\s+main\s*\(/,
   /@main\b/,
   /\bobject\s+[A-Za-z_]\w*\s+extends\b[^{]*\bApp\b/,
 ]
+const SCALA_MAIN_FILE_PATTERN = /\.(?:scala|java)$/i
 const ELIXIR_ENDPOINT_SCAN = { maxDepth: 6, maxFiles: 500, maxDirs: 500 }
 const MAVEN_PARENT_MAX_DEPTH = 8
 const MAVEN_MODULE_LIMIT = 128
@@ -692,9 +701,22 @@ const gradleIncludes = (text, variables = new Map()) => {
   return { includes, truncated }
 }
 
-async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onProbeIncomplete) {
-  const budget = { files: limits.maxFiles, dirs: limits.maxDirs }
+async function findFileInTree(
+  roots,
+  limits,
+  inspectFile,
+  onUnreadableDir,
+  onProbeIncomplete,
+  acceptFile = null,
+) {
+  const budget = {
+    files: limits.maxFiles,
+    dirs: limits.maxDirs,
+    bytes: limits.maxBytes ?? Infinity,
+    stop: false,
+  }
   const walk = async (abs, depth) => {
+    if (budget.stop) return false
     if (budget.dirs <= 0) {
       onProbeIncomplete?.()
       return false
@@ -709,6 +731,7 @@ async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onPro
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {
+      if (budget.stop) return false
       if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue
       if (entry.isDirectory()) {
         if (depth >= limits.maxDepth) {
@@ -716,15 +739,18 @@ async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onPro
           continue
         }
         if (await walk(join(abs, entry.name), depth + 1)) return true
+        if (budget.stop) return false
         continue
       }
       if (!entry.isFile()) continue
+      if (acceptFile !== null && !acceptFile(entry.name)) continue
       if (budget.files <= 0) {
         onProbeIncomplete?.()
         return false
       }
       budget.files -= 1
-      if (await inspectFile(join(abs, entry.name), entry.name)) return true
+      if (await inspectFile(join(abs, entry.name), entry.name, budget)) return true
+      if (budget.stop) return false
     }
     return false
   }
@@ -780,9 +806,13 @@ const stripCodeNoise = (text) => {
   return output
 }
 
-const hasJavaMainEntry = (abs, onUnreadableDir, onProbeIncomplete) => {
+const hasJavaMainEntry = async (abs, onUnreadableDir, onProbeIncomplete) => {
+  let incomplete = false
+  const markIncomplete = () => {
+    incomplete = true
+  }
   const roots = ['java', 'kotlin', 'groovy'].map((name) => join(abs, 'src', 'main', name))
-  return findFileInTree(roots, GRADLE_MAIN_SCAN, async (path) => {
+  const found = await findFileInTree(roots, GRADLE_MAIN_SCAN, async (path, _name, budget) => {
     let info
     try {
       info = await lstat(path)
@@ -791,24 +821,36 @@ const hasJavaMainEntry = (abs, onUnreadableDir, onProbeIncomplete) => {
     }
     if (!info.isFile()) return false
     if (info.size > GRADLE_MAIN_MAX_BYTES) {
-      onProbeIncomplete?.()
+      markIncomplete()
       return false
     }
+    if (budget.bytes < info.size) {
+      markIncomplete()
+      budget.stop = true
+      return false
+    }
+    budget.bytes -= info.size
     let text
     try {
       text = await readFile(path, 'utf8')
     } catch {
-      onProbeIncomplete?.()
+      markIncomplete()
       return false
     }
     const code = stripCodeNoise(text)
     return JAVA_MAIN_PATTERNS.some((pattern) => pattern.test(code))
-  }, onUnreadableDir, onProbeIncomplete)
+  }, onUnreadableDir, markIncomplete, (name) => JAVA_MAIN_FILE_PATTERN.test(name))
+  if (!found && incomplete) onProbeIncomplete?.()
+  return found
 }
 
-const hasScalaMainEntry = (abs, onUnreadableDir, onProbeIncomplete) => {
+const hasScalaMainEntry = async (abs, onUnreadableDir, onProbeIncomplete) => {
+  let incomplete = false
+  const markIncomplete = () => {
+    incomplete = true
+  }
   const roots = ['scala', 'java'].map((name) => join(abs, 'src', 'main', name))
-  return findFileInTree(roots, GRADLE_MAIN_SCAN, async (path, name) => {
+  const found = await findFileInTree(roots, GRADLE_MAIN_SCAN, async (path, name, budget) => {
     const lower = name.toLowerCase()
     const isScala = lower.endsWith('.scala')
     const isJava = lower.endsWith('.java')
@@ -821,29 +863,46 @@ const hasScalaMainEntry = (abs, onUnreadableDir, onProbeIncomplete) => {
     }
     if (!info.isFile()) return false
     if (info.size > GRADLE_MAIN_MAX_BYTES) {
-      onProbeIncomplete?.()
+      markIncomplete()
       return false
     }
+    if (budget.bytes < info.size) {
+      markIncomplete()
+      budget.stop = true
+      return false
+    }
+    budget.bytes -= info.size
     let text
     try {
       text = await readFile(path, 'utf8')
     } catch {
-      onProbeIncomplete?.()
+      markIncomplete()
       return false
     }
     const code = stripCodeNoise(text)
     if (isScala) return SCALA_MAIN_PATTERNS.some((pattern) => pattern.test(code))
     return JAVA_STATIC_MAIN_PATTERN.test(code)
-  }, onUnreadableDir, onProbeIncomplete)
+  }, onUnreadableDir, markIncomplete, (name) => SCALA_MAIN_FILE_PATTERN.test(name))
+  if (!found && incomplete) onProbeIncomplete?.()
+  return found
 }
 
-const hasElixirEndpoint = (abs, onUnreadableDir, onProbeIncomplete) => findFileInTree(
-  [join(abs, 'lib')],
-  ELIXIR_ENDPOINT_SCAN,
-  (_path, name) => name === 'endpoint.ex',
-  onUnreadableDir,
-  onProbeIncomplete,
-)
+const hasElixirEndpoint = async (abs, onUnreadableDir, onProbeIncomplete) => {
+  let incomplete = false
+  const markIncomplete = () => {
+    incomplete = true
+  }
+  const found = await findFileInTree(
+    [join(abs, 'lib')],
+    ELIXIR_ENDPOINT_SCAN,
+    (_path, name) => name === 'endpoint.ex',
+    onUnreadableDir,
+    markIncomplete,
+    (name) => name === 'endpoint.ex',
+  )
+  if (!found && incomplete) onProbeIncomplete?.()
+  return found
+}
 
 const isIgnoredGoSource = (text) => {
   const normalized = text.replace(/^\uFEFF/, '')
@@ -880,12 +939,19 @@ const normalizeDotnetImportPath = (text) => {
   return value.replace(/\\/g, '/')
 }
 
+const DOTNET_WEB_WORKER_SDK_PATTERN = /<Project\b[^>]*\bSdk\s*=\s*["'][^"']*Microsoft\.NET\.Sdk\.(?:Web|Worker)[^"']*["']/i
+
 const dotnetProjectIsRunnable = (text, inheritedOutputType) => {
   const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
-  if (/<Project\b[^>]*\bSdk\s*=\s*["'][^"']*Microsoft\.NET\.Sdk\.(?:Web|Worker)[^"']*["']/i.test(stripped)) return true
+  if (DOTNET_WEB_WORKER_SDK_PATTERN.test(stripped)) return true
   const ownOutputType = dotnetOutputTypeOf(stripped)
   if (ownOutputType !== null) return /^(?:Exe|WinExe)$/i.test(ownOutputType)
   return inheritedOutputType !== null && /^(?:Exe|WinExe)$/i.test(inheritedOutputType)
+}
+
+const dotnetProjectNeedsInheritedOutputType = (text) => {
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
+  return !DOTNET_WEB_WORKER_SDK_PATTERN.test(stripped) && dotnetOutputTypeOf(stripped) === null
 }
 
 const scalaModules = (text) => {
@@ -1206,6 +1272,7 @@ export async function scanProject(workspace, options = {}) {
     projectRoots: 0,
     seenKeys: new Set(),
     diagnostics: {
+      incompleteEntryProbes: 0,
       unreadableDirs: 0,
       unreadableManifests: 0,
       oversizedManifests: 0,
@@ -1236,6 +1303,15 @@ export async function scanProject(workspace, options = {}) {
   const manifestCache = new Map()
   const markTruncated = () => {
     state.truncated = true
+  }
+  const markIncompleteEntryProbe = () => {
+    state.diagnostics.incompleteEntryProbes += 1
+  }
+  const startEntriesPrefetch = (item) => {
+    item.entriesPromise = readDirEntries(item.abs).then(
+      (entries) => ({ ok: true, entries }),
+      () => ({ ok: false }),
+    )
   }
   const markUnreadableDir = (abs) => {
     const key = pathKey(abs)
@@ -1299,12 +1375,12 @@ export async function scanProject(workspace, options = {}) {
     const imports = dotnetImportsOf(text)
     if (imports.length === 0) return null
     if (depth >= DOTNET_IMPORT_SCAN.maxDepth) {
-      markTruncated()
+      trace.incomplete = true
       return null
     }
     for (const raw of imports) {
       if (trace.filesLeft <= 0) {
-        markTruncated()
+        trace.incomplete = true
         return null
       }
       trace.filesLeft -= 1
@@ -1318,14 +1394,14 @@ export async function scanProject(workspace, options = {}) {
       const importDir = pathKey(dirname(importAbs))
       if (!trace.visitedDirs.has(importDir)) {
         if (trace.dirsLeft <= 0) {
-          markTruncated()
+          trace.incomplete = true
           return null
         }
         trace.dirsLeft -= 1
         trace.visitedDirs.add(importDir)
       }
       if (trace.readsLeft <= 0) {
-        markTruncated()
+        trace.incomplete = true
         return null
       }
       trace.readsLeft -= 1
@@ -1344,8 +1420,10 @@ export async function scanProject(workspace, options = {}) {
       dirsLeft: DOTNET_IMPORT_SCAN.maxDirs - 1,
       visitedFiles: new Set([pathKey(propsAbs)]),
       visitedDirs: new Set([pathKey(dirname(propsAbs))]),
+      incomplete: false,
     }
-    return walkDotnetPropsOutputType(propsAbs, text, trace, 0)
+    const outputType = await walkDotnetPropsOutputType(propsAbs, text, trace, 0)
+    return { outputType, incomplete: trace.incomplete }
   }
   const pomCache = new Map()
   const readPomInfo = async (abs) => {
@@ -1372,18 +1450,19 @@ export async function scanProject(workspace, options = {}) {
     return target
   }
   const mavenInheritsSpringBoot = async (pomAbs, info, depth, visited) => {
-    if (info.ownSpringBoot) return true
+    if (info.ownSpringBoot) return { springBoot: true, incomplete: false }
     const currentKey = pathKey(pomAbs)
-    if (visited.has(currentKey)) return false
+    if (visited.has(currentKey)) return { springBoot: false, incomplete: false }
     visited.add(currentKey)
     const parentPath = await mavenParentPath(pomAbs, info)
-    if (parentPath === null || visited.has(pathKey(parentPath))) return false
+    if (parentPath === null || visited.has(pathKey(parentPath))) {
+      return { springBoot: false, incomplete: false }
+    }
     if (depth >= MAVEN_PARENT_MAX_DEPTH) {
-      markTruncated()
-      return false
+      return { springBoot: false, incomplete: true }
     }
     const parentInfo = await readPomInfo(parentPath)
-    if (parentInfo === null) return false
+    if (parentInfo === null) return { springBoot: false, incomplete: false }
     return mavenInheritsSpringBoot(parentPath, parentInfo, depth + 1, visited)
   }
 
@@ -1418,6 +1497,7 @@ export async function scanProject(workspace, options = {}) {
     goRoot: null,
     gradleContext: null,
     dotnetOutputType: null,
+    dotnetProbeIncomplete: false,
   }]
 
   for (let queueIndex = 0; queueIndex < queue.length && !state.halt; queueIndex += 1) {
@@ -1425,18 +1505,29 @@ export async function scanProject(workspace, options = {}) {
       markTruncated()
       break
     }
+    const remainingDirs = limits.maxDirs - state.dirs
+    const prefetchEnd = Math.min(
+      queue.length - 1,
+      queueIndex + Math.min(SCAN_READ_CONCURRENCY, remainingDirs) - 1,
+    )
+    for (let index = queueIndex; index <= prefetchEnd; index += 1) {
+      const queued = queue[index]
+      if (queued.entries !== undefined || queued.entriesPromise !== undefined) continue
+      startEntriesPrefetch(queued)
+    }
     state.dirs += 1
     const item = queue[queueIndex]
     queue[queueIndex] = null
     reportProgress(item.rel, queueIndex)
     let entries = item.entries
     if (entries === undefined) {
-      try {
-        entries = await readDirEntries(item.abs)
-      } catch {
+      if (item.entriesPromise === undefined) startEntriesPrefetch(item)
+      const loaded = await item.entriesPromise
+      if (!loaded.ok) {
         markUnreadableDir(item.abs)
         continue
       }
+      entries = loaded.entries
     }
     const { files } = entries
     reportProgress(item.rel, queueIndex)
@@ -1459,14 +1550,20 @@ export async function scanProject(workspace, options = {}) {
       return text
     }
     let dotnetOutputType = item.dotnetOutputType
+    let dotnetProbeIncomplete = item.dotnetProbeIncomplete
     const propsName = fileNamed(entries, 'Directory.Build.props')
     if (propsName !== null) {
       const propsAbs = join(item.abs, propsName)
       const propsText = (await readManifestFile(propsAbs)).text
       reportProgress(item.rel, queueIndex)
-      dotnetOutputType = propsText === null
-        ? null
-        : await resolveDotnetPropsOutputType(propsAbs, propsText)
+      if (propsText === null) {
+        dotnetOutputType = null
+        dotnetProbeIncomplete = false
+      } else {
+        const resolved = await resolveDotnetPropsOutputType(propsAbs, propsText)
+        dotnetOutputType = resolved.outputType
+        dotnetProbeIncomplete = resolved.incomplete
+      }
       reportProgress(item.rel, queueIndex)
     }
 
@@ -1704,35 +1801,49 @@ export async function scanProject(workspace, options = {}) {
         const pom = parsePom(text)
         pomCache.set(pathKey(pomAbs), pom)
         if (pom.modulesTruncated) markTruncated()
-        const inherited = await mavenInheritsSpringBoot(pomAbs, pom, 0, new Set())
-        const springBoot = pom.ownSpringBoot || inherited
-        if (
-          (springBoot || pom.execMainClass !== null)
-          && pom.packaging.toLowerCase() !== 'pom'
-          && await hasJavaMainEntry(item.abs, markUnreadableDir, markTruncated)
-        ) {
-          if (springBoot) {
-            addSuggestion({
-              kind: 'java',
-              tool: 'Maven',
-              target: 'spring-boot:run',
-              command: 'mvn',
-              args: ['-q', 'spring-boot:run'],
-              cwd: item.rel,
-              source: joinRel(item.rel, pomName),
+        if (pom.packaging.toLowerCase() !== 'pom') {
+          const inherited = await mavenInheritsSpringBoot(pomAbs, pom, 0, new Set())
+          const springBoot = pom.ownSpringBoot || inherited.springBoot
+          const springBootUnknown = !pom.ownSpringBoot && inherited.incomplete
+          if (springBoot || pom.execMainClass !== null || springBootUnknown) {
+            let mainProbeIncomplete = false
+            const mainFound = await hasJavaMainEntry(item.abs, markUnreadableDir, () => {
+              mainProbeIncomplete = true
+              markIncompleteEntryProbe()
             })
-          }
-          if (pom.execMainClass !== null && !state.halt) {
-            addSuggestion({
-              kind: 'java',
-              tool: 'Maven',
-              target: 'exec:java',
-              labelTarget: `exec:java ${pom.execMainClass}`,
-              command: 'mvn',
-              args: ['-q', 'compile', 'exec:java', `-Dexec.mainClass=${pom.execMainClass}`],
-              cwd: item.rel,
-              source: joinRel(item.rel, pomName),
-            })
+            if (mainFound) {
+              const suggestionCount = state.suggestions.length
+              if (springBoot) {
+                addSuggestion({
+                  kind: 'java',
+                  tool: 'Maven',
+                  target: 'spring-boot:run',
+                  command: 'mvn',
+                  args: ['-q', 'spring-boot:run'],
+                  cwd: item.rel,
+                  source: joinRel(item.rel, pomName),
+                })
+              }
+              if (pom.execMainClass !== null && !state.halt) {
+                addSuggestion({
+                  kind: 'java',
+                  tool: 'Maven',
+                  target: 'exec:java',
+                  labelTarget: `exec:java ${pom.execMainClass}`,
+                  command: 'mvn',
+                  args: ['-q', 'compile', 'exec:java', `-Dexec.mainClass=${pom.execMainClass}`],
+                  cwd: item.rel,
+                  source: joinRel(item.rel, pomName),
+                })
+              }
+              if (
+                springBootUnknown
+                && state.suggestions.length === suggestionCount
+                && !mainProbeIncomplete
+              ) {
+                markIncompleteEntryProbe()
+              }
+            }
           }
         }
       }
@@ -1803,7 +1914,7 @@ export async function scanProject(workspace, options = {}) {
           const wantsApplication = application && mainClass !== null
           if (
             (wantsSpringBoot || wantsApplication)
-            && await hasJavaMainEntry(item.abs, markUnreadableDir, markTruncated)
+            && await hasJavaMainEntry(item.abs, markUnreadableDir, markIncompleteEntryProbe)
           ) {
             if (wantsSpringBoot) {
               addSuggestion({
@@ -1839,18 +1950,28 @@ export async function scanProject(workspace, options = {}) {
         .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       for (const name of dotnetFiles) {
         const text = await readManifest(name)
-        if (text === null || !dotnetProjectIsRunnable(text, dotnetOutputType)) continue
-        addSuggestion({
-          kind: 'dotnet',
-          tool: 'dotnet',
-          target: name,
-          labelTarget: `run ${name}`,
-          command: 'dotnet',
-          args: ['run', '--project', name],
-          cwd: item.rel,
-          source: joinRel(item.rel, name),
-        })
-        if (state.halt) break
+        if (text === null) continue
+        if (dotnetProjectIsRunnable(text, dotnetOutputType)) {
+          addSuggestion({
+            kind: 'dotnet',
+            tool: 'dotnet',
+            target: name,
+            labelTarget: `run ${name}`,
+            command: 'dotnet',
+            args: ['run', '--project', name],
+            cwd: item.rel,
+            source: joinRel(item.rel, name),
+          })
+          if (state.halt) break
+          continue
+        }
+        if (
+          dotnetProbeIncomplete
+          && dotnetOutputType === null
+          && dotnetProjectNeedsInheritedOutputType(text)
+        ) {
+          markIncompleteEntryProbe()
+        }
       }
     }
 
@@ -1926,7 +2047,7 @@ export async function scanProject(workspace, options = {}) {
         && /phoenix/i.test(text)
         && /\bdef\s+application\b/.test(text)
         && (await entryKind(join(item.abs, 'config', 'config.exs'))) === 'file'
-        && (await hasElixirEndpoint(item.abs, markUnreadableDir, markTruncated))
+        && (await hasElixirEndpoint(item.abs, markUnreadableDir, markIncompleteEntryProbe))
       ) {
         addSuggestion({
           kind: 'elixir',
@@ -1943,7 +2064,7 @@ export async function scanProject(workspace, options = {}) {
 
     const sbtName = fileNamed(entries, 'build.sbt')
     if (!state.halt && sbtName !== null) {
-      if (await hasScalaMainEntry(item.abs, markUnreadableDir, markTruncated)) {
+      if (await hasScalaMainEntry(item.abs, markUnreadableDir, markIncompleteEntryProbe)) {
         addSuggestion({
           kind: 'scala',
           tool: 'sbt',
@@ -1965,7 +2086,7 @@ export async function scanProject(workspace, options = {}) {
             const moduleAbs = await parsedPathWithin(item.abs, module.path)
             if (moduleAbs === null || pathKey(moduleAbs) === pathKey(item.abs)) continue
             if ((await entryKind(moduleAbs)) !== 'dir') continue
-            if (!await hasScalaMainEntry(moduleAbs, markUnreadableDir, markTruncated)) continue
+            if (!await hasScalaMainEntry(moduleAbs, markUnreadableDir, markIncompleteEntryProbe)) continue
             addSuggestion({
               kind: 'scala',
               tool: 'sbt',
@@ -2069,6 +2190,7 @@ export async function scanProject(workspace, options = {}) {
             goRoot,
             gradleContext: gradleForwardContext,
             dotnetOutputType,
+            dotnetProbeIncomplete,
           })
         }
       }
