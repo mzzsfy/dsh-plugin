@@ -58,6 +58,7 @@ const ReactStub = {
   useState: (init) => activeRuntime.useState(init),
   useEffect: (effect, deps) => activeRuntime.useEffect(effect, deps),
   useRef: (value) => activeRuntime.useRef(value),
+  useMemo: (factory) => factory(),
 }
 
 function createRuntime(rootType) {

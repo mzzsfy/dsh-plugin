@@ -18,12 +18,14 @@ function clientLogic() {
       + '; return { computeTrendGeometry, computeDiffSeries, summaryOf, formatTrendValue, formatTrendDelta,'
       + ' formatAxisTime, formatAgo, formatDuration, unitOfSequence, buildOverview,'
       + ' forecastQuota, forecastBalance, forecastNotes, buildTrendCsv, formatResetCountdown, activeTrendPoint,'
+      + ' trendRangeOptions, filterTrendPoints, niceTickValues, formatAxisValue, thresholdMarkerOf,'
       + ' cycleAverages, balanceAmountText, normalizeCurrency, balanceSuffix, balanceCurrencyOfSuffix,'
       + ' balanceEntriesOf, balanceAmountsByCurrency, trendSequenceList };',
   )()
 }
 
 const logic = clientLogic()
+const MINUTE = 60 * 1000
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
 
@@ -74,6 +76,73 @@ test('趋势几何:少于两个点或极值相等时返回明确结果', () => {
   assert.deepEqual(withNull.points.map((p) => p.v), [10, 20], '非数值点不进入绘图序列')
 })
 
+test('趋势几何:Y 轴取整齐刻度并覆盖原始极值', () => {
+  const geometry = logic.computeTrendGeometry(
+    [{ t: 0, v: 6574.8 }, { t: HOUR, v: 6585.03 }],
+    'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 },
+  )
+  assert.deepEqual(geometry.yTicks.map((tick) => tick.value), [6590, 6585, 6580, 6575, 6570])
+  assert.equal(geometry.min, 6570)
+  assert.equal(geometry.max, 6590)
+})
+
+test('趋势几何:绝对值零值序列不出现负向刻度', () => {
+  const geometry = logic.computeTrendGeometry(
+    [{ t: 0, v: 0 }, { t: HOUR, v: 0 }],
+    'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 },
+  )
+  assert.equal(geometry.min, 0)
+  assert.ok(geometry.yTicks.every((tick) => tick.value >= 0))
+})
+
+test('趋势几何:X 轴最多五个刻度且首尾贴边', () => {
+  const points = Array.from({ length: 6 }, (_, index) => ({ t: index * HOUR, v: index }))
+  const geometry = logic.computeTrendGeometry(points, 'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 })
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [0, HOUR, 3 * HOUR, 4 * HOUR, 5 * HOUR])
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.anchor), ['start', 'middle', 'middle', 'middle', 'end'])
+})
+
+test('时间范围:按序列留存取交集', () => {
+  assert.deepEqual(logic.trendRangeOptions([]), ['24h', '7d', '30d'])
+  assert.deepEqual(logic.trendRangeOptions(['5h']), ['6h', '24h', '7d'])
+  assert.deepEqual(logic.trendRangeOptions(['7d']), ['24h', '7d', '30d'])
+  assert.deepEqual(logic.trendRangeOptions(['balance:CNY']), ['24h', '7d', '30d'])
+  assert.deepEqual(logic.trendRangeOptions(['5h', '7d']), ['24h', '7d'])
+  assert.deepEqual(logic.trendRangeOptions(['5h', 'balance:USD']), ['24h', '7d'])
+})
+
+test('时间范围:以最后采样点为终点裁剪并忽略非法点', () => {
+  const points = []
+  for (let index = 0; index <= 10; index += 1) points.push({ t: index * HOUR, v: index })
+  points.push({ t: 10 * HOUR + MINUTE, v: null })
+  points.push({ t: NaN, v: 99 })
+  assert.deepEqual(logic.filterTrendPoints(points, '6h').map((point) => point.t), [4, 5, 6, 7, 8, 9, 10].map((index) => index * HOUR))
+  assert.equal(logic.filterTrendPoints(points, '24h').length, 11)
+  assert.equal(logic.filterTrendPoints(points, 'all').length, 11)
+  assert.deepEqual(logic.filterTrendPoints([], '24h'), [])
+})
+
+test('时间范围:乱序采样按时间重排后再裁剪', () => {
+  const points = [{ t: 10 * HOUR, v: 10 }, { t: 0, v: 0 }, { t: 5 * HOUR, v: 5 }]
+  assert.deepEqual(
+    logic.filterTrendPoints(points, '6h').map((point) => point.t),
+    [5 * HOUR, 10 * HOUR],
+  )
+  assert.deepEqual(
+    logic.filterTrendPoints(points, 'all').map((point) => point.t),
+    [0, 5 * HOUR, 10 * HOUR],
+  )
+})
+
+test('整齐刻度:按 1/2/5 取步长并覆盖极值', () => {
+  assert.deepEqual(logic.niceTickValues(0, 100, 5), [0, 20, 40, 60, 80, 100])
+  assert.deepEqual(logic.niceTickValues(6574.8, 6585.03, 5), [6570, 6575, 6580, 6585, 6590])
+  assert.deepEqual(logic.niceTickValues(0, 0, 5), [-1, -0.5, 0, 0.5, 1])
+  const flat = logic.niceTickValues(5, 5, 5)
+  assert.ok(flat.includes(5) && flat.length >= 3, '等值序列也需要覆盖该值的刻度')
+  assert.ok(flat[0] < 5 && flat[flat.length - 1] > 5, '等值刻度需上下扩展')
+})
+
 test('悬停命中:旧索引越界返回 null 而不是崩溃', () => {
   const points = [{ x: 1 }, { x: 2 }]
   assert.equal(logic.activeTrendPoint(points, 5), null)
@@ -92,6 +161,40 @@ test('数值格式化:按百分比/金额/计数输出', () => {
   assert.equal(logic.formatTrendDelta(1.5, { kind: 'pct' }), '+1.5%')
   assert.equal(logic.formatTrendDelta(-0.12, { kind: 'money', symbol: '¥' }), '-¥0.12')
   assert.equal(logic.formatTrendDelta(0, { kind: 'pct' }), '0%')
+})
+
+test('轴标签:小数位随刻度步长变化,避免相邻刻度显示成同值', () => {
+  const money = { kind: 'money', symbol: '¥' }
+  assert.equal(logic.formatAxisValue(46.25, { kind: 'pct' }, 0.05), '46.25%')
+  assert.equal(logic.formatAxisValue(46.25, { kind: 'pct' }, 0.1), '46.3%')
+  assert.equal(logic.formatAxisValue(6585.03, money, 1), '¥6585')
+  assert.equal(logic.formatAxisValue(12.4, money, 0.05), '¥12.40')
+  assert.equal(logic.formatAxisValue(12.5, money, 0.05), '¥12.50')
+  assert.equal(logic.formatAxisValue(12.6, money, 0.05), '¥12.60')
+  assert.equal(logic.formatAxisValue(0.5, money, 0.05), '¥0.50')
+  assert.equal(logic.formatAxisValue(-12.5, money, 0.1), '-¥12.5')
+  assert.equal(logic.formatAxisValue(1234.6, { kind: 'count' }, 1), '1235')
+  assert.equal(logic.formatAxisValue(1.234, { kind: 'number' }, 0.01), '1.23')
+  assert.equal(logic.formatAxisValue(null, money, 1), '—')
+})
+
+test('图表阈值:按币种金额、利用率与剩余计数换算', () => {
+  const cny = { kind: 'money', currency: 'CNY', symbol: '¥' }
+  assert.deepEqual(logic.thresholdMarkerOf(cny, { enabled: true, balanceThreshold: 20 }), { value: 20, label: '阈值 ¥20' })
+  assert.deepEqual(logic.thresholdMarkerOf(cny, { enabled: true, balanceThreshold: 6578.5 }), { value: 6578.5, label: '阈值 ¥6578.5' })
+  assert.deepEqual(logic.thresholdMarkerOf({ kind: 'money', symbol: '$' }, { enabled: true, balanceThreshold: 20 }), { value: 20, label: '阈值 $20' })
+  assert.equal(logic.thresholdMarkerOf(cny, { enabled: true, balanceThreshold: null }), null)
+  assert.equal(logic.thresholdMarkerOf(cny, {}), null)
+  assert.equal(logic.thresholdMarkerOf(cny, { balanceThreshold: 20 }), null)
+  assert.equal(logic.thresholdMarkerOf(cny, { enabled: false, balanceThreshold: 20 }), null)
+  assert.deepEqual(logic.thresholdMarkerOf({ kind: 'pct' }, { enabled: true, quotaThresholdPct: 90 }), { value: 90, label: '阈值 90%' })
+  assert.deepEqual(logic.thresholdMarkerOf({ kind: 'count', limit: 1000 }, { enabled: true, quotaThresholdPct: 90 }), {
+    value: 100,
+    label: '阈值 90%(剩余 100)',
+  })
+  assert.equal(logic.thresholdMarkerOf({ kind: 'count', limit: 0 }, { enabled: true, quotaThresholdPct: 90 }), null)
+  assert.equal(logic.thresholdMarkerOf({ kind: 'pct' }, { enabled: true, quotaThresholdPct: null }), null)
+  assert.equal(logic.thresholdMarkerOf({ kind: 'money', symbol: '¥' }, null), null)
 })
 
 test('时间格式:轴标签按跨度切换时分与月日,相对时间按区间取整', () => {
@@ -423,7 +526,9 @@ test('预测提示:多币种余额各自按本币种序列计算并按币种排�
 
 test('摘要:最新/均值/最低/最高/总变化按数值返回', () => {
   const summary = logic.summaryOf([{ t: 1, v: 1 }, { t: 2, v: 2 }, { t: 3, v: 3 }])
-  assert.deepEqual(summary, { latest: 3, avg: 2, min: 1, max: 3, totalChange: 2 })
+  assert.deepEqual(summary, { latest: 3, avg: 2, min: 1, max: 3, totalChange: 2, changePct: 200 })
+  assert.equal(logic.summaryOf([{ t: 1, v: 0 }, { t: 2, v: 5 }]).changePct, null)
+  assert.equal(logic.summaryOf([{ t: 1, v: 3 }]).changePct, null)
 })
 
 test('CSV 导出:表头、首行空差值、后续行差值与列转义', () => {

@@ -40,8 +40,8 @@ before(async () => {
     channel: process.env.PLAYWRIGHT_BROWSER_CHANNEL === 'chromium' ? 'chromium' : 'chrome',
     env: browserEnv(),
   })
-  // 视口需容纳整页,避免 hover 自动滚动把位于卡片上方的弹层挤出视口
-  page = await browser.newPage({ viewport: { width: 900, height: 2200 } })
+  // 视口高度让首张卡向下、末张卡因下方余量不足而向上,两种方向都覆盖
+  page = await browser.newPage({ viewport: { width: 900, height: 1000 } })
   pageErrors = []
   page.on('pageerror', (error) => pageErrors.push(error.message))
   await page.goto(hostUrl)
@@ -84,6 +84,13 @@ async function assertBridge(index, expectedBelow) {
     const visibleBottom = Math.min(trendBox.bottom, window.innerHeight)
     return {
       below,
+      top: trendBox.top,
+      bottom: trendBox.bottom,
+      viewportHeight: window.innerHeight,
+      scrollable: (() => {
+        const scroll = trend.querySelector('.up-trend__scroll')
+        return scroll !== null && scroll.scrollHeight > scroll.clientHeight + 1
+      })(),
       x: Math.round(cardBox.left + Math.min(24, cardBox.width / 2)),
       y: below ? (cardBox.bottom + trendBox.top) / 2 : (trendBox.bottom + cardBox.top) / 2,
       gap: below ? trendBox.top - cardBox.bottom : cardBox.top - trendBox.bottom,
@@ -92,6 +99,9 @@ async function assertBridge(index, expectedBelow) {
     }
   }, index)
   assert.equal(gapPoint.below, expectedBelow, '弹层方向应与卡片位置对应')
+  assert.ok(gapPoint.top >= -1, '弹层顶部不应被视口裁切')
+  assert.ok(gapPoint.bottom <= gapPoint.viewportHeight + 1, '弹层底部不应被视口裁切')
+  if (!expectedBelow) assert.equal(gapPoint.scrollable, true, '空间不足时弹层应内部滚动')
   assert.ok(gapPoint.gap > 0, '卡片与弹层应有可见间隙')
   await page.mouse.move(gapPoint.x, gapPoint.y, { steps: 4 })
   const inGap = await page.evaluate((cardIndex) => {
@@ -128,4 +138,74 @@ test('默认向下弹层:指针跨过卡片与弹层间隙时弹层不消失,可
 
 test('末尾卡向上弹层:指针跨过卡片与弹层间隙时弹层不消失,可移入并保持', async () => {
   await assertBridge(1, false)
+})
+
+test('趋势图时间范围:默认 24 小时,切换 7 天后重绘更长的历史', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  await page.mouse.move(1, 1)
+  await card.hover()
+  const trend = card.locator('.up-trend')
+  await trend.waitFor({ state: 'visible' })
+  const buttons = trend.locator('.up-trend__ranges button')
+  assert.deepEqual(await buttons.allTextContents(), ['24 小时', '7 天', '30 天'])
+  assert.equal(await buttons.nth(0).getAttribute('aria-pressed'), 'true')
+  const before = await trend.locator('.up-trend__chart').first().locator('polyline').getAttribute('points')
+  await buttons.nth(1).click()
+  assert.equal(await buttons.nth(1).getAttribute('aria-pressed'), 'true')
+  await page.waitForFunction(({ index }) => {
+    const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+    const line = cards[index].querySelector('.up-trend__chart polyline')
+    return line !== null && line.getAttribute('points').trim().split(/\s+/).length > 100
+  }, { index: 0 })
+  const after = await trend.locator('.up-trend__chart').first().locator('polyline').getAttribute('points')
+  assert.ok(after.trim().split(/\s+/).length > before.trim().split(/\s+/).length, '切换长范围后应绘制更多采样点')
+  await buttons.nth(0).click()
+  assert.deepEqual(pageErrors, [])
+})
+
+test('趋势图键盘浏览:聚焦后显示采样点提示,方向键切换前一点', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  await page.mouse.move(1, 1)
+  await card.hover()
+  const chart = card.locator('.up-trend .up-chart').first()
+  await chart.waitFor({ state: 'visible' })
+  assert.equal(await chart.getAttribute('tabindex'), '0')
+  await chart.focus()
+  const tip = chart.locator('.up-chart__tip')
+  await tip.waitFor({ state: 'visible' })
+  const firstTip = await tip.textContent()
+  assert.match(firstTip, /较前值/)
+  await page.keyboard.press('ArrowLeft')
+  await page.waitForFunction(({ index, previous }) => {
+    const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+    const node = cards[index].querySelector('.up-chart__tip')
+    return node !== null && node.textContent !== previous
+  }, { index: 0, previous: firstTip })
+  assert.notEqual(await tip.textContent(), firstTip)
+  assert.deepEqual(pageErrors, [])
+})
+
+test('趋势图标注通知阈值,阈值落在纵轴范围内时绘制虚线', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  await page.mouse.move(1, 1)
+  await card.hover()
+  const trend = card.locator('.up-trend')
+  await trend.waitFor({ state: 'visible' })
+  const stat = trend.locator('.up-trend__threshold').first()
+  await stat.waitFor({ state: 'visible' })
+  assert.equal(await stat.textContent(), '阈值 ¥6578')
+  const chart = trend.locator('.up-trend__chart').first()
+  await chart.locator('.up-chart__threshold-label').waitFor({ state: 'visible' })
+  assert.equal(await chart.locator('.up-chart__threshold-label').textContent(), '阈值 ¥6578')
+  const secondChart = trend.locator('.up-trend__chart').nth(1)
+  const outOfRange = secondChart.locator('.up-trend__threshold')
+  assert.equal(await outOfRange.getAttribute('title'), '阈值不在当前纵轴范围内')
+  assert.equal(await secondChart.locator('.up-chart__threshold-label').count(), 0)
+  await trend.locator('.up-trend__head button', { hasText: '详情' }).first().click()
+  const dialog = page.locator('.up-dialog')
+  await dialog.waitFor({ state: 'visible' })
+  await dialog.locator('.up-chart__threshold-label').waitFor({ state: 'visible' })
+  assert.equal(await dialog.locator('.up-chart__threshold-label').textContent(), '阈值 ¥6578')
+  assert.match(await dialog.locator('.up-dialog__summary').textContent(), /变化率/)
+  assert.deepEqual(pageErrors, [])
 })

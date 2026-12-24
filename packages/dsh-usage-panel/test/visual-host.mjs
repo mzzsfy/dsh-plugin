@@ -73,10 +73,10 @@ function balanceAccount(id, name, cny, usd, now) {
 
 function balanceFixture(now) {
   return {
-    // 两张卡分别覆盖默认向下弹层与末尾卡向上弹层
+    // 两张卡用于多币种与弹层方向覆盖;e2e 通过受限视口分别触发向下/向上
     accounts: [
-      balanceAccount('acct-b', 'DeepSeek 官方', 6585.03, 0, now),
-      balanceAccount('acct-b2', 'DeepSeek 备用', 2200.5, 12.5, now),
+      balanceAccount('acct-b', 'DeepSeek 官方', 6574.8, 0, now),
+      balanceAccount('acct-b2', 'DeepSeek 备用', 2189.8, 12.5, now),
     ],
     revision: 0,
   }
@@ -321,6 +321,14 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/usage-panel/settings') {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ settings: {} }))
+    return
+  }
+  if (url.pathname === '/api/usage-panel/notify-config') {
+    const notify = fixtureName === 'balance'
+      ? { enabled: true, quotaThresholdPct: 90, balanceThreshold: 6578, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+      : { enabled: true, quotaThresholdPct: 90, balanceThreshold: 20, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ notify, imAvailable: false }))
     return
   }
   res.writeHead(404, { 'content-type': 'application/json' })

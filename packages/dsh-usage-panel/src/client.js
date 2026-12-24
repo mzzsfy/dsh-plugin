@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-usage-panel',
   factory(require) {
     const React = require('react')
-    const { useState, useEffect, useRef } = React
+    const { useState, useEffect, useRef, useMemo } = React
 
     // 公共依赖 @mzzsfy/dsh-common-tools:总线订阅与 toast 均为硬消费(页内通知
     // 数据刷新唯一通道;模块表缺失即本 client factory 抛错,由装载层判定失败,
@@ -179,7 +179,7 @@ window.__ModuleLoader__.load({
     const DAY_MS = 24 * HOUR_MS
     const PERCENT_BASE = 100
     const PCT_BASE = 100
-    const TREND_PAD = { left: 38, right: 8, top: 10, bottom: 20 }
+    const TREND_PAD = { left: 46, right: 8, top: 10, bottom: 22 }
     const TREND_CURRENCY_SYMBOLS = { CNY: '¥', USD: '$', EUR: '€' }
     const WINDOW_DURATION_MS = { '5h': 5 * HOUR_MS, '7d': 7 * DAY_MS }
     const SEQUENCE_WINDOW_LABELS = { '5h': '5小时', '7d': '7天' }
@@ -188,6 +188,23 @@ window.__ModuleLoader__.load({
     const FORECAST_MIN_SLOPE_PCT_PER_HOUR = 0.05
     const FORECAST_MIN_OBSERVATION_HOURS = 1
     const BALANCE_FLAT_PER_DAY = 0.005
+    const TREND_FLAT_RANGE_RATIO = 0.02
+    const TREND_TICK_PRECISION = 10
+    const TREND_TICK_PIXELS = 18
+    const TREND_TICK_MIN_INTERVALS = 3
+    const TREND_TICK_MAX_INTERVALS = 6
+    const TREND_X_TICK_LIMIT = 5
+    const TREND_RANGE_ORDER = ['6h', '24h', '7d', '30d']
+    const TREND_RANGE_MS = { '6h': 6 * HOUR_MS, '24h': DAY_MS, '7d': 7 * DAY_MS, '30d': 30 * DAY_MS }
+    const TREND_RANGE_LABELS = { '6h': '6 小时', '24h': '24 小时', '7d': '7 天', '30d': '30 天' }
+    const TREND_SERIES_RANGES = {
+      '5h': ['6h', '24h', '7d'],
+      '7d': ['24h', '7d', '30d'],
+      balance: ['24h', '7d', '30d'],
+    }
+    const TREND_PLACEMENT_RESERVE = 16
+    const TREND_TIP_MIN_PCT = 22
+    const TREND_TIP_MAX_PCT = 78
 
     // 读数只接受有限数值;null/空串/布尔不参与计算,避免 Number(null)=0 伪造数据
     function trendNumber(value) {
@@ -195,6 +212,118 @@ window.__ModuleLoader__.load({
       if (typeof value === 'string' && value.trim() !== '') {
         const parsed = Number(value)
         return Number.isFinite(parsed) ? parsed : null
+      }
+      return null
+    }
+
+    function rangeOptionsOfSuffix(suffix) {
+      if (suffix === '5h') return TREND_SERIES_RANGES['5h']
+      if (suffix === '7d') return TREND_SERIES_RANGES['7d']
+      return TREND_SERIES_RANGES.balance
+    }
+
+    // 弹层范围选项取所有可见序列留存期的交集
+    function trendRangeOptions(suffixes) {
+      const list = Array.isArray(suffixes) ? suffixes : []
+      if (list.length === 0) return TREND_SERIES_RANGES.balance.slice()
+      let options = TREND_RANGE_ORDER.slice()
+      for (const suffix of list) {
+        const supported = rangeOptionsOfSuffix(suffix)
+        options = options.filter((range) => supported.includes(range))
+      }
+      return options
+    }
+
+    // 先按时间重排,范围过滤以最新采样点为终点,避免停止采样后窗口变空
+    function filterTrendPoints(points, range) {
+      const list = (Array.isArray(points) ? points : [])
+        .filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
+        .sort((left, right) => left.t - right.t)
+      if (range === 'all' || list.length === 0) return list
+      const span = TREND_RANGE_MS[range]
+      if (!span) return list
+      const end = list[list.length - 1].t
+      return list.filter((point) => point.t >= end - span)
+    }
+
+    function niceStep(raw) {
+      if (!Number.isFinite(raw) || raw <= 0) return 1
+      const magnitude = Math.pow(10, Math.floor(Math.log10(raw)))
+      const normalized = raw / magnitude
+      const factor = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10
+      return factor * magnitude
+    }
+
+    // 刻度按 1/2/5 步长扩到整齐边界;等值序列向上下各扩固定比例
+    function niceTickValues(min, max, targetCount) {
+      let lower = Number(min)
+      let upper = Number(max)
+      if (!Number.isFinite(lower) || !Number.isFinite(upper)) return []
+      if (lower > upper) {
+        const swap = lower
+        lower = upper
+        upper = swap
+      }
+      if (lower === upper) {
+        const offset = Math.abs(lower) > 0 ? Math.abs(lower) * TREND_FLAT_RANGE_RATIO : 1
+        lower -= offset
+        upper += offset
+      }
+      const target = Number.isFinite(targetCount) && targetCount > 1 ? targetCount : 5
+      const step = niceStep((upper - lower) / target)
+      const first = Math.floor(lower / step) * step
+      const last = Math.ceil(upper / step) * step
+      const count = Math.round((last - first) / step)
+      const ticks = []
+      for (let index = 0; index <= count; index += 1) {
+        const value = Number((first + index * step).toFixed(TREND_TICK_PRECISION))
+        ticks.push(Object.is(value, -0) ? 0 : value)
+      }
+      return ticks
+    }
+
+    function axisDigitsOf(step) {
+      if (!Number.isFinite(step) || step <= 0 || step >= 1) return 0
+      return Math.min(TREND_TICK_PRECISION, Math.ceil(-Math.log10(step)))
+    }
+
+    function formatAxisValue(value, unit, step) {
+      const number = trendNumber(value)
+      if (number === null) return '—'
+      const kind = unit && unit.kind ? unit.kind : 'number'
+      const digits = axisDigitsOf(step)
+      if (kind === 'pct') return number.toFixed(digits) + '%'
+      if (kind === 'count') return String(Math.round(number))
+      if (kind === 'money') {
+        return (number < 0 ? '-' : '') + (unit.symbol || '') + Math.abs(number).toFixed(digits)
+      }
+      return trimNumber(number, digits)
+    }
+
+    // 余额按当前币种金额;额度阈值统一用利用率,计数序列换算成对应剩余额度
+    function thresholdMarkerOf(unit, notify) {
+      const target = unit && typeof unit === 'object' ? unit : {}
+      const config = notify && typeof notify === 'object' ? notify : {}
+      if (config.enabled !== true) return null
+      if (target.kind === 'money') {
+        const value = trendNumber(config.balanceThreshold)
+        if (value === null) return null
+        return {
+          value,
+          label: '阈值 ' + (value < 0 ? '-' : '') + (target.symbol || '') + trimNumber(Math.abs(value), 2),
+        }
+      }
+      const pct = trendNumber(config.quotaThresholdPct)
+      if (pct === null) return null
+      if (target.kind === 'pct') return { value: pct, label: '阈值 ' + trimNumber(pct, 2) + '%' }
+      if (target.kind === 'count') {
+        const limit = trendNumber(target.limit)
+        if (limit === null || limit <= 0) return null
+        const value = Number((limit * (1 - pct / PERCENT_BASE)).toFixed(TREND_TICK_PRECISION))
+        return {
+          value,
+          label: '阈值 ' + trimNumber(pct, 2) + '%(剩余 ' + trimNumber(value, 2) + ')',
+        }
       }
       return null
     }
@@ -286,7 +415,7 @@ window.__ModuleLoader__.load({
       return { min, max }
     }
 
-    // 趋势几何:series -> SVG 坐标 + 三档 Y 轴 + 首中尾 X 轴;差值模式强制零点入域
+    // 趋势几何:series -> SVG 坐标 + 整齐 Y 轴刻度 + 最多五个 X 轴刻度;差值模式强制零点入域
     function computeTrendGeometry(points, mode, width, height, pad) {
       if (!Array.isArray(points)) return null
       const usable = points.filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
@@ -307,11 +436,15 @@ window.__ModuleLoader__.load({
         min = Math.min(min, 0)
         max = Math.max(max, 0)
       }
-      if (min === max) {
-        const offset = Math.abs(min) > 0 ? Math.abs(min) * 0.1 : 1
-        min -= offset
-        max += offset
-      }
+      if (mode !== 'diff' && min === 0 && max === 0) max = 1
+      const tickIntervals = Math.max(
+        TREND_TICK_MIN_INTERVALS,
+        Math.min(TREND_TICK_MAX_INTERVALS, Math.round(plotHeight / TREND_TICK_PIXELS)),
+      )
+      const tickValues = niceTickValues(min, max, tickIntervals)
+      if (tickValues.length < 2) return null
+      min = tickValues[0]
+      max = tickValues[tickValues.length - 1]
       const yOf = (value) => plotTop + ((max - value) / (max - min)) * plotHeight
       const stepX = plotWidth / (series.length - 1)
       const plotted = series.map((point, index) => ({
@@ -321,18 +454,22 @@ window.__ModuleLoader__.load({
         t: point.t,
         index,
       }))
-      const midIndex = Math.floor((series.length - 1) / 2)
-      const xTicks = [{ t: series[0].t, x: plotLeft, anchor: 'start' }]
-      if (series.length >= 3) {
-        xTicks.push({ t: series[midIndex].t, x: plotLeft + plotWidth / 2, anchor: 'middle' })
+      const xTickCount = Math.min(TREND_X_TICK_LIMIT, series.length)
+      const xTicks = []
+      for (let tickIndex = 0; tickIndex < xTickCount; tickIndex += 1) {
+        const seriesIndex = Math.round((tickIndex * (series.length - 1)) / (xTickCount - 1))
+        xTicks.push({
+          t: series[seriesIndex].t,
+          x: plotLeft + (seriesIndex / (series.length - 1)) * plotWidth,
+          anchor: tickIndex === 0 ? 'start' : tickIndex === xTickCount - 1 ? 'end' : 'middle',
+        })
       }
-      xTicks.push({ t: series[series.length - 1].t, x: plotLeft + plotWidth, anchor: 'end' })
       return {
         width,
         height,
         plot: { left: plotLeft, top: plotTop, width: plotWidth, height: plotHeight },
         points: plotted,
-        yTicks: [max, (min + max) / 2, min].map((value) => ({ value, y: yOf(value) })),
+        yTicks: tickValues.slice().reverse().map((value) => ({ value, y: yOf(value) })),
         xTicks,
         zeroY: mode === 'diff' ? yOf(0) : null,
         min,
@@ -776,7 +913,9 @@ window.__ModuleLoader__.load({
       }
       let totalChange = 0
       for (let index = 1; index < values.length; index += 1) totalChange += values[index] - values[index - 1]
-      return { latest: values[values.length - 1], avg: sum / values.length, min, max, totalChange }
+      const first = values[0]
+      const changePct = values.length > 1 && first !== 0 ? (totalChange / Math.abs(first)) * PERCENT_BASE : null
+      return { latest: values[values.length - 1], avg: sum / values.length, min, max, totalChange, changePct }
     }
     /* LOGIC-END */
 
@@ -965,6 +1104,8 @@ const CSS = [
   '.up-btn:hover { background:var(--up-hover); }',
   '.up-btn:disabled { opacity:0.5; cursor:not-allowed; }',
   '.up-btn:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
+  '.up-btn[aria-pressed="true"] { background:var(--up-accent-wash); border-color:var(--up-accent); color:var(--up-accent); }',
+  '.up-btn[aria-pressed="true"]:hover { background:var(--up-accent-wash); }',
   '.up-btn--primary { background:var(--up-accent); border-color:var(--up-accent); color:var(--dsw-alias-bg-base); font-weight:600; }',
   '.up-btn--primary:hover { background:var(--up-accent-deep); border-color:var(--up-accent-deep); }',
   '.up-btn--danger { color:var(--up-danger); border-color:var(--up-danger); background:transparent; }',
@@ -1036,24 +1177,34 @@ const CSS = [
   '.up-dot--off { background:var(--up-text-dim); box-shadow:none; }',
   '.up-dot--err { background:var(--up-danger); box-shadow:0 0 0 3px color-mix(in srgb,var(--up-danger) 18%,transparent); }',
   // ---- 趋势弹层 ----
-  '.up-trend { --up-trend-gap:8px; position:absolute; top:calc(100% + var(--up-trend-gap)); left:0; width:320px; max-width:calc(100vw - 48px); visibility:hidden; opacity:0;',
+  '.up-trend { --up-trend-gap:8px; position:absolute; top:calc(100% + var(--up-trend-gap)); left:0; width:440px; max-width:calc(100vw - 48px); visibility:hidden; opacity:0;',
   '  transition:opacity 0.15s ease; background:var(--up-bg-sub); color:var(--up-text); border:.5px solid var(--up-border);',
   '  font-size:12px; line-height:18px; padding:12px; border-radius:var(--up-radius-md); z-index:41;',
-  '  box-shadow:var(--dsw-shadow-lv3); }',
+  '  box-shadow:var(--dsw-shadow-lv3); box-sizing:border-box; display:flex; flex-direction:column; max-height:var(--up-trend-max-height, none); }',
   // 卡片与弹层的视觉间隙必须可命中,否则指针跨过间隙时卡片失焦、弹层立即隐藏
   '.up-trend::before { content:""; position:absolute; left:0; right:0; height:calc(var(--up-trend-gap) + 4px);',
   '  top:calc(-1 * (var(--up-trend-gap) + 4px)); }',
+  '.up-trend__scroll { min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; }',
+  '.up-trend__ranges { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px; padding-bottom:8px;',
+  '  border-bottom:.5px solid var(--up-border); }',
+  '.up-trend__range-label { color:var(--up-text-dim); font-size:11px; line-height:16px; }',
+  '.up-trend__modes { display:inline-flex; gap:4px; }',
   '.up-trend__chart { margin:4px 0 8px; }',
   '.up-trend__chart:last-child { margin-bottom:0; }',
   '.up-trend__head { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:2px; }',
   '.up-trend__title { font-weight:600; font-size:12px; line-height:18px; color:var(--up-text-sub); }',
   '.up-trend__value { font-weight:600; font-size:16px; line-height:24px; font-variant-numeric:tabular-nums; }',
   '.up-trend__delta { color:var(--up-text-sub); font-size:11px; line-height:16px; }',
+  '.up-trend__stats { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:4px;',
+  '  color:var(--up-text-dim); font-size:11px; line-height:16px; }',
+  '.up-trend__stat b { color:var(--up-text-sub); font-weight:600; font-variant-numeric:tabular-nums; }',
+  '.up-trend__threshold { color:var(--up-warn); }',
   '.up-trend__meta { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:4px; }',
   '.up-trend__cycle { color:var(--up-text-sub); font-size:11px; line-height:16px; cursor:help; }',
   '.up-trend__cycle b { font-weight:600; font-variant-numeric:tabular-nums; }',
   '.up-trend__cycle-sub { color:var(--up-text-dim); }',
-  '.up-chart { position:relative; }',
+  '.up-chart { position:relative; cursor:crosshair; border-radius:var(--up-radius-sm); }',
+  '.up-chart:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
   '.up-chart svg { display:block; width:100%; height:auto; overflow:visible; }',
   '.up-chart__axis { fill:var(--up-text-dim); font-size:11px; font-variant-numeric:tabular-nums; }',
   '.up-chart__grid { stroke:var(--up-border); stroke-width:1; opacity:0.5; }',
@@ -1064,6 +1215,8 @@ const CSS = [
   '.up-chart__bar--ok { stroke:var(--up-ok); }',
   '.up-chart__bar--err { stroke:var(--up-danger); }',
   '.up-chart__zero { stroke:var(--up-text-dim); stroke-width:1; opacity:0.5; }',
+  '.up-chart__threshold { stroke:var(--up-warn); stroke-width:1; stroke-dasharray:4 3; }',
+  '.up-chart__threshold-label { fill:var(--up-warn); font-size:11px; font-variant-numeric:tabular-nums; }',
   '.up-chart__cursor { stroke:var(--up-text-dim); stroke-width:1; stroke-dasharray:2 2; }',
   '.up-chart__tip { position:absolute; z-index:1; pointer-events:none; transform:translate(-50%,-110%);',
   '  background:var(--up-bg-sub); color:var(--up-text); border:1px solid var(--up-border); border-radius:var(--up-radius-md);',
@@ -1072,10 +1225,13 @@ const CSS = [
   '.up-chart__tip::after { content:""; position:absolute; left:50%; bottom:-5px; width:8px; height:8px;',
   '  background:var(--up-bg-sub); border-right:1px solid var(--up-border); border-bottom:1px solid var(--up-border);',
   '  transform:translateX(-50%) rotate(45deg); }',
+  '.up-chart__tip--below { transform:translate(-50%, 14px); }',
+  '.up-chart__tip--below::after { top:-5px; bottom:auto; transform:translateX(-50%) rotate(225deg); }',
   '.up-chart__tip-value { font-weight:600; font-variant-numeric:tabular-nums; }',
+  '.up-chart__tip-delta { color:var(--up-text-sub); font-size:11px; line-height:16px; }',
   '.up-card:hover .up-trend, .up-card:focus-within .up-trend { visibility:visible; opacity:1; }',
-  '.up-card:last-of-type .up-trend { top:auto; bottom:calc(100% + var(--up-trend-gap)); }',
-  '.up-card:last-of-type .up-trend::before { top:auto; bottom:calc(-1 * (var(--up-trend-gap) + 4px)); }',
+  '.up-card[data-trend-placement="up"] .up-trend { top:auto; bottom:calc(100% + var(--up-trend-gap)); }',
+  '.up-card[data-trend-placement="up"] .up-trend::before { top:auto; bottom:calc(-1 * (var(--up-trend-gap) + 4px)); }',
   '.up-trend:focus-within { visibility:visible; opacity:1; }',
   '.up-card:hover { cursor:default; }',
   // ---- 对话框 ----
@@ -1406,8 +1562,15 @@ function AccountCard(props) {
   const account = props.account
   const busy = props.busy === true
   const armed = props.deleteArmed === true
+  const cardRef = useRef(null)
+  const [trendPlacement, setTrendPlacement] = useState('down')
+  const [trendMaxHeight, setTrendMaxHeight] = useState(null)
   const now = Date.now()
   const reading = account.last && account.last.ok ? account.last.reading : null
+  const notify = {
+    ...(props.notify && typeof props.notify === 'object' ? props.notify : {}),
+    ...(account.notify && typeof account.notify === 'object' ? account.notify : {}),
+  }
   const level = reading && (reading.level || reading.membership) ? levelLabel(reading.level || reading.membership) : null
   const queriedAt = account.last && typeof account.last.queriedAt === 'number' && Number.isFinite(account.last.queriedAt)
     ? account.last.queriedAt
@@ -1415,7 +1578,40 @@ function AccountCard(props) {
   const status = !account.last ? 'none' : account.last.ok === true ? 'ok' : 'error'
   const forecast = forecastNotes(account, props.sequences || {}, now)
 
-  return h('div', { className: 'up-card' },
+  // 弹层方向按视口余量决定,避免末张卡或单卡页面的弹层被上方裁掉
+  function updateTrendPlacement() {
+    const card = cardRef.current
+    const trend = card ? card.querySelector('.up-trend') : null
+    if (!card || !trend) return
+    const cardBox = card.getBoundingClientRect()
+    const trendBox = trend.getBoundingClientRect()
+    const scroll = trend.querySelector('.up-trend__scroll')
+    const chrome = scroll ? Math.max(0, trendBox.height - scroll.clientHeight) : 0
+    const fullHeight = scroll ? scroll.scrollHeight + chrome : trendBox.height
+    const gap = TREND_PLACEMENT_RESERVE
+    const roomBelow = window.innerHeight - cardBox.bottom - gap
+    const roomAbove = cardBox.top - gap
+    const next = roomBelow >= fullHeight
+      ? 'down'
+      : roomAbove >= fullHeight
+        ? 'up'
+        : roomAbove > roomBelow ? 'up' : 'down'
+    const available = next === 'up' ? roomAbove : roomBelow
+    const maxHeight = available >= fullHeight ? null : Math.max(0, Math.floor(available))
+    setTrendPlacement((previous) => (previous === next ? previous : next))
+    setTrendMaxHeight((previous) => (previous === maxHeight ? previous : maxHeight))
+  }
+
+  useEffect(() => { updateTrendPlacement() }, [props.sequences, account.last, props.notify, account.notify])
+
+  return h('div', {
+    className: 'up-card',
+    ref: cardRef,
+    'data-trend-placement': trendPlacement,
+    style: trendMaxHeight === null ? undefined : { '--up-trend-max-height': trendMaxHeight + 'px' },
+    onMouseEnter: updateTrendPlacement,
+    onFocus: updateTrendPlacement,
+  },
     h('div', { className: 'up-card__row' },
       h('span', {
         className: 'up-dot' + (status === 'error' ? ' up-dot--err' : status === 'none' ? ' up-dot--off' : ''),
@@ -1441,7 +1637,7 @@ function AccountCard(props) {
     ),
     h('div', { className: 'up-card__row' }, h(ReadingView, { last: account.last })),
     forecast !== null ? h(ForecastLine, { forecast }) : null,
-    h(TrendPopover, { accountName: account.name, reading, sequences: props.sequences || {} }),
+    h(TrendPopover, { accountName: account.name, reading, sequences: props.sequences || {}, notify }),
   )
 }
 
@@ -1650,15 +1846,15 @@ function AccountForm(props) {
 
 // ---- 趋势视图(自绘 SVG;几何与格式化纯逻辑在 LOGIC 段,渲染只消费结果) ----
 
-const SPARK_WIDTH = 296
-const SPARK_HEIGHT = 96
+const SPARK_WIDTH = 400
+const SPARK_HEIGHT = 128
 const DETAIL_WIDTH = 620
-const DETAIL_HEIGHT = 190
-const HOVER_WINDOW_POINTS = 24
+const DETAIL_HEIGHT = 220
+const DETAIL_PAD = { left: 46, right: 12, top: 12, bottom: 24 }
 // 额度趋势序列标签;余额按币种动态成图,不走这张表
 const TREND_SEQUENCE_META = {
-  '5h': { label: '5 小时滚动', short: true, cycle: true, sliceLabel: '5 小时' },
-  '7d': { label: '7 天', short: false, cycle: true, sliceLabel: '7 天' },
+  '5h': { label: '5 小时滚动', cycle: true, sliceLabel: '5 小时' },
+  '7d': { label: '7 天', cycle: true, sliceLabel: '7 天' },
 }
 
 function exportTrendCsv(accountName, label, range, points, unit) {
@@ -1679,13 +1875,20 @@ function TrendChart(props) {
   const [active, setActive] = useState(null)
   const width = props.large ? DETAIL_WIDTH : SPARK_WIDTH
   const height = props.large ? DETAIL_HEIGHT : SPARK_HEIGHT
-  const padding = props.large
-    ? { left: 46, right: 12, top: 12, bottom: 24 }
-    : TREND_PAD
+  const padding = props.large ? DETAIL_PAD : TREND_PAD
   const unit = props.unit || { kind: 'number' }
-  const points = Array.isArray(props.points) ? props.points : []
-  const chartPoints = points.filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
-  const geometry = computeTrendGeometry(points, mode, width, height, padding)
+  const rangeName = props.rangeLabel || ''
+  const chartPoints = useMemo(
+    () => (Array.isArray(props.points) ? props.points : [])
+      .filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null),
+    [props.points],
+  )
+  const geometry = useMemo(
+    () => computeTrendGeometry(chartPoints, mode, width, height, padding),
+    [chartPoints, mode, width, height, padding],
+  )
+  const absoluteSummary = useMemo(() => summaryOf(chartPoints), [chartPoints])
+  const plottedSummary = useMemo(() => summaryOf(geometry ? geometry.points : []), [geometry])
   const last = chartPoints.length > 0 ? chartPoints[chartPoints.length - 1] : null
   const previous = chartPoints.length > 1 ? chartPoints[chartPoints.length - 2] : null
   const latestDelta = last !== null && previous !== null ? trendNumber(last.v) - trendNumber(previous.v) : null
@@ -1694,12 +1897,10 @@ function TrendChart(props) {
     : mode === 'diff'
       ? formatTrendDelta(latestDelta, unit)
       : formatTrendValue(last.v, unit)
-  const secondary = last === null || previous === null
-    ? ''
-    : mode === 'diff'
-      ? ''
-      : '较前值 ' + formatTrendDelta(latestDelta, unit)
-  const duration = last !== null && chartPoints.length > 1 ? last.t - chartPoints[0].t : 0
+  let secondary = ''
+  if (absoluteSummary !== null) {
+    secondary = '区间变化 ' + formatTrendDelta(absoluteSummary.totalChange, unit)
+  }
   const cycle = props.cycle || null
   const cycleText = cycle === null ? null : fmtPctPrecise(cycle.avg)
   // 无窗口均值但该序列属于可统计窗口时给出原因提示,避免用户以为功能缺失
@@ -1708,11 +1909,18 @@ function TrendChart(props) {
     ? null
     : '最近 ' + cycle.count + ' 个 ' + (props.cycleLabel || '窗口') + ':每个窗口取段内最高用量再平均,'
       + '仅统计最高用量超过 ' + CYCLE_MIN_USAGE_PCT + '% 的窗口'
-  const modeButton = h('button', {
-    className: 'up-btn up-btn--small',
-    'aria-pressed': mode === 'diff',
-    onClick: () => { setMode(mode === 'abs' ? 'diff' : 'abs'); setActive(null) },
-  }, mode === 'abs' ? '差值' : '绝对值')
+  const modeButtons = h('span', { className: 'up-trend__modes' },
+    h('button', {
+      className: 'up-btn up-btn--small',
+      'aria-pressed': mode === 'abs',
+      onClick: () => { setMode('abs'); setActive(null) },
+    }, '数值'),
+    h('button', {
+      className: 'up-btn up-btn--small',
+      'aria-pressed': mode === 'diff',
+      onClick: () => { setMode('diff'); setActive(null) },
+    }, '变化量'),
+  )
   const detailButton = props.onDetail
     ? h('button', { className: 'up-btn up-btn--small', onClick: props.onDetail }, '详情')
     : null
@@ -1721,9 +1929,9 @@ function TrendChart(props) {
     return h('div', { className: 'up-trend__chart' },
       h('div', { className: 'up-trend__head' },
         h('span', { className: 'up-trend__title' }, props.label),
-        h('span', { className: 'up-meta' }, '数据点不足'),
+        h('span', { className: 'up-meta' }, props.emptyHint || '数据点不足'),
         h('span', { className: 'up-spacer' }),
-        modeButton,
+        modeButtons,
         detailButton,
       ),
     )
@@ -1734,10 +1942,51 @@ function TrendChart(props) {
     geometry.points.map((point) => Math.round(point.x) + ' ' + Math.round(point.y)).join(' L ') +
     ' L ' + geometry.points[geometry.points.length - 1].x + ' ' + plotBottom + ' Z'
   const activePoint = activeTrendPoint(geometry.points, active)
-  const stepWidth = geometry.points.length > 1
-    ? geometry.points[1].x - geometry.points[0].x
-    : geometry.plot.width
-  const axisSpan = duration
+  const axisSpan = geometry.points.length > 1
+    ? geometry.points[geometry.points.length - 1].t - geometry.points[0].t
+    : 0
+  const yTickStep = geometry.yTicks.length > 1
+    ? Math.abs(geometry.yTicks[0].value - geometry.yTicks[1].value)
+    : 0
+  const threshold = props.threshold && Number.isFinite(props.threshold.value) ? props.threshold : null
+  const thresholdVisible = mode === 'abs' && threshold !== null
+    && threshold.value >= geometry.min && threshold.value <= geometry.max
+  const thresholdY = thresholdVisible
+    ? geometry.plot.top + ((geometry.max - threshold.value) / (geometry.max - geometry.min)) * geometry.plot.height
+    : null
+  const thresholdLabelY = thresholdY === null
+    ? null
+    : (thresholdY - 4 < geometry.plot.top + 10 ? thresholdY + 12 : thresholdY - 4)
+  const statSummary = mode === 'diff' ? plottedSummary : absoluteSummary
+  const activeText = activePoint === null
+    ? ''
+    : mode === 'diff'
+      ? formatTrendDelta(activePoint.v, unit)
+      : formatTrendValue(activePoint.v, unit)
+  const previousValue = activePoint !== null && mode === 'abs' && activePoint.index > 0
+    ? geometry.points[activePoint.index - 1].v
+    : null
+  const tooltipBelow = activePoint !== null && activePoint.y / height < 0.5
+
+  function hoverIndex(event) {
+    const bounds = event.currentTarget.getBoundingClientRect()
+    if (!(bounds.width > 0)) return null
+    const x = ((event.clientX - bounds.left) / bounds.width) * width
+    if (x < geometry.plot.left || x > geometry.plot.left + geometry.plot.width) return null
+    const ratio = (x - geometry.plot.left) / geometry.plot.width
+    return Math.max(0, Math.min(geometry.points.length - 1, Math.round(ratio * (geometry.points.length - 1))))
+  }
+
+  function keyIndex(event) {
+    const lastIndex = geometry.points.length - 1
+    const current = active === null || active < 0 || active > lastIndex ? lastIndex : active
+    if (event.key === 'ArrowLeft') return Math.max(0, current - 1)
+    if (event.key === 'ArrowRight') return Math.min(lastIndex, current + 1)
+    if (event.key === 'Home') return 0
+    if (event.key === 'End') return lastIndex
+    if (event.key === 'Escape') return null
+    return undefined
+  }
 
   return h('div', { className: 'up-trend__chart' },
     h('div', { className: 'up-trend__head' },
@@ -1745,9 +1994,22 @@ function TrendChart(props) {
       h('span', { className: 'up-trend__value' }, primary),
       secondary !== '' ? h('span', { className: 'up-trend__delta' }, secondary) : null,
       h('span', { className: 'up-spacer' }),
-      modeButton,
+      modeButtons,
       detailButton,
     ),
+    statSummary !== null
+      ? h('div', { className: 'up-trend__stats' },
+          h('span', { className: 'up-trend__stat' }, '最高 ', h('b', null, formatTrendValue(statSummary.max, unit))),
+          h('span', { className: 'up-trend__stat' }, '最低 ', h('b', null, formatTrendValue(statSummary.min, unit))),
+          h('span', { className: 'up-trend__stat' }, '均值 ', h('b', null, formatTrendValue(statSummary.avg, unit))),
+          mode === 'abs' && threshold !== null
+            ? h('span', {
+                className: 'up-trend__threshold',
+                title: thresholdVisible ? undefined : '阈值不在当前纵轴范围内',
+              }, threshold.label)
+            : null,
+        )
+      : null,
     (cycleText !== null || cycleHint !== null)
       ? h('div', { className: 'up-trend__meta' },
           cycleText !== null
@@ -1757,13 +2019,32 @@ function TrendChart(props) {
           cycleHint !== null ? h('span', { className: 'up-trend__cycle-sub' }, cycleHint) : null,
         )
       : null,
-    h('div', { className: 'up-chart' },
+    h('div', {
+      className: 'up-chart',
+      tabIndex: 0,
+      role: 'group',
+      'aria-label': props.label + '趋势图,按左右方向键查看采样点',
+      onKeyDown: (event) => {
+        const next = keyIndex(event)
+        if (next === undefined) return
+        event.preventDefault()
+        setActive(next)
+      },
+      onFocus: () => {
+        if (active === null || activeTrendPoint(geometry.points, active) === null) setActive(geometry.points.length - 1)
+      },
+      onBlur: (event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setActive(null)
+      },
+    },
       h('svg', {
         viewBox: '0 0 ' + width + ' ' + height,
         width: '100%',
         height: 'auto',
         role: 'img',
-        'aria-label': props.label + '趋势图,最新 ' + primary,
+        'aria-label': props.label + '趋势图' + (rangeName ? ',' + rangeName : '') + ',最新 ' + primary,
+        onMouseMove: (event) => setActive(hoverIndex(event)),
+        onMouseLeave: () => setActive(null),
       },
         geometry.yTicks.map((tick, index) => h('g', { key: 'y' + index },
           h('line', {
@@ -1774,7 +2055,7 @@ function TrendChart(props) {
           h('text', {
             className: 'up-chart__axis', x: geometry.plot.left - 6, y: tick.y + 3,
             textAnchor: 'end',
-          }, mode === 'diff' ? formatTrendDelta(tick.value, unit) : formatTrendValue(tick.value, unit)),
+          }, mode === 'diff' ? formatTrendDelta(tick.value, unit) : formatAxisValue(tick.value, unit, yTickStep)),
         )),
         geometry.xTicks.map((tick, index) => h('text', {
           key: 'x' + index,
@@ -1809,14 +2090,19 @@ function TrendChart(props) {
               r: 3,
             })
           : null,
-        geometry.points.map((point, index) => h('rect', {
-          key: 'hit' + index,
-          x: Math.max(0, point.x - stepWidth / 2), y: geometry.plot.top,
-          width: stepWidth, height: geometry.plot.height,
-          fill: 'transparent',
-          onMouseEnter: () => setActive(index),
-          onMouseLeave: () => setActive(null),
-        })),
+        thresholdVisible
+          ? h('g', null,
+              h('line', {
+                className: 'up-chart__threshold',
+                x1: geometry.plot.left, x2: geometry.plot.left + geometry.plot.width,
+                y1: thresholdY, y2: thresholdY,
+              }),
+              h('text', {
+                className: 'up-chart__threshold-label',
+                x: geometry.plot.left + geometry.plot.width, y: thresholdLabelY, textAnchor: 'end',
+              }, threshold.label),
+            )
+          : null,
         activePoint !== null
           ? h('g', null,
               h('line', {
@@ -1833,15 +2119,19 @@ function TrendChart(props) {
       ),
       activePoint !== null
         ? h('div', {
-            className: 'up-chart__tip',
+            className: 'up-chart__tip' + (tooltipBelow ? ' up-chart__tip--below' : ''),
+            'aria-live': 'polite',
             style: {
-              left: (activePoint.x / width) * 100 + '%',
+              left: Math.min(TREND_TIP_MAX_PCT, Math.max(TREND_TIP_MIN_PCT, (activePoint.x / width) * 100)) + '%',
               top: (activePoint.y / height) * 100 + '%',
             },
           },
             h('div', null, fmtTimeFull(activePoint.t)),
-            h('div', { className: 'up-chart__tip-value' },
-              mode === 'diff' ? formatTrendDelta(activePoint.v, unit) : formatTrendValue(activePoint.v, unit)),
+            h('div', { className: 'up-chart__tip-value' }, activeText),
+            previousValue !== null
+              ? h('div', { className: 'up-chart__tip-delta' },
+                  '较前值 ' + formatTrendDelta(activePoint.v - previousValue, unit))
+              : null,
           )
         : null,
     ),
@@ -1849,16 +2139,16 @@ function TrendChart(props) {
 }
 
 function DetailDialog(props) {
-  const ranges = props.shortWindow ? ['all', '7d'] : ['7d', '30d', 'all']
-  const [range, setRange] = useState(ranges[0])
+  const ranges = Array.isArray(props.ranges) && props.ranges.length > 0 ? props.ranges : ['all']
+  const initialRange = ranges.indexOf(props.initialRange) >= 0 ? props.initialRange : ranges[0]
+  const [range, setRange] = useState(initialRange)
   const dialogRef = useRef(null)
   const titleId = 'up-detail-title'
   useEffect(() => {
     focusDialog(dialogRef.current)
     return bindDialogKeys(window, props.onClose)
   }, [])
-  const cutoff = range === '7d' ? Date.now() - 7 * DAY_MS : range === '30d' ? Date.now() - 30 * DAY_MS : -Infinity
-  const points = props.points.filter((p) => p.t >= cutoff)
+  const points = filterTrendPoints(props.points, range)
   const summary = points.length >= 2 ? summaryOf(points) : null
   const unit = props.unit || { kind: 'number' }
   const rows = points.map((point, index) => ({
@@ -1871,6 +2161,9 @@ function DetailDialog(props) {
     { label: '最低', value: formatTrendValue(summary.min, unit) },
     { label: '最高', value: formatTrendValue(summary.max, unit) },
     { label: '总变化', value: formatTrendDelta(summary.totalChange, unit) },
+    ...(unit.kind !== 'pct' && summary.changePct !== null
+      ? [{ label: '变化率', value: formatTrendDelta(summary.changePct, { kind: 'pct' }) }]
+      : []),
   ]
   return h('div', { className: 'up-dialog-mask', onClick: props.onClose },
     h('div', {
@@ -1883,9 +2176,9 @@ function DetailDialog(props) {
         h('span', { className: 'up-card__name', id: titleId }, props.accountName + ' · ' + props.label),
         h('span', { className: 'up-spacer' }),
         ranges.map((item) => h('button', {
-          key: item, className: 'up-btn', disabled: item === range,
+          key: item, className: 'up-btn', 'aria-pressed': item === range,
           onClick: () => setRange(item),
-        }, item === 'all' ? '全部' : '近 ' + ({ '7d': '7 天', '30d': '30 天' })[item])),
+        }, item === 'all' ? '全部' : TREND_RANGE_LABELS[item] || item)),
         h('button', {
           className: 'up-btn',
           disabled: points.length === 0,
@@ -1893,7 +2186,16 @@ function DetailDialog(props) {
         }, '导出 CSV'),
         h('button', { className: 'up-btn', onClick: props.onClose }, '关闭'),
       ),
-      h(TrendChart, { label: props.label, points, unit, large: true, onDetail: null }),
+      h(TrendChart, {
+        label: props.label,
+        points,
+        unit,
+        threshold: props.threshold,
+        large: true,
+        onDetail: null,
+        rangeLabel: range === 'all' ? '全部' : TREND_RANGE_LABELS[range] || range,
+        emptyHint: '所选范围数据不足',
+      }),
       summary !== null
         ? h('div', { className: 'up-dialog__summary' },
             summaryItems.map((item) => h('div', { className: 'up-summary', key: item.label },
@@ -1917,40 +2219,61 @@ function DetailDialog(props) {
 function TrendPopover(props) {
   const { sequences } = props
   const [detail, setDetail] = useState(null)
+  const [range, setRange] = useState(null)
   const now = Date.now()
-  const charts = trendSequenceList(sequences)
+  const items = trendSequenceList(sequences)
+  const rangeOptions = trendRangeOptions(items.map((item) => item.suffix))
+  const activeRange = rangeOptions.includes(range) ? range : rangeOptions[0]
+  const charts = items
     .map((item) => {
       const all = sequences[item.suffix].points
-      const points = all.slice(Math.max(0, all.length - HOVER_WINDOW_POINTS))
-      if (points.length < 2) return null
+      const points = filterTrendPoints(all, activeRange)
       const meta = item.kind === 'balance'
-        ? { label: '余额 ' + item.currency, short: false, cycle: false }
+        ? { label: '余额 ' + item.currency, cycle: false }
         : TREND_SEQUENCE_META[item.suffix]
       const unit = unitOfSequence(props.reading, item.suffix)
       // 窗口均值只对额度窗口序列有意义(余额序列是存量而非窗口用量)
       const cycle = meta.cycle === true ? cycleAverages(all, { suffix: item.suffix, unit, now }) : null
+      const threshold = thresholdMarkerOf(unit, props.notify)
       return h(TrendChart, {
         key: item.suffix,
         label: meta.label,
         points,
         unit,
+        threshold,
+        rangeLabel: TREND_RANGE_LABELS[activeRange],
+        emptyHint: '所选范围数据不足',
         cycle,
         cycleEnabled: meta.cycle === true,
         cycleLabel: meta.sliceLabel,
-        onDetail: () => setDetail({ suffix: item.suffix, label: meta.label, short: meta.short === true }),
+        onDetail: () => setDetail({ suffix: item.suffix, label: meta.label }),
       })
     })
-    .filter(Boolean)
   const detailSeq = detail ? sequences[detail.suffix] : null
   return h('div', { className: 'up-trend' },
-    charts.length === 0 ? h('div', { className: 'up-meta' }, '暂无趋势数据') : charts,
+    h('div', { className: 'up-trend__scroll' },
+      charts.length > 0
+        ? h('div', { className: 'up-trend__ranges' },
+            h('span', { className: 'up-trend__range-label' }, '时间范围'),
+            rangeOptions.map((option) => h('button', {
+              key: option,
+              className: 'up-btn up-btn--small',
+              'aria-pressed': option === activeRange,
+              onClick: () => setRange(option),
+            }, TREND_RANGE_LABELS[option])),
+          )
+        : null,
+      charts.length === 0 ? h('div', { className: 'up-meta' }, '暂无趋势数据') : charts,
+    ),
     detailSeq !== null
       ? h(DetailDialog, {
           accountName: props.accountName,
           label: detail.label,
-          shortWindow: detail.short,
+          ranges: trendRangeOptions([detail.suffix]).concat(['all']),
+          initialRange: activeRange,
           points: detailSeq.points,
           unit: unitOfSequence(props.reading, detail.suffix),
+          threshold: thresholdMarkerOf(unitOfSequence(props.reading, detail.suffix), props.notify),
           onClose: () => setDetail(null),
         })
       : null,
@@ -1983,7 +2306,7 @@ const NOTIFY_TRISTATE = [
 ]
 
 // 通知配置卡:全局规则 + 三通道(webhook / dsh-im / 页内 toast)配置与测试。
-function NotifyConfigCard() {
+function NotifyConfigCard(props) {
   const [config, setConfig] = useState(null)
   const [imAvailable, setImAvailable] = useState(false)
   const [webhookUrl, setWebhookUrl] = useState('')
@@ -1994,6 +2317,11 @@ function NotifyConfigCard() {
   const [imBusy, setImBusy] = useState(false)
   const [error, setError] = useState(null)
 
+  function publishNotify(res) {
+    if (typeof props.onNotifyChange !== 'function') return
+    props.onNotifyChange(res && res.notify && typeof res.notify === 'object' ? res.notify : {})
+  }
+
   useEffect(() => {
     let alive = true
     api('/api/usage-panel/notify-config')
@@ -2002,6 +2330,7 @@ function NotifyConfigCard() {
         setConfig(res && res.notify ? res.notify : {})
         setWebhookUrl('')
         setImAvailable(res ? res.imAvailable === true : false)
+        publishNotify(res)
       })
       .catch((err) => { if (alive) setError('读取通知配置失败:' + (err && err.message ? err.message : String(err))) })
     return () => { alive = false }
@@ -2009,13 +2338,17 @@ function NotifyConfigCard() {
 
   function apply(res) {
     if (res && res.notify) setConfig(res.notify)
+    publishNotify(res)
     notify('通知配置已保存', 'ok')
   }
   function fail(err) {
     notify('保存失败:' + (err && err.message ? err.message : String(err)), 'error')
     // 失败权威回填:保存被拒时本卡展示态可能已偏离服务端(前序写/他人写生效),拉权威态收敛
     api('/api/usage-panel/notify-config')
-      .then((res) => { if (res && res.notify) setConfig(res.notify) })
+      .then((res) => {
+        if (res && res.notify) setConfig(res.notify)
+        publishNotify(res)
+      })
       .catch(() => {})
   }
   function patch(part) {
@@ -2323,6 +2656,7 @@ function UsagePanelApp() {
   const [armed, setArmed] = useState(null)
   const [sequences, setSequences] = useState({})
   const [pollArmed, setPollArmed] = useState(null)
+  const [notifyConfig, setNotifyConfig] = useState({})
   // 账号表修订号:保存时随请求带上,服务端不一致即 409,避免旧窗口整表覆盖
   const revisionRef = useRef(null)
   // 最新账号快照:对账时按 queriedAt 差异只重拉变化账号的历史序列
@@ -2581,6 +2915,7 @@ function UsagePanelApp() {
       key: account.id,
       account,
       sequences: own,
+      notify: notifyConfig,
       busy: busy[account.id] === true,
       deleteArmed: armed === account.id,
       onRefresh: () => refreshOne(account.id),
@@ -2602,7 +2937,7 @@ function UsagePanelApp() {
     pollArmed === false ? h('div', { className: 'up-notice up-notice--error' },
       '自动轮询未运行(宿主定时服务不可用);手动查询不受影响。') : null,
     accounts.length > 0 ? h(OverviewBar, { accounts }) : null,
-    h(NotifyConfigCard),
+    h(NotifyConfigCard, { onNotifyChange: setNotifyConfig }),
     editing !== null
       ? h(AccountForm, {
           key: editing.id || 'new',
