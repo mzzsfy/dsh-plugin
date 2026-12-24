@@ -31,7 +31,8 @@
     }
   },
   "scripts": {
-    "test": "node --experimental-test-module-mocks --import ./test/_mocks.common-tools.mjs --test \"test/*.test.mjs\""
+    "test": "node --experimental-test-module-mocks --import ./test/_mocks.common-tools.mjs --test \"test/*.test.mjs\"",
+    "test:e2e": "node --test \"test/e2e/*.e2e.test.mjs\""
   },
   "publishConfig": {
     "access": "public",

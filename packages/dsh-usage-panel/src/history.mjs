@@ -1,11 +1,16 @@
 // 历史快照纯逻辑层:序列键映射 / 档位对齐去重 / 时间修剪 / 硬上限。
 // 数据结构与落盘 history.json 一致:{ [账号id:序列键]: { granularity, points: [{t, v}] } }。
 
+import { normalizeCurrency } from './currency.mjs'
+
+const BALANCE_KEY_PREFIX = 'balance'
+const BALANCE_KEY_SEPARATOR = ':'
+const BALANCE_TIER = '1h'
+
 // 窗口 label <-> 序列键后缀 <-> 采样档位,设计文档映射表。
 export const SEQUENCE_TIERS = {
   '5h': '10m',
   '7d': '1h',
-  balance: '1h',
 }
 
 const MIN_MS = 60 * 1000
@@ -32,7 +37,25 @@ export function labelToSuffix(label) {
   return Object.prototype.hasOwnProperty.call(LABEL_TO_SUFFIX, label) ? LABEL_TO_SUFFIX[label] : null
 }
 
+// 余额按币种独立成序列,互不覆盖;旧的无币种混合序列由 historyStore 载入时清理
+export function balanceSuffix(currency) {
+  return BALANCE_KEY_PREFIX + BALANCE_KEY_SEPARATOR + normalizeCurrency(currency)
+}
+
+export function balanceCurrencyOfSuffix(suffix) {
+  if (typeof suffix !== 'string') return null
+  const prefix = BALANCE_KEY_PREFIX + BALANCE_KEY_SEPARATOR
+  if (!suffix.startsWith(prefix)) return null
+  const currency = suffix.slice(prefix.length)
+  return currency.length > 0 ? currency : null
+}
+
+export function isLegacyBalanceSuffix(suffix) {
+  return suffix === BALANCE_KEY_PREFIX
+}
+
 export function granularityOf(suffix) {
+  if (balanceCurrencyOfSuffix(suffix) !== null) return BALANCE_TIER
   return SEQUENCE_TIERS[suffix] || null
 }
 
@@ -87,7 +110,7 @@ function readingNumber(value) {
 }
 
 // 读数 -> 快照取样:额度窗口按 label 映射,值优先 remaining(消耗口径)回落 utilization 百分点;
-// 余额账号单序列取 remaining 回落 total。
+// 余额账号每个币种独立序列,同币种求和,输出按币种排序。
 export function readingToSnapshots(reading) {
   if (!reading || typeof reading !== 'object') return []
   if (reading.kind === 'quota') {
@@ -104,11 +127,18 @@ export function readingToSnapshots(reading) {
   }
   if (reading.kind === 'balance') {
     const entries = Array.isArray(reading.entries) ? reading.entries : []
-    const entry = entries[0]
-    if (!entry) return []
-    const remaining = readingNumber(entry.remaining)
-    const value = Number.isFinite(remaining) ? remaining : readingNumber(entry.total)
-    return Number.isFinite(value) ? [{ suffix: 'balance', value, tier: SEQUENCE_TIERS.balance }] : []
+    const amounts = new Map()
+    for (const entry of entries) {
+      if (!entry) continue
+      const remaining = readingNumber(entry.remaining)
+      const value = Number.isFinite(remaining) ? remaining : readingNumber(entry.total)
+      if (!Number.isFinite(value)) continue
+      const currency = normalizeCurrency(entry.currency)
+      amounts.set(currency, (amounts.get(currency) || 0) + value)
+    }
+    return [...amounts.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([currency, value]) => ({ suffix: balanceSuffix(currency), value, tier: BALANCE_TIER }))
   }
   return []
 }

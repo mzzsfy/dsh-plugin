@@ -1,6 +1,8 @@
 // 通知纯逻辑层:规则合并 / 沿触发评估 / 投影 / 认领 / 配置校验。
 // 无 IO 与 npm 依赖,host 半区与单测共用;时间经参数注入。
 
+import { normalizeCurrency } from './currency.mjs'
+
 export const DEFAULT_QUOTA_THRESHOLD_PCT = 90
 export const PROJECTION_CAPACITY = 20
 export const PROJECTION_TTL_MS = 60 * 1000
@@ -50,16 +52,21 @@ export function mergeAccountOverride(globalSettings, accountNotify) {
   return merged
 }
 
-// 账号沿触发状态:窗口按 label 建基线,余额默认武装;plain object 便于 JSON 持久化。
+// 账号沿触发状态:窗口按 label 建基线,余额按币种独立武装;plain object 便于 JSON 持久化。
 export function createNotifyState() {
-  return { windows: {}, balanceArmed: true }
+  return { windows: {}, balanceArmed: {} }
 }
 
 // 沿触发状态读侧归一:形态异常回新状态,窗口条目仅保留三字段防脏数据扩散。
 export function normalizeNotifyState(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return createNotifyState()
   const state = createNotifyState()
-  state.balanceArmed = raw.balanceArmed !== false
+  const armed = raw.balanceArmed
+  if (armed !== null && typeof armed === 'object' && !Array.isArray(armed)) {
+    for (const currency of Object.keys(armed)) {
+      state.balanceArmed[normalizeCurrency(currency)] = armed[currency] !== false
+    }
+  }
   const windows = typeof raw.windows === 'object' && raw.windows !== null && !Array.isArray(raw.windows) ? raw.windows : {}
   for (const label of Object.keys(windows)) {
     const entry = windows[label]
@@ -90,7 +97,7 @@ export function evaluateAccount({ account, rule, state, seq, ts }) {
   const events = []
   const reading = account.last && account.last.reading ? account.last.reading : null
   const next = createNotifyState()
-  next.balanceArmed = state.balanceArmed !== false
+  next.balanceArmed = { ...state.balanceArmed }
   if (reading === null) return { events, state: next }
   if (reading.kind === 'quota') evaluateQuota({ account, rule, state, reading, events, next })
   if (reading.kind === 'balance') evaluateBalance({ account, rule, state, reading, events, next })
@@ -157,29 +164,37 @@ function availableOf(entry) {
   return Number.isFinite(total) ? total : null
 }
 
-// 余额评估:首个 entry 口径,下穿触发解除武装,回升到阈值上方恢复武装。
+// 余额评估:每个币种独立累计可用额并沿触发,币种顺序不影响事件与武装状态。
 function evaluateBalance({ account, rule, state, reading, events, next }) {
-  const entry = (reading.entries || []).find((item) => availableOf(item) !== null)
-  if (entry === undefined || rule.balanceThreshold === null || rule.balanceThreshold === undefined) return
-  const available = availableOf(entry)
+  if (rule.balanceThreshold === null || rule.balanceThreshold === undefined) return
   const threshold = finiteNumber(rule.balanceThreshold)
   if (!Number.isFinite(threshold)) return
-  let armed = state.balanceArmed !== false
-  if (armed && available <= threshold) {
-    armed = false
-    const currency = String(entry.currency || '')
-    events.push({
-      kind: KIND_BALANCE,
-      accountId: account.id,
-      accountName: account.name,
-      label: null,
-      detail: { value: available, threshold, currency },
-      text: '[dsh] ' + account.name + ' 余额 ' + available + ' ' + currency + ',低于阈值 ' + threshold + ' ' + currency,
-    })
-  } else if (available > threshold) {
-    armed = true
+  const amounts = new Map()
+  for (const entry of Array.isArray(reading.entries) ? reading.entries : []) {
+    if (!entry) continue
+    const available = availableOf(entry)
+    if (available === null) continue
+    const currency = normalizeCurrency(entry.currency)
+    amounts.set(currency, (amounts.get(currency) || 0) + available)
   }
-  next.balanceArmed = armed
+  for (const [currency, available] of [...amounts.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+    const wasArmed = state.balanceArmed[currency] !== false
+    let armed = wasArmed
+    if (armed && available <= threshold) {
+      armed = false
+      events.push({
+        kind: KIND_BALANCE,
+        accountId: account.id,
+        accountName: account.name,
+        label: null,
+        detail: { value: available, threshold, currency },
+        text: '[dsh] ' + account.name + ' 余额 ' + available + ' ' + currency + ',低于阈值 ' + threshold + ' ' + currency,
+      })
+    } else if (available > threshold) {
+      armed = true
+    }
+    next.balanceArmed[currency] = armed
+  }
 }
 
 // 事件构造唯一入口:评估产出与测试事件共用,防事件形态平行漂移。

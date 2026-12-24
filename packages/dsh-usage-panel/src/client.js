@@ -183,6 +183,8 @@ window.__ModuleLoader__.load({
     const TREND_CURRENCY_SYMBOLS = { CNY: '¥', USD: '$', EUR: '€' }
     const WINDOW_DURATION_MS = { '5h': 5 * HOUR_MS, '7d': 7 * DAY_MS }
     const SEQUENCE_WINDOW_LABELS = { '5h': '5小时', '7d': '7天' }
+    const QUOTA_TREND_SUFFIXES = ['5h', '7d']
+    const BALANCE_SEQUENCE_PREFIX = 'balance:'
     const FORECAST_MIN_SLOPE_PCT_PER_HOUR = 0.05
     const FORECAST_MIN_OBSERVATION_HOURS = 1
     const BALANCE_FLAT_PER_DAY = 0.005
@@ -195,6 +197,51 @@ window.__ModuleLoader__.load({
         return Number.isFinite(parsed) ? parsed : null
       }
       return null
+    }
+
+    // 币种归一与 host 半区 currency.mjs 同口径
+    function normalizeCurrency(value, fallback = 'USD') {
+      const text = typeof value === 'string' ? value.trim() : ''
+      return text.length > 0 ? text.toUpperCase() : fallback
+    }
+
+    function currencySymbolOf(currency) {
+      return Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, currency)
+        ? TREND_CURRENCY_SYMBOLS[currency]
+        : currency + ' '
+    }
+
+    function balanceSuffix(currency) {
+      return BALANCE_SEQUENCE_PREFIX + normalizeCurrency(currency)
+    }
+
+    function balanceCurrencyOfSuffix(suffix) {
+      if (typeof suffix !== 'string' || !suffix.startsWith(BALANCE_SEQUENCE_PREFIX)) return null
+      const currency = suffix.slice(BALANCE_SEQUENCE_PREFIX.length)
+      return currency.length > 0 ? currency : null
+    }
+
+    // 余额条目展示顺序固定;同币种保持上游相对顺序
+    function balanceEntriesOf(reading) {
+      const entries = reading && Array.isArray(reading.entries) ? reading.entries : []
+      return entries
+        .filter((entry) => entry !== null && typeof entry === 'object')
+        .sort((left, right) => normalizeCurrency(left.currency).localeCompare(normalizeCurrency(right.currency)))
+    }
+
+    // 余额按归一币种求和;顺序固定,与上游 entries 顺序无关
+    function balanceAmountsByCurrency(reading) {
+      const totals = new Map()
+      for (const entry of reading && Array.isArray(reading.entries) ? reading.entries : []) {
+        if (!entry) continue
+        const value = availableAmountOf(entry)
+        if (value === null) continue
+        const currency = normalizeCurrency(entry.currency)
+        totals.set(currency, (totals.get(currency) || 0) + value)
+      }
+      return [...totals.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([currency, value]) => ({ currency, value }))
     }
 
     // 序列值 -> 利用率百分比。pct 口径原值即百分比;count 口径右侧额按 limit 换算。
@@ -300,19 +347,15 @@ window.__ModuleLoader__.load({
 
     // 序列单位:余额按币种,额度窗口有 remaining+limit 按计数,否则按利用率百分比
     function unitOfSequence(reading, suffix) {
-      if (!reading || typeof reading !== 'object') return { kind: 'number' }
-      if (suffix === 'balance') {
-        const entry = Array.isArray(reading.entries) ? reading.entries[0] : null
-        if (!entry) return { kind: 'number' }
-        const currency = typeof entry.currency === 'string' && entry.currency.length > 0 ? entry.currency : 'USD'
+      const balanceCurrency = balanceCurrencyOfSuffix(suffix)
+      if (balanceCurrency !== null) {
         return {
           kind: 'money',
-          currency,
-          symbol: Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, currency)
-            ? TREND_CURRENCY_SYMBOLS[currency]
-            : currency + ' ',
+          currency: balanceCurrency,
+          symbol: currencySymbolOf(balanceCurrency),
         }
       }
+      if (!reading || typeof reading !== 'object') return { kind: 'number' }
       const label = SEQUENCE_WINDOW_LABELS[suffix]
       const windows = Array.isArray(reading.windows) ? reading.windows : []
       const window = label === undefined ? null : windows.find((item) => item && item.label === label)
@@ -320,6 +363,26 @@ window.__ModuleLoader__.load({
       const remaining = window === null || window === undefined ? null : trendNumber(window.remaining)
       if (limit !== null && limit > 0 && remaining !== null) return { kind: 'count', limit }
       return { kind: 'pct' }
+    }
+
+    // 趋势序列列表:额度窗口固定在前,余额按币种各成一图并排序,无点数的序列不成图
+    function trendSequenceList(sequences) {
+      const source = sequences && typeof sequences === 'object' ? sequences : {}
+      const list = []
+      for (const suffix of QUOTA_TREND_SUFFIXES) {
+        const points = source[suffix] && source[suffix].points
+        if (Array.isArray(points) && points.length > 0) list.push({ suffix, kind: 'quota', currency: null })
+      }
+      const balanceKeys = Object.keys(source)
+        .filter((key) => {
+          const points = source[key] && source[key].points
+          return balanceCurrencyOfSuffix(key) !== null && Array.isArray(points) && points.length > 0
+        })
+        .sort((left, right) => balanceCurrencyOfSuffix(left).localeCompare(balanceCurrencyOfSuffix(right)))
+      for (const suffix of balanceKeys) {
+        list.push({ suffix, kind: 'balance', currency: balanceCurrencyOfSuffix(suffix) })
+      }
+      return list
     }
 
     function formatTrendValue(value, unit) {
@@ -427,12 +490,12 @@ window.__ModuleLoader__.load({
     // 总览统计:状态计数 / 按币种余额合计 / 最高额度占用 / 最近查询时间
     function buildOverview(accounts) {
       const list = Array.isArray(accounts) ? accounts : []
-      const balances = new Map()
       let ok = 0
       let error = 0
       let never = 0
       let topQuota = null
       let lastUpdated = null
+      const balances = new Map()
       for (const account of list) {
         const last = account && account.last
         if (!last) {
@@ -445,12 +508,8 @@ window.__ModuleLoader__.load({
         if (last.ok !== true || !last.reading) continue
         const reading = last.reading
         if (reading.kind === 'balance') {
-          for (const entry of Array.isArray(reading.entries) ? reading.entries : []) {
-            const remaining = trendNumber(entry && entry.remaining)
-            const value = remaining === null ? trendNumber(entry && entry.total) : remaining
-            if (value === null) continue
-            const currency = typeof entry.currency === 'string' && entry.currency.length > 0 ? entry.currency : 'USD'
-            balances.set(currency, (balances.get(currency) || 0) + value)
+          for (const item of balanceAmountsByCurrency(reading)) {
+            balances.set(item.currency, (balances.get(item.currency) || 0) + item.value)
           }
         }
         if (reading.kind === 'quota') {
@@ -472,7 +531,9 @@ window.__ModuleLoader__.load({
         ok,
         error,
         never,
-        balances: [...balances.entries()].map(([currency, value]) => ({ currency, value })),
+        balances: [...balances.entries()]
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([currency, value]) => ({ currency, value })),
         topQuota,
         lastUpdated,
       }
@@ -659,23 +720,43 @@ window.__ModuleLoader__.load({
         return null
       }
       if (reading.kind === 'balance') {
-        const entry = Array.isArray(reading.entries) ? reading.entries[0] : null
-        const sequence = sequences && sequences.balance
-        if (!entry || !sequence || !Array.isArray(sequence.points)) return null
-        const forecast = forecastBalance(sequence.points, { available: availableAmountOf(entry), now })
-        if (forecast === null) return null
-        const symbol = Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, entry.currency)
-          ? TREND_CURRENCY_SYMBOLS[entry.currency]
-          : (entry.currency || '') + ' '
-        if (forecast.kind === 'burn') {
-          const text = '近 7 天日均 -' + symbol + Math.abs(forecast.perDay).toFixed(2)
-          // 可用金额缺失时不估算天数,只报日均消耗
-          if (forecast.daysLeft === null) return { kind: 'info', text }
-          if (forecast.daysLeft === 0) return { kind: 'info', text: text + ',余额已耗尽' }
-          return { kind: 'info', text: text + ',余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS) }
+        // 每个币种用各自序列与可用额独立预测;可用额缺失也保留条目以报日均
+        const groups = new Map()
+        for (const entry of Array.isArray(reading.entries) ? reading.entries : []) {
+          if (!entry || typeof entry !== 'object') continue
+          const currency = normalizeCurrency(entry.currency)
+          const available = availableAmountOf(entry)
+          if (!groups.has(currency)) groups.set(currency, null)
+          if (available !== null) groups.set(currency, (groups.get(currency) || 0) + available)
         }
-        // 无负向差额时余额回升只可能来自充值/退款,不构成消耗结论
-        return { kind: 'info', text: '近 7 天余额无变化' }
+        const items = []
+        for (const [currency, available] of [...groups.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+          const sequence = sequences && sequences[balanceSuffix(currency)]
+          if (!sequence || !Array.isArray(sequence.points)) continue
+          const forecast = forecastBalance(sequence.points, { available, now })
+          if (forecast === null) continue
+          const symbol = currencySymbolOf(currency)
+          let text
+          if (forecast.kind === 'burn') {
+            text = '近 7 天日均 -' + symbol + Math.abs(forecast.perDay).toFixed(2)
+            // 可用金额缺失时不估算天数,只报日均消耗
+            if (forecast.daysLeft !== null && forecast.daysLeft !== undefined) {
+              text += forecast.daysLeft === 0
+                ? ',余额已耗尽'
+                : ',余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS)
+            }
+          } else {
+            // 无负向差额时余额回升只可能来自充值/退款,不构成消耗结论
+            text = '近 7 天余额无变化'
+          }
+          items.push({ label: currency, warn: false, text })
+        }
+        if (items.length === 0) return null
+        return {
+          kind: 'info',
+          text: items.map((item) => item.label + ' ' + item.text).join(';'),
+          items,
+        }
       }
       return null
     }
@@ -955,10 +1036,13 @@ const CSS = [
   '.up-dot--off { background:var(--up-text-dim); box-shadow:none; }',
   '.up-dot--err { background:var(--up-danger); box-shadow:0 0 0 3px color-mix(in srgb,var(--up-danger) 18%,transparent); }',
   // ---- 趋势弹层 ----
-  '.up-trend { position:absolute; top:calc(100% + 8px); left:0; width:320px; max-width:calc(100vw - 48px); visibility:hidden; opacity:0;',
+  '.up-trend { --up-trend-gap:8px; position:absolute; top:calc(100% + var(--up-trend-gap)); left:0; width:320px; max-width:calc(100vw - 48px); visibility:hidden; opacity:0;',
   '  transition:opacity 0.15s ease; background:var(--up-bg-sub); color:var(--up-text); border:.5px solid var(--up-border);',
   '  font-size:12px; line-height:18px; padding:12px; border-radius:var(--up-radius-md); z-index:41;',
   '  box-shadow:var(--dsw-shadow-lv3); }',
+  // 卡片与弹层的视觉间隙必须可命中,否则指针跨过间隙时卡片失焦、弹层立即隐藏
+  '.up-trend::before { content:""; position:absolute; left:0; right:0; height:calc(var(--up-trend-gap) + 4px);',
+  '  top:calc(-1 * (var(--up-trend-gap) + 4px)); }',
   '.up-trend__chart { margin:4px 0 8px; }',
   '.up-trend__chart:last-child { margin-bottom:0; }',
   '.up-trend__head { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:2px; }',
@@ -990,7 +1074,8 @@ const CSS = [
   '  transform:translateX(-50%) rotate(45deg); }',
   '.up-chart__tip-value { font-weight:600; font-variant-numeric:tabular-nums; }',
   '.up-card:hover .up-trend, .up-card:focus-within .up-trend { visibility:visible; opacity:1; }',
-  '.up-card:last-of-type .up-trend { top:auto; bottom:calc(100% + 8px); }',
+  '.up-card:last-of-type .up-trend { top:auto; bottom:calc(100% + var(--up-trend-gap)); }',
+  '.up-card:last-of-type .up-trend::before { top:auto; bottom:calc(-1 * (var(--up-trend-gap) + 4px)); }',
   '.up-trend:focus-within { visibility:visible; opacity:1; }',
   '.up-card:hover { cursor:default; }',
   // ---- 对话框 ----
@@ -1112,10 +1197,6 @@ async function api(path, options) {
   return payload
 }
 
-function currencySymbol(code) {
-  return Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, code) ? TREND_CURRENCY_SYMBOLS[code] : code + ' '
-}
-
 function fmtMoney(value) {
   const n = Number(value)
   if (n !== n) return '—'
@@ -1221,9 +1302,10 @@ function ReadingRow(props) {
 }
 
 function BalanceReading(props) {
-  const entries = props.reading.entries || []
+  const entries = balanceEntriesOf(props.reading)
   const rows = entries.map((entry, index) => {
-    const sym = currencySymbol(entry.currency)
+    const currency = normalizeCurrency(entry.currency)
+    const sym = currencySymbolOf(currency)
     const tipLines = []
     // 已用明细只在真正用掉一部分额度时才有意义
     if (entry.used !== null && entry.used !== undefined && entry.total > 0 && entry.used !== entry.total) {
@@ -1243,7 +1325,7 @@ function BalanceReading(props) {
     // 无进度条时只有标签 + 金额两段,不能用读数行的四列网格,否则金额被压进窄列换行
     const rowClass = usedPct !== null ? 'up-row' : 'up-row up-row--plain'
     return h(ReadingRow, { key: String(index), className: rowClass, lines: [main].concat(tipLines) },
-      h('span', { className: 'up-row__label' }, entry.currency),
+      h('span', { className: 'up-row__label' }, currency),
       usedPct !== null
         ? h('span', { className: 'up-bar' },
             h('span', { className: 'up-bar__fill' + fillClass(usedPct), style: { width: barWidth(usedPct) } }))
@@ -1573,11 +1655,10 @@ const SPARK_HEIGHT = 96
 const DETAIL_WIDTH = 620
 const DETAIL_HEIGHT = 190
 const HOVER_WINDOW_POINTS = 24
-// 趋势序列:余额卡的月序列是余额序列当月部分的复制,不单独成图
+// 额度趋势序列标签;余额按币种动态成图,不走这张表
 const TREND_SEQUENCE_META = {
   '5h': { label: '5 小时滚动', short: true, cycle: true, sliceLabel: '5 小时' },
   '7d': { label: '7 天', short: false, cycle: true, sliceLabel: '7 天' },
-  balance: { label: '余额', short: false },
 }
 
 function exportTrendCsv(accountName, label, range, points, unit) {
@@ -1832,30 +1913,31 @@ function DetailDialog(props) {
   )
 }
 
-// 账号悬浮趋势弹层:短窗口与长窗口各自独立成图,余额账号单图;档点不足两条不伪造数据。
+// 账号悬浮趋势弹层:短窗口与长窗口各自独立成图,余额按币种各一图;档点不足两条不伪造数据。
 function TrendPopover(props) {
   const { sequences } = props
   const [detail, setDetail] = useState(null)
   const now = Date.now()
-  const charts = Object.keys(TREND_SEQUENCE_META)
-    .map((suffix) => ({ suffix, meta: TREND_SEQUENCE_META[suffix] }))
-    .filter((item) => sequences[item.suffix] && sequences[item.suffix].points)
+  const charts = trendSequenceList(sequences)
     .map((item) => {
       const all = sequences[item.suffix].points
       const points = all.slice(Math.max(0, all.length - HOVER_WINDOW_POINTS))
       if (points.length < 2) return null
+      const meta = item.kind === 'balance'
+        ? { label: '余额 ' + item.currency, short: false, cycle: false }
+        : TREND_SEQUENCE_META[item.suffix]
       const unit = unitOfSequence(props.reading, item.suffix)
       // 窗口均值只对额度窗口序列有意义(余额序列是存量而非窗口用量)
-      const cycle = item.meta.cycle === true ? cycleAverages(all, { suffix: item.suffix, unit, now }) : null
+      const cycle = meta.cycle === true ? cycleAverages(all, { suffix: item.suffix, unit, now }) : null
       return h(TrendChart, {
         key: item.suffix,
-        label: item.meta.label,
+        label: meta.label,
         points,
         unit,
         cycle,
-        cycleEnabled: item.meta.cycle === true,
-        cycleLabel: item.meta.sliceLabel,
-        onDetail: () => setDetail({ suffix: item.suffix }),
+        cycleEnabled: meta.cycle === true,
+        cycleLabel: meta.sliceLabel,
+        onDetail: () => setDetail({ suffix: item.suffix, label: meta.label, short: meta.short === true }),
       })
     })
     .filter(Boolean)
@@ -1865,8 +1947,8 @@ function TrendPopover(props) {
     detailSeq !== null
       ? h(DetailDialog, {
           accountName: props.accountName,
-          label: TREND_SEQUENCE_META[detail.suffix].label,
-          shortWindow: TREND_SEQUENCE_META[detail.suffix].short === true,
+          label: detail.label,
+          shortWindow: detail.short,
           points: detailSeq.points,
           unit: unitOfSequence(props.reading, detail.suffix),
           onClose: () => setDetail(null),

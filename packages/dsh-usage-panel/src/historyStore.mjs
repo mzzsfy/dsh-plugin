@@ -4,7 +4,7 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { granularityOf } from './history.mjs'
+import { granularityOf, isLegacyBalanceSuffix } from './history.mjs'
 
 const BAK_SUFFIX = '.bak'
 export const HISTORY_BROKEN_MESSAGE = '历史文件已损坏已备份,已暂停写入以防数据丢失'
@@ -41,6 +41,16 @@ function isSequenceStore(value) {
   return true
 }
 
+// 旧版本余额只存一条混合序列,多币种会互相覆盖;载入即丢弃,避免污染新序列展示
+function dropLegacyBalanceSequences(sequences) {
+  if (sequences === null || typeof sequences !== 'object' || Array.isArray(sequences)) return sequences
+  for (const key of Object.keys(sequences)) {
+    const tier = keyTier(key)
+    if (tier !== null && isLegacyBalanceSuffix(tier)) delete sequences[key]
+  }
+  return sequences
+}
+
 export function createHistoryStore({ file, io }) {
   const fs = io || { mkdir, readFile, rename, writeFile }
   // 同文件可能被多个实例(HMR 换插件的短窗口)同时持有:临时名按实例唯一,
@@ -58,10 +68,13 @@ export function createHistoryStore({ file, io }) {
     .readFile(file, 'utf8')
     .then((text) => {
       const parsed = JSON.parse(text)
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || !isSequenceStore(parsed.sequences)) {
+      const loadedSequences = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? dropLegacyBalanceSequences(parsed.sequences)
+        : parsed
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || !isSequenceStore(loadedSequences)) {
         throw new Error('历史文件形状无效')
       }
-      sequences = parsed.sequences
+      sequences = loadedSequences
       broken = false
       loaded = true
     })

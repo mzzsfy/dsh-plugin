@@ -38,31 +38,46 @@ function quotaFixture(now) {
         },
       },
       notify: {},
-      notifyState: { windows: {}, balanceArmed: true },
+      notifyState: { windows: {}, balanceArmed: {} },
     }],
     revision: 0,
   }
 }
 
+function balanceAccount(id, name, cny, usd, now) {
+  return {
+    id, name, type: 'deepseek', baseUrl: '', apiKey: '',
+    custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
+    last: {
+      ok: true,
+      queriedAt: now - 90 * 1000,
+      reading: {
+        kind: 'balance',
+        // 上游币种顺序不稳定:夹具故意倒序,验证界面固定排序与按币种出图
+        entries: [
+          {
+            currency: 'USD', total: usd, used: null, remaining: usd,
+            granted: 0, toppedUp: usd, isAvailable: true,
+          },
+          {
+            currency: 'CNY', total: cny, used: null, remaining: cny,
+            granted: 0, toppedUp: cny, isAvailable: true,
+          },
+        ],
+      },
+    },
+    notify: {},
+    notifyState: { windows: {}, balanceArmed: {} },
+  }
+}
+
 function balanceFixture(now) {
   return {
-    accounts: [{
-      id: 'acct-b', name: 'DeepSeek 官方', type: 'deepseek', baseUrl: '', apiKey: '',
-      custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
-      last: {
-        ok: true,
-        queriedAt: now - 90 * 1000,
-        reading: {
-          kind: 'balance',
-          entries: [{
-            currency: 'CNY', total: 4876.67, used: null, remaining: 4876.67,
-            granted: 0, toppedUp: 4876.67, isAvailable: true,
-          }],
-        },
-      },
-      notify: {},
-      notifyState: { windows: {}, balanceArmed: true },
-    }],
+    // 两张卡分别覆盖默认向下弹层与末尾卡向上弹层
+    accounts: [
+      balanceAccount('acct-b', 'DeepSeek 官方', 6585.03, 0, now),
+      balanceAccount('acct-b2', 'DeepSeek 备用', 2200.5, 12.5, now),
+    ],
     revision: 0,
   }
 }
@@ -103,13 +118,21 @@ function quotaHistory(now) {
   }
 }
 
-// 余额 7 天缓慢下降,负向差额累加后日均约 -10.25,可产出"余额约可用 N 天"
+// 余额 7 天缓慢下降,负向差额累加后可产出"余额约可用 N 天";多币种各自成序列
 function balanceHistory(now) {
-  const points = []
-  for (let index = 0; index <= 168; index += 1) {
-    points.push({ t: now - 168 * HOUR + index * HOUR, v: 4900 - index * 0.15 })
+  const sequences = {}
+  for (const [id, base, usdBase] of [['acct-b', 6600, 0], ['acct-b2', 2215, 12.5]]) {
+    const cny = []
+    const usd = []
+    for (let index = 0; index <= 168; index += 1) {
+      const t = now - 168 * HOUR + index * HOUR
+      cny.push({ t, v: base - index * 0.15 })
+      usd.push({ t, v: usdBase })
+    }
+    sequences[id + ':balance:CNY'] = { granularity: '1h', points: cny }
+    sequences[id + ':balance:USD'] = { granularity: '1h', points: usd }
   }
-  return { 'acct-b:balance': { granularity: '1h', points } }
+  return sequences
 }
 
 const ENTRY = `

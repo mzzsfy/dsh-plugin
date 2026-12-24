@@ -1,6 +1,8 @@
 // 用量面板纯解析层:各平台响应体 -> 归一化读数。
 // 只做数据变换,无 IO;host 半区直接 import 本模块。
 
+import { normalizeCurrency } from './currency.mjs'
+
 const QUOTA_PER_USD = 500000
 const PERCENT_BASE = 100
 
@@ -97,11 +99,19 @@ function parseDeepSeek(body) {
   const infos = body && Array.isArray(body.balance_infos) ? body.balance_infos : null
   requireOk(infos !== null, '响应缺少 balance_infos 字段')
   const isAvailable = body.is_available !== false
+  // 上游 balance_infos 顺序不固定,解析即按币种固化,展示/历史/通知共用同一顺序
+  const entries = infos
+    .map((info) =>
+      balanceEntry(
+        normalizeCurrency(info && info.currency, 'CNY'),
+        toStrictNumber(info && info.total_balance),
+        isAvailable,
+        info,
+      ))
+    .sort((left, right) => left.currency.localeCompare(right.currency))
   return {
     kind: 'balance',
-    entries: infos.map((info) =>
-      balanceEntry(String((info && info.currency) || 'CNY'), toStrictNumber(info && info.total_balance), isAvailable, info),
-    ),
+    entries,
   }
 }
 
@@ -300,8 +310,7 @@ function extractCustom(data, extract) {
   }
   const maxBudget = extract && extract.maxBudget !== undefined ? num(extractByRule(data, extract.maxBudget)) : null
   const spend = extract && extract.spend !== undefined ? num(extractByRule(data, extract.spend)) : null
-  const unit =
-    extract && typeof extract.unit === 'string' && extract.unit.length > 0 ? extract.unit : 'USD'
+  const unit = normalizeCurrency(extract && extract.unit)
   // 与 balance 读数联合形态对齐:kind 判别使历史采样 / 通知评估 / 渲染三链路直接生效
   return {
     kind: 'balance',

@@ -44,6 +44,20 @@ test('场景1b DeepSeek 余额:is_available=false 透传,缺省赠送/充值字�
   assert.equal(reading.entries[0].toppedUp, null)
 })
 
+test('场景1c DeepSeek 余额:响应币种顺序变化不影响读数顺序,币种归一为大写', () => {
+  const body = {
+    is_available: true,
+    balance_infos: [
+      { currency: 'usd', total_balance: '15.30' },
+      { currency: 'CNY', total_balance: '110.00' },
+    ],
+  }
+  const reading = parseDeepSeek(body)
+  assert.deepEqual(reading.entries.map((entry) => entry.currency), ['CNY', 'USD'])
+  const reversed = parseDeepSeek({ ...body, balance_infos: [...body.balance_infos].reverse() })
+  assert.deepEqual(reversed, reading)
+})
+
 test('场景2 DeepSeek 错误体:抛出含 message 的错误', () => {
   assert.throws(() => parseDeepSeek({ error: { message: '认证失败', type: 'invalid_request_error' } }), /认证失败/)
   assert.throws(() => parseDeepSeek({}), /balance_infos/)

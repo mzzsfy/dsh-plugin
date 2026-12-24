@@ -33,10 +33,10 @@ test('场景: 备份后重读成功解除损坏标记,写入恢复', async () =>
     assert.equal(store.broken, true)
     await store.ensure()
     assert.equal(store.broken, false, '坏文件已备份,重读 ENOENT 视为恢复')
-    store.sequences['acct-1:balance'] = { granularity: '1h', points: [] }
+    store.sequences['acct-1:balance:CNY'] = { granularity: '1h', points: [] }
     await store.persist()
     const saved = JSON.parse(await readFile(file, 'utf8'))
-    assert.ok(saved.sequences['acct-1:balance'])
+    assert.ok(saved.sequences['acct-1:balance:CNY'])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -79,14 +79,14 @@ test('场景: 写链毒化防护——单次写入失败不永久断写', async 
       },
     })
     await store.ensure()
-    store.sequences['a:balance'] = { granularity: '1h', points: [] }
+    store.sequences['a:balance:CNY'] = { granularity: '1h', points: [] }
     await assert.rejects(store.persist(), /ENOSPC/, '调用方感知单次失败')
-    store.sequences['b:balance'] = { granularity: '1h', points: [] }
+    store.sequences['b:balance:CNY'] = { granularity: '1h', points: [] }
     await store.persist()
     // 后续写入不受毒化链影响,内容含两次写入的全部序列
     assert.equal(writes.length, 1)
     const saved = JSON.parse(writes[0])
-    assert.ok(saved.sequences['a:balance'] && saved.sequences['b:balance'])
+    assert.ok(saved.sequences['a:balance:CNY'] && saved.sequences['b:balance:CNY'])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -111,7 +111,7 @@ test('场景: 序列条目缺少 points/granularity 按损坏处理', async () =
   const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
   const file = join(dir, 'history.json')
   try {
-    await writeFile(file, '{"sequences":{"acct-1:balance":{"granularity":"1h"}}}', 'utf8')
+    await writeFile(file, '{"sequences":{"acct-1:balance:CNY":{"granularity":"1h"}}}', 'utf8')
     const store = createHistoryStore({ file })
     await store.ensure()
     assert.equal(store.broken, true)
@@ -124,9 +124,9 @@ test('场景: 序列条目缺少 points/granularity 按损坏处理', async () =
 test('场景: 序列档位与键后缀不一致按损坏处理(注释与磁盘同口径)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
   const file = join(dir, 'history.json')
-  const body = '{"sequences":{"acct-1:balance":{"granularity":"10m","points":[]}}}'
+  const body = '{"sequences":{"acct-1:balance:CNY":{"granularity":"10m","points":[]}}}'
   try {
-    // :balance 对应 1h;声明 10m 会让留存修剪按 7 天算,丢掉本应保留的 30 天余额点
+    // 余额序列对应 1h;声明 10m 会让留存修剪按 7 天算,丢掉本应保留的 30 天余额点
     await writeFile(file, body, 'utf8')
     const store = createHistoryStore({ file })
     await store.ensure()
@@ -144,6 +144,7 @@ test('场景: 键后缀无对应档位(残缺键/未知档)按损坏处理', asy
   const cases = [
     ['缺档位后缀', { sequences: { 'acct-1': { granularity: '1h', points: [] } } }],
     ['未知档位', { sequences: { 'acct-1:nope': { granularity: '1h', points: [] } } }],
+    ['空币种余额键', { sequences: { 'acct-1:balance:': { granularity: '1h', points: [] } } }],
   ]
   try {
     for (const [label, payload] of cases) {
@@ -158,14 +159,15 @@ test('场景: 键后缀无对应档位(残缺键/未知档)按损坏处理', asy
   }
 })
 
-test('场景: 各档位合法声明正常加载(5h=10m,7d/balance=1h)', async () => {
+test('场景: 各档位合法声明正常加载(5h=10m,7d/balance:<币种>=1h)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
   const file = join(dir, 'history.json')
   const body = JSON.stringify({
     sequences: {
       'acct-1:5h': { granularity: '10m', points: [{ t: 1, v: 2 }] },
       'acct-1:7d': { granularity: '1h', points: [] },
-      'acct-1:balance': { granularity: '1h', points: [] },
+      'acct-1:balance:CNY': { granularity: '1h', points: [] },
+      'acct-1:balance:USD': { granularity: '1h', points: [] },
     },
   })
   try {
@@ -174,7 +176,33 @@ test('场景: 各档位合法声明正常加载(5h=10m,7d/balance=1h)', async ()
     await store.ensure()
     assert.equal(store.broken, false)
     assert.deepEqual(Object.keys(store.sequences).sort(),
-      ['acct-1:5h', 'acct-1:7d', 'acct-1:balance'])
+      ['acct-1:5h', 'acct-1:7d', 'acct-1:balance:CNY', 'acct-1:balance:USD'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('场景: 旧混合币种余额序列载入时清理,不按损坏处理且不阻断新序列', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
+  const file = join(dir, 'history.json')
+  const body = JSON.stringify({
+    sequences: {
+      'acct-1:balance': { granularity: '1h', points: [{ t: 1, v: 2 }] },
+      'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 3 }] },
+      'acct-2:5h': { granularity: '10m', points: [] },
+    },
+  })
+  try {
+    await writeFile(file, body, 'utf8')
+    const store = createHistoryStore({ file })
+    await store.ensure()
+    assert.equal(store.broken, false)
+    assert.deepEqual(Object.keys(store.sequences).sort(), ['acct-1:balance:CNY', 'acct-2:5h'])
+    await store.persist()
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).sequences, {
+      'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 3 }] },
+      'acct-2:5h': { granularity: '10m', points: [] },
+    }, '落盘后旧混合序列不再存在')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -199,7 +227,7 @@ test('场景: 落盘为紧凑 JSON(无缩进)', async () => {
 test('场景: 并发 ensure 共享在途读盘,不回退成空表', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
   const file = join(dir, 'history.json')
-  const body = JSON.stringify({ sequences: { 'acct-1:balance': { granularity: '1h', points: [{ t: 1, v: 2 }] } } })
+  const body = JSON.stringify({ sequences: { 'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 2 }] } } })
   try {
     await writeFile(file, body, 'utf8')
     const store = createHistoryStore({
@@ -216,7 +244,7 @@ test('场景: 并发 ensure 共享在途读盘,不回退成空表', async () => 
       },
     })
     const [first, second] = await Promise.all([store.ensure(), store.ensure()])
-    assert.deepEqual(Object.keys(first), ['acct-1:balance'], '并发调用都必须拿到磁盘内容')
+    assert.deepEqual(Object.keys(first), ['acct-1:balance:CNY'], '并发调用都必须拿到磁盘内容')
     assert.equal(second, first, '共享同一次读盘结果')
     // 随后落盘不得覆盖成空表
     await store.persist()
@@ -229,7 +257,7 @@ test('场景: 并发 ensure 共享在途读盘,不回退成空表', async () => 
 test('场景: 落盘写失败时旧 history.json 保持完整(临时文件 + rename)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'usage-panel-history-'))
   const file = join(dir, 'history.json')
-  const body = JSON.stringify({ sequences: { 'acct-1:balance': { granularity: '1h', points: [{ t: 1, v: 2 }] } } })
+  const body = JSON.stringify({ sequences: { 'acct-1:balance:CNY': { granularity: '1h', points: [{ t: 1, v: 2 }] } } })
   try {
     await writeFile(file, body, 'utf8')
     const store = createHistoryStore({
@@ -246,7 +274,7 @@ test('场景: 落盘写失败时旧 history.json 保持完整(临时文件 + ren
       },
     })
     await store.ensure()
-    store.sequences['acct-2:balance'] = { granularity: '1h', points: [] }
+    store.sequences['acct-2:balance:CNY'] = { granularity: '1h', points: [] }
     await assert.rejects(store.persist(), /ENOSPC/)
     assert.equal(await readFile(file, 'utf8'), body, '写失败不得留下半截历史')
   } finally {

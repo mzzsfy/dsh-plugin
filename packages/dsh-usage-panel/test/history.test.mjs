@@ -2,7 +2,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  SEQUENCE_TIERS,
   GRANULARITY_MS,
   RETENTION_POINTS,
   HARD_POINT_CAP,
@@ -13,6 +12,8 @@ import {
   pruneSequence,
   readingToSnapshots,
   newSequenceStore,
+  balanceSuffix,
+  balanceCurrencyOfSuffix,
 } from '../src/history.mjs'
 
 const MIN = 60 * 1000
@@ -30,8 +31,19 @@ test('场景: 窗口 label 与序列键后缀映射', () => {
 test('场景: 序列档位映射', () => {
   assert.equal(granularityOf('5h'), '10m')
   assert.equal(granularityOf('7d'), '1h')
-  assert.equal(granularityOf('balance'), '1h')
-  assert.equal(Object.keys(SEQUENCE_TIERS).length, 3)
+  assert.equal(granularityOf(balanceSuffix('CNY')), '1h')
+  // 旧混合币种序列不再有合法档位,载入时按迁移规则清理
+  assert.equal(granularityOf('balance'), null)
+})
+
+test('场景: 余额序列键按币种拆分且币种归一', () => {
+  assert.equal(balanceSuffix('CNY'), 'balance:CNY')
+  assert.equal(balanceSuffix(' usd '), 'balance:USD')
+  assert.equal(balanceSuffix(''), 'balance:USD')
+  assert.equal(balanceCurrencyOfSuffix('balance:CNY'), 'CNY')
+  assert.equal(balanceCurrencyOfSuffix('balance:'), null)
+  assert.equal(balanceCurrencyOfSuffix('balance'), null)
+  assert.equal(balanceCurrencyOfSuffix('5h'), null)
 })
 
 test('场景: 时间就近对齐到最近档', () => {
@@ -75,7 +87,7 @@ test('场景: 超期快照修剪', () => {
 
 test('场景: 硬点数上限丢最旧', () => {
   const store = newSequenceStore()
-  const seqKey = 'acct-1:balance'
+  const seqKey = 'acct-1:' + balanceSuffix('CNY')
   const start = Date.UTC(2026, 0, 1, 0, 0)
   const cap = HARD_POINT_CAP['1h']
   // 直接构造超上限序列:异常高频写入场景,正常轮询由时间修剪收敛
@@ -120,9 +132,29 @@ test('场景: 读数取样产出序列键与数值', () => {
     { suffix: '7d', value: 40, tier: '1h' },
   ])
   const balance = { kind: 'balance', entries: [{ currency: 'USD', remaining: 12.5, total: 20 }] }
-  assert.deepEqual(readingToSnapshots(balance), [{ suffix: 'balance', value: 12.5, tier: '1h' }])
+  assert.deepEqual(readingToSnapshots(balance), [{ suffix: 'balance:USD', value: 12.5, tier: '1h' }])
   const balanceTotalOnly = { kind: 'balance', entries: [{ currency: 'CNY', remaining: null, total: 88 }] }
-  assert.deepEqual(readingToSnapshots(balanceTotalOnly), [{ suffix: 'balance', value: 88, tier: '1h' }])
+  assert.deepEqual(readingToSnapshots(balanceTotalOnly), [{ suffix: 'balance:CNY', value: 88, tier: '1h' }])
+})
+
+test('场景: 多币种余额各自成序列,输入顺序不影响输出', () => {
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'USD', remaining: 15.3 },
+      { currency: 'CNY', remaining: 110 },
+      { currency: 'usd', remaining: 1.7 },
+    ],
+  }
+  // Given 输入币种乱序且含大小写差异与同币种重复项
+  // When 转快照
+  const snaps = readingToSnapshots(reading)
+  // Then 各币种独立序列、币种归一、同币种求和、顺序固定
+  assert.deepEqual(snaps, [
+    { suffix: 'balance:CNY', value: 110, tier: '1h' },
+    { suffix: 'balance:USD', value: 17, tier: '1h' },
+  ])
+  assert.deepEqual(readingToSnapshots({ kind: 'balance', entries: [...reading.entries].reverse() }), snaps)
 })
 
 // P2-05:缺失读数不得写成 0(Number(null) 会污染趋势与峰值)
@@ -137,6 +169,11 @@ test('场景: 窗口 remaining 与 utilization 均缺失不产出 0 快照', () 
 
 test('场景: 余额 remaining 与 total 均缺失不产出 0 快照', () => {
   assert.deepEqual(readingToSnapshots({ kind: 'balance', entries: [{ currency: 'USD', remaining: null, total: null }] }), [])
+  // 任一币种缺失不影响其它币种产出
+  assert.deepEqual(readingToSnapshots({
+    kind: 'balance',
+    entries: [{ currency: 'USD', remaining: null, total: null }, { currency: 'CNY', remaining: 1 }],
+  }), [{ suffix: 'balance:CNY', value: 1, tier: '1h' }])
 })
 
 test('场景: 粒度毫秒与留存点数表', () => {

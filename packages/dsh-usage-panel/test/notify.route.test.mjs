@@ -174,7 +174,7 @@ test('评估接线: custom 账号 extract 规则驱动 balance 读数全链路(�
     assert.match(notifyRes.payload.units[0].text, /自定义/)
     // And 历史采样落 balance 序列(采样链按 kind 判别生效)
     const historyRes = await call(routes, '/api/usage-panel/history', makeReq('GET'))
-    assert.ok(historyRes.payload.sequences['acct-c:balance'], 'balance 序列已落点')
+    assert.ok(historyRes.payload.sequences['acct-c:balance:CNY'], 'balance 序列按币种落点')
   } finally {
     globalThis.fetch = original
   }

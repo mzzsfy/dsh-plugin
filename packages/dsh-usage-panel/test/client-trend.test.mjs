@@ -18,7 +18,8 @@ function clientLogic() {
       + '; return { computeTrendGeometry, computeDiffSeries, summaryOf, formatTrendValue, formatTrendDelta,'
       + ' formatAxisTime, formatAgo, formatDuration, unitOfSequence, buildOverview,'
       + ' forecastQuota, forecastBalance, forecastNotes, buildTrendCsv, formatResetCountdown, activeTrendPoint,'
-      + ' cycleAverages, balanceAmountText };',
+      + ' cycleAverages, balanceAmountText, normalizeCurrency, balanceSuffix, balanceCurrencyOfSuffix,'
+      + ' balanceEntriesOf, balanceAmountsByCurrency, trendSequenceList };',
   )()
 }
 
@@ -129,13 +130,64 @@ test('序列单位:额度窗口按 remaining/limit 判别计数,余额按币种,
   }
   assert.deepEqual(logic.unitOfSequence(quota, '5h'), { kind: 'count', limit: 100 })
   assert.deepEqual(logic.unitOfSequence(quota, '7d'), { kind: 'pct' })
-  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'CNY', remaining: 8.05 }] }, 'balance'), {
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'CNY', remaining: 8.05 }] }, 'balance:CNY'), {
     kind: 'money', currency: 'CNY', symbol: '¥',
   })
-  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'USD' }] }, 'balance'), {
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'USD' }] }, 'balance:USD'), {
     kind: 'money', currency: 'USD', symbol: '$',
   })
+  assert.deepEqual(logic.unitOfSequence(null, 'balance:CNY'), {
+    kind: 'money', currency: 'CNY', symbol: '¥',
+  }, '余额单位只由序列键币种决定,不依赖读数形态或顺序')
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [] }, 'balance:JPY'), {
+    kind: 'money', currency: 'JPY', symbol: 'JPY ',
+  })
   assert.deepEqual(logic.unitOfSequence(null, '5h'), { kind: 'number' })
+})
+
+test('多币种: 币种归一、余额条目稳定排序、按币种合计不受输入顺序影响', () => {
+  assert.equal(logic.normalizeCurrency(' usd '), 'USD')
+  assert.equal(logic.normalizeCurrency(''), 'USD')
+  assert.equal(logic.normalizeCurrency(undefined, 'CNY'), 'CNY')
+  assert.equal(logic.balanceSuffix('cny'), 'balance:CNY')
+  assert.equal(logic.balanceCurrencyOfSuffix('balance:USD'), 'USD')
+  assert.equal(logic.balanceCurrencyOfSuffix('balance'), null)
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'usd', remaining: 15.3 },
+      { currency: 'CNY', remaining: 110 },
+      { currency: 'USD', remaining: 1.7 },
+    ],
+  }
+  assert.deepEqual(logic.balanceEntriesOf(reading).map((entry) => entry.currency), ['CNY', 'usd', 'USD'],
+    '展示条目按归一币种排序,同币种保持次级稳定')
+  assert.deepEqual(logic.balanceEntriesOf(reading), [...reading.entries].sort((a, b) =>
+    logic.normalizeCurrency(a.currency).localeCompare(logic.normalizeCurrency(b.currency))))
+  assert.deepEqual(logic.balanceAmountsByCurrency(reading), [
+    { currency: 'CNY', value: 110 },
+    { currency: 'USD', value: 17 },
+  ])
+  assert.deepEqual(logic.balanceAmountsByCurrency({ kind: 'balance', entries: [...reading.entries].reverse() }),
+    logic.balanceAmountsByCurrency(reading))
+})
+
+test('趋势序列列表: 额度窗口在前,余额按币种各成一图并固定顺序,忽略旧混合序列', () => {
+  const sequences = {
+    'balance:USD': { points: [{ t: 1, v: 1 }, { t: 2, v: 0 }] },
+    balance: { points: [{ t: 1, v: 1 }, { t: 2, v: 2 }] },
+    '7d': { points: [{ t: 1, v: 1 }, { t: 2, v: 2 }] },
+    'balance:CNY': { points: [{ t: 1, v: 9 }, { t: 2, v: 8 }] },
+    '5h': { points: [{ t: 1, v: 1 }] },
+    'balance:EUR': { points: [] },
+  }
+  assert.deepEqual(logic.trendSequenceList(sequences), [
+    { suffix: '5h', kind: 'quota', currency: null },
+    { suffix: '7d', kind: 'quota', currency: null },
+    { suffix: 'balance:CNY', kind: 'balance', currency: 'CNY' },
+    { suffix: 'balance:USD', kind: 'balance', currency: 'USD' },
+  ])
+  assert.deepEqual(logic.trendSequenceList({}), [])
 })
 
 test('总览:账号状态、币种余额合计、最高额度与最近更新', () => {
@@ -160,6 +212,9 @@ test('总览:账号状态、币种余额合计、最高额度与最近更新', (
   assert.deepEqual(logic.buildOverview([]), {
     total: 0, ok: 0, error: 0, never: 0, balances: [], topQuota: null, lastUpdated: null,
   })
+  const reversed = [{ name: 'D', last: { ok: true, queriedAt: 1, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 1 }, { currency: 'CNY', remaining: 8.05 }] } } }]
+  assert.deepEqual(logic.buildOverview(reversed).balances, [{ currency: 'CNY', value: 8.05 }, { currency: 'USD', value: 1 }],
+    '总览币种顺序不随响应顺序变化')
 })
 
 test('额度预测:当前窗口内斜率触顶早于重置为预警,历史不足或缺少重置时间为空', () => {
@@ -301,11 +356,13 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     },
   }
   const balanceNote = logic.forecastNotes(balanceAccount, {
-    balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(balanceNote.kind, 'info')
   assert.match(balanceNote.text, /日均/)
   assert.match(balanceNote.text, /可用/)
+  assert.equal(balanceNote.items.length, 1)
+  assert.equal(balanceNote.items[0].label, 'CNY')
 
   const unknownBalanceAccount = {
     name: 'C',
@@ -316,11 +373,11 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     },
   }
   const unknownNote = logic.forecastNotes(unknownBalanceAccount, {
-    balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(unknownNote.kind, 'info')
   // 可用金额缺失时只报日均消耗,不再输出自相矛盾的"剩余余额未知"
-  assert.equal(unknownNote.text, '近 7 天日均 -¥0.71')
+  assert.equal(unknownNote.text, 'CNY 近 7 天日均 -¥0.71')
   assert.doesNotMatch(unknownNote.text, /未知/)
 
   const emptyBalanceAccount = {
@@ -332,10 +389,36 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     },
   }
   const emptyNote = logic.forecastNotes(emptyBalanceAccount, {
-    balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(emptyNote.kind, 'info')
   assert.match(emptyNote.text, /余额已耗尽/)
+})
+
+test('预测提示:多币种余额各自按本币种序列计算并按币种排序展示', () => {
+  const now = 10 * DAY
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'USD', remaining: 5 },
+      { currency: 'CNY', remaining: 20 },
+    ],
+  }
+  const account = { name: 'M', last: { ok: true, queriedAt: now, reading } }
+  const sequences = {
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 30 }, { t: now, v: 20 }] },
+    'balance:USD': { points: [{ t: now - 7 * DAY, v: 15 }, { t: now, v: 5 }] },
+  }
+  const note = logic.forecastNotes(account, sequences, now)
+  assert.equal(note.kind, 'info')
+  assert.deepEqual(note.items.map((item) => item.label), ['CNY', 'USD'])
+  assert.match(note.items[0].text, /¥/)
+  assert.match(note.items[1].text, /\$/)
+  // Given 上游顺序反转
+  const reversed = { ...account, last: { ...account.last, reading: { ...reading, entries: [...reading.entries].reverse() } } }
+  // When 再次计算预测
+  // Then 文案与条目顺序保持一致
+  assert.deepEqual(logic.forecastNotes(reversed, sequences, now), note)
 })
 
 test('摘要:最新/均值/最低/最高/总变化按数值返回', () => {

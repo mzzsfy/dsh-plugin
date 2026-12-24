@@ -213,7 +213,7 @@ test('窗口重置: resetsAt 一时缺失保留旧基线,恢复后仍能识别�
 test('窗口重置: 旧状态 resetsAt 为 null 而本次恢复值时按疑似轮转重新武装', () => {
   // Given 旧版本落库的窗口状态:resetsAt 已丢、已解除武装、峰值 88
   const rule = { quotaThresholdPct: 90, balanceThreshold: null, resetNotice: true }
-  const state = { windows: { '5小时': { resetsAt: null, peak: 88, armed: false } }, balanceArmed: true }
+  const state = { windows: { '5小时': { resetsAt: null, peak: 88, armed: false } }, balanceArmed: {} }
   // When 本次读数带回 resetTime 且利用率回落
   const next = evaluateAccount({ account: quotaAccount(quotaReading(10, 'T1')), rule, state, seq: 1, ts: 1000 })
   // Then 按疑似轮转报告上一窗口峰值并重新武装,不继续永久静默
@@ -245,7 +245,7 @@ test('余额阈值: 下穿阈值产生一条 balance 事件并解除武装', () 
   const event = next.events[0]
   assert.equal(event.kind, KIND_BALANCE)
   assert.equal(event.text, '[dsh] 账号B 余额 12.5 USD,低于阈值 20 USD')
-  assert.equal(next.state.balanceArmed, false)
+  assert.equal(next.state.balanceArmed.USD, false)
 })
 
 test('余额阈值: 持续低于阈值不重复通知, 回升后再次下穿才重新触发', () => {
@@ -260,7 +260,7 @@ test('余额阈值: 持续低于阈值不重复通知, 回升后再次下穿才�
   // When 充值回升到阈值上方
   next = evaluateAccount({ account: balanceAccount(balanceReading(50)), rule, state: next.state, seq: 3, ts: 3000 })
   assert.equal(next.events.length, 0)
-  assert.equal(next.state.balanceArmed, true)
+  assert.equal(next.state.balanceArmed.USD, true)
   // When 再次下穿
   next = evaluateAccount({ account: balanceAccount(balanceReading(5)), rule, state: next.state, seq: 4, ts: 4000 })
   // Then 重新产生事件
@@ -275,7 +275,7 @@ test('余额阈值: 阈值未配置(null)时不评估不触发', () => {
   const result = evaluateAccount({ account: balanceAccount(balanceReading(1)), rule, state, seq: 1, ts: 1000 })
   // Then 无事件, 武装保持
   assert.equal(result.events.length, 0)
-  assert.equal(result.state.balanceArmed, true)
+  assert.deepEqual(result.state.balanceArmed, {})
 })
 
 test('余额阈值: 无 remaining 的余额读数回落 total 口径(deepseek 形态)', () => {
@@ -300,7 +300,7 @@ test('余额阈值: remaining 为 null 回落 total 口径(openrouter/newapi 形
   // Then 以 total 口径触发, 不因 Number(null)=0 误报且不断武装
   assert.equal(result.events.length, 1)
   assert.equal(result.events[0].text, '[dsh] 账号B 余额 10 USD,低于阈值 20 USD')
-  assert.equal(result.state.balanceArmed, false)
+  assert.equal(result.state.balanceArmed.USD, false)
   // When total 回升到阈值上方
   state = result.state
   const recover = evaluateAccount({
@@ -309,7 +309,7 @@ test('余额阈值: remaining 为 null 回落 total 口径(openrouter/newapi 形
   })
   // Then 重新武装, 再次下穿才重发(null 口径 armed 周期闭环)
   assert.equal(recover.events.length, 0)
-  assert.equal(recover.state.balanceArmed, true)
+  assert.equal(recover.state.balanceArmed.USD, true)
 })
 
 test('余额阈值: remaining=null total 充足时回落口径不触发', () => {
@@ -321,7 +321,37 @@ test('余额阈值: remaining=null total 充足时回落口径不触发', () => 
   const result = evaluateAccount({ account: balanceAccount(reading), rule, state, seq: 1, ts: 1000 })
   // Then 回落口径 100 不低于阈值, 无事件且武装保持
   assert.equal(result.events.length, 0)
-  assert.equal(result.state.balanceArmed, true)
+  assert.equal(result.state.balanceArmed.USD, true)
+})
+
+test('余额阈值: 多币种顺序变化不改变事件与武装状态', () => {
+  const rule = { quotaThresholdPct: 90, balanceThreshold: 20, resetNotice: true }
+  const cny = { currency: 'CNY', remaining: 100 }
+  const usd = { currency: 'USD', remaining: 5 }
+  const first = evaluateAccount({
+    account: balanceAccount({ kind: 'balance', entries: [usd, cny] }),
+    rule, state: createNotifyState(), seq: 1, ts: 1000,
+  })
+  // Then 仅低于阈值的 USD 触发,CNY 不因顺序受影响
+  assert.equal(first.events.length, 1)
+  assert.equal(first.events[0].detail.currency, 'USD')
+  assert.deepEqual(first.state.balanceArmed, { CNY: true, USD: false })
+  // When 上游交换币种顺序再次返回
+  const second = evaluateAccount({
+    account: balanceAccount({ kind: 'balance', entries: [cny, usd] }),
+    rule, state: first.state, seq: 2, ts: 2000,
+  })
+  // Then 不重复通知,保持独立武装状态
+  assert.equal(second.events.length, 0)
+  assert.deepEqual(second.state.balanceArmed, { CNY: true, USD: false })
+  // When CNY 也下穿阈值
+  const third = evaluateAccount({
+    account: balanceAccount({ kind: 'balance', entries: [{ currency: 'CNY', remaining: 10 }, usd] }),
+    rule, state: second.state, seq: 3, ts: 3000,
+  })
+  assert.equal(third.events.length, 1)
+  assert.equal(third.events[0].detail.currency, 'CNY')
+  assert.deepEqual(third.state.balanceArmed, { CNY: false, USD: false })
 })
 
 // ---- imTargets 归一 + 配置校验 ----
@@ -537,6 +567,11 @@ test('notifyState 归一: peak=null 保持 null 不伪装成 0', () => {
   // Then peak 保持 null, 重置检测不会误发"峰值 0%"通知
   assert.equal(state.windows['5小时'].peak, null)
   assert.equal(state.windows['5小时'].armed, false)
+  assert.deepEqual(state.balanceArmed, {}, '旧布尔武装态不复用,按新币种维度重新武装')
+  assert.deepEqual(
+    normalizeNotifyState({ balanceArmed: { usd: false, CNY: true } }).balanceArmed,
+    { USD: false, CNY: true },
+  )
 })
 
 test('notifyState 归一: 非法形态回新状态', () => {
