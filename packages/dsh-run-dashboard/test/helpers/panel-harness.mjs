@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { after } from 'node:test'
 
-import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce, tick } from './real-dom.mjs'
 
 export const PACKAGE_ROOT = resolve(import.meta.dirname, '..', '..')
 
@@ -201,7 +201,7 @@ export async function loadPlugin({ sessions, workspaces, routes }) {
   await React.act(async () => {
     exports.apply(ctx)
     for (let index = 0; index < 10; index += 1) {
-      await new Promise((done) => setTimeout(done, 0))
+      await tick()
     }
   })
   await refresh()
@@ -275,7 +275,7 @@ export async function loadPlugin({ sessions, workspaces, routes }) {
     async deliverRaw(source, name, payload, flushEvent = false) {
       await React.act(async () => {
         source.deliver(name, payload)
-        if (flushEvent) await new Promise(done => setTimeout(done, 0))
+        if (flushEvent) await tick()
       })
       await refresh()
     },
@@ -385,7 +385,7 @@ export async function loadPlugin({ sessions, workspaces, routes }) {
     async setSessions(next) {
       await React.act(async () => {
         snapshots.sessions.set(next)
-        await new Promise(done => setTimeout(done, 0))
+        await tick()
       })
       await refresh()
     },
@@ -400,7 +400,7 @@ export async function loadPlugin({ sessions, workspaces, routes }) {
       await React.act(async () => {
         for (const cleanup of cleanups.splice(0)) cleanup()
         for (let index = 0; index < 4; index += 1) {
-          await new Promise((done) => setTimeout(done, 0))
+          await tick()
         }
       })
       for (const root of roots.splice(0)) {
@@ -408,7 +408,7 @@ export async function loadPlugin({ sessions, workspaces, routes }) {
           root.unmount()
           // 卸载引发的清理(断开订阅、取消定时器)也在同一个 act 里结算
           for (let index = 0; index < 6; index += 1) {
-            await new Promise((done) => setTimeout(done, 0))
+            await tick()
           }
         })
       }

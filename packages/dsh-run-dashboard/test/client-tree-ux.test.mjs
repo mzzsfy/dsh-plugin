@@ -121,7 +121,7 @@ async function mountView(node, propsOf) {
   globalThis.__treeUxCleanup = async () => {
     await React.act(async () => {
       root.unmount()
-      for (let index = 0; index < 4; index += 1) await new Promise((done) => setTimeout(done, 0))
+      await settleOnce(React, 4)
     })
     dom.restore()
     disableAct()

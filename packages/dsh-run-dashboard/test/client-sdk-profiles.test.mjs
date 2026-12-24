@@ -2,7 +2,7 @@
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
-import { disableAct, enableAct, installDom, loadReact, loadReactDom as loadReactDOM, settleOnce } from './helpers/real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom as loadReactDOM, settleOnce, tick } from './helpers/real-dom.mjs'
 import { createSettingsSection } from '../src/client-settings-view.js'
 import { createSdkProfiles, profileOfDraft, draftFromProfile } from '../src/client-sdk-profiles.js'
 
@@ -43,7 +43,7 @@ function createHarness({ sectionFactory, replyOf }) {
     async mount() {
       await React.act(async () => {
         root.render(h(Component))
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 10)
       })
       await refresh()
     },
@@ -67,7 +67,7 @@ function createHarness({ sectionFactory, replyOf }) {
       assert.ok(node !== null && node !== undefined, '要点击的节点存在')
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        for (let index = 0; index < 10; index += 1) await tick()
       })
       await refresh()
     },

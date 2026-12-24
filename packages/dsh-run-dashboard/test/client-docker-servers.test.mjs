@@ -20,7 +20,7 @@ import {
   dockerTargetPayloadOf,
   sshPortPayloadOf,
 } from '../src/client-docker-servers.js'
-import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce, tick } from './helpers/real-dom.mjs'
 
 const LOCAL_SERVER = { serverId: 'local', name: '本机 Docker', transport: 'local' }
 const SSH_SERVER = { serverId: 'ssh-dev', name: '研发引擎', transport: 'ssh', sshHost: 'dev-alias' }
@@ -102,9 +102,8 @@ async function mount(state) {
   const root = ReactDOM.createRoot(host)
   await React.act(async () => {
     root.render(h(Section))
-    for (let index = 0; index < 10; index += 1) await new Promise(done => setTimeout(done, 0))
+    await settleOnce(React, 10)
   })
-  await settleOnce(React, 10)
   const view = {
     React,
     dom,
@@ -131,7 +130,7 @@ async function mount(state) {
       assert.ok(node !== null && node !== undefined, '要点击的节点存在')
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise(done => setTimeout(done, 0))
+        for (let index = 0; index < 10; index += 1) await tick()
       })
       await settleOnce(React, 10)
     },
@@ -710,9 +709,8 @@ async function mountManager(props = {}) {
   const saved = []
   await React.act(async () => {
     root.render(h(Manager, { ...props, onSaved: id => saved.push(id) }))
-    for (let index = 0; index < 10; index += 1) await new Promise(done => setTimeout(done, 0))
+    await settleOnce(React, 10)
   })
-  await settleOnce(React, 10)
   const view = {
     call: calls,
     saved,
@@ -737,7 +735,7 @@ async function mountManager(props = {}) {
       assert.ok(node !== null && node !== undefined, '要点击的节点存在')
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise(done => setTimeout(done, 0))
+        for (let index = 0; index < 10; index += 1) await tick()
       })
       await settleOnce(React, 10)
     },

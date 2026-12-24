@@ -110,7 +110,7 @@ async function openPanel(t) {
   unmountSettings = () => React.act(async () => root.unmount())
   await React.act(async () => {
     root.render(entry.render())
-    for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+    await adapters.settleOnce(React, 10)
   })
   await plugin.refresh()
   return { plugin, state, settingsRoot: container, React }

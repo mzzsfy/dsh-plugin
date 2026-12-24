@@ -157,7 +157,7 @@ async function mountSettings(state) {
   // 生产挂载:apply 注入样式、建悬浮根、注册插槽。首次提交与 effect 异步读取都在 act 里结算
   await React.act(async () => {
     exports.apply(ctx)
-    for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+    await settleOnce(React, 10)
   })
   const sectionEntry = slots.entries.find((item) => item.spec.name === 'settings.section')
   assert.ok(sectionEntry !== undefined, '插槽里必须有设置分区')
@@ -167,10 +167,11 @@ async function mountSettings(state) {
   const sectionRoot = ReactDOM.createRoot(host)
   await React.act(async () => {
     sectionRoot.render(sectionEntry.render())
-    for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+    await settleOnce(React, 10)
   })
 
   const refresh = () => settleOnce(React, 10)
+  const WAIT_ATTEMPTS = 40
   let disposed = false
   return {
     react: React,
@@ -179,6 +180,15 @@ async function mountSettings(state) {
     calls,
     writes: () => state.writes,
     refresh,
+    // 等某个状态成立:保存到真实存储再回读是异步的,完成时机随机器负载浮动,轮次固定不下来。
+    // 谓词须命名:超时信息靠它区分是哪次等待
+    async waitFor(predicate, { attempts = WAIT_ATTEMPTS } = {}) {
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        await refresh()
+        if (predicate()) return
+      }
+      throw new Error(`等不到 ${predicate.name}`)
+    },
     text: () => dom.document.body.textContent ?? '',
     button: (label) => [...dom.document.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === label),
     // 按 data-settings 取元素:加了新区块之后「第几个 input」会漂,不能靠下标定位
@@ -203,7 +213,7 @@ async function mountSettings(state) {
     async click(node) {
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 10)
       })
       await refresh()
     },
@@ -212,7 +222,7 @@ async function mountSettings(state) {
       node.disabled = false
       await React.act(async () => {
         node.click()
-        for (let index = 0; index < 10; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 10)
       })
       await refresh()
     },
@@ -229,7 +239,7 @@ async function mountSettings(state) {
       await React.act(async () => {
         sectionRoot.unmount()
         for (const root of roots.splice(0)) root.unmount()
-        for (let index = 0; index < 6; index += 1) await new Promise((done) => setTimeout(done, 0))
+        await settleOnce(React, 6)
       })
       await settleOnce(React, 8)
       dom.restore()
@@ -300,6 +310,8 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   await view.select(view.field('target-serverId'), 'local')
   await view.type(view.field('target-image'), 'node:22-alpine')
   await view.typeThenClick(view.field('target-name'), '仅改了名称', view.button('新建目标'))
+  // 保存到真实存储再回读是异步的:等到保存回报落地再断言,不靠固定轮次
+  await view.waitFor(function firstSaveReported() { return returned.length === 1 })
   assert.deepEqual(returned, [id])
   assert.equal(selected()?.getAttribute('data-target-id'), id)
   assert.match(view.field('target-form-error').textContent, /已存在相同的目标.*开发环境/)
@@ -310,8 +322,7 @@ test('ACC-STORE-39 设置区按真实存储返回的 ID 高亮已有目标，名
   await view.click(view.field('target-tab-wsl'))
   assert.equal(view.field('target-distro').value, 'Ubuntu-24.04')
   await view.typeThenClick(view.field('target-name'), '开发环境', view.button('新建目标'))
-  await view.refresh()
-  await view.refresh()
+  await view.waitFor(function secondSaveReported() { return returned.length === 2 })
   assert.equal(returned.length, 2)
   assert.notEqual(returned[1], id)
   assert.equal(selected(), null)
