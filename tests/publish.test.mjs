@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 
 const npmStub = String.raw`
 import { appendFileSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -184,6 +185,28 @@ test('多包独立测试真实并发重叠，不再串行等待', t => {
   const earlierDone = Math.min(...marks.filter(e => e.cmd === 'done').map(e => e.at))
   assert.ok(laterStart !== undefined && earlierDone !== undefined && laterStart < earlierDone,
     `两包测试区间须重叠,实际事件序列: ${marks.map(e => `${e.cmd} ${e.name}@${e.at}`).join(' | ')}`)
+})
+
+test('并发包测试的 stdio 走 pipe 且输出按行带包名转发', t => {
+  // 契约:publish 与子包测试之间必须是 pipe,输出由 publish 加包名前缀转发。
+  // 背景:真终端下 inherit 会把 TTY 句柄传给并发的子包,经 stdio 协议通信的孙进程(esbuild 服务)
+  // 与父进程互相空等,整批发版挂起。夹具的 stdout 本身是 pipe,inherit 下去不会复现该死锁,
+  // 所以这里锁的是可观测契约而非死锁本身
+  const esbuildPath = createRequire(import.meta.url).resolve('esbuild')
+  const body = [
+    `import { createRequire } from 'node:module'`,
+    `const esbuild = createRequire(import.meta.url)(${JSON.stringify(esbuildPath)})`,
+    `await esbuild.build({ stdin: { contents: 'export const x = 1' }, write: false })`,
+    `console.log('esbuild-ok')`,
+    `process.stdout.write('no-newline-tail')`,
+  ].join('\n')
+  const f = fixture(t, { first: {}, second: {} }, body)
+  const r = f.run(['first', 'second'])
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.match(r.stdout + r.stderr, /first esbuild-ok/)
+  assert.match(r.stdout + r.stderr, /second esbuild-ok/)
+  // 残行在流结束时补发,不丢尾部输出
+  assert.match(r.stdout + r.stderr, /first no-newline-tail/)
 })
 
 test('任一包测试失败时等待其余在途测试完成后零上传并标明失败包', t => {

@@ -6,6 +6,7 @@
  */
 
 import {spawn, spawnSync} from 'node:child_process'
+import {StringDecoder} from 'node:string_decoder'
 import {createHash} from 'node:crypto'
 import {readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, mkdtempSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -90,7 +91,10 @@ function runNpm(args, cwd, opts = {}) {
 /**
  * 并行测试步骤的异步 npm。与 runNpm 共用 npmArgs 的 Windows .cmd + shell 引号规则,
  * 失败时打印带包名的明细但不中断等待:裁决统一由测试收集器完成。
- * stdout/stderr 直连当前终端,失败明细实时可见;超时终止进程并计为失败。
+ * 子进程 stdio 必须是 pipe 而不能 inherit:真终端下 inherit 会把 TTY 句柄传给并发的子包测试,
+ * 经 stdio 协议通信的孙进程(如 esbuild 服务进程)会与父进程互相空等(实测整批挂起,双方 CPU 为零);
+ * 输出按行加包名前缀转发到终端,并发交叠也能按包名辨认。
+ * 超时终止进程并计为失败。
  */
 function runNpmAsync(args, cwd, name) {
   const isWin = process.platform === 'win32'
@@ -119,10 +123,12 @@ function runNpmAsync(args, cwd, name) {
       cwd,
       env,
       shell: isWin,
-      stdio: ['ignore', 'inherit', 'inherit'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       // POSIX 下让子进程自成分组,树杀走负 pid
       ...(isWin ? {} : { detached: true }),
     })
+    pipeLines(child.stdout, (line) => process.stdout.write(`${name} ${line}\n`))
+    pipeLines(child.stderr, (line) => process.stderr.write(`${name} ${line}\n`))
     const timer = setTimeout(() => {
       console.error(`FAIL  ${name} 测试未通过(超时,终止进程树)`)
       killTree()
@@ -135,6 +141,25 @@ function runNpmAsync(args, cwd, name) {
       if (code !== 0 && code !== null) console.error(`FAIL  ${name} 测试未通过(exit ${code})`)
       finish(code === 0)
     })
+  })
+}
+
+/** 子进程输出按行转发:保留半行到下次 data,流结束时补发残行 */
+function pipeLines(stream, emit) {
+  const decoder = new StringDecoder()
+  let buffer = ''
+  stream.on('data', (chunk) => {
+    buffer += decoder.write(chunk)
+    let end = buffer.indexOf('\n')
+    while (end >= 0) {
+      emit(buffer.slice(0, end).replace(/\r$/, ''))
+      buffer = buffer.slice(end + 1)
+      end = buffer.indexOf('\n')
+    }
+  })
+  stream.on('end', () => {
+    buffer += decoder.end()
+    if (buffer) emit(buffer.replace(/\r$/, ''))
   })
 }
 
