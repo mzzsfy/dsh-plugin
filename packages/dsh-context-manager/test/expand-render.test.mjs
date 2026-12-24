@@ -223,7 +223,8 @@ test('扩写悬浮窗:加载中、不可用、当前会话模型、自定义覆�
 
   const sessionRef = { provider: 'deepseek', model: 'chat' }
   const current = render({ status: 'ready', session: sessionRef, effective: sessionRef, source: 'session' })
-  assert.ok(current.includes('deepseek / chat'))
+  assert.ok(current.includes('deepseek/chat'))
+  assert.ok(!current.includes('deepseek / chat'))
   assert.ok(!current.includes('暂不可用'))
 
   const override = render({
@@ -232,8 +233,9 @@ test('扩写悬浮窗:加载中、不可用、当前会话模型、自定义覆�
     effective: { provider: 'custom-provider', model: 'custom-model' },
     source: 'override',
   })
-  assert.ok(override.includes('deepseek / chat'))
-  assert.ok(override.includes('custom-provider / custom-model'))
+  assert.ok(override.includes('deepseek/chat'))
+  assert.ok(override.includes('custom-provider/custom-model'))
+  assert.ok(!override.includes('custom-provider / custom-model'))
   assert.ok(override.includes('自定义'))
 
   const history = render({
@@ -243,8 +245,36 @@ test('扩写悬浮窗:加载中、不可用、当前会话模型、自定义覆�
     source: 'history',
   })
   assert.ok(history.includes('暂不可用'))
-  assert.ok(history.includes('last-provider / last-model'))
+  assert.ok(history.includes('last-provider/last-model'))
   assert.ok(history.includes('最近请求'))
+})
+
+test('扩写悬浮窗:模型名含斜杠时完整展示且不按斜杠拆分', () => {
+  const { overlay } = loadExpandComponents()
+  const render = (model) => renderToStaticMarkup(React.createElement(overlay, {
+    controller: fakeController(snapshot({ model })),
+  }))
+  const nested = { provider: 'openrouter', model: 'openai/gpt-4o/2024-08-06' }
+  const html = render({ status: 'ready', session: nested, effective: nested, source: 'session' })
+  assert.ok(html.includes('openrouter/openai/gpt-4o/2024-08-06'))
+  assert.ok(!html.includes('openrouter / '), '提供方与模型名之间不得带空格')
+  assert.match(
+    html,
+    /class="cx-expand__model-value"[^>]*title="openrouter\/openai\/gpt-4o\/2024-08-06"/,
+    '模型值必须带完整标识的悬停说明',
+  )
+  assert.ok(html.includes('class="cx-expand__model"'))
+
+  const override = render({
+    status: 'ready',
+    session: nested,
+    effective: { provider: 'custom', model: 'org/custom-model' },
+    source: 'override',
+  })
+  assert.ok(override.includes('custom/org/custom-model'))
+  assert.ok(override.includes('扩写使用 custom/org/custom-model(自定义)'))
+  assert.ok(!override.includes('custom / '), '附加说明中的模型标识同样使用单斜杠')
+  assert.match(override, /class="cx-expand__model-detail"[^>]*title="扩写使用 custom\/org\/custom-model\(自定义\)"/)
 })
 
 test('扩写悬浮窗:提供停止生成、复制结果、风格选择与字数统计', () => {

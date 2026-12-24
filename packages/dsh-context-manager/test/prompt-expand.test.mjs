@@ -185,6 +185,25 @@ test('模型描述:当前会话模型与扩写实际模型分开,历史回退不
   }), { session: null, effective: null, source: 'none' })
 })
 
+test('模型标识:提供方/模型名以单个斜杠拼接,模型名内斜杠原样保留', () => {
+  assert.equal(formatModelRef({ provider: 'openai', model: 'gpt-4o' }), 'openai/gpt-4o')
+  assert.equal(formatModelRef({ provider: 'openrouter', model: 'openai/gpt-4o' }), 'openrouter/openai/gpt-4o')
+  assert.equal(formatModelRef({ provider: 'org', model: 'team/model/2024-08-06' }), 'org/team/model/2024-08-06')
+  assert.equal(formatModelRef({ provider: 'openai', model: 'gpt-4o/' }), 'openai/gpt-4o/')
+  assert.equal(formatModelRef({ provider: ' openai ', model: ' gpt-4o ' }), 'openai/gpt-4o')
+  assert.equal(formatModelRef({ provider: 'openai', model: 'gpt-4o' }).includes(' / '), false, '标识内不得插入空格分隔符')
+})
+
+test('模型标识:不按斜杠猜测拆分,缺失任一侧时不展示残缺标识', () => {
+  assert.equal(formatModelRef('openai/gpt-4o/2024-08-06'), '')
+  assert.equal(formatModelRef({ provider: 'openai' }), '')
+  assert.equal(formatModelRef({ model: 'openai/gpt-4o' }), '')
+  assert.equal(formatModelRef({ provider: 'openai', model: '' }), '')
+  assert.equal(formatModelRef({ provider: '', model: '' }), '')
+  assert.equal(formatModelRef(null), '')
+  assert.equal(formatModelRef(undefined), '')
+})
+
 test('扩写风格:标准保持原系统提示词,精简与详细追加各自约束,未知值回退标准', () => {
   assert.equal(normalizeExpandStyle('concise'), 'concise')
   assert.equal(normalizeExpandStyle('detailed'), 'detailed')
@@ -266,6 +285,10 @@ const SHORTCUT_START = CLIENT_SRC.indexOf('function isExpandShortcut(')
 const SHORTCUT_END = CLIENT_SRC.indexOf('\n}', SHORTCUT_START)
 assert.ok(SHORTCUT_START >= 0 && SHORTCUT_END > SHORTCUT_START, 'client.js 扩写快捷键切片定位失败')
 const isExpandShortcut = new Function(CLIENT_SRC.slice(SHORTCUT_START, SHORTCUT_END + 2) + '; return isExpandShortcut')()
+const MODEL_FORMAT_START = CLIENT_SRC.indexOf('function formatModelRef(')
+const MODEL_FORMAT_END = CLIENT_SRC.indexOf('\n}', MODEL_FORMAT_START)
+assert.ok(MODEL_FORMAT_START >= 0 && MODEL_FORMAT_END > MODEL_FORMAT_START, 'client.js 模型格式化函数切片定位失败')
+const formatModelRef = new Function(CLIENT_SRC.slice(MODEL_FORMAT_START, MODEL_FORMAT_END + 2) + '; return formatModelRef')()
 
 function errorResponse(message, status = 400) {
   return { ok: false, status, json: async () => ({ error: message }) }
@@ -835,6 +858,42 @@ test('控制器:模型信息读取失败时进入不可用占位,清除旧值', 
   }
 })
 
+test('控制器:含斜杠模型与模型刷新不改变倒计时、发送与焦点请求', async () => {
+  let current = { provider: 'openrouter', model: 'openai/gpt-4o/2024-08-06' }
+  const harness = makeControllerHarness({
+    apiImpl: async (url) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return { session: current, effective: current, source: 'session' }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+    autoSendDelayMs: 5000,
+    autoSendTickMs: 10,
+  })
+  const { controller, inputActions, actions, modelSelection } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    assert.deepEqual(controller.getSnapshot().model.session, current)
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    assert.ok(controller.getSnapshot().autoSendRemainingMs > 0)
+    const focusSeq = controller.getSnapshot().focusSeq
+    const remaining = controller.getSnapshot().autoSendRemainingMs
+    current = { provider: 'provider-b', model: 'model-b/preview' }
+    modelSelection.emit()
+    await waitFor(() => controller.getSnapshot().model.session?.provider === 'provider-b')
+    const snap = controller.getSnapshot()
+    assert.equal(snap.focusSeq, focusSeq, '模型刷新不得改变焦点请求')
+    assert.ok(snap.autoSendRemainingMs > 0 && snap.autoSendRemainingMs <= remaining, '模型刷新不得取消或重启倒计时')
+    assert.deepEqual(actions, [], '模型刷新不得触发发送')
+    assert.equal(snap.open, true)
+  } finally {
+    controller.dispose()
+  }
+})
+
 test('控制器:停止生成保留半截结果,修改原文不清空结果,编辑结果后才允许发送', async () => {
   const stream = controllableStream()
   const { controller, inputActions, writes, actions } = makeControllerHarness({
@@ -1300,4 +1359,28 @@ test('源码契约:扩写按钮为无边框纯图标按钮,悬浮与按下才显
 test('源码契约:扩写设置说明指向输入区右侧图标入口', () => {
   assert.ok(CLIENT_SRC.includes('输入区右侧动作排的扩写图标按钮'))
   assert.ok(!CLIENT_SRC.includes('工具栏「扩写」按钮'))
+})
+
+test('源码契约:模型行为单行省略且不挤压相邻布局', () => {
+  const start = CLIENT_SRC.indexOf("'.cx-expand__model {")
+  const end = CLIENT_SRC.indexOf("'.cx-expand__close {", start)
+  assert.ok(start >= 0 && end > start, 'client.js 模型行样式切片定位失败')
+  const css = CLIENT_SRC.slice(start, end)
+  assert.ok(css.includes('display:block'), '模型行必须使用块级单行省略容器')
+  assert.ok(css.includes('white-space:nowrap'), '模型行不得折行')
+  assert.ok(css.includes('overflow:hidden'), '超出模型行宽度的内容必须被截断')
+  assert.ok(css.includes('text-overflow:ellipsis'), '截断必须显示省略号')
+  assert.ok(css.includes('min-width:0'), '模型行必须能在头部弹性项内收缩')
+  assert.ok(css.includes('max-width:100%'), '模型行不得撑破容器')
+  assert.ok(css.includes('.cx-expand__model > span + span { margin-left:6px; }'), '模型标识与标签必须保留固定间距')
+  assert.ok(!css.includes('flex-wrap:wrap'), '模型行不得使用可折行布局')
+  assert.ok(!css.includes('overflow-wrap:anywhere'), '模型标识不得按字符断行')
+  assert.ok(
+    CLIENT_SRC.includes("'.cx-expand__heading { display:flex; flex-direction:column; gap:2px; min-width:0; }'"),
+    '头部弹性标题必须保留可收缩约束,模型行不得撑破头部',
+  )
+  assert.ok(
+    CLIENT_SRC.includes("'.cx-expand__close { appearance:none; flex:none;"),
+    '关闭按钮必须保持不参与压缩',
+  )
 })

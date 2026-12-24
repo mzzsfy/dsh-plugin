@@ -284,11 +284,10 @@ const CSS = [
   '.cx-expand__title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;',
   '  font-size:14px; font-weight:500; line-height:22px; }',
   '.cx-expand__subtitle { color:var(--cx-text-sub); font-size:12px; line-height:18px; }',
-  '.cx-expand__model { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 6px;',
-  '  color:var(--cx-text-sub); font-size:12px; line-height:18px; }',
-  '.cx-expand__model-label { flex:none; }',
-  '.cx-expand__model-value { min-width:0; color:var(--cx-text); font-weight:500; overflow-wrap:anywhere; }',
-  '.cx-expand__model-detail { min-width:0; overflow-wrap:anywhere; }',
+  '.cx-expand__model { display:block; min-width:0; max-width:100%; color:var(--cx-text-sub);',
+  '  font-size:12px; line-height:18px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
+  '.cx-expand__model > span + span { margin-left:6px; }',
+  '.cx-expand__model-value { color:var(--cx-text); font-weight:500; }',
   '.cx-expand__close { appearance:none; flex:none; border:0; border-radius:var(--cx-radius-sm); background:transparent;',
   '  cursor:pointer; padding:0 6px; min-height:24px; color:var(--cx-text-sub); font:inherit; font-size:12px; }',
   '.cx-expand__close:hover { background:var(--cx-hover); color:var(--cx-text); }',
@@ -3765,7 +3764,7 @@ function formatModelRef(value) {
   if (!value || typeof value.provider !== 'string' || typeof value.model !== 'string') return ''
   const provider = value.provider.trim()
   const model = value.model.trim()
-  return provider !== '' && model !== '' ? provider + ' / ' + model : ''
+  return provider !== '' && model !== '' ? provider + '/' + model : ''
 }
 
 function countExpandCharacters(value) {
@@ -4126,10 +4125,15 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
     ),
     h('span', { className: 'cx-expand__hint' }, '下次生成生效'),
   )
-  const modelRow = h('div', { className: 'cx-expand__model' },
+  const modelTitle = modelDetail === '' ? modelValue : modelValue + ' ' + modelDetail
+  const modelRow = h('div', { className: 'cx-expand__model', title: modelTitle },
     h('span', { className: 'cx-expand__model-label' }, '当前会话模型'),
-    h('span', { className: 'cx-expand__model-value', 'aria-live': 'polite' }, modelValue),
-    modelDetail !== '' ? h('span', { className: 'cx-expand__model-detail' }, modelDetail) : null,
+    h('span', {
+      className: 'cx-expand__model-value', title: modelValue, 'aria-live': 'polite',
+    }, modelValue),
+    modelDetail !== '' ? h('span', {
+      className: 'cx-expand__model-detail', title: modelDetail,
+    }, modelDetail) : null,
   )
   const placementStyle = placement === null
     ? { visibility: 'hidden' }

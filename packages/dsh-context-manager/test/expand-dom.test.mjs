@@ -731,22 +731,82 @@ test('扩写悬浮窗:模型刷新期间不保留旧值,切换后显示新模型
     await act(async () => {
       store.set({ model: { status: 'ready', session: first, effective: first, source: 'session' } })
     })
-    assert.ok(text().includes('provider-one / model-one'))
+    assert.ok(text().includes('provider-one/model-one'))
+    assert.ok(!text().includes('provider-one / model-one'))
 
     await act(async () => { store.set({ model: loading }) })
     assert.ok(text().includes('加载中…'))
-    assert.ok(!text().includes('provider-one / model-one'), '刷新期间不得保留旧模型')
+    assert.ok(!text().includes('provider-one/model-one'), '刷新期间不得保留旧模型')
 
     await act(async () => { store.set({ model: unavailable }) })
     assert.ok(text().includes('暂不可用'))
-    assert.ok(!text().includes('provider-one / model-one'))
+    assert.ok(!text().includes('provider-one/model-one'))
 
     const second = { provider: 'provider-two', model: 'model-two' }
     await act(async () => {
       store.set({ model: { status: 'ready', session: second, effective: second, source: 'session' } })
     })
-    assert.ok(text().includes('provider-two / model-two'))
-    assert.ok(!text().includes('provider-one / model-one'))
+    assert.ok(text().includes('provider-two/model-two'))
+    assert.ok(!text().includes('provider-one/model-one'))
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:长模型标识完整保留且不改变焦点、编辑区与发送控件', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const sessionModel = {
+    provider: 'provider-with-a-long-name',
+    model: 'namespace/team/very-long-model-name-preview-2024-08-06',
+  }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文草稿', result: '', showResult: false,
+    autoSendRemainingMs: 0, focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: {
+      status: 'ready',
+      session: sessionModel,
+      effective: { provider: 'custom-provider', model: 'org/custom-model' },
+      source: 'override',
+    },
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    const modelRow = panel.querySelector('.cx-expand__model')
+    const value = panel.querySelector('.cx-expand__model-value')
+    const detail = panel.querySelector('.cx-expand__model-detail')
+    const expectedModel = 'provider-with-a-long-name/namespace/team/very-long-model-name-preview-2024-08-06'
+    const expectedDetail = '扩写使用 custom-provider/org/custom-model(自定义)'
+    assert.ok(modelRow && value && detail, '模型标识与附加说明必须渲染')
+    assert.equal(value.textContent, expectedModel, '模型标识必须完整保留,不得丢失字符')
+    assert.equal(value.getAttribute('title'), expectedModel, '被省略时可悬停读取完整标识')
+    assert.equal(detail.textContent, expectedDetail)
+    assert.equal(detail.getAttribute('title'), expectedDetail)
+    assert.equal(modelRow.querySelectorAll('br').length, 0, '模型行不得使用换行元素')
+    assert.ok(modelRow.textContent.includes(expectedModel))
+    assert.ok(!modelRow.textContent.includes('\n'), '模型行文本不得包含换行')
+
+    assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original', '打开聚焦规则不得改变')
+    await act(async () => {
+      store.set({
+        phase: 'result', result: '完整结果', showResult: true,
+        autoSendRemainingMs: 10 * 1000, focusTarget: 'result', focusReason: 'result', focusSeq: 2,
+      })
+    })
+    assert.equal(panel.querySelectorAll('textarea').length, 2, '模型标识不得移除原文/结果编辑区')
+    assert.equal(panel.querySelector('#cx-expand-result').value, '完整结果')
+    assert.ok(Array.from(panel.querySelectorAll('button')).some((button) => button.textContent === '发送 (10s)'))
+    assert.ok(Array.from(panel.querySelectorAll('button')).some((button) => button.textContent === '修改'))
+    assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original', '完成聚焦不得打断原文编辑')
+    assert.equal(store.getCancelAutoSendCalls(), 0, '模型展示不得取消自动发送')
+    assert.equal(store.getSendCalls(), 0, '模型展示不得触发发送')
   } finally {
     await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
