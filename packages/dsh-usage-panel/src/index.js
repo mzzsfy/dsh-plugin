@@ -1032,6 +1032,9 @@ export function apply(ctx, configRef) {
           if (config === null) config = defaultConfig()
           accountsBroken = true
           if (missing) return config
+          // 旧实例不得再写数据目录(与 persistConfig 同一条):在途读盘可能与外部改写交错,
+          // 观测到的半截文件不等于损坏,已销毁实例无权据此备份/移走现行配置
+          if (disposed) return config
           return rename(DATA_FILE, DATA_FILE + BAK_SUFFIX).catch(() => {}).then(() => config)
         })
     }

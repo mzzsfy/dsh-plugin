@@ -2,7 +2,7 @@
 // + accounts 损坏守卫。数据目录经 env 注入临时路径,须在 import src/index.js 之前设置。
 // 通知接线路由测试在 notify.route.test.mjs(独立进程独立数据目录)。
 
-import { test } from 'node:test'
+import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
@@ -20,9 +20,18 @@ test.after(async () => {
   await rm(tempDir, { recursive: true, force: true })
 })
 
+// 宿主卸载即释放实例:effect 登记的 disposer 在用例结束时统一执行。否则旧实例的
+// 在途读盘会跨到下个用例,撞上刚被 writeFile 截断的同名 accounts.json,读到空串按
+// 损坏把文件备份移走,下一个用例的实例只拿到 ENOENT 的空配置
+const created = []
+afterEach(() => {
+  for (const dispose of created.splice(0).reverse()) dispose()
+})
+
 function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined } = {}) {
   let value = settingsValue
   const routes = new Map()
+  const disposers = []
   // 真实 tick 驱动:timer 桩捕获 interval 回调与周期,供用例手动触发;
   // 旧桩只 void 回调,导致 tick 零覆盖(A1 假绿)
   const intervals = []
@@ -34,13 +43,16 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
     },
   }
   const ctx = {
+    // common-tools 安装读 fiber.entry.options.name;夹具显式带包名,不经预载桩也能跑
+    fiber: { entry: { id: 'usage-panel', options: { name: '@mzzsfy/dsh-usage-panel' } } },
     get(name) {
       if (name === 'settings') return settingsService
       if (name === 'dshIm') return dshIm
       return undefined
     },
     effect(fn) {
-      fn()
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
     },
     inject(deps, fn) {
       // timer 服务桩:模拟宿主 timer 激活后的 interval(返回 disposer 同官方契约)
@@ -57,10 +69,15 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
     webServer: {
       register(route) {
         routes.set(route.path, route.handler)
+        return () => routes.delete(route.path)
       },
     },
   }
-  return { ctx, routes, intervals }
+  const dispose = () => {
+    for (const fn of disposers.splice(0).reverse()) fn()
+  }
+  created.push(dispose)
+  return { ctx, routes, intervals, dispose }
 }
 
 async function waitFor(check, timeoutMs = 3000) {
@@ -111,13 +128,15 @@ function makeReq(method, { origin, contentType, body, host } = {}) {
   return req
 }
 
-async function call(routes, path, req) {
+async function callHandler(handler, req) {
   const res = { status: null, payload: null }
   res.writeHead = (status) => { res.status = status }
   res.end = (text) => { res.payload = JSON.parse(text) }
-  await routes.get(path)(req, res)
+  await handler(req, res)
   return res
 }
+
+const call = (routes, path, req) => callHandler(routes.get(path), req)
 
 test('settings:timer 服务激活时 pollArmed 为 true', async () => {
   const { ctx, routes } = makeCtx({ timerAvailable: true })
@@ -271,6 +290,20 @@ test('accounts:损坏配置文件拒绝一切写入,放回合法文件后才恢�
     body: '{"accounts":[{"id":"acct-r","type":"custom"}]}',
   }))
   assert.equal(save.status, 200, '合法文件恢复后写入恢复')
+})
+
+test('已卸载实例的在途读盘不得备份移走现行配置', async () => {
+  await writeFile(join(tempDir, 'accounts.json'), '{broken', 'utf8')
+  const { ctx, routes, dispose } = makeCtx()
+  apply(ctx)
+  const accountsGet = routes.get('/api/usage-panel/accounts')
+  // 实例刚装上就卸载(宿主热重载/下一个用例),预载读盘仍在途
+  dispose()
+  // 同一次读盘经路由 await 落地,不用等时间:GET 的 ensureConfig 共享同一在途 load
+  const res = await callHandler(accountsGet, makeReq('GET'))
+  assert.equal(res.status, 200)
+  assert.equal(await readFile(join(tempDir, 'accounts.json'), 'utf8'), '{broken', '已卸载实例无权把现行配置当损坏备份移走')
+  await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({ version: 1, accounts: [] }), 'utf8')
 })
 
 test('守卫:content-type 精确匹配,JSON.parse 错误回固定中文', async () => {
@@ -445,7 +478,7 @@ test('套餐提供商:OpenCode Go/ZenMux/Ollama/MiMo/OpenKodo 按默认端点查
         contentType: 'application/json',
         body: JSON.stringify({ id: item.id }),
       }))
-      assert.equal(res.status, 200, item.type + ' 查询请求失败')
+      assert.equal(res.status, 200, item.type + ' 查询请求失败: ' + JSON.stringify(res.payload))
       assert.equal(res.payload.ok, true, item.type + ' 查询应成功')
       assert.equal(calls.length, 1, item.type + ' 应请求一次')
       assert.equal(calls[0].url, item.url, item.type + ' 默认端点不符')
