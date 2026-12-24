@@ -7,6 +7,7 @@ import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
 
 const CLIENT_SRC = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
+const EXPAND_STYLE_STORAGE_KEY = 'cxExpandStyle'
 const CONTROLLER_START = CLIENT_SRC.indexOf('const EXPAND_REQUEST_TIMEOUT_MS = ')
 const CONTROLLER_END = CLIENT_SRC.indexOf('function useExpandSnapshot(')
 assert.ok(CONTROLLER_START >= 0 && CONTROLLER_END > CONTROLLER_START, 'client.js 扩写控制器切片定位失败')
@@ -16,13 +17,23 @@ const createMirrorController = new Function(
 )
 
 // 保留真实 DOM 供 React 客户端渲染;客户端模块在导入时判定 canUseDOM
-function loadOverlayWithDom({ toast, resizeObserver, reactModule = React } = {}) {
+function loadOverlayWithDom({
+  toast, resizeObserver, reactModule = React, initialStorage, blockStorage = false,
+} = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><body><button id="host-btn">宿主按钮</button>'
       + '<textarea data-composer-input></textarea><div id="root"></div></body></html>',
     { url: 'http://localhost' },
   )
   const win = dom.window
+  if (blockStorage) {
+    Object.defineProperty(win, 'localStorage', {
+      configurable: true,
+      get() { throw new Error('存储不可用') },
+    })
+  } else if (initialStorage) {
+    for (const [key, value] of Object.entries(initialStorage)) win.localStorage.setItem(key, value)
+  }
   const keys = [
     'window', 'document', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame',
     'HTMLElement', 'Node', 'Event', 'KeyboardEvent', 'getComputedStyle', 'ResizeObserver',
@@ -71,6 +82,7 @@ function loadOverlayWithDom({ toast, resizeObserver, reactModule = React } = {})
     && definition.id === 'context-manager-expand')
   assert.equal(overlays.length, 1, '扩写悬浮窗只允许注册一个入口')
   assert.equal(buttons.length, 1, '扩写工具栏按钮只允许注册一个入口')
+  const controller = overlays[0].definition.inject().controller
   const restore = () => {
     dom.window.close()
     for (const key of keys) {
@@ -84,6 +96,7 @@ function loadOverlayWithDom({ toast, resizeObserver, reactModule = React } = {})
     button: buttons[0].component,
     buttonSlot: buttons[0].definition.name,
     buttonOrder: buttons[0].definition.order,
+    controller,
     dom,
     restore,
   }
@@ -132,6 +145,7 @@ function expandSnapshot(overrides = {}) {
   return {
     enabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
     original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
+    style: 'simple',
     autoSendRemainingMs: 0,
     composerChanged: false, composerPhase: 'plain',
     focusTarget: 'result', focusSeq: 1, focusReason: 'start',
@@ -352,7 +366,7 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     const original = document.getElementById('cx-expand-original')
     assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original')
     assert.deepEqual(focusables(), [
-      '关闭', '标准', '精简', '详细', 'cx-expand-original', '生成',
+      '关闭', '简单', '详细', 'cx-expand-original', '生成',
     ])
     await act(async () => {
       store.set({
@@ -362,7 +376,7 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     })
     assert.equal(document.activeElement === original, true, '完成聚焦不得打断正在编辑的原文区')
     assert.deepEqual(focusables(), [
-      '关闭', '标准', '精简', '详细', 'cx-expand-original', 'cx-expand-result',
+      '关闭', '简单', '详细', 'cx-expand-original', 'cx-expand-result',
       '重新生成', '复制结果', '修改', '发送 (10s)',
     ])
   } finally {
@@ -507,7 +521,7 @@ test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦�
   const document = dom.window.document
   const store = makeStore(expandSnapshot({
     phase: 'result', result: '完整结果', showResult: true,
-    style: 'standard', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    style: 'simple', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
   }))
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.getElementById('root'))
@@ -529,8 +543,8 @@ test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦�
     assert.deepEqual(writes, ['完整结果'])
     assert.equal(store.getSendCalls(), 0, '复制结果不得发送')
 
-    await act(async () => { byText('精简').click() })
-    assert.deepEqual(store.getStyleCalls(), ['concise'])
+    await act(async () => { byText('详细').click() })
+    assert.deepEqual(store.getStyleCalls(), ['detailed'])
 
     await act(async () => {
       store.set({ phase: 'expanding', result: '半截', showResult: true })
@@ -666,7 +680,7 @@ test('扩写悬浮窗:剪贴板不可用时回退 execCommand,失败只提示不
   const document = dom.window.document
   const store = makeStore(expandSnapshot({
     phase: 'result', result: '完整结果', showResult: true,
-    style: 'standard', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    style: 'simple', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
   }))
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.getElementById('root'))
@@ -722,7 +736,7 @@ test('扩写悬浮窗:模型刷新期间不保留旧值,切换后显示新模型
   const unavailable = { status: 'unavailable', session: null, effective: null, source: 'none' }
   const store = makeStore(expandSnapshot({
     phase: 'draft', result: '', showResult: false,
-    style: 'standard', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    style: 'simple', focusTarget: 'original', focusReason: 'open', focusSeq: 1,
     model: loading,
   }))
   const { createRoot } = await import('react-dom/client')
@@ -1151,5 +1165,93 @@ test('扩写悬浮窗:宿主忽略写稿且提交失败多次后,发送按钮每
     controller.dispose()
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
+  }
+})
+
+test('扩写悬浮窗:旧档位回退后仅两档可选,选择持久化且重新加载恢复', async () => {
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  let first = null
+  let second = null
+  try {
+    first = loadOverlayWithDom({
+      initialStorage: { [EXPAND_STYLE_STORAGE_KEY]: 'concise' },
+    })
+    const { overlay, dom, controller } = first
+    assert.equal(controller.getSnapshot().style, 'simple', '旧第三档必须回退默认')
+    assert.equal(dom.window.localStorage.getItem(EXPAND_STYLE_STORAGE_KEY), 'simple', '旧值必须写回默认')
+    controller.setConfig({ enabled: true })
+    const inputActions = { setDraft() {}, submit() {} }
+    assert.equal(controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions,
+    }), true)
+    const { createRoot } = await import('react-dom/client')
+    const root = createRoot(dom.window.document.getElementById('root'))
+    try {
+      await act(async () => { root.render(React.createElement(overlay, { controller })) })
+      const buttons = () => Array.from(dom.window.document.querySelectorAll('.cx-expand button'))
+      const byText = (text) => buttons().find((button) => button.textContent === text)
+      assert.ok(byText('简单'), '简单档入口存在')
+      assert.ok(byText('详细'), '详细档入口存在')
+      assert.equal(byText('标准'), undefined, '旧标准档入口已移除')
+      assert.equal(byText('精简'), undefined, '旧精简档入口已移除')
+      assert.equal(byText('简单').getAttribute('aria-pressed'), 'true')
+      assert.equal(byText('详细').getAttribute('aria-pressed'), 'false')
+      await act(async () => { byText('详细').click() })
+      assert.equal(controller.getSnapshot().style, 'detailed')
+      assert.equal(byText('详细').getAttribute('aria-pressed'), 'true')
+      assert.equal(byText('简单').getAttribute('aria-pressed'), 'false')
+      assert.equal(dom.window.localStorage.getItem(EXPAND_STYLE_STORAGE_KEY), 'detailed')
+    } finally {
+      await act(async () => { root.unmount() })
+    }
+    const stored = dom.window.localStorage.getItem(EXPAND_STYLE_STORAGE_KEY)
+    first.restore()
+    first = null
+    second = loadOverlayWithDom({
+      initialStorage: { [EXPAND_STYLE_STORAGE_KEY]: stored },
+    })
+    assert.equal(second.controller.getSnapshot().style, 'detailed', '重新加载页面后恢复上次档位')
+    second.controller.setConfig({ enabled: true })
+    assert.equal(second.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions,
+    }), true)
+    const root2 = createRoot(second.dom.window.document.getElementById('root'))
+    try {
+      await act(async () => {
+        root2.render(React.createElement(second.overlay, { controller: second.controller }))
+      })
+      const buttons = () => Array.from(second.dom.window.document.querySelectorAll('.cx-expand button'))
+      const detailed = buttons().find((button) => button.textContent === '详细')
+      assert.equal(detailed.getAttribute('aria-pressed'), 'true')
+      const simple = buttons().find((button) => button.textContent === '简单')
+      assert.equal(simple.getAttribute('aria-pressed'), 'false')
+    } finally {
+      await act(async () => { root2.unmount() })
+    }
+  } finally {
+    if (first) first.restore()
+    if (second) second.restore()
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+  }
+})
+
+test('扩写悬浮窗:本地存储不可用时仍注册入口并可在本次会话切换风格', () => {
+  const loaded = loadOverlayWithDom({ blockStorage: true })
+  try {
+    assert.ok(loaded.button, '扩写入口必须注册')
+    assert.ok(loaded.overlay, '扩写悬浮窗必须注册')
+    const { controller } = loaded
+    assert.equal(controller.getSnapshot().style, 'simple')
+    controller.setConfig({ enabled: true })
+    assert.equal(controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: { setDraft() {}, submit() {} },
+    }), true)
+    controller.setStyle('detailed')
+    assert.equal(controller.getSnapshot().style, 'detailed')
+    controller.setStyle('simple')
+    assert.equal(controller.getSnapshot().style, 'simple')
+  } finally {
+    loaded.restore()
   }
 })

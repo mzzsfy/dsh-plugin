@@ -2859,11 +2859,51 @@ const EXPAND_AUTO_SEND_SECONDS = EXPAND_AUTO_SEND_DELAY_MS / 1000
 const EXPAND_SHORTCUT_TITLE = '提示词扩写(Alt+:)'
 const EXPAND_ORIGINAL_ID = 'cx-expand-original'
 const EXPAND_RESULT_ID = 'cx-expand-result'
+const EXPAND_STYLE_SIMPLE = 'simple'
+const EXPAND_STYLE_DETAILED = 'detailed'
 const EXPAND_STYLE_OPTIONS = [
-  { id: 'standard', label: '标准' },
-  { id: 'concise', label: '精简' },
-  { id: 'detailed', label: '详细' },
+  { id: EXPAND_STYLE_SIMPLE, label: '简单' },
+  { id: EXPAND_STYLE_DETAILED, label: '详细' },
 ]
+const EXPAND_DEFAULT_STYLE = EXPAND_STYLE_SIMPLE
+const EXPAND_STYLE_STORAGE_KEY = 'cxExpandStyle'
+
+function normalizeExpandStyleOption(value) {
+  return EXPAND_STYLE_OPTIONS.some((option) => option.id === value)
+    ? value
+    : EXPAND_DEFAULT_STYLE
+}
+
+function resolveExpandStyleStore() {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage
+  } catch {
+    return null
+  }
+}
+
+function writeStoredExpandStyle(store, style) {
+  if (!store || typeof store.setItem !== 'function') return
+  try {
+    store.setItem(EXPAND_STYLE_STORAGE_KEY, style)
+  } catch {
+    // 存储不可用不影响扩写
+  }
+}
+
+function readStoredExpandStyle(store) {
+  if (!store || typeof store.getItem !== 'function') return EXPAND_DEFAULT_STYLE
+  let raw
+  try {
+    raw = store.getItem(EXPAND_STYLE_STORAGE_KEY)
+  } catch {
+    return EXPAND_DEFAULT_STYLE
+  }
+  if (raw === null || raw === undefined) return EXPAND_DEFAULT_STYLE
+  const style = normalizeExpandStyleOption(raw)
+  if (style !== raw) writeStoredExpandStyle(store, style)
+  return style
+}
 
 // Alt 加 :; 物理键:不区分 Shift,也不依赖输入法吐出的标点字符
 function isExpandShortcut(event) {
@@ -2976,6 +3016,7 @@ function createExpandController({
   modelUrl,
   autoSendDelayMs = EXPAND_AUTO_SEND_DELAY_MS,
   autoSendTickMs = EXPAND_AUTO_SEND_TICK_MS,
+  styleStore = resolveExpandStyleStore(),
 }) {
   const autoSendDelay = Number.isFinite(autoSendDelayMs) && autoSendDelayMs > 0
     ? autoSendDelayMs
@@ -2989,7 +3030,7 @@ function createExpandController({
     open: false, sessionId: '', title: '', phase: 'idle',
     original: '', result: '', error: '',
     showResult: false, resultStale: false,
-    stopped: false, style: 'standard',
+    stopped: false, style: readStoredExpandStyle(styleStore),
     model: { status: 'unavailable', session: null, effective: null, source: 'none' },
     composerChanged: false, composerPhase: 'plain',
     autoSendRemainingMs: 0,
@@ -3214,7 +3255,7 @@ function createExpandController({
       open: true, sessionId, title, phase: 'draft',
       original: originalAtOpen, result: '', error: '',
       showResult: false, resultStale: false,
-      stopped: false, style: 'standard',
+      stopped: false,
       model: { status: 'loading', session: null, effective: null, source: 'none' },
       composerChanged: false, composerPhase,
       autoSendRemainingMs: 0,
@@ -3262,7 +3303,7 @@ function createExpandController({
       open: false, sessionId: '', title: '', phase: 'idle',
       original: '', result: '', error: '',
       showResult: false, resultStale: false,
-      stopped: false, style: 'standard',
+      stopped: false,
       model: unavailableModelInfo(),
       composerChanged: false, composerPhase: 'plain',
       autoSendRemainingMs: 0,
@@ -3310,9 +3351,10 @@ function createExpandController({
 
   function setStyle(value) {
     if (!state.open || state.phase === 'expanding') return
-    const style = typeof value === 'string' && value !== '' ? value : 'standard'
+    const style = normalizeExpandStyleOption(value)
     if (style === state.style) return
     patch({ style })
+    writeStoredExpandStyle(styleStore, style)
   }
 
   function expand() {
@@ -3340,7 +3382,7 @@ function createExpandController({
       abort.abort()
     }, requestTimeoutMs)
     const body = { sessionId: state.sessionId, original }
-    if (state.style !== 'standard') body.style = state.style
+    if (state.style !== EXPAND_DEFAULT_STYLE) body.style = state.style
     postExpandStream(EXPAND_URL, body, abort.signal, (delta) => {
       if (seq !== requestSeq || !state.open || state.phase !== 'expanding') return
       partial += delta
@@ -4004,7 +4046,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
 
   if (!snap.open) return null
   const composerReady = snap.composerPhase === 'plain'
-  const style = snap.style === 'concise' || snap.style === 'detailed' ? snap.style : 'standard'
+  const style = normalizeExpandStyleOption(snap.style)
   const modelInfo = snap.model && typeof snap.model === 'object' ? snap.model : { status: 'unavailable' }
   const modelSession = formatModelRef(modelInfo.session)
   const modelEffective = formatModelRef(modelInfo.effective)

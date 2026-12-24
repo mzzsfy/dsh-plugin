@@ -9,16 +9,16 @@ export const DEFAULT_EXPAND_PROMPT = [
   '只输出扩写后的提示词正文,不要解释,不要加代码围栏,不要称呼用户。',
 ].join('\n')
 
+const EXPAND_DEFAULT_STYLE = 'simple'
 const EXPAND_STYLE_DIRECTIVES = {
-  standard: '',
-  concise: '在保留原文目标、约束、禁止事项和关键事实的前提下,减少重复与次要修饰,让提示词更精炼但可直接执行。',
+  [EXPAND_DEFAULT_STYLE]: '',
   detailed: '在保留原文目标、约束、禁止事项和关键事实的前提下,补充必要的背景、步骤、边界与验收标准,让提示词更完整、可直接执行;不得编造原文没有的事实或数据。',
 }
 
 export function normalizeExpandStyle(style) {
   return typeof style === 'string' && Object.prototype.hasOwnProperty.call(EXPAND_STYLE_DIRECTIVES, style)
     ? style
-    : 'standard'
+    : EXPAND_DEFAULT_STYLE
 }
 
 export function buildExpandSystemPrompt(basePrompt, style) {

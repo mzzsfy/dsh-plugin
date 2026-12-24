@@ -290,7 +290,7 @@ test('扩写路由:模型流失败时以错误事件结束,不再发 done', asyn
   }
 })
 
-test('扩写路由:风格选择追加到系统提示词,标准风格保持原提示词', async () => {
+test('扩写路由:详细风格追加约束,简单与已移除风格保持原提示词', async () => {
   const calls = []
   const harness = makeCtx({
     llm: successLlm(calls),
@@ -298,15 +298,19 @@ test('扩写路由:风格选择追加到系统提示词,标准风格保持原提
   })
   try {
     const handler = harness.routes.get('/api/context/expand')
-    const concise = makeResponse()
-    await handler(makeRequest('POST', { sessionId: 's1', original: '原文', style: 'concise' }), concise)
-    assert.equal(concise.status, 200)
+    const detailed = makeResponse()
+    await handler(makeRequest('POST', { sessionId: 's1', original: '原文', style: 'detailed' }), detailed)
+    assert.equal(detailed.status, 200)
     assert.ok(calls[1].system.startsWith('系统提示词\n\n'))
-    assert.ok(calls[1].system.includes('减少重复'))
+    assert.ok(calls[1].system.includes('补充必要的背景'))
 
-    const standard = makeResponse()
-    await handler(makeRequest('POST', { sessionId: 's1', original: '原文', style: 'standard' }), standard)
+    const simple = makeResponse()
+    await handler(makeRequest('POST', { sessionId: 's1', original: '原文', style: 'simple' }), simple)
     assert.equal(calls[3].system, '系统提示词')
+
+    const legacy = makeResponse()
+    await handler(makeRequest('POST', { sessionId: 's1', original: '原文', style: 'concise' }), legacy)
+    assert.equal(calls[5].system, '系统提示词')
   } finally {
     harness.dispose()
   }

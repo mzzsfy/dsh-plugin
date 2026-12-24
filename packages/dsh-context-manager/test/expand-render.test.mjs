@@ -283,13 +283,15 @@ test('扩写悬浮窗:提供停止生成、复制结果、风格选择与字数�
     controller: fakeController(snapshot(overrides)),
   }))
   const resultHtml = render({
-    phase: 'result', result: '扩写结果', showResult: true, style: 'standard',
+    phase: 'result', result: '扩写结果', showResult: true, style: 'simple',
   })
   assert.ok(resultHtml.includes('扩写风格'))
-  assert.ok(resultHtml.includes('标准'))
-  assert.ok(resultHtml.includes('精简'))
+  assert.ok(resultHtml.includes('简单'))
   assert.ok(resultHtml.includes('详细'))
-  assert.ok(resultHtml.includes('aria-pressed="true"'))
+  assert.equal(/<button[^>]*>标准<\/button>/.test(resultHtml), false)
+  assert.equal(/<button[^>]*>精简<\/button>/.test(resultHtml), false)
+  const simpleTag = resultHtml.match(/<button[^>]*>简单<\/button>/)?.[0] || ''
+  assert.ok(simpleTag.includes('aria-pressed="true"'))
   assert.ok(resultHtml.includes('复制结果'))
   assert.ok(resultHtml.includes('5 字符'))
   assert.ok(resultHtml.includes('4 字符'))
@@ -302,8 +304,8 @@ test('扩写悬浮窗:提供停止生成、复制结果、风格选择与字数�
   assert.ok(expandingHtml.includes('正在扩写…'))
   const copyTag = expandingHtml.match(/<button[^>]*>复制结果<\/button>/)?.[0] || ''
   assert.ok(copyTag.includes('disabled=""'), '生成中禁止复制半截结果')
-  const standardTag = expandingHtml.match(/<button[^>]*>标准<\/button>/)?.[0] || ''
-  assert.ok(standardTag.includes('disabled=""'), '生成中禁止切换风格')
+  const simpleTagWhileExpanding = expandingHtml.match(/<button[^>]*>简单<\/button>/)?.[0] || ''
+  assert.ok(simpleTagWhileExpanding.includes('disabled=""'), '生成中禁止切换风格')
 
   const stoppedHtml = render({
     phase: 'failed', stopped: true, result: '半截', showResult: true, error: '',

@@ -204,17 +204,17 @@ test('模型标识:不按斜杠猜测拆分,缺失任一侧时不展示残缺标
   assert.equal(formatModelRef(undefined), '')
 })
 
-test('扩写风格:标准保持原系统提示词,精简与详细追加各自约束,未知值回退标准', () => {
-  assert.equal(normalizeExpandStyle('concise'), 'concise')
+test('扩写风格:简单保持原系统提示词,详细追加约束,旧档位与未知值回退简单', () => {
+  assert.equal(normalizeExpandStyle('simple'), 'simple')
   assert.equal(normalizeExpandStyle('detailed'), 'detailed')
-  assert.equal(normalizeExpandStyle('unknown'), 'standard')
-  assert.equal(normalizeExpandStyle(undefined), 'standard')
-  assert.equal(buildExpandSystemPrompt('基础提示词', 'standard'), '基础提示词')
+  assert.equal(normalizeExpandStyle('concise'), 'simple')
+  assert.equal(normalizeExpandStyle('standard'), 'simple')
+  assert.equal(normalizeExpandStyle('unknown'), 'simple')
+  assert.equal(normalizeExpandStyle(undefined), 'simple')
+  assert.equal(buildExpandSystemPrompt('基础提示词', 'simple'), '基础提示词')
   assert.equal(buildExpandSystemPrompt('基础提示词', 'unknown'), '基础提示词')
-  const concise = buildExpandSystemPrompt('基础提示词', 'concise')
-  assert.ok(concise.startsWith('基础提示词\n\n'))
-  assert.ok(concise.includes('减少重复'))
   const detailed = buildExpandSystemPrompt('基础提示词', 'detailed')
+  assert.ok(detailed.startsWith('基础提示词\n\n'))
   assert.ok(detailed.includes('补充必要的背景'))
   assert.ok(detailed.includes('不得编造'))
 })
@@ -322,8 +322,18 @@ function makeModelFace() {
   }
 }
 
+const EXPAND_STYLE_STORAGE_KEY = 'cxExpandStyle'
+
+function makeStyleStore(initial = {}) {
+  const values = new Map(Object.entries(initial))
+  return {
+    getItem(key) { return values.has(key) ? values.get(key) : null },
+    setItem(key, value) { values.set(key, String(value)) },
+  }
+}
+
 function makeControllerHarness({
-  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs,
+  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore,
 } = {}) {
   const calls = []
   const writes = []
@@ -376,6 +386,7 @@ function makeControllerHarness({
     modelUrl: '/api/context/expand-model',
     ...(autoSendDelayMs === undefined ? {} : { autoSendDelayMs }),
     ...(autoSendTickMs === undefined ? {} : { autoSendTickMs }),
+    ...(styleStore === undefined ? {} : { styleStore }),
   })
   return {
     controller, inputActions, writes, actions, calls, sessions: defaultSessions, modelSelection,
@@ -971,7 +982,7 @@ test('控制器:停止且尚无结果时修改原文回到草稿', async () => {
   }
 })
 
-test('控制器:生成风格随请求发送,标准不改变既有请求体,生成中忽略切换', async () => {
+test('控制器:生成风格随请求发送,简单不改变既有请求体,生成中忽略切换', async () => {
   const stream = controllableStream()
   const bodies = []
   const { controller, inputActions } = makeControllerHarness({
@@ -983,14 +994,14 @@ test('控制器:生成风格随请求发送,标准不改变既有请求体,生�
   try {
     controller.setConfig({ enabled: true })
     controller.open('s1', { original: '原文', phase: 'plain', inputActions })
-    assert.equal(controller.getSnapshot().style, 'standard')
-    controller.setStyle('concise')
-    assert.equal(controller.getSnapshot().style, 'concise')
+    assert.equal(controller.getSnapshot().style, 'simple')
+    controller.setStyle('detailed')
+    assert.equal(controller.getSnapshot().style, 'detailed')
     controller.expand()
     await waitFor(() => bodies.length === 1)
-    assert.equal(bodies[0].style, 'concise')
-    controller.setStyle('detailed')
-    assert.equal(controller.getSnapshot().style, 'concise', '生成中不得改变在途请求风格')
+    assert.equal(bodies[0].style, 'detailed')
+    controller.setStyle('simple')
+    assert.equal(controller.getSnapshot().style, 'detailed', '生成中不得改变在途请求风格')
     controller.close()
 
     const second = controllableStream()
@@ -1008,7 +1019,7 @@ test('控制器:生成风格随请求发送,标准不改变既有请求体,生�
       })
       secondHarness.controller.expand()
       await waitFor(() => secondBodies.length === 1)
-      assert.equal(secondBodies[0].style, undefined, '标准风格保持旧请求体')
+      assert.equal(secondBodies[0].style, undefined, '简单风格保持旧请求体')
     } finally {
       secondHarness.controller.dispose()
       try { second.close() } catch { /* 已关闭 */ }
@@ -1016,6 +1027,142 @@ test('控制器:生成风格随请求发送,标准不改变既有请求体,生�
   } finally {
     controller.dispose()
     try { stream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:扩写风格写入本地存储,关闭重开及重建后恢复,详细随请求发送', async () => {
+  const store = makeStyleStore()
+  const stream = controllableStream()
+  const bodies = []
+  const harness = makeControllerHarness({
+    styleStore: store,
+    fetchImpl: async (url, options) => {
+      bodies.push(JSON.parse(options.body))
+      return stream.response
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    assert.equal(harness.controller.getSnapshot().style, 'simple')
+    harness.controller.setStyle('detailed')
+    assert.equal(harness.controller.getSnapshot().style, 'detailed')
+    assert.equal(store.getItem(EXPAND_STYLE_STORAGE_KEY), 'detailed')
+    harness.controller.close()
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    assert.equal(harness.controller.getSnapshot().style, 'detailed', '关闭重开后保留上次选择')
+    harness.controller.expand()
+    await waitFor(() => bodies.length === 1)
+    assert.equal(bodies[0].style, 'detailed', '恢复的详细档随生成请求发送')
+  } finally {
+    harness.controller.dispose()
+    try { stream.close() } catch { /* 已关闭 */ }
+  }
+
+  const secondStream = controllableStream()
+  const secondBodies = []
+  const secondHarness = makeControllerHarness({
+    styleStore: store,
+    fetchImpl: async (url, options) => {
+      secondBodies.push(JSON.parse(options.body))
+      return secondStream.response
+    },
+  })
+  try {
+    assert.equal(secondHarness.controller.getSnapshot().style, 'detailed', '重建控制器后恢复上次选择')
+    secondHarness.controller.setConfig({ enabled: true })
+    secondHarness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: secondHarness.inputActions,
+    })
+    secondHarness.controller.setStyle('simple')
+    assert.equal(secondHarness.controller.getSnapshot().style, 'simple')
+    assert.equal(store.getItem(EXPAND_STYLE_STORAGE_KEY), 'simple')
+    secondHarness.controller.expand()
+    await waitFor(() => secondBodies.length === 1)
+    assert.equal(secondBodies[0].style, undefined, '简单档沿用默认请求体')
+  } finally {
+    secondHarness.controller.dispose()
+    try { secondStream.close() } catch { /* 已关闭 */ }
+  }
+})
+
+test('控制器:旧档位与无效存储值自动回退简单并写回,已移除档位不能写入', async () => {
+  for (const legacy of ['concise', 'standard', 'unknown', '']) {
+    const store = makeStyleStore({ [EXPAND_STYLE_STORAGE_KEY]: legacy })
+    const harness = makeControllerHarness({ styleStore: store })
+    try {
+      assert.equal(harness.controller.getSnapshot().style, 'simple', `旧值 ${legacy} 必须回退默认`)
+      assert.equal(store.getItem(EXPAND_STYLE_STORAGE_KEY), 'simple', `旧值 ${legacy} 必须写回默认`)
+    } finally {
+      harness.controller.dispose()
+    }
+  }
+
+  const detailedStore = makeStyleStore({ [EXPAND_STYLE_STORAGE_KEY]: 'detailed' })
+  const detailedHarness = makeControllerHarness({ styleStore: detailedStore })
+  try {
+    assert.equal(detailedHarness.controller.getSnapshot().style, 'detailed')
+    assert.equal(detailedStore.getItem(EXPAND_STYLE_STORAGE_KEY), 'detailed')
+    detailedHarness.controller.setConfig({ enabled: true })
+    detailedHarness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: detailedHarness.inputActions,
+    })
+    detailedHarness.controller.setStyle('concise')
+    assert.equal(detailedHarness.controller.getSnapshot().style, 'simple')
+    assert.equal(detailedStore.getItem(EXPAND_STYLE_STORAGE_KEY), 'simple')
+  } finally {
+    detailedHarness.controller.dispose()
+  }
+})
+
+test('控制器:风格存储读写异常不阻断打开、切换与扩写', async () => {
+  const writeAttempts = []
+  const store = {
+    getItem() { return 'concise' },
+    setItem(key, value) {
+      writeAttempts.push([key, value])
+      throw new Error('存储空间不可用')
+    },
+  }
+  const harness = makeControllerHarness({ styleStore: store })
+  try {
+    assert.equal(harness.controller.getSnapshot().style, 'simple')
+    assert.deepEqual(writeAttempts, [[EXPAND_STYLE_STORAGE_KEY, 'simple']], '旧值回写失败不得抛出')
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.setStyle('detailed')
+    assert.equal(harness.controller.getSnapshot().style, 'detailed')
+    harness.controller.setStyle('simple')
+    assert.equal(harness.controller.getSnapshot().style, 'simple')
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    assert.equal(harness.controller.getSnapshot().phase, 'result')
+  } finally {
+    harness.controller.dispose()
+  }
+
+  const unreadable = makeControllerHarness({
+    styleStore: {
+      getItem() { throw new Error('存储读取失败') },
+      setItem() { throw new Error('存储写入失败') },
+    },
+  })
+  try {
+    assert.equal(unreadable.controller.getSnapshot().style, 'simple')
+    unreadable.controller.setConfig({ enabled: true })
+    unreadable.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: unreadable.inputActions,
+    })
+    unreadable.controller.setStyle('detailed')
+    assert.equal(unreadable.controller.getSnapshot().style, 'detailed')
+  } finally {
+    unreadable.controller.dispose()
   }
 })
 
