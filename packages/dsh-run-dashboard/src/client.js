@@ -23,7 +23,7 @@ import {
   targetPayloadOf,
 } from './client-settings-view.js'
 import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
-import { defaultSelectedKeys, scanFailureText, scanImportFailureText } from './model/scan-view.js'
+import { defaultSelectedKeys, scanFailureText, scanImportFailureText, scanSelectableKeys } from './model/scan-view.js'
 import {
   badgeClassOfRun,
   badgeTextOfRun,
@@ -729,7 +729,9 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 /* 扫描工作区:盖住整个编辑器,结果区自己滚动 */
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
-.rd-editor__scan-status, .rd-editor__scan-loading, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-toolbar { display: flex; align-items: center; gap: 8px; }
+.rd-editor__scan-toolbar .rd-button { min-height: 28px; padding-inline: 10px; }
 .rd-editor__scan-error { color: var(--rd-err); font-size: 12px; white-space: pre-line; }
 .rd-editor__scan-empty { padding: 16px 0; text-align: center; color: var(--rd-text-3); font-size: 12px; }
 .rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
@@ -3264,6 +3266,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
         pageSession.rowDrag?.cancel()
+        if (pageSession.editorScan !== null && pageSession.editorScan !== undefined) {
+          pageSession.editorScan = null
+          renderEditorOverlayRef.current()
+        }
         // 会话号与读取序号一起捕获:序号会被新一轮 apply 复位,单看序号挡不住跨会话碰撞
         const generation = pageGeneration
         const token = ++pageSession.readToken
@@ -3631,6 +3637,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.editorScan = { ...scan, selected, notice: null }
         renderEditorOverlayRef.current()
       }
+      const toggleAllEditorScan = (checked) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        const keys = scanSelectableKeys(scan.result)
+        if (keys.length === 0) return
+        pageSession.editorScan = { ...scan, selected: new Set(checked === true ? keys : []), notice: null }
+        renderEditorOverlayRef.current()
+      }
       const importEditorScan = async () => {
         const scan = pageSession.editorScan
         const current = pageSession.editorState
@@ -3735,6 +3749,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onScanRescan: () => void rescanEditorScan(),
           onScanClose: closeEditorScan,
           onScanToggle: toggleEditorScan,
+          onScanToggleAll: toggleAllEditorScan,
           onScanImport: () => void importEditorScan(),
           Manager: SettingsSection,
           onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),

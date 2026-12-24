@@ -2,7 +2,7 @@
 // 遍历有界且顺序稳定;跳过的依赖与构建产物目录不算截断。
 
 import { lstat, readdir, readFile, stat } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseTasksText } from './jsonc.mjs'
 import { semanticKeyOf, semanticKeyOfConfig, taskLabelOf } from './config-task.mjs'
 import {
@@ -21,14 +21,19 @@ export const MAX_MANIFEST_BYTES = 512 * 1024
 // 主入口与 endpoint 探测的独立预算
 const GRADLE_MAIN_SCAN = { maxDepth: 8, maxFiles: 200, maxDirs: 200 }
 const GRADLE_MAIN_MAX_BYTES = 128 * 1024
-const GRADLE_MAIN_PATTERNS = [
+const JAVA_MAIN_PATTERNS = [
   /\bstatic\s+void\s+main\s*\(/,
   /\bfun\s+main\s*\(/,
   /\bdef\s+main\s*\(/,
 ]
 const ELIXIR_ENDPOINT_SCAN = { maxDepth: 6, maxFiles: 500, maxDirs: 500 }
+const MAVEN_PARENT_MAX_DEPTH = 8
+const MAVEN_MODULE_LIMIT = 128
+const GRADLE_INCLUDE_LIMIT = 256
 
 const WORKSPACE_FOLDER = '${workspaceFolder}'
+const IS_WIN32 = process.platform === 'win32'
+const pathKey = (value) => (IS_WIN32 ? value.toLowerCase() : value)
 
 // 依赖、构建产物、工具缓存与测试夹具目录:不参与工程发现
 const SKIP_DIRS = new Set([
@@ -107,7 +112,7 @@ const COMPOSER_LIFECYCLE = new Set([
   'pre-pool-create',
 ])
 
-const PYTHON_MARKERS = ['pyproject.toml', 'requirements.txt', 'setup.py']
+const PYTHON_MARKERS = ['pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg', 'Pipfile']
 
 const PROJECT_MARKERS = new Set([
   'package.json',
@@ -116,6 +121,8 @@ const PROJECT_MARKERS = new Set([
   'pyproject.toml',
   'requirements.txt',
   'setup.py',
+  'setup.cfg',
+  'Pipfile',
   'manage.py',
   'go.mod',
   'Cargo.toml',
@@ -129,8 +136,14 @@ const PROJECT_MARKERS = new Set([
   'pubspec.yaml',
   'Package.swift',
 ])
+const PROJECT_MARKERS_LOWER = new Set([...PROJECT_MARKERS].map((name) => name.toLowerCase()))
 
 const joinRel = (rel, name) => (rel === '' ? name : `${rel}/${name}`)
+const relWithin = (rootRel, rel) => {
+  if (rootRel === '') return rel
+  if (rel === rootRel) return ''
+  return rel.startsWith(`${rootRel}/`) ? rel.slice(rootRel.length + 1) : null
+}
 
 const cwdOf = (rel) => (rel === '' ? null : `${WORKSPACE_FOLDER}/${rel}`)
 
@@ -150,11 +163,13 @@ const parseJsonObject = (text) => {
 async function readDirEntries(abs) {
   const items = await readdir(abs, { withFileTypes: true })
   const files = new Set()
+  const fileIndex = IS_WIN32 ? new Map() : null
   const dirs = []
   for (const item of items) {
     if (item.isSymbolicLink()) continue
     if (item.isFile()) {
       files.add(item.name)
+      if (fileIndex !== null) fileIndex.set(item.name.toLowerCase(), item.name)
       continue
     }
     if (!item.isDirectory()) continue
@@ -163,7 +178,7 @@ async function readDirEntries(abs) {
     dirs.push(item.name)
   }
   dirs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-  return { files, dirs }
+  return { files, fileIndex, dirs }
 }
 
 async function entryKind(absPath) {
@@ -178,13 +193,23 @@ async function entryKind(absPath) {
   }
 }
 
-const hasPythonMarker = (files) => PYTHON_MARKERS.some((name) => files.has(name))
+const fileNamed = (entries, name) => {
+  if (entries.files.has(name)) return name
+  if (!IS_WIN32) return null
+  return entries.fileIndex?.get(name.toLowerCase()) ?? null
+}
 
-const isDotnetProjectName = (name) => /\.(csproj|fsproj|vbproj)$/i.test(name)
+const hasPythonMarker = (entries) => PYTHON_MARKERS.some((name) => fileNamed(entries, name) !== null)
 
-const hasProjectRoot = (files) => {
-  for (const name of files) {
-    if (PROJECT_MARKERS.has(name) || isDotnetProjectName(name)) return true
+const DOTNET_PROJECT_PATTERN = IS_WIN32
+  ? /\.(csproj|fsproj|vbproj)$/i
+  : /\.(csproj|fsproj|vbproj)$/
+const isDotnetProjectName = (name) => DOTNET_PROJECT_PATTERN.test(name)
+
+const hasProjectRoot = (entries) => {
+  for (const name of entries.files) {
+    const marker = IS_WIN32 ? PROJECT_MARKERS_LOWER.has(name.toLowerCase()) : PROJECT_MARKERS.has(name)
+    if (marker || isDotnetProjectName(name)) return true
   }
   return false
 }
@@ -196,26 +221,45 @@ const isNodeLifecycle = (name, scripts) => {
   return hook !== null && Object.prototype.hasOwnProperty.call(scripts, hook[2])
 }
 
-const detectPackageManager = (files, packageJson) => {
+const detectPackageManager = (entries, packageJson) => {
   const declared = typeof packageJson?.packageManager === 'string'
     ? packageJson.packageManager.split('@')[0].trim()
     : ''
   if (PACKAGE_MANAGERS.has(declared)) return declared
-  if (files.has('bun.lock') || files.has('bun.lockb')) return 'bun'
-  if (files.has('pnpm-lock.yaml')) return 'pnpm'
-  if (files.has('yarn.lock')) return 'yarn'
-  if (files.has('package-lock.json') || files.has('npm-shrinkwrap.json')) return 'npm'
+  if (fileNamed(entries, 'bun.lock') !== null || fileNamed(entries, 'bun.lockb') !== null) return 'bun'
+  if (fileNamed(entries, 'pnpm-lock.yaml') !== null) return 'pnpm'
+  if (fileNamed(entries, 'yarn.lock') !== null) return 'yarn'
+  if (fileNamed(entries, 'package-lock.json') !== null || fileNamed(entries, 'npm-shrinkwrap.json') !== null) return 'npm'
   return null
 }
 
 const isComposerLifecycle = (name) => COMPOSER_LIFECYCLE.has(name)
 
-const pomHasSpringBootPlugin = (text) => {
-  const stripped = text
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<pluginManagement\b[\s\S]*?<\/pluginManagement>/g, '')
-  if (/<packaging>\s*pom\s*<\/packaging>/.test(stripped)) return false
-  return /<artifactId>\s*spring-boot-maven-plugin\s*<\/artifactId>/.test(stripped)
+const parsePom = (text) => {
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
+  const packaging = /<packaging>\s*([^<]+?)\s*<\/packaging>/.exec(stripped)?.[1].trim() ?? 'jar'
+  const withoutPluginManagement = stripped.replace(/<pluginManagement\b[\s\S]*?<\/pluginManagement>/g, '')
+  const ownSpringBoot = /<artifactId>\s*spring-boot-maven-plugin\s*<\/artifactId>/.test(withoutPluginManagement)
+  const modules = []
+  let modulesTruncated = false
+  moduleGroups: for (const group of stripped.matchAll(/<modules\b[^>]*>([\s\S]*?)<\/modules>/g)) {
+    for (const module of group[1].matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
+      if (modules.length >= MAVEN_MODULE_LIMIT) {
+        modulesTruncated = true
+        break moduleGroups
+      }
+      modules.push(module[1].trim())
+    }
+  }
+  const parentBlock = /<parent\b[^>]*>([\s\S]*?)<\/parent>/.exec(stripped)?.[1]
+  let parent = null
+  if (parentBlock !== undefined) {
+    const relativeMatch = /<relativePath(?:\s*\/>|>([\s\S]*?)<\/relativePath>)/.exec(parentBlock)
+    parent = {
+      relativePath: relativeMatch === null ? '../pom.xml' : (relativeMatch[1] ?? '').trim(),
+    }
+  }
+  return { packaging, ownSpringBoot, modules, modulesTruncated, parent }
 }
 
 const stripGradleComments = (text) => text
@@ -310,8 +354,14 @@ function extractGradleBlocks(text) {
         rest += text.slice(index)
         break
       }
+      const args = text.slice(parenOpen + 1, parenClose)
+      const target = /\bpath\s*=\s*['"]([^'"]+)['"]|['"]([^'"]+)['"]/.exec(args)
       rest += text.slice(index, match.index)
-      blocks.push({ name: 'project', body: text.slice(cursor + 1, braceClose) })
+      blocks.push({
+        name: 'project',
+        target: target === null ? null : target[1] ?? target[2],
+        body: text.slice(cursor + 1, braceClose),
+      })
       index = braceClose + 1
       continue
     }
@@ -328,8 +378,11 @@ function extractGradleBlocks(text) {
   return { rest, blocks }
 }
 
-function appliesGradleSpringBoot(text) {
-  const idPattern = /(?:^|[^\w.])id\s*\(?\s*['"]org\.springframework\.boot['"]\s*\)?/g
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+function appliesGradlePlugin(text, plugin) {
+  const escaped = escapeRegExp(plugin)
+  const idPattern = new RegExp(`(?:^|[^\\w.])id\\s*\\(?\\s*['"]${escaped}['"]\\s*\\)?`, 'g')
   for (;;) {
     const match = idPattern.exec(text)
     if (match === null) break
@@ -337,45 +390,170 @@ function appliesGradleSpringBoot(text) {
     const line = text.slice(match.index, lineEnd < 0 ? text.length : lineEnd)
     if (!/\bapply\s+false\b/.test(line)) return true
   }
-  return /\bapply\s+plugin\s*:\s*['"]org\.springframework\.boot['"]|\bapply\s*\(\s*plugin\s*=\s*['"]org\.springframework\.boot['"]/.test(text)
+  if (plugin === 'application') {
+    for (const block of text.matchAll(/\bplugins\s*\{/g)) {
+      const open = block.index + block[0].lastIndexOf('{')
+      const close = matchingBrace(text, open)
+      if (close < 0) continue
+      for (const line of text.slice(open + 1, close).split(/[\r\n;]+/)) {
+        const trimmed = line.trim()
+        if (/^application\s+apply\s+false$/.test(trimmed)) continue
+        if (trimmed === 'application') return true
+      }
+    }
+  }
+  return new RegExp(`\\bapply\\s+plugin\\s*:\\s*['"]${escaped}['"]|\\bapply\\s*\\(\\s*plugin\\s*=\\s*['"]${escaped}['"]`).test(text)
 }
 
-function gradleSpringBootScope(text) {
+const gradleApplicationMainClass = (text) => {
+  const patterns = [
+    /\bmainClassName\s*=\s*['"]([^'"]+)['"]/,
+    /\bmainClass\s*=\s*['"]([^'"]+)['"]/,
+    /\bmainClass\.set\s*\(\s*['"]([^'"]+)['"]/,
+  ]
+  for (const pattern of patterns) {
+    const match = pattern.exec(text)
+    if (match !== null) return match[1].trim()
+  }
+  return null
+}
+
+const gradleProjectPath = (text) => {
+  if (typeof text !== 'string') return null
+  const value = text.trim()
+  if (value === '') return null
+  return value.startsWith(':') ? value : `:${value}`
+}
+
+function gradleScopes(text) {
   const stripped = stripGradleComments(text)
   const { rest, blocks } = extractGradleBlocks(stripped)
-  const direct = appliesGradleSpringBoot(rest)
-  let allprojects = false
-  let children = false
-  for (const block of blocks) {
-    if (block.name !== 'subprojects' && block.name !== 'allprojects') continue
-    if (!appliesGradleSpringBoot(block.body)) continue
-    children = true
-    if (block.name === 'allprojects') allprojects = true
+  const direct = {
+    springBoot: appliesGradlePlugin(rest, 'org.springframework.boot'),
+    application: appliesGradlePlugin(rest, 'application'),
+    mainClass: gradleApplicationMainClass(rest),
   }
-  return { direct, allprojects, children }
+  const rules = []
+  for (const block of blocks) {
+    const pluginInfo = {
+      springBoot: appliesGradlePlugin(block.body, 'org.springframework.boot'),
+      application: appliesGradlePlugin(block.body, 'application'),
+      mainClass: gradleApplicationMainClass(block.body),
+    }
+    if (block.name === 'subprojects' || block.name === 'allprojects') {
+      rules.push({ kind: block.name, ...pluginInfo })
+      continue
+    }
+    if (block.name !== 'project') continue
+    const target = gradleProjectPath(block.target)
+    if (target !== null) rules.push({ kind: 'project', target, ...pluginInfo })
+  }
+  return { direct, rules }
 }
 
-async function findFileInTree(roots, limits, inspectFile) {
+const gradleIsDescendant = (path, base) => base === ':' ? path !== ':' : path.startsWith(`${base}:`)
+
+const gradleEffectiveScope = (rules, projectPath) => {
+  let springBoot = false
+  let application = false
+  let mainClass = null
+  for (const rule of rules) {
+    let applies = false
+    if (rule.kind === 'project') applies = rule.target === projectPath
+    else if (rule.kind === 'allprojects') {
+      applies = rule.base === projectPath || gradleIsDescendant(projectPath, rule.base)
+    } else if (rule.kind === 'subprojects') {
+      applies = gradleIsDescendant(projectPath, rule.base)
+    }
+    if (!applies) continue
+    springBoot ||= rule.springBoot
+    application ||= rule.application
+    if (rule.mainClass !== null) mainClass = rule.mainClass
+  }
+  return { springBoot, application, mainClass }
+}
+
+const gradleIncludes = (text) => {
+  const includes = []
+  const seen = new Set()
+  let truncated = false
+  const source = stripGradleComments(text)
+  const pattern = /\binclude\b/g
+  for (let match = pattern.exec(source); match !== null; match = pattern.exec(source)) {
+    let cursor = match.index + match[0].length
+    while (/\s/.test(source[cursor] ?? '')) cursor += 1
+    let body
+    if (source[cursor] === '(') {
+      const close = matchingParen(source, cursor)
+      if (close < 0) break
+      body = source.slice(cursor + 1, close)
+      pattern.lastIndex = close + 1
+    } else {
+      let end = cursor
+      for (;;) {
+        let newline = source.indexOf('\n', end)
+        if (newline < 0) newline = source.length
+        const semicolon = source.indexOf(';', end)
+        const boundary = semicolon >= 0 && semicolon < newline ? semicolon : newline
+        if (boundary === newline) {
+          const line = source.slice(end, newline).trimEnd()
+          if (line.endsWith(',') || line.endsWith('\\')) {
+            end = newline + 1
+            if (end > source.length) break
+            continue
+          }
+        }
+        end = boundary
+        break
+      }
+      body = source.slice(cursor, end)
+      pattern.lastIndex = end
+    }
+    for (const item of body.matchAll(/['"]([^'"]+)['"]/g)) {
+      const path = gradleProjectPath(item[1])
+      if (path === null || path === ':' || seen.has(path)) continue
+      if (includes.length >= GRADLE_INCLUDE_LIMIT) {
+        truncated = true
+        return { includes, truncated }
+      }
+      seen.add(path)
+      includes.push(path)
+    }
+  }
+  return { includes, truncated }
+}
+
+async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onBudgetExhausted) {
   const budget = { files: limits.maxFiles, dirs: limits.maxDirs }
   const walk = async (abs, depth) => {
-    if (budget.dirs <= 0) return false
+    if (budget.dirs <= 0) {
+      onBudgetExhausted?.()
+      return false
+    }
     budget.dirs -= 1
     let entries
     try {
       entries = await readdir(abs, { withFileTypes: true })
-    } catch {
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') onUnreadableDir?.(abs)
       return false
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {
       if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue
       if (entry.isDirectory()) {
-        if (depth >= limits.maxDepth) continue
+        if (depth >= limits.maxDepth) {
+          onBudgetExhausted?.()
+          continue
+        }
         if (await walk(join(abs, entry.name), depth + 1)) return true
         continue
       }
       if (!entry.isFile()) continue
-      if (budget.files <= 0) return false
+      if (budget.files <= 0) {
+        onBudgetExhausted?.()
+        return false
+      }
       budget.files -= 1
       if (await inspectFile(join(abs, entry.name), entry.name)) return true
     }
@@ -387,7 +565,53 @@ async function findFileInTree(roots, limits, inspectFile) {
   return false
 }
 
-const hasGradleMainEntry = (abs) => {
+const stripCodeNoise = (text) => {
+  let output = ''
+  for (let i = 0; i < text.length;) {
+    const ch = text[i]
+    const next = text[i + 1]
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < text.length && text[i] !== '\n') i += 1
+      output += ' '
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1
+      i += 2
+      output += ' '
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const triple = ch !== '`' && text.startsWith(ch.repeat(3), i)
+      const delimiter = triple ? ch.repeat(3) : ch
+      i += delimiter.length
+      while (i < text.length) {
+        if (triple && text.startsWith(delimiter, i)) {
+          i += delimiter.length
+          break
+        }
+        if (text[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (!triple && text[i] === ch) {
+          i += 1
+          break
+        }
+        i += 1
+      }
+      output += ' '
+      continue
+    }
+    output += ch
+    i += 1
+  }
+  return output
+}
+
+const hasJavaMainEntry = (abs, onUnreadableDir, onBudgetExhausted) => {
   const roots = ['java', 'kotlin', 'groovy'].map((name) => join(abs, 'src', 'main', name))
   return findFileInTree(roots, GRADLE_MAIN_SCAN, async (path) => {
     let info
@@ -403,14 +627,17 @@ const hasGradleMainEntry = (abs) => {
     } catch {
       return false
     }
-    return GRADLE_MAIN_PATTERNS.some((pattern) => pattern.test(text))
-  })
+    const code = stripCodeNoise(text)
+    return JAVA_MAIN_PATTERNS.some((pattern) => pattern.test(code))
+  }, onUnreadableDir, onBudgetExhausted)
 }
 
-const hasElixirEndpoint = (abs) => findFileInTree(
+const hasElixirEndpoint = (abs, onUnreadableDir, onBudgetExhausted) => findFileInTree(
   [join(abs, 'lib')],
   ELIXIR_ENDPOINT_SCAN,
   (_path, name) => name === 'endpoint.ex',
+  onUnreadableDir,
+  onBudgetExhausted,
 )
 
 const isIgnoredGoSource = (text) => {
@@ -421,10 +648,18 @@ const isIgnoredGoSource = (text) => {
     || /(^|\r?\n)\s*\/\/\s*\+build\s+ignore\b/.test(head)
 }
 
-const dotnetProjectIsRunnable = (text) => {
+const dotnetOutputTypeOf = (text) => {
   const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
-  if (/<OutputType>\s*(?:Exe|WinExe)\s*<\/OutputType>/i.test(stripped)) return true
-  return /<Project\b[^>]*\bSdk\s*=\s*["'][^"']*Microsoft\.NET\.Sdk\.(?:Web|Worker)[^"']*["']/i.test(stripped)
+  const match = /<OutputType>\s*([^<]+?)\s*<\/OutputType>/i.exec(stripped)
+  return match === null ? null : match[1].trim()
+}
+
+const dotnetProjectIsRunnable = (text, inheritedOutputType) => {
+  const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
+  if (/<Project\b[^>]*\bSdk\s*=\s*["'][^"']*Microsoft\.NET\.Sdk\.(?:Web|Worker)[^"']*["']/i.test(stripped)) return true
+  const ownOutputType = dotnetOutputTypeOf(stripped)
+  if (ownOutputType !== null) return /^(?:Exe|WinExe)$/i.test(ownOutputType)
+  return inheritedOutputType !== null && /^(?:Exe|WinExe)$/i.test(inheritedOutputType)
 }
 
 const pubspecInfo = (text) => {
@@ -526,6 +761,145 @@ const pythonEntryOf = (rel, rootRel) => {
   return { module: segments.join('.'), cwd }
 }
 
+const stripHashComment = (line) => {
+  let quote = null
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"') i += 1
+      else if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '#') return line.slice(0, i)
+  }
+  return line
+}
+
+const parseTomlString = (text) => {
+  const value = text.trim()
+  if (value.length < 2) return null
+  if (value[0] === '"' && value[value.length - 1] === '"') {
+    return value.slice(1, -1).replace(/\\(["\\])/g, '$1')
+  }
+  if (value[0] === "'" && value[value.length - 1] === "'") return value.slice(1, -1)
+  return null
+}
+
+const pythonEntryRef = (text) => {
+  const match = /^\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/.exec(text)
+  return match === null ? null : { module: match[1], attribute: match[2] }
+}
+
+const pythonScriptFromLine = (line) => {
+  const equal = line.indexOf('=')
+  if (equal < 0) return null
+  const name = line.slice(0, equal).trim()
+  if (!/^[A-Za-z0-9_.-]+$/.test(name)) return null
+  const ref = pythonEntryRef(line.slice(equal + 1))
+  return ref === null ? null : { name, ...ref }
+}
+
+const pythonScriptsFromPyproject = (text) => {
+  const scripts = []
+  let section = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = stripHashComment(raw).trim()
+    if (line === '') continue
+    if (line.startsWith('[') && line.endsWith(']')) {
+      section = line.slice(1, -1).trim()
+      continue
+    }
+    if (section !== 'project.scripts' && section !== 'tool.poetry.scripts') continue
+    const match = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))\s*=\s*(.*)$/.exec(line)
+    if (match === null) continue
+    const refText = parseTomlString(match[4])
+    const ref = refText === null ? null : pythonEntryRef(refText)
+    if (ref === null) continue
+    scripts.push({ name: match[1] ?? match[2] ?? match[3], ...ref })
+  }
+  return scripts
+}
+
+const pythonScriptsFromSetupPy = (text) => {
+  const source = text.split(/\r?\n/).map(stripHashComment).join('\n')
+  const scripts = []
+  const listPattern = /(?:['"]console_scripts['"]|console_scripts)\s*[:=]\s*\[([\s\S]*?)\]/g
+  for (const match of source.matchAll(listPattern)) {
+    for (const item of match[1].matchAll(/['"]([^'"]+)['"]/g)) {
+      const script = pythonScriptFromLine(item[1])
+      if (script !== null) scripts.push(script)
+    }
+  }
+  const stringPattern = /(?:['"]console_scripts['"]|console_scripts)\s*[:=]\s*(['"])([^'"]+)\1/g
+  for (const match of source.matchAll(stringPattern)) {
+    const script = pythonScriptFromLine(match[2])
+    if (script !== null) scripts.push(script)
+  }
+  return scripts
+}
+
+const pythonScriptsFromSetupCfg = (text) => {
+  const scripts = []
+  let section = null
+  let inConsoleScripts = false
+  const append = (value) => {
+    const script = pythonScriptFromLine(value)
+    if (script !== null) scripts.push(script)
+  }
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      section = trimmed.slice(1, -1).trim().toLowerCase()
+      inConsoleScripts = false
+      continue
+    }
+    if (section !== 'options.entry_points') continue
+    if (raw[0] !== ' ' && raw[0] !== '\t') {
+      const equal = trimmed.indexOf('=')
+      if (equal < 0) {
+        inConsoleScripts = false
+        continue
+      }
+      const key = trimmed.slice(0, equal).trim()
+      const value = trimmed.slice(equal + 1).trim()
+      inConsoleScripts = key === 'console_scripts'
+      if (inConsoleScripts && value !== '') append(value)
+      continue
+    }
+    if (inConsoleScripts) append(trimmed)
+  }
+  return scripts
+}
+
+const cargoBinTargets = (text) => {
+  const bins = []
+  let current = null
+  for (const raw of text.split(/\r?\n/)) {
+    const line = stripHashComment(raw).trim()
+    if (line === '') continue
+    if (/^\[\[bin\]\]$/.test(line)) {
+      current = { name: null, path: null }
+      bins.push(current)
+      continue
+    }
+    if (line.startsWith('[')) {
+      current = null
+      continue
+    }
+    if (current === null) continue
+    const match = /^([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.*)$/.exec(line)
+    if (match === null || (match[1] !== 'name' && match[1] !== 'path')) continue
+    const value = parseTomlString(match[2])
+    if (value !== null) current[match[1]] = value
+  }
+  return bins
+}
+
 /**
  * 只读扫描工作区,返回候选运行配置建议。
  * options 可覆盖 maxDepth、maxProjects、maxSuggestions、maxDirs、maxManifestBytes 五个预算。
@@ -568,9 +942,111 @@ export async function scanProject(workspace, options = {}) {
     dirs: 0,
     projectRoots: 0,
     seenKeys: new Set(),
+    diagnostics: {
+      unreadableDirs: 0,
+      unreadableManifests: 0,
+      oversizedManifests: 0,
+    },
   }
+  const unreadableDirPaths = new Set()
+  const manifestCache = new Map()
   const markTruncated = () => {
     state.truncated = true
+  }
+  const markUnreadableDir = (abs) => {
+    const key = pathKey(abs)
+    if (unreadableDirPaths.has(key)) return
+    unreadableDirPaths.add(key)
+    state.diagnostics.unreadableDirs += 1
+  }
+  const readManifestFile = async (abs) => {
+    const key = pathKey(abs)
+    if (manifestCache.has(key)) return manifestCache.get(key)
+    let result
+    try {
+      const info = await lstat(abs)
+      if (!info.isFile()) {
+        result = { status: 'not-file', text: null }
+      } else if (info.size > limits.maxManifestBytes) {
+        state.diagnostics.oversizedManifests += 1
+        result = { status: 'oversized', text: null }
+      } else {
+        try {
+          result = { status: 'ok', text: await readFile(abs, 'utf8') }
+        } catch {
+          state.diagnostics.unreadableManifests += 1
+          result = { status: 'unreadable', text: null }
+        }
+      }
+    } catch {
+      state.diagnostics.unreadableManifests += 1
+      result = { status: 'unreadable', text: null }
+    }
+    manifestCache.set(key, result)
+    return result
+  }
+  const hasUnsafeSymlink = async (target) => {
+    const rel = relative(absRoot, target)
+    if (rel === '') return false
+    let current = absRoot
+    for (const part of rel.split(sep)) {
+      if (part === '') continue
+      current = join(current, part)
+      try {
+        const info = await lstat(current)
+        if (info.isSymbolicLink()) return true
+      } catch {
+        return true
+      }
+    }
+    return false
+  }
+  const parsedPathWithin = async (baseAbs, relPath) => {
+    if (typeof relPath !== 'string' || relPath.trim() === '') return null
+    const target = resolve(baseAbs, relPath)
+    const rel = relative(absRoot, target)
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null
+    if (await hasUnsafeSymlink(target)) return null
+    return target
+  }
+  const pomCache = new Map()
+  const readPomInfo = async (abs) => {
+    const key = pathKey(abs)
+    if (pomCache.has(key)) return pomCache.get(key)
+    let info = null
+    if ((await entryKind(abs)) === 'file') {
+      const text = (await readManifestFile(abs)).text
+      if (text !== null) {
+        info = parsePom(text)
+        if (info.modulesTruncated) markTruncated()
+      }
+    }
+    pomCache.set(key, info)
+    return info
+  }
+  const mavenParentPath = async (pomAbs, info) => {
+    if (info.parent === null || info.parent.relativePath === '') return null
+    let target = await parsedPathWithin(dirname(pomAbs), info.parent.relativePath)
+    if (target === null) return null
+    const kind = await entryKind(target)
+    if (kind === 'dir') target = await parsedPathWithin(target, 'pom.xml')
+    else if (kind !== 'file') return null
+    return target
+  }
+  const mavenInheritsSpringBoot = async (pomAbs, info, depth, visited) => {
+    if (info.ownSpringBoot) return true
+    const currentKey = pathKey(pomAbs)
+    if (visited.has(currentKey)) return false
+    visited.add(currentKey)
+    const parentPath = await mavenParentPath(pomAbs, info)
+    if (parentPath === null || visited.has(pathKey(parentPath))) return false
+    if (depth >= MAVEN_PARENT_MAX_DEPTH) {
+      markTruncated()
+      return false
+    }
+    const parentInfo = await readPomInfo(parentPath)
+    if (parentInfo === null) return false
+    return mavenInheritsSpringBoot(parentPath, parentInfo, depth + 1, visited)
   }
 
   const addSuggestion = ({ kind, tool, target, labelTarget = target, command, args, cwd, source }) => {
@@ -602,7 +1078,8 @@ export async function scanProject(workspace, options = {}) {
     packageManager: null,
     pythonRoot: null,
     goRoot: null,
-    gradleInherited: false,
+    gradleContext: null,
+    dotnetOutputType: null,
   }]
 
   while (queue.length > 0 && !state.halt) {
@@ -617,14 +1094,14 @@ export async function scanProject(workspace, options = {}) {
       try {
         entries = await readDirEntries(item.abs)
       } catch {
-        markTruncated()
+        markUnreadableDir(item.abs)
         continue
       }
     }
     const { files } = entries
 
-    if (files.has('pyvenv.cfg')) continue
-    if (hasProjectRoot(files)) {
+    if (fileNamed(entries, 'pyvenv.cfg') !== null) continue
+    if (hasProjectRoot(entries)) {
       if (state.projectRoots >= limits.maxProjects) {
         markTruncated()
         state.halt = true
@@ -634,41 +1111,31 @@ export async function scanProject(workspace, options = {}) {
     }
 
     const readManifest = async (name) => {
-      if (!files.has(name)) return null
-      const path = join(item.abs, name)
-      let info
-      try {
-        info = await lstat(path)
-      } catch {
-        markTruncated()
-        return null
-      }
-      if (!info.isFile()) return null
-      if (info.size > limits.maxManifestBytes) {
-        markTruncated()
-        return null
-      }
-      try {
-        return await readFile(path, 'utf8')
-      } catch {
-        markTruncated()
-        return null
-      }
+      const actual = fileNamed(entries, name)
+      if (actual === null) return null
+      return (await readManifestFile(join(item.abs, actual))).text
+    }
+    let dotnetOutputType = item.dotnetOutputType
+    const propsName = fileNamed(entries, 'Directory.Build.props')
+    if (propsName !== null) {
+      const propsText = await readManifest(propsName)
+      dotnetOutputType = propsText === null ? null : dotnetOutputTypeOf(propsText)
     }
 
     const packageText = await readManifest('package.json')
     const packageJson = parseJsonObject(packageText)
     let packageManager = item.packageManager
-    const localPackageManager = detectPackageManager(files, packageJson)
+    const localPackageManager = detectPackageManager(entries, packageJson)
     if (localPackageManager !== null) packageManager = localPackageManager
 
     let pythonRoot = item.pythonRoot
-    if (hasPythonMarker(files)) pythonRoot = item.rel
+    if (hasPythonMarker(entries)) pythonRoot = item.rel
     let goRoot = item.goRoot
-    if (files.has('go.mod')) goRoot = item.rel
+    if (fileNamed(entries, 'go.mod') !== null) goRoot = item.rel
 
     if (packageJson !== null) {
       const scripts = packageJson.scripts
+      const packageName = fileNamed(entries, 'package.json')
       if (scripts !== null && typeof scripts === 'object' && !Array.isArray(scripts)) {
         const tool = packageManager ?? 'npm'
         for (const script of Object.keys(scripts)) {
@@ -681,7 +1148,7 @@ export async function scanProject(workspace, options = {}) {
             command: tool,
             args: ['run', script],
             cwd: item.rel,
-            source: joinRel(item.rel, 'package.json'),
+            source: joinRel(item.rel, packageName),
           })
           if (state.halt) break
         }
@@ -689,7 +1156,7 @@ export async function scanProject(workspace, options = {}) {
     }
 
     if (!state.halt) {
-      const denoName = files.has('deno.json') ? 'deno.json' : files.has('deno.jsonc') ? 'deno.jsonc' : null
+      const denoName = fileNamed(entries, 'deno.json') ?? fileNamed(entries, 'deno.jsonc')
       if (denoName !== null) {
         const parsed = parseTasksText((await readManifest(denoName)) ?? '')
         const tasks = parsed.ok ? parsed.value.tasks : null
@@ -711,7 +1178,8 @@ export async function scanProject(workspace, options = {}) {
       }
     }
 
-    if (!state.halt && pythonRoot !== null && files.has('__main__.py')) {
+    const mainModule = fileNamed(entries, '__main__.py')
+    if (!state.halt && pythonRoot !== null && mainModule !== null) {
       if (item.rel === pythonRoot) {
         addSuggestion({
           kind: 'python',
@@ -720,7 +1188,7 @@ export async function scanProject(workspace, options = {}) {
           command: 'python',
           args: ['__main__.py'],
           cwd: item.rel,
-          source: joinRel(item.rel, '__main__.py'),
+          source: joinRel(item.rel, mainModule),
         })
       } else {
         const entry = pythonEntryOf(item.rel, pythonRoot)
@@ -733,13 +1201,14 @@ export async function scanProject(workspace, options = {}) {
             command: 'python',
             args: ['-m', entry.module],
             cwd: entry.cwd,
-            source: joinRel(item.rel, '__main__.py'),
+            source: joinRel(item.rel, mainModule),
           })
         }
       }
     }
-    if (!state.halt && files.has('manage.py')) {
-      const text = await readManifest('manage.py')
+    const djangoManage = fileNamed(entries, 'manage.py')
+    if (!state.halt && djangoManage !== null) {
+      const text = await readManifest(djangoManage)
       if (text !== null && /django/i.test(text)) {
         addSuggestion({
           kind: 'python',
@@ -749,8 +1218,42 @@ export async function scanProject(workspace, options = {}) {
           command: 'python',
           args: ['manage.py', 'runserver'],
           cwd: item.rel,
-          source: joinRel(item.rel, 'manage.py'),
+          source: joinRel(item.rel, djangoManage),
         })
+      }
+    }
+
+    if (!state.halt) {
+      const declared = [
+        { name: fileNamed(entries, 'pyproject.toml'), parse: pythonScriptsFromPyproject },
+        { name: fileNamed(entries, 'setup.py'), parse: pythonScriptsFromSetupPy },
+        { name: fileNamed(entries, 'setup.cfg'), parse: pythonScriptsFromSetupCfg },
+      ]
+      for (const manifest of declared) {
+        if (manifest.name === null) continue
+        const text = await readManifest(manifest.name)
+        if (text === null) continue
+        let scripts
+        try {
+          scripts = manifest.parse(text)
+        } catch {
+          continue
+        }
+        for (const script of scripts) {
+          const imported = script.attribute.split('.')[0]
+          addSuggestion({
+            kind: 'python',
+            tool: 'Python',
+            target: `entry:${script.name}`,
+            labelTarget: `console script ${script.name}`,
+            command: 'python',
+            args: ['-c', `from ${script.module} import ${imported}; ${script.attribute}()`],
+            cwd: item.rel,
+            source: joinRel(item.rel, manifest.name),
+          })
+          if (state.halt) break
+        }
+        if (state.halt) break
       }
     }
 
@@ -779,8 +1282,9 @@ export async function scanProject(workspace, options = {}) {
       }
     }
 
-    if (!state.halt && files.has('Cargo.toml')) {
-      const text = await readManifest('Cargo.toml')
+    const cargoName = fileNamed(entries, 'Cargo.toml')
+    if (!state.halt && cargoName !== null) {
+      const text = await readManifest(cargoName)
       if (text !== null && /^\s*\[package\]\s*(?:#.*)?$/m.test(text)) {
         if ((await entryKind(join(item.abs, 'src', 'main.rs'))) === 'file') {
           addSuggestion({
@@ -790,7 +1294,7 @@ export async function scanProject(workspace, options = {}) {
             command: 'cargo',
             args: ['run'],
             cwd: item.rel,
-            source: joinRel(item.rel, 'Cargo.toml'),
+            source: joinRel(item.rel, cargoName),
           })
         }
         if (!state.halt && (await entryKind(join(item.abs, 'src', 'bin'))) === 'dir') {
@@ -798,14 +1302,36 @@ export async function scanProject(workspace, options = {}) {
           try {
             binEntries = await readdir(join(item.abs, 'src', 'bin'), { withFileTypes: true })
           } catch {
-            markTruncated()
+            markUnreadableDir(join(item.abs, 'src', 'bin'))
             binEntries = []
           }
-          const binNames = binEntries
-            .filter((entry) => entry.isFile() && entry.name.endsWith('.rs') && !entry.name.startsWith('.'))
-            .map((entry) => entry.name.slice(0, -'.rs'.length))
-            .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-          for (const name of binNames) {
+          const binNames = new Set()
+          for (const entry of binEntries) {
+            if (entry.name.startsWith('.')) continue
+            if (entry.isFile() && entry.name.endsWith('.rs')) {
+              binNames.add(entry.name.slice(0, -'.rs'.length))
+            } else if (
+              entry.isDirectory()
+              && (await entryKind(join(item.abs, 'src', 'bin', entry.name, 'main.rs'))) === 'file'
+            ) {
+              binNames.add(entry.name)
+            }
+          }
+          for (const bin of cargoBinTargets(text)) {
+            if (typeof bin.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(bin.name)) continue
+            if (bin.path !== null) {
+              const binPath = await parsedPathWithin(item.abs, bin.path)
+              if (binPath === null || (await entryKind(binPath)) !== 'file') continue
+            } else if (
+              (await entryKind(join(item.abs, 'src', 'bin', `${bin.name}.rs`))) !== 'file'
+              && (await entryKind(join(item.abs, 'src', 'bin', bin.name, 'main.rs'))) !== 'file'
+            ) {
+              continue
+            }
+            binNames.add(bin.name)
+          }
+          const sortedBins = Array.from(binNames).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+          for (const name of sortedBins) {
             addSuggestion({
               kind: 'rust',
               tool: 'Cargo',
@@ -814,7 +1340,7 @@ export async function scanProject(workspace, options = {}) {
               command: 'cargo',
               args: ['run', '--bin', name],
               cwd: item.rel,
-              source: joinRel(item.rel, 'Cargo.toml'),
+              source: joinRel(item.rel, cargoName),
             })
             if (state.halt) break
           }
@@ -822,50 +1348,116 @@ export async function scanProject(workspace, options = {}) {
       }
     }
 
-    if (!state.halt && files.has('pom.xml')) {
-      const text = await readManifest('pom.xml')
-      if (text !== null && pomHasSpringBootPlugin(text)) {
-        addSuggestion({
-          kind: 'java',
-          tool: 'Maven',
-          target: 'spring-boot:run',
-          command: 'mvn',
-          args: ['-q', 'spring-boot:run'],
-          cwd: item.rel,
-          source: joinRel(item.rel, 'pom.xml'),
-        })
+    const pomName = fileNamed(entries, 'pom.xml')
+    if (!state.halt && pomName !== null) {
+      const text = await readManifest(pomName)
+      if (text !== null) {
+        const pomAbs = join(item.abs, pomName)
+        const pom = parsePom(text)
+        pomCache.set(pathKey(pomAbs), pom)
+        if (pom.modulesTruncated) markTruncated()
+        const inherited = await mavenInheritsSpringBoot(pomAbs, pom, 0, new Set())
+        const effective = pom.ownSpringBoot || inherited
+        if (
+          effective
+          && pom.packaging.toLowerCase() !== 'pom'
+          && await hasJavaMainEntry(item.abs, markUnreadableDir, markTruncated)
+        ) {
+          addSuggestion({
+            kind: 'java',
+            tool: 'Maven',
+            target: 'spring-boot:run',
+            command: 'mvn',
+            args: ['-q', 'spring-boot:run'],
+            cwd: item.rel,
+            source: joinRel(item.rel, pomName),
+          })
+        }
       }
     }
 
-    const gradleInherited = item.gradleInherited === true
-      && !files.has('settings.gradle')
-      && !files.has('settings.gradle.kts')
-    let gradleForward = gradleInherited
+    let gradleForwardContext = item.gradleContext
     if (!state.halt) {
-      const gradleName = files.has('build.gradle')
-        ? 'build.gradle'
-        : files.has('build.gradle.kts')
-          ? 'build.gradle.kts'
-          : null
-      if (gradleName !== null) {
+      const settingsName = fileNamed(entries, 'settings.gradle') ?? fileNamed(entries, 'settings.gradle.kts')
+      const gradleName = fileNamed(entries, 'build.gradle') ?? fileNamed(entries, 'build.gradle.kts')
+      let context = item.gradleContext
+      let projectPath = null
+      if (settingsName !== null) {
+        const settingsText = await readManifest(settingsName)
+        context = {
+          rootRel: item.rel,
+          hasSettings: settingsName !== null,
+          includedByRel: new Map(),
+          rules: [],
+        }
+        if (settingsText !== null) {
+          const { includes, truncated: includesTruncated } = gradleIncludes(settingsText)
+          if (includesTruncated) markTruncated()
+          for (const include of includes) {
+            const rel = include.slice(1).split(':').join('/')
+            if (rel === '' || rel.split('/').some((segment) => segment === '' || segment === '.' || segment === '..' || segment.includes('\\'))) {
+              continue
+            }
+            const includeAbs = await parsedPathWithin(item.abs, rel)
+            if (includeAbs === null || (await entryKind(includeAbs)) !== 'dir') continue
+            context.includedByRel.set(pathKey(rel), include)
+          }
+        }
+        projectPath = ':'
+      } else if (context !== null) {
+        const rel = relWithin(context.rootRel, item.rel)
+        if (rel === null) context = null
+        else if (rel === '') projectPath = ':'
+        else if (context.hasSettings) projectPath = context.includedByRel.get(pathKey(rel)) ?? null
+        else projectPath = `:${rel.split('/').join(':')}`
+      } else if (gradleName !== null) {
+        context = { rootRel: item.rel, hasSettings: false, includedByRel: new Map(), rules: [] }
+        projectPath = ':'
+      }
+
+      if (context !== null && gradleName !== null && projectPath !== null) {
         const text = await readManifest(gradleName)
         if (text !== null) {
-          const scope = gradleSpringBootScope(text)
-          const wantsRunnable = scope.direct || scope.allprojects || gradleInherited
-          if (wantsRunnable && await hasGradleMainEntry(item.abs)) {
-            addSuggestion({
-              kind: 'java',
-              tool: 'Gradle',
-              target: 'bootRun',
-              command: 'gradle',
-              args: ['-q', 'bootRun'],
-              cwd: item.rel,
-              source: joinRel(item.rel, gradleName),
-            })
+          const scope = gradleScopes(text)
+          for (const rule of scope.rules) {
+            context.rules.push(rule.kind === 'project' ? rule : { ...rule, base: projectPath })
           }
-          gradleForward = gradleInherited || scope.children
+          const inherited = gradleEffectiveScope(context.rules, projectPath)
+          const springBoot = scope.direct.springBoot || inherited.springBoot
+          const application = scope.direct.application || inherited.application
+          const mainClass = scope.direct.mainClass ?? inherited.mainClass
+          const wantsSpringBoot = springBoot
+          const wantsApplication = application && mainClass !== null
+          if (
+            (wantsSpringBoot || wantsApplication)
+            && await hasJavaMainEntry(item.abs, markUnreadableDir, markTruncated)
+          ) {
+            if (wantsSpringBoot) {
+              addSuggestion({
+                kind: 'java',
+                tool: 'Gradle',
+                target: 'bootRun',
+                command: 'gradle',
+                args: ['-q', 'bootRun'],
+                cwd: item.rel,
+                source: joinRel(item.rel, gradleName),
+              })
+            }
+            if (!state.halt && wantsApplication) {
+              addSuggestion({
+                kind: 'java',
+                tool: 'Gradle',
+                target: 'run',
+                command: 'gradle',
+                args: ['-q', 'run'],
+                cwd: item.rel,
+                source: joinRel(item.rel, gradleName),
+              })
+            }
+          }
         }
       }
+      gradleForwardContext = context
     }
 
     if (!state.halt) {
@@ -874,7 +1466,7 @@ export async function scanProject(workspace, options = {}) {
         .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       for (const name of dotnetFiles) {
         const text = await readManifest(name)
-        if (text === null || !dotnetProjectIsRunnable(text)) continue
+        if (text === null || !dotnetProjectIsRunnable(text, dotnetOutputType)) continue
         addSuggestion({
           kind: 'dotnet',
           tool: 'dotnet',
@@ -889,8 +1481,9 @@ export async function scanProject(workspace, options = {}) {
       }
     }
 
-    if (!state.halt && files.has('composer.json')) {
-      const composer = parseJsonObject(await readManifest('composer.json'))
+    const composerName = fileNamed(entries, 'composer.json')
+    if (!state.halt && composerName !== null) {
+      const composer = parseJsonObject(await readManifest(composerName))
       const scripts = composer?.scripts
       if (scripts !== null && typeof scripts === 'object' && !Array.isArray(scripts)) {
         for (const script of Object.keys(scripts)) {
@@ -903,12 +1496,13 @@ export async function scanProject(workspace, options = {}) {
             command: 'composer',
             args: ['run', script],
             cwd: item.rel,
-            source: joinRel(item.rel, 'composer.json'),
+            source: joinRel(item.rel, composerName),
           })
           if (state.halt) break
         }
       }
-      if (!state.halt && files.has('artisan')) {
+      const artisanName = fileNamed(entries, 'artisan')
+      if (!state.halt && artisanName !== null) {
         addSuggestion({
           kind: 'php',
           tool: 'PHP',
@@ -917,12 +1511,13 @@ export async function scanProject(workspace, options = {}) {
           command: 'php',
           args: ['artisan', 'serve'],
           cwd: item.rel,
-          source: joinRel(item.rel, 'artisan'),
+          source: joinRel(item.rel, artisanName),
         })
       }
     }
 
-    if (!state.halt && files.has('Gemfile')) {
+    const gemfileName = fileNamed(entries, 'Gemfile')
+    if (!state.halt && gemfileName !== null) {
       if ((await entryKind(join(item.abs, 'config', 'application.rb'))) === 'file') {
         addSuggestion({
           kind: 'ruby',
@@ -932,19 +1527,33 @@ export async function scanProject(workspace, options = {}) {
           command: 'bundle',
           args: ['exec', 'rails', 'server'],
           cwd: item.rel,
-          source: joinRel(item.rel, 'Gemfile'),
+          source: joinRel(item.rel, gemfileName),
         })
+      } else {
+        const rackupName = fileNamed(entries, 'config.ru')
+        if (rackupName !== null) {
+          addSuggestion({
+            kind: 'ruby',
+            tool: 'Rack',
+            target: 'rackup',
+            command: 'bundle',
+            args: ['exec', 'rackup'],
+            cwd: item.rel,
+            source: joinRel(item.rel, rackupName),
+          })
+        }
       }
     }
 
-    if (!state.halt && files.has('mix.exs')) {
-      const text = await readManifest('mix.exs')
+    const mixName = fileNamed(entries, 'mix.exs')
+    if (!state.halt && mixName !== null) {
+      const text = await readManifest(mixName)
       if (
         text !== null
         && /phoenix/i.test(text)
         && /\bdef\s+application\b/.test(text)
         && (await entryKind(join(item.abs, 'config', 'config.exs'))) === 'file'
-        && (await hasElixirEndpoint(item.abs))
+        && (await hasElixirEndpoint(item.abs, markUnreadableDir, markTruncated))
       ) {
         addSuggestion({
           kind: 'elixir',
@@ -954,12 +1563,13 @@ export async function scanProject(workspace, options = {}) {
           command: 'mix',
           args: ['phx.server'],
           cwd: item.rel,
-          source: joinRel(item.rel, 'mix.exs'),
+          source: joinRel(item.rel, mixName),
         })
       }
     }
 
-    if (!state.halt && files.has('build.sbt')) {
+    const sbtName = fileNamed(entries, 'build.sbt')
+    if (!state.halt && sbtName !== null) {
       const scalaDir = await entryKind(join(item.abs, 'src', 'main', 'scala'))
       const javaDir = await entryKind(join(item.abs, 'src', 'main', 'java'))
       if (scalaDir === 'dir' || javaDir === 'dir') {
@@ -970,13 +1580,14 @@ export async function scanProject(workspace, options = {}) {
           command: 'sbt',
           args: ['run'],
           cwd: item.rel,
-          source: joinRel(item.rel, 'build.sbt'),
+          source: joinRel(item.rel, sbtName),
         })
       }
     }
 
-    if (!state.halt && files.has('pubspec.yaml')) {
-      const text = await readManifest('pubspec.yaml')
+    const pubspecName = fileNamed(entries, 'pubspec.yaml')
+    if (!state.halt && pubspecName !== null) {
+      const text = await readManifest(pubspecName)
       if (text !== null) {
         const info = pubspecInfo(text)
         if (info.usesFlutter) {
@@ -988,7 +1599,7 @@ export async function scanProject(workspace, options = {}) {
               command: 'flutter',
               args: ['run'],
               cwd: item.rel,
-              source: joinRel(item.rel, 'pubspec.yaml'),
+              source: joinRel(item.rel, pubspecName),
             })
           }
         } else if ((await entryKind(join(item.abs, 'bin'))) === 'dir') {
@@ -996,7 +1607,7 @@ export async function scanProject(workspace, options = {}) {
           try {
             binEntries = await readdir(join(item.abs, 'bin'), { withFileTypes: true })
           } catch {
-            markTruncated()
+            markUnreadableDir(join(item.abs, 'bin'))
             binEntries = []
           }
           const dartFiles = binEntries
@@ -1012,7 +1623,7 @@ export async function scanProject(workspace, options = {}) {
               command: 'dart',
               args: ['run', `bin/${file}`],
               cwd: item.rel,
-              source: joinRel(item.rel, 'pubspec.yaml'),
+              source: joinRel(item.rel, pubspecName),
             })
             if (state.halt) break
           }
@@ -1020,8 +1631,9 @@ export async function scanProject(workspace, options = {}) {
       }
     }
 
-    if (!state.halt && files.has('Package.swift')) {
-      const text = await readManifest('Package.swift')
+    const swiftName = fileNamed(entries, 'Package.swift')
+    if (!state.halt && swiftName !== null) {
+      const text = await readManifest(swiftName)
       if (text !== null) {
         const targets = new Set([
           ...swiftExecutableTargets(text),
@@ -1036,7 +1648,7 @@ export async function scanProject(workspace, options = {}) {
             command: 'swift',
             args: ['run', target],
             cwd: item.rel,
-            source: joinRel(item.rel, 'Package.swift'),
+            source: joinRel(item.rel, swiftName),
           })
           if (state.halt) break
         }
@@ -1057,7 +1669,8 @@ export async function scanProject(workspace, options = {}) {
             packageManager,
             pythonRoot,
             goRoot,
-            gradleInherited: gradleForward,
+            gradleContext: gradleForwardContext,
+            dotnetOutputType,
           })
         }
       }
@@ -1100,6 +1713,7 @@ export async function scanProject(workspace, options = {}) {
     summary,
     truncated: state.truncated,
     limits,
+    diagnostics: state.diagnostics,
   }
 }
 

@@ -6,9 +6,11 @@ import assert from './helpers/dom-assert.mjs'
 import {
   SCAN_KIND_LABELS,
   defaultSelectedKeys,
+  scanAllSelected,
   scanFailureText,
   scanGroups,
   scanImportFailureText,
+  scanSelectableKeys,
   scanStatusText,
 } from '../src/model/scan-view.js'
 import { createEditorView } from '../src/client-editor-view.js'
@@ -76,12 +78,55 @@ test('分组:固定顺序覆盖全部已知类型', () => {
   assert.deepEqual(groups.map(group => group.label), Object.values(SCAN_KIND_LABELS))
 })
 
-test('状态文案:统计建议与已选,截断时追加说明,空值安全', () => {
+test('状态文案:统计建议、已存在与已选,截断时追加说明,空值安全', () => {
   const result = { suggestions: [{ key: 'a' }, { key: 'b' }], truncated: false }
-  assert.equal(scanStatusText(result, 1), '扫描到 2 条建议 · 已选 1 条')
-  assert.equal(scanStatusText({ ...result, truncated: true }, 2), '扫描到 2 条建议 · 已选 2 条 · 结果被截断，已省略部分工程')
-  assert.equal(scanStatusText(null, undefined), '扫描到 0 条建议 · 已选 0 条')
-  assert.equal(scanStatusText({ suggestions: [] }, -1), '扫描到 0 条建议 · 已选 0 条')
+  assert.equal(scanStatusText(result, 1), '扫描到 2 条建议 · 已存在 0 条 · 已选 1 条')
+  assert.equal(scanStatusText({
+    suggestions: [{ key: 'a' }, { key: 'b', existing: true }],
+    truncated: true,
+  }, 1), '扫描到 2 条建议 · 已存在 1 条 · 已选 1 条 · 结果被截断，已省略部分工程')
+  assert.equal(scanStatusText(null, undefined), '扫描到 0 条建议 · 已存在 0 条 · 已选 0 条')
+  assert.equal(scanStatusText({ suggestions: [] }, -1), '扫描到 0 条建议 · 已存在 0 条 · 已选 0 条')
+})
+
+test('状态文案:诊断提示只在对应计数大于零时追加,缺失字段保持原样', () => {
+  const base = { suggestions: [{ key: 'a' }], truncated: false }
+  const plain = '扫描到 1 条建议 · 已存在 0 条 · 已选 1 条'
+  assert.equal(scanStatusText(base, 1), plain, '没有 diagnostics 时保持原样')
+  assert.equal(scanStatusText({ ...base, diagnostics: {} }, 1), plain, '字段缺失保持原样')
+  assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 0, oversizedManifests: 0 } }, 1), plain)
+  assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 2, unreadableManifests: 0, oversizedManifests: 0 } }, 1),
+    `${plain} · 部分目录或清单无法读取`)
+  assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 1, oversizedManifests: 0 } }, 1),
+    `${plain} · 部分目录或清单无法读取`)
+  assert.equal(scanStatusText({ ...base, diagnostics: { unreadableDirs: 0, unreadableManifests: 0, oversizedManifests: 3 } }, 1),
+    `${plain} · 部分清单超出大小上限`)
+  assert.equal(scanStatusText({
+    ...base,
+    truncated: true,
+    diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1 },
+  }, 1), `${plain} · 结果被截断，已省略部分工程 · 部分目录或清单无法读取 · 部分清单超出大小上限`)
+  assert.equal(scanStatusText({ ...base, diagnostics: null }, 1), plain)
+})
+
+test('全选:只取未存在项的 key,全部选中判定忽略已存在项', () => {
+  const result = {
+    suggestions: [
+      { key: 'a' },
+      { key: 'b', existing: true },
+      { key: 'c', selected: false },
+      { key: 'a' },
+      { key: 'd', existing: false },
+      { label: '缺 key' },
+    ],
+  }
+  assert.deepEqual(scanSelectableKeys(result), ['a', 'c', 'd'])
+  assert.deepEqual(scanSelectableKeys(null), [])
+  assert.equal(scanAllSelected(result, new Set(['a', 'c'])), false)
+  assert.equal(scanAllSelected(result, new Set(['a', 'c', 'd'])), true)
+  assert.equal(scanAllSelected(result, new Set(['a', 'c', 'd', 'b'])), true, '已存在项不参与判定')
+  assert.equal(scanAllSelected(result, ['a', 'c', 'd']), true)
+  assert.equal(scanAllSelected({ suggestions: [{ key: 'b', existing: true }] }, new Set(['b'])), false, '无可选时不算全选')
 })
 
 test('导入失败文案:常见原因映射为可读中文,未知原因带原因与代号', () => {
@@ -240,7 +285,7 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
     const panel = view.container.querySelector('[data-role="editor-scan"]')
     assert.ok(panel !== null, '扫描面板存在')
     assert.equal(panel.querySelector('.rd-editor__detail-title').textContent, '扫描工作区')
-    assert.match(panel.textContent, /扫描到 3 条建议 · 已选 1 条 · 结果被截断，已省略部分工程/)
+    assert.match(panel.textContent, /扫描到 3 条建议 · 已存在 1 条 · 已选 1 条 · 结果被截断，已省略部分工程/)
     assert.deepEqual([...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['node', 'python'])
     assert.equal(panel.querySelector('[data-scan-checkbox="node:app"]').checked, true)
     assert.equal(panel.querySelector('[data-scan-checkbox="py:svc"]').checked, false)

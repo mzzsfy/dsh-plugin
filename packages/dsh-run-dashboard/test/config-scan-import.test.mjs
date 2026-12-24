@@ -9,6 +9,8 @@ import { join } from 'node:path'
 
 import { createConfigEditor, SCAN_IMPORT_MAX_KEYS } from '../src/lib/config-editor.mjs'
 import { digestOfConfig, semanticKeyOf, semanticKeyOfConfig, semanticKeyOfTask } from '../src/lib/config-task.mjs'
+import { scanProject } from '../src/lib/project-scan.mjs'
+import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { withRouteGate } from '../src/route-gate.mjs'
 import { API_PREFIX, createRouter, ROUTES } from '../src/routes.mjs'
 
@@ -40,6 +42,14 @@ const withWorkspace = async (fn, { scripts, settings, onWorkspace } = {}) => {
 const tasksOf = async (workspace) => JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
 const supplementOf = async (workspace) => JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
 const isRootCwd = (suggestion) => suggestion?.options?.cwd === null || suggestion?.options?.cwd === '${workspaceFolder}'
+const raceWithTimeout = (promise, ms) => new Promise((resolve) => {
+  const timer = setTimeout(resolve, ms)
+  const done = () => {
+    clearTimeout(timer)
+    resolve()
+  }
+  promise.then(done, done)
+})
 
 const scripts = { dev: 'node server.js', build: 'node build.js' }
 
@@ -89,6 +99,71 @@ test('扫描:建议带存在与默认选中标注', async () => {
   )
 })
 
+test('扫描:诊断、摘要与预算字段在标注后仍原样保留', async () => {
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const raw = await scanProject(workspace, { maxSuggestions: 1 })
+      const result = await editor.scanProjects({ options: { maxSuggestions: 1 } })
+      assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(result.truncated, true)
+      assert.equal(result.limits.maxSuggestions, 1)
+      assert.deepEqual(result.summary, raw.summary)
+      assert.equal(result.suggestions.length, 1)
+      assert.equal(result.workspace, raw.workspace)
+    },
+    { scripts },
+  )
+})
+
+test('扫描与导入并发:扫描不读到半成品,最终标注收敛为已存在', async () => {
+  let releaseSettings
+  let notifyEntered
+  const enteredSettings = new Promise((resolve) => {
+    notifyEntered = resolve
+  })
+  const settingsGate = new Promise((resolve) => {
+    releaseSettings = resolve
+  })
+  let delayed = false
+  const settings = async () => {
+    if (delayed === false) {
+      delayed = true
+      notifyEntered()
+      await settingsGate
+    }
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ editor }) => {
+      const scanned = await editor.scanProjects()
+      const keys = scanned.suggestions.map((suggestion) => suggestion.key)
+      const importing = editor.importScan({ keys })
+      await enteredSettings
+      const scanning = editor.scanProjects()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      releaseSettings()
+      const [imported, during] = await Promise.all([importing, scanning])
+      assert.equal(imported.ok, true, JSON.stringify(imported))
+      assert.equal(imported.added, keys.length)
+      assert.equal(during.ok, true, JSON.stringify(during))
+      assert.equal(during.suggestions.length, keys.length)
+      for (const suggestion of during.suggestions) {
+        assert.equal(typeof suggestion.existing, 'boolean')
+        assert.equal(suggestion.selected, suggestion.existing === false)
+      }
+      const final = await editor.scanProjects()
+      for (const suggestion of final.suggestions) {
+        assert.equal(suggestion.existing, true)
+        assert.equal(suggestion.selected, false)
+      }
+    },
+    { scripts, settings },
+  )
+})
+
 test('扫描:同语义配置存在时标注为已存在且不默认选中', async () => {
   await withWorkspace(
     async ({ editor }) => {
@@ -120,6 +195,32 @@ test('扫描:账本损坏时与打开编辑器返回同一套错误态', async (
     assert.equal(scanned.code, 'config/corrupted')
     assert.equal(scanned.code, opened.code)
     assert.equal(scanned.reason, opened.reason)
+  })
+})
+
+test('导入:账本损坏时按 config/corrupted 拒绝且不写补充文件', async () => {
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const raw = await scanProject(workspace)
+      await writeFile(join(workspace, '.vscode', 'tasks.json'), '{ invalid', 'utf8')
+      const result = await editor.importScan({ keys: [raw.suggestions[0].key] })
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'config/corrupted')
+      await assert.rejects(readFile(join(workspace, '.vscode', 'dsh-tasks.json')))
+    },
+    { scripts },
+  )
+})
+
+test('扫描与导入:工作区不可用时返回 workspace/unavailable', async () => {
+  await withWorkspace(async ({ editor, workspace }) => {
+    const missing = join(workspace, 'missing-workspace')
+    const scanned = await editor.scanProjects({ workspace: missing })
+    assert.equal(scanned.ok, false)
+    assert.equal(scanned.code, 'workspace/unavailable')
+    const imported = await editor.importScan({ workspace: missing, keys: ['missing-workspace-key'] })
+    assert.equal(imported.ok, false)
+    assert.equal(imported.code, 'workspace/unavailable')
   })
 })
 
@@ -204,6 +305,20 @@ test('导入:批量新增多条配置并同步写入两个文件', async () => {
         assert.equal(copy.command, suggestion.command)
         assert.equal(copy.options?.cwd ?? null, suggestion.options?.cwd ?? null)
       }
+    },
+    { scripts },
+  )
+})
+
+test('导入:无 txn 账本的首次写入不带版本检查,成功后产生 txn', async () => {
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const scanned = await editor.scanProjects()
+      const imported = await editor.importScan({ keys: [scanned.suggestions[0].key] })
+      assert.equal(imported.ok, true, JSON.stringify(imported))
+      assert.equal(imported.added, 1)
+      assert.equal(imported.revision, 1)
+      assert.equal((await supplementOf(workspace)).txn.seq, imported.revision)
     },
     { scripts },
   )
@@ -425,6 +540,55 @@ test('导入:中途保存失败保留已写入项并返回 added/skipped/configI
   )
 })
 
+test('导入:快照后外部并发写入时按 revision-mismatch 冲突且不写入', async () => {
+  const settings = async () => ({
+    ok: true,
+    settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+  })
+  await withWorkspace(
+    async ({ workspace }) => {
+      const store = createWorkspaceStore({ dataDir: join(workspace, '.scan-data'), settings })
+      const external = createConfigEditor({ workspace, settings, orphanIds: () => new Set(), store })
+      const seeded = await external.saveConfiguration({
+        mode: 'create',
+        configuration: { label: '种子配置', command: 'echo', args: ['seed'] },
+      })
+      assert.equal(seeded.ok, true, JSON.stringify(seeded))
+      assert.equal(typeof seeded.revision, 'number')
+
+      const target = (await scanProject(workspace)).suggestions[0]
+      let injected = false
+      const wrapped = {
+        inspectLocked: async (ws, fn) => {
+          const snapshot = await store.inspectLocked(ws, fn)
+          if (injected === false) {
+            injected = true
+            const saved = await external.saveConfiguration({
+              mode: 'create',
+              configuration: { label: '外部并发写入', command: 'echo', args: ['external'] },
+            })
+            assert.equal(saved.ok, true, JSON.stringify(saved))
+          }
+          return snapshot
+        },
+        transact: (ws, fn) => store.transact(ws, fn),
+      }
+      const editor = createConfigEditor({ workspace, settings, orphanIds: () => new Set(), store: wrapped })
+      const imported = await editor.importScan({ keys: [target.key] })
+      assert.equal(injected, true)
+      assert.equal(imported.ok, false, JSON.stringify(imported))
+      assert.equal(imported.code, 'config/conflict')
+      assert.equal(imported.reason, 'revision-mismatch')
+      assert.equal(imported.added, 0)
+      assert.deepEqual(imported.configIds, [])
+      const configs = (await supplementOf(workspace)).configs
+      assert.equal(configs.length, 2)
+      assert.equal(configs.some((config) => config.label === target.label), false)
+    },
+    { scripts },
+  )
+})
+
 test('导入:并发写入两个不同建议都成功且不互相阻塞', async () => {
   await withWorkspace(
     async ({ editor, workspace }) => {
@@ -440,6 +604,221 @@ test('导入:并发写入两个不同建议都成功且不互相阻塞', async (
       assert.equal((await supplementOf(workspace)).configs.length, 2)
     },
     { scripts },
+  )
+})
+
+test('导入:并发导入相同 keys 串行执行,一次新增一次跳过', async () => {
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const scanned = await editor.scanProjects()
+      const keys = scanned.suggestions.map((suggestion) => suggestion.key)
+      const results = await Promise.all([
+        editor.importScan({ keys }),
+        editor.importScan({ keys }),
+      ])
+      for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(results.reduce((sum, result) => sum + result.added, 0), keys.length)
+      assert.equal(results.reduce((sum, result) => sum + result.skipped, 0), keys.length)
+      assert.equal((await tasksOf(workspace)).tasks.length, keys.length)
+      assert.equal((await supplementOf(workspace)).configs.length, keys.length)
+    },
+    { scripts },
+  )
+})
+
+test('导入:并发导入重叠 keys 时按先完成者新增,后完成者跳过重叠项', async () => {
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const scanned = await editor.scanProjects()
+      const [first, second] = scanned.suggestions
+      const results = await Promise.all([
+        editor.importScan({ keys: [first.key, second.key] }),
+        editor.importScan({ keys: [second.key] }),
+      ])
+      for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(results.reduce((sum, result) => sum + result.added, 0), 2)
+      assert.equal(results.reduce((sum, result) => sum + result.skipped, 0), 1)
+      assert.equal((await tasksOf(workspace)).tasks.length, 2)
+      assert.equal((await supplementOf(workspace)).configs.length, 2)
+    },
+    { scripts },
+  )
+})
+
+test('导入:同进程不同编辑器对同一工作区串行,不并发进入写入', async () => {
+  let active = 0
+  let maxActive = 0
+  let entered = 0
+  let secondEntered
+  const secondEnteredPromise = new Promise((resolve) => {
+    secondEntered = resolve
+  })
+  const settings = async () => {
+    active += 1
+    maxActive = Math.max(maxActive, active)
+    entered += 1
+    if (entered === 1) {
+      await raceWithTimeout(secondEnteredPromise, 200)
+    } else {
+      secondEntered()
+    }
+    active -= 1
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ workspace }) => {
+      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
+      const second = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
+      const scanned = await first.scanProjects()
+      const key = scanned.suggestions[0].key
+      const results = await Promise.all([
+        first.importScan({ keys: [key] }),
+        second.importScan({ keys: [key] }),
+      ])
+      for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(entered, 1)
+      assert.equal(maxActive, 1)
+      assert.equal(results.reduce((sum, result) => sum + result.added, 0), 1)
+      assert.equal(results.reduce((sum, result) => sum + result.skipped, 0), 1)
+    },
+    { scripts },
+  )
+})
+
+test('导入:同一工作区的 ws 与 ws/. 视为同键并串行导入', async () => {
+  let active = 0
+  let maxActive = 0
+  let entered = 0
+  let secondEntered
+  const secondEnteredPromise = new Promise((resolve) => {
+    secondEntered = resolve
+  })
+  const settings = async () => {
+    active += 1
+    maxActive = Math.max(maxActive, active)
+    entered += 1
+    if (entered === 1) {
+      await raceWithTimeout(secondEnteredPromise, 200)
+    } else {
+      secondEntered()
+    }
+    active -= 1
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ workspace }) => {
+      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
+      const second = createConfigEditor({ workspace: `${workspace}/.`, settings, orphanIds: () => new Set() })
+      const scanned = await first.scanProjects()
+      const key = scanned.suggestions[0].key
+      const results = await Promise.all([
+        first.importScan({ keys: [key] }),
+        second.importScan({ keys: [key] }),
+      ])
+      for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(entered, 1)
+      assert.equal(maxActive, 1)
+      assert.equal(results.reduce((sum, result) => sum + result.added, 0), 1)
+      assert.equal(results.reduce((sum, result) => sum + result.skipped, 0), 1)
+      assert.equal((await supplementOf(workspace)).configs.length, 1)
+    },
+    { scripts },
+  )
+})
+
+test('导入:注入工作区存储时并发导入相同 keys 仍串行', async () => {
+  const settings = async () => ({
+    ok: true,
+    settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+  })
+  await withWorkspace(
+    async ({ workspace }) => {
+      const store = createWorkspaceStore({ dataDir: join(workspace, '.scan-data'), settings })
+      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set(), store })
+      const second = createConfigEditor({ workspace, settings, orphanIds: () => new Set(), store })
+      const scanned = await first.scanProjects()
+      const keys = scanned.suggestions.map((suggestion) => suggestion.key)
+      const results = await Promise.all([
+        first.importScan({ keys }),
+        second.importScan({ keys }),
+      ])
+      for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(results.reduce((sum, result) => sum + result.added, 0), keys.length)
+      assert.equal(results.reduce((sum, result) => sum + result.skipped, 0), keys.length)
+      assert.equal((await supplementOf(workspace)).configs.length, keys.length)
+    },
+    { scripts },
+  )
+})
+
+test('导入:不同工作区的导入不互相排队', async () => {
+  let active = 0
+  let maxActive = 0
+  let entered = 0
+  let releaseBoth
+  const bothEntered = new Promise((resolve) => {
+    releaseBoth = resolve
+  })
+  const settings = async () => {
+    active += 1
+    maxActive = Math.max(maxActive, active)
+    entered += 1
+    if (entered === 2) releaseBoth()
+    await raceWithTimeout(bothEntered, 1000)
+    active -= 1
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ workspace }) => {
+      const secondWorkspace = join(workspace, '..', 'ws-second')
+      await mkdir(join(secondWorkspace, '.vscode'), { recursive: true })
+      await writeFile(join(secondWorkspace, 'package.json'), packageJsonOf(scripts), 'utf8')
+      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
+      const second = createConfigEditor({ workspace: secondWorkspace, settings, orphanIds: () => new Set() })
+      const firstScanned = await first.scanProjects()
+      const secondScanned = await second.scanProjects()
+      const results = await Promise.all([
+        first.importScan({ keys: [firstScanned.suggestions[0].key] }),
+        second.importScan({ keys: [secondScanned.suggestions[0].key] }),
+      ])
+      for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(entered, 2)
+      assert.equal(maxActive, 2)
+    },
+    { scripts },
+  )
+})
+
+test('导入:上一次导入抛错后链不堵死,后续导入继续执行', async () => {
+  let settingsCalls = 0
+  const settings = async () => {
+    settingsCalls += 1
+    if (settingsCalls === 1) throw new Error('settings failed')
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const scanned = await editor.scanProjects()
+      const key = scanned.suggestions[0].key
+      await assert.rejects(editor.importScan({ keys: [key] }), /settings failed/)
+      const retry = await editor.importScan({ keys: [key] })
+      assert.equal(retry.ok, true, JSON.stringify(retry))
+      assert.equal(retry.added, 1)
+      assert.equal((await supplementOf(workspace)).configs.length, 1)
+    },
+    { scripts, settings },
   )
 })
 
@@ -492,10 +871,17 @@ const withRouter = async (fn, { resolver, service }) => {
 
 test('路由:POST /configs/scan 与 /configs/import 转发到服务层', async () => {
   const calls = []
+  const scanPayload = {
+    ok: true,
+    suggestions: [],
+    summary: {},
+    truncated: false,
+    limits: { maxDepth: 8 },
+  }
   const service = {
     scanConfigProjects: async (args) => {
       calls.push(['scan', args])
-      return { ok: true, suggestions: [] }
+      return scanPayload
     },
     importConfigSuggestions: async (args) => {
       calls.push(['import', args])
@@ -505,7 +891,7 @@ test('路由:POST /configs/scan 与 /configs/import 转发到服务层', async (
   await withRouter(
     async ({ router, dir }) => {
       const scanned = await call(router, ROUTES.configScan)
-      assert.deepEqual(scanned, { ok: true, suggestions: [] })
+      assert.deepEqual(scanned, scanPayload)
       const imported = await call(router, ROUTES.configImport, { body: { keys: ['a', 'b'] } })
       assert.equal(imported.ok, true)
       assert.deepEqual(calls, [

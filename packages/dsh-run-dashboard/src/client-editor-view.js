@@ -20,7 +20,7 @@ import { formatArguments, parseArguments } from './model/argument-line.js'
 import { createSdkFields } from './client-sdk-fields.js'
 import { resolveSdkCommand } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
-import { scanGroups, scanStatusText } from './model/scan-view.js'
+import { scanAllSelected, scanGroups, scanSelectableKeys, scanStatusText } from './model/scan-view.js'
 
 // 重新加载是丢弃草稿的出口:第一次点击只在横幅上弹确认,确认后才调 onReload(r24 L227)
 const RELOAD_CONFIRM_TEXT = '确认重新加载？将丢弃未保存的修改'
@@ -90,17 +90,13 @@ function scanCommandPreview(suggestion) {
   return [command, ...args].filter(text => text !== '').join(' ')
 }
 
-function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onImport }) {
+function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onImport }) {
   const result = scan.result ?? null
   const selected = new Set(scan.selected ?? [])
   const groups = scanGroups(result)
-  const selectable = new Set()
-  for (const group of groups) {
-    for (const suggestion of group.suggestions) {
-      if (typeof suggestion.key === 'string' && suggestion.key !== '' && suggestion.existing !== true) selectable.add(suggestion.key)
-    }
-  }
+  const selectable = new Set(scanSelectableKeys(result))
   const selectedCount = [...selected].filter(key => selectable.has(key)).length
+  const allSelected = scanAllSelected(result, selected)
   const busy = scan.busy === true
   const loading = scan.loading === true
   const suggestions = []
@@ -161,7 +157,13 @@ function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onImport }) {
     h('div', { key: 'body', className: 'rd-editor__scan-body' }, [
       h('span', { key: 'status', className: 'rd-editor__scan-status', 'data-role': 'scan-status', role: 'status' },
         loading ? '正在扫描…' : scanStatusText(result, selectedCount)),
-      loading ? h('div', { key: 'loading', className: 'rd-editor__scan-loading' }, '正在扫描…') : null,
+      h('div', { key: 'toolbar', className: 'rd-editor__scan-toolbar' }, [
+        h('button', {
+          key: 'toggle-all', type: 'button', className: 'rd-button', 'data-role': 'scan-toggle-all',
+          disabled: loading || busy || selectable.size === 0,
+          onClick: () => onToggleAll?.(!allSelected),
+        }, allSelected ? '取消全选' : '全选'),
+      ]),
       scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null,
       scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null,
       ...suggestions,
@@ -618,7 +620,7 @@ export function createEditorView(h, hooks = {}) {
   const ProjectMappingPanel = createProjectMappingPanel(h, hooks)
   const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon })
   // 顶层不校验 hooks:裸装载(factory 没给真实 React)时不该在这里就炸
-  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanImport }) {
+  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanImport }) {
     const useState = hooks.useState
     if (typeof useState !== 'function') throw new Error('EditorView 需要注入 useState')
     const useEffect = hooks.useEffect
@@ -1082,7 +1084,7 @@ export function createEditorView(h, hooks = {}) {
     ]))
 
     const scanNode = activeScan
-      ? scanPanelNode(h, { scan: activeScan, onRescan: onScanRescan, onClose: onScanClose, onToggle: onScanToggle, onImport: onScanImport })
+      ? scanPanelNode(h, { scan: activeScan, onRescan: onScanRescan, onClose: onScanClose, onToggle: onScanToggle, onToggleAll: onScanToggleAll, onImport: onScanImport })
       : null
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
       h('div', { key: 'left', inert: deletion || managing || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),

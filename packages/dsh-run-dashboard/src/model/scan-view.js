@@ -83,11 +83,42 @@ export function scanGroups(result) {
   return groups
 }
 
+function diagnosticCount(value) {
+  if (Array.isArray(value)) return value.length
+  return typeof value === 'number' && value > 0 ? Math.floor(value) : 0
+}
+
+export function scanSelectableKeys(result) {
+  const keys = []
+  const seen = new Set()
+  for (const suggestion of suggestionsOf(result)) {
+    const key = keyOf(suggestion)
+    if (key === null || suggestion.existing === true || seen.has(key)) continue
+    seen.add(key)
+    keys.push(key)
+  }
+  return keys
+}
+
+export function scanAllSelected(result, selected) {
+  const keys = scanSelectableKeys(result)
+  if (keys.length === 0) return false
+  const chosen = selected instanceof Set ? selected : new Set(Array.isArray(selected) ? selected : [])
+  return keys.every(key => chosen.has(key))
+}
+
 export function scanStatusText(result, selectedCount) {
-  const total = suggestionsOf(result).length
+  const suggestions = suggestionsOf(result)
+  const total = suggestions.length
+  const existing = suggestions.filter(item => item.existing === true).length
   const selected = Number.isFinite(selectedCount) && selectedCount > 0 ? Math.floor(selectedCount) : 0
-  let text = `扫描到 ${total} 条建议 · 已选 ${selected} 条`
+  let text = `扫描到 ${total} 条建议 · 已存在 ${existing} 条 · 已选 ${selected} 条`
   if (result?.truncated === true) text += ' · 结果被截断，已省略部分工程'
+  const diagnostics = result?.diagnostics ?? null
+  if (diagnosticCount(diagnostics?.unreadableDirs) + diagnosticCount(diagnostics?.unreadableManifests) > 0) {
+    text += ' · 部分目录或清单无法读取'
+  }
+  if (diagnosticCount(diagnostics?.oversizedManifests) > 0) text += ' · 部分清单超出大小上限'
   return text
 }
 

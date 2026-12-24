@@ -7,6 +7,7 @@ import {
   WS_A,
   WS_B,
   SESSION_A,
+  SESSION_B,
   loadPlugin,
   scanOf,
   sessionsState,
@@ -41,7 +42,7 @@ async function waitFor(plugin, predicate, message, attempts = 40) {
   throw new Error(message)
 }
 
-function board({ scanFailure = null, importMode = 'normal' } = {}) {
+function board({ scanFailure = null, importMode = 'normal', diagnostics = null } = {}) {
   const state = { configs: [], revision: 3, nextId: 1 }
   const routes = ({ path, body }) => {
     if (path === '/scan') return scanOf('/work/a', state.configs, [], [])
@@ -55,8 +56,12 @@ function board({ scanFailure = null, importMode = 'normal' } = {}) {
       }
     }
     if (path === '/configs/scan') {
-      if (scanFailure !== null) return scanFailure
-      return { ok: true, workspace: '/work/a', suggestions: SUGGESTIONS, truncated: false, summary: {}, limits: {} }
+      const failure = typeof scanFailure === 'function' ? scanFailure() : scanFailure
+      if (failure !== null && failure !== undefined) return failure
+      return {
+        ok: true, workspace: '/work/a', suggestions: SUGGESTIONS, truncated: false,
+        diagnostics: diagnostics ?? undefined, summary: {}, limits: {},
+      }
     }
     if (path === '/configs/import') {
       const keys = JSON.parse(body ?? '{}').keys ?? []
@@ -109,7 +114,7 @@ const importCalls = (plugin) => plugin.calls.filter(call => call.path === '/conf
 const editorLoads = (plugin) => plugin.calls.filter(call => call.path === '/editor')
 
 test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后重读并选中新增配置、脏草稿禁用入口', async (t) => {
-  const fake = board()
+  const fake = board({ diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1 } })
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -127,7 +132,8 @@ test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后
   assert.equal(scanCall.method, 'POST')
   assert.equal(scanCall.body, undefined, '扫描请求不带请求体')
   assert.equal(scanCall.headers['x-dsh-workspace-id'], WS_A.workspaceId)
-  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /扫描到 4 条建议 · 已选 2 条/)
+  assert.equal(doc.querySelector('[data-role="scan-status"]').textContent,
+    '扫描到 4 条建议 · 已存在 1 条 · 已选 2 条 · 部分目录或清单无法读取 · 部分清单超出大小上限')
 
   assert.equal(controlOf(plugin, 'node:app').checked, true, '缺 selected 字段默认勾选')
   assert.equal(controlOf(plugin, 'py:svc').checked, true, 'selected=true 默认勾选')
@@ -270,6 +276,156 @@ test('真实接线:导入全部跳过保持扫描面板并提示没有新增配�
   assert.ok(doc.querySelector('.rd-editor') !== null)
 })
 
+test('真实接线:全选/取消全选、面板可访问性与焦点回归、loading 单行提示', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  const panel = doc.querySelector('[data-role="editor-scan"]')
+  assert.equal(panel.getAttribute('role'), 'dialog')
+  assert.equal(panel.getAttribute('aria-modal'), 'true')
+  assert.equal(doc.activeElement, panel, '打开后焦点进入扫描面板')
+
+  const toggleAll = () => doc.querySelector('[data-role="scan-toggle-all"]')
+  assert.equal(toggleAll().textContent, '全选')
+  await plugin.click(toggleAll())
+  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['go:tool', 'node:app', 'py:svc'])
+  assert.equal(controlOf(plugin, 'go:tool').checked, true)
+  assert.equal(controlOf(plugin, 'node:old').checked, false, '已存在项不参与全选')
+  assert.equal(controlOf(plugin, 'node:old').disabled, true)
+  assert.equal(toggleAll().textContent, '取消全选')
+  assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /已存在 1 条 · 已选 3 条/)
+  await plugin.click(toggleAll())
+  assert.equal(plugin.pageSession.editorScan.selected.size, 0)
+  assert.equal(controlOf(plugin, 'node:app').checked, false)
+  assert.equal(toggleAll().textContent, '全选')
+
+  const release = plugin.hold('/configs/scan')
+  await plugin.click(doc.querySelector('[data-role="scan-rescan"]'))
+  await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === true, '重扫未进入 loading')
+  assert.equal(toggleAll().disabled, true, 'loading 时禁用全选')
+  const loadingText = doc.querySelector('[data-role="editor-scan"]').textContent
+  assert.equal((loadingText.match(/正在扫描…/g) ?? []).length, 1, 'loading 只显示一行')
+  assert.equal(doc.querySelectorAll('.rd-editor__scan-loading').length, 0)
+  await plugin.React.act(async () => { release() })
+  await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false, '重扫未完成')
+
+  await plugin.keyDown(doc.body, 'Escape')
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+  assert.equal(doc.activeElement, doc.querySelector('[data-editor-action="scan"]'), '关闭后焦点回到扫描按钮')
+})
+
+test('真实接线:重扫失败清空旧结果并保留编辑器', async (t) => {
+  let failure = null
+  const fake = board({ scanFailure: () => failure })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  assert.ok(controlOf(plugin, 'node:app') !== null)
+  failure = { ok: false, code: 'config/corrupted', reason: 'broken-file' }
+  await plugin.click(doc.querySelector('[data-role="scan-rescan"]'))
+  await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false
+    && typeof plugin.pageSession.editorScan?.error === 'string', '重扫失败未落地')
+  assert.equal(doc.querySelectorAll('[data-scan-checkbox]').length, 0, '失败后旧结果清空')
+  assert.equal(doc.querySelectorAll('[data-role="scan-group"]').length, 0)
+  assert.ok(doc.querySelector('.rd-editor') !== null, '编辑器保留')
+  const alert = doc.querySelector('[data-role="scan-error"]')
+  assert.ok(alert !== null)
+  assert.equal(alert.getAttribute('role'), 'alert')
+  assert.match(alert.textContent, /配置文件损坏/)
+  assert.equal(alert.textContent.includes('config/corrupted'), false, '不展示内部代号')
+})
+
+test('真实接线:关闭编辑器清空扫描状态', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  assert.ok(doc.querySelector('[data-role="editor-scan"]') !== null)
+  await plugin.click(doc.querySelector('.rd-editor-close'))
+  await waitFor(plugin, () => plugin.pageSession.editorState === null
+    && plugin.pageSession.editorScan === null, '关闭编辑器后扫描状态仍在')
+  assert.equal(doc.querySelector('.rd-editor'), null)
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+})
+
+test('真实接线:编辑器重新加载清空扫描状态', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  // 构造冲突横幅以走编辑器的重新加载出口
+  plugin.pageSession.editorState = {
+    ...plugin.pageSession.editorState,
+    saveError: { kind: 'conflict' },
+    conflict: { rounds: 2 },
+  }
+  await plugin.click(controlOf(plugin, 'py:svc'))
+  const reload = doc.querySelector('.rd-editor__banner-action--reload')
+  assert.ok(reload !== null, '冲突横幅提供重新加载')
+  await plugin.click(reload)
+  const confirm = doc.querySelector('.rd-editor-reload-confirm')
+  assert.ok(confirm !== null, '重新加载先二次确认')
+  await plugin.click(confirm)
+  await waitFor(plugin, () => plugin.pageSession.editorState === null
+    && plugin.pageSession.editorScan === null, '重新加载后扫描状态仍在')
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+  assert.equal(doc.querySelector('.rd-editor'), null)
+})
+
+test('真实接线:切换工作区重新应用后清空扫描状态', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  assert.ok(doc.querySelector('[data-role="editor-scan"]') !== null)
+  await plugin.React.act(async () => {
+    plugin.snapshots.sessions.set(sessionsState(SESSION_B))
+    plugin.teardown()
+    plugin.exports.apply(plugin.ctx)
+  })
+  await plugin.refresh()
+  assert.equal(plugin.pageSession.editorState, null)
+  assert.equal(plugin.pageSession.editorScan, null)
+  assert.equal(doc.querySelector('.rd-editor'), null)
+  assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
+})
+
 test('真实接线:导入 busy 时 Esc 不关扫描,放行后完成导入', async (t) => {
   const fake = board()
   const plugin = await loadPlugin({
@@ -288,6 +444,7 @@ test('真实接线:导入 busy 时 Esc 不关扫描,放行后完成导入', asyn
   assert.equal(doc.querySelector('[data-role="scan-import"]').disabled, true)
   assert.equal(doc.querySelector('[data-role="scan-close"]').disabled, true)
   assert.equal(doc.querySelector('[data-role="scan-rescan"]').disabled, true)
+  assert.equal(doc.querySelector('[data-role="scan-toggle-all"]').disabled, true)
   assert.equal(controlOf(plugin, 'node:app').disabled, true)
 
   await plugin.keyDown(doc.body, 'Escape')

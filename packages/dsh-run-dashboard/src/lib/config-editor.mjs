@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { diffSnapshot, generateCopyName, ledgerSemantics, normalizeName, planOverwrite, resolveTaskLabel, taskSemantics } from '../editor-util.js'
 import { rebuildTasksFile, renameTaskLabels, rewriteTasks } from './config-projection.mjs'
@@ -38,6 +38,24 @@ export const ERR = Object.freeze({
 
 // 单次导入 key 上限:与一次默认扫描最多产出的建议数一致
 export const SCAN_IMPORT_MAX_KEYS = SCAN_MAX_SUGGESTIONS
+
+// 同一工作区的导入整批串行;单项异常只影响本次,后续导入继续排队
+const importQueueKeyOf = (workspace) => {
+  const normalized = resolve(String(workspace ?? '')).replace(/[\\/]+$/, '')
+  return process.platform === 'win32' ? normalized.replace(/\\/g, '/').toLowerCase() : normalized
+}
+const importQueues = new Map()
+function queueImport(workspace, run) {
+  const key = importQueueKeyOf(workspace)
+  const previous = importQueues.get(key) ?? Promise.resolve()
+  const current = previous.then(() => run())
+  const settled = current.then(() => undefined, () => undefined)
+  importQueues.set(key, settled)
+  void settled.then(() => {
+    if (importQueues.get(key) === settled) importQueues.delete(key)
+  })
+  return current
+}
 
 // 字段级校验的固定顺序(第 12 节):多个字段同时不合法时只报第一个
 export const FIELD_ORDER = Object.freeze([
@@ -1425,6 +1443,10 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     }
     // 同一个 key 只代表一条建议;重复键按首次出现去重,不计入 skipped
     const selectedKeys = [...new Set(keys)]
+    return await queueImport(ws, () => runImportScan(ws, selectedKeys))
+  }
+
+  async function runImportScan(ws, selectedKeys) {
     // 重新扫描一次:只信任此刻工作区里仍存在的建议
     const scanned = await scanProject(ws)
     if (scanned.ok !== true) return scanned

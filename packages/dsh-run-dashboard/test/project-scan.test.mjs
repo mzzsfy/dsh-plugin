@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -26,6 +26,14 @@ async function workspace(t, files = {}) {
 
 function assertProjection(result) {
   assert.equal(result.ok, true)
+  assert.deepEqual(Object.keys(result.diagnostics).sort(), [
+    'oversizedManifests',
+    'unreadableDirs',
+    'unreadableManifests',
+  ])
+  for (const count of Object.values(result.diagnostics)) {
+    assert.ok(Number.isInteger(count) && count >= 0)
+  }
   const keys = new Set()
   const summary = {}
   for (const suggestion of result.suggestions) {
@@ -196,6 +204,74 @@ test('Python 根继承不扫描虚拟环境与依赖目录', async (t) => {
   )
 })
 
+test('Python 声明入口点、setup.cfg 与 Pipfile 标记', async (t) => {
+  const root = await workspace(t, {
+    'declared/pyproject.toml': `[project]
+name = "demo"
+[project.scripts]
+demo = "demo.cli:main"
+nested = "demo.cli:Runner.run"
+broken = "not-a-ref"
+`,
+    'declared/setup.py': `from setuptools import setup
+setup(entry_points={'console_scripts': [
+    'legacy=demo.cli:main',
+]})
+`,
+    'declared/setup.cfg': `[options.entry_points]
+console_scripts =
+    configured = demo.cli:main
+gui_scripts =
+    ignored = demo.gui:main
+`,
+    'broken/setup.py': `setup(entry_points={'console_scripts': [unterminated`,
+    'broken/setup.cfg': `[options.entry_points]
+console_scripts =
+    = broken
+`,
+    'pipfile-app/Pipfile': '[packages]\n',
+    'pipfile-app/pkg/__main__.py': '',
+    'setupcfg-app/setup.cfg': '[metadata]\nname = demo\n',
+    'setupcfg-app/pkg/__main__.py': '',
+    'poetry-app/pyproject.toml': `[tool.poetry]
+name = "poetry-demo"
+[tool.poetry.scripts]
+poem = "poetry_demo.cli:main"
+`,
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { python: 7 })
+  const entries = new Map(
+    result.suggestions
+      .filter((item) => item.args[0] === '-c')
+      .map((item) => [item.key, item]),
+  )
+  assert.equal(entries.size, 5)
+  const demo = entries.get('python:declared/pyproject.toml:entry:demo')
+  assert.deepEqual(demo.args, ['-c', 'from demo.cli import main; main()'])
+  assert.equal(demo.source, 'declared/pyproject.toml')
+  assert.equal(demo.label, 'Python: console script demo (declared)')
+  assert.deepEqual(
+    entries.get('python:declared/pyproject.toml:entry:nested').args,
+    ['-c', 'from demo.cli import Runner; Runner.run()'],
+  )
+  assert.equal(entries.has('python:declared/setup.py:entry:legacy'), true)
+  assert.equal(entries.has('python:declared/setup.cfg:entry:configured'), true)
+  assert.equal(entries.has('python:declared/pyproject.toml:entry:broken'), false)
+  assert.equal(entries.has('python:declared/setup.cfg:entry:ignored'), false)
+  const poem = entries.get('python:poetry-app/pyproject.toml:entry:poem')
+  assert.deepEqual(poem.args, ['-c', 'from poetry_demo.cli import main; main()'])
+  assert.equal(poem.source, 'poetry-app/pyproject.toml')
+  const modules = result.suggestions.filter((item) => item.args[0] === '-m')
+  assert.deepEqual(
+    modules.map((item) => [item.args, item.options.cwd]).sort(),
+    [
+      [['-m', 'pkg'], '${workspaceFolder}/pipfile-app'],
+      [['-m', 'pkg'], '${workspaceFolder}/setupcfg-app'],
+    ].sort(),
+  )
+})
+
 test('Go 多入口、嵌套模块归属与 ignore 工具文件', async (t) => {
   const root = await workspace(t, {
     'go.mod': 'module example.com/app\n\ngo 1.22\n',
@@ -256,6 +332,48 @@ test('Rust 根二进制与 src/bin 入口', async (t) => {
   assert.ok(result.suggestions.every((item) => item.source === 'crate/Cargo.toml'))
 })
 
+test('Rust 目录型 bin 与 Cargo.toml [[bin]] 自定义入口', async (t) => {
+  const root = await workspace(t, {
+    'crate/Cargo.toml': `[package]
+name = "crate"
+version = "0.1.0"
+
+[[bin]]
+name = "custom"
+path = "src/tools/custom.rs"
+
+[[bin]]
+name = "tool"
+path = "src/bin/tool.rs"
+
+[[bin]]
+name = "missing"
+path = "src/tools/missing.rs"
+
+[[bin]]
+name = "outside"
+path = "../../outside.rs"
+`,
+    'crate/src/main.rs': 'fn main() {}\n',
+    'crate/src/bin/tool.rs': 'fn main() {}\n',
+    'crate/src/bin/dirbin/main.rs': 'fn main() {}\n',
+    'crate/src/tools/custom.rs': 'fn main() {}\n',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { rust: 4 })
+  assert.deepEqual(
+    result.suggestions.map((item) => item.args).sort(),
+    [
+      ['run'],
+      ['run', '--bin', 'custom'],
+      ['run', '--bin', 'dirbin'],
+      ['run', '--bin', 'tool'],
+    ].sort(),
+  )
+  assert.equal(result.suggestions.some((item) => item.args.includes('missing')), false)
+  assert.equal(result.suggestions.some((item) => item.args.includes('outside')), false)
+})
+
 test('Java Spring Boot 识别主入口并继承 Gradle 插件作用域', async (t) => {
   const root = await workspace(t, {
     'maven-parent/pom.xml': `<project>
@@ -269,12 +387,14 @@ test('Java Spring Boot 识别主入口并继承 Gradle 插件作用域', async (
         <artifactId>spring-boot-maven-plugin</artifactId>
       </plugin></plugins></build>
     </project>`,
+    'maven-app/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
     'maven-aggregator/pom.xml': `<project>
       <packaging>pom</packaging>
       <build><plugins><plugin>
         <artifactId>spring-boot-maven-plugin</artifactId>
       </plugin></plugins></build>
     </project>`,
+    'maven-aggregator/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
     'maven-comment/pom.xml': `<project><!-- <artifactId>spring-boot-maven-plugin</artifactId> --></project>`,
     'gradle-app/build.gradle': `plugins { id 'org.springframework.boot' version '3.2.0' }`,
     'gradle-app/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
@@ -330,6 +450,291 @@ subprojects { apply plugin: 'org.springframework.boot' }`,
   assert.equal(cwds.includes('${workspaceFolder}/gradle-no-main'), false)
 })
 
+test('Maven 仅按父链继承插件，modules 不兜底', async (t) => {
+  const root = await workspace(t, {
+    'maven-chain/pom.xml': `<project>
+      <packaging>pom</packaging>
+      <modules>
+        <module>platform</module>
+        <module>module-only</module>
+      </modules>
+      <build><plugins><plugin>
+        <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin></plugins></build>
+    </project>`,
+    'maven-chain/src/main/java/Root.java': '@SpringBootApplication\nclass Root {}\n',
+    'maven-chain/platform/pom.xml': `<project>
+      <parent>
+        <groupId>demo</groupId>
+        <artifactId>root</artifactId>
+        <version>1</version>
+      </parent>
+      <packaging>pom</packaging>
+      <modules><module>app</module></modules>
+    </project>`,
+    'maven-chain/platform/src/main/java/Platform.java': '@SpringBootApplication\nclass Platform {}\n',
+    'maven-chain/platform/app/pom.xml': `<project>
+      <parent>
+        <groupId>demo</groupId>
+        <artifactId>platform</artifactId>
+        <version>1</version>
+      </parent>
+    </project>`,
+    'maven-chain/platform/app/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
+    'maven-chain/module-only/pom.xml': '<project></project>',
+    'maven-chain/module-only/src/main/java/Module.java': 'public class Module { public static void main(String[] args) {} }\n',
+    'maven-chain/no-plugin/pom.xml': '<project></project>',
+    'maven-chain/no-plugin/src/main/java/NoPlugin.java': 'public class NoPlugin { public static void main(String[] args) {} }\n',
+    'maven-chain/no-main/pom.xml': `<project>
+      <parent>
+        <groupId>demo</groupId>
+        <artifactId>root</artifactId>
+        <version>1</version>
+      </parent>
+    </project>`,
+    'maven-chain/no-main/src/main/java/NoMain.java': 'class NoMain {}\n',
+    'maven-chain/comment-main/pom.xml': `<project>
+      <parent>
+        <groupId>demo</groupId>
+        <artifactId>root</artifactId>
+        <version>1</version>
+      </parent>
+    </project>`,
+    'maven-chain/comment-main/src/main/java/Comment.java': `// @SpringBootApplication
+class Comment {
+  // public static void main(String[] args) {}
+}
+`,
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { java: 1 })
+  assert.deepEqual(
+    result.suggestions.map((item) => item.options.cwd).sort(),
+    ['${workspaceFolder}/maven-chain/platform/app'],
+  )
+  for (const suggestion of result.suggestions) {
+    assert.equal(suggestion.command, 'mvn')
+    assert.deepEqual(suggestion.args, ['-q', 'spring-boot:run'])
+  }
+})
+
+test('Maven parent 与 Cargo bin 路径拒绝工作区外文件', async (t) => {
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-project-scan-outside-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  const outsidePom = join(outside, 'pom.xml')
+  const outsideRs = join(outside, 'escape.rs')
+  await writeFile(outsidePom, `<project><build><plugins><plugin>
+    <artifactId>spring-boot-maven-plugin</artifactId>
+  </plugin></plugins></build></project>`)
+  await writeFile(outsideRs, 'fn main() {}\n')
+  const root = await workspace(t, {
+    'app/pom.xml': `<project><parent><relativePath>${outsidePom.replace(/\\/g, '/')}</relativePath></parent></project>`,
+    'app/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
+    'crate/Cargo.toml': `[package]
+name = "crate"
+[[bin]]
+name = "escape"
+path = "${outsideRs.replace(/\\/g, '/')}"
+`,
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Maven modules 超过解析上限时置 truncated', async (t) => {
+  const modules = Array.from({ length: 129 }, (_, index) => `<module>m${index}</module>`).join('')
+  const root = await workspace(t, {
+    'huge/pom.xml': `<project><modules>${modules}</modules></project>`,
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Maven parent 链超过深度上限时置 truncated', async (t) => {
+  const files = {}
+  for (let index = 0; index < 10; index += 1) {
+    const parent = index < 9
+      ? `<parent><relativePath>../d${index + 1}/pom.xml</relativePath></parent>`
+      : ''
+    const plugin = index === 9
+      ? `<build><plugins><plugin>
+        <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin></plugins></build>`
+      : ''
+    files[`deep/d${index}/pom.xml`] = `<project>${parent}${plugin}</project>`
+  }
+  files['deep/d0/src/main/java/App.java'] = 'public class App { public static void main(String[] args) {} }\n'
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口忽略字符串字面量但保留字符串外代码', async (t) => {
+  const root = await workspace(t, {
+    'declared/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'declared/src/main/java/Strings.java': `class Strings {
+  String annotation = "@SpringBootApplication";
+  String main = "static void main(String[] args) {}";
+  String spring = "SpringApplication.run(Strings.class, args);";
+  String groovy = "def main() {}";
+  String kotlin = "fun main() {}";
+}
+`,
+    'real/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'real/src/main/java/Real.java': `class Real {
+  String fake = "static void main(String[] args) {}";
+  // static void main(String[] args) {}
+  public static void main(String[] args) {}
+}
+`,
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { java: 1 })
+  assert.equal(result.suggestions[0].options.cwd, '${workspaceFolder}/real')
+})
+
+test('Java 主入口探测文件预算耗尽时不再静默漏报', async (t) => {
+  const files = {
+    'budget/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+  }
+  for (let i = 0; i < 200; i += 1) {
+    files[`budget/src/main/java/A${String(i).padStart(3, '0')}.java`] = 'class Filler {}\n'
+  }
+  files['budget/src/main/java/ZMain.java'] = 'public class ZMain { public static void main(String[] args) {} }\n'
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口探测目录预算耗尽时不再静默漏报', async (t) => {
+  const files = {
+    'budget-dirs/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'budget-dirs/src/main/java/z-main/Main.java': 'public class Main { public static void main(String[] args) {} }\n',
+  }
+  for (let index = 0; index < 200; index += 1) {
+    files[`budget-dirs/src/main/java/d${String(index).padStart(3, '0')}/.keep`] = ''
+  }
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口探测深度预算耗尽时不再静默漏报', async (t) => {
+  const root = await workspace(t, {
+    'budget-depth/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'budget-depth/src/main/java/d0/d1/d2/d3/d4/d5/d6/d7/d8/Main.java':
+      'public class Main { public static void main(String[] args) {} }\n',
+  })
+  const result = await scanOk(root, { maxDepth: 20 })
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Gradle settings include、定向作用域与 application 插件', async (t) => {
+  const root = await workspace(t, {
+    'gradle-settings/settings.gradle': `rootProject.name = 'multi'
+include ':app',
+        ':service:api'
+`,
+    'gradle-settings/build.gradle': `project(':app') {
+  apply plugin: 'org.springframework.boot'
+}
+project(':service:api') {
+  apply plugin: 'application'
+  application { mainClass = 'com.example.Api' }
+}
+`,
+    'gradle-settings/app/build.gradle': '',
+    'gradle-settings/app/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
+    'gradle-settings/service/build.gradle': '',
+    'gradle-settings/service/api/build.gradle': '',
+    'gradle-settings/service/api/src/main/java/Api.java': 'public class Api { public static void main(String[] args) {} }\n',
+    'gradle-settings/not-included/build.gradle': `plugins { id 'org.springframework.boot' version '3.2.0' }`,
+    'gradle-settings/not-included/src/main/java/NotIncluded.java': '@SpringBootApplication\nclass NotIncluded {}\n',
+    'gradle-app/build.gradle': `plugins { id 'application' }
+application { mainClass = 'com.example.App' }
+`,
+    'gradle-app/src/main/java/App.java': 'public class App { public static void main(String[] args) {} }\n',
+    'gradle-app-no-main/build.gradle': `plugins { id 'application' }
+application { mainClass = 'com.example.App' }
+`,
+    'gradle-app-no-main/src/main/java/Lib.java': 'class Lib {}\n',
+    'gradle-app-no-class/build.gradle': `plugins { id 'application' }`,
+    'gradle-app-no-class/src/main/java/App.java': 'public class App { public static void main(String[] args) {} }\n',
+    'gradle-app-kts/build.gradle.kts': `plugins { id("application") }
+application { mainClass.set("com.example.Main") }
+`,
+    'gradle-app-kts/src/main/kotlin/Main.kt': 'fun main() {}\n',
+    'gradle-app-bare/build.gradle.kts': `plugins { application }
+application { mainClass.set("com.example.Bare") }
+`,
+    'gradle-app-bare/src/main/kotlin/Main.kt': 'fun main() {}\n',
+    'gradle-kts-settings/settings.gradle.kts': 'include(":server")\n',
+    'gradle-kts-settings/build.gradle.kts': 'project(":server") { apply(plugin = "org.springframework.boot") }\n',
+    'gradle-kts-settings/server/build.gradle.kts': '',
+    'gradle-kts-settings/server/src/main/kotlin/Main.kt': 'fun main() {}\n',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { java: 6 })
+  const gradle = result.suggestions.filter((item) => item.command === 'gradle')
+  assert.equal(gradle.filter((item) => item.args[1] === 'bootRun').length, 2)
+  assert.equal(gradle.filter((item) => item.args[1] === 'run').length, 4)
+  const cwds = gradle.map((item) => item.options.cwd)
+  assert.equal(cwds.includes('${workspaceFolder}/gradle-settings/not-included'), false)
+  assert.equal(cwds.includes('${workspaceFolder}/gradle-app-no-main'), false)
+  assert.equal(cwds.includes('${workspaceFolder}/gradle-app-no-class'), false)
+  assert.equal(
+    gradle.some((item) => item.options.cwd === '${workspaceFolder}/gradle-settings/app' && item.args[1] === 'bootRun'),
+    true,
+  )
+  assert.equal(
+    gradle.some((item) => item.options.cwd === '${workspaceFolder}/gradle-settings/service/api' && item.args[1] === 'run'),
+    true,
+  )
+})
+
+test('Gradle settings 超限时子工程不按独立项目生成', async (t) => {
+  const root = await workspace(t, {
+    'gradle-oversized/settings.gradle': `include ':child'\n//${'x'.repeat(2048)}\n`,
+    'gradle-oversized/build.gradle': `plugins { id 'org.springframework.boot' version '3.2.0' }`,
+    'gradle-oversized/src/main/java/RootApp.java': 'public class RootApp { public static void main(String[] args) {} }\n',
+    'gradle-oversized/child/build.gradle': `plugins { id 'org.springframework.boot' version '3.2.0' }`,
+    'gradle-oversized/child/src/main/java/ChildApp.java': 'public class ChildApp { public static void main(String[] args) {} }\n',
+  })
+  const result = await scanOk(root, { maxManifestBytes: 512 })
+  assert.equal(result.truncated, false)
+  assert.equal(result.diagnostics.oversizedManifests, 1)
+  assert.deepEqual(result.summary, { java: 1 })
+  assert.deepEqual(
+    result.suggestions.map((item) => item.options.cwd),
+    ['${workspaceFolder}/gradle-oversized'],
+  )
+})
+
+test('Gradle include 超过解析上限时置 truncated', async (t) => {
+  const includes = Array.from({ length: 257 }, (_, index) => `include ':m${index}'`).join('\n')
+  const root = await workspace(t, {
+    'many/settings.gradle': `${includes}\n`,
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
 test('.NET 识别 Worker 与 vbproj 并跳过类库', async (t) => {
   const root = await workspace(t, {
     'exe/App.csproj': `<Project Sdk="Microsoft.NET.Sdk">
@@ -365,6 +770,42 @@ test('.NET 识别 Worker 与 vbproj 并跳过类库', async (t) => {
   )
 })
 
+test('.NET Directory.Build.props 沿目录传递 OutputType', async (t) => {
+  const root = await workspace(t, {
+    'props-root/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'props-root/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'props-root/lib/Lib.csproj': `<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup><OutputType>Library</OutputType></PropertyGroup>
+    </Project>`,
+    'props-root/nested/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Library</OutputType></PropertyGroup>
+    </Project>`,
+    'props-root/nested/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'props-root/nested/override/App.csproj': `<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'props-root/empty/Directory.Build.props': '<Project></Project>',
+    'props-root/empty/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'props-root/empty/deeper/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'props-root/win/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup>
+    </Project>`,
+    'props-root/win/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { dotnet: 3 })
+  assert.deepEqual(
+    result.suggestions.map((item) => item.options.cwd).sort(),
+    [
+      '${workspaceFolder}/props-root/app',
+      '${workspaceFolder}/props-root/nested/override',
+      '${workspaceFolder}/props-root/win/app',
+    ].sort(),
+  )
+})
+
 test('PHP composer 只过滤明确事件并生成 artisan', async (t) => {
   const root = await workspace(t, {
     'composer.json': JSON.stringify({
@@ -396,18 +837,30 @@ test('PHP composer 只过滤明确事件并生成 artisan', async (t) => {
   )
 })
 
-test('Ruby on Rails 需要 Gemfile 与 config/application.rb', async (t) => {
+test('Ruby on Rails 与 Rack 入口', async (t) => {
   const root = await workspace(t, {
     'railsapp/Gemfile': 'source "https://rubygems.org"\n',
     'railsapp/config/application.rb': 'module App; end\n',
+    'railsapp/config.ru': 'run App\n',
+    'rackapp/Gemfile': 'source "https://rubygems.org"\n',
+    'rackapp/config.ru': 'run App\n',
     'gemlib/Gemfile': 'source "https://rubygems.org"\n',
   })
   const result = await scanOk(root)
-  assert.deepEqual(result.summary, { ruby: 1 })
-  const [suggestion] = result.suggestions
-  assert.equal(suggestion.command, 'bundle')
-  assert.deepEqual(suggestion.args, ['exec', 'rails', 'server'])
-  assert.equal(suggestion.options.cwd, '${workspaceFolder}/railsapp')
+  assert.deepEqual(result.summary, { ruby: 2 })
+  const rails = result.suggestions.find((item) => item.options.cwd === '${workspaceFolder}/railsapp')
+  assert.equal(rails.command, 'bundle')
+  assert.deepEqual(rails.args, ['exec', 'rails', 'server'])
+  const rack = result.suggestions.find((item) => item.options.cwd === '${workspaceFolder}/rackapp')
+  assert.equal(rack.command, 'bundle')
+  assert.deepEqual(rack.args, ['exec', 'rackup'])
+  assert.equal(rack.source, 'rackapp/config.ru')
+  assert.equal(
+    result.suggestions.some(
+      (item) => item.options.cwd === '${workspaceFolder}/railsapp' && item.args.includes('rackup'),
+    ),
+    false,
+  )
 })
 
 test('Elixir Phoenix 需要 config 与 lib endpoint', async (t) => {
@@ -447,6 +900,27 @@ test('Elixir Phoenix 需要 config 与 lib endpoint', async (t) => {
   assert.equal(suggestion.command, 'mix')
   assert.deepEqual(suggestion.args, ['phx.server'])
   assert.equal(suggestion.options.cwd, null)
+})
+
+test('Elixir endpoint 探测文件预算耗尽时不再静默漏报', async (t) => {
+  const files = {
+    'budget/mix.exs': `defmodule Budget.MixProject do
+      use Mix.Project
+      def application do
+        [extra_applications: [:logger]]
+      end
+      defp deps, do: [{:phoenix, "~> 1.7"}]
+    end`,
+    'budget/config/config.exs': 'import Config\n',
+  }
+  for (let index = 0; index < 500; index += 1) {
+    files[`budget/lib/a${String(index).padStart(3, '0')}.ex`] = ''
+  }
+  files['budget/lib/endpoint.ex'] = ''
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
 })
 
 test('Scala sbt 需要源码目录', async (t) => {
@@ -539,6 +1013,58 @@ let package = Package(
     ['run cli', 'run tool', 'run worker'],
   )
   assert.ok(result.suggestions.every((item) => item.command === 'swift' && item.options.cwd === null))
+})
+
+test('Windows 清单名大小写不敏感，其他平台保持敏感', async (t) => {
+  const root = await workspace(t, {
+    'Package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+    'maven/POM.XML': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'maven/src/main/java/App.java': '@SpringBootApplication\nclass App {\n  public static void main(String[] args) {}\n}\n',
+    'cargo/CARGO.TOML': '[package]\nname = "cargo"\n',
+    'cargo/src/main.rs': 'fn main() {}\n',
+    'dotnet/App.CSPROJ': `<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+  })
+  const result = await scanOk(root)
+  if (process.platform !== 'win32') {
+    assert.deepEqual(result.suggestions, [])
+    return
+  }
+  assert.deepEqual(result.summary, { node: 1, java: 1, rust: 1, dotnet: 1 })
+  assert.equal(result.suggestions.find((item) => item.kind === 'node').source, 'Package.json')
+  assert.equal(result.suggestions.find((item) => item.kind === 'java').source, 'maven/POM.XML')
+})
+
+test('读取失败只计入 diagnostics 而不标记 truncated', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) {
+    t.skip('需要非 root 的 POSIX 权限语义')
+    return
+  }
+  const root = await workspace(t, {
+    'package.json': JSON.stringify({ scripts: { dev: 'a' } }),
+    'blocked/package.json': JSON.stringify({ scripts: { dev: 'b' } }),
+  })
+  const manifestPath = join(root, 'package.json')
+  const blockedDir = join(root, 'blocked')
+  await chmod(manifestPath, 0o000)
+  await chmod(blockedDir, 0o000)
+  try {
+    const result = await scanProject(root)
+    assertProjection(result)
+    assert.equal(result.truncated, false)
+    assert.deepEqual(result.diagnostics, {
+      unreadableDirs: 1,
+      unreadableManifests: 1,
+      oversizedManifests: 0,
+    })
+    assert.deepEqual(result.suggestions, [])
+  } finally {
+    await chmod(manifestPath, 0o644)
+    await chmod(blockedDir, 0o755)
+  }
 })
 
 test('跳过依赖、产物与隐藏目录且不算截断', async (t) => {
@@ -662,7 +1188,8 @@ test('预算耗尽时标记 truncated', async (t) => {
 
   const manifestCapped = await scanOk(singleRoot, { maxManifestBytes: 5 })
   assert.deepEqual(manifestCapped.suggestions, [])
-  assert.equal(manifestCapped.truncated, true)
+  assert.equal(manifestCapped.truncated, false)
+  assert.equal(manifestCapped.diagnostics.oversizedManifests, 1)
 })
 
 test('key 稳定且同批 label 不区分大小写去重', async (t) => {
