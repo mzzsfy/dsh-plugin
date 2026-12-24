@@ -7,6 +7,13 @@ import React, { act } from 'react'
 import { JSDOM } from 'jsdom'
 
 const CLIENT_SRC = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
+const CONTROLLER_START = CLIENT_SRC.indexOf('const EXPAND_REQUEST_TIMEOUT_MS = ')
+const CONTROLLER_END = CLIENT_SRC.indexOf('function useExpandSnapshot(')
+assert.ok(CONTROLLER_START >= 0 && CONTROLLER_END > CONTROLLER_START, 'client.js 扩写控制器切片定位失败')
+const createMirrorController = new Function(
+  'api', 'EXPAND_CONFIG_URL', 'EXPAND_URL', 'EXPAND_MODEL_URL', 'fetch',
+  CLIENT_SRC.slice(CONTROLLER_START, CONTROLLER_END) + '; return createExpandController',
+)
 
 // 保留真实 DOM 供 React 客户端渲染;客户端模块在导入时判定 canUseDOM
 function loadOverlayWithDom({ toast, resizeObserver, reactModule = React } = {}) {
@@ -1041,6 +1048,107 @@ test('扩写悬浮窗定位:优先贴输入区上方,跟随缩放/滚动与结�
     assert.ok(bodyObserver.targets.has(restoredSeat), '锚点重新出现后应改为观察新的输入区')
   } finally {
     await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:宿主忽略写稿且提交失败多次后,发送按钮每次恢复可用并最终发送', async () => {
+  const { overlay, button: ExpandButton, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const api = async (url) => {
+    if (String(url).startsWith('/api/context/expand-model')) {
+      const ref = { provider: 'test-provider', model: 'test-model' }
+      return { session: ref, effective: ref, source: 'session' }
+    }
+    return { enabled: true }
+  }
+  const controller = createMirrorController(
+    api, '/api/context/expand-config', '/api/context/expand', '/api/context/expand-model',
+    async () => { throw new Error('本用例不应请求扩写') },
+  )({
+    requestTimeoutMs: 1000,
+    modelUrl: '/api/context/expand-model',
+  })
+  let host = { draft: '原文', phase: 'plain' }
+  const hostListeners = new Set()
+  const subscribeHost = (listener) => {
+    hostListeners.add(listener)
+    return () => { hostListeners.delete(listener) }
+  }
+  const getHost = () => host
+  function useHostInput(selector) {
+    const value = React.useSyncExternalStore(subscribeHost, getHost)
+    return selector(value)
+  }
+  function setHost(next) {
+    host = { ...host, ...next }
+    for (const listener of Array.from(hostListeners)) listener()
+  }
+  let writeCalls = 0
+  let submitCalls = 0
+  const inputActions = {
+    setDraft(text) {
+      writeCalls += 1
+      if (writeCalls === 1) return
+      setHost({ draft: text })
+    },
+    submit() {
+      submitCalls += 1
+      if (submitCalls <= 3) {
+        setHost({ phase: 'sending' })
+        throw new Error('发送被拒绝')
+      }
+      setHost({ draft: '', phase: 'plain' })
+    },
+  }
+  controller.setConfig({ enabled: true })
+  controller.open('s1', {
+    original: '原文', phase: 'plain', inputActions, readComposer: () => host,
+  })
+  controller.editResult('完整结果')
+  function Host() {
+    return React.createElement(React.Fragment, null,
+      React.createElement(ExpandButton, {
+        sessionId: 's1',
+        controller,
+        useSession: (selector) => selector(false),
+        useSessions: (selector) => selector(false),
+        useInput: useHostInput,
+        inputActions,
+      }),
+      React.createElement(overlay, { controller }),
+    )
+  }
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  const sendButton = () => Array.from(document.querySelectorAll('.cx-expand button'))
+    .find((button) => button.textContent === '发送')
+  try {
+    await act(async () => { root.render(React.createElement(Host)) })
+    assert.ok(sendButton(), '结果态应有发送按钮')
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      await act(async () => { sendButton().click() })
+      assert.equal(submitCalls, attempt)
+      assert.equal(controller.getSnapshot().open, true, '同步发送失败必须保留悬浮窗')
+      assert.match(controller.getSnapshot().error, /发送被拒绝/)
+      assert.equal(sendButton().disabled, true, '宿主处理中必须暂时禁用发送')
+      await act(async () => { setHost({ phase: 'plain' }) })
+      assert.equal(sendButton().disabled, false, `第 ${attempt} 次恢复后发送按钮必须重新可用`)
+      assert.equal(controller.getSnapshot().composerChanged, false, `第 ${attempt} 次失败后不得残留外部改稿标记`)
+      assert.equal(sendButton().textContent, '发送')
+    }
+    await act(async () => { sendButton().click() })
+    assert.equal(submitCalls, 4)
+    assert.equal(writeCalls, 4)
+    assert.equal(controller.getSnapshot().open, false, '最终发送成功必须关闭悬浮窗')
+    assert.equal(document.querySelector('.cx-expand'), null)
+    assert.equal(host.draft, '')
+  } finally {
+    await act(async () => { root.unmount() })
+    controller.dispose()
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
   }

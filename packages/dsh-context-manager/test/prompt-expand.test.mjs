@@ -1019,7 +1019,7 @@ test('控制器:生成风格随请求发送,标准不改变既有请求体,生�
   }
 })
 
-test('控制器:写入输入框失败时不提交并保留悬浮窗', async () => {
+test('控制器:写入输入框异常时不提交并保留悬浮窗', async () => {
   const { controller, inputActions, writes, actions } = makeControllerHarness()
   try {
     controller.setConfig({ enabled: true })
@@ -1029,7 +1029,7 @@ test('控制器:写入输入框失败时不提交并保留悬浮窗', async () =
     inputActions.setDraft = () => { throw new Error('写入失败') }
     assert.equal(controller.send(), false)
     assert.equal(controller.getSnapshot().open, true)
-    assert.match(controller.getSnapshot().error, /写入输入框失败/)
+    assert.match(controller.getSnapshot().error, /写入输入框异常/)
     assert.deepEqual(writes, [])
     assert.equal(actions.some(([kind]) => kind === 'submit'), false)
   } finally {
@@ -1037,7 +1037,7 @@ test('控制器:写入输入框失败时不提交并保留悬浮窗', async () =
   }
 })
 
-test('控制器:发送调用同步抛错时保留悬浮窗并提示结果已写入输入框', async () => {
+test('控制器:发送调用同步抛错时保留悬浮窗并可重试发送', async () => {
   const { controller, inputActions, writes } = makeControllerHarness()
   let submitAttempts = 0
   try {
@@ -1053,14 +1053,15 @@ test('控制器:发送调用同步抛错时保留悬浮窗并提示结果已写�
     assert.equal(submitAttempts, 1)
     assert.equal(controller.getSnapshot().open, true)
     assert.match(controller.getSnapshot().error, /发送调用异常/)
-    assert.match(controller.getSnapshot().error, /可手动发送/)
+    assert.match(controller.getSnapshot().error, /可重试发送/)
+    assert.doesNotMatch(controller.getSnapshot().error, /结果已写入输入框/)
     assert.deepEqual(writes, ['扩写结果'])
   } finally {
     controller.dispose()
   }
 })
 
-test('控制器:提交同步失败后结果写入不算外部改稿,可立即重试发送', async () => {
+test('控制器:提交同步失败后结果写入不算外部改稿,可重试发送', async () => {
   const { controller, live, writes, actions, getSubmitAttempts } = makeLiveExpandHarness()
   try {
     controller.expand()
@@ -1071,13 +1072,220 @@ test('控制器:提交同步失败后结果写入不算外部改稿,可立即重
     assert.equal(live.draft, '扩写结果')
     controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
     assert.equal(controller.getSnapshot().composerChanged, false, '结果写入输入框不得被误判为外部改稿')
-    assert.equal(controller.send(), true, '发送失败后必须可以立即重试')
+    assert.equal(controller.send(), true, '宿主可发送时必须可以重试')
     assert.equal(getSubmitAttempts(), 2)
     assert.equal(controller.getSnapshot().open, false)
     assert.deepEqual(writes, ['扩写结果', '扩写结果'])
     assert.deepEqual(actions, [
       ['setDraft', '扩写结果'], ['submit'], ['setDraft', '扩写结果'], ['submit'],
     ])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:宿主未接受写入导致提交失败时不把发送锁死,恢复后可重试', async () => {
+  const { controller, inputActions } = makeControllerHarness()
+  const live = { draft: '原文', phase: 'plain' }
+  let acceptWrite = false
+  let writeCalls = 0
+  let submitCalls = 0
+  inputActions.setDraft = (text) => {
+    writeCalls += 1
+    if (!acceptWrite) return
+    live.draft = text
+  }
+  inputActions.submit = () => {
+    submitCalls += 1
+    if (submitCalls === 1) throw new Error('发送被拒绝')
+  }
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions, readComposer: () => live,
+    })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    assert.equal(controller.send(), false)
+    assert.equal(live.draft, '原文', '本次宿主未接受写稿')
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false, '未落盘的写入不得被当成外部改稿')
+    acceptWrite = true
+    assert.equal(controller.send(), true, '宿主恢复写稿能力后发送按钮必须能重试')
+    assert.equal(writeCalls, 2)
+    assert.equal(submitCalls, 2)
+    assert.equal(controller.getSnapshot().open, false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:未回显失败后外部编辑再改回原稿,发送保护解除且可重试', async () => {
+  const { controller, inputActions } = makeControllerHarness()
+  const live = { draft: '原文', phase: 'plain' }
+  let acceptWrite = false
+  let submitCalls = 0
+  inputActions.setDraft = (text) => {
+    if (acceptWrite) live.draft = text
+  }
+  inputActions.submit = () => {
+    submitCalls += 1
+    if (submitCalls === 1) throw new Error('发送被拒绝')
+  }
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions, readComposer: () => live,
+    })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    assert.equal(controller.send(), false)
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    live.draft = '用户改'
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, true, '外部编辑必须拦截发送')
+    assert.equal(controller.send(), false)
+    assert.equal(submitCalls, 1, '外部编辑期间不得提交')
+    live.draft = '原文'
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false, '改回打开时基线后应解除拦截')
+    acceptWrite = true
+    assert.equal(controller.send(), true, '恢复基线后必须可重试发送')
+    assert.equal(submitCalls, 2)
+    assert.equal(controller.getSnapshot().open, false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:未回显失败后外部编辑,迟到的规范化回显仍对齐自身写入', async () => {
+  const { controller, inputActions } = makeControllerHarness()
+  const live = { draft: '原文', phase: 'plain' }
+  let acceptWrite = false
+  let submitCalls = 0
+  inputActions.setDraft = (text) => {
+    if (acceptWrite) live.draft = text.replace(/\uFFFC/gu, '')
+  }
+  inputActions.submit = () => {
+    submitCalls += 1
+    if (submitCalls === 1) throw new Error('发送被拒绝')
+  }
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions, readComposer: () => live,
+    })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    controller.editResult('完整结果\uFFFC')
+    assert.equal(controller.send(), false)
+    live.draft = '用户改'
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, true)
+    live.draft = '完整结果'
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false, '迟到回显仍是自身写入')
+    acceptWrite = true
+    assert.equal(controller.send(), true)
+    assert.equal(submitCalls, 2)
+    assert.equal(controller.getSnapshot().open, false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:空输入框生成结果后写入被忽略,失败恢复仍可重试', async () => {
+  const { controller, inputActions } = makeControllerHarness()
+  const live = { draft: '', phase: 'plain' }
+  let acceptWrite = false
+  let submitCalls = 0
+  inputActions.setDraft = (text) => {
+    if (acceptWrite) live.draft = text
+  }
+  inputActions.submit = () => {
+    submitCalls += 1
+    if (submitCalls === 1) throw new Error('发送被拒绝')
+  }
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', {
+      original: '', phase: 'plain', inputActions, readComposer: () => live,
+    })
+    controller.editResult('完整结果')
+    assert.equal(controller.send(), false)
+    assert.equal(live.draft, '', '本次宿主未接受写稿')
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false)
+    acceptWrite = true
+    assert.equal(controller.send(), true)
+    assert.equal(submitCalls, 2)
+    assert.equal(controller.getSnapshot().open, false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:宿主规范化写入文本后提交失败不误判为外部改稿,仍可重试', async () => {
+  const { controller, inputActions } = makeControllerHarness()
+  const live = { draft: '原文', phase: 'plain' }
+  let submitCalls = 0
+  inputActions.setDraft = (text) => {
+    live.draft = text.replace(/\uFFFC/gu, '')
+  }
+  inputActions.submit = () => {
+    submitCalls += 1
+    if (submitCalls === 1) throw new Error('发送被拒绝')
+  }
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions, readComposer: () => live,
+    })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    controller.editResult('完整结果\uFFFC')
+    assert.equal(controller.send(), false)
+    assert.equal(live.draft, '完整结果', '宿主落盘时清洗了占位字符')
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false, '规范化后的写入仍是自身写入')
+    assert.equal(controller.send(), true, '规范化写稿后必须能重试发送')
+    assert.equal(submitCalls, 2)
+    assert.equal(controller.getSnapshot().open, false)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:宿主写入后发现抛错时以实际草稿对齐并可重试', async () => {
+  const { controller, inputActions } = makeControllerHarness()
+  const live = { draft: '原文', phase: 'plain' }
+  let submitCalls = 0
+  inputActions.setDraft = (text) => {
+    live.draft = text
+    throw new Error('保存草稿失败')
+  }
+  inputActions.submit = () => { submitCalls += 1 }
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions, readComposer: () => live,
+    })
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    assert.equal(controller.send(), false)
+    assert.equal(live.draft, '扩写结果', '宿主写入已生效但随后抛错')
+    assert.equal(submitCalls, 0, '写入抛错后不得提交')
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false, '已落盘的实际草稿不得误判为外部改稿')
+    inputActions.setDraft = (text) => { live.draft = text }
+    assert.equal(controller.send(), true, '恢复写入能力后必须能重试发送')
+    assert.equal(submitCalls, 1)
+    assert.equal(controller.getSnapshot().open, false)
   } finally {
     controller.dispose()
   }
@@ -1132,7 +1340,7 @@ test('控制器:自动发送时发送调用同步抛错保留悬浮窗且不重�
     assert.equal(snap.open, true)
     assert.equal(snap.phase, 'result')
     assert.match(snap.error, /发送调用异常/)
-    assert.match(snap.error, /可手动发送/)
+    assert.match(snap.error, /可重试发送/)
     assert.equal(snap.autoSendRemainingMs, 0)
     assert.deepEqual(actions, [['setDraft', '扩写结果']])
     assert.deepEqual(writes, ['扩写结果'])

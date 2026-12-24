@@ -2897,6 +2897,13 @@ function expandErrorText(error) {
   return error && error.message ? error.message : String(error)
 }
 
+// 与宿主草稿编辑器一致: 参考占位字符会在写入和回显前被剔除
+const HOST_REFERENCE_PLACEHOLDER_RE = /[\uE100-\uE11D\uFFFC]/gu
+
+function expandDraftKey(text) {
+  return text.replace(HOST_REFERENCE_PLACEHOLDER_RE, '')
+}
+
 async function postExpandStream(url, body, signal, onDelta) {
   const response = await fetch(url, {
     method: 'POST',
@@ -3199,6 +3206,7 @@ function createExpandController({
     composer = {
       inputActions,
       baselineDraft: originalAtOpen,
+      pendingWrite: null,
       readComposer: typeof options.readComposer === 'function' ? options.readComposer : null,
     }
     state = {
@@ -3231,6 +3239,12 @@ function createExpandController({
     if (!state.open || state.sessionId !== sessionId || composer === null) return
     const draft = typeof snapshot.draft === 'string' ? snapshot.draft : ''
     const composerPhase = typeof snapshot.phase === 'string' ? snapshot.phase : 'plain'
+    // 写入以宿主回显为准: 回显匹配前不改基线, 未回显时沿用原基线
+    if (composer.pendingWrite !== null
+      && expandDraftKey(draft) === expandDraftKey(composer.pendingWrite)) {
+      composer.baselineDraft = draft
+      composer.pendingWrite = null
+    }
     const composerChanged = draft !== composer.baselineDraft
     if (composerChanged === state.composerChanged && composerPhase === state.composerPhase) return
     if (composerChanged || composerPhase !== 'plain') stopAutoSend()
@@ -3389,16 +3403,16 @@ function createExpandController({
     }
     const result = state.result
     try {
+      composer.pendingWrite = result
       composer.inputActions.setDraft(result)
-      composer.baselineDraft = result
     } catch (error) {
-      patch({ error: '写入输入框失败: ' + expandErrorText(error) })
+      patch({ error: '写入输入框异常: ' + expandErrorText(error) })
       return false
     }
     try {
       composer.inputActions.submit()
     } catch (error) {
-      patch({ error: '发送调用异常,结果已写入输入框,可手动发送: ' + expandErrorText(error) })
+      patch({ error: '发送调用异常,可重试发送或核对输入框后手动发送: ' + expandErrorText(error) })
       return false
     }
     close(true)
