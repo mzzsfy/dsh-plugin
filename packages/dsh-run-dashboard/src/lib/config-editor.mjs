@@ -513,7 +513,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
   // ---------- 写入 ----------
 
-  // 一次提交:先写 tasks.json(投影),再写补充文件(账本);任何一步失败就把任务文件恢复原字节
+  // 一次提交:先写 tasks.json(投影),再写补充文件(账本);补充文件失败时,只有任务文件仍是本次写入的内容才恢复原字节
   async function commit({ ws, tasksText, ledgerNext, expectTasksText, storeCommit = null, exempt = null }) {
     // 注入 store 时:排序、回滚、txn 计算全部交给适配器那一份(唯一写事务),
     // 编辑器不再维护第二套。期望字节不符的冲突判定在适配器之外先做,这里保留
@@ -534,12 +534,16 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           code: committed.code === 'config/conflict' ? ERR.CONFIG_CONFLICT : (committed.code ?? ERR.INTERNAL),
           reason: committed.reason ?? 'save-failed',
           ...(committed.detail === undefined ? {} : { detail: committed.detail }),
+          ...(committed.restoreFailed === true ? { restoreFailed: true } : {}),
+          ...(committed.inconsistent === true ? { inconsistent: true } : {}),
+          ...(committed.keptExternal === true ? { keptExternal: true } : {}),
         }
       }
       return { ok: true, revision: committed.revision ?? null }
     }
     const tasksPath = tasksPathOf(ws)
     let writtenTasks = false
+    let tasksBefore = null
     if (typeof tasksText === 'string') {
       // 恢复与写入都要先确认磁盘没在这之间被改过
       let disk = null
@@ -560,6 +564,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           await writeFile(tmp, tasksText, 'utf8')
           await rename(tmp, tasksPath)
           writtenTasks = true
+          tasksBefore = disk
         } catch (error) {
           if (WRITE_PERMISSION_CODES.has(error?.code)) {
             return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'storage-path-readonly', detail: '不可写' }
@@ -569,21 +574,40 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       }
     }
     const written = await writeSupplement(ws, ledgerNext)
-      if (written.ok === false) {
+    if (written.ok === false) {
+      let keptExternal = false
+      let restoreFailed = false
       if (writtenTasks === true && expectTasksText !== undefined) {
+        let current = null
         try {
-          const tmp = `${tasksPath}.${process.pid}.${Date.now()}.restore`
-          await writeFile(tmp, expectTasksText, 'utf8')
-          await rename(tmp, tasksPath)
+          current = await readFile(tasksPath, 'utf8')
         } catch {
-          // 恢复失败:磁盘停在「投影是新的、账本是旧的」,下一次读取按对账收敛
-          return { ok: false, code: ERR.INTERNAL, reason: 'save-failed', restoreFailed: true }
+          current = null
+        }
+        if (current !== tasksText) {
+          // 任务文件在提交期间被外部改过:保留外部改动,不能拿原始字节覆盖它
+          keptExternal = true
+        } else {
+          try {
+            if (tasksBefore === null) {
+              await rm(tasksPath, { force: true })
+            } else {
+              const tmp = `${tasksPath}.${process.pid}.${Date.now()}.restore`
+              await writeFile(tmp, tasksBefore, 'utf8')
+              await rename(tmp, tasksPath)
+            }
+          } catch {
+            // 恢复失败:磁盘停在「投影是新的、账本是旧的」,下一次读取按对账收敛
+            restoreFailed = true
+          }
         }
       }
-      if (written.reason === 'storage-path-readonly') {
-        return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'storage-path-readonly', detail: '不可写' }
-      }
-      return { ok: false, code: ERR.INTERNAL, reason: written.reason ?? 'save-failed' }
+      const writeFailure = written.reason === 'storage-path-readonly'
+        ? { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'storage-path-readonly', detail: '不可写' }
+        : { ok: false, code: ERR.INTERNAL, reason: written.reason ?? 'save-failed' }
+      if (keptExternal === true) return { ...writeFailure, keptExternal: true, inconsistent: true }
+      if (restoreFailed === true) return { ...writeFailure, restoreFailed: true, inconsistent: true }
+      return writeFailure
     }
     return { ok: true, revision: ledgerNext.txn?.seq ?? null }
   }
@@ -924,7 +948,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     })
   }
 
-  async function buildAndCommit({ ws, loaded, settingsLoaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, storeCommit = null, orders = null }) {
+  // 只做校验与内存构造,不写盘。单条保存与批量导入共用,批量导入在一个事务内连续调用它。
+  function planCommittedConfiguration({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, orders = null }) {
     const diskConfigs = loaded.ledger.configs
     const labelCheck = trimmed(configuration.label)
     // 新 id:调用方自带的要过放行名单,没带的由适配器按名字生成
@@ -1053,6 +1078,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       ? nextConfigs
       : nextConfigs.map((item) => (orders.has(item.configId) ? { ...item, order: orders.get(item.configId) } : item))
     const selfConfig = finalConfigs.find((item) => item.configId === committed.configId) ?? committed
+    return { ok: true, committed, finalConfigs, selfConfig, renameFrom }
+  }
+
+  async function buildAndCommit({ ws, loaded, settingsLoaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, storeCommit = null, orders = null }) {
+    const planned = planCommittedConfiguration({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, orders })
+    if (planned.ok === false) return planned
+    const { committed, finalConfigs, selfConfig, renameFrom } = planned
 
     const seq = await nextSeqOf(ws, loaded.revision)
     if (seq.ok === false) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'txn-regressed' }
@@ -1120,6 +1152,23 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     // 但增量必须跟着落盘,否则它永远只是每次读取都重算一遍的结论,磁盘上的缺口一直补不上
     const pending = [{ label: committed.label, task: taskOfConfig(committed) }, ...rebuildPendingsOf({ loaded, skip: new Set([committed.configId]) })]
     return rewriteTasks(loaded.tasksText, { newBlocks, remove, pending, managed: new Set(loaded.ledger.configs.map(taskLabelOf)) })
+  }
+
+  // 批量新增的任务投影:所有新配置一次改写,并沿用单条保存补建缺失任务的口径。
+  function batchTasksPlanOf({ loaded, committedList, finalConfigs }) {
+    const blocks = committedList.map((config) => ({ label: config.label, task: taskOfConfig(config) }))
+    if (loaded.tasksText === null || loaded.tasksText === undefined) {
+      return { ok: true, text: rebuildTasksFile(committedList.map((config) => taskOfConfig(config))), appended: blocks.map((item) => item.label) }
+    }
+    return rewriteTasks(loaded.tasksText, {
+      newBlocks: new Map(blocks.map((item) => [item.label, item.task])),
+      remove: new Set(),
+      pending: [
+        ...blocks,
+        ...rebuildPendingsOf({ loaded, skip: new Set(committedList.map((config) => config.configId)) }),
+      ],
+      managed: new Set(finalConfigs.map(taskLabelOf)),
+    })
   }
 
   // 账本里「任务已缺失」的配置,按 r24 第 4 行判据:它的 taskLabel 名下的任务此刻不在 tasks.json 里。
@@ -1455,8 +1504,14 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     if (selected.some((suggestion) => suggestion === null)) {
       return { ok: false, code: ERR.CONFIG_INVALID, reason: 'scan-selection-changed' }
     }
-    // 先在读锁内取快照;保存本身有写锁,不能在这里持有写锁再调 saveConfiguration
+    // 读锁只取版本基线;所有选中项的构造、任务文件改写与提交都在下面同一个写事务内完成
     const snapshot = await withReadLock(ws, async (loaded) => {
+      const broken = brokenStateOf(ws, loaded)
+      if (broken !== null) return broken
+      return { ok: true, revision: loaded.revision }
+    })
+    if (snapshot.ok === false) return snapshot
+    return withLock(ws, async (loaded, storeCommit) => {
       const broken = brokenStateOf(ws, loaded)
       if (broken !== null) return broken
       const configs = loaded.ledger.configs ?? []
@@ -1466,55 +1521,114 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         ...configs.map((config) => config.task?.taskLabel),
         ...(loaded.tasks ?? []).map((task) => task?.label),
       ].filter((label) => typeof label === 'string' && label.trim() !== '')
-      return {
-        ok: true,
-        revision: loaded.revision,
+      const state = {
+        configs,
         semantics: new Set(configs.map((config) => semanticKeyOfConfig(config))),
         labels: new Set(labels.map((label) => normalizeName(label))),
+        skipped: 0,
+        planned: [],
       }
-    })
-    if (snapshot.ok === false) return snapshot
-    const state = { added: 0, skipped: 0, configIds: [] }
-    const failed = (result, label) => ({
-      ok: false,
-      code: result.code,
-      reason: result.reason,
-      parameter: result.parameter,
-      label,
-      added: state.added,
-      skipped: state.skipped,
-      configIds: state.configIds,
-    })
-    let revision = snapshot.revision
-    for (const suggestion of selected) {
-      const semantic = semanticKeyOfConfig(suggestion)
-      if (snapshot.semantics.has(semantic)) {
-        state.skipped += 1
-        continue
-      }
-      let label = suggestion.label
-      if (snapshot.labels.has(normalizeName(label))) {
-        const decided = generateCopyName(label, { taskLabels: [...snapshot.labels], configLabels: [] })
-        if (decided.ok === false) {
-          return failed({ code: ERR.CONFIG_INVALID, reason: decided.reason, parameter: 'label' }, label)
-        }
-        label = decided.label
-      }
-      const saved = await saveConfiguration({
-        workspace: ws,
-        mode: 'create',
-        configuration: { label, command: suggestion.command, args: suggestion.args, options: suggestion.options },
-        // 带上已知版本:并发写入后保存会冲突,避免按过期语义集合制造重复配置
-        expectedRevision: typeof revision === 'number' ? revision : undefined,
+      let settingsChecked = false
+      const failed = (result, label) => ({
+        ok: false,
+        code: result.code ?? ERR.INTERNAL,
+        reason: result.reason,
+        parameter: result.parameter,
+        label,
+        added: 0,
+        skipped: state.skipped,
+        configIds: [],
+        ...(result.detail === undefined ? {} : { detail: result.detail }),
+        ...(result.restoreFailed === true ? { restoreFailed: true } : {}),
+        ...(result.inconsistent === true ? { inconsistent: true } : {}),
+        ...(result.keptExternal === true ? { keptExternal: true } : {}),
       })
-      if (saved.ok === false) return failed(saved, label)
-      snapshot.semantics.add(semantic)
-      snapshot.labels.add(normalizeName(label))
-      state.added += 1
-      state.configIds.push(saved.config.configId)
-      revision = saved.revision
-    }
-    return { ok: true, added: state.added, skipped: state.skipped, configIds: state.configIds, revision }
+      for (const suggestion of selected) {
+        const semantic = semanticKeyOfConfig(suggestion)
+        if (state.semantics.has(semantic)) {
+          state.skipped += 1
+          continue
+        }
+        let label = suggestion.label
+        if (state.labels.has(normalizeName(label))) {
+          const decided = generateCopyName(label, { taskLabels: [...state.labels], configLabels: [] })
+          if (decided.ok === false) {
+            return failed({ code: ERR.CONFIG_INVALID, reason: decided.reason, parameter: 'label' }, label)
+          }
+          label = decided.label
+        }
+        if (settingsChecked === false) {
+          await loadSettings()
+          settingsChecked = true
+        }
+        const configuration = { label, command: suggestion.command, args: suggestion.args, options: suggestion.options }
+        const fields = validateFields(configuration, null)
+        if (fields.ok === false) return failed(fields, label)
+        const planned = planCommittedConfiguration({
+          loaded: { ...loaded, ledger: { ...loaded.ledger, configs: state.configs } },
+          configuration,
+          mode: 'create',
+          existing: null,
+          configId: null,
+          requestedId: null,
+          overwrite: false,
+          // 第一次真正构造时沿用快照的版本校验;全部跳过时不做无意义的版本冲突
+          expectedRevision: state.planned.length === 0 && typeof snapshot.revision === 'number' ? snapshot.revision : undefined,
+          orders: null,
+        })
+        if (planned.ok === false) return failed(planned, label)
+        state.configs = planned.finalConfigs
+        state.planned.push({ committed: planned.committed, label })
+        state.semantics.add(semantic)
+        state.labels.add(normalizeName(label))
+      }
+      if (state.planned.length === 0) {
+        return { ok: true, added: 0, skipped: state.skipped, configIds: [], revision: loaded.revision }
+      }
+      const diskSupplement = await readSupplement(ws)
+      if (diskSupplement.ok === false) {
+        return failed({
+          code: diskSupplement.reason === 'storage-path-invalid' ? ERR.WORKSPACE_UNAVAILABLE : ERR.CONFIG_CORRUPTED,
+          reason: diskSupplement.reason,
+          detail: diskSupplement.detail,
+        }, null)
+      }
+      if ((diskSupplement.revision ?? null) !== (loaded.revision ?? null)) {
+        return failed({ code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision: diskSupplement.revision }, null)
+      }
+      const seq = await nextSeqOf(ws, loaded.revision)
+      if (seq.ok === false) return failed({ code: ERR.CONFIG_CORRUPTED, reason: seq.reason }, null)
+      const committedList = state.planned.map((item) => item.committed)
+      const tasksPlan = batchTasksPlanOf({ loaded, committedList, finalConfigs: state.configs })
+      if (tasksPlan.ok === false) {
+        return failed({ code: tasksPlan.code ?? ERR.INTERNAL, reason: tasksPlan.reason }, null)
+      }
+      const ledgerNext = ledgerNextOf({
+        ledger: loaded.ledger,
+        configs: state.configs,
+        groups: loaded.ledger.groups ?? [],
+        retiredIds: retiredIdsOf(loaded.ledger),
+        seq: seq.seq,
+        tasksText: tasksPlan.text,
+      })
+      const result = await commit({
+        ws,
+        tasksText: tasksPlan.text,
+        ledgerNext,
+        expectTasksText: (loaded.disk ?? loaded).tasksText,
+        storeCommit,
+        exempt: Object.fromEntries(committedList.map((config) => [config.configId, 'created'])),
+      })
+      if (result.ok === false) return failed(result, null)
+      await rememberSeq(ws, result.revision)
+      return {
+        ok: true,
+        added: committedList.length,
+        skipped: state.skipped,
+        configIds: committedList.map((config) => config.configId),
+        revision: result.revision,
+      }
+    })
   }
 
   void taskTextOf

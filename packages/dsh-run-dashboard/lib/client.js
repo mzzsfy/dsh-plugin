@@ -2225,6 +2225,35 @@ ${confirmOverwriteText({
     }
     return keys;
   }
+  function scanCommandPreview(suggestion) {
+    const command = typeof suggestion?.command === "string" ? suggestion.command : "";
+    const args = Array.isArray(suggestion?.args) ? suggestion.args.map(String) : [];
+    const commandText = command === "" ? "" : formatArguments([command]);
+    const argsText = formatArguments(args);
+    return [commandText, argsText].filter((text3) => text3 !== "").join(" ");
+  }
+  function searchableTextOf(suggestion) {
+    const kind = typeof suggestion?.kind === "string" && suggestion.kind !== "" ? suggestion.kind : "unknown";
+    const label = suggestion?.label ?? suggestion?.key ?? "";
+    const command = typeof suggestion?.command === "string" ? suggestion.command : "";
+    const args = Array.isArray(suggestion?.args) ? suggestion.args : [];
+    const source = suggestion?.source ?? "";
+    return [label, command, ...args, source, SCAN_KIND_LABELS[kind] ?? kind, kind, scanCommandPreview(suggestion)].filter((value) => value !== null && value !== void 0 && value !== "").map((value) => String(value)).join(" ").toLowerCase();
+  }
+  function normalizedFilter(query) {
+    return typeof query === "string" ? query.trim().toLowerCase() : "";
+  }
+  function scanFilterGroups(result, query) {
+    const groups = scanGroups(result);
+    const needle = normalizedFilter(query);
+    if (needle === "") return groups;
+    const filtered = [];
+    for (const group of groups) {
+      const suggestions = group.suggestions.filter((suggestion) => searchableTextOf(suggestion).includes(needle));
+      if (suggestions.length > 0) filtered.push({ ...group, suggestions });
+    }
+    return filtered;
+  }
   function scanGroups(result) {
     const byKind = /* @__PURE__ */ new Map();
     for (const suggestion of suggestionsOf(result)) {
@@ -2259,13 +2288,19 @@ ${confirmOverwriteText({
     }
     return keys;
   }
+  function selectedKeysAfterRescan(previousResult, previousSelected, nextResult) {
+    const previousKeys = new Set(scanSelectableKeys(previousResult));
+    const previousChosen = previousSelected instanceof Set ? previousSelected : new Set(Array.isArray(previousSelected) ? previousSelected : []);
+    const defaults = new Set(defaultSelectedKeys(nextResult));
+    return scanSelectableKeys(nextResult).filter((key) => previousKeys.has(key) ? previousChosen.has(key) : defaults.has(key));
+  }
   function scanAllSelected(result, selected) {
     const keys = scanSelectableKeys(result);
     if (keys.length === 0) return false;
     const chosen = selected instanceof Set ? selected : new Set(Array.isArray(selected) ? selected : []);
     return keys.every((key) => chosen.has(key));
   }
-  function scanStatusText(result, selectedCount) {
+  function scanStatusText(result, selectedCount, matchCount = null) {
     const suggestions = suggestionsOf(result);
     const total = suggestions.length;
     const existing = suggestions.filter((item) => item.existing === true).length;
@@ -2277,6 +2312,7 @@ ${confirmOverwriteText({
       text3 += " · 部分目录或清单无法读取";
     }
     if (diagnosticCount(diagnostics?.oversizedManifests) > 0) text3 += " · 部分清单超出大小上限";
+    if (Number.isFinite(matchCount) && matchCount >= 0) text3 += ` · 匹配 ${Math.floor(matchCount)} 条`;
     return text3;
   }
   function failureValues(result, reasonFirst = false) {
@@ -2309,7 +2345,13 @@ ${confirmOverwriteText({
     const values = failureValues(result);
     const base = mapped ?? (values.length === 0 ? "导入失败，请重试" : `导入失败：${values.join(" / ")}`);
     const added = typeof result?.added === "number" && result.added > 0 ? Math.floor(result.added) : 0;
-    return added > 0 ? `已添加 ${added} 条，剩余配置未写入：${base}` : base;
+    const text3 = added > 0 ? `已添加 ${added} 条，剩余配置未写入：${base}` : base;
+    const notes = [];
+    if (result?.restoreFailed === true || result?.inconsistent === true) {
+      notes.push("文件可能未完全恢复，请重新打开编辑器核对/重新加载");
+    }
+    if (result?.keptExternal === true) notes.push("检测到外部修改，已保留外部内容");
+    return notes.length === 0 ? text3 : `${text3}。${notes.join("；")}`;
   }
 
   // src/client-editor-view.js
@@ -2369,15 +2411,13 @@ ${confirmOverwriteText({
     if (scanBusy === true) return "正在处理扫描结果，请稍候";
     return null;
   }
-  function scanCommandPreview(suggestion) {
-    const command = typeof suggestion?.command === "string" ? suggestion.command : "";
-    const args = Array.isArray(suggestion?.args) ? suggestion.args.map(String) : [];
-    return [command, ...args].filter((text3) => text3 !== "").join(" ");
-  }
-  function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onImport }) {
+  function scanPanelNode(h, { scan, onRescan, onClose, onToggle, onToggleAll, onFilter, onImport }) {
     const result = scan.result ?? null;
     const selected = new Set(scan.selected ?? []);
-    const groups = scanGroups(result);
+    const rawFilter = typeof scan.filter === "string" ? scan.filter : "";
+    const filterActive = rawFilter.trim() !== "";
+    const groups = scanFilterGroups(result, rawFilter);
+    const matchCount = filterActive && result !== null ? groups.reduce((total, group) => total + group.suggestions.length, 0) : null;
     const selectable = new Set(scanSelectableKeys(result));
     const selectedCount = [...selected].filter((key) => selectable.has(key)).length;
     const allSelected = scanAllSelected(result, selected);
@@ -2427,6 +2467,7 @@ ${confirmOverwriteText({
       ]));
     }
     const empty = loading !== true && result !== null && groups.length === 0;
+    const emptyText = filterActive ? "没有匹配的建议" : "没有发现可自动生成的工程配置";
     return h("div", {
       key: "scan",
       tabIndex: -1,
@@ -2445,22 +2486,39 @@ ${confirmOverwriteText({
         h(
           "span",
           { key: "status", className: "rd-editor__scan-status", "data-role": "scan-status", role: "status" },
-          loading ? "正在扫描…" : scanStatusText(result, selectedCount)
+          loading ? "正在扫描…" : scanStatusText(result, selectedCount, matchCount)
         ),
+        h("input", {
+          key: "filter",
+          type: "search",
+          className: "rd-input rd-editor__scan-filter",
+          value: rawFilter,
+          disabled: loading || busy,
+          placeholder: "筛选名称、命令、来源或类型",
+          "aria-label": "筛选扫描建议",
+          "data-role": "scan-filter",
+          onChange: (event) => onFilter?.(event.currentTarget.value)
+        }),
         h("div", { key: "toolbar", className: "rd-editor__scan-toolbar" }, [
           h("button", {
             key: "toggle-all",
             type: "button",
             className: "rd-button",
             "data-role": "scan-toggle-all",
+            title: "全选作用于全部可新增项，不受筛选影响",
             disabled: loading || busy || selectable.size === 0,
             onClick: () => onToggleAll?.(!allSelected)
-          }, allSelected ? "取消全选" : "全选")
+          }, allSelected ? "取消全选" : "全选"),
+          filterActive ? h("span", {
+            key: "scope",
+            className: "rd-editor__scan-filter-scope",
+            "data-role": "scan-filter-scope"
+          }, "全选作用于全部可新增项") : null
         ]),
         scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null,
         scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null,
         ...suggestions,
-        empty ? h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, "没有发现可自动生成的工程配置") : null
+        empty ? h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, emptyText) : null
       ]),
       h("div", { key: "foot", className: "rd-editor__scan-foot" }, [
         h("button", {
@@ -2927,7 +2985,7 @@ ${confirmOverwriteText({
     const EnvironmentField = createEnvironmentField(h, hooks);
     const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
     const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
-    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanImport }) {
+    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanFilter, onScanImport }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
       const useEffect = hooks.useEffect;
@@ -3486,7 +3544,7 @@ ${confirmOverwriteText({
           onClick: () => onDuplicate(selectedId)
         }, "复制")
       ]));
-      const scanNode = activeScan ? scanPanelNode(h, { scan: activeScan, onRescan: onScanRescan, onClose: onScanClose, onToggle: onScanToggle, onToggleAll: onScanToggleAll, onImport: onScanImport }) : null;
+      const scanNode = activeScan ? scanPanelNode(h, { scan: activeScan, onRescan: onScanRescan, onClose: onScanClose, onToggle: onScanToggle, onToggleAll: onScanToggleAll, onFilter: onScanFilter, onImport: onScanImport }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
         h("div", { key: "left", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
         h("div", { key: "right", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
@@ -9124,8 +9182,10 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
 .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-filter { width: 100%; height: 30px; }
 .rd-editor__scan-toolbar { display: flex; align-items: center; gap: 8px; }
 .rd-editor__scan-toolbar .rd-button { min-height: 28px; padding-inline: 10px; }
+.rd-editor__scan-filter-scope { color: var(--rd-text-2); font-size: 12px; }
 .rd-editor__scan-error { color: var(--rd-err); font-size: 12px; white-space: pre-line; }
 .rd-editor__scan-empty { padding: 16px 0; text-align: center; color: var(--rd-text-3); font-size: 12px; }
 .rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
@@ -11578,14 +11638,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const editorRootRef = useRef(null);
         const openEditorScanRef = useRef(null);
         const skippedCountOf = (value) => Array.isArray(value) ? value.length : typeof value === "number" && value > 0 ? Math.floor(value) : 0;
-        const runEditorScan = async () => {
+        const runEditorScan = async ({ keepPrevious = false } = {}) => {
           const current = pageSession.editorState;
           if (current === null || current.dirty === true || current.readOnly === true || pageSession.editorBusy === true) return;
           if (pageSession.editorScan?.loading === true || pageSession.editorScan?.busy === true) return;
           const bound = current.boundWorkspace;
           if (!bound) return;
           const generation = pageGeneration;
-          const scan = { loading: true, result: null, selected: /* @__PURE__ */ new Set(), busy: false, error: null, notice: null };
+          const previous = pageSession.editorScan;
+          const filter = keepPrevious === true && typeof previous?.filter === "string" ? previous.filter : "";
+          const scan = { loading: true, result: null, selected: /* @__PURE__ */ new Set(), busy: false, error: null, notice: null, filter };
           pageSession.editorScan = scan;
           renderEditorOverlayRef.current();
           let result;
@@ -11601,11 +11663,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             renderEditorOverlayRef.current();
             return;
           }
-          pageSession.editorScan = result?.ok === true ? { ...scan, loading: false, result, selected: new Set(defaultSelectedKeys(result)), error: null, notice: null } : { ...scan, loading: false, error: scanFailureText(result), notice: null };
+          const selectedKeys = keepPrevious === true ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result) : defaultSelectedKeys(result);
+          pageSession.editorScan = result?.ok === true ? { ...scan, loading: false, result, selected: new Set(selectedKeys), error: null, notice: null } : { ...scan, loading: false, error: scanFailureText(result), notice: null };
           renderEditorOverlayRef.current();
         };
         const openEditorScan = () => runEditorScan();
-        const rescanEditorScan = () => runEditorScan();
+        const rescanEditorScan = () => runEditorScan({ keepPrevious: true });
         openEditorScanRef.current = openEditorScan;
         const closeEditorScan = () => {
           const scan = pageSession.editorScan;
@@ -11630,6 +11693,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const keys = scanSelectableKeys(scan.result);
           if (keys.length === 0) return;
           pageSession.editorScan = { ...scan, selected: new Set(checked === true ? keys : []), notice: null };
+          renderEditorOverlayRef.current();
+        };
+        const filterEditorScan = (value) => {
+          const scan = pageSession.editorScan;
+          if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
+          const filter = typeof value === "string" ? value : "";
+          if (scan.filter === filter) return;
+          pageSession.editorScan = { ...scan, filter };
           renderEditorOverlayRef.current();
         };
         const importEditorScan = async () => {
@@ -11735,6 +11806,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             onScanClose: closeEditorScan,
             onScanToggle: toggleEditorScan,
             onScanToggleAll: toggleAllEditorScan,
+            onScanFilter: filterEditorScan,
             onScanImport: () => void importEditorScan(),
             Manager: SettingsSection,
             onProjectMapping: (body) => fetchJson("/editor/project", { method: "POST", body: JSON.stringify(body) }, current.boundWorkspace.id),

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -571,6 +571,68 @@ test('Maven parent 链超过深度上限时置 truncated', async (t) => {
   assert.deepEqual(result.suggestions, [])
 })
 
+test('Maven exec 插件与 Spring Boot 可并存且排除 pluginManagement 与 profile', async (t) => {
+  const root = await workspace(t, {
+    'exec-both/pom.xml': `<project><build><plugins>
+      <plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin>
+      <plugin>
+        <artifactId>exec-maven-plugin</artifactId>
+        <configuration><mainClass>com.example.ExecApp</mainClass></configuration>
+      </plugin>
+    </plugins></build></project>`,
+    'exec-both/src/main/java/com/example/ExecApp.java':
+      'package com.example;\npublic class ExecApp { public static void main(String[] args) {} }\n',
+    'exec-only/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>exec-maven-plugin</artifactId>
+      <configuration><mainClass>demo.Main</mainClass></configuration>
+    </plugin></plugins></build></project>`,
+    'exec-only/src/main/java/demo/Main.java':
+      'package demo;\npublic class Main { public static void main(String[] args) {} }\n',
+    'exec-no-main/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>exec-maven-plugin</artifactId>
+      <configuration><mainClass>demo.Main</mainClass></configuration>
+    </plugin></plugins></build></project>`,
+    'exec-no-main/src/main/java/demo/Lib.java': 'package demo;\npublic class Lib {}\n',
+    'exec-plugin-management/pom.xml': `<project><build><pluginManagement><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin><plugin>
+      <artifactId>exec-maven-plugin</artifactId>
+      <configuration><mainClass>demo.Main</mainClass></configuration>
+    </plugin></plugins></pluginManagement></build></project>`,
+    'exec-plugin-management/src/main/java/demo/Main.java':
+      'package demo;\npublic class Main { public static void main(String[] args) {} }\n',
+    'exec-profile/pom.xml': `<project><profiles><profile><id>x</id><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin><plugin>
+      <artifactId>exec-maven-plugin</artifactId>
+      <configuration><mainClass>demo.Main</mainClass></configuration>
+    </plugin></plugins></build></profile></profiles></project>`,
+    'exec-profile/src/main/java/demo/Main.java':
+      'package demo;\npublic class Main { public static void main(String[] args) {} }\n',
+    'exec-invalid-class/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>exec-maven-plugin</artifactId>
+      <configuration><mainClass>../escape</mainClass></configuration>
+    </plugin></plugins></build></project>`,
+    'exec-invalid-class/src/main/java/App.java':
+      'public class App { public static void main(String[] args) {} }\n',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { java: 3 })
+  const maven = result.suggestions.filter((item) => item.command === 'mvn')
+  assert.equal(maven.length, 3)
+  const both = maven.filter((item) => item.options.cwd === '${workspaceFolder}/exec-both')
+  assert.equal(both.length, 2)
+  const springBoot = both.find((item) => item.args[1] === 'spring-boot:run')
+  assert.deepEqual(springBoot.args, ['-q', 'spring-boot:run'])
+  const exec = both.find((item) => item.args[2] === 'exec:java')
+  assert.deepEqual(exec.args, ['-q', 'compile', 'exec:java', '-Dexec.mainClass=com.example.ExecApp'])
+  const only = maven.find((item) => item.options.cwd === '${workspaceFolder}/exec-only')
+  assert.deepEqual(only.args, ['-q', 'compile', 'exec:java', '-Dexec.mainClass=demo.Main'])
+  for (const project of ['exec-plugin-management', 'exec-profile', 'exec-no-main', 'exec-invalid-class']) {
+    assert.equal(maven.some((item) => item.options.cwd === `\${workspaceFolder}/${project}`), false)
+  }
+})
+
 test('Java 主入口忽略字符串字面量但保留字符串外代码', async (t) => {
   const root = await workspace(t, {
     'declared/pom.xml': `<project><build><plugins><plugin>
@@ -642,6 +704,43 @@ test('Java 主入口探测深度预算耗尽时不再静默漏报', async (t) =>
   const result = await scanOk(root, { maxDepth: 20 })
   assert.equal(result.truncated, true)
   assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口单文件超过探测上限时置 truncated', async (t) => {
+  const root = await workspace(t, {
+    'large-main/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'large-main/src/main/java/Big.java': `${'x'.repeat(128 * 1024 + 1)}
+public class Big { public static void main(String[] args) {} }
+`,
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Java 主入口读取失败时置 truncated', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) {
+    t.skip('需要非 root 的 POSIX 权限语义')
+    return
+  }
+  const root = await workspace(t, {
+    'unreadable-main/pom.xml': `<project><build><plugins><plugin>
+      <artifactId>spring-boot-maven-plugin</artifactId>
+    </plugin></plugins></build></project>`,
+    'unreadable-main/src/main/java/App.java':
+      'public class App { public static void main(String[] args) {} }\n',
+  })
+  const source = join(root, 'unreadable-main', 'src', 'main', 'java', 'App.java')
+  await chmod(source, 0o000)
+  try {
+    const result = await scanOk(root)
+    assert.equal(result.truncated, true)
+    assert.deepEqual(result.suggestions, [])
+  } finally {
+    await chmod(source, 0o644)
+  }
 })
 
 test('Gradle settings include、定向作用域与 application 插件', async (t) => {
@@ -735,6 +834,112 @@ test('Gradle include 超过解析上限时置 truncated', async (t) => {
   assert.deepEqual(result.suggestions, [])
 })
 
+test('Gradle 自定义 projectDir 与变量 include 映射', async (t) => {
+  const root = await workspace(t, {
+    'gradle-project-dir/settings.gradle': `def app = ':app'
+include app
+project(':app').projectDir = file('apps/app')
+include ':service'
+project(':service') {
+  projectDir = file('services/service')
+}
+`,
+    'gradle-project-dir/build.gradle': `project(':app') {
+  apply plugin: 'org.springframework.boot'
+}
+project(':service') {
+  apply plugin: 'org.springframework.boot'
+}
+`,
+    'gradle-project-dir/app/build.gradle': '',
+    'gradle-project-dir/app/src/main/java/DefaultApp.java':
+      'public class DefaultApp { public static void main(String[] args) {} }\n',
+    'gradle-project-dir/service/build.gradle': '',
+    'gradle-project-dir/service/src/main/java/DefaultService.java':
+      'public class DefaultService { public static void main(String[] args) {} }\n',
+    'gradle-project-dir/apps/app/build.gradle': '',
+    'gradle-project-dir/apps/app/src/main/java/App.java':
+      'public class App { public static void main(String[] args) {} }\n',
+    'gradle-project-dir/services/service/build.gradle': '',
+    'gradle-project-dir/services/service/src/main/java/Service.java':
+      'public class Service { public static void main(String[] args) {} }\n',
+    'gradle-project-dir-kts/settings.gradle.kts': `val kapp = ":kapp"
+include(kapp)
+project(":kapp").projectDir = File("apps/kapp")
+`,
+    'gradle-project-dir-kts/build.gradle.kts':
+      'project(":kapp") { apply(plugin = "org.springframework.boot") }\n',
+    'gradle-project-dir-kts/kapp/build.gradle.kts': '',
+    'gradle-project-dir-kts/kapp/src/main/kotlin/Default.kt': 'fun main() {}\n',
+    'gradle-project-dir-kts/apps/kapp/build.gradle.kts': '',
+    'gradle-project-dir-kts/apps/kapp/src/main/kotlin/Main.kt': 'fun main() {}\n',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { java: 3 })
+  const gradle = result.suggestions.filter((item) => item.command === 'gradle')
+  assert.deepEqual(
+    gradle.map((item) => item.options.cwd).sort(),
+    [
+      '${workspaceFolder}/gradle-project-dir/apps/app',
+      '${workspaceFolder}/gradle-project-dir/services/service',
+      '${workspaceFolder}/gradle-project-dir-kts/apps/kapp',
+    ].sort(),
+  )
+  assert.equal(gradle.every((item) => item.args[1] === 'bootRun'), true)
+})
+
+test('Gradle projectDir 拒绝工作区外路径', async (t) => {
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-gradle-outside-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  await mkdir(join(outside, 'src', 'main', 'java'), { recursive: true })
+  await writeFile(join(outside, 'build.gradle'), "plugins { id 'org.springframework.boot' version '3.2.0' }\n")
+  await writeFile(
+    join(outside, 'src', 'main', 'java', 'Outside.java'),
+    'public class Outside { public static void main(String[] args) {} }\n',
+  )
+  const root = await workspace(t, {
+    'gradle-project-dir-escape/settings.gradle': `include ':app'
+project(':app').projectDir = file('${outside.replace(/\\/g, '/')}')
+`,
+    'gradle-project-dir-escape/build.gradle':
+      "project(':app') { apply plugin: 'org.springframework.boot' }\n",
+    'gradle-project-dir-escape/app/build.gradle': '',
+    'gradle-project-dir-escape/app/src/main/java/Default.java':
+      'public class Default { public static void main(String[] args) {} }\n',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('Gradle projectDir 拒绝符号链接路径', async (t) => {
+  const root = await workspace(t, {
+    'gradle-project-dir-link/settings.gradle': `include ':app'
+project(':app').projectDir = file('link')
+`,
+    'gradle-project-dir-link/build.gradle':
+      "project(':app') { apply plugin: 'org.springframework.boot' }\n",
+    'gradle-project-dir-link/app/build.gradle': '',
+    'gradle-project-dir-link/app/src/main/java/Default.java':
+      'public class Default { public static void main(String[] args) {} }\n',
+    'gradle-project-dir-link/real-app/build.gradle': '',
+    'gradle-project-dir-link/real-app/src/main/java/Real.java':
+      'public class Real { public static void main(String[] args) {} }\n',
+  })
+  const link = join(root, 'gradle-project-dir-link', 'link')
+  try {
+    await symlink(
+      join(root, 'gradle-project-dir-link', 'real-app'),
+      link,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+  } catch {
+    t.skip('当前平台无法创建目录符号链接')
+    return
+  }
+  const result = await scanOk(root)
+  assert.deepEqual(result.suggestions, [])
+})
+
 test('.NET 识别 Worker 与 vbproj 并跳过类库', async (t) => {
   const root = await workspace(t, {
     'exe/App.csproj': `<Project Sdk="Microsoft.NET.Sdk">
@@ -804,6 +1009,186 @@ test('.NET Directory.Build.props 沿目录传递 OutputType', async (t) => {
       '${workspaceFolder}/props-root/win/app',
     ].sort(),
   )
+})
+
+test('.NET Directory.Build.props 显式导入链继承 OutputType', async (t) => {
+  const root = await workspace(t, {
+    'dotnet-import/shared/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'dotnet-import/win/Directory.Build.props':
+      '<Project><Import Project="..\\shared\\Directory.Build.props" /></Project>',
+    'dotnet-import/win/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import/unix/Directory.Build.props':
+      '<Project><Import Project="../shared/Directory.Build.props" /></Project>',
+    'dotnet-import/unix/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import/chain/mid/Directory.Build.props':
+      '<Project><Import Project="../../shared/Directory.Build.props" /></Project>',
+    'dotnet-import/chain/leaf/Directory.Build.props':
+      '<Project><Import Project="../mid/Directory.Build.props" /></Project>',
+    'dotnet-import/chain/leaf/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import/no-import/Directory.Build.props': '<Project></Project>',
+    'dotnet-import/no-import/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import/prefix/Directory.Build.props':
+      '<Project><Import Project="$(MSBuildThisFileDirectory)..\\shared\\Directory.Build.props" /></Project>',
+    'dotnet-import/prefix/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import/prefix-slash/Directory.Build.props':
+      '<Project><Import Project="$(MSBuildThisFileDirectory)\\..\\shared\\Directory.Build.props" /></Project>',
+    'dotnet-import/prefix-slash/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import/own/Directory.Build.props':
+      `<Project><Import Project="../shared/Directory.Build.props" />
+        <PropertyGroup><OutputType>Library</OutputType></PropertyGroup>
+      </Project>`,
+    'dotnet-import/own/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import-parent/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'dotnet-import-parent/child/Directory.Build.props':
+      '<Project><Import Project="..\\Directory.Build.props" /></Project>',
+    'dotnet-import-parent/child/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.deepEqual(result.summary, { dotnet: 6 })
+  assert.deepEqual(
+    result.suggestions.map((item) => item.options.cwd).sort(),
+    [
+      '${workspaceFolder}/dotnet-import/chain/leaf',
+      '${workspaceFolder}/dotnet-import/prefix',
+      '${workspaceFolder}/dotnet-import/prefix-slash',
+      '${workspaceFolder}/dotnet-import/unix',
+      '${workspaceFolder}/dotnet-import/win',
+      '${workspaceFolder}/dotnet-import-parent/child',
+    ].sort(),
+  )
+})
+
+test('.NET Directory.Build.props 大量 Import 目录预算耗尽置 truncated', async (t) => {
+  const files = {
+    'dotnet-import-many/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  }
+  const imports = []
+  for (let index = 0; index < 300; index += 1) {
+    const tag = String(index).padStart(3, '0')
+    files[`dotnet-import-many/props/p${tag}/Directory.Build.props`] = '<Project></Project>'
+    imports.push(`<Import Project="../props/p${tag}/Directory.Build.props" />`)
+  }
+  files['dotnet-import-many/app/Directory.Build.props'] = `<Project>${imports.join('')}</Project>`
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 大量 Import 读取预算耗尽置 truncated', async (t) => {
+  const files = {
+    'dotnet-import-reads/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  }
+  const imports = []
+  for (let index = 0; index < 250; index += 1) {
+    const tag = String(index).padStart(3, '0')
+    files[`dotnet-import-reads/app/p${tag}.props`] = '<Project></Project>'
+    imports.push(`<Import Project="p${tag}.props" />`)
+  }
+  files['dotnet-import-reads/app/Directory.Build.props'] = `<Project>${imports.join('')}</Project>`
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 大量重复 Import 文件预算耗尽置 truncated', async (t) => {
+  const root = await workspace(t, {
+    'dotnet-import-duplicate/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import-duplicate/app/shared.props': '<Project></Project>',
+    'dotnet-import-duplicate/app/Directory.Build.props':
+      `<Project>${'<Import Project="shared.props" />'.repeat(250)}</Project>`,
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 超深 Import 链置 truncated', async (t) => {
+  const files = {
+    'dotnet-import-deep/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  }
+  const chainLength = 10
+  for (let index = 0; index < chainLength; index += 1) {
+    const tag = String(index).padStart(3, '0')
+    if (index === chainLength - 1) {
+      files[`dotnet-import-deep/props/p${tag}/Directory.Build.props`] = `<Project>
+        <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+      </Project>`
+      continue
+    }
+    const next = String(index + 1).padStart(3, '0')
+    files[`dotnet-import-deep/props/p${tag}/Directory.Build.props`] =
+      `<Project><Import Project="../p${next}/Directory.Build.props" /></Project>`
+  }
+  files['dotnet-import-deep/app/Directory.Build.props'] =
+    '<Project><Import Project="../props/p000/Directory.Build.props" /></Project>'
+  const root = await workspace(t, files)
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 拒绝越界与循环导入', async (t) => {
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-dotnet-outside-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  const outsideProps = join(outside, 'Directory.Build.props')
+  await writeFile(outsideProps, `<Project>
+    <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  </Project>`)
+  const root = await workspace(t, {
+    'dotnet-import-escape/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'dotnet-import-escape/app/Directory.Build.props':
+      `<Project><Import Project="${outsideProps.replace(/\\/g, '/')}" /></Project>`,
+    'dotnet-import-escape/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+    'dotnet-import-cycle/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'dotnet-import-cycle/a/Directory.Build.props':
+      '<Project><Import Project="../b/Directory.Build.props" /></Project>',
+    'dotnet-import-cycle/b/Directory.Build.props':
+      '<Project><Import Project="../a/Directory.Build.props" /></Project>',
+    'dotnet-import-cycle/a/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.deepEqual(result.suggestions, [])
+})
+
+test('.NET Directory.Build.props 拒绝符号链接导入', async (t) => {
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-dotnet-link-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  await writeFile(join(outside, 'Directory.Build.props'), `<Project>
+    <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  </Project>`)
+  const root = await workspace(t, {
+    'dotnet-import-link/Directory.Build.props': `<Project>
+      <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+    </Project>`,
+    'dotnet-import-link/app/Directory.Build.props':
+      '<Project><Import Project="../link/Directory.Build.props" /></Project>',
+    'dotnet-import-link/app/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"></Project>',
+  })
+  try {
+    await symlink(
+      outside,
+      join(root, 'dotnet-import-link', 'link'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+  } catch {
+    t.skip('当前平台无法创建目录符号链接')
+    return
+  }
+  const result = await scanOk(root)
+  assert.equal(result.truncated, false)
+  assert.deepEqual(result.suggestions, [])
 })
 
 test('PHP composer 只过滤明确事件并生成 artisan', async (t) => {
@@ -923,18 +1308,86 @@ test('Elixir endpoint 探测文件预算耗尽时不再静默漏报', async (t) 
   assert.deepEqual(result.suggestions, [])
 })
 
-test('Scala sbt 需要源码目录', async (t) => {
+test('Scala sbt 需要真实主入口', async (t) => {
   const root = await workspace(t, {
     'build.sbt': 'name := "app"\n',
-    'src/main/scala/Main.scala': 'object Main\n',
+    'src/main/scala/Main.scala': 'object Main { def main(args: Array[String]): Unit = {} }\n',
+    'annotation/build.sbt': 'name := "annotated"\n',
+    'annotation/src/main/scala/Run.scala': '@main def run(): Unit = ()\n',
+    'app-entry/build.sbt': 'name := "app-entry"\n',
+    'app-entry/src/main/scala/Main.scala': 'object Main extends App { println("run") }\n',
+    'lib/build.sbt': 'name := "lib"\n',
+    'lib/src/main/scala/Lib.scala': `object Lib {
+  // @main def ignored(): Unit = ()
+  // object Ignored extends App
+  val fake = "def main(args: Array[String]): Unit = {}; object Fake extends App with Serializable"
+}
+`,
     'notrun/build.sbt': 'name := "other"\n',
   })
   const result = await scanOk(root)
-  assert.deepEqual(result.summary, { scala: 1 })
-  const [suggestion] = result.suggestions
-  assert.equal(suggestion.command, 'sbt')
-  assert.deepEqual(suggestion.args, ['run'])
-  assert.equal(suggestion.options.cwd, null)
+  assert.deepEqual(result.summary, { scala: 3 })
+  const cwds = result.suggestions.map((item) => item.options.cwd)
+  assert.ok(cwds.includes(null))
+  assert.ok(cwds.includes('${workspaceFolder}/annotation'))
+  assert.ok(cwds.includes('${workspaceFolder}/app-entry'))
+  assert.ok(result.suggestions.every((item) => item.command === 'sbt' && item.args[0] === 'run'))
+})
+
+test('Scala 多模块按真实主入口生成模块 run', async (t) => {
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-scala-outside-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  await mkdir(join(outside, 'src', 'main', 'scala'), { recursive: true })
+  await writeFile(
+    join(outside, 'src', 'main', 'scala', 'Escape.scala'),
+    'object Escape { def main(args: Array[String]): Unit = {} }\n',
+  )
+  const root = await workspace(t, {
+    'scala-multi/build.sbt': `lazy val root = (project in file(".")).aggregate(core, api, cli, lib, nosrc, escape)
+lazy val core = (project in file("modules/core"))
+lazy val api = project.in(file("apps/api"))
+lazy val cli = (project in file("apps/cli"))
+lazy val lib = (project in file("modules/lib"))
+lazy val nosrc = (project in file("tools/nosrc"))
+lazy val escape = (project in file("${outside.replace(/\\/g, '/')}"))
+`,
+    'scala-multi/modules/core/src/main/scala/Core.scala':
+      'object Core extends App with Serializable { println("run") }\n',
+    'scala-multi/apps/api/src/main/java/App.java':
+      'public class App { public static void main(String[] args) {} }\n',
+    'scala-multi/apps/cli/src/main/scala/Run.scala': '@main def run(): Unit = ()\n',
+    'scala-multi/modules/lib/src/main/scala/Lib.scala': `object Lib {
+  // object LibComment extends App
+  val fake = "object LibString extends App with Serializable"
+}
+`,
+    'scala-multi/modules/lib/src/main/java/Lib.java': 'public class Lib {}\n',
+    'scala-multi/tools/nosrc/README.md': '',
+  })
+  const result = await scanOk(root)
+  assert.deepEqual(result.summary, { scala: 3 })
+  assert.deepEqual(
+    result.suggestions.map((item) => item.args).sort(),
+    [['-q', 'api/run'], ['-q', 'cli/run'], ['-q', 'core/run']].sort(),
+  )
+  assert.equal(
+    result.suggestions.every((item) => item.options.cwd === '${workspaceFolder}/scala-multi'),
+    true,
+  )
+  assert.equal(result.suggestions.some((item) => item.args[0] === 'run'), false)
+})
+
+test('Scala build.sbt 模块数量超过上限时置 truncated', async (t) => {
+  const modules = Array.from(
+    { length: 129 },
+    (_, index) => `lazy val m${index} = (project in file("modules/m${index}"))`,
+  ).join('\n')
+  const root = await workspace(t, {
+    'scala-many/build.sbt': `${modules}\n`,
+  })
+  const result = await scanOk(root)
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.suggestions, [])
 })
 
 test('Dart 与 Flutter 区分运行方式且 Flutter 需要 lib/main.dart', async (t) => {

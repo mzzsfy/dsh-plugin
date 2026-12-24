@@ -101,9 +101,9 @@
 
 ### 扫描工作区
 
-运行配置编辑器里点「扫描工作区」，只读扫描当前工作区，按工程类型列出可生成的配置建议；支持全选/取消全选，默认勾选尚未存在的建议，勾选后点「添加所选」批量写入。已存在的语义配置不会重复添加；建议名与现有配置或任务重名时自动使用「原名 副本」系列名称。扫描受目录深度、目录数、工程数、建议数与清单大小上限约束，预算耗尽时提示结果被截断，部分目录或清单无法读取、单个清单超出大小上限时分别提示；工作区本身不可读时显示失败原因。读取当前配置时沿用工作区既有迁移流程。
+运行配置编辑器里点「扫描工作区」，只读扫描当前工作区，按工程类型列出可生成的配置建议；支持筛选、全选/取消全选，默认勾选尚未存在的建议，勾选后点「添加所选」批量写入。扫描面板的筛选只影响显示，不改变选择和导入范围；重新扫描时仍可新增的项保留上次选择。已存在的语义配置不会重复添加；建议名与现有配置或任务重名时自动使用「原名 副本」系列名称。批量添加在一次工作区事务内提交，校验或版本冲突失败时任务文件与配置账本都不改动；写入失败时按既有提交协议回滚，回滚未完成会在界面提示重新加载核对。扫描受目录深度、目录数、工程数、建议数与清单大小上限约束，预算耗尽时提示结果被截断，部分目录或清单无法读取、单个清单超出大小上限时分别提示；工作区本身不可读时显示失败原因。读取当前配置时沿用工作区既有迁移流程。
 
-扫描只生成通用命令配置，不选择执行目标、不绑定 SDK，也不安装工具链。支持 package.json（npm/pnpm/yarn/bun 脚本）、Deno 任务、Python 包入口/Django/声明的 console scripts（PEP 621、setup.py、setup.cfg、Poetry）、Go 模块入口、Rust Cargo（含 `src/bin` 与 `[[bin]]`）、Java/Kotlin Spring Boot（Maven/Gradle，含父 POM 模块继承）、Gradle settings include/project 定向作用域与 application、.NET（含最近一层 `Directory.Build.props` 的 `OutputType` 继承）、PHP Composer 与 Laravel、Ruby on Rails/Rack、Elixir Phoenix、Scala sbt、Dart/Flutter 与 Swift Package；没有工程清单的单文件 main 不在扫描范围内。根配置沿用默认工作目录，子目录路径使用 `${workspaceFolder}` 投影；Windows 上清单文件名按大小写不敏感匹配。执行前请确认目标环境里对应的工具命令可用。
+扫描只生成通用命令配置，不选择执行目标、不绑定 SDK，也不安装工具链。支持 package.json（npm/pnpm/yarn/bun 脚本）、Deno 任务、Python 包入口/Django/声明的 console scripts（PEP 621、setup.py、setup.cfg、Poetry）、Go 模块入口、Rust Cargo（含 `src/bin` 与 `[[bin]]`）、Java/Kotlin Spring Boot（Maven/Gradle，含父 POM 模块继承）、Maven exec 插件、Gradle settings include/project 定向作用域、自定义 projectDir、application 插件与简单变量 include、.NET（含最近一层 `Directory.Build.props` 与显式 Import 的 `OutputType` 继承）、PHP Composer 与 Laravel、Ruby on Rails/Rack、Elixir Phoenix、Scala sbt（含常见多模块 project 声明）、Dart/Flutter 与 Swift Package；没有工程清单的单文件 main 不在扫描范围内。根配置沿用默认工作目录，子目录路径使用 `${workspaceFolder}` 投影；Windows 上清单文件名按大小写不敏感匹配。执行前请确认目标环境里对应的工具命令可用。
 
 ## 停止阶梯
 

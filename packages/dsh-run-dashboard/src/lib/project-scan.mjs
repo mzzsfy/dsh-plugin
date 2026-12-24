@@ -21,15 +21,26 @@ export const MAX_MANIFEST_BYTES = 512 * 1024
 // 主入口与 endpoint 探测的独立预算
 const GRADLE_MAIN_SCAN = { maxDepth: 8, maxFiles: 200, maxDirs: 200 }
 const GRADLE_MAIN_MAX_BYTES = 128 * 1024
+const JAVA_STATIC_MAIN_PATTERN = /\bstatic\s+void\s+main\s*\(/
 const JAVA_MAIN_PATTERNS = [
-  /\bstatic\s+void\s+main\s*\(/,
+  JAVA_STATIC_MAIN_PATTERN,
   /\bfun\s+main\s*\(/,
   /\bdef\s+main\s*\(/,
+]
+const SCALA_MAIN_PATTERNS = [
+  /\bdef\s+main\s*\(/,
+  /@main\b/,
+  /\bobject\s+[A-Za-z_]\w*\s+extends\b[^{]*\bApp\b/,
 ]
 const ELIXIR_ENDPOINT_SCAN = { maxDepth: 6, maxFiles: 500, maxDirs: 500 }
 const MAVEN_PARENT_MAX_DEPTH = 8
 const MAVEN_MODULE_LIMIT = 128
+const SCALA_MODULE_LIMIT = 128
+const MAVEN_MAIN_CLASS_PATTERN = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/
 const GRADLE_INCLUDE_LIMIT = 256
+const GRADLE_SETTING_VARIABLE_LIMIT = 256
+// .NET props 显式导入探测的独立预算
+const DOTNET_IMPORT_SCAN = { maxDepth: 8, maxFiles: 200, maxReads: 160, maxDirs: 128 }
 
 const WORKSPACE_FOLDER = '${workspaceFolder}'
 const IS_WIN32 = process.platform === 'win32'
@@ -235,10 +246,36 @@ const detectPackageManager = (entries, packageJson) => {
 
 const isComposerLifecycle = (name) => COMPOSER_LIFECYCLE.has(name)
 
+const mavenExecMainClass = (text) => {
+  const withoutProfiles = text.replace(/<profiles\b[\s\S]*?<\/profiles>/g, '')
+  const withoutPluginManagement = withoutProfiles.replace(/<pluginManagement\b[\s\S]*?<\/pluginManagement>/g, '')
+  for (const build of withoutPluginManagement.matchAll(/<build\b[^>]*>([\s\S]*?)<\/build>/g)) {
+    for (const group of build[1].matchAll(/<plugins\b[^>]*>([\s\S]*?)<\/plugins>/g)) {
+      for (const plugin of group[1].matchAll(/<plugin\b[^>]*>([\s\S]*?)<\/plugin>/g)) {
+        const pluginWithoutNested = plugin[1]
+          .replace(/<dependencies\b[\s\S]*?<\/dependencies>/g, '')
+          .replace(/<executions\b[\s\S]*?<\/executions>/g, '')
+          .replace(/<configuration\b[\s\S]*?<\/configuration>/g, '')
+        const artifact = /<artifactId>\s*([^<]+?)\s*<\/artifactId>/.exec(pluginWithoutNested)
+        if (artifact === null || artifact[1].trim() !== 'exec-maven-plugin') continue
+        const withoutExecutions = plugin[1].replace(/<executions\b[\s\S]*?<\/executions>/g, '')
+        const configuration = /<configuration\b[^>]*>([\s\S]*?)<\/configuration>/.exec(withoutExecutions)
+        if (configuration === null) continue
+        const mainClass = /<mainClass>\s*([^<]+?)\s*<\/mainClass>/.exec(configuration[1])
+        if (mainClass === null) continue
+        const value = mainClass[1].trim()
+        if (MAVEN_MAIN_CLASS_PATTERN.test(value)) return value
+      }
+    }
+  }
+  return null
+}
+
 const parsePom = (text) => {
   const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
   const packaging = /<packaging>\s*([^<]+?)\s*<\/packaging>/.exec(stripped)?.[1].trim() ?? 'jar'
-  const withoutPluginManagement = stripped.replace(/<pluginManagement\b[\s\S]*?<\/pluginManagement>/g, '')
+  const withoutProfiles = stripped.replace(/<profiles\b[\s\S]*?<\/profiles>/g, '')
+  const withoutPluginManagement = withoutProfiles.replace(/<pluginManagement\b[\s\S]*?<\/pluginManagement>/g, '')
   const ownSpringBoot = /<artifactId>\s*spring-boot-maven-plugin\s*<\/artifactId>/.test(withoutPluginManagement)
   const modules = []
   let modulesTruncated = false
@@ -259,12 +296,71 @@ const parsePom = (text) => {
       relativePath: relativeMatch === null ? '../pom.xml' : (relativeMatch[1] ?? '').trim(),
     }
   }
-  return { packaging, ownSpringBoot, modules, modulesTruncated, parent }
+  return {
+    packaging,
+    ownSpringBoot,
+    execMainClass: mavenExecMainClass(stripped),
+    modules,
+    modulesTruncated,
+    parent,
+  }
 }
 
 const stripGradleComments = (text) => text
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .replace(/(^|[^:])\/\/.*$/gm, '$1')
+
+const stripGradleBraceBlocks = (text) => {
+  let output = ''
+  let depth = 0
+  let quote = null
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (quote !== null) {
+      if (depth === 0) output += ch
+      if (ch === '\\') {
+        i += 1
+        if (depth === 0 && i < text.length) output += text[i]
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      if (depth === 0) output += ch
+      continue
+    }
+    if (ch === '{') {
+      depth += 1
+      if (depth === 1) output += ' '
+      continue
+    }
+    if (ch === '}') {
+      if (depth > 0) depth -= 1
+      continue
+    }
+    if (depth === 0) output += ch
+  }
+  return output
+}
+
+const gradleSettingVariables = (text) => {
+  const variables = new Map()
+  const seen = new Set()
+  const source = stripGradleBraceBlocks(stripGradleComments(text))
+  for (const match of source.matchAll(/\b(?:def|val|var)\s+([A-Za-z_]\w*)(?:\s*:\s*String)?\s*=\s*(['"])([^'"]+)\2/g)) {
+    const name = match[1]
+    if (seen.has(name)) {
+      variables.delete(name)
+      continue
+    }
+    if (variables.size >= GRADLE_SETTING_VARIABLE_LIMIT) break
+    seen.add(name)
+    if (!match[3].includes('$')) variables.set(name, match[3])
+  }
+  return variables
+}
 
 function matchingBrace(text, openIndex) {
   let depth = 0
@@ -359,6 +455,7 @@ function extractGradleBlocks(text) {
       rest += text.slice(index, match.index)
       blocks.push({
         name: 'project',
+        args,
         target: target === null ? null : target[1] ?? target[2],
         body: text.slice(cursor + 1, braceClose),
       })
@@ -425,6 +522,75 @@ const gradleProjectPath = (text) => {
   return value.startsWith(':') ? value : `:${value}`
 }
 
+const gradleProjectPathFromArgs = (args, variables) => {
+  if (typeof args !== 'string') return null
+  const named = /^\s*path\s*[:=]\s*(?:['"]([^'"]+)['"]|([A-Za-z_]\w*))/.exec(args)
+  if (named !== null) {
+    const value = named[1] ?? variables.get(named[2])
+    return value === undefined ? null : gradleProjectPath(value)
+  }
+  const literal = /['"]([^'"]+)['"]/.exec(args)
+  if (literal !== null) return gradleProjectPath(literal[1])
+  const identifier = /^\s*([A-Za-z_]\w*)\s*$/.exec(args)
+  if (identifier === null) return null
+  const value = variables.get(identifier[1])
+  return value === undefined ? null : gradleProjectPath(value)
+}
+
+const gradleFileValueAt = (text, variables) => {
+  const call = /^(?:new\s+)?(?:file|File)\s*\(/.exec(text.trimStart())
+  if (call === null) return null
+  const source = text.trimStart()
+  const open = call[0].length - 1
+  const close = matchingParen(source, open)
+  if (close < 0) return null
+  const args = source.slice(open + 1, close)
+  const literal = /^\s*(['"])([^'"]+)\1\s*$/.exec(args)
+  if (literal !== null) return literal[2].includes('$') ? null : literal[2]
+  const identifier = /^\s*([A-Za-z_]\w*)\s*$/.exec(args)
+  if (identifier !== null) return variables.get(identifier[1]) ?? null
+  const twoArgs = /^\s*[^,()]+,\s*(?:['"]([^'"]+)['"]|([A-Za-z_]\w*))\s*$/.exec(args)
+  if (twoArgs !== null) {
+    const value = twoArgs[1] ?? variables.get(twoArgs[2])
+    return value === undefined || value.includes('$') ? null : value
+  }
+  return null
+}
+
+const gradleProjectDirValue = (text, variables) => {
+  for (const match of text.matchAll(/\bprojectDir\s*=\s*/g)) {
+    const value = gradleFileValueAt(text.slice(match.index + match[0].length).trimStart(), variables)
+    if (value !== null) return value
+  }
+  return null
+}
+
+const gradleProjectDirOverrides = (text, variables) => {
+  const overrides = new Map()
+  const source = stripGradleComments(text)
+  const { rest, blocks } = extractGradleBlocks(source)
+  for (const block of blocks) {
+    if (block.name !== 'project') continue
+    const projectPath = gradleProjectPathFromArgs(block.args, variables)
+    if (projectPath === null) continue
+    const value = gradleProjectDirValue(block.body, variables)
+    if (value !== null) overrides.set(projectPath, value)
+  }
+  for (const match of rest.matchAll(/\bproject\s*\(/g)) {
+    const open = match.index + match[0].length - 1
+    const close = matchingParen(rest, open)
+    if (close < 0) continue
+    const projectPath = gradleProjectPathFromArgs(rest.slice(open + 1, close), variables)
+    if (projectPath === null) continue
+    const tail = rest.slice(close + 1)
+    const assignment = /^\s*\.\s*projectDir\s*=\s*/.exec(tail)
+    if (assignment === null) continue
+    const value = gradleFileValueAt(tail.slice(assignment[0].length).trimStart(), variables)
+    if (value !== null) overrides.set(projectPath, value)
+  }
+  return overrides
+}
+
 function gradleScopes(text) {
   const stripped = stripGradleComments(text)
   const { rest, blocks } = extractGradleBlocks(stripped)
@@ -473,7 +639,7 @@ const gradleEffectiveScope = (rules, projectPath) => {
   return { springBoot, application, mainClass }
 }
 
-const gradleIncludes = (text) => {
+const gradleIncludes = (text, variables = new Map()) => {
   const includes = []
   const seen = new Set()
   let truncated = false
@@ -509,8 +675,10 @@ const gradleIncludes = (text) => {
       body = source.slice(cursor, end)
       pattern.lastIndex = end
     }
-    for (const item of body.matchAll(/['"]([^'"]+)['"]/g)) {
-      const path = gradleProjectPath(item[1])
+    for (const item of body.matchAll(/['"]([^'"]+)['"]|\b([A-Za-z_]\w*)\b/g)) {
+      const raw = item[1] ?? variables.get(item[2])
+      if (raw === undefined) continue
+      const path = gradleProjectPath(raw)
       if (path === null || path === ':' || seen.has(path)) continue
       if (includes.length >= GRADLE_INCLUDE_LIMIT) {
         truncated = true
@@ -523,11 +691,11 @@ const gradleIncludes = (text) => {
   return { includes, truncated }
 }
 
-async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onBudgetExhausted) {
+async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onProbeIncomplete) {
   const budget = { files: limits.maxFiles, dirs: limits.maxDirs }
   const walk = async (abs, depth) => {
     if (budget.dirs <= 0) {
-      onBudgetExhausted?.()
+      onProbeIncomplete?.()
       return false
     }
     budget.dirs -= 1
@@ -543,7 +711,7 @@ async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onBud
       if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue
       if (entry.isDirectory()) {
         if (depth >= limits.maxDepth) {
-          onBudgetExhausted?.()
+          onProbeIncomplete?.()
           continue
         }
         if (await walk(join(abs, entry.name), depth + 1)) return true
@@ -551,7 +719,7 @@ async function findFileInTree(roots, limits, inspectFile, onUnreadableDir, onBud
       }
       if (!entry.isFile()) continue
       if (budget.files <= 0) {
-        onBudgetExhausted?.()
+        onProbeIncomplete?.()
         return false
       }
       budget.files -= 1
@@ -611,7 +779,7 @@ const stripCodeNoise = (text) => {
   return output
 }
 
-const hasJavaMainEntry = (abs, onUnreadableDir, onBudgetExhausted) => {
+const hasJavaMainEntry = (abs, onUnreadableDir, onProbeIncomplete) => {
   const roots = ['java', 'kotlin', 'groovy'].map((name) => join(abs, 'src', 'main', name))
   return findFileInTree(roots, GRADLE_MAIN_SCAN, async (path) => {
     let info
@@ -620,24 +788,60 @@ const hasJavaMainEntry = (abs, onUnreadableDir, onBudgetExhausted) => {
     } catch {
       return false
     }
-    if (!info.isFile() || info.size > GRADLE_MAIN_MAX_BYTES) return false
+    if (!info.isFile()) return false
+    if (info.size > GRADLE_MAIN_MAX_BYTES) {
+      onProbeIncomplete?.()
+      return false
+    }
     let text
     try {
       text = await readFile(path, 'utf8')
     } catch {
+      onProbeIncomplete?.()
       return false
     }
     const code = stripCodeNoise(text)
     return JAVA_MAIN_PATTERNS.some((pattern) => pattern.test(code))
-  }, onUnreadableDir, onBudgetExhausted)
+  }, onUnreadableDir, onProbeIncomplete)
 }
 
-const hasElixirEndpoint = (abs, onUnreadableDir, onBudgetExhausted) => findFileInTree(
+const hasScalaMainEntry = (abs, onUnreadableDir, onProbeIncomplete) => {
+  const roots = ['scala', 'java'].map((name) => join(abs, 'src', 'main', name))
+  return findFileInTree(roots, GRADLE_MAIN_SCAN, async (path, name) => {
+    const lower = name.toLowerCase()
+    const isScala = lower.endsWith('.scala')
+    const isJava = lower.endsWith('.java')
+    if (!isScala && !isJava) return false
+    let info
+    try {
+      info = await lstat(path)
+    } catch {
+      return false
+    }
+    if (!info.isFile()) return false
+    if (info.size > GRADLE_MAIN_MAX_BYTES) {
+      onProbeIncomplete?.()
+      return false
+    }
+    let text
+    try {
+      text = await readFile(path, 'utf8')
+    } catch {
+      onProbeIncomplete?.()
+      return false
+    }
+    const code = stripCodeNoise(text)
+    if (isScala) return SCALA_MAIN_PATTERNS.some((pattern) => pattern.test(code))
+    return JAVA_STATIC_MAIN_PATTERN.test(code)
+  }, onUnreadableDir, onProbeIncomplete)
+}
+
+const hasElixirEndpoint = (abs, onUnreadableDir, onProbeIncomplete) => findFileInTree(
   [join(abs, 'lib')],
   ELIXIR_ENDPOINT_SCAN,
   (_path, name) => name === 'endpoint.ex',
   onUnreadableDir,
-  onBudgetExhausted,
+  onProbeIncomplete,
 )
 
 const isIgnoredGoSource = (text) => {
@@ -654,12 +858,64 @@ const dotnetOutputTypeOf = (text) => {
   return match === null ? null : match[1].trim()
 }
 
+const dotnetImportsOf = (text) => {
+  const source = text.replace(/<!--[\s\S]*?-->/g, '')
+  const imports = []
+  for (const match of source.matchAll(/<Import\b[^>]*\bProject\s*=\s*(['"])([^'"]+)\1[^>]*>/gi)) {
+    for (const part of match[2].split(';')) {
+      const value = part.trim()
+      if (value !== '') imports.push(value)
+    }
+  }
+  return imports
+}
+
+const normalizeDotnetImportPath = (text) => {
+  let value = text.trim()
+  if (/^\$\(MSBuildThisFileDirectory\)/i.test(value)) {
+    value = value.replace(/^\$\(MSBuildThisFileDirectory\)/i, '').replace(/^[\\/]+/, '').trim()
+  }
+  if (value === '' || value.includes('$(')) return null
+  return value.replace(/\\/g, '/')
+}
+
 const dotnetProjectIsRunnable = (text, inheritedOutputType) => {
   const stripped = text.replace(/<!--[\s\S]*?-->/g, '')
   if (/<Project\b[^>]*\bSdk\s*=\s*["'][^"']*Microsoft\.NET\.Sdk\.(?:Web|Worker)[^"']*["']/i.test(stripped)) return true
   const ownOutputType = dotnetOutputTypeOf(stripped)
   if (ownOutputType !== null) return /^(?:Exe|WinExe)$/i.test(ownOutputType)
   return inheritedOutputType !== null && /^(?:Exe|WinExe)$/i.test(inheritedOutputType)
+}
+
+const scalaModules = (text) => {
+  const modules = []
+  const seen = new Set()
+  let truncated = false
+  const source = stripGradleComments(text)
+  const add = (id, path) => {
+    const key = `${id}\0${path}`
+    if (seen.has(key)) return true
+    if (modules.length >= SCALA_MODULE_LIMIT) {
+      truncated = true
+      return false
+    }
+    seen.add(key)
+    modules.push({ id, path })
+    return true
+  }
+  for (const match of source.matchAll(
+    /(?:lazy\s+)?val\s+([A-Za-z_]\w*)(?:\s*:\s*Project)?\s*=\s*\(?\s*project\s*\.?\s*in\s*\(?\s*file\s*\(\s*(['"])([^'"]+)\2\s*\)/g,
+  )) {
+    if (!add(match[1], match[3])) break
+  }
+  if (!truncated) {
+    for (const match of source.matchAll(
+      /(?:lazy\s+)?val\s+[A-Za-z_]\w*(?:\s*:\s*Project)?\s*=\s*Project\s*\(\s*(['"])([^'"]+)\1\s*,\s*file\s*\(\s*(['"])([^'"]+)\3\s*\)/g,
+    )) {
+      if (!add(match[2], match[4])) break
+    }
+  }
+  return { modules, truncated }
 }
 
 const pubspecInfo = (text) => {
@@ -1009,6 +1265,60 @@ export async function scanProject(workspace, options = {}) {
     if (await hasUnsafeSymlink(target)) return null
     return target
   }
+  const walkDotnetPropsOutputType = async (propsAbs, text, trace, depth) => {
+    const own = dotnetOutputTypeOf(text)
+    if (own !== null) return own
+    const imports = dotnetImportsOf(text)
+    if (imports.length === 0) return null
+    if (depth >= DOTNET_IMPORT_SCAN.maxDepth) {
+      markTruncated()
+      return null
+    }
+    for (const raw of imports) {
+      if (trace.filesLeft <= 0) {
+        markTruncated()
+        return null
+      }
+      trace.filesLeft -= 1
+      const normalized = normalizeDotnetImportPath(raw)
+      if (normalized === null) continue
+      const importAbs = await parsedPathWithin(dirname(propsAbs), normalized)
+      if (importAbs === null) continue
+      const key = pathKey(importAbs)
+      if ((await entryKind(importAbs)) !== 'file') continue
+      if (trace.visitedFiles.has(key)) continue
+      const importDir = pathKey(dirname(importAbs))
+      if (!trace.visitedDirs.has(importDir)) {
+        if (trace.dirsLeft <= 0) {
+          markTruncated()
+          return null
+        }
+        trace.dirsLeft -= 1
+        trace.visitedDirs.add(importDir)
+      }
+      if (trace.readsLeft <= 0) {
+        markTruncated()
+        return null
+      }
+      trace.readsLeft -= 1
+      const imported = await readManifestFile(importAbs)
+      if (imported.text === null) continue
+      trace.visitedFiles.add(key)
+      const outputType = await walkDotnetPropsOutputType(importAbs, imported.text, trace, depth + 1)
+      if (outputType !== null) return outputType
+    }
+    return null
+  }
+  const resolveDotnetPropsOutputType = async (propsAbs, text) => {
+    const trace = {
+      filesLeft: DOTNET_IMPORT_SCAN.maxFiles - 1,
+      readsLeft: DOTNET_IMPORT_SCAN.maxReads - 1,
+      dirsLeft: DOTNET_IMPORT_SCAN.maxDirs - 1,
+      visitedFiles: new Set([pathKey(propsAbs)]),
+      visitedDirs: new Set([pathKey(dirname(propsAbs))]),
+    }
+    return walkDotnetPropsOutputType(propsAbs, text, trace, 0)
+  }
   const pomCache = new Map()
   const readPomInfo = async (abs) => {
     const key = pathKey(abs)
@@ -1082,13 +1392,14 @@ export async function scanProject(workspace, options = {}) {
     dotnetOutputType: null,
   }]
 
-  while (queue.length > 0 && !state.halt) {
+  for (let queueIndex = 0; queueIndex < queue.length && !state.halt; queueIndex += 1) {
     if (state.dirs >= limits.maxDirs) {
       markTruncated()
       break
     }
     state.dirs += 1
-    const item = queue.shift()
+    const item = queue[queueIndex]
+    queue[queueIndex] = null
     let entries = item.entries
     if (entries === undefined) {
       try {
@@ -1118,8 +1429,11 @@ export async function scanProject(workspace, options = {}) {
     let dotnetOutputType = item.dotnetOutputType
     const propsName = fileNamed(entries, 'Directory.Build.props')
     if (propsName !== null) {
-      const propsText = await readManifest(propsName)
-      dotnetOutputType = propsText === null ? null : dotnetOutputTypeOf(propsText)
+      const propsAbs = join(item.abs, propsName)
+      const propsText = (await readManifestFile(propsAbs)).text
+      dotnetOutputType = propsText === null
+        ? null
+        : await resolveDotnetPropsOutputType(propsAbs, propsText)
     }
 
     const packageText = await readManifest('package.json')
@@ -1357,21 +1671,35 @@ export async function scanProject(workspace, options = {}) {
         pomCache.set(pathKey(pomAbs), pom)
         if (pom.modulesTruncated) markTruncated()
         const inherited = await mavenInheritsSpringBoot(pomAbs, pom, 0, new Set())
-        const effective = pom.ownSpringBoot || inherited
+        const springBoot = pom.ownSpringBoot || inherited
         if (
-          effective
+          (springBoot || pom.execMainClass !== null)
           && pom.packaging.toLowerCase() !== 'pom'
           && await hasJavaMainEntry(item.abs, markUnreadableDir, markTruncated)
         ) {
-          addSuggestion({
-            kind: 'java',
-            tool: 'Maven',
-            target: 'spring-boot:run',
-            command: 'mvn',
-            args: ['-q', 'spring-boot:run'],
-            cwd: item.rel,
-            source: joinRel(item.rel, pomName),
-          })
+          if (springBoot) {
+            addSuggestion({
+              kind: 'java',
+              tool: 'Maven',
+              target: 'spring-boot:run',
+              command: 'mvn',
+              args: ['-q', 'spring-boot:run'],
+              cwd: item.rel,
+              source: joinRel(item.rel, pomName),
+            })
+          }
+          if (pom.execMainClass !== null && !state.halt) {
+            addSuggestion({
+              kind: 'java',
+              tool: 'Maven',
+              target: 'exec:java',
+              labelTarget: `exec:java ${pom.execMainClass}`,
+              command: 'mvn',
+              args: ['-q', 'compile', 'exec:java', `-Dexec.mainClass=${pom.execMainClass}`],
+              cwd: item.rel,
+              source: joinRel(item.rel, pomName),
+            })
+          }
         }
       }
     }
@@ -1391,9 +1719,20 @@ export async function scanProject(workspace, options = {}) {
           rules: [],
         }
         if (settingsText !== null) {
-          const { includes, truncated: includesTruncated } = gradleIncludes(settingsText)
+          const variables = gradleSettingVariables(settingsText)
+          const overrides = gradleProjectDirOverrides(settingsText, variables)
+          const { includes, truncated: includesTruncated } = gradleIncludes(settingsText, variables)
           if (includesTruncated) markTruncated()
           for (const include of includes) {
+            const override = overrides.get(include)
+            if (override !== undefined) {
+              const overrideAbs = await parsedPathWithin(item.abs, override)
+              if (overrideAbs === null || (await entryKind(overrideAbs)) !== 'dir') continue
+              const overrideRel = relative(item.abs, overrideAbs).split(sep).join('/')
+              if (overrideRel === '') continue
+              context.includedByRel.set(pathKey(overrideRel), include)
+              continue
+            }
             const rel = include.slice(1).split(':').join('/')
             if (rel === '' || rel.split('/').some((segment) => segment === '' || segment === '.' || segment === '..' || segment.includes('\\'))) {
               continue
@@ -1570,9 +1909,7 @@ export async function scanProject(workspace, options = {}) {
 
     const sbtName = fileNamed(entries, 'build.sbt')
     if (!state.halt && sbtName !== null) {
-      const scalaDir = await entryKind(join(item.abs, 'src', 'main', 'scala'))
-      const javaDir = await entryKind(join(item.abs, 'src', 'main', 'java'))
-      if (scalaDir === 'dir' || javaDir === 'dir') {
+      if (await hasScalaMainEntry(item.abs, markUnreadableDir, markTruncated)) {
         addSuggestion({
           kind: 'scala',
           tool: 'sbt',
@@ -1582,6 +1919,32 @@ export async function scanProject(workspace, options = {}) {
           cwd: item.rel,
           source: joinRel(item.rel, sbtName),
         })
+      }
+      if (!state.halt) {
+        const text = await readManifest(sbtName)
+        if (text !== null) {
+          const moduleInfo = scalaModules(text)
+          if (moduleInfo.truncated) markTruncated()
+          for (const module of moduleInfo.modules) {
+            if (module.path.trim() === '' || module.path.includes('$')) continue
+            if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(module.id)) continue
+            const moduleAbs = await parsedPathWithin(item.abs, module.path)
+            if (moduleAbs === null || pathKey(moduleAbs) === pathKey(item.abs)) continue
+            if ((await entryKind(moduleAbs)) !== 'dir') continue
+            if (!await hasScalaMainEntry(moduleAbs, markUnreadableDir, markTruncated)) continue
+            addSuggestion({
+              kind: 'scala',
+              tool: 'sbt',
+              target: `${module.id}:run`,
+              labelTarget: `${module.id}/run`,
+              command: 'sbt',
+              args: ['-q', `${module.id}/run`],
+              cwd: item.rel,
+              source: joinRel(item.rel, sbtName),
+            })
+            if (state.halt) break
+          }
+        }
       }
     }
 

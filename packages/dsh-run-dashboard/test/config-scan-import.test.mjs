@@ -7,8 +7,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createConfigEditor, SCAN_IMPORT_MAX_KEYS } from '../src/lib/config-editor.mjs'
+import { createConfigEditor, generateConfigId, SCAN_IMPORT_MAX_KEYS } from '../src/lib/config-editor.mjs'
 import { digestOfConfig, semanticKeyOf, semanticKeyOfConfig, semanticKeyOfTask } from '../src/lib/config-task.mjs'
+import { emptyLedger, writeSupplement } from '../src/lib/ledger.mjs'
 import { scanProject } from '../src/lib/project-scan.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { withRouteGate } from '../src/route-gate.mjs'
@@ -17,7 +18,7 @@ import { API_PREFIX, createRouter, ROUTES } from '../src/routes.mjs'
 const packageJsonOf = (scripts) =>
   `${JSON.stringify({ name: 'scan-fixture', version: '1.0.0', private: true, scripts }, null, 2)}\n`
 
-const withWorkspace = async (fn, { scripts, settings, onWorkspace } = {}) => {
+const withWorkspace = async (fn, { scripts, settings, onWorkspace, orphanIds } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-scan-import-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
@@ -30,7 +31,7 @@ const withWorkspace = async (fn, { scripts, settings, onWorkspace } = {}) => {
       ok: true,
       settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
     })),
-    orphanIds: () => orphans,
+    orphanIds: orphanIds ?? (() => orphans),
   })
   try {
     return await fn({ editor, workspace })
@@ -52,6 +53,52 @@ const raceWithTimeout = (promise, ms) => new Promise((resolve) => {
 })
 
 const scripts = { dev: 'node server.js', build: 'node build.js' }
+const ID_CANDIDATE_LIMIT = 10000
+const exhaustedIdsOf = (label) => {
+  const exhausted = new Set()
+  const first = generateConfigId(label, { taken: new Set() })
+  assert.equal(first.ok, true)
+  exhausted.add(first.configId)
+  for (let serial = 1; serial < ID_CANDIDATE_LIMIT; serial += 1) {
+    exhausted.add(`${first.configId}-${serial + 1}`)
+  }
+  assert.equal(generateConfigId(label, { taken: exhausted }).ok, false)
+  return exhausted
+}
+const importWithInjectedCommit = async (injected) => {
+  const settings = async () => ({
+    ok: true,
+    settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+  })
+  let outcome = null
+  await withWorkspace(
+    async ({ workspace }) => {
+      const store = createWorkspaceStore({ dataDir: join(workspace, '.scan-data'), settings })
+      const wrapped = {
+        inspectLocked: (ws, fn) => store.inspectLocked(ws, fn),
+        transact: (ws, fn) => store.transact(ws, async ({ snapshot }) => await fn({ snapshot, commit: async () => injected })),
+      }
+      const editor = createConfigEditor({ workspace, settings, orphanIds: () => new Set(), store: wrapped })
+      const scanned = await editor.scanProjects()
+      const result = await editor.importScan({ keys: scanned.suggestions.map((suggestion) => suggestion.key) })
+      const existsOf = async (path) => {
+        try {
+          await readFile(path, 'utf8')
+          return true
+        } catch {
+          return false
+        }
+      }
+      outcome = {
+        result,
+        tasksExists: await existsOf(join(workspace, '.vscode', 'tasks.json')),
+        supplementExists: await existsOf(join(workspace, '.vscode', 'dsh-tasks.json')),
+      }
+    },
+    { scripts, settings },
+  )
+  return outcome
+}
 
 test('语义身份:根 cwd 占位与 cwd:null 同值,digest 输入域不变', () => {
   const rootTask = {
@@ -287,12 +334,16 @@ test('导入:批量新增多条配置并同步写入两个文件', async () => {
       assert.equal(imported.added, keys.length)
       assert.equal(imported.skipped, 0)
       assert.equal(imported.configIds.length, keys.length)
-      assert.equal(typeof imported.revision, 'number')
+      assert.equal(imported.revision, 1)
 
       const tasks = await tasksOf(workspace)
       const supplement = await supplementOf(workspace)
       assert.equal(tasks.tasks.length, keys.length)
       assert.equal(supplement.configs.length, keys.length)
+      assert.equal(supplement.txn.seq, imported.revision)
+      assert.equal(supplement.txn.state, 'committed')
+      assert.equal(typeof supplement.txn.tasksDigest, 'string')
+      assert.equal(typeof supplement.txn.configsDigest, 'string')
       for (const suggestion of scanned.suggestions) {
         const task = tasks.tasks.find((item) => item.label === suggestion.label)
         assert.ok(task, `缺少任务 ${suggestion.label}`)
@@ -307,6 +358,88 @@ test('导入:批量新增多条配置并同步写入两个文件', async () => {
       }
     },
     { scripts },
+  )
+})
+
+test('导入:批量新增时一并补建账本里缺失的任务且 revision 只增加一次', async () => {
+  const seedLabel = '种子配置'
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const seeded = await editor.saveConfiguration({
+        mode: 'create',
+        configuration: { label: seedLabel, command: 'echo', args: ['seed'] },
+      })
+      assert.equal(seeded.ok, true, JSON.stringify(seeded))
+      const tasksPath = join(workspace, '.vscode', 'tasks.json')
+      const tasksBefore = await tasksOf(workspace)
+      await writeFile(tasksPath, `${JSON.stringify({ ...tasksBefore, tasks: [] }, null, 2)}\n`, 'utf8')
+      assert.equal((await tasksOf(workspace)).tasks.length, 0)
+
+      const scanned = await editor.scanProjects()
+      const keys = scanned.suggestions.map((suggestion) => suggestion.key)
+      const imported = await editor.importScan({ keys })
+      assert.equal(imported.ok, true, JSON.stringify(imported))
+      assert.equal(imported.added, keys.length)
+      assert.equal(imported.revision, seeded.revision + 1)
+
+      const tasks = await tasksOf(workspace)
+      assert.equal(tasks.tasks.length, keys.length + 1)
+      const rebuilt = tasks.tasks.find((task) => task.label === seedLabel)
+      assert.ok(rebuilt, '应补建缺失的种子任务')
+      assert.equal(rebuilt.command, 'echo')
+      assert.deepEqual(rebuilt.args, ['seed'])
+
+      const supplement = await supplementOf(workspace)
+      assert.equal(supplement.configs.length, keys.length + 1)
+      assert.equal(supplement.txn.seq, imported.revision)
+    },
+    { scripts },
+  )
+})
+
+test('导入:既有任务缺失时批量提交冲突不补建任务且两个文件零写入', async () => {
+  let workspaceRef = null
+  let settingsCalls = 0
+  const settings = async () => {
+    settingsCalls += 1
+    if (settingsCalls === 2) {
+      const tasksPath = join(workspaceRef, '.vscode', 'tasks.json')
+      const text = await readFile(tasksPath, 'utf8')
+      await writeFile(tasksPath, `${text} `, 'utf8')
+    }
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const seeded = await editor.saveConfiguration({
+        mode: 'create',
+        configuration: { label: '种子配置', command: 'echo', args: ['seed'] },
+      })
+      assert.equal(seeded.ok, true, JSON.stringify(seeded))
+      const tasksPath = join(workspace, '.vscode', 'tasks.json')
+      const tasksPathSupplement = join(workspace, '.vscode', 'dsh-tasks.json')
+      const tasksBefore = await tasksOf(workspace)
+      const removedText = `${JSON.stringify({ ...tasksBefore, tasks: [] }, null, 2)}\n`
+      await writeFile(tasksPath, removedText, 'utf8')
+      const supplementBefore = await readFile(tasksPathSupplement, 'utf8')
+
+      const scanned = await editor.scanProjects()
+      const result = await editor.importScan({ keys: scanned.suggestions.map((suggestion) => suggestion.key) })
+      assert.equal(settingsCalls, 2)
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'config/conflict')
+      assert.equal(result.reason, 'tasks-changed')
+      assert.equal(result.added, 0)
+      assert.deepEqual(result.configIds, [])
+      assert.equal(await readFile(tasksPath, 'utf8'), `${removedText} `)
+      assert.equal(await readFile(tasksPathSupplement, 'utf8'), supplementBefore)
+      assert.equal((await tasksOf(workspace)).tasks.length, 0)
+      assert.equal((await supplementOf(workspace)).txn.seq, seeded.revision)
+    },
+    { scripts, settings, onWorkspace: (workspace) => { workspaceRef = workspace } },
   )
 })
 
@@ -504,13 +637,13 @@ test('导入:建议名与用户任务重名时生成副本名且用户任务原�
   )
 })
 
-test('导入:中途保存失败保留已写入项并返回 added/skipped/configIds', async () => {
+test('导入:设置读取期间外部改任务文件时整批零写入', async () => {
   let workspaceRef = null
   let settingsCalls = 0
   const settings = async () => {
     settingsCalls += 1
     if (settingsCalls === 2) {
-      // 第二次保存进入事务后改盘:外部修改必须让这次提交失败,前一条已写入项保留
+      // 种子保存之后、批量提交之前改盘:外部修改必须让整批失败,不能只落一部分
       const tasksPath = join(workspaceRef, '.vscode', 'tasks.json')
       const text = await readFile(tasksPath, 'utf8')
       await writeFile(tasksPath, `${text} `, 'utf8')
@@ -522,22 +655,179 @@ test('导入:中途保存失败保留已写入项并返回 added/skipped/configI
   }
   await withWorkspace(
     async ({ editor, workspace }) => {
+      const seeded = await editor.saveConfiguration({
+        mode: 'create',
+        configuration: { label: '种子配置', command: 'echo', args: ['seed'] },
+      })
+      assert.equal(seeded.ok, true, JSON.stringify(seeded))
       const scanned = await editor.scanProjects()
       const keys = scanned.suggestions.map((suggestion) => suggestion.key)
+      const beforeSupplement = await supplementOf(workspace)
       const result = await editor.importScan({ keys })
       assert.equal(result.ok, false)
       assert.equal(result.code, 'config/conflict')
       assert.equal(result.reason, 'tasks-changed')
-      assert.equal(result.added, 1)
+      assert.equal(result.added, 0)
       assert.equal(result.skipped, 0)
-      assert.equal(result.label, scanned.suggestions[1].label)
-      assert.equal(result.configIds.length, 1)
-      assert.equal(typeof result.configIds[0], 'string')
+      assert.equal(result.label, null)
+      assert.deepEqual(result.configIds, [])
       assert.equal(settingsCalls, 2)
-      assert.equal((await supplementOf(workspace)).configs.length, 1)
+      assert.deepEqual(await supplementOf(workspace), beforeSupplement)
+      assert.equal((await tasksOf(workspace)).tasks.length, 1)
     },
     { scripts, settings, onWorkspace: (workspace) => { workspaceRef = workspace } },
   )
+})
+
+test('导入:批量中途 ID 校验失败时两个文件零写入', async () => {
+  let blockedLabel = null
+  let idChecks = 0
+  const exhausted = new Set()
+  const orphanIds = () => {
+    idChecks += 1
+    if (blockedLabel !== null && idChecks >= 2) return exhausted
+    return new Set()
+  }
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const scanned = await editor.scanProjects()
+      const keys = scanned.suggestions.map((suggestion) => suggestion.key)
+      blockedLabel = scanned.suggestions[1].label
+      for (const id of exhaustedIdsOf(blockedLabel)) exhausted.add(id)
+      const result = await editor.importScan({ keys })
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'config/invalid')
+      assert.equal(result.reason, 'config-id-exhausted')
+      assert.equal(result.parameter, 'configId')
+      assert.equal(result.label, blockedLabel)
+      assert.equal(result.added, 0)
+      assert.equal(result.skipped, 0)
+      assert.deepEqual(result.configIds, [])
+      assert.equal(idChecks >= 2, true)
+      await assert.rejects(readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
+      await assert.rejects(readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
+    },
+    { scripts, orphanIds },
+  )
+})
+
+test('导入:补充文件不可读时整批不写', async () => {
+  let supplementPath = null
+  let arm = false
+  let swapped = false
+  const settings = async () => {
+    if (arm === true && swapped === false) {
+      swapped = true
+      await rm(supplementPath, { recursive: true, force: true })
+      await mkdir(supplementPath, { recursive: true })
+    }
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      supplementPath = join(workspace, '.vscode', 'dsh-tasks.json')
+      await writeSupplement(workspace, emptyLedger())
+      const scanned = await editor.scanProjects()
+      arm = true
+      const result = await editor.importScan({ keys: scanned.suggestions.map((suggestion) => suggestion.key) })
+      assert.equal(result.ok, false)
+      assert.equal(result.added, 0)
+      assert.deepEqual(result.configIds, [])
+      assert.equal(swapped, true)
+      await assert.rejects(readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
+    },
+    { scripts, settings },
+  )
+})
+
+test('导入:设置读取期间外部改补充文件时按 revision-mismatch 冲突且整批零写入', async () => {
+  let workspaceRef = null
+  let settingsCalls = 0
+  const settings = async () => {
+    settingsCalls += 1
+    if (settingsCalls === 2) {
+      const supplementPath = join(workspaceRef, '.vscode', 'dsh-tasks.json')
+      const ledger = JSON.parse(await readFile(supplementPath, 'utf8'))
+      ledger.txn = { ...ledger.txn, seq: (ledger.txn?.seq ?? 0) + 1 }
+      await writeFile(supplementPath, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8')
+    }
+    return {
+      ok: true,
+      settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
+    }
+  }
+  await withWorkspace(
+    async ({ editor, workspace }) => {
+      const seeded = await editor.saveConfiguration({
+        mode: 'create',
+        configuration: { label: '种子配置', command: 'echo', args: ['seed'] },
+      })
+      assert.equal(seeded.ok, true, JSON.stringify(seeded))
+      const beforeTasks = await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8')
+      const scanned = await editor.scanProjects()
+      const result = await editor.importScan({ keys: scanned.suggestions.map((suggestion) => suggestion.key) })
+      assert.equal(settingsCalls, 2)
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'config/conflict')
+      assert.equal(result.reason, 'revision-mismatch')
+      assert.equal(result.added, 0)
+      assert.deepEqual(result.configIds, [])
+      assert.equal(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'), beforeTasks)
+      const ledger = await supplementOf(workspace)
+      assert.equal(ledger.txn.seq, seeded.revision + 1)
+      assert.equal(ledger.configs.length, 1)
+    },
+    { scripts, settings, onWorkspace: (workspace) => { workspaceRef = workspace } },
+  )
+})
+
+test('导入:storeCommit 回滚失败时透传 restoreFailed/inconsistent 与 detail', async () => {
+  const injected = {
+    ok: false,
+    code: 'internal',
+    reason: 'save-failed',
+    restoreFailed: true,
+    inconsistent: true,
+    detail: 'restore-failed-detail',
+  }
+  const { result, tasksExists, supplementExists } = await importWithInjectedCommit(injected)
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'internal')
+  assert.equal(result.reason, 'save-failed')
+  assert.equal(result.restoreFailed, true)
+  assert.equal(result.inconsistent, true)
+  assert.equal(result.keptExternal, undefined)
+  assert.equal(result.detail, 'restore-failed-detail')
+  assert.equal(result.added, 0)
+  assert.deepEqual(result.configIds, [])
+  assert.equal(tasksExists, false)
+  assert.equal(supplementExists, false)
+})
+
+test('导入:storeCommit 保留外部改动时透传 keptExternal/inconsistent 与 detail', async () => {
+  const injected = {
+    ok: false,
+    code: 'internal',
+    reason: 'save-failed',
+    keptExternal: true,
+    inconsistent: true,
+    detail: 'kept-external-detail',
+  }
+  const { result, tasksExists, supplementExists } = await importWithInjectedCommit(injected)
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'internal')
+  assert.equal(result.reason, 'save-failed')
+  assert.equal(result.keptExternal, true)
+  assert.equal(result.inconsistent, true)
+  assert.equal(result.restoreFailed, undefined)
+  assert.equal(result.detail, 'kept-external-detail')
+  assert.equal(result.added, 0)
+  assert.deepEqual(result.configIds, [])
+  assert.equal(tasksExists, false)
+  assert.equal(supplementExists, false)
 })
 
 test('导入:快照后外部并发写入时按 revision-mismatch 冲突且不写入', async () => {
@@ -751,7 +1041,9 @@ test('导入:注入工作区存储时并发导入相同 keys 仍串行', async (
       for (const result of results) assert.equal(result.ok, true, JSON.stringify(result))
       assert.equal(results.reduce((sum, result) => sum + result.added, 0), keys.length)
       assert.equal(results.reduce((sum, result) => sum + result.skipped, 0), keys.length)
+      assert.deepEqual(results.map((result) => result.revision), [1, 1])
       assert.equal((await supplementOf(workspace)).configs.length, keys.length)
+      assert.equal((await supplementOf(workspace)).txn.seq, 1)
     },
     { scripts },
   )

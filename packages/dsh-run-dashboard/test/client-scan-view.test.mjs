@@ -7,11 +7,14 @@ import {
   SCAN_KIND_LABELS,
   defaultSelectedKeys,
   scanAllSelected,
+  scanCommandPreview,
   scanFailureText,
+  scanFilterGroups,
   scanGroups,
   scanImportFailureText,
   scanSelectableKeys,
   scanStatusText,
+  selectedKeysAfterRescan,
 } from '../src/model/scan-view.js'
 import { createEditorView } from '../src/client-editor-view.js'
 import { openedState } from '../src/editor-page.js'
@@ -109,6 +112,76 @@ test('状态文案:诊断提示只在对应计数大于零时追加,缺失字段
   assert.equal(scanStatusText({ ...base, diagnostics: null }, 1), plain)
 })
 
+test('筛选:label、命令、参数、来源与类型中文名大小写不敏感,空查询保持原有分组', () => {
+  const result = {
+    suggestions: [
+      { key: 'a', kind: 'node', label: 'App', command: 'npm', args: ['run', 'dev', '--name', 'a b'], source: 'package.json', existing: false },
+      { key: 'b', kind: 'java', label: '服务', command: 'java', args: ['-jar', 'app.jar'], source: 'pom.xml', existing: false },
+      { key: 'c', kind: 'zig', label: 'Tool', command: 'zig', args: ['build'], source: 'build.zig', existing: true },
+      { key: 'd', kind: 'dotnet', label: 'Web', command: 'dotnet', args: ['run'], source: 'Web.csproj', existing: false },
+    ],
+  }
+  assert.deepEqual(scanFilterGroups(result, ' ').map(group => group.kind), ['node', 'java', 'dotnet', 'zig'])
+  assert.deepEqual(scanFilterGroups(result, 'NPM').map(group => group.kind), ['node'])
+  assert.deepEqual(scanFilterGroups(result, 'a b').flatMap(group => group.suggestions).map(item => item.key), ['a'])
+  assert.deepEqual(scanFilterGroups(result, 'npm run dev --name "a b"').flatMap(group => group.suggestions).map(item => item.key), ['a'],
+    '命令预览口径也参与筛选')
+  assert.deepEqual(scanFilterGroups(result, 'dotnet').map(group => group.kind), ['dotnet'])
+  assert.deepEqual(scanFilterGroups(result, 'PACKAGE.JSON').flatMap(group => group.suggestions).map(item => item.key), ['a'])
+  assert.deepEqual(scanFilterGroups(result, 'spring boot').map(group => group.kind), ['java'])
+  assert.deepEqual(scanFilterGroups(result, '服务').map(group => group.kind), ['java'])
+  assert.deepEqual(scanFilterGroups(result, 'zig').flatMap(group => group.suggestions).map(item => item.key), ['c'])
+  assert.deepEqual(scanFilterGroups(result, 'no-such'), [])
+  assert.deepEqual(scanFilterGroups(null, 'node'), [])
+})
+
+test('重扫选择:仍可新增项保留上次选择,新 key 才用默认规则', () => {
+  const previous = {
+    suggestions: [
+      { key: 'kept-on', existing: false },
+      { key: 'kept-off', existing: false },
+      { key: 'became-existing', existing: false },
+      { key: 'was-existing', existing: true },
+      { key: 'removed', existing: false },
+    ],
+  }
+  const next = {
+    suggestions: [
+      { key: 'kept-on', existing: false, selected: false },
+      { key: 'kept-off', existing: false, selected: true },
+      { key: 'became-existing', existing: true, selected: true },
+      { key: 'was-existing', existing: false, selected: true },
+      { key: 'new-on', existing: false },
+      { key: 'new-off', existing: false, selected: false },
+    ],
+  }
+  assert.deepEqual(selectedKeysAfterRescan(previous, new Set(['kept-on', 'removed']), next),
+    ['kept-on', 'was-existing', 'new-on'])
+  assert.deepEqual(selectedKeysAfterRescan(previous, ['kept-on'], next),
+    ['kept-on', 'was-existing', 'new-on'])
+  assert.deepEqual(selectedKeysAfterRescan(null, null, next),
+    ['kept-off', 'was-existing', 'new-on'])
+  assert.deepEqual(selectedKeysAfterRescan(previous, new Set(['kept-off', 'became-existing', 'was-existing']), next),
+    ['kept-off', 'was-existing', 'new-on'], '变为已存在或不在新结果中的 key 不参与')
+})
+
+test('命令预览:使用 argument-line 的引号口径,命令本身带空格也保持边界', () => {
+  assert.equal(scanCommandPreview({ command: 'npm', args: ['run', 'dev', '--name', 'a b'] }),
+    'npm run dev --name "a b"')
+  assert.equal(scanCommandPreview({ command: 'C:\\Program Files\\tool.exe', args: ['say "hi"', ''] }),
+    '"C:\\Program Files\\tool.exe" "say \\"hi\\"" ""')
+  assert.equal(scanCommandPreview(null), '')
+})
+
+test('状态文案:筛选时追加匹配数,空查询与空值不影响原样', () => {
+  const result = { suggestions: [{ key: 'a' }], truncated: true }
+  const plain = '扫描到 1 条建议 · 已存在 0 条 · 已选 1 条 · 结果被截断，已省略部分工程'
+  assert.equal(scanStatusText(result, 1), plain)
+  assert.equal(scanStatusText(result, 1, 1), `${plain} · 匹配 1 条`)
+  assert.equal(scanStatusText(result, 1, 0), `${plain} · 匹配 0 条`)
+  assert.equal(scanStatusText(result, 1, null), plain)
+})
+
 test('全选:只取未存在项的 key,全部选中判定忽略已存在项', () => {
   const result = {
     suggestions: [
@@ -152,6 +225,23 @@ test('导入失败文案:部分写入带已添加数量,常见代号不原样展
     '工作区不可用，请重新打开工作区后再试')
   assert.equal(scanImportFailureText({ code: 'config/invalid', reason: 'keys-required' }),
     '没有可导入的建议，请重新选择')
+})
+
+test('导入失败文案:回滚失败/文件不一致/保留外部内容追加明确提示', () => {
+  const restore = '文件可能未完全恢复，请重新打开编辑器核对/重新加载'
+  const external = '检测到外部修改，已保留外部内容'
+  assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: true }),
+    `配置名冲突，请重新扫描。${restore}`)
+  assert.equal(scanImportFailureText({ code: 'label-taken', inconsistent: true }),
+    `配置名冲突，请重新扫描。${restore}`)
+  assert.equal(scanImportFailureText({ code: 'label-taken', keptExternal: true }),
+    `配置名冲突，请重新扫描。${external}`)
+  assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: true, inconsistent: true, keptExternal: true }),
+    `配置名冲突，请重新扫描。${restore}；${external}`)
+  assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: true, keptExternal: true, added: 1, skipped: 1 }),
+    `已添加 1 条，剩余配置未写入：配置名冲突，请重新扫描。${restore}；${external}`)
+  assert.equal(scanImportFailureText({ code: 'label-taken', restoreFailed: false, inconsistent: false, keptExternal: false }),
+    '配置名冲突，请重新扫描', '标志为假时不改变原文案')
 })
 
 test('扫描失败文案:常见代号映射中文,未知原因保留详情', () => {
@@ -247,6 +337,8 @@ async function mountEditor() {
         onScanRescan: () => calls.push(['scan-rescan']),
         onScanClose: () => calls.push(['scan-close']),
         onScanToggle: (key, checked) => calls.push(['scan-toggle', key, checked]),
+        onScanToggleAll: checked => calls.push(['scan-toggle-all', checked]),
+        onScanFilter: value => calls.push(['scan-filter', value]),
         onScanImport: () => calls.push(['scan-import']),
         ...override,
       }))
@@ -260,7 +352,7 @@ const scanResult = {
   ok: true,
   workspace: '/work/a',
   suggestions: [
-    { key: 'node:app', kind: 'node', label: 'app', command: 'npm', args: ['run', 'dev'], options: { cwd: '/work/a/app', env: {} }, source: 'package.json', existing: false, selected: true },
+    { key: 'node:app', kind: 'node', label: 'app', command: 'npm', args: ['run', 'dev', '--name', 'a b'], options: { cwd: '/work/a/app', env: {} }, source: 'package.json', existing: false, selected: true },
     { key: 'py:svc', kind: 'python', label: 'svc', command: 'uvicorn', args: ['main:app'], options: { cwd: '/work/a/svc' }, source: 'pyproject.toml', existing: false, selected: false },
     { key: 'node:old', kind: 'node', label: 'old', command: 'node', args: ['index.js'], options: { cwd: '' }, source: 'package.json', existing: true, selected: false, existingConfigId: 'cfg-a', existingLabel: '已有配置' },
   ],
@@ -293,6 +385,8 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
     assert.equal(panel.querySelector('[data-scan-checkbox="node:old"]').disabled, true, '已存在的不可选')
     assert.match(panel.querySelector('[data-scan-key="node:old"]').textContent, /已存在/)
     assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /npm run dev/)
+    assert.equal(panel.querySelector('[data-scan-key="node:app"] [data-role="scan-command"]').textContent,
+      'npm run dev --name "a b"', '带空格参数按 argument-line 口径加引号')
     assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /目录：\/work\/a\/app/)
     assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /来源：package\.json/)
     assert.equal(panel.querySelector('[data-role="scan-rescan"]').textContent, '重新扫描')
@@ -320,6 +414,50 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
   }
 })
 
+test('扫描面板:筛选只影响显示,空匹配、清除恢复与全选文案', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ filter: 'python' }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    const filter = panel.querySelector('[data-role="scan-filter"]')
+    assert.equal(filter.value, 'python')
+    assert.equal(filter.getAttribute('aria-label'), '筛选扫描建议')
+    assert.deepEqual([...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['python'])
+    assert.equal(panel.querySelectorAll('[data-role="scan-item"]').length, 1)
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /匹配 1 条/)
+    assert.ok(panel.querySelector('[data-role="scan-filter-scope"]') !== null, '筛选时说明全选范围')
+    assert.equal(panel.querySelector('[data-role="scan-import"]').textContent, '添加所选（1）', '隐藏的已选项仍计入')
+    assert.equal(panel.querySelector('[data-role="scan-toggle-all"]').textContent, '全选')
+    await view.React.act(async () => panel.querySelector('[data-role="scan-toggle-all"]').click())
+    assert.deepEqual(view.calls.at(-1), ['scan-toggle-all', true])
+
+    await view.render(buildState(), { scan: idleScan({ filter: 'zzz' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.equal(panel.querySelectorAll('[data-role="scan-group"]').length, 0)
+    assert.match(panel.querySelector('[data-role="scan-empty"]').textContent, /没有匹配的建议/)
+    assert.match(panel.querySelector('[data-role="scan-status"]').textContent, /匹配 0 条/)
+
+    await view.render(buildState(), { scan: idleScan({ filter: '' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.equal(panel.querySelector('[data-role="scan-empty"]'), null)
+    assert.doesNotMatch(panel.querySelector('[data-role="scan-status"]').textContent, /匹配/)
+    assert.deepEqual([...panel.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['node', 'python'])
+    assert.equal(panel.querySelector('[data-role="scan-filter-scope"]'), null)
+
+    const input = panel.querySelector('[data-role="scan-filter"]')
+    await view.React.act(async () => {
+      Object.getOwnPropertyDescriptor(view.dom.window.HTMLInputElement.prototype, 'value')?.set?.call(input, 'go')
+      input.dispatchEvent(new view.dom.window.Event('input', { bubbles: true }))
+    })
+    assert.deepEqual(view.calls.at(-1), ['scan-filter', 'go'])
+
+    await view.render(buildState(), { scan: idleScan({ loading: true, result: null, selected: new Set(), filter: 'go' }) })
+    assert.equal(view.container.querySelector('[data-role="scan-filter"]').disabled, true)
+  } finally {
+    await view.dispose()
+  }
+})
+
 test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
   const view = await mountEditor()
   try {
@@ -327,6 +465,7 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
     assert.match(view.container.querySelector('[data-role="editor-scan"]').textContent, /正在扫描…/)
     assert.equal(view.container.querySelector('[data-role="scan-rescan"]').disabled, true)
     assert.equal(view.container.querySelector('[data-role="scan-import"]').disabled, true)
+    assert.equal(view.container.querySelector('[data-role="scan-filter"]').disabled, true)
     assert.equal(view.container.querySelector('[data-role="scan-close"]').disabled, false)
     assert.equal(view.container.querySelector('[data-role="scan-empty"]'), null)
 
@@ -340,7 +479,7 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
     assert.match(alert.textContent, /扫描失败：磁盘不可读/)
 
     await view.render(buildState(), { scan: idleScan({ busy: true }) })
-    for (const role of ['scan-rescan', 'scan-close', 'scan-import']) {
+    for (const role of ['scan-rescan', 'scan-close', 'scan-import', 'scan-filter']) {
       assert.equal(view.container.querySelector(`[data-role="${role}"]`).disabled, true)
     }
     assert.equal(view.container.querySelector('[data-scan-checkbox="node:app"]').disabled, true)

@@ -23,7 +23,7 @@ import {
   targetPayloadOf,
 } from './client-settings-view.js'
 import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
-import { defaultSelectedKeys, scanFailureText, scanImportFailureText, scanSelectableKeys } from './model/scan-view.js'
+import { defaultSelectedKeys, scanFailureText, scanImportFailureText, scanSelectableKeys, selectedKeysAfterRescan } from './model/scan-view.js'
 import {
   badgeClassOfRun,
   badgeTextOfRun,
@@ -730,8 +730,10 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
 .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-filter { width: 100%; height: 30px; }
 .rd-editor__scan-toolbar { display: flex; align-items: center; gap: 8px; }
 .rd-editor__scan-toolbar .rd-button { min-height: 28px; padding-inline: 10px; }
+.rd-editor__scan-filter-scope { color: var(--rd-text-2); font-size: 12px; }
 .rd-editor__scan-error { color: var(--rd-err); font-size: 12px; white-space: pre-line; }
 .rd-editor__scan-empty { padding: 16px 0; text-align: center; color: var(--rd-text-3); font-size: 12px; }
 .rd-editor__scan-group { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
@@ -3589,14 +3591,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const skippedCountOf = (value) => Array.isArray(value)
         ? value.length
         : typeof value === 'number' && value > 0 ? Math.floor(value) : 0
-      const runEditorScan = async () => {
+      const runEditorScan = async ({ keepPrevious = false } = {}) => {
         const current = pageSession.editorState
         if (current === null || current.dirty === true || current.readOnly === true || pageSession.editorBusy === true) return
         if (pageSession.editorScan?.loading === true || pageSession.editorScan?.busy === true) return
         const bound = current.boundWorkspace
         if (!bound) return
         const generation = pageGeneration
-        const scan = { loading: true, result: null, selected: new Set(), busy: false, error: null, notice: null }
+        const previous = pageSession.editorScan
+        const filter = keepPrevious === true && typeof previous?.filter === 'string' ? previous.filter : ''
+        const scan = { loading: true, result: null, selected: new Set(), busy: false, error: null, notice: null, filter }
         pageSession.editorScan = scan
         renderEditorOverlayRef.current()
         let result
@@ -3612,13 +3616,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           renderEditorOverlayRef.current()
           return
         }
+        const selectedKeys = keepPrevious === true
+          ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result)
+          : defaultSelectedKeys(result)
         pageSession.editorScan = result?.ok === true
-          ? { ...scan, loading: false, result, selected: new Set(defaultSelectedKeys(result)), error: null, notice: null }
+          ? { ...scan, loading: false, result, selected: new Set(selectedKeys), error: null, notice: null }
           : { ...scan, loading: false, error: scanFailureText(result), notice: null }
         renderEditorOverlayRef.current()
       }
       const openEditorScan = () => runEditorScan()
-      const rescanEditorScan = () => runEditorScan()
+      const rescanEditorScan = () => runEditorScan({ keepPrevious: true })
       openEditorScanRef.current = openEditorScan
       const closeEditorScan = () => {
         const scan = pageSession.editorScan
@@ -3643,6 +3650,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const keys = scanSelectableKeys(scan.result)
         if (keys.length === 0) return
         pageSession.editorScan = { ...scan, selected: new Set(checked === true ? keys : []), notice: null }
+        renderEditorOverlayRef.current()
+      }
+      const filterEditorScan = (value) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        const filter = typeof value === 'string' ? value : ''
+        if (scan.filter === filter) return
+        pageSession.editorScan = { ...scan, filter }
         renderEditorOverlayRef.current()
       }
       const importEditorScan = async () => {
@@ -3750,6 +3765,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onScanClose: closeEditorScan,
           onScanToggle: toggleEditorScan,
           onScanToggleAll: toggleAllEditorScan,
+          onScanFilter: filterEditorScan,
           onScanImport: () => void importEditorScan(),
           Manager: SettingsSection,
           onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),
