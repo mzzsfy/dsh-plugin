@@ -155,14 +155,70 @@ function makeCtx({ headers = [{ id: 's1', createdAt: 0 }], events = messageEvent
   }
 }
 
-test('扩写配置路由:默认值可读,开关/提示词/模型可写', async () => {
+test('扩写配置路由:未保存时默认开启,已有显式关闭保持关闭', async () => {
+  const fresh = makeCtx()
+  try {
+    const handler = fresh.routes.get('/api/context/expand-config')
+    const config = makeResponse()
+    await handler(makeRequest('GET'), config)
+    assert.equal(config.status, 200)
+    assert.equal(config.body.enabled, true, '未配置扩写开关时必须默认开启')
+  } finally {
+    fresh.dispose()
+  }
+
+  const migrated = makeCtx({ settingsValue: { historyEnabled: false } })
+  try {
+    const handler = migrated.routes.get('/api/context/expand-config')
+    const config = makeResponse()
+    await handler(makeRequest('GET'), config)
+    assert.equal(config.body.enabled, true, '已有设置缺少扩写字段时按默认开启')
+  } finally {
+    migrated.dispose()
+  }
+
+  const disabled = makeCtx({ settingsValue: { expandEnabled: false } })
+  try {
+    const handler = disabled.routes.get('/api/context/expand-config')
+    const config = makeResponse()
+    await handler(makeRequest('GET'), config)
+    assert.equal(config.body.enabled, false, '已显式关闭的扩写开关不得被默认值覆盖')
+  } finally {
+    disabled.dispose()
+  }
+})
+
+test('扩写配置路由:设置页可关闭并持久化,重新开启生效', async () => {
+  const harness = makeCtx()
+  try {
+    const handler = harness.routes.get('/api/context/expand-config')
+    const off = makeResponse()
+    await handler(makeRequest('POST', { enabled: false }), off)
+    assert.equal(off.status, 200)
+    assert.equal(off.body.enabled, false)
+    assert.equal(harness.settingsState.value.expandEnabled, false)
+
+    const readBack = makeResponse()
+    await handler(makeRequest('GET'), readBack)
+    assert.equal(readBack.body.enabled, false)
+
+    const on = makeResponse()
+    await handler(makeRequest('POST', { enabled: true }), on)
+    assert.equal(on.body.enabled, true)
+    assert.equal(harness.settingsState.value.expandEnabled, true)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写配置路由:默认开启,开关/提示词/模型可写', async () => {
   const harness = makeCtx()
   try {
     const handler = harness.routes.get('/api/context/expand-config')
     const config = makeResponse()
     await handler(makeRequest('GET'), config)
     assert.equal(config.status, 200)
-    assert.deepEqual(config.body, { enabled: false, prompt: DEFAULT_EXPAND_PROMPT, provider: '', model: '' })
+    assert.deepEqual(config.body, { enabled: true, prompt: DEFAULT_EXPAND_PROMPT, provider: '', model: '' })
 
     const updated = makeResponse()
     await handler(makeRequest('POST', {

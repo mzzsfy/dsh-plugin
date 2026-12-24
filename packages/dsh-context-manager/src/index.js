@@ -118,8 +118,8 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('会话标题栏的复制 sessionId 按钮,平时隐藏,鼠标悬停标题栏时显示,点击复制当前会话 id;关闭后按钮整体不渲染;变更刷新页面生效'),
   cloneEnabled: schemastery.boolean().default(true)
     .description('官方「添加工作区」浏览目录弹窗内的「克隆仓库」按钮,输入远程仓库地址克隆到所选目录并自动打开为新工作区;关闭后按钮不再注入,刷新页面生效'),
-  expandEnabled: schemastery.boolean().default(false)
-    .description('输入框工具栏的提示词扩写按钮,点击打开扩写悬浮窗;变更刷新页面生效'),
+  expandEnabled: schemastery.boolean().default(true)
+    .description('输入框工具栏的提示词扩写按钮,默认开启;关闭后快捷键与按钮整体停用,变更刷新页面生效'),
   expandPrompt: schemastery.string().default(DEFAULT_EXPAND_PROMPT)
     .description('扩写提示词:作为系统提示词发给模型,控制扩写风格与输出约束'),
   expandProvider: schemastery.string().default('')
@@ -189,7 +189,7 @@ function readSettings(ctx, config) {
     forkAutoResendEnabled: Boolean(value && value.forkAutoResendEnabled === true),
     copySidEnabled: !value || value.copySidEnabled !== false,
     cloneEnabled: !value || value.cloneEnabled !== false,
-    expandEnabled: Boolean(value && value.expandEnabled === true),
+    expandEnabled: !value || value.expandEnabled !== false,
     expandPrompt: value && typeof value.expandPrompt === 'string' && value.expandPrompt.trim() !== ''
       ? value.expandPrompt
       : DEFAULT_EXPAND_PROMPT,
