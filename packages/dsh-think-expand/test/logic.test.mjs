@@ -449,6 +449,24 @@ function defineScenarios(prefix, L) {
     assert.equal(collapseOf(result, 0), 0)
   })
 
+  test(prefix + '工具机:插件展开行收起后再手动重开视为新手动意图', () => {
+    const reg = createToolsRegistry()
+    const first = planTools(reg, [toolRow(false, true, false, 5)])
+    assert.equal(expandOf(first, 0), 1)
+    // 宿主收尾重置/用户收起后已读落盘
+    const collapsed = planTools(reg, [toolRow(false, true, false, 5)])
+    assert.equal(collapsed.actions.filter((a) => a.kind === 'expand').length, 0)
+    // 同元素由用户再次手动展开:清除已读并登记 manual,而非被插件收编
+    const reopened = planTools(reg, [toolRow(true, true, false, 5)])
+    assert.equal(reg.manual.size, 1)
+    assert.equal(collapseOf(reopened, 0), 0)
+    assert.equal(expandOf(reopened, 0), 0)
+    // 新目标出现时不得收起该手动行
+    const next = planTools(reg, [toolRow(true, true, false, 5), toolRow(false, true, false, 6)])
+    assert.equal(collapseOf(next, 0), 0)
+    assert.equal(expandOf(next, 1), 1)
+  })
+
   test(prefix + '工具机:current 缺失时手动展开行仍先登记 manual,不被目标收编', () => {
     const reg = createToolsRegistry()
     const result = planTools(reg, [

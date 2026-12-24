@@ -392,7 +392,10 @@ window.__ModuleLoader__.load({
           const readKey = seenKey(registry.read, row.uid, row.bodyText)
           if (readKey !== null) {
             if (row.uid !== undefined && registry.expanded.has(row.uid)) registry.read.delete(readKey)
-            continue
+            else {
+              actions.push({ index, kind: 'collapse' })
+              continue
+            }
           }
           if (seenKey(registry.manual, row.uid, row.bodyText) === null) {
             putSeen(registry.manual, row.uid, row.bodyText)
