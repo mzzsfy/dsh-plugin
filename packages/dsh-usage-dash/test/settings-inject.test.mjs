@@ -299,7 +299,7 @@ function liveRequests() {
   return { current, snapshot, start, rc, path }
 }
 
-test('用量摘要：随已有摘要请求返回当时的并发和滚动 RPM，供浮窗首帧使用', async () => {
+test('用量摘要：随已有摘要请求返回当时的并发和窗口 RPM，供浮窗首帧使用', async () => {
   const { rc, start } = liveRequests()
   const counts = async () => {
     const response = await invoke(rc.routes, '/api/usage-dash/summary', { method: 'GET' })
@@ -309,14 +309,14 @@ test('用量摘要：随已有摘要请求返回当时的并发和滚动 RPM，�
   const stream = start({}, async function* () { yield { type: 'text-delta', text: 'x' } })
   await stream.next()
   try {
-    assert.deepEqual(await counts(), { current: 1, rpm: 1 })
+    assert.deepEqual(await counts(), { current: 1, rpm: 0 })
   } finally {
     await stream.return()
   }
-  assert.deepEqual(await counts(), { current: 0, rpm: 1 })
+  assert.deepEqual(await counts(), { current: 0, rpm: 0 })
 })
 
-test('实时 RPM：同毫秒的两条流各计一次，完成和取消不扣除，滚动一分钟到期与并发无关', async t => {
+test('实时 RPM：同毫秒的两条流各计一次，当前窗口不计，窗口结束计入并按 20 个窗口滑出', async t => {
   const { snapshot, start } = liveRequests()
   let now = 0
   t.mock.method(performance, 'now', () => now)
@@ -327,21 +327,40 @@ test('实时 RPM：同毫秒的两条流各计一次，完成和取消不扣除�
   const a = start({}, source), b = start({ signal: signal.signal }, source)
   assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
   await Promise.all([a.next(), b.next()])
-  assert.deepEqual(await snapshot(), { current: 2, rpm: 2 })
+  assert.deepEqual(await snapshot(), { current: 2, rpm: 0 })
   await a.next()
   signal.abort()
   await b.return()
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
+  advance(3_000)
   assert.deepEqual(await snapshot(), { current: 0, rpm: 2 })
   advance(10_000)
   const long = start({}, source)
   await long.next()
-  advance(49_999)
+  assert.deepEqual(await snapshot(), { current: 1, rpm: 2 })
+  advance(2_000)
   assert.deepEqual(await snapshot(), { current: 1, rpm: 3 })
-  advance(1)
+  advance(50_000)
   assert.deepEqual(await snapshot(), { current: 1, rpm: 1 })
   advance(10_000)
   assert.deepEqual(await snapshot(), { current: 1, rpm: 0 })
   await long.return()
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
+})
+
+test('实时 RPM：窗口结束后满 20 个窗口滑出，空闲后读取直接归零', async t => {
+  const { snapshot, start } = liveRequests()
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const source = async function* () { yield { type: 'text-delta', text: 'x' } }
+  const first = start({}, source)
+  await first.next()
+  await first.return()
+  now = 3_000
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 1 })
+  now = 63_000
+  assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
+  now = 10 * 60_000
   assert.deepEqual(await snapshot(), { current: 0, rpm: 0 })
 })
 

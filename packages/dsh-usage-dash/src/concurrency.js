@@ -1,6 +1,7 @@
 import { createChangeNotifier, setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
-const RPM_WINDOW_MS = 60 * 1000
+const RPM_WINDOW_MS = 3 * 1000
+const RPM_WINDOW_COUNT = 21
 
 // 按实际消费的流计数，不按会话去重；主、子代理和辅助调用各占一路。
 export function installConcurrency(ctx) {
@@ -9,29 +10,50 @@ export function installConcurrency(ctx) {
   let current = 0
   let disposed = false
   let timer = null
-  const expirations = []
-  let first = 0
+  const windows = new Array(RPM_WINDOW_COUNT).fill(0)
+  let head = 0
+  let total = 0
+  let origin = null
 
-  // 每个请求只记一次到期时刻。只有最早一项需要定时器，空窗时不轮询。
-  function expire() {
+  // 当前窗口不计入；其余窗口按固定长度滚动，只有最老的窗口需要定时器。
+  function advance() {
+    if (origin === null) return false
     const now = performance.now()
-    const previous = first
-    while (first < expirations.length && expirations[first] <= now) first++
-    if (first === previous) return
-    if (first * 2 >= expirations.length) {
-      expirations.splice(0, first)
-      first = 0
+    const steps = Math.floor((now - origin) / RPM_WINDOW_MS)
+    if (steps <= 0) return false
+    const before = rpm()
+    origin += steps * RPM_WINDOW_MS
+    if (steps >= RPM_WINDOW_COUNT) {
+      windows.fill(0)
+      total = 0
+      head = (head + steps) % RPM_WINDOW_COUNT
+    } else {
+      for (let step = 0; step < steps; step += 1) {
+        head = (head + 1) % RPM_WINDOW_COUNT
+        total -= windows[head]
+        windows[head] = 0
+      }
     }
-    changes.refresh()
+    return rpm() !== before
+  }
+
+  function rpm() {
+    return total - windows[head]
+  }
+
+  function expire() {
+    const changed = advance()
+    if (changed) changes.refresh()
+    scheduleExpiry()
   }
 
   function scheduleExpiry() {
-    if (timer !== null || first === expirations.length) return
+    if (timer !== null || total === 0 || origin === null) return
+    const delay = origin + RPM_WINDOW_MS - performance.now()
     timer = setTimeout(() => {
       timer = null
       expire()
-      scheduleExpiry()
-    }, Math.ceil(expirations[first] - performance.now()))
+    }, Math.max(0, Math.ceil(delay)))
     timer.unref?.()
   }
 
@@ -47,7 +69,11 @@ export function installConcurrency(ctx) {
     }
     signal?.addEventListener('abort', release, { once: true })
     current += 1
-    expirations.push(performance.now() + RPM_WINDOW_MS)
+    const now = performance.now()
+    if (origin === null) origin = now
+    else advance()
+    windows[head] += 1
+    total += 1
     scheduleExpiry()
     changes.refresh()
     try {
@@ -65,11 +91,14 @@ export function installConcurrency(ctx) {
   ctx.effect(() => () => {
     disposed = true
     clearTimeout(timer)
-    expirations.length = first = 0
+    timer = null
+    windows.fill(0)
+    total = 0
+    origin = null
     changes.dispose()
   }, 'usage-dash: concurrency')
   return () => {
-    expire()
-    return { current, rpm: expirations.length - first }
+    if (advance()) changes.refresh()
+    return { current, rpm: rpm() }
   }
 }
