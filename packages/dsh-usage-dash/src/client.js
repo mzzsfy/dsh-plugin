@@ -9541,12 +9541,12 @@ ${HUD_CSS}
       const costRows = []
       if (currency === null) {
         costRows.push({ key: 'today', label: t('hudTipTodayTokens'), value: `${formatTokensCompact(summary.today?.tokens ?? 0)} tok` })
-        costRows.push({ key: 'month', label: t('hudTipMonthTokens'), value: `${formatTokensCompact(summary.cycle?.tokens ?? 0)} tok` })
+        if (guardOn === true) costRows.push({ key: 'month', label: t('hudTipMonthTokens'), value: `${formatTokensCompact(summary.cycle?.tokens ?? 0)} tok` })
       } else {
         // 金额单看不知道量级:tokens 放前面,tooltip 一眼能对上「花了多少、用了多少」
         const tokensOf = (bucket) => formatTokensCompact(bucket?.tokens ?? 0)
         costRows.push({ key: 'today', label: t('hudTipToday'), value: `${tokensOf(summary.today)} · ${hudCostExact(summary.today?.cost, currency)}` })
-        costRows.push({ key: 'month', label: t('hudTipMonth'), value: `${tokensOf(summary.cycle)} · ${hudCostExact(summary.cycle?.cost, currency)}` })
+        if (guardOn === true) costRows.push({ key: 'month', label: t('hudTipMonth'), value: `${tokensOf(summary.cycle)} · ${hudCostExact(summary.cycle?.cost, currency)}` })
         // 窗口内没有分钟行时两个速率都是 null:只报金额会看成分成 0,直接给占位
         const rateTokens = Number.isFinite(summary.tokensPerHour) ? `${formatTokensCompact(summary.tokensPerHour)}/h · ` : ''
         const rateCost = Number.isFinite(summary.ratePerHour) ? `${hudCostExact(summary.ratePerHour, currency)}/h` : COST_PLACEHOLDER
