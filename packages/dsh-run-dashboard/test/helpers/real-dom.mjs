@@ -5,6 +5,7 @@
 // React 19 从兄弟包 dsh-stock-assistant 的安装目录解析(仓库里唯一一份真实安装)。
 
 import { createRequire } from 'node:module'
+import { getActiveResourcesInfo } from 'node:process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -72,12 +73,20 @@ export const tick = () => new Promise((done) => setImmediate(done))
 // 让 timer 队列走一轮:线程池 IO(真实文件读取)的完成回调与浏览器式异步任务(受控 details 的 toggle 等)
 // 都不经 immediate 队列,只有定时器拍能让它们执行
 const ioTick = () => new Promise((done) => setTimeout(done, 0))
+// 在途线程池 IO 的句柄类型:完成后从活动资源里消失。PipeWrap/TTYWrap/Server 等常驻句柄不在此列,
+// 否则等不到归零
+const THREADPOOL_RESOURCE_PREFIXES = ['FSReq', 'GetAddrInfoReq', 'GetNameInfoReq', 'DNSChannel']
+// 在途 IO 的等待上限:完成时机随负载浮动,上限只防夹具挂死,不是正常路径
+const MAX_IO_WAIT_ROUNDS = 1_000
+
+const pendingThreadpoolIO = () => getActiveResourcesInfo()
+  .some((resource) => THREADPOOL_RESOURCE_PREFIXES.some((prefix) => resource.startsWith(prefix)))
 
 // 一次 act 里把所有轮次跑完:act 作用域不重叠,也不会在两次 act 之间漏出更新。
 // 用 act 包裹刷新:组件里的异步读取与 setState 都在 act 的作用域里结算,
 // 测试结束后不会再有游离的 React 任务跑在已拆除的窗口上。
-// 末尾留一拍定时器结算线程池 IO 与浏览器式异步任务(契约由 helper-settle.test.mjs 锁定);
-// 完成时机随负载浮动的多段链路不能靠加拍数等,由调用方按谓词等
+// 末尾先留一拍定时器让 timer 队列走一轮(浏览器式异步任务靠它,契约由 helper-settle.test.mjs 锁定);
+// 之后若仍有在途线程池 IO 则等到归零,不赌一拍够不够。多段链路仍由调用方按谓词等
 export async function settleOnce(React, rounds = 10) {
   await React.act(async () => {
     for (let index = 0; index < rounds; index += 1) {
@@ -85,6 +94,11 @@ export async function settleOnce(React, rounds = 10) {
     }
     await ioTick()
     await tick()
+    for (let waited = 0; pendingThreadpoolIO(); waited += 1) {
+      if (waited >= MAX_IO_WAIT_ROUNDS) throw new Error(`线程池 IO 超过 ${MAX_IO_WAIT_ROUNDS} 轮未完成`)
+      await ioTick()
+      await tick()
+    }
   })
 }
 

@@ -104,12 +104,15 @@ async function mount() {
   const refresh = async () => {
     await settleOnce(React, 12)
   }
+  // 在途路由请求数:响应到达前 DOM 不变,只看 DOM 会把「还没画」误判成「已静止」
+  const pending = { routes: 0 }
 
   return {
     dom,
     React,
     view,
     container,
+    pending,
     api: {
       h: React.createElement,
       hooks: { useState: React.useState, useEffect: React.useEffect, useRef: React.useRef, useCallback: React.useCallback, useMemo: React.useMemo },
@@ -163,12 +166,16 @@ async function mount() {
       throw new Error(`等不到 ${typeof target === 'function' ? target.name : target}`)
     },
     // 等界面静止:真实路由是异步的,draw/click 之后的结果要等它画出来。
-    // 连续两轮结算之间 DOM 不再变化才算静止;比固定轮次可靠,也不多等
+    // 无在途路由且连续两轮结算之间 DOM 不再变化才算静止;比固定轮次可靠,也不多等
     async settled({ attempts = WAIT_ATTEMPTS } = {}) {
-      let last = dom.document.body.innerHTML
+      // 先等在途路由归零:响应到达前 DOM 为空且不变,只看 DOM 会把「还没画」误判成「已静止」
+      for (let attempt = 0; attempt < attempts && pending.routes > 0; attempt += 1) await refresh()
+      if (pending.routes > 0) throw new Error('路由未在预算内归零')
+      // 归零后的提交可能落在上一轮 act 之外:再按固定轮次结算一遍,然后比容器 DOM 是否稳定
+      let last = container.innerHTML
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         await refresh()
-        const next = dom.document.body.innerHTML
+        const next = container.innerHTML
         if (next === last) return
         last = next
       }
@@ -894,10 +901,19 @@ const OPTIONS = Object.freeze({ caseSensitive: false, wholeWord: false, regex: f
 function createModal(host, initial, fetchJson) {
   const Modal = host.view.createDeepSearchModal({ h: host.api.h, hooks: host.api.hooks })
   const scope = { props: { ...initial }, opened: true }
+  // 记在途路由数:settled 靠它区分「还没画」与「已静止」
+  const countedFetch = async (path, init) => {
+    host.pending.routes += 1
+    try {
+      return await fetchJson(path, init)
+    } finally {
+      host.pending.routes -= 1
+    }
+  }
   const draw = async (patch = null) => {
     if (patch !== null) Object.assign(scope.props, patch)
     const element = scope.opened
-      ? host.api.h(Modal, { ...scope.props, fetchJson, onClose: () => { scope.opened = false } })
+      ? host.api.h(Modal, { ...scope.props, fetchJson: countedFetch, onClose: () => { scope.opened = false } })
       : host.api.h('div', { 'data-deep': 'closed' })
     await host.render(element)
     return scope
