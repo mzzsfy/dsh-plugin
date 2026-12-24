@@ -136,11 +136,14 @@ dsh plugin --profile web add @mzzsfy/dsh-stock-assistant
 ```sh
 npm install --omit=peer
 npm test
+npm run test:e2e
 ```
 
 上述开发命令只在源码仓库 checkout 内执行;npm 发布包不包含 `test/`(含浏览器夹具),安装副本没有测试套件。安装副本上的 `npm test` 不会运行任何用例,不能作为测试通过依据。
 
-生产 client 是原生 ModuleLoader 单入口，没有生产打包步骤、独立状态库或 React 副本。devDependencies 的 React/ReactDOM/esbuild/playwright 仅用于实际组件测试和隔离验收夹具，不进入生产运行路径；`npm test` 里的浏览器用例以无头模式启动 playwright 与 `test/browser-fixture.mjs`，不连接生产宿主。
+`npm test` 是发布前的代码级门禁，不启动浏览器与服务器，发布脚本只跑这一层；`npm run test:e2e` 覆盖真实浏览器用例(`test/*.e2e.test.mjs`)，改动 client 交互、图表或网络生命周期后手动运行。
+
+生产 client 是原生 ModuleLoader 单入口，没有生产打包步骤、独立状态库或 React 副本。devDependencies 的 React/ReactDOM/esbuild/playwright 仅用于实际组件测试和隔离验收夹具，不进入生产运行路径；`npm run test:e2e` 里的浏览器用例以无头模式启动 playwright 与 `test/browser-fixture.mjs`，不连接生产宿主。
 
 浏览器夹具可运行 `node test/browser-fixture.mjs`，输出随机本地端口。它使用固定行情、内存存储、真实client组件和真实公共快照调度器，测试传输替为夹具事件桥；不能将其作为真实Tushare账户或宿主WS验收证据。使用后终止该进程。自动化用例默认无头；人工打开夹具页面验收时有头。
 
@@ -155,4 +158,3 @@ npm test
 | 其余版本 | unknown | 未实测不声明 |
 
 逐项证据和局限见[兼容性测试](./兼容性测试.md)，变更记录见[CHANGELOG](./CHANGELOG.md)。界面截图（2026-11-09 隔离宿主实采）见[assets/screenshots/dsh-stock-assistant](../../assets/screenshots/dsh-stock-assistant)。实现规格与研究分别见[开发文档](../../docs/开发-股票侧边栏插件.md)、[调研文档](../../docs/调研-股票侧边栏插件.md)。
-
