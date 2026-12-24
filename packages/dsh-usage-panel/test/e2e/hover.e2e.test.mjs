@@ -62,6 +62,17 @@ test('余额多币种各自成图,标题按币种固定顺序', async () => {
   await trend.waitFor({ state: 'visible' })
   const titles = await trend.locator('.up-trend__title').allTextContents()
   assert.deepEqual(titles, ['余额 CNY', '余额 USD'])
+  assert.deepEqual(await card.locator('.up-reading .up-row__label').allTextContents(), ['CNY', 'USD'])
+  assert.deepEqual(
+    await page.locator('.up-card').nth(1).locator('.up-reading .up-row__label').allTextContents(),
+    ['CNY', 'USD'],
+  )
+  assert.equal((await card.locator('.up-forecast').textContent()).includes('JPY'), false)
+  const overviewBalance = await page.locator('.up-stat').filter({ hasText: '余额合计' })
+    .locator('.up-stat__value').textContent()
+  assert.equal(overviewBalance.includes('JPY'), false, '总览不显示零余额币种')
+  assert.match(overviewBalance, /¥8764\.60/)
+  assert.match(overviewBalance, /\$12\.51/)
   assert.deepEqual(pageErrors, [])
 })
 

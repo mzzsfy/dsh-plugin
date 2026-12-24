@@ -63,6 +63,10 @@ function balanceAccount(id, name, cny, usd, now) {
             currency: 'CNY', total: cny, used: null, remaining: cny,
             granted: 0, toppedUp: cny, isAvailable: true,
           },
+          {
+            currency: 'JPY', total: 0, used: null, remaining: 0,
+            granted: 0, toppedUp: 0, isAvailable: true,
+          },
         ],
       },
     },
@@ -99,7 +103,7 @@ function balanceFixture(now) {
   return {
     // 两张卡用于多币种与弹层方向覆盖;e2e 通过受限视口分别触发向下/向上
     accounts: [
-      balanceAccount('acct-b', 'DeepSeek 官方', 6574.8, 0, now),
+      balanceAccount('acct-b', 'DeepSeek 官方', 6574.8, 0.01, now),
       balanceAccount('acct-b2', 'DeepSeek 备用', 2189.8, 12.5, now),
     ],
     revision: 0,
@@ -146,16 +150,19 @@ function quotaHistory(now, percentOnly = false) {
 // 余额 7 天缓慢下降,负向差额累加后可产出"余额约可用 N 天";多币种各自成序列
 function balanceHistory(now) {
   const sequences = {}
-  for (const [id, base, usdBase] of [['acct-b', 6600, 0], ['acct-b2', 2215, 12.5]]) {
+  for (const [id, base, usdBase] of [['acct-b', 6600, 0.01], ['acct-b2', 2215, 12.5]]) {
     const cny = []
     const usd = []
+    const jpy = []
     for (let index = 0; index <= 168; index += 1) {
       const t = now - 168 * HOUR + index * HOUR
       cny.push({ t, v: base - index * 0.15 })
       usd.push({ t, v: usdBase })
+      jpy.push({ t, v: 0 })
     }
     sequences[id + ':balance:CNY'] = { granularity: '1h', points: cny }
     sequences[id + ':balance:USD'] = { granularity: '1h', points: usd }
+    sequences[id + ':balance:JPY'] = { granularity: '1h', points: jpy }
   }
   return sequences
 }

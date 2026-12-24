@@ -320,6 +320,88 @@ test('总览:账号状态、币种余额合计、最高额度与最近更新', (
     '总览币种顺序不随响应顺序变化')
 })
 
+test('零余额展示:余额条目隐藏可用金额为0,缺失金额保留', () => {
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'CNY', remaining: 0 },
+      { currency: 'usd', remaining: 0, total: 9 },
+      { currency: 'EUR', total: 0 },
+      { currency: 'JPY', remaining: 12 },
+      { currency: 'GBP', remaining: null, total: null },
+      { currency: 'CAD', total: 9 },
+      { currency: 'AUD', remaining: '0' },
+      { currency: 'CHF', remaining: -2 },
+      { currency: 'USD', remaining: 5 },
+      { currency: 'USD', total: 7 },
+    ],
+  }
+  assert.deepEqual(
+    logic.balanceEntriesOf(reading).map((entry) => entry.currency),
+    ['CAD', 'CHF', 'GBP', 'JPY', 'USD', 'USD'],
+  )
+})
+
+test('零余额展示:总览余额合计省略为0的币种', () => {
+  const accounts = [
+    {
+      name: '零余额',
+      last: { ok: true, queriedAt: 1, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0 }] } },
+    },
+    {
+      name: '混合',
+      last: {
+        ok: true,
+        queriedAt: 2,
+        reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0 }, { currency: 'CNY', remaining: 5 }] },
+      },
+    },
+  ]
+  assert.deepEqual(logic.buildOverview(accounts).balances, [{ currency: 'CNY', value: 5 }])
+  assert.deepEqual(logic.buildOverview([{ name: '全零', last: { ok: true, queriedAt: 3, reading: accounts[0].last.reading } }]).balances, [])
+  const cancelled = [
+    { name: '正一', last: { ok: true, queriedAt: 4, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0.1 }] } } },
+    { name: '正二', last: { ok: true, queriedAt: 5, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0.2 }] } } },
+    { name: '负三', last: { ok: true, queriedAt: 6, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: -0.3 }] } } },
+  ]
+  assert.deepEqual(logic.buildOverview(cancelled).balances, [], '浮点抵消后的 0 合计不展示')
+})
+
+test('零余额趋势:历史全为0的余额序列不成图,含非0则保留', () => {
+  const sequences = {
+    'balance:CNY': { points: [{ t: 1, v: 0 }, { t: 2, v: 0 }] },
+    'balance:USD': { points: [{ t: 1, v: 0 }, { t: 2, v: 1 }, { t: 3, v: 0 }] },
+    'balance:JPY': { points: [{ t: 1, v: 0 }, { t: 2, v: null }] },
+    'balance:EUR': { points: [{ t: 1, v: '0' }, { t: 2, v: 0 }] },
+    'balance:AUD': { points: [{ t: 1, v: 0 }, { t: 2, v: -5 }] },
+    'balance:GBP': { points: [{ t: 1, v: null }] },
+    '5h': { points: [{ t: 1, v: 0 }] },
+  }
+  assert.deepEqual(logic.trendSequenceList(sequences), [
+    { suffix: '5h', kind: 'quota', currency: null },
+    { suffix: 'balance:AUD', kind: 'balance', currency: 'AUD' },
+    { suffix: 'balance:USD', kind: 'balance', currency: 'USD' },
+  ])
+})
+
+test('零余额展示:当前为0但历史非0时趋势与消耗提示保留', () => {
+  const now = 10 * DAY
+  const reading = { kind: 'balance', entries: [{ currency: 'USD', remaining: 0 }] }
+  assert.deepEqual(logic.balanceEntriesOf(reading), [])
+  const sequences = {
+    'balance:USD': { points: [{ t: now - 7 * DAY, v: 5 }, { t: now, v: 0 }] },
+  }
+  assert.deepEqual(logic.trendSequenceList(sequences), [
+    { suffix: 'balance:USD', kind: 'balance', currency: 'USD' },
+  ])
+  const note = logic.forecastNotes({
+    name: 'Z',
+    last: { ok: true, queriedAt: now, reading },
+  }, sequences, now)
+  assert.equal(note.kind, 'info')
+  assert.match(note.text, /余额已耗尽/)
+})
+
 test('额度预测:当前窗口内斜率触顶早于重置为预警,历史不足或缺少重置时间为空', () => {
   const now = 10 * DAY
   const resetsAt = new Date(now + 4 * HOUR).toISOString()
@@ -496,6 +578,19 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
   }, now)
   assert.equal(emptyNote.kind, 'info')
   assert.match(emptyNote.text, /余额已耗尽/)
+
+  const flatZeroAccount = {
+    name: 'E',
+    last: {
+      ok: true,
+      queriedAt: now,
+      reading: { kind: 'balance', entries: [{ currency: 'CNY', remaining: 0 }] },
+    },
+  }
+  const flatZeroNote = logic.forecastNotes(flatZeroAccount, {
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 0 }, { t: now, v: 0 }] },
+  }, now)
+  assert.equal(flatZeroNote, null)
 })
 
 test('预测提示:多币种余额各自按本币种序列计算并按币种排序展示', () => {

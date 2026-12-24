@@ -188,6 +188,7 @@ window.__ModuleLoader__.load({
     const FORECAST_MIN_SLOPE_PCT_PER_HOUR = 0.05
     const FORECAST_MIN_OBSERVATION_HOURS = 1
     const BALANCE_FLAT_PER_DAY = 0.005
+    const BALANCE_SUM_EPSILON = 1e-9
     const TREND_FLAT_RANGE_RATIO = 0.02
     const TREND_TICK_PRECISION = 10
     const TREND_TICK_PIXELS = 18
@@ -214,6 +215,14 @@ window.__ModuleLoader__.load({
         return Number.isFinite(parsed) ? parsed : null
       }
       return null
+    }
+
+    // 余额序列是否含非 0 有效值:全零或仅无效点的序列不成图,也不输出全零币种预测
+    function hasNonzeroBalancePoint(points) {
+      return Array.isArray(points) && points.some((point) => {
+        const value = trendNumber(point && point.v)
+        return value !== null && value !== 0
+      })
     }
 
     function rangeOptionsOfSuffix(suffix) {
@@ -350,11 +359,12 @@ window.__ModuleLoader__.load({
       return currency.length > 0 ? currency : null
     }
 
-    // 余额条目展示顺序固定;同币种保持上游相对顺序
+    // 余额条目展示顺序固定;零可用余额不展示,同币种保持上游相对顺序
     function balanceEntriesOf(reading) {
       const entries = reading && Array.isArray(reading.entries) ? reading.entries : []
       return entries
         .filter((entry) => entry !== null && typeof entry === 'object')
+        .filter((entry) => availableAmountOf(entry) !== 0)
         .sort((left, right) => normalizeCurrency(left.currency).localeCompare(normalizeCurrency(right.currency)))
     }
 
@@ -502,7 +512,7 @@ window.__ModuleLoader__.load({
       return { kind: 'pct' }
     }
 
-    // 趋势序列列表:额度窗口固定在前,余额按币种各成一图并排序,无点数的序列不成图
+    // 趋势序列列表:额度窗口固定在前,余额按币种各成一图并排序,无点数或历史全零的余额序列不成图
     function trendSequenceList(sequences) {
       const source = sequences && typeof sequences === 'object' ? sequences : {}
       const list = []
@@ -513,7 +523,7 @@ window.__ModuleLoader__.load({
       const balanceKeys = Object.keys(source)
         .filter((key) => {
           const points = source[key] && source[key].points
-          return balanceCurrencyOfSuffix(key) !== null && Array.isArray(points) && points.length > 0
+          return balanceCurrencyOfSuffix(key) !== null && hasNonzeroBalancePoint(points)
         })
         .sort((left, right) => balanceCurrencyOfSuffix(left).localeCompare(balanceCurrencyOfSuffix(right)))
       for (const suffix of balanceKeys) {
@@ -669,6 +679,7 @@ window.__ModuleLoader__.load({
         error,
         never,
         balances: [...balances.entries()]
+          .filter(([, value]) => Math.abs(value) > BALANCE_SUM_EPSILON)
           .sort(([left], [right]) => left.localeCompare(right))
           .map(([currency, value]) => ({ currency, value })),
         topQuota,
@@ -870,6 +881,9 @@ window.__ModuleLoader__.load({
         for (const [currency, available] of [...groups.entries()].sort(([left], [right]) => left.localeCompare(right))) {
           const sequence = sequences && sequences[balanceSuffix(currency)]
           if (!sequence || !Array.isArray(sequence.points)) continue
+          // 当前为 0 且历史无非 0 值的币种,余额行/合计/趋势已隐藏,预测行同步隐藏;
+          // 历史有过非 0 值时仍保留预测,可继续提示“余额已耗尽”
+          if (available === 0 && !hasNonzeroBalancePoint(sequence.points)) continue
           const forecast = forecastBalance(sequence.points, { available, now })
           if (forecast === null) continue
           const symbol = currencySymbolOf(currency)
