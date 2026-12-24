@@ -65,7 +65,7 @@ function loadExpandComponents() {
   }
   const overlay = slots.find(({ definition }) => definition.name === 'shell.overlay'
     && definition.id === 'context-manager-expand')
-  const button = slots.find(({ definition }) => definition.name === 'conversation.input.left'
+  const button = slots.find(({ definition }) => definition.name === 'conversation.input.right'
     && definition.id === 'context-manager-expand')
   assert.ok(overlay && button, '扩写悬浮窗与工具栏按钮必须注册')
   return { overlay: overlay.component, button: button.component }
@@ -293,6 +293,25 @@ test('扩写悬浮窗:提供停止生成、复制结果、风格选择与字数�
   const stoppedStaleSend = stoppedStaleHtml.match(/<button[^>]*>发送<\/button>/)?.[0] || ''
   assert.ok(stoppedStaleSend.includes('disabled=""'))
   assert.ok(stoppedStaleSend.includes('title="编辑结果或重新生成后再发送"'))
+})
+
+test('扩写按钮:只渲染图标,装饰图标对辅助技术隐藏,悬停与可访问名称说明用途', () => {
+  const { button } = loadExpandComponents()
+  const html = renderToStaticMarkup(React.createElement(button, {
+    sessionId: 's1',
+    controller: fakeController(snapshot({ open: false })),
+    useSession: (selector) => selector({ subagent: null }),
+    useSessions: (selector) => selector({ byId: { s1: { origin: 'user' } } }),
+    useInput: (selector) => selector({ draft: '草稿', phase: 'plain' }),
+    inputActions: { setDraft() {}, submit() {} },
+  }))
+  assert.match(html, /<span class="cx-expand-btn__icon" aria-hidden="true">.*?<svg /)
+  assert.ok(!html.includes('cx-expand-btn__label'), '按钮不得再渲染文字标签')
+  const textContent = html.replace(/<svg[\s\S]*?<\/svg>/g, '').replace(/<[^>]*>/g, '').trim()
+  assert.equal(textContent, '', '按钮不得包含任何文字节点')
+  assert.ok(html.includes('class="cx-expand-btn"'))
+  assert.ok(html.includes('title="提示词扩写(Alt+:)"'), '悬停必须显示用途说明')
+  assert.ok(html.includes('aria-label="提示词扩写(Alt+:)"'), '纯图标按钮必须保留可访问名称')
 })
 
 test('扩写按钮:启用且具备输入框写入与提交能力时显示,子会话/缺少能力时隐藏,处理中禁用', () => {

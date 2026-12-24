@@ -379,6 +379,38 @@ async function expandToResult({
   return harness
 }
 
+function makeLiveExpandHarness({ autoSendDelayMs, autoSendTickMs } = {}) {
+  const harness = makeControllerHarness({ autoSendDelayMs, autoSendTickMs })
+  const live = { draft: '原文', phase: 'plain' }
+  const writes = []
+  const actions = []
+  let submitAttempts = 0
+  const inputActions = {
+    setDraft: (text) => {
+      live.draft = text
+      writes.push(text)
+      actions.push(['setDraft', text])
+    },
+    submit: () => {
+      submitAttempts += 1
+      actions.push(['submit'])
+      if (submitAttempts === 1) throw new Error('发送被拒绝')
+    },
+  }
+  harness.controller.setConfig({ enabled: true })
+  harness.controller.open('s1', {
+    original: '原文', phase: 'plain', inputActions, readComposer: () => live,
+  })
+  return {
+    controller: harness.controller,
+    live,
+    writes,
+    actions,
+    inputActions,
+    getSubmitAttempts: () => submitAttempts,
+  }
+}
+
 test('快捷键:Alt 加 :; 物理键命中,不区分 Shift,其他组合与输入法组合放行', () => {
   const press = (overrides) => ({ altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, key: ':', ...overrides })
   assert.equal(isExpandShortcut(press({ key: ':' })), true)
@@ -969,6 +1001,47 @@ test('控制器:发送调用同步抛错时保留悬浮窗并提示结果已写�
   }
 })
 
+test('控制器:提交同步失败后结果写入不算外部改稿,可立即重试发送', async () => {
+  const { controller, live, writes, actions, getSubmitAttempts } = makeLiveExpandHarness()
+  try {
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    assert.equal(controller.send(), false)
+    assert.equal(getSubmitAttempts(), 1)
+    assert.equal(live.draft, '扩写结果')
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false, '结果写入输入框不得被误判为外部改稿')
+    assert.equal(controller.send(), true, '发送失败后必须可以立即重试')
+    assert.equal(getSubmitAttempts(), 2)
+    assert.equal(controller.getSnapshot().open, false)
+    assert.deepEqual(writes, ['扩写结果', '扩写结果'])
+    assert.deepEqual(actions, [
+      ['setDraft', '扩写结果'], ['submit'], ['setDraft', '扩写结果'], ['submit'],
+    ])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:发送失败后可重试,但外部修改输入框仍拦截发送', async () => {
+  const { controller, live, getSubmitAttempts } = makeLiveExpandHarness()
+  try {
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    controller.cancelAutoSend()
+    assert.equal(controller.send(), false)
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().composerChanged, false)
+    live.draft = '用户继续编辑'
+    assert.equal(controller.send(), false)
+    assert.equal(controller.getSnapshot().composerChanged, true, '外部改稿必须恢复发送保护')
+    assert.equal(getSubmitAttempts(), 1)
+  } finally {
+    controller.dispose()
+  }
+})
+
 test('控制器:成功生成后倒计时到期先写入再提交并关闭', async () => {
   const { controller, writes, actions } = await expandToResult()
   try {
@@ -1007,6 +1080,28 @@ test('控制器:自动发送时发送调用同步抛错保留悬浮窗且不重�
     await sleep(AUTO_SEND_TEST_WAIT_MS)
     assert.equal(submitAttempts, 1)
     assert.equal(controller.getSnapshot().open, true)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:自动发送失败后不自动重试,结果写入不算外部改稿且可手动重试', async () => {
+  const { controller, live, getSubmitAttempts } = makeLiveExpandHarness({
+    autoSendDelayMs: AUTO_SEND_TEST_DELAY_MS,
+    autoSendTickMs: AUTO_SEND_TEST_TICK_MS,
+  })
+  try {
+    controller.expand()
+    await waitFor(() => getSubmitAttempts() === 1)
+    controller.syncComposer('s1', { draft: live.draft, phase: 'plain' })
+    assert.equal(controller.getSnapshot().open, true)
+    assert.equal(controller.getSnapshot().composerChanged, false, '自动发送写入结果不得被误判为外部改稿')
+    await sleep(AUTO_SEND_TEST_WAIT_MS)
+    assert.equal(getSubmitAttempts(), 1, '自动发送失败后不得自动重试')
+    assert.equal(controller.getSnapshot().autoSendRemainingMs, 0)
+    assert.equal(controller.send(), true, '自动发送失败后必须允许手动重试')
+    assert.equal(getSubmitAttempts(), 2)
+    assert.equal(controller.getSnapshot().open, false)
   } finally {
     controller.dispose()
   }
@@ -1179,4 +1274,30 @@ test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () =>
   const used = [...CLIENT_SRC.matchAll(/var\(--(cx-[a-z0-9-]+)/g)].map((match) => match[1])
   const defined = new Set([...CLIENT_SRC.matchAll(/--(cx-[a-z0-9-]+)\s*:/g)].map((match) => match[1]))
   assert.deepEqual([...new Set(used)].filter((token) => !defined.has(token)), [], '引用的 cx token 必须有定义')
+})
+
+test('源码契约:扩写按钮为无边框纯图标按钮,悬浮与按下才显底色', () => {
+  const start = CLIENT_SRC.indexOf("'.cx-expand-btn { appearance:none")
+  const end = CLIENT_SRC.indexOf("'.cx-expand { position:fixed", start)
+  assert.ok(start >= 0 && end > start, 'client.js 扩写按钮样式切片定位失败')
+  const css = CLIENT_SRC.slice(start, end)
+  assert.ok(css.includes('width:32px'), '图标按钮宽度必须与输入区动作控件一致')
+  assert.ok(css.includes('height:32px'), '图标按钮高度必须与输入区动作控件一致')
+  assert.ok(css.includes('border-radius:999px'), '图标按钮必须与宿主圆形动作控件同形')
+  assert.ok(css.includes('padding:0'), '纯图标按钮不得为文字预留内边距')
+  assert.ok(css.includes('border:0'), '入口不得带突兀边框')
+  assert.ok(css.includes('background:transparent'), '入口默认不得有独立底色')
+  assert.ok(css.includes('color:var(--cx-text-sub)'), '图标默认必须为次级文字色')
+  assert.ok(css.includes(':hover:not(:disabled)'), '必须提供 hover 状态')
+  assert.ok(css.includes('background:var(--cx-hover)'), 'hover 必须显示底色')
+  assert.ok(css.includes(':active:not(:disabled)'), '必须提供 active 状态')
+  assert.ok(css.includes('background:var(--cx-bg-muted)'), 'active 必须显示按下底色')
+  assert.ok(css.includes(':focus-visible'), '必须提供 focus-visible 状态')
+  assert.ok(!css.includes('cx-expand-btn__label'), '按钮不得有文字标签样式')
+  assert.ok(!css.includes('@container'), '纯图标按钮不依赖容器查询隐藏文字')
+})
+
+test('源码契约:扩写设置说明指向输入区右侧图标入口', () => {
+  assert.ok(CLIENT_SRC.includes('输入区右侧动作排的扩写图标按钮'))
+  assert.ok(!CLIENT_SRC.includes('工具栏「扩写」按钮'))
 })

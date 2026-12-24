@@ -264,11 +264,15 @@ const CSS = [
   '.cx-clone__btn--ghost { border-color:var(--cx-border-strong); background:transparent; color:var(--cx-text); }',
   '.cx-clone__btn--ghost:hover:not(:disabled) { background:var(--cx-hover); }',
   '.cx-clone__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
-  // 提示词扩写:工具栏入口与固定悬浮窗
-  '.cx-expand-btn { appearance:none; border:0; border-radius:var(--cx-radius-sm); cursor:pointer;',
-  '  flex:none; white-space:nowrap; min-height:24px; padding:0 8px; background:transparent; color:var(--cx-text-sub);',
-  '  font:inherit; font-size:12px; font-weight:500; line-height:18px; }',
+  // 提示词扩写:输入区入口与固定悬浮窗
+  '.cx-expand-btn { appearance:none; flex:none; display:inline-flex; align-items:center; justify-content:center;',
+  '  box-sizing:border-box; width:32px; height:32px; padding:0; border:0;',
+  '  border-radius:999px; background:transparent; color:var(--cx-text-sub); cursor:pointer;',
+  '  font:inherit; }',
+  '.cx-expand-btn__icon { flex:none; display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; }',
+  '.cx-expand-btn__icon svg { display:block; width:16px; height:16px; }',
   '.cx-expand-btn:hover:not(:disabled) { background:var(--cx-hover); color:var(--cx-text); }',
+  '.cx-expand-btn:active:not(:disabled) { background:var(--cx-bg-muted); }',
   '.cx-expand-btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
   '.cx-expand-btn:disabled { opacity:.5; cursor:not-allowed; }',
   '.cx-expand { position:fixed; z-index:1000; box-sizing:border-box; overflow-x:hidden; overflow-y:auto;',
@@ -2883,6 +2887,13 @@ function isEditableElement(active) {
   return tag === 'TEXTAREA' || tag === 'INPUT' || active.isContentEditable === true
 }
 
+function isEditableExpandField(target) {
+  if (!isEditableElement(target)) return false
+  if (target.isConnected === false) return false
+  if (target.disabled === true || target.readOnly === true) return false
+  return true
+}
+
 function expandErrorText(error) {
   return error && error.message ? error.message : String(error)
 }
@@ -3185,15 +3196,16 @@ function createExpandController({
     requestSeq += 1
     abortInFlight()
     clearAutoSendTimer()
+    const originalAtOpen = typeof options.original === 'string' ? options.original : ''
     composer = {
       inputActions,
-      originalAtOpen: typeof options.original === 'string' ? options.original : '',
+      baselineDraft: originalAtOpen,
       readComposer: typeof options.readComposer === 'function' ? options.readComposer : null,
     }
     state = {
       ...state,
       open: true, sessionId, title, phase: 'draft',
-      original: composer.originalAtOpen, result: '', error: '',
+      original: originalAtOpen, result: '', error: '',
       showResult: false, resultStale: false,
       stopped: false, style: 'standard',
       model: { status: 'loading', session: null, effective: null, source: 'none' },
@@ -3220,7 +3232,7 @@ function createExpandController({
     if (!state.open || state.sessionId !== sessionId || composer === null) return
     const draft = typeof snapshot.draft === 'string' ? snapshot.draft : ''
     const composerPhase = typeof snapshot.phase === 'string' ? snapshot.phase : 'plain'
-    const composerChanged = draft !== composer.originalAtOpen
+    const composerChanged = draft !== composer.baselineDraft
     if (composerChanged === state.composerChanged && composerPhase === state.composerPhase) return
     if (composerChanged || composerPhase !== 'plain') stopAutoSend()
     patch({ composerChanged, composerPhase })
@@ -3376,8 +3388,10 @@ function createExpandController({
       patch({ error: '宿主输入框不支持直接发送,暂时无法发送' })
       return false
     }
+    const result = state.result
     try {
-      composer.inputActions.setDraft(state.result)
+      composer.inputActions.setDraft(result)
+      composer.baselineDraft = result
     } catch (error) {
       patch({ error: '写入输入框失败: ' + expandErrorText(error) })
       return false
@@ -3880,7 +3894,23 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
         }),
       })
     },
-  }, '扩写')
+  },
+  h('span', { className: 'cx-expand-btn__icon', 'aria-hidden': 'true' },
+    h('svg', {
+      width: '16',
+      height: '16',
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      focusable: 'false',
+    },
+    h('path', {
+      d: 'M6.6 1.6 7.8 4.9 11.1 6.1 7.8 7.3 6.6 10.6 5.4 7.3 2.1 6.1 5.4 4.9 6.6 1.6Z',
+      fill: 'currentColor',
+    }),
+    h('path', {
+      d: 'M11.4 9.4 12.1 11.2 13.9 11.9 12.1 12.6 11.4 14.4 10.7 12.6 8.9 11.9 10.7 11.2 11.4 9.4Z',
+      fill: 'currentColor',
+    }))))
 }
 
 function ExpandOverlay({ controller, useDocumentPortal }) {
@@ -3889,27 +3919,49 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   const Portal = usePortal()
   const originalRef = useRef(null)
   const resultRef = useRef(null)
+  const handledFocusSeqRef = useRef(0)
   const placement = useExpandPlacement(snap.sessionId, snap.open)
   const expanding = snap.phase === 'expanding'
 
-  // 打开、快捷键再次聚焦与流式完成时把焦点落到对应编辑区
+  // 打开、快捷键再次聚焦与流式完成时把焦点落到对应编辑区;
+  // 打开聚焦必须等浮窗定位完成且目标可编辑, 同一聚焦请求只消费一次
   useEffect(() => {
-    if (!snap.open) return
+    if (!snap.open) {
+      handledFocusSeqRef.current = 0
+      return
+    }
+    const focusSeq = snap.focusSeq
+    if (handledFocusSeqRef.current === focusSeq) return
+    if (placement === null) return
+    const target = snap.focusTarget === 'result' ? resultRef.current : originalRef.current
     // 流式完成不打断正在编辑的用户
     if (snap.focusReason === 'result') {
       const active = document.activeElement
-      if (isEditableElement(active)) return
+      if (isEditableElement(active)) {
+        handledFocusSeqRef.current = focusSeq
+        return
+      }
       const inside = active && typeof active.closest === 'function' && active.closest('.cx-expand')
-      if (!inside) return
+      if (!inside) {
+        handledFocusSeqRef.current = focusSeq
+        return
+      }
     }
-    const target = snap.focusTarget === 'result' ? resultRef.current : originalRef.current
+    // 打开聚焦只在目标文本区可编辑时落到其上, 定位后仍只读则跳过本次请求
+    if (snap.focusReason === 'open' && !isEditableExpandField(target)) {
+      handledFocusSeqRef.current = focusSeq
+      return
+    }
     if (!target || typeof target.focus !== 'function') return
     target.focus()
     if (typeof target.setSelectionRange === 'function') {
       const length = typeof target.value === 'string' ? target.value.length : 0
       try { target.setSelectionRange(length, length) } catch { /* 非文本控件 */ }
     }
-  }, [snap.open, snap.focusSeq, snap.focusTarget, snap.focusReason])
+    if (snap.focusReason !== 'open' || document.activeElement === target) {
+      handledFocusSeqRef.current = focusSeq
+    }
+  }, [snap.open, snap.focusSeq, snap.focusTarget, snap.focusReason, placement])
 
   useEffect(() => {
     if (snap.open || snap.focusReason !== 'sent') return
@@ -4191,7 +4243,7 @@ const ForkSwitchRow = switchRow(FORK_ENABLED_URL, '对话 fork', FORK_SWITCH_TIT
 const ForkAutoResendSwitchRow = switchRow(FORK_AUTO_RESEND_URL, '分叉后自动重发', FORK_AUTO_RESEND_SWITCH_TITLE, '分叉后自动重发')
 const CopySidSwitchRow = switchRow(COPY_SID_ENABLED_URL, '标题栏复制 sessionId', COPY_SID_SWITCH_TITLE, '标题栏复制 sessionId')
 const CloneSwitchRow = switchRow(CLONE_ENABLED_URL, '克隆仓库按钮', CLONE_SWITCH_TITLE, '克隆仓库按钮')
-const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击工具栏「扩写」按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
+const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击输入区右侧动作排的扩写图标按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
 const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
 
 function ExpandConfigRow() {
@@ -4516,12 +4568,12 @@ function ContextPanel() {
           console.warn('[context-manager] 复制 sessionId 入口未注册(宿主无 conversation.session.header.actions 插槽)', error)
         }
 
-        // 提示词扩写:入口挂输入框工具栏,悬浮窗挂帧级 overlay,状态由控制器持有
+        // 提示词扩写:入口与模型选择器、发送按钮同排,悬浮窗挂帧级 overlay,状态由控制器持有
         try {
-          ctx.slots.inject('conversation.input.left', () =>
+          ctx.slots.inject('conversation.input.right', () =>
             ctx.slots.register(
               {
-                name: 'conversation.input.left',
+                name: 'conversation.input.right',
                 id: 'context-manager-expand',
                 order: 40,
                 inject: () => ({ controller: expandController }),
@@ -4529,7 +4581,7 @@ function ContextPanel() {
               ExpandButton,
             ))
         } catch (error) {
-          console.warn('[context-manager] 提示词扩写入口未注册(宿主无 conversation.input.left 插槽)', error)
+          console.warn('[context-manager] 提示词扩写入口未注册(宿主无 conversation.input.right 插槽)', error)
         }
         try {
           ctx.slots.inject('shell.overlay', () =>

@@ -9,7 +9,7 @@ import { JSDOM } from 'jsdom'
 const CLIENT_SRC = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
 
 // 保留真实 DOM 供 React 客户端渲染;客户端模块在导入时判定 canUseDOM
-function loadOverlayWithDom({ toast, resizeObserver } = {}) {
+function loadOverlayWithDom({ toast, resizeObserver, reactModule = React } = {}) {
   const dom = new JSDOM(
     '<!doctype html><html><body><button id="host-btn">宿主按钮</button>'
       + '<textarea data-composer-input></textarea><div id="root"></div></body></html>',
@@ -52,14 +52,15 @@ function loadOverlayWithDom({ toast, resizeObserver } = {}) {
   runInThisContext(CLIENT_SRC, { filename: 'client.js' })
   assert.ok(captured, 'client.js 必须注册插件')
   const plugin = captured.factory((specifier) => {
-    if (specifier === 'react') return React
+    if (specifier === 'react') return reactModule
     if (specifier === '@mzzsfy/dsh-common-tools/client') return { toast: { show: toast || (() => {}) } }
     throw new Error('模块表缺依赖:' + specifier)
   })
   plugin.apply(context)
   const overlays = slots.filter(({ definition }) => definition.name === 'shell.overlay'
     && definition.id === 'context-manager-expand')
-  const buttons = slots.filter(({ definition }) => definition.name === 'conversation.input.left'
+  const buttons = slots.filter(({ definition }) => (definition.name === 'conversation.input.left'
+    || definition.name === 'conversation.input.right')
     && definition.id === 'context-manager-expand')
   assert.equal(overlays.length, 1, '扩写悬浮窗只允许注册一个入口')
   assert.equal(buttons.length, 1, '扩写工具栏按钮只允许注册一个入口')
@@ -71,7 +72,14 @@ function loadOverlayWithDom({ toast, resizeObserver } = {}) {
       else delete globalThis[key]
     }
   }
-  return { overlay: overlays[0].component, button: buttons[0].component, dom, restore }
+  return {
+    overlay: overlays[0].component,
+    button: buttons[0].component,
+    buttonSlot: buttons[0].definition.name,
+    buttonOrder: buttons[0].definition.order,
+    dom,
+    restore,
+  }
 }
 
 function makeStore(initial) {
@@ -81,6 +89,7 @@ function makeStore(initial) {
   let openCalls = 0
   let sendCalls = 0
   let cancelAutoSendCalls = 0
+  let draftWriteCalls = 0
   const focusCalls = []
   const styleCalls = []
   const cancelCalls = []
@@ -89,6 +98,7 @@ function makeStore(initial) {
     getOpenCalls: () => openCalls,
     getSendCalls: () => sendCalls,
     getCancelAutoSendCalls: () => cancelAutoSendCalls,
+    getDraftWriteCalls: () => draftWriteCalls,
     getFocusCalls: () => focusCalls,
     getStyleCalls: () => styleCalls,
     getCancelCalls: () => cancelCalls,
@@ -103,7 +113,8 @@ function makeStore(initial) {
         return () => { listeners.delete(listener) }
       },
       ensureConfig() {}, open() { openCalls += 1 }, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
-      setOriginal() {}, editResult() {}, expand() {}, setStyle(style) { styleCalls.push(style) },
+      setOriginal() { draftWriteCalls += 1 }, editResult() { draftWriteCalls += 1 },
+      expand() {}, setStyle(style) { styleCalls.push(style) },
       cancel() { cancelCalls.push(true) }, send() { sendCalls += 1; return false },
       cancelAutoSend() { cancelAutoSendCalls += 1 }, dispose() {},
     },
@@ -210,6 +221,192 @@ test('扩写悬浮窗与按钮:完成后不抢编辑焦点,Esc 与 Alt+: 在真�
     await act(async () => { root.unmount() })
     if (buttonRoot) await act(async () => { buttonRoot.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:打开时定位未就绪不聚焦隐藏文本区,可见后补聚焦且不改稿不触发发送', async () => {
+  // 无 layout effect 的环境会让定位在 passive effect 中完成,模拟打开瞬间浮窗仍隐藏的时序
+  const ReactWithoutLayoutEffect = { ...React, useLayoutEffect: undefined }
+  const { overlay, dom, restore } = loadOverlayWithDom({ reactModule: ReactWithoutLayoutEffect })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const win = dom.window
+  const originalFocus = win.HTMLElement.prototype.focus
+  let hiddenFocusAttempts = 0
+  win.HTMLElement.prototype.focus = function (...args) {
+    const panel = typeof this.closest === 'function' ? this.closest('.cx-expand') : null
+    if (panel && panel.style.visibility === 'hidden') {
+      hiddenFocusAttempts += 1
+      return
+    }
+    return originalFocus.apply(this, args)
+  }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '草稿原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const original = document.getElementById('cx-expand-original')
+    assert.ok(original, '原文编辑区必须渲染')
+    assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original', '定位完成后必须自动聚焦原文编辑区')
+    assert.equal(hiddenFocusAttempts, 0, '浮窗隐藏期间不得尝试聚焦文本区')
+    assert.equal(document.querySelector('.cx-expand').style.visibility, 'visible')
+    assert.equal(original.value, '草稿原文', '自动聚焦不得改写草稿')
+    assert.equal(original.selectionStart, '草稿原文'.length)
+    assert.equal(original.selectionEnd, '草稿原文'.length)
+    assert.equal(store.getDraftWriteCalls(), 0, '自动聚焦不得写入原文或结果')
+    assert.equal(store.getCancelAutoSendCalls(), 0, '自动聚焦不得取消自动发送')
+    assert.equal(store.getSendCalls(), 0, '自动聚焦不得触发发送')
+    assert.deepEqual(store.getFocusCalls(), [], '自动聚焦不得再次请求控制器聚焦')
+  } finally {
+    win.HTMLElement.prototype.focus = originalFocus
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:打开聚焦目标只读时保持原焦点', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const hostButton = document.getElementById('host-btn')
+  hostButton.focus()
+  const store = makeStore(expandSnapshot({
+    phase: 'expanding', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    assert.equal(document.getElementById('cx-expand-original').readOnly, true)
+    assert.equal(document.activeElement === hostButton, true, '只读文本区不得被自动聚焦')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:打开聚焦完成后重新定位不抢占已移走的焦点', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const win = dom.window
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original')
+    assert.equal(panel.style.width, '520px')
+    const hostButton = document.getElementById('host-btn')
+    hostButton.focus()
+    assert.equal(document.activeElement === hostButton, true)
+    Object.defineProperty(win, 'innerWidth', { value: 390, configurable: true })
+    await act(async () => { win.dispatchEvent(new win.Event('resize')) })
+    assert.equal(panel.style.width, '366px', '重新定位必须实际发生')
+    assert.equal(document.activeElement === hostButton, true, '重新定位不得抢回用户已移走的焦点')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完成不打断原文编辑', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  const focusables = () => Array.from(document.querySelectorAll('.cx-expand button, .cx-expand textarea'))
+    .filter((element) => !element.disabled && element.tabIndex !== -1)
+    .map((element) => (element.tagName === 'TEXTAREA' ? element.id : element.textContent.trim()))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const original = document.getElementById('cx-expand-original')
+    assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original')
+    assert.deepEqual(focusables(), [
+      '关闭', '标准', '精简', '详细', 'cx-expand-original', '生成',
+    ])
+    await act(async () => {
+      store.set({
+        phase: 'result', result: '完整结果', showResult: true,
+        autoSendRemainingMs: 10 * 1000, focusTarget: 'result', focusReason: 'result', focusSeq: 2,
+      })
+    })
+    assert.equal(document.activeElement === original, true, '完成聚焦不得打断正在编辑的原文区')
+    assert.deepEqual(focusables(), [
+      '关闭', '标准', '精简', '详细', 'cx-expand-original', 'cx-expand-result',
+      '重新生成', '复制结果', '修改', '发送 (10s)',
+    ])
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:结果完成聚焦不取消自动发送倒计时或触发发送', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'expanding', original: '原文', result: '半截', showResult: true,
+    focusTarget: 'result', focusReason: 'start', focusSeq: 1,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const close = document.querySelector('.cx-expand__close')
+    close.focus()
+    await act(async () => {
+      store.set({
+        phase: 'result', result: '完整结果', showResult: true,
+        autoSendRemainingMs: 10 * 1000, focusTarget: 'result', focusReason: 'result', focusSeq: 2,
+      })
+    })
+    assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-result')
+    assert.equal(store.controller.getSnapshot().autoSendRemainingMs, 10 * 1000)
+    assert.equal(store.getCancelAutoSendCalls(), 0, '聚焦不得取消自动发送倒计时')
+    assert.equal(store.getSendCalls(), 0, '聚焦不得触发发送')
+    const labels = Array.from(document.querySelectorAll('.cx-expand button'))
+      .map((button) => button.textContent.trim())
+    assert.ok(labels.includes('修改'))
+    assert.ok(labels.includes('发送 (10s)'))
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:入口注册到输入区右侧动作排', () => {
+  const { buttonSlot, buttonOrder, restore } = loadOverlayWithDom()
+  try {
+    assert.equal(buttonSlot, 'conversation.input.right', '扩写入口必须与模型选择器、发送按钮同排')
+    assert.equal(buttonOrder, 40)
+  } finally {
     restore()
   }
 })
