@@ -74,7 +74,7 @@ function balanceAccount(id, name, cny, usd, now) {
 function planFixture(now) {
   return {
     accounts: [{
-      id: 'acct-q', name: 'OpenCode Go', type: 'opencode', baseUrl: '', apiKey: '',
+      id: 'acct-q', name: '主力号', type: 'opencode', baseUrl: '', apiKey: '',
       custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
       last: {
         ok: true,

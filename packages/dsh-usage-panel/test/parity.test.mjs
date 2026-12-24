@@ -139,4 +139,12 @@ test('ACCOUNT_TYPES 双端对拍:index.js 白名单与 client TYPE_LABELS 键集
   const constMap = new Map([...hostSource.matchAll(/const (TYPE_[A-Z]+) = '([a-z]+)'/g)].map((m) => [m[1], m[2]]))
   const expanded = [...listMatch[1].matchAll(/TYPE_[A-Z]+/g)].map((m) => constMap.get(m[0]))
   assert.deepEqual(expanded, hostTypes, 'ACCOUNT_TYPES 数组与 TYPE_* 常量漂移')
+  const badgeTypes = new Set(
+    [...clientSource.matchAll(/\.up-badge\[data-type="([a-z]+)"\]/g)].map((m) => m[1]),
+  )
+  assert.deepEqual(
+    clientTypes.filter((type) => type !== 'custom' && !badgeTypes.has(type)),
+    [],
+    '预置平台缺少徽章配色',
+  )
 })

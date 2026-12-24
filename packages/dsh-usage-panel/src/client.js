@@ -1140,6 +1140,10 @@ const CSS = [
   '.up-badge[data-type="minimax"] { color:var(--up-warn); background:color-mix(in srgb,var(--up-warn) 10%,transparent); }',
   '.up-badge[data-type="newapi"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
   '.up-badge[data-type="zhipu"] { color:var(--up-accent); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="opencode"] { color:var(--up-accent); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="zenmux"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="ollama"] { color:var(--up-ok); background:color-mix(in srgb,var(--up-ok) 10%,transparent); }',
+  '.up-badge[data-type="mimo"] { color:var(--up-warn); background:color-mix(in srgb,var(--up-warn) 10%,transparent); }',
   // ---- 读数行:标签 + 进度条 + 等宽数字 + 重置时间 ----
   '.up-reading { display:flex; flex-direction:column; gap:10px; }',
   // 标签 | 限量宽进度条 | 百分比 | 重置时间;右侧两列左对齐,避免进度条被拉满误导占比
@@ -1326,7 +1330,7 @@ const TYPE_LABELS = {
   opencode: 'OpenCode Go',
   zenmux: 'ZenMux',
   ollama: 'Ollama Cloud',
-  mimo: '小米 MiMo Token Plan',
+  mimo: '小米 MiMo',
   newapi: 'NewApi/OneApi',
   custom: '自定义端点',
 }
@@ -1764,7 +1768,7 @@ function AccountForm(props) {
       h('div', { className: 'up-field' },
         h('label', {
           className: 'up-field__label',
-          title: '仅存于本机配置,用于查询余额或套餐;ZenMux 填管理 Key,MiMo 填 Token Plan Key;已保存时留空保持不变',
+          title: '仅存于本机配置;ZenMux 用管理 Key,MiMo 用 Token Plan Key;已保存时留空保持不变',
         }, 'API Key'),
         h('input', {
           value: draft.apiKey,
