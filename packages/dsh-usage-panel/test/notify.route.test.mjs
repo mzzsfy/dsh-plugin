@@ -383,6 +383,24 @@ test('账号保存: notify 斜率覆盖字段归一, 非法值剔除', async () 
   assert.deepEqual(res.payload.accounts[0].notify, { quotaSlope10mPct: 8, balanceSlope10m: null })
 })
 
+test('账号顺序: 列表按提交的数组顺序持久化并返回', async () => {
+  // Given 新实例,无可继承的账号表
+  const { ctx, routes } = makeCtx()
+  apply(ctx)
+  // When 按 B、A 顺序提交账号表
+  const saved = await call(routes, '/api/usage-panel/accounts', makeReq('POST', {
+    accounts: [
+      { id: 'acct-b', name: '备用', type: 'kimi', apiKey: 'sk-b' },
+      { id: 'acct-a', name: '主号', type: 'deepseek', apiKey: 'sk-a' },
+    ],
+  }))
+  // Then 响应与再次读取都保持 B、A 顺序
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.payload.accounts.map((account) => account.id), ['acct-b', 'acct-a'])
+  const read = await call(routes, '/api/usage-panel/accounts', makeReq('GET'))
+  assert.deepEqual(read.payload.accounts.map((account) => account.id), ['acct-b', 'acct-a'])
+})
+
 test('notify-config: 斜率阈值字段参与 GET/POST 读写与校验', async () => {
   // Given 通知启用、斜率字段未配置
   const { ctx, routes } = makeCtx({ settingsValue: { notify: { enabled: true } } })

@@ -134,6 +134,26 @@ window.__ModuleLoader__.load({
         },
       }
     }
+    // 账号排序:拖到目标卡上/下半区决定插到其前/后;无变化或非法输入返回 null
+    function reorderAccounts(list, fromId, toId, after) {
+      if (!Array.isArray(list)) return null
+      const fromIndex = list.findIndex((item) => item.id === fromId)
+      const targetIndex = list.findIndex((item) => item.id === toId)
+      if (fromIndex < 0 || targetIndex < 0 || fromIndex === targetIndex) return null
+      const next = list.slice()
+      const [moved] = next.splice(fromIndex, 1)
+      const insertIndex = next.findIndex((item) => item.id === toId)
+      next.splice(after ? insertIndex + 1 : insertIndex, 0, moved)
+      return next.every((item, index) => item.id === list[index].id) ? null : next
+    }
+    // 键盘排序:与目标偏移位交换;越界、非法偏移或无效 id 返回 null
+    function moveAccountBy(list, id, offset) {
+      if (!Array.isArray(list) || !Number.isInteger(offset) || offset === 0) return null
+      const fromIndex = list.findIndex((item) => item.id === id)
+      const targetIndex = fromIndex + offset
+      if (fromIndex < 0 || targetIndex < 0 || targetIndex >= list.length) return null
+      return reorderAccounts(list, id, list[targetIndex].id, offset > 0)
+    }
     // 详情对话框可访问性属性:模态语义 + 标题关联 + 可编程聚焦
     const detailDialogA11y = (titleId) => ({
       role: 'dialog',
@@ -1195,6 +1215,16 @@ const CSS = [
   // ---- 账号卡:L1 卡片分组 ----
   '.up-card { position:relative; border:.5px solid var(--up-card-border); border-radius:var(--up-radius-md); padding:12px 14px;',
   '  background:var(--up-card); display:flex; flex-direction:column; gap:8px; min-width:0; }',
+  // 拖动排序:手柄、拖动态与目标插入线
+  '.up-grip { flex:none; display:inline-flex; align-items:center; justify-content:center; width:20px; height:28px;',
+  '  margin-left:-4px; padding:0; border:none; border-radius:var(--up-radius-sm); background:transparent;',
+  '  color:var(--up-text-dim); font-size:15px; line-height:1; cursor:grab; user-select:none; }',
+  '.up-grip:hover { color:var(--up-text); background:var(--up-hover); }',
+  '.up-grip:active { cursor:grabbing; }',
+  '.up-grip:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
+  '.up-card--dragging { opacity:0.5; }',
+  '.up-card--drop-before { box-shadow:0 -2px 0 0 var(--up-accent); }',
+  '.up-card--drop-after { box-shadow:0 2px 0 0 var(--up-accent); }',
   '.up-card__row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }',
   // 头部操作组不拆行:标题与更新时间可收缩,刷新/编辑/删除保持同一行;读数行仍允许换行
   '.up-card > .up-card__row:first-child { flex-wrap:nowrap; gap:6px; }',
@@ -1648,6 +1678,8 @@ function AccountCard(props) {
   const account = props.account
   const busy = props.busy === true
   const armed = props.deleteArmed === true
+  const dragging = props.dragging === true
+  const dropEdge = props.dropEdge === 'before' || props.dropEdge === 'after' ? props.dropEdge : null
   const cardRef = useRef(null)
   const [trendPlacement, setTrendPlacement] = useState('down')
   const [trendMaxHeight, setTrendMaxHeight] = useState(null)
@@ -1691,14 +1723,32 @@ function AccountCard(props) {
   useEffect(() => { updateTrendPlacement() }, [props.sequences, account.last, props.notify, account.notify])
 
   return h('div', {
-    className: 'up-card',
+    className: 'up-card'
+      + (dragging ? ' up-card--dragging' : '')
+      + (dropEdge === 'before' ? ' up-card--drop-before' : dropEdge === 'after' ? ' up-card--drop-after' : ''),
     ref: cardRef,
+    'data-account-id': account.id,
     'data-trend-placement': trendPlacement,
     style: trendMaxHeight === null ? undefined : { '--up-trend-max-height': trendMaxHeight + 'px' },
     onMouseEnter: updateTrendPlacement,
     onFocus: updateTrendPlacement,
+    onDragLeave: (event) => { if (typeof props.onDragLeave === 'function') props.onDragLeave(event) },
+    onDragOver: (event) => { if (typeof props.onDragOver === 'function') props.onDragOver(event) },
+    onDrop: (event) => { if (typeof props.onDrop === 'function') props.onDrop(event) },
   },
     h('div', { className: 'up-card__row' },
+      props.sortable === true
+        ? h('button', {
+            type: 'button',
+            className: 'up-grip',
+            draggable: true,
+            'aria-label': '拖动排序:' + account.name,
+            title: '拖动排序,或聚焦后按上下方向键移动',
+            onDragStart: (event) => { if (typeof props.onDragStart === 'function') props.onDragStart(event) },
+            onDragEnd: (event) => { if (typeof props.onDragEnd === 'function') props.onDragEnd(event) },
+            onKeyDown: (event) => { if (typeof props.onKeyDown === 'function') props.onKeyDown(event) },
+          }, '⠿')
+        : null,
       h('span', {
         className: 'up-dot' + (status === 'error' ? ' up-dot--err' : status === 'none' ? ' up-dot--off' : ''),
         title: status === 'error' ? '查询失败' : status === 'none' ? '尚未查询' : '查询正常',
@@ -2941,6 +2991,9 @@ function UsagePanelApp() {
   const revisionRef = useRef(null)
   // 最新账号快照:对账时按 queriedAt 差异只重拉变化账号的历史序列
   const accountsRef = useRef(null)
+  const [dragState, setDragState] = useState(null)
+  // 排序保存在途时忽略新的拖动,避免并发提交基于同一 revision 相互覆盖
+  const reorderInFlightRef = useRef(false)
 
   function sequencesOfAccount(previous, id) {
     const next = { ...previous }
@@ -3143,7 +3196,8 @@ function UsagePanelApp() {
       })
   }
 
-  function saveAccounts(nextAccounts) {
+  function saveAccounts(nextAccounts, options = {}) {
+    const { closeEditing = true, successMessage = '配置已保存' } = options
     // 保存(cancel 经表单回调同等)也算其它交互:确认态不得跨保存残留
     disarmDelete()
     const payload = { accounts: nextAccounts }
@@ -3154,10 +3208,10 @@ function UsagePanelApp() {
         accountsRef.current = list
         setAccounts(list)
         if (res && typeof res.revision === 'number') revisionRef.current = res.revision
-        setEditing(null)
+        if (closeEditing) setEditing(null)
         // 账号已保存但历史清理失败时如实告警,不显示「已保存成功」掩盖磁盘残留
         if (res && res.historyWarning) notify('配置已保存,但历史清理失败:' + res.historyWarning, 'error')
-        else notify('配置已保存', 'ok')
+        else notify(successMessage, 'ok')
       })
       .catch((error) => {
         if (error && error.status === 409) {
@@ -3176,6 +3230,60 @@ function UsagePanelApp() {
     }
     setArmed(null)
     saveAccounts(accounts.filter((item) => item.id !== account.id))
+  }
+
+  function commitAccountOrder(nextAccounts) {
+    if (nextAccounts === null || reorderInFlightRef.current) return
+    reorderInFlightRef.current = true
+    saveAccounts(nextAccounts, { closeEditing: false, successMessage: '排序已保存' })
+      .finally(() => { reorderInFlightRef.current = false })
+  }
+
+  function startAccountDrag(accountId, event) {
+    if (reorderInFlightRef.current || !Array.isArray(accountsRef.current) || accountsRef.current.length < 2) {
+      event.preventDefault()
+      return
+    }
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', accountId)
+    }
+    setDragState({ id: accountId, overId: null, after: false })
+  }
+
+  function dragAccountOver(accountId, event) {
+    if (dragState === null || dragState.id === accountId) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    const after = dropAfterOf(event)
+    if (dragState.overId !== accountId || dragState.after !== after) {
+      setDragState({ ...dragState, overId: accountId, after })
+    }
+  }
+
+  function dragAccountLeave(accountId, event) {
+    if (event.currentTarget.contains(event.relatedTarget)) return
+    setDragState((previous) => (previous !== null && previous.overId === accountId
+      ? { ...previous, overId: null }
+      : previous))
+  }
+
+  function dropAccount(accountId, event) {
+    event.preventDefault()
+    const current = dragState
+    setDragState(null)
+    if (current === null || current.id === accountId) return
+    const after = dropAfterOf(event)
+    commitAccountOrder(reorderAccounts(accountsRef.current || [], current.id, accountId, after))
+  }
+
+  function dropAfterOf(event) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return event.clientY > rect.top + rect.height / 2
+  }
+
+  function moveAccountFromKeyboard(accountId, offset) {
+    commitAccountOrder(moveAccountBy(accountsRef.current || [], accountId, offset))
   }
 
   if (accounts === null) {
@@ -3198,9 +3306,24 @@ function UsagePanelApp() {
       notify: notifyConfig,
       busy: busy[account.id] === true,
       deleteArmed: armed === account.id,
+      sortable: accounts.length > 1,
+      dragging: dragState !== null && dragState.id === account.id,
+      dropEdge: dragState !== null && dragState.overId === account.id
+        ? (dragState.after ? 'after' : 'before')
+        : null,
       onRefresh: () => refreshOne(account.id),
       onEdit: () => { disarmDelete(); setEditing(account) },
       onDelete: () => onDelete(account),
+      onDragStart: (event) => startAccountDrag(account.id, event),
+      onDragLeave: (event) => dragAccountLeave(account.id, event),
+      onDragOver: (event) => dragAccountOver(account.id, event),
+      onDrop: (event) => dropAccount(account.id, event),
+      onDragEnd: () => setDragState(null),
+      onKeyDown: (event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+        event.preventDefault()
+        moveAccountFromKeyboard(account.id, event.key === 'ArrowUp' ? -1 : 1)
+      },
     })
   })
 
@@ -3224,7 +3347,10 @@ function UsagePanelApp() {
           initial: editing.isNew ? null : editing,
           onCancel: () => setEditing(null),
           onSave: (built) => {
-            saveAccounts(accounts.filter((item) => item.id !== built.id).concat([built]))
+            const exists = accounts.some((item) => item.id === built.id)
+            saveAccounts(exists
+              ? accounts.map((item) => (item.id === built.id ? built : item))
+              : accounts.concat([built]))
           },
         })
       : null,

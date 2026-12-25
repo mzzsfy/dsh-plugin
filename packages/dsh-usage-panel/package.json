@@ -59,6 +59,7 @@
     "test",
     "cordis.patch.yml",
     "斜率告警-BDD.md",
+    "账号排序-BDD.md",
     "README.md",
     "兼容性测试.md"
   ]

@@ -1,6 +1,6 @@
 # @mzzsfy/dsh-usage-panel(用量面板)
 
-DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址与凭据),定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo、火山方舟、Command Code、OpenKodo、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 用量或余额变化速率越阈 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
+DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址与凭据)、拖动卡片头部手柄排序,定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo、火山方舟、Command Code、OpenKodo、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 用量或余额变化速率越阈 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
 
 ## 预览
 
@@ -59,6 +59,7 @@ dsh plugin --profile web add @mzzsfy/dsh-usage-panel
 - 余额主文案按口径收敛:可用金额与总额相等(充值型余额,如 DeepSeek 的 `total_balance`)时只显示“余额 X”,两者不同(OpenRouter 式额度)才显示“余 X / 总 Y”;无进度条的余额行不套读数行网格,金额单行不折行
 - 鼠标悬停读数行(键盘聚焦卡片等效)显示明细:余/总额、已用、赠送、充值、重置时间、账户可用性
 - 卡片头部:状态点 + 账号名 + 平台类型徽章 + 套餐档位徽章(智谱 `data.level` / Kimi membership / ZenMux `plan.tier`),更新时间以相对时间展示(悬浮显示完整时间;查询失败显示“查询”而非“更新”)
+- 账号排序:卡片头部拖拽手柄拖动整卡,按指针位于目标卡上/下半区插到其前/后,放开即保存;手柄聚焦后可用上下方向键逐位移动。顺序即 `accounts.json` 账号数组序,走既有账号保存链路与修订号乐观锁;编辑账号保存后保持原位(不移动到末尾),新增账号追加到末尾;仅一个账号时不显示手柄
 - 额度预测常显在卡片读数下方,按窗口分行:当前窗口内至少 2 个采样点、观测跨度 ≥1 小时、有重置时间,且窗口利用率斜率 >0.05 个百分点/小时时给出“按当前速率约 N 后触顶”;按斜率会在重置前触顶的窗口高亮为预警态。采样不足或斜率不足时不显示(不输出“安全”结论)
 - 余额预测按币种分别取各自序列与可用金额(`remaining` 缺失时回落 `total`),近 7 天序列按相邻点负向差额累加为消耗、正向跳变记为充值/退款不计入,故一笔充值不会把日均稀释成接近零;`perDay = -spent / 天数`,`daysLeft = 可用金额 / -perDay`,显示“CNY 近 7 天日均 -¥X,余额约可用 N”形态,无变化时同样带币种前缀,多币种文案按币种排序并以 `;` 连接。可用金额缺失时只报日均,不输出任何“未知”字样的结论;余额预测实际输出时(当前可用余额为 0 且历史无非 0 值时不输出预测),余额为 0 且存在消耗时显示“余额已耗尽”,无消耗时显示“近 7 天余额无变化”。时长超一年按年换算,避免“1354.6 天”这类无法感知的数字
 

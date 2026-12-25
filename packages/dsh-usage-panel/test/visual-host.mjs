@@ -335,6 +335,9 @@ const fixtureName = argument('fixture', 'quota')
 let notifyConfig = fixtureName === 'balance'
   ? { enabled: true, quotaThresholdPct: 90, balanceThreshold: 6578, quotaSlope10mPct: null, quotaSlope1hPct: null, balanceSlope10m: null, balanceSlope1h: null, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
   : { enabled: true, quotaThresholdPct: 90, balanceThreshold: 20, quotaSlope10mPct: null, quotaSlope1hPct: null, balanceSlope10m: null, balanceSlope1h: null, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+// 账号保存模拟:记录已提交的整表与修订号,后续读取按新顺序返回
+let savedAccounts = null
+let accountsRevision = 0
 
 const { code: bundleCode, workDir } = await buildBundle()
 
@@ -352,6 +355,38 @@ const server = createServer(async (req, res) => {
     return
   }
   if (url.pathname === '/api/usage-panel/accounts') {
+    if (req.method === 'POST') {
+      let body = ''
+      for await (const chunk of req) body += String(chunk)
+      let patch = null
+      try {
+        patch = JSON.parse(body || '{}')
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: '请求体须为 JSON' }))
+        return
+      }
+      if (!patch || !Array.isArray(patch.accounts)) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'accounts 必须是数组' }))
+        return
+      }
+      if (typeof patch.revision === 'number' && patch.revision !== accountsRevision) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: '配置已被其他窗口修改,请刷新后重试', revision: accountsRevision }))
+        return
+      }
+      savedAccounts = patch.accounts
+      accountsRevision += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, accounts: savedAccounts, revision: accountsRevision }))
+      return
+    }
+    if (savedAccounts !== null) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ accounts: savedAccounts, revision: accountsRevision }))
+      return
+    }
     const payload = fixtureName === 'balance'
       ? balanceFixture(now)
       : fixtureName === 'plan'
