@@ -40,6 +40,7 @@ const safeRm = async (dir) => {
 function createFakeHost({ workspace }) {
   const registrations = []
   const services = new Map()
+  const workspaces = [{ workspaceId: 'ws-1', path: workspace, sessionIds: ['s-1'] }]
   const ctx = {
     get: (key) => {
       if (key === 'webServer') return webServer
@@ -64,34 +65,262 @@ function createFakeHost({ workspace }) {
   const subprocess = createFakeSubprocess()
   const registry = {
     async list() {
-      return [{ workspaceId: 'ws-1', path: workspace, sessionIds: ['s-1'] }]
+      return workspaces
     },
     async get(id) {
-      return id === 'ws-1' ? { workspaceId: 'ws-1', path: workspace, sessionIds: ['s-1'] } : null
+      return workspaces.find((item) => item.workspaceId === id) ?? null
     },
   }
-  return { ctx, webServer, registrations, services }
+  return { ctx, webServer, registrations, services, workspaces }
 }
 
 test('宿主工具从执行 Agent 的会话头解析已登记的工作区，不使用启动目录', async () => {
   await withHarness(async ({ host, workspace }) => {
-    const tool = host.services.get('run_dashboard')
-    const scan = header => tool.execute({ action: 'scan' }, { agent: { session: { header } } })
+    const tool = host.services.get('runner_run')
+    const scan = header => tool.execute({ action: 'scan', query: 'part=unowned' }, { agent: { session: { header } } })
     const result = await scan({ id: 's-1' })
     assert.equal(result.ok, true, JSON.stringify(result))
-    assert.deepEqual(result.unownedTasks, ['echo'])
+    assert.deepEqual(result.items, ['echo'])
     // 子会话没有独立登记，使用它自己的工作区，不猜父会话的目录。
     const child = { id: 'sub', origin: 'subagent', parentSession: 's-1', delegationDepth: 1 }
-    assert.deepEqual((await scan({ ...child, cwd: workspace })).unownedTasks, ['echo'])
+    assert.deepEqual((await scan({ ...child, cwd: workspace })).items, ['echo'])
     for (const header of [undefined, child, { ...child, cwd: dirname(workspace) }, { id: 'unknown' }]) {
       assert.equal((await scan(header)).reason, 'no-workspace')
     }
-    assert.equal((await tool.execute({ action: 'list' }, {})).ok, true)
-    // params 是 URL 参数格式的可变参数：空参数照常扫描，未知字段在业务层之前拒绝。
-    const withParams = await tool.execute({ action: 'scan', params: '' }, { agent: { session: { header: { id: 's-1' } } } })
-    assert.equal(withParams.ok, true, JSON.stringify(withParams))
-    const badParams = await tool.execute({ action: 'scan', params: 'runId=r1' }, {})
-    assert.deepEqual([badParams.ok, badParams.code, badParams.parameter], [false, 'internal', 'runId'])
+    const noWorkspaceList = await tool.execute({ action: 'list' }, {})
+    assert.deepEqual([noWorkspaceList.ok, noWorkspaceList.code, noWorkspaceList.reason], [false, 'workspace/unavailable', 'no-workspace'])
+    for (const invocation of [
+      { action: 'stop', id: 'r-x' },
+      { action: 'restart', id: 'r-x' },
+      { action: 'log', id: 'r-x' },
+      { action: 'run.clear', id: 'r-x', query: 'confirm=true' },
+      { action: 'run.abandon', id: 'r-x', query: 'confirm=true' },
+    ]) {
+      const denied = await tool.execute(invocation, {})
+      assert.deepEqual(
+        [denied.ok, denied.code, denied.reason],
+        [false, 'workspace/unavailable', 'no-workspace'],
+        JSON.stringify(invocation),
+      )
+    }
+    const ownList = await tool.execute({ action: 'list' }, { agent: { session: { header: { id: 's-1' } } } })
+    assert.equal(ownList.ok, true)
+    assert.deepEqual(ownList.runs, [])
+    // query 是 URL 参数格式的可变参数：空查询照常扫描，未知旧字段在业务层之前拒绝。
+    const withQuery = await tool.execute({ action: 'scan', query: '' }, { agent: { session: { header: { id: 's-1' } } } })
+    assert.equal(withQuery.ok, true, JSON.stringify(withQuery))
+    assert.equal(withQuery.part, 'summary')
+    const badParams = await tool.execute({ action: 'scan', params: 'id=r1' }, {})
+    assert.deepEqual([badParams.ok, badParams.code, badParams.parameter], [false, 'internal', 'params'])
+  })
+})
+
+test('宿主工具只能访问执行会话当前工作区，不能读取或操作其他工作区的内容', async () => {
+  await withHarness(async ({ host, workspace }) => {
+    const runTool = host.services.get('runner_run')
+    const configTool = host.services.get('runner_config')
+    const execOf = id => ({ agent: { session: { header: { id } } } })
+    const otherWorkspace = join(dirname(workspace), 'ws-2')
+    await mkdir(join(otherWorkspace, '.vscode'), { recursive: true })
+    host.workspaces.push({ workspaceId: 'ws-2', path: otherWorkspace, sessionIds: ['s-2'] })
+
+    const saved = await configTool.execute({
+      action: 'config.save',
+      data: {
+        configId: 'ws2-service',
+        label: 'ws2-service',
+        command: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 1000)'],
+      },
+    }, execOf('s-2'))
+    assert.equal(saved.ok, true, JSON.stringify(saved))
+    const started = await runTool.execute({ action: 'start', id: 'ws2-service' }, execOf('s-2'))
+    assert.equal(started.ok, true, JSON.stringify(started))
+    const { runId } = started
+
+    const listA = await runTool.execute({ action: 'list' }, execOf('s-1'))
+    assert.equal(listA.ok, true, JSON.stringify(listA))
+    assert.equal(listA.runs.some(run => run.runId === runId), false, '另一个工作区的 list 不得出现本区运行')
+    assert.equal(listA.runs.every(run => run.workspace === workspace), true)
+    const listB = await runTool.execute({ action: 'list' }, execOf('s-2'))
+    assert.equal(listB.ok, true)
+    assert.equal(listB.runs.some(run => run.runId === runId), true)
+
+    const crossCalls = [
+      { action: 'log', id: runId },
+      { action: 'stop', id: runId },
+      { action: 'restart', id: runId },
+      { action: 'run.clear', id: runId, query: 'confirm=true' },
+      { action: 'run.abandon', id: runId, query: 'confirm=true' },
+    ]
+    for (const invocation of crossCalls) {
+      const denied = await runTool.execute(invocation, execOf('s-1'))
+      assert.deepEqual(
+        [denied.ok, denied.code, denied.reason],
+        [false, 'workspace/unavailable', 'workspace-mismatch'],
+        JSON.stringify(invocation),
+      )
+    }
+    const stillThere = await runTool.execute({ action: 'list' }, execOf('s-2'))
+    assert.equal(stillThere.runs.some(run => run.runId === runId), true, '被拒绝的跨区操作不得改变对方记录')
+    const stopped = await runTool.execute({ action: 'stop', id: runId }, execOf('s-2'))
+    assert.equal(stopped.ok, true, JSON.stringify(stopped))
+  })
+})
+
+test('只读工具: list/scan 按 query 白名单筛选与分段分页，默认不返回全量', async () => {
+  await withHarness(async ({ host, workspace }) => {
+    const runTool = host.services.get('runner_run')
+    const configTool = host.services.get('runner_config')
+    const exec = { agent: { session: { header: { id: 's-1' } } } }
+    const saveGo = await configTool.execute({
+      action: 'config.save',
+      data: {
+        configId: 'go-svc',
+        label: 'go-svc',
+        sdkProfileId: 'go',
+        sdkValues: { output: process.execPath, programArgs: ['-e', 'setInterval(() => {}, 1000)'] },
+      },
+    }, exec)
+    assert.equal(saveGo.ok, true, JSON.stringify(saveGo))
+    const saveNode = await configTool.execute({
+      action: 'config.save',
+      data: {
+        configId: 'node-svc',
+        label: 'node-svc',
+        command: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 1000)'],
+      },
+    }, exec)
+    assert.equal(saveNode.ok, true, JSON.stringify(saveNode))
+
+    const started = []
+    try {
+      for (const configId of ['go-svc', 'node-svc']) {
+        const result = await runTool.execute({ action: 'start', id: configId }, exec)
+        assert.equal(result.ok, true, JSON.stringify(result))
+        started.push(result.runId)
+      }
+
+      const all = await runTool.execute({ action: 'list' }, exec)
+      assert.equal(all.ok, true, JSON.stringify(all))
+      assert.equal(all.total, 2)
+      assert.equal(all.limit, 20)
+      assert.equal(all.offset, 0)
+      assert.equal(all.truncated, false)
+      assert.equal(all.nextOffset, null)
+      assert.deepEqual(new Set(all.runs.map((run) => run.configId)), new Set(['go-svc', 'node-svc']))
+
+      const goOnly = await runTool.execute({ action: 'list', query: 'lang=go' }, exec)
+      assert.equal(goOnly.ok, true, JSON.stringify(goOnly))
+      assert.equal(goOnly.total, 1)
+      assert.equal(goOnly.runs[0].configId, 'go-svc')
+
+      const page = await runTool.execute({ action: 'list', query: 'limit=1' }, exec)
+      assert.equal(page.runs.length, 1)
+      assert.equal(page.total, 2)
+      assert.equal(page.truncated, true)
+      assert.equal(page.nextOffset, 1)
+      const secondPage = await runTool.execute({ action: 'list', query: 'limit=1&offset=1' }, exec)
+      assert.equal(secondPage.runs.length, 1)
+      assert.notEqual(secondPage.runs[0].runId, page.runs[0].runId)
+      assert.equal(secondPage.nextOffset, null)
+
+      const nodeRecord = all.runs.find((run) => run.configId === 'node-svc')
+      const filtered = await runTool.execute({ action: 'list', query: `configId=node-svc&state=${nodeRecord.state}` }, exec)
+      assert.equal(filtered.ok, true, JSON.stringify(filtered))
+      assert.equal(filtered.total, 1)
+      assert.ok(filtered.runs.every((run) => run.configId === 'node-svc' && run.state === nodeRecord.state))
+
+      const summary = await runTool.execute({ action: 'scan' }, exec)
+      assert.equal(summary.ok, true, JSON.stringify(summary))
+      assert.equal(summary.part, 'summary')
+      assert.equal(summary.counts.configs, 2)
+      assert.equal(summary.counts.runs, 2)
+      assert.equal(typeof summary.counts.unownedTasks, 'number')
+      assert.equal(Object.hasOwn(summary, 'configs'), false, 'summary 不得带全量配置数组')
+
+      const configs = await runTool.execute({ action: 'scan', query: 'part=configs&lang=go&limit=1' }, exec)
+      assert.equal(configs.ok, true, JSON.stringify(configs))
+      assert.equal(configs.part, 'configs')
+      assert.equal(configs.total, 1)
+      assert.equal(configs.items.length, 1)
+      assert.equal(configs.items[0].configId, 'go-svc')
+      assert.equal(configs.items[0].lang, 'go')
+      assert.equal(configs.truncated, false)
+
+      const unowned = await runTool.execute({ action: 'scan', query: 'part=unowned&limit=1' }, exec)
+      assert.equal(unowned.ok, true, JSON.stringify(unowned))
+      assert.equal(unowned.total, summary.counts.unownedTasks)
+      assert.equal(unowned.items.length, Math.min(1, unowned.total))
+      assert.equal(unowned.truncated, unowned.total > 1)
+
+      await writeFile(join(workspace, 'package.json'), JSON.stringify({ name: 'demo', scripts: { dev: 'node server.js' } }))
+      const suggestions = await runTool.execute({ action: 'scan', query: 'part=suggestions&lang=node&limit=1' }, exec)
+      assert.equal(suggestions.ok, true, JSON.stringify(suggestions))
+      assert.equal(suggestions.part, 'suggestions')
+      assert.ok(suggestions.total >= 1)
+      assert.equal(suggestions.items.length, 1)
+      assert.equal(suggestions.items[0].kind, 'node')
+      assert.equal(typeof suggestions.scanTruncated, 'boolean')
+    } finally {
+      for (const runId of started) await runTool.execute({ action: 'stop', id: runId }, exec)
+    }
+  })
+})
+
+test('只读服务: sdks 与 environments 支持筛选、概览和分段分页', async () => {
+  await withService(async ({ service }) => {
+    const binDir = dirname(process.execPath)
+    for (const type of ['node', 'python', 'go']) {
+      const saved = await service.runAction(
+        'sdk.save',
+        { sdk: { sdkId: `sdk-${type}`, type, name: `本机 ${type}`, binDir, isDefault: true } },
+        {},
+      )
+      assert.equal(saved.ok, true, JSON.stringify(saved))
+    }
+    const page = await service.runAction('sdks', { limit: 1, offset: 0 }, {})
+    assert.equal(page.ok, true, JSON.stringify(page))
+    assert.equal(page.items.length, 1)
+    assert.equal(page.total, 3)
+    assert.equal(page.truncated, true)
+    assert.equal(page.nextOffset, 1)
+    const next = await service.runAction('sdks', { limit: 1, offset: 1 }, {})
+    assert.equal(next.items.length, 1)
+    assert.equal(next.nextOffset, 2)
+    const last = await service.runAction('sdks', { limit: 1, offset: 2 }, {})
+    assert.equal(last.truncated, false)
+    assert.equal(last.nextOffset, null)
+    const available = await service.runAction('sdks', { type: 'node', available: true, limit: 20, offset: 0 }, {})
+    assert.equal(available.total, 1)
+    assert.equal(available.items[0].id, 'sdk-node')
+    assert.equal(available.items[0].available, true)
+    const source = await service.runAction('sdks', { source: 'builtin', limit: 20, offset: 0 }, {})
+    assert.equal(source.total, 0)
+
+    const summary = await service.runAction('environments', { section: 'summary' }, {})
+    assert.equal(summary.ok, true, JSON.stringify(summary))
+    assert.equal(summary.section, 'summary')
+    assert.equal(typeof summary.summary.wsl.available, 'boolean')
+    assert.equal(typeof summary.summary.docker.available, 'boolean')
+    assert.equal(summary.summary.remote.configured, 0)
+    assert.equal(Object.hasOwn(summary, 'remote'), false, '概览不得携带 remote 全量列表')
+
+    const wsl = await service.runAction('environments', { section: 'wsl' }, {})
+    assert.equal(wsl.ok, true)
+    assert.equal(wsl.section, 'wsl')
+    assert.equal(typeof wsl.wsl, 'object')
+    assert.equal(Object.hasOwn(wsl, 'docker'), false, '分段只返回请求的那一段')
+
+    const remote = await service.runAction('environments', { section: 'remote', limit: 5, offset: 0 }, {})
+    assert.equal(remote.ok, true, JSON.stringify(remote))
+    assert.equal(remote.section, 'remote')
+    assert.equal(remote.total, 0)
+    assert.equal(remote.limit, 5)
+    assert.equal(remote.offset, 0)
+    assert.equal(remote.truncated, false)
+    assert.deepEqual(remote.items, [])
   })
 })
 

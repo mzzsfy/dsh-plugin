@@ -8,7 +8,7 @@
 - **设置页**:宿主设置里的独立分区,管理执行目标、SDK、SSH 连接与日志内存上限。
 - **配置就是 VS Code 任务**:每条配置在 `<工作区>/.vscode/tasks.json` 里有一段任务块,用户在 VS Code 里也能看到、能跑。
 - **原始日志落盘**:每个配置一个日志文件,写入位置之后的字节才读,不经过二次格式化。
-- **两个 Agent 工具**:`run_dashboard`(运行程序)与 `run_dashboard_config`(配置),均为 action 模式,可变参数用 `params`(URL 参数格式)、配置内容用 `data`,详见各自的 `action=help`。
+- **两个 Agent 工具**:`runner_run`(运行程序)与 `runner_config`(配置),均为 action 模式,顶层只保留 `action`、`id`、`query`(配置工具另有 `data`),且只能操作执行会话当前工作区,详见各自的 `action=help`。
 
 在面板中选择一行查看日志；行内按状态显示「运行」或「重启」，另有「停止」。在「运行配置」中编辑、复制或删除配置。停止保留日志，清理运行记录不会删除配置。
 
@@ -120,59 +120,71 @@
 
 ## Agent 工具
 
-宿主只注入两个 action 模式工具,均默认折叠,需要时调各自的 `action=help` 拿动作表;动作定义与
-参数限制以 `src/lib/toolface.mjs` 的 `ACTIONS`/`SPEC` 为源码索引,工具层负责把 `params`/`data` 归一成业务参数。
+宿主只注入两个 action 模式工具,均默认折叠。动作定义与原有业务校验以 `src/lib/toolface.mjs` 的
+`ACTIONS`/`SPEC` 为源码索引,工具层只负责通用槽位归一:主目标映射到旧动作的目标 id,
+`query` 按动作白名单转成动作参数或只读筛选参数,`data` 只承载写负载。
 
 | 工具名 | 职责 | 顶层参数 |
 |---|---|---|
-| `run_dashboard` | 运行程序:启停、重启、日志、运行记录、SDK 与环境 | `action` `configId` `runId` `params` |
-| `run_dashboard_config` | 配置:读取、保存、删除、复制配置，查看 SDK 与环境 | `action` `configId` `data` `params` |
+| `runner_run` | 运行程序:启停、重启、日志、运行记录、扫描分段、SDK 与环境 | `action` `id` `query` |
+| `runner_config` | 配置:扫描分段、查看 SDK 与环境、保存/删除/复制配置 | `action` `id` `query` `data` |
 
-- 两个工具都只有 `action` 必填,顶层参数不超过 7 个.
-- `params` 是每个工具唯一的 URL 参数格式可变参数(用 `URLSearchParams` 解析):`key=value&key2=value2`,
-  键和值按 URL 编码;它不是 URL 目标地址,也不改变工作区.
-  未知字段、重复字段、不完整百分号编码、类型/下限不合法的值按对应动作域报错且不调用业务层.
-- `configId`/`runId` 是显式 `string` 顶层字段,也可写进 `params` 的同名字段,顶层与 `params` 只能选一处;
-  其余可变字段必须放在 `params` 里.
-- 配置工具的 `data` 是 `object`,只在 `config.save` 时承载配置内容对象(必填);其他动作不接受 `data`,
-  配置内容也不写进 `params`.
+- 两个工具都只有 `action` 必填,顶层参数不超过 7 个;两个工具字段不要求对齐.
+- `id` 是主目标 id(非空字符串):`start` 填配置 id,`stop`/`restart`/`log`/`run.clear`/`run.abandon`
+  填运行记录 id,`config.delete`/`config.duplicate` 填配置 id;其他动作不接受 `id`.
+- `query` 是 URL 查询串(`URLSearchParams` 解析,`key=value&key2=value2`),只允许动作白名单字段:
+  未知字段、重复字段、格式错误与类型/取值错误都会在业务层之前拒绝.
+- 配置工具的 `data` 是 `object`,只允许 `config.save`(配置内容对象,必填)与
+  `config.duplicate`(可选 `{ "label": "新名字" }`);其他动作不接受 `data`.
+- 不再接受 `params`、`configId`、`runId`、`force`、`confirm`、`expectedRevision`、`label`、
+  `target`、`options`、`configuration`、`url` 等旧顶层字段.
+- **help 携带动作**:`{ "action": "help" }` 默认等价于 `target=all`,返回本工具全部动作的完整说明;
+  `{ "action": "help", "query": "target=start" }` 只返回单个动作.每条说明包含 `action`、描述、
+  字段、query 白名单、示例与错误.
+- **工作区隔离**:工具只能操作执行会话当前工作区,不接受显式 `workspace` 或 URL 目标地址参数.
+  `list` 只返回当前工作区的记录,且只探测该工作区的未确认记录;`stop`、`restart`、`log`、`run.clear`、
+  `run.abandon` 遇到属于其他工作区的 `runId` 时返回 `workspace/unavailable` + `workspace-mismatch` 且不改变记录.
+  无工作区时 `list`、`scan`、`start`、`stop`、`restart`、`log`、`run.clear`、`run.abandon` 与配置动作都返回
+  `workspace/unavailable`;`help`、`sdks`、`environments` 不依赖工作区.
 - 常用调用示例:
-  - `{ "action": "start", "configId": "svc" }` 或 `{ "action": "start", "params": "configId=svc" }`
-  - `{ "action": "stop", "runId": "<runId>", "params": "force=true" }`
-  - `{ "action": "log", "runId": "<runId>", "params": "afterByte=0&limitLines=200&runSeq=2" }`
-  - `{ "action": "run.clear", "runId": "<runId>", "params": "confirm=true" }`
-  - `{ "action": "config.save", "data": { "label": "svc" }, "params": "expectedRevision=3" }`
-  - `{ "action": "config.duplicate", "configId": "c1", "params": "label=copy&expectedRevision=4" }`
+  - `{ "action": "start", "id": "svc" }`
+  - `{ "action": "stop", "id": "<runId>", "query": "force=true" }`
+  - `{ "action": "log", "id": "<runId>", "query": "afterByte=0&limitLines=200&runSeq=2" }`
+  - `{ "action": "run.clear", "id": "<runId>", "query": "confirm=true" }`
+  - `{ "action": "list", "query": "state=running&lang=go&limit=20" }`
+  - `{ "action": "scan", "query": "part=configs&lang=go&limit=20" }`
+  - `{ "action": "config.save", "data": { "label": "svc" }, "query": "expectedRevision=3" }`
+  - `{ "action": "config.duplicate", "id": "c1", "data": { "label": "copy" }, "query": "expectedRevision=4" }`
 
-`run_dashboard` 常用动作:
-
-| 动作 | 参数 |
-|---|---|
-| `help` | 无 |
-| `list` | 无。返回全部工作区的运行记录摘要，并探测未确认的记录。探测预算为 5 秒，轮询间隔建议至少 10 秒。 |
-| `start` | `configId`(顶层或 `params`) |
-| `stop` | `runId`(顶层或 `params`),可选 `params` 的 `force=true/false` |
-| `restart` | `runId`(顶层或 `params`) |
-| `log` | `runId`(顶层或 `params`),可选 `params` 的 `afterByte` `beforeLine` `limitLines` `runSeq`(整数) |
-| `scan` | 无(目标工作区配置与运行状态) |
-| `sdks` | 无 |
-| `environments` | 无 |
-| `run.clear` | `runId`(顶层或 `params`),`params` 的 `confirm=true` |
-| `run.abandon` | `runId`(顶层或 `params`),`params` 的 `confirm=true` |
-
-`run_dashboard_config` 动作:
+`runner_run` 动作:
 
 | 动作 | 参数 |
 |---|---|
-| `help` | 无 |
-| `scan` | 无(目标工作区配置与运行状态) |
-| `sdks` | 无(只读查看 SDK 条目) |
-| `environments` | 无(只读查看 wsl、docker、remote 探测结果) |
-| `config.save` | `data`(配置内容对象),可选 `params` 的 `expectedRevision`(非负整数) |
-| `config.delete` | `configId`(顶层或 `params`),可选 `params` 的 `expectedRevision` |
-| `config.duplicate` | `configId`(顶层或 `params`),可选 `params` 的 `label` 与 `expectedRevision` |
+| `help` | `query.target` 可选:动作名或 `all`;省略等价于 `all` |
+| `list` | `query`:可选 `state`、`configId`、`lang`、`limit`(1..100,默认 20)、`offset`(默认 0). `lang` 按配置 `sdkProfileId` 匹配. 返回 `runs,total,offset,limit,truncated,nextOffset`;探测预算为 5 秒,轮询间隔建议至少 10 秒. |
+| `start` | `id`=配置 id |
+| `stop` | `id`=运行记录 id;`query.force` 可选 `true/false` |
+| `restart` | `id`=运行记录 id |
+| `log` | `id`=运行记录 id;`query` 可选 `afterByte` `beforeLine` `limitLines` `runSeq`(整数) |
+| `scan` | `query.part` 可选 `summary`(默认)、`configs`、`groups`、`unowned`、`suggestions`. `configs` 支持 `group`、`lang`、`limit`、`offset`;`suggestions` 支持 `lang`、`limit`、`offset`;`groups`/`unowned` 支持 `limit`、`offset`. 默认只给 summary 计数,不返回全量. `suggestions` 使用项目扫描,`lang` 按建议 `kind` 匹配. |
+| `sdks` | `query`:可选 `type`、`source`、`available`(true/false)、`limit`(默认 20)、`offset`;返回分页字段. |
+| `environments` | `query.section` 默认 `summary`;可选 `wsl`/`docker`/`remote`;只有 `remote` 接受 `limit`/`offset`(默认 20). 概览不探测远端,不返回全量列表. |
+| `run.clear` | `id`=运行记录 id;`query.confirm=true` 才执行 |
+| `run.abandon` | `id`=运行记录 id;`query.confirm=true` 才执行 |
 
-工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数.
+`runner_config` 动作:
+
+| 动作 | 参数 |
+|---|---|
+| `help` | `query.target` 可选:动作名或 `all`;省略等价于 `all` |
+| `scan` | 与 `runner_run.scan` 相同的分段、筛选与分页约定 |
+| `sdks` | 与 `runner_run.sdks` 相同的筛选与分页约定 |
+| `environments` | 与 `runner_run.environments` 相同的 section/分页约定 |
+| `config.save` | `data`=配置内容对象(必填),`query.expectedRevision` 可选(非负整数) |
+| `config.delete` | `id`=配置 id,`query.expectedRevision` 可选 |
+| `config.duplicate` | `id`=配置 id,`data` 可选且只允许 `{ "label": "..." }`,`query.expectedRevision` 可选 |
+
+工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数;工具的所有工作区内容访问都限制在当前工作区内.
 被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件。
 `log` 不接受 `pattern` 参数:按内容搜索走面板的搜索条与深度搜索,不是 Agent 动作。
 

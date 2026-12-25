@@ -189,6 +189,97 @@ export function logPathIn(dataDir, workspace, configId, { container = false, hos
   return join(root, workspaceIdOf(workspace), `${configId}.log`)
 }
 
+const AGENT_PAGE_DEFAULT = 20
+const AGENT_PAGE_MAX = 100
+const AGENT_READ_ARG_KEYS = Object.freeze(['state', 'configId', 'lang', 'type', 'source', 'available', 'part', 'group', 'section', 'limit', 'offset'])
+
+// Agent 只读动作的统一分页投影：输出页、总数、实际分页参数与下一页游标。
+function agentPage(items, limit, offset) {
+  const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, AGENT_PAGE_MAX) : AGENT_PAGE_DEFAULT
+  const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0
+  const page = items.slice(safeOffset, safeOffset + safeLimit)
+  const nextOffset = safeOffset + page.length < items.length ? safeOffset + page.length : null
+  return {
+    items: page,
+    total: items.length,
+    offset: safeOffset,
+    limit: safeLimit,
+    truncated: nextOffset !== null,
+    nextOffset,
+  }
+}
+
+function hasAgentReadArg(args) {
+  return args !== null && typeof args === 'object' && AGENT_READ_ARG_KEYS.some((key) => Object.hasOwn(args, key))
+}
+
+function languageOfConfig(config) {
+  return typeof config?.sdkProfileId === 'string' && config.sdkProfileId.trim() !== ''
+    ? config.sdkProfileId.trim().toLowerCase()
+    : null
+}
+
+function scanPartResultOf({ full, snapshot, args }) {
+  if (args.part === 'summary') {
+    return okResult({
+      part: 'summary',
+      corrupted: full.corrupted,
+      reason: full.reason,
+      corruptedReasons: full.corruptedReasons,
+      revision: full.revision,
+      legacy: full.legacy,
+      counts: {
+        configs: full.configs.length,
+        groups: full.groups.length,
+        unownedTasks: full.unownedTasks.length,
+        runs: full.runs.length,
+      },
+      ...(full.legacyPath !== undefined ? { legacyPath: full.legacyPath } : {}),
+      ...(full.settingsCorrupted === true ? { settingsCorrupted: true } : {}),
+    })
+  }
+  const corruptedPartInfo = full.corrupted
+    ? { corrupted: true, reason: full.reason, corruptedReasons: full.corruptedReasons }
+    : { corrupted: false }
+  if (args.part === 'configs') {
+    const legacyRows = new Map(full.configs.map((row) => [row.configId, row]))
+    const rows = snapshot.ok === false
+      ? []
+      : (snapshot.configs ?? []).map((config) => {
+          const base = legacyRows.get(config.configId) ?? {}
+          return {
+            configId: config.configId,
+            label: config.label ?? null,
+            group: config.group ?? null,
+            lang: languageOfConfig(config),
+            command: config.command ?? null,
+            args: Array.isArray(config.args) ? [...config.args] : [],
+            targetId: base.targetId ?? null,
+            hidden: base.hidden === true,
+            runnable: base.runnable === true,
+            reason: base.reason ?? null,
+            ...(base.runId !== undefined ? { runId: base.runId, state: base.state } : {}),
+          }
+        })
+    const filtered = rows.filter((row) => {
+      if (typeof args.group === 'string' && row.group !== args.group) return false
+      if (typeof args.lang === 'string' && row.lang !== args.lang) return false
+      return true
+    })
+    const page = agentPage(filtered, args.limit, args.offset)
+    return okResult({ part: 'configs', items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset, ...corruptedPartInfo })
+  }
+  if (args.part === 'groups') {
+    const page = agentPage(full.groups, args.limit, args.offset)
+    return okResult({ part: 'groups', items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset, ...corruptedPartInfo })
+  }
+  if (args.part === 'unowned') {
+    const page = agentPage(full.unownedTasks, args.limit, args.offset)
+    return okResult({ part: 'unowned', items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset, ...corruptedPartInfo })
+  }
+  return errorResult(ERR.RUN_INVALID, { parameter: 'part', reason: 'unsupported-part' })
+}
+
 /**
  * 服务依赖注入:
  *   dataDir          运行记录与日志的根目录
@@ -2246,18 +2337,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
     // Agent `list` 每项恰好十八个字段 + 派生 logPath(r24 L760);只落盘、只在面板详情区展示的
     // 字段(SUMMARY_OMIT_FIELDS)不进 Agent 面的摘要
-    listEntries() {
-      return store.summaries().map((summary) => {
-        const out = { ...summary }
-        for (const field of LIST_OMIT_FIELDS) delete out[field]
-        return out
-      })
+    listEntries(workspace = null) {
+      return store.summaries()
+        .filter((summary) => workspace === null || summary.workspace === workspace)
+        .map((summary) => {
+          const out = { ...summary }
+          for (const field of LIST_OMIT_FIELDS) delete out[field]
+          return out
+        })
     },
 
-    // list:先探一批未确认记录(全部工作区),再返回探测后的摘要
-    async listReport() {
-      await probeRecords(store.unconfirmed())
-      return this.listEntries()
+    // list:先探一批未确认记录,再返回探测后的摘要;workspace 为空时是全局列表,给出时只处理该工作区
+    async listReport(workspace = null) {
+      const pending = workspace === null ? store.unconfirmed() : store.unconfirmed().filter((record) => record.workspace === workspace)
+      await probeRecords(pending)
+      return this.listEntries(workspace)
     },
 
     list() {
@@ -2922,6 +3016,18 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         const workspace = context?.workspace
         return workspace === undefined || workspace === null || workspace === '' ? null : workspace
       }
+      // Agent 注入工具只允许操作执行会话当前工作区;其他调用方(HTTP/旧工具测试)不传这个标记,保持原行为
+      const workspaceScoped = context?.workspaceScoped === true
+      const scopedRunIdError = (runId) => {
+        if (!workspaceScoped) return null
+        const workspace = workspaceOf()
+        if (workspace === null) return workspaceError()
+        const record = store.byRunId(runId)
+        if (record !== null && record.workspace !== workspace) {
+          return errorResult(ERR.WORKSPACE_UNAVAILABLE, { reason: 'workspace-mismatch' })
+        }
+        return null
+      }
       switch (action) {
         case 'help':
           return okResult(helpPayload())
@@ -2930,12 +3036,57 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           // (需求 r24 L82:恢复可读之后的第一次调用做校正,返回形状不告诉调用方有没有校正)
           await this.recoverIfReadable()
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
-          return okResult({ runs: await this.listReport() })
+          const workspace = workspaceOf()
+          if (workspaceScoped && workspace === null) return workspaceError()
+          const listed = await this.listReport(workspaceScoped ? workspace : null)
+          if (!hasAgentReadArg(args)) return okResult({ runs: listed })
+          let runs = listed
+          if (typeof args.state === 'string') runs = runs.filter((record) => record.state === args.state)
+          if (typeof args.configId === 'string') runs = runs.filter((record) => record.configId === args.configId)
+          if (typeof args.lang === 'string') {
+            if (workspace === null) return workspaceError()
+            const loaded = await loadWorkspace(workspace)
+            if (loaded.ok === false) {
+              return errorResult(loaded.code ?? ERR.WORKSPACE_UNAVAILABLE, {
+                ...(loaded.reason !== undefined && loaded.reason !== null ? { reason: loaded.reason } : {}),
+                ...(loaded.corrupted === true ? { corrupted: true } : {}),
+              })
+            }
+            const matching = new Set((loaded.configs ?? []).filter((config) => languageOfConfig(config) === args.lang).map((config) => config.configId))
+            runs = runs.filter((record) => matching.has(record.configId))
+          }
+          const page = agentPage(runs, args.limit, args.offset)
+          return okResult({ runs: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset })
         }
         case 'scan': {
           const workspace = workspaceOf()
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           if (workspace === null) return workspaceError()
+          if (args.part === 'suggestions') {
+            const scanned = await editor.scanProjects({ workspace, options: {} })
+            if (scanned.ok === false) {
+              return errorResult(scanned.code ?? ERR.INTERNAL, {
+                ...(scanned.reason !== undefined && scanned.reason !== null ? { reason: scanned.reason } : {}),
+              })
+            }
+            const suggestions = Array.isArray(scanned.suggestions) ? scanned.suggestions : []
+            const filtered = typeof args.lang === 'string'
+              ? suggestions.filter((suggestion) => typeof suggestion?.kind === 'string' && suggestion.kind.toLowerCase() === args.lang)
+              : suggestions
+            const page = agentPage(filtered, args.limit, args.offset)
+            return okResult({
+              part: 'suggestions',
+              items: page.items,
+              total: page.total,
+              offset: page.offset,
+              limit: page.limit,
+              truncated: page.truncated,
+              nextOffset: page.nextOffset,
+              scanTruncated: scanned.truncated === true,
+              diagnostics: scanned.diagnostics ?? null,
+              limits: scanned.limits ?? null,
+            })
+          }
           // Agent 面的读取不进锁:由宿主注入的 scanWorkspace 做「两组读取 + 双指纹」(
           // 第 8 节 L698),一次拿齐配置、分组、未归属任务、迁移状态与损坏原因。
           // 装配方没接这个来源时,退回锁内读取,形状与 Agent 面一致
@@ -2959,7 +3110,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const hasMigrationReason =
             corruptedReasons.includes('migration-failed') || corruptedReasons.includes('migration-collision')
           if (snapshot.ok === false) {
-            return okResult({
+            const full = {
               corrupted: true,
               reason: corruptedReasons[0] ?? snapshot.reason ?? null,
               corruptedReasons,
@@ -2974,11 +3125,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
               ...(hasMigrationReason ? { legacyPath: legacyPathOf(workspace) } : {}),
               // 设置损坏与文件级损坏可以同时成立:它是附加信息,不替换 reason
               ...(snapshot.settingsCorrupted === true ? { settingsCorrupted: true } : {}),
-            })
+            }
+            return args.part === undefined
+              ? okResult(full)
+              : scanPartResultOf({ full, snapshot, args })
           }
           // 未归属任务:任务文件里认领不到的一律算(含用户任务),按任务计数不去重、保持书写顺序
           const unowned = snapshot.unownedTasks ?? []
-          return okResult({
+          const full = {
             corrupted: false,
             reason: null,
             corruptedReasons: [],
@@ -3007,7 +3161,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             }),
             runs,
             ...(snapshot.settingsCorrupted === true ? { settingsCorrupted: true } : {}),
-          })
+          }
+          return args.part === undefined
+            ? okResult(full)
+            : scanPartResultOf({ full, snapshot, args })
         }
         case 'start': {
           const workspace = workspaceOf()
@@ -3031,6 +3188,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         case 'stop': {
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+          const scopedError = scopedRunIdError(args.runId)
+          if (scopedError !== null) return scopedError
           const result = await this.stop({ runId: args.runId, force: args.force === true })
           if (result.ok === false) return errorResult(result.code)
           const record = store.byRunId(args.runId)
@@ -3064,6 +3223,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           })
         }
         case 'log': {
+          if (workspaceScoped) {
+            if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+            const scopedError = scopedRunIdError(args.runId)
+            if (scopedError !== null) return scopedError
+          }
           return this.readLog({
             runId: args.runId,
             afterByte: args.afterByte,
@@ -3074,6 +3238,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         case 'run.clear': {
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+          const scopedError = scopedRunIdError(args.runId)
+          if (scopedError !== null) return scopedError
           if (args.confirm !== true) {
             return errorResult(ERR.RUN_CLEAR_REJECTED, { reason: 'confirm-required' })
           }
@@ -3085,6 +3251,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         case 'run.abandon': {
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+          const scopedError = scopedRunIdError(args.runId)
+          if (scopedError !== null) return scopedError
           if (args.confirm !== true) {
             return errorResult(ERR.RUN_ABANDON_REJECTED, { reason: 'confirm-required' })
           }
@@ -3195,16 +3363,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         case 'sdks': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          return okResult({ items: sdkItemsOf(loaded.settings) })
+          const allItems = sdkItemsOf(loaded.settings)
+          if (!hasAgentReadArg(args)) return okResult({ items: allItems })
+          let items = allItems
+          if (typeof args.type === 'string') items = items.filter((item) => item.type === args.type)
+          if (typeof args.source === 'string') items = items.filter((item) => item.source === args.source)
+          if (typeof args.available === 'boolean') items = items.filter((item) => item.available === args.available)
+          const page = agentPage(items, args.limit, args.offset)
+          return okResult({ items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset })
         }
         case 'environments': {
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
 
-          const local = localEnvironments({ run })
-
           const remoteTargets = args.localOnly ? [] : environmentTargetsOf(loaded.settings).filter(item => ['docker-remote', 'ssh'].includes(item.type))
-          const remote = await Promise.all(
+          const probeRemote = async () => Promise.all(
             remoteTargets.map(async (target) => {
               const bound = resolveConfigTarget(loaded.settings, target)
               const probe = bound.ok ? await probeDockerServer(bound.target.server ?? target, settingsStore.passwordOf, { direct: target.type === 'ssh' }) : { ok: false }
@@ -3214,8 +3387,34 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
               return { targetId: target.targetId, targetLabel: target.name, available: probe.ok, reason }
             }),
           )
+          if (args.section === undefined) {
+            const local = await localEnvironments({ run })
+            const remote = await probeRemote()
+            return okResult({ ...local, remote })
+          }
 
-          return okResult({ ...await local, remote })
+          const section = args.section
+          if (section === 'summary') {
+            const local = await localEnvironments({ run })
+            return okResult({
+              section: 'summary',
+              summary: {
+                wsl: { available: local.wsl?.available === true, distroCount: Array.isArray(local.wsl?.distros) ? local.wsl.distros.length : 0 },
+                docker: { available: local.docker?.available === true },
+                remote: { configured: remoteTargets.length },
+              },
+            })
+          }
+          if (section === 'wsl' || section === 'docker') {
+            const local = await localEnvironments({ run })
+            return okResult({ section, [section]: local[section] })
+          }
+          if (section === 'remote') {
+            const remote = await probeRemote()
+            const page = agentPage(remote, args.limit, args.offset)
+            return okResult({ section: 'remote', items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset })
+          }
+          return errorResult(ERR.CONFIG_INVALID, { parameter: 'section', reason: 'unsupported-section' })
         }
         case 'target.list': {
           const loaded = await settingsStore.read()

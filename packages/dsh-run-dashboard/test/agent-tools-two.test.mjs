@@ -1,5 +1,5 @@
-// 注入式 AI 工具:严格两个工具(运行程序 / 配置);两者均用 action + URL 参数格式的
-// params 可变参数 + data 结构化载荷(配置工具),不再使用 url/目标地址语义。
+// 注入式 AI 工具:严格两个工具（runner_run / runner_config），顶层只保留通用槽位
+// action / id / query（配置工具另有 data），动作参数由 query 白名单或 data 负载承载。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -10,7 +10,7 @@ import {
   DATA_PARAM,
   MAX_PARAMS,
   MAX_TOOLS,
-  PARAMS_PARAM,
+  QUERY_PARAM,
   RUN_TOOL_ACTIONS,
   TOOL_NAME,
   TOOL_NAMES,
@@ -23,12 +23,15 @@ const noopCall = async () => ({ ok: true })
 const toolsOf = () => createActionTools({ call: noopCall })
 const flattenProps = (entries) => entries.flatMap(([name, prop]) => [name, ...flattenProps(Object.entries(prop.properties ?? {}))])
 
-test('工具注入:严格两个工具,分别以 action + params + data 组织,参数不超过 7 且无 url 目标参数', () => {
+test('工具注入:严格两个工具 runner_run / runner_config,顶层只保留通用槽位', () => {
   const tools = toolsOf()
   assert.equal(MAX_TOOLS, 2)
   assert.equal(MAX_PARAMS, 7)
   assert.equal(tools.length, MAX_TOOLS, '只能注入两个工具')
   assert.deepEqual(tools.map((tool) => tool.name), [...TOOL_NAMES])
+  assert.deepEqual(TOOL_NAMES, ['runner_run', 'runner_config'])
+  assert.equal(TOOL_NAME, 'runner_run')
+  assert.equal(CONFIG_TOOL_NAME, 'runner_config')
   assert.equal(tools[0].name, TOOL_NAME)
   assert.equal(tools[1].name, CONFIG_TOOL_NAME)
   for (const tool of tools) {
@@ -40,33 +43,24 @@ test('工具注入:严格两个工具,分别以 action + params + data 组织,�
     assert.deepEqual(tool.parameters.required, ['action'], `${tool.name} 只要求 action 必填`)
     assert.equal(properties.action.type, 'string')
     assert.equal(properties.action.enum.includes('help'), true)
-    assert.ok(names.includes('action'))
-    assert.ok(names.includes(PARAMS_PARAM), `${tool.name} 缺 URL 参数格式可变参数 params`)
-    assert.equal(properties[PARAMS_PARAM].type, 'string')
-    assert.match(properties[PARAMS_PARAM].description, /URL 参数格式|URLSearchParams/)
-    assert.match(properties[PARAMS_PARAM].description, /key=value/)
-    assert.equal('url' in properties, false, '不得再暴露 url 目标地址参数')
-    const urlLike = names.filter((name) => /url|查询串|参数格式/i.test(`${name} ${properties[name].description ?? ''}`))
-    assert.deepEqual(urlLike, [PARAMS_PARAM], `${tool.name} 只能有一个 URL 参数格式可变参数`)
-    const assertNoJson = (entries) => {
-      for (const [name, prop] of entries) {
-        assert.notEqual(prop.type, 'json', `${tool.name}.${name} 不得再用无约束的 json 类型`)
-        assertNoJson(Object.entries(prop.properties ?? {}))
-      }
+    assert.equal(properties.id.type, 'string')
+    assert.equal(properties[QUERY_PARAM].type, 'string')
+    assert.match(properties[QUERY_PARAM].description, /URLSearchParams/)
+    assert.match(properties[QUERY_PARAM].description, /key=value/)
+    for (const removed of ['params', 'configId', 'runId', 'force', 'confirm', 'expectedRevision', 'label', 'target', 'options', 'configuration', 'url']) {
+      assert.equal(removed in properties, false, `${tool.name} 不得暴露旧字段 ${removed}`)
     }
-    assertNoJson(Object.entries(properties))
+    for (const [name, prop] of Object.entries(properties)) {
+      assert.notEqual(prop.type, 'json', `${tool.name}.${name} 不得使用无约束 json 类型`)
+    }
   }
   const run = tools[0]
   const config = tools[1]
-  assert.ok(Object.keys(run.parameters.properties).includes('configId'))
-  assert.ok(Object.keys(run.parameters.properties).includes('runId'))
-  assert.equal(Object.keys(run.parameters.properties).includes(DATA_PARAM), false, '运行工具没有结构化 data 载荷')
-  assert.ok(Object.keys(config.parameters.properties).includes('configId'))
-  assert.ok(Object.keys(config.parameters.properties).includes(DATA_PARAM))
+  assert.deepEqual(Object.keys(run.parameters.properties), ['action', 'id', QUERY_PARAM])
+  assert.deepEqual(Object.keys(config.parameters.properties), ['action', 'id', QUERY_PARAM, DATA_PARAM])
   assert.equal(config.parameters.properties[DATA_PARAM].type, 'object')
   assert.equal(config.parameters.properties[DATA_PARAM].additionalProperties, true)
   assert.match(config.parameters.properties[DATA_PARAM].description, /config\.save|配置内容/)
-  assert.equal('configuration' in config.parameters.properties, false, '配置内容统一用 data 承载')
 
   assert.ok(RUN_TOOL_ACTIONS.includes('start'))
   assert.ok(RUN_TOOL_ACTIONS.includes('stop'))
@@ -81,196 +75,240 @@ test('工具注入:严格两个工具,分别以 action + params + data 组织,�
   assert.equal(CONFIG_TOOL_ACTIONS.some((action) => ['start', 'stop', 'restart', 'log', 'run.clear', 'run.abandon'].includes(action)), false, '配置工具不混入程序启停与运行记录动作')
   const covered = new Set([...run.parameters.properties.action.enum, ...config.parameters.properties.action.enum])
   for (const action of ACTIONS) assert.ok(covered.has(action), `旧动作 ${action} 不能省略`)
-  assert.match(run.description, /运行程序|运行/)
+  assert.match(run.description, /运行/)
   assert.match(config.description, /配置/)
 })
 
-test('params:URL 参数格式可变参数按 URLSearchParams 解析并做白名单、重复、编码与类型校验', async () => {
-  const calls = []
-  const make = () => createActionTools({
-    call: async (...args) => {
-      calls.push(args)
-      return { ok: true }
-    },
-  })
-  const [, config] = make()
-  const run = make()[0]
-  const exec = {}
-  const lastArgs = () => calls.at(-1)[1]
-
-  // 百分号编码与 + 解码;值中的 & / = 经编码后仍是单个值
-  await run.execute({ action: 'start', params: 'configId=svc%20a' }, exec)
-  assert.deepEqual(lastArgs(), { configId: 'svc a' })
-  await run.execute({ action: 'log', runId: 'r1', params: 'afterByte=0&limitLines=100&runSeq=2' }, exec)
-  assert.deepEqual(lastArgs(), { runId: 'r1', afterByte: 0, limitLines: 100, runSeq: 2 })
-  await run.execute({ action: 'start', params: '?configId=leading-question' }, exec)
-  assert.deepEqual(lastArgs(), { configId: 'leading-question' })
-  await run.execute({ action: 'stop', runId: 'r1', params: 'force=true' }, exec)
-  assert.deepEqual(lastArgs(), { runId: 'r1', force: true })
-  await run.execute({ action: 'run.clear', runId: 'r1', params: 'confirm=true' }, exec)
-  assert.deepEqual(lastArgs(), { runId: 'r1', confirm: true })
-
-  // 顶层与 params 的同名字段只能二选一
-  const duplicatedTop = await run.execute({ action: 'start', configId: 'top', params: 'configId=q' }, exec)
-  assert.deepEqual([duplicatedTop.ok, duplicatedTop.code, duplicatedTop.parameter], [false, 'internal', 'configId'])
-  const duplicatedQuery = await run.execute({ action: 'start', params: 'configId=a&configId=b' }, exec)
-  assert.deepEqual([duplicatedQuery.ok, duplicatedQuery.code, duplicatedQuery.parameter], [false, 'internal', 'configId'])
-  const unknown = await run.execute({ action: 'start', params: 'bogus=1' }, exec)
-  assert.deepEqual([unknown.ok, unknown.code, unknown.parameter], [false, 'internal', 'bogus'])
-  const malformed = await run.execute({ action: 'start', params: 'configId=%ZZ' }, exec)
-  assert.equal(malformed.ok, false)
-  assert.equal(malformed.parameter, PARAMS_PARAM)
-  const malformedConfig = await config.execute({ action: 'scan', params: 'x=%ZZ' }, exec)
-  assert.deepEqual([malformedConfig.ok, malformedConfig.code, malformedConfig.parameter], [false, 'config/invalid', PARAMS_PARAM])
-
-  // 类型错误交给原有 validateArgs 的域与顺序:缺必填先于可选类型错误
-  const intError = await run.execute({ action: 'log', runId: 'r1', params: 'limitLines=abc' }, exec)
-  assert.deepEqual([intError.ok, intError.code, intError.parameter], [false, 'log/invalid-argument', 'limitLines'])
-  const boolError = await run.execute({ action: 'stop', runId: 'r1', params: 'force=yes' }, exec)
-  assert.deepEqual([boolError.ok, boolError.code, boolError.parameter], [false, 'run/invalid', 'force'])
-  const missingFirst = await run.execute({ action: 'stop', params: 'force=yes' }, exec)
-  assert.deepEqual([missingFirst.ok, missingFirst.code, missingFirst.parameter], [false, 'run/invalid', 'runId'])
-
-  // 空 params 等价于不传;未知顶层参数仍按 internal 拒绝
-  const before = calls.length
-  await run.execute({ action: 'list', params: '' }, exec)
-  assert.equal(calls.length, before + 1)
-  assert.deepEqual(lastArgs(), {})
-  const unknownTop = await run.execute({ action: 'list', runId: 'r1' }, exec)
-  assert.deepEqual([unknownTop.ok, unknownTop.code, unknownTop.parameter], [false, 'internal', 'runId'])
-  const oldOptions = await run.execute({ action: 'stop', runId: 'r1', options: { force: true } }, exec)
-  assert.deepEqual([oldOptions.ok, oldOptions.code, oldOptions.parameter], [false, 'internal', 'options'])
-
-  // 配置工具:params 承载 expectedRevision/label/configId;配置对象走 data
-  await config.execute({ action: 'config.save', data: { label: 'svc' }, params: 'expectedRevision=3' }, exec)
-  assert.deepEqual(lastArgs(), { configuration: { label: 'svc' }, expectedRevision: 3 })
-  await config.execute({ action: 'config.delete', configId: 'c1', params: 'expectedRevision=4' }, exec)
-  assert.deepEqual(lastArgs(), { configId: 'c1', expectedRevision: 4 })
-  await config.execute({ action: 'config.duplicate', params: 'configId=c1&label=copy%20one' }, exec)
-  assert.deepEqual(lastArgs(), { configId: 'c1', label: 'copy one' })
-  const missingData = await config.execute({ action: 'config.save', params: 'expectedRevision=3' }, exec)
-  assert.deepEqual([missingData.ok, missingData.code, missingData.parameter], [false, 'config/invalid', 'data'])
-  const wrongDataAction = await config.execute({ action: 'config.delete', configId: 'c1', data: {} }, exec)
-  assert.deepEqual([wrongDataAction.ok, wrongDataAction.code, wrongDataAction.parameter], [false, 'internal', 'data'])
-  const badRevision = await config.execute({ action: 'config.save', data: {}, params: 'expectedRevision=abc' }, exec)
-  assert.deepEqual([badRevision.ok, badRevision.code, badRevision.parameter], [false, 'config/invalid', 'expectedRevision'])
-  assert.equal(calls.length, before + 4, '校验失败不能进入业务层')
-})
-
-test('运行程序工具:action 经 params 分发,options 旧入口移除,log 保持 Agent 投影', async () => {
+test('运行工具:query 按动作白名单解析，id 映射到目标，只读动作输出有界参数', async () => {
   const calls = []
   const run = createActionTools({
     call: async (...args) => {
       calls.push(args)
-      if (args[0] === 'log') {
-        return {
-          ok: true,
-          runId: 'r1',
-          runSeq: 2,
-          cleared: false,
-          totalLines: 2,
-          totalBytes: 20,
-          lines: [{ line: 1, text: 'alpha' }, { line: 2, text: 'beta' }],
-          firstLine: 1,
-          firstLineByte: 0,
-          nextByte: 10,
-          atEnd: true,
-        }
-      }
-      return { ok: true, action: args[0] }
+      return { ok: true }
     },
   })[0]
-  const exec = { signal: null }
+  const exec = {}
+  const lastArgs = () => calls.at(-1)[1]
 
-  await run.execute({ action: 'start', configId: 'c1' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['start', { configId: 'c1' }])
-  assert.equal(calls.at(-1).length, 3, '不再传目标地址对象')
-  assert.equal(calls.at(-1)[2], exec)
+  await run.execute({ action: 'start', id: 'my service' }, exec)
+  assert.deepEqual(lastArgs(), { configId: 'my service' })
+  await run.execute({ action: 'stop', id: 'r1', query: 'force=true' }, exec)
+  assert.deepEqual(lastArgs(), { runId: 'r1', force: true })
+  await run.execute({ action: 'restart', id: 'r1' }, exec)
+  assert.deepEqual(lastArgs(), { runId: 'r1' })
+  await run.execute({ action: 'run.clear', id: 'r1', query: 'confirm=true' }, exec)
+  assert.deepEqual(lastArgs(), { runId: 'r1', confirm: true })
+  await run.execute({ action: 'run.abandon', id: 'r1', query: 'confirm=true' }, exec)
+  assert.deepEqual(lastArgs(), { runId: 'r1', confirm: true })
 
-  await run.execute({ action: 'restart', runId: 'r1' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['restart', { runId: 'r1' }])
+  await run.execute({ action: 'log', id: 'r1', query: 'afterByte=0&limitLines=100&runSeq=2' }, exec)
+  assert.deepEqual(lastArgs(), { runId: 'r1', afterByte: 0, limitLines: 100, runSeq: 2 })
+
+  await run.execute({ action: 'list' }, exec)
+  assert.deepEqual(lastArgs(), { limit: 20, offset: 0 })
+  await run.execute({ action: 'list', query: 'state=running&configId=c1&lang=go&limit=5&offset=10' }, exec)
+  assert.deepEqual(lastArgs(), { state: 'running', configId: 'c1', lang: 'go', limit: 5, offset: 10 })
+
+  await run.execute({ action: 'scan', query: 'part=configs&group=web&lang=go&limit=5&offset=10' }, exec)
+  assert.deepEqual(lastArgs(), { part: 'configs', limit: 5, offset: 10, group: 'web', lang: 'go' })
+  await run.execute({ action: 'scan', query: 'part=suggestions&lang=go&limit=5' }, exec)
+  assert.deepEqual(lastArgs(), { part: 'suggestions', limit: 5, offset: 0, lang: 'go' })
   await run.execute({ action: 'scan' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['scan', {}])
+  assert.deepEqual(lastArgs(), { part: 'summary' })
+
   await run.execute({ action: 'sdks' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['sdks', {}])
+  assert.deepEqual(lastArgs(), { limit: 20, offset: 0 })
+  await run.execute({ action: 'sdks', query: 'type=node&source=manual&available=true&limit=5&offset=10' }, exec)
+  assert.deepEqual(lastArgs(), { type: 'node', source: 'manual', available: true, limit: 5, offset: 10 })
+
   await run.execute({ action: 'environments' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['environments', {}])
-  await run.execute({ action: 'run.clear', runId: 'r1', params: 'confirm=true' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['run.clear', { runId: 'r1', confirm: true }])
-  await run.execute({ action: 'run.abandon', runId: 'r1', params: 'confirm=true' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['run.abandon', { runId: 'r1', confirm: true }])
-
-  const logged = await run.execute({ action: 'log', params: 'runId=r1&afterByte=0&limitLines=100&runSeq=2' }, exec)
-  assert.deepEqual(calls.at(-1).slice(0, 2), ['log', { runId: 'r1', afterByte: 0, limitLines: 100, runSeq: 2 }])
-  assert.deepEqual(logged.lines, ['alpha', 'beta'], 'log 保持 Agent 行文本投影')
-  assert.equal(logged.nextByte, 10)
-  assert.equal(logged.truncated, undefined, '投影键集合不额外加字段')
-
-  const help = await run.execute({ action: 'help' }, {})
-  assert.ok(Array.isArray(help.actions))
-  assert.ok(help.actions.every((row) => RUN_TOOL_ACTIONS.includes(row.name)))
-  assert.ok(help.examples.some((example) => typeof example.args?.params === 'string' && example.args.params.includes('=')))
-  assert.ok(help.parameters.includes(PARAMS_PARAM))
-  assert.ok(!help.parameters.includes('url'))
+  assert.deepEqual(lastArgs(), { section: 'summary' })
+  await run.execute({ action: 'environments', query: 'section=remote&limit=5&offset=10' }, exec)
+  assert.deepEqual(lastArgs(), { section: 'remote', limit: 5, offset: 10 })
+  await run.execute({ action: 'environments', query: 'section=wsl' }, exec)
+  assert.deepEqual(lastArgs(), { section: 'wsl' })
 })
 
-test('运行程序工具:缺必填、未知动作与非法参数均不转调业务层', async () => {
+test('运行工具:query 的未知字段、重复字段、非法格式与取值全部先于业务层拒绝', async () => {
   let calls = 0
   const run = createActionTools({ call: async () => { calls++; return { ok: true } } })[0]
-  const missingStart = await run.execute({ action: 'start' }, {})
-  assert.deepEqual([missingStart.ok, missingStart.code, missingStart.parameter], [false, 'run/invalid', 'configId'])
-  const missingStop = await run.execute({ action: 'stop' }, {})
-  assert.deepEqual([missingStop.ok, missingStop.code, missingStop.parameter], [false, 'run/invalid', 'runId'])
-  const missingLog = await run.execute({ action: 'log', params: 'limitLines=0' }, {})
-  assert.deepEqual([missingLog.ok, missingLog.code, missingLog.parameter], [false, 'log/invalid-argument', 'runId'])
+  const exec = {}
+  const reject = async (args, expected) => {
+    const result = await run.execute(args, exec)
+    assert.deepEqual([result.ok, result.code, result.parameter], [false, ...expected], JSON.stringify(args))
+  }
+
+  await reject({ action: 'start', params: 'id=svc' }, ['internal', 'params'])
+  await reject({ action: 'start', configId: 'svc' }, ['internal', 'configId'])
+  await reject({ action: 'stop', id: 'r1', force: true }, ['internal', 'force'])
+  await reject({ action: 'list', query: 'bogus=1' }, ['internal', 'bogus'])
+  await reject({ action: 'list', query: 'limit=1&limit=2' }, ['internal', 'limit'])
+  await reject({ action: 'list', query: 'state=%ZZ' }, ['run/invalid', QUERY_PARAM])
+  await reject({ action: 'list', query: 'state=bogus' }, ['run/invalid', 'state'])
+  await reject({ action: 'list', query: 'lang=go lang' }, ['run/invalid', 'lang'])
+  await reject({ action: 'list', query: 'limit=0' }, ['run/invalid', 'limit'])
+  await reject({ action: 'list', query: 'limit=101' }, ['run/invalid', 'limit'])
+  await reject({ action: 'list', query: 'offset=-1' }, ['run/invalid', 'offset'])
+  await reject({ action: 'log', id: 'r1', query: 'limitLines=abc' }, ['log/invalid-argument', 'limitLines'])
+  await reject({ action: 'stop', id: 'r1', query: 'force=yes' }, ['run/invalid', 'force'])
+  await reject({ action: 'scan', query: 'part=bogus' }, ['run/invalid', 'part'])
+  await reject({ action: 'scan', query: 'part=configs&lang=go&lang=node' }, ['internal', 'lang'])
+  await reject({ action: 'scan', query: 'part=summary&lang=go' }, ['run/invalid', 'lang'])
+  await reject({ action: 'scan', query: 'part=groups&group=web' }, ['run/invalid', 'group'])
+  await reject({ action: 'scan', query: 'part=suggestions&group=web' }, ['run/invalid', 'group'])
+  await reject({ action: 'scan', query: 'part=groups&offset=999999999999999999999' }, ['run/invalid', 'offset'])
+  await reject({ action: 'sdks', query: 'available=yes' }, ['run/invalid', 'available'])
+  await reject({ action: 'sdks', query: 'limit=-1' }, ['run/invalid', 'limit'])
+  await reject({ action: 'environments', query: 'section=bogus' }, ['run/invalid', 'section'])
+  await reject({ action: 'environments', query: 'section=summary&limit=5' }, ['run/invalid', 'limit'])
+  await reject({ action: 'environments', query: 'section=remote&limit=5&limit=6' }, ['internal', 'limit'])
+  await reject({ action: 'environments', query: 'section=remote&offset=abc' }, ['run/invalid', 'offset'])
+  await reject({ action: 'help', query: 'target=bogus' }, ['run/invalid', 'target'])
+  await reject({ action: 'help', query: 'limit=5' }, ['internal', 'limit'])
+  await reject({ action: 'help', id: 'start' }, ['internal', 'id'])
+  await reject({ action: 'start' }, ['run/invalid', 'id'])
+  await reject({ action: 'stop' }, ['run/invalid', 'id'])
+  await reject({ action: 'stop', query: 'force=yes' }, ['run/invalid', 'id'])
+  await reject({ action: 'log', query: 'limitLines=0' }, ['log/invalid-argument', 'id'])
+  await reject({ action: 'start', id: '' }, ['run/invalid', 'id'])
+  await reject({ action: 'restart', id: 'r1', query: 'limit=1' }, ['internal', 'limit'])
+  await reject({ action: 'scan', data: {} }, ['internal', DATA_PARAM])
   assert.equal(calls, 0, '校验失败不能进入业务层')
-  await assert.rejects(() => run.execute({ action: 'config.save', data: {} }, {}), ToolArgsError, '配置动作不属于运行工具')
-  await assert.rejects(() => run.execute({ action: 'drop' }, {}), ToolArgsError, '非法 action 由宿主枚举拒绝')
+  await assert.rejects(() => run.execute({ action: 'start', id: 7 }, exec), ToolArgsError)
+  await assert.rejects(() => run.execute({ action: 'config.save', data: {}, id: 'c1' }, exec), ToolArgsError)
 })
 
-test('配置工具:仅配置动作分发,data 承载配置对象,params 承载可变标量参数', async () => {
+test('运行工具:log 输出保持 Agent 行文本投影', async () => {
+  const run = createActionTools({
+    call: async () => ({
+      ok: true,
+      runId: 'r1',
+      runSeq: 2,
+      cleared: false,
+      totalLines: 2,
+      totalBytes: 20,
+      lines: [{ line: 1, text: 'alpha' }, { line: 2, text: 'beta' }],
+      firstLine: 1,
+      firstLineByte: 0,
+      nextByte: 10,
+      atEnd: true,
+    }),
+  })[0]
+  const logged = await run.execute({ action: 'log', id: 'r1', query: 'runSeq=2' }, {})
+  assert.deepEqual(logged.lines, ['alpha', 'beta'])
+  assert.equal(logged.nextByte, 10)
+  assert.equal(Object.hasOwn(logged, 'truncated'), false)
+})
+
+test('运行工具:help 携带 action 完整说明，target 选择单动作或 all', async () => {
+  let calls = 0
+  const run = createActionTools({ call: async () => { calls++; return { ok: true } } })[0]
+  const all = await run.execute({ action: 'help' }, {})
+  assert.equal(all.ok, true)
+  assert.equal(all.tool, TOOL_NAME)
+  assert.equal(all.target, 'all')
+  assert.equal(calls, 0, 'help 不转调业务层')
+  assert.deepEqual(all.actions.map((row) => row.action), [...RUN_TOOL_ACTIONS])
+  for (const row of all.actions) {
+    assert.equal(typeof row.description, 'string')
+    assert.ok(row.description.length > 0, `${row.action} 必须有描述`)
+    assert.equal(row.parameters.action.required, true)
+    assert.equal(typeof row.parameters.query, 'object')
+    assert.ok(Array.isArray(row.parameters.query.fields))
+    assert.ok(Array.isArray(row.examples))
+    assert.ok(row.examples.length > 0, `${row.action} 必须有示例`)
+    assert.ok(Array.isArray(row.errors))
+  }
+  const list = all.actions.find((row) => row.action === 'list')
+  assert.deepEqual(list.parameters.query.fields.map((field) => field.name), ['state', 'configId', 'lang', 'limit', 'offset'])
+  assert.equal(list.parameters.id, null)
+  const start = all.actions.find((row) => row.action === 'start')
+  assert.equal(start.parameters.id.required, true)
+  assert.equal(start.parameters.query.fields.length, 0)
+
+  const one = await run.execute({ action: 'help', query: 'target=start' }, {})
+  assert.equal(one.target, 'start')
+  assert.deepEqual(one.actions.map((row) => row.action), ['start'])
+  const explicitAll = await run.execute({ action: 'help', query: 'target=all' }, {})
+  assert.equal(explicitAll.actions.length, RUN_TOOL_ACTIONS.length)
+  assert.equal(calls, 0)
+})
+
+test('配置工具:data 承载写负载，id 映射配置目标，query 承载版本与只读筛选', async () => {
   const calls = []
   const config = createActionTools({
     call: async (...args) => {
       calls.push(args)
-      return { ok: true, action: args[0] }
+      return { ok: true }
     },
   })[1]
   const exec = {}
-  const last = () => calls.at(-1)
+  const lastArgs = () => calls.at(-1)[1]
 
-  await config.execute({ action: 'config.save', data: { label: 'svc' }, params: 'expectedRevision=3' }, exec)
-  assert.deepEqual(last().slice(0, 2), ['config.save', { configuration: { label: 'svc' }, expectedRevision: 3 }])
-  assert.equal(last().length, 3)
-  await config.execute({ action: 'config.delete', configId: 'c1', params: 'expectedRevision=4' }, exec)
-  assert.deepEqual(last().slice(0, 2), ['config.delete', { configId: 'c1', expectedRevision: 4 }])
-  await config.execute({ action: 'config.duplicate', configId: 'c1', params: 'label=copy' }, exec)
-  assert.deepEqual(last().slice(0, 2), ['config.duplicate', { configId: 'c1', label: 'copy' }])
-  await config.execute({ action: 'scan' }, exec)
-  assert.deepEqual(last().slice(0, 2), ['scan', {}])
-  await config.execute({ action: 'sdks' }, exec)
-  assert.deepEqual(last().slice(0, 2), ['sdks', {}])
-  await config.execute({ action: 'environments' }, exec)
-  assert.deepEqual(last().slice(0, 2), ['environments', {}])
+  await config.execute({ action: 'config.save', data: { configId: 'c1', label: 'svc' }, query: 'expectedRevision=3' }, exec)
+  assert.deepEqual(lastArgs(), { configuration: { configId: 'c1', label: 'svc' }, expectedRevision: 3 })
+  await config.execute({ action: 'config.delete', id: 'c1', query: 'expectedRevision=4' }, exec)
+  assert.deepEqual(lastArgs(), { configId: 'c1', expectedRevision: 4 })
+  await config.execute({ action: 'config.duplicate', id: 'c1', data: { label: 'copy one' }, query: 'expectedRevision=2' }, exec)
+  assert.deepEqual(lastArgs(), { configId: 'c1', label: 'copy one', expectedRevision: 2 })
+  await config.execute({ action: 'config.duplicate', id: 'c1' }, exec)
+  assert.deepEqual(lastArgs(), { configId: 'c1' })
 
-  const count = calls.length
-  const help = await config.execute({ action: 'help' }, exec)
-  assert.equal(calls.length, count, 'help 不转调业务层')
-  assert.ok(Array.isArray(help.actions))
-  assert.ok(help.actions.every((row) => CONFIG_TOOL_ACTIONS.includes(row.name)))
-  assert.ok(help.actions.some((row) => row.name === 'config.save'))
-  assert.ok(help.examples.some((example) => example.action === 'config.save' && example.args?.data !== undefined))
-  assert.ok(help.parameters.includes(DATA_PARAM))
-  assert.ok(help.parameters.includes(PARAMS_PARAM))
+  await config.execute({ action: 'scan', query: 'part=configs&lang=go&limit=5' }, exec)
+  assert.deepEqual(lastArgs(), { part: 'configs', limit: 5, offset: 0, lang: 'go' })
+  await config.execute({ action: 'sdks', query: 'available=false&limit=5' }, exec)
+  assert.deepEqual(lastArgs(), { available: false, limit: 5, offset: 0 })
+  await config.execute({ action: 'environments', query: 'section=docker' }, exec)
+  assert.deepEqual(lastArgs(), { section: 'docker' })
+})
 
-  const missing = await config.execute({ action: 'config.save' }, exec)
-  assert.deepEqual([missing.ok, missing.code, missing.parameter], [false, 'config/invalid', 'data'])
-  const unknown = await config.execute({ action: 'scan', bogus: 1 }, exec)
-  assert.deepEqual([unknown.ok, unknown.code, unknown.parameter], [false, 'internal', 'bogus'])
-  const badParams = await config.execute({ action: 'scan', params: 'configId=c1' }, exec)
-  assert.deepEqual([badParams.ok, badParams.code, badParams.parameter], [false, 'internal', 'configId'])
-  assert.equal(calls.length, count, '校验失败不能进入业务层')
+test('配置工具:非法 query、data 与目标字段先于业务层拒绝', async () => {
+  let calls = 0
+  const config = createActionTools({ call: async () => { calls++; return { ok: true } } })[1]
+  const exec = {}
+  const reject = async (args, expected) => {
+    const result = await config.execute(args, exec)
+    assert.deepEqual([result.ok, result.code, result.parameter], [false, ...expected], JSON.stringify(args))
+  }
+
+  await reject({ action: 'config.save' }, ['config/invalid', DATA_PARAM])
+  await reject({ action: 'config.save', data: {}, query: 'expectedRevision=abc' }, ['config/invalid', 'expectedRevision'])
+  await reject({ action: 'config.save', data: { label: 'x' }, configId: 'c1' }, ['internal', 'configId'])
+  await reject({ action: 'config.save', data: { label: 'x' }, params: 'expectedRevision=1' }, ['internal', 'params'])
+  await reject({ action: 'config.save', data: { label: 'x' }, query: 'bogus=1' }, ['internal', 'bogus'])
+  await reject({ action: 'config.save', data: { label: 'x' }, query: 'expectedRevision=1&expectedRevision=2' }, ['internal', 'expectedRevision'])
+  await reject({ action: 'config.save', data: { label: 'x' }, query: 'expectedRevision=%ZZ' }, ['config/invalid', QUERY_PARAM])
+  await reject({ action: 'config.save', data: { label: 'x' }, query: 'expectedRevision=-1' }, ['config/invalid', 'expectedRevision'])
+  await reject({ action: 'config.delete', id: 'c1', data: {} }, ['internal', DATA_PARAM])
+  await reject({ action: 'config.delete' }, ['config/invalid', 'id'])
+  await reject({ action: 'config.duplicate', id: 'c1', data: { label: '' } }, ['config/invalid', 'data.label'])
+  await reject({ action: 'config.duplicate', id: 'c1', data: { label: 7 } }, ['config/invalid', 'data.label'])
+  await reject({ action: 'config.duplicate', id: 'c1', data: { name: 'copy' } }, ['config/invalid', 'data.name'])
+  await reject({ action: 'config.delete', id: 'c1', query: 'label=copy' }, ['internal', 'label'])
+  await reject({ action: 'scan', query: 'part=summary&lang=go' }, ['config/invalid', 'lang'])
+  await reject({ action: 'sdks', query: 'available=1' }, ['config/invalid', 'available'])
+  await reject({ action: 'environments', query: 'section=wsl&limit=5' }, ['config/invalid', 'limit'])
+  await reject({ action: 'help', query: 'target=bogus' }, ['config/invalid', 'target'])
+  await reject({ action: 'help', id: 'config.save' }, ['internal', 'id'])
+  assert.equal(calls, 0, '校验失败不能进入业务层')
+  await assert.rejects(() => config.execute({ action: 'config.save', data: null }, exec), ToolArgsError)
   await assert.rejects(() => config.execute({ action: 'start' }, {}), ToolArgsError, '运行动作不属于配置工具')
+})
+
+test('配置工具:help 返回配置动作详细说明且 data 槽位按动作给出', async () => {
+  const config = createActionTools({ call: noopCall })[1]
+  const all = await config.execute({ action: 'help' }, {})
+  assert.equal(all.target, 'all')
+  assert.deepEqual(all.actions.map((row) => row.action), [...CONFIG_TOOL_ACTIONS])
+  const save = all.actions.find((row) => row.action === 'config.save')
+  assert.equal(save.parameters.data.required, true)
+  assert.equal(save.parameters.id, null)
+  assert.deepEqual(save.parameters.query.fields.map((field) => field.name), ['expectedRevision'])
+  const duplicate = all.actions.find((row) => row.action === 'config.duplicate')
+  assert.equal(duplicate.parameters.id.required, true)
+  assert.equal(duplicate.parameters.data.required, false)
+  const one = await config.execute({ action: 'help', query: 'target=config.save' }, {})
+  assert.deepEqual(one.actions.map((row) => row.action), ['config.save'])
 })
 
 test('注册:使用 ctx.inject 只注册两个工具,注销时两者一起撤下', () => {

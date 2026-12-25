@@ -202,7 +202,8 @@ export async function apply(ctx, options = {}) {
     }),
   })
 
-  // Agent 工具面:工作区由工具的调用上下文推出来,不接受显式 workspace 参数
+  // Agent 工具面:工作区由工具的调用上下文推出来,不接受显式 workspace 参数;
+  // workspaceScoped 让 list 与 runId 动作也只能触达这个工作区。
   const disposeTool = registerTool(ctx, {
     call: async (action, args, toolContext) => {
       const service = await ensureService()
@@ -215,6 +216,7 @@ export async function apply(ctx, options = {}) {
       return service.runAction(action, args, {
         workspace: resolved.ok === true ? resolved.workspace : null,
         workspaceReason: resolved.ok === true ? null : resolved.detail ?? null,
+        workspaceScoped: true,
       })
     },
   })

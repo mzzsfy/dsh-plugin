@@ -10,13 +10,14 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { ACTIONS, SPEC, argErrorCodeOf, helpPayload, validateArgs } from './lib/toolface.mjs'
+import { isKnownState } from './lib/state.mjs'
 
-export const TOOL_NAME = 'run_dashboard'
-export const CONFIG_TOOL_NAME = 'run_dashboard_config'
+export const TOOL_NAME = 'runner_run'
+export const CONFIG_TOOL_NAME = 'runner_config'
 export const TOOL_NAMES = Object.freeze([TOOL_NAME, CONFIG_TOOL_NAME])
 export const MAX_TOOLS = 2
 export const MAX_PARAMS = 7
-export const PARAMS_PARAM = 'params'
+export const QUERY_PARAM = 'query'
 export const DATA_PARAM = 'data'
 
 // 两个注入工具按动作类别分工:运行程序与配置不混在同一张动作表里。
@@ -153,31 +154,163 @@ const renderResult = (args, value) => {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
 
-const PARAMS_DESCRIPTION_RUN = '可变参数，URL 参数格式：key=value&key2=value2（URLSearchParams 解析，键值按 URL 编码）。字段随动作变化：start 可传 configId；stop 可传 runId、force（true/false）；restart 可传 runId；log 可传 runId、afterByte、beforeLine、limitLines、runSeq（整数）；run.clear/run.abandon 可传 runId、confirm（true）。configId/runId 也可用顶层同名字段传入，顶层与 params 二选一；其余可变字段必须写进 params。'
-const PARAMS_DESCRIPTION_CONFIG = '可变参数，URL 参数格式：key=value&key2=value2（URLSearchParams 解析，键值按 URL 编码）。字段随动作变化：config.save 可传 expectedRevision（非负整数）；config.delete 可传 configId、expectedRevision（非负整数）；config.duplicate 可传 configId、label、expectedRevision（非负整数）。configId 也可用顶层同名字段传入，顶层与 params 二选一；config.save 的配置内容对象放 data，不写进 params。'
+const AGENT_PAGE_DEFAULT = 20
+const AGENT_PAGE_MAX = 100
+const AGENT_PAGE_MIN = 1
+const FIELD = (name, type, description, extra = {}) => Object.freeze({ name, type, description, ...extra })
+const LIMIT_FIELD = FIELD('limit', 'integer', `分页条数（整数，范围 ${AGENT_PAGE_MIN} 到 ${AGENT_PAGE_MAX}），默认 ${AGENT_PAGE_DEFAULT}。`, { min: AGENT_PAGE_MIN, max: AGENT_PAGE_MAX, default: AGENT_PAGE_DEFAULT })
+const OFFSET_FIELD = FIELD('offset', 'integer', '分页起点（非负整数），默认 0。', { min: 0, default: 0 })
+const LANG_FIELD = FIELD('lang', 'lang', '语言筛选（如 go、node、python）。part=configs 按配置的 sdkProfileId 匹配，part=suggestions 按扫描建议的 kind 匹配。')
 
-const RUN_TOP_LEVEL_KEYS = Object.freeze({
-  start: ['configId'],
-  stop: ['runId'],
-  restart: ['runId'],
-  log: ['runId'],
-  'run.clear': ['runId'],
-  'run.abandon': ['runId'],
+const EMPTY_QUERY_FIELDS = Object.freeze({})
+const TARGET_DESCRIPTION = '要查看的动作名；all 表示本工具全部动作。省略时等价于 all。'
+const targetField = (actions) => FIELD('target', 'enum', TARGET_DESCRIPTION, { values: Object.freeze([...actions, 'all']), default: 'all' })
+
+const SCAN_QUERY_FIELDS = Object.freeze({
+  part: FIELD('part', 'enum', '分段：summary（默认）只给计数；configs/groups/unowned/suggestions 给分页列表。', { values: Object.freeze(['summary', 'configs', 'groups', 'unowned', 'suggestions']), default: 'summary' }),
+  group: FIELD('group', 'string', '仅 part=configs 使用：按配置的 group 精确筛选（空组名用空串不支持，按 group 字段匹配）。'),
+  lang: LANG_FIELD,
+  limit: LIMIT_FIELD,
+  offset: OFFSET_FIELD,
 })
-const CONFIG_TOP_LEVEL_KEYS = Object.freeze({
-  'config.delete': ['configId'],
-  'config.duplicate': ['configId'],
+const SDKS_QUERY_FIELDS = Object.freeze({
+  type: FIELD('type', 'string', '按 SDK 类型精确筛选。'),
+  source: FIELD('source', 'string', '按 SDK 来源精确筛选。'),
+  available: FIELD('available', 'boolean', '按是否可用筛选，只接受 true 或 false。'),
+  limit: LIMIT_FIELD,
+  offset: OFFSET_FIELD,
 })
+const ENVIRONMENTS_QUERY_FIELDS = Object.freeze({
+  section: FIELD('section', 'enum', 'section=summary（默认）给三段概览；wsl/docker/remote 只查该段；remote 支持分页。', { values: Object.freeze(['summary', 'wsl', 'docker', 'remote']), default: 'summary' }),
+  limit: LIMIT_FIELD,
+  offset: OFFSET_FIELD,
+})
+const FORCE_FIELD = FIELD('force', 'boolean', '传 true 强制停止。', { legacy: true })
+const CONFIRM_FIELD = FIELD('confirm', 'boolean', '只认 true；省略或不是 true 时由业务拒绝确认。', { legacy: true })
+const EXPECTED_REVISION_FIELD = FIELD('expectedRevision', 'integer', '乐观锁版本号（非负整数）。', { min: 0, legacy: true })
+const LOG_QUERY_FIELDS = Object.freeze({
+  afterByte: FIELD('afterByte', 'integer', '字节游标，至少 0；与 beforeLine 互斥。', { min: 0, legacy: true }),
+  beforeLine: FIELD('beforeLine', 'integer', '向上翻页的行游标，至少 1；与 afterByte 互斥。', { min: 1, legacy: true }),
+  limitLines: FIELD('limitLines', 'integer', '单页最多行数，至少 1；超过上限按上限处理。', { min: 1, legacy: true }),
+  runSeq: FIELD('runSeq', 'integer', '期望的运行代次，至少 1。', { min: 1, legacy: true }),
+})
+
+const RUN_QUERY_FIELDS = Object.freeze({
+  help: Object.freeze({ target: targetField(RUN_TOOL_ACTIONS) }),
+  list: Object.freeze({
+    state: FIELD('state', 'state', '按运行状态精确筛选（如 running、stopped、queued）。'),
+    configId: FIELD('configId', 'string', '按配置 id 精确筛选。'),
+    lang: LANG_FIELD,
+    limit: LIMIT_FIELD,
+    offset: OFFSET_FIELD,
+  }),
+  start: EMPTY_QUERY_FIELDS,
+  stop: Object.freeze({ force: FORCE_FIELD }),
+  restart: EMPTY_QUERY_FIELDS,
+  log: LOG_QUERY_FIELDS,
+  'run.clear': Object.freeze({ confirm: CONFIRM_FIELD }),
+  'run.abandon': Object.freeze({ confirm: CONFIRM_FIELD }),
+  scan: SCAN_QUERY_FIELDS,
+  sdks: SDKS_QUERY_FIELDS,
+  environments: ENVIRONMENTS_QUERY_FIELDS,
+})
+
+const CONFIG_QUERY_FIELDS = Object.freeze({
+  help: Object.freeze({ target: targetField(CONFIG_TOOL_ACTIONS) }),
+  scan: SCAN_QUERY_FIELDS,
+  sdks: SDKS_QUERY_FIELDS,
+  environments: ENVIRONMENTS_QUERY_FIELDS,
+  'config.save': Object.freeze({ expectedRevision: EXPECTED_REVISION_FIELD }),
+  'config.delete': Object.freeze({ expectedRevision: EXPECTED_REVISION_FIELD }),
+  'config.duplicate': Object.freeze({ expectedRevision: EXPECTED_REVISION_FIELD }),
+})
+
+const RUN_ID_ACTIONS = new Set(['start', 'stop', 'restart', 'log', 'run.clear', 'run.abandon'])
+const CONFIG_ID_ACTIONS = new Set(['config.delete', 'config.duplicate'])
+const CONFIG_DATA_ACTIONS = new Set(['config.save', 'config.duplicate'])
 const RUN_ACTIONS = new Set(RUN_TOOL_ACTIONS)
 const CONFIG_ACTIONS = new Set(CONFIG_TOOL_ACTIONS)
 
-function invalidParameter(action, parameter, message) {
-  const code = parameter === 'action' ? 'internal' : argErrorCodeOf(action)
+function unknownParameter(key) {
+  return { ok: false, code: 'internal', parameter: key, message: `不认识的参数名: ${key}` }
+}
+
+function internalError(parameter, message) {
+  return { ok: false, code: 'internal', parameter, message }
+}
+
+function domainError(code, parameter, message) {
   return { ok: false, code, parameter, message }
 }
 
-function unknownParameter(key) {
-  return { ok: false, code: 'internal', parameter: key, message: `不认识的参数名: ${key}` }
+function queryCode(tool, action) {
+  return tool === 'config' ? 'config/invalid' : argErrorCodeOf(action)
+}
+
+function queryFieldTable(tool, action) {
+  return (tool === 'config' ? CONFIG_QUERY_FIELDS : RUN_QUERY_FIELDS)[action] ?? EMPTY_QUERY_FIELDS
+}
+
+function parseQueryField(field, value, code) {
+  const fail = (message) => ({ error: domainError(code, field.name, message) })
+  if (field.type === 'integer') {
+    let number = null
+    if (/^-?\d+$/.test(value)) {
+      const parsed = Number(value)
+      if (Number.isSafeInteger(parsed)) number = parsed
+    }
+    if (number === null) {
+      if (field.legacy === true) return { value }
+      return fail(`${field.name} 必须是整数`)
+    }
+    if (field.legacy !== true) {
+      if (field.min !== undefined && number < field.min) return fail(`${field.name} 不能小于 ${field.min}`)
+      if (field.max !== undefined && number > field.max) return fail(`${field.name} 不能大于 ${field.max}`)
+    }
+    return { value: number }
+  }
+  if (field.type === 'boolean') {
+    if (value === 'true') return { value: true }
+    if (value === 'false') return { value: false }
+    if (field.legacy === true) return { value }
+    return fail(`${field.name} 必须是 true 或 false`)
+  }
+  if (field.type === 'enum') {
+    if (!field.values.includes(value)) return fail(`${field.name} 只能是: ${field.values.join(' / ')}`)
+    return { value }
+  }
+  if (field.type === 'state') {
+    if (!isKnownState(value)) return fail(`${field.name} 不是已知的运行状态`)
+    return { value }
+  }
+  if (field.type === 'lang') {
+    if (!/^[a-z][a-z0-9-]*$/i.test(value)) return fail(`${field.name} 必须是语言标识符（如 go、node、python）`)
+    return { value: value.toLowerCase() }
+  }
+  if (value.length === 0) return fail(`${field.name} 不能为空`)
+  return { value }
+}
+
+function parseQuery(tool, action, raw) {
+  const code = queryCode(tool, action)
+  if (raw === undefined) return { values: new Map() }
+  if (typeof raw !== 'string') return { error: internalError(QUERY_PARAM, `${QUERY_PARAM} 必须是字符串`) }
+  const text = raw.trim()
+  if (text === '') return { values: new Map() }
+  if (/%(?![0-9a-fA-F]{2})/.test(text)) {
+    return { error: domainError(code, QUERY_PARAM, 'query 不是合法的 URL 参数格式（百分号编码不完整）') }
+  }
+  const fields = queryFieldTable(tool, action)
+  const values = new Map()
+  for (const [key, value] of new URLSearchParams(text).entries()) {
+    if (values.has(key)) return { error: internalError(key, `query 字段重复: ${key}`) }
+    const field = fields[key]
+    if (field === undefined) return { error: unknownParameter(key) }
+    const parsed = parseQueryField(field, value, code)
+    if (parsed.error !== undefined) return parsed
+    values.set(key, parsed.value)
+  }
+  return { values }
 }
 
 function firstUnknownKey(args, allowed) {
@@ -187,85 +320,159 @@ function firstUnknownKey(args, allowed) {
   return null
 }
 
-function duplicateParameter(key) {
-  return { ok: false, code: 'internal', parameter: key, message: `参数重复: ${key}（顶层与 params 只能选一处）` }
-}
-
-function actionFieldsOf(action) {
-  const spec = SPEC[action]
-  return [...spec.required, ...spec.optional, ...spec.runtime]
-}
-
-function paramsItemOf(action, key) {
-  // 配置内容对象体积大，不塞进 URL 参数格式的 params，统一走 data。
-  if (key === 'configuration') return undefined
-  return actionFieldsOf(action).find((item) => item.name === key)
-}
-
-function parseParamsFields(action, raw, domainCode = null) {
-  const code = domainCode ?? argErrorCodeOf(action)
-  const formatError = (message) => ({ ok: false, code, parameter: PARAMS_PARAM, message })
-  if (raw === undefined) return { fields: new Map() }
-  if (typeof raw !== 'string') return { invalid: formatError('params 必须是字符串') }
-  const text = raw.trim()
-  if (text === '') return { fields: new Map() }
-  // URLSearchParams 对坏 % 编码会原样吃下；这里先按 URL 参数格式拦下不完整的百分号编码。
-  if (/%(?![0-9a-fA-F]{2})/.test(text)) {
-    return { invalid: formatError('params 不是合法的 URL 参数格式（百分号编码不完整）') }
+function scanArgsOf(values, tool) {
+  const part = values.get('part') ?? 'summary'
+  const allowedByPart = {
+    summary: [],
+    configs: ['group', 'lang', 'limit', 'offset'],
+    groups: ['limit', 'offset'],
+    unowned: ['limit', 'offset'],
+    suggestions: ['lang', 'limit', 'offset'],
   }
-  const fields = new Map()
-  for (const [key, value] of new URLSearchParams(text).entries()) {
-    if (fields.has(key)) return { invalid: { ok: false, code: 'internal', parameter: key, message: `params 字段重复: ${key}` } }
-    const item = paramsItemOf(action, key)
-    if (item === undefined) return { invalid: unknownParameter(key) }
-    fields.set(key, { item, value })
-  }
-  return { fields }
-}
-
-function coerceParamValue(item, value) {
-  if (item.type === 'integer') {
-    if (/^-?\d+$/.test(value)) {
-      const number = Number(value)
-      if (Number.isSafeInteger(number)) return number
+  for (const key of values.keys()) {
+    if (key === 'part') continue
+    if (!allowedByPart[part].includes(key)) {
+      return { error: domainError(queryCode(tool, 'scan'), key, `part=${part} 不接受 query 字段: ${key}`) }
     }
-    // 不能解析的值保留原串，由 validateArgs 按原有顺序与域类型报错。
-    return value
   }
-  if (item.type === 'boolean') {
-    if (value === 'true') return true
-    if (value === 'false') return false
-    return value
+  const args = { part }
+  if (part !== 'summary') {
+    args.limit = values.get('limit') ?? AGENT_PAGE_DEFAULT
+    args.offset = values.get('offset') ?? OFFSET_FIELD.default
   }
-  return value
+  if (values.has('group')) args.group = values.get('group')
+  if (values.has('lang')) args.lang = values.get('lang')
+  return { args }
 }
 
-function normalizeArgs(action, args, identityKeys, includeData, domainCode = null) {
-  const allowed = new Set(['action', PARAMS_PARAM, ...identityKeys, ...(includeData ? [DATA_PARAM] : [])])
+function environmentsArgsOf(values, tool) {
+  const section = values.get('section') ?? 'summary'
+  for (const key of values.keys()) {
+    if (key === 'section') continue
+    if (section !== 'remote' || !['limit', 'offset'].includes(key)) {
+      return { error: domainError(queryCode(tool, 'environments'), key, `section=${section} 不接受 query 字段: ${key}`) }
+    }
+  }
+  const args = { section }
+  if (section === 'remote') {
+    args.limit = values.get('limit') ?? AGENT_PAGE_DEFAULT
+    args.offset = values.get('offset') ?? OFFSET_FIELD.default
+  }
+  return { args }
+}
+
+function presenceArgs(values, keys) {
+  const args = {}
+  for (const key of keys) {
+    if (values.has(key)) args[key] = values.get(key)
+  }
+  return args
+}
+
+function remapLegacyInvalid(invalid) {
+  const parameter = invalid.parameter === 'configId' || invalid.parameter === 'runId'
+    ? 'id'
+    : invalid.parameter === 'label'
+      ? 'data.label'
+      : invalid.parameter === 'configuration'
+        ? DATA_PARAM
+        : invalid.parameter
+  const message = invalid.message
+    .replaceAll('configId', 'id')
+    .replaceAll('runId', 'id')
+    .replaceAll('label', 'data.label')
+    .replaceAll('configuration', DATA_PARAM)
+  return { ok: false, code: invalid.code, parameter, message }
+}
+
+function normalizeActionCall(tool, action, args) {
+  const actions = tool === 'config' ? CONFIG_ACTIONS : RUN_ACTIONS
+  if (!actions.has(action)) return { invalid: internalError('action', `不认识的动作名: ${action}`) }
+  const configTool = tool === 'config'
+  const allowed = configTool ? new Set(['action', 'id', QUERY_PARAM, DATA_PARAM]) : new Set(['action', 'id', QUERY_PARAM])
   const unknown = firstUnknownKey(args, allowed)
   if (unknown !== null) return { invalid: unknown }
-  const parsed = parseParamsFields(action, args[PARAMS_PARAM], domainCode)
-  if (parsed.invalid !== undefined) return parsed
-  const legacy = {}
-  for (const key of identityKeys) {
-    const top = args[key]
-    const query = parsed.fields.get(key)
-    if (top !== undefined && query !== undefined) return { invalid: duplicateParameter(key) }
-    if (top !== undefined) legacy[key] = top
-    else if (query !== undefined) legacy[key] = coerceParamValue(query.item, query.value)
+
+  const idActions = configTool ? CONFIG_ID_ACTIONS : RUN_ID_ACTIONS
+  if (args.id !== undefined && !idActions.has(action)) {
+    return { invalid: internalError('id', `动作 ${action} 不接受 id`) }
   }
-  for (const [key, entry] of parsed.fields) {
-    if (identityKeys.includes(key)) continue
-    legacy[key] = coerceParamValue(entry.item, entry.value)
+  if (configTool && args.data !== undefined && !CONFIG_DATA_ACTIONS.has(action)) {
+    return { invalid: internalError(DATA_PARAM, `动作 ${action} 不接受 data`) }
   }
-  if (includeData) {
-    if (args[DATA_PARAM] === undefined) {
-      return { invalid: { ok: false, code: 'config/invalid', parameter: DATA_PARAM, message: '缺少必填参数 data（config.save 的配置内容对象）' } }
+
+  const parsed = parseQuery(tool, action, args[QUERY_PARAM])
+  if (parsed.error !== undefined) return { invalid: parsed.error }
+  const values = parsed.values
+  if (action === 'help') return { helpTarget: values.get('target') ?? 'all' }
+
+  if (action === 'list') {
+    return { call: { ...presenceArgs(values, ['state', 'configId', 'lang']), limit: values.get('limit') ?? AGENT_PAGE_DEFAULT, offset: values.get('offset') ?? OFFSET_FIELD.default } }
+  }
+  if (action === 'start') return { call: { configId: args.id }, validateLegacy: true }
+  if (action === 'stop') return { call: { runId: args.id, ...presenceArgs(values, ['force']) }, validateLegacy: true }
+  if (action === 'restart') return { call: { runId: args.id }, validateLegacy: true }
+  if (action === 'log') return { call: { runId: args.id, ...presenceArgs(values, ['afterByte', 'beforeLine', 'limitLines', 'runSeq']) }, validateLegacy: true }
+  if (action === 'run.clear' || action === 'run.abandon') {
+    return { call: { runId: args.id, ...presenceArgs(values, ['confirm']) }, validateLegacy: true }
+  }
+  if (action === 'scan') {
+    const scan = scanArgsOf(values, tool)
+    if (scan.error !== undefined) return { invalid: scan.error }
+    return { call: scan.args, validateLegacy: false }
+  }
+  if (action === 'sdks') {
+    return { call: { ...presenceArgs(values, ['type', 'source', 'available']), limit: values.get('limit') ?? AGENT_PAGE_DEFAULT, offset: values.get('offset') ?? OFFSET_FIELD.default } }
+  }
+  if (action === 'environments') {
+    const env = environmentsArgsOf(values, tool)
+    if (env.error !== undefined) return { invalid: env.error }
+    return { call: env.args, validateLegacy: false }
+  }
+  if (action === 'config.save') {
+    if (args[DATA_PARAM] === undefined) return { invalid: domainError('config/invalid', DATA_PARAM, '缺少必填参数 data（config.save 的配置内容对象）') }
+    if (args[DATA_PARAM] === null || typeof args[DATA_PARAM] !== 'object' || Array.isArray(args[DATA_PARAM])) {
+      return { invalid: domainError('config/invalid', DATA_PARAM, 'data 必须是对象') }
     }
-    legacy.configuration = args[DATA_PARAM]
+    return { call: { configuration: args[DATA_PARAM], ...presenceArgs(values, ['expectedRevision']) }, validateLegacy: true }
   }
-  return { legacy }
+  if (action === 'config.delete') {
+    return { call: { configId: args.id, ...presenceArgs(values, ['expectedRevision']) }, validateLegacy: true }
+  }
+  if (action === 'config.duplicate') {
+    let label
+    if (args[DATA_PARAM] !== undefined) {
+      const data = args[DATA_PARAM]
+      if (data === null || typeof data !== 'object' || Array.isArray(data)) return { invalid: domainError('config/invalid', DATA_PARAM, 'data 必须是对象') }
+      for (const key of Object.keys(data)) {
+        if (key !== 'label') return { invalid: domainError('config/invalid', `data.${key}`, `data 不支持字段: ${key}`) }
+      }
+      if (Object.hasOwn(data, 'label')) {
+        if (typeof data.label !== 'string' || data.label.length === 0) return { invalid: domainError('config/invalid', 'data.label', 'data.label 必须是非空字符串') }
+        label = data.label
+      }
+    }
+    return { call: { configId: args.id, ...(label !== undefined ? { label } : {}), ...presenceArgs(values, ['expectedRevision']) }, validateLegacy: true }
+  }
+  return { invalid: internalError('action', `不认识的动作名: ${action}`) }
 }
+
+const QUERY_DESCRIPTION_RUN = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；start/restart 不接受任何字段；help 只接受 target；list 支持 state/configId/lang/limit/offset；log 支持 afterByte/beforeLine/limitLines/runSeq；stop 支持 force；run.clear/run.abandon 支持 confirm；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset。未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
+const QUERY_DESCRIPTION_CONFIG = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；help 只接受 target；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset；config.save/config.delete/config.duplicate 支持 expectedRevision。未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
+
+const RUN_TOOL_DESCRIPTION = [
+  '运行看板：在 DSH 宿主里启动、停止、重启当前会话工作区的长驻服务，读取原始日志，查看工作区运行状态。',
+  `动作: ${RUN_TOOL_ACTIONS.join(' / ')}。`,
+  '顶层只保留 action、id、query：id 是主目标（start 的配置 id；stop/restart/log/run.clear/run.abandon 的运行记录 id），query 是动作筛选/游标/控制参数，不接受 params、configId、runId 等旧字段。',
+  '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
+].join('')
+
+const CONFIG_TOOL_DESCRIPTION = [
+  '运行看板：查看当前会话工作区的扫描分段、SDK 条目与环境探测，并保存、删除、复制配置。',
+  `动作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
+  '顶层只保留 action、id、query、data：id 是配置目标（config.delete/config.duplicate），query 是动作控制/筛选参数，data 只承载写负载（config.save 的配置内容对象、config.duplicate 的 {label}）。不接受 params、configId、runId 等旧字段。',
+  '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
+].join('')
 
 function runParameterSpec() {
   return {
@@ -275,9 +482,8 @@ function runParameterSpec() {
       enum: [...RUN_TOOL_ACTIONS],
       description: `操作: ${RUN_TOOL_ACTIONS.join(' / ')}`,
     },
-    configId: { type: 'string', description: 'start 的配置 id（非空字符串）；也可写进 params 的 configId=...，与顶层二选一。' },
-    runId: { type: 'string', description: 'stop/restart/log/run.clear/run.abandon 的运行记录 id（非空字符串）；也可写进 params，与顶层二选一。' },
-    [PARAMS_PARAM]: { type: 'string', description: PARAMS_DESCRIPTION_RUN },
+    id: { type: 'string', description: '主目标 id（非空字符串）：start 填配置 id；stop/restart/log/run.clear/run.abandon 填运行记录 id；其他动作不接受 id。' },
+    [QUERY_PARAM]: { type: 'string', description: QUERY_DESCRIPTION_RUN },
   }
 }
 
@@ -289,82 +495,161 @@ function configParameterSpec() {
       enum: [...CONFIG_TOOL_ACTIONS],
       description: `操作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
     },
-    configId: { type: 'string', description: 'config.delete/config.duplicate 的配置 id（非空字符串）；也可写进 params，与顶层二选一。' },
-    [DATA_PARAM]: { type: 'object', additionalProperties: true, description: '结构化数据载荷：config.save 的配置内容对象（必填对象）；其他动作不接受 data。' },
-    [PARAMS_PARAM]: { type: 'string', description: PARAMS_DESCRIPTION_CONFIG },
+    id: { type: 'string', description: '主目标 id（非空字符串）：config.delete/config.duplicate 填配置 id；其他动作不接受 id。' },
+    [QUERY_PARAM]: { type: 'string', description: QUERY_DESCRIPTION_CONFIG },
+    [DATA_PARAM]: { type: 'object', additionalProperties: true, description: '写操作负载：config.save 的配置内容对象（必填）；config.duplicate 的 { label }（可选）；其他动作不接受 data。' },
   }
 }
 
-const RUN_TOOL_DESCRIPTION = [
-  '运行看板：运行程序相关能力，在 DSH 宿主里启动、停止、重启工作区长驻服务并读取原始日志。',
-  `动作（必须通过 action 分发）: ${RUN_TOOL_ACTIONS.join(' / ')}。`,
-  '顶层只保留 action、configId、runId、params；configId/runId 也可放进 params，其余可变字段（force、confirm、afterByte/beforeLine/limitLines/runSeq）按 URL 参数格式写进 params。',
-  '工作区由当前会话自动获取，不接受显式 workspace 参数。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
-].join('')
+const QUERY_TYPE_LABEL = Object.freeze({ string: '字符串', integer: '整数', boolean: '布尔值', enum: '枚举字符串', lang: '语言标识符', state: '运行状态字符串' })
 
-const CONFIG_TOOL_DESCRIPTION = [
-  '运行看板：配置相关能力，读取工作区运行配置并保存、删除、复制配置，查看 SDK 条目与环境探测结果。',
-  `动作（必须通过 action 分发）: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
-  '顶层只保留 action、configId、data、params；config.save 的配置内容对象放 data，其余可变字段（expectedRevision、label）按 URL 参数格式写进 params。',
-  '工作区由当前会话自动获取，不接受显式 workspace 参数。',
-].join('')
+function queryFieldDocs(fields) {
+  return Object.values(fields).map((field) => {
+    const doc = { name: field.name, type: QUERY_TYPE_LABEL[field.type] ?? field.type, description: field.description }
+    if (field.values !== undefined) doc.allowed = [...field.values]
+    if (field.default !== undefined) doc.default = field.default
+    if (field.min !== undefined) doc.min = field.min
+    if (field.max !== undefined) doc.max = field.max
+    return doc
+  })
+}
 
-function helpOf(toolName, actions, parameters, notes) {
+const ACTION_DOCS = Object.freeze({
+  tool: {
+    help: {
+      description: '查看本工具动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
+      examples: [{ action: 'help' }, { action: 'help', query: 'target=start' }],
+    },
+  },
+  run: {
+    help: {
+      description: '查看 runner_run 动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
+      examples: [{ action: 'help' }, { action: 'help', query: 'target=start' }],
+    },
+    list: {
+      description: '按当前工作区列出运行记录，支持按状态、配置、语言筛选和分页；默认只返回一页。',
+      examples: [{ action: 'list', query: 'state=running&limit=20' }, { action: 'list', query: 'lang=go&limit=20' }],
+    },
+    start: {
+      id: { required: true, description: '要启动的配置 id（非空字符串）。' },
+      description: '在当前工作区启动一个配置。',
+      examples: [{ action: 'start', id: 'my-service' }],
+    },
+    stop: {
+      id: { required: true, description: '要停止的运行记录 id（非空字符串）。' },
+      description: '停止当前工作区的一条运行记录；force=true 时强制停止。',
+      examples: [{ action: 'stop', id: '<runId>' }, { action: 'stop', id: '<runId>', query: 'force=true' }],
+    },
+    restart: {
+      id: { required: true, description: '要重启的运行记录 id（非空字符串）。' },
+      description: '重启当前工作区的一条运行记录。',
+      examples: [{ action: 'restart', id: '<runId>' }],
+    },
+    log: {
+      id: { required: true, description: '要读取日志的运行记录 id（非空字符串）。' },
+      description: '读取指定运行记录的日志页，默认只返回一页；游标、翻页方向与行数上限放在 query。',
+      examples: [{ action: 'log', id: '<runId>', query: 'limitLines=100&runSeq=2' }],
+    },
+    'run.clear': {
+      id: { required: true, description: '要清理的运行记录 id（非空字符串）。' },
+      description: '清理已结束的运行记录；只有 query=confirm=true 时才执行。',
+      examples: [{ action: 'run.clear', id: '<runId>', query: 'confirm=true' }],
+    },
+    'run.abandon': {
+      id: { required: true, description: '要放弃的运行记录 id（非空字符串）。' },
+      description: '放弃未确认的运行记录；只有 query=confirm=true 时才执行。',
+      examples: [{ action: 'run.abandon', id: '<runId>', query: 'confirm=true' }],
+    },
+    scan: {
+      description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表，可按 group/lang 筛选；不一次返回全部。',
+      examples: [{ action: 'scan', query: 'part=summary' }, { action: 'scan', query: 'part=configs&lang=go&limit=20' }, { action: 'scan', query: 'part=suggestions&lang=go&limit=20' }],
+    },
+    sdks: {
+      description: '列出可用 SDK 条目，支持按类型、来源、可用性筛选和分页；默认只返回一页。',
+      examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
+    },
+    environments: {
+      description: '查看运行环境。默认 section=summary 只返回三段概览；section=wsl/docker/remote 只查对应段，remote 支持分页。',
+      examples: [{ action: 'environments', query: 'section=summary' }, { action: 'environments', query: 'section=remote&limit=20' }],
+    },
+  },
+  config: {
+    help: {
+      description: '查看 runner_config 动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
+      examples: [{ action: 'help' }, { action: 'help', query: 'target=config.save' }],
+    },
+    scan: {
+      description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表，可按 group/lang 筛选；不一次返回全部。',
+      examples: [{ action: 'scan', query: 'part=summary' }, { action: 'scan', query: 'part=configs&lang=go&limit=20' }, { action: 'scan', query: 'part=suggestions&lang=go&limit=20' }],
+    },
+    sdks: {
+      description: '列出可用 SDK 条目，支持按类型、来源、可用性筛选和分页；默认只返回一页。',
+      examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
+    },
+    environments: {
+      description: '查看运行环境。默认 section=summary 只返回三段概览；section=wsl/docker/remote 只查对应段，remote 支持分页。',
+      examples: [{ action: 'environments', query: 'section=summary' }, { action: 'environments', query: 'section=remote&limit=20' }],
+    },
+    'config.save': {
+      data: { required: true, description: '要保存的配置内容对象（必填对象）；可带 expectedRevision 到 query。' },
+      description: '保存配置。配置内容对象放 data，不用 params 或 configuration；expectedRevision 放 query。',
+      examples: [{ action: 'config.save', data: { configId: 'demo', label: 'demo-service', command: 'node', args: ['server.js'] }, query: 'expectedRevision=0' }],
+    },
+    'config.delete': {
+      id: { required: true, description: '要删除的配置 id（非空字符串）。' },
+      description: '删除配置；expectedRevision 放 query，不接受 data。',
+      examples: [{ action: 'config.delete', id: '<configId>', query: 'expectedRevision=1' }],
+    },
+    'config.duplicate': {
+      id: { required: true, description: '要复制的配置 id（非空字符串）。' },
+      data: { required: false, description: '可选负载对象，只允许 label 字段（新名称）；其他字段会被拒绝。' },
+      description: '复制配置；新名称放 data.label，expectedRevision 放 query。',
+      examples: [{ action: 'config.duplicate', id: '<configId>', data: { label: 'copy' }, query: 'expectedRevision=2' }],
+    },
+  },
+})
+
+function helpResult(tool, target) {
+  const toolName = tool === 'config' ? CONFIG_TOOL_NAME : TOOL_NAME
+  const actions = tool === 'config' ? CONFIG_TOOL_ACTIONS : RUN_TOOL_ACTIONS
+  const fieldsTable = tool === 'config' ? CONFIG_QUERY_FIELDS : RUN_QUERY_FIELDS
+  const docs = ACTION_DOCS[tool]
   const base = helpPayload()
   const rows = new Map(base.actions.map((row) => [row.name, row]))
-  const examples =
-    toolName === TOOL_NAME
-      ? [
-          { action: 'help', args: {} },
-          { action: 'list', args: {} },
-          { action: 'start', args: { configId: 'my-service' } },
-          { action: 'stop', args: { runId: '<runId>', params: 'force=true' } },
-          { action: 'log', args: { runId: '<runId>', params: 'limitLines=100&runSeq=2' } },
-          { action: 'scan', args: {} },
-        ]
-      : [
-          { action: 'help', args: {} },
-          { action: 'scan', args: {} },
-          { action: 'config.save', args: { data: { label: 'my-service' }, params: 'expectedRevision=0' } },
-          { action: 'config.delete', args: { configId: '<configId>', params: 'expectedRevision=1' } },
-          { action: 'config.duplicate', args: { configId: '<configId>', params: 'label=copy' } },
-        ]
+  const chosen = target === 'all' ? actions : [target]
   return {
     ok: true,
     tool: toolName,
-    parameters,
-    actions: actions.map((name) => {
-      const row = rows.get(name)
+    target,
+    actions: chosen.map((action) => {
+      const doc = docs[action]
+      const row = rows.get(action)
+      const queryFields = queryFieldDocs(fieldsTable[action] ?? EMPTY_QUERY_FIELDS)
+      const parameters = {
+        action: { type: 'string', required: true, description: `取值: ${actions.join(' / ')}` },
+        id: doc?.id === undefined ? null : { type: 'string', required: doc.id.required === true, description: doc.id.description },
+        query: { type: 'string', required: false, description: 'URL 查询串（key=value&key2=value2）；只允许 fields 列出的字段，未知字段与重复字段会被拒绝。', fields: queryFields },
+      }
+      if (tool === 'config') {
+        parameters.data = doc?.data === undefined
+          ? null
+          : { type: 'object', required: doc.data.required === true, description: doc.data.description }
+      }
       return {
-        name,
-        category: row?.category ?? 'global',
-        required: row?.required ?? [],
-        optional: row?.optional ?? [],
-        success: row?.success ?? '',
+        action,
+        description: doc?.description ?? '',
+        parameters,
+        examples: doc?.examples ?? [],
         errors: row?.errors ?? [],
       }
     }),
-    examples,
-    notes,
+    notes: [
+      '顶层字段只有 action、id、query；runner_config 另有 data。旧字段 params、configId、runId、force、confirm、expectedRevision、label、options、configuration 一律拒绝。',
+      'query 用 URL 参数格式；每个动作的白名单以本帮助的 query.fields 为准，未声明的字段、重复字段、格式错误与非法值会被拒绝。',
+      '工作区由工具从当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
+      '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件；通用业务错误: store/corrupted、workspace/unavailable、internal。',
+    ],
   }
-}
-
-function runHelp() {
-  return helpOf(TOOL_NAME, RUN_TOOL_ACTIONS, Object.keys(runParameterSpec()), [
-    'action 是分发键，动作表 required/optional 列是业务字段名。',
-    'params 是 URL 参数格式的可变参数（URLSearchParams）：如 runId=r1&force=true 或 afterByte=0&limitLines=100&runSeq=2；未知字段、重复字段与非法整数/布尔值会被拒绝。',
-    'configId/runId 也可用顶层同名字段传，顶层与 params 二选一；其余可变字段必须放 params。',
-    '工作区由工具从当前会话自动获取，不接受显式 workspace 参数。',
-  ])
-}
-
-function configHelp() {
-  return helpOf(CONFIG_TOOL_NAME, CONFIG_TOOL_ACTIONS, Object.keys(configParameterSpec()), [
-    'action 是分发键，动作表 required/optional 列是业务字段名。',
-    'params 是 URL 参数格式的可变参数（URLSearchParams）：如 expectedRevision=3 或 configId=c1&label=copy；未知字段、重复字段与非法值会被拒绝。',
-    'config.save 的配置内容对象放 data（必填对象），不要写进 params；configId 也可用顶层同名字段传，顶层与 params 二选一。',
-    '工作区由工具从当前会话自动获取，不接受显式 workspace 参数。',
-  ])
 }
 
 function createRunActionTool(call) {
@@ -377,13 +662,14 @@ function createRunActionTool(call) {
     output: { schema: OUTPUT_SCHEMA, render: renderResult },
     execute: async (args, exec) => {
       const action = args?.action
-      if (!RUN_ACTIONS.has(action)) return invalidParameter('help', 'action', `不认识的动作名: ${action}`)
-      const normalized = normalizeArgs(action, args, RUN_TOP_LEVEL_KEYS[action] ?? [], false)
-      if (normalized.invalid) return normalized.invalid
-      if (action === 'help') return runHelp()
-      const invalid = validateArgs(action, normalized.legacy)
-      if (invalid !== null) return { ok: false, code: invalid.code, parameter: invalid.parameter, message: invalid.message }
-      const result = await call(action, normalized.legacy, exec)
+      const normalized = normalizeActionCall('run', action, args)
+      if (normalized.helpTarget !== undefined) return helpResult('run', normalized.helpTarget)
+      if (normalized.invalid !== undefined) return normalized.invalid
+      if (normalized.validateLegacy === true) {
+        const invalid = validateArgs(action, normalized.call)
+        if (invalid !== null) return remapLegacyInvalid(invalid)
+      }
+      const result = await call(action, normalized.call, exec)
       return action === 'log' ? projectAgentLog(result) : result
     },
   })
@@ -399,13 +685,14 @@ function createConfigActionTool(call) {
     output: { schema: OUTPUT_SCHEMA, render: renderResult },
     execute: async (args, exec) => {
       const action = args?.action
-      if (!CONFIG_ACTIONS.has(action)) return invalidParameter('help', 'action', `不认识的动作名: ${action}`)
-      const normalized = normalizeArgs(action, args, CONFIG_TOP_LEVEL_KEYS[action] ?? [], action === 'config.save', 'config/invalid')
-      if (normalized.invalid) return normalized.invalid
-      if (action === 'help') return configHelp()
-      const invalid = validateArgs(action, normalized.legacy)
-      if (invalid !== null) return { ok: false, code: invalid.code, parameter: invalid.parameter, message: invalid.message }
-      return call(action, normalized.legacy, exec)
+      const normalized = normalizeActionCall('config', action, args)
+      if (normalized.helpTarget !== undefined) return helpResult('config', normalized.helpTarget)
+      if (normalized.invalid !== undefined) return normalized.invalid
+      if (normalized.validateLegacy === true) {
+        const invalid = validateArgs(action, normalized.call)
+        if (invalid !== null) return remapLegacyInvalid(invalid)
+      }
+      return call(action, normalized.call, exec)
     },
   })
 }
