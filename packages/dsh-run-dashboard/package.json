@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-run-dashboard",
   "description": "运行看板:管理工作区运行配置、执行目标与 SDK,支持启动前构建、启停/重启服务、一次性命令、实时日志与历史搜索;配置即 VS Code 任务,Agent 通过 runner_run/runner_config 操作",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {

@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-keep-working",
   "description": "持续工作：运行中按需注入结案提醒，队列为空时恢复未结案或异常中断的回合，支持重启扫描与暂停目标恢复",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {

@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-llm-pi-gateway",
   "description": "官方 PiAiAdapter 会话标记与模型指纹检测:仅经 adapter 装饰器注入 Anthropic 会话标记与 Chat 会话头,并被动观测流式响应模型指纹;「设置 → 模型」provider 编辑卡提供指纹检测与识别历史;不接管/禁用官方 llm-pi-ai,不注册 provider",
-  "version": "0.12.2",
+  "version": "0.13.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {
