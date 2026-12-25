@@ -1224,7 +1224,7 @@ export function apply(ctx, config) {
           const items = selectExpandContext(events)
           const input = buildExpandInput(formatExpandContext(items), original)
           const route = resolveExpandModel({ settings, agents, sessionId, events })
-          if (route === undefined) throw new Error('无法确定扩写模型,请在设置中配置模型')
+          if (route === undefined) throw new Error('无法确定扩写模型,请在扩写悬浮窗选择模型')
           const llm = ctx.get('llm')
           if (!llm || typeof llm.prepareCall !== 'function') throw new Error('模型服务不可用')
           const prepared = await llm.prepareCall({ provider: route.provider, model: route.model }, abort.signal)

@@ -33,7 +33,7 @@ function createManualMutationObserver() {
 // 保留真实 DOM 供 React 客户端渲染;客户端模块在导入时判定 canUseDOM
 function loadOverlayWithDom({
   toast, resizeObserver, reactModule = React, initialStorage, blockStorage = false,
-  withHistoryButton = true, mutationObserver = null,
+  withHistoryButton = true, mutationObserver = null, remoteModels = null,
 } = {}) {
   const toolbar = '<div class="host_tools">'
     + '<button id="host-add" type="button" class="host_add"></button>'
@@ -90,7 +90,11 @@ function loadOverlayWithDom({
       inject: (_name, register) => { register() },
       register: (definition, component) => { slots.push({ definition, component }); return () => {} },
     },
-    inject: () => {},
+    remote: remoteModels ? { models: remoteModels } : undefined,
+    inject: (deps, register) => {
+      if (remoteModels && deps.includes('remote') && deps.includes('remote.models')) register(context)
+      if (context.remote?.session && deps.includes('remote.session')) register(context)
+    },
     on: () => () => {},
     effect: () => {},
   }
@@ -134,7 +138,7 @@ function loadOverlayWithDom({
   }
 }
 
-function makeStore(initial) {
+function makeStore(initial, { setModelResult = true } = {}) {
   let state = initial
   const listeners = new Set()
   let closeCalls = 0
@@ -146,6 +150,8 @@ function makeStore(initial) {
   const focusCalls = []
   const styleCalls = []
   const cancelCalls = []
+  const setModelCalls = []
+  let nextSetModelResult = setModelResult
   return {
     getCloseCalls: () => closeCalls,
     getOpenCalls: () => openCalls,
@@ -156,6 +162,8 @@ function makeStore(initial) {
     getFocusCalls: () => focusCalls,
     getStyleCalls: () => styleCalls,
     getCancelCalls: () => cancelCalls,
+    getSetModelCalls: () => setModelCalls,
+    setSetModelResult: (result) => { nextSetModelResult = result },
     set(patch) {
       state = { ...state, ...patch }
       for (const listener of [...listeners]) listener()
@@ -169,6 +177,10 @@ function makeStore(initial) {
       ensureConfig() {}, open(...args) { openCalls += 1; openArguments.push(args) }, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
       setOriginal() { draftWriteCalls += 1 }, editResult() { draftWriteCalls += 1 },
       expand() {}, setStyle(style) { styleCalls.push(style) },
+      setModel(provider, model) {
+        setModelCalls.push({ provider, model })
+        return Promise.resolve(nextSetModelResult)
+      },
       cancel() { cancelCalls.push(true) }, send() { sendCalls += 1; return false },
       cancelAutoSend() { cancelAutoSendCalls += 1 }, dispose() {},
     },
@@ -204,11 +216,19 @@ function expandSnapshot(overrides = {}) {
     enabled: true, buttonEnabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
     original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
     style: 'simple',
+    modelChoice: null, modelSaving: false,
+    modelCatalog: { status: 'idle', groups: [], error: '' },
     autoSendRemainingMs: 0,
     composerChanged: false, composerPhase: 'plain',
     focusTarget: 'result', focusSeq: 1, focusReason: 'start',
     ...overrides,
   }
+}
+
+function findExpandModelSelect(panel) {
+  const label = [...panel.querySelectorAll('label')]
+    .find((node) => node.textContent.trim() === '扩写模型')
+  return { label, select: label ? label.control : null }
 }
 
 test('扩写悬浮窗与按钮:完成后不抢编辑焦点,Esc 与 Alt+: 在真实 DOM 中按预期工作', async () => {
@@ -1465,6 +1485,338 @@ test('扩写悬浮窗:长模型标识完整保留且不改变焦点、编辑区�
     await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
+  }
+})
+
+test('扩写悬浮窗:模型选择器列出宿主目录,切换与清空只调用控制器', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const sessionModel = { provider: 'provider-session', model: 'model-session' }
+  const override = { provider: 'provider-a', model: 'model-a' }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: { status: 'ready', session: sessionModel, effective: override, source: 'override' },
+    modelChoice: override,
+    modelCatalog: {
+      status: 'ready', error: '',
+      groups: [
+        { id: 'provider-a', name: 'Provider A', models: [{ id: 'model-a', name: 'Model A' }] },
+        {
+          id: 'provider-b',
+          name: 'Provider B',
+          models: [
+            { id: 'model-b', name: 'Model B' },
+            { id: 'model-b2', name: 'Model B2' },
+          ],
+        },
+      ],
+    },
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    const { label, select } = findExpandModelSelect(panel)
+    assert.ok(label && select, '扩写模型必须有可见标签并关联下拉框')
+    assert.ok(label.control === select, '扩写模型标签必须关联到选择器')
+    assert.equal(select.tagName, 'SELECT')
+    assert.equal(select.disabled, false)
+    assert.equal(select.selectedOptions[0]?.textContent, 'Model A', '已保存覆盖必须回显为当前选项')
+    const groups = [...select.querySelectorAll('optgroup')]
+    assert.deepEqual(groups.map((group) => group.label), ['Provider A', 'Provider B'])
+    assert.deepEqual(
+      [...groups[1].querySelectorAll('option')].map((option) => option.textContent),
+      ['Model B', 'Model B2'],
+    )
+    const follow = [...select.options].find((option) => option.textContent.startsWith('跟随当前会话'))
+    assert.ok(follow, '模型选择器必须提供跟随当前会话选项')
+    assert.equal(follow.value, '', '跟随当前会话必须以空值清除覆盖')
+    assert.ok(follow.textContent.includes('provider-session/model-session'),
+      '跟随项应显示当前会话模型标识')
+    const optionB = [...select.options].find((option) => option.textContent === 'Model B')
+    assert.ok(optionB, '目录内模型应出现在选择器中')
+
+    await act(async () => {
+      select.value = optionB.value
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    assert.deepEqual(store.getSetModelCalls(), [{ provider: 'provider-b', model: 'model-b' }])
+    await act(async () => {
+      const current = findExpandModelSelect(panel).select
+      const followOption = [...current.options].find((option) => option.textContent.startsWith('跟随当前会话'))
+      current.value = followOption.value
+      current.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    assert.deepEqual(store.getSetModelCalls(), [
+      { provider: 'provider-b', model: 'model-b' },
+      { provider: '', model: '' },
+    ])
+    assert.equal(store.getSendCalls(), 0, '切换模型不得发送')
+    assert.equal(store.getCancelAutoSendCalls(), 0, '切换模型不得影响自动发送')
+    assert.equal(store.getDraftWriteCalls(), 0, '切换模型不得改写原文或结果')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:模型选择器在生成与保存中禁用,目录状态有明确占位', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const sessionModel = { provider: 'provider-session', model: 'model-session' }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: { status: 'ready', session: sessionModel, effective: sessionModel, source: 'session' },
+    modelChoice: { provider: '', model: '' },
+    modelCatalog: {
+      status: 'ready', error: '',
+      groups: [{ id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] }],
+    },
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    assert.equal(findExpandModelSelect(panel).select.disabled, false)
+
+    await act(async () => { store.set({ phase: 'expanding' }) })
+    assert.equal(findExpandModelSelect(panel).select.disabled, true, '生成中不得切换模型')
+    await act(async () => { store.set({ phase: 'draft', modelSaving: true }) })
+    assert.equal(findExpandModelSelect(panel).select.disabled, true, '保存中不得切换模型')
+    await act(async () => { store.set({ modelSaving: false, modelChoice: null }) })
+    assert.equal(findExpandModelSelect(panel).select.disabled, true, '当前模型未知时不得切换')
+
+    await act(async () => {
+      store.set({
+        modelChoice: { provider: '', model: '' },
+        modelCatalog: { status: 'loading', groups: [], error: '' },
+      })
+    })
+    let select = findExpandModelSelect(panel).select
+    assert.equal(select.disabled, true, '模型目录加载中不得切换')
+    assert.ok([...select.options].some((option) => option.disabled
+      && option.textContent.includes('模型目录加载中')), '模型目录加载中必须有明确占位')
+    assert.equal(select.querySelectorAll('optgroup').length, 0, '加载中不得显示旧模型分组')
+
+    await act(async () => {
+      store.set({ modelCatalog: { status: 'error', groups: [], error: '目录读取失败' } })
+    })
+    select = findExpandModelSelect(panel).select
+    assert.equal(select.disabled, false, '目录失败后仍可切回跟随当前会话')
+    assert.ok([...select.options].some((option) => option.disabled
+      && option.textContent.includes('模型目录加载失败')), '模型目录失败必须有明确占位')
+    assert.equal(select.querySelectorAll('optgroup').length, 0)
+
+    await act(async () => {
+      store.set({ modelCatalog: { status: 'unavailable', groups: [], error: '' } })
+    })
+    select = findExpandModelSelect(panel).select
+    assert.ok([...select.options].some((option) => option.disabled
+      && option.textContent.includes('模型目录不可用')), '宿主无模型目录时必须有降级占位')
+
+    await act(async () => {
+      store.set({ modelCatalog: { status: 'ready', groups: [], error: '' } })
+    })
+    select = findExpandModelSelect(panel).select
+    assert.equal(select.disabled, false)
+    assert.ok([...select.options].some((option) => option.disabled
+      && option.textContent.includes('模型目录暂无可用模型')), '空模型目录必须有明确空态')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:模型信息不可用时仍可选择目录模型', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: { status: 'unavailable', session: null, effective: null, source: 'none' },
+    modelChoice: { provider: '', model: '' },
+    modelCatalog: {
+      status: 'ready', error: '',
+      groups: [{ id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] }],
+    },
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    const select = findExpandModelSelect(panel).select
+    assert.equal(select.disabled, false, '模型信息不可用但目录可用时必须允许选择扩写模型')
+    assert.ok(select.title.includes('当前会话模型不可用'), '模型信息不可用时标题不得停在加载中')
+    assert.equal(select.title.includes('加载中'), false)
+    const optionB = [...select.options].find((option) => option.textContent === 'Model B')
+    assert.ok(optionB, '目录内模型必须可操作')
+
+    await act(async () => {
+      select.value = optionB.value
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      await Promise.resolve()
+    })
+    assert.deepEqual(store.getSetModelCalls(), [{ provider: 'provider-b', model: 'model-b' }])
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:目录外的已保存覆盖仍显示为当前自定义模型', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const sessionModel = { provider: 'provider-session', model: 'model-session' }
+  const override = { provider: 'custom-provider', model: 'org/custom-model' }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: { status: 'ready', session: sessionModel, effective: override, source: 'override' },
+    modelChoice: override,
+    modelCatalog: {
+      status: 'ready', error: '',
+      groups: [{ id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] }],
+    },
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    const select = findExpandModelSelect(panel).select
+    const selected = select.selectedOptions[0]
+    assert.ok(selected, '目录外的覆盖仍必须有当前选项')
+    assert.ok(selected.textContent.includes('custom-provider/org/custom-model'),
+      '目录外覆盖必须显示完整模型标识')
+    assert.ok(selected.textContent.includes('自定义'))
+    assert.deepEqual([...select.querySelectorAll('optgroup')].map((group) => group.label), ['Provider B'])
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:模型切换失败时提示用户且不改写内容或发送', async () => {
+  const toasts = []
+  const { overlay, dom, restore } = loadOverlayWithDom({
+    toast: (...args) => { toasts.push(args) },
+  })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const sessionModel = { provider: 'provider-session', model: 'model-session' }
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    model: { status: 'ready', session: sessionModel, effective: sessionModel, source: 'session' },
+    modelChoice: { provider: '', model: '' },
+    modelCatalog: {
+      status: 'ready', error: '',
+      groups: [{ id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] }],
+    },
+  }), { setModelResult: false })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const panel = document.querySelector('.cx-expand')
+    const select = findExpandModelSelect(panel).select
+    const optionB = [...select.options].find((option) => option.textContent === 'Model B')
+    await act(async () => {
+      select.value = optionB.value
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      await new Promise((resolve) => setImmediate(resolve))
+    })
+    assert.deepEqual(store.getSetModelCalls(), [{ provider: 'provider-b', model: 'model-b' }])
+    assert.ok(toasts.some(([text]) => String(text).includes('切换扩写模型失败')),
+      '模型切换失败必须提示用户')
+    assert.equal(store.getSendCalls(), 0)
+    assert.equal(store.getDraftWriteCalls(), 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:控制器接入宿主模型目录并读取分组', async () => {
+  const sessionModel = { provider: 'provider-session', model: 'model-session' }
+  let catalogCalls = 0
+  const remoteModels = {
+    catalog: async () => {
+      catalogCalls += 1
+      return {
+        ok: true,
+        value: {
+          default: { provider: 'provider-a', model: 'model-a' },
+          routableProviders: ['provider-a'],
+          groups: [{
+            id: 'provider-a',
+            name: 'Provider A',
+            models: [{ id: 'model-a', name: 'Model A' }],
+          }],
+          failures: [],
+        },
+      }
+    },
+  }
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith('/api/context/expand-model')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ session: sessionModel, effective: sessionModel, source: 'session' }),
+      }
+    }
+    throw new Error('未预期的请求: ' + url)
+  }
+  let loaded = null
+  try {
+    loaded = loadOverlayWithDom({ remoteModels })
+    const { controller } = loaded
+    controller.setConfig({ enabled: true })
+    assert.equal(controller.open('s1', {
+      original: '原文',
+      phase: 'plain',
+      inputActions: { setDraft() {}, submit() {} },
+    }), true)
+    for (let tick = 0; tick < 50; tick += 1) {
+      const snap = controller.getSnapshot()
+      if (snap.model.status === 'ready' && snap.modelCatalog.status === 'ready') break
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const snap = controller.getSnapshot()
+    assert.equal(catalogCalls, 1, '打开悬浮窗应读取一次宿主模型目录')
+    assert.equal(snap.modelCatalog.status, 'ready')
+    assert.deepEqual(snap.modelCatalog.groups.map((group) => group.id), ['provider-a'])
+    assert.deepEqual(snap.modelCatalog.groups[0].models.map((entry) => entry.id), ['model-a'])
+    assert.deepEqual(snap.modelChoice, { provider: '', model: '' })
+  } finally {
+    if (loaded) {
+      loaded.controller.dispose()
+      loaded.restore()
+    }
+    globalThis.fetch = previousFetch
   }
 })
 

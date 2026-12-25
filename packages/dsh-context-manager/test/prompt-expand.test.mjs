@@ -341,7 +341,7 @@ function makeStyleStore(initial = {}) {
 }
 
 function makeControllerHarness({
-  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore,
+  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore, loadModelCatalog,
 } = {}) {
   const calls = []
   const writes = []
@@ -351,9 +351,9 @@ function makeControllerHarness({
     submit: () => { actions.push(['submit']) },
   }
   const modelSelection = makeModelFace()
-  const api = async (url) => {
+  const api = async (url, options) => {
     calls.push(url)
-    if (typeof apiImpl === 'function') return apiImpl(url)
+    if (typeof apiImpl === 'function') return apiImpl(url, options)
     if (url.startsWith('/api/context/expand-model')) {
       const ref = { provider: 'test-provider', model: 'test-model' }
       return { session: ref, effective: ref, source: 'session' }
@@ -395,6 +395,7 @@ function makeControllerHarness({
     ...(autoSendDelayMs === undefined ? {} : { autoSendDelayMs }),
     ...(autoSendTickMs === undefined ? {} : { autoSendTickMs }),
     ...(styleStore === undefined ? {} : { styleStore }),
+    ...(loadModelCatalog === undefined ? {} : { loadModelCatalog }),
   })
   return {
     controller, inputActions, writes, actions, calls, sessions: defaultSessions, modelSelection,
@@ -403,6 +404,16 @@ function makeControllerHarness({
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 async function expandToResult({
@@ -909,8 +920,94 @@ test('控制器:模型信息读取失败时进入不可用占位,清除旧值', 
     assert.equal(harness.controller.getSnapshot().model.session, null)
     assert.equal(harness.controller.getSnapshot().model.effective, null)
     assert.equal(harness.controller.getSnapshot().model.source, 'none')
+    assert.deepEqual(harness.controller.getSnapshot().modelChoice, { provider: '', model: '' },
+      '模型信息失败后仍需留下可操作的选择值')
   } finally {
     harness.controller.dispose()
+  }
+})
+
+test('控制器:模型信息为 none 时仍可保存目录模型', async () => {
+  let override = null
+  const configPosts = []
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return override
+          ? { session: null, effective: override, source: 'override' }
+          : { session: null, effective: null, source: 'none' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        const body = JSON.parse(options.body)
+        configPosts.push(body)
+        override = body.provider !== '' && body.model !== ''
+          ? { provider: body.provider, model: body.model }
+          : null
+        return { enabled: true, prompt: '自定义提示词', provider: body.provider, model: body.model }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'unavailable')
+    assert.deepEqual(controller.getSnapshot().modelChoice, { provider: '', model: '' },
+      '无会话模型且无覆盖时必须允许选择新的扩写模型')
+
+    const saved = await controller.setModel('provider-b', 'model-b')
+    assert.equal(saved, true)
+    assert.deepEqual(configPosts, [{ provider: 'provider-b', model: 'model-b' }])
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    const snap = controller.getSnapshot()
+    assert.deepEqual(snap.modelChoice, { provider: 'provider-b', model: 'model-b' })
+    assert.deepEqual(snap.model.effective, { provider: 'provider-b', model: 'model-b' })
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:模型信息读取失败后仍可选择并刷新为覆盖来源', async () => {
+  let failInfo = true
+  let override = null
+  const configPosts = []
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        if (failInfo) throw new Error('模型信息读取失败')
+        return override
+          ? { session: null, effective: override, source: 'override' }
+          : { session: null, effective: null, source: 'none' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        const body = JSON.parse(options.body)
+        configPosts.push(body)
+        override = body.provider !== '' && body.model !== ''
+          ? { provider: body.provider, model: body.model }
+          : null
+        failInfo = false
+        return { enabled: true, prompt: '自定义提示词', provider: body.provider, model: body.model }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'unavailable')
+    assert.deepEqual(controller.getSnapshot().modelChoice, { provider: '', model: '' })
+
+    const saved = await controller.setModel('provider-b', 'model-b')
+    assert.equal(saved, true)
+    assert.deepEqual(configPosts, [{ provider: 'provider-b', model: 'model-b' }])
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    const snap = controller.getSnapshot()
+    assert.deepEqual(snap.modelChoice, { provider: 'provider-b', model: 'model-b' })
+    assert.deepEqual(snap.model.effective, { provider: 'provider-b', model: 'model-b' })
+  } finally {
+    controller.dispose()
   }
 })
 
@@ -945,6 +1042,432 @@ test('控制器:含斜杠模型与模型刷新不改变倒计时、发送与焦�
     assert.ok(snap.autoSendRemainingMs > 0 && snap.autoSendRemainingMs <= remaining, '模型刷新不得取消或重启倒计时')
     assert.deepEqual(actions, [], '模型刷新不得触发发送')
     assert.equal(snap.open, true)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:打开时读取宿主模型目录并把已保存覆盖映射为选择值', async () => {
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  const override = { provider: 'provider-a', model: 'model-a' }
+  let catalogCalls = 0
+  const harness = makeControllerHarness({
+    apiImpl: async (url) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return { session: sessionModel, effective: override, source: 'override' }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: override.provider, model: override.model }
+    },
+    loadModelCatalog: async () => {
+      catalogCalls += 1
+      return {
+        default: sessionModel,
+        routableProviders: ['provider-a', 'provider-b'],
+        groups: [
+          {
+            id: 'provider-a',
+            name: 'Provider A',
+            models: [
+              { id: 'model-a', name: 'Model A', description: 'A' },
+              { id: 'model-a2', name: 'Model A2' },
+            ],
+          },
+          { id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] },
+        ],
+        failures: [],
+      }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    assert.equal(controller.getSnapshot().modelCatalog.status, 'loading')
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    await waitFor(() => controller.getSnapshot().modelCatalog.status === 'ready')
+    const snap = controller.getSnapshot()
+    assert.equal(catalogCalls, 1)
+    assert.deepEqual(snap.modelChoice, override)
+    assert.deepEqual(snap.model.session, sessionModel)
+    assert.equal(snap.model.source, 'override')
+    assert.deepEqual(snap.modelCatalog.groups.map((group) => group.id), ['provider-a', 'provider-b'])
+    assert.deepEqual(snap.modelCatalog.groups[0].models.map((model) => model.id), ['model-a', 'model-a2'])
+    assert.equal(snap.modelCatalog.groups[0].models[0].name, 'Model A')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:选择目录模型后经 expand-config 持久化并更新模型来源', async () => {
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  let override = null
+  const configPosts = []
+  let expandCalls = 0
+  const harness = makeControllerHarness({
+    fetchImpl: async () => {
+      expandCalls += 1
+      throw new Error('切换模型不得触发生成')
+    },
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return override
+          ? { session: sessionModel, effective: override, source: 'override' }
+          : { session: sessionModel, effective: sessionModel, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        const body = JSON.parse(options.body)
+        configPosts.push(body)
+        override = body.provider !== '' && body.model !== ''
+          ? { provider: body.provider, model: body.model }
+          : null
+        return { enabled: true, prompt: '自定义提示词', provider: body.provider, model: body.model }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+    loadModelCatalog: async () => ({
+      groups: [{ id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] }],
+    }),
+  })
+  const { controller, inputActions, writes, actions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    assert.equal(controller.getSnapshot().model.source, 'session')
+    assert.deepEqual(controller.getSnapshot().modelChoice, { provider: '', model: '' })
+
+    const saved = await controller.setModel('provider-b', 'model-b')
+    assert.equal(saved, true)
+    assert.deepEqual(configPosts, [{ provider: 'provider-b', model: 'model-b' }])
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    const snap = controller.getSnapshot()
+    assert.deepEqual(snap.model.effective, { provider: 'provider-b', model: 'model-b' })
+    assert.deepEqual(snap.modelChoice, { provider: 'provider-b', model: 'model-b' })
+    assert.equal(snap.modelSaving, false)
+    assert.equal(snap.phase, 'draft')
+    assert.equal(snap.autoSendRemainingMs, 0)
+    assert.equal(expandCalls, 0)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(actions, [])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:清空扩写模型覆盖后回到跟随会话', async () => {
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  let override = { provider: 'provider-a', model: 'model-a' }
+  const configPosts = []
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return override
+          ? { session: sessionModel, effective: override, source: 'override' }
+          : { session: sessionModel, effective: sessionModel, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        const body = JSON.parse(options.body)
+        configPosts.push(body)
+        override = body.provider !== '' && body.model !== ''
+          ? { provider: body.provider, model: body.model }
+          : null
+        return { enabled: true, prompt: '自定义提示词', provider: body.provider, model: body.model }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    const initialOverride = { provider: 'provider-a', model: 'model-a' }
+    assert.deepEqual(controller.getSnapshot().modelChoice, initialOverride)
+
+    const saved = await controller.setModel('', '')
+    assert.equal(saved, true)
+    assert.deepEqual(configPosts, [{ provider: '', model: '' }])
+    await waitFor(() => controller.getSnapshot().model.source === 'session')
+    const snap = controller.getSnapshot()
+    assert.deepEqual(snap.model.effective, sessionModel)
+    assert.deepEqual(snap.modelChoice, { provider: '', model: '' })
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:模型选择保存失败时回滚到原选择', async () => {
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  const initialOverride = { provider: 'provider-a', model: 'model-a' }
+  const configPosts = []
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return { session: sessionModel, effective: initialOverride, source: 'override' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        configPosts.push(JSON.parse(options.body))
+        throw new Error('保存失败')
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    assert.deepEqual(controller.getSnapshot().modelChoice, initialOverride)
+
+    const saved = await controller.setModel('provider-b', 'model-b')
+    assert.equal(saved, false)
+    assert.deepEqual(configPosts, [{ provider: 'provider-b', model: 'model-b' }])
+    const snap = controller.getSnapshot()
+    assert.deepEqual(snap.modelChoice, initialOverride)
+    assert.equal(snap.modelSaving, false)
+    assert.equal(snap.model.source, 'override')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:保存进行中拒绝并发切换模型', async () => {
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  const target = { provider: 'provider-b', model: 'model-b' }
+  const gate = deferred()
+  let override = null
+  let posts = 0
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return override
+          ? { session: sessionModel, effective: override, source: 'override' }
+          : { session: sessionModel, effective: sessionModel, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        posts += 1
+        const body = JSON.parse(options.body)
+        await gate.promise
+        override = body.provider !== '' && body.model !== ''
+          ? { provider: body.provider, model: body.model }
+          : null
+        return { enabled: true, prompt: '自定义提示词', provider: body.provider, model: body.model }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+
+    const pending = controller.setModel(target.provider, target.model)
+    assert.equal(controller.getSnapshot().modelSaving, true)
+    assert.deepEqual(controller.getSnapshot().modelChoice, target)
+    const concurrent = await controller.setModel('provider-c', 'model-c')
+    assert.equal(concurrent, false)
+    assert.equal(posts, 1)
+
+    gate.resolve()
+    assert.equal(await pending, true)
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    const snap = controller.getSnapshot()
+    assert.equal(snap.modelSaving, false)
+    assert.deepEqual(snap.modelChoice, target)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:不完整模型标识不发起保存', async () => {
+  let posts = 0
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        posts += 1
+        return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    const follow = { provider: '', model: '' }
+    assert.deepEqual(controller.getSnapshot().modelChoice, follow)
+
+    assert.equal(await controller.setModel('provider-b', ''), false)
+    assert.equal(posts, 0)
+    assert.deepEqual(controller.getSnapshot().modelChoice, follow)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:扩写生成中拒绝切换模型', async () => {
+  const stream = controllableStream()
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  let posts = 0
+  const harness = makeControllerHarness({
+    fetchImpl: async () => stream.response,
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        return { session: sessionModel, effective: sessionModel, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        posts += 1
+        return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    controller.expand()
+    assert.equal(controller.getSnapshot().phase, 'expanding')
+
+    assert.equal(await controller.setModel('provider-b', 'model-b'), false)
+    assert.equal(posts, 0)
+    assert.equal(controller.getSnapshot().modelSaving, false)
+    assert.deepEqual(controller.getSnapshot().modelChoice, { provider: '', model: '' })
+    stream.close()
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:宿主无模型目录服务时打开与扩写仍可用', async () => {
+  const harness = makeControllerHarness()
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    assert.equal(controller.getSnapshot().modelCatalog.status, 'unavailable')
+    assert.deepEqual(controller.getSnapshot().modelCatalog.groups, [])
+    assert.deepEqual(controller.getSnapshot().modelChoice, { provider: '', model: '' })
+
+    controller.expand()
+    await waitFor(() => controller.getSnapshot().phase === 'result')
+    assert.equal(controller.getSnapshot().result, '扩写结果')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:模型目录加载器返回空时降级为不可用', async () => {
+  const harness = makeControllerHarness({
+    loadModelCatalog: () => null,
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    await waitFor(() => controller.getSnapshot().modelCatalog.status === 'unavailable')
+    const snap = controller.getSnapshot()
+    assert.equal(snap.open, true)
+    assert.deepEqual(snap.modelCatalog.groups, [])
+    assert.deepEqual(snap.modelChoice, { provider: '', model: '' })
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:模型目录加载失败时进入错误态且不阻塞打开', async () => {
+  const harness = makeControllerHarness({
+    loadModelCatalog: async () => { throw new Error('目录读取失败') },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    await waitFor(() => controller.getSnapshot().modelCatalog.status === 'error')
+    const snap = controller.getSnapshot()
+    assert.equal(snap.open, true)
+    assert.equal(snap.modelCatalog.error, '目录读取失败')
+    assert.deepEqual(snap.modelCatalog.groups, [])
+    assert.deepEqual(snap.modelChoice, { provider: '', model: '' })
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:关闭后忽略迟到的模型目录响应', async () => {
+  const gate = deferred()
+  const harness = makeControllerHarness({
+    loadModelCatalog: () => gate.promise,
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    assert.equal(controller.getSnapshot().modelCatalog.status, 'loading')
+    controller.close()
+    gate.resolve({
+      groups: [{ id: 'provider-b', name: 'Provider B', models: [{ id: 'model-b', name: 'Model B' }] }],
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    const snap = controller.getSnapshot()
+    assert.equal(snap.open, false)
+    assert.notEqual(snap.modelCatalog.status, 'ready')
+    assert.deepEqual(snap.modelCatalog.groups, [])
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:重开会话后忽略旧会话保存失败的回滚', async () => {
+  const sessionModel = { provider: 'session-provider', model: 'session-model' }
+  const initialOverride = { provider: 'provider-a', model: 'model-a' }
+  const gate = deferred()
+  const harness = makeControllerHarness({
+    apiImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const requestedSession = new URL(url, 'http://localhost').searchParams.get('sessionId')
+        return requestedSession === 's1'
+          ? { session: sessionModel, effective: initialOverride, source: 'override' }
+          : { session: sessionModel, effective: sessionModel, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options.method === 'POST') {
+        await gate.promise
+        throw new Error('保存失败')
+      }
+      return { enabled: true, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  const { controller, inputActions } = harness
+  try {
+    controller.setConfig({ enabled: true })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.source === 'override')
+    assert.deepEqual(controller.getSnapshot().modelChoice, initialOverride)
+
+    const pending = controller.setModel('provider-b', 'model-b')
+    controller.close()
+    controller.open('s2', { original: '原文', phase: 'plain', inputActions })
+    await waitFor(() => controller.getSnapshot().model.status === 'ready')
+    assert.deepEqual(controller.getSnapshot().modelChoice, { provider: '', model: '' })
+
+    gate.reject(new Error('保存失败'))
+    assert.equal(await pending, false)
+    await new Promise((resolve) => setImmediate(resolve))
+    const snap = controller.getSnapshot()
+    assert.equal(snap.sessionId, 's2')
+    assert.deepEqual(snap.modelChoice, { provider: '', model: '' })
+    assert.equal(snap.modelSaving, false)
   } finally {
     controller.dispose()
   }

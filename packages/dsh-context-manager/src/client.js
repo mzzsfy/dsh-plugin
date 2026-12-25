@@ -300,8 +300,13 @@ const CSS = [
   '.cx-expand__close:hover { background:var(--cx-hover); color:var(--cx-text); }',
   '.cx-expand__close:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
   '.cx-expand__body { display:flex; flex-direction:column; gap:12px; min-height:0; overflow-y:auto; padding-right:2px; }',
-  '.cx-expand__style { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }',
-  '.cx-expand__style-label { color:var(--cx-text-sub); font-size:12px; line-height:18px; flex:none; }',
+  '.cx-expand__control-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; min-width:0; }',
+  '.cx-expand__control-label { color:var(--cx-text-sub); font-size:12px; line-height:18px; flex:none; }',
+  '.cx-expand__model-select { flex:1 1 220px; min-width:0; max-width:100%; box-sizing:border-box; min-height:28px;',
+  '  padding:0 8px; border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
+  '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:12px; line-height:18px; }',
+  '.cx-expand__model-select:focus { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
+  '.cx-expand__model-select:disabled { opacity:.5; cursor:not-allowed; }',
   '.cx-expand__style-options { display:flex; flex-wrap:wrap; gap:6px; padding:2px;',
   '  border-radius:var(--cx-radius-sm); background:var(--cx-bg-muted); }',
   '.cx-expand__pill { appearance:none; box-sizing:border-box; min-height:28px; padding:0 10px;',
@@ -344,11 +349,6 @@ const CSS = [
   '.cx-group__children + .cx-expand-config { margin-top:4px; padding-top:12px; border-top:.5px solid var(--cx-border); }',
   '.cx-expand-config__field { display:flex; flex-direction:column; gap:4px; }',
   '.cx-expand-config__label { color:var(--cx-text-sub); font-size:13px; line-height:20px; }',
-  '.cx-expand-config__help { color:var(--cx-text-dim); font-size:12px; line-height:18px; }',
-  '.cx-expand-config__input { box-sizing:border-box; width:100%; min-height:30px; padding:0 8px;',
-  '  border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
-  '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:12px; line-height:18px; }',
-  '.cx-expand-config__input:focus { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
   '.cx-expand-config__textarea { box-sizing:border-box; width:100%; min-height:96px; resize:vertical; padding:6px 8px;',
   '  border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
   '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:12px; line-height:18px; }',
@@ -2872,6 +2872,7 @@ const EXPAND_ANCHOR_FLAG = 'data-cx-expand-anchor'
 const EXPAND_BUSY_TITLE = '输入框处理中,暂不能扩写'
 const EXPAND_ORIGINAL_ID = 'cx-expand-original'
 const EXPAND_RESULT_ID = 'cx-expand-result'
+const EXPAND_MODEL_SELECT_ID = 'cx-expand-model-select'
 const EXPAND_STYLE_SIMPLE = 'simple'
 const EXPAND_STYLE_DETAILED = 'detailed'
 const EXPAND_STYLE_OPTIONS = [
@@ -3049,6 +3050,7 @@ function createExpandController({
   autoSendDelayMs = EXPAND_AUTO_SEND_DELAY_MS,
   autoSendTickMs = EXPAND_AUTO_SEND_TICK_MS,
   styleStore = resolveExpandStyleStore(),
+  loadModelCatalog = null,
 }) {
   const autoSendDelay = Number.isFinite(autoSendDelayMs) && autoSendDelayMs > 0
     ? autoSendDelayMs
@@ -3065,6 +3067,8 @@ function createExpandController({
     showResult: false, resultStale: false,
     stopped: false, style: readStoredExpandStyle(styleStore),
     model: { status: 'unavailable', session: null, effective: null, source: 'none' },
+    modelChoice: null, modelSaving: false,
+    modelCatalog: { status: 'idle', groups: [], error: '' },
     composerChanged: false, composerPhase: 'plain',
     autoSendRemainingMs: 0,
     focusTarget: 'original', focusSeq: 0, focusReason: '',
@@ -3072,6 +3076,8 @@ function createExpandController({
   let requestAbort = null
   let requestSeq = 0
   let modelSeq = 0
+  let modelCatalogSeq = 0
+  let modelWriteSeq = 0
   let modelWatchOff = null
   let composer = null
   let autoSendTimer = null
@@ -3184,6 +3190,37 @@ function createExpandController({
     return { status: 'ready', session, effective, source }
   }
 
+  function normalizeExpandModelCatalog(payload) {
+    const groups = payload && Array.isArray(payload.groups) ? payload.groups : []
+    return groups.flatMap((group) => {
+      if (!group || typeof group.id !== 'string') return []
+      const id = group.id.trim()
+      if (id === '') return []
+      const models = Array.isArray(group.models)
+        ? group.models.flatMap((entry) => {
+            if (!entry || typeof entry.id !== 'string') return []
+            const modelId = entry.id.trim()
+            if (modelId === '') return []
+            const name = typeof entry.name === 'string' && entry.name.trim() !== ''
+              ? entry.name.trim()
+              : modelId
+            return [{ id: modelId, name }]
+          })
+        : []
+      if (models.length === 0) return []
+      const name = typeof group.name === 'string' && group.name.trim() !== ''
+        ? group.name.trim()
+        : id
+      return [{ id, name, models }]
+    })
+  }
+
+  function modelChoiceFromInfo(info) {
+    return info && info.source === 'override' && info.effective !== null
+      ? { provider: info.effective.provider, model: info.effective.model }
+      : { provider: '', model: '' }
+  }
+
   function stopModelWatch() {
     modelSeq += 1
     if (modelWatchOff !== null) {
@@ -3204,11 +3241,21 @@ function createExpandController({
     api(modelUrl + '?sessionId=' + encodeURIComponent(sessionId), { cache: 'no-store' })
       .then((payload) => {
         if (seq !== modelSeq || !state.open || state.sessionId !== sessionId) return
-        patch({ model: normalizeModelInfo(payload) })
+        const info = normalizeModelInfo(payload)
+        patch(state.modelSaving
+          ? { model: info }
+          : { model: info, modelChoice: modelChoiceFromInfo(info) })
       })
       .catch(() => {
         if (seq !== modelSeq || !state.open || state.sessionId !== sessionId) return
-        patch({ model: unavailableModelInfo() })
+        if (state.modelSaving) {
+          patch({ model: unavailableModelInfo() })
+          return
+        }
+        patch({
+          model: unavailableModelInfo(),
+          modelChoice: state.modelChoice === null ? { provider: '', model: '' } : state.modelChoice,
+        })
       })
   }
 
@@ -3228,6 +3275,74 @@ function createExpandController({
       }
     }
     refreshModelInfo(sessionId)
+  }
+
+  function refreshModelCatalog() {
+    if (!state.open) return
+    const seq = ++modelCatalogSeq
+    if (typeof loadModelCatalog !== 'function') {
+      patch({ modelCatalog: { status: 'unavailable', groups: [], error: '' } })
+      return
+    }
+    patch({ modelCatalog: { status: 'loading', groups: [], error: '' } })
+    let pending
+    try {
+      pending = loadModelCatalog()
+    } catch (error) {
+      if (seq === modelCatalogSeq && state.open) {
+        patch({
+          modelCatalog: { status: 'error', groups: [], error: expandErrorText(error) },
+        })
+      }
+      return
+    }
+    Promise.resolve(pending).then((payload) => {
+      if (seq !== modelCatalogSeq || !state.open) return
+      if (payload === null || payload === undefined) {
+        patch({ modelCatalog: { status: 'unavailable', groups: [], error: '' } })
+        return
+      }
+      patch({
+        modelCatalog: {
+          status: 'ready',
+          groups: normalizeExpandModelCatalog(payload),
+          error: '',
+        },
+      })
+    }).catch((error) => {
+      if (seq !== modelCatalogSeq || !state.open) return
+      patch({
+        modelCatalog: { status: 'error', groups: [], error: expandErrorText(error) },
+      })
+    })
+  }
+
+  async function setModel(provider, model) {
+    const nextProvider = typeof provider === 'string' ? provider.trim() : ''
+    const nextModel = typeof model === 'string' ? model.trim() : ''
+    if ((nextProvider === '') !== (nextModel === '')) return false
+    if (!state.open || state.phase === 'expanding' || state.modelSaving) return false
+    const nextChoice = nextProvider === ''
+      ? { provider: '', model: '' }
+      : { provider: nextProvider, model: nextModel }
+    const previousChoice = state.modelChoice
+    const writeSeq = modelWriteSeq
+    patch({ modelChoice: nextChoice, modelSaving: true })
+    try {
+      await api(EXPAND_CONFIG_URL, {
+        method: 'POST',
+        body: JSON.stringify({ provider: nextChoice.provider, model: nextChoice.model }),
+      })
+    } catch {
+      if (writeSeq === modelWriteSeq && state.open) {
+        patch({ modelChoice: previousChoice, modelSaving: false })
+      }
+      return false
+    }
+    if (writeSeq !== modelWriteSeq || !state.open) return true
+    patch({ modelSaving: false })
+    refreshModelInfo(state.sessionId)
+    return true
   }
 
   function setConfig(payload) {
@@ -3275,6 +3390,7 @@ function createExpandController({
     if (snapshot && snapshot.subagent) return false
     const title = row && row.displayTitle ? row.displayTitle : sessionId
     requestSeq += 1
+    modelWriteSeq += 1
     abortInFlight()
     clearAutoSendTimer()
     const originalAtOpen = typeof options.original === 'string' ? options.original : ''
@@ -3291,12 +3407,15 @@ function createExpandController({
       showResult: false, resultStale: false,
       stopped: false,
       model: { status: 'loading', session: null, effective: null, source: 'none' },
+      modelChoice: null, modelSaving: false,
+      modelCatalog: { status: 'idle', groups: [], error: '' },
       composerChanged: false, composerPhase,
       autoSendRemainingMs: 0,
       focusTarget: 'original', focusSeq: state.focusSeq + 1, focusReason: 'open',
     }
     publish()
     beginModelWatch(sessionId)
+    refreshModelCatalog()
     return true
   }
 
@@ -3328,6 +3447,8 @@ function createExpandController({
 
   function close(focusComposer = false) {
     requestSeq += 1
+    modelCatalogSeq += 1
+    modelWriteSeq += 1
     abortInFlight()
     stopModelWatch()
     clearAutoSendTimer()
@@ -3339,6 +3460,8 @@ function createExpandController({
       showResult: false, resultStale: false,
       stopped: false,
       model: unavailableModelInfo(),
+      modelChoice: null, modelSaving: false,
+      modelCatalog: { status: 'idle', groups: [], error: '' },
       composerChanged: false, composerPhase: 'plain',
       autoSendRemainingMs: 0,
       focusTarget: focusComposer ? 'composer' : 'original',
@@ -3508,6 +3631,8 @@ function createExpandController({
 
   function dispose() {
     requestSeq += 1
+    modelCatalogSeq += 1
+    modelWriteSeq += 1
     abortInFlight()
     stopModelWatch()
     clearAutoSendTimer()
@@ -3521,7 +3646,7 @@ function createExpandController({
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    ensureConfig, setConfig, open, close, focus, syncComposer, setOriginal, editResult, setStyle,
+    ensureConfig, setConfig, open, close, focus, syncComposer, setOriginal, editResult, setStyle, setModel,
     expand, cancel, send, cancelAutoSend, dispose,
   }
 }
@@ -3855,6 +3980,37 @@ function formatModelRef(value) {
   const provider = value.provider.trim()
   const model = value.model.trim()
   return provider !== '' && model !== '' ? provider + '/' + model : ''
+}
+
+function expandModelChoiceValue(value) {
+  if (!value || typeof value.provider !== 'string' || typeof value.model !== 'string') return ''
+  const provider = value.provider.trim()
+  const model = value.model.trim()
+  return provider !== '' && model !== '' ? JSON.stringify([provider, model]) : ''
+}
+
+function parseExpandModelChoice(value) {
+  if (value === '') return { provider: '', model: '' }
+  if (typeof value !== 'string') return null
+  try {
+    const parsed = JSON.parse(value)
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null
+    const provider = typeof parsed[0] === 'string' ? parsed[0].trim() : ''
+    const model = typeof parsed[1] === 'string' ? parsed[1].trim() : ''
+    return provider !== '' && model !== '' ? { provider, model } : null
+  } catch {
+    return null
+  }
+}
+
+function expandModelInCatalog(groups, value) {
+  if (!Array.isArray(groups)) return false
+  if (!value || typeof value.provider !== 'string' || typeof value.model !== 'string') return false
+  const provider = value.provider.trim()
+  const model = value.model.trim()
+  if (provider === '' || model === '') return true
+  return groups.some((group) => group && group.id === provider
+    && Array.isArray(group.models) && group.models.some((entry) => entry && entry.id === model))
 }
 
 function countExpandCharacters(value) {
@@ -4203,6 +4359,68 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
     else if (modelInfo.source === 'history') modelDetail = '最近请求回退 ' + modelEffective
     else if (modelSession === '') modelDetail = '扩写模型 ' + modelEffective
   }
+  const modelCatalog = snap.modelCatalog && typeof snap.modelCatalog === 'object'
+    ? snap.modelCatalog
+    : { status: 'idle', groups: [], error: '' }
+  const modelGroups = Array.isArray(modelCatalog.groups) ? modelCatalog.groups : []
+  const modelChoice = snap.modelChoice && typeof snap.modelChoice === 'object' ? snap.modelChoice : null
+  const modelChoiceValue = expandModelChoiceValue(modelChoice)
+  const modelCatalogLoading = modelCatalog.status === 'loading'
+  const canChangeModel = !expanding && !snap.modelSaving
+    && modelChoice !== null && !modelCatalogLoading
+  const modelOptions = [
+    h('option', {
+      key: 'follow',
+      value: '',
+    }, modelSession === '' ? '跟随当前会话' : '跟随当前会话（' + modelSession + '）'),
+  ]
+  if (modelChoiceValue !== '' && !expandModelInCatalog(modelGroups, modelChoice)) {
+    modelOptions.push(h('option', { key: 'custom', value: modelChoiceValue },
+      formatModelRef(modelChoice) + '（自定义）'))
+  }
+  if (modelCatalog.status === 'loading') {
+    modelOptions.push(h('option', { key: 'catalog-loading', disabled: true }, '模型目录加载中…'))
+  } else if (modelCatalog.status === 'error') {
+    modelOptions.push(h('option', { key: 'catalog-error', disabled: true }, '模型目录加载失败,请关闭后重试'))
+  } else if (modelCatalog.status === 'unavailable') {
+    modelOptions.push(h('option', { key: 'catalog-unavailable', disabled: true }, '模型目录不可用'))
+  } else if (modelCatalog.status === 'ready' && modelGroups.length === 0) {
+    modelOptions.push(h('option', { key: 'catalog-empty', disabled: true }, '模型目录暂无可用模型'))
+  }
+  for (const group of modelGroups) {
+    modelOptions.push(h('optgroup', {
+      key: 'provider:' + group.id,
+      label: group.name || group.id,
+    }, group.models.map((entry) => h('option', {
+      key: group.id + ':' + entry.id,
+      value: expandModelChoiceValue({ provider: group.id, model: entry.id }),
+    }, entry.name || entry.id))))
+  }
+  const modelSelectTitle = snap.modelSaving
+    ? '正在保存扩写模型'
+    : modelChoice === null
+      ? '扩写模型信息加载中'
+      : modelCatalog.status === 'loading'
+        ? '模型目录加载中'
+        : modelCatalog.status === 'error'
+          ? '模型目录加载失败: ' + (modelCatalog.error || '请关闭后重试')
+          : modelCatalog.status === 'unavailable'
+            ? '模型目录不可用'
+            : modelCatalog.status === 'ready' && modelGroups.length === 0
+              ? '模型目录暂无可用模型'
+              : modelInfo.status === 'unavailable'
+                ? '当前会话模型不可用,请选择扩写模型'
+                : modelChoiceValue === ''
+                  ? '跟随当前会话模型' + (modelSession === '' ? '' : ': ' + modelSession)
+                  : '下次扩写使用: ' + formatModelRef(modelChoice)
+  const selectModel = (event) => {
+    const next = parseExpandModelChoice(event.target.value)
+    if (next === null) return
+    Promise.resolve(controller.setModel(next.provider, next.model)).then(
+      (saved) => { if (!saved) toast('切换扩写模型失败', { kind: 'error' }) },
+      () => toast('切换扩写模型失败', { kind: 'error' }),
+    )
+  }
   const canSend = snap.phase === 'result' && snap.result.trim() !== '' && !snap.composerChanged && composerReady
   const canExpand = !expanding && snap.original.trim() !== ''
   const canCopy = !expanding && snap.result.trim() !== ''
@@ -4312,9 +4530,9 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
     : null
 
   const styleRow = h('div', {
-    className: 'cx-expand__style', role: 'group', 'aria-label': '扩写风格',
+    className: 'cx-expand__control-row', role: 'group', 'aria-label': '扩写风格',
   },
-    h('span', { className: 'cx-expand__style-label' }, '扩写风格'),
+    h('span', { className: 'cx-expand__control-label' }, '扩写风格'),
     h('div', { className: 'cx-expand__style-options' },
       EXPAND_STYLE_OPTIONS.map((option) => h('button', {
         key: option.id,
@@ -4325,6 +4543,20 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
         onClick: () => controller.setStyle(option.id),
       }, option.label)),
     ),
+  )
+  const modelSelectRow = h('div', { className: 'cx-expand__control-row' },
+    h('label', {
+      className: 'cx-expand__control-label',
+      htmlFor: EXPAND_MODEL_SELECT_ID,
+    }, '扩写模型'),
+    h('select', {
+      id: EXPAND_MODEL_SELECT_ID,
+      className: 'cx-expand__model-select',
+      value: modelChoiceValue,
+      disabled: !canChangeModel,
+      title: modelSelectTitle,
+      onChange: selectModel,
+    }, modelOptions),
   )
   const modelTitle = modelDetail === '' ? modelValue : modelValue + ' ' + modelDetail
   const modelRow = h('div', { className: 'cx-expand__model', title: modelTitle },
@@ -4368,7 +4600,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
         onClick: closeWithFocus,
       }, '关闭'),
     ),
-    h('div', { className: 'cx-expand__body' }, styleRow, originalSection, resultSection),
+    h('div', { className: 'cx-expand__body' }, modelSelectRow, styleRow, originalSection, resultSection),
     snap.error !== '' ? h('div', { className: 'cx-expand__error', role: 'alert' }, snap.error) : null,
     h('div', { className: 'cx-expand__footer' },
       status !== '' ? h('div', { className: 'cx-expand__status', 'aria-live': 'polite' },
@@ -4456,8 +4688,6 @@ const ExpandButtonSwitchRow = switchRow(EXPAND_CONFIG_URL, '输入框扩写图�
 function ExpandConfigRow() {
   const [loaded, setLoaded] = useState(false)
   const [prompt, setPrompt] = useState('')
-  const [provider, setProvider] = useState('')
-  const [model, setModel] = useState('')
   const [saving, setSaving] = useState(false)
   useEffect(() => {
     let alive = true
@@ -4465,8 +4695,6 @@ function ExpandConfigRow() {
       .then((payload) => {
         if (!alive || !payload) return
         setPrompt(typeof payload.prompt === 'string' ? payload.prompt : '')
-        setProvider(typeof payload.provider === 'string' ? payload.provider : '')
-        setModel(typeof payload.model === 'string' ? payload.model : '')
         setLoaded(true)
       })
       .catch(() => {})
@@ -4474,7 +4702,7 @@ function ExpandConfigRow() {
   }, [])
   const save = () => {
     setSaving(true)
-    api(EXPAND_CONFIG_URL, { method: 'POST', body: JSON.stringify({ prompt, provider, model }) })
+    api(EXPAND_CONFIG_URL, { method: 'POST', body: JSON.stringify({ prompt }) })
       .then(() => toast('扩写配置已保存'))
       .catch((error) => toast('保存失败: ' + expandErrorText(error), { kind: 'error' }))
       .finally(() => setSaving(false))
@@ -4489,32 +4717,6 @@ function ExpandConfigRow() {
         value: prompt,
         onChange: (event) => setPrompt(event.target.value),
       }),
-    ),
-    h('div', { className: 'cx-expand-config__field' },
-      h('label', { className: 'cx-expand-config__label', htmlFor: 'cx-expand-provider' }, '扩写模型 provider'),
-      h('input', {
-        id: 'cx-expand-provider',
-        className: 'cx-expand-config__input',
-        value: provider,
-        placeholder: '留空使用目标会话当前模型',
-        'aria-describedby': 'cx-expand-route-help',
-        onChange: (event) => setProvider(event.target.value),
-      }),
-    ),
-    h('div', { className: 'cx-expand-config__field' },
-      h('label', { className: 'cx-expand-config__label', htmlFor: 'cx-expand-model' }, '扩写模型 id'),
-      h('input', {
-        id: 'cx-expand-model',
-        className: 'cx-expand-config__input',
-        value: model,
-        placeholder: '留空使用目标会话当前模型',
-        'aria-describedby': 'cx-expand-route-help',
-        onChange: (event) => setModel(event.target.value),
-      }),
-      h('span', {
-        id: 'cx-expand-route-help',
-        className: 'cx-expand-config__help',
-      }, 'provider 与模型 id 需同时填写,留空任一使用目标会话当前模型'),
     ),
     h('div', { className: 'cx-expand-config__actions' },
       h('button', {
@@ -4570,15 +4772,20 @@ function ContextPanel() {
 }
 
     return {
-      // 主 inject 只声明历史/撤回/设置卡/克隆/扩写共用的服务面;remote.session 只是
-      // fork 的锚点通道,点分声明放进 apply 内独立的 ctx.inject 子面——旧宿主
-      // 缺该 namespace 时只有 fork 不注册,历史浮层/设置卡/复制/克隆照常工作
+      // 主 inject 只声明历史/撤回/设置卡/克隆/扩写共用的服务面;fork 的
+      // remote.session、模型目录的 remote + remote.models 放进 apply 内独立的
+      // ctx.inject 子面——旧宿主缺对应 namespace 时只有对应能力降级,其余照常工作
       inject: ['slots', 'sessions', 'workspaces', 'uiWorkspace'],
       apply(ctx) {
         const uiWorkspace = ctx.get('uiWorkspace')
         const sessions = ctx.get('sessions')
         const workspaces = ctx.get('workspaces')
-        const expandController = createExpandController({ sessions, modelUrl: EXPAND_MODEL_URL })
+        let remoteModelCatalogLoader = null
+        const expandController = createExpandController({
+          sessions,
+          modelUrl: EXPAND_MODEL_URL,
+          loadModelCatalog: () => (remoteModelCatalogLoader === null ? null : remoteModelCatalogLoader()),
+        })
         ctx.effect(() => () => expandController.dispose(), 'context-manager expand controller')
         // 分叉动作通道:分叉本体只依赖 sessions.fork;open 仅是分叉成功后打开
         // 子会话的收尾动作(失败单独吞掉,警告日志),缺失时条件执行——各代宿主
@@ -4785,6 +4992,22 @@ function ContextPanel() {
         ctx.inject(['remote.session'], (sessionCtx) => {
           const remoteSession = sessionCtx && sessionCtx.remote ? sessionCtx.remote.session : undefined
           if (remoteSession) registerFork(sessionCtx, remoteSession)
+        })
+
+        // 扩写模型目录:宿主模型选择器的权威目录;remote.models 缺失或未挂载时,
+        // 悬浮窗保留跟随会话与既有覆盖,不阻断其余扩写能力
+        ctx.inject(['remote', 'remote.models'], (modelsCtx) => {
+          const remoteModels = modelsCtx && modelsCtx.remote ? modelsCtx.remote.models : undefined
+          if (!remoteModels || typeof remoteModels.catalog !== 'function') return
+          remoteModelCatalogLoader = async () => {
+            const result = await remoteModels.catalog()
+            if (!result || !result.ok) {
+              throw new Error(result && result.error && result.error.message
+                ? result.error.message
+                : '模型目录不可用')
+            }
+            return result.value
+          }
         })
 
         // 标题栏复制 sessionId 入口:官方 conversation.session.header.actions 插槽

@@ -80,6 +80,16 @@ test('inject 分层:主 inject 不绑定 remote.session,点分子面独立注入
   assert.ok(CLIENT_SRC.includes("ctx.inject(['remote.session']"), 'fork 应以点分子面 inject 等待 remote.session 就绪')
 })
 
+test('inject 分层:模型目录经点分子面注入,不绑定主 inject', () => {
+  const declared = CLIENT_SRC.match(/inject: \[([^\]]*)\]/)
+  assert.ok(declared, 'client.js 缺主 inject 声明')
+  const names = declared[1].split(',').map((item) => item.trim().replace(/'/g, '')).filter(Boolean)
+  assert.ok(!names.includes('remote.models'), 'remote.models 不得进入主 inject(缺失会拖垮其余功能)')
+  assert.ok(!names.includes('remote'), 'remote 不得进入主 inject(缺失会拖垮其余功能)')
+  assert.ok(CLIENT_SRC.includes("ctx.inject(['remote', 'remote.models']"),
+    '模型选择器应在子面同时声明 remote 与 remote.models,等待宿主目录就绪')
+})
+
 test('Given sessions 服务与 remote.session.follow 齐备, When apply, Then 注册 fork dock 条目', () => {
   const { entry } = findForkEntry({ remoteSession: EMPTY_FOLLOW })
   assert.ok(entry, 'fork dock 条目未注册')

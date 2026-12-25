@@ -131,7 +131,7 @@ async function mountAndOpen(loaded) {
   }
 }
 
-test('设置页:九个开关按四组排列并保留全部扩写配置', async () => {
+test('设置页:九个开关按四组排列,扩写配置只保留提示词', async () => {
   const loaded = loadSettingsWithDom()
   let mounted
   try {
@@ -180,20 +180,18 @@ test('设置页:九个开关按四组排列并保留全部扩写配置', async (
 
     await waitFor(() => document.getElementById('cx-expand-prompt'), '扩写配置字段未加载')
     assert.equal(document.getElementById('cx-expand-prompt').value, '系统提示词')
-    assert.equal(document.getElementById('cx-expand-provider').value, 'provider-a')
-    assert.equal(document.getElementById('cx-expand-model').value, 'model-b')
     assert.equal(document.querySelector('label[for="cx-expand-prompt"]')?.textContent, '扩写提示词')
-    assert.equal(document.querySelector('label[for="cx-expand-provider"]')?.textContent, '扩写模型 provider')
-    assert.equal(document.querySelector('label[for="cx-expand-model"]')?.textContent, '扩写模型 id')
-    assert.equal(document.querySelectorAll('.cx-expand-config__help').length, 1)
-    assert.equal(document.querySelector('.cx-expand-config__help')?.textContent,
-      'provider 与模型 id 需同时填写,留空任一使用目标会话当前模型')
-    assert.equal(document.getElementById('cx-expand-provider')?.getAttribute('aria-describedby'), 'cx-expand-route-help')
-    assert.equal(document.getElementById('cx-expand-model')?.getAttribute('aria-describedby'), 'cx-expand-route-help')
-    assert.equal(document.getElementById('cx-expand-route-help')?.textContent,
-      'provider 与模型 id 需同时填写,留空任一使用目标会话当前模型')
+    assert.ok(document.getElementById('cx-expand-provider') === null,
+      '设置页不得再出现模型 provider 输入')
+    assert.ok(document.getElementById('cx-expand-model') === null,
+      '设置页不得再出现模型 id 输入')
+    assert.ok(document.querySelector('label[for="cx-expand-provider"]') === null)
+    assert.ok(document.querySelector('label[for="cx-expand-model"]') === null)
+    assert.ok(document.getElementById('cx-expand-route-help') === null)
+    assert.equal(document.querySelectorAll('.cx-expand-config__help').length, 0, '旧的模型填写说明必须移除')
     assert.equal(document.querySelector('.cx-expand-config__btn')?.textContent, '保存扩写配置')
-    assert.equal(document.querySelectorAll('.cx-expand-config textarea, .cx-expand-config input').length, 3)
+    assert.equal(document.querySelectorAll('.cx-expand-config textarea, .cx-expand-config input').length, 1,
+      '扩写配置只保留提示词输入')
     assert.ok(document.querySelectorAll('.cx-group')[3].querySelector('.cx-expand-config'),
       '扩写配置必须归在提示词扩写组内')
   } finally {
@@ -202,7 +200,7 @@ test('设置页:九个开关按四组排列并保留全部扩写配置', async (
   }
 })
 
-test('设置页:扩写开关默认勾选,可关闭并保存扩写配置', async () => {
+test('设置页:扩写开关默认勾选,保存扩写提示词只提交 prompt', async () => {
   const loaded = loadSettingsWithDom()
   let mounted
   try {
@@ -226,7 +224,7 @@ test('设置页:扩写开关默认勾选,可关闭并保存扩写配置', async 
     '保存扩写配置未提交')
     const saved = loaded.requests.find((request) => request.url === EXPAND_CONFIG_URL
       && request.method === 'POST' && request.body && Object.hasOwn(request.body, 'prompt'))
-    assert.deepEqual(saved.body, { prompt: '系统提示词', provider: 'provider-a', model: 'model-b' })
+    assert.deepEqual(saved.body, { prompt: '系统提示词' })
 
     await act(async () => { input.click() })
     await waitFor(() => loaded.requests.some((request) => request.url === EXPAND_CONFIG_URL

@@ -265,6 +265,32 @@ test('扩写配置路由:图标开关可独立关闭并持久化,不影响总开
   }
 })
 
+test('扩写配置路由:只保存提示词不清空既有模型覆盖', async () => {
+  const harness = makeCtx({
+    settingsValue: {
+      expandPrompt: '原提示词', expandProvider: 'provider-a', expandModel: 'model-a',
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand-config')
+    const saved = makeResponse()
+    await handler(makeRequest('POST', { prompt: '新提示词' }), saved)
+    assert.equal(saved.status, 200)
+    assert.equal(saved.body.prompt, '新提示词')
+    assert.equal(saved.body.provider, 'provider-a', '只保存提示词不得清空模型 provider')
+    assert.equal(saved.body.model, 'model-a', '只保存提示词不得清空模型 id')
+    assert.equal(harness.settingsState.value.expandPrompt, '新提示词')
+
+    const readBack = makeResponse()
+    await handler(makeRequest('GET'), readBack)
+    assert.equal(readBack.body.prompt, '新提示词')
+    assert.equal(readBack.body.provider, 'provider-a')
+    assert.equal(readBack.body.model, 'model-a')
+  } finally {
+    harness.dispose()
+  }
+})
+
 test('扩写配置路由:buttonEnabled 只接受布尔值,非法值请求不保存', async () => {
   const harness = makeCtx()
   try {
@@ -354,7 +380,7 @@ test('扩写路由:无法确定模型时回错误,空原文不回落到模型', 
     const res = makeResponse()
     await handler(makeRequest('POST', { sessionId: 's1', original: '原文' }), res)
     assert.equal(res.status, 400)
-    assert.match(res.body.error, /无法确定扩写模型/)
+    assert.match(res.body.error, /无法确定扩写模型,请在扩写悬浮窗选择模型/)
     assert.equal(calls.length, 0)
 
     const empty = makeResponse()
