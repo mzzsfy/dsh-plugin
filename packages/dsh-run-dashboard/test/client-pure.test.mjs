@@ -84,45 +84,50 @@ test('几何:L13 首次展开贴球上方、左侧或视口右下角', async () 
   assert.deepEqual(narrow.tests.defaultPanelRect({ x: 20, y: 20 }), { left: 0, top: 0, width: 300, height: 200 })
 })
 
-test('几何:球默认在右下,距右边缘与下边缘各一个边距', async () => {
+test('几何:球默认吸在右侧边缘半隐，下边保留边距', async () => {
   for (const [width, height] of [[1200, 900], [1516, 1058], [800, 600]]) {
     const view = await loadViewport(width, height)
     const pos = view.tests.defaultBallPosition()
-    assert.equal(pos.x, width - view.tests.BALL_SIZE - view.tests.VIEWPORT_MARGIN, `${width}x${height} 的右边缘边距不对`)
+    assert.equal(pos.x, width - view.tests.BALL_SIZE / 2, `${width}x${height} 的右侧半隐位置不对`)
     assert.equal(pos.y, height - view.tests.BALL_SIZE - view.tests.VIEWPORT_MARGIN, `${width}x${height} 的下边缘边距不对`)
+    assert.equal(pos.x + view.tests.BALL_SIZE / 2, width, '默认球心落在右边界，只露半圆')
   }
-  // 视口还没有有效尺寸时不能算出负位置:落点一律不越出屏
+  // 视口还没有有效尺寸时取左上角，不产生更远的越界坐标
   const zero = await loadViewport(0, 0)
-  assert.deepEqual(zero.tests.defaultBallPosition(), { x: zero.tests.VIEWPORT_MARGIN, y: zero.tests.VIEWPORT_MARGIN })
-  // 启动时的 0 尺寸之后布局才稳下来:按稳下来的视口重算,球落在右下而不是停在被钳住的左上
+  assert.deepEqual(zero.tests.defaultBallPosition(), { x: 0, y: 0 })
+  // 启动时的 0 尺寸之后布局才稳下来:按稳下来的视口重算,球吸在右侧半隐而不是停在左上
   const late = await loadViewport(0, 0)
   late.window.innerWidth = 1516
   late.window.innerHeight = 1058
   const settled = late.tests.defaultBallPosition()
-  assert.equal(settled.x, 1516 - late.tests.BALL_SIZE - late.tests.VIEWPORT_MARGIN)
+  assert.equal(settled.x, 1516 - late.tests.BALL_SIZE / 2)
   assert.equal(settled.y, 1058 - late.tests.BALL_SIZE - late.tests.VIEWPORT_MARGIN)
 })
 
-// 需求 L13:球的完整外框不得越出视口。
+// 拖动中的球盒：横向允许贴边半隐，纵向完整留在视口内，球心始终可见。
 function assertVisible(ball, size, width, height, label) {
+  const half = size / 2
+  const minX = width < half ? 0 : -half
+  const maxX = width < half ? 0 : width - half
   const centerX = ball.x + size / 2
   const centerY = ball.y + size / 2
-  assert.ok(centerX >= 0 && centerX <= width, `${label}: 球心 x=${centerX} 不在 [0,${width}]`)
+  if (width < half) assert.equal(ball.x, 0, `${label}: 极窄视口应贴左边缘起点`)
+  else assert.ok(centerX >= 0 && centerX <= width, `${label}: 球心 x=${centerX} 不在 [0,${width}]`)
   assert.ok(centerY >= 0 && centerY <= height, `${label}: 球心 y=${centerY} 不在 [0,${height}]`)
-  // 越界最多半个直径
-  assert.ok(ball.x >= 0 && ball.y >= 0, `${label}: 左上越界`)
-  assert.ok(ball.x <= Math.max(0, width - size) && ball.y <= Math.max(0, height - size), `${label}: 右下越界`)
+  assert.ok(ball.x >= minX, `${label}: 左边界越界`)
+  assert.ok(ball.x <= maxX, `${label}: 右边界越界`)
+  assert.ok(ball.y >= 0 && ball.y <= Math.max(0, height - size), `${label}: 纵向越界`)
 }
 
-test('几何:收起球靠边最多越出半个直径,四边各自的极限都在合法处', async () => {
+test('几何:拖动中的球盒横向贴边最多半隐，纵向完整留在视口内', async () => {
   const width = 1516
   const height = 1058
   const { tests } = await loadViewport(width, height)
   const size = tests.BALL_SIZE
   const mid = 600
   const cases = [
-    { name: '左边界', input: { x: -999, y: mid }, expect: { x: 0, y: mid } },
-    { name: '右边界', input: { x: width + 999, y: mid }, expect: { x: width - size, y: mid } },
+    { name: '左边界', input: { x: -999, y: mid }, expect: { x: -size / 2, y: mid } },
+    { name: '右边界', input: { x: width + 999, y: mid }, expect: { x: width - size / 2, y: mid } },
     { name: '上边界', input: { x: mid, y: -999 }, expect: { x: mid, y: 0 } },
     { name: '下边界', input: { x: mid, y: height + 999 }, expect: { x: mid, y: height - size } },
   ]
@@ -133,7 +138,7 @@ test('几何:收起球靠边最多越出半个直径,四边各自的极限都在
   }
 })
 
-test('几何:角落两轴同时越出时保住一半,越野出的那一边越得最深', async () => {
+test('几何:拖动中角落两轴同时越出时横向保留半隐端点，纵向夹回视口', async () => {
   const width = 1516
   const height = 1058
   const { tests } = await loadViewport(width, height)
@@ -145,11 +150,9 @@ test('几何:角落两轴同时越出时保住一半,越野出的那一边越得
       assertVisible(ball, size, width, height, `clampBall(${x},${y})`)
     }
   }
-  // 两轴出屏深度不同:深的那一边按极限保留,浅的那一轴收进视口
-  assert.deepEqual(tests.clampBall({ x: -size / 2, y: height + 500 }), { x: 0, y: height - size })
-  assert.deepEqual(tests.clampBall({ x: -3, y: height + 500 }), { x: 0, y: height - size })
-  // 深度相同时横轴优先,纵轴收进视口
-  assert.deepEqual(tests.clampBall({ x: -size / 2, y: height + size / 2 }), { x: 0, y: height - size })
+  assert.deepEqual(tests.clampBall({ x: -size / 2, y: height + 500 }), { x: -size / 2, y: height - size })
+  assert.deepEqual(tests.clampBall({ x: -3, y: height + 500 }), { x: -3, y: height - size })
+  assert.deepEqual(tests.clampBall({ x: width - size / 2, y: size / 2 }), { x: width - size / 2, y: size / 2 })
 })
 
 test('几何:完全在屏内的落点原样保留,拖动不做任何吸附', async () => {
@@ -159,30 +162,71 @@ test('几何:完全在屏内的落点原样保留,拖动不做任何吸附', asy
   }
 })
 
-test('几何:视口收缩时半藏的球保留合法落点,越界的拉回最近点', async () => {
-  const wide = await loadViewport(1516, 1058)
-  // 右边半藏:右移 20px 之后视口收窄,球心仍要求落在屏内
-  const half = wide.tests.clampBall({ x: 1516 + 20, y: 500 })
-  assert.deepEqual(half, { x: 1516 - 44, y: 500 })
-
-  // 视口缩到 900x600:同一落点必须重新合法,且离它最近
-  const narrow = await loadViewport(900, 600)
-  const refit = narrow.tests.clampBall(half)
-  assert.deepEqual(refit, { x: 900 - 44, y: 500 }, '缩容后被拉回最近的合法点')
-  assertVisible(refit, narrow.tests.BALL_SIZE, 900, 600, '缩容后')
-
-  // 视口放大:原本合法的落点不动,不被拉回正中或右下的默认位置
-  const grown = await loadViewport(1920, 1200)
-  assert.deepEqual(grown.tests.clampBall({ x: 1456, y: 998 }), { x: 1456, y: 998 })
-})
-
-test('几何:半藏的球点开时,面板按收进屏内的同一落点摆放且整块在视口里', async () => {
+test('几何:松手后按球心吸附最近左右边缘，只露半圆', async () => {
   const width = 1516
   const height = 1058
   const { tests } = await loadViewport(width, height)
   const size = tests.BALL_SIZE
-  const ball = tests.clampBall({ x: width + 40, y: height + 40 })
-  // 球自己不动,只给面板算一个收进屏内的基准落点
+  const left = tests.snapBall({ x: 100, y: 300 })
+  assert.deepEqual(left, { x: -size / 2, y: 300 }, '靠左拖动吸到左边缘')
+  assert.equal(left.x + size / 2, 0, '球心落在左边界')
+  const right = tests.snapBall({ x: 1200, y: 300 })
+  assert.deepEqual(right, { x: width - size / 2, y: 300 }, '靠右拖动吸到右边缘')
+  assert.equal(right.x + size / 2, width, '球心落在右边界')
+  assert.deepEqual(tests.snapBall({ x: 1200, y: 300 }, null, 'left'), left, '已记住的侧边优先于球心距离')
+  assert.deepEqual(tests.snapBall({ x: width / 2 - size / 2, y: 300 }), right, '球心正好居中时落在右侧')
+})
+
+test('几何:吸附保留纵向位置并夹在视口内，过窄视口不回退到更深的负坐标', async () => {
+  const width = 1516
+  const height = 1058
+  const { tests } = await loadViewport(width, height)
+  const size = tests.BALL_SIZE
+  assert.equal(tests.snapBall({ x: 100, y: -50 }).y, 0)
+  assert.equal(tests.snapBall({ x: 100, y: height + 50 }).y, height - size)
+  const tiny = await loadViewport(size / 2 - 1, 100)
+  const snapped = tiny.tests.snapBall({ x: 0, y: 20 })
+  assert.equal(snapped.x, 0, '宽度不足半圆时贴边起点不越过左边界')
+  assert.ok(snapped.x + size / 2 >= 0, '极窄视口仍保留球的可拖拽部分')
+  assert.equal(tiny.tests.clampBall({ x: 100, y: 20 }).x, 0, '拖动夹取在极窄视口同样落在左边缘起点')
+  const zero = await loadViewport(0, 0)
+  assert.deepEqual(zero.tests.snapBall({ x: 10, y: 10 }), { x: 0, y: 0 })
+})
+
+test('几何:视口缩放保持已选侧边，初始阶段回到默认右侧半隐', async () => {
+  const width = 1516
+  const height = 1058
+  const { tests, window } = await loadViewport(width, height)
+  const size = tests.BALL_SIZE
+  const placedRight = tests.snapBall({ x: 1000, y: 500 }, null, 'right')
+  assert.deepEqual(tests.ballOnResize(tests.BALL_PHASE.PLACED, placedRight, 'right'), placedRight, '相同尺寸时不挪动')
+  window.innerWidth = 900
+  window.innerHeight = 600
+  assert.deepEqual(
+    tests.ballOnResize(tests.BALL_PHASE.PLACED, placedRight, 'right'),
+    { x: 900 - size / 2, y: 500 },
+    '缩容后仍吸右边缘',
+  )
+  const placedLeft = tests.snapBall({ x: 100, y: 1000 }, null, 'left')
+  assert.deepEqual(
+    tests.ballOnResize(tests.BALL_PHASE.PLACED, placedLeft, 'left'),
+    { x: -size / 2, y: 600 - size },
+    '缩容后仍吸左边缘并夹住纵向位置',
+  )
+  assert.deepEqual(
+    tests.ballOnResize(tests.BALL_PHASE.INITIAL, { x: 0, y: 0 }, 'left'),
+    { x: 900 - size / 2, y: 600 - size - tests.VIEWPORT_MARGIN },
+    '初始阶段跟随布局回到默认右侧半隐',
+  )
+})
+
+test('几何:半隐球点开时,面板按收进屏内的同一落点摆放且整块在视口里', async () => {
+  const width = 1516
+  const height = 1058
+  const { tests } = await loadViewport(width, height)
+  const size = tests.BALL_SIZE
+  const ball = tests.snapBall({ x: width, y: height }, null, 'right')
+  // 球自己保持半隐,只给面板算一个收进屏内的基准落点
   const anchor = tests.refitBall(ball)
   assert.equal(anchor.x, width - size)
   assert.equal(anchor.y, height - size)
@@ -191,7 +235,7 @@ test('几何:半藏的球点开时,面板按收进屏内的同一落点摆放且
   assert.ok(rect.top >= 0 && rect.top + rect.height <= height, `面板 top 越界 ${JSON.stringify(rect)}`)
 })
 
-test('角标:球盒位置加行内偏移才是屏幕坐标,半露时角标整块留在屏内', async () => {
+test('角标:球盒位置加行内偏移才是屏幕坐标,半隐时角标整块留在屏内', async () => {
   const width = 1516
   const height = 1058
   const { tests } = await loadViewport(width, height)
@@ -235,11 +279,13 @@ test('角标:球盒位置加行内偏移才是屏幕坐标,半露时角标整块
     }
   }
   assert.ok(new Set(spread).size >= 4, '遍历应当覆盖到四个角')
-  // 领导实测的那一组:球在右下角落里半藏,角标必须整块在屏内
-  const ball = { x: 1458, y: 1000 }
-  const box = screenBox(ball, '1')
-  assert.ok(box.left >= 0 && box.right <= width, `右下角: ${JSON.stringify(box)}`)
-  assert.ok(box.top >= 0 && box.bottom <= height, `右下角: ${JSON.stringify(box)}`)
+  // 右下与左下两处半隐角落，角标都必须整块在屏内
+  for (const side of ['right', 'left']) {
+    const ball = tests.snapBall({ x: side === 'right' ? width : 0, y: height }, null, side)
+    const box = screenBox(ball, '1')
+    assert.ok(box.left >= 0 && box.right <= width, `${side} 半隐角落横向越界: ${JSON.stringify(box)}`)
+    assert.ok(box.top >= 0 && box.bottom <= height, `${side} 半隐角落纵向越界: ${JSON.stringify(box)}`)
+  }
 })
 
 test('角标:一位数与两位数同宽,99+ 用一个更宽的盒', async () => {
@@ -254,40 +300,34 @@ test('角标:一位数与两位数同宽,99+ 用一个更宽的盒', async () =>
   assert.equal(tests.badgePlacementOf(ball, '99+').wide, true)
 })
 
-test('落点:拖到左边半藏后,展开再收起、期间来一次相同尺寸的 resize 都保持原落点', async () => {
+test('落点:吸附左侧后的同尺寸 resize 保持侧边，面板锚点收进屏内', async () => {
   const width = 1516
   const height = 1058
   const { tests, window } = await loadViewport(width, height)
   const size = tests.BALL_SIZE
-  // 拖到左上角,左边半藏
-  const dropped = tests.clampBall({ x: -20, y: 0 })
-  assert.deepEqual(dropped, { x: 0, y: 0 })
-  // 手势一开始,初始阶段结束:之后的 resize 只按半藏规则保留落点
+  // 拖到左上角后吸附左侧
+  const dropped = tests.snapBall({ x: -20, y: 0 })
+  assert.deepEqual(dropped, { x: -size / 2, y: 0 })
+  // 手势一开始,初始阶段结束:之后的 resize 保持已选侧边
   const phase = tests.ballOnGesture(tests.BALL_PHASE.INITIAL)
   assert.equal(phase, tests.BALL_PHASE.PLACED)
-  assert.deepEqual(tests.ballOnResize(phase, dropped), dropped, '相同尺寸的 resize 不该挪动球')
+  assert.deepEqual(tests.ballOnResize(phase, dropped, 'left'), dropped, '相同尺寸的 resize 不该挪动球')
   // 面板按收进屏内的 anchor 摆,球自己的落点不变
   const anchor = tests.refitBall(dropped)
   assert.deepEqual(anchor, { x: 0, y: 0 })
   const rect = tests.fitPanelRect(tests.defaultPanelRect(anchor))
   assert.ok(rect.left >= 0 && rect.left + rect.width <= width && rect.top >= 0 && rect.top + rect.height <= height)
-  // 视口真正缩小:按半藏规则保留,不是回落默认位置。球本来就合法,最近的合法点就是它自己
+  // 视口真正缩小:仍贴左侧,不是回落默认位置
   window.innerWidth = 300
   window.innerHeight = 600
-  const shrunk = tests.ballOnResize(phase, dropped)
-  assert.deepEqual(shrunk, dropped, '缩容不改动仍然合法的落点')
-  // 落点被新视口判为越界时才按半藏规则拉回
-  const overflow = { x: width - size / 2, y: 0 }
-  window.innerWidth = width / 2
-  const pulled = tests.ballOnResize(phase, overflow)
-  assert.deepEqual(pulled, { x: width / 2 - size, y: 0 })
-  window.innerWidth = 300
-  // 初始阶段(刷新后、用户没动过)才跟随布局跳回默认右下角
-  const fresh = tests.ballOnResize(tests.BALL_PHASE.INITIAL, { x: 0, y: 0 })
-  assert.deepEqual(fresh, { x: 300 - size - tests.VIEWPORT_MARGIN, y: 600 - size - tests.VIEWPORT_MARGIN })
+  const shrunk = tests.ballOnResize(phase, dropped, 'left')
+  assert.deepEqual(shrunk, { x: -size / 2, y: 0 }, '缩容后仍贴左边缘')
+  // 初始阶段(刷新后、用户没动过)才跟随布局跳回默认右侧半隐
+  const fresh = tests.ballOnResize(tests.BALL_PHASE.INITIAL, { x: 0, y: 0 }, 'left')
+  assert.deepEqual(fresh, { x: 300 - size / 2, y: 600 - size - tests.VIEWPORT_MARGIN })
 })
 
-test('落点:拖动之后紧跟的派生 click 被吃掉,下一次点击照常展开', async () => {
+test('落点:派生 click 抑制窗短于 1 秒，手势阶段只前进不后退', async () => {
   const { tests } = await loadViewport(1516, 1058)
   assert.equal(tests.DRAG_CLICK_MS, 250)
   assert.ok(tests.DRAG_CLICK_MS > 0 && tests.DRAG_CLICK_MS < 1000)

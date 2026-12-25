@@ -113,6 +113,7 @@ window.__ModuleLoader__.load({
 
     // 球与面板的几何(第 13 节)
     const BALL_SIZE = 44
+    const BALL_SIDE = { LEFT: 'left', RIGHT: 'right' }
     const VIEWPORT_MARGIN = 16
     const PANEL_WIDTH = 760
     const LIST_MIN_WIDTH = 220
@@ -5916,18 +5917,35 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       dangerouslySetInnerHTML: { __html: MARK_INNER }
     })
     function defaultBallPosition() {
-      return {
-        x: Math.max(VIEWPORT_MARGIN, window.innerWidth - BALL_SIZE - VIEWPORT_MARGIN),
-        y: Math.max(VIEWPORT_MARGIN, window.innerHeight - BALL_SIZE - VIEWPORT_MARGIN),
-      }
+      const viewport = { width: window.innerWidth, height: window.innerHeight }
+      return snapBall({
+        x: viewport.width,
+        y: viewport.height - BALL_SIZE - VIEWPORT_MARGIN,
+      }, viewport, BALL_SIDE.RIGHT)
     }
     function clampBall(pos, viewport = null) {
       const width = viewport === null ? window.innerWidth : viewport.width
       const height = viewport === null ? window.innerHeight : viewport.height
+      const half = BALL_SIZE / 2
+      const minX = width < half ? 0 : -half
+      const maxX = width < half ? 0 : width - half
       return {
-        x: Math.min(Math.max(0, pos.x), Math.max(0, width - BALL_SIZE)),
+        x: Math.min(Math.max(minX, pos.x), maxX),
         y: Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE)),
       }
+    }
+    function snapSideOf(pos, viewport = null) {
+      const width = viewport === null ? window.innerWidth : viewport.width
+      return pos.x + BALL_SIZE / 2 < width / 2 ? BALL_SIDE.LEFT : BALL_SIDE.RIGHT
+    }
+    function snapBall(pos, viewport = null, side = null) {
+      const width = Math.max(0, viewport === null ? window.innerWidth : viewport.width)
+      const height = Math.max(0, viewport === null ? window.innerHeight : viewport.height)
+      const half = BALL_SIZE / 2
+      const target = side ?? snapSideOf(pos, { width, height })
+      const x = width < half ? 0 : target === BALL_SIDE.LEFT ? -half : width - half
+      const y = Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE))
+      return { x, y }
     }
     function refitBall(pos) {
       const x = Math.min(Math.max(pos.x, 0), Math.max(0, window.innerWidth - BALL_SIZE))
@@ -5990,8 +6008,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       ? { unknown: true, count: 0 }
       : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === 'running').length })
     const BALL_PHASE = { INITIAL: 'initial', PLACED: 'placed' }
-    function ballOnResize(phase, current) {
-      return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : clampBall(current)
+    function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
+      return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : snapBall(current, null, side)
     }
     function ballOnGesture(phase) {
       return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase
@@ -6011,6 +6029,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const panelCommittedRef = useRef(null)
       const ballCommittedRef = useRef(ball)
       const ballPhaseRef = useRef(BALL_PHASE.INITIAL)
+      const ballSideRef = useRef(BALL_SIDE.RIGHT)
       const suppressClickRef = useRef(0)
       const [runningCount, setRunningCount] = useState(0)
       const [badgeUnknown, setBadgeUnknown] = useState(false)
@@ -6054,7 +6073,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const onBlur = () => cancelGesture()
         const onResize = () => {
           cancelGesture()
-          ballCommittedRef.current = ballOnResize(ballPhaseRef.current, ballCommittedRef.current)
+          if (ballPhaseRef.current === BALL_PHASE.INITIAL) ballSideRef.current = BALL_SIDE.RIGHT
+          ballCommittedRef.current = ballOnResize(ballPhaseRef.current, ballCommittedRef.current, ballSideRef.current)
           ballRef.current = ballCommittedRef.current
           setBall(ballRef.current)
           if (!expanded || !panelCommittedRef.current) return
@@ -6138,7 +6158,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         dragRef.current = null
         if (!drag.moved) return
         ballPhaseRef.current = ballOnGesture(ballPhaseRef.current)
-        ballCommittedRef.current = ballRef.current
+        const viewport = { width: window.innerWidth, height: window.innerHeight }
+        const side = snapSideOf(ballRef.current, viewport)
+        ballSideRef.current = side
+        const settled = snapBall(ballRef.current, viewport, side)
+        ballRef.current = settled
+        ballCommittedRef.current = settled
+        setBall(settled)
         suppressClickRef.current = Date.now()
       }, [])
       const onBallClick = useCallback(() => {
@@ -6359,6 +6385,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         defaultPanelRect,
         defaultBallPosition,
         clampBall,
+        snapSideOf,
+        snapBall,
         refitBall,
         badgeSideOf,
         badgePlacementOf,

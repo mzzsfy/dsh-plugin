@@ -1931,7 +1931,7 @@ test('生命周期:页面会话结束(同一 factory 再 apply)后回到悬浮�
   await plugin.click(ball)
   assert.equal(Number(plugin.document.querySelector('.rd-splitter').getAttribute('aria-valuenow')), 35, '分隔条回默认比例')
   const panel = plugin.document.querySelector('.rd-float-panel')
-  const expected = plugin.exports.__testing.defaultPanelRect(defaultBall)
+  const expected = plugin.exports.__testing.defaultPanelRect(plugin.exports.__testing.refitBall(defaultBall))
   assert.equal(panel.style.left, `${expected.left}px`, '面板位置回默认')
   assert.equal(panel.style.top, `${expected.top}px`)
   assert.equal(panel.style.width, `${expected.width}px`, '面板尺寸回默认')

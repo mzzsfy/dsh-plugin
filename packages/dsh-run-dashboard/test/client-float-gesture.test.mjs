@@ -86,6 +86,157 @@ async function mountPanel(t, { width = 1280, height = 800 } = {}) {
   return { plugin, panel }
 }
 
+async function mountCollapsed(t, { width = 1280, height = 800 } = {}) {
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await resize(plugin, width, height)
+  await plugin.refresh()
+  return plugin
+}
+
+async function dragBall(plugin, ball, dx, dy) {
+  const left = Number.parseFloat(ball.style.left)
+  const top = Number.parseFloat(ball.style.top)
+  // 半隐球的可见部分从视口内那一半开始，拖拽也从可见部分发起。
+  const startX = Math.max(0, left) + 10
+  const startY = top + 10
+  await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: startX, clientY: startY })
+  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: startX + dx, clientY: startY + dy })
+  await dispatch(plugin, ball, 'pointerup', { pointerId: HANDLE, clientX: startX + dx, clientY: startY + dy, button: 0 })
+}
+
+test('悬浮球:初始贴右边缘只露半圆', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE, VIEWPORT_MARGIN } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  assert.ok(ball !== null)
+  assert.equal(Number.parseFloat(ball.style.left), 1280 - BALL_SIZE / 2)
+  assert.equal(Number.parseFloat(ball.style.top), 800 - BALL_SIZE - VIEWPORT_MARGIN)
+})
+
+test('悬浮球:拖到左半屏松手后吸附左边缘，且不误触展开', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  const top = Number.parseFloat(ball.style.top)
+  await dragBall(plugin, ball, -1200, -300)
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
+  assert.equal(Number.parseFloat(ball.style.top), top - 300)
+  assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '拖动松手不误触展开')
+})
+
+test('悬浮球:拖动首帧从半隐位置连续跟手', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  const left = Number.parseFloat(ball.style.left)
+  const top = Number.parseFloat(ball.style.top)
+  const startX = left + 10
+  const startY = top + 10
+  await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: startX, clientY: startY })
+  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: startX - 10, clientY: startY })
+  assert.equal(Number.parseFloat(ball.style.left), left - 10, '首帧不得先跳到整球可见位置')
+  await dispatch(plugin, ball, 'pointerup', { pointerId: HANDLE, clientX: startX - 10, clientY: startY, button: 0 })
+  assert.equal(Number.parseFloat(ball.style.left), 1280 - BALL_SIZE / 2, '松手后仍吸在右边缘')
+})
+
+test('悬浮球:拖到右半屏松手后吸附右边缘', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, -300)
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
+  await dragBall(plugin, ball, 1200, 0)
+  assert.equal(Number.parseFloat(ball.style.left), 1280 - BALL_SIZE / 2)
+})
+
+test('悬浮球:拖动松手后的派生 click 不展开，下一次点击照常展开', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, -300)
+  await plugin.click(ball)
+  assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '松开后紧跟的 click 被吃掉')
+  await plugin.click(ball)
+  assert.ok(plugin.document.querySelector('.rd-float-panel') !== null, '下一次点击展开面板')
+})
+
+test('悬浮球:拖拽中 pointercancel 回退已提交侧边，随后缩放仍保持', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, 0)
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
+  const left = Number.parseFloat(ball.style.left)
+  const top = Number.parseFloat(ball.style.top)
+  await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: 10, clientY: top + 10 })
+  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: 1210, clientY: top + 60 })
+  await dispatch(plugin, ball, 'pointercancel', { pointerId: HANDLE, clientX: 1210, clientY: top + 60 })
+  assert.equal(Number.parseFloat(ball.style.left), left, '取消后回到已提交落点')
+  await resize(plugin, 900, 600)
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2, '缩放后仍保持左侧')
+})
+
+test('悬浮球:拖拽中窗口 blur 回退已提交落点', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, 0)
+  const left = Number.parseFloat(ball.style.left)
+  const top = Number.parseFloat(ball.style.top)
+  await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: 10, clientY: top + 10 })
+  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: 1210, clientY: top + 60 })
+  await React.act(async () => {
+    plugin.dom.window.dispatchEvent(new plugin.dom.window.Event('blur'))
+  })
+  await plugin.refresh()
+  assert.equal(Number.parseFloat(ball.style.left), left, 'blur 后回到已提交横向落点')
+  assert.equal(Number.parseFloat(ball.style.top), top, 'blur 后回到已提交纵向落点')
+})
+
+test('悬浮球:拖拽中 lostpointercapture 回退已提交落点', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, 0)
+  const left = Number.parseFloat(ball.style.left)
+  const top = Number.parseFloat(ball.style.top)
+  await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: 10, clientY: top + 10 })
+  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: 1210, clientY: top + 60 })
+  await dispatch(plugin, ball, 'lostpointercapture', { pointerId: HANDLE, clientX: 1210, clientY: top + 60 })
+  assert.equal(Number.parseFloat(ball.style.left), left, 'lostpointercapture 后回到已提交横向落点')
+  assert.equal(Number.parseFloat(ball.style.top), top, 'lostpointercapture 后回到已提交纵向落点')
+})
+
+test('悬浮球:左侧吸附后跨面板开合与缩放仍保持左侧', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE, DRAG_CLICK_MS } = plugin.exports.__testing
+  let ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, 0)
+  const top = Number.parseFloat(ball.style.top)
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
+  await new Promise(resolve => setTimeout(resolve, DRAG_CLICK_MS + 20))
+  await plugin.click(ball)
+  assert.ok(plugin.document.querySelector('.rd-float-panel') !== null, '点击半隐球展开面板')
+  await plugin.click(plugin.document.querySelector('.rd-float-close'))
+  assert.ok(plugin.document.querySelector('.rd-ball') !== null, '关闭后回到悬浮球')
+  await resize(plugin, 900, 600)
+  ball = plugin.document.querySelector('.rd-ball')
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2, '关合与缩放后仍贴左侧')
+  assert.equal(Number.parseFloat(ball.style.top), Math.min(top, 600 - BALL_SIZE), '纵向位置随视口夹取')
+})
+
+test('悬浮球:视口缩放后仍贴原侧边并夹住纵向位置', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  await dragBall(plugin, ball, -1200, 0)
+  await resize(plugin, 900, 600)
+  assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
+  assert.equal(Number.parseFloat(ball.style.top), 600 - BALL_SIZE)
+})
+
 test('ACC-WS-99 顶栏空白可拖动，关闭按钮不启动拖动', async t => {
   const { plugin, panel } = await mountPanel(t)
   const bar = panel.querySelector('.rd-float-bar')
@@ -113,14 +264,14 @@ test('浮窗:关闭重开保持最后提交的几何', async (t) => {
   const initial = geometry(plugin.document.querySelector('.rd-float-panel'))
 
   await dispatch(plugin, title, 'pointerdown', { pointerId: HANDLE, clientX: 100, clientY: 100, isPrimary: true })
-  await dispatch(plugin, title, 'pointermove', { pointerId: HANDLE, clientX: 140, clientY: 120, isPrimary: true })
-  await dispatch(plugin, title, 'pointerup', { pointerId: HANDLE, clientX: 140, clientY: 120, isPrimary: true, button: 0 })
+  await dispatch(plugin, title, 'pointermove', { pointerId: HANDLE, clientX: 60, clientY: 120, isPrimary: true })
+  await dispatch(plugin, title, 'pointerup', { pointerId: HANDLE, clientX: 60, clientY: 120, isPrimary: true, button: 0 })
 
   const closePanel = plugin.document.querySelector('.rd-float-close')
   await plugin.click(closePanel)
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   assert.deepEqual(geometry(plugin.document.querySelector('.rd-float-panel')), {
-    left: Math.min(initial.left + 40, 1280 - initial.width),
+    left: Math.max(initial.left - 40, 0),
     top: Math.min(initial.top + 20, 800 - initial.height),
     width: initial.width,
     height: initial.height,
@@ -191,18 +342,18 @@ test('浮窗:非发起指针不能移动或提交', async (t) => {
   assert.notDeepEqual(committed, initial, '测试前先有一次已提交几何变化')
 })
 
-// Given 面板已提交一个较大的几何; When 收起期间窗口缩小再恢复; Then 重新打开的几何不损失面板尺寸。
+// Given 面板已提交一个改小后的几何; When 收起期间窗口缩小再恢复; Then 重新打开的几何不损失面板尺寸。
 test('浮窗:收起期间缩小再恢复窗口不损失面板尺寸', async (t) => {
   const { plugin, panel } = await mountPanel(t, { width: 1280, height: 800 })
   const resizeHandle = plugin.document.querySelector('.rd-float-resize')
   const initial = geometry(panel)
 
   await dispatch(plugin, resizeHandle, 'pointerdown', { pointerId: HANDLE, clientX: 100, clientY: 100, isPrimary: true })
-  await dispatch(plugin, resizeHandle, 'pointermove', { pointerId: HANDLE, clientX: 180, clientY: 160, isPrimary: true })
-  await dispatch(plugin, resizeHandle, 'pointerup', { pointerId: HANDLE, clientX: 180, clientY: 160, isPrimary: true, button: 0 })
+  await dispatch(plugin, resizeHandle, 'pointermove', { pointerId: HANDLE, clientX: 60, clientY: 80, isPrimary: true })
+  await dispatch(plugin, resizeHandle, 'pointerup', { pointerId: HANDLE, clientX: 60, clientY: 80, isPrimary: true, button: 0 })
 
   const committed = geometry(plugin.document.querySelector('.rd-float-panel'))
-  assert.ok(committed.width > initial.width && committed.height > initial.height, '先提交更大的尺寸')
+  assert.ok(committed.width < initial.width && committed.height < initial.height, '先提交改小后的尺寸')
 
   await plugin.click(plugin.document.querySelector('.rd-float-close'))
   await resize(plugin, 360, 300)
