@@ -5924,6 +5924,7 @@ ${confirmOverwriteText({
   var LOG_MEMORY_KEY = "logMemoryLimitMiB";
   var LOG_MEMORY_TITLE = "日志内存上限";
   var SETTINGS_CORRUPTED_TEXT = "全局设置文件损坏";
+  var OTHER_SETTINGS_TITLE = "其他设置";
   function logMemoryParse(text3, bounds) {
     const raw = String(text3 ?? "").trim();
     if (raw === "") return { ok: false, reason: "empty", text: "请输入日志内存上限" };
@@ -6943,7 +6944,7 @@ ${confirmOverwriteText({
           )
         ) },
         { id: "targets", label: "执行目标", content: targetsContent },
-        { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock }
+        { id: "other", label: OTHER_SETTINGS_TITLE, content: logMemoryBlock }
       ];
       const navigate = (event, index, items, activate) => {
         const count = items.length;
@@ -9214,7 +9215,7 @@ ${confirmOverwriteText({
         more: "M3 8h.5M7.75 8h.5M12.5 8h.5",
         targets: "M2 2h12v9H2zM8 11v3M5 14h6M6 5l3 1.5L6 8z",
         sdks: "M8 1.5 14 5v6l-6 3.5L2 11V5zM2 5l6 3.5L14 5M8 8.5v6M5 3.25l6 3.5",
-        memory: "M3 3h10v10H3zM6 6h4v4H6zM6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2",
+        other: "M1.5 3.5h13M1.5 8h13M1.5 12.5h13M4.5 2v3M11 6.5v3M6.5 11v3",
         environment: "M1 8h3l2-5 4 10 2-5h3",
         trash: "M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10M7 7v4m2-4v4",
         star: "M8 1.5l2 4.2 4.6.6-3.3 3.3.8 4.6L8 12l-4.1 2.2.8-4.6-3.3-3.3L6 5.7z",

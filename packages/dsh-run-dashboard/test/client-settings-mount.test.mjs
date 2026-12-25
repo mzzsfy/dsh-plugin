@@ -908,7 +908,11 @@ test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿
   const tabs = [...view.document.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
   assert.deepEqual(
     tabs.map((tab) => tab.textContent),
-    ['SDK', '执行目标', '日志内存上限'],
+    ['SDK', '执行目标', '其他设置'],
+  )
+  assert.deepEqual(
+    tabs.map((tab) => tab.id),
+    ['rd-tab-sdks', 'rd-tab-targets', 'rd-tab-other'],
   )
   const check = (index) => {
     const visible = [...view.document.querySelectorAll('.rd-settings > [role="tabpanel"]:not([hidden])')]
@@ -926,6 +930,7 @@ test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿
   assert.equal(view.field('target-name').value, '本地调试', '设置页输入框接受文字')
   await view.click(tabs[2])
   check(2)
+  assert.equal(logMemoryBlock(view).closest('[role="tabpanel"]').id, tabs[2].getAttribute('aria-controls'), '日志内存区块位于其他设置面板')
   await view.type(logMemoryInput(view), '42')
   for (const [from, key, to] of [[2, 'End', 2], [2, 'ArrowRight', 0], [0, 'ArrowLeft', 2], [2, 'Home', 0]]) {
     await view.react.act(async () => tabs[from].dispatchEvent(new view.dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))

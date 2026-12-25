@@ -319,7 +319,7 @@ test('服务器管理可新增、改名 SSH 主机与删除,且不新增顶层�
   const view = await mount(state)
   t.after(() => view.dispose())
   const tabs = [...view.host.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')].map(tab => tab.textContent)
-  assert.deepEqual(tabs, ['SDK', '执行目标', '日志内存上限'])
+  assert.deepEqual(tabs, ['SDK', '执行目标', '其他设置'])
   await view.click(view.field('target-tab-container'))
   await view.click(view.field('docker-servers-manage'))
   assert.ok(view.field('docker-servers') !== null, '管理区在目标表单下展开')

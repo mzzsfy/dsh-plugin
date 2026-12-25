@@ -1,4 +1,4 @@
-// 设置区:SDK、执行目标、日志内存上限。
+// 设置区:SDK、执行目标、其他设置。
 //
 // 这里只做渲染与手势,数据面全部经注入的 request 走 /targets、/sdks、/settings、/environments。
 // 与面板共用同一套 rd-* 样式,不自带样式表。
@@ -18,6 +18,7 @@ import {
 export const LOG_MEMORY_KEY = 'logMemoryLimitMiB'
 export const LOG_MEMORY_TITLE = '日志内存上限'
 export const SETTINGS_CORRUPTED_TEXT = '全局设置文件损坏'
+const OTHER_SETTINGS_TITLE = '其他设置'
 
 // 容量输入的三档判定:空、非整数、越界;合法时给整数本身
 export function logMemoryParse(text, bounds) {
@@ -1093,7 +1094,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles })
             : null)) },
       { id: 'targets', label: '执行目标', content: targetsContent },
-      { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
+      { id: 'other', label: OTHER_SETTINGS_TITLE, content: logMemoryBlock },
     ]
     const navigate = (event, index, items, activate) => {
       const count = items.length
