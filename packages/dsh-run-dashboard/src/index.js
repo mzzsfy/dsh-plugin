@@ -202,10 +202,18 @@ export async function apply(ctx, options = {}) {
     }),
   })
 
-  // Agent 工具面:工作区由工具的调用上下文推出来,不接受显式 workspace 参数
+  // Agent 工具面:工作区默认由工具的调用上下文推出来;显式 url 目标地址可覆盖本次调用的目标工作区
   const disposeTool = registerTool(ctx, {
-    call: async (action, args, toolContext) => {
+    call: async (action, args, toolContext, target = null) => {
       const service = await ensureService()
+      const targetWorkspace = typeof target?.workspacePath === 'string' && target.workspacePath !== '' ? target.workspacePath : null
+      if (targetWorkspace !== null) {
+        return service.runAction(action, args, {
+          workspace: targetWorkspace,
+          workspaceReason: null,
+          ...(typeof target?.url === 'string' ? { targetUrl: target.url } : {}),
+        })
+      }
       // ToolRunContext 的会话属于执行 Agent；只解析该会话在宿主登记的工作区。
       const header = toolContext?.agent?.session?.header
       const resolved = await workspaceResolver.resolve({
@@ -215,6 +223,7 @@ export async function apply(ctx, options = {}) {
       return service.runAction(action, args, {
         workspace: resolved.ok === true ? resolved.workspace : null,
         workspaceReason: resolved.ok === true ? null : resolved.detail ?? null,
+        ...(typeof target?.url === 'string' ? { targetUrl: target.url } : {}),
       })
     },
   })

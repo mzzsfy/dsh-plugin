@@ -8,7 +8,7 @@
 - **设置页**:宿主设置里的独立分区,管理执行目标、SDK、SSH 连接与日志内存上限。
 - **配置就是 VS Code 任务**:每条配置在 `<工作区>/.vscode/tasks.json` 里有一段任务块,用户在 VS Code 里也能看到、能跑。
 - **原始日志落盘**:每个配置一个日志文件,写入位置之后的字节才读,不经过二次格式化。
-- **一个 Agent 工具**:`run_dashboard`,动作名与参数固定,详见 `action=help`。
+- **两个 Agent 工具**:`run_dashboard`(运行程序)与 `run_dashboard_config`(配置),均为 action 模式、参数固定,详见各自的 `action=help`。
 
 在面板中选择一行查看日志；行内按状态显示「运行」或「重启」，另有「停止」。在「运行配置」中编辑、复制或删除配置。停止保留日志，清理运行记录不会删除配置。
 
@@ -120,25 +120,52 @@
 
 ## Agent 工具
 
-工具名 `run_dashboard`,默认折叠,需要时调 `action=help` 拿动作表。下面是常用子集;
-`help` 返回的动作表与参数定义才是权威,以 `src/lib/toolface.mjs` 的 `ACTIONS`/`SPEC` 为源码索引。
+宿主只注入两个 action 模式工具,均默认折叠,需要时调各自的 `action=help` 拿动作表;动作定义与
+参数限制以 `src/lib/toolface.mjs` 的 `ACTIONS`/`SPEC` 为源码索引,工具层负责参数归一与 url 校验。
+
+| 工具名 | 职责 | 顶层参数 |
+|---|---|---|
+| `run_dashboard` | 运行程序:启停、重启、日志、运行记录、SDK 与环境 | `action` `url` `configId` `runId` `options` |
+| `run_dashboard_config` | 配置:读取、保存、删除、复制配置，查看 SDK 与环境 | `action` `url` `configId` `configuration` `expectedRevision` `label` |
+
+- 两个工具都只有 `action` 必填,顶层参数不超过 7 个.
+- `url` 是每个工具唯一的可变目标地址参数(URL 语义):支持 `file://`、`http(s)://`、`ssh://`、`ws(s)://` 等带协议与主机名的绝对 URL,也接受绝对路径;
+  省略时使用当前会话工作区;`file://` 或绝对路径作为本次执行的工作区,其他 URL 作为目标标识随调用下传.
+  空串、相对地址、不支持的协议与非法 URL 在执行前校验中按对应域拒绝.
+- 运行动作的开关与游标收进 `options`:stop 用 `force`,run.clear/run.abandon 用 `confirm`,
+  log 用 `afterByte` `beforeLine` `limitLines` `runSeq`.旧直传字段仍可被归一接收.
+- 配置工具的 `config.save` 传 `configuration` 可选 `expectedRevision`;`config.delete`/`config.duplicate` 用 `configId`,
+  `config.duplicate` 另可带 `label` 与 `expectedRevision`.
+
+`run_dashboard` 常用动作:
 
 | 动作 | 参数 |
 |---|---|
 | `help` | 无 |
 | `list` | 无。返回全部工作区的运行记录摘要，并探测未确认的记录。探测预算为 5 秒，轮询间隔建议至少 10 秒。 |
 | `start` | `configId` |
-| `stop` | `runId`,可选 `force` |
+| `stop` | `runId`,可选 `options.force` |
 | `restart` | `runId` |
-| `log` | `runId`,可选 `afterByte` `beforeLine` `limitLines` `runSeq` |
-| `scan` | 无(当前工作区配置与运行状态) |
+| `log` | `runId`,可选 `options.afterByte` `options.beforeLine` `options.limitLines` `options.runSeq` |
+| `scan` | 无(目标工作区配置与运行状态) |
+| `sdks` | 无 |
+| `environments` | 无 |
+| `run.clear` | `runId`,`options.confirm: true` |
+| `run.abandon` | `runId`,`options.confirm: true` |
+
+`run_dashboard_config` 动作:
+
+| 动作 | 参数 |
+|---|---|
+| `help` | 无 |
+| `scan` | 无(目标工作区配置与运行状态) |
+| `sdks` | 无(只读查看 SDK 条目) |
+| `environments` | 无(只读查看 wsl、docker、remote 探测结果) |
 | `config.save` | `configuration`,可选 `expectedRevision` |
 | `config.delete` | `configId`,可选 `expectedRevision` |
-| `run.clear` | `runId`,`confirm: true` |
-| `run.abandon` | `runId`,`confirm: true` |
+| `config.duplicate` | `configId`,可选 `label` `expectedRevision` |
 
-动作表里另有 `sdks`、`environments`、`config.duplicate` 三个动作,详情见 `help`。
-工作区由工具从当前会话自动获取,不接受显式 `workspace` 参数。
+工作区默认由工具从当前会话自动获取,不接受显式 `workspace` 参数;`url` 是唯一可覆盖本次目标的参数.
 被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件。
 `log` 不接受 `pattern` 参数:按内容搜索走面板的搜索条与深度搜索,不是 Agent 动作。
 

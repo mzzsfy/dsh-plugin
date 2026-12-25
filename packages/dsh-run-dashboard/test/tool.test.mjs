@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { TOOL_NAME, createTool, registerTool } from '../src/tool.mjs'
+import { CONFIG_TOOL_NAME, TOOL_NAME, createTool, registerTool } from '../src/tool.mjs'
 import { ACTIONS } from '../src/lib/toolface.mjs'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 
@@ -141,8 +141,8 @@ test('注册:注册成功返回注销函数', () => {
         : undefined,
   }
   const dispose = registerTool(ctx, { call: noopCall })
-  assert.equal(registered.length, 1)
-  assert.equal(registered[0].name, TOOL_NAME)
+  assert.equal(registered.length, 2)
+  assert.deepEqual(registered.map((tool) => tool.name), [TOOL_NAME, CONFIG_TOOL_NAME])
   dispose()
   assert.equal(registered.length, 0)
 })

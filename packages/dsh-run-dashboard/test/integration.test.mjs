@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { apply, name } from '../src/index.js'
@@ -87,6 +88,21 @@ test('宿主工具从执行 Agent 的会话头解析已登记的工作区，不�
       assert.equal((await scan(header)).reason, 'no-workspace')
     }
     assert.equal((await tool.execute({ action: 'list' }, {})).ok, true)
+    // 显式 url 目标地址（file:// 工作区）覆盖当前会话工作区，非法 url 在第 0 步拒绝。
+    const targetWorkspace = join(dirname(workspace), 'target-ws')
+    await mkdir(join(targetWorkspace, '.vscode'), { recursive: true })
+    await writeFile(
+      join(targetWorkspace, '.vscode', 'tasks.json'),
+      JSON.stringify({
+        version: '2.0.0',
+        tasks: [{ label: 'target-only', type: 'process', command: process.execPath, args: ['-e', 'process.stdout.write("ok")'] }],
+      }),
+    )
+    const targeted = await tool.execute({ action: 'scan', url: pathToFileURL(targetWorkspace).href }, {})
+    assert.equal(targeted.ok, true, JSON.stringify(targeted))
+    assert.deepEqual(targeted.unownedTasks, ['target-only'])
+    const badUrl = await tool.execute({ action: 'scan', url: 'not-a-url' }, {})
+    assert.deepEqual([badUrl.ok, badUrl.code, badUrl.parameter], [false, 'run/invalid', 'url'])
   })
 })
 
