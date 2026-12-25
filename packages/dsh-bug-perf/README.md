@@ -1,6 +1,6 @@
 # dsh-bug-perf
 
-宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;会话列表瘦身与历史窗口收敛在宿主半区(分别包装 `sessionController.list` 与 `sessionController.follow/page/events`),宿主半区同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
+宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛与终端输出合并(`terminalCoalesce`;分别包装 `sessionController.list`、`sessionController.follow/page/events` 与 `BrowserTerminal#output`),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
 
 定位:官方修复落地前的运行期兜底,不是宿主行为的替代实现。升级 dsh 后应复核宿主版本是否已修复,再决定是否保留。
 

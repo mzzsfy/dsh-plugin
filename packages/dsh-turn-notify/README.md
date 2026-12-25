@@ -98,7 +98,7 @@ window.__dshNotify?.notify({ key: 'XSHG:equity:600519|mark-1', title: '行情提
 
 ## 事件→通道路由
 
-六类事件各自可指定放行通道名单(kindRoutes,存 profile 条目 `turn-notify` 的 config 节,旧宿主为 settings.yaml 的 `turn-notify:` 段),名单外的通道对该类事件一律不送达;未配置的分类全通道放行,名单为空数组即全禁。通道名:`sound`(提示音)/ `system`(系统弹窗)/ `toast`(页内提示,页内提示音随行)/ `blink`(降级标题闪烁)/ `webhook` / `im` / `host`(宿主桌面通知)。配置写入时未知分类、未知通道、非对象或非数组一律 400 拒绝,不做静默剔除;历史脏数据读取时按宽松规则剔除非法项。典型用法:任务完成只推 webhook,重要事件(审批/提问)走 IM:
+六类事件各自可指定放行通道名单(kindRoutes,存 profile 条目 `turn-notify` 的 config 节,旧宿主为 settings.yaml 的 `turn-notify:` 段),名单外的通道对该类事件一律不送达;未配置的分类全通道放行,名单为空数组即全禁。通道名:`sound`(提示音)/ `system`(系统弹窗)/ `toast`(页内提示,页内提示音随行)/ `blink`(降级标题闪烁)/ `webhook` / `im` / `host`(宿主桌面通知)。配置写入时未知分类、未知通道、非对象或非数组一律 400 拒绝,不做静默剔除;历史脏数据读取时按宽松规则剔除非法项。典型用法:任务完成只推 webhook,重要事件(审批/提问)走 IM(下列 yaml 是旧宿主 `settings.yaml` 形态;当前 profile 条目 `turn-notify` 的 `config` 节从 `kindRoutes:` 字段起写,不写 `turn-notify:` 外层):
 
 ```yaml
 turn-notify:
@@ -182,7 +182,7 @@ DSH 进程直接向接收端发送通用 JSON:text 字段为通知文本,summary
 
 ## 共享设置参考(profile config 节 / 旧宿主 settings.yaml)
 
-面板的共享设置读写 profile 条目 `turn-notify` 的 config 节(旧宿主为 settings.yaml 的 `turn-notify:` 命名空间段),保存后生效;工作区运行标记与会话行运行点需刷新页面。webhookUrl 随配置响应回显,面板地址需显式保存,配置节直改后可在重新加载配置时读取。字段如下:
+面板的共享设置读写 profile 条目 `turn-notify` 的 config 节(旧宿主为 settings.yaml 的 `turn-notify:` 命名空间段),保存后生效;工作区运行标记与会话行运行点需刷新页面。webhookUrl 随配置响应回显,面板地址需显式保存,配置节直改后可在重新加载配置时读取。字段如下(下列 yaml 是旧宿主形态;当前 profile 写法为 `- id: turn-notify` 条目下 `config:` 直接放这些字段,不写 `turn-notify:` 外层):
 
 ```yaml
 turn-notify:

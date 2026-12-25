@@ -66,7 +66,7 @@ Tushare 的 `rt_k`、`stock_basic`、`trade_cal` 权限分别由账号决定。�
 | `tushare` | quotes / catalog / calendar | 宿主凭据服务或环境变量（默认引用 `DSH_STOCK_TUSHARE_TOKEN`） | 唯一有正式权限表、配额文档与服务协议的渠道；三种能力可分开路由 |
 | `finnhub` | quotes | 宿主凭据服务或环境变量（默认引用 `DSH_STOCK_FINNHUB_TOKEN`） | 美股 XNAS/XNYS 实时报价；免费档不含 K 线，单只一请求，不适合持续轮询 |
 | `tencent` | quotes / kline / trend | 免凭据 | 公开网页接口；非官方、无 SLA，协议随时可能变化；分时覆盖沪深港（美股没有分钟线），畸形行逐行校验丢弃；换手率与量比只在沪深口径取值（港美同列位是别的字段，按缺失呈现） |
-| `sina` | quotes / catalog | 免凭据 | 同上；保留来源小数，由公共行情模型按市场精度归一；目录仅沪深；不提供换手率/量比 |
+| `sina` | quotes / catalog / flow | 免凭据 | 同上；保留来源小数，由公共行情模型按市场精度归一；目录与 flow(板块)仅沪深；不提供换手率/量比 |
 | `eastmoney` | quotes / catalog / search / kline / trend / info | 免凭据 | 同上；目录分页抓全量（单市场约2500只，页频受限流退避约束），联想搜索支持中文/代码/首字母拼音；K 线覆盖日/周/月，分时是独立能力（trends2），时间戳统一按北京时间解析；`f8`/`f10` 在八个市场都给换手率与量比；另提供 7×24 财经快讯 |
 | `xueqiu` | quotes | 免凭据（匿名 token） | 同上；可混装多市场，额外提供换手率与市值（不含量比） |
 | `binance` | quotes / catalog / kline / trend | 免凭据 | 虚拟币 BINANCE 市场（USDT 现货，7×24 连续）。默认端点 `data-api.binance.vision`（官方只读行情镜像域，`api.binance.com` 直连不通的网络里仍可达），可按实例覆盖。报价是滚动 24h 口径：`previousClose` 即 24h 开盘价（`previousCloseKind: 'rolling24h'`），不是自然日昨收；K 线按 UTC 日界，分时/日 K 横轴也按 UTC 呈现（与 LBank 的 UTC+8 不同，各自跟随市场时区）；价格精度按交易对 tickSize 逐对下发（0~8 位，再按价格量级收成展示档：≤2 位保持原样，更细的少读一位、上限 6 位）；行情批量每 20 只一请求 |
@@ -142,9 +142,9 @@ npm run test:e2e
 
 上述开发命令只在源码仓库 checkout 内执行;npm 发布包不包含 `test/`(含浏览器夹具),安装副本没有测试套件。安装副本上的 `npm test` 不会运行任何用例,不能作为测试通过依据。
 
-`npm test` 是发布前的代码级门禁，不启动浏览器与服务器，发布脚本只跑这一层；`npm run test:e2e` 覆盖真实浏览器用例(`test/*.e2e.test.mjs`)，改动 client 交互、图表或网络生命周期后手动运行。
+`npm test` 是发布前的代码级门禁，不启动浏览器与服务器，发布脚本只跑这一层；`npm run test:e2e` 覆盖真实浏览器用例(`test/e2e/*.e2e.test.mjs`)，改动 client 交互、图表或网络生命周期后手动运行。
 
-生产 client 是原生 ModuleLoader 单入口，没有生产打包步骤、独立状态库或 React 副本。devDependencies 的 React/ReactDOM/esbuild/playwright 仅用于实际组件测试和隔离验收夹具，不进入生产运行路径；`npm run test:e2e` 里的浏览器用例以无头模式启动 playwright 与 `test/browser-fixture.mjs`，不连接生产宿主。
+生产 client 是原生 ModuleLoader 单入口，没有生产打包步骤、独立状态库或 React 副本。devDependencies 的 React/ReactDOM/esbuild/playwright 仅用于实际组件测试和隔离验收夹具，不进入生产运行路径；`npm run test:e2e` 里的浏览器用例均以无头模式启动 playwright，其中 select-browser 使用 `test/browser-fixture.mjs`，network-accept 使用 `test/network-accept-fixture.mjs`，chart-axis 不加载这两种页面夹具；均不连接生产宿主。
 
 浏览器夹具可运行 `node test/browser-fixture.mjs`，输出随机本地端口。它使用固定行情、内存存储、真实client组件和真实公共快照调度器，测试传输替为夹具事件桥；不能将其作为真实Tushare账户或宿主WS验收证据。使用后终止该进程。自动化用例默认无头；人工打开夹具页面验收时有头。
 
@@ -157,10 +157,10 @@ npm run test:e2e
 | 0.4.0-alpha.1 | compatible | manifest 登记；2026-12-26 按 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS |
 | 0.3.0-rc.5 | compatible | 2026-12-26 当前窗口主测槽 full PASS（manifest 未逐版本登记） |
 | 0.3.0-rc.4 | compatible | 2026-12-26 当前窗口基线槽 crash-only PASS（不崩溃口径；manifest 未逐版本登记） |
-| 0.2.2-rc.3 | compatible | manifest 登记；本轮未做包级隔离宿主复测（同 rc.5 的证据边界） |
+| 0.2.2-rc.3 | compatible | manifest 登记；本轮未做包级隔离宿主复测，仅有 manifest 登记 |
 | 0.2.2-rc.1 | compatible | 2026-11-09 隔离真宿主：导航入口、自选/搜索/浏览市场/详情/K线/悬浮盯盘/设置、真实东财行情与八市场路由；截图资产同源采集 |
 | 0.2.1-rc.5 | compatible | manifest 登记；仅有 `.compat/0.2.1-rc.5` 的 crash-only 装载记录（page true），未做功能复测 |
 | 0.2.1-rc.2 / 0.2.1-rc.3 | compatible | 早期隔离验证：导航入口、main 页面、样式、快照路由、WS ready→invalidate、重载后偏好保留；rc.3 另验证无凭据 AUTH 检查拒绝（当时的“检查通过才能保存”闸门已在后续版本移除） |
 | 其余版本 | unknown | manifest 未登记且不在当前窗口；未实测不声明 |
 
-逐项证据和局限见[兼容性测试](./兼容性测试.md)，变更记录见[CHANGELOG](./CHANGELOG.md)，异动判定设计见[暴涨暴跌通知设计](docs/暴涨暴跌通知设计.md)。界面截图（2026-11-09 隔离宿主实采）见[assets/screenshots/dsh-stock-assistant](../../assets/screenshots/dsh-stock-assistant)。
+逐项证据和局限见[兼容性测试](./兼容性测试.md)，变更记录见[CHANGELOG](./CHANGELOG.md)，异动判定设计见[暴涨暴跌通知设计](docs/暴涨暴跌通知设计.md)（仅源码仓库提供，npm 发布包不含 `docs/`）。界面截图（2026-11-09 隔离宿主实采）见[assets/screenshots/dsh-stock-assistant](../../assets/screenshots/dsh-stock-assistant)。

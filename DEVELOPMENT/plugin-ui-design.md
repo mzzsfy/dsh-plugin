@@ -16,7 +16,7 @@
 
 控件(按钮、输入、下拉)自身圆角统一 radius-sm,上表的"容器圆角"指卡片、面板、弹窗容器。
 
-L1 的尺度与宿主官方设置页同一密度带(宿主设置行 14px/22px、控件 32-36px、行 padding 16px);卡内行 8-12px 是压缩密度的既定选择,与宿主行 16px 并存但不得用于宿主原生行替换。设置页顶部保留 18px/600 分区标题,与导航标签同名是允许且推荐的(标题是页面身份,不是重复噪音);空态与卡片不得用大留白撑高页面。设置面板内容宽度上限 560px(宽屏不铺满),列表操作列紧随内容,禁止用 `1fr` 把操作推到行尾留出大片空白。
+L1 的尺度与宿主官方设置页同一密度带(宿主设置行 14px/22px、控件 32-36px、行 padding 16px);本规范 L1 控件统一取 32px。卡内行 8-12px 是压缩密度的既定选择,与宿主行 16px 并存但不得用于宿主原生行替换。设置页顶部保留 18px/600 分区标题,与导航标签同名是允许且推荐的(标题是页面身份,不是重复噪音);空态与卡片不得用大留白撑高页面。设置面板内容宽度上限 560px(宽屏不铺满),列表操作列紧随内容,禁止用 `1fr` 把操作推到行尾留出大片空白。
 
 宿主原生同构例外:与宿主官方行(如 BashRow 13px/24px、代码块小号 11px/16px)混排的注入面,允许按官方像素实现,优先级高于本表 L3 的 12px/18px;需在注释注明对齐目标。
 
@@ -36,7 +36,7 @@ color: #1677ff;
 --xx-accent: var(--dsw-alias-brand-primary, #1677ff);
 ```
 
-前提:宿主 client 全局定义 `--dsw-alias-*` 别名全集(定义集以宿主 `dsh-client-ui-theme` 的 `design-platform.css` 为准;0.3.0-rc.4 实算 141 个),别名随主题(含暗色)统一切换。引用了不存在的别名属缺陷,去除该引用或走宿主 API 对齐路径让宿主补齐,禁止自造别名并配自填值。
+前提:宿主 client 全局定义 `--dsw-alias-*` 别名全集(定义集以宿主 `dsh-client-ui-theme` 的 `src/styles/*.css` 样式全集为准;0.3.0-rc.4 去重实算 141 个,其中 `design-platform.css` 135 个),别名随主题(含暗色)统一切换。引用了不存在的别名属缺陷,去除该引用或走宿主 API 对齐路径让宿主补齐,禁止自造别名并配自填值。
 
 色彩槽位与宿主别名的唯一映射(局部 token 后缀即此表槽位名;直引或封装均可,值必须一致):
 
@@ -120,15 +120,15 @@ L2 全屏页面:
 控件结构契约(开关、pill、图标、样式注入)以 plugin-client-conventions.md 为准,本节只定视觉参数:
 
 - **开关**:track 胶囊 34×19px、thumb 圆点 13px(参考 `.tn-switch` 存量值,防仿制漂移),关闭态底色 `<pfx>-bg-muted`,选中底色 `<pfx>-accent`,过渡 0.15s ease;禁用态统一见文末"禁用"。禁止 40×24 等放大变体。
-- **按钮**:主按钮实底 `<pfx>-accent` + `--dsw-alias-bg-base` 文字、hover `<pfx>-accent-deep`;次按钮透明底 + `<pfx>-border-strong` 边框 + text 色,hover `<pfx>-hover`;ghost 按钮无边框、text-sub,hover `<pfx>-hover`;危险按钮默认 ghost + `<pfx>-danger` 文字,hover `<pfx>-hover-danger`,实底危险仅用于确认弹窗主操作。危险按钮进入确认态后必须保持实心底 + 反白文字,`:hover` 也不得回退成 wash 底;否则反白文字落在浅色底上不可读。高度 L1 36 / L2 32 / L3 28,圆角 radius-sm,内边距水平 12/14。图标按钮 28×28,`aria-label` 必填。
-- **输入框**:白底(`<pfx>-bg`)+ `<pfx>-border-strong` 边框,radius-sm,焦点环 `outline: 2px solid var(--dsw-alias-state-business-primary)`。L1 高 36,L2/L3 高 32/28。数字输入右侧单位用 `<pfx>-text-dim` 11px。
+- **按钮**:主按钮实底 `<pfx>-accent` + `--dsw-alias-bg-base` 文字、hover `<pfx>-accent-deep`;次按钮透明底 + `<pfx>-border-strong` 边框 + text 色,hover `<pfx>-hover`;ghost 按钮无边框、text-sub,hover `<pfx>-hover`;危险按钮默认 ghost + `<pfx>-danger` 文字,hover `<pfx>-hover-danger`,实底危险仅用于确认弹窗主操作。危险按钮进入确认态后必须保持实心底 + 反白文字,`:hover` 也不得回退成 wash 底;否则反白文字落在浅色底上不可读。高度 L1 32 / L2 32 / L3 28,圆角 radius-sm,内边距水平 12/14。图标按钮 28×28,`aria-label` 必填。
+- **输入框**:白底(`<pfx>-bg`)+ `<pfx>-border-strong` 边框,radius-sm,焦点环 `outline: 2px solid var(--dsw-alias-state-business-primary)`。L1/L2 高 32,L3 高 28。数字输入右侧单位用 `<pfx>-text-dim` 11px。
 - **卡片 / 面板**:L1 `<pfx>-card` 底 + `<pfx>-card-border` 0.5px 描边 + radius-md + padding 10-16;L2 `<pfx>-bg` 底 + `<pfx>-border` 描边 + radius-md;嵌套分层用 bg-sub,不再加边框。与官方 PluginCard 同槽位并列的卡片,二选一并全页一致:镜像官方像素(注释豁免),或统一为 L1 卡并在注释说明不镜像。
 - **表格 / 列表**:表头 12px text-dim,行高 40px(L2)/36px(L3),hover `<pfx>-hover`,选中行 accent-wash 底 + accent 文字或左侧 accent 竖线(二选一,包内一致);操作列在最右,默认 opacity .75,hover 行时 1。
 - **徽标 / 状态点**:状态语义只允许 ok / warn / danger 三色,文字用对应语义色、底色统一 `color-mix(in srgb, var(<pfx>-<状态>) 10-14%, transparent)`(包内固定一档);计数徽标用 `<pfx>-bg-muted` 底 + text-sub。禁止独立配色。
 - **pill 组**:容器 `<pfx>-bg-muted` + radius-sm + padding 2-4;选项高 28(普通 pill)/30(导航 tab,参考 `.tn-tab`);选中 accent 实底 + `--dsw-alias-bg-base` 文字,或 accent-wash 底 + accent 文字(包内二选一)。
 - **悬浮提示**:鼠标悬停出现的提示统一用公共依赖 `@mzzsfy/dsh-common-tools/client` 导出的 `Tooltip`(视觉 `.dct-tip`,由 dsh-usage-dash 悬浮窗迁移而来):`bg-layer-2` 底 + 1px border-l2 + radius-md + shadow-lv3 + 12px/1.5 + padding 10/12 + max-width 420 + 8px 箭头 + 0.12s 透明度过渡。消费方只传 `anchor`(`{kind:'point',x,y}` 指针跟随或 `{kind:'rect',left,top,width,height}` 元素锚点)、内容与可选 `panelSelector` 裁剪边界;禁止各包再写定位算法或自定义提示外观。图表十字线等高频跟随提示可保留专用定位,但视觉参数必须与 `.dct-tip` 一致;dsh-usage-dash 的 `.ud-tip` 是公共提示的迁移来源,其图表浮层保留专用实现,改动任一侧须同步另一侧。
 - **空态**:一行说明(14px text-sub)+ 一个主操作按钮,居中,上下留白 24px;不插图不造插画。加载态用骨架条(不含文案)或纯"加载中…"文案,二者不可混排;禁止空白。
-- **错误与 toast**:错误文案 text 色不飘红,红只给图标 / 边框 / 操作按钮。toast 由公共依赖 `@mzzsfy/dsh-common-tools/client` 统一渲染,形态经 `appearance` 选择,五种形态共用同一堆叠容器(top 40、水平居中、栈上限 4、6 秒自动消失),只改视觉密度与强调方式:
+- **错误与 toast**:错误文案 text 色不飘红,红只给图标 / 边框 / 操作按钮。toast 由公共依赖 `@mzzsfy/dsh-common-tools/client` 统一渲染,形态经 `appearance` 选择,五种形态共用同一堆叠容器(top 40、水平居中、栈上限 4、默认 4 秒自动消失 `TOAST_HOLD_MS`;有效 `holdMs` 可覆盖,常驻 `sticky` 不自动消失),只改视觉密度与强调方式:
 
   | 形态 | 底色 | 描边与强调 | 密度 |
   |---|---|---|---|

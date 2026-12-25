@@ -62,8 +62,8 @@ pnpm config set --global minimumReleaseAge 360
 
 要求 Node >= 22(各包 engines 字段;其中 dsh-stock-assistant 因 undici@8 为 >=22.19,dsh-settings-nav-icons 为 >=20)。各包 manifest 以 `dsh.compatibility.dshReleases` 逐版本声明 DSH 完整版本兼容性(实测过的版本记 `compatible`,未经实测验证的版本声明 `unknown`,以各包 manifest 为准)。
 
-- 包内测试:20 个包全部含 test/ 目录,统一 `npm test` 入口(多数包为 `node --test "test/*.test.mjs"`;cron-board/tunnel/turn-notify/usage-panel 四包经 `--experimental-test-module-mocks --import ./test/_mocks.common-tools.mjs` 预载公共依赖桩,以各包 scripts.test 为准)
-- CI 测试(`.github/workflows/test.yml`):push 按改动范围收敛(全部改动落在 `packages/<X>/` 只测 X + 冒烟与仓库根测试;触及非包路径回退全量),每 3 天定时与手动触发为全量;amd64/arm64 双架构并行,各跑 10 轮(smoke-load + 全部含 test/ 目录的包自动发现 + 仓库根 tests/ + 公共模拟器 scripts/echo-upstream 测试单元;测试文件按平台过滤,`*.linux.test.mjs`/`*.win.test.mjs` 专属,CI 只跑 linux 侧;宿主 peer 以钉版包装入仓库根 node_modules 作解析桥,包间依赖以 @mzzsfy 符号链接解析、不经 registry,均不入库)
+- 包内测试:20 个包全部含 test/ 目录,统一以各包 manifest 的 `npm test`(scripts.test 及存在时的 pretest)为准:多数包为 `node --test "test/*.test.mjs"`,cron-board/tunnel/turn-notify/usage-panel 四包经 `--experimental-test-module-mocks --import ./test/_mocks.common-tools.mjs` 预载公共依赖桩,dsh-run-dashboard 带构建检查 pretest 与 `--max-old-space-size=256 --test-concurrency=3`;dsh-settings-nav-icons 默认 `npm test` 内含真实 Chromium 用例(现未迁入 `test/e2e/`,运行前需可用 chromium/chrome,详见 [DEVELOPMENT/dev-loop.md](DEVELOPMENT/dev-loop.md))。
+- CI 测试(`.github/workflows/test.yml`):push 按改动范围收敛(全部改动落在 `packages/<X>/` 时测 X 及其反向依赖闭包 + 冒烟、仓库根测试、echo-upstream 与 compat-tests;触及非包路径回退全量),每 3 天定时与手动触发为全量;amd64/arm64 双架构并行,默认每单元跑 10 轮(`dsh-run-dashboard` 与 `dsh-stock-assistant` 包单元及其 e2e 单元为 3 轮;单元含 smoke-load + 全部含 test/ 目录的包自动发现、仓库根 tests/、公共模拟器 scripts/echo-upstream 测试与 compat-tests;测试文件按平台过滤,`*.linux.test.mjs`/`*.win.test.mjs` 专属,CI 只跑 linux 侧;宿主 peer 以钉版包装入仓库根 node_modules 作解析桥,包间依赖以 @mzzsfy 符号链接解析、不经 registry,均不入库)
 - CI 兼容性测试(`.github/workflows/compat.yml`):每 3 天定时 + 手动触发,真实 dsh 宿主双槽窗口逐版本全家桶 boot(主测完全适配判定 + 基线不崩溃判定,均阻塞);不被 push 触发,方法见 docs/兼容性测试/测试与隔离方法.md(本地维护,不入库)
 
 ### 宿主兼容性

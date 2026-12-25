@@ -127,7 +127,7 @@ usage-panel:
 - `POST /api/usage-panel/test-webhook` / `POST /api/usage-panel/test-im`:测试投递,返回真实结果
 - `GET /api/usage-panel/im-targets?botId=`:列出 dsh-im 该 bot 已保存投递目标
 
-全部路由统一经共享 `withRouteGate`(注册处下沉):宿主闸门(`ctx.bail(ctx.webServer, 'webserver/authorize', WebAuthRequest, 'required')`;`ctx.bail` 缺失的精简上下文放行,`allow` 须携带存活 peer——缺失 503、peer 信号已中止 401,`deny` 按其 4xx/5xx 状态码回纯文本——401 `unauthorized` / 503 `service unavailable` / 其余 `forbidden`,非法状态码收敛 403,闸门抛错按拒绝处理)+ 写路由守卫——同源比对 Origin↔Host(大小写不敏感)与 content-type 媒体类型精确匹配 `application/json`(允许 charset,`text/plain; application/json` 之类子串伪装 400),阻断跨站 drive-by 改写账号配置(含注入指向攻击者端点的账号)、通知配置或借测试通道外发;宿主闸门拒绝回纯文本,写路由守卫拒绝回共享信封 `{ error }`(跨源 403 / 非 JSON 400 / 读体超限 413),业务错误仍为 `{ error }` 业务文案;非 GET/POST 方法一律 405;已知边界同 turn-notify:同源守卫不防 DNS rebinding,该暴露面属 host webserver 全部 /api 路由的存量问题,应在 host 层统一解决。
+全部路由统一经共享 `withRouteGate`(注册处下沉):宿主闸门(`ctx.bail(ctx.webServer, 'webserver/authorize', WebAuthRequest, 'required')`;`ctx.bail` 缺失的精简上下文放行,`allow` 须携带存活 peer——缺失 503、peer 信号已中止 401,`deny` 按其 4xx/5xx 状态码回纯文本——401 `unauthorized` / 503 `service unavailable` / 其余 `forbidden`,非法状态码收敛 403,闸门抛错按拒绝处理)+ 写路由守卫——同源比对 Origin↔Host(大小写不敏感)与 content-type 媒体类型精确匹配 `application/json`(允许 charset,`text/plain; application/json` 之类子串伪装 400),阻断跨站 drive-by 改写账号配置(含注入指向攻击者端点的账号)、通知配置或借测试通道外发;宿主闸门拒绝回纯文本,写路由守卫拒绝回共享信封 `{ error }`(跨源 403 / 非 JSON 400);通过写守卫后读体超限由 readBody 回 413(同为 `{ error }` 信封,非守卫层产生);业务错误仍为 `{ error }` 业务文案;通过写守卫后不支持方法(非 GET/POST)回 405——跨源写先 403、非 JSON 先 400,不会被 405 掩盖;已知边界同 turn-notify:同源守卫不防 DNS rebinding,该暴露面属 host webserver 全部 /api 路由的存量问题,应在 host 层统一解决。
 
 ## custom 提取规则
 

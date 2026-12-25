@@ -4,11 +4,11 @@
 
 - 插件一律位于 `packages/<包名>/`,npm 名为 `@mzzsfy/<包名>`,包清单 = `packages/` 下带 package.json 的目录,自动发现,不手工维护清单
 - 版本语义:feat → minor,fix/style → patch;breaking(refactor! 等)在 0.x 走 minor、1.x 走 major;普通 refactor 触及功能面随 fix 走 patch,docs/chore 不单独占版本位;本地 manifest 版本只允许 大于等于 线上(发布脚本强制)
-- `package-lock.json` 永不入库(.gitignore 已忽略);仓库根 package.json 是唯一解析桥(private,不发布,不参与任何包的 npm 包内容):宿主 peer 同源包钉版、playwright 测试依赖、以及各包 dependencies 外部依赖并集(工作副本经 junction realpath 解析时的唯一稳定锚点,见 profile-link.md),新 clone 在仓库根 `npm install` 一次装齐;插件各包独立,包内 node_modules 不承担运行态依赖解析
+- `package-lock.json` 永不入库(.gitignore 已忽略);仓库根 package.json 是唯一解析桥(private,不发布,不参与任何包的 npm 包内容):宿主 peer 同源包钉版、playwright 测试依赖、以及各包 dependencies 外部依赖并集(工作副本经 junction realpath 解析时的唯一稳定锚点,见 profile-link.md),新 clone 在仓库根 `npm install --legacy-peer-deps` 一次装齐(宿主 peer 跨代际冲突需该标志,同 [dev-loop.md](dev-loop.md) 第 1 步);插件各包独立,包内 node_modules 不承担运行态依赖解析
 - 新增插件包:目录骨架 `package.json` + `cordis.patch.yml` + `src/`(或 `lib/`)+ `test/` + `README.md`;manifest 最小集 = name/version/type:module/main/exports(带 client 的包含 `"./client"` 子路径)/scripts(test)/engines/files 白名单,dsh 扩展字段(bundle.patch、client.platform/inject、compatibility.dshReleases、hostMin)与 README 各节以 `packages/dsh-boss-simulator` 为完整参照先例;L3 功能面测试需建包内 `兼容性测试.md`(分层模板见任一现有包,如 dsh-auto-trust-all);所有包(含公共依赖包与数据包)均须有 `兼容性测试.md`,无豁免
 - 新建修改包后需要同步更新所有文档:根 README 插件一览表、包 README、兼容性测试.md、settings-nav-icons 的 NAV_ICON 声明(新增生产者即纳入其契约测试)、声明 hostMin 的包确认根 README 兼容性节声明包清单同步
 
-## 发布(唯一入口,版本管控以 git tag 为事实源)
+## 发布(唯一入口;版本范围以线上 registry 实测为准,git tag 仅为本地发布记录)
 
 ```
 node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test] [--dry-run]
@@ -36,7 +36,7 @@ node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test
 
 ### 准备、上传与恢复
 
-1. **全批准备，完成后才允许上传。** 公共依赖检查 `check-common-tools.mjs` 对所有范围生效。指定目录时，脚本先按依赖序逐包完成洁净门、版本枚举闸门与线上版本判定，再把各包的 `npm test` 并发运行(并发上限 `PACKAGE_TEST_CONCURRENCY`)，全部通过后才回到依赖序做升位提交与打包。各包 `npm test` 只含代码级用例，不启动服务器或真实浏览器(真实浏览器用例在 `npm run test:e2e`，见 [dev-loop.md](dev-loop.md))；缺失或空白的 `test` 脚本均拒绝发布。任一包测试失败时等齐在途测试后整批零上传，输出列出失败包名。只有 `all` 先运行全仓 `node scripts/aggregate-tests.mjs --rounds 1`，再逐个测试有有效脚本的待发包。`--skip-test` 仅显式豁免聚合与包测试，脚本会警告，公共依赖检查仍强制执行，不得作为常规提速方式。`--dry-run` 预览不运行这些测试或公共依赖检查，也不改版本、打包、上传或打 tag。
+1. **全批准备，完成后才允许上传。** 公共依赖检查 `check-common-tools.mjs` 对所有范围生效。指定目录时，脚本先按依赖序逐包完成洁净门、版本枚举闸门与线上版本判定，再把各包的 `npm test` 并发运行(并发上限 `PACKAGE_TEST_CONCURRENCY`)，全部通过后才回到依赖序做升位提交与打包。各包 `npm test` 以各包 scripts.test/pretest 为准，默认不启动真实宿主服务器；真实浏览器用例原则上在 `npm run test:e2e`(见 [dev-loop.md](dev-loop.md))，当前已登记例外是 dsh-settings-nav-icons 在默认 `npm test` 内运行真实 Chromium（未迁入 test/e2e，发布环境须具备 chromium/chrome）；缺失或空白的 `test` 脚本均拒绝发布。任一包测试失败时等齐在途测试后整批零上传，输出列出失败包名。只有 `all` 先运行全仓 `node scripts/aggregate-tests.mjs --rounds 1`，再逐个测试有有效脚本的待发包。`--skip-test` 仅显式豁免聚合与包测试，脚本会警告，公共依赖检查仍强制执行，不得作为常规提速方式。`--dry-run` 预览不运行这些测试或公共依赖检查，也不改版本、打包、上传或打 tag。
 2. 脚本逐包检查源码洁净、过版本枚举闸门并查询线上版本，决定是跳过还是准备发布。目标目录内有修改、暂存或未跟踪文件即拒绝，`--dry-run` 也要求洁净。待发包通过测试后，脚本按需升位并单独提交该包版本改动，打包前再复检洁净。`npm pack --ignore-scripts` 只应打入已跟踪文件。系统临时目录保留每包的 `.tgz` 和 `release.json`，后者记录打包时的 commit、文件清单与 SHA-512 integrity。**准备失败时本次零上传**，但已生成的本地版本提交仍在。若脚本自动升位 `dsh-common-tools`，还会在首个包上传前复核库的新版本与消费方 `dependencies` 范围是否匹配。复核失败同属准备失败。修复失败项后，逐包核对现有提交与目标版本，补齐仍需升位的包再继续。
 3. **连续上传，逐包打本地 tag。** 在交互终端（AI 使用 `terminal` 工具）运行，按 npm 提示在浏览器完成 2FA。在网页选择五分钟内记住操作后，同一 IP、同一凭据的后续上传可复用认证，是否复用及实际可发包数由 npm 决定。脚本按依赖序连续调用交互式 `npm publish`，上传准备好的原 `.tgz`，禁用发布生命周期脚本。每包成功即把轻量 tag `@mzzsfy-<包>-v<版本>` 打在该包 `release.json` 记录的 commit 上。整批上传结束后才回读 registry 展示版本，CDN 传播延迟不改变 `npm publish` 的成功结果。
 4. **上传或写 tag 失败时立即停止后续上传，保留已上传的包。** 按以下状态处理，再用**原范围、不带 `--bump`** 重跑。已上传且 tag 后包目录无改动的会跳过，其余待发包使用已准备的版本。带回原 `--bump` 会使已成功的同版本包再次升位。
@@ -46,7 +46,7 @@ node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test
 
 维护者负责推送 main 与 tag。发版后重跑 `node scripts/dev-link.mjs all`，让 profile 依赖行追上线上新版本。
 
-公共依赖包 `dsh-common-tools` 发 patch 时只发库本身，全部消费方（当前 10 个包）的 `dependencies` 浮动在同一 minor（`^0.5.0`）。改帧集合或导出形状属于破坏性变更，须将库及抬升依赖范围的消费方同批选中，让新消费方安装时能解析到库。见[公共 client 依赖包规约](client-dependency.md)。
+公共依赖包 `dsh-common-tools` 发 patch 时只发库本身，全部消费方（当前 10 个包）的 `dependencies` 浮动在同一 minor（当前 9 包为 `^0.5.0`，dsh-usage-dash 为 `^0.5.3`）。改帧集合或导出形状属于破坏性变更，须将库及抬升依赖范围的消费方同批选中，让新消费方安装时能解析到库。见[公共 client 依赖包规约](client-dependency.md)。
 
 ### 版本枚举包的发版前自动纳表
 
