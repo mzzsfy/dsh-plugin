@@ -2858,6 +2858,10 @@ function setupCloneInjection(doc, { enabledRef, onOpen }) {
 // 提示词扩写:输入框草稿为原文,流式结果由控制器持有并直接发送
 const EXPAND_REQUEST_TIMEOUT_MS = 30 * 60 * 1000
 const EXPAND_PAGE_SUSPEND_GRACE_MS = 2 * 1000
+const EXPAND_SUBMIT_SETTLE_TIMEOUT_MS = 60 * 1000
+const EXPAND_SUBMIT_SETTLE_POLL_MS = 100
+const EXPAND_RESTORE_DRAFT_TIMEOUT_MS = 5 * 1000
+const EXPAND_RESTORE_DRAFT_POLL_MS = 100
 const EXPAND_CANCEL_URL = '/api/context/expand-cancel'
 const EXPAND_AUTO_SEND_DELAY_MS = 10 * 1000
 const EXPAND_AUTO_SEND_TICK_MS = 1 * 1000
@@ -3197,6 +3201,9 @@ function createExpandController({
   let configLoaded = false
   let configLoading = false
   let sessionLease = null
+  const deferredLeases = new Set()
+  let restoreDraftWatch = null
+  let restoredAwaitingDraft = false
   let persistTimer = null
   let boundSessionId = ''
   let pageSuspended = false
@@ -3253,6 +3260,7 @@ function createExpandController({
       baselineAttachmentIds: state.baselineAttachmentIds,
       expectedAttachmentCount: state.expectedAttachmentCount,
       autoSendPending: state.autoSendPending,
+      autoSendDueAt: state.autoSendPending ? autoSendDeadline : 0,
     }
     try {
       stateStore.setItem(persistKey(state.sessionId), JSON.stringify(payload))
@@ -3276,6 +3284,144 @@ function createExpandController({
     } catch (error) {
       console.warn('[context-manager] 释放扩写会话引用失败', error)
     }
+  }
+
+  function holdLeaseForSubmission(input, lease) {
+    let off = null
+    let pollTimer = null
+    let timeoutTimer = null
+    let finished = false
+    const record = {
+      finish: () => {
+        if (finished) return
+        finished = true
+        deferredLeases.delete(record)
+        if (off !== null) {
+          try { off() } catch { /* 输入面已释放 */ }
+          off = null
+        }
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer)
+          pollTimer = null
+        }
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer)
+          timeoutTimer = null
+        }
+        try {
+          if (typeof lease.release === 'function') lease.release()
+        } catch (error) {
+          console.warn('[context-manager] 释放扩写提交引用失败', error)
+        }
+      },
+    }
+    const check = () => {
+      if (finished) return
+      let phase = ''
+      try {
+        phase = input.state && typeof input.state.getSnapshot === 'function'
+          ? input.state.getSnapshot().phase
+          : ''
+      } catch {
+        phase = ''
+      }
+      if (phase === 'adjudicating' || phase === 'submitting' || phase === 'sending') return
+      record.finish()
+    }
+    deferredLeases.add(record)
+    if (input.state && typeof input.state.subscribe === 'function') {
+      try { off = input.state.subscribe(check) } catch { off = null }
+    }
+    check()
+    if (finished) return
+    timeoutTimer = setTimeout(record.finish, EXPAND_SUBMIT_SETTLE_TIMEOUT_MS)
+    if (off === null) {
+      const poll = () => {
+        if (finished) return
+        check()
+        if (!finished) pollTimer = setTimeout(poll, EXPAND_SUBMIT_SETTLE_POLL_MS)
+      }
+      poll()
+    }
+  }
+
+  function releaseDeferredLeases() {
+    for (const deferred of [...deferredLeases]) deferred.finish()
+  }
+
+  function clearRestoreDraftWatch() {
+    restoredAwaitingDraft = false
+    if (restoreDraftWatch === null) return
+    const watch = restoreDraftWatch
+    watch.finish()
+  }
+
+  function watchRestoreDraft(sessionId, input) {
+    if (restoreDraftWatch !== null) return
+    restoredAwaitingDraft = true
+    let off = null
+    let pollTimer = null
+    let timeoutTimer = null
+    let finished = false
+    const record = {
+      finish: () => {
+        if (finished) return
+        finished = true
+        restoredAwaitingDraft = false
+        if (restoreDraftWatch === record) restoreDraftWatch = null
+        if (off !== null) {
+          try { off() } catch { /* 输入面已释放 */ }
+          off = null
+        }
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer)
+          pollTimer = null
+        }
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer)
+          timeoutTimer = null
+        }
+      },
+    }
+    const settle = (force) => {
+      if (finished) return
+      if (!state.open || state.sessionId !== sessionId || composer === null || composer.input !== input) {
+        record.finish()
+        return
+      }
+      const live = readComposerSnapshot()
+      const draft = live && typeof live.draft === 'string' ? live.draft : ''
+      if (!force && state.baseDraft !== '' && draft === '') return
+      record.finish()
+      if (live) syncComposer(sessionId, live)
+      maybeResumeAutoSend()
+    }
+    restoreDraftWatch = record
+    if (input && input.state && typeof input.state.subscribe === 'function') {
+      try { off = input.state.subscribe(() => settle(false)) } catch { off = null }
+    }
+    if (!finished && off === null) {
+      const poll = () => {
+        if (finished) return
+        settle(false)
+        if (!finished) pollTimer = setTimeout(poll, EXPAND_RESTORE_DRAFT_POLL_MS)
+      }
+      poll()
+    }
+    if (!finished) timeoutTimer = setTimeout(() => settle(true), EXPAND_RESTORE_DRAFT_TIMEOUT_MS)
+    settle(false)
+  }
+
+  function syncRestoredComposer(sessionId, live) {
+    if (restoredAwaitingDraft && live && typeof live.draft === 'string'
+      && state.baseDraft !== '' && live.draft === '' && composer !== null && composer.input !== null) {
+      watchRestoreDraft(sessionId, composer.input)
+      return false
+    }
+    if (restoreDraftWatch !== null) clearRestoreDraftWatch()
+    restoredAwaitingDraft = false
+    if (live) syncComposer(sessionId, live)
+    return true
   }
 
   function readComposerSnapshot() {
@@ -3392,7 +3538,8 @@ function createExpandController({
     autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, remaining))
   }
 
-  function startAutoSend() {
+  function startAutoSend(delayMs = autoSendDelay) {
+    if (restoreDraftWatch !== null) return false
     clearAutoSendTimer()
     if (!canAutoSendNow()) {
       // 输入面尚未接入时保留自动发送意图,等目标输入可用后重试;已接入但被拦截则取消
@@ -3401,9 +3548,9 @@ function createExpandController({
       }
       return false
     }
-    autoSendDeadline = Date.now() + autoSendDelay
-    patch({ autoSendRemainingMs: autoSendDelay, autoSendPending: true })
-    autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, autoSendDelay))
+    autoSendDeadline = Date.now() + delayMs
+    patch({ autoSendRemainingMs: delayMs, autoSendPending: true })
+    autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, delayMs))
     return true
   }
 
@@ -3663,6 +3810,7 @@ function createExpandController({
       if (state.sessionId === sessionId) focus()
       return state.sessionId === sessionId
     }
+    clearRestoreDraftWatch()
     const list = sessions && sessions.list ? sessions.list.getSnapshot() : undefined
     const row = list && list.byId ? list.byId[sessionId] : undefined
     if (row && row.origin === 'subagent') return false
@@ -3764,6 +3912,7 @@ function createExpandController({
     abortInFlight()
     stopModelWatch()
     clearAutoSendTimer()
+    clearRestoreDraftWatch()
     releaseSessionLease()
     composer = null
     state = {
@@ -3977,6 +4126,11 @@ function createExpandController({
     }
     try {
       writer.submit()
+      const submittedLease = sessionLease
+      if (semantic && composer.input && submittedLease) {
+        sessionLease = null
+        holdLeaseForSubmission(composer.input, submittedLease)
+      }
     } catch (error) {
       patch({ error: '发送调用异常,可重试发送或核对输入框后手动发送: ' + expandErrorText(error) })
       return false
@@ -3998,8 +4152,9 @@ function createExpandController({
 
   function maybeResumeAutoSend() {
     if (!state.open || state.phase !== 'result' || !state.autoSendPending) return
-    if (autoSendTimer !== null || autoSendDeadline !== 0) return
-    startAutoSend()
+    if (autoSendTimer !== null) return
+    const remaining = autoSendDeadline > 0 ? Math.max(0, autoSendDeadline - Date.now()) : autoSendDelay
+    startAutoSend(remaining)
   }
 
   function attachComposer(sessionId, options = {}) {
@@ -4017,7 +4172,7 @@ function createExpandController({
     }
     if (!acquireComposer(sessionId, options)) return composer !== null
     const live = readComposerSnapshot()
-    if (live) syncComposer(sessionId, live)
+    if (!syncRestoredComposer(sessionId, live)) return true
     maybeResumeAutoSend()
     return true
   }
@@ -4040,6 +4195,11 @@ function createExpandController({
     abortInFlight()
     stopModelWatch()
     clearAutoSendTimer()
+    clearRestoreDraftWatch()
+    const persistedDueAt = typeof persisted.autoSendDueAt === 'number'
+      && Number.isFinite(persisted.autoSendDueAt) && persisted.autoSendDueAt > 0
+      ? persisted.autoSendDueAt
+      : 0
     const expectedAttachmentCount = Number.isInteger(persisted.expectedAttachmentCount)
       ? Math.max(0, persisted.expectedAttachmentCount)
       : 0
@@ -4077,16 +4237,24 @@ function createExpandController({
       autoSendRemainingMs: 0,
       focusReason: 'restore',
     }
+    restoredAwaitingDraft = baseDraft !== ''
     acquireComposer(sessionId, {})
+    if (state.autoSendPending) {
+      autoSendDeadline = persistedDueAt > 0 ? persistedDueAt : Date.now() + autoSendDelay
+    }
     const live = readComposerSnapshot()
-    if (live && typeof live.draft === 'string') syncComposer(sessionId, live)
+    const readyToResume = live && typeof live.draft === 'string'
+      ? syncRestoredComposer(sessionId, live)
+      : true
     publish()
     persistNow()
     ensureConfig()
     beginModelWatch(sessionId)
     refreshModelCatalog()
     if (state.open && state.phase === 'expanding' && state.jobId !== '') resumeExpanding()
-    else if (state.open && state.phase === 'result' && state.autoSendPending && composer !== null) startAutoSend()
+    else if (readyToResume && state.open && state.phase === 'result' && state.autoSendPending && composer !== null) {
+      maybeResumeAutoSend()
+    }
     return true
   }
 
@@ -4128,6 +4296,8 @@ function createExpandController({
     abortInFlight()
     stopModelWatch()
     clearAutoSendTimer()
+    clearRestoreDraftWatch()
+    releaseDeferredLeases()
     releaseSessionLease()
     composer = null
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
@@ -4247,6 +4417,17 @@ function createExpandManager({ createController, storage = resolveExpandStateSto
     }
   }
 
+  function reattachAll() {
+    for (const [sessionId, controller] of controllers) {
+      if (!controller.getSnapshot().open) continue
+      try {
+        controller.attachComposer(sessionId, {})
+      } catch (error) {
+        console.warn('[context-manager] 恢复扩写输入框失败', error)
+      }
+    }
+  }
+
   restoreAll()
 
   const manager = {
@@ -4254,6 +4435,7 @@ function createExpandManager({ createController, storage = resolveExpandStateSto
     setActiveSession,
     clearActiveSession,
     restoreAll,
+    reattachAll,
     getSnapshot,
     open: (sessionId, options) => {
       const controller = forSession(sessionId)
@@ -5590,6 +5772,29 @@ function ContextPanel() {
           }),
         })
         ctx.effect(() => () => expandManager.dispose(), 'context-manager expand controllers')
+        // 插件启动时会话目录与输入面服务可能尚未就绪:就绪后为已恢复的后台会话补接输入框
+        ctx.effect(() => {
+          const list = sessions && sessions.list
+          if (!list || typeof list.subscribe !== 'function' || typeof list.getSnapshot !== 'function') {
+            return undefined
+          }
+          let knownIds = ''
+          const onListChange = () => {
+            const snapshot = list.getSnapshot()
+            if (!snapshot || snapshot.phase !== 'ready') return
+            const ids = Array.isArray(snapshot.ids) ? snapshot.ids : []
+            const key = ids.join('\n')
+            if (key === knownIds) return
+            knownIds = key
+            expandManager.reattachAll()
+          }
+          const off = list.subscribe(onListChange)
+          onListChange()
+          return typeof off === 'function' ? off : undefined
+        }, 'context-manager expand restore watcher')
+        ctx.inject(['conversation'], () => {
+          expandManager.reattachAll()
+        })
         // 分叉动作通道:分叉本体只依赖 sessions.fork;open 仅是分叉成功后打开
         // 子会话的收尾动作(失败单独吞掉,警告日志),缺失时条件执行——各代宿主
         // client 面均无 sessions.open(FIND-020-2:双函数在场探测致 fork dock

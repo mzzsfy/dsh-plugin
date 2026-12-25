@@ -2560,6 +2560,15 @@ test('源码契约:扩写可见入口由左侧会话桥注入历史按钮旁', (
   assert.ok(!CLIENT_SRC.includes('conversation.input.right'), '右侧动作排不得再注册扩写入口')
 })
 
+test('源码契约:扩写恢复等待会话目录与输入面就绪后补接', () => {
+  const watcher = CLIENT_SRC.indexOf('context-manager expand restore watcher')
+  assert.ok(watcher > 0, '必须监听会话目录就绪')
+  const nearby = CLIENT_SRC.slice(watcher - 1000, watcher + 1200)
+  assert.match(nearby, /snapshot\.phase !== 'ready'/)
+  assert.match(nearby, /reattachAll\(\)/)
+  assert.match(nearby, /ctx\.inject\(\['conversation'\]/)
+})
+
 test('源码契约:模型行为单行省略且不挤压相邻布局', () => {
   const start = CLIENT_SRC.indexOf("'.cx-expand__model {")
   const end = CLIENT_SRC.indexOf("'.cx-expand__close {", start)
@@ -2801,6 +2810,107 @@ test('控制器:无引用芯片时语义输入写回纯文本', async () => {
   }
 })
 
+test('控制器:后台语义输入发送期间保留会话引用直到提交结算', async () => {
+  let released = 0
+  const listeners = new Set()
+  let phase = 'plain'
+  let draft = '原文'
+  const semanticInput = {
+    state: {
+      getSnapshot: () => ({ draft, phase, attachmentIds: [] }),
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    },
+    setDraft(value) {
+      draft = typeof value === 'string' ? value : value.text
+    },
+    submit() {
+      phase = 'sending'
+      for (const listener of [...listeners]) listener()
+    },
+  }
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+    acquireInput: () => ({
+      input: semanticInput,
+      release: () => { released += 1 },
+    }),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.open('s1', { original: '原文', phase: 'plain' }), true)
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    harness.controller.cancelAutoSend()
+    assert.equal(harness.controller.send(), true)
+    assert.equal(draft, '扩写结果')
+    assert.equal(released, 0, '提交尚未结算时不得释放会话引用')
+    phase = 'plain'
+    draft = ''
+    for (const listener of [...listeners]) listener()
+    assert.equal(released, 1, '提交结算后必须释放会话引用')
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:恢复结果等待输入面草稿水合并延续自动发送', async () => {
+  let released = 0
+  let submitted = 0
+  let writtenDraft = ''
+  const listeners = new Set()
+  let liveSnapshot = { draft: '', phase: 'plain', attachmentIds: [] }
+  const semanticInput = {
+    state: {
+      getSnapshot: () => liveSnapshot,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    },
+    setDraft(value) {
+      writtenDraft = typeof value === 'string' ? value : value.text
+    },
+    submit() {
+      submitted += 1
+    },
+  }
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 10,
+    autoSendTickMs: 1,
+    acquireInput: () => ({
+      input: semanticInput,
+      release: () => { released += 1 },
+    }),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.restore('s1', {
+      version: 1,
+      open: true,
+      sessionId: 's1',
+      phase: 'result',
+      original: '原文',
+      result: '扩写结果',
+      baseDraft: '原文',
+      autoSendPending: true,
+      autoSendDueAt: Date.now() - 1000,
+    }), true)
+    assert.equal(harness.controller.getSnapshot().autoSendPending, true)
+    assert.equal(submitted, 0, '草稿未水合时不得取消自动发送或提交')
+    liveSnapshot = { draft: '原文', phase: 'plain', attachmentIds: [] }
+    for (const listener of [...listeners]) listener()
+    await waitFor(() => submitted === 1)
+    assert.equal(writtenDraft, '扩写结果')
+    await waitFor(() => released === 1)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
 test('扩写管理器:每会话独立控制器,切换只改变可见会话并保留后台状态', () => {
   const created = new Map()
   const createController = (sessionId) => {
@@ -2850,5 +2960,103 @@ test('扩写管理器:每会话独立控制器,切换只改变可见会话并保
   } finally {
     manager.dispose()
     assert.equal(created.get('s1').getSnapshot().disposed, true, '管理器销毁必须释放所有会话控制器')
+  }
+})
+
+test('控制器:自动发送截止时间随状态持久化,恢复后按原剩余时间继续', async () => {
+  const store = makeMemoryStateStore()
+  const first = makeControllerHarness({
+    stateStore: store, autoSendDelayMs: 100000, autoSendTickMs: 1000,
+  })
+  let second = null
+  try {
+    first.controller.setConfig({ enabled: true })
+    first.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: first.inputActions,
+    })
+    first.controller.expand()
+    await waitFor(() => first.controller.getSnapshot().phase === 'result')
+    first.controller.dispose()
+    const persisted = JSON.parse(store.getItem('cxExpandState.v1.s1'))
+    assert.ok(persisted.autoSendDueAt > Date.now(), '自动发送截止时间必须写入持久化状态')
+    persisted.autoSendDueAt = Date.now() + 60000
+
+    second = makeControllerHarness({
+      stateStore: store, autoSendDelayMs: 100000, autoSendTickMs: 1000,
+    })
+    assert.equal(second.controller.restore('s1', persisted), true)
+    assert.equal(second.controller.getSnapshot().autoSendPending, true)
+    assert.equal(second.controller.getSnapshot().autoSendRemainingMs, 0, '输入面未接入时暂不启动计时')
+    assert.equal(second.controller.attachComposer('s1', { inputActions: second.inputActions }), true)
+    const remaining = second.controller.getSnapshot().autoSendRemainingMs
+    assert.ok(remaining > 50000 && remaining <= 60000, '恢复后必须沿用原剩余时间而非重新计时')
+    second.controller.cancelAutoSend()
+    assert.deepEqual(second.writes, [])
+  } finally {
+    first.controller.dispose()
+    second?.controller.dispose()
+  }
+})
+
+test('控制器:恢复时自动发送已到期,输入面接入后立即发送', async () => {
+  const store = makeMemoryStateStore()
+  const first = makeControllerHarness({
+    stateStore: store, autoSendDelayMs: 100000, autoSendTickMs: 1000,
+  })
+  let second = null
+  try {
+    first.controller.setConfig({ enabled: true })
+    first.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: first.inputActions,
+    })
+    first.controller.expand()
+    await waitFor(() => first.controller.getSnapshot().phase === 'result')
+    first.controller.dispose()
+    const persisted = JSON.parse(store.getItem('cxExpandState.v1.s1'))
+    persisted.autoSendDueAt = Date.now() - 1
+
+    second = makeControllerHarness({
+      stateStore: store, autoSendDelayMs: 100000, autoSendTickMs: 1000,
+    })
+    assert.equal(second.controller.restore('s1', persisted), true)
+    assert.equal(second.controller.attachComposer('s1', { inputActions: second.inputActions }), true)
+    await waitFor(() => second.actions.some(([kind]) => kind === 'submit'))
+    assert.deepEqual(second.writes, ['扩写结果'])
+    assert.equal(store.getItem('cxExpandState.v1.s1'), null)
+  } finally {
+    first.controller.dispose()
+    second?.controller.dispose()
+  }
+})
+
+test('扩写管理器:输入面就绪后为所有后台打开会话补接输入', () => {
+  const store = makeMemoryStateStore()
+  store.setItem('cxExpandState.v1.s1', JSON.stringify({ open: true, phase: 'result', autoSendPending: true }))
+  store.setItem('cxExpandState.v1.s2', JSON.stringify({ open: true, phase: 'expanding' }))
+  const attached = []
+  const createController = (sessionId) => {
+    let state = { sessionId, open: false, phase: 'idle' }
+    return {
+      getSnapshot: () => state,
+      subscribe: () => () => {},
+      setConfig() {},
+      restore(id) {
+        state = { ...state, sessionId: id, open: true, phase: 'result' }
+        return true
+      },
+      attachComposer(id) {
+        attached.push(id)
+        return true
+      },
+      dispose() {},
+    }
+  }
+  const manager = createMirrorManager('cxExpandState.v1.')({ createController, storage: store })
+  try {
+    manager.reattachAll()
+    assert.deepEqual(attached.sort(), ['s1', 's2'], '后台会话也必须补接输入,不能依赖当前可见会话')
+    assert.equal(manager.getSnapshot().sessionId, '', '补接输入不得改变当前会话')
+  } finally {
+    manager.dispose()
   }
 })
