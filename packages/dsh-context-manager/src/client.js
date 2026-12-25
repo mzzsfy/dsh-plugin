@@ -271,8 +271,9 @@ const CSS = [
   '.cx-clone__btn--ghost:hover:not(:disabled) { background:var(--cx-hover); }',
   '.cx-clone__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
   // 提示词扩写:输入区入口与固定悬浮窗
+  // 图标按钮沿用宿主动作控件热区,用横向负外边距收紧视觉间距
   '.cx-expand-btn { appearance:none; flex:none; display:inline-flex; align-items:center; justify-content:center;',
-  '  box-sizing:border-box; width:32px; height:32px; padding:0; border:0;',
+  '  box-sizing:border-box; width:32px; height:32px; margin:0 -8px; padding:0; border:0;',
   '  border-radius:999px; background:transparent; color:var(--cx-text-sub); cursor:pointer;',
   '  font:inherit; }',
   '.cx-expand-btn__icon { flex:none; display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; }',

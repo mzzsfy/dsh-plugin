@@ -1759,13 +1759,14 @@ test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () =>
   assert.deepEqual([...new Set(used)].filter((token) => !defined.has(token)), [], '引用的 cx token 必须有定义')
 })
 
-test('源码契约:扩写按钮为无边框纯图标按钮,悬浮与按下才显底色', () => {
+test('源码契约:扩写按钮左右收紧且为无边框纯图标按钮,悬浮与按下才显底色', () => {
   const start = CLIENT_SRC.indexOf("'.cx-expand-btn { appearance:none")
   const end = CLIENT_SRC.indexOf("'.cx-expand { position:fixed", start)
   assert.ok(start >= 0 && end > start, 'client.js 扩写按钮样式切片定位失败')
   const css = CLIENT_SRC.slice(start, end)
   assert.ok(css.includes('width:32px'), '图标按钮宽度必须与输入区动作控件一致')
   assert.ok(css.includes('height:32px'), '图标按钮高度必须与输入区动作控件一致')
+  assert.ok(css.includes('margin:0 -8px'), '图标按钮必须收紧横向留白,视觉间距与宿主工具排一致')
   assert.ok(css.includes('border-radius:999px'), '图标按钮必须与宿主圆形动作控件同形')
   assert.ok(css.includes('padding:0'), '纯图标按钮不得为文字预留内边距')
   assert.ok(css.includes('border:0'), '入口不得带突兀边框')
