@@ -7,9 +7,6 @@
 //   execute     之前宿主自己按 parameters 跑一遍校验,违规抛 ToolArgsError(INVALID_ARGS)
 // execute 返回的是 output.schema 声明的规范值。
 
-import { isAbsolute } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { ACTIONS, SPEC, argErrorCodeOf, helpPayload, validateArgs } from './lib/toolface.mjs'
@@ -19,10 +16,11 @@ export const CONFIG_TOOL_NAME = 'run_dashboard_config'
 export const TOOL_NAMES = Object.freeze([TOOL_NAME, CONFIG_TOOL_NAME])
 export const MAX_TOOLS = 2
 export const MAX_PARAMS = 7
-export const URL_PARAM = 'url'
+export const PARAMS_PARAM = 'params'
+export const DATA_PARAM = 'data'
 
 // 两个注入工具按动作类别分工:运行程序与配置不混在同一张动作表里。
-// url 是每个工具唯一的类 URL 可变目标地址参数;其余动作专属开关收进 options,顶层参数严格不超过 7 个。
+// params 是每个工具唯一的 URL 参数格式可变参数;配置内容对象走 data,顶层参数严格不超过 7 个。
 export const RUN_TOOL_ACTIONS = Object.freeze([
   'help', 'list', 'start', 'stop', 'restart', 'log', 'scan', 'sdks', 'environments', 'run.clear', 'run.abandon',
 ])
@@ -155,15 +153,10 @@ const renderResult = (args, value) => {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
 
-const URL_PARAM_DESCRIPTION = '目标地址（URL 语义）：支持 file:///…、http(s)://…、ssh://…、ws(s)://… 等带协议与主机名的绝对 URL，也接受绝对路径；省略时使用当前会话工作区。file:// 或绝对路径指向本地工作区时按该地址执行，其他 URL 作为可变目标标识随调用传递给业务层。'
+const PARAMS_DESCRIPTION_RUN = '可变参数，URL 参数格式：key=value&key2=value2（URLSearchParams 解析，键值按 URL 编码）。字段随动作变化：start 可传 configId；stop 可传 runId、force（true/false）；restart 可传 runId；log 可传 runId、afterByte、beforeLine、limitLines、runSeq（整数）；run.clear/run.abandon 可传 runId、confirm（true）。configId/runId 也可用顶层同名字段传入，顶层与 params 二选一；其余可变字段必须写进 params。'
+const PARAMS_DESCRIPTION_CONFIG = '可变参数，URL 参数格式：key=value&key2=value2（URLSearchParams 解析，键值按 URL 编码）。字段随动作变化：config.save 可传 expectedRevision（非负整数）；config.delete 可传 configId、expectedRevision（非负整数）；config.duplicate 可传 configId、label、expectedRevision（非负整数）。configId 也可用顶层同名字段传入，顶层与 params 二选一；config.save 的配置内容对象放 data，不写进 params。'
 
-const RUN_OPTION_KEYS = Object.freeze({
-  stop: ['force'],
-  log: ['afterByte', 'beforeLine', 'limitLines', 'runSeq'],
-  'run.clear': ['confirm'],
-  'run.abandon': ['confirm'],
-})
-const RUN_REQUIRED_KEYS = Object.freeze({
+const RUN_TOP_LEVEL_KEYS = Object.freeze({
   start: ['configId'],
   stop: ['runId'],
   restart: ['runId'],
@@ -171,58 +164,12 @@ const RUN_REQUIRED_KEYS = Object.freeze({
   'run.clear': ['runId'],
   'run.abandon': ['runId'],
 })
-const CONFIG_ACTION_KEYS = Object.freeze({
-  help: [],
-  scan: [],
-  sdks: [],
-  environments: [],
-  'config.save': ['configuration', 'expectedRevision'],
-  'config.delete': ['configId', 'expectedRevision'],
-  'config.duplicate': ['configId', 'label', 'expectedRevision'],
+const CONFIG_TOP_LEVEL_KEYS = Object.freeze({
+  'config.delete': ['configId'],
+  'config.duplicate': ['configId'],
 })
 const RUN_ACTIONS = new Set(RUN_TOOL_ACTIONS)
 const CONFIG_ACTIONS = new Set(CONFIG_TOOL_ACTIONS)
-// 目标地址需是带协议与主机名的绝对 URL；本地 file URL 单独校验路径。
-const NON_TARGET_PROTOCOLS = new Set(['javascript:', 'data:', 'vbscript:'])
-
-/**
- * 解析类 URL 的可变目标地址。
- * 返回 { ok: true, url, workspacePath } 或 { ok: false, message }。
- * 只有 file:// 与绝对路径能映射到本地工作区;其他绝对 URL 只作为目标标识下传。
- */
-export function parseTargetUrl(raw) {
-  if (typeof raw !== 'string') return { ok: false, message: 'url 必须是字符串' }
-  const text = raw.trim()
-  if (text === '') return { ok: false, message: 'url 不能为空' }
-  if (isAbsolute(text)) {
-    return { ok: true, url: pathToFileURL(text).href, workspacePath: text }
-  }
-  let parsed
-  try {
-    parsed = new URL(text)
-  } catch {
-    return { ok: false, message: 'url 必须是合法 URL（如 file:///…、https://…）或绝对路径' }
-  }
-  if (parsed.protocol === 'file:') {
-    let workspacePath
-    try {
-      workspacePath = fileURLToPath(parsed)
-    } catch {
-      return { ok: false, message: 'url 不是合法的 file 地址' }
-    }
-    return { ok: true, url: parsed.href, workspacePath }
-  }
-  if (NON_TARGET_PROTOCOLS.has(parsed.protocol)) return { ok: false, message: `url 协议不支持: ${parsed.protocol}` }
-  if (parsed.host === '') return { ok: false, message: 'url 需要带协议与主机名（如 https://…）' }
-  return { ok: true, url: parsed.href, workspacePath: null }
-}
-
-function targetOf(raw) {
-  if (raw === undefined) return { ok: true, value: null }
-  const parsed = parseTargetUrl(raw)
-  if (!parsed.ok) return parsed
-  return { ok: true, value: { url: parsed.url, workspacePath: parsed.workspacePath ?? null } }
-}
 
 function invalidParameter(action, parameter, message) {
   const code = parameter === 'action' ? 'internal' : argErrorCodeOf(action)
@@ -240,6 +187,86 @@ function firstUnknownKey(args, allowed) {
   return null
 }
 
+function duplicateParameter(key) {
+  return { ok: false, code: 'internal', parameter: key, message: `参数重复: ${key}（顶层与 params 只能选一处）` }
+}
+
+function actionFieldsOf(action) {
+  const spec = SPEC[action]
+  return [...spec.required, ...spec.optional, ...spec.runtime]
+}
+
+function paramsItemOf(action, key) {
+  // 配置内容对象体积大，不塞进 URL 参数格式的 params，统一走 data。
+  if (key === 'configuration') return undefined
+  return actionFieldsOf(action).find((item) => item.name === key)
+}
+
+function parseParamsFields(action, raw, domainCode = null) {
+  const code = domainCode ?? argErrorCodeOf(action)
+  const formatError = (message) => ({ ok: false, code, parameter: PARAMS_PARAM, message })
+  if (raw === undefined) return { fields: new Map() }
+  if (typeof raw !== 'string') return { invalid: formatError('params 必须是字符串') }
+  const text = raw.trim()
+  if (text === '') return { fields: new Map() }
+  // URLSearchParams 对坏 % 编码会原样吃下；这里先按 URL 参数格式拦下不完整的百分号编码。
+  if (/%(?![0-9a-fA-F]{2})/.test(text)) {
+    return { invalid: formatError('params 不是合法的 URL 参数格式（百分号编码不完整）') }
+  }
+  const fields = new Map()
+  for (const [key, value] of new URLSearchParams(text).entries()) {
+    if (fields.has(key)) return { invalid: { ok: false, code: 'internal', parameter: key, message: `params 字段重复: ${key}` } }
+    const item = paramsItemOf(action, key)
+    if (item === undefined) return { invalid: unknownParameter(key) }
+    fields.set(key, { item, value })
+  }
+  return { fields }
+}
+
+function coerceParamValue(item, value) {
+  if (item.type === 'integer') {
+    if (/^-?\d+$/.test(value)) {
+      const number = Number(value)
+      if (Number.isSafeInteger(number)) return number
+    }
+    // 不能解析的值保留原串，由 validateArgs 按原有顺序与域类型报错。
+    return value
+  }
+  if (item.type === 'boolean') {
+    if (value === 'true') return true
+    if (value === 'false') return false
+    return value
+  }
+  return value
+}
+
+function normalizeArgs(action, args, identityKeys, includeData, domainCode = null) {
+  const allowed = new Set(['action', PARAMS_PARAM, ...identityKeys, ...(includeData ? [DATA_PARAM] : [])])
+  const unknown = firstUnknownKey(args, allowed)
+  if (unknown !== null) return { invalid: unknown }
+  const parsed = parseParamsFields(action, args[PARAMS_PARAM], domainCode)
+  if (parsed.invalid !== undefined) return parsed
+  const legacy = {}
+  for (const key of identityKeys) {
+    const top = args[key]
+    const query = parsed.fields.get(key)
+    if (top !== undefined && query !== undefined) return { invalid: duplicateParameter(key) }
+    if (top !== undefined) legacy[key] = top
+    else if (query !== undefined) legacy[key] = coerceParamValue(query.item, query.value)
+  }
+  for (const [key, entry] of parsed.fields) {
+    if (identityKeys.includes(key)) continue
+    legacy[key] = coerceParamValue(entry.item, entry.value)
+  }
+  if (includeData) {
+    if (args[DATA_PARAM] === undefined) {
+      return { invalid: { ok: false, code: 'config/invalid', parameter: DATA_PARAM, message: '缺少必填参数 data（config.save 的配置内容对象）' } }
+    }
+    legacy.configuration = args[DATA_PARAM]
+  }
+  return { legacy }
+}
+
 function runParameterSpec() {
   return {
     action: {
@@ -248,13 +275,9 @@ function runParameterSpec() {
       enum: [...RUN_TOOL_ACTIONS],
       description: `操作: ${RUN_TOOL_ACTIONS.join(' / ')}`,
     },
-    [URL_PARAM]: { type: 'string', description: URL_PARAM_DESCRIPTION },
-    configId: { type: 'json', description: '配置 id（非空字符串），start 用它定位。' },
-    runId: { type: 'json', description: '运行记录 id（非空字符串），stop/restart/log/run.clear/run.abandon 用它定位。' },
-    options: {
-      type: 'json',
-      description: '动作开关与日志窗口对象：stop 用 force（布尔 true 强制停止）；run.clear/run.abandon 用 confirm（只认布尔 true）；log 用 afterByte/beforeLine/limitLines/runSeq（整数，具体下限与互斥由动作参数校验）。',
-    },
+    configId: { type: 'string', description: 'start 的配置 id（非空字符串）；也可写进 params 的 configId=...，与顶层二选一。' },
+    runId: { type: 'string', description: 'stop/restart/log/run.clear/run.abandon 的运行记录 id（非空字符串）；也可写进 params，与顶层二选一。' },
+    [PARAMS_PARAM]: { type: 'string', description: PARAMS_DESCRIPTION_RUN },
   }
 }
 
@@ -266,26 +289,24 @@ function configParameterSpec() {
       enum: [...CONFIG_TOOL_ACTIONS],
       description: `操作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
     },
-    [URL_PARAM]: { type: 'string', description: URL_PARAM_DESCRIPTION },
-    configId: { type: 'json', description: '配置 id（非空字符串），config.delete/config.duplicate 用它定位。' },
-    configuration: { type: 'json', description: 'config.save 的配置内容对象。' },
-    expectedRevision: { type: 'json', description: '乐观锁版本号（非负整数），config.save/config.delete/config.duplicate 可用。' },
-    label: { type: 'json', description: 'config.duplicate 的新名字（字符串）。' },
+    configId: { type: 'string', description: 'config.delete/config.duplicate 的配置 id（非空字符串）；也可写进 params，与顶层二选一。' },
+    [DATA_PARAM]: { type: 'object', additionalProperties: true, description: '结构化数据载荷：config.save 的配置内容对象（必填对象）；其他动作不接受 data。' },
+    [PARAMS_PARAM]: { type: 'string', description: PARAMS_DESCRIPTION_CONFIG },
   }
 }
 
 const RUN_TOOL_DESCRIPTION = [
   '运行看板：运行程序相关能力，在 DSH 宿主里启动、停止、重启工作区长驻服务并读取原始日志。',
   `动作（必须通过 action 分发）: ${RUN_TOOL_ACTIONS.join(' / ')}。`,
-  '顶层参数只保留 action、url、configId、runId、options；stop 的 force、run.clear/run.abandon 的 confirm、log 的 afterByte/beforeLine/limitLines/runSeq 收进 options。',
-  'url 是可选目标地址（URL 语义），用于每次调用指定可变目标；省略时沿用当前会话工作区。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
+  '顶层只保留 action、configId、runId、params；configId/runId 也可放进 params，其余可变字段（force、confirm、afterByte/beforeLine/limitLines/runSeq）按 URL 参数格式写进 params。',
+  '工作区由当前会话自动获取，不接受显式 workspace 参数。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
 ].join('')
 
 const CONFIG_TOOL_DESCRIPTION = [
   '运行看板：配置相关能力，读取工作区运行配置并保存、删除、复制配置，查看 SDK 条目与环境探测结果。',
   `动作（必须通过 action 分发）: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
-  '顶层参数只保留 action、url、configId、configuration、expectedRevision、label。',
-  'url 是可选目标地址（URL 语义），用于每次调用指定可变目标；省略时沿用当前会话工作区。',
+  '顶层只保留 action、configId、data、params；config.save 的配置内容对象放 data，其余可变字段（expectedRevision、label）按 URL 参数格式写进 params。',
+  '工作区由当前会话自动获取，不接受显式 workspace 参数。',
 ].join('')
 
 function helpOf(toolName, actions, parameters, notes) {
@@ -297,16 +318,16 @@ function helpOf(toolName, actions, parameters, notes) {
           { action: 'help', args: {} },
           { action: 'list', args: {} },
           { action: 'start', args: { configId: 'my-service' } },
-          { action: 'stop', args: { runId: '<runId>', options: { force: true } } },
-          { action: 'log', args: { runId: '<runId>', options: { limitLines: 100 } } },
-          { action: 'scan', args: { url: 'file:///path/to/workspace' } },
+          { action: 'stop', args: { runId: '<runId>', params: 'force=true' } },
+          { action: 'log', args: { runId: '<runId>', params: 'limitLines=100&runSeq=2' } },
+          { action: 'scan', args: {} },
         ]
       : [
           { action: 'help', args: {} },
-          { action: 'scan', args: { url: 'file:///path/to/workspace' } },
-          { action: 'config.save', args: { configuration: { label: 'my-service' }, expectedRevision: 0 } },
-          { action: 'config.delete', args: { configId: '<configId>' } },
-          { action: 'config.duplicate', args: { configId: '<configId>', label: 'copy' } },
+          { action: 'scan', args: {} },
+          { action: 'config.save', args: { data: { label: 'my-service' }, params: 'expectedRevision=0' } },
+          { action: 'config.delete', args: { configId: '<configId>', params: 'expectedRevision=1' } },
+          { action: 'config.duplicate', args: { configId: '<configId>', params: 'label=copy' } },
         ]
   return {
     ok: true,
@@ -330,58 +351,20 @@ function helpOf(toolName, actions, parameters, notes) {
 
 function runHelp() {
   return helpOf(TOOL_NAME, RUN_TOOL_ACTIONS, Object.keys(runParameterSpec()), [
-    'action 是分发键；url 是可选目标地址（URL 语义，如 file:///…、https://… 或绝对路径）。',
-    'stop/run.clear/run.abandon 的开关与 log 的游标/限额放进 options 对象。',
-    '工作区默认由工具从当前会话自动获取；给了 url 目标地址时按该目标执行或下传。',
+    'action 是分发键，动作表 required/optional 列是业务字段名。',
+    'params 是 URL 参数格式的可变参数（URLSearchParams）：如 runId=r1&force=true 或 afterByte=0&limitLines=100&runSeq=2；未知字段、重复字段与非法整数/布尔值会被拒绝。',
+    'configId/runId 也可用顶层同名字段传，顶层与 params 二选一；其余可变字段必须放 params。',
+    '工作区由工具从当前会话自动获取，不接受显式 workspace 参数。',
   ])
 }
 
 function configHelp() {
   return helpOf(CONFIG_TOOL_NAME, CONFIG_TOOL_ACTIONS, Object.keys(configParameterSpec()), [
-    'action 是分发键；url 是可选目标地址（URL 语义，如 file:///…、https://… 或绝对路径）。',
-    'config.save 传 configuration 对象；config.delete/config.duplicate 用 configId；并发写入可带 expectedRevision。',
-    '工作区默认由工具从当前会话自动获取；给了 url 目标地址时按该目标执行或下传。',
+    'action 是分发键，动作表 required/optional 列是业务字段名。',
+    'params 是 URL 参数格式的可变参数（URLSearchParams）：如 expectedRevision=3 或 configId=c1&label=copy；未知字段、重复字段与非法值会被拒绝。',
+    'config.save 的配置内容对象放 data（必填对象），不要写进 params；configId 也可用顶层同名字段传，顶层与 params 二选一。',
+    '工作区由工具从当前会话自动获取，不接受显式 workspace 参数。',
   ])
-}
-
-function normalizeRunArgs(action, args) {
-  const allowed = new Set(['action', URL_PARAM])
-  for (const key of RUN_REQUIRED_KEYS[action] ?? []) allowed.add(key)
-  const optionKeys = RUN_OPTION_KEYS[action] ?? []
-  if (optionKeys.length > 0) {
-    allowed.add('options')
-    for (const key of optionKeys) allowed.add(key)
-  }
-  const unknown = firstUnknownKey(args, allowed)
-  if (unknown !== null) return { invalid: unknown }
-  const legacy = {}
-  for (const key of RUN_REQUIRED_KEYS[action] ?? []) legacy[key] = args[key]
-  if (optionKeys.length > 0) {
-    if (args.options !== undefined && (args.options === null || typeof args.options !== 'object' || Array.isArray(args.options))) {
-      return { invalid: invalidParameter(action, 'options', 'options 必须是对象') }
-    }
-    const options = args.options ?? {}
-    for (const key of Object.keys(options)) {
-      if (!optionKeys.includes(key)) return { invalid: unknownParameter(key) }
-    }
-    for (const key of optionKeys) {
-      const value = options[key] !== undefined ? options[key] : args[key]
-      if (value !== undefined) legacy[key] = value
-    }
-  }
-  return { legacy }
-}
-
-function normalizeConfigArgs(action, args) {
-  const keys = CONFIG_ACTION_KEYS[action] ?? []
-  const allowed = new Set(['action', URL_PARAM, ...keys])
-  const unknown = firstUnknownKey(args, allowed)
-  if (unknown !== null) return { invalid: unknown }
-  const legacy = {}
-  for (const key of keys) {
-    if (args[key] !== undefined) legacy[key] = args[key]
-  }
-  return { legacy }
 }
 
 function createRunActionTool(call) {
@@ -395,14 +378,12 @@ function createRunActionTool(call) {
     execute: async (args, exec) => {
       const action = args?.action
       if (!RUN_ACTIONS.has(action)) return invalidParameter('help', 'action', `不认识的动作名: ${action}`)
-      const target = targetOf(args[URL_PARAM])
-      if (!target.ok) return invalidParameter(action, URL_PARAM, target.message)
-      const normalized = normalizeRunArgs(action, args)
+      const normalized = normalizeArgs(action, args, RUN_TOP_LEVEL_KEYS[action] ?? [], false)
       if (normalized.invalid) return normalized.invalid
       if (action === 'help') return runHelp()
       const invalid = validateArgs(action, normalized.legacy)
       if (invalid !== null) return { ok: false, code: invalid.code, parameter: invalid.parameter, message: invalid.message }
-      const result = await call(action, normalized.legacy, exec, target.value)
+      const result = await call(action, normalized.legacy, exec)
       return action === 'log' ? projectAgentLog(result) : result
     },
   })
@@ -419,14 +400,12 @@ function createConfigActionTool(call) {
     execute: async (args, exec) => {
       const action = args?.action
       if (!CONFIG_ACTIONS.has(action)) return invalidParameter('help', 'action', `不认识的动作名: ${action}`)
-      const target = targetOf(args[URL_PARAM])
-      if (!target.ok) return { ok: false, code: 'config/invalid', parameter: URL_PARAM, message: target.message }
-      const normalized = normalizeConfigArgs(action, args)
+      const normalized = normalizeArgs(action, args, CONFIG_TOP_LEVEL_KEYS[action] ?? [], action === 'config.save', 'config/invalid')
       if (normalized.invalid) return normalized.invalid
       if (action === 'help') return configHelp()
       const invalid = validateArgs(action, normalized.legacy)
       if (invalid !== null) return { ok: false, code: invalid.code, parameter: invalid.parameter, message: invalid.message }
-      return call(action, normalized.legacy, exec, target.value)
+      return call(action, normalized.legacy, exec)
     },
   })
 }
