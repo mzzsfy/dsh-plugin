@@ -341,7 +341,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
   const supportedTypes = [...new Set([...types, ...TARGET_TYPES])].filter(type => !isContainerType(type) || type === DOCKER_TARGET_TYPE)
   const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon })
   const DockerServers = createDockerServers({ h, hooks, request, toolIcon })
-  return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
+  return function SettingsSection() {
     const [activeTab, setActiveTab] = useState('sdks')
     // 执行目标页的三个环境分组:二级 tab 一次只看一组,新建表单跟着当前组
     const [environmentTab, setEnvironmentTab] = useState('remote')
@@ -367,7 +367,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT)
     const [highlightedTargetId, setHighlightedTargetId] = useState(null)
     // SDK 草稿的所属运行环境:空串即本机,落盘为 null
-    const [sdkDraft, setSdkDraft] = useState({ id: '', type: initialType || 'generic', label: '', bin: '', targetId: initialTarget ?? '' })
+    const [sdkDraft, setSdkDraft] = useState({ id: '', type: 'generic', label: '', bin: '', targetId: '' })
     // SDK 表单里 bin 是否由用户手改过:选定条目时手改值优先,不被自动填充覆盖
     const [sdkBinTouched, setSdkBinTouched] = useState(false)
     // 每个表单自己的就地错误行:目标表单与 SDK 表单分开,失败信息不再挤进全局一条
@@ -379,7 +379,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [dockerServersBusy, setDockerServersBusy] = useState(false)
     const [dockerServersError, setDockerServersError] = useState(null)
     const [dockerManagerOpen, setDockerManagerOpen] = useState(false)
-    useEffect(() => { onBusy?.(busy || dockerServersBusy) }, [busy, dockerServersBusy, onBusy])
     // 等待用户二次确认的 SDK 删除:记录引用列表,确认后带 force 再删
     const [pendingSdkDelete, setPendingSdkDelete] = useState(null)
     // 就地错误在用户改草稿后不再成立:任何字段一改就清,残缺提示会误导
@@ -585,11 +584,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setTargetFormError(null)
         setHighlightedTargetId(null)
         setTargetDraft({ ...targetDraft, name: '', image: '' })
-        const createdId = saved?.targetIds?.[0] ?? saved?.target?.targetId
-        if (embedded && createdId) setSdkDraft(previous => previous.id || previous.bin || previous.label ? previous : { ...previous, targetId: createdId })
         await reload()
       })
-    }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted, embedded])
+    }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted])
 
     useEffect(() => {
       if (highlightedTargetId === null) return
@@ -847,11 +844,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         }, () => {})
       },
     })
-    const prefix = embedded ? 'rd-editor' : 'rd'
     const groupTabs = h('div', { key: 'group-tabs', className: 'rd-settings-subtabs', role: 'tablist', 'aria-label': '运行环境分组' },
       visibleGroups.map((group, index) => h('button', {
         key: group.id, type: 'button', role: 'tab', className: 'rd-settings-subtab',
-        id: `${prefix}-target-tab-${group.id}`, 'aria-controls': `${prefix}-target-group`,
+        id: `rd-target-tab-${group.id}`, 'aria-controls': 'rd-target-group',
         'aria-selected': group.id === activeGroup.id,
         tabIndex: group.id === activeGroup.id ? 0 : -1,
         'data-settings': `target-tab-${group.id}`,
@@ -1080,7 +1076,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const targetsContent = corrupted ?? h('div', { className: 'rd-settings-management' }, groupTabs,
       h('div', {
         className: 'rd-settings-column', 'data-settings': `target-group-${activeGroup.id}`,
-        id: `${prefix}-target-group`, role: 'tabpanel', 'aria-labelledby': `${prefix}-target-tab-${activeGroup.id}`,
+        id: 'rd-target-group', role: 'tabpanel', 'aria-labelledby': `rd-target-tab-${activeGroup.id}`,
       },
         activeGroup.id === 'wsl' ? null : serversStatus,
         remoteMode
@@ -1099,7 +1095,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       { id: 'targets', label: '执行目标', content: targetsContent },
       { id: 'memory', label: LOG_MEMORY_TITLE, content: logMemoryBlock },
     ]
-    if (embedded) tabs.splice(2)
     const navigate = (event, index, items, activate) => {
       const count = items.length
       const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key]
@@ -1109,11 +1104,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       event.currentTarget.parentElement.children[next].focus()
     }
     return h('div', { className: 'rd-settings' },
-      embedded ? null : h('h2', null, '运行看板'),
+      h('h2', null, '运行看板'),
       h('div', { className: 'rd-settings-tabs', role: 'tablist', 'aria-label': '运行看板设置' },
         tabs.map(({ id, label }, index) => h('button', {
-          key: id, type: 'button', role: 'tab', id: `${prefix}-tab-${id}`, className: 'rd-settings-tab',
-          'aria-controls': `${prefix}-panel-${id}`, 'aria-selected': id === activeTab, tabIndex: id === activeTab ? 0 : -1,
+          key: id, type: 'button', role: 'tab', id: `rd-tab-${id}`, className: 'rd-settings-tab',
+          'aria-controls': `rd-panel-${id}`, 'aria-selected': id === activeTab, tabIndex: id === activeTab ? 0 : -1,
           onClick: () => setActiveTab(id), onKeyDown: event => navigate(event, index, tabs, tab => setActiveTab(tab.id)),
         }, toolIcon(id), label))),
       error === null ? null : h('div', { className: 'rd-warn', role: 'alert' }, `错误: ${error}`),
@@ -1121,7 +1116,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         h, openInHost, copyText, busy, retry: () => void submit(corrupted ? reloadSettings : reload),
       }) : null,
       tabs.map(({ id, content }) => h('div', {
-        key: id, id: `${prefix}-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `${prefix}-tab-${id}`,
+        key: id, id: `rd-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `rd-tab-${id}`,
         className: 'rd-settings-panel', hidden: activeTab !== id, tabIndex: 0,
       }, content)),
     )

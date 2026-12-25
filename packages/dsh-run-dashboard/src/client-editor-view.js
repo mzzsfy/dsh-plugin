@@ -57,6 +57,7 @@ function scanGroupGlyphNode(h, folder) {
 const RELOAD_CONFIRM_TEXT = '确认重新加载？将丢弃未保存的修改'
 // 有未保存改动时关闭编辑器要先确认(r24 L14):Esc 与右上角关闭走这一条,取消按钮不弹
 const CLOSE_CONFIRM_TEXT = '放弃未保存的改动？'
+const ENV_MANAGE_HINT = '环境和 SDK 请在设置页的「运行看板」中管理；前往前请先保存当前配置并关闭编辑器。'
 
 function closeConfirmNode(h, { onConfirm, onCancel }) {
   return h('div', {
@@ -896,7 +897,7 @@ export function createEditorView(h, hooks = {}) {
   const ProjectMappingPanel = createProjectMappingPanel(h, hooks)
   const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon })
   // 顶层不校验 hooks:裸装载(factory 没给真实 React)时不该在这里就炸
-  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
+  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
     const useState = hooks.useState
     if (typeof useState !== 'function') throw new Error('EditorView 需要注入 useState')
     const useEffect = hooks.useEffect
@@ -910,10 +911,7 @@ export function createEditorView(h, hooks = {}) {
     const [closeConfirm, setCloseConfirm] = useState(false)
     const [menuOpen, setMenuOpen] = useState(null)
     const [changeType, setChangeType] = useState(null)
-    const [managing, setManaging] = useState(false)
-    const [managerBusy, setManagerBusy] = useState(false)
-    const [refreshing, setRefreshing] = useState(false)
-    const [catalogError, setCatalogError] = useState(false)
+    const [envHint, setEnvHint] = useState(null)
     const [deletion, setDeletion] = useState(null)
     const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS })
     const [scanCollapsed, setScanCollapsed] = useState([])
@@ -928,30 +926,7 @@ export function createEditorView(h, hooks = {}) {
       setScanFilterCollapsed(prev => Array.isArray(prev) && prev.length > 0 ? [] : prev)
     }, [scanOpen])
     const dialog = hooks.useRef?.(null)
-    const manageButton = hooks.useRef?.(null)
-    const finishManagement = async () => {
-      if (refreshing || managerBusy) return
-      setRefreshing(true)
-      try {
-        await onRefreshCatalog()
-        setCatalogError(false)
-      } catch { setCatalogError(true) }
-      finally {
-        setRefreshing(false)
-        setManaging(false)
-      }
-    }
-    useEffect?.(() => {
-      if (!managing) return
-      const button = manageButton?.current
-      return () => { if (button?.isConnected) button.focus({ preventScroll: true }) }
-    }, [managing])
-    useEffect?.(() => {
-      if (!managing || managerBusy || refreshing) return
-      const panel = dialog?.current?.querySelector('.rd-editor__manager')
-      if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.querySelector('[data-role="return-to-draft"]')?.focus()
-    }, [managing, managerBusy, refreshing])
-    useEffect?.(() => { setChangeType(null) }, [selectedId])
+    useEffect?.(() => { setChangeType(null); setEnvHint(null) }, [selectedId])
     const focusMore = () => dialog?.current?.querySelector(menuOpen === 'detail' ? '[data-role="editor-more"]' : '[data-role="editor-list-more"]')?.focus()
     const focusSelected = () => {
       const root = dialog?.current
@@ -1000,7 +975,7 @@ export function createEditorView(h, hooks = {}) {
       if (!doc?.addEventListener) return undefined
       const onKey = (event) => {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-        const root = scanOpen ? dialog?.current?.querySelector('.rd-editor__scan') : managing ? dialog?.current?.querySelector('.rd-editor__manager') : deletion ? dialog?.current?.querySelector('.rd-editor__delete') : dialog?.current
+        const root = scanOpen ? dialog?.current?.querySelector('.rd-editor__scan') : deletion ? dialog?.current?.querySelector('.rd-editor__delete') : dialog?.current
         if (event.key === 'Tab' && root) {
           const tabbable = [...root.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled, summary')]
             .filter(node => node.getClientRects().length && !node.closest('[hidden]'))
@@ -1024,10 +999,8 @@ export function createEditorView(h, hooks = {}) {
           if (!scanBusy) onScanClose?.()
           return
         }
-        if (managing && root?.querySelector('[role="alertdialog"], [role="dialog"]')) return
         event.preventDefault()
         event.stopPropagation()
-        if (managing) { void finishManagement(); return }
         if (deletion) { if (!busy) dismissDelete(); return }
         if (changeType && changeType.id === selectedId) { setChangeType(null); return }
         if (menuOpen) { setMenuOpen(null); focusMore(); return }
@@ -1043,7 +1016,7 @@ export function createEditorView(h, hooks = {}) {
       }
       doc.addEventListener('keydown', onKey, true)
       return () => doc.removeEventListener('keydown', onKey, true)
-    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose, onScanFilter])
+    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, scanOpen, scanBusy, onScanClose, onScanFilter])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
     const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -1120,8 +1093,8 @@ export function createEditorView(h, hooks = {}) {
           children.push(h('div', { key: 'instance', className: 'rd-editor__field' },
             h('div', { className: 'rd-editor__env-head' },
               h('label', { className: 'rd-editor__field-label', htmlFor: 'rd-editor-runtime' }, '运行于'),
-              Manager && onRefreshCatalog ? h('button', { type: 'button', ref: manageButton, className: 'rd-editor__env-mode',
-                disabled, 'data-role': 'manage-environments', onClick: () => { setChangeType(null); setManaging(true) } }, '管理环境和 SDK') : null),
+              h('button', { type: 'button', className: 'rd-editor__env-mode',
+                'data-role': 'manage-environments', onClick: () => setEnvHint({ selectedId }) }, '管理环境和 SDK')),
             // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
             h('select', { id: 'rd-editor-runtime', className: 'rd-editor__select', 'data-field': 'sdkId', disabled: disabled || state.settingsCorrupted,
               value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : '',
@@ -1136,8 +1109,8 @@ export function createEditorView(h, hooks = {}) {
             ])),
             draft?.sdkId && !sdkKnown ? h('option', { key: '__stale', disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
             draft?.targetId && !draft?.sdkId && !systemTargets.some(item => item.value === draft.targetId)
-              ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null)))
-          if (catalogError) children.push(h('span', { key: 'catalog-error', className: 'rd-editor__field-error', role: 'alert' }, '未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。'))
+              ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null),
+            envHint !== null && envHint.selectedId === selectedId ? h('span', { key: 'env-hint', className: 'rd-editor__field-help', 'data-role': 'manage-environments-hint', role: 'status' }, ENV_MANAGE_HINT) : null))
           if (target?.type === 'ssh' || target?.type === 'docker-remote') {
             children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? '', onChange: onProjectMapping, onRefreshCatalog }))
           }
@@ -1457,13 +1430,8 @@ export function createEditorView(h, hooks = {}) {
       })
       : null
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
-      h('div', { key: 'left', inert: deletion || managing || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),
-      h('div', { key: 'right', inert: deletion || managing || scanNode ? true : undefined, className: 'rd-editor__right' }, rightChildren),
-      managing ? h('div', { key: 'manager', className: 'rd-editor__manager', inert: scanNode ? true : undefined, role: 'dialog', 'aria-modal': true, 'aria-label': '管理环境和 SDK' },
-        h('div', { className: 'rd-editor__detail-head' },
-          h('button', { type: 'button', className: 'rd-button', 'data-role': 'return-to-draft', disabled: managerBusy || refreshing, onClick: finishManagement }, refreshing ? '更新中…' : '返回运行配置'),
-          h('span', { className: 'rd-editor__detail-title' }, '管理环境和 SDK')),
-        h('div', { inert: refreshing ? true : undefined }, h(Manager, { embedded: true, initialType: draft?.sdkProfileId, initialTarget: target?.targetId, onBusy: setManagerBusy }))) : null,
+      h('div', { key: 'left', inert: deletion || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),
+      h('div', { key: 'right', inert: deletion || scanNode ? true : undefined, className: 'rd-editor__right' }, rightChildren),
       deletion ? h('div', { key: 'delete', className: 'rd-editor__shade' },
         h('div', { className: 'rd-editor__delete', role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': 'rd-delete-title', 'aria-describedby': 'rd-delete-note' },
           h('strong', { id: 'rd-delete-title' }, `${deletion.persisted ? '删除配置' : '丢弃草稿'}「${deletion.name}」？`),

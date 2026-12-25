@@ -473,11 +473,6 @@
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rd-editor__manager { position: absolute; inset: 0; z-index: 4; overflow: auto; overscroll-behavior: contain; background: var(--rd-bg-panel); }
-.rd-editor__manager .rd-editor__detail-head { gap: 16px; }
-.rd-editor__manager .rd-settings { max-width: 100%; padding: 16px 20px; }
-.rd-editor__manager .rd-settings-management { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
-.rd-editor__manager .rd-settings-management > section { min-width: 0; }
 .rd-editor :is(.rd-editor__head,.rd-editor__detail-head) .rd-icon-button { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); cursor: pointer; background: transparent; color: var(--rd-text-2); font: inherit; line-height: 1; flex: none; }
 .rd-editor .rd-icon-button:enabled:is(:hover,[aria-expanded=true]) { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-editor .rd-icon-button:disabled { opacity: .4; cursor: not-allowed; }
@@ -2715,6 +2710,7 @@ ${confirmOverwriteText({
   }
   var RELOAD_CONFIRM_TEXT = "确认重新加载？将丢弃未保存的修改";
   var CLOSE_CONFIRM_TEXT = "放弃未保存的改动？";
+  var ENV_MANAGE_HINT = "环境和 SDK 请在设置页的「运行看板」中管理；前往前请先保存当前配置并关闭编辑器。";
   function closeConfirmNode(h, { onConfirm, onCancel }) {
     return h("div", {
       key: "close-confirm",
@@ -3592,7 +3588,7 @@ ${confirmOverwriteText({
     const EnvironmentField = createEnvironmentField(h, hooks);
     const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
     const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
-    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
+    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
       const useEffect = hooks.useEffect;
@@ -3606,10 +3602,7 @@ ${confirmOverwriteText({
       const [closeConfirm, setCloseConfirm] = useState(false);
       const [menuOpen, setMenuOpen] = useState(null);
       const [changeType, setChangeType] = useState(null);
-      const [managing, setManaging] = useState(false);
-      const [managerBusy, setManagerBusy] = useState(false);
-      const [refreshing, setRefreshing] = useState(false);
-      const [catalogError, setCatalogError] = useState(false);
+      const [envHint, setEnvHint] = useState(null);
       const [deletion, setDeletion] = useState(null);
       const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS });
       const [scanCollapsed, setScanCollapsed] = useState([]);
@@ -3624,34 +3617,9 @@ ${confirmOverwriteText({
         setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
       }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
-      const manageButton = hooks.useRef?.(null);
-      const finishManagement = async () => {
-        if (refreshing || managerBusy) return;
-        setRefreshing(true);
-        try {
-          await onRefreshCatalog();
-          setCatalogError(false);
-        } catch {
-          setCatalogError(true);
-        } finally {
-          setRefreshing(false);
-          setManaging(false);
-        }
-      };
-      useEffect?.(() => {
-        if (!managing) return;
-        const button = manageButton?.current;
-        return () => {
-          if (button?.isConnected) button.focus({ preventScroll: true });
-        };
-      }, [managing]);
-      useEffect?.(() => {
-        if (!managing || managerBusy || refreshing) return;
-        const panel = dialog?.current?.querySelector(".rd-editor__manager");
-        if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.querySelector('[data-role="return-to-draft"]')?.focus();
-      }, [managing, managerBusy, refreshing]);
       useEffect?.(() => {
         setChangeType(null);
+        setEnvHint(null);
       }, [selectedId]);
       const focusMore = () => dialog?.current?.querySelector(menuOpen === "detail" ? '[data-role="editor-more"]' : '[data-role="editor-list-more"]')?.focus();
       const focusSelected = () => {
@@ -3704,7 +3672,7 @@ ${confirmOverwriteText({
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : managing ? dialog?.current?.querySelector(".rd-editor__manager") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
+          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -3727,13 +3695,8 @@ ${confirmOverwriteText({
             if (!scanBusy) onScanClose?.();
             return;
           }
-          if (managing && root?.querySelector('[role="alertdialog"], [role="dialog"]')) return;
           event.preventDefault();
           event.stopPropagation();
-          if (managing) {
-            void finishManagement();
-            return;
-          }
           if (deletion) {
             if (!busy) dismissDelete();
             return;
@@ -3759,7 +3722,7 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose, onScanFilter]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -3853,17 +3816,12 @@ ${confirmOverwriteText({
                 "div",
                 { className: "rd-editor__env-head" },
                 h("label", { className: "rd-editor__field-label", htmlFor: "rd-editor-runtime" }, "运行于"),
-                Manager && onRefreshCatalog ? h("button", {
+                h("button", {
                   type: "button",
-                  ref: manageButton,
                   className: "rd-editor__env-mode",
-                  disabled,
                   "data-role": "manage-environments",
-                  onClick: () => {
-                    setChangeType(null);
-                    setManaging(true);
-                  }
-                }, "管理环境和 SDK") : null
+                  onClick: () => setEnvHint({ selectedId })
+                }, "管理环境和 SDK")
               ),
               // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
               h(
@@ -3886,9 +3844,9 @@ ${confirmOverwriteText({
                 ])),
                 draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
                 draft?.targetId && !draft?.sdkId && !systemTargets.some((item) => item.value === draft.targetId) ? h("option", { key: "__stale-target", value: `__system:${draft.targetId}`, disabled: true }, "目标已不可用，请重选") : null
-              )
+              ),
+              envHint !== null && envHint.selectedId === selectedId ? h("span", { key: "env-hint", className: "rd-editor__field-help", "data-role": "manage-environments-hint", role: "status" }, ENV_MANAGE_HINT) : null
             ));
-            if (catalogError) children.push(h("span", { key: "catalog-error", className: "rd-editor__field-error", role: "alert" }, "未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。"));
             if (target?.type === "ssh" || target?.type === "docker-remote") {
               children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? "", onChange: onProjectMapping, onRefreshCatalog }));
             }
@@ -4248,19 +4206,8 @@ ${confirmOverwriteText({
         onSelectGroup: onScanGroupToggle
       }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
-        managing ? h(
-          "div",
-          { key: "manager", className: "rd-editor__manager", inert: scanNode ? true : void 0, role: "dialog", "aria-modal": true, "aria-label": "管理环境和 SDK" },
-          h(
-            "div",
-            { className: "rd-editor__detail-head" },
-            h("button", { type: "button", className: "rd-button", "data-role": "return-to-draft", disabled: managerBusy || refreshing, onClick: finishManagement }, refreshing ? "更新中…" : "返回运行配置"),
-            h("span", { className: "rd-editor__detail-title" }, "管理环境和 SDK")
-          ),
-          h("div", { inert: refreshing ? true : void 0 }, h(Manager, { embedded: true, initialType: draft?.sdkProfileId, initialTarget: target?.targetId, onBusy: setManagerBusy }))
-        ) : null,
+        h("div", { key: "left", inert: deletion || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert: deletion || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
         deletion ? h(
           "div",
           { key: "delete", className: "rd-editor__shade" },
@@ -6226,7 +6173,7 @@ ${confirmOverwriteText({
     const supportedTypes = [.../* @__PURE__ */ new Set([...types, ...TARGET_TYPES])].filter((type) => !isContainerType(type) || type === DOCKER_TARGET_TYPE);
     const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon });
     const DockerServers = createDockerServers({ h, hooks, request, toolIcon });
-    return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
+    return function SettingsSection() {
       const [activeTab, setActiveTab] = useState("sdks");
       const [environmentTab, setEnvironmentTab] = useState("remote");
       const [targets, setTargets] = useState([]);
@@ -6247,7 +6194,7 @@ ${confirmOverwriteText({
       const [busy, setBusy] = useState(false);
       const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
-      const [sdkDraft, setSdkDraft] = useState({ id: "", type: initialType || "generic", label: "", bin: "", targetId: initialTarget ?? "" });
+      const [sdkDraft, setSdkDraft] = useState({ id: "", type: "generic", label: "", bin: "", targetId: "" });
       const [sdkBinTouched, setSdkBinTouched] = useState(false);
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
@@ -6257,9 +6204,6 @@ ${confirmOverwriteText({
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
       const [dockerManagerOpen, setDockerManagerOpen] = useState(false);
-      useEffect(() => {
-        onBusy?.(busy || dockerServersBusy);
-      }, [busy, dockerServersBusy, onBusy]);
       const [pendingSdkDelete, setPendingSdkDelete] = useState(null);
       useEffect(() => {
         setTargetFormError(null);
@@ -6450,11 +6394,9 @@ ${confirmOverwriteText({
           setTargetFormError(null);
           setHighlightedTargetId(null);
           setTargetDraft({ ...targetDraft, name: "", image: "" });
-          const createdId = saved?.targetIds?.[0] ?? saved?.target?.targetId;
-          if (embedded && createdId) setSdkDraft((previous) => previous.id || previous.bin || previous.label ? previous : { ...previous, targetId: createdId });
           await reload();
         });
-      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted, embedded]);
+      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted]);
       useEffect(() => {
         if (highlightedTargetId === null) return;
         const row = globalThis.document?.querySelector?.('.rd-settings [data-target-id][aria-current="true"]');
@@ -6698,7 +6640,6 @@ ${confirmOverwriteText({
           });
         }
       });
-      const prefix = embedded ? "rd-editor" : "rd";
       const groupTabs = h(
         "div",
         { key: "group-tabs", className: "rd-settings-subtabs", role: "tablist", "aria-label": "运行环境分组" },
@@ -6707,8 +6648,8 @@ ${confirmOverwriteText({
           type: "button",
           role: "tab",
           className: "rd-settings-subtab",
-          id: `${prefix}-target-tab-${group.id}`,
-          "aria-controls": `${prefix}-target-group`,
+          id: `rd-target-tab-${group.id}`,
+          "aria-controls": "rd-target-group",
           "aria-selected": group.id === activeGroup.id,
           tabIndex: group.id === activeGroup.id ? 0 : -1,
           "data-settings": `target-tab-${group.id}`,
@@ -6980,9 +6921,9 @@ ${confirmOverwriteText({
           {
             className: "rd-settings-column",
             "data-settings": `target-group-${activeGroup.id}`,
-            id: `${prefix}-target-group`,
+            id: "rd-target-group",
             role: "tabpanel",
-            "aria-labelledby": `${prefix}-target-tab-${activeGroup.id}`
+            "aria-labelledby": `rd-target-tab-${activeGroup.id}`
           },
           activeGroup.id === "wsl" ? null : serversStatus,
           remoteMode ? serversStatus === null && h("div", { "data-settings": "ssh-connections-page" }, serverManager(true)) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm)
@@ -7004,7 +6945,6 @@ ${confirmOverwriteText({
         { id: "targets", label: "执行目标", content: targetsContent },
         { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock }
       ];
-      if (embedded) tabs.splice(2);
       const navigate = (event, index, items, activate) => {
         const count = items.length;
         const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
@@ -7016,7 +6956,7 @@ ${confirmOverwriteText({
       return h(
         "div",
         { className: "rd-settings" },
-        embedded ? null : h("h2", null, "运行看板"),
+        h("h2", null, "运行看板"),
         h(
           "div",
           { className: "rd-settings-tabs", role: "tablist", "aria-label": "运行看板设置" },
@@ -7024,9 +6964,9 @@ ${confirmOverwriteText({
             key: id,
             type: "button",
             role: "tab",
-            id: `${prefix}-tab-${id}`,
+            id: `rd-tab-${id}`,
             className: "rd-settings-tab",
-            "aria-controls": `${prefix}-panel-${id}`,
+            "aria-controls": `rd-panel-${id}`,
             "aria-selected": id === activeTab,
             tabIndex: id === activeTab ? 0 : -1,
             onClick: () => setActiveTab(id),
@@ -7043,9 +6983,9 @@ ${confirmOverwriteText({
         }) : null,
         tabs.map(({ id, content }) => h("div", {
           key: id,
-          id: `${prefix}-panel-${id}`,
+          id: `rd-panel-${id}`,
           role: "tabpanel",
-          "aria-labelledby": `${prefix}-tab-${id}`,
+          "aria-labelledby": `rd-tab-${id}`,
           className: "rd-settings-panel",
           hidden: activeTab !== id,
           tabIndex: 0
@@ -12915,7 +12855,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             onScanGroupToggle: toggleGroupEditorScan,
             onScanFilter: filterEditorScan,
             onScanImport: () => void importEditorScan(),
-            Manager: SettingsSection,
             onProjectMapping: (body) => fetchJson("/editor/project", { method: "POST", body: JSON.stringify(body) }, current.boundWorkspace.id),
             onRefreshCatalog: async () => {
               const generation = pageGeneration;

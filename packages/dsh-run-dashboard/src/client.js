@@ -4166,7 +4166,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onScanGroupToggle: toggleGroupEditorScan,
           onScanFilter: filterEditorScan,
           onScanImport: () => void importEditorScan(),
-          Manager: SettingsSection,
           onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),
           onRefreshCatalog: async () => {
             const generation = pageGeneration
