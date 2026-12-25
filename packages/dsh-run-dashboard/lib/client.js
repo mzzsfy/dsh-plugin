@@ -446,6 +446,44 @@
 }
 .rd-editor__title { font-weight: 600; font-size: 14px; flex: 1 1 auto; }
 .rd-editor__group { padding: 6px 10px 2px; font-size: 11px; font-weight: 500; color: var(--rd-text-3); }
+.rd-editor__config-search {
+  position: sticky;
+  top: 52px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 8px 4px;
+  padding: 2px 0 4px;
+  background: var(--dsw-alias-bg-module-platform);
+}
+.rd-editor__config-search-input { flex: 1 1 auto; }
+.rd-editor__config-search-input::-webkit-search-cancel-button { display: none; }
+.rd-editor__config-search-clear {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-editor__config-search-clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-editor__config-search-clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-editor__config-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 12px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+  text-align: center;
+}
 .rd-editor__row {
   display: flex;
   align-items: center;
@@ -567,6 +605,8 @@
   .rd-editor { flex-direction: column; width: 100%; height: 100%; max-height: 100dvh; border: 0; border-radius: 0; }
   .rd-editor__left { width: 100%; border: 0; overflow: visible; }
   .rd-editor__head { height: 48px; padding-inline: 12px; }
+  .rd-editor__config-search { display: none; }
+  .rd-editor__config-search-empty { display: none; }
   .rd-editor__row, .rd-editor__switch + .rd-editor__title { display: none; }
   .rd-editor__section[data-section=task] { grid-template-columns: minmax(0,1fr); }
   .rd-editor__head { margin-bottom: 0; }
@@ -2013,7 +2053,7 @@ ${confirmOverwriteText({
         const interpreter = typeof item.interpreter === "string" ? item.interpreter : "";
         const interpreterArgs = stringListOf(item.interpreterArgs);
         const args = stringListOf(item.args);
-        const textOf3 = (value) => typeof value === "string" ? value : "";
+        const textOf4 = (value) => typeof value === "string" ? value : "";
         const formOption = (value, label) => h(
           "label",
           { key: `form-${value}`, className: "rd-hooks__form-option" },
@@ -2088,7 +2128,7 @@ ${confirmOverwriteText({
               className: "rd-hooks__textarea",
               rows: 3,
               "data-hook-field": "command",
-              value: textOf3(item.command),
+              value: textOf4(item.command),
               disabled,
               spellCheck: false,
               placeholder: "在当前运行目标中执行的脚本",
@@ -2162,6 +2202,184 @@ ${confirmOverwriteText({
       if (editor !== null) parts.push(editor);
       return h("div", { key: "run-hooks", className: "rd-hooks", "data-run-hooks": "" }, [styleNode(), ...parts]);
     };
+  }
+
+  // src/lib/state.mjs
+  var NON_TERMINAL_STATES = Object.freeze([
+    "queued",
+    "building",
+    "starting",
+    "running",
+    "stopping",
+    "restarting",
+    "stop-unconfirmed-live",
+    "stop-unconfirmed-cleanup"
+  ]);
+  var TERMINAL_STATES = Object.freeze([
+    "exited",
+    "stopped",
+    "failed-spawn",
+    "failed-beforeRun",
+    "failed-build",
+    "failed-exit"
+  ]);
+  var ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES]);
+  var STATE_SET = new Set(ALL_STATES);
+  var isKnownState = (state) => STATE_SET.has(state);
+  var TERMINAL_SET = new Set(TERMINAL_STATES);
+  var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
+  var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
+  var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
+  var PREPARING_STATES = Object.freeze(["queued", "building", "starting", "restarting"]);
+  var PREPARING_SET = new Set(PREPARING_STATES);
+  var BADGES = Object.freeze({
+    PREPARING: "准备中",
+    RUNNING: "运行中",
+    STOPPED: "已停止"
+  });
+  var BADGE_OF = Object.freeze({
+    queued: BADGES.PREPARING,
+    building: BADGES.PREPARING,
+    starting: BADGES.PREPARING,
+    restarting: BADGES.PREPARING,
+    running: BADGES.RUNNING,
+    stopping: BADGES.RUNNING,
+    "stop-unconfirmed-live": BADGES.RUNNING,
+    "stop-unconfirmed-cleanup": BADGES.STOPPED,
+    exited: BADGES.STOPPED,
+    stopped: BADGES.STOPPED,
+    "failed-spawn": BADGES.STOPPED,
+    "failed-beforeRun": BADGES.STOPPED,
+    "failed-build": BADGES.STOPPED,
+    "failed-exit": BADGES.STOPPED
+  });
+  function badgeOf(state) {
+    const badge = BADGE_OF[state];
+    if (badge === void 0) throw new Error(`未知内部状态: ${state}`);
+    return badge;
+  }
+  var AUX_OF = Object.freeze({
+    stopping: "停止处理中",
+    "stop-unconfirmed-live": "停止未确认",
+    "stop-unconfirmed-cleanup": "停止清理未确认"
+  });
+  function auxiliaryMarkOf(state) {
+    return AUX_OF[state] ?? null;
+  }
+  var FAILED_STATES = Object.freeze(["failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
+  var FAILED_SET = new Set(FAILED_STATES);
+  var hasFailureMark = (state) => FAILED_SET.has(state);
+  var FAILURE_CAUSE = Object.freeze({
+    SPAWN: "failed-spawn",
+    BEFORE_RUN: "failed-beforeRun",
+    BUILD: "failed-build",
+    EXIT: "failed-exit",
+    INTERRUPTED: "interrupted",
+    USER_STOP: "user-stop"
+  });
+  var STOP_PATH_STATES = Object.freeze(["stopping"]);
+  var STOP_PATH_SET = new Set(STOP_PATH_STATES);
+  var INTERRUPTED_FROM_VALUES = Object.freeze(["running", "stopping"]);
+  var INTERRUPTED_FROM_SET = new Set(INTERRUPTED_FROM_VALUES);
+  var PROBE_RESULTS = Object.freeze({
+    RUNNING: "running",
+    EXITED_CARRIER_CLEAN: "exited-carrier-clean",
+    EXITED_CARRIER_DIRTY: "exited-carrier-dirty",
+    FAILED: "probe-failed"
+  });
+
+  // src/model/list-search.js
+  var IDLE_STATE = "idle";
+  var IDLE_SEARCH_WORDS = "空闲 未运行 尚无记录";
+  var FAILED_SEARCH_WORDS = "失败 运行失败";
+  var textOf2 = (value) => typeof value === "string" || typeof value === "number" ? String(value) : "";
+  var appendValue = (parts, value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) appendValue(parts, item);
+    } else if (typeof value === "string" || typeof value === "number") {
+      const text3 = textOf2(value).trim();
+      if (text3 !== "") parts.push(text3);
+    }
+  };
+  var normalizedText = (parts) => parts.join("\n").toLowerCase().replaceAll("\\", "/");
+  function stateSearchTextOf(state) {
+    const value = typeof state === "string" && state !== "" ? state : IDLE_STATE;
+    if (value === IDLE_STATE) return `${IDLE_STATE} ${IDLE_SEARCH_WORDS}`;
+    if (isKnownState(value) === false) return value;
+    const parts = [value, badgeOf(value), auxiliaryMarkOf(value)];
+    if (value === "queued") parts.push("排队");
+    if (FAILED_STATES.includes(value)) parts.push(FAILED_SEARCH_WORDS);
+    if (value === "stopped") parts.push("已停止 停止");
+    if (NON_TERMINAL_STATES.includes(value)) parts.push("活动");
+    return parts.filter((part) => part !== null).join(" ");
+  }
+  function configSearchTextOf(config) {
+    const parts = [];
+    if (config === null || typeof config !== "object") return "";
+    appendValue(parts, [
+      config.label,
+      config.name,
+      config.configId,
+      config.command,
+      config.args,
+      config.options?.cwd,
+      config.cwd,
+      config.group,
+      config.sdkProfileId,
+      config.targetId
+    ]);
+    for (const step of [config.build, ...Array.isArray(config.beforeRun) ? config.beforeRun : []]) {
+      if (step === null || typeof step !== "object") {
+        appendValue(parts, step);
+        continue;
+      }
+      appendValue(parts, [step.command, step.args, step.cwd]);
+    }
+    if (Array.isArray(config.hooks)) {
+      for (const hook of config.hooks) {
+        if (hook === null || typeof hook !== "object") continue;
+        appendValue(parts, [
+          hook.kind,
+          hook.configId,
+          hook.command,
+          hook.file,
+          hook.interpreter,
+          hook.interpreterArgs,
+          hook.args
+        ]);
+      }
+    }
+    return normalizedText(parts);
+  }
+  function recordSearchTextOf(record) {
+    if (record === null || typeof record !== "object") return "";
+    const parts = [];
+    appendValue(parts, [
+      record.runId,
+      record.configId,
+      record.configLabel,
+      record.group,
+      record.workspace,
+      record.failureStage,
+      record.failureDetail,
+      Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null
+    ]);
+    parts.push(stateSearchTextOf(record.state));
+    return normalizedText(parts);
+  }
+  function listSearchTokens(query) {
+    if (typeof query !== "string") return [];
+    return query.toLowerCase().replaceAll("\\", "/").trim().split(/\s+/).filter((token) => token !== "");
+  }
+  function createListSearch(query) {
+    const tokens = listSearchTokens(query);
+    const active = tokens.length > 0;
+    const matches = (searchText) => {
+      if (active === false) return true;
+      const haystack = typeof searchText === "string" ? searchText.toLowerCase().replaceAll("\\", "/") : "";
+      return tokens.every((token) => haystack.includes(token));
+    };
+    return { active, matches };
   }
 
   // src/model/scan-view.js
@@ -3604,6 +3822,7 @@ ${confirmOverwriteText({
       const [changeType, setChangeType] = useState(null);
       const [envHint, setEnvHint] = useState(null);
       const [deletion, setDeletion] = useState(null);
+      const [configFilter, setConfigFilter] = useState("");
       const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS });
       const [scanCollapsed, setScanCollapsed] = useState([]);
       const [scanFilterCollapsed, setScanFilterCollapsed] = useState([]);
@@ -3684,6 +3903,13 @@ ${confirmOverwriteText({
             return;
           }
           if (event.key !== "Escape") return;
+          if (event.target?.getAttribute?.("data-role") === "editor-config-filter") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (configFilter !== "") setConfigFilter("");
+            else event.target.blur?.();
+            return;
+          }
           if (scanOpen) {
             event.preventDefault();
             event.stopPropagation();
@@ -3722,13 +3948,16 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, scanOpen, scanBusy, onScanClose, onScanFilter]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
         const row = rowOf(value);
         return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? "新建配置" : "未命名配置") } };
       });
+      const configSearch = createListSearch(configFilter);
+      const visibleRows = configSearch.active ? rows.filter(({ id, row }) => configSearch.matches(`${row.label}
+${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const applyEditTo = (patch) => {
         setChangeType(null);
         onEdit(selectedId, patch);
@@ -3995,7 +4224,10 @@ ${confirmOverwriteText({
             className: "rd-editor__switch",
             value: selectedId ?? "",
             "aria-label": "切换配置",
-            onChange: (event) => onSelect(event.currentTarget.value)
+            onChange: (event) => {
+              setConfigFilter("");
+              onSelect(event.currentTarget.value);
+            }
           }, rows.map(({ id, row }) => h("option", { key: id, value: id }, row.label || "未命名配置"))) : null,
           h("span", { key: "title", className: "rd-editor__title", title: state.workspace?.path ?? "" }, "运行配置"),
           ...listActions.map((action) => h("button", {
@@ -4019,6 +4251,36 @@ ${confirmOverwriteText({
           }, { ...listActions[1], glyph: "trash" }, listActions[3]])
         ])
       ];
+      if (rows.length > 1) {
+        leftChildren.push(h("div", {
+          key: "config-search",
+          className: "rd-editor__config-search",
+          "data-role": "editor-config-search",
+          role: "search"
+        }, [
+          h("input", {
+            key: "input",
+            type: "search",
+            className: "rd-editor__input rd-editor__config-search-input",
+            value: configFilter,
+            placeholder: "搜索配置名称、命令或目录",
+            "aria-label": "搜索运行配置",
+            "data-role": "editor-config-filter",
+            autoComplete: "off",
+            spellCheck: false,
+            onChange: (event) => setConfigFilter(event.currentTarget.value)
+          }),
+          configFilter === "" ? null : h("button", {
+            key: "clear",
+            type: "button",
+            className: "rd-editor__config-search-clear",
+            "data-role": "editor-config-filter-clear",
+            title: "清除搜索",
+            "aria-label": "清除搜索",
+            onClick: () => setConfigFilter("")
+          }, icon("close"))
+        ]));
+      }
       if (state.configs.length === 0) {
         leftChildren.push(h("div", { key: "scan-entry", className: "rd-editor__scan-entry" }, [
           h("button", {
@@ -4037,26 +4299,48 @@ ${confirmOverwriteText({
           }, scanReason) : null
         ]));
       }
-      for (const { id, row } of rows) {
+      if (configSearch.active && visibleRows.length === 0) {
+        leftChildren.push(h("div", {
+          key: "config-search-empty",
+          className: "rd-editor__config-search-empty",
+          "data-role": "editor-config-search-empty"
+        }, [
+          h("div", { key: "text" }, "没有匹配的运行配置"),
+          h("button", {
+            key: "clear",
+            type: "button",
+            className: "rd-button",
+            "data-role": "editor-config-filter-reset",
+            onClick: () => setConfigFilter("")
+          }, "清除搜索")
+        ]));
+      }
+      for (const { id, row } of visibleRows) {
         leftChildren.push(h(
           "div",
           {
             key: `row-${id}`,
             role: "listitem",
-            draggable: !disabled && state.drafts.get(id).configId != null,
+            draggable: configSearch.active === false && !disabled && state.drafts.get(id).configId != null,
             onContextMenu: (event) => {
               event.preventDefault();
               if (disabled) return;
               if (selectedId !== id) onSelect(id);
               setMenuOpen("list");
             },
-            onDragStart: (event) => event.dataTransfer.setData("application/x-rd-editor-row", id),
+            onDragStart: (event) => {
+              if (configSearch.active) {
+                event.preventDefault();
+                return;
+              }
+              event.dataTransfer.setData("application/x-rd-editor-row", id);
+            },
             onDragOver: (event) => {
-              if (!disabled && state.drafts.get(id).configId != null) event.preventDefault();
+              if (!configSearch.active && !disabled && state.drafts.get(id).configId != null) event.preventDefault();
             },
             onDrop: (event) => {
               event.preventDefault();
-              if (disabled) return;
+              if (disabled || configSearch.active) return;
               const source = event.dataTransfer.getData("application/x-rd-editor-row");
               const rect = event.currentTarget.getBoundingClientRect();
               onReorder?.(source, id, event.clientY >= rect.top + rect.height / 2);
@@ -5060,7 +5344,7 @@ ${confirmOverwriteText({
   var isObject2 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
   var clone = (value) => value === void 0 ? void 0 : JSON.parse(JSON.stringify(value));
   var same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  var textOf2 = (value) => typeof value === "string" ? value : "";
+  var textOf3 = (value) => typeof value === "string" ? value : "";
   var fieldKey = () => `__field_${Math.random().toString(36).slice(2)}`;
   function argsTextOf(args) {
     if (Array.isArray(args) === false) return "";
@@ -5082,9 +5366,9 @@ ${confirmOverwriteText({
   }
   var fragmentArgsOf = (text3) => parseArgsText(text3).filter((item) => typeof item === "string");
   var optionTextOf = (option) => {
-    const label = textOf2(option?.name) || textOf2(option?.value);
+    const label = textOf3(option?.name) || textOf3(option?.value);
     const args = Array.isArray(option?.args) ? option.args : [];
-    return args.length === 0 ? `${textOf2(option?.value)}|${label}` : `${textOf2(option?.value)}|${label}|${formatArguments(args)}`;
+    return args.length === 0 ? `${textOf3(option?.value)}|${label}` : `${textOf3(option?.value)}|${label}|${formatArguments(args)}`;
   };
   var optionFromText = (text3, previous) => {
     const parts = String(text3 ?? "").split("|");
@@ -5118,8 +5402,8 @@ ${confirmOverwriteText({
     const source = isObject2(field) ? field : {};
     const type = FIELD_TYPES2.some((item) => item.value === source.type) ? source.type : "text";
     const draft = {
-      id: textOf2(source.id),
-      name: textOf2(source.name),
+      id: textOf3(source.id),
+      name: textOf3(source.name),
       type,
       requiredFor: Array.isArray(source.requiredFor) ? [...source.requiredFor] : [],
       optional: source.optional === true,
@@ -5138,8 +5422,8 @@ ${confirmOverwriteText({
     const source = isObject2(profile) ? profile : {};
     return {
       base: clone(source) ?? {},
-      name: textOf2(source.name),
-      id: textOf2(source.id),
+      name: textOf3(source.name),
+      id: textOf3(source.id),
       version: commandOfDraft(source.version),
       run: commandOfDraft(source.run),
       build: commandOfDraft(source.build),
@@ -5179,7 +5463,7 @@ ${confirmOverwriteText({
     next.id = String(draft?.id ?? "").trim();
     for (const stage of COMMAND_STAGES) {
       const command = draft?.[stage] ?? { executable: "", args: "" };
-      const empty = textOf2(command.executable).trim() === "" && textOf2(command.args).trim() === "";
+      const empty = textOf3(command.executable).trim() === "" && textOf3(command.args).trim() === "";
       if (OPTIONAL_COMMANDS.includes(stage) && empty) {
         delete next[stage];
         continue;
@@ -5194,8 +5478,8 @@ ${confirmOverwriteText({
     return next;
   }
   function failureText(reply) {
-    const reason = textOf2(reply?.reason);
-    if (reason === "store/corrupted" || reason === "settings-corrupted" || textOf2(reply?.code) === "store/corrupted") {
+    const reason = textOf3(reply?.reason);
+    if (reason === "store/corrupted" || reason === "settings-corrupted" || textOf3(reply?.code) === "store/corrupted") {
       return "全局设置文件损坏,请修复设置文件后重试";
     }
     return reason === "" ? "保存失败,请重试" : reason;
@@ -6985,89 +7269,6 @@ ${confirmOverwriteText({
       );
     };
   }
-
-  // src/lib/state.mjs
-  var NON_TERMINAL_STATES = Object.freeze([
-    "queued",
-    "building",
-    "starting",
-    "running",
-    "stopping",
-    "restarting",
-    "stop-unconfirmed-live",
-    "stop-unconfirmed-cleanup"
-  ]);
-  var TERMINAL_STATES = Object.freeze([
-    "exited",
-    "stopped",
-    "failed-spawn",
-    "failed-beforeRun",
-    "failed-build",
-    "failed-exit"
-  ]);
-  var ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES]);
-  var STATE_SET = new Set(ALL_STATES);
-  var TERMINAL_SET = new Set(TERMINAL_STATES);
-  var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
-  var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
-  var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
-  var PREPARING_STATES = Object.freeze(["queued", "building", "starting", "restarting"]);
-  var PREPARING_SET = new Set(PREPARING_STATES);
-  var BADGES = Object.freeze({
-    PREPARING: "准备中",
-    RUNNING: "运行中",
-    STOPPED: "已停止"
-  });
-  var BADGE_OF = Object.freeze({
-    queued: BADGES.PREPARING,
-    building: BADGES.PREPARING,
-    starting: BADGES.PREPARING,
-    restarting: BADGES.PREPARING,
-    running: BADGES.RUNNING,
-    stopping: BADGES.RUNNING,
-    "stop-unconfirmed-live": BADGES.RUNNING,
-    "stop-unconfirmed-cleanup": BADGES.STOPPED,
-    exited: BADGES.STOPPED,
-    stopped: BADGES.STOPPED,
-    "failed-spawn": BADGES.STOPPED,
-    "failed-beforeRun": BADGES.STOPPED,
-    "failed-build": BADGES.STOPPED,
-    "failed-exit": BADGES.STOPPED
-  });
-  function badgeOf(state) {
-    const badge = BADGE_OF[state];
-    if (badge === void 0) throw new Error(`未知内部状态: ${state}`);
-    return badge;
-  }
-  var AUX_OF = Object.freeze({
-    stopping: "停止处理中",
-    "stop-unconfirmed-live": "停止未确认",
-    "stop-unconfirmed-cleanup": "停止清理未确认"
-  });
-  function auxiliaryMarkOf(state) {
-    return AUX_OF[state] ?? null;
-  }
-  var FAILED_STATES = Object.freeze(["failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
-  var FAILED_SET = new Set(FAILED_STATES);
-  var hasFailureMark = (state) => FAILED_SET.has(state);
-  var FAILURE_CAUSE = Object.freeze({
-    SPAWN: "failed-spawn",
-    BEFORE_RUN: "failed-beforeRun",
-    BUILD: "failed-build",
-    EXIT: "failed-exit",
-    INTERRUPTED: "interrupted",
-    USER_STOP: "user-stop"
-  });
-  var STOP_PATH_STATES = Object.freeze(["stopping"]);
-  var STOP_PATH_SET = new Set(STOP_PATH_STATES);
-  var INTERRUPTED_FROM_VALUES = Object.freeze(["running", "stopping"]);
-  var INTERRUPTED_FROM_SET = new Set(INTERRUPTED_FROM_VALUES);
-  var PROBE_RESULTS = Object.freeze({
-    RUNNING: "running",
-    EXITED_CARRIER_CLEAN: "exited-carrier-clean",
-    EXITED_CARRIER_DIRTY: "exited-carrier-dirty",
-    FAILED: "probe-failed"
-  });
 
   // src/client-list/format.js
   var IDLE_PREFIX = "idle:";
@@ -9629,6 +9830,57 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 列表区顶部一行:只放「显示全部隐藏配置」,与工作区头那一行分开 */
 .rd-listbar { display: flex; align-items: center; gap: 8px; padding: 2px 4px 6px; }
+/* 配置列表搜索:吸在列表区顶部,滚动长列表时仍可马上改词 */
+.rd-list-search {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 6px;
+  margin-bottom: 2px;
+  background: var(--rd-bg-panel);
+  border-bottom: 1px solid var(--rd-line-soft);
+}
+.rd-list-search__row { position: relative; display: flex; align-items: center; }
+.rd-list-search__icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  color: var(--rd-text-3);
+  pointer-events: none;
+}
+.rd-list-search__icon svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__input { width: 100%; height: 28px; padding: 0 32px; }
+.rd-list-search__input::-webkit-search-cancel-button { display: none; }
+.rd-list-search__clear {
+  position: absolute;
+  right: 2px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-list-search__clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-list-search__clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-list-search__clear svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__summary { color: var(--rd-text-3); font-size: 11px; line-height: 16px; padding-inline: 4px; }
+.rd-list-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 8px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+}
 /* 工作区行:32px、12.5px/600 标题、底部 hairline 与列表主体隔开 */
 .rd-workspace {
   display: flex;
@@ -12238,6 +12490,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
           // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
           list: createListState(),
+          // 当前工作区的配置列表搜索词;切换已加载工作区时清空
+          listQuery: "",
+          listSearchWorkspace: null,
           // 已加载工作区分组折叠写入串行队列:按工作区路径
           groupWriteQueue: /* @__PURE__ */ new Map(),
           // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -13559,6 +13814,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rows = loadedRows(state);
         const extra = rows.runs.map((run) => pageSession.displayRows?.get(run.runId)).filter((config) => config && !rows.configs.some((c) => c.configId === config.configId));
         const displayConfigs = rows.configs.concat(extra);
+        const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ""}
+${state.loaded.path ?? ""}`;
+        if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
+          pageSession.listSearchWorkspace = listSearchWorkspace;
+          pageSession.listQuery = "";
+        }
+        const listQuery = typeof pageSession.listQuery === "string" ? pageSession.listQuery : "";
+        const setListQuery = (value) => {
+          const next = typeof value === "string" ? value : "";
+          if (pageSession.listQuery === next) return;
+          pageSession.listQuery = next;
+          bump();
+        };
+        const clearListSearch = () => setListQuery("");
         const anomaly = anomalyOf({
           storeCorrupted: state.storeCorrupted,
           loadFailure: state.loadFailure,
@@ -13576,6 +13845,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           list: pageSession.list,
           selected: selectionOf(pageSession)
         });
+        const showListSearch = state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
+        const listSearch = createListSearch(showListSearch ? listQuery : "");
         const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [];
         const otherNames = plan.others.map((group) => ({
           path: group.path,
@@ -13776,7 +14047,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rowNodeOf = (row) => h(Row, {
           key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
           row: rowModelOf(row),
-          onRowPointerDown,
+          onRowPointerDown: listSearch.active ? null : onRowPointerDown,
           suppressClick,
           onSelect: () => selectRow(row),
           onAction: onRowAction,
@@ -14003,7 +14274,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         };
         const startDrag = (event, dragId) => {
-          if (pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
+          if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
           pageSession.rowClickGuard = false;
           if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return;
           pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
@@ -14082,6 +14353,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const sequence = reduceSequence({ configs: displayConfigs, groups: state.groups });
         const rowByConfig = new Map(plan.configRows.map((row) => [row.config.configId, row]));
         const groupNames = new Set(state.groups.map((group) => group.name));
+        const listSearchTextOf = (row) => row.kind === "orphan" ? [row.label, row.inGroup ?? "", recordSearchTextOf(row.record)].join("\n") : [row.label ?? "", configSearchTextOf(row.config), recordSearchTextOf(row.record ?? { state: "idle" })].join("\n");
+        const visibleConfigRows = plan.configRows.filter((row) => row.visible === true);
+        const matchedConfigRows = listSearch.active ? new Set(visibleConfigRows.filter((row) => listSearch.matches(listSearchTextOf(row)))) : new Set(visibleConfigRows);
         const orphanRows = plan.orphans.map((orphan) => ({
           kind: "orphan",
           key: `orphan-${orphan.record.runId}`,
@@ -14092,7 +14366,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           temp: false,
           inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
           selected: selectionHit(orphan.record)
-        }));
+        })).filter((row) => listSearch.active === false || listSearch.matches(listSearchTextOf(row)));
+        const searchTotalCount = visibleConfigRows.length + plan.orphans.length;
+        const searchMatchCount = matchedConfigRows.size + orphanRows.length;
         const orphansOfGroup = (name) => orphanRows.filter((row) => row.inGroup === name);
         const flatOrphans = orphansOfGroup(null).map((row) => ({
           kind: "orphan",
@@ -14105,12 +14381,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (unit.kind === "group") {
             const collapsed = collapsedOf(unit);
             const writing = pageSession.groupWriteBusy.has(`${state.loaded?.path}:${unit.group}`);
-            const members = unit.members.map((config) => rowByConfig.get(config.configId)).filter((row2) => row2 !== void 0 && row2.visible === true);
+            const members = unit.members.map((config) => rowByConfig.get(config.configId)).filter((row2) => row2 !== void 0 && matchedConfigRows.has(row2));
             const orphans = orphansOfGroup(unit.group);
+            if (listSearch.active && members.length === 0 && orphans.length === 0) return [];
             const tempInside = members.some((row2) => row2.temp === true);
-            const effectiveCollapsed = collapsed && tempInside === false;
+            const effectiveCollapsed = listSearch.active ? false : collapsed && tempInside === false;
             const toggle = () => {
-              if (writing) return;
+              if (writing || listSearch.active) return;
               void toggleGroup(unit);
             };
             const head = h(
@@ -14123,7 +14400,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 tabIndex: 0,
                 "aria-expanded": effectiveCollapsed === false,
                 "aria-busy": writing === true,
-                title: writing ? "正在保存折叠状态" : effectiveCollapsed ? "展开分组" : "收起分组",
+                title: listSearch.active ? "搜索时自动展开" : writing ? "正在保存折叠状态" : effectiveCollapsed ? "展开分组" : "收起分组",
                 onClick: (event) => {
                   if (pageSession.rowClickGuard === true) {
                     pageSession.rowClickGuard = false;
@@ -14132,7 +14409,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   }
                   toggle();
                 },
-                onPointerDown: (event) => onGroupPointerDown(event, unit, writing),
+                onPointerDown: listSearch.active ? void 0 : (event) => onGroupPointerDown(event, unit, writing),
                 onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
                 onKeyDown: (event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
@@ -14142,14 +14419,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               },
               h("span", { className: "rd-group__caret", "aria-hidden": "true" }, effectiveCollapsed ? "▸" : "▾"),
               h("span", { className: "rd-group__title" }, unit.title),
-              h("span", { className: "rd-group__count" }, String(unit.members.length))
+              h("span", { className: "rd-group__count" }, String(listSearch.active ? members.length + orphans.length : unit.members.length))
             );
             if (effectiveCollapsed) return [head];
             const rows2 = [...members, ...orphans].sort((a, b) => (a.config?.order ?? a.record?.order ?? Infinity) - (b.config?.order ?? b.record?.order ?? Infinity));
             return [head, ...rows2.map(rowNodeOf)];
           }
           const row = rowByConfig.get(unit.config.configId);
-          return row === void 0 || row.visible !== true ? [] : [rowNodeOf(row)];
+          return row === void 0 || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)];
         });
         const groupNodesOf = (group) => {
           const head = h(OtherHeader, {
@@ -14189,6 +14466,46 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
         const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
+        const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0;
+        const listSearchBar = showListSearch ? h("div", { className: "rd-list-search", "data-role": "list-search", role: "search" }, [
+          h("div", { key: "row", className: "rd-list-search__row" }, [
+            h("span", { key: "icon", className: "rd-list-search__icon", "aria-hidden": "true" }, toolIcon("search")),
+            h("input", {
+              key: "input",
+              type: "search",
+              className: "rd-input rd-list-search__input",
+              value: listQuery,
+              placeholder: "搜索配置名称、命令、分组或状态",
+              "aria-label": "搜索当前工作区的运行配置",
+              "data-role": "list-search-input",
+              autoComplete: "off",
+              spellCheck: false,
+              onChange: (event) => setListQuery(event.currentTarget.value),
+              onKeyDown: (event) => {
+                if (event.key !== "Escape" || event.isComposing === true || event.nativeEvent?.isComposing === true || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (listQuery !== "") setListQuery("");
+                else event.currentTarget.blur();
+              }
+            }),
+            listQuery === "" ? null : h("button", {
+              key: "clear",
+              type: "button",
+              className: "rd-list-search__clear",
+              "data-role": "list-search-clear",
+              title: "清除搜索",
+              "aria-label": "清除搜索",
+              onClick: clearListSearch
+            }, toolIcon("close"))
+          ]),
+          listSearch.active ? h("div", {
+            key: "count",
+            className: "rd-list-search__summary",
+            "data-role": "list-search-count",
+            role: "status"
+          }, `匹配 ${searchMatchCount} / ${searchTotalCount} 项`) : null
+        ]) : null;
         const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null;
         const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions);
         const logMenuVisible = logMenuItems.some((item) => item.enabled === true);
@@ -14376,6 +14693,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   bump();
                 }
               }, endPacked.expanded ? endPacked.lessText : endPacked.moreText) : null,
+              listSearchBar,
               h(
                 "div",
                 { className: "rd-list", role: "listbox" },
@@ -14400,8 +14718,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   ])
                 ]) : null,
                 state.loaded === null ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
-                storeCorrupted ? null : sequenceNodes,
-                emptyState ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
+                listSearchEmpty ? h("div", { className: "rd-empty rd-list-search-empty", "data-role": "list-search-empty" }, [
+                  h("div", { key: "text" }, "没有匹配的运行配置"),
+                  h("button", {
+                    key: "clear",
+                    type: "button",
+                    className: "rd-button",
+                    "data-role": "list-search-reset",
+                    onClick: clearListSearch
+                  }, "清除搜索")
+                ]) : null,
+                storeCorrupted || listSearchEmpty ? null : sequenceNodes,
+                emptyState && listSearchEmpty !== true ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
                   storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, [
                     h("strong", { key: "title", className: "rd-empty__desc-title" }, "还没有运行配置。"),
                     "运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。"
@@ -14795,6 +15123,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (event?.key !== "Escape") return;
             if (event.defaultPrevented === true || doc.querySelector(".rd-more[open]")) return;
             if (event.isComposing === true || event.keyCode === 229) return;
+            if (event.target?.getAttribute?.("data-role") === "list-search-input") return;
             if (doc.querySelector('[data-role="row-menu"], .rd-editor-overlay, .rd-deep-root')) return;
             if (event.target?.closest?.('dialog[open], [role="dialog"], [role="alertdialog"]:not([data-role="confirm"])')) return;
             const dismiss = doc.querySelector('.rd-float-panel [data-role="confirm-cancel"]') ?? doc.querySelector('.rd-find [data-find="close"]');

@@ -59,6 +59,7 @@ import { draggableOf } from './client-list/drop.js'
 import { beginListDrag } from './client-list/drag.js'
 import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse, storeCorruptedOf } from './model/readout.js'
+import { configSearchTextOf, createListSearch, recordSearchTextOf } from './model/list-search.js'
 import {
   applyReadResult,
   createSessionState,
@@ -539,6 +540,57 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 列表区顶部一行:只放「显示全部隐藏配置」,与工作区头那一行分开 */
 .rd-listbar { display: flex; align-items: center; gap: 8px; padding: 2px 4px 6px; }
+/* 配置列表搜索:吸在列表区顶部,滚动长列表时仍可马上改词 */
+.rd-list-search {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 6px;
+  margin-bottom: 2px;
+  background: var(--rd-bg-panel);
+  border-bottom: 1px solid var(--rd-line-soft);
+}
+.rd-list-search__row { position: relative; display: flex; align-items: center; }
+.rd-list-search__icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  color: var(--rd-text-3);
+  pointer-events: none;
+}
+.rd-list-search__icon svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__input { width: 100%; height: 28px; padding: 0 32px; }
+.rd-list-search__input::-webkit-search-cancel-button { display: none; }
+.rd-list-search__clear {
+  position: absolute;
+  right: 2px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-list-search__clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-list-search__clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-list-search__clear svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__summary { color: var(--rd-text-3); font-size: 11px; line-height: 16px; padding-inline: 4px; }
+.rd-list-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 8px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+}
 /* 工作区行:32px、12.5px/600 标题、底部 hairline 与列表主体隔开 */
 .rd-workspace {
   display: flex;
@@ -3529,6 +3581,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
         // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
         list: createListState(),
+        // 当前工作区的配置列表搜索词;切换已加载工作区时清空
+        listQuery: '',
+        listSearchWorkspace: null,
         // 已加载工作区分组折叠写入串行队列:按工作区路径
         groupWriteQueue: new Map(),
         // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -4911,6 +4966,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const extra = rows.runs.map(run => pageSession.displayRows?.get(run.runId))
         .filter(config => config && !rows.configs.some(c => c.configId === config.configId))
       const displayConfigs = rows.configs.concat(extra)
+      const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ''}\n${state.loaded.path ?? ''}`
+      if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
+        pageSession.listSearchWorkspace = listSearchWorkspace
+        pageSession.listQuery = ''
+      }
+      const listQuery = typeof pageSession.listQuery === 'string' ? pageSession.listQuery : ''
+      const setListQuery = (value) => {
+        const next = typeof value === 'string' ? value : ''
+        if (pageSession.listQuery === next) return
+        pageSession.listQuery = next
+        bump()
+      }
+      const clearListSearch = () => setListQuery('')
       const anomaly = anomalyOf({
         storeCorrupted: state.storeCorrupted,
         loadFailure: state.loadFailure,
@@ -4931,6 +4999,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         list: pageSession.list,
         selected: selectionOf(pageSession),
       })
+      // 搜索条不可用时不能暗中用旧查询过滤列表
+      const showListSearch = state.loaded !== null
+        && state.storeCorrupted === false
+        && (displayConfigs.length > 0 || plan.orphans.length > 0)
+      const listSearch = createListSearch(showListSearch ? listQuery : '')
       const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? []
       const otherNames = plan.others.map((group) => ({
         path: group.path,
@@ -5161,7 +5234,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const rowNodeOf = (row) => h(Row, {
         key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
         row: rowModelOf(row),
-        onRowPointerDown,
+        onRowPointerDown: listSearch.active ? null : onRowPointerDown,
         suppressClick,
         onSelect: () => selectRow(row),
         onAction: onRowAction,
@@ -5395,7 +5468,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
       // ---------- 列表行拖动排序 ----------
       const startDrag = (event, dragId) => {
-        if (pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
+        if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
         pageSession.rowClickGuard = false
         if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return
         pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
@@ -5474,17 +5547,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const sequence = reduceSequence({ configs: displayConfigs, groups: state.groups })
       const rowByConfig = new Map(plan.configRows.map((row) => [row.config.configId, row]))
       const groupNames = new Set(state.groups.map(group => group.name))
-      const orphanRows = plan.orphans.map((orphan) => ({
-        kind: 'orphan',
-        key: `orphan-${orphan.record.runId}`,
-        record: orphan.record,
-        config: null,
-        label: orphanLabelOf(orphan.record),
-        hidden: false,
-        temp: false,
-        inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
-        selected: selectionHit(orphan.record),
-      }))
+      const listSearchTextOf = (row) => row.kind === 'orphan'
+        ? [row.label, row.inGroup ?? '', recordSearchTextOf(row.record)].join('\n')
+        : [row.label ?? '', configSearchTextOf(row.config), recordSearchTextOf(row.record ?? { state: 'idle' })].join('\n')
+      const visibleConfigRows = plan.configRows.filter((row) => row.visible === true)
+      const matchedConfigRows = listSearch.active
+        ? new Set(visibleConfigRows.filter((row) => listSearch.matches(listSearchTextOf(row))))
+        : new Set(visibleConfigRows)
+      const orphanRows = plan.orphans
+        .map((orphan) => ({
+          kind: 'orphan',
+          key: `orphan-${orphan.record.runId}`,
+          record: orphan.record,
+          config: null,
+          label: orphanLabelOf(orphan.record),
+          hidden: false,
+          temp: false,
+          inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
+          selected: selectionHit(orphan.record),
+        }))
+        .filter((row) => listSearch.active === false || listSearch.matches(listSearchTextOf(row)))
+      const searchTotalCount = visibleConfigRows.length + plan.orphans.length
+      const searchMatchCount = matchedConfigRows.size + orphanRows.length
       const orphansOfGroup = (name) => orphanRows.filter((row) => row.inGroup === name)
       // 孤儿只参与展示顺序，不参与分组键、拖动或新配置的序号计算。
       const flatOrphans = orphansOfGroup(null).map(row => ({
@@ -5499,13 +5583,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const writing = pageSession.groupWriteBusy.has(`${state.loaded?.path}:${unit.group}`)
           const members = unit.members
             .map((config) => rowByConfig.get(config.configId))
-            .filter((row) => row !== undefined && row.visible === true)
+            .filter((row) => row !== undefined && matchedConfigRows.has(row))
           const orphans = orphansOfGroup(unit.group)
+          if (listSearch.active && members.length === 0 && orphans.length === 0) return []
           // 组内有被临时显示的记录:显示上的展开,不改补充文件里的折叠状态
           const tempInside = members.some((row) => row.temp === true)
-          const effectiveCollapsed = collapsed && tempInside === false
+          const effectiveCollapsed = listSearch.active ? false : collapsed && tempInside === false
           const toggle = () => {
-            if (writing) return
+            if (writing || listSearch.active) return
             void toggleGroup(unit)
           }
           const head = h(
@@ -5518,7 +5603,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               tabIndex: 0,
               'aria-expanded': effectiveCollapsed === false,
               'aria-busy': writing === true,
-              title: writing ? '正在保存折叠状态' : effectiveCollapsed ? '展开分组' : '收起分组',
+              title: listSearch.active ? '搜索时自动展开' : writing ? '正在保存折叠状态' : effectiveCollapsed ? '展开分组' : '收起分组',
               onClick: (event) => {
                 if (pageSession.rowClickGuard === true) {
                   pageSession.rowClickGuard = false
@@ -5527,7 +5612,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 }
                 toggle()
               },
-              onPointerDown: (event) => onGroupPointerDown(event, unit, writing),
+              onPointerDown: listSearch.active ? undefined : (event) => onGroupPointerDown(event, unit, writing),
               onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
@@ -5537,7 +5622,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             },
             h('span', { className: 'rd-group__caret', 'aria-hidden': 'true' }, effectiveCollapsed ? '▸' : '▾'),
             h('span', { className: 'rd-group__title' }, unit.title),
-            h('span', { className: 'rd-group__count' }, String(unit.members.length)),
+            h('span', { className: 'rd-group__count' }, String(listSearch.active ? members.length + orphans.length : unit.members.length)),
           )
           if (effectiveCollapsed) return [head]
           const rows = [...members, ...orphans].sort((a, b) =>
@@ -5545,7 +5630,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return [head, ...rows.map(rowNodeOf)]
         }
         const row = rowByConfig.get(unit.config.configId)
-        return row === undefined || row.visible !== true ? [] : [rowNodeOf(row)]
+        return row === undefined || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)]
       })
       const groupNodesOf = (group) => {
         const head = h(OtherHeader, {
@@ -5595,6 +5680,57 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
       const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
+      const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0
+      const listSearchBar = showListSearch
+        ? h('div', { className: 'rd-list-search', 'data-role': 'list-search', role: 'search' }, [
+          h('div', { key: 'row', className: 'rd-list-search__row' }, [
+            h('span', { key: 'icon', className: 'rd-list-search__icon', 'aria-hidden': 'true' }, toolIcon('search')),
+            h('input', {
+              key: 'input',
+              type: 'search',
+              className: 'rd-input rd-list-search__input',
+              value: listQuery,
+              placeholder: '搜索配置名称、命令、分组或状态',
+              'aria-label': '搜索当前工作区的运行配置',
+              'data-role': 'list-search-input',
+              autoComplete: 'off',
+              spellCheck: false,
+              onChange: (event) => setListQuery(event.currentTarget.value),
+              onKeyDown: (event) => {
+                if (
+                  event.key !== 'Escape'
+                  || event.isComposing === true
+                  || event.nativeEvent?.isComposing === true
+                  || event.keyCode === 229
+                ) return
+                event.preventDefault()
+                event.stopPropagation()
+                if (listQuery !== '') setListQuery('')
+                else event.currentTarget.blur()
+              },
+            }),
+            listQuery === ''
+              ? null
+              : h('button', {
+                key: 'clear',
+                type: 'button',
+                className: 'rd-list-search__clear',
+                'data-role': 'list-search-clear',
+                title: '清除搜索',
+                'aria-label': '清除搜索',
+                onClick: clearListSearch,
+              }, toolIcon('close')),
+          ]),
+          listSearch.active
+            ? h('div', {
+              key: 'count',
+              className: 'rd-list-search__summary',
+              'data-role': 'list-search-count',
+              role: 'status',
+            }, `匹配 ${searchMatchCount} / ${searchTotalCount} 项`)
+            : null,
+        ])
+        : null
       const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null
       const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions)
       const logMenuVisible = logMenuItems.some((item) => item.enabled === true)
@@ -5766,6 +5902,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               },
             }, endPacked.expanded ? endPacked.lessText : endPacked.moreText)
             : null,
+            listSearchBar,
             h(
               'div',
               { className: 'rd-list', role: 'listbox' },
@@ -5796,8 +5933,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             state.loaded === null
               ? h('div', { className: 'rd-empty', 'data-role': 'no-workspace' }, '打开一个工作区后点重新加载')
               : null,
-            storeCorrupted ? null : sequenceNodes,
-            emptyState
+            listSearchEmpty
+              ? h('div', { className: 'rd-empty rd-list-search-empty', 'data-role': 'list-search-empty' }, [
+                h('div', { key: 'text' }, '没有匹配的运行配置'),
+                h('button', {
+                  key: 'clear',
+                  type: 'button',
+                  className: 'rd-button',
+                  'data-role': 'list-search-reset',
+                  onClick: clearListSearch,
+                }, '清除搜索'),
+              ])
+              : null,
+            storeCorrupted || listSearchEmpty ? null : sequenceNodes,
+            emptyState && listSearchEmpty !== true
               ? h('div', { className: 'rd-empty rd-empty--guide', 'data-role': 'empty-guide' }, [
                 storeCorrupted ? null : h('div', { key: 'desc', className: 'rd-empty__desc' }, [
                   h('strong', { key: 'title', className: 'rd-empty__desc-title' }, '还没有运行配置。'),
@@ -6214,6 +6363,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (event?.key !== 'Escape') return
           if (event.defaultPrevented === true || doc.querySelector('.rd-more[open]')) return
           if (event.isComposing === true || event.keyCode === 229) return
+          // 列表搜索框的 Esc 由输入框自己的 keydown 清空/失焦,文档捕获层不能抢着收起面板
+          if (event.target?.getAttribute?.('data-role') === 'list-search-input') return
           if (doc.querySelector('[data-role="row-menu"], .rd-editor-overlay, .rd-deep-root')) return
           if (event.target?.closest?.('dialog[open], [role="dialog"], [role="alertdialog"]:not([data-role="confirm"])')) return
           const dismiss = doc.querySelector('.rd-float-panel [data-role="confirm-cancel"]') ?? doc.querySelector('.rd-find [data-find="close"]')

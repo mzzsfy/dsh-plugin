@@ -20,6 +20,7 @@ import { formatArguments, parseArguments } from './model/argument-line.js'
 import { createSdkFields } from './client-sdk-fields.js'
 import { resolveSdkCommand } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
+import { configSearchTextOf, createListSearch } from './model/list-search.js'
 import {
   DEFAULT_SCAN_GROUP_OPTIONS,
   SCAN_GROUP_DIMENSION_FOLDER,
@@ -913,6 +914,7 @@ export function createEditorView(h, hooks = {}) {
     const [changeType, setChangeType] = useState(null)
     const [envHint, setEnvHint] = useState(null)
     const [deletion, setDeletion] = useState(null)
+    const [configFilter, setConfigFilter] = useState('')
     const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS })
     const [scanCollapsed, setScanCollapsed] = useState([])
     const [scanFilterCollapsed, setScanFilterCollapsed] = useState([])
@@ -988,6 +990,13 @@ export function createEditorView(h, hooks = {}) {
           return
         }
         if (event.key !== 'Escape') return
+        if (event.target?.getAttribute?.('data-role') === 'editor-config-filter') {
+          event.preventDefault()
+          event.stopPropagation()
+          if (configFilter !== '') setConfigFilter('')
+          else event.target.blur?.()
+          return
+        }
         if (scanOpen) {
           event.preventDefault()
           event.stopPropagation()
@@ -1016,13 +1025,17 @@ export function createEditorView(h, hooks = {}) {
       }
       doc.addEventListener('keydown', onKey, true)
       return () => doc.removeEventListener('keydown', onKey, true)
-    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, scanOpen, scanBusy, onScanClose, onScanFilter])
+    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
     const rows = [...state.drafts.entries()].map(([id, value]) => {
       const row = rowOf(value)
       return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? '新建配置' : '未命名配置') } }
     })
+    const configSearch = createListSearch(configFilter)
+    const visibleRows = configSearch.active
+      ? rows.filter(({ id, row }) => configSearch.matches(`${row.label}\n${configSearchTextOf(state.drafts.get(id))}`))
+      : rows
     const applyEditTo = (patch) => { setChangeType(null); onEdit(selectedId, patch) }
     const profiles = state.sdkProfiles ?? []
     const sdks = (state.sdks ?? []).filter(item => typeof item?.sdkId === 'string' && item.sdkId !== '')
@@ -1226,7 +1239,10 @@ export function createEditorView(h, hooks = {}) {
       h('div', { key: 'head', className: 'rd-editor__head' }, [
         rows.length > 1 ? h('select', {
           key: 'switch', className: 'rd-editor__switch', value: selectedId ?? '', 'aria-label': '切换配置',
-          onChange: event => onSelect(event.currentTarget.value),
+          onChange: event => {
+            setConfigFilter('')
+            onSelect(event.currentTarget.value)
+          },
         }, rows.map(({ id, row }) => h('option', { key: id, value: id }, row.label || '未命名配置'))) : null,
         h('span', { key: 'title', className: 'rd-editor__title', title: state.workspace?.path ?? '' }, '运行配置'),
         ...listActions.map(action => h('button', {
@@ -1241,6 +1257,38 @@ export function createEditorView(h, hooks = {}) {
         }, { ...listActions[1], glyph: 'trash' }, listActions[3]]),
       ]),
     ]
+    if (rows.length > 1) {
+      leftChildren.push(h('div', {
+        key: 'config-search',
+        className: 'rd-editor__config-search',
+        'data-role': 'editor-config-search',
+        role: 'search',
+      }, [
+        h('input', {
+          key: 'input',
+          type: 'search',
+          className: 'rd-editor__input rd-editor__config-search-input',
+          value: configFilter,
+          placeholder: '搜索配置名称、命令或目录',
+          'aria-label': '搜索运行配置',
+          'data-role': 'editor-config-filter',
+          autoComplete: 'off',
+          spellCheck: false,
+          onChange: event => setConfigFilter(event.currentTarget.value),
+        }),
+        configFilter === ''
+          ? null
+          : h('button', {
+            key: 'clear',
+            type: 'button',
+            className: 'rd-editor__config-search-clear',
+            'data-role': 'editor-config-filter-clear',
+            title: '清除搜索',
+            'aria-label': '清除搜索',
+            onClick: () => setConfigFilter(''),
+          }, icon('close')),
+      ]))
+    }
     if (state.configs.length === 0) {
       leftChildren.push(h('div', { key: 'scan-entry', className: 'rd-editor__scan-entry' }, [
         h('button', {
@@ -1255,26 +1303,48 @@ export function createEditorView(h, hooks = {}) {
         }, scanReason) : null,
       ]))
     }
-    for (const { id, row } of rows) {
+    if (configSearch.active && visibleRows.length === 0) {
+      leftChildren.push(h('div', {
+        key: 'config-search-empty',
+        className: 'rd-editor__config-search-empty',
+        'data-role': 'editor-config-search-empty',
+      }, [
+        h('div', { key: 'text' }, '没有匹配的运行配置'),
+        h('button', {
+          key: 'clear',
+          type: 'button',
+          className: 'rd-button',
+          'data-role': 'editor-config-filter-reset',
+          onClick: () => setConfigFilter(''),
+        }, '清除搜索'),
+      ]))
+    }
+    for (const { id, row } of visibleRows) {
       leftChildren.push(h(
         'div',
         {
           key: `row-${id}`,
           role: 'listitem',
-          draggable: !disabled && state.drafts.get(id).configId != null,
+          draggable: configSearch.active === false && !disabled && state.drafts.get(id).configId != null,
           onContextMenu: event => {
             event.preventDefault()
             if (disabled) return
             if (selectedId !== id) onSelect(id)
             setMenuOpen('list')
           },
-          onDragStart: event => event.dataTransfer.setData('application/x-rd-editor-row', id),
+          onDragStart: event => {
+            if (configSearch.active) {
+              event.preventDefault()
+              return
+            }
+            event.dataTransfer.setData('application/x-rd-editor-row', id)
+          },
           onDragOver: event => {
-            if (!disabled && state.drafts.get(id).configId != null) event.preventDefault()
+            if (!configSearch.active && !disabled && state.drafts.get(id).configId != null) event.preventDefault()
           },
           onDrop: event => {
             event.preventDefault()
-            if (disabled) return
+            if (disabled || configSearch.active) return
             const source = event.dataTransfer.getData('application/x-rd-editor-row')
             const rect = event.currentTarget.getBoundingClientRect()
             onReorder?.(source, id, event.clientY >= rect.top + rect.height / 2)

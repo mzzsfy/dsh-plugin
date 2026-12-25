@@ -109,6 +109,44 @@ const CSS = `
 }
 .rd-editor__title { font-weight: 600; font-size: 14px; flex: 1 1 auto; }
 .rd-editor__group { padding: 6px 10px 2px; font-size: 11px; font-weight: 500; color: var(--rd-text-3); }
+.rd-editor__config-search {
+  position: sticky;
+  top: 52px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 8px 4px;
+  padding: 2px 0 4px;
+  background: var(--dsw-alias-bg-module-platform);
+}
+.rd-editor__config-search-input { flex: 1 1 auto; }
+.rd-editor__config-search-input::-webkit-search-cancel-button { display: none; }
+.rd-editor__config-search-clear {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-editor__config-search-clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-editor__config-search-clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-editor__config-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 12px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+  text-align: center;
+}
 .rd-editor__row {
   display: flex;
   align-items: center;
@@ -230,6 +268,8 @@ const CSS = `
   .rd-editor { flex-direction: column; width: 100%; height: 100%; max-height: 100dvh; border: 0; border-radius: 0; }
   .rd-editor__left { width: 100%; border: 0; overflow: visible; }
   .rd-editor__head { height: 48px; padding-inline: 12px; }
+  .rd-editor__config-search { display: none; }
+  .rd-editor__config-search-empty { display: none; }
   .rd-editor__row, .rd-editor__switch + .rd-editor__title { display: none; }
   .rd-editor__section[data-section=task] { grid-template-columns: minmax(0,1fr); }
   .rd-editor__head { margin-bottom: 0; }
