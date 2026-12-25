@@ -149,7 +149,7 @@
   `run.abandon` 遇到属于其他工作区的 `runId` 时返回 `workspace/unavailable` + `workspace-mismatch` 且不改变记录.
   无工作区时 `list`、`scan`、`start`、`exec`、`stop`、`restart`、`log`、`run.clear`、`run.abandon` 与配置动作都返回
   `workspace/unavailable`;`help`、`sdks`、`environments` 不依赖工作区.
-- **长期任务优先 `runner_run`**:长期或常驻任务优先用 `runner_config` 的 `config.save` 保存配置,再由 `runner_run` 的 `start` 启动并用 `log` 读日志;不要用 shell 的后台运行(`&`、`nohup`、后台任务等)代替. 一次性命令仍用 `exec`(只执行一次但耗时较长时也适用).
+- **长期任务优先 `runner_run`**:长期或常驻任务优先用 `runner_config` 的 `config.save` 保存配置,再由 `runner_run` 的 `start` 启动并用 `log` 读日志;不要用 shell 工具的 `run_in_background` 后台运行参数代替. 一次性命令仍用 `exec`(只执行一次但耗时较长时也适用).
 - **添加后运行常驻配置**:先用 `runner_config` 的 `config.save` 保存配置(`data` 至少 `{ label, command }`,参数放 `args`),从返回的 `config.configId` 取 id,再用 `runner_run` 的 `start` 启动,之后把 `start` 返回的 `runId` 作为 id 用 `log` 读日志;只想临时执行一次且不保存配置时用 `runner_run` 的 `exec`,它以当前工作区为默认目录在本机阻塞执行,返回退出码与 `stdout`/`stderr`,不产生运行记录.
 - **exec 边界**:`exec` 输出按每条流各自的命名常量上限保留末尾并置 `stdoutTruncated`/`stderrTruncated`;超时后请求宿主终止托管进程范围并等待确认,确认成功返回 `timedOut:true`,确认失败返回 `ok:false` + `code=internal`(`reason=stop-unconfirmed` 或 `exit-unconfirmed`)并保留已收集输出.
 - 常用调用示例:

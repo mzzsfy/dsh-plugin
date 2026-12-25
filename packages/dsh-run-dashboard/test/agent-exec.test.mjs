@@ -21,16 +21,18 @@ test('工具描述:添加配置到启动的完整流程与一次性命令都有�
   assert.match(config.parameters.properties[DATA_PARAM].description, /command/)
 })
 
-test('描述与帮助:长期或常驻任务优先 runner_run,避免 shell 后台运行', async () => {
+test('描述与帮助:长期或常驻任务优先 runner_run,避开 shell 的 run_in_background 后台运行参数', async () => {
   const [run, config] = toolsOf()
   const legacy = createTool({ call: async () => ({ ok: true }) })
-  for (const description of [run.description, config.description, legacy.description]) {
+  for (const description of [run.description, legacy.description]) {
     assert.match(description, /长期或常驻/)
     assert.match(description, /runner_run/)
-    assert.match(description, /shell.*后台运行/)
+    assert.match(description, /shell 工具的 run_in_background 后台运行参数/)
+    assert.doesNotMatch(description, /nohup|后台任务/)
     assert.match(description, /(一次性|执行一次)[\s\S]*exec|exec[\s\S]*(一次性|执行一次)/)
     assert.match(description, /config\.save[\s\S]*start[\s\S]*log/)
   }
+  assert.doesNotMatch(config.description, /run_in_background|长期或常驻/)
   const [runHelp, configHelp, execHelp, startHelp, saveHelp, legacyHelp] = await Promise.all([
     run.execute({ action: 'help' }, {}),
     config.execute({ action: 'help' }, {}),
@@ -39,21 +41,21 @@ test('描述与帮助:长期或常驻任务优先 runner_run,避免 shell 后台
     config.execute({ action: 'help', query: 'target=config.save' }, {}),
     legacy.execute({ action: 'help' }, {}),
   ])
-  for (const help of [runHelp, configHelp, legacyHelp]) {
+  for (const help of [runHelp, legacyHelp]) {
     const notes = help.notes.join('\n')
-    assert.match(notes, /长期或常驻[\s\S]*runner_run[\s\S]*shell[\s\S]*后台运行/)
+    assert.match(notes, /长期或常驻[\s\S]*runner_run[\s\S]*shell 工具的 run_in_background 后台运行参数/)
+    assert.doesNotMatch(notes, /nohup|后台任务/)
     assert.match(notes, /(一次性|执行一次)[\s\S]*exec/)
     assert.match(notes, /config\.save[\s\S]*start[\s\S]*log/)
   }
+  assert.doesNotMatch(configHelp.notes.join('\n'), /run_in_background|长期或常驻/)
   assert.match(execHelp.actions[0].description, /仅用于一次性命令/)
   assert.match(execHelp.actions[0].description, /长期或常驻/)
-  assert.match(execHelp.actions[0].description, /shell.*后台运行/)
+  assert.match(execHelp.actions[0].description, /shell 工具的 run_in_background 后台运行参数/)
   assert.match(startHelp.actions[0].description, /长期或常驻/)
-  assert.match(startHelp.actions[0].description, /shell.*后台运行/)
+  assert.match(startHelp.actions[0].description, /shell 工具的 run_in_background 后台运行参数/)
   assert.match(startHelp.actions[0].description, /config\.save[\s\S]*log/)
-  assert.match(saveHelp.actions[0].description, /长期或常驻/)
-  assert.match(saveHelp.actions[0].description, /shell.*后台运行/)
-  assert.match(saveHelp.actions[0].description, /start[\s\S]*log/)
+  assert.doesNotMatch(saveHelp.actions[0].description, /run_in_background|长期或常驻/)
 })
 
 test('legacy 单工具说明使用它自己的参数名', () => {
