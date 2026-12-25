@@ -1,4 +1,4 @@
-// 端点完整性测试:成本控制四模块的端点必须全部注册。
+// 端点完整性测试:成本控制模块的端点必须全部注册。
 // 少一条会让对应客户端卡片静默空白,因此这里锁定完整路径集合。
 
 import { test } from 'node:test'
@@ -55,7 +55,7 @@ function registeredPaths() {
   return ctx.paths
 }
 
-test('Given 成本控制四模块全部启用 When 注册路由 Then 数据端点齐全', () => {
+test('Given 成本控制模块全部启用 When 注册路由 Then 数据端点齐全', () => {
   // When 注册
   const paths = registeredPaths()
   // Then 集合完全一致,多一条少一条都算缺陷

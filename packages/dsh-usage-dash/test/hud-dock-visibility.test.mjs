@@ -1,4 +1,4 @@
-// 输入区常驻读数只在配置过成本口径时出现:定价与预算都没有时整行不渲染,
+// 输入区常驻全局用量摘要只在配置过成本口径时出现:定价与预算都没有时整行不渲染,
 // 否则用户会看到一行既无金额也无剩余的空噪音。整源求值取 HudDockLine,
 // useState 桩直接注入快照,免去真实订阅。
 import test from 'node:test'
@@ -22,15 +22,16 @@ function hudFixture(snapshot, features) {
     useEffect() {}, useMemo: fn => fn(), useCallback: fn => fn(), useId: () => 'tip',
   }
   const window = { __ModuleLoader__: { load: entry => { factory = entry.factory } } }
-  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { HudDockLine, applyFeatures, hudSparkGeometry, hudDockTooltipOf },
+  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { HudDockLine, applyFeatures, statsLineState, hudSparkGeometry, hudDockTooltipOf },
 ${INJECT_HOOK}`)
   new Function('window', 'localStorage', 'document', 'fetch', source)(window, { getItem: () => null, setItem() {} }, {}, () => Promise.reject())
   return factory(name => (name === 'react' ? React : {})).__test
 }
 
 function renderDock(snapshot, features = { dock: true, guard: true }, live = null) {
-  const { applyFeatures, hudDockTooltipOf } = hudFixture(snapshot, features)
-  applyFeatures(features)
+  const { applyFeatures, statsLineState, hudDockTooltipOf } = hudFixture(snapshot, features)
+  applyFeatures({ guard: features.guard === true })
+  statsLineState.set({ dock: features.dock === true })
   const reader = live ? { read: () => live.counts } : null
   return hudDockTooltipOf(snapshot?.summary ?? null, snapshot?.budget?.status ?? null, t, features.guard, reader)
 }
@@ -56,7 +57,7 @@ const budgetWith = (limit, enabled = true, spent = 0) => ({
 
 test('既无定价也无预算时乘积为 null,整行不渲染', () => {
   const { HudDockLine, applyFeatures } = hudFixture({ summary: summaryWith(null), budget: budgetWith(0) }, { dock: true, guard: true })
-  applyFeatures({ dock: true, guard: true })
+  applyFeatures({ guard: true })
   assert.equal(HudDockLine({ t, hook: () => ({ counts: null }) }), null)
 })
 
@@ -154,7 +155,7 @@ async function newLiveFixture({ initial = null, summaryReads = 0, maxSummaryRead
   const fetch = async (url, { signal } = {}) => {
     const path = url.split(/[?#]/)[0].split("/").at(-1)
     readsLog.push(path)
-    if (path === 'features') return { ok: true, json: async () => ({ ok: true, value: { features: { dock: true, guard: true } } }) }
+    if (path === 'features') return { ok: true, json: async () => ({ ok: true, value: { features: { guard: true } } }) }
     if (path === "concurrency") reads++
     if (path === "summary") {
       if (summaryReads > 0) await new Promise(resolve => setTimeout(resolve, 100))
@@ -188,7 +189,7 @@ async function newLiveFixture({ initial = null, summaryReads = 0, maxSummaryRead
   const mod = inFactory(name => name === "react" ? React : name === "react-dom" ? ReactDom : name.endsWith("/client") ? tools : {})
   assert.equal(typeof mod.__test.applyFeatures, "function")
   const dispose = mod.apply({ effect: fn => () => { const off = fn(); if (typeof off === "function") cleanup.push(off) }, slots: { inject() {} }, locale: { register() {}, bind: () => t }, configForms: { get: () => null } })
-  mod.__test.applyFeatures({ dock: true, guard: true, ...(initial ? {} : {}) })
+  mod.__test.applyFeatures({ guard: true, ...(initial ? {} : {}) })
   const summary = React.createElement(mod.__test.HudSummarySection, { t: mod.__test.defaultT })
   const hud = React.createElement(mod.__test.HudDockLine, { t: mod.__test.defaultT })
   const root = createRoot(host)
@@ -355,7 +356,7 @@ test('真实点击后读数：窗口适配后按窗口刷新，鼠标移开停�
   } finally { await h.close(); h.dispose() }
 })
 
-test('Given 输入区常驻读数已启用但摘要未读过 When 普通输入区挂载 Then 主动取得摘要以显示读数', async () => {
+test('Given 输入区常驻全局用量摘要已启用但摘要未读过 When 普通输入区挂载 Then 主动取得摘要以显示读数', async () => {
   const h = await newLiveFixture({ initial: true })
   try {
     await h.act(async () => { h.root.render(h.React.createElement('main', null, h.hud)) })
@@ -440,8 +441,9 @@ test('金额去掉尾随零:有小数保留,整数不补 .00', () => {
 })
 
 test('开关关闭时整行不渲染', () => {
-  const { HudDockLine, applyFeatures } = hudFixture({ summary: summaryWith('¥'), budget: budgetWith(50) }, { dock: false, guard: true })
-  applyFeatures({ dock: false, guard: true })
+  const { HudDockLine, applyFeatures, statsLineState } = hudFixture({ summary: summaryWith('¥'), budget: budgetWith(50) }, { dock: false, guard: true })
+  applyFeatures({ guard: true })
+  statsLineState.set({ dock: false })
   assert.equal(HudDockLine({ t, hook: () => ({ counts: null }) }), null)
 })
 

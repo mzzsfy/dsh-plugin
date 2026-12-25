@@ -21,7 +21,7 @@ const DEFAULT_MINUTE_PRESET = '3h'
 const DAY_MAX_SLOTS = 720
 const API_PREFIX = '/api/usage-dash/'
 const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', reset: 'reset', restore: 'restore', pricing: 'pricing' }
-// 成本控制端点名:四模块共用一张表,各模块只取自己需要的键,避免并行改动同一常量
+// 成本控制端点名:各模块共用一张表,只取自己需要的键,避免并行改动同一常量
 const COST_ENDPOINTS = {
   summary: 'summary',
   concurrency: 'concurrency',
@@ -281,7 +281,7 @@ function parseEnvelope(json) {
   return envelopeFailure(DEFAULT_ERROR_CODE, DEFAULT_ERROR_MESSAGE)
 }
 
-// —— 成本控制四模块的文案、样式与 UI 门控:并行开发时各模块只改自己这一块 ——
+// —— 成本控制模块的文案、样式与 UI 门控:并行开发时各模块只改自己这一块 ——
 // 词条经展开并入主词典,样式经插值并入 STYLE_CSS,主词典与主样式保持不动。
 const WHATIF_MESSAGES_ZH = {
   'whatif.title': '省钱沙盘',
@@ -363,8 +363,8 @@ const SENTINEL_MESSAGES_ZH = {
   sentinelEnabledDesc: '关闭后停止检测,已有事件保留在列表中',
   whatifEnable: '启用省钱沙盘',
   whatifEnableDesc: '打开后按当前定价模拟三种省钱场景,只读不写',
-  dockEnable: '输入区常驻读数',
-  dockEnableDesc: '在输入框工具行显示今日花费与预算额度',
+  dockEnable: '输入区常驻全局用量摘要',
+  dockEnableDesc: '在输入区工具行常驻显示全局今日花费与预算额度',
   featureOff: '已关闭',
   featureDisabledHint: '功能未启用,打开上方开关后生效',
   guardNotEnabled: '未启用,不拦截请求',
@@ -423,7 +423,6 @@ const HUD_MESSAGES_ZH = {
   hudEtaMinutes: '约 {minutes} 分钟',
   hudEtaNone: '暂不可估',
   hudSparkTitle: '近 24 小时费用',
-  hudDisplayTitle: '显示',
   hudSparkEmpty: '近 24 小时暂无费用数据',
   hudActionWarn: '接近限额',
   hudActionDegrade: '已降级',
@@ -541,8 +540,8 @@ const SENTINEL_MESSAGES_EN = {
   sentinelEnabledDesc: 'Stops detection when disabled; existing events stay in the list',
   whatifEnable: 'Enable cost what-if',
   whatifEnableDesc: 'Simulates three savings scenarios at current pricing; read-only',
-  dockEnable: 'Inline cost readout',
-  dockEnableDesc: 'Shows today spend and budget in the composer toolbar',
+  dockEnable: 'Persistent global usage summary in composer',
+  dockEnableDesc: 'Shows global today spend and budget in the composer toolbar',
   featureOff: 'Off',
   featureDisabledHint: 'Not enabled — turn on the switch above',
   guardNotEnabled: 'Off; requests are not intercepted',
@@ -601,7 +600,6 @@ const HUD_MESSAGES_EN = {
   hudEtaMinutes: '~{minutes} min',
   hudEtaNone: 'not yet',
   hudSparkTitle: 'Spend, last 24 hours',
-  hudDisplayTitle: 'Display',
   hudSparkEmpty: 'No estimated spend to chart in the last 24 hours',
   hudActionWarn: 'Near limit',
   hudActionDegrade: 'Degraded',
@@ -685,8 +683,8 @@ const GUARD_CSS = `
 `
 // 与 host sentinel.js 的默认阈值同源;客户端只作首帧回退,持久化仍走宿主 settings
 const SENTINEL_DEFAULT_CONFIG = { burnMultiplier: 3, cacheDropPoints: 20, quietBurnMinutes: 20 }
-// 四模块开关镜像:与宿主 features 契约同源,默认全关
-const FEATURE_KEYS = ['whatif', 'guard', 'sentinel', 'dock']
+// 三模块开关镜像:与宿主 features 契约同源,默认全关
+const FEATURE_KEYS = ['whatif', 'guard', 'sentinel']
 const FEATURES_DEFAULT = Object.fromEntries(FEATURE_KEYS.map((key) => [key, false]))
 const SENTINEL_CSS = `
 .ud-sentinel-block{display:flex;flex-direction:column;gap:8px}
@@ -930,7 +928,7 @@ const MESSAGES_ZH = {
   workspaceUsageShowLess: '收起',
   workspaceUsageTotal: '合计',
   displayGroup: '显示补全',
-  displayGroupDesc: '官方用量与费用显示',
+  displayGroupDesc: '官方用量、费用与输入区显示',
   recentGroup: '最近请求',
   recentGroupDesc: '统一控制最近输出速度与请求详情,关闭时全部子项停用',
   pricingSectionDesc: '按模型与时段估算费用',
@@ -1335,7 +1333,7 @@ const MESSAGES_EN = {
   workspaceUsageShowLess: 'Show less',
   workspaceUsageTotal: 'Total',
   displayGroup: 'Display additions',
-  displayGroupDesc: 'Official usage and cost display',
+  displayGroupDesc: 'Official usage, cost and composer display',
   recentGroup: 'Recent requests',
   recentGroupDesc: 'Controls recent output speed and request details together; turning it off disables all sub-options.',
   pricingSectionDesc: 'Estimate costs by model and time',
@@ -2330,6 +2328,7 @@ const STATS_LINE_DEFAULT_PREFS = {
   recentSpeed: true,
   replaceSpeed: false,
   requestDetails: false,
+  dock: true,
 }
 
 // 最近请求组:总开关由成员派生,开时统一拉起两个主功能,关时连带清掉替换子项。
@@ -2750,6 +2749,7 @@ function createStatsLineState(form) {
     recentSpeed: value?.recentSpeed !== false,
     replaceSpeed: value?.replaceSpeed === true,
     requestDetails: value?.requestDetails === true,
+    dock: value?.dock !== false,
   })
   const read = () => {
     try {
@@ -6531,7 +6531,7 @@ ${HUD_CSS}
       const groupTitleId = React.useId()
       const recentGroupOn = recentGroupOnOf(prefs)
       useEffect(() => statsLineState.subscribe(() => setPrefs(statsLineState.get())), [])
-      const activeCount = ['cachePrecision', 'tokenDetail', 'costDisplay', 'recentSpeed', 'requestDetails']
+      const activeCount = ['cachePrecision', 'tokenDetail', 'costDisplay', 'recentSpeed', 'requestDetails', 'dock']
         .filter((key) => prefs[key] === true).length + (prefs.recentSpeed && prefs.replaceSpeed ? 1 : 0)
       return h(SectionFold, {
         title: t('settingsSection'),
@@ -6564,6 +6564,13 @@ ${HUD_CSS}
             descKey: 'costDisplayDesc',
             checked: prefs.costDisplay,
             onToggle: (value) => statsLineState.set({ costDisplay: value }),
+            t,
+          }),
+          h(StatsLineOptionRow, {
+            labelKey: 'dockEnable',
+            descKey: 'dockEnableDesc',
+            checked: prefs.dock,
+            onToggle: (value) => statsLineState.set({ dock: value }),
             t,
           })),
         h('div', { className: 'ud-pref-group ud-pref-group--recent' },
@@ -8385,7 +8392,7 @@ ${HUD_CSS}
           h(WhatIfSection, { key: 'whatif', t })))
     }
 
-    // —— 成本控制四模块:设置页内三张卡由面板统一渲染,HUD 走自己的 slot ——
+    // —— 成本控制模块:设置页内各卡由面板统一渲染,HUD 走自己的 slot ——
 
     // —— 省钱沙盘卡:折叠态默认收起,标题汇总可省建议数;展开后按当前定价只读模拟 ——
     const WHATIF_DAY_OPTIONS = [30, 90]
@@ -8460,7 +8467,7 @@ ${HUD_CSS}
               `${COST_PLACEHOLDER} ${detailText}`.trim()))
     }
 
-    // —— 四模块开关:模块级单源 + 监听,设置页各卡与摘要面板共用同一份读数 ——
+    // —— 三模块开关:模块级单源 + 监听,设置页各卡与摘要面板共用同一份读数 ——
     let featuresValue = null
     const featuresListeners = new Set()
 
@@ -8507,7 +8514,7 @@ ${HUD_CSS}
       return value
     }
 
-    // 单键切换按全量提交:宿主 schema 要求四键齐全。连续点两个开关时,后一次若仍读
+    // 单键切换按全量提交:宿主 schema 要求全键齐全。连续点两个开关时,后一次若仍读
     // 同一份旧值就会把前一次的改动覆盖掉,所以写入串成一条链,每次都基于最新状态。
     let featureWriteChain = Promise.resolve()
     async function toggleFeature(key, enabled) {
@@ -9753,7 +9760,6 @@ ${HUD_CSS}
 
     function HudSummaryBody({ t = defaultT }) {
       const features = useFeatures()
-      const [toggleFailure, toggle] = useFeatureToggle(t)
       const snapshot = useHudSnapshot()
       useEffect(() => {
         hudRefresh().catch(() => {})
@@ -9818,16 +9824,7 @@ ${HUD_CSS}
                 h('path', { className: 'ud-hud-spark-line', d: geometry.line })),
                 h('div', { className: 'ud-hud-spark-axis' },
                   h('span', null, hudHourLabel(spark[0]?.t)),
-                  h('span', null, hudHourLabel(spark[spark.length - 1]?.t))))),
-        h('section', { className: 'ud-hud-section', key: 'display' },
-          h('div', { className: 'ud-hud-section-head' }, h('span', null, t('hudDisplayTitle'))),
-          h(StatsLineOptionRow, {
-            labelKey: 'dockEnable', descKey: 'dockEnableDesc',
-            checked: features.dock,
-            onToggle: (value) => { void toggle('dock', value) },
-            t,
-          }),
-          toggleFailure ? h('div', { className: 'ud-error' }, toggleFailure) : null))
+                  h('span', null, hudHourLabel(spark[spark.length - 1]?.t))))))
     }
 
     // 折叠卡外壳:标题汇总只放今日花费,细节展开后看
@@ -9858,16 +9855,18 @@ ${HUD_CSS}
 
     const HudDockLine = React.memo(function HudDockLine({ t = defaultT }) {
       const features = useFeatures()
+      const [prefs, setPrefs] = useState(() => statsLineState.get())
       const snapshot = useHudSnapshot()
       const [, redrawLive] = useState(0)
       const liveRef = useRef(null)
       if (!liveRef.current) liveRef.current = createHudReader(() => redrawLive(value => value + 1))
       const live = liveRef.current
+      useEffect(() => statsLineState.subscribe(() => setPrefs(statsLineState.get())), [])
       useEffect(() => {
-        if (features.dock) hudRefresh().catch(() => {})
+        if (prefs.dock) hudRefresh().catch(() => {})
         return () => { live.pause() }
-      }, [features.dock])
-      if (!features.dock) return null
+      }, [prefs.dock])
+      if (!prefs.dock) return null
       const summary = snapshot?.summary ?? null
       const status = snapshot?.budget?.status ?? null
       const text = hudDockTextOf(summary, status, t, features.guard)
@@ -9949,7 +9948,7 @@ ${HUD_CSS}
         } catch (error) {
           console.warn('[usage-dash] 回合费用芯片未注册(宿主无 conversation.chat.assistant-actions 插槽)', error)
         }
-        // 四模块都渲染在设置页,只有输入区读数需要单独挂槽
+        // 各模块都渲染在设置页,只有输入区读数需要单独挂槽
         try {
           registerHudUi(ctx)
         } catch (error) {

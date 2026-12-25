@@ -1,6 +1,6 @@
 {
   "name": "@mzzsfy/dsh-usage-dash",
-  "description": "DSH 用量统计:三粒度面板、定价规则、省钱沙盘、成本护栏、异常哨兵与输入区常驻读数",
+  "description": "DSH 用量统计:三粒度面板、定价规则、省钱沙盘、成本护栏、异常哨兵与输入区常驻全局用量摘要",
   "version": "0.26.0",
   "type": "module",
   "main": "src/index.js",

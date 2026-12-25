@@ -73,6 +73,7 @@ const STATS_LINE_DEFAULTS = {
   recentSpeed: true,
   replaceSpeed: false,
   requestDetails: false,
+  dock: true,
 }
 
 const STATS_LINE_SCHEMA = schemastery.object({
@@ -82,6 +83,7 @@ const STATS_LINE_SCHEMA = schemastery.object({
   recentSpeed: schemastery.boolean().default(STATS_LINE_DEFAULTS.recentSpeed),
   replaceSpeed: schemastery.boolean().default(STATS_LINE_DEFAULTS.replaceSpeed),
   requestDetails: schemastery.boolean().default(STATS_LINE_DEFAULTS.requestDetails),
+  dock: schemastery.boolean().default(STATS_LINE_DEFAULTS.dock).description('输入区常驻全局用量摘要'),
 }).default(STATS_LINE_DEFAULTS)
 
 // 定价规则表不进配置槽位:逐条规则的嵌套结构会把 profile 配置节撑成长表,
@@ -89,7 +91,7 @@ const STATS_LINE_SCHEMA = schemastery.object({
 const SETTINGS_SCHEMA = schemastery.object({
   minuteRetentionDays: schemastery.number().min(0).step(1).default(DEFAULT_MINUTE_RETENTION_DAYS)
     .description(`分钟桶保留天数(上限 ${MINUTE_RETENTION_MAX_DAYS} 天),0 表示禁用分钟桶`),
-  statsLine: STATS_LINE_SCHEMA.description('底部信息栏增强开关'),
+  statsLine: STATS_LINE_SCHEMA.description('底部信息栏与输入区读数增强开关'),
   budget: BUDGET_SCHEMA.description('成本护栏预算:日 / 周期限额与超限动作'),
   cycle: CYCLE_SCHEMA.description('计费周期:决定「本周期已花」的统计窗口'),
   sentinel: SENTINEL_SCHEMA.description('异常哨兵阈值'),
@@ -97,8 +99,7 @@ const SETTINGS_SCHEMA = schemastery.object({
     whatif: schemastery.boolean().default(false).description('省钱沙盘:只读费用模拟'),
     guard: schemastery.boolean().default(false).description('成本护栏:请求前按预算放行 / 降级 / 拦截'),
     sentinel: schemastery.boolean().default(false).description('异常哨兵:按基线检测费用异常'),
-    dock: schemastery.boolean().default(false).description('输入区常驻成本读数'),
-  }).description('成本控制四模块开关,默认全关'),
+  }).description('成本控制三模块开关,默认全关'),
 })
 
 // 0.1.7 宿主以静态 Config 导出生成设置节表单(maintain 同构);legacy 宿主经
@@ -219,7 +220,7 @@ export function apply(ctx, config) {
       throw new Error('usage-dash: budget settings inactive')
     },
   }
-  // 四模块开关门面:settings 激活前全关(保守),激活后实时读
+  // 三模块开关门面:settings 激活前全关(保守),激活后实时读
   const features = {
     active: false,
     current: () => normalizeFeatures({}),
@@ -364,7 +365,7 @@ export function apply(ctx, config) {
       collector.abort()
     }
   }, 'usage-dash: collector')
-  // 成本控制四模块共用查询上下文:store + 定价能力 + 宿主时钟与水桶时区
+  // 成本控制模块共用查询上下文:store + 定价能力 + 宿主时钟与水桶时区
   const costDeps = {
     store,
     pricing,

@@ -24,8 +24,8 @@ const {
 } = core
 
 const USAGE = { uncachedInputTokens: 1000, cacheReadTokens: 4000, cacheWriteTokens: 0, outputTokens: 500 }
-// 展示项默认全开;替换官方读数与最近请求详情属额外注入,缺键按关
-const DEFAULT_EXPECT = { cachePrecision: true, tokenDetail: true, costDisplay: true, recentSpeed: true, replaceSpeed: false, requestDetails: false }
+// 展示项与输入区读数默认全开;替换官方读数与最近请求详情属额外注入,缺键按关
+const DEFAULT_EXPECT = { cachePrecision: true, tokenDetail: true, costDisplay: true, recentSpeed: true, replaceSpeed: false, requestDetails: false, dock: true }
 const PREFS_OFF = { cachePrecision: false, tokenDetail: false, costDisplay: false }
 const PREFS_COST_ON = { cachePrecision: false, tokenDetail: false, costDisplay: true }
 const zhT = createTranslator(MESSAGES_ZH)
@@ -88,6 +88,8 @@ test('stats 词典关键值逐字节,en 族逐字节', () => {
   assert.equal(MESSAGES_ZH.tokenDetailDesc, '在官方 Token 用量弹窗末尾追加含缓存输入合计；存在缓存写入时追加未命中合计。')
   assert.equal(MESSAGES_ZH['stats.cost'], '费用 ≈ {cost}')
   assert.equal(MESSAGES_ZH.costDisplay, '费用显示')
+  assert.equal(MESSAGES_ZH.dockEnable, '输入区常驻全局用量摘要')
+  assert.equal(MESSAGES_EN.dockEnable, 'Persistent global usage summary in composer')
   assert.equal(MESSAGES_EN['stats.cost'], 'Cost ≈ {cost}')
   assert.equal(MESSAGES_EN.costDisplay, 'Cost display')
   assert.equal(MESSAGES_ZH['duration.compactSeconds'], '{seconds}秒')
@@ -137,11 +139,13 @@ test('formatTokensPerSecond 钳负值且阈值上下分别取整', () => {
   assert.equal(formatTokensPerSecond(3.24), '3.2')
 })
 
-test('createStatsLineState 展示项默认开、替换与请求详情默认关,宿主投影非法值回落默认', () => {
+test('createStatsLineState 展示项与输入区读数默认开、替换与请求详情默认关,宿主投影非法值回落默认', () => {
   assert.deepEqual(createStatsLineState(null).get(), DEFAULT_EXPECT)
   assert.deepEqual(createStatsLineState(fakeForm(undefined)).get(), DEFAULT_EXPECT)
-  const junk = fakeForm({ cachePrecision: 'yes', tokenDetail: 1, replaceSpeed: 'yes', requestDetails: 'yes' })
+  const junk = fakeForm({ cachePrecision: 'yes', tokenDetail: 1, replaceSpeed: 'yes', requestDetails: 'yes', dock: 'yes' })
   assert.deepEqual(createStatsLineState(junk).get(), DEFAULT_EXPECT)
+  const dockOff = fakeForm({ dock: false })
+  assert.deepEqual(createStatsLineState(dockOff).get(), { ...DEFAULT_EXPECT, dock: false })
   const partialOff = fakeForm({ cachePrecision: false, tokenDetail: true })
   assert.deepEqual(createStatsLineState(partialOff).get(), { ...DEFAULT_EXPECT, cachePrecision: false })
   const speedOff = fakeForm({ recentSpeed: false })
@@ -317,5 +321,4 @@ test('dock append 条目布局契约:镜像官方胶囊形制,官方 pill 满宽
   // 运行时不再读 dock 间距:补偿并入样式固定内缩,避免悬停时出现运行时抖动
   assert.ok(!CLIENT_BODY.includes('--ud-dock-gap'), '不再经内联变量补偿 dock 间距')
 })
-
 
