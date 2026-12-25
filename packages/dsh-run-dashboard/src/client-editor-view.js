@@ -21,20 +21,23 @@ import { createSdkFields } from './client-sdk-fields.js'
 import { resolveSdkCommand } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
 import {
-  DEFAULT_SCAN_GROUP_MODE,
-  SCAN_GROUP_BY_DIRECTORY,
-  SCAN_GROUP_BY_LANGUAGE,
-  SCAN_GROUP_MODE_LABELS,
-  SCAN_GROUP_MODES,
+  DEFAULT_SCAN_GROUP_OPTIONS,
+  SCAN_GROUP_DIMENSION_FOLDER,
+  SCAN_GROUP_DIMENSION_LABELS,
+  SCAN_GROUP_DIMENSION_LANGUAGE,
+  SCAN_GROUP_DIMENSIONS,
   scanAllSelectedKeys,
   scanCommandPreview,
-  scanFilterGroups,
+  scanGroupSelection,
+  scanGroupTree,
   scanLocationLabel,
   scanProgressText,
   scanSelectableKeys,
   scanStatusText,
   scanVisibleSelectableKeys,
 } from './model/scan-view.js'
+
+const SCAN_TREE_VISIBLE_DEPTH = 8
 
 // 重新加载是丢弃草稿的出口:第一次点击只在横幅上弹确认,确认后才调 onReload(r24 L227)
 const RELOAD_CONFIRM_TEXT = '确认重新加载？将丢弃未保存的修改'
@@ -117,7 +120,7 @@ function importSuccessNode(h, { count, busy, onDone }) {
 
 function scanPanelNode(h, {
   scan,
-  groupBy,
+  groupOptions,
   collapsedKeys,
   onManual,
   onRescan,
@@ -126,18 +129,27 @@ function scanPanelNode(h, {
   onToggleAll,
   onFilter,
   onImport,
-  onGroupBy,
   onToggleGroup,
+  onGroupOption,
+  onSelectGroup,
 }) {
   const result = scan.result ?? null
   const selected = new Set(scan.selected ?? [])
   const rawFilter = typeof scan.filter === 'string' ? scan.filter : ''
   const filterActive = rawFilter.trim() !== ''
-  const activeGroupBy = SCAN_GROUP_MODES.includes(groupBy) ? groupBy : DEFAULT_SCAN_GROUP_MODE
-  const groups = scanFilterGroups(result, rawFilter, activeGroupBy)
+  const options = {
+    [SCAN_GROUP_DIMENSION_LANGUAGE]: groupOptions?.[SCAN_GROUP_DIMENSION_LANGUAGE] !== false,
+    [SCAN_GROUP_DIMENSION_FOLDER]: groupOptions?.[SCAN_GROUP_DIMENSION_FOLDER] !== false,
+  }
+  const tree = scanGroupTree(result, { query: rawFilter, ...options })
+  const groups = tree.nodes
+  const visibleSuggestions = tree.suggestions
   const collapsed = new Set(Array.isArray(collapsedKeys) ? collapsedKeys : [])
-  const hasCollapsedItems = groups.some(group => collapsed.has(group.key) && group.suggestions.length > 0)
-  const visibleCount = groups.reduce((total, group) => total + group.suggestions.length, 0)
+  const hasCollapsedItems = (() => {
+    const walk = nodes => nodes.some(node => (collapsed.has(node.key) && node.count > 0) || walk(node.children))
+    return walk(groups)
+  })()
+  const visibleCount = visibleSuggestions.length
   const selectable = new Set(scanSelectableKeys(result))
   const visibleSelectable = new Set(scanVisibleSelectableKeys(result, rawFilter))
   const selectedCount = [...selected].filter(key => selectable.has(key)).length
@@ -146,93 +158,169 @@ function scanPanelNode(h, {
   const allSelected = scanAllSelectedKeys([...visibleSelectable], selected)
   const busy = scan.busy === true
   const loading = scan.loading === true
-  const suggestions = []
-  for (const [groupIndex, group] of groups.entries()) {
-    const groupCollapsed = collapsed.has(group.key)
-    const groupBodyId = `rd-scan-group-body-${groupIndex}`
+  const renderSuggestion = (suggestion, index) => {
+    const key = typeof suggestion.key === 'string' ? suggestion.key : ''
+    const existing = suggestion.existing === true
+    const label = suggestion.label ?? suggestion.key ?? ''
+    const cwd = suggestion.options?.cwd
+    const source = suggestion.source
+    const location = scanLocationLabel(result?.workspace, cwd)
+    const main = h('span', { key: 'main', className: 'rd-editor__scan-main' }, [
+      h('span', { key: 'head', className: 'rd-editor__scan-head' }, [
+        h('span', { key: 'label', className: 'rd-editor__scan-label', title: existing ? suggestion.existingLabel ?? undefined : undefined }, label),
+        existing ? h('span', { key: 'badge', className: 'rd-editor__scan-badge' }, '已在看板中') : null,
+      ]),
+      h('span', { key: 'command-row', className: 'rd-editor__scan-command-row' }, [
+        h('span', { key: 'prefix', className: 'rd-editor__scan-command-prefix' }, '运行命令'),
+        h('code', { key: 'command', className: 'rd-editor__scan-command', 'data-role': 'scan-command' }, scanCommandPreview(suggestion)),
+      ]),
+      h('span', { key: 'meta', className: 'rd-editor__scan-meta' }, [
+        h('span', { key: 'location' }, `位置：${location}`),
+        source ? h('span', { key: 'source' }, `来源：${source}`) : null,
+      ]),
+    ])
+    if (existing) {
+      return h('div', {
+        key: `item-${key || index}`,
+        className: 'rd-editor__scan-item rd-editor__scan-item--existing',
+        'data-role': 'scan-item',
+        'data-scan-key': key,
+      }, main)
+    }
+    return h('label', {
+      key: `item-${key || index}`,
+      className: 'rd-editor__scan-item rd-switch',
+      'data-role': 'scan-item',
+      'data-scan-key': key,
+    }, [
+      h('input', {
+        key: 'control',
+        type: 'checkbox',
+        checked: selected.has(key),
+        disabled: busy || key === '',
+        'data-scan-checkbox': key,
+        onChange: event => {
+          if (busy || key === '') return
+          onToggle?.(key, event.currentTarget.checked)
+        },
+      }),
+      h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+      main,
+    ])
+  }
+  let nextGroupId = 0
+  const renderGroup = (node, depth = 0) => {
+    const groupCollapsed = collapsed.has(node.key)
+    const groupBodyId = `rd-scan-group-body-${nextGroupId}`
+    nextGroupId += 1
+    const selection = scanGroupSelection(node, selected)
+    const metaParts = []
+    if (node.count > selection.selectableCount) {
+      metaParts.push(selection.selectableCount > 0 ? `可添加 ${selection.selectableCount}` : '无可添加')
+    }
+    if (selection.selectedCount > 0) metaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`)
+    const metaText = metaParts.join(' · ')
+    const toggleAriaParts = [
+      `${node.fullLabel}，共 ${node.count} 项`,
+      selection.selectableCount > 0 ? `可添加 ${selection.selectableCount}` : '无可添加',
+    ]
+    if (selection.selectedCount > 0) toggleAriaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`)
+    const checkboxAriaParts = [`选择 ${node.fullLabel}，可添加 ${selection.selectableCount} 项`]
+    if (selection.selectedCount > 0) checkboxAriaParts.push(`已选 ${selection.selectedCount} 项`)
     const groupProps = {
-      key: `group-${activeGroupBy}-${group.key}`,
+      key: `group-${node.key}`,
       className: 'rd-editor__scan-group',
       'data-role': 'scan-group',
-      'data-group-by': activeGroupBy,
-      'data-group-key': group.key,
+      'data-group-key': node.key,
+      'data-group-type': node.type,
+      'data-group-depth': depth,
     }
-    if (activeGroupBy === SCAN_GROUP_BY_LANGUAGE) groupProps['data-kind'] = group.kind
-    suggestions.push(h('div', groupProps, [
-      h('button', {
-        key: 'toggle',
-        type: 'button',
-        className: 'rd-editor__scan-group-toggle',
-        'data-role': 'scan-group-toggle',
-        'data-group-key': group.key,
-        'aria-expanded': groupCollapsed ? 'false' : 'true',
-        'aria-controls': groupBodyId,
-        'aria-label': `${group.label}，${group.suggestions.length} 项`,
-        onClick: () => onToggleGroup?.(group.key),
-      }, [
-        h('span', { key: 'arrow', className: 'rd-editor__scan-group-arrow', 'aria-hidden': 'true' }, groupCollapsed ? '▸' : '▾'),
-        h('span', { key: 'name', className: 'rd-editor__scan-group-name' }, group.label),
-        h('span', { key: 'count', className: 'rd-editor__scan-group-count', 'data-role': 'scan-group-count' }, String(group.suggestions.length)),
+    if (node.type === SCAN_GROUP_DIMENSION_LANGUAGE) groupProps['data-kind'] = node.kind
+    else groupProps['data-folder-kind'] = node.folderKind
+    const checkboxIndeterminate = selection.someSelected && !selection.allSelected
+    const bodyChildren = []
+    if (!groupCollapsed) {
+      for (const [index, suggestion] of node.suggestions.entries()) bodyChildren.push(renderSuggestion(suggestion, index))
+      if (node.children.length > 0) {
+        bodyChildren.push(h('div', {
+          key: 'children',
+          className: `rd-editor__scan-group-children${depth >= SCAN_TREE_VISIBLE_DEPTH ? ' rd-editor__scan-group-children--capped' : ''}`,
+        }, node.children.map(child => renderGroup(child, depth + 1))))
+      }
+    }
+    return h('div', groupProps, [
+      h('div', { key: 'head', className: 'rd-editor__scan-group-head' }, [
+        selection.selectableCount > 0 ? h('label', {
+          key: 'select',
+          className: 'rd-editor__scan-group-select',
+          'data-role': 'scan-group-select',
+          'data-group-key': node.key,
+        }, [
+          h('input', {
+            key: 'control',
+            type: 'checkbox',
+            className: 'rd-editor__scan-group-checkbox',
+            checked: selection.allSelected,
+            disabled: loading || busy,
+            'aria-label': checkboxAriaParts.join('，'),
+            'data-role': 'scan-group-checkbox',
+            'data-group-key': node.key,
+            ref: element => {
+              if (element !== null) element.indeterminate = checkboxIndeterminate
+            },
+            onChange: () => {
+              if (loading || busy) return
+              onSelectGroup?.(node.selectableKeys, !selection.allSelected)
+            },
+          }),
+          h('span', { key: 'box', className: 'rd-editor__scan-group-box', 'aria-hidden': 'true' }),
+        ]) : h('span', {
+          key: 'select-space',
+          className: 'rd-editor__scan-group-select rd-editor__scan-group-select--space',
+          'aria-hidden': 'true',
+        }),
+        h('button', {
+          key: 'toggle',
+          type: 'button',
+          className: 'rd-editor__scan-group-toggle',
+          'data-role': 'scan-group-toggle',
+          'data-group-key': node.key,
+          'aria-expanded': groupCollapsed ? 'false' : 'true',
+          'aria-controls': groupBodyId,
+          'aria-label': toggleAriaParts.join('，'),
+          title: node.fullLabel,
+          onClick: () => onToggleGroup?.(node.key),
+        }, [
+          h('span', { key: 'arrow', className: 'rd-editor__scan-group-arrow', 'aria-hidden': 'true' }, groupCollapsed ? '▸' : '▾'),
+          h('span', { key: 'label', className: 'rd-editor__scan-group-label' }, [
+            h('span', { key: 'name', className: 'rd-editor__scan-group-name' }, node.label),
+            metaText === '' ? null : h('span', {
+              key: 'meta',
+              className: 'rd-editor__scan-group-meta',
+              'data-role': 'scan-group-meta',
+            }, metaText),
+          ]),
+          h('span', {
+            key: 'count',
+            className: 'rd-editor__scan-group-count',
+            'data-role': 'scan-group-count',
+            'data-count': node.count,
+          }, `${node.count} 项`),
+        ]),
       ]),
       h('div', {
         key: 'items',
         id: groupBodyId,
         className: 'rd-editor__scan-group-items',
         hidden: groupCollapsed ? true : undefined,
-      }, groupCollapsed ? null : group.suggestions.map((suggestion, index) => {
-        const key = typeof suggestion.key === 'string' ? suggestion.key : ''
-        const existing = suggestion.existing === true
-        const label = suggestion.label ?? suggestion.key ?? ''
-        const cwd = suggestion.options?.cwd
-        const source = suggestion.source
-        const location = scanLocationLabel(result?.workspace, cwd)
-        const main = h('span', { key: 'main', className: 'rd-editor__scan-main' }, [
-          h('span', { key: 'head', className: 'rd-editor__scan-head' }, [
-            h('span', { key: 'label', className: 'rd-editor__scan-label', title: existing ? suggestion.existingLabel ?? undefined : undefined }, label),
-            existing ? h('span', { key: 'badge', className: 'rd-editor__scan-badge' }, '已在看板中') : null,
-          ]),
-          h('span', { key: 'command-row', className: 'rd-editor__scan-command-row' }, [
-            h('span', { key: 'prefix', className: 'rd-editor__scan-command-prefix' }, '运行命令'),
-            h('code', { key: 'command', className: 'rd-editor__scan-command', 'data-role': 'scan-command' }, scanCommandPreview(suggestion)),
-          ]),
-          h('span', { key: 'meta', className: 'rd-editor__scan-meta' }, [
-            h('span', { key: 'location' }, `位置：${location}`),
-            source ? h('span', { key: 'source' }, `来源：${source}`) : null,
-          ]),
-        ])
-        if (existing) {
-          return h('div', {
-            key: `item-${key || index}`,
-            className: 'rd-editor__scan-item rd-editor__scan-item--existing',
-            'data-role': 'scan-item',
-            'data-scan-key': key,
-          }, main)
-        }
-        return h('label', {
-          key: `item-${key || index}`,
-          className: 'rd-editor__scan-item rd-switch',
-          'data-role': 'scan-item',
-          'data-scan-key': key,
-        }, [
-          h('input', {
-            key: 'control',
-            type: 'checkbox',
-            checked: selected.has(key),
-            disabled: busy || key === '',
-            'data-scan-checkbox': key,
-            onChange: event => {
-              if (busy || key === '') return
-              onToggle?.(key, event.currentTarget.checked)
-            },
-          }),
-          h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
-          main,
-        ])
-      })),
-    ]))
+      }, bodyChildren.length > 0 ? bodyChildren : null),
+    ])
   }
+  const suggestionNodes = groups.length > 0
+    ? groups.map(node => renderGroup(node))
+    : visibleSuggestions.map((suggestion, index) => renderSuggestion(suggestion, index))
   const hasResultItems = (result?.suggestions?.length ?? 0) > 0
-  const empty = loading !== true && result !== null && groups.length === 0
+  const empty = loading !== true && result !== null && visibleSuggestions.length === 0
   const emptyText = hasResultItems && filterActive
     ? '没有符合条件的运行方式。清空搜索查看全部。'
     : '没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。'
@@ -286,22 +374,36 @@ function scanPanelNode(h, {
         }, '全选包含已折叠项') : null,
       ]),
       h('div', {
-        key: 'group-modes',
-        className: 'rd-editor__scan-group-modes',
+        key: 'group-options',
+        className: 'rd-editor__scan-group-options',
         role: 'group',
         'aria-label': '分组方式',
-      }, SCAN_GROUP_MODES.map(mode => h('button', {
-        key: mode,
-        type: 'button',
-        className: `rd-editor__scan-group-mode${mode === activeGroupBy ? ' rd-editor__scan-group-mode--active' : ''}`,
-        'data-role': 'scan-group-mode',
-        'data-group-by': mode,
-        'aria-pressed': mode === activeGroupBy ? 'true' : 'false',
-        onClick: () => onGroupBy?.(mode),
-      }, SCAN_GROUP_MODE_LABELS[mode]))),
+        'data-role': 'scan-group-options',
+      }, SCAN_GROUP_DIMENSIONS.map(dimension => h('label', {
+        key: dimension,
+        className: 'rd-switch rd-editor__scan-group-option',
+        'data-role': 'scan-group-option',
+        'data-dimension': dimension,
+      }, [
+        h('input', {
+          key: 'control',
+          type: 'checkbox',
+          checked: options[dimension],
+          'aria-label': SCAN_GROUP_DIMENSION_LABELS[dimension],
+          'data-role': 'scan-group-switch',
+          'data-dimension': dimension,
+          onChange: event => onGroupOption?.(dimension, event.currentTarget.checked),
+        }),
+        h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+        h('span', {
+          key: 'label',
+          className: 'rd-editor__scan-group-option-label',
+          'data-role': 'scan-group-option-label',
+        }, SCAN_GROUP_DIMENSION_LABELS[dimension]),
+      ]))),
       scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null,
       scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null,
-      ...suggestions,
+      ...suggestionNodes,
       empty ? h('div', { key: 'empty', className: 'rd-editor__scan-empty', 'data-role': 'scan-empty' }, [
         h('span', { key: 'text' }, emptyText),
         hasResultItems && filterActive ? null : h('button', {
@@ -761,7 +863,7 @@ export function createEditorView(h, hooks = {}) {
   const ProjectMappingPanel = createProjectMappingPanel(h, hooks)
   const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon })
   // 顶层不校验 hooks:裸装载(factory 没给真实 React)时不该在这里就炸
-  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanFilter, onScanImport }) {
+  return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
     const useState = hooks.useState
     if (typeof useState !== 'function') throw new Error('EditorView 需要注入 useState')
     const useEffect = hooks.useEffect
@@ -780,11 +882,8 @@ export function createEditorView(h, hooks = {}) {
     const [refreshing, setRefreshing] = useState(false)
     const [catalogError, setCatalogError] = useState(false)
     const [deletion, setDeletion] = useState(null)
-    const [scanGroupBy, setScanGroupBy] = useState(DEFAULT_SCAN_GROUP_MODE)
-    const [scanCollapsed, setScanCollapsed] = useState({
-      [SCAN_GROUP_BY_LANGUAGE]: [],
-      [SCAN_GROUP_BY_DIRECTORY]: [],
-    })
+    const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS })
+    const [scanCollapsed, setScanCollapsed] = useState([])
     const [scanFilterCollapsed, setScanFilterCollapsed] = useState([])
     const activeScanFilter = typeof activeScan?.filter === 'string' ? activeScan.filter : ''
     useEffect?.(() => {
@@ -792,10 +891,7 @@ export function createEditorView(h, hooks = {}) {
     }, [activeScanFilter])
     useEffect?.(() => {
       if (scanOpen) return
-      setScanCollapsed(prev => {
-        const hasAny = SCAN_GROUP_MODES.some(mode => Array.isArray(prev?.[mode]) && prev[mode].length > 0)
-        return hasAny ? { [SCAN_GROUP_BY_LANGUAGE]: [], [SCAN_GROUP_BY_DIRECTORY]: [] } : prev
-      })
+      setScanCollapsed(prev => Array.isArray(prev) && prev.length > 0 ? [] : prev)
       setScanFilterCollapsed(prev => Array.isArray(prev) && prev.length > 0 ? [] : prev)
     }, [scanOpen])
     const dialog = hooks.useRef?.(null)
@@ -1276,13 +1372,21 @@ export function createEditorView(h, hooks = {}) {
     ]))
 
     const scanFilterActive = activeScanFilter.trim() !== ''
-    const activeScanGroupBy = SCAN_GROUP_MODES.includes(scanGroupBy) ? scanGroupBy : DEFAULT_SCAN_GROUP_MODE
+    const activeScanGroupOptions = {
+      [SCAN_GROUP_DIMENSION_LANGUAGE]: scanGroupOptions?.[SCAN_GROUP_DIMENSION_LANGUAGE] !== false,
+      [SCAN_GROUP_DIMENSION_FOLDER]: scanGroupOptions?.[SCAN_GROUP_DIMENSION_FOLDER] !== false,
+    }
     const activeCollapsedKeys = scanFilterActive
       ? (Array.isArray(scanFilterCollapsed) ? scanFilterCollapsed : [])
-      : (Array.isArray(scanCollapsed?.[activeScanGroupBy]) ? scanCollapsed[activeScanGroupBy] : [])
-    const changeScanGroupBy = mode => {
-      if (!SCAN_GROUP_MODES.includes(mode) || mode === activeScanGroupBy) return
-      setScanGroupBy(mode)
+      : (Array.isArray(scanCollapsed) ? scanCollapsed : [])
+    const changeScanGroupOption = (dimension, enabled) => {
+      if (!SCAN_GROUP_DIMENSIONS.includes(dimension)) return
+      const value = enabled === true
+      setScanGroupOptions(prev => {
+        const current = prev ?? {}
+        if (current[dimension] === value) return prev
+        return { ...current, [dimension]: value }
+      })
     }
     const toggleScanGroup = key => {
       if (typeof key !== 'string' || key === '' || activeScan === null) return
@@ -1294,16 +1398,15 @@ export function createEditorView(h, hooks = {}) {
         return
       }
       setScanCollapsed(prev => {
-        const current = Array.isArray(prev?.[activeScanGroupBy]) ? prev[activeScanGroupBy] : []
-        const next = current.includes(key) ? current.filter(item => item !== key) : [...current, key]
-        return { ...(prev ?? {}), [activeScanGroupBy]: next }
+        const current = Array.isArray(prev) ? prev : []
+        return current.includes(key) ? current.filter(item => item !== key) : [...current, key]
       })
     }
 
     const scanNode = activeScan
       ? scanPanelNode(h, {
         scan: activeScan,
-        groupBy: activeScanGroupBy,
+        groupOptions: activeScanGroupOptions,
         collapsedKeys: activeCollapsedKeys,
         onManual: () => {
           onScanClose?.()
@@ -1315,8 +1418,9 @@ export function createEditorView(h, hooks = {}) {
         onToggleAll: onScanToggleAll,
         onFilter: onScanFilter,
         onImport: onScanImport,
-        onGroupBy: changeScanGroupBy,
         onToggleGroup: toggleScanGroup,
+        onGroupOption: changeScanGroupOption,
+        onSelectGroup: onScanGroupToggle,
       })
       : null
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [

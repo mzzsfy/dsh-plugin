@@ -136,6 +136,10 @@ function ndjsonStream() {
 }
 
 const controlOf = (plugin, key) => plugin.document.querySelector(`[data-scan-checkbox="${key}"]`)
+const scanGroupOf = (plugin, key) => plugin.document.querySelector(`[data-role="scan-group"][data-group-key="${key}"]`)
+const groupSwitchOf = (plugin, dimension) => plugin.document.querySelector(`[data-role="scan-group-switch"][data-dimension="${dimension}"]`)
+const topLevelScanGroups = plugin => [...plugin.document.querySelectorAll('[data-role="scan-group"]')]
+  .filter(group => group.parentElement?.closest('[data-role="scan-group"]') === null)
 const scanCalls = (plugin) => plugin.calls.filter(call => call.path === '/configs/scan')
 const importCalls = (plugin) => plugin.calls.filter(call => call.path === '/configs/import')
 const editorLoads = (plugin) => plugin.calls.filter(call => call.path === '/editor')
@@ -251,7 +255,10 @@ test('真实接线:全选只作用于当前显示、隐藏已选仍保留并导�
 
   await plugin.typeInto(filter(), 'PYTHON')
   assert.equal(plugin.pageSession.editorScan.filter, 'PYTHON')
-  assert.deepEqual([...doc.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['python'])
+  assert.deepEqual(
+    [...doc.querySelectorAll('[data-role="scan-group"][data-group-type="language"]')].map(node => node.dataset.kind),
+    ['python'],
+  )
   assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, 1)
   assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /找到 3 个可添加的运行方式 · 已选 2 个/)
   assert.match(doc.querySelector('[data-role="scan-status"]').textContent, /另有 1 个已选项未显示/)
@@ -294,7 +301,7 @@ test('真实接线:全选只作用于当前显示、隐藏已选仍保留并导�
     '隐藏的已选项随导入提交')
 })
 
-test('真实接线:默认按语言展示,切换按目录分组不改扫描状态也不重新请求', async (t) => {
+test('真实接线:语言类型与文件夹开关默认开启,切换不改扫描状态也不重新请求', async (t) => {
   const fake = board()
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -306,41 +313,70 @@ test('真实接线:默认按语言展示,切换按目录分组不改扫描状态
 
   await plugin.refresh()
   await openEmptyScan(plugin)
-  let modes = [...doc.querySelectorAll('[data-role="scan-group-mode"]')]
-  assert.deepEqual(modes.map(node => [node.dataset.groupBy, node.textContent, node.getAttribute('aria-pressed')]), [
-    ['language', '按语言', 'true'],
-    ['directory', '按目录', 'false'],
+  let switches = [...doc.querySelectorAll('[data-role="scan-group-switch"]')]
+  assert.deepEqual(switches.map(node => [node.dataset.dimension, node.checked]), [
+    ['language', true],
+    ['folder', true],
   ])
-  let groups = [...doc.querySelectorAll('[data-role="scan-group"]')]
-  assert.deepEqual(groups.map(node => node.dataset.kind), ['node', 'python', 'go'])
-  assert.deepEqual(groups.map(node => node.querySelector('.rd-editor__scan-group-name').textContent), ['Node.js', 'Python', 'Go'])
-  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').textContent)), [2, 1, 1])
-  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').textContent), 0),
-    SUGGESTIONS.length, '分组计数总和等于结果条目数')
+  assert.deepEqual(switches.map(node => node.closest('label').querySelector('.rd-editor__scan-group-option-label').textContent), [
+    '语言类型',
+    '文件夹',
+  ])
+  const languageGroups = () => [...doc.querySelectorAll('[data-role="scan-group"][data-group-type="language"]')]
+  assert.deepEqual(languageGroups().map(node => node.dataset.kind), ['node', 'python', 'go'])
+  assert.deepEqual(languageGroups().map(node => node.querySelector('.rd-editor__scan-group-name').textContent), [
+    'Node.js', 'Python', 'Go',
+  ])
+  assert.deepEqual(languageGroups().map(node => node.querySelector('[data-role="scan-group-count"]').textContent), [
+    '2 项', '1 项', '1 项',
+  ])
+  assert.equal(languageGroups().reduce((total, group) =>
+    total + Number(group.querySelector('[data-role="scan-group-count"]').dataset.count), 0),
+  SUGGESTIONS.length, '语言组计数总和等于结果条目数')
+  assert.ok(scanGroupOf(plugin, 'language:node/folder:root') !== null)
+  assert.ok(scanGroupOf(plugin, 'language:node/folder:relative:app') !== null)
 
   const scanBefore = plugin.pageSession.editorScan
   const resultBefore = scanBefore.result
   const selectedBefore = [...scanBefore.selected]
   const scanCallsBefore = scanCalls(plugin).length
-  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
-  modes = [...doc.querySelectorAll('[data-role="scan-group-mode"]')]
-  assert.deepEqual(modes.map(node => node.getAttribute('aria-pressed')), ['false', 'true'])
-  groups = [...doc.querySelectorAll('[data-role="scan-group"]')]
-  assert.deepEqual(groups.map(node => node.querySelector('.rd-editor__scan-group-name').textContent),
-    ['项目根目录', '子目录 app', '子目录 svc', '子目录 tool'])
-  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').textContent)), [1, 1, 1, 1])
-  assert.equal(groups.every(node => node.dataset.groupBy === 'directory'), true)
-  assert.equal(groups.every(node => node.dataset.kind === undefined), true, '目录分组不沿用语言 kind')
-  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').textContent), 0),
-    SUGGESTIONS.length, '切换分组后条目没有增减')
+  const dirtyBefore = plugin.pageSession.editorState?.dirty
+
+  await plugin.click(groupSwitchOf(plugin, 'folder'))
+  assert.equal(groupSwitchOf(plugin, 'folder').checked, false)
+  assert.equal(groupSwitchOf(plugin, 'language').checked, true)
+  assert.equal(doc.querySelector('[data-role="scan-group"][data-group-type="folder"]'), null)
+  assert.equal(scanGroupOf(plugin, 'language:node').querySelectorAll(':scope > .rd-editor__scan-group-items > [data-role="scan-item"]').length,
+    2, '只开语言类型时语言组直接列出条目')
+  assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, SUGGESTIONS.length)
+
+  await plugin.click(groupSwitchOf(plugin, 'language'))
+  assert.equal(groupSwitchOf(plugin, 'language').checked, false)
+  assert.equal(groupSwitchOf(plugin, 'folder').checked, false)
+  assert.equal(doc.querySelectorAll('[data-role="scan-group"]').length, 0)
+  assert.equal(doc.querySelectorAll('[data-role="scan-group-checkbox"]').length, 0)
+  assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, SUGGESTIONS.length)
+
+  await plugin.click(groupSwitchOf(plugin, 'folder'))
+  assert.equal(groupSwitchOf(plugin, 'language').checked, false)
+  assert.equal(groupSwitchOf(plugin, 'folder').checked, true)
+  assert.equal(doc.querySelectorAll('[data-role="scan-group"][data-group-type="language"]').length, 0)
+  assert.deepEqual(topLevelScanGroups(plugin).map(group => group.querySelector('.rd-editor__scan-group-name').textContent), [
+    '项目根目录',
+  ])
+  assert.ok(scanGroupOf(plugin, 'folder:relative:app') !== null)
+  assert.ok(scanGroupOf(plugin, 'folder:relative:svc') !== null)
+  assert.ok(scanGroupOf(plugin, 'folder:relative:tool') !== null)
+  assert.equal(doc.querySelectorAll('[data-role="scan-item"]').length, SUGGESTIONS.length)
   assert.equal(scanCalls(plugin).length, scanCallsBefore, '切换分组不发起扫描请求')
   assert.equal(plugin.pageSession.editorScan, scanBefore, '切换分组不改扫描状态对象')
   assert.equal(plugin.pageSession.editorScan.result, resultBefore)
   assert.equal(plugin.pageSession.editorScan.filter, '')
   assert.deepEqual([...plugin.pageSession.editorScan.selected], selectedBefore)
+  assert.equal(plugin.pageSession.editorState?.dirty, dirtyBefore)
 })
 
-test('真实接线:按目录分组覆盖根目录与缺失/非法 cwd 的其他兜底', async (t) => {
+test('真实接线:文件夹分组覆盖根目录与缺失/非法 cwd 的其他兜底', async (t) => {
   const suggestions = [
     { key: 'root:empty', kind: 'node', label: 'empty', command: 'npm', args: ['start'], options: { cwd: '' }, source: 'package.json', existing: false },
     { key: 'root:folder', kind: 'node', label: 'folder', command: 'npm', args: ['run', 'start'], options: { cwd: '${workspaceFolder}' }, source: 'package.json', existing: false },
@@ -359,14 +395,88 @@ test('真实接线:按目录分组覆盖根目录与缺失/非法 cwd 的其他�
 
   await plugin.refresh()
   await openEmptyScan(plugin)
-  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
-  const groups = [...doc.querySelectorAll('[data-role="scan-group"]')]
+  await plugin.click(groupSwitchOf(plugin, 'language'))
+  const groups = topLevelScanGroups(plugin)
   assert.deepEqual(groups.map(node => node.querySelector('.rd-editor__scan-group-name').textContent), ['项目根目录', '其他'])
-  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').textContent)), [3, 2])
-  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').textContent), 0),
+  assert.deepEqual(groups.map(node => Number(node.querySelector('[data-role="scan-group-count"]').dataset.count)), [3, 2])
+  assert.equal(groups.reduce((total, node) => total + Number(node.querySelector('[data-role="scan-group-count"]').dataset.count), 0),
     suggestions.length)
   assert.match(groups[0].textContent, /位置：项目根目录/)
   assert.match(groups[1].textContent, /位置：未分类/)
+})
+
+test('真实接线:组级多选批量更新选择,不发请求也不改结果与筛选', async (t) => {
+  const suggestions = [
+    {
+      key: 'node:a', kind: 'node', label: 'a', command: 'npm', args: ['run', 'a'],
+      options: { cwd: '' }, source: 'package.json', existing: false, selected: true,
+    },
+    {
+      key: 'node:b', kind: 'node', label: 'b', command: 'npm', args: ['run', 'b'],
+      options: { cwd: '' }, source: 'package.json', existing: false, selected: false,
+    },
+    {
+      key: 'node:c', kind: 'node', label: 'c', command: 'npm', args: ['run', 'c'],
+      options: { cwd: '' }, source: 'package.json', existing: false, selected: false,
+    },
+    {
+      key: 'node:old', kind: 'node', label: 'old', command: 'node', args: ['old.js'],
+      options: { cwd: '' }, source: 'package.json', existing: true, selected: false,
+      existingConfigId: 'cfg-old', existingLabel: '旧配置',
+    },
+    {
+      key: 'py:x', kind: 'python', label: 'x', command: 'python', args: ['x.py'],
+      options: { cwd: '' }, source: 'pyproject.toml', existing: false, selected: false,
+    },
+  ]
+  const fake = board({ scanSuggestions: suggestions })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const doc = plugin.document
+
+  await plugin.refresh()
+  await openEmptyScan(plugin)
+  assert.deepEqual([...plugin.pageSession.editorScan.selected], ['node:a'])
+  const parentGroup = () => scanGroupOf(plugin, 'language:node')
+  const childGroup = () => scanGroupOf(plugin, 'language:node/folder:root')
+  let parentInput = parentGroup().querySelector('[data-role="scan-group-checkbox"]')
+  let childInput = childGroup().querySelector('[data-role="scan-group-checkbox"]')
+  assert.equal(parentInput.checked, false)
+  assert.equal(parentInput.indeterminate, true)
+  assert.equal(childInput.indeterminate, true)
+  assert.match(parentInput.getAttribute('aria-label'), /可添加 3/)
+  assert.match(parentInput.getAttribute('aria-label'), /已选 1/)
+
+  const scanBefore = plugin.pageSession.editorScan
+  const resultBefore = scanBefore.result
+  const callsBefore = plugin.calls.length
+  const dirtyBefore = plugin.pageSession.editorState?.dirty
+  await plugin.click(parentInput)
+  assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), ['node:a', 'node:b', 'node:c'])
+  assert.equal(plugin.pageSession.editorScan.result, resultBefore)
+  assert.equal(plugin.pageSession.editorScan.filter, '')
+  assert.equal(plugin.pageSession.editorScan.loading, scanBefore.loading)
+  assert.equal(plugin.pageSession.editorScan.busy, scanBefore.busy)
+  assert.equal(plugin.pageSession.editorState?.dirty, dirtyBefore)
+  assert.equal(plugin.calls.length, callsBefore, '组选不发起请求')
+  parentInput = parentGroup().querySelector('[data-role="scan-group-checkbox"]')
+  childInput = childGroup().querySelector('[data-role="scan-group-checkbox"]')
+  assert.equal(parentInput.checked, true)
+  assert.equal(parentInput.indeterminate, false)
+  assert.equal(childInput.checked, true)
+  assert.equal(childInput.indeterminate, false)
+
+  await plugin.click(childInput)
+  assert.deepEqual([...plugin.pageSession.editorScan.selected], [])
+  assert.equal(plugin.calls.length, callsBefore)
+  parentInput = parentGroup().querySelector('[data-role="scan-group-checkbox"]')
+  assert.equal(parentInput.checked, false)
+  assert.equal(parentInput.indeterminate, false)
+  assert.ok(doc.querySelector('[data-role="editor-scan"]') !== null)
 })
 
 test('真实接线:折叠不改变选择与导入,折叠时全选仍覆盖折叠项', async (t) => {
@@ -381,14 +491,13 @@ test('真实接线:折叠不改变选择与导入,折叠时全选仍覆盖折叠
 
   await plugin.refresh()
   await openEmptyScan(plugin)
-  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
-  const appGroup = () => doc.querySelector('[data-role="scan-group"][data-group-key="directory:relative:app"]')
+  const appGroup = () => scanGroupOf(plugin, 'language:node/folder:relative:app')
   assert.ok(appGroup() !== null)
   const selectedBefore = [...plugin.pageSession.editorScan.selected]
   await plugin.click(appGroup().querySelector('[data-role="scan-group-toggle"]'))
   assert.equal(appGroup().querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
   assert.equal(controlOf(plugin, 'node:app'), null, '折叠组的条目不再展开显示')
-  assert.equal(appGroup().querySelector('[data-role="scan-group-count"]').textContent, '1')
+  assert.equal(appGroup().querySelector('[data-role="scan-group-count"]').textContent, '1 项')
   assert.deepEqual([...plugin.pageSession.editorScan.selected], selectedBefore, '折叠不改已选集合')
   assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]').textContent, '全选包含已折叠项')
 
@@ -422,7 +531,10 @@ test('真实接线:筛选自动展开折叠组,清空后恢复筛选前折叠', 
   assert.equal(doc.querySelector('[data-role="scan-group"][data-group-key="language:node"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
 
   await plugin.typeInto(doc.querySelector('[data-role="scan-filter"]'), 'app')
-  assert.deepEqual([...doc.querySelectorAll('[data-role="scan-group"]')].map(node => node.dataset.kind), ['node', 'python'])
+  assert.deepEqual(
+    [...doc.querySelectorAll('[data-role="scan-group"][data-group-type="language"]')].map(node => node.dataset.kind),
+    ['node', 'python'],
+  )
   let nodeGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:node"]')
   let pythonGroup = doc.querySelector('[data-role="scan-group"][data-group-key="language:python"]')
   assert.equal(nodeGroup.querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'true',
@@ -745,7 +857,8 @@ test('真实接线:重扫失败保留上次结果、选择与筛选并保留编�
   assert.deepEqual([...plugin.pageSession.editorScan.selected].sort(), selectedBefore, '失败后保留上次选择')
   assert.equal(plugin.pageSession.editorScan.filter, 'python', '失败后保留筛选')
   assert.equal(doc.querySelector('[data-role="scan-filter"]').value, 'python')
-  assert.equal(doc.querySelectorAll('[data-role="scan-group"]').length, 1, '仍显示上次筛选出的结果')
+  assert.equal(doc.querySelectorAll('[data-role="scan-group"][data-group-type="language"]').length, 1,
+    '仍显示上次筛选出的结果')
   assert.ok(controlOf(plugin, 'py:svc') !== null)
   assert.ok(doc.querySelector('.rd-editor') !== null, '编辑器保留')
   const alert = doc.querySelector('[data-role="scan-error"]')
@@ -851,6 +964,7 @@ test('真实接线:导入 busy 时 Esc 不关扫描,放行后完成导入', asyn
   assert.equal(doc.querySelector('[data-role="scan-rescan"]').disabled, true)
   assert.equal(doc.querySelector('[data-role="scan-toggle-all"]').disabled, true)
   assert.equal(controlOf(plugin, 'node:app').disabled, true)
+  assert.equal(doc.querySelector('[data-role="scan-group-checkbox"]').disabled, true, 'busy 时组选禁用')
   const filterInput = doc.querySelector('[data-role="scan-filter"]')
   assert.equal(filterInput.disabled, true, 'busy 时筛选输入禁用')
   const busyScan = plugin.pageSession.editorScan
@@ -1034,11 +1148,12 @@ test('真实接线:关闭扫描后迟到结果不恢复,折叠清空但分组方
 
   await plugin.refresh()
   await openEmptyScan(plugin)
-  await plugin.click(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]'))
-  let rootGroup = doc.querySelector('[data-role="scan-group"][data-group-key="directory:root"]')
-  assert.ok(rootGroup !== null)
-  await plugin.click(rootGroup.querySelector('[data-role="scan-group-toggle"]'))
-  assert.equal(doc.querySelector('[data-role="scan-group"][data-group-key="directory:root"] [data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
+  await plugin.click(groupSwitchOf(plugin, 'folder'))
+  assert.equal(groupSwitchOf(plugin, 'folder').checked, false)
+  let nodeGroup = scanGroupOf(plugin, 'language:node')
+  assert.ok(nodeGroup !== null)
+  await plugin.click(nodeGroup.querySelector('[data-role="scan-group-toggle"]'))
+  assert.equal(scanGroupOf(plugin, 'language:node').querySelector('[data-role="scan-group-toggle"]').getAttribute('aria-expanded'), 'false')
 
   await plugin.click(doc.querySelector('[data-role="scan-rescan"]'))
   await waitFor(plugin, () => scanCalls(plugin).length === 2
@@ -1064,13 +1179,13 @@ test('真实接线:关闭扫描后迟到结果不恢复,折叠清空但分组方
   await waitFor(plugin, () => doc.querySelector('[data-role="scan-group-toggle"]') !== null
     && plugin.pageSession.editorScan?.loading === false, '重新打开扫描失败')
   assert.equal(scanCalls(plugin).length, 3)
-  assert.equal(doc.querySelector('[data-role="scan-group-mode"][data-group-by="directory"]').getAttribute('aria-pressed'), 'true',
-    '扫描关闭后保留分组方式')
+  assert.equal(groupSwitchOf(plugin, 'language').checked, true)
+  assert.equal(groupSwitchOf(plugin, 'folder').checked, false, '扫描关闭后保留分组开关')
   assert.equal([...doc.querySelectorAll('[data-role="scan-group-toggle"]')].every(node => node.getAttribute('aria-expanded') === 'true'), true,
     '重新打开后折叠状态已清空')
   assert.equal(doc.querySelector('[data-role="scan-collapse-scope"]'), null)
-  rootGroup = doc.querySelector('[data-role="scan-group"][data-group-key="directory:root"]')
-  assert.ok(rootGroup !== null)
+  nodeGroup = scanGroupOf(plugin, 'language:node')
+  assert.ok(nodeGroup !== null)
 })
 
 test('真实接线:非 ndjson 的 Response 仍按 JSON 读取', async (t) => {

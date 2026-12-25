@@ -1,17 +1,17 @@
-// 自动识别项目:按目录与按语言分组的纯逻辑。
+// 自动识别项目:语言类型与多层文件夹树形分组、组级选择范围。
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
 
 import {
-  DEFAULT_SCAN_GROUP_MODE,
-  SCAN_GROUP_BY_DIRECTORY,
-  SCAN_GROUP_BY_LANGUAGE,
-  SCAN_GROUP_MODES,
-  SCAN_GROUP_MODE_LABELS,
+  DEFAULT_SCAN_GROUP_OPTIONS,
+  SCAN_GROUP_DIMENSION_FOLDER,
+  SCAN_GROUP_DIMENSION_LABELS,
+  SCAN_GROUP_DIMENSION_LANGUAGE,
+  SCAN_GROUP_DIMENSIONS,
   SCAN_KIND_LABELS,
-  scanFilterGroups,
-  scanGroups,
+  scanGroupSelection,
+  scanGroupTree,
   scanLocationLabel,
   scanVisibleSelectableKeys,
 } from '../src/model/scan-view.js'
@@ -26,138 +26,160 @@ const suggestion = (key, patch = {}) => ({
   ...patch,
 })
 
-const keysOf = groups => groups.flatMap(group => group.suggestions.map(item => item.key))
-
-test('分组模式:默认按语言,可选按语言与按目录,标签明确', () => {
-  assert.equal(DEFAULT_SCAN_GROUP_MODE, SCAN_GROUP_BY_LANGUAGE)
-  assert.deepEqual(SCAN_GROUP_MODES, [SCAN_GROUP_BY_LANGUAGE, SCAN_GROUP_BY_DIRECTORY])
-  assert.deepEqual(SCAN_GROUP_MODE_LABELS, {
-    [SCAN_GROUP_BY_LANGUAGE]: '按语言',
-    [SCAN_GROUP_BY_DIRECTORY]: '按目录',
-  })
-})
-
-test('语言分组:已知类型固定顺序,未登记类型保留原名,缺失或非法类型归入其他', () => {
-  const known = Object.keys(SCAN_KIND_LABELS)
-  const result = {
-    suggestions: [
-      suggestion('zig-1', { kind: 'zig' }),
-      suggestion('no-kind', { kind: undefined }),
-      suggestion('empty-kind', { kind: ' ' }),
-      suggestion('number-kind', { kind: 42 }),
-      suggestion('literal-unknown', { kind: 'unknown' }),
-      suggestion('cobol-1', { kind: 'cobol' }),
-      suggestion('zig-2', { kind: 'zig' }),
-      ...known.map(kind => suggestion(`known-${kind}`, { kind })),
-    ],
+const findNode = (nodes, key) => {
+  for (const node of nodes) {
+    if (node.key === key) return node
+    const child = findNode(node.children, key)
+    if (child !== undefined) return child
   }
-  const groups = scanGroups(result)
-  assert.deepEqual(groups.map(group => group.kind), [...known, 'zig', 'cobol', 'unknown'])
-  assert.deepEqual(groups.map(group => group.label), [
-    ...Object.values(SCAN_KIND_LABELS),
-    'zig',
-    'cobol',
-    '其他',
-  ])
-  assert.deepEqual(groups.find(group => group.kind === 'zig').suggestions.map(item => item.key), ['zig-1', 'zig-2'])
-  assert.deepEqual(groups.find(group => group.kind === 'unknown').suggestions.map(item => item.key), [
-    'no-kind', 'empty-kind', 'number-kind', 'literal-unknown',
-  ])
-  assert.equal(new Set(groups.map(group => group.key)).size, groups.length)
-  assert.equal(scanGroups({ suggestions: [suggestion('odd', { kind: 'toString' })] })[0].label, 'toString')
-  const collisions = scanGroups({
-    suggestions: [
-      suggestion('known-node', { kind: 'node' }),
-      suggestion('label-node', { kind: 'Node.js' }),
-      suggestion('label-other', { kind: '其他' }),
-      suggestion('missing-kind', { kind: undefined }),
-    ],
+  return undefined
+}
+
+const allKeys = nodes => nodes.flatMap(node => [
+  ...node.suggestions.map(item => item.key),
+  ...allKeys(node.children),
+])
+
+const countSummary = node => {
+  const direct = node.suggestions.length
+  const children = node.children.reduce((total, child) => total + child.count, 0)
+  assert.equal(node.count, direct + children)
+  for (const child of node.children) countSummary(child)
+}
+
+test('树形分组:语言类型与文件夹两个维度独立开启,默认全开', () => {
+  assert.deepEqual(DEFAULT_SCAN_GROUP_OPTIONS, {
+    [SCAN_GROUP_DIMENSION_LANGUAGE]: true,
+    [SCAN_GROUP_DIMENSION_FOLDER]: true,
   })
-  assert.deepEqual(collisions.map(group => group.label), ['Node.js', 'Node.js（Node.js）', '其他', '其他（未识别）'])
-  assert.equal(new Set(collisions.map(group => group.label)).size, collisions.length)
+  assert.deepEqual(SCAN_GROUP_DIMENSIONS, [SCAN_GROUP_DIMENSION_LANGUAGE, SCAN_GROUP_DIMENSION_FOLDER])
+  assert.deepEqual(SCAN_GROUP_DIMENSION_LABELS, {
+    [SCAN_GROUP_DIMENSION_LANGUAGE]: '语言类型',
+    [SCAN_GROUP_DIMENSION_FOLDER]: '文件夹',
+  })
 })
 
-test('语言分组:分组总数与每条结果一致,空结果安全', () => {
-  const suggestions = [
-    suggestion('a', { kind: 'python' }),
-    suggestion('b', { kind: 'node' }),
-    suggestion('c', { kind: 'python' }),
-  ]
-  const groups = scanGroups({ suggestions })
-  assert.deepEqual(keysOf(groups).sort(), ['a', 'b', 'c'])
-  assert.equal(groups.reduce((total, group) => total + group.suggestions.length, 0), suggestions.length)
-  assert.deepEqual(scanGroups(null), [])
-  assert.deepEqual(scanGroups({ suggestions: [] }), [])
-  assert.deepEqual(scanGroups({ suggestions: [null, 'x'] }), [])
-  assert.deepEqual(scanGroups({ suggestions: [] }, SCAN_GROUP_BY_DIRECTORY), [])
-})
-
-test('目录分组:根目录、子目录、外部目录与其他兜底按固定顺序归并', () => {
+test('树形分组:语言组内嵌文件夹树,语言顺序与未识别兜底保持', () => {
   const workspace = '/work/repo'
   const result = {
     workspace,
     suggestions: [
-      suggestion('root-null', { options: { cwd: null } }),
-      suggestion('sub-web', { options: { cwd: '/work/repo/apps/web' } }),
-      suggestion('external-posix', { options: { cwd: '/other/app' } }),
-      suggestion('other-number', { options: { cwd: 42 } }),
-      suggestion('root-workspace', { options: { cwd: workspace } }),
-      suggestion('sub-api', { options: { cwd: '/work/repo/apps/api' } }),
-      suggestion('sub-template', { options: { cwd: '${workspaceFolder}/apps/web' } }),
-      suggestion('sub-relative', { options: { cwd: 'apps/web' } }),
-      suggestion('sub-win-separator', { options: { cwd: 'apps\\web\\admin' } }),
-      suggestion('sub-dot', { options: { cwd: './tools' } }),
-      suggestion('other-object', { options: { cwd: { path: 'apps' } } }),
-      suggestion('root-empty', { options: { cwd: '   ' } }),
-      suggestion('external-windows', { options: { cwd: 'C:\\other\\app' } }),
-      suggestion('root-folder', { options: { cwd: '${workspaceFolder}' } }),
+      suggestion('node-root', { kind: 'node' }),
+      suggestion('node-web', { kind: 'node', options: { cwd: '/work/repo/apps/web' } }),
+      suggestion('node-api', { kind: 'node', options: { cwd: 'apps/api' } }),
+      suggestion('python-service', { kind: 'python', options: { cwd: '/work/repo/b-service' } }),
+      suggestion('rust-ext', { kind: 'rust', options: { cwd: '/other/tool' } }),
+      suggestion('unknown-other', { kind: undefined, options: { cwd: 42 } }),
+      suggestion('zig-1', { kind: 'zig' }),
+      suggestion('zig-2', { kind: 'zig' }),
     ],
   }
-  const groups = scanGroups(result, SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(groups.map(group => group.label), [
-    '项目根目录',
-    '子目录 apps/api',
-    '子目录 apps/web',
-    '子目录 apps/web/admin',
-    '子目录 tools',
-    '外部目录 /other/app',
-    '外部目录 C:/other/app',
-    '其他',
+  const { suggestions, nodes } = scanGroupTree(result)
+  assert.equal(suggestions.length, result.suggestions.length)
+  assert.deepEqual(nodes.map(node => node.type), ['language', 'language', 'language', 'language', 'language'])
+  assert.deepEqual(nodes.map(node => node.kind), ['node', 'python', 'rust', 'zig', 'unknown'])
+  assert.deepEqual(nodes.map(node => node.label), ['Node.js', 'Python', 'Rust', 'zig', '其他'])
+  assert.deepEqual(allKeys(nodes).sort(), result.suggestions.map(item => item.key).sort())
+  for (const node of nodes) countSummary(node)
+
+  const nodeGroup = findNode(nodes, 'language:node')
+  assert.equal(nodeGroup.count, 3)
+  assert.equal(nodeGroup.suggestions.length, 0)
+  assert.deepEqual(nodeGroup.children.map(child => child.key), [
+    'language:node/folder:root',
   ])
-  assert.deepEqual(groups[0].suggestions.map(item => item.key), ['root-null', 'root-workspace', 'root-empty', 'root-folder'])
-  assert.deepEqual(groups.find(group => group.label === '子目录 apps/web').suggestions.map(item => item.key), [
-    'sub-web', 'sub-template', 'sub-relative',
-  ])
-  assert.deepEqual(groups.find(group => group.label === '其他').suggestions.map(item => item.key), [
-    'other-number', 'other-object',
-  ])
-  assert.equal(groups.reduce((total, group) => total + group.suggestions.length, 0), result.suggestions.length)
-  assert.deepEqual(keysOf(groups).sort(), result.suggestions.map(item => item.key).sort())
-  assert.equal(new Set(groups.map(group => group.key)).size, groups.length)
+  const nodeRoot = findNode(nodes, 'language:node/folder:root')
+  assert.equal(nodeRoot.label, '项目根目录')
+  assert.equal(nodeRoot.fullLabel, '项目根目录')
+  assert.equal(nodeRoot.count, 3)
+  assert.deepEqual(nodeRoot.suggestions.map(item => item.key), ['node-root'])
+  assert.deepEqual(nodeRoot.children.map(child => child.label), ['apps'])
+  const apps = findNode(nodes, 'language:node/folder:relative:apps')
+  assert.equal(apps.fullLabel, '子目录 apps')
+  assert.deepEqual(apps.children.map(child => child.label), ['api', 'web'])
+  assert.deepEqual(findNode(nodes, 'language:node/folder:relative:apps/api').suggestions.map(item => item.key), ['node-api'])
+  assert.deepEqual(findNode(nodes, 'language:node/folder:relative:apps/web').suggestions.map(item => item.key), ['node-web'])
+
+  const pythonGroup = findNode(nodes, 'language:python')
+  assert.equal(pythonGroup.count, 1)
+  assert.deepEqual(pythonGroup.children.map(child => child.key), ['language:python/folder:root'])
+  const rustGroup = findNode(nodes, 'language:rust')
+  assert.deepEqual(rustGroup.children.map(child => child.key), ['language:rust/folder:external:/other/tool'])
+  assert.equal(rustGroup.children[0].label, '外部目录 /other/tool')
+  const unknownGroup = findNode(nodes, 'language:unknown')
+  assert.equal(unknownGroup.label, '其他')
+  assert.deepEqual(unknownGroup.children.map(child => child.key), ['language:unknown/folder:other'])
+  assert.equal(unknownGroup.children[0].label, '其他')
 })
 
-test('目录分组:Windows 工作区路径、根目录与工作区内绝对路径', () => {
-  const workspace = 'C:\\work\\repo'
-  const groups = scanGroups({
+test('树形分组:只开文件夹时顶层混合类型,只开语言时组内直接列条目,都关时平铺', () => {
+  const workspace = '/work/repo'
+  const result = {
     workspace,
     suggestions: [
-      suggestion('root-folder', { options: { cwd: '${workspaceFolder}' } }),
-      suggestion('sub-folder', { options: { cwd: '${workspaceFolder}\\app' } }),
-      suggestion('sub-abs', { options: { cwd: 'C:\\work\\repo\\app' } }),
-      suggestion('sub-mixed-separator', { options: { cwd: 'C:/work/repo/app' } }),
-      suggestion('sub-lower-drive', { options: { cwd: 'c:\\work\\repo\\app' } }),
-      suggestion('root-trailing', { options: { cwd: 'C:\\work\\repo\\' } }),
+      suggestion('node-root', { kind: 'node' }),
+      suggestion('python-web', { kind: 'python', options: { cwd: '/work/repo/apps/web' } }),
+      suggestion('rust-ext', { kind: 'rust', options: { cwd: '/other/tool' } }),
+      suggestion('other', { kind: 'go', options: { cwd: 42 } }),
     ],
-  }, SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(groups.map(group => group.label), ['项目根目录', '子目录 app'])
-  assert.deepEqual(groups[0].suggestions.map(item => item.key), ['root-folder', 'root-trailing'])
-  assert.deepEqual(groups[1].suggestions.map(item => item.key), [
-    'sub-folder', 'sub-abs', 'sub-mixed-separator', 'sub-lower-drive',
-  ])
+  }
+
+  const folderOnly = scanGroupTree(result, { language: false, folder: true })
+  assert.deepEqual(folderOnly.nodes.map(node => node.key), ['folder:root', 'folder:external:/other/tool', 'folder:other'])
+  assert.deepEqual(folderOnly.nodes.map(node => node.label), ['项目根目录', '外部目录 /other/tool', '其他'])
+  const folderRoot = folderOnly.nodes[0]
+  assert.equal(folderRoot.count, 2)
+  assert.deepEqual(folderRoot.suggestions.map(item => item.key), ['node-root'])
+  assert.deepEqual(folderRoot.children.map(node => node.key), ['folder:relative:apps'])
+  assert.deepEqual(findNode(folderOnly.nodes, 'folder:relative:apps/web').suggestions.map(item => item.key), ['python-web'])
+  assert.deepEqual(allKeys(folderOnly.nodes).sort(), result.suggestions.map(item => item.key).sort())
+  for (const node of folderOnly.nodes) countSummary(node)
+
+  const languageOnly = scanGroupTree(result, { language: true, folder: false })
+  assert.deepEqual(languageOnly.nodes.map(node => node.kind), ['node', 'python', 'go', 'rust'])
+  const python = findNode(languageOnly.nodes, 'language:python')
+  assert.deepEqual(python.suggestions.map(item => item.key), ['python-web'])
+  assert.deepEqual(python.children, [])
+  assert.equal(python.count, 1)
+  assert.deepEqual(python.selectableKeys, ['python-web'])
+
+  const neither = scanGroupTree(result, { language: false, folder: false })
+  assert.deepEqual(neither.nodes, [])
+  assert.deepEqual(neither.suggestions.map(item => item.key), result.suggestions.map(item => item.key))
 })
 
-test('目录分组:折叠点段、重复分隔符与根目录边界', () => {
-  const groups = scanGroups({
+test('文件夹树:根节点显式存在,直接条目在后端顺序,子文件夹按路径段排序', () => {
+  const workspace = '/work/repo'
+  const result = {
+    workspace,
+    suggestions: [
+      suggestion('root-z', { options: { cwd: '/work/repo' } }),
+      suggestion('root-a', { options: { cwd: null } }),
+      suggestion('apps-root', { options: { cwd: 'apps' } }),
+      suggestion('web-admin', { options: { cwd: '/work/repo/apps/web/admin' } }),
+      suggestion('web', { options: { cwd: '/work/repo/apps/web' } }),
+      suggestion('alpha', { options: { cwd: '/work/repo/alpha' } }),
+      suggestion('api', { options: { cwd: '/work/repo/apps/api' } }),
+    ],
+  }
+  const { nodes } = scanGroupTree(result, { language: false, folder: true })
+  const root = nodes[0]
+  assert.equal(root.key, 'folder:root')
+  assert.equal(root.count, 7)
+  assert.deepEqual(root.suggestions.map(item => item.key), ['root-z', 'root-a'])
+  assert.deepEqual(root.children.map(node => node.label), ['alpha', 'apps'])
+  const apps = findNode(nodes, 'folder:relative:apps')
+  assert.deepEqual(apps.suggestions.map(item => item.key), ['apps-root'])
+  assert.equal(apps.count, 4)
+  assert.deepEqual(apps.children.map(node => node.label), ['api', 'web'])
+  assert.deepEqual(findNode(nodes, 'folder:relative:apps/web').suggestions.map(item => item.key), ['web'])
+  assert.deepEqual(findNode(nodes, 'folder:relative:apps/web/admin').suggestions.map(item => item.key), ['web-admin'])
+  assert.deepEqual(allKeys(nodes).sort(), result.suggestions.map(item => item.key).sort())
+  for (const node of nodes) countSummary(node)
+})
+
+test('文件夹树:路径归一、外部目录与兜底排序,Windows 路径大小写不敏感', () => {
+  const posix = {
     workspace: '/work/repo',
     suggestions: [
       suggestion('sub-nested', { options: { cwd: '/work/repo/apps/api' } }),
@@ -170,81 +192,117 @@ test('目录分组:折叠点段、重复分隔符与根目录边界', () => {
       suggestion('external-dot', { options: { cwd: '/other/./app' } }),
       suggestion('external-nested', { options: { cwd: '/other/x/../app' } }),
     ],
-  }, SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(groups.map(group => group.label), [
-    '子目录 apps/api',
+  }
+  const posixTree = scanGroupTree(posix, { language: false, folder: true })
+  assert.deepEqual(posixTree.nodes.map(node => node.label), [
+    '项目根目录',
     '外部目录 /other/app',
     '外部目录 /work/outside',
     '其他',
   ])
-  assert.deepEqual(groups[0].suggestions.map(item => item.key), ['sub-nested', 'sub-dotdot', 'sub-repeat'])
-  assert.deepEqual(groups[1].suggestions.map(item => item.key), ['external-trailing', 'external-dot', 'external-nested'])
-  assert.deepEqual(groups[2].suggestions.map(item => item.key), ['outside-absolute'])
-  assert.deepEqual(groups[3].suggestions.map(item => item.key), ['escaping-relative', 'escaping-folder'])
+  assert.deepEqual(findNode(posixTree.nodes, 'folder:relative:apps/api').suggestions.map(item => item.key), [
+    'sub-nested', 'sub-dotdot', 'sub-repeat',
+  ])
+  assert.deepEqual(findNode(posixTree.nodes, 'folder:external:/other/app').suggestions.map(item => item.key), [
+    'external-trailing', 'external-dot', 'external-nested',
+  ])
+  assert.deepEqual(findNode(posixTree.nodes, 'folder:external:/work/outside').suggestions.map(item => item.key), ['outside-absolute'])
+  assert.deepEqual(findNode(posixTree.nodes, 'folder:other').suggestions.map(item => item.key), [
+    'escaping-relative', 'escaping-folder',
+  ])
   assert.equal(scanLocationLabel('/work/repo', '../outside'), '未分类')
-})
-
-test('目录分组:工作区标记后的重复分隔符正确归组', () => {
-  const groups = scanGroups({
-    workspace: '/work/repo',
-    suggestions: [
-      suggestion('root', { options: { cwd: '${workspaceFolder}//' } }),
-      suggestion('sub', { options: { cwd: '${workspaceFolder}//apps//web' } }),
-    ],
-  }, SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(groups.map(group => group.label), ['项目根目录', '子目录 apps/web'])
-  assert.deepEqual(groups.map(group => group.suggestions[0].key), ['root', 'sub'])
-})
-
-test('目录分组:外部目录标题与位置一致,原始路径可搜索', () => {
-  const result = {
-    workspace: '/work/repo',
-    suggestions: [suggestion('ext', { options: { cwd: '/other/app/' } })],
-  }
-  assert.equal(scanGroups(result, SCAN_GROUP_BY_DIRECTORY)[0].label, '外部目录 /other/app')
-  assert.equal(scanLocationLabel('/work/repo', '/other/app/'), '/other/app')
-  assert.deepEqual(keysOf(scanFilterGroups(result, '/other/app', SCAN_GROUP_BY_DIRECTORY)), ['ext'])
 
   const windows = {
     workspace: 'C:\\work\\repo',
-    suggestions: [suggestion('win', { options: { cwd: 'C:\\other\\app' } })],
+    suggestions: [
+      suggestion('root-folder', { options: { cwd: '${workspaceFolder}' } }),
+      suggestion('root-trailing', { options: { cwd: 'C:\\work\\repo\\' } }),
+      suggestion('sub-folder', { options: { cwd: '${workspaceFolder}\\app' } }),
+      suggestion('sub-abs', { options: { cwd: 'C:\\work\\repo\\app' } }),
+      suggestion('sub-mixed', { options: { cwd: 'C:/work/repo/app' } }),
+      suggestion('sub-lower', { options: { cwd: 'c:\\work\\repo\\app' } }),
+      suggestion('sub-case', { options: { cwd: 'C:\\work\\repo\\APP\\Sub' } }),
+      suggestion('external', { options: { cwd: 'C:\\other\\app' } }),
+    ],
   }
-  assert.equal(scanGroups(windows, SCAN_GROUP_BY_DIRECTORY)[0].label, '外部目录 C:/other/app')
-  assert.deepEqual(keysOf(scanFilterGroups(windows, 'C:\\other\\app', SCAN_GROUP_BY_DIRECTORY)), ['win'])
+  const windowsTree = scanGroupTree(windows, { language: false, folder: true })
+  const root = findNode(windowsTree.nodes, 'folder:root')
+  assert.deepEqual(root.suggestions.map(item => item.key), ['root-folder', 'root-trailing'])
+  const windowsApp = findNode(windowsTree.nodes, 'folder:relative:app')
+  assert.equal(windowsApp.label, 'app')
+  assert.deepEqual(windowsApp.suggestions.map(item => item.key), ['sub-folder', 'sub-abs', 'sub-mixed', 'sub-lower'])
+  assert.deepEqual(windowsApp.children.map(node => node.label), ['Sub'])
+  assert.deepEqual(findNode(windowsTree.nodes, 'folder:relative:app/sub').suggestions.map(item => item.key), ['sub-case'])
+  assert.deepEqual(findNode(windowsTree.nodes, 'folder:external:c:/other/app').suggestions.map(item => item.key), ['external'])
+  assert.equal(findNode(windowsTree.nodes, 'folder:external:c:/other/app').label, '外部目录 C:/other/app')
+  for (const node of windowsTree.nodes) countSummary(node)
 })
 
-test('目录分组:工作区根为 / 时绝对路径按根内目录归组', () => {
-  const groups = scanGroups({
+test('文件夹树:根节点随工作区内结果出现,空目录不显示,深层路径不截断', () => {
+  const workspace = '/work/repo'
+  const deepPath = `/work/repo/${Array.from({ length: 40 }, (_, index) => `d${String(index).padStart(2, '0')}`).join('/')}`
+  const { nodes } = scanGroupTree({
+    workspace,
+    suggestions: [
+      suggestion('deep', { options: { cwd: deepPath } }),
+      suggestion('external', { options: { cwd: '/elsewhere/tool' } }),
+    ],
+  }, { language: false, folder: true })
+  assert.deepEqual(nodes.map(node => node.label), ['项目根目录', '外部目录 /elsewhere/tool'])
+  const root = nodes[0]
+  assert.equal(root.suggestions.length, 0)
+  assert.equal(root.count, 1)
+  let cursor = root
+  for (let depth = 0; depth < 40; depth += 1) {
+    assert.equal(cursor.children.length, 1)
+    cursor = cursor.children[0]
+    assert.equal(cursor.label, `d${String(depth).padStart(2, '0')}`)
+  }
+  assert.deepEqual(cursor.suggestions.map(item => item.key), ['deep'])
+  assert.deepEqual(nodes.slice(1).map(node => node.label), ['外部目录 /elsewhere/tool'])
+
+  const noInternal = scanGroupTree({
+    workspace,
+    suggestions: [suggestion('external-only', { options: { cwd: '/elsewhere/tool' } })],
+  }, { language: false, folder: true })
+  assert.deepEqual(noInternal.nodes.map(node => node.key), ['folder:external:/elsewhere/tool'])
+  assert.equal(findNode(noInternal.nodes, 'folder:root'), undefined)
+})
+
+test('文件夹树:根路径与空 cwd 约定、缺失 cwd 进入其他', () => {
+  const rootSlash = scanGroupTree({
     workspace: '/',
     suggestions: [
       suggestion('root', { options: { cwd: '/' } }),
       suggestion('app', { options: { cwd: '/app' } }),
       suggestion('deep', { options: { cwd: '/srv/app' } }),
     ],
-  }, SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(groups.map(group => group.label), ['项目根目录', '子目录 app', '子目录 srv/app'])
-  assert.deepEqual(groups[0].suggestions.map(item => item.key), ['root'])
-})
+  }, { language: false, folder: true })
+  assert.deepEqual(rootSlash.nodes.map(node => node.label), ['项目根目录'])
+  assert.deepEqual(findNode(rootSlash.nodes, 'folder:root').suggestions.map(item => item.key), ['root'])
+  assert.deepEqual(findNode(rootSlash.nodes, 'folder:relative:srv/app').suggestions.map(item => item.key), ['deep'])
 
-test('目录分组:空串与 null 沿用根目录约定,缺失或非法 cwd 进入其他', () => {
-  const groups = scanGroups({
+  const empty = scanGroupTree({
     workspace: '/work/repo',
     suggestions: [
       suggestion('no-options', { options: undefined }),
       suggestion('no-cwd', { options: {} }),
       suggestion('null-cwd', { options: { cwd: null } }),
+      suggestion('empty-cwd', { options: { cwd: '   ' } }),
       suggestion('boolean-cwd', { options: { cwd: false } }),
+      suggestion('folder-token', { options: { cwd: '${workspaceFolder}' } }),
     ],
-  }, SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(groups.map(group => group.label), ['项目根目录', '其他'])
-  assert.deepEqual(groups[0].suggestions.map(item => item.key), ['null-cwd'])
-  assert.deepEqual(groups[1].suggestions.map(item => item.key), ['no-options', 'no-cwd', 'boolean-cwd'])
-  assert.equal(scanLocationLabel('/work/repo', undefined), '未分类')
-  assert.equal(scanLocationLabel('/work/repo', false), '未分类')
-  assert.equal(scanLocationLabel('/work/repo', null), '项目根目录')
+  }, { language: false, folder: true })
+  assert.deepEqual(empty.nodes.map(node => node.label), ['项目根目录', '其他'])
+  assert.deepEqual(findNode(empty.nodes, 'folder:root').suggestions.map(item => item.key), [
+    'null-cwd', 'empty-cwd', 'folder-token',
+  ])
+  assert.deepEqual(findNode(empty.nodes, 'folder:other').suggestions.map(item => item.key), [
+    'no-options', 'no-cwd', 'boolean-cwd',
+  ])
 })
 
-test('筛选分组:筛选先于分组,两种维度都不丢结果且空查询保持原分组', () => {
+test('筛选先于建树:计数与选择范围只覆盖当前筛选,节点键保持稳定', () => {
   const result = {
     workspace: '/work/repo',
     suggestions: [
@@ -254,20 +312,114 @@ test('筛选分组:筛选先于分组,两种维度都不丢结果且空查询保
       suggestion('unknown-root', { kind: '', label: 'root task', options: { cwd: '' } }),
     ],
   }
-  assert.deepEqual(scanFilterGroups(result, '', SCAN_GROUP_BY_DIRECTORY).map(group => group.label), [
-    '项目根目录', '子目录 apps/api', '子目录 apps/web',
+  const all = scanGroupTree(result)
+  const filtered = scanGroupTree(result, { query: 'API' })
+  assert.deepEqual(filtered.suggestions.map(item => item.key), ['python-api', 'node-api'])
+  assert.deepEqual(filtered.nodes.map(node => node.kind), ['node', 'python'])
+  assert.equal(findNode(filtered.nodes, 'language:node').count, 1)
+  assert.equal(findNode(filtered.nodes, 'language:python').count, 1)
+  assert.deepEqual(findNode(filtered.nodes, 'language:node/folder:relative:apps/api').suggestions.map(item => item.key), ['node-api'])
+  assert.deepEqual(findNode(all.nodes, 'language:node/folder:relative:apps/api').selectableKeys, ['node-api'])
+  assert.equal(findNode(filtered.nodes, 'language:node/folder:relative:apps').count, 1)
+  assert.equal(findNode(filtered.nodes, 'language:node/folder:root').count, 1)
+  assert.equal(findNode(filtered.nodes, 'language:node/folder:relative:apps/web'), undefined)
+
+  const byLocation = scanGroupTree(result, { query: '子目录 apps/web' })
+  assert.deepEqual(byLocation.suggestions.map(item => item.key), ['node-web'])
+  const byRootLabel = scanGroupTree(result, { query: '项目根目录' })
+  assert.deepEqual(byRootLabel.suggestions.map(item => item.key), ['unknown-root'])
+
+  const languageOnly = scanGroupTree(result, { query: 'API', folder: false })
+  assert.deepEqual(findNode(languageOnly.nodes, 'language:node').suggestions.map(item => item.key), ['node-api'])
+  assert.deepEqual(findNode(languageOnly.nodes, 'language:python').suggestions.map(item => item.key), ['python-api'])
+
+  const folderOnly = scanGroupTree(result, { query: 'API', language: false })
+  assert.deepEqual(findNode(folderOnly.nodes, 'folder:relative:apps/api').suggestions.map(item => item.key), [
+    'python-api', 'node-api',
   ])
-  const filteredDirectory = scanFilterGroups(result, 'API', SCAN_GROUP_BY_DIRECTORY)
-  assert.deepEqual(filteredDirectory.map(group => group.label), ['子目录 apps/api'])
-  assert.deepEqual(filteredDirectory.flatMap(group => group.suggestions).map(item => item.key), ['python-api', 'node-api'])
-  assert.deepEqual(scanFilterGroups(result, 'api', SCAN_GROUP_BY_LANGUAGE).flatMap(group => group.suggestions).map(item => item.key),
-    ['node-api', 'python-api'])
-  assert.deepEqual(scanFilterGroups(result, '子目录 apps/web', SCAN_GROUP_BY_LANGUAGE).flatMap(group => group.suggestions).map(item => item.key),
-    ['node-web'])
-  assert.deepEqual(scanFilterGroups(result, '项目根目录', SCAN_GROUP_BY_DIRECTORY).flatMap(group => group.suggestions).map(item => item.key),
-    ['unknown-root'])
-  assert.deepEqual(scanFilterGroups(result, 'no-such', SCAN_GROUP_BY_DIRECTORY), [])
-  assert.deepEqual(scanFilterGroups(null, 'node', SCAN_GROUP_BY_DIRECTORY), [])
+  assert.deepEqual(scanGroupTree(result, { query: 'no-such' }).nodes, [])
+  assert.deepEqual(scanGroupTree(null, { query: 'node' }).nodes, [])
+  assert.deepEqual(scanGroupTree(result, { query: 'no-such' }).suggestions, [])
+})
+
+test('组级选择:排除已在看板与无效项,范围含折叠后代,三态由选定集合推导', () => {
+  const result = {
+    workspace: '/work/repo',
+    suggestions: [
+      suggestion('node-root', { kind: 'node' }),
+      suggestion('node-web', { kind: 'node', options: { cwd: '/work/repo/apps/web' } }),
+      suggestion('node-existing', { kind: 'node', existing: true, options: { cwd: '/work/repo/apps/web' } }),
+      suggestion('node-no-key', { key: undefined, kind: 'node' }),
+      suggestion('node-dup-a', { key: 'dup', kind: 'node', options: { cwd: '/work/repo/apps/api' } }),
+      suggestion('node-dup-b', { key: 'dup', kind: 'node', options: { cwd: '/work/repo/apps/api' } }),
+    ],
+  }
+  const { nodes } = scanGroupTree(result)
+  const node = findNode(nodes, 'language:node')
+  assert.equal(node.count, 6)
+  assert.deepEqual(node.selectableKeys.slice().sort(), ['dup', 'node-root', 'node-web'])
+  assert.deepEqual(scanGroupSelection(node, new Set()), {
+    selectableCount: 3, selectedCount: 0, allSelected: false, someSelected: false,
+  })
+  assert.deepEqual(scanGroupSelection(node, new Set(['node-root'])), {
+    selectableCount: 3, selectedCount: 1, allSelected: false, someSelected: true,
+  })
+  assert.deepEqual(scanGroupSelection(node, new Set(['node-root', 'node-web', 'dup', 'not-in-group'])), {
+    selectableCount: 3, selectedCount: 3, allSelected: true, someSelected: true,
+  })
+  const web = findNode(nodes, 'language:node/folder:relative:apps/web')
+  assert.equal(web.count, 2)
+  assert.deepEqual(web.selectableKeys, ['node-web'])
+  const existingOnly = {
+    workspace: '/work/repo',
+    suggestions: [suggestion('existing', { existing: true })],
+  }
+  const existingTree = scanGroupTree(existingOnly)
+  const existingGroup = findNode(existingTree.nodes, 'language:node')
+  assert.equal(existingGroup.count, 1)
+  assert.deepEqual(existingGroup.selectableKeys, [])
+  assert.deepEqual(scanGroupSelection(existingGroup, new Set()), {
+    selectableCount: 0, selectedCount: 0, allSelected: false, someSelected: false,
+  })
+  const filtered = scanGroupTree(result, { query: 'web' })
+  assert.deepEqual(findNode(filtered.nodes, 'language:node').selectableKeys, ['node-web'])
+  const onlyExisting = scanGroupTree(result, { query: 'existing' })
+  assert.deepEqual(onlyExisting.suggestions.map(item => item.key), ['node-existing'])
+  assert.deepEqual(onlyExisting.nodes.map(node => node.key), ['language:node'])
+  assert.deepEqual(findNode(onlyExisting.nodes, 'language:node').selectableKeys, [])
+})
+
+test('树形分组:大结果在四种开关组合下均完整呈现且每条只出现一次', () => {
+  const workspace = '/work/repo'
+  const suggestions = Array.from({ length: 5000 }, (_, index) => suggestion(`key-${index}`, {
+    kind: index % 3 === 0 ? 'node' : index % 3 === 1 ? 'python' : 'rust',
+    options: {
+      cwd: index % 17 === 0
+        ? null
+        : `/work/repo/${index % 5 === 0 ? 'apps' : `tools/${index % 7}`}/item-${index % 20}`,
+    },
+  }))
+  const result = { workspace, suggestions }
+  const combinations = [
+    { language: true, folder: true },
+    { language: true, folder: false },
+    { language: false, folder: true },
+    { language: false, folder: false },
+  ]
+  for (const options of combinations) {
+    const tree = scanGroupTree(result, options)
+    assert.equal(tree.suggestions.length, suggestions.length)
+    assert.equal(new Set(tree.suggestions.map(item => item.key)).size, suggestions.length)
+    if (tree.nodes.length > 0) {
+      const keys = allKeys(tree.nodes)
+      assert.equal(keys.length, suggestions.length)
+      assert.deepEqual(keys.sort(), suggestions.map(item => item.key).sort())
+      for (const node of tree.nodes) countSummary(node)
+      assert.equal(tree.nodes.reduce((total, node) => total + node.count, 0), suggestions.length)
+    } else {
+      assert.deepEqual(tree.suggestions.map(item => item.key), suggestions.map(item => item.key))
+    }
+  }
 })
 
 test('可见可选项不受分组顺序影响,仍按原结果筛选', () => {
@@ -282,21 +434,46 @@ test('可见可选项不受分组顺序影响,仍按原结果筛选', () => {
   }
   assert.deepEqual(scanVisibleSelectableKeys(result, ''), ['node-late', 'node-early'])
   assert.deepEqual(scanVisibleSelectableKeys(result, 'early'), ['node-early'])
-  const expectedKeys = ['node-late', 'node-early', 'existing', 'node-late'].sort()
-  assert.deepEqual(keysOf(scanGroups(result, SCAN_GROUP_BY_DIRECTORY)).sort(), expectedKeys)
-  assert.deepEqual(keysOf(scanGroups(result, SCAN_GROUP_BY_LANGUAGE)).sort(), expectedKeys)
 })
 
-test('分组:大结果全量归组,不截断且每条只出现一次', () => {
-  const suggestions = Array.from({ length: 5000 }, (_, index) => suggestion(`key-${index}`, {
-    kind: index % 3 === 0 ? 'node' : index % 3 === 1 ? 'python' : 'rust',
-    options: { cwd: `/work/repo/apps/${index % 20}` },
-  }))
-  for (const mode of SCAN_GROUP_MODES) {
-    const groups = scanGroups({ workspace: '/work/repo', suggestions }, mode)
-    const keys = keysOf(groups)
-    assert.equal(keys.length, suggestions.length)
-    assert.equal(new Set(keys).size, suggestions.length)
-    assert.equal(groups.reduce((total, group) => total + group.suggestions.length, 0), suggestions.length)
+test('语言分组标签:已知类型顺序、未登记类型原名与重名消歧保持', () => {
+  const known = Object.keys(SCAN_KIND_LABELS)
+  const result = {
+    suggestions: [
+      suggestion('zig-1', { kind: 'zig' }),
+      suggestion('no-kind', { kind: undefined }),
+      suggestion('empty-kind', { kind: ' ' }),
+      suggestion('number-kind', { kind: 42 }),
+      suggestion('literal-unknown', { kind: 'unknown' }),
+      suggestion('cobol-1', { kind: 'cobol' }),
+      suggestion('zig-2', { kind: 'zig' }),
+      ...known.map(kind => suggestion(`known-${kind}`, { kind })),
+    ],
   }
+  const { nodes } = scanGroupTree(result, { language: true, folder: false })
+  assert.deepEqual(nodes.map(node => node.kind), [...known, 'zig', 'cobol', 'unknown'])
+  assert.deepEqual(nodes.map(node => node.label), [
+    ...Object.values(SCAN_KIND_LABELS),
+    'zig',
+    'cobol',
+    '其他',
+  ])
+  assert.deepEqual(findNode(nodes, 'language:zig').suggestions.map(item => item.key), ['zig-1', 'zig-2'])
+  assert.deepEqual(findNode(nodes, 'language:unknown').suggestions.map(item => item.key), [
+    'no-kind', 'empty-kind', 'number-kind', 'literal-unknown',
+  ])
+  assert.equal(scanGroupTree({
+    suggestions: [suggestion('odd', { kind: 'toString' })],
+  }, { language: true, folder: false }).nodes[0].label, 'toString')
+  const collisions = scanGroupTree({
+    suggestions: [
+      suggestion('known-node', { kind: 'node' }),
+      suggestion('label-node', { kind: 'Node.js' }),
+      suggestion('label-other', { kind: '其他' }),
+      suggestion('missing-kind', { kind: undefined }),
+    ],
+  }, { language: true, folder: false })
+  assert.deepEqual(collisions.nodes.map(node => node.label), ['Node.js', 'Node.js（Node.js）', '其他', '其他（未识别）'])
+  assert.equal(new Set(collisions.nodes.map(node => node.key)).size, collisions.nodes.length)
+  assert.equal(new Set(collisions.nodes.map(node => node.label)).size, collisions.nodes.length)
 })

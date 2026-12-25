@@ -20,15 +20,20 @@ export const SCAN_KIND_LABELS = Object.freeze({
 
 const KIND_ORDER = Object.freeze(Object.keys(SCAN_KIND_LABELS))
 const WORKSPACE_FOLDER_TOKEN = '${workspaceFolder}'
-const DIRECTORY_GROUP_ORDER = Object.freeze(['root', 'relative', 'external', 'other'])
-export const SCAN_GROUP_BY_LANGUAGE = 'language'
-export const SCAN_GROUP_BY_DIRECTORY = 'directory'
-export const SCAN_GROUP_MODES = Object.freeze([SCAN_GROUP_BY_LANGUAGE, SCAN_GROUP_BY_DIRECTORY])
-export const SCAN_GROUP_MODE_LABELS = Object.freeze({
-  [SCAN_GROUP_BY_LANGUAGE]: '按语言',
-  [SCAN_GROUP_BY_DIRECTORY]: '按目录',
+export const SCAN_GROUP_DIMENSION_LANGUAGE = 'language'
+export const SCAN_GROUP_DIMENSION_FOLDER = 'folder'
+export const SCAN_GROUP_DIMENSIONS = Object.freeze([
+  SCAN_GROUP_DIMENSION_LANGUAGE,
+  SCAN_GROUP_DIMENSION_FOLDER,
+])
+export const SCAN_GROUP_DIMENSION_LABELS = Object.freeze({
+  [SCAN_GROUP_DIMENSION_LANGUAGE]: '语言类型',
+  [SCAN_GROUP_DIMENSION_FOLDER]: '文件夹',
 })
-export const DEFAULT_SCAN_GROUP_MODE = SCAN_GROUP_BY_LANGUAGE
+export const DEFAULT_SCAN_GROUP_OPTIONS = Object.freeze({
+  [SCAN_GROUP_DIMENSION_LANGUAGE]: true,
+  [SCAN_GROUP_DIMENSION_FOLDER]: true,
+})
 
 const IMPORT_FAILURE_TEXTS = Object.freeze({
   'scan-selection-changed': '识别结果已变化，请重新识别',
@@ -112,18 +117,6 @@ function filteredSuggestionsOf(result, query) {
   const needle = normalizedFilter(query)
   if (needle === '') return suggestions
   return suggestions.filter(suggestion => searchableTextOf(suggestion, result?.workspace).includes(needle))
-}
-
-export function scanFilterGroups(result, query, groupBy = DEFAULT_SCAN_GROUP_MODE) {
-  const groups = scanGroups(result, groupBy)
-  const needle = normalizedFilter(query)
-  if (needle === '') return groups
-  const filtered = []
-  for (const group of groups) {
-    const suggestions = group.suggestions.filter(suggestion => searchableTextOf(suggestion, result?.workspace).includes(needle))
-    if (suggestions.length > 0) filtered.push({ ...group, suggestions })
-  }
-  return filtered
 }
 
 function languageGroupOf(suggestion) {
@@ -227,28 +220,11 @@ function locationDescriptor(workspace, cwd) {
       return relativePath === '' ? { kind: 'root' } : { kind: 'relative', path: relativePath, windows }
     }
   }
-  if (resolved.absolute) return { kind: 'external', path: resolved.path }
+  if (resolved.absolute) return { kind: 'external', path: resolved.path, windows: root?.windows === true || resolved.windows }
   if (resolved.escaped) return { kind: 'unknown' }
   return resolved.path === '.'
     ? { kind: 'root' }
     : { kind: 'relative', path: resolved.path, windows: root?.windows === true || resolved.windows }
-}
-
-function directoryGroupOf(suggestion, workspace) {
-  const cwd = suggestion?.options?.cwd
-  const descriptor = locationDescriptor(workspace, cwd)
-  if (descriptor.kind === 'unknown') {
-    return { key: 'directory:other', label: '其他', category: 'other', sort: '' }
-  }
-  if (descriptor.kind === 'root') {
-    return { key: 'directory:root', label: '项目根目录', category: 'root', sort: '' }
-  }
-  if (descriptor.kind === 'relative') {
-    const canonical = descriptor.windows ? descriptor.path.toLowerCase() : descriptor.path
-    return { key: `directory:relative:${canonical}`, label: `子目录 ${descriptor.path}`, category: 'relative', sort: canonical }
-  }
-  const canonical = descriptor.windows ? descriptor.path.toLowerCase() : descriptor.path
-  return { key: `directory:external:${canonical}`, label: `外部目录 ${descriptor.path}`, category: 'external', sort: canonical }
 }
 
 function compareDirectoryPath(left, right) {
@@ -262,28 +238,214 @@ function compareDirectoryPath(left, right) {
   return leftParts.length - rightParts.length
 }
 
-function groupSuggestionsByDirectory(suggestions, workspace) {
-  const byKey = new Map()
+function selectableKeysOfSuggestions(suggestions) {
+  const keys = []
+  const seen = new Set()
   for (const suggestion of suggestions) {
-    const meta = directoryGroupOf(suggestion, workspace)
-    const entry = byKey.get(meta.key)
-    if (entry === undefined) byKey.set(meta.key, { ...meta, suggestions: [suggestion] })
-    else entry.suggestions.push(suggestion)
+    const key = keyOf(suggestion)
+    if (key === null || suggestion.existing === true || seen.has(key)) continue
+    seen.add(key)
+    keys.push(key)
   }
-  return [...byKey.values()]
-    .sort((left, right) => {
-      const categoryOrder = DIRECTORY_GROUP_ORDER.indexOf(left.category) - DIRECTORY_GROUP_ORDER.indexOf(right.category)
-      if (categoryOrder !== 0) return categoryOrder
-      return compareDirectoryPath(left.sort, right.sort)
-    })
-    .map(group => ({ key: group.key, label: group.label, suggestions: group.suggestions }))
+  return keys
 }
 
-export function scanGroups(result, groupBy = DEFAULT_SCAN_GROUP_MODE) {
-  const suggestions = suggestionsOf(result)
-  return groupBy === SCAN_GROUP_BY_DIRECTORY
-    ? groupSuggestionsByDirectory(suggestions, result?.workspace)
-    : groupSuggestionsByLanguage(suggestions)
+function mergeSelectableKeys(keyGroups) {
+  const keys = []
+  const seen = new Set()
+  for (const group of keyGroups) {
+    for (const key of group) {
+      if (seen.has(key)) continue
+      seen.add(key)
+      keys.push(key)
+    }
+  }
+  return keys
+}
+
+function nodeKeyOf(prefix, identity) {
+  return prefix === '' ? identity : `${prefix}/${identity}`
+}
+
+function folderNodeOf({ keyPrefix, identity, folderKind, label, fullLabel, path, suggestions, children }) {
+  return {
+    key: nodeKeyOf(keyPrefix, identity),
+    type: 'folder',
+    folderKind,
+    label,
+    fullLabel,
+    path,
+    suggestions,
+    children,
+    count: suggestions.length + children.reduce((total, child) => total + child.count, 0),
+    selectableKeys: mergeSelectableKeys([
+      selectableKeysOfSuggestions(suggestions),
+      ...children.map(child => child.selectableKeys),
+    ]),
+  }
+}
+
+function buildRelativeFolderNode(entry, keyPrefix) {
+  const children = [...entry.children.values()]
+    .sort((left, right) => compareDirectoryPath(left.canonicalPath, right.canonicalPath))
+    .map(child => buildRelativeFolderNode(child, keyPrefix))
+  const displayPath = entry.displaySegments.join('/')
+  return folderNodeOf({
+    keyPrefix,
+    identity: `folder:relative:${entry.canonicalPath}`,
+    folderKind: 'relative',
+    label: entry.displaySegment,
+    fullLabel: `子目录 ${displayPath}`,
+    path: displayPath,
+    suggestions: entry.direct,
+    children,
+  })
+}
+
+function buildFolderForest(suggestions, workspace, keyPrefix) {
+  const internalRoot = { displaySegments: [], direct: [], children: new Map(), canonicalPath: '' }
+  const externalByKey = new Map()
+  const otherSuggestions = []
+  let hasInternal = false
+  for (const suggestion of suggestions) {
+    const descriptor = locationDescriptor(workspace, suggestion?.options?.cwd)
+    if (descriptor.kind === 'root') {
+      hasInternal = true
+      internalRoot.direct.push(suggestion)
+      continue
+    }
+    if (descriptor.kind === 'relative') {
+      hasInternal = true
+      let cursor = internalRoot
+      let canonicalPath = ''
+      for (const segment of descriptor.path.split('/')) {
+        const canonicalSegment = descriptor.windows === true ? segment.toLowerCase() : segment
+        canonicalPath = canonicalPath === '' ? canonicalSegment : `${canonicalPath}/${canonicalSegment}`
+        let next = cursor.children.get(canonicalSegment)
+        if (next === undefined) {
+          next = {
+            displaySegment: segment,
+            displaySegments: [...cursor.displaySegments, segment],
+            direct: [],
+            children: new Map(),
+            canonicalPath,
+          }
+          cursor.children.set(canonicalSegment, next)
+        }
+        cursor = next
+      }
+      cursor.direct.push(suggestion)
+      continue
+    }
+    if (descriptor.kind === 'external') {
+      const canonical = descriptor.windows === true ? descriptor.path.toLowerCase() : descriptor.path
+      let entry = externalByKey.get(canonical)
+      if (entry === undefined) {
+        entry = { path: descriptor.path, canonical, direct: [] }
+        externalByKey.set(canonical, entry)
+      }
+      entry.direct.push(suggestion)
+      continue
+    }
+    otherSuggestions.push(suggestion)
+  }
+  const nodes = []
+  if (hasInternal) {
+    const children = [...internalRoot.children.values()]
+      .sort((left, right) => compareDirectoryPath(left.canonicalPath, right.canonicalPath))
+      .map(child => buildRelativeFolderNode(child, keyPrefix))
+    nodes.push(folderNodeOf({
+      keyPrefix,
+      identity: 'folder:root',
+      folderKind: 'root',
+      label: '项目根目录',
+      fullLabel: '项目根目录',
+      path: '',
+      suggestions: internalRoot.direct,
+      children,
+    }))
+  }
+  const externalNodes = [...externalByKey.values()]
+    .sort((left, right) => compareDirectoryPath(left.canonical, right.canonical))
+    .map(entry => folderNodeOf({
+      keyPrefix,
+      identity: `folder:external:${entry.canonical}`,
+      folderKind: 'external',
+      label: `外部目录 ${entry.path}`,
+      fullLabel: `外部目录 ${entry.path}`,
+      path: entry.path,
+      suggestions: entry.direct,
+      children: [],
+    }))
+  nodes.push(...externalNodes)
+  if (otherSuggestions.length > 0) {
+    nodes.push(folderNodeOf({
+      keyPrefix,
+      identity: 'folder:other',
+      folderKind: 'other',
+      label: '其他',
+      fullLabel: '其他',
+      path: '',
+      suggestions: otherSuggestions,
+      children: [],
+    }))
+  }
+  return nodes
+}
+
+export function scanGroupTree(result, options = {}) {
+  const suggestions = filteredSuggestionsOf(result, options?.query ?? '')
+  const useLanguage = options?.language !== false
+  const useFolder = options?.folder !== false
+  if (!useLanguage && !useFolder) return { suggestions, nodes: [] }
+  if (!useLanguage) {
+    return { suggestions, nodes: buildFolderForest(suggestions, result?.workspace, '') }
+  }
+  const nodes = groupSuggestionsByLanguage(suggestions).map(group => {
+    if (!useFolder) {
+      return {
+        key: group.key,
+        type: 'language',
+        kind: group.kind,
+        label: group.label,
+        fullLabel: group.label,
+        suggestions: group.suggestions,
+        children: [],
+        count: group.suggestions.length,
+        selectableKeys: selectableKeysOfSuggestions(group.suggestions),
+      }
+    }
+    const children = buildFolderForest(group.suggestions, result?.workspace, group.key)
+    return {
+      key: group.key,
+      type: 'language',
+      kind: group.kind,
+      label: group.label,
+      fullLabel: group.label,
+      suggestions: [],
+      children,
+      count: children.reduce((total, child) => total + child.count, 0),
+      selectableKeys: mergeSelectableKeys(children.map(child => child.selectableKeys)),
+    }
+  })
+  return { suggestions, nodes }
+}
+
+export function scanGroupSelection(node, selected) {
+  const keys = Array.isArray(node?.selectableKeys) ? node.selectableKeys : []
+  const chosen = selected instanceof Set
+    ? selected
+    : new Set(Array.isArray(selected) ? selected : [])
+  let selectedCount = 0
+  for (const key of keys) {
+    if (chosen.has(key)) selectedCount += 1
+  }
+  return {
+    selectableCount: keys.length,
+    selectedCount,
+    allSelected: keys.length > 0 && selectedCount === keys.length,
+    someSelected: selectedCount > 0,
+  }
 }
 
 function diagnosticCount(value) {
@@ -292,15 +454,7 @@ function diagnosticCount(value) {
 }
 
 export function scanSelectableKeys(result) {
-  const keys = []
-  const seen = new Set()
-  for (const suggestion of suggestionsOf(result)) {
-    const key = keyOf(suggestion)
-    if (key === null || suggestion.existing === true || seen.has(key)) continue
-    seen.add(key)
-    keys.push(key)
-  }
-  return keys
+  return selectableKeysOfSuggestions(suggestionsOf(result))
 }
 
 export function scanVisibleSelectableKeys(result, query) {

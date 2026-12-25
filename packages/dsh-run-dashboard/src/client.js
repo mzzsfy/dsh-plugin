@@ -28,6 +28,7 @@ import {
   scanFailureText,
   scanImportFailureText,
   scanRetryFailureText,
+  scanSelectableKeys,
   scanVisibleSelectableKeys,
   selectedKeysAfterRescan,
 } from './model/scan-view.js'
@@ -753,33 +754,13 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 .rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
 .rd-editor__scan-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .rd-editor__scan-filter-scope, .rd-editor__scan-collapse-scope { color: var(--rd-text-2); font-size: 12px; }
-.rd-editor__scan-group-modes { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 2px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-module-platform); max-width: 100%; }
-.rd-editor__scan-group-mode {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 28px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--rd-text-2);
-  font: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.rd-editor__scan-group-mode:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-editor__scan-group-mode--active, .rd-editor__scan-group-mode--active:hover {
-  background: var(--rd-bg-selected);
-  color: var(--rd-text);
-  font-weight: 600;
-}
-.rd-editor__scan-group-mode:focus-visible {
-  outline: 2px solid var(--rd-accent);
-  outline-offset: -2px;
-}
+.rd-editor__scan-group-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; }
+.rd-editor__scan-group-option { font-size: 12px; color: var(--rd-text-2); }
+.rd-editor__scan-group-option .rd-switch__track { width: 34px; height: 19px; }
+.rd-editor__scan-group-option .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
+.rd-editor__scan-group-option input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-editor__scan-group-option input:disabled + .rd-switch__track { opacity: 0.5; }
+.rd-editor__scan-group-option-label { color: var(--rd-text); }
 .rd-editor__scan-group-toggle:focus-visible {
   outline: 2px solid var(--rd-accent);
   outline-offset: 2px;
@@ -794,12 +775,76 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
   background: color-mix(in srgb, var(--rd-err) 8%, transparent);
 }
 .rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
-.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
+.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; min-width: 0; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
+.rd-editor__scan-group-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.rd-editor__scan-group-select {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-editor__scan-group-select--space { cursor: default; }
+.rd-editor__scan-group-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rd-editor__scan-group-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 2px; /* 方形选框的图形圆角 */
+  background: transparent;
+  color: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  transition: background 120ms, border-color 120ms;
+}
+.rd-editor__scan-group-box::after { content: ''; position: absolute; opacity: 0; }
+.rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box,
+.rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box {
+  background: var(--rd-accent);
+  border-color: var(--rd-accent);
+}
+.rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box::after {
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 1;
+}
+.rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box::after {
+  width: 8px;
+  height: 2px;
+  background: currentColor;
+  opacity: 1;
+}
+.rd-editor__scan-group-checkbox:focus-visible + .rd-editor__scan-group-box {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+.rd-editor__scan-group-checkbox:disabled { cursor: not-allowed; }
+.rd-editor__scan-group-checkbox:disabled + .rd-editor__scan-group-box { opacity: 0.5; }
 .rd-editor__scan-group-toggle {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  flex: 1 1 auto;
   gap: 8px;
-  width: 100%;
+  min-width: 0;
   min-height: 28px;
   padding: 4px 8px;
   border: 0;
@@ -811,8 +856,10 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
   cursor: pointer;
 }
 .rd-editor__scan-group-toggle:hover { background: var(--rd-bg-hover); }
-.rd-editor__scan-group-arrow { flex: none; width: 14px; color: var(--rd-text-2); font-size: 12px; line-height: 18px; text-align: center; }
-.rd-editor__scan-group-name { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.rd-editor__scan-group-arrow { flex: none; width: 14px; color: var(--rd-text-2); font-size: 12px; line-height: 20px; text-align: center; }
+.rd-editor__scan-group-label { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
+.rd-editor__scan-group-name { min-width: 0; font-size: 13px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.rd-editor__scan-group-meta { color: var(--rd-text-2); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 .rd-editor__scan-group-count {
   flex: none;
   display: inline-flex;
@@ -830,6 +877,26 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
 }
 .rd-editor__scan-group-items { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
 .rd-editor__scan-group-items[hidden] { display: none; }
+.rd-editor__scan-group-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 8px;
+}
+.rd-editor__scan-group-children::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-left: 1px solid var(--rd-line);
+  pointer-events: none;
+}
+.rd-editor__scan-group-children--capped { padding-left: 0; }
+.rd-editor__scan-group-children--capped::before { display: none; }
+.rd-editor__scan-group .rd-editor__scan-group { border-top: 0; padding-top: 0; }
 .rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
 .rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
 .rd-editor__scan-item .rd-switch__track { margin-top: 3px; width: 34px; height: 19px; }
@@ -3843,6 +3910,25 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.editorScan = { ...scan, selected, notice: null }
         renderEditorOverlayRef.current()
       }
+      const toggleGroupEditorScan = (keys, checked) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        if (!Array.isArray(keys)) return
+        const selectable = new Set(scanSelectableKeys(scan.result))
+        const selected = new Set(scan.selected ?? [])
+        const targets = new Set()
+        for (const key of keys) {
+          if (typeof key !== 'string' || key === '' || targets.has(key) || !selectable.has(key)) continue
+          targets.add(key)
+        }
+        if (targets.size === 0) return
+        for (const key of targets) {
+          if (checked === true) selected.add(key)
+          else selected.delete(key)
+        }
+        pageSession.editorScan = { ...scan, selected, notice: null }
+        renderEditorOverlayRef.current()
+      }
       const filterEditorScan = (value) => {
         const scan = pageSession.editorScan
         if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
@@ -3956,6 +4042,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onScanClose: closeEditorScan,
           onScanToggle: toggleEditorScan,
           onScanToggleAll: toggleAllEditorScan,
+          onScanGroupToggle: toggleGroupEditorScan,
           onScanFilter: filterEditorScan,
           onScanImport: () => void importEditorScan(),
           Manager: SettingsSection,
