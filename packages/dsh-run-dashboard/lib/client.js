@@ -14693,6 +14693,43 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function ballOnGesture(phase) {
         return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase;
       }
+      const BALL_STORAGE_KEY = "dsh-run-dashboard:ball-position";
+      function ballStorageOf(win) {
+        try {
+          const host = win === void 0 ? typeof window === "undefined" ? null : window : win;
+          return host?.localStorage ?? null;
+        } catch {
+          return null;
+        }
+      }
+      function readBallPlacement(storage) {
+        if (!storage || typeof storage.getItem !== "function") return null;
+        try {
+          const raw = storage.getItem(BALL_STORAGE_KEY);
+          if (typeof raw !== "string") return null;
+          const saved = JSON.parse(raw);
+          if (saved === null || typeof saved !== "object" || Array.isArray(saved)) return null;
+          if (saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null;
+          if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null;
+          return { x: saved.x, y: saved.y, side: saved.side };
+        } catch {
+          return null;
+        }
+      }
+      function restoreBallPlacement(storage, viewport) {
+        const saved = readBallPlacement(storage);
+        if (saved === null) return null;
+        return { ball: snapBall(saved, viewport, saved.side), side: saved.side };
+      }
+      function writeBallPlacement(storage, ball, side) {
+        if (!storage || typeof storage.setItem !== "function") return false;
+        try {
+          storage.setItem(BALL_STORAGE_KEY, JSON.stringify({ x: ball.x, y: ball.y, side }));
+          return true;
+        } catch {
+          return false;
+        }
+      }
       function badgeElementOf(ball, text3) {
         const place = badgePlacementOf(ball, text3);
         const className = ["rd-ball-badge", `rd-ball-badge--${place.corner}`, place.wide === true ? "rd-ball-badge--wide" : ""].filter((name) => name !== "").join(" ");
@@ -14700,15 +14737,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return h("span", { className, "aria-hidden": "true", style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3);
       }
       function RunDashboardRoot() {
+        const ballBootRef = useRef(null);
+        if (ballBootRef.current === null) {
+          const viewport = { width: window.innerWidth, height: window.innerHeight };
+          const restored = restoreBallPlacement(ballStorageOf(), viewport);
+          ballBootRef.current = restored === null ? { ball: defaultBallPosition(), side: BALL_SIDE.RIGHT, placed: false } : { ball: restored.ball, side: restored.side, placed: true };
+        }
+        const ballBoot = ballBootRef.current;
         const [expanded, setExpanded] = useState(false);
-        const [ball, setBall] = useState(defaultBallPosition);
+        const [ball, setBall] = useState(ballBoot.ball);
         const [panelRect, setPanelRect] = useState(null);
-        const ballRef = useRef(ball);
+        const ballRef = useRef(ballBoot.ball);
         const panelRef = useRef(panelRect);
         const panelCommittedRef = useRef(null);
-        const ballCommittedRef = useRef(ball);
-        const ballPhaseRef = useRef(BALL_PHASE.INITIAL);
-        const ballSideRef = useRef(BALL_SIDE.RIGHT);
+        const ballCommittedRef = useRef(ballBoot.ball);
+        const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL);
+        const ballSideRef = useRef(ballBoot.side);
         const suppressClickRef = useRef(0);
         const [runningCount, setRunningCount] = useState(0);
         const [badgeUnknown, setBadgeUnknown] = useState(false);
@@ -14734,6 +14778,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             alive = false;
           };
         }, [expanded]);
+        useEffect(() => {
+          if (ballPhaseRef.current !== BALL_PHASE.PLACED) return;
+          writeBallPlacement(ballStorageOf(), ballCommittedRef.current, ballSideRef.current);
+        }, []);
         const cancelGesture = useCallback((pointerId = null) => {
           if (dragRef.current && (pointerId === null || dragRef.current.pointerId === pointerId)) {
             dragRef.current = null;
@@ -14751,9 +14799,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const onResize = () => {
             cancelGesture();
             if (ballPhaseRef.current === BALL_PHASE.INITIAL) ballSideRef.current = BALL_SIDE.RIGHT;
-            ballCommittedRef.current = ballOnResize(ballPhaseRef.current, ballCommittedRef.current, ballSideRef.current);
-            ballRef.current = ballCommittedRef.current;
-            setBall(ballRef.current);
+            const previous = ballCommittedRef.current;
+            const next = ballOnResize(ballPhaseRef.current, previous, ballSideRef.current);
+            ballCommittedRef.current = next;
+            ballRef.current = next;
+            setBall(next);
+            if (ballPhaseRef.current === BALL_PHASE.PLACED && (next.x !== previous.x || next.y !== previous.y)) {
+              writeBallPlacement(ballStorageOf(), next, ballSideRef.current);
+            }
             if (!expanded || !panelCommittedRef.current) return;
             panelRef.current = fitPanelRect(panelCommittedRef.current);
             setPanelRect(panelRef.current);
@@ -14839,6 +14892,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           ballRef.current = settled;
           ballCommittedRef.current = settled;
           setBall(settled);
+          writeBallPlacement(ballStorageOf(), settled, side);
           suppressClickRef.current = Date.now();
         }, []);
         const onBallClick = useCallback(() => {
@@ -15058,6 +15112,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           fitPanelRect,
           defaultPanelRect,
           defaultBallPosition,
+          BALL_STORAGE_KEY,
+          ballStorageOf,
+          readBallPlacement,
+          restoreBallPlacement,
+          writeBallPlacement,
           clampBall,
           snapSideOf,
           snapBall,

@@ -220,6 +220,59 @@ test('几何:视口缩放保持已选侧边，初始阶段回到默认右侧半�
   )
 })
 
+test('持久化:坏 JSON 与字段缺失回退为空，合法落点按当前视口重新吸附', async () => {
+  const key = 'dsh-run-dashboard:ball-position'
+  const store = (raw) => ({ getItem: (name) => (name === key ? raw : null) })
+  const { tests } = await loadViewport(1516, 1058)
+  assert.equal(tests.BALL_STORAGE_KEY, key)
+  assert.equal(tests.readBallPlacement(store(null)), null, '未存过不恢复')
+  for (const raw of [
+    '{bad json',
+    'null',
+    '"text"',
+    '[]',
+    JSON.stringify({ x: 10, y: 20 }),
+    JSON.stringify({ x: 10, y: 20, side: 'top' }),
+    JSON.stringify({ x: 10, y: null, side: 'left' }),
+    JSON.stringify({ x: '10', y: 20, side: 'left' }),
+    JSON.stringify({ x: null, y: 20, side: 'left' }),
+    JSON.stringify({ x: 10, y: '20', side: 'left' }),
+  ]) {
+    assert.equal(tests.readBallPlacement(store(raw)), null, `坏存储 ${raw} 必须忽略`)
+  }
+  const valid = JSON.stringify({ x: 100, y: 300, side: 'left' })
+  assert.deepEqual(tests.readBallPlacement(store(valid)), { x: 100, y: 300, side: 'left' })
+  assert.deepEqual(
+    tests.restoreBallPlacement(store(valid), { width: 1516, height: 1058 }),
+    { ball: { x: -tests.BALL_SIZE / 2, y: 300 }, side: 'left' },
+    '恢复时按当前视口吸回记住的一侧并夹取纵向位置',
+  )
+  assert.deepEqual(
+    tests.restoreBallPlacement(store(JSON.stringify({ x: 0, y: 20, side: 'left' })), { width: 10, height: 100 }),
+    { ball: { x: 0, y: 20 }, side: 'left' },
+    '极窄视口下明确记住的侧边不丢失',
+  )
+  assert.deepEqual(
+    tests.restoreBallPlacement(store(valid), { width: 400, height: 100 }),
+    { ball: { x: -tests.BALL_SIZE / 2, y: 100 - tests.BALL_SIZE }, side: 'left' },
+    '旧纵向坐标超出当前视口时夹回可视范围',
+  )
+})
+
+test('持久化:存储不可用或抛错时读写静默失败', async () => {
+  const { tests } = await loadViewport(1200, 900)
+  const unavailable = { get localStorage() { throw new Error('denied') } }
+  assert.equal(tests.ballStorageOf(unavailable), null)
+  assert.equal(tests.ballStorageOf({}), null)
+  assert.equal(tests.readBallPlacement({ getItem() { throw new Error('denied') } }), null)
+  assert.equal(tests.readBallPlacement(null), null)
+  const written = []
+  assert.equal(tests.writeBallPlacement({ setItem: (key, value) => written.push([key, value]) }, { x: -22, y: 300 }, 'left'), true)
+  assert.deepEqual(written, [[tests.BALL_STORAGE_KEY, JSON.stringify({ x: -22, y: 300, side: 'left' })]])
+  assert.equal(tests.writeBallPlacement({ setItem() { throw new Error('quota') } }, { x: -22, y: 300 }, 'left'), false)
+  assert.equal(tests.writeBallPlacement(null, { x: -22, y: 300 }, 'left'), false)
+})
+
 test('几何:半隐球点开时,面板按收进屏内的同一落点摆放且整块在视口里', async () => {
   const width = 1516
   const height = 1058
