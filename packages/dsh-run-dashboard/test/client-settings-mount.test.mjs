@@ -365,11 +365,11 @@ test('目标校验:五种类型的必填清单与服务端 TARGET_REQUIRED 一�
   assert.deepEqual(targetValidationOf({ type: 'docker-remote', sshHost: 'h', image: 'i', cwd: 'w' }), { ok: true })
 })
 
-test('候选与文案:选择框保留当前值,SDK 草稿带出 bin,类型候选去重且含 generic', () => {
+test('候选与文案:选择框保留当前值,SDK 编辑草稿带出条目值,类型候选去重且含 generic', () => {
   assert.deepEqual(selectionOptions(['a', 'b', 'a'], ' c '), ['a', 'b', 'c'])
-  // 选中条目带出 id/label/bin;类型保留草稿里的真实类型,generic 才让位给条目类型
-  assert.deepEqual(sdkDraftOf({ id: 's', type: 'node', label: 'Node', bin: '/bin' }, { type: 'python', label: 'x', bin: '' }, false), { id: 's', type: 'python', label: 'Node', bin: '/bin', targetId: '' })
-  assert.deepEqual(sdkDraftOf({ id: 's', type: 'node', label: 'Node', bin: '/bin', targetId: 'env-1' }, { type: 'generic', label: '', bin: '' }, false).targetId, 'env-1')
+  // 编辑条目带出 id/type/label/bin/targetId,缺类型回落 generic
+  assert.deepEqual(sdkDraftOf({ id: 's', type: 'node', label: 'Node', bin: '/bin' }), { id: 's', type: 'node', label: 'Node', bin: '/bin', targetId: '' })
+  assert.deepEqual(sdkDraftOf({ id: 's', label: 'Node', targetId: 'env-1' }), { id: 's', type: 'generic', label: 'Node', bin: '', targetId: 'env-1' })
   assert.deepEqual(sdkTypeOptions([{ type: 'node' }, { type: 'bun' }, { type: 'node' }], 'generic'), ['node', 'bun', 'generic'])
   assert.deepEqual(sdkTypeOptions([], 'generic', [{ id: 'builtin:node', builtin: true }, { id: 'custom-go', builtin: false }]), ['builtin:node', 'custom-go', 'generic'], '目录类型进入候选,值仍是目录 ID')
   assert.equal(sdkTypeLabelOf('generic', []), '通用 SDK', 'generic 有可读中文文案,不把原始值当名称')
@@ -499,7 +499,6 @@ test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中�
     '构建机 · 运行容器 · SSH · dev-b · node:22-alpine',
   ], '选项显示名称、友好类型与区分参数,不把 ID 当名称')
 
-  await view.type(view.field('sdk-id'), 'sdk-env')
   await view.type(view.field('sdk-bin'), '/usr/bin')
   await view.click(view.button('保存 SDK'))
   const created = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
@@ -507,14 +506,12 @@ test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中�
 
   await view.select(select, '3f9a1c0d2e7b6a54')
   assert.equal(select.value, '3f9a1c0d2e7b6a54', '显示名不改写 value:选中的仍是环境 ID')
-  await view.type(view.field('sdk-id'), 'sdk-env-2')
   await view.type(view.field('sdk-bin'), '/usr/bin')
   await view.click(view.button('保存 SDK'))
   const bound = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
   assert.equal(JSON.parse(String(bound.body)).sdk.targetId, '3f9a1c0d2e7b6a54', '非空为环境 ID')
 
   await view.select(select, 'c7e2f4a6b8d0e1f3')
-  await view.type(view.field('sdk-id'), 'sdk-env-3')
   await view.type(view.field('sdk-bin'), '/usr/local/bin')
   await view.click(view.button('保存 SDK'))
   const remote = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
@@ -547,7 +544,7 @@ test('设置区:SDK 行按「环境 · 类型 · bin路径」显示,默认本机
   assert.equal(rowName('删除 SDK Java 失联'), '环境已删除（原 ID：env-gone） · builtin:java · /opt/jdk/bin', '环境已删明确提示,未知类型保留原类型标识')
 })
 
-test('设置区:SDK 环境已删仍可带出原 ID,改回本机时落 null', async t => {
+test('设置区:编辑已删环境的 SDK 仍带出原 ID,改回本机时落 null', async t => {
   const state = baseState()
   state.sdks = [{ id: 'sdk-bound', type: 'java', label: 'JDK 环境', bin: '/opt/jdk/bin', available: true, isDefault: false, targetId: 'env-gone' }]
   const view = await mountSettings(state)
@@ -555,9 +552,8 @@ test('设置区:SDK 环境已删仍可带出原 ID,改回本机时落 null', asy
   await view.click(view.button('SDK'))
   const select = view.field('sdk-targetId')
   assert.equal(select.value, '', '空草稿默认本机')
-  await view.type(view.field('sdk-id'), 'sdk-bound')
-  await view.refresh()
-  assert.equal(select.value, 'env-gone', '输入条目 ID 后带出已删环境的原始 ID')
+  await view.click(view.document.querySelector('[aria-label="编辑 SDK JDK 环境"]'))
+  assert.equal(select.value, 'env-gone', '编辑已删环境的条目带出原始环境 ID')
   assert.equal(select.querySelector('option[value="env-gone"]').textContent, '环境已删除（原 ID：env-gone）', '已删环境的选项明确标明缺失,不退成本机')
   await view.type(view.field('sdk-bin'), '/opt/jdk/bin')
   await view.click(view.button('保存 SDK'))
@@ -570,17 +566,16 @@ test('设置区:SDK 环境已删仍可带出原 ID,改回本机时落 null', asy
   assert.equal(JSON.parse(String(saved.body)).sdk.targetId, null, '改回本机落 null')
 })
 
-test('设置区:选中已有 SDK 条目带出所属环境,保存后环境选择保留供连续录入', async t => {
+test('设置区:编辑已有 SDK 带出所属环境与 bin,保存后环境选择保留供连续录入', async t => {
   const state = baseState()
   state.targets = [{ targetId: 'env-wsl', name: 'WSL 构建', type: 'wsl-bare', distro: 'Ubuntu-24.04', cwd: '/work' }]
   state.sdks = [{ id: 'sdk-bound', type: 'java', label: 'JDK 环境', bin: '/opt/jdk/bin', available: true, isDefault: false, targetId: 'env-wsl' }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
   await view.click(view.button('SDK'))
-  await view.type(view.field('sdk-id'), 'sdk-bound')
-  await view.refresh()
-  assert.equal(view.field('sdk-targetId').value, 'env-wsl', '选中条目带出所属环境')
-  await view.type(view.field('sdk-bin'), '/opt/jdk/bin')
+  await view.click(view.document.querySelector('[aria-label="编辑 SDK JDK 环境"]'))
+  assert.equal(view.field('sdk-targetId').value, 'env-wsl', '编辑条目带出所属环境')
+  assert.equal(view.field('sdk-bin').value, '/opt/jdk/bin', '编辑条目带出原 bin')
   await view.click(view.button('保存 SDK'))
   assert.equal(view.field('sdk-targetId').value, 'env-wsl', '保存成功后环境选择保留')
   await view.click(view.field('target-tab-container'))
@@ -667,24 +662,23 @@ test('设置区:新建 SDK 与设为默认都走 /sdks', async (t) => {
   assert.ok(promoted !== undefined, '设默认走保存')
   assert.equal(JSON.parse(String(promoted.body)).sdk.isDefault, true, '带 isDefault')
 
-  // SDK 表单四个字段按 data-settings 取,不依赖整块里的下标
-  const sdkIdInput = view.field('sdk-id')
+  // SDK 表单字段按 data-settings 取,不依赖整块里的下标
   const sdkTypeSelect = view.field('sdk-type')
   const sdkLabelInput = view.field('sdk-label')
   const sdkBinInput = view.field('sdk-bin')
-  assert.ok(sdkIdInput !== null && sdkTypeSelect !== null && sdkLabelInput !== null && sdkBinInput !== null, 'SDK 表单字段齐')
-  await view.type(sdkIdInput, 'sdk-2')
+  assert.ok(sdkTypeSelect !== null && sdkLabelInput !== null && sdkBinInput !== null, 'SDK 表单字段齐')
+  assert.equal(view.field('sdk-id'), null, 'SDK 表单不再提供条目 ID 输入')
   await view.type(sdkLabelInput, '本地 Node')
   await view.type(sdkBinInput, '/usr/bin')
   await view.click(view.button('保存 SDK'))
   const created = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
   const sdk = JSON.parse(String(created.body)).sdk
-  assert.equal(sdk.sdkId, 'sdk-2')
+  assert.match(sdk.sdkId, /^sdk-.+/)
   assert.equal(sdk.name, '本地 Node')
   assert.equal(sdk.binDir, '/usr/bin')
 })
 
-test('设置区:SDK 表单缺条目或 bin 就地拦,服务端拒绝把 reason 译成带出口的文案', async (t) => {
+test('设置区:SDK 表单缺 bin 就地拦,服务端拒绝把 reason 译成带出口的文案', async (t) => {
   const state = baseState()
   // 服务端拒绝注入:POST /sdks 回 config/invalid + reason,其余照常
   let rejectSdkPost = false
@@ -697,8 +691,8 @@ test('设置区:SDK 表单缺条目或 bin 就地拦,服务端拒绝把 reason �
   t.after(() => view.dispose())
   await view.click(view.button('SDK'))
   await view.click(view.button('保存 SDK'))
-  assert.match(view.field('sdk-form-error').textContent ?? '', /bin 目录/, '无需输入内部 ID，优先说明缺少目录')
-  await view.type(view.field('sdk-id'), 'sdk-x')
+  assert.match(view.field('sdk-form-error').textContent ?? '', /bin 目录/, '优先说明缺少目录')
+  await view.type(view.field('sdk-label'), '本地工具')
   assert.equal(view.field('sdk-form-error'), null, '草稿一改残缺提示就清')
   await view.click(view.button('保存 SDK'))
   assert.match(view.field('sdk-form-error').textContent ?? '', /bin 目录/, '缺 bin 就地写明')
@@ -715,7 +709,8 @@ test('新建 SDK 无需手填内部 ID；编辑时保留标识且不另建条目
   const view = await mountSettings(state)
   t.after(() => view.dispose())
   await view.click(view.button('SDK'))
-  assert.equal(view.field('sdk-id').closest('details').open, false)
+  assert.equal(view.field('sdk-id'), null, '新建表单没有条目 ID 输入')
+  assert.equal([...view.document.querySelectorAll('summary')].some((node) => node.textContent === '高级选项'), false, '表单没有高级选项入口')
   await view.select(view.field('sdk-type'), 'node')
   await view.type(view.field('sdk-bin'), '/opt/node/bin')
   await view.click(view.button('保存 SDK'))
@@ -724,6 +719,7 @@ test('新建 SDK 无需手填内部 ID；编辑时保留标识且不另建条目
   assert.match(id, /^sdk-.+/)
   assert.equal(state.sdks[0].label, 'Node.js')
   await view.click(view.document.querySelector('[aria-label="编辑 SDK Node.js"]'))
+  assert.equal(view.field('sdk-id'), null, '编辑表单也没有条目 ID 输入')
   await view.type(view.field('sdk-label'), '开发工具')
   await view.type(view.field('sdk-bin'), '/opt/other/bin')
   await view.click(view.button('保存 SDK'))
@@ -795,35 +791,12 @@ test('SDK 只在明确点击后检测指定实例，编辑保留环境变量和�
   assert.deepEqual(probes, [{ sdkId: 'node-linux' }])
   assert.equal(view.field('sdk-version').textContent, 'v24.0.0')
   await view.click(view.document.querySelector('[aria-label="编辑 SDK 脚本服务"]'))
-  assert.equal(view.field('sdk-id').value, 'node-linux')
+  assert.equal(view.field('sdk-id'), null, '不显示内部标识输入')
+  assert.equal(view.field('sdk-label').value, '脚本服务', '编辑带出原显示名称')
   await view.type(view.field('sdk-bin'), '/opt/new/bin')
   await view.click(view.button('保存 SDK'))
   assert.deepEqual(state.writes.at(-1).sdk, { sdkId: 'node-linux', name: '脚本服务', binDir: '/opt/new/bin', targetId: null, type: 'node', env: { MODE: 'test' }, source: 'manual', isDefault: true })
   assert.equal(view.field('sdk-version'), null)
-})
-
-test('设置区:新建 SDK 选中已有条目自动带出 bin,手改 bin 不被覆盖', async (t) => {
-  const state = baseState()
-  state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: true }]
-  const view = await mountSettings(state)
-  t.after(() => view.dispose())
-  await view.click(view.button('SDK'))
-  const idInput = view.field('sdk-id')
-  const binInput = view.field('sdk-bin')
-  const typeSelect = view.field('sdk-type')
-  assert.equal(typeSelect.tagName, 'SELECT', 'SDK 类型是下拉选择')
-  assert.ok([...typeSelect.querySelectorAll('option')].some((option) => option.value === 'node'), '类型有已有条目候选')
-  assert.ok([...typeSelect.querySelectorAll('option')].some((option) => option.value === 'generic'), '类型有默认 generic')
-  await view.type(idInput, 'sdk-1')
-  assert.equal(binInput.value, '/opt/node/bin', '选中条目带出 bin')
-  await view.type(binInput, '/custom/bin')
-  await view.type(idInput, 'sdk-1')
-  assert.equal(binInput.value, '/custom/bin', '手改 bin 不被自动填充覆盖')
-  await view.click(view.button('保存 SDK'))
-  const created = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
-  const sdk = JSON.parse(String(created.body)).sdk
-  assert.equal(sdk.sdkId, 'sdk-1')
-  assert.equal(sdk.binDir, '/custom/bin', '提交手改 bin')
 })
 
 test('设置区:新建 SDK 的类型来自真实候选,默认 generic 且手选不被覆盖', async (t) => {
@@ -838,12 +811,11 @@ test('设置区:新建 SDK 的类型来自真实候选,默认 generic 且手选�
   for (const profile of BUILTIN_SDK_PROFILES) {
     assert.equal(typeSelect.querySelector(`option[value="${profile.id}"]`)?.textContent, profile.name)
   }
-  await view.type(view.field('sdk-id'), 'sdk-custom')
   await view.type(view.field('sdk-bin'), '/opt/custom/bin')
   await view.click(view.button('保存 SDK'))
   const created = view.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1)
   const sdk = JSON.parse(String(created.body)).sdk
-  assert.equal(sdk.sdkId, 'sdk-custom')
+  assert.match(sdk.sdkId, /^sdk-.+/)
   assert.equal(sdk.type, 'generic', '默认 generic')
   // 双实例同 document 会互相污染:第一段先卸干净,再挂第二段
   await view.dispose()
@@ -857,14 +829,13 @@ test('设置区:新建 SDK 的类型来自真实候选,默认 generic 且手选�
   assert.ok([...select.querySelectorAll('option')].some((option) => option.value === 'bun'), '已有类型成为候选')
   assert.equal(select.value, 'generic', '已有候选不覆盖新建默认')
   await view2.select(select, 'bun')
-  await view2.type(view2.field('sdk-id'), 'sdk-y')
-  assert.equal(view2.field('sdk-bin').value, '', '新 ID 不沿用同类型其他条目的目录')
+  assert.equal(view2.field('sdk-bin').value, '', '新建条目尚未填写 bin')
   await view2.type(view2.field('sdk-bin'), '/hand/bin')
   await view2.select(select, 'bun')
   assert.equal(view2.field('sdk-bin').value, '/hand/bin', '手改 bin 不被自动覆盖')
   await view2.click(view2.button('保存 SDK'))
   const payload = JSON.parse(String(view2.calls.filter((call) => call.path === '/sdks' && call.method === 'POST').at(-1).body)).sdk
-  assert.equal(payload.sdkId, 'sdk-y')
+  assert.match(payload.sdkId, /^sdk-.+/)
   assert.equal(payload.type, 'bun', '保留手选类型')
   assert.equal(payload.binDir, '/hand/bin', '保留手改 bin')
 })
@@ -930,6 +901,7 @@ test('设置区:三个标签只显示当前页,键盘循环切换并保留草稿
   assert.equal(view.field('target-name').value, '本地调试', '设置页输入框接受文字')
   await view.click(tabs[2])
   check(2)
+  assert.equal(view.field('sdk-templates').closest('[role="tabpanel"]').id, tabs[2].getAttribute('aria-controls'), '命令模板位于其他设置面板')
   assert.equal(logMemoryBlock(view).closest('[role="tabpanel"]').id, tabs[2].getAttribute('aria-controls'), '日志内存区块位于其他设置面板')
   await view.type(logMemoryInput(view), '42')
   for (const [from, key, to] of [[2, 'End', 2], [2, 'ArrowRight', 0], [0, 'ArrowLeft', 2], [2, 'Home', 0]]) {

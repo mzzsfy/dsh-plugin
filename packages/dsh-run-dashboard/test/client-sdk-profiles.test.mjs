@@ -269,7 +269,7 @@ test('UI-04:校验失败按服务端 field/reason 定位并保留草稿', async 
   await disposeAll(view)
 })
 
-test('UI-04:唯一 SDK 页签内的命令模板直接成为安装版本的类型候选', async () => {
+test('UI-04:命令模板位于其他设置页签，挂载仍加载类型定义供 SDK 类型候选', async () => {
   const s = store([goProfile()])
   const view = createHarness({
     sectionFactory: (deps) => createSettingsSection(deps),
@@ -282,11 +282,27 @@ test('UI-04:唯一 SDK 页签内的命令模板直接成为安装版本的类型
     },
   })
   await view.mount()
-  // SDK 分区是设置页第一个分区且默认停在这里:挂载即请求类型定义,且只请求一次
+  // 模板管理在隐藏的其他设置面板中挂载:仍只加载一次类型定义,SDK 类型候选立即可用
   const tabs = [...view.host.querySelectorAll('[role="tablist"][aria-label="运行看板设置"] [role="tab"]')]
   assert.equal(/SDK/.test(tabs[0].textContent), true, '第一个页签是 SDK')
   assert.equal(view.calls.filter((call) => call.path === '/sdk-profiles' && call.method === 'GET').length, 1)
   assert.equal(view.field('sdk-type').querySelector('option[value="go"]').textContent, 'Go')
-  assert.ok(view.field('sdk-templates').querySelector('summary'))
+  const templates = view.field('sdk-templates')
+  assert.ok(templates.querySelector('summary'))
+  assert.equal(templates.closest('[role="tabpanel"]').id, tabs[2].getAttribute('aria-controls'), '命令模板位于其他设置面板')
+  await view.click(tabs[2])
+  assert.equal(templates.closest('[role="tabpanel"]').hidden, false, '切到其他设置后模板可见')
+  assert.ok(templates.querySelector('[data-settings="sdk-profiles-list"]'), '模板管理随页签展开可用')
+  await view.click(templates.querySelector('summary'))
+  await view.click(view.field('sdk-profile-go'))
+  await view.click(view.field('sdk-profile-copy'))
+  await view.click(view.field('sdk-profile-save'))
+  await view.click(tabs[0])
+  assert.ok(view.field('sdk-type').querySelector('option[value="go-copy"]'), '保存后的类型成为 SDK 类型候选')
+  await view.click(tabs[2])
+  await view.click(view.field('sdk-profile-delete'))
+  await view.click(view.field('sdk-profile-delete-confirm-button'))
+  await view.click(tabs[0])
+  assert.equal(view.field('sdk-type').querySelector('option[value="go-copy"]'), null, '删除后的类型从 SDK 类型候选移除')
   await disposeAll(view)
 })

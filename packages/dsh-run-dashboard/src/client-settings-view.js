@@ -257,15 +257,13 @@ export function selectionOptions(candidates, current) {
   return list
 }
 
-// 选定某个 SDK 条目时,把它的 bin 目录自动带到 SDK 表单;用户已经手改过 bin 时不覆盖
-export function sdkDraftOf(item, previous, binTouched) {
-  const bin = item.bin ?? ''
-  const nextBin = binTouched === true && previous.bin.trim() !== '' ? previous.bin : bin
+// 编辑某个 SDK 条目时,把条目原值带进 SDK 表单
+export function sdkDraftOf(item) {
   return {
     id: item.id ?? '',
-    type: previous.type && previous.type !== 'generic' ? previous.type : item.type ?? 'generic',
+    type: item.type ?? 'generic',
     label: item.label ?? item.id ?? '',
-    bin: nextBin,
+    bin: item.bin ?? '',
     targetId: typeof item.targetId === 'string' && item.targetId.trim() !== '' ? item.targetId.trim() : '',
   }
 }
@@ -279,7 +277,7 @@ export function sdkTypeOptions(sdks, current, profiles = []) {
 // 保存类动作失败文案带重试出口;删除类失败带重新加载出口
 const ACTION_FAILURE_TEXT = Object.freeze({
   'reason/sdk-not-found': '此 SDK 已不存在，请重新加载列表',
-  'reason/sdk-id-invalid': 'SDK 标识不合法，请重新填写后重试',
+  'reason/sdk-id-invalid': 'SDK 标识不合法，请重新加载列表后重试',
   'reason/sdk-bin-missing': '请先填写 SDK 的 bin 目录',
   'reason/sdk-bin-invalid': 'SDK 的 bin 目录不合法，请填写有效路径后重试',
   'reason/target-not-found': '所选运行环境不存在，请重新加载列表后重试',
@@ -709,12 +707,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       if (first !== undefined) setTargetDraft((previous) => (previous.distro.trim() === '' ? { ...previous, distro: first } : previous))
     }, [environments, targetDraft.distro])
 
-    // 只在显式切换条目时读取原值；修改目录不能把已编辑的名称和环境改回去。
-    const selectSdkId = id => {
-      const found = sdks.find(item => item.id === id.trim())
-      setSdkDraft(found ? sdkDraftOf(found, sdkDraft, sdkBinTouched) : { ...sdkDraft, id })
-    }
-
     // 字段:key 由调用方给,同一张表单里按字段名区分
     const textField = (value, onChange, label, key, options = {}) => h('label', { key, className: 'rd-field', title: options.title ?? '' }, [
       h('span', { key: 'label', className: 'rd-field-label' }, label),
@@ -960,7 +952,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             key: 'edit', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
             'aria-label': `编辑 SDK ${item.label}`, onClick: () => {
               setSdkBinTouched(false)
-              setSdkDraft(sdkDraftOf(item, {}, false))
+              setSdkDraft(sdkDraftOf(item))
             },
           }, '编辑'),
           item.isDefault ? null : h('button', {
@@ -1020,8 +1012,6 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
               ? h('span', { key: 'detect', className: 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-detect' }, '没有探测到本机安装，可手动输入 bin 目录')
               : null,
       ]),
-      h('details', { key: 'id-options' }, h('summary', null, '高级选项'),
-        textField(sdkDraft.id, selectSdkId, '条目 ID', 'sdk-id', { placeholder: '自动生成', dataSettings: 'sdk-id' })),
       sdkFormError === null ? null : h('div', { key: 'sdk-error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-form-error' }, sdkFormError),
       pendingSdkDelete === null ? null : h('div', { key: 'sdk-confirm', className: 'rd-confirm', role: 'alertdialog', 'aria-label': '删除 SDK', 'data-settings': 'sdk-delete-confirm',
         onKeyDown: event => {
@@ -1086,15 +1076,19 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       dockerManager)
     const tabs = [
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
-        corrupted === null ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
-          : [corrupted, sdkRows].filter(Boolean),
-        h('details', { 'data-settings': 'sdk-templates' },
-          h('summary', null, '管理命令模板'),
-          corrupted === null && (activeTab === 'sdks' || sdkProfiles !== null)
-            ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles })
-            : null)) },
+        corrupted === null
+          ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
+          : [corrupted, sdkRows].filter(Boolean)) },
       { id: 'targets', label: '执行目标', content: targetsContent },
-      { id: 'other', label: OTHER_SETTINGS_TITLE, content: logMemoryBlock },
+      // 类型定义同时供 SDK 类型候选使用，因此挂载即读取；管理入口统一放在其他设置。
+      { id: 'other', label: OTHER_SETTINGS_TITLE, content: [
+        logMemoryBlock,
+        h('details', { key: 'sdk-templates', 'data-settings': 'sdk-templates' },
+          h('summary', null, '管理命令模板'),
+          corrupted === null
+            ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles })
+            : null),
+      ] },
     ]
     const navigate = (event, index, items, activate) => {
       const count = items.length

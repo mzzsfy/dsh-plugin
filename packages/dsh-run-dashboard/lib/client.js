@@ -6104,14 +6104,12 @@ ${confirmOverwriteText({
     }
     return list2;
   }
-  function sdkDraftOf(item, previous, binTouched) {
-    const bin = item.bin ?? "";
-    const nextBin = binTouched === true && previous.bin.trim() !== "" ? previous.bin : bin;
+  function sdkDraftOf(item) {
     return {
       id: item.id ?? "",
-      type: previous.type && previous.type !== "generic" ? previous.type : item.type ?? "generic",
+      type: item.type ?? "generic",
       label: item.label ?? item.id ?? "",
-      bin: nextBin,
+      bin: item.bin ?? "",
       targetId: typeof item.targetId === "string" && item.targetId.trim() !== "" ? item.targetId.trim() : ""
     };
   }
@@ -6120,7 +6118,7 @@ ${confirmOverwriteText({
   }
   var ACTION_FAILURE_TEXT = Object.freeze({
     "reason/sdk-not-found": "此 SDK 已不存在，请重新加载列表",
-    "reason/sdk-id-invalid": "SDK 标识不合法，请重新填写后重试",
+    "reason/sdk-id-invalid": "SDK 标识不合法，请重新加载列表后重试",
     "reason/sdk-bin-missing": "请先填写 SDK 的 bin 目录",
     "reason/sdk-bin-invalid": "SDK 的 bin 目录不合法，请填写有效路径后重试",
     "reason/target-not-found": "所选运行环境不存在，请重新加载列表后重试",
@@ -6511,10 +6509,6 @@ ${confirmOverwriteText({
         const first = distros.find((item) => typeof item === "string" && item.trim() !== "");
         if (first !== void 0) setTargetDraft((previous) => previous.distro.trim() === "" ? { ...previous, distro: first } : previous);
       }, [environments, targetDraft.distro]);
-      const selectSdkId = (id) => {
-        const found = sdks.find((item) => item.id === id.trim());
-        setSdkDraft(found ? sdkDraftOf(found, sdkDraft, sdkBinTouched) : { ...sdkDraft, id });
-      };
       const textField = (value, onChange, label, key, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
         h("input", {
@@ -6781,7 +6775,7 @@ ${confirmOverwriteText({
               "aria-label": `编辑 SDK ${item.label}`,
               onClick: () => {
                 setSdkBinTouched(false);
-                setSdkDraft(sdkDraftOf(item, {}, false));
+                setSdkDraft(sdkDraftOf(item));
               }
             }, "编辑"),
             item.isDefault ? null : h("button", {
@@ -6840,12 +6834,6 @@ ${confirmOverwriteText({
           ),
           sdkDetect?.type === sdkDraft.type && sdkDetect.pending ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "正在探测本机 SDK…") : sdkDetect?.type === sdkDraft.type && sdkDetect.items.length > 0 ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, `已探测到本机 ${sdkDetect.items.length} 个安装，可下拉选择或手动输入`) : sdkDetect?.type === sdkDraft.type && sdkDraft.type !== GENERIC_SDK_TYPE ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "没有探测到本机安装，可手动输入 bin 目录") : null
         ]),
-        h(
-          "details",
-          { key: "id-options" },
-          h("summary", null, "高级选项"),
-          textField(sdkDraft.id, selectSdkId, "条目 ID", "sdk-id", { placeholder: "自动生成", dataSettings: "sdk-id" })
-        ),
         sdkFormError === null ? null : h("div", { key: "sdk-error", className: "rd-warn", role: "alert", "data-settings": "sdk-form-error" }, sdkFormError),
         pendingSdkDelete === null ? null : h(
           "div",
@@ -6935,16 +6923,19 @@ ${confirmOverwriteText({
         { id: "sdks", label: "SDK", content: h(
           "div",
           { className: "rd-settings-column" },
-          corrupted === null ? management("已配置的 SDK", sdkRows, sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK", newSdkForm) : [corrupted, sdkRows].filter(Boolean),
-          h(
-            "details",
-            { "data-settings": "sdk-templates" },
-            h("summary", null, "管理命令模板"),
-            corrupted === null && (activeTab === "sdks" || sdkProfiles !== null) ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles }) : null
-          )
+          corrupted === null ? management("已配置的 SDK", sdkRows, sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK", newSdkForm) : [corrupted, sdkRows].filter(Boolean)
         ) },
         { id: "targets", label: "执行目标", content: targetsContent },
-        { id: "other", label: OTHER_SETTINGS_TITLE, content: logMemoryBlock }
+        // 类型定义同时供 SDK 类型候选使用，因此挂载即读取；管理入口统一放在其他设置。
+        { id: "other", label: OTHER_SETTINGS_TITLE, content: [
+          logMemoryBlock,
+          h(
+            "details",
+            { key: "sdk-templates", "data-settings": "sdk-templates" },
+            h("summary", null, "管理命令模板"),
+            corrupted === null ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles }) : null
+          )
+        ] }
       ];
       const navigate = (event, index, items, activate) => {
         const count = items.length;
