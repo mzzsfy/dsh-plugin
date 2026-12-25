@@ -214,9 +214,62 @@ const EXPAND_MODEL_FIELD_MAX_CHARS = 200
 // 扩写任务独立于连接存活,允许切会话/刷新后重连;任务超时与结果保留窗口
 export const EXPAND_JOB_TIMEOUT_MS = 30 * 60 * 1000
 export const EXPAND_JOB_RETENTION_MS = 10 * 60 * 1000
+// 页面关闭后宿主按客户端同一倒计时提交结果;宽限确保页面仍打开时客户端优先认领
+export const EXPAND_AUTO_SEND_DELAY_MS = 10 * 1000
+export const EXPAND_AUTO_SEND_GRACE_MS = 2 * 1000
+const EXPAND_AUTO_SEND_TIMEOUT_MS = 60 * 1000
+const EXPAND_AUTO_SEND_REQUEST_PREFIX = 'context-expand-auto-send:'
 const EXPAND_JOB_ID_RE = /^[A-Za-z0-9_-]{8,80}$/
 // 请求体读取时限:半开连接不得永久占住 handler(克隆单飞行由此泄漏)
 export const BODY_READ_TIMEOUT_MS = 30 * 1000
+
+function expandAutoSendRequestId(jobId) {
+  return EXPAND_AUTO_SEND_REQUEST_PREFIX + jobId
+}
+
+function normalizeExpandAutoSendReferences(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter((item) => typeof item === 'string' && item !== '')
+}
+
+function buildHostAutoSendText(text, references) {
+  let result = typeof text === 'string' ? text : ''
+  const list = Array.isArray(references) ? references : []
+  if (list.length === 0) return result
+  const occupied = []
+  for (const item of list) {
+    if (typeof item !== 'string' || item === '') continue
+    let offset = result.indexOf(item)
+    while (offset >= 0 && occupied.some((range) => (
+      offset < range.end && offset + item.length > range.start
+    ))) {
+      offset = result.indexOf(item, offset + 1)
+    }
+    if (offset < 0) {
+      result += (result === '' ? '' : '\n') + item
+      offset = result.length - item.length
+    }
+    occupied.push({ start: offset, end: offset + item.length })
+  }
+  return result
+}
+
+function expandAutoSendRecorded(events, jobId) {
+  const requestId = expandAutoSendRequestId(jobId)
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object') continue
+    const messages = event.type === 'user/message'
+      ? [event.data]
+      : event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)
+        ? event.data.inserted
+        : []
+    for (const message of messages) {
+      const source = message && message.source
+      if ((source?.kind === 'user' || source?.kind === 'retry') && source.rpcId === requestId) return true
+    }
+  }
+  return false
+}
 
 function requestAbortedError() {
   const error = new Error('请求已中止')
@@ -787,6 +840,227 @@ export function apply(ctx, config) {
   // 只保留文本与状态,不落盘;宿主进程重启后由客户端重新发起。
   const expandJobs = new Map()
 
+  function beginExpandStream(res) {
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders?.()
+  }
+
+  function clearExpandAutoSendTimer(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend || autoSend.timer === null) return
+    clearTimeout(autoSend.timer)
+    autoSend.timer = null
+  }
+
+  function releaseExpandAutoSend(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend) return
+    clearExpandAutoSendTimer(job)
+    if (autoSend.abortTimer !== null) {
+      clearTimeout(autoSend.abortTimer)
+      autoSend.abortTimer = null
+    }
+    if (autoSend.abort !== null) {
+      try { autoSend.abort.abort() } catch { /* 提交已结算 */ }
+      autoSend.abort = null
+    }
+  }
+
+  async function cancelExpandAutoSend(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend) return 'missing'
+    if (autoSend.state === 'sent' || autoSend.state === 'client'
+      || autoSend.state === 'failed' || autoSend.state === 'canceled') {
+      return autoSend.state
+    }
+    if (autoSend.state === 'sending') {
+      autoSend.canceled = true
+      if (autoSend.abort !== null) {
+        try { autoSend.abort.abort(new Error('扩写自动发送已取消')) } catch { /* 提交已结算 */ }
+      }
+      if (autoSend.promise !== null) await autoSend.promise
+      return autoSend.state === 'sent' ? 'sent' : 'canceled'
+    }
+    autoSend.canceled = true
+    clearExpandAutoSendTimer(job)
+    autoSend.state = 'canceled'
+    return 'canceled'
+  }
+
+  async function runExpandAutoSend(job) {
+    const autoSend = job.autoSend
+    if (!autoSend || job.status !== 'done') return
+    if (autoSend.canceled) {
+      autoSend.state = 'canceled'
+      return
+    }
+    if (!autoSend.allowed) {
+      autoSend.state = 'disabled'
+      return
+    }
+    const sessionController = ctx.get('sessionController')
+    if (!sessionController || typeof sessionController.prompt !== 'function') {
+      autoSend.state = 'unsupported'
+      autoSend.error = '会话提交服务不可用'
+      return
+    }
+    autoSend.state = 'sending'
+    autoSend.error = ''
+    const abort = new AbortController()
+    autoSend.abort = abort
+    let submission
+    try {
+      submission = sessionController.prompt({
+        requestId: expandAutoSendRequestId(job.id),
+        sessionId: job.sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: buildHostAutoSendText(job.text, autoSend.references) }],
+      }, abort.signal)
+    } catch (error) {
+      submission = Promise.reject(error)
+    }
+    const timeoutTimer = setTimeout(() => {
+      abort.abort(new Error('扩写自动发送超时'))
+    }, EXPAND_AUTO_SEND_TIMEOUT_MS)
+    timeoutTimer.unref?.()
+    autoSend.abortTimer = timeoutTimer
+    const promise = Promise.resolve(submission)
+      .then((result) => {
+        if (!result || result.accepted !== true) throw new Error('宿主未接受扩写结果')
+        autoSend.state = 'sent'
+      })
+      .catch((error) => {
+        if (autoSend.canceled) {
+          autoSend.state = 'canceled'
+          return
+        }
+        if (autoSend.state === 'sending') {
+          autoSend.state = 'failed'
+          autoSend.error = errorPayload(ctx, error).message
+        }
+      })
+      .finally(() => {
+        if (autoSend.promise === promise) autoSend.promise = null
+        autoSend.abort = null
+        if (autoSend.abortTimer !== null) {
+          clearTimeout(autoSend.abortTimer)
+          autoSend.abortTimer = null
+        }
+      })
+    autoSend.promise = promise
+    await promise
+  }
+
+  function scheduleExpandAutoSend(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend) return
+    if (autoSend.canceled) {
+      autoSend.state = 'canceled'
+      return
+    }
+    if (!autoSend.allowed) {
+      autoSend.state = 'disabled'
+      return
+    }
+    if (typeof job.text !== 'string' || job.text.trim() === '') {
+      autoSend.state = 'disabled'
+      return
+    }
+    autoSend.state = 'pending'
+    const timer = setTimeout(() => {
+      if (autoSend.timer !== timer) return
+      autoSend.timer = null
+      void runExpandAutoSend(job)
+    }, EXPAND_AUTO_SEND_DELAY_MS + EXPAND_AUTO_SEND_GRACE_MS)
+    autoSend.timer = timer
+    timer.unref?.()
+  }
+
+  async function historyHasExpandAutoSend(sessionId, jobId) {
+    try {
+      return expandAutoSendRecorded(await readSessionEvents(sessionId), jobId)
+    } catch {
+      return null
+    }
+  }
+
+  async function claimExpandAutoSend(jobId, sessionId) {
+    const job = expandJobs.get(jobId)
+    if (job === undefined) {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      return recorded
+        ? { owner: 'host', state: 'sent' }
+        : { owner: 'client', state: 'missing' }
+    }
+    const autoSend = job.autoSend
+    if (autoSend.state === 'sending' && autoSend.promise !== null) await autoSend.promise
+    if (autoSend.state === 'sent') return { owner: 'host', state: 'sent' }
+    if (autoSend.state === 'client') return { owner: 'none', state: 'client' }
+    if (autoSend.canceled || autoSend.state === 'canceled') return { owner: 'none', state: 'canceled' }
+    if (!autoSend.allowed) return { owner: 'client', state: 'disabled' }
+    if (autoSend.state === 'unsupported') return { owner: 'client', state: 'unsupported' }
+    if (autoSend.state === 'failed') {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      if (recorded) {
+        autoSend.state = 'sent'
+        return { owner: 'host', state: 'sent' }
+      }
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'failed' }
+    }
+    if (job.status === 'failed' || job.status === 'stopped') {
+      return { owner: 'none', state: job.status }
+    }
+    if (autoSend.state === 'pending') {
+      clearExpandAutoSendTimer(job)
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'client' }
+    }
+    if (autoSend.state === 'idle') autoSend.canceled = true
+    autoSend.state = 'client'
+    return { owner: 'client', state: 'client' }
+  }
+
+  // 只读查询宿主待发送状态,不改变归属也不取消倒计时
+  async function peekExpandAutoSend(jobId, sessionId) {
+    const job = expandJobs.get(jobId)
+    if (job === undefined) {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      return recorded
+        ? { owner: 'host', state: 'sent' }
+        : { owner: 'client', state: 'missing' }
+    }
+    const autoSend = job.autoSend
+    if (autoSend.state === 'sending' && autoSend.promise !== null) await autoSend.promise
+    if (autoSend.state === 'sent') return { owner: 'host', state: 'sent' }
+    if (autoSend.state === 'sending') return { owner: 'host', state: 'sending' }
+    if (autoSend.state === 'client') return { owner: 'none', state: 'client' }
+    if (autoSend.canceled || autoSend.state === 'canceled') return { owner: 'none', state: 'canceled' }
+    if (!autoSend.allowed) return { owner: 'client', state: 'disabled' }
+    if (autoSend.state === 'unsupported') return { owner: 'client', state: 'unsupported' }
+    if (autoSend.state === 'failed') {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      return recorded
+        ? { owner: 'host', state: 'sent' }
+        : { owner: 'client', state: 'failed' }
+    }
+    if (job.status === 'failed' || job.status === 'stopped') {
+      return { owner: 'none', state: job.status }
+    }
+    if (autoSend.state === 'pending' || autoSend.state === 'idle') {
+      return { owner: 'host', state: 'pending' }
+    }
+    return { owner: 'host', state: autoSend.state }
+  }
+
   function normalizeExpandJobId(value) {
     return typeof value === 'string' && EXPAND_JOB_ID_RE.test(value) ? value : ''
   }
@@ -813,6 +1087,7 @@ export function apply(ctx, config) {
   function finishExpandJob(job, status, text, error) {
     if (job.status !== 'running') return
     job.status = status
+    job.finishedAt = Date.now()
     if (typeof text === 'string') job.text = text
     if (typeof error === 'string') job.error = error
     if (job.timeoutTimer !== null) {
@@ -820,7 +1095,7 @@ export function apply(ctx, config) {
       job.timeoutTimer = null
     }
     const event = status === 'done'
-      ? { type: 'done', text: job.text }
+      ? { type: 'done', text: job.text, finishedAt: job.finishedAt }
       : status === 'stopped'
         ? { type: 'stopped', text: job.text }
         : { type: 'error', error: job.error }
@@ -832,18 +1107,27 @@ export function apply(ctx, config) {
     job.subscribers.clear()
     job.resolveFinished()
     job.cleanupTimer = setTimeout(() => {
-      if (expandJobs.get(job.id) === job) expandJobs.delete(job.id)
+      if (expandJobs.get(job.id) !== job) return
+      releaseExpandAutoSend(job)
+      expandJobs.delete(job.id)
     }, EXPAND_JOB_RETENTION_MS)
     job.cleanupTimer.unref?.()
+    if (status === 'done') scheduleExpandAutoSend(job)
   }
 
-  function attachExpandJob(res, job) {
-    res.writeHead(200, {
-      'content-type': 'application/x-ndjson; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
-      'x-accel-buffering': 'no',
-    })
-    res.flushHeaders?.()
+  async function attachExpandJob(res, job) {
+    const autoSend = job.autoSend
+    if (autoSend && autoSend.state === 'sending' && autoSend.promise !== null) {
+      await autoSend.promise
+    }
+    if (res.destroyed) return
+    if (autoSend && autoSend.state === 'sent') {
+      beginExpandStream(res)
+      writeExpandJobEvent(res, { type: 'auto-sent' })
+      if (!res.writableEnded) res.end()
+      return
+    }
+    beginExpandStream(res)
     writeExpandJobEvent(res, { type: 'start', jobId: job.id })
     if (job.text !== '') writeExpandJobEvent(res, { type: 'delta', text: job.text })
     if (job.status === 'running') {
@@ -853,13 +1137,12 @@ export function apply(ctx, config) {
       return job.finished
     }
     const terminal = job.status === 'done'
-      ? { type: 'done', text: job.text }
+      ? { type: 'done', text: job.text, finishedAt: job.finishedAt }
       : job.status === 'stopped'
         ? { type: 'stopped', text: job.text }
         : { type: 'error', error: job.error }
     writeExpandJobEvent(res, terminal)
     if (!res.writableEnded) res.end()
-    return Promise.resolve()
   }
 
   async function runExpandJob(job, prepared, options) {
@@ -898,6 +1181,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => () => {
     for (const job of [...expandJobs.values()]) {
+      releaseExpandAutoSend(job)
       job.cancelRequested = true
       job.abort.abort()
       finishExpandJob(job, 'stopped', job.text)
@@ -1330,6 +1614,8 @@ export function apply(ctx, config) {
           const original = typeof body.original === 'string' ? body.original.trim() : ''
           const style = normalizeExpandStyle(body.style)
           const requestedJobId = normalizeExpandJobId(body.jobId)
+          const hostAutoSend = body.hostAutoSend === true
+          const autoSendReferences = normalizeExpandAutoSendReferences(body.references)
           if (sessionId === '') throw new Error('sessionId 不能为空')
           if (original === '') throw new Error('请输入原文')
           const existing = requestedJobId === '' ? undefined : expandJobs.get(requestedJobId)
@@ -1343,6 +1629,13 @@ export function apply(ctx, config) {
           if (header === undefined) throw new Error(MESSAGES.unknownSession)
           if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
           const events = await readSessionEvents(sessionId)
+          if (requestedJobId !== '' && expandAutoSendRecorded(events, requestedJobId)) {
+            headersSent = true
+            beginExpandStream(res)
+            writeExpandJobEvent(res, { type: 'auto-sent' })
+            if (!res.writableEnded) res.end()
+            return
+          }
           const settings = readSettings(ctx, config)
           const agents = ctx.get('agents')
           const items = selectExpandContext(events)
@@ -1369,6 +1662,17 @@ export function apply(ctx, config) {
             cancelRequested: false,
             finished,
             resolveFinished,
+            autoSend: {
+              allowed: hostAutoSend,
+              canceled: false,
+              state: hostAutoSend ? 'idle' : 'disabled',
+              error: '',
+              references: autoSendReferences,
+              timer: null,
+              abortTimer: null,
+              abort: null,
+              promise: null,
+            },
           }
           expandJobs.set(jobId, job)
           headersSent = true
@@ -1395,8 +1699,56 @@ export function apply(ctx, config) {
           if (job !== undefined && job.status === 'running') {
             job.cancelRequested = true
             job.abort.abort()
+          } else if (job !== undefined) {
+            await cancelExpandAutoSend(job)
           }
           sendJson(res, 200, { ok: job !== undefined, status: job === undefined ? 'missing' : job.status })
+        } catch (error) {
+          respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 页面自动发送到期先认领;宿主只在无人认领时提交
+      path: '/api/context/expand-auto-send/claim',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const jobId = normalizeExpandJobId(body.jobId)
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+          if (jobId === '') throw new Error('jobId 不合法')
+          if (sessionId === '') throw new Error('sessionId 不能为空')
+          const job = expandJobs.get(jobId)
+          if (job !== undefined && job.sessionId !== sessionId) throw new Error('扩写任务不存在')
+          if (body.peek === true) {
+            sendJson(res, 200, await peekExpandAutoSend(jobId, sessionId))
+            return
+          }
+          sendJson(res, 200, await claimExpandAutoSend(jobId, sessionId))
+        } catch (error) {
+          respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 取消或关闭悬浮窗时释放宿主待发送结果
+      path: '/api/context/expand-auto-send/cancel',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const jobId = normalizeExpandJobId(body.jobId)
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+          if (jobId === '') throw new Error('jobId 不合法')
+          if (sessionId === '') throw new Error('sessionId 不能为空')
+          const job = expandJobs.get(jobId)
+          if (job !== undefined && job.sessionId !== sessionId) throw new Error('扩写任务不存在')
+          if (job === undefined) {
+            sendJson(res, 200, { ok: false, state: 'missing' })
+            return
+          }
+          sendJson(res, 200, { ok: true, state: await cancelExpandAutoSend(job) })
         } catch (error) {
           respondError(ctx, res, error)
         }

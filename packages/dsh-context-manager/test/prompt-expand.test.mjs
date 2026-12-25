@@ -309,6 +309,10 @@ function errorResponse(message, status = 400) {
   return { ok: false, status, json: async () => ({ error: message }) }
 }
 
+function jsonResponse(payload, status = 200) {
+  return { ok: status >= 200 && status < 300, status, json: async () => payload }
+}
+
 function ndjsonResponse(parts) {
   const encoder = new TextEncoder()
   const stream = new ReadableStream({
@@ -349,9 +353,12 @@ function makeStyleStore(initial = {}) {
 
 function makeControllerHarness({
   fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore, stateStore, loadModelCatalog,
-  acquireInput,
+  acquireInput, autoSendClaimImpl, autoSendCancelImpl,
 } = {}) {
   const calls = []
+  const requests = []
+  const claimCalls = []
+  const cancelCalls = []
   const writes = []
   const actions = []
   const inputActions = {
@@ -393,9 +400,29 @@ function makeControllerHarness({
       },
     }),
   }
+  const baseFetch = fetchImpl || defaultFetch
+  const mirroredFetch = async (url, options) => {
+    const body = options && typeof options.body === 'string' ? options.body : undefined
+    requests.push({ url, body })
+    if (url === '/api/context/expand-auto-send/claim') {
+      calls.push(url)
+      claimCalls.push(body ? JSON.parse(body) : {})
+      return typeof autoSendClaimImpl === 'function'
+        ? autoSendClaimImpl(url, options)
+        : jsonResponse({ owner: 'client', state: 'client' })
+    }
+    if (url === '/api/context/expand-auto-send/cancel') {
+      calls.push(url)
+      cancelCalls.push(body ? JSON.parse(body) : {})
+      return typeof autoSendCancelImpl === 'function'
+        ? autoSendCancelImpl(url, options)
+        : jsonResponse({ state: 'canceled' })
+    }
+    return baseFetch(url, options)
+  }
   const controller = createMirrorController(
     api, '/api/context/expand-config', '/api/context/expand', '/api/context/expand-model',
-    fetchImpl || defaultFetch,
+    mirroredFetch,
   )({
     sessions: sessions || defaultSessions,
     requestTimeoutMs: 1000,
@@ -408,7 +435,8 @@ function makeControllerHarness({
     ...(acquireInput === undefined ? {} : { acquireInput }),
   })
   return {
-    controller, inputActions, writes, actions, calls, sessions: defaultSessions, modelSelection,
+    controller, inputActions, writes, actions, calls, requests, claimCalls, cancelCalls,
+    sessions: defaultSessions, modelSelection,
   }
 }
 
@@ -781,7 +809,7 @@ test('控制器:关闭中止在途请求并丢弃迟到结果', async () => {
   const stream = controllableStream()
   let signal
   let cancelCalls = 0
-  const { controller, inputActions } = makeControllerHarness({
+  const { controller, inputActions, cancelCalls: hostCancelCalls } = makeControllerHarness({
     fetchImpl: async (url, options) => {
       if (url === '/api/context/expand-cancel') {
         cancelCalls += 1
@@ -796,9 +824,11 @@ test('控制器:关闭中止在途请求并丢弃迟到结果', async () => {
     controller.open('s1', { original: '原文', phase: 'plain', inputActions })
     controller.expand()
     assert.ok(signal)
+    const jobId = controller.getSnapshot().jobId
     controller.close()
     assert.equal(signal.aborted, true)
     assert.equal(cancelCalls, 1, '关闭必须通知宿主中止任务')
+    assert.deepEqual(hostCancelCalls, [{ jobId, sessionId: 's1' }], '关闭运行中任务也必须取消宿主兜底自动发送')
     assert.equal(controller.getSnapshot().phase, 'idle')
     stream.pushEvent({ type: 'done', text: '迟到结果' })
     stream.close()
@@ -2911,6 +2941,52 @@ test('控制器:恢复结果等待输入面草稿水合并延续自动发送', a
   }
 })
 
+test('控制器:草稿水合超时后发现宿主已发送则清理且不重复提交', async () => {
+  let released = 0
+  let submitted = 0
+  const liveSnapshot = { draft: '', phase: 'plain', attachmentIds: [] }
+  const semanticInput = {
+    state: { getSnapshot: () => liveSnapshot },
+    setDraft() {},
+    submit() { submitted += 1 },
+  }
+  const harness = makeControllerHarness({
+    acquireInput: () => ({
+      input: semanticInput,
+      release: () => { released += 1 },
+    }),
+    autoSendClaimImpl: async (url, options) => {
+      const body = JSON.parse(options.body)
+      if (body.peek === true) return jsonResponse({ owner: 'host', state: 'sent' })
+      return jsonResponse({ owner: 'client', state: 'client' })
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.restore('s1', {
+      version: 1,
+      open: true,
+      sessionId: 's1',
+      phase: 'result',
+      original: '原文',
+      result: '扩写结果',
+      baseDraft: '原文',
+      jobId: 'job-peek-sent',
+      autoSendPending: true,
+      autoSendDueAt: Date.now() - 1000,
+    }), true)
+    await waitFor(() => harness.controller.getSnapshot().open === false, 7000)
+    assert.equal(submitted, 0, '宿主已发送后不得再提交')
+    assert.deepEqual(harness.writes, [])
+    assert.equal(harness.claimCalls.length, 1)
+    assert.equal(harness.claimCalls[0].peek, true)
+    assert.equal(harness.controller.getSnapshot().autoSendPending, false)
+    await waitFor(() => released === 1)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
 test('扩写管理器:每会话独立控制器,切换只改变可见会话并保留后台状态', () => {
   const created = new Map()
   const createController = (sessionId) => {
@@ -3058,5 +3134,339 @@ test('扩写管理器:输入面就绪后为所有后台打开会话补接输入'
     assert.equal(manager.getSnapshot().sessionId, '', '补接输入不得改变当前会话')
   } finally {
     manager.dispose()
+  }
+})
+
+test('控制器:自动发送到期先向宿主认领,宿主交还后正常发送', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 30,
+    autoSendTickMs: 5,
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.claimCalls.length === 1)
+    await waitFor(() => harness.writes.length === 1)
+
+    const expandBody = JSON.parse(harness.requests.find((item) => item.url === '/api/context/expand').body)
+    assert.equal(expandBody.hostAutoSend, true, '无附件时允许宿主在页面关闭后兜底发送')
+    assert.equal(harness.claimCalls[0].sessionId, 's1')
+    assert.equal(typeof harness.claimCalls[0].jobId, 'string')
+    assert.ok(harness.claimCalls[0].jobId.length > 0)
+    assert.deepEqual(harness.actions, [['setDraft', '扩写结果'], ['submit']])
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:完成事件迟到时按宿主完成时间提前认领', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 1000,
+    autoSendTickMs: 5,
+    autoSendClaimImpl: async () => jsonResponse({ owner: 'host', state: 'sent' }),
+    fetchImpl: async (url) => {
+      if (url !== '/api/context/expand') return jsonResponse({})
+      return ndjsonResponse([
+        lineEvent({ type: 'start', jobId: 'job-late-done-001' }),
+        lineEvent({ type: 'done', text: '扩写结果', finishedAt: Date.now() - 1500 }),
+      ])
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.claimCalls.length === 1, 300)
+    await waitFor(() => harness.controller.getSnapshot().open === false)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:宿主已自动发送后到期不重复提交并清理草稿', async () => {
+  const live = { draft: '原文', phase: 'plain', attachmentIds: [] }
+  const writes = []
+  let submitted = 0
+  const semanticInput = {
+    state: { getSnapshot: () => live },
+    setDraft(value) {
+      const text = typeof value === 'string' ? value : value.text
+      writes.push(text)
+      live.draft = text
+    },
+    submit() {
+      submitted += 1
+    },
+  }
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 30,
+    autoSendTickMs: 5,
+    acquireInput: () => ({ input: semanticInput, release: () => {} }),
+    autoSendClaimImpl: async () => jsonResponse({ owner: 'host', state: 'sent' }),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.open('s1', { original: '原文', phase: 'plain' }), true)
+    harness.controller.expand()
+    await waitFor(() => harness.claimCalls.length === 1)
+    await waitFor(() => harness.controller.getSnapshot().open === false)
+    assert.equal(submitted, 0, '宿主已发送后客户端不得重复提交')
+    assert.deepEqual(writes, [''], '宿主已发送后清理输入框中的原文草稿')
+    assert.equal(harness.controller.getSnapshot().autoSendPending, false)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:用户取消自动发送时通知宿主取消待发送结果', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    const jobId = harness.controller.getSnapshot().jobId
+    assert.equal(typeof jobId, 'string')
+    assert.ok(jobId.length > 0, '结果态保留任务标识以协调宿主')
+    assert.equal(harness.controller.cancelAutoSend(), true)
+    await waitFor(() => harness.cancelCalls.length === 1)
+    assert.deepEqual(harness.cancelCalls[0], { sessionId: 's1', jobId })
+    assert.equal(harness.controller.getSnapshot().autoSendPending, false)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:取消通知失败会重试直到宿主确认', async () => {
+  let attempts = 0
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 5,
+    autoSendCancelImpl: async () => {
+      attempts += 1
+      if (attempts === 1) return errorResponse('宿主忙', 503)
+      return jsonResponse({ ok: true, state: 'canceled' })
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    const jobId = harness.controller.getSnapshot().jobId
+    assert.equal(harness.controller.cancelAutoSend(), true)
+    await waitFor(() => harness.cancelCalls.length === 2, 1000)
+    assert.deepEqual(harness.cancelCalls, [{ jobId, sessionId: 's1' }, { jobId, sessionId: 's1' }])
+    assert.equal(harness.controller.getSnapshot().autoSendPending, false)
+    assert.equal(harness.actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:宿主认领暂时失败时不本地重复提交,重试收到已发送后清理', async () => {
+  let attempts = 0
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 10,
+    autoSendTickMs: 5,
+    autoSendClaimImpl: async () => {
+      attempts += 1
+      if (attempts === 1) return errorResponse('宿主暂时不可用', 500)
+      return jsonResponse({ owner: 'host', state: 'sent' })
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.claimCalls.length >= 2, 1500)
+    await waitFor(() => harness.controller.getSnapshot().open === false)
+    assert.deepEqual(harness.writes, [], '认领失败时不得抢先在本地提交')
+    assert.equal(harness.actions.some(([kind]) => kind === 'submit'), false)
+    assert.equal(harness.controller.getSnapshot().autoSendPending, false)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:旧宿主无认领路由时回退客户端到期发送', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 10,
+    autoSendTickMs: 5,
+    autoSendClaimImpl: async () => errorResponse('Not Found', 404),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.actions.some(([kind]) => kind === 'submit'), 1500)
+    assert.deepEqual(harness.writes, ['扩写结果'])
+    assert.equal(harness.claimCalls.length, 1)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:认领返回未知归属时停止自动发送并提示核对', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 10,
+    autoSendTickMs: 5,
+    autoSendClaimImpl: async () => jsonResponse({ owner: 'none', state: 'unknown' }),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.claimCalls.length === 1, 1500)
+    await waitFor(() => harness.controller.getSnapshot().autoSendPending === false)
+    assert.deepEqual(harness.writes, [])
+    assert.equal(harness.actions.some(([kind]) => kind === 'submit'), false)
+    assert.match(harness.controller.getSnapshot().error, /无法确认宿主自动发送状态/)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:自动发送过期未认领时手动发送先确认宿主,宿主已发则不重复', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+    autoSendClaimImpl: async () => jsonResponse({ owner: 'host', state: 'sent' }),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.restore('s1', {
+      version: 1,
+      open: true,
+      sessionId: 's1',
+      phase: 'result',
+      original: '原文',
+      result: '扩写结果',
+      baseDraft: '原文',
+      jobId: 'job-manual-overdue',
+      autoSendPending: true,
+      autoSendDueAt: Date.now() - 1,
+    }), true)
+    assert.equal(harness.controller.attachComposer('s1', { inputActions: harness.inputActions }), true)
+    assert.equal(harness.controller.send(), true)
+    await waitFor(() => harness.controller.getSnapshot().open === false, 1000)
+    await waitFor(() => harness.claimCalls.length === 1, 1000)
+    assert.equal(harness.claimCalls[0].jobId, 'job-manual-overdue')
+    assert.deepEqual(harness.writes, [], '宿主已发送时手动发送不得再次写入提交')
+    assert.equal(harness.actions.some(([kind]) => kind === 'submit'), false)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:流错误后通知宿主取消自动发送,避免旧任务迟到代发', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', {
+      original: '流错误', phase: 'plain', inputActions: harness.inputActions,
+    })
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'failed')
+    const expandBody = JSON.parse(harness.requests.find((item) => item.url === '/api/context/expand').body)
+    await waitFor(() => harness.cancelCalls.length === 1)
+    assert.deepEqual(harness.cancelCalls[0], { jobId: expandBody.jobId, sessionId: 's1' })
+    assert.equal(harness.controller.getSnapshot().jobId, '')
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:恢复扩写中收到宿主已自动发送后清理状态', async () => {
+  const writes = []
+  let submitted = 0
+  const live = { draft: '原文', phase: 'plain', attachmentIds: [] }
+  const semanticInput = {
+    state: { getSnapshot: () => live },
+    setDraft(value) {
+      const text = typeof value === 'string' ? value : value.text
+      writes.push(text)
+      live.draft = text
+    },
+    submit() {
+      submitted += 1
+    },
+  }
+  const harness = makeControllerHarness({
+    fetchImpl: async (url) => {
+      if (url === '/api/context/expand') {
+        return ndjsonResponse([lineEvent({ type: 'auto-sent' })])
+      }
+      throw new Error('unexpected fetch ' + url)
+    },
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+    acquireInput: () => ({ input: semanticInput, release: () => {} }),
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.restore('s1', {
+      version: 1,
+      open: true,
+      phase: 'expanding',
+      original: '原文',
+      baseDraft: '原文',
+      jobId: 'job-auto-sent-restore',
+    }), true)
+    await waitFor(() => harness.controller.getSnapshot().open === false)
+    assert.equal(submitted, 0)
+    assert.deepEqual(writes, [''])
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:带附件的扩写请求不允许宿主代发并携带引用文本', async () => {
+  const harness = makeControllerHarness({
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+  })
+  const live = {
+    draft: '原文 @a.ts',
+    phase: 'plain',
+    attachmentIds: ['attachment-1'],
+    occurrences: [{ clipboardText: '@a.ts', source: 'file', ref: 'a.ts', label: 'a.ts' }],
+  }
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.open('s1', {
+      original: live.draft,
+      phase: 'plain',
+      inputActions: harness.inputActions,
+      readComposer: () => live,
+    }), true)
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    const body = JSON.parse(harness.requests.find((item) => item.url === '/api/context/expand').body)
+    assert.equal(body.hostAutoSend, false, '浏览器附件无法交给宿主代发')
+    assert.deepEqual(body.references, ['@a.ts'])
+  } finally {
+    harness.controller.dispose()
   }
 })

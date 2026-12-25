@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { apply } from '../src/index.js'
+import * as hostIndex from '../src/index.js'
 import { DEFAULT_EXPAND_PROMPT } from '../src/prompt-expand.mjs'
 
 const cacheDir = mkdtempSync(path.join(tmpdir(), 'cx-expand-'))
@@ -18,6 +19,14 @@ async function waitUntil(predicate, timeoutMs = 2000) {
     if (Date.now() - started > timeoutMs) throw new Error('等待条件超时')
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
+}
+
+async function pumpUntil(predicate, attempts = 2000) {
+  for (let index = 0; index < attempts; index += 1) {
+    if (predicate()) return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  throw new Error('等待微任务条件超时')
 }
 
 function makeResponse() {
@@ -105,7 +114,10 @@ function successLlm(calls) {
   }
 }
 
-function makeCtx({ headers = [{ id: 's1', createdAt: 0 }], events = messageEvents(), settingsValue, llm, agentMap } = {}) {
+function makeCtx({
+  headers = [{ id: 's1', createdAt: 0 }], events = messageEvents(), settingsValue, llm, agentMap, sessionController,
+  readSessionError = false,
+} = {}) {
   const routes = new Map()
   const disposers = []
   let readSessionCalls = 0
@@ -127,6 +139,7 @@ function makeCtx({ headers = [{ id: 's1', createdAt: 0 }], events = messageEvent
     listSessions: async () => headers.map((header) => ({ header })),
     readSession: async () => {
       readSessionCalls += 1
+      if (readSessionError) throw new Error('会话读取失败')
       return { events }
     },
   }
@@ -142,6 +155,7 @@ function makeCtx({ headers = [{ id: 's1', createdAt: 0 }], events = messageEvent
       if (name === 'llm') return llm
       if (name === 'agents') return agents
       if (name === 'webServer') return webServer
+      if (name === 'sessionController') return sessionController
       return undefined
     },
     sessions: { get: () => undefined },
@@ -365,10 +379,12 @@ test('扩写路由:读会话历史组上下文并调用准备好的模型流', a
     const events = res.events()
     assert.equal(events[0].type, 'start')
     assert.equal(typeof events[0].jobId, 'string')
-    assert.deepEqual(events.slice(1), [
-      { type: 'delta', text: '扩写结果' },
-      { type: 'done', text: '扩写结果' },
-    ])
+    assert.deepEqual(events.slice(1, -1), [{ type: 'delta', text: '扩写结果' }])
+    const doneEvent = events.at(-1)
+    assert.equal(doneEvent.type, 'done')
+    assert.equal(doneEvent.text, '扩写结果')
+    assert.equal(typeof doneEvent.finishedAt, 'number')
+    assert.ok(doneEvent.finishedAt > 0, '完成事件必须带宿主完成时间')
     assert.equal(res.body, undefined)
     assert.deepEqual(calls[0], { provider: 'prov', model: 'model' })
     const options = calls[1]
@@ -528,11 +544,15 @@ test('扩写任务:连接断开不中止,按 jobId 重连接管并收齐结果',
     ], '断开期间已生成的部分必须作为快照补发')
     release()
     await Promise.all([firstPending, secondPending])
-    assert.deepEqual(second.events(), [
+    const secondEvents = second.events()
+    const secondDone = secondEvents.at(-1)
+    assert.equal(secondDone.type, 'done')
+    assert.equal(secondDone.text, '第一段第二段')
+    assert.equal(typeof secondDone.finishedAt, 'number')
+    assert.deepEqual(secondEvents.slice(0, -1), [
       { type: 'start', jobId },
       { type: 'delta', text: '第一段' },
       { type: 'delta', text: '第二段' },
-      { type: 'done', text: '第一段第二段' },
     ])
     assert.equal(prepareCalls, 1, '重连不得重复发起模型调用')
     const firstEvents = first.events()
@@ -540,10 +560,14 @@ test('扩写任务:连接断开不中止,按 jobId 重连接管并收齐结果',
 
     const third = makeResponse()
     await handler(makeRequest('POST', { sessionId: 's1', original: '原文', jobId }), third)
-    assert.deepEqual(third.events(), [
+    const thirdEvents = third.events()
+    const thirdDone = thirdEvents.at(-1)
+    assert.equal(thirdDone.type, 'done')
+    assert.equal(thirdDone.text, '第一段第二段')
+    assert.equal(thirdDone.finishedAt, secondDone.finishedAt, '重连返回的完成时间必须与终态一致')
+    assert.deepEqual(thirdEvents.slice(0, -1), [
       { type: 'start', jobId },
       { type: 'delta', text: '第一段第二段' },
-      { type: 'done', text: '第一段第二段' },
     ], '已完成任务在保留期内重连应直接取回终态')
     assert.equal(prepareCalls, 1, '取回已完成任务不得重新调用模型')
 
@@ -719,6 +743,367 @@ test('扩写模型信息:拒绝非 GET、子会话与不存在的会话', async 
     await handler(emptyRequest, empty)
     assert.equal(empty.status, 400)
     assert.match(empty.body.error, /sessionId 不能为空/)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:页面未认领时宿主在倒计时后提交结果并补齐引用文本', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-send-0001'
+  const promptCalls = []
+  const sessionController = {
+    prompt: async (request, signal) => {
+      promptCalls.push({ request, signal })
+      return { accepted: true }
+    },
+  }
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    llm: successLlm([]),
+    sessionController,
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true, references: ['@a.ts'],
+    }), res)
+    assert.ok(res.events().some((event) => event.type === 'done'))
+    assert.equal(promptCalls.length, 0, '扩写完成前不得提前提交')
+
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await pumpUntil(() => promptCalls.length === 1)
+    const { request, signal } = promptCalls[0]
+    assert.ok(signal instanceof AbortSignal)
+    assert.deepEqual(request, {
+      requestId: 'context-expand-auto-send:' + jobId,
+      sessionId: 's1',
+      mode: 'queue',
+      content: [{ type: 'text', text: '扩写结果\n@a.ts' }],
+    })
+
+    const claim = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/claim')(
+      makeRequest('POST', { jobId, sessionId: 's1' }),
+      claim,
+    )
+    assert.equal(claim.status, 200)
+    assert.equal(claim.body.owner, 'host')
+    assert.equal(claim.body.state, 'sent')
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(promptCalls.length, 1, '宿主只允许提交一次')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:客户端到期认领后宿主取消自己的提交', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-claim-001'
+  const promptCalls = []
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    llm: successLlm([]),
+    sessionController: {
+      prompt: async (request) => {
+        promptCalls.push(request)
+        return { accepted: true }
+      },
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true,
+    }), res)
+
+    const claim = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/claim')(
+      makeRequest('POST', { jobId, sessionId: 's1' }),
+      claim,
+    )
+    assert.equal(claim.status, 200)
+    assert.equal(claim.body.owner, 'client')
+    assert.equal(claim.body.state, 'client')
+
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(promptCalls.length, 0, '客户端认领后宿主不得再提交')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:提交已开始时取消会中止等待中的提交', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-cancel-sending-001'
+  let promptSignal = null
+  let promptAborted = false
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    llm: successLlm([]),
+    sessionController: {
+      prompt: (_request, signal) => new Promise((_resolve, reject) => {
+        promptSignal = signal
+        signal.addEventListener('abort', () => {
+          promptAborted = true
+          reject(new Error('aborted'))
+        }, { once: true })
+      }),
+    },
+  })
+  try {
+    const expand = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await expand(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true,
+    }), res)
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await pumpUntil(() => promptSignal !== null)
+
+    const cancel = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/cancel')(
+      makeRequest('POST', { jobId, sessionId: 's1' }),
+      cancel,
+    )
+    assert.equal(cancel.status, 200)
+    assert.deepEqual(cancel.body, { ok: true, state: 'canceled' })
+    assert.equal(promptAborted, true, '取消必须中止等待中的宿主提交')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:历史读取异常时认领与只读查询都不把任务交还客户端', async () => {
+  const harness = makeCtx({ readSessionError: true })
+  try {
+    for (const payload of [
+      { jobId: 'job-unknown-read-001', sessionId: 's1' },
+      { jobId: 'job-unknown-read-001', sessionId: 's1', peek: true },
+    ]) {
+      const res = makeResponse()
+      await harness.routes.get('/api/context/expand-auto-send/claim')(
+        makeRequest('POST', payload),
+        res,
+      )
+      assert.equal(res.status, 200)
+      assert.deepEqual(res.body, { owner: 'none', state: 'unknown' })
+    }
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:只读查询不认领,宿主倒计时后仍提交一次', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-peek-001'
+  const promptCalls = []
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    llm: successLlm([]),
+    sessionController: {
+      prompt: async (request) => {
+        promptCalls.push(request)
+        return { accepted: true }
+      },
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true,
+    }), res)
+
+    const peek = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/claim')(
+      makeRequest('POST', { jobId, sessionId: 's1', peek: true }),
+      peek,
+    )
+    assert.equal(peek.status, 200)
+    assert.deepEqual(peek.body, { owner: 'host', state: 'pending' })
+
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await pumpUntil(() => promptCalls.length === 1)
+    assert.equal(promptCalls.length, 1, '只读查询不得取消宿主待发送')
+    assert.equal(promptCalls[0].requestId, 'context-expand-auto-send:' + jobId)
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:客户端取消后宿主到期不提交', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-cancel-01'
+  const promptCalls = []
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    llm: successLlm([]),
+    sessionController: {
+      prompt: async (request) => {
+        promptCalls.push(request)
+        return { accepted: true }
+      },
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true,
+    }), res)
+
+    const cancel = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/cancel')(
+      makeRequest('POST', { jobId, sessionId: 's1' }),
+      cancel,
+    )
+    assert.equal(cancel.status, 200)
+    assert.equal(cancel.body.state, 'canceled')
+
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(promptCalls.length, 0, '取消后宿主不得提交')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:任务未允许宿主代发时到期不提交并把发送权交还客户端', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-denied-01'
+  const promptCalls = []
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    llm: successLlm([]),
+    sessionController: {
+      prompt: async (request) => {
+        promptCalls.push(request)
+        return { accepted: true }
+      },
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId,
+    }), res)
+
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(promptCalls.length, 0, '未允许时宿主不得代发')
+
+    const claim = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/claim')(
+      makeRequest('POST', { jobId, sessionId: 's1' }),
+      claim,
+    )
+    assert.equal(claim.status, 200)
+    assert.equal(claim.body.owner, 'client')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:宿主任务已过期但会话记录存在请求标识时认领为已提交', async () => {
+  const jobId = 'job-auto-history-01'
+  const events = [
+    ...messageEvents(),
+    {
+      type: 'user/message',
+      seq: 3,
+      data: {
+        role: 'user',
+        source: { kind: 'user', rpcId: 'context-expand-auto-send:' + jobId },
+        content: [{ type: 'text', text: '扩写结果' }],
+      },
+    },
+  ]
+  const harness = makeCtx({
+    events,
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+  })
+  try {
+    const claim = makeResponse()
+    await harness.routes.get('/api/context/expand-auto-send/claim')(
+      makeRequest('POST', { jobId, sessionId: 's1' }),
+      claim,
+    )
+    assert.equal(claim.status, 200)
+    assert.equal(claim.body.owner, 'host')
+    assert.equal(claim.body.state, 'sent')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:任务记录已过期且结果已提交时重连不再重新生成', async () => {
+  const jobId = 'job-auto-expired-1'
+  const modelCalls = []
+  const events = [
+    ...messageEvents(),
+    {
+      type: 'user/message',
+      seq: 3,
+      data: {
+        role: 'user',
+        source: { kind: 'user', rpcId: 'context-expand-auto-send:' + jobId },
+        content: [{ type: 'text', text: '扩写结果' }],
+      },
+    },
+  ]
+  const harness = makeCtx({
+    events,
+    llm: successLlm(modelCalls),
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true,
+    }), res)
+    assert.deepEqual(res.events(), [{ type: 'auto-sent' }])
+    assert.equal(modelCalls.length, 0, '已自动发送的任务不得重新调用模型')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写自动发送:宿主已提交时重连只返回已发送信号且不重建任务', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const jobId = 'job-auto-reopen-01'
+  const modelCalls = []
+  const promptCalls = []
+  const harness = makeCtx({
+    llm: successLlm(modelCalls),
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+    sessionController: {
+      prompt: async (request) => {
+        promptCalls.push(request)
+        return { accepted: true }
+      },
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId, hostAutoSend: true,
+    }), makeResponse())
+    const modelCallCount = modelCalls.length
+    t.mock.timers.tick(hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS)
+    await pumpUntil(() => promptCalls.length === 1)
+
+    const reconnect = makeResponse()
+    await handler(makeRequest('POST', {
+      sessionId: 's1', original: '原文', jobId,
+    }), reconnect)
+    assert.deepEqual(reconnect.events(), [{ type: 'auto-sent' }])
+    assert.equal(modelCalls.length, modelCallCount, '重连不得重新调用模型')
   } finally {
     harness.dispose()
   }

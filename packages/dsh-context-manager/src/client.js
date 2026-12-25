@@ -2863,9 +2863,14 @@ const EXPAND_SUBMIT_SETTLE_POLL_MS = 100
 const EXPAND_RESTORE_DRAFT_TIMEOUT_MS = 5 * 1000
 const EXPAND_RESTORE_DRAFT_POLL_MS = 100
 const EXPAND_CANCEL_URL = '/api/context/expand-cancel'
+const EXPAND_AUTO_SEND_CLAIM_URL = '/api/context/expand-auto-send/claim'
+const EXPAND_AUTO_SEND_CANCEL_URL = '/api/context/expand-auto-send/cancel'
 const EXPAND_AUTO_SEND_DELAY_MS = 10 * 1000
 const EXPAND_AUTO_SEND_TICK_MS = 1 * 1000
+const EXPAND_AUTO_SEND_CANCEL_ATTEMPTS = 3
+const EXPAND_AUTO_SEND_CONFIRM_WINDOW_MS = 30 * 1000
 const EXPAND_AUTO_SEND_SECONDS = EXPAND_AUTO_SEND_DELAY_MS / 1000
+const EXPAND_AUTO_SEND_UNKNOWN_ERROR = '无法确认宿主自动发送状态,请核对会话后再发送'
 const EXPAND_SHORTCUT_TITLE = '提示词扩写(Alt+:)'
 const EXPAND_BTN_FLAG = 'data-cx-expand-trigger'
 const EXPAND_ANCHOR_FLAG = 'data-cx-expand-anchor'
@@ -3115,6 +3120,10 @@ async function postExpandStream(url, body, signal, onDelta, hooks = {}) {
     if (event.type === 'done') {
       finalText = typeof event.text === 'string' ? event.text : ''
       receivedDone = true
+      if (typeof hooks.onFinishedAt === 'function' && Number.isFinite(event.finishedAt)
+        && event.finishedAt > 0) {
+        hooks.onFinishedAt(event.finishedAt)
+      }
       return
     }
     if (event.type === 'error') {
@@ -3124,6 +3133,11 @@ async function postExpandStream(url, body, signal, onDelta, hooks = {}) {
       const stopped = new Error('扩写已停止')
       stopped.expandStopped = true
       throw stopped
+    }
+    if (event.type === 'auto-sent') {
+      const sent = new Error('扩写结果已由宿主自动发送')
+      sent.expandAutoSent = true
+      throw sent
     }
   }
   try {
@@ -3198,6 +3212,9 @@ function createExpandController({
   let composer = null
   let autoSendTimer = null
   let autoSendDeadline = 0
+  let autoSendClaiming = false
+  let hostAutoSendCanceledJobId = ''
+  const hostAutoSendCancelTimers = new Set()
   let configLoaded = false
   let configLoading = false
   let sessionLease = null
@@ -3392,6 +3409,23 @@ function createExpandController({
       const live = readComposerSnapshot()
       const draft = live && typeof live.draft === 'string' ? live.draft : ''
       if (!force && state.baseDraft !== '' && draft === '') return
+      if (force && state.phase === 'result' && state.autoSendPending && state.jobId !== '') {
+        const jobId = state.jobId
+        record.finish()
+        void observeHostAutoSend(jobId, sessionId).then((observed) => {
+          if (observed === 'sent' || observed === 'cancelled') return
+          if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId || state.jobId !== jobId) return
+          if (observed === 'unknown') {
+            stopAutoSend({ notifyHost: false })
+            patch({ error: EXPAND_AUTO_SEND_UNKNOWN_ERROR })
+            return
+          }
+          const current = readComposerSnapshot()
+          if (current) syncComposer(sessionId, current)
+          maybeResumeAutoSend()
+        })
+        return
+      }
       record.finish()
       if (live) syncComposer(sessionId, live)
       maybeResumeAutoSend()
@@ -3486,6 +3520,63 @@ function createExpandController({
     } catch { /* 取消失败由本地状态兜底,宿主任务超时回收 */ }
   }
 
+  async function postExpandAutoSend(url, payload) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      })
+      if (!response) return { kind: 'failed' }
+      if (response.status === 404 || response.status === 405) return { kind: 'unavailable' }
+      if (!response.ok) return { kind: 'failed' }
+      const data = await response.json().catch(() => null)
+      return data && typeof data === 'object' ? { kind: 'ok', data } : { kind: 'failed' }
+    } catch {
+      return { kind: 'failed' }
+    }
+  }
+
+  function clearHostAutoSendCancelTimers() {
+    for (const timer of hostAutoSendCancelTimers) clearTimeout(timer)
+    hostAutoSendCancelTimers.clear()
+  }
+
+  async function deliverHostAutoSendCancel(jobId, sessionId, attempt) {
+    const result = await postExpandAutoSend(EXPAND_AUTO_SEND_CANCEL_URL, { jobId, sessionId })
+    if (result.kind === 'unavailable') return
+    if (result.kind === 'ok') {
+      const status = result.data.state
+      if (status === 'sent') {
+        if (state.open && state.phase === 'result' && state.sessionId === sessionId
+          && state.jobId === jobId) {
+          followHostAutoSent()
+        }
+        return
+      }
+      if (status !== 'sending') return
+    }
+    if (attempt >= EXPAND_AUTO_SEND_CANCEL_ATTEMPTS) {
+      if (hostAutoSendCanceledJobId === jobId) hostAutoSendCanceledJobId = ''
+      return
+    }
+    const timer = setTimeout(() => {
+      hostAutoSendCancelTimers.delete(timer)
+      void deliverHostAutoSendCancel(jobId, sessionId, attempt + 1)
+    }, autoSendInterval)
+    hostAutoSendCancelTimers.add(timer)
+  }
+
+  function cancelHostAutoSend() {
+    const jobId = state.jobId
+    const sessionId = state.sessionId
+    if (jobId === '' || sessionId === '') return
+    if (hostAutoSendCanceledJobId === jobId) return
+    hostAutoSendCanceledJobId = jobId
+    void deliverHostAutoSendCancel(jobId, sessionId, 1)
+  }
+
   function clearAutoSendTimer() {
     if (autoSendTimer !== null) {
       clearTimeout(autoSendTimer)
@@ -3494,8 +3585,9 @@ function createExpandController({
     autoSendDeadline = 0
   }
 
-  function stopAutoSend() {
+  function stopAutoSend({ notifyHost = true } = {}) {
     clearAutoSendTimer()
+    if (notifyHost) cancelHostAutoSend()
     if (state.autoSendRemainingMs !== 0 || state.autoSendPending) {
       patch({ autoSendRemainingMs: 0, autoSendPending: false })
     }
@@ -3525,17 +3617,124 @@ function createExpandController({
   function autoSendTick() {
     autoSendTimer = null
     if (!state.open || autoSendDeadline === 0) return
-    if (!canAutoSendNow()) {
-      stopAutoSend()
+    const remaining = autoSendDeadline - Date.now()
+    if (remaining > 0) {
+      if (!canAutoSendNow()) {
+        stopAutoSend()
+        return
+      }
+      patch({ autoSendRemainingMs: remaining })
+      autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, remaining))
       return
     }
-    const remaining = autoSendDeadline - Date.now()
-    if (remaining <= 0) {
+    void claimAndAutoSend()
+  }
+
+  async function observeHostAutoSend(jobId, sessionId) {
+    const result = await postExpandAutoSend(EXPAND_AUTO_SEND_CLAIM_URL, { jobId, sessionId, peek: true })
+    if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId || state.jobId !== jobId) {
+      return 'cancelled'
+    }
+    if (result.kind === 'unavailable') return 'unsupported'
+    if (result.kind === 'failed') return 'failed'
+    const status = result.data
+    if (status.owner === 'host' && (status.state === 'sent' || status.state === 'sending')) {
+      followHostAutoSent()
+      return 'sent'
+    }
+    if (status.state === 'unknown') return 'unknown'
+    return 'not-sent'
+  }
+
+  function scheduleAutoSendConfirmRetry(jobId, sessionId) {
+    if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId
+      || state.jobId !== jobId || !state.autoSendPending) return
+    if (autoSendDeadline > 0 && Date.now() > autoSendDeadline + EXPAND_AUTO_SEND_CONFIRM_WINDOW_MS) {
+      patch({
+        error: EXPAND_AUTO_SEND_UNKNOWN_ERROR,
+        autoSendRemainingMs: 0,
+        autoSendPending: false,
+      })
+      return
+    }
+    if (autoSendTimer !== null) return
+    autoSendTimer = setTimeout(autoSendTick, autoSendInterval)
+  }
+
+  async function claimAndAutoSend() {
+    if (autoSendClaiming) return
+    const jobId = state.jobId
+    const sessionId = state.sessionId
+    if (jobId === '') {
+      if (!canAutoSendNow()) {
+        stopAutoSend()
+        return
+      }
       send({ automatic: true })
       return
     }
-    patch({ autoSendRemainingMs: remaining })
-    autoSendTimer = setTimeout(autoSendTick, Math.min(autoSendInterval, remaining))
+    autoSendClaiming = true
+    try {
+      if (!canAutoSendNow()) {
+        const observed = await observeHostAutoSend(jobId, sessionId)
+        if (observed === 'sent' || observed === 'cancelled') return
+        if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId || state.jobId !== jobId) return
+        if (observed === 'unknown') {
+          stopAutoSend({ notifyHost: false })
+          patch({ error: EXPAND_AUTO_SEND_UNKNOWN_ERROR })
+          return
+        }
+        stopAutoSend()
+        return
+      }
+      const result = await postExpandAutoSend(EXPAND_AUTO_SEND_CLAIM_URL, { jobId, sessionId })
+      if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId || state.jobId !== jobId) {
+        return
+      }
+      if (result.kind === 'unavailable') {
+        send({ automatic: true })
+        return
+      }
+      if (result.kind === 'failed') {
+        scheduleAutoSendConfirmRetry(jobId, sessionId)
+        return
+      }
+      const claim = result.data
+      if (claim.owner === 'host'
+        && (claim.state === 'sent' || claim.state === 'sending')) {
+        followHostAutoSent()
+        return
+      }
+      if (claim.owner === 'none') {
+        stopAutoSend({ notifyHost: false })
+        if (claim.state === 'unknown') patch({ error: EXPAND_AUTO_SEND_UNKNOWN_ERROR })
+        return
+      }
+      if (!state.autoSendPending || autoSendDeadline === 0) return
+      send({ automatic: true })
+    } finally {
+      autoSendClaiming = false
+    }
+  }
+
+  function clearAutoSentDraft() {
+    if (composer === null) return
+    const live = readComposerSnapshot()
+    const draft = live && typeof live.draft === 'string' ? live.draft : null
+    if (draft === null || draft === '') return
+    if (draft !== state.baseDraft && expandDraftKey(draft) !== expandDraftKey(state.baseDraft)) return
+    const writer = composer.input || composer.inputActions
+    if (!writer || typeof writer.setDraft !== 'function') return
+    try {
+      writer.setDraft('')
+    } catch { /* 宿主输入面已失效,不影响清理 */ }
+  }
+
+  function followHostAutoSent() {
+    clearAutoSendTimer()
+    clearRestoreDraftWatch()
+    clearAutoSentDraft()
+    close(true)
   }
 
   function startAutoSend(delayMs = autoSendDelay) {
@@ -3544,6 +3743,7 @@ function createExpandController({
     if (!canAutoSendNow()) {
       // 输入面尚未接入时保留自动发送意图,等目标输入可用后重试;已接入但被拦截则取消
       if (composer !== null && (state.autoSendRemainingMs !== 0 || state.autoSendPending)) {
+        cancelHostAutoSend()
         patch({ autoSendRemainingMs: 0, autoSendPending: false })
       }
       return false
@@ -3905,7 +4105,10 @@ function createExpandController({
   function close(focusComposer = false) {
     const jobId = state.jobId
     const sessionId = state.sessionId
-    if (state.phase === 'expanding' && jobId !== '') cancelRemoteJob(jobId)
+    if (jobId !== '') {
+      if (state.phase === 'expanding') cancelRemoteJob(jobId)
+      cancelHostAutoSend()
+    }
     requestSeq += 1
     modelCatalogSeq += 1
     modelWriteSeq += 1
@@ -3994,7 +4197,14 @@ function createExpandController({
       abort.abort()
     }, requestTimeoutMs)
     const body = { sessionId: state.sessionId, original: state.original, jobId }
+    const hasAttachments = state.baselineAttachmentIds.length > 0 || state.expectedAttachmentCount > 0
+    body.hostAutoSend = !hasAttachments && !state.composerResourcesChanged
+    const referenceTexts = state.references
+      .map((item) => (item && typeof item.clipboardText === 'string' ? item.clipboardText : ''))
+      .filter((text) => text !== '')
+    if (referenceTexts.length > 0) body.references = referenceTexts
     if (state.style !== EXPAND_DEFAULT_STYLE) body.style = state.style
+    let finishedAt = 0
     postExpandStream(EXPAND_URL, body, abort.signal, (delta) => {
       if (seq !== requestSeq || !state.open || state.phase !== 'expanding') return
       partial += delta
@@ -4004,25 +4214,33 @@ function createExpandController({
         if (seq !== requestSeq || !state.open || id === state.jobId) return
         patch({ jobId: id })
       },
+      onFinishedAt: (value) => { finishedAt = value },
     })
       .then((text) => {
         if (seq !== requestSeq || !state.open) return
         if (requestAbort === abort) requestAbort = null
         patch({
           phase: 'result', result: text, error: '', resultStale: false, stopped: false,
-          showResult: true, jobId: '', autoSendPending: true,
+          showResult: true, autoSendPending: true,
           ...(options.resume ? {} : {
             focusTarget: 'result', focusSeq: state.focusSeq + 1, focusReason: 'result',
           }),
         })
         persistNow()
-        startAutoSend()
+        const delay = finishedAt > 0
+          ? Math.max(0, finishedAt + autoSendDelay - Date.now())
+          : autoSendDelay
+        startAutoSend(delay)
       })
       .catch((error) => {
         if (pageSuspended) return
         if (seq !== requestSeq || !state.open) return
         if (requestAbort === abort) requestAbort = null
         if (abort.signal.aborted && !timedOut) return
+        if (error && error.expandAutoSent === true) {
+          followHostAutoSent()
+          return
+        }
         if (error && error.expandStopped === true) {
           patch({
             phase: 'failed', stopped: true, error: '', result: partial || fallbackResult,
@@ -4031,6 +4249,7 @@ function createExpandController({
           })
           return
         }
+        if (!timedOut && state.jobId !== '') cancelHostAutoSend()
         patch({
           phase: 'failed',
           result: partial || fallbackResult,
@@ -4053,7 +4272,8 @@ function createExpandController({
       patch({ error: '请输入原文' })
       return
     }
-    if (state.jobId !== '') cancelRemoteJob(state.jobId)
+    // 结果态旧任务已完成,取消待发送由 stopAutoSend 通知;运行态才需要中止模型任务
+    if (state.phase === 'expanding' && state.jobId !== '') cancelRemoteJob(state.jobId)
     const jobId = newExpandJobId()
     patch({
       phase: 'expanding', result: '', error: '', showResult: true, resultStale: false,
@@ -4093,9 +4313,64 @@ function createExpandController({
     return true
   }
 
+  function shouldConfirmHostBeforeManualSend() {
+    return state.open && state.phase === 'result' && state.jobId !== ''
+      && state.autoSendPending && autoSendDeadline > 0 && Date.now() >= autoSendDeadline
+  }
+
+  async function confirmHostThenManualSend(options) {
+    if (autoSendClaiming) return
+    const jobId = state.jobId
+    const sessionId = state.sessionId
+    if (!state.open || state.phase !== 'result' || jobId === '' || sessionId === '') return
+    autoSendClaiming = true
+    try {
+      const result = await postExpandAutoSend(EXPAND_AUTO_SEND_CLAIM_URL, { jobId, sessionId })
+      if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId
+        || state.jobId !== jobId) {
+        return
+      }
+      if (result.kind === 'failed') {
+        patch({ error: '无法确认宿主自动发送状态,请稍后重试发送' })
+        scheduleAutoSendConfirmRetry(jobId, sessionId)
+        return
+      }
+      if (result.kind === 'ok') {
+        const claim = result.data
+        if (claim.owner === 'host' && (claim.state === 'sent' || claim.state === 'sending')) {
+          followHostAutoSent()
+          return
+        }
+        if (claim.owner === 'none' && claim.state === 'unknown') {
+          patch({ error: EXPAND_AUTO_SEND_UNKNOWN_ERROR })
+          scheduleAutoSendConfirmRetry(jobId, sessionId)
+          return
+        }
+      }
+      stopAutoSend({ notifyHost: false })
+      dispatchSend(options)
+    } finally {
+      autoSendClaiming = false
+    }
+  }
+
   function send(options) {
     const automatic = Boolean(options && options.automatic)
+    if (!automatic && shouldConfirmHostBeforeManualSend()) {
+      if (autoSendClaiming) return false
+      if (autoSendTimer !== null) {
+        clearTimeout(autoSendTimer)
+        autoSendTimer = null
+      }
+      void confirmHostThenManualSend(options)
+      return true
+    }
     stopAutoSend()
+    return dispatchSend(options)
+  }
+
+  function dispatchSend(options) {
+    const automatic = Boolean(options && options.automatic)
     if (!state.open || state.phase !== 'result' || state.result.trim() === '') return false
     if (automatic && state.resultStale) return false
     if (!refreshComposerGuard() || state.composerChanged || state.composerResourcesChanged || state.composerPhase !== 'plain') return false
@@ -4187,14 +4462,17 @@ function createExpandController({
     const missingJob = phase === 'expanding' && persistedJobId === ''
     if (missingJob) phase = 'failed'
     if (phase === 'result' && result.trim() === '') phase = 'draft'
-    const jobId = phase === 'expanding' ? persistedJobId : ''
+    const jobId = phase === 'expanding' || phase === 'result' ? persistedJobId : ''
     boundSessionId = sessionId
+    hostAutoSendCanceledJobId = ''
+    clearHostAutoSendCancelTimers()
     requestSeq += 1
     modelCatalogSeq += 1
     modelWriteSeq += 1
     abortInFlight()
     stopModelWatch()
     clearAutoSendTimer()
+    clearHostAutoSendCancelTimers()
     clearRestoreDraftWatch()
     const persistedDueAt = typeof persisted.autoSendDueAt === 'number'
       && Number.isFinite(persisted.autoSendDueAt) && persisted.autoSendDueAt > 0
