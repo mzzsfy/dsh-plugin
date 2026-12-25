@@ -9292,6 +9292,7 @@ ${confirmOverwriteText({
       const BALL_SIZE = 44;
       const BALL_SIDE = { LEFT: "left", RIGHT: "right" };
       const VIEWPORT_MARGIN = 16;
+      const BALL_SNAP_THRESHOLD = 10;
       const PANEL_WIDTH = 760;
       const LIST_MIN_WIDTH = 220;
       const LOG_MIN_WIDTH = 340;
@@ -14631,9 +14632,23 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const y = Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE));
         return { x, y };
       }
-      function refitBall(pos) {
-        const x = Math.min(Math.max(pos.x, 0), Math.max(0, window.innerWidth - BALL_SIZE));
-        const y = Math.min(Math.max(pos.y, 0), Math.max(0, window.innerHeight - BALL_SIZE));
+      function settleBall(pos, viewport = null) {
+        const width = Math.max(0, viewport === null ? window.innerWidth : viewport.width);
+        const height = Math.max(0, viewport === null ? window.innerHeight : viewport.height);
+        const clamped = clampBall(pos, { width, height });
+        const leftGap = clamped.x;
+        const rightGap = width - (clamped.x + BALL_SIZE);
+        const nearLeft = leftGap <= BALL_SNAP_THRESHOLD;
+        const nearRight = rightGap <= BALL_SNAP_THRESHOLD;
+        if (nearLeft === false && nearRight === false) return { ball: clamped, side: null };
+        const side = nearLeft === true && nearRight === true ? snapSideOf(clamped, { width, height }) : nearLeft === true ? BALL_SIDE.LEFT : BALL_SIDE.RIGHT;
+        return { ball: snapBall(clamped, { width, height }, side), side };
+      }
+      function refitBall(pos, viewport = null) {
+        const width = viewport === null ? window.innerWidth : viewport.width;
+        const height = viewport === null ? window.innerHeight : viewport.height;
+        const x = Math.min(Math.max(pos.x, 0), Math.max(0, width - BALL_SIZE));
+        const y = Math.min(Math.max(pos.y, 0), Math.max(0, height - BALL_SIZE));
         return { x, y };
       }
       function badgeSideOf(ball, width = BADGE_WIDTH) {
@@ -14688,7 +14703,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const ballBadgeOf = (data) => storeCorruptedOf(data) !== null ? { unknown: true, count: 0 } : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === "running").length };
       const BALL_PHASE = { INITIAL: "initial", PLACED: "placed" };
       function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
-        return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : snapBall(current, null, side);
+        if (phase === BALL_PHASE.INITIAL) return defaultBallPosition();
+        return side === null ? refitBall(current) : snapBall(current, null, side);
       }
       function ballOnGesture(phase) {
         return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase;
@@ -14709,7 +14725,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (typeof raw !== "string") return null;
           const saved = JSON.parse(raw);
           if (saved === null || typeof saved !== "object" || Array.isArray(saved)) return null;
-          if (saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null;
+          if (saved.side !== null && saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null;
           if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null;
           return { x: saved.x, y: saved.y, side: saved.side };
         } catch {
@@ -14719,6 +14735,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function restoreBallPlacement(storage, viewport) {
         const saved = readBallPlacement(storage);
         if (saved === null) return null;
+        if (saved.side === null) return { ball: refitBall(saved, viewport), side: null };
         return { ball: snapBall(saved, viewport, saved.side), side: saved.side };
       }
       function writeBallPlacement(storage, ball, side) {
@@ -14886,13 +14903,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (!drag.moved) return;
           ballPhaseRef.current = ballOnGesture(ballPhaseRef.current);
           const viewport = { width: window.innerWidth, height: window.innerHeight };
-          const side = snapSideOf(ballRef.current, viewport);
-          ballSideRef.current = side;
-          const settled = snapBall(ballRef.current, viewport, side);
-          ballRef.current = settled;
-          ballCommittedRef.current = settled;
-          setBall(settled);
-          writeBallPlacement(ballStorageOf(), settled, side);
+          const settled = settleBall(ballRef.current, viewport);
+          ballSideRef.current = settled.side;
+          ballRef.current = settled.ball;
+          ballCommittedRef.current = settled.ball;
+          setBall(settled.ball);
+          writeBallPlacement(ballStorageOf(), settled.ball, settled.side);
           suppressClickRef.current = Date.now();
         }, []);
         const onBallClick = useCallback(() => {
@@ -15120,6 +15136,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           clampBall,
           snapSideOf,
           snapBall,
+          settleBall,
           refitBall,
           badgeSideOf,
           badgePlacementOf,
@@ -15132,6 +15149,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           ballOnGesture,
           DRAG_CLICK_MS,
           BALL_SIZE,
+          BALL_SNAP_THRESHOLD,
           VIEWPORT_MARGIN,
           BADGE_WIDTH,
           BADGE_WIDE_WIDTH,

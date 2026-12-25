@@ -133,7 +133,7 @@ test('悬浮球:拖到左半屏松手后吸附左边缘，且不误触展开', a
   const { BALL_SIZE } = plugin.exports.__testing
   const ball = plugin.document.querySelector('.rd-ball')
   const top = Number.parseFloat(ball.style.top)
-  await dragBall(plugin, ball, -1200, -300)
+  await dragBall(plugin, ball, -1300, -300)
   assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
   assert.equal(Number.parseFloat(ball.style.top), top - 300)
   assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '拖动松手不误触展开')
@@ -154,20 +154,52 @@ test('悬浮球:拖动首帧从半隐位置连续跟手', async (t) => {
   assert.equal(Number.parseFloat(ball.style.left), 1280 - BALL_SIZE / 2, '松手后仍吸在右边缘')
 })
 
-test('悬浮球:拖到右半屏松手后吸附右边缘', async (t) => {
+test('悬浮球:拖到右边缘附近松手后吸附右边缘', async (t) => {
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const { BALL_SIZE } = plugin.exports.__testing
   const ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, -300)
+  await dragBall(plugin, ball, -1300, -300)
   assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
-  await dragBall(plugin, ball, 1200, 0)
+  await dragBall(plugin, ball, 1300, 0)
   assert.equal(Number.parseFloat(ball.style.left), 1280 - BALL_SIZE / 2)
+})
+
+test('悬浮球:落点在中间时松手不吸附，自由落点持久化并在缩容时夹进视口', async (t) => {
+  const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
+  const { BALL_SIZE, BALL_STORAGE_KEY } = plugin.exports.__testing
+  const ball = plugin.document.querySelector('.rd-ball')
+  const top = Number.parseFloat(ball.style.top)
+  await dragBall(plugin, ball, -600, -200)
+  const free = { x: 1280 - BALL_SIZE / 2 - 600, y: top - 200, side: null }
+  assert.equal(Number.parseFloat(ball.style.left), free.x, '中间落点保持原地')
+  assert.equal(Number.parseFloat(ball.style.top), free.y, '纵向位置保持')
+  assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '自由落点松手不误触展开')
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem(BALL_STORAGE_KEY)),
+    free,
+    '自由落点用空侧边写入存储',
+  )
+
+  const stored = storageSnapshot(plugin)
+  await plugin.dispose()
+  const reloaded = await mountCollapsed(t, { width: 1280, height: 800, initialStorage: stored })
+  const reloadedBall = reloaded.document.querySelector('.rd-ball')
+  assert.equal(Number.parseFloat(reloadedBall.style.left), free.x, '刷新后恢复自由横向落点')
+  assert.equal(Number.parseFloat(reloadedBall.style.top), free.y, '刷新后恢复纵向位置')
+  await resize(reloaded, 640, 320)
+  assert.equal(Number.parseFloat(reloadedBall.style.left), 640 - BALL_SIZE, '缩容后自由落点夹进视口，不吸回边缘')
+  assert.equal(Number.parseFloat(reloadedBall.style.top), 320 - BALL_SIZE, '缩容后纵向夹进视口')
+  assert.deepEqual(
+    JSON.parse(reloaded.dom.window.localStorage.getItem(BALL_STORAGE_KEY)),
+    { x: 640 - BALL_SIZE, y: 320 - BALL_SIZE, side: null },
+    '夹取后的自由落点写回存储',
+  )
 })
 
 test('悬浮球:拖动松手后的派生 click 不展开，下一次点击照常展开', async (t) => {
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, -300)
+  await dragBall(plugin, ball, -1300, -300)
   await plugin.click(ball)
   assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '松开后紧跟的 click 被吃掉')
   await plugin.click(ball)
@@ -178,7 +210,7 @@ test('悬浮球:拖拽中 pointercancel 回退已提交侧边，随后缩放仍�
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const { BALL_SIZE } = plugin.exports.__testing
   const ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, 0)
+  await dragBall(plugin, ball, -1300, 0)
   assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
   const left = Number.parseFloat(ball.style.left)
   const top = Number.parseFloat(ball.style.top)
@@ -193,7 +225,7 @@ test('悬浮球:拖拽中 pointercancel 回退已提交侧边，随后缩放仍�
 test('悬浮球:拖拽中窗口 blur 回退已提交落点', async (t) => {
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, 0)
+  await dragBall(plugin, ball, -1300, 0)
   const left = Number.parseFloat(ball.style.left)
   const top = Number.parseFloat(ball.style.top)
   await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: 10, clientY: top + 10 })
@@ -209,7 +241,7 @@ test('悬浮球:拖拽中窗口 blur 回退已提交落点', async (t) => {
 test('悬浮球:拖拽中 lostpointercapture 回退已提交落点', async (t) => {
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, 0)
+  await dragBall(plugin, ball, -1300, 0)
   const left = Number.parseFloat(ball.style.left)
   const top = Number.parseFloat(ball.style.top)
   await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: 10, clientY: top + 10 })
@@ -223,7 +255,7 @@ test('悬浮球:左侧吸附后跨面板开合与缩放仍保持左侧', async (
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const { BALL_SIZE, DRAG_CLICK_MS } = plugin.exports.__testing
   let ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, 0)
+  await dragBall(plugin, ball, -1300, 0)
   const top = Number.parseFloat(ball.style.top)
   assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
   await new Promise(resolve => setTimeout(resolve, DRAG_CLICK_MS + 20))
@@ -241,7 +273,7 @@ test('悬浮球:视口缩放后仍贴原侧边并夹住纵向位置', async (t) 
   const plugin = await mountCollapsed(t, { width: 1280, height: 800 })
   const { BALL_SIZE } = plugin.exports.__testing
   const ball = plugin.document.querySelector('.rd-ball')
-  await dragBall(plugin, ball, -1200, 0)
+  await dragBall(plugin, ball, -1300, 0)
   await resize(plugin, 900, 600)
   assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
   assert.equal(Number.parseFloat(ball.style.top), 600 - BALL_SIZE)
@@ -258,9 +290,9 @@ test('悬浮球:拖动松手才写入位置与侧边，刷新后按存储恢复'
   const startX = left + 10
   const startY = top + 10
   await dispatch(plugin, ball, 'pointerdown', { pointerId: HANDLE, clientX: startX, clientY: startY })
-  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: startX - 1200, clientY: startY - 300 })
+  await dispatch(plugin, ball, 'pointermove', { pointerId: HANDLE, clientX: startX - 1300, clientY: startY - 300 })
   assert.equal(storage.getItem(BALL_STORAGE_KEY), null, '拖动中不逐帧写存储')
-  await dispatch(plugin, ball, 'pointerup', { pointerId: HANDLE, clientX: startX - 1200, clientY: startY - 300, button: 0 })
+  await dispatch(plugin, ball, 'pointerup', { pointerId: HANDLE, clientX: startX - 1300, clientY: startY - 300, button: 0 })
   const committed = { x: -BALL_SIZE / 2, y: top - 300, side: 'left' }
   assert.deepEqual(JSON.parse(storage.getItem(BALL_STORAGE_KEY)), committed, '松手提交吸附后的坐标与侧边')
 
@@ -319,7 +351,7 @@ test('悬浮球:坏存储回默认右侧半隐，拖动后覆盖为合法落点'
   const ball = plugin.document.querySelector('.rd-ball')
   assert.equal(Number.parseFloat(ball.style.left), 1280 - BALL_SIZE / 2)
   assert.equal(Number.parseFloat(ball.style.top), 800 - BALL_SIZE - VIEWPORT_MARGIN)
-  await dragBall(plugin, ball, -1200, -300)
+  await dragBall(plugin, ball, -1300, -300)
   assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2)
   assert.deepEqual(
     JSON.parse(plugin.dom.window.localStorage.getItem(BALL_STORAGE_KEY)),
@@ -337,7 +369,7 @@ test('悬浮球:写入存储抛错不中断拖动与吸附', async (t) => {
   const originalSetItem = proto.setItem
   proto.setItem = () => { throw new Error('quota') }
   try {
-    await dragBall(plugin, ball, -1200, -300)
+    await dragBall(plugin, ball, -1300, -300)
     assert.equal(Number.parseFloat(ball.style.left), -BALL_SIZE / 2, '存储失败仍贴左边缘')
     assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '存储失败不误触展开')
   } finally {

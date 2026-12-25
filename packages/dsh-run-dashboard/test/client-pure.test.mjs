@@ -162,7 +162,7 @@ test('几何:完全在屏内的落点原样保留,拖动不做任何吸附', asy
   }
 })
 
-test('几何:松手后按球心吸附最近左右边缘，只露半圆', async () => {
+test('几何:强制吸附按球心选择最近左右边缘，只露半圆', async () => {
   const width = 1516
   const height = 1058
   const { tests } = await loadViewport(width, height)
@@ -175,6 +175,42 @@ test('几何:松手后按球心吸附最近左右边缘，只露半圆', async (
   assert.equal(right.x + size / 2, width, '球心落在右边界')
   assert.deepEqual(tests.snapBall({ x: 1200, y: 300 }, null, 'left'), left, '已记住的侧边优先于球心距离')
   assert.deepEqual(tests.snapBall({ x: width / 2 - size / 2, y: 300 }), right, '球心正好居中时落在右侧')
+})
+
+test('几何:松手落点距左右边缘不超过阈值才吸附，否则保持自由落点', async () => {
+  const width = 1516
+  const height = 1058
+  const { tests } = await loadViewport(width, height)
+  const size = tests.BALL_SIZE
+  const threshold = tests.BALL_SNAP_THRESHOLD
+  assert.equal(threshold, 10)
+  assert.deepEqual(
+    tests.settleBall({ x: threshold, y: 300 }),
+    { ball: { x: -size / 2, y: 300 }, side: 'left' },
+    '距左边缘正好达到阈值仍吸附',
+  )
+  assert.deepEqual(
+    tests.settleBall({ x: threshold + 1, y: 300 }),
+    { ball: { x: threshold + 1, y: 300 }, side: null },
+    '超过阈值保持自由落点',
+  )
+  const rightEdge = width - size - threshold
+  assert.deepEqual(
+    tests.settleBall({ x: rightEdge, y: 300 }),
+    { ball: { x: width - size / 2, y: 300 }, side: 'right' },
+    '距右边缘正好达到阈值仍吸附',
+  )
+  assert.deepEqual(
+    tests.settleBall({ x: rightEdge - 1, y: 300 }),
+    { ball: { x: rightEdge - 1, y: 300 }, side: null },
+    '超过阈值保持自由落点',
+  )
+  assert.deepEqual(
+    tests.settleBall({ x: width / 2, y: height + 50 }),
+    { ball: { x: width / 2, y: height - size }, side: null },
+    '自由落点纵向仍夹在视口内',
+  )
+  assert.equal(tests.settleBall({ x: -size / 2, y: 300 }).side, 'left', '半隐球仍贴左边缘')
 })
 
 test('几何:吸附保留纵向位置并夹在视口内，过窄视口不回退到更深的负坐标', async () => {
@@ -218,9 +254,16 @@ test('几何:视口缩放保持已选侧边，初始阶段回到默认右侧半�
     { x: 900 - size / 2, y: 600 - size - tests.VIEWPORT_MARGIN },
     '初始阶段跟随布局回到默认右侧半隐',
   )
+  window.innerWidth = 900
+  window.innerHeight = 600
+  assert.deepEqual(
+    tests.ballOnResize(tests.BALL_PHASE.PLACED, { x: 950, y: 650 }, null),
+    { x: 900 - size, y: 600 - size },
+    '自由落点缩放时夹进可视区，不吸回边缘',
+  )
 })
 
-test('持久化:坏 JSON 与字段缺失回退为空，合法落点按当前视口重新吸附', async () => {
+test('持久化:坏 JSON 与字段缺失回退为空，吸附落点按视口重算、自由落点夹进可视区', async () => {
   const key = 'dsh-run-dashboard:ball-position'
   const store = (raw) => ({ getItem: (name) => (name === key ? raw : null) })
   const { tests } = await loadViewport(1516, 1058)
@@ -256,6 +299,18 @@ test('持久化:坏 JSON 与字段缺失回退为空，合法落点按当前视�
     tests.restoreBallPlacement(store(valid), { width: 400, height: 100 }),
     { ball: { x: -tests.BALL_SIZE / 2, y: 100 - tests.BALL_SIZE }, side: 'left' },
     '旧纵向坐标超出当前视口时夹回可视范围',
+  )
+  const free = JSON.stringify({ x: 700, y: 400, side: null })
+  assert.deepEqual(tests.readBallPlacement(store(free)), { x: 700, y: 400, side: null }, '自由落点用空侧边存储')
+  assert.deepEqual(
+    tests.restoreBallPlacement(store(free), { width: 1516, height: 1058 }),
+    { ball: { x: 700, y: 400 }, side: null },
+    '恢复自由落点时不强行吸附',
+  )
+  assert.deepEqual(
+    tests.restoreBallPlacement(store(free), { width: 500, height: 300 }),
+    { ball: { x: 500 - tests.BALL_SIZE, y: 300 - tests.BALL_SIZE }, side: null },
+    '自由落点恢复时按当前视口夹进可视区',
   )
 })
 
