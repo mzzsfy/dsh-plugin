@@ -554,11 +554,22 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
       [...panel.querySelectorAll('[data-role="scan-group"][data-group-type="language"]')].map(node => node.dataset.kind),
       ['node', 'python'],
     )
-    assert.equal(panel.querySelector('[data-scan-checkbox="node:app"]').checked, true)
+    const addableInput = panel.querySelector('[data-scan-checkbox="node:app"]')
+    const addableLabel = addableInput.closest('label')
+    const addableCheck = addableInput.closest('.rd-editor__scan-item-check')
+    assert.equal(addableInput.checked, true)
+    assert.equal(addableInput.className, 'rd-editor__scan-item-checkbox')
+    assert.ok(addableCheck !== null, '条目勾选使用复选框槽位')
+    assert.equal(addableInput.nextElementSibling.className, 'rd-editor__scan-item-box', '复选框显示方形选框而不是开关轨道')
+    assert.equal(addableLabel.classList.contains('rd-editor__scan-item'), true)
+    assert.equal(addableLabel.classList.contains('rd-switch'), false, '条目不再是开关')
+    assert.equal(addableLabel.querySelector('.rd-switch__track, .rd-switch__thumb'), null)
     assert.equal(panel.querySelector('[data-scan-checkbox="py:svc"]').checked, false)
     assert.equal(panel.querySelector('[data-scan-checkbox="py:svc"]').disabled, false)
-    assert.equal(panel.querySelector('[data-scan-checkbox="node:old"]'), null, '已在看板中的行不渲染开关')
+    assert.equal(panel.querySelector('[data-scan-checkbox="node:old"]'), null, '已在看板中的行不渲染勾选框')
     assert.equal(panel.querySelector('[data-scan-key="node:old"]').classList.contains('rd-editor__scan-item--existing'), true)
+    assert.ok(panel.querySelector('[data-scan-key="node:old"] .rd-editor__scan-item-check--space') !== null,
+      '已在看板中的行保留同宽勾选占位以对齐标签')
     assert.match(panel.querySelector('[data-scan-key="node:old"]').textContent, /已在看板中/)
     assert.match(panel.querySelector('[data-role="scan-group"][data-kind="node"]').textContent, /npm run dev/)
     assert.equal(panel.querySelector('[data-scan-key="node:app"] [data-role="scan-command"]').textContent,
@@ -582,6 +593,8 @@ test('扫描面板:分组、状态、勾选与禁用、命令与来源、按钮'
     }
     await click('[data-scan-checkbox="py:svc"]')
     assert.deepEqual(view.calls.at(-1), ['scan-toggle', 'py:svc', true])
+    await view.React.act(async () => addableLabel.click())
+    assert.deepEqual(view.calls.at(-1), ['scan-toggle', 'node:app', false], '点击条目整行同样切换复选框')
     const beforeDisabledClick = view.calls.length
     await view.React.act(async () => panel.querySelector('[data-scan-key="node:old"]').click())
     assert.equal(view.calls.length, beforeDisabledClick, '已在看板中的静态行不触发勾选')
@@ -659,6 +672,21 @@ test('扫描面板:筛选只影响显示,空匹配、清除恢复与全选文案
   }
 })
 
+test('扫描面板:缺少标识的条目显示禁用复选框,整行点击不勾选', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: triStateScanResult, selected: new Set() }) })
+    const input = view.container.querySelector('[data-scan-checkbox=""]')
+    assert.ok(input !== null, '缺少标识的条目仍显示禁用复选框')
+    assert.equal(input.disabled, true)
+    const callsBefore = view.calls.length
+    await view.React.act(async () => input.closest('.rd-editor__scan-item').click())
+    assert.equal(view.calls.length, callsBefore, '缺少标识的条目点击整行不触发勾选')
+  } finally {
+    await view.dispose()
+  }
+})
+
 test('扫描分组:语言类型与文件夹两个开关默认开启,四种组合决定树形或平铺', async () => {
   const view = await mountEditor()
   try {
@@ -681,7 +709,6 @@ test('扫描分组:语言类型与文件夹两个开关默认开启,四种组合
     assert.equal(switches().every(node => node.closest('label').classList.contains('rd-switch')
       && node.nextElementSibling.classList.contains('rd-switch__track')
       && node.nextElementSibling.firstElementChild.classList.contains('rd-switch__thumb')), true)
-
     const languageNames = () => [...panel.querySelectorAll('[data-role="scan-group"][data-group-type="language"]')]
       .map(group => group.querySelector('.rd-editor__scan-group-name').textContent)
     assert.deepEqual(languageNames(), ['Node.js', 'Python', 'Go', 'shell', '其他'])
@@ -1217,6 +1244,9 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
     }
     assert.equal(view.container.querySelector('[data-scan-checkbox="node:app"]').disabled, true)
     assert.equal(view.container.querySelector('[data-role="scan-group-checkbox"]').disabled, true)
+    const busyCalls = view.calls.length
+    await view.React.act(async () => view.container.querySelector('[data-scan-key="node:app"]').click())
+    assert.equal(view.calls.length, busyCalls, 'busy 时点击条目整行不触发勾选')
   } finally {
     await view.dispose()
   }

@@ -2859,26 +2859,36 @@ ${confirmOverwriteText({
           className: "rd-editor__scan-item rd-editor__scan-item--existing",
           "data-role": "scan-item",
           "data-scan-key": key
-        }, main);
+        }, [
+          h("span", {
+            key: "check-space",
+            className: "rd-editor__scan-item-check rd-editor__scan-item-check--space",
+            "aria-hidden": "true"
+          }),
+          main
+        ]);
       }
       return h("label", {
         key: `item-${key || index}`,
-        className: "rd-editor__scan-item rd-switch",
+        className: "rd-editor__scan-item",
         "data-role": "scan-item",
         "data-scan-key": key
       }, [
-        h("input", {
-          key: "control",
-          type: "checkbox",
-          checked: selected.has(key),
-          disabled: busy || key === "",
-          "data-scan-checkbox": key,
-          onChange: (event) => {
-            if (busy || key === "") return;
-            onToggle?.(key, event.currentTarget.checked);
-          }
-        }),
-        h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
+        h("span", { key: "check", className: "rd-editor__scan-item-check" }, [
+          h("input", {
+            key: "control",
+            type: "checkbox",
+            className: "rd-editor__scan-item-checkbox",
+            checked: selected.has(key),
+            disabled: busy || key === "",
+            "data-scan-checkbox": key,
+            onChange: (event) => {
+              if (busy || key === "") return;
+              onToggle?.(key, event.currentTarget.checked);
+            }
+          }),
+          h("span", { key: "box", className: "rd-editor__scan-item-box", "aria-hidden": "true" })
+        ]),
         main
       ]);
     };
@@ -10108,13 +10118,58 @@ ${SCAN_KIND_TONE_RULES}
 .rd-editor__scan-group-children--capped { padding-left: 0; }
 .rd-editor__scan-group-children--capped::before { display: none; }
 .rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 0; border-radius: var(--dsw-radius-sm); background: color-mix(in srgb, var(--rd-bg-muted) 70%, var(--rd-bg-panel)); color: var(--rd-text); font-size: 12px; }
-.rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
-.rd-editor__scan-item .rd-switch__track { margin-top: 3px; width: 34px; height: 19px; }
-.rd-editor__scan-item .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
-.rd-editor__scan-item input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
-.rd-editor__scan-item input:checked + .rd-switch__track { background: var(--rd-scan-active); opacity: 1; }
-.rd-editor__scan-item input:focus-visible + .rd-switch__track { outline: 2px solid var(--rd-scan-active); outline-offset: 1px; }
-.rd-editor__scan-item input:disabled + .rd-switch__track { opacity: 0.4; }
+label.rd-editor__scan-item { cursor: pointer; }
+label.rd-editor__scan-item:hover { background: var(--rd-bg-hover); }
+label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor: not-allowed; }
+.rd-editor__scan-item-check {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 20px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-editor__scan-item-check--space { cursor: default; }
+.rd-editor__scan-item-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rd-editor__scan-item-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 2px; /* 方形选框的图形圆角 */
+  background: transparent;
+  color: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  transition: background 120ms, border-color 120ms;
+}
+.rd-editor__scan-item-box::after { content: ''; position: absolute; opacity: 0; }
+.rd-editor__scan-item-checkbox:checked + .rd-editor__scan-item-box { background: var(--rd-scan-active); border-color: var(--rd-scan-active); }
+.rd-editor__scan-item-checkbox:checked + .rd-editor__scan-item-box::after {
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 1;
+}
+.rd-editor__scan-item-checkbox:focus-visible + .rd-editor__scan-item-box { outline: 2px solid var(--rd-scan-active); outline-offset: 2px; }
+.rd-editor__scan-item-checkbox:disabled { cursor: not-allowed; }
+.rd-editor__scan-item-checkbox:disabled + .rd-editor__scan-item-box { opacity: 0.5; }
 .rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .rd-editor__scan-label { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -10137,7 +10192,8 @@ ${SCAN_KIND_TONE_RULES}
 .rd-editor__scan-entry-reason { color: var(--rd-text-3); font-size: 12px; line-height: 18px; }
 @media (prefers-reduced-motion: reduce) {
   .rd-editor__scan-group-arrow::before,
-  .rd-editor__scan-group-box { transition: none; }
+  .rd-editor__scan-group-box,
+  .rd-editor__scan-item-box { transition: none; }
 }
 @media (max-width: 700px) {
   .rd-editor__scan-body { padding: 12px 16px; }

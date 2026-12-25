@@ -199,26 +199,36 @@ function scanPanelNode(h, {
         className: 'rd-editor__scan-item rd-editor__scan-item--existing',
         'data-role': 'scan-item',
         'data-scan-key': key,
-      }, main)
+      }, [
+        h('span', {
+          key: 'check-space',
+          className: 'rd-editor__scan-item-check rd-editor__scan-item-check--space',
+          'aria-hidden': 'true',
+        }),
+        main,
+      ])
     }
     return h('label', {
       key: `item-${key || index}`,
-      className: 'rd-editor__scan-item rd-switch',
+      className: 'rd-editor__scan-item',
       'data-role': 'scan-item',
       'data-scan-key': key,
     }, [
-      h('input', {
-        key: 'control',
-        type: 'checkbox',
-        checked: selected.has(key),
-        disabled: busy || key === '',
-        'data-scan-checkbox': key,
-        onChange: event => {
-          if (busy || key === '') return
-          onToggle?.(key, event.currentTarget.checked)
-        },
-      }),
-      h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+      h('span', { key: 'check', className: 'rd-editor__scan-item-check' }, [
+        h('input', {
+          key: 'control',
+          type: 'checkbox',
+          className: 'rd-editor__scan-item-checkbox',
+          checked: selected.has(key),
+          disabled: busy || key === '',
+          'data-scan-checkbox': key,
+          onChange: event => {
+            if (busy || key === '') return
+            onToggle?.(key, event.currentTarget.checked)
+          },
+        }),
+        h('span', { key: 'box', className: 'rd-editor__scan-item-box', 'aria-hidden': 'true' }),
+      ]),
       main,
     ])
   }
