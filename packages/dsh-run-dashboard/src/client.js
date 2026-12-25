@@ -95,10 +95,11 @@ window.__ModuleLoader__.load({
       search: 'M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 10l4 4',
       clear: 'M2 3h12M2 7h8M2 11h4M9 10l5 5M14 10l-5 5',
       restore: 'M6 2 2 6l4 4M2 6h8a4 4 0 0 1 0 8H7',
-      reload: 'M14 3v4h-4M14 7a6 6 0 1 0-1 5',
+      reload: 'M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33',
       close: 'M3 3l10 10M13 3 3 13',
     }
-    const toolIcon = (name) => h('svg', {
+    const toolIcon = (name, className) => h('svg', {
+      className,
       width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
       strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
     }, h('path', { d: toolPaths[name] }))
@@ -423,16 +424,19 @@ ${SCAN_KIND_TONE_RULES}
   padding: 0;
 }
 .rd-float-reload:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-float-reload[data-refresh-hint="true"] svg {
+.rd-float-reload .rd-refresh-glyph {
+  transform-box: view-box;
   transform-origin: center;
+}
+.rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph {
   animation: rd-refresh-attention 2.4s linear infinite;
 }
 @keyframes rd-refresh-attention {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from { transform: rotate(0turn); }
+  to { transform: rotate(1turn); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .rd-float-reload[data-refresh-hint="true"] svg { animation: none; color: var(--rd-accent); }
+  .rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph { animation: none; color: var(--rd-accent); }
 }
 /* 标题栏按 IDEA 工具窗口标题取形态:标题占满左侧并省略,动作区贴右 */
 .rd-float-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -5679,7 +5683,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (pageSession.editorState || pageSession.editorBusy || pageSession.deepOpen || pageSession.confirm) return
             void reload(null, { probe: true })
           },
-        }, toolIcon('reload'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
+        }, toolIcon('reload', 'rd-refresh-glyph'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
         h('span', { className: 'rd-float-title' },
           h('span', { className: 'rd-workspace__title', title: state.loaded?.path ?? '' }, state.loaded?.title ?? '没有工作区')),
         h('div', { className: 'rd-float-actions' },
