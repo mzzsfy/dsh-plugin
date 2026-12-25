@@ -18,7 +18,9 @@
       "platform": "web"
     },
     "compatibility": {
-      "dshReleases": {}
+      "dshReleases": {
+        "0.4.0-alpha.1": "compatible"
+      }
     }
   },
   "scripts": {

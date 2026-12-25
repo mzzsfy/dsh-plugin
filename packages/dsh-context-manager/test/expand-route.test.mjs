@@ -122,11 +122,11 @@ function makeCtx({
   const disposers = []
   let readSessionCalls = 0
   const settingsState = { value: settingsValue }
-  const settings = {
-    get: () => settingsState.value,
-    register: () => ({ resolved: undefined }),
-    update: async (_namespace, patch) => {
-      settingsState.value = { ...(settingsState.value || {}), ...patch }
+  const settings = { configure: () => () => {} }
+  const configRef = { get: () => settingsState.value }
+  const configEditor = {
+    async edit(_entry, change) {
+      settingsState.value = change({ ...(settingsState.value || {}) }, {})
     },
   }
   const webServer = {
@@ -136,6 +136,16 @@ function makeCtx({
     },
   }
   const sessionQuery = {
+    observeSession: async () => {
+      readSessionCalls += 1
+      if (readSessionError) throw new Error('会话读取失败')
+      return {
+        persistedEventCount: events.length,
+        cursor: events.length - 1,
+        data: { readEvents: async (_offset, limit) => events.slice(0, limit) },
+        [Symbol.dispose]() {},
+      }
+    },
     listSessions: async () => headers.map((header) => ({ header })),
     readSession: async () => {
       readSessionCalls += 1
@@ -152,6 +162,7 @@ function makeCtx({
     inject: () => {},
     get: (name) => {
       if (name === 'settings') return settings
+      if (name === 'configEditor') return configEditor
       if (name === 'llm') return llm
       if (name === 'agents') return agents
       if (name === 'webServer') return webServer
@@ -164,7 +175,7 @@ function makeCtx({
     logger: { warn() {} },
     fiber: { entry: { options: {} } },
   }
-  apply(ctx, undefined)
+  apply(ctx, configRef)
   return {
     routes,
     settingsState,

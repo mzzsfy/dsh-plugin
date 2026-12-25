@@ -38,8 +38,12 @@ test('宿主行保持 Windows 平台门控', () => {
   }
 })
 
-// Given 插件清单，When 对账宿主依赖，Then 删除预设依赖但保留最低宿主版本。
-test('清单不再依赖预设模块，宿主门槛不变化', () => {
+// Given 插件清单，When 对账宿主依赖，Then 删除预设依赖并把宿主门槛抬到裁剪后的代际。
+test('清单不再依赖预设模块，宿主门槛抬升到 0.3.0-rc.1', () => {
   assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-agent-preset'], undefined)
-  assert.equal(manifest.dsh.hostMin, '0.1.7-rc.1')
+  assert.equal(manifest.dsh.hostMin, '0.3.0-rc.1')
+  const peers = Object.entries(manifest.peerDependencies)
+    .filter(([name]) => name.startsWith('@deepseek-ai/dsh'))
+  assert.ok(peers.length > 0)
+  for (const [name, range] of peers) assert.equal(range, '>=0.3.0-rc.1', name)
 })

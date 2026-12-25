@@ -71,30 +71,18 @@ function tagsBody(tags) {
 globalThis.fetch = async () => tagsBody(MOCK_TAGS)
 
 // exits:退出证据收集器,经 dependencies.exitHost 注入——调度退出只记录,不真杀测试进程
-function makeCtx({ settingsStore, settingsAvailable = true, legacySettings = false, configEditorAvailable = true, timerAvailable = true, services = {}, dependencies = {}, installAnchor = TEST_RUNTIME_MANIFEST, hostVersionProbeAvailable = true, home, profileName = 'web', profileDir = TEST_PROFILE_DIR, exits = [], applyPlugin = apply } = {}) {
+function makeCtx({ settingsStore, settingsAvailable = true, configEditorAvailable = true, timerAvailable = true, services = {}, dependencies = {}, installAnchor = TEST_RUNTIME_MANIFEST, hostVersionProbeAvailable = true, home, profileName = 'web', profileDir = TEST_PROFILE_DIR, exits = [], applyPlugin = apply } = {}) {
   const routes = new Map()
   let tick = null
   // 条目配置桩:settingsStore 对象即 apply 入参 config(0.1.7 形态的宿主解析配置);
   // configEditor 桩经 change 合并后原样写回,模拟 loader 仅 volatile 变化的原地热更。
-  // legacy 形态下 settingsStore 别名 settings 命名空间存储,config 为空对象
-  const config = legacySettings ? {} : (settingsStore ?? {})
-  const legacyStore = legacySettings ? (settingsStore ?? {}) : {}
-  const calls = { exits: [], registered: [], disposers: [], editCalls: [], configureCalls: [], registerCalls: [], hooks: [] }
+  const config = settingsStore ?? {}
+  const calls = { exits: [], registered: [], disposers: [], editCalls: [], configureCalls: [], hooks: [] }
   const settingsService = {
     configure(presentation, owner) {
       calls.configureCalls.push({ presentation, owner })
       return () => {}
     },
-  }
-  if (legacySettings) {
-    // legacy(≤0.1.6)settings 服务方法面:register 声明命名空间,get/update 命名空间语义
-    settingsService.register = (ns, schema) => {
-      calls.registerCalls.push({ ns, schema })
-    }
-    settingsService.get = (ns) => legacyStore
-    settingsService.update = async (ns, patch) => {
-      Object.assign(legacyStore, patch)
-    }
   }
   const configEditor = {
     async edit(entry, change) {
@@ -403,6 +391,11 @@ test('Config 导出契约:根级 volatile 包装,validate 产出整节单 ref,�
   assert.deepEqual(provided.safeModeWhitelist, ['@scope/a'])
 })
 
+test('manifest:hostMin 声明现代宿主下限', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.dsh.hostMin, '0.3.0-rc.1')
+})
+
 test('0.1.7 形态:configure 关闭原生自动页,owner 为本插件 fiber', () => {
   const { ctx } = makeCtx()
   assert.deepEqual(ctx.calls.configureCalls, [{ presentation: { auto: false }, owner: ctx.fiber }])
@@ -437,17 +430,21 @@ test('0.1.7 形态:configEditor 缺失即 500,条目配置不被改动', async (
   assert.equal(store.channel, undefined)
 })
 
-test('legacy 形态:register 注册 maintain 命名空间,get 读预设,写走 settings.update', async () => {
+test('旧 settings 方法面不参与:读写仍经配置节与 configEditor', async () => {
   const store = { channel: 'next' }
-  const { ctx, routes } = makeCtx({ legacySettings: true, settingsStore: store })
-  assert.deepEqual(ctx.calls.registerCalls.map((row) => row.ns), ['maintain'])
-  assert.equal(ctx.calls.registerCalls[0].schema, Config, 'legacy register 须复用 Config 导出')
+  const { ctx, routes } = makeCtx({ settingsStore: store })
+  let legacyCalls = 0
+  const settings = ctx.get('settings')
+  settings.register = () => { legacyCalls += 1 }
+  settings.get = () => ({ channel: 'stale' })
+  settings.update = async () => { legacyCalls += 1 }
   const status = await get(routes, '/api/maintain/status')
-  assert.equal(status.payload.channel, 'next', 'legacy 形态读 settings 命名空间')
+  assert.equal(status.payload.channel, 'next', '读走 apply 入参配置节')
   const switched = await post(routes, '/api/maintain/channel', { channel: 'latest' })
   assert.equal(switched.status, 200)
   assert.equal(store.channel, 'latest')
-  assert.equal(ctx.calls.editCalls.length, 0, 'legacy 形态不得触碰 configEditor')
+  assert.equal(ctx.calls.editCalls.length, 1, '写走 configEditor')
+  assert.equal(legacyCalls, 0, 'legacy settings 方法面不得被调用')
 })
 
 test('timer 服务缺失:自动轮询降级,面板状态照常响应', async () => {
@@ -1862,7 +1859,7 @@ test('升级准备期间新回合不再挂起,提交前取消并记录', async (
   assert.deepEqual(result.stoppedWork.map((item) => item.kind + ':' + item.id), ['agent:agent-new-turn'])
 })
 
-test('升级:缺少 terminalController 时回退 legacy terminals 停止并记录', async () => {
+test('升级:缺少 terminalController 时不改走 legacy terminals', async () => {
   const terminalKills = []
   const agent = { id: 'agent-legacy', status: 'idle' }
   const legacy = {
@@ -1880,8 +1877,8 @@ test('升级:缺少 terminalController 时回退 legacy terminals 停止并记�
   })
   assert.equal((await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })).status, 200)
   const result = await waitForUpgradeResult(routes)
-  assert.deepEqual(terminalKills, [[agent, 't-legacy']])
-  assert.deepEqual(result.stoppedWork, [{ kind: 'terminal', id: 't-legacy', label: 'legacy' }])
+  assert.deepEqual(terminalKills, [])
+  assert.deepEqual(result.stoppedWork, [])
 })
 
 test('升级:停止工作服务面缺失时提交窗口不阻断,照常切槽', async () => {
@@ -3073,7 +3070,7 @@ test('受管切换接线:切换成功必经统一退出入口调度关机(源码
   assert.doesNotMatch(source, /UPGRADE_LOCK_PATH|upgradeLockStale/, '全局 tmp 锁必须整体移除')
   assert.doesNotMatch(source, /candidate-validation-unavailable/, '候选验证已落地,runner 门闩不得回归')
   // 单次意图边界:配置节 schema 与持久化写入均不得携带 autoRestart(防降级回持久开关)
-  const configSchema = source.slice(source.indexOf('export const Config'), source.indexOf('function volatileWrap'))
+  const configSchema = source.slice(source.indexOf('export const Config'), source.indexOf('function sendJson'))
   assert.ok(!configSchema.includes('autoRestart'), '自动重启不得进入持久配置节')
   assert.equal(source.match(/persistPatch\([^)]*autoRestart/g), null, '自动重启不得经 persistPatch 落盘')
   assert.match(source, /autoRestart === false/, '自动重启意图必须接入升级收尾分流')

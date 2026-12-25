@@ -1,11 +1,11 @@
-// settings 注入集成测试:apply 的 pricing 门面双形分派(legacy 方法面 / 0.1.7
-// 静态 Config + configEditor 面)。stub ctx 装载真实 src/index.js,经捕获的
+// settings 注入集成测试:apply 的 pricing 门面经静态 Config + configEditor 面激活。
+// stub ctx 装载真实 src/index.js,经捕获的
 // /api/usage-dash/pricing 路由驱动门面,验证激活与读写链路。
 
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -111,23 +111,7 @@ const invokeJson = (routes, path, { headers, payload, ...rest } = {}) =>
     ...rest,
   })
 
-// legacy 方法面桩(≤0.1.6 SettingsProvider):register/get/update/describe 命名空间语义。
-// 定价规则已移出配置节,这里只承载其余节
-function makeLegacySettings(store = {}) {
-  let revision = 0
-  return {
-    register() {},
-    get: () => store,
-    update: async (_ns, patch) => {
-      if (patch.cycle) store.cycle = { ...(store.cycle ?? {}), ...patch.cycle }
-      if (patch.minuteRetentionDays !== undefined) store.minuteRetentionDays = patch.minuteRetentionDays
-      revision += 1
-    },
-    describe: () => [{ ns: 'usage-dash', revision }],
-  }
-}
-
-// 0.1.7 形态桩:settings 无 register/get(configure/describe 在),configRef 为整节
+// Config 形态桩:settings 只有 configure/describe,configRef 为整节
 // 单 ref 桩,configEditor 桩按 entry.options.config 的当前原文整节替换写回
 function makeRc17({ configStore = {}, configEditorAvailable = true } = {}) {
   const routes = new Map()
@@ -219,7 +203,15 @@ test('Config 导出契约:根级 volatile 包装,validate 产整节单 ref,默�
   assert.deepEqual(STATS_LINE_DEFAULT_PREFS, section.statsLine, 'client/宿主出厂默认值不一致')
 })
 
-test('0.1.7 形态:定价规则读写落在 usage_pricing 域,profile 配置节不被写入', async () => {
+test('manifest:宿主下限与 dsh peer 范围同源,现代宿主路径唯一', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.dsh?.hostMin, '0.3.0-rc.1')
+  const dshPeers = Object.entries(manifest.peerDependencies ?? {}).filter(([name]) => name.startsWith('@deepseek-ai/dsh'))
+  assert.ok(dshPeers.length > 0, '必须声明 dsh peer')
+  for (const [name, range] of dshPeers) assert.equal(range, '>=0.3.0-rc.1', name)
+})
+
+test('Config 形态:定价规则读写落在 usage_pricing 域,profile 配置节不被写入', async () => {
   // Given 配置节只有零碎设置
   const rc = makeRc17({ configStore: { minuteRetentionDays: 7 } })
   apply(rc.ctx, rc.configRef)
@@ -247,7 +239,7 @@ test('0.1.7 形态:定价规则读写落在 usage_pricing 域,profile 配置节�
   assert.equal(Object.hasOwn(rc.configStore, 'pricing'), false, '配置节不得写入定价')
 })
 
-test('0.1.7 形态:GET/POST 归一重复 */* 与同模型多条无条件', async () => {
+test('Config 形态:GET/POST 归一重复 */* 与同模型多条无条件', async () => {
   // Given 定价域存量规则含两条 */* 与一个精确模型,全局组排在前面
   const globalOne = { ...RULE, model: '*/*', price: { ...RULE.price, input: 1 } }
   const globalTwo = { ...RULE, model: '*/*', price: { ...RULE.price, input: 9 } }
@@ -270,7 +262,7 @@ test('0.1.7 形态:GET/POST 归一重复 */* 与同模型多条无条件', async
   assert.deepEqual(saved.value.rules.map((item) => [item.model, item.price.input]), [['*/*', 9], ['p/m', 3]])
 })
 
-test('0.1.7 形态:configEditor 缺席不影响定价写入(规则表已脱离配置槽位)', async () => {
+test('Config 形态:configEditor 缺席不影响定价写入(规则表已脱离配置槽位)', async () => {
   // Given configEditor 服务缺席
   const rc = makeRc17({ configEditorAvailable: false })
   apply(rc.ctx, rc.configRef)
@@ -391,7 +383,7 @@ test('当前并发：只读端点遵守宿主闸门', async () => {
   assert.equal((await invoke(rc.routes, path, { method: 'GET' })).statusCode, 401)
 })
 
-test('0.1.7 形态:configure 在场即关闭原生自动页,register 缺失不抛错', () => {
+test('Config 形态:configure 在场即关闭原生自动页,register 缺失不抛错', () => {
   // Given configure 捕获桩
   const rc = makeRc17()
   const configureCalls = []
@@ -402,49 +394,6 @@ test('0.1.7 形态:configure 在场即关闭原生自动页,register 缺失不�
   // Then 关闭自动页且 owner 为本插件 fiber
   assert.equal(configureCalls.length, 1)
   assert.deepEqual(configureCalls[0].presentation, { auto: false })
-})
-
-// 独立 legacy 用例:settings 方法面照常启用其余配置,定价规则同样落独立域
-test('legacy 形态:settings 激活即门面生效,定价读写走 usage_pricing 域', async () => {
-  const routes = new Map()
-  const store = {}
-  const facility = makeFacility()
-  const settingsService = makeLegacySettings(store)
-  const pendingInjects = []
-  const ctx = {
-    fiber: { entry: { options: { name: '@mzzsfy/dsh-usage-dash' } } },
-    on() {},
-    logger: { warn() {} },
-    storageDomain: facility,
-    get(name) {
-      if (name === 'settings') return settingsService
-      return undefined
-    },
-    effect(fn) { fn() },
-    inject(_deps, fn) { pendingInjects.push(fn) },
-    webServer: {
-      register(route) {
-        routes.set(route.path, route)
-        return () => routes.delete(route.path)
-      },
-    },
-  }
-  apply(ctx, {})
-  for (const fn of pendingInjects.splice(0)) {
-    fn({ settings: settingsService, interval: () => {}, effect(f) { f() } })
-  }
-  // GET 空表
-  const read = await invoke(routes, PATH_PRICING, { method: 'GET' })
-  assert.equal(read.statusCode, 200)
-  assert.deepEqual(JSON.parse(read.body).value.rules, [])
-  // POST 合法规则落定价域,命名空间不再承载 pricing
-  const saved = await invokeJson(routes, PATH_PRICING, { payload: { rules: CONFIGURED_RULES } })
-  const savedParsed = JSON.parse(saved.body)
-  assert.equal(savedParsed.ok, true)
-  assert.deepEqual(facility.rows('usage_pricing', 'rules').get('current').rules, CONFIGURED_RULES)
-  assert.equal(store.pricing, undefined)
-  assert.deepEqual(savedParsed.value.rules, CONFIGURED_RULES)
-  assert.equal(savedParsed.value.revision, 1)
 })
 
 // —— 存量配置迁移:profile 的 pricing 节搬进定价域后从补丁删键 ——
@@ -516,7 +465,7 @@ test('降级:定价域打开失败时 GET 和 POST 均为 503', async () => {
 
 
 // —— features 与宿主投影:三个开关默认全关,开关只在 features 一节,投影到预算与哨兵 ——
-test('0.1.7 形态:features 默认全关,写入落在 features 一节,预算节不落 enabled', async () => {
+test('Config 形态:features 默认全关,写入落在 features 一节,预算节不落 enabled', async () => {
   const rc = makeRc17({ configStore: { budget: { daily: { limit: 100, action: 'warn' }, monthly: { limit: 0, action: 'warn' } } } })
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()
@@ -536,7 +485,7 @@ test('0.1.7 形态:features 默认全关,写入落在 features 一节,预算节�
   assert.deepEqual(rc.configStore.budget, { daily: { limit: 100, action: 'warn' }, monthly: { limit: 0, action: 'warn' } })
 })
 
-test('0.1.7 形态:开关写回落在 features 一节,不动预算与哨兵阈值', async () => {
+test('Config 形态:开关写回落在 features 一节,不动预算与哨兵阈值', async () => {
   const rc = makeRc17({ configStore: { budget: { daily: { limit: 50, action: 'block' } }, sentinel: { burnMultiplier: 4 } } })
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()
@@ -548,8 +497,8 @@ test('0.1.7 形态:开关写回落在 features 一节,不动预算与哨兵阈�
   assert.deepEqual(rc.configStore.sentinel, { burnMultiplier: 4 }, '哨兵阈值不被开关写入碰到')
 })
 
-// —— 计费周期门面:两代 settings 面都要能读写,未激活时 POST 拒绝 ——
-test('0.1.7 形态:计费周期写入落在 cycle 一节,GET 回包窗口跟随', async () => {
+// —— 计费周期门面:静态 Config 面可读写,未激活时 POST 拒绝 ——
+test('Config 形态:计费周期写入落在 cycle 一节,GET 回包窗口跟随', async () => {
   const rc = makeRc17()
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()
@@ -563,41 +512,7 @@ test('0.1.7 形态:计费周期写入落在 cycle 一节,GET 回包窗口跟随'
   assert.equal(parsed.value.window.from.slice(8), '15')
 })
 
-test('legacy 形态:计费周期写入经命名空间 update,GET 回读生效', async () => {
-  const routes = new Map()
-  const store = {}
-  const settingsService = makeLegacySettings(store)
-  const pendingInjects = []
-  const ctx = {
-    fiber: { entry: { options: { name: '@mzzsfy/dsh-usage-dash' } } },
-    on() {},
-    logger: { warn() {} },
-    storageDomain: makeFacility(),
-    get(name) {
-      if (name === 'settings') return settingsService
-      return undefined
-    },
-    effect(fn) { fn() },
-    inject(_deps, fn) { pendingInjects.push(fn) },
-    webServer: {
-      register(route) {
-        routes.set(route.path, route)
-        return () => routes.delete(route.path)
-      },
-    },
-  }
-  apply(ctx, {})
-  for (const fn of pendingInjects.splice(0)) {
-    fn({ settings: settingsService, interval: () => {}, effect(f) { f() } })
-  }
-  const saved = await invokeJson(routes, '/api/usage-dash/cycle', { payload: { cycle: { kind: 'rolling', days: 45 } } })
-  assert.equal(JSON.parse(saved.body).ok, true)
-  assert.deepEqual(store.cycle, { kind: 'rolling', startDay: 1, days: 45 })
-  const read = await invoke(routes, '/api/usage-dash/cycle', { method: 'GET' })
-  assert.equal(JSON.parse(read.body).value.config.kind, 'rolling')
-})
-
-test('0.1.7 形态:configEditor 缺失时计费周期 POST 拒绝而 GET 可用', async () => {
+test('Config 形态:configEditor 缺失时计费周期 POST 拒绝而 GET 可用', async () => {
   const rc = makeRc17({ configEditorAvailable: false })
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()

@@ -3362,7 +3362,7 @@ test('控制器:宿主认领暂时失败时不本地重复提交,重试收到已
   }
 })
 
-test('控制器:旧宿主无认领路由时回退客户端到期发送', async () => {
+test('控制器:认领路由不存在按失败处理,不误用本地发送', async () => {
   const harness = makeControllerHarness({
     autoSendDelayMs: 10,
     autoSendTickMs: 5,
@@ -3374,9 +3374,10 @@ test('控制器:旧宿主无认领路由时回退客户端到期发送', async (
       original: '原文', phase: 'plain', inputActions: harness.inputActions,
     })
     harness.controller.expand()
-    await waitFor(() => harness.actions.some(([kind]) => kind === 'submit'), 1500)
-    assert.deepEqual(harness.writes, ['扩写结果'])
-    assert.equal(harness.claimCalls.length, 1)
+    await waitFor(() => harness.claimCalls.length >= 1, 1500)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.deepEqual(harness.writes, [])
+    assert.equal(harness.actions.some(([kind]) => kind === 'submit'), false)
   } finally {
     harness.controller.dispose()
   }

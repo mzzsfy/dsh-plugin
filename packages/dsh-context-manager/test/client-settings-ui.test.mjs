@@ -85,8 +85,8 @@ function loadSettingsWithDom(overrides = {}) {
     throw new Error('模块表缺依赖:' + specifier)
   })
   plugin.apply(context)
-  const registration = slots.find(({ definition }) => definition.name === 'settings.plugin.item'
-    && definition.id === 'context')
+  const registration = slots.find(({ definition }) => definition.name === 'plugins.bundle.config'
+    && definition.key === '@mzzsfy/dsh-context-manager')
   assert.ok(registration, '必须注册设置卡片')
   return {
     panel: registration.component,

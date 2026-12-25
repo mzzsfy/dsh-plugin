@@ -6,11 +6,12 @@ import assert from 'node:assert/strict'
 import ShellSelectExecutor from '../src/executor.mjs'
 import { resolveConfig, assertServiceableConfig, defaultConfig } from '../src/config.mjs'
 
-test('执行器激活后挂模型工具投影', () => {
-  // Given 有模型服务；When构造执行器；Then组装事件由执行器生命周期持有。
+test('执行器激活后不再挂已失效的 assemble 投影', () => {
+  // Given 有模型服务；When 构造执行器；Then 只保留 systemPrompt 段注册。
   const { ctx, registered } = stubCtx()
   new ShellSelectExecutor(ctx, baseConfig())
-  assert.equal(registered.listeners?.filter((row) => row.name === 'system-prompt/assemble').length, 1)
+  assert.equal(registered.listeners?.filter((row) => row.name === 'system-prompt/assemble').length ?? 0, 0)
+  assert.equal(registered.promptSections.length, 1)
 })
 
 // P2:一次瞬时注册失败(第二工具注册抛错)不得留下半套工具;旧工具必须恢复,

@@ -19,7 +19,6 @@ import { matchDeny } from './denylist.mjs'
 import { candidateExists, detectCandidates, resolveEntryPath } from './resolve.mjs'
 import { classifyDenial, classifyRunnerFailure, isRunnerSpawnFailure } from './sandbox-classify.mjs'
 import { registerShellTool, registerToolDefinitions } from './tool.mjs'
-import { mountShellPromptProjection } from './prompt-projection.mjs'
 import { mountPwshTakeover } from './pwsh-takeover.mjs'
 
 export const name = 'shell-select'
@@ -147,7 +146,6 @@ export const ShellSelectExecutor = class ShellSelectExecutor extends ShellExecut
     ctx.effect(() => bindShellRefreshBridge((next) => this.refresh(next)))
     this.#registerTool()
     this.#mountPromptSection()
-    mountShellPromptProjection(ctx)
     this.markPwshTakeover = mountPwshTakeover(ctx)
   }
 

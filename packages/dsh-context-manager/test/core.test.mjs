@@ -1,4 +1,4 @@
-// core 纯函数测试:历史输入提取(G1-G3)/聚合(G4-G5)/搜索过滤/fork 错误文案/巨产物跳过线
+// core 纯函数测试:历史输入提取(G1-G3)/聚合(G4-G5)/搜索过滤/fork 错误文案
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -13,8 +13,6 @@ const {
   renamePromptItem,
   trimPrompts,
   promptsToInputs,
-  maxArtifactBytesForHost,
-  HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES,
   HISTORY_SCOPES,
   HISTORY_INPUT_LIMIT,
   HISTORY_INPUT_MAX_CHARS,
@@ -403,26 +401,6 @@ test('收藏投影:非数组与超过上限的畸形文件安全裁剪', () => {
   assert.deepEqual(promptsToInputs(undefined, { maxChars: 10 }), [])
   const items = Array.from({ length: HISTORY_PROMPTS_MAX + 5 }, (_, index) => ({ text: 'x' + index, at: index }))
   assert.equal(promptsToInputs(items, { maxChars: 10 }).length, HISTORY_PROMPTS_MAX)
-})
-
-// ── 巨产物跳过线:宿主版本黑名单 ──
-
-test('巨产物跳过线:0.1.1 与 0.1.2 系列(含 prerelease)按旧线', () => {
-  for (const version of ['0.1.1', '0.1.1-rc.2', '0.1.2', '0.1.2-rc.1', '0.1.2-alpha.2']) {
-    assert.equal(maxArtifactBytesForHost(version), HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES, version)
-  }
-})
-
-test('巨产物跳过线:0.1.3 起与未知未来版本不设线(解压有周期让出,跳过会冻结历史)', () => {
-  for (const version of ['0.1.3', '0.1.5', '0.1.5-rc.1', '0.2.0', '1.0.0']) {
-    assert.equal(maxArtifactBytesForHost(version), Infinity, version)
-  }
-})
-
-test('巨产物跳过线:版本缺失或非法保守回退旧线', () => {
-  for (const version of [null, undefined, '', 'garbage', '0.1']) {
-    assert.equal(maxArtifactBytesForHost(version), HISTORY_ALIGN_LEGACY_MAX_ARTIFACT_BYTES, String(version))
-  }
 })
 
 // ── 常量自检 ──

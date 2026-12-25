@@ -39,14 +39,12 @@ import {
   aggregateInputs,
   extractUserInputs,
   isSessionRunning,
-  maxArtifactBytesForHost,
   promptsToInputs,
   renamePromptItem,
   trimPrompts,
   reorderPrompts,
 } from './core.mjs'
 import { ensureCacheDir, listWorkspaceCachesCached, readPrompts, readWorkspaceCache, updatePrompts, updateWorkspaceCache } from './history-cache.mjs'
-import { createRequire } from 'node:module'
 import { withRouteGate } from './route-gate.mjs'
 import {
   DEFAULT_EXPAND_PROMPT,
@@ -64,8 +62,6 @@ export const name = 'dsh-context-manager'
 
 
 export const inject = ['webServer', 'agents', 'sessionQuery', 'sessionPersistence', 'sessions']
-
-const NAMESPACE = 'context'
 
 // 克隆并发拒绝文案:导出供测试断言
 export const CLONE_BUSY_MESSAGE = '已有克隆任务进行中,请等待完成'
@@ -131,17 +127,10 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('扩写模型 id,留空使用目标会话当前模型'),
 })
 
-// 0.1.7 宿主以静态 Config 导出生成设置节表单(maintain 同构);legacy 宿主经
-// settings.register 注册命名空间。根级 volatile 包装:0.1.7 下整节为 live 表单,
-// 节写经 loader 原地热更;旧宿主 schemastery 无 volatile 方法,特性检测原样返回
-export const Config = volatileWrap(SETTINGS_SCHEMA)
+// 静态 Config 导出生成设置节表单;整节 volatile,节写经 loader 原地热更
+export const Config = SETTINGS_SCHEMA.volatile()
 
-function volatileWrap(schema) {
-  return typeof schema.volatile === 'function' ? schema.volatile() : schema
-}
-
-// volatile ref 动态解包(get 协议):0.1.7 下 apply 入参 config 为整节单 ref;
-// legacy 宿主 config 为普通对象原样透传
+// volatile ref 动态解包(get 协议):apply 入参 config 可为整节单 ref 或普通对象
 function unwrapVolatile(value) {
   return typeof value?.get === 'function' ? value.get() : value
 }
@@ -170,10 +159,7 @@ function respondError(ctx, res, error) {
 }
 
 function readSettings(ctx, config) {
-  const settings = ctx.get('settings')
-  // 双形读(maintain 同构):legacy settings 命名空间 get;0.1.7+ apply 入参
-  // config 整节解包。方法面守卫兼防:服务在但缺 get 时回落默认值,防路由 handler 抛错
-  const value = settings && typeof settings.get === 'function' ? settings.get(NAMESPACE) : unwrapVolatile(config)
+  const value = unwrapVolatile(config)
   return {
     historyEnabled: !value || value.historyEnabled !== false,
     historyButtonEnabled: !value || value.historyButtonEnabled !== false,
@@ -192,16 +178,9 @@ function readSettings(ctx, config) {
   }
 }
 
-// 双形写(maintain 同构,判定延迟到使用点):legacy 方法面以 register 为准
-// (0.1.7 的 settings.update 名义在场但按命名空间找条目必败,不可作判据);
-// 0.1.7+ 走 configEditor.edit 落 profile 条目(fiber.entry,与命名空间解耦),
+// configEditor.edit 落 profile 条目(fiber.entry,与命名空间解耦),
 // 仅 volatile 字段变化时 loader 原地热更不重启。await 保证持久化完成后再读回
 async function persistToggle(ctx, patch) {
-  const settings = ctx.get('settings')
-  if (typeof settings?.register === 'function' && typeof settings?.update === 'function') {
-    await settings.update(NAMESPACE, patch)
-    return
-  }
   const editor = ctx.get('configEditor')
   const entry = ctx.fiber?.entry
   if (!editor || typeof editor.edit !== 'function' || !entry) throw new Error('宿主设置服务不可用')
@@ -356,33 +335,6 @@ export function apply(ctx, config) {
   // 缺省从宿主 home 派生(DSH_HOME 即 .dsh 根,rs-workflow 同构)
   const cacheDir = process.env.DSH_HISTORY_CACHE_DIR
     || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'historyPrompt')
-  // 巨产物跳过线按宿主版本黑名单取值:0.1.1/0.1.2 解压实现无周期让出从严 8MiB,
-  // 其余宿主不设线(解压有周期让出,跳过会让超大会话历史永久冻结)。运行宿主
-  // 清单经 require 链解析(插件随宿主树部署时经 import.meta.url 命中,profile
-  // junction 部署时改从 process.execPath 解析),探测失败按黑名单保守回退旧线。
-  // 激活时求值一次即冻结,热路径只读值;宿主热升级后重启生效
-  const maxArtifactBytes = resolveMaxArtifactBytes()
-  function resolveMaxArtifactBytes() {
-    // 测试经 env 注入宿主版本,与 DSH_HISTORY_CACHE_DIR 同构
-    let version = process.env.DSH_HISTORY_HOST_VERSION || null
-    if (!version) {
-      try {
-        version = createRequire(import.meta.url)('@deepseek-ai/dsh/package.json').version
-      } catch {
-        version = null
-      }
-    }
-    if (!version) {
-      // 插件经 profile junction 部署到仓库包时,import.meta.url 是仓库真实路径,
-      // 向上找不到宿主 dsh;从运行 Node 入口的目录解析可命中宿主的 @deepseek-ai/dsh
-      try {
-        version = createRequire(process.execPath)('@deepseek-ai/dsh/package.json').version
-      } catch {
-        version = null
-      }
-    }
-    return maxArtifactBytesForHost(version)
-  }
   const alignThrottle = new Map()
   const runtimeExtracts = new Map()
   const headerCache = new Map()
@@ -426,11 +378,9 @@ export function apply(ctx, config) {
 
   // 产物定位:真源是公共 SessionPersistence 契约的 stat()/list() 快照——快照的
   // location 由后端按实际选中的代解析,旧代产物(formatStatus=migration-required)
-  // 指向真实历史文件。locate() 是 JSONL 后端的私有诊断钩子,按当前代编码拼路径,
-  // 旧代时会指向不存在的当前代文件,只能给没有 stat/list 的旧宿主兜底。
-  // 两者都缺失或抛错按「不可定位」降级(无指纹路径),不得把请求打成 400;
-  // 降级事实落一次 warn 保持可观测(逐请求刷日志会淹没日志)
-  let locateFallbackWarned = false
+  // 指向真实历史文件。stat() 失败按「不可定位」降级(无指纹路径),不得把请求
+  // 打成 400;降级事实落一次 warn 保持可观测(逐请求刷日志会淹没日志)
+  let artifactWarned = false
   function artifactFromSnapshot(snapshot) {
     const location = snapshot && snapshot.location
     if (!location || typeof location.path !== 'string') return undefined
@@ -448,34 +398,20 @@ export function apply(ctx, config) {
     return { path: location.path, sizeBytes: Number.isFinite(recordItem.sizeBytes) ? recordItem.sizeBytes : undefined }
   }
   async function statArtifact(persistence, header) {
-    if (persistence && typeof persistence.stat === 'function') {
-      try {
-        const snapshot = await persistence.stat(header.id)
-        if (snapshot === undefined) return { status: 'missing', path: null }
-        const artifact = artifactFromSnapshot(snapshot)
-        return artifact === undefined
-          ? { status: 'missing', path: null }
-          : { status: 'ready', ...artifact }
-      } catch (error) {
-        if (!locateFallbackWarned) {
-          locateFallbackWarned = true
-          if (ctx.logger) ctx.logger.warn('context-manager 持久化 stat() 失败,尝试 locate 兜底: ' + String(error && error.stack || error))
-        }
+    try {
+      const snapshot = await persistence.stat(header.id)
+      if (snapshot === undefined) return { status: 'missing', path: null }
+      const artifact = artifactFromSnapshot(snapshot)
+      return artifact === undefined
+        ? { status: 'missing', path: null }
+        : { status: 'ready', ...artifact }
+    } catch (error) {
+      if (!artifactWarned) {
+        artifactWarned = true
+        if (ctx.logger) ctx.logger.warn('context-manager 持久化 stat() 失败: ' + String(error && error.stack || error))
       }
+      return undefined
     }
-    if (persistence && typeof persistence.locate === 'function') {
-      try {
-        const located = persistence.locate(header)
-        if (located && typeof located.path === 'string') return { status: 'ready', path: located.path }
-      } catch {
-        // 落入下方统一告警
-      }
-    }
-    if (!locateFallbackWarned) {
-      locateFallbackWarned = true
-      if (ctx.logger) ctx.logger.warn('context-manager 持久化后端不提供 stat/locate 产物观测:历史输入对齐退化为逐次读取,不落指纹缓存')
-    }
-    return undefined
   }
   // 批量车道一次 list() 拿全部快照,避免逐会话 stat 的代际扫描开销;
   // list 不可用/失败返回 undefined,由调用方逐会话 statArtifact 兜底
@@ -484,8 +420,6 @@ export function apply(ctx, config) {
     try {
       const snapshots = await persistence.list()
       if (!Array.isArray(snapshots)) return undefined
-      // 旧宿主 list() 返回裸 header(无 header 字段):不能当快照用,退回逐会话观测
-      if (snapshots.length > 0 && snapshots.every((snapshot) => !snapshot || !snapshot.header)) return undefined
       const map = new Map()
       for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
         const id = snapshot && snapshot.header ? String(snapshot.header.id) : undefined
@@ -494,8 +428,8 @@ export function apply(ctx, config) {
       }
       return map
     } catch (error) {
-      if (!locateFallbackWarned) {
-        locateFallbackWarned = true
+      if (!artifactWarned) {
+        artifactWarned = true
         if (ctx.logger) ctx.logger.warn('context-manager 持久化 list() 失败,退回逐会话 stat: ' + String(error && error.stack || error))
       }
       return undefined
@@ -505,7 +439,6 @@ export function apply(ctx, config) {
   // 单会话观察不做全库预检。冷会话不读内存补尾,活会话不越过观察切点。
   async function readSessionEvents(sessionId) {
     const query = ctx.sessionQuery
-    if (typeof query.observeSession !== 'function') return (await query.readSession(sessionId)).events
     const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
     try {
       const limit = observation.persistedEventCount ?? observation.cursor + 1
@@ -538,8 +471,7 @@ export function apply(ctx, config) {
 
   // 批量对齐执行体:列出范围会话,逐个按指纹增量提取(磁盘 extracts 复用),
   // 与缓存合并后原子写回,extracts 裁剪到完整扫描窗口。经批量队列入队。
-  // 旧宿主超 LEGACY_MAX_ARTIFACT 的巨产物直接跳过;现代宿主不设线,解压让出
-  // 由宿主逐帧周期让出与对齐 SLICE/YIELD 承担
+  // 解压让出由宿主逐帧周期让出与对齐 SLICE/YIELD 承担
   async function runWorkspaceAlign(cwd, mainRecords, batch) {
     const agents = ctx.get('agents')
     const persistence = ctx.get('sessionPersistence')
@@ -565,7 +497,6 @@ export function apply(ctx, config) {
         artifact = resolved && resolved.status === 'ready' ? resolved : null
       }
       const fingerprint = artifact && artifact.path ? await safeStat(artifact.path) : null
-      if (fingerprint !== null && fingerprint.size > maxArtifactBytes) continue
       try {
         const entries = await extractSession(recordItem, fingerprint, extracts, isRunning)
         fresh.push(...entries.map((entry) => ({ ...entry, sid: recordItem.header.id })))
@@ -678,7 +609,6 @@ export function apply(ctx, config) {
         const sessionId = header.id
         const resolved = await statArtifact(ctx.get('sessionPersistence'), header)
         const fingerprint = resolved && resolved.status === 'ready' && resolved.path ? await safeStat(resolved.path) : null
-        if (fingerprint !== null && fingerprint.size > maxArtifactBytes) return
         const isRunning = isSessionRunning({ agents: ctx.get('agents'), sessionId })
         const cached = await readWorkspaceCache(cacheDir, cwd)
         const extracts = cached && cached.extracts ? { ...cached.extracts } : {}
@@ -783,7 +713,7 @@ export function apply(ctx, config) {
       // 只解该会话并写回。提取器版本不符同判 stale(升级后旧格式条目在首请求
       // 内经聚焦对齐补齐,不等后台批量)。路由有界等待本次对齐(首条 <3s 预算):
       // 正常会话单次请求内直接拿到新数据;超时返回既有数据 aligned=false,
-      // 后续轮询流式补齐。旧宿主超跳过线的巨产物跳过聚焦,维持 aligned=true。
+      // 后续轮询流式补齐。
       // 产物真源是公共 stat/list 快照(旧代产物也能拿到真实历史文件路径);后端
       // 两者都没有时才按不可定位处理——每次请求都聚焦重读该会话(不落指纹),
       // 不退回整工作区对齐(当前会话请求不为邻居付费)
@@ -798,17 +728,16 @@ export function apply(ctx, config) {
           // 只能退回整工作区对齐取数
           unmaterialized: resolved !== undefined && (resolved.status !== 'ready' || fingerprint === null),
           stale: fingerprint !== null && !(known && known.v === HISTORY_EXTRACT_VERSION && known.mtimeMs === fingerprint.mtimeMs && known.size === fingerprint.size),
-          oversize: fingerprint !== null && fingerprint.size > maxArtifactBytes,
         }
       }
       let { cached, mine } = await read()
       let state = await check(cached)
       // 整工作区对齐是重活(全量清单扫描 + 扫描窗口内全部会话解压):只在聚焦对齐
       // 覆盖不到的分界兜底——产物未落盘(无指纹无从判断新鲜度)与工作区缓存缺失
-      // (旧宿主巨产物会话跳过聚焦,没有它首开将无人建缓存,浮层永久停在未对齐)。
+      // (没有它首开将无人建缓存,浮层永久停在未对齐)。
       // 不可定位后端由聚焦对齐自建缓存,不为邻居会话付费
       if (!state.unlocatable && (state.unmaterialized || cached === null)) alignWorkspaceBatch([cwd])
-      if (state.unlocatable || (state.stale && !state.oversize)) {
+      if (state.unlocatable || state.stale) {
         let focus = pendingFocus.get(sessionId)
         if (!focus) {
           focus = alignSessionFocus(cwd, header).finally(() => pendingFocus.delete(sessionId))
@@ -1250,7 +1179,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 克隆仓库按钮启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 克隆仓库按钮启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/clone-enabled',
       handler: async (req, res) => {
         try {
@@ -1372,7 +1301,7 @@ export function apply(ctx, config) {
     },
     {
       // 历史浮层启停:读走 settings(原生设置页与本分区开关同一存储),
-      // 写经 settings.update,原生设置页与本分区即时同值
+      // 写经 configEditor,原生设置页与本分区即时同值
       path: '/api/context/history-enabled',
       handler: async (req, res) => {
         try {
@@ -1390,7 +1319,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 输入框历史按钮启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 输入框历史按钮启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/history-button-enabled',
       handler: async (req, res) => {
         try {
@@ -1408,7 +1337,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 插话撤回启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 插话撤回启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/steer-recall-enabled',
       handler: async (req, res) => {
         try {
@@ -1489,7 +1418,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 对话 fork 启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 对话 fork 启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/fork-enabled',
       handler: async (req, res) => {
         try {
@@ -1507,7 +1436,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 分叉后自动重发启停:默认关(仅回填供编辑);读走 settings,写经 settings.update
+      // 分叉后自动重发启停:默认关(仅回填供编辑);读走 settings,写经 configEditor
       path: '/api/context/fork-auto-resend-enabled',
       handler: async (req, res) => {
         try {
@@ -1525,7 +1454,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 标题栏复制 sessionId 启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 标题栏复制 sessionId 启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/copy-sid-enabled',
       handler: async (req, res) => {
         try {
@@ -1543,7 +1472,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 扩写配置:总开关、图标开关、扩写提示词与可选模型路由,读走 settings,写经 settings.update
+      // 扩写配置:总开关、图标开关、扩写提示词与可选模型路由,读走 settings,写经 configEditor
       path: '/api/context/expand-config',
       handler: async (req, res) => {
         const current = () => {
@@ -1762,15 +1691,8 @@ export function apply(ctx, config) {
   }
 
   ctx.inject(['settings'], (settingsCtx) => {
-    // 方法面守卫:settings 服务缺 register 面(0.1.7 已移除)即走新形态分支;
-    // 0.1.7 关闭原生自动设置页,设置面由本包自带分区承担(maintain 同构)
-    if (typeof settingsCtx.settings.register !== 'function') {
-      if (typeof settingsCtx.settings?.configure === 'function') {
-        settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
-      }
-      return
-    }
-    settingsCtx.settings.register(NAMESPACE, SETTINGS_SCHEMA, { base: config })
+    // 关闭原生自动设置页,设置面由本包自带分区承担
+    settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
   })
 }
 

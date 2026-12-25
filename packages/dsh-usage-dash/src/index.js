@@ -33,8 +33,6 @@ export const inject = ['webServer', 'sessionPersistence', 'sessions', 'storageDo
 
 export const name = 'dsh-usage-dash'
 
-const SETTINGS_NAMESPACE = 'usage-dash'
-
 const BUDGET_SCOPE_SCHEMA = schemastery.object({
   limit: schemastery.number().min(0).default(0),
   action: schemastery.union(BUDGET_ACTIONS.map((action) => schemastery.const(action))).default(BUDGET_ACTIONS[0]),
@@ -102,20 +100,9 @@ const SETTINGS_SCHEMA = schemastery.object({
   }).description('成本控制三模块开关,默认全关'),
 })
 
-// 0.1.7 宿主以静态 Config 导出生成设置节表单(maintain 同构);legacy 宿主经
-// settings.register 注册命名空间。根级 volatile 包装:整节 live 表单,节写经
-// loader 原地热更;旧宿主 schemastery 无 volatile 方法,特性检测原样返回
-export const Config = volatileWrap(SETTINGS_SCHEMA)
-
-function volatileWrap(schema) {
-  return typeof schema.volatile === 'function' ? schema.volatile() : schema
-}
-
-// volatile ref 动态解包(get 协议):0.1.7 下 apply 入参 config 为整节单 ref;
-// legacy 宿主 config 为普通对象原样透传
-function unwrapVolatile(value) {
-  return typeof value?.get === 'function' ? value.get() : value
-}
+// 宿主以静态 Config 导出生成设置节表单;根级 volatile 包装:整节 live 表单,
+// 节写经 loader 原地热更
+export const Config = SETTINGS_SCHEMA.volatile()
 
 // 存量 profile 配置节里的定价规则一次性迁入 usage_pricing 域,随后从补丁删键。
 // 先写域再删键:域写失败保留 profile 原文下次重试;删键失败时域已有记录,
@@ -259,46 +246,16 @@ export function apply(ctx, config) {
   })
   ctx.inject(['settings'], (settingsCtx) => {
     const settings = settingsCtx.settings
-    // legacy(≤0.1.6)方法面:register/get/update/describe 命名空间语义
-    if (typeof settings.get === 'function' && typeof settings.register === 'function') {
-      settings.register(SETTINGS_NAMESPACE, SETTINGS_SCHEMA, { base: config })
-      // 每日本地日首次写入时按保留值清理分钟/小时桶;启动回扫前的触发在下方回扫入口
-      store.retentionDays = () =>
-        settings.get(SETTINGS_NAMESPACE)?.minuteRetentionDays ?? DEFAULT_MINUTE_RETENTION_DAYS
-      budget.active = true
-      budget.config = () => ({
-        ...normalizeBudgetConfig(settings.get(SETTINGS_NAMESPACE)?.budget),
-        enabled: featureOn(features.current(), 'guard'),
-      })
-      budget.replace = async (next) => {
-        await settings.update(SETTINGS_NAMESPACE, { budget: normalizeBudgetConfig(next) })
-        return budget.config()
-      }
-      features.active = true
-      features.current = () => normalizeFeatures(settings.get(SETTINGS_NAMESPACE)?.features)
-      features.replace = async (next) => {
-        await settings.update(SETTINGS_NAMESPACE, { features: normalizeFeatures(next) })
-        return normalizeFeatures(settings.get(SETTINGS_NAMESPACE)?.features)
-      }
-      sentinelSettings.config = () => normalizeSentinelConfig(settings.get(SETTINGS_NAMESPACE)?.sentinel)
-      cycle.active = true
-      cycle.config = () => normalizeCycleConfig(settings.get(SETTINGS_NAMESPACE)?.cycle)
-      cycle.replace = async (next) => {
-        await settings.update(SETTINGS_NAMESPACE, { cycle: normalizeCycleConfig(next) })
-        return normalizeCycleConfig(settings.get(SETTINGS_NAMESPACE)?.cycle)
-      }
-      return
-    }
-    // 0.1.7+ 形态:静态 Config 导出生成节表单。关闭原生自动页(maintain 同构),
-    // 读经 apply 入参 config 整节解包,写经 configEditor.edit(fiber.entry 与命名空间
-    // 解耦);定价规则不在本形态内,读写走 usage_pricing 域
+    // 静态 Config 导出生成节表单。关闭原生自动页,读经 apply 入参 config 整节
+    // 解包(get 协议),写经 configEditor.edit(fiber.entry 与命名空间解耦);
+    // 定价规则不在本形态内,读写走 usage_pricing 域
     if (typeof settings.configure === 'function') {
       settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber))
     }
-    store.retentionDays = () => unwrapVolatile(config)?.minuteRetentionDays ?? DEFAULT_MINUTE_RETENTION_DAYS
+    store.retentionDays = () => config.get()?.minuteRetentionDays ?? DEFAULT_MINUTE_RETENTION_DAYS
     budget.active = true
     budget.config = () => ({
-      ...normalizeBudgetConfig(unwrapVolatile(config)?.budget),
+      ...normalizeBudgetConfig(config.get()?.budget),
       enabled: featureOn(features.current(), 'guard'),
     })
     budget.replace = async (next) => {
@@ -311,7 +268,7 @@ export function apply(ctx, config) {
       return budget.config()
     }
     features.active = true
-    features.current = () => normalizeFeatures(unwrapVolatile(config)?.features)
+    features.current = () => normalizeFeatures(config.get()?.features)
     features.replace = async (next) => {
       const editor = ctx.get('configEditor')
       const entry = ctx.fiber?.entry
@@ -320,11 +277,11 @@ export function apply(ctx, config) {
       }
       const normalized = normalizeFeatures(next)
       await editor.edit(entry, (current) => ({ ...current, features: normalized }))
-      return normalizeFeatures(unwrapVolatile(config)?.features)
+      return normalizeFeatures(config.get()?.features)
     }
-    sentinelSettings.config = () => normalizeSentinelConfig(unwrapVolatile(config)?.sentinel)
+    sentinelSettings.config = () => normalizeSentinelConfig(config.get()?.sentinel)
     cycle.active = true
-    cycle.config = () => normalizeCycleConfig(unwrapVolatile(config)?.cycle)
+    cycle.config = () => normalizeCycleConfig(config.get()?.cycle)
     cycle.replace = async (next) => {
       const editor = ctx.get('configEditor')
       const entry = ctx.fiber?.entry
@@ -332,7 +289,7 @@ export function apply(ctx, config) {
         throw new Error('usage-dash: configEditor inactive')
       }
       await editor.edit(entry, (current) => ({ ...current, cycle: normalizeCycleConfig(next) }))
-      return normalizeCycleConfig(unwrapVolatile(config)?.cycle)
+      return normalizeCycleConfig(config.get()?.cycle)
     }
   })
   const bootScan = async () => {

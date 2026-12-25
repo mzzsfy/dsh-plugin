@@ -1,6 +1,5 @@
 // 包装行为测试:mock webServer(实例形态与官方一致:三 Map + fallback 字段 +
-// 原型注册方法)与 mock connection(信任主目标)/webRuntime(可选镜像)/ctx,
-// 不起真服务器。
+// 原型注册方法)与 mock connection(信任目标)/ctx,不起真服务器。
 // Given-When-Then 场景见各用例注释,规格源本包 0.2.1适配方案-BDD.md。
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -36,30 +35,24 @@ class MockWebServer {
   }
 }
 
-// 构造最小插件上下文:webServer 静态注入,connection(信任主目标)与
-// webRuntime(可选镜像)经 ctx.get 可选探测(与真实 cordis 语义一致,strict get
-// 对未提供服务返回 undefined),两 holder 支持测试中延迟就绪或换代;官方初始
-// 条目按真实形态同时落在两数组(装配期克隆);ctx.on 收集事件监听器供模拟触发;
-// console 输出经 t.mock 捕获,测试结束自动还原
-function createCtx({ trustedHosts = [], host = '0.0.0.0', webRuntimeReady = true, connectionReady = true } = {}) {
+// 构造最小插件上下文:webServer 静态注入,connection 经 ctx.get 可选探测
+// (与真实 cordis 语义一致,strict get 对未提供服务返回 undefined),holder
+// 支持测试中延迟就绪或换代;官方初始条目落在 trust 数组;ctx.on 收集事件监听器
+// 供模拟触发;console 输出经 t.mock 捕获,测试结束自动还原
+function createCtx({ trustedHosts = [], host = '0.0.0.0', connectionReady = true } = {}) {
   const webServer = new MockWebServer(host)
-  const holder = { current: webRuntimeReady ? { trustedHosts } : undefined }
   const fenceHosts = [...trustedHosts]
   const fenceHolder = { current: connectionReady ? { trustedHosts: fenceHosts } : undefined }
   const listeners = []
   const ctx = {
     webServer,
-    get: (name) => {
-      if (name === 'webRuntime') return holder.current
-      if (name === 'connection') return fenceHolder.current
-      return undefined
-    },
+    get: (name) => name === 'connection' ? fenceHolder.current : undefined,
     on: (name, listener) => {
       listeners.push([name, listener])
       return () => {}
     },
   }
-  return { ctx, webServer, holder, trustedHosts, fenceHosts, fenceHolder, listeners }
+  return { ctx, webServer, trustedHosts: fenceHosts, fenceHosts, fenceHolder, listeners }
 }
 
 const mockConsole = (t) => {
@@ -330,25 +323,22 @@ test('场景11b 启动横幅空清单: Given 无既有条目 Then 输出"无"占
   assert.ok(output.some(([, message]) => message.includes('既有信任 0 项: 无')))
 })
 
-test('场景14 数组重建: Given webRuntime 提供新数组 When 已注册域名再次到达 Then 重新登记进新数组且记账随代重置', async (t) => {
+test('场景14 webRuntime 镜像路径已移除: Given ctx 暴露 webRuntime.trustedHosts When 注册发生 Then 只写 connection 信任数组', async (t) => {
   mockConsole(t)
-  const { ctx, webServer, holder, trustedHosts } = createCtx()
+  const { ctx, webServer, trustedHosts, fenceHosts } = createCtx()
+  const mirror = []
+  const get = ctx.get
+  ctx.get = (name) => name === 'webRuntime' ? { trustedHosts: mirror } : get(name)
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
-  apply(ctx, { maxHosts: 1 })
+  const dispose = apply(ctx, { maxHosts: 1 })
 
   const route = webServer.exact.get('/api/x')
   await route.handler({ headers: { host: 'first.test' } }, {})
   assert.deepEqual(trustedHosts, ['first.test'])
-
-  // 模拟 web-app 行重载:webRuntime 重建,新数组只含官方初始条目
-  const rebuilt = ['10.0.0.2']
-  holder.current = { trustedHosts: rebuilt }
-  await route.handler({ headers: { host: 'first.test' } }, {})
-  assert.deepEqual(rebuilt, ['10.0.0.2', 'first.test'])
-
-  // 新一代容量 1 已满:second.test 到达淘汰 first.test,证明归属记账已随代重置
-  await route.handler({ headers: { host: 'second.test' } }, {})
-  assert.deepEqual(rebuilt, ['10.0.0.2', 'second.test'])
+  assert.deepEqual(fenceHosts, ['first.test'])
+  assert.deepEqual(mirror, [], 'webRuntime 不再作为注册目标')
+  dispose()
+  assert.deepEqual(mirror, [], '卸载也不触碰 webRuntime')
 })
 
 test('场景15 容量边界: Given maxHosts 越界 Then schema 校验拒绝,下界 1 上界 4096,缺省解出默认 100', () => {
@@ -409,7 +399,7 @@ const NOTICE_DELAY = 15 * 1000
 test('场景18 延迟激活: Given 激活时 connection 未就绪 When 服务就绪事件在提示阈值内到达 Then 自动完成激活且不打印等待行', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const output = mockConsole(t)
-  const { ctx, webServer, holder, trustedHosts, fenceHosts, fenceHolder, listeners } = createCtx({ connectionReady: false })
+  const { ctx, webServer, trustedHosts, fenceHosts, fenceHolder, listeners } = createCtx({ connectionReady: false })
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const handlerBefore = webServer.exact.get('/api/x').handler
 
@@ -435,11 +425,11 @@ test('场景18 延迟激活: Given 激活时 connection 未就绪 When 服务就
 
   await webServer.exact.get('/api/x').handler({ headers: { host: 'late.example.com' } }, {})
   assert.deepEqual(fenceHosts, ['late.example.com'])
-  assert.deepEqual(holder.current.trustedHosts, ['late.example.com'])
+  assert.deepEqual(trustedHosts, ['late.example.com'])
   dispose()
-  // 卸载撤销本代放行:两侧数组的 late 条目均被移除,后续请求经空注册表纯透传不再注册
+  // 卸载撤销本代放行:trust 数组的 late 条目被移除,后续请求经空注册表纯透传不再注册
   assert.deepEqual(fenceHosts, [])
-  assert.deepEqual(holder.current.trustedHosts, [])
+  assert.deepEqual(trustedHosts, [])
 })
 
 test('场景19 等待超时提示: Given connection 持续未就绪 When 超过提示阈值 Then 打印等待行一次,此前不打印', (t) => {
@@ -462,7 +452,7 @@ test('场景19 等待超时提示: Given connection 持续未就绪 When 超过�
   dispose()
 })
 
-test('场景20 卸载撤销: Given 已激活 When 卸载 Then 本代注册表项删除且注册条目从两侧数组移除,后续请求纯透传', async (t) => {
+test('场景20 卸载撤销: Given 已激活 When 卸载 Then 本代注册表项删除且注册条目从信任数组移除,后续请求纯透传', async (t) => {
   mockConsole(t)
   const { ctx, webServer, trustedHosts, fenceHosts } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
@@ -496,7 +486,7 @@ test('场景21 激活幂等: Given 事件路径激活后服务再次发事件 Wh
   assert.equal(output.filter(([, message]) => message.includes('动态信任已启用')).length, 1)
 })
 
-test('场景22 fence 双写: Given connection 服务在场 When 注册发生 Then fence 同步写入且去重不重复', async (t) => {
+test('场景22 信任数组写入: Given connection 服务在场 When 注册发生 Then 写入且去重不重复', async (t) => {
   mockConsole(t)
   const { ctx, webServer, trustedHosts, fenceHosts } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
@@ -511,7 +501,7 @@ test('场景22 fence 双写: Given connection 服务在场 When 注册发生 The
   assert.deepEqual(fenceHosts, ['probe.example.com'])
 })
 
-test('场景23 fence 淘汰同步: Given 容量淘汰发生 When webRuntime 侧移除条目 Then fence 侧同步移除', async (t) => {
+test('场景23 淘汰移除: Given 容量淘汰发生 When 超容量 Then 最久未访问条目从信任数组移除', async (t) => {
   mockConsole(t)
   const { ctx, webServer, trustedHosts, fenceHosts } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
@@ -525,17 +515,17 @@ test('场景23 fence 淘汰同步: Given 容量淘汰发生 When webRuntime 侧�
   assert.deepEqual(fenceHosts, ['second.test'])
 })
 
-test('场景24 connection 缺失不激活: Given 仅 webRuntime 在场而 connection 缺席 When 请求到达 Then 不包装不写任何目标,等待期静默', async (t) => {
+test('场景24 connection 缺失不激活: Given connection 缺席 When 请求到达 Then 不包装不写任何目标,等待期静默', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const output = mockConsole(t)
-  const { ctx, webServer, holder, trustedHosts, listeners } = createCtx({ connectionReady: false })
+  const { ctx, webServer, trustedHosts, listeners } = createCtx({ connectionReady: false })
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const handlerBefore = webServer.exact.get('/api/x').handler
 
   const dispose = apply(ctx, { maxHosts: DEFAULT_MAX_HOSTS })
 
   // connection 是宿主 /api 闸门信任数组的唯一承载:它缺席时动态登记对闸门不可见,
-  // 不得宣称启用;webRuntime 镜像也不写(避免装配期克隆把动态条目误认成预存条目)
+  // 不得宣称启用
   assert.equal(webServer.exact.get('/api/x').handler, handlerBefore)
   assert.equal(webServer.autoTrustAllGenerations, undefined)
   assert.deepEqual(listeners.map(([name]) => name), ['internal/service'])
@@ -652,8 +642,7 @@ test('场景30 其他服务名不激活: Given internal/service 携带其他服�
   apply(ctx, { maxHosts: DEFAULT_MAX_HOSTS })
 
   const [, listener] = listeners[0]
-  // webRuntime/其他服务就绪不构成激活条件:信任主目标只有 connection
-  listener('webRuntime')
+  // 其他服务就绪不构成激活条件:信任主目标只有 connection
   listener('settings')
   assert.equal(webServer.autoTrustAllGenerations, undefined)
   assert.equal(webServer.exact.get('/api/x').handler, handlerBefore)
@@ -714,7 +703,7 @@ test('场景33 淘汰日志: Given 容量淘汰发生 Then 输出 evicted 审计
   assert.ok(output.some(([, message]) => message === 'auto-trust-all: evicted host first.test'))
 })
 
-test('场景34 重叠代接管撤销: Given 新代 apply 先于旧代 dispose When 新代接管 Then 旧代条目立即从两类数组撤销(不遗留至重启),他方条目不被触碰且新代容量只计在位条目', async (t) => {
+test('场景34 重叠代接管撤销: Given 新代 apply 先于旧代 dispose When 新代接管 Then 旧代条目立即从信任数组撤销(不遗留至重启),他方条目不被触碰且新代容量只计在位条目', async (t) => {
   const output = mockConsole(t)
   const { ctx, webServer, trustedHosts, fenceHosts } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
@@ -725,8 +714,7 @@ test('场景34 重叠代接管撤销: Given 新代 apply 先于旧代 dispose Wh
   await route.handler({ headers: { host: 'y.test' } }, {})
   assert.deepEqual(trustedHosts, ['x.test', 'y.test'])
 
-  // 他方(不经本插件)写入两类数组的同一条目:不取得归属,换代撤销不得误删
-  trustedHosts.push('foreign.test')
+  // 他方(不经本插件)写入信任数组的同一条目:不取得归属,换代撤销不得误删
   fenceHosts.push('foreign.test')
 
   // 新代接管(旧代尚未卸载):共享归属表识别前代条目并立即撤销,不得留作"官方条目"
@@ -875,9 +863,9 @@ test('场景37 卸载后残余闭包: Given 卸载(注册表项删除) When 旧�
   assert.equal(generationEntries(webServer).length, 0, '卸载须删除本代注册表项')
 })
 
-test('场景38 单 fence 全流程: Given 仅 connection 在场(0.2.1 形态) When 注册/淘汰/卸载 Then 主数组与审计日志成立且无 webRuntime 依赖', async (t) => {
+test('场景38 单 fence 全流程: Given connection 在场 When 注册/淘汰/卸载 Then 信任数组与审计日志成立且不引用 webRuntime', async (t) => {
   const output = mockConsole(t)
-  const { ctx, webServer, fenceHosts } = createCtx({ webRuntimeReady: false })
+  const { ctx, webServer, fenceHosts } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose = apply(ctx, { maxHosts: 1 })
 
@@ -885,7 +873,7 @@ test('场景38 单 fence 全流程: Given 仅 connection 在场(0.2.1 形态) Wh
   await route.handler({ headers: { host: 'a.example.com' } }, {})
   assert.deepEqual(fenceHosts, ['a.example.com'])
   assert.ok(output.some(([, message]) => message === 'auto-trust-all: registered host a.example.com'))
-  assert.ok(output.some(([, message]) => message.includes('镜像 webRuntime 缺席')))
+  assert.ok(!output.some(([, message]) => message.includes('webRuntime')))
   assert.ok(!output.some(([, message]) => message.includes('未就绪')))
 
   await route.handler({ headers: { host: 'b.example.com' } }, {})
@@ -913,7 +901,7 @@ test('场景39 冻结数组守卫: Given connection.trustedHosts 冻结 When 激
 
 test('场景40 主数组换代回填: Given connection 提供新数组 When 请求触发换代探测 Then LRU 记账不清空,动态条目回填新数组且归属延续', async (t) => {
   mockConsole(t)
-  const { ctx, webServer, fenceHosts, fenceHolder, holder } = createCtx()
+  const { ctx, webServer, fenceHosts, fenceHolder } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose = apply(ctx, { maxHosts: 1 })
 
@@ -930,31 +918,11 @@ test('场景40 主数组换代回填: Given connection 提供新数组 When 请�
 
   await route.handler({ headers: { host: 'second.test' } }, {})
   assert.deepEqual(rebuilt, ['10.0.0.2', 'second.test'])
-  assert.deepEqual(holder.current.trustedHosts, ['second.test'])
+  assert.deepEqual(fenceHolder.current.trustedHosts, ['10.0.0.2', 'second.test'])
 
   dispose()
   assert.deepEqual(rebuilt, ['10.0.0.2'])
-  assert.deepEqual(holder.current.trustedHosts, [])
-})
-
-test('场景41 镜像数组换代: Given webRuntime 提供新数组 When 已注册域名再次到达 Then 镜像回填且归属延续,卸载清理覆盖新镜像', async (t) => {
-  mockConsole(t)
-  const { ctx, webServer, fenceHosts, holder } = createCtx()
-  webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
-  const dispose = apply(ctx, { maxHosts: 2 })
-
-  const route = webServer.exact.get('/api/x')
-  await route.handler({ headers: { host: 'first.test' } }, {})
-  assert.deepEqual(holder.current.trustedHosts, ['first.test'])
-
-  const rebuiltMirror = []
-  holder.current = { trustedHosts: rebuiltMirror }
-  await route.handler({ headers: { host: 'first.test' } }, {})
-  assert.deepEqual(rebuiltMirror, ['first.test'])
-
-  dispose()
-  assert.deepEqual(rebuiltMirror, [])
-  assert.deepEqual(fenceHosts, [])
+  assert.deepEqual(fenceHolder.current.trustedHosts, ['10.0.0.2'])
 })
 
 test('场景42 换代后未注册即卸载: Given 主数组换代但换代探测未触发 When 卸载 Then 新数组不被触碰(身份守卫,非归属不撤)', async (t) => {
@@ -997,19 +965,19 @@ test('场景44 新代先卸载: Given 新旧代重叠且新代先 dispose When �
   fenceHolder.current = { trustedHosts: rebuilt }
   await route.handler({ headers: { host: 'second.test' } }, {})
   assert.deepEqual(rebuilt, ['10.0.0.2', 'second.test'], '旧代仍在位时注册继续且不回填已撤销条目')
-  assert.deepEqual(trustedHosts, ['second.test'])
+  assert.deepEqual(fenceHolder.current.trustedHosts, ['10.0.0.2', 'second.test'])
 
   // 被新代接管撤销过的域名重访:旧代归属记账已随撤销清理,走完整注册路径
   await route.handler({ headers: { host: 'first.test' } }, {})
   assert.deepEqual(rebuilt, ['10.0.0.2', 'second.test', 'first.test'])
-  assert.deepEqual(trustedHosts, ['second.test', 'first.test'])
+  assert.deepEqual(fenceHolder.current.trustedHosts, ['10.0.0.2', 'second.test', 'first.test'])
 
   // 旧代卸载后注册链才真正停止,本代条目随卸载撤销
   dispose1()
   assert.equal(generationEntries(webServer).length, 0)
   await route.handler({ headers: { host: 'late.test' } }, {})
   assert.deepEqual(rebuilt, ['10.0.0.2'])
-  assert.deepEqual(trustedHosts, [])
+  assert.deepEqual(fenceHolder.current.trustedHosts, ['10.0.0.2'])
 })
 
 test('场景45 fallback {resource} 形态: Given webServer.fallback 为资源对象(0.2.2 形态) When 激活与影子注册 Then 非函数对象原样保留,不包装不抛错', (t) => {
@@ -1083,7 +1051,7 @@ test('场景47 前代 pre 缓存陈旧: Given 新代动态条目在旧代 pre �
 
 test('场景48 认领后不记台账: Given 数组重建已含新代动态条目 When 旧代认领后两代卸载 Then 条目按归属兜底清理', async (t) => {
   mockConsole(t)
-  const { ctx, webServer, trustedHosts, fenceHolder } = createCtx()
+  const { ctx, webServer, fenceHolder } = createCtx()
   const fiber1 = { state: 2 }
   ctx.fiber = fiber1
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
@@ -1105,7 +1073,6 @@ test('场景48 认领后不记台账: Given 数组重建已含新代动态条目
   dispose2()
   dispose1()
   assert.deepEqual(rebuilt, [], '认领只转移归属不记台账,两代卸载按归属兜底不残留')
-  assert.deepEqual(trustedHosts, [])
 })
 
 test('场景49 重建后无请求直接卸载: Given 宿主重建数组带上本代动态条目 When 未产生新请求即卸载 Then 条目仍被清理', async (t) => {
@@ -1122,50 +1089,43 @@ test('场景49 重建后无请求直接卸载: Given 宿主重建数组带上本
   fenceHolder.current = { trustedHosts: rebuilt }
   dispose()
   assert.deepEqual(rebuilt, ['official.test'], '本代登记过的动态条目按归属清理,官方条目保留')
-  assert.deepEqual(trustedHosts, [])
+  assert.deepEqual(fenceHolder.current.trustedHosts, ['official.test'])
 })
 
-test('场景50 换代撤销重建数组内的前代条目: Given 宿主重建两类数组直接带上旧代动态条目且无请求触发换代探测 When 新代 apply 接管 Then 旧动态条目立即从两类数组撤销并输出 revoked,旧代卸载不误删,新代重访重新登记', async (t) => {
+test('场景50 换代撤销重建数组内的前代条目: Given 宿主重建信任数组直接带上旧代动态条目且无请求触发换代探测 When 新代 apply 接管 Then 旧动态条目立即从信任数组撤销并输出 revoked,旧代卸载不误删,新代重访重新登记', async (t) => {
   const output = mockConsole(t)
-  const { ctx, webServer, trustedHosts, holder, fenceHosts, fenceHolder } = createCtx()
+  const { ctx, webServer, trustedHosts, fenceHolder } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose1 = apply(ctx, { maxHosts: 2 })
   const route = webServer.exact.get('/api/x')
 
   await route.handler({ headers: { host: 'dyn.test' } }, {})
   assert.deepEqual(trustedHosts, ['dyn.test'])
-  assert.deepEqual(fenceHosts, ['dyn.test'])
 
-  // 宿主重启形态:两类数组都重建并复制既有动态条目,此后无请求(前代不触发换代探测,
+  // 宿主重启形态:信任数组重建并复制既有动态条目,此后无请求(前代不触发换代探测,
   // 台账对新数组为空),兜底只能凭跨代归属表与旧代 owned 记账
-  const rebuiltMirror = ['official.test', 'dyn.test']
-  holder.current = { trustedHosts: rebuiltMirror }
   const rebuiltFence = ['official.test', 'dyn.test']
   fenceHolder.current = { trustedHosts: rebuiltFence }
 
   // 新代接管(旧代未卸载):先撤销再清归属,旧动态条目不得留存至重启
   const dispose2 = apply(ctx, { maxHosts: 2 })
-  assert.deepEqual(rebuiltMirror, ['official.test'], '镜像侧重建数组必须撤销前代动态条目')
-  assert.deepEqual(rebuiltFence, ['official.test'], 'fence 侧重建数组必须撤销前代动态条目')
+  assert.deepEqual(rebuiltFence, ['official.test'], '重建数组必须撤销前代动态条目')
   assert.ok(output.some(([, message]) => message === 'auto-trust-all: revoked host dyn.test'))
 
   // 新代重访重新登记(归属已转移),旧代随后真正卸载不得误删
   await route.handler({ headers: { host: 'dyn.test' } }, {})
-  assert.deepEqual(rebuiltMirror, ['official.test', 'dyn.test'])
   assert.deepEqual(rebuiltFence, ['official.test', 'dyn.test'])
   dispose1()
-  assert.deepEqual(rebuiltMirror, ['official.test', 'dyn.test'], '旧代卸载不得触碰已被新代接管的条目')
-  assert.deepEqual(rebuiltFence, ['official.test', 'dyn.test'])
+  assert.deepEqual(rebuiltFence, ['official.test', 'dyn.test'], '旧代卸载不得触碰已被新代接管的条目')
 
   // 新代卸载只撤自身条目:撤销时归属已清,重建数组的台账也已补记
   dispose2()
-  assert.deepEqual(rebuiltMirror, ['official.test'])
   assert.deepEqual(rebuiltFence, ['official.test'])
 })
 
-test('场景51 外部移除后重访回填: Given 动态条目被外部从同一信任数组移除(引用不变,台账仍含) When 该 Host 再次请求 Then 重新推入 fence 并同步镜像,卸载仍能清理', async (t) => {
+test('场景51 外部移除后重访回填: Given 动态条目被外部从同一信任数组移除(引用不变,台账仍含) When 该 Host 再次请求 Then 重新推入信任数组,卸载仍能清理', async (t) => {
   const output = mockConsole(t)
-  const { ctx, webServer, trustedHosts, fenceHosts } = createCtx()
+  const { ctx, webServer, trustedHosts } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose = apply(ctx, { maxHosts: 2 })
   const route = webServer.exact.get('/api/x')
@@ -1174,33 +1134,22 @@ test('场景51 外部移除后重访回填: Given 动态条目被外部从同一
 
   await route.handler({ headers: { host: 'dyn.test' } }, {})
   assert.deepEqual(trustedHosts, ['dyn.test'])
-  assert.deepEqual(fenceHosts, ['dyn.test'])
   assert.equal(registered(), 1)
 
-  // 外部(宿主收缩或第三方)把条目从两类数组移除:重访必须重新登记,不得因去重记忆跳过
+  // 外部(宿主收缩或第三方)把条目从数组移除:重访必须重新登记,不得因去重记忆跳过
   trustedHosts.splice(trustedHosts.indexOf('dyn.test'), 1)
-  fenceHosts.splice(fenceHosts.indexOf('dyn.test'), 1)
   await route.handler({ headers: { host: 'dyn.test' } }, {})
-  assert.deepEqual(trustedHosts, ['dyn.test'], '镜像侧被外部移除后重访必须回填,否则 403 至 LRU/重启')
-  assert.deepEqual(fenceHosts, ['dyn.test'], 'fence 侧被外部移除后重访必须回填')
+  assert.deepEqual(trustedHosts, ['dyn.test'], '被外部移除后重访必须回填,否则 403 至 LRU/重启')
   assert.equal(registered(), 2, '回填属重新登记,审计行重现')
 
-  // 单侧被外部移除(镜像侧):fence 已含也必须把镜像补回
-  trustedHosts.splice(trustedHosts.indexOf('dyn.test'), 1)
-  await route.handler({ headers: { host: 'dyn.test' } }, {})
-  assert.deepEqual(trustedHosts, ['dyn.test'])
-  assert.deepEqual(fenceHosts, ['dyn.test'])
-  assert.equal(registered(), 2, 'fence 已含条目时不重复登记,仅补镜像')
-
-  // 回填后卸载:台账覆盖回填条目,两侧均清理干净
+  // 回填后卸载:台账覆盖回填条目,数组清理干净
   dispose()
   assert.deepEqual(trustedHosts, [])
-  assert.deepEqual(fenceHosts, [])
 })
 
-test('场景52 组合回归 换代撤销与外部移除回填: Given 宿主重建数组携带前代两条动态条目 When 新代接管撤销、旧代卸载、重访与外部移除交替发生 Then 两类数组口径始终一致且卸载归零', async (t) => {
+test('场景52 组合回归 换代撤销与外部移除回填: Given 宿主重建数组携带前代两条动态条目 When 新代接管撤销、旧代卸载、重访与外部移除交替发生 Then 信任数组口径始终一致且卸载归零', async (t) => {
   const output = mockConsole(t)
-  const { ctx, webServer, trustedHosts, holder, fenceHosts, fenceHolder } = createCtx()
+  const { ctx, webServer, trustedHosts, fenceHolder } = createCtx()
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose1 = apply(ctx, { maxHosts: 2 })
   const route = webServer.exact.get('/api/x')
@@ -1208,39 +1157,30 @@ test('场景52 组合回归 换代撤销与外部移除回填: Given 宿主重�
   await route.handler({ headers: { host: 'a.test' } }, {})
   await route.handler({ headers: { host: 'b.test' } }, {})
   assert.deepEqual(trustedHosts, ['a.test', 'b.test'])
-  assert.deepEqual(fenceHosts, ['a.test', 'b.test'])
 
-  // 宿主重建两类数组并复制两条动态条目:无请求触发探测,新代接管即撤销(K1)
-  const rebuiltMirror = ['official.test', 'a.test', 'b.test']
-  holder.current = { trustedHosts: rebuiltMirror }
+  // 宿主重建信任数组并复制两条动态条目:无请求触发探测,新代接管即撤销(K1)
   const rebuiltFence = ['official.test', 'a.test', 'b.test']
   fenceHolder.current = { trustedHosts: rebuiltFence }
   const dispose2 = apply(ctx, { maxHosts: 2 })
-  assert.deepEqual(rebuiltMirror, ['official.test'])
   assert.deepEqual(rebuiltFence, ['official.test'])
   assert.ok(output.some(([, message]) => message === 'auto-trust-all: revoked host a.test'))
   assert.ok(output.some(([, message]) => message === 'auto-trust-all: revoked host b.test'))
 
   // 旧代卸载:撤销时归属与旧代记账已清,不得回填或误删
   dispose1()
-  assert.deepEqual(rebuiltMirror, ['official.test'])
   assert.deepEqual(rebuiltFence, ['official.test'])
 
-  // 新代重访回填,再被外部移除后重访仍回填(K2),两数组顺序与两侧口径一致
+  // 新代重访回填,再被外部移除后重访仍回填(K2)
   await route.handler({ headers: { host: 'b.test' } }, {})
-  rebuiltMirror.splice(rebuiltMirror.indexOf('b.test'), 1)
   rebuiltFence.splice(rebuiltFence.indexOf('b.test'), 1)
   await route.handler({ headers: { host: 'b.test' } }, {})
-  assert.deepEqual(rebuiltMirror, ['official.test', 'b.test'])
   assert.deepEqual(rebuiltFence, ['official.test', 'b.test'])
 
   await route.handler({ headers: { host: 'a.test' } }, {})
-  assert.deepEqual(rebuiltMirror, ['official.test', 'b.test', 'a.test'])
   assert.deepEqual(rebuiltFence, ['official.test', 'b.test', 'a.test'])
 
   // 卸载归零:官方条目保留,动态条目全部撤销
   dispose2()
-  assert.deepEqual(rebuiltMirror, ['official.test'])
   assert.deepEqual(rebuiltFence, ['official.test'])
 })
 
@@ -1249,7 +1189,7 @@ test('场景53 官方条目被宿主恢复同名不误删: Given 官方条目被
 
   // 卸载路径:官方 lan.test 被移出 → 动态补位 → 宿主重建数组恢复官方条目 → 卸载
   {
-    const { ctx, webServer, trustedHosts, holder, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['lan.test'] })
+    const { ctx, webServer, trustedHosts, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['lan.test'] })
     webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
     const dispose = apply(ctx, { maxHosts: 4 })
     const route = webServer.exact.get('/api/x')
@@ -1257,53 +1197,44 @@ test('场景53 官方条目被宿主恢复同名不误删: Given 官方条目被
     // 官方条目先行命中,建立官方身份
     await route.handler({ headers: { host: 'lan.test' } }, {})
     fenceHosts.splice(fenceHosts.indexOf('lan.test'), 1)
-    trustedHosts.splice(trustedHosts.indexOf('lan.test'), 1)
     // 宿主移出后该 Host 重访:本插件动态补位(此时归属已属本代)
     await route.handler({ headers: { host: 'lan.test' } }, {})
     assert.deepEqual(fenceHosts, ['lan.test'])
     assert.deepEqual(trustedHosts, ['lan.test'])
 
-    // 宿主重建两类数组并恢复官方条目(数组引用换代)
+    // 宿主重建数组并恢复官方条目(数组引用换代)
     const rebuiltFence = ['lan.test']
     fenceHolder.current = { trustedHosts: rebuiltFence }
-    const rebuiltMirror = ['lan.test']
-    holder.current = { trustedHosts: rebuiltMirror }
     dispose()
     assert.deepEqual(rebuiltFence, ['lan.test'], '卸载不得撤销宿主恢复的官方条目')
-    assert.deepEqual(rebuiltMirror, ['lan.test'])
   }
 
   // 接管路径:同一形态由新代接管撤销,官方条目不是动态残留
   {
-    const { ctx, webServer, trustedHosts, holder, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['lan.test'] })
+    const { ctx, webServer, trustedHosts, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['lan.test'] })
     webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
     const dispose1 = apply(ctx, { maxHosts: 4 })
     const route = webServer.exact.get('/api/x')
 
     await route.handler({ headers: { host: 'lan.test' } }, {})
     fenceHosts.splice(fenceHosts.indexOf('lan.test'), 1)
-    trustedHosts.splice(trustedHosts.indexOf('lan.test'), 1)
     await route.handler({ headers: { host: 'lan.test' } }, {})
     const rebuiltFence = ['lan.test']
     fenceHolder.current = { trustedHosts: rebuiltFence }
-    const rebuiltMirror = ['lan.test']
-    holder.current = { trustedHosts: rebuiltMirror }
 
     const dispose2 = apply(ctx, { maxHosts: 4 })
     assert.deepEqual(rebuiltFence, ['lan.test'], '接管撤销不得删宿主恢复的官方条目')
-    assert.deepEqual(rebuiltMirror, ['lan.test'])
     assert.ok(!output.some(([, message]) => message === 'auto-trust-all: revoked host lan.test'))
 
     dispose1()
     dispose2()
     assert.deepEqual(rebuiltFence, ['lan.test'])
-    assert.deepEqual(rebuiltMirror, ['lan.test'])
   }
 })
 
 test('场景54 外部移除后他方写回同名: Given 本代条目被外部从同一数组移除后他方写回同名 When 归属已随换代清理 Then 卸载不得凭陈旧台账撤销他方条目,官方与他方异名条目不受牵连', async (t) => {
   mockConsole(t)
-  const { ctx, webServer, trustedHosts, holder, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['official.test'] })
+  const { ctx, webServer, trustedHosts, fenceHosts } = createCtx({ trustedHosts: ['official.test'] })
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose1 = apply(ctx, { maxHosts: 4 })
   const route = webServer.exact.get('/api/x')
@@ -1314,73 +1245,45 @@ test('场景54 外部移除后他方写回同名: Given 本代条目被外部从
 
   // 外部(宿主收缩或其他写入方)从同一数组移除本代条目:引用不变,台账仍含该域名
   fenceHosts.splice(fenceHosts.indexOf('dyn.test'), 1)
-  trustedHosts.splice(trustedHosts.indexOf('dyn.test'), 1)
 
   // 新代接管:前代条目已不在数组,撤销无事可做,归属被清理
   const dispose2 = apply(ctx, { maxHosts: 4 })
   assert.deepEqual(fenceHosts, ['official.test'])
-  assert.deepEqual(trustedHosts, ['official.test'])
 
   // 他方在归属清理之后写回同名条目,并写入自己的异名条目
   fenceHosts.push('dyn.test')
-  trustedHosts.push('dyn.test')
   fenceHosts.push('other.test')
-  trustedHosts.push('other.test')
 
   // 两代卸载:只能撤销仍属本代的条目,陈旧台账不得命中他方写回
   dispose1()
   dispose2()
   assert.deepEqual(fenceHosts, ['official.test', 'dyn.test', 'other.test'], '归属已清的他方写回不得被陈旧台账撤销')
   assert.deepEqual(trustedHosts, ['official.test', 'dyn.test', 'other.test'])
-  assert.deepEqual(holder.current.trustedHosts, trustedHosts)
 })
 
 test('场景55 重建后任意请求不得把官方名记入台账: Given 官方条目被宿主移出后由本插件动态补位、宿主重建数组恢复官方条目 When 其后任意请求触发换代探测 Then 卸载只撤本插件实际推入的条目,官方条目保留', async (t) => {
   mockConsole(t)
-  const { ctx, webServer, trustedHosts, holder, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['lan.test'] })
+  const { ctx, webServer, trustedHosts, fenceHosts, fenceHolder } = createCtx({ trustedHosts: ['lan.test'] })
   webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
   const dispose = apply(ctx, { maxHosts: 4 })
   const route = webServer.exact.get('/api/x')
 
-  // 官方条目被宿主从两类数组移出,同一 Host 重访触发动态补位(本插件实际 push)
+  // 官方条目被宿主从数组移出,同一 Host 重访触发动态补位(本插件实际 push)
   await route.handler({ headers: { host: 'lan.test' } }, {})
   fenceHosts.splice(fenceHosts.indexOf('lan.test'), 1)
-  trustedHosts.splice(trustedHosts.indexOf('lan.test'), 1)
   await route.handler({ headers: { host: 'lan.test' } }, {})
   assert.deepEqual(fenceHosts, ['lan.test'])
 
-  // 宿主重建两类数组并恢复官方条目
+  // 宿主重建数组并恢复官方条目
   const rebuiltFence = ['lan.test']
   fenceHolder.current = { trustedHosts: rebuiltFence }
-  const rebuiltMirror = ['lan.test']
-  holder.current = { trustedHosts: rebuiltMirror }
 
   // 任意请求触发换代探测:数组已含官方名,台账只记本调用实际 push 的条目
   await route.handler({ headers: { host: 'probe.test' } }, {})
   assert.deepEqual(rebuiltFence, ['lan.test', 'probe.test'])
-  assert.deepEqual(rebuiltMirror, ['lan.test', 'probe.test'])
 
   dispose()
   assert.deepEqual(rebuiltFence, ['lan.test'], '官方条目不得因换代探测补记台账而在卸载时被撤销')
-  assert.deepEqual(rebuiltMirror, ['lan.test'])
-})
-
-test('场景56 镜像既存官方条目不记台账: Given 官方条目只被宿主从 fence 移出、镜像仍在场 When 该 Host 重访动态补位 Then 卸载只撤 fence 侧实际推入的条目,官方镜像保留', async (t) => {
-  mockConsole(t)
-  const { ctx, webServer, trustedHosts, fenceHosts } = createCtx({ trustedHosts: ['lan.test'] })
-  webServer.register({ kind: 'exact', path: '/api/x', handler: async () => {} })
-  const dispose = apply(ctx, { maxHosts: 4 })
-  const route = webServer.exact.get('/api/x')
-
-  // 官方条目只从 fence 移出,镜像仍是宿主维护的官方条目
-  fenceHosts.splice(fenceHosts.indexOf('lan.test'), 1)
-  await route.handler({ headers: { host: 'lan.test' } }, {})
-  assert.deepEqual(fenceHosts, ['lan.test'])
-  assert.deepEqual(trustedHosts, ['lan.test'])
-
-  dispose()
-  assert.deepEqual(fenceHosts, [], 'fence 侧本插件推入的动态条目照常撤销')
-  assert.deepEqual(trustedHosts, ['lan.test'], '镜像侧既存官方条目不因同步被记台账而删除')
 })
 
 test('场景57 双实例归属隔离: Given 两个宿主实例各有动态条目 When 一个实例的换代接管后两实例分别卸载 Then 任一代只撤自己实例的条目,本实例卸载仍能清空自己的动态条目', async (t) => {

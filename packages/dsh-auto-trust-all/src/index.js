@@ -1,10 +1,9 @@
 // dsh-auto-trust-all Host 半区:把每个实际到达请求的 Host 头注册进 connection
 // 服务的信任数组,令官方 Host/Origin 信任闸门(可达性闸门,官方文档明言"绝不
 // 建立身份")对泛域名等无法枚举的入口动态放行;原生 cookie 认证与 startup-auth
-// 会话闸门不受影响。webRuntime.trustedHosts 在场时同步镜像(旧代同构自守卫
-// 插件读它,缺席即静默降级)。注册容量封顶,超出按最久未访问(LRU)淘汰,淘汰
-// 与卸载清理作用于两类数组;换代接管即凭跨代共享归属表撤销前代条目,旧动态
-// 信任不留存至重启。启动状态与每次注册、淘汰、撤销均直接输出到 console,
+// 会话闸门不受影响。注册容量封顶,超出按最久未访问(LRU)淘汰,淘汰与卸载清理
+// 作用于信任数组;换代接管即凭跨代共享归属表撤销前代条目,旧动态信任不留存至
+// 重启。启动状态与每次注册、淘汰、撤销均直接输出到 console,
 // 供用户确认生效与入口审计。
 
 import z from '@deepseek-ai/schemastery'
@@ -111,7 +110,6 @@ export function apply(ctx, config) {
   // 本代认作官方的域名(激活时既有的非动态条目 + 运行期以官方身份命中的条目)
   const official = new Set()
   let seenFor = null
-  let mirrorFor = null
   ownedByToken.set(token, owned)
   preByToken.set(token, pre)
   officialByToken.set(token, official)
@@ -145,28 +143,6 @@ export function apply(ctx, config) {
     return lastHostname
   }
 
-  // webRuntime 镜像同步:数组换代即按新引用重建台账并回填;数组事实以 includes
-  // 为准——台账命中但数组已不含该条目(外部移除)时同样回填。台账只记本调用
-  // 实际推入镜像的域名:镜像既存的官方/他方条目只做展示,卸载按归属兜底判定
-  const syncMirror = (hostname) => {
-    if (hostname === undefined) return
-    const mirrorHosts = ctx.get('webRuntime')?.trustedHosts
-    if (!supportedArray(mirrorHosts)) return
-    if (mirrorFor !== mirrorHosts) {
-      mirrorFor = mirrorHosts
-      const book = entryBook(mirrorHosts)
-      for (const known of owned.keys()) {
-        if (ownership.get(known) !== token) continue
-        if (mirrorHosts.includes(known)) continue
-        mirrorHosts.push(known)
-        book.add(known)
-      }
-    }
-    if (mirrorHosts.includes(hostname)) return
-    mirrorHosts.push(hostname)
-    if (ownership.get(hostname) === token) entryBook(mirrorHosts).add(hostname)
-  }
-
   // 从数组移除单条。allowedOwner 为持有该条目的代号令牌:卸载清理传本代,接管
   // 撤销传被撤销代。归属与记账是删除的第一凭据——台账只记本插件实际 push 进该
   // 数组的条目,仍可能因外部改写而陈旧,故台账命中也要校验归属;归属不符只清
@@ -188,9 +164,6 @@ export function apply(ctx, config) {
   const removeFromFence = (hostname, allowedOwner = token) =>
     removeOwned(ctx.get('connection')?.trustedHosts, hostname, allowedOwner)
 
-  const removeFromMirror = (hostname, allowedOwner = token) =>
-    removeOwned(ctx.get('webRuntime')?.trustedHosts, hostname, allowedOwner)
-
   // loopback 判定与官方 isLoopbackHostname 同构(精确 localhost、[::1]、127/8 四段;
   // 官方另有每段 ≤255 校验,本包从简:非法形态跳过登记属保守方向,不影响放行语义):
   // 官方闸门对其恒放行,登记零增益;浏览器语义的 *.localhost 官方并不放行,照常登记
@@ -211,7 +184,6 @@ export function apply(ctx, config) {
     pre.delete(hostname)
     owned.set(hostname, true)
     ownership.set(hostname, token)
-    syncMirror(hostname)
   }
 
   const registerHost = (req) => {
@@ -246,7 +218,6 @@ export function apply(ctx, config) {
           entryBook(hosts).add(hostname)
           console.log('auto-trust-all: registered host ' + hostname)
         }
-        syncMirror(hostname)
         return
       }
       owned.delete(hostname)
@@ -259,10 +230,7 @@ export function apply(ctx, config) {
       else if (ownership.has(hostname) && ownership.get(hostname) !== token) {
         claimExisting(hostname)
         return
-      } else {
-        syncMirror(hostname)
-        return
-      }
+      } else return
     }
     // 激活前已存在的条目(官方初始条目)只记入去重集合,不占归属容量;
     // 若数组条目的归属属于前代,按动态条目认领,不能当成官方条目
@@ -274,13 +242,11 @@ export function apply(ctx, config) {
       pre.add(hostname)
       // 以官方身份命中过的名字记入官方清单:日后宿主先移出再恢复同名时不得误删
       official.add(hostname)
-      syncMirror(hostname)
       return
     }
     while (owned.size >= maxHosts) {
       const oldest = owned.keys().next().value
       // 先撤销再清归属与记账:removeOwned 的台账未命中兜底要读这两处凭据
-      removeFromMirror(oldest)
       const evicted = removeFromFence(oldest)
       owned.delete(oldest)
       if (ownership.get(oldest) === token) ownership.delete(oldest)
@@ -290,7 +256,6 @@ export function apply(ctx, config) {
     ownership.set(hostname, token)
     hosts.push(hostname)
     entryBook(hosts).add(hostname)
-    syncMirror(hostname)
     console.log('auto-trust-all: registered host ' + hostname)
   }
 
@@ -330,18 +295,14 @@ export function apply(ctx, config) {
       return next()
     })
 
-    // 激活即记官方清单:两类数组里不属于任何代的现存条目由宿主自己维护,后续
-    // 即便被宿主短暂移出而由本插件动态补位,宿主重建数组恢复同名时也不得当成
-    // 动态残留撤销。仍在归属表或本插件写入台账里的条目不算官方——换代时数组
-    // 可能携带着前代动态条目,它们要随接管撤销
-    const initialMirror = ctx.get('webRuntime')?.trustedHosts
-    const seedSources = supportedArray(initialMirror) ? [initialHosts, initialMirror] : [initialHosts]
-    for (const hosts of seedSources) {
-      const seededBook = pushedTo.get(hosts)
-      for (const hostname of hosts) {
-        if (ownership.has(hostname) || seededBook?.has(hostname)) continue
-        official.add(hostname)
-      }
+    // 激活即记官方清单:不属于任何代的现存条目由宿主自己维护,后续即便被宿主
+    // 短暂移出而由本插件动态补位,宿主重建数组恢复同名时也不得当成动态残留撤销。
+    // 仍在归属表或本插件写入台账里的条目不算官方——换代时数组可能携带着前代
+    // 动态条目,它们要随接管撤销
+    const seededBook = pushedTo.get(initialHosts)
+    for (const hostname of initialHosts) {
+      if (ownership.has(hostname) || seededBook?.has(hostname)) continue
+      official.add(hostname)
     }
 
     // 本代注册表项:registerHost 供任意代包装器按最新 ACTIVE 代解析
@@ -352,7 +313,7 @@ export function apply(ctx, config) {
       if (generationToken !== token) preByToken.get(generationToken)?.clear()
     }
 
-    // 接管即撤销前代条目:跨代共享归属表里凡不属本代令牌的域名从两类数组移除,
+    // 接管即撤销前代条目:跨代共享归属表里凡不属本代令牌的域名从信任数组移除,
     // 前代随后卸载时归属已不符故不误删;本代从零记账——旧动态信任不留存至重启,
     // 容量只统计在位条目。他方写入的同名条目不在归属表,不在此列。前代注册表项
     // 保留(其 fiber 仍 ACTIVE 时继续兜底);撤销后再清前代归属与记账记忆,防其回填
@@ -360,9 +321,8 @@ export function apply(ctx, config) {
     // 前代 owned 记账兜底
     for (const [hostname, owner] of ownership) {
       if (owner === token) continue
-      const inMirror = removeFromMirror(hostname, owner)
       const inFence = removeFromFence(hostname, owner)
-      if (inMirror || inFence) console.log('auto-trust-all: revoked host ' + hostname)
+      if (inFence) console.log('auto-trust-all: revoked host ' + hostname)
       ownership.delete(hostname)
       ownedByToken.get(owner)?.delete(hostname)
     }
@@ -426,9 +386,8 @@ export function apply(ctx, config) {
     shadowMethod('registerUpgrade', wrapThenDelegate)
     shadowMethod('registerFallback', (handler, previous) => previous.call(webServer, wrap(handler)))
 
-    // 启动横幅:绑定、容量、既有信任条目与镜像形态一屏可见
-    const mirror = supportedArray(ctx.get('webRuntime')?.trustedHosts)
-    console.log('auto-trust-all: 动态信任已启用 (bind ' + webServer.host + ', 容量 ' + maxHosts + '), 既有信任 ' + initialHosts.length + ' 项: ' + (initialHosts.join(', ') || '无') + ', 镜像 webRuntime ' + (mirror ? '在场' : '缺席'))
+    // 启动横幅:绑定、容量与既有信任条目一屏可见
+    console.log('auto-trust-all: 动态信任已启用 (bind ' + webServer.host + ', 容量 ' + maxHosts + '), 既有信任 ' + initialHosts.length + ' 项: ' + (initialHosts.join(', ') || '无'))
   }
 
   if (ready()) {
@@ -447,7 +406,7 @@ export function apply(ctx, config) {
 
   // 卸载即断开本代注册并撤销本代放行:只删注册表中的自己一项,不触碰他代;
   // 包装器每请求解析最新 ACTIVE 代,仍有 ACTIVE 代时注册自动交回最新代(新代先
-  // 卸载的场景由旧代继续服务)。条目按跨代共享归属表判定——仍属本代的从两类
+  // 卸载的场景由旧代继续服务)。条目按跨代共享归属表判定——仍属本代的从信任
   // 数组移除,已被新代接管的域名不误删。未激活时无表项且 owned 为空,幂等
   return () => {
     activated = true
@@ -457,7 +416,6 @@ export function apply(ctx, config) {
     generationsOf(webServer).delete(token)
     for (const hostname of owned.keys()) {
       if (ownership.get(hostname) !== token) continue
-      removeFromMirror(hostname)
       removeFromFence(hostname)
       ownership.delete(hostname)
     }

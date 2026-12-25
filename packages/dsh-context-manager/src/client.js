@@ -3533,7 +3533,6 @@ function createExpandController({
         keepalive: true,
       })
       if (!response) return { kind: 'failed' }
-      if (response.status === 404 || response.status === 405) return { kind: 'unavailable' }
       if (!response.ok) return { kind: 'failed' }
       const data = await response.json().catch(() => null)
       return data && typeof data === 'object' ? { kind: 'ok', data } : { kind: 'failed' }
@@ -3549,7 +3548,6 @@ function createExpandController({
 
   async function deliverHostAutoSendCancel(jobId, sessionId, attempt) {
     const result = await postExpandAutoSend(EXPAND_AUTO_SEND_CANCEL_URL, { jobId, sessionId })
-    if (result.kind === 'unavailable') return
     if (result.kind === 'ok') {
       const status = result.data.state
       if (status === 'sent') {
@@ -3639,7 +3637,6 @@ function createExpandController({
     if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId || state.jobId !== jobId) {
       return 'cancelled'
     }
-    if (result.kind === 'unavailable') return 'unsupported'
     if (result.kind === 'failed') return 'failed'
     const status = result.data
     if (status.owner === 'host' && (status.state === 'sent' || status.state === 'sending')) {
@@ -3693,10 +3690,6 @@ function createExpandController({
       }
       const result = await postExpandAutoSend(EXPAND_AUTO_SEND_CLAIM_URL, { jobId, sessionId })
       if (!state.open || state.phase !== 'result' || state.sessionId !== sessionId || state.jobId !== jobId) {
-        return
-      }
-      if (result.kind === 'unavailable') {
-        send({ automatic: true })
         return
       }
       if (result.kind === 'failed') {
@@ -6200,17 +6193,8 @@ function ContextPanel() {
           return () => style.remove()
         }, 'context-manager styles')
 
-        // 设置卡片:注册进官方「插件」设置页的可配置插件区(keyed slot,
-        // key = 本插件 settings namespace),不占独立设置导航项。
-        // 0.1.7-rc.1+ 该槽被宿主移除,卡片换形注册进插件管理页包详情配置槽
-        // (plugins.bundle.config,key = 包名,管理页 ledger.bundles 判定在场);
-        // 两代槽位并存注册:inject 是声明生命周期效应,错误世代宿主永不声明
-        // 该槽,回调挂起不执行,零成本
-        ctx.slots.inject('settings.plugin.item', () =>
-          ctx.slots.register(
-            { name: 'settings.plugin.item', id: 'context', key: 'context' },
-            () => React.createElement(ContextPanel),
-          ))
+        // 设置卡片:注册进插件管理页包详情配置槽(key = 包名,
+        // 管理页 ledger.bundles 判定在场)
         ctx.slots.inject('plugins.bundle.config', () =>
           ctx.slots.register(
             { name: 'plugins.bundle.config', key: PKG_ID },

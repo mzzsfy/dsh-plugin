@@ -1,7 +1,6 @@
 // dsh-maintain Host 半区:版本监测 + 一键升级 + 安全重启。
 // 双端模式照 dsh-usage-panel:webServer 具名路由供浏览器半区调用;
-// 配置持久化双形态:legacy 走 settings 命名空间 maintain,0.1.7+ 走 profile
-// 条目 config 节(Config 导出 + volatile 热更),检查结果仅存内存。
+// 配置落 profile 条目 config 节(Config 导出 + volatile 热更),检查结果仅存内存。
 
 import { readFileSync, realpathSync } from 'node:fs'
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises'
@@ -57,8 +56,6 @@ export const name = 'dsh-maintain'
 // timer 为软依赖:不进 inject 声明,服务缺失时仅停用自动轮询(状态接口提示),
 // 插件其余能力(状态面板 / 手动检查 / 升级)不受影响,也不因等待服务而阻塞装载
 export const inject = ['webServer']
-
-const NAMESPACE = 'maintain'
 
 const CHECK_TIMEOUT_MS = 20 * 1000
 // 目标版本清单缓存:键含 registry 与版本,切换镜像后不复用旧源结果;上限防长驻进程无界增长
@@ -345,20 +342,14 @@ export const DEFAULT_CHANNEL = 'latest'
 export const DEFAULT_POLL_INTERVAL_SEC = 6 * 60 * 60
 export const DEFAULT_REGISTRY_BASE = 'https://registry.npmjs.org'
 
-// 注册即声明 GUI 设置表单,schema 默认值即生效默认值(rs-workflow-config 先例)。
-// 0.1.7 宿主以静态 Config 导出生成节表单;legacy 宿主经 settings.register 注册同名命名空间。
-// volatile 根包装(照 dsh-llm-pi-gateway volatileWrap 同构):0.1.7 下整节为 live 表单,
-// 节写经 loader volatile 快速道原地热更;旧宿主 schemastery 无 volatile 方法,特性检测原样返回
-export const Config = volatileWrap(z.object({
+// 注册即声明 GUI 设置表单,schema 默认值即生效默认值。宿主以静态 Config 导出生成节表单;
+// 根级 volatile 包装让整节为 live 表单,节写经 loader 原地热更。
+export const Config = z.object({
   channel: z.string().default(DEFAULT_CHANNEL).description('追踪通道:npm dist-tag 名(latest/next/alpha 等,以检查返回的通道列表为准)'),
   pollIntervalSec: z.number().default(DEFAULT_POLL_INTERVAL_SEC).description('轮询间隔秒数,仅正数启用周期检查'),
   registryBase: z.string().default(DEFAULT_REGISTRY_BASE).description('npm registry 基地址,官方源不可达时改为镜像地址'),
   safeModeWhitelist: z.array(z.string()).default([]).description('安全模式升级时保留的第三方插件；不豁免兼容检查'),
-}))
-
-function volatileWrap(schema) {
-  return typeof schema.volatile === 'function' ? schema.volatile() : schema
-}
+}).volatile()
 
 function sendJson(res, status, payload, headers = {}) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers })
@@ -489,17 +480,14 @@ function requestedSafeModeWhitelist(body, safeMode) {
   return value
 }
 
-// volatile ref 动态解包(get 协议,官方 plainOptions 同构);legacy 宿主 config 为普通对象原样透传。
+// volatile ref 动态解包(get 协议,官方 plainOptions 同构)。
 // Config 为根级 volatile 包装,解析产物是整节单 ref,解包一次即得字段明值
 function unwrapVolatile(value) {
   return typeof value?.get === 'function' ? value.get() : value
 }
 
 function readSettings(ctx, config) {
-  const settings = ctx.get('settings')
-  // 双形态读(照 dsh-llm-pi-gateway,特性检测不硬编码版本):
-  // legacy:settings 命名空间 get;0.1.7+:apply 入参 config 整节解包
-  const value = typeof settings?.get === 'function' ? settings.get(NAMESPACE) : unwrapVolatile(config)
+  const value = unwrapVolatile(config)
   return {
     channel: value && typeof value.channel === 'string' && value.channel.trim().length > 0 ? value.channel.trim() : DEFAULT_CHANNEL,
     pollIntervalSec:
@@ -650,18 +638,10 @@ export function apply(ctx, config, dependencies = {}) {
     }),
     'maintain pause gate',
   )
-  const legacySettingsFace = () => {
-    const settings = ctx.get('settings')
-    return typeof settings?.register === 'function' && typeof settings?.update === 'function'
-  }
-  // 写路径分发。0.1.7:configEditor.edit 的 change 回调返回完整 raw config,
+  // 写路径分发。configEditor.edit 的 change 回调返回完整 raw config,
   // 仅 volatile 字段变化时 loader 原地热更不重启插件,apply 无需重入。
   // 服务面缺失发 500 后返回 false,业务异常抛出由路由统一归一 400
   async function persistPatch(res, patch) {
-    if (legacySettingsFace()) {
-      await ctx.get('settings').update(NAMESPACE, patch)
-      return true
-    }
     const editor = ctx.get('configEditor')
     const entry = ctx.fiber?.entry
     if (!editor || typeof editor.edit !== 'function' || !entry) {
@@ -1045,27 +1025,9 @@ export function apply(ctx, config, dependencies = {}) {
       warn('jobs: 服务方法面不可用')
     }
 
-    // 终端:优先根级 terminalController(官方对插件可达的公共面,含未挂载终端分配);
-    // 旧宿主缺该服务时回退 legacy terminals(旧宿主隔离域常不可探)
+    // 终端:经根级 terminalController(官方对插件可达的公共面,含未挂载终端分配)停止
     let terminalController = null
     try { terminalController = ctx.get('terminalController') } catch (error) { warn('terminalController: ' + messageOf(error)) }
-    const stopLegacyTerminals = (terminals, owner) => {
-      if (!terminals || typeof terminals.list !== 'function') return
-      let rows
-      try { rows = terminals.list(owner) } catch (error) { warn('terminals.list: ' + messageOf(error)); return }
-      for (const terminal of Array.isArray(rows) ? rows : []) {
-        if (!terminal || terminal.status?.kind !== 'running') continue
-        record('terminal', String(terminal.sessionId), typeof terminal.name === 'string' && terminal.name !== '' ? terminal.name : null)
-        try {
-          if (typeof terminals.kill !== 'function') throw new Error('terminals.kill 不可用')
-          Promise.resolve(terminals.kill(owner, terminal.sessionId, '升级切换关闭终端')).catch((error) => {
-            warn('terminals.kill: ' + messageOf(error))
-          })
-        } catch (error) {
-          warn('terminals.kill: ' + messageOf(error))
-        }
-      }
-    }
     if (typeof terminalController?.list === 'function' && typeof terminalController?.close === 'function') {
       for (const agent of agents) {
         if (!agent || typeof agent.id !== 'string') continue
@@ -1083,15 +1045,6 @@ export function apply(ctx, config, dependencies = {}) {
           }
         }
       }
-    } else {
-      for (const agent of agents) {
-        try {
-          if (agent?.ctx && typeof agent.ctx.get === 'function') stopLegacyTerminals(agent.ctx.get('terminals'), agent)
-        } catch (error) {
-          warn('terminals: ' + messageOf(error))
-        }
-      }
-      try { stopLegacyTerminals(ctx.get('terminals'), undefined) } catch (error) { warn('terminals: ' + messageOf(error)) }
     }
 
     for (const agent of agents) {
@@ -2205,17 +2158,10 @@ export function apply(ctx, config, dependencies = {}) {
   }
 
   ctx.inject(['settings'], (settingsCtx) => {
-    // 方法面防御对齐 timer 软依赖:settings 服务缺 register 面(0.1.7 已移除)即走
-    // 新形态分支,不在此路径抛错拖垮启动检查
-    if (legacySettingsFace()) {
-      settingsCtx.settings.register(NAMESPACE, Config)
-    } else if (typeof settingsCtx.settings?.configure === 'function') {
-      // 0.1.7 形态:原生自动设置页与本包自定义面板重复,特性检测关闭
-      // (官方 dsh-agent-default-model 同构)
+    // 原生自动设置页与本包自定义面板重复,特性检测关闭(官方 dsh-agent-default-model 同构)
+    if (typeof settingsCtx.settings?.configure === 'function') {
       settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
     }
-    // 启动检查在 settings 注册之后:legacy 命名空间未注册时 readSettings 只能拿默认值,
-    // 配置了镜像地址的部署会确定性检查失败
     runCheck().then(scheduleNext, scheduleNext)
   })
 }
