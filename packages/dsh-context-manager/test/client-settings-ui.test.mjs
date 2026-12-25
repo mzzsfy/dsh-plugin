@@ -131,17 +131,13 @@ async function mountAndOpen(loaded) {
   }
 }
 
-test('设置页:九个开关按四组排列,扩写配置只保留提示词', async () => {
+test('设置页:九个开关按四组排列,扩写配置入口不再留在设置页', async () => {
   const loaded = loadSettingsWithDom()
   let mounted
   try {
     mounted = await mountAndOpen(loaded)
     const { document } = mounted
     assert.equal(document.querySelector('.cx-card__name')?.textContent, '对话增强')
-    assert.equal(
-      document.querySelector('.cx-card__description')?.textContent,
-      '历史输入、对话操作、会话与工作区、提示词扩写的启停与配置',
-    )
     await waitFor(() => document.querySelector('.cx-card--open'), '设置卡片未展开')
     assert.equal(document.querySelector('.cx-panel__hint')?.textContent, '开关变更刷新页面后生效。')
 
@@ -178,9 +174,15 @@ test('设置页:九个开关按四组排列,扩写配置只保留提示词', asy
       { title: '提示词扩写', rows: ['提示词扩写(Alt+:)'], children: ['输入框扩写图标'] },
     ])
 
-    await waitFor(() => document.getElementById('cx-expand-prompt'), '扩写配置字段未加载')
-    assert.equal(document.getElementById('cx-expand-prompt').value, '系统提示词')
-    assert.equal(document.querySelector('label[for="cx-expand-prompt"]')?.textContent, '扩写提示词')
+    await waitFor(() => loaded.requests.filter((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'GET').length >= 2, '扩写开关配置未读取')
+    await act(async () => { await new Promise((resolve) => setImmediate(resolve)) })
+    assert.ok(document.getElementById('cx-expand-prompt') === null,
+      '设置页不得再出现扩写提示词输入')
+    assert.ok(document.querySelector('.cx-expand-config') === null,
+      '设置页不得再出现扩写配置编辑区')
+    assert.ok(document.querySelector('.cx-expand-config__btn') === null,
+      '设置页不得再出现保存扩写配置按钮')
     assert.ok(document.getElementById('cx-expand-provider') === null,
       '设置页不得再出现模型 provider 输入')
     assert.ok(document.getElementById('cx-expand-model') === null,
@@ -189,18 +191,24 @@ test('设置页:九个开关按四组排列,扩写配置只保留提示词', asy
     assert.ok(document.querySelector('label[for="cx-expand-model"]') === null)
     assert.ok(document.getElementById('cx-expand-route-help') === null)
     assert.equal(document.querySelectorAll('.cx-expand-config__help').length, 0, '旧的模型填写说明必须移除')
-    assert.equal(document.querySelector('.cx-expand-config__btn')?.textContent, '保存扩写配置')
-    assert.equal(document.querySelectorAll('.cx-expand-config textarea, .cx-expand-config input').length, 1,
-      '扩写配置只保留提示词输入')
-    assert.ok(document.querySelectorAll('.cx-group')[3].querySelector('.cx-expand-config'),
-      '扩写配置必须归在提示词扩写组内')
+    const expandGroup = document.querySelectorAll('.cx-group')[3]
+    assert.equal(expandGroup.querySelectorAll('.cx-switch').length, 2,
+      '提示词扩写组只保留两个开关')
+    assert.equal(expandGroup.querySelectorAll('textarea').length, 0,
+      '提示词扩写组不得再出现文本输入')
+    assert.equal(expandGroup.querySelectorAll('input:not([type="checkbox"])').length, 0,
+      '提示词扩写组不得再出现非开关输入')
+    assert.equal(
+      document.querySelector('.cx-card__description')?.textContent,
+      '历史输入、对话操作、会话与工作区、提示词扩写的启停',
+    )
   } finally {
     if (mounted) await mounted.restore()
     else loaded.restore()
   }
 })
 
-test('设置页:扩写开关默认勾选,保存扩写提示词只提交 prompt', async () => {
+test('设置页:扩写开关默认勾选,切换只提交开关字段', async () => {
   const loaded = loadSettingsWithDom()
   let mounted
   try {
@@ -217,19 +225,13 @@ test('设置页:扩写开关默认勾选,保存扩写提示词只提交 prompt',
     assert.ok(input, '提示词扩写开关必须存在')
     assert.equal(input.checked, true, '提示词扩写默认勾选')
 
-    await waitFor(() => document.getElementById('cx-expand-prompt'), '扩写配置字段未加载')
-    await act(async () => { document.querySelector('.cx-expand-config__btn').click() })
-    await waitFor(() => loaded.requests.some((request) => request.url === EXPAND_CONFIG_URL
-      && request.method === 'POST' && request.body && Object.hasOwn(request.body, 'prompt')),
-    '保存扩写配置未提交')
-    const saved = loaded.requests.find((request) => request.url === EXPAND_CONFIG_URL
-      && request.method === 'POST' && request.body && Object.hasOwn(request.body, 'prompt'))
-    assert.deepEqual(saved.body, { prompt: '系统提示词' })
-
     await act(async () => { input.click() })
     await waitFor(() => loaded.requests.some((request) => request.url === EXPAND_CONFIG_URL
       && request.method === 'POST' && request.body && request.body.enabled === false),
     '关闭扩写开关未提交')
+    const toggled = loaded.requests.find((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'POST' && request.body && request.body.enabled === false)
+    assert.deepEqual(toggled.body, { enabled: false }, '切换总开关只提交 enabled')
     await waitFor(() => loaded.toasts.some(([text]) => text === '提示词扩写已停用,刷新页面后生效'),
       '关闭扩写开关后缺少刷新生效提示')
     assert.equal(input.checked, false, '关闭后开关应显示未勾选')
@@ -260,7 +262,7 @@ test('设置页:扩写图标开关可独立关闭和恢复,不改总开关', asy
     assert.match(iconRow.getAttribute('title'), /刷新页面/, '图标开关说明必须写明刷新生效')
 
     await waitFor(() => loaded.requests.filter((request) => request.url === EXPAND_CONFIG_URL
-      && request.method === 'GET').length >= 3, '扩写设置未读取')
+      && request.method === 'GET').length >= 2, '扩写设置未读取')
     await act(async () => { iconInput.click() })
     await waitFor(() => loaded.requests.some((request) => request.url === EXPAND_CONFIG_URL
       && request.method === 'POST' && request.body && request.body.buttonEnabled === false),
@@ -302,7 +304,7 @@ test('设置页:图标开关读取持久化的关闭值并显示未勾选', asyn
     const masterInput = switchByLabel('提示词扩写(Alt+:)')?.querySelector('input[type="checkbox"]')
     assert.ok(iconInput && masterInput, '扩写总开关与图标开关必须存在')
     await waitFor(() => loaded.requests.filter((request) => request.url === EXPAND_CONFIG_URL
-      && request.method === 'GET').length >= 3, '扩写设置未读取')
+      && request.method === 'GET').length >= 2, '扩写设置未读取')
     await waitFor(() => iconInput.checked === false, '配置读取为关闭后图标开关必须未勾选')
     assert.equal(masterInput.checked, true, '总开关仍按 enabled 读取为开启')
   } finally {

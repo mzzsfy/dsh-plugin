@@ -138,7 +138,7 @@ function loadOverlayWithDom({
   }
 }
 
-function makeStore(initial, { setModelResult = true } = {}) {
+function makeStore(initial, { setModelResult = true, savePromptResult = { ok: true } } = {}) {
   let state = initial
   const listeners = new Set()
   let closeCalls = 0
@@ -151,7 +151,10 @@ function makeStore(initial, { setModelResult = true } = {}) {
   const styleCalls = []
   const cancelCalls = []
   const setModelCalls = []
+  const setPromptCalls = []
   let nextSetModelResult = setModelResult
+  let promptSaveCalls = 0
+  let nextSavePromptResult = savePromptResult
   return {
     getCloseCalls: () => closeCalls,
     getOpenCalls: () => openCalls,
@@ -163,7 +166,10 @@ function makeStore(initial, { setModelResult = true } = {}) {
     getStyleCalls: () => styleCalls,
     getCancelCalls: () => cancelCalls,
     getSetModelCalls: () => setModelCalls,
+    getSetPromptCalls: () => setPromptCalls,
+    getPromptSaveCalls: () => promptSaveCalls,
     setSetModelResult: (result) => { nextSetModelResult = result },
+    setSavePromptResult: (result) => { nextSavePromptResult = result },
     set(patch) {
       state = { ...state, ...patch }
       for (const listener of [...listeners]) listener()
@@ -180,6 +186,15 @@ function makeStore(initial, { setModelResult = true } = {}) {
       setModel(provider, model) {
         setModelCalls.push({ provider, model })
         return Promise.resolve(nextSetModelResult)
+      },
+      setPrompt(prompt) {
+        setPromptCalls.push(prompt)
+        state = { ...state, prompt }
+        for (const listener of [...listeners]) listener()
+      },
+      async savePrompt() {
+        promptSaveCalls += 1
+        return nextSavePromptResult
       },
       cancel() { cancelCalls.push(true) }, send() { sendCalls += 1; return false },
       cancelAutoSend() { cancelAutoSendCalls += 1 }, dispose() {},
@@ -214,6 +229,7 @@ function appendComposerTools(document, { id, withHistory = true }) {
 function expandSnapshot(overrides = {}) {
   return {
     enabled: true, buttonEnabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
+    prompt: '', promptSaving: false,
     original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
     style: 'simple',
     modelChoice: null, modelSaving: false,
@@ -394,6 +410,51 @@ test('扩写悬浮窗:打开聚焦目标只读时保持原焦点', async () => {
   }
 })
 
+test('扩写悬浮窗:关闭重开折叠项复位且未保存提示词草稿保留', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    prompt: '已保存提示词', promptSaving: false,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const toggle = () => document.querySelector('.cx-expand button.cx-expand__prompt-toggle')
+    await act(async () => { toggle().click() })
+    const textarea = document.getElementById('cx-expand-prompt')
+    assert.ok(textarea, '展开后必须出现提示词编辑区')
+    const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setValue.call(textarea, '未保存草稿')
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    assert.deepEqual(store.getSetPromptCalls(), ['未保存草稿'])
+    assert.equal(textarea.value, '未保存草稿')
+
+    await act(async () => { store.set({ open: false }) })
+    assert.ok(document.querySelector('.cx-expand') === null, '关闭悬浮窗后不再渲染')
+    await act(async () => { store.set({ open: true }) })
+    assert.ok(toggle(), '重开后折叠入口必须存在')
+    assert.equal(toggle().getAttribute('aria-expanded'), 'false', '重开后折叠项必须复位收起')
+    assert.ok(document.getElementById('cx-expand-prompt') === null, '重开后默认不得展开提示词编辑区')
+
+    await act(async () => { toggle().click() })
+    assert.equal(document.getElementById('cx-expand-prompt').value, '未保存草稿',
+      '重开后必须保留未保存提示词草稿')
+    assert.equal(store.getPromptSaveCalls(), 0, '未点击保存时不得自动保存')
+    assert.equal(store.getSendCalls(), 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
 test('扩写悬浮窗:打开聚焦完成后重新定位不抢占已移走的焦点', async () => {
   const { overlay, dom, restore } = loadOverlayWithDom()
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -444,8 +505,13 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     const original = document.getElementById('cx-expand-original')
     assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original')
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', 'cx-expand-original', '生成',
+      '关闭', '简单', '详细', '编辑', 'cx-expand-original', '生成',
     ])
+    await act(async () => { document.querySelector('.cx-expand__prompt-toggle').click() })
+    assert.deepEqual(focusables(), [
+      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '保存扩写配置', 'cx-expand-original', '生成',
+    ], '展开提示词后,输入区与保存按钮必须进入原有焦点顺序')
+    await act(async () => { original.focus() })
     await act(async () => {
       store.set({
         phase: 'result', result: '完整结果', showResult: true,
@@ -454,7 +520,8 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     })
     assert.equal(document.activeElement === original, true, '完成聚焦不得打断正在编辑的原文区')
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', 'cx-expand-original', 'cx-expand-result',
+      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '保存扩写配置',
+      'cx-expand-original', 'cx-expand-result',
       '重新生成', '复制结果', '修改', '发送 (10s)',
     ])
   } finally {
@@ -2413,5 +2480,116 @@ test('扩写悬浮窗:本地存储不可用时仍注册入口并可在本次会�
     assert.equal(controller.getSnapshot().style, 'simple')
   } finally {
     loaded.restore()
+  }
+})
+
+test('扩写悬浮窗:提示词折叠编辑保存只调用控制器并提示成功', async () => {
+  const toasts = []
+  const { overlay, dom, restore } = loadOverlayWithDom({
+    toast: (...args) => { toasts.push(args) },
+  })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    prompt: '系统提示词', promptSaving: false,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const toggle = () => document.querySelector('.cx-expand button.cx-expand__prompt-toggle')
+    assert.ok(toggle(), '提示词折叠入口必须存在')
+    assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+    assert.equal(toggle().getAttribute('aria-controls'), null, '折叠态不得指向未渲染编辑区')
+    assert.equal(toggle().closest('.cx-expand__control-row')?.querySelector('.cx-expand__control-label')?.tagName, 'SPAN',
+      '折叠态标签必须是普通文本,不得悬挂 label 关联')
+    assert.ok(document.getElementById('cx-expand-prompt') === null, '默认不得展开提示词编辑区')
+
+    await act(async () => { toggle().click() })
+    assert.equal(toggle().getAttribute('aria-expanded'), 'true')
+    assert.equal(toggle().getAttribute('aria-controls'), 'cx-expand-prompt-panel', '展开后必须关联编辑区')
+    const textarea = document.getElementById('cx-expand-prompt')
+    assert.ok(textarea, '展开后必须出现提示词编辑区')
+    assert.equal(textarea.value, '系统提示词')
+    const label = document.querySelector('label[for="cx-expand-prompt"]')
+    assert.equal(label?.textContent, '扩写提示词')
+    assert.ok(label?.control === textarea, '提示词编辑区必须关联可见 label')
+
+    const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setValue.call(textarea, '新的提示词')
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    assert.deepEqual(store.getSetPromptCalls(), ['新的提示词'])
+    assert.equal(textarea.value, '新的提示词', '受控编辑区必须保留输入')
+
+    const save = document.querySelector('.cx-expand__prompt-save')
+    assert.ok(save, '展开后必须出现保存按钮')
+    assert.equal(save.textContent, '保存扩写配置')
+    await act(async () => {
+      save.click()
+      await new Promise((resolve) => setImmediate(resolve))
+    })
+    assert.equal(store.getPromptSaveCalls(), 1)
+    assert.ok(toasts.some(([text]) => text === '扩写配置已保存'), '保存成功必须提示')
+    assert.equal(store.getSendCalls(), 0)
+    assert.equal(store.getDraftWriteCalls(), 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:提示词生成或保存中禁用,保存失败保留面板并提示', async () => {
+  const toasts = []
+  const { overlay, dom, restore } = loadOverlayWithDom({
+    toast: (...args) => { toasts.push(args) },
+  })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    prompt: '系统提示词', promptSaving: false,
+  }), { savePromptResult: { ok: false, error: '写入失败' } })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    await act(async () => {
+      document.querySelector('.cx-expand button.cx-expand__prompt-toggle').click()
+    })
+    const promptText = () => document.getElementById('cx-expand-prompt')
+    const saveButton = () => document.querySelector('.cx-expand__prompt-save')
+    assert.ok(promptText() && saveButton(), '展开后必须出现提示词编辑区与保存按钮')
+
+    await act(async () => { store.set({ promptSaving: true }) })
+    assert.equal(promptText().readOnly, true, '保存中提示词必须只读')
+    assert.equal(saveButton().disabled, true, '保存中不得再次保存')
+    assert.equal(saveButton().textContent, '保存中…')
+
+    await act(async () => { store.set({ promptSaving: false, phase: 'expanding' }) })
+    assert.equal(promptText().readOnly, true, '生成中提示词必须只读')
+    assert.equal(saveButton().disabled, true, '生成中不得保存')
+
+    await act(async () => { store.set({ phase: 'draft' }) })
+    assert.equal(saveButton().disabled, false, '恢复可保存后按钮必须可用')
+    await act(async () => {
+      saveButton().click()
+      await new Promise((resolve) => setImmediate(resolve))
+    })
+    assert.equal(store.getPromptSaveCalls(), 1)
+    assert.ok(toasts.some(([text]) => String(text).includes('保存失败: 写入失败')), '保存失败必须提示原因')
+    assert.ok(promptText(), '保存失败后必须保留提示词编辑区')
+    assert.equal(store.getSendCalls(), 0)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
   }
 })

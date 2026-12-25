@@ -835,6 +835,7 @@ test('控制器:配置只拉取一次,关闭后重新打开仍保留配置', asy
     controller.ensureConfig()
     await waitFor(() => controller.getSnapshot().enabled === true)
     assert.equal(controller.getSnapshot().buttonEnabled, true, '配置缺少图标开关时按默认显示')
+    assert.equal(controller.getSnapshot().prompt, '自定义提示词', '配置读取必须同时加载扩写提示词')
     controller.open('s1', { original: 'x', phase: 'plain', inputActions })
     controller.close()
     controller.open('s1', { original: 'y', phase: 'plain', inputActions })
@@ -863,6 +864,172 @@ test('控制器:读取关闭的图标开关,仍允许打开扩写', async () => 
       original: '输入框草稿', phase: 'plain', inputActions,
     }), true, '关闭图标开关不得阻止 Alt+: 打开扩写')
   } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:配置读取加载扩写提示词,保存只提交 prompt 并同步回包', async () => {
+  const savedBodies = []
+  const { controller, inputActions, calls } = makeControllerHarness({
+    apiImpl: async (url, options) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options && options.method === 'POST') {
+        const body = JSON.parse(options.body)
+        savedBodies.push(body)
+        return {
+          enabled: true, buttonEnabled: true, prompt: body.prompt + '(服务端归一)',
+          provider: 'override-provider', model: 'override-model',
+        }
+      }
+      return {
+        enabled: true, buttonEnabled: true, prompt: '系统提示词',
+        provider: 'override-provider', model: 'override-model',
+      }
+    },
+  })
+  try {
+    controller.ensureConfig()
+    await waitFor(() => controller.getSnapshot().enabled === true)
+    assert.equal(controller.getSnapshot().prompt, '系统提示词')
+    assert.equal(controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions,
+    }), true)
+    assert.equal(controller.setPrompt('新的提示词'), true)
+    const result = await controller.savePrompt()
+    assert.deepEqual(result, { ok: true })
+    assert.deepEqual(savedBodies, [{ prompt: '新的提示词' }], '保存提示词只提交 prompt')
+    assert.equal(controller.getSnapshot().prompt, '新的提示词(服务端归一)', '保存成功后同步服务端回包')
+    assert.equal(controller.getSnapshot().promptSaving, false)
+    assert.equal(calls.filter((url) => url === '/api/context/expand-config').length, 2,
+      '提示词读取与保存各一次,不额外拉取配置')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:提示词保存失败保留草稿并恢复可保存', async () => {
+  const { controller, inputActions } = makeControllerHarness({
+    apiImpl: async (url, options) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options && options.method === 'POST') {
+        throw new Error('写入失败')
+      }
+      return { enabled: true, buttonEnabled: true, prompt: '原提示词', provider: '', model: '' }
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true, prompt: '原提示词' })
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    controller.setPrompt('修改后的提示词')
+    const result = await controller.savePrompt()
+    assert.deepEqual(result, { ok: false, error: '写入失败' })
+    assert.equal(controller.getSnapshot().prompt, '修改后的提示词', '失败后保留草稿')
+    assert.equal(controller.getSnapshot().promptSaving, false, '失败后恢复可保存')
+    assert.equal(controller.setPrompt('再次修改'), true)
+    assert.equal(controller.getSnapshot().prompt, '再次修改')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:关闭重开保留未保存提示词草稿且不新增配置读取', async () => {
+  const { controller, inputActions, calls } = makeControllerHarness({
+    apiImpl: async (url) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      return { enabled: true, buttonEnabled: true, prompt: '已保存提示词', provider: '', model: '' }
+    },
+  })
+  try {
+    controller.ensureConfig()
+    await waitFor(() => controller.getSnapshot().enabled === true)
+    assert.equal(controller.getSnapshot().prompt, '已保存提示词')
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    assert.equal(controller.setPrompt('未保存草稿'), true)
+    controller.close()
+    assert.equal(controller.getSnapshot().open, false)
+    assert.equal(controller.open('s1', { original: '原文', phase: 'plain', inputActions }), true)
+    assert.equal(controller.getSnapshot().prompt, '未保存草稿', '关闭重开必须保留未保存提示词草稿')
+    assert.equal(calls.filter((url) => url === '/api/context/expand-config').length, 1,
+      '关闭重开不得重新拉取扩写配置')
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:提示词保存中禁用编辑与重复保存,关闭与生成中拒绝保存', async () => {
+  const gate = deferred()
+  const postBodies = []
+  let expandCalls = 0
+  const { controller, inputActions } = makeControllerHarness({
+    fetchImpl: (url, options) => {
+      if (url !== '/api/context/expand') return new Promise(() => {})
+      expandCalls += 1
+      return new Promise((resolve, reject) => {
+        const signal = options && options.signal
+        if (signal && signal.aborted) {
+          reject(new Error('已中止'))
+          return
+        }
+        if (signal) signal.addEventListener('abort', () => reject(new Error('已中止')), { once: true })
+      })
+    },
+    apiImpl: async (url, options) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options && options.method === 'POST') {
+        postBodies.push(JSON.parse(options.body))
+        return gate.promise
+      }
+      return { enabled: true, buttonEnabled: true, prompt: '原提示词', provider: '', model: '' }
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true, buttonEnabled: true, prompt: '原提示词' })
+    assert.equal(controller.setPrompt('关闭态草稿'), false, '关闭态不得编辑提示词')
+    assert.equal(controller.getSnapshot().prompt, '原提示词')
+    assert.deepEqual(await controller.savePrompt(), { ok: false, error: '当前无法保存扩写提示词' },
+      '关闭态不得保存提示词')
+    assert.equal(controller.getSnapshot().promptSaving, false)
+    assert.equal(postBodies.length, 0)
+
+    assert.equal(controller.open('s1', { original: '原文', phase: 'plain', inputActions }), true)
+    controller.expand()
+    assert.equal(controller.getSnapshot().phase, 'expanding')
+    assert.equal(controller.setPrompt('生成中草稿'), false, '生成中不得编辑提示词')
+    assert.equal(controller.getSnapshot().prompt, '原提示词')
+    assert.deepEqual(await controller.savePrompt(), { ok: false, error: '当前无法保存扩写提示词' },
+      '生成中不得保存提示词')
+    assert.equal(controller.getSnapshot().promptSaving, false)
+    assert.equal(expandCalls, 1)
+    controller.cancel()
+    await waitFor(() => controller.getSnapshot().phase === 'failed')
+
+    assert.equal(controller.setPrompt('保存中的提示词'), true)
+    const saving = controller.savePrompt()
+    assert.equal(controller.getSnapshot().promptSaving, true, '保存请求挂起时必须发布保存中状态')
+    assert.equal(controller.setPrompt('保存中草稿'), false, '保存中不得编辑提示词')
+    assert.equal(controller.getSnapshot().prompt, '保存中的提示词')
+    assert.deepEqual(await controller.savePrompt(), { ok: false, error: '当前无法保存扩写提示词' },
+      '保存中不得重复提交')
+    assert.deepEqual(postBodies, [{ prompt: '保存中的提示词' }], '保存中不得发出第二个 POST')
+    gate.resolve({ enabled: true, buttonEnabled: true, prompt: '保存中的提示词(服务端归一)' })
+    assert.deepEqual(await saving, { ok: true })
+    assert.equal(controller.getSnapshot().promptSaving, false)
+    assert.equal(controller.getSnapshot().prompt, '保存中的提示词(服务端归一)')
+    assert.equal(controller.setPrompt('保存后可编辑'), true)
+  } finally {
+    gate.resolve({})
     controller.dispose()
   }
 })

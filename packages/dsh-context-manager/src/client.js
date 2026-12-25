@@ -341,25 +341,19 @@ const CSS = [
   '.cx-expand__btn--ghost { border-color:var(--cx-border-strong); background:transparent; color:var(--cx-text); }',
   '.cx-expand__btn--ghost:hover:not(:disabled) { background:var(--cx-hover); }',
   '.cx-expand__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  '.cx-expand__prompt-toggle { appearance:none; box-sizing:border-box; flex:none; min-height:28px; padding:0 8px;',
+  '  border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm); background:transparent;',
+  '  color:var(--cx-text); cursor:pointer; font:inherit; font-size:12px; line-height:18px; }',
+  '.cx-expand__prompt-toggle:hover { background:var(--cx-hover); }',
+  '.cx-expand__prompt-toggle:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
+  '.cx-expand__prompt-panel { gap:8px; }',
+  '.cx-expand__prompt-text { min-height:96px; font-size:12px; line-height:18px; }',
+  '.cx-expand__prompt-actions { display:flex; justify-content:flex-end; }',
+  '.cx-expand__prompt-save { min-height:28px; font-size:12px; line-height:18px; }',
   '.cx-expand__spinner { flex:none; width:12px; height:12px; box-sizing:border-box; border-radius:50%;',
   '  border:2px solid var(--cx-border-strong); border-top-color:var(--cx-accent); animation:cx-expand-spin .8s linear infinite; }',
   '@keyframes cx-expand-spin { to { transform:rotate(360deg); } }',
   '@media (prefers-reduced-motion: reduce) { .cx-expand__spinner { animation:none; } }',
-  '.cx-expand-config { display:flex; flex-direction:column; gap:12px; padding:0; }',
-  '.cx-group__children + .cx-expand-config { margin-top:4px; padding-top:12px; border-top:.5px solid var(--cx-border); }',
-  '.cx-expand-config__field { display:flex; flex-direction:column; gap:4px; }',
-  '.cx-expand-config__label { color:var(--cx-text-sub); font-size:13px; line-height:20px; }',
-  '.cx-expand-config__textarea { box-sizing:border-box; width:100%; min-height:96px; resize:vertical; padding:6px 8px;',
-  '  border:1px solid var(--cx-border-strong); border-radius:var(--cx-radius-sm);',
-  '  background:var(--cx-bg-sub); color:var(--cx-text); font:inherit; font-size:12px; line-height:18px; }',
-  '.cx-expand-config__textarea:focus { outline:2px solid var(--cx-focus); outline-offset:-2px; }',
-  '.cx-expand-config__actions { display:flex; justify-content:flex-end; gap:8px; }',
-  '.cx-expand-config__btn { appearance:none; box-sizing:border-box; min-height:28px; padding:0 10px; border:1px solid transparent;',
-  '  border-radius:var(--cx-radius-sm); background:var(--cx-accent); color:var(--dsw-alias-bg-base); cursor:pointer;',
-  '  font:inherit; font-size:12px; font-weight:500; line-height:18px; }',
-  '.cx-expand-config__btn:hover:not(:disabled) { background:var(--cx-accent-deep); }',
-  '.cx-expand-config__btn:disabled { opacity:.5; cursor:not-allowed; }',
-  '.cx-expand-config__btn:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
 ].join('\n')
 
 const INPUTS_URL = '/api/context/inputs'
@@ -2873,6 +2867,9 @@ const EXPAND_BUSY_TITLE = '输入框处理中,暂不能扩写'
 const EXPAND_ORIGINAL_ID = 'cx-expand-original'
 const EXPAND_RESULT_ID = 'cx-expand-result'
 const EXPAND_MODEL_SELECT_ID = 'cx-expand-model-select'
+const EXPAND_PROMPT_ID = 'cx-expand-prompt'
+const EXPAND_PROMPT_LABEL_ID = 'cx-expand-prompt-label'
+const EXPAND_PROMPT_PANEL_ID = 'cx-expand-prompt-panel'
 const EXPAND_STYLE_SIMPLE = 'simple'
 const EXPAND_STYLE_DETAILED = 'detailed'
 const EXPAND_STYLE_OPTIONS = [
@@ -3062,6 +3059,8 @@ function createExpandController({
   let state = {
     enabled: false,
     buttonEnabled: false,
+    prompt: '',
+    promptSaving: false,
     open: false, sessionId: '', title: '', phase: 'idle',
     original: '', result: '', error: '',
     showResult: false, resultStale: false,
@@ -3352,6 +3351,7 @@ function createExpandController({
       ...state,
       enabled: Boolean(payload && payload.enabled === true),
       buttonEnabled: Boolean(payload && payload.buttonEnabled !== false),
+      prompt: payload && typeof payload.prompt === 'string' ? payload.prompt : '',
     }
     publish()
   }
@@ -3368,6 +3368,34 @@ function createExpandController({
         setConfig(payload)
       })
       .catch(() => { configLoading = false })
+  }
+
+  function setPrompt(prompt) {
+    if (!state.open || state.phase === 'expanding' || state.promptSaving) return false
+    patch({ prompt: typeof prompt === 'string' ? prompt : '' })
+    return true
+  }
+
+  async function savePrompt() {
+    if (!state.open || state.phase === 'expanding' || state.promptSaving) {
+      return { ok: false, error: '当前无法保存扩写提示词' }
+    }
+    const value = state.prompt
+    patch({ promptSaving: true })
+    try {
+      const payload = await api(EXPAND_CONFIG_URL, {
+        method: 'POST',
+        body: JSON.stringify({ prompt: value }),
+      })
+      patch({
+        prompt: payload && typeof payload.prompt === 'string' ? payload.prompt : value,
+        promptSaving: false,
+      })
+      return { ok: true }
+    } catch (error) {
+      patch({ promptSaving: false })
+      return { ok: false, error: expandErrorText(error) }
+    }
   }
 
   function open(sessionId, options = {}) {
@@ -3646,7 +3674,7 @@ function createExpandController({
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    ensureConfig, setConfig, open, close, focus, syncComposer, setOriginal, editResult, setStyle, setModel,
+    ensureConfig, setConfig, setPrompt, savePrompt, open, close, focus, syncComposer, setOriginal, editResult, setStyle, setModel,
     expand, cancel, send, cancelAutoSend, dispose,
   }
 }
@@ -4264,6 +4292,11 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   const handledFocusSeqRef = useRef(0)
   const placement = useExpandPlacement(snap.sessionId, snap.open)
   const expanding = snap.phase === 'expanding'
+  const [promptOpen, setPromptOpen] = useState(false)
+
+  useEffect(() => {
+    if (!snap.open) setPromptOpen(false)
+  }, [snap.open])
 
   // 打开、快捷键再次聚焦与流式完成时把焦点落到对应编辑区;
   // 打开聚焦必须等浮窗定位完成且目标可编辑, 同一聚焦请求只消费一次
@@ -4479,6 +4512,20 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
     })
   }
 
+  function savePromptConfig() {
+    Promise.resolve()
+      .then(() => controller.savePrompt())
+      .then((result) => {
+        if (result && result.ok) {
+          toast('扩写配置已保存')
+          return
+        }
+        toast('保存失败: ' + (result && result.error ? result.error : '未知错误'), { kind: 'error' })
+      }, (error) => {
+        toast('保存失败: ' + expandErrorText(error), { kind: 'error' })
+      })
+  }
+
   const originalSection = h('section', { className: 'cx-expand__section' },
     h('div', { className: 'cx-expand__label-row' },
       h('label', { className: 'cx-expand__label', htmlFor: EXPAND_ORIGINAL_ID }, '原文'),
@@ -4544,6 +4591,51 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
       }, option.label)),
     ),
   )
+  const promptLabel = promptOpen
+    ? h('label', {
+      id: EXPAND_PROMPT_LABEL_ID,
+      className: 'cx-expand__control-label',
+      htmlFor: EXPAND_PROMPT_ID,
+    }, '扩写提示词')
+    : h('span', {
+      id: EXPAND_PROMPT_LABEL_ID,
+      className: 'cx-expand__control-label',
+    }, '扩写提示词')
+  const promptRow = h('div', { className: 'cx-expand__control-row' },
+    promptLabel,
+    h('button', {
+      type: 'button',
+      className: 'cx-expand__prompt-toggle',
+      'aria-expanded': promptOpen,
+      'aria-controls': promptOpen ? EXPAND_PROMPT_PANEL_ID : undefined,
+      'aria-label': promptOpen ? '收起扩写提示词' : '编辑扩写提示词',
+      title: promptOpen ? '收起扩写提示词' : '编辑扩写提示词',
+      onClick: () => setPromptOpen(!promptOpen),
+    }, promptOpen ? '收起' : '编辑'),
+  )
+  const promptPanel = promptOpen
+    ? h('section', {
+      id: EXPAND_PROMPT_PANEL_ID,
+      className: 'cx-expand__section cx-expand__prompt-panel',
+      'aria-labelledby': EXPAND_PROMPT_LABEL_ID,
+    },
+      h('textarea', {
+        id: EXPAND_PROMPT_ID,
+        className: 'cx-expand__text cx-expand__prompt-text',
+        value: typeof snap.prompt === 'string' ? snap.prompt : '',
+        readOnly: expanding || snap.promptSaving,
+        onChange: (event) => controller.setPrompt(event.target.value),
+      }),
+      h('div', { className: 'cx-expand__prompt-actions' },
+        h('button', {
+          type: 'button',
+          className: 'cx-expand__btn cx-expand__prompt-save',
+          disabled: expanding || snap.promptSaving,
+          onClick: savePromptConfig,
+        }, snap.promptSaving ? '保存中…' : '保存扩写配置'),
+      ),
+    )
+    : null
   const modelSelectRow = h('div', { className: 'cx-expand__control-row' },
     h('label', {
       className: 'cx-expand__control-label',
@@ -4600,7 +4692,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
         onClick: closeWithFocus,
       }, '关闭'),
     ),
-    h('div', { className: 'cx-expand__body' }, modelSelectRow, styleRow, originalSection, resultSection),
+    h('div', { className: 'cx-expand__body' }, modelSelectRow, styleRow, promptRow, promptPanel, originalSection, resultSection),
     snap.error !== '' ? h('div', { className: 'cx-expand__error', role: 'alert' }, snap.error) : null,
     h('div', { className: 'cx-expand__footer' },
       status !== '' ? h('div', { className: 'cx-expand__status', 'aria-live': 'polite' },
@@ -4685,50 +4777,6 @@ const EXPAND_BUTTON_SWITCH_TITLE = '输入框工具排历史按钮旁的提示�
 const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
 const ExpandButtonSwitchRow = switchRow(EXPAND_CONFIG_URL, '输入框扩写图标', EXPAND_BUTTON_SWITCH_TITLE, '输入框扩写图标', 'buttonEnabled')
 
-function ExpandConfigRow() {
-  const [loaded, setLoaded] = useState(false)
-  const [prompt, setPrompt] = useState('')
-  const [saving, setSaving] = useState(false)
-  useEffect(() => {
-    let alive = true
-    api(EXPAND_CONFIG_URL)
-      .then((payload) => {
-        if (!alive || !payload) return
-        setPrompt(typeof payload.prompt === 'string' ? payload.prompt : '')
-        setLoaded(true)
-      })
-      .catch(() => {})
-    return () => { alive = false }
-  }, [])
-  const save = () => {
-    setSaving(true)
-    api(EXPAND_CONFIG_URL, { method: 'POST', body: JSON.stringify({ prompt }) })
-      .then(() => toast('扩写配置已保存'))
-      .catch((error) => toast('保存失败: ' + expandErrorText(error), { kind: 'error' }))
-      .finally(() => setSaving(false))
-  }
-  if (!loaded) return null
-  return h('div', { className: 'cx-expand-config' },
-    h('div', { className: 'cx-expand-config__field' },
-      h('label', { className: 'cx-expand-config__label', htmlFor: 'cx-expand-prompt' }, '扩写提示词'),
-      h('textarea', {
-        id: 'cx-expand-prompt',
-        className: 'cx-expand-config__textarea',
-        value: prompt,
-        onChange: (event) => setPrompt(event.target.value),
-      }),
-    ),
-    h('div', { className: 'cx-expand-config__actions' },
-      h('button', {
-        type: 'button',
-        className: 'cx-expand-config__btn',
-        disabled: saving,
-        onClick: save,
-      }, saving ? '保存中…' : '保存扩写配置'),
-    ),
-  )
-}
-
 // 「插件」设置页卡片:与同槽位插件卡一致的折叠卡(header 展开/收起 + body);
 // 采用 L1 卡形制(layer-1 底 + 0.5px 描边 + radius-md),不镜像官方卡的固定像素值
 function ContextPanel() {
@@ -4737,7 +4785,7 @@ function ContextPanel() {
     h('button', { type: 'button', className: 'cx-card__header', 'aria-expanded': open, onClick: () => setOpen(!open) },
       h('span', { className: 'cx-card__head-text' },
         h('span', { className: 'cx-card__name' }, '对话增强'),
-        h('span', { className: 'cx-card__description' }, '历史输入、对话操作、会话与工作区、提示词扩写的启停与配置'),
+        h('span', { className: 'cx-card__description' }, '历史输入、对话操作、会话与工作区、提示词扩写的启停'),
       ),
       h('span', { className: 'cx-card__chevron', 'aria-hidden': 'true' },
         h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', fill: 'none' },
@@ -4765,7 +4813,6 @@ function ContextPanel() {
         h('h4', { className: 'cx-group__title' }, '提示词扩写'),
         h('div', { className: 'cx-group__rows' }, h(ExpandSwitchRow)),
         h('div', { className: 'cx-group__children' }, h(ExpandButtonSwitchRow)),
-        h(ExpandConfigRow),
       ),
     ),
   )
