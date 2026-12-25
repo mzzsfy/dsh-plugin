@@ -281,6 +281,13 @@ const createMirrorController = new Function(
   'api', 'EXPAND_CONFIG_URL', 'EXPAND_URL', 'EXPAND_MODEL_URL', 'fetch',
   CLIENT_SRC.slice(CONTROLLER_START, CONTROLLER_END) + '; return createExpandController',
 )
+const MANAGER_START = CLIENT_SRC.indexOf('function createExpandManager(')
+const MANAGER_END = CLIENT_SRC.indexOf('function useExpandSnapshot(')
+assert.ok(MANAGER_START >= 0 && MANAGER_END > MANAGER_START, 'client.js 扩写管理器切片定位失败')
+const createMirrorManager = new Function(
+  'EXPAND_STATE_STORAGE_PREFIX',
+  CLIENT_SRC.slice(MANAGER_START, MANAGER_END) + '; return createExpandManager',
+)
 const SHORTCUT_START = CLIENT_SRC.indexOf('function isExpandShortcut(')
 const SHORTCUT_END = CLIENT_SRC.indexOf('\n}', SHORTCUT_START)
 assert.ok(SHORTCUT_START >= 0 && SHORTCUT_END > SHORTCUT_START, 'client.js 扩写快捷键切片定位失败')
@@ -341,7 +348,8 @@ function makeStyleStore(initial = {}) {
 }
 
 function makeControllerHarness({
-  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore, loadModelCatalog,
+  fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore, stateStore, loadModelCatalog,
+  acquireInput,
 } = {}) {
   const calls = []
   const writes = []
@@ -395,7 +403,9 @@ function makeControllerHarness({
     ...(autoSendDelayMs === undefined ? {} : { autoSendDelayMs }),
     ...(autoSendTickMs === undefined ? {} : { autoSendTickMs }),
     ...(styleStore === undefined ? {} : { styleStore }),
+    ...(stateStore === undefined ? {} : { stateStore }),
     ...(loadModelCatalog === undefined ? {} : { loadModelCatalog }),
+    ...(acquireInput === undefined ? {} : { acquireInput }),
   })
   return {
     controller, inputActions, writes, actions, calls, sessions: defaultSessions, modelSelection,
@@ -580,7 +590,11 @@ test('控制器:流式增量按行解析并实时更新,最终用 done 文本', 
     stream.pushRaw('半"}\n')
     await waitFor(() => controller.getSnapshot().result === '前半')
     assert.equal(controller.getSnapshot().phase, 'expanding')
-    assert.deepEqual(bodies, [{ sessionId: 's1', original: '原文' }])
+    assert.equal(bodies.length, 1)
+    assert.equal(bodies[0].sessionId, 's1')
+    assert.equal(bodies[0].original, '原文')
+    assert.equal(typeof bodies[0].jobId, 'string')
+    assert.ok(bodies[0].jobId.length >= 8, '请求必须携带用于刷新后重连的任务 id')
     stream.pushEvent({ type: 'done', text: '最终文本' })
     stream.close()
     await waitFor(() => controller.getSnapshot().phase === 'result')
@@ -766,8 +780,13 @@ test('控制器:原文修改后标记结果过期,重新生成使用新原文', 
 test('控制器:关闭中止在途请求并丢弃迟到结果', async () => {
   const stream = controllableStream()
   let signal
+  let cancelCalls = 0
   const { controller, inputActions } = makeControllerHarness({
     fetchImpl: async (url, options) => {
+      if (url === '/api/context/expand-cancel') {
+        cancelCalls += 1
+        return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      }
       signal = options.signal
       return stream.response
     },
@@ -779,6 +798,7 @@ test('控制器:关闭中止在途请求并丢弃迟到结果', async () => {
     assert.ok(signal)
     controller.close()
     assert.equal(signal.aborted, true)
+    assert.equal(cancelCalls, 1, '关闭必须通知宿主中止任务')
     assert.equal(controller.getSnapshot().phase, 'idle')
     stream.pushEvent({ type: 'done', text: '迟到结果' })
     stream.close()
@@ -2562,4 +2582,273 @@ test('源码契约:模型行为单行省略且不挤压相邻布局', () => {
     CLIENT_SRC.includes("'.cx-expand__close { appearance:none; flex:none;"),
     '关闭按钮必须保持不参与压缩',
   )
+})
+
+function makeMemoryStateStore() {
+  const values = new Map()
+  return {
+    get length() { return values.size },
+    key(index) { return Array.from(values.keys())[index] ?? null },
+    getItem(key) { return values.has(key) ? values.get(key) : null },
+    setItem(key, value) { values.set(key, String(value)) },
+    removeItem(key) { values.delete(key) },
+    dump() { return new Map(values) },
+  }
+}
+
+test('控制器:发送扩写结果保留引用芯片与原附件', async () => {
+  const harness = makeControllerHarness({ autoSendDelayMs: 100000, autoSendTickMs: 1000 })
+  const live = {
+    draft: '请分析 @a.ts',
+    phase: 'plain',
+    attachmentIds: ['att-1'],
+    occurrences: [{
+      source: 'workspace', ref: 'a.ts', label: 'a.ts', clipboardText: '@a.ts',
+      offset: 4, length: 5, occurrenceId: 1,
+    }],
+  }
+  const writes = []
+  let submits = 0
+  const semanticInput = {
+    state: { getSnapshot: () => live },
+    setDraft(value) {
+      writes.push(value)
+      if (typeof value === 'string') {
+        live.draft = value
+        live.occurrences = []
+      } else {
+        live.draft = value.text
+        live.occurrences = value.references
+      }
+    },
+    submit() { submits += 1 },
+  }
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.open('s1', { original: live.draft, input: semanticInput }), true)
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    harness.controller.cancelAutoSend()
+    assert.equal(harness.controller.send(), true)
+    assert.equal(writes.length, 1, '写入输入框应一次完成')
+    const finalDraft = writes[0]
+    assert.equal(typeof finalDraft, 'object', '有引用芯片时必须按语义草稿写入')
+    assert.equal(finalDraft.text, '扩写结果\n@a.ts', '模型结果未包含引用时补在末尾')
+    assert.equal(finalDraft.references.length, 1)
+    assert.equal(finalDraft.references[0].offset, 5)
+    assert.equal(finalDraft.references[0].length, 5)
+    assert.equal(finalDraft.references[0].source, 'workspace')
+    assert.equal(finalDraft.references[0].clipboardText, '@a.ts')
+    assert.deepEqual(live.attachmentIds, ['att-1'], '既有附件不得被扩写结果替换掉')
+    assert.equal(submits, 1)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:刷新后按任务 id 重新接入后台扩写并取回结果', async () => {
+  const store = makeMemoryStateStore()
+  const gate = deferred()
+  const firstFetch = async (url, options) => {
+    const jobId = JSON.parse(options.body).jobId
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(encoder.encode(lineEvent({ type: 'start', jobId })))
+        controller.enqueue(encoder.encode(lineEvent({ type: 'delta', text: '半截' })))
+        await gate.promise
+        controller.enqueue(encoder.encode(lineEvent({ type: 'done', text: '完整结果' })))
+        controller.close()
+      },
+    })
+    return { ok: true, status: 200, body: stream }
+  }
+  const first = makeControllerHarness({
+    fetchImpl: firstFetch, stateStore: store, autoSendDelayMs: 100000, autoSendTickMs: 1000,
+  })
+  let second = null
+  try {
+    first.controller.setConfig({ enabled: true })
+    first.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: first.inputActions,
+    })
+    first.controller.expand()
+    await waitFor(() => first.controller.getSnapshot().result === '半截')
+    const persisted = JSON.parse(store.getItem('cxExpandState.v1.s1'))
+    assert.equal(persisted.phase, 'expanding')
+    const jobId = persisted.jobId
+    assert.ok(typeof jobId === 'string' && jobId.length >= 8)
+    first.controller.dispose()
+
+    const bodies = []
+    second = makeControllerHarness({
+      stateStore: store,
+      autoSendDelayMs: 100000,
+      autoSendTickMs: 1000,
+      fetchImpl: async (url, options) => {
+        if (url === '/api/context/expand') {
+          bodies.push(JSON.parse(options.body))
+          return ndjsonResponse([
+            lineEvent({ type: 'start', jobId }),
+            lineEvent({ type: 'delta', text: '完整结果' }),
+            lineEvent({ type: 'done', text: '完整结果' }),
+          ])
+        }
+        return { ok: true, status: 200, json: async () => ({ enabled: true }) }
+      },
+    })
+    assert.equal(second.controller.restore('s1', persisted), true)
+    await waitFor(() => second.controller.getSnapshot().phase === 'result')
+    assert.equal(bodies.length, 1, '恢复后应重新接入后台任务')
+    assert.equal(bodies[0].jobId, jobId, '重新接入必须沿用原任务 id')
+    assert.equal(bodies[0].original, '原文')
+    assert.equal(second.controller.getSnapshot().result, '完整结果')
+    assert.equal(second.controller.getSnapshot().open, true)
+  } finally {
+    gate.resolve()
+    first.controller.dispose()
+    second?.controller.dispose()
+  }
+})
+
+test('控制器:页面卸载导致的在途请求失败不得清掉后台任务身份', async () => {
+  const store = makeMemoryStateStore()
+  const fakeWindow = new EventTarget()
+  const previousWindow = globalThis.window
+  globalThis.window = fakeWindow
+  let rejectFetch
+  const pending = new Promise((resolve, reject) => { rejectFetch = reject })
+  const first = makeControllerHarness({
+    fetchImpl: () => pending,
+    stateStore: store,
+    styleStore: makeStyleStore(),
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+  })
+  let second = null
+  try {
+    first.controller.setConfig({ enabled: true })
+    first.controller.open('s1', {
+      original: '原文', phase: 'plain', inputActions: first.inputActions,
+    })
+    first.controller.expand()
+    const before = first.controller.getSnapshot()
+    assert.equal(before.phase, 'expanding')
+    assert.ok(before.jobId.length >= 8)
+    fakeWindow.dispatchEvent(new Event('beforeunload'))
+    rejectFetch(new TypeError('Failed to fetch'))
+    await sleep(0)
+    assert.equal(first.controller.getSnapshot().phase, 'expanding', '卸载中断不得把任务记为失败')
+    assert.equal(first.controller.getSnapshot().jobId, before.jobId, '卸载中断不得清掉任务 id')
+    const persisted = JSON.parse(store.getItem('cxExpandState.v1.s1'))
+    assert.equal(persisted.phase, 'expanding')
+    assert.equal(persisted.jobId, before.jobId)
+    first.controller.dispose()
+
+    const bodies = []
+    second = makeControllerHarness({
+      stateStore: store,
+      styleStore: makeStyleStore(),
+      autoSendDelayMs: 100000,
+      autoSendTickMs: 1000,
+      fetchImpl: async (url, options) => {
+        if (url === '/api/context/expand') {
+          bodies.push(JSON.parse(options.body))
+          return ndjsonResponse([
+            lineEvent({ type: 'start', jobId: before.jobId }),
+            lineEvent({ type: 'delta', text: '恢复结果' }),
+            lineEvent({ type: 'done', text: '恢复结果' }),
+          ])
+        }
+        return { ok: true, status: 200, json: async () => ({ enabled: true }) }
+      },
+    })
+    assert.equal(second.controller.restore('s1', persisted), true)
+    await waitFor(() => second.controller.getSnapshot().phase === 'result')
+    assert.equal(bodies.length, 1)
+    assert.equal(bodies[0].jobId, before.jobId)
+    assert.equal(second.controller.getSnapshot().result, '恢复结果')
+  } finally {
+    first.controller.dispose()
+    second?.controller.dispose()
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+})
+
+test('控制器:无引用芯片时语义输入写回纯文本', async () => {
+  const harness = makeControllerHarness({ autoSendDelayMs: 100000, autoSendTickMs: 1000 })
+  const live = { draft: '原文', phase: 'plain', attachmentIds: [], occurrences: [] }
+  const writes = []
+  const semanticInput = {
+    state: { getSnapshot: () => live },
+    setDraft(value) {
+      writes.push(value)
+      live.draft = typeof value === 'string' ? value : value.text
+    },
+    submit() {},
+  }
+  try {
+    harness.controller.setConfig({ enabled: true })
+    harness.controller.open('s1', { original: live.draft, input: semanticInput })
+    harness.controller.expand()
+    await waitFor(() => harness.controller.getSnapshot().phase === 'result')
+    harness.controller.cancelAutoSend()
+    assert.equal(harness.controller.send(), true)
+    assert.equal(writes[0], '扩写结果', '无引用时保持宿主原有的纯文本写入')
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('扩写管理器:每会话独立控制器,切换只改变可见会话并保留后台状态', () => {
+  const created = new Map()
+  const createController = (sessionId) => {
+    const listeners = new Set()
+    let state = { sessionId, open: false, phase: 'idle', closed: 0, disposed: false }
+    const notify = () => {
+      for (const listener of [...listeners]) listener()
+    }
+    const controller = {
+      getSnapshot: () => state,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      setConfig() {},
+      open(id) {
+        state = { ...state, sessionId: id, open: true, phase: 'expanding' }
+        notify()
+        return true
+      },
+      close() {
+        state = { ...state, open: false, closed: state.closed + 1, phase: 'idle' }
+        notify()
+      },
+      dispose() { state = { ...state, disposed: true } },
+    }
+    created.set(sessionId, controller)
+    return controller
+  }
+  const manager = createMirrorManager('cxExpandState.v1.')({
+    createController, storage: makeMemoryStateStore(),
+  })
+  try {
+    assert.equal(manager.open('s1', {}), true)
+    assert.equal(manager.getSnapshot().sessionId, 's1')
+    assert.equal(manager.getSnapshot().open, true)
+    manager.setActiveSession('s2')
+    assert.equal(manager.getSnapshot().open, false, '当前会话 s2 未打开悬浮窗')
+    assert.equal(created.get('s1').getSnapshot().open, true, 's1 后台任务必须保持打开态')
+    assert.equal(created.get('s1').getSnapshot().closed, 0, '切会话不得关闭 s1 控制器')
+    manager.setActiveSession('s1')
+    assert.equal(manager.getSnapshot().open, true, '切回 s1 恢复原先状态')
+    manager.clearActiveSession('s2')
+    assert.equal(manager.getSnapshot().sessionId, 's1', '非当前会话的卸载清理不得清空当前会话')
+    manager.clearActiveSession('s1')
+    assert.equal(manager.getSnapshot().open, false)
+  } finally {
+    manager.dispose()
+    assert.equal(created.get('s1').getSnapshot().disposed, true, '管理器销毁必须释放所有会话控制器')
+  }
 })

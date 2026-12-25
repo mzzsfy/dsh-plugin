@@ -9,6 +9,7 @@ import { stat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 
 import schemastery from '@deepseek-ai/schemastery'
 
@@ -168,16 +169,6 @@ function respondError(ctx, res, error) {
   sendJson(res, payload.status, { error: payload.message })
 }
 
-// 流式事件逐行 JSON:写完一行即推进;连接已关闭或已结束则静默丢弃
-function sendExpandEvent(res, event, abort) {
-  if (abort.signal.aborted || res.writableEnded || res.destroyed) return
-  try {
-    res.write(JSON.stringify(event) + '\n')
-  } catch {
-    abort.abort()
-  }
-}
-
 function readSettings(ctx, config) {
   const settings = ctx.get('settings')
   // 双形读(maintain 同构):legacy settings 命名空间 get;0.1.7+ apply 入参
@@ -220,6 +211,10 @@ async function persistToggle(ctx, patch) {
 const BODY_MAX_BYTES = 64 * 1024
 const EXPAND_PROMPT_MAX_CHARS = 16 * 1000
 const EXPAND_MODEL_FIELD_MAX_CHARS = 200
+// 扩写任务独立于连接存活,允许切会话/刷新后重连;任务超时与结果保留窗口
+export const EXPAND_JOB_TIMEOUT_MS = 30 * 60 * 1000
+export const EXPAND_JOB_RETENTION_MS = 10 * 60 * 1000
+const EXPAND_JOB_ID_RE = /^[A-Za-z0-9_-]{8,80}$/
 // 请求体读取时限:半开连接不得永久占住 handler(克隆单飞行由此泄漏)
 export const BODY_READ_TIMEOUT_MS = 30 * 1000
 
@@ -788,6 +783,132 @@ export function apply(ctx, config) {
     return { inputs: aggregateInputs(cached ? cached.entries : [], aggregateOptions), aligned: cached !== null }
   }
 
+  // 扩写任务:生成不受 HTTP 连接存活影响,刷新/切会话后按任务 id 重新接入。
+  // 只保留文本与状态,不落盘;宿主进程重启后由客户端重新发起。
+  const expandJobs = new Map()
+
+  function normalizeExpandJobId(value) {
+    return typeof value === 'string' && EXPAND_JOB_ID_RE.test(value) ? value : ''
+  }
+
+  function writeExpandJobEvent(res, event) {
+    if (!res || res.writableEnded || res.destroyed) return false
+    try {
+      res.write(JSON.stringify(event) + '\n')
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function broadcastExpandJob(job, event) {
+    for (const [res, onClose] of job.subscribers) {
+      if (!writeExpandJobEvent(res, event)) {
+        job.subscribers.delete(res)
+        res.off?.('close', onClose)
+      }
+    }
+  }
+
+  function finishExpandJob(job, status, text, error) {
+    if (job.status !== 'running') return
+    job.status = status
+    if (typeof text === 'string') job.text = text
+    if (typeof error === 'string') job.error = error
+    if (job.timeoutTimer !== null) {
+      clearTimeout(job.timeoutTimer)
+      job.timeoutTimer = null
+    }
+    const event = status === 'done'
+      ? { type: 'done', text: job.text }
+      : status === 'stopped'
+        ? { type: 'stopped', text: job.text }
+        : { type: 'error', error: job.error }
+    for (const [res, onClose] of job.subscribers) {
+      writeExpandJobEvent(res, event)
+      if (!res.writableEnded) res.end()
+      res.off?.('close', onClose)
+    }
+    job.subscribers.clear()
+    job.resolveFinished()
+    job.cleanupTimer = setTimeout(() => {
+      if (expandJobs.get(job.id) === job) expandJobs.delete(job.id)
+    }, EXPAND_JOB_RETENTION_MS)
+    job.cleanupTimer.unref?.()
+  }
+
+  function attachExpandJob(res, job) {
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders?.()
+    writeExpandJobEvent(res, { type: 'start', jobId: job.id })
+    if (job.text !== '') writeExpandJobEvent(res, { type: 'delta', text: job.text })
+    if (job.status === 'running') {
+      const onClose = () => { job.subscribers.delete(res) }
+      job.subscribers.set(res, onClose)
+      res.once('close', onClose)
+      return job.finished
+    }
+    const terminal = job.status === 'done'
+      ? { type: 'done', text: job.text }
+      : job.status === 'stopped'
+        ? { type: 'stopped', text: job.text }
+        : { type: 'error', error: job.error }
+    writeExpandJobEvent(res, terminal)
+    if (!res.writableEnded) res.end()
+    return Promise.resolve()
+  }
+
+  async function runExpandJob(job, prepared, options) {
+    let timedOut = false
+    job.timeoutTimer = setTimeout(() => {
+      timedOut = true
+      job.abort.abort()
+    }, EXPAND_JOB_TIMEOUT_MS)
+    job.timeoutTimer.unref?.()
+    try {
+      const text = await consumeExpandStream(prepared.stream({
+        ...prepared.config,
+        system: options.system,
+        messages: options.messages,
+        signal: job.abort.signal,
+        purpose: 'prompt-expand',
+      }), (delta) => {
+        job.text += delta
+        broadcastExpandJob(job, { type: 'delta', text: delta })
+      })
+      if (job.cancelRequested) {
+        finishExpandJob(job, 'stopped', job.text)
+        return
+      }
+      finishExpandJob(job, 'done', text)
+    } catch (error) {
+      if (job.cancelRequested) {
+        finishExpandJob(job, 'stopped', job.text)
+      } else if (timedOut) {
+        finishExpandJob(job, 'failed', job.text, '扩写超时')
+      } else {
+        finishExpandJob(job, 'failed', job.text, errorPayload(ctx, error).message)
+      }
+    }
+  }
+
+  ctx.effect(() => () => {
+    for (const job of [...expandJobs.values()]) {
+      job.cancelRequested = true
+      job.abort.abort()
+      finishExpandJob(job, 'stopped', job.text)
+      if (job.cleanupTimer !== null) {
+        clearTimeout(job.cleanupTimer)
+        job.cleanupTimer = null
+      }
+    }
+    expandJobs.clear()
+  }, 'context-manager expand jobs')
+
   const routes = [
     {
       // 克隆仓库:resolveCloneRequest 校验(url 形态/父目录存在/目录名单段/目标
@@ -1198,23 +1319,26 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 扩写:读目标会话最近事件抽上下文,调宿主 LLM,以逐行 JSON 增量返回文本
+      // 扩写:任务由宿主后台运行,连接断开不中止;同一 jobId 重新接入可续收结果
       path: '/api/context/expand',
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'POST')) return
-        const abort = new AbortController()
         let headersSent = false
-        const onClose = () => {
-          if (!res.writableEnded) abort.abort()
-        }
-        res.once('close', onClose)
         try {
           const body = (await readJsonBody(req)) || {}
           const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
           const original = typeof body.original === 'string' ? body.original.trim() : ''
           const style = normalizeExpandStyle(body.style)
+          const requestedJobId = normalizeExpandJobId(body.jobId)
           if (sessionId === '') throw new Error('sessionId 不能为空')
           if (original === '') throw new Error('请输入原文')
+          const existing = requestedJobId === '' ? undefined : expandJobs.get(requestedJobId)
+          if (existing !== undefined) {
+            if (existing.sessionId !== sessionId) throw new Error('扩写任务不存在')
+            headersSent = true
+            await attachExpandJob(res, existing)
+            return
+          }
           const header = await findHeader(ctx, sessionId, headerCache)
           if (header === undefined) throw new Error(MESSAGES.unknownSession)
           if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
@@ -1227,39 +1351,54 @@ export function apply(ctx, config) {
           if (route === undefined) throw new Error('无法确定扩写模型,请在扩写悬浮窗选择模型')
           const llm = ctx.get('llm')
           if (!llm || typeof llm.prepareCall !== 'function') throw new Error('模型服务不可用')
+          const abort = new AbortController()
           const prepared = await llm.prepareCall({ provider: route.provider, model: route.model }, abort.signal)
-          if (abort.signal.aborted) return
-          res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
-            'cache-control': 'no-cache, no-transform',
-            'x-accel-buffering': 'no',
-          })
+          const jobId = requestedJobId === '' ? randomUUID() : requestedJobId
+          let resolveFinished
+          const finished = new Promise((resolvePromise) => { resolveFinished = resolvePromise })
+          const job = {
+            id: jobId,
+            sessionId,
+            abort,
+            status: 'running',
+            text: '',
+            error: '',
+            subscribers: new Map(),
+            timeoutTimer: null,
+            cleanupTimer: null,
+            cancelRequested: false,
+            finished,
+            resolveFinished,
+          }
+          expandJobs.set(jobId, job)
           headersSent = true
-          res.flushHeaders?.()
-          try {
-            const text = await consumeExpandStream(prepared.stream({
-              ...prepared.config,
-              system: buildExpandSystemPrompt(settings.expandPrompt, style),
-              messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
-              signal: abort.signal,
-              purpose: 'prompt-expand',
-            }), (delta) => {
-              sendExpandEvent(res, { type: 'delta', text: delta }, abort)
-            })
-            if (abort.signal.aborted) return
-            sendExpandEvent(res, { type: 'done', text }, abort)
-          } catch (error) {
-            if (abort.signal.aborted) return
-            sendExpandEvent(res, { type: 'error', error: errorPayload(ctx, error).message }, abort)
-          }
+          const streamDone = attachExpandJob(res, job)
+          void runExpandJob(job, prepared, {
+            system: buildExpandSystemPrompt(settings.expandPrompt, style),
+            messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+          })
+          await streamDone
         } catch (error) {
-          if (!abort.signal.aborted) {
-            if (!headersSent) respondError(ctx, res, error)
-            else sendExpandEvent(res, { type: 'error', error: errorPayload(ctx, error).message }, abort)
+          if (!headersSent) respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 停止扩写任务:中止模型调用,保留已到达的半截结果供重连接续
+      path: '/api/context/expand-cancel',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const jobId = normalizeExpandJobId(body.jobId)
+          const job = jobId === '' ? undefined : expandJobs.get(jobId)
+          if (job !== undefined && job.status === 'running') {
+            job.cancelRequested = true
+            job.abort.abort()
           }
-        } finally {
-          if (headersSent && !res.writableEnded) res.end()
-          res.off('close', onClose)
+          sendJson(res, 200, { ok: job !== undefined, status: job === undefined ? 'missing' : job.status })
+        } catch (error) {
+          respondError(ctx, res, error)
         }
       },
     },

@@ -12,6 +12,14 @@ const cacheDir = mkdtempSync(path.join(tmpdir(), 'cx-expand-'))
 process.env.DSH_HISTORY_CACHE_DIR = cacheDir
 test.after(() => { rmSync(cacheDir, { recursive: true, force: true }) })
 
+async function waitUntil(predicate, timeoutMs = 2000) {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('等待条件超时')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 function makeResponse() {
   const state = {
     status: undefined, body: undefined, headers: {}, headersSent: false, writableEnded: false,
@@ -354,7 +362,10 @@ test('扩写路由:读会话历史组上下文并调用准备好的模型流', a
     assert.equal(res.status, 200)
     assert.equal(res.headers['content-type'], 'application/x-ndjson; charset=utf-8')
     assert.equal(res.headers['cache-control'], 'no-cache, no-transform')
-    assert.deepEqual(res.events(), [
+    const events = res.events()
+    assert.equal(events[0].type, 'start')
+    assert.equal(typeof events[0].jobId, 'string')
+    assert.deepEqual(events.slice(1), [
       { type: 'delta', text: '扩写结果' },
       { type: 'done', text: '扩写结果' },
     ])
@@ -439,7 +450,7 @@ test('扩写路由:模型流失败时以错误事件结束,不再发 done', asyn
     const res = makeResponse()
     await handler(makeRequest('POST', { sessionId: 's1', original: '原文' }), res)
     assert.equal(res.status, 200)
-    const events = res.events()
+    const events = res.events().filter((event) => event.type !== 'start')
     assert.deepEqual(events[0], { type: 'delta', text: '半截' })
     assert.equal(events[1].type, 'error')
     assert.match(events[1].error, /未正常完成/)
@@ -470,6 +481,120 @@ test('扩写路由:详细风格追加约束,简单与已移除风格保持原提
     const legacy = makeResponse()
     await handler(makeRequest('POST', { sessionId: 's1', original: '原文', style: 'concise' }), legacy)
     assert.equal(calls[5].system, '系统提示词')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写任务:连接断开不中止,按 jobId 重连接管并收齐结果', async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let prepareCalls = 0
+  const jobId = 'job-reattach-0001'
+  const llm = {
+    prepareCall: async (config) => {
+      prepareCalls += 1
+      return {
+        config: { ...config },
+        stream: (options) => (async function* chunks() {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: '第一段' }
+          await gate
+          if (options.signal?.aborted) throw new Error('已取消')
+          yield { type: 'text-delta', index: 0, text: '第二段' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: '第一段第二段' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      }
+    },
+  }
+  const harness = makeCtx({
+    llm,
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const first = makeResponse()
+    const firstPending = handler(makeRequest('POST', { sessionId: 's1', original: '原文', jobId }), first)
+    await waitUntil(() => first.events().some((event) => event.type === 'delta'))
+    first.destroyed = true
+
+    const second = makeResponse()
+    const secondPending = handler(makeRequest('POST', { sessionId: 's1', original: '原文', jobId }), second)
+    await waitUntil(() => second.events().some((event) => event.type === 'delta'))
+    assert.deepEqual(second.events(), [
+      { type: 'start', jobId },
+      { type: 'delta', text: '第一段' },
+    ], '断开期间已生成的部分必须作为快照补发')
+    release()
+    await Promise.all([firstPending, secondPending])
+    assert.deepEqual(second.events(), [
+      { type: 'start', jobId },
+      { type: 'delta', text: '第一段' },
+      { type: 'delta', text: '第二段' },
+      { type: 'done', text: '第一段第二段' },
+    ])
+    assert.equal(prepareCalls, 1, '重连不得重复发起模型调用')
+    const firstEvents = first.events()
+    assert.equal(firstEvents.some((event) => event.type === 'done'), false, '已断开连接不再收到终态')
+
+    const third = makeResponse()
+    await handler(makeRequest('POST', { sessionId: 's1', original: '原文', jobId }), third)
+    assert.deepEqual(third.events(), [
+      { type: 'start', jobId },
+      { type: 'delta', text: '第一段第二段' },
+      { type: 'done', text: '第一段第二段' },
+    ], '已完成任务在保留期内重连应直接取回终态')
+    assert.equal(prepareCalls, 1, '取回已完成任务不得重新调用模型')
+
+    const wrongSession = makeResponse()
+    await handler(makeRequest('POST', { sessionId: 's2', original: '原文', jobId }), wrongSession)
+    assert.equal(wrongSession.status, 400)
+    assert.match(wrongSession.body.error, /扩写任务不存在/)
+  } finally {
+    release()
+    harness.dispose()
+  }
+})
+
+test('扩写任务:取消请求中止模型调用并结束为 stopped,保留已生成文本', async () => {
+  const jobId = 'job-cancel-0001'
+  let abortSignal = null
+  const llm = {
+    prepareCall: async (config) => ({
+      config: { ...config },
+      stream: (options) => (async function* chunks() {
+        abortSignal = options.signal
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '半截' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '半截' } }
+        await new Promise((resolve, reject) => {
+          if (options.signal.aborted) {
+            reject(new Error('已中止'))
+            return
+          }
+          options.signal.addEventListener('abort', () => reject(new Error('已中止')), { once: true })
+        })
+      })(),
+    }),
+  }
+  const harness = makeCtx({
+    llm,
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand')
+    const res = makeResponse()
+    const pending = handler(makeRequest('POST', { sessionId: 's1', original: '原文', jobId }), res)
+    await waitUntil(() => res.events().some((event) => event.type === 'delta'))
+    const cancel = harness.routes.get('/api/context/expand-cancel')
+    const cancelRes = makeResponse()
+    await cancel(makeRequest('POST', { jobId }), cancelRes)
+    assert.equal(cancelRes.status, 200)
+    assert.equal(cancelRes.body.ok, true)
+    await pending
+    assert.equal(abortSignal.aborted, true, '取消必须中止上游模型信号')
+    assert.deepEqual(res.events().slice(-1), [{ type: 'stopped', text: '半截' }])
   } finally {
     harness.dispose()
   }

@@ -1139,7 +1139,7 @@ test('扩写按钮:宿主缺少 submit 时隐藏且不注册 Alt+: 打开快捷�
   }
 })
 
-test('扩写按钮:会话切换时关闭旧会话悬浮窗', async () => {
+test('扩写按钮:会话切换时不关闭旧会话悬浮窗,后台任务保留', async () => {
   const { button, dom, restore } = loadOverlayWithDom()
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -1163,7 +1163,7 @@ test('扩写按钮:会话切换时关闭旧会话悬浮窗', async () => {
     await act(async () => { root.render(element('s1')) })
     assert.equal(store.getCloseCalls(), 0)
     await act(async () => { root.render(element('s2')) })
-    assert.equal(store.getCloseCalls(), 1)
+    assert.equal(store.getCloseCalls(), 0, '会话切换不得关闭扩写任务')
   } finally {
     await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
@@ -1369,6 +1369,119 @@ test('扩写悬浮窗:Alt+Enter 在输入区触发发送并阻止默认换行,�
   } finally {
     dom.window.removeEventListener('keydown', onWindowKeydown)
     await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:主输入框 Alt+Enter 在关闭态直接打开并生成,已有结果时发送', async () => {
+  const { overlay, button: ExpandButton, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const api = async (url) => {
+    if (String(url).startsWith('/api/context/expand-model')) {
+      const ref = { provider: 'test-provider', model: 'test-model' }
+      return { session: ref, effective: ref, source: 'session' }
+    }
+    return { enabled: true }
+  }
+  const bodies = []
+  const controller = createMirrorController(
+    api, '/api/context/expand-config', '/api/context/expand', '/api/context/expand-model',
+    async (url, options) => {
+      if (url !== '/api/context/expand') throw new Error('未预期的请求: ' + url)
+      bodies.push(JSON.parse(options.body))
+      return new Response(new ReadableStream({
+        start(stream) {
+          const encoder = new TextEncoder()
+          stream.enqueue(encoder.encode('{"type":"delta","text":"扩写后的"}\n'))
+          stream.enqueue(encoder.encode('{"type":"delta","text":"结果"}\n'))
+          stream.enqueue(encoder.encode('{"type":"done","text":"扩写后的结果"}\n'))
+          stream.close()
+        },
+      }), { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+    },
+  )({
+    requestTimeoutMs: 1000,
+    modelUrl: '/api/context/expand-model',
+    autoSendDelayMs: 100000,
+    autoSendTickMs: 1000,
+  })
+  let host = { draft: '请扩写', phase: 'plain' }
+  const hostListeners = new Set()
+  const getHost = () => host
+  function useHostInput(selector) {
+    const value = React.useSyncExternalStore(
+      (listener) => { hostListeners.add(listener); return () => { hostListeners.delete(listener) } },
+      getHost,
+    )
+    return selector(value)
+  }
+  const setHost = (next) => {
+    host = { ...host, ...next }
+    for (const listener of Array.from(hostListeners)) listener()
+  }
+  let writes = 0
+  let submits = 0
+  const inputActions = {
+    setDraft(text) {
+      writes += 1
+      setHost({ draft: text })
+    },
+    submit() {
+      submits += 1
+      setHost({ draft: '', phase: 'plain' })
+    },
+  }
+  controller.setConfig({ enabled: true })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  const bridgeRoot = createRoot(document.getElementById('bridge-root'))
+  const bridgeElement = () => React.createElement(ExpandButton, {
+    sessionId: 's1',
+    controller,
+    useSession: (selector) => selector(false),
+    useSessions: (selector) => selector(false),
+    useInput: useHostInput,
+    inputActions,
+  })
+  const composer = document.querySelector('[data-composer-input]')
+  const pressAltEnter = async () => {
+    composer.focus()
+    const event = new dom.window.KeyboardEvent('keydown', {
+      key: 'Enter', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { composer.dispatchEvent(event) })
+    return event
+  }
+  try {
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller }))
+      bridgeRoot.render(bridgeElement())
+    })
+    const first = await pressAltEnter()
+    assert.equal(first.defaultPrevented, true, '主输入框 Alt+Enter 必须被接管')
+    for (let tick = 0; tick < 50 && controller.getSnapshot().phase !== 'result'; tick += 1) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const snap = controller.getSnapshot()
+    assert.equal(snap.open, true, '关闭态按 Alt+Enter 必须打开悬浮窗')
+    assert.equal(snap.phase, 'result')
+    assert.equal(snap.result, '扩写后的结果')
+    assert.equal(bodies.length, 1)
+    assert.equal(bodies[0].original, '请扩写')
+    assert.equal(writes, 0, '生成阶段不得提前写入输入框')
+    assert.equal(submits, 0, '生成阶段不得提前发送')
+
+    controller.cancelAutoSend()
+    const second = await pressAltEnter()
+    assert.equal(second.defaultPrevented, true)
+    assert.equal(writes, 1, '已有结果时主输入框 Alt+Enter 发送结果')
+    assert.equal(submits, 1)
+  } finally {
+    await act(async () => { root.unmount(); bridgeRoot.unmount() })
+    controller.dispose()
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
   }
