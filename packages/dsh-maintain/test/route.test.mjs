@@ -702,7 +702,7 @@ const LAYOUT_STUB = {
   link: 'C:/fake-prefix/node_modules/@deepseek-ai/dsh/dsh_link',
 }
 
-// 受管升级路由:门控顺序 目标解析→互斥→受管可用→活跃工作,全部通过才进 runner。
+// 受管升级路由:门控顺序 目标解析→互斥→受管可用,全部通过才进 runner;活跃工作在提交窗口停止。
 // runner 注入桩,禁止测试触发真实 npm(未注入 runner 即真实编排器,fake 路径会被 mkdir);
 // exit 调度经 mock timers 控制
 const IDLE_SERVICES = { agents: { list: () => [] }, jobs: { list: () => [] } }
@@ -760,13 +760,34 @@ test('upgrade:受管安装不可用 409,runner 不得启动', async () => {
   assert.equal(runner.calls.length, 0, '能力缺失路径不得进入 runner')
 })
 
-test('upgrade:活跃检测不可用 fail-closed 409,存在活跃工作 409 不可越', async () => {
+test('upgrade:活跃工作或检测面缺失不再拒绝,照常进入 runner', async () => {
   const runner = makeRunnerStub()
   const blind = makeCtx({ dependencies: DEPS({ runManagedUpgrade: runner }) })
-  const blindDenied = await post(blind.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(blindDenied.status, 409)
-  assert.match(blindDenied.payload.error, /检测不可用/)
-  assert.equal(blindDenied.payload.detectionAvailable, false)
+  const acceptedBlind = await post(blind.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0', autoRestart: false })
+  assert.equal(acceptedBlind.status, 200, '检测面缺失不得再拒绝升级')
+  await drainMicrotasks()
+  await waitForUpgradeResult(blind.routes)
+  const brokenFace = makeCtx({
+    services: { agents: { list: () => [] }, jobs: { list: () => [] }, terminals: {} },
+    dependencies: DEPS({ runManagedUpgrade: runner }),
+  })
+  const acceptedBroken = await post(brokenFace.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0', autoRestart: false })
+  assert.equal(acceptedBroken.status, 200, '检测面残缺不得再拒绝升级')
+  await drainMicrotasks()
+  await waitForUpgradeResult(brokenFace.routes)
+  const realmBroken = makeCtx({
+    services: { agents: { list: () => [{ id: 'a-realm', status: 'idle', ctx: { get: () => ({}) } }] }, jobs: { list: () => [] } },
+    dependencies: DEPS({ runManagedUpgrade: runner }),
+  })
+  const acceptedRealm = await post(realmBroken.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0', autoRestart: false })
+  assert.equal(acceptedRealm.status, 200, 'agent realm 面残缺不得再拒绝升级')
+  await drainMicrotasks()
+  await waitForUpgradeResult(realmBroken.routes)
+  assert.equal(runner.calls.length, 3, '三条路径都必须进入 runner')
+})
+
+test('upgrade:存在活跃工作仍受理,停止动作留给提交窗口', async () => {
+  const runner = makeRunnerStub()
   const pendingTerminals = { list: () => [], hasOwnerActivity: (owner) => owner.id === 'session-pending' }
   const isolatedPending = makeCtx({
     services: {
@@ -776,74 +797,27 @@ test('upgrade:活跃检测不可用 fail-closed 409,存在活跃工作 409 不�
     },
     dependencies: DEPS({ runManagedUpgrade: runner }),
   })
-  const pendingDenied = await post(isolatedPending.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(pendingDenied.status, 409)
-  assert.equal(pendingDenied.payload.items.terminals, 1)
-  assert.equal(pendingDenied.payload.detectionAvailable, true)
+  const pendingAccepted = await post(isolatedPending.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0', autoRestart: false })
+  assert.equal(pendingAccepted.status, 200, 'pending 终端与 job 不得再拒绝升级')
+  await drainMicrotasks()
+  await waitForUpgradeResult(isolatedPending.routes)
   const busy = makeCtx({
     services: { agents: { list: () => [{ id: 'a1', status: 'running' }] }, jobs: { list: () => [] }, terminals: { list: () => [], hasOwnerActivity: () => false } },
     dependencies: DEPS({ runManagedUpgrade: runner }),
   })
-  const busyDenied = await post(busy.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(busyDenied.status, 409)
-  assert.match(busyDenied.payload.error, /活跃工作/)
-  assert.equal(busyDenied.payload.items.agents, 1)
+  const busyAccepted = await post(busy.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0', autoRestart: false })
+  assert.equal(busyAccepted.status, 200, '存在运行中 agent 不得再拒绝升级')
   await drainMicrotasks()
-  assert.equal(runner.calls.length, 0, '活跃工作路径不得进入 runner')
-})
-
-test('upgrade:terminals 面不可见属宿主常态,agents 计数照常门控', async () => {
-  const runner = makeRunnerStub()
-  // 0.2.0 真实形态:terminals 服务对插件 ctx 根与 agent realm 均不可探(agent.ctx.get 返回 undefined),
-  // 活跃 agent 由 agents 计数覆盖,不得因此降级为"检测不可用"
+  await waitForUpgradeResult(busy.routes)
   const noTerminalFace = makeCtx({
     services: { agents: { list: () => [{ id: 'a-live', status: 'running', ctx: { get: () => undefined } }] }, jobs: { list: () => [] } },
     dependencies: DEPS({ runManagedUpgrade: runner }),
   })
-  const denied = await post(noTerminalFace.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(denied.status, 409)
-  assert.match(denied.payload.error, /活跃工作/, 'agents 计数必须照常门控')
-  assert.equal(denied.payload.items.agents, 1)
-  assert.equal(denied.payload.items.terminals, 0)
-  assert.equal(denied.payload.detectionAvailable, true, 'terminals 面不可见不得降级为检测不可用')
-  const idle = makeCtx({
-    services: { agents: { list: () => [{ id: 'a-idle', status: 'idle' }] }, jobs: { list: () => [] } },
-    dependencies: DEPS({ runManagedUpgrade: runner }),
-  })
-  const accepted = await post(idle.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(accepted.status, 200, 'terminals 面不可见且无活跃工作时必须放行')
+  const noTerminalAccepted = await post(noTerminalFace.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0', autoRestart: false })
+  assert.equal(noTerminalAccepted.status, 200, 'terminals 面不可见属宿主常态,不得拒绝升级')
   await drainMicrotasks()
-})
-
-test('upgrade:terminals 面可见但方法面残缺仍降级(残余 fail-closed 路径)', async () => {
-  const runner = makeRunnerStub()
-  const brokenFace = makeCtx({
-    services: { agents: { list: () => [] }, jobs: { list: () => [] }, terminals: {} },
-    dependencies: DEPS({ runManagedUpgrade: runner }),
-  })
-  const denied = await post(brokenFace.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(denied.status, 409)
-  assert.match(denied.payload.error, /检测不可用/, '面可见但残缺属真缺陷,保持 fail-closed')
-  assert.match(denied.payload.error, /terminals\(/, '错误文案必须携带降级明细供定位')
-  assert.equal(denied.payload.detectionAvailable, false)
-  assert.match(denied.payload.items.degraded.terminals, /服务方法面不可用/)
-  await drainMicrotasks()
-  assert.equal(runner.calls.length, 0, '检测降级路径不得进入 runner')
-})
-
-test('upgrade:agent realm 面可见但残缺仍降级(per-agent fail-closed 对称)', async () => {
-  const runner = makeRunnerStub()
-  // realm 面 get('terminals') 返回 {} 与根面残缺同构:扫描 throw → 降级,不得静默当 0 计数
-  const realmBroken = makeCtx({
-    services: { agents: { list: () => [{ id: 'a-realm', status: 'idle', ctx: { get: () => ({}) } }] }, jobs: { list: () => [] } },
-    dependencies: DEPS({ runManagedUpgrade: runner }),
-  })
-  const denied = await post(realmBroken.routes, '/api/maintain/upgrade', { targetVersion: '2.0.0' })
-  assert.equal(denied.status, 409)
-  assert.match(denied.payload.error, /检测不可用/, 'realm 面可见但残缺属真缺陷,保持 fail-closed')
-  assert.equal(denied.payload.detectionAvailable, false)
-  await drainMicrotasks()
-  assert.equal(runner.calls.length, 0, '检测降级路径不得进入 runner')
+  await waitForUpgradeResult(noTerminalFace.routes)
+  assert.equal(runner.calls.length, 3)
 })
 
 test('upgrade:runner 成功调度一次硬退出', async (t) => {
@@ -1784,45 +1758,76 @@ test('M0 A1:宿主单升准备期间状态可查，切槽检查前后活动包�
   assert.equal(settled.pending, true)
 })
 
-test('M0 A1:准备期间新出现活跃工作时不得切槽或重启', async (t) => {
+test('M0 A1:准备期间新出现活跃工作在提交窗口被直接停止并继续切槽', async (t) => {
   const { root, profileDir, managedRoot } = await makePackageAssets(t)
   const original = await snapshotPackageAssets(profileDir)
   const preparation = Promise.withResolvers()
   const agents = []
   const exits = []
+  const cancelled = []
+  const jobKills = []
+  const terminalKills = []
   let switched = false
+  let running = null
   const runner = makeRunnerStub({ result: async (input) => {
     await preparation.promise
     await input.beforeSwitch()
     switched = true
     return { operationId: 'op-too-busy', switched, phase: 'awaiting-restart', slot: 'a' }
   } })
+  const terminalController = {
+    list: (sessionId) => sessionId === 'started-during-preparation'
+      ? [{ id: 'term-1', title: 'shell', state: 'running' }, { id: 'term-2', title: 'old', state: 'exited' }]
+      : [],
+    close: (agent, id) => { terminalKills.push([agent, id]); return Promise.resolve() },
+  }
+  const jobs = {
+    list: (caller) => caller === 'started-during-preparation' ? [{ id: 'job-1', status: 'running', label: 'tests' }] : [],
+    kill: (id, caller, reason) => { jobKills.push([id, caller, reason]); return 'requested' },
+  }
+  running = {
+    id: 'started-during-preparation',
+    status: 'running',
+    session: { header: { cwd: '/repo/demo' } },
+    cancel: (cause, options) => cancelled.push([cause, options]),
+  }
   const { routes } = makeCtx({
     home: root, profileDir, exits,
-    services: { ...IDLE_SERVICES, agents: { list: () => agents } },
+    services: { ...IDLE_SERVICES, agents: { list: () => agents }, jobs, terminalController },
     dependencies: DEPS({ createLayout: async () => ({ ...LAYOUT_STUB, root: managedRoot }), runManagedUpgrade: runner }),
   })
   try {
-    const accepted = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9' })
+    const accepted = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
     assert.equal(accepted.status, 200)
     assert.equal(runner.calls.length, 1)
-    agents.push({ id: 'started-during-preparation', status: 'running' })
+    agents.push(running)
+    assert.equal(cancelled.length, 0, '准备阶段不得提前中断工作')
   } finally {
     preparation.resolve()
   }
   const result = await waitForUpgradeResult(routes)
-  assert.equal(switched, false)
-  assert.equal(result.switched, false)
-  assert.equal(result.ok, false)
-  assert.match(result.error, /提交窗口.*活跃工作/)
-  assert.notEqual(result.exitScheduled, true)
+  assert.equal(switched, true)
+  assert.equal(result.ok, null)
+  assert.equal(result.error, null)
+  assert.deepEqual(cancelled, [[{ kind: 'user' }, { keepInbox: true }]])
+  assert.equal(jobKills.length, 1)
+  assert.deepEqual(jobKills[0].slice(0, 2), ['job-1', 'started-during-preparation'])
+  assert.equal(terminalKills.length, 1)
+  assert.equal(terminalKills[0][0], running)
+  assert.equal(terminalKills[0][1], 'term-1')
+  assert.deepEqual(result.stoppedWork, [
+    { kind: 'job', id: 'job-1', label: 'tests' },
+    { kind: 'terminal', id: 'term-1', label: 'shell' },
+    { kind: 'agent', id: 'started-during-preparation', label: 'demo' },
+  ])
   assert.deepEqual(exits, [])
   assert.deepEqual(await snapshotPackageAssets(profileDir), original)
 })
 
-test('升级:维护闸门挂起的未开步新回合不计入提交窗口活跃工作,切槽后照常放行', async () => {
+test('升级准备期间新回合不再挂起,提交前取消并记录', async () => {
   const agents = []
   const preparation = Promise.withResolvers()
+  const cancelled = []
   let switched = false
   const runner = makeRunnerStub({ result: async (input) => {
     await preparation.promise
@@ -1838,26 +1843,58 @@ test('升级:维护闸门挂起的未开步新回合不计入提交窗口活跃�
   assert.equal(accepted.status, 200)
   const hook = ctx.calls.agentHook
   assert.ok(hook?.listener, 'pre-step 钩子必须已挂')
-  const pausedAgent = { id: 'agent-paused-new-turn', status: 'running' }
-  agents.push(pausedAgent)
+  const agent = { id: 'agent-new-turn', status: 'running', cancel: (cause, options) => cancelled.push([cause, options]) }
+  agents.push(agent)
   let nextCalls = 0
-  let settled = false
-  const waiting = hook.listener({
+  const outcome = await hook.listener({
     step: 1,
-    agent: pausedAgent,
+    agent,
     messages: [{ id: 'human-during-upgrade', role: 'user', source: { kind: 'user' } }],
     signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
   }, async () => { nextCalls += 1; return { kind: 'continue' } })
-  waiting.then(() => { settled = true })
-  await drainMicrotasks()
-  assert.equal(settled, false, '新回合应被维护闸门挂起')
+  assert.equal(outcome.kind, 'continue', '准备期间的新回合不再被维护闸门挂起')
+  assert.equal(nextCalls, 1)
   preparation.resolve()
   const result = await waitForUpgradeResult(routes)
-  assert.equal(switched, true, '挂起的新回合尚未开步,不得阻止切槽')
   assert.equal(result.switched, true)
   assert.equal(result.error, null)
-  await drainMicrotasks()
-  assert.equal(nextCalls, 1, '关闭自动重启后挂起回合必须放行')
+  assert.deepEqual(cancelled, [[{ kind: 'user' }, { keepInbox: true }]])
+  assert.deepEqual(result.stoppedWork.map((item) => item.kind + ':' + item.id), ['agent:agent-new-turn'])
+})
+
+test('升级:缺少 terminalController 时回退 legacy terminals 停止并记录', async () => {
+  const terminalKills = []
+  const agent = { id: 'agent-legacy', status: 'idle' }
+  const legacy = {
+    list: (owner) => owner === agent ? [{ sessionId: 't-legacy', name: 'legacy', status: { kind: 'running' } }] : [],
+    kill: (owner, id, reason) => { terminalKills.push([owner, id]); return Promise.resolve() },
+  }
+  agent.ctx = { get: (name) => name === 'terminals' ? legacy : undefined }
+  const runner = makeRunnerStub({ result: async (input) => {
+    await input.beforeSwitch()
+    return { switched: true, phase: 'awaiting-restart' }
+  } })
+  const { routes } = makeCtx({
+    services: { ...IDLE_SERVICES, agents: { list: () => [agent] }, terminals: legacy },
+    dependencies: DEPS({ runManagedUpgrade: runner }),
+  })
+  assert.equal((await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })).status, 200)
+  const result = await waitForUpgradeResult(routes)
+  assert.deepEqual(terminalKills, [[agent, 't-legacy']])
+  assert.deepEqual(result.stoppedWork, [{ kind: 'terminal', id: 't-legacy', label: 'legacy' }])
+})
+
+test('升级:停止工作服务面缺失时提交窗口不阻断,照常切槽', async () => {
+  const runner = makeRunnerStub({ result: async (input) => {
+    await input.beforeSwitch()
+    return { switched: true, phase: 'awaiting-restart' }
+  } })
+  const { routes } = makeCtx({ dependencies: DEPS({ runManagedUpgrade: runner }) })
+  assert.equal((await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })).status, 200)
+  const result = await waitForUpgradeResult(routes)
+  assert.equal(result.switched, true)
+  assert.equal(result.error, null)
+  assert.deepEqual(result.stoppedWork, [])
 })
 
 async function makeCandidate(t, { evaluator = true } = {}) {
@@ -1926,12 +1963,13 @@ for (const evaluator of [true, false]) {
 }
 
 for (const recheck of ['active-work', 'dispose']) {
-  test('M0:异步复扫期间 ' + recheck + ' 变化须在切槽前再次检查', async (t) => {
+  test('M0:异步复扫期间 ' + recheck + ' 变化须在切槽前再次处理', async (t) => {
     const { profileDir, managedRoot, slot, candidatePackage } = await makeCandidate(t, { evaluator: false })
     const scanning = Promise.withResolvers()
     const releaseScan = Promise.withResolvers()
     const gateFinished = Promise.withResolvers()
     const agents = []
+    const cancelled = []
     let switched = false
     const runner = makeRunnerStub({ result: async (input) => {
       try {
@@ -1960,13 +1998,20 @@ for (const recheck of ['active-work', 'dispose']) {
       assert.equal((await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })).status, 200)
       assert.equal(await Promise.race([scanning.promise, gateFinished.promise]), 'scan')
       if (recheck === 'dispose') ctx.disposeEffects()
-      else agents.push({ id: 'started-during-scan', status: 'running' })
+      else agents.push({ id: 'started-during-scan', status: 'running', cancel: (cause, options) => cancelled.push([cause, options]) })
     } finally {
       releaseScan.resolve()
     }
     const result = await waitForUpgradeResult(routes)
-    assert.equal(switched, false)
-    assert.match(result.error, recheck === 'dispose' ? /维护插件已卸载/ : /提交窗口.*活跃工作/)
+    if (recheck === 'dispose') {
+      assert.equal(switched, false)
+      assert.match(result.error, /维护插件已卸载/)
+    } else {
+      assert.equal(switched, true)
+      assert.equal(result.error, null)
+      assert.deepEqual(cancelled, [[{ kind: 'user' }, { keepInbox: true }]])
+      assert.deepEqual(result.stoppedWork.map((item) => item.kind + ':' + item.id), ['agent:started-during-scan'])
+    }
     assert.deepEqual(exits, [])
   })
 }
@@ -2178,11 +2223,8 @@ test('M0:同一 canonical prefix 的 HMR 延续准备门闩，旧 runner 卸载�
         runManagedUpgrade: otherRunner,
       }),
     })
-    assert.equal((await get(fresh.routes, '/api/maintain/status')).payload.awaitingRestart, true)
-    assert.equal((await invokePreStep(fresh.ctx, 1)).kind, 'reject')
-    assert.equal((await post(fresh.routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })).status, 409)
-    assert.equal((await post(fresh.routes, '/api/maintain/restart', { force: true })).status, 409)
-    assert.equal((await post(fresh.routes, '/api/maintain/safe-mode/restore')).status, 409)
+    assert.equal((await get(fresh.routes, '/api/maintain/status')).payload.awaitingRestart, false, '准备阶段不再占用维护暂停')
+    assert.equal((await invokePreStep(fresh.ctx, 1)).kind, 'allowed', '准备阶段新回合不得被维护闸门拦截')
     assert.deepEqual(fresh.exits, [])
     assert.deepEqual(otherRunner.calls, [])
     assert.deepEqual(calls, [])
@@ -2938,18 +2980,6 @@ test('collectActiveWork:按SessionId查询所属job并检测未发布终端活�
   assert.equal(result.detectionAvailable, true)
 })
 
-test('collectActiveWork:只从 agents 计数排除维护闸门挂起的新回合,其 job 仍计活', () => {
-  const paused = { id: 'paused-turn', status: 'running' }
-  const busy = { id: 'busy-turn', status: 'running' }
-  const agents = { list: () => [paused, busy] }
-  const jobs = { list: (caller) => caller === 'paused-turn' ? [{ id: 'owned-job', status: 'running' }] : [] }
-  const result = collectActiveWork({ get: (name) => ({ agents, jobs })[name] }, new Set(['paused-turn']))
-  assert.equal(result.agents, 1, '挂起新回合不计数，其余 running agent 照常计')
-  assert.equal(result.jobs, 1, '挂起回合已存在的后台 job 必须继续阻断切换')
-  assert.equal(result.total, 2)
-  assert.equal(result.detectionAvailable, true)
-})
-
 test('collectActiveWork:agents/jobs/terminals 计活与去重', () => {
   const terminals = { list: (owner) => owner?.id === 'a1'
     ? [{ sessionId: 't1', status: { kind: 'running' } }, { sessionId: 't3', status: { kind: 'exited' } }]
@@ -2996,20 +3026,6 @@ test('collectActiveWork:无 agent 时 terminals 服务面不可见属常态,不�
   } finally {
     console.warn = originalWarn
   }
-})
-
-test('upgrade:存在活跃工作 409 拒绝,不可越', async () => {
-  const agents = { list: () => [{ id: 'a1', status: 'running' }] }
-  const jobs = { list: () => [] }
-  const terminals = { list: () => [] }
-  const { routes } = makeCtx({ services: { agents, jobs, terminals } })
-  const denied = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9' })
-  assert.equal(denied.status, 409)
-  assert.match(denied.payload.error, /活跃工作/)
-  assert.equal(denied.payload.items.agents, 1)
-  assert.equal(denied.payload.detectionAvailable, true)
-  const status = await get(routes, '/api/maintain/status').then((r) => r.payload)
-  assert.equal(status.upgrade.running, false, '拒绝路径不得触发升级')
 })
 
 test('restart:活跃工作 409,force 越过', async (t) => {
@@ -3139,8 +3155,8 @@ test('audit:触发/落定/拒绝各留一行结构化日志', async () => {
   try {
     const agents = { list: () => [{ id: 'a1', status: 'running' }] }
     const { routes } = makeCtx({ services: { agents } })
-    await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9' })
-    assert.equal(warns.some((text) => text.includes('audit endpoint=upgrade outcome=rejected reason=active-work')), true, '门控拒绝须留审计行')
+    await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', upgradePlugins: true })
+    assert.equal(warns.some((text) => text.includes('audit endpoint=upgrade outcome=rejected reason=unsupported-upgrade-mode')), true, '门控拒绝须留审计行')
     await post(routes, '/api/maintain/restart')
     assert.equal(warns.some((text) => text.includes('audit endpoint=restart outcome=rejected reason=active-work')), true, '重启门控拒绝须留审计行')
     await post(routes, '/api/maintain/restart', { force: true })
@@ -3660,11 +3676,17 @@ test('F08: abort 与本代卸载释放 waiter,不影响计划退出', async (t) 
   assert.deepEqual(exits, [RESTART_EXIT_CODE])
 })
 
-test('F08: 无重启升级结束释放已领取 waiter 并继续 next', async () => {
+test('F08: 提交窗口暂停新回合,无重启升级结束释放 waiter 并继续 next', async () => {
   const exits = []
   let release
   const gate = new Promise((resolve) => { release = resolve })
-  const runner = makeRunnerStub({ result: () => gate.then(() => ({ operationId: 'op-wait', switched: true, phase: 'awaiting-restart', slot: 'a' })) })
+  const stopped = Promise.withResolvers()
+  const runner = makeRunnerStub({ result: async (input) => {
+    await input.beforeSwitch()
+    stopped.resolve()
+    await gate
+    return { operationId: 'op-wait', switched: true, phase: 'awaiting-restart', slot: 'a' }
+  } })
   const { ctx, routes } = makeCtx({
     exits,
     services: { ...IDLE_SERVICES, sessionPersistence: { flush: async () => {} } },
@@ -3672,6 +3694,7 @@ test('F08: 无重启升级结束释放已领取 waiter 并继续 next', async ()
   })
   const accepted = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
   assert.equal(accepted.status, 200)
+  await stopped.promise
   await drainMicrotasks()
   let nextCalls = 0
   let settled = false
@@ -3684,7 +3707,7 @@ test('F08: 无重启升级结束释放已领取 waiter 并继续 next', async ()
     return { kind: 'continue' }
   }).then(() => { settled = true })
   await drainMicrotasks()
-  assert.equal(settled, false)
+  assert.equal(settled, false, '提交窗口内新回合应被暂停')
   assert.equal(nextCalls, 0)
   release()
   for (let i = 0; i < 50 && !settled; i += 1) {

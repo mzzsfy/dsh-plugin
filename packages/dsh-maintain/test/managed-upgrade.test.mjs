@@ -275,6 +275,18 @@ test('提交窗口新增工作时不切链接', async t => {
   await assert.rejects(realpath(f.layout.link), { code: 'ENOENT' })
 })
 
+test('提交窗口停止的工作随升级状态落盘', async t => {
+  const f = await setup(t)
+  const stoppedWork = []
+  const result = await f.api.performManagedUpgrade({
+    ...f, runningPackage: f.originalPackage, targetVersion: '2.0.0', stoppedWork,
+    beforeSwitch: async () => { stoppedWork.push({ kind: 'agent', id: 'a1', label: 'demo' }) },
+  })
+  assert.equal(result.switched, true)
+  const state = JSON.parse(await readFile(join(f.layout.root, 'state.json'), 'utf8'))
+  assert.deepEqual(state.stoppedWork, [{ kind: 'agent', id: 'a1', label: 'demo' }])
+})
+
 test('最终落盘窗口卸载后不切换安装链接', async t => {
   const f = await setup(t)
   let disposed = false
@@ -433,4 +445,3 @@ test('候选验证:候选bin缺失即拒绝', async t => {
   const result = await validateCandidate({ slot: f.slot, candidatePackage: f.candidatePackage, env: process.env })
   assert.equal(result.ok, false)
 })
-

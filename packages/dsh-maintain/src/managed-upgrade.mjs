@@ -112,7 +112,7 @@ export async function validateCandidate({ slot, candidatePackage, env, nodePath 
 
 export async function performManagedUpgrade({ layout, runningPackage, targetVersion, registryBase, env,
   install = installCandidate, validate, beforeSwitch, withSwitchLock = (commit) => commit(), assertCanSwitch, activate = activateInstallation, onPhase = () => {}, onOutput = () => {}, activePackages = [], operationId = randomUUID(), nodePath, npmCli, previousVersion = null, profileId,
-  openUpgradeLock = open, saveState = saveManagedState }) {
+  openUpgradeLock = open, saveState = saveManagedState, stoppedWork = null }) {
   if (!parseSemver(targetVersion)) throw new Error('必须指定合法精确版本')
   if (typeof validate !== 'function' || typeof beforeSwitch !== 'function') throw new Error('缺少隔离验证或提交前门控')
   await mkdir(layout.root, { recursive: true })
@@ -133,6 +133,7 @@ export async function performManagedUpgrade({ layout, runningPackage, targetVers
   const state = {
     operationId, targetVersion, previousVersion, prefix: layout.prefix, originalPackage: layout.originalPackage,
     runningPackage, profileId, phase: 'accepted', startedAt: Date.now(), bin: layout.bin, outputPath,
+    ...(Array.isArray(stoppedWork) ? { stoppedWork } : {}),
   }
   const persistEvidence = async (evidence) => {
     latestEvidence = evidence

@@ -13,6 +13,8 @@ const canDismissUpgradeReceipt = extractLogic('canDismissUpgradeReceipt', { upgr
 const pluginUpgradeSummaryLine = extractLogic('pluginUpgradeSummaryLine')
 const upgradeFinalText = extractLogic('upgradeFinalText', { upgradeResultKind, hasPluginUpgradeFailure })
 const upgradePhaseLabel = extractLogic('upgradePhaseLabel')
+const stoppedWorkSummaryLine = extractLogic('stoppedWorkSummaryLine')
+const stoppedWorkWarningText = extractLogic('stoppedWorkWarningText', { stoppedWorkSummaryLine })
 
 test('hasPluginUpgradeFailure:无插件信息/空 items/非失败状态为 false', () => {
   assert.equal(hasPluginUpgradeFailure(null), false)
@@ -37,6 +39,26 @@ test('shouldAutoAckReceipt:仅成功且插件阶段无失败时自动隐藏', ()
   assert.equal(shouldAutoAckReceipt({ ok: true, exitScheduled: false }), false)
   assert.equal(shouldAutoAckReceipt({ ok: true, exitScheduled: true }), true)
   assert.equal(shouldAutoAckReceipt({ ok: true, pending: true }), false)
+})
+
+test('stoppedWorkSummaryLine:按类型统计中断工作,未知项忽略', () => {
+  assert.equal(stoppedWorkSummaryLine(null), null)
+  assert.equal(stoppedWorkSummaryLine([]), null)
+  assert.equal(stoppedWorkSummaryLine([
+    { kind: 'agent', id: 'a1', label: 'demo' },
+    { kind: 'job', id: 'j1' },
+    { kind: 'terminal', id: 't1' },
+    { kind: 'unknown', id: 'u1' },
+    { kind: 'agent' },
+  ]), '升级中断 3 项工作(会话 1/后台任务 1/终端 1)')
+})
+
+test('stoppedWorkWarningText:已确认回执或无中断不告警', () => {
+  const last = { operationId: 'op-1', stoppedWork: [{ kind: 'agent', id: 'a1' }] }
+  assert.match(stoppedWorkWarningText(last), /^升级中断 1 项工作\(会话 1\)；请检查/)
+  assert.equal(stoppedWorkWarningText({ ...last, receiptSeen: true }), null)
+  assert.equal(stoppedWorkWarningText({ operationId: 'op-2', stoppedWork: [] }), null)
+  assert.equal(stoppedWorkWarningText(null), null)
 })
 
 test('normalizePluginUpgrade:旧 post-restart 三数组结构归一为 items 并保留失败', () => {
@@ -120,7 +142,7 @@ function renderReceipt(last, extraUpgrade = {}, { stored = new Map(), postAck = 
     seenUpgradeReceipts: new Set(),
     window: { localStorage: { getItem: (key) => stored.get(key), setItem: (key, value) => stored.set(key, value) } },
     hasPluginUpgradeFailure, shouldAutoAckReceipt, canDismissUpgradeReceipt, pluginUpgradeSummaryLine,
-    upgradeResultKind, upgradeFinalText, upgradePhaseLabel,
+    upgradeResultKind, upgradeFinalText, upgradePhaseLabel, stoppedWorkSummaryLine,
     fmtTime: () => null, fmtElapsed: () => '1 秒',
     RECEIPT_ACK_URL: '/api/maintain/upgrade/receipt-ack',
     post(url, payload) { calls.push({ url, payload }); return postAck() },
@@ -151,6 +173,14 @@ for (const [name, state, expected] of [
     assert.deepEqual(receipt.calls, [])
   })
 }
+
+test('UpgradeCard: 展示被中断工作摘要', () => {
+  const receipt = renderReceipt({
+    operationId: 'stopped-work', ok: true,
+    stoppedWork: [{ kind: 'agent', id: 'a1', label: 'demo' }, { kind: 'job', id: 'j1' }],
+  })
+  assert.match(receipt.text, /升级中断 2 项工作\(会话 1\/后台任务 1\)，请检查后继续/)
+})
 
 test('UpgradeCard: 健康宿主的历史失败不显示成功，保留折叠明细且只能手动 ack', () => {
   const receipt = renderReceipt({
