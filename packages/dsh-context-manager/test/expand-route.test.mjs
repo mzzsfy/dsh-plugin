@@ -163,6 +163,7 @@ test('扩写配置路由:未保存时默认开启,已有显式关闭保持关闭
     await handler(makeRequest('GET'), config)
     assert.equal(config.status, 200)
     assert.equal(config.body.enabled, true, '未配置扩写开关时必须默认开启')
+    assert.equal(config.body.buttonEnabled, true, '未配置扩写图标开关时必须默认开启')
   } finally {
     fresh.dispose()
   }
@@ -173,6 +174,7 @@ test('扩写配置路由:未保存时默认开启,已有显式关闭保持关闭
     const config = makeResponse()
     await handler(makeRequest('GET'), config)
     assert.equal(config.body.enabled, true, '已有设置缺少扩写字段时按默认开启')
+    assert.equal(config.body.buttonEnabled, true, '已有设置缺少图标字段时按默认开启')
   } finally {
     migrated.dispose()
   }
@@ -183,8 +185,20 @@ test('扩写配置路由:未保存时默认开启,已有显式关闭保持关闭
     const config = makeResponse()
     await handler(makeRequest('GET'), config)
     assert.equal(config.body.enabled, false, '已显式关闭的扩写开关不得被默认值覆盖')
+    assert.equal(config.body.buttonEnabled, true, '扩写总开关关闭时图标开关仍保持独立默认开启')
   } finally {
     disabled.dispose()
+  }
+
+  const iconDisabled = makeCtx({ settingsValue: { expandButtonEnabled: false } })
+  try {
+    const handler = iconDisabled.routes.get('/api/context/expand-config')
+    const config = makeResponse()
+    await handler(makeRequest('GET'), config)
+    assert.equal(config.body.enabled, true, '显式关闭图标开关不得关闭扩写总开关')
+    assert.equal(config.body.buttonEnabled, false, '已显式关闭的图标开关不得被默认值覆盖')
+  } finally {
+    iconDisabled.dispose()
   }
 })
 
@@ -211,6 +225,67 @@ test('扩写配置路由:设置页可关闭并持久化,重新开启生效', asy
   }
 })
 
+test('扩写配置路由:图标开关可独立关闭并持久化,不影响总开关与扩写配置', async () => {
+  const harness = makeCtx({
+    settingsValue: {
+      expandPrompt: '原提示词', expandProvider: 'provider-a', expandModel: 'model-a',
+    },
+  })
+  try {
+    const handler = harness.routes.get('/api/context/expand-config')
+    const off = makeResponse()
+    await handler(makeRequest('POST', { buttonEnabled: false }), off)
+    assert.equal(off.status, 200)
+    assert.equal(off.body.buttonEnabled, false)
+    assert.equal(off.body.enabled, true, '关闭图标开关不得一并关闭扩写总开关')
+    assert.equal(off.body.prompt, '原提示词', '关闭图标开关不得改动扩写提示词')
+    assert.equal(off.body.provider, 'provider-a', '关闭图标开关不得改动扩写模型 provider')
+    assert.equal(off.body.model, 'model-a', '关闭图标开关不得改动扩写模型 id')
+    assert.equal(harness.settingsState.value.expandButtonEnabled, false)
+    assert.equal(harness.settingsState.value.expandEnabled, undefined, '关闭图标开关只写图标配置')
+
+    const readBack = makeResponse()
+    await handler(makeRequest('GET'), readBack)
+    assert.equal(readBack.body.buttonEnabled, false)
+    assert.equal(readBack.body.enabled, true)
+    assert.equal(readBack.body.prompt, '原提示词')
+    assert.equal(readBack.body.provider, 'provider-a')
+    assert.equal(readBack.body.model, 'model-a')
+
+    const on = makeResponse()
+    await handler(makeRequest('POST', { buttonEnabled: true }), on)
+    assert.equal(on.body.buttonEnabled, true)
+    assert.equal(on.body.prompt, '原提示词')
+    assert.equal(on.body.provider, 'provider-a')
+    assert.equal(on.body.model, 'model-a')
+    assert.equal(harness.settingsState.value.expandButtonEnabled, true)
+    assert.equal(harness.settingsState.value.expandEnabled, undefined, '恢复图标开关不写总开关')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('扩写配置路由:buttonEnabled 只接受布尔值,非法值请求不保存', async () => {
+  const harness = makeCtx()
+  try {
+    const handler = harness.routes.get('/api/context/expand-config')
+    const invalid = makeResponse()
+    await handler(makeRequest('POST', { buttonEnabled: 'false' }), invalid)
+    assert.equal(invalid.status, 400, '只含非布尔图标开关的请求必须拒绝')
+    assert.equal(harness.settingsState.value?.expandButtonEnabled, undefined, '非法图标开关值不得落盘')
+
+    const mixed = makeResponse()
+    await handler(makeRequest('POST', { buttonEnabled: 'false', prompt: '合法提示词' }), mixed)
+    assert.equal(mixed.status, 200)
+    assert.equal(mixed.body.buttonEnabled, true, '混传时非布尔图标开关值必须被忽略')
+    assert.equal(mixed.body.prompt, '合法提示词')
+    assert.equal(harness.settingsState.value.expandButtonEnabled, undefined)
+    assert.equal(harness.settingsState.value.expandPrompt, '合法提示词')
+  } finally {
+    harness.dispose()
+  }
+})
+
 test('扩写配置路由:默认开启,开关/提示词/模型可写', async () => {
   const harness = makeCtx()
   try {
@@ -218,7 +293,9 @@ test('扩写配置路由:默认开启,开关/提示词/模型可写', async () =
     const config = makeResponse()
     await handler(makeRequest('GET'), config)
     assert.equal(config.status, 200)
-    assert.deepEqual(config.body, { enabled: true, prompt: DEFAULT_EXPAND_PROMPT, provider: '', model: '' })
+    assert.deepEqual(config.body, {
+      enabled: true, buttonEnabled: true, prompt: DEFAULT_EXPAND_PROMPT, provider: '', model: '',
+    })
 
     const updated = makeResponse()
     await handler(makeRequest('POST', {
@@ -229,7 +306,7 @@ test('扩写配置路由:默认开启,开关/提示词/模型可写', async () =
     }), updated)
     assert.equal(updated.status, 200)
     assert.deepEqual(updated.body, {
-      enabled: true, prompt: '自定义系统提示词', provider: 'prov', model: 'model-x',
+      enabled: true, buttonEnabled: true, prompt: '自定义系统提示词', provider: 'prov', model: 'model-x',
     })
     assert.equal(harness.settingsState.value.expandEnabled, true)
     assert.equal(harness.settingsState.value.expandPrompt, '自定义系统提示词')

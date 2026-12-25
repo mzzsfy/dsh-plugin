@@ -201,7 +201,7 @@ function appendComposerTools(document, { id, withHistory = true }) {
 
 function expandSnapshot(overrides = {}) {
   return {
-    enabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
+    enabled: true, buttonEnabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
     original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
     style: 'simple',
     autoSendRemainingMs: 0,
@@ -640,6 +640,57 @@ test('扩写按钮:处理中禁用,恢复后可打开;关停与卸载移除', as
     assert.equal(document.querySelector('.cx-expand-btn'), null, '卸载必须移除入口')
   } finally {
     if (mounted) await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:图标开关关闭只隐藏按钮,Alt+: 仍可打开;总开关仍优先', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true, buttonEnabled: false }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const inputActions = { setDraft() {}, submit() {} }
+  const element = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput: (selector) => selector(inputState),
+    inputActions,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  try {
+    await act(async () => { root.render(element()) })
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '图标开关关闭不得注入可见按钮')
+    assert.equal(document.querySelectorAll('[data-cx-expand-anchor]').length, 1, '隐藏会话桥必须在场')
+
+    const composer = document.querySelector('[data-composer-input]')
+    composer.focus()
+    const opened = new dom.window.KeyboardEvent('keydown', {
+      key: ';', code: 'Semicolon', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { composer.dispatchEvent(opened) })
+    assert.equal(store.getOpenCalls(), 1, '图标开关关闭时 Alt+: 仍必须打开扩写')
+    assert.equal(opened.defaultPrevented, true)
+
+    await act(async () => { store.set({ buttonEnabled: true }) })
+    assert.ok(document.querySelector('.cx-expand-btn'), '恢复图标开关必须重新注入按钮')
+
+    await act(async () => { store.set({ enabled: false }) })
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '总开关关闭必须隐藏图标')
+    composer.focus()
+    const blocked = new dom.window.KeyboardEvent('keydown', {
+      key: ';', code: 'Semicolon', altKey: true, bubbles: true, cancelable: true,
+    })
+    await act(async () => { composer.dispatchEvent(blocked) })
+    assert.equal(store.getOpenCalls(), 1, '总开关关闭后不得再打开扩写')
+    assert.equal(blocked.defaultPrevented, false)
+  } finally {
+    await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
   }

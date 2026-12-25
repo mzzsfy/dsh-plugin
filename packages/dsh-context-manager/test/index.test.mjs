@@ -2103,6 +2103,7 @@ test('Config 导出契约:根级 volatile 包装,validate 产整节单 ref,默�
   assert.equal(section.forkAutoResendEnabled, false)
   assert.equal(section.copySidEnabled, true)
   assert.equal(section.expandEnabled, true, '提示词扩写默认开启')
+  assert.equal(section.expandButtonEnabled, true, '提示词扩写图标默认开启')
 })
 
 test('0.1.7 形态:settings 无 get/register 时读回落 config ref 节值', skipMissingDeps, async () => {

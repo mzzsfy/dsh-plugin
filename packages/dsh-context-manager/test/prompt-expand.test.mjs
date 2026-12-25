@@ -823,11 +823,34 @@ test('控制器:配置只拉取一次,关闭后重新打开仍保留配置', asy
     controller.ensureConfig()
     controller.ensureConfig()
     await waitFor(() => controller.getSnapshot().enabled === true)
+    assert.equal(controller.getSnapshot().buttonEnabled, true, '配置缺少图标开关时按默认显示')
     controller.open('s1', { original: 'x', phase: 'plain', inputActions })
     controller.close()
     controller.open('s1', { original: 'y', phase: 'plain', inputActions })
     assert.equal(controller.getSnapshot().open, true)
     assert.equal(calls.filter((url) => url === '/api/context/expand-config').length, 1)
+  } finally {
+    controller.dispose()
+  }
+})
+
+test('控制器:读取关闭的图标开关,仍允许打开扩写', async () => {
+  const { controller, inputActions } = makeControllerHarness({
+    apiImpl: async (url) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      return { enabled: true, buttonEnabled: false, prompt: '自定义提示词', provider: '', model: '' }
+    },
+  })
+  try {
+    controller.ensureConfig()
+    await waitFor(() => controller.getSnapshot().enabled === true)
+    assert.equal(controller.getSnapshot().buttonEnabled, false, '配置显式关闭图标开关必须保留')
+    assert.equal(controller.open('s1', {
+      original: '输入框草稿', phase: 'plain', inputActions,
+    }), true, '关闭图标开关不得阻止 Alt+: 打开扩写')
   } finally {
     controller.dispose()
   }

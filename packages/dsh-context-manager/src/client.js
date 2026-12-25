@@ -340,7 +340,7 @@ const CSS = [
   '@keyframes cx-expand-spin { to { transform:rotate(360deg); } }',
   '@media (prefers-reduced-motion: reduce) { .cx-expand__spinner { animation:none; } }',
   '.cx-expand-config { display:flex; flex-direction:column; gap:12px; padding:0; }',
-  '.cx-group__rows + .cx-expand-config { margin-top:4px; padding-top:12px; border-top:.5px solid var(--cx-border); }',
+  '.cx-group__children + .cx-expand-config { margin-top:4px; padding-top:12px; border-top:.5px solid var(--cx-border); }',
   '.cx-expand-config__field { display:flex; flex-direction:column; gap:4px; }',
   '.cx-expand-config__label { color:var(--cx-text-sub); font-size:13px; line-height:20px; }',
   '.cx-expand-config__help { color:var(--cx-text-dim); font-size:12px; line-height:18px; }',
@@ -3058,6 +3058,7 @@ function createExpandController({
   const listeners = new Set()
   let state = {
     enabled: false,
+    buttonEnabled: false,
     open: false, sessionId: '', title: '', phase: 'idle',
     original: '', result: '', error: '',
     showResult: false, resultStale: false,
@@ -3234,6 +3235,7 @@ function createExpandController({
     state = {
       ...state,
       enabled: Boolean(payload && payload.enabled === true),
+      buttonEnabled: Boolean(payload && payload.buttonEnabled !== false),
     }
     publish()
   }
@@ -3981,7 +3983,10 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
   const triggerOpenRef = useRef(() => {})
   const triggerVisibleRef = useRef(false)
   const triggerStateRef = useRef({ sessionId: '', title: EXPAND_SHORTCUT_TITLE, disabled: true })
-  triggerVisibleRef.current = Boolean(snap.enabled && sessionId && inputAvailable && !subagentBySession && !subagentByList)
+  triggerVisibleRef.current = Boolean(
+    snap.enabled && snap.buttonEnabled !== false
+    && sessionId && inputAvailable && !subagentBySession && !subagentByList,
+  )
   triggerStateRef.current = {
     sessionId,
     title: inputPhaseValue === 'plain' ? EXPAND_SHORTCUT_TITLE : EXPAND_BUSY_TITLE,
@@ -4082,7 +4087,7 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
   }, [])
   useEffect(() => {
     if (triggerScanRef.current) triggerScanRef.current()
-  }, [snap.enabled, sessionId, inputAvailable, subagentBySession, subagentByList, inputPhaseValue, canOpen])
+  }, [snap.enabled, snap.buttonEnabled, sessionId, inputAvailable, subagentBySession, subagentByList, inputPhaseValue, canOpen])
 
   return h('span', {
     ref: anchorRef,
@@ -4402,14 +4407,14 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   return Portal ? h(Portal, null, content) : content
 }
 
-// 启停开关行工厂:三个开关同构(受控 checkbox + cx-switch 形态),值存宿主 settings,
-// 切换经本插件路由中转,变更刷新页面生效
-function switchRow(url, label, title, okText) {
+// 启停开关行工厂:同一结构(受控 checkbox + cx-switch 形态),值存宿主 settings,
+// 切换经本插件路由中转,变更刷新页面生效;field 指定接口字段,默认 enabled
+function switchRow(url, label, title, okText, field = 'enabled') {
   function Row() {
     const [enabled, setEnabled] = useState(null)
     useEffect(() => {
       api(url)
-        .then((payload) => setEnabled(payload ? payload.enabled !== false : true))
+        .then((payload) => setEnabled(payload ? payload[field] !== false : true))
         .catch(() => setEnabled(true))
     }, [])
     // 受控 checkbox:onChange 内同步落 state(异步确认会让 DOM 与渲染竞态,
@@ -4417,9 +4422,9 @@ function switchRow(url, label, title, okText) {
     const flip = (event) => {
       const next = event.target.checked
       setEnabled(next)
-      api(url, { method: 'POST', body: JSON.stringify({ enabled: next }) })
+      api(url, { method: 'POST', body: JSON.stringify({ [field]: next }) })
         .then((payload) => {
-          toast(okText + (payload && payload.enabled !== false ? '已启用' : '已停用') + ',刷新页面后生效')
+          toast(okText + (payload && payload[field] !== false ? '已启用' : '已停用') + ',刷新页面后生效')
         })
         .catch(() => {
           setEnabled(!next)
@@ -4442,8 +4447,10 @@ const ForkSwitchRow = switchRow(FORK_ENABLED_URL, '对话 fork', FORK_SWITCH_TIT
 const ForkAutoResendSwitchRow = switchRow(FORK_AUTO_RESEND_URL, '分叉后自动重发', FORK_AUTO_RESEND_SWITCH_TITLE, '分叉后自动重发')
 const CopySidSwitchRow = switchRow(COPY_SID_ENABLED_URL, '标题栏复制 sessionId', COPY_SID_SWITCH_TITLE, '标题栏复制 sessionId')
 const CloneSwitchRow = switchRow(CLONE_ENABLED_URL, '克隆仓库按钮', CLONE_SWITCH_TITLE, '克隆仓库按钮')
-const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击输入框工具排历史按钮旁的扩写图标按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
+const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击输入框工具排历史按钮旁的扩写图标按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭;图标显示可在下方单独开关,刷新页面生效。'
+const EXPAND_BUTTON_SWITCH_TITLE = '输入框工具排历史按钮旁的提示词扩写图标按钮;关闭仅隐藏图标,Alt+: 快捷键与悬浮窗不受影响;变更刷新页面生效。'
 const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
+const ExpandButtonSwitchRow = switchRow(EXPAND_CONFIG_URL, '输入框扩写图标', EXPAND_BUTTON_SWITCH_TITLE, '输入框扩写图标', 'buttonEnabled')
 
 function ExpandConfigRow() {
   const [loaded, setLoaded] = useState(false)
@@ -4554,6 +4561,7 @@ function ContextPanel() {
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '提示词扩写'),
         h('div', { className: 'cx-group__rows' }, h(ExpandSwitchRow)),
+        h('div', { className: 'cx-group__children' }, h(ExpandButtonSwitchRow)),
         h(ExpandConfigRow),
       ),
     ),

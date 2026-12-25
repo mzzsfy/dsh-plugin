@@ -120,6 +120,8 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('官方「添加工作区」浏览目录弹窗内的「克隆仓库」按钮,输入远程仓库地址克隆到所选目录并自动打开为新工作区;关闭后按钮不再注入,刷新页面生效'),
   expandEnabled: schemastery.boolean().default(true)
     .description('输入框工具栏的提示词扩写按钮,默认开启;关闭后快捷键与按钮整体停用,变更刷新页面生效'),
+  expandButtonEnabled: schemastery.boolean().default(true)
+    .description('输入框工具排历史按钮旁的提示词扩写图标,默认开启;关闭仅隐藏图标,快捷键与悬浮窗不受影响,变更刷新页面生效'),
   expandPrompt: schemastery.string().default(DEFAULT_EXPAND_PROMPT)
     .description('扩写提示词:作为系统提示词发给模型,控制扩写风格与输出约束'),
   expandProvider: schemastery.string().default('')
@@ -190,6 +192,7 @@ function readSettings(ctx, config) {
     copySidEnabled: !value || value.copySidEnabled !== false,
     cloneEnabled: !value || value.cloneEnabled !== false,
     expandEnabled: !value || value.expandEnabled !== false,
+    expandButtonEnabled: !value || value.expandButtonEnabled !== false,
     expandPrompt: value && typeof value.expandPrompt === 'string' && value.expandPrompt.trim() !== ''
       ? value.expandPrompt
       : DEFAULT_EXPAND_PROMPT,
@@ -1135,13 +1138,14 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 扩写配置:开关、扩写提示词与可选模型路由,读走 settings,写经 settings.update
+      // 扩写配置:总开关、图标开关、扩写提示词与可选模型路由,读走 settings,写经 settings.update
       path: '/api/context/expand-config',
       handler: async (req, res) => {
         const current = () => {
           const settings = readSettings(ctx, config)
           return {
             enabled: settings.expandEnabled,
+            buttonEnabled: settings.expandButtonEnabled,
             prompt: settings.expandPrompt,
             provider: settings.expandProvider,
             model: settings.expandModel,
@@ -1156,6 +1160,7 @@ export function apply(ctx, config) {
           const body = (await readJsonBody(req)) || {}
           const patch = {}
           if (typeof body.enabled === 'boolean') patch.expandEnabled = body.enabled
+          if (typeof body.buttonEnabled === 'boolean') patch.expandButtonEnabled = body.buttonEnabled
           if (typeof body.prompt === 'string') patch.expandPrompt = body.prompt.slice(0, EXPAND_PROMPT_MAX_CHARS)
           if (typeof body.provider === 'string') patch.expandProvider = body.provider.trim().slice(0, EXPAND_MODEL_FIELD_MAX_CHARS)
           if (typeof body.model === 'string') patch.expandModel = body.model.trim().slice(0, EXPAND_MODEL_FIELD_MAX_CHARS)

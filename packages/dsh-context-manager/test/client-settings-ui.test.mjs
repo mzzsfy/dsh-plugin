@@ -13,7 +13,7 @@ function jsonResponse(payload) {
   return { ok: true, json: async () => payload }
 }
 
-function loadSettingsWithDom() {
+function loadSettingsWithDom(overrides = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://localhost',
   })
@@ -41,7 +41,10 @@ function loadSettingsWithDom() {
   let captured = null
   win.__ModuleLoader__ = { load(definition) { captured = definition } }
 
-  const config = { enabled: true, prompt: '系统提示词', provider: 'provider-a', model: 'model-b' }
+  const config = {
+    enabled: true, buttonEnabled: true, prompt: '系统提示词', provider: 'provider-a', model: 'model-b',
+    ...overrides,
+  }
   const requests = []
   const toasts = []
   globalThis.fetch = async (url, options = {}) => {
@@ -52,6 +55,7 @@ function loadSettingsWithDom() {
       if (method === 'GET') return jsonResponse(config)
       return jsonResponse({
         enabled: typeof body.enabled === 'boolean' ? body.enabled : config.enabled,
+        buttonEnabled: typeof body.buttonEnabled === 'boolean' ? body.buttonEnabled : config.buttonEnabled,
         prompt: body.prompt === undefined ? config.prompt : body.prompt,
         provider: body.provider === undefined ? config.provider : body.provider,
         model: body.model === undefined ? config.model : body.model,
@@ -127,7 +131,7 @@ async function mountAndOpen(loaded) {
   }
 }
 
-test('设置页:八个开关按四组排列并保留全部扩写配置', async () => {
+test('设置页:九个开关按四组排列并保留全部扩写配置', async () => {
   const loaded = loadSettingsWithDom()
   let mounted
   try {
@@ -153,6 +157,7 @@ test('设置页:八个开关按四组排列并保留全部扩写配置', async (
       '标题栏复制 sessionId',
       '克隆仓库按钮',
       '提示词扩写(Alt+:)',
+      '输入框扩写图标',
     ])
     const directSwitchLabels = (group, containerClass) => {
       const container = [...group.children].find((child) => child.classList.contains(containerClass))
@@ -170,7 +175,7 @@ test('设置页:八个开关按四组排列并保留全部扩写配置', async (
       { title: '历史输入', rows: ['历史输入浮层(Alt+↑)'], children: ['输入框历史按钮'] },
       { title: '对话操作', rows: ['插话撤回', '对话 fork'], children: ['分叉后自动重发'] },
       { title: '会话与工作区', rows: ['标题栏复制 sessionId', '克隆仓库按钮'], children: [] },
-      { title: '提示词扩写', rows: ['提示词扩写(Alt+:)'], children: [] },
+      { title: '提示词扩写', rows: ['提示词扩写(Alt+:)'], children: ['输入框扩写图标'] },
     ])
 
     await waitFor(() => document.getElementById('cx-expand-prompt'), '扩写配置字段未加载')
@@ -230,6 +235,78 @@ test('设置页:扩写开关默认勾选,可关闭并保存扩写配置', async 
     await waitFor(() => loaded.toasts.some(([text]) => text === '提示词扩写已停用,刷新页面后生效'),
       '关闭扩写开关后缺少刷新生效提示')
     assert.equal(input.checked, false, '关闭后开关应显示未勾选')
+  } finally {
+    if (mounted) await mounted.restore()
+    else loaded.restore()
+  }
+})
+
+test('设置页:扩写图标开关可独立关闭和恢复,不改总开关', async () => {
+  const loaded = loadSettingsWithDom()
+  let mounted
+  try {
+    mounted = await mountAndOpen(loaded)
+    const { document } = mounted
+    const switchByLabel = (text) => {
+      const label = [...document.querySelectorAll('.cx-switch__label')]
+        .find((el) => el.textContent === text)
+      return label?.closest('.cx-switch')
+    }
+    const iconRow = switchByLabel('输入框扩写图标')
+    const iconInput = iconRow?.querySelector('input[type="checkbox"]')
+    const masterInput = switchByLabel('提示词扩写(Alt+:)')?.querySelector('input[type="checkbox"]')
+    assert.ok(iconRow && iconInput, '扩写图标开关必须存在')
+    assert.equal(iconInput.checked, true, '扩写图标默认勾选')
+    assert.match(iconRow.getAttribute('title'), /关闭仅隐藏图标/, '图标开关说明必须写明只隐藏图标')
+    assert.match(iconRow.getAttribute('title'), /Alt\+:/, '图标开关说明必须写明快捷键保留')
+    assert.match(iconRow.getAttribute('title'), /刷新页面/, '图标开关说明必须写明刷新生效')
+
+    await waitFor(() => loaded.requests.filter((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'GET').length >= 3, '扩写设置未读取')
+    await act(async () => { iconInput.click() })
+    await waitFor(() => loaded.requests.some((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'POST' && request.body && request.body.buttonEnabled === false),
+    '关闭扩写图标开关未提交')
+    const off = loaded.requests.find((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'POST' && request.body && request.body.buttonEnabled === false)
+    assert.equal(Object.hasOwn(off.body, 'enabled'), false, '关闭图标开关不得提交总开关字段')
+    await waitFor(() => loaded.toasts.some(([text]) => text === '输入框扩写图标已停用,刷新页面后生效'),
+      '关闭扩写图标开关后缺少刷新生效提示')
+    assert.equal(iconInput.checked, false, '关闭后图标开关应显示未勾选')
+    assert.equal(masterInput.checked, true, '关闭图标开关不得改变总开关勾选状态')
+
+    await act(async () => { iconInput.click() })
+    await waitFor(() => loaded.requests.some((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'POST' && request.body && request.body.buttonEnabled === true),
+    '恢复扩写图标开关未提交')
+    await waitFor(() => loaded.toasts.some(([text]) => text === '输入框扩写图标已启用,刷新页面后生效'),
+      '恢复扩写图标开关后缺少刷新生效提示')
+    assert.equal(iconInput.checked, true, '恢复后图标开关应显示勾选')
+    assert.equal(masterInput.checked, true, '恢复图标开关不得改变总开关勾选状态')
+  } finally {
+    if (mounted) await mounted.restore()
+    else loaded.restore()
+  }
+})
+
+test('设置页:图标开关读取持久化的关闭值并显示未勾选', async () => {
+  const loaded = loadSettingsWithDom({ buttonEnabled: false })
+  let mounted
+  try {
+    mounted = await mountAndOpen(loaded)
+    const { document } = mounted
+    const switchByLabel = (text) => {
+      const label = [...document.querySelectorAll('.cx-switch__label')]
+        .find((el) => el.textContent === text)
+      return label?.closest('.cx-switch')
+    }
+    const iconInput = switchByLabel('输入框扩写图标')?.querySelector('input[type="checkbox"]')
+    const masterInput = switchByLabel('提示词扩写(Alt+:)')?.querySelector('input[type="checkbox"]')
+    assert.ok(iconInput && masterInput, '扩写总开关与图标开关必须存在')
+    await waitFor(() => loaded.requests.filter((request) => request.url === EXPAND_CONFIG_URL
+      && request.method === 'GET').length >= 3, '扩写设置未读取')
+    await waitFor(() => iconInput.checked === false, '配置读取为关闭后图标开关必须未勾选')
+    assert.equal(masterInput.checked, true, '总开关仍按 enabled 读取为开启')
   } finally {
     if (mounted) await mounted.restore()
     else loaded.restore()
