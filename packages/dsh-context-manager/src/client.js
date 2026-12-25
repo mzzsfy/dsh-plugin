@@ -2862,6 +2862,8 @@ const EXPAND_SUBMIT_SETTLE_TIMEOUT_MS = 60 * 1000
 const EXPAND_SUBMIT_SETTLE_POLL_MS = 100
 const EXPAND_RESTORE_DRAFT_TIMEOUT_MS = 5 * 1000
 const EXPAND_RESTORE_DRAFT_POLL_MS = 100
+const EXPAND_SENT_DRAFT_CLEANUP_GRACE_MS = 1 * 1000
+const EXPAND_SENT_DRAFT_CLEANUP_TIMEOUT_MS = 10 * 1000
 const EXPAND_CANCEL_URL = '/api/context/expand-cancel'
 const EXPAND_AUTO_SEND_CLAIM_URL = '/api/context/expand-auto-send/claim'
 const EXPAND_AUTO_SEND_CANCEL_URL = '/api/context/expand-auto-send/cancel'
@@ -3172,6 +3174,7 @@ function createExpandController({
   modelUrl,
   autoSendDelayMs = EXPAND_AUTO_SEND_DELAY_MS,
   autoSendTickMs = EXPAND_AUTO_SEND_TICK_MS,
+  restoreDraftTimeoutMs = EXPAND_RESTORE_DRAFT_TIMEOUT_MS,
   styleStore = resolveExpandStyleStore(),
   loadModelCatalog = null,
   acquireInput = null,
@@ -3221,6 +3224,7 @@ function createExpandController({
   const deferredLeases = new Set()
   let restoreDraftWatch = null
   let restoredAwaitingDraft = false
+  let sentDraftCleanup = null
   let persistTimer = null
   let boundSessionId = ''
   let pageSuspended = false
@@ -3442,7 +3446,7 @@ function createExpandController({
       }
       poll()
     }
-    if (!finished) timeoutTimer = setTimeout(() => settle(true), EXPAND_RESTORE_DRAFT_TIMEOUT_MS)
+    if (!finished) timeoutTimer = setTimeout(() => settle(true), restoreDraftTimeoutMs)
     settle(false)
   }
 
@@ -3717,24 +3721,113 @@ function createExpandController({
     }
   }
 
-  function clearAutoSentDraft() {
-    if (composer === null) return
-    const live = readComposerSnapshot()
-    const draft = live && typeof live.draft === 'string' ? live.draft : null
-    if (draft === null || draft === '') return
-    if (draft !== state.baseDraft && expandDraftKey(draft) !== expandDraftKey(state.baseDraft)) return
-    const writer = composer.input || composer.inputActions
-    if (!writer || typeof writer.setDraft !== 'function') return
+  function captureComposerDraftHandle() {
+    if (composer === null) return null
+    const semanticInput = composer.input
+    const writer = semanticInput || composer.inputActions
+    if (!writer || typeof writer.setDraft !== 'function') return null
+    const legacyRead = !semanticInput && typeof composer.readComposer === 'function'
+      ? composer.readComposer
+      : null
+    const persist = semanticInput
+      ? (semanticInput.actions && typeof semanticInput.actions.persistDraft === 'function'
+        ? () => semanticInput.actions.persistDraft()
+        : null)
+      : (typeof composer.inputActions.persistDraft === 'function'
+        ? () => composer.inputActions.persistDraft()
+        : null)
+    return {
+      writer,
+      persist,
+      readDraft: () => {
+        if (semanticInput && semanticInput.state && typeof semanticInput.state.getSnapshot === 'function') {
+          try {
+            const live = semanticInput.state.getSnapshot()
+            if (live && typeof live.draft === 'string') return live.draft
+          } catch { /* 输入面已失效 */ }
+        }
+        if (legacyRead !== null) {
+          try {
+            const live = legacyRead()
+            if (live && typeof live.draft === 'string') return live.draft
+          } catch { /* 输入面已失效 */ }
+        }
+        return null
+      },
+    }
+  }
+
+  function stopSentDraftCleanup() {
+    if (sentDraftCleanup === null) return
+    const record = sentDraftCleanup
+    sentDraftCleanup = null
+    record.finish()
+  }
+
+  function clearAutoSentDraft(handle) {
+    if (handle === null) return null
+    const draft = handle.readDraft()
+    if (draft === null) return null
+    if (draft !== '' && draft !== state.baseDraft && expandDraftKey(draft) !== expandDraftKey(state.baseDraft)) {
+      return { cleared: false, draft }
+    }
+    const cleared = draft !== ''
     try {
-      writer.setDraft('')
+      handle.writer.setDraft('')
+      if (handle.persist !== null) handle.persist()
     } catch { /* 宿主输入面已失效,不影响清理 */ }
+    return { cleared, draft: '' }
+  }
+
+  function watchSentDraftCleanup(handle, staleDraft, clearedNow) {
+    stopSentDraftCleanup()
+    if (handle === null || staleDraft === '') return
+    const staleKey = expandDraftKey(staleDraft)
+    let pollTimer = null
+    let timeoutTimer = null
+    let graceDeadline = clearedNow ? Date.now() + EXPAND_SENT_DRAFT_CLEANUP_GRACE_MS : 0
+    let finished = false
+    const record = {
+      finish: () => {
+        if (finished) return
+        finished = true
+        if (pollTimer !== null) clearInterval(pollTimer)
+        if (timeoutTimer !== null) clearTimeout(timeoutTimer)
+      },
+    }
+    const check = () => {
+      if (finished) return
+      const draft = handle.readDraft()
+      if (draft === null) return
+      if (draft === '') {
+        if (graceDeadline > 0 && Date.now() >= graceDeadline) stopSentDraftCleanup()
+        return
+      }
+      const sameDraft = draft === staleDraft || expandDraftKey(draft) === staleKey
+      if (!sameDraft) {
+        stopSentDraftCleanup()
+        return
+      }
+      try {
+        handle.writer.setDraft('')
+        if (handle.persist !== null) handle.persist()
+      } catch { /* 宿主输入面已失效,不影响清理 */ }
+      graceDeadline = Date.now() + EXPAND_SENT_DRAFT_CLEANUP_GRACE_MS
+    }
+    sentDraftCleanup = record
+    pollTimer = setInterval(check, EXPAND_RESTORE_DRAFT_POLL_MS)
+    timeoutTimer = setTimeout(stopSentDraftCleanup, EXPAND_SENT_DRAFT_CLEANUP_TIMEOUT_MS)
+    check()
   }
 
   function followHostAutoSent() {
     clearAutoSendTimer()
     clearRestoreDraftWatch()
-    clearAutoSentDraft()
+    const staleDraft = state.baseDraft
+    const handle = captureComposerDraftHandle()
+    const cleanup = clearAutoSentDraft(handle)
     close(true)
+    watchSentDraftCleanup(handle, staleDraft, cleanup !== null && cleanup.cleared === true)
   }
 
   function startAutoSend(delayMs = autoSendDelay) {
@@ -4010,6 +4103,7 @@ function createExpandController({
       if (state.sessionId === sessionId) focus()
       return state.sessionId === sessionId
     }
+    stopSentDraftCleanup()
     clearRestoreDraftWatch()
     const list = sessions && sessions.list ? sessions.list.getSnapshot() : undefined
     const row = list && list.byId ? list.byId[sessionId] : undefined
@@ -4105,6 +4199,7 @@ function createExpandController({
   function close(focusComposer = false) {
     const jobId = state.jobId
     const sessionId = state.sessionId
+    stopSentDraftCleanup()
     if (jobId !== '') {
       if (state.phase === 'expanding') cancelRemoteJob(jobId)
       cancelHostAutoSend()
@@ -4474,6 +4569,7 @@ function createExpandController({
     clearAutoSendTimer()
     clearHostAutoSendCancelTimers()
     clearRestoreDraftWatch()
+    stopSentDraftCleanup()
     const persistedDueAt = typeof persisted.autoSendDueAt === 'number'
       && Number.isFinite(persisted.autoSendDueAt) && persisted.autoSendDueAt > 0
       ? persisted.autoSendDueAt
@@ -4575,6 +4671,7 @@ function createExpandController({
     stopModelWatch()
     clearAutoSendTimer()
     clearRestoreDraftWatch()
+    stopSentDraftCleanup()
     releaseDeferredLeases()
     releaseSessionLease()
     composer = null

@@ -353,7 +353,7 @@ function makeStyleStore(initial = {}) {
 
 function makeControllerHarness({
   fetchImpl, sessions, apiImpl, autoSendDelayMs, autoSendTickMs, styleStore, stateStore, loadModelCatalog,
-  acquireInput, autoSendClaimImpl, autoSendCancelImpl,
+  acquireInput, autoSendClaimImpl, autoSendCancelImpl, restoreDraftTimeoutMs,
 } = {}) {
   const calls = []
   const requests = []
@@ -429,6 +429,7 @@ function makeControllerHarness({
     modelUrl: '/api/context/expand-model',
     ...(autoSendDelayMs === undefined ? {} : { autoSendDelayMs }),
     ...(autoSendTickMs === undefined ? {} : { autoSendTickMs }),
+    ...(restoreDraftTimeoutMs === undefined ? {} : { restoreDraftTimeoutMs }),
     ...(styleStore === undefined ? {} : { styleStore }),
     ...(stateStore === undefined ? {} : { stateStore }),
     ...(loadModelCatalog === undefined ? {} : { loadModelCatalog }),
@@ -2982,6 +2983,64 @@ test('控制器:草稿水合超时后发现宿主已发送则清理且不重复�
     assert.equal(harness.claimCalls[0].peek, true)
     assert.equal(harness.controller.getSnapshot().autoSendPending, false)
     await waitFor(() => released === 1)
+  } finally {
+    harness.controller.dispose()
+  }
+})
+
+test('控制器:宿主已发送后晚水合回来的原草稿仍会被清空', async () => {
+  let released = 0
+  let submitted = 0
+  const writes = []
+  const listeners = new Set()
+  let liveSnapshot = { draft: '', phase: 'plain', attachmentIds: [] }
+  const semanticInput = {
+    state: {
+      getSnapshot: () => liveSnapshot,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    },
+    setDraft(value) {
+      writes.push(typeof value === 'string' ? value : value.text)
+    },
+    submit() { submitted += 1 },
+  }
+  const harness = makeControllerHarness({
+    restoreDraftTimeoutMs: 30,
+    acquireInput: () => ({
+      input: semanticInput,
+      release: () => { released += 1 },
+    }),
+    autoSendClaimImpl: async (url, options) => {
+      const body = JSON.parse(options.body)
+      if (body.peek === true) return jsonResponse({ owner: 'host', state: 'sent' })
+      return jsonResponse({ owner: 'client', state: 'client' })
+    },
+  })
+  try {
+    harness.controller.setConfig({ enabled: true })
+    assert.equal(harness.controller.restore('s1', {
+      version: 1,
+      open: true,
+      sessionId: 's1',
+      phase: 'result',
+      original: '原文',
+      result: '扩写结果',
+      baseDraft: '原文',
+      jobId: 'job-late-hydrate',
+      autoSendPending: true,
+      autoSendDueAt: Date.now() - 1000,
+    }), true)
+    await waitFor(() => harness.controller.getSnapshot().open === false, 1000)
+    await waitFor(() => released === 1)
+    assert.equal(submitted, 0, '宿主已发送后不得再提交')
+    writes.length = 0
+    liveSnapshot = { ...liveSnapshot, draft: '原文' }
+    for (const listener of [...listeners]) listener()
+    await waitFor(() => writes.length > 0, 1000)
+    assert.equal(writes.at(-1), '', '晚水合出的原草稿必须再次清空')
   } finally {
     harness.controller.dispose()
   }
