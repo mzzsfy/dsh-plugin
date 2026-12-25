@@ -1757,9 +1757,17 @@ test('源码契约:扩写按钮为无边框纯图标按钮,悬浮与按下才显
   assert.ok(!css.includes('@container'), '纯图标按钮不依赖容器查询隐藏文字')
 })
 
-test('源码契约:扩写设置说明指向输入区右侧图标入口', () => {
-  assert.ok(CLIENT_SRC.includes('输入区右侧动作排的扩写图标按钮'))
+test('源码契约:扩写设置说明指向输入框工具排历史按钮旁入口', () => {
+  assert.ok(CLIENT_SRC.includes('输入框工具排历史按钮旁的扩写图标按钮'))
+  assert.ok(!CLIENT_SRC.includes('输入区右侧动作排的扩写图标按钮'))
   assert.ok(!CLIENT_SRC.includes('工具栏「扩写」按钮'))
+})
+
+test('源码契约:扩写可见入口由左侧会话桥注入历史按钮旁', () => {
+  assert.ok(CLIENT_SRC.includes("id: 'context-manager-expand-entry'"), '缺少扩写左侧会话桥注册')
+  assert.ok(CLIENT_SRC.includes("data-cx-expand-trigger"), '缺少扩写工具排注入标记')
+  assert.ok(CLIENT_SRC.includes('HISTORY_BTN_FLAG'), '工具排注入必须围绕历史按钮定位')
+  assert.ok(!CLIENT_SRC.includes('conversation.input.right'), '右侧动作排不得再注册扩写入口')
 })
 
 test('源码契约:模型行为单行省略且不挤压相邻布局', () => {

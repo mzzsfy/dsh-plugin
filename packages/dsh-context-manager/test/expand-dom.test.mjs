@@ -16,13 +16,40 @@ const createMirrorController = new Function(
   CLIENT_SRC.slice(CONTROLLER_START, CONTROLLER_END) + '; return createExpandController',
 )
 
+// 手动触发 MutationObserver 回调,用于验证宿主重建工具排后的补注
+function createManualMutationObserver() {
+  const callbacks = []
+  class ManualMutationObserver {
+    constructor(callback) { callbacks.push(callback) }
+    observe() {}
+    disconnect() {}
+  }
+  return {
+    MutationObserver: ManualMutationObserver,
+    flush() { for (const callback of [...callbacks]) callback() },
+  }
+}
+
 // 保留真实 DOM 供 React 客户端渲染;客户端模块在导入时判定 canUseDOM
 function loadOverlayWithDom({
   toast, resizeObserver, reactModule = React, initialStorage, blockStorage = false,
+  withHistoryButton = true, mutationObserver = null,
 } = {}) {
+  const toolbar = '<div class="host_tools">'
+    + '<button id="host-add" type="button" class="host_add"></button>'
+    + (withHistoryButton
+      ? '<button id="host-history" type="button" class="host_add" data-cx-hist-trigger title="历史输入"></button>'
+      : '')
+    + '<input type="file" hidden>'
+    + '<div class="host_modes"><button type="button" class="host_mode">工作区内修改</button></div>'
+    + '<div id="bridge-root"></div>'
+    + '</div>'
   const dom = new JSDOM(
     '<!doctype html><html><body><button id="host-btn">宿主按钮</button>'
-      + '<textarea data-composer-input></textarea><div id="root"></div></body></html>',
+      + toolbar
+      + '<textarea data-composer-input></textarea>'
+      + '<div id="right-slot" data-slot="conversation.input.right"></div>'
+      + '<div id="root"></div></body></html>',
     { url: 'http://localhost' },
   )
   const win = dom.window
@@ -41,7 +68,7 @@ function loadOverlayWithDom({
   const saved = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   globalThis.window = win
   globalThis.document = win.document
-  globalThis.MutationObserver = class {
+  globalThis.MutationObserver = mutationObserver || class {
     observe() {}
     disconnect() {}
   }
@@ -77,11 +104,14 @@ function loadOverlayWithDom({
   plugin.apply(context)
   const overlays = slots.filter(({ definition }) => definition.name === 'shell.overlay'
     && definition.id === 'context-manager-expand')
-  const buttons = slots.filter(({ definition }) => (definition.name === 'conversation.input.left'
-    || definition.name === 'conversation.input.right')
+  const buttons = slots.filter(({ definition }) => definition.name === 'conversation.input.left'
+    && definition.id === 'context-manager-expand-entry')
+  const visibleInputEntries = slots.filter(({ definition }) => (definition.name === 'conversation.input.left'
+    || definition.name === 'conversation.input.right'
+    || definition.name === 'conversation.input.dock')
     && definition.id === 'context-manager-expand')
   assert.equal(overlays.length, 1, '扩写悬浮窗只允许注册一个入口')
-  assert.equal(buttons.length, 1, '扩写工具栏按钮只允许注册一个入口')
+  assert.equal(buttons.length, 1, '扩写会话桥只允许注册一个入口')
   const controller = overlays[0].definition.inject().controller
   const restore = () => {
     dom.window.close()
@@ -95,7 +125,9 @@ function loadOverlayWithDom({
     overlay: overlays[0].component,
     button: buttons[0].component,
     buttonSlot: buttons[0].definition.name,
+    buttonId: buttons[0].definition.id,
     buttonOrder: buttons[0].definition.order,
+    expandVisibleEntries: visibleInputEntries.map(({ definition }) => definition.name),
     controller,
     dom,
     restore,
@@ -107,6 +139,7 @@ function makeStore(initial) {
   const listeners = new Set()
   let closeCalls = 0
   let openCalls = 0
+  const openArguments = []
   let sendCalls = 0
   let cancelAutoSendCalls = 0
   let draftWriteCalls = 0
@@ -116,6 +149,7 @@ function makeStore(initial) {
   return {
     getCloseCalls: () => closeCalls,
     getOpenCalls: () => openCalls,
+    getOpenArguments: () => openArguments,
     getSendCalls: () => sendCalls,
     getCancelAutoSendCalls: () => cancelAutoSendCalls,
     getDraftWriteCalls: () => draftWriteCalls,
@@ -132,13 +166,37 @@ function makeStore(initial) {
         listeners.add(listener)
         return () => { listeners.delete(listener) }
       },
-      ensureConfig() {}, open() { openCalls += 1 }, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
+      ensureConfig() {}, open(...args) { openCalls += 1; openArguments.push(args) }, close() { closeCalls += 1 }, focus(target) { focusCalls.push(target) }, syncComposer() {},
       setOriginal() { draftWriteCalls += 1 }, editResult() { draftWriteCalls += 1 },
       expand() {}, setStyle(style) { styleCalls.push(style) },
       cancel() { cancelCalls.push(true) }, send() { sendCalls += 1; return false },
       cancelAutoSend() { cancelAutoSendCalls += 1 }, dispose() {},
     },
   }
+}
+
+// 额外输入框工具排;类名仍需以 _tools / _add 结尾,供工具排与官方添加按钮识别
+function appendComposerTools(document, { id, withHistory = true }) {
+  const row = document.createElement('div')
+  row.className = 'other_tools'
+  const add = document.createElement('button')
+  add.type = 'button'
+  add.className = 'other_add'
+  row.appendChild(add)
+  let history = null
+  if (withHistory) {
+    history = document.createElement('button')
+    history.type = 'button'
+    history.className = 'other_add'
+    history.setAttribute('data-cx-hist-trigger', '')
+    history.title = '历史输入'
+    row.appendChild(history)
+  }
+  const mount = document.createElement('div')
+  mount.id = id
+  row.appendChild(mount)
+  document.body.appendChild(row)
+  return { row, mount, add, history }
 }
 
 function expandSnapshot(overrides = {}) {
@@ -422,12 +480,458 @@ test('扩写悬浮窗:结果完成聚焦不取消自动发送倒计时或触发�
   }
 })
 
-test('扩写按钮:入口注册到输入区右侧动作排', () => {
-  const { buttonSlot, buttonOrder, restore } = loadOverlayWithDom()
+test('扩写按钮:会话桥注册到输入区左侧,不再注册输入动作排可见入口', () => {
+  const { buttonSlot, buttonId, expandVisibleEntries, restore } = loadOverlayWithDom()
   try {
-    assert.equal(buttonSlot, 'conversation.input.right', '扩写入口必须与模型选择器、发送按钮同排')
-    assert.equal(buttonOrder, 40)
+    assert.equal(buttonSlot, 'conversation.input.left', '扩写会话桥必须复用提供输入状态的左侧槽')
+    assert.equal(buttonId, 'context-manager-expand-entry', '会话桥应使用独立 id,可见入口由工具排注入')
+    assert.deepEqual(expandVisibleEntries, [], '输入动作排不得再注册扩写入口')
   } finally {
+    restore()
+  }
+})
+
+test('扩写按钮:注入官方工具排并紧邻历史按钮,点击打开且卸载移除', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const inputActions = { setDraft() {}, submit() {} }
+  const useInput = (selector) => selector(inputState)
+  const element = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput,
+    inputActions,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  let mounted = true
+  try {
+    await act(async () => { root.render(element()) })
+    const row = document.querySelector('.host_tools')
+    const history = document.getElementById('host-history')
+    const injected = document.querySelector('.cx-expand-btn')
+    assert.ok(row && history && injected, '历史按钮与扩写入口必须同时出现')
+    assert.equal(injected.parentElement, row, '入口必须位于官方输入工具排')
+    assert.equal(injected.previousElementSibling, history, '入口必须紧邻历史按钮右侧')
+    assert.equal(document.getElementById('right-slot').querySelector('.cx-expand-btn'), null, '右侧动作排不得出现入口')
+    assert.equal(document.getElementById('bridge-root').querySelector('.cx-expand-btn'), null, '入口不得渲染在会话桥根节点')
+    assert.ok(injected.hasAttribute('data-cx-expand-trigger'), '注入按钮必须带标记')
+    assert.equal(injected.getAttribute('data-cx-expand-session'), 's1')
+    assert.equal(injected.title, '提示词扩写(Alt+:)')
+    assert.equal(injected.getAttribute('aria-label'), '提示词扩写(Alt+:)')
+    assert.equal(injected.disabled, false)
+    assert.equal(injected.textContent, '', '纯图标按钮不得含文字节点')
+    const icon = injected.querySelector('.cx-expand-btn__icon')
+    assert.ok(icon, '入口必须包含图标容器')
+    assert.equal(icon.getAttribute('aria-hidden'), 'true')
+    const svg = icon.querySelector('svg')
+    assert.ok(svg, '入口必须渲染图标 svg')
+    assert.equal(svg.getAttribute('viewBox'), '0 0 16 16')
+    assert.equal(svg.querySelectorAll('path').length, 2)
+
+    await act(async () => { injected.click() })
+    assert.equal(store.getOpenCalls(), 1, '点击注入按钮必须打开扩写')
+    const opened = store.getOpenArguments()
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0][0], 's1')
+    assert.equal(opened[0][1].original, '草稿')
+    assert.equal(opened[0][1].phase, 'plain')
+    assert.equal(opened[0][1].inputActions, inputActions)
+
+    await act(async () => { root.render(element()) })
+    assert.equal(document.querySelectorAll('.cx-expand-btn').length, 1, '重复渲染不得重复注入')
+    await act(async () => { root.unmount() })
+    mounted = false
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '卸载必须移除注入按钮')
+  } finally {
+    if (mounted) await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:历史按钮不存在时紧跟官方添加按钮', async () => {
+  const { button, dom, restore } = loadOverlayWithDom({ withHistoryButton: false })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const element = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput: (selector) => selector(inputState),
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  try {
+    await act(async () => { root.render(element()) })
+    const add = document.getElementById('host-add')
+    const injected = document.querySelector('.cx-expand-btn')
+    assert.ok(add && injected, '无历史按钮时仍应注入扩写入口')
+    assert.equal(injected.parentElement, add.parentElement)
+    assert.equal(injected.previousElementSibling, add, '无历史按钮时必须紧跟官方添加按钮')
+    assert.equal(document.querySelector('[data-cx-hist-trigger]'), null)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:处理中禁用,恢复后可打开;关停与卸载移除', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  let inputState = { draft: '草稿', phase: 'plain' }
+  const useInput = (selector) => selector(inputState)
+  const element = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput,
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  let mounted = true
+  try {
+    await act(async () => { root.render(element()) })
+    let injected = document.querySelector('.cx-expand-btn')
+    assert.ok(injected)
+    assert.equal(injected.disabled, false)
+
+    inputState = { ...inputState, phase: 'submitting' }
+    await act(async () => { root.render(element()) })
+    injected = document.querySelector('.cx-expand-btn')
+    assert.ok(injected, '处理中应保留入口但禁用')
+    assert.equal(injected.disabled, true)
+    assert.equal(injected.title, '输入框处理中,暂不能扩写')
+    await act(async () => { injected.click() })
+    assert.equal(store.getOpenCalls(), 0, '处理中点击不得打开')
+
+    inputState = { ...inputState, draft: '新草稿', phase: 'plain' }
+    await act(async () => { root.render(element()) })
+    injected = document.querySelector('.cx-expand-btn')
+    assert.ok(injected)
+    assert.equal(injected.disabled, false)
+    await act(async () => { injected.click() })
+    assert.equal(store.getOpenCalls(), 1)
+    assert.equal(store.getOpenArguments()[0][1].original, '新草稿', '点击必须读取最新草稿')
+
+    await act(async () => { store.set({ enabled: false }) })
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '扩写开关关闭必须移除入口')
+    await act(async () => { store.set({ enabled: true }) })
+    assert.ok(document.querySelector('.cx-expand-btn'), '扩写开关恢复必须重新注入入口')
+    await act(async () => { root.unmount() })
+    mounted = false
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '卸载必须移除入口')
+  } finally {
+    if (mounted) await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:子会话与缺少输入能力时隐藏', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const inputActions = { setDraft() {}, submit() {} }
+  const element = (overrides = {}) => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: (selector) => selector({ subagent: null }),
+    useSessions: (selector) => selector({ byId: { s1: { origin: 'user' } } }),
+    useInput: (selector) => selector(inputState),
+    inputActions,
+    ...overrides,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  try {
+    await act(async () => { root.render(element()) })
+    assert.ok(document.querySelector('.cx-expand-btn'))
+    await act(async () => {
+      root.render(element({ useSession: (selector) => selector({ subagent: { id: 'child' } }) }))
+    })
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '子会话必须隐藏入口')
+    await act(async () => { root.render(element()) })
+    assert.ok(document.querySelector('.cx-expand-btn'))
+    await act(async () => {
+      root.render(element({ useSessions: (selector) => selector({ byId: { s1: { origin: 'subagent' } } }) }))
+    })
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '列表来源为子会话时也必须隐藏入口')
+    await act(async () => { root.render(element()) })
+    assert.ok(document.querySelector('.cx-expand-btn'))
+    await act(async () => { root.render(element({ inputActions: undefined })) })
+    assert.equal(document.querySelector('.cx-expand-btn'), null, '缺少输入能力时必须隐藏入口')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:宿主未提供输入框钩子时隐藏', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  try {
+    await act(async () => {
+      root.render(React.createElement(button, {
+        sessionId: 's1',
+        controller: store.controller,
+        useSession: () => false,
+        useSessions: () => false,
+        inputActions: { setDraft() {}, submit() {} },
+      }))
+    })
+    assert.equal(document.querySelector('.cx-expand-btn'), null)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:宿主重建工具排按钮后经共享扫描补注入', async () => {
+  const observer = createManualMutationObserver()
+  const { button, dom, restore } = loadOverlayWithDom({ mutationObserver: observer.MutationObserver })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const element = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput: (selector) => selector(inputState),
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  try {
+    await act(async () => { root.render(element()) })
+    const row = document.querySelector('.host_tools')
+    const first = row.querySelector('.cx-expand-btn')
+    assert.ok(first)
+    await act(async () => {
+      document.getElementById('host-add').remove()
+      document.getElementById('host-history').remove()
+      first.remove()
+      const add = document.createElement('button')
+      add.type = 'button'
+      add.className = 'host_add'
+      row.insertBefore(add, row.firstChild)
+      const history = document.createElement('button')
+      history.type = 'button'
+      history.className = 'host_add'
+      history.setAttribute('data-cx-hist-trigger', '')
+      row.insertBefore(history, add.nextSibling)
+      observer.flush()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    const injected = row.querySelector('.cx-expand-btn')
+    assert.ok(injected, '宿主重建工具排后必须重新注入入口')
+    assert.equal(injected.previousElementSibling, row.querySelector('[data-cx-hist-trigger]'))
+    assert.equal(document.querySelectorAll('.cx-expand-btn').length, 1)
+    assert.notEqual(injected, first)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:隐藏子会话实例不清理其他输入框入口', async () => {
+  const observer = createManualMutationObserver()
+  const { button, dom, restore } = loadOverlayWithDom({ mutationObserver: observer.MutationObserver })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const useInput = (selector) => selector(inputState)
+  const inputActions = { setDraft() {}, submit() {} }
+  const extra = appendComposerTools(document, { id: 'hidden-bridge-root' })
+  const mainElement = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput,
+    inputActions,
+  })
+  const hiddenElement = () => React.createElement(button, {
+    sessionId: 'child-session',
+    controller: store.controller,
+    useSession: (selector) => selector({ subagent: { id: 'child-session' } }),
+    useSessions: () => false,
+    useInput,
+    inputActions,
+  })
+  const { createRoot } = await import('react-dom/client')
+  const mainRoot = createRoot(document.getElementById('bridge-root'))
+  const hiddenRoot = createRoot(extra.mount)
+  try {
+    await act(async () => {
+      mainRoot.render(mainElement())
+      hiddenRoot.render(hiddenElement())
+    })
+    const mainRow = document.querySelector('.host_tools')
+    assert.equal(mainRow.querySelectorAll('.cx-expand-btn').length, 1, '可见主会话入口必须保留')
+    assert.equal(extra.row.querySelectorAll('.cx-expand-btn').length, 0, '隐藏子会话实例不得注入入口')
+    await act(async () => {
+      observer.flush()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      observer.flush()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    const mainButton = mainRow.querySelector('.cx-expand-btn')
+    assert.ok(mainButton, '共享扫描不得删除可见实例入口')
+    assert.equal(mainButton.previousElementSibling, mainRow.querySelector('[data-cx-hist-trigger]'))
+    assert.equal(extra.row.querySelectorAll('.cx-expand-btn').length, 0)
+  } finally {
+    await act(async () => { mainRoot.unmount(); hiddenRoot.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:两个可见输入框各自注入并独立路由,卸载不影响对方', async () => {
+  const { button, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const mainInput = { draft: '甲', phase: 'plain' }
+  const otherInput = { draft: '乙', phase: 'plain' }
+  const extra = appendComposerTools(document, { id: 'other-bridge-root' })
+  const mainElement = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput: (selector) => selector(mainInput),
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  const otherElement = () => React.createElement(button, {
+    sessionId: 's2',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput: (selector) => selector(otherInput),
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  const { createRoot } = await import('react-dom/client')
+  const mainRoot = createRoot(document.getElementById('bridge-root'))
+  const otherRoot = createRoot(extra.mount)
+  let otherMounted = true
+  try {
+    await act(async () => {
+      mainRoot.render(mainElement())
+      otherRoot.render(otherElement())
+    })
+    const mainRow = document.querySelector('.host_tools')
+    const mainButton = mainRow.querySelector('.cx-expand-btn')
+    const otherButton = extra.row.querySelector('.cx-expand-btn')
+    assert.ok(mainButton && otherButton, '两个可见输入框必须各自拥有入口')
+    assert.equal(mainButton.getAttribute('data-cx-expand-session'), 's1')
+    assert.equal(otherButton.getAttribute('data-cx-expand-session'), 's2')
+    assert.equal(mainButton.previousElementSibling, mainRow.querySelector('[data-cx-hist-trigger]'))
+    assert.equal(otherButton.previousElementSibling, extra.history)
+    assert.equal(mainRow.querySelectorAll('.cx-expand-btn').length, 1)
+    assert.equal(extra.row.querySelectorAll('.cx-expand-btn').length, 1)
+    await act(async () => { mainButton.click() })
+    await act(async () => { otherButton.click() })
+    const opened = store.getOpenArguments()
+    assert.equal(opened[0][0], 's1')
+    assert.equal(opened[0][1].original, '甲')
+    assert.equal(opened[1][0], 's2')
+    assert.equal(opened[1][1].original, '乙')
+    mainInput.phase = 'submitting'
+    await act(async () => { mainRoot.render(mainElement()) })
+    assert.equal(mainButton.disabled, true, '处理中状态只影响本输入框入口')
+    assert.equal(otherButton.disabled, false)
+    otherMounted = false
+    await act(async () => { otherRoot.unmount() })
+    assert.equal(mainRow.querySelectorAll('.cx-expand-btn').length, 1, '卸载一个实例不得移除另一个入口')
+    assert.equal(extra.row.querySelectorAll('.cx-expand-btn').length, 0)
+  } finally {
+    await act(async () => { mainRoot.unmount() })
+    if (otherMounted) await act(async () => { otherRoot.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写按钮:历史按钮动态消失后仍紧跟官方添加按钮并可重建入口', async () => {
+  const observer = createManualMutationObserver()
+  const { button, dom, restore } = loadOverlayWithDom({ mutationObserver: observer.MutationObserver })
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ open: false, enabled: true }))
+  const inputState = { draft: '草稿', phase: 'plain' }
+  const element = () => React.createElement(button, {
+    sessionId: 's1',
+    controller: store.controller,
+    useSession: () => false,
+    useSessions: () => false,
+    useInput: (selector) => selector(inputState),
+    inputActions: { setDraft() {}, submit() {} },
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('bridge-root'))
+  try {
+    await act(async () => { root.render(element()) })
+    const row = document.querySelector('.host_tools')
+    const add = document.getElementById('host-add')
+    const first = row.querySelector('.cx-expand-btn')
+    assert.equal(first.previousElementSibling, document.getElementById('host-history'))
+    await act(async () => {
+      document.getElementById('host-history').remove()
+      observer.flush()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    assert.equal(row.querySelectorAll('.cx-expand-btn').length, 1)
+    assert.equal(first.isConnected, true)
+    assert.equal(first.previousElementSibling, add, '历史按钮关闭后现有入口必须紧跟官方添加按钮')
+    await act(async () => {
+      first.remove()
+      observer.flush()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    const injected = row.querySelector('.cx-expand-btn')
+    assert.ok(injected, '历史按钮不在时入口被移除后必须补注入')
+    assert.notEqual(injected, first)
+    assert.equal(injected.previousElementSibling, add, '回退时紧跟最后一个官方添加按钮')
+    assert.equal(row.querySelectorAll('.cx-expand-btn').length, 1)
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
   }
 })
@@ -443,7 +947,7 @@ test('扩写按钮:宿主缺少 submit 时隐藏且不注册 Alt+: 打开快捷�
     return selector(inputState)
   }
   const { createRoot } = await import('react-dom/client')
-  const root = createRoot(document.getElementById('root'))
+  const root = createRoot(document.getElementById('bridge-root'))
   const element = (inputActions) => React.createElement(button, {
     sessionId: 's1',
     controller: store.controller,
@@ -493,7 +997,7 @@ test('扩写按钮:会话切换时关闭旧会话悬浮窗', async () => {
     return selector(inputState)
   }
   const { createRoot } = await import('react-dom/client')
-  const root = createRoot(document.getElementById('root'))
+  const root = createRoot(document.getElementById('bridge-root'))
   const element = (sessionId) => React.createElement(button, {
     sessionId,
     controller: store.controller,
@@ -1201,25 +1705,24 @@ test('扩写悬浮窗:宿主忽略写稿且提交失败多次后,发送按钮每
     original: '原文', phase: 'plain', inputActions, readComposer: () => host,
   })
   controller.editResult('完整结果')
-  function Host() {
-    return React.createElement(React.Fragment, null,
-      React.createElement(ExpandButton, {
-        sessionId: 's1',
-        controller,
-        useSession: (selector) => selector(false),
-        useSessions: (selector) => selector(false),
-        useInput: useHostInput,
-        inputActions,
-      }),
-      React.createElement(overlay, { controller }),
-    )
-  }
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.getElementById('root'))
+  const bridgeRoot = createRoot(document.getElementById('bridge-root'))
+  const bridgeElement = () => React.createElement(ExpandButton, {
+    sessionId: 's1',
+    controller,
+    useSession: (selector) => selector(false),
+    useSessions: (selector) => selector(false),
+    useInput: useHostInput,
+    inputActions,
+  })
   const sendButton = () => Array.from(document.querySelectorAll('.cx-expand button'))
     .find((button) => button.textContent === '发送')
   try {
-    await act(async () => { root.render(React.createElement(Host)) })
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller }))
+      bridgeRoot.render(bridgeElement())
+    })
     assert.ok(sendButton(), '结果态应有发送按钮')
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       await act(async () => { sendButton().click() })
@@ -1239,7 +1742,7 @@ test('扩写悬浮窗:宿主忽略写稿且提交失败多次后,发送按钮每
     assert.equal(document.querySelector('.cx-expand'), null)
     assert.equal(host.draft, '')
   } finally {
-    await act(async () => { root.unmount() })
+    await act(async () => { root.unmount(); bridgeRoot.unmount() })
     controller.dispose()
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()
@@ -1306,21 +1809,17 @@ test('扩写悬浮窗:Alt+Enter 复用发送入口,空结果与处理中不发�
   controller.open('s1', {
     original: '原文', phase: 'plain', inputActions, readComposer: () => host,
   })
-  function Host() {
-    return React.createElement(React.Fragment, null,
-      React.createElement(ExpandButton, {
-        sessionId: 's1',
-        controller,
-        useSession: (selector) => selector(false),
-        useSessions: (selector) => selector(false),
-        useInput: useHostInput,
-        inputActions,
-      }),
-      React.createElement(overlay, { controller }),
-    )
-  }
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.getElementById('root'))
+  const bridgeRoot = createRoot(document.getElementById('bridge-root'))
+  const bridgeElement = () => React.createElement(ExpandButton, {
+    sessionId: 's1',
+    controller,
+    useSession: (selector) => selector(false),
+    useSessions: (selector) => selector(false),
+    useInput: useHostInput,
+    inputActions,
+  })
   const composer = document.querySelector('[data-composer-input]')
   const pressAltEnter = async () => {
     composer.focus()
@@ -1333,7 +1832,10 @@ test('扩写悬浮窗:Alt+Enter 复用发送入口,空结果与处理中不发�
   const sendButton = () => Array.from(document.querySelectorAll('.cx-expand button'))
     .find((button) => button.textContent === '发送')
   try {
-    await act(async () => { root.render(React.createElement(Host)) })
+    await act(async () => {
+      root.render(React.createElement(overlay, { controller }))
+      bridgeRoot.render(bridgeElement())
+    })
 
     const empty = await pressAltEnter()
     assert.equal(empty.defaultPrevented, true)
@@ -1416,7 +1918,7 @@ test('扩写悬浮窗:Alt+Enter 复用发送入口,空结果与处理中不发�
     assert.equal(document.querySelector('.cx-expand'), null)
     assert.equal(document.activeElement, composer, '结果区发送成功后必须把焦点还给输入框')
   } finally {
-    await act(async () => { root.unmount() })
+    await act(async () => { root.unmount(); bridgeRoot.unmount() })
     controller.dispose()
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
     restore()

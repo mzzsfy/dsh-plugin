@@ -65,10 +65,8 @@ function loadExpandComponents() {
   }
   const overlay = slots.find(({ definition }) => definition.name === 'shell.overlay'
     && definition.id === 'context-manager-expand')
-  const button = slots.find(({ definition }) => definition.name === 'conversation.input.right'
-    && definition.id === 'context-manager-expand')
-  assert.ok(overlay && button, '扩写悬浮窗与工具栏按钮必须注册')
-  return { overlay: overlay.component, button: button.component }
+  assert.ok(overlay, '扩写悬浮窗必须注册')
+  return { overlay: overlay.component }
 }
 
 function fakeController(snapshot) {
@@ -338,62 +336,4 @@ test('扩写悬浮窗:提供停止生成、复制结果、风格选择与字数�
   const stoppedStaleSend = stoppedStaleHtml.match(/<button[^>]*>发送<\/button>/)?.[0] || ''
   assert.ok(stoppedStaleSend.includes('disabled=""'))
   assert.ok(stoppedStaleSend.includes('title="编辑结果或重新生成后再发送"'))
-})
-
-test('扩写按钮:只渲染图标,装饰图标对辅助技术隐藏,悬停与可访问名称说明用途', () => {
-  const { button } = loadExpandComponents()
-  const html = renderToStaticMarkup(React.createElement(button, {
-    sessionId: 's1',
-    controller: fakeController(snapshot({ open: false })),
-    useSession: (selector) => selector({ subagent: null }),
-    useSessions: (selector) => selector({ byId: { s1: { origin: 'user' } } }),
-    useInput: (selector) => selector({ draft: '草稿', phase: 'plain' }),
-    inputActions: { setDraft() {}, submit() {} },
-  }))
-  assert.match(html, /<span class="cx-expand-btn__icon" aria-hidden="true">.*?<svg /)
-  assert.ok(!html.includes('cx-expand-btn__label'), '按钮不得再渲染文字标签')
-  const textContent = html.replace(/<svg[\s\S]*?<\/svg>/g, '').replace(/<[^>]*>/g, '').trim()
-  assert.equal(textContent, '', '按钮不得包含任何文字节点')
-  assert.ok(html.includes('class="cx-expand-btn"'))
-  assert.ok(html.includes('title="提示词扩写(Alt+:)"'), '悬停必须显示用途说明')
-  assert.ok(html.includes('aria-label="提示词扩写(Alt+:)"'), '纯图标按钮必须保留可访问名称')
-})
-
-test('扩写按钮:启用且具备输入框写入与提交能力时显示,子会话/缺少能力时隐藏,处理中禁用', () => {
-  const { button } = loadExpandComponents()
-  const mainSession = (selector) => selector({ subagent: null })
-  const mainList = (selector) => selector({ byId: { s1: { origin: 'user' } } })
-  const render = (snap, {
-    useSession = mainSession,
-    useSessions = mainList,
-    inputPhase = 'plain',
-    withInput = true,
-    withInputActions = true,
-    withSubmit = true,
-  } = {}) => {
-    const props = { sessionId: 's1', controller: fakeController(snap), useSession, useSessions }
-    if (withInput) props.useInput = (selector) => selector({ draft: '输入框草稿', phase: inputPhase })
-    if (withInputActions) {
-      props.inputActions = {
-        setDraft() {},
-        ...(withSubmit ? { submit() {} } : {}),
-      }
-    }
-    return renderToStaticMarkup(React.createElement(button, props))
-  }
-  const idle = snapshot({ open: false })
-  const html = render(idle)
-  assert.ok(html.includes('扩写'))
-  assert.ok(html.includes('Alt+:'))
-  assert.ok(html.includes('data-cx-expand-session="s1"'))
-  assert.ok(!html.includes('disabled=""'))
-  assert.equal(render(snapshot({ enabled: false, open: false })), '')
-  assert.equal(render(idle, { useSession: (selector) => selector({ subagent: { id: 'child' } }) }), '')
-  assert.equal(render(idle, { useSessions: (selector) => selector({ byId: { s1: { origin: 'subagent' } } }) }), '')
-  assert.equal(render(idle, { withInput: false }), '')
-  assert.equal(render(idle, { withInputActions: false }), '')
-  assert.equal(render(idle, { withSubmit: false }), '')
-  const busy = render(idle, { inputPhase: 'submitting' })
-  assert.ok(busy.includes('disabled=""'))
-  assert.ok(busy.includes('输入框处理中,暂不能扩写'))
 })

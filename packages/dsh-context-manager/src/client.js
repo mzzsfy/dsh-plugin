@@ -2866,6 +2866,9 @@ const EXPAND_AUTO_SEND_DELAY_MS = 10 * 1000
 const EXPAND_AUTO_SEND_TICK_MS = 1 * 1000
 const EXPAND_AUTO_SEND_SECONDS = EXPAND_AUTO_SEND_DELAY_MS / 1000
 const EXPAND_SHORTCUT_TITLE = '提示词扩写(Alt+:)'
+const EXPAND_BTN_FLAG = 'data-cx-expand-trigger'
+const EXPAND_ANCHOR_FLAG = 'data-cx-expand-anchor'
+const EXPAND_BUSY_TITLE = '输入框处理中,暂不能扩写'
 const EXPAND_ORIGINAL_ID = 'cx-expand-original'
 const EXPAND_RESULT_ID = 'cx-expand-result'
 const EXPAND_STYLE_SIMPLE = 'simple'
@@ -3891,6 +3894,68 @@ async function copyTextToClipboard(text) {
   return copied
 }
 
+// 扩写入口注入自身工具排;左侧插槽只渲染隐藏锚点,避免多输入框实例互相覆盖
+function expandButtonIcon(doc) {
+  const namespace = 'http://www.w3.org/2000/svg'
+  const icon = doc.createElement('span')
+  icon.className = 'cx-expand-btn__icon'
+  icon.setAttribute('aria-hidden', 'true')
+  const svg = doc.createElementNS(namespace, 'svg')
+  svg.setAttribute('width', '16')
+  svg.setAttribute('height', '16')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('focusable', 'false')
+  const paths = [
+    'M6.6 1.6 7.8 4.9 11.1 6.1 7.8 7.3 6.6 10.6 5.4 7.3 2.1 6.1 5.4 4.9 6.6 1.6Z',
+    'M11.4 9.4 12.1 11.2 13.9 11.9 12.1 12.6 11.4 14.4 10.7 12.6 8.9 11.9 10.7 11.2 11.4 9.4Z',
+  ]
+  for (const d of paths) {
+    const path = doc.createElementNS(namespace, 'path')
+    path.setAttribute('d', d)
+    path.setAttribute('fill', 'currentColor')
+    svg.appendChild(path)
+  }
+  icon.appendChild(svg)
+  return icon
+}
+
+// 在自身工具排插入入口:优先紧跟历史按钮,历史按钮不存在时紧跟最后一个官方添加按钮
+function createExpandButton(doc, row, onClick) {
+  const history = row.querySelector('[' + HISTORY_BTN_FLAG + ']')
+  const adds = row.querySelectorAll('button[class$="_add"]')
+  const anchor = history || adds[adds.length - 1]
+  if (!anchor) return null
+  const button = doc.createElement('button')
+  button.type = 'button'
+  button.className = 'cx-expand-btn'
+  button.setAttribute(EXPAND_BTN_FLAG, '')
+  button.addEventListener('click', onClick)
+  button.appendChild(expandButtonIcon(doc))
+  row.insertBefore(button, anchor.nextSibling)
+  return button
+}
+
+// 只从本实例的隐藏锚点向上定位,多输入框同时挂载时各管自己的工具排
+function findExpandToolsRow(anchor) {
+  for (let node = anchor ? anchor.parentElement : null; node; node = node.parentElement) {
+    if (typeof node.className === 'string' && node.className.endsWith(TOOLS_ROW_SUFFIX)) return node
+  }
+  return null
+}
+
+function syncExpandButton(button, state) {
+  if (button.getAttribute('data-cx-expand-session') !== state.sessionId) {
+    button.setAttribute('data-cx-expand-session', state.sessionId)
+  }
+  if (button.title !== state.title) button.title = state.title
+  if (button.getAttribute('aria-label') !== EXPAND_SHORTCUT_TITLE) {
+    button.setAttribute('aria-label', EXPAND_SHORTCUT_TITLE)
+  }
+  const disabled = Boolean(state.disabled)
+  if (button.disabled !== disabled) button.disabled = disabled
+}
+
 function ExpandButton({ sessionId, controller, useSession, useSessions, useInput, inputActions }) {
   const snap = useExpandSnapshot(controller)
   useEffect(() => { controller.ensureConfig() }, [controller])
@@ -3911,6 +3976,29 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
   const composerRef = useRef({ draft: '', phase: 'plain' })
   composerRef.current = { draft: typeof inputDraft === 'string' ? inputDraft : '', phase: inputPhaseValue }
   const canOpen = Boolean(snap.enabled && sessionId && inputAvailable && inputPhaseValue === 'plain' && !subagentBySession && !subagentByList)
+  const anchorRef = useRef(null)
+  const triggerScanRef = useRef(null)
+  const triggerOpenRef = useRef(() => {})
+  const triggerVisibleRef = useRef(false)
+  const triggerStateRef = useRef({ sessionId: '', title: EXPAND_SHORTCUT_TITLE, disabled: true })
+  triggerVisibleRef.current = Boolean(snap.enabled && sessionId && inputAvailable && !subagentBySession && !subagentByList)
+  triggerStateRef.current = {
+    sessionId,
+    title: inputPhaseValue === 'plain' ? EXPAND_SHORTCUT_TITLE : EXPAND_BUSY_TITLE,
+    disabled: !canOpen,
+  }
+  triggerOpenRef.current = () => {
+    if (!canOpen) return
+    controller.open(sessionId, {
+      original: composerRef.current.draft,
+      phase: composerRef.current.phase,
+      inputActions,
+      readComposer: () => ({
+        draft: composerRef.current.draft,
+        phase: composerRef.current.phase,
+      }),
+    })
+  }
 
   useEffect(() => {
     if (snap.open) controller.syncComposer(sessionId, { draft: inputDraft, phase: inputPhaseValue })
@@ -3957,43 +4045,52 @@ function ExpandButton({ sessionId, controller, useSession, useSessions, useInput
     return () => document.removeEventListener('keydown', onKeyDown, true)
   }, [controller, sessionId, snap.enabled, inputAvailable, inputActions, subagentBySession, subagentByList])
 
-  if (!snap.enabled || !sessionId || subagentBySession || subagentByList || !inputAvailable) return null
-  return h('button', {
-    type: 'button',
-    className: 'cx-expand-btn',
-    'data-cx-expand-session': sessionId,
-    title: inputPhaseValue === 'plain' ? EXPAND_SHORTCUT_TITLE : '输入框处理中,暂不能扩写',
-    'aria-label': EXPAND_SHORTCUT_TITLE,
-    disabled: !canOpen,
-    onClick: () => {
-      if (!canOpen) return
-      controller.open(sessionId, {
-        original: composerRef.current.draft,
-        phase: composerRef.current.phase,
-        inputActions,
-        readComposer: () => ({
-          draft: composerRef.current.draft,
-          phase: composerRef.current.phase,
-        }),
-      })
-    },
-  },
-  h('span', { className: 'cx-expand-btn__icon', 'aria-hidden': 'true' },
-    h('svg', {
-      width: '16',
-      height: '16',
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      focusable: 'false',
-    },
-    h('path', {
-      d: 'M6.6 1.6 7.8 4.9 11.1 6.1 7.8 7.3 6.6 10.6 5.4 7.3 2.1 6.1 5.4 4.9 6.6 1.6Z',
-      fill: 'currentColor',
-    }),
-    h('path', {
-      d: 'M11.4 9.4 12.1 11.2 13.9 11.9 12.1 12.6 11.4 14.4 10.7 12.6 8.9 11.9 10.7 11.2 11.4 9.4Z',
-      fill: 'currentColor',
-    }))))
+  // 工具排重建由共享扫描补注;开关/会话/能力/处理中状态变化时主动对账
+  useEffect(() => {
+    let injected = null
+    function removeOwn() {
+      if (injected === null) return
+      injected.remove()
+      injected = null
+    }
+    function sync() {
+      if (!triggerVisibleRef.current) {
+        removeOwn()
+        return
+      }
+      const row = findExpandToolsRow(anchorRef.current)
+      if (row === null) {
+        removeOwn()
+        return
+      }
+      if (injected !== null && injected.isConnected && injected.parentElement === row) {
+        syncExpandButton(injected, triggerStateRef.current)
+        return
+      }
+      removeOwn()
+      injected = createExpandButton(document, row, () => triggerOpenRef.current())
+      if (injected) syncExpandButton(injected, triggerStateRef.current)
+    }
+    triggerScanRef.current = sync
+    const unsubscribe = subscribeMutationScan(sync)
+    sync()
+    return () => {
+      triggerScanRef.current = null
+      unsubscribe()
+      removeOwn()
+    }
+  }, [])
+  useEffect(() => {
+    if (triggerScanRef.current) triggerScanRef.current()
+  }, [snap.enabled, sessionId, inputAvailable, subagentBySession, subagentByList, inputPhaseValue, canOpen])
+
+  return h('span', {
+    ref: anchorRef,
+    [EXPAND_ANCHOR_FLAG]: '',
+    hidden: true,
+    'aria-hidden': 'true',
+    style: { display: 'none' },
+  })
 }
 
 function ExpandOverlay({ controller, useDocumentPortal }) {
@@ -4345,7 +4442,7 @@ const ForkSwitchRow = switchRow(FORK_ENABLED_URL, '对话 fork', FORK_SWITCH_TIT
 const ForkAutoResendSwitchRow = switchRow(FORK_AUTO_RESEND_URL, '分叉后自动重发', FORK_AUTO_RESEND_SWITCH_TITLE, '分叉后自动重发')
 const CopySidSwitchRow = switchRow(COPY_SID_ENABLED_URL, '标题栏复制 sessionId', COPY_SID_SWITCH_TITLE, '标题栏复制 sessionId')
 const CloneSwitchRow = switchRow(CLONE_ENABLED_URL, '克隆仓库按钮', CLONE_SWITCH_TITLE, '克隆仓库按钮')
-const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击输入区右侧动作排的扩写图标按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
+const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击输入框工具排历史按钮旁的扩写图标按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭,刷新页面生效。'
 const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
 
 function ExpandConfigRow() {
@@ -4695,20 +4792,20 @@ function ContextPanel() {
           console.warn('[context-manager] 复制 sessionId 入口未注册(宿主无 conversation.session.header.actions 插槽)', error)
         }
 
-        // 提示词扩写:入口与模型选择器、发送按钮同排,悬浮窗挂帧级 overlay,状态由控制器持有
+        // 提示词扩写:左侧插槽只承载会话状态桥,可见入口由组件注入历史按钮旁
+        // (官方左侧槽渲染在模式控件之后,无法满足紧邻),悬浮窗挂帧级 overlay
         try {
-          ctx.slots.inject('conversation.input.right', () =>
+          ctx.slots.inject('conversation.input.left', () =>
             ctx.slots.register(
               {
-                name: 'conversation.input.right',
-                id: 'context-manager-expand',
-                order: 40,
+                name: 'conversation.input.left',
+                id: 'context-manager-expand-entry',
                 inject: () => ({ controller: expandController }),
               },
               ExpandButton,
             ))
         } catch (error) {
-          console.warn('[context-manager] 提示词扩写入口未注册(宿主无 conversation.input.right 插槽)', error)
+          console.warn('[context-manager] 提示词扩写会话桥未注册(宿主无 conversation.input.left 插槽)', error)
         }
         try {
           ctx.slots.inject('shell.overlay', () =>
