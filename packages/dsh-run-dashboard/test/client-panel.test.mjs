@@ -1222,6 +1222,10 @@ test('编辑器:零配置从空态新建并保存,写盘后重读绑定工作区
   // 空态入口
   await plugin.click(buttonByText(plugin.document, '手动新建'))
   assert.notEqual(plugin.document.querySelector('.rd-editor'), null, '遮罩里出现编辑器')
+  assert.ok(plugin.document.querySelector('.rd-editor__row') !== null, '空态新建带空白草稿行')
+  const emptyScanEntry = plugin.document.querySelector('[data-role="editor-scan-entry"]')
+  assert.ok(emptyScanEntry !== null, '没有已保存配置时左栏显示自动识别文字入口')
+  assert.equal(emptyScanEntry.textContent, '自动识别项目')
   const labelInput = plugin.document.querySelector('[data-field="label"]')
   assert.ok(labelInput !== null, '有名称输入')
   await plugin.typeInto(labelInput, '新配置')
@@ -1256,6 +1260,7 @@ test('编辑器:已有配置经运行配置打开后新建,保存后同样关闭
   await plugin.click(plugin.document.querySelector('[data-editor-action="new"]'))
   // 已有配置的草稿在,当前选中是空白草稿
   assert.match(textOf(plugin.document), /已有配置/, '左栏列出已有配置')
+  assert.equal(plugin.document.querySelector('[data-role="editor-scan-entry"]'), null, '已有已保存配置时新增草稿也不显示文字入口')
   const nameField = plugin.document.querySelector('[data-field="label"]')
   assert.equal(nameField.value, '', '新建草稿是空的')
   await plugin.typeInto(nameField, '第二条')

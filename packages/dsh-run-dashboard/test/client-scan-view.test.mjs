@@ -382,17 +382,19 @@ async function unmount() {
   current.container.remove()
 }
 
+const editorOpened = (configs, mode = 'edit') => openedState({
+  workspace: { id: 'w1', path: '/work/a', title: '工作区' },
+  configs,
+  groups: [],
+  targets: [{ targetId: 't-local', name: '本地', type: 'local' }],
+  base: null,
+  revision: 3,
+  writable: true,
+}, { mode })
+
 function buildState(patch = {}) {
   const state = {
-    ...openedState({
-      workspace: { id: 'w1', path: '/work/a', title: '工作区' },
-      configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0 }],
-      groups: [],
-      targets: [{ targetId: 't-local', name: '本地', type: 'local' }],
-      base: null,
-      revision: 3,
-      writable: true,
-    }, { mode: 'edit' }),
+    ...editorOpened([{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0 }]),
     selectedId: 'cfg-a',
     mode: 'edit',
     ...patch,
@@ -1256,16 +1258,11 @@ test('扫描入口:标题栏与更多菜单共用禁用条件与原因', async (
   const view = await mountEditor()
   try {
     const scanButton = () => view.container.querySelector('[data-editor-action="scan"]')
-    const entry = () => view.container.querySelector('[data-role="editor-scan-entry"]')
-    const entryReason = () => view.container.querySelector('[data-role="editor-scan-entry-reason"]')
     await view.render(buildState({ dirty: true }))
+    assert.equal(view.container.querySelector('[data-role="editor-scan-entry"]'), null, '有配置时不常驻文字入口')
     assert.equal(scanButton().disabled, true)
     assert.equal(scanButton().getAttribute('title'), '先保存或取消当前修改再自动识别')
     assert.ok(scanButton().querySelector('[data-icon="search"]') !== null, '复用搜索图标')
-    assert.equal(entry().textContent, '自动识别项目')
-    assert.equal(entry().getAttribute('data-editor-action'), null, '文字入口不重复标题栏动作标识')
-    assert.equal(entry().disabled, true)
-    assert.equal(entryReason().textContent, '先保存或取消当前修改再自动识别')
     await view.React.act(async () => view.container.querySelector('[data-role="editor-list-more"]').click())
     const menuItem = view.container.querySelector('[data-action="scan"]')
     assert.ok(menuItem !== null, '更多菜单有扫描项')
@@ -1277,38 +1274,70 @@ test('扫描入口:标题栏与更多菜单共用禁用条件与原因', async (
     await view.render(buildState({ dirty: false, readOnly: true }))
     assert.equal(scanButton().disabled, true)
     assert.equal(scanButton().getAttribute('title'), '当前不可写')
-    assert.equal(entry().disabled, true)
-    assert.equal(entryReason().textContent, '当前不可写')
 
     await view.render(buildState(), { busy: true })
     assert.equal(scanButton().disabled, true)
     assert.equal(scanButton().getAttribute('title'), '正在保存或处理当前修改，请稍候')
-    assert.equal(entryReason().textContent, '正在保存或处理当前修改，请稍候')
 
     await view.render(buildState(), { scan: idleScan({ busy: true }) })
     assert.equal(scanButton().disabled, true)
     assert.equal(scanButton().getAttribute('title'), '正在处理识别结果，请稍候')
-    assert.equal(entryReason().textContent, '正在处理识别结果，请稍候')
 
     await view.render(buildState())
     assert.equal(scanButton().disabled, false)
-    assert.equal(entry().disabled, false)
-    assert.equal(entryReason(), null, '可用时不显示禁用原因')
     await view.React.act(async () => scanButton().click())
-    assert.deepEqual(view.calls.at(-1), ['scan-open'])
-    await view.React.act(async () => entry().click())
     assert.deepEqual(view.calls.at(-1), ['scan-open'])
   } finally {
     await view.dispose()
   }
 })
 
-test('入口:空配置编辑器不重复显示文字入口', async () => {
+test('入口:有配置时文字入口隐藏,更多菜单仍可识别', async () => {
   const view = await mountEditor()
   try {
-    await view.render(buildState({ configs: [], drafts: new Map(), selectedId: null, mode: 'create' }))
-    assert.equal(view.container.querySelector('[data-role="editor-scan-entry"]'), null, '空配置没有行时不重复入口')
+    await view.render(buildState())
+    assert.equal(view.container.querySelector('[data-role="editor-scan-entry"]'), null, '有配置时不显示文字入口')
+    await view.React.act(async () => view.container.querySelector('[data-role="editor-list-more"]').click())
+    const menuItem = view.container.querySelector('.rd-editor__more-menu [data-action="scan"]')
+    assert.ok(menuItem !== null, '更多菜单保留识别项')
+    await view.React.act(async () => menuItem.click())
+    assert.deepEqual(view.calls.at(-1), ['scan-open'])
+    await view.render(editorOpened([{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0 }], 'create'))
+    assert.ok(view.container.querySelectorAll('.rd-editor__row').length > 1, '已有配置与空白草稿同时存在')
+    assert.equal(view.container.querySelector('[data-role="editor-scan-entry"]'), null, '已有配置时即使有空白草稿也不显示文字入口')
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('入口:没有已保存配置的编辑器(含新建草稿)显示文字入口', async () => {
+  const view = await mountEditor()
+  try {
+    const emptyState = (patch = {}) => ({ ...editorOpened([], 'create'), ...patch })
+    await view.render(emptyState({ dirty: true }))
+    const entry = () => view.container.querySelector('[data-role="editor-scan-entry"]')
+    const reason = () => view.container.querySelector('[data-role="editor-scan-entry-reason"]')
+    assert.equal(view.container.querySelector('.rd-editor__row').textContent.trim(), '新建配置', '真实空态带一条新建草稿行')
+    assert.ok(entry() !== null, '空配置时显示文字入口')
+    assert.equal(entry().textContent, '自动识别项目')
+    assert.equal(entry().getAttribute('data-editor-action'), null, '文字入口不重复标题栏动作标识')
+    assert.equal(entry().disabled, true)
+    assert.equal(reason().textContent, '先保存或取消当前修改再自动识别')
     assert.ok(view.container.querySelector('[data-editor-action="scan"]') !== null, '标题栏图标入口保留')
+    await view.render(emptyState({ readOnly: true }))
+    assert.equal(entry().disabled, true)
+    assert.equal(reason().textContent, '当前不可写')
+    await view.render(emptyState(), { busy: true })
+    assert.equal(entry().disabled, true)
+    assert.equal(reason().textContent, '正在保存或处理当前修改，请稍候')
+    await view.render(emptyState(), { scan: idleScan({ busy: true }) })
+    assert.equal(entry().disabled, true)
+    assert.equal(reason().textContent, '正在处理识别结果，请稍候')
+    await view.render(emptyState())
+    assert.equal(entry().disabled, false)
+    assert.equal(reason(), null, '可用时不显示禁用原因')
+    await view.React.act(async () => entry().click())
+    assert.deepEqual(view.calls.at(-1), ['scan-open'])
   } finally {
     await view.dispose()
   }

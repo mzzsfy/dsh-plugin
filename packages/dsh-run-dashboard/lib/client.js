@@ -4061,7 +4061,7 @@ ${confirmOverwriteText({
           }, { ...listActions[1], glyph: "trash" }, listActions[3]])
         ])
       ];
-      if (rows.length > 0) {
+      if (state.configs.length === 0) {
         leftChildren.push(h("div", { key: "scan-entry", className: "rd-editor__scan-entry" }, [
           h("button", {
             key: "button",
