@@ -162,7 +162,7 @@ test('全局运行记录损坏时列表区只有那一条错误(标题、路径�
   assert.equal(plugin.document.querySelectorAll('[data-role="other-header"]').length, 0, '没有其他工作区分组')
 })
 
-test('全局运行记录损坏且工作区零配置:「新建配置」入口留着但置灰,悬停新文案,「当前工作区没有配置」不显示', async (t) => {
+test('全局运行记录损坏且工作区零配置:「手动新建」入口留着但置灰,悬停新文案,空态标题不显示', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -179,7 +179,7 @@ test('全局运行记录损坏且工作区零配置:「新建配置」入口留�
   assert.ok(empty !== null, '零配置时新建入口留着')
   assert.equal(empty.disabled, true, '置灰(点不动)')
   assert.equal(empty.title, '运行记录文件损坏，修复后重新加载再新建', '悬停新文案')
-  assert.equal(plugin.document.body.textContent.includes('当前工作区没有配置'), false, '那句不显示')
+  assert.equal(plugin.document.body.textContent.includes('还没有运行配置'), false, '空态标题不显示')
   assert.equal(plugin.document.querySelectorAll('[data-role="store-corrupted"]').length, 1, '列表区只有那条错误块')
   assert.equal(plugin.document.querySelector('[data-role="new-config"]'), null, '顶部不显示新建配置入口')
   assert.equal(plugin.document.querySelector('[data-role="open-configs"]'), null, '零配置时只保留空态新建，不再显示顶部配置入口')

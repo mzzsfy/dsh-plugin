@@ -1,8 +1,12 @@
 // 用量面板纯解析层:各平台响应体 -> 归一化读数。
 // 只做数据变换,无 IO;host 半区直接 import 本模块。
 
+import { normalizeCurrency } from './currency.mjs'
+
 const QUOTA_PER_USD = 500000
 const PERCENT_BASE = 100
+const PERCENT_DECIMALS = 4
+const SECOND_TIMESTAMP_CEILING = 1_000_000_000_000
 
 function toStrictNumber(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : NaN
@@ -97,11 +101,19 @@ function parseDeepSeek(body) {
   const infos = body && Array.isArray(body.balance_infos) ? body.balance_infos : null
   requireOk(infos !== null, '响应缺少 balance_infos 字段')
   const isAvailable = body.is_available !== false
+  // 上游 balance_infos 顺序不固定,解析即按币种固化,展示/历史/通知共用同一顺序
+  const entries = infos
+    .map((info) =>
+      balanceEntry(
+        normalizeCurrency(info && info.currency, 'CNY'),
+        toStrictNumber(info && info.total_balance),
+        isAvailable,
+        info,
+      ))
+    .sort((left, right) => left.currency.localeCompare(right.currency))
   return {
     kind: 'balance',
-    entries: infos.map((info) =>
-      balanceEntry(String((info && info.currency) || 'CNY'), toStrictNumber(info && info.total_balance), isAvailable, info),
-    ),
+    entries,
   }
 }
 
@@ -289,6 +301,272 @@ function parseNewApi(body) {
   }
 }
 
+function isoTimeOrNull(value) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text.length === 0) return null
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)
+    ? text
+    : text.replace(' ', 'T') + 'Z'
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+}
+
+// Go 零值、空串与 0/负时间戳都表示没有重置时间;数字时间戳同时兼容秒和毫秒。
+function epochTimeOrNull(ms) {
+  const date = new Date(ms)
+  return Number.isNaN(date.getTime()) ? null : date.toISOString()
+}
+
+function resetTimeOrNull(value) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null
+    return epochTimeOrNull(value < SECOND_TIMESTAMP_CEILING ? value * 1000 : value)
+  }
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (text.length === 0 || text.startsWith('0001-')) return null
+  if (/^-?\d+(\.\d+)?$/.test(text)) {
+    const numeric = Number(text)
+    if (!Number.isFinite(numeric) || numeric <= 0) return null
+    return epochTimeOrNull(numeric < SECOND_TIMESTAMP_CEILING ? numeric * 1000 : numeric)
+  }
+  return isoTimeOrNull(text)
+}
+
+function roundPercent(value) {
+  return Number(value.toFixed(PERCENT_DECIMALS))
+}
+
+function clampPercent(value) {
+  return Math.min(Math.max(value, 0), PERCENT_BASE)
+}
+
+function parseOpenCode(body) {
+  const usage = body && body.usage
+  requireOk(usage !== null && typeof usage === 'object' && !Array.isArray(usage), '响应缺少 usage 字段')
+  const windows = []
+  for (const [key, label] of [['rolling', '5小时'], ['weekly', '7天'], ['monthly', '月度']]) {
+    const item = usage[key]
+    if (!item || typeof item !== 'object') continue
+    const percent = toStrictNumber(item.percent)
+    if (!Number.isFinite(percent)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(percent),
+      resetsAt: percent > 0 ? isoTimeOrNull(item.resetsAt) : null,
+    })
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的用量窗口字段')
+  return { kind: 'quota', windows }
+}
+
+function parseZenMux(body) {
+  if (!body || body.success !== true) {
+    throw new Error(String((body && body.message) || '接口返回错误'))
+  }
+  const data = body.data
+  requireOk(data !== null && typeof data === 'object' && !Array.isArray(data), '响应缺少 data 字段')
+  const windows = []
+  for (const [key, label] of [['quota_5_hour', '5小时'], ['quota_7_day', '7天']]) {
+    const item = data[key]
+    if (!item || typeof item !== 'object') continue
+    const percentage = toStrictNumber(item.usage_percentage)
+    if (!Number.isFinite(percentage)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(percentage * PERCENT_BASE),
+      resetsAt: isoTimeOrNull(item.resets_at),
+    })
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的额度窗口')
+  const tier = data.plan && typeof data.plan === 'object' && typeof data.plan.tier === 'string'
+    ? data.plan.tier
+    : null
+  return { kind: 'quota', windows, membership: tier }
+}
+
+function parseOllamaCloud(body) {
+  const included = body && body.included
+  requireOk(included !== null && typeof included === 'object' && !Array.isArray(included), '响应缺少 included 字段')
+  const balance = toStrictNumber(included.balance_usd)
+  const allowance = toStrictNumber(included.allowance_usd)
+  if (Number.isFinite(balance) && Number.isFinite(allowance) && allowance > 0) {
+    const used = Math.min(Math.max(allowance - balance, 0), allowance)
+    const period = included.period && typeof included.period === 'object' ? included.period : {}
+    return {
+      kind: 'quota',
+      windows: [{
+        label: '月度',
+        utilization: roundPercent((used / allowance) * PERCENT_BASE),
+        resetsAt: isoTimeOrNull(period.until),
+      }],
+    }
+  }
+  const windows = []
+  for (const [key, label] of [['session', '5小时'], ['weekly', '7天']]) {
+    const item = included[key]
+    if (!item || typeof item !== 'object') continue
+    const remaining = toStrictNumber(item.remaining_percent)
+    if (!Number.isFinite(remaining)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(clampPercent(PERCENT_BASE - remaining)),
+      resetsAt: isoTimeOrNull(item.resets_at),
+    })
+  }
+  requireOk(windows.length > 0, '当前账号没有可展示的套餐额度')
+  return { kind: 'quota', windows }
+}
+
+function parseMimo(body) {
+  const quota = body && body.quota
+  requireOk(quota !== null && typeof quota === 'object' && !Array.isArray(quota), '响应缺少 quota 字段')
+  const total = toStrictNumber(quota.total_credits)
+  requireOk(Number.isFinite(total) && total > 0, '响应缺少有效的本期额度上限')
+  let used = toStrictNumber(quota.used_credits)
+  if (!Number.isFinite(used)) {
+    const remaining = toStrictNumber(quota.remaining_credits)
+    if (Number.isFinite(remaining)) used = total - remaining
+  }
+  requireOk(Number.isFinite(used), '响应缺少 quota.used_credits/remaining_credits 字段')
+  const period = body.period && typeof body.period === 'object' ? body.period : {}
+  return {
+    kind: 'quota',
+    windows: [{
+      label: '本期',
+      utilization: roundPercent(clampPercent((used / total) * PERCENT_BASE)),
+      resetsAt: isoTimeOrNull(period.end_at),
+    }],
+  }
+}
+
+function parseOpenKodo(body) {
+  requireOk(body !== null && typeof body === 'object', '响应不是对象')
+  const included = toStrictNumber(body.credits_included_micros)
+  requireOk(!(Number.isFinite(included) && included <= 0), '当前账号没有可展示的套餐额度')
+  const windows = []
+  for (const [usedKey, resetKey, label] of [
+    ['window_5h_used_pct', 'resets_5h_at', '5小时'],
+    ['window_7d_used_pct', 'resets_7d_at', '7天'],
+    ['plan_used_pct', 'period_end', '月度'],
+  ]) {
+    const percent = toStrictNumber(body[usedKey])
+    if (!Number.isFinite(percent)) continue
+    windows.push({
+      label,
+      utilization: roundPercent(clampPercent(percent)),
+      resetsAt: resetTimeOrNull(body[resetKey]),
+    })
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的额度窗口')
+  return { kind: 'quota', windows }
+}
+
+function commandCodeWindow(limits, key, label) {
+  const window = limits && limits[key]
+  if (!window || typeof window !== 'object') return null
+  const used = toStrictNumber(window.used)
+  const cap = toStrictNumber(window.cap)
+  if (!Number.isFinite(used) || !Number.isFinite(cap) || cap <= 0) return null
+  return {
+    label,
+    utilization: roundPercent(clampPercent((used / cap) * PERCENT_BASE)),
+    resetsAt: resetTimeOrNull(window.resetAt),
+  }
+}
+
+function parseCommandCode(creditsResponse, subscriptionResponse, summaryResponse) {
+  const creditRoot = creditsResponse && creditsResponse.credits
+  requireOk(
+    creditRoot !== null && typeof creditRoot === 'object' && !Array.isArray(creditRoot),
+    '响应缺少 credits 字段',
+  )
+  const credits = (key) => {
+    const value = toStrictNumber(creditRoot[key])
+    return Number.isFinite(value) ? Math.max(value, 0) : 0
+  }
+  const totalRemaining = credits('monthlyCredits') + credits('purchasedCredits') + credits('freeCredits')
+  const spent = summaryResponse && toStrictNumber(summaryResponse.totalCost)
+  requireOk(Number.isFinite(spent), '响应缺少 totalCost 字段')
+  const totalSpent = Math.max(spent, 0)
+  const totalPool = totalSpent + totalRemaining
+  const subscription = subscriptionResponse && subscriptionResponse.data
+  const limits = creditsResponse.windowLimits || creditRoot.windowLimits
+  const windows = []
+  if (limits && limits.limited === true) {
+    for (const [key, label] of [['fiveHour', '5小时'], ['weekly', '7天']]) {
+      const window = commandCodeWindow(limits, key, label)
+      if (window !== null) windows.push(window)
+    }
+  }
+  windows.push({
+    label: '月度',
+    utilization: totalPool > 0
+      ? roundPercent(clampPercent((totalSpent / totalPool) * PERCENT_BASE))
+      : PERCENT_BASE,
+    resetsAt: subscription ? resetTimeOrNull(subscription.currentPeriodEnd) : null,
+  })
+  return { kind: 'quota', windows }
+}
+
+function volcengineCodingLabel(value) {
+  if (typeof value !== 'string') return null
+  const normalized = value.toLowerCase()
+  if (['session', '5h', 'fivehour', 'five_hour', 'rolling_5h'].includes(normalized)) return '5小时'
+  if (['weekly', 'week', '7d'].includes(normalized)) return '7天'
+  if (['monthly', 'month'].includes(normalized)) return '月度'
+  return null
+}
+
+function parseVolcengine(body, plan) {
+  requireOk(plan === 'agent' || plan === 'coding', '未知的火山方舟套餐类型')
+  const result = body && body.Result !== undefined ? body.Result : body
+  requireOk(result !== null && typeof result === 'object' && !Array.isArray(result), '响应缺少 Result 字段')
+  const windows = []
+  if (plan === 'agent') {
+    for (const [key, label] of [
+      ['AFPFiveHour', '5小时'],
+      ['AFPWeekly', '7天'],
+      ['AFPMonthly', '月度'],
+    ]) {
+      const window = result[key]
+      if (!window || typeof window !== 'object') continue
+      const quota = toStrictNumber(window.Quota)
+      if (!Number.isFinite(quota) || quota <= 0) continue
+      const used = toStrictNumber(window.Used)
+      windows.push({
+        label,
+        utilization: roundPercent(clampPercent(((Number.isFinite(used) ? used : 0) / quota) * PERCENT_BASE)),
+        resetsAt: resetTimeOrNull(window.ResetTime),
+      })
+    }
+  } else {
+    const items = [result.QuotaUsage, result.Usages, result.Details].find((value) => Array.isArray(value))
+    if (items !== undefined) {
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue
+        const label = volcengineCodingLabel(
+          [item.Level, item.Type, item.Period, item.Label, item.Window].find((value) => typeof value === 'string'),
+        )
+        if (label === null) continue
+        const percent = [item.Percent, item.UsedPercent, item.UsagePercent]
+          .map(toStrictNumber)
+          .find(Number.isFinite)
+        windows.push({
+          label,
+          utilization: roundPercent(clampPercent(Number.isFinite(percent) ? percent : 0)),
+          resetsAt: resetTimeOrNull(item.ResetTime !== undefined ? item.ResetTime : item.ResetTimestamp),
+        })
+      }
+    }
+    const order = ['5小时', '7天', '月度']
+    windows.sort((left, right) => order.indexOf(left.label) - order.indexOf(right.label))
+  }
+  requireOk(windows.length > 0, '响应缺少可解析的额度窗口')
+  return { kind: 'quota', windows }
+}
+
 function extractCustom(data, extract) {
   const remaining = extractByRule(data, extract && extract.remaining)
   requireOk(remaining !== null && Number.isFinite(Number(remaining)), 'extract.remaining 缺失或非数值')
@@ -300,8 +578,7 @@ function extractCustom(data, extract) {
   }
   const maxBudget = extract && extract.maxBudget !== undefined ? num(extractByRule(data, extract.maxBudget)) : null
   const spend = extract && extract.spend !== undefined ? num(extractByRule(data, extract.spend)) : null
-  const unit =
-    extract && typeof extract.unit === 'string' && extract.unit.length > 0 ? extract.unit : 'USD'
+  const unit = normalizeCurrency(extract && extract.unit)
   // 与 balance 读数联合形态对齐:kind 判别使历史采样 / 通知评估 / 渲染三链路直接生效
   return {
     kind: 'balance',
@@ -326,5 +603,12 @@ export {
   parseZhipu,
   parseMiniMax,
   parseNewApi,
+  parseOpenCode,
+  parseZenMux,
+  parseOllamaCloud,
+  parseMimo,
+  parseOpenKodo,
+  parseCommandCode,
+  parseVolcengine,
   extractCustom,
 }

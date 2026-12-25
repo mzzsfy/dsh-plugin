@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-run-dashboard",
   "description": "运行看板:配置分组与实时日志、排队统计的悬浮面板;宿主服务缺失时 host 与 client 半区均干净禁用",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {

@@ -60,6 +60,24 @@ test('请求体 JSON 被改坏且含占位符:拒绝保存', () => {
   assert.throws(() => assertRestored({ headers: {}, body: '{"auth": {"token": "[已隐藏]"' }), /JSON 已改动/)
 })
 
+test('火山方舟 Secret:响应不回传,错误文本同步脱敏', () => {
+  const redacted = redactAccount({
+    id: 'acct-volc-secret',
+    type: 'volcengine',
+    apiKey: 'AKLTtest',
+    apiSecret: 'secretkey',
+    baseUrl: '',
+    custom: {},
+    last: { ok: false, reading: null, error: 'signature failed for secretkey', queriedAt: 1 },
+  })
+  assert.equal(redacted.apiKey, '')
+  assert.equal(redacted.apiSecret, '')
+  assert.equal(redacted.hasKey, true)
+  assert.equal(redacted.hasSecret, true)
+  assert.doesNotMatch(JSON.stringify(redacted), /secretkey/)
+  assert.doesNotMatch(redacted.last.error, /secretkey/)
+})
+
 test('全新字段没有占位符:不误判', () => {
   assert.doesNotThrow(() => assertRestored({ headers: { 'X-Trace': 'plain' }, body: '{"model":"x"}' }))
 })

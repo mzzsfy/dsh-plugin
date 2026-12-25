@@ -21,7 +21,7 @@ function clientLogic() {
   const factory = new Function(
     '"use strict";'
       + section
-      + '; return { STATE_RUNNING, STATE_OK, createRegistry, plan, planFinal, hasForeignExpandedRow, registerCurrent, capMap, capSet, needsReattach, SEEN_MAP_CAP, EXPANDED_CAP, prefixOf, matchMark, findSeenKey, isCurrent, isTakeoverRow, putSeen, findRow, PIN_THRESHOLD_PX, isPinned, shouldPinRestore, createToolsRegistry, planTools };',
+      + '; return { STATE_RUNNING, STATE_OK, createRegistry, plan, planFinal, hasForeignExpandedRow, registerCurrent, capMap, capSet, needsReattach, SEEN_MAP_CAP, EXPANDED_CAP, prefixOf, matchMark, findSeenKey, isCurrent, isTakeoverRow, putSeen, findRow, createToolsRegistry, planTools };',
   )
   return factory()
 }
@@ -37,50 +37,7 @@ const collapseOf = (result, index) =>
   result.actions.filter((a) => a.index === index && a.kind === 'collapse').length
 
 function defineScenarios(prefix, L) {
-  const { createRegistry, plan, planFinal, hasForeignExpandedRow, registerCurrent, STATE_RUNNING, STATE_OK, capMap, needsReattach, SEEN_MAP_CAP, PIN_THRESHOLD_PX, isPinned, shouldPinRestore, createToolsRegistry, planTools, putSeen } = L
-
-  // 滚动度量构造:{ scrollHeight, scrollTop, clientHeight }
-  const metrics = (scrollHeight, scrollTop, clientHeight) => ({ scrollHeight, scrollTop, clientHeight })
-
-  test(prefix + '置底判定:距离不超过阈值视为置底', () => {
-    // 距离 = 800 - 0 - 600 = 200,远超阈值,非置底
-    assert.equal(isPinned(metrics(800, 0, 600)), false)
-    // 恰好触底(scrollTop = scrollHeight - clientHeight)
-    assert.equal(isPinned(metrics(800, 550, 600)), true)
-    // 距离等于阈值,边界内置底
-    assert.equal(isPinned(metrics(800, 800 - 600 - PIN_THRESHOLD_PX, 600)), true)
-    // 距离超出阈值一个像素,非置底
-    assert.equal(isPinned(metrics(800, 800 - 600 - PIN_THRESHOLD_PX - 1, 600)), false)
-  })
-
-  test(prefix + '置底回补判定:偏离可被高度变化解释才回补', () => {
-    // 展开:高度 +500,原置底,官方未自愈(偏离 500)→ 回补
-    const before = metrics(1000, 300, 700)
-    const afterExpand = metrics(1500, 300, 700)
-    assert.equal(shouldPinRestore(before, afterExpand), true)
-    // 官方已自愈(已在底部)→ 回补判定为真,写入为幂等无操作
-    assert.equal(shouldPinRestore(before, metrics(1500, 800, 700)), true)
-    // 用户落定窗口内主动滚开:偏离超出变化量 + 阈值 → 不回补
-    const userScrolled = metrics(1500, 800 - PIN_THRESHOLD_PX - 1 - 500, 700)
-    assert.equal(shouldPinRestore(before, userScrolled), false)
-    // 收起:高度 -300,无钳制无锚定(偏离 300)→ 回补
-    const afterCollapse = metrics(700, 300, 700)
-    assert.equal(shouldPinRestore(before, afterCollapse), true)
-    // 收起后浏览器已钳制回底部 → 幂等
-    assert.equal(shouldPinRestore(before, metrics(700, 0, 700)), true)
-    // 高度未变化(原点击未改变高度)且已在底 → 幂等回补
-    assert.equal(shouldPinRestore(before, metrics(1000, 300, 700)), true)
-  })
-
-  test(prefix + '置底回补阈值可显式覆盖', () => {
-    const before = metrics(1000, 300, 700)
-    // 阈值 0:偏离恰等于高度变化量(500)→ 回补;再多一像素 → 不回补
-    assert.equal(shouldPinRestore(before, metrics(1500, 300, 700), 0), true)
-    assert.equal(shouldPinRestore(before, metrics(1500, 299, 700), 0), false)
-    // 默认阈值下偏离变化量 + 25 以内 → 回补
-    assert.equal(shouldPinRestore(before, metrics(1500, 275, 700)), true)
-    assert.equal(shouldPinRestore(before, metrics(1500, 274, 700)), false)
-  })
+  const { createRegistry, plan, planFinal, hasForeignExpandedRow, registerCurrent, STATE_RUNNING, STATE_OK, capMap, needsReattach, SEEN_MAP_CAP, createToolsRegistry, planTools, putSeen } = L
 
   test(prefix + '流式思考自动展开', () => {
     const reg = createRegistry()
@@ -492,6 +449,24 @@ function defineScenarios(prefix, L) {
     assert.equal(collapseOf(result, 0), 0)
   })
 
+  test(prefix + '工具机:插件展开行收起后再手动重开视为新手动意图', () => {
+    const reg = createToolsRegistry()
+    const first = planTools(reg, [toolRow(false, true, false, 5)])
+    assert.equal(expandOf(first, 0), 1)
+    // 宿主收尾重置/用户收起后已读落盘
+    const collapsed = planTools(reg, [toolRow(false, true, false, 5)])
+    assert.equal(collapsed.actions.filter((a) => a.kind === 'expand').length, 0)
+    // 同元素由用户再次手动展开:清除已读并登记 manual,而非被插件收编
+    const reopened = planTools(reg, [toolRow(true, true, false, 5)])
+    assert.equal(reg.manual.size, 1)
+    assert.equal(collapseOf(reopened, 0), 0)
+    assert.equal(expandOf(reopened, 0), 0)
+    // 新目标出现时不得收起该手动行
+    const next = planTools(reg, [toolRow(true, true, false, 5), toolRow(false, true, false, 6)])
+    assert.equal(collapseOf(next, 0), 0)
+    assert.equal(expandOf(next, 1), 1)
+  })
+
   test(prefix + '工具机:current 缺失时手动展开行仍先登记 manual,不被目标收编', () => {
     const reg = createToolsRegistry()
     const result = planTools(reg, [
@@ -619,6 +594,16 @@ test('client.js 语法可被 node 解析', () => {
   execFileSync(process.execPath, ['--check', join(PKG_ROOT, 'src', 'client.js')])
 })
 
+test('client.js 引用的属性与选择器常量均已声明', () => {
+  const source = readFileSync(join(PKG_ROOT, 'src', 'client.js'), 'utf8')
+  const declared = new Set(
+    [...source.matchAll(/\bconst\s+((?:ATTR|SELECTOR)_[A-Z0-9_]+)\s*=/g)].map((match) => match[1]),
+  )
+  for (const name of new Set([...source.matchAll(/\b(?:ATTR|SELECTOR)_[A-Z0-9_]+\b/g)].map((match) => match[0]))) {
+    assert.ok(declared.has(name), '未声明的属性/选择器常量: ' + name)
+  }
+})
+
 test('client.js 逻辑段导出与 logic.mjs 完全一致(漏登记即失败)', () => {
   const client = clientLogic()
   const clientKeys = Object.keys(client).sort()
@@ -646,7 +631,7 @@ test('LOGIC 段与 logic.mjs 逐函数源码一致(归一化注释与空白,含�
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '')
     .replace(/\s+/g, '')
-  for (const name of ['plan', 'planFinal', 'hasForeignExpandedRow', 'createRegistry', 'capMap', 'capSet', 'needsReattach', 'registerCurrent', 'isPinned', 'shouldPinRestore', 'createToolsRegistry', 'planTools']) {
+  for (const name of ['plan', 'planFinal', 'hasForeignExpandedRow', 'createRegistry', 'capMap', 'capSet', 'needsReattach', 'registerCurrent', 'createToolsRegistry', 'planTools']) {
     assert.equal(
       normalize(client[name].toString()),
       normalize(logic[name].toString()),
@@ -660,7 +645,7 @@ test('LOGIC 段与 logic.mjs 逐函数源码一致(归一化注释与空白,含�
       'LOGIC 段内部助手与 logic.mjs 漂移: ' + name,
     )
   }
-  for (const name of ['STATE_RUNNING', 'STATE_OK', 'SEEN_MAP_CAP', 'PIN_THRESHOLD_PX', 'EXPANDED_CAP']) {
+  for (const name of ['STATE_RUNNING', 'STATE_OK', 'SEEN_MAP_CAP', 'EXPANDED_CAP']) {
     assert.equal(client[name], logic[name], '常量漂移: ' + name)
   }
 })

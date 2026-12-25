@@ -80,6 +80,16 @@ test('inject 分层:主 inject 不绑定 remote.session,点分子面独立注入
   assert.ok(CLIENT_SRC.includes("ctx.inject(['remote.session']"), 'fork 应以点分子面 inject 等待 remote.session 就绪')
 })
 
+test('inject 分层:模型目录经点分子面注入,不绑定主 inject', () => {
+  const declared = CLIENT_SRC.match(/inject: \[([^\]]*)\]/)
+  assert.ok(declared, 'client.js 缺主 inject 声明')
+  const names = declared[1].split(',').map((item) => item.trim().replace(/'/g, '')).filter(Boolean)
+  assert.ok(!names.includes('remote.models'), 'remote.models 不得进入主 inject(缺失会拖垮其余功能)')
+  assert.ok(!names.includes('remote'), 'remote 不得进入主 inject(缺失会拖垮其余功能)')
+  assert.ok(CLIENT_SRC.includes("ctx.inject(['remote', 'remote.models']"),
+    '模型选择器应在子面同时声明 remote 与 remote.models,等待宿主目录就绪')
+})
+
 test('Given sessions 服务与 remote.session.follow 齐备, When apply, Then 注册 fork dock 条目', () => {
   const { entry } = findForkEntry({ remoteSession: EMPTY_FOLLOW })
   assert.ok(entry, 'fork dock 条目未注册')
@@ -196,7 +206,9 @@ test('Given follow 失败, When loadTurnEnds, Then 异常向上传播(组件侧�
 // P2-35:四个注入面共用一个全文档观察器,流式热路径按帧批处理;已注入节点用
 // isConnected 短路,避免每次变异重跑全量选择器查询
 test('P2-35:全文档注入共用一个 MutationObserver,rAF 批处理且 isConnected 短路', () => {
-  assert.equal((CLIENT_SRC.match(/new MutationObserver/g) || []).length, 1, '全文档只允许一个共享观察器')
+  assert.equal((CLIENT_SRC.match(/new MutationObserver/g) || []).length, 2, '只允许共享注入观察器与扩写局部观察器')
+  assert.equal((CLIENT_SRC.match(/new MutationObserver\(scheduleMutationScans\)/g) || []).length, 1, '全文档注入只允许一个共享观察器')
+  assert.equal((CLIENT_SRC.match(/new MutationObserver\(scheduleMeasure\)/g) || []).length, 1, '扩写定位只允许一个局部观察器')
   assert.ok(CLIENT_SRC.includes('mutationScans'), '共享观察器应有扫描订阅集合')
   assert.ok(CLIENT_SRC.includes("requestAnimationFrame(runMutationScans)"), '变异回调应按动画帧合并')
   assert.ok(CLIENT_SRC.includes("injectedButton.isConnected !== false"), '历史按钮应经已注入引用短路')

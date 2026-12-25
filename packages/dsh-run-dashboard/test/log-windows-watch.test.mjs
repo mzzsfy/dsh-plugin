@@ -212,15 +212,16 @@ test('消失后重建(同路径新文件):按文档回灌,新窗口从第 1 行�
     const record = recordOf('r1')
     await windows.resolve(record)
 
+    const rebuilt = contentOf(2, 'new')
+    // 新身份要可判:重建文件与原文件必须同时存在才算得到另一个 inode。先删后建时
+    // 是否复用刚释放的 inode 由文件系统决定,复用了就与同身份截短不可区分(换代不触发)
+    const rebuiltFile = join(dir, 'rebuilt.log')
+    await writeFile(rebuiltFile, rebuilt)
     await rm(file)
     const missing = await windows.resolve(record)
     assert.equal(missing.clean, false, '文件不在时如实报不可读')
 
-    const rebuilt = contentOf(2, 'new')
-    // POSIX 上 rm 后同路径重建会复用刚释放的 inode(身份判定看不到变化)。先让一个占位文件
-    // 拿走那个 inode, 再建回目标文件, 才能稳定拿到新身份
-    await writeFile(join(dir, 'run.log.inode-hold'), 'hold')
-    await writeFile(file, rebuilt)
+    await rename(rebuiltFile, file)
     const after = await windows.resolve(record)
     assert.equal(after.clean, true, '重建后可读')
     assert.equal(after.totalLines, 2)

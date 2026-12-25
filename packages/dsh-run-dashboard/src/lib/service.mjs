@@ -2173,6 +2173,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     reorderConfigs: (args) => reorderConfigs(args),
     saveConfigEditor: ({ workspace, configuration, mode, base, overwrite, expectedRevision, orders }) =>
       editor.saveConfiguration({ workspace, configuration, mode, base, overwrite, expectedRevision, orders }),
+    scanConfigProjects: ({ workspace, options } = {}) => editor.scanProjects({ workspace, options }),
+    importConfigSuggestions: ({ workspace, keys } = {}) => editor.importScan({ workspace, keys }),
     duplicateConfigEditor: ({ workspace, configId, label, expectedRevision }) =>
       editor.duplicateConfiguration({ workspace, configId, label, expectedRevision }),
     deleteConfigEditor: ({ workspace, configId, expectedRevision, base }) =>

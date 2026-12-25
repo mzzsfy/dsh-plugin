@@ -13,8 +13,22 @@ import {
   parseZhipu,
   parseMiniMax,
   parseNewApi,
+  parseOpenCode,
+  parseZenMux,
+  parseOllamaCloud,
+  parseMimo,
+  parseOpenKodo,
+  parseCommandCode,
+  parseVolcengine,
   extractCustom,
 } from './parsers.mjs'
+import {
+  buildVolcengineRequest,
+  volcenginePlan,
+  volcengineRegion,
+  volcengineCanonicalQuery,
+  volcengineSign,
+} from './volcengine.mjs'
 import { readingToSnapshots, appendPoint, newSequenceStore } from './history.mjs'
 import { withRouteGate } from './route-gate.mjs'
 import { createHistoryStore } from './historyStore.mjs'
@@ -62,6 +76,10 @@ const SETTINGS_SCHEMA = z.object({
     enabled: z.boolean().default(false).description('通知总开关,默认关闭'),
     quotaThresholdPct: z.number().default(DEFAULT_QUOTA_THRESHOLD_PCT).description('用量窗口阈值百分比'),
     balanceThreshold: z.union([z.number(), z.const(null)]).default(null).description('余额阈值,null 为不启用'),
+    quotaSlope10mPct: z.union([z.number(), z.const(null)]).default(null).description('10 分钟用量上升阈值(百分点),null 为不启用'),
+    quotaSlope1hPct: z.union([z.number(), z.const(null)]).default(null).description('1 小时用量上升阈值(百分点),null 为不启用'),
+    balanceSlope10m: z.union([z.number(), z.const(null)]).default(null).description('10 分钟余额下降阈值,null 为不启用'),
+    balanceSlope1h: z.union([z.number(), z.const(null)]).default(null).description('1 小时余额下降阈值,null 为不启用'),
     resetNotice: z.boolean().default(true).description('额度窗口重置时通知上一窗口峰值'),
     toast: z.boolean().default(true).description('浏览器页内 toast 通道'),
     webhookUrl: z.string().role('secret').default('').description('webhook 目标 URL(Slack-compatible {text}),留空禁用'),
@@ -89,10 +107,32 @@ const TYPE_OPENROUTER = 'openrouter'
 const TYPE_KIMI = 'kimi'
 const TYPE_ZHIPU = 'zhipu'
 const TYPE_MINIMAX = 'minimax'
+const TYPE_OPENCODE = 'opencode'
+const TYPE_ZENMUX = 'zenmux'
+const TYPE_OLLAMA = 'ollama'
+const TYPE_MIMO = 'mimo'
+const TYPE_VOLCENGINE = 'volcengine'
+const TYPE_COMMANDCODE = 'commandcode'
+const TYPE_OPENKODO = 'openkodo'
 const TYPE_NEWAPI = 'newapi'
 const TYPE_CUSTOM = 'custom'
 
-const ACCOUNT_TYPES = [TYPE_DEEPSEEK, TYPE_OPENROUTER, TYPE_KIMI, TYPE_ZHIPU, TYPE_MINIMAX, TYPE_NEWAPI, TYPE_CUSTOM]
+const ACCOUNT_TYPES = [
+  TYPE_DEEPSEEK,
+  TYPE_OPENROUTER,
+  TYPE_KIMI,
+  TYPE_ZHIPU,
+  TYPE_MINIMAX,
+  TYPE_OPENCODE,
+  TYPE_ZENMUX,
+  TYPE_OLLAMA,
+  TYPE_MIMO,
+  TYPE_VOLCENGINE,
+  TYPE_COMMANDCODE,
+  TYPE_OPENKODO,
+  TYPE_NEWAPI,
+  TYPE_CUSTOM,
+]
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
 
 // 各预设平台的默认基址与余额接口路径。
@@ -102,6 +142,13 @@ const TYPE_META = {
   [TYPE_KIMI]: { defaultBase: 'https://api.kimi.com/coding', path: '/v1/usages', rawAuth: false, userAgent: 'KimiCLI/1.5' },
   [TYPE_ZHIPU]: { defaultBase: 'https://open.bigmodel.cn', path: '/api/monitor/usage/quota/limit', rawAuth: true },
   [TYPE_MINIMAX]: { defaultBase: 'https://api.minimaxi.com', path: '/v1/api/openplatform/coding_plan/remains', rawAuth: false },
+  [TYPE_OPENCODE]: { defaultBase: 'https://opencode.ai', path: '/zen/go/v1/usage', rawAuth: false },
+  [TYPE_ZENMUX]: { defaultBase: 'https://zenmux.ai', path: '/api/v1/management/subscription/detail', rawAuth: false },
+  [TYPE_OLLAMA]: { defaultBase: 'https://ollama.com', path: '/api/balance', rawAuth: false },
+  [TYPE_MIMO]: { defaultBase: 'https://token-plan-cn.xiaomimimo.com', path: '/v1/platform/token_plan', rawAuth: false },
+  [TYPE_VOLCENGINE]: { defaultBase: 'https://ark.cn-beijing.volces.com/api/coding', path: '', rawAuth: false },
+  [TYPE_COMMANDCODE]: { defaultBase: 'https://api.commandcode.ai', path: '', rawAuth: false },
+  [TYPE_OPENKODO]: { defaultBase: 'https://api.openkodo.ai', path: '/api/plugin/usage', rawAuth: false },
   [TYPE_NEWAPI]: { defaultBase: '', path: '/api/usage/token', rawAuth: false },
   [TYPE_CUSTOM]: { defaultBase: '', path: '', rawAuth: false },
 }
@@ -112,6 +159,11 @@ const PARSERS = {
   [TYPE_KIMI]: parseKimi,
   [TYPE_ZHIPU]: parseZhipu,
   [TYPE_MINIMAX]: parseMiniMax,
+  [TYPE_OPENCODE]: parseOpenCode,
+  [TYPE_ZENMUX]: parseZenMux,
+  [TYPE_OLLAMA]: parseOllamaCloud,
+  [TYPE_MIMO]: parseMimo,
+  [TYPE_OPENKODO]: parseOpenKodo,
   [TYPE_NEWAPI]: parseNewApi,
 }
 
@@ -291,6 +343,8 @@ function normalizeAccounts(input) {
     requireOk(ACCOUNT_TYPES.indexOf(type) >= 0, '未知平台类型: ' + type)
     const customSource = raw.custom && typeof raw.custom === 'object' ? raw.custom : {}
     const baseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : ''
+    const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : ''
+    const apiSecret = type === TYPE_VOLCENGINE && typeof raw.apiSecret === 'string' ? raw.apiSecret.trim() : ''
     const customUrl = typeof customSource.url === 'string' ? customSource.url.trim() : ''
     if (baseUrl.length > 0) parseEndpointUrl(baseUrl, '第 ' + (index + 1) + ' 个账号的 baseUrl')
     if (customUrl.length > 0) parseEndpointUrl(customUrl, '第 ' + (index + 1) + ' 个账号的 custom.url')
@@ -321,7 +375,8 @@ function normalizeAccounts(input) {
       name: typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name.trim() : type,
       type,
       baseUrl,
-      apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
+      apiKey,
+      apiSecret,
       custom: {
         url: customUrl,
         method: typeof customSource.method === 'string' ? customSource.method.toUpperCase() : 'GET',
@@ -464,16 +519,28 @@ function customCredentialSecrets(custom) {
   return secrets
 }
 
+function accountSecretValues(account) {
+  const custom = account.custom || {}
+  return [
+    account.apiKey,
+    account.apiSecret,
+    ...urlUserInfoSecrets(account.baseUrl),
+    ...urlUserInfoSecrets(custom.url),
+    ...customCredentialSecrets(custom),
+  ]
+}
+
 function redactAccount(account) {
   const custom = account.custom || {}
-  const userInfo = [...urlUserInfoSecrets(account.baseUrl), ...urlUserInfoSecrets(custom.url)]
   const last = account.last && typeof account.last === 'object'
-    ? { ...account.last, error: redactTextSecrets(account.last.error, [account.apiKey, ...userInfo, ...customCredentialSecrets(custom)]) }
+    ? { ...account.last, error: redactTextSecrets(account.last.error, accountSecretValues(account)) }
     : account.last
   return {
     ...account,
     apiKey: '',
+    apiSecret: '',
     hasKey: account.apiKey.length > 0,
+    hasSecret: (account.apiSecret || '').length > 0,
     baseUrl: redactUrl(account.baseUrl),
     last,
     custom: {
@@ -612,23 +679,130 @@ export const __test = {
   findRedacted,
   assertRestored,
   assertRestoredUrl,
+  volcenginePlan,
+  volcengineRegion,
+  volcengineCanonicalQuery,
+  volcengineSign,
+  buildVolcengineRequest,
+  commandCodeBase,
   REDACTED,
+}
+
+function parseJsonBody(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw new Error('响应不是合法 JSON')
+  }
+}
+
+function assertTopLevelError(body) {
+  const topError = body && body.error
+  if (topError && typeof topError.message === 'string') throw new Error(topError.message)
+}
+
+function commandCodeBase(account) {
+  const configured = (account.baseUrl || '').trim() || TYPE_META[TYPE_COMMANDCODE].defaultBase
+  try {
+    const url = new URL(configured)
+    url.pathname = url.pathname.replace(/\/provider(?:\/v1)?\/?$/i, '')
+    url.search = ''
+    url.hash = ''
+    return url.toString().replace(/\/+$/, '')
+  } catch {
+    throw new Error('Command Code API 基础地址无效')
+  }
+}
+
+async function commandCodeJson(account, path, params, lifecycleSignal) {
+  const apiKey = (account.apiKey || '').trim()
+  if (apiKey.length === 0) throw new Error('未配置 Command Code API Key')
+  const url = new URL(path, commandCodeBase(account) + '/')
+  for (const [name, value] of params) {
+    if (typeof value === 'string' && value.length > 0) url.searchParams.append(name, value)
+  }
+  const text = await performRequest({
+    url: url.toString(),
+    method: 'GET',
+    headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' },
+  }, lifecycleSignal)
+  const body = parseJsonBody(text)
+  assertTopLevelError(body)
+  return body
+}
+
+async function queryCommandCode(account, lifecycleSignal) {
+  const whoami = await commandCodeJson(account, 'alpha/whoami', [['limits', '1']], lifecycleSignal)
+  const orgId = whoami && whoami.org && typeof whoami.org.id === 'string' ? whoami.org.id : undefined
+  const orgParams = orgId ? [['orgId', orgId]] : []
+  const credits = await commandCodeJson(account, 'alpha/billing/credits', orgParams, lifecycleSignal)
+  const subscription = await commandCodeJson(account, 'alpha/billing/subscriptions', orgParams, lifecycleSignal)
+  const periodStart = subscription && subscription.data && typeof subscription.data.currentPeriodStart === 'string'
+    ? subscription.data.currentPeriodStart
+    : undefined
+  const summaryParams = []
+  if (periodStart) summaryParams.push(['since', periodStart])
+  if (orgId) summaryParams.push(['orgId', orgId])
+  const summary = await commandCodeJson(account, 'alpha/usage/summary', summaryParams, lifecycleSignal)
+  return parseCommandCode(credits, subscription, summary)
+}
+
+function volcengineResponseError(body) {
+  const error = body && ((body.ResponseMetadata && body.ResponseMetadata.Error) || body.Error)
+  if (!error || typeof error !== 'object') return null
+  const code = typeof error.Code === 'string' ? error.Code : ''
+  const message = typeof error.Message === 'string' ? error.Message : ''
+  return code.length === 0 && message.length === 0 ? null : { code, message }
+}
+
+async function queryVolcengine(account, lifecycleSignal) {
+  const base = (account.baseUrl || '').trim() || TYPE_META[TYPE_VOLCENGINE].defaultBase
+  const request = buildVolcengineRequest({
+    baseUrl: base,
+    accessKeyId: account.apiKey || '',
+    secretAccessKey: account.apiSecret || '',
+  })
+  const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
+  const signal = lifecycleSignal === undefined ? timeoutSignal : AbortSignal.any([lifecycleSignal, timeoutSignal])
+  const response = await fetch(request.url, {
+    method: request.method,
+    headers: request.headers,
+    signal,
+  })
+  const text = await response.text()
+  let body = null
+  try {
+    body = JSON.parse(text)
+  } catch {
+    body = null
+  }
+  const envelopeError = volcengineResponseError(body)
+  if (envelopeError) {
+    const detail = [envelopeError.code, envelopeError.message].filter((value) => value.length > 0).join(': ')
+    throw new Error('火山方舟接口返回错误' + (detail ? ': ' + detail : ''))
+  }
+  if (!response.ok) {
+    throw new Error('HTTP ' + response.status + (text ? ': ' + text.slice(0, 200) : ''))
+  }
+  if (body === null) throw new Error('响应不是合法 JSON')
+  return parseVolcengine(body, request.plan)
 }
 
 async function queryAccount(account, lifecycleSignal) {
   const queriedAt = Date.now()
   let last
   try {
-    const text = await performRequest(buildRequest(account), lifecycleSignal)
-    let body
-    try {
-      body = JSON.parse(text)
-    } catch {
-      throw new Error('响应不是合法 JSON')
+    let reading
+    if (account.type === TYPE_VOLCENGINE) {
+      reading = await queryVolcengine(account, lifecycleSignal)
+    } else if (account.type === TYPE_COMMANDCODE) {
+      reading = await queryCommandCode(account, lifecycleSignal)
+    } else {
+      const text = await performRequest(buildRequest(account), lifecycleSignal)
+      const body = parseJsonBody(text)
+      assertTopLevelError(body)
+      reading = parseReading(account, body)
     }
-    const topError = body && body.error
-    if (topError && typeof topError.message === 'string') throw new Error(topError.message)
-    const reading = parseReading(account, body)
     last = { ok: true, reading, error: null, queriedAt }
   } catch (error) {
     last = { ok: false, reading: null, error: error && error.message ? error.message : String(error), queriedAt }
@@ -862,6 +1036,9 @@ export function apply(ctx, configRef) {
           if (config === null) config = defaultConfig()
           accountsBroken = true
           if (missing) return config
+          // 旧实例不得再写数据目录(与 persistConfig 同一条):在途读盘可能与外部改写交错,
+          // 观测到的半截文件不等于损坏,已销毁实例无权据此备份/移走现行配置
+          if (disposed) return config
           return rename(DATA_FILE, DATA_FILE + BAK_SUFFIX).catch(() => {}).then(() => config)
         })
     }
@@ -928,8 +1105,22 @@ export function apply(ctx, configRef) {
               // 客户端拿不到旧 Key,空 Key 视为「保持不变」;last 与 notifyState 不经表单,
               // 同 id 旧值回填,防编辑账号丢失读数与沿触发防抖基线。自定义头/体/URL 的
               // 脱敏占位同样按旧账号还原,否则编辑名称就会把凭据写成占位。
-              const merged = account.apiKey.length > 0 ? account : { ...account, apiKey: old.apiKey }
-              return { ...merged, baseUrl, custom, last: old.last, notifyState: old.notifyState }
+              const sameType = old.type === account.type
+              const merged = {
+                ...account,
+                apiKey: account.apiKey.length > 0 ? account.apiKey : (sameType ? old.apiKey : ''),
+                apiSecret: account.type === TYPE_VOLCENGINE
+                  ? (account.apiSecret.length > 0
+                      ? account.apiSecret
+                      : (sameType ? old.apiSecret || '' : ''))
+                  : '',
+              }
+              // 凭据可能被替换或清空,回填旧错误前先按旧账号凭据遮住,避免响应只按
+              // 当前凭据脱敏而把旧平台的 Key/Secret 明文带回客户端。
+              const last = old.last && typeof old.last === 'object'
+                ? { ...old.last, error: redactTextSecrets(old.last.error, accountSecretValues(old)) }
+                : old.last
+              return { ...merged, baseUrl, custom, last, notifyState: old.notifyState }
             })
             // P1-2:删除前先快照 history/pollState,persistConfig 成功才算删除生效;
             // 失败时逐项恢复(只恢复被删项,保留并发查询新增的数据)

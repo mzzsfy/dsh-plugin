@@ -14,6 +14,8 @@ import { decideClaim as coreDecideClaim, CLAIM_LOCK_TTL_MS,
   unregisterImBotList as coreUnregisterImBotList,
   imBoundBotIds as coreImBoundBotIds } from '../src/notify.mjs'
 import { readFileSync as readFileAt } from 'node:fs'
+import { normalizeCurrency as coreNormalizeCurrency } from '../src/currency.mjs'
+import { balanceSuffix as coreBalanceSuffix, balanceCurrencyOfSuffix as coreBalanceCurrencyOfSuffix } from '../src/history.mjs'
 
 const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -27,7 +29,8 @@ function clientLogic() {
   const factory = new Function(
     section
       + '; return { decideClaim, claimEvent, markDone, windowId, localGet, localSet, localDel, CLAIM_LOCK_TTL_MS,'
-      + ' imTargetKey, toggleImTargetList, removeImTargetFromList, unregisterImBotList, imBoundBotIds };',
+      + ' imTargetKey, toggleImTargetList, removeImTargetFromList, unregisterImBotList, imBoundBotIds,'
+      + ' normalizeCurrency, balanceSuffix, balanceCurrencyOfSuffix };',
   )
   return factory()
 }
@@ -52,6 +55,26 @@ function defineClaimScenarios(prefix, decide) {
 }
 
 defineClaimScenarios('[notify.mjs decideClaim] ', coreDecideClaim)
+
+test('币种归一: client LOGIC 与核心实现同形', () => {
+  const cases = [
+    ['CNY'], [' usd '], ['Eur'], [''], [null], [undefined], [42], ['积分'],
+  ]
+  for (const [value] of cases) {
+    assert.equal(client.normalizeCurrency(value), coreNormalizeCurrency(value), String(value))
+  }
+  assert.equal(client.normalizeCurrency('', 'CNY'), coreNormalizeCurrency('', 'CNY'))
+})
+
+test('余额序列键编解码: client LOGIC 与核心实现同形', () => {
+  for (const value of ['CNY', ' usd ', '', '积分']) {
+    assert.equal(client.balanceSuffix(value), coreBalanceSuffix(value))
+    assert.equal(client.balanceCurrencyOfSuffix(client.balanceSuffix(value)), coreBalanceCurrencyOfSuffix(coreBalanceSuffix(value)))
+  }
+  for (const suffix of ['balance:CNY', 'balance:', 'balance', '5h', null]) {
+    assert.equal(client.balanceCurrencyOfSuffix(suffix), coreBalanceCurrencyOfSuffix(suffix), String(suffix))
+  }
+})
 
 test('[client.js decideClaim] 锁 TTL 与 core 不漂移', () => {
   assert.equal(client.CLAIM_LOCK_TTL_MS, CLAIM_LOCK_TTL_MS)
@@ -116,4 +139,12 @@ test('ACCOUNT_TYPES 双端对拍:index.js 白名单与 client TYPE_LABELS 键集
   const constMap = new Map([...hostSource.matchAll(/const (TYPE_[A-Z]+) = '([a-z]+)'/g)].map((m) => [m[1], m[2]]))
   const expanded = [...listMatch[1].matchAll(/TYPE_[A-Z]+/g)].map((m) => constMap.get(m[0]))
   assert.deepEqual(expanded, hostTypes, 'ACCOUNT_TYPES 数组与 TYPE_* 常量漂移')
+  const badgeTypes = new Set(
+    [...clientSource.matchAll(/\.up-badge\[data-type="([a-z]+)"\]/g)].map((m) => m[1]),
+  )
+  assert.deepEqual(
+    clientTypes.filter((type) => type !== 'custom' && !badgeTypes.has(type)),
+    [],
+    '预置平台缺少徽章配色',
+  )
 })

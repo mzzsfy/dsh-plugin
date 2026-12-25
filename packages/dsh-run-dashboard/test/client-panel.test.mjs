@@ -1216,11 +1216,11 @@ test('编辑器:零配置从空态新建并保存,写盘后重读绑定工作区
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  assert.match(textOf(plugin.document), /当前工作区没有配置/)
+  assert.match(textOf(plugin.document), /还没有运行配置/)
   assert.equal(plugin.document.querySelector('.rd-float-actions [data-role="new-config"]'), null, '空态也不出顶部新建入口')
 
   // 空态入口
-  await plugin.click(buttonByText(plugin.document, '新建配置'))
+  await plugin.click(buttonByText(plugin.document, '手动新建'))
   assert.notEqual(plugin.document.querySelector('.rd-editor'), null, '遮罩里出现编辑器')
   const labelInput = plugin.document.querySelector('[data-field="label"]')
   assert.ok(labelInput !== null, '有名称输入')
@@ -1815,7 +1815,7 @@ test('编辑器:新建后点取消,遮罩与编辑器节点一并移除', async 
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  await plugin.click(buttonByText(plugin.document, '新建配置'))
+  await plugin.click(buttonByText(plugin.document, '手动新建'))
   assert.notEqual(plugin.document.querySelector('.rd-editor'), null, '先真的打开了编辑器')
   assert.notEqual(plugin.document.querySelector('.rd-editor-overlay'), null, '遮罩在')
 
@@ -1931,7 +1931,7 @@ test('生命周期:页面会话结束(同一 factory 再 apply)后回到悬浮�
   await plugin.click(ball)
   assert.equal(Number(plugin.document.querySelector('.rd-splitter').getAttribute('aria-valuenow')), 35, '分隔条回默认比例')
   const panel = plugin.document.querySelector('.rd-float-panel')
-  const expected = plugin.exports.__testing.defaultPanelRect(defaultBall)
+  const expected = plugin.exports.__testing.defaultPanelRect(plugin.exports.__testing.refitBall(defaultBall))
   assert.equal(panel.style.left, `${expected.left}px`, '面板位置回默认')
   assert.equal(panel.style.top, `${expected.top}px`)
   assert.equal(panel.style.width, `${expected.width}px`, '面板尺寸回默认')
@@ -2326,7 +2326,7 @@ test('编辑器:连续输入同一控件保持 DOM 身份与焦点', async (t) =
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  await plugin.click(buttonByText(plugin.document, '新建配置'))
+  await plugin.click(buttonByText(plugin.document, '手动新建'))
 
   const first = plugin.document.querySelector('[data-field="label"]')
   assert.ok(first !== null, '有名称输入')
@@ -2354,7 +2354,7 @@ test('编辑器:命令与单行参数也能连续输入', async (t) => {
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  await plugin.click(buttonByText(plugin.document, '新建配置'))
+  await plugin.click(buttonByText(plugin.document, '手动新建'))
 
   const command = plugin.document.querySelector('[data-field="command"]')
   command.focus()

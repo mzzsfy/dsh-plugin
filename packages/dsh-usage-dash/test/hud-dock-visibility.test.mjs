@@ -499,6 +499,8 @@ test('护栏关闭时 tooltip 不含额度段', () => {
   const node = renderDock({ summary: summaryWith('¥'), budget: budgetWith(50, false) }, { dock: true, guard: false })
   const sections = node.sections
   assert.ok(!sections.some((section) => section.key === 'budget'), '关闭护栏后提示里不该出现额度段')
+  const cost = sections.find((section) => section.key === 'cost')
+  assert.ok(!cost.rows.some((row) => row.key === 'month'), '关闭护栏后提示里不该出现本周期行')
 })
 
 test('tooltip 的费用行先给 tokens 再给金额', () => {

@@ -430,7 +430,7 @@ const HUD_MESSAGES_ZH = {
   hudActionBlock: '已拦截',
   hudTipTodayDesc: '今天 0 点到现在的花费,按定价规则估算',
   hudTipMonthDesc: '当前计费周期起点到现在的累计花费',
-  hudTipRateDesc: '最近三个完整 10 分钟桶的花费折算成每小时的速度,用来预估额度什么时候用完',
+  hudTipRateDesc: '最近一个完整 10 分钟桶的花费折算成每小时的速度,用来预估额度什么时候用完',
   hudTipCacheDesc: '命中缓存的输入 token 占比。缓存读取比正常输入便宜,命中率越高越省钱',
   hudTipExact: '精确值',
   cycleLabel: '计费周期',
@@ -457,7 +457,7 @@ const HUD_MESSAGES_ZH = {
   hudTipLimitScope: '{scope}口径:已用金额 / 该档限额,进度条按占比填充',
   hudTipRemaining: '剩余可用',
   hudTipEta: '按当前速率可再用',
-  hudTipExplain: '费用只计已定价用量，token 计全部。近期速率取最近三个完整的 10 分钟时段。',
+  hudTipExplain: '费用只计已定价用量，token 计全部。近期速率取最近一个完整的 10 分钟时段。',
   hudTipNoPricing: '在「使用统计 → 定价规则」添加模型价格即可估算费用。',
   hudTipRequests: '并发为在途请求数，RPM 为最近 60 秒发起的请求数，含所有工作区和子代理。',
 }
@@ -608,7 +608,7 @@ const HUD_MESSAGES_EN = {
   hudActionBlock: 'Blocked',
   hudTipTodayDesc: 'Spend since 00:00 today, estimated from your pricing rules',
   hudTipMonthDesc: 'Accumulated spend since the current billing cycle started',
-  hudTipRateDesc: 'The last three complete 10-minute buckets projected to an hourly rate; used to estimate when the budget runs out',
+  hudTipRateDesc: 'The last complete 10-minute bucket projected to an hourly rate; used to estimate when the budget runs out',
   hudTipCacheDesc: 'Share of input tokens served from cache. Cache reads are cheaper than normal input, so a higher rate costs less',
   hudTipExact: 'Exact',
   cycleLabel: 'Billing cycle',
@@ -635,7 +635,7 @@ const HUD_MESSAGES_EN = {
   hudTipLimitScope: '{scope} scope: spent / limit, the bar fills by ratio',
   hudTipRemaining: 'Remaining',
   hudTipEta: 'Lasts about',
-  hudTipExplain: 'Spend counts priced usage only. Tokens include all models. Hourly rates use the last three complete 10-minute intervals.',
+  hudTipExplain: 'Spend counts priced usage only. Tokens include all models. Hourly rates use the last complete 10-minute interval.',
   hudTipNoPricing: 'Add prices under Settings → Usage → Pricing rules to estimate spend.',
   hudTipRequests: 'In-flight requests and requests started in the last 60 seconds (RPM) include all workspaces and subagents.',
 }
@@ -9541,12 +9541,12 @@ ${HUD_CSS}
       const costRows = []
       if (currency === null) {
         costRows.push({ key: 'today', label: t('hudTipTodayTokens'), value: `${formatTokensCompact(summary.today?.tokens ?? 0)} tok` })
-        costRows.push({ key: 'month', label: t('hudTipMonthTokens'), value: `${formatTokensCompact(summary.cycle?.tokens ?? 0)} tok` })
+        if (guardOn === true) costRows.push({ key: 'month', label: t('hudTipMonthTokens'), value: `${formatTokensCompact(summary.cycle?.tokens ?? 0)} tok` })
       } else {
         // 金额单看不知道量级:tokens 放前面,tooltip 一眼能对上「花了多少、用了多少」
         const tokensOf = (bucket) => formatTokensCompact(bucket?.tokens ?? 0)
         costRows.push({ key: 'today', label: t('hudTipToday'), value: `${tokensOf(summary.today)} · ${hudCostExact(summary.today?.cost, currency)}` })
-        costRows.push({ key: 'month', label: t('hudTipMonth'), value: `${tokensOf(summary.cycle)} · ${hudCostExact(summary.cycle?.cost, currency)}` })
+        if (guardOn === true) costRows.push({ key: 'month', label: t('hudTipMonth'), value: `${tokensOf(summary.cycle)} · ${hudCostExact(summary.cycle?.cost, currency)}` })
         // 窗口内没有分钟行时两个速率都是 null:只报金额会看成分成 0,直接给占位
         const rateTokens = Number.isFinite(summary.tokensPerHour) ? `${formatTokensCompact(summary.tokensPerHour)}/h · ` : ''
         const rateCost = Number.isFinite(summary.ratePerHour) ? `${hudCostExact(summary.ratePerHour, currency)}/h` : COST_PLACEHOLDER

@@ -169,10 +169,11 @@ const audit = (endpoint, outcome, extra) => {
 // 降级留痕按服务键进程首见一次:status 每拍重检,不限频会刷屏
 const degradedWarned = new Set()
 
-export function collectActiveWork(ctx) {
+export function collectActiveWork(ctx, pausedAgents) {
   const counts = { agents: 0, jobs: 0, terminals: 0 }
   let detectionAvailable = true
   const degraded = {}
+  const isPausedNewTurn = (agent) => pausedAgents instanceof Set && pausedAgents.has(agent?.id)
   const degrade = (key, detail) => {
     detectionAvailable = false
     // 明细恒收集(409/status 透出供定位),控制台留痕按服务键进程首见一次防刷屏
@@ -190,7 +191,8 @@ export function collectActiveWork(ctx) {
     if (!agents || typeof agents.list !== 'function') throw new Error('agents 服务方法面不可用')
     const rows = agents.list()
     agentList = Array.isArray(rows) ? rows : []
-    counts.agents = agentList.filter((agent) => agent && agent.status === 'running').length
+    // 维护闸门自己挂起的新回合尚未开步:切换时它们由宿主中断恢复原 claim,不算会中断的工作
+    counts.agents = agentList.filter((agent) => agent && agent.status === 'running' && !isPausedNewTurn(agent)).length
   } catch (error) {
     degrade('agents', error && error.message ? error.message : String(error))
   }
@@ -594,9 +596,9 @@ export function apply(ctx, config, dependencies = {}) {
       if (waiter.owner === waiterOwner) waiter.cancel(error)
     }
   }
-  function waitForMaintenance(signal, next) {
+  function waitForMaintenance(signal, next, agentId) {
     return new Promise((resolve, reject) => {
-      const waiter = { owner: waiterOwner, resume: null, cancel: null }
+      const waiter = { owner: waiterOwner, agentId, resume: null, cancel: null }
       const finish = (error) => {
         if (!pauseWaiters.has(waiter)) return
         pauseWaiters.delete(waiter)
@@ -611,6 +613,14 @@ export function apply(ctx, config, dependencies = {}) {
       signal.addEventListener?.('abort', abort, { once: true })
       if (signal.aborted) abort()
     })
+  }
+  // 仅本进程维护闸门正在挂起的新回合:其 agent 停在 pre-step 等待,无已开始的步骤可保护
+  function pausedAgentIds() {
+    const ids = new Set()
+    for (const waiter of pauseWaiters) {
+      if (typeof waiter.agentId === 'string' && waiter.agentId !== '') ids.add(waiter.agentId)
+    }
+    return ids
   }
   function readSessionPersistence() {
     try {
@@ -636,7 +646,7 @@ export function apply(ctx, config, dependencies = {}) {
   // 载荷缺 step 的宿主无法区分新回合与在跑回合,按新回合处理,维持暂停契约
   const startsTurn = (step) => step === undefined || step <= 1
   ctx.effect(
-    () => ctx.on('agent/pre-step', ({ step, messages, signal }, next) => {
+    () => ctx.on('agent/pre-step', ({ step, messages, signal, agent }, next) => {
       if (!maintenance.active || signal.aborted) return next()
       if (!startsTurn(step) || isGoalRound(messages)) return next()
       // 此时宿主已 claim。拒绝会直接丢弃输入;保持未开步,由宿主在中断恢复时退还原件。
@@ -644,7 +654,7 @@ export function apply(ctx, config, dependencies = {}) {
       if (typeof persistence?.flush === 'function'
           && Array.isArray(messages)
           && messages.some(message => typeof message?.id === 'string' && message.id !== '')) {
-        return waitForMaintenance(signal, next)
+        return waitForMaintenance(signal, next, typeof agent?.id === 'string' ? agent.id : undefined)
       }
       return Promise.resolve({ kind: 'reject', message: PAUSED_MESSAGE })
     }),
@@ -1005,9 +1015,10 @@ export function apply(ctx, config, dependencies = {}) {
 
   function assertUpgradeCanProceed() {
     assertUpgradeAttached()
-    const activeWork = collectActiveWork(ctx)
+    const activeWork = collectActiveWork(ctx, pausedAgentIds())
     if (activeWork.detectionAvailable !== true || activeWork.total > 0) {
-      throw new Error('提交窗口检测到活跃工作或检测不可用(detectionAvailable=' + activeWork.detectionAvailable + ' total=' + activeWork.total + ')')
+      throw new Error('提交窗口检测到活跃工作或检测不可用(detectionAvailable=' + activeWork.detectionAvailable
+        + ' total=' + activeWork.total + ' agents=' + activeWork.agents + ' jobs=' + activeWork.jobs + ' terminals=' + activeWork.terminals + ')')
     }
   }
 

@@ -239,6 +239,7 @@ function loadClientBridge() {
     useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
     useEffect: () => {},
     useRef: (value) => ({ current: value }),
+    useMemo: (factory) => factory(),
   }
   const requireStub = (name) => {
     if (name === 'react') return ReactStub

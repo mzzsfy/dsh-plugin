@@ -2,7 +2,7 @@
 // 目的:验证读数行进度与布局、窗口均值、预测行在真实 CSS 下的实际表现。
 // 不复制任何样式副本:client.js 自带的 <style> 原样生效。
 //
-// 用法:node test/visual-host.mjs [--port 0] [--fixture quota|balance] [--width 760]
+// 用法:node test/visual-host.mjs [--port 0] [--fixture quota|balance|plan] [--width 760]
 // 依赖 esbuild 与 react/react-dom 来自仓库内已有的 node_modules,不新增安装。
 import { createServer } from 'node:http'
 import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -38,7 +38,62 @@ function quotaFixture(now) {
         },
       },
       notify: {},
-      notifyState: { windows: {}, balanceArmed: true },
+      notifyState: { windows: {}, balanceArmed: {} },
+    }],
+    revision: 0,
+  }
+}
+
+function balanceAccount(id, name, cny, usd, now) {
+  return {
+    id, name, type: 'deepseek', baseUrl: '', apiKey: '',
+    custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
+    last: {
+      ok: true,
+      queriedAt: now - 90 * 1000,
+      reading: {
+        kind: 'balance',
+        // 上游币种顺序不稳定:夹具故意倒序,验证界面固定排序与按币种出图
+        entries: [
+          {
+            currency: 'USD', total: usd, used: null, remaining: usd,
+            granted: 0, toppedUp: usd, isAvailable: true,
+          },
+          {
+            currency: 'CNY', total: cny, used: null, remaining: cny,
+            granted: 0, toppedUp: cny, isAvailable: true,
+          },
+          {
+            currency: 'JPY', total: 0, used: null, remaining: 0,
+            granted: 0, toppedUp: 0, isAvailable: true,
+          },
+        ],
+      },
+    },
+    notify: {},
+    notifyState: { windows: {}, balanceArmed: {} },
+  }
+}
+
+function planFixture(now) {
+  return {
+    accounts: [{
+      id: 'acct-q', name: '主力号', type: 'opencode', baseUrl: '', apiKey: '',
+      custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
+      last: {
+        ok: true,
+        queriedAt: now - 2 * MINUTE,
+        reading: {
+          kind: 'quota',
+          windows: [
+            { label: '5小时', utilization: 16, resetsAt: new Date(now + HOUR).toISOString() },
+            { label: '7天', utilization: 36, resetsAt: new Date(now + 3 * DAY).toISOString() },
+            { label: '月度', utilization: 47, resetsAt: new Date(now + 10 * DAY).toISOString() },
+          ],
+        },
+      },
+      notify: {},
+      notifyState: { windows: {}, balanceArmed: {} },
     }],
     revision: 0,
   }
@@ -46,56 +101,45 @@ function quotaFixture(now) {
 
 function balanceFixture(now) {
   return {
-    accounts: [{
-      id: 'acct-b', name: 'DeepSeek 官方', type: 'deepseek', baseUrl: '', apiKey: '',
-      custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
-      last: {
-        ok: true,
-        queriedAt: now - 90 * 1000,
-        reading: {
-          kind: 'balance',
-          entries: [{
-            currency: 'CNY', total: 4876.67, used: null, remaining: 4876.67,
-            granted: 0, toppedUp: 4876.67, isAvailable: true,
-          }],
-        },
-      },
-      notify: {},
-      notifyState: { windows: {}, balanceArmed: true },
-    }],
+    // 两张卡用于多币种与弹层方向覆盖;e2e 通过受限视口分别触发向下/向上
+    accounts: [
+      balanceAccount('acct-b', 'DeepSeek 官方', 6574.8, 0.01, now),
+      balanceAccount('acct-b2', 'DeepSeek 备用', 2189.8, 12.5, now),
+    ],
     revision: 0,
   }
 }
 
 // 5 小时窗 12 个窗口、峰值 8..52;7 天窗 5 个窗口、峰值 20..92,全部超阈值。
 // 当前窗口内另给密集采样,供 forecastQuota 计算当前速率(它只认当前窗口内的点)
-function quotaHistory(now) {
+function quotaHistory(now, percentOnly = false) {
   const points5h = []
   const points7d = []
+  const value = (usedTenths) => percentOnly ? usedTenths / 10 : 1000 - usedTenths
   // 当前 5 小时窗口:resetAt 为 now+1h,故窗口起点是 now-4h;利用率 0→16% 线性爬升
   const current5hStart = now - 5 * HOUR
   for (let step = 0; step <= 30; step += 1) {
     const at = current5hStart + step * 10 * MINUTE
     if (at > now) break
-    points5h.push({ t: at, v: 1000 - Math.round((step / 30) * 160) })
+    points5h.push({ t: at, v: value(Math.round((step / 30) * 160)) })
   }
   // 历史窗口(供窗口均值):当前窗口之前回推,每个窗口一个峰值,峰值逐窗抬升
   for (let index = 0; index < 11; index += 1) {
     const peakAt = current5hStart - (index + 1) * 5 * HOUR + (5 * HOUR - 10 * MINUTE)
-    points5h.push({ t: peakAt - 10 * MINUTE, v: 1000 })
-    points5h.push({ t: peakAt, v: 1000 - (8 + index * 4) * 10 })
+    points5h.push({ t: peakAt - 10 * MINUTE, v: value(0) })
+    points5h.push({ t: peakAt, v: value((8 + index * 4) * 10) })
   }
   // 当前 7 天窗口:resetAt 为 now+3d,窗口起点是 now-4d
   const current7dStart = now - 4 * DAY
   for (let step = 0; step <= 20; step += 1) {
     const at = current7dStart + step * 5 * HOUR
     if (at > now) break
-    points7d.push({ t: at, v: 1000 - Math.round((step / 20) * 360) })
+    points7d.push({ t: at, v: value(Math.round((step / 20) * 360)) })
   }
   for (let index = 0; index < 4; index += 1) {
     const peakAt = current7dStart - (index + 1) * 7 * DAY + (7 * DAY - HOUR)
-    points7d.push({ t: peakAt - HOUR, v: 1000 })
-    points7d.push({ t: peakAt, v: 1000 - (20 + index * 18) * 10 })
+    points7d.push({ t: peakAt - HOUR, v: value(0) })
+    points7d.push({ t: peakAt, v: value((20 + index * 18) * 10) })
   }
   return {
     'acct-q:5h': { granularity: '10m', points: points5h },
@@ -103,13 +147,34 @@ function quotaHistory(now) {
   }
 }
 
-// 余额 7 天缓慢下降,负向差额累加后日均约 -10.25,可产出"余额约可用 N 天"
+// 余额 7 天缓慢下降,负向差额累加后可产出"余额约可用 N 天";多币种各自成序列。
+// 最近 24 小时使用 10 分钟原始点,更早使用 1 小时聚合点,覆盖混合精度趋势展示。
 function balanceHistory(now) {
-  const points = []
-  for (let index = 0; index <= 168; index += 1) {
-    points.push({ t: now - 168 * HOUR + index * HOUR, v: 4900 - index * 0.15 })
+  const sequences = {}
+  const rawStep = 10 * MINUTE
+  const rawWindow = 24 * HOUR
+  const historyWindow = 7 * DAY
+  const declinePerHour = 0.15
+  for (const [id, base, usdBase] of [['acct-b', 6600, 0.01], ['acct-b2', 2215, 12.5]]) {
+    const cny = []
+    const usd = []
+    const jpy = []
+    const valueAt = (t) => base - ((t - (now - historyWindow)) / HOUR) * declinePerHour
+    for (let t = now - historyWindow; t < now - rawWindow; t += HOUR) {
+      cny.push({ t, v: valueAt(t), n: 6 })
+      usd.push({ t, v: usdBase, n: 6 })
+      jpy.push({ t, v: 0, n: 6 })
+    }
+    for (let t = now - rawWindow; t <= now; t += rawStep) {
+      cny.push({ t, v: valueAt(t) })
+      usd.push({ t, v: usdBase })
+      jpy.push({ t, v: 0 })
+    }
+    sequences[id + ':balance:CNY'] = { granularity: '1h', points: cny }
+    sequences[id + ':balance:USD'] = { granularity: '1h', points: usd }
+    sequences[id + ':balance:JPY'] = { granularity: '1h', points: jpy }
   }
-  return { 'acct-b:balance': { granularity: '1h', points } }
+  return sequences
 }
 
 const ENTRY = `
@@ -267,6 +332,12 @@ async function buildBundle() {
 const port = Number(argument('port', '0'))
 const width = Number(argument('width', '760'))
 const fixtureName = argument('fixture', 'quota')
+let notifyConfig = fixtureName === 'balance'
+  ? { enabled: true, quotaThresholdPct: 90, balanceThreshold: 6578, quotaSlope10mPct: null, quotaSlope1hPct: null, balanceSlope10m: null, balanceSlope1h: null, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+  : { enabled: true, quotaThresholdPct: 90, balanceThreshold: 20, quotaSlope10mPct: null, quotaSlope1hPct: null, balanceSlope10m: null, balanceSlope1h: null, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+// 账号保存模拟:记录已提交的整表与修订号,后续读取按新顺序返回
+let savedAccounts = null
+let accountsRevision = 0
 
 const { code: bundleCode, workDir } = await buildBundle()
 
@@ -284,13 +355,53 @@ const server = createServer(async (req, res) => {
     return
   }
   if (url.pathname === '/api/usage-panel/accounts') {
-    const payload = fixtureName === 'balance' ? balanceFixture(now) : quotaFixture(now)
+    if (req.method === 'POST') {
+      let body = ''
+      for await (const chunk of req) body += String(chunk)
+      let patch = null
+      try {
+        patch = JSON.parse(body || '{}')
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: '请求体须为 JSON' }))
+        return
+      }
+      if (!patch || !Array.isArray(patch.accounts)) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'accounts 必须是数组' }))
+        return
+      }
+      if (typeof patch.revision === 'number' && patch.revision !== accountsRevision) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: '配置已被其他窗口修改,请刷新后重试', revision: accountsRevision }))
+        return
+      }
+      savedAccounts = patch.accounts
+      accountsRevision += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, accounts: savedAccounts, revision: accountsRevision }))
+      return
+    }
+    if (savedAccounts !== null) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ accounts: savedAccounts, revision: accountsRevision }))
+      return
+    }
+    const payload = fixtureName === 'balance'
+      ? balanceFixture(now)
+      : fixtureName === 'plan'
+        ? planFixture(now)
+        : quotaFixture(now)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(payload))
     return
   }
   if (url.pathname === '/api/usage-panel/history') {
-    const sequences = fixtureName === 'balance' ? balanceHistory(now) : quotaHistory(now)
+    const sequences = fixtureName === 'balance'
+      ? balanceHistory(now)
+      : fixtureName === 'plan'
+        ? quotaHistory(now, true)
+        : quotaHistory(now)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ sequences }))
     return
@@ -298,6 +409,35 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/usage-panel/settings') {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ settings: {} }))
+    return
+  }
+  if (url.pathname === '/api/usage-panel/notify-config') {
+    if (req.method === 'POST') {
+      let body = ''
+      for await (const chunk of req) body += String(chunk)
+      let patch = {}
+      try {
+        patch = JSON.parse(body || '{}')
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: '请求体须为 JSON' }))
+        return
+      }
+      for (const [key, value] of Object.entries(patch)) {
+        if ((key.startsWith('quotaSlope') || key.startsWith('balanceSlope'))
+          && value !== null && !(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: key + ' 须为正数或 null' }))
+          return
+        }
+        notifyConfig = { ...notifyConfig, [key]: value }
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, notify: notifyConfig }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ notify: notifyConfig, imAvailable: false }))
     return
   }
   res.writeHead(404, { 'content-type': 'application/json' })

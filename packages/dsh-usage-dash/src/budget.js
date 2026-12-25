@@ -13,7 +13,7 @@ export const DEFAULT_WARN_RATIO = 0.8
 export const MINUTES_PER_HOUR = 60
 export const MS_PER_HOUR = MINUTES_PER_HOUR * 60 * 1000
 // 燃烧率取样窗口:取值过短受单次大请求影响,过长对"正在超支"反应迟钝
-export const RATE_WINDOW_MINUTES = 30
+export const RATE_WINDOW_MINUTES = 10
 
 // 动作严重度:多档同时命中取最重者,block > degrade > warn > none
 const ACTION_SEVERITY = {

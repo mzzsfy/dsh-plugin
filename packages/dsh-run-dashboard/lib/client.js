@@ -2169,7 +2169,550 @@ ${confirmOverwriteText({
     };
   }
 
+  // src/model/scan-view.js
+  var SCAN_KIND_LABELS = Object.freeze({
+    node: "Node.js",
+    deno: "Deno",
+    python: "Python",
+    go: "Go",
+    rust: "Rust",
+    java: "Java / Kotlin（Spring Boot）",
+    dotnet: ".NET",
+    php: "PHP",
+    ruby: "Ruby",
+    elixir: "Elixir",
+    scala: "Scala",
+    dart: "Dart / Flutter",
+    swift: "Swift"
+  });
+  var KIND_ORDER = Object.freeze(Object.keys(SCAN_KIND_LABELS));
+  var WORKSPACE_FOLDER_TOKEN = "${workspaceFolder}";
+  var SCAN_GROUP_DIMENSION_LANGUAGE = "language";
+  var SCAN_GROUP_DIMENSION_FOLDER = "folder";
+  var SCAN_GROUP_DIMENSIONS = Object.freeze([
+    SCAN_GROUP_DIMENSION_LANGUAGE,
+    SCAN_GROUP_DIMENSION_FOLDER
+  ]);
+  var SCAN_GROUP_DIMENSION_LABELS = Object.freeze({
+    [SCAN_GROUP_DIMENSION_LANGUAGE]: "语言类型",
+    [SCAN_GROUP_DIMENSION_FOLDER]: "文件夹"
+  });
+  var DEFAULT_SCAN_GROUP_OPTIONS = Object.freeze({
+    [SCAN_GROUP_DIMENSION_LANGUAGE]: true,
+    [SCAN_GROUP_DIMENSION_FOLDER]: true
+  });
+  var IMPORT_FAILURE_TEXTS = Object.freeze({
+    "scan-selection-changed": "识别结果已变化，请重新识别",
+    "label-taken": "配置名冲突，请重新识别",
+    "keys-required": "没有可添加的运行方式，请重新选择",
+    "config/conflict": "配置已被其他修改，请重新打开编辑器后再试",
+    "config/externally-modified": "配置已被其他修改，请重新打开编辑器后再试",
+    "config/stale-revision": "配置已被其他修改，请重新打开编辑器后再试",
+    "config/not-found": "配置已不存在，请重新打开编辑器后再试"
+  });
+  var SCAN_FAILURE_REASON_TEXTS = Object.freeze({
+    "no-workspace": "工作区不可用，请重新打开工作区后再试",
+    "tasks-file-missing": "任务文件缺失，请修复后重试"
+  });
+  var SCAN_FAILURE_TEXTS = Object.freeze({
+    "workspace/unavailable": "工作区不可用，请确认工作区目录存在且可读",
+    "store/corrupted": "运行记录文件损坏，请修复后重新加载",
+    "config/corrupted": "配置文件损坏，请修复后重试",
+    "config/invalid": "配置数据无效，请重试",
+    internal: "识别过程出错，请重试",
+    network: "网络请求失败，请检查连接后重试"
+  });
+  function suggestionsOf(result) {
+    if (!Array.isArray(result?.suggestions)) return [];
+    return result.suggestions.filter((item) => item !== null && typeof item === "object");
+  }
+  function kindLabelOf(kind) {
+    return Object.hasOwn(SCAN_KIND_LABELS, kind) ? SCAN_KIND_LABELS[kind] : kind;
+  }
+  function keyOf(suggestion) {
+    return typeof suggestion?.key === "string" && suggestion.key !== "" ? suggestion.key : null;
+  }
+  function defaultSelectedKeys(result) {
+    const keys = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const suggestion of suggestionsOf(result)) {
+      const key = keyOf(suggestion);
+      if (key === null || suggestion.existing === true || suggestion.selected === false) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      keys.push(key);
+    }
+    return keys;
+  }
+  function scanCommandPreview(suggestion) {
+    const command = typeof suggestion?.command === "string" ? suggestion.command : "";
+    const args = Array.isArray(suggestion?.args) ? suggestion.args.map(String) : [];
+    const commandText = command === "" ? "" : formatArguments([command]);
+    const argsText = formatArguments(args);
+    return [commandText, argsText].filter((text3) => text3 !== "").join(" ");
+  }
+  function searchableTextOf(suggestion, workspace) {
+    const kind = typeof suggestion?.kind === "string" && suggestion.kind !== "" ? suggestion.kind : "unknown";
+    const label = suggestion?.label ?? suggestion?.key ?? "";
+    const command = typeof suggestion?.command === "string" ? suggestion.command : "";
+    const args = Array.isArray(suggestion?.args) ? suggestion.args : [];
+    const source = suggestion?.source ?? "";
+    const location = scanLocationLabel(workspace, suggestion?.options?.cwd);
+    const cwd = typeof suggestion?.options?.cwd === "string" ? suggestion.options.cwd : "";
+    return [label, command, ...args, source, location, cwd, kindLabelOf(kind), kind, scanCommandPreview(suggestion)].filter((value) => value !== null && value !== void 0 && value !== "").map((value) => String(value)).join(" ").toLowerCase();
+  }
+  function normalizedFilter(query) {
+    return typeof query === "string" ? query.trim().toLowerCase() : "";
+  }
+  function filteredSuggestionsOf(result, query) {
+    const suggestions = suggestionsOf(result);
+    const needle = normalizedFilter(query);
+    if (needle === "") return suggestions;
+    return suggestions.filter((suggestion) => searchableTextOf(suggestion, result?.workspace).includes(needle));
+  }
+  function languageGroupOf(suggestion) {
+    const raw = typeof suggestion?.kind === "string" ? suggestion.kind.trim() : "";
+    const kind = raw === "" || raw === "unknown" ? "unknown" : raw;
+    return {
+      key: `language:${kind}`,
+      kind,
+      label: kind === "unknown" ? "其他" : kindLabelOf(kind)
+    };
+  }
+  function groupSuggestionsByLanguage(suggestions) {
+    const byKind = /* @__PURE__ */ new Map();
+    for (const suggestion of suggestions) {
+      const group = languageGroupOf(suggestion);
+      const entry = byKind.get(group.kind);
+      if (entry === void 0) byKind.set(group.kind, { ...group, suggestions: [suggestion] });
+      else entry.suggestions.push(suggestion);
+    }
+    const groups = [];
+    for (const kind of KIND_ORDER) {
+      const group = byKind.get(kind);
+      if (group !== void 0) groups.push(group);
+    }
+    for (const [kind, group] of byKind) {
+      if (KIND_ORDER.includes(kind) || kind === "unknown") continue;
+      groups.push(group);
+    }
+    const unknown = byKind.get("unknown");
+    if (unknown !== void 0) groups.push(unknown);
+    const usedLabels = /* @__PURE__ */ new Set();
+    return groups.map((group) => {
+      let label = group.label;
+      if (usedLabels.has(label)) {
+        const suffix = group.kind === "unknown" ? "未识别" : group.kind;
+        label = `${group.label}（${suffix}）`;
+        let index = 2;
+        while (usedLabels.has(label)) {
+          label = `${group.label}（${suffix} ${index}）`;
+          index += 1;
+        }
+      }
+      usedLabels.add(label);
+      return label === group.label ? group : { ...group, label };
+    });
+  }
+  function scanPathOf(value) {
+    const text3 = value.trim();
+    const windows = text3.includes("\\") || /^[A-Za-z]:/.test(text3);
+    const normalized = text3.replaceAll("\\", "/");
+    const drive = /^[A-Za-z]:/.exec(normalized);
+    const prefix = drive === null ? "" : drive[0];
+    const rest = prefix === "" ? normalized : normalized.slice(prefix.length);
+    const absolute = rest.startsWith("/");
+    const segments = [];
+    let escaped = false;
+    for (const segment of rest.split("/")) {
+      if (segment === "" || segment === ".") continue;
+      if (segment === "..") {
+        if (segments.length > 0 && segments[segments.length - 1] !== "..") segments.pop();
+        else if (!absolute && prefix === "") {
+          segments.push(segment);
+          escaped = true;
+        }
+        continue;
+      }
+      segments.push(segment);
+    }
+    const joined = segments.join("/");
+    let path;
+    if (prefix !== "") path = `${prefix}/${joined}`;
+    else if (absolute) path = joined === "" ? "/" : `/${joined}`;
+    else path = joined === "" ? "." : joined;
+    return { path, prefix, absolute: absolute || prefix !== "", escaped, windows };
+  }
+  function locationDescriptor(workspace, cwd) {
+    if (cwd === null) return { kind: "root" };
+    if (typeof cwd !== "string") return { kind: "unknown" };
+    const raw = cwd.trim();
+    if (raw === "" || raw === WORKSPACE_FOLDER_TOKEN) return { kind: "root" };
+    const root = typeof workspace === "string" && workspace.trim() !== "" ? scanPathOf(workspace) : null;
+    if (raw.startsWith(`${WORKSPACE_FOLDER_TOKEN}/`) || raw.startsWith(`${WORKSPACE_FOLDER_TOKEN}\\`)) {
+      const relative = scanPathOf(raw.slice(WORKSPACE_FOLDER_TOKEN.length + 1).replace(/^[\\/]+/, ""));
+      if (relative.absolute || relative.prefix !== "" || relative.escaped) return { kind: "unknown" };
+      const windows = root?.windows === true || relative.windows;
+      return relative.path === "." ? { kind: "root" } : { kind: "relative", path: relative.path, windows };
+    }
+    const resolved = scanPathOf(raw);
+    if (root !== null) {
+      const windows = root.windows || resolved.windows;
+      const rootKey = windows ? root.path.toLowerCase() : root.path;
+      const resolvedKey = windows ? resolved.path.toLowerCase() : resolved.path;
+      if (rootKey === resolvedKey) return { kind: "root" };
+      const rootPrefix = root.path.endsWith("/") ? root.path : `${root.path}/`;
+      const rootPrefixKey = windows ? rootPrefix.toLowerCase() : rootPrefix;
+      if (resolvedKey.startsWith(rootPrefixKey)) {
+        const relativePath = resolved.path.slice(rootPrefix.length);
+        return relativePath === "" ? { kind: "root" } : { kind: "relative", path: relativePath, windows };
+      }
+    }
+    if (resolved.absolute) return { kind: "external", path: resolved.path, windows: root?.windows === true || resolved.windows };
+    if (resolved.escaped) return { kind: "unknown" };
+    return resolved.path === "." ? { kind: "root" } : { kind: "relative", path: resolved.path, windows: root?.windows === true || resolved.windows };
+  }
+  function compareDirectoryPath(left, right) {
+    const leftParts = left.split(/[\\/]+/);
+    const rightParts = right.split(/[\\/]+/);
+    const length = Math.min(leftParts.length, rightParts.length);
+    for (let index = 0; index < length; index += 1) {
+      if (leftParts[index] === rightParts[index]) continue;
+      return leftParts[index] < rightParts[index] ? -1 : 1;
+    }
+    return leftParts.length - rightParts.length;
+  }
+  function selectableKeysOfSuggestions(suggestions) {
+    const keys = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const suggestion of suggestions) {
+      const key = keyOf(suggestion);
+      if (key === null || suggestion.existing === true || seen.has(key)) continue;
+      seen.add(key);
+      keys.push(key);
+    }
+    return keys;
+  }
+  function mergeSelectableKeys(keyGroups) {
+    const keys = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const group of keyGroups) {
+      for (const key of group) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+    return keys;
+  }
+  function nodeKeyOf(prefix, identity) {
+    return prefix === "" ? identity : `${prefix}/${identity}`;
+  }
+  function folderNodeOf({ keyPrefix, identity, folderKind, label, fullLabel, path, suggestions, children }) {
+    return {
+      key: nodeKeyOf(keyPrefix, identity),
+      type: "folder",
+      folderKind,
+      label,
+      fullLabel,
+      path,
+      suggestions,
+      children,
+      count: suggestions.length + children.reduce((total, child) => total + child.count, 0),
+      selectableKeys: mergeSelectableKeys([
+        selectableKeysOfSuggestions(suggestions),
+        ...children.map((child) => child.selectableKeys)
+      ])
+    };
+  }
+  function buildRelativeFolderNode(entry, keyPrefix) {
+    const children = [...entry.children.values()].sort((left, right) => compareDirectoryPath(left.canonicalPath, right.canonicalPath)).map((child) => buildRelativeFolderNode(child, keyPrefix));
+    const displayPath = entry.displaySegments.join("/");
+    return folderNodeOf({
+      keyPrefix,
+      identity: `folder:relative:${entry.canonicalPath}`,
+      folderKind: "relative",
+      label: entry.displaySegment,
+      fullLabel: `子目录 ${displayPath}`,
+      path: displayPath,
+      suggestions: entry.direct,
+      children
+    });
+  }
+  function buildFolderForest(suggestions, workspace, keyPrefix) {
+    const internalRoot = { displaySegments: [], direct: [], children: /* @__PURE__ */ new Map(), canonicalPath: "" };
+    const externalByKey = /* @__PURE__ */ new Map();
+    const otherSuggestions = [];
+    let hasInternal = false;
+    for (const suggestion of suggestions) {
+      const descriptor = locationDescriptor(workspace, suggestion?.options?.cwd);
+      if (descriptor.kind === "root") {
+        hasInternal = true;
+        internalRoot.direct.push(suggestion);
+        continue;
+      }
+      if (descriptor.kind === "relative") {
+        hasInternal = true;
+        let cursor = internalRoot;
+        let canonicalPath = "";
+        for (const segment of descriptor.path.split("/")) {
+          const canonicalSegment = descriptor.windows === true ? segment.toLowerCase() : segment;
+          canonicalPath = canonicalPath === "" ? canonicalSegment : `${canonicalPath}/${canonicalSegment}`;
+          let next = cursor.children.get(canonicalSegment);
+          if (next === void 0) {
+            next = {
+              displaySegment: segment,
+              displaySegments: [...cursor.displaySegments, segment],
+              direct: [],
+              children: /* @__PURE__ */ new Map(),
+              canonicalPath
+            };
+            cursor.children.set(canonicalSegment, next);
+          }
+          cursor = next;
+        }
+        cursor.direct.push(suggestion);
+        continue;
+      }
+      if (descriptor.kind === "external") {
+        const canonical = descriptor.windows === true ? descriptor.path.toLowerCase() : descriptor.path;
+        let entry = externalByKey.get(canonical);
+        if (entry === void 0) {
+          entry = { path: descriptor.path, canonical, direct: [] };
+          externalByKey.set(canonical, entry);
+        }
+        entry.direct.push(suggestion);
+        continue;
+      }
+      otherSuggestions.push(suggestion);
+    }
+    const nodes = [];
+    if (hasInternal) {
+      const children = [...internalRoot.children.values()].sort((left, right) => compareDirectoryPath(left.canonicalPath, right.canonicalPath)).map((child) => buildRelativeFolderNode(child, keyPrefix));
+      nodes.push(folderNodeOf({
+        keyPrefix,
+        identity: "folder:root",
+        folderKind: "root",
+        label: "项目根目录",
+        fullLabel: "项目根目录",
+        path: "",
+        suggestions: internalRoot.direct,
+        children
+      }));
+    }
+    const externalNodes = [...externalByKey.values()].sort((left, right) => compareDirectoryPath(left.canonical, right.canonical)).map((entry) => folderNodeOf({
+      keyPrefix,
+      identity: `folder:external:${entry.canonical}`,
+      folderKind: "external",
+      label: `外部目录 ${entry.path}`,
+      fullLabel: `外部目录 ${entry.path}`,
+      path: entry.path,
+      suggestions: entry.direct,
+      children: []
+    }));
+    nodes.push(...externalNodes);
+    if (otherSuggestions.length > 0) {
+      nodes.push(folderNodeOf({
+        keyPrefix,
+        identity: "folder:other",
+        folderKind: "other",
+        label: "其他",
+        fullLabel: "其他",
+        path: "",
+        suggestions: otherSuggestions,
+        children: []
+      }));
+    }
+    return nodes;
+  }
+  function scanGroupTree(result, options = {}) {
+    const suggestions = filteredSuggestionsOf(result, options?.query ?? "");
+    const useLanguage = options?.language !== false;
+    const useFolder = options?.folder !== false;
+    if (!useLanguage && !useFolder) return { suggestions, nodes: [] };
+    if (!useLanguage) {
+      return { suggestions, nodes: buildFolderForest(suggestions, result?.workspace, "") };
+    }
+    const nodes = groupSuggestionsByLanguage(suggestions).map((group) => {
+      if (!useFolder) {
+        return {
+          key: group.key,
+          type: "language",
+          kind: group.kind,
+          label: group.label,
+          fullLabel: group.label,
+          suggestions: group.suggestions,
+          children: [],
+          count: group.suggestions.length,
+          selectableKeys: selectableKeysOfSuggestions(group.suggestions)
+        };
+      }
+      const children = buildFolderForest(group.suggestions, result?.workspace, group.key);
+      return {
+        key: group.key,
+        type: "language",
+        kind: group.kind,
+        label: group.label,
+        fullLabel: group.label,
+        suggestions: [],
+        children,
+        count: children.reduce((total, child) => total + child.count, 0),
+        selectableKeys: mergeSelectableKeys(children.map((child) => child.selectableKeys))
+      };
+    });
+    return { suggestions, nodes };
+  }
+  function scanGroupSelection(node, selected) {
+    const keys = Array.isArray(node?.selectableKeys) ? node.selectableKeys : [];
+    const chosen = selected instanceof Set ? selected : new Set(Array.isArray(selected) ? selected : []);
+    let selectedCount = 0;
+    for (const key of keys) {
+      if (chosen.has(key)) selectedCount += 1;
+    }
+    return {
+      selectableCount: keys.length,
+      selectedCount,
+      allSelected: keys.length > 0 && selectedCount === keys.length,
+      someSelected: selectedCount > 0
+    };
+  }
+  function diagnosticCount(value) {
+    if (Array.isArray(value)) return value.length;
+    return typeof value === "number" && value > 0 ? Math.floor(value) : 0;
+  }
+  function scanSelectableKeys(result) {
+    return selectableKeysOfSuggestions(suggestionsOf(result));
+  }
+  function scanVisibleSelectableKeys(result, query) {
+    return scanSelectableKeys({ suggestions: filteredSuggestionsOf(result, query) });
+  }
+  function selectedKeysAfterRescan(previousResult, previousSelected, nextResult) {
+    const previousKeys = new Set(scanSelectableKeys(previousResult));
+    const previousChosen = previousSelected instanceof Set ? previousSelected : new Set(Array.isArray(previousSelected) ? previousSelected : []);
+    const defaults = new Set(defaultSelectedKeys(nextResult));
+    return scanSelectableKeys(nextResult).filter((key) => previousKeys.has(key) ? previousChosen.has(key) : defaults.has(key));
+  }
+  function scanAllSelectedKeys(keys, selected) {
+    if (keys.length === 0) return false;
+    const chosen = selected instanceof Set ? selected : new Set(Array.isArray(selected) ? selected : []);
+    return keys.every((key) => chosen.has(key));
+  }
+  function scanStatusText(result, selectedCount, { filterActive = false, visibleCount = null, hiddenSelectedCount = 0 } = {}) {
+    const suggestions = suggestionsOf(result);
+    const addable = scanSelectableKeys(result).length;
+    const existing = suggestions.filter((item) => item.existing === true).length;
+    const selected = Number.isFinite(selectedCount) && selectedCount > 0 ? Math.floor(selectedCount) : 0;
+    let text3;
+    if (suggestions.length === 0) {
+      text3 = "没有识别到可运行的脚本或启动入口";
+    } else if (addable === 0) {
+      text3 = existing > 0 ? "这些运行方式都已在运行看板中" : "没有可添加的运行方式";
+    } else {
+      text3 = `找到 ${addable} 个可添加的运行方式 · 已选 ${selected} 个`;
+      if (hiddenSelectedCount > 0) text3 += ` · 另有 ${Math.floor(hiddenSelectedCount)} 个已选项未显示`;
+      if (existing > 0) text3 += ` · ${existing} 个已在看板中`;
+    }
+    if (result?.truncated === true) text3 += " · 结果被截断，已省略部分工程";
+    const diagnostics = result?.diagnostics ?? null;
+    if (diagnosticCount(diagnostics?.unreadableDirs) + diagnosticCount(diagnostics?.unreadableManifests) > 0) {
+      text3 += " · 部分目录或清单无法读取";
+    }
+    if (diagnosticCount(diagnostics?.oversizedManifests) > 0) text3 += " · 部分清单超出大小上限";
+    const incompleteEntryProbes = diagnosticCount(diagnostics?.incompleteEntryProbes);
+    if (incompleteEntryProbes > 0) text3 += " · 部分工程的入口探测未完成";
+    if (filterActive && Number.isFinite(visibleCount) && visibleCount >= 0) text3 += ` · 当前显示 ${Math.floor(visibleCount)} 个`;
+    return text3;
+  }
+  function scanLocationLabel(workspace, cwd) {
+    const descriptor = locationDescriptor(workspace, cwd);
+    if (descriptor.kind === "unknown") return "未分类";
+    if (descriptor.kind === "root") return "项目根目录";
+    if (descriptor.kind === "relative") return `子目录 ${descriptor.path}`;
+    return descriptor.path;
+  }
+  function progressCount(value) {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  }
+  function progressDirLabel(dir) {
+    if (typeof dir !== "string") return "项目根目录";
+    const normalized = dir.trim().replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
+    if (normalized === "" || normalized === ".") return "项目根目录";
+    if (/^([A-Za-z]:[\\/]|[\\/])/.test(normalized)) return "项目根目录";
+    return `子目录 ${normalized}`;
+  }
+  function scanProgressText(progress) {
+    const location = progressDirLabel(progress?.dir);
+    const scannedDirs = progressCount(progress?.scannedDirs);
+    const discovered = progressCount(progress?.discovered);
+    const elapsedSeconds = Math.floor(progressCount(progress?.elapsedMs) / 1e3);
+    return `正在查看：${location} · 已查看 ${scannedDirs} 个目录 · 已发现 ${discovered} 个运行方式 · 已用时 ${elapsedSeconds} 秒`;
+  }
+  function failureValues(result, reasonFirst = false) {
+    const values = [];
+    const source = reasonFirst ? [result?.reason, result?.code] : [result?.code, result?.reason];
+    for (const item of source) {
+      if (typeof item !== "string") continue;
+      const text3 = item.trim();
+      if (text3 !== "" && !values.includes(text3)) values.push(text3);
+    }
+    return values;
+  }
+  function mappedFailureText(result, tables) {
+    const values = failureValues(result, true);
+    for (const table of tables) {
+      for (const value of values) {
+        if (Object.hasOwn(table, value)) return table[value];
+      }
+    }
+    return null;
+  }
+  function scanFailureText(result) {
+    const reason = scanFailureReason(result);
+    return reason === null ? "识别失败，请重试" : `识别失败：${reason}`;
+  }
+  function scanFailureReason(result) {
+    const mapped = mappedFailureText(result, [SCAN_FAILURE_REASON_TEXTS, SCAN_FAILURE_TEXTS, IMPORT_FAILURE_TEXTS]);
+    if (mapped !== null) return mapped;
+    const values = failureValues(result, true);
+    return values.length === 0 ? null : values.join(" / ");
+  }
+  function scanRetryFailureText(result) {
+    return `重新识别失败，仍显示上次结果：${scanFailureReason(result) ?? "请重试"}`;
+  }
+  function scanImportFailureText(result) {
+    const mapped = mappedFailureText(result, [IMPORT_FAILURE_TEXTS, SCAN_FAILURE_REASON_TEXTS, SCAN_FAILURE_TEXTS]);
+    const values = failureValues(result);
+    const added = typeof result?.added === "number" && result.added > 0 ? Math.floor(result.added) : 0;
+    const cause = mapped ?? (values.length === 0 ? null : values.join(" / "));
+    const text3 = added > 0 ? `添加失败：已添加 ${added} 条，剩余配置未写入：${cause ?? "请重试"}` : cause === null ? "添加失败，请重试" : `添加失败：${cause}`;
+    const notes = [];
+    if (result?.restoreFailed === true || result?.inconsistent === true) {
+      notes.push("文件可能未完全恢复，请重新打开编辑器核对/重新加载");
+    }
+    if (result?.keptExternal === true) notes.push("检测到外部修改，已保留外部内容");
+    return notes.length === 0 ? text3 : `${text3}。${notes.join("；")}`;
+  }
+
   // src/client-editor-view.js
+  var SCAN_TREE_VISIBLE_DEPTH = 8;
+  function scanGroupGlyphNode(h, folder) {
+    const paths = folder ? [["folder", "M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6c.4 0 .78.16 1.06.44L8.2 4.5h4.3A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"]] : [
+      ["left", "M5.25 5 2.5 8l2.75 3"],
+      ["right", "M10.75 5l2.75 3-2.75 3"],
+      ["slash", "M9 3.5 7 12.5"]
+    ];
+    return h("svg", {
+      width: 16,
+      height: 16,
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      "aria-hidden": true
+    }, paths.map(([key, d]) => h("path", { key, d })));
+  }
   var RELOAD_CONFIRM_TEXT = "确认重新加载？将丢弃未保存的修改";
   var CLOSE_CONFIRM_TEXT = "放弃未保存的改动？";
   function closeConfirmNode(h, { onConfirm, onCancel }) {
@@ -2217,6 +2760,399 @@ ${confirmOverwriteText({
         "data-action": "cancel-reload",
         onClick: onCancel
       }, "取消")
+    ]);
+  }
+  function scanDisabledReason({ dirty, readOnly, busy, scanBusy }) {
+    if (readOnly === true) return "当前不可写";
+    if (dirty === true) return "先保存或取消当前修改再自动识别";
+    if (busy === true) return "正在保存或处理当前修改，请稍候";
+    if (scanBusy === true) return "正在处理识别结果，请稍候";
+    return null;
+  }
+  function importSuccessNode(h, { count, busy, onDone }) {
+    return h("div", {
+      key: "import-success",
+      className: "rd-editor__banner rd-editor__banner--success",
+      "data-banner": "import-success",
+      role: "status",
+      tabIndex: -1
+    }, [
+      h(
+        "span",
+        { key: "text", className: "rd-editor__banner-text" },
+        `已添加 ${count} 个运行配置，并已自动保存。关闭此窗口后，在运行看板中选中配置，点击运行按钮即可启动。`
+      ),
+      h("button", {
+        key: "done",
+        type: "button",
+        className: "rd-button rd-editor__banner-action rd-editor-import-done",
+        "data-action": "import-done",
+        disabled: busy === true,
+        onClick: onDone
+      }, "完成")
+    ]);
+  }
+  function scanPanelNode(h, {
+    scan,
+    groupOptions,
+    collapsedKeys,
+    onManual,
+    onRescan,
+    onClose,
+    onToggle,
+    onToggleAll,
+    onFilter,
+    onImport,
+    onToggleGroup,
+    onGroupOption,
+    onSelectGroup
+  }) {
+    const result = scan.result ?? null;
+    const selected = new Set(scan.selected ?? []);
+    const rawFilter = typeof scan.filter === "string" ? scan.filter : "";
+    const filterActive = rawFilter.trim() !== "";
+    const options = {
+      [SCAN_GROUP_DIMENSION_LANGUAGE]: groupOptions?.[SCAN_GROUP_DIMENSION_LANGUAGE] !== false,
+      [SCAN_GROUP_DIMENSION_FOLDER]: groupOptions?.[SCAN_GROUP_DIMENSION_FOLDER] !== false
+    };
+    const tree = scanGroupTree(result, { query: rawFilter, ...options });
+    const groups = tree.nodes;
+    const visibleSuggestions = tree.suggestions;
+    const collapsed = new Set(Array.isArray(collapsedKeys) ? collapsedKeys : []);
+    const hasCollapsedItems = (() => {
+      const walk = (nodes) => nodes.some((node) => collapsed.has(node.key) && node.count > 0 || walk(node.children));
+      return walk(groups);
+    })();
+    const visibleCount = visibleSuggestions.length;
+    const selectable = new Set(scanSelectableKeys(result));
+    const visibleSelectable = new Set(scanVisibleSelectableKeys(result, rawFilter));
+    const selectedCount = [...selected].filter((key) => selectable.has(key)).length;
+    const visibleSelectedCount = [...selected].filter((key) => visibleSelectable.has(key)).length;
+    const hiddenSelectedCount = Math.max(0, selectedCount - visibleSelectedCount);
+    const allSelected = scanAllSelectedKeys([...visibleSelectable], selected);
+    const busy = scan.busy === true;
+    const loading = scan.loading === true;
+    const renderSuggestion = (suggestion, index) => {
+      const key = typeof suggestion.key === "string" ? suggestion.key : "";
+      const existing = suggestion.existing === true;
+      const label = suggestion.label ?? suggestion.key ?? "";
+      const cwd = suggestion.options?.cwd;
+      const source = suggestion.source;
+      const location = scanLocationLabel(result?.workspace, cwd);
+      const main = h("span", { key: "main", className: "rd-editor__scan-main" }, [
+        h("span", { key: "head", className: "rd-editor__scan-head" }, [
+          h("span", { key: "label", className: "rd-editor__scan-label", title: existing ? suggestion.existingLabel ?? void 0 : void 0 }, label),
+          existing ? h("span", { key: "badge", className: "rd-editor__scan-badge" }, "已在看板中") : null
+        ]),
+        h("span", { key: "command-row", className: "rd-editor__scan-command-row" }, [
+          h("span", { key: "prefix", className: "rd-editor__scan-command-prefix" }, "运行命令"),
+          h("code", { key: "command", className: "rd-editor__scan-command", "data-role": "scan-command" }, scanCommandPreview(suggestion))
+        ]),
+        h("span", { key: "meta", className: "rd-editor__scan-meta" }, [
+          h("span", { key: "location" }, `位置：${location}`),
+          source ? h("span", { key: "source" }, `来源：${source}`) : null
+        ])
+      ]);
+      if (existing) {
+        return h("div", {
+          key: `item-${key || index}`,
+          className: "rd-editor__scan-item rd-editor__scan-item--existing",
+          "data-role": "scan-item",
+          "data-scan-key": key
+        }, [
+          h("span", {
+            key: "check-space",
+            className: "rd-editor__scan-item-check rd-editor__scan-item-check--space",
+            "aria-hidden": "true"
+          }),
+          main
+        ]);
+      }
+      return h("label", {
+        key: `item-${key || index}`,
+        className: "rd-editor__scan-item",
+        "data-role": "scan-item",
+        "data-scan-key": key
+      }, [
+        h("span", { key: "check", className: "rd-editor__scan-item-check" }, [
+          h("input", {
+            key: "control",
+            type: "checkbox",
+            className: "rd-editor__scan-item-checkbox",
+            checked: selected.has(key),
+            disabled: busy || key === "",
+            "data-scan-checkbox": key,
+            onChange: (event) => {
+              if (busy || key === "") return;
+              onToggle?.(key, event.currentTarget.checked);
+            }
+          }),
+          h("span", { key: "box", className: "rd-editor__scan-item-box", "aria-hidden": "true" })
+        ]),
+        main
+      ]);
+    };
+    let nextGroupId = 0;
+    const renderGroup = (node, depth = 0, parentType = null) => {
+      const groupCollapsed = collapsed.has(node.key);
+      const groupBodyId = `rd-scan-group-body-${nextGroupId}`;
+      nextGroupId += 1;
+      const selection = scanGroupSelection(node, selected);
+      const metaParts = [];
+      if (node.count > selection.selectableCount) {
+        metaParts.push(selection.selectableCount > 0 ? `可添加 ${selection.selectableCount}` : "无可添加");
+      }
+      const partialSelection = selection.selectedCount > 0 && !selection.allSelected;
+      if (partialSelection) metaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`);
+      const metaText = metaParts.join(" · ");
+      const toggleAriaParts = [
+        `${node.fullLabel}，共 ${node.count} 项`,
+        selection.selectableCount > 0 ? `可添加 ${selection.selectableCount}` : "无可添加"
+      ];
+      if (selection.selectedCount > 0) toggleAriaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`);
+      const checkboxAriaParts = [`选择 ${node.fullLabel}，可添加 ${selection.selectableCount} 项`];
+      if (selection.selectedCount > 0) checkboxAriaParts.push(`已选 ${selection.selectedCount} 项`);
+      const groupProps = {
+        key: `group-${node.key}`,
+        className: "rd-editor__scan-group",
+        "data-role": "scan-group",
+        "data-group-key": node.key,
+        "data-group-type": node.type,
+        "data-group-depth": depth
+      };
+      if (node.type === SCAN_GROUP_DIMENSION_LANGUAGE) groupProps["data-kind"] = node.kind;
+      else groupProps["data-folder-kind"] = node.folderKind;
+      const checkboxIndeterminate = selection.someSelected && !selection.allSelected;
+      const folderRoot = node.type === SCAN_GROUP_DIMENSION_FOLDER && (parentType === null || parentType === SCAN_GROUP_DIMENSION_LANGUAGE);
+      const glyph = node.type === SCAN_GROUP_DIMENSION_LANGUAGE || folderRoot ? h(
+        "span",
+        { key: "glyph", className: "rd-editor__scan-group-glyph", "aria-hidden": "true" },
+        scanGroupGlyphNode(h, node.type === SCAN_GROUP_DIMENSION_FOLDER)
+      ) : h("span", { key: "glyph", className: "rd-editor__scan-group-glyph rd-editor__scan-group-glyph--space", "aria-hidden": "true" });
+      const bodyChildren = [];
+      if (!groupCollapsed) {
+        for (const [index, suggestion] of node.suggestions.entries()) bodyChildren.push(renderSuggestion(suggestion, index));
+        if (node.children.length > 0) {
+          bodyChildren.push(h("div", {
+            key: "children",
+            className: `rd-editor__scan-group-children${depth >= SCAN_TREE_VISIBLE_DEPTH ? " rd-editor__scan-group-children--capped" : ""}`
+          }, node.children.map((child) => renderGroup(child, depth + 1, node.type))));
+        }
+      }
+      return h("div", groupProps, [
+        h("div", { key: "head", className: "rd-editor__scan-group-head" }, [
+          selection.selectableCount > 0 ? h("label", {
+            key: "select",
+            className: "rd-editor__scan-group-select",
+            "data-role": "scan-group-select",
+            "data-group-key": node.key
+          }, [
+            h("input", {
+              key: "control",
+              type: "checkbox",
+              className: "rd-editor__scan-group-checkbox",
+              checked: selection.allSelected,
+              disabled: loading || busy,
+              "aria-label": checkboxAriaParts.join("，"),
+              "data-role": "scan-group-checkbox",
+              "data-group-key": node.key,
+              ref: (element) => {
+                if (element !== null) element.indeterminate = checkboxIndeterminate;
+              },
+              onChange: () => {
+                if (loading || busy) return;
+                onSelectGroup?.(node.selectableKeys, !selection.allSelected);
+              }
+            }),
+            h("span", { key: "box", className: "rd-editor__scan-group-box", "aria-hidden": "true" })
+          ]) : h("span", {
+            key: "select-space",
+            className: "rd-editor__scan-group-select rd-editor__scan-group-select--space",
+            "aria-hidden": "true"
+          }),
+          h("button", {
+            key: "toggle",
+            type: "button",
+            className: "rd-editor__scan-group-toggle",
+            "data-role": "scan-group-toggle",
+            "data-group-key": node.key,
+            "aria-expanded": groupCollapsed ? "false" : "true",
+            "aria-controls": groupBodyId,
+            "aria-label": toggleAriaParts.join("，"),
+            title: node.fullLabel,
+            onClick: () => onToggleGroup?.(node.key)
+          }, [
+            h("span", { key: "arrow", className: "rd-editor__scan-group-arrow", "aria-hidden": "true" }),
+            glyph,
+            h("span", { key: "label", className: "rd-editor__scan-group-label" }, [
+              h("span", { key: "name", className: "rd-editor__scan-group-name" }, node.label),
+              metaText === "" ? null : h("span", {
+                key: "meta",
+                className: "rd-editor__scan-group-meta",
+                "data-role": "scan-group-meta"
+              }, metaText)
+            ]),
+            h("span", {
+              key: "count",
+              className: "rd-editor__scan-group-count",
+              "data-role": "scan-group-count",
+              "data-count": node.count
+            }, `${node.count} 项`)
+          ])
+        ]),
+        h("div", {
+          key: "items",
+          id: groupBodyId,
+          className: "rd-editor__scan-group-items",
+          hidden: groupCollapsed ? true : void 0
+        }, bodyChildren.length > 0 ? bodyChildren : null)
+      ]);
+    };
+    const suggestionNodes = groups.length > 0 ? groups.map((node) => renderGroup(node)) : visibleSuggestions.map((suggestion, index) => renderSuggestion(suggestion, index));
+    const hasResultItems = (result?.suggestions?.length ?? 0) > 0;
+    const empty = loading !== true && result !== null && visibleSuggestions.length === 0;
+    const emptyText = hasResultItems && filterActive ? "没有符合条件的运行方式。清空搜索查看全部。" : "没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。";
+    return h("div", {
+      key: "scan",
+      tabIndex: -1,
+      className: "rd-editor__scan",
+      role: "dialog",
+      "aria-modal": true,
+      "aria-label": "自动识别项目",
+      "data-role": "editor-scan"
+    }, [
+      h(
+        "div",
+        { key: "head", className: "rd-editor__detail-head" },
+        h("span", { key: "title", className: "rd-editor__detail-title" }, "自动识别项目")
+      ),
+      h("div", { key: "body", className: "rd-editor__scan-body" }, [
+        h(
+          "span",
+          { key: "subtitle", className: "rd-editor__scan-subtitle", "data-role": "scan-subtitle" },
+          "自动识别当前项目里可运行的脚本和启动入口。选中后添加，就能在运行看板里启动；只读取项目文件，不会修改源码。"
+        ),
+        h(
+          "span",
+          { key: "status", className: "rd-editor__scan-status", "data-role": "scan-status", role: "status" },
+          loading ? "正在识别项目里可运行的内容…" : scan.error && result === null ? "识别未完成，请查看下方原因" : scanStatusText(result, selectedCount, { filterActive, visibleCount, hiddenSelectedCount })
+        ),
+        loading && scan.progress ? h(
+          "span",
+          { key: "progress", className: "rd-editor__scan-progress", "data-role": "scan-progress" },
+          scanProgressText(scan.progress)
+        ) : null,
+        h("div", { key: "search", className: "rd-editor__scan-search" }, [
+          h("input", {
+            key: "filter",
+            type: "search",
+            className: "rd-input rd-editor__scan-filter",
+            value: rawFilter,
+            disabled: loading || busy,
+            placeholder: "搜索脚本名称、命令或目录",
+            "aria-label": "搜索脚本名称、命令或目录",
+            "data-role": "scan-filter",
+            onChange: (event) => onFilter?.(event.currentTarget.value)
+          }),
+          h("button", {
+            key: "rescan",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-rescan",
+            disabled: busy || loading,
+            onClick: () => onRescan?.()
+          }, "重新识别")
+        ]),
+        h("div", { key: "toolbar", className: "rd-editor__scan-toolbar" }, [
+          h("button", {
+            key: "toggle-all",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-toggle-all",
+            title: filterActive ? "全选仅作用于当前显示项" : "全选作用于全部可新增项",
+            disabled: loading || busy || visibleSelectable.size === 0,
+            onClick: () => onToggleAll?.(!allSelected)
+          }, allSelected ? "取消全选" : "全选"),
+          h("div", {
+            key: "group-options",
+            className: "rd-editor__scan-group-options",
+            role: "group",
+            "aria-label": "分组方式",
+            "data-role": "scan-group-options"
+          }, SCAN_GROUP_DIMENSIONS.map((dimension) => h("label", {
+            key: dimension,
+            className: "rd-switch rd-editor__scan-group-option",
+            "data-role": "scan-group-option",
+            "data-dimension": dimension
+          }, [
+            h("input", {
+              key: "control",
+              type: "checkbox",
+              checked: options[dimension],
+              "aria-label": SCAN_GROUP_DIMENSION_LABELS[dimension],
+              "data-role": "scan-group-switch",
+              "data-dimension": dimension,
+              onChange: (event) => onGroupOption?.(dimension, event.currentTarget.checked)
+            }),
+            h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
+            h("span", {
+              key: "label",
+              className: "rd-editor__scan-group-option-label",
+              "data-role": "scan-group-option-label"
+            }, SCAN_GROUP_DIMENSION_LABELS[dimension])
+          ])))
+        ]),
+        filterActive || hasCollapsedItems ? h("div", { key: "hints", className: "rd-editor__scan-hints", "data-role": "scan-hints" }, [
+          filterActive ? h("span", {
+            key: "scope",
+            className: "rd-editor__scan-filter-scope",
+            "data-role": "scan-filter-scope"
+          }, "全选只作用于当前显示项") : null,
+          hasCollapsedItems ? h("span", {
+            key: "collapsed-scope",
+            className: "rd-editor__scan-collapse-scope",
+            "data-role": "scan-collapse-scope"
+          }, "全选包含已折叠项") : null
+        ]) : null,
+        scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null,
+        scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null,
+        ...suggestionNodes,
+        empty ? h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, [
+          h("span", { key: "text" }, emptyText),
+          hasResultItems && filterActive ? null : h("button", {
+            key: "manual",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-manual",
+            onClick: () => onManual?.()
+          }, "手动新建配置")
+        ]) : null
+      ]),
+      h("div", { key: "foot", className: "rd-editor__scan-foot" }, [
+        h(
+          "span",
+          { key: "hint", className: "rd-editor__scan-foot-hint", "data-role": "scan-foot-hint" },
+          "添加后可在运行看板中直接启动；缺少运行环境时可在配置里调整"
+        ),
+        h("div", { key: "actions", className: "rd-editor__scan-foot-actions" }, [
+          h("button", {
+            key: "close",
+            type: "button",
+            className: "rd-button",
+            "data-role": "scan-close",
+            disabled: busy,
+            onClick: () => onClose?.()
+          }, "暂不添加"),
+          h("button", {
+            key: "import",
+            type: "button",
+            className: "rd-button rd-button-primary",
+            "data-role": "scan-import",
+            disabled: busy || loading || selectedCount === 0,
+            onClick: () => onImport?.()
+          }, selectedCount > 0 ? `添加 ${selectedCount} 个运行配置` : "添加运行配置")
+        ])
+      ])
     ]);
   }
   var SECTION_TITLES = Object.freeze([
@@ -2656,10 +3592,15 @@ ${confirmOverwriteText({
     const EnvironmentField = createEnvironmentField(h, hooks);
     const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
     const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
-    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog }) {
+    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
       const useEffect = hooks.useEffect;
+      const activeScan = scan ?? null;
+      const scanOpen = activeScan !== null;
+      const scanBusy = activeScan?.busy === true;
+      const importSuccessCount = Number.isInteger(state.importSuccess) && state.importSuccess > 0 ? state.importSuccess : 0;
+      const banner = bannerOf(state);
       const selectedId = state.selectedId;
       const [reloadConfirm, setReloadConfirm] = useState(false);
       const [closeConfirm, setCloseConfirm] = useState(false);
@@ -2670,6 +3611,18 @@ ${confirmOverwriteText({
       const [refreshing, setRefreshing] = useState(false);
       const [catalogError, setCatalogError] = useState(false);
       const [deletion, setDeletion] = useState(null);
+      const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS });
+      const [scanCollapsed, setScanCollapsed] = useState([]);
+      const [scanFilterCollapsed, setScanFilterCollapsed] = useState([]);
+      const activeScanFilter = typeof activeScan?.filter === "string" ? activeScan.filter : "";
+      useEffect?.(() => {
+        setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
+      }, [activeScanFilter]);
+      useEffect?.(() => {
+        if (scanOpen) return;
+        setScanCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
+        setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
+      }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
       const manageButton = hooks.useRef?.(null);
       const finishManagement = async () => {
@@ -2733,11 +3686,25 @@ ${confirmOverwriteText({
         if (closeConfirm || reloadConfirm) root?.querySelector(".rd-editor-close-cancel, .rd-editor-reload-cancel")?.focus();
       }, [menuOpen, closeConfirm, reloadConfirm, deletion]);
       useEffect?.(() => {
+        if (!scanOpen) return void 0;
+        const panel = dialog?.current?.querySelector(".rd-editor__scan");
+        if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.focus({ preventScroll: true });
+        return () => {
+          dialog?.current?.querySelector('[data-editor-action="scan"]')?.focus({ preventScroll: true });
+        };
+      }, [scanOpen]);
+      useEffect?.(() => {
+        if (importSuccessCount <= 0 || banner !== null || state.dirty === true) return void 0;
+        const node = dialog?.current?.querySelector('[data-banner="import-success"]');
+        if (node && !node.contains(node.ownerDocument.activeElement)) node.focus({ preventScroll: true });
+        return void 0;
+      }, [importSuccessCount, banner]);
+      useEffect?.(() => {
         const doc = globalThis.document;
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = managing ? dialog?.current?.querySelector(".rd-editor__manager") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
+          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : managing ? dialog?.current?.querySelector(".rd-editor__manager") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -2749,6 +3716,17 @@ ${confirmOverwriteText({
             return;
           }
           if (event.key !== "Escape") return;
+          if (scanOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            const active = doc.activeElement;
+            if (active?.matches?.('[data-role="scan-filter"]') && typeof active.value === "string" && active.value !== "") {
+              onScanFilter?.("");
+              return;
+            }
+            if (!scanBusy) onScanClose?.();
+            return;
+          }
           if (managing && root?.querySelector('[role="alertdialog"], [role="dialog"]')) return;
           event.preventDefault();
           event.stopPropagation();
@@ -2781,7 +3759,7 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -3003,10 +3981,12 @@ ${confirmOverwriteText({
       };
       const remove = () => setDeletion({ id: selectedId, name: state.configs?.find((item) => item.configId === selectedId)?.label || selectedLabel, persisted });
       const copy = () => onDuplicate(selectedId);
+      const scanReason = scanDisabledReason({ dirty: state.dirty === true, readOnly: state.readOnly === true, busy: busy === true, scanBusy });
       const listActions = [
         { id: "new", label: "新建配置", glyph: "add", run: create },
         { id: "delete", label: persisted ? "删除配置" : "丢弃草稿", glyph: "remove", blocked: !draft, run: remove },
-        { id: "copy", label: "复制配置", glyph: "copy", blocked: !persisted, run: copy }
+        { id: "copy", label: "复制配置", glyph: "copy", blocked: !persisted, run: copy },
+        { id: "scan", label: "自动识别项目", glyph: "search", blocked: scanReason !== null, hint: scanReason ?? "自动识别项目", run: () => onScanOpen?.() }
       ];
       const menu = (side, actions) => menuOpen !== side ? null : h("div", {
         key: "menu",
@@ -3065,7 +4045,7 @@ ${confirmOverwriteText({
             className: "rd-icon-button",
             type: "button",
             "data-editor-action": action.id,
-            title: state.readOnly ? ".vscode 目录不可写" : action.label,
+            title: action.id === "scan" ? action.hint ?? action.label : state.readOnly ? ".vscode 目录不可写" : action.label,
             "aria-label": action.label,
             disabled: disabled || action.blocked,
             onClick: action.run
@@ -3078,9 +4058,27 @@ ${confirmOverwriteText({
             blocked: !draft,
             hint: "保存配置后生效",
             run: () => applyEditTo({ hidden: !draft.hidden })
-          }, { ...listActions[1], glyph: "trash" }])
+          }, { ...listActions[1], glyph: "trash" }, listActions[3]])
         ])
       ];
+      if (rows.length > 0) {
+        leftChildren.push(h("div", { key: "scan-entry", className: "rd-editor__scan-entry" }, [
+          h("button", {
+            key: "button",
+            type: "button",
+            className: "rd-button rd-editor__scan-entry-button",
+            "data-role": "editor-scan-entry",
+            disabled: disabled || scanReason !== null,
+            title: scanReason ?? "自动识别项目",
+            onClick: () => onScanOpen?.()
+          }, icon("search"), "自动识别项目"),
+          scanReason !== null ? h("span", {
+            key: "reason",
+            className: "rd-editor__scan-entry-reason",
+            "data-role": "editor-scan-entry-reason"
+          }, scanReason) : null
+        ]));
+      }
       for (const { id, row } of rows) {
         leftChildren.push(h(
           "div",
@@ -3120,7 +4118,6 @@ ${confirmOverwriteText({
         ));
       }
       const rightChildren = [];
-      const banner = bannerOf(state);
       if (banner !== null) {
         rightChildren.push(bannerNodeOf(h, {
           banner,
@@ -3132,6 +4129,13 @@ ${confirmOverwriteText({
           onOverwrite,
           onReselect,
           onSwapReload: () => setReloadConfirm(true)
+        }));
+      }
+      if (importSuccessCount > 0 && banner === null && state.dirty !== true) {
+        rightChildren.push(importSuccessNode(h, {
+          count: importSuccessCount,
+          busy,
+          onDone: () => state.dirty === true ? setCloseConfirm(true) : onClose?.()
         }));
       }
       if (reloadConfirm === true) {
@@ -3196,12 +4200,59 @@ ${confirmOverwriteText({
           onClick: () => onDuplicate(selectedId)
         }, "复制")
       ]));
+      const scanFilterActive = activeScanFilter.trim() !== "";
+      const activeScanGroupOptions = {
+        [SCAN_GROUP_DIMENSION_LANGUAGE]: scanGroupOptions?.[SCAN_GROUP_DIMENSION_LANGUAGE] !== false,
+        [SCAN_GROUP_DIMENSION_FOLDER]: scanGroupOptions?.[SCAN_GROUP_DIMENSION_FOLDER] !== false
+      };
+      const activeCollapsedKeys = scanFilterActive ? Array.isArray(scanFilterCollapsed) ? scanFilterCollapsed : [] : Array.isArray(scanCollapsed) ? scanCollapsed : [];
+      const changeScanGroupOption = (dimension, enabled) => {
+        if (!SCAN_GROUP_DIMENSIONS.includes(dimension)) return;
+        const value = enabled === true;
+        setScanGroupOptions((prev) => {
+          const current = prev ?? {};
+          if (current[dimension] === value) return prev;
+          return { ...current, [dimension]: value };
+        });
+      };
+      const toggleScanGroup = (key) => {
+        if (typeof key !== "string" || key === "" || activeScan === null) return;
+        if (scanFilterActive) {
+          setScanFilterCollapsed((prev) => {
+            const current = Array.isArray(prev) ? prev : [];
+            return current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+          });
+          return;
+        }
+        setScanCollapsed((prev) => {
+          const current = Array.isArray(prev) ? prev : [];
+          return current.includes(key) ? current.filter((item) => item !== key) : [...current, key];
+        });
+      };
+      const scanNode = activeScan ? scanPanelNode(h, {
+        scan: activeScan,
+        groupOptions: activeScanGroupOptions,
+        collapsedKeys: activeCollapsedKeys,
+        onManual: () => {
+          onScanClose?.();
+          create();
+        },
+        onRescan: onScanRescan,
+        onClose: onScanClose,
+        onToggle: onScanToggle,
+        onToggleAll: onScanToggleAll,
+        onFilter: onScanFilter,
+        onImport: onScanImport,
+        onToggleGroup: toggleScanGroup,
+        onGroupOption: changeScanGroupOption,
+        onSelectGroup: onScanGroupToggle
+      }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion || managing ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion || managing ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        h("div", { key: "left", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
         managing ? h(
           "div",
-          { key: "manager", className: "rd-editor__manager", role: "dialog", "aria-modal": true, "aria-label": "管理环境和 SDK" },
+          { key: "manager", className: "rd-editor__manager", inert: scanNode ? true : void 0, role: "dialog", "aria-modal": true, "aria-label": "管理环境和 SDK" },
           h(
             "div",
             { className: "rd-editor__detail-head" },
@@ -3236,7 +4287,8 @@ ${confirmOverwriteText({
               h("button", { type: "button", className: "rd-button", "data-role": "editor-delete-cancel", disabled: busy, onClick: dismissDelete }, "取消")
             )
           )
-        ) : null
+        ) : null,
+        scanNode
       ]);
     };
   }
@@ -8216,10 +9268,11 @@ ${confirmOverwriteText({
         search: "M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 10l4 4",
         clear: "M2 3h12M2 7h8M2 11h4M9 10l5 5M14 10l-5 5",
         restore: "M6 2 2 6l4 4M2 6h8a4 4 0 0 1 0 8H7",
-        reload: "M14 3v4h-4M14 7a6 6 0 1 0-1 5",
+        reload: "M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33",
         close: "M3 3l10 10M13 3 3 13"
       };
-      const toolIcon = (name) => h("svg", {
+      const toolIcon = (name, className) => h("svg", {
+        className,
         width: 16,
         height: 16,
         viewBox: "0 0 16 16",
@@ -8237,6 +9290,7 @@ ${confirmOverwriteText({
       const STYLE_ID2 = "rd-style";
       const ROOT_ATTR = "data-dsh-run-dashboard-root";
       const BALL_SIZE = 44;
+      const BALL_SIDE = { LEFT: "left", RIGHT: "right" };
       const VIEWPORT_MARGIN = 16;
       const PANEL_WIDTH = 760;
       const LIST_MIN_WIDTH = 220;
@@ -8314,6 +9368,7 @@ ${confirmOverwriteText({
 ${root} {
   --rd-bg-panel: var(--dsw-alias-bg-layer-1);
   --rd-bg-subtle: var(--dsw-alias-bg-layer-2);
+  --rd-bg-muted: var(--dsw-alias-bg-module-platform);
   --rd-bg-hover: var(--dsw-alias-interactive-bg-hover);
   --rd-bg-selected: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
   --rd-line: var(--dsw-alias-border-l2);
@@ -8328,11 +9383,38 @@ ${root} {
   --rd-shadow-overlay: var(--dsw-shadow-lv3);
 }
 `;
+      const SCAN_KIND_TONES = [
+        ["node", 142, 70, 38, 64],
+        ["deno", 168, 70, 38, 64],
+        ["python", 214, 72, 42, 68],
+        ["go", 195, 72, 38, 64],
+        ["rust", 18, 72, 36, 58],
+        ["java", 356, 72, 42, 66],
+        ["dotnet", 264, 72, 42, 66],
+        ["php", 288, 71, 42, 66],
+        ["ruby", 334, 72, 42, 66],
+        ["elixir", 310, 70, 42, 66],
+        ["scala", 238, 70, 42, 66],
+        ["dart", 72, 70, 34, 54],
+        ["swift", 40, 72, 36, 58]
+      ];
+      const scanKindTokens = (dark) => SCAN_KIND_TONES.map(([kind, hue, saturation, light, darkLight]) => `  --rd-scan-kind-${kind}: hsl(${hue} ${saturation}% ${dark ? darkLight : light}%);`).join("\n");
+      const SCAN_KIND_TONE_RULES = SCAN_KIND_TONES.map(([kind]) => `.rd-editor__scan-group[data-group-type="language"][data-kind="${kind}"] { --rd-scan-tone: var(--rd-scan-kind-${kind}); }`).join("\n");
       const CSS2 = `
 ${RD_TOKENS(".rd-float-panel")}
 ${RD_TOKENS(".rd-ball, .rd-settings, .rd-settings-block, .rd-menu")}
 ${RD_TOKENS(".rd-editor-overlay")}
 ${RD_TOKENS(".rd-search-modal, .rd-deep")}
+/* 扫描结果的分类识别色与选中蓝：语言色只标识语言，选中蓝不改写主操作按钮色。 */
+.rd-editor-overlay {
+${scanKindTokens(false)}
+  --rd-scan-tone: var(--dsw-alias-label-tertiary);
+  --rd-scan-active: var(--dsw-alias-state-business-primary);
+}
+[data-ds-dark-theme] .rd-editor-overlay {
+${scanKindTokens(true)}
+}
+${SCAN_KIND_TONE_RULES}
 /* ---------- 悬浮球:44px 固定,hairline 描边 + 双层柔和阴影 ---------- */
 .rd-ball {
   position: fixed;
@@ -8481,16 +9563,19 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   padding: 0;
 }
 .rd-float-reload:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-float-reload[data-refresh-hint="true"] svg {
+.rd-float-reload .rd-refresh-glyph {
+  transform-box: view-box;
   transform-origin: center;
+}
+.rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph {
   animation: rd-refresh-attention 2.4s linear infinite;
 }
 @keyframes rd-refresh-attention {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from { transform: rotate(0turn); }
+  to { transform: rotate(1turn); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .rd-float-reload[data-refresh-hint="true"] svg { animation: none; color: var(--rd-accent); }
+  .rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph { animation: none; color: var(--rd-accent); }
 }
 /* 标题栏按 IDEA 工具窗口标题取形态:标题占满左侧并省略,动作区贴右 */
 .rd-float-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -8826,7 +9911,299 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   font-size: 12px;
 }
 .rd-empty--error { color: var(--rd-err); }
-.rd-empty-new { margin-top: 8px; }
+.rd-empty--guide { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; }
+.rd-empty__desc { max-width: 520px; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
+.rd-empty__desc-title { color: var(--rd-text); font-weight: 600; }
+.rd-empty__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
+.rd-empty__actions .rd-button-primary { align-self: auto; }
+.rd-empty-new, .rd-empty-scan { margin: 0; }
+/* 从项目添加运行配置:盖住整个编辑器,结果区自己滚动 */
+.rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
+.rd-editor__scan > .rd-editor__detail-head { flex: none; }
+.rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.rd-editor__scan-subtitle, .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-progress { color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-editor__scan-search { display: flex; align-items: center; gap: 8px; }
+.rd-editor__scan-filter { flex: 1 1 auto; width: auto; height: 32px; }
+.rd-editor__scan-filter:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+  border-color: var(--dsw-alias-state-business-primary);
+}
+.rd-editor__scan .rd-button { min-height: 32px; flex: 0 0 auto; white-space: nowrap; }
+.rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
+.rd-editor__scan-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-scan-active) 6%, transparent);
+}
+.rd-editor__scan-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.rd-editor__scan-filter-scope, .rd-editor__scan-collapse-scope { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-group-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; margin-left: auto; }
+.rd-editor__scan-group-option { font-size: 12px; color: var(--rd-text-2); }
+.rd-editor__scan-group-option .rd-switch__track { width: 34px; height: 19px; }
+.rd-editor__scan-group-option .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
+.rd-editor__scan-group-option input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-editor__scan-group-option input:checked + .rd-switch__track { background: var(--rd-scan-active); opacity: 1; }
+.rd-editor__scan-group-option input:focus-visible + .rd-switch__track { outline: 2px solid var(--rd-scan-active); outline-offset: 1px; }
+.rd-editor__scan-group-option input:disabled + .rd-switch__track { opacity: 0.5; }
+.rd-editor__scan-group-option-label { color: var(--rd-text); }
+.rd-editor .rd-editor__scan :is(button, summary):focus-visible { outline-color: var(--rd-scan-active); }
+.rd-editor__scan-error {
+  color: var(--rd-text);
+  font-size: 12px;
+  white-space: pre-line;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--rd-err) 45%, transparent);
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-err) 8%, transparent);
+}
+.rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
+.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; min-width: 0; }
+.rd-editor__scan-group-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.rd-editor__scan-group-select {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 2px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-editor__scan-group-select--space { cursor: default; }
+.rd-editor__scan-group-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rd-editor__scan-group-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 2px; /* 方形选框的图形圆角 */
+  background: transparent;
+  color: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  transition: background 120ms, border-color 120ms;
+}
+.rd-editor__scan-group-box::after { content: ''; position: absolute; opacity: 0; }
+.rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box,
+.rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box {
+  background: var(--rd-scan-active);
+  border-color: var(--rd-scan-active);
+}
+.rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box::after {
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 1;
+}
+.rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box::after {
+  width: 8px;
+  height: 2px;
+  background: currentColor;
+  opacity: 1;
+}
+.rd-editor__scan-group-checkbox:focus-visible + .rd-editor__scan-group-box {
+  outline: 2px solid var(--rd-scan-active);
+  outline-offset: 2px;
+}
+.rd-editor__scan-group-checkbox:disabled { cursor: not-allowed; }
+.rd-editor__scan-group-checkbox:disabled + .rd-editor__scan-group-box { opacity: 0.5; }
+.rd-editor__scan-group-toggle {
+  display: flex;
+  align-items: flex-start;
+  flex: 1 1 auto;
+  gap: 8px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rd-editor__scan-group-toggle:hover { background: var(--rd-bg-hover); }
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head {
+  background: color-mix(in srgb, var(--rd-scan-tone) 7%, transparent);
+  border-radius: var(--dsw-radius-sm);
+}
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head:hover {
+  background: color-mix(in srgb, var(--rd-scan-tone) 11%, transparent);
+}
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle:hover { background: transparent; }
+.rd-editor__scan-group-arrow { flex: none; display: inline-grid; place-items: center; width: 14px; height: 24px; color: var(--rd-text-2); }
+.rd-editor__scan-group-arrow::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  transition: transform 120ms ease;
+}
+.rd-editor__scan-group-toggle[aria-expanded="false"] .rd-editor__scan-group-arrow::before { transform: rotate(-45deg); }
+.rd-editor__scan-group-glyph {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--rd-text-3);
+}
+.rd-editor__scan-group-glyph svg { display: block; width: 16px; height: 16px; }
+.rd-editor__scan-group-glyph--space { visibility: hidden; }
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle > .rd-editor__scan-group-glyph {
+  background: color-mix(in srgb, var(--rd-scan-tone) 12%, transparent);
+  color: color-mix(in srgb, var(--rd-scan-tone) 88%, var(--rd-text));
+}
+.rd-editor__scan-group-label { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; padding-top: 2px; }
+.rd-editor__scan-group-name { min-width: 0; font-size: 13px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.rd-editor__scan-body > .rd-editor__scan-group > .rd-editor__scan-group-head .rd-editor__scan-group-name { font-size: 14px; }
+.rd-editor__scan-group-meta { color: var(--rd-text-2); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.rd-editor__scan-group-count {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--rd-text-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+.rd-editor__scan-group-items { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
+.rd-editor__scan-group-items[hidden] { display: none; }
+.rd-editor__scan-group-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 8px;
+}
+.rd-editor__scan-group-children::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-left: 1px solid var(--rd-line);
+  pointer-events: none;
+}
+.rd-editor__scan-group-children--capped { padding-left: 0; }
+.rd-editor__scan-group-children--capped::before { display: none; }
+.rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 0; border-radius: var(--dsw-radius-sm); background: color-mix(in srgb, var(--rd-bg-muted) 70%, var(--rd-bg-panel)); color: var(--rd-text); font-size: 12px; }
+label.rd-editor__scan-item { cursor: pointer; }
+label.rd-editor__scan-item:hover { background: var(--rd-bg-hover); }
+label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor: not-allowed; }
+.rd-editor__scan-item-check {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 20px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-editor__scan-item-check--space { cursor: default; }
+.rd-editor__scan-item-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rd-editor__scan-item-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 2px; /* 方形选框的图形圆角 */
+  background: transparent;
+  color: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  transition: background 120ms, border-color 120ms;
+}
+.rd-editor__scan-item-box::after { content: ''; position: absolute; opacity: 0; }
+.rd-editor__scan-item-checkbox:checked + .rd-editor__scan-item-box { background: var(--rd-scan-active); border-color: var(--rd-scan-active); }
+.rd-editor__scan-item-checkbox:checked + .rd-editor__scan-item-box::after {
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 1;
+}
+.rd-editor__scan-item-checkbox:focus-visible + .rd-editor__scan-item-box { outline: 2px solid var(--rd-scan-active); outline-offset: 2px; }
+.rd-editor__scan-item-checkbox:disabled { cursor: not-allowed; }
+.rd-editor__scan-item-checkbox:disabled + .rd-editor__scan-item-box { opacity: 0.5; }
+.rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rd-editor__scan-label { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-editor__scan-badge { flex: none; padding: 0 6px; border: 1px solid var(--rd-line); border-radius: 999px; color: var(--rd-text-2); font-size: 11px; line-height: 16px; }
+.rd-editor__scan-command-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rd-editor__scan-command-prefix { flex: none; color: var(--rd-text-3); font-size: 11px; }
+.rd-editor__scan-command { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--rd-text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
+.rd-editor__scan-foot { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-foot-hint { flex: 1 1 240px; min-width: 0; color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-foot-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.rd-editor__scan-foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
+.rd-editor .rd-editor__banner--success {
+  background: color-mix(in srgb, var(--rd-ok) 12%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--rd-ok) 45%, transparent);
+}
+.rd-editor .rd-editor__banner--success:focus-visible { outline: 2px solid var(--rd-ok); outline-offset: -2px; }
+.rd-editor__scan-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 12px 4px; }
+.rd-editor__scan-entry-button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.rd-editor__scan-entry-reason { color: var(--rd-text-3); font-size: 12px; line-height: 18px; }
+@media (prefers-reduced-motion: reduce) {
+  .rd-editor__scan-group-arrow::before,
+  .rd-editor__scan-group-box,
+  .rd-editor__scan-item-box { transition: none; }
+}
+@media (max-width: 700px) {
+  .rd-editor__scan-body { padding: 12px 16px; }
+  .rd-editor__scan-foot { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .rd-editor__scan-foot-actions { width: 100%; margin-left: 0; }
+}
 /* 右键菜单:radius 6px、4px 内边距、项 24px */
 .rd-menu {
   box-sizing: border-box;
@@ -9442,14 +10819,77 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       );
       const WORKSPACE_HEADER = "x-dsh-workspace-id";
       const seqQuery = (runSeq) => Number.isInteger(runSeq) && runSeq > 0 ? `&runSeq=${runSeq}` : "";
-      const fetchJson = async (path, init, workspaceId = null) => {
+      const requestHeaders = (init, workspaceId = null) => {
         const headers = { "content-type": "application/json", ...init?.headers ?? {} };
         if (currentSessionId !== null) headers[SESSION_HEADER] = currentSessionId;
         if (typeof workspaceId === "string" && workspaceId !== "") headers[WORKSPACE_HEADER] = workspaceId;
         headers[PANEL_HEADER] = PANEL_ID_VALUE;
-        const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers });
+        return headers;
+      };
+      const fetchJson = async (path, init, workspaceId = null) => {
+        const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json();
+      };
+      const fetchScanJson = async (path, init, workspaceId = null, onProgress = null) => {
+        const headers = requestHeaders(init, workspaceId);
+        headers.accept = "application/x-ndjson";
+        const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const contentType = typeof response.headers?.get === "function" ? response.headers.get("content-type") ?? "" : "";
+        if (!contentType.toLowerCase().includes("application/x-ndjson")) return response.json();
+        if (response.body === null || typeof response.body?.getReader !== "function") {
+          throw new Error("流式识别响应不可读取");
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let finalResult;
+        let hasResult = false;
+        let done = false;
+        const consumeLine = (line) => {
+          const text3 = line.trim();
+          if (text3 === "") return;
+          const frame = JSON.parse(text3);
+          if (frame?.kind === "progress") {
+            onProgress?.(frame.progress ?? null);
+            return;
+          }
+          if (frame?.kind === "result") {
+            finalResult = frame.result;
+            hasResult = true;
+          }
+        };
+        try {
+          while (!hasResult) {
+            const step = await reader.read();
+            done = step.done;
+            if (done) break;
+            buffer += decoder.decode(step.value, { stream: true });
+            let newline = buffer.indexOf("\n");
+            while (newline >= 0) {
+              const line = buffer.slice(0, newline);
+              buffer = buffer.slice(newline + 1);
+              consumeLine(line);
+              if (hasResult) break;
+              newline = buffer.indexOf("\n");
+            }
+          }
+          if (!hasResult) {
+            buffer += decoder.decode();
+            if (buffer.trim() !== "") consumeLine(buffer);
+          }
+          if (!hasResult) throw new Error("流式识别响应缺少结果帧");
+          if (!done) await reader.cancel().catch(() => {
+          });
+          return finalResult;
+        } catch (error) {
+          await reader.cancel().catch(() => {
+          });
+          throw error;
+        } finally {
+          reader.releaseLock();
+        }
       };
       function frameStreamUrl({ runId = null, runSeq = null, atByte = null }) {
         const params = new URLSearchParams({ clientId: PANEL_ID_VALUE });
@@ -10895,6 +12335,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           editorState: null,
           editorHost: null,
           editorBusy: false,
+          editorScan: null,
           // 原始日志入口状态:倒计时起点 + 失败原因,只属于当前选中的记录(键是 runId)
           logOpen: openLogInitial(),
           logOpenKey: null,
@@ -10948,6 +12389,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }, []);
         const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
           pageSession.rowDrag?.cancel();
+          if (pageSession.editorScan !== null && pageSession.editorScan !== void 0) {
+            pageSession.editorScan = null;
+            renderEditorOverlayRef.current();
+          }
           const generation = pageGeneration;
           const token = ++pageSession.readToken;
           const readFrames = [];
@@ -11250,6 +12695,183 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         };
         const editorRootRef = useRef(null);
+        const openEditorScanRef = useRef(null);
+        const skippedCountOf = (value) => Array.isArray(value) ? value.length : typeof value === "number" && value > 0 ? Math.floor(value) : 0;
+        const runEditorScan = async ({ keepPrevious = false } = {}) => {
+          const current = pageSession.editorState;
+          if (current === null || current.dirty === true || current.readOnly === true || pageSession.editorBusy === true) return;
+          if (pageSession.editorScan?.loading === true || pageSession.editorScan?.busy === true) return;
+          const bound = current.boundWorkspace;
+          if (!bound) return;
+          const generation = pageGeneration;
+          const previous = pageSession.editorScan;
+          const filter = keepPrevious === true && typeof previous?.filter === "string" ? previous.filter : "";
+          const scan = { loading: true, result: null, selected: /* @__PURE__ */ new Set(), busy: false, error: null, notice: null, filter, progress: null };
+          pageSession.editorScan = scan;
+          renderEditorOverlayRef.current();
+          let result;
+          try {
+            result = await fetchScanJson("/configs/scan", { method: "POST" }, bound.id, (progress) => {
+              if (generation !== pageGeneration || pageSession.editorScan !== scan) return;
+              const latest2 = pageSession.editorState;
+              if (latest2 === null || latest2.boundWorkspace?.id !== bound.id) return;
+              scan.progress = progress;
+              renderEditorOverlayRef.current();
+            });
+          } catch (error) {
+            result = { ok: false, code: "network", reason: String(error?.message ?? error) };
+          }
+          if (generation !== pageGeneration || pageSession.editorScan !== scan) return;
+          const latest = pageSession.editorState;
+          if (latest === null || latest.boundWorkspace?.id !== bound.id) {
+            pageSession.editorScan = null;
+            renderEditorOverlayRef.current();
+            return;
+          }
+          const selectedKeys = keepPrevious === true ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result) : defaultSelectedKeys(result);
+          const retryFailed = keepPrevious === true && previous?.result !== null && previous?.result !== void 0;
+          pageSession.editorScan = result?.ok === true ? { ...scan, loading: false, progress: null, result, selected: new Set(selectedKeys), error: null, notice: null } : {
+            ...scan,
+            loading: false,
+            progress: null,
+            result: retryFailed ? previous.result : null,
+            selected: new Set(retryFailed ? previous.selected ?? [] : []),
+            error: retryFailed ? scanRetryFailureText(result) : scanFailureText(result),
+            notice: null
+          };
+          renderEditorOverlayRef.current();
+        };
+        const openEditorScan = () => runEditorScan();
+        const rescanEditorScan = () => runEditorScan({ keepPrevious: true });
+        openEditorScanRef.current = openEditorScan;
+        const closeEditorScan = () => {
+          const scan = pageSession.editorScan;
+          if (scan === null || scan === void 0 || scan.busy === true) return;
+          pageSession.editorScan = null;
+          renderEditorOverlayRef.current();
+        };
+        const toggleEditorScan = (key, checked) => {
+          const scan = pageSession.editorScan;
+          if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
+          if (typeof key !== "string" || key === "") return;
+          if (!(scan.result?.suggestions ?? []).some((item) => item?.key === key && item.existing !== true)) return;
+          const selected = new Set(scan.selected ?? []);
+          if (checked === true) selected.add(key);
+          else selected.delete(key);
+          pageSession.editorScan = { ...scan, selected, notice: null };
+          renderEditorOverlayRef.current();
+        };
+        const toggleAllEditorScan = (checked) => {
+          const scan = pageSession.editorScan;
+          if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
+          const keys = scanVisibleSelectableKeys(scan.result, scan.filter);
+          if (keys.length === 0) return;
+          const selected = new Set(scan.selected ?? []);
+          for (const key of keys) {
+            if (checked === true) selected.add(key);
+            else selected.delete(key);
+          }
+          pageSession.editorScan = { ...scan, selected, notice: null };
+          renderEditorOverlayRef.current();
+        };
+        const toggleGroupEditorScan = (keys, checked) => {
+          const scan = pageSession.editorScan;
+          if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
+          if (!Array.isArray(keys)) return;
+          const selectable = new Set(scanSelectableKeys(scan.result));
+          const selected = new Set(scan.selected ?? []);
+          const targets = /* @__PURE__ */ new Set();
+          for (const key of keys) {
+            if (typeof key !== "string" || key === "" || targets.has(key) || !selectable.has(key)) continue;
+            targets.add(key);
+          }
+          if (targets.size === 0) return;
+          for (const key of targets) {
+            if (checked === true) selected.add(key);
+            else selected.delete(key);
+          }
+          pageSession.editorScan = { ...scan, selected, notice: null };
+          renderEditorOverlayRef.current();
+        };
+        const filterEditorScan = (value) => {
+          const scan = pageSession.editorScan;
+          if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
+          const filter = typeof value === "string" ? value : "";
+          if (scan.filter === filter) return;
+          pageSession.editorScan = { ...scan, filter };
+          renderEditorOverlayRef.current();
+        };
+        const importEditorScan = async () => {
+          const scan = pageSession.editorScan;
+          const current = pageSession.editorState;
+          if (scan === null || scan === void 0 || scan.loading === true || scan.busy === true) return;
+          if (current === null || current.readOnly === true || pageSession.editorBusy === true) return;
+          const bound = current.boundWorkspace;
+          if (!bound) return;
+          const selectable = new Set((scan.result?.suggestions ?? []).filter((item) => item !== null && typeof item === "object" && typeof item.key === "string" && item.existing !== true).map((item) => item.key));
+          const keys = [...scan.selected ?? []].filter((key) => selectable.has(key));
+          if (keys.length === 0) return;
+          const generation = pageGeneration;
+          const busyScan = { ...scan, busy: true, error: null, notice: null };
+          pageSession.editorScan = busyScan;
+          renderEditorOverlayRef.current();
+          let result;
+          try {
+            result = await fetchJson("/configs/import", { method: "POST", body: JSON.stringify({ keys }) }, bound.id);
+          } catch (error) {
+            result = { ok: false, code: "network", reason: String(error?.message ?? error) };
+          }
+          if (generation !== pageGeneration || pageSession.editorScan !== busyScan) return;
+          const latest = pageSession.editorState;
+          if (latest === null || latest.boundWorkspace?.id !== bound.id) {
+            pageSession.editorScan = null;
+            renderEditorOverlayRef.current();
+            return;
+          }
+          const added = typeof result?.added === "number" && result.added > 0 ? Math.floor(result.added) : 0;
+          let replaced = null;
+          if (added > 0) {
+            const configIds = Array.isArray(result?.configIds) ? result.configIds : [];
+            const configId = typeof configIds[0] === "string" ? configIds[0] : void 0;
+            let opened = null;
+            try {
+              opened = await openConfigEditor({
+                entry: "manage",
+                configId,
+                request: (path, init) => fetchJson(path, init, bound.id)
+              });
+            } catch {
+              opened = null;
+            }
+            if (generation !== pageGeneration || pageSession.editorScan !== busyScan) return;
+            const after = pageSession.editorState;
+            if (after === null || after.boundWorkspace?.id !== bound.id) {
+              pageSession.editorScan = null;
+              renderEditorOverlayRef.current();
+              return;
+            }
+            if (opened?.ok === true) replaced = { ...opened.state, boundWorkspace: bound };
+          }
+          if (result?.ok === true) {
+            if (added > 0) {
+              if (replaced !== null) {
+                pageSession.editorState = { ...replaced, importSuccess: added };
+                pageSession.editorScan = null;
+              } else {
+                pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 个运行配置，但重新打开编辑器失败，请重新打开编辑器` };
+              }
+              renderEditorOverlayRef.current();
+              return;
+            }
+            const skipped = skippedCountOf(result?.skipped);
+            pageSession.editorScan = { ...busyScan, busy: false, notice: skipped > 0 ? `没有新增配置，已跳过 ${skipped} 条` : "没有新增配置" };
+            renderEditorOverlayRef.current();
+            return;
+          }
+          if (replaced !== null) pageSession.editorState = replaced;
+          pageSession.editorScan = { ...busyScan, busy: false, error: scanImportFailureText(result) };
+          renderEditorOverlayRef.current();
+        };
         const renderEditorOverlayRef = useRef(() => {
         });
         renderEditorOverlayRef.current = () => {
@@ -11276,6 +12898,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           editorRootRef.current.render(h(EditorView, {
             state: current,
             busy: pageSession.editorBusy === true,
+            scan: pageSession.editorScan,
+            onScanOpen: () => void openEditorScan(),
+            onScanRescan: () => void rescanEditorScan(),
+            onScanClose: closeEditorScan,
+            onScanToggle: toggleEditorScan,
+            onScanToggleAll: toggleAllEditorScan,
+            onScanGroupToggle: toggleGroupEditorScan,
+            onScanFilter: filterEditorScan,
+            onScanImport: () => void importEditorScan(),
             Manager: SettingsSection,
             onProjectMapping: (body) => fetchJson("/editor/project", { method: "POST", body: JSON.stringify(body) }, current.boundWorkspace.id),
             onRefreshCatalog: async () => {
@@ -11292,7 +12923,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (!now || now.readOnly || pageSession.editorBusy) return;
               const drafts = new Map(now.drafts);
               if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft());
-              pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: "create", saveError: null };
+              pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: "create", saveError: null, importSuccess: 0 };
               renderEditorOverlayRef.current();
             },
             onDelete: deleteEditorConfig,
@@ -11302,7 +12933,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (draft === void 0 || now.selectedId !== configId) return;
               const drafts = new Map(now.drafts);
               drafts.set(configId, applyEdit(draft, patch));
-              pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId) };
+              pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 };
               pageSession.editorRenderQueued = false;
               renderEditorOverlayRef.current();
             },
@@ -11345,6 +12976,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (now === null) return;
               const bound = now.boundWorkspace ?? null;
               pageSession.editorState = null;
+              pageSession.editorScan = null;
               renderEditorOverlayRef.current();
               if (bound !== null) void reloadRef.current(bound);
             },
@@ -11400,6 +13032,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return;
             }
             pageSession.editorState = null;
+            pageSession.editorScan = null;
             pageSession.dropSelected?.();
             await closeEditorAfterWrite(bound, generation);
           } finally {
@@ -11440,6 +13073,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return;
             }
             pageSession.editorState = null;
+            pageSession.editorScan = null;
             pageSession.dropSelected?.();
             await closeEditorAfterWrite(bound, generation);
           } finally {
@@ -11542,6 +13176,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const loaded = pageSession.state.loaded;
           if (loaded === null) return;
           const generation = pageGeneration;
+          pageSession.editorScan = null;
           pageSession.editorBusy = true;
           bump();
           try {
@@ -11571,6 +13206,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const closeEditor = useCallback(async () => {
           const opened = pageSession.editorState;
           pageSession.editorState = null;
+          pageSession.editorScan = null;
           renderEditorOverlayRef.current();
           if (opened === null) return;
           const plan2 = closedEditorPlan({
@@ -12685,7 +14321,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (pageSession.editorState || pageSession.editorBusy || pageSession.deepOpen || pageSession.confirm) return;
               void reload(null, { probe: true });
             }
-          }, toolIcon("reload"), h("span", { className: "rd-accessible-label" }, "重新加载工作区")),
+          }, toolIcon("reload", "rd-refresh-glyph"), h("span", { className: "rd-accessible-label" }, "重新加载工作区")),
           h(
             "span",
             { className: "rd-float-title" },
@@ -12819,17 +14455,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 ]) : null,
                 state.loaded === null ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
                 storeCorrupted ? null : sequenceNodes,
-                emptyState ? h("div", { className: "rd-empty" }, [
-                  storeCorrupted ? null : "当前工作区没有配置",
-                  h("button", {
-                    key: "empty-new",
-                    type: "button",
-                    className: "rd-button rd-empty-new",
-                    "data-role": "empty-new",
-                    disabled: newBlocked !== null,
-                    title: newBlocked ?? void 0,
-                    onClick: () => void openEditor("empty-state")
-                  }, toolIcon("add"), "新建配置")
+                emptyState ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
+                  storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, [
+                    h("strong", { key: "title", className: "rd-empty__desc-title" }, "还没有运行配置。"),
+                    "运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。"
+                  ]),
+                  h("div", { key: "actions", className: "rd-empty__actions" }, [
+                    h("button", {
+                      key: "empty-scan",
+                      type: "button",
+                      className: "rd-button rd-button-primary rd-empty-scan",
+                      "data-role": "empty-scan",
+                      disabled: newBlocked !== null,
+                      title: newBlocked ?? "自动识别当前项目并批量添加运行配置",
+                      onClick: () => {
+                        void (async () => {
+                          await openEditor("empty-state");
+                          if (pageSession.editorState !== null) await openEditorScanRef.current?.();
+                        })();
+                      }
+                    }, toolIcon("search"), "自动识别项目"),
+                    h("button", {
+                      key: "empty-new",
+                      type: "button",
+                      className: "rd-button rd-empty-new",
+                      "data-role": "empty-new",
+                      disabled: newBlocked !== null,
+                      title: newBlocked ?? void 0,
+                      onClick: () => void openEditor("empty-state")
+                    }, toolIcon("add"), "手动新建")
+                  ])
                 ]) : null
               ),
               storeCorrupted ? null : otherNodes,
@@ -12946,18 +14601,35 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         dangerouslySetInnerHTML: { __html: MARK_INNER }
       });
       function defaultBallPosition() {
-        return {
-          x: Math.max(VIEWPORT_MARGIN, window.innerWidth - BALL_SIZE - VIEWPORT_MARGIN),
-          y: Math.max(VIEWPORT_MARGIN, window.innerHeight - BALL_SIZE - VIEWPORT_MARGIN)
-        };
+        const viewport = { width: window.innerWidth, height: window.innerHeight };
+        return snapBall({
+          x: viewport.width,
+          y: viewport.height - BALL_SIZE - VIEWPORT_MARGIN
+        }, viewport, BALL_SIDE.RIGHT);
       }
       function clampBall(pos, viewport = null) {
         const width = viewport === null ? window.innerWidth : viewport.width;
         const height = viewport === null ? window.innerHeight : viewport.height;
+        const half = BALL_SIZE / 2;
+        const minX = width < half ? 0 : -half;
+        const maxX = width < half ? 0 : width - half;
         return {
-          x: Math.min(Math.max(0, pos.x), Math.max(0, width - BALL_SIZE)),
+          x: Math.min(Math.max(minX, pos.x), maxX),
           y: Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE))
         };
+      }
+      function snapSideOf(pos, viewport = null) {
+        const width = viewport === null ? window.innerWidth : viewport.width;
+        return pos.x + BALL_SIZE / 2 < width / 2 ? BALL_SIDE.LEFT : BALL_SIDE.RIGHT;
+      }
+      function snapBall(pos, viewport = null, side = null) {
+        const width = Math.max(0, viewport === null ? window.innerWidth : viewport.width);
+        const height = Math.max(0, viewport === null ? window.innerHeight : viewport.height);
+        const half = BALL_SIZE / 2;
+        const target = side ?? snapSideOf(pos, { width, height });
+        const x = width < half ? 0 : target === BALL_SIDE.LEFT ? -half : width - half;
+        const y = Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE));
+        return { x, y };
       }
       function refitBall(pos) {
         const x = Math.min(Math.max(pos.x, 0), Math.max(0, window.innerWidth - BALL_SIZE));
@@ -13015,11 +14687,48 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const badgeTextOf = (count) => count > 99 ? "99+" : String(count);
       const ballBadgeOf = (data) => storeCorruptedOf(data) !== null ? { unknown: true, count: 0 } : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === "running").length };
       const BALL_PHASE = { INITIAL: "initial", PLACED: "placed" };
-      function ballOnResize(phase, current) {
-        return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : clampBall(current);
+      function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
+        return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : snapBall(current, null, side);
       }
       function ballOnGesture(phase) {
         return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase;
+      }
+      const BALL_STORAGE_KEY = "dsh-run-dashboard:ball-position";
+      function ballStorageOf(win) {
+        try {
+          const host = win === void 0 ? typeof window === "undefined" ? null : window : win;
+          return host?.localStorage ?? null;
+        } catch {
+          return null;
+        }
+      }
+      function readBallPlacement(storage) {
+        if (!storage || typeof storage.getItem !== "function") return null;
+        try {
+          const raw = storage.getItem(BALL_STORAGE_KEY);
+          if (typeof raw !== "string") return null;
+          const saved = JSON.parse(raw);
+          if (saved === null || typeof saved !== "object" || Array.isArray(saved)) return null;
+          if (saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null;
+          if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null;
+          return { x: saved.x, y: saved.y, side: saved.side };
+        } catch {
+          return null;
+        }
+      }
+      function restoreBallPlacement(storage, viewport) {
+        const saved = readBallPlacement(storage);
+        if (saved === null) return null;
+        return { ball: snapBall(saved, viewport, saved.side), side: saved.side };
+      }
+      function writeBallPlacement(storage, ball, side) {
+        if (!storage || typeof storage.setItem !== "function") return false;
+        try {
+          storage.setItem(BALL_STORAGE_KEY, JSON.stringify({ x: ball.x, y: ball.y, side }));
+          return true;
+        } catch {
+          return false;
+        }
       }
       function badgeElementOf(ball, text3) {
         const place = badgePlacementOf(ball, text3);
@@ -13028,14 +14737,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return h("span", { className, "aria-hidden": "true", style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3);
       }
       function RunDashboardRoot() {
+        const ballBootRef = useRef(null);
+        if (ballBootRef.current === null) {
+          const viewport = { width: window.innerWidth, height: window.innerHeight };
+          const restored = restoreBallPlacement(ballStorageOf(), viewport);
+          ballBootRef.current = restored === null ? { ball: defaultBallPosition(), side: BALL_SIDE.RIGHT, placed: false } : { ball: restored.ball, side: restored.side, placed: true };
+        }
+        const ballBoot = ballBootRef.current;
         const [expanded, setExpanded] = useState(false);
-        const [ball, setBall] = useState(defaultBallPosition);
+        const [ball, setBall] = useState(ballBoot.ball);
         const [panelRect, setPanelRect] = useState(null);
-        const ballRef = useRef(ball);
+        const ballRef = useRef(ballBoot.ball);
         const panelRef = useRef(panelRect);
         const panelCommittedRef = useRef(null);
-        const ballCommittedRef = useRef(ball);
-        const ballPhaseRef = useRef(BALL_PHASE.INITIAL);
+        const ballCommittedRef = useRef(ballBoot.ball);
+        const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL);
+        const ballSideRef = useRef(ballBoot.side);
         const suppressClickRef = useRef(0);
         const [runningCount, setRunningCount] = useState(0);
         const [badgeUnknown, setBadgeUnknown] = useState(false);
@@ -13061,6 +14778,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             alive = false;
           };
         }, [expanded]);
+        useEffect(() => {
+          if (ballPhaseRef.current !== BALL_PHASE.PLACED) return;
+          writeBallPlacement(ballStorageOf(), ballCommittedRef.current, ballSideRef.current);
+        }, []);
         const cancelGesture = useCallback((pointerId = null) => {
           if (dragRef.current && (pointerId === null || dragRef.current.pointerId === pointerId)) {
             dragRef.current = null;
@@ -13077,9 +14798,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const onBlur = () => cancelGesture();
           const onResize = () => {
             cancelGesture();
-            ballCommittedRef.current = ballOnResize(ballPhaseRef.current, ballCommittedRef.current);
-            ballRef.current = ballCommittedRef.current;
-            setBall(ballRef.current);
+            if (ballPhaseRef.current === BALL_PHASE.INITIAL) ballSideRef.current = BALL_SIDE.RIGHT;
+            const previous = ballCommittedRef.current;
+            const next = ballOnResize(ballPhaseRef.current, previous, ballSideRef.current);
+            ballCommittedRef.current = next;
+            ballRef.current = next;
+            setBall(next);
+            if (ballPhaseRef.current === BALL_PHASE.PLACED && (next.x !== previous.x || next.y !== previous.y)) {
+              writeBallPlacement(ballStorageOf(), next, ballSideRef.current);
+            }
             if (!expanded || !panelCommittedRef.current) return;
             panelRef.current = fitPanelRect(panelCommittedRef.current);
             setPanelRect(panelRef.current);
@@ -13158,7 +14885,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           dragRef.current = null;
           if (!drag.moved) return;
           ballPhaseRef.current = ballOnGesture(ballPhaseRef.current);
-          ballCommittedRef.current = ballRef.current;
+          const viewport = { width: window.innerWidth, height: window.innerHeight };
+          const side = snapSideOf(ballRef.current, viewport);
+          ballSideRef.current = side;
+          const settled = snapBall(ballRef.current, viewport, side);
+          ballRef.current = settled;
+          ballCommittedRef.current = settled;
+          setBall(settled);
+          writeBallPlacement(ballStorageOf(), settled, side);
           suppressClickRef.current = Date.now();
         }, []);
         const onBallClick = useCallback(() => {
@@ -13378,7 +15112,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           fitPanelRect,
           defaultPanelRect,
           defaultBallPosition,
+          BALL_STORAGE_KEY,
+          ballStorageOf,
+          readBallPlacement,
+          restoreBallPlacement,
+          writeBallPlacement,
           clampBall,
+          snapSideOf,
+          snapBall,
           refitBall,
           badgeSideOf,
           badgePlacementOf,

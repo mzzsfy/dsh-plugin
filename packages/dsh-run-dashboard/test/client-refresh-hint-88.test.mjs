@@ -24,11 +24,27 @@ test('会话切走不显示文字，仅刷新图标缓转，切回停转，重�
   assert.ok(plugin.pageSession.hostWorkspace, JSON.stringify(plugin.ctxTarget))
   assert.equal(spin(), 'true')
   const icon = doc.querySelector('[data-role="reload"] svg')
+  assert.equal(icon.classList.contains('rd-refresh-glyph'), true, '刷新图标单独标记旋转元素')
+  assert.equal(icon.getAttribute('viewBox'), '0 0 16 16')
+  assert.equal(icon.querySelector('path').getAttribute('d'),
+    'M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33',
+    '刷新箭头按 viewBox 中心绘制，避免绕偏心轴晃动')
   const rules = [...doc.styleSheets].flatMap(sheet => [...sheet.cssRules])
   const motion = rules.find(rule => rule.selectorText && rule.style.animation && icon.matches(rule.selectorText))
+  assert.ok(motion !== undefined, '待刷新时刷新图标命中动画规则')
+  assert.match(motion.selectorText, /\.rd-float-reload\[data-refresh-hint="true"\] \.rd-refresh-glyph/, '动画只绑定刷新图标')
   assert.match(motion.style.animation, /\blinear\b.*\binfinite\b/, '待刷新时匀速连续转动')
+  const glyph = rules.find(rule => rule.selectorText === '.rd-float-reload .rd-refresh-glyph')
+  assert.ok(glyph !== undefined, '刷新图标有独立旋转轴规则')
+  assert.equal(glyph.style.getPropertyValue('transform-box'), 'view-box', '旋转按图标坐标系定位')
+  assert.equal(glyph.style.getPropertyValue('transform-origin'), 'center', '旋转轴在图标中心')
   const frames = rules.find(rule => rule.name === 'rd-refresh-attention')
-  assert.deepEqual([...frames.cssRules].map(frame => frame.style.transform), ['rotate(0deg)', 'rotate(360deg)'], '整圈顺转，不在半圈处反向')
+  assert.deepEqual([...frames.cssRules].map(frame => frame.style.transform), ['rotate(0turn)', 'rotate(1turn)'], '整圈顺转，不在半圈处反向')
+  const reduced = rules.find(rule => rule.media?.mediaText?.includes('prefers-reduced-motion')
+    && [...rule.cssRules].some(child => child.selectorText === '.rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph'
+      && child.style.animation === 'none'
+      && child.style.color === 'var(--rd-accent)'))
+  assert.ok(reduced !== undefined, '减少动态效果时停转并改用主题强调色提示')
   assert.equal(doc.querySelector('[data-role="reload"]').disabled, false)
   assert.equal(doc.querySelector('[data-role="reload"]').matches(':hover'), false)
   assert.doesNotMatch(doc.querySelector('.rd-list-pane').textContent, /宿主当前会话已切换|重新加载工作区后生效/)

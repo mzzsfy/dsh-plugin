@@ -2,7 +2,7 @@
 // + accounts 损坏守卫。数据目录经 env 注入临时路径,须在 import src/index.js 之前设置。
 // 通知接线路由测试在 notify.route.test.mjs(独立进程独立数据目录)。
 
-import { test } from 'node:test'
+import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
@@ -13,16 +13,25 @@ import { join } from 'node:path'
 const tempDir = await mkdtemp(join(tmpdir(), 'usage-route-'))
 process.env.DSH_USAGE_PANEL_DATA_DIR = tempDir
 
-const { apply } = await import('../src/index.js')
+const { apply, __test } = await import('../src/index.js')
 
 test.after(async () => {
   delete process.env.DSH_USAGE_PANEL_DATA_DIR
   await rm(tempDir, { recursive: true, force: true })
 })
 
+// 宿主卸载即释放实例:effect 登记的 disposer 在用例结束时统一执行。否则旧实例的
+// 在途读盘会跨到下个用例,撞上刚被 writeFile 截断的同名 accounts.json,读到空串按
+// 损坏把文件备份移走,下一个用例的实例只拿到 ENOENT 的空配置
+const created = []
+afterEach(() => {
+  for (const dispose of created.splice(0).reverse()) dispose()
+})
+
 function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined } = {}) {
   let value = settingsValue
   const routes = new Map()
+  const disposers = []
   // 真实 tick 驱动:timer 桩捕获 interval 回调与周期,供用例手动触发;
   // 旧桩只 void 回调,导致 tick 零覆盖(A1 假绿)
   const intervals = []
@@ -34,13 +43,16 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
     },
   }
   const ctx = {
+    // common-tools 安装读 fiber.entry.options.name;夹具显式带包名,不经预载桩也能跑
+    fiber: { entry: { id: 'usage-panel', options: { name: '@mzzsfy/dsh-usage-panel' } } },
     get(name) {
       if (name === 'settings') return settingsService
       if (name === 'dshIm') return dshIm
       return undefined
     },
     effect(fn) {
-      fn()
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
     },
     inject(deps, fn) {
       // timer 服务桩:模拟宿主 timer 激活后的 interval(返回 disposer 同官方契约)
@@ -57,10 +69,15 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
     webServer: {
       register(route) {
         routes.set(route.path, route.handler)
+        return () => routes.delete(route.path)
       },
     },
   }
-  return { ctx, routes, intervals }
+  const dispose = () => {
+    for (const fn of disposers.splice(0).reverse()) fn()
+  }
+  created.push(dispose)
+  return { ctx, routes, intervals, dispose }
 }
 
 async function waitFor(check, timeoutMs = 3000) {
@@ -111,13 +128,15 @@ function makeReq(method, { origin, contentType, body, host } = {}) {
   return req
 }
 
-async function call(routes, path, req) {
+async function callHandler(handler, req) {
   const res = { status: null, payload: null }
   res.writeHead = (status) => { res.status = status }
   res.end = (text) => { res.payload = JSON.parse(text) }
-  await routes.get(path)(req, res)
+  await handler(req, res)
   return res
 }
+
+const call = (routes, path, req) => callHandler(routes.get(path), req)
 
 test('settings:timer 服务激活时 pollArmed 为 true', async () => {
   const { ctx, routes } = makeCtx({ timerAvailable: true })
@@ -273,6 +292,20 @@ test('accounts:损坏配置文件拒绝一切写入,放回合法文件后才恢�
   assert.equal(save.status, 200, '合法文件恢复后写入恢复')
 })
 
+test('已卸载实例的在途读盘不得备份移走现行配置', async () => {
+  await writeFile(join(tempDir, 'accounts.json'), '{broken', 'utf8')
+  const { ctx, routes, dispose } = makeCtx()
+  apply(ctx)
+  const accountsGet = routes.get('/api/usage-panel/accounts')
+  // 实例刚装上就卸载(宿主热重载/下一个用例),预载读盘仍在途
+  dispose()
+  // 同一次读盘经路由 await 落地,不用等时间:GET 的 ensureConfig 共享同一在途 load
+  const res = await callHandler(accountsGet, makeReq('GET'))
+  assert.equal(res.status, 200)
+  assert.equal(await readFile(join(tempDir, 'accounts.json'), 'utf8'), '{broken', '已卸载实例无权把现行配置当损坏备份移走')
+  await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({ version: 1, accounts: [] }), 'utf8')
+})
+
 test('守卫:content-type 精确匹配,JSON.parse 错误回固定中文', async () => {
   const { ctx, routes } = makeCtx()
   apply(ctx)
@@ -355,4 +388,415 @@ test('读体被客户端中断:以 400 结束,不悬挂', async () => {
   await settled
   assert.equal(res.status, 400)
   assert.match(res.payload.error, /中断/)
+})
+
+test('套餐提供商:OpenCode Go/ZenMux/Ollama/MiMo/OpenKodo 按默认端点查询并解析', async () => {
+  const cases = [
+    {
+      type: 'opencode',
+      id: 'acct-provider-opencode',
+      url: 'https://opencode.ai/zen/go/v1/usage',
+      body: {
+        usage: {
+          rolling: { percent: 10, resetsAt: '2026-12-24T22:00:00.000Z' },
+          weekly: { percent: 20 },
+          monthly: { percent: 30 },
+        },
+      },
+      expected: [['5小时', 10], ['7天', 20], ['月度', 30]],
+    },
+    {
+      type: 'zenmux',
+      id: 'acct-provider-zenmux',
+      url: 'https://zenmux.ai/api/v1/management/subscription/detail',
+      body: {
+        success: true,
+        data: {
+          plan: { tier: 'pro' },
+          quota_5_hour: { usage_percentage: 0.35 },
+          quota_7_day: { usage_percentage: 0.82 },
+        },
+      },
+      expected: [['5小时', 35], ['7天', 82]],
+    },
+    {
+      type: 'ollama',
+      id: 'acct-provider-ollama',
+      url: 'https://ollama.com/api/balance',
+      body: {
+        included: {
+          balance_usd: 4,
+          allowance_usd: 10,
+          period: { until: '2027-01-01T00:00:00.000Z' },
+        },
+      },
+      expected: [['月度', 60]],
+    },
+    {
+      type: 'mimo',
+      id: 'acct-provider-mimo',
+      url: 'https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan',
+      body: {
+        quota: { total_credits: 1000, used_credits: 250 },
+        period: { end_at: '2027-01-01 00:00:00' },
+      },
+      expected: [['本期', 25]],
+    },
+    {
+      type: 'openkodo',
+      id: 'acct-provider-openkodo',
+      url: 'https://api.openkodo.ai/api/plugin/usage',
+      body: {
+        plan: 'Pro',
+        credits_included_micros: 250000000,
+        plan_used_pct: 19.3,
+        window_5h_used_pct: 94.4,
+        window_7d_used_pct: 38.6,
+        resets_5h_at: '2026-11-30T16:11:44Z',
+        resets_7d_at: '0001-01-01T00:00:00Z',
+        period_end: '2026-12-30T10:02:22Z',
+      },
+      expected: [['5小时', 94.4], ['7天', 38.6], ['月度', 19.3]],
+    },
+  ]
+  const original = globalThis.fetch
+  try {
+    for (const item of cases) {
+      await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+        version: 1,
+        accounts: [{ id: item.id, name: '套餐' + item.type, type: item.type, apiKey: 'sk-provider' }],
+      }), 'utf8')
+      const { ctx, routes } = makeCtx()
+      apply(ctx)
+      const calls = []
+      globalThis.fetch = async (url, init = {}) => {
+        calls.push({ url: String(url), init })
+        return { ok: true, status: 200, text: async () => JSON.stringify(item.body) }
+      }
+      const res = await call(routes, '/api/usage-panel/query', makeReq('POST', {
+        origin: 'http://localhost:3000',
+        contentType: 'application/json',
+        body: JSON.stringify({ id: item.id }),
+      }))
+      assert.equal(res.status, 200, item.type + ' 查询请求失败: ' + JSON.stringify(res.payload))
+      assert.equal(res.payload.ok, true, item.type + ' 查询应成功')
+      assert.equal(calls.length, 1, item.type + ' 应请求一次')
+      assert.equal(calls[0].url, item.url, item.type + ' 默认端点不符')
+      assert.equal(calls[0].init.method, 'GET', item.type + ' 必须使用 GET')
+      assert.equal(calls[0].init.headers.Authorization, 'Bearer sk-provider', item.type + ' 必须使用 Bearer Key')
+      assert.deepEqual(
+        res.payload.account.last.reading.windows.map((win) => [win.label, win.utilization]),
+        item.expected,
+        item.type + ' 窗口读数不符',
+      )
+    }
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('套餐提供商:Command Code 按控制面四步查询并解析窗口', async () => {
+  const original = globalThis.fetch
+  try {
+    await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+      version: 1,
+      accounts: [{
+        id: 'acct-provider-commandcode',
+        name: 'Command Code',
+        type: 'commandcode',
+        apiKey: 'sk-command',
+      }],
+    }), 'utf8')
+    const { ctx, routes } = makeCtx()
+    apply(ctx)
+    const bodies = [
+      { success: true, user: { id: 'u-1' }, org: { id: 'org-1' } },
+      {
+        credits: {
+          monthlyCredits: 70,
+          purchasedCredits: 0,
+          freeCredits: 0,
+        },
+        windowLimits: {
+          limited: true,
+          fiveHour: { used: 0, cap: 14, resetAt: 0 },
+          weekly: { used: 0, cap: 35, resetAt: 0 },
+        },
+      },
+      {
+        success: true,
+        data: {
+          status: 'active',
+          currentPeriodStart: '2026-09-13T01:01:27.000Z',
+          currentPeriodEnd: '2026-10-13T01:01:27.000Z',
+          planId: 'individual-goat',
+        },
+      },
+      { totalCost: 0, periodBasis: 'billing-period' },
+    ]
+    const calls = []
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url: String(url), init })
+      const body = bodies[calls.length - 1]
+      if (body === undefined) throw new Error('Unexpected Command Code request')
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) }
+    }
+
+    const res = await call(routes, '/api/usage-panel/query', makeReq('POST', {
+      origin: 'http://localhost:3000',
+      contentType: 'application/json',
+      body: JSON.stringify({ id: 'acct-provider-commandcode' }),
+    }))
+    assert.equal(res.status, 200)
+    assert.equal(res.payload.ok, true)
+    assert.deepEqual(calls.map((item) => item.url), [
+      'https://api.commandcode.ai/alpha/whoami?limits=1',
+      'https://api.commandcode.ai/alpha/billing/credits?orgId=org-1',
+      'https://api.commandcode.ai/alpha/billing/subscriptions?orgId=org-1',
+      'https://api.commandcode.ai/alpha/usage/summary?since=2026-09-13T01%3A01%3A27.000Z&orgId=org-1',
+    ])
+    for (const item of calls) {
+      assert.equal(item.init.method, 'GET')
+      assert.equal(item.init.headers.Authorization, 'Bearer sk-command')
+      assert.equal(item.init.headers.Accept, 'application/json')
+    }
+    assert.deepEqual(
+      res.payload.account.last.reading.windows.map((win) => [win.label, win.utilization, win.resetsAt]),
+      [
+        ['5小时', 0, null],
+        ['7天', 0, null],
+        ['月度', 0, '2026-10-13T01:01:27.000Z'],
+      ],
+    )
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('套餐提供商:Command Code 推理后缀基础地址归一为控制面根地址', () => {
+  assert.equal(
+    __test.commandCodeBase({ baseUrl: 'https://api.commandcode.ai/provider' }),
+    'https://api.commandcode.ai',
+  )
+  assert.equal(
+    __test.commandCodeBase({ baseUrl: 'https://api.commandcode.ai/provider/v1/' }),
+    'https://api.commandcode.ai',
+  )
+  assert.equal(__test.commandCodeBase({ baseUrl: '' }), 'https://api.commandcode.ai')
+  assert.throws(() => __test.commandCodeBase({ baseUrl: 'not a url' }), /基础地址无效/)
+})
+
+test('套餐提供商:火山方舟 Coding Plan 用 AK/SK 签名 POST 并解析窗口', async () => {
+  const original = globalThis.fetch
+  try {
+    await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+      version: 1,
+      accounts: [{
+        id: 'acct-provider-volcengine',
+        name: '火山方舟',
+        type: 'volcengine',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/coding',
+        apiKey: 'AKLTtest',
+        apiSecret: 'secretkey',
+      }],
+    }), 'utf8')
+    const { ctx, routes } = makeCtx()
+    apply(ctx)
+    const calls = []
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url: String(url), init })
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          ResponseMetadata: { RequestId: 'req-1' },
+          Result: {
+            Status: 'Running',
+            QuotaUsage: [
+              { Level: 'session', Percent: 0, ResetTimestamp: -1 },
+              { Level: 'weekly', Percent: 1.672568, ResetTimestamp: 1782057600 },
+              { Level: 'monthly', Percent: 0.836284, ResetTimestamp: 1784303999 },
+            ],
+          },
+        }),
+      }
+    }
+
+    const res = await call(routes, '/api/usage-panel/query', makeReq('POST', {
+      origin: 'http://localhost:3000',
+      contentType: 'application/json',
+      body: JSON.stringify({ id: 'acct-provider-volcengine' }),
+    }))
+    assert.equal(res.status, 200)
+    assert.equal(res.payload.ok, true)
+    assert.equal(calls.length, 1)
+    const requestUrl = new URL(calls[0].url)
+    assert.equal(requestUrl.origin + requestUrl.pathname, 'https://open.volcengineapi.com/')
+    assert.equal(requestUrl.searchParams.get('Action'), 'GetCodingPlanUsage')
+    assert.equal(requestUrl.searchParams.get('Region'), 'cn-beijing')
+    assert.equal(requestUrl.searchParams.get('Version'), '2024-01-01')
+    assert.equal(calls[0].init.method, 'POST')
+    assert.equal(calls[0].init.headers['Content-Type'], 'application/json; charset=utf-8')
+    assert.equal(
+      calls[0].init.headers['X-Content-Sha256'],
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    )
+    assert.match(calls[0].init.headers['X-Date'], /^\d{8}T\d{6}Z$/)
+    assert.match(
+      calls[0].init.headers.Authorization,
+      /^HMAC-SHA256 Credential=AKLTtest\/\d{8}\/cn-beijing\/ark\/request, SignedHeaders=host;x-date;x-content-sha256;content-type, Signature=[0-9a-f]{64}$/,
+    )
+    assert.equal(calls[0].init.body, undefined)
+    assert.deepEqual(
+      res.payload.account.last.reading.windows.map((win) => [win.label, win.utilization]),
+      [['5小时', 0], ['7天', 1.6726], ['月度', 0.8363]],
+    )
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('套餐提供商:火山方舟错误信封可读、脱敏,空错误信封不误报', async () => {
+  const original = globalThis.fetch
+  try {
+    await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+      version: 1,
+      accounts: [{
+        id: 'acct-provider-volc-error',
+        name: '火山方舟错误',
+        type: 'volcengine',
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/coding',
+        apiKey: 'AKLTtest',
+        apiSecret: 'secretkey',
+      }],
+    }), 'utf8')
+    const { ctx, routes } = makeCtx()
+    apply(ctx)
+    const query = () => call(routes, '/api/usage-panel/query', makeReq('POST', {
+      origin: 'http://localhost:3000',
+      contentType: 'application/json',
+      body: JSON.stringify({ id: 'acct-provider-volc-error' }),
+    }))
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        ResponseMetadata: { Error: { Code: 'InvalidAuthorization', Message: 'bad signature AKLTtest secretkey' } },
+      }),
+    })
+    const errored = await query()
+    assert.equal(errored.status, 200)
+    assert.equal(errored.payload.ok, false)
+    assert.match(errored.payload.account.last.error, /火山方舟接口返回错误/)
+    assert.match(errored.payload.account.last.error, /InvalidAuthorization/)
+    assert.doesNotMatch(JSON.stringify(errored.payload), /AKLTtest|secretkey/)
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ Error: { Code: 'AccessDenied', Message: 'denied' } }),
+    })
+    const topError = await query()
+    assert.equal(topError.payload.ok, false)
+    assert.match(topError.payload.account.last.error, /AccessDenied/)
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        ResponseMetadata: { Error: {} },
+        Result: { QuotaUsage: [{ Level: 'session', Percent: 12.5, ResetTimestamp: 0 }] },
+      }),
+    })
+    const emptyError = await query()
+    assert.equal(emptyError.payload.ok, true)
+    assert.deepEqual(
+      emptyError.payload.account.last.reading.windows,
+      [{ label: '5小时', utilization: 12.5, resetsAt: null }],
+    )
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('套餐提供商:Command Code 顶层错误响应中止后续请求', async () => {
+  const original = globalThis.fetch
+  try {
+    await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+      version: 1,
+      accounts: [{
+        id: 'acct-provider-commandcode-error',
+        name: 'Command Code 错误',
+        type: 'commandcode',
+        apiKey: 'sk-command',
+      }],
+    }), 'utf8')
+    const { ctx, routes } = makeCtx()
+    apply(ctx)
+    const calls = []
+    globalThis.fetch = async (url) => {
+      calls.push(String(url))
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ error: { message: 'denied' } }),
+      }
+    }
+    const res = await call(routes, '/api/usage-panel/query', makeReq('POST', {
+      origin: 'http://localhost:3000',
+      contentType: 'application/json',
+      body: JSON.stringify({ id: 'acct-provider-commandcode-error' }),
+    }))
+    assert.equal(res.status, 200)
+    assert.equal(res.payload.ok, false)
+    assert.match(res.payload.account.last.error, /denied/)
+    assert.equal(calls.length, 1)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('账号保存换凭据或切平台后旧 last.error 不泄漏旧凭据', async () => {
+  const oldSame = 'legacy-same-type-credential-0001'
+  const oldCross = 'legacy-cross-type-credential-0002'
+  await writeFile(join(tempDir, 'accounts.json'), JSON.stringify({
+    version: 1,
+    accounts: [
+      {
+        id: 'acct-last-same', name: '同平台换 Key', type: 'kimi', apiKey: oldSame,
+        last: { ok: false, error: '上游拒绝 ' + oldSame, queriedAt: 1 },
+      },
+      {
+        id: 'acct-last-cross', name: '跨平台换 Key', type: 'kimi', apiKey: oldCross,
+        last: { ok: false, error: '上游拒绝 ' + oldCross, queriedAt: 1 },
+      },
+    ],
+  }), 'utf8')
+  const { ctx, routes } = makeCtx()
+  apply(ctx)
+  const before = await call(routes, '/api/usage-panel/accounts', makeReq('GET'))
+  assert.equal(before.status, 200)
+  assert.equal(before.payload.accounts.length, 2)
+  const payload = {
+    accounts: before.payload.accounts.map((account) => account.id === 'acct-last-same'
+      ? { ...account, apiKey: 'fresh-same-type-credential' }
+      : { ...account, type: 'deepseek', apiKey: 'fresh-cross-type-credential' }),
+    revision: before.payload.revision,
+  }
+  const saved = await call(routes, '/api/usage-panel/accounts', makeReq('POST', {
+    origin: 'http://localhost:3000',
+    contentType: 'application/json',
+    body: payload,
+  }))
+  assert.equal(saved.status, 200, JSON.stringify(saved.payload))
+  assert.equal(JSON.stringify(saved.payload).includes(oldSame), false)
+  assert.equal(JSON.stringify(saved.payload).includes(oldCross), false)
+  const after = await call(routes, '/api/usage-panel/accounts', makeReq('GET'))
+  assert.equal(after.status, 200)
+  assert.equal(JSON.stringify(after.payload).includes(oldSame), false)
+  assert.equal(JSON.stringify(after.payload).includes(oldCross), false)
+  const disk = JSON.parse(await readFile(join(tempDir, 'accounts.json'), 'utf8'))
+  assert.equal(JSON.stringify(disk).includes(oldSame), false)
+  assert.equal(JSON.stringify(disk).includes(oldCross), false)
 })

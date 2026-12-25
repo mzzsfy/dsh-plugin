@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-usage-panel',
   factory(require) {
     const React = require('react')
-    const { useState, useEffect, useRef } = React
+    const { useState, useEffect, useRef, useMemo } = React
 
     // 公共依赖 @mzzsfy/dsh-common-tools:总线订阅与 toast 均为硬消费(页内通知
     // 数据刷新唯一通道;模块表缺失即本 client factory 抛错,由装载层判定失败,
@@ -134,6 +134,26 @@ window.__ModuleLoader__.load({
         },
       }
     }
+    // 账号排序:拖到目标卡上/下半区决定插到其前/后;无变化或非法输入返回 null
+    function reorderAccounts(list, fromId, toId, after) {
+      if (!Array.isArray(list)) return null
+      const fromIndex = list.findIndex((item) => item.id === fromId)
+      const targetIndex = list.findIndex((item) => item.id === toId)
+      if (fromIndex < 0 || targetIndex < 0 || fromIndex === targetIndex) return null
+      const next = list.slice()
+      const [moved] = next.splice(fromIndex, 1)
+      const insertIndex = next.findIndex((item) => item.id === toId)
+      next.splice(after ? insertIndex + 1 : insertIndex, 0, moved)
+      return next.every((item, index) => item.id === list[index].id) ? null : next
+    }
+    // 键盘排序:与目标偏移位交换;越界、非法偏移或无效 id 返回 null
+    function moveAccountBy(list, id, offset) {
+      if (!Array.isArray(list) || !Number.isInteger(offset) || offset === 0) return null
+      const fromIndex = list.findIndex((item) => item.id === id)
+      const targetIndex = fromIndex + offset
+      if (fromIndex < 0 || targetIndex < 0 || targetIndex >= list.length) return null
+      return reorderAccounts(list, id, list[targetIndex].id, offset > 0)
+    }
     // 详情对话框可访问性属性:模态语义 + 标题关联 + 可编程聚焦
     const detailDialogA11y = (titleId) => ({
       role: 'dialog',
@@ -179,13 +199,33 @@ window.__ModuleLoader__.load({
     const DAY_MS = 24 * HOUR_MS
     const PERCENT_BASE = 100
     const PCT_BASE = 100
-    const TREND_PAD = { left: 38, right: 8, top: 10, bottom: 20 }
+    const TREND_PAD = { left: 46, right: 8, top: 10, bottom: 22 }
     const TREND_CURRENCY_SYMBOLS = { CNY: '¥', USD: '$', EUR: '€' }
     const WINDOW_DURATION_MS = { '5h': 5 * HOUR_MS, '7d': 7 * DAY_MS }
     const SEQUENCE_WINDOW_LABELS = { '5h': '5小时', '7d': '7天' }
+    const QUOTA_TREND_SUFFIXES = ['5h', '7d']
+    const BALANCE_SEQUENCE_PREFIX = 'balance:'
     const FORECAST_MIN_SLOPE_PCT_PER_HOUR = 0.05
     const FORECAST_MIN_OBSERVATION_HOURS = 1
     const BALANCE_FLAT_PER_DAY = 0.005
+    const BALANCE_SUM_EPSILON = 1e-9
+    const TREND_FLAT_RANGE_RATIO = 0.02
+    const TREND_TICK_PRECISION = 10
+    const TREND_TICK_PIXELS = 18
+    const TREND_TICK_MIN_INTERVALS = 3
+    const TREND_TICK_MAX_INTERVALS = 6
+    const TREND_X_TICK_LIMIT = 5
+    const TREND_RANGE_ORDER = ['6h', '24h', '7d', '30d']
+    const TREND_RANGE_MS = { '6h': 6 * HOUR_MS, '24h': DAY_MS, '7d': 7 * DAY_MS, '30d': 30 * DAY_MS }
+    const TREND_RANGE_LABELS = { '6h': '6 小时', '24h': '24 小时', '7d': '7 天', '30d': '30 天' }
+    const TREND_SERIES_RANGES = {
+      '5h': ['6h', '24h', '7d'],
+      '7d': ['24h', '7d', '30d'],
+      balance: ['24h', '7d', '30d'],
+    }
+    const TREND_PLACEMENT_RESERVE = 16
+    const TREND_TIP_MIN_PCT = 22
+    const TREND_TIP_MAX_PCT = 78
 
     // 读数只接受有限数值;null/空串/布尔不参与计算,避免 Number(null)=0 伪造数据
     function trendNumber(value) {
@@ -195,6 +235,172 @@ window.__ModuleLoader__.load({
         return Number.isFinite(parsed) ? parsed : null
       }
       return null
+    }
+
+    // 余额序列是否含非 0 有效值:全零或仅无效点的序列不成图,也不输出全零币种预测
+    function hasNonzeroBalancePoint(points) {
+      return Array.isArray(points) && points.some((point) => {
+        const value = trendNumber(point && point.v)
+        return value !== null && value !== 0
+      })
+    }
+
+    function rangeOptionsOfSuffix(suffix) {
+      if (suffix === '5h') return TREND_SERIES_RANGES['5h']
+      if (suffix === '7d') return TREND_SERIES_RANGES['7d']
+      return TREND_SERIES_RANGES.balance
+    }
+
+    // 弹层范围选项取所有可见序列留存期的交集
+    function trendRangeOptions(suffixes) {
+      const list = Array.isArray(suffixes) ? suffixes : []
+      if (list.length === 0) return TREND_SERIES_RANGES.balance.slice()
+      let options = TREND_RANGE_ORDER.slice()
+      for (const suffix of list) {
+        const supported = rangeOptionsOfSuffix(suffix)
+        options = options.filter((range) => supported.includes(range))
+      }
+      return options
+    }
+
+    // 先按时间重排,范围过滤以最新采样点为终点,避免停止采样后窗口变空
+    function filterTrendPoints(points, range) {
+      const list = (Array.isArray(points) ? points : [])
+        .filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
+        .sort((left, right) => left.t - right.t)
+      if (range === 'all' || list.length === 0) return list
+      const span = TREND_RANGE_MS[range]
+      if (!span) return list
+      const end = list[list.length - 1].t
+      return list.filter((point) => point.t >= end - span)
+    }
+
+    function niceStep(raw) {
+      if (!Number.isFinite(raw) || raw <= 0) return 1
+      const magnitude = Math.pow(10, Math.floor(Math.log10(raw)))
+      const normalized = raw / magnitude
+      const factor = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10
+      return factor * magnitude
+    }
+
+    // 刻度按 1/2/5 步长扩到整齐边界;等值序列向上下各扩固定比例
+    function niceTickValues(min, max, targetCount) {
+      let lower = Number(min)
+      let upper = Number(max)
+      if (!Number.isFinite(lower) || !Number.isFinite(upper)) return []
+      if (lower > upper) {
+        const swap = lower
+        lower = upper
+        upper = swap
+      }
+      if (lower === upper) {
+        const offset = Math.abs(lower) > 0 ? Math.abs(lower) * TREND_FLAT_RANGE_RATIO : 1
+        lower -= offset
+        upper += offset
+      }
+      const target = Number.isFinite(targetCount) && targetCount > 1 ? targetCount : 5
+      const step = niceStep((upper - lower) / target)
+      const first = Math.floor(lower / step) * step
+      const last = Math.ceil(upper / step) * step
+      const count = Math.round((last - first) / step)
+      const ticks = []
+      for (let index = 0; index <= count; index += 1) {
+        const value = Number((first + index * step).toFixed(TREND_TICK_PRECISION))
+        ticks.push(Object.is(value, -0) ? 0 : value)
+      }
+      return ticks
+    }
+
+    function axisDigitsOf(step) {
+      if (!Number.isFinite(step) || step <= 0 || step >= 1) return 0
+      return Math.min(TREND_TICK_PRECISION, Math.ceil(-Math.log10(step)))
+    }
+
+    function formatAxisValue(value, unit, step) {
+      const number = trendNumber(value)
+      if (number === null) return '—'
+      const kind = unit && unit.kind ? unit.kind : 'number'
+      const digits = axisDigitsOf(step)
+      if (kind === 'pct') return number.toFixed(digits) + '%'
+      if (kind === 'count') return String(Math.round(number))
+      if (kind === 'money') {
+        return (number < 0 ? '-' : '') + (unit.symbol || '') + Math.abs(number).toFixed(digits)
+      }
+      return trimNumber(number, digits)
+    }
+
+    // 余额按当前币种金额;额度阈值统一用利用率,计数序列换算成对应剩余额度
+    function thresholdMarkerOf(unit, notify) {
+      const target = unit && typeof unit === 'object' ? unit : {}
+      const config = notify && typeof notify === 'object' ? notify : {}
+      if (config.enabled !== true) return null
+      if (target.kind === 'money') {
+        const value = trendNumber(config.balanceThreshold)
+        if (value === null) return null
+        return {
+          value,
+          label: '阈值 ' + (value < 0 ? '-' : '') + (target.symbol || '') + trimNumber(Math.abs(value), 2),
+        }
+      }
+      const pct = trendNumber(config.quotaThresholdPct)
+      if (pct === null) return null
+      if (target.kind === 'pct') return { value: pct, label: '阈值 ' + trimNumber(pct, 2) + '%' }
+      if (target.kind === 'count') {
+        const limit = trendNumber(target.limit)
+        if (limit === null || limit <= 0) return null
+        const value = Number((limit * (1 - pct / PERCENT_BASE)).toFixed(TREND_TICK_PRECISION))
+        return {
+          value,
+          label: '阈值 ' + trimNumber(pct, 2) + '%(剩余 ' + trimNumber(value, 2) + ')',
+        }
+      }
+      return null
+    }
+
+    // 币种归一与 host 半区 currency.mjs 同口径
+    function normalizeCurrency(value, fallback = 'USD') {
+      const text = typeof value === 'string' ? value.trim() : ''
+      return text.length > 0 ? text.toUpperCase() : fallback
+    }
+
+    function currencySymbolOf(currency) {
+      return Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, currency)
+        ? TREND_CURRENCY_SYMBOLS[currency]
+        : currency + ' '
+    }
+
+    function balanceSuffix(currency) {
+      return BALANCE_SEQUENCE_PREFIX + normalizeCurrency(currency)
+    }
+
+    function balanceCurrencyOfSuffix(suffix) {
+      if (typeof suffix !== 'string' || !suffix.startsWith(BALANCE_SEQUENCE_PREFIX)) return null
+      const currency = suffix.slice(BALANCE_SEQUENCE_PREFIX.length)
+      return currency.length > 0 ? currency : null
+    }
+
+    // 余额条目展示顺序固定;零可用余额不展示,同币种保持上游相对顺序
+    function balanceEntriesOf(reading) {
+      const entries = reading && Array.isArray(reading.entries) ? reading.entries : []
+      return entries
+        .filter((entry) => entry !== null && typeof entry === 'object')
+        .filter((entry) => availableAmountOf(entry) !== 0)
+        .sort((left, right) => normalizeCurrency(left.currency).localeCompare(normalizeCurrency(right.currency)))
+    }
+
+    // 余额按归一币种求和;顺序固定,与上游 entries 顺序无关
+    function balanceAmountsByCurrency(reading) {
+      const totals = new Map()
+      for (const entry of reading && Array.isArray(reading.entries) ? reading.entries : []) {
+        if (!entry) continue
+        const value = availableAmountOf(entry)
+        if (value === null) continue
+        const currency = normalizeCurrency(entry.currency)
+        totals.set(currency, (totals.get(currency) || 0) + value)
+      }
+      return [...totals.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([currency, value]) => ({ currency, value }))
     }
 
     // 序列值 -> 利用率百分比。pct 口径原值即百分比;count 口径右侧额按 limit 换算。
@@ -218,6 +424,22 @@ window.__ModuleLoader__.load({
       return points[index]
     }
 
+    function nearestTrendIndex(points, x) {
+      if (!Array.isArray(points) || points.length === 0 || !Number.isFinite(x)) return null
+      let nearest = null
+      let nearestDistance = Infinity
+      for (let index = 0; index < points.length; index += 1) {
+        const pointX = points[index] && points[index].x
+        if (!Number.isFinite(pointX)) continue
+        const distance = Math.abs(pointX - x)
+        if (distance < nearestDistance) {
+          nearest = index
+          nearestDistance = distance
+        }
+      }
+      return nearest
+    }
+
     function computeDiffSeries(points) {
       const series = []
       for (let index = 1; index < points.length; index += 1) {
@@ -239,7 +461,7 @@ window.__ModuleLoader__.load({
       return { min, max }
     }
 
-    // 趋势几何:series -> SVG 坐标 + 三档 Y 轴 + 首中尾 X 轴;差值模式强制零点入域
+    // 趋势几何:series -> SVG 坐标 + 整齐 Y 轴刻度 + 最多五个 X 轴时间刻度;差值模式强制零点入域
     function computeTrendGeometry(points, mode, width, height, pad) {
       if (!Array.isArray(points)) return null
       const usable = points.filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
@@ -260,32 +482,56 @@ window.__ModuleLoader__.load({
         min = Math.min(min, 0)
         max = Math.max(max, 0)
       }
-      if (min === max) {
-        const offset = Math.abs(min) > 0 ? Math.abs(min) * 0.1 : 1
-        min -= offset
-        max += offset
-      }
+      if (mode !== 'diff' && min === 0 && max === 0) max = 1
+      const tickIntervals = Math.max(
+        TREND_TICK_MIN_INTERVALS,
+        Math.min(TREND_TICK_MAX_INTERVALS, Math.round(plotHeight / TREND_TICK_PIXELS)),
+      )
+      const tickValues = niceTickValues(min, max, tickIntervals)
+      if (tickValues.length < 2) return null
+      min = tickValues[0]
+      max = tickValues[tickValues.length - 1]
       const yOf = (value) => plotTop + ((max - value) / (max - min)) * plotHeight
-      const stepX = plotWidth / (series.length - 1)
+      const firstTime = series[0].t
+      const lastTime = series[series.length - 1].t
+      const timeSpan = lastTime - firstTime
+      const xOf = (t, index) => timeSpan > 0
+        ? plotLeft + ((t - firstTime) / timeSpan) * plotWidth
+        : plotLeft + (index / (series.length - 1)) * plotWidth
       const plotted = series.map((point, index) => ({
-        x: plotLeft + index * stepX,
+        x: xOf(point.t, index),
         y: yOf(trendNumber(point.v)),
         v: trendNumber(point.v),
         t: point.t,
         index,
       }))
-      const midIndex = Math.floor((series.length - 1) / 2)
-      const xTicks = [{ t: series[0].t, x: plotLeft, anchor: 'start' }]
-      if (series.length >= 3) {
-        xTicks.push({ t: series[midIndex].t, x: plotLeft + plotWidth / 2, anchor: 'middle' })
+      const xTickCount = Math.min(TREND_X_TICK_LIMIT, series.length)
+      const xTicks = []
+      if (timeSpan > 0) {
+        for (let tickIndex = 0; tickIndex < xTickCount; tickIndex += 1) {
+          const fraction = xTickCount === 1 ? 0 : tickIndex / (xTickCount - 1)
+          xTicks.push({
+            t: firstTime + timeSpan * fraction,
+            x: plotLeft + fraction * plotWidth,
+            anchor: tickIndex === 0 ? 'start' : tickIndex === xTickCount - 1 ? 'end' : 'middle',
+          })
+        }
+      } else {
+        for (let tickIndex = 0; tickIndex < xTickCount; tickIndex += 1) {
+          const seriesIndex = Math.round((tickIndex * (series.length - 1)) / (xTickCount - 1))
+          xTicks.push({
+            t: series[seriesIndex].t,
+            x: xOf(series[seriesIndex].t, seriesIndex),
+            anchor: tickIndex === 0 ? 'start' : tickIndex === xTickCount - 1 ? 'end' : 'middle',
+          })
+        }
       }
-      xTicks.push({ t: series[series.length - 1].t, x: plotLeft + plotWidth, anchor: 'end' })
       return {
         width,
         height,
         plot: { left: plotLeft, top: plotTop, width: plotWidth, height: plotHeight },
         points: plotted,
-        yTicks: [max, (min + max) / 2, min].map((value) => ({ value, y: yOf(value) })),
+        yTicks: tickValues.slice().reverse().map((value) => ({ value, y: yOf(value) })),
         xTicks,
         zeroY: mode === 'diff' ? yOf(0) : null,
         min,
@@ -300,19 +546,15 @@ window.__ModuleLoader__.load({
 
     // 序列单位:余额按币种,额度窗口有 remaining+limit 按计数,否则按利用率百分比
     function unitOfSequence(reading, suffix) {
-      if (!reading || typeof reading !== 'object') return { kind: 'number' }
-      if (suffix === 'balance') {
-        const entry = Array.isArray(reading.entries) ? reading.entries[0] : null
-        if (!entry) return { kind: 'number' }
-        const currency = typeof entry.currency === 'string' && entry.currency.length > 0 ? entry.currency : 'USD'
+      const balanceCurrency = balanceCurrencyOfSuffix(suffix)
+      if (balanceCurrency !== null) {
         return {
           kind: 'money',
-          currency,
-          symbol: Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, currency)
-            ? TREND_CURRENCY_SYMBOLS[currency]
-            : currency + ' ',
+          currency: balanceCurrency,
+          symbol: currencySymbolOf(balanceCurrency),
         }
       }
+      if (!reading || typeof reading !== 'object') return { kind: 'number' }
       const label = SEQUENCE_WINDOW_LABELS[suffix]
       const windows = Array.isArray(reading.windows) ? reading.windows : []
       const window = label === undefined ? null : windows.find((item) => item && item.label === label)
@@ -320,6 +562,26 @@ window.__ModuleLoader__.load({
       const remaining = window === null || window === undefined ? null : trendNumber(window.remaining)
       if (limit !== null && limit > 0 && remaining !== null) return { kind: 'count', limit }
       return { kind: 'pct' }
+    }
+
+    // 趋势序列列表:额度窗口固定在前,余额按币种各成一图并排序,无点数或历史全零的余额序列不成图
+    function trendSequenceList(sequences) {
+      const source = sequences && typeof sequences === 'object' ? sequences : {}
+      const list = []
+      for (const suffix of QUOTA_TREND_SUFFIXES) {
+        const points = source[suffix] && source[suffix].points
+        if (Array.isArray(points) && points.length > 0) list.push({ suffix, kind: 'quota', currency: null })
+      }
+      const balanceKeys = Object.keys(source)
+        .filter((key) => {
+          const points = source[key] && source[key].points
+          return balanceCurrencyOfSuffix(key) !== null && hasNonzeroBalancePoint(points)
+        })
+        .sort((left, right) => balanceCurrencyOfSuffix(left).localeCompare(balanceCurrencyOfSuffix(right)))
+      for (const suffix of balanceKeys) {
+        list.push({ suffix, kind: 'balance', currency: balanceCurrencyOfSuffix(suffix) })
+      }
+      return list
     }
 
     function formatTrendValue(value, unit) {
@@ -427,12 +689,12 @@ window.__ModuleLoader__.load({
     // 总览统计:状态计数 / 按币种余额合计 / 最高额度占用 / 最近查询时间
     function buildOverview(accounts) {
       const list = Array.isArray(accounts) ? accounts : []
-      const balances = new Map()
       let ok = 0
       let error = 0
       let never = 0
       let topQuota = null
       let lastUpdated = null
+      const balances = new Map()
       for (const account of list) {
         const last = account && account.last
         if (!last) {
@@ -445,12 +707,8 @@ window.__ModuleLoader__.load({
         if (last.ok !== true || !last.reading) continue
         const reading = last.reading
         if (reading.kind === 'balance') {
-          for (const entry of Array.isArray(reading.entries) ? reading.entries : []) {
-            const remaining = trendNumber(entry && entry.remaining)
-            const value = remaining === null ? trendNumber(entry && entry.total) : remaining
-            if (value === null) continue
-            const currency = typeof entry.currency === 'string' && entry.currency.length > 0 ? entry.currency : 'USD'
-            balances.set(currency, (balances.get(currency) || 0) + value)
+          for (const item of balanceAmountsByCurrency(reading)) {
+            balances.set(item.currency, (balances.get(item.currency) || 0) + item.value)
           }
         }
         if (reading.kind === 'quota') {
@@ -472,7 +730,10 @@ window.__ModuleLoader__.load({
         ok,
         error,
         never,
-        balances: [...balances.entries()].map(([currency, value]) => ({ currency, value })),
+        balances: [...balances.entries()]
+          .filter(([, value]) => Math.abs(value) > BALANCE_SUM_EPSILON)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([currency, value]) => ({ currency, value })),
         topQuota,
         lastUpdated,
       }
@@ -659,43 +920,94 @@ window.__ModuleLoader__.load({
         return null
       }
       if (reading.kind === 'balance') {
-        const entry = Array.isArray(reading.entries) ? reading.entries[0] : null
-        const sequence = sequences && sequences.balance
-        if (!entry || !sequence || !Array.isArray(sequence.points)) return null
-        const forecast = forecastBalance(sequence.points, { available: availableAmountOf(entry), now })
-        if (forecast === null) return null
-        const symbol = Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, entry.currency)
-          ? TREND_CURRENCY_SYMBOLS[entry.currency]
-          : (entry.currency || '') + ' '
-        if (forecast.kind === 'burn') {
-          const text = '近 7 天日均 -' + symbol + Math.abs(forecast.perDay).toFixed(2)
-          // 可用金额缺失时不估算天数,只报日均消耗
-          if (forecast.daysLeft === null) return { kind: 'info', text }
-          if (forecast.daysLeft === 0) return { kind: 'info', text: text + ',余额已耗尽' }
-          return { kind: 'info', text: text + ',余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS) }
+        // 每个币种用各自序列与可用额独立预测;可用额缺失也保留条目以报日均
+        const groups = new Map()
+        for (const entry of Array.isArray(reading.entries) ? reading.entries : []) {
+          if (!entry || typeof entry !== 'object') continue
+          const currency = normalizeCurrency(entry.currency)
+          const available = availableAmountOf(entry)
+          if (!groups.has(currency)) groups.set(currency, null)
+          if (available !== null) groups.set(currency, (groups.get(currency) || 0) + available)
         }
-        // 无负向差额时余额回升只可能来自充值/退款,不构成消耗结论
-        return { kind: 'info', text: '近 7 天余额无变化' }
+        const items = []
+        for (const [currency, available] of [...groups.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+          const sequence = sequences && sequences[balanceSuffix(currency)]
+          if (!sequence || !Array.isArray(sequence.points)) continue
+          // 当前为 0 且历史无非 0 值的币种,余额行/合计/趋势已隐藏,预测行同步隐藏;
+          // 历史有过非 0 值时仍保留预测,可继续提示“余额已耗尽”
+          if (available === 0 && !hasNonzeroBalancePoint(sequence.points)) continue
+          const forecast = forecastBalance(sequence.points, { available, now })
+          if (forecast === null) continue
+          const symbol = currencySymbolOf(currency)
+          let text
+          if (forecast.kind === 'burn') {
+            text = '近 7 天日均 -' + symbol + Math.abs(forecast.perDay).toFixed(2)
+            // 可用金额缺失时不估算天数,只报日均消耗
+            if (forecast.daysLeft !== null && forecast.daysLeft !== undefined) {
+              text += forecast.daysLeft === 0
+                ? ',余额已耗尽'
+                : ',余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS)
+            }
+          } else {
+            // 无负向差额时余额回升只可能来自充值/退款,不构成消耗结论
+            text = '近 7 天余额无变化'
+          }
+          items.push({ label: currency, warn: false, text })
+        }
+        if (items.length === 0) return null
+        return {
+          kind: 'info',
+          text: items.map((item) => item.label + ' ' + item.text).join(';'),
+          items,
+        }
       }
       return null
     }
 
-    function summaryOf(points) {
-      const values = (Array.isArray(points) ? points : [])
-        .map((point) => trendNumber(point && point.v))
-        .filter((value) => value !== null)
-      if (values.length === 0) return null
+    // 均值:等间隔采样保持样本算术均值;非等间隔按采样时间梯形加权,消除密集时段偏斜;
+    // 时间信息缺失、逆序或零跨度时回落样本算术均值。
+    function summaryOf(points, options) {
+      const items = (Array.isArray(points) ? points : [])
+        .map((point) => ({ t: trendNumber(point && point.t), v: trendNumber(point && point.v) }))
+        .filter((item) => item.v !== null)
+      if (items.length === 0) return null
       let min = Infinity
       let max = -Infinity
       let sum = 0
-      for (const value of values) {
+      for (const item of items) {
+        const value = item.v
         if (value < min) min = value
         if (value > max) max = value
         sum += value
       }
       let totalChange = 0
-      for (let index = 1; index < values.length; index += 1) totalChange += values[index] - values[index - 1]
-      return { latest: values[values.length - 1], avg: sum / values.length, min, max, totalChange }
+      for (let index = 1; index < items.length; index += 1) totalChange += items[index].v - items[index - 1].v
+      const first = items[0].v
+      const changePct = items.length > 1 && first !== 0 ? (totalChange / Math.abs(first)) * PERCENT_BASE : null
+      let avg = sum / items.length
+      const firstTime = items[0].t
+      const lastTime = items[items.length - 1].t
+      const timeWeighted = !(options && options.timeWeighted === false)
+      if (timeWeighted && Number.isFinite(firstTime) && Number.isFinite(lastTime) && lastTime > firstTime) {
+        let monotonic = true
+        let uniform = true
+        const firstStep = items[1].t - firstTime
+        for (let index = 1; index < items.length; index += 1) {
+          if (!Number.isFinite(items[index].t) || items[index].t < items[index - 1].t) {
+            monotonic = false
+            break
+          }
+          if (index > 1 && items[index].t - items[index - 1].t !== firstStep) uniform = false
+        }
+        if (monotonic && !uniform) {
+          let area = 0
+          for (let index = 1; index < items.length; index += 1) {
+            area += ((items[index - 1].v + items[index].v) / 2) * (items[index].t - items[index - 1].t)
+          }
+          avg = area / (lastTime - firstTime)
+        }
+      }
+      return { latest: items[items.length - 1].v, avg, min, max, totalChange, changePct }
     }
     /* LOGIC-END */
 
@@ -884,6 +1196,8 @@ const CSS = [
   '.up-btn:hover { background:var(--up-hover); }',
   '.up-btn:disabled { opacity:0.5; cursor:not-allowed; }',
   '.up-btn:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
+  '.up-btn[aria-pressed="true"] { background:var(--up-accent-wash); border-color:var(--up-accent); color:var(--up-accent); }',
+  '.up-btn[aria-pressed="true"]:hover { background:var(--up-accent-wash); }',
   '.up-btn--primary { background:var(--up-accent); border-color:var(--up-accent); color:var(--dsw-alias-bg-base); font-weight:600; }',
   '.up-btn--primary:hover { background:var(--up-accent-deep); border-color:var(--up-accent-deep); }',
   '.up-btn--danger { color:var(--up-danger); border-color:var(--up-danger); background:transparent; }',
@@ -901,6 +1215,16 @@ const CSS = [
   // ---- 账号卡:L1 卡片分组 ----
   '.up-card { position:relative; border:.5px solid var(--up-card-border); border-radius:var(--up-radius-md); padding:12px 14px;',
   '  background:var(--up-card); display:flex; flex-direction:column; gap:8px; min-width:0; }',
+  // 拖动排序:手柄、拖动态与目标插入线
+  '.up-grip { flex:none; display:inline-flex; align-items:center; justify-content:center; width:20px; height:28px;',
+  '  margin-left:-4px; padding:0; border:none; border-radius:var(--up-radius-sm); background:transparent;',
+  '  color:var(--up-text-dim); font-size:15px; line-height:1; cursor:grab; user-select:none; }',
+  '.up-grip:hover { color:var(--up-text); background:var(--up-hover); }',
+  '.up-grip:active { cursor:grabbing; }',
+  '.up-grip:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
+  '.up-card--dragging { opacity:0.5; }',
+  '.up-card--drop-before { box-shadow:0 -2px 0 0 var(--up-accent); }',
+  '.up-card--drop-after { box-shadow:0 2px 0 0 var(--up-accent); }',
   '.up-card__row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }',
   // 头部操作组不拆行:标题与更新时间可收缩,刷新/编辑/删除保持同一行;读数行仍允许换行
   '.up-card > .up-card__row:first-child { flex-wrap:nowrap; gap:6px; }',
@@ -918,6 +1242,13 @@ const CSS = [
   '.up-badge[data-type="minimax"] { color:var(--up-warn); background:color-mix(in srgb,var(--up-warn) 10%,transparent); }',
   '.up-badge[data-type="newapi"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
   '.up-badge[data-type="zhipu"] { color:var(--up-accent); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="opencode"] { color:var(--up-accent); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="zenmux"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="ollama"] { color:var(--up-ok); background:color-mix(in srgb,var(--up-ok) 10%,transparent); }',
+  '.up-badge[data-type="mimo"] { color:var(--up-warn); background:color-mix(in srgb,var(--up-warn) 10%,transparent); }',
+  '.up-badge[data-type="volcengine"] { color:var(--up-accent); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="commandcode"] { color:var(--up-accent-deep); background:var(--up-accent-wash); }',
+  '.up-badge[data-type="openkodo"] { color:var(--up-ok); background:color-mix(in srgb,var(--up-ok) 10%,transparent); }',
   // ---- 读数行:标签 + 进度条 + 等宽数字 + 重置时间 ----
   '.up-reading { display:flex; flex-direction:column; gap:10px; }',
   // 标签 | 限量宽进度条 | 百分比 | 重置时间;右侧两列左对齐,避免进度条被拉满误导占比
@@ -955,21 +1286,34 @@ const CSS = [
   '.up-dot--off { background:var(--up-text-dim); box-shadow:none; }',
   '.up-dot--err { background:var(--up-danger); box-shadow:0 0 0 3px color-mix(in srgb,var(--up-danger) 18%,transparent); }',
   // ---- 趋势弹层 ----
-  '.up-trend { position:absolute; top:calc(100% + 8px); left:0; width:320px; max-width:calc(100vw - 48px); visibility:hidden; opacity:0;',
+  '.up-trend { --up-trend-gap:8px; position:absolute; top:calc(100% + var(--up-trend-gap)); left:0; width:440px; max-width:calc(100vw - 48px); visibility:hidden; opacity:0;',
   '  transition:opacity 0.15s ease; background:var(--up-bg-sub); color:var(--up-text); border:.5px solid var(--up-border);',
   '  font-size:12px; line-height:18px; padding:12px; border-radius:var(--up-radius-md); z-index:41;',
-  '  box-shadow:var(--dsw-shadow-lv3); }',
+  '  box-shadow:var(--dsw-shadow-lv3); box-sizing:border-box; display:flex; flex-direction:column; max-height:var(--up-trend-max-height, none); }',
+  // 卡片与弹层的视觉间隙必须可命中,否则指针跨过间隙时卡片失焦、弹层立即隐藏
+  '.up-trend::before { content:""; position:absolute; left:0; right:0; height:calc(var(--up-trend-gap) + 4px);',
+  '  top:calc(-1 * (var(--up-trend-gap) + 4px)); }',
+  '.up-trend__scroll { min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; }',
+  '.up-trend__ranges { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px; padding-bottom:8px;',
+  '  border-bottom:.5px solid var(--up-border); }',
+  '.up-trend__range-label { color:var(--up-text-dim); font-size:11px; line-height:16px; }',
+  '.up-trend__modes { display:inline-flex; gap:4px; }',
   '.up-trend__chart { margin:4px 0 8px; }',
   '.up-trend__chart:last-child { margin-bottom:0; }',
   '.up-trend__head { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:2px; }',
   '.up-trend__title { font-weight:600; font-size:12px; line-height:18px; color:var(--up-text-sub); }',
   '.up-trend__value { font-weight:600; font-size:16px; line-height:24px; font-variant-numeric:tabular-nums; }',
   '.up-trend__delta { color:var(--up-text-sub); font-size:11px; line-height:16px; }',
+  '.up-trend__stats { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:4px;',
+  '  color:var(--up-text-dim); font-size:11px; line-height:16px; }',
+  '.up-trend__stat b { color:var(--up-text-sub); font-weight:600; font-variant-numeric:tabular-nums; }',
+  '.up-trend__threshold { color:var(--up-warn); }',
   '.up-trend__meta { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:4px; }',
   '.up-trend__cycle { color:var(--up-text-sub); font-size:11px; line-height:16px; cursor:help; }',
   '.up-trend__cycle b { font-weight:600; font-variant-numeric:tabular-nums; }',
   '.up-trend__cycle-sub { color:var(--up-text-dim); }',
-  '.up-chart { position:relative; }',
+  '.up-chart { position:relative; cursor:crosshair; border-radius:var(--up-radius-sm); }',
+  '.up-chart:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:2px; }',
   '.up-chart svg { display:block; width:100%; height:auto; overflow:visible; }',
   '.up-chart__axis { fill:var(--up-text-dim); font-size:11px; font-variant-numeric:tabular-nums; }',
   '.up-chart__grid { stroke:var(--up-border); stroke-width:1; opacity:0.5; }',
@@ -980,6 +1324,8 @@ const CSS = [
   '.up-chart__bar--ok { stroke:var(--up-ok); }',
   '.up-chart__bar--err { stroke:var(--up-danger); }',
   '.up-chart__zero { stroke:var(--up-text-dim); stroke-width:1; opacity:0.5; }',
+  '.up-chart__threshold { stroke:var(--up-warn); stroke-width:1; stroke-dasharray:4 3; }',
+  '.up-chart__threshold-label { fill:var(--up-warn); font-size:11px; font-variant-numeric:tabular-nums; }',
   '.up-chart__cursor { stroke:var(--up-text-dim); stroke-width:1; stroke-dasharray:2 2; }',
   '.up-chart__tip { position:absolute; z-index:1; pointer-events:none; transform:translate(-50%,-110%);',
   '  background:var(--up-bg-sub); color:var(--up-text); border:1px solid var(--up-border); border-radius:var(--up-radius-md);',
@@ -988,9 +1334,13 @@ const CSS = [
   '.up-chart__tip::after { content:""; position:absolute; left:50%; bottom:-5px; width:8px; height:8px;',
   '  background:var(--up-bg-sub); border-right:1px solid var(--up-border); border-bottom:1px solid var(--up-border);',
   '  transform:translateX(-50%) rotate(45deg); }',
+  '.up-chart__tip--below { transform:translate(-50%, 14px); }',
+  '.up-chart__tip--below::after { top:-5px; bottom:auto; transform:translateX(-50%) rotate(225deg); }',
   '.up-chart__tip-value { font-weight:600; font-variant-numeric:tabular-nums; }',
+  '.up-chart__tip-delta { color:var(--up-text-sub); font-size:11px; line-height:16px; }',
   '.up-card:hover .up-trend, .up-card:focus-within .up-trend { visibility:visible; opacity:1; }',
-  '.up-card:last-of-type .up-trend { top:auto; bottom:calc(100% + 8px); }',
+  '.up-card[data-trend-placement="up"] .up-trend { top:auto; bottom:calc(100% + var(--up-trend-gap)); }',
+  '.up-card[data-trend-placement="up"] .up-trend::before { top:auto; bottom:calc(-1 * (var(--up-trend-gap) + 4px)); }',
   '.up-trend:focus-within { visibility:visible; opacity:1; }',
   '.up-card:hover { cursor:default; }',
   // ---- 对话框 ----
@@ -1082,6 +1432,13 @@ const TYPE_LABELS = {
   kimi: 'Kimi Code',
   zhipu: '智谱 GLM',
   minimax: 'MiniMax',
+  opencode: 'OpenCode Go',
+  zenmux: 'ZenMux',
+  ollama: 'Ollama Cloud',
+  mimo: '小米 MiMo',
+  volcengine: '火山方舟',
+  commandcode: 'Command Code',
+  openkodo: 'OpenKodo',
   newapi: 'NewApi/OneApi',
   custom: '自定义端点',
 }
@@ -1110,10 +1467,6 @@ async function api(path, options) {
     throw error
   }
   return payload
-}
-
-function currencySymbol(code) {
-  return Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, code) ? TREND_CURRENCY_SYMBOLS[code] : code + ' '
 }
 
 function fmtMoney(value) {
@@ -1221,9 +1574,10 @@ function ReadingRow(props) {
 }
 
 function BalanceReading(props) {
-  const entries = props.reading.entries || []
+  const entries = balanceEntriesOf(props.reading)
   const rows = entries.map((entry, index) => {
-    const sym = currencySymbol(entry.currency)
+    const currency = normalizeCurrency(entry.currency)
+    const sym = currencySymbolOf(currency)
     const tipLines = []
     // 已用明细只在真正用掉一部分额度时才有意义
     if (entry.used !== null && entry.used !== undefined && entry.total > 0 && entry.used !== entry.total) {
@@ -1243,7 +1597,7 @@ function BalanceReading(props) {
     // 无进度条时只有标签 + 金额两段,不能用读数行的四列网格,否则金额被压进窄列换行
     const rowClass = usedPct !== null ? 'up-row' : 'up-row up-row--plain'
     return h(ReadingRow, { key: String(index), className: rowClass, lines: [main].concat(tipLines) },
-      h('span', { className: 'up-row__label' }, entry.currency),
+      h('span', { className: 'up-row__label' }, currency),
       usedPct !== null
         ? h('span', { className: 'up-bar' },
             h('span', { className: 'up-bar__fill' + fillClass(usedPct), style: { width: barWidth(usedPct) } }))
@@ -1324,8 +1678,17 @@ function AccountCard(props) {
   const account = props.account
   const busy = props.busy === true
   const armed = props.deleteArmed === true
+  const dragging = props.dragging === true
+  const dropEdge = props.dropEdge === 'before' || props.dropEdge === 'after' ? props.dropEdge : null
+  const cardRef = useRef(null)
+  const [trendPlacement, setTrendPlacement] = useState('down')
+  const [trendMaxHeight, setTrendMaxHeight] = useState(null)
   const now = Date.now()
   const reading = account.last && account.last.ok ? account.last.reading : null
+  const notify = {
+    ...(props.notify && typeof props.notify === 'object' ? props.notify : {}),
+    ...(account.notify && typeof account.notify === 'object' ? account.notify : {}),
+  }
   const level = reading && (reading.level || reading.membership) ? levelLabel(reading.level || reading.membership) : null
   const queriedAt = account.last && typeof account.last.queriedAt === 'number' && Number.isFinite(account.last.queriedAt)
     ? account.last.queriedAt
@@ -1333,8 +1696,59 @@ function AccountCard(props) {
   const status = !account.last ? 'none' : account.last.ok === true ? 'ok' : 'error'
   const forecast = forecastNotes(account, props.sequences || {}, now)
 
-  return h('div', { className: 'up-card' },
+  // 弹层方向按视口余量决定,避免末张卡或单卡页面的弹层被上方裁掉
+  function updateTrendPlacement() {
+    const card = cardRef.current
+    const trend = card ? card.querySelector('.up-trend') : null
+    if (!card || !trend) return
+    const cardBox = card.getBoundingClientRect()
+    const trendBox = trend.getBoundingClientRect()
+    const scroll = trend.querySelector('.up-trend__scroll')
+    const chrome = scroll ? Math.max(0, trendBox.height - scroll.clientHeight) : 0
+    const fullHeight = scroll ? scroll.scrollHeight + chrome : trendBox.height
+    const gap = TREND_PLACEMENT_RESERVE
+    const roomBelow = window.innerHeight - cardBox.bottom - gap
+    const roomAbove = cardBox.top - gap
+    const next = roomBelow >= fullHeight
+      ? 'down'
+      : roomAbove >= fullHeight
+        ? 'up'
+        : roomAbove > roomBelow ? 'up' : 'down'
+    const available = next === 'up' ? roomAbove : roomBelow
+    const maxHeight = available >= fullHeight ? null : Math.max(0, Math.floor(available))
+    setTrendPlacement((previous) => (previous === next ? previous : next))
+    setTrendMaxHeight((previous) => (previous === maxHeight ? previous : maxHeight))
+  }
+
+  useEffect(() => { updateTrendPlacement() }, [props.sequences, account.last, props.notify, account.notify])
+
+  return h('div', {
+    className: 'up-card'
+      + (dragging ? ' up-card--dragging' : '')
+      + (dropEdge === 'before' ? ' up-card--drop-before' : dropEdge === 'after' ? ' up-card--drop-after' : ''),
+    ref: cardRef,
+    'data-account-id': account.id,
+    'data-trend-placement': trendPlacement,
+    style: trendMaxHeight === null ? undefined : { '--up-trend-max-height': trendMaxHeight + 'px' },
+    onMouseEnter: updateTrendPlacement,
+    onFocus: updateTrendPlacement,
+    onDragLeave: (event) => { if (typeof props.onDragLeave === 'function') props.onDragLeave(event) },
+    onDragOver: (event) => { if (typeof props.onDragOver === 'function') props.onDragOver(event) },
+    onDrop: (event) => { if (typeof props.onDrop === 'function') props.onDrop(event) },
+  },
     h('div', { className: 'up-card__row' },
+      props.sortable === true
+        ? h('button', {
+            type: 'button',
+            className: 'up-grip',
+            draggable: true,
+            'aria-label': '拖动排序:' + account.name,
+            title: '拖动排序,或聚焦后按上下方向键移动',
+            onDragStart: (event) => { if (typeof props.onDragStart === 'function') props.onDragStart(event) },
+            onDragEnd: (event) => { if (typeof props.onDragEnd === 'function') props.onDragEnd(event) },
+            onKeyDown: (event) => { if (typeof props.onKeyDown === 'function') props.onKeyDown(event) },
+          }, '⠿')
+        : null,
       h('span', {
         className: 'up-dot' + (status === 'error' ? ' up-dot--err' : status === 'none' ? ' up-dot--off' : ''),
         title: status === 'error' ? '查询失败' : status === 'none' ? '尚未查询' : '查询正常',
@@ -1359,7 +1773,7 @@ function AccountCard(props) {
     ),
     h('div', { className: 'up-card__row' }, h(ReadingView, { last: account.last })),
     forecast !== null ? h(ForecastLine, { forecast }) : null,
-    h(TrendPopover, { accountName: account.name, reading, sequences: props.sequences || {} }),
+    h(TrendPopover, { accountName: account.name, reading, sequences: props.sequences || {}, notify }),
   )
 }
 
@@ -1367,8 +1781,11 @@ function AccountCard(props) {
 function draftFromAccount(account) {
   const empty = {
     id: null, isNew: true, name: '', type: 'deepseek',
-    baseUrl: '', apiKey: '', url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
+    baseUrl: '', apiKey: '', apiSecret: '', hasSecret: false,
+    url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
     notifyQuota: '', notifyBalance: '', notifyReset: '',
+    notifyQuotaSlope10m: '', notifyQuotaSlope1h: '',
+    notifyBalanceSlope10m: '', notifyBalanceSlope1h: '',
   }
   if (!account) return empty
   const custom = account.custom || {}
@@ -1381,6 +1798,8 @@ function draftFromAccount(account) {
     type: account.type,
     baseUrl: account.baseUrl || '',
     apiKey: account.apiKey || '',
+    apiSecret: account.apiSecret || '',
+    hasSecret: account.hasSecret === true,
     url: custom.url || '',
     method: custom.method || 'GET',
     headersText: custom.headers && Object.keys(custom.headers).length > 0 ? JSON.stringify(custom.headers, null, 2) : '',
@@ -1389,6 +1808,10 @@ function draftFromAccount(account) {
     notifyQuota: notify.quotaThresholdPct === undefined ? '' : String(notify.quotaThresholdPct),
     notifyBalance: notify.balanceThreshold === undefined || notify.balanceThreshold === null ? '' : String(notify.balanceThreshold),
     notifyReset: notify.resetNotice === true ? 'on' : notify.resetNotice === false ? 'off' : '',
+    notifyQuotaSlope10m: notify.quotaSlope10mPct === undefined || notify.quotaSlope10mPct === null ? '' : String(notify.quotaSlope10mPct),
+    notifyQuotaSlope1h: notify.quotaSlope1hPct === undefined || notify.quotaSlope1hPct === null ? '' : String(notify.quotaSlope1hPct),
+    notifyBalanceSlope10m: notify.balanceSlope10m === undefined || notify.balanceSlope10m === null ? '' : String(notify.balanceSlope10m),
+    notifyBalanceSlope1h: notify.balanceSlope1h === undefined || notify.balanceSlope1h === null ? '' : String(notify.balanceSlope1h),
   }
 }
 
@@ -1401,8 +1824,17 @@ function parseJsonField(text, fieldName) {
   return parsed
 }
 
-function buildAccountFromDraft(draft) {
+// 斜率覆盖字段:空串继承全局,值域与 host 写侧一致(正数)
+function slopeOverrideOf(text, label) {
+  if (typeof text !== 'string' || text.trim().length === 0) return undefined
+  const value = Number(text)
+  if (!Number.isFinite(value) || value <= 0) throw new Error(label + '须为正数值')
+  return value
+}
+
+function buildAccountFromDraft(draft, savedType) {
   if (!draft.name || draft.name.trim().length === 0) throw new Error('请填写账号名称')
+  const sameType = savedType === draft.type
   const account = {
     id: draft.isNew ? newId() : draft.id,
     name: draft.name.trim(),
@@ -1411,6 +1843,7 @@ function buildAccountFromDraft(draft) {
     apiKey: draft.apiKey.trim(),
     custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
   }
+  if (draft.type === 'volcengine') account.apiSecret = draft.apiSecret.trim()
   if (draft.type === 'custom') {
     account.custom.url = draft.url.trim()
     account.custom.method = draft.method
@@ -1418,9 +1851,12 @@ function buildAccountFromDraft(draft) {
     account.custom.body = draft.bodyText
     account.custom.extract = parseJsonField(draft.extractText, '提取规则')
     if (account.custom.url.length === 0) throw new Error('自定义端点必须填写完整 URL')
+  } else if (draft.type === 'volcengine') {
+    if (account.apiKey.length === 0 && !(sameType && draft.hasKey)) throw new Error('火山方舟需要填写 AccessKey ID')
+    if (account.apiSecret.length === 0 && !(sameType && draft.hasSecret)) throw new Error('火山方舟需要填写 AccessKey Secret')
   } else if (draft.type === 'newapi' && account.baseUrl.length === 0) {
     throw new Error('NewApi/OneApi 需要填写 API 基础地址')
-  } else if (draft.apiKey.length === 0 && !draft.hasKey) {
+  } else if (draft.apiKey.length === 0 && !(sameType && draft.hasKey)) {
     throw new Error('该平台需要填写 API Key')
   }
   // 通知覆盖:仅非空字段写入,留空即继承全局(空串不产生覆盖键)
@@ -1436,6 +1872,15 @@ function buildAccountFromDraft(draft) {
     notifyOverride.balanceThreshold = balance
   }
   if (draft.notifyReset === 'on' || draft.notifyReset === 'off') notifyOverride.resetNotice = draft.notifyReset === 'on'
+  for (const [key, text, label] of [
+    ['quotaSlope10mPct', draft.notifyQuotaSlope10m, '10分钟用量上升阈值'],
+    ['quotaSlope1hPct', draft.notifyQuotaSlope1h, '1小时用量上升阈值'],
+    ['balanceSlope10m', draft.notifyBalanceSlope10m, '10分钟余额下降阈值'],
+    ['balanceSlope1h', draft.notifyBalanceSlope1h, '1小时余额下降阈值'],
+  ]) {
+    const value = slopeOverrideOf(text, label)
+    if (value !== undefined) notifyOverride[key] = value
+  }
   if (Object.keys(notifyOverride).length > 0) account.notify = notifyOverride
   return account
 }
@@ -1450,13 +1895,18 @@ function AccountForm(props) {
 
   function submit() {
     try {
-      props.onSave(buildAccountFromDraft(draft))
+      props.onSave(buildAccountFromDraft(draft, props.initial ? props.initial.type : null))
     } catch (submitError) {
       setError(submitError && submitError.message ? submitError.message : String(submitError))
     }
   }
 
   const isCustom = draft.type === 'custom'
+  const isVolcengine = draft.type === 'volcengine'
+  const isCommandCode = draft.type === 'commandcode'
+  const savedType = props.initial ? props.initial.type : null
+  const keepsSavedKey = savedType === draft.type && draft.hasKey === true
+  const keepsSavedSecret = savedType === draft.type && draft.hasSecret === true
   const typeOptions = Object.keys(TYPE_LABELS).map((type) => h('option', { key: type, value: type }, TYPE_LABELS[type]))
 
   return h('div', { className: 'up-form' },
@@ -1472,21 +1922,48 @@ function AccountForm(props) {
     ),
     !isCustom ? h('div', { className: 'up-grid' },
       h('div', { className: 'up-field' },
-        h('label', { className: 'up-field__label', title: '留空使用平台官方默认地址' }, 'API 基础地址'),
+        h('label', {
+          className: 'up-field__label',
+          title: isVolcengine
+            ? '留空查 Coding Plan;Agent Plan 请填包含 /api/plan 的地址'
+            : isCommandCode ? '留空使用控制面根地址' : '留空使用平台官方默认地址',
+        }, 'API 基础地址'),
         h('input', {
           value: draft.baseUrl,
           onChange: (e) => patch({ baseUrl: e.target.value }),
-          placeholder: draft.type === 'newapi' ? 'https://你的站点' : 'https://官方地址',
+          placeholder: draft.type === 'newapi'
+            ? 'https://你的站点'
+            : isVolcengine
+              ? 'https://ark.cn-beijing.volces.com/api/coding'
+              : isCommandCode ? 'https://api.commandcode.ai' : 'https://官方地址',
         }),
       ),
       h('div', { className: 'up-field' },
-        h('label', { className: 'up-field__label', title: '仅存于本机配置,用于查询余额;已保存时留空保持不变' }, 'API Key'),
+        h('label', {
+          className: 'up-field__label',
+          title: isVolcengine
+            ? '火山方舟控制面 OpenAPI 的 AccessKey ID;不是推理 API Key'
+            : keepsSavedKey
+              ? '仅存于本机配置;ZenMux 用管理 Key,MiMo 用 Token Plan Key;已保存时留空保持不变'
+              : '仅存于本机配置;切换平台后需重新填写',
+        }, isVolcengine ? 'AccessKey ID' : 'API Key'),
         h('input', {
           value: draft.apiKey,
           onChange: (e) => patch({ apiKey: e.target.value }),
-          placeholder: draft.hasKey ? '已保存,留空保持不变' : 'sk-…',
+          placeholder: keepsSavedKey ? '已保存,留空保持不变' : isVolcengine ? 'AK…' : 'sk-…',
         }),
       ),
+    ) : null,
+    !isCustom && isVolcengine ? h('div', { className: 'up-field' },
+      h('label', {
+        className: 'up-field__label',
+        title: '火山方舟控制面 OpenAPI 的 AccessKey Secret;不是推理 API Key',
+      }, 'AccessKey Secret'),
+      h('input', {
+        value: draft.apiSecret,
+        onChange: (e) => patch({ apiSecret: e.target.value }),
+        placeholder: keepsSavedSecret ? '已保存,留空保持不变' : 'SK…',
+      }),
     ) : null,
     isCustom ? h('div', { className: 'up-field' },
       h('label', { className: 'up-field__label', title: '自定义余额端点的完整地址' }, '请求 URL'),
@@ -1557,6 +2034,40 @@ function AccountForm(props) {
         h('select', { value: draft.notifyReset, onChange: (e) => patch({ notifyReset: e.target.value }) },
           NOTIFY_TRISTATE.map((item) => h('option', { key: item.value, value: item.value }, item.label))),
       ),
+      h('div', { className: 'up-grid' },
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号额度窗口利用率在约 10 分钟内上升超过此百分点时通知;留空继承全局' }, '10分钟用量上升(百分点)'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyQuotaSlope10m,
+            onChange: (e) => patch({ notifyQuotaSlope10m: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号额度窗口利用率在约 1 小时内上升超过此百分点时通知;留空继承全局' }, '1小时用量上升(百分点)'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyQuotaSlope1h,
+            onChange: (e) => patch({ notifyQuotaSlope1h: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号任一币种可用余额在约 10 分钟内下降超过此金额时通知;留空继承全局' }, '10分钟余额下降'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyBalanceSlope10m,
+            onChange: (e) => patch({ notifyBalanceSlope10m: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号任一币种可用余额在约 1 小时内下降超过此金额时通知;留空继承全局' }, '1小时余额下降'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyBalanceSlope1h,
+            onChange: (e) => patch({ notifyBalanceSlope1h: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+      ),
     ),
     error !== null ? h('div', { className: 'up-notice up-notice--error' }, error) : null,
     h('div', { className: 'up-card__row' },
@@ -1568,16 +2079,15 @@ function AccountForm(props) {
 
 // ---- 趋势视图(自绘 SVG;几何与格式化纯逻辑在 LOGIC 段,渲染只消费结果) ----
 
-const SPARK_WIDTH = 296
-const SPARK_HEIGHT = 96
+const SPARK_WIDTH = 400
+const SPARK_HEIGHT = 128
 const DETAIL_WIDTH = 620
-const DETAIL_HEIGHT = 190
-const HOVER_WINDOW_POINTS = 24
-// 趋势序列:余额卡的月序列是余额序列当月部分的复制,不单独成图
+const DETAIL_HEIGHT = 220
+const DETAIL_PAD = { left: 46, right: 12, top: 12, bottom: 24 }
+// 额度趋势序列标签;余额按币种动态成图,不走这张表
 const TREND_SEQUENCE_META = {
-  '5h': { label: '5 小时滚动', short: true, cycle: true, sliceLabel: '5 小时' },
-  '7d': { label: '7 天', short: false, cycle: true, sliceLabel: '7 天' },
-  balance: { label: '余额', short: false },
+  '5h': { label: '5 小时滚动', cycle: true, sliceLabel: '5 小时' },
+  '7d': { label: '7 天', cycle: true, sliceLabel: '7 天' },
 }
 
 function exportTrendCsv(accountName, label, range, points, unit) {
@@ -1598,13 +2108,24 @@ function TrendChart(props) {
   const [active, setActive] = useState(null)
   const width = props.large ? DETAIL_WIDTH : SPARK_WIDTH
   const height = props.large ? DETAIL_HEIGHT : SPARK_HEIGHT
-  const padding = props.large
-    ? { left: 46, right: 12, top: 12, bottom: 24 }
-    : TREND_PAD
+  const padding = props.large ? DETAIL_PAD : TREND_PAD
   const unit = props.unit || { kind: 'number' }
-  const points = Array.isArray(props.points) ? props.points : []
-  const chartPoints = points.filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null)
-  const geometry = computeTrendGeometry(points, mode, width, height, padding)
+  const rangeName = props.rangeLabel || ''
+  const chartPoints = useMemo(
+    () => (Array.isArray(props.points) ? props.points : [])
+      .filter((point) => point && Number.isFinite(point.t) && trendNumber(point.v) !== null),
+    [props.points],
+  )
+  const geometry = useMemo(
+    () => computeTrendGeometry(chartPoints, mode, width, height, padding),
+    [chartPoints, mode, width, height, padding],
+  )
+  const absoluteSummary = useMemo(() => summaryOf(chartPoints), [chartPoints])
+  // 变化量按相邻采样点差值口径展示,均值取显示差值的算术平均,不做时间加权。
+  const plottedSummary = useMemo(
+    () => summaryOf(geometry ? geometry.points : [], { timeWeighted: false }),
+    [geometry],
+  )
   const last = chartPoints.length > 0 ? chartPoints[chartPoints.length - 1] : null
   const previous = chartPoints.length > 1 ? chartPoints[chartPoints.length - 2] : null
   const latestDelta = last !== null && previous !== null ? trendNumber(last.v) - trendNumber(previous.v) : null
@@ -1613,12 +2134,10 @@ function TrendChart(props) {
     : mode === 'diff'
       ? formatTrendDelta(latestDelta, unit)
       : formatTrendValue(last.v, unit)
-  const secondary = last === null || previous === null
-    ? ''
-    : mode === 'diff'
-      ? ''
-      : '较前值 ' + formatTrendDelta(latestDelta, unit)
-  const duration = last !== null && chartPoints.length > 1 ? last.t - chartPoints[0].t : 0
+  let secondary = ''
+  if (absoluteSummary !== null) {
+    secondary = '区间变化 ' + formatTrendDelta(absoluteSummary.totalChange, unit)
+  }
   const cycle = props.cycle || null
   const cycleText = cycle === null ? null : fmtPctPrecise(cycle.avg)
   // 无窗口均值但该序列属于可统计窗口时给出原因提示,避免用户以为功能缺失
@@ -1627,11 +2146,19 @@ function TrendChart(props) {
     ? null
     : '最近 ' + cycle.count + ' 个 ' + (props.cycleLabel || '窗口') + ':每个窗口取段内最高用量再平均,'
       + '仅统计最高用量超过 ' + CYCLE_MIN_USAGE_PCT + '% 的窗口'
-  const modeButton = h('button', {
-    className: 'up-btn up-btn--small',
-    'aria-pressed': mode === 'diff',
-    onClick: () => { setMode(mode === 'abs' ? 'diff' : 'abs'); setActive(null) },
-  }, mode === 'abs' ? '差值' : '绝对值')
+  const modeButtons = h('span', { className: 'up-trend__modes' },
+    h('button', {
+      className: 'up-btn up-btn--small',
+      'aria-pressed': mode === 'abs',
+      onClick: () => { setMode('abs'); setActive(null) },
+    }, '数值'),
+    h('button', {
+      className: 'up-btn up-btn--small',
+      'aria-pressed': mode === 'diff',
+      title: '变化量为相邻采样点差值,不按采样间隔归一',
+      onClick: () => { setMode('diff'); setActive(null) },
+    }, '变化量'),
+  )
   const detailButton = props.onDetail
     ? h('button', { className: 'up-btn up-btn--small', onClick: props.onDetail }, '详情')
     : null
@@ -1640,9 +2167,9 @@ function TrendChart(props) {
     return h('div', { className: 'up-trend__chart' },
       h('div', { className: 'up-trend__head' },
         h('span', { className: 'up-trend__title' }, props.label),
-        h('span', { className: 'up-meta' }, '数据点不足'),
+        h('span', { className: 'up-meta' }, props.emptyHint || '数据点不足'),
         h('span', { className: 'up-spacer' }),
-        modeButton,
+        modeButtons,
         detailButton,
       ),
     )
@@ -1653,10 +2180,53 @@ function TrendChart(props) {
     geometry.points.map((point) => Math.round(point.x) + ' ' + Math.round(point.y)).join(' L ') +
     ' L ' + geometry.points[geometry.points.length - 1].x + ' ' + plotBottom + ' Z'
   const activePoint = activeTrendPoint(geometry.points, active)
-  const stepWidth = geometry.points.length > 1
-    ? geometry.points[1].x - geometry.points[0].x
-    : geometry.plot.width
-  const axisSpan = duration
+  const axisSpan = geometry.points.length > 1
+    ? geometry.points[geometry.points.length - 1].t - geometry.points[0].t
+    : 0
+  const yTickStep = geometry.yTicks.length > 1
+    ? Math.abs(geometry.yTicks[0].value - geometry.yTicks[1].value)
+    : 0
+  const threshold = props.threshold && Number.isFinite(props.threshold.value) ? props.threshold : null
+  const thresholdVisible = mode === 'abs' && threshold !== null
+    && threshold.value >= geometry.min && threshold.value <= geometry.max
+  const thresholdY = thresholdVisible
+    ? geometry.plot.top + ((geometry.max - threshold.value) / (geometry.max - geometry.min)) * geometry.plot.height
+    : null
+  const thresholdLabelY = thresholdY === null
+    ? null
+    : (thresholdY - 4 < geometry.plot.top + 10 ? thresholdY + 12 : thresholdY - 4)
+  const statSummary = mode === 'diff' ? plottedSummary : absoluteSummary
+  const activeText = activePoint === null
+    ? ''
+    : mode === 'diff'
+      ? formatTrendDelta(activePoint.v, unit)
+      : formatTrendValue(activePoint.v, unit)
+  const previousValue = activePoint !== null && mode === 'abs' && activePoint.index > 0
+    ? geometry.points[activePoint.index - 1].v
+    : null
+  const previousTime = activePoint !== null && mode === 'diff'
+    ? chartPoints[activePoint.index].t
+    : null
+  const tooltipBelow = activePoint !== null && activePoint.y / height < 0.5
+
+  function hoverIndex(event) {
+    const bounds = event.currentTarget.getBoundingClientRect()
+    if (!(bounds.width > 0)) return null
+    const x = ((event.clientX - bounds.left) / bounds.width) * width
+    if (x < geometry.plot.left || x > geometry.plot.left + geometry.plot.width) return null
+    return nearestTrendIndex(geometry.points, x)
+  }
+
+  function keyIndex(event) {
+    const lastIndex = geometry.points.length - 1
+    const current = active === null || active < 0 || active > lastIndex ? lastIndex : active
+    if (event.key === 'ArrowLeft') return Math.max(0, current - 1)
+    if (event.key === 'ArrowRight') return Math.min(lastIndex, current + 1)
+    if (event.key === 'Home') return 0
+    if (event.key === 'End') return lastIndex
+    if (event.key === 'Escape') return null
+    return undefined
+  }
 
   return h('div', { className: 'up-trend__chart' },
     h('div', { className: 'up-trend__head' },
@@ -1664,9 +2234,22 @@ function TrendChart(props) {
       h('span', { className: 'up-trend__value' }, primary),
       secondary !== '' ? h('span', { className: 'up-trend__delta' }, secondary) : null,
       h('span', { className: 'up-spacer' }),
-      modeButton,
+      modeButtons,
       detailButton,
     ),
+    statSummary !== null
+      ? h('div', { className: 'up-trend__stats' },
+          h('span', { className: 'up-trend__stat' }, '最高 ', h('b', null, formatTrendValue(statSummary.max, unit))),
+          h('span', { className: 'up-trend__stat' }, '最低 ', h('b', null, formatTrendValue(statSummary.min, unit))),
+          h('span', { className: 'up-trend__stat' }, '均值 ', h('b', null, formatTrendValue(statSummary.avg, unit))),
+          mode === 'abs' && threshold !== null
+            ? h('span', {
+                className: 'up-trend__threshold',
+                title: thresholdVisible ? undefined : '阈值不在当前纵轴范围内',
+              }, threshold.label)
+            : null,
+        )
+      : null,
     (cycleText !== null || cycleHint !== null)
       ? h('div', { className: 'up-trend__meta' },
           cycleText !== null
@@ -1676,13 +2259,32 @@ function TrendChart(props) {
           cycleHint !== null ? h('span', { className: 'up-trend__cycle-sub' }, cycleHint) : null,
         )
       : null,
-    h('div', { className: 'up-chart' },
+    h('div', {
+      className: 'up-chart',
+      tabIndex: 0,
+      role: 'group',
+      'aria-label': props.label + '趋势图,按左右方向键查看采样点',
+      onKeyDown: (event) => {
+        const next = keyIndex(event)
+        if (next === undefined) return
+        event.preventDefault()
+        setActive(next)
+      },
+      onFocus: () => {
+        if (active === null || activeTrendPoint(geometry.points, active) === null) setActive(geometry.points.length - 1)
+      },
+      onBlur: (event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setActive(null)
+      },
+    },
       h('svg', {
         viewBox: '0 0 ' + width + ' ' + height,
         width: '100%',
         height: 'auto',
         role: 'img',
-        'aria-label': props.label + '趋势图,最新 ' + primary,
+        'aria-label': props.label + '趋势图' + (rangeName ? ',' + rangeName : '') + ',最新 ' + primary,
+        onMouseMove: (event) => setActive(hoverIndex(event)),
+        onMouseLeave: () => setActive(null),
       },
         geometry.yTicks.map((tick, index) => h('g', { key: 'y' + index },
           h('line', {
@@ -1693,7 +2295,7 @@ function TrendChart(props) {
           h('text', {
             className: 'up-chart__axis', x: geometry.plot.left - 6, y: tick.y + 3,
             textAnchor: 'end',
-          }, mode === 'diff' ? formatTrendDelta(tick.value, unit) : formatTrendValue(tick.value, unit)),
+          }, mode === 'diff' ? formatTrendDelta(tick.value, unit) : formatAxisValue(tick.value, unit, yTickStep)),
         )),
         geometry.xTicks.map((tick, index) => h('text', {
           key: 'x' + index,
@@ -1728,14 +2330,19 @@ function TrendChart(props) {
               r: 3,
             })
           : null,
-        geometry.points.map((point, index) => h('rect', {
-          key: 'hit' + index,
-          x: Math.max(0, point.x - stepWidth / 2), y: geometry.plot.top,
-          width: stepWidth, height: geometry.plot.height,
-          fill: 'transparent',
-          onMouseEnter: () => setActive(index),
-          onMouseLeave: () => setActive(null),
-        })),
+        thresholdVisible
+          ? h('g', null,
+              h('line', {
+                className: 'up-chart__threshold',
+                x1: geometry.plot.left, x2: geometry.plot.left + geometry.plot.width,
+                y1: thresholdY, y2: thresholdY,
+              }),
+              h('text', {
+                className: 'up-chart__threshold-label',
+                x: geometry.plot.left + geometry.plot.width, y: thresholdLabelY, textAnchor: 'end',
+              }, threshold.label),
+            )
+          : null,
         activePoint !== null
           ? h('g', null,
               h('line', {
@@ -1752,15 +2359,23 @@ function TrendChart(props) {
       ),
       activePoint !== null
         ? h('div', {
-            className: 'up-chart__tip',
+            className: 'up-chart__tip' + (tooltipBelow ? ' up-chart__tip--below' : ''),
+            'aria-live': 'polite',
             style: {
-              left: (activePoint.x / width) * 100 + '%',
+              left: Math.min(TREND_TIP_MAX_PCT, Math.max(TREND_TIP_MIN_PCT, (activePoint.x / width) * 100)) + '%',
               top: (activePoint.y / height) * 100 + '%',
             },
           },
             h('div', null, fmtTimeFull(activePoint.t)),
-            h('div', { className: 'up-chart__tip-value' },
-              mode === 'diff' ? formatTrendDelta(activePoint.v, unit) : formatTrendValue(activePoint.v, unit)),
+            h('div', { className: 'up-chart__tip-value' }, activeText),
+            previousValue !== null
+              ? h('div', { className: 'up-chart__tip-delta' },
+                  '较前值 ' + formatTrendDelta(activePoint.v - previousValue, unit))
+              : null,
+            previousTime !== null && Number.isFinite(previousTime)
+              ? h('div', { className: 'up-chart__tip-delta' },
+                  '采样间隔 ' + formatDuration(activePoint.t - previousTime))
+              : null,
           )
         : null,
     ),
@@ -1768,16 +2383,16 @@ function TrendChart(props) {
 }
 
 function DetailDialog(props) {
-  const ranges = props.shortWindow ? ['all', '7d'] : ['7d', '30d', 'all']
-  const [range, setRange] = useState(ranges[0])
+  const ranges = Array.isArray(props.ranges) && props.ranges.length > 0 ? props.ranges : ['all']
+  const initialRange = ranges.indexOf(props.initialRange) >= 0 ? props.initialRange : ranges[0]
+  const [range, setRange] = useState(initialRange)
   const dialogRef = useRef(null)
   const titleId = 'up-detail-title'
   useEffect(() => {
     focusDialog(dialogRef.current)
     return bindDialogKeys(window, props.onClose)
   }, [])
-  const cutoff = range === '7d' ? Date.now() - 7 * DAY_MS : range === '30d' ? Date.now() - 30 * DAY_MS : -Infinity
-  const points = props.points.filter((p) => p.t >= cutoff)
+  const points = filterTrendPoints(props.points, range)
   const summary = points.length >= 2 ? summaryOf(points) : null
   const unit = props.unit || { kind: 'number' }
   const rows = points.map((point, index) => ({
@@ -1790,6 +2405,9 @@ function DetailDialog(props) {
     { label: '最低', value: formatTrendValue(summary.min, unit) },
     { label: '最高', value: formatTrendValue(summary.max, unit) },
     { label: '总变化', value: formatTrendDelta(summary.totalChange, unit) },
+    ...(unit.kind !== 'pct' && summary.changePct !== null
+      ? [{ label: '变化率', value: formatTrendDelta(summary.changePct, { kind: 'pct' }) }]
+      : []),
   ]
   return h('div', { className: 'up-dialog-mask', onClick: props.onClose },
     h('div', {
@@ -1802,9 +2420,9 @@ function DetailDialog(props) {
         h('span', { className: 'up-card__name', id: titleId }, props.accountName + ' · ' + props.label),
         h('span', { className: 'up-spacer' }),
         ranges.map((item) => h('button', {
-          key: item, className: 'up-btn', disabled: item === range,
+          key: item, className: 'up-btn', 'aria-pressed': item === range,
           onClick: () => setRange(item),
-        }, item === 'all' ? '全部' : '近 ' + ({ '7d': '7 天', '30d': '30 天' })[item])),
+        }, item === 'all' ? '全部' : TREND_RANGE_LABELS[item] || item)),
         h('button', {
           className: 'up-btn',
           disabled: points.length === 0,
@@ -1812,7 +2430,16 @@ function DetailDialog(props) {
         }, '导出 CSV'),
         h('button', { className: 'up-btn', onClick: props.onClose }, '关闭'),
       ),
-      h(TrendChart, { label: props.label, points, unit, large: true, onDetail: null }),
+      h(TrendChart, {
+        label: props.label,
+        points,
+        unit,
+        threshold: props.threshold,
+        large: true,
+        onDetail: null,
+        rangeLabel: range === 'all' ? '全部' : TREND_RANGE_LABELS[range] || range,
+        emptyHint: '所选范围数据不足',
+      }),
       summary !== null
         ? h('div', { className: 'up-dialog__summary' },
             summaryItems.map((item) => h('div', { className: 'up-summary', key: item.label },
@@ -1832,43 +2459,65 @@ function DetailDialog(props) {
   )
 }
 
-// 账号悬浮趋势弹层:短窗口与长窗口各自独立成图,余额账号单图;档点不足两条不伪造数据。
+// 账号悬浮趋势弹层:短窗口与长窗口各自独立成图,余额按币种各一图;档点不足两条不伪造数据。
 function TrendPopover(props) {
   const { sequences } = props
   const [detail, setDetail] = useState(null)
+  const [range, setRange] = useState(null)
   const now = Date.now()
-  const charts = Object.keys(TREND_SEQUENCE_META)
-    .map((suffix) => ({ suffix, meta: TREND_SEQUENCE_META[suffix] }))
-    .filter((item) => sequences[item.suffix] && sequences[item.suffix].points)
+  const items = trendSequenceList(sequences)
+  const rangeOptions = trendRangeOptions(items.map((item) => item.suffix))
+  const activeRange = rangeOptions.includes(range) ? range : rangeOptions[0]
+  const charts = items
     .map((item) => {
       const all = sequences[item.suffix].points
-      const points = all.slice(Math.max(0, all.length - HOVER_WINDOW_POINTS))
-      if (points.length < 2) return null
+      const points = filterTrendPoints(all, activeRange)
+      const meta = item.kind === 'balance'
+        ? { label: '余额 ' + item.currency, cycle: false }
+        : TREND_SEQUENCE_META[item.suffix]
       const unit = unitOfSequence(props.reading, item.suffix)
       // 窗口均值只对额度窗口序列有意义(余额序列是存量而非窗口用量)
-      const cycle = item.meta.cycle === true ? cycleAverages(all, { suffix: item.suffix, unit, now }) : null
+      const cycle = meta.cycle === true ? cycleAverages(all, { suffix: item.suffix, unit, now }) : null
+      const threshold = thresholdMarkerOf(unit, props.notify)
       return h(TrendChart, {
         key: item.suffix,
-        label: item.meta.label,
+        label: meta.label,
         points,
         unit,
+        threshold,
+        rangeLabel: TREND_RANGE_LABELS[activeRange],
+        emptyHint: '所选范围数据不足',
         cycle,
-        cycleEnabled: item.meta.cycle === true,
-        cycleLabel: item.meta.sliceLabel,
-        onDetail: () => setDetail({ suffix: item.suffix }),
+        cycleEnabled: meta.cycle === true,
+        cycleLabel: meta.sliceLabel,
+        onDetail: () => setDetail({ suffix: item.suffix, label: meta.label }),
       })
     })
-    .filter(Boolean)
   const detailSeq = detail ? sequences[detail.suffix] : null
   return h('div', { className: 'up-trend' },
-    charts.length === 0 ? h('div', { className: 'up-meta' }, '暂无趋势数据') : charts,
+    h('div', { className: 'up-trend__scroll' },
+      charts.length > 0
+        ? h('div', { className: 'up-trend__ranges' },
+            h('span', { className: 'up-trend__range-label' }, '时间范围'),
+            rangeOptions.map((option) => h('button', {
+              key: option,
+              className: 'up-btn up-btn--small',
+              'aria-pressed': option === activeRange,
+              onClick: () => setRange(option),
+            }, TREND_RANGE_LABELS[option])),
+          )
+        : null,
+      charts.length === 0 ? h('div', { className: 'up-meta' }, '暂无趋势数据') : charts,
+    ),
     detailSeq !== null
       ? h(DetailDialog, {
           accountName: props.accountName,
-          label: TREND_SEQUENCE_META[detail.suffix].label,
-          shortWindow: TREND_SEQUENCE_META[detail.suffix].short === true,
+          label: detail.label,
+          ranges: trendRangeOptions([detail.suffix]).concat(['all']),
+          initialRange: activeRange,
           points: detailSeq.points,
           unit: unitOfSequence(props.reading, detail.suffix),
+          threshold: thresholdMarkerOf(unitOfSequence(props.reading, detail.suffix), props.notify),
           onClose: () => setDetail(null),
         })
       : null,
@@ -1901,16 +2550,25 @@ const NOTIFY_TRISTATE = [
 ]
 
 // 通知配置卡:全局规则 + 三通道(webhook / dsh-im / 页内 toast)配置与测试。
-function NotifyConfigCard() {
+function NotifyConfigCard(props) {
   const [config, setConfig] = useState(null)
   const [imAvailable, setImAvailable] = useState(false)
   const [webhookUrl, setWebhookUrl] = useState('')
   const [quotaPct, setQuotaPct] = useState('')
   const [balanceThreshold, setBalanceThreshold] = useState('')
+  const [quotaSlope10m, setQuotaSlope10m] = useState('')
+  const [quotaSlope1h, setQuotaSlope1h] = useState('')
+  const [balanceSlope10m, setBalanceSlope10m] = useState('')
+  const [balanceSlope1h, setBalanceSlope1h] = useState('')
   const [imBotIdDraft, setImBotIdDraft] = useState('')
   const [imCatalog, setImCatalog] = useState(null)
   const [imBusy, setImBusy] = useState(false)
   const [error, setError] = useState(null)
+
+  function publishNotify(res) {
+    if (typeof props.onNotifyChange !== 'function') return
+    props.onNotifyChange(res && res.notify && typeof res.notify === 'object' ? res.notify : {})
+  }
 
   useEffect(() => {
     let alive = true
@@ -1920,6 +2578,7 @@ function NotifyConfigCard() {
         setConfig(res && res.notify ? res.notify : {})
         setWebhookUrl('')
         setImAvailable(res ? res.imAvailable === true : false)
+        publishNotify(res)
       })
       .catch((err) => { if (alive) setError('读取通知配置失败:' + (err && err.message ? err.message : String(err))) })
     return () => { alive = false }
@@ -1927,13 +2586,17 @@ function NotifyConfigCard() {
 
   function apply(res) {
     if (res && res.notify) setConfig(res.notify)
+    publishNotify(res)
     notify('通知配置已保存', 'ok')
   }
   function fail(err) {
     notify('保存失败:' + (err && err.message ? err.message : String(err)), 'error')
     // 失败权威回填:保存被拒时本卡展示态可能已偏离服务端(前序写/他人写生效),拉权威态收敛
     api('/api/usage-panel/notify-config')
-      .then((res) => { if (res && res.notify) setConfig(res.notify) })
+      .then((res) => {
+        if (res && res.notify) setConfig(res.notify)
+        publishNotify(res)
+      })
       .catch(() => {})
   }
   function patch(part) {
@@ -1951,6 +2614,37 @@ function NotifyConfigCard() {
     }
     api('/api/usage-panel/notify-config', { method: 'POST', body: JSON.stringify(part) })
       .then((res) => { apply(res); setQuotaPct(''); setBalanceThreshold('') })
+      .catch(fail)
+  }
+  function resetSlopeDrafts() {
+    setQuotaSlope10m('')
+    setQuotaSlope1h('')
+    setBalanceSlope10m('')
+    setBalanceSlope1h('')
+  }
+  function saveSlopes() {
+    const part = {}
+    if (quotaSlope10m.trim().length > 0) part.quotaSlope10mPct = Number(quotaSlope10m)
+    if (quotaSlope1h.trim().length > 0) part.quotaSlope1hPct = Number(quotaSlope1h)
+    if (balanceSlope10m.trim().length > 0) part.balanceSlope10m = Number(balanceSlope10m)
+    if (balanceSlope1h.trim().length > 0) part.balanceSlope1h = Number(balanceSlope1h)
+    if (Object.keys(part).length === 0) {
+      notify('无改动', 'ok')
+      return
+    }
+    api('/api/usage-panel/notify-config', { method: 'POST', body: JSON.stringify(part) })
+      .then((res) => { apply(res); resetSlopeDrafts() })
+      .catch(fail)
+  }
+  function clearSlopes() {
+    const part = {
+      quotaSlope10mPct: null,
+      quotaSlope1hPct: null,
+      balanceSlope10m: null,
+      balanceSlope1h: null,
+    }
+    api('/api/usage-panel/notify-config', { method: 'POST', body: JSON.stringify(part) })
+      .then((res) => { apply(res); resetSlopeDrafts() })
       .catch(fail)
   }
   function testWebhook() {
@@ -2032,6 +2726,9 @@ function NotifyConfigCard() {
   const webhookView = notifyConfigView(config)
   const webhookConfigured = webhookView.configured
   const webhookDirty = webhookUrl.trim().length > 0
+  const slopePlaceholder = (value) => (value === null || value === undefined ? '不启用' : String(value))
+  const slopeConfigured = [config.quotaSlope10mPct, config.quotaSlope1hPct, config.balanceSlope10m, config.balanceSlope1h]
+    .some((value) => value !== null && value !== undefined)
   // 通知配置一次即久,默认折叠:summary 摘要行常显状态,展开才是完整配置
   return h('details', { className: 'up-card up-fold' },
     h('summary', { className: 'up-fold__summary' },
@@ -2045,7 +2742,7 @@ function NotifyConfigCard() {
       h(Switch, {
         checked: config.enabled === true,
         label: '启用通知',
-        title: '越过用量/余额阈值或窗口重置时推送;关闭后刷新仅更新读数,不产生任何推送',
+        title: '越过用量/余额阈值、变化速率阈值或窗口重置时推送;关闭后刷新仅更新读数,不产生任何推送',
         onChange: (checked) => patch({ enabled: checked }),
       }),
     ),
@@ -2080,6 +2777,54 @@ function NotifyConfigCard() {
         title: '用量窗口轮转时,通知上一窗口的峰值用量',
         onChange: (checked) => patch({ resetNotice: checked }),
       }),
+    ),
+    // 变化告警分区:按变化速率(斜率)沿触发,单位与既有阈值同口径
+    h('div', { className: 'up-section' },
+      h('span', { className: 'up-section__title' }, '变化告警'),
+      h('div', { className: 'up-card__row' },
+        h('span', { className: 'up-field__label', title: '任一额度窗口利用率在约 10 分钟 / 1 小时内上升超过该值时通知;单位:百分点' }, '用量上升(百分点)'),
+        h('span', { className: 'up-meta' }, '10分钟'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '70px' },
+            value: quotaSlope10m,
+            onChange: (e) => setQuotaSlope10m(e.target.value),
+            placeholder: slopePlaceholder(config.quotaSlope10mPct),
+          })),
+        h('span', { className: 'up-meta' }, '1小时'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '70px' },
+            value: quotaSlope1h,
+            onChange: (e) => setQuotaSlope1h(e.target.value),
+            placeholder: slopePlaceholder(config.quotaSlope1hPct),
+          })),
+      ),
+      h('div', { className: 'up-card__row' },
+        h('span', { className: 'up-field__label', title: '任一币种可用余额在约 10 分钟 / 1 小时内下降超过该值时通知;单位:账号币种金额' }, '余额下降(金额)'),
+        h('span', { className: 'up-meta' }, '10分钟'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '90px' },
+            value: balanceSlope10m,
+            onChange: (e) => setBalanceSlope10m(e.target.value),
+            placeholder: slopePlaceholder(config.balanceSlope10m),
+          })),
+        h('span', { className: 'up-meta' }, '1小时'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '90px' },
+            value: balanceSlope1h,
+            onChange: (e) => setBalanceSlope1h(e.target.value),
+            placeholder: slopePlaceholder(config.balanceSlope1h),
+          })),
+      ),
+      h('div', { className: 'up-card__row' },
+        h('button', { className: 'up-btn up-btn--primary', onClick: saveSlopes }, '保存变化阈值'),
+        slopeConfigured
+          ? h('button', { className: 'up-btn up-btn--danger', onClick: clearSlopes }, '清除变化阈值')
+          : null,
+      ),
     ),
     // 通道分区
     h('div', { className: 'up-section' },
@@ -2241,10 +2986,14 @@ function UsagePanelApp() {
   const [armed, setArmed] = useState(null)
   const [sequences, setSequences] = useState({})
   const [pollArmed, setPollArmed] = useState(null)
+  const [notifyConfig, setNotifyConfig] = useState({})
   // 账号表修订号:保存时随请求带上,服务端不一致即 409,避免旧窗口整表覆盖
   const revisionRef = useRef(null)
   // 最新账号快照:对账时按 queriedAt 差异只重拉变化账号的历史序列
   const accountsRef = useRef(null)
+  const [dragState, setDragState] = useState(null)
+  // 排序保存在途时忽略新的拖动,避免并发提交基于同一 revision 相互覆盖
+  const reorderInFlightRef = useRef(false)
 
   function sequencesOfAccount(previous, id) {
     const next = { ...previous }
@@ -2447,7 +3196,8 @@ function UsagePanelApp() {
       })
   }
 
-  function saveAccounts(nextAccounts) {
+  function saveAccounts(nextAccounts, options = {}) {
+    const { closeEditing = true, successMessage = '配置已保存' } = options
     // 保存(cancel 经表单回调同等)也算其它交互:确认态不得跨保存残留
     disarmDelete()
     const payload = { accounts: nextAccounts }
@@ -2458,10 +3208,10 @@ function UsagePanelApp() {
         accountsRef.current = list
         setAccounts(list)
         if (res && typeof res.revision === 'number') revisionRef.current = res.revision
-        setEditing(null)
+        if (closeEditing) setEditing(null)
         // 账号已保存但历史清理失败时如实告警,不显示「已保存成功」掩盖磁盘残留
         if (res && res.historyWarning) notify('配置已保存,但历史清理失败:' + res.historyWarning, 'error')
-        else notify('配置已保存', 'ok')
+        else notify(successMessage, 'ok')
       })
       .catch((error) => {
         if (error && error.status === 409) {
@@ -2482,6 +3232,60 @@ function UsagePanelApp() {
     saveAccounts(accounts.filter((item) => item.id !== account.id))
   }
 
+  function commitAccountOrder(nextAccounts) {
+    if (nextAccounts === null || reorderInFlightRef.current) return
+    reorderInFlightRef.current = true
+    saveAccounts(nextAccounts, { closeEditing: false, successMessage: '排序已保存' })
+      .finally(() => { reorderInFlightRef.current = false })
+  }
+
+  function startAccountDrag(accountId, event) {
+    if (reorderInFlightRef.current || !Array.isArray(accountsRef.current) || accountsRef.current.length < 2) {
+      event.preventDefault()
+      return
+    }
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', accountId)
+    }
+    setDragState({ id: accountId, overId: null, after: false })
+  }
+
+  function dragAccountOver(accountId, event) {
+    if (dragState === null || dragState.id === accountId) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    const after = dropAfterOf(event)
+    if (dragState.overId !== accountId || dragState.after !== after) {
+      setDragState({ ...dragState, overId: accountId, after })
+    }
+  }
+
+  function dragAccountLeave(accountId, event) {
+    if (event.currentTarget.contains(event.relatedTarget)) return
+    setDragState((previous) => (previous !== null && previous.overId === accountId
+      ? { ...previous, overId: null }
+      : previous))
+  }
+
+  function dropAccount(accountId, event) {
+    event.preventDefault()
+    const current = dragState
+    setDragState(null)
+    if (current === null || current.id === accountId) return
+    const after = dropAfterOf(event)
+    commitAccountOrder(reorderAccounts(accountsRef.current || [], current.id, accountId, after))
+  }
+
+  function dropAfterOf(event) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return event.clientY > rect.top + rect.height / 2
+  }
+
+  function moveAccountFromKeyboard(accountId, offset) {
+    commitAccountOrder(moveAccountBy(accountsRef.current || [], accountId, offset))
+  }
+
   if (accounts === null) {
     return h('div', { className: 'up-panel' },
       h('style', { 'data-plugin': '@mzzsfy/dsh-usage-panel', dangerouslySetInnerHTML: { __html: CSS } }),
@@ -2499,11 +3303,27 @@ function UsagePanelApp() {
       key: account.id,
       account,
       sequences: own,
+      notify: notifyConfig,
       busy: busy[account.id] === true,
       deleteArmed: armed === account.id,
+      sortable: accounts.length > 1,
+      dragging: dragState !== null && dragState.id === account.id,
+      dropEdge: dragState !== null && dragState.overId === account.id
+        ? (dragState.after ? 'after' : 'before')
+        : null,
       onRefresh: () => refreshOne(account.id),
       onEdit: () => { disarmDelete(); setEditing(account) },
       onDelete: () => onDelete(account),
+      onDragStart: (event) => startAccountDrag(account.id, event),
+      onDragLeave: (event) => dragAccountLeave(account.id, event),
+      onDragOver: (event) => dragAccountOver(account.id, event),
+      onDrop: (event) => dropAccount(account.id, event),
+      onDragEnd: () => setDragState(null),
+      onKeyDown: (event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+        event.preventDefault()
+        moveAccountFromKeyboard(account.id, event.key === 'ArrowUp' ? -1 : 1)
+      },
     })
   })
 
@@ -2520,14 +3340,17 @@ function UsagePanelApp() {
     pollArmed === false ? h('div', { className: 'up-notice up-notice--error' },
       '自动轮询未运行(宿主定时服务不可用);手动查询不受影响。') : null,
     accounts.length > 0 ? h(OverviewBar, { accounts }) : null,
-    h(NotifyConfigCard),
+    h(NotifyConfigCard, { onNotifyChange: setNotifyConfig }),
     editing !== null
       ? h(AccountForm, {
           key: editing.id || 'new',
           initial: editing.isNew ? null : editing,
           onCancel: () => setEditing(null),
           onSave: (built) => {
-            saveAccounts(accounts.filter((item) => item.id !== built.id).concat([built]))
+            const exists = accounts.some((item) => item.id === built.id)
+            saveAccounts(exists
+              ? accounts.map((item) => (item.id === built.id ? built : item))
+              : accounts.concat([built]))
           },
         })
       : null,

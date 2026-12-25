@@ -372,6 +372,9 @@ const sdkValuesSemanticsOf = (values) =>
 // 任务文件里代表工作区根的 cwd 占位(编辑器口径)
 const WORKSPACE_FOLDER = '${workspaceFolder}'
 
+// 任务与配置的 cwd 语义:根占位与未指定目录同值
+const normalizeCwd = (cwd) => (cwd === WORKSPACE_FOLDER ? null : cwd)
+
 // 任务语义配对的键:名字按第 3 节口径(去首尾空白),用于「这条任务是不是这条配置的」
 export const taskNameKey = (label) => trimmed(label)
 
@@ -380,10 +383,11 @@ export const semanticKeyOf = ({ command, args, cwd, env }) => {
   const pairs = Object.entries(isPlainObject(env) ? env : {})
     .map(([key, value]) => [key, String(value)])
     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+  const normalizedCwd = normalizeCwd(cwd)
   return JSON.stringify({
     command: typeof command === 'string' ? command : '',
     args: Array.isArray(args) ? args.map((item) => String(item)) : [],
-    cwd: typeof cwd === 'string' && cwd !== '' ? cwd : null,
+    cwd: typeof normalizedCwd === 'string' && normalizedCwd !== '' ? normalizedCwd : null,
     env: pairs,
   })
 }
@@ -395,7 +399,11 @@ export const semanticKeyOfConfig = (config) => {
   const copy = isPlainObject(config?.task) ? config.task : {}
   const pick = (key) => (copy[key] !== undefined ? copy[key] : config?.[key])
   const options = isPlainObject(copy.options) ? copy.options : isPlainObject(config?.options) ? config.options : {}
-  return digestInputOf({ command: pick('command'), args: pick('args'), options })
+  return digestInputOf({
+    command: pick('command'),
+    args: pick('args'),
+    options: { cwd: normalizeCwd(options.cwd), env: options.env },
+  })
 }
 
 // tasks.json 里一条任务的语义身份(与配置侧同一把尺子)。
@@ -405,7 +413,7 @@ export const semanticKeyOfTask = (task) => {
   return digestInputOf({
     command: task?.command,
     args: task?.args,
-    options: { cwd: options.cwd === WORKSPACE_FOLDER ? null : options.cwd, env: options.env },
+    options: { cwd: normalizeCwd(options.cwd), env: options.env },
   })
 }
 

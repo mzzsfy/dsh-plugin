@@ -24,6 +24,15 @@ import {
 } from './client-settings-view.js'
 import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
 import {
+  defaultSelectedKeys,
+  scanFailureText,
+  scanImportFailureText,
+  scanRetryFailureText,
+  scanSelectableKeys,
+  scanVisibleSelectableKeys,
+  selectedKeysAfterRescan,
+} from './model/scan-view.js'
+import {
   badgeClassOfRun,
   badgeTextOfRun,
   failureTitleOf,
@@ -86,10 +95,11 @@ window.__ModuleLoader__.load({
       search: 'M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 10l4 4',
       clear: 'M2 3h12M2 7h8M2 11h4M9 10l5 5M14 10l-5 5',
       restore: 'M6 2 2 6l4 4M2 6h8a4 4 0 0 1 0 8H7',
-      reload: 'M14 3v4h-4M14 7a6 6 0 1 0-1 5',
+      reload: 'M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33',
       close: 'M3 3l10 10M13 3 3 13',
     }
-    const toolIcon = (name) => h('svg', {
+    const toolIcon = (name, className) => h('svg', {
+      className,
       width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
       strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
     }, h('path', { d: toolPaths[name] }))
@@ -104,6 +114,7 @@ window.__ModuleLoader__.load({
 
     // 球与面板的几何(第 13 节)
     const BALL_SIZE = 44
+    const BALL_SIDE = { LEFT: 'left', RIGHT: 'right' }
     const VIEWPORT_MARGIN = 16
     const PANEL_WIDTH = 760
     const LIST_MIN_WIDTH = 220
@@ -210,6 +221,7 @@ window.__ModuleLoader__.load({
 ${root} {
   --rd-bg-panel: var(--dsw-alias-bg-layer-1);
   --rd-bg-subtle: var(--dsw-alias-bg-layer-2);
+  --rd-bg-muted: var(--dsw-alias-bg-module-platform);
   --rd-bg-hover: var(--dsw-alias-interactive-bg-hover);
   --rd-bg-selected: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
   --rd-line: var(--dsw-alias-border-l2);
@@ -224,12 +236,46 @@ ${root} {
   --rd-shadow-overlay: var(--dsw-shadow-lv3);
 }
 `
+    // 语言分类识别色：仅用于区分语言身份，不承载状态语义，随宿主亮暗主题切换。
+    const SCAN_KIND_TONES = [
+      ['node', 142, 70, 38, 64],
+      ['deno', 168, 70, 38, 64],
+      ['python', 214, 72, 42, 68],
+      ['go', 195, 72, 38, 64],
+      ['rust', 18, 72, 36, 58],
+      ['java', 356, 72, 42, 66],
+      ['dotnet', 264, 72, 42, 66],
+      ['php', 288, 71, 42, 66],
+      ['ruby', 334, 72, 42, 66],
+      ['elixir', 310, 70, 42, 66],
+      ['scala', 238, 70, 42, 66],
+      ['dart', 72, 70, 34, 54],
+      ['swift', 40, 72, 36, 58],
+    ]
+    const scanKindTokens = (dark) => SCAN_KIND_TONES
+      .map(([kind, hue, saturation, light, darkLight]) =>
+        `  --rd-scan-kind-${kind}: hsl(${hue} ${saturation}% ${dark ? darkLight : light}%);`)
+      .join('\n')
+    const SCAN_KIND_TONE_RULES = SCAN_KIND_TONES
+      .map(([kind]) =>
+        `.rd-editor__scan-group[data-group-type="language"][data-kind="${kind}"] { --rd-scan-tone: var(--rd-scan-kind-${kind}); }`)
+      .join('\n')
 
     const CSS = `
 ${RD_TOKENS('.rd-float-panel')}
 ${RD_TOKENS('.rd-ball, .rd-settings, .rd-settings-block, .rd-menu')}
 ${RD_TOKENS('.rd-editor-overlay')}
 ${RD_TOKENS('.rd-search-modal, .rd-deep')}
+/* 扫描结果的分类识别色与选中蓝：语言色只标识语言，选中蓝不改写主操作按钮色。 */
+.rd-editor-overlay {
+${scanKindTokens(false)}
+  --rd-scan-tone: var(--dsw-alias-label-tertiary);
+  --rd-scan-active: var(--dsw-alias-state-business-primary);
+}
+[data-ds-dark-theme] .rd-editor-overlay {
+${scanKindTokens(true)}
+}
+${SCAN_KIND_TONE_RULES}
 /* ---------- 悬浮球:44px 固定,hairline 描边 + 双层柔和阴影 ---------- */
 .rd-ball {
   position: fixed;
@@ -378,16 +424,19 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
   padding: 0;
 }
 .rd-float-reload:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
-.rd-float-reload[data-refresh-hint="true"] svg {
+.rd-float-reload .rd-refresh-glyph {
+  transform-box: view-box;
   transform-origin: center;
+}
+.rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph {
   animation: rd-refresh-attention 2.4s linear infinite;
 }
 @keyframes rd-refresh-attention {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from { transform: rotate(0turn); }
+  to { transform: rotate(1turn); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .rd-float-reload[data-refresh-hint="true"] svg { animation: none; color: var(--rd-accent); }
+  .rd-float-reload[data-refresh-hint="true"] .rd-refresh-glyph { animation: none; color: var(--rd-accent); }
 }
 /* 标题栏按 IDEA 工具窗口标题取形态:标题占满左侧并省略,动作区贴右 */
 .rd-float-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -723,7 +772,299 @@ ${RD_TOKENS('.rd-search-modal, .rd-deep')}
   font-size: 12px;
 }
 .rd-empty--error { color: var(--rd-err); }
-.rd-empty-new { margin-top: 8px; }
+.rd-empty--guide { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; }
+.rd-empty__desc { max-width: 520px; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
+.rd-empty__desc-title { color: var(--rd-text); font-weight: 600; }
+.rd-empty__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
+.rd-empty__actions .rd-button-primary { align-self: auto; }
+.rd-empty-new, .rd-empty-scan { margin: 0; }
+/* 从项目添加运行配置:盖住整个编辑器,结果区自己滚动 */
+.rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
+.rd-editor__scan > .rd-editor__detail-head { flex: none; }
+.rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.rd-editor__scan-subtitle, .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-progress { color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-editor__scan-search { display: flex; align-items: center; gap: 8px; }
+.rd-editor__scan-filter { flex: 1 1 auto; width: auto; height: 32px; }
+.rd-editor__scan-filter:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+  border-color: var(--dsw-alias-state-business-primary);
+}
+.rd-editor__scan .rd-button { min-height: 32px; flex: 0 0 auto; white-space: nowrap; }
+.rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
+.rd-editor__scan-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-scan-active) 6%, transparent);
+}
+.rd-editor__scan-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.rd-editor__scan-filter-scope, .rd-editor__scan-collapse-scope { color: var(--rd-text-2); font-size: 12px; }
+.rd-editor__scan-group-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; margin-left: auto; }
+.rd-editor__scan-group-option { font-size: 12px; color: var(--rd-text-2); }
+.rd-editor__scan-group-option .rd-switch__track { width: 34px; height: 19px; }
+.rd-editor__scan-group-option .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
+.rd-editor__scan-group-option input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-editor__scan-group-option input:checked + .rd-switch__track { background: var(--rd-scan-active); opacity: 1; }
+.rd-editor__scan-group-option input:focus-visible + .rd-switch__track { outline: 2px solid var(--rd-scan-active); outline-offset: 1px; }
+.rd-editor__scan-group-option input:disabled + .rd-switch__track { opacity: 0.5; }
+.rd-editor__scan-group-option-label { color: var(--rd-text); }
+.rd-editor .rd-editor__scan :is(button, summary):focus-visible { outline-color: var(--rd-scan-active); }
+.rd-editor__scan-error {
+  color: var(--rd-text);
+  font-size: 12px;
+  white-space: pre-line;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--rd-err) 45%, transparent);
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-err) 8%, transparent);
+}
+.rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
+.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; min-width: 0; }
+.rd-editor__scan-group-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.rd-editor__scan-group-select {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 2px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-editor__scan-group-select--space { cursor: default; }
+.rd-editor__scan-group-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rd-editor__scan-group-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 2px; /* 方形选框的图形圆角 */
+  background: transparent;
+  color: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  transition: background 120ms, border-color 120ms;
+}
+.rd-editor__scan-group-box::after { content: ''; position: absolute; opacity: 0; }
+.rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box,
+.rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box {
+  background: var(--rd-scan-active);
+  border-color: var(--rd-scan-active);
+}
+.rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box::after {
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 1;
+}
+.rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box::after {
+  width: 8px;
+  height: 2px;
+  background: currentColor;
+  opacity: 1;
+}
+.rd-editor__scan-group-checkbox:focus-visible + .rd-editor__scan-group-box {
+  outline: 2px solid var(--rd-scan-active);
+  outline-offset: 2px;
+}
+.rd-editor__scan-group-checkbox:disabled { cursor: not-allowed; }
+.rd-editor__scan-group-checkbox:disabled + .rd-editor__scan-group-box { opacity: 0.5; }
+.rd-editor__scan-group-toggle {
+  display: flex;
+  align-items: flex-start;
+  flex: 1 1 auto;
+  gap: 8px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rd-editor__scan-group-toggle:hover { background: var(--rd-bg-hover); }
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head {
+  background: color-mix(in srgb, var(--rd-scan-tone) 7%, transparent);
+  border-radius: var(--dsw-radius-sm);
+}
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head:hover {
+  background: color-mix(in srgb, var(--rd-scan-tone) 11%, transparent);
+}
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle:hover { background: transparent; }
+.rd-editor__scan-group-arrow { flex: none; display: inline-grid; place-items: center; width: 14px; height: 24px; color: var(--rd-text-2); }
+.rd-editor__scan-group-arrow::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  transition: transform 120ms ease;
+}
+.rd-editor__scan-group-toggle[aria-expanded="false"] .rd-editor__scan-group-arrow::before { transform: rotate(-45deg); }
+.rd-editor__scan-group-glyph {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--rd-text-3);
+}
+.rd-editor__scan-group-glyph svg { display: block; width: 16px; height: 16px; }
+.rd-editor__scan-group-glyph--space { visibility: hidden; }
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle > .rd-editor__scan-group-glyph {
+  background: color-mix(in srgb, var(--rd-scan-tone) 12%, transparent);
+  color: color-mix(in srgb, var(--rd-scan-tone) 88%, var(--rd-text));
+}
+.rd-editor__scan-group-label { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; padding-top: 2px; }
+.rd-editor__scan-group-name { min-width: 0; font-size: 13px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.rd-editor__scan-body > .rd-editor__scan-group > .rd-editor__scan-group-head .rd-editor__scan-group-name { font-size: 14px; }
+.rd-editor__scan-group-meta { color: var(--rd-text-2); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.rd-editor__scan-group-count {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--rd-text-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+.rd-editor__scan-group-items { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
+.rd-editor__scan-group-items[hidden] { display: none; }
+.rd-editor__scan-group-children {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 8px;
+}
+.rd-editor__scan-group-children::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-left: 1px solid var(--rd-line);
+  pointer-events: none;
+}
+.rd-editor__scan-group-children--capped { padding-left: 0; }
+.rd-editor__scan-group-children--capped::before { display: none; }
+.rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 0; border-radius: var(--dsw-radius-sm); background: color-mix(in srgb, var(--rd-bg-muted) 70%, var(--rd-bg-panel)); color: var(--rd-text); font-size: 12px; }
+label.rd-editor__scan-item { cursor: pointer; }
+label.rd-editor__scan-item:hover { background: var(--rd-bg-hover); }
+label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor: not-allowed; }
+.rd-editor__scan-item-check {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 20px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-editor__scan-item-check--space { cursor: default; }
+.rd-editor__scan-item-checkbox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rd-editor__scan-item-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 2px; /* 方形选框的图形圆角 */
+  background: transparent;
+  color: var(--dsw-alias-bg-base);
+  pointer-events: none;
+  transition: background 120ms, border-color 120ms;
+}
+.rd-editor__scan-item-box::after { content: ''; position: absolute; opacity: 0; }
+.rd-editor__scan-item-checkbox:checked + .rd-editor__scan-item-box { background: var(--rd-scan-active); border-color: var(--rd-scan-active); }
+.rd-editor__scan-item-checkbox:checked + .rd-editor__scan-item-box::after {
+  width: 4px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 1;
+}
+.rd-editor__scan-item-checkbox:focus-visible + .rd-editor__scan-item-box { outline: 2px solid var(--rd-scan-active); outline-offset: 2px; }
+.rd-editor__scan-item-checkbox:disabled { cursor: not-allowed; }
+.rd-editor__scan-item-checkbox:disabled + .rd-editor__scan-item-box { opacity: 0.5; }
+.rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rd-editor__scan-label { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-editor__scan-badge { flex: none; padding: 0 6px; border: 1px solid var(--rd-line); border-radius: 999px; color: var(--rd-text-2); font-size: 11px; line-height: 16px; }
+.rd-editor__scan-command-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.rd-editor__scan-command-prefix { flex: none; color: var(--rd-text-3); font-size: 11px; }
+.rd-editor__scan-command { font-family: var(--ds-font-family-code); font-size: 12px; color: var(--rd-text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rd-editor__scan-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
+.rd-editor__scan-foot { flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--rd-line-soft); background: var(--rd-bg-panel); }
+.rd-editor__scan-foot-hint { flex: 1 1 240px; min-width: 0; color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
+.rd-editor__scan-foot-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.rd-editor__scan-foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
+.rd-editor .rd-editor__banner--success {
+  background: color-mix(in srgb, var(--rd-ok) 12%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--rd-ok) 45%, transparent);
+}
+.rd-editor .rd-editor__banner--success:focus-visible { outline: 2px solid var(--rd-ok); outline-offset: -2px; }
+.rd-editor__scan-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 12px 4px; }
+.rd-editor__scan-entry-button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.rd-editor__scan-entry-reason { color: var(--rd-text-3); font-size: 12px; line-height: 18px; }
+@media (prefers-reduced-motion: reduce) {
+  .rd-editor__scan-group-arrow::before,
+  .rd-editor__scan-group-box,
+  .rd-editor__scan-item-box { transition: none; }
+}
+@media (max-width: 700px) {
+  .rd-editor__scan-body { padding: 12px 16px; }
+  .rd-editor__scan-foot { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  .rd-editor__scan-foot-actions { width: 100%; margin-left: 0; }
+}
 /* 右键菜单:radius 6px、4px 内边距、项 24px */
 .rd-menu {
   box-sizing: border-box;
@@ -1358,15 +1699,81 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     // 代次查询格:只有拿到整数代次才拼,缺代次时宁可不拼也不拼出 undefined
     const seqQuery = (runSeq) => (Number.isInteger(runSeq) && runSeq > 0 ? `&runSeq=${runSeq}` : '')
 
-    const fetchJson = async (path, init, workspaceId = null) => {
+    const requestHeaders = (init, workspaceId = null) => {
       const headers = { 'content-type': 'application/json', ...(init?.headers ?? {}) }
       // 带上宿主当前会话:服务端靠它解析工作区。面板标识跟随每个请求
       if (currentSessionId !== null) headers[SESSION_HEADER] = currentSessionId
       if (typeof workspaceId === 'string' && workspaceId !== '') headers[WORKSPACE_HEADER] = workspaceId
       headers[PANEL_HEADER] = PANEL_ID_VALUE
-      const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers })
+      return headers
+    }
+
+    const fetchJson = async (path, init, workspaceId = null) => {
+      const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.json()
+    }
+
+    // 扫描响应可能是 NDJSON 进度流;旧服务仍回普通 JSON,按 content-type 兼容两条路径
+    const fetchScanJson = async (path, init, workspaceId = null, onProgress = null) => {
+      const headers = requestHeaders(init, workspaceId)
+      headers.accept = 'application/x-ndjson'
+      const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const contentType = typeof response.headers?.get === 'function'
+        ? response.headers.get('content-type') ?? ''
+        : ''
+      if (!contentType.toLowerCase().includes('application/x-ndjson')) return response.json()
+      if (response.body === null || typeof response.body?.getReader !== 'function') {
+        throw new Error('流式识别响应不可读取')
+      }
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finalResult
+      let hasResult = false
+      let done = false
+      const consumeLine = (line) => {
+        const text = line.trim()
+        if (text === '') return
+        const frame = JSON.parse(text)
+        if (frame?.kind === 'progress') {
+          onProgress?.(frame.progress ?? null)
+          return
+        }
+        if (frame?.kind === 'result') {
+          finalResult = frame.result
+          hasResult = true
+        }
+      }
+      try {
+        while (!hasResult) {
+          const step = await reader.read()
+          done = step.done
+          if (done) break
+          buffer += decoder.decode(step.value, { stream: true })
+          let newline = buffer.indexOf('\n')
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline)
+            buffer = buffer.slice(newline + 1)
+            consumeLine(line)
+            if (hasResult) break
+            newline = buffer.indexOf('\n')
+          }
+        }
+        if (!hasResult) {
+          buffer += decoder.decode()
+          if (buffer.trim() !== '') consumeLine(buffer)
+        }
+        if (!hasResult) throw new Error('流式识别响应缺少结果帧')
+        if (!done) await reader.cancel().catch(() => {})
+        return finalResult
+      } catch (error) {
+        await reader.cancel().catch(() => {})
+        throw error
+      } finally {
+        reader.releaseLock()
+      }
     }
 
     // 帧通道地址。
@@ -3176,6 +3583,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         editorState: null,
         editorHost: null,
         editorBusy: false,
+        editorScan: null,
         // 原始日志入口状态:倒计时起点 + 失败原因,只属于当前选中的记录(键是 runId)
         logOpen: openLogInitial(),
         logOpenKey: null,
@@ -3235,6 +3643,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
         pageSession.rowDrag?.cancel()
+        if (pageSession.editorScan !== null && pageSession.editorScan !== undefined) {
+          pageSession.editorScan = null
+          renderEditorOverlayRef.current()
+        }
         // 会话号与读取序号一起捕获:序号会被新一轮 apply 复位,单看序号挡不住跨会话碰撞
         const generation = pageGeneration
         const token = ++pageSession.readToken
@@ -3549,6 +3961,192 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         bump()
       }
       const editorRootRef = useRef(null)
+      const openEditorScanRef = useRef(null)
+      // 扫描与导入沿用编辑器入口的禁用口径:有草稿、只读或写入中都不发起
+      const skippedCountOf = (value) => Array.isArray(value)
+        ? value.length
+        : typeof value === 'number' && value > 0 ? Math.floor(value) : 0
+      const runEditorScan = async ({ keepPrevious = false } = {}) => {
+        const current = pageSession.editorState
+        if (current === null || current.dirty === true || current.readOnly === true || pageSession.editorBusy === true) return
+        if (pageSession.editorScan?.loading === true || pageSession.editorScan?.busy === true) return
+        const bound = current.boundWorkspace
+        if (!bound) return
+        const generation = pageGeneration
+        const previous = pageSession.editorScan
+        const filter = keepPrevious === true && typeof previous?.filter === 'string' ? previous.filter : ''
+        const scan = { loading: true, result: null, selected: new Set(), busy: false, error: null, notice: null, filter, progress: null }
+        pageSession.editorScan = scan
+        renderEditorOverlayRef.current()
+        let result
+        try {
+          result = await fetchScanJson('/configs/scan', { method: 'POST' }, bound.id, (progress) => {
+            if (generation !== pageGeneration || pageSession.editorScan !== scan) return
+            const latest = pageSession.editorState
+            if (latest === null || latest.boundWorkspace?.id !== bound.id) return
+            scan.progress = progress
+            renderEditorOverlayRef.current()
+          })
+        } catch (error) {
+          result = { ok: false, code: 'network', reason: String(error?.message ?? error) }
+        }
+        if (generation !== pageGeneration || pageSession.editorScan !== scan) return
+        const latest = pageSession.editorState
+        if (latest === null || latest.boundWorkspace?.id !== bound.id) {
+          pageSession.editorScan = null
+          renderEditorOverlayRef.current()
+          return
+        }
+        const selectedKeys = keepPrevious === true
+          ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result)
+          : defaultSelectedKeys(result)
+        const retryFailed = keepPrevious === true && previous?.result !== null && previous?.result !== undefined
+        pageSession.editorScan = result?.ok === true
+          ? { ...scan, loading: false, progress: null, result, selected: new Set(selectedKeys), error: null, notice: null }
+          : {
+            ...scan,
+            loading: false,
+            progress: null,
+            result: retryFailed ? previous.result : null,
+            selected: new Set(retryFailed ? previous.selected ?? [] : []),
+            error: retryFailed ? scanRetryFailureText(result) : scanFailureText(result),
+            notice: null,
+          }
+        renderEditorOverlayRef.current()
+      }
+      const openEditorScan = () => runEditorScan()
+      const rescanEditorScan = () => runEditorScan({ keepPrevious: true })
+      openEditorScanRef.current = openEditorScan
+      const closeEditorScan = () => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.busy === true) return
+        pageSession.editorScan = null
+        renderEditorOverlayRef.current()
+      }
+      const toggleEditorScan = (key, checked) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        if (typeof key !== 'string' || key === '') return
+        if (!(scan.result?.suggestions ?? []).some(item => item?.key === key && item.existing !== true)) return
+        const selected = new Set(scan.selected ?? [])
+        if (checked === true) selected.add(key)
+        else selected.delete(key)
+        pageSession.editorScan = { ...scan, selected, notice: null }
+        renderEditorOverlayRef.current()
+      }
+      const toggleAllEditorScan = (checked) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        const keys = scanVisibleSelectableKeys(scan.result, scan.filter)
+        if (keys.length === 0) return
+        const selected = new Set(scan.selected ?? [])
+        for (const key of keys) {
+          if (checked === true) selected.add(key)
+          else selected.delete(key)
+        }
+        pageSession.editorScan = { ...scan, selected, notice: null }
+        renderEditorOverlayRef.current()
+      }
+      const toggleGroupEditorScan = (keys, checked) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        if (!Array.isArray(keys)) return
+        const selectable = new Set(scanSelectableKeys(scan.result))
+        const selected = new Set(scan.selected ?? [])
+        const targets = new Set()
+        for (const key of keys) {
+          if (typeof key !== 'string' || key === '' || targets.has(key) || !selectable.has(key)) continue
+          targets.add(key)
+        }
+        if (targets.size === 0) return
+        for (const key of targets) {
+          if (checked === true) selected.add(key)
+          else selected.delete(key)
+        }
+        pageSession.editorScan = { ...scan, selected, notice: null }
+        renderEditorOverlayRef.current()
+      }
+      const filterEditorScan = (value) => {
+        const scan = pageSession.editorScan
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        const filter = typeof value === 'string' ? value : ''
+        if (scan.filter === filter) return
+        pageSession.editorScan = { ...scan, filter }
+        renderEditorOverlayRef.current()
+      }
+      const importEditorScan = async () => {
+        const scan = pageSession.editorScan
+        const current = pageSession.editorState
+        if (scan === null || scan === undefined || scan.loading === true || scan.busy === true) return
+        if (current === null || current.readOnly === true || pageSession.editorBusy === true) return
+        const bound = current.boundWorkspace
+        if (!bound) return
+        const selectable = new Set((scan.result?.suggestions ?? [])
+          .filter(item => item !== null && typeof item === 'object' && typeof item.key === 'string' && item.existing !== true)
+          .map(item => item.key))
+        const keys = [...(scan.selected ?? [])].filter(key => selectable.has(key))
+        if (keys.length === 0) return
+        const generation = pageGeneration
+        const busyScan = { ...scan, busy: true, error: null, notice: null }
+        pageSession.editorScan = busyScan
+        renderEditorOverlayRef.current()
+        let result
+        try {
+          result = await fetchJson('/configs/import', { method: 'POST', body: JSON.stringify({ keys }) }, bound.id)
+        } catch (error) {
+          result = { ok: false, code: 'network', reason: String(error?.message ?? error) }
+        }
+        if (generation !== pageGeneration || pageSession.editorScan !== busyScan) return
+        const latest = pageSession.editorState
+        if (latest === null || latest.boundWorkspace?.id !== bound.id) {
+          pageSession.editorScan = null
+          renderEditorOverlayRef.current()
+          return
+        }
+        const added = typeof result?.added === 'number' && result.added > 0 ? Math.floor(result.added) : 0
+        let replaced = null
+        if (added > 0) {
+          const configIds = Array.isArray(result?.configIds) ? result.configIds : []
+          const configId = typeof configIds[0] === 'string' ? configIds[0] : undefined
+          let opened = null
+          try {
+            opened = await editorHalf.openConfigEditor({
+              entry: 'manage',
+              configId,
+              request: (path, init) => fetchJson(path, init, bound.id),
+            })
+          } catch {
+            opened = null
+          }
+          if (generation !== pageGeneration || pageSession.editorScan !== busyScan) return
+          const after = pageSession.editorState
+          if (after === null || after.boundWorkspace?.id !== bound.id) {
+            pageSession.editorScan = null
+            renderEditorOverlayRef.current()
+            return
+          }
+          if (opened?.ok === true) replaced = { ...opened.state, boundWorkspace: bound }
+        }
+        if (result?.ok === true) {
+          if (added > 0) {
+            if (replaced !== null) {
+              pageSession.editorState = { ...replaced, importSuccess: added }
+              pageSession.editorScan = null
+            } else {
+              pageSession.editorScan = { ...busyScan, busy: false, error: `已添加 ${added} 个运行配置，但重新打开编辑器失败，请重新打开编辑器` }
+            }
+            renderEditorOverlayRef.current()
+            return
+          }
+          const skipped = skippedCountOf(result?.skipped)
+          pageSession.editorScan = { ...busyScan, busy: false, notice: skipped > 0 ? `没有新增配置，已跳过 ${skipped} 条` : '没有新增配置' }
+          renderEditorOverlayRef.current()
+          return
+        }
+        if (replaced !== null) pageSession.editorState = replaced
+        pageSession.editorScan = { ...busyScan, busy: false, error: scanImportFailureText(result) }
+        renderEditorOverlayRef.current()
+      }
       const renderEditorOverlayRef = useRef(() => {
       })
       renderEditorOverlayRef.current = () => {
@@ -3575,6 +4173,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         editorRootRef.current.render(h(EditorView, {
           state: current,
           busy: pageSession.editorBusy === true,
+          scan: pageSession.editorScan,
+          onScanOpen: () => void openEditorScan(),
+          onScanRescan: () => void rescanEditorScan(),
+          onScanClose: closeEditorScan,
+          onScanToggle: toggleEditorScan,
+          onScanToggleAll: toggleAllEditorScan,
+          onScanGroupToggle: toggleGroupEditorScan,
+          onScanFilter: filterEditorScan,
+          onScanImport: () => void importEditorScan(),
           Manager: SettingsSection,
           onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),
           onRefreshCatalog: async () => {
@@ -3592,7 +4199,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (!now || now.readOnly || pageSession.editorBusy) return
             const drafts = new Map(now.drafts)
             if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft())
-            pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: 'create', saveError: null }
+            pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: 'create', saveError: null, importSuccess: 0 }
             renderEditorOverlayRef.current()
           },
           onDelete: deleteEditorConfig,
@@ -3602,7 +4209,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (draft === undefined || now.selectedId !== configId) return
             const drafts = new Map(now.drafts)
             drafts.set(configId, applyEdit(draft, patch))
-            pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId) }
+            pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 }
             pageSession.editorRenderQueued = false
             renderEditorOverlayRef.current()
           },
@@ -3645,6 +4252,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (now === null) return
             const bound = now.boundWorkspace ?? null
             pageSession.editorState = null
+            pageSession.editorScan = null
             renderEditorOverlayRef.current()
             if (bound !== null) void reloadRef.current(bound)
           },
@@ -3701,6 +4309,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return
           }
           pageSession.editorState = null
+          pageSession.editorScan = null
           pageSession.dropSelected?.()
           await closeEditorAfterWrite(bound, generation)
         } finally {
@@ -3743,6 +4352,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return
           }
           pageSession.editorState = null
+          pageSession.editorScan = null
           pageSession.dropSelected?.()
           await closeEditorAfterWrite(bound, generation)
         } finally {
@@ -3842,6 +4452,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (loaded === null) return
         // 这一次打开属于哪一轮页面会话
         const generation = pageGeneration
+        pageSession.editorScan = null
         pageSession.editorBusy = true
         bump()
         try {
@@ -3873,6 +4484,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const closeEditor = useCallback(async () => {
         const opened = pageSession.editorState
         pageSession.editorState = null
+        pageSession.editorScan = null
         renderEditorOverlayRef.current()
         if (opened === null) return
         const plan = closedEditorPlan({
@@ -5011,7 +5623,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         : []
       const storeCorrupted = state.storeCorrupted === true
       // 损坏时「新建配置」入口如果本来该出现(零配置)就留着但置灰,悬停新文案(L82);
-      // 「当前工作区没有配置」那句不显示
+      // 零配置空态标题不显示
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
       const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
@@ -5071,7 +5683,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (pageSession.editorState || pageSession.editorBusy || pageSession.deepOpen || pageSession.confirm) return
             void reload(null, { probe: true })
           },
-        }, toolIcon('reload'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
+        }, toolIcon('reload', 'rd-refresh-glyph'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
         h('span', { className: 'rd-float-title' },
           h('span', { className: 'rd-workspace__title', title: state.loaded?.path ?? '' }, state.loaded?.title ?? '没有工作区')),
         h('div', { className: 'rd-float-actions' },
@@ -5201,17 +5813,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               : null,
             storeCorrupted ? null : sequenceNodes,
             emptyState
-              ? h('div', { className: 'rd-empty' }, [
-                storeCorrupted ? null : '当前工作区没有配置',
-                h('button', {
-                  key: 'empty-new',
-                  type: 'button',
-                  className: 'rd-button rd-empty-new',
-                  'data-role': 'empty-new',
-                  disabled: newBlocked !== null,
-                  title: newBlocked ?? undefined,
-                  onClick: () => void openEditor('empty-state')
-                }, toolIcon('add'), '新建配置')
+              ? h('div', { className: 'rd-empty rd-empty--guide', 'data-role': 'empty-guide' }, [
+                storeCorrupted ? null : h('div', { key: 'desc', className: 'rd-empty__desc' }, [
+                  h('strong', { key: 'title', className: 'rd-empty__desc-title' }, '还没有运行配置。'),
+                  '运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。',
+                ]),
+                h('div', { key: 'actions', className: 'rd-empty__actions' }, [
+                  h('button', {
+                    key: 'empty-scan',
+                    type: 'button',
+                    className: 'rd-button rd-button-primary rd-empty-scan',
+                    'data-role': 'empty-scan',
+                    disabled: newBlocked !== null,
+                    title: newBlocked ?? '自动识别当前项目并批量添加运行配置',
+                    onClick: () => {
+                      void (async () => {
+                        await openEditor('empty-state')
+                        if (pageSession.editorState !== null) await openEditorScanRef.current?.()
+                      })()
+                    }
+                  }, toolIcon('search'), '自动识别项目'),
+                  h('button', {
+                    key: 'empty-new',
+                    type: 'button',
+                    className: 'rd-button rd-empty-new',
+                    'data-role': 'empty-new',
+                    disabled: newBlocked !== null,
+                    title: newBlocked ?? undefined,
+                    onClick: () => void openEditor('empty-state')
+                  }, toolIcon('add'), '手动新建'),
+                ]),
               ])
               : null,
           ),
@@ -5336,18 +5967,35 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       dangerouslySetInnerHTML: { __html: MARK_INNER }
     })
     function defaultBallPosition() {
-      return {
-        x: Math.max(VIEWPORT_MARGIN, window.innerWidth - BALL_SIZE - VIEWPORT_MARGIN),
-        y: Math.max(VIEWPORT_MARGIN, window.innerHeight - BALL_SIZE - VIEWPORT_MARGIN),
-      }
+      const viewport = { width: window.innerWidth, height: window.innerHeight }
+      return snapBall({
+        x: viewport.width,
+        y: viewport.height - BALL_SIZE - VIEWPORT_MARGIN,
+      }, viewport, BALL_SIDE.RIGHT)
     }
     function clampBall(pos, viewport = null) {
       const width = viewport === null ? window.innerWidth : viewport.width
       const height = viewport === null ? window.innerHeight : viewport.height
+      const half = BALL_SIZE / 2
+      const minX = width < half ? 0 : -half
+      const maxX = width < half ? 0 : width - half
       return {
-        x: Math.min(Math.max(0, pos.x), Math.max(0, width - BALL_SIZE)),
+        x: Math.min(Math.max(minX, pos.x), maxX),
         y: Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE)),
       }
+    }
+    function snapSideOf(pos, viewport = null) {
+      const width = viewport === null ? window.innerWidth : viewport.width
+      return pos.x + BALL_SIZE / 2 < width / 2 ? BALL_SIDE.LEFT : BALL_SIDE.RIGHT
+    }
+    function snapBall(pos, viewport = null, side = null) {
+      const width = Math.max(0, viewport === null ? window.innerWidth : viewport.width)
+      const height = Math.max(0, viewport === null ? window.innerHeight : viewport.height)
+      const half = BALL_SIZE / 2
+      const target = side ?? snapSideOf(pos, { width, height })
+      const x = width < half ? 0 : target === BALL_SIDE.LEFT ? -half : width - half
+      const y = Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE))
+      return { x, y }
     }
     function refitBall(pos) {
       const x = Math.min(Math.max(pos.x, 0), Math.max(0, window.innerWidth - BALL_SIZE))
@@ -5410,11 +6058,48 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       ? { unknown: true, count: 0 }
       : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === 'running').length })
     const BALL_PHASE = { INITIAL: 'initial', PLACED: 'placed' }
-    function ballOnResize(phase, current) {
-      return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : clampBall(current)
+    function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
+      return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : snapBall(current, null, side)
     }
     function ballOnGesture(phase) {
       return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase
+    }
+    const BALL_STORAGE_KEY = 'dsh-run-dashboard:ball-position'
+    function ballStorageOf(win) {
+      try {
+        const host = win === undefined ? (typeof window === 'undefined' ? null : window) : win
+        return host?.localStorage ?? null
+      } catch {
+        return null
+      }
+    }
+    function readBallPlacement(storage) {
+      if (!storage || typeof storage.getItem !== 'function') return null
+      try {
+        const raw = storage.getItem(BALL_STORAGE_KEY)
+        if (typeof raw !== 'string') return null
+        const saved = JSON.parse(raw)
+        if (saved === null || typeof saved !== 'object' || Array.isArray(saved)) return null
+        if (saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null
+        if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null
+        return { x: saved.x, y: saved.y, side: saved.side }
+      } catch {
+        return null
+      }
+    }
+    function restoreBallPlacement(storage, viewport) {
+      const saved = readBallPlacement(storage)
+      if (saved === null) return null
+      return { ball: snapBall(saved, viewport, saved.side), side: saved.side }
+    }
+    function writeBallPlacement(storage, ball, side) {
+      if (!storage || typeof storage.setItem !== 'function') return false
+      try {
+        storage.setItem(BALL_STORAGE_KEY, JSON.stringify({ x: ball.x, y: ball.y, side }))
+        return true
+      } catch {
+        return false
+      }
     }
     function badgeElementOf(ball, text3) {
       const place = badgePlacementOf(ball, text3)
@@ -5423,14 +6108,24 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return h('span', { className, 'aria-hidden': 'true', style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3)
     }
     function RunDashboardRoot() {
+      const ballBootRef = useRef(null)
+      if (ballBootRef.current === null) {
+        const viewport = { width: window.innerWidth, height: window.innerHeight }
+        const restored = restoreBallPlacement(ballStorageOf(), viewport)
+        ballBootRef.current = restored === null
+          ? { ball: defaultBallPosition(), side: BALL_SIDE.RIGHT, placed: false }
+          : { ball: restored.ball, side: restored.side, placed: true }
+      }
+      const ballBoot = ballBootRef.current
       const [expanded, setExpanded] = useState(false)
-      const [ball, setBall] = useState(defaultBallPosition)
+      const [ball, setBall] = useState(ballBoot.ball)
       const [panelRect, setPanelRect] = useState(null)
-      const ballRef = useRef(ball)
+      const ballRef = useRef(ballBoot.ball)
       const panelRef = useRef(panelRect)
       const panelCommittedRef = useRef(null)
-      const ballCommittedRef = useRef(ball)
-      const ballPhaseRef = useRef(BALL_PHASE.INITIAL)
+      const ballCommittedRef = useRef(ballBoot.ball)
+      const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL)
+      const ballSideRef = useRef(ballBoot.side)
       const suppressClickRef = useRef(0)
       const [runningCount, setRunningCount] = useState(0)
       const [badgeUnknown, setBadgeUnknown] = useState(false)
@@ -5458,6 +6153,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           alive = false
         }
       }, [expanded])
+      useEffect(() => {
+        if (ballPhaseRef.current !== BALL_PHASE.PLACED) return
+        writeBallPlacement(ballStorageOf(), ballCommittedRef.current, ballSideRef.current)
+      }, [])
       const cancelGesture = useCallback((pointerId = null) => {
         if (dragRef.current && (pointerId === null || dragRef.current.pointerId === pointerId)) {
           dragRef.current = null
@@ -5474,9 +6173,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const onBlur = () => cancelGesture()
         const onResize = () => {
           cancelGesture()
-          ballCommittedRef.current = ballOnResize(ballPhaseRef.current, ballCommittedRef.current)
-          ballRef.current = ballCommittedRef.current
-          setBall(ballRef.current)
+          if (ballPhaseRef.current === BALL_PHASE.INITIAL) ballSideRef.current = BALL_SIDE.RIGHT
+          const previous = ballCommittedRef.current
+          const next = ballOnResize(ballPhaseRef.current, previous, ballSideRef.current)
+          ballCommittedRef.current = next
+          ballRef.current = next
+          setBall(next)
+          if (ballPhaseRef.current === BALL_PHASE.PLACED && (next.x !== previous.x || next.y !== previous.y)) {
+            writeBallPlacement(ballStorageOf(), next, ballSideRef.current)
+          }
           if (!expanded || !panelCommittedRef.current) return
           // 视口临时变窄只影响显示，恢复后仍使用用户最后一次拖放的位置与尺寸。
           panelRef.current = fitPanelRect(panelCommittedRef.current)
@@ -5558,7 +6263,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         dragRef.current = null
         if (!drag.moved) return
         ballPhaseRef.current = ballOnGesture(ballPhaseRef.current)
-        ballCommittedRef.current = ballRef.current
+        const viewport = { width: window.innerWidth, height: window.innerHeight }
+        const side = snapSideOf(ballRef.current, viewport)
+        ballSideRef.current = side
+        const settled = snapBall(ballRef.current, viewport, side)
+        ballRef.current = settled
+        ballCommittedRef.current = settled
+        setBall(settled)
+        writeBallPlacement(ballStorageOf(), settled, side)
         suppressClickRef.current = Date.now()
       }, [])
       const onBallClick = useCallback(() => {
@@ -5778,7 +6490,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         fitPanelRect,
         defaultPanelRect,
         defaultBallPosition,
+        BALL_STORAGE_KEY,
+        ballStorageOf,
+        readBallPlacement,
+        restoreBallPlacement,
+        writeBallPlacement,
         clampBall,
+        snapSideOf,
+        snapBall,
         refitBall,
         badgeSideOf,
         badgePlacementOf,

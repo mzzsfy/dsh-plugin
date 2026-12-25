@@ -149,7 +149,7 @@ const minuteRow = (model, inputTokens) => ({
 })
 
 test('Given 窗口内有定价的分钟桶 When 折算速率 Then 按每小时放大', () => {
-  // Given 30 分钟窗口内 2 元用量
+  // Given 窗口内 2 元用量
   const rows = [minuteRow('p/priced', 1_000_000), minuteRow('p/priced', 1_000_000)]
   // When 折算
   const rate = hourlyRateOf({ rows, rules: RATE_RULES, at: NOW })
@@ -166,7 +166,7 @@ test('Given 未命中定价的行 When 折算 Then 不计入速率', () => {
   // Given 一半行没有规则
   const rows = [minuteRow('p/priced', 1_000_000), minuteRow('other/model', 1_000_000)]
   // Then 只剩有价行
-  assert.equal(hourlyRateOf({ rows, rules: RATE_RULES, at: NOW }), 2)
+  assert.equal(hourlyRateOf({ rows, rules: RATE_RULES, at: NOW }), 60 / RATE_WINDOW_MINUTES)
 })
 
 test('Given 无行或无规则或窗口非正 When 折算 Then 速率为零', () => {

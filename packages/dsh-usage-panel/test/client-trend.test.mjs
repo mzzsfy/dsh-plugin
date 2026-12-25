@@ -18,11 +18,15 @@ function clientLogic() {
       + '; return { computeTrendGeometry, computeDiffSeries, summaryOf, formatTrendValue, formatTrendDelta,'
       + ' formatAxisTime, formatAgo, formatDuration, unitOfSequence, buildOverview,'
       + ' forecastQuota, forecastBalance, forecastNotes, buildTrendCsv, formatResetCountdown, activeTrendPoint,'
-      + ' cycleAverages, balanceAmountText };',
+      + ' nearestTrendIndex,'
+      + ' trendRangeOptions, filterTrendPoints, niceTickValues, formatAxisValue, thresholdMarkerOf,'
+      + ' cycleAverages, balanceAmountText, normalizeCurrency, balanceSuffix, balanceCurrencyOfSuffix,'
+      + ' balanceEntriesOf, balanceAmountsByCurrency, trendSequenceList };',
   )()
 }
 
 const logic = clientLogic()
+const MINUTE = 60 * 1000
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
 
@@ -73,6 +77,135 @@ test('趋势几何:少于两个点或极值相等时返回明确结果', () => {
   assert.deepEqual(withNull.points.map((p) => p.v), [10, 20], '非数值点不进入绘图序列')
 })
 
+test('趋势几何:Y 轴取整齐刻度并覆盖原始极值', () => {
+  const geometry = logic.computeTrendGeometry(
+    [{ t: 0, v: 6574.8 }, { t: HOUR, v: 6585.03 }],
+    'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 },
+  )
+  assert.deepEqual(geometry.yTicks.map((tick) => tick.value), [6590, 6585, 6580, 6575, 6570])
+  assert.equal(geometry.min, 6570)
+  assert.equal(geometry.max, 6590)
+})
+
+test('趋势几何:绝对值零值序列不出现负向刻度', () => {
+  const geometry = logic.computeTrendGeometry(
+    [{ t: 0, v: 0 }, { t: HOUR, v: 0 }],
+    'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 },
+  )
+  assert.equal(geometry.min, 0)
+  assert.ok(geometry.yTicks.every((tick) => tick.value >= 0))
+})
+
+test('趋势几何:X 轴最多五个按时间等分的刻度且首尾贴边', () => {
+  const points = Array.from({ length: 6 }, (_, index) => ({ t: index * HOUR, v: index }))
+  const geometry = logic.computeTrendGeometry(points, 'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 })
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [0, 1.25 * HOUR, 2.5 * HOUR, 3.75 * HOUR, 5 * HOUR])
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.x), [20, 62.5, 105, 147.5, 190])
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.anchor), ['start', 'middle', 'middle', 'middle', 'end'])
+})
+
+test('趋势几何:混合精度按真实采样时间映射 X 轴', () => {
+  const points = []
+  for (let t = 0; t < 6 * DAY; t += HOUR) points.push({ t, v: t / HOUR })
+  for (let t = 6 * DAY; t <= 7 * DAY; t += 10 * MINUTE) points.push({ t, v: t / HOUR })
+  const geometry = logic.computeTrendGeometry(points, 'abs', 700, 100, { left: 0, right: 0, top: 0, bottom: 0 })
+  const x = geometry.points.map((point) => point.x)
+  assert.ok(Math.abs(x[0]) < 1e-9)
+  assert.ok(Math.abs(x[x.length - 1] - 700) < 1e-9)
+  assert.ok(Math.abs(geometry.points[144].x - (6 / 7) * 700) < 1e-9, '24 小时原始段起点按真实时间定位')
+  const hourlyStep = x[1] - x[0]
+  const rawStep = x[145] - x[144]
+  assert.ok(Math.abs(hourlyStep / rawStep - 6) < 1e-9, '10 分钟点间距为小时点间距的六分之一')
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [0, 0.25 * 7 * DAY, 0.5 * 7 * DAY, 0.75 * 7 * DAY, 7 * DAY])
+})
+
+test('趋势几何:混合精度差值模式仍按真实采样时间映射 X 轴', () => {
+  const points = []
+  for (let t = 0; t < 6 * DAY; t += HOUR) points.push({ t, v: t / HOUR })
+  for (let t = 6 * DAY; t <= 7 * DAY; t += 10 * MINUTE) points.push({ t, v: t / HOUR })
+  const geometry = logic.computeTrendGeometry(points, 'diff', 700, 100, { left: 0, right: 0, top: 0, bottom: 0 })
+  assert.equal(geometry.points[0].t, HOUR, '首点由前两个采样点生成差值')
+  assert.equal(geometry.points[geometry.points.length - 1].t, 7 * DAY)
+  const rawStart = geometry.points.find((point) => point.t === 6 * DAY)
+  assert.ok(Math.abs(rawStart.x - ((6 * DAY - HOUR) / (7 * DAY - HOUR)) * 700) < 1e-9)
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.t), [
+    HOUR,
+    HOUR + ((7 * DAY - HOUR) / 4),
+    HOUR + ((7 * DAY - HOUR) / 2),
+    HOUR + ((7 * DAY - HOUR) * 3 / 4),
+    7 * DAY,
+  ])
+})
+
+test('趋势几何:采样时间全部相同时回落索引等分', () => {
+  const geometry = logic.computeTrendGeometry(
+    [{ t: 100, v: 1 }, { t: 100, v: 2 }, { t: 100, v: 3 }],
+    'abs', 200, 100, { left: 20, right: 10, top: 10, bottom: 20 },
+  )
+  assert.deepEqual(geometry.points.map((point) => point.x), [20, 105, 190])
+  assert.deepEqual(geometry.xTicks.map((tick) => ({ t: tick.t, x: tick.x })), [
+    { t: 100, x: 20 },
+    { t: 100, x: 105 },
+    { t: 100, x: 190 },
+  ])
+})
+
+test('时间范围:按序列留存取交集', () => {
+  assert.deepEqual(logic.trendRangeOptions([]), ['24h', '7d', '30d'])
+  assert.deepEqual(logic.trendRangeOptions(['5h']), ['6h', '24h', '7d'])
+  assert.deepEqual(logic.trendRangeOptions(['7d']), ['24h', '7d', '30d'])
+  assert.deepEqual(logic.trendRangeOptions(['balance:CNY']), ['24h', '7d', '30d'])
+  assert.deepEqual(logic.trendRangeOptions(['5h', '7d']), ['24h', '7d'])
+  assert.deepEqual(logic.trendRangeOptions(['5h', 'balance:USD']), ['24h', '7d'])
+})
+
+test('时间范围:以最后采样点为终点裁剪并忽略非法点', () => {
+  const points = []
+  for (let index = 0; index <= 10; index += 1) points.push({ t: index * HOUR, v: index })
+  points.push({ t: 10 * HOUR + MINUTE, v: null })
+  points.push({ t: NaN, v: 99 })
+  assert.deepEqual(logic.filterTrendPoints(points, '6h').map((point) => point.t), [4, 5, 6, 7, 8, 9, 10].map((index) => index * HOUR))
+  assert.equal(logic.filterTrendPoints(points, '24h').length, 11)
+  assert.equal(logic.filterTrendPoints(points, 'all').length, 11)
+  assert.deepEqual(logic.filterTrendPoints([], '24h'), [])
+})
+
+test('时间范围:乱序采样按时间重排后再裁剪', () => {
+  const points = [{ t: 10 * HOUR, v: 10 }, { t: 0, v: 0 }, { t: 5 * HOUR, v: 5 }]
+  assert.deepEqual(
+    logic.filterTrendPoints(points, '6h').map((point) => point.t),
+    [5 * HOUR, 10 * HOUR],
+  )
+  assert.deepEqual(
+    logic.filterTrendPoints(points, 'all').map((point) => point.t),
+    [0, 5 * HOUR, 10 * HOUR],
+  )
+})
+
+test('时间范围:余额混合精度在 24 小时取原始点、7 天包含小时聚合点', () => {
+  const now = 10 * DAY
+  const points = []
+  for (let t = now - 7 * DAY; t < now - DAY; t += HOUR) points.push({ t, v: 1, n: 6 })
+  for (let t = now - DAY; t <= now; t += 10 * MINUTE) points.push({ t, v: 2 })
+  const recent = logic.filterTrendPoints(points, '24h')
+  assert.equal(recent.length, (DAY / (10 * MINUTE)) + 1)
+  assert.equal(recent[0].t, now - DAY)
+  assert.ok(recent.every((point) => point.n === undefined), '24 小时窗口保留原始点')
+  const week = logic.filterTrendPoints(points, '7d')
+  assert.equal(week.length, points.length)
+  assert.ok(week.some((point) => point.n !== undefined), '7 天范围包含小时聚合点')
+  assert.equal(week[week.length - 1].t, now)
+})
+
+test('整齐刻度:按 1/2/5 取步长并覆盖极值', () => {
+  assert.deepEqual(logic.niceTickValues(0, 100, 5), [0, 20, 40, 60, 80, 100])
+  assert.deepEqual(logic.niceTickValues(6574.8, 6585.03, 5), [6570, 6575, 6580, 6585, 6590])
+  assert.deepEqual(logic.niceTickValues(0, 0, 5), [-1, -0.5, 0, 0.5, 1])
+  const flat = logic.niceTickValues(5, 5, 5)
+  assert.ok(flat.includes(5) && flat.length >= 3, '等值序列也需要覆盖该值的刻度')
+  assert.ok(flat[0] < 5 && flat[flat.length - 1] > 5, '等值刻度需上下扩展')
+})
+
 test('悬停命中:旧索引越界返回 null 而不是崩溃', () => {
   const points = [{ x: 1 }, { x: 2 }]
   assert.equal(logic.activeTrendPoint(points, 5), null)
@@ -80,6 +213,18 @@ test('悬停命中:旧索引越界返回 null 而不是崩溃', () => {
   assert.equal(logic.activeTrendPoint(points, 1.5), null)
   assert.equal(logic.activeTrendPoint(points, 1), points[1])
   assert.equal(logic.activeTrendPoint(null, 0), null)
+})
+
+test('悬停命中:按最近 X 选择采样点', () => {
+  const points = [{ x: 0 }, { x: 20 }, { x: 21 }]
+  assert.equal(logic.nearestTrendIndex(points, 0), 0)
+  assert.equal(logic.nearestTrendIndex(points, 19.6), 1)
+  assert.equal(logic.nearestTrendIndex(points, 20.6), 2)
+  assert.equal(logic.nearestTrendIndex(points, -5), 0)
+  assert.equal(logic.nearestTrendIndex(points, 100), 2)
+  assert.equal(logic.nearestTrendIndex([], 1), null)
+  assert.equal(logic.nearestTrendIndex([{ x: NaN }], 1), null)
+  assert.equal(logic.nearestTrendIndex(points, NaN), null)
 })
 
 test('数值格式化:按百分比/金额/计数输出', () => {
@@ -91,6 +236,40 @@ test('数值格式化:按百分比/金额/计数输出', () => {
   assert.equal(logic.formatTrendDelta(1.5, { kind: 'pct' }), '+1.5%')
   assert.equal(logic.formatTrendDelta(-0.12, { kind: 'money', symbol: '¥' }), '-¥0.12')
   assert.equal(logic.formatTrendDelta(0, { kind: 'pct' }), '0%')
+})
+
+test('轴标签:小数位随刻度步长变化,避免相邻刻度显示成同值', () => {
+  const money = { kind: 'money', symbol: '¥' }
+  assert.equal(logic.formatAxisValue(46.25, { kind: 'pct' }, 0.05), '46.25%')
+  assert.equal(logic.formatAxisValue(46.25, { kind: 'pct' }, 0.1), '46.3%')
+  assert.equal(logic.formatAxisValue(6585.03, money, 1), '¥6585')
+  assert.equal(logic.formatAxisValue(12.4, money, 0.05), '¥12.40')
+  assert.equal(logic.formatAxisValue(12.5, money, 0.05), '¥12.50')
+  assert.equal(logic.formatAxisValue(12.6, money, 0.05), '¥12.60')
+  assert.equal(logic.formatAxisValue(0.5, money, 0.05), '¥0.50')
+  assert.equal(logic.formatAxisValue(-12.5, money, 0.1), '-¥12.5')
+  assert.equal(logic.formatAxisValue(1234.6, { kind: 'count' }, 1), '1235')
+  assert.equal(logic.formatAxisValue(1.234, { kind: 'number' }, 0.01), '1.23')
+  assert.equal(logic.formatAxisValue(null, money, 1), '—')
+})
+
+test('图表阈值:按币种金额、利用率与剩余计数换算', () => {
+  const cny = { kind: 'money', currency: 'CNY', symbol: '¥' }
+  assert.deepEqual(logic.thresholdMarkerOf(cny, { enabled: true, balanceThreshold: 20 }), { value: 20, label: '阈值 ¥20' })
+  assert.deepEqual(logic.thresholdMarkerOf(cny, { enabled: true, balanceThreshold: 6578.5 }), { value: 6578.5, label: '阈值 ¥6578.5' })
+  assert.deepEqual(logic.thresholdMarkerOf({ kind: 'money', symbol: '$' }, { enabled: true, balanceThreshold: 20 }), { value: 20, label: '阈值 $20' })
+  assert.equal(logic.thresholdMarkerOf(cny, { enabled: true, balanceThreshold: null }), null)
+  assert.equal(logic.thresholdMarkerOf(cny, {}), null)
+  assert.equal(logic.thresholdMarkerOf(cny, { balanceThreshold: 20 }), null)
+  assert.equal(logic.thresholdMarkerOf(cny, { enabled: false, balanceThreshold: 20 }), null)
+  assert.deepEqual(logic.thresholdMarkerOf({ kind: 'pct' }, { enabled: true, quotaThresholdPct: 90 }), { value: 90, label: '阈值 90%' })
+  assert.deepEqual(logic.thresholdMarkerOf({ kind: 'count', limit: 1000 }, { enabled: true, quotaThresholdPct: 90 }), {
+    value: 100,
+    label: '阈值 90%(剩余 100)',
+  })
+  assert.equal(logic.thresholdMarkerOf({ kind: 'count', limit: 0 }, { enabled: true, quotaThresholdPct: 90 }), null)
+  assert.equal(logic.thresholdMarkerOf({ kind: 'pct' }, { enabled: true, quotaThresholdPct: null }), null)
+  assert.equal(logic.thresholdMarkerOf({ kind: 'money', symbol: '¥' }, null), null)
 })
 
 test('时间格式:轴标签按跨度切换时分与月日,相对时间按区间取整', () => {
@@ -129,13 +308,64 @@ test('序列单位:额度窗口按 remaining/limit 判别计数,余额按币种,
   }
   assert.deepEqual(logic.unitOfSequence(quota, '5h'), { kind: 'count', limit: 100 })
   assert.deepEqual(logic.unitOfSequence(quota, '7d'), { kind: 'pct' })
-  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'CNY', remaining: 8.05 }] }, 'balance'), {
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'CNY', remaining: 8.05 }] }, 'balance:CNY'), {
     kind: 'money', currency: 'CNY', symbol: '¥',
   })
-  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'USD' }] }, 'balance'), {
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [{ currency: 'USD' }] }, 'balance:USD'), {
     kind: 'money', currency: 'USD', symbol: '$',
   })
+  assert.deepEqual(logic.unitOfSequence(null, 'balance:CNY'), {
+    kind: 'money', currency: 'CNY', symbol: '¥',
+  }, '余额单位只由序列键币种决定,不依赖读数形态或顺序')
+  assert.deepEqual(logic.unitOfSequence({ kind: 'balance', entries: [] }, 'balance:JPY'), {
+    kind: 'money', currency: 'JPY', symbol: 'JPY ',
+  })
   assert.deepEqual(logic.unitOfSequence(null, '5h'), { kind: 'number' })
+})
+
+test('多币种: 币种归一、余额条目稳定排序、按币种合计不受输入顺序影响', () => {
+  assert.equal(logic.normalizeCurrency(' usd '), 'USD')
+  assert.equal(logic.normalizeCurrency(''), 'USD')
+  assert.equal(logic.normalizeCurrency(undefined, 'CNY'), 'CNY')
+  assert.equal(logic.balanceSuffix('cny'), 'balance:CNY')
+  assert.equal(logic.balanceCurrencyOfSuffix('balance:USD'), 'USD')
+  assert.equal(logic.balanceCurrencyOfSuffix('balance'), null)
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'usd', remaining: 15.3 },
+      { currency: 'CNY', remaining: 110 },
+      { currency: 'USD', remaining: 1.7 },
+    ],
+  }
+  assert.deepEqual(logic.balanceEntriesOf(reading).map((entry) => entry.currency), ['CNY', 'usd', 'USD'],
+    '展示条目按归一币种排序,同币种保持次级稳定')
+  assert.deepEqual(logic.balanceEntriesOf(reading), [...reading.entries].sort((a, b) =>
+    logic.normalizeCurrency(a.currency).localeCompare(logic.normalizeCurrency(b.currency))))
+  assert.deepEqual(logic.balanceAmountsByCurrency(reading), [
+    { currency: 'CNY', value: 110 },
+    { currency: 'USD', value: 17 },
+  ])
+  assert.deepEqual(logic.balanceAmountsByCurrency({ kind: 'balance', entries: [...reading.entries].reverse() }),
+    logic.balanceAmountsByCurrency(reading))
+})
+
+test('趋势序列列表: 额度窗口在前,余额按币种各成一图并固定顺序,忽略旧混合序列', () => {
+  const sequences = {
+    'balance:USD': { points: [{ t: 1, v: 1 }, { t: 2, v: 0 }] },
+    balance: { points: [{ t: 1, v: 1 }, { t: 2, v: 2 }] },
+    '7d': { points: [{ t: 1, v: 1 }, { t: 2, v: 2 }] },
+    'balance:CNY': { points: [{ t: 1, v: 9 }, { t: 2, v: 8 }] },
+    '5h': { points: [{ t: 1, v: 1 }] },
+    'balance:EUR': { points: [] },
+  }
+  assert.deepEqual(logic.trendSequenceList(sequences), [
+    { suffix: '5h', kind: 'quota', currency: null },
+    { suffix: '7d', kind: 'quota', currency: null },
+    { suffix: 'balance:CNY', kind: 'balance', currency: 'CNY' },
+    { suffix: 'balance:USD', kind: 'balance', currency: 'USD' },
+  ])
+  assert.deepEqual(logic.trendSequenceList({}), [])
 })
 
 test('总览:账号状态、币种余额合计、最高额度与最近更新', () => {
@@ -160,6 +390,91 @@ test('总览:账号状态、币种余额合计、最高额度与最近更新', (
   assert.deepEqual(logic.buildOverview([]), {
     total: 0, ok: 0, error: 0, never: 0, balances: [], topQuota: null, lastUpdated: null,
   })
+  const reversed = [{ name: 'D', last: { ok: true, queriedAt: 1, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 1 }, { currency: 'CNY', remaining: 8.05 }] } } }]
+  assert.deepEqual(logic.buildOverview(reversed).balances, [{ currency: 'CNY', value: 8.05 }, { currency: 'USD', value: 1 }],
+    '总览币种顺序不随响应顺序变化')
+})
+
+test('零余额展示:余额条目隐藏可用金额为0,缺失金额保留', () => {
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'CNY', remaining: 0 },
+      { currency: 'usd', remaining: 0, total: 9 },
+      { currency: 'EUR', total: 0 },
+      { currency: 'JPY', remaining: 12 },
+      { currency: 'GBP', remaining: null, total: null },
+      { currency: 'CAD', total: 9 },
+      { currency: 'AUD', remaining: '0' },
+      { currency: 'CHF', remaining: -2 },
+      { currency: 'USD', remaining: 5 },
+      { currency: 'USD', total: 7 },
+    ],
+  }
+  assert.deepEqual(
+    logic.balanceEntriesOf(reading).map((entry) => entry.currency),
+    ['CAD', 'CHF', 'GBP', 'JPY', 'USD', 'USD'],
+  )
+})
+
+test('零余额展示:总览余额合计省略为0的币种', () => {
+  const accounts = [
+    {
+      name: '零余额',
+      last: { ok: true, queriedAt: 1, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0 }] } },
+    },
+    {
+      name: '混合',
+      last: {
+        ok: true,
+        queriedAt: 2,
+        reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0 }, { currency: 'CNY', remaining: 5 }] },
+      },
+    },
+  ]
+  assert.deepEqual(logic.buildOverview(accounts).balances, [{ currency: 'CNY', value: 5 }])
+  assert.deepEqual(logic.buildOverview([{ name: '全零', last: { ok: true, queriedAt: 3, reading: accounts[0].last.reading } }]).balances, [])
+  const cancelled = [
+    { name: '正一', last: { ok: true, queriedAt: 4, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0.1 }] } } },
+    { name: '正二', last: { ok: true, queriedAt: 5, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: 0.2 }] } } },
+    { name: '负三', last: { ok: true, queriedAt: 6, reading: { kind: 'balance', entries: [{ currency: 'USD', remaining: -0.3 }] } } },
+  ]
+  assert.deepEqual(logic.buildOverview(cancelled).balances, [], '浮点抵消后的 0 合计不展示')
+})
+
+test('零余额趋势:历史全为0的余额序列不成图,含非0则保留', () => {
+  const sequences = {
+    'balance:CNY': { points: [{ t: 1, v: 0 }, { t: 2, v: 0 }] },
+    'balance:USD': { points: [{ t: 1, v: 0 }, { t: 2, v: 1 }, { t: 3, v: 0 }] },
+    'balance:JPY': { points: [{ t: 1, v: 0 }, { t: 2, v: null }] },
+    'balance:EUR': { points: [{ t: 1, v: '0' }, { t: 2, v: 0 }] },
+    'balance:AUD': { points: [{ t: 1, v: 0 }, { t: 2, v: -5 }] },
+    'balance:GBP': { points: [{ t: 1, v: null }] },
+    '5h': { points: [{ t: 1, v: 0 }] },
+  }
+  assert.deepEqual(logic.trendSequenceList(sequences), [
+    { suffix: '5h', kind: 'quota', currency: null },
+    { suffix: 'balance:AUD', kind: 'balance', currency: 'AUD' },
+    { suffix: 'balance:USD', kind: 'balance', currency: 'USD' },
+  ])
+})
+
+test('零余额展示:当前为0但历史非0时趋势与消耗提示保留', () => {
+  const now = 10 * DAY
+  const reading = { kind: 'balance', entries: [{ currency: 'USD', remaining: 0 }] }
+  assert.deepEqual(logic.balanceEntriesOf(reading), [])
+  const sequences = {
+    'balance:USD': { points: [{ t: now - 7 * DAY, v: 5 }, { t: now, v: 0 }] },
+  }
+  assert.deepEqual(logic.trendSequenceList(sequences), [
+    { suffix: 'balance:USD', kind: 'balance', currency: 'USD' },
+  ])
+  const note = logic.forecastNotes({
+    name: 'Z',
+    last: { ok: true, queriedAt: now, reading },
+  }, sequences, now)
+  assert.equal(note.kind, 'info')
+  assert.match(note.text, /余额已耗尽/)
 })
 
 test('额度预测:当前窗口内斜率触顶早于重置为预警,历史不足或缺少重置时间为空', () => {
@@ -301,11 +616,13 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     },
   }
   const balanceNote = logic.forecastNotes(balanceAccount, {
-    balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(balanceNote.kind, 'info')
   assert.match(balanceNote.text, /日均/)
   assert.match(balanceNote.text, /可用/)
+  assert.equal(balanceNote.items.length, 1)
+  assert.equal(balanceNote.items[0].label, 'CNY')
 
   const unknownBalanceAccount = {
     name: 'C',
@@ -316,11 +633,11 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     },
   }
   const unknownNote = logic.forecastNotes(unknownBalanceAccount, {
-    balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(unknownNote.kind, 'info')
   // 可用金额缺失时只报日均消耗,不再输出自相矛盾的"剩余余额未知"
-  assert.equal(unknownNote.text, '近 7 天日均 -¥0.71')
+  assert.equal(unknownNote.text, 'CNY 近 7 天日均 -¥0.71')
   assert.doesNotMatch(unknownNote.text, /未知/)
 
   const emptyBalanceAccount = {
@@ -332,15 +649,74 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
     },
   }
   const emptyNote = logic.forecastNotes(emptyBalanceAccount, {
-    balance: { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 10 }, { t: now, v: 5 }] },
   }, now)
   assert.equal(emptyNote.kind, 'info')
   assert.match(emptyNote.text, /余额已耗尽/)
+
+  const flatZeroAccount = {
+    name: 'E',
+    last: {
+      ok: true,
+      queriedAt: now,
+      reading: { kind: 'balance', entries: [{ currency: 'CNY', remaining: 0 }] },
+    },
+  }
+  const flatZeroNote = logic.forecastNotes(flatZeroAccount, {
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 0 }, { t: now, v: 0 }] },
+  }, now)
+  assert.equal(flatZeroNote, null)
+})
+
+test('预测提示:多币种余额各自按本币种序列计算并按币种排序展示', () => {
+  const now = 10 * DAY
+  const reading = {
+    kind: 'balance',
+    entries: [
+      { currency: 'USD', remaining: 5 },
+      { currency: 'CNY', remaining: 20 },
+    ],
+  }
+  const account = { name: 'M', last: { ok: true, queriedAt: now, reading } }
+  const sequences = {
+    'balance:CNY': { points: [{ t: now - 7 * DAY, v: 30 }, { t: now, v: 20 }] },
+    'balance:USD': { points: [{ t: now - 7 * DAY, v: 15 }, { t: now, v: 5 }] },
+  }
+  const note = logic.forecastNotes(account, sequences, now)
+  assert.equal(note.kind, 'info')
+  assert.deepEqual(note.items.map((item) => item.label), ['CNY', 'USD'])
+  assert.match(note.items[0].text, /¥/)
+  assert.match(note.items[1].text, /\$/)
+  // Given 上游顺序反转
+  const reversed = { ...account, last: { ...account.last, reading: { ...reading, entries: [...reading.entries].reverse() } } }
+  // When 再次计算预测
+  // Then 文案与条目顺序保持一致
+  assert.deepEqual(logic.forecastNotes(reversed, sequences, now), note)
 })
 
 test('摘要:最新/均值/最低/最高/总变化按数值返回', () => {
   const summary = logic.summaryOf([{ t: 1, v: 1 }, { t: 2, v: 2 }, { t: 3, v: 3 }])
-  assert.deepEqual(summary, { latest: 3, avg: 2, min: 1, max: 3, totalChange: 2 })
+  assert.deepEqual(summary, { latest: 3, avg: 2, min: 1, max: 3, totalChange: 2, changePct: 200 })
+  assert.equal(logic.summaryOf([{ t: 1, v: 0 }, { t: 2, v: 5 }]).changePct, null)
+  assert.equal(logic.summaryOf([{ t: 1, v: 3 }]).changePct, null)
+})
+
+test('摘要:非等间隔均值按采样时间加权,等间隔保持算术均值', () => {
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 1, v: 0 }, { t: 10, v: 10 }]).avg, 4.5)
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 10, v: 10 }, { t: 20, v: 0 }]).avg, 10 / 3)
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 10, v: 1 }, { t: 20, v: 1 }]).avg, 2 / 3)
+  assert.equal(logic.summaryOf([{ t: 0, v: 0 }, { t: 0, v: 10 }, { t: 10, v: 10 }]).avg, 10, '首步重复时间不参与均匀判定')
+  assert.equal(logic.summaryOf([{ v: 1 }, { v: 3 }]).avg, 2)
+  assert.equal(logic.summaryOf([{ t: NaN, v: 1 }, { t: 1, v: 3 }]).avg, 2, '非有限时间回落算术均值')
+  assert.equal(logic.summaryOf([{ t: 0, v: 1 }, { t: 0, v: 3 }]).avg, 2)
+  assert.equal(logic.summaryOf([{ t: 10, v: 1 }, { t: 0, v: 3 }]).avg, 2)
+  assert.equal(logic.summaryOf([{ t: 5, v: 7 }]).avg, 7, '单点均值等于其值')
+})
+
+test('摘要:变化量模式按显示差值算术平均', () => {
+  const points = [{ t: 0, v: 0 }, { t: 1, v: 0 }, { t: 10, v: 10 }]
+  assert.equal(logic.summaryOf(points).avg, 4.5)
+  assert.equal(logic.summaryOf(points, { timeWeighted: false }).avg, 10 / 3)
 })
 
 test('CSV 导出:表头、首行空差值、后续行差值与列转义', () => {

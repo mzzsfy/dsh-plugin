@@ -491,3 +491,91 @@ test('P2-b 体占位原样回存后磁盘仍是原始值(整段脱敏不破坏�
   const disk = await persisted()
   assert.equal(disk.accounts[0].custom.body, body, '磁盘保留原始体,未落占位符')
 })
+
+test('火山方舟 Secret:只写不回传,编辑留空保持,切换平台清空', async () => {
+  const { ctx, routes } = makeCtx()
+  apply(ctx)
+  const created = await accountsPost(routes, {
+    accounts: [{
+      id: 'acct-volc-secret',
+      name: '火山方舟',
+      type: 'volcengine',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/coding',
+      apiKey: 'AKLTtest',
+      apiSecret: 'secretkey',
+    }],
+  })
+  assert.equal(created.status, 200)
+  assert.equal(JSON.stringify(created.payload).includes('secretkey'), false, '保存响应不得回显 Secret')
+
+  const before = await accountsGet(routes)
+  const account = before.payload.accounts.find((item) => item.id === 'acct-volc-secret')
+  assert.equal(account.apiKey, '')
+  assert.equal(account.apiSecret, '')
+  assert.equal(account.hasKey, true)
+  assert.equal(account.hasSecret, true)
+
+  const edited = await accountsPost(routes, {
+    accounts: before.payload.accounts.map((item) => item.id === account.id ? { ...item, name: '火山方舟改名' } : item),
+    revision: before.payload.revision,
+  })
+  assert.equal(edited.status, 200)
+  let disk = await persisted()
+  assert.equal(disk.accounts.find((item) => item.id === account.id).apiSecret, 'secretkey', '留空编辑必须保留旧 Secret')
+
+  const switched = await accountsPost(routes, {
+    accounts: edited.payload.accounts.map((item) => item.id === account.id
+      ? { ...item, type: 'kimi', apiKey: 'sk-kimi' }
+      : item),
+    revision: edited.payload.revision,
+  })
+  assert.equal(switched.status, 200)
+  disk = await persisted()
+  assert.equal(disk.accounts.find((item) => item.id === account.id).apiSecret, '', '切换平台后不得保留旧 Secret')
+  const afterSwitch = await accountsGet(routes)
+  const switchedAccount = afterSwitch.payload.accounts.find((item) => item.id === account.id)
+  assert.equal(switchedAccount.hasSecret, false)
+})
+
+test('跨平台编辑不沿用旧 Key 或旧 Secret', async () => {
+  const { ctx, routes } = makeCtx()
+  apply(ctx)
+  let current = await accountsGet(routes)
+  const created = await accountsPost(routes, {
+    accounts: [
+      ...current.payload.accounts,
+      { id: 'acct-cross-credential', name: '跨平台凭据', type: 'kimi', apiKey: 'sk-kimi-old' },
+    ],
+    revision: current.payload.revision,
+  })
+  assert.equal(created.status, 200)
+
+  current = await accountsGet(routes)
+  const fromKimi = current.payload.accounts.map((item) => item.id === 'acct-cross-credential'
+    ? { ...item, type: 'volcengine', baseUrl: 'https://ark.cn-beijing.volces.com/api/coding', apiSecret: 'secret-new' }
+    : item)
+  const toVolcengine = await accountsPost(routes, { accounts: fromKimi, revision: current.payload.revision })
+  assert.equal(toVolcengine.status, 200)
+  let disk = await persisted()
+  let saved = disk.accounts.find((item) => item.id === 'acct-cross-credential')
+  assert.equal(saved.apiKey, '', '切到火山方舟时不得沿用旧平台 Key 作为 AccessKey ID')
+  assert.equal(saved.apiSecret, 'secret-new')
+  current = await accountsGet(routes)
+  let account = current.payload.accounts.find((item) => item.id === 'acct-cross-credential')
+  assert.equal(account.hasKey, false)
+  assert.equal(account.hasSecret, true)
+
+  const fromVolcengine = current.payload.accounts.map((item) => item.id === 'acct-cross-credential'
+    ? { ...item, type: 'kimi' }
+    : item)
+  const toKimi = await accountsPost(routes, { accounts: fromVolcengine, revision: current.payload.revision })
+  assert.equal(toKimi.status, 200)
+  disk = await persisted()
+  saved = disk.accounts.find((item) => item.id === 'acct-cross-credential')
+  assert.equal(saved.apiKey, '', '切离火山方舟时不得沿用 AK')
+  assert.equal(saved.apiSecret, '')
+  current = await accountsGet(routes)
+  account = current.payload.accounts.find((item) => item.id === 'acct-cross-credential')
+  assert.equal(account.hasKey, false)
+  assert.equal(account.hasSecret, false)
+})

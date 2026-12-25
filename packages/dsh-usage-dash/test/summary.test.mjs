@@ -13,7 +13,7 @@ const TODAY = '2026-11-15'
 const MONTH_START = '2026-11-01'
 const SPARK_FIRST = '2026-11-14T15'
 const SPARK_LAST = '2026-11-15T14'
-const RATE_FROM = '2026-11-15T14:00'
+const RATE_FROM = '2026-11-15T14:20'
 const RATE_TO = '2026-11-15T14:20'
 const TOKENS_PER_MILLION = 1000 * 1000
 
@@ -70,7 +70,7 @@ const MONTH_TOKENS = TODAY_TOKENS + 1000 * 1000
 const TODAY_REQUESTS = 3 + 1 + 2
 const MONTH_REQUESTS = TODAY_REQUESTS + 1
 const TODAY_CACHE_HIT = (2000 / (2000 + 1000 + 1000 + 500)) * 100
-const RATE_PER_HOUR = ((300 * 1000 * 10) / TOKENS_PER_MILLION + (200 * 1000 * 10) / TOKENS_PER_MILLION) * 2
+const RATE_PER_HOUR = ((300 * 1000 * 10) / TOKENS_PER_MILLION) * 6
 
 function makeStore(rows, { raw = false } = {}) {
   const calls = { rangeRows: [], flushNow: 0, sessionRangeRows: 0 }
@@ -226,7 +226,7 @@ for (const [label, rules, currency] of [
     assert.equal(summary.today.requests, TODAY_REQUESTS)
     assert.equal(summary.cycle.tokens, MONTH_TOKENS)
     assert.equal(summary.ratePerHour, null)
-    assert.equal(summary.tokensPerHour, TOKENS_PER_MILLION)
+    assert.equal(summary.tokensPerHour, 300 * 1000 * 6)
     assert.equal(summary.spark.at(0).cost, null)
     assert.equal(summary.spark.at(-1).cost, null)
     assert.equal(summary.spark[1].cost, 0, '无用量小时没有支出')
@@ -321,8 +321,8 @@ test('速率同时给花费与 tokens 的小时折算', async () => {
   const store = makeStore(allRows())
   const summary = await buildSummary(makeDeps(store))
   assertClose(summary.ratePerHour, RATE_PER_HOUR, '花费速率')
-  // 分钟窗口内 50 万 tokens,占一小时的一半,折算成小时是 100 万
-  assert.equal(summary.tokensPerHour, (300 * 1000 + 200 * 1000) * 2)
+  // 分钟窗口内 30 万 tokens,占一小时的六分之一,折算成小时是 180 万
+  assert.equal(summary.tokensPerHour, (300 * 1000) * 6)
 })
 
 test('Given 账单日十五号 When 取摘要 Then 本周期从十五号起且花费口径同步', async () => {
@@ -364,7 +364,7 @@ test('Given 夏令时回拨 When 取速率窗口 Then 键集合按绝对时间�
 test('Given 当前桶只走了几分钟 When 取速率 Then 不把半截桶当整窗', async () => {
   const rows = { D: [], H: [], M: [MINUTE_ROWS[0], MINUTE_ROWS[1]] }
   const at = (iso) => ({ ...makeDeps(makeStore(rows)), now: () => Date.parse(iso) })
-  // 14:31 与 14:39 都取 14:20 / 14:10 / 14:00 三个完整桶,速率必须相同
+  // 14:31 与 14:39 都取 14:20 一个完整桶,速率必须相同
   const early = await buildSummary(at('2026-11-15T14:31:00+08:00'))
   const late = await buildSummary(at('2026-11-15T14:39:00+08:00'))
   assertClose(early.ratePerHour, RATE_PER_HOUR)

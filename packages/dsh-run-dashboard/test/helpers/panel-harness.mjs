@@ -75,7 +75,8 @@ export function fakeFetch(handler, base = 'http://host') {
     }
     const gate = gates.get(path)
     if (gate !== undefined) await gate
-    const body = handler({ path, method: init.method ?? 'GET', headers, search: parsed.search, body: init.body })
+    const body = await handler({ path, method: init.method ?? 'GET', headers, search: parsed.search, body: init.body })
+    if (typeof Response !== 'undefined' && body instanceof Response) return body
     return { ok: true, status: 200, json: async () => body }
   }
   return { fetch, calls, gates, queues }
@@ -125,7 +126,7 @@ function onceAfter(cleanup) {
   return dispose
 }
 
-export async function loadPlugin({ sessions, workspaces, routes }) {
+export async function loadPlugin({ sessions, workspaces, routes, initialStorage = null, viewport = null }) {
   if (!run) {
     const source = await readFile(join(PACKAGE_ROOT, 'lib', 'client.js'), 'utf8')
     run = new Function('window', 'document', 'require', 'exports', 'module', 'fetch', 'EventSource', source)
@@ -147,6 +148,13 @@ export async function loadPlugin({ sessions, workspaces, routes }) {
   let entry = null
   // 产物装配时读 window 与 document:用 jsdom 的真实 window,行为与浏览器一致
   const windowStub = dom.window
+  if (viewport !== null) {
+    Object.defineProperty(windowStub, 'innerWidth', { value: viewport.width, configurable: true })
+    Object.defineProperty(windowStub, 'innerHeight', { value: viewport.height, configurable: true })
+  }
+  if (initialStorage !== null) {
+    for (const [key, value] of Object.entries(initialStorage)) windowStub.localStorage.setItem(key, value)
+  }
   const { fetch, calls, gates, queues } = fakeFetch(routes, windowStub.location.href)
   windowStub.__ModuleLoader__ = { load: (value) => (entry = value) }
   // 宿主交出的根:记下真实根,渲染提交由司机器的 refresh 在 act 里统一驱动
