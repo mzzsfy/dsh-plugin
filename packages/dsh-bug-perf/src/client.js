@@ -231,6 +231,11 @@ window.__ModuleLoader__.load({
         state.changedAt = now
         return 'progress'
       }
+      // 进程结束/失败后视图仍可能保持 connected 且不再有新 revision, 不应按输出停滞重连
+      if (snapshot.info !== undefined && snapshot.info.state !== 'running') {
+        state.changedAt = now
+        return 'inactive'
+      }
       if (!state.armed) {
         state.changedAt = now
         return 'idle'
