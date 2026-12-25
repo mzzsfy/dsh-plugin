@@ -348,8 +348,8 @@ const CSS = [
   '.cx-expand__prompt-toggle:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
   '.cx-expand__prompt-panel { gap:8px; }',
   '.cx-expand__prompt-text { min-height:96px; font-size:12px; line-height:18px; }',
-  '.cx-expand__prompt-actions { display:flex; justify-content:flex-end; }',
-  '.cx-expand__prompt-save { min-height:28px; font-size:12px; line-height:18px; }',
+  '.cx-expand__prompt-actions { display:flex; justify-content:flex-end; gap:8px; }',
+  '.cx-expand__prompt-cancel, .cx-expand__prompt-save { min-height:28px; font-size:12px; line-height:18px; }',
   '.cx-expand__spinner { flex:none; width:12px; height:12px; box-sizing:border-box; border-radius:50%;',
   '  border:2px solid var(--cx-border-strong); border-top-color:var(--cx-accent); animation:cx-expand-spin .8s linear infinite; }',
   '@keyframes cx-expand-spin { to { transform:rotate(360deg); } }',
@@ -3060,6 +3060,7 @@ function createExpandController({
     enabled: false,
     buttonEnabled: false,
     prompt: '',
+    savedPrompt: '',
     promptSaving: false,
     open: false, sessionId: '', title: '', phase: 'idle',
     original: '', result: '', error: '',
@@ -3352,6 +3353,7 @@ function createExpandController({
       enabled: Boolean(payload && payload.enabled === true),
       buttonEnabled: Boolean(payload && payload.buttonEnabled !== false),
       prompt: payload && typeof payload.prompt === 'string' ? payload.prompt : '',
+      savedPrompt: payload && typeof payload.prompt === 'string' ? payload.prompt : '',
     }
     publish()
   }
@@ -3376,6 +3378,12 @@ function createExpandController({
     return true
   }
 
+  function cancelPrompt() {
+    if (!state.open || state.phase === 'expanding' || state.promptSaving) return false
+    patch({ prompt: state.savedPrompt })
+    return true
+  }
+
   async function savePrompt() {
     if (!state.open || state.phase === 'expanding' || state.promptSaving) {
       return { ok: false, error: '当前无法保存扩写提示词' }
@@ -3387,8 +3395,10 @@ function createExpandController({
         method: 'POST',
         body: JSON.stringify({ prompt: value }),
       })
+      const saved = payload && typeof payload.prompt === 'string' ? payload.prompt : value
       patch({
-        prompt: payload && typeof payload.prompt === 'string' ? payload.prompt : value,
+        prompt: saved,
+        savedPrompt: saved,
         promptSaving: false,
       })
       return { ok: true }
@@ -3674,7 +3684,7 @@ function createExpandController({
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    ensureConfig, setConfig, setPrompt, savePrompt, open, close, focus, syncComposer, setOriginal, editResult, setStyle, setModel,
+    ensureConfig, setConfig, setPrompt, cancelPrompt, savePrompt, open, close, focus, syncComposer, setOriginal, editResult, setStyle, setModel,
     expand, cancel, send, cancelAutoSend, dispose,
   }
 }
@@ -4293,6 +4303,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   const placement = useExpandPlacement(snap.sessionId, snap.open)
   const expanding = snap.phase === 'expanding'
   const [promptOpen, setPromptOpen] = useState(false)
+  const promptToggleRef = useRef(null)
 
   useEffect(() => {
     if (!snap.open) setPromptOpen(false)
@@ -4525,6 +4536,12 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
         toast('保存失败: ' + expandErrorText(error), { kind: 'error' })
       })
   }
+  function cancelPromptConfig() {
+    if (!controller.cancelPrompt()) return
+    setPromptOpen(false)
+    const toggle = promptToggleRef.current
+    if (toggle && typeof toggle.focus === 'function') toggle.focus()
+  }
 
   const originalSection = h('section', { className: 'cx-expand__section' },
     h('div', { className: 'cx-expand__label-row' },
@@ -4604,6 +4621,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
   const promptRow = h('div', { className: 'cx-expand__control-row' },
     promptLabel,
     h('button', {
+      ref: promptToggleRef,
       type: 'button',
       className: 'cx-expand__prompt-toggle',
       'aria-expanded': promptOpen,
@@ -4629,10 +4647,17 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
       h('div', { className: 'cx-expand__prompt-actions' },
         h('button', {
           type: 'button',
+          className: 'cx-expand__btn cx-expand__btn--ghost cx-expand__prompt-cancel',
+          disabled: expanding || snap.promptSaving,
+          onClick: cancelPromptConfig,
+        }, '取消'),
+        h('button', {
+          type: 'button',
           className: 'cx-expand__btn cx-expand__prompt-save',
           disabled: expanding || snap.promptSaving,
+          'aria-label': snap.promptSaving ? '保存扩写配置中' : '保存扩写配置',
           onClick: savePromptConfig,
-        }, snap.promptSaving ? '保存中…' : '保存扩写配置'),
+        }, snap.promptSaving ? '保存中…' : '保存'),
       ),
     )
     : null

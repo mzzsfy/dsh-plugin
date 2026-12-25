@@ -1820,6 +1820,46 @@ test('M0 A1:准备期间新出现活跃工作时不得切槽或重启', async (t
   assert.deepEqual(await snapshotPackageAssets(profileDir), original)
 })
 
+test('升级:维护闸门挂起的未开步新回合不计入提交窗口活跃工作,切槽后照常放行', async () => {
+  const agents = []
+  const preparation = Promise.withResolvers()
+  let switched = false
+  const runner = makeRunnerStub({ result: async (input) => {
+    await preparation.promise
+    await input.beforeSwitch()
+    switched = true
+    return { operationId: 'op-paused', switched, phase: 'awaiting-restart', slot: 'a' }
+  } })
+  const { ctx, routes } = makeCtx({
+    services: { ...IDLE_SERVICES, agents: { list: () => agents }, sessionPersistence: { flush: async () => {} } },
+    dependencies: DEPS({ runManagedUpgrade: runner }),
+  })
+  const accepted = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', autoRestart: false })
+  assert.equal(accepted.status, 200)
+  const hook = ctx.calls.agentHook
+  assert.ok(hook?.listener, 'pre-step 钩子必须已挂')
+  const pausedAgent = { id: 'agent-paused-new-turn', status: 'running' }
+  agents.push(pausedAgent)
+  let nextCalls = 0
+  let settled = false
+  const waiting = hook.listener({
+    step: 1,
+    agent: pausedAgent,
+    messages: [{ id: 'human-during-upgrade', role: 'user', source: { kind: 'user' } }],
+    signal: { aborted: false, addEventListener() {}, removeEventListener() {} },
+  }, async () => { nextCalls += 1; return { kind: 'continue' } })
+  waiting.then(() => { settled = true })
+  await drainMicrotasks()
+  assert.equal(settled, false, '新回合应被维护闸门挂起')
+  preparation.resolve()
+  const result = await waitForUpgradeResult(routes)
+  assert.equal(switched, true, '挂起的新回合尚未开步,不得阻止切槽')
+  assert.equal(result.switched, true)
+  assert.equal(result.error, null)
+  await drainMicrotasks()
+  assert.equal(nextCalls, 1, '关闭自动重启后挂起回合必须放行')
+})
+
 async function makeCandidate(t, { evaluator = true } = {}) {
   const assets = await makePackageAssets(t)
   const slot = join(assets.managedRoot, 'install-a')
@@ -2894,6 +2934,18 @@ test('collectActiveWork:按SessionId查询所属job并检测未发布终端活�
   const result = collectActiveWork({ get: (name) => ({ agents, jobs, terminals })[name] })
   assert.equal(result.jobs, 1, 'owned job 必须按 SessionId 传给 jobs.list')
   assert.equal(result.terminals, 1, 'spawn-to-close 未发布终端也必须计活')
+  assert.equal(result.total, 2)
+  assert.equal(result.detectionAvailable, true)
+})
+
+test('collectActiveWork:只从 agents 计数排除维护闸门挂起的新回合,其 job 仍计活', () => {
+  const paused = { id: 'paused-turn', status: 'running' }
+  const busy = { id: 'busy-turn', status: 'running' }
+  const agents = { list: () => [paused, busy] }
+  const jobs = { list: (caller) => caller === 'paused-turn' ? [{ id: 'owned-job', status: 'running' }] : [] }
+  const result = collectActiveWork({ get: (name) => ({ agents, jobs })[name] }, new Set(['paused-turn']))
+  assert.equal(result.agents, 1, '挂起新回合不计数，其余 running agent 照常计')
+  assert.equal(result.jobs, 1, '挂起回合已存在的后台 job 必须继续阻断切换')
   assert.equal(result.total, 2)
   assert.equal(result.detectionAvailable, true)
 })

@@ -997,6 +997,7 @@ test('控制器:提示词保存中禁用编辑与重复保存,关闭与生成中
   try {
     controller.setConfig({ enabled: true, buttonEnabled: true, prompt: '原提示词' })
     assert.equal(controller.setPrompt('关闭态草稿'), false, '关闭态不得编辑提示词')
+    assert.equal(controller.cancelPrompt(), false, '关闭态不得取消提示词')
     assert.equal(controller.getSnapshot().prompt, '原提示词')
     assert.deepEqual(await controller.savePrompt(), { ok: false, error: '当前无法保存扩写提示词' },
       '关闭态不得保存提示词')
@@ -1007,6 +1008,7 @@ test('控制器:提示词保存中禁用编辑与重复保存,关闭与生成中
     controller.expand()
     assert.equal(controller.getSnapshot().phase, 'expanding')
     assert.equal(controller.setPrompt('生成中草稿'), false, '生成中不得编辑提示词')
+    assert.equal(controller.cancelPrompt(), false, '生成中不得取消提示词')
     assert.equal(controller.getSnapshot().prompt, '原提示词')
     assert.deepEqual(await controller.savePrompt(), { ok: false, error: '当前无法保存扩写提示词' },
       '生成中不得保存提示词')
@@ -1019,6 +1021,7 @@ test('控制器:提示词保存中禁用编辑与重复保存,关闭与生成中
     const saving = controller.savePrompt()
     assert.equal(controller.getSnapshot().promptSaving, true, '保存请求挂起时必须发布保存中状态')
     assert.equal(controller.setPrompt('保存中草稿'), false, '保存中不得编辑提示词')
+    assert.equal(controller.cancelPrompt(), false, '保存中不得取消提示词')
     assert.equal(controller.getSnapshot().prompt, '保存中的提示词')
     assert.deepEqual(await controller.savePrompt(), { ok: false, error: '当前无法保存扩写提示词' },
       '保存中不得重复提交')
@@ -1028,8 +1031,61 @@ test('控制器:提示词保存中禁用编辑与重复保存,关闭与生成中
     assert.equal(controller.getSnapshot().promptSaving, false)
     assert.equal(controller.getSnapshot().prompt, '保存中的提示词(服务端归一)')
     assert.equal(controller.setPrompt('保存后可编辑'), true)
+    assert.equal(controller.cancelPrompt(), true, '保存完成后必须可取消回已保存值')
+    assert.equal(controller.getSnapshot().prompt, '保存中的提示词(服务端归一)',
+      '取消必须回到最近一次保存成功的提示词')
   } finally {
     gate.resolve({})
+    controller.dispose()
+  }
+})
+
+test('控制器:取消提示词恢复最近已保存值,保存失败后取消仍回到旧已保存值', async () => {
+  let failSave = false
+  const postBodies = []
+  const { controller, inputActions, calls } = makeControllerHarness({
+    apiImpl: async (url, options) => {
+      if (url.startsWith('/api/context/expand-model')) {
+        const ref = { provider: 'test-provider', model: 'test-model' }
+        return { session: ref, effective: ref, source: 'session' }
+      }
+      if (url === '/api/context/expand-config' && options && options.method === 'POST') {
+        const body = JSON.parse(options.body)
+        postBodies.push(body)
+        if (failSave) throw new Error('写入失败')
+        return {
+          enabled: true, buttonEnabled: true, prompt: body.prompt + '(服务端归一)',
+          provider: '', model: '',
+        }
+      }
+      return { enabled: true, buttonEnabled: true, prompt: '初始提示词', provider: '', model: '' }
+    },
+  })
+  try {
+    controller.setConfig({ enabled: true, buttonEnabled: true, prompt: '初始提示词' })
+    assert.equal(controller.getSnapshot().savedPrompt, '初始提示词')
+    controller.open('s1', { original: '原文', phase: 'plain', inputActions })
+    assert.equal(controller.setPrompt('未保存草稿'), true)
+    assert.equal(controller.cancelPrompt(), true)
+    assert.equal(controller.getSnapshot().prompt, '初始提示词')
+    assert.equal(postBodies.length, 0, '取消不得发起保存请求')
+
+    assert.equal(controller.setPrompt('新的提示词'), true)
+    assert.deepEqual(await controller.savePrompt(), { ok: true })
+    assert.equal(controller.getSnapshot().prompt, '新的提示词(服务端归一)')
+    assert.equal(controller.getSnapshot().savedPrompt, '新的提示词(服务端归一)')
+
+    failSave = true
+    assert.equal(controller.setPrompt('保存失败草稿'), true)
+    assert.deepEqual(await controller.savePrompt(), { ok: false, error: '写入失败' })
+    assert.equal(controller.getSnapshot().prompt, '保存失败草稿', '保存失败必须保留草稿')
+    assert.equal(controller.cancelPrompt(), true)
+    assert.equal(controller.getSnapshot().prompt, '新的提示词(服务端归一)',
+      '保存失败后取消必须回到上一次成功保存值')
+    assert.deepEqual(postBodies, [{ prompt: '新的提示词' }, { prompt: '保存失败草稿' }],
+      '只有保存动作提交提示词')
+    assert.equal(calls.filter((url) => url === '/api/context/expand-config').length, 2)
+  } finally {
     controller.dispose()
   }
 })

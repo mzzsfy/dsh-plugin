@@ -138,7 +138,11 @@ function loadOverlayWithDom({
   }
 }
 
-function makeStore(initial, { setModelResult = true, savePromptResult = { ok: true } } = {}) {
+function makeStore(initial, {
+  setModelResult = true,
+  savePromptResult = { ok: true },
+  cancelPromptResult = true,
+} = {}) {
   let state = initial
   const listeners = new Set()
   let closeCalls = 0
@@ -155,6 +159,8 @@ function makeStore(initial, { setModelResult = true, savePromptResult = { ok: tr
   let nextSetModelResult = setModelResult
   let promptSaveCalls = 0
   let nextSavePromptResult = savePromptResult
+  let nextCancelPromptResult = cancelPromptResult
+  let cancelPromptCalls = 0
   return {
     getCloseCalls: () => closeCalls,
     getOpenCalls: () => openCalls,
@@ -168,8 +174,10 @@ function makeStore(initial, { setModelResult = true, savePromptResult = { ok: tr
     getSetModelCalls: () => setModelCalls,
     getSetPromptCalls: () => setPromptCalls,
     getPromptSaveCalls: () => promptSaveCalls,
+    getCancelPromptCalls: () => cancelPromptCalls,
     setSetModelResult: (result) => { nextSetModelResult = result },
     setSavePromptResult: (result) => { nextSavePromptResult = result },
+    setCancelPromptResult: (result) => { nextCancelPromptResult = result },
     set(patch) {
       state = { ...state, ...patch }
       for (const listener of [...listeners]) listener()
@@ -195,6 +203,13 @@ function makeStore(initial, { setModelResult = true, savePromptResult = { ok: tr
       async savePrompt() {
         promptSaveCalls += 1
         return nextSavePromptResult
+      },
+      cancelPrompt() {
+        cancelPromptCalls += 1
+        if (!nextCancelPromptResult) return false
+        state = { ...state, prompt: state.savedPrompt }
+        for (const listener of [...listeners]) listener()
+        return true
       },
       cancel() { cancelCalls.push(true) }, send() { sendCalls += 1; return false },
       cancelAutoSend() { cancelAutoSendCalls += 1 }, dispose() {},
@@ -229,7 +244,7 @@ function appendComposerTools(document, { id, withHistory = true }) {
 function expandSnapshot(overrides = {}) {
   return {
     enabled: true, buttonEnabled: true, open: true, sessionId: 's1', title: '目标会话', phase: 'expanding',
-    prompt: '', promptSaving: false,
+    prompt: '', savedPrompt: '', promptSaving: false,
     original: '原文', result: '半截', error: '', showResult: true, resultStale: false,
     style: 'simple',
     modelChoice: null, modelSaving: false,
@@ -509,8 +524,8 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     ])
     await act(async () => { document.querySelector('.cx-expand__prompt-toggle').click() })
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '保存扩写配置', 'cx-expand-original', '生成',
-    ], '展开提示词后,输入区与保存按钮必须进入原有焦点顺序')
+      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '取消', '保存', 'cx-expand-original', '生成',
+    ], '展开提示词后,输入区与取消/保存按钮必须进入原有焦点顺序')
     await act(async () => { original.focus() })
     await act(async () => {
       store.set({
@@ -520,7 +535,7 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     })
     assert.equal(document.activeElement === original, true, '完成聚焦不得打断正在编辑的原文区')
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '保存扩写配置',
+      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '取消', '保存',
       'cx-expand-original', 'cx-expand-result',
       '重新生成', '复制结果', '修改', '发送 (10s)',
     ])
@@ -2528,7 +2543,11 @@ test('扩写悬浮窗:提示词折叠编辑保存只调用控制器并提示成�
 
     const save = document.querySelector('.cx-expand__prompt-save')
     assert.ok(save, '展开后必须出现保存按钮')
-    assert.equal(save.textContent, '保存扩写配置')
+    assert.equal(save.textContent, '保存')
+    assert.equal(save.getAttribute('aria-label'), '保存扩写配置')
+    const cancel = document.querySelector('.cx-expand__prompt-cancel')
+    assert.ok(cancel, '展开后必须出现取消按钮')
+    assert.equal(cancel.textContent, '取消')
     await act(async () => {
       save.click()
       await new Promise((resolve) => setImmediate(resolve))
@@ -2544,7 +2563,64 @@ test('扩写悬浮窗:提示词折叠编辑保存只调用控制器并提示成�
   }
 })
 
-test('扩写悬浮窗:提示词生成或保存中禁用,保存失败保留面板并提示', async () => {
+test('扩写悬浮窗:取消提示词编辑丢弃草稿并收起,重新展开回到已保存值', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({
+    phase: 'draft', original: '原文', result: '', showResult: false,
+    focusTarget: 'original', focusReason: 'open', focusSeq: 1,
+    prompt: '已保存提示词', savedPrompt: '已保存提示词', promptSaving: false,
+  }))
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
+    const toggle = () => document.querySelector('.cx-expand button.cx-expand__prompt-toggle')
+    await act(async () => { toggle().click() })
+    const textarea = document.getElementById('cx-expand-prompt')
+    const setValue = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setValue.call(textarea, '未保存草稿')
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    assert.equal(textarea.value, '未保存草稿')
+
+    const cancel = document.querySelector('.cx-expand__prompt-cancel')
+    assert.ok(cancel, '展开后必须出现取消按钮')
+    await act(async () => {
+      cancel.focus()
+      cancel.click()
+    })
+    assert.equal(store.getCancelPromptCalls(), 1)
+    assert.equal(store.getPromptSaveCalls(), 0, '取消不得触发保存')
+    assert.equal(store.getSendCalls(), 0)
+    assert.equal(document.getElementById('cx-expand-prompt'), null, '取消后编辑区必须收起')
+    assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+    assert.equal(toggle().getAttribute('aria-controls'), null, '取消收起后不得指向未渲染编辑区')
+    assert.equal(toggle().closest('.cx-expand__control-row')?.querySelector('.cx-expand__control-label')?.tagName, 'SPAN',
+      '取消收起后标签不得悬挂 label 关联')
+    assert.equal(document.activeElement === toggle(), true, '取消后焦点必须回到提示词编辑入口')
+
+    await act(async () => { toggle().click() })
+    assert.equal(document.getElementById('cx-expand-prompt').value, '已保存提示词',
+      '重新展开必须显示最近一次已保存提示词')
+
+    store.setCancelPromptResult(false)
+    await act(async () => { document.querySelector('.cx-expand__prompt-cancel').click() })
+    assert.equal(store.getCancelPromptCalls(), 2)
+    assert.equal(store.getPromptSaveCalls(), 0)
+    assert.ok(document.getElementById('cx-expand-prompt'), '控制器拒绝取消时不得收起编辑区')
+    assert.equal(toggle().getAttribute('aria-expanded'), 'true')
+  } finally {
+    await act(async () => { root.unmount() })
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('扩写悬浮窗:提示词生成或保存中禁用取消与保存,保存失败保留面板并提示', async () => {
   const toasts = []
   const { overlay, dom, restore } = loadOverlayWithDom({
     toast: (...args) => { toasts.push(args) },
@@ -2566,19 +2642,23 @@ test('扩写悬浮窗:提示词生成或保存中禁用,保存失败保留面板
     })
     const promptText = () => document.getElementById('cx-expand-prompt')
     const saveButton = () => document.querySelector('.cx-expand__prompt-save')
-    assert.ok(promptText() && saveButton(), '展开后必须出现提示词编辑区与保存按钮')
+    const cancelButton = () => document.querySelector('.cx-expand__prompt-cancel')
+    assert.ok(promptText() && saveButton() && cancelButton(), '展开后必须出现提示词编辑区与取消/保存按钮')
 
     await act(async () => { store.set({ promptSaving: true }) })
     assert.equal(promptText().readOnly, true, '保存中提示词必须只读')
     assert.equal(saveButton().disabled, true, '保存中不得再次保存')
+    assert.equal(cancelButton().disabled, true, '保存中不得取消提示词')
     assert.equal(saveButton().textContent, '保存中…')
 
     await act(async () => { store.set({ promptSaving: false, phase: 'expanding' }) })
     assert.equal(promptText().readOnly, true, '生成中提示词必须只读')
     assert.equal(saveButton().disabled, true, '生成中不得保存')
+    assert.equal(cancelButton().disabled, true, '生成中不得取消提示词')
 
     await act(async () => { store.set({ phase: 'draft' }) })
     assert.equal(saveButton().disabled, false, '恢复可保存后按钮必须可用')
+    assert.equal(cancelButton().disabled, false, '恢复可取消后按钮必须可用')
     await act(async () => {
       saveButton().click()
       await new Promise((resolve) => setImmediate(resolve))
