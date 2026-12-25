@@ -18,6 +18,7 @@ export const ACTIONS = Object.freeze([
   'help',
   'list',
   'start',
+  'exec',
   'stop',
   'restart',
   'log',
@@ -36,6 +37,7 @@ const ACTION_CATEGORY = Object.freeze({
   help: 'global',
   list: 'global',
   start: 'workspace',
+  exec: 'workspace',
   stop: 'global',
   restart: 'workspace',
   log: 'global',
@@ -84,6 +86,7 @@ export const SPEC = Object.freeze({
   help: { required: [], optional: [], runtime: [] },
   list: { required: [], optional: [], runtime: [] },
   start: { required: [{ name: 'configId', type: 'string' }], optional: [], runtime: [] },
+  exec: { required: [{ name: 'configuration', type: 'object' }], optional: [], runtime: [] },
   stop: {
     required: [{ name: 'runId', type: 'string' }],
     optional: [{ name: 'force', type: 'boolean' }],
@@ -161,6 +164,13 @@ export const TABLE = Object.freeze({
     optional: [],
     success: 'runId、configId、state、queued、queuePosition、runSeq、cleared',
     errors: ['config/not-found', 'config/corrupted', 'target/unavailable', 'run/conflict'],
+  },
+  exec: {
+    category: 'workspace',
+    required: ['configuration'],
+    optional: [],
+    success: 'command、args、exitCode、signal、timedOut、elapsedMs、stdout、stderr、stdoutBytes、stderrBytes、stdoutTruncated、stderrTruncated',
+    errors: ['run/invalid'],
   },
   stop: {
     category: 'global',
@@ -379,12 +389,15 @@ export function helpPayload() {
     examples: [
       { action: 'list', args: {} },
       { action: 'start', args: { configId: 'my-service' } },
+      { action: 'exec', args: { configuration: { command: 'npm', args: ['test'] } } },
       { action: 'stop', args: { runId: '<runId>' } },
       { action: 'log', args: { runId: '<runId>', limitLines: 100 } },
     ],
     notes: [
       '工作区由工具从当前会话自动获取,不接受显式 workspace 参数',
       '全局动作只凭 runId 寻址;工作区动作只看当前会话工作区',
+      'exec 的 configuration 是一次性命令对象:command 必填,args/options/timeoutMs 可选;仅在本机发起并以当前会话工作区为默认目录(options.cwd 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录;超时后等待宿主确认托管范围清空,确认失败返回 internal',
+      'config.save 成功后把返回的 config.configId 作为 start 的 configId;start 成功后把返回的 runId 作为 log 的 runId',
       'list 会探测所有工作区的未确认记录，探测预算为 5 秒；建议至少间隔 10 秒轮询，不要并发重复调用',
       '通用业务错误:store/corrupted、workspace/unavailable(工作区动作)、internal',
       '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件',

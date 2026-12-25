@@ -13,12 +13,13 @@ const assertRejected = (action, args, code, parameter) => {
   assert.equal(typeof result.message, 'string')
 }
 
-test('动作表:封闭清单与第 12 节动作表的 14 个动作一致', () => {
+test('动作表:封闭清单与第 12 节动作表的 15 个动作一致', () => {
   assert.deepEqual([...ACTIONS].sort(), [
     'config.delete',
     'config.duplicate',
     'config.save',
     'environments',
+    'exec',
     'help',
     'list',
     'log',

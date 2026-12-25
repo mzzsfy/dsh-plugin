@@ -1,5 +1,5 @@
 // 注入式 AI 工具:严格两个工具（runner_run / runner_config），顶层只保留通用槽位
-// action / id / query（配置工具另有 data），动作参数由 query 白名单或 data 负载承载。
+// action / id / query / data（data 只用于 exec 与配置写负载），动作参数由 query 白名单或 data 负载承载。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -56,8 +56,12 @@ test('工具注入:严格两个工具 runner_run / runner_config,顶层只保留
   }
   const run = tools[0]
   const config = tools[1]
-  assert.deepEqual(Object.keys(run.parameters.properties), ['action', 'id', QUERY_PARAM])
+  assert.deepEqual(Object.keys(run.parameters.properties), ['action', 'id', QUERY_PARAM, DATA_PARAM])
   assert.deepEqual(Object.keys(config.parameters.properties), ['action', 'id', QUERY_PARAM, DATA_PARAM])
+  assert.equal(run.parameters.properties[DATA_PARAM].type, 'object')
+  assert.equal(run.parameters.properties[DATA_PARAM].additionalProperties, true)
+  assert.match(run.parameters.properties[DATA_PARAM].description, /exec/)
+  assert.match(run.parameters.properties[DATA_PARAM].description, /不保存配置/)
   assert.equal(config.parameters.properties[DATA_PARAM].type, 'object')
   assert.equal(config.parameters.properties[DATA_PARAM].additionalProperties, true)
   assert.match(config.parameters.properties[DATA_PARAM].description, /config\.save|配置内容/)

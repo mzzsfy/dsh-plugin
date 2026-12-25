@@ -12,6 +12,7 @@
 
 import { createQueue } from './queue.mjs'
 import { createProcessManager, timingsFor } from './process.mjs'
+import { createOnceRunner } from './once.mjs'
 import { rangeCleared } from './process-output.mjs'
 import { createRunStore } from './run-store.mjs'
 import { runsPathOf } from './runs-store.mjs'
@@ -632,6 +633,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 优雅信号发不出去的目标:记录 runId → 原因。停止路径看到它就当场落 live
   const signalFailures = new Map()
+  const onceRunner = createOnceRunner({
+    spawnProcess: spec => {
+      if (shuttingDown) throw new Error('服务正在卸载')
+      return launch(spec)
+    },
+    materializeInvocation: processes.materializeInvocation,
+    dropScriptFile: processes.dropScriptFile,
+  })
 
   // 准备阶段占位原因:runId → { phase, startedAt(单调), occupier }
   const preparing = new Map()
@@ -2953,6 +2962,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 卸载先落中断态并尽力强停。等待期间允许保存本地退出回执，终态只在回灌时判定。
     async shutdown() {
       shuttingDown = true
+      onceRunner.interruptAll()
       probeLifetime.abort()
       sleepDetector.stop()
       const running = store.all().filter((record) => record.state === 'running' || record.state === 'stopping' || isPreparing(record.state))
@@ -3185,6 +3195,12 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             runSeq: result.runSeq,
             cleared: result.cleared,
           })
+        }
+        case 'exec': {
+          const workspace = workspaceOf()
+          if (workspace === null) return workspaceError()
+          if (shuttingDown) return errorResult(ERR.INTERNAL, { reason: 'shutting-down' })
+          return onceRunner.run({ workspace, configuration: args.configuration })
         }
         case 'stop': {
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })

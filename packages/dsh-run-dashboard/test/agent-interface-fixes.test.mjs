@@ -19,11 +19,12 @@ import { createSettingsStore } from '../src/lib/settings.mjs'
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
 import { ACTIONS, SPEC } from '../src/lib/toolface.mjs'
 
-// §12 L757-772 表格里的 14 个动作名(顺序即表格顺序)
+// §12 L757-772 表格里的 15 个动作名(顺序即表格顺序)
 const TABLE_ACTIONS = Object.freeze([
   'help',
   'list',
   'start',
+  'exec',
   'stop',
   'restart',
   'log',
@@ -114,9 +115,9 @@ const settleOf = (service, runId) => async () => {
   return state !== undefined && !TERMINAL_LIKE.includes(state) ? state : null
 }
 
-// ---- 缺陷 1:help 与表格一致(14 个动作,表外动作一律不提供) ----
+// ---- 缺陷 1:help 与表格一致(15 个动作,表外动作一律不提供) ----
 
-test('缺陷1:help 只列 §12 表格的 14 个动作,表外动作被拒', async () => {
+test('缺陷1:help 只列 §12 表格的 15 个动作,表外动作被拒', async () => {
   const fx = await makeFixture()
   try {
     const help = await fx.inv({ action: 'help' })

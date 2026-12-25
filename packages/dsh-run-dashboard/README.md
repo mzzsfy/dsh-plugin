@@ -8,7 +8,7 @@
 - **设置页**:宿主设置里的独立分区,管理执行目标、SDK、SSH 连接与日志内存上限。
 - **配置就是 VS Code 任务**:每条配置在 `<工作区>/.vscode/tasks.json` 里有一段任务块,用户在 VS Code 里也能看到、能跑。
 - **原始日志落盘**:每个配置一个日志文件,写入位置之后的字节才读,不经过二次格式化。
-- **两个 Agent 工具**:`runner_run`(运行程序)与 `runner_config`(配置),均为 action 模式,顶层只保留 `action`、`id`、`query`(配置工具另有 `data`),且只能操作执行会话当前工作区,详见各自的 `action=help`。
+- **两个 Agent 工具**:`runner_run`(运行程序与一次性命令)与 `runner_config`(配置),均为 action 模式,顶层只保留 `action`、`id`、`query`、`data`(`runner_run` 的 `data` 只用于 `exec`,配置工具的 `data` 用于配置写负载),且只能操作执行会话当前工作区,详见各自的 `action=help`。
 
 在面板中选择一行查看日志；行内按状态显示「运行」或「重启」，另有「停止」。在「运行配置」中编辑、复制或删除配置。停止保留日志，清理运行记录不会删除配置。
 
@@ -124,11 +124,11 @@
 
 宿主只注入两个 action 模式工具,均默认折叠。动作定义与原有业务校验以 `src/lib/toolface.mjs` 的
 `ACTIONS`/`SPEC` 为源码索引,工具层只负责通用槽位归一:主目标映射到旧动作的目标 id,
-`query` 按动作白名单转成动作参数或只读筛选参数,`data` 只承载写负载。
+`query` 按动作白名单转成动作参数或只读筛选参数,`data` 承载配置写负载与一次性命令对象。
 
 | 工具名 | 职责 | 顶层参数 |
 |---|---|---|
-| `runner_run` | 运行程序:启停、重启、日志、运行记录、扫描分段、SDK 与环境 | `action` `id` `query` |
+| `runner_run` | 运行程序:启停、重启、日志、运行记录、扫描分段、SDK 与环境;以及本机一次性命令 `exec` | `action` `id` `query` `data` |
 | `runner_config` | 配置:扫描分段、查看 SDK 与环境、保存/删除/复制配置 | `action` `id` `query` `data` |
 
 - 两个工具都只有 `action` 必填,顶层参数不超过 7 个;两个工具字段不要求对齐.
@@ -136,8 +136,9 @@
   填运行记录 id,`config.delete`/`config.duplicate` 填配置 id;其他动作不接受 `id`.
 - `query` 是 URL 查询串(`URLSearchParams` 解析,`key=value&key2=value2`),只允许动作白名单字段:
   未知字段、重复字段、格式错误与类型/取值错误都会在业务层之前拒绝.
-- 配置工具的 `data` 是 `object`,只允许 `config.save`(配置内容对象,必填)与
-  `config.duplicate`(可选 `{ "label": "新名字" }`);其他动作不接受 `data`.
+- `runner_run` 的 `data` 是 `object`,只允许 `exec`(一次性命令对象:必填非空 `command`,可选 `args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数);其他运行动作不接受 `data`. `exec` 在本机发起并以当前工作区为默认目录;`options.cwd` 与配置一致可用相对或绝对路径,不是文件系统沙箱.
+- `runner_config` 的 `data` 是 `object`,只允许 `config.save`(配置内容对象,必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组;可带 `options.cwd`/`options.env`)与
+  `config.duplicate`(可选 `{ "label": "新名字" }`);其他配置动作不接受 `data`. `help` 的 `parameters.data.fields` 列出字段与必填性.
 - 不再接受 `params`、`configId`、`runId`、`force`、`confirm`、`expectedRevision`、`label`、
   `target`、`options`、`configuration`、`url` 等旧顶层字段.
 - **help 携带动作**:`{ "action": "help" }` 默认等价于 `target=all`,返回本工具全部动作的完整说明;
@@ -146,16 +147,20 @@
 - **工作区隔离**:工具只能操作执行会话当前工作区,不接受显式 `workspace` 或 URL 目标地址参数.
   `list` 只返回当前工作区的记录,且只探测该工作区的未确认记录;`stop`、`restart`、`log`、`run.clear`、
   `run.abandon` 遇到属于其他工作区的 `runId` 时返回 `workspace/unavailable` + `workspace-mismatch` 且不改变记录.
-  无工作区时 `list`、`scan`、`start`、`stop`、`restart`、`log`、`run.clear`、`run.abandon` 与配置动作都返回
+  无工作区时 `list`、`scan`、`start`、`exec`、`stop`、`restart`、`log`、`run.clear`、`run.abandon` 与配置动作都返回
   `workspace/unavailable`;`help`、`sdks`、`environments` 不依赖工作区.
+- **添加后运行常驻配置**:先用 `runner_config` 的 `config.save` 保存配置(`data` 至少 `{ label, command }`,参数放 `args`),从返回的 `config.configId` 取 id,再用 `runner_run` 的 `start` 启动,之后把 `start` 返回的 `runId` 作为 id 用 `log` 读日志;只想临时执行一次且不保存配置时用 `runner_run` 的 `exec`,它以当前工作区为默认目录在本机阻塞执行,返回退出码与 `stdout`/`stderr`,不产生运行记录.
+- **exec 边界**:`exec` 输出按每条流各自的命名常量上限保留末尾并置 `stdoutTruncated`/`stderrTruncated`;超时后请求宿主终止托管进程范围并等待确认,确认成功返回 `timedOut:true`,确认失败返回 `ok:false` + `code=internal`(`reason=stop-unconfirmed` 或 `exit-unconfirmed`)并保留已收集输出.
 - 常用调用示例:
-  - `{ "action": "start", "id": "svc" }`
+  - `{ "action": "config.save", "data": { "configId": "svc", "label": "svc", "command": "npm", "args": ["run", "dev"] } }`(随后用返回的 `config.configId` 调 `{ "action": "start", "id": "svc" }`;省略 `configId` 时同样取返回的 `config.configId`)
+  - `{ "action": "exec", "data": { "command": "npm", "args": ["test"] } }`
+  - `{ "action": "start", "id": "<configId>" }`
   - `{ "action": "stop", "id": "<runId>", "query": "force=true" }`
   - `{ "action": "log", "id": "<runId>", "query": "afterByte=0&limitLines=200&runSeq=2" }`
   - `{ "action": "run.clear", "id": "<runId>", "query": "confirm=true" }`
   - `{ "action": "list", "query": "state=running&lang=go&limit=20" }`
   - `{ "action": "scan", "query": "part=configs&lang=go&limit=20" }`
-  - `{ "action": "config.save", "data": { "label": "svc" }, "query": "expectedRevision=3" }`
+  - `{ "action": "config.save", "data": { "label": "svc", "command": "node", "args": ["server.js"] }, "query": "expectedRevision=3" }`
   - `{ "action": "config.duplicate", "id": "c1", "data": { "label": "copy" }, "query": "expectedRevision=4" }`
 
 `runner_run` 动作:
@@ -164,7 +169,8 @@
 |---|---|
 | `help` | `query.target` 可选:动作名或 `all`;省略等价于 `all` |
 | `list` | `query`:可选 `state`、`configId`、`lang`、`limit`(1..100,默认 20)、`offset`(默认 0). `lang` 按配置 `sdkProfileId` 匹配. 返回 `runs,total,offset,limit,truncated,nextOffset`;探测预算为 5 秒,轮询间隔建议至少 10 秒. |
-| `start` | `id`=配置 id |
+| `start` | `id`=配置 id(来自 `runner_config.config.save` 返回的 `config.configId`) |
+| `exec` | `data`=一次性命令对象(必填):`command` 必填非空字符串、`args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数(省略使用默认超时);在本机以当前工作区为默认目录执行(`options.cwd` 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录. 返回 `command,args,exitCode,signal,timedOut,elapsedMs,stdout,stderr,stdoutBytes,stderrBytes,stdoutTruncated,stderrTruncated`;非零退出仍返回成功结果并给 `exitCode`,超时后等待宿主确认终止托管范围,成功返回 `timedOut:true`,确认失败返回 `internal`(`stop-unconfirmed`/`exit-unconfirmed`)并保留已收集输出 |
 | `stop` | `id`=运行记录 id;`query.force` 可选 `true/false` |
 | `restart` | `id`=运行记录 id |
 | `log` | `id`=运行记录 id;`query` 可选 `afterByte` `beforeLine` `limitLines` `runSeq`(整数) |
@@ -182,12 +188,12 @@
 | `scan` | 与 `runner_run.scan` 相同的分段、筛选与分页约定 |
 | `sdks` | 与 `runner_run.sdks` 相同的筛选与分页约定 |
 | `environments` | 与 `runner_run.environments` 相同的 section/分页约定 |
-| `config.save` | `data`=配置内容对象(必填),`query.expectedRevision` 可选(非负整数) |
+| `config.save` | `data`=配置内容对象(必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组),`query.expectedRevision` 可选(非负整数);返回的 `config.configId` 用作 `runner_run.start` 的 `id` |
 | `config.delete` | `id`=配置 id,`query.expectedRevision` 可选 |
 | `config.duplicate` | `id`=配置 id,`data` 可选且只允许 `{ "label": "..." }`,`query.expectedRevision` 可选 |
 
-工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数;工具的所有工作区内容访问都限制在当前工作区内.
-被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件。
+工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数;工具的记录与资源范围限于当前工作区,`exec`/配置的 `options.cwd` 可指定工作区外的工作目录(不构成文件系统沙箱).
+被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件;`exec` 的被拒请求不启动进程,成功执行也不保存配置、不产生运行记录.
 `log` 不接受 `pattern` 参数:按内容搜索走面板的搜索条与深度搜索,不是 Agent 动作。
 
 ## HTTP 路由
