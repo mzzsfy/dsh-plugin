@@ -1676,6 +1676,21 @@ function ForecastLine(props) {
     }, h('span', { className: 'up-forecast__item-label' }, item.label), ' ' + item.text)))
 }
 
+// 滚动/裁剪祖先限定弹层可见范围;absolute 弹层不能只看窗口高度,否则会被设置页滚动区顶部裁掉
+function trendClipBounds(node) {
+  let top = 0
+  let bottom = window.innerHeight
+  for (let ancestor = node.parentElement; ancestor && ancestor !== document.body; ancestor = ancestor.parentElement) {
+    const style = getComputedStyle(ancestor)
+    if (style.display === 'contents') continue
+    if (style.overflowX === 'visible' && style.overflowY === 'visible') continue
+    const rect = ancestor.getBoundingClientRect()
+    top = Math.max(top, rect.top + ancestor.clientTop)
+    bottom = Math.min(bottom, rect.top + ancestor.clientTop + ancestor.clientHeight)
+  }
+  return { top, bottom }
+}
+
 function AccountCard(props) {
   const account = props.account
   const busy = props.busy === true
@@ -1701,7 +1716,7 @@ function AccountCard(props) {
   const status = !account.last ? 'none' : account.last.ok === true ? 'ok' : 'error'
   const forecast = forecastNotes(account, props.sequences || {}, now)
 
-  // 弹层方向按视口余量决定,避免末张卡或单卡页面的弹层被上方裁掉
+  // 弹层展开时按滚动/裁剪祖先与视口的纵向余量决定方向,空间不足限制高度并内部滚动
   function updateTrendPlacement() {
     const card = cardRef.current
     const trend = card ? card.querySelector('.up-trend') : null
@@ -1711,9 +1726,10 @@ function AccountCard(props) {
     const scroll = trend.querySelector('.up-trend__scroll')
     const chrome = scroll ? Math.max(0, trendBox.height - scroll.clientHeight) : 0
     const fullHeight = scroll ? scroll.scrollHeight + chrome : trendBox.height
+    const bounds = trendClipBounds(card)
     const gap = TREND_PLACEMENT_RESERVE
-    const roomBelow = window.innerHeight - cardBox.bottom - gap
-    const roomAbove = cardBox.top - gap
+    const roomBelow = bounds.bottom - cardBox.bottom - gap
+    const roomAbove = cardBox.top - bounds.top - gap
     const next = roomBelow >= fullHeight
       ? 'down'
       : roomAbove >= fullHeight

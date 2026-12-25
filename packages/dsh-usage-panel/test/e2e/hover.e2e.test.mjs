@@ -380,6 +380,69 @@ test('趋势图变化量视图:悬停提示采样间隔,差值不按间隔归一
   assert.deepEqual(pageErrors, [])
 })
 
+test('趋势弹层:受滚动容器裁剪时仍停留在容器可见区内', async () => {
+  await resetHover()
+  try {
+    await page.evaluate(() => {
+      const root = document.getElementById('root')
+      root.style.overflowY = 'auto'
+      root.style.height = '420px'
+      root.style.marginTop = '96px'
+      const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+      cards[cards.length - 1].scrollIntoView({ block: 'end' })
+    })
+    const card = page.locator('.up-card:has(.up-trend)').last()
+    await hoverReading(card)
+    const trend = card.locator('.up-trend')
+    await trend.waitFor({ state: 'visible' })
+    const geometry = await page.evaluate(() => {
+      const root = document.getElementById('root')
+      const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+      const card = cards[cards.length - 1]
+      const trend = card.querySelector('.up-trend')
+      const rootBox = root.getBoundingClientRect()
+      const trendBox = trend.getBoundingClientRect()
+      const rangesBox = trend.querySelector('.up-trend__ranges').getBoundingClientRect()
+      const headBox = trend.querySelector('.up-trend__head').getBoundingClientRect()
+      const scroll = trend.querySelector('.up-trend__scroll')
+      return {
+        placement: card.getAttribute('data-trend-placement'),
+        rootTop: rootBox.top,
+        rootBottom: rootBox.bottom,
+        trendTop: trendBox.top,
+        trendBottom: trendBox.bottom,
+        rangesTop: rangesBox.top,
+        rangesBottom: rangesBox.bottom,
+        headTop: headBox.top,
+        headBottom: headBox.bottom,
+        scrollTop: scroll.scrollTop,
+        scrollHeight: scroll.scrollHeight,
+        clientHeight: scroll.clientHeight,
+      }
+    })
+    assert.equal(geometry.placement, 'up', '底部账号卡的弹层应向上展开')
+    assert.ok(geometry.rangesTop >= geometry.rootTop - 1, '弹层范围行应位于滚动容器可见区内')
+    assert.ok(geometry.rangesBottom <= geometry.rootBottom + 1, '弹层范围行底部不应越过滚动容器')
+    assert.ok(geometry.headTop >= geometry.rootTop - 1, '首个图表标题行不应被滚动容器顶部裁掉')
+    assert.ok(geometry.headBottom <= geometry.rootBottom + 1, '首个图表标题行底部不应越过滚动容器')
+    assert.ok(geometry.headBottom <= geometry.trendBottom + 1, '首个图表标题行应位于弹层可见高度内')
+    assert.ok(geometry.trendTop >= geometry.rootTop - 1, '弹层顶部不应超出滚动容器')
+    assert.ok(geometry.trendBottom <= geometry.rootBottom + 1, '弹层底部不应超出滚动容器')
+    assert.equal(geometry.scrollTop, 0, '弹层初始应显示顶部内容')
+    assert.ok(geometry.scrollHeight > geometry.clientHeight + 1, '空间不足时弹层内部应可滚动')
+    assert.deepEqual(pageErrors, [])
+  } finally {
+    await page.evaluate(() => {
+      const root = document.getElementById('root')
+      root.style.overflowY = ''
+      root.style.height = ''
+      root.style.marginTop = ''
+      root.scrollTop = 0
+    })
+    await resetHover()
+  }
+})
+
 test('趋势图标注通知阈值,阈值落在纵轴范围内时绘制虚线', async () => {
   const card = page.locator('.up-card:has(.up-trend)').first()
   await page.mouse.move(1, 1)
