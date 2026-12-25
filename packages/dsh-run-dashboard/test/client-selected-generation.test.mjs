@@ -46,7 +46,7 @@ test('选中流先见新代：对账前清屏，恢复后只追加连续且不�
   assert.match(next.url, /seq=22&at=0\b/)
   assert.deepEqual(plugin.calls.slice(baseline).filter(c => c.path === '/runs/same/log').map(c => c.search), ['?limitLines=100'])
   assert.equal(q('.rd-log-text').textContent, 'new')
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮日志/)
+  assert.doesNotMatch(q('.rd-logbar__title').textContent, /第 \d+ 轮日志/)
   await plugin.deliverRaw(next, 'open', {})
   const reads = plugin.calls.length
   const live = { kind: 'output', runId: 'same', runSeq: 22, startByte: 4, endByte: 9, text: 'live\n' }

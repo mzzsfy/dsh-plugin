@@ -69,6 +69,15 @@ test('对齐控制台样式:宿主主题、日志自动折行、当前命中双�
   assert.ok(source.includes('data-run-icon'), '运行按钮带图标标识')
 })
 
+test('日志标题栏:搜索入口仅悬浮或键盘聚焦时显示,触屏保持可见', async () => {
+  const source = await readFile(CLIENT_PATH, 'utf8')
+  assert.match(source, /\.rd-logbar__actions \.rd-logbar__search \{[^}]*opacity:\s*0/, '搜索入口默认隐藏')
+  assert.match(source, /\.rd-logbar__actions \.rd-logbar__search \{[^}]*pointer-events:\s*none/, '隐藏时不拦截点击')
+  assert.match(source, /\.rd-logbar:hover \.rd-logbar__search,[\s\S]*?opacity:\s*1/, '悬浮标题栏时显示搜索入口')
+  assert.match(source, /\.rd-logbar:focus-within \.rd-logbar__search[\s\S]*?opacity:\s*1/, '键盘聚焦时显示搜索入口')
+  assert.match(source, /@media \(hover: none\) \{[\s\S]*?\.rd-logbar__actions \.rd-logbar__search \{[^}]*opacity:\s*1/, '触屏没有悬浮时搜索入口保持可见')
+})
+
 // ---------- 行内运行钮:IDEA 运行工具条 ----------
 
 const runningRoutes = ({ path }) => {
@@ -130,8 +139,19 @@ test('日志工具条只保留搜索、清空显示，悬停只给动作名', as
   assert.equal(search.getAttribute('title'), '搜索', '搜索悬停只给动作名')
   assert.equal(clear.getAttribute('title'), '清空显示', '清屏悬停按当前形态给文案')
   const bar = search.closest('.rd-logbar__actions')
+  assert.equal(search.classList.contains('rd-logbar__search'), true, '搜索入口带悬浮显隐标记')
+  assert.equal(clear.classList.contains('rd-logbar__search'), false, '清空入口不随搜索入口隐藏')
   const order = [...bar.querySelectorAll('button')].map((node) => node.getAttribute('aria-label'))
   assert.deepEqual(order, ['搜索', '清空显示'])
+})
+
+test('日志标题不显示轮次,也不再使用原生悬浮提示重复自身', async (t) => {
+  const plugin = await openPanelWithRunning(t)
+  const title = plugin.document.querySelector('.rd-logbar__title')
+  assert.ok(title !== null, '日志标题在')
+  assert.match(title.textContent, /c1/, '标题仍显示配置名')
+  assert.doesNotMatch(title.textContent, /第 \d+ 轮日志/, '标题不显示轮次')
+  assert.equal(title.getAttribute('title'), null, '标题不再弹出原生悬浮提示')
 })
 
 test('对齐查找条入口:点击工具条搜索打开并聚焦输入框;Ctrl+F/Meta+F 不拦截、不开条', async (t) => {

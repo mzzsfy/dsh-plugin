@@ -10694,6 +10694,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-logbar__actions .rd-icon-button:active:not(:disabled) { background: var(--dsw-alias-bg-module-platform); }
 .rd-logbar__actions .rd-icon-button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
 .rd-logbar__actions .rd-icon-button:disabled { opacity: 0.5; cursor: not-allowed; }
+/* 搜索入口随标题栏悬浮或键盘聚焦显露;清屏入口常驻,触屏没有悬浮时搜索入口保持可见 */
+.rd-logbar__actions .rd-logbar__search { opacity: 0; pointer-events: none; transition: opacity 80ms ease; }
+.rd-logbar:hover .rd-logbar__search,
+.rd-logbar:focus-within .rd-logbar__search { opacity: 1; pointer-events: auto; }
+@media (hover: none) {
+  .rd-logbar__actions .rd-logbar__search { opacity: 1; pointer-events: auto; }
+}
 /* 瞬时提示:悬浮不占位、不拦截点击,5 秒自消 */
 .rd-toast {
   position: absolute;
@@ -11247,11 +11254,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const kept = merged.filter((row) => row.text !== "");
         return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept;
       }
-      function logTitleOf({ configId, label, cleared, roundSeq, clearedView, readFailed = false }) {
+      function logTitleOf({ configId, label, clearedView, readFailed = false }) {
         const parts = [];
         const name = typeof label === "string" && label !== "" ? label : configId;
         if (typeof name === "string" && name !== "") parts.push(name);
-        if (cleared === true) parts.push(`第 ${roundSeq ?? 1} 轮日志`);
         if (clearedView === true) {
           parts.push("已清空显示");
           if (readFailed === true) parts.push("上次读取失败");
@@ -11292,7 +11298,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const TRANSIENT_MS = 5 * 1e3;
       const PX_PER_LINE = 18;
       const transientText = {
-        cleared: (round) => `日志已清空，开始第 ${round} 轮日志`,
+        cleared: () => "日志已清空",
         replaced: () => "日志文件已被外部替换",
         ended: () => "日志流已结束",
         residue: (id) => `目标内可能有残留进程，标识 ${id}`
@@ -11689,7 +11695,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   terminalSeq.current = null;
                   setClearedView(false);
                   clearedRef.current = false;
-                  showTransientRef.current?.("cleared", transientText.cleared(outcome.runSeq));
+                  showTransientRef.current?.("cleared", transientText.cleared());
                 }
                 await reload();
                 return;
@@ -11808,12 +11814,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const toolbarVisible = logToolbarVisibleOf(displayMode);
         const clearButton = clearButtonOf(displayMode, clearedView);
         const showsContent = displaysContent({ clearedView, mode: displayMode });
-        const roundSeq = typeof runSeq === "number" ? runSeq : record?.runSeq ?? 1;
         const title = displayMode === LOG_DISPLAY.unselected || displayMode === LOG_DISPLAY.noRecord ? displayLabel || "运行日志" : logTitleOf({
           configId: record?.configId ?? null,
           label: displayLabel,
-          cleared: displayState.cleared,
-          roundSeq,
           clearedView,
           readFailed: error !== null
         });
@@ -12214,15 +12217,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           h(
             "div",
             { className: "rd-logbar", role: "toolbar", "aria-label": "日志工具栏" },
-            h("div", { className: "rd-logbar__title", title }, title),
+            h("div", { className: "rd-logbar__title" }, title),
             toolbarVisible ? h(
               "div",
               { className: "rd-logbar__actions" },
               // 左侧标题、右侧搜索和清屏
-              // 一组方形图标按钮(悬停见义);清屏= IDEA 的 clearAll
+              // 一组方形图标按钮(悬停见义);搜索随标题栏悬浮显露,清屏= IDEA 的 clearAll
               h("button", {
                 type: "button",
-                className: "rd-button rd-icon-button",
+                className: "rd-button rd-icon-button rd-logbar__search",
                 "aria-label": "搜索",
                 title: "搜索",
                 onClick: openFindHere

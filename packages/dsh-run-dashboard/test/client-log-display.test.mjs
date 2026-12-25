@@ -150,9 +150,9 @@ test('已清空态:解除方式三种,代次切换与区间替换都回到正常
 
 test('瞬时提示:同时最多一条,后到的替换先到的', async () => {
   const { tests } = await loadClient()
-  const first = tests.pushTransient(null, 'cleared', tests.transientText.cleared(3))
+  const first = tests.pushTransient(null, 'cleared', tests.transientText.cleared())
   // 标点按文档用全角
-  assert.equal(first.text, '日志已清空，开始第 3 轮日志')
+  assert.equal(first.text, '日志已清空')
   const second = tests.pushTransient(first, 'ended', tests.transientText.ended())
   assert.deepEqual(second, { id: 'ended', text: '日志流已结束' })
   const third = tests.pushTransient(second, 'residue', tests.transientText.residue('inst-42'))
@@ -237,14 +237,14 @@ test('已到开头:只在为真时出现,与缺口分隔条可同时出现', asy
   assert.equal(tests.atStartOf({ atEnd: true, lossy: false }), false)
 })
 
-test('标题:仅 cleared 为真时出现第 N 轮日志,已清空态另挂标记', async () => {
+test('标题:不显示第 N 轮日志,已清空态另挂标记', async () => {
   const { tests } = await loadClient()
   assert.equal(tests.logTitleOf({ configId: 'svc', cleared: false, roundSeq: 1 }), 'svc')
-  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: true, roundSeq: 3 }), 'svc · 第 3 轮日志')
-  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: true, roundSeq: 3, clearedView: true }), 'svc · 第 3 轮日志 · 已清空显示')
+  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: true, roundSeq: 3 }), 'svc')
+  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: true, roundSeq: 3, clearedView: true }), 'svc · 已清空显示')
   // r24 L524:标题的配置段是配置显示名,不是 configId
   assert.equal(tests.logTitleOf({ configId: 'svc', label: '服务配置', cleared: false, roundSeq: 1 }), '服务配置')
-  assert.equal(tests.logTitleOf({ configId: 'svc', label: '服务配置', cleared: true, roundSeq: 2 }), '服务配置 · 第 2 轮日志')
+  assert.equal(tests.logTitleOf({ configId: 'svc', label: '服务配置', cleared: true, roundSeq: 2 }), '服务配置')
   // 孤儿记录没有配置显示名时退回 configId
   assert.equal(tests.logTitleOf({ configId: 'gone', label: null, cleared: false, roundSeq: 1 }), 'gone')
 })

@@ -122,7 +122,7 @@ for (const frame of [
     }
     disk.logSeq = 2
     await deliver({ ...frame, runSeq: 2 })
-    assert.match(text(), /第 2 轮日志/)
+    assert.doesNotMatch(text(), /第 \d+ 轮日志/)
     assert.match(text(), /新代输出/)
     await deliver({ kind: 'end', runSeq: 1, reason: 'cancelled' })
     assert.equal(plugin.pageSession.selectedRunId, 'run-site')

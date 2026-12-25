@@ -50,8 +50,8 @@ test('同一行再次运行：旧代退出后不切行，接受新代并持续�
   const prior = plugin.sources.findLast(source => source.url.includes('runId=same'))
   await start()
   assert.equal(q('.rd-log-text')?.textContent, 'new')
+  assert.doesNotMatch(q('.rd-logbar__title').textContent, /第 \d+ 轮日志/)
   assert.equal(prior.readyState, 2)
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮/)
   const selected = plugin.sources.filter(s => s.readyState !== 2 && s.url.includes('runId=same'))
   assert.equal(selected.length, 1)
   assert.match(selected[0].url, /seq=22/)
@@ -69,7 +69,6 @@ test('同一行再次运行：排队尚未过清空点，收到全局新代状�
   assert.match(q('.rd-logbar__title').textContent, /已清空显示/)
   await advance()
   assert.equal(q('.rd-log-text')?.textContent, 'new')
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮/)
   assert.doesNotMatch(q('.rd-logbar__title').textContent, /已清空显示/)
 })
 
@@ -92,7 +91,6 @@ test('同一行再次运行：选中订阅先收到换代帧，无须等待全�
   assert.notEqual(switched, prior)
   assert.match(switched.url, /seq=22\b/)
   assert.equal(q('.rd-log-text')?.textContent, 'new')
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮/)
   assert.doesNotMatch(q('.rd-log').textContent, /old|退出码/)
   const stream = switched
   await plugin.deliverRaw(stream, 'message', { data: JSON.stringify({ kind: 'output', runId: 'same', runSeq: 22, startByte: 4, endByte: 9, text: 'live\n' }) })
