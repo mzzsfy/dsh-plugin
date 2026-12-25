@@ -4293,6 +4293,17 @@ ${confirmOverwriteText({
     };
   }
 
+  // src/client-log-noise.js
+  var NODE_DEP0190_WARNING = /^\(node:\d+\) \[DEP0190\] DeprecationWarning: /;
+  var NODE_TRACE_HINT = /^\(Use `node --trace-deprecation \.\.\.` to show where the warning was created\)$/;
+  function isLogNoiseText(text3) {
+    const line = String(text3 ?? "").replace(/\r$/u, "");
+    return NODE_DEP0190_WARNING.test(line) === true || NODE_TRACE_HINT.test(line) === true;
+  }
+  function visibleLogLinesOf(lines) {
+    return (lines ?? []).filter((line) => isLogNoiseText(line?.text) === false);
+  }
+
   // src/search-match.mjs
   var ANSI_PATTERN = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[()*+][0-9A-Za-z]|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
   var MIN_POSITIVE = 1;
@@ -7173,6 +7184,9 @@ ${confirmOverwriteText({
       manageGroup: "移到分组",
       moveOutGroup: "移出分组",
       moveToNewGroup: "新建分组…",
+      searchLog: "搜索日志",
+      clearDisplay: "清空显示",
+      restoreDisplay: "恢复显示",
       copyConfigId: "复制 configId",
       copyRunId: "复制 runId"
     }),
@@ -7562,6 +7576,12 @@ ${confirmOverwriteText({
     };
   }
   var TERMINAL = /* @__PURE__ */ new Set(["exited", "stopped", "failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
+  function logMenuOf({ searchable = false, clearLabel = listText.menu.clearDisplay, clearDisabled = true } = {}) {
+    return [
+      { id: "searchLog", text: listText.menu.searchLog, enabled: searchable === true },
+      { id: "clearDisplay", text: clearLabel, enabled: clearDisabled === false }
+    ];
+  }
   var STOPPABLE = /* @__PURE__ */ new Set(["queued", "building", "starting", "running", "stopping", "restarting", "stop-unconfirmed-live"]);
   function buttonTableOf({ state, gray, stopForce = false, cancelRestart = false }) {
     const owned = state !== "idle";
@@ -9266,8 +9286,6 @@ ${confirmOverwriteText({
         visible: "M1 8Q8 -2 15 8 8 18 1 8ZM10 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
         save: "M2 2h9l3 3v9H2zM5 2v4h5V2M5 14V9h6v5",
         search: "M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 10l4 4",
-        clear: "M2 3h12M2 7h8M2 11h4M9 10l5 5M14 10l-5 5",
-        restore: "M6 2 2 6l4 4M2 6h8a4 4 0 0 1 0 8H7",
         reload: "M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33",
         close: "M3 3l10 10M13 3 3 13"
       };
@@ -9531,7 +9549,8 @@ ${SCAN_KIND_TONE_RULES}
 .rd-more > summary::-webkit-details-marker { display: none; }
 .rd-more > summary svg { stroke-width: 2.5; }
 .rd-more[open] > summary { color: var(--rd-accent); background: var(--rd-bg-hover); }
-.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); }
+.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); flex-direction: column; align-items: stretch; gap: 4px; }
+.rd-more__log-actions { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; border-top: 1px solid var(--rd-line-soft); }
 .rd-float-close {
   border: none;
   background: transparent;
@@ -9782,7 +9801,7 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot { background: #cf881a; }
+.rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
@@ -10650,7 +10669,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 /* 异常/错误输出按 IDEA 控制台的错误色 */
 .rd-log-text--error { color: var(--dsw-alias-state-error-primary); }
-/* 日志视图:上方标题行,下方「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
+/* 日志视图:「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
 .rd-logview { position: relative; display: flex; flex-direction: column; gap: 0; min-height: 0; flex: 1 1 auto; }
 .rd-logbox { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; }
 .rd-log-pane {
@@ -10661,45 +10680,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
   padding: 0 8px 8px;
   flex-basis: 0;
   flex-shrink: 1;
-}
-/* 日志标题与动作组保持单行,窄宽度时仅标题截断。 */
-.rd-logbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
-  height: 28px;
-  padding: 0 4px 0 12px;
-  flex: 0 0 auto;
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary);
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
-}
-.rd-logbar__title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 12px; color: var(--dsw-alias-label-primary); letter-spacing: 0.01em; }
-.rd-logbar__actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-/* 日志工具条图标按钮。 */
-.rd-logbar__actions .rd-icon-button {
-  width: 28px;
-  height: 28px;
-  border: none;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 80ms ease, color 80ms ease;
-}
-.rd-logbar__actions .rd-icon-button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.rd-logbar__actions .rd-icon-button:active:not(:disabled) { background: var(--dsw-alias-bg-module-platform); }
-.rd-logbar__actions .rd-icon-button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
-.rd-logbar__actions .rd-icon-button:disabled { opacity: 0.5; cursor: not-allowed; }
-/* 搜索入口随标题栏悬浮或键盘聚焦显露;清屏入口常驻,触屏没有悬浮时搜索入口保持可见 */
-.rd-logbar__actions .rd-logbar__search { opacity: 0; pointer-events: none; transition: opacity 80ms ease; }
-.rd-logbar:hover .rd-logbar__search,
-.rd-logbar:focus-within .rd-logbar__search { opacity: 1; pointer-events: auto; }
-@media (hover: none) {
-  .rd-logbar__actions .rd-logbar__search { opacity: 1; pointer-events: auto; }
 }
 /* 瞬时提示:悬浮不占位、不拦截点击,5 秒自消 */
 .rd-toast {
@@ -11254,16 +11234,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const kept = merged.filter((row) => row.text !== "");
         return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept;
       }
-      function logTitleOf({ configId, label, clearedView, readFailed = false }) {
-        const parts = [];
-        const name = typeof label === "string" && label !== "" ? label : configId;
-        if (typeof name === "string" && name !== "") parts.push(name);
-        if (clearedView === true) {
-          parts.push("已清空显示");
-          if (readFailed === true) parts.push("上次读取失败");
-        }
-        return parts.join(" · ");
-      }
       const stripTrailingCr = (text3) => {
         if (typeof text3 !== "string") return "";
         const withoutNewline = text3.replace(/\n$/, "");
@@ -11291,7 +11261,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         cleared: "已清空",
         content: "日志内容"
       };
-      const TOOLBAR_DISPLAYS = /* @__PURE__ */ new Set([LOG_DISPLAY.content, LOG_DISPLAY.cleared]);
+      const LOG_ACTION_DISPLAYS = /* @__PURE__ */ new Set([LOG_DISPLAY.content, LOG_DISPLAY.cleared]);
       const CONFIRMED_TERMINAL = /* @__PURE__ */ new Set(["exited", "stopped", "failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
       const FOLLOW_ON_RESTORE_STATES = /* @__PURE__ */ new Set(["cleared"]);
       const displaysContent = (state) => state?.clearedView !== true && state?.mode !== LOG_DISPLAY.cleared;
@@ -11317,13 +11287,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return { mode: LOG_DISPLAY.content, missing: null };
       }
-      function logToolbarVisibleOf(displayMode) {
-        return TOOLBAR_DISPLAYS.has(displayMode);
+      function logActionsVisibleOf(displayMode) {
+        return LOG_ACTION_DISPLAYS.has(displayMode);
       }
-      function clearButtonOf(displayMode, clearedView) {
-        if (displayMode === LOG_DISPLAY.cleared) return { label: "恢复显示", disabled: false };
-        if (displayMode === LOG_DISPLAY.content && clearedView !== true) return { label: "清空显示", disabled: false };
-        return { label: "清空显示", disabled: true };
+      function clearDisplayOf(displayMode, clearedView) {
+        if (displayMode === LOG_DISPLAY.cleared) return { label: listText.menu.restoreDisplay, disabled: false };
+        if (displayMode === LOG_DISPLAY.content && clearedView !== true) return { label: listText.menu.clearDisplay, disabled: false };
+        return { label: listText.menu.clearDisplay, disabled: true };
       }
       function nextClearedView(clearedView, action) {
         const current = clearedView === true ? "cleared" : "shown";
@@ -11449,7 +11419,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const SearchBar = createSearchBar({ h, hooks: { useState, useRef, useEffect } });
       const DeepSearchModal = createDeepSearchModal({ h, hooks: { useState, useEffect, useRef } });
       const EditorView = createEditorView(h, { useState, useEffect, useRef, toolIcon });
-      const LogView = ({ runId, record, searchState, tail, corrupted, label: displayLabel = null, noRecord = false, onDeepOpen = null, deepOpenRef = null, onGeneration }) => {
+      const LogView = ({
+        runId,
+        generation = null,
+        record,
+        searchState,
+        tail,
+        corrupted,
+        noRecord = false,
+        onDeepOpen = null,
+        deepOpenRef = null,
+        onGeneration,
+        actionsRef = null,
+        onActionsChange = null,
+        onOpenMenu = null
+      }) => {
         const [lines, setLines] = useState([]);
         const [error, setError] = useState(null);
         const [follow, setFollow] = useState(true);
@@ -11811,15 +11795,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const display = displayModeOf(displayState);
         const displayMode = display.mode;
-        const toolbarVisible = logToolbarVisibleOf(displayMode);
-        const clearButton = clearButtonOf(displayMode, clearedView);
+        const logActionsVisible = logActionsVisibleOf(displayMode);
+        const clearDisplay = clearDisplayOf(displayMode, clearedView);
         const showsContent = displaysContent({ clearedView, mode: displayMode });
-        const title = displayMode === LOG_DISPLAY.unselected || displayMode === LOG_DISPLAY.noRecord ? displayLabel || "运行日志" : logTitleOf({
-          configId: record?.configId ?? null,
-          label: displayLabel,
-          clearedView,
-          readFailed: error !== null
-        });
+        const visibleLines = useMemo(() => visibleLogLinesOf(lines), [lines]);
+        const visibleLineSet = useMemo(() => new Set(visibleLines), [visibleLines]);
         const showTransient = useCallback((id, text3) => {
           toastQueueRef.current = [pushTransient(toastQueueRef.current[toastQueueRef.current.length - 1], id, text3)];
           setToastQueue(toastQueueRef.current);
@@ -11847,7 +11827,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         showTransientRef.current = showTransient;
         const findOriginRef = useRef(null);
         const openFindHere = useCallback(() => {
-          if (toolbarVisible === false || deepOpenRef?.current === true) return false;
+          if (logActionsVisible === false || deepOpenRef?.current === true) return false;
           if (!searchRef.current.open) {
             const box = logboxRef.current;
             const origin = box?.ownerDocument.activeElement;
@@ -11857,7 +11837,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           setSearchSeq((value) => value + 1);
           setSearchFocusReq((value) => value + 1);
           return true;
-        }, [toolbarVisible, deepOpenRef]);
+        }, [logActionsVisible, deepOpenRef]);
         useEffect(() => {
           if (toast === null) return void 0;
           const wait = Math.max(0, TRANSIENT_MS - (Date.now() - toast.shownAt));
@@ -11961,6 +11941,29 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (box !== null) box.scrollTop = box.scrollHeight;
           setViewBottom(true);
         }, []);
+        useEffect(() => {
+          if (actionsRef === null) return void 0;
+          const actions = {
+            runId,
+            generation,
+            searchable: logActionsVisible,
+            clearLabel: clearDisplay.label,
+            clearDisabled: clearDisplay.disabled,
+            search: openFindHere,
+            clear: onToggleClear
+          };
+          actionsRef.current = actions;
+          onActionsChange?.({
+            runId,
+            generation,
+            searchable: actions.searchable,
+            clearLabel: actions.clearLabel,
+            clearDisabled: actions.clearDisabled
+          });
+          return () => {
+            if (actionsRef.current === actions) actionsRef.current = null;
+          };
+        }, [actionsRef, onActionsChange, runId, generation, logActionsVisible, clearDisplay.label, clearDisplay.disabled, openFindHere, onToggleClear]);
         const handleFrame = useCallback(
           (frame) => {
             if (frame?.runId !== runId) return;
@@ -12124,20 +12127,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         useEffect(() => {
           if (searchModeRef.current === displayMode) return;
           searchModeRef.current = displayMode;
-          searchRef.current.recount({ lines: linesRef.current, clearedView });
+          searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView });
           setSearchSeq((value) => value + 1);
         }, [displayMode, clearedView]);
         useEffect(() => {
-          searchRef.current.recount({ lines, clearedView });
+          searchRef.current.recount({ lines: visibleLines, clearedView });
           setSearchSeq((value) => value + 1);
-        }, [lines, clearedView]);
+        }, [visibleLines, clearedView]);
         const onSearchChange = useCallback((patch) => {
           const search = searchRef.current;
           if (typeof patch?.pattern === "string") search.setPattern(patch.pattern);
           for (const key of ["caseSensitive", "wholeWord", "regex"]) {
             if (typeof patch?.[key] === "boolean") search.setOption(key, patch[key]);
           }
-          search.recount({ lines: linesRef.current, clearedView: clearedRef.current });
+          search.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current });
           if (patch?.step !== void 0) search.step(patch.step);
           setSearchSeq((value) => value + 1);
         }, []);
@@ -12158,8 +12161,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             h("div", null, "已清空显示"),
             error === null ? null : h("div", { className: "rd-muted" }, "上次读取失败")
           );
-        } else if (display.missing === "zeroLines" && lines.length === 0) body = h("div", { className: "rd-empty" }, "0 行");
-        else if (display.missing === "noOutput" && lines.length === 0) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.noOutput);
+        } else if (display.missing === "zeroLines" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, "0 行");
+        else if (display.missing === "noOutput" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.noOutput);
         const bars = useMemo(() => gapBarsOf({ lines, upGap: headGap, catchupGap, capGap, holes }), [lines, headGap, catchupGap, capGap, holes]);
         const barRow = (bar) => h("div", { key: bar.key, className: "rd-log-gap" }, bar.text);
         const textRowOf = (line) => {
@@ -12179,6 +12182,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (showsContent) {
           lines.forEach((line, index) => {
             for (const bar of gapBarsBeforeLine(bars, line, index)) rowsWithGaps.push(barRow(bar));
+            if (visibleLineSet.has(line) === false) return;
             const errorRow = line.stream === "stderr";
             rowsWithGaps.push(
               h(
@@ -12213,36 +12217,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         );
         return h(
           "div",
-          { className: "rd-panel rd-logview" },
-          h(
-            "div",
-            { className: "rd-logbar", role: "toolbar", "aria-label": "日志工具栏" },
-            h("div", { className: "rd-logbar__title" }, title),
-            toolbarVisible ? h(
-              "div",
-              { className: "rd-logbar__actions" },
-              // 左侧标题、右侧搜索和清屏
-              // 一组方形图标按钮(悬停见义);搜索随标题栏悬浮显露,清屏= IDEA 的 clearAll
-              h("button", {
-                type: "button",
-                className: "rd-button rd-icon-button rd-logbar__search",
-                "aria-label": "搜索",
-                title: "搜索",
-                onClick: openFindHere
-              }, toolIcon("search")),
-              h("button", {
-                type: "button",
-                className: "rd-button rd-icon-button",
-                "aria-label": clearButton.label,
-                "data-role": "clear-display",
-                title: clearButton.label,
-                disabled: clearButton.disabled,
-                onClick: onToggleClear
-              }, toolIcon(displayMode === LOG_DISPLAY.cleared ? "restore" : "clear"))
-            ) : null
-            // 日志标题栏右侧不再放第二个「收起面板」入口:真实收起由浮层面板标题栏的 × 负责,
-            // 原来那枚 × 只把 openLogRunId 置 null,会留下「列表仍选中、日志变未选中」的矛盾形态
-          ),
+          { className: "rd-panel rd-logview", onContextMenu: onOpenMenu ?? void 0 },
           // 查找条与日志区同处一个框内:查找条贴日志区顶部内嵌(IDEA 控制台查找条),
           // 深搜模态框按 rd-panel 定位,盖住整个面板;日志区是它之下的兄弟
           h(
@@ -12256,7 +12231,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               onDeep: (patch) => {
                 if (typeof patch?.pattern === "string" && patch.pattern !== searchRef.current.pattern) {
                   searchRef.current.setPattern(patch.pattern);
-                  searchRef.current.recount({ lines: linesRef.current, clearedView: clearedRef.current });
+                  searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current });
                 }
                 onDeepOpen?.(patch?.deep ?? { pattern: searchRef.current.pattern, options: searchRef.current.options });
                 setSearchSeq((value) => value + 1);
@@ -12369,8 +12344,37 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React });
       const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
+        const [logActions, setLogActions] = useState(null);
+        const logActionsRef = useRef(null);
         const [busy, setBusy] = useState(false);
         const state = pageSession.state;
+        const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`;
+        const invokeLogAction = useCallback((id) => {
+          const actions = logActionsRef.current;
+          if (actions === null) return;
+          if (id === "searchLog") actions.search?.();
+          else if (id === "clearDisplay") actions.clear?.();
+        }, []);
+        const openLogMenu = useCallback((event) => {
+          if (event.defaultPrevented === true) return;
+          if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+          const selection = event.currentTarget?.ownerDocument?.defaultView?.getSelection?.();
+          if (selection !== null && selection !== void 0 && selection.isCollapsed === false && event.currentTarget.contains(selection.anchorNode) === true) return;
+          const actions = logActionsRef.current;
+          if (actions === null || actions.generation !== openLogGeneration) return;
+          const items = logMenuOf(actions);
+          if (items.some((item) => item.enabled === true) === false) return;
+          event.preventDefault();
+          event.stopPropagation();
+          pageSession.menu = {
+            x: event.clientX ?? 0,
+            y: event.clientY ?? 0,
+            target: { kind: "log", runId: actions.runId, generation: actions.generation },
+            items
+          };
+          bump();
+        }, [bump, openLogGeneration]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const readFramesRef = useRef(null);
         const reportGeneration = useCallback((runSeq, kind, frame) => {
@@ -13759,7 +13763,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true });
         const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0);
-        const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
         const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode);
         useEffect(() => {
           if (!needsFailure) return;
@@ -13922,6 +13925,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return;
           }
           const target = menu.target;
+          if (target?.kind === "log") {
+            if (target.generation === logActionsRef.current?.generation) invokeLogAction(item.id);
+            bump();
+            return;
+          }
           if (target === null || target.kind === "group") {
             if (target?.kind === "group" && item.id === "removeEmptyGroup") {
               const name = target.groupName;
@@ -14270,6 +14278,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
         const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
+        const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null;
+        const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions);
+        const logMenuVisible = logMenuItems.some((item) => item.enabled === true);
+        const moreVisible = showHiddenToggle || logMenuVisible;
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
           if (next === pageSession.logOpen) return;
@@ -14344,17 +14356,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               "aria-haspopup": "dialog",
               onClick: () => void openEditor("manage", pageSession.selectedWorkspacePath === state.loaded.path ? pageSession.selectedConfigId : null)
             }, toolIcon("configs"), h("span", null, "运行配置")),
-            showHiddenToggle ? h(
+            moreVisible ? h(
               "details",
               { className: "rd-more", ref: moreRef },
               h("summary", { className: "rd-float-reload", title: "更多", "aria-label": "更多" }, toolIcon("more")),
-              h("div", { className: "rd-listbar" }, h(ShowHiddenToggle, {
-                checked: currentList.showHidden === true,
-                onChange: (value) => {
-                  pageSession.list = { ...pageSession.list, showHidden: value };
-                  bump();
-                }
-              }))
+              h(
+                "div",
+                { className: "rd-listbar" },
+                showHiddenToggle ? h(ShowHiddenToggle, {
+                  checked: currentList.showHidden === true,
+                  onChange: (value) => {
+                    pageSession.list = { ...pageSession.list, showHidden: value };
+                    bump();
+                  }
+                }) : null,
+                logMenuVisible ? h(
+                  "div",
+                  { className: "rd-more__log-actions" },
+                  ...logMenuItems.map((item) => h("button", {
+                    key: item.id,
+                    type: "button",
+                    className: "rd-menu__item",
+                    "data-menu-item": item.id,
+                    disabled: item.enabled !== true,
+                    onClick: () => {
+                      if (moreRef.current !== null) moreRef.current.open = false;
+                      invokeLogAction(item.id);
+                    }
+                  }, item.text))
+                ) : null
+              )
             ) : null,
             h("button", { type: "button", className: "rd-float-close", title: "收起", "aria-label": "收起运行看板", onClick: closePanel }, toolIcon("close"))
           )
@@ -14534,15 +14565,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 h("strong", null, "未选中运行记录"),
                 h("span", null, "选择一条运行记录，在这里查看日志")
               ) : h(LogView, {
-                key: `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`,
+                key: openLogGeneration,
                 runId: pageSession.openLogRunId,
+                generation: openLogGeneration,
                 searchState: logSearch,
                 record: openLogRun,
                 tail: logTail,
                 corrupted: storeCorrupted,
                 onGeneration: reportGeneration,
-                label: foreignLog ? [logWorkspace, openLogLabel].filter(Boolean).join(" · ") : openLogLabel,
                 noRecord: idleLogConfig !== null,
+                actionsRef: logActionsRef,
+                onActionsChange: setLogActions,
+                onOpenMenu: openLogMenu,
                 // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
                 onDeepOpen: (frozen) => {
                   pageSession.deepFrozen = frozen;
@@ -15178,8 +15212,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           TRANSIENT_MS,
           transientText,
           displayModeOf,
-          logToolbarVisibleOf,
-          clearButtonOf,
+          logActionsVisibleOf,
+          clearDisplayOf,
           nextClearedView,
           enterCleared,
           leaveCleared,
@@ -15194,7 +15228,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           loadingOf,
           displaysContent,
           atStartOf,
-          logTitleOf,
+          visibleLogLinesOf,
           appendLogText,
           applyRunFrame,
           frameSourceOf,

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import { splitLines } from '../src/lib/log-reader.mjs'
 import assert from './helpers/dom-assert.mjs'
 import {
-  SESSION_A, WS_A, buttonByAria, config, loadPlugin, scanOf, sessionsState, workspacesState,
+  SESSION_A, WS_A, config, loadPlugin, scanOf, sessionsState, workspacesState,
 } from './helpers/panel-harness.mjs'
 
 const runs = ['alpha', 'beta'].map(configId => ({
@@ -71,7 +71,7 @@ for (const clearFirst of [true, false]) {
       if (query.has('afterByte')) return pending.promise
       return page(runs[0], snapshot, 4)
     })
-    if (clearFirst) await plugin.click(buttonByAria(plugin.document, '清空显示'))
+    if (clearFirst) await plugin.logMenuAction('clearDisplay')
     await output(Buffer.byteLength('seed\n'), '热\n')
     disconnected = true
     try {
@@ -82,14 +82,14 @@ for (const clearFirst of [true, false]) {
       ])
       await output(Buffer.byteLength(snapshot), 'staged\n')
       assert.deepEqual(visibleLines(), clearFirst ? [] : ['seed', '热'], '补读未返回时不提前放出重拉结果或暂存帧')
-      if (!clearFirst) await plugin.click(buttonByAria(plugin.document, '清空显示'))
+      if (!clearFirst) await plugin.logMenuAction('clearDisplay')
     } finally {
       pending.resolve(page(runs[0], snapshot, 3))
       await plugin.refresh()
     }
-    assert.match(q('.rd-logbar__title').textContent, /已清空显示/)
+    assert.match(q('.rd-empty')?.textContent ?? '', /已清空显示/)
     assert.deepEqual(visibleLines(), [])
-    await plugin.click(buttonByAria(plugin.document, '恢复显示'))
+    await plugin.logMenuAction('clearDisplay')
     assert.equal(reads().length, 3, '恢复显示直接使用区间，不再发起读取')
     assert.deepEqual(visibleLines(), clearFirst ? ['seed', '热', 'missed', ...tail, 'staged'] : ['seed', '热'])
   })
@@ -181,7 +181,7 @@ test('ACC-LOGV-47 / ACC-LOGV-57 重拉失败后切换记录：新读取在途时
   try {
     await plugin.click(q('.rd-row[data-config-id="beta"]'))
     assert.ok(plugin.calls.some(call => call.path === betaLog), '新记录已发起读取')
-    assert.match(q('.rd-logbar__title').textContent, /beta/)
+    assert.equal(q('.rd-logbar__title'), null, '日志区不再显示标题')
     assert.deepEqual(visibleLines(), [])
     assert.equal(q('.rd-log-error'), null)
     assert.match(q('.rd-logbox').textContent, /^加载中/)

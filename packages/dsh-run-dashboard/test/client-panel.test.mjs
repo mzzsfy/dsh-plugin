@@ -724,13 +724,13 @@ test('ACC-WS-17 跨工作区保留原日志，同 ID 不借用新工作区名称
   await plugin.click(doc.querySelector('.rd-ball'))
   await openLogWithText(plugin)
   assert.match(logTextOf(doc), /ONLY-A/)
-  assert.doesNotMatch(doc.querySelector('.rd-logbar__title').textContent, /\/work\/a/)
+  assert.equal(doc.querySelector('.rd-logbar__title'), null, '日志区不再显示标题')
   await plugin.setSessions(sessionsState(SESSION_B))
   await plugin.click(buttonByText(doc, '重新加载工作区'))
   assert.match(doc.querySelector('.rd-workspace__title').textContent, /工作区 B/)
   assert.equal(plugin.pageSession.selectedRunId, 'run-live')
   assert.match(logTextOf(doc), /ONLY-A/)
-  assert.match(doc.querySelector('.rd-logbar__title').textContent, /^\/work\/a · task-A/)
+  assert.equal(doc.querySelector('.rd-logbar__title'), null, '切换工作区后仍不显示日志标题')
 })
 
 test('ACC-WS-18 单实例选中后显示唯一日志且没有实例切换器', async t => {
@@ -1468,9 +1468,7 @@ test('搜索挂载:工具栏开条后出现搜索条,未清空时深搜入口置
 
   // 开条前没有搜索条
   assert.equal(plugin.document.querySelector('.rd-find'), null, '默认不显示搜索条')
-  const searchButton = [...plugin.document.querySelectorAll('button')].find((node) => (node.getAttribute('aria-label') ?? '').trim() === '搜索')
-  assert.ok(searchButton !== undefined, '工具栏有搜索入口')
-  await plugin.click(searchButton)
+  await plugin.logMenuAction('searchLog')
   assert.notEqual(plugin.document.querySelector('.rd-find'), null, '开条后出现搜索条')
 
   // 搜索条在日志区之前:它是日志区的一部分,不是整页浮层
@@ -1500,10 +1498,8 @@ test('清空显示:不再引用未定义的命中设置函数,按钮回路正常
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   await plugin.click(plugin.document.querySelector('.rd-list .rd-row'))
 
-  const clearButton = [...plugin.document.querySelectorAll('button')].find((node) => (node.getAttribute('aria-label') ?? '').trim() === '清空显示')
-  assert.ok(clearButton !== undefined, '有清空显示按钮')
   // 旧实现在这里引用未定义变量会抛 ReferenceError;现在必须正常切到已清空
-  await plugin.click(clearButton)
+  await plugin.logMenuAction('clearDisplay')
   assert.match(textOf(plugin.document), /已清空显示/, '清空后进入已清空形态')
   await plugin.dispose()
 })
@@ -1526,7 +1522,7 @@ test('ACC-WS-102 深搜遮罩以浮动面板为定位容器且不阻断面板外
   await plugin.refresh()
   await plugin.click(doc.querySelector('.rd-ball'))
   await plugin.click(doc.querySelector('.rd-list .rd-row'))
-  await plugin.click(doc.querySelector('[aria-label="搜索"]'))
+  await plugin.logMenuAction('searchLog')
   await plugin.typeInto(doc.querySelector('.rd-find__input'), 'hello')
   await plugin.click(doc.querySelector('[data-find="deep"]'))
   const mask = doc.querySelector('.rd-deep')
@@ -1556,7 +1552,7 @@ test('ACC-WS-100 深搜遇记录损坏保留窗口与路径，页面结束后丢
   await plugin.refresh()
   await plugin.click(doc.querySelector('.rd-ball'))
   await plugin.click(doc.querySelector('.rd-list .rd-row'))
-  await plugin.click(doc.querySelector('[aria-label="搜索"]'))
+  await plugin.logMenuAction('searchLog')
   await plugin.typeInto(doc.querySelector('.rd-find__input'), 'hello')
   const open = async () => {
     await plugin.click(doc.querySelector('[data-find="deep"]'))
@@ -1612,7 +1608,7 @@ test('ACC-LIST-47 深搜期间面板不可收起，Esc 只关闭深搜，关闭�
   await plugin.click(plugin.document.querySelector('.rd-list .rd-row'))
 
   // 开条并输入关键词
-  await plugin.click([...plugin.document.querySelectorAll('button')].find((node) => (node.getAttribute('aria-label') ?? '').trim() === '搜索'))
+  await plugin.logMenuAction('searchLog')
   const input = plugin.document.querySelector('.rd-find__input')
   assert.ok(input !== null, '搜索条有输入框')
   await plugin.typeInto(input, 'hello')

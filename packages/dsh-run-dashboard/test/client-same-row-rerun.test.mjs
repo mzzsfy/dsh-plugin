@@ -50,7 +50,7 @@ test('同一行再次运行：旧代退出后不切行，接受新代并持续�
   const prior = plugin.sources.findLast(source => source.url.includes('runId=same'))
   await start()
   assert.equal(q('.rd-log-text')?.textContent, 'new')
-  assert.doesNotMatch(q('.rd-logbar__title').textContent, /第 \d+ 轮日志/)
+  assert.equal(q('.rd-logbar__title'), null, '日志不再显示标题')
   assert.equal(prior.readyState, 2)
   const selected = plugin.sources.filter(s => s.readyState !== 2 && s.url.includes('runId=same'))
   assert.equal(selected.length, 1)
@@ -64,12 +64,12 @@ test('同一行再次运行：旧代退出后不切行，接受新代并持续�
 
 test('同一行再次运行：排队尚未过清空点，收到全局新代状态后解除清屏并换流', async t => {
   const { plugin, q, start, advance } = await mount(t, { queued: true })
-  await plugin.click(q('[data-role="clear-display"]'))
+  await plugin.logMenuAction('clearDisplay')
   await start()
-  assert.match(q('.rd-logbar__title').textContent, /已清空显示/)
+  assert.match(q('.rd-empty')?.textContent ?? '', /已清空显示/)
   await advance()
   assert.equal(q('.rd-log-text')?.textContent, 'new')
-  assert.doesNotMatch(q('.rd-logbar__title').textContent, /已清空显示/)
+  assert.equal(q('.rd-empty'), null, '新代内容回来之后不再显示已清空标记')
 })
 
 test('同一行再次运行：选中订阅先收到换代帧，无须等待全局刷新', async t => {
@@ -120,9 +120,9 @@ test('失败说明直接接在最后一行输出后，列表不展开；清屏�
   assert.equal(tail.closest('button,[role="button"]'), null)
   await plugin.click(tail)
   assert.equal(q('.rd-menu'), null)
-  await plugin.click(q('[data-role="clear-display"]'))
+  await plugin.logMenuAction('clearDisplay')
   assert.equal(q('.rd-log-tail'), null)
-  await plugin.click(q('[data-role="clear-display"]'))
+  await plugin.logMenuAction('clearDisplay')
   assert.match(q('.rd-log-tail').textContent, /退出码 1/)
   await plugin.click(q('[data-config-id="other"]'))
   assert.equal(q('.rd-log-tail'), null)

@@ -364,6 +364,15 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
       })
       await refresh()
     },
+    // 日志页动作只能从右键或更多菜单进入,测试统一走右键以覆盖菜单到动作的完整路径
+    async logMenuAction(id) {
+      const logView = this.document.querySelector('.rd-logview')
+      assert.ok(logView !== null, '日志区在')
+      await this.contextMenu(logView)
+      const item = this.document.querySelector(`[data-role="row-menu"] [data-menu-item="${id}"]`)
+      assert.ok(item !== null, `日志菜单有 ${id}`)
+      await this.click(item)
+    },
     // 把日志区滚到某个位置并派发滚动事件
     async scrollLog(top) {
       const box = this.document.querySelector('.rd-log')

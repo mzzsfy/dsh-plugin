@@ -17,7 +17,6 @@ import {
   WS_A,
   WS_B,
   SESSION_A,
-  buttonByAria,
   buttonByText,
   config,
   loadPlugin,
@@ -114,7 +113,7 @@ test('Esc 层级:面板展开时 Esc 收起,菜单与搜索条开着时 Esc 只�
   assert.ok(panel !== null, '面板已展开')
   // 选中记录并打开搜索条
   await plugin.click([...plugin.document.querySelectorAll('.rd-row')].find((node) => node.getAttribute('data-run-id') === 'run-1'))
-  await plugin.click(buttonByAria(plugin.document, '搜索'))
+  await plugin.logMenuAction('searchLog')
   const searchInput = plugin.document.querySelector('[data-find="input"]')
   assert.ok(searchInput !== null, '搜索条开着')
 

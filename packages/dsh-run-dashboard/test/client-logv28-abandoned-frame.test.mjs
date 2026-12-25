@@ -70,8 +70,7 @@ test('面板重开后悬浮球和选定日志保留，搜索条不在重开前�
     await panel.click(panel.document.querySelector('.rd-ball'))
     await panel.click(panel.document.querySelector('.rd-row[data-run-id="r-abn"]'))
     await panel.refresh()
-    const find = () => [...panel.document.querySelectorAll('button')].find((node) => node.getAttribute('aria-label') === '搜索')
-    await panel.click(find())
+    await panel.logMenuAction('searchLog')
     const input = panel.document.querySelector('[data-find="input"]')
     assert.equal(panel.document.activeElement, input)
     await panel.typeInto(input, 'live')
@@ -80,8 +79,8 @@ test('面板重开后悬浮球和选定日志保留，搜索条不在重开前�
     await panel.click(panel.document.querySelector('.rd-float-close'))
     await panel.click(panel.document.querySelector('.rd-ball'))
     assert.equal(panel.document.querySelector('.rd-find'), null, '收起再展开清空搜索关键词并关闭搜索条')
-    await panel.click(find())
-    assert.equal(find().isConnected, true, '入口不随收起消失')
+    await panel.logMenuAction('searchLog')
+    assert.equal(panel.document.querySelector('[data-find="input"]') !== null, true, '搜索入口不随收起消失')
   } finally {
     await panel.dispose()
   }

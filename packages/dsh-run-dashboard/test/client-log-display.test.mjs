@@ -29,6 +29,23 @@ test('显示形态:五个名字固定,不再出现「空状态」这个说法', 
   assert.equal(JSON.stringify(tests.LOG_DISPLAY).includes('空状态'), false)
 })
 
+test('日志噪音:只隐藏 Node DEP0190 警告与其 trace 提示，正常输出保持原对象', async () => {
+  const { tests } = await loadClient()
+  assert.equal(typeof tests.visibleLogLinesOf, 'function', '需导出日志可见行过滤')
+  const warning = '(node:11648) [DEP0190] DeprecationWarning: Passing args to a child process with shell option true can lead to security vulnerabilities, as the arguments are not escaped, only concatenated.'
+  const traceHint = '(Use `node --trace-deprecation ...` to show where the warning was created)'
+  const lines = [
+    { line: 1, text: warning },
+    { line: 2, text: traceHint },
+    { line: 3, text: '(node:11648) [DEP0191] DeprecationWarning: 另一种警告' },
+    { line: 4, text: 'server started' },
+  ]
+  const visible = tests.visibleLogLinesOf(lines)
+  assert.deepEqual(visible.map((line) => line.text), [lines[2].text, lines[3].text], '只滤掉指定警告及提示')
+  assert.equal(visible[0], lines[2], '过滤不改写或复制保留行')
+  assert.deepEqual(tests.visibleLogLinesOf([]), [], '空列表仍为空')
+})
+
 test('显示判定:五种形态互斥,每种输入只命中一个名字', async () => {
   const { tests } = await loadClient()
   const modes = new Set([
@@ -85,28 +102,28 @@ test('显示判定:损坏档不算加载中、不算读取失败,也不叠加已
   assert.equal(tests.loadingOf([{ kind: 'backfill', inFlight: true }, { kind: 'repull', inFlight: true }]), false, '补读与重拉不算加载中')
 })
 
-test('工具栏与搜索条:只在「日志内容」与「已清空」两种形态下出现', async () => {
+test('日志动作与搜索条:只在「日志内容」与「已清空」两种形态下可用', async () => {
   const { tests } = await loadClient()
-  assert.equal(tests.logToolbarVisibleOf('日志内容'), true)
-  assert.equal(tests.logToolbarVisibleOf('已清空'), true)
+  assert.equal(tests.logActionsVisibleOf('日志内容'), true)
+  assert.equal(tests.logActionsVisibleOf('已清空'), true)
   for (const mode of ['未选中', '配置尚无记录', '尚无输出']) {
-    assert.equal(tests.logToolbarVisibleOf(mode), false, `${mode} 不该显示工具栏`)
+    assert.equal(tests.logActionsVisibleOf(mode), false, `${mode} 不该提供日志动作`)
   }
-  // 已加载区间为空与读取失败同样属于「日志内容」,工具栏照常
+  // 已加载区间为空与读取失败同样属于「日志内容」,日志动作照常
   const empty = tests.displayModeOf(baseState({ loaded: { lines: [] }, state: 'stopped' }))
-  assert.equal(tests.logToolbarVisibleOf(empty.mode), true)
+  assert.equal(tests.logActionsVisibleOf(empty.mode), true)
   const failed = tests.displayModeOf(baseState({ readFailure: 'log/unreadable' }))
-  assert.equal(tests.logToolbarVisibleOf(failed.mode), true)
+  assert.equal(tests.logActionsVisibleOf(failed.mode), true)
 })
 
-test('清空/恢复按钮:同一位置的同一个按钮,cleared 为假时是置灰的「清空显示」', async () => {
+test('清空/恢复动作:同一菜单项的两种文案,不可清空时置灰', async () => {
   const { tests } = await loadClient()
-  assert.deepEqual(tests.clearButtonOf('日志内容', false), { label: '清空显示', disabled: false })
-  assert.deepEqual(tests.clearButtonOf('已清空', true), { label: '恢复显示', disabled: false })
-  // cleared 为假的记录没有「清空显示」按钮:它是「尚无输出」形态,工具栏本来就不显示
-  assert.deepEqual(tests.clearButtonOf('尚无输出', false), { label: '清空显示', disabled: true })
-  assert.deepEqual(tests.clearButtonOf('未选中', false), { label: '清空显示', disabled: true })
-  assert.deepEqual(tests.clearButtonOf('配置尚无记录', false), { label: '清空显示', disabled: true })
+  assert.deepEqual(tests.clearDisplayOf('日志内容', false), { label: '清空显示', disabled: false })
+  assert.deepEqual(tests.clearDisplayOf('已清空', true), { label: '恢复显示', disabled: false })
+  // cleared 为假的记录没有可用的清空显示动作:它是「尚无输出」形态,日志动作本来就不提供
+  assert.deepEqual(tests.clearDisplayOf('尚无输出', false), { label: '清空显示', disabled: true })
+  assert.deepEqual(tests.clearDisplayOf('未选中', false), { label: '清空显示', disabled: true })
+  assert.deepEqual(tests.clearDisplayOf('配置尚无记录', false), { label: '清空显示', disabled: true })
 })
 
 test('已清空态:清空与恢复往返,清空入口只在日志内容且未清空时打开', async () => {
@@ -235,18 +252,6 @@ test('已到开头:只在为真时出现,与缺口分隔条可同时出现', asy
   // 「已到开头」只由读取结果写入:向后跟随的页不会把它置真
   assert.equal(tests.atStartOf({ atStart: true }), true)
   assert.equal(tests.atStartOf({ atEnd: true, lossy: false }), false)
-})
-
-test('标题:不显示第 N 轮日志,已清空态另挂标记', async () => {
-  const { tests } = await loadClient()
-  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: false, roundSeq: 1 }), 'svc')
-  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: true, roundSeq: 3 }), 'svc')
-  assert.equal(tests.logTitleOf({ configId: 'svc', cleared: true, roundSeq: 3, clearedView: true }), 'svc · 已清空显示')
-  // r24 L524:标题的配置段是配置显示名,不是 configId
-  assert.equal(tests.logTitleOf({ configId: 'svc', label: '服务配置', cleared: false, roundSeq: 1 }), '服务配置')
-  assert.equal(tests.logTitleOf({ configId: 'svc', label: '服务配置', cleared: true, roundSeq: 2 }), '服务配置')
-  // 孤儿记录没有配置显示名时退回 configId
-  assert.equal(tests.logTitleOf({ configId: 'gone', label: null, cleared: false, roundSeq: 1 }), 'gone')
 })
 
 test('帧:先比代次,旧代丢弃、新代换代、相等才进第二层', async () => {

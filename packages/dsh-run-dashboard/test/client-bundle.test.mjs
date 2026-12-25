@@ -72,7 +72,7 @@ test('装载:材质化交出的导出面带 inject 与 apply,测试面完整导�
   assert.equal(typeof exports.apply, 'function')
   // 产物里保留 __testing:它导出几何与日志显示判定等纯函数,几何测试跑的就是这一份
   assert.equal(typeof exports.__testing, 'object')
-  for (const name of ['fitPanelRect', 'clampBall', 'badgeTextOf', 'displayModeOf', 'logTitleOf']) {
+  for (const name of ['fitPanelRect', 'clampBall', 'badgeTextOf', 'displayModeOf', 'visibleLogLinesOf', 'logActionsVisibleOf']) {
     assert.equal(typeof exports.__testing[name], 'function', `__testing 缺 ${name}`)
   }
 })

@@ -3,8 +3,8 @@
 //   1. 运行钮按 IDEA 运行工具条图标化:选中行内只有主动作与停止两个图标钮,
 //      运行/重启/停止的完整三键与悬停语义在行菜单里;
 //   2. 日志控制台按 IDEA Run console 取形态(深底、命中双色;正文按需求 L641 自动换行);
-//   3. 日志工具栏按钮图标化并按「搜索/复制/清屏」排序,悬停为动作名;
-//   4. 日志查找条由点击工具栏「搜索」打开,不注册快捷键,查找选项按钮用 VS Code/IDEA 的 Aa/Ab/.* 字形。
+//   3. 日志区不再有标题栏,搜索与清空显示入口在日志页右键菜单和「更多」菜单里;
+//   4. 日志查找条由日志菜单「搜索日志」打开,不注册快捷键,查找选项按钮用 VS Code/IDEA 的 Aa/Ab/.* 字形。
 // 第 3 轮:日志自动折行(不折行属文档自相矛盾,以 L641 与 D-200 为准)。
 // 快捷键收敛:只保留 Esc 关闭浮窗,旧 Ctrl+F/F5 组不再拦截、不再触发。
 // 纯断言直接 import src/client-search-view.js;面板断言跑构建产物(panel-harness)。
@@ -64,18 +64,15 @@ test('对齐控制台样式:宿主主题、日志自动折行、当前命中双�
   assert.ok(!/white-space:\s*pre;/i.test(source), '没有残留的不折行写法')
   // 命中双色:普通命中与当前命中
   assert.ok(source.includes('rd-find-hit--current'), '当前命中有独立类名')
-  // 行内运行钮与日志工具栏的图标按钮
+  // 行内运行钮的图标按钮
   assert.ok(source.includes('.rd-icon-button'), '工具条图标按钮有统一样式')
   assert.ok(source.includes('data-run-icon'), '运行按钮带图标标识')
 })
 
-test('日志标题栏:搜索入口仅悬浮或键盘聚焦时显示,触屏保持可见', async () => {
+test('日志区不再有标题栏，动作入口收进日志菜单', async () => {
   const source = await readFile(CLIENT_PATH, 'utf8')
-  assert.match(source, /\.rd-logbar__actions \.rd-logbar__search \{[^}]*opacity:\s*0/, '搜索入口默认隐藏')
-  assert.match(source, /\.rd-logbar__actions \.rd-logbar__search \{[^}]*pointer-events:\s*none/, '隐藏时不拦截点击')
-  assert.match(source, /\.rd-logbar:hover \.rd-logbar__search,[\s\S]*?opacity:\s*1/, '悬浮标题栏时显示搜索入口')
-  assert.match(source, /\.rd-logbar:focus-within \.rd-logbar__search[\s\S]*?opacity:\s*1/, '键盘聚焦时显示搜索入口')
-  assert.match(source, /@media \(hover: none\) \{[\s\S]*?\.rd-logbar__actions \.rd-logbar__search \{[^}]*opacity:\s*1/, '触屏没有悬浮时搜索入口保持可见')
+  assert.equal(source.includes('.rd-logbar'), false, '日志标题栏样式已移除')
+  assert.equal(source.includes('rd-logbar__title'), false, '日志标题已移除')
 })
 
 // ---------- 行内运行钮:IDEA 运行工具条 ----------
@@ -128,33 +125,19 @@ test('对齐运行工具条:选中行内是图标钮,顺序与含义按 IDEA,悬
   assert.equal(plugin.document.querySelectorAll('.rd-row--selected').length, 1, '选中样式只在一行')
 })
 
-// ---------- 日志工具栏:搜索 / 复制 / 清屏 一组图标按钮 ----------
+// ---------- 日志操作:右键菜单与更多菜单承载搜索 / 清空显示 ----------
 
-test('日志工具条只保留搜索、清空显示，悬停只给动作名', async (t) => {
+test('日志区没有工具栏，搜索与清空显示只从打开日志的菜单进入', async (t) => {
   const plugin = await openPanelWithRunning(t)
-  const search = buttonByAria(plugin.document, '搜索')
-  const clear = buttonByAria(plugin.document, '清空显示')
-  assert.ok(search !== null, '搜索入口是图标按钮')
-  assert.ok(clear !== null, '清屏入口是图标按钮')
-  assert.equal(search.getAttribute('title'), '搜索', '搜索悬停只给动作名')
-  assert.equal(clear.getAttribute('title'), '清空显示', '清屏悬停按当前形态给文案')
-  const bar = search.closest('.rd-logbar__actions')
-  assert.equal(search.classList.contains('rd-logbar__search'), true, '搜索入口带悬浮显隐标记')
-  assert.equal(clear.classList.contains('rd-logbar__search'), false, '清空入口不随搜索入口隐藏')
-  const order = [...bar.querySelectorAll('button')].map((node) => node.getAttribute('aria-label'))
-  assert.deepEqual(order, ['搜索', '清空显示'])
+  assert.equal(plugin.document.querySelector('.rd-logbar'), null, '日志区没有标题栏')
+  assert.equal(plugin.document.querySelector('.rd-logview [aria-label="搜索"]'), null, '日志区正文里没有搜索按钮')
+  assert.equal(plugin.document.querySelector('.rd-logview [data-role="clear-display"]'), null, '日志区正文里没有清空按钮')
+  await plugin.contextMenu(plugin.document.querySelector('.rd-logview'))
+  const ids = [...plugin.document.querySelectorAll('[data-role="row-menu"] [data-menu-item]')].map((node) => node.getAttribute('data-menu-item'))
+  assert.deepEqual(ids, ['searchLog', 'clearDisplay'], '右键菜单只提供搜索和清空显示')
 })
 
-test('日志标题不显示轮次,也不再使用原生悬浮提示重复自身', async (t) => {
-  const plugin = await openPanelWithRunning(t)
-  const title = plugin.document.querySelector('.rd-logbar__title')
-  assert.ok(title !== null, '日志标题在')
-  assert.match(title.textContent, /c1/, '标题仍显示配置名')
-  assert.doesNotMatch(title.textContent, /第 \d+ 轮日志/, '标题不显示轮次')
-  assert.equal(title.getAttribute('title'), null, '标题不再弹出原生悬浮提示')
-})
-
-test('对齐查找条入口:点击工具条搜索打开并聚焦输入框;Ctrl+F/Meta+F 不拦截、不开条', async (t) => {
+test('对齐查找条入口:从日志菜单搜索打开并聚焦输入框;Ctrl+F/Meta+F 不拦截、不开条', async (t) => {
   const plugin = await openPanelWithRunning(t)
   assert.equal(plugin.document.querySelector('.rd-find'), null, '默认没有查找条')
   const logbox = plugin.document.querySelector('.rd-logbox')
@@ -171,8 +154,8 @@ test('对齐查找条入口:点击工具条搜索打开并聚焦输入框;Ctrl+F
   await plugin.refresh()
   assert.equal(metaKey.defaultPrevented, false, 'Meta+F 不拦截')
   assert.equal(plugin.document.querySelector('.rd-find'), null, 'Meta+F 不开查找条')
-  // 点击工具条搜索按钮:打开查找条并聚焦输入框
-  await plugin.click(buttonByAria(plugin.document, '搜索'))
+  // 从日志菜单搜索:打开查找条并聚焦输入框
+  await plugin.logMenuAction('searchLog')
   await plugin.refresh()
   const find = plugin.document.querySelector('.rd-find')
   assert.notEqual(find, null, '点击搜索打开查找条')
@@ -191,7 +174,7 @@ test('对齐查找条入口:点击工具条搜索打开并聚焦输入框;Ctrl+F
 
 test('对齐查找条:选项按钮用 Aa/Ab/.* 字形,关闭按钮提示 Esc', async (t) => {
   const plugin = await openPanelWithRunning(t)
-  await plugin.click(buttonByAria(plugin.document, '搜索'))
+  await plugin.logMenuAction('searchLog')
   await plugin.refresh()
   const find = plugin.document.querySelector('.rd-find')
   assert.ok(find !== null, '查找条已打开')
@@ -208,7 +191,7 @@ test('对齐查找条:选项按钮用 Aa/Ab/.* 字形,关闭按钮提示 Esc', a
 
 test('对齐控制台:查找条在控制台框内贴顶(wrap),不在日志工具栏之外单独悬浮', async (t) => {
   const plugin = await openPanelWithRunning(t)
-  await plugin.click(buttonByAria(plugin.document, '搜索'))
+  await plugin.logMenuAction('searchLog')
   await plugin.refresh()
   const find = plugin.document.querySelector('.rd-find')
   const box = plugin.document.querySelector('.rd-logbox')
@@ -254,11 +237,9 @@ test('对齐控制台:打开日志时首帧自动贴底(不改跟随开关)', as
   assert.equal(box.scrollTop, box.scrollHeight, '首帧滚到末尾')
 })
 
-test('对齐工具条:日志标题栏不再有第二个「收起面板」入口(旧入口只置空 openLogRunId,留下选中与日志不一致)', async (t) => {
+test('对齐工具条:日志区没有标题栏,也不再有第二个「收起面板」入口', async (t) => {
   const plugin = await openPanelWithRunning(t)
-  const logbar = plugin.document.querySelector('.rd-logbar')
-  assert.ok(logbar !== null, '日志标题栏在')
-  assert.equal(logbar.querySelector('.rd-float-close'), null, '日志标题栏里不再渲染收起按钮')
+  assert.equal(plugin.document.querySelector('.rd-logbar'), null, '日志标题栏已移除')
   assert.equal(buttonByAria(plugin.document, '收起面板') ?? null, null, '整个面板里没有「收起面板」按钮')
   // 真正的收起入口在浮层标题栏:有 aria-label「收起运行看板」且点击后收起面板
   const close = plugin.document.querySelector('.rd-float-close')

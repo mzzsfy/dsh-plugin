@@ -311,11 +311,11 @@ test('列表区:启动被服务端拒绝时给出原因提示,不改变选择', 
   assert.match(feedback.textContent ?? '', /run\/conflict/, '被拒原因在日志末尾')
 })
 
-test('列表区:状态使用独立交通色，分别是运行绿、准备黄和停止红', async (t) => {
+test('列表区:状态点运行绿圆、准备绿方、停止红圆与未运行空心圆', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
     routes: makeRoutes({
-      configs: [config('c-running', 1000), config('c-preparing', 2000), config('c-stopped', 3000)],
+      configs: [config('c-running', 1000), config('c-preparing', 2000), config('c-stopped', 3000), config('c-idle', 4000)],
       runs: [
         record('r-running', 'c-running', 'running'),
         record('r-preparing', 'c-preparing', 'starting'),
@@ -327,7 +327,7 @@ test('列表区:状态使用独立交通色，分别是运行绿、准备黄和�
   const colorOf = (state) => {
     const dot = plugin.document.querySelector(`.rd-row[data-state="${state}"] .rd-dot`)
     assert.ok(dot !== null, `存在 ${state} 状态点`)
-    return plugin.dom.window.getComputedStyle(dot).backgroundColor
+    return plugin.dom.window.getComputedStyle(dot)
   }
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
@@ -335,9 +335,18 @@ test('列表区:状态使用独立交通色，分别是运行绿、准备黄和�
   panel.style.setProperty('--dsw-alias-state-success-primary', 'gray')
   panel.style.setProperty('--dsw-alias-state-warn-primary', 'gray')
   panel.style.setProperty('--dsw-alias-state-error-primary', 'gray')
-  assert.equal(colorOf('running'), 'rgb(34, 139, 85)', '正在运行使用绿色')
-  assert.equal(colorOf('starting'), 'rgb(207, 136, 26)', '准备或待确认使用黄色')
-  assert.equal(colorOf('stopped'), 'rgb(215, 68, 68)', '停止使用红色')
+  const running = colorOf('running')
+  const preparing = colorOf('starting')
+  const stopped = colorOf('stopped')
+  assert.equal(running.backgroundColor, 'rgb(34, 139, 85)', '正在运行使用绿色')
+  assert.equal(running.borderRadius, '50%', '正在运行是圆点')
+  assert.equal(preparing.backgroundColor, 'rgb(34, 139, 85)', '准备中使用绿色')
+  assert.ok(['0', '0px'].includes(preparing.borderRadius), '准备中是正方形')
+  assert.equal(stopped.backgroundColor, 'rgb(215, 68, 68)', '停止使用红色')
+  assert.equal(stopped.borderRadius, '50%', '停止是圆点')
+  const idle = colorOf('idle')
+  assert.ok(['transparent', 'rgba(0, 0, 0, 0)'].includes(idle.backgroundColor), '未运行配置是空心圆')
+  assert.equal(idle.borderRadius, '50%', '未运行配置为圆形')
 })
 
 test('列表区:行的更多按钮固定在右端，选中操作出现在更多左侧', async (t) => {

@@ -63,9 +63,8 @@ test('ACC-LIST-53 选中无记录配置后切换工作区，不借用新工作�
   await plugin.setSessions(sessionsState(SESSION_B))
   await refresh()
   assert.equal(plugin.pageSession.selectedWorkspacePath, WS_A.path)
-  assert.match(text(), /任务甲/)
+  assert.equal(plugin.pageSession.selectedDisplay?.label, '任务甲')
   assert.match(text(), /配置尚无记录/)
-  assert.doesNotMatch(text(), /任务乙/)
   assert.ok(!plugin.calls.some(call => call.path.endsWith('/log')))
 })
 
@@ -91,14 +90,14 @@ test('ACC-LIST-53 其他工作区离开运行中并从宿主移除，先保留�
   await plugin.React.act(async () => plugin.snapshots.workspaces.set(workspacesState(WS_A)))
   await plugin.refresh()
   assert.equal(plugin.pageSession.selectedRunId, 'other')
-  assert.match(text(), /任务乙/)
+  assert.equal(plugin.pageSession.selectedDisplay?.label, '任务乙')
   assert.match(text(), /原始输出/)
   await plugin.emitFrame({ kind: 'end', runId: 'other', runSeq: 1, reason: 'cleared' })
   assert.equal(plugin.pageSession.selectedRunId, null)
   assert.equal(plugin.pageSession.selectedWorkspacePath, WS_B.path)
-  assert.match(text(), /任务乙/)
+  assert.equal(plugin.pageSession.selectedDisplay?.label, '任务乙')
   assert.match(text(), /配置尚无记录/)
-  assert.doesNotMatch(text(), /任务甲|原始输出/)
+  assert.doesNotMatch(text(), /原始输出/)
 })
 
 test('ACC-LIST-53 仅从记录订阅收到同代删除帧也校正选择', async t => {
@@ -141,8 +140,9 @@ for (const exists of [true, false]) {
       await plugin.click(q('.rd-row[data-kind="other"]'))
       assert.ok(plugin.calls.some(call => call.path === '/runs/other/display'))
       await plugin.emitFrame({ kind: 'end', runId: 'other', runSeq: 1, reason: 'cleared' })
-      assert.doesNotMatch(text(), /原始输出|任务甲/)
-      assert.match(text(), /任务乙.*配置尚无记录/)
+      assert.doesNotMatch(text(), /原始输出/)
+      assert.equal(plugin.pageSession.selectedDisplay?.label, '任务乙')
+      assert.match(text(), /配置尚无记录/)
       if (!exists) disk.other = null
     } finally {
       release()
@@ -150,7 +150,7 @@ for (const exists of [true, false]) {
     }
     assert.equal(plugin.pageSession.selectedRunId, null)
     assert.equal(plugin.pageSession.selectedWorkspacePath, exists ? WS_B.path : null)
-    assert.match(text(), exists ? /任务乙.*配置尚无记录/ : /未选中运行记录/)
+    assert.match(text(), exists ? /配置尚无记录/ : /未选中运行记录/)
     assert.deepEqual(plugin.calls.filter(call => call.path.endsWith('/log')).map(call => call.path), ['/runs/other/log'])
   })
 }
@@ -160,7 +160,7 @@ test('ACC-LIST-53 外区未找到配置时保留孤儿日志，直到记录也�
   const { plugin, q, text, disk } = await open(t, [other])
   disk.other = null
   await plugin.click(q('.rd-row[data-kind="other"]'))
-  assert.match(text(), /任务乙.*原始输出/)
+  assert.match(text(), /原始输出/)
   await plugin.emitFrame({ kind: 'end', runId: 'other', runSeq: 1, reason: 'cleared' })
   assert.match(text(), /未选中运行记录/)
 })
@@ -181,8 +181,8 @@ test('ACC-LIST-53 改选再选同一外区记录，旧归属响应不能覆盖�
   requests.release(0)
   await plugin.refresh()
   await plugin.emitFrame({ kind: 'end', runId: 'other', runSeq: 1, reason: 'cleared' })
-  assert.match(text(), /新名称.*配置尚无记录/)
-  assert.doesNotMatch(text(), /旧名称|任务甲/)
+  assert.equal(plugin.pageSession.selectedDisplay?.label, '新名称')
+  assert.match(text(), /配置尚无记录/)
 })
 
 test('ACC-LIST-53 只选了空配置，删除后有记录就切孤儿、没有记录就清除', async t => {
@@ -215,7 +215,7 @@ test('ACC-LIST-54 复制、改名和改命令时保留记录视图；放弃确�
   disk.configs[0] = { ...entry('新名称'), command: 'new-command' }
   await refresh()
   retained()
-  assert.match(text(), /新名称/)
+  assert.equal(plugin.pageSession.selectedDisplay?.label, '新名称')
   await plugin.emitFrame({ kind: 'end', runId: 'run-site', runSeq: 1, reason: 'abandoned' })
   await plugin.emitFrame({ kind: 'state', ...record({ state: 'failed-exit' }) })
   retained()
