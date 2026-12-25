@@ -396,6 +396,7 @@ export function helpPayload() {
     notes: [
       '工作区由工具从当前会话自动获取,不接受显式 workspace 参数',
       '全局动作只凭 runId 寻址;工作区动作只看当前会话工作区',
+      '长期或常驻任务优先使用 runner_run(保存配置后 start 管理并读日志),不要用 shell 的后台运行代替;一次性命令用 exec',
       'exec 的 configuration 是一次性命令对象:command 必填,args/options/timeoutMs 可选;仅在本机发起并以当前会话工作区为默认目录(options.cwd 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录;超时后等待宿主确认托管范围清空,确认失败返回 internal',
       'config.save 成功后把返回的 config.configId 作为 start 的 configId;start 成功后把返回的 runId 作为 log 的 runId',
       'list 会探测所有工作区的未确认记录，探测预算为 5 秒；建议至少间隔 10 秒轮询，不要并发重复调用',

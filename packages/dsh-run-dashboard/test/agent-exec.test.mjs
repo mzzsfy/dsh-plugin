@@ -21,6 +21,41 @@ test('工具描述:添加配置到启动的完整流程与一次性命令都有�
   assert.match(config.parameters.properties[DATA_PARAM].description, /command/)
 })
 
+test('描述与帮助:长期或常驻任务优先 runner_run,避免 shell 后台运行', async () => {
+  const [run, config] = toolsOf()
+  const legacy = createTool({ call: async () => ({ ok: true }) })
+  for (const description of [run.description, config.description, legacy.description]) {
+    assert.match(description, /长期或常驻/)
+    assert.match(description, /runner_run/)
+    assert.match(description, /shell.*后台运行/)
+    assert.match(description, /(一次性|执行一次)[\s\S]*exec|exec[\s\S]*(一次性|执行一次)/)
+    assert.match(description, /config\.save[\s\S]*start[\s\S]*log/)
+  }
+  const [runHelp, configHelp, execHelp, startHelp, saveHelp, legacyHelp] = await Promise.all([
+    run.execute({ action: 'help' }, {}),
+    config.execute({ action: 'help' }, {}),
+    run.execute({ action: 'help', query: 'target=exec' }, {}),
+    run.execute({ action: 'help', query: 'target=start' }, {}),
+    config.execute({ action: 'help', query: 'target=config.save' }, {}),
+    legacy.execute({ action: 'help' }, {}),
+  ])
+  for (const help of [runHelp, configHelp, legacyHelp]) {
+    const notes = help.notes.join('\n')
+    assert.match(notes, /长期或常驻[\s\S]*runner_run[\s\S]*shell[\s\S]*后台运行/)
+    assert.match(notes, /(一次性|执行一次)[\s\S]*exec/)
+    assert.match(notes, /config\.save[\s\S]*start[\s\S]*log/)
+  }
+  assert.match(execHelp.actions[0].description, /仅用于一次性命令/)
+  assert.match(execHelp.actions[0].description, /长期或常驻/)
+  assert.match(execHelp.actions[0].description, /shell.*后台运行/)
+  assert.match(startHelp.actions[0].description, /长期或常驻/)
+  assert.match(startHelp.actions[0].description, /shell.*后台运行/)
+  assert.match(startHelp.actions[0].description, /config\.save[\s\S]*log/)
+  assert.match(saveHelp.actions[0].description, /长期或常驻/)
+  assert.match(saveHelp.actions[0].description, /shell.*后台运行/)
+  assert.match(saveHelp.actions[0].description, /start[\s\S]*log/)
+})
+
 test('legacy 单工具说明使用它自己的参数名', () => {
   const tool = createTool({ call: async () => ({ ok: true }) })
   assert.match(tool.description, /configuration/)
