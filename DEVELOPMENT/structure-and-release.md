@@ -46,7 +46,7 @@ node scripts/publish.mjs <包名...|all> [--bump patch|minor|major] [--skip-test
 
 维护者负责推送 main 与 tag。发版后重跑 `node scripts/dev-link.mjs all`，让 profile 依赖行追上线上新版本。
 
-公共依赖包 `dsh-common-tools` 发 patch 时只发库本身，九个消费方的 `dependencies` 浮动在同一 minor（`^0.5.0`）。改帧集合或导出形状属于破坏性变更，须将库及抬升依赖范围的消费方同批选中，让新消费方安装时能解析到库。见[公共 client 依赖包规约](client-dependency.md)。
+公共依赖包 `dsh-common-tools` 发 patch 时只发库本身，全部消费方（当前 10 个包）的 `dependencies` 浮动在同一 minor（`^0.5.0`）。改帧集合或导出形状属于破坏性变更，须将库及抬升依赖范围的消费方同批选中，让新消费方安装时能解析到库。见[公共 client 依赖包规约](client-dependency.md)。
 
 ### 版本枚举包的发版前自动纳表
 

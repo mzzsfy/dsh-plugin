@@ -203,7 +203,7 @@
 
 ## HTTP 路由
 
-前缀 `/api/dsh-run-dashboard`,每个处理器首行回问宿主闸门,写方法再做 Origin↔Host 同源校验与 JSON content-type 校验。
+前缀 `/api/dsh-run-dashboard`,每个处理器首行经共享 route-gate 回问宿主 `webserver/authorize` bail 事件(`ctx.bail` 缺失的精简上下文放行;`allow` 须携带存活 `peer`;`deny` 按其 4xx/5xx 状态码回纯文本,非法值收敛 403,闸门抛错按拒绝处理),写方法再做 Origin↔Host 同源校验与 JSON content-type 校验。
 路由表以 `src/routes.mjs` 顶部的 `ROUTES` 常量为唯一出处,本文件不逐条复制。常用子集:
 
 | 方法 | 路径 | 用途 |
@@ -234,6 +234,10 @@
 ## 日志内存边界
 
 日志分页按 UTF-8 文本计，每页最多 256 KiB。深搜为保留 JavaScript 正则的整行语义，单行用于匹配的原始字节超过 32 MiB 时返回 `snapshot-limit`，不返回不完整的搜索结果；可直接查看原始日志。这个保护独立于日志保留窗口和每个面板最多 4 个活跃快照的限制，不是服务进程的总内存上限。
+
+## dsh 版本兼容
+
+按仓库动态窗口验证(`scripts/compat/window.mjs`),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.2-rc.1"`(保留旧宿主路径,2026-12-26 旧宿主兼容裁剪未移除),所有 `@deepseek-ai/dsh*` peer 范围接受当前窗口与 0.4.0-alpha.1、不设排除新宿主的上界。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS)/基线 0.3.0-rc.4(crash-only PASS);另以 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。逐轮实测结论见 [兼容性测试.md](./兼容性测试.md)。
 
 ## 测试
 

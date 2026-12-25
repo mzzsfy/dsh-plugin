@@ -101,7 +101,7 @@
 | `diag.enabled` | `false` | 开启后按采样次数把性能摘要写入宿主数据文件;关闭并刷新后内存采样仍运行,但无 diag 上报请求与落盘 |
 | `diag.reportEvery` | `12` | 每多少次采样上报一次(每次采样间隔固定);下限 1,上限 720 |
 
-客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow` 与 `terminalCoalesce` 在宿主半区执行,开关与阈值由对应服务方法每次调用时读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装。配置路由不设自有认证,认证经路由首行 connection.requestRejection 复用宿主闸门(无 cookie 401)。
+客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow` 与 `terminalCoalesce` 在宿主半区执行,开关与阈值由对应服务方法每次调用时读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
 
 迁移说明:旧版 `dsh-session-manager` 的 `listSlimEnabled` 不再读取;开关现在是本插件配置表单中的 `listSlim.enabled`,默认 `true`(之前关闭过该功能的用户升级后会重新开启)。`dsh-session-manager` 0.10.0 及更早版本仍带丢失调用方上下文的列表包装,必须与本次发布同批升级到 0.11.0;只升级本插件不能消除旧包装的鉴权绕过。
 
@@ -273,7 +273,7 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 
 ### 7. 隐私与安全
 
-- `diag` 是写磁盘的副作用路由,与 `config` 一样不自建认证层:首个处理行回问宿主闸门 `connection.requestRejection`(无 cookie 401、不可信 Host 403),写请求再叠同源 `Origin`↔`Host` 与 JSON content-type;非 POST 先挡跨源(GET 跨源 403、同源 405)且不触达磁盘;服务缺失时放行。通过闸门的同源 POST 可以向数据文件追加一行,这是默认关闭的原因之一。
+- `diag` 是写磁盘的副作用路由,与 `config` 一样不自建认证层:首个处理行经共享 route-gate 回问宿主 `webserver/authorize` 闸门(无 cookie 401、不可信 Host 403),写请求再叠同源 `Origin`↔`Host` 与 JSON content-type;非 POST 先挡跨源(GET 跨源 403、同源 405)且不触达磁盘;`ctx.bail` 缺失的精简上下文放行。通过闸门的同源 POST 可以向数据文件追加一行,这是默认关闭的原因之一。
 - 写入量受轮转上限约束,但单个文件仍可被写入到上限;不要在不可信网络暴露宿主端口。
 - 上报只走本机数据文件,不向外部服务上传;文件内容含页面路径与错误消息,分享前先检查。
 - payload 放在 POST JSON 请求体中,不进入 URL 与访问日志;不要把敏感内容写进页面路径或错误消息。
@@ -305,9 +305,10 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 
 - `hostMin`: `0.2.1-rc.2`(依赖的 client 内部形态与宿主 `sessionController.list` 面在该版本起可用)。
 - `jobStreamLimit` 的准入判定读 `workspaces.list` 与 `uiSession.isMain`;两个服务都按使用点软读,缺失时退化为"按未归档放行/先到先得",不影响其他功能。
-- 已验证版本:`0.2.1-rc.2`(旧两功能完整功能面)、`0.2.2-rc.1`(旧两功能完整功能面;新增功能见下)。
-- 新增 `socketKeepAlive` / `stuckSession` 目前只在 `0.2.2-rc.1` 隔离工位验证;`jobStreamLimit` 已完成生产页面实测(2026-11-09,旧判定按"非子 agent 会话")与 0.2.2-rc.1 隔离工位复测(未归档会话 + 当前视图放行,见 `兼容性测试.md` 状态表与 #24/#24b);`dshReleases` 的既有条目不含这几个功能,升级宿主后须按 `兼容性测试.md` 重新核对。
-- `listSlim` 从 `dsh-session-manager` 迁入,依赖宿主 `sessionController` 服务与 `ctx.invocation` 主体判定;迁移后完成宿主接线、配置归一化与 L1 单元验证,仓库 `node scripts/smoke-load.mjs` 21 包通过,0.2.2-rc.1 隔离 boot 页面/激活通过,隔离宿主进程内同构 invocation 多主体取证通过(#33/#34;真实 Liveshare server 未部署);旧包 0.10.0 共存实测确认 viewer 泄漏。`dshReleases` 未单独登记该功能。`dsh-session-manager` 已同批发布 0.11.0(旧包装的鉴权绕过随之消除)。
+- 历史验证版本(2026-11 前后):`0.2.1-rc.2`(旧两功能完整功能面)、`0.2.2-rc.1`(旧两功能完整功能面;新增功能见下)。
+- 2026-11-09 及之前的窗口记录:`socketKeepAlive` / `stuckSession` 当轮只在 `0.2.2-rc.1` 隔离工位验证;`jobStreamLimit` 已完成生产页面实测(2026-11-09,旧判定按"非子 agent 会话")与 0.2.2-rc.1 隔离工位复测(未归档会话 + 当前视图放行,见 `兼容性测试.md` 状态表与 #24/#24b);当轮 `dshReleases` 的既有条目不含这几个功能,升级宿主后须按 `兼容性测试.md` 重新核对。
+- `listSlim` 从 `dsh-session-manager` 迁入,依赖宿主 `sessionController` 服务与 `ctx.invocation` 主体判定;迁移后完成宿主接线、配置归一化与 L1 单元验证,仓库 `node scripts/smoke-load.mjs` 当时全包通过,0.2.2-rc.1 隔离 boot 页面/激活通过,隔离宿主进程内同构 invocation 多主体取证通过(#33/#34;真实 Liveshare server 未部署);旧包 0.10.0 共存实测确认 viewer 泄漏。当轮 `dshReleases` 未单独登记该功能。`dsh-session-manager` 已同批发布 0.11.0(旧包装的鉴权绕过随之消除)。
+- 现行兼容窗口(2026-12-26 实算):主测 0.3.0-rc.5(full PASS)、基线 0.3.0-rc.4(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。本包保留旧宿主路径,`hostMin` 维持 `0.2.1-rc.2`;以上 0.2.x 条目为历史实测记录,功能面逐格复验以 `兼容性测试.md` 的 L3 断言为准。
 - 兼容性细节与逐版本证据见 [兼容性测试.md](兼容性测试.md)。
 
 ## 安装

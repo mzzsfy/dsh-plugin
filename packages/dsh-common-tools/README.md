@@ -87,7 +87,7 @@ presence 只统计有接收订阅的连接，纯发送实例不计在场。对�
 
 断开后指数退避加抖动重连，上限 30 秒，握手确认超时 10 秒。服务端每 30 秒 ping，未回复的连接终止。单帧及发送积压上限 1 MiB，按完整 JSON 协议消息 UTF-8 字节计算；非法 JSON payload 或超界发送同步拒绝，慢接收方积压超界断开。publish 交给本地 WS 即返回，不表示业务处理完成；断线不排队、不自动重发。
 
-快照消费方可独立使用 host 导出的 `createChangeNotifier(() => bus.publish())` 与 client 导出的 `createSnapshotRefresh(loadSnapshot)`。两者返回 `{ refresh, dispose }`，与实例生命周期一起释放。前者仅合并失效通知，`publish` 抛错就地告警隔离（定时器回调内不产生 uncaughtException）；后者保证单飞及末尾补拉，失败不会自行形成重试循环，调用方仍负责请求超时和迟到响应检查。调度采用正常系统时钟下的一秒窗口，空闲时无定时轮询。
+快照消费方可独立使用 host 导出的 `createChangeNotifier(() => bus.publish())` 与 client 导出的 `createSnapshotRefresh(loadSnapshot)`。前者返回 `{ refresh, dispose }`，后者返回 `{ refresh, cancel, dispose }`，与实例生命周期一起释放。前者仅合并失效通知，`publish` 抛错就地告警隔离（定时器回调内不产生 uncaughtException）；后者保证单飞及末尾补拉，失败不会自行形成重试循环，调用方仍负责请求超时和迟到响应检查。调度采用正常系统时钟下的一秒窗口，空闲时无定时轮询。
 
 ## 内部协议
 
@@ -102,21 +102,21 @@ presence 只统计有接收订阅的连接，纯发送实例不计在场。对�
 
 订阅帧替换接收空间清单，与发送资格无关。revision 仅协调接收确认，不是业务消息版本。非法帧或二进制上行关闭连接；明确跨源上行写入被拒绝，Origin↔Host 同源比较大写不敏感（与全仓 route-gate 一致），身份认证及可达性由宿主承担，不设插件认证层。
 
-host 的 WS 实现多实体以进程级注册表共享传输，同版不重复安装，较新版本接管传输并保留监听；已有 WS 门面动态转发。upgrade 不经宿主 `/api` prefix 闸门（responder 只按 exact pathname 分发），交付 socket 前自行回问一次 `connection.requestRejection`：`undefined` 放行；整数 400-599 按其码（401 用 Unauthorized），其余返回值（null/0/对象/Promise/NaN 等）一律收敛为 403 再写状态行并断 socket，原始返回值不拼进状态行；`connection` 服务缺失时放行，与插件 HTTP 路由同口径。缺少 registerUpgrade 时告警并停用总线，不注册资源；接管时新传输创建失败则回滚注册表为无传输并给本次调用返回 noop 门面（告警，不把消费方 apply 打成失败），后续同版本消费者仍可重建传输，旧门面在重建后恢复转发。loader 上下文缺少包名时明确拒绝，不猜测身份。0.2.0 移除旧 SSE、topic、forPlugin 和 version 接口，无兼容路径。升级须统一更新消费方与依赖，完整重启宿主并刷新旧页面；旧代际 SSE(包 0.1)与 WS 代际(注册版本:0.2-0.3 写死 1.0,0.4.0 起与包版本同锁)同进程混装会发生注册表冲突，不支持跨该代际热接管。
+host 的 WS 实现多实体以进程级注册表共享传输，同版不重复安装，较新版本接管传输并保留监听；已有 WS 门面动态转发。upgrade 不经宿主 `/api` prefix 闸门（responder 只按 exact pathname 分发），交付 socket 前调用 `connection.requestRejection` 回问宿主闸门：`undefined` 放行；整数 400-599 按其码（401 用 Unauthorized），其余返回值（null/0/对象/Promise/NaN 等）一律收敛为 403 再写状态行并断 socket，原始返回值不拼进状态行；`connection` 服务或方法缺失时放行。宿主 v0.2.2-rc.2 起已移除 `requestRejection`，该调用在当前宿主恒按缺失放行，尚未迁移 `webserver/authorize` bail，属已知源码缺口。缺少 registerUpgrade 时告警并停用总线，不注册资源；接管时新传输创建失败则回滚注册表为无传输并给本次调用返回 noop 门面（告警，不把消费方 apply 打成失败），后续同版本消费者仍可重建传输，旧门面在重建后恢复转发。loader 上下文缺少包名时明确拒绝，不猜测身份。0.2.0 移除旧 SSE、topic、forPlugin 和 version 接口，无兼容路径。升级须统一更新消费方与依赖，完整重启宿主并刷新旧页面；旧代际 SSE(包 0.1)与 WS 代际(注册版本:0.2-0.3 写死 1.0,0.4.0 起与包版本同锁)同进程混装会发生注册表冲突，不支持跨该代际热接管。
 
 ## 兼容窗口与版本协商
 
-当前窗口 **0.5.x**：帧集合、导出形状与 `setupCommonTools` 门面语义在 0.5.x 内保持向后兼容，**只允许发 patch**。0.6.0 视为破坏性版本（0.x 语义里 minor 即破坏），必须与九个消费方的依赖范围抬升**同批发布**——npm 的 `^0.5.0` 只约束安装，装载行按包名取 profile 顶层那份，单独发 0.6.0 会被 hoist 给仍在 `^0.5.0` 的旧插件。窗口与红线见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。
+当前窗口 **0.5.x**：帧集合、导出形状与 `setupCommonTools` 门面语义在 0.5.x 内保持向后兼容，**只允许发 patch**。0.6.0 视为破坏性版本（0.x 语义里 minor 即破坏），必须与十个消费方的依赖范围抬升**同批发布**——npm 的 `^0.5.0` 只约束安装，装载行按包名取 profile 顶层那份，单独发 0.6.0 会被 hoist 给仍在 `^0.5.0` 的旧插件。窗口与红线见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。
 
 0.4.x → 0.5.0 的实际增量：client 新增导出 `Tooltip` 与 `tipPlacement`（见「悬浮提示」），host 侧 WS upgrade 补一次宿主闸门回问；既有帧集合、门面与 toast 语义未变。
 
-下一个 patch 的实际增量（随发版落地）：toast 形态值域由两种扩到五种（新增 `minimal` / `accent` / `progress`），`kind` 增补 `warn`；均为加法，既有 appearance/kind 语义、帧集合与导出形状不变，消费方无需跟发。
+0.5.2 的实际增量：toast 形态值域由两种扩到五种（新增 `minimal` / `accent` / `progress`），`kind` 增补 `warn`；均为加法，既有 appearance/kind 语义、帧集合与导出形状不变，消费方无需跟发。
 
 版本协商：client 连接首帧上报 `{ type: 'hello', protocol: 1, version }`，host 回 `{ type: 'hello', protocol, protocols: [1], version }`。协议无交集时 client 打印一条告警并关闭连接、不再重连（页级总线停用）；旧 host（0.3.x 及以前）把未知帧当非法帧直接关连接，client 在 hello 宽限窗内被关即判定为老帧模式，降级为不报版本重连一次，连接从未 open 就断开不触发降级。帧协议版本集中定义在 `src/protocol.mjs`（host 直接 import）；client 是浏览器单文件模块不能 import 该文件，其字面量由 `test/protocol.test.mjs` 与共享常量互锁——单边抬版会让协商无交集、总线静默停用，故改帧集合必须两端同批递增 `PROTOCOL`；host 侧 `PKG_VERSION` 与包版本同锁（仓库测试守）。
 
 ## 装载与 Toast
 
-client 模块由**每个消费插件自带的装载行**进入宿主：消费方在自己的 `cordis.patch.yml` 里加一行 `id: <本包前缀>-dsh-common-tools`、`name: '@mzzsfy/dsh-common-tools'`。宿主按包名把多行合并成**一份** client 模块（`entriesByName` + `compose`），bundle 只拼一次、模块只注册一次，多行在宿主侧是多个空 `apply()` 条目；本包不 host 别人的行，也不依赖别人 host 自己的行——装任一消费插件即可独立运行。消费方声明 dependencies（范围 `^0.5.0`）与 external `@mzzsfy/dsh-common-tools/client`，factory 内 require 后经命名空间使用；该包须能从 profile 根解析，生产 profile 为 pnpm `nodeLinker: hoisted`。装载规约见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。toast 不要求建立 bus：
+client 模块由**每个消费插件自带的装载行**进入宿主：消费方在自己的 `cordis.patch.yml` 里加一行 `id: <本包前缀>-dsh-common-tools`、`name: '@mzzsfy/dsh-common-tools'`。宿主按包名把多行合并成**一份** client 模块（`entriesByName` + `compose`），bundle 只拼一次、模块只注册一次，多行在宿主侧是多个空 `apply()` 条目；本包不 host 别人的行，也不依赖别人 host 自己的行——装任一消费插件即可独立运行。消费方声明 dependencies（`^0.5.x` 范围）与 external `@mzzsfy/dsh-common-tools/client`，factory 内 require 后经命名空间使用；该包须能从 profile 根解析，生产 profile 为 pnpm `nodeLinker: hoisted`。装载规约见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。toast 不要求建立 bus：
 
 ```js
 const { toast } = require('@mzzsfy/dsh-common-tools/client')

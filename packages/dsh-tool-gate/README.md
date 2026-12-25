@@ -88,7 +88,7 @@ volatile 字段热改即时收敛(`loader/volatile-update`),不重启;新工具�
 
 ## dsh 版本兼容
 
-按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.0-rc.1"`:支持的两种层条目形态
+按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS)/基线 0.3.0-rc.4(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。本包声明 `dsh.hostMin = "0.2.0-rc.1"`(保留旧宿主路径,2026-12-26 裁剪未移除):支持的两种层条目形态
 已在 0.2.1-rc.3(裸 definition)与 0.2.2-rc.1(registration 包装)实机对账,
 两代际同一收敛/检索/还原链路。0.3.x 起宿主移除可见面 `definitions()`/`view()`,
 改为 `visible(scope)` / `getAll(scope)`(模型步内 `exec.toolStep.declarations`

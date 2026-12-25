@@ -17,7 +17,7 @@
 
 兼容性检查的维度清单、逐包适用矩阵与项目级门槛见 [docs/兼容性测试/兼容性检查总纲.md](docs/兼容性测试/兼容性检查总纲.md)(本地维护,不入库,干净 clone 不可见;文件缺失时以各包 `兼容性测试.md` 与 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 为准)。
 
-安全边界约定(全仓库强制):**不自建认证层,复用宿主闸门**。宿主的 Host 信任闸门由 dsh-auto-trust-all 统一放行(项目威胁模型:本地/内网可达即可信,认证由宿主原生 cookie/startup-auth 承担)。宿主把认证挂在它自己的 `/api` prefix 路由里,而 responder 选择是「exact 先、最长 prefix 后」——插件注册的 `/api/<pkg>`(exact 或更长 prefix)会先命中,`connection.admit` 从不执行。**因此每个 HTTP 路由处理器首行必须回问一次宿主闸门**:`ctx.get('connection')?.requestRejection?.(req)`,非空即按其状态码结束响应(401/403),服务缺失时放行。这不是自有认证层:禁止实现 Host 白名单、DNS-rebinding 防线、自有 token/cookie 校验;写路由的跨源防护仍以 Origin 与 Host 的同源比对为上限(dsh-boss-simulator route-gate 同构)。共享实现见各包 `route-gate.mjs`。背景与原理见 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 安全边界节。
+安全边界约定(全仓库强制):**不自建认证层,复用宿主闸门**。宿主的 Host 信任闸门由 dsh-auto-trust-all 统一放行(项目威胁模型:本地/内网可达即可信,认证由宿主原生 cookie/startup-auth 承担)。宿主把认证挂在它自己的 `/api` prefix 路由里,而 responder 选择是「exact 先、最长 prefix 后」——插件注册的 `/api/<pkg>`(exact 或更长 prefix)会先命中,`connection.admit` 从不执行。**因此每个 HTTP 路由必须经共享 `route-gate` 回问宿主闸门**:`ctx.bail(ctx.webServer, 'webserver/authorize', <WebAuthRequest>, 'required')`(宿主 v0.2.2-rc.2 起取代已移除的 `connection.requestRejection`);`allow` 须携带存活 `peer` 才放行,`deny` 按 401/403/503 等 4xx/5xx 状态码结束响应(非法拒绝值收敛 403),`ctx.bail` 缺失的精简上下文放行,闸门自身异常按拒绝处理。这不是自有认证层:禁止实现 Host 白名单、DNS-rebinding 防线、自有 token/cookie 校验;写路由的跨源防护仍以 Origin 与 Host 的同源比对为上限(dsh-boss-simulator route-gate 同构)。共享实现见各包 `route-gate.mjs`。背景与原理见 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 安全边界节。
 
 ## 子 agent 数据甄别:先分类再消费
 

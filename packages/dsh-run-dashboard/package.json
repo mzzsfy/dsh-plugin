@@ -1,6 +1,6 @@
 {
   "name": "@mzzsfy/dsh-run-dashboard",
-  "description": "运行看板:配置分组与实时日志、排队统计的悬浮面板;宿主服务缺失时 host 与 client 半区均干净禁用",
+  "description": "运行看板:管理工作区运行配置、执行目标与 SDK,支持启动前构建、启停/重启服务、一次性命令、实时日志与历史搜索;配置即 VS Code 任务,Agent 通过 runner_run/runner_config 操作",
   "version": "0.2.0",
   "type": "module",
   "main": "src/index.js",
