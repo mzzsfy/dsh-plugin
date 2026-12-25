@@ -224,6 +224,7 @@ window.__ModuleLoader__.load({
       balance: ['24h', '7d', '30d'],
     }
     const TREND_PLACEMENT_RESERVE = 16
+    const TREND_HOVER_HIDE_DELAY_MS = 300
     const TREND_TIP_MIN_PCT = 22
     const TREND_TIP_MAX_PCT = 78
 
@@ -1338,10 +1339,11 @@ const CSS = [
   '.up-chart__tip--below::after { top:-5px; bottom:auto; transform:translateX(-50%) rotate(225deg); }',
   '.up-chart__tip-value { font-weight:600; font-variant-numeric:tabular-nums; }',
   '.up-chart__tip-delta { color:var(--up-text-sub); font-size:11px; line-height:16px; }',
-  '.up-card:hover .up-trend, .up-card:focus-within .up-trend { visibility:visible; opacity:1; }',
+  '.up-card--trend-open .up-trend, .up-card:has(:focus-visible) .up-trend { visibility:visible; opacity:1; }',
   '.up-card[data-trend-placement="up"] .up-trend { top:auto; bottom:calc(100% + var(--up-trend-gap)); }',
   '.up-card[data-trend-placement="up"] .up-trend::before { top:auto; bottom:calc(-1 * (var(--up-trend-gap) + 4px)); }',
   '.up-trend:focus-within { visibility:visible; opacity:1; }',
+  '.up-card.up-card--dragging .up-trend { visibility:hidden; opacity:0; }',
   '.up-card:hover { cursor:default; }',
   // ---- 对话框 ----
   '.up-dialog-mask { position:fixed; inset:0; background:color-mix(in srgb,var(--up-text) 45%,transparent); z-index:60;',
@@ -1683,6 +1685,9 @@ function AccountCard(props) {
   const cardRef = useRef(null)
   const [trendPlacement, setTrendPlacement] = useState('down')
   const [trendMaxHeight, setTrendMaxHeight] = useState(null)
+  const [trendHover, setTrendHover] = useState(false)
+  const [trendFocus, setTrendFocus] = useState(false)
+  const trendHideTimerRef = useRef(null)
   const now = Date.now()
   const reading = account.last && account.last.ok ? account.last.reading : null
   const notify = {
@@ -1722,16 +1727,53 @@ function AccountCard(props) {
 
   useEffect(() => { updateTrendPlacement() }, [props.sequences, account.last, props.notify, account.notify])
 
+  function clearTrendHideTimer() {
+    if (trendHideTimerRef.current === null) return
+    clearTimeout(trendHideTimerRef.current)
+    trendHideTimerRef.current = null
+  }
+
+  function openTrendHover() {
+    if (props.sorting === true) return
+    clearTrendHideTimer()
+    updateTrendPlacement()
+    setTrendHover(true)
+  }
+
+  function scheduleTrendHide() {
+    clearTrendHideTimer()
+    trendHideTimerRef.current = setTimeout(() => {
+      trendHideTimerRef.current = null
+      setTrendHover(false)
+    }, TREND_HOVER_HIDE_DELAY_MS)
+  }
+
+  function hideTrendHover() {
+    clearTrendHideTimer()
+    setTrendHover(false)
+  }
+
+  useEffect(() => clearTrendHideTimer, [])
+
   return h('div', {
     className: 'up-card'
       + (dragging ? ' up-card--dragging' : '')
-      + (dropEdge === 'before' ? ' up-card--drop-before' : dropEdge === 'after' ? ' up-card--drop-after' : ''),
+      + (dropEdge === 'before' ? ' up-card--drop-before' : dropEdge === 'after' ? ' up-card--drop-after' : '')
+      + (trendHover || trendFocus ? ' up-card--trend-open' : ''),
     ref: cardRef,
     'data-account-id': account.id,
     'data-trend-placement': trendPlacement,
     style: trendMaxHeight === null ? undefined : { '--up-trend-max-height': trendMaxHeight + 'px' },
     onMouseEnter: updateTrendPlacement,
-    onFocus: updateTrendPlacement,
+    onMouseLeave: scheduleTrendHide,
+    onFocus: (event) => {
+      updateTrendPlacement()
+      setTrendFocus(typeof event.target.matches === 'function' && event.target.matches(':focus-visible'))
+    },
+    onBlur: (event) => {
+      if (event.currentTarget.contains(event.relatedTarget)) return
+      setTrendFocus(false)
+    },
     onDragLeave: (event) => { if (typeof props.onDragLeave === 'function') props.onDragLeave(event) },
     onDragOver: (event) => { if (typeof props.onDragOver === 'function') props.onDragOver(event) },
     onDrop: (event) => { if (typeof props.onDrop === 'function') props.onDrop(event) },
@@ -1744,7 +1786,10 @@ function AccountCard(props) {
             draggable: true,
             'aria-label': '拖动排序:' + account.name,
             title: '拖动排序,或聚焦后按上下方向键移动',
-            onDragStart: (event) => { if (typeof props.onDragStart === 'function') props.onDragStart(event) },
+            onDragStart: (event) => {
+              hideTrendHover()
+              if (typeof props.onDragStart === 'function') props.onDragStart(event)
+            },
             onDragEnd: (event) => { if (typeof props.onDragEnd === 'function') props.onDragEnd(event) },
             onKeyDown: (event) => { if (typeof props.onKeyDown === 'function') props.onKeyDown(event) },
           }, '⠿')
@@ -1771,9 +1816,20 @@ function AccountCard(props) {
         title: armed ? '再次点击确认删除;超时或其它操作后自动取消' : '删除该账号',
       }, armed ? '确认删除' : '删除'),
     ),
-    h('div', { className: 'up-card__row' }, h(ReadingView, { last: account.last })),
+    h('div', {
+      className: 'up-card__row up-card__reading',
+      onMouseEnter: openTrendHover,
+      onMouseLeave: scheduleTrendHide,
+    }, h(ReadingView, { last: account.last })),
     forecast !== null ? h(ForecastLine, { forecast }) : null,
-    h(TrendPopover, { accountName: account.name, reading, sequences: props.sequences || {}, notify }),
+    h(TrendPopover, {
+      accountName: account.name,
+      reading,
+      sequences: props.sequences || {},
+      notify,
+      onMouseEnter: clearTrendHideTimer,
+      onMouseLeave: scheduleTrendHide,
+    }),
   )
 }
 
@@ -2494,7 +2550,11 @@ function TrendPopover(props) {
       })
     })
   const detailSeq = detail ? sequences[detail.suffix] : null
-  return h('div', { className: 'up-trend' },
+  return h('div', {
+    className: 'up-trend',
+    onMouseEnter: (event) => { if (typeof props.onMouseEnter === 'function') props.onMouseEnter(event) },
+    onMouseLeave: (event) => { if (typeof props.onMouseLeave === 'function') props.onMouseLeave(event) },
+  },
     h('div', { className: 'up-trend__scroll' },
       charts.length > 0
         ? h('div', { className: 'up-trend__ranges' },
@@ -3307,6 +3367,7 @@ function UsagePanelApp() {
       busy: busy[account.id] === true,
       deleteArmed: armed === account.id,
       sortable: accounts.length > 1,
+      sorting: dragState !== null,
       dragging: dragState !== null && dragState.id === account.id,
       dropEdge: dragState !== null && dragState.overId === account.id
         ? (dragState.after ? 'after' : 'before')

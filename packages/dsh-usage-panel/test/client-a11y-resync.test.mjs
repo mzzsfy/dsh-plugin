@@ -153,6 +153,12 @@ test('P3-3 通知配置视图:严格 true 才算已配置,视图不携带明文�
   assert.equal(JSON.stringify(view).includes('hooks.test'), false)
 })
 
-test('P3-9 趋势浮层键盘可见:focus-within 规则存在(CSS 伪类无法在无渲染环境求值,锁定规则本身)', () => {
-  assert.match(source, /\.up-card:focus-within \.up-trend \{[^}]*visibility:\s*visible/)
+test('P3-9 趋势浮层可见性:读数区/键盘 focus-visible 可见,标题区悬停不触发', () => {
+  assert.match(source, /up-card--trend-open \.up-trend/)
+  assert.match(source, /up-card:has\(:focus-visible\) \.up-trend/)
+  assert.match(source, /\.up-card\.up-card--dragging \.up-trend \{ visibility:hidden/)
+  assert.match(source, /\.up-trend:focus-within/)
+  assert.doesNotMatch(source, /\.up-card:hover \.up-trend/)
+  assert.doesNotMatch(source, /\.up-card:focus-within \.up-trend/)
+  assert.match(source, /up-card__reading/)
 })

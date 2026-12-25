@@ -54,9 +54,152 @@ after(async () => {
   host?.kill()
 })
 
+async function hoverReading(card) {
+  await card.locator('.up-card__reading').hover()
+}
+
+async function waitTrendsHidden() {
+  await page.waitForFunction(() => [...document.querySelectorAll('.up-trend')]
+    .every((node) => getComputedStyle(node).visibility === 'hidden'), null, { timeout: 3000 })
+}
+
+async function resetHover() {
+  await page.evaluate(() => { document.activeElement?.blur() })
+  await page.mouse.move(1, 1)
+  await waitTrendsHidden()
+}
+
+async function focusFirstGripByKeyboard() {
+  await page.keyboard.press('Tab')
+  let focusedGrip = false
+  for (let index = 0; index < 80; index += 1) {
+    focusedGrip = await page.evaluate(() => document.activeElement?.classList.contains('up-grip') === true)
+    if (focusedGrip) break
+    await page.keyboard.press('Tab')
+  }
+  assert.equal(focusedGrip, true, '应能 Tab 聚焦到账号手柄')
+  const accountId = await page.evaluate(() => document.activeElement?.closest('.up-card')?.getAttribute('data-account-id'))
+  assert.ok(accountId, '聚焦手柄应位于账号卡内')
+  return page.locator('.up-card[data-account-id="' + accountId + '"]')
+}
+
+test('趋势弹层:仅悬停读数区触发,标题/操作区与拖拽手柄不触发,移入弹层可点击,离开后延迟隐藏', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  const trend = card.locator('.up-trend')
+  const header = card.locator('.up-card__row').first()
+  await resetHover()
+  // 标题区与拖拽手柄悬停不触发
+  await header.hover()
+  assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'hidden')
+  await card.locator('.up-btn').filter({ hasText: '刷新' }).first().hover()
+  assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'hidden', '操作按钮悬停不应打开弹层')
+  const handleBox = await card.locator('.up-grip').boundingBox()
+  await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2)
+  await page.waitForTimeout(80)
+  assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'hidden')
+  await page.mouse.down()
+  try {
+    assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'hidden', '手柄按下进入焦点不应打开弹层')
+  } finally {
+    await page.mouse.up()
+  }
+  // 读数区悬停才打开
+  await hoverReading(card)
+  await trend.waitFor({ state: 'visible' })
+  // 移入弹层并点击时间范围;离开读数区后的延迟保证指针能到达弹层
+  const ranges = trend.locator('.up-trend__ranges button')
+  await ranges.nth(1).click()
+  assert.equal(await ranges.nth(1).getAttribute('aria-pressed'), 'true')
+  await ranges.nth(0).click()
+  assert.equal(await ranges.nth(0).getAttribute('aria-pressed'), 'true')
+  // 点击后焦点留在弹层会按既有的 focus-within 规则保持显示;先失焦以验证离开读数区的延迟隐藏
+  await page.evaluate(() => { document.activeElement?.blur() })
+  // 离开读数区到标题区,延迟窗口内仍可见,超时后隐藏
+  await hoverReading(card)
+  const headerBox = await header.boundingBox()
+  await page.mouse.move(headerBox.x + 80, headerBox.y + headerBox.height / 2)
+  assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'visible', '离开读数区后应延迟隐藏以便移入弹层')
+  await trend.waitFor({ state: 'hidden', timeout: 2000 })
+  await resetHover()
+  assert.deepEqual(pageErrors, [])
+})
+
+test('趋势弹层:键盘 Tab 聚焦卡片控件仍可打开', async () => {
+  await resetHover()
+  const card = await focusFirstGripByKeyboard()
+  assert.equal(await card.locator('.up-grip').evaluate((node) => node.matches(':focus-visible')), true)
+  const trend = card.locator('.up-trend')
+  await trend.waitFor({ state: 'visible' })
+  let focusedTrend = false
+  for (let index = 0; index < 8; index += 1) {
+    await page.keyboard.press('Tab')
+    focusedTrend = await page.evaluate(() => document.activeElement?.closest('.up-trend') !== null)
+    if (focusedTrend) break
+  }
+  assert.equal(focusedTrend, true, '键盘焦点应可进入已展开的弹层')
+  await page.mouse.move(1, 1)
+  await page.waitForTimeout(400)
+  assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'visible', '焦点留在弹层内时保持可见')
+  await resetHover()
+  assert.deepEqual(pageErrors, [])
+})
+
+test('趋势弹层:从读数区右端经卡片外移入弹层仍可点击', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  const trend = card.locator('.up-trend')
+  await resetHover()
+  const points = await page.evaluate(() => {
+    const target = [...document.querySelectorAll('.up-card')].find((node) => node.querySelector('.up-trend'))
+    const reading = target.querySelector('.up-card__reading')
+    const trendNode = target.querySelector('.up-trend')
+    const cardBox = target.getBoundingClientRect()
+    const readingBox = reading.getBoundingClientRect()
+    const trendBox = trendNode.getBoundingClientRect()
+    return {
+      readingRight: [readingBox.right - 24, readingBox.top + readingBox.height / 2],
+      outside: [cardBox.right - 24, cardBox.bottom + 24],
+      popover: [trendBox.left + trendBox.width - 24, trendBox.top + 24],
+      cardWidth: cardBox.width,
+      popoverWidth: trendBox.width,
+    }
+  })
+  assert.ok(points.cardWidth > points.popoverWidth, '卡片宽度须大于弹层宽度以覆盖右端绕行路径')
+  await page.mouse.move(points.readingRight[0], points.readingRight[1])
+  await trend.waitFor({ state: 'visible' })
+  await page.mouse.move(points.outside[0], points.outside[1])
+  await page.mouse.move(points.popover[0], points.popover[1])
+  const ranges = trend.locator('.up-trend__ranges button')
+  await ranges.nth(1).click()
+  assert.equal(await ranges.nth(1).getAttribute('aria-pressed'), 'true')
+  await ranges.nth(0).click()
+  await resetHover()
+  assert.deepEqual(pageErrors, [])
+})
+
+test('趋势弹层:键盘聚焦手柄开始拖动时隐藏', async () => {
+  await resetHover()
+  const card = await focusFirstGripByKeyboard()
+  const trend = card.locator('.up-trend')
+  await trend.waitFor({ state: 'visible' })
+  const grip = card.locator('.up-grip')
+  await grip.evaluate((node) => {
+    node.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }))
+  })
+  await trend.waitFor({ state: 'hidden', timeout: 1000 })
+  assert.equal(await card.evaluate((node) => node.classList.contains('up-card--dragging')), true)
+  await hoverReading(card)
+  assert.equal(await trend.evaluate((node) => getComputedStyle(node).visibility), 'hidden', '拖动期间经过读数区不应打开弹层')
+  await grip.evaluate((node) => {
+    node.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: new DataTransfer() }))
+  })
+  await trend.waitFor({ state: 'visible', timeout: 1000 })
+  await resetHover()
+  assert.deepEqual(pageErrors, [])
+})
+
 test('余额多币种各自成图,标题按币种固定顺序', async () => {
   const card = page.locator('.up-card:has(.up-trend)').first()
-  await card.hover()
+  await hoverReading(card)
   const trend = card.locator('.up-trend')
   await trend.locator('.up-trend__chart').first().waitFor()
   await trend.waitFor({ state: 'visible' })
@@ -80,8 +223,8 @@ async function assertBridge(index, expectedBelow) {
   const cards = page.locator('.up-card:has(.up-trend)')
   const card = cards.nth(index)
   // 先移出面板,确保上一张卡的弹层已收起,避免其遮挡下一张卡
-  await page.mouse.move(1, 1)
-  await card.hover()
+  await resetHover()
+  await hoverReading(card)
   const trend = card.locator('.up-trend')
   await trend.waitFor({ state: 'visible' })
   const gapPoint = await page.evaluate((cardIndex) => {
@@ -153,8 +296,8 @@ test('末尾卡向上弹层:指针跨过卡片与弹层间隙时弹层不消失,
 
 test('趋势图时间范围:默认 24 小时,切换 7 天后重绘更长的历史', async () => {
   const card = page.locator('.up-card:has(.up-trend)').first()
-  await page.mouse.move(1, 1)
-  await card.hover()
+  await resetHover()
+  await hoverReading(card)
   const trend = card.locator('.up-trend')
   await trend.waitFor({ state: 'visible' })
   const buttons = trend.locator('.up-trend__ranges button')
@@ -187,8 +330,8 @@ test('趋势图时间范围:默认 24 小时,切换 7 天后重绘更长的历�
 
 test('趋势图键盘浏览:聚焦后显示采样点提示,方向键切换前一点', async () => {
   const card = page.locator('.up-card:has(.up-trend)').first()
-  await page.mouse.move(1, 1)
-  await card.hover()
+  await resetHover()
+  await hoverReading(card)
   const chart = card.locator('.up-trend .up-chart').first()
   await chart.waitFor({ state: 'visible' })
   assert.equal(await chart.getAttribute('tabindex'), '0')
@@ -209,8 +352,8 @@ test('趋势图键盘浏览:聚焦后显示采样点提示,方向键切换前一
 
 test('趋势图变化量视图:悬停提示采样间隔,差值不按间隔归一', async () => {
   const card = page.locator('.up-card:has(.up-trend)').first()
-  await page.mouse.move(1, 1)
-  await card.hover()
+  await resetHover()
+  await hoverReading(card)
   const trend = card.locator('.up-trend')
   await trend.waitFor({ state: 'visible' })
   const modes = trend.locator('.up-trend__modes button')
@@ -240,7 +383,7 @@ test('趋势图变化量视图:悬停提示采样间隔,差值不按间隔归一
 test('趋势图标注通知阈值,阈值落在纵轴范围内时绘制虚线', async () => {
   const card = page.locator('.up-card:has(.up-trend)').first()
   await page.mouse.move(1, 1)
-  await card.hover()
+  await hoverReading(card)
   const trend = card.locator('.up-trend')
   await trend.waitFor({ state: 'visible' })
   const stat = trend.locator('.up-trend__threshold').first()
