@@ -2,6 +2,7 @@
 // 无 IO 与 npm 依赖,host 半区与单测共用;时间经参数注入。
 
 import { normalizeCurrency } from './currency.mjs'
+import { POLL_INTERVAL_SEC } from './poller.mjs'
 
 export const DEFAULT_QUOTA_THRESHOLD_PCT = 90
 export const PROJECTION_CAPACITY = 20
@@ -11,6 +12,26 @@ export const WEBHOOK_TIMEOUT_MS = 10 * 1000
 // 轮转判定容差:远小于最短真实窗口量级,远大于服务端毫秒级抖动;
 // 容差内视为同窗口静默跟随
 export const RESET_DRIFT_TOLERANCE_MS = 60 * 1000
+const MINUTE_MS = 60 * 1000
+const HOUR_MS = 60 * MINUTE_MS
+// 斜率告警周期档位:每档独立阈值,按实际采样跨度折算到该周期
+export const SLOPE_WINDOW_MS = { '10m': 10 * MINUTE_MS, '1h': HOUR_MS }
+export const SLOPE_WINDOW_LABELS = { '10m': '10分钟', '1h': '1小时' }
+export const SLOPE_WINDOW_KEYS = ['10m', '1h']
+// 基线距目标时刻的容差:不超过一次轮询间隔,更旧的基线视为采样不足
+export const SLOPE_BASELINE_TOLERANCE_MS = POLL_INTERVAL_SEC * 1000
+const SLOPE_MAX_WINDOW_MS = Math.max(...SLOPE_WINDOW_KEYS.map((key) => SLOPE_WINDOW_MS[key]))
+const SLOPE_SAMPLE_RETENTION_MS = SLOPE_MAX_WINDOW_MS + SLOPE_BASELINE_TOLERANCE_MS
+// 常规采样点数的倍数兜底,防异常高频刷新把样本无限写入账号配置
+const SLOPE_SAMPLE_CAP = Math.ceil(SLOPE_SAMPLE_RETENTION_MS / SLOPE_BASELINE_TOLERANCE_MS) * 4
+const SLOPE_DISPLAY_DECIMALS = 2
+const SLOPE_DISPLAY_FACTOR = 10 ** SLOPE_DISPLAY_DECIMALS
+const QUOTA_SLOPE_FIELDS = { '10m': 'quotaSlope10mPct', '1h': 'quotaSlope1hPct' }
+const BALANCE_SLOPE_FIELDS = { '10m': 'balanceSlope10m', '1h': 'balanceSlope1h' }
+const SLOPE_CONFIG_FIELDS = [
+  ...Object.values(QUOTA_SLOPE_FIELDS),
+  ...Object.values(BALANCE_SLOPE_FIELDS),
+]
 
 // 读数转数值:null/undefined/空串/布尔视为缺失(NaN),避免 Number(null)/Number('') 变 0
 function finiteNumber(value) {
@@ -25,12 +46,18 @@ function finiteNumber(value) {
 export const KIND_QUOTA = 'quota'
 export const KIND_BALANCE = 'balance'
 export const KIND_RESET = 'reset'
-// 全局通知默认值:默认关闭,余额阈值未配置即不评估。
+export const KIND_SLOPE_QUOTA = 'quota-slope'
+export const KIND_SLOPE_BALANCE = 'balance-slope'
+// 全局通知默认值:默认关闭,阈值/斜率未配置即不评估。
 export function defaultNotifySettings() {
   return {
     enabled: false,
     quotaThresholdPct: DEFAULT_QUOTA_THRESHOLD_PCT,
     balanceThreshold: null,
+    quotaSlope10mPct: null,
+    quotaSlope1hPct: null,
+    balanceSlope10m: null,
+    balanceSlope1h: null,
     resetNotice: true,
     toast: true,
     webhookUrl: '',
@@ -39,7 +66,15 @@ export function defaultNotifySettings() {
 }
 
 // 账号可覆盖的字段:通道与总开关全局统一,账号仅覆盖规则本体。
-const ACCOUNT_OVERRIDE_KEYS = ['quotaThresholdPct', 'balanceThreshold', 'resetNotice']
+const ACCOUNT_OVERRIDE_KEYS = [
+  'quotaThresholdPct',
+  'balanceThreshold',
+  'quotaSlope10mPct',
+  'quotaSlope1hPct',
+  'balanceSlope10m',
+  'balanceSlope1h',
+  'resetNotice',
+]
 
 // 字段级合并:账号 notify 仅覆盖其设置的键,其余继承全局。
 export function mergeAccountOverride(globalSettings, accountNotify) {
@@ -54,10 +89,36 @@ export function mergeAccountOverride(globalSettings, accountNotify) {
 
 // 账号沿触发状态:窗口按 label 建基线,余额按币种独立武装;plain object 便于 JSON 持久化。
 export function createNotifyState() {
-  return { windows: {}, balanceArmed: {} }
+  return { windows: {}, balanceArmed: {}, balanceSlope: {} }
 }
 
-// 沿触发状态读侧归一:形态异常回新状态,窗口条目仅保留三字段防脏数据扩散。
+function normalizeSlopeArmed(raw) {
+  const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const armed = {}
+  for (const key of SLOPE_WINDOW_KEYS) armed[key] = source[key] !== false
+  return armed
+}
+
+function normalizeSlopeSamples(raw) {
+  if (!Array.isArray(raw)) return []
+  const byTime = new Map()
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    if (typeof item.t !== 'number' || !Number.isFinite(item.t)) continue
+    const value = finiteNumber(item.v)
+    if (!Number.isFinite(value)) continue
+    byTime.set(item.t, { t: item.t, v: value })
+  }
+  const samples = [...byTime.values()].sort((left, right) => left.t - right.t)
+  return samples.length > SLOPE_SAMPLE_CAP ? samples.slice(samples.length - SLOPE_SAMPLE_CAP) : samples
+}
+
+function normalizeSlopeEntry(raw) {
+  const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  return { armed: normalizeSlopeArmed(source.armed), samples: normalizeSlopeSamples(source.samples) }
+}
+
+// 沿触发状态读侧归一:形态异常回新状态,窗口条目仅保留白名单字段防脏数据扩散。
 export function normalizeNotifyState(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return createNotifyState()
   const state = createNotifyState()
@@ -76,6 +137,14 @@ export function normalizeNotifyState(raw) {
       // peak=null 是"无峰值"语义,不得经 Number(null) 伪装成 0
       peak: entry.peak === null || entry.peak === undefined ? null : (Number.isFinite(finiteNumber(entry.peak)) ? finiteNumber(entry.peak) : null),
       armed: entry.armed !== false,
+      slopeArmed: normalizeSlopeArmed(entry.slopeArmed),
+      samples: normalizeSlopeSamples(entry.samples),
+    }
+  }
+  const balanceSlope = raw.balanceSlope
+  if (balanceSlope !== null && typeof balanceSlope === 'object' && !Array.isArray(balanceSlope)) {
+    for (const currency of Object.keys(balanceSlope)) {
+      state.balanceSlope[normalizeCurrency(currency)] = normalizeSlopeEntry(balanceSlope[currency])
     }
   }
   return state
@@ -91,22 +160,89 @@ function windowRotated(prevResetsAt, resetsAt) {
   return !(Number.isFinite(driftMs) && driftMs < RESET_DRIFT_TOLERANCE_MS)
 }
 
-// 沿触发评估:刷新读数越过逻辑点(阈值穿越/窗口重置)时产出事件,返回新状态不改入参。
+// 沿触发评估:刷新读数越过逻辑点(阈值穿越/斜率越阈/窗口重置)时产出事件,返回新状态不改入参。
 // 仅在 last.ok 时由 host 调用;reading 缺失按无读数处理。
 export function evaluateAccount({ account, rule, state, seq, ts }) {
   const events = []
   const reading = account.last && account.last.reading ? account.last.reading : null
+  const base = normalizeNotifyState(state)
   const next = createNotifyState()
-  next.balanceArmed = { ...state.balanceArmed }
+  next.balanceArmed = { ...base.balanceArmed }
+  next.balanceSlope = { ...base.balanceSlope }
   if (reading === null) return { events, state: next }
-  if (reading.kind === 'quota') evaluateQuota({ account, rule, state, reading, events, next })
-  if (reading.kind === 'balance') evaluateBalance({ account, rule, state, reading, events, next })
+  if (reading.kind === 'quota') evaluateQuota({ account, rule, state: base, reading, events, next, ts })
+  if (reading.kind === 'balance') evaluateBalance({ account, rule, state: base, reading, events, next, ts })
   return { events: events.map((event, index) => buildNotifyEvent(event, seq + index, ts)), state: next }
+}
+
+function slopeThresholdOf(rule, field) {
+  if (rule === null || typeof rule !== 'object') return null
+  const value = finiteNumber(rule[field])
+  return Number.isFinite(value) && value > 0 ? value : null
+}
+
+function roundSlopeValue(value) {
+  return Math.round(value * SLOPE_DISPLAY_FACTOR) / SLOPE_DISPLAY_FACTOR
+}
+
+// 追加样本:丢弃保留期外与不早于当前时刻的旧样本(同刻覆盖/时钟回拨),按时间排序并限长。
+function appendSlopeSample(samples, ts, value) {
+  const earliest = ts - SLOPE_SAMPLE_RETENTION_MS
+  const next = samples.filter((sample) => sample.t >= earliest && sample.t < ts)
+  next.push({ t: ts, v: value })
+  next.sort((left, right) => left.t - right.t)
+  return next.length > SLOPE_SAMPLE_CAP ? next.slice(next.length - SLOPE_SAMPLE_CAP) : next
+}
+
+// 周期变化量:取不晚于目标时刻的最近样本作基线,按实际采样跨度折算到周期;
+// 基线距目标超过轮询容差或当前样本不在评估时刻返回 null(不评估)。
+function slopeChangeOf(samples, ts, windowMs) {
+  const target = ts - windowMs
+  let baseline = null
+  for (const sample of samples) {
+    if (sample.t > target) break
+    baseline = sample
+  }
+  if (baseline === null) return null
+  if (target - baseline.t > SLOPE_BASELINE_TOLERANCE_MS) return null
+  const current = samples[samples.length - 1]
+  if (current === undefined || current.t !== ts) return null
+  const span = ts - baseline.t
+  if (!(span > 0)) return null
+  return ((current.v - baseline.v) / span) * windowMs
+}
+
+function evaluateQuotaSlope({ account, label, rule, samples, ts, slopeArmed, events }) {
+  for (const key of SLOPE_WINDOW_KEYS) {
+    const threshold = slopeThresholdOf(rule, QUOTA_SLOPE_FIELDS[key])
+    if (threshold === null) {
+      slopeArmed[key] = true
+      continue
+    }
+    const change = slopeChangeOf(samples, ts, SLOPE_WINDOW_MS[key])
+    if (change === null) continue
+    const value = roundSlopeValue(change)
+    if (value > threshold) {
+      if (!slopeArmed[key]) continue
+      slopeArmed[key] = false
+      const windowLabel = SLOPE_WINDOW_LABELS[key]
+      events.push({
+        kind: KIND_SLOPE_QUOTA,
+        accountId: account.id,
+        accountName: account.name,
+        label,
+        detail: { value, threshold, window: key },
+        text: '[dsh] ' + account.name + ' ' + label + '窗口近' + windowLabel + '用量上升 ' + value + ' 个百分点(阈值 ' + threshold + ' 个百分点)',
+      })
+    } else {
+      slopeArmed[key] = true
+    }
+  }
 }
 
 // 窗口评估顺序:重置检测(重建基线并 re-arm)-> 峰值更新 -> 阈值判断。
 // 基线以旧状态为底合并:上游偶发少返回某窗口时保留其基线,重现不误判新窗口。
-function evaluateQuota({ account, rule, state, reading, events, next }) {
+function evaluateQuota({ account, rule, state, reading, events, next, ts }) {
   next.windows = { ...state.windows }
   for (const window of reading.windows || []) {
     const label = String(window.label || '')
@@ -120,6 +256,8 @@ function evaluateQuota({ account, rule, state, reading, events, next }) {
     const resetsAt = incomingResetsAt === null && prev !== null ? prevResetsAt : incomingResetsAt
     let armed = prev === null ? true : prev.armed !== false
     let peak = prev === null ? null : prev.peak
+    let slopeArmed = prev === null ? normalizeSlopeArmed(undefined) : { ...prev.slopeArmed }
+    let samples = prev === null ? [] : prev.samples.slice()
     // 窗口轮转:两侧都有值时比较数值漂移;旧基线缺失而本次恢复值时按疑似轮转重新武装
     const rotated = prev !== null && resetsAt !== null &&
       (prevResetsAt === null || (prevResetsAt !== resetsAt && windowRotated(prevResetsAt, resetsAt)))
@@ -136,6 +274,8 @@ function evaluateQuota({ account, rule, state, reading, events, next }) {
       }
       armed = true
       peak = null
+      slopeArmed = normalizeSlopeArmed(undefined)
+      samples = []
     }
     if (Number.isFinite(utilization)) {
       peak = peak === null ? utilization : Math.max(peak, utilization)
@@ -150,8 +290,10 @@ function evaluateQuota({ account, rule, state, reading, events, next }) {
           text: '[dsh] ' + account.name + ' ' + label + '窗口用量达 ' + Math.round(utilization) + '%(阈值 ' + rule.quotaThresholdPct + '%)',
         })
       }
+      samples = appendSlopeSample(samples, ts, utilization)
+      evaluateQuotaSlope({ account, label, rule, samples, ts, slopeArmed, events })
     }
-    next.windows[label] = { resetsAt, peak, armed }
+    next.windows[label] = { resetsAt, peak, armed, slopeArmed, samples }
   }
 }
 
@@ -165,10 +307,10 @@ function availableOf(entry) {
 }
 
 // 余额评估:每个币种独立累计可用额并沿触发,币种顺序不影响事件与武装状态。
-function evaluateBalance({ account, rule, state, reading, events, next }) {
-  if (rule.balanceThreshold === null || rule.balanceThreshold === undefined) return
-  const threshold = finiteNumber(rule.balanceThreshold)
-  if (!Number.isFinite(threshold)) return
+function evaluateBalance({ account, rule, state, reading, events, next, ts }) {
+  const threshold = rule.balanceThreshold === null || rule.balanceThreshold === undefined
+    ? null
+    : finiteNumber(rule.balanceThreshold)
   const amounts = new Map()
   for (const entry of Array.isArray(reading.entries) ? reading.entries : []) {
     if (!entry) continue
@@ -178,22 +320,53 @@ function evaluateBalance({ account, rule, state, reading, events, next }) {
     amounts.set(currency, (amounts.get(currency) || 0) + available)
   }
   for (const [currency, available] of [...amounts.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    const wasArmed = state.balanceArmed[currency] !== false
-    let armed = wasArmed
-    if (armed && available <= threshold) {
-      armed = false
-      events.push({
-        kind: KIND_BALANCE,
-        accountId: account.id,
-        accountName: account.name,
-        label: null,
-        detail: { value: available, threshold, currency },
-        text: '[dsh] ' + account.name + ' 余额 ' + available + ' ' + currency + ',低于阈值 ' + threshold + ' ' + currency,
-      })
-    } else if (available > threshold) {
-      armed = true
+    if (Number.isFinite(threshold)) {
+      const wasArmed = state.balanceArmed[currency] !== false
+      let armed = wasArmed
+      if (armed && available <= threshold) {
+        armed = false
+        events.push({
+          kind: KIND_BALANCE,
+          accountId: account.id,
+          accountName: account.name,
+          label: null,
+          detail: { value: available, threshold, currency },
+          text: '[dsh] ' + account.name + ' 余额 ' + available + ' ' + currency + ',低于阈值 ' + threshold + ' ' + currency,
+        })
+      } else if (available > threshold) {
+        armed = true
+      }
+      next.balanceArmed[currency] = armed
     }
-    next.balanceArmed[currency] = armed
+    const previous = state.balanceSlope[currency] || { armed: normalizeSlopeArmed(undefined), samples: [] }
+    const slopeArmed = { ...previous.armed }
+    const samples = appendSlopeSample(previous.samples, ts, available)
+    for (const key of SLOPE_WINDOW_KEYS) {
+      const slopeThreshold = slopeThresholdOf(rule, BALANCE_SLOPE_FIELDS[key])
+      if (slopeThreshold === null) {
+        slopeArmed[key] = true
+        continue
+      }
+      const change = slopeChangeOf(samples, ts, SLOPE_WINDOW_MS[key])
+      if (change === null) continue
+      const drop = roundSlopeValue(-change)
+      if (drop > slopeThreshold) {
+        if (!slopeArmed[key]) continue
+        slopeArmed[key] = false
+        const windowLabel = SLOPE_WINDOW_LABELS[key]
+        events.push({
+          kind: KIND_SLOPE_BALANCE,
+          accountId: account.id,
+          accountName: account.name,
+          label: null,
+          detail: { value: drop, threshold: slopeThreshold, currency, window: key },
+          text: '[dsh] ' + account.name + ' 余额近' + windowLabel + '下降 ' + drop + ' ' + currency + '(阈值 ' + slopeThreshold + ' ' + currency + ')',
+        })
+      } else {
+        slopeArmed[key] = true
+      }
+    }
+    next.balanceSlope[currency] = { armed: slopeArmed, samples }
   }
 }
 
@@ -314,7 +487,7 @@ function isValidWebhookUrl(value) {
 // 全局通知配置写侧校验:顶层键白名单,值域内即归一通过。
 export function validateNotifyPatch(patch) {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return { ok: false, reason: '补丁须为对象' }
-  const known = ['enabled', 'quotaThresholdPct', 'balanceThreshold', 'resetNotice', 'toast', 'webhookUrl', 'imTargets']
+  const known = ['enabled', 'quotaThresholdPct', 'balanceThreshold', ...SLOPE_CONFIG_FIELDS, 'resetNotice', 'toast', 'webhookUrl', 'imTargets']
   for (const key of Object.keys(patch)) {
     if (known.indexOf(key) < 0) return { ok: false, reason: '未知配置项: ' + key }
   }
@@ -332,6 +505,14 @@ export function validateNotifyPatch(patch) {
     const value = patch.balanceThreshold
     if (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)) return { ok: false, reason: 'balanceThreshold 须为非负数值或 null' }
     next.balanceThreshold = value
+  }
+  for (const key of SLOPE_CONFIG_FIELDS) {
+    if (!(key in patch)) continue
+    const value = patch[key]
+    if (value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+      return { ok: false, reason: key + ' 须为正数或 null' }
+    }
+    next[key] = value
   }
   if ('resetNotice' in patch) {
     if (typeof patch.resetNotice !== 'boolean') return { ok: false, reason: 'resetNotice 须为布尔' }
@@ -378,6 +559,11 @@ export function normalizeAccountNotify(raw) {
   if ('balanceThreshold' in source) {
     const value = source.balanceThreshold
     if (value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)) result.balanceThreshold = value
+  }
+  for (const key of SLOPE_CONFIG_FIELDS) {
+    if (!(key in source)) continue
+    const value = source[key]
+    if (value === null || (typeof value === 'number' && Number.isFinite(value) && value > 0)) result[key] = value
   }
   if ('resetNotice' in source && typeof source.resetNotice === 'boolean') result.resetNotice = source.resetNotice
   return result
@@ -466,10 +652,19 @@ export function resolvedNotifySettings(raw) {
   const balance = source.balanceThreshold === null || source.balanceThreshold === undefined
     ? null
     : finiteNumber(source.balanceThreshold)
+  const slopeThreshold = (key) => {
+    if (source[key] === null || source[key] === undefined) return null
+    const value = finiteNumber(source[key])
+    return Number.isFinite(value) && value > 0 ? value : null
+  }
   return {
     enabled: bool(source.enabled, fallback.enabled),
     quotaThresholdPct: Number.isFinite(pct) && pct > 0 && pct <= PERCENT_BASE ? pct : fallback.quotaThresholdPct,
     balanceThreshold: Number.isFinite(balance) && balance >= 0 ? balance : null,
+    quotaSlope10mPct: slopeThreshold('quotaSlope10mPct'),
+    quotaSlope1hPct: slopeThreshold('quotaSlope1hPct'),
+    balanceSlope10m: slopeThreshold('balanceSlope10m'),
+    balanceSlope1h: slopeThreshold('balanceSlope1h'),
     resetNotice: bool(source.resetNotice, fallback.resetNotice),
     toast: bool(source.toast, fallback.toast),
     webhookUrl: typeof source.webhookUrl === 'string' ? source.webhookUrl : '',
@@ -484,6 +679,10 @@ export function publicNotify(resolved) {
     enabled: resolved.enabled,
     quotaThresholdPct: resolved.quotaThresholdPct,
     balanceThreshold: resolved.balanceThreshold,
+    quotaSlope10mPct: resolved.quotaSlope10mPct,
+    quotaSlope1hPct: resolved.quotaSlope1hPct,
+    balanceSlope10m: resolved.balanceSlope10m,
+    balanceSlope1h: resolved.balanceSlope1h,
     resetNotice: resolved.resetNotice,
     toast: resolved.toast,
     imTargets: resolved.imTargets,

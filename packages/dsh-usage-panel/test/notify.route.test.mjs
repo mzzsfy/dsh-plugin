@@ -137,6 +137,47 @@ test('评估接线: 全局通知关闭时查询不产生事件', async () => {
   }
 })
 
+test('评估接线: 斜率阈值经设置生效, 10 分钟升幅超阈进入投影', async () => {
+  // Given 通知启用且配置 10 分钟用量斜率阈值, 账号首轮利用率 10%
+  const { ctx, routes } = makeCtx({
+    settingsValue: { notify: { enabled: true, quotaThresholdPct: 100, quotaSlope10mPct: 10 } },
+  })
+  apply(ctx)
+  const originalFetch = globalThis.fetch
+  const originalNow = Date.now
+  const base = originalNow()
+  let utilization = 10
+  globalThis.fetch = async () => ({
+    ok: true,
+    text: async () => JSON.stringify({
+      limits: [{ detail: { limit: 100, remaining: 100 - utilization, resetTime: 'T1' } }],
+      usage: { limit: 200, remaining: 150, resetTime: 'T2' },
+    }),
+  })
+  try {
+    await saveKimiAccount(routes)
+    Date.now = () => base
+    await call(routes, '/api/usage-panel/query', makeReq('POST', { id: 'acct-1' }))
+    // When 10 分钟后利用率升到 25%
+    utilization = 25
+    Date.now = () => base + 10 * 60 * 1000
+    const queryRes = await call(routes, '/api/usage-panel/query', makeReq('POST', { id: 'acct-1' }))
+    // Then 查询成功且投影中出现 5 小时窗的斜率事件
+    assert.equal(queryRes.status, 200)
+    assert.equal(queryRes.payload.ok, true)
+    const notifyRes = await call(routes, '/api/usage-panel/notifications', makeReq('GET'))
+    assert.equal(notifyRes.payload.units.length, 1)
+    const event = notifyRes.payload.units[0]
+    assert.equal(event.kind, 'quota-slope')
+    assert.equal(event.label, '5小时')
+    assert.equal(event.detail.value, 15)
+    assert.equal(event.detail.window, '10m')
+  } finally {
+    globalThis.fetch = originalFetch
+    Date.now = originalNow
+  }
+})
+
 test('评估接线: custom 账号 extract 规则驱动 balance 读数全链路(分发/评估/历史)', async () => {
   // Given 通知启用且余额阈值 50;custom 账号 extract.remaining 指向响应字段,值 30 越阈
   const { ctx, routes } = makeCtx({ settingsValue: { notify: { enabled: true, balanceThreshold: 50 } } })
@@ -323,6 +364,61 @@ test('账号保存: notify 覆盖字段归一, 非法键剔除', async () => {
   assert.deepEqual(res.payload.accounts[0].notify, { quotaThresholdPct: 70 })
 })
 
+test('账号保存: notify 斜率覆盖字段归一, 非法值剔除', async () => {
+  // Given 带合法与非法斜率覆盖字段的账号
+  const { ctx, routes } = makeCtx({ settingsValue: NOTIFY_ON })
+  apply(ctx)
+  // When 保存
+  const res = await call(routes, '/api/usage-panel/accounts', makeReq('POST', {
+    accounts: [{
+      id: 'acct-slope',
+      name: '账号S',
+      type: 'kimi',
+      apiKey: 'sk-test',
+      notify: { quotaSlope10mPct: 8, quotaSlope1hPct: 0, balanceSlope10m: null, balanceSlope1h: 'x' },
+    }],
+  }))
+  // Then 仅保留值域合法的斜率覆盖键
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.payload.accounts[0].notify, { quotaSlope10mPct: 8, balanceSlope10m: null })
+})
+
+test('notify-config: 斜率阈值字段参与 GET/POST 读写与校验', async () => {
+  // Given 通知启用、斜率字段未配置
+  const { ctx, routes } = makeCtx({ settingsValue: { notify: { enabled: true } } })
+  apply(ctx)
+  // When 读取通知配置
+  const before = await call(routes, '/api/usage-panel/notify-config', makeReq('GET'))
+  // Then 四字段默认 null
+  assert.equal(before.payload.notify.quotaSlope10mPct, null)
+  assert.equal(before.payload.notify.quotaSlope1hPct, null)
+  assert.equal(before.payload.notify.balanceSlope10m, null)
+  assert.equal(before.payload.notify.balanceSlope1h, null)
+  // When 提交越界斜率阈值
+  const bad = await call(routes, '/api/usage-panel/notify-config', makeReq('POST', { quotaSlope10mPct: 0 }))
+  // Then 拒绝
+  assert.equal(bad.status, 400)
+  // When 提交合法斜率阈值
+  const good = await call(routes, '/api/usage-panel/notify-config', makeReq('POST', {
+    quotaSlope10mPct: 5,
+    quotaSlope1hPct: 20,
+    balanceSlope10m: 3,
+    balanceSlope1h: 10,
+  }))
+  assert.equal(good.status, 200)
+  const after = await call(routes, '/api/usage-panel/notify-config', makeReq('GET'))
+  assert.equal(after.payload.notify.quotaSlope10mPct, 5)
+  assert.equal(after.payload.notify.quotaSlope1hPct, 20)
+  assert.equal(after.payload.notify.balanceSlope10m, 3)
+  assert.equal(after.payload.notify.balanceSlope1h, 10)
+  // When 显式写 null 清除
+  const cleared = await call(routes, '/api/usage-panel/notify-config', makeReq('POST', { quotaSlope1hPct: null }))
+  // Then 该字段回到未启用, 其余字段保留
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.payload.notify.quotaSlope1hPct, null)
+  assert.equal(cleared.payload.notify.balanceSlope1h, 10)
+})
+
 test('沿触发状态持久化: 查询后账号携带 notifyState, 再次 GET accounts 可见', async () => {
   // Given 通知启用且已保存账号
   const { ctx, routes } = makeCtx({ settingsValue: NOTIFY_ON })
@@ -338,6 +434,8 @@ test('沿触发状态持久化: 查询后账号携带 notifyState, 再次 GET ac
     const account = res.payload.accounts[0]
     assert.ok(account.notifyState && account.notifyState.windows)
     assert.equal(account.notifyState.windows['5小时'].armed, false)
+    assert.equal(account.notifyState.windows['5小时'].samples.length, 1, '斜率采样随账号状态持久化')
+    assert.deepEqual(account.notifyState.windows['5小时'].slopeArmed, { '10m': true, '1h': true })
   } finally {
     globalThis.fetch = original
   }

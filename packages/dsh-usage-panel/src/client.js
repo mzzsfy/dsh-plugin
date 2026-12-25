@@ -1734,6 +1734,8 @@ function draftFromAccount(account) {
     baseUrl: '', apiKey: '', apiSecret: '', hasSecret: false,
     url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
     notifyQuota: '', notifyBalance: '', notifyReset: '',
+    notifyQuotaSlope10m: '', notifyQuotaSlope1h: '',
+    notifyBalanceSlope10m: '', notifyBalanceSlope1h: '',
   }
   if (!account) return empty
   const custom = account.custom || {}
@@ -1756,6 +1758,10 @@ function draftFromAccount(account) {
     notifyQuota: notify.quotaThresholdPct === undefined ? '' : String(notify.quotaThresholdPct),
     notifyBalance: notify.balanceThreshold === undefined || notify.balanceThreshold === null ? '' : String(notify.balanceThreshold),
     notifyReset: notify.resetNotice === true ? 'on' : notify.resetNotice === false ? 'off' : '',
+    notifyQuotaSlope10m: notify.quotaSlope10mPct === undefined || notify.quotaSlope10mPct === null ? '' : String(notify.quotaSlope10mPct),
+    notifyQuotaSlope1h: notify.quotaSlope1hPct === undefined || notify.quotaSlope1hPct === null ? '' : String(notify.quotaSlope1hPct),
+    notifyBalanceSlope10m: notify.balanceSlope10m === undefined || notify.balanceSlope10m === null ? '' : String(notify.balanceSlope10m),
+    notifyBalanceSlope1h: notify.balanceSlope1h === undefined || notify.balanceSlope1h === null ? '' : String(notify.balanceSlope1h),
   }
 }
 
@@ -1766,6 +1772,14 @@ function parseJsonField(text, fieldName) {
     throw new Error(fieldName + ' 必须是 JSON 对象')
   }
   return parsed
+}
+
+// 斜率覆盖字段:空串继承全局,值域与 host 写侧一致(正数)
+function slopeOverrideOf(text, label) {
+  if (typeof text !== 'string' || text.trim().length === 0) return undefined
+  const value = Number(text)
+  if (!Number.isFinite(value) || value <= 0) throw new Error(label + '须为正数值')
+  return value
 }
 
 function buildAccountFromDraft(draft, savedType) {
@@ -1808,6 +1822,15 @@ function buildAccountFromDraft(draft, savedType) {
     notifyOverride.balanceThreshold = balance
   }
   if (draft.notifyReset === 'on' || draft.notifyReset === 'off') notifyOverride.resetNotice = draft.notifyReset === 'on'
+  for (const [key, text, label] of [
+    ['quotaSlope10mPct', draft.notifyQuotaSlope10m, '10分钟用量上升阈值'],
+    ['quotaSlope1hPct', draft.notifyQuotaSlope1h, '1小时用量上升阈值'],
+    ['balanceSlope10m', draft.notifyBalanceSlope10m, '10分钟余额下降阈值'],
+    ['balanceSlope1h', draft.notifyBalanceSlope1h, '1小时余额下降阈值'],
+  ]) {
+    const value = slopeOverrideOf(text, label)
+    if (value !== undefined) notifyOverride[key] = value
+  }
   if (Object.keys(notifyOverride).length > 0) account.notify = notifyOverride
   return account
 }
@@ -1960,6 +1983,40 @@ function AccountForm(props) {
         h('label', { className: 'up-field__label', title: '覆盖全局的窗口重置通知开关' }, '窗口重置通知'),
         h('select', { value: draft.notifyReset, onChange: (e) => patch({ notifyReset: e.target.value }) },
           NOTIFY_TRISTATE.map((item) => h('option', { key: item.value, value: item.value }, item.label))),
+      ),
+      h('div', { className: 'up-grid' },
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号额度窗口利用率在约 10 分钟内上升超过此百分点时通知;留空继承全局' }, '10分钟用量上升(百分点)'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyQuotaSlope10m,
+            onChange: (e) => patch({ notifyQuotaSlope10m: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号额度窗口利用率在约 1 小时内上升超过此百分点时通知;留空继承全局' }, '1小时用量上升(百分点)'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyQuotaSlope1h,
+            onChange: (e) => patch({ notifyQuotaSlope1h: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号任一币种可用余额在约 10 分钟内下降超过此金额时通知;留空继承全局' }, '10分钟余额下降'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyBalanceSlope10m,
+            onChange: (e) => patch({ notifyBalanceSlope10m: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
+        h('div', { className: 'up-field' },
+          h('label', { className: 'up-field__label', title: '该账号任一币种可用余额在约 1 小时内下降超过此金额时通知;留空继承全局' }, '1小时余额下降'),
+          h('input', {
+            type: 'number', min: 0, step: 'any',
+            value: draft.notifyBalanceSlope1h,
+            onChange: (e) => patch({ notifyBalanceSlope1h: e.target.value }),
+            placeholder: '留空继承全局',
+          })),
       ),
     ),
     error !== null ? h('div', { className: 'up-notice up-notice--error' }, error) : null,
@@ -2449,6 +2506,10 @@ function NotifyConfigCard(props) {
   const [webhookUrl, setWebhookUrl] = useState('')
   const [quotaPct, setQuotaPct] = useState('')
   const [balanceThreshold, setBalanceThreshold] = useState('')
+  const [quotaSlope10m, setQuotaSlope10m] = useState('')
+  const [quotaSlope1h, setQuotaSlope1h] = useState('')
+  const [balanceSlope10m, setBalanceSlope10m] = useState('')
+  const [balanceSlope1h, setBalanceSlope1h] = useState('')
   const [imBotIdDraft, setImBotIdDraft] = useState('')
   const [imCatalog, setImCatalog] = useState(null)
   const [imBusy, setImBusy] = useState(false)
@@ -2503,6 +2564,37 @@ function NotifyConfigCard(props) {
     }
     api('/api/usage-panel/notify-config', { method: 'POST', body: JSON.stringify(part) })
       .then((res) => { apply(res); setQuotaPct(''); setBalanceThreshold('') })
+      .catch(fail)
+  }
+  function resetSlopeDrafts() {
+    setQuotaSlope10m('')
+    setQuotaSlope1h('')
+    setBalanceSlope10m('')
+    setBalanceSlope1h('')
+  }
+  function saveSlopes() {
+    const part = {}
+    if (quotaSlope10m.trim().length > 0) part.quotaSlope10mPct = Number(quotaSlope10m)
+    if (quotaSlope1h.trim().length > 0) part.quotaSlope1hPct = Number(quotaSlope1h)
+    if (balanceSlope10m.trim().length > 0) part.balanceSlope10m = Number(balanceSlope10m)
+    if (balanceSlope1h.trim().length > 0) part.balanceSlope1h = Number(balanceSlope1h)
+    if (Object.keys(part).length === 0) {
+      notify('无改动', 'ok')
+      return
+    }
+    api('/api/usage-panel/notify-config', { method: 'POST', body: JSON.stringify(part) })
+      .then((res) => { apply(res); resetSlopeDrafts() })
+      .catch(fail)
+  }
+  function clearSlopes() {
+    const part = {
+      quotaSlope10mPct: null,
+      quotaSlope1hPct: null,
+      balanceSlope10m: null,
+      balanceSlope1h: null,
+    }
+    api('/api/usage-panel/notify-config', { method: 'POST', body: JSON.stringify(part) })
+      .then((res) => { apply(res); resetSlopeDrafts() })
       .catch(fail)
   }
   function testWebhook() {
@@ -2584,6 +2676,9 @@ function NotifyConfigCard(props) {
   const webhookView = notifyConfigView(config)
   const webhookConfigured = webhookView.configured
   const webhookDirty = webhookUrl.trim().length > 0
+  const slopePlaceholder = (value) => (value === null || value === undefined ? '不启用' : String(value))
+  const slopeConfigured = [config.quotaSlope10mPct, config.quotaSlope1hPct, config.balanceSlope10m, config.balanceSlope1h]
+    .some((value) => value !== null && value !== undefined)
   // 通知配置一次即久,默认折叠:summary 摘要行常显状态,展开才是完整配置
   return h('details', { className: 'up-card up-fold' },
     h('summary', { className: 'up-fold__summary' },
@@ -2597,7 +2692,7 @@ function NotifyConfigCard(props) {
       h(Switch, {
         checked: config.enabled === true,
         label: '启用通知',
-        title: '越过用量/余额阈值或窗口重置时推送;关闭后刷新仅更新读数,不产生任何推送',
+        title: '越过用量/余额阈值、变化速率阈值或窗口重置时推送;关闭后刷新仅更新读数,不产生任何推送',
         onChange: (checked) => patch({ enabled: checked }),
       }),
     ),
@@ -2632,6 +2727,54 @@ function NotifyConfigCard(props) {
         title: '用量窗口轮转时,通知上一窗口的峰值用量',
         onChange: (checked) => patch({ resetNotice: checked }),
       }),
+    ),
+    // 变化告警分区:按变化速率(斜率)沿触发,单位与既有阈值同口径
+    h('div', { className: 'up-section' },
+      h('span', { className: 'up-section__title' }, '变化告警'),
+      h('div', { className: 'up-card__row' },
+        h('span', { className: 'up-field__label', title: '任一额度窗口利用率在约 10 分钟 / 1 小时内上升超过该值时通知;单位:百分点' }, '用量上升(百分点)'),
+        h('span', { className: 'up-meta' }, '10分钟'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '70px' },
+            value: quotaSlope10m,
+            onChange: (e) => setQuotaSlope10m(e.target.value),
+            placeholder: slopePlaceholder(config.quotaSlope10mPct),
+          })),
+        h('span', { className: 'up-meta' }, '1小时'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '70px' },
+            value: quotaSlope1h,
+            onChange: (e) => setQuotaSlope1h(e.target.value),
+            placeholder: slopePlaceholder(config.quotaSlope1hPct),
+          })),
+      ),
+      h('div', { className: 'up-card__row' },
+        h('span', { className: 'up-field__label', title: '任一币种可用余额在约 10 分钟 / 1 小时内下降超过该值时通知;单位:账号币种金额' }, '余额下降(金额)'),
+        h('span', { className: 'up-meta' }, '10分钟'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '90px' },
+            value: balanceSlope10m,
+            onChange: (e) => setBalanceSlope10m(e.target.value),
+            placeholder: slopePlaceholder(config.balanceSlope10m),
+          })),
+        h('span', { className: 'up-meta' }, '1小时'),
+        h('span', { className: 'up-field' },
+          h('input', {
+            type: 'number', min: 0, step: 'any', style: { width: '90px' },
+            value: balanceSlope1h,
+            onChange: (e) => setBalanceSlope1h(e.target.value),
+            placeholder: slopePlaceholder(config.balanceSlope1h),
+          })),
+      ),
+      h('div', { className: 'up-card__row' },
+        h('button', { className: 'up-btn up-btn--primary', onClick: saveSlopes }, '保存变化阈值'),
+        slopeConfigured
+          ? h('button', { className: 'up-btn up-btn--danger', onClick: clearSlopes }, '清除变化阈值')
+          : null,
+      ),
     ),
     // 通道分区
     h('div', { className: 'up-section' },

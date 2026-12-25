@@ -1,6 +1,6 @@
 # @mzzsfy/dsh-usage-panel(用量面板)
 
-DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址与凭据),定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo、火山方舟、Command Code、OpenKodo、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
+DeepSeek Harness 双端插件:在「设置 → 账号余额」手动配置多组(上限 20 个)LLM 平台账号(API 地址与凭据),定期自动查询并展示每个账号的余额、额度与历史趋势;支持 DeepSeek、OpenRouter、Kimi Code、智谱 GLM、MiniMax、OpenCode Go、ZenMux、Ollama Cloud、小米 MiMo、火山方舟、Command Code、OpenKodo、NewApi/OneApi 与自定义端点;刷新评估越过逻辑点(用量阈值穿越 / 余额阈值穿越 / 用量或余额变化速率越阈 / 额度窗口重置)时,经 webhook、dsh-im、页内 toast 三通道推送通知。无自动发现;配置持久化在本机 `~/.dsh/dsh-usage-panel/accounts.json`,查询快照留存于同目录 `history.json`。
 
 ## 预览
 
@@ -74,7 +74,7 @@ dsh plugin --profile web add @mzzsfy/dsh-usage-panel
 
 ## 通知(v3)
 
-刷新(自动轮询与手动查询)本身不是通知类型,而是评估时机:每次查询成功后评估读数,**越过逻辑点才触发一个事件**,通知关闭时评估短路零成本。
+刷新(自动轮询与手动查询)本身不是通知类型,而是评估时机:每次查询成功后评估读数,**越过逻辑点(阈值穿越 / 变化速率越阈 / 窗口重置)才触发一个事件**,通知关闭时评估短路零成本。
 
 ### 通知类型与沿触发
 
@@ -82,10 +82,13 @@ dsh plugin --profile web add @mzzsfy/dsh-usage-panel
 | --- | --- | --- |
 | 用量阈值 | 窗口利用率上穿阈值(全局默认 90%,账号可覆盖) | 沿触发:触发一次即解除武装,窗口重置后恢复 |
 | 余额阈值 | 各币种可用余额独立下穿阈值(数值即启用,留空不评估;口径 remaining 优先、缺失回落 total,同币种求和) | 沿触发:该币种充值回升到阈值上方后恢复武装 |
+| 用量斜率 | 额度窗口利用率按实际采样跨度折算到 10 分钟 / 1 小时的平均升幅超过阈值(两个周期各自独立;全局可配、账号可覆盖) | 沿触发:该窗口该周期超阈触发一次,速率回落到阈值及以下重新武装;窗口重置清空样本并重新武装 |
+| 余额斜率 | 各币种可用余额按实际采样跨度折算到 10 分钟 / 1 小时的平均降幅超过阈值(两个周期与币种各自独立;口径同余额阈值) | 沿触发:该币种该周期超阈触发一次,降幅回落到阈值及以下重新武装(充值回升同样重新武装) |
 | 窗口重置 | 额度窗口 `resetsAt` 轮转(5小时/7天等) | 每窗口生命周期一次,内容为上一窗口峰值利用率 |
 
 沿触发状态与窗口峰值基线随账号持久化在 `accounts.json`,宿主重启不重发。
 余额武装态按币种持久化;旧版本的单一布尔武装态不迁移,升级后首次刷新按当前币种重新评估,低于阈值的币种可能重发一次通知。
+斜率采样与武装位同样随账号状态持久化,不读取历史序列:取不晚于「评估时刻 - 周期」的最近样本作基线,变化量按实际采样跨度归一化到周期;无基线或基线早于目标时刻超过一次轮询间隔视为采样不足,该周期不评估。变化量取整后参与比较与展示;额度窗口轮转时清空该窗口样本,不跨窗口比较。
 
 ### 规则模型
 
@@ -97,13 +100,18 @@ usage-panel:
     enabled: false                # 总开关,默认关闭
     quotaThresholdPct: 90         # 用量窗口阈值百分比,(0,100]
     balanceThreshold: null        # 余额阈值,null 为不启用
+    quotaSlope10mPct: null        # 10 分钟用量上升阈值(百分点),null 不启用
+    quotaSlope1hPct: null         # 1 小时用量上升阈值(百分点),null 不启用
+    balanceSlope10m: null         # 10 分钟余额下降阈值(币种金额),null 不启用
+    balanceSlope1h: null          # 1 小时余额下降阈值(币种金额),null 不启用
     resetNotice: true             # 窗口重置时通知上一窗口峰值
     toast: true                   # 页内 toast 通道
     webhookUrl: ''                # webhook 目标 URL,空串禁用;面板只回显是否已配置,输入框留空表示保持现值(清除走显式「清除」)
     imTargets: []                 # dsh-im 投递目标 [{botId, targetId}]
 ```
 
-- 账号覆盖:账号表单「通知规则覆盖」折叠区,仅 `quotaThresholdPct` / `balanceThreshold` / `resetNotice` 三字段,**字段级合并**,留空继承全局;通道配置全局统一。
+- 账号覆盖:账号表单「通知规则覆盖」折叠区,含 `quotaThresholdPct` / `balanceThreshold` / `quotaSlope10mPct` / `quotaSlope1hPct` / `balanceSlope10m` / `balanceSlope1h` / `resetNotice`,**字段级合并**,留空继承全局;通道配置全局统一。
+- 全局规则卡新增「变化告警」分区,四档斜率阈值均须为有限正数或留空;输入框为空表示不改,「清除变化阈值」一次置空四档。
 
 ### 通知通道
 
@@ -122,7 +130,7 @@ usage-panel:
 
 ## custom 提取规则
 
-`extract` 是 JSON 对象,`remaining` 必填;读数按余额(balance)形态呈现并参与余额阈值通知与余额历史序列。取值支持四种形式:
+`extract` 是 JSON 对象,`remaining` 必填;读数按余额(balance)形态呈现并参与余额阈值/余额斜率通知与余额历史序列。取值支持四种形式:
 
 - 点路径字符串:`"data.total_available"`
 - 数字常量:`42`
@@ -137,7 +145,7 @@ custom 端点支持自定义请求方法(GET/POST/PUT/DELETE/PATCH)、请求头(
 
 - Host 半区(`src/index.js`):Node ESM,`fetch` 直连平台 API(超时 20s),通过 `webServer` 服务暴露 `/api/usage-panel/*` 路由(accounts / query / history / settings / notifications / revision / notify-config / test-webhook / test-im / im-targets);需要 DSH 提供 `webServer` 服务与 `settings` 服务(通知规则持久化);`timer` 服务(定期轮询)为软依赖,缺失时仅停用自动轮询
 - Client 半区(`src/client.js`):DSH client-modules 自注册格式(`__ModuleLoader__.load`),注册 `settings.section` 槽位;需要 `slots` 服务与 `react` 18;公共依赖 `@mzzsfy/dsh-common-tools`(依赖 `^0.5.0`,装载行 `usage-panel-dsh-common-tools` 随本包自带)的 WS 总线与 toast 均为硬消费
-- 纯逻辑层(`src/parsers.mjs` / `src/volcengine.mjs` / `src/poller.mjs` / `src/history.mjs` / `src/historyStore.mjs` / `src/notify.mjs` / `src/currency.mjs`):无 IO 数据变换,`npm test` 覆盖解析、火山方舟套餐/区域识别与签名、时间驱动调度与退避、快照留存与余额混合精度聚合、持久化守卫与规则合并 / 沿触发评估 / 投影认领 / 配置校验;币种归一为序列键 / 通知状态 / 展示的统一口径;趋势图 SVG 点位算法内联于 client.js(唯一实现),client LOGIC 段(趋势几何/单位/总览/预测/倒计时/CSV)由 `test/client-trend.test.mjs` 覆盖
+- 纯逻辑层(`src/parsers.mjs` / `src/volcengine.mjs` / `src/poller.mjs` / `src/history.mjs` / `src/historyStore.mjs` / `src/notify.mjs` / `src/currency.mjs`):无 IO 数据变换,`npm test` 覆盖解析、火山方舟套餐/区域识别与签名、时间驱动调度与退避、快照留存与余额混合精度聚合、持久化守卫与规则合并 / 沿触发评估 / 斜率采样与周期折算 / 投影认领 / 配置校验;币种归一为序列键 / 通知状态 / 展示的统一口径;趋势图 SVG 点位算法内联于 client.js(唯一实现),client LOGIC 段(趋势几何/单位/总览/预测/倒计时/CSV)由 `test/client-trend.test.mjs` 覆盖
 
 ## 安全提示
 

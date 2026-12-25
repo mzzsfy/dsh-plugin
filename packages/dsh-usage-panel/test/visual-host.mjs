@@ -332,6 +332,9 @@ async function buildBundle() {
 const port = Number(argument('port', '0'))
 const width = Number(argument('width', '760'))
 const fixtureName = argument('fixture', 'quota')
+let notifyConfig = fixtureName === 'balance'
+  ? { enabled: true, quotaThresholdPct: 90, balanceThreshold: 6578, quotaSlope10mPct: null, quotaSlope1hPct: null, balanceSlope10m: null, balanceSlope1h: null, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+  : { enabled: true, quotaThresholdPct: 90, balanceThreshold: 20, quotaSlope10mPct: null, quotaSlope1hPct: null, balanceSlope10m: null, balanceSlope1h: null, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
 
 const { code: bundleCode, workDir } = await buildBundle()
 
@@ -374,11 +377,32 @@ const server = createServer(async (req, res) => {
     return
   }
   if (url.pathname === '/api/usage-panel/notify-config') {
-    const notify = fixtureName === 'balance'
-      ? { enabled: true, quotaThresholdPct: 90, balanceThreshold: 6578, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
-      : { enabled: true, quotaThresholdPct: 90, balanceThreshold: 20, resetNotice: true, toast: true, imTargets: [], webhookConfigured: false }
+    if (req.method === 'POST') {
+      let body = ''
+      for await (const chunk of req) body += String(chunk)
+      let patch = {}
+      try {
+        patch = JSON.parse(body || '{}')
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: '请求体须为 JSON' }))
+        return
+      }
+      for (const [key, value] of Object.entries(patch)) {
+        if ((key.startsWith('quotaSlope') || key.startsWith('balanceSlope'))
+          && value !== null && !(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: key + ' 须为正数或 null' }))
+          return
+        }
+        notifyConfig = { ...notifyConfig, [key]: value }
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, notify: notifyConfig }))
+      return
+    }
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ notify, imAvailable: false }))
+    res.end(JSON.stringify({ notify: notifyConfig, imAvailable: false }))
     return
   }
   res.writeHead(404, { 'content-type': 'application/json' })
