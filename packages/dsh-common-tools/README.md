@@ -114,7 +114,7 @@ host 的 WS 实现多实体以进程级注册表共享传输，同版不重复�
 
 0.5.3 的实际增量（2026-11-16）：client 连接改经宿主官方连接层 `ctx.get('connection').openWebSocket(path)` 取基址（桌面 `dsh-app://` 源可用），连接构造失败时停用总线并一次性告警，旧宿主无连接层才回落页面 URL。
 
-0.5.4 的实际增量：`createSnapshotRefresh` 的 `refresh` 返回 Promise，并新增 `cancel` 入口（返回形状 `{ refresh, cancel, dispose }`），用于卸载/取消时中止在途刷新与待发补拉。
+0.5.4 的实际增量：`createSnapshotRefresh` 的 `refresh` 返回 Promise，并新增 `cancel` 入口（返回形状 `{ refresh, cancel, dispose }`）；`cancel` 只取消待发补拉与定时器，不中止在途刷新，在途结果仍会回传，调用方继续负责超时和迟到响应处理。
 
 版本协商：client 连接首帧上报 `{ type: 'hello', protocol: 1, version }`，host 回 `{ type: 'hello', protocol, protocols: [1], version }`。协议无交集时 client 打印一条告警并关闭连接、不再重连（页级总线停用）；旧 host（0.3.x 及以前）把未知帧当非法帧直接关连接，client 在 hello 宽限窗内被关即判定为老帧模式，降级为不报版本重连一次，连接从未 open 就断开不触发降级。帧协议版本集中定义在 `src/protocol.mjs`（host 直接 import）；client 是浏览器单文件模块不能 import 该文件，其字面量由 `test/protocol.test.mjs` 与共享常量互锁——单边抬版会让协商无交集、总线静默停用，故改帧集合必须两端同批递增 `PROTOCOL`；host 侧 `PKG_VERSION` 与包版本同锁（仓库测试守）。
 

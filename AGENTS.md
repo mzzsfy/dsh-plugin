@@ -17,7 +17,7 @@
 
 兼容性检查的维度清单、逐包适用矩阵与项目级门槛见 [docs/兼容性测试/兼容性检查总纲.md](docs/兼容性测试/兼容性检查总纲.md)(本地维护,不入库,干净 clone 不可见;文件缺失时以各包 `兼容性测试.md` 与 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 为准)。
 
-安全边界约定(全仓库强制):**不自建认证层,复用宿主闸门**。宿主的 Host 信任闸门由 dsh-auto-trust-all 统一放行(项目威胁模型:本地/内网可达即可信,认证由宿主原生 cookie/startup-auth 承担)。历史背景:0.2.2 及之前的宿主只把认证挂在它自己的 `/api` prefix 路由里,而 responder 选择是「exact 先、最长 prefix 后」——插件注册的 `/api/<pkg>`(exact 或更长 prefix)会先命中,`connection.admit` 从不执行。**因此全仓仍统一要求每个 HTTP 路由经共享 `route-gate` 回问宿主闸门**:`ctx.bail(ctx.webServer, 'webserver/authorize', <WebAuthRequest>, 'required')`(宿主 v0.2.2-rc.2 起取代已移除的 `connection.requestRejection`;0.2.3-alpha.2 起宿主也已对命名路由前移 `webserver/authorize`,不再依赖上述顺序假设);`allow` 须携带存活 `peer` 才放行,`deny` 按 401/403/503 等 4xx/5xx 状态码结束响应(非法拒绝值收敛 403),`ctx.bail` 缺失的精简上下文放行,闸门自身异常按拒绝处理。这不是自有认证层:禁止实现 Host 白名单、DNS-rebinding 防线、自有 token/cookie 校验;写路由的跨源防护仍以 Origin 与 Host 的同源比对为上限(dsh-boss-simulator route-gate 同构)。共享实现见各包 `route-gate.mjs`。背景与原理见 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 安全边界节。
+安全边界约定(全仓库强制):**不自建认证层,复用宿主闸门**。宿主的 Host 信任闸门由 dsh-auto-trust-all 统一放行(项目威胁模型:本地/内网可达即可信,认证由宿主原生 cookie/startup-auth 承担)。历史背景:0.2.3-alpha.2 之前,宿主主要把认证闸门挂在它自己的 `/api` prefix 路由与 index 入口,而 responder 选择是「exact 先、最长 prefix 后」——插件注册的 `/api/<pkg>`(exact 或更长 prefix)会先命中,`connection.admit` 从不执行。**因此全仓仍统一要求每个 HTTP 路由经共享 `route-gate` 回问宿主闸门**:`ctx.bail(ctx.webServer, 'webserver/authorize', <WebAuthRequest>, 'required')`(宿主 v0.2.2-rc.2 起取代已移除的 `connection.requestRejection`;0.2.3-alpha.2 起宿主也已对命名路由前移 `webserver/authorize`,不再依赖上述顺序假设);`allow` 须携带存活 `peer` 才放行,`deny` 按 401/403/503 等 4xx/5xx 状态码结束响应(非法拒绝值收敛 403),`ctx.bail` 缺失的精简上下文放行,闸门自身异常按拒绝处理。已知未接共享 `route-gate` 的旧路径分支:`dsh-llm-pi-gateway/src/routes.mjs` 与 `dsh-common-tools/src/host.js` 的 WS upgrade 仍调用 `connection.requestRejection`(当前窗口宿主已前置命名路由授权故行为安全,仅在旧宿主分支欠闸门;见两包 README/兼容性测试缺口登记)。这不是自有认证层:禁止实现 Host 白名单、DNS-rebinding 防线、自有 token/cookie 校验;写路由的跨源防护仍以 Origin 与 Host 的同源比对为上限(dsh-boss-simulator route-gate 同构)。共享实现见各包 `route-gate.mjs`。背景与原理见 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 安全边界节。
 
 ## 子 agent 数据甄别:先分类再消费
 
@@ -52,10 +52,10 @@
 
 ## AI 发版规约:直接执行
 
-AI 会话发版一律在 `terminal` 直接运行 `node scripts/publish.mjs <包名...|all> [--bump patch|minor|major]`。**禁止任何登录态预检**，包括 `npm whoami`、凭据探测或比对、事先执行 `npm view`。本地 registry 指向镜像也不构成预检或改 registry 的理由。
+AI 会话发版一律在 `terminal` 直接运行 `node scripts/publish.mjs <包名...|all> [--bump patch|minor|major]`。**禁止任何登录态预检**：包括 `npm whoami`、凭据探测或比对；发布流程内的版本查询仅由 `publish.mjs` 执行，AI 不额外做登录态/发布前预检。本地 registry 指向镜像也不构成预检或改 registry 的理由。
 
 - 用空格分隔一个或多个 `packages/` 目录名，重复只处理一次，仅在选中范围内依赖优先。`all` 单独使用。每个指定的待发包须通过有效的 `npm test`，只有 `all` 先跑全仓聚合门。显式 `--bump` 对范围内本地等于线上的包统一强制升位，即使 tag 后没有改动。各包升位不同时，先分别提交目标版本，再不带 `--bump` 一起发布。
-- **选范围只认线上版本，不认 tag 与记忆。** 逐包用 `npm view @mzzsfy/<包> version --registry https://registry.npmjs.org` 与本包 manifest 比对：本地高于线上即有未发提交，必须列入待发，无论 tag 是否在 HEAD、工作区是否干净。tag 只是本地记录，上传失败、认证中断、写 tag 失败都会让"tag 存在"与"线上存在"脱节；凭记忆认定"刚发过"已多次漏包。用户要求检查时对全部 `packages/*/package.json` 执行比对，不做预筛。
+- **选范围只认线上版本，不认 tag 与记忆。** 版本查询由 `publish.mjs` 在准备流程执行；用户明确要求核对范围时，AI 逐包用 `npm view @mzzsfy/<包> version --registry https://registry.npmjs.org` 与本包 manifest 比对（不属于发布前登录态预检）：本地高于线上即有未发提交，必须列入待发，无论 tag 是否在 HEAD、工作区是否干净。tag 只是本地记录，上传失败、认证中断、写 tag 失败都会让"tag 存在"与"线上存在"脱节；凭记忆认定"刚发过"已多次漏包。用户要求检查时对全部 `packages/*/package.json` 执行比对，不做预筛。
 - 先为整批完成版本查询、测试、按需升位与提交、打包和留证。准备失败时本次零上传，但可能已有本地版本提交，修复后须逐包核对哪些仍需升位。整批准备通过后，按依赖序连续交互式上传各包已留证的 `.tgz`。每包成功立即将本地 tag 打在该包打包时记录的 commit 上，整批上传结束后才回读 registry。
 - 按 npm 提示由人在浏览器完成认证。同一 IP、同一凭据下，网页选择五分钟内记住操作能否复用由 npm 决定，不承诺一次认证可发固定数量的包。
 - 上传失败、认证中断或写 tag 失败时，立即停止后续上传，已上传的包不回滚。已知上传成功或线上已有同版本，但缺本地 tag 时，等该版本在线可读后，按 `release.json` 核对 registry tarball 的 SHA-512，确认输出中指定的打包 commit 后恢复 tag。本地已有待发版本 tag、registry 仍显示旧版本或 404 时停止，等该版本在线可见。整批已准备后按**原范围去掉 `--bump`** 重跑，避免已上传的包再次升版。详见[发布规约](DEVELOPMENT/structure-and-release.md)。

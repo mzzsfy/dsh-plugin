@@ -105,6 +105,7 @@ turn-notify:
   kindRoutes:
     completed: [webhook]      # 完成只推 webhook,浏览器不响
     approval: [im, sound, system]   # 审批走 IM 且本机弹窗出声
+    ask: [im]                 # 提问同样走 IM
 ```
 
 路由是全局配置,作用于所有浏览器;当前浏览器的声音与通知开关、专注静默在其上叠加,常规通知需两层都放行。面板四个入口均不提供路由编辑,仍经 yaml 配置。等待动作的二次提醒不受该路由限制。
@@ -259,4 +260,4 @@ node scripts/dev-link.mjs dsh-turn-notify   # 仓库根执行:归一 profile 依
 
 按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。兼容面以窗口实测为准,不逐版本承诺。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)与本包 `兼容性测试.md`。
 
-本包未声明 `dsh.hostMin`,保留旧宿主兼容路径与两代 settings 读写(旧宿主 settings 命名空间 / 现行 profile 条目 `turn-notify` 的 config 节);低于现行窗口的历史实测只作追溯。现行兼容窗口(2026-12-26 实算):主测 `0.3.0-rc.5`(full PASS)、基线 `0.3.0-rc.4`(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS(全仓 19 个带 bundle 的包 live,`dsh-common-tools` 为公共库),manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。
+本包未声明 `dsh.hostMin`,保留旧宿主兼容路径与两代 settings 读写(旧宿主 settings 命名空间 / 现行 profile 条目 `turn-notify` 的 config 节);低于现行窗口的历史实测只作追溯。现行兼容窗口(2026-12-26 实算):主测 `0.3.0-rc.5`(full PASS;当轮登记,12-26 result 当前缺失待补证)、基线 `0.3.0-rc.4`(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS(全仓 19 个带 bundle 的包 live,`dsh-common-tools` 为公共库),manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。

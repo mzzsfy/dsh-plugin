@@ -112,4 +112,4 @@
 
 ## dsh 版本兼容
 
-按仓库动态窗口验证(`scripts/compat/window.mjs`), 主测 = 渠道 dist-tag 最新 rc, 基线 = npm latest。逐轮实测结论见 `兼容性测试.md`。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS)/基线 0.3.0-rc.4(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。本包不声明 `dsh.hostMin`(保留旧宿主路径与 0.2.1/0.2.2 既有登记),peer 范围未设排除新宿主的上界。
+按仓库动态窗口验证(`scripts/compat/window.mjs`), 主测 = 渠道 dist-tag 最新 rc, 基线 = npm latest。逐轮实测结论见 `兼容性测试.md`。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS;当轮登记,12-26 result 当前缺失待补证)/基线 0.3.0-rc.4(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。本包不声明 `dsh.hostMin`(保留旧宿主路径与 0.2.1/0.2.2 既有登记),peer 范围未设排除新宿主的上界。

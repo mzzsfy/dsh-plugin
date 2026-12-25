@@ -41,6 +41,8 @@ Windows 宿主 shell 链接管:接管根组合中的官方 `pwsh` 工具与执�
 
 ## 配置(行条目 `shell-select`,settings 面同名 ns)
 
+以下 yaml 为旧宿主 `settings.yaml` 形态;当前 profile 条目 `- id: shell-select` 的 `config:` 节直接写 `shells`/`default` 及后续 `deny`/`pathmap` 等字段,不写 `shell-select:` 外层。
+
 ```yaml
 shell-select:
   shells:

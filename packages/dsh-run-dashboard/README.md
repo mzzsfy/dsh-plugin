@@ -237,7 +237,7 @@
 
 ## dsh 版本兼容
 
-按仓库动态窗口验证(`scripts/compat/window.mjs`),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.2-rc.1"`(保留旧宿主路径,2026-12-26 旧宿主兼容裁剪未移除),所有 `@deepseek-ai/dsh*` peer 范围接受当前窗口与 0.4.0-alpha.1、不设排除新宿主的上界。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS)/基线 0.3.0-rc.4(crash-only PASS);另以 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。逐轮实测结论见 [兼容性测试.md](./兼容性测试.md)。
+按仓库动态窗口验证(`scripts/compat/window.mjs`),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.2-rc.1"`(保留旧宿主路径,2026-12-26 旧宿主兼容裁剪未移除),所有 `@deepseek-ai/dsh*` peer 范围接受当前窗口与 0.4.0-alpha.1、不设排除新宿主的上界。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS;当轮登记,12-26 result 当前缺失待补证)/基线 0.3.0-rc.4(crash-only PASS);另以 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。逐轮实测结论见 [兼容性测试.md](./兼容性测试.md)。
 
 ## 测试
 

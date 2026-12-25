@@ -132,7 +132,7 @@ dsh plugin --profile web add @mzzsfy/dsh-stock-assistant
 
 随后重启该 profile 的宿主。仓库 README 对应 `main`（可能含尚未发版的改动），npm 页面上的说明是发版时的快照。仓库开发挂载遵循根目录 `scripts/dev-link.mjs dsh-stock-assistant`（工作副本 junction），装载层变更不走热重载，同样需要重启宿主。
 
-要求 Node >= 22.19（`undici@8` 的最低版本），宿主已有 `webServer`、`storageDomain` 与有效 backend。本包 0.4.0 及更早的发布版只读 Host 进程环境变量；本包 0.5.0 起优先用宿主 `credentials` 服务托管凭据；该服务缺失或接口不全时回退进程环境变量，不因此禁用插件。公共总线的 upgrade 通道缺失时降级为无推送：面板只在打开、切换与手动刷新时取快照，行情不会自动更新（客户端没有轮询兜底）。client 需要 `slots/layout`。缺 `webServer` 或 `storageDomain` 干净禁用。公共 client 依赖 `@mzzsfy/dsh-common-tools` 由本包 `cordis.patch.yml` 自带的装载行 `stock-assistant-dsh-common-tools` 引入，装本包即可独立运行；宿主按包名把各消费插件的装载行合并成一份 client 模块。本包声明公共依赖范围 `^0.5.0`(与库同 minor,当前 0.5.x)与 `dsh.client.external`，该依赖是普通 npm 包，不进 profile 依赖清单、不单独成插件卡（只在所属插件详情页作为只读部件行出现）。Host/client 使用同代 common-tools 0.5.x，装载与兼容窗口规则见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。
+要求 Node >= 22.19（`undici@8` 的最低版本），宿主已有 `webServer`、`storageDomain` 与有效 backend。本包 0.4.0 及更早的发布版只读 Host 进程环境变量；本包 0.5.0 起优先用宿主 `credentials` 服务托管凭据；该服务缺失或接口不全时回退进程环境变量，不因此禁用插件。公共总线的 upgrade 通道缺失时降级为无推送：面板只在打开、切换与手动刷新时取快照，行情不会自动更新（客户端没有轮询兜底）。client 需要 `slots/layout`。缺 `webServer` 或 `storageDomain` 干净禁用。公共 client 依赖 `@mzzsfy/dsh-common-tools` 由本包 `cordis.patch.yml` 自带的装载行 `stock-assistant-dsh-common-tools` 引入，装本包即可独立运行；宿主按包名把各消费插件的装载行合并成一份 client 模块。本包声明公共依赖范围 `^0.5.0`(与库同 minor,当前 0.5.x)与 `dsh.client.external`，该依赖是普通 npm 包，不进 profile 依赖清单、不单独成插件卡（只在所属插件详情页作为只读部件行出现）。Host/client 使用同代 common-tools 0.5.x，装载与兼容窗口规则见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)（仅源码仓库提供，npm 发布包不含 `DEVELOPMENT/`）。
 
 ```sh
 npm install --omit=peer
@@ -142,7 +142,7 @@ npm run test:e2e
 
 上述开发命令只在源码仓库 checkout 内执行;npm 发布包不包含 `test/`(含浏览器夹具),安装副本没有测试套件。安装副本上的 `npm test` 不会运行任何用例,不能作为测试通过依据。
 
-`npm test` 是发布前的代码级门禁，不启动浏览器与服务器，发布脚本只跑这一层；`npm run test:e2e` 覆盖真实浏览器用例(`test/e2e/*.e2e.test.mjs`)，改动 client 交互、图表或网络生命周期后手动运行。
+`npm test` 是发布前的代码级门禁，不启动真实宿主或真实浏览器（部分路由单测会起临时 HTTP 监听），发布脚本只跑这一层；`npm run test:e2e` 覆盖真实浏览器用例(`test/e2e/*.e2e.test.mjs`)，改动 client 交互、图表或网络生命周期后手动运行。
 
 生产 client 是原生 ModuleLoader 单入口，没有生产打包步骤、独立状态库或 React 副本。devDependencies 的 React/ReactDOM/esbuild/playwright 仅用于实际组件测试和隔离验收夹具，不进入生产运行路径；`npm run test:e2e` 里的浏览器用例均以无头模式启动 playwright，其中 select-browser 使用 `test/browser-fixture.mjs`，network-accept 使用 `test/network-accept-fixture.mjs`，chart-axis 不加载这两种页面夹具；均不连接生产宿主。
 
@@ -150,17 +150,17 @@ npm run test:e2e
 
 ## DSH 版本兼容
 
-本包未声明 `dsh.hostMin`，保留旧宿主兼容路径（0.3.0 之前版本未按旧宿主裁剪规则移除）。当前窗口（2026-12-26）：主测 `0.3.0-rc.5` full PASS、基线 `0.3.0-rc.4` crash-only PASS；另按 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS（全仓 19 个有 bundle 的包 live，`dsh-common-tools` 为库）。manifest `dshReleases` 登记以 `package.json` 为准。
+本包未声明 `dsh.hostMin`，保留旧宿主兼容路径（0.3.0 之前版本未按旧宿主裁剪规则移除）。当前窗口（2026-12-26）：`0.4.0-alpha.1` 实测 full PASS（`.compat/0.4.0-alpha.1/result.json` 可核）；基线 `0.3.0-rc.4` crash-only PASS（`.compat/0.3.0-rc.4/result.json` 可核）；主测 `0.3.0-rc.5` 当轮 full PASS 但 12-26 `result.json` 已被并发工位覆盖而缺失，属证据缺口待补。0.3.0-alpha.1+ 宿主拒绝 dshmarket，激活清单改读 `pluginInventory/list`（只有 liveAll，findings 不可得，不得记 0）。manifest `dshReleases` 登记以 `package.json` 为准。
 
 | 版本 | 状态 | 证据边界 |
 | --- | --- | --- |
-| 0.4.0-alpha.1 | compatible | manifest 登记；2026-12-26 按 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS |
-| 0.3.0-rc.5 | compatible | 2026-12-26 当前窗口主测槽 full PASS（manifest 未逐版本登记） |
-| 0.3.0-rc.4 | compatible | 2026-12-26 当前窗口基线槽 crash-only PASS（不崩溃口径；manifest 未逐版本登记） |
+| 0.4.0-alpha.1 | compatible | manifest 登记；2026-12-26 按 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS（result 可核） |
+| 0.3.0-rc.5 | compatible | 2026-12-26 当前窗口主测槽当轮 full PASS；12-26 result.json 当前缺失（工位被并发复用覆盖），待补证（manifest 未逐版本登记） |
+| 0.3.0-rc.4 | compatible | 2026-12-26 当前窗口基线槽 crash-only PASS（不崩溃口径；result 可核；manifest 未逐版本登记） |
 | 0.2.2-rc.3 | compatible | manifest 登记；本轮未做包级隔离宿主复测，仅有 manifest 登记 |
 | 0.2.2-rc.1 | compatible | 2026-11-09 隔离真宿主：导航入口、自选/搜索/浏览市场/详情/K线/悬浮盯盘/设置、真实东财行情与八市场路由；截图资产同源采集 |
 | 0.2.1-rc.5 | compatible | manifest 登记；仅有 `.compat/0.2.1-rc.5` 的 crash-only 装载记录（page true），未做功能复测 |
 | 0.2.1-rc.2 / 0.2.1-rc.3 | compatible | 早期隔离验证：导航入口、main 页面、样式、快照路由、WS ready→invalidate、重载后偏好保留；rc.3 另验证无凭据 AUTH 检查拒绝（当时的“检查通过才能保存”闸门已在后续版本移除） |
 | 其余版本 | unknown | manifest 未登记且不在当前窗口；未实测不声明 |
 
-逐项证据和局限见[兼容性测试](./兼容性测试.md)，变更记录见[CHANGELOG](./CHANGELOG.md)，异动判定设计见[暴涨暴跌通知设计](docs/暴涨暴跌通知设计.md)（仅源码仓库提供，npm 发布包不含 `docs/`）。界面截图（2026-11-09 隔离宿主实采）见[assets/screenshots/dsh-stock-assistant](../../assets/screenshots/dsh-stock-assistant)。
+逐项证据和局限见[兼容性测试](./兼容性测试.md)，变更记录见[CHANGELOG](./CHANGELOG.md)，异动判定设计见[暴涨暴跌通知设计](docs/暴涨暴跌通知设计.md)（仅源码仓库提供，npm 发布包不含 `docs/`）。界面截图（2026-11-09 隔离宿主实采）见[assets/screenshots/dsh-stock-assistant](../../assets/screenshots/dsh-stock-assistant)（仅源码仓库提供，npm 发布包不含 `assets/`）。

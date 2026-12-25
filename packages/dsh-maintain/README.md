@@ -83,4 +83,4 @@ cd packages/dsh-maintain && npm test
 
 本包声明 `dsh.hostMin = "0.3.0-rc.1"`,最低支持该版本;更低宿主代际不再提供兼容路径。
 
-现行兼容窗口(2026-12-26 实算):主测 `0.3.0-rc.5`(full PASS)、基线 `0.3.0-rc.4`(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS(全仓 19 个带 bundle 的包 live,`dsh-common-tools` 为公共库),manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。此前 0.2.x 的实测记录均为历史,不代表现行支持范围。
+现行兼容窗口(2026-12-26 实算):主测 `0.3.0-rc.5`(full PASS;当轮登记,12-26 result 当前缺失待补证)、基线 `0.3.0-rc.4`(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS(全仓 19 个带 bundle 的包 live,`dsh-common-tools` 为公共库),manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。此前 0.2.x 的实测记录均为历史,不代表现行支持范围。
