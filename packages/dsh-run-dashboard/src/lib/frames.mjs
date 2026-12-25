@@ -1,7 +1,8 @@
 // 帧通道:面板与宿主之间的日志流。第 7 节「三种帧」「订阅与重连」「恢复帧」的唯一出处。
 //
 // 只有三种帧,都带 runId 与 runSeq:
-//   状态帧 kind=state   载荷是该记录的摘要,十七个字段封闭(落盘的十九个字段减 interruptedFrom 与 configLabel,不带 logPath);
+//   状态帧 kind=state   载荷是该记录的展示摘要,字段集由 STATE_FRAME_FIELDS 封闭(含失败阶段/原因与退出码,
+//                       不带 logPath、configLabel、group、order、history 与 interruptedFrom);
 //                       恢复帧是状态帧的一种,额外带 droppedBytesNow/holeStartByte/holeEndByte 三键,
 //                       三键只在恢复帧上出现
 //   输出帧 kind=output  runId/runSeq/startByte/endByte/text,只追加、字节区间连续(写失败的空洞除外)
@@ -44,7 +45,7 @@ export const END_REASONS = Object.freeze(['cleared', 'cancelled', 'interrupted',
 export const END_REASONS_WITHOUT_RECORD = Object.freeze(['cleared', 'cancelled', 'interrupted'])
 // 恢复帧额外带的三键:它们只出现在恢复帧上
 export const RECOVERY_KEYS = Object.freeze(['droppedBytesNow', 'holeStartByte', 'holeEndByte'])
-// 状态帧的十七个字段:落盘字段减 interruptedFrom 与 configLabel,不带派生字段 logPath
+// 状态帧的字段集:落盘字段减去 FRAME_OMIT_FIELDS(面板需要的失败详情随帧带出)
 export const STATE_FRAME_FIELDS = Object.freeze(Object.keys(recordForFrame({})))
 
 // 一帧的线上形态:一行 data,一行事件编号,空行结尾
@@ -415,7 +416,7 @@ export function createFrameSource({ records, capacityOf = () => undefined, windo
     }
   }
 
-  // 记录摘要 → 状态帧载荷:十七个字段封闭,不夹带 logPath/revision/interruptedFrom。
+  // 记录摘要 → 状态帧载荷:字段集由 STATE_FRAME_FIELDS 封闭,不夹带 logPath/revision/interruptedFrom。
   // badge 与 failureMark 是派生字段(记录上没有),必须按 state 现算,否则帧里永远是 null
   function statePayload(record) {
     const derived = recordForFrame(record)

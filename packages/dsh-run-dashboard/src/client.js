@@ -52,7 +52,6 @@ import { createListState, listPlanOf, noteLoaded, noteSeen, packNotices, refresh
 import { ANOMALY, otherWorkspaceHeaderVisible, splitZeroedGroups, workspaceExpandedOf } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
 import { detailLinesOf } from './client-list/detail.js'
-import { hasFailureMark } from './lib/state.mjs'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
 import { noticeAreasOf } from './client-list/notices.js'
 import { readFailureOf } from './client-list/read-failure.js'
@@ -5060,24 +5059,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 结束提示:位置在列表区顶部那四类提示的最下面,自己的收纳规则单独一套
       const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true })
       const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0)
-      // 实时帧不带失败详情。只补当前选中的这一轮，不用整份快照覆盖已到达的新帧。
-      const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode)
-      useEffect(() => {
-        if (!needsFailure) return
-        const { runId, runSeq, state } = openLogRun
-        const matches = row => row.runId === runId && row.runSeq === runSeq && row.state === state
-        let active = true
-        fetchJson('/runs').then(body => {
-          if (!active) return
-          const snapshot = readRunsResponse(body).runs?.find(matches)
-          const runs = pageSession.state.runs
-          if (!snapshot || !runs.some(matches)) return
-          const { failureStage, failureDetail, exitCode } = snapshot
-          pageSession.state = { ...pageSession.state, runs: runs.map(row => matches(row) ? { ...row, failureStage, failureDetail, exitCode } : row) }
-          bump()
-        }, () => {})
-        return () => { active = false }
-      }, [needsFailure, openLogRun?.runId, openLogRun?.runSeq, openLogRun?.state])
       const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath
       const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path
       // 空闲配置的详情必须取当前工作区最新完整配置；selectedDisplay 只保留标题摘要，

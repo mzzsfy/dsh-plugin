@@ -13694,26 +13694,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true });
         const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0);
-        const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode);
-        useEffect(() => {
-          if (!needsFailure) return;
-          const { runId, runSeq, state: state2 } = openLogRun;
-          const matches = (row) => row.runId === runId && row.runSeq === runSeq && row.state === state2;
-          let active = true;
-          fetchJson("/runs").then((body) => {
-            if (!active) return;
-            const snapshot = readRunsResponse(body).runs?.find(matches);
-            const runs = pageSession.state.runs;
-            if (!snapshot || !runs.some(matches)) return;
-            const { failureStage, failureDetail, exitCode } = snapshot;
-            pageSession.state = { ...pageSession.state, runs: runs.map((row) => matches(row) ? { ...row, failureStage, failureDetail, exitCode } : row) };
-            bump();
-          }, () => {
-          });
-          return () => {
-            active = false;
-          };
-        }, [needsFailure, openLogRun?.runId, openLogRun?.runSeq, openLogRun?.state]);
         const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath;
         const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path;
         const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? foreignLog ? selectedDisplay() : displayConfigs.find((config) => config.configId === pageSession.selectedConfigId) ?? selectedDisplay() : null;

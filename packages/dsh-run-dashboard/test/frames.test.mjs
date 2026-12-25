@@ -151,7 +151,7 @@ test('帧:三种帧都带 runId 与 runSeq,输出帧的字节区间首尾相接'
   })
 })
 
-test('帧:状态帧十七个字段封闭,三键只在恢复帧上', async () => {
+test('帧:状态帧字段集封闭且带失败详情,三键只在恢复帧上', async () => {
   await withService(async ({ service, seen }) => {
     const started = await service.start({ configId: 'c-live', workspace: 'w' })
     await waitFor(() => settled(seen, started.runId).some((frame) => frame.kind === FRAME_KINDS.STATE))
@@ -159,14 +159,18 @@ test('帧:状态帧十七个字段封闭,三键只在恢复帧上', async () => 
     assert.ok(states.length > 0)
     for (const frame of states) {
       const fields = Object.keys(frame).filter((key) => key !== 'kind')
-      assert.deepEqual(fields.sort(), [...STATE_FRAME_FIELDS].sort(), '状态帧载荷就是这十七个字段,不多不少')
+      assert.deepEqual(fields.sort(), [...STATE_FRAME_FIELDS].sort(), '状态帧载荷就是 STATE_FRAME_FIELDS,不多不少')
+      for (const field of ['failureStage', 'failureDetail', 'exitCode']) {
+        assert.equal(Object.hasOwn(frame, field), true, `状态帧要带 ${field}`)
+      }
+      for (const key of ['logPath', 'revision', 'interruptedFrom', 'createdAt', 'configLabel', 'group', 'order', 'history']) {
+        assert.equal(Object.hasOwn(frame, key), false, `状态帧不带 ${key}`)
+      }
       for (const key of RECOVERY_KEYS) {
         assert.equal(Object.hasOwn(frame, key), false, `普通状态帧不带 ${key}`)
       }
       // badge 与 failureMark 是派生字段:记录上没有,帧里必须按 state 现算,不能是 null
       assert.equal(frame.badge, badgeOf(frame.state), `badge 要按 state 派生,实际 ${frame.badge}`)
-      // configLabel 只落盘与面板快照用,不进帧
-      assert.equal(Object.hasOwn(frame, 'configLabel'), false, '状态帧不带 configLabel')
     }
     // 列表与扫描结果同样不带三键
     for (const record of service.list()) {

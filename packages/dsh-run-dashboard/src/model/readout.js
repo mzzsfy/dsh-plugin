@@ -187,7 +187,7 @@ export function applyRunFrame(runs, frame) {
     // 旧代次的晚到帧不能把新代次盖回去
     if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs
     const prior = runs[index]
-    // 失败详情只属于当次失败，重跑或状态变化后不能合并上一轮的退出码。
+    // 失败详情只属于当次失败；换代或状态变化先清旧值，再由本次状态帧里的失败详情覆盖。
     const changed = prior.runSeq !== runSeq || (record.state !== undefined && prior.state !== record.state)
     const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null
     next[index] = prior.runSeq === runSeq

@@ -1,5 +1,5 @@
 // 详情区第 3 项的展示字段:失败阶段、失败原因文本、退出码。
-// 它们与 history 一样是落盘的展示字段,不进 Agent list / 状态帧 / scan.runs。
+// 它们随落盘字段保存;面板 /runs 快照与状态帧带出,不进 Agent list / scan.runs。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -27,7 +27,7 @@ test('展示字段:失败阶段/原因/退出码读回,不认识的值一律 nul
   assert.equal(readOf({ exitCode: 0 }).exitCode, 0, '退出码 0 是合法值')
 })
 
-test('展示字段:面板快照可见,Agent list/scan.runs/帧不带', async () => {
+test('展示字段:面板快照与状态帧可见,Agent list/scan.runs 不带', async () => {
   const { createService } = await import('../src/lib/service.mjs')
   const { createWorkspaceStore } = await import('../src/lib/workspace.mjs')
   const { createSettingsStore } = await import('../src/lib/settings.mjs')
@@ -51,6 +51,8 @@ test('展示字段:面板快照可见,Agent list/scan.runs/帧不带', async () 
     workspaceStore: store,
     timings: () => ({ gracefulMs: 200, forceMs: 1000 }),
   })
+  const frames = []
+  service.frames.subscribe({ deliver: (frame) => frames.push(frame) })
   try {
     await service.init()
     const saved = await service.saveConfig({
@@ -75,6 +77,11 @@ test('展示字段:面板快照可见,Agent list/scan.runs/帧不带', async () 
     const run = snapshot.runs.find((item) => item.runId === started.runId)
     assert.equal(run.failureStage, '退出')
     assert.equal(run.exitCode, 3)
+
+    // 状态帧同步带出失败详情,面板不靠额外补拉 /runs 获取退出码
+    const terminal = frames.findLast((frame) => frame.kind === 'state' && frame.runId === started.runId && frame.state === 'failed-exit')
+    assert.equal(terminal?.failureStage, '退出')
+    assert.equal(terminal?.exitCode, 3)
 
     // Agent list 不带展示字段
     const listed = await service.runAction('list', {}, {})
@@ -141,6 +148,8 @@ test('退出码不可得:宿主重启后探测到进程已退出、拿不到退�
     workspaceStore: store,
     timings: () => ({ gracefulMs: 200, forceMs: 1000 }),
   })
+  const frames = []
+  service.frames.subscribe({ deliver: (frame) => frames.push(frame) })
   try {
     service.processes.probeExit = async () => ({ state: 'exited', code: null })
     await service.init()
@@ -155,6 +164,10 @@ test('退出码不可得:宿主重启后探测到进程已退出、拿不到退�
     assert.equal(record.failureStage, '退出')
     assert.equal(record.exitCode, null, '退出码落 null')
     assert.equal(record.failureDetail, '进程已退出，退出码不可得')
+    const terminal = frames.findLast((frame) => frame.kind === 'state' && frame.runId === 'r-exit' && frame.state === 'failed-exit')
+    assert.equal(terminal?.failureStage, '退出')
+    assert.equal(terminal?.failureDetail, '进程已退出，退出码不可得')
+    assert.equal(terminal?.exitCode, null)
   } finally {
     await service.shutdown()
     await delay(50)
