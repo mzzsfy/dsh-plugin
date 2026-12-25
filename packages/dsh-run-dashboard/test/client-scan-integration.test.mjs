@@ -13,6 +13,7 @@ import {
   sessionsState,
   workspacesState,
 } from './helpers/panel-harness.mjs'
+import { SCAN_KIND_LABELS } from '../src/model/scan-view.js'
 
 const SUGGESTIONS = [
   {
@@ -143,6 +144,61 @@ const topLevelScanGroups = plugin => [...plugin.document.querySelectorAll('[data
 const scanCalls = (plugin) => plugin.calls.filter(call => call.path === '/configs/scan')
 const importCalls = (plugin) => plugin.calls.filter(call => call.path === '/configs/import')
 const editorLoads = (plugin) => plugin.calls.filter(call => call.path === '/editor')
+
+test('扫描视觉:实际注入样式覆盖全部分类色、选中蓝作用域与轻量行底', async (t) => {
+  const fake = board()
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A),
+    routes: fake.routes,
+  })
+  t.after(() => plugin.dispose())
+  const css = plugin.document.getElementById('rd-style')?.textContent ?? ''
+  assert.ok(css.length > 0, '客户端样式已注入')
+  const colorStart = css.indexOf('/* 扫描结果的分类识别色与选中蓝')
+  const colorEnd = css.indexOf('/* ---------- 悬浮球', colorStart)
+  assert.ok(colorStart >= 0 && colorEnd > colorStart)
+  const colorCss = css.slice(colorStart, colorEnd)
+  const blockAt = (selector) => {
+    const at = colorCss.indexOf(selector)
+    assert.ok(at >= 0, `缺少 ${selector}`)
+    const open = colorCss.indexOf('{', at)
+    const close = colorCss.indexOf('}', open)
+    return colorCss.slice(open + 1, close)
+  }
+  const tonesOf = (block) => [...block.matchAll(/--rd-scan-kind-([a-z]+): hsl\((\d+) (\d+)% (\d+)%\)/g)]
+    .map(match => ({
+      kind: match[1], hue: Number(match[2]), saturation: Number(match[3]), light: Number(match[4]),
+    }))
+  const lightTones = tonesOf(blockAt('.rd-editor-overlay {'))
+  const darkTones = tonesOf(blockAt('[data-ds-dark-theme] .rd-editor-overlay {'))
+  const kinds = Object.keys(SCAN_KIND_LABELS)
+  assert.deepEqual(lightTones.map(tone => tone.kind), kinds)
+  assert.deepEqual(darkTones.map(tone => tone.kind), kinds)
+  assert.equal(new Set(lightTones.map(tone => tone.hue)).size, kinds.length)
+  for (let index = 0; index < kinds.length; index += 1) {
+    assert.ok(lightTones[index].saturation >= 70, `${kinds[index]} 分类色饱和度达到区分色门槛`)
+    assert.ok(darkTones[index].light > lightTones[index].light, `${kinds[index]} 暗色有独立亮度`)
+    assert.ok(colorCss.includes(`[data-kind="${kinds[index]}"] { --rd-scan-tone: var(--rd-scan-kind-${kinds[index]}); }`),
+      `${kinds[index]} 的分类色映射到语言组`)
+  }
+  assert.match(blockAt('.rd-editor-overlay {'), /--rd-scan-tone:\s*var\(--dsw-alias-label-tertiary\);/)
+  assert.match(blockAt('.rd-editor-overlay {'), /--rd-scan-active:\s*var\(--dsw-alias-state-business-primary\);/)
+
+  const scanStart = css.indexOf('.rd-editor__scan { position: absolute;')
+  const scanEnd = css.indexOf('/* 右键菜单:', scanStart)
+  assert.ok(scanStart >= 0 && scanEnd > scanStart)
+  const scanCss = css.slice(scanStart, scanEnd)
+  assert.doesNotMatch(scanCss, /--rd-accent/, '扫描面板不重配品牌 accent，底部主按钮仍用宿主品牌色')
+  assert.doesNotMatch(scanCss, /rd-button-primary/, '扫描面板不覆写主按钮填充')
+  assert.match(css, /\.rd-button-primary:not\(:disabled\) \{\s*background: var\(--rd-accent\);/)
+  assert.match(scanCss, /\.rd-editor__scan-group-checkbox:checked \+ \.rd-editor__scan-group-box,[\s\S]*?background: var\(--rd-scan-active\)/)
+  assert.match(scanCss, /\.rd-editor__scan-group-option input:checked \+ \.rd-switch__track \{ background: var\(--rd-scan-active\)/)
+  assert.match(scanCss, /\.rd-editor__scan-item input:checked \+ \.rd-switch__track \{ background: var\(--rd-scan-active\)/)
+  assert.match(scanCss, /\.rd-editor__scan-group\[data-group-type="language"\] > \.rd-editor__scan-group-head \{/)
+  assert.ok(scanCss.includes('.rd-editor__scan > .rd-editor__detail-head { flex: none; }'))
+  assert.ok(scanCss.includes('background: color-mix(in srgb, var(--rd-bg-muted) 70%, var(--rd-bg-panel))'))
+})
 
 test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后重读并选中新增配置、脏草稿禁用入口', async (t) => {
   const fake = board({ diagnostics: { unreadableDirs: 1, unreadableManifests: 1, oversizedManifests: 1, incompleteEntryProbes: 0 } })

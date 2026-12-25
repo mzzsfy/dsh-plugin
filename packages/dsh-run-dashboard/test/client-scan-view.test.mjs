@@ -1018,7 +1018,8 @@ test('扫描分组:组头三态方框、计数元信息与折叠后的组选', a
     input = group.querySelector('[data-role="scan-group-checkbox"]')
     assert.equal(input.checked, true)
     assert.equal(input.indeterminate, false)
-    assert.equal(group.querySelector('[data-role="scan-group-meta"]').textContent, '可添加 3 · 已选 3/3')
+    assert.equal(group.querySelector('[data-role="scan-group-meta"]').textContent, '可添加 3',
+      '全选且存在不可添加项时只保留可用数量，不重复已选数字')
   } finally {
     await view.dispose()
   }
@@ -1066,8 +1067,8 @@ test('扫描分组:父组与子组三态由已选集合推导,混合点击全选
     assert.equal(parentInput.indeterminate, false)
     assert.equal(appsInput.checked, true)
     assert.equal(rootInput.checked, true)
-    assert.equal(scanGroupOf(panel, 'language:node/folder:relative:apps').querySelector('[data-role="scan-group-meta"]').textContent,
-      '已选 2/2')
+    assert.equal(scanGroupOf(panel, 'language:node/folder:relative:apps').querySelector('[data-role="scan-group-meta"]'), null,
+      '全选且不存在无法添加项时组头保持单行')
 
     await view.React.act(async () => appsInput.click())
     assert.deepEqual(view.calls.at(-1), ['scan-group-toggle', ['ts:api', 'ts:web'], false])
@@ -1353,6 +1354,54 @@ test('Escape:扫描面板打开且非 busy 时先关扫描,busy 时不关', asyn
     await escape()
     assert.equal(view.calls.filter(call => call[0] === 'scan-close').length, closesAfterEmpty)
     assert.equal(view.calls.some(call => call[0] === 'close'), false, 'busy 时也不落到编辑器关闭')
+  } finally {
+    await view.dispose()
+  }
+})
+
+test('扫描视觉:语言组色带与图标、文件夹根图标、嵌套留位及独立提示行', async () => {
+  const view = await mountEditor()
+  try {
+    await view.render(buildState(), { scan: idleScan({ result: triStateScanResult, selected: new Set() }) })
+    let panel = view.container.querySelector('[data-role="editor-scan"]')
+    const glyphOf = key => scanGroupOf(panel, key).querySelector(':scope > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle > .rd-editor__scan-group-glyph')
+    assert.equal(panel.querySelector('[data-role="scan-hints"]'), null, '无筛选与折叠时不占提示行')
+    const toolbar = panel.querySelector('.rd-editor__scan-toolbar')
+    assert.ok(toolbar.querySelector('[data-role="scan-group-options"]') !== null, '全选与分组开关在同一条工具条')
+
+    const nodeGroup = scanGroupOf(panel, 'language:node')
+    const nodeToggle = nodeGroup.querySelector('[data-role="scan-group-toggle"]')
+    assert.equal(nodeToggle.querySelector('.rd-editor__scan-group-arrow').textContent, '', '折叠箭头由样式绘制')
+    const languageGlyph = glyphOf('language:node')
+    assert.equal(languageGlyph.tagName, 'SPAN')
+    assert.equal(languageGlyph.getAttribute('aria-hidden'), 'true')
+    assert.equal(languageGlyph.classList.contains('rd-editor__scan-group-glyph--space'), false)
+    assert.ok(languageGlyph.querySelector('svg') !== null, '语言组带代码图标')
+
+    const rootGlyph = glyphOf('language:node/folder:root')
+    assert.equal(rootGlyph.classList.contains('rd-editor__scan-group-glyph--space'), false)
+    assert.ok(rootGlyph.querySelector('svg') !== null, '文件夹森林根带文件夹图标')
+    const appsGlyph = glyphOf('language:node/folder:relative:apps')
+    assert.equal(appsGlyph.classList.contains('rd-editor__scan-group-glyph--space'), true, '嵌套文件夹保留同宽图标位但不画图标')
+    assert.equal(appsGlyph.querySelector('svg'), null)
+
+    await view.render(buildState(), { scan: idleScan({ result: triStateScanResult, selected: new Set(), filter: 'apps' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    const hints = panel.querySelector('[data-role="scan-hints"]')
+    assert.ok(hints !== null)
+    assert.equal(hints.querySelector('[data-role="scan-filter-scope"]').textContent, '全选只作用于当前显示项')
+    assert.equal(hints.closest('.rd-editor__scan-toolbar'), null, '范围提示不撑高着色工具条')
+
+    await view.render(buildState(), { scan: idleScan({ result: triStateScanResult, selected: new Set(), filter: '' }) })
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    await view.React.act(async () => panel.querySelector('[data-role="scan-group-switch"][data-dimension="language"]').click())
+    panel = view.container.querySelector('[data-role="editor-scan"]')
+    const folderRoot = scanGroupOf(panel, 'folder:root')
+    assert.ok(folderRoot.querySelector(':scope > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle > .rd-editor__scan-group-glyph svg') !== null,
+      '只开文件夹时顶层文件夹带文件夹图标')
+    const nestedFolder = scanGroupOf(panel, 'folder:relative:apps')
+    assert.equal(nestedFolder.querySelector(':scope > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle > .rd-editor__scan-group-glyph').classList.contains('rd-editor__scan-group-glyph--space'), true,
+      '只开文件夹时嵌套文件夹不叠图标')
   } finally {
     await view.dispose()
   }

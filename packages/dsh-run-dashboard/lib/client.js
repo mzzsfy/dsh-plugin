@@ -2695,6 +2695,24 @@ ${confirmOverwriteText({
 
   // src/client-editor-view.js
   var SCAN_TREE_VISIBLE_DEPTH = 8;
+  function scanGroupGlyphNode(h, folder) {
+    const paths = folder ? [["folder", "M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6c.4 0 .78.16 1.06.44L8.2 4.5h4.3A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"]] : [
+      ["left", "M5.25 5 2.5 8l2.75 3"],
+      ["right", "M10.75 5l2.75 3-2.75 3"],
+      ["slash", "M9 3.5 7 12.5"]
+    ];
+    return h("svg", {
+      width: 16,
+      height: 16,
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      "aria-hidden": true
+    }, paths.map(([key, d]) => h("path", { key, d })));
+  }
   var RELOAD_CONFIRM_TEXT = "确认重新加载？将丢弃未保存的修改";
   var CLOSE_CONFIRM_TEXT = "放弃未保存的改动？";
   function closeConfirmNode(h, { onConfirm, onCancel }) {
@@ -2865,7 +2883,7 @@ ${confirmOverwriteText({
       ]);
     };
     let nextGroupId = 0;
-    const renderGroup = (node, depth = 0) => {
+    const renderGroup = (node, depth = 0, parentType = null) => {
       const groupCollapsed = collapsed.has(node.key);
       const groupBodyId = `rd-scan-group-body-${nextGroupId}`;
       nextGroupId += 1;
@@ -2874,7 +2892,8 @@ ${confirmOverwriteText({
       if (node.count > selection.selectableCount) {
         metaParts.push(selection.selectableCount > 0 ? `可添加 ${selection.selectableCount}` : "无可添加");
       }
-      if (selection.selectedCount > 0) metaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`);
+      const partialSelection = selection.selectedCount > 0 && !selection.allSelected;
+      if (partialSelection) metaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`);
       const metaText = metaParts.join(" · ");
       const toggleAriaParts = [
         `${node.fullLabel}，共 ${node.count} 项`,
@@ -2894,6 +2913,12 @@ ${confirmOverwriteText({
       if (node.type === SCAN_GROUP_DIMENSION_LANGUAGE) groupProps["data-kind"] = node.kind;
       else groupProps["data-folder-kind"] = node.folderKind;
       const checkboxIndeterminate = selection.someSelected && !selection.allSelected;
+      const folderRoot = node.type === SCAN_GROUP_DIMENSION_FOLDER && (parentType === null || parentType === SCAN_GROUP_DIMENSION_LANGUAGE);
+      const glyph = node.type === SCAN_GROUP_DIMENSION_LANGUAGE || folderRoot ? h(
+        "span",
+        { key: "glyph", className: "rd-editor__scan-group-glyph", "aria-hidden": "true" },
+        scanGroupGlyphNode(h, node.type === SCAN_GROUP_DIMENSION_FOLDER)
+      ) : h("span", { key: "glyph", className: "rd-editor__scan-group-glyph rd-editor__scan-group-glyph--space", "aria-hidden": "true" });
       const bodyChildren = [];
       if (!groupCollapsed) {
         for (const [index, suggestion] of node.suggestions.entries()) bodyChildren.push(renderSuggestion(suggestion, index));
@@ -2901,7 +2926,7 @@ ${confirmOverwriteText({
           bodyChildren.push(h("div", {
             key: "children",
             className: `rd-editor__scan-group-children${depth >= SCAN_TREE_VISIBLE_DEPTH ? " rd-editor__scan-group-children--capped" : ""}`
-          }, node.children.map((child) => renderGroup(child, depth + 1))));
+          }, node.children.map((child) => renderGroup(child, depth + 1, node.type))));
         }
       }
       return h("div", groupProps, [
@@ -2947,7 +2972,8 @@ ${confirmOverwriteText({
             title: node.fullLabel,
             onClick: () => onToggleGroup?.(node.key)
           }, [
-            h("span", { key: "arrow", className: "rd-editor__scan-group-arrow", "aria-hidden": "true" }, groupCollapsed ? "▸" : "▾"),
+            h("span", { key: "arrow", className: "rd-editor__scan-group-arrow", "aria-hidden": "true" }),
+            glyph,
             h("span", { key: "label", className: "rd-editor__scan-group-label" }, [
               h("span", { key: "name", className: "rd-editor__scan-group-name" }, node.label),
               metaText === "" ? null : h("span", {
@@ -3037,6 +3063,36 @@ ${confirmOverwriteText({
             disabled: loading || busy || visibleSelectable.size === 0,
             onClick: () => onToggleAll?.(!allSelected)
           }, allSelected ? "取消全选" : "全选"),
+          h("div", {
+            key: "group-options",
+            className: "rd-editor__scan-group-options",
+            role: "group",
+            "aria-label": "分组方式",
+            "data-role": "scan-group-options"
+          }, SCAN_GROUP_DIMENSIONS.map((dimension) => h("label", {
+            key: dimension,
+            className: "rd-switch rd-editor__scan-group-option",
+            "data-role": "scan-group-option",
+            "data-dimension": dimension
+          }, [
+            h("input", {
+              key: "control",
+              type: "checkbox",
+              checked: options[dimension],
+              "aria-label": SCAN_GROUP_DIMENSION_LABELS[dimension],
+              "data-role": "scan-group-switch",
+              "data-dimension": dimension,
+              onChange: (event) => onGroupOption?.(dimension, event.currentTarget.checked)
+            }),
+            h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
+            h("span", {
+              key: "label",
+              className: "rd-editor__scan-group-option-label",
+              "data-role": "scan-group-option-label"
+            }, SCAN_GROUP_DIMENSION_LABELS[dimension])
+          ])))
+        ]),
+        filterActive || hasCollapsedItems ? h("div", { key: "hints", className: "rd-editor__scan-hints", "data-role": "scan-hints" }, [
           filterActive ? h("span", {
             key: "scope",
             className: "rd-editor__scan-filter-scope",
@@ -3047,35 +3103,7 @@ ${confirmOverwriteText({
             className: "rd-editor__scan-collapse-scope",
             "data-role": "scan-collapse-scope"
           }, "全选包含已折叠项") : null
-        ]),
-        h("div", {
-          key: "group-options",
-          className: "rd-editor__scan-group-options",
-          role: "group",
-          "aria-label": "分组方式",
-          "data-role": "scan-group-options"
-        }, SCAN_GROUP_DIMENSIONS.map((dimension) => h("label", {
-          key: dimension,
-          className: "rd-switch rd-editor__scan-group-option",
-          "data-role": "scan-group-option",
-          "data-dimension": dimension
-        }, [
-          h("input", {
-            key: "control",
-            type: "checkbox",
-            checked: options[dimension],
-            "aria-label": SCAN_GROUP_DIMENSION_LABELS[dimension],
-            "data-role": "scan-group-switch",
-            "data-dimension": dimension,
-            onChange: (event) => onGroupOption?.(dimension, event.currentTarget.checked)
-          }),
-          h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
-          h("span", {
-            key: "label",
-            className: "rd-editor__scan-group-option-label",
-            "data-role": "scan-group-option-label"
-          }, SCAN_GROUP_DIMENSION_LABELS[dimension])
-        ]))),
+        ]) : null,
         scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null,
         scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null,
         ...suggestionNodes,
@@ -9328,6 +9356,7 @@ ${confirmOverwriteText({
 ${root} {
   --rd-bg-panel: var(--dsw-alias-bg-layer-1);
   --rd-bg-subtle: var(--dsw-alias-bg-layer-2);
+  --rd-bg-muted: var(--dsw-alias-bg-module-platform);
   --rd-bg-hover: var(--dsw-alias-interactive-bg-hover);
   --rd-bg-selected: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);
   --rd-line: var(--dsw-alias-border-l2);
@@ -9342,11 +9371,38 @@ ${root} {
   --rd-shadow-overlay: var(--dsw-shadow-lv3);
 }
 `;
+      const SCAN_KIND_TONES = [
+        ["node", 142, 70, 38, 64],
+        ["deno", 168, 70, 38, 64],
+        ["python", 214, 72, 42, 68],
+        ["go", 195, 72, 38, 64],
+        ["rust", 18, 72, 36, 58],
+        ["java", 356, 72, 42, 66],
+        ["dotnet", 264, 72, 42, 66],
+        ["php", 288, 71, 42, 66],
+        ["ruby", 334, 72, 42, 66],
+        ["elixir", 310, 70, 42, 66],
+        ["scala", 238, 70, 42, 66],
+        ["dart", 72, 70, 34, 54],
+        ["swift", 40, 72, 36, 58]
+      ];
+      const scanKindTokens = (dark) => SCAN_KIND_TONES.map(([kind, hue, saturation, light, darkLight]) => `  --rd-scan-kind-${kind}: hsl(${hue} ${saturation}% ${dark ? darkLight : light}%);`).join("\n");
+      const SCAN_KIND_TONE_RULES = SCAN_KIND_TONES.map(([kind]) => `.rd-editor__scan-group[data-group-type="language"][data-kind="${kind}"] { --rd-scan-tone: var(--rd-scan-kind-${kind}); }`).join("\n");
       const CSS2 = `
 ${RD_TOKENS(".rd-float-panel")}
 ${RD_TOKENS(".rd-ball, .rd-settings, .rd-settings-block, .rd-menu")}
 ${RD_TOKENS(".rd-editor-overlay")}
 ${RD_TOKENS(".rd-search-modal, .rd-deep")}
+/* 扫描结果的分类识别色与选中蓝：语言色只标识语言，选中蓝不改写主操作按钮色。 */
+.rd-editor-overlay {
+${scanKindTokens(false)}
+  --rd-scan-tone: var(--dsw-alias-label-tertiary);
+  --rd-scan-active: var(--dsw-alias-state-business-primary);
+}
+[data-ds-dark-theme] .rd-editor-overlay {
+${scanKindTokens(true)}
+}
+${SCAN_KIND_TONE_RULES}
 /* ---------- 悬浮球:44px 固定,hairline 描边 + 双层柔和阴影 ---------- */
 .rd-ball {
   position: fixed;
@@ -9848,6 +9904,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-empty-new, .rd-empty-scan { margin: 0; }
 /* 从项目添加运行配置:盖住整个编辑器,结果区自己滚动 */
 .rd-editor__scan { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--rd-bg-panel); color: var(--rd-text); outline: none; }
+.rd-editor__scan > .rd-editor__detail-head { flex: none; }
 .rd-editor__scan-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
 .rd-editor__scan-subtitle, .rd-editor__scan-status, .rd-editor__scan-notice { color: var(--rd-text-2); font-size: 12px; line-height: 18px; }
 .rd-editor__scan-progress { color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -9860,19 +9917,28 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 }
 .rd-editor__scan .rd-button { min-height: 32px; flex: 0 0 auto; white-space: nowrap; }
 .rd-editor__scan-search .rd-button, .rd-editor__scan-toolbar .rd-button { min-height: 32px; padding-inline: 12px; }
-.rd-editor__scan-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rd-editor__scan-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--rd-scan-active) 6%, transparent);
+}
+.rd-editor__scan-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .rd-editor__scan-filter-scope, .rd-editor__scan-collapse-scope { color: var(--rd-text-2); font-size: 12px; }
-.rd-editor__scan-group-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; }
+.rd-editor__scan-group-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; margin-left: auto; }
 .rd-editor__scan-group-option { font-size: 12px; color: var(--rd-text-2); }
 .rd-editor__scan-group-option .rd-switch__track { width: 34px; height: 19px; }
 .rd-editor__scan-group-option .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
 .rd-editor__scan-group-option input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-editor__scan-group-option input:checked + .rd-switch__track { background: var(--rd-scan-active); opacity: 1; }
+.rd-editor__scan-group-option input:focus-visible + .rd-switch__track { outline: 2px solid var(--rd-scan-active); outline-offset: 1px; }
 .rd-editor__scan-group-option input:disabled + .rd-switch__track { opacity: 0.5; }
 .rd-editor__scan-group-option-label { color: var(--rd-text); }
-.rd-editor__scan-group-toggle:focus-visible {
-  outline: 2px solid var(--rd-accent);
-  outline-offset: 2px;
-}
+.rd-editor .rd-editor__scan :is(button, summary):focus-visible { outline-color: var(--rd-scan-active); }
 .rd-editor__scan-error {
   color: var(--rd-text);
   font-size: 12px;
@@ -9883,7 +9949,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   background: color-mix(in srgb, var(--rd-err) 8%, transparent);
 }
 .rd-editor__scan-empty { display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 8px; padding: 24px 0; text-align: center; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
-.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; min-width: 0; border-top: 1px solid var(--rd-line-soft); padding-top: 10px; }
+.rd-editor__scan-group { display: flex; flex-direction: column; gap: 0; min-width: 0; }
 .rd-editor__scan-group-head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
 .rd-editor__scan-group-select {
   position: relative;
@@ -9893,6 +9959,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   justify-content: center;
   width: 28px;
   height: 28px;
+  margin-top: 2px;
   border-radius: var(--dsw-radius-sm);
   cursor: pointer;
 }
@@ -9924,8 +9991,8 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-editor__scan-group-box::after { content: ''; position: absolute; opacity: 0; }
 .rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box,
 .rd-editor__scan-group-checkbox:indeterminate + .rd-editor__scan-group-box {
-  background: var(--rd-accent);
-  border-color: var(--rd-accent);
+  background: var(--rd-scan-active);
+  border-color: var(--rd-scan-active);
 }
 .rd-editor__scan-group-checkbox:checked + .rd-editor__scan-group-box::after {
   width: 4px;
@@ -9942,7 +10009,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   opacity: 1;
 }
 .rd-editor__scan-group-checkbox:focus-visible + .rd-editor__scan-group-box {
-  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline: 2px solid var(--rd-scan-active);
   outline-offset: 2px;
 }
 .rd-editor__scan-group-checkbox:disabled { cursor: not-allowed; }
@@ -9964,9 +10031,43 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   cursor: pointer;
 }
 .rd-editor__scan-group-toggle:hover { background: var(--rd-bg-hover); }
-.rd-editor__scan-group-arrow { flex: none; width: 14px; color: var(--rd-text-2); font-size: 12px; line-height: 20px; text-align: center; }
-.rd-editor__scan-group-label { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head {
+  background: color-mix(in srgb, var(--rd-scan-tone) 7%, transparent);
+  border-radius: var(--dsw-radius-sm);
+}
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head:hover {
+  background: color-mix(in srgb, var(--rd-scan-tone) 11%, transparent);
+}
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle:hover { background: transparent; }
+.rd-editor__scan-group-arrow { flex: none; display: inline-grid; place-items: center; width: 14px; height: 24px; color: var(--rd-text-2); }
+.rd-editor__scan-group-arrow::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+  transition: transform 120ms ease;
+}
+.rd-editor__scan-group-toggle[aria-expanded="false"] .rd-editor__scan-group-arrow::before { transform: rotate(-45deg); }
+.rd-editor__scan-group-glyph {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--rd-text-3);
+}
+.rd-editor__scan-group-glyph svg { display: block; width: 16px; height: 16px; }
+.rd-editor__scan-group-glyph--space { visibility: hidden; }
+.rd-editor__scan-group[data-group-type="language"] > .rd-editor__scan-group-head > .rd-editor__scan-group-toggle > .rd-editor__scan-group-glyph {
+  background: color-mix(in srgb, var(--rd-scan-tone) 12%, transparent);
+  color: color-mix(in srgb, var(--rd-scan-tone) 88%, var(--rd-text));
+}
+.rd-editor__scan-group-label { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; padding-top: 2px; }
 .rd-editor__scan-group-name { min-width: 0; font-size: 13px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.rd-editor__scan-body > .rd-editor__scan-group > .rd-editor__scan-group-head .rd-editor__scan-group-name { font-size: 14px; }
 .rd-editor__scan-group-meta { color: var(--rd-text-2); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 .rd-editor__scan-group-count {
   flex: none;
@@ -9982,6 +10083,7 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
   font-size: 12px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
+  margin-top: 2px;
 }
 .rd-editor__scan-group-items { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; }
 .rd-editor__scan-group-items[hidden] { display: none; }
@@ -10004,12 +10106,13 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 }
 .rd-editor__scan-group-children--capped { padding-left: 0; }
 .rd-editor__scan-group-children--capped::before { display: none; }
-.rd-editor__scan-group .rd-editor__scan-group { border-top: 0; padding-top: 0; }
-.rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); color: var(--rd-text); font-size: 12px; }
+.rd-editor__scan-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 0; border-radius: var(--dsw-radius-sm); background: color-mix(in srgb, var(--rd-bg-muted) 70%, var(--rd-bg-panel)); color: var(--rd-text); font-size: 12px; }
 .rd-editor__scan-item.rd-switch:hover { background: var(--rd-bg-hover); }
 .rd-editor__scan-item .rd-switch__track { margin-top: 3px; width: 34px; height: 19px; }
 .rd-editor__scan-item .rd-switch__thumb { top: 3px; left: 3px; width: 13px; height: 13px; }
 .rd-editor__scan-item input:checked + .rd-switch__track .rd-switch__thumb { transform: translateX(15px); }
+.rd-editor__scan-item input:checked + .rd-switch__track { background: var(--rd-scan-active); opacity: 1; }
+.rd-editor__scan-item input:focus-visible + .rd-switch__track { outline: 2px solid var(--rd-scan-active); outline-offset: 1px; }
 .rd-editor__scan-item input:disabled + .rd-switch__track { opacity: 0.4; }
 .rd-editor__scan-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .rd-editor__scan-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -10031,6 +10134,10 @@ ${RD_TOKENS(".rd-search-modal, .rd-deep")}
 .rd-editor__scan-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 12px 4px; }
 .rd-editor__scan-entry-button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
 .rd-editor__scan-entry-reason { color: var(--rd-text-3); font-size: 12px; line-height: 18px; }
+@media (prefers-reduced-motion: reduce) {
+  .rd-editor__scan-group-arrow::before,
+  .rd-editor__scan-group-box { transition: none; }
+}
 @media (max-width: 700px) {
   .rd-editor__scan-body { padding: 12px 16px; }
   .rd-editor__scan-foot { padding-bottom: max(10px, env(safe-area-inset-bottom)); }

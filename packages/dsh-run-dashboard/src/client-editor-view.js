@@ -39,6 +39,20 @@ import {
 
 const SCAN_TREE_VISIBLE_DEPTH = 8
 
+function scanGroupGlyphNode(h, folder) {
+  const paths = folder
+    ? [['folder', 'M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6c.4 0 .78.16 1.06.44L8.2 4.5h4.3A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z']]
+    : [
+        ['left', 'M5.25 5 2.5 8l2.75 3'],
+        ['right', 'M10.75 5l2.75 3-2.75 3'],
+        ['slash', 'M9 3.5 7 12.5'],
+    ]
+  return h('svg', {
+    width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+  }, paths.map(([key, d]) => h('path', { key, d })))
+}
+
 // 重新加载是丢弃草稿的出口:第一次点击只在横幅上弹确认,确认后才调 onReload(r24 L227)
 const RELOAD_CONFIRM_TEXT = '确认重新加载？将丢弃未保存的修改'
 // 有未保存改动时关闭编辑器要先确认(r24 L14):Esc 与右上角关闭走这一条,取消按钮不弹
@@ -209,7 +223,7 @@ function scanPanelNode(h, {
     ])
   }
   let nextGroupId = 0
-  const renderGroup = (node, depth = 0) => {
+  const renderGroup = (node, depth = 0, parentType = null) => {
     const groupCollapsed = collapsed.has(node.key)
     const groupBodyId = `rd-scan-group-body-${nextGroupId}`
     nextGroupId += 1
@@ -218,7 +232,8 @@ function scanPanelNode(h, {
     if (node.count > selection.selectableCount) {
       metaParts.push(selection.selectableCount > 0 ? `可添加 ${selection.selectableCount}` : '无可添加')
     }
-    if (selection.selectedCount > 0) metaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`)
+    const partialSelection = selection.selectedCount > 0 && !selection.allSelected
+    if (partialSelection) metaParts.push(`已选 ${selection.selectedCount}/${selection.selectableCount}`)
     const metaText = metaParts.join(' · ')
     const toggleAriaParts = [
       `${node.fullLabel}，共 ${node.count} 项`,
@@ -238,6 +253,11 @@ function scanPanelNode(h, {
     if (node.type === SCAN_GROUP_DIMENSION_LANGUAGE) groupProps['data-kind'] = node.kind
     else groupProps['data-folder-kind'] = node.folderKind
     const checkboxIndeterminate = selection.someSelected && !selection.allSelected
+    const folderRoot = node.type === SCAN_GROUP_DIMENSION_FOLDER && (parentType === null || parentType === SCAN_GROUP_DIMENSION_LANGUAGE)
+    const glyph = node.type === SCAN_GROUP_DIMENSION_LANGUAGE || folderRoot
+      ? h('span', { key: 'glyph', className: 'rd-editor__scan-group-glyph', 'aria-hidden': 'true' },
+        scanGroupGlyphNode(h, node.type === SCAN_GROUP_DIMENSION_FOLDER))
+      : h('span', { key: 'glyph', className: 'rd-editor__scan-group-glyph rd-editor__scan-group-glyph--space', 'aria-hidden': 'true' })
     const bodyChildren = []
     if (!groupCollapsed) {
       for (const [index, suggestion] of node.suggestions.entries()) bodyChildren.push(renderSuggestion(suggestion, index))
@@ -245,7 +265,7 @@ function scanPanelNode(h, {
         bodyChildren.push(h('div', {
           key: 'children',
           className: `rd-editor__scan-group-children${depth >= SCAN_TREE_VISIBLE_DEPTH ? ' rd-editor__scan-group-children--capped' : ''}`,
-        }, node.children.map(child => renderGroup(child, depth + 1))))
+        }, node.children.map(child => renderGroup(child, depth + 1, node.type))))
       }
     }
     return h('div', groupProps, [
@@ -291,7 +311,8 @@ function scanPanelNode(h, {
           title: node.fullLabel,
           onClick: () => onToggleGroup?.(node.key),
         }, [
-          h('span', { key: 'arrow', className: 'rd-editor__scan-group-arrow', 'aria-hidden': 'true' }, groupCollapsed ? '▸' : '▾'),
+          h('span', { key: 'arrow', className: 'rd-editor__scan-group-arrow', 'aria-hidden': 'true' }),
+          glyph,
           h('span', { key: 'label', className: 'rd-editor__scan-group-label' }, [
             h('span', { key: 'name', className: 'rd-editor__scan-group-name' }, node.label),
             metaText === '' ? null : h('span', {
@@ -366,41 +387,43 @@ function scanPanelNode(h, {
           disabled: loading || busy || visibleSelectable.size === 0,
           onClick: () => onToggleAll?.(!allSelected),
         }, allSelected ? '取消全选' : '全选'),
+        h('div', {
+          key: 'group-options',
+          className: 'rd-editor__scan-group-options',
+          role: 'group',
+          'aria-label': '分组方式',
+          'data-role': 'scan-group-options',
+        }, SCAN_GROUP_DIMENSIONS.map(dimension => h('label', {
+          key: dimension,
+          className: 'rd-switch rd-editor__scan-group-option',
+          'data-role': 'scan-group-option',
+          'data-dimension': dimension,
+        }, [
+          h('input', {
+            key: 'control',
+            type: 'checkbox',
+            checked: options[dimension],
+            'aria-label': SCAN_GROUP_DIMENSION_LABELS[dimension],
+            'data-role': 'scan-group-switch',
+            'data-dimension': dimension,
+            onChange: event => onGroupOption?.(dimension, event.currentTarget.checked),
+          }),
+          h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
+          h('span', {
+            key: 'label',
+            className: 'rd-editor__scan-group-option-label',
+            'data-role': 'scan-group-option-label',
+          }, SCAN_GROUP_DIMENSION_LABELS[dimension]),
+        ]))),
+      ]),
+      filterActive || hasCollapsedItems ? h('div', { key: 'hints', className: 'rd-editor__scan-hints', 'data-role': 'scan-hints' }, [
         filterActive ? h('span', {
           key: 'scope', className: 'rd-editor__scan-filter-scope', 'data-role': 'scan-filter-scope',
         }, '全选只作用于当前显示项') : null,
         hasCollapsedItems ? h('span', {
           key: 'collapsed-scope', className: 'rd-editor__scan-collapse-scope', 'data-role': 'scan-collapse-scope',
         }, '全选包含已折叠项') : null,
-      ]),
-      h('div', {
-        key: 'group-options',
-        className: 'rd-editor__scan-group-options',
-        role: 'group',
-        'aria-label': '分组方式',
-        'data-role': 'scan-group-options',
-      }, SCAN_GROUP_DIMENSIONS.map(dimension => h('label', {
-        key: dimension,
-        className: 'rd-switch rd-editor__scan-group-option',
-        'data-role': 'scan-group-option',
-        'data-dimension': dimension,
-      }, [
-        h('input', {
-          key: 'control',
-          type: 'checkbox',
-          checked: options[dimension],
-          'aria-label': SCAN_GROUP_DIMENSION_LABELS[dimension],
-          'data-role': 'scan-group-switch',
-          'data-dimension': dimension,
-          onChange: event => onGroupOption?.(dimension, event.currentTarget.checked),
-        }),
-        h('span', { key: 'track', className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
-        h('span', {
-          key: 'label',
-          className: 'rd-editor__scan-group-option-label',
-          'data-role': 'scan-group-option-label',
-        }, SCAN_GROUP_DIMENSION_LABELS[dimension]),
-      ]))),
+      ]) : null,
       scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null,
       scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null,
       ...suggestionNodes,
