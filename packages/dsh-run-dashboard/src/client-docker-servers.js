@@ -191,7 +191,7 @@ export function dockerTargetPayloadOf(draft) {
 
 // Docker 服务器管理器:由设置页在表单「管理」按钮下挂载;只有 SSR 的客户端与接口由外部注入。
 export function createDockerServers({ h, hooks, request, toolIcon }) {
-  const { useState, useCallback } = hooks
+  const { useState, useCallback, useRef } = hooks
   const field = (key, label, value, onChange, options = {}) => h('label', { key, className: 'rd-field', title: options.title ?? '' }, [
     h('span', { key: 'label', className: 'rd-field-label' }, label),
     h('input', {
@@ -216,12 +216,29 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       choices.some(item => item.serverId === selectedId) ? selectedId : (choices[0]?.serverId ?? ''),
     )
     const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find(item => item.serverId === selected)))
+    const [editorOpen, setEditorOpen] = useState(false)
+    const [focusTick, setFocusTick] = useState(0)
+    const editorRef = useRef(null)
+    const openerRef = useRef(null)
     const [testState, setTestState] = useState(null)
     const [confirmRemove, setConfirmRemove] = useState(false)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
     // 外部连接列表晚于组件挂载到达时同步进来
     hooks.useEffect(() => { setServers(initial) }, [initialServers])
+    hooks.useEffect(() => {
+      if (editorOpen) {
+        const editor = editorRef.current
+        if (editor === null) return
+        const first = editor.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+        const title = editor.querySelector('.rd-settings-editor__title')
+        ;(first ?? title ?? editor).focus()
+        return
+      }
+      const opener = openerRef.current
+      openerRef.current = null
+      if (opener?.isConnected) opener.focus()
+    }, [editorOpen, focusTick])
     // 「作为运行目标」:仅 SSH 连接显示,连接本身就是运行环境(勾选控制是否可在任务中直选)
     const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find(item => item.serverId === selected)?.asEnvironment === true)
     const builtin = direct === false && selected === 'local'
@@ -238,9 +255,25 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       setError(null)
     }
 
-    const pick = (serverId) => {
+    const pick = (serverId, opener = globalThis.document?.activeElement ?? null) => {
+      openerRef.current = opener
       reset(serverId)
+      setFocusTick((previous) => previous + 1)
+      setEditorOpen(true)
       if (!direct) onChanged?.(servers, serverId)
+    }
+    const openNew = (opener = globalThis.document?.activeElement ?? null) => {
+      openerRef.current = opener
+      reset('')
+      setFocusTick((previous) => previous + 1)
+      setEditorOpen(true)
+    }
+    const closeEditor = () => {
+      setConfirmRemove(false)
+      setTestState(null)
+      setError(null)
+      if (direct) reset(selected !== '' ? selected : (visible(servers)[0]?.serverId ?? ''))
+      setEditorOpen(false)
     }
 
     const submit = useCallback(async (run) => {
@@ -342,6 +375,8 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
       setDraft(dockerServerDraftOf(null))
       setTestState(null)
       setError(null)
+      openerRef.current = null
+      setEditorOpen(false)
       onChanged?.(list, '')
     }), [request, selected, submit, onChanged])
 
@@ -353,8 +388,10 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
           h('button', {
             type: 'button', className: 'rd-server-row', disabled: busy,
             'data-settings': `docker-server-${item.serverId}`,
-            'aria-current': selected === item.serverId ? 'true' : undefined,
-            onClick: () => pick(item.serverId),
+            'aria-current': editorOpen && selected === item.serverId ? 'true' : undefined,
+            'aria-expanded': editorOpen && selected === item.serverId ? 'true' : 'false',
+            'aria-controls': 'rd-docker-server-editor',
+            onClick: (event) => pick(item.serverId, event.currentTarget),
           }, toolIcon?.('console'), h('span', { className: 'rd-server-name' }, name),
           detail && h('span', { className: 'rd-settings-tag' }, detail)))
       }))
@@ -412,16 +449,42 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
           ? h('div', { key: 'test-trusted', className: 'rd-settings-hint', 'data-settings': 'docker-server-trusted' }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`)
           : h('div', { key: 'test-failed', className: 'rd-warn', role: 'alert', 'data-settings': 'docker-server-test-error' }, testState.text)
 
+    const editorTitle = builtin ? '本机连接' : selected !== '' ? '编辑连接' : '新建连接'
     return h('div', { className: 'rd-settings-management', 'data-settings': 'docker-servers' }, [
-      h('section', { key: 'list', className: 'rd-settings-column' }, [
-        h('div', { key: 'head', className: 'rd-server-head' }, [
-          h('h3', { key: 'title', className: 'rd-settings-title' }, direct === true ? 'SSH 连接' : 'Docker 服务器'),
-          h('button', { key: 'new', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-new', onClick: () => reset('') }, toolIcon?.('add') ?? '+', '新增'),
+      h('section', { key: 'list', className: 'rd-settings-column rd-settings-card' }, [
+        h('div', { key: 'head', className: 'rd-settings-section-head' }, [
+          h('div', { key: 'heading', className: 'rd-settings-heading' }, [
+            h('h3', { key: 'title', tabIndex: -1, className: 'rd-settings-title' }, direct === true ? 'SSH 连接' : 'Docker 服务器'),
+            h('span', { key: 'count', className: 'rd-settings-count' }, `${listed.length} 项`),
+          ]),
+          h('div', { key: 'actions', className: 'rd-settings-toolbar' }, [
+            direct === false ? h('button', {
+              key: 'close-manager', type: 'button', className: 'rd-button', disabled: busy,
+              'data-settings': 'docker-manager-close', onClick: () => onClose?.(),
+            }, '关闭') : null,
+            h('button', {
+              key: 'new', type: 'button', className: editorOpen ? 'rd-button' : 'rd-button rd-button-primary',
+              disabled: busy, 'data-settings': 'docker-server-new',
+              'aria-expanded': editorOpen ? 'true' : 'false', 'aria-controls': 'rd-docker-server-editor',
+              onClick: (event) => openNew(event.currentTarget),
+            }, toolIcon?.('add') ?? '+', direct === true ? '新增连接' : '新增服务器'),
+          ]),
         ]),
         rows,
       ]),
-      h('section', { key: 'form', className: 'rd-settings-column' }, [
-        h('h3', { key: 'title', className: 'rd-settings-title' }, builtin ? '本机连接' : selected ? '编辑连接' : '新建连接'),
+      h('section', {
+        key: 'form', id: 'rd-docker-server-editor', ref: editorRef, tabIndex: -1,
+        className: 'rd-settings-column rd-settings-editor',
+        'data-settings': 'docker-server-editor', 'aria-label': editorTitle, hidden: editorOpen === false,
+      }, [
+        h('div', { key: 'head', className: 'rd-settings-editor__head' }, [
+          h('h3', { key: 'title', tabIndex: -1, className: 'rd-settings-editor__title' }, editorTitle),
+          h('button', {
+            key: 'close', type: 'button', className: 'rd-icon-button', title: '关闭连接编辑',
+            'aria-label': '关闭连接编辑', disabled: busy, 'data-settings': 'docker-server-editor-close',
+            'aria-controls': 'rd-docker-server-editor', onClick: closeEditor,
+          }, toolIcon?.('close') ?? '关闭'),
+        ]),
         h('div', { key: 'fields', className: 'rd-server-fields', 'data-auth': draft.auth }, [
           field('name', '名称', draft.name, value => edit({ name: value }), { placeholder: '如 研发引擎', disabled: builtin || busy, dataSettings: 'docker-server-name' }),
           authSelect,
@@ -456,7 +519,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
         : h('div', { key: 'actions', className: 'rd-server-actions' }, [
           h('button', { key: 'remove', type: 'button', className: 'rd-button rd-delete', hidden: !savedName || builtin, disabled: busy || builtin || !savedName, 'data-settings': 'docker-server-remove', onClick: () => setConfirmRemove(true) }, toolIcon?.('trash'), '删除'),
           h('button', { key: 'test', type: 'button', className: 'rd-button', disabled: busy || builtin, 'data-settings': 'docker-server-test', onClick: () => void testConnection() }, '测试连接'),
-          h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-close', onClick: () => direct ? reset(selected || listed[0]?.serverId || '') : onClose?.() }, '取消'),
+          h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'docker-server-close', onClick: closeEditor }, '取消'),
           h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy || builtin, 'data-settings': 'docker-server-save', onClick: () => void save() }, '保存'),
         ]),
       ]),

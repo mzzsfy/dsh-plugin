@@ -364,9 +364,17 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [loadFailed, setLoadFailed] = useState(false)
     const [busy, setBusy] = useState(false)
     const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT)
+    const [targetEditorOpen, setTargetEditorOpen] = useState(false)
+    const [targetFocusTick, setTargetFocusTick] = useState(0)
     const [highlightedTargetId, setHighlightedTargetId] = useState(null)
     // SDK 草稿的所属运行环境:空串即本机,落盘为 null
     const [sdkDraft, setSdkDraft] = useState({ id: '', type: 'generic', label: '', bin: '', targetId: '' })
+    const [sdkEditorOpen, setSdkEditorOpen] = useState(false)
+    const [sdkFocusTick, setSdkFocusTick] = useState(0)
+    const sdkEditorRef = useRef(null)
+    const sdkOpenerRef = useRef(null)
+    const targetEditorRef = useRef(null)
+    const targetOpenerRef = useRef(null)
     // SDK 表单里 bin 是否由用户手改过:选定条目时手改值优先,不被自动填充覆盖
     const [sdkBinTouched, setSdkBinTouched] = useState(false)
     // 每个表单自己的就地错误行:目标表单与 SDK 表单分开,失败信息不再挤进全局一条
@@ -378,6 +386,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [dockerServersBusy, setDockerServersBusy] = useState(false)
     const [dockerServersError, setDockerServersError] = useState(null)
     const [dockerManagerOpen, setDockerManagerOpen] = useState(false)
+    const dockerManagerRef = useRef(null)
+    const dockerManagerOpenerRef = useRef(null)
     // 等待用户二次确认的 SDK 删除:记录引用列表,确认后带 force 再删
     const [pendingSdkDelete, setPendingSdkDelete] = useState(null)
     // 就地错误在用户改草稿后不再成立:任何字段一改就清,残缺提示会误导
@@ -388,6 +398,41 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     useEffect(() => {
       setSdkFormError(null)
     }, [sdkDraft])
+    useEffect(() => {
+      if (sdkEditorOpen) {
+        const editor = sdkEditorRef.current
+        if (editor === null) return
+        const first = editor.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+        const title = editor.querySelector('.rd-settings-editor__title')
+        ;(first ?? title ?? editor).focus()
+        return
+      }
+      const opener = sdkOpenerRef.current
+      sdkOpenerRef.current = null
+      if (opener?.isConnected) opener.focus()
+    }, [sdkEditorOpen, sdkFocusTick])
+    useEffect(() => {
+      if (targetEditorOpen) {
+        const editor = targetEditorRef.current
+        if (editor === null) return
+        const first = editor.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+        const title = editor.querySelector('.rd-settings-editor__title')
+        ;(first ?? title ?? editor).focus()
+        return
+      }
+      const opener = targetOpenerRef.current
+      targetOpenerRef.current = null
+      if (opener?.isConnected) opener.focus()
+    }, [targetEditorOpen, targetFocusTick])
+    useEffect(() => {
+      if (dockerManagerOpen) {
+        dockerManagerRef.current?.querySelector('.rd-settings-title')?.focus()
+        return
+      }
+      const opener = dockerManagerOpenerRef.current
+      dockerManagerOpenerRef.current = null
+      if (opener?.isConnected) opener.focus()
+    }, [dockerManagerOpen])
 
     // 选定 SDK 类型后自动探测本机该类型的安装目录:只在本机(未选运行环境)时探测
     useEffect(() => {
@@ -658,8 +703,12 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }
       if (first?.ok !== true) { setSdkFormError(actionFailureText(first)); return }
       setPendingSdkDelete(null)
+      if (sdkDraft.id === sdkId) {
+        sdkOpenerRef.current = null
+        setSdkEditorOpen(false)
+      }
       await reload()
-    }), [submit, request, reload, corrupted])
+    }), [submit, request, reload, corrupted, sdkDraft.id])
 
     const forceRemoveSdk = useCallback(() => {
       if (pendingSdkDelete === null) return
@@ -669,9 +718,13 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         if (result?.ok !== true) { setSdkFormError(actionFailureText(result)); return }
         setPendingSdkDelete(null)
         setSdkFormError(null)
+        if (sdkDraft.id === sdkId) {
+          sdkOpenerRef.current = null
+          setSdkEditorOpen(false)
+        }
         await reload()
       })
-    }, [pendingSdkDelete, submit, request, reload])
+    }, [pendingSdkDelete, submit, request, reload, sdkDraft.id])
 
     // 容量保存:先按服务端给的区间本地校验,过了才打 POST /settings,载荷只有这一个键
     const saveLogMemory = useCallback(() => submit(async () => {
@@ -742,7 +795,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const logMemoryRange = logMemory === null || logMemory.min === null || logMemory.max === null
       ? null
       : `取值 ${logMemory.min} 到 ${logMemory.max} MiB${logMemory.default === null ? '' : `，默认 ${logMemory.default} MiB`}`
-    const logMemoryBlock = h('div', { key: 'log-memory', className: 'rd-settings-block', 'data-settings': 'log-memory' }, [
+    const logMemoryBlock = h('div', { key: 'log-memory', className: 'rd-settings-block rd-settings-card', 'data-settings': 'log-memory' }, [
       h('div', { key: 'description', className: 'rd-settings-column' },
         h('div', { className: 'rd-settings-title' }, LOG_MEMORY_TITLE),
         h('div', { className: 'rd-settings-hint' }, `每个实例在内存里保留多少日志供向上翻页与深度搜索；保存后对之后每一次日志读取生效，不改动落盘的日志文件。${logMemoryRange ?? ''}`)),
@@ -806,6 +859,26 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0]
     const remoteMode = activeGroup.id === 'remote'
     const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type))
+    const freshTargetDraft = () => {
+      const types = groupTypeOptions(activeGroup)
+      const type = types.includes(targetDraft.type) ? targetDraft.type : (types[0] ?? DOCKER_TARGET_TYPE)
+      const serverId = type === DOCKER_TARGET_TYPE && dockerServers.some(item => item.serverId === 'local') ? 'local' : ''
+      return { ...EMPTY_DRAFT, type, serverId }
+    }
+    const openNewTarget = (opener = globalThis.document?.activeElement ?? null) => {
+      targetOpenerRef.current = opener
+      setTargetDraft(freshTargetDraft())
+      setTargetFormError(null)
+      setHighlightedTargetId(null)
+      setTargetFocusTick((previous) => previous + 1)
+      setTargetEditorOpen(true)
+    }
+    const closeTargetEditor = () => {
+      setTargetEditorOpen(false)
+      setTargetFormError(null)
+      setHighlightedTargetId(null)
+      setTargetDraft(freshTargetDraft())
+    }
     const switchGroup = (group) => {
       setEnvironmentTab(group.id)
       const typesOfGroup = groupTypeOptions(group)
@@ -817,6 +890,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         setTargetDraft({ ...targetDraft, type: nextType, serverId })
       }
       setHighlightedTargetId(null)
+      setTargetFormError(null)
+      targetOpenerRef.current = null
+      dockerManagerOpenerRef.current = null
+      setTargetEditorOpen(false)
       setDockerManagerOpen(false)
     }
     const activeRows = targets.filter((item) => activeGroup.types.includes(item.type))
@@ -848,8 +925,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         onKeyDown: event => navigate(event, index, visibleGroups, switchGroup),
       }, group.title)))
     const targetRows = activeRows.length === 0
-      ? h('div', { className: 'rd-empty' }, `还没有${activeGroup.title}`)
-      : h('ul', { className: 'rd-settings-list' }, activeRows.map(targetRow))
+      ? h('div', { key: 'targets-empty', className: 'rd-empty' }, `还没有${activeGroup.title}`)
+      : h('ul', { key: 'targets', className: 'rd-settings-list' }, activeRows.map(targetRow))
 
     const newTargetForm = h('div', { key: 'new-target', className: 'rd-new-target' }, [
       h('div', { key: 'row-1', className: 'rd-field-row' }, [
@@ -900,7 +977,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
                 disabled: dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
                 'data-settings': 'docker-servers-manage',
                 hidden: targetDraft.serverId === 'wslc',
-                onClick: () => setDockerManagerOpen(true),
+                onClick: (event) => {
+                  dockerManagerOpenerRef.current = event.currentTarget
+                  setDockerManagerOpen(true)
+                },
               }, '管理服务器'),
             ])
           }
@@ -919,7 +999,15 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           `已存在相同的目标：${duplicate.name ?? duplicate.targetId}`)
       })(),
       targetFormError === null ? null : h('div', { key: 'target-error', className: 'rd-warn', role: 'alert', 'data-settings': 'target-form-error' }, targetFormError),
-      h('div', { key: 'row-3', className: 'rd-field-row' }, [
+      h('div', { key: 'row-3', className: 'rd-field-row rd-settings-editor__actions' }, [
+        h('button', {
+          key: 'cancel',
+          type: 'button',
+          className: 'rd-button',
+          disabled: busy,
+          'data-settings': 'target-cancel',
+          onClick: () => closeTargetEditor(),
+        }, '取消'),
         h('button', {
           key: 'create',
           type: 'button',
@@ -930,9 +1018,35 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       ]),
     ])
 
+    const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
+      sdkOpenerRef.current = opener
+      setSdkBinTouched(false)
+      setSdkDraft((previous) => ({ ...previous, id: '', label: '', bin: '' }))
+      setSdkFormError(null)
+      setSdkFocusTick((previous) => previous + 1)
+      setSdkEditorOpen(true)
+    }
+    const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
+      sdkOpenerRef.current = opener
+      setSdkBinTouched(false)
+      setSdkDraft(sdkDraftOf(item))
+      setSdkFormError(null)
+      setSdkFocusTick((previous) => previous + 1)
+      setSdkEditorOpen(true)
+    }
+    const closeSdkEditor = () => {
+      setSdkEditorOpen(false)
+      setSdkFormError(null)
+      setPendingSdkDelete(null)
+      setHighlightedTargetId(null)
+    }
+
     // SDK 行的环境显示:名称 + 类型/参数,已删除环境明确标出原 ID(不是把裸哈希当环境名)
     const sdkRows = sdks.length === 0 ? h('div', { key: 'sdks', className: 'rd-empty' }, '还没有 SDK 条目') : h('ul', { key: 'sdks', className: 'rd-settings-list' },
-      sdks.map((item) => h('li', { key: item.id, className: 'rd-settings-item' }, [
+      sdks.map((item) => h('li', {
+        key: item.id, className: 'rd-settings-item',
+        'aria-current': sdkEditorOpen && sdkDraft.id === item.id ? 'true' : undefined,
+      }, [
         h('span', { key: 'label', className: 'rd-sdk-instance-name', title: item.id }, item.label || item.id),
         h('span', { key: 'name', className: 'rd-settings-name', title: item.bin }, sdkRowLabelOf({
           envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
@@ -950,10 +1064,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           }, '检测版本') : null,
           h('button', {
             key: 'edit', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
-            'aria-label': `编辑 SDK ${item.label}`, onClick: () => {
-              setSdkBinTouched(false)
-              setSdkDraft(sdkDraftOf(item))
-            },
+            'aria-label': `编辑 SDK ${item.label}`, 'aria-expanded': sdkEditorOpen && sdkDraft.id === item.id ? 'true' : 'false',
+            'aria-controls': 'rd-sdk-editor',
+            onClick: (event) => openEditSdk(item, event.currentTarget),
           }, '编辑'),
           item.isDefault ? null : h('button', {
             key: 'default-action',
@@ -1042,7 +1155,15 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             onClick: () => { setPendingSdkDelete(null); setSdkFormError(null) },
           }, '取消'),
         ])),
-      h('div', { key: 'row-3', className: 'rd-field-row' }, [
+      h('div', { key: 'row-3', className: 'rd-field-row rd-settings-editor__actions' }, [
+        h('button', {
+          key: 'cancel',
+          type: 'button',
+          className: 'rd-button',
+          disabled: busy,
+          'data-settings': 'sdk-cancel',
+          onClick: closeSdkEditor,
+        }, '取消'),
         h('button', {
           key: 'save',
           type: 'button',
@@ -1053,10 +1174,56 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       ]),
     ])
 
-    const management = (listTitle, rows, formTitle, form) => h('div', { className: 'rd-settings-management' },
-      h('section', { className: 'rd-settings-column' }, h('h3', { className: 'rd-settings-title' }, listTitle), rows),
-      h('section', { className: 'rd-settings-column' }, h('h3', { className: 'rd-settings-title' }, formTitle), form))
-    const dockerManager = dockerManagerOpen === true ? h('div', { key: 'docker-manager', className: 'rd-settings-inline-manager', 'data-settings': 'docker-manager' }, [
+    const management = ({
+      listTitle, listSettings, rows, count, actionLabel, actionSettings, onAction,
+      editorTitle, editorSettings, editorId, editor, editorRef, editorOpen, onCloseEditor,
+    }) => h('div', { className: 'rd-settings-management' },
+      h('section', { key: 'list', className: 'rd-settings-column rd-settings-card', 'data-settings': listSettings }, [
+        h('div', { key: 'head', className: 'rd-settings-section-head' }, [
+          h('div', { key: 'heading', className: 'rd-settings-heading' }, [
+            h('h3', { key: 'title', className: 'rd-settings-title' }, listTitle),
+            h('span', { key: 'count', className: 'rd-settings-count' }, `${count} 项`),
+          ]),
+          h('button', {
+            key: 'new',
+            type: 'button',
+            className: editorOpen ? 'rd-button' : 'rd-button rd-button-primary',
+            disabled: busy || corrupted !== null,
+            'data-settings': actionSettings,
+            'aria-expanded': editorOpen ? 'true' : 'false',
+            'aria-controls': editorId,
+            onClick: (event) => onAction(event.currentTarget),
+          }, toolIcon('add'), actionLabel),
+        ]),
+        rows,
+      ]),
+      h('section', {
+        key: 'editor',
+        id: editorId,
+        ref: editorRef,
+        tabIndex: -1,
+        className: 'rd-settings-column rd-settings-editor',
+        'data-settings': editorSettings,
+        'aria-label': editorTitle,
+        hidden: editorOpen === false,
+      }, [
+        h('div', { key: 'head', className: 'rd-settings-editor__head' }, [
+          h('h3', { key: 'title', tabIndex: -1, className: 'rd-settings-editor__title' }, editorTitle),
+          h('button', {
+            key: 'close',
+            type: 'button',
+            className: 'rd-icon-button',
+            title: '关闭编辑',
+            'aria-label': '关闭编辑',
+            disabled: busy,
+            'data-settings': `${editorSettings}-close`,
+            'aria-controls': editorId,
+            onClick: onCloseEditor,
+          }, toolIcon('close')),
+        ]),
+        editor,
+      ]))
+    const dockerManager = dockerManagerOpen === true ? h('div', { key: 'docker-manager', ref: dockerManagerRef, className: 'rd-settings-inline-manager', 'data-settings': 'docker-manager' }, [
       serverManager(false),
     ]) : null
     const serversStatus = !dockerServersLoaded || dockerServersBusy
@@ -1072,18 +1239,29 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         activeGroup.id === 'wsl' ? null : serversStatus,
         remoteMode
           ? serversStatus === null && h('div', { 'data-settings': 'ssh-connections-page' }, serverManager(true))
-          : management('运行环境', targetRows, `新建${activeGroup.title}`, newTargetForm)),
+          : management({
+            listTitle: '运行环境', listSettings: 'target-list', rows: targetRows, count: activeRows.length,
+            actionLabel: '新建运行环境', actionSettings: 'target-new', onAction: openNewTarget,
+            editorTitle: `新建${activeGroup.title}`, editorSettings: 'target-editor', editorId: 'rd-target-editor',
+            editor: newTargetForm, editorRef: targetEditorRef, editorOpen: targetEditorOpen, onCloseEditor: closeTargetEditor,
+          })),
       dockerManager)
     const tabs = [
       { id: 'sdks', label: 'SDK', content: h('div', { className: 'rd-settings-column' },
         corrupted === null
-          ? management('已配置的 SDK', sdkRows, sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK', newSdkForm)
+          ? management({
+            listTitle: '已配置的 SDK', listSettings: 'sdk-list', rows: sdkRows, count: sdks.length,
+            actionLabel: '新建 SDK', actionSettings: 'sdk-new', onAction: openNewSdk,
+            editorTitle: sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK',
+            editorSettings: 'sdk-editor', editorId: 'rd-sdk-editor',
+            editor: newSdkForm, editorRef: sdkEditorRef, editorOpen: sdkEditorOpen, onCloseEditor: closeSdkEditor,
+          })
           : [corrupted, sdkRows].filter(Boolean)) },
       { id: 'targets', label: '执行目标', content: targetsContent },
       // 类型定义同时供 SDK 类型候选使用，因此挂载即读取；管理入口统一放在其他设置。
       { id: 'other', label: OTHER_SETTINGS_TITLE, content: [
         logMemoryBlock,
-        h('details', { key: 'sdk-templates', 'data-settings': 'sdk-templates' },
+        h('details', { key: 'sdk-templates', className: 'rd-settings-disclosure', 'data-settings': 'sdk-templates' },
           h('summary', null, '管理命令模板'),
           corrupted === null
             ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles })

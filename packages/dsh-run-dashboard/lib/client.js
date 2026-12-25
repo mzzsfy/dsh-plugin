@@ -5485,7 +5485,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return reason === "" ? "保存失败,请重试" : reason;
   }
   function createSdkProfiles({ h, hooks, request, toolIcon }) {
-    const { useState, useEffect, useCallback } = hooks;
+    const { useState, useEffect, useCallback, useRef } = hooks;
     return function SdkProfilesSection({ onProfiles, initialProfiles = null } = {}) {
       const [profiles, setProfiles] = useState(() => Array.isArray(initialProfiles) ? initialProfiles : []);
       const [loaded, setLoaded] = useState(() => Array.isArray(initialProfiles));
@@ -5496,6 +5496,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [busy, setBusy] = useState(false);
       const [selectedId, setSelectedId] = useState(null);
       const [draft, setDraft] = useState(null);
+      const [editorOpen, setEditorOpen] = useState(false);
+      const [focusTick, setFocusTick] = useState(0);
+      const editorRef = useRef(null);
+      const openerRef = useRef(null);
       const [error, setError] = useState(null);
       const [status, setStatus] = useState(null);
       const [pendingDelete, setPendingDelete] = useState(null);
@@ -5541,14 +5545,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setStatus(null);
         setFieldErrorKey(null);
       };
-      const select = (profile) => {
+      const select = (profile, opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
         setSelectedId(profile.id);
         setDraft(draftFromProfile(profile));
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
         resetTransient();
       };
-      const addProfile = () => {
+      const addProfile = (opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
         setSelectedId(null);
         setDraft(emptyDraft());
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
         resetTransient();
       };
       const copyProfile = () => {
@@ -5558,6 +5568,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         copy.name = `${draft.name || draft.id} 副本`;
         setSelectedId(null);
         setDraft(copy);
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
+        resetTransient();
+      };
+      const closeEditor = () => {
+        setSelectedId(null);
+        setDraft(null);
+        setEditorOpen(false);
         resetTransient();
       };
       const save = async () => {
@@ -5608,8 +5626,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           if (Array.isArray(reply.sdkProfiles)) setProfiles(reply.sdkProfiles);
           setPendingDelete(null);
           if (selectedId === pendingDelete.id) {
+            openerRef.current = null;
             setSelectedId(null);
             setDraft(null);
+            setEditorOpen(false);
           }
           setError(null);
           setStatus(SUCCESS_TEXT);
@@ -5699,7 +5719,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       };
       const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
       const listRows = profiles.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "sdk-profiles-empty" }, loaded ? "还没有 SDK 类型定义" : "加载中…") : h("ul", { key: "rows", className: "rd-settings-list", "data-settings": "sdk-profiles-list" }, profiles.map((profile) => h("li", { key: profile.id, className: "rd-settings-item", "data-profile-id": profile.id, "aria-current": profile.id === selectedId ? "true" : void 0 }, [
-        h("button", { key: "pick", type: "button", className: "rd-settings-name rd-sdk-profile-pick", "aria-current": profile.id === selectedId ? "true" : void 0, "data-settings": `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.builtin ? "内置" : profile.id}`),
+        h("button", {
+          key: "pick",
+          type: "button",
+          className: "rd-settings-name rd-sdk-profile-pick",
+          "aria-current": profile.id === selectedId ? "true" : void 0,
+          "aria-expanded": editorOpen && selectedId === profile.id ? "true" : "false",
+          "aria-controls": "rd-sdk-profile-editor",
+          "data-settings": `sdk-profile-${profile.id}`,
+          onClick: (event) => select(profile, event.currentTarget)
+        }, `${profile.name || profile.id} · ${profile.builtin ? "内置" : profile.id}`),
         profile.builtin ? null : h("button", { key: "delete", type: "button", className: "rd-button rd-icon-button rd-delete", title: `删除 SDK 类型 ${profile.name || profile.id}`, "aria-label": `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, "data-settings": `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.("trash") ?? "删除")
       ])));
       const confirm = pendingDelete === null ? null : h("div", { key: "confirm", className: "rd-confirm", role: "alertdialog", "aria-label": "删除 SDK 类型", "data-settings": "sdk-profile-delete-confirm" }, [
@@ -5709,40 +5738,72 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, onClick: () => setPendingDelete(null) }, "取消")
         ])
       ]);
-      const form = draft === null ? h("div", { key: "form-empty", className: "rd-empty" }, "选择类型查看命令，或复制后自定义") : h("fieldset", { key: "form", className: "rd-new-target", disabled: builtin, "data-settings": "sdk-profile-form" }, [
-        builtin ? h("div", { key: "readonly", className: "rd-settings-hint" }, "内置模板只读，点击「复制」可自定义。") : null,
-        h("div", { key: "head", className: "rd-field-row" }, [
-          textField(draft.name, (value) => editDraft2({ name: value }), "名称", "name", "sdk-profile-name", "如 Go"),
-          textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go")
-        ]),
-        commandRow("version"),
-        commandRow("run"),
-        commandRow("build"),
-        h("div", { key: "fields", className: "rd-sdk-fields", "data-settings": "sdk-profile-fields" }, [
-          ...draft.fields.map((field, index) => fieldRow(field, index)),
-          h("button", { key: "add-field", type: "button", className: "rd-button", "data-settings": "sdk-field-add", onClick: () => editDraft2({ fields: [...draft.fields, { ...clone(DEFAULT_FIELD), key: fieldKey(), source: {}, requiredFor: [] }] }) }, "添加字段")
-        ]),
-        error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-error", title: fieldErrorKey ?? "" }, error),
-        status === null ? null : h("div", { key: "status", className: "rd-settings-hint", role: "status", "data-settings": "sdk-profile-status" }, status),
-        h("div", { key: "actions", className: "rd-field-row" }, [
-          builtin ? null : h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy, "data-settings": "sdk-profile-save", onClick: () => void save() }, toolIcon?.("save") ?? "保存", "保存类型")
-        ])
+      const editorActions = draft === null ? null : h("div", { key: "actions", className: "rd-field-row rd-settings-editor__actions" }, [
+        h("button", { key: "copy", type: "button", className: "rd-button", disabled: busy || loaded === false, "data-settings": "sdk-profile-copy", onClick: copyProfile }, "复制"),
+        h("button", { key: "delete", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selectedId === null || loaded === false, "data-settings": "sdk-profile-delete", onClick: () => {
+          const profile = profiles.find((item) => item.id === selectedId);
+          if (profile !== void 0) setPendingDelete(profile);
+        } }, "删除类型"),
+        h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "sdk-profile-cancel", onClick: closeEditor }, "取消"),
+        builtin ? null : h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy, "data-settings": "sdk-profile-save", onClick: () => void save() }, toolIcon?.("save") ?? "保存", "保存类型")
       ]);
+      const form = draft === null ? h("div", { key: "form-empty", className: "rd-empty" }, "选择类型查看命令，或复制后自定义") : h("div", { key: "form-wrap", className: "rd-sdk-profile-form" }, [
+        h("fieldset", { key: "form", className: "rd-new-target", disabled: builtin, "data-settings": "sdk-profile-form" }, [
+          builtin ? h("div", { key: "readonly", className: "rd-settings-hint" }, "内置模板只读，点击「复制」可自定义。") : null,
+          h("div", { key: "head", className: "rd-field-row" }, [
+            textField(draft.name, (value) => editDraft2({ name: value }), "名称", "name", "sdk-profile-name", "如 Go"),
+            textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go")
+          ]),
+          commandRow("version"),
+          commandRow("run"),
+          commandRow("build"),
+          h("div", { key: "fields", className: "rd-sdk-fields", "data-settings": "sdk-profile-fields" }, [
+            ...draft.fields.map((field, index) => fieldRow(field, index)),
+            h("button", { key: "add-field", type: "button", className: "rd-button", "data-settings": "sdk-field-add", onClick: () => editDraft2({ fields: [...draft.fields, { ...clone(DEFAULT_FIELD), key: fieldKey(), source: {}, requiredFor: [] }] }) }, "添加字段")
+          ]),
+          error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-error", title: fieldErrorKey ?? "" }, error),
+          status === null ? null : h("div", { key: "status", className: "rd-settings-hint", role: "status", "data-settings": "sdk-profile-status" }, status)
+        ]),
+        editorActions
+      ]);
+      const editorVisible = editorOpen && draft !== null;
+      const editorTitle = builtin ? "查看内置类型" : selectedId === null ? "新建类型" : "编辑类型";
+      useEffect(() => {
+        if (!editorVisible) {
+          const opener = openerRef.current;
+          openerRef.current = null;
+          if (opener?.isConnected) opener.focus();
+          return;
+        }
+        const editor = editorRef.current;
+        if (editor === null) return;
+        const disabled = editor.querySelector("fieldset[disabled]") !== null;
+        const first = disabled ? null : editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+        const title = editor.querySelector(".rd-settings-editor__title");
+        (first ?? title ?? editor).focus();
+      }, [editorVisible, focusTick]);
       return h("div", { className: "rd-sdk-profiles", "data-settings": "sdk-profiles" }, [
         h("div", { key: "intro", className: "rd-settings-hint" }, "类型定义决定新建运行配置时可选的语言与表单字段；修改会立即用于之后的新建与编辑。"),
         loadError === null ? null : h("div", { key: "load-error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-load-error" }, loadError),
-        h("div", { key: "toolbar", className: "rd-field-row" }, [
-          h("button", { key: "add", type: "button", className: "rd-button", disabled: busy || loaded === false, "data-settings": "sdk-profile-add", onClick: addProfile }, toolIcon?.("add") ?? "+", "新增类型"),
-          h("button", { key: "copy", type: "button", className: "rd-button", disabled: busy || draft === null || loaded === false, "data-settings": "sdk-profile-copy", onClick: copyProfile }, "复制"),
-          h("button", { key: "delete", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selectedId === null || loaded === false, "data-settings": "sdk-profile-delete", onClick: () => {
-            const profile = profiles.find((item) => item.id === selectedId);
-            if (profile !== void 0) setPendingDelete(profile);
-          } }, "删除类型")
-        ]),
-        confirm,
         h("div", { key: "management", className: "rd-settings-management" }, [
-          h("section", { key: "list", className: "rd-settings-column" }, [h("h3", { key: "title", className: "rd-settings-title" }, "已有类型"), listRows]),
-          h("section", { key: "form", className: "rd-settings-column" }, [h("h3", { key: "title", className: "rd-settings-title" }, "类型定义"), form])
+          h("section", { key: "list", className: "rd-settings-column rd-settings-card", "data-settings": "sdk-profiles-section" }, [
+            h("div", { key: "head", className: "rd-settings-section-head" }, [
+              h("div", { key: "heading", className: "rd-settings-heading" }, [
+                h("h3", { key: "title", className: "rd-settings-title" }, "已有类型"),
+                h("span", { key: "count", className: "rd-settings-count" }, `${profiles.length} 项`)
+              ]),
+              h("button", { key: "add", type: "button", className: editorVisible ? "rd-button" : "rd-button rd-button-primary", disabled: busy || loaded === false, "data-settings": "sdk-profile-add", "aria-expanded": editorVisible ? "true" : "false", "aria-controls": "rd-sdk-profile-editor", onClick: (event) => addProfile(event.currentTarget) }, toolIcon?.("add") ?? "+", "新增类型")
+            ]),
+            listRows,
+            confirm
+          ]),
+          h("section", { key: "form", id: "rd-sdk-profile-editor", ref: editorRef, tabIndex: -1, className: "rd-settings-column rd-settings-editor", "data-settings": "sdk-profile-editor", hidden: editorVisible === false, "aria-label": editorTitle }, [
+            h("div", { key: "head", className: "rd-settings-editor__head" }, [
+              h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+              h("button", { key: "cancel", type: "button", className: "rd-icon-button", title: "关闭类型编辑", "aria-label": "关闭类型编辑", disabled: busy, "data-settings": "sdk-profile-editor-close", onClick: closeEditor }, toolIcon?.("close") ?? "关闭")
+            ]),
+            form
+          ])
         ])
       ]);
     };
@@ -5915,7 +5976,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return payload;
   }
   function createDockerServers({ h, hooks, request, toolIcon }) {
-    const { useState, useCallback } = hooks;
+    const { useState, useCallback, useRef } = hooks;
     const field = (key, label, value, onChange, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
       h("span", { key: "label", className: "rd-field-label" }, label),
       h("input", {
@@ -5940,6 +6001,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         choices.some((item) => item.serverId === selectedId) ? selectedId : choices[0]?.serverId ?? ""
       );
       const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find((item) => item.serverId === selected)));
+      const [editorOpen, setEditorOpen] = useState(false);
+      const [focusTick, setFocusTick] = useState(0);
+      const editorRef = useRef(null);
+      const openerRef = useRef(null);
       const [testState, setTestState] = useState(null);
       const [confirmRemove, setConfirmRemove] = useState(false);
       const [busy, setBusy] = useState(false);
@@ -5947,6 +6012,19 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       hooks.useEffect(() => {
         setServers(initial);
       }, [initialServers]);
+      hooks.useEffect(() => {
+        if (editorOpen) {
+          const editor = editorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = openerRef.current;
+        openerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [editorOpen, focusTick]);
       const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find((item) => item.serverId === selected)?.asEnvironment === true);
       const builtin = direct === false && selected === "local";
       const locked = builtin || selected !== "";
@@ -5959,9 +6037,25 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setTestState(null);
         setError(null);
       };
-      const pick = (serverId) => {
+      const pick = (serverId, opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
         reset(serverId);
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
         if (!direct) onChanged?.(servers, serverId);
+      };
+      const openNew = (opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
+        reset("");
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
+      };
+      const closeEditor = () => {
+        setConfirmRemove(false);
+        setTestState(null);
+        setError(null);
+        if (direct) reset(selected !== "" ? selected : visible(servers)[0]?.serverId ?? "");
+        setEditorOpen(false);
       };
       const submit = useCallback(async (run) => {
         setBusy(true);
@@ -6064,6 +6158,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setDraft(dockerServerDraftOf(null));
         setTestState(null);
         setError(null);
+        openerRef.current = null;
+        setEditorOpen(false);
         onChanged?.(list2, "");
       }), [request, selected, submit, onChanged]);
       const listed = visible(servers);
@@ -6082,8 +6178,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                 className: "rd-server-row",
                 disabled: busy,
                 "data-settings": `docker-server-${item.serverId}`,
-                "aria-current": selected === item.serverId ? "true" : void 0,
-                onClick: () => pick(item.serverId)
+                "aria-current": editorOpen && selected === item.serverId ? "true" : void 0,
+                "aria-expanded": editorOpen && selected === item.serverId ? "true" : "false",
+                "aria-controls": "rd-docker-server-editor",
+                onClick: (event) => pick(item.serverId, event.currentTarget)
               },
               toolIcon?.("console"),
               h("span", { className: "rd-server-name" }, name),
@@ -6137,16 +6235,61 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         h("div", { key: "fingerprint", className: "rd-settings-tag", "data-settings": "docker-server-fingerprint" }, testState.fingerprint),
         h("button", { key: "trust", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-trust", onClick: trustFingerprint }, "信任指纹")
       ]) : testState.stage === "trusted" ? h("div", { key: "test-trusted", className: "rd-settings-hint", "data-settings": "docker-server-trusted" }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`) : h("div", { key: "test-failed", className: "rd-warn", role: "alert", "data-settings": "docker-server-test-error" }, testState.text);
+      const editorTitle = builtin ? "本机连接" : selected !== "" ? "编辑连接" : "新建连接";
       return h("div", { className: "rd-settings-management", "data-settings": "docker-servers" }, [
-        h("section", { key: "list", className: "rd-settings-column" }, [
-          h("div", { key: "head", className: "rd-server-head" }, [
-            h("h3", { key: "title", className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
-            h("button", { key: "new", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-new", onClick: () => reset("") }, toolIcon?.("add") ?? "+", "新增")
+        h("section", { key: "list", className: "rd-settings-column rd-settings-card" }, [
+          h("div", { key: "head", className: "rd-settings-section-head" }, [
+            h("div", { key: "heading", className: "rd-settings-heading" }, [
+              h("h3", { key: "title", tabIndex: -1, className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
+              h("span", { key: "count", className: "rd-settings-count" }, `${listed.length} 项`)
+            ]),
+            h("div", { key: "actions", className: "rd-settings-toolbar" }, [
+              direct === false ? h("button", {
+                key: "close-manager",
+                type: "button",
+                className: "rd-button",
+                disabled: busy,
+                "data-settings": "docker-manager-close",
+                onClick: () => onClose?.()
+              }, "关闭") : null,
+              h("button", {
+                key: "new",
+                type: "button",
+                className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
+                disabled: busy,
+                "data-settings": "docker-server-new",
+                "aria-expanded": editorOpen ? "true" : "false",
+                "aria-controls": "rd-docker-server-editor",
+                onClick: (event) => openNew(event.currentTarget)
+              }, toolIcon?.("add") ?? "+", direct === true ? "新增连接" : "新增服务器")
+            ])
           ]),
           rows
         ]),
-        h("section", { key: "form", className: "rd-settings-column" }, [
-          h("h3", { key: "title", className: "rd-settings-title" }, builtin ? "本机连接" : selected ? "编辑连接" : "新建连接"),
+        h("section", {
+          key: "form",
+          id: "rd-docker-server-editor",
+          ref: editorRef,
+          tabIndex: -1,
+          className: "rd-settings-column rd-settings-editor",
+          "data-settings": "docker-server-editor",
+          "aria-label": editorTitle,
+          hidden: editorOpen === false
+        }, [
+          h("div", { key: "head", className: "rd-settings-editor__head" }, [
+            h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+            h("button", {
+              key: "close",
+              type: "button",
+              className: "rd-icon-button",
+              title: "关闭连接编辑",
+              "aria-label": "关闭连接编辑",
+              disabled: busy,
+              "data-settings": "docker-server-editor-close",
+              "aria-controls": "rd-docker-server-editor",
+              onClick: closeEditor
+            }, toolIcon?.("close") ?? "关闭")
+          ]),
           h("div", { key: "fields", className: "rd-server-fields", "data-auth": draft.auth }, [
             field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
             authSelect,
@@ -6196,7 +6339,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           ) : h("div", { key: "actions", className: "rd-server-actions" }, [
             h("button", { key: "remove", type: "button", className: "rd-button rd-delete", hidden: !savedName || builtin, disabled: busy || builtin || !savedName, "data-settings": "docker-server-remove", onClick: () => setConfirmRemove(true) }, toolIcon?.("trash"), "删除"),
             h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, "测试连接"),
-            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: () => direct ? reset(selected || listed[0]?.serverId || "") : onClose?.() }, "取消"),
+            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: closeEditor }, "取消"),
             h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, "保存")
           ])
         ])
@@ -6476,8 +6619,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [loadFailed, setLoadFailed] = useState(false);
       const [busy, setBusy] = useState(false);
       const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT);
+      const [targetEditorOpen, setTargetEditorOpen] = useState(false);
+      const [targetFocusTick, setTargetFocusTick] = useState(0);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
       const [sdkDraft, setSdkDraft] = useState({ id: "", type: "generic", label: "", bin: "", targetId: "" });
+      const [sdkEditorOpen, setSdkEditorOpen] = useState(false);
+      const [sdkFocusTick, setSdkFocusTick] = useState(0);
+      const sdkEditorRef = useRef(null);
+      const sdkOpenerRef = useRef(null);
+      const targetEditorRef = useRef(null);
+      const targetOpenerRef = useRef(null);
       const [sdkBinTouched, setSdkBinTouched] = useState(false);
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
@@ -6487,6 +6638,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
       const [dockerManagerOpen, setDockerManagerOpen] = useState(false);
+      const dockerManagerRef = useRef(null);
+      const dockerManagerOpenerRef = useRef(null);
       const [pendingSdkDelete, setPendingSdkDelete] = useState(null);
       useEffect(() => {
         setTargetFormError(null);
@@ -6495,6 +6648,41 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       useEffect(() => {
         setSdkFormError(null);
       }, [sdkDraft]);
+      useEffect(() => {
+        if (sdkEditorOpen) {
+          const editor = sdkEditorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = sdkOpenerRef.current;
+        sdkOpenerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [sdkEditorOpen, sdkFocusTick]);
+      useEffect(() => {
+        if (targetEditorOpen) {
+          const editor = targetEditorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = targetOpenerRef.current;
+        targetOpenerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [targetEditorOpen, targetFocusTick]);
+      useEffect(() => {
+        if (dockerManagerOpen) {
+          dockerManagerRef.current?.querySelector(".rd-settings-title")?.focus();
+          return;
+        }
+        const opener = dockerManagerOpenerRef.current;
+        dockerManagerOpenerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [dockerManagerOpen]);
       useEffect(() => {
         const type = sdkDraft.type;
         if (!type || type === GENERIC_SDK_TYPE) return;
@@ -6748,8 +6936,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           return;
         }
         setPendingSdkDelete(null);
+        if (sdkDraft.id === sdkId) {
+          sdkOpenerRef.current = null;
+          setSdkEditorOpen(false);
+        }
         await reload();
-      }), [submit, request, reload, corrupted]);
+      }), [submit, request, reload, corrupted, sdkDraft.id]);
       const forceRemoveSdk = useCallback(() => {
         if (pendingSdkDelete === null) return;
         const { sdkId } = pendingSdkDelete;
@@ -6761,9 +6953,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }
           setPendingSdkDelete(null);
           setSdkFormError(null);
+          if (sdkDraft.id === sdkId) {
+            sdkOpenerRef.current = null;
+            setSdkEditorOpen(false);
+          }
           await reload();
         });
-      }, [pendingSdkDelete, submit, request, reload]);
+      }, [pendingSdkDelete, submit, request, reload, sdkDraft.id]);
       const saveLogMemory = useCallback(() => submit(async () => {
         if (corrupted !== null) return;
         const parsed = logMemoryParse(logMemoryText, logMemory);
@@ -6821,7 +7017,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         ])
       ]);
       const logMemoryRange = logMemory === null || logMemory.min === null || logMemory.max === null ? null : `取值 ${logMemory.min} 到 ${logMemory.max} MiB${logMemory.default === null ? "" : `，默认 ${logMemory.default} MiB`}`;
-      const logMemoryBlock = h("div", { key: "log-memory", className: "rd-settings-block", "data-settings": "log-memory" }, [
+      const logMemoryBlock = h("div", { key: "log-memory", className: "rd-settings-block rd-settings-card", "data-settings": "log-memory" }, [
         h(
           "div",
           { key: "description", className: "rd-settings-column" },
@@ -6889,6 +7085,26 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0];
       const remoteMode = activeGroup.id === "remote";
       const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type));
+      const freshTargetDraft = () => {
+        const types2 = groupTypeOptions(activeGroup);
+        const type = types2.includes(targetDraft.type) ? targetDraft.type : types2[0] ?? DOCKER_TARGET_TYPE;
+        const serverId = type === DOCKER_TARGET_TYPE && dockerServers.some((item) => item.serverId === "local") ? "local" : "";
+        return { ...EMPTY_DRAFT, type, serverId };
+      };
+      const openNewTarget = (opener = globalThis.document?.activeElement ?? null) => {
+        targetOpenerRef.current = opener;
+        setTargetDraft(freshTargetDraft());
+        setTargetFormError(null);
+        setHighlightedTargetId(null);
+        setTargetFocusTick((previous) => previous + 1);
+        setTargetEditorOpen(true);
+      };
+      const closeTargetEditor = () => {
+        setTargetEditorOpen(false);
+        setTargetFormError(null);
+        setHighlightedTargetId(null);
+        setTargetDraft(freshTargetDraft());
+      };
       const switchGroup = (group) => {
         setEnvironmentTab(group.id);
         const typesOfGroup = groupTypeOptions(group);
@@ -6898,6 +7114,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           setTargetDraft({ ...targetDraft, type: nextType, serverId });
         }
         setHighlightedTargetId(null);
+        setTargetFormError(null);
+        targetOpenerRef.current = null;
+        dockerManagerOpenerRef.current = null;
+        setTargetEditorOpen(false);
         setDockerManagerOpen(false);
       };
       const activeRows = targets.filter((item) => activeGroup.types.includes(item.type));
@@ -6936,7 +7156,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           onKeyDown: (event) => navigate(event, index, visibleGroups, switchGroup)
         }, group.title))
       );
-      const targetRows = activeRows.length === 0 ? h("div", { className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { className: "rd-settings-list" }, activeRows.map(targetRow));
+      const targetRows = activeRows.length === 0 ? h("div", { key: "targets-empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "targets", className: "rd-settings-list" }, activeRows.map(targetRow));
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
           textField(targetDraft.name, (value) => {
@@ -6994,7 +7214,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                   disabled: dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
                   "data-settings": "docker-servers-manage",
                   hidden: targetDraft.serverId === "wslc",
-                  onClick: () => setDockerManagerOpen(true)
+                  onClick: (event) => {
+                    dockerManagerOpenerRef.current = event.currentTarget;
+                    setDockerManagerOpen(true);
+                  }
                 }, "管理服务器")
               ]);
             }
@@ -7017,7 +7240,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           );
         })(),
         targetFormError === null ? null : h("div", { key: "target-error", className: "rd-warn", role: "alert", "data-settings": "target-form-error" }, targetFormError),
-        h("div", { key: "row-3", className: "rd-field-row" }, [
+        h("div", { key: "row-3", className: "rd-field-row rd-settings-editor__actions" }, [
+          h("button", {
+            key: "cancel",
+            type: "button",
+            className: "rd-button",
+            disabled: busy,
+            "data-settings": "target-cancel",
+            onClick: () => closeTargetEditor()
+          }, "取消"),
           h("button", {
             key: "create",
             type: "button",
@@ -7030,10 +7261,36 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }, toolIcon("add"), "新建目标")
         ])
       ]);
+      const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
+        sdkOpenerRef.current = opener;
+        setSdkBinTouched(false);
+        setSdkDraft((previous) => ({ ...previous, id: "", label: "", bin: "" }));
+        setSdkFormError(null);
+        setSdkFocusTick((previous) => previous + 1);
+        setSdkEditorOpen(true);
+      };
+      const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
+        sdkOpenerRef.current = opener;
+        setSdkBinTouched(false);
+        setSdkDraft(sdkDraftOf(item));
+        setSdkFormError(null);
+        setSdkFocusTick((previous) => previous + 1);
+        setSdkEditorOpen(true);
+      };
+      const closeSdkEditor = () => {
+        setSdkEditorOpen(false);
+        setSdkFormError(null);
+        setPendingSdkDelete(null);
+        setHighlightedTargetId(null);
+      };
       const sdkRows = sdks.length === 0 ? h("div", { key: "sdks", className: "rd-empty" }, "还没有 SDK 条目") : h(
         "ul",
         { key: "sdks", className: "rd-settings-list" },
-        sdks.map((item) => h("li", { key: item.id, className: "rd-settings-item" }, [
+        sdks.map((item) => h("li", {
+          key: item.id,
+          className: "rd-settings-item",
+          "aria-current": sdkEditorOpen && sdkDraft.id === item.id ? "true" : void 0
+        }, [
           h("span", { key: "label", className: "rd-sdk-instance-name", title: item.id }, item.label || item.id),
           h("span", { key: "name", className: "rd-settings-name", title: item.bin }, sdkRowLabelOf({
             envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
@@ -7057,10 +7314,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               className: "rd-button",
               disabled: busy || corrupted !== null,
               "aria-label": `编辑 SDK ${item.label}`,
-              onClick: () => {
-                setSdkBinTouched(false);
-                setSdkDraft(sdkDraftOf(item));
-              }
+              "aria-expanded": sdkEditorOpen && sdkDraft.id === item.id ? "true" : "false",
+              "aria-controls": "rd-sdk-editor",
+              onClick: (event) => openEditSdk(item, event.currentTarget)
             }, "编辑"),
             item.isDefault ? null : h("button", {
               key: "default-action",
@@ -7160,7 +7416,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             }, "取消")
           ])
         ),
-        h("div", { key: "row-3", className: "rd-field-row" }, [
+        h("div", { key: "row-3", className: "rd-field-row rd-settings-editor__actions" }, [
+          h("button", {
+            key: "cancel",
+            type: "button",
+            className: "rd-button",
+            disabled: busy,
+            "data-settings": "sdk-cancel",
+            onClick: closeSdkEditor
+          }, "取消"),
           h("button", {
             key: "save",
             type: "button",
@@ -7170,13 +7434,71 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }, toolIcon("save"), "保存 SDK")
         ])
       ]);
-      const management = (listTitle, rows, formTitle, form) => h(
+      const management = ({
+        listTitle,
+        listSettings,
+        rows,
+        count,
+        actionLabel,
+        actionSettings,
+        onAction,
+        editorTitle,
+        editorSettings,
+        editorId,
+        editor,
+        editorRef,
+        editorOpen,
+        onCloseEditor
+      }) => h(
         "div",
         { className: "rd-settings-management" },
-        h("section", { className: "rd-settings-column" }, h("h3", { className: "rd-settings-title" }, listTitle), rows),
-        h("section", { className: "rd-settings-column" }, h("h3", { className: "rd-settings-title" }, formTitle), form)
+        h("section", { key: "list", className: "rd-settings-column rd-settings-card", "data-settings": listSettings }, [
+          h("div", { key: "head", className: "rd-settings-section-head" }, [
+            h("div", { key: "heading", className: "rd-settings-heading" }, [
+              h("h3", { key: "title", className: "rd-settings-title" }, listTitle),
+              h("span", { key: "count", className: "rd-settings-count" }, `${count} 项`)
+            ]),
+            h("button", {
+              key: "new",
+              type: "button",
+              className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
+              disabled: busy || corrupted !== null,
+              "data-settings": actionSettings,
+              "aria-expanded": editorOpen ? "true" : "false",
+              "aria-controls": editorId,
+              onClick: (event) => onAction(event.currentTarget)
+            }, toolIcon("add"), actionLabel)
+          ]),
+          rows
+        ]),
+        h("section", {
+          key: "editor",
+          id: editorId,
+          ref: editorRef,
+          tabIndex: -1,
+          className: "rd-settings-column rd-settings-editor",
+          "data-settings": editorSettings,
+          "aria-label": editorTitle,
+          hidden: editorOpen === false
+        }, [
+          h("div", { key: "head", className: "rd-settings-editor__head" }, [
+            h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+            h("button", {
+              key: "close",
+              type: "button",
+              className: "rd-icon-button",
+              title: "关闭编辑",
+              "aria-label": "关闭编辑",
+              disabled: busy,
+              "data-settings": `${editorSettings}-close`,
+              "aria-controls": editorId,
+              onClick: onCloseEditor
+            }, toolIcon("close"))
+          ]),
+          editor
+        ])
       );
-      const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
+      const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", ref: dockerManagerRef, className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
         serverManager(false)
       ]) : null;
       const serversStatus = !dockerServersLoaded || dockerServersBusy ? h("div", { className: "rd-settings-hint", role: "status" }, "加载中…") : dockerServersError === null ? null : h(
@@ -7199,7 +7521,22 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             "aria-labelledby": `rd-target-tab-${activeGroup.id}`
           },
           activeGroup.id === "wsl" ? null : serversStatus,
-          remoteMode ? serversStatus === null && h("div", { "data-settings": "ssh-connections-page" }, serverManager(true)) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm)
+          remoteMode ? serversStatus === null && h("div", { "data-settings": "ssh-connections-page" }, serverManager(true)) : management({
+            listTitle: "运行环境",
+            listSettings: "target-list",
+            rows: targetRows,
+            count: activeRows.length,
+            actionLabel: "新建运行环境",
+            actionSettings: "target-new",
+            onAction: openNewTarget,
+            editorTitle: `新建${activeGroup.title}`,
+            editorSettings: "target-editor",
+            editorId: "rd-target-editor",
+            editor: newTargetForm,
+            editorRef: targetEditorRef,
+            editorOpen: targetEditorOpen,
+            onCloseEditor: closeTargetEditor
+          })
         ),
         dockerManager
       );
@@ -7207,7 +7544,22 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         { id: "sdks", label: "SDK", content: h(
           "div",
           { className: "rd-settings-column" },
-          corrupted === null ? management("已配置的 SDK", sdkRows, sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK", newSdkForm) : [corrupted, sdkRows].filter(Boolean)
+          corrupted === null ? management({
+            listTitle: "已配置的 SDK",
+            listSettings: "sdk-list",
+            rows: sdkRows,
+            count: sdks.length,
+            actionLabel: "新建 SDK",
+            actionSettings: "sdk-new",
+            onAction: openNewSdk,
+            editorTitle: sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK",
+            editorSettings: "sdk-editor",
+            editorId: "rd-sdk-editor",
+            editor: newSdkForm,
+            editorRef: sdkEditorRef,
+            editorOpen: sdkEditorOpen,
+            onCloseEditor: closeSdkEditor
+          }) : [corrupted, sdkRows].filter(Boolean)
         ) },
         { id: "targets", label: "执行目标", content: targetsContent },
         // 类型定义同时供 SDK 类型候选使用，因此挂载即读取；管理入口统一放在其他设置。
@@ -7215,7 +7567,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           logMemoryBlock,
           h(
             "details",
-            { key: "sdk-templates", "data-settings": "sdk-templates" },
+            { key: "sdk-templates", className: "rd-settings-disclosure", "data-settings": "sdk-templates" },
             h("summary", null, "管理命令模板"),
             corrupted === null ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles }) : null
           )
@@ -10529,6 +10881,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-log-pane .rd-log-guide span { color: var(--rd-text-2); line-height: 1.5; }
 /* ---------- 设置页:分区卡片 = subtle 底 + hairline + 8px 圆角 ---------- */
 .rd-settings { container-type: inline-size; display: flex; flex-direction: column; gap: 16px; font-size: 14px; line-height: 22px; padding: 12px; min-width: 0; width: 100%; max-width: 560px; color: var(--rd-text); }
+.rd-settings [hidden] { display: none !important; }
 .rd-settings > h2 { margin: 0; font: inherit; font-size: 18px; font-weight: 600; }
 /* L1 设置类:pill 容器 + 选中 wash 底,与宿主设置页同一语言 */
 .rd-settings-tabs { display: flex; gap: 2px; padding: 4px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); overflow-x: auto; }
@@ -10577,8 +10930,21 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
   gap: 8px;
 }
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.rd-settings-section-head, .rd-settings-editor__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.rd-settings-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.rd-settings-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rd-settings-count { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); background: var(--rd-bg-subtle); color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: nowrap; }
+.rd-settings-editor__title { margin: 0; font-size: 14px; font-weight: 600; line-height: 22px; color: var(--rd-text); }
+.rd-settings-management > .rd-settings-editor { gap: 12px; background: var(--rd-bg-subtle); border-color: var(--rd-line-soft); }
+.rd-settings-card { gap: 10px; }
+.rd-settings-card > .rd-settings-section-head { padding-bottom: 4px; }
+.rd-settings-editor__actions { padding-top: 12px; border-top: 1px solid var(--rd-line-soft); justify-content: flex-end; }
+.rd-sdk-profile-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-settings-disclosure { border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); background: var(--rd-bg-panel); padding: 12px 16px; }
+.rd-settings-disclosure > summary { cursor: pointer; font-weight: 600; color: var(--rd-text); }
+.rd-settings-disclosure[open] > summary { margin-bottom: 8px; }
 .rd-sdk-profiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-top: 12px; }
 .rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
 .rd-sdk-profiles .rd-settings-item { padding-block: 0; }

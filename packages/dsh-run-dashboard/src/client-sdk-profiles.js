@@ -187,7 +187,7 @@ export function failureText(reply) {
 }
 
 export function createSdkProfiles({ h, hooks, request, toolIcon }) {
-  const { useState, useEffect, useCallback } = hooks
+  const { useState, useEffect, useCallback, useRef } = hooks
   return function SdkProfilesSection({ onProfiles, initialProfiles = null } = {}) {
     // 损坏修复重挂时带恢复读取的 sdkProfiles 投影进场:有初值就跳过首读
     const [profiles, setProfiles] = useState(() => (Array.isArray(initialProfiles) ? initialProfiles : []))
@@ -199,6 +199,10 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
     const [busy, setBusy] = useState(false)
     const [selectedId, setSelectedId] = useState(null)
     const [draft, setDraft] = useState(null)
+    const [editorOpen, setEditorOpen] = useState(false)
+    const [focusTick, setFocusTick] = useState(0)
+    const editorRef = useRef(null)
+    const openerRef = useRef(null)
     const [error, setError] = useState(null)
     const [status, setStatus] = useState(null)
     const [pendingDelete, setPendingDelete] = useState(null)
@@ -241,14 +245,20 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       setStatus(null)
       setFieldErrorKey(null)
     }
-    const select = (profile) => {
+    const select = (profile, opener = globalThis.document?.activeElement ?? null) => {
+      openerRef.current = opener
       setSelectedId(profile.id)
       setDraft(draftFromProfile(profile))
+      setFocusTick((previous) => previous + 1)
+      setEditorOpen(true)
       resetTransient()
     }
-    const addProfile = () => {
+    const addProfile = (opener = globalThis.document?.activeElement ?? null) => {
+      openerRef.current = opener
       setSelectedId(null)
       setDraft(emptyDraft())
+      setFocusTick((previous) => previous + 1)
+      setEditorOpen(true)
       resetTransient()
     }
     const copyProfile = () => {
@@ -258,6 +268,14 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       copy.name = `${draft.name || draft.id} 副本`
       setSelectedId(null)
       setDraft(copy)
+      setFocusTick((previous) => previous + 1)
+      setEditorOpen(true)
+      resetTransient()
+    }
+    const closeEditor = () => {
+      setSelectedId(null)
+      setDraft(null)
+      setEditorOpen(false)
       resetTransient()
     }
     const save = async () => {
@@ -305,8 +323,10 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
         if (Array.isArray(reply.sdkProfiles)) setProfiles(reply.sdkProfiles)
         setPendingDelete(null)
         if (selectedId === pendingDelete.id) {
+          openerRef.current = null
           setSelectedId(null)
           setDraft(null)
+          setEditorOpen(false)
         }
         setError(null)
         setStatus(SUCCESS_TEXT)
@@ -394,7 +414,13 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
     const listRows = profiles.length === 0
       ? h('div', { key: 'empty', className: 'rd-empty', 'data-settings': 'sdk-profiles-empty' }, loaded ? '还没有 SDK 类型定义' : '加载中…')
       : h('ul', { key: 'rows', className: 'rd-settings-list', 'data-settings': 'sdk-profiles-list' }, profiles.map((profile) => h('li', { key: profile.id, className: 'rd-settings-item', 'data-profile-id': profile.id, 'aria-current': profile.id === selectedId ? 'true' : undefined }, [
-        h('button', { key: 'pick', type: 'button', className: 'rd-settings-name rd-sdk-profile-pick', 'aria-current': profile.id === selectedId ? 'true' : undefined, 'data-settings': `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.builtin ? '内置' : profile.id}`),
+        h('button', {
+          key: 'pick', type: 'button', className: 'rd-settings-name rd-sdk-profile-pick',
+          'aria-current': profile.id === selectedId ? 'true' : undefined,
+          'aria-expanded': editorOpen && selectedId === profile.id ? 'true' : 'false',
+          'aria-controls': 'rd-sdk-profile-editor',
+          'data-settings': `sdk-profile-${profile.id}`, onClick: (event) => select(profile, event.currentTarget),
+        }, `${profile.name || profile.id} · ${profile.builtin ? '内置' : profile.id}`),
         profile.builtin ? null : h('button', { key: 'delete', type: 'button', className: 'rd-button rd-icon-button rd-delete', title: `删除 SDK 类型 ${profile.name || profile.id}`, 'aria-label': `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, 'data-settings': `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.('trash') ?? '删除'),
       ])))
     const confirm = pendingDelete === null ? null : h('div', { key: 'confirm', className: 'rd-confirm', role: 'alertdialog', 'aria-label': '删除 SDK 类型', 'data-settings': 'sdk-profile-delete-confirm' }, [
@@ -404,40 +430,72 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
         h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, onClick: () => setPendingDelete(null) }, '取消'),
       ]),
     ])
-    const form = draft === null ? h('div', { key: 'form-empty', className: 'rd-empty' }, '选择类型查看命令，或复制后自定义') : h('fieldset', { key: 'form', className: 'rd-new-target', disabled: builtin, 'data-settings': 'sdk-profile-form' }, [
-      builtin ? h('div', { key: 'readonly', className: 'rd-settings-hint' }, '内置模板只读，点击「复制」可自定义。') : null,
-      h('div', { key: 'head', className: 'rd-field-row' }, [
-        textField(draft.name, (value) => editDraft({ name: value }), '名称', 'name', 'sdk-profile-name', '如 Go'),
-        textField(draft.id, (value) => editDraft({ id: value }), '稳定 ID', 'id', 'sdk-profile-id', '如 go'),
-      ]),
-      commandRow('version'),
-      commandRow('run'),
-      commandRow('build'),
-      h('div', { key: 'fields', className: 'rd-sdk-fields', 'data-settings': 'sdk-profile-fields' }, [
-        ...draft.fields.map((field, index) => fieldRow(field, index)),
-        h('button', { key: 'add-field', type: 'button', className: 'rd-button', 'data-settings': 'sdk-field-add', onClick: () => editDraft({ fields: [...draft.fields, { ...clone(DEFAULT_FIELD), key: fieldKey(), source: {}, requiredFor: [] }] }) }, '添加字段'),
-      ]),
-      error === null ? null : h('div', { key: 'error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-profile-error', title: fieldErrorKey ?? '' }, error),
-      status === null ? null : h('div', { key: 'status', className: 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-profile-status' }, status),
-      h('div', { key: 'actions', className: 'rd-field-row' }, [
-        builtin ? null : h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy, 'data-settings': 'sdk-profile-save', onClick: () => void save() }, toolIcon?.('save') ?? '保存', '保存类型'),
-      ]),
+    const editorActions = draft === null ? null : h('div', { key: 'actions', className: 'rd-field-row rd-settings-editor__actions' }, [
+      h('button', { key: 'copy', type: 'button', className: 'rd-button', disabled: busy || loaded === false, 'data-settings': 'sdk-profile-copy', onClick: copyProfile }, '复制'),
+      h('button', { key: 'delete', type: 'button', className: 'rd-button rd-delete', disabled: busy || builtin || selectedId === null || loaded === false, 'data-settings': 'sdk-profile-delete', onClick: () => {
+        const profile = profiles.find((item) => item.id === selectedId)
+        if (profile !== undefined) setPendingDelete(profile)
+      } }, '删除类型'),
+      h('button', { key: 'cancel', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'sdk-profile-cancel', onClick: closeEditor }, '取消'),
+      builtin ? null : h('button', { key: 'save', type: 'button', className: 'rd-button rd-button-primary', disabled: busy, 'data-settings': 'sdk-profile-save', onClick: () => void save() }, toolIcon?.('save') ?? '保存', '保存类型'),
     ])
+    const form = draft === null ? h('div', { key: 'form-empty', className: 'rd-empty' }, '选择类型查看命令，或复制后自定义') : h('div', { key: 'form-wrap', className: 'rd-sdk-profile-form' }, [
+      h('fieldset', { key: 'form', className: 'rd-new-target', disabled: builtin, 'data-settings': 'sdk-profile-form' }, [
+        builtin ? h('div', { key: 'readonly', className: 'rd-settings-hint' }, '内置模板只读，点击「复制」可自定义。') : null,
+        h('div', { key: 'head', className: 'rd-field-row' }, [
+          textField(draft.name, (value) => editDraft({ name: value }), '名称', 'name', 'sdk-profile-name', '如 Go'),
+          textField(draft.id, (value) => editDraft({ id: value }), '稳定 ID', 'id', 'sdk-profile-id', '如 go'),
+        ]),
+        commandRow('version'),
+        commandRow('run'),
+        commandRow('build'),
+        h('div', { key: 'fields', className: 'rd-sdk-fields', 'data-settings': 'sdk-profile-fields' }, [
+          ...draft.fields.map((field, index) => fieldRow(field, index)),
+          h('button', { key: 'add-field', type: 'button', className: 'rd-button', 'data-settings': 'sdk-field-add', onClick: () => editDraft({ fields: [...draft.fields, { ...clone(DEFAULT_FIELD), key: fieldKey(), source: {}, requiredFor: [] }] }) }, '添加字段'),
+        ]),
+        error === null ? null : h('div', { key: 'error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-profile-error', title: fieldErrorKey ?? '' }, error),
+        status === null ? null : h('div', { key: 'status', className: 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-profile-status' }, status),
+      ]),
+      editorActions,
+    ])
+    const editorVisible = editorOpen && draft !== null
+    const editorTitle = builtin ? '查看内置类型' : selectedId === null ? '新建类型' : '编辑类型'
+    useEffect(() => {
+      if (!editorVisible) {
+        const opener = openerRef.current
+        openerRef.current = null
+        if (opener?.isConnected) opener.focus()
+        return
+      }
+      const editor = editorRef.current
+      if (editor === null) return
+      const disabled = editor.querySelector('fieldset[disabled]') !== null
+      const first = disabled ? null : editor.querySelector('input:not([disabled]), select:not([disabled]), textarea:not([disabled])')
+      const title = editor.querySelector('.rd-settings-editor__title')
+      ;(first ?? title ?? editor).focus()
+    }, [editorVisible, focusTick])
     return h('div', { className: 'rd-sdk-profiles', 'data-settings': 'sdk-profiles' }, [
       h('div', { key: 'intro', className: 'rd-settings-hint' }, '类型定义决定新建运行配置时可选的语言与表单字段；修改会立即用于之后的新建与编辑。'),
       loadError === null ? null : h('div', { key: 'load-error', className: 'rd-warn', role: 'alert', 'data-settings': 'sdk-profile-load-error' }, loadError),
-      h('div', { key: 'toolbar', className: 'rd-field-row' }, [
-        h('button', { key: 'add', type: 'button', className: 'rd-button', disabled: busy || loaded === false, 'data-settings': 'sdk-profile-add', onClick: addProfile }, toolIcon?.('add') ?? '+', '新增类型'),
-        h('button', { key: 'copy', type: 'button', className: 'rd-button', disabled: busy || draft === null || loaded === false, 'data-settings': 'sdk-profile-copy', onClick: copyProfile }, '复制'),
-        h('button', { key: 'delete', type: 'button', className: 'rd-button rd-delete', disabled: busy || builtin || selectedId === null || loaded === false, 'data-settings': 'sdk-profile-delete', onClick: () => {
-          const profile = profiles.find((item) => item.id === selectedId)
-          if (profile !== undefined) setPendingDelete(profile)
-        } }, '删除类型'),
-      ]),
-      confirm,
       h('div', { key: 'management', className: 'rd-settings-management' }, [
-        h('section', { key: 'list', className: 'rd-settings-column' }, [h('h3', { key: 'title', className: 'rd-settings-title' }, '已有类型'), listRows]),
-        h('section', { key: 'form', className: 'rd-settings-column' }, [h('h3', { key: 'title', className: 'rd-settings-title' }, '类型定义'), form]),
+        h('section', { key: 'list', className: 'rd-settings-column rd-settings-card', 'data-settings': 'sdk-profiles-section' }, [
+          h('div', { key: 'head', className: 'rd-settings-section-head' }, [
+            h('div', { key: 'heading', className: 'rd-settings-heading' }, [
+              h('h3', { key: 'title', className: 'rd-settings-title' }, '已有类型'),
+              h('span', { key: 'count', className: 'rd-settings-count' }, `${profiles.length} 项`),
+            ]),
+            h('button', { key: 'add', type: 'button', className: editorVisible ? 'rd-button' : 'rd-button rd-button-primary', disabled: busy || loaded === false, 'data-settings': 'sdk-profile-add', 'aria-expanded': editorVisible ? 'true' : 'false', 'aria-controls': 'rd-sdk-profile-editor', onClick: (event) => addProfile(event.currentTarget) }, toolIcon?.('add') ?? '+', '新增类型'),
+          ]),
+          listRows,
+          confirm,
+        ]),
+        h('section', { key: 'form', id: 'rd-sdk-profile-editor', ref: editorRef, tabIndex: -1, className: 'rd-settings-column rd-settings-editor', 'data-settings': 'sdk-profile-editor', hidden: editorVisible === false, 'aria-label': editorTitle }, [
+          h('div', { key: 'head', className: 'rd-settings-editor__head' }, [
+            h('h3', { key: 'title', tabIndex: -1, className: 'rd-settings-editor__title' }, editorTitle),
+            h('button', { key: 'cancel', type: 'button', className: 'rd-icon-button', title: '关闭类型编辑', 'aria-label': '关闭类型编辑', disabled: busy, 'data-settings': 'sdk-profile-editor-close', onClick: closeEditor }, toolIcon?.('close') ?? '关闭'),
+          ]),
+          form,
+        ]),
       ]),
     ])
   }
