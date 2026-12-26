@@ -153,6 +153,21 @@ test('设置页:保留历史、撤回、克隆和扩写，不再请求已删除�
       '提示词扩写(Alt+:)',
       '输入框扩写图标',
     ])
+    const helpPatterns = [
+      /搜索.*常用提示词.*草稿/,
+      /历史按钮.*关闭.*Alt\+↑/,
+      /未应用.*撤回.*草稿.*附件/,
+      /克隆仓库.*远程 Git 地址/,
+      /Alt\+:.*Alt\+Enter.*自动发送.*修改/,
+      /扩写图标.*关闭.*Alt\+:/,
+    ]
+    const rows = [...document.querySelectorAll('.cx-card .cx-switch')]
+    assert.equal(rows.length, helpPatterns.length)
+    for (const [index, row] of rows.entries()) {
+      const help = document.getElementById(row.querySelector('input').getAttribute('aria-describedby'))
+      assert.ok(help && help === row.nextElementSibling, `${switchLabels[index]} 应关联紧随开关的说明`)
+      assert.match(help.textContent, helpPatterns[index])
+    }
     const directSwitchLabels = (group, containerClass) => {
       const container = [...group.children].find((child) => child.classList.contains(containerClass))
       if (!container) return []

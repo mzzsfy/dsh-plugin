@@ -154,8 +154,8 @@ test('源码契约:按钮开关挂载拉取,未决/停用都不注入,读到启�
   assert.ok(/\[historyEnabled, buttonEnabled\]/.test(scope), '开关状态到达必须触发重扫')
 })
 
-test('源码契约:设置卡第六开关行走 switchRow 工厂,挂按钮开关路由与说明常量', () => {
+test('源码契约:历史按钮开关使用独立路由并挂载为从属设置项', () => {
   assert.ok(CLIENT_SRC.includes("switchRow(HISTORY_BUTTON_ENABLED_URL, '输入框历史按钮'"), '设置卡缺输入框历史按钮开关行')
-  assert.ok(CLIENT_SRC.includes('h(HistoryButtonSwitchRow)'), 'ContextPanel 未挂载第六开关行')
+  assert.ok(CLIENT_SRC.includes('control: HistoryButtonSwitchRow, nested: true'), '历史按钮开关未挂载为从属项')
   assert.ok(CLIENT_SRC.includes('const HISTORY_BUTTON_SWITCH_TITLE ='), '缺按钮开关说明常量')
 })

@@ -131,7 +131,7 @@ const CSS = [
   '.cx-group__rows { display:flex; flex-direction:column; margin-top:2px; }',
   '.cx-group__rows > .cx-switch { min-height:0; padding:8px 0; }',
   '.cx-group__help { margin:0 0 8px; color:var(--cx-text-sub); font-size:13px; line-height:20px; }',
-  '.cx-group__children { display:flex; flex-direction:column; margin:0 0 8px; padding-left:12px; border-left:2px solid var(--cx-border); }',
+  '.cx-group__children { display:flex; flex-direction:column; padding-left:12px; border-left:2px solid var(--cx-border); }',
   '.cx-group__children > .cx-switch { min-height:0; padding:8px 0; }',
   // 历史输入:零高度锚点容器 + 浮层(Alt+↑ 唤起);浮层与输入框同宽对齐,不透明实底 + 宿主弹层投影
   '.cx-hist { position:relative; height:0; }',
@@ -5444,11 +5444,18 @@ const EXPAND_BUTTON_SWITCH_TITLE = '输入框工具排历史按钮旁的提示�
 const ExpandSwitchRow = switchRow(EXPAND_CONFIG_URL, EXPAND_SHORTCUT_TITLE, EXPAND_SWITCH_TITLE, '提示词扩写')
 const ExpandButtonSwitchRow = switchRow(EXPAND_CONFIG_URL, '输入框扩写图标', EXPAND_BUTTON_SWITCH_TITLE, '输入框扩写图标', 'buttonEnabled')
 
+function SettingRow({ control: Control, nested, children }) {
+  const helpId = React.useId()
+  return h('div', { className: nested ? 'cx-group__children' : 'cx-group__rows' },
+    h(Control, { describedBy: helpId }),
+    h('p', { id: helpId, className: 'cx-group__help' }, children),
+  )
+}
+
 // 「插件」设置页卡片:与同槽位插件卡一致的折叠卡(header 展开/收起 + body);
 // 采用 L1 卡形制(layer-1 底 + 0.5px 描边 + radius-md),不镜像官方卡的固定像素值
 function ContextPanel() {
   const [open, setOpen] = useState(false)
-  const cloneHelpId = React.useId()
   return h('div', { className: 'cx-card' + (open ? ' cx-card--open' : '') },
     h('button', { type: 'button', className: 'cx-card__header', 'aria-expanded': open, onClick: () => setOpen(!open) },
       h('span', { className: 'cx-card__head-text' },
@@ -5465,22 +5472,26 @@ function ContextPanel() {
       h('span', { className: 'cx-panel__hint' }, '开关变更刷新页面后生效。'),
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '历史输入'),
-        h('div', { className: 'cx-group__rows' }, h(HistorySwitchRow)),
-        h('div', { className: 'cx-group__children' }, h(HistoryButtonSwitchRow)),
+        h(SettingRow, { control: HistorySwitchRow },
+          '在输入框按 Alt+↑，搜索历史输入或常用提示词。选中有文字的条目可替换当前草稿，不会直接发送。'),
+        h(SettingRow, { control: HistoryButtonSwitchRow, nested: true },
+          '点击输入框下方的历史按钮可打开或收起浮层。关闭此项只隐藏按钮，浮层功能开启时仍可按 Alt+↑ 查看历史。'),
       ),
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '对话操作'),
-        h('div', { className: 'cx-group__rows' }, h(SteerSwitchRow)),
+        h(SettingRow, { control: SteerSwitchRow },
+          '在尚未应用的插话旁点击撤回图标。插话有文字时会替换当前草稿；有附件时会尝试一并恢复。'),
       ),
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '工作区'),
-        h('div', { className: 'cx-group__rows' }, h(CloneSwitchRow, { describedBy: cloneHelpId })),
-        h('p', { id: cloneHelpId, className: 'cx-group__help' }, CLONE_HELP),
+        h(SettingRow, { control: CloneSwitchRow }, CLONE_HELP),
       ),
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '提示词扩写'),
-        h('div', { className: 'cx-group__rows' }, h(ExpandSwitchRow)),
-        h('div', { className: 'cx-group__children' }, h(ExpandButtonSwitchRow)),
+        h(SettingRow, { control: ExpandSwitchRow },
+          '在输入框按 Alt+: 打开扩写窗口并带入草稿。窗口未打开时，按 Alt+Enter 可直接生成。默认倒计时后自动发送，点「修改」可取消本次发送。'),
+        h(SettingRow, { control: ExpandButtonSwitchRow, nested: true },
+          '点击输入框下方的扩写图标可打开扩写窗口。关闭此项只隐藏图标，扩写功能开启时仍可用 Alt+: 和 Alt+Enter。'),
       ),
     ),
   )
