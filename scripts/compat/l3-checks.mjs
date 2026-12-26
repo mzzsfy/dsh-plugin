@@ -936,7 +936,7 @@ export const L3_CHECKS = {
       }],
       judge: (byName) => {
         const v = byName.get('c4-panel')?.value
-        const ok = v?.panel === true && v.title === '会话归档' && v.titleFont === '18px/600' && v.desc === '恢复放回会话列表;删除移入系统回收站(无回收站环境移入插件回收区),可经「已删除」区找回。' && v.descFont === '13px' && v.search === 0 && v.meta === 0 && ((v.emptyText === '还没有归档的会话' && v.emptyHint === '会话归档后集中显示在这里') || (v.emptyText === '归档状态读取中…' && v.emptyHint === '等待宿主归档快照就绪')) && v.deleted === 0 && v.cfg === 1
+        const ok = v?.panel === true && v.title === '会话归档' && v.titleFont === '18px/600' && v.desc === '恢复只取消归档；删除会连同派生子会话一起回收，找回方式见「已删除」。' && v.descFont === '13px' && v.search === 0 && v.meta === 0 && ((v.emptyText === '还没有归档的会话' && v.emptyHint === '会话归档后集中显示在这里') || (v.emptyText === '归档状态读取中…' && v.emptyHint === '等待宿主归档快照就绪')) && v.deleted === 0 && v.cfg === 1
         return { ok, expected: '面板/标题 18px600/说明 13px/空态成对/无搜索与计数行/已删除不渲染/配置行在场', actual: v }
       },
     },
