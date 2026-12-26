@@ -1,6 +1,6 @@
 # @mzzsfy/dsh-settings-nav-icons
 
-DeepSeek Harness 纯前端插件:设置弹窗左侧导航与 dsh-market 插件市场卡片的图标适配——原版 Shell 只为部分官方分区提供专属图标,其余分区(含通用设置)一律回退齿轮;本插件按分区显示文本把齿轮换成专属图形,并为市场卡片头像槽提供插件语义图标。
+DeepSeek Harness 纯前端插件：按设置分区名称替换默认齿轮，为 dsh-market 市场卡片提供语义图标。**图标可以重复，分区以按钮名称为准。** 点击名称或图标，或聚焦按钮后按回车，仍由宿主打开对应分区。插件不改按钮、焦点、选中状态和导航目标；名称变化时按新名重新选图。
 
 ## 预览
 
@@ -90,7 +90,7 @@ window.__navicIcons.register({ '消息通知': 'bell' })
 - 内容改写制:决策只对官方齿轮(三代齿轮识别:0.1.x 内联 `M14.0861` / 0.1.7 起 primitives IconSettingsOutlineMedium 齿体 `M13.0107 7.79377` / 0.2.2 起 sprite 引用 `use[href^="#dsw-icon-settings-outline"]`;官方分区语义图标非齿轮一律不动,插件注册分区走齿轮 fallback)生效,`applyDecision` 写官方 svg 的 `innerHTML` 并把记账(`data-navic` = label)与官方原样备份(`data-navic-orig`)落在官方 svg 自身;不新建节点、不改官方呈现属性(class/width/位置等原样)、不驱动 style,官方 svg 上只增删这三条 `data-*` 记账(让位格另落 `data-navic-yield`)。React 安全性依据:官方 nav 图标是静态子树,重渲染前后 element 引用相等即 bailout,改写内容稳定存活(0.1.x 的 NotFoundError 仅源于 remove 节点本身);升级残留的旧注入节点(`data-navic="1"`)在每个单元格裁决之前**无条件**清除(外部供给格/让位格虽不产生决策同样清,首个 svg 是官方节点本身故豁免;只清 primary 之外的直接兄弟,图标内容里的嵌套 svg 不动)。改写后的 svg 非齿轮且带记账,与"未处理的官方原生非齿轮 svg"靠记账区分——因此声明变更不删记账,由 `registerIcons` 对命中键的 nav svg 以 `resolveForLabel` 全链(声明 → 内置映射 → 关键词 → 哈希)就地重写内容,头像槽(非 svg 节点)仍走清账重贴。记账相等不直接等价于已完成改写:内容须仍含渲染树内的可绘制图元,旧版本把零绘制声明(空串、仅 `defs`、仅 `title`)写进过 `innerHTML`,这类格子按同一取图链重写而自愈。
 - 兜底边界(非默认 icon 一律不管):插件对**自己的**分区自行供图是合法形态(如 dshmarket 对自己行的 mask 插头),本包是兜底层,供给权已被声明的格子不碰——识别 cell 上的他包公开声明标记(`data-*-nav-icon`)即让位;若本包旧代已改写该格(残留),自动回退:恢复官方原样(`data-navic-orig` 备份优先,`data-icon` sprite 重建兜底)、清记账、落 `data-navic-yield` 让位记账永不重入;两条线索都不在场则零动作(不猜官方原样,留给下一轮重试)。yield 格的图标呈现完全归外部供给方,其自身对官方 DOM 演进的适配自负(案例:dshmarket `> svg` 直子选择器在 0.2.2 navCell span 包裹下失效致双图,dsh-market/dsh-market#1104)。
 - 市场卡片头像槽记账为插件名,IMG/DIV 同构处理:原节点以行内 `display:none` 隐藏(hidden 属性是 UA 样式,会被市场卡自有类规则压过致双图标)、注入图标跟随(不触碰 React 受管子树),换名重贴按父容器范围清理旧注入、不误删外来兄弟。幂等须三件齐备:记账相等、行内隐藏在场、紧随槽体之后的那个注入节点内容仍可绘制——React 重渲染摘掉注入节点或旧版本注入过零绘制空壳时同样重贴自愈;判据锚定槽的下一元素而非父容器任意节点,同一行里两个槽共用父容器时缺图的槽不会被另一槽的注入满足。
-- 生命周期:单个 `MutationObserver` 常驻 `document.body`(`childList` + `subtree` + `characterData` + `attributes`(仅 `style` 属性域);childList 通道仅元素级变更放行,characterData 通道按目标域精确放行——label 与市场卡片名所在行内的文本改写才唤醒,流式正文等域外文本变更不唤醒,attributes 通道仅头像槽的 style 变更放行——行内隐藏被外部清除(如 React 重渲染)后的自愈重贴入口,变更去抖到 `requestAnimationFrame` 扫描,单元格与头像槽合并为单次全文档遍历,扫描结束 `takeRecords` 消除自产写入回波;`ctx.effect` 持有,卸载即断开并取消已排定帧,已停止实例的注册入口短路、不驱动 DOM。观察器句柄、在途帧与滚动样式元素挂 window 代际槽(HMR 重评估先拆上一代三者,滚动样式对旧版槽缺字段宽松判空),帧句柄与槽同步(跨代取消真实可达)。常驻全文档观察是已知性能取舍:装饰性插件的目标域(设置弹窗/市场卡片)无稳定根锚点,两级观察的回归风险大于收益。
+- 生命周期:单个 `MutationObserver` 常驻 `document.body`(`childList` + `subtree` + `characterData` + `attributes`(仅 `style` 属性域);childList 通道放行元素级变更，纯文本节点替换与 characterData 通道均按目标域精确放行——label 与市场卡片名所在行内的文本改写才唤醒,流式正文等域外文本变更不唤醒,attributes 通道仅头像槽的 style 变更放行——行内隐藏被外部清除(如 React 重渲染)后的自愈重贴入口,变更去抖到 `requestAnimationFrame` 扫描,单元格与头像槽合并为单次全文档遍历,扫描结束 `takeRecords` 消除自产写入回波;`ctx.effect` 持有,卸载即断开并取消已排定帧,已停止实例的注册入口短路、不驱动 DOM。观察器句柄、在途帧与滚动样式元素挂 window 代际槽(HMR 重评估先拆上一代三者,滚动样式对旧版槽缺字段宽松判空),帧句柄与槽同步(跨代取消真实可达)。常驻全文档观察是已知性能取舍:装饰性插件的目标域(设置弹窗/市场卡片)无稳定根锚点,两级观察的回归风险大于收益。
 - 纯逻辑层(映射表 + 改写决策)在 `src/logic.mjs`,`src/client.js` 内嵌同源实现,`node --test` 以同一套场景对两份实现做 parity 验证(全表 deepEqual + 安全门文法常量与正则逐项对表 + 决策函数逐函数源码对比),另有编排层契约测试(注册校验/队列三态与时序/生命周期/头像槽编排/异常隔离)与生产者样板契约测试(清单自动发现,见下)。
 
 ## 安装

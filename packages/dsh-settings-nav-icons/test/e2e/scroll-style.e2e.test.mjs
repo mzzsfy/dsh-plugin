@@ -166,6 +166,59 @@ test('label 取 label 子节点:图标内容的 <title> 文本不污染分区名
   assert.equal(state.hasTitle, true, '声明图标保持生效')
 })
 
+test('NAV-01 两个同图分区按名称和宿主按钮分别导航，支持鼠标和键盘', async () => {
+  await page.evaluate(() => {
+    const cells = document.querySelectorAll('#navlist button')
+    const content = document.querySelector('#navlist + div')
+    for (const [index, button] of cells.entries()) {
+      button.removeAttribute('aria-current')
+      button.addEventListener('click', () => {
+        for (const other of cells) other.removeAttribute('aria-current')
+        button.setAttribute('aria-current', 'page')
+        content.textContent = `宿主内容 ${index}`
+      })
+    }
+    window.__navicIcons.register({ 分区1: 'bell', 分区2: 'bell' })
+  })
+  const first = page.getByRole('button', { name: '分区1', exact: true })
+  const second = page.getByRole('button', { name: '分区2', exact: true })
+  const content = page.locator('#navlist + div')
+  const icon = await first.locator('svg').innerHTML()
+  assert.ok(icon)
+  assert.equal(await second.locator('svg').innerHTML(), icon)
+  await first.locator('svg').click()
+  assert.equal(await first.getAttribute('aria-current'), 'page')
+  assert.equal(await content.innerText(), '宿主内容 1')
+  await second.focus()
+  await page.keyboard.press('Enter')
+  assert.equal(await first.getAttribute('aria-current'), null)
+  assert.equal(await second.getAttribute('aria-current'), 'page')
+  assert.equal(await content.innerText(), '宿主内容 2')
+  await page.evaluate(() => window.__navicIcons.register({ 分区1: 'grid' }))
+  assert.equal(await second.locator('svg').innerHTML(), icon)
+  assert.equal(await second.evaluate(button => document.activeElement === button), true)
+})
+
+test('NAV-02 替换名称文本节点后，按新名记账，旧名声明不再影响此按钮', async () => {
+  const state = await page.evaluate(async () => {
+    const button = document.querySelectorAll('#navlist button')[3]
+    const svg = button.querySelector('svg')
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+    window.__navicIcons.register({ 分区3: 'bell', 改名分区: 'tune' })
+    await frame()
+    const oldIcon = svg.innerHTML
+    button.lastElementChild.textContent = '改名分区'
+    await frame()
+    await frame()
+    const newIcon = svg.innerHTML
+    window.__navicIcons.register({ 分区3: 'grid' })
+    return { booked: svg.dataset.navic, oldIcon, newIcon, finalIcon: svg.innerHTML }
+  })
+  assert.equal(state.booked, '改名分区')
+  assert.notEqual(state.oldIcon, state.newIcon)
+  assert.equal(state.newIcon, state.finalIcon)
+})
+
 test('窄屏门控:移动端布局下滚动补偿不启用', async () => {
   await page.setViewportSize({ width: 390, height: 800 })
   const state = await page.evaluate(() => {
