@@ -75,6 +75,26 @@ const terminalRecordOnDisk = {
   exitCode: 0,
 }
 
+test('RUN-01 回灌同一非零退出码的停止与失败旧记录，均不按退出码或提示重算', async () => {
+  await withUninitializedService(async (service, dir) => {
+    const file = join(dir, 'runs.json')
+    const rows = [
+      { ...terminalRecordOnDisk, runId: 'old-stop', configId: 'stop', state: 'stopped', exitCode: 137 },
+      { ...terminalRecordOnDisk, runId: 'old-fail', configId: 'fail', state: 'failed-exit', exitCode: 137,
+        failureMark: 'failed-exit', failureStage: '退出', failureDetail: '异常退出', history: '曾尝试停止' },
+    ]
+    await writeFile(file, JSON.stringify({ version: 1, runs: rows }))
+    assert.equal((await service.init()).ok, true)
+    await service.listReport()
+    const facts = ({ state, exitCode, failureMark, failureStage, failureDetail }) => [state, exitCode, failureMark, failureStage, failureDetail]
+    const disk = JSON.parse(await readFile(file, 'utf8')).runs
+    for (const previous of rows) {
+      assert.deepEqual(facts(service.recordOf(previous.runId)), facts(previous))
+      assert.deepEqual(facts(disk.find(row => row.runId === previous.runId)), facts(previous))
+    }
+  })
+})
+
 test('ACC-WS-44:损坏时 list 返回 store/corrupted,修好磁盘后第一次 list 做校正并恢复', async () => {
   await withUninitializedService(async (service, dir) => {
     const runsFile = join(dir, 'runs.json')
@@ -180,10 +200,8 @@ test('ACC-WS-44:内存记录在校正时覆盖磁盘旧值并发状态帧,列表
     await service.init()
 
     // 内存里一条用户停止后的终态记录;磁盘上同 runId 是旧的 queued(损坏期间进程退出过)。
-    // exitCode 由 noteTerminalFailure 随终态单独补写,与 finishRun 的真实路径一致
     const created = service.store.create({ configId: 'c-a', workspace: 'w' })
-    service.store.toTerminal(created.runId, { interrupted: false, userStopRequested: true, exitCode: 7 })
-    service.store.update(created.runId, { exitCode: 7 })
+    service.store.toTerminal(created.runId, { stopAccepted: true, exitCode: 7 })
     const staleOnDisk = { ...terminalRecordOnDisk, runId: created.runId, state: 'queued', exitCode: null, cleared: false, badge: null }
     await writeFile(runsFile, repairedContent(staleOnDisk), 'utf8')
 
@@ -193,15 +211,15 @@ test('ACC-WS-44:内存记录在校正时覆盖磁盘旧值并发状态帧,列表
       const first = await service.runAction('list', {}, { workspace: 'w' })
       assert.equal(first.ok, true)
       const run = (first.runs ?? []).find((item) => item.runId === created.runId)
-      assert.equal(run?.state, 'failed-exit', '以内存为准:活动态不许被磁盘旧值改回(非零退出码落 failed-exit)')
-      assert.equal(run?.failureMark, 'failed-exit', 'failed-exit 带失败标记')
+      assert.equal(run?.state, 'stopped', '以内存为准:终态不许被磁盘旧值改回')
+      assert.equal(run?.failureMark, null)
       await delay(20)
       const stateRunIds = framesSeen.filter((frame) => frame.kind === FRAME_KINDS.STATE).map((frame) => frame.runId)
       assert.deepEqual(stateRunIds, [created.runId], '被内存覆盖的记录发一帧状态帧')
       // 落盘:磁盘上这条已是内存值(常规落盘走 recover 那次 persist)
       const onDisk = JSON.parse(await readFile(runsFile, 'utf8'))
       const diskRun = onDisk.runs.find((item) => item.runId === created.runId)
-      assert.equal(diskRun?.state, 'failed-exit')
+      assert.equal(diskRun?.state, 'stopped')
       assert.equal(diskRun?.exitCode, 7)
     } finally {
       unsubscribe()

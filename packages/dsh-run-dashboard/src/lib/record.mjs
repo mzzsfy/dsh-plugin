@@ -260,6 +260,8 @@ export function applyTerminal(record, { state, failureMark = null, exitCode = un
     restartTransaction: RESTART_TRANSACTION.NONE,
     stopDeadline: null,
     failureMark: hasFailureMark(state) ? (failureMark ?? state) : null,
+    failureStage: hasFailureMark(state) ? record.failureStage : null,
+    failureDetail: hasFailureMark(state) ? record.failureDetail : null,
     exitCode: exitCodeOf(exitCode),
     ...ZEROED_WRITE_FAILURE,
   }
@@ -324,8 +326,8 @@ export function applyHostInterrupt(record) {
 
 // 推进到已确认终态:按归属表取 state 与失败标记,并把 interruptedFrom 清空。
 // 复用的记录落终态时历史提示里不写中断前状态,由调用方用 interruptedFrom 的现值决定
-export function applyPromotion(record, { exitCode = undefined } = {}) {
-  const promoted = promotedTerminalOf(record.interruptedFrom, exitCode)
+export function applyPromotion(record, { exitCode, stopAccepted } = {}) {
+  const promoted = promotedTerminalOf(record.interruptedFrom, exitCode, stopAccepted)
   return {
     ...applyTerminal(record, { ...promoted, exitCode }),
     interruptedFrom: null,

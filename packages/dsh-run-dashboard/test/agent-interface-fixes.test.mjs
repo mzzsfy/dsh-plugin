@@ -347,7 +347,7 @@ test('缺陷5:秒退配置 start 返回 state ∈ {queued,building,starting},不
 
 // ---- 缺陷 6:stop 对调用前确为 running 的记录返回 outcome=stopped ----
 
-test('缺陷6:running 记录优雅停止返回 outcome=stopped、reason=null，非零退出码落 failed-exit', async () => {
+test('缺陷6:running 记录优雅停止返回 outcome=stopped、reason=null，终态一致', async () => {
   const fx = await makeFixture()
   try {
     const saved = await fx.inv({ action: 'config.save', configuration: { configId: 'stop-svc', label: uniqueLabel('停止服务'), ...nodeCmd(LONG_RUN) } })
@@ -364,14 +364,15 @@ test('缺陷6:running 记录优雅停止返回 outcome=stopped、reason=null，�
     assert.ok(isOk(value), JSON.stringify(value))
     assert.equal(value.outcome, 'stopped', `§12 L810: ${JSON.stringify(value)}`)
     assert.equal(value.reason, null, JSON.stringify(value))
-    assert.equal(value.state, 'failed-exit', JSON.stringify(value))
+    assert.equal(value.state, 'stopped', JSON.stringify(value))
+    assert.equal(fx.service.recordOf(runId).failureMark, null)
     assert.equal(value.runId, runId)
   } finally {
     await fx.teardown()
   }
 })
 
-test('缺陷6:force 强制停止 running 记录同样返回停止结果，非零退出码落 failed-exit', async () => {
+test('缺陷6:force 强制停止 running 记录返回停止结果，保留终止退出码', async () => {
   const fx = await makeFixture()
   try {
     const saved = await fx.inv({ action: 'config.save', configuration: { configId: 'force-svc', label: uniqueLabel('强停'), ...nodeCmd(LONG_RUN) } })
@@ -389,7 +390,10 @@ test('缺陷6:force 强制停止 running 记录同样返回停止结果，非零
     assert.ok(isOk(value), JSON.stringify(value))
     assert.equal(value.outcome, 'stopped', JSON.stringify(value))
     assert.equal(value.reason, null, JSON.stringify(value))
-    assert.equal(value.state, 'failed-exit', JSON.stringify(value))
+    assert.equal(value.state, 'stopped', JSON.stringify(value))
+    const row = fx.service.recordOf(runId)
+    assert.ok(Number.isInteger(row.exitCode) && row.exitCode !== 0)
+    assert.equal(row.failureMark, null)
   } finally {
     await fx.teardown()
   }

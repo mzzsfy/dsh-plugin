@@ -106,8 +106,7 @@ export const FAILED_STATES = Object.freeze(['failed-spawn', 'failed-beforeRun', 
 const FAILED_SET = new Set(FAILED_STATES)
 export const hasFailureMark = (state) => FAILED_SET.has(state)
 
-// 失败标记的来源:宿主中断那一路(CH 写 interruptedFrom)推进时落 failed-exit;
-// 用户主动停只在退出码为 0 时落 stopped,带非零或未知退出码仍落 failed-exit。
+// 退出原因与退出码分别记录。
 export const FAILURE_CAUSE = Object.freeze({
   SPAWN: 'failed-spawn',
   BEFORE_RUN: 'failed-beforeRun',
@@ -117,17 +116,11 @@ export const FAILURE_CAUSE = Object.freeze({
   USER_STOP: 'user-stop',
 })
 
-// 终态归属:进程退出或被停止时,以退出码是否为 0 判定正常或异常。这是全系统的唯一出处。
-// 优先级自高而低:
-//   1. 宿主中断过(记录带 interruptedFrom) → failed-exit 带失败标记
-//   2. 退出码非 0(含未知值归一后的 UNKNOWN_EXIT_CODE) → failed-exit 带失败标记
-//   3. 退出码为 0 且用户主动停止 → stopped 不带失败标记
-//   4. 退出码为 0 的普通退出 → exited 不带失败标记
-export function terminalStateOf({ interrupted = false, userStopRequested = false, exitCode = UNKNOWN_EXIT_CODE } = {}) {
+// 仅在托管范围退出、承载清理完毕后调用。停止意图和历史状态都不是本轮发信回执。
+export function terminalStateOf({ interrupted = false, stopAccepted = false, exitCode = UNKNOWN_EXIT_CODE } = {}) {
   if (interrupted) return 'failed-exit'
-  if (exitCodeOf(exitCode) !== 0) return 'failed-exit'
-  if (userStopRequested) return 'stopped'
-  return 'exited'
+  if (stopAccepted === true) return 'stopped'
+  return exitCodeOf(exitCode) === 0 ? 'exited' : 'failed-exit'
 }
 
 // 停止结果被处理那一刻记录是不是「停止路径」:当时的内部状态为 stopping。
@@ -141,13 +134,10 @@ export const INTERRUPTED_FROM_VALUES = Object.freeze(['running', 'stopping'])
 const INTERRUPTED_FROM_SET = new Set(INTERRUPTED_FROM_VALUES)
 export const interruptedFromOf = (value) => (INTERRUPTED_FROM_SET.has(value) ? value : null)
 
-// 未确认记录推进到已确认终态的归属表:进程已退出且承载已清理时落哪一态、带不带失败标记。
-// 宿主中断与退出码非 0(含未知值归一后的 UNKNOWN_EXIT_CODE)落 failed-exit 并带标记;
-// 只有退出码为 0 且非宿主中断的记录落 stopped。所有推进路径都用这一张表
-export function promotedTerminalOf(interruptedFrom, exitCode = UNKNOWN_EXIT_CODE) {
-  const from = interruptedFromOf(interruptedFrom)
-  if (from === 'running' || exitCodeOf(exitCode) !== 0) return { state: 'failed-exit', failureMark: 'failed-exit' }
-  return { state: 'stopped', failureMark: null }
+// 回灌记录的中断来源优先于本轮停止；缺少来源不能反推用户行为。
+export function promotedTerminalOf(interruptedFrom, exitCode, stopAccepted) {
+  const state = terminalStateOf({ interrupted: interruptedFromOf(interruptedFrom) !== null, exitCode, stopAccepted })
+  return { state, failureMark: hasFailureMark(state) ? state : null }
 }
 
 // 四种探测结果:只有前三种给出「进程退没退」的结论。

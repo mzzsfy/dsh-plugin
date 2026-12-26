@@ -40,24 +40,27 @@ with ExitStack() as cleanup, socket.socket(socket.AF_UNIX) as listener:
     listener.listen(4)
     listener.settimeout(0.1)
     child = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+    def exited():
+        status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return status and status.si_pid == child.pid
     def send(sig, frame=None):
         try:
             os.killpg(child.pid, sig)
+            return True
         except ProcessLookupError:
-            pass
+            return False
     signal.signal(signal.SIGHUP, send)
     signal.signal(signal.SIGTERM, send)
     try:
-        while True:
-            status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            if status and status.si_pid == child.pid: break
+        while not exited():
             try:
                 conn, _ = listener.accept()
                 with conn:
                     conn.settimeout(1)
                     action = conn.recv(1)
-                    if action == b"t": send(signal.SIGTERM)
-                    elif action == b"k": send(signal.SIGKILL)
+                    if action in (b"t", b"k"):
+                        if exited(): break
+                        if not send(signal.SIGTERM if action == b"t" else signal.SIGKILL): continue
                     elif action != b"i": continue
                     conn.sendall(b"1")
             except (socket.timeout, ConnectionError):

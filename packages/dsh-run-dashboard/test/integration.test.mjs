@@ -1074,7 +1074,8 @@ test('动作:start 之后 list 出现记录,stop 后落终态', async () => {
       if (['stopped', 'exited', 'failed-exit'].includes(state)) break
       await delay(20)
     }
-    assert.equal(service.recordOf(started.runId).state, 'failed-exit')
+    assert.equal(service.recordOf(started.runId).state, 'stopped')
+    assert.equal(service.recordOf(started.runId).failureMark, null)
   })
 })
 

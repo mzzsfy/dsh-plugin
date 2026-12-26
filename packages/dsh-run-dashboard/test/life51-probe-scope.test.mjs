@@ -89,7 +89,7 @@ test('面板和当前工作区的 runner_run.list 并发，共用探测且不触
   probe.resolve({ state: 'exited', code: 0 })
   const [, result] = await Promise.all([panel, query])
   assert.deepEqual(calls, ['local'])
-  assert.deepEqual(result.runs.map(row => [row.runId, row.state]), [['local', 'stopped']])
+  assert.deepEqual(result.runs.map(row => [row.runId, row.state]), [['local', 'exited']])
   assert.equal(service.recordOf('other').state, 'stop-unconfirmed-live')
 })
 
@@ -108,7 +108,7 @@ test('面板与全局查询并发时只合并同一轮探测，另一工作区�
   first.resolve({ state: 'running' })
   const [, rows] = await Promise.all([panel, all])
   assert.deepEqual(calls.sort(), ['local', 'other'])
-  assert.equal(rows.find(row => row.runId === 'other').state, 'stopped')
+  assert.equal(rows.find(row => row.runId === 'other').state, 'exited')
   assert.equal(service.recordOf('local').state, 'stop-unconfirmed-live')
 })
 

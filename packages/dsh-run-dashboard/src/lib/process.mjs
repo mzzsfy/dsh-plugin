@@ -157,7 +157,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
 
   // 拉一个进程。返回 { ok, pid } 或 { ok:false, reason }
   // invocation 由 targets.mjs 组装:{kind, argv, env, cwd},五种目标同一条路径
-  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart, onExitCode }) {
+  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart, binding }) {
     if (handles.has(runId)) return { ok: false, reason: 'already-running' }
     const file = logFile
     // 准备阶段已经开过 writer 就接管它,保证整轮输出写进同一个位置
@@ -210,8 +210,10 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       // 这次启动的承载实例标识与目标:停止、探测、清理都靠它找回承载
       instance: carrierInstance ?? null,
       target: target ?? null,
-      stopRequested: false,
-      forceStage: 0,
+      binding,
+      // 外壳退出后仍需读完管道、等范围清空；此时再收树不能追认这次退出来自停止。
+      commandExit: null,
+      gracefulStarted: false,
       // 强制停止在途:同一时刻只允许一条,后来的调用并进这一条
       stopping: null,
       // 是否尝试过强制停止，不能据此判断请求仍在执行。
@@ -237,11 +239,10 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     // 只看命令退出是不够的——命令是 cmd 时,它拉起的子进程还活着、还握着管道,
     // 管道永远等不到 EOF,记录就会停在「停止处理中」。
     let drained = false
-    let exitedFacts = null
     let rangeIsEmpty = false
     const settleIfReady = () => {
-      if (!drained || exitedFacts === null || rangeIsEmpty === false) return
-      finish(exitedFacts.code, exitedFacts.signal)
+      if (!drained || handle.commandExit === null || rangeIsEmpty === false) return
+      finish(handle.commandExit.code, handle.commandExit.signal)
     }
     void output.done.then(() => {
       drained = true
@@ -253,7 +254,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       handle.exited = true
       handle.exitCode = code
       // 先把退出事实交给本轮绑定，关闭日志期间就可能有并发探测。
-      onExitCode?.(code)
+      if (binding) binding.exitCode = code
       notifyProbes(handle, { state: 'exited', code })
       clearTimeout(handle.graceTimer)
       handle.graceTimer = null
@@ -279,7 +280,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
 
     // 退出事实先记下来,等管道读干净再收尾
     const onExited = (code, signal) => {
-      exitedFacts = { code, signal }
+      handle.commandExit ??= { code, signal }
       settleIfReady()
     }
 
@@ -309,14 +310,27 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
   // 终止与观察必须指向宿主创建的同一范围。PID 可能已复用，不能用历史快照补杀。
   function terminateChild(child, force) {
     if (typeof child?.terminate === 'function') {
-      child.terminate()
+      if (child.terminate() === false) throw new Error('宿主拒绝终止')
       return
     }
     if (typeof child?.kill === 'function') {
-      child.kill(force === true ? 'SIGKILL' : 'SIGTERM')
+      if (child.kill(force === true ? 'SIGKILL' : 'SIGTERM') !== true) throw new Error('子进程未收到终止信号')
       return
     }
     throw new Error('子进程不支持终止')
+  }
+
+  async function sendStop(handle, force, userStop) {
+    if (handle.stopCarrier) {
+      const accepted = await handle.stopCarrier(force, userStop && !handle.commandExit, handle)
+      // 引擎已接受停止时等原客户端回传退出码，不能用主动断线覆盖真实退出。
+      if (accepted || handle.binding?.stopAccepted || handle.exited || handleOf(handle.runId) !== handle || (!force && handle.forceSent)) return
+    }
+    // SSH 需要接收远端退出回执；终止容器客户端也不是容器本身收到了停止命令。
+    if (handle.targetType === 'ssh') return
+    const localStop = userStop && !handle.commandExit && !handle.stopCarrier
+    terminateChild(handle.child, force)
+    if (localStop && handle.binding) handle.binding.stopAccepted = true
   }
 
   // 优雅停止:发起终止,超时自动升级为强制停止
@@ -325,20 +339,13 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     if (handle === null) return { ok: false, reason: 'not-running' }
     // 强制停止已经在执行:优雅停止没有意义,调用方按「强制停止已经在执行中」处理
     if (handle.stopping !== null) return { ok: false, reason: 'already-stopping' }
-    if (handle.stopRequested) return { ok: false, reason: 'already-stopping' }
-    handle.stopRequested = true
-    handle.forceStage = 0
+    if (handle.gracefulStarted) return { ok: false, reason: 'already-stopping' }
+    handle.gracefulStarted = true
     const timing = validTiming(timings(handle.targetType))
     // 等承载回执或调用终止回调期间，显式强停可能已接管，不能再补发信号或重开计时。
     const superseded = () => handle.forceSent || handle.exited || handleOf(runId) !== handle
     try {
-      // 容器类目标先按名字销毁承载:只杀本地客户端断的只是连接,容器还在目标里跑
-      if (handle.stopCarrier !== undefined) {
-        await handle.stopCarrier(false)
-        if (superseded()) return { ok: true }
-      }
-      // 直连主机的会话还要接收远程退出回执，不能用切断连接代替发送信号。
-      if (handle.targetType !== 'ssh') terminateChild(handle.child)
+      await sendStop(handle, false, true)
     } catch (error) {
       if (superseded()) return { ok: true }
       return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
@@ -350,7 +357,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     handle.graceTimer = setTimeout(() => {
       handle.gracefulDeadline = null
       if (handleOf(runId) !== handle) return
-      void forceStop(runId).then(result => {
+      void forceStop(runId, { userStop: true }).then(result => {
         // 自动升级没有等待结果的调用方。旧进程已退出或已换代时，迟到的失败不再生效。
         if (result.ok || handle.exited || handleOf(runId) !== handle) return
         return onAutoForceFailed?.(runId, { handle, result })
@@ -363,14 +370,14 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
   // 强制停止。返回 { ok:true }(确认退出)/ { ok:false, reason:'force-timeout' } /
   // { ok:false, reason:'not-running' }(不在管理里)/ { ok:false, reason:'signal-failed' }。
   // 已经在执行的那一条强制停止在途时,后来的调用并进它,不另发信号、不另开探测
-  async function forceStop(runId) {
+  async function forceStop(runId, { userStop = false } = {}) {
     const handle = handleOf(runId)
     if (handle === null) return { ok: false, reason: 'not-running' }
     if (handle.stopping !== null) return handle.stopping
     // 先登记再发信号，终止回调同步重入时也只能加入这次操作。
     const inFlight = Promise.withResolvers()
     handle.stopping = inFlight.promise
-    inFlight.resolve(runForceStop(runId, handle))
+    inFlight.resolve(runForceStop(runId, handle, userStop))
     try {
       return await inFlight.promise
     } finally {
@@ -378,17 +385,13 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     }
   }
 
-  async function runForceStop(runId, handle) {
-    handle.forceStage += 1
+  async function runForceStop(runId, handle, userStop) {
     clearTimeout(handle.graceTimer)
     handle.graceTimer = null
     handle.gracefulDeadline = null
     try {
       handle.forceSent = true
-      if (handle.stopCarrier !== undefined) {
-        await handle.stopCarrier(true)
-      }
-      if (handle.targetType !== 'ssh') terminateChild(handle.child, true)
+      await sendStop(handle, true, userStop)
     } catch (error) {
       return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
     }
@@ -448,11 +451,9 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     })
   }
 
-  // 承载清掉了没有:容器类目标按名字 inspect,查不到就是清掉了。
-  // 没有承载可查的目标(wsl-bare 与 local)恒为 clean;问不出结论时按「没清理完」处理,
-  // 宁可多留一条 cleanup 记录,也不把一个可能还在跑的容器说成已清理
-  async function carrierState({ target, instance }) {
-    return carrierProbe({ target, instance })
+  // 复核与停止共用原始绑定，保留首次核实的引擎标识。
+  async function carrierState(binding) {
+    return carrierProbe(binding)
   }
 
   // 放弃确认:解除对进程的监听,停止收集输出,不改记录

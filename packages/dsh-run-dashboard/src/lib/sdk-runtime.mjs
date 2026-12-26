@@ -1,10 +1,9 @@
 // 只有显式绑定的安装实例才固定工具目录。字段指定的产物相对于工作目录，不能从 PATH 取同名程序。
 import { posix } from 'node:path'
 import { resolveSdkCommand, sdkProfileOf } from '../model/sdk-profile.js'
-import { buildInvocation, mergeEnv, newCarrierInstance, posixQuote, resolveConfigTarget, stopCarrierArgv } from './targets.mjs'
+import { buildInvocation, mergeEnv, newCarrierBinding, posixQuote, resolveConfigTarget } from './targets.mjs'
 import { projectRootOf } from './remote-project.mjs'
 import { localSdkProgram, sdkInvocation } from './sdk-launcher.mjs'
-import { sshControl } from './ssh.mjs'
 
 export function sdkProgramOf({ target, sdk }, template, command) {
   if (!template || /[\\/]/.test(command)) return command
@@ -38,7 +37,7 @@ async function preview(stream) {
 }
 
 // 版本检测只读已保存实例，不接收浏览器提供的命令、参数或环境。探测进程不产生运行记录。
-export async function probeSdk({ settings, sdkId, launch, processes, passwordOf, signal }) {
+export async function probeSdk({ settings, sdkId, launch, processes, stopCarrier, signal }) {
   const unavailable = { ok: false, reason: 'sdk-unavailable' }
   if (typeof sdkId !== 'string' || !sdkId) return unavailable
   const bound = resolveConfigTarget(settings, { sdkId })
@@ -50,7 +49,8 @@ export async function probeSdk({ settings, sdkId, launch, processes, passwordOf,
   if (!spec.ok) return unavailable
   const command = sdkProgramOf(bound, profile.version, spec.command)
   if (!command) return unavailable
-  const instance = newCarrierInstance()
+  const carrier = newCarrierBinding(target)
+  const { instance } = carrier
   const platform = process.platform === 'win32' ? 'windows' : 'posix'
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)])
   const aborted = Promise.withResolvers()
@@ -61,7 +61,7 @@ export async function probeSdk({ settings, sdkId, launch, processes, passwordOf,
     const raw = target.type === 'local'
       ? sdkInvocation(command, spec.args, { cwd: sdk.binDir, env: mergeEnv({ base: process.env, sdk, overrides: {}, platform }) })
       // 版本探测不属于任何一次运行:用目标默认根当工作目录
-      : buildInvocation({ target, sdk, instance, platform, hostEnv: process.env, envOverrides: sdk.env ?? {},
+      : buildInvocation({ ...carrier, sdk, platform, hostEnv: process.env, envOverrides: sdk.env ?? {},
           targetCwd: projectRootOf(target, undefined), mountRoot: projectRootOf(target, undefined),
           composed: [command, ...spec.args].map(posixQuote).join(' ') })
     const invocation = await processes.materializeInvocation(instance, raw, 'version')
@@ -81,13 +81,7 @@ export async function probeSdk({ settings, sdkId, launch, processes, passwordOf,
     deadline.removeEventListener('abort', cancel)
     if (deadline.aborted && child) {
       try { child.terminate({ force: true }) } catch { /* 进程已退出 */ }
-      const removal = stopCarrierArgv({ target, instance })
-      if (removal) {
-        try {
-          if (target.type === 'docker-remote' || target.type === 'ssh') await sshControl(target.server ?? target, removal.at(-1), passwordOf)
-          else launch({ argv: removal, env: process.env, stdio: { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' } }).done.catch(() => {})
-        } catch { /* 仅回收本次检测承载；连接不可用时保留超时结果 */ }
-      }
+      try { await stopCarrier(carrier) } catch { /* 连接不可用时保留超时结果 */ }
     }
     await processes.dropScriptFile(instance)
   }

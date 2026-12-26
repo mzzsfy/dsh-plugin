@@ -131,16 +131,21 @@ test('承载类:必须保留宿主 PATH,否则连 wslc / docker / ssh 都找不�
   }
 })
 
-test('容器停止:按名字销毁承载,不能只杀本地客户端', () => {
-  // 承载实例标识由启动时生成,不是 runId;停止要按它算出容器名
+test('RUN-02 容器停止:必须按完整引擎 ID 销毁，已退出残留不用强制标志', () => {
   const dockerLocal = normalizeTarget({ type: 'docker-local', image: 'alpine', cwd: '/w' })
-  const argv = stopCarrierArgv({ target: dockerLocal, instance: 'a-b-c' })
-  assert.deepEqual(argv, ['docker', 'rm', '-f', containerNameOf('a-b-c')])
+  const containerId = 'a'.repeat(64)
+  for (const target of [dockerLocal, { type: 'wslc' }]) {
+    const cli = target.type === 'wslc' ? 'wslc' : 'docker'
+    const options = { target, instance: 'a-b-c', containerId }
+    assert.deepEqual(stopCarrierArgv(options), [cli, 'rm', '-f', containerId])
+    assert.deepEqual(stopCarrierArgv({ ...options, force: false }), [cli, 'rm', containerId])
+    for (const bad of [undefined, '', 'a', 'x'.repeat(64), containerId + 'a']) assert.equal(stopCarrierArgv({ ...options, containerId: bad }), null)
+  }
 
   const remote = normalizeTarget({ type: 'docker-remote', sshHost: 'dev17', image: 'alpine', cwd: '/w' })
-  const remoteArgv = stopCarrierArgv({ target: remote, instance: 'x' })
+  const remoteArgv = stopCarrierArgv({ target: remote, instance: 'x', containerId })
   assert.equal(remoteArgv[0], 'ssh')
-  assert.ok(remoteArgv[remoteArgv.length - 1].includes('docker rm -f'), remoteArgv.join(' '))
+  assert.equal(remoteArgv.at(-1), `docker rm -f '${containerId}'`)
 
   // local 与 wsl-bare 没有承载要销毁
   assert.equal(stopCarrierArgv({ target: { type: 'local' }, instance: 'x' }), null)

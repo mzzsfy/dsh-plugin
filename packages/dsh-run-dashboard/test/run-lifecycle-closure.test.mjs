@@ -4,10 +4,12 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
+import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises'
 
 import { createProcessManager } from '../src/lib/process.mjs'
+import { SLEEP_GAP_MS } from '../src/lib/clock.mjs'
 import { createService } from '../src/lib/service.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
@@ -20,7 +22,8 @@ function controlledChild() {
     stdout, done: exit.promise, waitForExit: () => exit.promise.then(() => true),
     signals: 0,
     terminate() { this.signals++; this.onSignal?.() },
-    finish() { if (!stdout.writableEnded) stdout.end(); exit.resolve({ exitCode: 0 }) },
+    exit: exitCode => exit.resolve({ exitCode }),
+    finish(exitCode = 0) { if (!stdout.writableEnded) stdout.end(); exit.resolve({ exitCode }) },
   }
 }
 
@@ -30,7 +33,7 @@ async function waitState(service, runId, state) {
   assert.equal(service.recordOf(runId)?.state, state)
 }
 
-async function fixture(t, { timing = { gracefulMs: 2_000, forceMs: 2_000 }, canSpawn } = {}) {
+async function fixture(t, { timing = { gracefulMs: 2_000, forceMs: 2_000 }, canSpawn, makeChild = controlledChild } = {}) {
   const dir = await fs.mkdtemp(join(tmpdir(), 'dsh-run-closure-'))
   const workspace = join(dir, 'ws')
   const dataDir = join(dir, 'data')
@@ -42,7 +45,7 @@ async function fixture(t, { timing = { gracefulMs: 2_000, forceMs: 2_000 }, canS
     dataDir, settingsStore, workspaceStore, canSpawn,
     loadWorkspace: ws => workspaceStore.read(ws),
     spawnProcess() {
-      const child = controlledChild()
+      const child = makeChild()
       children.push(child)
       return child
     },
@@ -69,6 +72,108 @@ async function fixture(t, { timing = { gracefulMs: 2_000, forceMs: 2_000 }, canS
   const diskRuns = async () => JSON.parse(await fs.readFile(join(dataDir, 'runs.json'), 'utf8')).runs
   return { service, workspaceStore, workspace, diskRuns, children, runId, child, create, start, log: service.logPathOf(service.recordOf(runId)) }
 }
+
+for (const [force, code] of [[false, 143], [true, null]]) {
+  test(`RUN-01 ${force ? '强停' : '优雅停止'}后保留退出码且下一轮崩溃仍标失败`, async t => {
+    const { service, runId, child, diskRuns, start } = await fixture(t)
+    const frames = []
+    t.after(service.frames.subscribe({ deliver: frame => frames.push(frame) }))
+    child.onSignal = () => child.finish(code)
+    const result = await service.stop({ runId, force })
+    await service.store.drainPersist()
+    assert.deepEqual([result.outcome, result.state], ['stopped', 'stopped'])
+    for (const row of [service.recordOf(runId), (await diskRuns())[0], frames.at(-1)]) {
+      assert.deepEqual([row.state, row.exitCode, row.failureMark, row.failureStage, row.failureDetail], ['stopped', code ?? -1, null, null, null])
+    }
+    const next = await start('main')
+    assert.equal(next.runId, runId)
+    next.child.finish(7)
+    await waitState(service, runId, 'failed-exit')
+    const record = service.recordOf(runId)
+    assert.deepEqual([record.runSeq, record.exitCode, record.failureMark], [2, 7, 'failed-exit'])
+  })
+}
+
+for (const force of [false, true]) {
+  test(`RUN-02 ${force ? '强停' : '优雅停止'}之前命令已退出但管道未干，不把崩溃认作停止`, async t => {
+    const { service, child, runId } = await fixture(t)
+    child.exit(23)
+    await child.done
+    const stopping = service.stop({ runId, force })
+    child.stdout.end('tail')
+    await stopping
+    const row = service.recordOf(runId)
+    assert.deepEqual([row.state, row.exitCode, row.failureMark], ['failed-exit', 23, 'failed-exit'])
+  })
+
+  test(`RUN-02 ${force ? '强停' : '优雅停止'}抛错后自然退出，复探不追认停止`, async t => {
+    const { service, child, runId } = await fixture(t)
+    child.onSignal = () => { throw new Error('发送失败') }
+    assert.equal((await service.stop({ runId, force })).outcome, 'stopUnconfirmedLive')
+    child.finish(force ? 9 : 0)
+    await service.listReport()
+    const row = service.recordOf(runId)
+    assert.deepEqual([row.state, row.exitCode], force ? ['failed-exit', 9] : ['exited', 0])
+  })
+}
+
+for (const accepted of [true, false]) {
+  test(`RUN-02 kill 同步触发退出且返回 ${accepted}，以本次发信结果归属`, async t => {
+    const makeChild = () => Object.assign(new EventEmitter(), {
+      finish() { this.emit('exit', 19) },
+      kill() { this.finish(); return accepted },
+    })
+    const { service, runId } = await fixture(t, { makeChild })
+    await service.stop({ runId, force: true })
+    await service.listReport()
+    const row = service.recordOf(runId)
+    assert.deepEqual([row.state, row.exitCode], [accepted ? 'stopped' : 'failed-exit', 19])
+  })
+}
+
+test('RUN-02 kill 被拒立即落未确认，重试成功时才认用户停止', async t => {
+  const { service, child, runId } = await fixture(t)
+  delete child.terminate
+  child.kill = () => false
+  const first = await service.stop({ runId })
+  assert.equal(first.outcome, 'stopUnconfirmedLive')
+  assert.match(service.recordOf(runId).history, /信号发送失败/)
+  child.kill = () => { child.finish(9); return true }
+  await service.stop({ runId })
+  await waitState(service, runId, 'stopped')
+  assert.equal(service.recordOf(runId).exitCode, 9)
+})
+
+test('RUN-02 非用户发起的内部回收即使终止成功也不认用户停止', async t => {
+  const { service, child, runId } = await fixture(t)
+  child.onSignal = () => child.finish(8)
+  await service.processes.forceStop(runId)
+  assert.equal(service.recordOf(runId).state, 'failed-exit')
+})
+
+test('RUN-02 唤醒先于强停日志关闭也要认本轮回执，不写宿主中断来源', async t => {
+  const { service, child, runId } = await fixture(t)
+  const closing = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const writer = service.processes.writerOf(runId)
+  const close = writer.close.bind(writer)
+  t.mock.method(writer, 'close', async () => { closing.resolve(); await release.promise; await close() })
+  child.onSignal = () => child.finish(15)
+  const stopping = service.stop({ runId, force: true })
+  try {
+    await closing.promise
+    const now = Date.now()
+    t.mock.method(Date, 'now', () => now + SLEEP_GAP_MS * 2, { times: 1 })
+    service.sleepDetector.tick()
+    service.sleepDetector.resync()
+    await t.waitFor(() => assert.notEqual(service.recordOf(runId).state, 'running'))
+    const row = service.recordOf(runId)
+    assert.deepEqual([row.state, row.exitCode, row.interruptedFrom], ['stopped', 15, null])
+  } finally {
+    release.resolve()
+    await stopping
+  }
+})
 
 async function interceptLogRemoval(t, log, intercept, run) {
   const original = fs.rm
@@ -174,7 +279,7 @@ test('P1-02a 第一代普通停止迟到回执不能取消第二代已受理的�
   let second
   try {
     child.finish()
-    await waitState(service, runId, 'stopped')
+    await waitState(service, runId, 'exited')
     second = await start('main')
     assert.equal(second.runId, runId)
     assert.equal((await service.restart(runId)).ok, true)
@@ -231,12 +336,14 @@ test('P1-02a 显式强停在发信号期间同步重入，仍只向同一进程�
   let nested
   child.onSignal = () => {
     if (child.signals === 1) nested = service.stop({ runId, force: true })
-    child.finish()
+    child.finish(137)
   }
   const first = service.stop({ runId, force: true })
   const results = await Promise.all([first, nested])
   assert.equal(child.signals, 1)
   assert.deepEqual(results.map(result => result.outcome), ['stopped', 'stopped'])
+  assert.deepEqual(results.map(result => result.state), ['stopped', 'stopped'])
+  assert.equal(service.recordOf(runId).exitCode, 137)
   assert.equal(service.processes.isStoppingByForce(runId), false)
 })
 

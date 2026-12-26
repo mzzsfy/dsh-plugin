@@ -362,7 +362,7 @@ test('ACC-LOG-01 创建排队记录和取消均不建日志文件', async () => 
   }
 })
 
-test('服务:运行中 stop 后非零退出码落 failed-exit', async () => {
+test('服务:运行中 stop 后保留非零退出码，不标失败', async () => {
   await withService(async (service) => {
     const started = await service.start({ configId: 'c-a', workspace: 'w' })
     for (let i = 0; i < 100; i += 1) {
@@ -377,7 +377,9 @@ test('服务:运行中 stop 后非零退出码落 failed-exit', async () => {
       await delay(20)
     }
     const record = service.recordOf(started.runId)
-    assert.equal(record.state, 'failed-exit', '非零退出码按异常退出处理')
+    assert.equal(record.state, 'stopped')
+    assert.equal(record.failureMark, null)
+    assert.ok(Number.isInteger(record.exitCode) && record.exitCode !== 0)
   })
 })
 

@@ -88,7 +88,7 @@ test('ACC-AGENT-46 list 跨工作区并行探测一批，返回确认退出与�
   assert.equal(peak, 2)
   assert.equal(result.runs.length, 3)
   assert.deepEqual(new Map(result.runs.map(row => [row.runId, [row.workspace, row.state]])), new Map([
-    [confirmed, [other, 'stopped']],
+    [confirmed, [other, 'exited']],
     [unreachable, [workspace, 'stop-unconfirmed-live']],
     [terminal, [other, 'exited']],
   ]))

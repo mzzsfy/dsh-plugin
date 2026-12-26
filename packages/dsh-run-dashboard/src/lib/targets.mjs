@@ -217,7 +217,7 @@ export function mergeEnv({ base, sdk, overrides, platform }) {
  */
 // cwd 是这次启动的运行路径:宿主/承载内的工作目录,由启动时指定(配置的 options.cwd 或启动参数),
 // 不属于目标定义。targetCwd 是远端/容器目标在目标环境内的已解析工作目录(见 remote-project.mjs)。
-export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, envOverrides, platform, hostEnv, instance, runId, targetCwd, mountRoot, projectId }) {
+export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, envOverrides, platform, hostEnv, instance, containerTag, runId, targetCwd, mountRoot, projectId }) {
   if (target.type === 'local') {
     const env = mergeEnv({ base: hostEnv, sdk, overrides: envOverrides, platform })
     if (platform === 'windows') {
@@ -245,13 +245,12 @@ export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, env
     return { kind: 'carrier', argv, env: hostEnvForCarrier, cwd: hostCwd }
   }
   const mountAt = mountRoot ?? targetCwd
-  const carried = [...containerEnvArgs({ ...sdk?.env, ...envOverrides }, target.type === 'docker-remote'), ...dockerVolumeArgs(target, hostWorkspace ?? cwd, mountAt), ...logMountArgs(target), ...dockerExtraArgs(target)]
-  if (target.type === 'wslc') {
-    const argv = ['wslc', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
-    return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
-  }
-  if (target.type === 'docker-local') {
-    const argv = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
+  const carried = ['run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carrier ?? ''),
+    '--label', `${CONTAINER_LABEL}=${containerTag ?? newCarrierInstance()}`,
+    ...containerEnvArgs({ ...sdk?.env, ...envOverrides }, target.type === 'docker-remote'),
+    ...dockerVolumeArgs(target, hostWorkspace ?? cwd, mountAt), ...logMountArgs(target), ...dockerExtraArgs(target)]
+  if (target.type === 'wslc' || target.type === 'docker-local') {
+    const argv = [target.type === 'wslc' ? 'wslc' : 'docker', ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
     return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
   }
   // docker-remote:命令经 SSH 送到持有机,由那边的 docker 执行
@@ -261,7 +260,7 @@ export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, env
     // 交付副本挂到项目根,命令的工作目录落在根下的实际运行路径
     carried.push('--mount', `type=bind,src=/tmp/dsh-rd-project-${projectId}/files,dst=${mountAt}`)
   }
-  const remote = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
+  const remote = ['docker', ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
   return remoteInvocation(target, remote.map(posixQuote).join(' '), hostEnvForCarrier)
 }
 
@@ -274,7 +273,11 @@ function remoteInvocation(target, command, hostEnvForCarrier) {
 // 上一轮运行遗留的承载残留不会与新一轮的承载重名,也不会抢占它
 export const newCarrierInstance = () => randomUUID().replace(/-/g, '')
 
-const carriedOf = (instance) => (typeof instance === 'string' ? instance : '')
+// 准备与主命令共用事务名，但每次创建临时容器都有自己的启动标签。
+const CONTAINER_LABEL = 'dsh.run-dashboard.launch'
+export const newCarrierBinding = (target, instance = newCarrierInstance()) => ({
+  target, instance, containerTag: isContainerTargetType(target.type) ? newCarrierInstance() : undefined,
+})
 
 // 配置声明的环境变量传给承载:docker 走 -e 键(值由宿主环境带过去),
 // 这样值里带空格、引号也不会被外壳重新解释
@@ -304,31 +307,28 @@ function dockerVolumeArgs(target, cwd, targetCwd) {
   return out
 }
 
-// 容器命名:停止时靠这个名字找回承载并销毁。
+// 容器名只用于查询，不能作为删除依据。
 // 名字取承载实例标识,不取 runId——承载实例标识每次启动唯一生成,所以同一个 runId
 // 第二次启动的承载与第一次不同名,上一轮没清掉的残留不会被新一轮抢占
 export const CONTAINER_NAME_PREFIX = 'dsh-rd-'
 
 export const containerNameOf = (instance) => `${CONTAINER_NAME_PREFIX}${String(instance).replace(/[^a-zA-Z0-9]/g, '').slice(0, 40)}`
 
-/**
- * 停止容器类目标:不能只杀本地的客户端进程,那只是断了连接,容器还在目标里跑。
- * 按名字销毁承载,再确认它真的没了。
- */
-export function stopCarrierArgv({ target, instance, force = true }) {
+const fullContainerId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+
+export function stopCarrierArgv({ target, instance, containerId, force = true }) {
   if (typeof instance !== 'string' || instance === '') return null
   if (target.type === 'ssh') return remoteControlArgv(target, sshHostControl(instance, force ? 'kill' : 'stop'))
-  const name = containerNameOf(instance)
+  if (!fullContainerId(containerId)) return null
   if (target.type === 'docker-remote') {
-    return remoteControlArgv(target, `docker rm -f ${posixQuote(name)}`)
+    return remoteControlArgv(target, `docker rm ${force ? '-f ' : ''}${posixQuote(containerId)}`)
   }
-  if (target.type === 'docker-local') return ['docker', 'rm', '-f', name]
-  if (target.type === 'wslc') return ['wslc', 'rm', '-f', name]
+  if (isContainerTargetType(target.type)) return [target.type === 'wslc' ? 'wslc' : 'docker', 'rm', ...(force ? ['-f'] : []), containerId]
   return null
 }
 
 // 密码 SSH 的控制通道只收短回执，不传配置、环境或健康检查日志。
-const INSPECT_FORMAT = '[{"Name":{{json .Name}},"State":{"Status":{{json .State.Status}},"Running":{{.State.Running}},"Paused":{{.State.Paused}},"Restarting":{{.State.Restarting}},"Pid":{{.State.Pid}}}}]'
+const INSPECT_FORMAT = `[{"Name":{{json .Name}},"Id":{{json .Id}},"Config":{"Labels":{"${CONTAINER_LABEL}":{{json (index .Config.Labels "${CONTAINER_LABEL}")}}}},"State":{"Status":{{json .State.Status}},"Running":{{.State.Running}},"Paused":{{.State.Paused}},"Restarting":{{.State.Restarting}},"Pid":{{.State.Pid}}}}]`
 
 export function carrierInspectArgv({ target, instance }) {
   if (typeof instance !== 'string' || instance === '') return null
@@ -344,14 +344,18 @@ export function carrierInspectArgv({ target, instance }) {
 }
 
 // 命令成功只表示查到了对象。只有本实例已退出，才允许按残留处理。
-export function containerInspectState(result, instance) {
+export function containerInspectState(result, binding) {
+  const { instance, containerTag, containerId } = binding ?? {}
   if (typeof instance !== 'string' || !instance || typeof result?.stdout !== 'string') return 'unknown'
   let rows
   try { rows = JSON.parse(result.stdout) } catch { return 'unknown' }
   if (!Array.isArray(rows) || rows.length !== 1) return 'unknown'
-  const { Name: name, State: state } = rows[0] ?? {}
+  const { Name: name, State: state, Config: config, Id: id } = rows[0] ?? {}
   const expected = containerNameOf(instance)
   if (name !== `/${expected}` && name !== expected) return 'unknown'
+  if (!containerTag || config?.Labels?.[CONTAINER_LABEL] !== containerTag || !fullContainerId(id)) return 'unknown'
+  if (containerId !== undefined && containerId !== id) return 'unknown'
+  binding.containerId = id
   if (state?.Running === true) return 'live'
   if (state?.Running !== false || state.Status !== 'exited') return 'unknown'
   const { Paused = false, Restarting = false, Pid = 0 } = state

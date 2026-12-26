@@ -346,11 +346,11 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     },
 
     // 落终态:按退出码与中断归属判定。这一代到此结束,写失败的五个字段随同一次落盘归零
-    toTerminal(runId, { interrupted = false, userStopRequested = false, exitCode = undefined, failureMark = null }) {
+    toTerminal(runId, { interrupted = false, stopAccepted = false, exitCode = undefined, failureMark = null }) {
       const prev = records.get(runId)
       if (prev === undefined) return null
       const code = exitCodeOf(exitCode)
-      const state = terminalStateOf({ interrupted, userStopRequested, exitCode: code })
+      const state = terminalStateOf({ interrupted, stopAccepted, exitCode: code })
       const next = { ...applyTerminal(prev, { state, failureMark, exitCode: code }), interruptedFrom: null }
       records.set(runId, next)
       emitRecord(prev, next)
@@ -358,11 +358,11 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     },
 
     // 未确认记录按归属表推进到已确认终态(五种推进路径共用)
-    promote(runId, { exitCode = undefined } = {}) {
+    promote(runId, facts) {
       const prev = records.get(runId)
       if (prev === undefined) return null
       if (prev.state !== 'stop-unconfirmed-live' && prev.state !== 'stop-unconfirmed-cleanup') return prev
-      const next = applyPromotion(prev, { exitCode })
+      const next = applyPromotion(prev, facts)
       records.set(runId, next)
       emitRecord(prev, next)
       return next

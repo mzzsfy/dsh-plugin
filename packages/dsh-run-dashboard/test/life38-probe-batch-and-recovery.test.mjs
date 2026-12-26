@@ -74,10 +74,10 @@ test('ACC-LIFE-38 探测失败不改类别;目标不可达停在 live 且恢复�
   fx.service.processes.probeExit = async () => ({ state: 'exited', code: 0 })
   await fx.service.listReport()
   const live = fx.service.recordOf('r-live')
-  assert.equal(live.state, 'stopped', `恢复后推进到已确认终态:${live.state}`)
-  assert.equal(live.failureMark, null, '空 interruptedFrom 按归属表落 stopped 无标记')
+  assert.equal(live.state, 'exited', `恢复后推进到已确认终态:${live.state}`)
+  assert.equal(live.failureMark, null, '无停止证据，正常退出不标失败')
   const cleanup = fx.service.recordOf('r-cleanup')
-  assert.equal(['stopped', 'exited'].includes(cleanup.state), true, `cleanup 也推进:${cleanup.state}`)
+  assert.equal(cleanup.state, 'exited')
 })
 
 test('ACC-LIFE-38 探测单向推进:live→cleanup→终态,不回退', async (t) => {
@@ -126,5 +126,5 @@ test('ACC-LIFE-38 探测单向推进:live→cleanup→终态,不回退', async (
   service.processes.probeExit = async () => ({ state: 'exited', code: 0 })
   service.processes.carrierState = async () => 'clean'
   await service.listReport()
-  assert.equal(['stopped', 'exited'].includes(service.recordOf(started.runId).state), true, `推进到终态:${service.recordOf(started.runId).state}`)
+  assert.equal(service.recordOf(started.runId).state, 'stopped', '保留本轮强停回执')
 })

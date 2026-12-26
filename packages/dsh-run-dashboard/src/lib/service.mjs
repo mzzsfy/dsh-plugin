@@ -53,7 +53,7 @@ import { AI_GROUP, AI_ONCE_GROUP, createOnceTaskStore, onceTaskLabelOf } from '.
 import { reconcile } from './reconcile.mjs'
 import { expandVars, expandVarsDeep } from './vars.mjs'
 import { createLogWriter } from './log-writer.mjs'
-import { carrierInspectArgv, containerInspectState, containerNameOf, composeCommand, buildInvocation, CONTAINER_LOG_HOST_DIR, isContainerTargetType, newCarrierInstance, resolveConfigTarget, stopCarrierArgv, supportsWslHost } from './targets.mjs'
+import { carrierInspectArgv, containerInspectState, containerNameOf, composeCommand, buildInvocation, CONTAINER_LOG_HOST_DIR, isContainerTargetType, newCarrierBinding, resolveConfigTarget, stopCarrierArgv, supportsWslHost } from './targets.mjs'
 import { DEFAULT_STEP_TIMEOUT_MS, KILL_TREE_TIMEOUT_MS, runPrepare, validateBuildShape } from './prepare.mjs'
 import {
   LOG_MEMORY_DEFAULT_MIB,
@@ -540,12 +540,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     generations.set(runId, generationOf(runId) + 1)
   }
 
-  // 用户点名停过的记录:forceStop 不经 stopGracefully,handle.stopRequested 不会被它置真,
-  // 记录还停在 running 时进程被强停就等于用户点了停止。exit 事件到来的归属表要看这个标记
-  const userStopRequested = new Set()
-  const markUserStopRequested = (runId) => userStopRequested.add(runId)
-  const clearUserStopRequested = (runId) => userStopRequested.delete(runId)
-
   let shuttingDown = false
   const probeLifetime = new AbortController()
   const injectedTimings = timings
@@ -556,28 +550,89 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     return timing.gracefulMs + timing.forceMs
   }
   const hostAbsent = error => error.code === 3 && String(error.stderr).trim() === 'dsh-rd: absent'
-  async function sendRemoteStop(target, instance, force = true) {
-    const command = stopCarrierArgv({ target, instance, force }).at(-1)
-    try { await sshControl(target.server, command, settingsStore.passwordOf) }
-    catch (error) { if (target.type !== 'ssh' || !hostAbsent(error)) throw error }
-  }
-  function makeStopCarrier(target, instance) {
-    const argv = stopCarrierArgv({ target, instance })
-    if (argv === null) return undefined
-    if (target.server) return force => sendRemoteStop(target, instance, force)
-    return async () => {
-      const output = { maxBytes: 4 * 1024 }
-      const child = launch({ argv, stdio: { stdin: 'ignore', stdout: output, stderr: output }, graceMs: PROBE_BATCH_BOUND_MS, env: process.env })
-      // rm 非零也可能已经不存在，最终以同名实例的复核为准。
-      const result = await raceStop(wallNow() + PROBE_BATCH_BOUND_MS, child.done)
-      if (result === WALL) {
-        child.terminate?.({ force: true })
-        throw new Error('移除容器超时')
-      }
+  async function inspectBinding(binding) {
+    const { target, instance } = binding
+    const argv = carrierInspectArgv(binding)
+    if (argv === null) return 'clean'
+    try {
+      const result = target.server?.auth === 'password'
+        ? await sshControl(target.server, argv[0], settingsStore.passwordOf)
+        : await inspectCarrier(argv[0], argv.slice(1), { timeout: PROBE_BATCH_BOUND_MS, windowsHide: true })
+      return target.type === 'ssh' ? 'live' : containerInspectState(result, binding)
+    } catch (error) {
+      if (target.type === 'ssh') return hostAbsent(error) ? 'clean' : 'unknown'
+      // 只有引擎明确指出本实例不存在才是清理成功，连接失败不是退出回执。
+      const missing = /^(?:Error(?: response from daemon)?: )?No such (?:object|container): (\S+)$/i.exec(String(error?.stderr ?? '').trim())
+      return error?.code === 1 && !error.killed && missing?.[1] === containerNameOf(instance) ? 'clean' : 'unknown'
     }
   }
+
+  async function stopCarrier(binding, force = true, handle) {
+    const { target, runId } = binding
+    const container = isContainerTargetType(target.type)
+    const state = container ? await inspectBinding(binding) : 'live'
+    if (state !== 'live' && state !== 'dirty') return false
+    if (runId && instances.get(runId) !== binding) return false
+    // 已退出的残留只尝试普通删除，不能强杀复活的进程，也不能补记停止证据。
+    const argv = stopCarrierArgv({ ...binding, force: container ? state === 'live' : force })
+    if (!argv) return false
+    // 查询期间主命令可能已退。此时仍可清理原承载，但不能追认已经发生的退出。
+    const stopping = state === 'live' && !handle?.commandExit
+    if (target.server) {
+      try { await sshControl(target.server, argv.at(-1), settingsStore.passwordOf) }
+      catch (error) {
+        if (target.type === 'ssh' && hostAbsent(error)) return false
+        throw error
+      }
+      return stopping
+    }
+    const output = { maxBytes: 4 * 1024 }
+    const child = launch({ argv, stdio: { stdin: 'ignore', stdout: output, stderr: output }, graceMs: PROBE_BATCH_BOUND_MS, env: process.env })
+    const result = await raceStop(wallNow() + PROBE_BATCH_BOUND_MS, child.done)
+    if (result === WALL) {
+      child.terminate?.({ force: true })
+      throw new Error('移除容器超时')
+    }
+    return stopping && result?.exitCode === 0
+  }
+
+  // 主命令与控制通道可乱序结束。只等同一实例的有界发信回执，不等待强停本身的退出确认。
+  function stopForBinding(binding) {
+    const container = isContainerTargetType(binding.target.type)
+    if (!container && binding.target.type !== 'ssh') return undefined
+    return (force, userStop, handle) => {
+      // 容器的优雅、强停均为同一个移除动作。SSH 则需要允许升级信号。
+      if (container && binding.removing) return binding.removing
+      // 发信前查到的消失不能越过本轮回执。并发控制任一受理就能结算，否则等全部返回。
+      if (userStop) delete binding.probe
+      let receipt
+      if (userStop && !binding.stopAccepted) {
+        binding.stopReceipt ??= { ...Promise.withResolvers(), pending: 0 }
+        receipt = binding.stopReceipt
+        receipt.pending++
+      }
+      const pending = stopCarrier(binding, force, handle).then(accepted => {
+        if (userStop && accepted) binding.stopAccepted = true
+        return accepted
+      }).finally(() => {
+        if (container) delete binding.removing
+        if (receipt && (--receipt.pending === 0 || binding.stopAccepted)) {
+          receipt.resolve()
+          delete binding.stopReceipt
+        }
+      })
+      if (container) binding.removing = pending
+      return pending
+    }
+  }
+
+  function exitFacts(runId, code) {
+    const binding = instances.get(runId)
+    return { stopAccepted: binding?.stopAccepted === true, exitCode: code ?? binding?.exitCode }
+  }
+
   const processes = createProcessManager({
-    hasInstance: runId => instances.has(runId),
+    hasInstance: runId => instances.get(runId)?.exitCode !== undefined,
     spawnProcess: spec => {
       // 打开 writer 与解析命令都可能跨过卸载，最后一次检查要紧贴 spawn。
       if (shuttingDown) throw new Error('服务正在卸载')
@@ -585,24 +640,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     },
     resolveExecutable,
     timings: stopTimingsOf,
-    // 终止发不出去时按「无法确认退出」处理:这一格不进 stopping、不等上界
-    signalFailedOf: () => signalFailures,
-    // 承载探针:容器类目标按名字查有没有残留
-    carrierProbe: async ({ target, instance }) => {
-      const argv = carrierInspectArgv({ target, instance })
-      if (argv === null) return 'clean'
-      try {
-        const result = target.server?.auth === 'password'
-          ? await sshControl(target.server, argv[0], settingsStore.passwordOf)
-          : await inspectCarrier(argv[0], argv.slice(1), { timeout: PROBE_BATCH_BOUND_MS, windowsHide: true })
-        return target.type === 'ssh' ? 'live' : containerInspectState(result, instance)
-      } catch (error) {
-        if (target.type === 'ssh') return hostAbsent(error) ? 'clean' : 'unknown'
-        // 只有引擎明确指出本实例不存在才是清理成功，连接失败不是退出回执。
-        const missing = /^(?:Error(?: response from daemon)?: )?No such (?:object|container): (\S+)$/i.exec(String(error?.stderr ?? '').trim())
-        return error?.code === 1 && !error.killed && missing?.[1] === containerNameOf(instance) ? 'clean' : 'unknown'
-      }
-    },
+    carrierProbe: inspectBinding,
     // 输出帧:成功写进文件的那一段字节。写失败丢掉的字节没有帧,由恢复帧交代。
     // 帧携带的就是落盘的那几个原始字节:从 text 重新编码会改写非法 UTF-8 与 BOM,字节区间就对不上了
     onOutput: (runId, chunk) => {
@@ -656,8 +694,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     },
   })
 
-  // 优雅信号发不出去的目标:记录 runId → 原因。停止路径看到它就当场落 live
-  const signalFailures = new Map()
   const onceRunner = createOnceRunner({
     checkSpawn: () => canSpawn() ? null : subprocessUnavailable(),
     spawnProcess: spec => {
@@ -742,7 +778,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     gone(runId, 'cancelled', extra)
   }
 
-  // 进程退出:按宿主中断与退出码是否为 0 落终态
+  // 进程退出后仍需核实原实例；不能用客户端断开替代远端退出。
   async function finishRun(runId, { code, handle }) {
     // 日志关闭可能晚于探测结算，旧句柄不能认领复用后的运行。
     const binding = instances.get(runId)
@@ -759,14 +795,14 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const generation = generationOf(runId)
     let record = store.byRunId(runId)
     if (record === null) return
-    // 重启和客户端自行退出同样要确认容器状态。普通停止在下方结合其停止方式处理。
-    const restarting = record.restartTransaction === 'stopping'
-    const naturalExit = record.state === 'running' && !handle.stopRequested && !userStopRequested.has(runId)
-    const checkContainer = isContainerTargetType(handle.targetType) && (restarting || naturalExit)
-    if (checkContainer || (handle.targetType === 'ssh' && (code === null || code === 255 || restarting))) {
-      const carrier = await processes.carrierState(handle)
+    if (!['running', 'stopping'].includes(record.state)) return
+    if (binding.stopReceipt) await binding.stopReceipt.promise
+    if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
+    if (isContainerTargetType(handle.targetType) || record.state === 'stopping' || binding.stopAccepted ||
+      (handle.targetType === 'ssh' && (code === null || code === 255 || handle.forceSent))) {
+      const carrier = await processes.carrierState(binding).catch(() => 'unknown')
       record = store.byRunId(runId)
-      if (generationOf(runId) !== generation || !['running', 'stopping'].includes(record?.state)) return
+      if (generationOf(runId) !== generation || instances.get(runId) !== binding || !['running', 'stopping'].includes(record?.state)) return
       if (carrier === 'dirty') {
         discardAdmission(runId)
         store.toCarrierDirty(runId)
@@ -791,52 +827,11 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       void pump()
       return
     }
-    const from = record.state
-    if (from !== 'running' && from !== 'stopping') return
-    // 第 6 节归属的第 1 条:「当时」指停止结果被处理那一刻记录处于 stopping,
-    // 或者这次退出是用户点了停止(优雅/强制信号已经发出)造成的。
-    // forceStop 的返回可能比 exit 事件早,此刻记录还停在 running,但 handle.stopRequested
-    // 已经被 forceStop 置为真——这一条把「用户点名停的」与「进程自己退的」分开
-    const userStop =
-      from === 'stopping' || handle?.stopRequested === true || signalFailures.has(runId) || userStopRequested.has(runId)
-    if (userStop) {
-      // 客户端退出不能证明远端程序退出。
-      const instance = handle?.instance ?? instanceOf(runId)
-      const target = handle?.target ?? null
-      let carrier = 'clean'
-      if (instance !== null && target !== null) {
-        try {
-          carrier = await processes.carrierState({ target, instance })
-        } catch {
-          carrier = 'unknown'
-        }
-      }
-      if (generationOf(runId) !== generation || !['running', 'stopping'].includes(store.byRunId(runId)?.state)) return
-      if (carrier !== 'clean' && carrier !== 'dirty') {
-        await unconfirmedLiveNow(runId, false, CONNECTION_UNCONFIRMED)
-        return
-      }
-      if (carrier === 'dirty') {
-        const dirty = store.toCarrierDirty(runId)
-        clearUserStopRequested(runId)
-        if (dirty !== null) {
-          changed(runId)
-          await commit(runId)
-        }
-        return
-      }
-    }
-    const next = store.toTerminal(runId, {
-      interrupted: false,
-      userStopRequested: userStop,
-      exitCode: code,
-    })
+    const next = store.toTerminal(runId, exitFacts(runId, code))
     // 详情区第 3 项:失败阶段写「退出」;退出码在落终态时已归一化
     noteTerminalFailure(runId, next)
     // 落终态时把中断前状态写进历史提示(复用的记录不写,见 interruptedFrom 那一条)
     if (next !== null) noteInterrupted(next.runId, record.interruptedFrom)
-    signalFailures.delete(runId)
-    clearUserStopRequested(runId)
     bumpGeneration(runId)
     releaseInstance(runId)
     await commit(runId)
@@ -1025,9 +1020,9 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const hostEnv = process.env
     const platform = process.platform === 'win32' ? 'windows' : 'posix'
     // 承载实例标识:一次事务唯一生成一个,build / beforeRun / 主命令共用
-    const instance = newCarrierInstance()
+    const binding = { ...newCarrierBinding(check.target), runId }
+    const { instance } = binding
     // 承载与启动时的目标一同释放，不能用修改后的配置定位旧进程。
-    const binding = { instance, target: check.target }
     instances.set(runId, binding)
     // 把一条命令行送进目标。Windows 本地目标要先落成临时脚本,所以是异步的。
     const makeInvocation = async (composed, cwdOverride, slot, step) => {
@@ -1062,6 +1057,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         platform,
         hostEnv,
         instance,
+        containerTag: (step?.carrier ?? binding).containerTag,
         runId,
         slot,
       })
@@ -1101,26 +1097,25 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       const prepared = await runPrepare({
         steps: check.steps.map(({ target, sdk, ...step }) => {
           const stepPaths = executionPaths(target, record.workspace, step.cwd, projectRootOf(target, step.rootCwd ?? config.options?.cwd))
-          return { ...expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths), target, sdk }
+          return { ...expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths), target, sdk, carrier: newCarrierBinding(target, instance) }
         }),
         makeInvocation,
-        spawnProcess: (spec, { target }) => {
+        spawnProcess: (spec, { target, carrier }) => {
           if (!canStart()) throw new Error('准备已中断')
           const child = launch(spec)
-          if (!target.server) return child
-          // 构建和引用项可能不在主命令的服务器。关 SSH 通道不能证明远端容器已停止。
-          const stop = makeStopCarrier(target, instance)
+          if (!target.server && !isContainerTargetType(target.type)) return child
+          // 构建和引用项可能不在主命令的服务器。关客户端不能证明容器已停止。
           let cleanup
           return {
             stdout: child.stdout, stderr: child.stderr, done: child.done,
             terminate() {
-              cleanup ??= stop().then(() => processes.carrierState({ target, instance })).then(state => state === 'clean', () => false)
+              cleanup ??= stopCarrier(carrier).then(() => processes.carrierState(carrier)).then(state => state === 'clean', () => false)
               child.terminate()
             },
             async waitForExit(signal) {
               const [exit, cleared] = await Promise.all([child.done, rangeCleared(child, signal)])
               if (cleanup) return cleared && cleanup
-              if (exit?.exitCode == null || exit.exitCode === 255) return cleared && await processes.carrierState({ target, instance }) === 'clean'
+              if (exit?.exitCode == null || exit.exitCode === 255) return cleared && await processes.carrierState(carrier) === 'clean'
               return cleared
             },
           }
@@ -1202,8 +1197,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       started = await processes.start({
         runId, logFile, canStart, invocation, targetType: check.target.type, target: check.target,
         carrierInstance: instance,
-        onExitCode: code => { binding.exitCode = code },
-        stopCarrier: makeStopCarrier(check.target, instance),
+        binding,
+        stopCarrier: stopForBinding(binding),
       })
     } catch (error) {
       started = { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
@@ -1488,6 +1483,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       if (exit.state === 'running') return { result: 'running' }
       if (exit.state === 'unknown') return { result: 'probe-failed', reason: exit.reason ?? 'probe-timeout' }
       const binding = instances.get(record.runId)
+      if (binding?.stopReceipt) await binding.stopReceipt.promise
       const carrier = binding ? await processes.carrierState(binding) : 'clean'
       if (carrier === 'live') return { result: 'running' }
       const code = exit.code ?? binding?.exitCode
@@ -1515,15 +1511,11 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       if (next !== null && next.state !== record.state) changed(runId)
       return
     }
-    // 已退出且承载已清理(含崩溃/重启后承载句柄不存在、承载层状态未知的情形):
-    // 未确认记录按归属表推进到已确认终态(r24 §13 回灌)
-    const next = store.promote(runId, { exitCode: code })
+    const next = store.promote(runId, exitFacts(runId, code))
     if (next === null) return
     if (next.state !== record.state) {
       noteInterrupted(runId, record.interruptedFrom)
       noteTerminalFailure(runId, next)
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
       releaseInstance(runId)
       changed(runId)
       events.emit('terminal', next)
@@ -1566,10 +1558,9 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const record = store.byRunId(runId)
     if (record === null) return
     if (item.result === 'probe-failed' || item.result === 'running') return
+    // 重启停止段由原实例的退出通知接续，唤醒不抢先终结重启事务。
+    if (record.restartTransaction === 'stopping') return
     if (item.result === 'exited-carrier-dirty') {
-      // 进程已退出、承载没清理完:未确认态的直接落 cleanup;运行中的记录先落 live 再落 cleanup,
-      // 中间态不发帧——记录此刻已经不是进程还在跑的那个状态
-      if (isUnconfirmed(record.state) === false) store.update(runId, { state: 'stop-unconfirmed-live', interruptedFrom: record.state === 'stopping' ? 'stopping' : null })
       store.toCarrierDirty(runId)
       changed(runId)
       return
@@ -1578,15 +1569,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       applyProbe(runId, item)
       return
     }
-    const from = record.state
-    const next = store.toTerminal(runId, {
-      interrupted: false,
-      userStopRequested: from === 'stopping',
-      // 探测看到进程没了但没拿到退出码:归一为 UNKNOWN_EXIT_CODE,不能当 0 正常退出
-      exitCode: item.code,
-    })
-    signalFailures.delete(runId)
-    clearUserStopRequested(runId)
+    const next = store.toTerminal(runId, exitFacts(runId, item.code))
     bumpGeneration(runId)
     releaseInstance(runId)
     noteTerminalFailure(runId, next)
@@ -2029,8 +2012,9 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
     }
     const binding = instances.get(runId)
+    if (binding?.stopReceipt) await binding.stopReceipt.promise
     const carrier = binding ? await processes.carrierState(binding) : 'clean'
-    if (generationOf(runId) !== generation) {
+    if (generationOf(runId) !== generation || instances.get(runId) !== binding) {
       const current = store.byRunId(runId)
       if (current?.state === 'stopped' && current.runSeq === record.runSeq) return { outcome: STOP_OUTCOME.STOPPED, reason: null }
       return reusedVerdict(current)
@@ -2047,12 +2031,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
     }
     // 承载已清理:按归属表落终态
-    const next = store.toTerminal(runId, { interrupted: false, userStopRequested: true, exitCode: code ?? binding?.exitCode })
+    const next = store.toTerminal(runId, exitFacts(runId, code))
     noteTerminalFailure(runId, next)
     if (next !== null) {
       noteInterrupted(runId, record.interruptedFrom)
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
       bumpGeneration(runId)
       releaseInstance(runId)
       await commit(runId)
@@ -2282,7 +2264,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     async testSdk({ sdkId } = {}) {
       const result = await settingsStore.read()
       if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
-      return probeSdk({ settings: result.settings, sdkId, launch, processes, passwordOf: settingsStore.passwordOf, signal: probeLifetime.signal })
+      return probeSdk({ settings: result.settings, sdkId, launch, processes, stopCarrier, signal: probeLifetime.signal })
     },
     // 本机探测某类型 SDK 的候选安装目录:只读文件系统并试跑版本命令,不改设置
     async detectLocalSdks({ type } = {}) {
@@ -2516,8 +2498,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         await store.persist()
         return subprocessUnavailable()
       }
-      signalFailures.delete(record.runId)
-      clearUserStopRequested(record.runId)
       if (admitted.destination) admittedDestinations.set(record.runId, { ...ready, destination: admitted.destination, recheck: !queue.isIdle() || !queue.isEmpty() })
       const position = queue.enqueue(record.runId)
       const queued = store.update(record.runId, { queued: true, queuePosition: position })
@@ -2660,10 +2640,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         }
         if (record.state === 'running' || record.state === 'stopping') {
           // force:直接强制停止,不经过优雅停止;stopping 且强制尚未发出:升级为强制停止
-          // 信号发出前就打上标记:forceStop 的返回可能比 exit 事件早,
-          // exit 事件到达时 finishRun 要靠这个标记把这次退出判成用户停的
-          markUserStopRequested(runId)
-          const forced = await raceStop(deadline, processes.forceStop(runId))
+          const forced = await raceStop(deadline, processes.forceStop(runId, { userStop: true }))
           if (superseded()) return finish()
           if (forced === WALL) return finish(await wallClockLive(runId, generation))
           if (forced.ok === true) {
@@ -2707,8 +2684,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         store.update(runId, { failureStage: '退出', failureDetail: '用户放弃确认，退出未被确认' })
       }
       bumpGeneration(runId)
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
       instances.delete(runId)
       if (next !== null) changed(runId)
       await store.persist()
@@ -3605,11 +3580,13 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const record = store.byRunId(runId)
     if (record === null || record.state !== 'stop-unconfirmed-live') return
     const binding = instances.get(runId)
-    let forced = await processes.forceStop(runId)
-    if (generationOf(runId) !== generation) return
+    // 无句柄时 forceStop 也会让出执行权，重试入口就要废弃已在途的旧探测。
+    if (binding) delete binding.probe
+    let forced = await processes.forceStop(runId, { userStop: true })
+    if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
     // 客户端退出后没有本地句柄，仍需凭启动时的身份向原实例重发停止。
     if (forced.reason === 'not-running' && binding && instances.get(runId) === binding) {
-      try { await makeStopCarrier(binding.target, binding.instance)?.(true) }
+      try { await stopForBinding(binding)?.(true, true) }
       catch { forced = { ok: false, reason: 'signal-failed' } }
       if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
     }

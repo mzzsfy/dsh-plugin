@@ -37,6 +37,9 @@ async function fixture(t) {
   return { dataDir, vault, credentials, settingsStore, service, configs, spawns }
 }
 
+const containerId = 'e'.repeat(64)
+const launchTag = line => /'--label' 'dsh\.run-dashboard\.launch=([0-9a-f]+)'/.exec(line)?.[1]
+
 async function endpoint(t, respond) {
   const secret = `  ${randomUUID()}$  `
   const commands = []
@@ -60,10 +63,17 @@ async function endpoint(t, respond) {
       else if (line.includes('/custom bin/node') && line.includes('--version')) stream.write('v22.14.0\n')
       else if (line.startsWith('docker inspect')) {
         if (commands.some(item => item.includes('lose-connection'))) { client.end(); return }
+        if (running) {
+          const launch = commands.findLast(item => item.includes('serve-now'))
+          stream.write(JSON.stringify([{ Name: `/${launch.match(/dsh-rd-[a-f0-9]+/)[0]}`, Id: containerId,
+            Config: { Labels: { 'dsh.run-dashboard.launch': launchTag(launch) } }, State: { Running: true, Status: 'running' } }]))
+          stream.exit(0); stream.end(); return
+        }
         stream.stderr.write(`Error: No such object: ${line.split(' ').at(-1).replaceAll("'", '')}\n`)
         stream.exit(1); stream.end(); return
       } else if (line.startsWith('docker rm -f')) {
         running?.exit(137); running?.end()
+        running = null
       } else if (line.includes('lose-connection')) {
         client.end(); return
       } else if (line.includes('serve-now')) {
@@ -238,6 +248,9 @@ test('本地交付：远程容器用独占挂载，工作目录与准备步骤�
   assert.equal(output, 'version-A')
   // 主命令的运行路径就是项目根(/app);启动前构建用相对项目根的子目录 src
   const prepare = commands.find(item => item.includes('prepare-site'))
+  assert.ok(launchTag(prepare))
+  assert.ok(launchTag(line))
+  assert.notEqual(launchTag(prepare), launchTag(line))
   for (const command of [line, prepare]) assert.ok(command.includes(mount))
   assert.ok(line.includes("'-w' '/app'"))
   assert.ok(prepare.includes("'-w' '/app/src'"))
@@ -339,7 +352,8 @@ test('SSH 主机：重启前检查主命令和构建各自的实际目录，构�
   serving.exit(0); serving.end()
 })
 
-test('SSH 主机：版本、停止、检查均使用原连接；停止后须收到退出与消失两份回执', async t => {
+for (const accepted of [true, false]) {
+test(`RUN-02 SSH 主机：原连接停止${accepted ? '成功' : '收到 absent'}，检查消失不能替代发信回执`, async t => {
   const { service, settingsStore, dataDir, configs, spawns } = await fixture(t)
   const cwd = '/srv/site'
   let active, id
@@ -352,6 +366,7 @@ test('SSH 主机：版本、停止、检查均使用原连接；停止后须收�
       return true
     } else if (id && line === sshHostControl(id, 'stop')) {
       active.exit(143); active.end()
+      if (!accepted) { stream.stderr.write('dsh-rd: absent\n'); stream.exit(3); stream.end(); return true }
     } else if (id && line === sshHostControl(id, 'inspect')) {
       stream.stderr.write('dsh-rd: absent\n'); stream.exit(3); stream.end(); return true
     } else return false
@@ -368,12 +383,78 @@ test('SSH 主机：版本、停止、检查均使用原连接；停止后须收�
   await waitFor(() => active && service.recordOf(runId)?.state === 'running')
   configs[0].targetId = null
   assert.equal((await service.stop({ runId })).ok, true)
-  await waitFor(() => service.recordOf(runId)?.state === 'failed-exit')
+  await waitFor(() => ['failed-exit', 'stopped'].includes(service.recordOf(runId)?.state))
+  const row = service.recordOf(runId)
+  assert.deepEqual([row.state, row.exitCode, row.failureMark], accepted ? ['stopped', 143, null] : ['failed-exit', 143, 'failed-exit'])
   assert.ok(commands.includes(sshHostControl(id, 'stop')))
   assert.ok(commands.includes(sshHostControl(id, 'inspect')))
   assert.equal(commands.some(line => line.includes('docker ')), false)
   assert.equal(spawns.length, 0)
 })
+}
+
+for (const accepted of ['stop', 'kill', 'neither']) {
+  test(`RUN-03 SSH 升级：先收强停回执，${accepted} 受理时只按本轮有效回执判定`, async t => {
+    const { service, settingsStore, dataDir, configs } = await fixture(t)
+    const cwd = '/srv/app'
+    let active, id, first
+    function reply(stream, ok) {
+      if (!ok) stream.stderr.write('dsh-rd: absent\n')
+      stream.exit(ok ? 0 : 3)
+      stream.end()
+    }
+    const { draft } = await endpoint(t, (line, stream) => {
+      if (line === sshHostProbe(cwd)) { stream.write('ready\n'); reply(stream, true) }
+      else if (line.includes('serve-upgrade')) {
+        id = line.match(/'([a-f0-9]{32})'/)[1]
+        active = stream
+      } else if (id && line === sshHostControl(id, 'stop')) first = stream
+      else if (id && line === sshHostControl(id, 'kill')) reply(stream, accepted === 'kill')
+      else if (id && line === sshHostControl(id, 'inspect')) reply(stream, false)
+      else return false
+      return true
+    })
+    draft.hostFingerprint = (await service.testDockerServer(draft, true)).hostFingerprint
+    const { serverId } = await service.saveDockerServer(draft, { asEnvironment: true })
+    configs.push({ configId: 'upgrade', label: '运行', targetId: serverId, command: 'serve-upgrade', options: { cwd } })
+    const request = { configId: 'upgrade', workspace: dataDir }
+    const { runId } = await service.start(request)
+    await waitFor(() => active && service.recordOf(runId).state === 'running')
+    const handle = service.processes.handleOf(runId)
+    const graceful = service.stop({ runId })
+    await waitFor(() => first)
+    const forced = service.stop({ runId, force: true })
+    try {
+      await waitFor(() => handle.exitWaiters.size > 0)
+      const probe = t.mock.method(service.processes, 'carrierState')
+      const close = t.mock.method(handle.writer, 'close')
+      active.exit(143); active.end()
+      await waitFor(() => close.mock.callCount() > 0)
+      await close.mock.calls[0].result
+      await new Promise(resolve => setImmediate(resolve))
+      if (accepted === 'kill') {
+        await waitFor(() => service.recordOf(runId).state === 'stopped')
+        assert.equal(service.recordOf(runId).exitCode, 143)
+        active = null
+        assert.equal((await service.start(request)).runId, runId)
+        await waitFor(() => active && service.recordOf(runId).state === 'running')
+      } else {
+        assert.equal(service.recordOf(runId).state, 'stopping')
+        assert.equal(probe.mock.callCount(), 0, '强停未受理时不能越过仍在途的优雅回执')
+      }
+    } finally {
+      reply(first, accepted === 'stop')
+      await Promise.all([graceful, forced])
+    }
+    if (accepted === 'kill') {
+      active.exit(23); active.end()
+      await waitFor(() => service.recordOf(runId).state === 'failed-exit')
+    }
+    const row = service.recordOf(runId)
+    assert.deepEqual([row.state, row.exitCode, row.failureMark], accepted === 'stop'
+      ? ['stopped', 143, null] : ['failed-exit', accepted === 'kill' ? 23 : 143, 'failed-exit'])
+  })
+}
 
 test('SSH 主机：断线后任务仍存活不能降成可重开的清理态；重试只强停原实例', async t => {
   const { service, settingsStore, dataDir, configs } = await fixture(t)
@@ -401,7 +482,8 @@ test('SSH 主机：断线后任务仍存活不能降成可重开的清理态；�
   assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
   configs[0].targetId = null
   assert.equal((await service.stop({ runId, force: true })).outcome, 'stopUnconfirmedLive')
-  await waitFor(() => stopped && service.recordOf(runId)?.state === 'failed-exit')
+  await waitFor(() => stopped && service.recordOf(runId)?.state === 'stopped')
+  assert.equal(service.recordOf(runId).exitCode, -1)
   assert.equal(commands.filter(line => line.includes('drop-direct')).length, 1)
   assert.equal(commands.filter(line => line === sshHostControl(id, 'kill')).length, 1)
 })
@@ -475,8 +557,10 @@ test('SSH 密码：保存、重开、SDK 绑定、准备、运行、停止和检
   assert.equal(service.recordOf(started.runId).state, 'running', '凭据不可用时不能先停旧实例')
   vault.set(id, record)
   assert.equal((await service.stop({ runId: started.runId })).ok, true)
-  await waitFor(() => service.recordOf(started.runId)?.state === 'failed-exit')
-  assert.ok(commands.some(line => line.startsWith('docker rm -f')))
+  await waitFor(() => service.recordOf(started.runId)?.state === 'stopped')
+  assert.equal(service.recordOf(started.runId).failureMark, null)
+  assert.ok(commands.includes(`docker rm -f '${containerId}'`))
+  assert.equal(service.recordOf(started.runId).exitCode, 137)
   assert.ok(commands.some(line => line.startsWith('docker inspect')))
   assert.equal(spawns.length, 0)
   const log = await readFile(service.logPathOf(service.recordOf(started.runId)), 'utf8')
@@ -503,10 +587,29 @@ test('SSH 准备阶段取消：销毁正在构建的远程容器，确认消失�
   assert.equal((await service.stop({ runId })).ok, true)
   await pending
   const container = commands.find(line => line.includes('serve-now')).match(/dsh-rd-[a-f0-9]+/)[0]
-  assert.equal(commands.filter(line => line.startsWith('docker rm -f') && line.includes(container)).length, 1)
+  assert.deepEqual(commands.filter(line => line.startsWith('docker rm -f')), [`docker rm -f '${containerId}'`])
   assert.ok(commands.some(line => line.startsWith('docker inspect') && line.includes(container)))
   assert.equal(commands.some(line => line.includes('must-not-start')), false)
   assert.equal(service.recordOf(runId), null)
+})
+
+test('RUN-02 中断 SDK 探测时目标失联，不能按名删除容器', async t => {
+  const { service, settingsStore } = await fixture(t)
+  const { draft, commands } = await endpoint(t, (line, stream, client) => {
+    if (line.startsWith('docker inspect')) { client.end(); return true }
+    return line.includes('--version')
+  })
+  draft.hostFingerprint = (await service.testDockerServer(draft)).hostFingerprint
+  const { serverId } = await service.saveDockerServer(draft)
+  const { targetIds } = await settingsStore.upsertTargets([{ type: 'docker', serverId, image: 'example' }])
+  const sdkId = 'probe-node'
+  assert.ok((await settingsStore.upsertSdks([{ sdkId, type: 'node', binDir: '/tools', targetId: targetIds[0] }])).ok)
+  const probing = service.testSdk({ sdkId })
+  await waitFor(() => commands.some(line => line.includes('--version')))
+  await service.shutdown()
+  assert.equal((await probing).reason, 'probe-timeout')
+  assert.deepEqual(commands.filter(line => line.startsWith('docker rm')), [])
+  assert.ok(commands.some(line => line.startsWith('docker inspect')))
 })
 
 test('SSH 断线：重连也不能确认容器消失时保持未确认，不按正常退出处理', async t => {
@@ -542,7 +645,7 @@ test('SSH 指定密钥和用户证书：路径带空格，按用户名、端口�
   const { settings } = await settingsStore.read()
   const { target } = resolveTarget(settings, ids[0])
   assert.equal(resolveTarget({ ...settings, dockerServers: [] }, ids[0]).ok, false)
-  const opts = { target, instance: 'abc' }
+  const opts = { target, instance: 'abc', containerId }
   const invoke = buildInvocation({ ...opts, composed: 'echo hi', hostEnv: {}, platform: 'posix' })
   for (const argv of [invoke.argv, carrierInspectArgv(opts), stopCarrierArgv(opts)]) {
     assert.equal(argv[0], 'ssh')
