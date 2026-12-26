@@ -31,6 +31,34 @@ const user = (_turn = 7, rpcId = 'req-1') => ({ type: 'user/message', seq: 1, ti
 const assistant = (turn = 7, content = REPORT, interrupted = false) => event('assistant/message', turn, { message: { content: [{ type: 'text', text: content }] }, ...(interrupted ? { interrupted: true } : {}) }, 2, 200)
 const ended = (turn = 7, kind = 'completed') => event('turn/end', turn, { reason: { kind } }, 3, 300)
 
+test('BOSS-03 正常和迟到坏用量都不丢已报部分，保留诊断，不阻断结算', async () => {
+  for (const state of ['submitted', 'interrupted']) {
+    const f = fixture({ state, runPatch: { usageCoverage: 'unknown', tokenTotal: null } })
+    await f.collector.accept(user())
+    for (const [seq, inputTokens] of [[2, 3], [3, -1], [4, 4]]) {
+      const message = assistant()
+      message.data.usage = { inputTokens, outputTokens: 1 }
+      await f.collector.accept({ ...message, seq })
+    }
+    await f.collector.accept({ ...ended(), seq: 5 })
+    const run = f.aggregate.runs.r1
+    assert.equal(run.state, state === 'submitted' ? 'settled' : 'interrupted')
+    assert.equal(run.usageDiagnostic.code, 'INVALID_ARGUMENT')
+    assert.deepEqual([run.tokenTotal, run.usageCoverage], [9, 'partial'])
+  }
+})
+
+test('BOSS-03 结算过的缺报事件终态重放不增加缺报计数', async () => {
+  const f = fixture()
+  await f.collector.accept(user())
+  await f.collector.accept(assistant())
+  await f.collector.accept(ended())
+  await f.collector.accept(user())
+  await f.collector.accept(assistant())
+  assert.equal(f.aggregate.runs.r1.unknownUsageCount, 1)
+  assert.equal(f.aggregate.runs.r1.tokenTotal, null)
+})
+
 test('Given 宿主真实扁平 user message 无 turn When 按前置 turn/start 归属 Then 通过 rpcId 采纳报告', async () => {
   const f = fixture()
   await f.collector.accept({ type: 'turn/start', seq: 1, time: 90, data: { turn: 7 } })
@@ -79,7 +107,7 @@ test('Given 已结算 Run When 同一报告重放 Then 不再写诊断(幂等)',
 })
 
 test('Given 已中断 Run When 迟到用量事件到达 Then 仍并入台账(不静默丢弃)', async () => {
-  const f = fixture({ state: 'interrupted', runPatch: { stopObserved: 'unreachable' } })
+  const f = fixture({ state: 'interrupted', runPatch: { stopObserved: 'unreachable', usageCoverage: 'unknown', tokenTotal: null } })
   await f.collector.accept(user())
   await f.collector.accept({ ...assistant(), seq: 4, data: { turn: 7, usage: { inputTokens: 11, outputTokens: 7 }, message: { content: [{ type: 'text', text: REPORT }] } } })
   assert.equal(f.aggregate.runs.r1.tokenTotal, 18)

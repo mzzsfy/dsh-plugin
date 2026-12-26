@@ -12,40 +12,54 @@ function tokensOf(usage) {
   return input + output + cacheRead + cacheWrite
 }
 
+// 已知数和报告完整度是两件事。没有完整度的历史零可能只是占位值。
+export function runUsageSummary(run) {
+  const total = run.knownTokenTotal ?? run.tokenTotal
+  const reported = run.usageCoverage === 'complete' || run.usageCoverage === 'partial'
+  if (!Number.isSafeInteger(total) || total < 0 || (total === 0 && !reported)) {
+    return { tokenTotal: null, usageCoverage: 'unknown' }
+  }
+  const complete = run.usageCoverage === 'complete' && !run.usageDiagnostic && !run.unknownUsageCount
+  return { tokenTotal: total, usageCoverage: complete ? 'complete' : 'partial' }
+}
+
 // usage: { invocationKey, inputTokens, outputTokens, cacheReadTokens?, cacheWriteTokens?, model } 或 null(未知)
 // completeUsage: 明确没有任何调用时以 completeUsage=true 提交
-export function mergeRunUsage(aggregate, { runId, usage, completeUsage = false }) {
+export function mergeRunUsage(aggregate, { runId, usage, invocationKey = usage?.invocationKey, completeUsage = false }) {
   const run = aggregate.runs[runId]
   if (!run) return fail('NOT_FOUND', `Run 不存在: ${runId}`)
   const ledger = { ...aggregate.usageLedger }
-  let unknownCount = run.unknownUsageCount ?? 0
-  let knownTotal = run.knownTokenTotal ?? 0
-  if (usage) {
-    const tokens = tokensOf(usage)
-    if (tokens === null) return fail('INVALID_ARGUMENT', 'usage 数值非法')
-    if (ledger[usage.invocationKey] !== undefined) {
-      // 已采纳:重读/重试/fork 继承路径,保持原值不双计
-      if (ledger[usage.invocationKey].tokens !== tokens) {
-        return fail('INVALID_ARGUMENT', `同 invocationKey 用量不一致: ${usage.invocationKey}`)
-      }
-      return pass({ aggregate })
+  const tokens = usage ? tokensOf(usage) : null
+  if (usage && tokens === null) return fail('INVALID_ARGUMENT', 'usage 数值非法')
+  if (usage && !invocationKey) return fail('INVALID_ARGUMENT', '用量缺少 invocationKey')
+  if (invocationKey) {
+    if (Object.hasOwn(ledger, invocationKey)) {
+      return ledger[invocationKey].tokens === tokens ? pass({ aggregate })
+        : fail('INVALID_ARGUMENT', `同 invocationKey 用量不一致: ${invocationKey}`)
     }
-    ledger[usage.invocationKey] = { runId, model: usage.model ?? null, tokens }
-    knownTotal += tokens
-  } else if (completeUsage) {
-    // 明确零:不动 ledger,coverage 由零已知与 unknown 计数决定
-  } else {
-    unknownCount += 1
+    ledger[invocationKey] = { runId, model: usage?.model ?? null, tokens }
   }
-  let next = aggregate
-  const tokenTotal = knownTotal
-  let coverage
-  if (unknownCount === 0) coverage = 'complete'
-  else if (knownTotal > 0) coverage = 'partial'
-  else coverage = 'unknown'
-  next = { ...aggregate, usageLedger: ledger }
-  next.runs = { ...aggregate.runs, [runId]: { ...run, tokenTotal, usageCoverage: coverage, unknownUsageCount: unknownCount, knownTokenTotal: knownTotal } }
-  return pass({ aggregate: next })
+  const prior = runUsageSummary(run)
+  const known = prior.tokenTotal !== null || tokens !== null || completeUsage
+  const total = (prior.tokenTotal ?? 0) + (tokens ?? 0)
+  if (!Number.isSafeInteger(total)) return fail('INVALID_ARGUMENT', 'usage 累计超出安全整数范围')
+  const unknownUsageCount = (run.unknownUsageCount ?? 0) + (tokens === null && !completeUsage ? 1 : 0)
+  // 只有新记录的显式初始态才能由首条有效上报转为完整；历史缺字段不是初始态。
+  const initial = run.usageCoverage === 'unknown' && run.tokenTotal == null && (run.knownTokenTotal ?? 0) === 0
+  const incomplete = unknownUsageCount > 0 || run.usageDiagnostic || (!initial && prior.usageCoverage !== 'complete')
+  const usageCoverage = !known ? 'unknown' : incomplete ? 'partial' : 'complete'
+  const updated = { ...run, tokenTotal: known ? total : null, usageCoverage, unknownUsageCount, knownTokenTotal: total }
+  return pass({ aggregate: { ...aggregate, usageLedger: ledger, runs: { ...aggregate.runs, [runId]: updated } } })
+}
+
+// 每条持久事件单独结算；坏项只影响完整度，不回滚同轮其他调用。
+export function settleObservedUsage(aggregate, runId, invocationKey, usage) {
+  const merged = mergeRunUsage(aggregate, { runId, invocationKey, usage })
+  if (merged.ok) return merged.result.aggregate
+  const next = mergeRunUsage(aggregate, { runId, invocationKey, usage: null }).result?.aggregate ?? aggregate
+  const run = next.runs[runId]
+  const diagnosed = { ...run, usageDiagnostic: { code: merged.code, message: merged.message, invocationKey } }
+  return { ...next, runs: { ...next.runs, [runId]: { ...diagnosed, ...runUsageSummary(diagnosed) } } }
 }
 
 // 跟随期观察:把一次模型调用的用量挂在 Run 上,终态收敛时才并入台账。
@@ -73,9 +87,7 @@ export function convergeRunUsage(aggregate, runId, { completeUsage = false } = {
   let next = aggregate
   const observed = Object.entries(run.observedUsage ?? {})
   for (const [invocationKey, usage] of observed) {
-    const merged = mergeRunUsage(next, { runId, usage: usage === null ? null : { ...usage, invocationKey } })
-    if (!merged.ok) return merged
-    next = merged.result.aggregate
+    next = settleObservedUsage(next, runId, invocationKey, usage)
   }
   if (completeUsage && observed.length === 0) {
     const merged = mergeRunUsage(next, { runId, usage: null, completeUsage: true })
@@ -89,14 +101,14 @@ export function convergeRunUsage(aggregate, runId, { completeUsage = false } = {
 // Task 汇总:全部 Run 并集;unknown 不换算为 0
 export function taskUsageSummary(aggregate) {
   const runs = Object.values(aggregate.runs)
-  let knownTotal = 0
-  let unknown = 0
+  let tokenTotal = null
+  let complete = true
   for (const run of runs) {
-    if (run.usageCoverage === 'unknown' || run.usageCoverage === 'partial') unknown += 1
-    knownTotal += run.knownTokenTotal ?? run.tokenTotal ?? 0
+    const usage = runUsageSummary(run)
+    if (usage.usageCoverage !== 'complete') complete = false
+    if (usage.tokenTotal === null) continue
+    tokenTotal = (tokenTotal ?? 0) + usage.tokenTotal
+    if (!Number.isSafeInteger(tokenTotal)) return { tokenTotal: null, coverage: 'unknown' }
   }
-  let coverage = 'complete'
-  if (runs.length === 0) coverage = 'unknown'
-  else if (unknown > 0) coverage = knownTotal > 0 ? 'partial' : 'unknown'
-  return { tokenTotal: coverage === 'unknown' && knownTotal === 0 ? null : knownTotal, coverage }
+  return { tokenTotal, coverage: tokenTotal === null ? 'unknown' : complete ? 'complete' : 'partial' }
 }

@@ -11,7 +11,8 @@ test('Given controls and token coverage When client displays card and detail The
 })
 
 test('Given actual intervals When rendering run rows Then 未开始的运行不显示开始时刻且无伪造进度', () => {
-  assert.match(source, /started \? h\('span', null, `开始 \$\{new Date\(run\.startedAt\)\.toLocaleString\(\)\}`\) : h\('span', null, '尚未开始'\)/)
+  assert.match(source, /started \? h\('span', null, `开始 \$\{new Date\(run\.startedAt\)\.toLocaleString\(\)\}`\) : h\('span', null, startLabel\)/)
+  assert.match(source, /const startLabel = run\.state === 'prepared' \|\| run\.state === 'submitted' \? '尚未开始' : '未记录开始时间'/)
   assert.match(source, /运行中/)
   assert.doesNotMatch(source, /预计完成|百分比|绩效图|bs-run__line/)
 })

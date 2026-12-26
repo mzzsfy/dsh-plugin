@@ -74,7 +74,8 @@ export function createRunService({ store, sessionAdapter, followRuns = () => {},
       const instruction = `${content}\n\n目标：${prepared.definition.goal}\n范围：${prepared.definition.scope}\n验收标准：${JSON.stringify(prepared.definition.acceptanceCriteria)}\n仅将最终结果作为包含以下五个字段的独立 JSON 文本提交，不附加 Markdown。报告上下文：${JSON.stringify(context)}`
       prompted = true
       const receipt = await sessionAdapter.dispatchPrompt({ sessionId, requestId, content: [{ type: 'text', text: instruction }] })
-      if (!receipt?.accepted) throw Object.assign(new Error('宿主拒绝派发输入'), { rejected: true })
+      if (receipt?.accepted === false) throw Object.assign(new Error('宿主拒绝派发输入'), { rejected: true })
+      if (receipt?.accepted !== true) throw new Error('宿主未确认派发结果，请核对执行会话，勿重复派发')
       const updated = await store.updateAggregate(taskId, latest => {
         const active = latest.runs[runId]
         if (active.state !== 'prepared') return latest
@@ -83,10 +84,11 @@ export function createRunService({ store, sessionAdapter, followRuns = () => {},
       followRuns(taskId, sessionId)
       return { ok: true, runId, sessionId, requestId, state: updated.runs[runId].state }
     } catch (error) {
+      const unconfirmed = prompted && !error.rejected
       await store.updateAggregate(taskId, current => {
         const active = current.runs[runId]
         if (!['prepared', 'submitted'].includes(active.state)) return current
-        const terminal = { ...active, state: prompted && !error.rejected ? 'unknown' : 'rejected', dispatchError: String(error.message) }
+        const terminal = { ...active, state: unconfirmed ? 'unknown' : 'rejected', dispatchError: String(error.message) }
         const next = { ...current, runs: { ...current.runs, [runId]: terminal } }
         // 终态收敛处结算已观察用量;unknown 仍属在飞,等跟随器收敛。
         // rejected = prompt 未被受理,模型零调用确有证据,按明确零入账(coverage 才可能 complete)
@@ -94,8 +96,11 @@ export function createRunService({ store, sessionAdapter, followRuns = () => {},
         const converged = convergeRunUsage(next, runId, { completeUsage: true })
         return converged.ok ? converged.result.aggregate : next
       })
-      if (prompted && !error.rejected) followRuns(taskId, sessionId)
-      throw error
+      if (unconfirmed) followRuns(taskId, sessionId)
+      throw Object.assign(new Error(error.message, { cause: error }), {
+        code: unconfirmed ? 'DISPATCH_UNCONFIRMED' : error.code ?? 'DISPATCH_REJECTED',
+        runId,
+      })
     }
   }
   async function confirmResumeIntent({ taskId, resumeIntentId }) {

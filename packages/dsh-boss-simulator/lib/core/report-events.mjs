@@ -1,6 +1,6 @@
 import { applySessionEvent, parseRunReport } from './orchestrator.mjs'
 import { ACTIVE_RUN_STATES, RUN_STALE_MS, submitReport } from './task.mjs'
-import { mergeRunUsage, noteRunUsage } from './usage.mjs'
+import { noteRunUsage, settleObservedUsage } from './usage.mjs'
 
 // 宿主 assistant/message 步骤级用量 → 台账条目;缺 usage 记 null 让 coverage 落到 partial
 function observedUsageOf(event) {
@@ -207,9 +207,7 @@ export function createRunReportCollector({ taskId, sessionId, store, onRejected 
       if (!target) return latest
       const usage = observedUsageOf(event)
       if (!ACTIVE_RUN_STATES.has(target.state)) {
-        const merged = mergeRunUsage(latest, { runId: run.runId, usage: usage === null ? null : { ...usage, invocationKey } })
-        if (merged.ok) return merged.result.aggregate
-        return { ...latest, runs: { ...latest.runs, [run.runId]: { ...target, usageDiagnostic: { code: merged.code, message: merged.message, invocationKey } } } }
+        return settleObservedUsage(latest, run.runId, invocationKey, usage)
       }
       const noted = noteRunUsage(latest, { runId: run.runId, invocationKey, usage })
       const next = noted.ok ? noted.result.aggregate : latest

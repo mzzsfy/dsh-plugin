@@ -65,8 +65,8 @@ export function controlRuntimeOf(ctx) {
 function isDerivedSession(execution) {
   const header = execution?.agent?.session?.header
   if (!header) return false
-  if (header.origin === 'subagent') return true
-  return header.parentSession !== undefined && (header.delegationDepth ?? 0) >= 1
+  if (header.origin !== undefined) return header.origin === 'subagent'
+  return typeof header.parentSession === 'string' && header.parentSession.trim() !== '' && header.delegationDepth >= 1
 }
 
 function presetOf(execution) {
