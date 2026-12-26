@@ -18,6 +18,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   terminalWatchdog: Object.freeze({ enabled: true, checkMs: 2000, stallMs: 8000, cooldownMs: 60000 }),
   terminalCoalesce: Object.freeze({ enabled: true, windowMs: 8 }),
   terminalSnapshot: Object.freeze({ enabled: true, budgetKiB: 512 }),
+  terminalWidthMeasure: Object.freeze({ enabled: true }),
   socketKeepAlive: Object.freeze({ enabled: true, intervalMs: 1500 }),
   stuckSession: Object.freeze({ enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 }),
   jobStreamLimit: Object.freeze({ enabled: true, base: 32, max: 48 }),
@@ -82,6 +83,7 @@ export function normalizeConfig(raw) {
   const watchdog = sectionOf(input.terminalWatchdog)
   const coalesce = sectionOf(input.terminalCoalesce)
   const snapshot = sectionOf(input.terminalSnapshot)
+  const widthMeasure = sectionOf(input.terminalWidthMeasure)
   const keepAlive = sectionOf(input.socketKeepAlive)
   const stuck = sectionOf(input.stuckSession)
   const jobLimit = sectionOf(input.jobStreamLimit)
@@ -107,6 +109,9 @@ export function normalizeConfig(raw) {
     terminalSnapshot: {
       enabled: booleanOr(snapshot.enabled, DEFAULT_CONFIG.terminalSnapshot.enabled),
       budgetKiB: integerWithin(snapshot.budgetKiB, LIMITS.terminalSnapshot.budgetKiB, DEFAULT_CONFIG.terminalSnapshot.budgetKiB),
+    },
+    terminalWidthMeasure: {
+      enabled: booleanOr(widthMeasure.enabled, DEFAULT_CONFIG.terminalWidthMeasure.enabled),
     },
     socketKeepAlive: {
       enabled: booleanOr(keepAlive.enabled, DEFAULT_CONFIG.socketKeepAlive.enabled),

@@ -191,6 +191,14 @@ test('配置_终端快照_默认与边界', () => {
   assert.equal(normalizeConfig({ terminalSnapshot: { budgetKiB: 999999 } }).terminalSnapshot.budgetKiB, LIMITS.terminalSnapshot.budgetKiB.max)
 })
 
+// Given 终端字宽代理缺省或显式覆盖, When 归一化, Then 默认开启且仅接受布尔开关
+test('配置_终端字宽代理_默认与开关', () => {
+  assert.deepEqual(normalizeConfig(undefined).terminalWidthMeasure, { enabled: true })
+  assert.equal(normalizeConfig({ terminalWidthMeasure: { enabled: false } }).terminalWidthMeasure.enabled, false)
+  assert.equal(normalizeConfig({ terminalWidthMeasure: { enabled: 'off' } }).terminalWidthMeasure.enabled, true)
+  assert.deepEqual(normalizeConfig({ terminalWidthMeasure: { unknown: 1 } }).terminalWidthMeasure, { enabled: true })
+})
+
 // Given 旧版设置页把当时的默认值落盘, When 读取迁移, Then 旧默认值整节复写为当前默认值
 test('配置_版本迁移_旧默认值复写', () => {
   const legacy = {

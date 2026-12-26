@@ -46,6 +46,9 @@ const SETTINGS_SCHEMA = z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.terminalSnapshot.enabled).description('终端快照瘦身:切回终端时完整快照超过预算,把可视区外的滚动历史降为纯文本,可视区继续保留样式与光标位置'),
     budgetKiB: z.number().default(DEFAULT_CONFIG.terminalSnapshot.budgetKiB).description('完整快照预算(KiB);未超过预算时保持原样'),
   }).description('终端快照瘦身'),
+  terminalWidthMeasure: z.object({
+    enabled: z.boolean().default(DEFAULT_CONFIG.terminalWidthMeasure.enabled).description('终端字宽测量代理:虚拟化 xterm 测量元素的测量文本,冷字符在同源隐藏 iframe 镜像中测宽并按样式/文本跨实例复用;自定义字体或特殊排版自动回退原生测量'),
+  }).description('终端字宽测量代理'),
   socketKeepAlive: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.socketKeepAlive.enabled).description('会话流保活:空闲时向会话流连接发送无害帧,避免宿主短心跳把公网连接误判为失联'),
     intervalMs: z.number().default(DEFAULT_CONFIG.socketKeepAlive.intervalMs).description('保活帧间隔(毫秒)'),
@@ -120,7 +123,7 @@ const readConfig = (ctx, config) => {
   const settings = ctx.get('settings')
   const stored = settings !== undefined && typeof settings.get === 'function' ? settings.get(NAMESPACE) : undefined
   const known = stored !== null && typeof stored === 'object'
-    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
+    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
       .some((key) => stored[key] !== null && typeof stored[key] === 'object')
   return migrateConfig(known ? stored : unwrapVolatile(config))
 }

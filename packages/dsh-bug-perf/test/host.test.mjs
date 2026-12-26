@@ -439,6 +439,7 @@ test('宿主_Config默认值_与共享默认一致', () => {
   assert.equal(watchdog.cooldownMs, DEFAULT_CONFIG.terminalWatchdog.cooldownMs)
   assert.deepEqual(Config.dict.listSlim({}), DEFAULT_CONFIG.listSlim)
   assert.deepEqual(Config.dict.sessionWindow({}), DEFAULT_CONFIG.sessionWindow)
+  assert.deepEqual(Config.dict.terminalWidthMeasure({}), DEFAULT_CONFIG.terminalWidthMeasure)
   assert.deepEqual(Config.dict.diag({}), DEFAULT_CONFIG.diag)
   assert.equal(Config.dict.diag({}).enabled, false)
 })
