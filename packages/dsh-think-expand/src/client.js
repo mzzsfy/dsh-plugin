@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({
     const CLICK_RETRY_DELAY_MS = 150
     const CLICK_RETRY_LIMIT = 20
 
-    // ---- 模式开关:仅思考(默认) / 全部消息;值持久在 localStorage ----
+    // ---- 模式开关:仅思考(默认) / 跟随最新工具行;值持久在 localStorage ----
 
     const STORAGE_KEY = 'dsh-think-expand:expandAll'
     const STORAGE_ON = 'on'
@@ -90,12 +90,14 @@ window.__ModuleLoader__.load({
     function writeExpandAll(value) {
       try {
         window.localStorage.setItem(STORAGE_KEY, value ? STORAGE_ON : 'off')
+        return true
       } catch {
-        // 存储不可用时开关仅本次会话生效
+        return false
       }
     }
 
     let expandAll = readExpandAll()
+    let stored = true
 
     /* LOGIC-BEGIN */
     // 纯逻辑层:与 src/logic.mjs 同源实现,禁止只改其一。
@@ -148,9 +150,9 @@ window.__ModuleLoader__.load({
       return registry.current !== null && matchMark(registry.current, uid, text)
     }
 
-    // 标记以登记时文本为键(消哈希碰撞类),值携带行身份供命中判定。
+    // 同文不同行的意图互不覆盖；无行身份时才按文本登记。
     function putSeen(map, uid, seen) {
-      map.set(seen, { uid, seen })
+      map.set(uid ?? seen, { uid, seen })
       capMap(map)
     }
 
@@ -246,7 +248,7 @@ window.__ModuleLoader__.load({
               const currentIndex = findRow(registry, rows)
               const currentRow = currentIndex >= 0 ? rows[currentIndex] : null
               if (currentRow !== null && currentRow.expanded) actions.push({ index: currentIndex, kind: 'collapse' })
-              registry.marks.delete(registry.current.seen)
+              registry.marks.delete(registry.current.uid ?? registry.current.seen)
               registry.current = null
             }
           }
@@ -255,15 +257,14 @@ window.__ModuleLoader__.load({
 
       // 插件展开的行变为收起 → 手动收起,视为已读。同元素折叠写 uid 限定已读
       // (不拦同开头新回合行);元素定位丢失(宿主回合收尾重建行,uid 失配)时
-      // 额外写宽松已读(纯前缀命中),否则收起意图随 uid 失配永久丢失(FIND-RC2-2)。
+      // 改写宽松已读(纯前缀命中),否则收起意图随 uid 失配永久丢失(FIND-RC2-2)。
       // 闩锁仍在的收起不是用户操作(宿主重置折叠/点击未生效),保留 current 待重展开。
       if (registry.current !== null) {
         const index = findRow(registry, rows)
         const currentRow = index >= 0 ? rows[index] : null
         if (index < 0 || (currentRow !== null && !currentRow.expanded && !currentRow.plugged)) {
-          putSeen(registry.read, registry.current.uid, registry.current.seen)
-          if (index < 0) putSeen(registry.read, undefined, registry.current.seen)
-          registry.marks.delete(registry.current.seen)
+          putSeen(registry.read, index < 0 ? undefined : registry.current.uid, registry.current.seen)
+          registry.marks.delete(registry.current.uid ?? registry.current.seen)
           registry.current = null
         }
       }
@@ -314,7 +315,7 @@ window.__ModuleLoader__.load({
         const oldIsManual = findSeenKey(registry.manual, registry.current.uid, registry.current.seen) !== null
         const old = oldIndex >= 0 ? rows[oldIndex] : null
         if (!oldIsManual && old !== null && old.expanded) actions.push({ index: oldIndex, kind: 'collapse' })
-        registry.marks.delete(registry.current.seen)
+        registry.marks.delete(registry.current.uid ?? registry.current.seen)
         registry.current = null
       } else {
         // 正文未挂载时刚展开的行来不及登记 current,新行就已出现:按展开记录接管
@@ -352,9 +353,9 @@ window.__ModuleLoader__.load({
       if (uid !== undefined) capSet(registry.expanded.add(uid))
     }
 
-    // ---- 工具机:与思考机独立的第二状态机(展开全部消息模式) ----
+    // ---- 工具机:与思考机独立的第二状态机(跟随最新工具行) ----
 
-    // 行结构:{ uid, expandable, expanded, plugged, bodyText }。
+    // 行结构:{ uid, expandable, expanded, plugged, bodyText, manuallyCollapsed }。
     // 独立 registry/current/manual/read,与思考机互不读写;共享 seen 存取助手与
     // 容量上限。目标行 = 文档序最后一个可展开行(工具流 state 形态多样,不按
     // state 选行;preparing 行无官方 expandable 标记天然落选);至多一条工具行展开。
@@ -387,8 +388,12 @@ window.__ModuleLoader__.load({
       // 手动识别:已展开且无插件闩锁 → manual(永不干预);正文未挂载不识别。
       // 常规扫描不依赖 current 是否在场:用户手动行先于 current 判定登记,避免被
       // 末行目标收编后收起;首扫由 suppressManual 保持既存展开行中性。
-      if (options.suppressManual !== true) {
-        for (const row of rows) {
+      for (const [index, row] of rows.entries()) {
+        if (row.manuallyCollapsed) {
+          if (row.expandable && row.expanded) actions.push({ index, kind: 'collapse' })
+          continue
+        }
+        if (options.suppressManual !== true) {
           // 无 current 时缺 uid 的行无法与同文本目标区分,不登记为手动,避免误挡目标
           if (registry.current === null && row.uid === undefined) continue
           if (!row.expandable || !row.expanded || row.bodyText === '' || row.plugged) continue
@@ -408,7 +413,7 @@ window.__ModuleLoader__.load({
               const currentIndex = findRow(registry, rows)
               const currentRow = currentIndex >= 0 ? rows[currentIndex] : null
               if (currentRow !== null && currentRow.expanded) actions.push({ index: currentIndex, kind: 'collapse' })
-              registry.marks.delete(registry.current.seen)
+              registry.marks.delete(registry.current.uid ?? registry.current.seen)
               registry.current = null
             }
           }
@@ -420,8 +425,7 @@ window.__ModuleLoader__.load({
         const index = findRow(registry, rows)
         if (index < 0 || !rows[index].expandable || (!rows[index].expanded && !rows[index].plugged)) {
           putSeen(registry.read, registry.current.uid, registry.current.seen)
-          if (index < 0) putSeen(registry.read, undefined, registry.current.seen)
-          registry.marks.delete(registry.current.seen)
+          registry.marks.delete(registry.current.uid ?? registry.current.seen)
           registry.current = null
         }
       }
@@ -434,6 +438,7 @@ window.__ModuleLoader__.load({
       if (targetIndex < 0) return { actions }
       const target = rows[targetIndex]
 
+      if (target.manuallyCollapsed) return { actions }
       if (seenKey(registry.manual, target.uid, target.bodyText) !== null) return { actions }
       if (seenKey(registry.read, target.uid, target.bodyText) !== null) return { actions }
       if (isCurrentRow(target.uid, target.bodyText)) {
@@ -442,10 +447,10 @@ window.__ModuleLoader__.load({
         return { actions }
       }
 
-      // 插件展开过的目标行被收起(如回合收尾重建后):登记宽松已读,不强制重展开;
+      // 工具行只按身份登记收起，避免不同调用的相同标题互相遮挡。
       // 闩锁仍在说明宿主重置而非用户收起,继续走下方重展开
       if (!target.expanded && target.uid !== undefined && registry.expanded.has(target.uid) && !target.plugged) {
-        if (target.bodyText !== '') putSeen(registry.read, undefined, target.bodyText)
+        putSeen(registry.read, target.uid, target.bodyText)
         return { actions }
       }
 
@@ -455,7 +460,7 @@ window.__ModuleLoader__.load({
         const oldIsManual = seenKey(registry.manual, registry.current.uid, registry.current.seen) !== null
         const old = oldIndex >= 0 ? rows[oldIndex] : null
         if (!oldIsManual && old !== null && old.expanded) actions.push({ index: oldIndex, kind: 'collapse' })
-        registry.marks.delete(registry.current.seen)
+        registry.marks.delete(registry.current.uid ?? registry.current.seen)
         registry.current = null
       } else {
         // 正文未挂载时刚展开的行来不及登记 current,新行就已出现:按展开记录接管
@@ -481,8 +486,10 @@ window.__ModuleLoader__.load({
     // ---- DOM 控制器:识别行、执行展开/收起、MutationObserver 接线 ----
 
     let registry = createRegistry()
-    // 工具机登记表:与思考机独立,展开全部消息模式运行
+    // 工具机登记表:与思考机独立,开启工具跟随时运行
     let toolsRegistry = createToolsRegistry()
+    // 只有用户明确收起的意图可随调用跨元素存活；展开记录、闩锁和 current 只认元素。
+    const foldedToolKeys = new Map()
     let containerObserver = null
     let bodySentinel = null
     let observedContainer = null
@@ -567,10 +574,21 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    // 工具正文只取 bodyWrap,不读取折叠头的摘要;自定义 toolview 无 bodyWrap 时用
-    // 折叠头文本作行身份兜底(uid 优先,文本只服务重建后的前缀匹配)。
+    // 同一回合内按调用区分；只有单行节点可用流节点键代替调用标识。缺证据只认本元素。
+    function toolKeyOf(el, turn) {
+      const call = el.getAttribute('data-chat-call-id')
+      const node = el.getAttribute('data-chat-node-key')
+      if (observedSession?.trim() && turn?.trim()) {
+        if (call?.trim()) return JSON.stringify([observedSession, turn, 'call', call])
+        if (node?.trim() && !el.hasAttribute?.('data-chat-call-id')) return JSON.stringify([observedSession, turn, 'node', node])
+      }
+      return null
+    }
+
     function describeToolRow(el) {
       const head = findToolToggle(el)
+      const turn = el.closest('[' + ATTR_TURN + ']')?.getAttribute(ATTR_TURN) ?? el.getAttribute(ATTR_TURN)
+      const toolKey = toolKeyOf(el, turn)
       const body = head !== null ? el.querySelector(SELECTOR_TOOL_BODY) : null
       const bodyText = body !== null
         ? body.textContent || ''
@@ -579,7 +597,9 @@ window.__ModuleLoader__.load({
         el,
         head,
         uid: rowUid(el),
-        turn: el.closest('[' + ATTR_TURN + ']')?.getAttribute(ATTR_TURN) ?? el.getAttribute(ATTR_TURN),
+        toolKey,
+        manuallyCollapsed: foldedToolKeys.has(toolKey),
+        turn,
         expandable: head !== null,
         bodyText,
         expanded: head !== null && head.getAttribute(ATTR_EXPANDED) === 'true',
@@ -590,8 +610,8 @@ window.__ModuleLoader__.load({
     // 剥离 el 等控制器字段,保持 plan()/planTools() 纯度(单点定义防行结构加字段时漏改)
     const toLogicRows = (described) => described.map(({ uid, headable, state, bodyText, expanded, plugged }) =>
       ({ uid, headable, state, bodyText, expanded, plugged }))
-    const toToolLogicRows = (described) => described.map(({ uid, expandable, bodyText, expanded, plugged }) =>
-      ({ uid, expandable, bodyText, expanded, plugged }))
+    const toToolLogicRows = (described) => described.map(({ uid, expandable, bodyText, expanded, plugged, manuallyCollapsed }) =>
+      ({ uid, expandable, bodyText, expanded, plugged, manuallyCollapsed }))
 
     // 行集分发:思考机恒认思考行;工具机行根 = flowItem 全集 − 思考行根。
     // tool-call 节点按 [data-chat-call-id] 逐调用取行,覆盖工具树嵌套子调用与
@@ -868,6 +888,13 @@ window.__ModuleLoader__.load({
         if (row !== undefined) {
           const clicks = clicksFor(row)
           const pending = clicks.get(row.el)
+          if (clicks === toolClicks && row.toolKey !== null) {
+            if (row.expanded) capMap(foldedToolKeys.set(row.toolKey, true))
+            else {
+              foldedToolKeys.delete(row.toolKey)
+              toolsRegistry.read.delete(row.uid)
+            }
+          }
           if (rowHead.getAttribute(ATTR_EXPANDED) === 'false') userExpandedEls.add(row.el)
           else userExpandedEls.delete(row.el)
           lateToolOpens.delete(row.el)
@@ -1078,7 +1105,7 @@ window.__ModuleLoader__.load({
       }
       // 行决策已覆盖当前行集:消费首扫兜底,避免同一拍对同一行二次点击(切换抵消)
       if (described.some((row) => row.headable)) finalState.pending = false
-      // 工具机与思考机并行(独立 registry/独立目标行),仅全部消息模式运行
+      // 工具机与思考机并行(独立 registry/独立目标行),仅开启工具跟随时运行
       if (expandAll) {
         const tools = collectToolRows(container)
         // 用户手动收起过程组的回合:工具行不参与决策;最新工具行属于 manual 时整机跳过,
@@ -1087,7 +1114,7 @@ window.__ModuleLoader__.load({
         const usableTools = latestTool !== undefined && manualTurns.has(String(latestTool.turn ?? ''))
           ? []
           : tools.filter((row) => !manualTurns.has(String(row.turn ?? '')))
-        const toolForeign = usableTools.filter((row) => !row.plugged && !neutralExpandedEls.has(row.el) && !userExpandedEls.has(row.el)
+        const toolForeign = usableTools.filter((row) => !row.manuallyCollapsed && !row.plugged && !neutralExpandedEls.has(row.el) && !userExpandedEls.has(row.el)
           && !(toolsRegistry.current !== null && toolsRegistry.current.uid === row.uid)
           && !(row.uid !== undefined && toolsRegistry.expanded.has(row.uid))
           && findSeenKey(toolsRegistry.manual, row.uid, row.bodyText) === null)
@@ -1167,7 +1194,7 @@ window.__ModuleLoader__.load({
           }
         }
       }
-      // 工具机 final:仅全部消息模式参与,目标为最后一个可展开工具行
+      // 工具机 final:仅开启工具跟随时参与,目标为最后一个可展开工具行
       if (expandAll && toolsFinalState.pending) {
         const tools = collectToolRows(container)
         const latestTool = tools.at(-1)
@@ -1290,7 +1317,7 @@ window.__ModuleLoader__.load({
         ? [] : plan(registry, toLogicRows(described), { suppressManual: true }).actions
       for (const action of actions) applyAction(described, action)
       if (described.some((row) => row.headable)) finalState.pending = false
-      // 工具机首扫同抑制(仅全部消息模式)
+      // 工具机首扫同抑制(仅开启工具跟随时)
       if (expandAll) {
         const tools = collectToolRows(container)
         for (const row of tools) {
@@ -1300,7 +1327,7 @@ window.__ModuleLoader__.load({
         const usableTools = latestTool !== undefined && manualTurns.has(String(latestTool.turn ?? ''))
           ? []
           : tools.filter((row) => !manualTurns.has(String(row.turn ?? '')))
-        const toolsBlocked = hasForeignExpandedRow(usableTools, (row) => row.expandable)
+        const toolsBlocked = hasForeignExpandedRow(usableTools, (row) => row.expandable && !row.manuallyCollapsed)
         const toolActions = toolsBlocked || toolClicks.size > 0 || rowDecisionsBlocked(container, usableTools)
           ? [] : planTools(toolsRegistry, toToolLogicRows(usableTools), { suppressManual: true }).actions
         applyToolActions(usableTools, toolActions)
@@ -1313,7 +1340,7 @@ window.__ModuleLoader__.load({
     function setMode(value) {
       if (!isActive(slot) || expandAll === value) return
       expandAll = value
-      writeExpandAll(value)
+      stored = writeExpandAll(value)
       const container = observedContainer
       if (container === null || !container.isConnected) return
       for (const [el, pending] of toolClicks) {
@@ -1338,7 +1365,7 @@ window.__ModuleLoader__.load({
           pluginExpandedEls.delete(row.el)
           toolsRegistry.expanded.delete(row.uid)
         }
-        if (toolsRegistry.current !== null) toolsRegistry.marks.delete(toolsRegistry.current.seen)
+        if (current !== null) toolsRegistry.marks.delete(current.uid ?? current.seen)
         toolsRegistry.current = null
         toolsFinalState.pending = false
         toolsFinalState.awaitRegister = false
@@ -1385,6 +1412,7 @@ window.__ModuleLoader__.load({
       containerObserver = null
       observeDisclosureIntents(observedContainer, false)
       observedContainer = null
+      foldedToolKeys.clear()
       finalState.el = null
       toolsFinalState.el = null
     }
@@ -1402,7 +1430,7 @@ window.__ModuleLoader__.load({
       return owner
     }
 
-    // ---- 设置卡片:「插件」设置页折叠卡 + 全部消息开关(实时生效,持久 localStorage) ----
+    // ---- 设置卡片:「插件」设置页折叠卡 + 工具跟随开关 ----
 
     // 包局部视觉 token(plugin-ui-design L1):值只引用宿主语义别名,不写字面 fallback
     const CARD_CSS = [
@@ -1461,7 +1489,7 @@ window.__ModuleLoader__.load({
 
     function ExpandAllPanel() {
       const [open, setOpen] = useState(false)
-      const [checked, setChecked] = useState(() => readExpandAll())
+      const [checked, setChecked] = useState(() => expandAll)
       const onToggle = useCallback((event) => {
         setChecked(event.target.checked)
         setMode(event.target.checked)
@@ -1473,7 +1501,7 @@ window.__ModuleLoader__.load({
         },
         React.createElement('span', { className: 'te-card__head-text' },
           React.createElement('span', { className: 'te-card__name' }, '思考自动展开'),
-          React.createElement('span', { className: 'te-card__description' }, '流式思考自动展开;开启后自动展开全部折叠消息')),
+          React.createElement('span', { className: 'te-card__description' }, '自动展开最新思考，可同时跟随最新工具行。')),
         React.createElement('span', { className: 'te-card__chevron', 'aria-hidden': 'true' },
           React.createElement('svg', { width: 14, height: 14, viewBox: '0 0 14 14', fill: 'none' },
             React.createElement('path', {
@@ -1482,13 +1510,14 @@ window.__ModuleLoader__.load({
             })))),
         open && React.createElement('div', { className: 'te-card__body' },
           React.createElement('div', { className: 'te-card__row' },
-            React.createElement('span', { className: 'te-card__row-label' }, '展开全部消息'),
+            React.createElement('span', { className: 'te-card__row-label' }, '跟随最新工具行'),
             React.createElement('label', { className: 'te-switch' },
-              React.createElement('input', { type: 'checkbox', checked, onChange: onToggle }),
+              React.createElement('input', { type: 'checkbox', 'aria-label': '跟随最新工具行', checked, onChange: onToggle }),
               React.createElement('span', { className: 'te-switch__track' },
                 React.createElement('span', { className: 'te-switch__thumb' })),
               React.createElement('span', { className: 'te-switch__label' }, '启用'))),
-          React.createElement('p', { className: 'te-card__hint' }, '关闭时只自动展开思考块;开关值保存在本机浏览器,刷新后保持。'),
+          React.createElement('p', { className: 'te-card__hint' }, '只跟随最后一条可展开的工具行，不收起你手动展开的行。关闭后仍自动展开思考。'),
+          !stored && React.createElement('p', { className: 'te-card__hint', role: 'status' }, '浏览器未能保存设置，本次更改仅在当前页面生效。'),
         ))
     }
 

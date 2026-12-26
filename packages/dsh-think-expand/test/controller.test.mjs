@@ -222,8 +222,144 @@ function fixture(mode = false, deferredClick = false) {
   const clickProc = proc => listeners.get('click')?.({ target: { closest: selector => selector === '[data-turn-process]' || selector === '[aria-expanded="true"]' ? proc : null } })
   const manualFold = proc => { clickProc(proc); proc.open = false; notify() }
   const manualUnfold = proc => { clickProc(proc); proc.open = true; notify() }
-  return { add, addCustomTool, runTimerBatch, runFrameBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
+  const settings = () => walk(panel())
+  return { settings, add, addCustomTool, runTimerBatch, runFrameBatch, switchSession, viewports, conversation, addProcess, clickProc, manualFold, manualUnfold, flush, toggle, manualClick, keyboardToggle, notify, mount, evaluate, rows, processes, observers, timers, frames, scroll, storage, window }
 }
+
+function keyedTool(f, custom, { turn = '1', flowKey = 'flow', callId, text = '同文' } = {}) {
+  const item = custom ? f.addCustomTool(text, false, turn) : f.add('others', text, false, turn)
+  const flowAttr = item.flow.getAttribute
+  item.flow.getAttribute = key => key === 'data-chat-node-key' ? flowKey : key === 'data-chat-call-id' && !custom ? callId ?? null : flowAttr(key)
+  if (!custom) return item
+  const callAttr = item.root.el.getAttribute
+  item.root.el.getAttribute = key => key === 'data-chat-call-id' ? callId ?? null : callAttr(key)
+  return item.root
+}
+
+for (const custom of [false, true]) {
+  const kind = custom ? '自定义工具' : '普通工具'
+  test(`THINK-04 ${kind}已手动收起，宿主重建默认展开不代表用户重新打开`, () => {
+    const f = fixture(true)
+    const first = keyedTool(f, custom, { callId: 'call' })
+    f.mount(); f.flush()
+    f.manualClick(first); f.flush()
+    f.rows.splice(0, 1)
+    const rebuilt = keyedTool(f, custom, { callId: 'call' })
+    rebuilt.open = true
+    f.notify(); f.flush()
+    assert.deepEqual([rebuilt.open, rebuilt.clicks], [false, 1])
+    f.manualClick(rebuilt); f.flush()
+    assert.deepEqual([rebuilt.open, rebuilt.clicks], [true, 2])
+    const newer = keyedTool(f, custom, { callId: 'other' })
+    f.flush()
+    assert.deepEqual([rebuilt.open, newer.open], [true, true])
+  })
+
+  test(`THINK-04 ${kind}未手动收起，宿主重建默认收起仍跟随最新一行`, () => {
+    const f = fixture(true)
+    const first = keyedTool(f, custom, { callId: 'call' })
+    f.mount(); f.flush()
+    assert.equal(first.open, true)
+    f.rows.splice(0, 1)
+    const rebuilt = keyedTool(f, custom, { callId: 'call' })
+    f.flush()
+    assert.deepEqual([rebuilt.open, rebuilt.clicks], [true, 1])
+    const newer = keyedTool(f, custom, { callId: 'other' })
+    f.flush()
+    assert.deepEqual([rebuilt.open, newer.open], [false, true])
+  })
+
+  test(`THINK-04 ${kind}同回合换节点保留手动收起，用户仍可重开`, () => {
+    const f = fixture(true)
+    const first = keyedTool(f, custom, { callId: 'call' })
+    f.mount(); f.flush()
+    assert.equal(first.open, true)
+    f.manualClick(first); f.flush()
+    f.rows.splice(0, 1)
+    const rebuilt = keyedTool(f, custom, { callId: 'call', text: '结果已更新' })
+    f.flush()
+    assert.equal(rebuilt.open, false)
+    f.manualClick(rebuilt); f.flush()
+    assert.equal(rebuilt.open, true)
+    const newest = keyedTool(f, custom, { callId: 'other' })
+    f.flush()
+    assert.deepEqual([rebuilt.open, newest.open], [true, true])
+  })
+
+  test(`THINK-04 ${kind}不同调用、回合、会话或无可靠键，不按同文误挡`, () => {
+    for (const next of [{ callId: 'other' }, { turn: '2' }, { switch: true }, { callId: '', flowKey: '' }]) {
+      const f = fixture(true)
+      const first = keyedTool(f, custom, { callId: 'call' })
+      f.mount(); f.flush()
+      f.manualClick(first); f.flush()
+      f.rows.splice(0, 1)
+      if (next.switch) f.switchSession()
+      const rebuilt = keyedTool(f, custom, { callId: 'call', ...next })
+      f.flush()
+      assert.equal(rebuilt.open, true, JSON.stringify(next))
+    }
+  })
+}
+
+test('THINK-04 无调用标识的普通行按节点键保留键盘收起，同文新节点仍跟随', () => {
+  const f = fixture(true)
+  const first = keyedTool(f, false)
+  f.mount(); f.flush()
+  f.keyboardToggle(first); f.flush()
+  f.rows.splice(0, 1)
+  const rebuilt = keyedTool(f, false)
+  f.flush()
+  assert.equal(rebuilt.open, false)
+  const other = keyedTool(f, false, { flowKey: 'other' })
+  f.flush()
+  assert.equal(other.open, true)
+})
+
+test('THINK-04 同会话仅容器重挂，换节点后仍尊重上次手动收起', () => {
+  const f = fixture(true)
+  const first = keyedTool(f, true, { callId: 'call' })
+  f.mount(); f.flush()
+  f.manualClick(first); f.flush()
+  detachContainer(f); f.flush()
+  f.rows.splice(0, 1)
+  const rebuilt = keyedTool(f, true, { callId: 'call' })
+  f.viewports.push({ ...f.scroll, isConnected: true }); f.notify(); f.flush()
+  assert.equal(rebuilt.open, false)
+})
+
+test('THINK-01 旧偏好继续生效，开关名称对应最新工具，不展开全部行', () => {
+  const f = fixture(true)
+  const first = f.add('others', '较早')
+  const last = f.add('others', '较晚')
+  f.mount()
+  f.flush()
+  const input = f.settings().find(n => n.type === 'input')
+  assert.equal(input.props.checked, true)
+  assert.equal(input.props['aria-label'], '跟随最新工具行')
+  assert.ok(f.settings().some(n => n.children.includes('跟随最新工具行')))
+  assert.deepEqual([first.open, last.open], [false, true])
+  f.toggle(false)
+  assert.equal(last.open, false)
+  assert.equal(f.storage.get('dsh-think-expand:expandAll'), 'off')
+})
+
+test('THINK-03 存储失败后重开面板按本页实际模式显示，恢复写入再持久化', () => {
+  const f = fixture()
+  f.mount()
+  const storage = f.window.localStorage
+  const save = storage.setItem
+  storage.setItem = () => { throw Error('disabled') }
+  f.toggle(true)
+  const row = f.add('others', '最新工具')
+  f.flush()
+  assert.equal(row.open, true)
+  assert.equal(f.settings().find(n => n.type === 'input').props.checked, true)
+  assert.ok(f.settings().some(n => n.props.role === 'status'))
+  storage.setItem = save
+  f.toggle(false)
+  assert.equal(f.settings().some(n => n.props.role === 'status'), false)
+  assert.equal(f.storage.get('dsh-think-expand:expandAll'), 'off')
+})
 
 test('Given 子 agent 侧栏的滚动节点排在主视图之前 When 扫描 Then 仅主视图展开', () => {
   const f = fixture()

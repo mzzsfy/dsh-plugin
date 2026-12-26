@@ -43,9 +43,9 @@ export function capMap(map, cap = SEEN_MAP_CAP) {
   return map
 }
 
-// 标记以登记时文本为键(消哈希碰撞类),值携带行身份供命中判定。
+// 同文不同行的意图互不覆盖；无行身份时才按文本登记。
 export function putSeen(map, uid, seen) {
-  map.set(seen, { uid, seen })
+  map.set(uid ?? seen, { uid, seen })
   capMap(map)
 }
 
@@ -141,7 +141,7 @@ export function plan(registry, rows, options = {}) {
           const currentIndex = findRow(registry, rows)
           const currentRow = currentIndex >= 0 ? rows[currentIndex] : null
           if (currentRow !== null && currentRow.expanded) actions.push({ index: currentIndex, kind: 'collapse' })
-          registry.marks.delete(registry.current.seen)
+          registry.marks.delete(registry.current.uid ?? registry.current.seen)
           registry.current = null
         }
       }
@@ -150,15 +150,14 @@ export function plan(registry, rows, options = {}) {
 
   // 插件展开的行变为收起 → 手动收起,视为已读。同元素折叠写 uid 限定已读
   // (不拦同开头新回合行);元素定位丢失(宿主回合收尾重建行,uid 失配)时
-  // 额外写宽松已读(纯前缀命中),否则收起意图随 uid 失配永久丢失(FIND-RC2-2)。
+  // 改写宽松已读(纯前缀命中),否则收起意图随 uid 失配永久丢失(FIND-RC2-2)。
   // 闩锁仍在的收起不是用户操作(宿主重置折叠/点击未生效),保留 current 待重展开。
   if (registry.current !== null) {
     const index = findRow(registry, rows)
     const currentRow = index >= 0 ? rows[index] : null
     if (index < 0 || (currentRow !== null && !currentRow.expanded && !currentRow.plugged)) {
-      putSeen(registry.read, registry.current.uid, registry.current.seen)
-      if (index < 0) putSeen(registry.read, undefined, registry.current.seen)
-      registry.marks.delete(registry.current.seen)
+      putSeen(registry.read, index < 0 ? undefined : registry.current.uid, registry.current.seen)
+      registry.marks.delete(registry.current.uid ?? registry.current.seen)
       registry.current = null
     }
   }
@@ -209,7 +208,7 @@ export function plan(registry, rows, options = {}) {
     const oldIsManual = findSeenKey(registry.manual, registry.current.uid, registry.current.seen) !== null
     const old = oldIndex >= 0 ? rows[oldIndex] : null
     if (!oldIsManual && old !== null && old.expanded) actions.push({ index: oldIndex, kind: 'collapse' })
-    registry.marks.delete(registry.current.seen)
+    registry.marks.delete(registry.current.uid ?? registry.current.seen)
     registry.current = null
   } else {
     // 正文未挂载时刚展开的行来不及登记 current,新行就已出现:按展开记录接管
@@ -247,9 +246,9 @@ export function registerCurrent(registry, uid, seen) {
   if (uid !== undefined) capSet(registry.expanded.add(uid))
 }
 
-// ---- 工具机:与思考机独立的第二状态机(展开全部消息模式) ----
+// ---- 工具机:与思考机独立的第二状态机(跟随最新工具行) ----
 
-// 行结构:{ uid, expandable, expanded, plugged, bodyText }。
+// 行结构:{ uid, expandable, expanded, plugged, bodyText, manuallyCollapsed }。
 // 独立 registry/current/manual/read,与思考机互不读写;共享 seen 存取助手与
 // 容量上限。目标行 = 文档序最后一个可展开行(工具流 state 形态多样,不按
 // state 选行;preparing 行无官方 expandable 标记天然落选);至多一条工具行展开。
@@ -282,8 +281,12 @@ export function planTools(registry, rows, options = {}) {
   // 手动识别:已展开且无插件闩锁 → manual(永不干预);正文未挂载不识别。
   // 常规扫描不依赖 current 是否在场:用户手动行先于 current 判定登记,避免被
   // 末行目标收编后收起;首扫由 suppressManual 保持既存展开行中性。
-  if (options.suppressManual !== true) {
-    for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
+    if (row.manuallyCollapsed) {
+      if (row.expandable && row.expanded) actions.push({ index, kind: 'collapse' })
+      continue
+    }
+    if (options.suppressManual !== true) {
       // 无 current 时缺 uid 的行无法与同文本目标区分,不登记为手动,避免误挡目标
       if (registry.current === null && row.uid === undefined) continue
       if (!row.expandable || !row.expanded || row.bodyText === '' || row.plugged) continue
@@ -303,7 +306,7 @@ export function planTools(registry, rows, options = {}) {
           const currentIndex = findRow(registry, rows)
           const currentRow = currentIndex >= 0 ? rows[currentIndex] : null
           if (currentRow !== null && currentRow.expanded) actions.push({ index: currentIndex, kind: 'collapse' })
-          registry.marks.delete(registry.current.seen)
+          registry.marks.delete(registry.current.uid ?? registry.current.seen)
           registry.current = null
         }
       }
@@ -315,8 +318,7 @@ export function planTools(registry, rows, options = {}) {
     const index = findRow(registry, rows)
     if (index < 0 || !rows[index].expandable || (!rows[index].expanded && !rows[index].plugged)) {
       putSeen(registry.read, registry.current.uid, registry.current.seen)
-      if (index < 0) putSeen(registry.read, undefined, registry.current.seen)
-      registry.marks.delete(registry.current.seen)
+      registry.marks.delete(registry.current.uid ?? registry.current.seen)
       registry.current = null
     }
   }
@@ -329,6 +331,7 @@ export function planTools(registry, rows, options = {}) {
   if (targetIndex < 0) return { actions }
   const target = rows[targetIndex]
 
+  if (target.manuallyCollapsed) return { actions }
   if (seenKey(registry.manual, target.uid, target.bodyText) !== null) return { actions }
   if (seenKey(registry.read, target.uid, target.bodyText) !== null) return { actions }
   if (isCurrentRow(target.uid, target.bodyText)) {
@@ -337,10 +340,10 @@ export function planTools(registry, rows, options = {}) {
     return { actions }
   }
 
-  // 插件展开过的目标行被收起(如回合收尾重建后):登记宽松已读,不强制重展开;
+  // 工具行只按身份登记收起，避免不同调用的相同标题互相遮挡。
   // 闩锁仍在说明宿主重置而非用户收起,继续走下方重展开
   if (!target.expanded && target.uid !== undefined && registry.expanded.has(target.uid) && !target.plugged) {
-    if (target.bodyText !== '') putSeen(registry.read, undefined, target.bodyText)
+    putSeen(registry.read, target.uid, target.bodyText)
     return { actions }
   }
 
@@ -350,7 +353,7 @@ export function planTools(registry, rows, options = {}) {
     const oldIsManual = seenKey(registry.manual, registry.current.uid, registry.current.seen) !== null
     const old = oldIndex >= 0 ? rows[oldIndex] : null
     if (!oldIsManual && old !== null && old.expanded) actions.push({ index: oldIndex, kind: 'collapse' })
-    registry.marks.delete(registry.current.seen)
+    registry.marks.delete(registry.current.uid ?? registry.current.seen)
     registry.current = null
   } else {
     // 正文未挂载时刚展开的行来不及登记 current,新行就已出现:按展开记录接管
