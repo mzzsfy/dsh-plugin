@@ -26,16 +26,22 @@ async function scenario(options = {}) {
   return { host, plugin }
 }
 
-// 目标服务监听在所有网卡上, 使「远端地址」可用本机回环 IPv4 字面量代表
+// 仅在回环上模拟显式目标主机，不向其他网卡开放测试端口。
 async function startReachableTarget(body) {
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/plain' })
     res.end(body + ':' + (req.headers['x-probe'] ?? ''))
   })
-  server.listen(0, '0.0.0.0')
+  server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   cleanup.push(() => new Promise((resolve) => server.close(resolve)))
   return server.address().port
+}
+
+async function closedPort() {
+  const target = await startTarget(() => {})
+  await target.stop()
+  return target.port
 }
 
 function request(host, path, options = {}) {
@@ -147,8 +153,8 @@ test('Given 目标主机变更 When PATCH Then 路由重挂且新目标生效', 
 
 test('Given 远端目标的端口不可达 When 探活与访问 Then 报离线并回网关错误页', { timeout: 30 * 1000 }, async () => {
   const { host, plugin } = await scenario({ connectTimeoutMs: 1500 })
-  // 198.51.100.0/24 是保留文档网段, 本机必然不可达, 用来代表「对端设备离线」
-  const opened = await open(plugin, { name: 'down', targetPort: 65000, targetHost: '198.51.100.7' })
+  const port = await closedPort()
+  const opened = await open(plugin, { name: 'down', targetPort: port, targetHost: '127.0.0.1' })
   assert.equal(opened.ok, true)
   const probed = await callTool(plugin, { action: 'list', options: { refresh: true } })
   const row = probed.tunnels.find((item) => item.name === 'down')
@@ -159,7 +165,7 @@ test('Given 远端目标的端口不可达 When 探活与访问 Then 报离线�
   assert.doesNotMatch(json.body, /socket hang up|ECONNREFUSED/, '对外文案不应泄漏 Node 原始错误串')
   const page = await request(host, '/p/down/', { headers: { accept: 'text/html' } })
   assert.ok([502, 504].includes(page.status))
-  assert.match(page.body, /198\.51\.100\.7:65000/, '错误页要点明目标主机与端口')
+  assert.ok(page.body.includes(`127.0.0.1:${port}`), '错误页要点明目标主机与端口')
 })
 
 test('Given 探活带主机 When 调用 probePort Then 按该主机判定', async () => {
@@ -168,7 +174,7 @@ test('Given 探活带主机 When 调用 probePort Then 按该主机判定', asyn
   const reachable = await callTool(plugin, { action: 'probe', port, options: { host: '127.0.0.1' } })
   assert.equal(reachable.ok, true)
   assert.equal(reachable.listening, true)
-  const refused = await callTool(plugin, { action: 'probe', port: 65000, options: { host: '198.51.100.7' } })
+  const refused = await callTool(plugin, { action: 'probe', port: await closedPort(), options: { host: '127.0.0.1' } })
   assert.equal(refused.ok, true)
   assert.equal(refused.listening, false)
 })

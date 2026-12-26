@@ -1,11 +1,15 @@
 // 统一入口工具 BDD: 单工具 tunnel, 顶层 action/name/port/options, 动作专属选项收进 options;
 // 非法 action 由宿主参数校验拒绝, 输出经 render 序列化为 JSON 文本。
 // 规格: docs/设计-隧道工具入口.md。
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { FakeHost, startTarget } from './support/fake-host.mjs'
 import { applyPlugin, toolOf } from './support/plugin.mjs'
+
+// 插件首次加载时会缓存 promisify(execFile)，在动态加载前替换，禁止读取本机监听表。
+const unavailable = mock.fn((_file, _args, _options, done) => done(new Error('fixture: unavailable')))
+mock.module('node:child_process', { namedExports: { execFile: unavailable } })
 
 const cleanup = []
 test.after(async () => {
@@ -94,12 +98,11 @@ test('Given logs 带 query When 合法 Then 过滤生效, 非法字段与档位�
 test('Given ports When 当前平台不支持 Then 返回 supported=false 且空列表', async () => {
   const { plugin } = await scenario()
   const outcome = await call(plugin, { action: 'ports' })
-  assert.equal(typeof outcome.supported, 'boolean')
-  if (outcome.supported !== true) {
-    assert.deepEqual(outcome.items, [])
-    assert.equal(outcome.truncated, false)
-    assert.equal(typeof outcome.reason, 'string')
-  }
+  assert.ok(unavailable.mock.callCount() > 0)
+  assert.equal(outcome.supported, false)
+  assert.deepEqual(outcome.items, [])
+  assert.equal(outcome.truncated, false)
+  assert.equal(typeof outcome.reason, 'string')
 })
 
 test('Given 工具输出 When render Then 为单个 JSON 文本块', async () => {

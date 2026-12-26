@@ -1,6 +1,6 @@
 // client.js 渲染替身:把 __ModuleLoader__ 注册的卡片在无 DOM 环境物化为
 // { tag, props, children } 树。仅覆盖本包用到的 React 子集(createElement /
-// useState / useEffect 一次)与点击重渲染,用于锁定「行可展开、悬停有描述」
+// useState / 单个带依赖的 useEffect)与点击重渲染,用于锁定「行可展开、悬停有描述」
 // 的可见行为,不引入 React 依赖。
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -20,8 +20,8 @@ function walk(node, visit) {
   for (const child of node.children) walk(child, visit)
 }
 
-export async function renderToolGateCard(state) {
-  const hooks = { values: [], index: 0, effect: undefined, effectRan: false }
+export async function renderToolGateCard(state, fetch = async () => ({ ok: true, json: async () => state })) {
+  const hooks = { values: [], index: 0 }
   let registered
   let tree
   const paint = () => {
@@ -41,8 +41,11 @@ export async function renderToolGateCard(state) {
       }
       return [hooks.values[index], set]
     },
-    useEffect(effect) {
-      hooks.effect ??= effect
+    useEffect(effect, deps) {
+      if (hooks.deps && deps.every((value, index) => value === hooks.deps[index])) return
+      hooks.deps = deps
+      hooks.cleanup?.()
+      hooks.cleanup = effect()
     },
   }
   const requireStub = (name) => {
@@ -51,7 +54,7 @@ export async function renderToolGateCard(state) {
   }
   const sandbox = {
     window: { __ModuleLoader__: { load: ({ factory }) => { registered = { module: factory(requireStub) } } } },
-    fetch: async () => ({ ok: true, json: async () => state }),
+    fetch,
     setTimeout,
   }
   vm.runInNewContext(readFileSync(CLIENT_PATH, 'utf8'), sandbox, { filename: CLIENT_PATH })
@@ -66,8 +69,6 @@ export async function renderToolGateCard(state) {
   })
   registered.renderer = slots[0].renderer
   paint()
-  hooks.effect()
-  hooks.effectRan = true
   // fetch → json → setState 全部落定后再取树
   for (let round = 0; round < 3; round += 1) await new Promise((resolve) => setImmediate(resolve))
   paint()

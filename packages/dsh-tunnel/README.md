@@ -61,7 +61,7 @@
 - 底部状态条: 有启用隧道时出现在窗口最底部(宿主 `shell.bottom`), 固定单行。单条显示名称与开放时长, 多条显示「隧道 N 条运行中」;有超过 24 小时未关的追加警示文案。悬停可看全部地址。点击左侧摘要, 打开与设置分区同一套内容的内嵌管理弹窗(创建/编辑/停用/删除);右侧「停止」一键停止全部隧道——只停用不删除, 条目、目标端口与统计保留, 可在设置分区逐条重新启用;已建立的 WebSocket 会断开, 进行中的 HTTP 响应继续到结束, 之后回落宿主。停用隧道不计入;超过 24 小时未关时,单条时长用警示色、多条追加「有隧道开放超过 24 小时」。无隧道、加载中或旧宿主无该槽时不渲染, 不占高度。
 - 状态条落点(`statusBarPosition`): 宿主 `shell.bottom` 是独占 single 槽, 同一优先级再注册会直接抛错, 本包以非默认优先级注册。偏好 `bottom`(默认)占底栏;偏好 `float` 时撤下底栏注册, 改挂 `shell.overlay` 的左下角胶囊(窄屏 <768px 铺成贴底条), 胶囊可拖动、落点存 localStorage、越界自动收回视口, 点击同样打开内嵌管理弹窗并保留「停止」, 从而把底栏让给其它插件。想让回底栏时先探测底栏是否空着, 被占用则继续悬浮, 不抢占。悬浮态才订阅总线判偏好变化;底栏态只在激活时读一次偏好, 请求节奏与改动前一致。
 - ai: 单一入口 `tunnel(action, name?, port?, limit?, query?, options?)`,action 取 `open(port, name?, options.entry?, options.host?)` / `list(options.refresh?)` / `ports(limit?, options.refresh?)` / `probe(port, options.host?)` / `update(name, options.patch?)` / `close(name)` / `logs(name?, limit?, query?)`;查询条件用 URL 串(如 `status=errors&minMs=200&detail=1`)。「允许 ai 使用」关闭即向 ai 注销工具, GUI/REST 不受影响。
-- 自动命名: 省略 `name` 时服务端生成 `app-<port>`, 冲突自动加 `-2`;显式重名返回 400。
+- 省略 `name` 时服务端生成 `app-<port>`，冲突自动加 `-2`。已激活的同名隧道拒绝重复创建；未激活时，同名 `open` 按新参数设置目标和入口，不等同于「启用」。
 - 访问地址: path 为同源 `/p/<name>/`;subdomain 按当前域名派生 `<name>.<域名>`, IP/localhost 访问退回 `<name>.localhost` 并标注仅本机。
 - 状态: 停用 > 路由错误 > 健康探测(在线/离线) > 未检测;健康探测为目标主机 TCP 500ms(本机走 `localhost`, 远端按 IP/主机名), 缓存 3s, 不做 HTTP/title 探测。
 - 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetHost/targetPort/entry/enabled/createdAt/autoStoppedAt`;旧盘缺少 `targetHost` 按本机处理;运行期统计(请求数/错误数/最近访问)不落盘;请求日志默认只在内存, 显式开启 `requestLogFile` 后追加到 `requests.log`。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504;对外错误文案收敛成中文说明(如「目标端口没有服务在监听」「目标连接被重置」), Node 原始错误串只进请求日志。自代理环只对回环/本机字面量上的宿主端口判定, 其它设备恰好同号端口不受影响。
@@ -69,12 +69,13 @@
 ## 空闲自动停用
 
 - 全局阈值 `idleStopMinutes`(默认 10, 0 关闭, 上限 1440):任一条活动隧道连续该分钟数没有任何请求, 即自动软停用(保留行与目标端口, 关掉路由并断开该隧道的 upgrade 连接)。阈值不变且无在途请求时, 停用延迟 = 阈值 + 至多一个扫描粒度(30s);调低阈值时, 已空闲超过新阈值的隧道在下一次扫描即停用。
-- 计时口径是「最近一次请求开始」:HTTP 请求与 WS 握手都算;进行中的 HTTP 转发(下载、SSE 长流)算使用中, 不会在传输途中被停用;WS 长连接本身不算, 停用时一并回收——忘关的标签页会维持空闲 WS, 算进去就永远停不下来。
-- 自动停用写盘为 `enabled:false` + `autoStoppedAt`, 跨重启保持停用;GUI 行内标「空闲自动停用」, 与手动停用可区分;重新启用或编辑该行即清除原因并从当前时刻重新计时。
+- 每次开始转发 HTTP 请求或处理 WebSocket 握手时重新计时。在途 HTTP（下载、SSE）暂缓停用；传输结束不重新计时，若已超时，下次扫描即可停用。仅收发 WebSocket 帧（包括心跳）不续期，即使正在通信也会在停用时断开。
+- 停用保留配置，写盘成功后以 `enabled:false` 和 `autoStoppedAt` 跨重启保持停用。设置中标「空闲自动停用」，重新启用或编辑该行会清除原因并重新计时。
+- **写盘失败**：运行期操作不回滚，列表和修改结果带 `persistenceWarning`。即使当前已停用或删除，重启仍可能按旧表重新开放。先检查数据目录写权限与空间，再保存一次隧道条目变更；仅刷新列表或保存空闲偏好不会重写隧道表。整表写入成功后警告消失。
 - 启动恢复时以激活时刻为计时起点:不因旧盘数据在启动瞬间误停正在用的隧道;每次重启最多再给一个阈值, 旧空闲时长不继承, 不会变成永久开放。
 - 阈值缺失或损坏(配置被改坏、旧形态)回退默认 10 而不是 0:关闭必须显式选择。
-- GUI: 设置 > 穿透隧道「空闲自动停用」卡片, 开关 + 分钟数, 保存即时生效;有隧道时列表头显示当前策略(`空闲 10 分钟自动停用` / `空闲停用已关闭`), 空列表只显示条数。
-- ai: `tunnel(action='open')` 返回值带 `idleStopMinutes`;`tunnel(action='list')` 行带 `lastAccessAt` 与 `autoStoppedAt`;需要继续访问时重新 open 同名隧道即可恢复。
+- GUI：设置 → 穿透隧道 → 空闲自动停用。标题显示上次读取的策略，开关和分钟数是草稿，保存成功才生效。读取失败请刷新核对。关闭策略不会重新启用已停用的隧道。
+- 保留原目标和入口恢复访问：点该行「启用」，或调用 `tunnel`，参数 `{"action":"update","name":"app","options":{"patch":{"enabled":true}}}`，把 `app` 换成原名。`open` 省略主机和入口时回到本机和 `path`；`close` 删除条目。`open` 返回 `idleStopMinutes`，`list` 行带 `lastAccessAt` 和 `autoStoppedAt`。
 
 ## 请求日志
 
@@ -96,7 +97,7 @@
 - `GET /api/tunnel/status` → `{ui,total,lanOrigin}`(`ui` 含 `aiTools/requestLogLimit/requestLogConsole/requestLogFile/idleStopMinutes/statusBarPosition`)
 - `POST /api/tunnel/ui-settings` 请求体 `{aiTools?}` / `{requestLogLimit?}` / `{requestLogConsole?}` / `{requestLogFile?}` / `{idleStopMinutes?}` / `{statusBarPosition?}`, 回 `{ok, ui}`
 
-所有写路由强制 JSON 且校验 Origin 与 Host 同源(浏览器 CSRF 防线);每个路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(`ctx.bail` 缺失的精简上下文放行)。
+上述管理 API 经共享 route-gate 回问宿主 `webserver/authorize`，写操作要求 JSON 并校验来源同源。转发给目标应用的流量不是管理 API，不要假设宿主登录能保护被代理的服务。开放前请核对目标应用的认证和网络可达范围。
 
 ## client 依赖
 

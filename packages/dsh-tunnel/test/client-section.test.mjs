@@ -259,6 +259,73 @@ test('Given 已开放隧道行 When 点击行内停用 Then 直接 PATCH enabled
   assert.deepEqual(patch.body, { enabled: false })
 })
 
+test('TUN-05 停用成功但未写盘时，回读失败也不丢失告警，成功回读才更新', async () => {
+  const options = { rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }] }
+  const harness = createClientHarness(options)
+  const tree = await renderedSection(harness)
+  options.persistenceWarning = '测试写盘失败'
+  options.listFailure = '列表回读失败'
+  await findByText(tree, '停用').props.onClick()
+  await tick()
+  assert.match(JSON.stringify(harness.renderSection()), /测试写盘失败/)
+  options.persistenceWarning = undefined
+  options.listFailure = undefined
+  harness.publish()
+  await tick()
+  assert.doesNotMatch(JSON.stringify(harness.renderSection()), /测试写盘失败/)
+})
+
+test('TUN-07 变更前的旧刷新不能清除新告警，单次补拉失败后仍显示写盘风险', async () => {
+  const options = {
+    rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],
+    // 模拟公共刷新器：在途时只记一次待补拉，不并行发第二组请求。
+    createSnapshotRefresh(load) {
+      let running = false, pending = false
+      return {
+        async refresh() {
+          if (running) { pending = true; return }
+          running = true
+          do { pending = false; await load() } while (pending)
+          running = false
+        },
+        dispose() { pending = false },
+      }
+    },
+  }
+  const harness = createClientHarness(options)
+  const listCount = () => harness.requests.filter(r => r.url === '/api/tunnel/tunnels?probe=1').length
+  const screen = () => JSON.stringify(harness.renderSection())
+  await renderedSection(harness)
+  const old = Promise.withResolvers(), retry = Promise.withResolvers()
+  options.statusBarrier = old.promise
+  harness.setUi({ idleStopMinutes: 37 })
+  harness.publish()
+  await tick()
+  options.persistenceWarning = '未写盘，重启可能重新开放'
+  options.listFailure = '列表回读失败'
+  options.statusBarrier = retry.promise
+  harness.setUi({ idleStopMinutes: 12 })
+  await findByText(harness.renderSection(), '停用').props.onClick()
+  harness.publish()
+  assert.equal(listCount(), 2)
+  const afterWrite = screen()
+  old.resolve()
+  await tick()
+  const afterOldRead = screen()
+  retry.resolve()
+  await tick()
+  const afterRetry = screen()
+  assert.equal(listCount(), 3, '补拉只有一次')
+  assert.deepEqual([afterWrite, afterOldRead, afterRetry].map(frame => frame.includes('未写盘，重启可能重新开放')), [true, true, true])
+  assert.doesNotMatch(afterOldRead, /已开启 · 37 分钟/)
+  assert.match(afterRetry, /列表回读失败/)
+  assert.match(afterRetry, /已开启 · 12 分钟/)
+  options.statusBarrier = options.persistenceWarning = options.listFailure = undefined
+  harness.publish()
+  await tick()
+  assert.doesNotMatch(screen(), /未写盘|列表回读失败/)
+})
+
 test('Given 已停用隧道行 When 点击行内启用 Then 直接 PATCH enabled=true', async () => {
   const harness = createClientHarness({ rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: false }] })
   const tree = await renderedSection(harness)
@@ -346,4 +413,3 @@ test('Given 本机服务卡头 When 检查 DOM 与样式 Then 操作区独立于
   assert.match(clientSource, /\.tu-card__toggle\{[^}]*align-self:stretch/, '热区纵向铺满卡头')
   assert.match(clientSource, /\.tu-card__chev\{[^}]*pointer-events:none/, '三角不拦截点击, 交由整行按钮处理')
 })
-

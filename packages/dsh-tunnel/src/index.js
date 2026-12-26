@@ -42,6 +42,8 @@ const STORE_TMP_SUFFIX = '.tmp'
 // rename 的临时文件若被外部清理, 重建重试的写尝试总次数
 const STORE_WRITE_ATTEMPTS = 3
 const WARN_TAG = 'dsh-tunnel: '
+const IDLE_HELP = '启用空闲停用时，HTTP 请求开始和 WebSocket 握手重新计时，后续帧不续期。在途 HTTP 暂缓停用；到期扫描停用时断开 WebSocket，保留配置。'
+const STORE_WARNING = '隧道表写盘失败，当前变更仅在本次运行生效。重启可能按旧配置重新开放隧道，请检查数据目录并重新保存。'
 
 const ENTRY_PATH = 'path'
 const ENTRY_SUBDOMAIN = 'subdomain'
@@ -134,7 +136,7 @@ const requestLogConsoleField = () => z.union(REQUEST_LOG_CONSOLE_MODES.map((mode
 const requestLogFileField = () => z.boolean().default(false)
   .description('请求日志按 JSONL 追加到 dataDir/requests.log(2MiB 轮转 1 份, 不含请求头); 默认关闭')
 const idleStopMinutesField = () => z.number().step(1).min(IDLE_STOP_MIN).max(IDLE_STOP_MAX).default(DEFAULT_IDLE_STOP_MINUTES)
-  .description('隧道连续该分钟数没有请求即自动停用, 0 关闭; 停用会断开已有连接, 保留配置, 重新启用即恢复')
+  .description('空闲停用分钟数，0 关闭。' + IDLE_HELP)
 
 // 字段级 volatile 标记: 0.1.7+ 该字段进自动配置节并支持 loader 原地热更;
 // 旧宿主 schemastery 无 volatile 方法, 特性检测原样返回(dsh-maintain 同构)
@@ -675,7 +677,7 @@ function storeTempPath(path) {
   return `${path}.${process.pid}.${randomUUID()}${STORE_TMP_SUFFIX}`
 }
 
-// 写盘失败告警: 隧道本次会话可用, 重启后消失, open 仍返回成功
+// 落盘失败不撤销运行期操作，调用方须区分已执行和已持久化。
 function saveStore(dataDir, rows) {
   const path = storePath(dataDir)
   try {
@@ -685,7 +687,7 @@ function saveStore(dataDir, rows) {
         mkdirSync(dataDir, { recursive: true })
         writeFileSync(tmp, JSON.stringify(rows, null, 2))
         renameSync(tmp, path)
-        return
+        return true
       } catch (error) {
         // 临时文件被外部清理时重建再试; 其它错误直接上抛告警
         if (error?.code !== 'ENOENT' || attempt >= STORE_WRITE_ATTEMPTS) throw error
@@ -695,6 +697,7 @@ function saveStore(dataDir, rows) {
     }
   } catch (error) {
     console.warn(`${WARN_TAG}隧道表写盘失败: ${error.message}`)
+    return false
   }
 }
 
@@ -928,15 +931,20 @@ export function apply(ctx, config) {
     closeTunnelSockets(name)
   }
 
-  const persist = () => saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetHost, targetPort, autoStoppedAt }) => ({
-    createdAt,
-    enabled: enabled !== false,
-    entry,
-    name,
-    targetHost: targetHost ?? TARGET_HOST_LOCAL,
-    targetPort,
-    ...(autoStoppedAt === undefined ? {} : { autoStoppedAt }),
-  })))
+  let persistenceWarning
+  const persist = () => {
+    const saved = saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetHost, targetPort, autoStoppedAt }) => ({
+      createdAt,
+      enabled: enabled !== false,
+      entry,
+      name,
+      targetHost: targetHost ?? TARGET_HOST_LOCAL,
+      targetPort,
+      ...(autoStoppedAt === undefined ? {} : { autoStoppedAt }),
+    })))
+    persistenceWarning = saved ? undefined : STORE_WARNING
+  }
+  const storeStatus = () => persistenceWarning ? { persistenceWarning } : {}
 
   // 空闲自动停用: 软停用(行与端口保留), 落盘并广播原因供 GUI 区分手动停用
   function autoStop(row) {
@@ -1069,6 +1077,7 @@ export function apply(ctx, config) {
         enabled: true,
         url: accessUrlFor(row, origin, webServer.port),
         idleStopMinutes,
+        ...storeStatus(),
       }
       if (entry === ENTRY_SUBDOMAIN) {
         outcome.host = `${row.name}.localhost`
@@ -1083,7 +1092,7 @@ export function apply(ctx, config) {
       retryInactiveRows()
       const list = [...rows.values()]
       const healths = args.probe === true ? await Promise.all(list.map((row) => probeRowHealth(row))) : []
-      return { ok: true, tunnels: list.map((row, index) => rowView(row, healths[index])) }
+      return { ok: true, tunnels: list.map((row, index) => rowView(row, healths[index])), ...storeStatus() }
     },
     logs(args = {}) {
       const requested = args?.status
@@ -1198,7 +1207,7 @@ export function apply(ctx, config) {
       if (next.name !== currentName) invalidateHealth(next.name)
       persist()
       changes.refresh()
-      return { ok: true, ...rowView(row) }
+      return { ok: true, ...rowView(row), ...storeStatus() }
     },
     async listPorts(args = {}) {
       const result = await scanListeningPorts({
@@ -1226,13 +1235,13 @@ export function apply(ctx, config) {
     },
     close(args) {
       const row = rows.get(args.name)
-      if (row === undefined) return { ok: true, removed: false }
+      if (row === undefined) return { ok: true, removed: false, ...storeStatus() }
       deactivate(args.name)
       rows.delete(args.name)
       invalidateHealth(args.name)
       persist()
       changes.refresh()
-      return { ok: true, removed: true }
+      return { ok: true, removed: true, ...storeStatus() }
     },
     // 停止全部 = 批量停用: 摘运行期路由与 upgrade 连接, 行连同目标端口保留在盘上(enabled:false)
     stopAll() {
@@ -1248,7 +1257,7 @@ export function apply(ctx, config) {
         persist()
         changes.refresh()
       }
-      return { ok: true, stopped, total: rows.size }
+      return { ok: true, stopped, total: rows.size, ...storeStatus() }
     },
     disposeAll() {
       for (const name of [...tunnels.keys()]) deactivate(name)
@@ -1370,8 +1379,9 @@ export function apply(ctx, config) {
       description: [
         '穿透隧道管理入口, 按 action 分发: open/list/ports/probe/update/close/logs。',
         '参数固定为 action/name/port/limit/query/options; 查询条件用 URL 查询串放 query, 动作开关放 options, 用不到就省略。',
-        'open: 把目标 port 反向代理到 dsh 入口。默认目标是本机; options.host 换成内网其它设备的 IP 或主机名即可映射对端端口(目标侧无需装任何东西, 由本进程主动连过去)。name 可省略, 自动生成 app-<port>。options.entry=subdomain(有泛解析域名时首选): <name>.<域名> 全路径全协议透传, 应用按根路径启动, 任意 WebSocket 路径可用; 本机浏览器可用 <name>.localhost:<端口>。entry=path: /p/<name>/ 子路径 strip 转发, 应用需支持子路径部署(vite --base / jupyter base_url / gradio root_path / streamlit baseUrlPath)。返回 url(本机)与 lanUrl(同网段设备, 仅 path 入口)。隧道空闲若干分钟无请求会自动停用, 重新 open 即恢复。',
-        'update: 改已有隧道, name 必填, options.patch 支持 targetHost/targetPort/entry/enabled/name 任意子集; 改目标或入口会重挂路由并短暂断开当前连接。',
+        'open: 反向代理 port，默认本机，options.host 指定目标主机。省略 name 自动命名。options.entry=path（默认）转发 /p/<name>/ 并去前缀，应用需支持子路径；subdomain 在 <name>.<域名> 转发全路径。均支持 WebSocket。返回 url 与可用时的 lanUrl（仅 path）。同名未激活项会按本次参数重设目标和入口。',
+        'update: name 必填，options.patch 可改 targetHost/targetPort/entry/enabled/name；只传 enabled:true 可保留原目标和入口并重新启用。改目标或入口会重挂路由并断开现有 WebSocket。',
+        IDLE_HELP + '如返回 persistenceWarning，需告知用户重启风险。',
         'probe: 对目标做一次 TCP 探活, port 必填, options.host 指定主机(省略即本机), 返回 listening 与 health。',
         'list: 列出隧道(名称/入口/地址/目标主机与端口/启用状态/最近访问/运行期统计)。options.refresh=true 对活动隧道做一次 TCP 探活。enabled=false 且带 autoStoppedAt 表示因空闲被自动停用。',
         'ports: 列出本机监听端口, 用于挑选 port。limit 限制返回条数; options.refresh=true 绕过发现缓存并含非候选监听。',
@@ -1393,7 +1403,7 @@ export function apply(ctx, config) {
             patch: {
               type: 'object',
               additionalProperties: true,
-              description: 'update: 要修改的字段子集, 键同 open',
+              description: 'update: 只填要更改的 targetHost、targetPort、entry、enabled 或 name',
             },
             entry: { type: 'string', description: 'open: path(默认)或 subdomain' },
             refresh: { type: 'boolean', description: 'list/ports: 实时刷新(list 探活, ports 全量重扫)' },

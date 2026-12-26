@@ -149,13 +149,19 @@ export function apply(ctx, config) {
     ? (exec) => toolsService.definitions(exec?.agent, exec?.toolSet)
     : typeof toolsService?.visible === 'function'
       ? (exec) => {
-          const declarations = exec?.toolStep?.declarations
-          if (Array.isArray(declarations)) return declarations
+          const step = exec?.toolStep
           try {
+            if (step !== undefined) {
+              // 同宿主 execute：只保留本代理步骤中仍可由当前根解析到的同一条目。
+              const declarations = step?.declarations
+              if (step?.agent !== exec.agent || !Array.isArray(declarations)) return []
+              return declarations.filter(entry => toolsService.get(entry.name, exec.agent) === entry)
+            }
             return toolsService.getAll(exec?.agent)
           } catch (error) {
             // 只兜「无 root 装配」;同名冲突等组合错误必须照常外抛
             if (error?.name !== 'ToolRegistryUnavailableError') throw error
+            if (step !== undefined) return []
             return [...toolsService.visible(exec?.agent).values()]
           }
         }

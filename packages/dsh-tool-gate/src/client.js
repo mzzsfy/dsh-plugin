@@ -17,7 +17,18 @@ window.__ModuleLoader__.load({
       collapse: '/api/tool-gate/collapse',
     }
 
-    const HEAD_HINT = '在白名单里选出常用工具。在支持按需加载或折叠的连接上，AI 先看常用工具的完整说明，其余可用工具用到时再查，节省输入 token。选择会自动保存。'
+    const HEAD_HINT = '开关只决定是否预载工具说明，不授予权限。取消预载后，AI 仍可按需查询和调用获准工具；宿主禁用的工具不能调用。选择自动保存。'
+
+    const validName = value => typeof value === 'string' && value.trim() !== ''
+    const validNames = values => Array.isArray(values) && values.every(validName)
+    const validParam = param => validName(param?.name) && typeof param.type === 'string'
+      && typeof param.required === 'boolean' && typeof param.description === 'string'
+    const validTool = tool => validName(tool?.name) && typeof tool.description === 'string'
+      && typeof tool.implicit === 'boolean' && typeof tool.inAllowlist === 'boolean'
+      && Number.isInteger(tool.layers) && tool.layers > 0
+      && Number.isInteger(tool.deferredLayers) && tool.deferredLayers >= 0 && tool.deferredLayers <= tool.layers
+      && validNames(tool.layerLabels) && tool.layerLabels.length === tool.layers
+      && Array.isArray(tool.params) && tool.params.every(validParam)
 
     async function api(path, body) {
       const response = await fetch(path, body === undefined
@@ -28,7 +39,11 @@ window.__ModuleLoader__.load({
             body: JSON.stringify(body),
           })
       const payload = await response.json().catch(() => ({}))
-      if (!response.ok) throw new Error(payload.error ?? `HTTP ${response.status}`)
+      if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`)
+      // 读写共用同一份投影；丢弃坏行会让下一次保存误删原有选择。
+      if (!Array.isArray(payload?.tools) || !payload.tools.every(validTool)
+        || !validNames(payload.allowlist) || !validNames(payload.unknownAllowlisted)
+        || typeof payload.enabled !== 'boolean' || typeof payload.collapse !== 'boolean') throw new Error('工具状态不完整')
       return payload
     }
 
@@ -103,6 +118,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState(undefined)
       const [expanded, setExpanded] = useState([])
+      const [revision, setRevision] = useState(0)
 
       // 卸载后不得回写:初读是行 fiber 生命周期内唯一无人触发的异步链,
       // 迟到响应 setState 会打在已卸载组件上(React 告警;旧代码 finally 里的
@@ -115,7 +131,7 @@ window.__ModuleLoader__.load({
         let disposed = false
         void reload(() => !disposed)
         return () => { disposed = true }
-      }, [])
+      }, [revision])
 
       const commit = async (promise) => {
         setBusy(true)
@@ -123,21 +139,23 @@ window.__ModuleLoader__.load({
         try {
           setState(await promise)
         } catch (cause) {
-          setError(String(cause.message ?? cause))
+          setError(`未能确认保存：${cause.message ?? cause}。请刷新核对后重试。`)
         } finally {
           setBusy(false)
         }
       }
 
       if (state === undefined) {
+        if (error !== undefined) return h('div', { className: 'tg-panel' },
+          h('div', { role: 'alert', className: 'tg-error' }, `状态读取失败，请重试：${error}`),
+          h('button', { type: 'button', onClick: () => { setError(undefined); setRevision(value => value + 1) } }, '重试'))
         return h('div', { className: 'tg-panel' },
-          h('div', { className: 'tg-head' }, h('span', { className: 'tg-head__hint' }, error !== undefined ? '状态读取失败,可刷新页面重试。' : '正在读取工具懒加载状态…')),
           h('div', { className: 'tg-card' },
             h('div', { className: 'tg-skeleton', 'aria-busy': 'true' },
-              [0, 1, 2].map((index) => h('div', { className: 'tg-skeleton__row', key: index })))),
-          error !== undefined ? h('div', { role: 'alert', className: 'tg-error' }, error) : null)
+              [0, 1, 2].map((index) => h('div', { className: 'tg-skeleton__row', key: index })))))
       }
 
+      const selectable = state.tools.filter(tool => !tool.implicit)
       const toggleTool = (tool, on) => {
         const allowlist = on
           ? [...state.allowlist, tool.name]
@@ -174,19 +192,19 @@ window.__ModuleLoader__.load({
           ? '折叠入口 · 常驻'
           : !state.enabled
             ? '原状'
-            : tool.inAllowlist ? '全量注入' : '延迟加载'
+            : tool.inAllowlist ? '预载说明' : '按需加载'
         const facts = [
           `层 ${(tool.layerLabels ?? []).join(' / ')}`,
           `defer ${tool.deferredLayers ?? 0}/${layers}`,
-          tool.inAllowlist ? '白名单内' : '白名单外',
+          tool.implicit ? '常驻入口' : tool.inAllowlist ? '已选预载' : '未选预载',
         ]
         const params = tool.params ?? []
         return h('div', { className: 'tg-tool-item', key: tool.name },
           h('div', { className: `tg-tool${dim ? ' tg-tool--off' : ''}` },
             h(Switch, {
-              checked: tool.inAllowlist,
+              checked: tool.implicit || tool.inAllowlist,
               disabled: busy || tool.implicit,
-              label: `白名单 ${tool.name}`,
+              label: `预载说明 ${tool.name}`,
               onChange: (on) => toggleTool(tool, on),
             }),
             h('button', {
@@ -206,7 +224,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'tg-tool__detail', id: `tg-tool-detail-${index}` },
                 h('p', { className: 'tg-tool__desc' }, description === '' ? '该工具未提供描述。' : description),
                 h('div', { className: 'tg-tool__facts' }, facts.map((text, factIndex) => h('span', { key: factIndex }, text))),
-                tool.implicit ? h('div', { className: 'tg-tool__facts' }, '折叠入口由工具懒加载常驻注册,不受白名单控制。') : null,
+                tool.implicit ? h('div', { className: 'tg-tool__facts' }, '查询入口由插件常驻注册，仍受宿主准入限制。') : null,
                 params.length > 0
                   ? h('div', { className: 'tg-tool__params' },
                       params.map((param) => h('div', { className: 'tg-tool__param', key: param.name },
@@ -236,10 +254,11 @@ window.__ModuleLoader__.load({
           }))),
         h('div', { className: 'tg-card' },
           h('div', { className: 'tg-card__head' },
-            h('span', { className: 'tg-card__title' }, '白名单'),
-            h('span', { className: 'tg-card__meta' }, `已选 ${state.allowlist.length} 项 · 共 ${state.tools.length} 项`)),
+            h('span', { className: 'tg-card__title' }, '工具说明预载'),
+            h('span', { className: 'tg-card__meta' }, `已选 ${selectable.filter(tool => tool.inAllowlist).length} 项 · 可选 ${selectable.length} 项`)),
+          h('div', { className: 'tg-field__hint' }, state.enabled ? '这里列出各会话注册的工具，不代表本会话都能使用。不支持按需加载或折叠时仍发送完整说明。' : '当前按工具原有方式加载。下方选择在重新启用后生效。'),
           state.unknownAllowlisted.length > 0
-            ? h('div', { className: 'tg-warn' }, `白名单含未注册工具名(拼错?): ${state.unknownAllowlisted.join(', ')}`)
+            ? h('div', { className: 'tg-warn' }, `暂未注册，已保留预载选择：${state.unknownAllowlisted.join(', ')}`)
             : null,
           h('div', { className: 'tg-table' },
             h('div', { className: 'tg-thead' },
