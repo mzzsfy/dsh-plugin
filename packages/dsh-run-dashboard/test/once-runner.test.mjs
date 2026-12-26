@@ -29,6 +29,31 @@ function runnerWith(child, stopConfirmMs = 500) {
   })
 }
 
+test('AI 运行提示：一次性命令已交给宿主且还没有退出时就通知一次', async () => {
+  const child = Promise.withResolvers()
+  const spawned = Promise.withResolvers()
+  const events = []
+  const runner = createOnceRunner({
+    spawnProcess: () => {
+      events.push('spawn')
+      spawned.resolve()
+      return { done: child.promise }
+    },
+    materializeInvocation: async (_id, invocation) => invocation,
+    dropScriptFile: async () => {},
+  })
+  const pending = runner.run({ workspace: process.cwd(), configuration: { command: 'node' }, onStarted: () => events.push('notify') })
+  try {
+    await spawned.promise
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(events, ['spawn', 'notify'])
+  } finally {
+    child.resolve({ exitCode: 0 })
+    await pending
+  }
+  assert.deepEqual(events, ['spawn', 'notify'])
+})
+
 test('createOnceRunner: 子进程异步启动失败时不等待输出管道', async () => {
   const stdout = new PassThrough()
   const stderr = new PassThrough()
@@ -50,6 +75,7 @@ test('createOnceRunner: 子进程异步启动失败时不等待输出管道', as
     const result = await runner.run({
       workspace: 'C:/ws',
       configuration: { command: 'definitely-missing', timeoutMs: 100 },
+      onStarted: () => assert.fail('启动失败不应发出运行提示'),
     })
     assert.equal(result.ok, false, JSON.stringify(result))
     assert.equal(result.code, 'internal')
@@ -79,6 +105,7 @@ test('createOnceRunner: 启动前物化失败返回 internal,不调用 spawn', a
   const result = await runner.run({
     workspace: 'C:/ws',
     configuration: { command: 'node', timeoutMs: 100 },
+    onStarted: () => assert.fail('物化失败不应发出运行提示'),
   })
   assert.equal(result.ok, false, JSON.stringify(result))
   assert.equal(result.code, 'internal')
@@ -103,6 +130,7 @@ test('createOnceRunner: 同步启动抛错返回 internal 并清理临时脚本'
   const result = await runner.run({
     workspace: 'C:/ws',
     configuration: { command: 'node', timeoutMs: 100 },
+    onStarted: () => assert.fail('宿主拒绝启动不应发出运行提示'),
   })
   assert.equal(result.ok, false, JSON.stringify(result))
   assert.equal(result.code, 'internal')

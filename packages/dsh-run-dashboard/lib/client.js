@@ -9796,12 +9796,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return "宿主当前会话已切换，重新加载工作区后生效";
   }
 
+  // src/shared/run-events.js
+  var AI_RUN_NOTIFY_TYPE = "ai-task-run";
+
   // src/client.js
   window.__ModuleLoader__.load({
     id: "@mzzsfy/dsh-run-dashboard",
     factory(require2) {
       const React = require2("react");
       const ReactDOMClient = require2("react-dom/client");
+      const commonTools = require2("@mzzsfy/dsh-common-tools/client");
       const { useState, useEffect, useRef, useCallback, useMemo, useReducer } = React;
       const h = (type, props, ...children) => React.createElement(type, props ?? null, ...children);
       const toolPaths = {
@@ -9864,6 +9868,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const PANEL_MIN_HEIGHT = BODY_MIN_HEIGHT + PANEL_BAR_HEIGHT + 2 * PANEL_BORDER;
       const DRAG_THRESHOLD = 3;
       const DRAG_CLICK_MS = 250;
+      const BALL_SHAKE_MS = 600;
+      const BALL_SHAKE_FRAMES = [0, -4, 4, -4, 4, -2, 2, 0].map((x) => ({
+        transform: x === 0 ? "none" : `translateX(${x}px) rotate(${x}deg)`
+      }));
       const MARK_VIEW = 16;
       const MARK_INNER = `<g fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
       <rect x="1.5" y="2.75" width="13" height="10.5" rx="2.5"/>
@@ -15602,7 +15610,7 @@ ${state.loaded.path ?? ""}`;
         const offset = { left: place.left - ball.x - BALL_BORDER, top: place.top - ball.y - BALL_BORDER };
         return h("span", { className, "aria-hidden": "true", style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3);
       }
-      function RunDashboardRoot() {
+      function RunDashboardRoot({ bus } = {}) {
         const ballBootRef = useRef(null);
         if (ballBootRef.current === null) {
           const viewport = { width: window.innerWidth, height: window.innerHeight };
@@ -15622,10 +15630,25 @@ ${state.loaded.path ?? ""}`;
         const suppressClickRef = useRef(0);
         const [runningCount, setRunningCount] = useState(0);
         const [badgeUnknown, setBadgeUnknown] = useState(false);
+        const ballButton = useRef(null);
         const dragRef = useRef(null);
         const panelDragRef = useRef(null);
         ballRef.current = ball;
         panelRef.current = panelRect;
+        useEffect(() => {
+          if (expanded || !bus) return;
+          let shake;
+          const unsubscribe = bus.subscribe((payload) => {
+            if (payload?.type !== AI_RUN_NOTIFY_TYPE) return;
+            shake?.cancel();
+            if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+            shake = ballButton.current?.animate(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS });
+          });
+          return () => {
+            unsubscribe();
+            shake?.cancel();
+          };
+        }, [bus, expanded]);
         useEffect(() => {
           if (expanded === true) return void 0;
           let alive = true;
@@ -15840,6 +15863,7 @@ ${state.loaded.path ?? ""}`;
           "button",
           {
             type: "button",
+            ref: ballButton,
             className: "rd-ball",
             title: PANEL_LABEL,
             "aria-label": PANEL_LABEL,
@@ -15880,7 +15904,7 @@ ${state.loaded.path ?? ""}`;
           globalThis.navigator?.clipboard?.writeText?.(path);
         }
       });
-      const mountRoot = () => {
+      const mountRoot = (bus) => {
         const body = globalThis.document?.body;
         if (!body) return () => {
         };
@@ -15896,7 +15920,7 @@ ${state.loaded.path ?? ""}`;
           return () => {
           };
         }
-        root.render(h(RunDashboardRoot));
+        root.render(h(RunDashboardRoot, { bus }));
         return () => {
           try {
             root.unmount();
@@ -15910,6 +15934,7 @@ ${state.loaded.path ?? ""}`;
         inject: ["slots", "sessions", "workspaces"],
         apply(ctx) {
           ensureStyle(globalThis.document);
+          const bus = commonTools.setupCommonTools?.(ctx);
           const previousOverlay = pageSession.editorHost;
           pageGeneration += 1;
           Object.assign(pageSession, emptyPageSession());
@@ -15926,7 +15951,7 @@ ${state.loaded.path ?? ""}`;
           currentSessionId = mainSessionIdOf(sessionList?.getSnapshot?.());
           let disposeRoot = null;
           ctx.effect(() => {
-            disposeRoot = mountRoot();
+            disposeRoot = mountRoot(bus);
             return () => {
               pageGeneration += 1;
               disposeRoot?.();

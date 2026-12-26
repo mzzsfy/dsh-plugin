@@ -2447,7 +2447,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
 
     // start:准入 → 前探测 → 新建/复用记录 → 排队
-    async start({ configId, workspace }) {
+    async start({ configId, workspace, onAccepted }) {
       if (shuttingDown) return { ok: false, code: ERR.INTERNAL, reason: '服务正在卸载' }
       const admitted = await admitConfig({ workspace, configId })
       if (admitted.ok === false) return admitted
@@ -2525,6 +2525,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       // 再次受理运行:上一轮留下的终结标记作废,帧流从这一帧起恢复
       frames.resume(record.runId)
       changed(record.runId)
+      onAccepted?.()
       // 队列空闲时受理即开始执行,调用方要立刻看到真实状态,所以这里等这一轮推进
       await pump()
       return { ok: true, ...accepted }
@@ -2744,7 +2745,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
     // restart:只接受 running。停止段 → 旧实例退出 → 准备段(全程 restarting)
     // workspace 由 Agent 面传入:这个 runId 的记录不属于当前会话工作区时按 workspace-mismatch 拒绝
-    async restart(runId, { workspace = null, panelCancel = false } = {}) {
+    async restart(runId, { workspace = null, panelCancel = false, onAccepted } = {}) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       const record = store.byRunId(runId)
       if (record === null) return { ok: false, code: ERR.RUN_NOT_FOUND }
@@ -2788,6 +2789,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       bumpGeneration(runId)
       if (admitted.destination) admittedDestinations.set(runId, { ...ready, destination: admitted.destination, recheck: true })
       changed(runId)
+      onAccepted?.()
       // 停止段:与普通停止走同一套状态机,只是面板按钮的含义不同
       const accepted = store.byRunId(runId) ?? record
       const graceful = await processes.stopGracefully(runId)
@@ -3242,7 +3244,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const workspace = workspaceOf()
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           if (workspace === null) return workspaceError()
-          const result = await this.start({ configId: args.configId, workspace })
+          const result = await this.start({ configId: args.configId, workspace, onAccepted: context.onAccepted })
           if (result.ok === false) {
             return errorResult(result.code, {
               ...deleteUndefined({ reason: result.reason, runId: result.runId, state: result.state, store: result.store }),
@@ -3265,7 +3267,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const task = await rememberOnceTask({ workspace, configuration: args.configuration })
           let result
           try {
-            result = await onceRunner.run({ workspace, configuration: args.configuration })
+            result = await onceRunner.run({ workspace, configuration: args.configuration, onStarted: context.onAccepted })
           } catch (error) {
             if (task !== null) onceTasks.remove(workspace, task.configId)
             throw error
@@ -3293,7 +3295,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           const workspace = workspaceOf()
           if (workspace === null) return workspaceError()
-          const result = await this.restart(args.runId, { workspace })
+          const result = await this.restart(args.runId, { workspace, onAccepted: context.onAccepted })
           if (result.ok === false) {
             return errorResult(result.code, { state: result.state, reason: result.reason })
           }

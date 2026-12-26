@@ -5,7 +5,7 @@
 // 入口形态按第 1 节:悬浮球是主入口,不提供主页导航入口。
 // 球与面板挂在 document.body 下的独立容器里,不占用宿主的 main / sidebar 槽位
 // 宿主设置里的独立分区是管理入口,由 index.js 侧注册。
-// 数据面只有 HTTP 路由 /api/dsh-run-dashboard/*。
+// 任务数据走 HTTP 路由 /api/dsh-run-dashboard/*，工具运行提示走公共总线。
 
 import * as editorHalf from './client-editor.js'
 import { createEditorView } from './client-editor-view.js'
@@ -70,12 +70,14 @@ import {
   beginReload,
 } from './model/session.js'
 import { reduceSequence } from './model/list.js'
+import { AI_RUN_NOTIFY_TYPE } from './shared/run-events.js'
 
 window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-run-dashboard',
   factory(require) {
     const React = require('react')
     const ReactDOMClient = require('react-dom/client')
+    const commonTools = require('@mzzsfy/dsh-common-tools/client')
     const { useState, useEffect, useRef, useCallback, useMemo, useReducer } = React
     const h = (type, props, ...children) => React.createElement(type, props ?? null, ...children)
     const toolPaths = {
@@ -139,6 +141,10 @@ window.__ModuleLoader__.load({
     const DRAG_THRESHOLD = 3
     // 拖动结束后浏览器补发的 click 落在这个窗口内才算同一次手势
     const DRAG_CLICK_MS = 250
+    const BALL_SHAKE_MS = 600
+    const BALL_SHAKE_FRAMES = [0, -4, 4, -4, 4, -2, 2, 0].map(x => ({
+      transform: x === 0 ? 'none' : `translateX(${x}px) rotate(${x}deg)`,
+    }))
 
     // 导航只替换 SVG 内部，因此将图形及描边的属性放在同一组内。
     const MARK_VIEW = 16
@@ -6448,7 +6454,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const offset = { left: place.left - ball.x - BALL_BORDER, top: place.top - ball.y - BALL_BORDER }
       return h('span', { className, 'aria-hidden': 'true', style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3)
     }
-    function RunDashboardRoot() {
+    function RunDashboardRoot({ bus } = {}) {
       const ballBootRef = useRef(null)
       if (ballBootRef.current === null) {
         const viewport = { width: window.innerWidth, height: window.innerHeight }
@@ -6470,11 +6476,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const suppressClickRef = useRef(0)
       const [runningCount, setRunningCount] = useState(0)
       const [badgeUnknown, setBadgeUnknown] = useState(false)
+      const ballButton = useRef(null)
       const dragRef = useRef(null)
       const panelDragRef = useRef(null)
       // 面板内 Panel 挂上来的重新加载入口:标题栏按钮经它调用
       ballRef.current = ball
       panelRef.current = panelRect
+      useEffect(() => {
+        if (expanded || !bus) return
+        let shake
+        const unsubscribe = bus.subscribe(payload => {
+          if (payload?.type !== AI_RUN_NOTIFY_TYPE) return
+          shake?.cancel()
+          if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+          shake = ballButton.current?.animate(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS })
+        })
+        return () => {
+          unsubscribe()
+          shake?.cancel()
+        }
+      }, [bus, expanded])
       useEffect(() => {
         // 面板展开时球不显示:不拉数;收起后再拉一次,把面板期间运行记录的变化与损坏态带回来
         if (expanded === true) return undefined
@@ -6690,6 +6711,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         'button',
         {
           type: 'button',
+          ref: ballButton,
           className: 'rd-ball',
           title: PANEL_LABEL,
           'aria-label': PANEL_LABEL,
@@ -6733,7 +6755,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         globalThis.navigator?.clipboard?.writeText?.(path)
       },
     })
-    const mountRoot = () => {
+    const mountRoot = (bus) => {
       const body = globalThis.document?.body
       if (!body) return () => {
       }
@@ -6749,7 +6771,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return () => {
         }
       }
-      root.render(h(RunDashboardRoot))
+      root.render(h(RunDashboardRoot, { bus }))
       return () => {
         try {
           root.unmount()
@@ -6763,6 +6785,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       inject: ['slots', 'sessions', 'workspaces'],
       apply(ctx) {
         ensureStyle(globalThis.document)
+        const bus = commonTools.setupCommonTools?.(ctx)
         // 禁用再启用:结束上一轮页面会话,一切从初值开始,并换一个新会话号
         const previousOverlay = pageSession.editorHost
         pageGeneration += 1
@@ -6779,7 +6802,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         currentSessionId = mainSessionIdOf(sessionList?.getSnapshot?.())
         let disposeRoot = null
         ctx.effect(() => {
-          disposeRoot = mountRoot()
+          disposeRoot = mountRoot(bus)
           return () => {
             // 先作废这一轮:会话号前进后,在途响应回来时一律对不上
             pageGeneration += 1

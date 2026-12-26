@@ -7,7 +7,9 @@
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
+import { AI_RUN_NOTIFY_TYPE } from './shared/run-events.js'
 import { createService, logPathIn } from './lib/service.mjs'
 import { createDeepSearch } from './lib/deep-search.mjs'
 import { createWorkspaceResolver } from './lib/workspace-resolver.mjs'
@@ -66,6 +68,16 @@ export async function apply(ctx, options = {}) {
   const capabilities = probeCapabilities(ctx)
   if (!capabilities.spawnProcess) {
     console.warn(`${LOG_TAG}宿主缺执行通道(subprocess),运行看板只保留健康面`)
+  }
+
+  // 只广播提示，不带会话、工作区或命令信息。总线随插件卸载，不能影响在途任务。
+  const bus = typeof webServer.registerUpgrade === 'function' ? setupCommonTools(ctx) : null
+  const notifyRun = () => {
+    try {
+      if (!disposed) bus?.publish({ type: AI_RUN_NOTIFY_TYPE })
+    } catch (error) {
+      console.warn(`${LOG_TAG}运行提示发送失败: ${error.message}`)
+    }
   }
 
   // 工作区身份:只管「请求里的会话是哪个工作区」,用宿主注册表的真实实体(登记时已 realpath)
@@ -217,6 +229,7 @@ export async function apply(ctx, options = {}) {
         workspace: resolved.ok === true ? resolved.workspace : null,
         workspaceReason: resolved.ok === true ? null : resolved.detail ?? null,
         workspaceScoped: true,
+        onAccepted: notifyRun,
       })
     },
   })

@@ -45,7 +45,7 @@ export const BUILD_OPTIONS = Object.freeze({
   platform: 'browser',
   target: ['chrome120', 'safari17'],
   // 自注册外壳由入口自己写,esbuild 只负责把相对 import 内联并保守转译
-  external: ['react', 'react-dom', 'react-dom/client'],
+  external: ['react', 'react-dom', 'react-dom/client', '@mzzsfy/dsh-common-tools/client'],
   legalComments: 'none',
   charset: 'utf8',
   logLevel: 'silent',

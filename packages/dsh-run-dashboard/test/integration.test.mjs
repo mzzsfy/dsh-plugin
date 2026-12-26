@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
 import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -324,7 +325,7 @@ test('只读服务: sdks 与 environments 支持筛选、概览和分段分页',
   })
 })
 
-const withHarness = async (fn) => {
+const withHarness = async (fn, { withBus = false } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
@@ -345,6 +346,16 @@ const withHarness = async (fn) => {
 
   const dataDir = join(dir, 'data')
   const host = createFakeHost({ workspace })
+  const cleanups = []
+  if (withBus) {
+    host.ctx.fiber = { entry: { options: { name } } }
+    host.ctx.effect = effect => cleanups.push(effect())
+    host.ctx.webServer = host.webServer
+    host.webServer.registerUpgrade = ({ handler }) => {
+      host.upgrade = handler
+      return () => { host.upgrade = null }
+    }
+  }
   const dispose = await apply(host.ctx, { dataDir, workspace })
 
   // 把 register 收到的 prefix 处理器挂到真 HTTP 服务上
@@ -357,6 +368,7 @@ const withHarness = async (fn) => {
     }
     void reg.handler(req, res)
   })
+  if (host.upgrade) server.on('upgrade', host.upgrade)
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
   const base = `http://127.0.0.1:${port}${'/api/dsh-run-dashboard'}`
@@ -364,6 +376,7 @@ const withHarness = async (fn) => {
   try {
     return await fn({ base, workspace, dataDir, host, dispose })
   } finally {
+    for (const cleanup of cleanups.reverse()) cleanup()
     await new Promise((resolve) => server.close(resolve))
     await dispose()
     await delay(100)
@@ -375,6 +388,90 @@ const getJson = async (url, init) => {
   const response = await fetch(url, init)
   return { status: response.status, body: await response.json() }
 }
+
+test('AI 运行提示：仅运行工具受理时广播，手动启动、只读操作和拒绝的命令不广播', { timeout: 2 * WAIT_EXIT_MS }, async () => {
+  await withHarness(async ({ base, host, workspace }) => {
+    const ws = new WebSocket(new URL('/api/bus/ws', base.replace('http:', 'ws:')))
+    const notices = []
+    const ready = new EventTarget()
+    ws.addEventListener('message', ({ data }) => {
+      const frame = JSON.parse(data)
+      if (frame.type === 'message') notices.push([frame.plugin, frame.payload])
+      if (frame.type === 'ready') ready.dispatchEvent(new Event(String(frame.revision)))
+    })
+    // 用同一连接上的订阅回执划分消息批次，不靠定时等待判断漏报或多报。
+    const flush = async revision => {
+      const ack = once(ready, String(revision), { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      ws.send(JSON.stringify({ type: 'subscribe', plugins: [name], revision }))
+      await ack
+      return notices.splice(0)
+    }
+    const exec = { agent: { session: { header: { id: 's-1' } } } }
+    const run = (args, context = exec) => host.services.get('runner_run').execute(args, context)
+    const save = (configId, beforeRun = []) => host.services.get('runner_config').execute({
+      action: 'config.save', data: { configId, label: configId, command: process.execPath, beforeRun },
+    }, exec)
+    const subprocess = host.ctx.get('subprocess')
+    const spawnService = () => {
+      const child = Promise.withResolvers()
+      return { done: child.promise, terminate: () => child.resolve({ exitCode: 0 }), waitForExit: () => child.promise.then(() => true) }
+    }
+    subprocess.spawn = spawnService
+    const notice = [name, { type: 'ai-task-run' }]
+    try {
+      await once(ws, 'open', { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      await flush(1)
+      assert.equal((await save('manual')).ok, true)
+      assert.equal((await save('agent', ['hold-before-run'])).ok, true)
+      const manual = await getJson(`${base}/runs`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-session-id': 's-1' },
+        body: JSON.stringify({ configId: 'manual' }),
+      })
+      assert.equal(manual.body.ok, true)
+      assert.equal((await run({ action: 'start', id: 'missing' })).ok, false)
+      assert.equal((await run({ action: 'restart', id: 'missing' })).ok, false)
+      assert.equal((await run({ action: 'exec', data: { command: '' } })).ok, false)
+      assert.deepEqual(await flush(2), [])
+
+      // 只拦住下一条前置命令；主命令和重启的服务仍返回可终止的句柄。
+      const prepared = Promise.withResolvers()
+      const preparing = once(ready, 'preparing', { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      subprocess.spawn = () => {
+        subprocess.spawn = spawnService
+        ready.dispatchEvent(new Event('preparing'))
+        return { done: prepared.promise }
+      }
+      const starting = run({ action: 'start', id: 'agent' })
+      let started
+      try {
+        await preparing
+        assert.deepEqual(await flush(3), [notice], '前置命令尚未结束时应已收到一次运行提示')
+      } finally {
+        prepared.resolve({ exitCode: 0 })
+        started = await starting
+      }
+      assert.equal(started.ok, true)
+      assert.ok((await run({ action: 'list' })).runs.some(row => row.runId === started.runId && row.state === 'running'))
+      assert.deepEqual(await flush(4), [])
+      assert.equal((await run({ action: 'restart', id: manual.body.runId })).ok, true)
+      assert.deepEqual(await flush(5), [notice])
+      subprocess.spawn = ({ env }) => {
+        if (env.TEST_ONCE === 'reject') throw new Error('拒绝启动')
+        if (env.TEST_ONCE === 'accept') return { done: Promise.resolve({ exitCode: 0 }) }
+        return spawnService()
+      }
+      const command = mode => ({ action: 'exec', data: { command: process.execPath, timeoutMs: 2_000, options: { env: { TEST_ONCE: mode } } } })
+      const child = cwd => ({ agent: { session: { header: { id: 'sub', origin: 'subagent', parentSession: 's-1', delegationDepth: 1, cwd } } } })
+      assert.equal((await run(command('accept'), child())).reason, 'no-workspace')
+      assert.equal((await run(command('reject'))).reason, 'spawn-failed')
+      assert.deepEqual(await flush(6), [])
+      assert.equal((await run(command('accept'), child(workspace))).exitCode, 0)
+      assert.deepEqual(await flush(7), [notice])
+    } finally {
+      ws.close()
+    }
+  }, { withBus: true })
+})
 
 test('设置恢复只读修好的全局文件，目录、可用性和普通读取一致，不泄露连接密码', async () => {
   await withHarness(async ({ base, dataDir }) => {

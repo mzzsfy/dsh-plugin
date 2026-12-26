@@ -216,7 +216,7 @@ export function createOnceRunner({
     for (const child of [...active]) terminateChild(child)
   }
 
-  async function run({ workspace, configuration }) {
+  async function run({ workspace, configuration, onStarted }) {
     const validated = validateOnceConfiguration(configuration)
     if (validated.error !== undefined) return validated.error
     const config = validated.value
@@ -270,6 +270,11 @@ export function createOnceRunner({
         }),
         (error) => ({ failed: error }),
       )
+      // 宿主没有单独的启动信号。让本轮已拒绝的 done 先结算，不阻塞长命令的提示。
+      if (onStarted) {
+        const pending = setImmediate(onStarted)
+        void exitInfo.then(exit => { if (exit.failed !== undefined) clearImmediate(pending) })
+      }
       const completion = exitInfo.then((exit) => {
         if (exit.failed !== undefined) {
           stdout.detach()
